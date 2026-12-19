@@ -14,7 +14,8 @@
 #   3. Debuginfo stripping (`DEBUG=0`, `STRIP=debuginfo`) shrinks integration test binaries ~10x
 #      (~430 MiB -> ~35-50 MiB), preventing 15 sibling workers from exhausting `/working_dir`.
 #   4. Machine-wide CPU + memory + Linux PSI scheduler (`3.5GiB`, `2` CPUs), aggressive automatic
-#      disk GC (`3GiB` max cache, `5GiB` min free floor, `30s` interval), and `zed_disk_guard` /
+#      disk + inode GC (`2GiB` max cache, `7GiB` min free floor, `30s` interval, auto-pruning of
+#      legacy `.zed_shared_target*` and rustdoc HTML inode bombs), and `zed_disk_guard` /
 #      `zed_cleanup_checkout` helpers.
 
 _mbx_shared_root="${MBX_SHARED_ROOT:-${ZED_SHARED_ROOT:-/working_dir}}"
@@ -120,12 +121,30 @@ if [ ! -x "${_mbx_bin}" ] || [ ! -x "${_mbx_shim_dir}/cargo" ]; then
 fi
 
 mbx_disk_guard() {
-  find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +45 -delete 2>/dev/null || true
-  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +30 -exec rm -rf -- {} + 2>/dev/null || true
-  local avail_kb
+  # Remove legacy pre-mbx shared target directories when mbx is active.
+  if [ -x "${_mbx_bin}" ]; then
+    rm -rf --one-file-system --preserve-root=all \
+      "${_mbx_shared_root}/.zed_shared_target" \
+      "${_mbx_shared_root}/.zed_shared_target_"* \
+      "${_mbx_shared_root}/.shared_target_"* 2>/dev/null || true
+  fi
+  # Reclaim stale temp spills and local rustdoc HTML / llvm-cov inode & disk hogs.
+  find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
+  if [ -d "${PWD}/build/cargo/doc" ] && [ -z "$(find "${PWD}/build/cargo/doc" -mmin -10 -print -quit 2>/dev/null)" ]; then
+    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cargo/doc" 2>/dev/null || true
+  fi
+  if [ -d "${PWD}/build/cov" ] && [ -z "$(find "${PWD}/build/cov" -mmin -20 -print -quit 2>/dev/null)" ]; then
+    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" 2>/dev/null || true
+  fi
+  local avail_kb avail_inodes
   avail_kb="$(df -Pk "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
-  if [ "${avail_kb:-0}" -lt 5242880 ] && [ -x "${_mbx_bin}" ]; then
-    MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" gc >/dev/null 2>&1 || true
+  avail_inodes="$(df -Pi "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
+  if { [ "${avail_kb:-0}" -lt 7340032 ] || [ "${avail_inodes:-0}" -lt 120000 ]; } && [ -x "${_mbx_bin}" ]; then
+    MBX_CACHE_DIR="${_mbx_root}/cache" \
+    MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}" \
+    MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}" \
+    "${_mbx_bin}" gc >/dev/null 2>&1 || true
   fi
 }
 zed_disk_guard() { mbx_disk_guard "$@"; }
@@ -134,11 +153,25 @@ mbx_cleanup_checkout() {
   if [ -x "${_mbx_bin}" ]; then
     MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" clean >/dev/null 2>&1 || true
   fi
-  rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" "${PWD}/build/cargo" "${PWD}/target" 2>/dev/null || true
+  rm -rf --one-file-system --preserve-root=all \
+    "${PWD}/build/cov" "${PWD}/build/cargo" "${PWD}/target" 2>/dev/null || true
   find "${PWD}" -maxdepth 3 -name '*.profraw' -delete 2>/dev/null || true
   mbx_disk_guard
 }
 zed_cleanup_checkout() { mbx_cleanup_checkout "$@"; }
+
+# Call right AFTER writing & verifying the deliverable .zip outside $PWD to leave ~0 MiB / ~0 inodes.
+zed_cleanup_repo_after_zip() {
+  local repo_dir="${1:-${PWD}}"
+  if [ -d "${repo_dir}/.git" ]; then
+    (cd "${repo_dir}" && mbx_cleanup_checkout) || true
+    if [ "${PWD}" = "${repo_dir}" ]; then
+      cd "$(dirname "${repo_dir}")" || true
+    fi
+    rm -rf --one-file-system --preserve-root=all "${repo_dir}" 2>/dev/null || true
+  fi
+  mbx_disk_guard
+}
 
 if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_CACHE_DIR="${_mbx_root}/cache"
@@ -158,8 +191,8 @@ if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_SCHEDULER_PRESSURE=true
   export MBX_SCHEDULER_TESTS=true
   export MBX_GC_AUTO=true
-  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-3GiB}}"
-  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-5GiB}}"
+  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}"
+  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}"
   export MBX_GC_INTERVAL=30s
   export MBX_TARGET_SEED=true
   export MBX_TARGET_VIEWS=true
