@@ -13,8 +13,8 @@ use zed_zir::{
 };
 
 pub(crate) use crate::const_map_key::{
-    ConstKey, ConstMapEntries, ConstMapEntry, extract_map_make_entries, invert_const_entries,
-    value_const_id, value_const_key,
+    ConstKey, ConstMapEntries, ConstMapEntry, child_capture_regions, extract_map_make_entries,
+    invert_const_entries, value_const_id, value_const_key,
 };
 use crate::const_map_lower::{ConstMapLowerReport, replace_node_with_const, resolve_const_map};
 use crate::wave_o8_util::{alloc_value, collect_used_values_in_region_tree, push_value_pool};
@@ -64,13 +64,13 @@ pub(crate) fn affine_int_offset(module: &ZirModule, entries: &[ConstMapEntry]) -
 /// Sorts all-`i64` entries ascending by key so auto-total lowering pops an
 /// endpoint key and minimizes the downstream `.rodata` LUT span.
 pub(crate) fn sort_int_steps_for_lut(entries: &mut [ConstMapEntry]) {
-    if entries
+    let all_i64 = entries
         .iter()
-        .all(|e| matches!(&e.key, ConstKey::Int(n) if n.to_i64().is_some()))
-    {
+        .all(|e| matches!(&e.key, ConstKey::Int(n) if n.to_i64().is_some()));
+    if all_i64 {
         entries.sort_by_key(|e| match &e.key {
-            ConstKey::Int(n) => n.to_i64().unwrap_or(0),
-            _ => 0,
+            ConstKey::Int(n) => n.to_i64(),
+            _ => None,
         });
     }
 }
@@ -200,15 +200,16 @@ fn emit_key_pred(
     span: Span,
 ) -> (Vec<NodeId>, ValueId) {
     let fb = EdgeFact::typed(ZirType::Bool);
-    if let ConstKey::Atom(sym) = key {
-        let (nid, cond) = emit_prim_node(module, rid, PrimOp::AtomIs(*sym), &[key_vid], fb, span);
-        return (vec![nid], cond);
-    }
     let (cval, cty) = match key {
+        ConstKey::Atom(sym) => {
+            let (nid, cond) =
+                emit_prim_node(module, rid, PrimOp::AtomIs(*sym), &[key_vid], fb, span);
+            return (vec![nid], cond);
+        }
         ConstKey::Int(n) => (ConstVal::Int(n.clone()), ZirType::Int),
         ConstKey::Bool(b) => (ConstVal::Bool(*b), ZirType::Bool),
         ConstKey::Str(s) => (ConstVal::Str(s.clone()), ZirType::Str),
-        ConstKey::Atom(_) | ConstKey::Tuple(_) => (ConstVal::Unit, ZirType::Unit),
+        ConstKey::Tuple(_) => (ConstVal::Unit, ZirType::Unit),
     };
     let k_cid = module.consts.push(cval);
     let (kc_nid, kc_vid) = emit_const_node(module, rid, k_cid, EdgeFact::typed(cty), span);
@@ -363,6 +364,74 @@ fn is_const_map_producer(
     }
 }
 
+fn detach_dead_const_map_captures(
+    module: &mut ZirModule,
+    rid: RegionId,
+    orig_nodes: &[NodeId],
+    const_map_funcs: &[Option<ConstMapEntries>],
+    parent_node: &[Option<(RegionId, NodeId)>],
+    unit_cid: &mut Option<ConstId>,
+    unit_val: &mut Option<(NodeId, ValueId)>,
+) -> bool {
+    let mut detached = false;
+    for &nid in orig_nodes {
+        let Some((kind, span)) = module.nodes.get(nid).map(|n| (n.kind, n.inputs)) else {
+            continue;
+        };
+        let Some((cap_off, kids)) = child_capture_regions(module, kind) else {
+            continue;
+        };
+        let (start, len) = (span.start as usize, span.len as usize);
+        if len <= cap_off || start + len > module.value_pool.len() {
+            continue;
+        }
+        let child_used: Vec<_> = kids
+            .iter()
+            .map(|&(crid, _)| collect_used_values_in_region_tree(module, crid))
+            .collect();
+        for c in 0..(len - cap_off) {
+            let arg = module.value_pool[start + cap_off + c];
+            if resolve_const_map(module, const_map_funcs, parent_node, arg).is_none()
+                || !kids.iter().zip(&child_used).all(|(&(crid, skip), used)| {
+                    module
+                        .regions
+                        .get(crid)
+                        .and_then(|r| r.params.get(skip + c))
+                        .is_some_and(|p| !used.contains(p))
+                })
+            {
+                continue;
+            }
+            let (_, u_vid) = *unit_val.get_or_insert_with(|| {
+                let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
+                let (unid, uvid) = emit_const_node(
+                    module,
+                    rid,
+                    cid,
+                    EdgeFact::typed(ZirType::Unit),
+                    Span::synthetic(),
+                );
+                if let Some(reg) = module.regions.get_mut(rid) {
+                    reg.nodes.insert(0, unid);
+                }
+                (unid, uvid)
+            });
+            module.value_pool[start + cap_off + c] = u_vid;
+            for &(crid, skip) in &kids {
+                if let Some(&p) = module
+                    .regions
+                    .get(crid)
+                    .and_then(|r| r.params.get(skip + c))
+                {
+                    module.edge_facts[p.index()] = EdgeFact::typed(ZirType::Unit);
+                }
+            }
+            detached = true;
+        }
+    }
+    detached
+}
+
 pub(crate) fn eliminate_dead_const_maps_in_region(
     module: &mut ZirModule,
     rid: RegionId,
@@ -376,7 +445,17 @@ pub(crate) fn eliminate_dead_const_maps_in_region(
         .map(|r| r.nodes.clone())
         .unwrap_or_default();
     let mut unit_cid: Option<ConstId> = None;
+    let mut unit_val: Option<(NodeId, ValueId)> = None;
     for _ in 0..8 {
+        let detached = detach_dead_const_map_captures(
+            module,
+            rid,
+            &orig_nodes,
+            const_map_funcs,
+            parent_node,
+            &mut unit_cid,
+            &mut unit_val,
+        );
         let before = report.dead_maps_eliminated;
         let used = collect_used_values_in_region_tree(module, rid);
         for &nid in orig_nodes.iter().rev() {
@@ -395,7 +474,7 @@ pub(crate) fn eliminate_dead_const_maps_in_region(
                 report.dead_maps_eliminated += 1;
             }
         }
-        if report.dead_maps_eliminated == before {
+        if report.dead_maps_eliminated == before && !detached {
             break;
         }
     }

@@ -15,13 +15,14 @@ use zed_zir::{
     ValueOrigin, ZirError, ZirModule, ZirType, validate_module,
 };
 
+use crate::const_map_key::{build_region_parents, has_const_cond_gamma, type_can_hold_not_found};
 use crate::const_map_lower_emit::{
     ConstKey, ConstMapEntries, ConstMapEntry, affine_int_offset, contiguous_int_range,
     eliminate_dead_const_maps_in_region, emit_affine_int_get, emit_int_range_contains,
     extract_map_make_entries, invert_const_entries, lower_to_gamma_chain, sort_int_steps_for_lut,
     value_const_id, value_const_key,
 };
-use crate::wave_o8_util::{compute_region_preorder_and_crypto, push_child_regions};
+use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
 const MAX_PARAM_TRACE_HOPS: usize = 32;
 const MAX_HELPER_FIXPOINT_PASSES: usize = 4;
@@ -99,7 +100,22 @@ pub fn lower_const_maps_validated(
         lower_region_map_ops(module, &ctx, &mut report);
     }
 
-    if report.const_ops_folded > 0 || report.dynamic_ops_lowered > 0 {
+    let has_map_producer = const_map_funcs.iter().any(Option::is_some)
+        || module
+            .nodes
+            .values()
+            .any(|n| matches!(n.kind, NodeKind::Prim(PrimOp::MapMake | PrimOp::MapInverse)));
+    if report.const_ops_folded > 0 || report.dynamic_ops_lowered > 0 || has_map_producer {
+        let (const_map_funcs, preorder, parent_node) = if has_const_cond_gamma(module)
+            && crate::fold_gamma_constants_validated(module).changed()
+        {
+            let cmf = collect_const_map_funcs(module);
+            let (pre, _) = compute_region_preorder_and_crypto(module);
+            let par = build_region_parents(module, &pre);
+            (cmf, pre, par)
+        } else {
+            (const_map_funcs, preorder, parent_node)
+        };
         for &rid in preorder.iter().rev() {
             eliminate_dead_const_maps_in_region(
                 module,
@@ -110,37 +126,15 @@ pub fn lower_const_maps_validated(
             );
         }
         if report.dead_maps_eliminated > 0 && !module.remaps.is_empty() {
-            module.remaps.retain(|info| {
+            module.remaps.retain(|i| {
                 module
                     .nodes
-                    .get(info.node)
-                    .is_some_and(|n| n.kind == NodeKind::Prim(info.op.expected_prim()))
+                    .get(i.node)
+                    .is_some_and(|n| n.kind == NodeKind::Prim(i.op.expected_prim()))
             });
         }
     }
     report
-}
-
-fn build_region_parents(
-    module: &ZirModule,
-    preorder: &[RegionId],
-) -> Vec<Option<(RegionId, NodeId)>> {
-    let mut parents = vec![None; module.regions.len()];
-    let mut children = Vec::new();
-    for &rid in preorder {
-        if let Some(reg) = module.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(node) = module.nodes.get(nid) {
-                    children.clear();
-                    push_child_regions(module, node.kind, false, &mut children);
-                    for &(child_rid, _) in &children {
-                        parents[child_rid.index()] = Some((rid, nid));
-                    }
-                }
-            }
-        }
-    }
-    parents
 }
 
 fn is_pure_const_map_body_node(module: &ZirModule, nid: NodeId) -> bool {
@@ -256,7 +250,13 @@ fn resolve_const_map_bounded(
                         }
                         vid = *p_inputs.get(idx)?;
                     }
-                    NodeKind::ElseHandle { .. } => vid = *p_inputs.get(idx)?,
+                    NodeKind::ElseHandle { body, .. } => {
+                        vid = *p_inputs.get(if region == body {
+                            idx
+                        } else {
+                            idx.checked_sub(1)?
+                        })?;
+                    }
                     _ => return None,
                 }
             }
@@ -264,17 +264,6 @@ fn resolve_const_map_bounded(
         }
     }
     None
-}
-
-fn type_can_hold_not_found(ty: &ZirType, not_found_sym: Option<SymId>) -> bool {
-    match ty {
-        ZirType::Unknown | ZirType::Atom(None) => true,
-        ZirType::Atom(Some(sym)) => not_found_sym == Some(*sym),
-        ZirType::Union(arms) => arms
-            .iter()
-            .any(|arm| type_can_hold_not_found(arm, not_found_sym)),
-        _ => false,
-    }
 }
 
 fn node_out_fact(module: &ZirModule, nid: NodeId, fallback: EdgeFact) -> EdgeFact {

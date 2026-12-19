@@ -3,10 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_num::Int;
-use zed_zir::{ConstId, ConstVal, NodeId, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{
+    ConstId, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+};
+
+use crate::wave_o8_util::push_child_regions;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ConstKey {
@@ -134,4 +139,89 @@ pub(crate) fn invert_const_entries(
         });
     }
     Some(out)
+}
+
+/// Returns `(capture_input_offset, [(child_region, param_skip), ...])` for
+/// `Gamma` and `ElseHandle` region-carrying nodes.
+pub(crate) fn child_capture_regions(
+    module: &ZirModule,
+    kind: NodeKind,
+) -> Option<(usize, Vec<(RegionId, usize)>)> {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            let kids = module
+                .gamma_branches(branches)
+                .unwrap_or(&[])
+                .iter()
+                .map(|&br| (br, 0))
+                .collect();
+            Some((1, kids))
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            let mut kids = vec![(body, 0)];
+            kids.extend(
+                module
+                    .else_arms(arms)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|a| (a.handler, 1)),
+            );
+            kids.extend(default_arm.map(|d| (d, 1)));
+            Some((0, kids))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn build_region_parents(
+    module: &ZirModule,
+    preorder: &[RegionId],
+) -> Vec<Option<(RegionId, NodeId)>> {
+    let mut parents = vec![None; module.regions.len()];
+    let mut children = Vec::new();
+    for &rid in preorder {
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for node in module.nodes.get(nid).as_slice() {
+                    children.clear();
+                    push_child_regions(module, node.kind, false, &mut children);
+                    for &(child_rid, _) in &children {
+                        parents[child_rid.index()] = Some((rid, nid));
+                    }
+                }
+            }
+        }
+    }
+    parents
+}
+
+pub(crate) fn has_const_cond_gamma(module: &ZirModule) -> bool {
+    module.nodes.iter_enumerated().any(|(nid, n)| {
+        matches!(n.kind, NodeKind::Gamma { .. })
+            && module
+                .node_inputs(nid)
+                .and_then(|ins| ins.first().copied())
+                .and_then(|c| value_const_id(module, c))
+                .is_some_and(|cid| {
+                    matches!(
+                        module.consts.get(cid),
+                        Some(ConstVal::Bool(_) | ConstVal::Int(_))
+                    )
+                })
+    })
+}
+
+pub(crate) fn type_can_hold_not_found(ty: &ZirType, not_found_sym: Option<SymId>) -> bool {
+    match ty {
+        ZirType::Unknown | ZirType::Atom(None) => true,
+        ZirType::Atom(Some(sym)) => not_found_sym == Some(*sym),
+        ZirType::Union(arms) => arms
+            .iter()
+            .any(|a| type_can_hold_not_found(a, not_found_sym)),
+        _ => false,
+    }
 }
