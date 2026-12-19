@@ -1,0 +1,444 @@
+//! Concrete post-link call-graph stack-depth verifier (`@stack(bytes: N)` <-> emitted `.text` frames).
+//!
+//! Pure module (`PortCaps = []`, zero compiler dependencies). Extracts concrete x86-64 prologue frame sizes
+//! from emitted machine bytes and computes worst-case concrete stack depth across the static call graph in
+//! strict `O(V + E)` time via reverse Kahn topological DP:
+//! `worst_stack(u) = frame_size(u) + 8 + max_{v in callees(u)} worst_stack(v)`. Rejects unannotated recursion
+//! (`#unannotatedRecursion`) and budget overruns (`#stackOverflow`) fail-closed.
+
+/// SysV AMD64 call-return overhead, unannotated sentinel, and x86-64 prologue opcodes.
+STACK_CFG = {
+  #callRetBytes -> 8,
+  #noLimit -> -1,
+  #slotBytes -> 8,
+  #opPushRbp -> 85,
+  #opPushLo -> 80,
+  #opPushHi -> 87,
+  #opRexW -> 72,
+  #opRexB -> 65,
+  #opMovRm -> 137,
+  #opModRmRbpRsp -> 229,
+  #opSubImm8 -> 131,
+  #opSubImm32 -> 129,
+  #opModRmSubRsp -> 236,
+  #opEndbr0 -> 243,
+  #opEndbr1 -> 15,
+  #opEndbr2 -> 30,
+  #opEndbr3 -> 250,
+  #opNop -> 144,
+};
+
+/// Static call-graph node pairing emitted concrete frame size with an optional `@stack(bytes: N)` limit.
+///
+/// ## Fields
+/// - [fn_id]: Dense function index (`0..V-1`).
+/// - [frame_size]: Emitted concrete stack frame bytes from `.text` prologue (`>= 0`).
+/// - [stack_limit]: `@stack(bytes: N)` contract in bytes, or `-1` (`STACK_CFG[#noLimit]`) if unannotated.
+/// - [edge_start]: Inclusive start offset in the flat CSR `callees` array.
+/// - [edge_count]: Number of outgoing static call edges for this function (`>= 0`).
+struct StackFnSpec { fn_id: int, frame_size: int, stack_limit: int, edge_start: int, edge_count: int }
+
+/// Certification summary returned when every `@stack(bytes: N)` contract holds on the call graph.
+///
+/// ## Fields
+/// - [fn_count]: Total functions `V` verified.
+/// - [edge_count]: Total static call edges `E` verified.
+/// - [certified_count]: Number of `@stack(bytes: N)`-annotated functions certified.
+/// - [max_stack_bytes]: Worst-case concrete stack depth across all functions in bytes.
+/// - [worst_fn_id]: Function index attaining [max_stack_bytes].
+struct StackCertReport {
+  fn_count: int,
+  edge_count: int,
+  certified_count: int,
+  max_stack_bytes: int,
+  worst_fn_id: int,
+}
+
+/// Internal CSR reverse-graph container built in `O(V + E)` time for reverse Kahn topological DP.
+local struct RevCsr { rev_off: [int], rev_src: [int] }
+
+/// Reads element [idx] from [xs], returning [fallback] when out of bounds.
+local get_i(xs: [int], idx: int, fallback: int) -> int = xs[idx] else #outOfBounds -> fallback;
+
+/// Reads a signed/unsigned little-endian 32-bit immediate starting at [off] in [code].
+local read_u32_le(code: [int], off: int) -> int {
+  b0 = get_i(code, off, 0);
+  b1 = get_i(code, off + 1, 0);
+  b2 = get_i(code, off + 2, 0);
+  b3 = get_i(code, off + 3, 0);
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+/// Extracts concrete stack-frame bytes allocated by an emitted x86-64 function prologue.
+///
+/// Scans `endbr64`, `nop`, callee-saved `push r64` / `push r8..r15`, `mov rbp, rsp`, `sub rsp, imm8`, and
+/// `sub rsp, imm32` at function entry, returning exact allocated frame bytes.
+///
+/// ## Params
+/// - [code]: Raw emitted x86-64 `.text` bytes (`0..255`).
+///
+/// ## Returns
+/// Non-negative concrete frame allocation in bytes (excluding the 8-byte `call` return address).
+extract_x64_frame_bytes(code: [int]) -> int {
+  n = code.len;
+  loop step {
+    initial .pc = 0;
+    initial .frame = 0;
+    initial .done = false;
+    while pc < n && !done;
+    b0 = get_i(code, pc, 0);
+    b1 = get_i(code, pc + 1, 0);
+    b2 = get_i(code, pc + 2, 0);
+    b3 = get_i(code, pc + 3, 0);
+    is_endbr = pc + 4 <= n
+      && b0 == STACK_CFG[#opEndbr0]
+      && b1 == STACK_CFG[#opEndbr1]
+      && b2 == STACK_CFG[#opEndbr2]
+      && b3 == STACK_CFG[#opEndbr3];
+    is_push_gpr = b0 >= STACK_CFG[#opPushLo] && b0 <= STACK_CFG[#opPushHi];
+    is_push_ext = pc + 2 <= n
+      && b0 == STACK_CFG[#opRexB]
+      && b1 >= STACK_CFG[#opPushLo]
+      && b1 <= STACK_CFG[#opPushHi];
+    is_mov_rbp = pc + 3 <= n
+      && b0 == STACK_CFG[#opRexW]
+      && b1 == STACK_CFG[#opMovRm]
+      && b2 == STACK_CFG[#opModRmRbpRsp];
+    is_sub8 = pc + 4 <= n
+      && b0 == STACK_CFG[#opRexW]
+      && b1 == STACK_CFG[#opSubImm8]
+      && b2 == STACK_CFG[#opModRmSubRsp];
+    is_sub32 = pc + 7 <= n
+      && b0 == STACK_CFG[#opRexW]
+      && b1 == STACK_CFG[#opSubImm32]
+      && b2 == STACK_CFG[#opModRmSubRsp];
+    pc' = if is_endbr { pc + 4 } else if b0 == STACK_CFG[#opNop] { pc + 1 } else if is_push_gpr {
+      pc + 1
+    } else if is_push_ext { pc + 2 } else if is_mov_rbp { pc + 3 } else if is_sub8 {
+      pc + 4
+    } else if is_sub32 { pc + 7 } else { pc };
+    frame' = if is_push_gpr || is_push_ext { frame + STACK_CFG[#slotBytes] } else if is_sub8 {
+      frame + b3
+    } else if is_sub32 { frame + read_u32_le(code, pc + 3) } else { frame };
+    done' = !(is_endbr
+      || b0 == STACK_CFG[#opNop]
+      || is_push_gpr
+      || is_push_ext
+      || is_mov_rbp
+      || is_sub8
+      || is_sub32);
+  }.frame
+}
+
+/// Allocates a dense `[int]` array of length [n] filled with [fill] in `O(n)` time.
+local make_int_array(n: int, fill: int) -> [int] = loop i {
+  initial .arr: [int] = [];
+  while i < n;
+  arr' = arr.push(fill);
+}.arr;
+
+/// Validates structural invariants of all [fns] and CSR [callees] in `O(V + E)` time.
+local validate_graph(fns: [StackFnSpec], callees: [int]) -> #ok
+  | #emptyGraph
+  | #badFrameSize
+  | #badStackLimit
+  | #badEdgeSlice
+  | #badCalleeId {
+  v = fns.len;
+  e = callees.len;
+  if v <= 0 { #emptyGraph } else {
+    dummy = StackFnSpec(fn_id: -1, frame_size: -1, stack_limit: -2, edge_start: -1, edge_count: -1);
+    st = loop i {
+      initial .code = 0;
+      while i < v && code == 0;
+      f = fns[i] else #outOfBounds -> dummy;
+      bad_fn = f.fn_id != i || f.frame_size < 0;
+      bad_lim = f.stack_limit < STACK_CFG[#noLimit];
+      bad_sl = f.edge_start < 0 || f.edge_count < 0 || f.edge_start + f.edge_count > e;
+      code' = if bad_fn { 1 } else if bad_lim { 2 } else if bad_sl { 3 } else { 0 };
+    }.code;
+    if st == 1 { #badFrameSize } else if st == 2 { #badStackLimit } else if st == 3 { #badEdgeSlice } else {
+      bad_edge = loop j {
+        initial .bad = false;
+        while j < e && !bad;
+        dst = get_i(callees, j, -1);
+        bad' = dst < 0 || dst >= v;
+      }.bad;
+      if bad_edge then #badCalleeId else #ok
+    }
+  }
+}
+
+/// Builds the reverse CSR adjacency lists (`callee -> callers`) in `O(V + E)` time.
+local build_rev_csr(fns: [StackFnSpec], callees: [int]) -> RevCsr {
+  v = fns.len;
+  e = callees.len;
+  deg = loop j {
+    initial .d = make_int_array(v, 0);
+    while j < e;
+    dst = get_i(callees, j, 0);
+    cur = get_i(d, dst, 0);
+    d' = d.set(dst, cur + 1) else #outOfBounds -> [];
+  }.d;
+  off_res = loop i {
+    initial .off: [int] = [0];
+    initial .acc = 0;
+    while i < v;
+    next_acc = acc + get_i(deg, i, 0);
+    off' = off.push(next_acc);
+    acc' = next_acc;
+  };
+  rev_off = off_res.off;
+  dummy = StackFnSpec(fn_id: 0, frame_size: 0, stack_limit: -1, edge_start: 0, edge_count: 0);
+  fill_res = loop u {
+    initial .cur = loop i {
+      initial .c: [int] = [];
+      while i < v;
+      c' = c.push(get_i(rev_off, i, 0));
+    }.c;
+    initial .src = make_int_array(e, 0);
+    while u < v;
+    f = fns[u] else #outOfBounds -> dummy;
+    inner = loop k {
+      initial .c = cur;
+      initial .s = src;
+      while k < f.edge_count;
+      dst = get_i(callees, f.edge_start + k, 0);
+      pos = get_i(c, dst, 0);
+      s' = s.set(pos, u) else #outOfBounds -> [];
+      c' = c.set(dst, pos + 1) else #outOfBounds -> [];
+    };
+    cur' = inner.c;
+    src' = inner.s;
+  };
+  RevCsr(rev_off:, rev_src: fill_res.src)
+}
+
+/// Internal result of reverse Kahn topological bottom-up stack-depth DP.
+local struct DpResult { processed: int, dp: [int] }
+
+/// Runs reverse Kahn topological DP in `O(V + E)` time to compute exact worst-case stack bytes.
+local run_reverse_kahn_dp(fns: [StackFnSpec], rev: RevCsr) -> DpResult {
+  v = fns.len;
+  dummy = StackFnSpec(fn_id: 0, frame_size: 0, stack_limit: -1, edge_start: 0, edge_count: 0);
+  init = loop i {
+    initial .rem: [int] = [];
+    initial .q: [int] = [];
+    while i < v;
+    f = fns[i] else #outOfBounds -> dummy;
+    rem' = rem.push(f.edge_count);
+    q' = if f.edge_count == 0 then q.push(i) else q;
+  };
+  res = loop step {
+    initial .q_head = 0;
+    initial .q = init.q;
+    initial .rem = init.rem;
+    initial .cmax = make_int_array(v, 0);
+    initial .dp = make_int_array(v, 0);
+    while q_head < q.len;
+    node = get_i(q, q_head, 0);
+    f = fns[node] else #outOfBounds -> dummy;
+    total = f.frame_size + STACK_CFG[#callRetBytes] + get_i(cmax, node, 0);
+    dp1 = dp.set(node, total) else #outOfBounds -> [];
+    lo = get_i(rev.rev_off, node, 0);
+    hi = get_i(rev.rev_off, node + 1, lo);
+    prop = loop k {
+      initial .r = rem;
+      initial .cm = cmax;
+      initial .qq = q;
+      while k < hi - lo;
+      caller = get_i(rev.rev_src, lo + k, 0);
+      prev_m = get_i(cm, caller, 0);
+      cm' = if total > prev_m { cm.set(caller, total) else #outOfBounds -> [] } else { cm };
+      prev_r = get_i(r, caller, 1);
+      next_r = prev_r - 1;
+      r' = r.set(caller, next_r) else #outOfBounds -> [];
+      qq' = if next_r == 0 then qq.push(caller) else qq;
+    };
+    q_head' = q_head + 1;
+    q' = prop.qq;
+    rem' = prop.r;
+    cmax' = prop.cm;
+    dp' = dp1;
+  };
+  DpResult(processed: res.q_head, dp: res.dp)
+}
+
+/// Certifies `@stack(bytes: N)` contracts against exact concrete worst-case call-graph stack bytes.
+///
+/// Computes `worst_stack(u) = frame_size(u) + 8 + max_{v in callees(u)} worst_stack(v)` across the static
+/// call graph in `O(V + E)` time, rejecting unannotated recursion (`#unannotatedRecursion`) and any
+/// `@stack(bytes: N)` overrun (`#stackOverflow`) fail-closed.
+///
+/// ## Params
+/// - [fns]: Per-function emitted frame sizes, optional `@stack(bytes: N)` limits, and CSR slices.
+/// - [callees]: Flat CSR array of static callee indices.
+///
+/// ## Returns
+/// [StackCertReport] when all contracts hold, or a fail-closed error atom.
+verify_call_graph_stack_depth(fns: [StackFnSpec], callees: [int]) -> StackCertReport
+  | #emptyGraph
+  | #badFrameSize
+  | #badStackLimit
+  | #badEdgeSlice
+  | #badCalleeId
+  | #unannotatedRecursion
+  | #stackOverflow {
+  match validate_graph(fns, callees) {
+    #ok -> {
+      rev = build_rev_csr(fns, callees);
+      dp_res = run_reverse_kahn_dp(fns, rev);
+      v = fns.len;
+      if dp_res.processed != v { #unannotatedRecursion } else {
+        dummy = StackFnSpec(fn_id: 0, frame_size: 0, stack_limit: -1, edge_start: 0, edge_count: 0);
+        chk = loop i {
+          initial .overflow = false;
+          initial .cert_cnt = 0;
+          initial .max_b = 0;
+          initial .worst = 0;
+          while i < v && !overflow;
+          f = fns[i] else #outOfBounds -> dummy;
+          used = get_i(dp_res.dp, i, 0);
+          is_ov = f.stack_limit >= 0 && used > f.stack_limit;
+          overflow' = is_ov;
+          cert_cnt' = if f.stack_limit >= 0 && !is_ov then cert_cnt + 1 else cert_cnt;
+          max_b' = if used > max_b then used else max_b;
+          worst' = if used > max_b then i else worst;
+        };
+        if chk.overflow { #stackOverflow } else {
+          StackCertReport(
+            fn_count: v,
+            edge_count: callees.len,
+            certified_count: chk.cert_cnt,
+            max_stack_bytes: chk.max_b,
+            worst_fn_id: chk.worst,
+          )
+        }
+      }
+    },
+    err -> err,
+  }
+}
+
+/// Linear `O(V + E)` scaling benchmark over a layered DAG of [n] functions (`E = 2n - 3`).
+///
+/// Each function `i` has emitted frame size `16`, calls `i + 1` and `i + 2` when in bounds, and carries an
+/// exact tight `@stack(bytes: (n - i) * 24)` annotation.
+///
+/// ## Params
+/// - [n]: Number of functions in the layered call-graph DAG (`>= 2`).
+///
+/// ## Returns
+/// Certified `max_stack_bytes` (`n * 24`) when verification succeeds, else `0`.
+bench_stack_depth_dag_linear(n: int) -> int {
+  m = if n < 2 then 2 else n;
+  built = loop i {
+    initial .fs: [StackFnSpec] = [];
+    initial .cs: [int] = [];
+    while i < m;
+    start = cs.len;
+    c1 = if i + 1 < m then cs.push(i + 1) else cs;
+    c2 = if i + 2 < m then c1.push(i + 2) else c1;
+    cnt = c2.len - start;
+    budget = (m - i) * 24;
+    spec = StackFnSpec(fn_id: i, frame_size: 16, stack_limit: budget, edge_start: start, edge_count: cnt);
+    fs' = fs.push(spec);
+    cs' = c2;
+  };
+  match verify_call_graph_stack_depth(built.fs, built.cs) {
+    #emptyGraph -> 0,
+    #badFrameSize -> 0,
+    #badStackLimit -> 0,
+    #badEdgeSlice -> 0,
+    #badCalleeId -> 0,
+    #unannotatedRecursion -> 0,
+    #stackOverflow -> 0,
+    rep -> rep.max_stack_bytes,
+  }
+}
+
+/// Flat-array FFI bridge certifying a static call graph and returning worst-case bytes or a negative error.
+///
+/// Returns `max_stack_bytes` (`>= 0`) on certification, or `-1` (`#emptyGraph`), `-2` (`#badFrameSize`), `-3`
+/// (`#badStackLimit`), `-4` (`#badEdgeSlice`), `-5` (`#badCalleeId`), `-6` (`#unannotatedRecursion`), `-7`
+/// (`#stackOverflow`).
+///
+/// ## Params
+/// - [frames]: Per-function concrete emitted frame sizes (`len == V`).
+/// - [limits]: Per-function `@stack(bytes: N)` limits (`-1` for unannotated, `len == V`).
+/// - [starts]: Per-function CSR `edge_start` offsets (`len == V`).
+/// - [counts]: Per-function CSR `edge_count` values (`len == V`).
+/// - [callees]: Flat CSR callee index array (`len == E`).
+///
+/// ## Returns
+/// Certified `max_stack_bytes >= 0`, or a negative fail-closed error code.
+certify_flat_call_graph(frames: [int], limits: [int], starts: [int], counts: [int], callees: [int]) -> int {
+  v = frames.len;
+  fns = loop i {
+    initial .acc: [StackFnSpec] = [];
+    while i < v;
+    spec = StackFnSpec(
+      fn_id: i,
+      frame_size: get_i(frames, i, -1),
+      stack_limit: get_i(limits, i, -2),
+      edge_start: get_i(starts, i, -1),
+      edge_count: get_i(counts, i, -1),
+    );
+    acc' = acc.push(spec);
+  }.acc;
+  match verify_call_graph_stack_depth(fns, callees) {
+    #emptyGraph -> -1,
+    #badFrameSize -> -2,
+    #badStackLimit -> -3,
+    #badEdgeSlice -> -4,
+    #badCalleeId -> -5,
+    #unannotatedRecursion -> -6,
+    #stackOverflow -> -7,
+    rep -> rep.max_stack_bytes,
+  }
+}
+
+/// Deterministic 4-way differential parity entrypoint exercising prologue extraction, DAG certification,
+/// fail-closed stack-overflow rejection, and fail-closed unannotated recursion rejection.
+///
+/// ## Returns
+/// Deterministic checksum (`576`) when all positive and fail-closed negative checks pass.
+main() -> int {
+  // x86-64 prologue: push rbp (0x55); mov rbp, rsp (48 89 e5); push rbx (0x53); sub rsp, 0x38 (48 83 ec 38)
+  prol = [85, 72, 137, 229, 83, 72, 131, 236, 56, 195];
+  f_entry = extract_x64_frame_bytes(prol);
+  // Diamond call graph: 0(72) -> {1(32), 2(48)} -> 3(16); worst = (72+8) + (48+8) + (16+8) = 160.
+  ok_fns = [
+    StackFnSpec(fn_id: 0, frame_size: f_entry, stack_limit: 160, edge_start: 0, edge_count: 2),
+    StackFnSpec(fn_id: 1, frame_size: 32, stack_limit: 64, edge_start: 2, edge_count: 1),
+    StackFnSpec(fn_id: 2, frame_size: 48, stack_limit: 80, edge_start: 3, edge_count: 1),
+    StackFnSpec(fn_id: 3, frame_size: 16, stack_limit: 24, edge_start: 4, edge_count: 0),
+  ];
+  ok_edges = [1, 2, 3, 3];
+  ok_max = match verify_call_graph_stack_depth(ok_fns, ok_edges) {
+    #emptyGraph -> 0,
+    #badFrameSize -> 0,
+    #badStackLimit -> 0,
+    #badEdgeSlice -> 0,
+    #badCalleeId -> 0,
+    #unannotatedRecursion -> 0,
+    #stackOverflow -> 0,
+    rep -> if rep.certified_count == 4 then rep.max_stack_bytes else 0,
+  };
+  // Planted stack-overflow violation: budget 159 < concrete 160 -> must reject fail-closed.
+  ov_fns = [
+    StackFnSpec(fn_id: 0, frame_size: f_entry, stack_limit: 159, edge_start: 0, edge_count: 2),
+    StackFnSpec(fn_id: 1, frame_size: 32, stack_limit: 64, edge_start: 2, edge_count: 1),
+    StackFnSpec(fn_id: 2, frame_size: 48, stack_limit: 80, edge_start: 3, edge_count: 1),
+    StackFnSpec(fn_id: 3, frame_size: 16, stack_limit: 24, edge_start: 4, edge_count: 0),
+  ];
+  ov_rej = match verify_call_graph_stack_depth(ov_fns, ok_edges) { #stackOverflow -> 16, _ -> 0 };
+  // Planted mutual unannotated recursion: 0 -> 1 -> 0 -> must reject fail-closed.
+  rec_fns = [
+    StackFnSpec(fn_id: 0, frame_size: 16, stack_limit: 1024, edge_start: 0, edge_count: 1),
+    StackFnSpec(fn_id: 1, frame_size: 16, stack_limit: 1024, edge_start: 1, edge_count: 1),
+  ];
+  rec_rej = match verify_call_graph_stack_depth(rec_fns, [1, 0]) { #unannotatedRecursion -> 16, _ -> 0 };
+  // Linear DAG of 16 functions: 16 * 24 = 384; total checksum = 160 + 16 + 16 + 384 = 576.
+  ok_max + ov_rej + rec_rej + bench_stack_depth_dag_linear(16)
+}
