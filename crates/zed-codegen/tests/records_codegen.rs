@@ -77,7 +77,7 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         }
         b.set_region_results(root_rs, &[cv])?;
 
-        // 2. Tagged tuple switch (`TupleGet(0)` -> `Eq` across 4 keys -> `br_table`).
+        // 2. Tagged tuple switch (`TupleGet(0)` -> `Eq` across 5 keys -> `.rodata` LUT).
         let (fid_ts, root_ts, pts) = b.begin_function(
             interner.intern("tup_sw"),
             &[ParamSpec::new(unk.clone())],
@@ -86,7 +86,7 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         )?;
         let mut cur_t = root_ts;
         let mut chain_t = Vec::new();
-        for k in 0..4_i64 {
+        for k in 0..5_i64 {
             let (_, e0) = b.emit_prim(cur_t, PrimOp::TupleGet(0), &[pts[0]], unk.clone(), sp)?;
             let (_, ck) =
                 b.emit_const(cur_t, ConstVal::Int(Int::from(k)), bounded_int(k, k), sp)?;
@@ -195,6 +195,12 @@ fn tagged_record_and_tuple_switches_emit_br_table_and_record_ops_reuse_cleanly()
         let tup = rt.heap.alloc_tuple(&[Word::int(2), Word::int(9)])?;
         assert_eq!(jit.call_func(fid_ts, &mut rt, &[tup])?, Word::int(12));
         rt.heap.dec_rc(tup)?;
+        let tup4 = rt.heap.alloc_tuple(&[Word::int(4), Word::int(9)])?;
+        assert_eq!(jit.call_func(fid_ts, &mut rt, &[tup4])?, Word::int(14));
+        rt.heap.dec_rc(tup4)?;
+        let tup_def = rt.heap.alloc_tuple(&[Word::int(99), Word::int(9)])?;
+        assert_eq!(jit.call_func(fid_ts, &mut rt, &[tup_def])?, Word::int(-3));
+        rt.heap.dec_rc(tup_def)?;
 
         let allocs_before = rt.heap.stats().total_allocs;
         let out_rec = jit.call_func(fid_rw, &mut rt, &[Word::atom(tags[1].0), Word::int(1)])?;
@@ -417,4 +423,60 @@ fn else_switch_duplicate_atom_keeps_first_arm_with_zero_leaks() -> TestRes {
     }
     assert_eq!(rt.heap.live_objects(), 0);
     Ok(())
+}
+
+#[test]
+#[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
+fn four_arm_tagged_tuple_switch_emits_branchless_select_cmov() -> TestRes {
+    // SAFETY: Test operates on live Words allocated in this test's RtHeap.
+    unsafe {
+        let mut interner = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let bf = EdgeFact::typed(ZirType::Bool);
+        let unk = EdgeFact::unknown();
+        let (fid, root, pts) = b.begin_function(
+            interner.intern("tup_sw4"),
+            &[ParamSpec::new(unk.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let mut cur = root;
+        let mut chain = Vec::new();
+        for k in 0..4_i64 {
+            let (_, e0) = b.emit_prim(cur, PrimOp::TupleGet(0), &[pts[0]], unk.clone(), sp)?;
+            let (_, ck) = b.emit_const(cur, ConstVal::Int(Int::from(k)), bounded_int(k, k), sp)?;
+            let (_, pr) = b.emit_prim(cur, PrimOp::Eq, &[e0, ck], bf.clone(), sp)?;
+            let (th, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (el, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+            let (_, rv) = b.emit_const(th, ConstVal::Int(Int::from(k + 10)), unk.clone(), sp)?;
+            b.set_region_results(th, &[rv])?;
+            chain.push((cur, pr, el, th));
+            cur = el;
+        }
+        let (_, dv) = b.emit_const(cur, ConstVal::Int(Int::from(-3)), unk.clone(), sp)?;
+        b.set_region_results(cur, &[dv])?;
+        let mut cv = dv;
+        while let Some((ow, pr, el, th)) = chain.pop() {
+            b.set_region_results(el, &[cv])?;
+            cv = b
+                .emit_gamma(ow, pr, &[], &[el, th], std::slice::from_ref(&unk), sp)?
+                .1[0];
+        }
+        b.set_region_results(root, &[cv])?;
+        let m = b.finish();
+        let rc = plan_module_rc(&m)?;
+        let clif = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
+        assert!(clif.contains("select"));
+        let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+        let mut rt = RtContext::default();
+        for (k, want) in [(0, 10), (3, 13), (9, -3)] {
+            let tup = rt.heap.alloc_tuple(&[Word::int(k), Word::int(1)])?;
+            assert_eq!(jit.call_func(fid, &mut rt, &[tup])?, Word::int(want));
+            rt.heap.dec_rc(tup)?;
+        }
+        assert_eq!(rt.heap.live_objects(), 0);
+        Ok(())
+    }
 }

@@ -210,6 +210,12 @@ fn trmc_purity_rejects_untrusted_unknown_and_accepts_typed_total_prims() -> Test
         Ok(b.emit_prim(r, PrimOp::AtomPayload, &[x], f_unk(), sp())?.1)
     })?);
     assert!(!trmc_accepts_post_call_prim(f_unk(), |b, r, x| {
+        Ok(
+            b.emit_prim(r, PrimOp::RecordGet(tag_sym), &[x], f_unk(), sp())?
+                .1,
+        )
+    })?);
+    assert!(!trmc_accepts_post_call_prim(f_unk(), |b, r, x| {
         Ok(b.emit_prim(r, PrimOp::ArrayPush, &[x, x], f_unk(), sp())?.1)
     })?);
     assert!(!trmc_accepts_post_call_prim(f_unk(), |b, r, x| {

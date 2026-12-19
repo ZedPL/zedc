@@ -186,10 +186,21 @@ fn match_trmc_recursive_branch(
     {
         return None;
     }
-    // Any node after `call_nid` (other than `ctor_nid`) is hoisted into Phase 1;
-    // forbid hoisting non-TotalPure operations that could reverse failure order.
+    // Any node after `call_nid` in either the tightened liveness schedule or
+    // original region emission order (other than `ctor_nid`) is hoisted into
+    // Phase 1; forbid hoisting non-TotalPure operations that could reverse
+    // observable failure order even when `rc_liveness` tightened them earlier.
     for &post_nid in &order[call_pos + 1..] {
         if post_nid != ctor_nid && !node_subtree_is_total_pure(module, fid, post_nid) {
+            return None;
+        }
+    }
+    let mut seen_orig_call = false;
+    for &nid in &reg.nodes {
+        if nid == call_nid {
+            seen_orig_call = true;
+        } else if seen_orig_call && nid != ctor_nid && !node_subtree_is_total_pure(module, fid, nid)
+        {
             return None;
         }
     }
