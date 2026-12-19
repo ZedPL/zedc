@@ -1,0 +1,425 @@
+//! Mirrors: crates/zed-rt/src/user_grammar_rt/binary.rs
+
+import rt.user_grammar_full.bitfield.{try_parse_bitfield};
+import rt.user_grammar_full.scalar_codec.{decode_bin_scalar};
+import rt.user_grammar_full.types.{
+  RtEndian,
+  RtFieldPair,
+  RtGExpr,
+  RtGrammarOutcome,
+  RtGrammarProgram,
+  RtGrammarSyntaxError,
+  RtGrammarVal,
+  RtRepeatKind,
+  rt_find_int_field,
+  rt_sort_field_pairs,
+};
+
+/// Child expression slice for a binary rule (`#slice(start, len)` or `#single(expr_idx)`).
+type RuleChildren = #slice(int, int) | #single(int);
+
+/// Returns [RuleChildren] for [rule_idx] in [prog].
+bin_rule_children_for(prog: RtGrammarProgram, rule_idx: int) -> RuleChildren {
+  root = match prog.rules[rule_idx] { #outOfBounds -> 0, r -> r.root_expr };
+  match prog.exprs[root] { #seq(start, len) -> #slice(start, len), _ -> #single(root) }
+}
+
+/// Returns number of child items in [rc].
+bin_rule_children_len(rc: RuleChildren) -> int = match rc { #slice(_, len) -> len, #single(_) -> 1 };
+
+/// Returns child expression index at [idx] in [rc], or `#none`.
+bin_rule_children_get(prog: RtGrammarProgram, rc: RuleChildren, idx: int) -> int | #none = match rc {
+  #slice(start, len) -> if idx >= 0 && idx < len {
+    match prog.children[start + idx] { #outOfBounds -> #none, c -> c }
+  } else { #none },
+  #single(e) -> if idx == 0 then e else #none,
+};
+
+/// Unwraps nested `#item` wrappers in binary mode with cycle guard (`<= exprs.len + 1` steps).
+bin_unwrap_primary(prog: RtGrammarProgram, expr_idx: int, endian: RtEndian) -> (int, RtEndian) | #none {
+  limit = prog.exprs.len + 1;
+  st = loop i {
+    initial .cur = expr_idx;
+    initial .eff = endian;
+    initial .done = false;
+    while i < limit && !done;
+    match prog.exprs[cur] {
+      #item(spec) -> {
+        eff' = match spec.endian { #none -> eff, e -> e };
+        cur' = spec.primary;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  if st.done then (st.cur, st.eff) else #none
+}
+
+/// Selects choice arm [arm_idx] under [expr_idx] in [prog].
+bin_select_choice_arm(prog: RtGrammarProgram, expr_idx: int, arm_idx: int) -> int
+  | #none = match bin_unwrap_primary(prog, expr_idx, #none) {
+  #none -> #none,
+  (leaf, _) -> match prog.exprs[leaf] {
+    #choice(start, len) -> if arm_idx >= 0 && arm_idx < len {
+      match prog.children[start + arm_idx] { #outOfBounds -> #none, c -> c }
+    } else { #none },
+    _ -> #none,
+  },
+};
+
+/// Finds index of [tag_val] in `prog.tags[tags_start..tags_start+tags_len]`, or `-1`.
+bin_find_tag_arm(prog: RtGrammarProgram, tags_start: int, tags_len: int, tag_val: int) -> int = loop i {
+  initial .found = -1;
+  while i < tags_len && found < 0;
+  t = prog.tags[tags_start + i] else #outOfBounds -> tag_val + 1;
+  if t == tag_val {
+    found' = i;
+  };
+}.found;
+
+/// Active `(rule_idx, pos)` entry for cyclic binary rule detection.
+struct ActiveRuleKey { rule_idx: int, pos: int }
+
+/// Checks if `(rule_idx, pos)` is already active in [active].
+local active_contains(active: [ActiveRuleKey], rule_idx: int, pos: int) -> bool = loop i {
+  initial .found = false;
+  while i < active.len && !found;
+  k = active[i] else #outOfBounds -> ActiveRuleKey(rule_idx: -1, pos: -1);
+  found' = k.rule_idx == rule_idx && k.pos == pos;
+}.found;
+
+/// Removes `(rule_idx, pos)` from [active] (`O(1)` at stack top).
+local active_remove(active: [ActiveRuleKey], rule_idx: int, pos: int) -> [ActiveRuleKey] {
+  n = active.len;
+  if n == 0 { active } else {
+    last = active[n - 1] else #outOfBounds -> ActiveRuleKey(rule_idx: -1, pos: -1);
+    if last.rule_idx == rule_idx && last.pos == pos {
+      (rest, _) = active.pop() else #empty -> ([], last);
+      rest
+    } else {
+      loop i {
+        initial .out: [ActiveRuleKey] = [];
+        while i < n;
+        k = active[i] else #outOfBounds -> ActiveRuleKey(rule_idx: -1, pos: -1);
+        out' = if k.rule_idx == rule_idx && k.pos == pos then out else out.push(k);
+      }.out
+    }
+  }
+}
+
+/// Iterative binary parser rule frame.
+struct BinRuleFrame {
+  rule_idx: int,
+  start_pos: int,
+  children: RuleChildren,
+  idx: int,
+  fields: [RtFieldPair],
+  active_cap: int | #none,
+}
+
+/// Iterative binary parser repetition frame (`length(field)`).
+struct BinRepeatFrame { primary: int, endian: RtEndian, remaining: int, last_pos: int, items: [RtGrammarVal] }
+
+/// Worklist frame for iterative binary parsing.
+type BinParseFrame = #rule(BinRuleFrame) | #repeat(BinRepeatFrame);
+
+/// Result of evaluating a binary primary expression.
+type PrimaryStep = #value(RtGrammarVal, int) | #enterRule(int, int) | #err(int, Utf8String);
+
+/// Next frame push returned by `step_parse_item`.
+type ItemPush = #none | #rule(int) | #repeat(BinRepeatFrame);
+
+/// Result of stepping one binary item.
+type StepItemRes = #ok(ItemPush, [RtFieldPair], int | #none, int, int) | #err(int, Utf8String);
+
+/// Returns `true` when `input[pos..]` starts with byte slice [lit].
+local bytes_starts_with(input: [int], pos: int, lit: [int]) -> bool = if pos < 0
+  || pos + lit.len > input.len { false } else {
+  loop i {
+    initial .ok = true;
+    while i < lit.len && ok;
+    ib = input[pos + i] else #outOfBounds -> -1;
+    lb = lit[i] else #outOfBounds -> -2;
+    ok' = ib == lb;
+  }.ok
+};
+
+/// Evaluates a single binary primary expression at [pos] in [input].
+local eval_bin_primary(
+  prog: RtGrammarProgram,
+  expr_idx: int,
+  endian: RtEndian,
+  input: [int],
+  pos: int,
+) -> PrimaryStep = match bin_unwrap_primary(prog, expr_idx, endian) {
+  #none -> #err(pos, "cyclic binary item"),
+  (leaf_idx, eff) -> match prog.exprs[leaf_idx] {
+    #bytesLit(lit) -> if bytes_starts_with(input, pos, lit) { #value(#bytes(lit), pos + lit.len) } else {
+      #err(pos, "bytes literal")
+    },
+    #scalar(sc) -> match decode_bin_scalar(sc, eff, input, pos) {
+      #ok(v, next_pos) -> #value(v, next_pos),
+      #err(ep, msg) -> #err(ep, msg),
+    },
+    #ruleRef(ri) -> #enterRule(ri, pos),
+    _ -> #err(pos, "binary primary"),
+  },
+};
+
+/// Executes one binary rule item at [expr_idx], updating fields/cursor or requesting a child frame.
+local step_parse_item(
+  prog: RtGrammarProgram,
+  expr_idx: int,
+  input: [int],
+  pos: int,
+  bit_off: int,
+  fields: [RtFieldPair],
+  active_cap: int | #none,
+) -> StepItemRes {
+  expr = prog.exprs[expr_idx] else #outOfBounds -> #literal("");
+  match try_parse_bitfield(expr, input, pos, bit_off, fields) {
+    #err(ep, msg) -> #err(ep, msg),
+    #handled(next_fields, next_pos, next_bo) -> #ok(#none, next_fields, active_cap, next_pos, next_bo),
+    #notBitfield -> match expr {
+      #item(spec) -> match spec.length_field_sym {
+        #none -> {
+          target_res: int | #err(int, Utf8String) = match spec.tagged_field_sym {
+            #none -> match spec.repeat { #once -> spec.primary, _ -> #err(pos, "bounded binary repetition") },
+            tag_sym -> match rt_find_int_field(fields, tag_sym) {
+              #none -> #err(pos, "tag field"),
+              tag_val -> {
+                arm_idx = bin_find_tag_arm(prog, spec.tags_start, spec.tags_len, tag_val);
+                if arm_idx < 0 { #err(pos, "valid union tag") } else {
+                  match bin_select_choice_arm(prog, spec.primary, arm_idx) {
+                    #none -> #err(pos, "tagged choice arm"),
+                    t -> t,
+                  }
+                }
+              },
+            },
+          };
+          match target_res {
+            #err(ep, msg) -> #err(ep, msg),
+            target -> match eval_bin_primary(prog, target, spec.endian, input, pos) {
+              #err(ep, msg) -> #err(ep, msg),
+              #value(v, next_pos) -> {
+                next_fields = match spec.capture_sym {
+                  #none -> fields,
+                  sym -> fields.push(RtFieldPair(sym:, val: v)),
+                };
+                #ok(#none, next_fields, active_cap, next_pos, bit_off)
+              },
+              #enterRule(ri, next_pos) -> #ok(#rule(ri), fields, spec.capture_sym, next_pos, bit_off),
+            },
+          }
+        },
+        len_sym -> match rt_find_int_field(fields, len_sym) {
+          #none -> #err(pos, "length field"),
+          count -> if count < 0 { #err(pos, "non-negative length") } else if count == 0 {
+            next_fields = match spec.capture_sym {
+              #none -> fields,
+              sym -> fields.push(RtFieldPair(sym:, val: #list([]))),
+            };
+            #ok(#none, next_fields, active_cap, pos, bit_off)
+          } else {
+            rep = BinRepeatFrame(
+              primary: spec.primary,
+              endian: spec.endian,
+              remaining: count,
+              last_pos: pos,
+              items: [],
+            );
+            #ok(#repeat(rep), fields, spec.capture_sym, pos, bit_off)
+          },
+        },
+      },
+      _ -> match eval_bin_primary(prog, expr_idx, #none, input, pos) {
+        #err(ep, msg) -> #err(ep, msg),
+        #value(_, next_pos) -> #ok(#none, fields, active_cap, next_pos, bit_off),
+        #enterRule(ri, next_pos) -> #ok(#rule(ri), fields, active_cap, next_pos, bit_off),
+      },
+    },
+  }
+}
+
+/// Result of delivering a completed binary value to the parent frame.
+type DeliverRes = #done(RtGrammarVal) | #cont([BinParseFrame]) | #err(int, Utf8String);
+
+/// Delivers parsed value [val] to the top parent frame in [frames].
+local deliver_parsed_val(val: RtGrammarVal, pos: int, frames: [BinParseFrame]) -> DeliverRes {
+  if frames.len == 0 { #done(val) } else {
+    empty_items: [RtGrammarVal] = [];
+    empty_frames: [BinParseFrame] = [];
+    dummy: BinParseFrame = #repeat(
+      BinRepeatFrame(primary: 0, endian: #none, remaining: 0, last_pos: 0, items: empty_items),
+    );
+    (rest, top) = frames.pop() else #empty -> (empty_frames, dummy);
+    match top {
+      #rule(rf) -> {
+        next_fields = match rf.active_cap {
+          #none -> rf.fields,
+          sym -> rf.fields.push(RtFieldPair(sym:, val:)),
+        };
+        #cont(rest.push(#rule(rf with { fields = next_fields, active_cap = #none })))
+      },
+      #repeat(rep) -> {
+        next_items = rep.items.push(val);
+        if rep.remaining > 0 && pos == rep.last_pos { #err(pos, "zero-width binary repetition") } else {
+          #cont(rest.push(#repeat(rep with { items = next_items, last_pos = pos })))
+        }
+      },
+    }
+  }
+}
+
+/// Pushes a new binary rule frame with cycle detection.
+local push_rule_frame(
+  prog: RtGrammarProgram,
+  rule_idx: int,
+  pos: int,
+  frames: [BinParseFrame],
+  active: [ActiveRuleKey],
+) -> ([BinParseFrame], [ActiveRuleKey]) | #err(int, Utf8String) {
+  if active_contains(active, rule_idx, pos) { #err(pos, "cyclic binary rule") } else {
+    rf = BinRuleFrame(
+      rule_idx:,
+      start_pos: pos,
+      children: bin_rule_children_for(prog, rule_idx),
+      idx: 0,
+      fields: [],
+      active_cap: #none,
+    );
+    (frames.push(#rule(rf)), active.push(ActiveRuleKey(rule_idx:, pos:)))
+  }
+}
+
+/// Threaded state for iterative binary parsing.
+struct BinParseState {
+  frames: [BinParseFrame],
+  active: [ActiveRuleKey],
+  pos: int,
+  bit_off: int,
+  result: RtGrammarOutcome | #running,
+}
+
+/// Completes a value delivery on [st] against [input_len].
+local finish_deliver(
+  st: BinParseState,
+  val: RtGrammarVal,
+  input_len: int,
+) -> BinParseState = match deliver_parsed_val(val, st.pos, st.frames) {
+  #done(v) -> {
+    out: RtGrammarOutcome = if st.bit_off == 0 && st.pos == input_len { #ok(v) } else {
+      #syntaxError(RtGrammarSyntaxError(pos: st.pos, expected: "end of bytes"))
+    };
+    st with { frames = [], result = out }
+  },
+  #cont(nf) -> st with { frames = nf },
+  #err(ep, msg) -> st with {
+    frames = [],
+    result = #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+  },
+};
+
+/// Advances one `#rule` frame on [st].
+local step_bin_rule_frame(
+  prog: RtGrammarProgram,
+  input: [int],
+  st: BinParseState,
+  rf: BinRuleFrame,
+) -> BinParseState = match bin_rule_children_get(prog, rf.children, rf.idx) {
+  #none -> {
+    sorted = rt_sort_field_pairs(rf.fields);
+    st1 = st with { active = active_remove(st.active, rf.rule_idx, rf.start_pos) };
+    finish_deliver(st1, #record(sorted), input.len)
+  },
+  item_idx -> match step_parse_item(prog, item_idx, input, st.pos, st.bit_off, rf.fields, rf.active_cap) {
+    #err(ep, msg) -> st with {
+      frames = [],
+      result = #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+    },
+    #ok(push_act, nf, ncap, npos, nbo) -> {
+      f1 = st.frames.push(#rule(rf with { idx = rf.idx + 1, fields = nf, active_cap = ncap }));
+      match push_act {
+        #none -> st with { frames = f1, pos = npos, bit_off = nbo },
+        #repeat(rep) -> st with { frames = f1.push(#repeat(rep)), pos = npos, bit_off = nbo },
+        #rule(ri) -> match push_rule_frame(prog, ri, npos, f1, st.active) {
+          #err(ep, msg) -> st with {
+            frames = [],
+            result = #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+          },
+          (f2, a2) -> st with { frames = f2, active = a2, pos = npos, bit_off = nbo },
+        },
+      }
+    },
+  },
+};
+
+/// Advances one `#repeat` frame on [st].
+local step_bin_repeat_frame(
+  prog: RtGrammarProgram,
+  input: [int],
+  st: BinParseState,
+  rep: BinRepeatFrame,
+) -> BinParseState = if rep.remaining == 0 { finish_deliver(st, #list(rep.items), input.len) } else {
+  rem1 = rep.remaining - 1;
+  match eval_bin_primary(prog, rep.primary, rep.endian, input, st.pos) {
+    #err(ep, msg) -> st with {
+      frames = [],
+      result = #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+    },
+    #value(v, npos) -> if rem1 > 0 && npos == rep.last_pos {
+      st with {
+        frames = [],
+        result = #syntaxError(RtGrammarSyntaxError(pos: npos, expected: "zero-width binary repetition")),
+      }
+    } else {
+      nrep = rep with { remaining = rem1, last_pos = npos, items = rep.items.push(v) };
+      st with { frames = st.frames.push(#repeat(nrep)), pos = npos }
+    },
+    #enterRule(ri, npos) -> {
+      f1 = st.frames.push(#repeat(rep with { remaining = rem1 }));
+      match push_rule_frame(prog, ri, npos, f1, st.active) {
+        #err(ep, msg) -> st with {
+          frames = [],
+          result = #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+        },
+        (f2, a2) -> st with { frames = f2, active = a2, pos = npos },
+      }
+    },
+  }
+};
+
+/// Parses binary wire [input] under [rule_idx] in [prog] strictly iteratively.
+parse_bytes_impl(prog: RtGrammarProgram, rule_idx: int, input: [int]) -> RtGrammarOutcome {
+  if rule_idx < 0 || rule_idx >= prog.rules.len { #invalid } else {
+    match push_rule_frame(prog, rule_idx, 0, [], []) {
+      #err(ep, msg) -> #syntaxError(RtGrammarSyntaxError(pos: ep, expected: msg)),
+      (init_frames, init_active) -> {
+        dummy = #repeat(BinRepeatFrame(primary: 0, endian: #none, remaining: 0, last_pos: 0, items: []));
+        init_st = BinParseState(
+          frames: init_frames,
+          active: init_active,
+          pos: 0,
+          bit_off: 0,
+          result: #running,
+        );
+        final_st = loop {
+          initial .st = init_st;
+          while match st.result { #running -> st.frames.len > 0, _ -> false };
+          (rest, top) = st.frames.pop() else #empty -> ([], dummy);
+          st1 = st with { frames = rest };
+          st' = match top {
+            #rule(rf) -> step_bin_rule_frame(prog, input, st1, rf),
+            #repeat(rep) -> step_bin_repeat_frame(prog, input, st1, rep),
+          };
+        }.st;
+        match final_st.result {
+          #running -> #syntaxError(RtGrammarSyntaxError(pos: final_st.pos, expected: "binary rule")),
+          o -> o,
+        }
+      },
+    }
+  }
+}
