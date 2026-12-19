@@ -234,3 +234,122 @@ fn bridges_attached_stream_plan_into_fused_push_pull() {
     assert!(out.cert.verify(&out.report));
     let _ = ZirModule::new();
 }
+
+/// Bug #17 regression: when `init_acc` is a constant carrying a singleton
+/// interval domain (e.g. `0..=0`), `lower_one_pipeline` must take `acc_facts`
+/// from `consumer.acc_params` (widened loop-carried fact) rather than copying
+/// the singleton `init_acc` domain onto the fused `Theta` and outer `Gamma`.
+#[test]
+fn fused_theta_preserves_widened_acc_fact_not_singleton_init_domain() {
+    use zed_zir::{DomainSummary, IntInterval, NodeKind, RegionKind, validate_module};
+
+    let mut interner = Interner::new();
+    let mut mb = ModuleBuilder::new();
+    let (fid, body, _) = mb
+        .begin_function(interner.intern("fold_dom"), &[], true, sp())
+        .unwrap();
+    let zero_dom = fi().with_domain(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(0_i64),
+        Int::from(0_i64),
+    )));
+    let (_, s) = mb
+        .emit_const(
+            body,
+            ConstVal::Int(Int::from(0_i64)),
+            zero_dom.clone(),
+            sp(),
+        )
+        .unwrap();
+    let (_, e) = mb
+        .emit_const(body, ConstVal::Int(Int::from(10_i64)), fi(), sp())
+        .unwrap();
+    let rf = EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int)));
+    let (_, rng) = mb
+        .emit_prim(
+            body,
+            PrimOp::RangeMake { inclusive: false },
+            &[s, e],
+            rf,
+            sp(),
+        )
+        .unwrap();
+    let (_, rlen) = mb
+        .emit_prim(body, PrimOp::RangeLen, &[rng], fi(), sp())
+        .unwrap();
+    let (_, init_acc) = mb
+        .emit_const(body, ConstVal::Int(Int::from(0_i64)), zero_dom, sp())
+        .unwrap();
+    let (tb, tp) = mb
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(fi()), ParamSpec::new(fi())],
+        )
+        .unwrap();
+    let (_, elem) = mb
+        .emit_prim(tb, PrimOp::RangeGet, &[rng, tp[0]], fi(), sp())
+        .unwrap();
+    let (_, next_acc) = mb
+        .emit_prim(tb, PrimOp::Add, &[tp[1], elem], fi(), sp())
+        .unwrap();
+    let (_, one) = mb
+        .emit_const(tb, ConstVal::Int(Int::from(1_i64)), fi(), sp())
+        .unwrap();
+    let (_, next_i) = mb
+        .emit_prim(tb, PrimOp::Add, &[tp[0], one], fi(), sp())
+        .unwrap();
+    let (_, cont) = mb
+        .emit_prim(
+            tb,
+            PrimOp::Lt,
+            &[next_i, rlen],
+            EdgeFact::typed(ZirType::Bool),
+            sp(),
+        )
+        .unwrap();
+    mb.set_region_results(tb, &[cont, next_i, next_acc])
+        .unwrap();
+    let (_, touts) = mb
+        .emit_theta(body, tb, &[s, init_acc], &[fi(), fi()], sp())
+        .unwrap();
+    mb.set_region_results(body, &[touts[1]]).unwrap();
+    mb.set_entry(fid);
+    let m = mb.finish();
+    validate_module(&m).unwrap();
+
+    let out = fuse_stream_pipelines(&m, &StreamBridgeConfig::default()).unwrap();
+    assert_eq!(out.report.fused_sites.len(), 1);
+    validate_module(&out.module).unwrap();
+
+    // Outer Gamma result and fused Theta acc param/output must NOT carry `[0..=0]`.
+    let root_res = out
+        .module
+        .regions
+        .get(out.module.funcs.get(fid).unwrap().body)
+        .unwrap()
+        .results[0];
+    assert!(
+        out.module
+            .edge_fact(root_res)
+            .and_then(|f| f.domain.as_ref())
+            .is_none(),
+        "fused outer Gamma output leaked singleton init_acc domain"
+    );
+    for (nid, node) in out.module.nodes.iter_enumerated() {
+        if let NodeKind::Theta { body: tbody } = node.kind {
+            let acc_p = out.module.regions.get(tbody).unwrap().params[1];
+            let acc_out = out.module.node_outputs(nid).unwrap()[1];
+            assert!(
+                out.module
+                    .edge_fact(acc_p)
+                    .and_then(|f| f.domain.as_ref())
+                    .is_none()
+            );
+            assert!(
+                out.module
+                    .edge_fact(acc_out)
+                    .and_then(|f| f.domain.as_ref())
+                    .is_none()
+            );
+        }
+    }
+}

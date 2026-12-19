@@ -55,9 +55,10 @@ fn lower_one_pipeline(
         .iter()
         .map(|&v| batch.resolve(v))
         .collect();
-    let acc_facts: Vec<EdgeFact> = init_accs
+    let acc_facts: Vec<EdgeFact> = consumer
+        .acc_params
         .iter()
-        .map(|&v| module.edge_fact(v).cloned().unwrap_or_default())
+        .map(|&ap| module.edge_fact(ap).cloned().unwrap_or_default())
         .collect();
 
     let (empty_rid, _) = batch.create_region(module, RegionKind::GammaBranch, &[]);

@@ -166,7 +166,8 @@ fn emit_commuted_discard_reindex(
     } else {
         batch.resolve(d_in[1])
     };
-    let f_fact = module.edge_fact(f_val).cloned().unwrap_or_default();
+    let f_fact =
+        super::group_d2::discard_side_fact(module.edge_fact(f_val).cloned().unwrap_or_default());
     let (new_d_nid, new_d_out) = batch.emit_prim(
         module,
         rid,

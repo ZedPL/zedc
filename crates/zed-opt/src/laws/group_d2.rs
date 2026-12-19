@@ -195,7 +195,7 @@ fn resolve_pushdown_preds(
     Some((pl, pr))
 }
 
-fn discard_side_fact(mut fact: EdgeFact) -> EdgeFact {
+pub(crate) fn discard_side_fact(mut fact: EdgeFact) -> EdgeFact {
     if let ZirType::Array(v) | ZirType::Range(v) = &fact.ty {
         fact.ty = ZirType::Map(Box::new(ZirType::Int), v.clone());
     }

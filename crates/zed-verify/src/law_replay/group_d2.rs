@@ -116,7 +116,7 @@ fn try_pushdown_one(
     batch.mark_covered_pair(n_disc, m.n_join);
 }
 
-fn discard_side_fact(mut fact: EdgeFact) -> EdgeFact {
+pub(crate) fn discard_side_fact(mut fact: EdgeFact) -> EdgeFact {
     if let ZirType::Array(v) | ZirType::Range(v) = &fact.ty {
         fact.ty = ZirType::Map(Box::new(ZirType::Int), v.clone());
     }

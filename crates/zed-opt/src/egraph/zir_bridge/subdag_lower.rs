@@ -215,6 +215,17 @@ pub fn splice_extracted_subdags_into_module(
     Ok(compacted)
 }
 
+fn resolve_subst(subst: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    let limit = subst.len();
+    for _ in 0..limit {
+        match subst.get(&v).copied() {
+            Some(next) if next != v => v = next,
+            _ => break,
+        }
+    }
+    v
+}
+
 fn mark_dead_pure_nodes_in_region(
     module: &ZirModule,
     rid: RegionId,
@@ -224,7 +235,7 @@ fn mark_dead_pure_nodes_in_region(
     let Some(reg) = module.regions.get(rid) else {
         return;
     };
-    let resolve = |v: ValueId| subst.get(&v).copied().unwrap_or(v);
+    let resolve = |v: ValueId| resolve_subst(subst, v);
     let mut live: FastHashSet<ValueId> = reg.results.iter().map(|&v| resolve(v)).collect();
     let mut nested = Vec::new();
     for &nid in &reg.nodes {
@@ -293,6 +304,16 @@ fn collect_child_regions(module: &ZirModule, kind: &NodeKind, out: &mut Vec<Regi
             }
             out.extend(default_arm);
         }
+        NodeKind::ParFork { branches, .. } => {
+            out.extend_from_slice(module.par_fork_branches(branches).unwrap_or(&[]));
+        }
+        NodeKind::DagSchedule { chunks, .. } => {
+            out.extend_from_slice(module.dag_schedule_chunks(chunks).unwrap_or(&[]));
+        }
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "subdag_lower_tests.rs"]
+mod tests;

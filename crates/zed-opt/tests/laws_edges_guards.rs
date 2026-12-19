@@ -396,3 +396,100 @@ fn port_read_swap_and_non_matching_law_refusals() -> TestResult {
     }
     Ok(())
 }
+
+/// Bug #18 regression: Law 5 (`DiscardReindexCommutation`) commuting `Discard`
+/// below `Reindex` over a `Range(Int)` (or `Array(Int)`) must type the new
+/// `Discard` output as `Map(Int, Int)` (its runtime `PMap` carrier), never
+/// `Range(Int)`, and stay in exact α-hash lockstep with `zed-verify::law_replay`.
+#[test]
+fn law05_discard_reindex_commutation_on_range_produces_map_fact() -> TestResult {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let f_rng = EdgeFact::typed(ZirType::Range(Box::new(ZirType::Int)));
+    let f_bool = EdgeFact::typed(ZirType::Bool);
+    let (fid, root, ps) = b.begin_function(
+        interner.intern("disc_reidx_range"),
+        &[ParamSpec::new(f_rng)],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let k_fn = emit_id_lam(&mut b, root)?;
+    let v_fn = emit_id_lam(&mut b, root)?;
+    let (pb, pps) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+    let (_, c0) = b.emit_const(pb, ConstVal::Int(Int::from(0)), f_int(), sp())?;
+    let (_, gt) = b.emit_prim(pb, PrimOp::Gt, &[pps[0], c0], f_bool, sp())?;
+    b.set_region_results(pb, &[gt])?;
+    let (_, pred) = b.emit_lambda(
+        root,
+        pb,
+        1,
+        1,
+        &[],
+        EdgeFact::typed(ZirType::Function {
+            params: vec![ZirType::Int],
+            results: vec![ZirType::Bool],
+        }),
+        sp(),
+    )?;
+    let (rn, rv) = b.emit_prim(
+        root,
+        PrimOp::Reindex,
+        &[ps[0], k_fn, v_fn],
+        f_map_int(),
+        sp(),
+    )?;
+    let (dn, dv) = b.emit_prim(root, PrimOp::Discard, &[rv, pred], f_map_int(), sp())?;
+    b.set_region_results(root, &[dv])?;
+    let mut module = b.finish();
+    module.remaps.push(NodeRemapInfo {
+        node: rn,
+        op: zed_zir::ZirRemapOp::Reindex {
+            move_kind: RemapMoveKind::Repack,
+            has_val_fn: true,
+        },
+        cert: Some(affine_cert(&interner)),
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    });
+    module.remaps.push(NodeRemapInfo {
+        node: dn,
+        op: zed_zir::ZirRemapOp::Discard { top_down: false },
+        cert: None,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+    });
+    let res = apply_law(
+        &module,
+        &interner,
+        AlgebraLawId::DiscardReindexCommutation,
+        &LawConfig::release(),
+    )?;
+    assert_eq!(res.stats.rewrites_applied, 1);
+    zed_verify::replay_law_cert(
+        &module,
+        &res.module,
+        &res.cert,
+        &interner,
+        &zed_verify::LawReplayContext::default(),
+    )?;
+    let mut saw_discard = false;
+    for (nid, node) in res.module.nodes.iter_enumerated() {
+        if node.kind == zed_zir::NodeKind::Prim(PrimOp::Discard) {
+            saw_discard = true;
+            let out_v = res.module.node_outputs(nid).unwrap()[0];
+            assert_eq!(
+                res.module.edge_fact(out_v).map(|f| &f.ty),
+                Some(&ZirType::Map(
+                    Box::new(ZirType::Int),
+                    Box::new(ZirType::Int),
+                )),
+                "commuted Discard over Range must be typed Map(Int, Int), not Range(Int)"
+            );
+        }
+    }
+    assert!(saw_discard, "expected commuted Discard node");
+    Ok(())
+}

@@ -116,7 +116,8 @@ fn try_commute_discard_reindex(
     } else {
         batch.resolve(m.d_in[1])
     };
-    let f_fact = module.edge_fact(f_val).cloned().unwrap_or_default();
+    let f_fact =
+        super::group_d2::discard_side_fact(module.edge_fact(f_val).cloned().unwrap_or_default());
     let (new_d_nid, new_d_out) =
         batch.emit_prim(module, site_d, PrimOp::Discard, &[f_val, new_pred], f_fact);
     module.remaps.push(NodeRemapInfo {
