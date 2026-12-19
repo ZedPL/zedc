@@ -68,6 +68,11 @@ const SUITE_CASES: &[(&str, &str, &str)] = &[
         "int:39",
         "test_pmu_kernels_smoke",
     ),
+    (
+        "t06_extended_text_rc_spec_oracles.zed",
+        "int:42",
+        "test_text_codec_multi_const_and_prim_roundtrip,test_alpha_hash_func_export_and_const_sensitivity,test_tree_shake_entry_only_vs_exported_delta,test_rc_spec_digest_and_demotion_lattice_bounds",
+    ),
 ];
 
 fn repo_root() -> PathBuf {
@@ -256,7 +261,7 @@ fn test_01_hygiene_canon_fmt_and_pure_zed_test_blocks() -> TestRes {
     let dir = root.join(SUITE_REL);
     assert!(dir.join("zed.manifest").is_file(), "missing zed.manifest");
     let files = discover_zed_files(&dir)?;
-    assert_eq!(files.len(), 7, "expected 7 .zed files");
+    assert_eq!(files.len(), 8, "expected 8 .zed files");
     for path in &files {
         verify_file_hygiene(&root, path)?;
     }
@@ -305,7 +310,7 @@ fn test_01_hygiene_canon_fmt_and_pure_zed_test_blocks() -> TestRes {
             "{file}: heap leak/poison"
         );
     }
-    assert_eq!(total, 19, "expected 19 pure-Zed test cases");
+    assert_eq!(total, 23, "expected 23 pure-Zed test cases");
     Ok(())
 }
 
@@ -344,13 +349,14 @@ fn test_03_rust_oracle_agreement_zir_and_tcb_cert() -> TestRes {
         "import verify.cert_codec.{codec_encode_verify_cert, decode_verify_cert};\n",
         "import verify.cert_validate.{replay_linear_witnesses, validate_verify_cert};\n",
         "import zir.codec_bin.{decode_binary, encode_binary};\n",
+        "import zir.codec_text.{encode_text};\n",
         "import zir.hash.{alpha_hash_module};\n",
         "import zir.tree_shake.{tree_shake_module_with_interner, ts_roots_entry_and_exported};\n",
         "import zir_builders.{bytes_eq};\n",
     );
     let body = concat!(
         "  z_ok = match decode_binary(rz, interner_new()) { #err(_) -> false, (it1, m1) -> ",
-        "match encode_binary(m1, it1) { #err(_) -> false, bs -> bytes_eq(bs, rz) } && ",
+        "match encode_binary(m1, it1) { #err(_) -> false, bs -> bytes_eq(bs, rz) } && match encode_text(m1, it1) { #err(_) -> false, tx -> tx == wt } && ",
         "match alpha_hash_module(m1, it1) { #err(_) -> false, d -> bytes_eq(d.bytes, wd) } && ",
         "match tree_shake_module_with_interner(m1, ts_roots_entry_and_exported(), it1) { #err(_) -> false, ",
         "#ok((ms, st)) -> st.funcs_after == 2 && match alpha_hash_module(ms, it1) { #err(_) -> false, ds -> bytes_eq(ds.bytes, wsd) } } };\n",
@@ -359,6 +365,9 @@ fn test_03_rust_oracle_agreement_zir_and_tcb_cert() -> TestRes {
         "&& match replay_linear_witnesses(c1) { #ok(_) -> true, #err(_) -> false } };\n",
         "  if z_ok && c_ok { 42 } else { 0 }\n}\n",
     );
+    let mut oit = zed_intern::Interner::new();
+    let om = zed_zir::decode_binary(&bin, &mut oit)?;
+    let wt = format!("{:?}", zed_zir::encode_text(&om, &oit)?);
     let (rz, wd, wsd, rc) = (
         bytes_lit(&bin),
         bytes_lit(&dig),
@@ -366,7 +375,7 @@ fn test_03_rust_oracle_agreement_zir_and_tcb_cert() -> TestRes {
         bytes_lit(&cert),
     );
     let src = format!(
-        "{imports}main() -> int {{\n  rz = {rz}; wd = {wd}; wsd = {wsd}; rc = {rc};\n{body}"
+        "{imports}main() -> int {{\n  rz = {rz}; wt = {wt}; wd = {wd}; wsd = {wsd}; rc = {rc};\n{body}"
     );
     let staged = StagedSuite::new("oracle")?;
     let probe = staged.root.join("oracle_probe.zed");
