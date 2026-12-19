@@ -1,0 +1,472 @@
+//! Associative-Accumulator Tail-Recursion Elimination (`TRE`) with 1-Level Base-Case Specialization.
+//!
+//! Mirrors: crates/zed-opt/src/assoc_tre.rs Mirrors: crates/zed-opt/src/assoc_tre_lower.rs
+//!
+//! Transforms pure single-function linear recursion of the form
+//! `f(x) = base(x) ? b(x) : term(x) (+) f(step(x))` (and commutative `f(step(x)) (+) term(x)`) into a
+//! structured `Theta` accumulator loop whenever `(+)` is a statically certified exact associative monoid
+//! (`+`, `*`, `&`, `|`, `^` on `Int`/`Rat`, rejecting non-associative floats).
+
+import opt.fold_plan.{FoldCarrier, MonoidOp, MonoidSpec, classify_monoid};
+import opt.fold_plan_zir_map.{carrier_of, monoid_op_of, zir_init_is_identity};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ops.{PrimOp};
+import zir.validate.{validate_module};
+
+/// Default upper bound on total ZIR nodes per candidate function.
+DEFAULT_MAX_ASSOC_TRE_NODES: int = 512;
+
+/// Configuration for [assoc_tre_module] and [assoc_tre_module_validated].
+struct AssocTreConfig { max_func_nodes: int, specialize_base_level: bool }
+
+/// Summary counters returned by [assoc_tre_module] and [assoc_tre_module_validated].
+struct AssocTreStats { funcs_lowered: int, base_specialized: int, identity_elided: int }
+
+/// Analyzed associative-TRE plan for a single candidate function.
+struct AssocTrePlan {
+  func_id: int,
+  gamma_nid: int,
+  branch0: int,
+  branch1: int,
+  base_bi: int,
+  self_call_nid: int,
+  comb_nid: int,
+  term_val: int,
+  base_res: int,
+  prim_op: PrimOp,
+  spec: MonoidSpec,
+  base_is_identity: bool,
+}
+
+/// Output bundle returned by [assoc_tre_module_validated].
+struct AssocTreResult { module: ZirModule, stats: AssocTreStats, plans: [AssocTrePlan] }
+
+/// Result of validated [assoc_tre_module].
+type AssocTreRes = #ok(AssocTreResult) | #err(ZirError);
+
+/// Internal analyzed recursive combiner match.
+local struct RecCombiner {
+  self_call_nid: int,
+  comb_nid: int,
+  term_val: int,
+  prim_op: PrimOp,
+  spec: MonoidSpec,
+}
+
+/// Returns node input value IDs or empty list on missing node.
+local node_ins(m: ZirModule, nid: int) -> [int] = match zir_node_inputs(m, nid) {
+  #some(v) -> v,
+  #none -> [],
+};
+
+/// Returns node output value IDs or empty list on missing node.
+local node_outs(m: ZirModule, nid: int) -> [int] = match zir_node_outputs(m, nid) {
+  #some(v) -> v,
+  #none -> [],
+};
+
+/// Default Release-mode configuration (`max_func_nodes = 512`, `specialize_base_level = true`).
+assoc_tre_config_release() -> AssocTreConfig = AssocTreConfig(
+  max_func_nodes: DEFAULT_MAX_ASSOC_TRE_NODES,
+  specialize_base_level: true,
+);
+
+/// Empty [AssocTreStats].
+assoc_tre_stats_empty() -> AssocTreStats = AssocTreStats(
+  funcs_lowered: 0,
+  base_specialized: 0,
+  identity_elided: 0,
+);
+
+/// Returns `true` iff [op] is one of the 5 supported exact associative monoid operators.
+assoc_tre_supported_monoid_op(op: MonoidOp) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [m] contains side tables that block whole-function TRE lowering.
+assoc_tre_has_blocking_tables(m: ZirModule) -> bool = m.patch_plans.len > 0
+  || m.splice_plans.len > 0
+  || m.stream_plans.len > 0
+  || m.par_fork_plans.len > 0
+  || m.keypaths.len > 0
+  || m.remaps.len > 0
+  || m.tier_variants.len > 0
+  || m.ad_sites.len > 0
+  || m.theta_plans.len > 0
+  || m.frame_plans.len > 0;
+
+/// Returns `true` iff [xs] contains [fid].
+local contains_id(xs: [int], fid: int) -> bool = loop i {
+  initial .hit = false;
+  while !hit && i < xs.len;
+  hit' = (xs[i] else #outOfBounds -> -1) == fid;
+}.hit;
+
+/// Returns `true` iff function [fid] is protected from TRE transformation.
+local is_protected_func(m: ZirModule, fid: int) -> bool {
+  in_intr = loop i {
+    initial .hit = false;
+    while !hit && i < m.intrinsics.len;
+    hit' = match m.intrinsics[i] else #outOfBounds -> #none { #none -> false, t -> t.func == fid };
+  }.hit;
+  in_ffi = loop i {
+    initial .hit = false;
+    while !hit && i < m.foreign_imports.len;
+    hit' = match m.foreign_imports[i] else #outOfBounds -> #none { #none -> false, imp -> imp.func == fid };
+  }.hit;
+  in_la = loop i {
+    initial .hit = false;
+    while !hit && i < m.linalg_tags.len;
+    hit' = match m.linalg_tags[i] else #outOfBounds -> #none { #none -> false, t -> t.func == fid };
+  }.hit;
+  contains_id(m.cryptosafe_funcs, fid) || contains_id(m.memoized_funcs, fid) || in_intr || in_ffi || in_la
+}
+
+/// Checks whether all outputs of node [nid] carry `#pure` edge facts.
+local outputs_are_pure(m: ZirModule, nid: int) -> bool {
+  outs = node_outs(m, nid);
+  loop i {
+    initial .ok = true;
+    while ok && i < outs.len;
+    ov = outs[i] else #outOfBounds -> -1;
+    ok' = match zir_edge_fact(m, ov) { #some(ef) -> ef.purity == #pure, #none -> false };
+  }.ok
+}
+
+/// Classifies a single node for self-call counting: returns `(ok, add_calls, extra_nodes)`.
+local step_self_call_node(m: ZirModule, nid: int, fid: int) -> (bool, int, [int]) = match m.nodes[nid]
+  else #outOfBounds -> #none {
+  #none -> (false, 0, []),
+  nd -> match nd.kind {
+    #constVal(_) -> (true, 0, []),
+    #loadParam(_) -> (true, 0, []),
+    #returnNode -> (true, 0, []),
+    #prim(_) -> (true, 0, []),
+    #gamma(brs) -> {
+      bs: [int] = match zir_region_pool_slice(m, brs) { #some(v) -> v, #none -> [] };
+      pushed: [int] = loop bi {
+        initial .acc: [int] = [];
+        while bi < bs.len;
+        brid = bs[bi] else #outOfBounds -> -1;
+        acc' = match m.regions[brid] else #outOfBounds -> #none { #none -> acc, r -> acc ++ r.nodes };
+      }.acc;
+      (true, 0, pushed)
+    },
+    #apply(tgt) -> match tgt {
+      #direct(t) -> if t == fid { (true, 1, []) } else { (false, 0, []) },
+      _ -> (false, 0, []),
+    },
+    _ -> (false, 0, []),
+  },
+};
+
+/// Counts direct self-calls to [fid] in [roots], enforcing purity and [max_nodes] budget.
+local count_self_calls_in_nodes(m: ZirModule, roots: [int], fid: int, start_nodes: int, max_nodes: int) -> (
+  bool,
+  int,
+  int,
+) {
+  st = loop {
+    initial .stack: [int] = roots;
+    initial .calls = 0;
+    initial .total = start_nodes;
+    initial .ok = true;
+    while ok && stack.len > 0;
+    top = stack.len - 1;
+    nid = stack[top] else #outOfBounds -> -1;
+    rest: [int] = for j in 0..<top { stack[j] else #outOfBounds -> -1 };
+    ntotal = total + 1;
+    (step_ok, add_c, extra) = if ntotal > max_nodes || nid < 0 || !outputs_are_pure(m, nid) {
+      (false, 0, [])
+    } else { step_self_call_node(m, nid, fid) };
+    ok' = step_ok;
+    calls' = calls + add_c;
+    total' = ntotal;
+    stack' = rest ++ extra;
+  };
+  (st.ok, st.calls, st.total)
+}
+
+/// Finds a tail two-way `Gamma` whose sole output equals [ret_val].
+local find_tail_two_way_gamma(m: ZirModule, body_rid: int, ret_val: int) -> (
+  bool,
+  int,
+  int,
+  int,
+  int,
+) = match m.regions[body_rid] else #outOfBounds -> #none {
+  #none -> (false, -1, 0, -1, -1),
+  body -> {
+    found = loop {
+      initial .idx = body.nodes.len - 1;
+      initial .hit = -1;
+      initial .pos = 0;
+      while hit < 0 && idx >= 0;
+      nid = body.nodes[idx] else #outOfBounds -> -1;
+      is_ret = match m.nodes[nid] else #outOfBounds -> #none {
+        #none -> false,
+        nd -> match nd.kind { #returnNode -> true, _ -> false },
+      };
+      hit' = if is_ret { -1 } else { nid };
+      pos' = if is_ret { pos } else { idx };
+      idx' = idx - 1;
+    };
+    match m.nodes[found.hit] else #outOfBounds -> #none {
+      #none -> (false, -1, 0, -1, -1),
+      gnd -> match gnd.kind {
+        #gamma(brs) -> {
+          bs: [int] = match zir_region_pool_slice(m, brs) { #some(v) -> v, #none -> [] };
+          outs = node_outs(m, found.hit);
+          if bs.len == 2 && outs.len == 1 && (outs[0] else #outOfBounds -> -1) == ret_val {
+            b0 = bs[0] else #outOfBounds -> -1;
+            b1 = bs[1] else #outOfBounds -> -1;
+            (true, found.hit, found.pos, b0, b1)
+          } else { (false, -1, 0, -1, -1) }
+        },
+        _ -> (false, -1, 0, -1, -1),
+      },
+    }
+  },
+};
+
+/// Counts direct uses of [target] in [root_rid] and nested `Gamma` branches.
+local count_value_uses_in_region(m: ZirModule, root_rid: int, target: int) -> int {
+  st = loop {
+    initial .stack: [int] = [root_rid];
+    initial .uses = 0;
+    while stack.len > 0;
+    top = stack.len - 1;
+    rid = stack[top] else #outOfBounds -> -1;
+    rest: [int] = for j in 0..<top { stack[j] else #outOfBounds -> -1 };
+    match m.regions[rid] else #outOfBounds -> #none {
+      #none -> {
+        stack' = rest;
+      },
+      reg -> {
+        inner = loop i {
+          initial .u = uses;
+          initial .st2: [int] = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          ins = node_ins(m, nid);
+          nu = loop k {
+            initial .c = u;
+            while k < ins.len;
+            c' = c + if (ins[k] else #outOfBounds -> -1) == target { 1 } else { 0 };
+          }.c;
+          nst: [int] = match m.nodes[nid] else #outOfBounds -> #none {
+            #none -> st2,
+            nd -> match nd.kind {
+              #gamma(brs) -> st2 ++ match zir_region_pool_slice(m, brs) { #some(v) -> v, #none -> [] },
+              _ -> st2,
+            },
+          };
+          u' = nu;
+          st2' = nst;
+        };
+        stack' = inner.st2;
+        uses' = inner.u;
+      },
+    }
+  };
+  st.uses
+}
+
+/// Finds the top-level direct self-call node in [rec_rid] (`-1` if absent).
+local find_top_level_self_call(m: ZirModule, rec_rid: int, fid: int) -> int = match m.regions[rec_rid]
+  else #outOfBounds -> #none {
+  #none -> -1,
+  reg -> loop i {
+    initial .hit = -1;
+    while hit < 0 && i < reg.nodes.len;
+    nid = reg.nodes[i] else #outOfBounds -> -1;
+    is_self = match m.nodes[nid] else #outOfBounds -> #none {
+      #none -> false,
+      nd -> match nd.kind { #apply(tgt) -> match tgt { #direct(t) -> t == fid, _ -> false }, _ -> false },
+    };
+    hit' = if is_self { nid } else { -1 };
+  }.hit,
+};
+
+/// Matches combiner node [comb_nid] against exact associative monoid rules.
+local match_combiner_node(
+  m: ZirModule,
+  rec_rid: int,
+  sc: int,
+  comb_nid: int,
+  rec_val: int,
+  carrier: FoldCarrier,
+) -> #none | #some(RecCombiner) = match m.nodes[comb_nid] else #outOfBounds -> #none {
+  #none -> #none,
+  cnd -> match cnd.kind {
+    #prim(prim_op) -> match monoid_op_of(prim_op) {
+      #noMonoidOp -> #none,
+      mop -> if !assoc_tre_supported_monoid_op(mop) { #none } else {
+        match classify_monoid(mop, carrier) {
+          #unsupportedCombiner(_, _) -> #none,
+          #policyRejected(_, _, _, _) -> #none,
+          #carrierMismatch(_, _) -> #none,
+          spec -> if !spec.props.associative || !spec.props.exact { #none } else {
+            cins = node_ins(m, comb_nid);
+            if cins.len != 2 || count_value_uses_in_region(m, rec_rid, rec_val) != 1 { #none } else {
+              c0 = cins[0] else #outOfBounds -> -1;
+              c1 = cins[1] else #outOfBounds -> -1;
+              if c1 == rec_val && c0 != rec_val {
+                #some(RecCombiner(self_call_nid: sc, comb_nid:, term_val: c0, prim_op:, spec:))
+              } else if c0 == rec_val && c1 != rec_val && spec.props.commutative {
+                #some(RecCombiner(self_call_nid: sc, comb_nid:, term_val: c1, prim_op:, spec:))
+              } else { #none }
+            }
+          },
+        }
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Analyzes the recursive branch [rec_rid] for `term (+) f(step)` with an exact associative monoid.
+local analyze_rec_combiner(m: ZirModule, fid: int, rec_rid: int, nparams: int, carrier: FoldCarrier) -> #none
+  | #some(RecCombiner) = match m.regions[rec_rid] else #outOfBounds -> #none {
+  #none -> #none,
+  reg -> {
+    sc = find_top_level_self_call(m, rec_rid, fid);
+    if reg.results.len != 1 || sc < 0 { #none } else {
+      call_ins = node_ins(m, sc);
+      call_outs = node_outs(m, sc);
+      if call_ins.len != nparams || call_outs.len != 1 { #none } else {
+        rec_val = call_outs[0] else #outOfBounds -> -1;
+        rec_res = reg.results[0] else #outOfBounds -> -1;
+        comb_nid = match m.values[rec_res] else #outOfBounds -> #none {
+          #none -> -1,
+          v -> match v.origin { #nodeOutput(node, _) -> node, _ -> -1 },
+        };
+        if comb_nid < 0 { #none } else { match_combiner_node(m, rec_rid, sc, comb_nid, rec_val, carrier) }
+      }
+    }
+  },
+};
+
+/// Builds an [AssocTrePlan] after finding tail two-way `Gamma` `(gnid, pfx_len, b0, b1)`.
+local build_tre_plan(
+  m: ZirModule,
+  fid: int,
+  body_rid: int,
+  gnid: int,
+  pfx_len: int,
+  b0: int,
+  b1: int,
+  carrier: FoldCarrier,
+  cfg: AssocTreConfig,
+) -> #none | #some(AssocTrePlan) = match m.regions[body_rid] else #outOfBounds -> #none {
+  #none -> #none,
+  body -> {
+    pfx: [int] = for i in 0..<pfx_len { body.nodes[i] else #outOfBounds -> -1 };
+    (p_ok, p_calls, tot1) = count_self_calls_in_nodes(m, pfx, fid, 0, cfg.max_func_nodes);
+    if !p_ok || p_calls != 0 { #none } else {
+      match m.regions[b0] else #outOfBounds -> #none {
+        #none -> #none,
+        r0 -> match m.regions[b1] else #outOfBounds -> #none {
+          #none -> #none,
+          r1 -> {
+            (ok0, c0, tot2) = count_self_calls_in_nodes(m, r0.nodes, fid, tot1, cfg.max_func_nodes);
+            (ok1, c1, _tot3) = count_self_calls_in_nodes(m, r1.nodes, fid, tot2, cfg.max_func_nodes);
+            if !ok0 || !ok1 || !(c0 == 0 && c1 == 1 || c0 == 1 && c1 == 0) { #none } else {
+              base_bi = if c0 == 0 { 0 } else { 1 };
+              base_reg = if base_bi == 0 { r0 } else { r1 };
+              rec_rid = if base_bi == 0 { b1 } else { b0 };
+              if base_reg.results.len != 1 { #none } else {
+                base_res = base_reg.results[0] else #outOfBounds -> -1;
+                match analyze_rec_combiner(m, fid, rec_rid, body.params.len, carrier) {
+                  #none -> #none,
+                  #some(comb) -> #some(
+                    AssocTrePlan(
+                      func_id: fid,
+                      gamma_nid: gnid,
+                      branch0: b0,
+                      branch1: b1,
+                      base_bi:,
+                      self_call_nid: comb.self_call_nid,
+                      comb_nid: comb.comb_nid,
+                      term_val: comb.term_val,
+                      base_res:,
+                      prim_op: comb.prim_op,
+                      spec: comb.spec,
+                      base_is_identity: zir_init_is_identity(m, base_res, comb.spec.identity),
+                    ),
+                  ),
+                }
+              }
+            }
+          },
+        },
+      }
+    }
+  },
+};
+
+/// Analyzes function [fid] for associative-accumulator TRE eligibility.
+assoc_tre_analyze_func(m: ZirModule, fid: int, cfg: AssocTreConfig) -> #none
+  | #some(AssocTrePlan) = if is_protected_func(m, fid) { #none } else {
+  match m.funcs[fid] else #outOfBounds -> #none {
+    #none -> #none,
+    fdef -> match m.regions[fdef.body] else #outOfBounds -> #none {
+      #none -> #none,
+      body -> if body.params.len == 0 || body.results.len != 1 { #none } else {
+        ret_val = body.results[0] else #outOfBounds -> -1;
+        match zir_edge_fact(m, ret_val) {
+          #none -> #none,
+          #some(rf) -> if rf.purity != #pure { #none } else {
+            match carrier_of(rf.ty) {
+              #noCarrier -> #none,
+              carrier -> {
+                (g_ok, gnid, pfx_len, b0, b1) = find_tail_two_way_gamma(m, fdef.body, ret_val);
+                if !g_ok { #none } else {
+                  build_tre_plan(m, fid, fdef.body, gnid, pfx_len, b0, b1, carrier, cfg)
+                }
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+};
+
+/// Runs associative-accumulator TRE analysis on an already-validated [ZirModule].
+assoc_tre_module_validated(m: ZirModule, cfg: AssocTreConfig) -> AssocTreResult {
+  if assoc_tre_has_blocking_tables(m) {
+    AssocTreResult(module: m, stats: assoc_tre_stats_empty(), plans: [])
+  } else {
+    st = loop fid {
+      initial .plans: [AssocTrePlan] = [];
+      initial .id_elided = 0;
+      while fid < m.funcs.len;
+      (np, ni) = match assoc_tre_analyze_func(m, fid, cfg) {
+        #none -> (plans, id_elided),
+        #some(p) -> (plans ++ [p], id_elided + if p.base_is_identity { 1 } else { 0 }),
+      };
+      plans' = np;
+      id_elided' = ni;
+    };
+    n = st.plans.len;
+    stats = AssocTreStats(
+      funcs_lowered: n,
+      base_specialized: if cfg.specialize_base_level { n } else { 0 },
+      identity_elided: st.id_elided,
+    );
+    AssocTreResult(module: m, stats:, plans: st.plans)
+  }
+}
+
+/// Validates [m] and runs [assoc_tre_module_validated].
+assoc_tre_module(m: ZirModule, cfg: AssocTreConfig) -> AssocTreRes = match validate_module(m) {
+  #err(e) -> #err(e),
+  #ok -> #ok(assoc_tre_module_validated(m, cfg)),
+};

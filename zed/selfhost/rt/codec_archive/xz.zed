@@ -1,0 +1,445 @@
+//! Pure-Zed `.xz` Stream Format v1.0.4 wrapping codec. Mirrors: crates/zed-rt/src/codec_archive/xz.rs
+
+import rt.codec_archive.crc.{crc32_ieee, crc64_xz, sha256};
+import rt.codec_archive.limits.{
+  ArchiveError,
+  ArchiveLimits,
+  archive_check_output,
+  ca_byte,
+  ca_bytes_eq,
+  ca_extend,
+  ca_get,
+  ca_push_repeat,
+  ca_shl,
+  ca_shr,
+  ca_slice,
+  push_u32_le,
+  push_u64_le,
+  read_u32_le,
+  read_u64_le,
+};
+import rt.codec_archive.lzma2.{Lzma2OutRes, lzma2_decode_with_consumed};
+import rt.codec_archive.lzma_enc.{lzma2_encode};
+
+local FILTER_LZMA2 = 33;
+
+/// Result of decoding an XZ variable-length integer.
+struct VliRes { val: int, next_pos: int }
+
+local struct BlockHdrRes { hdr_size: int, has_comp: bool, decl_comp: int, has_uncomp: bool, decl_uncomp: int }
+
+local struct XzBlockRes { next_pos: int, unpad: int, uncomp: int, out: [int] }
+
+local struct XzEncBlk { out: [int], has: bool, unpad: int }
+
+/// Decodes an XZ variable-length integer (up to 9 bytes).
+xz_decode_vli(data: [int], pos: int) -> VliRes | ArchiveError {
+  res = loop {
+    initial .shift = 0;
+    initial .p = pos;
+    initial .val = 0;
+    initial .done = false;
+    initial .err: bool | ArchiveError = false;
+    while !done && !(err is ArchiveError);
+    if shift >= 63 {
+      done' = true;
+      err' = #corruptData;
+    } else if p >= data.len {
+      done' = true;
+      err' = #truncated;
+    } else {
+      b = ca_byte(data, p);
+      nv = bitOr(val, ca_shl(bitAnd(b, 127), shift));
+      shift' = shift + 7;
+      p' = p + 1;
+      val' = nv;
+      if bitAnd(b, 128) == 0 {
+        done' = true;
+      }
+    }
+  };
+  match res.err { (e is ArchiveError) -> e, _ -> VliRes(val: res.val, next_pos: res.p) }
+}
+
+/// Encodes an XZ variable-length integer into `out`.
+xz_encode_vli(val: int, out: [int]) -> [int] = loop {
+  initial .v = val;
+  initial .acc = out;
+  initial .done = false;
+  while !done;
+  if v < 128 {
+    acc' = acc.push(bitAnd(v, 127));
+    done' = true;
+  } else {
+    acc' = acc.push(bitOr(bitAnd(v, 127), 128));
+    v' = ca_shr(v, 7);
+  }
+}.acc;
+
+local check_size(check_type: int) -> int | ArchiveError = if check_type == 0 { 0 } else if check_type == 1 {
+  4
+} else if check_type == 4 { 8 } else if check_type == 10 { 32 } else { #unsupportedMethod };
+
+local verify_check(check_type: int, payload: [int], expected: [int]) -> bool | ArchiveError {
+  if check_type == 0 { true } else if check_type == 1 {
+    match read_u32_le(expected, 0) {
+      (e is ArchiveError) -> e,
+      exp32 -> if crc32_ieee(payload) == exp32 then true else #corruptChecksum,
+    }
+  } else if check_type == 4 {
+    match read_u64_le(expected, 0) {
+      (e is ArchiveError) -> e,
+      exp64 -> if crc64_xz(payload) == exp64 then true else #corruptChecksum,
+    }
+  } else if check_type == 10 {
+    if ca_bytes_eq(sha256(payload), expected) then true else #corruptChecksum
+  } else { #unsupportedMethod }
+}
+
+local check_zero_pad(data: [int], start: int, len: int) -> bool | ArchiveError {
+  if start + len > data.len { #truncated } else {
+    bad = loop i {
+      initial .found = false;
+      while i < len && !found;
+      found' = ca_byte(data, start + i) != 0;
+    }.found;
+    if bad then #corruptData else true
+  }
+}
+
+local parse_block_header(data: [int], start: int) -> BlockHdrRes | ArchiveError {
+  hdr_size = (ca_byte(data, start) + 1) * 4;
+  if start + hdr_size > data.len { #truncated } else {
+    hdr = ca_slice(data, start, start + hdr_size);
+    match read_u32_le(hdr, hdr_size - 4) {
+      (e is ArchiveError) -> e,
+      hdr_crc -> if crc32_ieee(ca_slice(hdr, 0, hdr_size - 4)) != hdr_crc { #corruptChecksum } else {
+        flags = ca_byte(hdr, 1);
+        if bitAnd(flags, 60) != 0 { #corruptData } else {
+          n_filters = bitAnd(flags, 3) + 1;
+          c_res = if bitAnd(flags, 64) != 0 then xz_decode_vli(hdr, 2) else VliRes(val: 0, next_pos: 2);
+          match c_res {
+            (e is ArchiveError) -> e,
+            (cr is VliRes) -> {
+              u_res = if bitAnd(flags, 128) != 0 { xz_decode_vli(hdr, cr.next_pos) } else {
+                VliRes(val: 0, next_pos: cr.next_pos)
+              };
+              match u_res {
+                (e is ArchiveError) -> e,
+                (ur is VliRes) -> if n_filters != 1 { #unsupportedMethod } else {
+                  match xz_decode_vli(hdr, ur.next_pos) {
+                    (e is ArchiveError) -> e,
+                    (fr is VliRes) -> match xz_decode_vli(hdr, fr.next_pos) {
+                      (e is ArchiveError) -> e,
+                      (pr is VliRes) -> if fr.val != FILTER_LZMA2
+                        || pr.val != 1
+                        || pr.next_pos + 1 > hdr_size - 4 { #unsupportedMethod } else if ca_byte(
+                        hdr,
+                        pr.next_pos,
+                      )
+                        > 40 { #corruptData } else {
+                        match check_zero_pad(hdr, pr.next_pos + 1, hdr_size - 4 - (pr.next_pos + 1)) {
+                          (e is ArchiveError) -> e,
+                          _ -> BlockHdrRes(
+                            hdr_size:,
+                            has_comp: bitAnd(flags, 64) != 0,
+                            decl_comp: cr.val,
+                            has_uncomp: bitAnd(flags, 128) != 0,
+                            decl_uncomp: ur.val,
+                          ),
+                        }
+                      },
+                    },
+                  }
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+local decode_block(
+  data: [int],
+  start: int,
+  check_type: int,
+  csize: int,
+  total_in: int,
+  out: [int],
+  lim: ArchiveLimits,
+) -> XzBlockRes | ArchiveError {
+  match parse_block_header(data, start) {
+    (e is ArchiveError) -> e,
+    (bh is BlockHdrRes) -> {
+      hdr_end = start + bh.hdr_size;
+      rem_max = if lim.max_uncompressed_bytes > out.len { lim.max_uncompressed_bytes - out.len } else { 0 };
+      rem_lim = ArchiveLimits(
+        max_uncompressed_bytes: rem_max,
+        max_entry_count: lim.max_entry_count,
+        max_compression_ratio: lim.max_compression_ratio,
+      );
+      match lzma2_decode_with_consumed(ca_slice(data, hdr_end, data.len), total_in, rem_lim) {
+        (e is ArchiveError) -> e,
+        (lr is Lzma2OutRes) -> {
+          comp_used = lr.next_pos;
+          if bh.has_comp && bh.decl_comp != comp_used { #corruptData } else if bh.has_uncomp
+            && bh.decl_uncomp != lr.out.len { #corruptData } else {
+            pad = bitAnd(4 - bitAnd(comp_used, 3), 3);
+            match check_zero_pad(data, hdr_end + comp_used, pad) {
+              (e is ArchiveError) -> e,
+              _ -> {
+                c_start = hdr_end + comp_used + pad;
+                if c_start + csize > data.len { #truncated } else {
+                  match verify_check(check_type, lr.out, ca_slice(data, c_start, c_start + csize)) {
+                    (e is ArchiveError) -> e,
+                    _ -> match archive_check_output(lim, total_in, out.len + lr.out.len) {
+                      (e is ArchiveError) -> e,
+                      _ -> XzBlockRes(
+                        next_pos: c_start + csize,
+                        unpad: bh.hdr_size + comp_used + csize,
+                        uncomp: lr.out.len,
+                        out: ca_extend(out, lr.out),
+                      ),
+                    },
+                  }
+                }
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+local verify_footer(data: [int], p1: int, idx_start: int, sf0: int, sf1: int) -> int | ArchiveError {
+  if p1 + 16 > data.len { #truncated } else {
+    match read_u32_le(data, p1) {
+      (e is ArchiveError) -> e,
+      idx_crc -> if crc32_ieee(ca_slice(data, idx_start, p1)) != idx_crc { #corruptChecksum } else {
+        p2 = p1 + 4;
+        index_bytes = p2 - idx_start;
+        if ca_byte(data, p2 + 10) != 89 || ca_byte(data, p2 + 11) != 90 { #corruptData } else {
+          match read_u32_le(data, p2) {
+            (e is ArchiveError) -> e,
+            f_crc -> if crc32_ieee(ca_slice(data, p2 + 4, p2 + 10)) != f_crc { #corruptChecksum } else {
+              match read_u32_le(data, p2 + 4) {
+                (e is ArchiveError) -> e,
+                bval -> {
+                  back_size = (bval + 1) * 4;
+                  if back_size != index_bytes
+                    || ca_byte(data, p2 + 8) != sf0
+                    || ca_byte(data, p2 + 9) != sf1 { #corruptData } else { p2 + 12 }
+                },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+local verify_index_and_footer(
+  data: [int],
+  idx_start: int,
+  sf0: int,
+  sf1: int,
+  rec_unpad: [int],
+  rec_uncomp: [int],
+) -> int | ArchiveError {
+  match xz_decode_vli(data, idx_start + 1) {
+    (e is ArchiveError) -> e,
+    (cnt is VliRes) -> if cnt.val != rec_unpad.len { #corruptData } else {
+      chk = loop {
+        initial .i = 0;
+        initial .p = cnt.next_pos;
+        initial .err: bool | ArchiveError = false;
+        while i < rec_unpad.len && !(err is ArchiveError);
+        match xz_decode_vli(data, p) {
+          (e is ArchiveError) -> {
+            err' = e;
+          },
+          (u1 is VliRes) -> match xz_decode_vli(data, u1.next_pos) {
+            (e is ArchiveError) -> {
+              err' = e;
+            },
+            (u2 is VliRes) -> if u1.val != ca_get(rec_unpad, i, -1) || u2.val != ca_get(rec_uncomp, i, -1) {
+              p' = u2.next_pos;
+              err' = #corruptData;
+            } else {
+              i' = i + 1;
+              p' = u2.next_pos;
+            },
+          },
+        }
+      };
+      match chk.err {
+        (e is ArchiveError) -> e,
+        _ -> {
+          pad = bitAnd(4 - bitAnd(chk.p - idx_start, 3), 3);
+          match check_zero_pad(data, chk.p, pad) {
+            (e is ArchiveError) -> e,
+            _ -> verify_footer(data, chk.p + pad, idx_start, sf0, sf1),
+          }
+        },
+      }
+    },
+  }
+}
+
+local decode_stream_blocks(
+  data: [int],
+  start: int,
+  sf0: int,
+  sf1: int,
+  ct: int,
+  csize: int,
+  total_in: int,
+  out: [int],
+  lim: ArchiveLimits,
+) -> Lzma2OutRes | ArchiveError {
+  bs = loop {
+    initial .p = start;
+    initial .acc = out;
+    initial .ru: [int] = [];
+    initial .rc: [int] = [];
+    initial .done = false;
+    initial .berr: bool | ArchiveError = false;
+    while !done && !(berr is ArchiveError);
+    if p >= data.len {
+      done' = true;
+      berr' = #truncated;
+    } else if ca_byte(data, p) == 0 {
+      match verify_index_and_footer(data, p, sf0, sf1, ru, rc) {
+        (e is ArchiveError) -> {
+          done' = true;
+          berr' = e;
+        },
+        (np is int) -> {
+          p' = np;
+          done' = true;
+        },
+      }
+    } else {
+      match decode_block(data, p, ct, csize, total_in, acc, lim) {
+        (e is ArchiveError) -> {
+          done' = true;
+          berr' = e;
+        },
+        (br is XzBlockRes) -> {
+          p' = br.next_pos;
+          acc' = br.out;
+          ru' = ru.push(br.unpad);
+          rc' = rc.push(br.uncomp);
+        },
+      }
+    }
+  };
+  match bs.berr {
+    (e is ArchiveError) -> e,
+    _ -> {
+      np = loop {
+        initial .q = bs.p;
+        while q + 4 <= data.len
+          && ca_byte(data, q) == 0
+          && ca_byte(data, q + 1) == 0
+          && ca_byte(data, q + 2) == 0
+          && ca_byte(data, q + 3) == 0;
+        q' = q + 4;
+      }.q;
+      Lzma2OutRes(out: bs.acc, next_pos: np)
+    },
+  }
+}
+
+/// Decodes a single or concatenated multi-stream `.xz` payload (with optional padding).
+xz_decode(data: [int], lim: ArchiveLimits) -> [int] | ArchiveError {
+  if data.len == 0 { #truncated } else {
+    total_in = data.len;
+    res = loop {
+      initial .pos = 0;
+      initial .out: [int] = [];
+      initial .err: bool | ArchiveError = false;
+      while pos < data.len && !(err is ArchiveError);
+      if pos + 12 > data.len {
+        err' = #truncated;
+      } else if ca_byte(data, pos) != 253
+        || ca_byte(data, pos + 1) != 55
+        || ca_byte(data, pos + 2) != 122
+        || ca_byte(data, pos + 3) != 88
+        || ca_byte(data, pos + 4) != 90
+        || ca_byte(data, pos + 5) != 0 {
+        err' = #corruptData;
+      } else {
+        match read_u32_le(data, pos + 8) {
+          (e is ArchiveError) -> {
+            err' = e;
+          },
+          hdr_crc -> if crc32_ieee(ca_slice(data, pos + 6, pos + 8)) != hdr_crc {
+            err' = #corruptChecksum;
+          } else if ca_byte(data, pos + 6) != 0 || bitAnd(ca_byte(data, pos + 7), 240) != 0 {
+            err' = #corruptData;
+          } else {
+            sf0 = ca_byte(data, pos + 6);
+            sf1 = ca_byte(data, pos + 7);
+            ct = bitAnd(sf1, 15);
+            match check_size(ct) {
+              (e is ArchiveError) -> {
+                err' = e;
+              },
+              (csize is int) -> match decode_stream_blocks(
+                data,
+                pos + 12,
+                sf0,
+                sf1,
+                ct,
+                csize,
+                total_in,
+                out,
+                lim,
+              ) {
+                (e is ArchiveError) -> {
+                  err' = e;
+                },
+                (sr is Lzma2OutRes) -> {
+                  pos' = sr.next_pos;
+                  out' = sr.out;
+                },
+              },
+            }
+          },
+        }
+      }
+    };
+    match res.err { (e is ArchiveError) -> e, _ -> res.out }
+  }
+}
+
+/// Encodes `data` into a canonical `.xz` Stream Format v1.0.4 payload with CRC-64 check.
+xz_encode(data: [int]) -> [int] {
+  o0 = [253, 55, 122, 88, 90, 0, 0, 4];
+  o1 = push_u32_le(o0, crc32_ieee([0, 4]));
+  blk = if data.len > 0 {
+    payload = lzma2_encode(data);
+    bhdr = [2, 0, 33, 1, 22, 0, 0, 0];
+    o2 = ca_extend(push_u32_le(ca_extend(o1, bhdr), crc32_ieee(bhdr)), payload);
+    pad = bitAnd(4 - bitAnd(payload.len, 3), 3);
+    o3 = ca_push_repeat(o2, pad, 0);
+    o4 = push_u64_le(o3, crc64_xz(data));
+    XzEncBlk(out: o4, has: true, unpad: 12 + payload.len + 8)
+  } else { XzEncBlk(out: o1, has: false, unpad: 0) };
+  idx_start = blk.out.len;
+  i1 = if blk.has {
+    xz_encode_vli(data.len, xz_encode_vli(blk.unpad, xz_encode_vli(1, blk.out.push(0))))
+  } else { xz_encode_vli(0, blk.out.push(0)) };
+  idx_pad = bitAnd(4 - bitAnd(i1.len - idx_start, 3), 3);
+  i2 = ca_push_repeat(i1, idx_pad, 0);
+  i3 = push_u32_le(i2, crc32_ieee(ca_slice(i2, idx_start, i2.len)));
+  index_bytes = i3.len - idx_start;
+  back_val = index_bytes div 4 - 1;
+  fbody = push_u32_le([], back_val).push(0).push(4);
+  ca_extend(push_u32_le(i3, crc32_ieee(fbody)), fbody).push(89).push(90)
+}

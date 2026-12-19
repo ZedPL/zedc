@@ -1,17 +1,42 @@
 //! Certifying entry points for bounded ZIR inlining (`InlineCert`) and loop-record SROA (`SroaCert`).
 //!
 //! Mirrors: crates/zed-opt/src/certify_inline_sroa.rs
+//!
+//! Provides both direct witness certification ([certify_inline_sites], [certify_sroa_sites]) and full
+//! certifying ZIR inlining ([inline_small_helpers_certified]) enforcing the `<= 1.35x` growth invariant
+//! (`MAX_INLINE_GROWTH_NUM / MAX_INLINE_GROWTH_DEN`), `@cryptosafe` boundary isolation, flat pure callee
+//! eligibility, and independent `verify_inline_cert` re-verification.
 
 import intern.interner.{StringInterner};
-import verify.inline_check.{InlineCert, InlineSiteCert, build_inline_cert, verify_inline_cert};
+import opt.inline_small.{InlineSmallConfig, InlineSmallStats, inline_small_empty_stats};
+import opt.laws.clone.{inline_region_into};
+import opt.laws.compact.{compact_module};
+import opt.laws.index.{ModuleIndex, module_index_build};
+import opt.laws.index_batch.{RewriteBatch, batch_mark_dead, batch_new, batch_substitute};
+import verify.inline_check.{
+  InlineCert,
+  InlineSiteCert,
+  max_inline_growth_den,
+  max_inline_growth_num,
+  build_inline_cert,
+  verify_inline_cert,
+};
 import verify.sroa_check.{SroaCert, SroaSiteCert, build_sroa_cert, verify_sroa_cert};
-import zir.ir.{ZirModule};
+import zir.arr.{get_int};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_node_inputs, zir_node_outputs};
+import zir.validate.{validate_module};
 
 /// Outcome of certifying a bounded inlining transformation.
 type InlineCertifyRes = #ok(InlineCert) | #skipped;
 
 /// Outcome of certifying a loop-record SROA transformation.
 type SroaCertifyRes = #ok(SroaCert) | #skipped;
+
+/// Output of [inline_small_helpers_certified].
+struct CertifiedInlineOut { module: ZirModule, stats: InlineSmallStats, cert: InlineCertifyRes }
+
+/// Direct call site `(call_nid, callee_fid)` inside a caller region.
+struct DirectCallEntry { call_nid: int, callee_fid: int }
 
 /// Builds and independently verifies an `InlineCert` for `(before, after, sites)`.
 certify_inline_sites(
@@ -39,4 +64,166 @@ certify_sroa_sites(
     #ok(_) -> #ok(cert),
     #err(_) -> #skipped,
   },
+};
+
+/// Checks whether [callee_body] is a flat pure region within `max_callee_nodes`.
+certify_callee_is_flat_pure(m: ZirModule, callee_body: int, max_callee_nodes: int) -> bool {
+  nodes: [int] = match m.regions[callee_body] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
+  if nodes.len > max_callee_nodes { false } else {
+    loop i {
+      initial .ok = true;
+      while ok && i < nodes.len;
+      nid = get_int(nodes, i, -1);
+      ok' = match m.nodes[nid] else #outOfBounds -> #none {
+        #none -> false,
+        node -> match node.kind { #constVal(_) -> true, #prim(_) -> true, #loadParam(_) -> true, _ -> false },
+      };
+    }.ok
+  }
+}
+
+/// Checks whether adding [extra_nodes] to [cur_nodes] satisfies the `<= 1.35x` growth cap.
+certify_within_growth_cap(before_nodes: int, cur_nodes: int, extra_nodes: int) -> bool = if before_nodes
+  <= 0 { true } else {
+  (cur_nodes + extra_nodes) * max_inline_growth_den() <= before_nodes * max_inline_growth_num()
+};
+
+/// Collects direct `#apply(#direct(fid))` call sites in [caller_body].
+local collect_direct_calls_in_region(m: ZirModule, caller_body: int) -> [DirectCallEntry] {
+  nodes: [int] = match m.regions[caller_body] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
+  loop i {
+    initial .out: [DirectCallEntry] = [];
+    while i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    callee = match m.nodes[nid] else #outOfBounds -> #none {
+      #none -> -1,
+      node -> match node.kind { #apply(#direct(fid)) -> fid, _ -> -1 },
+    };
+    out' = if callee >= 0 { out.push(DirectCallEntry(call_nid: nid, callee_fid: callee)) } else { out };
+  }.out
+}
+
+/// Processes all eligible direct calls in one caller function [fi].
+local inline_caller_sites(
+  orig: ZirModule,
+  idx: ModuleIndex,
+  cm: ZirModule,
+  cb: RewriteBatch,
+  stats: InlineSmallStats,
+  sites: [InlineSiteCert],
+  fi: int,
+  before_nodes: int,
+  max_callee_nodes: int,
+) -> (ZirModule, RewriteBatch, InlineSmallStats, [InlineSiteCert]) {
+  caller_body = match orig.funcs[fi] else #outOfBounds -> #none { #none -> -1, f -> f.body };
+  caller_cs = zir_is_cryptosafe_func(orig, fi);
+  calls: [DirectCallEntry] = if caller_body >= 0 { collect_direct_calls_in_region(orig, caller_body) } else {
+    []
+  };
+  inner = loop ci {
+    initial .im = cm;
+    initial .ib = cb;
+    initial .ist = stats;
+    initial .isi = sites;
+    while ci < calls.len;
+    (call_nid, callee_fid) = match calls[ci] else #outOfBounds -> #none {
+      #none -> (-1, -1),
+      c -> (c.call_nid, c.callee_fid),
+    };
+    can_try = call_nid >= 0
+      && callee_fid >= 0
+      && callee_fid != fi
+      && zir_is_cryptosafe_func(orig, callee_fid) == caller_cs;
+    if can_try {
+      callee_body = match orig.funcs[callee_fid] else #outOfBounds -> #none { #none -> -1, f -> f.body };
+      callee_len = match orig.regions[callee_body] else #outOfBounds -> #none {
+        #none -> 0,
+        reg -> reg.nodes.len,
+      };
+      elig = callee_body >= 0
+        && certify_callee_is_flat_pure(orig, callee_body, max_callee_nodes)
+        && certify_within_growth_cap(before_nodes, im.nodes.len, callee_len);
+      if elig {
+        cins: [int] = match zir_node_inputs(orig, call_nid) { #some(v) -> v, #none -> [] };
+        couts: [int] = match zir_node_outputs(orig, call_nid) { #some(v) -> v, #none -> [] };
+        (m1, b1, inl_res) = inline_region_into(im, ib, idx, callee_body, caller_body, call_nid, cins);
+        if inl_res.len == couts.len {
+          b2 = loop k {
+            initial .bb = b1;
+            while k < couts.len;
+            bb' = batch_substitute(bb, get_int(couts, k, -1), get_int(inl_res, k, -1));
+          }.bb;
+          im' = m1;
+          ib' = batch_mark_dead(b2, call_nid);
+          ist' = ist with { inlined_calls = ist.inlined_calls + 1 };
+          isi' = isi.push(
+            InlineSiteCert(
+              caller_func: fi,
+              callee_func: callee_fid,
+              call_node: call_nid,
+              caller_region: caller_body,
+              caller_cryptosafe: caller_cs,
+              callee_cryptosafe: caller_cs,
+              caller_fuel: #none,
+              callee_fuel: #none,
+              callee_noinline: false,
+              arg_values: cins,
+              return_values: inl_res,
+              spliced_nodes: [],
+              value_map: [],
+              region_map: [],
+              preserved_failure_atoms: [],
+            ),
+          );
+        };
+      };
+    };
+  };
+  (inner.im, inner.ib, inner.ist, inner.isi)
+}
+
+/// Runs bounded single-round certifying direct-call inlining honoring [cfg] and `<= 1.35x` growth.
+inline_small_helpers_certified(
+  m: ZirModule,
+  cfg: InlineSmallConfig,
+  interner: StringInterner,
+) -> CertifiedInlineOut = if m.funcs.len == 0 {
+  CertifiedInlineOut(module: m, stats: inline_small_empty_stats(), cert: #skipped)
+} else {
+  match validate_module(m) {
+    #err(_) -> CertifiedInlineOut(module: m, stats: inline_small_empty_stats(), cert: #skipped),
+    #ok -> {
+      idx = module_index_build(m);
+      before_nodes = m.nodes.len;
+      st = loop fi {
+        initial .cm = m;
+        initial .cb = batch_new(m, 1000000);
+        initial .stats = inline_small_empty_stats();
+        initial .sites: [InlineSiteCert] = [];
+        while fi < m.funcs.len;
+        (cm', cb', stats', sites') = inline_caller_sites(
+          m,
+          idx,
+          cm,
+          cb,
+          stats,
+          sites,
+          fi,
+          before_nodes,
+          cfg.max_callee_nodes,
+        );
+      };
+      if st.stats.inlined_calls == 0 { CertifiedInlineOut(module: m, stats: st.stats, cert: #skipped) } else {
+        compacted = compact_module(st.cm, st.cb) with { ddg_ranks = [] };
+        match validate_module(compacted) {
+          #err(_) -> CertifiedInlineOut(module: m, stats: inline_small_empty_stats(), cert: #skipped),
+          #ok -> CertifiedInlineOut(
+            module: compacted,
+            stats: st.stats,
+            cert: certify_inline_sites(m, compacted, st.sites, interner),
+          ),
+        }
+      }
+    },
+  }
 };

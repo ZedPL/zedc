@@ -13,20 +13,20 @@ use std::{
 };
 
 use zed_benchkit::{
-    assert_bytes_ratio, assert_work_expectation, black_box, check_scaling,
-    check_scaling_allocating, keep, BenchError, BytesExpectation, CountingAllocator, ScalingReport,
-    WorkExpectation, WorkMetric, HARD_LIMIT_RATIO,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, ScalingReport,
+    WorkExpectation, WorkMetric, assert_bytes_ratio, assert_work_expectation, black_box,
+    check_scaling, check_scaling_allocating, keep,
 };
 use zed_codegen::ffi_call::extract_elf_rpaths;
-use zed_codegen::{check_standalone_elf, JitConfig, JitModule, OptLevel, COMPILER_SYMBOL_DENYLIST};
+use zed_codegen::{COMPILER_SYMBOL_DENYLIST, JitConfig, JitModule, OptLevel, check_standalone_elf};
 use zed_driver::SyntaxMode::DotAssign;
 use zed_driver::{
-    build_aot, compile_source_with_mode, link_workspace_to_source, load_workspace_from_file,
-    verify_differential_with_mode, BuildConfig, CompileConfig, DiagFormat, MiddleEndLevel,
-    OracleConfig, PackageConfig, MAX_STANDALONE_AOT_BYTES,
+    BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel, OracleConfig,
+    PackageConfig, build_aot, compile_source_with_mode, link_workspace_to_source,
+    load_workspace_from_file, verify_differential_with_mode,
 };
 use zed_intern::{Interner, SymId};
-use zed_rt::{OwnedWord, RtContext, DEFAULT_STACK_LIMIT};
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::FileId;
 use zed_syntax::{format_source_canonical_with_mode, parse_module_with_mode};
 

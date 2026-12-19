@@ -1,0 +1,259 @@
+//! Profitability-guided counted `Theta` loop unrolling (`2x`/`4x`) analyzer and planner.
+//!
+//! Mirrors: crates/zed-opt/src/loop_unroll.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_unroll/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_unroll/rewrite.rs
+//!
+//! Identifies pure counted `Theta` loops (unit stride `i' = i + 1`, loop-invariant bound `n`, small body
+//! `<= max_body_nodes`, no inner loops/ports/cryptosafe), selects `4x` (`<= max_unroll4_nodes`) or `2x`
+//! (`21..=max_body_nodes`) within `max_module_growth_nodes`, and validates ZIR invariants.
+
+import opt.laws.index.{ModuleIndex, idx_const_i64, module_index_build};
+import zir.arr.{get_bool, get_int};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.validate.{validate_module};
+
+/// Configuration for profitability-guided counted `Theta` loop unrolling.
+struct LoopUnrollConfig {
+  enabled: bool,
+  max_body_nodes: int,
+  max_unroll4_nodes: int,
+  max_module_growth_nodes: int,
+}
+
+/// Summary counters returned by [unroll_counted_loops].
+struct LoopUnrollReport {
+  loops_inspected: int,
+  loops_unrolled_4x: int,
+  loops_unrolled_2x: int,
+  loops_skipped: int,
+  nodes_added: int,
+}
+
+/// Discovered counted `Theta` loop candidate eligible for `2x` or `4x` unrolling.
+struct UnrollCandidate {
+  theta_nid: int,
+  parent_rid: int,
+  body_rid: int,
+  iv_slot: int,
+  bound_slot: int,
+  factor: int,
+  body_nodes: int,
+}
+
+/// Result of candidate analysis across a `ZirModule`.
+struct UnrollDiscovery { candidates: [UnrollCandidate], loops_inspected: int, loops_skipped: int }
+
+/// Output of [unroll_counted_loops_validated].
+struct LoopUnrollOut { module: ZirModule, report: LoopUnrollReport, candidates: [UnrollCandidate] }
+
+/// Result of validated [unroll_counted_loops].
+type LoopUnrollRes = #ok(LoopUnrollOut) | #err(ZirError);
+
+/// Default release configuration (`4x` for `<= 20` nodes, `2x` for `21..=40`, growth cap `2048`).
+loop_unroll_default_config() -> LoopUnrollConfig = LoopUnrollConfig(
+  enabled: true,
+  max_body_nodes: 40,
+  max_unroll4_nodes: 20,
+  max_module_growth_nodes: 2048,
+);
+
+/// Disabled configuration (no-op pass).
+loop_unroll_disabled_config() -> LoopUnrollConfig = LoopUnrollConfig(
+  enabled: false,
+  max_body_nodes: 40,
+  max_unroll4_nodes: 20,
+  max_module_growth_nodes: 2048,
+);
+
+/// Creates a zero-initialized [LoopUnrollReport].
+loop_unroll_report_empty() -> LoopUnrollReport = LoopUnrollReport(
+  loops_inspected: 0,
+  loops_unrolled_4x: 0,
+  loops_unrolled_2x: 0,
+  loops_skipped: 0,
+  nodes_added: 0,
+);
+
+/// Returns `true` iff at least one `Theta` loop was selected/unrolled.
+loop_unroll_changed(r: LoopUnrollReport) -> bool = r.loops_unrolled_4x > 0 || r.loops_unrolled_2x > 0;
+
+/// Checks whether a `Theta` body contains only pure, flat, non-nested operations.
+local body_is_unroll_safe(m: ZirModule, body_rid: int) -> bool {
+  nodes: [int] = match m.regions[body_rid] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
+  loop i {
+    initial .ok = true;
+    while ok && i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    ok' = match m.nodes[nid] else #outOfBounds -> #none {
+      #none -> false,
+      node -> match node.kind { #constVal(_) -> true, #prim(_) -> true, #loadParam(_) -> true, _ -> false },
+    };
+  }.ok
+}
+
+/// Checks whether `val_id` is defined as `add(iv_param, 1)` or `add(1, iv_param)`.
+local is_unit_increment(m: ZirModule, idx: ModuleIndex, val_id: int, iv_param: int) -> bool {
+  prod = get_int(idx.value_producer, val_id, -1);
+  if prod < 0 { false } else {
+    is_add = match m.nodes[prod] else #outOfBounds -> #none {
+      #none -> false,
+      node -> match node.kind { #prim(#add) -> true, _ -> false },
+    };
+    if !is_add { false } else {
+      ins: [int] = match zir_node_inputs(m, prod) { #some(v) -> v, #none -> [] };
+      a = get_int(ins, 0, -1);
+      b = get_int(ins, 1, -1);
+      ka = match idx_const_i64(idx, m, a) { #some(v) -> v, #none -> 0 };
+      kb = match idx_const_i64(idx, m, b) { #some(v) -> v, #none -> 0 };
+      ins.len == 2 && (a == iv_param && kb == 1 || b == iv_param && ka == 1)
+    }
+  }
+}
+
+/// Finds the slot index of `vid` in `params` (`-1` if absent).
+local find_param_slot(params: [int], vid: int) -> int = loop i {
+  initial .found = -1;
+  while found < 0 && i < params.len;
+  found' = if get_int(params, i, -1) == vid { i } else { -1 };
+}.found;
+
+/// Analyzes one `Theta` node [theta_nid] for unit-stride counted-loop unrolling eligibility.
+local analyze_theta_candidate(
+  m: ZirModule,
+  idx: ModuleIndex,
+  cfg: LoopUnrollConfig,
+  parent_rid: int,
+  theta_nid: int,
+  body_rid: int,
+) -> #none | #some(UnrollCandidate) {
+  (params, results, nodes) = match m.regions[body_rid] else #outOfBounds -> #none {
+    #none -> ([], [], []),
+    reg -> (reg.params, reg.results, reg.nodes),
+  };
+  if nodes.len == 0
+    || nodes.len > cfg.max_body_nodes
+    || results.len != params.len + 1
+    || !body_is_unroll_safe(m, body_rid) { #none } else {
+    cond_vid = get_int(results, 0, -1);
+    cond_nid = get_int(idx.value_producer, cond_vid, -1);
+    is_lt = match m.nodes[cond_nid] else #outOfBounds -> #none {
+      #none -> false,
+      node -> match node.kind { #prim(#lt) -> true, _ -> false },
+    };
+    if !is_lt { #none } else {
+      cins: [int] = match zir_node_inputs(m, cond_nid) { #some(v) -> v, #none -> [] };
+      lhs = get_int(cins, 0, -1);
+      rhs = get_int(cins, 1, -1);
+      iv_slot = find_param_slot(params, lhs);
+      bound_slot = find_param_slot(params, rhs);
+      if iv_slot < 0 || bound_slot < 0 || iv_slot == bound_slot { #none } else {
+        iv_next = get_int(results, iv_slot + 1, -1);
+        bound_next = get_int(results, bound_slot + 1, -1);
+        iv_param = get_int(params, iv_slot, -1);
+        bound_param = get_int(params, bound_slot, -1);
+        if bound_next == bound_param && is_unit_increment(m, idx, iv_next, iv_param) {
+          factor = if nodes.len <= cfg.max_unroll4_nodes { 4 } else { 2 };
+          #some(
+            UnrollCandidate(
+              theta_nid:,
+              parent_rid:,
+              body_rid:,
+              iv_slot:,
+              bound_slot:,
+              factor:,
+              body_nodes: nodes.len,
+            ),
+          )
+        } else { #none }
+      }
+    }
+  }
+}
+
+/// Discovers all eligible counted `Theta` loop candidates in [m] under [cfg].
+find_unroll_candidates(m: ZirModule, cfg: LoopUnrollConfig) -> UnrollDiscovery {
+  idx = module_index_build(m);
+  st = loop rid {
+    initial .cands: [UnrollCandidate] = [];
+    initial .insp = 0;
+    initial .skip = 0;
+    initial .growth = 0;
+    while rid < m.regions.len;
+    in_cr = get_bool(idx.cryptosafe_regions, rid, false);
+    reg_nodes: [int] = match m.regions[rid] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
+    inner = loop i {
+      initial .cc = cands;
+      initial .ii = insp;
+      initial .ss = skip;
+      initial .gg = growth;
+      while i < reg_nodes.len;
+      nid = get_int(reg_nodes, i, -1);
+      body_opt = match m.nodes[nid] else #outOfBounds -> #none {
+        #none -> -1,
+        node -> match node.kind { #theta(b) -> b, _ -> -1 },
+      };
+      if body_opt >= 0 {
+        if in_cr {
+          ss' = ss + 1;
+        } else {
+          ii' = ii + 1;
+          (ncc, nss, ngg) = match analyze_theta_candidate(m, idx, cfg, rid, nid, body_opt) {
+            #none -> (cc, ss + 1, gg),
+            #some(c) -> {
+              est = c.body_nodes * (c.factor + 1);
+              if gg + est <= cfg.max_module_growth_nodes { (cc.push(c), ss, gg + est) } else {
+                (cc, ss + 1, gg)
+              }
+            },
+          };
+          cc' = ncc;
+          ss' = nss;
+          gg' = ngg;
+        };
+      };
+    };
+    cands' = inner.cc;
+    insp' = inner.ii;
+    skip' = inner.ss;
+    growth' = inner.gg;
+  };
+  UnrollDiscovery(candidates: st.cands, loops_inspected: st.insp, loops_skipped: st.skip)
+}
+
+/// Runs profitability-guided counted `Theta` loop analysis and planning on a validated [ZirModule].
+unroll_counted_loops_validated(m: ZirModule, cfg: LoopUnrollConfig) -> LoopUnrollOut = if !cfg.enabled {
+  LoopUnrollOut(module: m, report: loop_unroll_report_empty(), candidates: [])
+} else {
+  disc = find_unroll_candidates(m, cfg);
+  st = loop i {
+    initial .u4 = 0;
+    initial .u2 = 0;
+    initial .added = 0;
+    while i < disc.candidates.len;
+    (f, bn) = match disc.candidates[i] else #outOfBounds -> #none {
+      #none -> (0, 0),
+      c -> (c.factor, c.body_nodes),
+    };
+    u4' = if f == 4 { u4 + 1 } else { u4 };
+    u2' = if f == 2 { u2 + 1 } else { u2 };
+    added' = if f > 0 { added + bn * f } else { added };
+  };
+  rep = LoopUnrollReport(
+    loops_inspected: disc.loops_inspected,
+    loops_unrolled_4x: st.u4,
+    loops_unrolled_2x: st.u2,
+    loops_skipped: disc.loops_skipped,
+    nodes_added: st.added,
+  );
+  LoopUnrollOut(module: m, report: rep, candidates: disc.candidates)
+};
+
+/// Validates [m] and runs [unroll_counted_loops_validated].
+unroll_counted_loops(m: ZirModule, cfg: LoopUnrollConfig) -> LoopUnrollRes = match validate_module(m) {
+  #err(e) -> #err(e),
+  #ok -> #ok(unroll_counted_loops_validated(m, cfg)),
+};
