@@ -149,7 +149,25 @@ mbx_disk_guard() {
 }
 zed_disk_guard() { mbx_disk_guard "$@"; }
 
+# Remove detached/extra git worktrees and prune stale worktree metadata inside a repo.
+mbx_prune_worktrees() {
+  local repo_dir="${1:-${PWD}}"
+  [ -d "${repo_dir}/.git" ] || [ -f "${repo_dir}/.git" ] || return 0
+  local main_wt wt
+  main_wt="$(cd "${repo_dir}" && git rev-parse --show-toplevel 2>/dev/null || printf '%s' "${repo_dir}")"
+  while IFS= read -r wt; do
+    [ -n "${wt}" ] || continue
+    [ "${wt}" = "${main_wt}" ] && continue
+    git -C "${repo_dir}" worktree remove --force "${wt}" >/dev/null 2>&1 || \
+      rm -rf --one-file-system --preserve-root=all "${wt}" 2>/dev/null || true
+  done < <(git -C "${repo_dir}" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0, 10)}')
+  git -C "${repo_dir}" worktree prune --expire=now >/dev/null 2>&1 || \
+    git -C "${repo_dir}" worktree prune >/dev/null 2>&1 || true
+}
+zed_prune_worktrees() { mbx_prune_worktrees "$@"; }
+
 mbx_cleanup_checkout() {
+  mbx_prune_worktrees "${PWD}"
   if [ -x "${_mbx_bin}" ]; then
     MBX_CACHE_DIR="${_mbx_root}/cache" "${_mbx_bin}" clean >/dev/null 2>&1 || true
   fi
@@ -160,18 +178,39 @@ mbx_cleanup_checkout() {
 }
 zed_cleanup_checkout() { mbx_cleanup_checkout "$@"; }
 
-# Call right AFTER writing & verifying the deliverable .zip outside $PWD to leave ~0 MiB / ~0 inodes.
-zed_cleanup_repo_after_zip() {
-  local repo_dir="${1:-${PWD}}"
-  if [ -d "${repo_dir}/.git" ]; then
-    (cd "${repo_dir}" && mbx_cleanup_checkout) || true
-    if [ "${PWD}" = "${repo_dir}" ]; then
-      cd "$(dirname "${repo_dir}")" || true
-    fi
-    rm -rf --one-file-system --preserve-root=all "${repo_dir}" 2>/dev/null || true
+# Call right AFTER writing & verifying the deliverable .zip outside the repo directory.
+# Modes:
+#   Default (one-off session): deletes unused worktrees, build/cov/target trees, temp scratch, AND the
+#     checkout directory itself, keeping ONLY the shared Mr. Boxington cache (${_mbx_root}) for Rust.
+#   --keep-build (reusable session): keeps the checkout and warm build tree for an immediate follow-up
+#     task, while still pruning unused git worktrees and deleting build/cov, build/cargo/doc, *.profraw,
+#     and temporary verification scratch.
+mbx_cleanup_after_zip() {
+  local keep_build=0
+  if [ "${1:-}" = "--keep-build" ]; then
+    keep_build=1
+    shift
   fi
+  local repo_dir="${1:-${PWD}}"
+  if [ -d "${repo_dir}/.git" ] || [ -f "${repo_dir}/.git" ]; then
+    mbx_prune_worktrees "${repo_dir}"
+    if [ "${keep_build}" -eq 1 ]; then
+      rm -rf --one-file-system --preserve-root=all \
+        "${repo_dir}/build/cov" "${repo_dir}/build/cargo/doc" "${repo_dir}/target/doc" 2>/dev/null || true
+      find "${repo_dir}" -maxdepth 3 -name '*.profraw' -delete 2>/dev/null || true
+    else
+      (cd "${repo_dir}" && mbx_cleanup_checkout) || true
+      if [ "${PWD}" = "${repo_dir}" ]; then
+        cd "$(dirname "${repo_dir}")" || true
+      fi
+      rm -rf --one-file-system --preserve-root=all "${repo_dir}" 2>/dev/null || true
+    fi
+  fi
+  find "${_mbx_shared_root}/.tmp" -mindepth 1 -user "$(id -u)" -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name 'zed-port-*' -o -name 'zed_idiom_*' -o -name 'zed_b20_*' -o -name '*.profraw' \) -exec rm -rf -- {} + 2>/dev/null || true
   mbx_disk_guard
 }
+zed_cleanup_repo_after_zip() { mbx_cleanup_after_zip "$@"; }
 
 if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_CACHE_DIR="${_mbx_root}/cache"
