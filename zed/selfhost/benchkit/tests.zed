@@ -1,0 +1,225 @@
+//! End-to-end self-test suite and 4-way/PMU workload driver for `zed/selfhost/benchkit/`.
+//!
+//! Mirrors: crates/zed-benchkit/src/tests.rs and `tests_eval.rs` in pure `SyntaxMode::DotAssign` Zed,
+//! exercising `1x -> 8x` verdicts, `PREFERRED_RATIO`/`HARD_LIMIT_RATIO`, `O(1)`/`O(log n)`/`O(n)`/
+//! `O(n log n)` bounds, `BytesExpectation`, median/MAD filtering, PMU multiplexing rejection, throughput
+//! derivation, and fail-closed negative controls.
+
+import benchkit.alloc.{alloc_counter_new, allocated_bytes_of, byte_delta, record_alloc, record_realloc};
+import benchkit.measure.{
+  RawSample,
+  WorkBytes,
+  accumulate_sample,
+  best_samples_empty,
+  enforce_pmu_policy,
+  mad_filter_f64,
+  median_f64,
+  select_coupled_metric,
+};
+import benchkit.pmu.{
+  PmuRawSample,
+  aggregate_thread_pmu_counts,
+  collect_sibling_tids,
+  parse_proc_stat_tid,
+  validate_counter_read,
+};
+import benchkit.scaling.{
+  assert_bytes_ratio,
+  assert_work_expectation,
+  evaluate_measurements,
+  evaluate_three_point,
+  nlogn_ratio_limit,
+  regime_max_ratio,
+  report_throughput,
+};
+import benchkit.throughput.{heap_bytes_per_unit, per_unit_label, unit_label};
+
+/// Grouped zero-magic constants for deterministic self-test cases.
+TEST_CONSTS = {
+  #smallN -> 128,
+  #largeN -> 1024,
+  #workSmall -> 10000,
+  #workLinear -> 80000,
+  #workSublinear -> 14000,
+  #workAbovePref -> 96000,
+  #workQuadratic -> 640000,
+  #bytesSmall -> 4096,
+  #bytesLinear -> 32768,
+  #bytesQuadratic -> 262144,
+  #zero -> 0,
+  #passTag -> 1,
+  #failTag -> 0,
+};
+
+/// Verifies `BytesExpectation` (`#mustAllocate`, `#expectZero`) and `WorkExpectation` (`#linear`,
+/// `#sublinear`) positive and fail-closed negative controls.
+///
+/// ## Params
+/// - [case_id]: Selector `0..=5` across positive and negative expectation checks.
+///
+/// ## Returns
+/// `true` iff the selected check matches its exact expected pass/fail outcome.
+verify_expectations_case(case_id: int[0..=5]) -> bool = match case_id {
+  0 -> match evaluate_measurements(
+    "linear_alloc",
+    TEST_CONSTS[#smallN],
+    TEST_CONSTS[#largeN],
+    #retiredInstructions,
+    WorkBytes(work: TEST_CONSTS[#workSmall], bytes: TEST_CONSTS[#bytesSmall]),
+    WorkBytes(work: TEST_CONSTS[#workLinear], bytes: TEST_CONSTS[#bytesLinear]),
+  ) {
+    #zeroMeasurement -> false,
+    #workLimitExceeded -> false,
+    #bytesLimitExceeded -> false,
+    rep -> assert_bytes_ratio(rep, #mustAllocate) is #ok
+      && assert_bytes_ratio(rep, #expectZero) is #unexpectedAllocation
+      && assert_work_expectation(rep, #linear(5.0)) is #ok
+      && assert_work_expectation(rep, #sublinear(2.0)) is #sublinearLimitExceeded
+      && !rep.above_preferred,
+  },
+  1 -> match evaluate_measurements(
+    "zero_alloc_o1",
+    TEST_CONSTS[#smallN],
+    TEST_CONSTS[#largeN],
+    #retiredInstructions,
+    WorkBytes(work: TEST_CONSTS[#workSmall], bytes: TEST_CONSTS[#zero]),
+    WorkBytes(work: TEST_CONSTS[#workSublinear], bytes: TEST_CONSTS[#zero]),
+  ) {
+    #zeroMeasurement -> false,
+    #workLimitExceeded -> false,
+    #bytesLimitExceeded -> false,
+    rep -> assert_bytes_ratio(rep, #expectZero) is #ok
+      && assert_bytes_ratio(rep, #mustAllocate) is #unexpectedZeroBytes
+      && assert_work_expectation(rep, #sublinear(regime_max_ratio(#o1, 128, 0.0))) is #ok
+      && assert_work_expectation(rep, #linear(5.0)) is #workBelowMinimum,
+  },
+  2 -> evaluate_measurements(
+    "neg_quadratic_work",
+    TEST_CONSTS[#smallN],
+    TEST_CONSTS[#largeN],
+    #retiredInstructions,
+    WorkBytes(work: TEST_CONSTS[#workSmall], bytes: TEST_CONSTS[#zero]),
+    WorkBytes(work: TEST_CONSTS[#workQuadratic], bytes: TEST_CONSTS[#zero]),
+  ) is #workLimitExceeded,
+  3 -> evaluate_measurements(
+    "neg_zero_to_nonzero_bytes",
+    TEST_CONSTS[#smallN],
+    TEST_CONSTS[#largeN],
+    #retiredInstructions,
+    WorkBytes(work: TEST_CONSTS[#workSmall], bytes: TEST_CONSTS[#zero]),
+    WorkBytes(work: TEST_CONSTS[#workLinear], bytes: TEST_CONSTS[#bytesLinear]),
+  ) is #bytesLimitExceeded,
+  4 -> evaluate_measurements(
+    "neg_quadratic_bytes",
+    TEST_CONSTS[#smallN],
+    TEST_CONSTS[#largeN],
+    #retiredInstructions,
+    WorkBytes(work: TEST_CONSTS[#workSmall], bytes: TEST_CONSTS[#bytesSmall]),
+    WorkBytes(work: TEST_CONSTS[#workLinear], bytes: TEST_CONSTS[#bytesQuadratic]),
+  ) is #bytesLimitExceeded,
+  5 -> match evaluate_three_point(
+    "neg_superlinear_3pt",
+    TEST_CONSTS[#smallN],
+    #retiredInstructions,
+    WorkBytes(work: 1000, bytes: 0),
+    WorkBytes(work: 8000, bytes: 0),
+    WorkBytes(work: 80000, bytes: 0),
+    0.1,
+  ) {
+    #superlinearAcceleration -> true,
+    _ -> false,
+  },
+} test { 0 -> true, 1 -> true, 2 -> true, 3 -> true, 4 -> true, 5 -> true }
+
+/// Verifies coupled metric selection, PMU policy enforcement, median/MAD filtering, `/proc` sibling TID
+/// discovery, and throughput derivation end-to-end.
+///
+/// ## Returns
+/// `true` iff every benchkit subsystem check passes.
+verify_benchkit_subsystems() -> bool {
+  c0 = alloc_counter_new();
+  c1 = record_realloc(record_alloc(c0, true, 256), true, 512);
+  alloc_ok = byte_delta(allocated_bytes_of(c0), allocated_bytes_of(c1)) == 768;
+
+  s_pmu = accumulate_sample(best_samples_empty(), RawSample(instrs: #some(5000), nanos: 200, bytes: 128));
+  l_wall = accumulate_sample(best_samples_empty(), RawSample(instrs: #none, nanos: 1600, bytes: 1024));
+  coupled = select_coupled_metric(s_pmu, l_wall);
+  policy_ok = coupled.metric is #wallNanos
+    && enforce_pmu_policy(coupled.metric, true) is #pmuUnavailable
+    && enforce_pmu_policy(#retiredInstructions, true) is #ok;
+
+  mux_rej = validate_counter_read(
+    true,
+    PmuRawSample(count: 5000, time_enabled: 1000, time_running: 500),
+    false,
+  ) is #none;
+  agg_ok = match aggregate_thread_pmu_counts(#some(1000), [#some(0), #some(250)]) {
+    #some(1250) -> true,
+    _ -> false,
+  };
+  tid_ok = parse_proc_stat_tid("42 (zed) R") is #some(42)
+    && collect_sibling_tids(42, ["45", "42", "bad", "43"]).len == 2;
+
+  cleaned = mad_filter_f64([10.0, 10.2, 10.4, 10.1, 999.0], 3.5);
+  med_ok = cleaned.len == 4 && match median_f64(cleaned) { #some(m) -> m > 10.0 && m < 10.5, _ -> false };
+
+  nlogn_ok = nlogn_ratio_limit(1024, 0.0) < 10.5 && regime_max_ratio(#oLogN, 1024, 0.0) == 2.0;
+
+  tp_ok = match evaluate_measurements(
+    "tp",
+    100,
+    800,
+    #retiredInstructions,
+    WorkBytes(work: 2000, bytes: 400),
+    WorkBytes(work: 16000, bytes: 3200),
+  ) {
+    #zeroMeasurement -> false,
+    #workLimitExceeded -> false,
+    #bytesLimitExceeded -> false,
+    rep -> match report_throughput(rep, #bytes, 100, 800) {
+      #invalidSize -> false,
+      #zeroMeasurement -> false,
+      tp -> tp.per_unit_ratio == 1.0
+        && heap_bytes_per_unit(tp) == 4.0
+        && unit_label(#bytes) == "bytes"
+        && per_unit_label(#bytes) == "byte",
+    },
+  };
+
+  alloc_ok && policy_ok && mux_rej && agg_ok && tid_ok && med_ok && nlogn_ok && tp_ok
+} test { () -> true }
+
+/// Linear `O(n)` pure-Zed benchkit evaluation workload for 4-way differential parity and Core-0 Hardware-PMU
+/// `1x -> 8x` scaling audits.
+///
+/// ## Params
+/// - [n]: Number of synthetic scaling verdict evaluations to run (`>= 1`).
+///
+/// ## Returns
+/// Deterministic checksum over all [n] evaluations.
+benchkit_linear_workload(n: int[0..]) -> int {
+  loop i {
+    initial .acc = TEST_CONSTS[#zero];
+    while i < n;
+    w_small = TEST_CONSTS[#workSmall] + i;
+    w_large = w_small * 8;
+    b_small = TEST_CONSTS[#bytesSmall];
+    b_large = TEST_CONSTS[#bytesLinear];
+    delta = match evaluate_measurements(
+      "lin",
+      TEST_CONSTS[#smallN],
+      TEST_CONSTS[#largeN],
+      #retiredInstructions,
+      WorkBytes(work: w_small, bytes: b_small),
+      WorkBytes(work: w_large, bytes: b_large),
+    ) {
+      #zeroMeasurement -> TEST_CONSTS[#failTag],
+      #workLimitExceeded -> TEST_CONSTS[#failTag],
+      #bytesLimitExceeded -> TEST_CONSTS[#failTag],
+      rep -> if !rep.above_preferred && assert_bytes_ratio(rep, #mustAllocate) is #ok {
+        TEST_CONSTS[#passTag]
+      } else { TEST_CONSTS[#failTag] },
+    };
+    acc' = acc + delta;
+  }.acc
+} test { 0 -> 0, 16 -> 16 }

@@ -1,0 +1,325 @@
+//! Pure-Zed measurement aggregation, coupled metric selection, PMU policy enforcement, and robust median/MAD
+//! outlier filtering for `zed/selfhost/benchkit/`.
+//!
+//! Mirrors: crates/zed-benchkit/src/measure.rs (`validate_scale_size`, `validate_three_point_sizes`,
+//! `parse_pmu_env_value`, `enforce_pmu_policy`, `accumulate_sample`, `select_coupled_metric`,
+//! `select_coupled_metric_3`, `sanitize_tolerance`) plus median/MAD sample filtering in pure
+//! `SyntaxMode::DotAssign` Zed.
+
+/// Grouped zero-magic integer constants for input scaling and overflow guards.
+MEASURE_CONSTS = {
+  #scaleFactor -> 8,
+  #minValidN -> 1,
+  #maxScaleN -> 576460752303423487,
+  #maxThreePointN -> 72057594037927935,
+  #zeroWork -> 0,
+};
+
+/// Grouped zero-magic floating-point constants for tolerance sanitization and MAD filtering.
+MAD_CONSTS = { #zero -> 0.0, #half -> 0.5, #one -> 1.0, #madConsistency -> 1.4826, #defaultSigma -> 3.5 };
+
+/// Measurement source used for CPU work.
+type WorkMetric = #retiredInstructions | #wallNanos;
+
+/// Coupled `(work, bytes)` measurement pair for one input size.
+///
+/// ## Fields
+/// - [work]: Measured CPU work (retired instructions or wall nanoseconds).
+/// - [bytes]: Heap bytes allocated during the same repetition.
+struct WorkBytes { work: int[0..], bytes: int[0..] }
+
+/// Single raw repetition sample captured across PMU, wall clock, and allocator.
+///
+/// ## Fields
+/// - [instrs]: Validated hardware retired-instruction count, if available.
+/// - [nanos]: Elapsed wall-clock nanoseconds.
+/// - [bytes]: Heap bytes allocated during this repetition.
+struct RawSample { instrs: #some(int[0..]) | #none, nanos: int[0..], bytes: int[0..] }
+
+/// Minimum-work coupled samples accumulated across repetitions for one input size.
+///
+/// ## Fields
+/// - [instrs]: Best `(instructions, bytes)` pair, if any unmultiplexed PMU sample succeeded.
+/// - [nanos]: Best `(nanos, bytes)` pair across all repetitions.
+struct BestSamples { instrs: #some(WorkBytes) | #none, nanos: #some(WorkBytes) | #none }
+
+/// Matched `(metric, small, large)` pair guaranteed to share one [WorkMetric].
+///
+/// ## Fields
+/// - [metric]: Selected [WorkMetric].
+/// - [small]: Coupled `(work, bytes)` at `n`.
+/// - [large]: Coupled `(work, bytes)` at `8 * n`.
+struct CoupledPair { metric: WorkMetric, small: WorkBytes, large: WorkBytes }
+
+/// Matched `(metric, s1, s2, s3)` triple across `(n, 8n, 64n)`.
+///
+/// ## Fields
+/// - [metric]: Selected [WorkMetric].
+/// - [s1]: Coupled `(work, bytes)` at `n`.
+/// - [s2]: Coupled `(work, bytes)` at `8 * n`.
+/// - [s3]: Coupled `(work, bytes)` at `64 * n`.
+struct CoupledTriple { metric: WorkMetric, s1: WorkBytes, s2: WorkBytes, s3: WorkBytes }
+
+/// Single process-wide multi-thread measurement snapshot.
+///
+/// ## Fields
+/// - [metric]: Active [WorkMetric].
+/// - [work]: Measured CPU work in units of [metric].
+/// - [nanos]: Elapsed wall-clock nanoseconds.
+/// - [bytes]: Process heap bytes allocated.
+struct ThreadSample { metric: WorkMetric, work: int[0..], nanos: int[0..], bytes: int[0..] }
+
+/// Returns an empty [BestSamples] accumulator.
+///
+/// ## Returns
+/// [BestSamples] with `#none` for both `instrs` and `nanos`.
+best_samples_empty() -> BestSamples = BestSamples(instrs: #none, nanos: #none);
+
+/// Validates `n >= 1` and computes `8 * n` without overflow.
+///
+/// Mirrors `measure.rs::validate_scale_size`.
+///
+/// ## Params
+/// - [n]: Small input size.
+///
+/// ## Returns
+/// `8 * n`, `#zeroInputSize`, or `#inputOverflow`.
+validate_scale_size(n: int) -> int | #zeroInputSize | #inputOverflow = if n < MEASURE_CONSTS[#minValidN] {
+  #zeroInputSize
+} else if n > MEASURE_CONSTS[#maxScaleN] { #inputOverflow } else { n * MEASURE_CONSTS[#scaleFactor] } test {
+  0 -> #zeroInputSize,
+  -4 -> #zeroInputSize,
+  16 -> 128,
+  576460752303423488 -> #inputOverflow,
+}
+
+/// Validates `n >= 1` and computes `(8 * n, 64 * n)` without overflow.
+///
+/// Mirrors `measure.rs::validate_three_point_sizes`.
+///
+/// ## Params
+/// - [n]: Small input size.
+///
+/// ## Returns
+/// `(8 * n, 64 * n)`, `#zeroInputSize`, or `#inputOverflow`.
+validate_three_point_sizes(n: int) -> (int, int) | #zeroInputSize | #inputOverflow = if n
+  < MEASURE_CONSTS[#minValidN] { #zeroInputSize } else if n > MEASURE_CONSTS[#maxThreePointN] {
+  #inputOverflow
+} else {
+  n2 = n * MEASURE_CONSTS[#scaleFactor];
+  (n2, n2 * MEASURE_CONSTS[#scaleFactor])
+} test { 0 -> #zeroInputSize, 10 -> (80, 640), 72057594037927936 -> #inputOverflow }
+
+/// Parses `ZED_BENCH_REQUIRE_PMU` environment variable value (`"1"` or ASCII `"true"`).
+///
+/// Mirrors `measure.rs::parse_pmu_env_value`.
+///
+/// ## Params
+/// - [val]: Optional environment variable string.
+///
+/// ## Returns
+/// `true` iff hardware PMU counters are required.
+parse_pmu_env_value(val: #some(Utf8String) | #none) -> bool = match val {
+  #none -> false,
+  #some(s) -> {
+    lo = s.lower;
+    lo == "1" || lo == "true"
+  },
+} test {
+  #none -> false,
+  #some("0") -> false,
+  #some("1") -> true,
+  #some("true") -> true,
+  #some("TRUE") -> true,
+  #some("false") -> false,
+}
+
+/// Enforces the PMU availability policy (`S1-06`).
+///
+/// Mirrors `measure.rs::enforce_pmu_policy`.
+///
+/// ## Params
+/// - [metric]: Observed [WorkMetric].
+/// - [require_pmu]: `true` when `ZED_BENCH_REQUIRE_PMU=1` is active.
+///
+/// ## Returns
+/// `#ok` or `#pmuUnavailable`.
+enforce_pmu_policy(metric: WorkMetric, require_pmu: bool) -> #ok | #pmuUnavailable = if require_pmu
+  && !(metric is #retiredInstructions) { #pmuUnavailable } else { #ok } test {
+  (#retiredInstructions, true) -> #ok,
+  (#wallNanos, false) -> #ok,
+  (#wallNanos, true) -> #pmuUnavailable,
+}
+
+/// Returns `true` iff IEEE 754 `f64` value [x] is finite (neither `NaN` nor `±Inf`).
+///
+/// ## Params
+/// - [x]: Floating-point value.
+///
+/// ## Returns
+/// `true` for finite numbers.
+is_finite_f64(x: f64) -> bool = x == x && x - x == MAD_CONSTS[#zero] test {
+  0.0 -> true,
+  3.5 -> true,
+  -9.0 -> true,
+}
+
+/// Clamps negative or non-finite tolerances (`NaN`, `Inf`) to `0.0` (fail-closed).
+///
+/// Mirrors `measure.rs::sanitize_tolerance`.
+///
+/// ## Params
+/// - [tol]: Caller-supplied relative tolerance.
+///
+/// ## Returns
+/// Non-negative finite tolerance (`>= 0.0`).
+sanitize_tolerance(tol: f64) -> f64 = if is_finite_f64(tol) && tol > MAD_CONSTS[#zero] { tol } else {
+  MAD_CONSTS[#zero]
+} test { 0.15 -> 0.15, -0.25 -> 0.0, 0.0 -> 0.0 }
+
+/// Updates [best] with one [RawSample], keeping the minimum positive work coupled with its bytes.
+///
+/// Mirrors `measure.rs::accumulate_sample`.
+///
+/// ## Params
+/// - [best]: Current [BestSamples].
+/// - [sample]: New [RawSample].
+///
+/// ## Returns
+/// Updated [BestSamples].
+accumulate_sample(best: BestSamples, sample: RawSample) -> BestSamples {
+  next_instrs = match sample.instrs {
+    #some(ins) -> if ins > MEASURE_CONSTS[#zeroWork] {
+      match best.instrs {
+        #none -> #some(WorkBytes(work: ins, bytes: sample.bytes)),
+        #some(prev) -> if ins < prev.work { #some(WorkBytes(work: ins, bytes: sample.bytes)) } else {
+          best.instrs
+        },
+      }
+    } else { best.instrs },
+    #none -> best.instrs,
+  };
+  next_nanos = if sample.nanos > MEASURE_CONSTS[#zeroWork] {
+    match best.nanos {
+      #none -> #some(WorkBytes(work: sample.nanos, bytes: sample.bytes)),
+      #some(prev) -> if prev.work == MEASURE_CONSTS[#zeroWork] || sample.nanos < prev.work {
+        #some(WorkBytes(work: sample.nanos, bytes: sample.bytes))
+      } else { best.nanos },
+    }
+  } else {
+    match best.nanos {
+      #none -> #some(WorkBytes(work: MEASURE_CONSTS[#zeroWork], bytes: sample.bytes)),
+      #some(_) -> best.nanos,
+    }
+  };
+  BestSamples(instrs: next_instrs, nanos: next_nanos)
+}
+
+/// Resolves a matched [CoupledPair] so `n` and `8n` never compare incommensurable units.
+///
+/// Mirrors `measure.rs::select_coupled_metric`.
+///
+/// ## Params
+/// - [small]: Accumulated samples at `n`.
+/// - [large]: Accumulated samples at `8 * n`.
+///
+/// ## Returns
+/// [CoupledPair] with `#retiredInstructions` iff both sides recorded valid PMU counts.
+select_coupled_metric(small: BestSamples, large: BestSamples) -> CoupledPair = match (
+  small.instrs,
+  large.instrs,
+) {
+  (#some(s), #some(l)) -> CoupledPair(metric: #retiredInstructions, small: s, large: l),
+  _ -> {
+    zero = WorkBytes(work: MEASURE_CONSTS[#zeroWork], bytes: MEASURE_CONSTS[#zeroWork]);
+    s_ns = match small.nanos { #some(v) -> v, #none -> zero };
+    l_ns = match large.nanos { #some(v) -> v, #none -> zero };
+    CoupledPair(metric: #wallNanos, small: s_ns, large: l_ns)
+  },
+};
+
+/// Resolves a matched [CoupledTriple] across `(n, 8n, 64n)`.
+///
+/// Mirrors `measure.rs::select_coupled_metric_3`.
+///
+/// ## Params
+/// - [s1]: Accumulated samples at `n`.
+/// - [s2]: Accumulated samples at `8 * n`.
+/// - [s3]: Accumulated samples at `64 * n`.
+///
+/// ## Returns
+/// [CoupledTriple] with `#retiredInstructions` iff all three points recorded valid PMU counts.
+select_coupled_metric_3(s1: BestSamples, s2: BestSamples, s3: BestSamples) -> CoupledTriple = match (
+  s1.instrs,
+  s2.instrs,
+  s3.instrs,
+) {
+  (#some(a), #some(b), #some(c)) -> CoupledTriple(metric: #retiredInstructions, s1: a, s2: b, s3: c),
+  _ -> {
+    zero = WorkBytes(work: MEASURE_CONSTS[#zeroWork], bytes: MEASURE_CONSTS[#zeroWork]);
+    a_ns = match s1.nanos { #some(v) -> v, #none -> zero };
+    b_ns = match s2.nanos { #some(v) -> v, #none -> zero };
+    c_ns = match s3.nanos { #some(v) -> v, #none -> zero };
+    CoupledTriple(metric: #wallNanos, s1: a_ns, s2: b_ns, s3: c_ns)
+  },
+};
+
+/// Returns the absolute value `|x|` of an `f64`.
+local abs_f64(x: f64) -> f64 = if x < MAD_CONSTS[#zero] { MAD_CONSTS[#zero] - x } else { x };
+
+/// Computes the exact median of a non-empty `[f64[finite]]` sample slice.
+///
+/// ## Params
+/// - [xs]: Finite sample values.
+///
+/// ## Returns
+/// `#some(median)` for non-empty [xs], else `#none`.
+median_f64(xs: [f64[finite]]) -> #some(f64) | #none {
+  n = xs.len;
+  if n == 0 { #none } else {
+    sorted = xs.sort(#asc);
+    mid = n div 2;
+    if n - mid * 2 == 1 { #some(sorted[mid] else #outOfBounds -> MAD_CONSTS[#zero]) } else {
+      lo = sorted[mid - 1] else #outOfBounds -> MAD_CONSTS[#zero];
+      hi = sorted[mid] else #outOfBounds -> MAD_CONSTS[#zero];
+      #some((lo + hi) * MAD_CONSTS[#half])
+    }
+  }
+} test { [] -> #none, [10.0, 2.0, 6.0] -> #some(6.0), [10.0, 2.0, 4.0, 8.0] -> #some(6.0) }
+
+/// Computes the Median Absolute Deviation (MAD) of [xs].
+///
+/// ## Params
+/// - [xs]: Sample values.
+///
+/// ## Returns
+/// `#some(mad)` for non-empty [xs], else `#none`.
+mad_f64(xs: [f64[finite]]) -> #some(f64) | #none = match median_f64(xs) {
+  #none -> #none,
+  #some(med) -> {
+    devs: [f64[finite]] = for x in xs {
+      d = abs_f64(x - med);
+      if d is f64[finite] then d else MAD_CONSTS[#zero]
+    };
+    median_f64(devs)
+  },
+} test { [] -> #none, [10.0, 10.0, 11.0, 12.0, 100.0] -> #some(1.0) }
+
+/// Filters outliers from [xs] using the robust median/MAD criterion (`|x - med| <= sigma * 1.4826 * mad`).
+///
+/// When `mad == 0.0`, retains only values equal to the median.
+///
+/// ## Params
+/// - [xs]: Input sample values.
+/// - [sigma]: Threshold multiplier (e.g. `3.5`; negative/non-finite clamps to `0.0`).
+///
+/// ## Returns
+/// Filtered sample array preserving original order.
+mad_filter_f64(xs: [f64[finite]], sigma: f64) -> [f64[finite]] = match (median_f64(xs), mad_f64(xs)) {
+  (#some(med), #some(mad)) -> {
+    s = sanitize_tolerance(sigma);
+    limit = s * MAD_CONSTS[#madConsistency] * mad;
+    xs.where(x -> abs_f64(x - med) <= limit).orderedValues
+  },
+  _ -> [],
+} test { ([10.0, 10.5, 11.0, 10.2, 500.0], 3.5) -> [10.0, 10.5, 11.0, 10.2], ([], 3.5) -> [] }
