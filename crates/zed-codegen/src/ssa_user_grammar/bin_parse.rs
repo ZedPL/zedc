@@ -1,29 +1,45 @@
 //! Direct-to-Cranelift SSA lowering for constant `ZUG1` `StructBinary` `GrammarParse`.
-//!
-//! For inline `SmallBytes` (`total_bytes <= 14` on little-endian hosts), unpacks all
-//! fixed-width scalars and byte literals directly from the `(tag, payload)` register
-//! pair with zero stack spills; falls back to `emit_bytes_view` for heap `BytesSlice`
-//! and to `zed_rt_user_grammar_parse` on any mismatch or error for bit-exact `#syntaxError`.
 
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_rt::user_grammar_rt::{RtEndian, RtGrammarProgram, RtScalarType};
-use zed_rt::{CANON_NAN_BITS, SMALL_INLINE_CAP, tag};
+use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
 use zed_zir::ValueId;
 
-use super::emit_grammar_call;
-use super::plan::{BinStep, BinaryStructPlan, plan_binary_struct, scalar_byte_len};
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
-use crate::closure_gen::pack_words_to_slot;
+use super::bin_bits::emit_decode_bit_group;
+use super::bin_scalar::{emit_decode_scalar_from_raw, emit_load_le_bytes};
+use super::codec_util::{emit_word_batched_lit_check, emit_word_batched_lit_store};
+use super::plan::{
+    BinStep, BinaryStructPlan, MAX_BIN_STRUCT_BYTES, STACK_FLAT_I64_CAP, TaggedArm,
+    plan_binary_struct, scalar_byte_len,
+};
+use super::{
+    StagedKind, alloc_stack_ptr, can_borrow_input_bytes, emit_rt_const_buf, emit_sorted_record_out,
+    emit_stack_rc_header, finish_grammar_merge, try_plan_wolaz_stage,
+};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_bytes_fast::emit_bytes_view;
-use crate::ssa_flat_vec::{create_slow_merge, guard_step};
+use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_TAG_OFF, create_slow_merge, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 
-/// Emits specialized inline Cranelift SSA for constant binary `GrammarParse`,
-/// returning `None` if the rule is not a fixed-width `StructBinary`.
+const BYTES_SLICE_BUF_TAG_OFF: i32 = 24;
+const BYTES_SLICE_BUF_PTR_OFF: i32 = 32;
+const BYTES_SLICE_OFFSET_OFF: i32 = 40;
+const BYTES_SLICE_LEN_OFF: i32 = 48;
+
+#[derive(Clone, Copy)]
+struct ParseEnv {
+    data_ptr: Value,
+    byte_len: Value,
+    in_pay: Value,
+    wolaz_ok: bool,
+    borrow_ok: bool,
+}
+
+/// Emits specialized inline Cranelift SSA for constant binary `GrammarParse`.
 pub(super) fn try_emit_binary_parse<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     prog: &RtGrammarProgram,
@@ -35,7 +51,16 @@ pub(super) fn try_emit_binary_parse<M: Module>(
         return None;
     }
     let plan = plan_binary_struct(prog, rule_idx)?;
-    Some(emit_binary_parse_plan(fl, &plan, inputs, out_repr))
+    let mut wfields = Vec::new();
+    let wolaz_ok = plan.collect_wolaz_fields(&mut wfields) <= MAX_BIN_STRUCT_BYTES
+        && try_plan_wolaz_stage(fl, out_repr, StagedKind::Record, &wfields);
+    if plan.has_length_repeat && !wolaz_ok {
+        return None;
+    }
+    let borrow_ok = wolaz_ok && can_borrow_input_bytes(fl, inputs[2]);
+    Some(emit_binary_parse_plan(
+        fl, &plan, inputs, out_repr, wolaz_ok, borrow_ok,
+    ))
 }
 
 fn emit_binary_parse_plan<M: Module>(
@@ -43,444 +68,406 @@ fn emit_binary_parse_plan<M: Module>(
     plan: &BinaryStructPlan,
     inputs: &[ValueId],
     out_repr: ValRepr,
+    wolaz_ok: bool,
+    borrow_ok: bool,
 ) -> SsaVal {
     let input_val = fl.val(inputs[2]);
     let (ct, cp) = box_to_word(&mut fl.builder, input_val);
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-
-    let can_reg_small = plan.total_bytes <= SMALL_INLINE_CAP
-        && cfg!(target_endian = "little")
-        && !plan.steps.iter().any(|s| {
-            matches!(
-                s,
-                BinStep::BytesLit {
-                    capture_sym: Some(_),
-                    ..
-                }
-            )
-        });
-
-    if can_reg_small {
-        emit_reg_small_parse(fl, plan, ct, cp, slow_blk, merge_blk);
-    }
-
     let view = emit_bytes_view(&mut fl.builder, ct, cp);
     let has_ptr = fl
         .builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, view.data_ptr, 0);
     guard_step(&mut fl.builder, has_ptr, slow_blk);
-    let len_ok = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, view.byte_len, plan.total_bytes as i64);
-    guard_step(&mut fl.builder, len_ok, slow_blk);
-
-    let decoded = emit_decode_steps_from_ptr(fl, plan, view.data_ptr, slow_blk);
-    let (rt, rp) = emit_sorted_record(fl, plan, &decoded);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-
-    fl.builder.switch_to_block(slow_blk);
-    fl.builder.seal_block(slow_blk);
-    let slow_res = emit_grammar_call(
+    if let Some(total) = plan.fixed_bytes {
+        let len_ok = fl
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, view.byte_len, total as i64);
+        guard_step(&mut fl.builder, len_ok, slow_blk);
+    }
+    let env = ParseEnv {
+        data_ptr: view.data_ptr,
+        byte_len: view.byte_len,
+        in_pay: cp,
+        wolaz_ok,
+        borrow_ok,
+    };
+    let zero = fl.builder.ins().iconst(types::I64, 0);
+    let (end_pos, slots) = emit_decode_cursor_plan(fl, plan, env, zero, slow_blk);
+    if plan.fixed_bytes.is_none() {
+        let at_end = fl.builder.ins().icmp(IntCC::Equal, end_pos, view.byte_len);
+        guard_step(&mut fl.builder, at_end, slow_blk);
+    }
+    let res = emit_sorted_record_out(fl, wolaz_ok, &plan.sorted_fields, &slots);
+    finish_grammar_merge(
         fl,
         fl.mctx.rt.r7.user_grammar.parse,
+        slow_blk,
+        merge_blk,
+        res,
         inputs,
-        ValRepr::BoxedWord,
+        out_repr,
+    )
+}
+
+fn emit_decode_cursor_plan<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &BinaryStructPlan,
+    env: ParseEnv,
+    mut pos: Value,
+    slow_blk: Block,
+) -> (Value, Vec<(Value, Value)>) {
+    let dummy = fl.builder.ins().iconst(types::I64, 0);
+    let (mut slots, mut ints) = (
+        vec![(dummy, dummy); plan.num_slots],
+        vec![dummy; plan.num_slots],
     );
-    let (st, sp) = box_to_word(&mut fl.builder, slow_res);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
-
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    let (mt, mp) = {
-        let ps = fl.builder.block_params(merge_blk);
-        (ps[0], ps[1])
-    };
-    unbox_from_word(&mut fl.builder, out_repr, mt, mp)
-}
-
-fn emit_reg_small_parse<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    plan: &BinaryStructPlan,
-    ct: Value,
-    cp: Value,
-    slow_blk: Block,
-    merge_blk: Block,
-) {
-    let small_blk = fl.builder.create_block();
-    let mem_blk = fl.builder.create_block();
-    let hdr_mask = fl.builder.ins().band_imm_u(ct, 0xFFFF);
-    let want_hdr = (tag::SMALL_BYTES as i64) | ((plan.total_bytes as i64) << 8);
-    let is_small = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, hdr_mask, want_hdr);
-    fl.builder
-        .ins()
-        .brif(is_small, small_blk, &[], mem_blk, &[]);
-    fl.builder.switch_to_block(small_blk);
-    fl.builder.seal_block(small_blk);
-    let decoded = emit_decode_steps_from_regs(fl, plan, ct, cp, slow_blk);
-    let (rt, rp) = emit_sorted_record(fl, plan, &decoded);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-    fl.builder.switch_to_block(mem_blk);
-    fl.builder.seal_block(mem_blk);
-}
-
-fn emit_decode_steps_from_regs<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    plan: &BinaryStructPlan,
-    ct: Value,
-    cp: Value,
-    slow_blk: Block,
-) -> Vec<Option<(Value, Value)>> {
-    let mut decoded = Vec::with_capacity(plan.steps.len());
-    for step in &plan.steps {
-        match step {
-            BinStep::BytesLit { offset, bytes, .. } => {
-                for (i, &want) in bytes.iter().enumerate() {
-                    let raw = extract_from_word_pair(fl, ct, cp, 2 + *offset + i, 1);
-                    let b = fl.builder.ins().band_imm_u(raw, 0xFF);
-                    let eq = fl
-                        .builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, b, i64::from(want));
-                    guard_step(&mut fl.builder, eq, slow_blk);
-                }
-                decoded.push(None);
-            }
-            BinStep::Scalar {
-                offset,
-                scalar,
-                endian,
-                capture_sym,
-            } => {
-                let raw64 =
-                    extract_from_word_pair(fl, ct, cp, 2 + *offset, scalar_byte_len(*scalar));
-                let w = emit_decode_scalar_from_raw(fl, raw64, *scalar, *endian, slow_blk);
-                decoded.push(capture_sym.map(|_| w));
-            }
+    let is_dyn = plan.fixed_bytes.is_none();
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if is_dyn && plan.rem_guards[idx] > 0 {
+            let need = fl
+                .builder
+                .ins()
+                .iadd_imm_s(pos, plan.rem_guards[idx] as i64);
+            let ok = fl
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, need, env.byte_len);
+            guard_step(&mut fl.builder, ok, slow_blk);
         }
+        pos = emit_decode_step(fl, step, env, pos, is_dyn, &mut slots, &mut ints, slow_blk);
     }
-    decoded
+    (pos, slots)
 }
 
-fn extract_from_word_pair<M: Module>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes single binary grammar step at cursor"
+)]
+fn emit_decode_step<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    ct: Value,
-    cp: Value,
-    pos: usize,
-    width: usize,
+    step: &BinStep,
+    env: ParseEnv,
+    pos: Value,
+    is_dyn: bool,
+    slots: &mut [(Value, Value)],
+    ints: &mut [Value],
+    slow_blk: Block,
 ) -> Value {
-    if pos + width <= 8 {
-        fl.builder.ins().ushr_imm_u(ct, (pos * 8) as i64)
-    } else if pos >= 8 {
-        let sh = ((pos - 8) * 8) as i64;
-        if sh == 0 {
-            cp
-        } else {
-            fl.builder.ins().ushr_imm_u(cp, sh)
-        }
-    } else {
-        let lo = fl.builder.ins().ushr_imm_u(ct, (pos * 8) as i64);
-        let hi = fl.builder.ins().ishl_imm_u(cp, ((8 - pos) * 8) as i64);
-        fl.builder.ins().bor(lo, hi)
-    }
-}
-
-fn emit_decode_steps_from_ptr<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    plan: &BinaryStructPlan,
-    data_ptr: Value,
-    slow_blk: Block,
-) -> Vec<Option<(Value, Value)>> {
-    let mut decoded = Vec::with_capacity(plan.steps.len());
-    for step in &plan.steps {
-        match step {
-            BinStep::BytesLit {
-                offset,
-                bytes,
-                capture_sym,
-            } => {
-                emit_bytes_lit_check(fl, data_ptr, *offset, bytes, slow_blk);
-                if capture_sym.is_some() {
-                    let w = emit_const_bytes_from_ptr(fl, data_ptr, *offset, bytes.len());
-                    decoded.push(Some(w));
-                } else {
-                    decoded.push(None);
-                }
+    match step {
+        BinStep::BytesLit(bytes, cap) => {
+            let ptr = fl.builder.ins().iadd(env.data_ptr, pos);
+            emit_word_batched_lit_check(fl, ptr, bytes, slow_blk);
+            if let Some(s) = *cap {
+                slots[s] = emit_captured_bytes_lit(fl, bytes, env, ptr, pos);
             }
-            BinStep::Scalar {
-                offset,
-                scalar,
-                endian,
-                capture_sym,
-            } => {
-                let w = emit_decode_scalar(fl, data_ptr, *offset, *scalar, *endian, slow_blk);
-                decoded.push(capture_sym.map(|_| w));
+            fl.builder.ins().iadd_imm_s(pos, bytes.len() as i64)
+        }
+        BinStep::Scalar(sc, endian, cap) => {
+            let (ptr, w) = (
+                fl.builder.ins().iadd(env.data_ptr, pos),
+                scalar_byte_len(*sc),
+            );
+            let raw = emit_load_le_bytes(fl, ptr, w);
+            let word = emit_decode_scalar_from_raw(fl, raw, *sc, *endian, slow_blk);
+            if let Some(s) = *cap {
+                slots[s] = word;
+                ints[s] = word.1;
             }
+            fl.builder.ins().iadd_imm_s(pos, w as i64)
+        }
+        BinStep::BitGroup(bw, lsb, fields) => {
+            let ptr = fl.builder.ins().iadd(env.data_ptr, pos);
+            let raw = emit_load_le_bytes(fl, ptr, *bw);
+            emit_decode_bit_group(fl, raw, (*bw, *lsb), fields, slots, ints, slow_blk);
+            fl.builder.ins().iadd_imm_s(pos, *bw as i64)
+        }
+        BinStep::Tagged(ts, arms, cap) => {
+            let (npos, vt, vp) =
+                emit_decode_tagged(fl, env, pos, ints[*ts], arms, is_dyn, slow_blk);
+            if let Some(s) = *cap {
+                slots[s] = (vt, vp);
+                ints[s] = vp;
+            }
+            npos
+        }
+        BinStep::LengthScalar(ls, sc, endian, cap) => {
+            let (npos, w) = emit_decode_length_scalar(
+                fl,
+                env,
+                pos,
+                ints[*ls],
+                (*sc, *endian),
+                cap.is_some(),
+                slow_blk,
+            );
+            if let Some(s) = *cap {
+                slots[s] = w;
+            }
+            npos
+        }
+        BinStep::SubStruct(sub, cap) => {
+            let (npos, sub_slots) = emit_decode_cursor_plan(fl, sub, env, pos, slow_blk);
+            slots[*cap] = emit_sorted_record_out(fl, env.wolaz_ok, &sub.sorted_fields, &sub_slots);
+            npos
         }
     }
-    decoded
 }
 
-fn emit_bytes_lit_check<M: Module>(
+fn const_small_bytes_word<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    data_ptr: Value,
-    offset: usize,
-    expected: &[u8],
-    slow_blk: Block,
-) {
-    let mf = MachMemFlags::trusted();
-    for (i, &want) in expected.iter().enumerate() {
-        let off = (offset + i) as i32;
-        let b = fl.builder.ins().uload8(types::I64, mf, data_ptr, off);
-        let eq = fl
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, b, i64::from(want));
-        guard_step(&mut fl.builder, eq, slow_blk);
-    }
-}
-
-fn emit_const_bytes_from_ptr<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    data_ptr: Value,
-    offset: usize,
-    len: usize,
+    bs: &[u8],
 ) -> (Value, Value) {
-    let ptr = if offset == 0 {
-        data_ptr
+    let mut raw = [0u8; 16];
+    raw[0] = tag::SMALL_BYTES as u8;
+    raw[1] = bs.len() as u8;
+    raw[2..2 + bs.len()].copy_from_slice(bs);
+    let (mut t_arr, mut p_arr) = ([0u8; 8], [0u8; 8]);
+    t_arr.copy_from_slice(&raw[..8]);
+    p_arr.copy_from_slice(&raw[8..]);
+    let b = &mut fl.builder;
+    (
+        b.ins().iconst(types::I64, i64::from_le_bytes(t_arr)),
+        b.ins().iconst(types::I64, i64::from_le_bytes(p_arr)),
+    )
+}
+
+fn emit_captured_bytes_lit<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    bytes: &[u8],
+    env: ParseEnv,
+    ptr: Value,
+    pos: Value,
+) -> (Value, Value) {
+    if bytes.len() <= SMALL_INLINE_CAP {
+        return const_small_bytes_word(fl, bytes);
+    }
+    if env.borrow_ok {
+        return emit_borrowed_bytes_slice(fl, env.in_pay, pos, bytes.len());
+    }
+    if env.wolaz_ok {
+        let (cap, bptr) = (bytes.len(), alloc_stack_ptr(fl, 24 + bytes.len()));
+        let len32 = fl.builder.ins().iconst(types::I32, cap as i64);
+        emit_stack_rc_header(fl, bptr, ObjTag::BytesBuf, len32, cap as u32, None);
+        let dst = fl.builder.ins().iadd_imm_s(bptr, i64::from(FLAT_DATA_OFF));
+        emit_word_batched_lit_store(fl, dst, bytes);
+        return (
+            fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64),
+            bptr,
+        );
+    }
+    let len_v = fl.builder.ins().iconst(types::I64, bytes.len() as i64);
+    emit_rt_const_buf(fl, fl.mctx.rt.const_bytes, ptr, len_v)
+}
+
+fn emit_borrowed_bytes_slice<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    in_pay: Value,
+    pos: Value,
+    byte_len: usize,
+) -> (Value, Value) {
+    let (sptr, z32) = (
+        alloc_stack_ptr(fl, 56),
+        fl.builder.ins().iconst(types::I32, 0),
+    );
+    emit_stack_rc_header(fl, sptr, ObjTag::BytesSlice, z32, 0, None);
+    let (b, mf) = (&mut fl.builder, MachMemFlags::trusted());
+    let otag = b.ins().uload8(types::I64, mf, in_pay, FLAT_TAG_OFF);
+    let is_buf = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesBuf as i64);
+    let (b_blk, s_blk, m_blk) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(m_blk, types::I64);
+    b.append_block_param(m_blk, types::I64);
+    b.ins().brif(is_buf, b_blk, &[], s_blk, &[]);
+    b.switch_to_block(b_blk);
+    b.seal_block(b_blk);
+    let z64 = b.ins().iconst(types::I64, 0);
+    b.ins().jump(m_blk, &[in_pay.into(), z64.into()]);
+    b.switch_to_block(s_blk);
+    b.seal_block(s_blk);
+    let (sb_p, sb_o) = (
+        b.ins()
+            .load(types::I64, mf, in_pay, BYTES_SLICE_BUF_PTR_OFF),
+        b.ins().load(types::I64, mf, in_pay, BYTES_SLICE_OFFSET_OFF),
+    );
+    b.ins().jump(m_blk, &[sb_p.into(), sb_o.into()]);
+    b.switch_to_block(m_blk);
+    b.seal_block(m_blk);
+    let ps = b.block_params(m_blk);
+    let (buf_ptr, base_off) = (ps[0], ps[1]);
+    let (htag, tot_off, len_v) = (
+        b.ins().iconst(types::I64, tag::HEAP_PTR as i64),
+        b.ins().iadd(base_off, pos),
+        b.ins().iconst(types::I64, byte_len as i64),
+    );
+    for (off, v) in [
+        (BYTES_SLICE_BUF_TAG_OFF, htag),
+        (BYTES_SLICE_BUF_PTR_OFF, buf_ptr),
+        (BYTES_SLICE_OFFSET_OFF, tot_off),
+        (BYTES_SLICE_LEN_OFF, len_v),
+    ] {
+        b.ins().store(mf, v, sptr, off);
+    }
+    (htag, sptr)
+}
+
+fn emit_decode_tagged<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    env: ParseEnv,
+    pos: Value,
+    tag_val: Value,
+    arms: &[(i64, TaggedArm)],
+    need_bounds: bool,
+    slow_blk: Block,
+) -> (Value, Value, Value) {
+    let done = fl.builder.create_block();
+    for _ in 0..3 {
+        fl.builder.append_block_param(done, types::I64);
+    }
+    for &(tval, ref arm) in arms {
+        let (arm_blk, next_chk) = (fl.builder.create_block(), fl.builder.create_block());
+        let eq = fl.builder.ins().icmp_imm_s(IntCC::Equal, tag_val, tval);
+        fl.builder.ins().brif(eq, arm_blk, &[], next_chk, &[]);
+        fl.builder.switch_to_block(arm_blk);
+        fl.builder.seal_block(arm_blk);
+        let (w, next_pos) = (
+            arm.byte_len(),
+            fl.builder.ins().iadd_imm_s(pos, arm.byte_len() as i64),
+        );
+        if need_bounds {
+            let ok = fl
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, next_pos, env.byte_len);
+            guard_step(&mut fl.builder, ok, slow_blk);
+        }
+        let ptr = fl.builder.ins().iadd(env.data_ptr, pos);
+        let (vt, vp) = match arm {
+            TaggedArm::Scalar(sc, endian) => {
+                let raw = emit_load_le_bytes(fl, ptr, w);
+                emit_decode_scalar_from_raw(fl, raw, *sc, *endian, slow_blk)
+            }
+            TaggedArm::BytesLit(bs) => {
+                emit_word_batched_lit_check(fl, ptr, bs, slow_blk);
+                const_small_bytes_word(fl, bs)
+            }
+        };
+        fl.builder
+            .ins()
+            .jump(done, &[next_pos.into(), vt.into(), vp.into()]);
+        fl.builder.switch_to_block(next_chk);
+        fl.builder.seal_block(next_chk);
+    }
+    fl.builder.ins().jump(slow_blk, &[]);
+    fl.builder.switch_to_block(done);
+    fl.builder.seal_block(done);
+    let ps = fl.builder.block_params(done);
+    (ps[0], ps[1], ps[2])
+}
+
+fn emit_decode_length_scalar<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    env: ParseEnv,
+    pos: Value,
+    count: Value,
+    (sc, endian): (RtScalarType, RtEndian),
+    captured: bool,
+    slow_blk: Block,
+) -> (Value, (Value, Value)) {
+    let max_n = if captured {
+        STACK_FLAT_I64_CAP
     } else {
-        fl.builder.ins().iadd_imm_s(data_ptr, offset as i64)
+        MAX_BIN_STRUCT_BYTES
     };
-    let len_v = fl.builder.ins().iconst(types::I64, len as i64);
-    let atoms = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.const_bytes, fl.builder.func);
-    let call = fl
+    let cap_ok = fl
         .builder
         .ins()
-        .call(callee, &[fl.ctx_val, atoms, ptr, len_v]);
-    let r = fl.builder.inst_results(call);
-    (r[0], r[1])
-}
-
-fn emit_decode_scalar_from_raw<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    raw64: Value,
-    sc: RtScalarType,
-    endian: RtEndian,
-    slow_blk: Block,
-) -> (Value, Value) {
-    let swap = (endian != RtEndian::Little) == cfg!(target_endian = "little");
-    match sc {
-        RtScalarType::U8 => {
-            let v = fl.builder.ins().band_imm_u(raw64, 0xFF);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::I8 => {
-            let b = fl.builder.ins().ireduce(types::I8, raw64);
-            let v = fl.builder.ins().sextend(types::I64, b);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::Bool => {
-            let v = fl.builder.ins().band_imm_u(raw64, 0xFF);
-            let ok = fl
-                .builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 1);
-            guard_step(&mut fl.builder, ok, slow_blk);
-            let t = fl.builder.ins().iconst(types::I64, tag::BOOL as i64);
-            (t, v)
-        }
-        RtScalarType::U16 | RtScalarType::I16 => {
-            let raw = fl.builder.ins().ireduce(types::I16, raw64);
-            let ord = bswap_if(fl, raw, swap);
-            let v = if sc == RtScalarType::U16 {
-                fl.builder.ins().uextend(types::I64, ord)
-            } else {
-                fl.builder.ins().sextend(types::I64, ord)
-            };
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::U32 | RtScalarType::I32 | RtScalarType::F32 => {
-            let raw = fl.builder.ins().ireduce(types::I32, raw64);
-            let ord = bswap_if(fl, raw, swap);
-            emit_decode_32(fl, sc, ord)
-        }
-        RtScalarType::Int | RtScalarType::U64 | RtScalarType::I64 | RtScalarType::F64 => {
-            let ord = if swap {
-                fl.builder.ins().bswap(raw64)
-            } else {
-                raw64
-            };
-            emit_decode_64(fl, sc, ord, slow_blk)
-        }
-    }
-}
-
-fn emit_decode_scalar<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    data_ptr: Value,
-    offset: usize,
-    sc: RtScalarType,
-    endian: RtEndian,
-    slow_blk: Block,
-) -> (Value, Value) {
-    let mf = MachMemFlags::trusted();
-    let off = offset as i32;
-    let swap = (endian != RtEndian::Little) == cfg!(target_endian = "little");
-    match sc {
-        RtScalarType::U8 => {
-            let v = fl.builder.ins().uload8(types::I64, mf, data_ptr, off);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::I8 => {
-            let v = fl.builder.ins().sload8(types::I64, mf, data_ptr, off);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::Bool => {
-            let v = fl.builder.ins().uload8(types::I64, mf, data_ptr, off);
-            let ok = fl
-                .builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, 1);
-            guard_step(&mut fl.builder, ok, slow_blk);
-            let t = fl.builder.ins().iconst(types::I64, tag::BOOL as i64);
-            (t, v)
-        }
-        RtScalarType::U16 | RtScalarType::I16 => {
-            let raw = fl.builder.ins().load(types::I16, mf, data_ptr, off);
-            let ord = bswap_if(fl, raw, swap);
-            let v = if sc == RtScalarType::U16 {
-                fl.builder.ins().uextend(types::I64, ord)
-            } else {
-                fl.builder.ins().sextend(types::I64, ord)
-            };
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::U32 | RtScalarType::I32 | RtScalarType::F32 => {
-            let raw = fl.builder.ins().load(types::I32, mf, data_ptr, off);
-            let ord = bswap_if(fl, raw, swap);
-            emit_decode_32(fl, sc, ord)
-        }
-        RtScalarType::Int | RtScalarType::U64 | RtScalarType::I64 | RtScalarType::F64 => {
-            let raw = fl.builder.ins().load(types::I64, mf, data_ptr, off);
-            let ord = bswap_if(fl, raw, swap);
-            emit_decode_64(fl, sc, ord, slow_blk)
-        }
-    }
-}
-
-fn emit_decode_64<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    sc: RtScalarType,
-    ord: Value,
-    slow_blk: Block,
-) -> (Value, Value) {
-    if sc == RtScalarType::F64 {
-        let f = fl
-            .builder
-            .ins()
-            .bitcast(types::F64, MachMemFlags::new(), ord);
-        emit_canon_f64_word(fl, f)
+        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, count, max_n as i64);
+    guard_step(&mut fl.builder, cap_ok, slow_blk);
+    let (w, sh) = (scalar_byte_len(sc), scalar_byte_len(sc).trailing_zeros());
+    let span = if sh == 0 {
+        count
     } else {
-        if sc == RtScalarType::U64 {
-            let fits = fl
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, ord, 0);
-            guard_step(&mut fl.builder, fits, slow_blk);
-        }
-        let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-        (t, ord)
-    }
-}
-
-fn emit_decode_32<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    sc: RtScalarType,
-    ord: Value,
-) -> (Value, Value) {
-    match sc {
-        RtScalarType::U32 => {
-            let v = fl.builder.ins().uextend(types::I64, ord);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        RtScalarType::I32 => {
-            let v = fl.builder.ins().sextend(types::I64, ord);
-            let t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            (t, v)
-        }
-        _ => {
-            let f32_v = fl
-                .builder
-                .ins()
-                .bitcast(types::F32, MachMemFlags::new(), ord);
-            let f64_v = fl.builder.ins().fpromote(types::F64, f32_v);
-            emit_canon_f64_word(fl, f64_v)
-        }
-    }
-}
-
-fn emit_canon_f64_word<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, f: Value) -> (Value, Value) {
-    let is_nan = fl.builder.ins().fcmp(FloatCC::Unordered, f, f);
-    let raw_bits = fl.builder.ins().bitcast(types::I64, MachMemFlags::new(), f);
-    let canon = fl.builder.ins().iconst(types::I64, CANON_NAN_BITS as i64);
-    let bits = fl.builder.ins().select(is_nan, canon, raw_bits);
-    let t = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
-    (t, bits)
-}
-
-fn emit_sorted_record<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    plan: &BinaryStructPlan,
-    decoded: &[Option<(Value, Value)>],
-) -> (Value, Value) {
-    let atom_tag = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
-    let mut words = Vec::with_capacity(plan.sorted_fields.len() * 2);
-    for &(sym, step_idx) in &plan.sorted_fields {
-        let sym_v = fl.builder.ins().iconst(types::I64, i64::from(sym));
-        words.push(SsaVal::Word(atom_tag, sym_v));
-        if let Some((vt, vp)) = decoded[step_idx] {
-            words.push(SsaVal::Word(vt, vp));
-        }
-    }
-    let (ptr, len) = pack_words_to_slot(&mut fl.builder, &words);
-    let atoms = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.record_make, fl.builder.func);
-    let call = fl
+        fl.builder.ins().ishl_imm_u(count, i64::from(sh))
+    };
+    let end_pos = fl.builder.ins().iadd(pos, span);
+    let in_b = fl
         .builder
         .ins()
-        .call(callee, &[fl.ctx_val, atoms, ptr, len]);
-    let r = fl.builder.inst_results(call);
-    (r[0], r[1])
+        .icmp(IntCC::UnsignedLessThanOrEqual, end_pos, env.byte_len);
+    guard_step(&mut fl.builder, in_b, slow_blk);
+    if !captured {
+        let z = fl.builder.ins().iconst(types::I64, 0);
+        return (end_pos, (z, z));
+    }
+    let fptr = emit_decode_length_scalar_loop(fl, env, pos, count, (sc, endian), (w, sh), slow_blk);
+    (
+        end_pos,
+        (
+            fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64),
+            fptr,
+        ),
+    )
 }
 
-fn bswap_if<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, val: Value, swap: bool) -> Value {
-    if swap {
-        fl.builder.ins().bswap(val)
+fn emit_decode_length_scalar_loop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    env: ParseEnv,
+    pos: Value,
+    count: Value,
+    (sc, endian): (RtScalarType, RtEndian),
+    (w, sh): (usize, u32),
+    slow_blk: Block,
+) -> Value {
+    let (fptr, len32) = (
+        alloc_stack_ptr(fl, 24 + STACK_FLAT_I64_CAP * 8),
+        fl.builder.ins().ireduce(types::I32, count),
+    );
+    emit_stack_rc_header(
+        fl,
+        fptr,
+        ObjTag::FlatI64,
+        len32,
+        STACK_FLAT_I64_CAP as u32,
+        None,
+    );
+    let (src_base, z) = (
+        fl.builder.ins().iadd(env.data_ptr, pos),
+        fl.builder.ins().iconst(types::I64, 0),
+    );
+    let (hdr, body, done) = (
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+    );
+    fl.builder.append_block_param(hdr, types::I64);
+    fl.builder.ins().jump(hdr, &[z.into()]);
+    fl.builder.switch_to_block(hdr);
+    let idx = fl.builder.block_params(hdr)[0];
+    let more = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx, count);
+    fl.builder.ins().brif(more, body, &[], done, &[]);
+    fl.builder.switch_to_block(body);
+    fl.builder.seal_block(body);
+    let b_off = if sh == 0 {
+        idx
     } else {
-        val
-    }
+        fl.builder.ins().ishl_imm_u(idx, i64::from(sh))
+    };
+    let ep = fl.builder.ins().iadd(src_base, b_off);
+    let raw = emit_load_le_bytes(fl, ep, w);
+    let (_, vp) = emit_decode_scalar_from_raw(fl, raw, sc, endian, slow_blk);
+    let d_off = fl.builder.ins().ishl_imm_u(idx, 3);
+    let dp = fl.builder.ins().iadd(fptr, d_off);
+    fl.builder
+        .ins()
+        .store(MachMemFlags::trusted(), vp, dp, FLAT_DATA_OFF);
+    let next = fl.builder.ins().iadd_imm_s(idx, 1);
+    fl.builder.ins().jump(hdr, &[next.into()]);
+    fl.builder.seal_block(hdr);
+    fl.builder.switch_to_block(done);
+    fl.builder.seal_block(done);
+    fptr
 }

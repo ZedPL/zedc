@@ -1,38 +1,46 @@
-//! Direct-to-Cranelift SSA lowering for constant `ZUG1` text `GrammarSerialize`.
-//!
-//! Specializes `Token` rules (zero-alloc `SmallString` / `RopeLeaf` passthrough) and
-//! deterministic `StructPhrase` rules (literals + string field captures formatted into a
-//! stack buffer up to 256 bytes with canonical word-boundary spacing, then materialized via
-//! `zed_jit_const_str`), falling back cleanly to `zed_rt_user_grammar_serialize` for
-//! `RopeConcat`, oversized outputs, or invalid value shapes.
+//! Direct-to-Cranelift SSA lowering for constant `ZUG1` text `GrammarSerialize`
+//! and shared `RecordMake` / heap `ObjTag::Record` field extractors.
 
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{
-    Block, BlockArg, InstBuilder, MachMemFlags, StackSlotData, StackSlotKind, Value, types,
-};
+use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
-use zed_rt::user_grammar_rt::RtGrammarProgram;
+use zed_rt::user_grammar_rt::{RtGExpr, RtGrammarProgram, RtRepeatKind, RtRuleKind};
 use zed_rt::{ObjTag, tag};
 use zed_zir::ValueId;
 
-use super::emit_grammar_call;
-use super::plan::{TextSerPlan, TextSerStep, plan_text_serialize};
-use super::text_parse::emit_retain_input_str;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
-use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF, create_slow_merge, guard_step};
+use super::codec_util::{
+    emit_byte_copy_loop, emit_load_checked_record, emit_retain_input_str,
+    emit_word_batched_lit_store, try_resolve_record_make_vids,
+};
+use super::{
+    HDR_RESERVED_OFF, StagedKind, alloc_stack_ptr, emit_finalize_flat_slot, finish_grammar_merge,
+    try_plan_wolaz_stage,
+};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, create_slow_merge, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_str_fast::ssa_str_licm::emit_str_view;
 
 const TEXT_SER_BUF_CAP: usize = 256;
-const REC_KEY_BASE: i32 = 24;
-const REC_VAL_TAG_BASE: i32 = 32;
-const REC_VAL_PAY_BASE: i32 = 40;
-const REC_FIELD_STRIDE: i32 = 24;
+const MAX_TEXT_DEPTH: usize = 16;
+const MAX_TEXT_STEPS: usize = 128;
 
-/// Emits specialized inline Cranelift SSA for constant text `GrammarSerialize`,
-/// returning `None` if the rule is not a deterministic `Token` or `StructPhrase`.
+enum TextSerStep {
+    Lit(Vec<u8>),
+    Field(usize),
+}
+
+enum TextSerPlan {
+    Token,
+    Phrase {
+        all_ascii_lits: bool,
+        sorted_syms: Vec<u32>,
+        steps: Vec<TextSerStep>,
+    },
+}
+
 pub(super) fn try_emit_text_serialize<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     prog: &RtGrammarProgram,
@@ -43,13 +51,105 @@ pub(super) fn try_emit_text_serialize<M: Module>(
     if inputs.len() != 3 {
         return None;
     }
-    let plan = plan_text_serialize(prog, rule_idx)?;
-    Some(match plan {
+    Some(match plan_text_serialize(prog, rule_idx)? {
         TextSerPlan::Token => emit_token_serialize(fl, inputs, out_repr),
-        TextSerPlan::Phrase { sorted_syms, steps } => {
-            emit_phrase_serialize(fl, &sorted_syms, &steps, inputs, out_repr)
-        }
+        TextSerPlan::Phrase {
+            all_ascii_lits,
+            sorted_syms,
+            steps,
+        } => emit_phrase_serialize(fl, all_ascii_lits, &sorted_syms, &steps, inputs, out_repr),
     })
+}
+
+fn plan_text_serialize(prog: &RtGrammarProgram, rule_idx: u32) -> Option<TextSerPlan> {
+    let rule = prog.rules.get(rule_idx as usize)?;
+    if rule.is_lr {
+        return None;
+    }
+    if rule.kind == RtRuleKind::Token {
+        return Some(TextSerPlan::Token);
+    }
+    if rule.kind != RtRuleKind::StructPhrase {
+        return None;
+    }
+    let (mut raw_steps, mut syms, mut all_ascii_lits) = (Vec::new(), Vec::new(), true);
+    collect_text_ser_expr(
+        prog,
+        rule.root_expr,
+        0,
+        &mut raw_steps,
+        &mut syms,
+        &mut all_ascii_lits,
+    )?;
+    syms.sort_unstable();
+    if syms.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    let steps = raw_steps
+        .into_iter()
+        .map(|item| match item {
+            Ok(lit) => Ok(TextSerStep::Lit(lit)),
+            Err(sym) => syms.binary_search(&sym).map(TextSerStep::Field),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some(TextSerPlan::Phrase {
+        all_ascii_lits,
+        sorted_syms: syms,
+        steps,
+    })
+}
+
+fn collect_text_ser_expr(
+    prog: &RtGrammarProgram,
+    expr_idx: u32,
+    depth: usize,
+    out: &mut Vec<Result<Vec<u8>, u32>>,
+    syms: &mut Vec<u32>,
+    all_ascii_lits: &mut bool,
+) -> Option<()> {
+    if depth > MAX_TEXT_DEPTH || out.len() >= MAX_TEXT_STEPS {
+        return None;
+    }
+    match &prog.exprs[expr_idx as usize] {
+        RtGExpr::Literal(s) => {
+            *all_ascii_lits &= s.is_ascii();
+            if !s.is_empty() {
+                out.push(Ok(s.as_bytes().to_vec()));
+            }
+            Some(())
+        }
+        RtGExpr::Seq { start, len } => {
+            for &ch in &prog.children[*start as usize..*start as usize + usize::from(*len)] {
+                collect_text_ser_expr(prog, ch, depth + 1, out, syms, all_ascii_lits)?;
+            }
+            Some(())
+        }
+        RtGExpr::Item {
+            capture_sym,
+            primary,
+            repeat: RtRepeatKind::Once,
+            sep: None,
+            ..
+        } => {
+            let Some(sym) = capture_sym else {
+                return collect_text_ser_expr(prog, *primary, depth + 1, out, syms, all_ascii_lits);
+            };
+            match &prog.exprs[*primary as usize] {
+                RtGExpr::RuleRef(ri)
+                    if prog
+                        .rules
+                        .get(*ri as usize)
+                        .is_some_and(|r| r.kind == RtRuleKind::Token) => {}
+                RtGExpr::CharClass(_) => {}
+                _ => return None,
+            }
+            syms.push(*sym);
+            out.push(Err(*sym));
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 fn emit_token_serialize<M: Module>(
@@ -61,41 +161,48 @@ fn emit_token_serialize<M: Module>(
     let (st, sp) = box_to_word(&mut fl.builder, val);
     let view = emit_str_view(&mut fl.builder, st, sp, false);
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-
     let ok = fl
         .builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, view.data_ptr, 0);
     guard_step(&mut fl.builder, ok, slow_blk);
-    let (rt, rp) = emit_retain_input_str(fl, st, sp);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
-
-    finish_ser_merge(fl, slow_blk, merge_blk, inputs, out_repr)
+    let res = emit_retain_input_str(fl, st, sp);
+    finish_grammar_merge(
+        fl,
+        fl.mctx.rt.r7.user_grammar.serialize,
+        slow_blk,
+        merge_blk,
+        res,
+        inputs,
+        out_repr,
+    )
 }
 
 fn emit_phrase_serialize<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    all_ascii_lits: bool,
     sorted_syms: &[u32],
     steps: &[TextSerStep],
     inputs: &[ValueId],
     out_repr: ValRepr,
 ) -> SsaVal {
-    let val = fl.val(inputs[2]);
-    let (rt, rp) = box_to_word(&mut fl.builder, val);
+    let wolaz_ok = all_ascii_lits && try_plan_wolaz_stage(fl, out_repr, StagedKind::Str, &[]);
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
+    let (fields, all_ascii) = emit_resolve_or_load_str_fields(fl, inputs[2], sorted_syms, slow_blk);
 
-    let fields = emit_load_str_record_fields(fl, rt, rp, sorted_syms, slow_blk);
-    let slot = fl.builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        TEXT_SER_BUF_CAP as u32,
-        3,
-    ));
-    let dst_base = fl.builder.ins().stack_addr(types::I64, slot, 0);
-    let mut out_len = fl.builder.ins().iconst(types::I64, 0);
-    let mut last_is_word = fl.builder.ins().iconst(types::I8, 0);
+    let slot_ptr = alloc_stack_ptr(fl, 24 + TEXT_SER_BUF_CAP);
+    let dst_base = fl
+        .builder
+        .ins()
+        .iadd_imm_s(slot_ptr, i64::from(FLAT_DATA_OFF));
+    let (z, mf) = (
+        fl.builder.ins().iconst(types::I64, 0),
+        MachMemFlags::trusted(),
+    );
+    fl.builder.ins().store(mf, z, dst_base, 0);
+    fl.builder.ins().store(mf, z, dst_base, 8);
 
+    let (mut out_len, mut last_is_word) = (z, fl.builder.ins().iconst(types::I8, 0));
     for step in steps {
         match step {
             TextSerStep::Lit(lit) => {
@@ -103,90 +210,106 @@ fn emit_phrase_serialize<M: Module>(
                     emit_append_const_bytes(fl, dst_base, out_len, last_is_word, lit, slow_blk);
             }
             TextSerStep::Field(idx) => {
-                let (fptr, flen) = fields[*idx];
                 (out_len, last_is_word) = emit_append_dyn_bytes(
                     fl,
                     dst_base,
                     out_len,
                     last_is_word,
-                    (fptr, flen),
+                    fields[*idx],
                     slow_blk,
                 );
             }
         }
     }
-
-    let atoms = fl.atoms_ptr_val();
-    let str_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.const_str, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(str_fn, &[fl.ctx_val, atoms, dst_base, out_len]);
-    let (ot, op) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(ot), BlockArg::Value(op)]);
-
-    finish_ser_merge(fl, slow_blk, merge_blk, inputs, out_repr)
+    let res = emit_finalize_flat_slot(
+        fl,
+        (slot_ptr, dst_base, out_len),
+        TEXT_SER_BUF_CAP,
+        (tag::SMALL_STR, ObjTag::RopeLeaf, true),
+        wolaz_ok.then_some(all_ascii),
+        fl.mctx.rt.const_str,
+    );
+    finish_grammar_merge(
+        fl,
+        fl.mctx.rt.r7.user_grammar.serialize,
+        slow_blk,
+        merge_blk,
+        res,
+        inputs,
+        out_repr,
+    )
 }
 
-fn emit_load_str_record_fields<M: Module>(
+fn emit_resolve_or_load_str_fields<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    rt: Value,
-    rp: Value,
+    rec_vid: ValueId,
     sorted_syms: &[u32],
     slow_blk: Block,
-) -> Vec<(Value, Value)> {
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, rt, tag::HEAP_PTR as i64);
-    guard_step(&mut fl.builder, is_heap, slow_blk);
-    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, rp, 0);
-    guard_step(&mut fl.builder, non_null, slow_blk);
-    let mf = MachMemFlags::trusted();
-    let otag = fl.builder.ins().uload8(types::I64, mf, rp, FLAT_TAG_OFF);
-    let is_rec = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, otag, ObjTag::Record as i64);
-    guard_step(&mut fl.builder, is_rec, slow_blk);
-    let rlen = fl.builder.ins().uload32(mf, rp, FLAT_LEN_OFF);
-    let len_ok = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, rlen, sorted_syms.len() as i64);
-    guard_step(&mut fl.builder, len_ok, slow_blk);
-
-    let mut out = Vec::with_capacity(sorted_syms.len());
-    for (i, &sym) in sorted_syms.iter().enumerate() {
-        let stride = (i as i32) * REC_FIELD_STRIDE;
-        let k = fl.builder.ins().uload32(mf, rp, REC_KEY_BASE + stride);
-        let k_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, k, i64::from(sym));
-        guard_step(&mut fl.builder, k_ok, slow_blk);
-        let vt = fl
-            .builder
-            .ins()
-            .load(types::I64, mf, rp, REC_VAL_TAG_BASE + stride);
-        let vp = fl
-            .builder
-            .ins()
-            .load(types::I64, mf, rp, REC_VAL_PAY_BASE + stride);
+) -> (Vec<(Value, Value)>, Value) {
+    let words: Vec<(Value, Value)> =
+        if let Some(vids) = try_resolve_record_make_vids(fl, rec_vid, sorted_syms) {
+            vids.into_iter()
+                .map(|v| {
+                    let sv = fl.val(v);
+                    box_to_word(&mut fl.builder, sv)
+                })
+                .collect()
+        } else {
+            let val = fl.val(rec_vid);
+            let (rt, rp) = box_to_word(&mut fl.builder, val);
+            emit_load_checked_record(fl, rt, rp, sorted_syms, slow_blk)
+        };
+    let mut all_ascii = fl.builder.ins().iconst(types::I8, 1);
+    let mut out = Vec::with_capacity(words.len());
+    for (vt, vp) in words {
         let view = emit_str_view(&mut fl.builder, vt, vp, false);
         let ok = fl
             .builder
             .ins()
             .icmp_imm_s(IntCC::NotEqual, view.data_ptr, 0);
         guard_step(&mut fl.builder, ok, slow_blk);
+        let asc = emit_is_str_word_ascii(fl, vt, vp);
+        all_ascii = fl.builder.ins().band(all_ascii, asc);
         out.push((view.data_ptr, view.byte_len));
     }
-    out
+    (out, all_ascii)
+}
+
+fn emit_is_str_word_ascii<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    vt: Value,
+    vp: Value,
+) -> Value {
+    let b = &mut fl.builder;
+    let (heap_blk, small_blk, done) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done, types::I8);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, vt, tag::HEAP_PTR as i64);
+    b.ins().brif(is_heap, heap_blk, &[], small_blk, &[]);
+
+    b.switch_to_block(heap_blk);
+    b.seal_block(heap_blk);
+    let mf = MachMemFlags::trusted();
+    let (blen, clen) = (
+        b.ins().uload32(mf, vp, FLAT_LEN_OFF),
+        b.ins().uload32(mf, vp, HDR_RESERVED_OFF),
+    );
+    let eq = b.ins().icmp(IntCC::Equal, blen, clen);
+    b.ins().jump(done, &[eq.into()]);
+
+    b.switch_to_block(small_blk);
+    b.seal_block(small_blk);
+    let hi_t = b.ins().ushr_imm_u(vt, 16);
+    let both = b.ins().bor(hi_t, vp);
+    let mask = b
+        .ins()
+        .iconst(types::I64, 0x8080_8080_8080_8080u64.cast_signed());
+    let hi_bits = b.ins().band(both, mask);
+    let asc = b.ins().icmp_imm_s(IntCC::Equal, hi_bits, 0);
+    b.ins().jump(done, &[asc.into()]);
+
+    b.switch_to_block(done);
+    b.seal_block(done);
+    b.block_params(done)[0]
 }
 
 const fn is_word_byte_const(b: u8) -> bool {
@@ -194,17 +317,15 @@ const fn is_word_byte_const(b: u8) -> bool {
 }
 
 fn emit_is_word_byte<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, b: Value) -> Value {
-    let d0 = fl.builder.ins().iadd_imm_s(b, -i64::from(b'0'));
-    let is_d = fl.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, d0, 10);
-    let lower = fl.builder.ins().bor_imm_u(b, 0x20);
-    let a0 = fl.builder.ins().iadd_imm_s(lower, -i64::from(b'a'));
-    let is_a = fl.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, a0, 26);
-    let is_u = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, b, i64::from(b'_'));
-    let da = fl.builder.ins().bor(is_d, is_a);
-    fl.builder.ins().bor(da, is_u)
+    let bd = &mut fl.builder;
+    let d0 = bd.ins().iadd_imm_s(b, -i64::from(b'0'));
+    let is_d = bd.ins().icmp_imm_u(IntCC::UnsignedLessThan, d0, 10);
+    let lower = bd.ins().bor_imm_u(b, 0x20);
+    let a0 = bd.ins().iadd_imm_s(lower, -i64::from(b'a'));
+    let is_a = bd.ins().icmp_imm_u(IntCC::UnsignedLessThan, a0, 26);
+    let is_u = bd.ins().icmp_imm_s(IntCC::Equal, b, i64::from(b'_'));
+    let da = bd.ins().bor(is_d, is_a);
+    bd.ins().bor(da, is_u)
 }
 
 fn emit_append_const_bytes<M: Module>(
@@ -215,9 +336,6 @@ fn emit_append_const_bytes<M: Module>(
     lit: &[u8],
     slow_blk: Block,
 ) -> (Value, Value) {
-    if lit.is_empty() {
-        return (out_len, last_is_word);
-    }
     if is_word_byte_const(lit[0]) {
         out_len = emit_maybe_space(fl, dst_base, out_len, last_is_word, slow_blk);
     }
@@ -229,11 +347,7 @@ fn emit_append_const_bytes<M: Module>(
     );
     guard_step(&mut fl.builder, fits, slow_blk);
     let dst = fl.builder.ins().iadd(dst_base, out_len);
-    let mf = MachMemFlags::trusted();
-    for (i, &b) in lit.iter().enumerate() {
-        let bv = fl.builder.ins().iconst(types::I8, i64::from(b));
-        fl.builder.ins().store(mf, bv, dst, i as i32);
-    }
+    emit_word_batched_lit_store(fl, dst, lit);
     let end_word = fl.builder.ins().iconst(
         types::I8,
         i64::from(lit.last().is_some_and(|&b| is_word_byte_const(b))),
@@ -249,15 +363,14 @@ fn emit_append_dyn_bytes<M: Module>(
     (src_ptr, src_len): (Value, Value),
     slow_blk: Block,
 ) -> (Value, Value) {
-    let nonempty = fl.builder.create_block();
-    let done = fl.builder.create_block();
+    let (nonempty, done) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.append_block_param(done, types::I64);
     fl.builder.append_block_param(done, types::I8);
     let is_empty = fl.builder.ins().icmp_imm_s(IntCC::Equal, src_len, 0);
     fl.builder.ins().brif(
         is_empty,
         done,
-        &[BlockArg::Value(out_len), BlockArg::Value(last_is_word)],
+        &[out_len.into(), last_is_word.into()],
         nonempty,
         &[],
     );
@@ -268,22 +381,22 @@ fn emit_append_dyn_bytes<M: Module>(
     let first_b = fl.builder.ins().uload8(types::I64, mf, src_ptr, 0);
     let first_w = emit_is_word_byte(fl, first_b);
     let need_sp = fl.builder.ins().band(last_is_word, first_w);
-    let len_after_sp = emit_maybe_space(fl, dst_base, out_len, need_sp, slow_blk);
-    let next_len = fl.builder.ins().iadd(len_after_sp, src_len);
+    let len_sp = emit_maybe_space(fl, dst_base, out_len, need_sp, slow_blk);
+    let next_len = fl.builder.ins().iadd(len_sp, src_len);
     let fits = fl.builder.ins().icmp_imm_u(
         IntCC::UnsignedLessThanOrEqual,
         next_len,
         TEXT_SER_BUF_CAP as i64,
     );
     guard_step(&mut fl.builder, fits, slow_blk);
-    emit_byte_copy_loop(fl, dst_base, len_after_sp, src_ptr, src_len);
+    emit_byte_copy_loop(fl, dst_base, len_sp, src_ptr, src_len);
     let last_idx = fl.builder.ins().iadd_imm_s(src_len, -1);
     let last_ptr = fl.builder.ins().iadd(src_ptr, last_idx);
     let last_b = fl.builder.ins().uload8(types::I64, mf, last_ptr, 0);
     let end_w = emit_is_word_byte(fl, last_b);
     fl.builder
         .ins()
-        .jump(done, &[BlockArg::Value(next_len), BlockArg::Value(end_w)]);
+        .jump(done, &[next_len.into(), end_w.into()]);
 
     fl.builder.switch_to_block(done);
     fl.builder.seal_block(done);
@@ -298,92 +411,26 @@ fn emit_maybe_space<M: Module>(
     cond: Value,
     slow_blk: Block,
 ) -> Value {
-    let put_sp = fl.builder.create_block();
-    let done = fl.builder.create_block();
-    fl.builder.append_block_param(done, types::I64);
-    fl.builder
-        .ins()
-        .brif(cond, put_sp, &[], done, &[BlockArg::Value(out_len)]);
-
-    fl.builder.switch_to_block(put_sp);
-    fl.builder.seal_block(put_sp);
-    let next = fl.builder.ins().iadd_imm_s(out_len, 1);
-    let fits = fl.builder.ins().icmp_imm_u(
+    let b = &mut fl.builder;
+    let (put_sp, done) = (b.create_block(), b.create_block());
+    b.append_block_param(done, types::I64);
+    b.ins().brif(cond, put_sp, &[], done, &[out_len.into()]);
+    b.switch_to_block(put_sp);
+    b.seal_block(put_sp);
+    let next = b.ins().iadd_imm_s(out_len, 1);
+    let fits = b.ins().icmp_imm_u(
         IntCC::UnsignedLessThanOrEqual,
         next,
         TEXT_SER_BUF_CAP as i64,
     );
-    guard_step(&mut fl.builder, fits, slow_blk);
-    let p = fl.builder.ins().iadd(dst_base, out_len);
-    let sp_b = fl.builder.ins().iconst(types::I8, i64::from(b' '));
-    fl.builder.ins().store(MachMemFlags::trusted(), sp_b, p, 0);
-    fl.builder.ins().jump(done, &[BlockArg::Value(next)]);
-
-    fl.builder.switch_to_block(done);
-    fl.builder.seal_block(done);
-    fl.builder.block_params(done)[0]
-}
-
-fn emit_byte_copy_loop<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    dst_base: Value,
-    dst_off: Value,
-    src_ptr: Value,
-    len: Value,
-) {
-    let dst = fl.builder.ins().iadd(dst_base, dst_off);
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    let hdr = fl.builder.create_block();
-    fl.builder.append_block_param(hdr, types::I64);
-    let body = fl.builder.create_block();
-    let done = fl.builder.create_block();
-    fl.builder.ins().jump(hdr, &[BlockArg::Value(zero)]);
-
-    fl.builder.switch_to_block(hdr);
-    let idx = fl.builder.block_params(hdr)[0];
-    let has = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
-    fl.builder.ins().brif(has, body, &[], done, &[]);
-
-    fl.builder.switch_to_block(body);
-    fl.builder.seal_block(body);
-    let mf = MachMemFlags::trusted();
-    let sp = fl.builder.ins().iadd(src_ptr, idx);
-    let dp = fl.builder.ins().iadd(dst, idx);
-    let b = fl.builder.ins().load(types::I8, mf, sp, 0);
-    fl.builder.ins().store(mf, b, dp, 0);
-    let next = fl.builder.ins().iadd_imm_s(idx, 1);
-    fl.builder.ins().jump(hdr, &[BlockArg::Value(next)]);
-
-    fl.builder.seal_block(hdr);
-    fl.builder.switch_to_block(done);
-    fl.builder.seal_block(done);
-}
-
-fn finish_ser_merge<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    slow_blk: Block,
-    merge_blk: Block,
-    inputs: &[ValueId],
-    out_repr: ValRepr,
-) -> SsaVal {
-    fl.builder.switch_to_block(slow_blk);
-    fl.builder.seal_block(slow_blk);
-    let slow_res = emit_grammar_call(
-        fl,
-        fl.mctx.rt.r7.user_grammar.serialize,
-        inputs,
-        ValRepr::BoxedWord,
+    guard_step(b, fits, slow_blk);
+    let (p, sp_b) = (
+        b.ins().iadd(dst_base, out_len),
+        b.ins().iconst(types::I8, i64::from(b' ')),
     );
-    let (ft, fp) = box_to_word(&mut fl.builder, slow_res);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(ft), BlockArg::Value(fp)]);
-
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    let (mt, mp) = {
-        let ps = fl.builder.block_params(merge_blk);
-        (ps[0], ps[1])
-    };
-    unbox_from_word(&mut fl.builder, out_repr, mt, mp)
+    b.ins().store(MachMemFlags::trusted(), sp_b, p, 0);
+    b.ins().jump(done, &[next.into()]);
+    b.switch_to_block(done);
+    b.seal_block(done);
+    b.block_params(done)[0]
 }
