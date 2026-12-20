@@ -27,7 +27,7 @@ use crate::codec_fuse::emit::{
 };
 use crate::codec_fuse::graph::{ConsumerPlan, ProducerPlan};
 use crate::codec_fuse::scan::node_tree_uses_val;
-use crate::codec_fuse::scan_real::resolve_gamma_arg;
+use crate::codec_fuse::scan_real::{demote_cloned_consumer_elses, resolve_gamma_arg};
 use crate::wave_o8_util::{push_value_pool, rewrite_uses_in_region_tree};
 
 /// Fuses one verified `(prod, cons)` pair in `enclosing` into a single product
@@ -454,6 +454,24 @@ fn neutralize_dead_consumer(
         neutralize_1out_node(module, cons.elem_get_node, unit_cid, ZirType::Unit);
     }
     neutralize_1out_node(module, cons.bound_cmp_node, false_cid, ZirType::Bool);
+    if let Some(&pred_i) = module
+        .regions
+        .get(cons.theta_body)
+        .and_then(|r| r.params.first())
+        && let Some(&first_n) = module
+            .regions
+            .get(cons.theta_body)
+            .and_then(|r| r.nodes.first())
+    {
+        let pred_b = emit_const_before(
+            module,
+            cons.theta_body,
+            first_n,
+            ConstVal::Bool(false),
+            ZirType::Bool,
+        );
+        demote_cloned_consumer_elses(module, cons.theta_body, cons.elem_get_node, pred_b, pred_i);
+    }
     neutralize_1out_node(module, cons.len_node, unit_cid, ZirType::Unit);
     if let Some(iln) = cons.inner_len_node {
         neutralize_1out_node(module, iln, unit_cid, ZirType::Unit);

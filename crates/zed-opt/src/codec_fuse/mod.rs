@@ -243,21 +243,29 @@ fn run_codec_fuse_round(
             }
         }
         if let Some((prod, cons)) = sg.next_pair
-            && fuse_producer_consumer(module, rid, &prod, &cons).is_some()
+            && let Some(fbody) = module.funcs.get(func).map(|f| f.body)
         {
-            report.stages_fused += 1;
-            report.buffers_eliminated += 1;
-            report.emit_sites_rewritten += prod.emit_sites as usize;
-            cert_stages.push(CodecStageSummary {
-                func,
-                producer_role: prod.role,
-                consumer_role: cons.role,
-                carrier: prod.carrier,
-                emit_sites_rewritten: prod.emit_sites,
-                carried_state_slots: cons.state_slots.len() as u32,
-                has_early_stop: cons.early_stop_pred.is_some(),
-            });
-            return true;
+            let pre_else = collect_else_atom_sequence(module, fbody);
+            let mut cand = module.clone();
+            if fuse_producer_consumer(&mut cand, rid, &prod, &cons).is_some()
+                && reconcile_unrolled_else_atoms(&mut cand, fbody, &pre_else)
+                && validate_module(&cand).is_ok()
+            {
+                *module = cand;
+                report.stages_fused += 1;
+                report.buffers_eliminated += 1;
+                report.emit_sites_rewritten += prod.emit_sites as usize;
+                cert_stages.push(CodecStageSummary {
+                    func,
+                    producer_role: prod.role,
+                    consumer_role: cons.role,
+                    carrier: prod.carrier,
+                    emit_sites_rewritten: prod.emit_sites,
+                    carried_state_slots: cons.state_slots.len() as u32,
+                    has_early_stop: cons.early_stop_pred.is_some(),
+                });
+                return true;
+            }
         }
         if let Some(summary) = try_fuse_direct_callee_producer(module, rid, func, is_crypto) {
             report.stages_fused += 1;

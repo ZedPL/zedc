@@ -339,10 +339,10 @@ fn fuse_else_handle_in_producer_and_consumer_and_str_carrier() {
         .emit_const(mr, ConstVal::Str(String::new()), ef(ZirType::Str), SP)
         .unwrap_or_else(|_| unreachable!());
     let (_, tok_s) = b
-        .emit_const(mr, ConstVal::Str("ok".to_owned()), ef(ZirType::Str), SP)
+        .emit_const(mr, ConstVal::Str("x".to_owned()), ef(ZirType::Str), SP)
         .unwrap_or_else(|_| unreachable!());
 
-    // Producer: Bytes -> ElseHandle (normal SeqConcat("ok"), #truncated + default return buf) -> Str.
+    // Producer: Bytes -> ElseHandle (normal SeqConcat("x"), #truncated + default return buf) -> Str.
     let (pb, pp) = b
         .create_region(
             RegionKind::ThetaBody,
@@ -464,6 +464,18 @@ fn fuse_else_handle_in_producer_and_consumer_and_str_carrier() {
         .unwrap_or_else(|_| unreachable!());
     b.set_entry(fid);
     let mut m = b.finish();
+
+    let mut dup_m = m.clone();
+    for cid in 0..dup_m.consts.len() {
+        if let Some(ConstVal::Str(s)) = dup_m.consts.get_mut(zed_zir::ConstId(cid as u32))
+            && s == "x"
+        {
+            *s = "ok".to_owned();
+        }
+    }
+    let dup_res = fuse_codec_pipelines(&mut dup_m, &interner, &CodecFuseConfig::release())
+        .expect("multi-emit rollback failed");
+    assert_eq!(dup_res.report.stages_fused, 0);
 
     let before = m.clone();
     let res = fuse_codec_pipelines(&mut m, &interner, &CodecFuseConfig::release())

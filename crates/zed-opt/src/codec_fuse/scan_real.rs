@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::Id;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_zir::{
@@ -328,6 +329,111 @@ fn push_children_verify_order(module: &ZirModule, kind: NodeKind, stack: &mut Ve
             stack.push(body);
         }
         _ => {}
+    }
+}
+
+/// Demotes every `NodeKind::ElseHandle` in `root`'s region tree other than
+/// `keep_node` into an unreachable `Gamma` so a dead consumer loop keeps all
+/// child regions attached for `validate_module` without duplicating `ElseHandle`
+/// atoms for `verify_carrier_codec_cert`.
+pub(super) fn demote_cloned_consumer_elses(
+    module: &mut ZirModule,
+    root: RegionId,
+    keep_node: NodeId,
+    pred_bool: ValueId,
+    pred_int: ValueId,
+) {
+    let mut stack = vec![root];
+    let mut found = Vec::new();
+    while let Some(rid) = stack.pop() {
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for node in module.nodes.get(nid).as_slice() {
+                    if nid != keep_node && matches!(node.kind, NodeKind::ElseHandle { .. }) {
+                        found.push(nid);
+                    }
+                    push_children_verify_order(module, node.kind, &mut stack);
+                }
+            }
+        }
+    }
+    for nid in found {
+        demote_one_dead_else(module, nid, pred_bool, pred_int);
+    }
+}
+
+fn demote_one_dead_else(
+    module: &mut ZirModule,
+    else_nid: NodeId,
+    pred_bool: ValueId,
+    pred_int: ValueId,
+) {
+    let Some(NodeKind::ElseHandle {
+        body,
+        arms,
+        default_arm,
+    }) = module.nodes.get(else_nid).map(|n| n.kind)
+    else {
+        return;
+    };
+    let mut brs = vec![body];
+    for arm in module.else_arms(arms).unwrap_or(&[]) {
+        brs.push(arm.handler);
+    }
+    if let Some(def) = default_arm {
+        brs.push(def);
+    }
+    if brs.len() < 2 {
+        return;
+    }
+    let max_p = brs
+        .iter()
+        .filter_map(|&r| module.regions.get(r).map(|rg| rg.params.len()))
+        .max()
+        .unwrap_or(0);
+    if max_p > 1 {
+        return;
+    }
+    let disc = if brs.len() == 2 { pred_bool } else { pred_int };
+    let mut gamma_ins = vec![disc];
+    if max_p == 1 {
+        gamma_ins.push(pred_bool);
+    }
+    for &r in &brs {
+        let cur_p = module.regions.get(r).map_or(0, |rg| rg.params.len());
+        if max_p == 1 && cur_p == 0 {
+            let p = module.values.push(zed_zir::ValueDef {
+                region: r,
+                origin: ValueOrigin::RegionParam {
+                    region: r,
+                    index: 0,
+                },
+                name: None,
+            });
+            module
+                .edge_facts
+                .push(zed_zir::EdgeFact::typed(ZirType::Bool));
+            if let Some(rg) = module.regions.get_mut(r) {
+                rg.params.push(p);
+            }
+        } else if cur_p == 1
+            && let Some(p0) = module
+                .regions
+                .get(r)
+                .and_then(|rg| rg.params.first().copied())
+            && let Some(ef) = module.edge_facts.get_mut(p0.index())
+        {
+            *ef = zed_zir::EdgeFact::typed(ZirType::Bool);
+        }
+        if let Some(rg) = module.regions.get_mut(r) {
+            rg.kind = zed_zir::RegionKind::GammaBranch;
+        }
+    }
+    let branches = crate::codec_fuse::clone::push_region_pool(module, &brs);
+    let ins = crate::wave_o8_util::push_value_pool(module, &gamma_ins);
+    if let Some(n) = module.nodes.get_mut(else_nid) {
+        n.kind = NodeKind::Gamma { branches };
+        n.inputs = ins;
     }
 }
 
