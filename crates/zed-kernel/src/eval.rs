@@ -462,12 +462,9 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             Some(Term::KeyPath(_)) => {
                 Ok(FrameResult::Next(StepTarget::Apply(Value::KeyPath(vals))))
             }
-            Some(Term::Atom { name, .. }) => {
-                Ok(FrameResult::Next(StepTarget::Apply(Value::Atom {
-                    name: *name,
-                    payload: vals,
-                })))
-            }
+            Some(Term::Atom { name, .. }) => Ok(FrameResult::Next(StepTarget::Apply(
+                self.build_atom_value(*name, vals),
+            ))),
             Some(Term::Record(fields)) => {
                 let map = fields.iter().map(|(n, _)| *n).zip(vals).collect();
                 Ok(FrameResult::Next(StepTarget::Apply(Value::Record(map))))

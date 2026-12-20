@@ -39,6 +39,27 @@ impl EvalSession<'_, '_> {
         Value::Lazy(self.families.alloc_pset(root))
     }
 
+    /// Constructs `Value::Atom`, materializing non-empty atom-only `#errs` sets/maps
+    /// so `merge_failure_atoms` unwraps `#errs({ #e })` uniformly across all prims.
+    pub(crate) fn build_atom_value(&self, name: zed_intern::SymId, mut vals: Vec<Value>) -> Value {
+        if name == self.atoms.errs
+            && let [Value::Lazy(fid)] = vals.as_slice()
+            && let Some(LazyFamilyNode::PMap { root }) = self.families.get(*fid)
+        {
+            let m = self.families.pmaps.to_btree(*root);
+            if !m.is_empty()
+                && m.iter()
+                    .all(|(k, v)| k == v && matches!(k, Value::Atom { .. }))
+            {
+                vals[0] = Value::Family(m);
+            }
+        }
+        Value::Atom {
+            name,
+            payload: vals,
+        }
+    }
+
     /// Materializes any nested lazy containers in a lookup/sort key in `O(1)`
     /// fast path for scalar keys so structurally equal keys compare identically.
     pub(crate) fn normalize_key_if_lazy(&mut self, key: Value) -> Result<Value, EvalBreak> {

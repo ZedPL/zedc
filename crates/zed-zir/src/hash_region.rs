@@ -1,11 +1,11 @@
 //! Iterative region-tree α-invariant BLAKE3 hasher with `DenseMap` memoization.
 
 use zed_ds::{DenseMap, Id};
-use zed_hash::{Digest, Domain, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::Interner;
 
 use crate::error::ZirError;
-use crate::hash::captures::{build_control_capture_deps, topo_order_region};
+use crate::hash::captures::{build_control_capture_deps_sparse, topo_order_region};
 use crate::hash::{
     is_order_sensitive, module_fact, module_inputs, module_outputs, module_value, nth_child_region,
 };
@@ -47,7 +47,7 @@ pub(crate) struct RegionHasher<'a> {
     value_digests: DenseMap<ValueId, Digest>,
     keypath_index: DenseMap<ValueId, usize>,
     remap_index: DenseMap<NodeId, usize>,
-    control_capture_deps: DenseMap<NodeId, Vec<NodeId>>,
+    control_capture_deps: FastHashMap<NodeId, Vec<NodeId>>,
     region_depths: DenseMap<RegionId, u32>,
     node_digests: DenseMap<NodeId, Digest>,
     local_pos: Vec<u32>,
@@ -66,7 +66,7 @@ impl<'a> RegionHasher<'a> {
             value_digests: DenseMap::with_capacity(module.values.len()),
             keypath_index: build_keypath_index(module),
             remap_index: build_remap_index(module),
-            control_capture_deps: build_control_capture_deps(module),
+            control_capture_deps: build_control_capture_deps_sparse(module),
             region_depths: DenseMap::with_capacity(module.regions.len()),
             node_digests: DenseMap::with_capacity(module.nodes.len()),
             local_pos: vec![u32::MAX; module.nodes.len()],
@@ -93,7 +93,7 @@ impl<'a> RegionHasher<'a> {
         &self.keypath_index
     }
 
-    pub(crate) fn control_capture_deps(&self) -> &DenseMap<NodeId, Vec<NodeId>> {
+    pub(crate) fn control_capture_deps(&self) -> &FastHashMap<NodeId, Vec<NodeId>> {
         &self.control_capture_deps
     }
 

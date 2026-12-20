@@ -178,7 +178,7 @@ fn boundary_1d_multidim_and_expr_edges() {
         ("t + 0", RelativeOffset::ZeroOffset),
         ("t + (-3)", RelativeOffset::NegativeLookback(3)),
         ("t + k", RelativeOffset::UnboundedLookback),
-        ("a + b", RelativeOffset::UnboundedLookback),
+        ("a + b", RelativeOffset::Unrelated),
         ("foo", RelativeOffset::Unrelated),
         ("42", RelativeOffset::Constant(42)),
         ("f(t)", RelativeOffset::UnboundedLookback),

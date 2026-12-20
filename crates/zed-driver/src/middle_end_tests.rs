@@ -165,7 +165,8 @@ fn egraph_certificate_tamper_is_rejected() {
 
 #[test]
 fn egraph_limits_skip_functions() {
-    let unit = unoptimized();
+    let mut unit = unoptimized();
+    run_middle_end(&mut unit.staged, &unit.interner, MiddleEndLevel::Release).unwrap();
     let mut m = residual_of(&unit);
     m.ddg_ranks.clear();
     let eg = egraph_pass(&m, &unit.interner, &ZirConvergeConfig::default()).unwrap();

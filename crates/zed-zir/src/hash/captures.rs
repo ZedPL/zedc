@@ -2,6 +2,7 @@
 //! ordering, and ancestor-root helpers shared by validation and α-invariant hashing.
 
 use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
+use zed_hash::FastHashMap;
 
 use crate::error::ZirError;
 use crate::hash::{module_inputs, module_outputs, module_value};
@@ -21,11 +22,12 @@ enum CaptureFrame {
 
 struct CaptureWalker<'a> {
     module: &'a ZirModule,
-    child_links: Vec<Vec<(Option<NodeId>, RegionId)>>,
-    region_kp_deps: DenseMap<RegionId, Vec<ValueId>>,
+    child_links: FastHashMap<RegionId, Vec<(Option<NodeId>, RegionId)>>,
+    region_kp_deps: FastHashMap<RegionId, Vec<ValueId>>,
     visited: BitSet,
     active_owner: Vec<u32>,
-    deps: DenseMap<NodeId, Vec<NodeId>>,
+    active_control_depth: usize,
+    deps: FastHashMap<NodeId, Vec<NodeId>>,
 }
 
 impl CaptureWalker<'_> {
@@ -43,23 +45,29 @@ impl CaptureWalker<'_> {
                 } => {
                     if let Some((p_rid, owner_nid)) = control_parent {
                         self.active_owner[p_rid.index()] = owner_nid.0;
+                        self.active_control_depth += 1;
                     }
                     stack.push(CaptureFrame::Exit {
                         parent_rid: control_parent.map(|(p, _)| p),
                     });
-                    self.scan_region_uses(rid);
-                    for &(ctrl_owner, child_rid) in self.child_links[rid.index()].iter().rev() {
-                        if self.visited.insert(child_rid.index()) {
-                            stack.push(CaptureFrame::Enter {
-                                rid: child_rid,
-                                control_parent: ctrl_owner.map(|nid| (rid, nid)),
-                            });
+                    if self.active_control_depth > 0 {
+                        self.scan_region_uses(rid);
+                    }
+                    if let Some(children) = self.child_links.get(&rid) {
+                        for &(ctrl_owner, child_rid) in children.iter().rev() {
+                            if self.visited.insert(child_rid.index()) {
+                                stack.push(CaptureFrame::Enter {
+                                    rid: child_rid,
+                                    control_parent: ctrl_owner.map(|nid| (rid, nid)),
+                                });
+                            }
                         }
                     }
                 }
                 CaptureFrame::Exit { parent_rid } => {
                     if let Some(p_rid) = parent_rid {
                         self.active_owner[p_rid.index()] = u32::MAX;
+                        self.active_control_depth -= 1;
                     }
                 }
             }
@@ -83,7 +91,7 @@ impl CaptureWalker<'_> {
             for &res in &reg.results {
                 record_capture(module, rid, res, active_owner, deps);
             }
-            if let Some(kdeps) = region_kp_deps.get(rid) {
+            if let Some(kdeps) = region_kp_deps.get(&rid) {
                 for &dep in kdeps {
                     record_capture(module, rid, dep, active_owner, deps);
                 }
@@ -97,7 +105,7 @@ fn record_capture(
     use_rid: RegionId,
     vid: ValueId,
     active_owner: &[u32],
-    deps: &mut DenseMap<NodeId, Vec<NodeId>>,
+    deps: &mut FastHashMap<NodeId, Vec<NodeId>>,
 ) {
     if let Some(def) = module.values.get(vid)
         && def.region != use_rid
@@ -106,12 +114,9 @@ fn record_capture(
         && owner_raw != u32::MAX
     {
         let owner_nid = NodeId(owner_raw);
-        if let Some(list) = deps.get_mut(owner_nid) {
-            if list.last() != Some(&def_nid) {
-                list.push(def_nid);
-            }
-        } else {
-            deps.insert(owner_nid, vec![def_nid]);
+        let list = deps.entry(owner_nid).or_default();
+        if list.last() != Some(&def_nid) {
+            list.push(def_nid);
         }
     }
 }
@@ -129,17 +134,21 @@ fn is_control_node(kind: NodeKind) -> bool {
 }
 
 /// Computes intra-region producer dependencies induced by control-node child-region
-/// lexical captures (`Gamma`, `Theta`, `ElseHandle`) in strict `O(V + E)` time.
-pub(crate) fn build_control_capture_deps(module: &ZirModule) -> DenseMap<NodeId, Vec<NodeId>> {
+/// lexical captures (`Gamma`, `Theta`, `ElseHandle`) in strict `O(V + E)` time
+/// using a compact sparse map keyed only by capturing control nodes.
+pub(crate) fn build_control_capture_deps_sparse(
+    module: &ZirModule,
+) -> FastHashMap<NodeId, Vec<NodeId>> {
     let has_control = module
         .nodes
         .iter_enumerated()
         .any(|(_, n)| is_control_node(n.kind));
     if !has_control {
-        return DenseMap::new();
+        return FastHashMap::default();
     }
     let r_count = module.regions.len();
-    let mut child_links: Vec<Vec<(Option<NodeId>, RegionId)>> = vec![Vec::new(); r_count];
+    let mut child_links: FastHashMap<RegionId, Vec<(Option<NodeId>, RegionId)>> =
+        FastHashMap::default();
     let mut has_parent = BitSet::with_capacity(r_count);
     for (rid, reg) in module.regions.iter_enumerated() {
         for &nid in &reg.nodes {
@@ -147,7 +156,7 @@ pub(crate) fn build_control_capture_deps(module: &ZirModule) -> DenseMap<NodeId,
                 let ctrl = is_control_node(node.kind).then_some(nid);
                 let _ = for_each_child_region(module, node.kind, |child, _| {
                     if child.index() < r_count {
-                        child_links[rid.index()].push((ctrl, child));
+                        child_links.entry(rid).or_default().push((ctrl, child));
                         has_parent.insert(child.index());
                     }
                     Ok(())
@@ -162,13 +171,25 @@ pub(crate) fn build_control_capture_deps(module: &ZirModule) -> DenseMap<NodeId,
         region_kp_deps: collect_region_keypath_deps(module),
         visited: BitSet::with_capacity(r_count),
         active_owner: vec![u32::MAX; r_count],
-        deps: DenseMap::new(),
+        active_control_depth: 0,
+        deps: FastHashMap::default(),
     };
     let mut stack = Vec::new();
     for root in roots {
         walker.walk_from(root, &mut stack);
     }
     walker.deps
+}
+
+/// Computes intra-region producer dependencies induced by control-node child-region
+/// lexical captures (`Gamma`, `Theta`, `ElseHandle`) in strict `O(V + E)` time.
+pub(crate) fn build_control_capture_deps(module: &ZirModule) -> DenseMap<NodeId, Vec<NodeId>> {
+    let sparse = build_control_capture_deps_sparse(module);
+    let mut dense = DenseMap::new();
+    for (owner_nid, producers) in sparse {
+        dense.insert(owner_nid, producers);
+    }
+    dense
 }
 
 fn collect_capture_roots(module: &ZirModule, has_parent: &BitSet) -> Vec<RegionId> {
@@ -188,20 +209,16 @@ fn collect_capture_roots(module: &ZirModule, has_parent: &BitSet) -> Vec<RegionI
     roots
 }
 
-fn collect_region_keypath_deps(module: &ZirModule) -> DenseMap<RegionId, Vec<ValueId>> {
+fn collect_region_keypath_deps(module: &ZirModule) -> FastHashMap<RegionId, Vec<ValueId>> {
+    let mut map: FastHashMap<RegionId, Vec<ValueId>> = FastHashMap::default();
     if module.keypaths.is_empty() {
-        return DenseMap::new();
+        return map;
     }
-    let mut map: DenseMap<RegionId, Vec<ValueId>> = DenseMap::with_capacity(module.regions.len());
     for kp in &module.keypaths {
         if let Some(owner) = module.values.get(kp.value) {
             let rid = owner.region;
             for_each_keypath_dep(kp, |dep| {
-                if let Some(list) = map.get_mut(rid) {
-                    list.push(dep);
-                } else {
-                    map.insert(rid, vec![dep]);
-                }
+                map.entry(rid).or_default().push(dep);
             });
         }
     }
@@ -247,7 +264,7 @@ pub(crate) fn topo_order_region(
     rid: RegionId,
     reg: &Region,
     keypath_index: &DenseMap<ValueId, usize>,
-    control_capture_deps: &DenseMap<NodeId, Vec<NodeId>>,
+    control_capture_deps: &FastHashMap<NodeId, Vec<NodeId>>,
     local_pos: &mut [u32],
 ) -> Result<Vec<NodeId>, ZirError> {
     let count = reg.nodes.len();
@@ -322,7 +339,7 @@ fn for_each_local_dep_pos(
     rid: RegionId,
     nid: NodeId,
     keypath_index: &DenseMap<ValueId, usize>,
-    control_capture_deps: &DenseMap<NodeId, Vec<NodeId>>,
+    control_capture_deps: &FastHashMap<NodeId, Vec<NodeId>>,
     local_pos: &[u32],
     mut f: impl FnMut(u32),
 ) -> Result<(), ZirError> {
@@ -338,7 +355,7 @@ fn for_each_local_dep_pos(
             }
         });
     }
-    if let Some(producers) = control_capture_deps.get(nid) {
+    if let Some(producers) = control_capture_deps.get(&nid) {
         for &def_nid in producers {
             if let Some(&d_pos) = local_pos.get(def_nid.index())
                 && d_pos != u32::MAX
