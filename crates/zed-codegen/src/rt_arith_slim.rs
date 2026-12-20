@@ -1,9 +1,8 @@
 //! Split per-operation-family C-ABI binary primitive helpers (`Wave S2`).
 //!
-//! Breaking monolithic `zed_jit_prim_binary` into focused entrypoints lets
-//! `ld.lld --gc-sections` prune unused `num_bigint` algorithms (`mac3`,
-//! `div_rem_core`, bitwise), `Rat`, `word_surface_eq`, `word_cmp`, `map_fast`,
-//! and `rope_concat` independently per compiled program.
+
+#[path = "rt_arith_pure.rs"]
+pub(crate) mod pure;
 
 use zed_num::CanonF32;
 use zed_rt::{RtContext, Word, builtin_atom};
@@ -40,57 +39,63 @@ unsafe fn propagate_failure_pair(
     }
 }
 
-/// Evaluates string concatenation (`++`) with failure-atom propagation, without
-/// referencing `num_bigint`, `word_cmp`, or `Rat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for string concatenation")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_str_concat(
-    ctx: *mut RtContext,
-    _op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
+fn apply_ord(base_op: u32, ord: std::cmp::Ordering, at: &AtomTable) -> Word {
+    let hit = match base_op {
+        11 => ord.is_lt(),
+        12 => ord.is_le(),
+        13 => ord.is_gt(),
+        14 => ord.is_ge(),
+        _ => return Word::atom(at.type_mismatch),
+    };
+    Word::bool(hit)
+}
+
+macro_rules! merge_bin_shim {
+    ($doc:literal, $name:ident, |$c:ident, $op:ident, $at:ident, $a:ident, $b:ident| $body:expr) => {
+        #[doc = $doc]
+        #[expect(unsafe_code, reason = "C-ABI slim binary primitive shim")]
+        pub(crate) unsafe extern "C" fn $name(
+            ctx: *mut RtContext,
+            $op: u32,
+            atoms: *const AtomTable,
+            a_tag: u64,
+            a_payload: u64,
+            b_tag: u64,
+            b_payload: u64,
+        ) -> Word {
+            // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
+            unsafe {
+                let ($a, $b) = (
+                    Word::from_raw_parts(a_tag, a_payload),
+                    Word::from_raw_parts(b_tag, b_payload),
+                );
+                let (Some($c), $at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
+                    return Word::atom(builtin_atom::TYPE_MISMATCH);
+                };
+                if let Some(fail) = propagate_failure_pair($c, $at, $a, $b) {
+                    return fail;
+                }
+                $body
+            }
         }
+    };
+}
+
+merge_bin_shim!(
+    "Evaluates string concatenation (`++`) with failure-atom propagation, without referencing `num_bigint`, `word_cmp`, or `Rat`.",
+    zed_jit_prim_str_concat,
+    |c, _op, at, a, b| {
         if is_rope(c, a) && is_rope(c, b) {
             return or_atom(c.heap.rope_concat(a, b), at.alloc_failed);
         }
         Word::atom(at.type_mismatch)
     }
-}
+);
 
-/// Evaluates exact `Int` addition (`op == 1`) or subtraction (`op == 2`) without
-/// pulling `BigInt` multiplication, division, bitwise, `word_cmp`, or `rope_concat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for exact Int add/sub")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_int_addsub(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates exact `Int` addition (`op == 1`) or subtraction (`op == 2`) without pulling `BigInt` multiplication, division, bitwise, `word_cmp`, or `rope_concat`.",
+    zed_jit_prim_int_addsub,
+    |c, op, at, a, b| {
         let base_op = op & !F32_OP_FLAG;
         if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
             && let Some(FastI128Res::Int(v)) = try_eval_i128_binary(base_op, at, x, y)
@@ -99,30 +104,12 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_addsub(
         }
         try_fast_int_addsub(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
-}
+);
 
-/// Evaluates exact `Int` multiplication (`op == 3`) without pulling division,
-/// bitwise, `word_cmp`, or `rope_concat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for exact Int mul")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_int_mul(
-    ctx: *mut RtContext,
-    _op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates exact `Int` multiplication (`op == 3`) without pulling division, bitwise, `word_cmp`, or `rope_concat`.",
+    zed_jit_prim_int_mul,
+    |c, _op, at, a, b| {
         if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
             && let Some(prod) = x.checked_mul(y)
         {
@@ -130,30 +117,12 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_mul(
         }
         try_fast_int_mul(c, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
-}
+);
 
-/// Evaluates exact `Int` Euclidean division (`op == 4`) or positive remainder
-/// (`op == 5`) without pulling `mac3`, bitwise, `word_cmp`, or `rope_concat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for exact Int div/mod")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_int_divmod(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates exact `Int` Euclidean division (`op == 4`) or positive remainder (`op == 5`) without pulling `mac3`, bitwise, `word_cmp`, or `rope_concat`.",
+    zed_jit_prim_int_divmod,
+    |c, op, at, a, b| {
         let base_op = op & !F32_OP_FLAG;
         if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
             && let Some(res) = try_eval_i128_binary(base_op, at, x, y)
@@ -165,33 +134,12 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_divmod(
         }
         try_fast_int_divmod(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
-}
+);
 
-/// Evaluates `f64`/`f32` binary arithmetic (`1..=5`) with failure-atom propagation
-/// without pulling `num_bigint`, `word_cmp`, or `rope_concat`.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI slim shim for boxed float binary arithmetic"
-)]
-pub(crate) unsafe extern "C" fn zed_jit_prim_f64_bin(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates `f64`/`f32` binary arithmetic (`1..=5`) with failure-atom propagation without pulling `num_bigint`, `word_cmp`, or `rope_concat`.",
+    zed_jit_prim_f64_bin,
+    |_c, op, at, a, b| {
         let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) else {
             return Word::atom(at.type_mismatch);
         };
@@ -218,7 +166,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_f64_bin(
         };
         Word::f64(raw)
     }
-}
+);
 
 /// Evaluates surface equality (`op == 9`) or inequality (`op == 10`) without
 /// pulling `num_bigint` arithmetic, `rope_concat`, or `Rat`.
@@ -248,105 +196,31 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_eq(
     }
 }
 
-/// Evaluates ordering comparisons (`11..=14`) with failure-atom propagation
-/// without pulling `num_bigint` arithmetic, `rope_concat`, or `Rat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for ordering comparisons")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_ord(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
-        eval_order_binary(c, op & !F32_OP_FLAG, at, a, b)
-    }
-}
+merge_bin_shim!(
+    "Evaluates ordering comparisons (`11..=14`) with failure-atom propagation without pulling `num_bigint` arithmetic, `rope_concat`, or `Rat`.",
+    zed_jit_prim_ord,
+    |c, op, at, a, b| eval_order_binary(c, op & !F32_OP_FLAG, at, a, b)
+);
 
-/// Evaluates exact `Int` ordering comparisons (`11..=14`) with failure-atom
-/// propagation without pulling `word_cmp`, `Rat`, `num_bigint::mac3`, or `pmap`.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI slim shim for exact Int ordering comparisons"
-)]
-pub(crate) unsafe extern "C" fn zed_jit_prim_int_ord(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates exact `Int` ordering comparisons (`11..=14`) with failure-atom propagation without pulling `word_cmp`, `Rat`, `num_bigint::mac3`, or `pmap`.",
+    zed_jit_prim_int_ord,
+    |c, op, at, a, b| {
         let base_op = op & !F32_OP_FLAG;
         if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b)) {
-            let ord = x.cmp(&y);
-            let hit = match base_op {
-                11 => ord.is_lt(),
-                12 => ord.is_le(),
-                13 => ord.is_gt(),
-                14 => ord.is_ge(),
-                _ => return Word::atom(at.type_mismatch),
-            };
-            return Word::bool(hit);
+            return apply_ord(base_op, x.cmp(&y), at);
         }
         let Some(ord) = try_fast_int_cmp(c, a, b) else {
             return Word::atom(at.type_mismatch);
         };
-        let hit = match base_op {
-            11 => ord.is_lt(),
-            12 => ord.is_le(),
-            13 => ord.is_gt(),
-            14 => ord.is_ge(),
-            _ => return Word::atom(at.type_mismatch),
-        };
-        Word::bool(hit)
+        apply_ord(base_op, ord, at)
     }
-}
+);
 
-/// Evaluates IEEE-754 `f64`/`f32` ordering comparisons (`11..=14`) with
-/// failure-atom propagation without pulling `word_cmp`, `Rat`, or `num_bigint`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for float ordering comparisons")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_f64_ord(
-    ctx: *mut RtContext,
-    op: u32,
-    atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        if let Some(fail) = propagate_failure_pair(c, at, a, b) {
-            return fail;
-        }
+merge_bin_shim!(
+    "Evaluates IEEE-754 `f64`/`f32` ordering comparisons (`11..=14`) with failure-atom propagation without pulling `word_cmp`, `Rat`, or `num_bigint`.",
+    zed_jit_prim_f64_ord,
+    |_c, op, at, a, b| {
         let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) else {
             return Word::atom(at.type_mismatch);
         };
@@ -359,7 +233,23 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_f64_ord(
         };
         Word::bool(hit)
     }
-}
+);
+
+merge_bin_shim!(
+    "Int bitwise/shift (`19..=21, 23..=24`) with failure merge.",
+    zed_jit_prim_int_bit,
+    |c, op, at, a, b| pure::eval_int_bit_core(c, op, at, a, b)
+);
+merge_bin_shim!(
+    "Int exponentiation (`8`) with failure merge.",
+    zed_jit_prim_int_pow,
+    |c, _op, at, a, b| pure::eval_int_pow_core(c, at, a, b)
+);
+merge_bin_shim!(
+    "Bool logic (`15`, `16`, `18`) with failure merge.",
+    zed_jit_prim_bool_bin,
+    |_c, op, at, a, b| pure::eval_bool_bin_core(op, at, a, b)
+);
 
 #[cfg(test)]
 #[expect(

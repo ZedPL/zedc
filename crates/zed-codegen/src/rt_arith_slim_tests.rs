@@ -226,16 +226,59 @@ fn select_binary_prim_callee_and_port_analysis() {
     .unwrap();
     let mut om = ObjectModule::new(ob);
     let rt = declare_rt_symbols(&mut om).unwrap();
+    let v_bool = push_typed_val(&mut zir, 5, ZirType::Bool);
+    let v_fu = push_typed_val(
+        &mut zir,
+        6,
+        ZirType::Union(vec![
+            ZirType::F64,
+            ZirType::Atom(Some(zed_intern::SymId(1))),
+        ]),
+    );
+    let v_su = push_typed_val(
+        &mut zir,
+        7,
+        ZirType::Union(vec![
+            ZirType::Str,
+            ZirType::Atom(Some(zed_intern::SymId(1))),
+        ]),
+    );
+    let v_bu = push_typed_val(
+        &mut zir,
+        8,
+        ZirType::Union(vec![
+            ZirType::Bool,
+            ZirType::Atom(Some(zed_intern::SymId(1))),
+        ]),
+    );
     for (op, a, b, exp) in [
         (PrimOp::Eq, v_unk, v_unk, rt.slim_prim.eq),
-        (PrimOp::Lt, v_int, v_int, rt.slim_prim.int_ord),
-        (PrimOp::Ge, v_f64, v_f64, rt.slim_prim.f64_ord),
+        (PrimOp::Eq, v_int, v_int, rt.slim_prim.int_eq_pure),
+        (PrimOp::Ne, v_bool, v_bool, rt.slim_prim.int_eq_pure),
+        (PrimOp::Eq, v_f64, v_f64, rt.slim_prim.f64_eq_pure),
+        (PrimOp::Eq, v_str, v_str, rt.slim_prim.str_eq_pure),
+        (PrimOp::Ne, v_str, v_str, rt.slim_prim.str_eq_pure),
+        (PrimOp::Lt, v_int, v_int, rt.slim_prim.int_ord_pure),
+        (PrimOp::Lt, v_u, v_u, rt.slim_prim.int_ord),
+        (PrimOp::Ge, v_f64, v_f64, rt.slim_prim.f64_ord_pure),
+        (PrimOp::Ge, v_fu, v_fu, rt.slim_prim.f64_ord),
         (PrimOp::Gt, v_unk, v_unk, rt.slim_prim.ord),
-        (PrimOp::Add, v_str, v_str, rt.slim_prim.str_concat),
-        (PrimOp::Sub, v_int, v_int, rt.slim_prim.int_addsub),
-        (PrimOp::Mul, v_int, v_int, rt.slim_prim.int_mul),
-        (PrimOp::Div, v_int, v_int, rt.slim_prim.int_divmod),
-        (PrimOp::Mul, v_f64, v_f64, rt.slim_prim.f64_bin),
+        (PrimOp::Add, v_str, v_str, rt.slim_prim.str_concat_pure),
+        (PrimOp::Add, v_su, v_su, rt.slim_prim.str_concat),
+        (PrimOp::Sub, v_int, v_int, rt.slim_prim.int_addsub_pure),
+        (PrimOp::Sub, v_u, v_u, rt.slim_prim.int_addsub),
+        (PrimOp::Mul, v_int, v_int, rt.slim_prim.int_mul_pure),
+        (PrimOp::Mul, v_u, v_u, rt.slim_prim.int_mul),
+        (PrimOp::Div, v_int, v_int, rt.slim_prim.int_divmod_pure),
+        (PrimOp::Div, v_u, v_u, rt.slim_prim.int_divmod),
+        (PrimOp::BitXor, v_int, v_int, rt.slim_prim.int_bit_pure),
+        (PrimOp::BitXor, v_u, v_u, rt.slim_prim.int_bit),
+        (PrimOp::Pow, v_int, v_int, rt.slim_prim.int_pow_pure),
+        (PrimOp::Pow, v_u, v_u, rt.slim_prim.int_pow),
+        (PrimOp::And, v_bool, v_bool, rt.slim_prim.bool_bin_pure),
+        (PrimOp::And, v_bu, v_bu, rt.slim_prim.bool_bin),
+        (PrimOp::Mul, v_f64, v_f64, rt.slim_prim.f64_bin_pure),
+        (PrimOp::Mul, v_fu, v_fu, rt.slim_prim.f64_bin),
         (PrimOp::Add, v_unk, v_unk, rt.prim_binary),
     ] {
         assert_eq!(select_binary_prim_callee(&rt, &zir, op, &[a, b]), exp);
@@ -293,6 +336,21 @@ fn declare_slim_prim_rt_symbols_propagates_signature_conflicts() {
         "zed_jit_prim_ord",
         "zed_jit_prim_int_ord",
         "zed_jit_prim_f64_ord",
+        "zed_jit_prim_int_bit",
+        "zed_jit_prim_int_pow",
+        "zed_jit_prim_bool_bin",
+        "zed_jit_prim_str_concat_pure",
+        "zed_jit_prim_int_addsub_pure",
+        "zed_jit_prim_int_mul_pure",
+        "zed_jit_prim_int_divmod_pure",
+        "zed_jit_prim_int_bit_pure",
+        "zed_jit_prim_int_pow_pure",
+        "zed_jit_prim_int_ord_pure",
+        "zed_jit_prim_int_eq_pure",
+        "zed_jit_prim_f64_bin_pure",
+        "zed_jit_prim_f64_ord_pure",
+        "zed_jit_prim_f64_eq_pure",
+        "zed_jit_prim_bool_bin_pure",
     ] {
         let isa = crate::host_isa(crate::OptLevel::Fast).unwrap();
         let ob = ObjectBuilder::new(isa, "c", cranelift_module::default_libcall_names()).unwrap();

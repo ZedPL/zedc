@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_hash::{Domain, Hasher};
 
+pub(crate) use crate::rt_archive_src::stage_archive_crate;
 use crate::rt_archive_src::{ARCHIVE_RT_MODULES, render_archive_cargo_toml, render_archive_lib_rs};
 use crate::{CodegenError, io_err, link_err};
 
@@ -163,14 +164,14 @@ fn find_prebuilt_archive(
 }
 
 fn resolve_archive_dirs(config: &RuntimeArchiveConfig) -> (PathBuf, PathBuf) {
-    let ws_root = match &config.workspace_root {
-        Some(p) => p.clone(),
-        None => default_workspace_root(),
-    };
-    let cache_root = match &config.cache_dir {
-        Some(p) => p.clone(),
-        None => crate::rt_archive_src::env_archive_cache_dir(&ws_root),
-    };
+    let ws_root = config
+        .workspace_root
+        .clone()
+        .unwrap_or_else(default_workspace_root);
+    let cache_root = config
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| crate::rt_archive_src::env_archive_cache_dir(&ws_root));
     (ws_root, cache_root)
 }
 
@@ -182,26 +183,12 @@ fn toolchain_candidates(env_var: &str, name: &str) -> Vec<OsString> {
         out.push(val);
     }
     out.push(OsString::from(name));
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
-        && !cargo_home.is_empty()
-    {
-        out.push(
-            PathBuf::from(cargo_home)
-                .join("bin")
-                .join(name)
-                .into_os_string(),
-        );
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        out.push(
-            PathBuf::from(home)
-                .join(".cargo")
-                .join("bin")
-                .join(name)
-                .into_os_string(),
-        );
+    for (var, sub) in [("CARGO_HOME", "bin"), ("HOME", ".cargo/bin")] {
+        if let Some(base) = std::env::var_os(var)
+            && !base.is_empty()
+        {
+            out.push(PathBuf::from(base).join(sub).join(name).into_os_string());
+        }
     }
     out
 }
@@ -337,7 +324,7 @@ pub(crate) fn compute_archive_key(
     lib_rs: &str,
 ) -> Result<String, CodegenError> {
     let mut hasher = Hasher::new(Domain::Module);
-    hasher.write_str("zed-aot-rt-v7");
+    hasher.write_str("zed-aot-rt-v8");
     hasher.write_bytes(rustc_ver);
     hasher.write_str(cargo_toml);
     hasher.write_str(lib_rs);
@@ -346,7 +333,7 @@ pub(crate) fn compute_archive_key(
         ("zed-rt", "crates/zed-rt/src"),
         ("zed-num", "crates/zed-num/src"),
     ] {
-        hash_rs_tree_recursive(&mut hasher, label, &ws_root.join(rel))?;
+        hash_rs_tree_io(&mut hasher, label, &ws_root.join(rel)).map_err(io_err)?;
     }
     for rel in [
         "Cargo.lock",
@@ -357,6 +344,20 @@ pub(crate) fn compute_archive_key(
         hasher.write_str(rel);
         hasher.write_bytes(&bytes);
     }
+    let extra = [
+        (
+            "crates/zed-codegen/src/rt_archive_prune.rs",
+            include_str!("rt_archive_prune.rs"),
+        ),
+        (
+            "crates/zed-codegen/src/rt_arith_pure.rs",
+            include_str!("rt_arith_pure.rs"),
+        ),
+    ];
+    for (rel, src) in extra {
+        hasher.write_str(rel);
+        hasher.write_bytes(src.as_bytes());
+    }
     for name in ARCHIVE_RT_MODULES {
         let rel = format!("crates/zed-codegen/src/{name}.rs");
         let bytes = fs::read(ws_root.join(&rel)).map_err(io_err)?;
@@ -364,14 +365,6 @@ pub(crate) fn compute_archive_key(
         hasher.write_bytes(&bytes);
     }
     Ok(hasher.finish().to_hex())
-}
-
-fn hash_rs_tree_recursive(
-    hasher: &mut Hasher,
-    root_label: &str,
-    root: &Path,
-) -> Result<(), CodegenError> {
-    hash_rs_tree_io(hasher, root_label, root).map_err(io_err)
 }
 
 fn hash_rs_tree_io(hasher: &mut Hasher, root_label: &str, root: &Path) -> std::io::Result<()> {
@@ -399,23 +392,6 @@ fn hash_rs_tree_io(hasher: &mut Hasher, root_label: &str, root: &Path) -> std::i
         let bytes = fs::read(&path)?;
         hasher.write_str(&rel);
         hasher.write_bytes(&bytes);
-    }
-    Ok(())
-}
-
-pub(crate) fn stage_archive_crate(
-    ws_root: &Path,
-    stage: &Path,
-    cargo_toml: &str,
-    lib_rs: &str,
-) -> std::io::Result<()> {
-    fs::create_dir_all(stage.join("src"))?;
-    fs::write(stage.join("Cargo.toml"), cargo_toml)?;
-    fs::write(stage.join("src/lib.rs"), lib_rs)?;
-    fs::copy(ws_root.join("Cargo.lock"), stage.join("Cargo.lock"))?;
-    let toolchain = ws_root.join("rust-toolchain.toml");
-    if toolchain.is_file() {
-        fs::copy(toolchain, stage.join("rust-toolchain.toml"))?;
     }
     Ok(())
 }
@@ -482,13 +458,24 @@ fn build_archive_into(
     }
 
     let built = target_dir.join("release/libzed_aot_rt.a");
-    if let Err(err) = crate::rt_archive_prune::prune_archive_panic_backtrace_roots(&built) {
-        let _ = fs::remove_dir_all(&stage);
+    finalize_built_archive(&stage, &built, final_dir, final_path, pid, seq)
+}
+
+fn finalize_built_archive(
+    stage: &Path,
+    built: &Path,
+    final_dir: &Path,
+    final_path: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<(), CodegenError> {
+    if let Err(err) = crate::rt_archive_prune::prune_archive_panic_backtrace_roots(built) {
+        let _ = fs::remove_dir_all(stage);
         return Err(io_err(err));
     }
     let tmp_dst = final_dir.join(format!("libzed_aot_rt.a.tmp.{pid}.{seq}"));
-    let res = install_built_archive(&built, final_dir, &tmp_dst, final_path).map_err(io_err);
-    let _ = fs::remove_dir_all(&stage);
+    let res = install_built_archive(built, final_dir, &tmp_dst, final_path).map_err(io_err);
+    let _ = fs::remove_dir_all(stage);
     if res.is_err() {
         let _ = fs::remove_file(&tmp_dst);
     }

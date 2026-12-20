@@ -2,7 +2,9 @@
 //! runtime static archive (`libzed_aot_rt.a`).
 
 use crate::rt_archive_abi::ARCHIVE_ABI_PREFIX;
+use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Minimum host total RAM (KiB) required for monolithic `lto = "fat"` archive builds.
@@ -14,8 +16,8 @@ const FAT_LTO_MIN_AVAIL_KIB: u64 = 3 * 1024 * 1024;
 /// (`< 12 GiB` total or `< 3 GiB` available on Linux `/proc/meminfo`), switching
 /// `libzed_aot_rt.a` from monolithic `lto = "fat"` / `cgu = 1` to `lto = "thin"` /
 /// `cgu = 4` so nested archive builds fit comfortably inside 8 GiB / 0-swap VMs.
-pub(crate) fn low_mem_archive_mode() -> bool {
-    if let Ok(val) = std::env::var("ZED_AOT_RT_LOW_MEM") {
+pub(crate) fn parse_low_mem_mode(env_val: Option<&str>, meminfo: Option<&str>) -> bool {
+    if let Some(val) = env_val {
         let v = val.trim();
         if v == "1" || v.eq_ignore_ascii_case("true") {
             return true;
@@ -24,7 +26,7 @@ pub(crate) fn low_mem_archive_mode() -> bool {
             return false;
         }
     }
-    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+    let Some(meminfo) = meminfo else {
         return false;
     };
     let mut total_kib: Option<u64> = None;
@@ -40,15 +42,46 @@ pub(crate) fn low_mem_archive_mode() -> bool {
         || avail_kib.is_some_and(|a| a < FAT_LTO_MIN_AVAIL_KIB)
 }
 
-/// Resolves the default `libzed_aot_rt.a` cache directory, honoring `ZED_AOT_RT_CACHE_DIR`
-/// so multiple sibling workers on one VM can share a single cached archive.
-pub(crate) fn env_archive_cache_dir(ws_root: &Path) -> PathBuf {
-    if let Some(val) = std::env::var_os("ZED_AOT_RT_CACHE_DIR")
+pub(crate) fn low_mem_archive_mode() -> bool {
+    let env_val = std::env::var("ZED_AOT_RT_LOW_MEM").ok();
+    let meminfo = if env_val.is_none() {
+        fs::read_to_string("/proc/meminfo").ok()
+    } else {
+        None
+    };
+    parse_low_mem_mode(env_val.as_deref(), meminfo.as_deref())
+}
+
+pub(crate) fn env_archive_cache_dir_from(ws_root: &Path, env_val: Option<OsString>) -> PathBuf {
+    if let Some(val) = env_val
         && !val.is_empty()
     {
         return PathBuf::from(val);
     }
     ws_root.join("build/cargo/zed-aot-rt")
+}
+
+/// Resolves the default `libzed_aot_rt.a` cache directory, honoring `ZED_AOT_RT_CACHE_DIR`
+/// so multiple sibling workers on one VM can share a single cached archive.
+pub(crate) fn env_archive_cache_dir(ws_root: &Path) -> PathBuf {
+    env_archive_cache_dir_from(ws_root, std::env::var_os("ZED_AOT_RT_CACHE_DIR"))
+}
+
+pub(crate) fn stage_archive_crate(
+    ws_root: &Path,
+    stage: &Path,
+    cargo_toml: &str,
+    lib_rs: &str,
+) -> std::io::Result<()> {
+    fs::create_dir_all(stage.join("src"))?;
+    fs::write(stage.join("Cargo.toml"), cargo_toml)?;
+    fs::write(stage.join("src/lib.rs"), lib_rs)?;
+    fs::copy(ws_root.join("Cargo.lock"), stage.join("Cargo.lock"))?;
+    let toolchain = ws_root.join("rust-toolchain.toml");
+    if toolchain.is_file() {
+        fs::copy(toolchain, stage.join("rust-toolchain.toml"))?;
+    }
+    Ok(())
 }
 
 /// Canonical list of `zed-codegen` runtime shim modules embedded into
@@ -97,10 +130,10 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_linalg",
 ];
 
-pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
+pub(crate) fn render_archive_cargo_toml_with_mode(ws_root: &Path, low_mem: bool) -> String {
     let rt_dir = ws_root.join("crates/zed-rt");
     let num_dir = ws_root.join("crates/zed-num");
-    let (lto_mode, cgu) = if low_mem_archive_mode() {
+    let (lto_mode, cgu) = if low_mem {
         ("thin", 4u32)
     } else {
         ("fat", 1u32)
@@ -135,6 +168,10 @@ unsafe_code = "deny"
         num_dir.display().to_string(),
         rt_dir.display().to_string(),
     )
+}
+
+pub(crate) fn render_archive_cargo_toml(ws_root: &Path) -> String {
+    render_archive_cargo_toml_with_mode(ws_root, low_mem_archive_mode())
 }
 
 pub(crate) fn render_archive_lib_rs(ws_root: &Path) -> String {
@@ -219,6 +256,22 @@ export_shim!(zed_jit_prim_eq => rt_arith_slim::zed_jit_prim_eq : (c: *mut RtCont
 export_shim!(zed_jit_prim_ord => rt_arith_slim::zed_jit_prim_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 export_shim!(zed_jit_prim_int_ord => rt_arith_slim::zed_jit_prim_int_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 export_shim!(zed_jit_prim_f64_ord => rt_arith_slim::zed_jit_prim_f64_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_bit => rt_arith_slim::zed_jit_prim_int_bit : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_pow => rt_arith_slim::zed_jit_prim_int_pow : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_bool_bin => rt_arith_slim::zed_jit_prim_bool_bin : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_str_concat_pure => rt_arith_slim::pure::zed_jit_prim_str_concat_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_addsub_pure => rt_arith_slim::pure::zed_jit_prim_int_addsub_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_mul_pure => rt_arith_slim::pure::zed_jit_prim_int_mul_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_divmod_pure => rt_arith_slim::pure::zed_jit_prim_int_divmod_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_bit_pure => rt_arith_slim::pure::zed_jit_prim_int_bit_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_pow_pure => rt_arith_slim::pure::zed_jit_prim_int_pow_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_ord_pure => rt_arith_slim::pure::zed_jit_prim_int_ord_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_eq_pure => rt_arith_slim::pure::zed_jit_prim_int_eq_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_f64_bin_pure => rt_arith_slim::pure::zed_jit_prim_f64_bin_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_f64_ord_pure => rt_arith_slim::pure::zed_jit_prim_f64_ord_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_f64_eq_pure => rt_arith_slim::pure::zed_jit_prim_f64_eq_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_bool_bin_pure => rt_arith_slim::pure::zed_jit_prim_bool_bin_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_str_eq_pure => rt_arith_slim::pure::zed_jit_prim_str_eq_pure : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 export_shim!(zed_jit_pvec_push_owned => rt_coll::zed_jit_pvec_push_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_pvec_pop_owned => rt_coll::zed_jit_pvec_pop_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64) -> Word);
 export_shim!(zed_jit_pvec_set_owned => rt_coll::zed_jit_pvec_set_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);

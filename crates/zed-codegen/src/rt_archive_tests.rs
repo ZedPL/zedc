@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{
     RuntimeArchiveCache, RuntimeArchiveConfig, archive_cache_key, archive_encoded_rustflags,
     build_archive_into, compute_archive_key, default_workspace_root, ensure_runtime_archive,
-    ensure_runtime_archive_with_rustc, find_prebuilt_archive, install_built_archive,
-    prebuilt_archive_handle, query_rustc_version, query_rustc_version_from, resolve_archive_dirs,
-    resolve_default_workspace_root, resolve_toolchain_bin, stage_archive_crate,
+    ensure_runtime_archive_with_rustc, finalize_built_archive, find_prebuilt_archive,
+    install_built_archive, is_existing_bin, prebuilt_archive_handle, query_rustc_version,
+    query_rustc_version_from, resolve_archive_dirs, resolve_default_workspace_root,
+    resolve_toolchain_bin, stage_archive_crate, toolchain_candidates,
 };
 use crate::CodegenError;
 
@@ -77,6 +78,17 @@ fn query_rustc_version_handles_ok_empty_and_non_exec_paths() {
     assert_eq!(
         resolve_toolchain_bin("ZED_NO_SUCH_BIN_ENV", "__no_such_bin__"),
         OsString::from("__no_such_bin__")
+    );
+    assert!(!toolchain_candidates("PATH", "sh").is_empty());
+    assert!(is_existing_bin(std::ffi::OsStr::new("/bin/sh"), "sh"));
+    assert!(!is_existing_bin(
+        std::ffi::OsStr::new("/no/such/bin"),
+        "bin"
+    ));
+    assert!(is_existing_bin(std::ffi::OsStr::new("sh"), "sh"));
+    assert_eq!(
+        resolve_toolchain_bin("ZED_NO_SUCH_BIN_ENV", "sh"),
+        OsString::from("sh")
     );
 }
 
@@ -219,7 +231,10 @@ fn cache_key_resolve_dirs_stage_and_cache_hit_cycle() -> Res {
     let cfg = RuntimeArchiveConfig::default();
     let (resolved_ws, resolved_cache) = resolve_archive_dirs(&cfg);
     assert_eq!(resolved_ws, ws);
-    assert_eq!(resolved_cache, ws.join("build/cargo/zed-aot-rt"));
+    assert_eq!(
+        resolved_cache,
+        crate::rt_archive_src::env_archive_cache_dir(&ws)
+    );
 
     let key = archive_cache_key(&cfg)?;
     assert_eq!(key.len(), 64);
@@ -393,4 +408,88 @@ fn staging_install_and_io_error_paths_coverage() -> Res {
     // ensure_runtime_archive_with_rustc error propagation when build_archive_into fails on cache_root file.
     assert!(ensure_runtime_archive_with_rustc(&ws, &blocker, b"rustc 1.90.0").is_err());
     Ok(())
+}
+
+#[test]
+fn finalize_built_archive_and_nonzero_rustc_coverage() -> std::io::Result<()> {
+    // Non-zero exit from a candidate binary hits the Ok(out) failure arm.
+    assert!(query_rustc_version_from(&[OsString::from("/bin/false")]).is_err());
+
+    let tmp = TempDir::new("finalize")?;
+    // 1. Prune failure removes stage and propagates error.
+    let s1 = tmp.path().join("stage_bad");
+    fs::create_dir_all(&s1)?;
+    let missing_ar = s1.join("missing.a");
+    let fdir1 = tmp.path().join("fdir1");
+    assert!(finalize_built_archive(&s1, &missing_ar, &fdir1, &fdir1.join("out.a"), 1, 1).is_err());
+    assert!(!s1.exists());
+
+    // 2. Valid minimal ar archive installs cleanly and removes stage.
+    let s2 = tmp.path().join("stage_ok");
+    fs::create_dir_all(&s2)?;
+    let ok_ar = s2.join("ok.a");
+    fs::write(&ok_ar, b"!<arch>\n")?;
+    let fdir2 = tmp.path().join("fdir2");
+    let out2 = fdir2.join("libzed_aot_rt.a");
+    assert!(finalize_built_archive(&s2, &ok_ar, &fdir2, &out2, 1, 2).is_ok());
+    assert!(out2.is_file());
+    assert!(!s2.exists());
+
+    // 3. Install failure (final_dir is a file) cleans up stage and propagates error.
+    let s3 = tmp.path().join("stage_err");
+    fs::create_dir_all(&s3)?;
+    let ok_ar3 = s3.join("ok.a");
+    fs::write(&ok_ar3, b"!<arch>\n")?;
+    let blocker = tmp.path().join("blocker_file");
+    fs::write(&blocker, b"x")?;
+    assert!(finalize_built_archive(&s3, &ok_ar3, &blocker, &blocker.join("out.a"), 1, 3).is_err());
+    assert!(!s3.exists());
+    Ok(())
+}
+
+#[test]
+fn low_mem_mode_and_env_cache_dir_helpers() {
+    use crate::rt_archive_src::{
+        env_archive_cache_dir, env_archive_cache_dir_from, low_mem_archive_mode,
+        parse_low_mem_mode, render_archive_cargo_toml_with_mode,
+    };
+
+    assert!(parse_low_mem_mode(Some("1"), None));
+    assert!(parse_low_mem_mode(Some("true"), None));
+    assert!(!parse_low_mem_mode(Some("0"), None));
+    assert!(!parse_low_mem_mode(Some("FALSE"), None));
+    assert!(!parse_low_mem_mode(Some("auto"), None));
+    assert!(parse_low_mem_mode(
+        None,
+        Some("MemTotal: 8000000 kB\nMemAvailable: 6000000 kB\n")
+    ));
+    assert!(parse_low_mem_mode(
+        None,
+        Some("MemTotal: 16000000 kB\nMemAvailable: 2000000 kB\n")
+    ));
+    assert!(!parse_low_mem_mode(
+        None,
+        Some("MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n")
+    ));
+    let _ = low_mem_archive_mode();
+
+    let ws = Path::new("/tmp/ws");
+    assert_eq!(
+        env_archive_cache_dir_from(ws, None),
+        ws.join("build/cargo/zed-aot-rt")
+    );
+    assert_eq!(
+        env_archive_cache_dir_from(ws, Some(OsString::new())),
+        ws.join("build/cargo/zed-aot-rt")
+    );
+    assert_eq!(
+        env_archive_cache_dir_from(ws, Some(OsString::from("/tmp/shared_rt"))),
+        PathBuf::from("/tmp/shared_rt")
+    );
+    let _ = env_archive_cache_dir(ws);
+
+    let thin = render_archive_cargo_toml_with_mode(ws, true);
+    assert!(thin.contains("lto = \"thin\"") && thin.contains("codegen-units = 4"));
+    let fat = render_archive_cargo_toml_with_mode(ws, false);
+    assert!(fat.contains("lto = \"fat\"") && fat.contains("codegen-units = 1"));
 }

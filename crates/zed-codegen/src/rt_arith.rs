@@ -284,9 +284,8 @@ unsafe fn eval_unary_num(
             };
             return Word::f64(out);
         }
-        if let Some(r) = word_to_rat(ctx, a) {
-            let v = if is_abs { r.abs() } else { r.neg() };
-            return rat_to_word_with_atom(ctx, &v, at.alloc_failed);
+        if let Some(out) = crate::rt_arith_slim::pure::eval_unary_rat(ctx, at, a, is_abs) {
+            return out;
         }
         Word::atom(at.type_mismatch)
     }
