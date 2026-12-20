@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "ssa_array_set_fast.rs"]
+mod ssa_array_set_fast;
 #[path = "ssa_type_test.rs"]
 mod ssa_type_test;
 
@@ -23,9 +25,7 @@ use crate::ssa_flat_map::{
     emit_flat_map_set_fast,
 };
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_restitute::{
-    emit_array_push_fast, emit_array_set_fast, try_emit_pvec_pop_restitute,
-};
+use crate::ssa_restitute::{emit_array_push_fast, try_emit_pvec_pop_restitute};
 use crate::{rt_coll, rt_coll_map, rt_coll_seq};
 
 const I64: Type = types::I64;
@@ -109,7 +109,9 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::ArrayPush => emit_array_push_fast(fl, inputs, out_repr),
         PrimOp::ArrayPop => try_emit_pvec_pop_restitute(fl, nid, inputs, out_repr)
             .unwrap_or_else(|| emit_w(fl, 1, c.pvec_pop, inputs, out_repr)),
-        PrimOp::ArraySet => emit_array_set_fast(fl, nid, inputs, out_repr, elide_bounds),
+        PrimOp::ArraySet => {
+            ssa_array_set_fast::emit_array_set_dispatch(fl, nid, inputs, out_repr, elide_bounds)
+        }
         PrimOp::ArrayConcat => emit_w(fl, 2, c.pvec_concat, inputs, out_repr),
         PrimOp::MapMake => emit_pack(fl, c.pmap_make, inputs),
         PrimOp::MapGet => emit_flat_map_get_fast(fl, inputs, c.pmap_get, out_repr),
