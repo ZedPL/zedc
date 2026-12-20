@@ -294,5 +294,50 @@ fn skips_cryptosafe_and_rejects_escaping_or_non_unique_accumulator() -> Res {
     Ok(())
 }
 
+#[test]
+fn chained_and_post_gamma_theta_appends_leave_no_unrewritten_str_concats() -> Res {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (fid, root, pv) = b.begin_function(
+        interner.intern("chained_post_gamma"),
+        &[p(f_int()), p(f_str())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (_, zero) = b.emit_const(root, ConstVal::Int(Int::from(0)), f_int(), sp())?;
+    let (_, one) = b.emit_const(root, ConstVal::Int(Int::from(1)), f_int(), sp())?;
+    let (_, empty) = b.emit_const(root, ConstVal::Str(String::new()), f_str(), sp())?;
+
+    // Loop body: t = (if i == 0 { out ++ s ++ ":" } else { out }); out' = t ++ "|";
+    let (body, bp) = b.create_region(RegionKind::ThetaBody, &[p(f_int()), p(f_str())])?;
+    let (_, is_zero) = b.emit_prim(body, PrimOp::Eq, &[bp[0], zero], f_bool(), sp())?;
+    let (ib0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(ib0, &[bp[1]])?;
+    let (ib1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, colon) = b.emit_const(ib1, ConstVal::Str(":".into()), f_str(), sp())?;
+    let (_, s1) = b.emit_prim(ib1, PrimOp::SeqConcat, &[bp[1], pv[1]], f_str(), sp())?;
+    let (_, s2) = b.emit_prim(ib1, PrimOp::SeqConcat, &[s1, colon], f_str(), sp())?;
+    b.set_region_results(ib1, &[s2])?;
+    let (_, g_out) = b.emit_gamma(body, is_zero, &[], &[ib0, ib1], &[f_str()], sp())?;
+    let (_, pipe) = b.emit_const(body, ConstVal::Str("|".into()), f_str(), sp())?;
+    let (_, next_acc) = b.emit_prim(body, PrimOp::SeqConcat, &[g_out[0], pipe], f_str(), sp())?;
+    let (_, next_i) = b.emit_prim(body, PrimOp::Add, &[bp[0], one], f_int(), sp())?;
+    let (_, cont) = b.emit_prim(body, PrimOp::Lt, &[next_i, pv[0]], f_bool(), sp())?;
+    b.set_region_results(body, &[cont, next_i, next_acc])?;
+    let (_, touts) = b.emit_theta(root, body, &[zero, empty], &[f_int(), f_str()], sp())?;
+    b.set_region_results(root, &[touts[1]])?;
+    let mut m = b.finish();
+    validate_module(&m)?;
+
+    let rep = fuse_string_builders_validated(&mut m);
+    assert_eq!(rep.theta_builders_fused, 1);
+    assert_eq!(count_prim(&m, PrimOp::SeqConcat), 0);
+    assert_eq!(count_prim(&m, PrimOp::ArrayPush), 3);
+    assert_eq!(count_prim(&m, PrimOp::StrJoin), 1);
+    validate_module(&m)?;
+    Ok(())
+}
+
 #[path = "wave34_tests.rs"]
 mod wave34_tests;

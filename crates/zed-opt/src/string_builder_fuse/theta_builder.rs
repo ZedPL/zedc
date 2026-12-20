@@ -11,7 +11,7 @@
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ConstId, ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
+    ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
 };
 
 use super::chain::insert_nodes_before;
@@ -295,7 +295,17 @@ fn apply_theta_builder_plan(
     let unit_cid = module.consts.push(ConstVal::Unit);
     let mut vmap: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     vmap.insert(acc_param, acc_param);
-    rewrite_str_body(module, plan.theta_body, &mut vmap, &arr_ty, unit_cid)?;
+    let mut to_neutralize = Vec::new();
+    rewrite_str_body(
+        module,
+        plan.theta_body,
+        &mut vmap,
+        &arr_ty,
+        &mut to_neutralize,
+    )?;
+    for nid in to_neutralize {
+        neutralize_node(module, nid, unit_cid);
+    }
 
     // Now retype Theta body param & Theta output to [Utf8String].
     set_val_ty(module, acc_param, arr_ty.clone());
@@ -346,12 +356,34 @@ fn emit_post_loop_join(
     insert_nodes_after(module, enclosing, outer_node, &[sep_nid, join_nid]);
 }
 
+fn is_tracked_str_concat(
+    module: &ZirModule,
+    nid: NodeId,
+    vmap: &FastHashMap<ValueId, ValueId>,
+) -> bool {
+    let is_op = module
+        .nodes
+        .get(nid)
+        .is_some_and(|n| matches!(n.kind, NodeKind::Prim(PrimOp::Add | PrimOp::SeqConcat)));
+    if !is_op {
+        return false;
+    }
+    let ins = module.node_inputs(nid).unwrap_or(&[]);
+    let outs = module.node_outputs(nid).unwrap_or(&[]);
+    ins.len() == 2
+        && outs.len() == 1
+        && vmap.contains_key(&ins[0])
+        && !vmap.contains_key(&ins[1])
+        && is_str_val(module, outs[0])
+        && is_str_val(module, ins[1])
+}
+
 fn rewrite_str_body(
     module: &mut ZirModule,
     rid: RegionId,
     vmap: &mut FastHashMap<ValueId, ValueId>,
     arr_ty: &ZirType,
-    unit_cid: ConstId,
+    to_neutralize: &mut Vec<NodeId>,
 ) -> Option<()> {
     let orig_nodes = module
         .regions
@@ -361,7 +393,7 @@ fn rewrite_str_body(
     for nid in orig_nodes {
         let ins = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
-        if is_str_concat_node(module, nid)
+        if is_tracked_str_concat(module, nid, vmap)
             && let Some(&cur_arr) = vmap.get(&ins[0])
         {
             let chunk = ins[1];
@@ -378,7 +410,7 @@ fn rewrite_str_body(
                 push_node(module, rid, pn);
                 pv
             };
-            neutralize_node(module, nid, unit_cid);
+            to_neutralize.push(nid);
             push_node(module, rid, nid);
             vmap.insert(outs[0], next_arr);
             continue;
@@ -388,7 +420,7 @@ fn rewrite_str_body(
             let mut hit_out: Option<usize> = None;
             for &br in &brs {
                 let mut local = vmap.clone();
-                rewrite_str_body(module, br, &mut local, arr_ty, unit_cid)?;
+                rewrite_str_body(module, br, &mut local, arr_ty, to_neutralize)?;
                 let bres = module
                     .regions
                     .get(br)

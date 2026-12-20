@@ -421,3 +421,32 @@ fn pmu_negative_controls_fail_closed() -> TestRes {
     );
     Ok(())
 }
+
+#[test]
+fn theta_chained_and_post_gamma_str_concat_four_way_parity() -> TestRes {
+    let src = r#"
+build_chained(langs: [Utf8String]) -> Utf8String = loop {
+  initial li = 0;
+  initial .out = "";
+  while li < langs.len;
+  lang = langs[li];
+  t = if li == 0 { out ++ lang ++ ":-" } else { out ++ "[" ++ lang ++ "]" };
+  out' = t ++ "|";
+  li' = li + 1;
+}.out;
+
+main() -> Utf8String = build_chained(["zed", "c", "rust"]);
+"#;
+    let rep = zed_driver::verify_differential_with_mode(
+        "sbf_chained_post_gamma_4way",
+        src,
+        &zed_driver::OracleConfig::default(),
+        zed_syntax::SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(rep.kernel_canonical, "str:\"zed:-|[c]|[rust]|\"");
+    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
+    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
+    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+    assert!(rep.aot_size_bytes < 1_048_576);
+    Ok(())
+}
