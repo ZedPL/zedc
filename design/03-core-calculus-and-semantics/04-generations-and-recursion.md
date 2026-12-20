@@ -472,57 +472,8 @@ complementary edit operations built over a shared edit algebra:
   `#update` on rank levels obey uniform interval bounds (`[V] | #outOfBounds`
   if keys may fall outside `0..<n`).
 
-### Positional Edits: `xs.splice(delta)`
-
-- **Signature:** `splice(xs, delta)` on rank levels
-  (`int[0..<n] -> V`, arrays, strings) with `delta : int ->? EditRank ->? Edit(V)`,
-  and on `Seq` with `delta : (K | #end) ->? EditRank ->? Edit(V)`.
-- **One atomic wave:** Every key `i` in `delta` names a position in the **old**
-  value `xs` — edits never observe shifted indices from other keys in the same
-  wave.
-- **Gaps vs entries:**
-  - `#insert(v)` at key `i` (`0 <= i <= n`, with `i = n` appending) inserts `v`
-    into the gap **before** old entry `i` in `EditRank` order. Multiple inserts
-    at `i` land sequentially (`xs.splice({ i -> ys.map(v -> #insert(v)) })`).
-  - `#set`, `#update`, and `#delete` at key `i` (`0 <= i < n`) fold on old
-    entry `i` independently of inserts at `i`. Thus
-    `[1, 2, 3].splice({ 1 -> [#set(5), #insert(7)] }) == [1, 7, 5, 3]`.
-- **Shift rule (derived, not a new primitive):** After verifying all insert
-  keys lie in `0..=n` and all entry-edit keys lie in `0..<n` (else returning
-  `[V] | #outOfBounds`, or compile error if proved outside), `splice` is
-  definitionally the `.orderedValues` of a triple-keyed `patch` on
-  `(old_pos i, kind 0|1, insert_ordinal q)` (`0` for inserts, `1` for old
-  entries):
-  - Kept old entry `i` moves to `i + I(<= i) - D(< i)`.
-  - Insert `(i, q)` moves to `i + I(< i) + q - D(< i)`.
-  - Result length is `n + I - D` (where `I` counts all inserts and `D` counts
-    entries left absent by the fold).
-- **`Seq` splice:** Keys name existing origin keys (plus `#end` for the tail
-  gap). Kept entries retain their origin keys; inserted entries take the origin
-  keypath of the delta entry that created them (`O(log n)` lookup via origin
-  index). On a `Seq`, `patch` with `#insert` is rejected in favor of `splice`,
-  while `#set`/`#update`/`#delete` preserve existing entry order.
-
-### DDG Tier-2 Versioned Wave Semantics for Dynamic `patch` and `splice`
-
-**Normative.** Both `m.patch(delta)` and `xs.splice(delta)` accept fully
-**runtime-computed dynamic keys, ranks, and edit values** (`delta : K ->?
-EditRank ->? Edit(V)`) while preserving compile-time DDG acyclicity under
-[Theorem 1a](./01-kernel-calculus-part2.md#17-metatheory):
-
-- **Strict version separation:** Every lookup or value expression computed while
-  constructing `delta` reads exclusively from the immutable pre-wave collection
-  snapshot `m` / `xs` (version `v`). The batch edit produces a distinct
-  immutable post-wave value `m'` / `xs'` (version `v + 1`) — no edit in `delta`
-  ever observes the in-flight effect of another key's edit in the same wave.
-- **Deterministic intra-key arbitration:** Multiple edits targeting the same
-  dynamic key `k` within one wave are totally ordered by `EditRank` (or rejected
-  statically as a collision when unordered without an associative/commutative
-  reducer). Consequently, arbitrary runtime-keyed scatter/gather updates compile
-  to race-free, deadlock-free Tier-2 DAGs with `O(|delta| log |m|)` persistent
-  structural sharing (or zero-copy Perceus in-place reuse when `m` is at its last
-  use).
+For positional `xs.splice(delta)` semantics and DDG Tier-2 versioned wave guarantees, see [Part 2 (§4.5.1–§4.6)](./04-generations-and-recursion-part2.md#451-positional-edits-splice-and-ddg-tier-2-versioned-waves).
 
 ---
 
-> **Continued in:** [Part 2 (§4.6)](./04-generations-and-recursion-part2.md)
+> **Continued in:** [Part 2 (§4.5.1–§4.6)](./04-generations-and-recursion-part2.md)

@@ -1,6 +1,77 @@
-# Collections and Remapping (Part 2 (§3.8))
+# Collections and Remapping (Part 2 (§3.7–§3.8))
 
-> **Previous:** [Part 1 (§3.1–§3.7)](./03-collections-and-remapping.md)
+> **Previous:** [Part 1 (§3.1–§3.6)](./03-collections-and-remapping.md)
+
+## 3.7 Push–Pull Edge Duality
+
+**Normative.** Every dataflow transformation between a source family `S` and a
+target family `T` admits both a pull orientation (demand `T[k']`, compute
+required `S[k]`) and a push orientation (given delta on `S[k]`, emit delta on
+`T[k']`). How efficiently an edge executes in both directions is classified
+into four invertibility tiers:
+
+| Tier | Edge Class | Key Map Property | Pull Cost | Push Cost | Examples |
+|---|---|---|---|---|---|
+| 1 | **Bijective** | Closed-form bijection `φ`, `φ^{-1}` | `O(1)` | `O(1)` | `k -> k + c`, transpose `(i, j) -> (j, i)`, `CanonicalCodec` |
+| 2 | **Injective (Inverse / Bisect)** | Injective with analytic inverse or monotone `O(log n)` bisection | `O(1)` or `O(log n)` | `O(1)` | Affine pack, strictly monotone map, `Codec` |
+| 3 | **Finitely Invertible** | Non-injective with statically bounded finite preimage (`card(φ^{-1}(k')) <= B`) | `O(B)` | `O(1)` | Stencil / tile window `i -> i div B` |
+| 4 | **Backlinked / General** | Unbounded or data-dependent preimage | Indexed lookup (secondary index / backlink) | `O(1)` delta update | `group(f)`, arbitrary hash rekey, `LossyCodec` |
+
+- **Compositional meet rule:** Composing edge `e1` and edge `e2` yields the
+  meet (weakest tier) of their classes (`Bijective > Injective >
+  FinitelyInvertible > Backlinked`).
+- **Reduction is the sole keypath fan-in:** Non-reductive edges preserve
+  keypaths (at worst via widening); only `fold` merges multiple keypaths into a
+  single value.
+- **Implementation status of 4-tier invertibility & Option A backlinks:** The
+  static 4-tier `EdgeInvertibility` lattice (`Bijective > Injective >
+  FinitelyInvertible > Backlinked`) is implemented in `crates/zed-check/src/codec.rs`
+  and `lower_remap.rs`. Demand-driven runtime Tier 4 (`Backlinked`) secondary
+  index materialization and **Option A** (pure collection/graph-scoped backlinks
+  with Perceus reader tracking + wave-scoped QSBR reclamation, zero cycle
+  collector) are **planned post-`v0.0.1`** ([`docs/TODO.md` §13](../../docs/TODO.md)).
+
+### 3.7.1 Auto-Total Map Literals (`{ k -> v }`) and First-Class Bijective Maps (`K <-> V`, `K <->? V`, `.inv`)
+
+- **Auto-total constant map literals (implemented):** Map display literals whose
+  keys are statically known singletons (`{ #bic -> 0, #orn -> 1, #eon -> 2 }`)
+  automatically synthesize a finite exact domain in the checker
+  (`crates/zed-check/src/coll_ops/map_guarantee.rs`) and `S0` PE without manual
+  `guarantee` annotations, dropping `#notFound` on statically in-domain lookups
+  and lowering to zero-allocation constant-map lookups. Pointwise one-shot map
+  inversion `.inverse()` (`Prim::MapInverse`, surfacing `#collision` on
+  duplicate values) is likewise implemented.
+- **First-class bijective maps (`K <-> V`, `K <->? V`, `.inv` — implemented, `#143`):**
+  Two-way maps carry first-class bijective types — `K <-> V` (total bijection) and
+  `K <->? V` (partial bijection) — supporting forward lookup `m[k]` and cached
+  co-indexed inverse lookup `m.inv[v]` in `O(1)` without rebuilding a reverse
+  table on demand. Field projection `.inv` resolves **before UFCS shadowing** so
+  `m.inv` always projects the inverse bijection even when an `inv` function is in
+  scope, and constant `S0` bijective maps constant-fold directly during elaboration:
+  - **Injectivity, domain+codomain overwrite, and collision safety:** Static
+    `S0` construction verifies value uniqueness at compile time. On dynamic
+    bijective maps, `.set(k2, v2)` enforces symmetric domain+codomain overwrite
+    semantics (removing any prior colliding `k1 <-> v2` entry cleanly before
+    inserting `k2 <-> v2`), whereas `.try_set(k2, v2)` preserves existing
+    entries and surfaces an explicit `#collision` failure atom when a duplicate
+    value would violate bijectivity.
+  - **Universal PE (`S0`) vs. dynamic lowering:** When a bijective map is known
+    at `S0`, Universal PE compiles both forward `m[k]` and inverse `m.inv[v]`
+    into zero-heap `.rodata` perfect hashes or dense lookup tables (`0 B` heap).
+    Dynamic bijective maps use a co-indexed Perceus-managed structure with
+    `rc == 1` in-place reuse updating both indices atomically in lockstep.
+  - **Unused-inverse lint:** If a bijective map's `.inv` projection is never
+    read by any reachable consumer, the compiler emits a warning suggesting a
+    downgrade to a one-way map (`K ->? V`) so no reverse index is maintained
+    unnecessarily.
+- **Direct-array fast paths (`#138`, `#144`):** On direct dense arrays `[T]`,
+  `zed-check` skips intermediate `SeqOrderedValues` materialization so `.first`
+  and `.last` lower in `O(1)` (`0 B` heap), `.fold` / `.foldl` execute with `0 B`
+  intermediate heap allocation, `[Utf8String].concat(sep)` lowers via fused
+  `StrJoin`, and pure `.flatMap` lowers via `O(N)` `ArrayPush` rather than
+  repeated `SeqConcat`.
+
+---
 
 ## 3.8 Layered Codecs (`via` and `then`)
 
