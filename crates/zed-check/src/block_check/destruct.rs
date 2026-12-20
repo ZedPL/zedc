@@ -111,6 +111,7 @@ pub(crate) fn finish_bind_stmt(
     }
     let ve = Some(val_expr);
     crate::infer_ctrl::wild::bind_targets_inner(env, inputs, targets, val_ty, ve, stmt_span, true);
+    crate::rel_bounds::record_bind_stmt(env, inputs, targets, val_expr, stmt_span);
     crate::arrow_names::sites::finish_bind_arrow_shape(
         env,
         inputs,

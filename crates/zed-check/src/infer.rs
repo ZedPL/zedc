@@ -153,6 +153,11 @@ fn route_step(
         | Step::FinishIndex { .. }
         | Step::FinishFacet { .. }
         | Step::PopDiscard => step_finish_op(env, inputs, step, vals),
+        Step::NarrowWhileGuards(conds) => {
+            for c in conds {
+                crate::rel_bounds::record_rel_cond_split(env, inputs, c, true);
+            }
+        }
         Step::AfterReduceLhs { .. } | Step::FinishReduce { .. } => {
             crate::ops_reduce::step_reduce(env, inputs, step, work, vals);
         }
@@ -252,7 +257,11 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
                 rhs_span,
                 span,
             };
-            (id, synth_binary(env, inputs.interner, input))
+            let raw = synth_binary(env, inputs.interner, input);
+            (
+                id,
+                crate::rel_bounds::refine_div_result(env, inputs, id, op, raw),
+            )
         }
         Step::FinishIs {
             id,

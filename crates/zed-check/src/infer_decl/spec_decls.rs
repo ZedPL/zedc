@@ -385,17 +385,27 @@ pub(crate) fn lower_params(
     inputs: &CheckInputs<'_>,
     params: &[Param],
 ) -> Vec<crate::env::ParamSig> {
-    params
-        .iter()
-        .map(|p| crate::env::ParamSig {
+    let mark = env.begin_tx();
+    let mut out = Vec::with_capacity(params.len());
+    for p in params {
+        env.rel_bounds.active_param_binder = Some((p.name, p.span));
+        let ty = p.ty.map_or(env.arena.any, |tid| {
+            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
+        });
+        env.rel_bounds.active_param_binder = None;
+        if let Some(pdef) = env.binder_def(p.name, p.span) {
+            env.set_def_type(pdef, ty);
+            env.bind_scope_sym(p.name, pdef);
+        }
+        out.push(crate::env::ParamSig {
             name: p.name,
-            ty: p.ty.map_or(env.arena.any, |tid| {
-                lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid)
-            }),
+            ty,
             has_default: p.default.is_some(),
             span: p.span,
-        })
-        .collect()
+        });
+    }
+    env.rollback_branch_narrowings(mark);
+    out
 }
 
 pub(super) fn check_contract_annot(

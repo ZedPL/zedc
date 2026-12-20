@@ -6,9 +6,7 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
-use zed_types::{
-    LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, is_subtype, without_atoms,
-};
+use zed_types::{LookupOutcome, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
 use crate::atom_bubble::merge_operand_atoms;
 use crate::calls::ResolvedCallArg;
@@ -50,7 +48,7 @@ pub(crate) fn try_check_coll_method(
         let node = env.arena.get(pure_r)?.clone();
         match node {
             TypeNode::Array { elem, len } => {
-                check_array_method(env, interner, call_id, mname, elem, len, rest, span)?
+                check_array_method(env, inputs, call_id, mname, elem, len, rest, span)?
             }
             TypeNode::Morphism { .. } | TypeNode::BiMap { .. } => {
                 let shape = match node {
@@ -91,7 +89,6 @@ pub(crate) fn try_check_coll_method(
             _ => return None,
         }
     };
-
     env.resolved_builtin_spans.insert(span);
     if atoms_r != env.arena.never {
         atoms.push(atoms_r);
@@ -149,7 +146,7 @@ fn check_utf8_string_method(
 )]
 fn check_array_method(
     env: &mut TypeEnv,
-    interner: &Interner,
+    inputs: &crate::infer::CheckInputs<'_>,
     call_id: ExprId,
     name: &str,
     elem: TypeId,
@@ -157,6 +154,7 @@ fn check_array_method(
     args: &[ResolvedCallArg],
     span: Span,
 ) -> Option<(Vec<TypeId>, TypeId)> {
+    let interner = inputs.interner;
     match name {
         "push" => {
             if !expect_arity(env, name, 1, args.len(), span) {
@@ -171,35 +169,9 @@ fn check_array_method(
             env.coll_ops.insert(call_id, CollectionOp::ArrayPush);
             Some((Vec::new(), res))
         }
-        "pop" => {
-            let _ = expect_arity(env, name, 0, args.len(), span);
-            env.coll_ops.insert(call_id, CollectionOp::ArrayPop);
-            let rest_ty = env.arena.array(elem);
-            let pair = env.arena.tuple([rest_ty, elem]);
-            Some((Vec::new(), env.arena.union([pair, env.empty_ty])))
-        }
-        "set" => {
-            if !expect_arity(env, name, 2, args.len(), span) {
-                return Some((Vec::new(), env.arena.array(elem)));
-            }
-            let (atoms, idx_p) = split_arg(env, args[0].ty);
-            require_int(env, interner, "set", idx_p, args[0].span);
-            let next_elem = env.arena.union([elem, args[1].ty]);
-            let arr_ty = match len.clone() {
-                Some(d) => env.arena.array_len(next_elem, d),
-                None => env.arena.array(next_elem),
-            };
-            let orig = match len {
-                Some(d) => env.arena.array_len(elem, d),
-                None => env.arena.array(elem),
-            };
-            let res = match classify_lookup(&mut env.arena, orig, idx_p) {
-                LookupOutcome::Total(_) => arr_ty,
-                _ => env.arena.union([arr_ty, env.out_of_bounds_ty]),
-            };
-            env.coll_ops.insert(call_id, CollectionOp::ArraySet);
-            Some((atoms, res))
-        }
+        "get" | "pop" | "set" => crate::rel_bounds::check_array_elem_method(
+            env, inputs, call_id, name, elem, len, args, span,
+        ),
         "slice" => {
             let atoms = check_slice_args(env, interner, args, span);
             env.coll_ops.insert(call_id, CollectionOp::ArraySlice);
@@ -414,7 +386,11 @@ fn check_map_get(
     if !expect_arity(env, "get", 1, args.len(), span) {
         return (Vec::new(), env.arena.union([val, env.not_found_ty]));
     }
-    let outcome = mg::lookup_map_get(env, inputs, call_id, recv_ty, args[0].ty);
+    let outcome = if crate::rel_bounds::proves_call_map_contains(env, inputs, call_id) {
+        LookupOutcome::Total(val)
+    } else {
+        mg::lookup_map_get(env, inputs, call_id, recv_ty, args[0].ty)
+    };
     let res = match outcome {
         LookupOutcome::Total(val_ty) => val_ty,
         LookupOutcome::Fallible { val, miss } => {

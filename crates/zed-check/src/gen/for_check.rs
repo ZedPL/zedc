@@ -75,6 +75,7 @@ pub(crate) fn finish_for_iters(
     let for_mark = env.begin_tx();
     let (bound_keys, domain_may_exceed_one) =
         bind_for_gen_vars(env, inputs, &state.gens, &iter_tys);
+    crate::rel_bounds::record_for_gen_bounds(env, inputs, &state.gens, &bound_keys);
 
     env.gen_plans.active_loops.push(ActiveLoopCtx {
         is_loop: false,
@@ -106,6 +107,7 @@ pub(crate) fn finish_for_iters(
     });
     schedule_loop_body_steps(&while_stops, body, &until_stops, work);
     if let Some(gd) = guard {
+        work.push(Step::NarrowWhileGuards(vec![gd]));
         work.push(Step::EnterExpr {
             id: gd,
             mode: CheckMode::Synth,
@@ -183,6 +185,11 @@ pub(crate) fn schedule_loop_body_steps(
         id: body,
         mode: CheckMode::Synth,
     });
+    if !while_stops.is_empty() {
+        work.push(Step::NarrowWhileGuards(
+            while_stops.iter().map(|&(_, c, _)| c).collect(),
+        ));
+    }
     for &(_, cond, _) in while_stops.iter().rev() {
         work.push(Step::EnterExpr {
             id: cond,

@@ -135,6 +135,14 @@ pub(crate) fn finish_loop_initials(
 
     let (cur_carriers, primed_defs) =
         seed_loop_carriers(env, inputs, &state.summary, &init_var_tys, state.span);
+    crate::rel_bounds::seed_loop_invariants(
+        env,
+        inputs,
+        &state.summary,
+        state.body,
+        &state.init_stmts,
+        &var_defs,
+    );
 
     let prelim_frame = build_prelim_frame_ty(env, state.loop_name, &state.summary, &cur_carriers);
     env.gen_plans.active_loops.push(ActiveLoopCtx {

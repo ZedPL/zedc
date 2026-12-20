@@ -70,6 +70,7 @@ fn narrow_expr_step(
     depth: usize,
     stack: &mut Vec<(ExprId, bool)>,
 ) {
+    crate::rel_bounds::record_rel_cond(env, ctx, expr, pol);
     match expr {
         Expr::Bool(b) => {
             if *b != pol {
@@ -260,7 +261,6 @@ fn narrow_comparison(
     if try_narrow_bool_cmp(env, ctx, cmp, lhs, rhs) {
         return;
     }
-
     // 0b. Constant-vs-constant comparisons (`1 == 2`, `true == false`, etc.).
     if try_narrow_const_cmp(env, ctx.ast, ctx.interner, cmp, lhs, rhs) {
         return;

@@ -304,6 +304,10 @@ fn apply_where_refine(
         source: None,
     };
     let mark = env.begin_tx();
+    if wr.binder.is_none() && env.rel_bounds.active_param_binder.is_some() {
+        env.rollback_branch_narrowings(mark);
+        return base;
+    }
     if let Some(binder) = wr.binder
         && let Some(def_id) = env.binder_def(binder, wr.span)
     {

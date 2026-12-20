@@ -63,6 +63,9 @@ pub(super) fn preconverge_loop_carriers(
     let sccs = tarjan_scc(&graph);
 
     let pre_mark = env.begin_tx();
+    for &(_, cond, _) in &state.while_stops {
+        crate::rel_bounds::record_rel_cond_split(env, inputs, cond, true);
+    }
     let pre_gen_log = env.gen_plans.trial_log.len();
     let saved_frames = std::mem::take(&mut env.gen_plans.frames);
     let pushed_block = matches!(

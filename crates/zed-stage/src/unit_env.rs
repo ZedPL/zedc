@@ -1,10 +1,10 @@
-//! Pass-1 unit header seeding, callable/top-level binding, and
-//! `PreSpecZir` -> `ResidualZir` elaboration helpers for `zed-stage`.
+//! Pass-1 unit header seeding, callable binding, and elaboration helpers.
 
 use zed_check::arrow_names as an;
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::failure::{CheckExpectation, check_subtype_with_repairs};
 use zed_check::lit::seed_const_bind_defs;
+use zed_check::rel_bounds as rb;
 use zed_check::where_refine::{
     bind_param_refinement, check_bind_refinement, check_fn_ret_refinement,
     record_callable_refinements,
@@ -34,9 +34,9 @@ use crate::{StageError, StageLimits};
 /// Registers top-level structs, type aliases, headers, signatures, bindings, and UFCS.
 pub(crate) fn seed_unit_headers(env: &mut TypeEnv, inputs: &CheckInputs<'_>, top_decls: &[DeclId]) {
     seed_const_bind_defs(env, inputs.ast, top_decls, inputs.resolved, inputs.interner);
-    top_decls
-        .iter()
-        .for_each(|&d| register_struct_decl(env, inputs, d));
+    for &d in top_decls {
+        register_struct_decl(env, inputs, d);
+    }
     lower_all_structs(env, inputs, top_decls);
     for &raw_id in top_decls {
         let id = unwrap_decl_id(inputs.ast, raw_id);
@@ -68,6 +68,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
             let psigs = lower_param_sigs(env, inputs, params);
             insert_callable_sig(env, inputs, def_id, *name, psigs, *ret_ty, false, span);
             record_callable_refinements(env, def_id, params, 0, *ret_ty);
+            rb::record_callable_where_preconds(env, inputs, def_id, params, *ret_ty);
         }
         Decl::Method {
             receiver,
@@ -87,6 +88,7 @@ fn seed_single_decl_header(env: &mut TypeEnv, inputs: &CheckInputs<'_>, id: Decl
             psigs.extend(lower_param_sigs(env, inputs, params));
             insert_callable_sig(env, inputs, def_id, *name, psigs, *ret_ty, true, span);
             record_callable_refinements(env, def_id, params, 1, *ret_ty);
+            rb::record_callable_where_preconds(env, inputs, def_id, params, *ret_ty);
         }
         Decl::Signature { ty, .. } | Decl::Bind { ty: Some(ty), .. } => {
             let lowered = lower_type(env, inputs.ast, inputs.resolved, inputs.interner, *ty);
@@ -139,7 +141,7 @@ fn insert_callable_sig(
 ) {
     let (ret, ret_span) = match ret_ty {
         Some(t) => (
-            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, t),
+            rb::lower_ret_type_with_params(env, inputs, t, &params),
             inputs.ast.type_span(t),
         ),
         None => (env.arena.any, None),
@@ -193,6 +195,7 @@ pub(crate) fn bind_fn_params(
             an::bind_param_shape(env, fn_def, i + offset, pdef);
         }
     }
+    rb::assume_callable_where_clauses(env, inputs, fn_def);
     ctx
 }
 
@@ -450,9 +453,7 @@ pub(crate) struct ElabFoldOut {
     pub(crate) pre_spec_hash: Option<Digest>,
 }
 
-/// Elaborates `PreSpecZir`, propagates any elaboration error as
-/// [`StageError::Elab`], and folds settled compile-time constants into
-/// [`ResidualZir`] under `limits`.
+/// Elaborates `PreSpecZir` and folds settled constants into [`ResidualZir`].
 #[expect(
     clippy::too_many_arguments,
     reason = "elaboration threads parsed, resolved, typed, known, pruned arms, zero-arg consts, limits, and interner"

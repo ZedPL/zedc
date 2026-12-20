@@ -337,7 +337,9 @@ pub(crate) fn check_index_op(
     } else {
         None
     };
-    let outcome = const_outcome.unwrap_or_else(|| classify_lookup(&mut env.arena, pure_r, key_ty));
+    let outcome = const_outcome
+        .or_else(|| crate::rel_bounds::try_prove_index_total(env, inputs, id, cop, pure_r))
+        .unwrap_or_else(|| classify_lookup(&mut env.arena, pure_r, key_ty));
     let core = resolve_lookup_outcome(env, interner, cop, pure_r, key_ty, outcome, span);
     with_atoms(&mut env.arena, core, bubbled)
 }

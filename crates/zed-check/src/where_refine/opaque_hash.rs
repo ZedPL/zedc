@@ -438,6 +438,27 @@ pub(crate) fn check_call_and_ctor_refinements(
             super::subtype::check_extra_refinement_src(env, inputs, &ex, src, vty, sp, None);
         }
     }
+    let call_span = inputs
+        .ast
+        .expr_span(call_id)
+        .unwrap_or_else(zed_span::Span::synthetic);
+    let arg_exprs: Vec<(
+        Option<SymId>,
+        Option<zed_syntax::ast::ExprId>,
+        zed_span::Span,
+    )> = entries
+        .iter()
+        .map(|&(lbl, src, sp)| {
+            let e = match src {
+                super::subtype::RefineValSource::Expr(eid) => Some(eid),
+                super::subtype::RefineValSource::PunDef(_) => None,
+            };
+            (lbl, e, sp)
+        })
+        .collect();
+    crate::rel_bounds::check_call_where_preconds(
+        env, inputs, callee_def, &sig, &arg_exprs, &assigned, call_span,
+    );
 }
 
 /// Merges child [`super::ExtraRefinement`]s across an intersection type `A & B`.

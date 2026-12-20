@@ -361,6 +361,7 @@ pub(crate) enum Step {
         mark: TxMark,
     },
     PopDiscard,
+    NarrowWhileGuards(Vec<ExprId>),
 }
 
 impl Step {

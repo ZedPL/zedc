@@ -150,6 +150,9 @@ fn collect_decl_signature(env: &mut TypeEnv, inputs: &CheckInputs<'_>, mut decl_
                     usize::from(recv.is_some()),
                     *ret_ty,
                 );
+                crate::rel_bounds::record_callable_where_preconds(
+                    env, inputs, def_id, params, *ret_ty,
+                );
                 crate::arrow_names::sites::record_callable_shapes(
                     env,
                     def_id,
@@ -182,7 +185,7 @@ fn insert_fn_sig(
     let (def_id, name, ret_ty_ast, is_method, span) = spec;
     let (ret, ret_span) = match ret_ty_ast {
         Some(tid) => (
-            lower_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+            crate::rel_bounds::lower_ret_type_with_params(env, inputs, tid, &param_sigs),
             inputs.ast.type_span(tid),
         ),
         None => (env.arena.any, None),
@@ -337,6 +340,7 @@ fn check_callable_body(env: &mut TypeEnv, inputs: &CheckInputs<'_>, decl: Callab
     let sig = def_id.and_then(|d| env.fn_sigs.get(&d).cloned());
     let fn_mark = env.begin_tx();
     bind_callable_params(env, inputs, &decl, sig.as_ref());
+    crate::rel_bounds::assume_callable_where_clauses(env, inputs, def_id);
 
     let (ret_hole_ast, declared_ret) = crate::typed_holes::resolve_callable_ret_ann(
         env,

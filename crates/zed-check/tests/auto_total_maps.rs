@@ -237,10 +237,24 @@ main() -> int = {
 "#,
     )?;
 
-    // 7. Non-singleton key in `if k in m` does not unsoundly make m[k] total.
-    check_has_error(
+    // 7. Static relational membership (`if k in m`) makes `m[k]` soundly total,
+    //    while distinct-key and shadowed-key accesses remain strictly rejected.
+    check_ok(
         r#"
 f(m: Map(int, int), k: int) -> int = if k in m { m[k] } else { 0 };
+main() -> int = f({ 1 -> 2 }, 1);
+"#,
+    )?;
+    check_has_error(
+        r#"
+f(m: Map(int, int), k: int, k2: int) -> int = if k in m { m[k2] } else { 0 };
+main() -> int = f({ 1 -> 2 }, 1, 2);
+"#,
+        E_UNHANDLED_FAILURE,
+    )?;
+    check_has_error(
+        r#"
+f(m: Map(int, int), k: int) -> int = if k in m { k = k + 1; m[k] } else { 0 };
 main() -> int = f({ 1 -> 2 }, 1);
 "#,
         E_UNHANDLED_FAILURE,

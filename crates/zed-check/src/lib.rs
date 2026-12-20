@@ -113,6 +113,7 @@ pub mod rec_fold;
 pub mod record;
 mod record_ctor;
 mod record_expr;
+pub mod rel_bounds;
 pub mod remap;
 pub mod remap_expr;
 mod remap_expr_law;

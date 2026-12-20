@@ -142,6 +142,7 @@ pub(crate) fn bind_and_check_fn_params(
             bind_param_shape(env, fn_def, i + offset, pdef);
         }
     }
+    zed_check::rel_bounds::assume_callable_where_clauses(env, inputs, fn_def);
     let declared_ret = ret_ty.and_then(|tid| {
         sig.as_ref()
             .map(|s| (s.ret_ty, inputs.ast.type_span(tid).unwrap_or(span)))

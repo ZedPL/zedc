@@ -34,6 +34,7 @@ pub struct TxMark {
     refined_stack_len: usize,
     local_scope_len: usize,
     holes_len: usize,
+    rel_bounds_len: usize,
     depth_before: u32,
 }
 
@@ -78,6 +79,15 @@ impl TxMark {
 
     pub(crate) const fn holes_len(self) -> usize {
         self.holes_len
+    }
+
+    pub(crate) const fn with_rel_bounds_len(mut self, len: usize) -> Self {
+        self.rel_bounds_len = len;
+        self
+    }
+
+    pub(crate) const fn rel_bounds_len(self) -> usize {
+        self.rel_bounds_len
     }
 }
 
@@ -247,6 +257,7 @@ impl TrialTx {
             refined_stack_len: 0,
             local_scope_len: 0,
             holes_len: 0,
+            rel_bounds_len: 0,
             depth_before: self.depth,
         };
         self.depth = self.depth.saturating_add(1);
