@@ -6,7 +6,7 @@ use zed_zir::{
     ConstId, ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
-use crate::wave_o8_util::rewrite_uses_in_region_tree;
+use crate::wave_o8_util::{push_child_regions, rewrite_uses_in_region_tree};
 
 use super::bytes_chain::{is_bytes_concat_node, try_fuse_bytes_tree};
 use super::{
@@ -67,8 +67,8 @@ pub(super) fn fuse_concat_chains_in_region(
 
 fn count_uses_in_region_tree(module: &ZirModule, root: RegionId) -> FastHashMap<ValueId, usize> {
     let mut counts: FastHashMap<ValueId, usize> = FastHashMap::default();
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
+    let mut stack = vec![(root, false)];
+    while let Some((rid, _)) = stack.pop() {
         let Some(r) = module.regions.get(rid) else {
             continue;
         };
@@ -79,12 +79,8 @@ fn count_uses_in_region_tree(module: &ZirModule, root: RegionId) -> FastHashMap<
             for &iv in module.node_inputs(nid).unwrap_or(&[]) {
                 *counts.entry(iv).or_insert(0) += 1;
             }
-            match module.nodes.get(nid).map(|n| n.kind) {
-                Some(NodeKind::Gamma { branches }) => {
-                    stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
-                }
-                Some(NodeKind::Theta { body } | NodeKind::Lambda { body, .. }) => stack.push(body),
-                _ => {}
+            if let Some(n) = module.nodes.get(nid) {
+                push_child_regions(module, n.kind, false, &mut stack);
             }
         }
     }

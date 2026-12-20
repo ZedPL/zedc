@@ -293,3 +293,6 @@ fn skips_cryptosafe_and_rejects_escaping_or_non_unique_accumulator() -> Res {
     validate_module(&m2)?;
     Ok(())
 }
+
+#[path = "wave34_tests.rs"]
+mod wave34_tests;

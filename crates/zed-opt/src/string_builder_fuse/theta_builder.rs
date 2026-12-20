@@ -173,10 +173,26 @@ fn verify_str_region(
                 }
             }
             _ if uses_tracked => return None,
-            _ => {}
+            Some(kind) => {
+                let mut child_regions = Vec::new();
+                push_child_regions(module, kind, false, &mut child_regions);
+                if child_regions
+                    .into_iter()
+                    .any(|(cr, _)| region_uses_any(module, cr, tracked))
+                {
+                    return None;
+                }
+            }
+            None => {}
         }
     }
-    tracked.contains(&acc_res).then_some(appends)
+    let tracked_results = module.regions.get(region).map_or(0, |r| {
+        r.results
+            .iter()
+            .filter(|&&rv| tracked.contains(&rv))
+            .count()
+    });
+    (tracked_results == 1 && tracked.contains(&acc_res)).then_some(appends)
 }
 
 fn verify_str_gamma(
@@ -271,9 +287,7 @@ fn apply_theta_builder_plan(
     let mut t_ins = module.node_inputs(plan.theta_node).unwrap_or(&[]).to_vec();
     t_ins[plan.slot] = init_arr_val;
     let in_span = push_value_pool(module, &t_ins);
-    if let Some(n) = module.nodes.get_mut(plan.theta_node) {
-        n.inputs = in_span;
-    }
+    module.nodes.get_mut(plan.theta_node)?.inputs = in_span;
 
     // Rewrite body while `acc_param` still carries `ZirType::Str` so `is_str_concat_node` matches.
     let acc_param = module.regions.get(plan.theta_body)?.params[plan.slot];
@@ -290,14 +304,10 @@ fn apply_theta_builder_plan(
     // Update Theta body result slot -> mapped chunks result.
     let old_res = module.regions.get(plan.theta_body)?.results[plan.slot + 1];
     let new_res = vmap.get(&old_res).copied().unwrap_or(old_res);
-    if let Some(r) = module.regions.get_mut(plan.theta_body) {
-        r.results[plan.slot + 1] = new_res;
-    }
+    module.regions.get_mut(plan.theta_body)?.results[plan.slot + 1] = new_res;
 
     let chunks_out = if let Some((f_br, _)) = plan.guard_branches {
-        if let Some(r) = module.regions.get_mut(f_br) {
-            r.results[plan.outer_out_idx] = init_arr_val;
-        }
+        module.regions.get_mut(f_br)?.results[plan.outer_out_idx] = init_arr_val;
         let g_out = module.node_outputs(plan.outer_node).unwrap_or(&[])[plan.outer_out_idx];
         set_val_ty(module, g_out, arr_ty);
         g_out
@@ -347,9 +357,7 @@ fn rewrite_str_body(
         .regions
         .get(rid)
         .map_or_else(Vec::new, |r| r.nodes.clone());
-    if let Some(r) = module.regions.get_mut(rid) {
-        r.nodes.clear();
-    }
+    module.regions.get_mut(rid)?.nodes.clear();
     for nid in orig_nodes {
         let ins = module.node_inputs(nid).unwrap_or(&[]).to_vec();
         let outs = module.node_outputs(nid).unwrap_or(&[]).to_vec();
@@ -387,9 +395,7 @@ fn rewrite_str_body(
                     .map_or_else(Vec::new, |r| r.results.clone());
                 for (ri, &rv) in bres.iter().enumerate() {
                     if let Some(&mapped) = local.get(&rv) {
-                        if let Some(r) = module.regions.get_mut(br) {
-                            r.results[ri] = mapped;
-                        }
+                        module.regions.get_mut(br)?.results[ri] = mapped;
                         hit_out = Some(ri);
                     }
                 }
@@ -407,24 +413,23 @@ fn rewrite_str_body(
 }
 
 fn push_node(module: &mut ZirModule, rid: RegionId, nid: NodeId) {
-    if let Some(r) = module.regions.get_mut(rid) {
-        r.nodes.push(nid);
-    }
+    let _ = module.regions.get_mut(rid).map(|r| r.nodes.push(nid));
 }
 
 fn set_val_ty(module: &mut ZirModule, vid: ValueId, ty: ZirType) {
-    if let Some(ef) = module.edge_facts.get_mut(vid.index()) {
-        *ef = EdgeFact::typed(ty);
-    }
+    let _ = module
+        .edge_facts
+        .get_mut(vid.index())
+        .map(|ef| *ef = EdgeFact::typed(ty));
 }
 
 fn insert_nodes_after(module: &mut ZirModule, rid: RegionId, anchor: NodeId, new_nodes: &[NodeId]) {
-    if let Some(r) = module.regions.get_mut(rid) {
+    let _ = module.regions.get_mut(rid).map(|r| {
         let pos = r
             .nodes
             .iter()
             .position(|&n| n == anchor)
             .map_or(r.nodes.len(), |i| i + 1);
         r.nodes.splice(pos..pos, new_nodes.iter().copied());
-    }
+    });
 }
