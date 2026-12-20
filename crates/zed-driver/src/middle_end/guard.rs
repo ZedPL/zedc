@@ -186,6 +186,7 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
     let gcf = zed_opt::fold_gamma_constants_validated(opt);
     let uts = zed_opt::sroa_union_tags_validated(opt);
     let rs = zed_opt::sroa_loop_records_validated(opt);
+    let sas = zed_opt::sroa_small_arrays_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
     let before_o8 = opt.clone();
@@ -217,6 +218,7 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
     Ok(pc.changed()
         | gcf.changed()
         | rs.changed()
+        | sas.changed()
         | ad.changed()
         | fdc.changed()
         | sb.changed()

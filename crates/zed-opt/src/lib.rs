@@ -187,6 +187,8 @@ pub mod reuse;
 pub mod rpc_cut;
 /// Strict-IEEE Horizontal Superword-Level Parallelism (SLP) tree matcher and planner (`Wave O4-A`).
 pub mod slp_vec;
+/// Non-escaping small fixed-length `ArrayMake` SROA pass (`O(|V| + |E|)`).
+pub mod small_array_sroa;
 /// Executable LLVM & GCC middle-end/codegen pass survey catalog and fail-closed phase-ordering validator (`R7-00/survey-llvm-gcc`).
 pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
@@ -379,6 +381,10 @@ pub use slp_vec::{
 pub use sm_fuse::{
     DEFAULT_MAX_EMISSION_SITES_PER_STEP, DEFAULT_MAX_MODULE_GROWTH, DEFAULT_MAX_PRODUCT_STATE_VARS,
     DEFAULT_SM_FUSE_MAX_CALLEE_NODES, SmFuseConfig, SmFuseResult, SmFuseStats, fuse_state_machines,
+};
+pub use small_array_sroa::{
+    MAX_SMALL_ARRAY_SROA_LEN, MAX_SMALL_ARRAY_UNROLL_LEN, SmallArraySroaReport, sroa_small_arrays,
+    sroa_small_arrays_validated,
 };
 pub use strategy::{
     ALL_CLASSICAL_PASSES, ALL_OPT_STAGES, AlgebraicRewriteKind, CANONICAL_OPT_COMPLEXITY_FLOOR,
