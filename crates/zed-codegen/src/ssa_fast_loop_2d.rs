@@ -1,10 +1,5 @@
-//! General 2D row-swapping `Theta` nest versioning (`#![forbid(unsafe_code)]`).
-//!
-//! When an outer counted `Theta` carries a 1D flat array (`row`) whose next value is
-//! produced by a counted inner `Theta` pushing `FlatI64`/`FlatF64` elements into a
-//! small seed array (`seed_elems`), this pass versions the outer loop into a fast
-//! ping-pong path using a stack-allocated scratch buffer (`cap <= 64`) or a single
-//! heap scratch buffer (`cap > 64`), eliminating per-row allocations and RC traffic.
+//! General 2D `Theta` nest versioning (`#![forbid(unsafe_code)]`): row-swapping 2D DP nests
+//! (`plan::Fast2dPlan`) and multi-array SoA/Matvec/N-body/AABB nests (`soa`).
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +7,8 @@
 pub(crate) mod inner;
 #[path = "ssa_fast_loop_2d_plan.rs"]
 pub(crate) mod plan;
+#[path = "ssa_fast_loop_2d_soa.rs"]
+pub(crate) mod soa;
 #[path = "ssa_fast_loop_2d_skew.rs"]
 pub(super) mod ssa_fast_loop_2d_skew;
 
@@ -55,11 +52,19 @@ pub(crate) fn try_emit_fast_2d_theta<M: Module>(
     exit_blk: Block,
 ) -> Result<bool, CodegenError> {
     let Some(plan) = plan::analyze_fast_2d_theta(fl, nid, body, body_params, init_vals) else {
-        return Ok(false);
+        return soa::try_emit_fast_2d_soa_theta(
+            fl,
+            body,
+            body_params,
+            init_vals,
+            param_reprs,
+            out_reprs,
+            header_blk,
+            exit_blk,
+        );
     };
     let ok = emit_2d_preheader_check(fl, &plan);
-    let fast_entry = fl.builder.create_block();
-    let slow_entry = fl.builder.create_block();
+    let (fast_entry, slow_entry) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.set_cold_block(slow_entry);
     fl.builder.ins().brif(ok, fast_entry, &[], slow_entry, &[]);
 
@@ -107,8 +112,7 @@ fn check_init_row_header(
         .ins()
         .icmp_imm_s(IntCC::Equal, plan.row_init_tag, tag::HEAP_PTR as i64);
     let pre_ok = b.ins().band(ok, is_heap);
-    let chk_blk = b.create_block();
-    let done_blk = b.create_block();
+    let (chk_blk, done_blk) = (b.create_block(), b.create_block());
     b.append_block_param(done_blk, types::I8);
     let zero8 = b.ins().iconst(types::I8, 0);
     b.ins()
@@ -154,8 +158,10 @@ fn emit_2d_preheader_check<M: Module>(
 ) -> Value {
     let b = &mut fl.builder;
     let seed_len = plan.seed_elems.len() as i64;
-    let outer_b = plan.outer_bound.materialize(b);
-    let inner_b = plan.inner_bound.materialize(b);
+    let (outer_b, inner_b) = (
+        plan.outer_bound.materialize(b),
+        plan.inner_bound.materialize(b),
+    );
     let outer_excl = if plan.outer_inclusive {
         b.ins().iadd_imm_s(outer_b, 1)
     } else {
@@ -177,12 +183,12 @@ fn emit_2d_preheader_check<M: Module>(
         .icmp_imm_s(IntCC::SignedLessThanOrEqual, outer_b, i64::MAX - 32);
     let n_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, inner_excl, 0);
     let need_cap = b.ins().iadd_imm_s(inner_excl, seed_len);
-    let cap_fits_stack = b.ins().icmp_imm_s(
+    let cap_fits = b.ins().icmp_imm_s(
         IntCC::SignedLessThanOrEqual,
         need_cap,
         MAX_STACK_SCRATCH_ELEMS,
     );
-    for c in [m_gt, m_hi, n_pos, cap_fits_stack] {
+    for c in [m_gt, m_hi, n_pos, cap_fits] {
         ok = b.ins().band(ok, c);
     }
     if let Some(gv) = plan.inner_guard {
@@ -436,16 +442,13 @@ fn emit_2d_fast_body<M: Module>(
     };
     let need_cap = fl.builder.ins().iadd_imm_s(inner_excl, seed_len);
     let scratch_ptr = alloc_stack_scratch(fl, plan.want_tag);
-
-    let outer_hdr = fl.builder.create_block();
-    let outer_exit = fl.builder.create_block();
+    let (outer_hdr, outer_exit) = (fl.builder.create_block(), fl.builder.create_block());
     for _ in 0..3 {
         fl.builder.append_block_param(outer_hdr, types::I64);
     }
     for _ in 0..2 {
         fl.builder.append_block_param(outer_exit, types::I64);
     }
-
     if ssa_fast_loop_2d_skew::can_skew_2x(fl.mctx.zir, plan) {
         emit_2d_skew_entry(
             fl,
@@ -466,12 +469,10 @@ fn emit_2d_fast_body<M: Module>(
             ],
         );
     }
-
     fl.builder.switch_to_block(outer_hdr);
     let o_ps = fl.builder.block_params(outer_hdr).to_vec();
     let (i_val, row_ptr, out_ptr) = (o_ps[0], o_ps[1], o_ps[2]);
     let heap_tag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
-
     for (k, (&bp, &iv)) in outer_params.iter().zip(init_vals.iter()).enumerate() {
         if k != plan.outer_iv_idx && k != plan.row_slot {
             fl.set_val(bp, iv);
@@ -479,7 +480,6 @@ fn emit_2d_fast_body<M: Module>(
     }
     fl.set_val(outer_params[plan.outer_iv_idx], SsaVal::I64(i_val));
     fl.set_val(plan.row_pvid, SsaVal::Word(heap_tag, row_ptr));
-
     emit_2d_outer_step(
         fl,
         outer_body,

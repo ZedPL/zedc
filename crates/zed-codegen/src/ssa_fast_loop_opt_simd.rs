@@ -10,28 +10,11 @@ use cranelift_codegen::ir::{
 };
 use zed_hash::{FastHashMap, FastHashSet};
 
+pub(crate) use super::clif_opt::cfg::build_predecessors;
 use super::clif_opt::{
     extract_f64x2_lane, replace_inst_with_val, resolve_f64_const, resolve_i64_const,
     unpack_f64x2_insert, unwrap_bool_cond,
 };
-
-pub(super) fn build_predecessors(func: &Function) -> FastHashMap<Block, Vec<Block>> {
-    let mut preds: FastHashMap<Block, Vec<Block>> = FastHashMap::default();
-    for block in func.layout.blocks() {
-        if let Some(term) = func.layout.last_inst(block) {
-            for bc in func.dfg.insts[term]
-                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-            {
-                let dst = bc.block(&func.dfg.value_lists);
-                let entry = preds.entry(dst).or_default();
-                if !entry.contains(&block) {
-                    entry.push(block);
-                }
-            }
-        }
-    }
-    preds
-}
 
 fn find_packed_param_pairs(func: &Function, header: Block, preds: &[Block]) -> Vec<(usize, usize)> {
     let params = func.dfg.block_params(header);
@@ -91,9 +74,7 @@ fn find_packed_param_pairs(func: &Function, header: Block, preds: &[Block]) -> V
     chosen
 }
 
-/// Promotes paired `f64` loop-header block parameters into `f64x2` parameters
-/// when a backedge supplies `(extractlane(V, 0), extractlane(V, 1))` and the
-/// loop body repacks the pair with `insertlane(splat(p_i), p_j, 1)`.
+/// Promotes paired `f64` loop-header block parameters into `f64x2` parameters.
 pub(super) fn promote_loop_f64x2_params(func: &mut Function) {
     let preds_map = build_predecessors(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -109,11 +90,9 @@ pub(super) fn promote_loop_f64x2_params(func: &mut Function) {
             continue;
         }
         let orig_params: Vec<Value> = func.dfg.block_params(header).to_vec();
-        let mut new_vec_params = Vec::with_capacity(pairs.len());
         let mut pair_to_vec: FastHashMap<(Value, Value), Value> = FastHashMap::default();
         for &(i, j) in &pairs {
             let vp = func.dfg.append_block_param(header, types::F64X2);
-            new_vec_params.push(vp);
             pair_to_vec.insert((orig_params[i], orig_params[j]), vp);
         }
         for &pred in preds {
@@ -230,23 +209,21 @@ fn match_single_cond_brif(
         return None;
     }
     for inst in func.layout.block_insts(block) {
-        if inst == term {
-            continue;
-        }
-        if !matches!(
-            func.dfg.insts[inst].opcode(),
-            Opcode::Uextend | Opcode::Iconst | Opcode::Icmp
-        ) {
+        if inst != term
+            && !matches!(
+                func.dfg.insts[inst].opcode(),
+                Opcode::Uextend | Opcode::Iconst | Opcode::Icmp
+            )
+        {
             return None;
         }
     }
-    if unwrap_bool_cond(&func.dfg, arg) != want_cond {
-        return None;
-    }
-    Some((
-        blocks[0].block(&func.dfg.value_lists),
-        blocks[1].block(&func.dfg.value_lists),
-    ))
+    (unwrap_bool_cond(&func.dfg, arg) == want_cond).then(|| {
+        (
+            blocks[0].block(&func.dfg.value_lists),
+            blocks[1].block(&func.dfg.value_lists),
+        )
+    })
 }
 
 fn extract_lane_fcmp(func: &Function, v: Value) -> Option<(Value, u8, FloatCC, u64)> {
@@ -298,8 +275,7 @@ fn match_dual_escape(
     if resolve_i64_const(&func.dfg, f_val) != Some(0) {
         return None;
     }
-    let c0 = func.dfg.resolve_aliases(c0);
-    let c1 = func.dfg.resolve_aliases(c1);
+    let (c0, c1) = (func.dfg.resolve_aliases(c0), func.dfg.resolve_aliases(c1));
     let (v0, l0, cc0, k0) = extract_lane_fcmp(func, c0)?;
     let (v1, l1, cc1, k1) = extract_lane_fcmp(func, c1)?;
     if v0 != v1 || l0 != 0 || l1 != 1 || cc0 != cc1 || k0 != k1 {
@@ -324,9 +300,7 @@ fn match_dual_escape(
     })
 }
 
-/// Folds a 3-branch scalar dual-lane escape chain (`e0 && e1`, `e0`, `e1`) on
-/// `fcmp cc (extractlane V, 0/1), K` into `fcmp.f64x2` + `bitmask.i8` with a
-/// single hot-path `brif` and a cold escape-dispatch block.
+/// Folds a 3-branch scalar dual-lane escape chain into `fcmp.f64x2` + `bitmask.i8`.
 pub(super) fn fold_f64x2_dual_escape(func: &mut Function) {
     let preds = build_predecessors(func);
     let blocks: Vec<Block> = func.layout.blocks().collect();
@@ -338,8 +312,7 @@ pub(super) fn fold_f64x2_dual_escape(func: &mut Function) {
             continue;
         };
         let term = m.term;
-        let b_esc = func.dfg.make_block();
-        let b_one = func.dfg.make_block();
+        let (b_esc, b_one) = (func.dfg.make_block(), func.dfg.make_block());
         func.layout.append_block(b_esc);
         func.layout.append_block(b_one);
         let mut cur = FuncCursor::new(func);
@@ -399,22 +372,38 @@ pub(super) fn collect_used_values(func: &Function) -> FastHashSet<Value> {
 }
 
 fn is_pure_removable_op(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Extractlane
-            | Opcode::Insertlane
-            | Opcode::Splat
-            | Opcode::Fadd
-            | Opcode::Fsub
-            | Opcode::Fmul
-            | Opcode::Fcmp
-            | Opcode::Icmp
-            | Opcode::Select
-            | Opcode::Uextend
-            | Opcode::F64const
-            | Opcode::Iconst
-            | Opcode::VhighBits
-    )
+    const PURE_OPS: &[Opcode] = &[
+        Opcode::Extractlane,
+        Opcode::Insertlane,
+        Opcode::Splat,
+        Opcode::Fadd,
+        Opcode::Fsub,
+        Opcode::Fmul,
+        Opcode::Fdiv,
+        Opcode::Fneg,
+        Opcode::Fabs,
+        Opcode::Sqrt,
+        Opcode::Fmin,
+        Opcode::Fmax,
+        Opcode::FcvtFromSint,
+        Opcode::Fcmp,
+        Opcode::Icmp,
+        Opcode::Iadd,
+        Opcode::Isub,
+        Opcode::Imul,
+        Opcode::Ishl,
+        Opcode::Sshr,
+        Opcode::Ushr,
+        Opcode::Band,
+        Opcode::Bor,
+        Opcode::Bxor,
+        Opcode::Select,
+        Opcode::Uextend,
+        Opcode::F64const,
+        Opcode::Iconst,
+        Opcode::VhighBits,
+    ];
+    PURE_OPS.contains(&op)
 }
 
 pub(super) fn sweep_dead_pure_insts(func: &mut Function) {

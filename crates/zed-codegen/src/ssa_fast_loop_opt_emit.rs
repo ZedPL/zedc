@@ -5,8 +5,8 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, BlockArg, DataFlowGraph, InstBuilder, InstructionData, MachMemFlags, Opcode, Value,
-    ValueDef, types,
+    Block, BlockArg, DataFlowGraph, Function, InstBuilder, InstructionData, MachMemFlags, Opcode,
+    Value, ValueDef, types,
 };
 use cranelift_module::Module;
 use zed_rt::{ObjTag, tag};
@@ -14,6 +14,7 @@ use zed_rt::{ObjTag, tag};
 use super::{
     FastHeaderOptScope, FastLoopOptPlan, FastLoopOptState, MAX_SHIFT_OFFSET, ShiftReadAction,
 };
+use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, convert_repr};
 use crate::ssa_flat_licm::HoistedFlatArray;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, emit_flat_get_load};
@@ -184,7 +185,7 @@ pub(crate) fn emit_fast_loop_array_get<M: Module>(
         .copied()
         .unwrap_or(h.ptr);
     let iv_val = fl.mctx.ext.o15b.fast_loop_opt.iv_val;
-    let iv_off = iv_val.and_then(|iv| match_clif_iv_plus_const(&fl.builder.func.dfg, idx_reg, iv));
+    let iv_off = iv_val.and_then(|iv| resolve_clif_iv_offset(fl.builder.func, idx_reg, iv));
 
     if let (Some(iv), Some(off)) = (iv_val, iv_off) {
         if let Some(action) = fl
@@ -245,20 +246,21 @@ fn wrap_flat_scalar<M: Module>(
     want_tag: ObjTag,
     out_repr: ValRepr,
 ) -> SsaVal {
-    match (want_tag, out_repr) {
-        (_, ValRepr::UnboxedI64) => SsaVal::I64(val),
-        (_, ValRepr::UnboxedF64) => SsaVal::F64(val),
-        (ObjTag::FlatF64, _) => {
-            let wt = fl.builder.ins().iconst(types::I64, tag::F64 as i64);
-            let bits = fl
-                .builder
-                .ins()
-                .bitcast(types::I64, MachMemFlags::new(), val);
-            SsaVal::Word(wt, bits)
-        }
+    match out_repr {
+        ValRepr::UnboxedI64 => SsaVal::I64(val),
+        ValRepr::UnboxedF64 => SsaVal::F64(val),
         _ => {
-            let wt = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-            SsaVal::Word(wt, val)
+            let (t, v) = if want_tag == ObjTag::FlatF64 {
+                (
+                    tag::F64,
+                    fl.builder
+                        .ins()
+                        .bitcast(types::I64, MachMemFlags::new(), val),
+                )
+            } else {
+                (tag::INT, val)
+            };
+            SsaVal::Word(fl.builder.ins().iconst(types::I64, t as i64), v)
         }
     }
 }
@@ -278,7 +280,7 @@ pub(crate) fn match_clif_iv_plus_const(
     };
     match dfg.insts[inst] {
         InstructionData::Binary {
-            opcode: Opcode::Iadd,
+            opcode: Opcode::Iadd | Opcode::SaddOverflow,
             args: [a, b],
         } => {
             let ra = dfg.resolve_aliases(a);
@@ -291,9 +293,13 @@ pub(crate) fn match_clif_iv_plus_const(
                 None
             }
         }
-
         _ => None,
     }
+}
+
+/// Resolves `val == iv_val + c` from direct `iadd`/`sadd_overflow` results.
+fn resolve_clif_iv_offset(func: &Function, val: Value, iv_val: Value) -> Option<i64> {
+    match_clif_iv_plus_const(&func.dfg, val, iv_val)
 }
 
 fn clif_small_iconst(dfg: &DataFlowGraph, v: Value) -> Option<i64> {
@@ -363,4 +369,43 @@ pub(crate) fn emit_fast_branch_with_opt<M: Module>(
         .ins()
         .brif(cond_b, fast_header, &back_args, fast_exit, &exit_args);
     opt_scope.restore(fl);
+}
+
+/// Emits a compacted fast-loop backedge/exit branch carrying only `carried_slots`
+/// (excluding invariant, `Unit`, and in-place `HoistedMutFlat` slots).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compacted fast-loop branch threads body, slots, reprs, blocks, and opt scope"
+)]
+pub(crate) fn emit_compacted_fast_branch<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: zed_zir::RegionId,
+    body_res: &[SsaVal],
+    carried_slots: &[usize],
+    carried_preprs: &[ValRepr],
+    carried_oreprs: &[ValRepr],
+    fast_header: Block,
+    fast_exit: Block,
+    opt_scope: FastHeaderOptScope,
+) -> Result<(), CodegenError> {
+    let (&cond_val, next_carried) =
+        crate::need(body_res.split_first(), "fast theta missing continue pred")?;
+    let cond_val = crate::ssa_ctrl::ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
+    let cond_b = super::super::ssa_fast_loop_stack::expect_bool_cond(
+        cond_val,
+        "compacted fast theta cond not bool",
+    )?;
+    crate::ssa_lower_frame::drop_frame_scope_slots(fl, body);
+    let next_sub: Vec<SsaVal> = carried_slots
+        .iter()
+        .map(|&k| next_carried.get(k).copied().unwrap_or(SsaVal::Unit))
+        .collect();
+    let mut back_args = pack_ssa_block_args(fl, &next_sub, carried_preprs);
+    opt_scope.append_backedge_args(fl, &mut back_args);
+    let exit_args = pack_ssa_block_args(fl, &next_sub, carried_oreprs);
+    fl.builder
+        .ins()
+        .brif(cond_b, fast_header, &back_args, fast_exit, &exit_args);
+    opt_scope.restore(fl);
+    Ok(())
 }

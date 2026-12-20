@@ -8,9 +8,17 @@
 //! 4. `f64x2` dual-lane compare escape-chain folding into `fcmp.f64x2` + `bitmask`.
 //! 5. Entry-block hoisting & deduplication of invariant `f64x2` splats/packs.
 //! 6. Dominating `min(x + 1, C) -> x + 1` folding when guarded by `x < C`.
-//! 7. Single-block cold `extractlane` sinking and dead pure-instruction cleanup.
+//! 7. Fast-loop CFG constant/guarded `Brif` folding, bounded overflow elimination,
+//!    dead cold-call block pruning, jump coalescing, and 2-wide `F64X2` reduction
+//!    inner-loop vectorization (`cfg` + `vec`).
+//! 8. Single-block cold `extractlane` sinking and dead pure-instruction cleanup.
 
 #![forbid(unsafe_code)]
+
+#[path = "ssa_fast_loop_opt_cfg.rs"]
+pub(super) mod cfg;
+#[path = "ssa_fast_loop_opt_vec.rs"]
+pub(super) mod vec;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -41,6 +49,8 @@ pub(crate) fn optimize_clif_function(func: &mut Function) {
     func.dfg.resolve_all_aliases();
     fold_dominating_inc_min(func);
     func.dfg.resolve_all_aliases();
+    cfg::simplify_fast_loop_cfg(func);
+    vec::vectorize_f64x2_reduction_loops(func);
     simd_opt::sweep_dead_pure_insts(func);
     simd_opt::sink_single_block_extractlanes(func);
 }
@@ -454,3 +464,7 @@ fn fold_dominating_inc_min(func: &mut Function) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ssa_fast_loop_opt_cfg_tests.rs"]
+mod cfg_tests;

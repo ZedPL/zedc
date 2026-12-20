@@ -229,6 +229,7 @@ pub(super) fn run_inner_step<M: Module>(
         shift_reads,
         shift_next: vec![None; n_feeds],
         capture_push: if capture_only { Some(None) } else { None },
+        preverified_inner: None,
     };
     if !capture_only {
         state

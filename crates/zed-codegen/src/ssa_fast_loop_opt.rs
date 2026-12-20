@@ -2,45 +2,50 @@
 //! folding, and adjacent-read shift-register promotion (`0` `unsafe`).
 //!
 //! Operates strictly inside preheader-verified, call-free `FastLoopPlan` `Theta`
-//! fast paths (`ssa_theta_fast_loop`):
-//! 1. **Zero-spill invariant pinning**: threads loop-invariant array pointers,
-//!    pre-offset push write pointers (`ap + (base_off << 3) + FLAT_DATA_OFF`),
+//! fast paths (`ssa_theta_fast_loop` and `ssa_fast_loop_2d`):
+//! 1. **Split GP/FP zero-spill invariant pinning**: threads loop-invariant array
+//!    pointers, pre-offset push write pointers (`ap + (base_off << 3) + FLAT_DATA_OFF`),
 //!    and hot invariant scalars (`I64`/`F64`) as fresh `fast_header` block
-//!    parameters so Cranelift `regalloc2` keeps them in registers across the
-//!    entire inner loop without stack-slot reloads.
+//!    parameters using separate GP (`I64`) and SIMD/FP (`F64`) register budgets
+//!    so 4-to-8 simultaneous SoA arrays never starve XMM accumulators or spill GP regs.
 //! 2. **Constant index-offset folding**: lowers `arr[iv + c]` (`1 <= c <= 8`)
 //!    directly as `load [pinned_ptr + (iv << 3) + (FLAT_DATA_OFF + c * 8)]`
-//!    by matching `idx_reg == iv + c` on Cranelift's DFG (covering both
-//!    `ssa_flat_vec` and `ssa_flat_else`).
+//!    by matching `idx_reg == iv + c` on Cranelift's DFG.
 //! 3. **Adjacent-read shift-register promotion** (Callahan-Carr-Kennedy scalar
-//!    replacement): when a call-free `iv' = iv + 1` fast loop reads both
-//!    `arr[iv + c]` and `arr[iv + c + 1]` from the same read-only hoisted flat
-//!    array, preloads `arr[iv0 + c]` in `fast_entry` and carries it in a
-//!    register across iterations, eliminating one memory load per iteration.
+//!    replacement): preloads `arr[iv0 + c]` in `fast_entry` and carries it in a
+//!    register across iterations when both `arr[iv + c]` and `arr[iv + c + 1]`
+//!    are unconditionally read.
 
 #![forbid(unsafe_code)]
 
 #[path = "ssa_fast_loop_opt_emit.rs"]
 pub(super) mod emit;
+#[path = "ssa_fast_loop_opt_hdr.rs"]
+pub(crate) mod hdr;
+#[path = "ssa_fast_loop_opt_soa.rs"]
+pub(crate) mod soa;
 
 pub(crate) use emit::{
-    and_shift_alias_guards, append_fast_header_opt_params, emit_fast_branch_with_opt,
-    emit_fast_entry_opt_args, emit_fast_loop_array_get, enter_fast_header_opt, pack_ssa_block_args,
+    and_shift_alias_guards, append_fast_header_opt_params, emit_compacted_fast_branch,
+    emit_fast_branch_with_opt, emit_fast_entry_opt_args, emit_fast_loop_array_get,
+    enter_fast_header_opt, pack_ssa_block_args,
 };
+pub(crate) use hdr::plan_fast_loop_opt;
 
 use super::MAX_CONST_IDX_OFFSET;
 use cranelift_codegen::ir::{BlockArg, Value};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::ObjTag;
-use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::push_child_regions;
 use crate::ssa_o15b_push::FastPushGuard;
 
-const MAX_PINNED_EXTRA_PARAMS: usize = 8;
+const MAX_PINNED_GP_PARAMS: usize = 11;
+const MAX_PINNED_FP_PARAMS: usize = 8;
 pub(super) const MAX_SHIFT_OFFSET: i64 = 8;
 
 /// Planned adjacent-read shift register (`arr[iv + c]` fed by `arr[iv + c + 1]`).
@@ -82,16 +87,12 @@ pub(crate) struct FastLoopOptState {
     pub(crate) shift_reads: FastHashMap<(Value, i64), ShiftReadAction>,
     pub(crate) shift_next: Vec<Option<Value>>,
     pub(crate) capture_push: Option<Option<Value>>,
+    pub(crate) preverified_inner: Option<(NodeId, Vec<soa::FastReadArr>)>,
 }
 
 impl FastLoopOptState {
     pub(crate) fn clear(&mut self) {
-        self.iv_val = None;
-        self.pinned_arr_ptrs.clear();
-        self.pinned_push_bases.clear();
-        self.shift_reads.clear();
-        self.shift_next.clear();
-        self.capture_push = None;
+        *self = Self::default();
     }
 }
 
@@ -114,18 +115,11 @@ impl FastHeaderOptScope {
         for &v in &self.invariant_params {
             back_args.push(BlockArg::Value(v));
         }
-        for (idx, &fallback) in self.shift_params.iter().enumerate() {
-            let next_v = fl
-                .mctx
-                .ext
-                .o15b
-                .fast_loop_opt
-                .shift_next
-                .get(idx)
-                .copied()
-                .flatten()
-                .unwrap_or(fallback);
-            back_args.push(BlockArg::Value(next_v));
+        let sn = &fl.mctx.ext.o15b.fast_loop_opt.shift_next;
+        for (idx, &fb) in self.shift_params.iter().enumerate() {
+            back_args.push(BlockArg::Value(
+                sn.get(idx).copied().flatten().unwrap_or(fb),
+            ));
         }
     }
 
@@ -140,7 +134,11 @@ impl FastHeaderOptScope {
 
 /// Analyzes a `FastLoopPlan` body for register pinning, pre-offset push bases,
 /// constant index-offset folding, and adjacent-read shift-register promotion.
-pub(crate) fn plan_fast_loop_opt<M: Module>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fast-loop opt planner takes body, params, inits, IV, pushes, reads, and mut count"
+)]
+pub(crate) fn plan_fast_loop_opt_with_muts<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     body: RegionId,
     body_params: &[ValueId],
@@ -148,6 +146,7 @@ pub(crate) fn plan_fast_loop_opt<M: Module>(
     iv_pvid: ValueId,
     pushes: &[(usize, ValueId, FastPushGuard)],
     arrays: &[(Value, Value, i64)],
+    (mut_count, unit_step): (usize, bool),
 ) -> FastLoopOptPlan {
     let zir = fl.mctx.zir;
     let ok = fl.mctx.ext.active_fuel.is_none()
@@ -159,55 +158,77 @@ pub(crate) fn plan_fast_loop_opt<M: Module>(
     if !ok {
         return FastLoopOptPlan::default();
     }
-
     let mut plan = FastLoopOptPlan {
         iv_pvid: Some(iv_pvid),
         ..FastLoopOptPlan::default()
     };
-    let mut budget = MAX_PINNED_EXTRA_PARAMS;
-
+    let mut gp_budget = MAX_PINNED_GP_PARAMS.saturating_sub(mut_count);
+    let mut fp_budget = MAX_PINNED_FP_PARAMS;
     let mut push_ptrs: FastHashSet<Value> = FastHashSet::default();
     for &(slot, pvid, guard) in pushes {
         if let Some(SsaVal::Word(_, ap)) = init_vals.get(slot).copied() {
             push_ptrs.insert(ap);
-            if budget > 0 {
+            if gp_budget > 0 {
                 plan.pinned_pushes.push((pvid, ap, guard.base_off));
-                budget -= 1;
+                gp_budget -= 1;
             }
         }
     }
-
     let mut arr_set: FastHashSet<Value> = FastHashSet::default();
     for &(aptr, _, _) in arrays {
-        if arr_set.insert(aptr) && budget > 0 {
+        if arr_set.insert(aptr) && gp_budget > 0 {
             plan.pinned_arr_ptrs.push(aptr);
-            budget -= 1;
+            gp_budget -= 1;
         }
     }
-
     let scan = scan_body_opt_facts(fl, body, body_params, iv_pvid, &arr_set);
-    if !scan.has_array_set {
-        for cand in scan.shift_candidates {
-            if budget == 0 || push_ptrs.contains(&cand.arr_ptr) {
-                continue;
-            }
-            for &pp in &push_ptrs {
+    if unit_step && !scan.has_array_set && mut_count == 0 {
+        select_shift_plans(
+            &scan.shift_candidates,
+            &push_ptrs,
+            &mut gp_budget,
+            &mut fp_budget,
+            &mut plan,
+        );
+    }
+    for (vid, sv) in scan.inv_scalars {
+        let b = if matches!(sv, SsaVal::F64(_)) {
+            &mut fp_budget
+        } else {
+            &mut gp_budget
+        };
+        if *b > 0 {
+            plan.pinned_scalars.push((vid, sv));
+            *b -= 1;
+        }
+    }
+    plan
+}
+
+fn select_shift_plans(
+    cands: &[ShiftRegPlan],
+    push_ptrs: &FastHashSet<Value>,
+    gp_budget: &mut usize,
+    fp_budget: &mut usize,
+    plan: &mut FastLoopOptPlan,
+) {
+    for &cand in cands {
+        if push_ptrs.contains(&cand.arr_ptr) {
+            continue;
+        }
+        let b = if cand.want_tag == ObjTag::FlatF64 {
+            &mut *fp_budget
+        } else {
+            &mut *gp_budget
+        };
+        if *b > 0 {
+            for &pp in push_ptrs {
                 plan.alias_check_pairs.push((cand.arr_ptr, pp));
             }
             plan.shifts.push(cand);
-            budget -= 1;
+            *b -= 1;
         }
     }
-
-    for (vid, sv) in scan.inv_scalars {
-        if budget == 0 {
-            break;
-        }
-        plan.pinned_scalars.push((vid, sv));
-        budget -= 1;
-    }
-
-    plan
 }
 
 struct BodyOptScan {
@@ -369,12 +390,20 @@ fn record_opt_array_get<M: Module>(
         return;
     };
     let out_repr = fl.mctx.opt.repr(out_v);
+    let root = resolve_alias(arr_v, aliases);
     let Some(h) = fl
         .mctx
         .ext
         .active_frame_slots
         .flat_licm
         .lookup(arr_v, out_repr)
+        .or_else(|| {
+            fl.mctx
+                .ext
+                .active_frame_slots
+                .flat_licm
+                .lookup(root, out_repr)
+        })
     else {
         return;
     };
@@ -428,28 +457,29 @@ pub(crate) fn match_iv_plus_const(
     iv_pvid: ValueId,
     aliases: &FastHashMap<ValueId, ValueId>,
 ) -> Option<i64> {
-    let v = resolve_alias(vid, aliases);
-    if v == iv_pvid {
-        return Some(0);
+    let (mut cur, mut acc) = (resolve_alias(vid, aliases), 0i64);
+    for _ in 0..=MAX_CONST_IDX_OFFSET {
+        if cur == iv_pvid {
+            return (0..=MAX_CONST_IDX_OFFSET).contains(&acc).then_some(acc);
+        }
+        let ValueOrigin::NodeOutput { node, .. } = zir.values.get(cur)?.origin else {
+            return None;
+        };
+        let (Some(NodeKind::Prim(PrimOp::Add)), [a, b]) = (
+            zir.nodes.get(node).map(|n| n.kind),
+            zir.node_inputs(node).unwrap_or(&[]),
+        ) else {
+            return None;
+        };
+        let (ra, rb) = (resolve_alias(*a, aliases), resolve_alias(*b, aliases));
+        if let Some(k) = const_small_offset(zir, rb) {
+            (acc, cur) = (acc.checked_add(k)?, ra);
+        } else {
+            let k = const_small_offset(zir, ra)?;
+            (acc, cur) = (acc.checked_add(k)?, rb);
+        }
     }
-    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(v).map(|d| d.origin) else {
-        return None;
-    };
-    let (Some(NodeKind::Prim(PrimOp::Add)), [a, b]) = (
-        zir.nodes.get(node).map(|n| n.kind),
-        zir.node_inputs(node).unwrap_or(&[]),
-    ) else {
-        return None;
-    };
-    let ra = resolve_alias(*a, aliases);
-    let rb = resolve_alias(*b, aliases);
-    if ra == iv_pvid {
-        const_small_offset(zir, rb)
-    } else if rb == iv_pvid {
-        const_small_offset(zir, ra)
-    } else {
-        None
-    }
+    None
 }
 
 fn const_small_offset(zir: &ZirModule, vid: ValueId) -> Option<i64> {
