@@ -27,6 +27,7 @@ mod doc_render;
 mod dot_assign;
 mod else_fmt;
 mod expr;
+pub mod fmt_config;
 pub mod where_match_fmt;
 pub use where_match_fmt::{WHERE_MATCH_SKIP_ATOM, split_where_match_body};
 #[path = "gen.rs"]
@@ -45,9 +46,17 @@ pub use canon_dot_assign::{
     format_source_canonical_with_options,
 };
 pub use comment_reflow::{CommentReflowEdit, reflow_comment_at_cursor, reflow_comment_block};
-pub use doc::{CANON_INDENT_WIDTH, CANON_LINE_WIDTH, DocArena, DocId};
+pub use doc::{
+    CANON_INDENT_WIDTH, CANON_INDENT_WIDTH_4, CANON_LINE_WIDTH, DocArena, DocId, IndentWidth,
+    format_module_canonical_with_indent, format_source_canonical_with_indent,
+    format_source_canonical_with_options_and_indent,
+};
 pub use dot_assign::{
     FormatOptions, format_expr_with_mode, format_module_with_mode, format_stmt_with_mode,
+};
+pub use fmt_config::{
+    CanonFmtConfig, canon4, canon4_imports_packed, canon4_max_line_cols, format_module_4space,
+    format_module_with_config, format_source_4space, format_source_with_config,
 };
 pub use prec::infix_operand_needs_parens;
 

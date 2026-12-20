@@ -49,14 +49,17 @@ pub use diag::{
     syntax_error_to_diag, syntax_errors_to_diags,
 };
 pub use format::{
-    CANON_INDENT_WIDTH, CANON_LINE_WIDTH, CanonicalFormatError, CanonicalFormatOutput,
-    CommentReflowEdit, DocArena, DocId, FormatOptions, WHERE_MATCH_SKIP_ATOM, format_expr,
-    format_expr_with_mode, format_module, format_module_canonical,
-    format_module_canonical_with_mode, format_module_with_mode, format_pat,
-    format_source_canonical, format_source_canonical_with_mode,
-    format_source_canonical_with_options, format_stmt, format_stmt_with_mode, format_type,
-    reflow_comment_at_cursor, reflow_comment_block, split_where_match_body,
-    verify_formatted_ast_equality,
+    CANON_INDENT_WIDTH, CANON_INDENT_WIDTH_4, CANON_LINE_WIDTH, CanonFmtConfig,
+    CanonicalFormatError, CanonicalFormatOutput, CommentReflowEdit, DocArena, DocId, FormatOptions,
+    IndentWidth, WHERE_MATCH_SKIP_ATOM, canon4, canon4_imports_packed, canon4_max_line_cols,
+    format_expr, format_expr_with_mode, format_module, format_module_4space,
+    format_module_canonical, format_module_canonical_with_indent,
+    format_module_canonical_with_mode, format_module_with_config, format_module_with_mode,
+    format_pat, format_source_4space, format_source_canonical, format_source_canonical_with_indent,
+    format_source_canonical_with_mode, format_source_canonical_with_options,
+    format_source_canonical_with_options_and_indent, format_source_with_config, format_stmt,
+    format_stmt_with_mode, format_type, reflow_comment_at_cursor, reflow_comment_block,
+    split_where_match_body, verify_formatted_ast_equality,
 };
 pub use outline_scan::{
     MAX_OUTLINE_BYTES, OutlineError, OutlineErrorKind, OutlineItem, OutlineItemKind, OutlineScan,
