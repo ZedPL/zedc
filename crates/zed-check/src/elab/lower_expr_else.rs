@@ -15,7 +15,7 @@ mod shared;
 
 use self::shared::{
     expr_contains_return, extract_shared_payload_params, finish_shared_tag_thunk,
-    launch_shared_tag_thunk, tag_is_statically_payloadless,
+    harmonize_else_out_fact, launch_shared_tag_thunk, tag_is_statically_payloadless,
 };
 use crate::elab::ElabError;
 use crate::elab::block_elab::stdio_push::{
@@ -189,6 +189,7 @@ fn finish_active_else_part(
             finish_shared_tag_thunk(ctx, st, mark.def_undo_len, h_val);
             return;
         }
+        harmonize_else_out_fact(ctx, &mut st.out_fact, h_val);
         ctx.set_region_results(h_rid, &[h_val]);
         ctx.rollback_scope(mark);
         match tag_opt {

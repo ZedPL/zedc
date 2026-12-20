@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_driver::{EMBEDDED_SKILLS, hash_source_hex};
 
-use crate::mcp_access_notice::{MITNC_ACCESS_NOTICE, prepend_access_notice};
+use crate::mcp_access_notice::{CLAUDE_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
     AUTHORING_PROMPT, URI_AUTHORING_PROMPT, URI_SKILLS_INDEX, extract_markdown_section,
 };
@@ -146,7 +146,7 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
     let prompt_txt = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
     let expected_prompt = prepend_access_notice(AUTHORING_PROMPT);
     assert_eq!(prompt_txt, expected_prompt);
-    assert!(prompt_txt.starts_with(MITNC_ACCESS_NOTICE.trim_end()));
+    assert!(prompt_txt.starts_with(CLAUDE_ACCESS_NOTICE.trim_end()));
     let r_txt = |idx: usize| {
         resps[idx]["result"]["contents"][0]["text"]
             .as_str()
@@ -165,7 +165,7 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
             .unwrap()
     };
     assert_eq!(p_txt(7), expected_prompt);
-    assert!(p_txt(8).starts_with(MITNC_ACCESS_NOTICE.trim_end()));
+    assert!(p_txt(8).starts_with(CLAUDE_ACCESS_NOTICE.trim_end()));
     assert!(p_txt(8).contains("## ") && !p_txt(10).is_empty());
     assert_eq!(resps[9]["error"]["code"].as_i64(), Some(-32602));
     assert_eq!(resps[11]["error"]["code"].as_i64(), Some(-32602));

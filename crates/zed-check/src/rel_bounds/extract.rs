@@ -128,7 +128,7 @@ pub(crate) fn extract_sym_term_with_scope(
 }
 
 /// Splits top-level conjunctions/negations and records all relational facts into `env.rel_bounds`.
-pub(crate) fn record_rel_cond_split(
+pub fn record_rel_cond_split(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     cond: ExprId,

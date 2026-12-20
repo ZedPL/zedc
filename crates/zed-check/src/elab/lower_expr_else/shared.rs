@@ -10,7 +10,7 @@ use zed_syntax::ast::{AstArena, Expr, ExprId, Pat, PatId, Stmt};
 use zed_types::{TypeArena, TypeId, TypeNode};
 use zed_zir::{
     ApplyTarget, EdgeFact, ElseArm as ZirElseArm, ParamSpec, PrimOp, RegionId, RegionKind, ValueId,
-    ZirType,
+    ValueRepr, ZirType,
 };
 
 use crate::elab::lower_closure::{CaptureInputs, CaptureSet, compute_lambda_captures_typed};
@@ -18,6 +18,24 @@ use crate::elab::lower_expr_step::{
     ElseBuildState, LowerStep, PendingElseTag, SavedLambdaEnv, ScopeMark, ZirLowerer,
 };
 use crate::order::push_expr_children;
+
+/// Widens `out_fact` to [`EdgeFact::unknown`] (`ValueRepr::Mixed`) when a kept
+/// dead `else` handler arm has a conflicting `ValueRepr` (`HeapRc` vs `UnboxedScalar`).
+pub(super) fn harmonize_else_out_fact(ctx: &ZirLowerer<'_>, out_fact: &mut EdgeFact, val: ValueId) {
+    let outer = out_fact.value_repr();
+    let inner = ctx
+        .builder
+        .module()
+        .edge_fact(val)
+        .map_or(ValueRepr::Mixed, EdgeFact::value_repr);
+    if matches!(
+        (outer, inner),
+        (ValueRepr::HeapRc, ValueRepr::UnboxedScalar)
+            | (ValueRepr::UnboxedScalar, ValueRepr::HeapRc)
+    ) {
+        *out_fact = EdgeFact::unknown();
+    }
+}
 
 /// Precomputes the set of atom tags in `root` that are guaranteed payloadless
 /// in a single `O(|root|)` pass (`None` means conservative: any tag may carry a payload).

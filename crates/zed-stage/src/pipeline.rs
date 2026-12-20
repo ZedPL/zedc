@@ -27,7 +27,7 @@ use crate::eval_r1::{PeCache, PeEvalOutcome, PureFnTable};
 pub use crate::intrinsics_stage::compile_unit_interleaved;
 use crate::pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome};
 use crate::pipeline_pe::bind_and_check_fn_params;
-use crate::stage_guard::{check_stage_limit_errors, emit_blocked_check_diag};
+use crate::stage_guard::{apply_arm_narrowings, check_stage_limit_errors, emit_blocked_check_diag};
 use crate::unit_env::{
     check_top_bind_decl, finalize_staged_if_join_blocks, fn_return_ctx, seed_unit_headers,
     verify_fn_return,
@@ -166,6 +166,7 @@ fn run_interleaved_dag(
         if_join_nodes: &built.if_join_nodes,
         guard_prune_subtrees: &built.guard_prune_subtrees,
         arm_narrowings: FastHashMap::default(),
+        arm_rel_conds: FastHashMap::default(),
         arm_results: FastHashMap::default(),
         pruned_if_arms: FastHashMap::default(),
         pruned_dead_exprs: Vec::new(),
@@ -234,6 +235,7 @@ pub(crate) struct InterleavedExecutor<'a> {
     pub(crate) if_join_nodes: &'a FastHashMap<CompileNodeId, IfJoinInfo>,
     pub(crate) guard_prune_subtrees: &'a FastHashMap<CompileNodeId, Vec<CompileNodeId>>,
     pub(crate) arm_narrowings: FastHashMap<CompileNodeId, Vec<(DefId, TypeId)>>,
+    pub(crate) arm_rel_conds: FastHashMap<CompileNodeId, Vec<(ExprId, bool)>>,
     pub(crate) arm_results: FastHashMap<ExprId, Vec<TypeId>>,
     pub(crate) pruned_if_arms: FastHashMap<ExprId, bool>,
     pub(crate) pruned_dead_exprs: Vec<ExprId>,
@@ -411,11 +413,13 @@ impl InterleavedExecutor<'_> {
         let (diag_before, mark) = (self.env.diags.len(), self.env.begin_tx());
         let fn_ctx =
             bind_and_check_fn_params(self.env, &self.inputs, &self.known, &self.barrier, decl);
-        if let Some(narrowed) = self.arm_narrowings.get(&node_id) {
-            for &(def_id, ty) in narrowed {
-                self.env.set_narrowed(def_id, ty);
-            }
-        }
+        apply_arm_narrowings(
+            self.env,
+            &self.inputs,
+            &self.arm_narrowings,
+            &self.arm_rel_conds,
+            node_id,
+        );
         let out = check_expr_frontier(
             self.env,
             &self.inputs,

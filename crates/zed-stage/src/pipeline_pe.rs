@@ -31,8 +31,8 @@ use crate::pipeline::InterleavedExecutor;
 use crate::rec_effects::{RecEffectsTable, reverify_rec_effects_against_zir};
 use crate::spec::{SpecConfig, SpecializedUnit, specialize_unit_with_config};
 use crate::stage_guard::{
-    apply_guard_decision, compute_guard_feeders, emit_blocked_check_diag, eval_cached_expr,
-    limit_err_from_reason,
+    apply_arm_narrowings, apply_guard_decision, compute_guard_feeders, emit_blocked_check_diag,
+    eval_cached_expr, limit_err_from_reason, merge_inherited_narrowings, propagate_arm_rel_conds,
 };
 use crate::unit_env::{ElabFoldOut, bind_fn_params, elaborate_and_fold};
 use crate::{StageError, StageLimits};
@@ -315,11 +315,13 @@ impl InterleavedExecutor<'_> {
         let mark = self.env.begin_tx();
         let _ = bind_fn_params(self.env, &self.inputs, decl);
         let inherited = self.arm_narrowings.get(&node_id).cloned();
-        if let Some(narrowed) = inherited.as_deref() {
-            for &(def_id, ty) in narrowed {
-                self.env.set_narrowed(def_id, ty);
-            }
-        }
+        apply_arm_narrowings(
+            self.env,
+            &self.inputs,
+            &self.arm_narrowings,
+            &self.arm_rel_conds,
+            node_id,
+        );
         let decision =
             check_guard_frontier(self.env, &self.inputs, &self.known, &self.barrier, if_expr);
         if let Some(Expr::If { cond, .. }) = self.inputs.ast.expr(if_expr)
@@ -339,6 +341,14 @@ impl InterleavedExecutor<'_> {
         {
             return outcome;
         }
+        propagate_arm_rel_conds(
+            &self.inputs,
+            &mut self.arm_rel_conds,
+            node_id,
+            if_expr,
+            then_node,
+            else_node,
+        );
         let out = apply_guard_decision(
             self.env,
             &self.inputs,
@@ -349,15 +359,7 @@ impl InterleavedExecutor<'_> {
             else_node,
             decision,
         );
-        if let Some(base) = inherited {
-            for arm in [then_node, else_node].into_iter().flatten() {
-                if let Some(dst) = self.arm_narrowings.get_mut(&arm) {
-                    let mut merged = base.clone();
-                    merged.extend_from_slice(dst);
-                    *dst = merged;
-                }
-            }
-        }
+        merge_inherited_narrowings(&mut self.arm_narrowings, inherited, then_node, else_node);
         match out {
             PeOutcome::PrunedArms {
                 value: ConstVal::Bool(b),

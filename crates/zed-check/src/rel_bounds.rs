@@ -26,7 +26,8 @@ use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
 
-pub(crate) use self::extract::{record_bind_stmt, record_rel_cond, record_rel_cond_split};
+pub use self::extract::record_rel_cond_split;
+pub(crate) use self::extract::{record_bind_stmt, record_rel_cond};
 pub(crate) use self::loop_iv::{record_for_gen_bounds, seed_loop_invariants};
 pub(crate) use self::queries::{
     check_array_elem_method, env_lower_bound, env_upper_bound, proves_call_map_contains,

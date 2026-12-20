@@ -11,7 +11,8 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     ConstVal, EdgeFact, FuncId, ModuleBuilder, NodeId, NodeKind, ParamSpec, PrimOp, RegionId,
-    RegionKind, ValueId, ZirError, ZirModule, ZirType, compact_module_funcs, validate_module,
+    RegionKind, ValueId, ValueRepr, ZirError, ZirModule, ZirType, compact_module_funcs,
+    validate_module,
 };
 
 use super::analysis::{UseDefIndex, child_regions, classify_carrier_op};
@@ -331,12 +332,19 @@ pub(super) fn emit_guarded_slice_get(
     let got = e.prim(br_t, get_op, &[pt[0], pt[1]], out_fact.clone(), span);
     e.set_results(br_t, &[got]);
 
+    // `br_f` emits `#outOfBounds` (`ValueRepr::UnboxedScalar`); widen the `Gamma`
+    // output to `ValueRepr::Mixed` when `out_fact` is statically `HeapRc`.
+    let gamma_out = if out_fact.value_repr() == ValueRepr::HeapRc {
+        EdgeFact::unknown()
+    } else {
+        out_fact
+    };
     e.gamma(
         region,
         in_rng,
         &[base, shifted],
         &[br_f, br_t],
-        &[out_fact],
+        &[gamma_out],
         span,
     )
 }

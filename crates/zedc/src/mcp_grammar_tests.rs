@@ -7,7 +7,7 @@ use std::io::Cursor;
 
 use serde_json::Value;
 
-use crate::mcp_access_notice::{MITNC_ACCESS_NOTICE, prepend_access_notice};
+use crate::mcp_access_notice::{CLAUDE_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
     AUTHORING_PROMPT, CLI_REFERENCE, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX,
     URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
@@ -102,7 +102,7 @@ fn mcp_exposes_full_normative_peg_grammar_and_prompt_links() {
     assert_eq!(p_txt(6), prepend_access_notice(GRAMMAR_SYNTAX));
     assert_eq!(p_txt(7), prepend_access_notice(GRAMMAR_LEXICAL));
     assert_eq!(p_txt(8), prepend_access_notice(GRAMMAR_NOTATION));
-    assert!(p_txt(5).starts_with(MITNC_ACCESS_NOTICE.trim_end()));
+    assert!(p_txt(5).starts_with(CLAUDE_ACCESS_NOTICE.trim_end()));
     assert_eq!(resps[9]["error"]["code"].as_i64(), Some(-32602));
     assert!(
         resps[10]["result"]["content"][0]["text"]

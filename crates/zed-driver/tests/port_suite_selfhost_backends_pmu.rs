@@ -61,9 +61,10 @@ const SUITE_ENTRIES: &[(&str, &str, &str)] = &[
     ),
     ("sb06_wasm_superopt_simd128.zed", "wasm_full", "int:3"),
     ("sb07_link_elf64_macho64.zed", "link", "int:4"),
-    ("sb08_link_pe_wasm_icf_relax.zed", "link", "int:4"),
+    ("sb08_link_pe_wasm_icf_relax.zed", "link", "int:2"),
     ("sb09_abi_specs_call_lower_seh.zed", "abi", "int:3"),
     ("sb10_abi_regalloc_coalesce_sched.zed", "abi", "int:4"),
+    ("sb08b_link_icf_relax.zed", "link", "int:2"),
 ];
 
 /// `(suite_idx, fn_name, small_n, max_work_ratio)` for linear allocating PMU scaling.
@@ -75,7 +76,7 @@ const LINEAR_PMU_SUITES: &[(usize, &str, usize, f64)] = &[
     (4, "bench_wasm_leb_linear", 256, PREFERRED_RATIO),
     (5, "bench_wasm_simd_emit_linear", 256, PREFERRED_RATIO),
     (6, "bench_link_sha256_linear", 256, PREFERRED_RATIO),
-    (7, "bench_link_a64_relax_linear", 128, PREFERRED_RATIO),
+    (10, "bench_link_a64_relax_linear", 128, PREFERRED_RATIO),
     (9, "bench_abi_regalloc_linear", 128, HARD_LIMIT_RATIO),
 ];
 

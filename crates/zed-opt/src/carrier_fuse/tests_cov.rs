@@ -330,3 +330,37 @@ pub(super) fn emit_valid_bytes_producer(
     let (_, out) = b.emit_theta(root, pb, &[c0, n, eb], &[fi(), fi(), fbytes()], SP)?;
     Ok(out[2])
 }
+
+#[test]
+fn guarded_slice_get_on_heap_rc_element_preserves_valid_gamma_boundary_repr()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut interner = Interner::new();
+    let main_n = interner.intern("main");
+    let mut b = ModuleBuilder::new();
+    let arr_str = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str)));
+    let (root, params) = b.create_region(
+        RegionKind::Function,
+        &[
+            ParamSpec::new(arr_str.clone()),
+            ParamSpec::new(fi()),
+            ParamSpec::new(fi()),
+            ParamSpec::new(fi()),
+        ],
+    )?;
+    let (_, sl) = b.emit_prim(
+        root,
+        PrimOp::ArraySlice,
+        &[params[0], params[1], params[2]],
+        arr_str,
+        SP,
+    )?;
+    let (_, got) = b.emit_prim(root, PrimOp::ArrayGet, &[sl, params[3]], fstr(), SP)?;
+    b.set_region_results(root, &[got])?;
+    b.add_function(main_n, root, true, SP)?;
+    let mut m = b.finish();
+
+    let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::default())?;
+    assert!(rep.stats.indexed_slices_projected >= 1);
+    zed_zir::validate_module(&m)?;
+    Ok(())
+}
