@@ -57,6 +57,9 @@ mod proof_taint;
 pub mod quant_simd;
 #[cfg(test)]
 mod r10_sweep_cov_tests;
+pub mod revolve_emit;
+#[cfg(test)]
+mod revolve_emit_tests;
 mod root_i64;
 pub mod rt_archive;
 mod rt_archive_abi;
@@ -289,6 +292,13 @@ pub use par_fork::{
 };
 pub use pmu_ops::PmuRtSymbols;
 pub use proof_opts::{ConstScalar, ModuleOptPlan, NodeOptInfo, OptStats, analyze_module_opts};
+pub use revolve_emit::{
+    MAX_REVOLVE_CODEGEN_STEPS, RevolveClifStats, RevolveCodegenOp, RevolveCodegenPlan,
+    RevolveEmitSpec, RevolveSiteSummary, build_revolve_codegen_plan, detect_module_revolve_sites,
+    dump_revolve_driver_clif, emit_revolve_driver_clif, emit_revolve_driver_object,
+    eval_revolve_plan_ref, revolve_beta, revolve_log_slots, revolve_min_reps,
+    revolve_num_forward_steps,
+};
 pub use rt_archive::{
     RuntimeArchive, RuntimeArchiveCache, RuntimeArchiveConfig, archive_cache_key,
     ensure_runtime_archive,
