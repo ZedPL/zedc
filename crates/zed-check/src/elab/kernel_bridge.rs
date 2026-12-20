@@ -475,7 +475,10 @@ impl<'a> KernelLowerer<'a> {
                 crate::elab::corpus_khelpers::lower_kname(self, eid, sym, span, work, vals)
             }
             other => {
-                if try_enter_kgen_or_rec(self, eid, &other, span, work, vals)? {
+                if crate::elab::kernel_read_facet::try_enter_unicode_kread_facet(
+                    self, eid, &other, span, work,
+                ) || try_enter_kgen_or_rec(self, eid, &other, span, work, vals)?
+                {
                     return Ok(());
                 }
                 lower_compound_kexpr(self, eid, other, span, work, vals)

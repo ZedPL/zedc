@@ -19,6 +19,7 @@ use crate::elab::lower_expr_enter::{enter_expr, exec_stmt};
 use crate::elab::lower_expr_record::run_record_step;
 use crate::elab::lower_expr_step::{LowerStep, ZirLowerer, drain_vals, pop_val};
 use crate::elab::lower_expr_with::finish_must_consume;
+pub use crate::elab::lower_expr_with::lower_unit_to_zir;
 use crate::elab::lower_gen::{GenLowerState, drain_gen_frames, try_enter_gen_expr};
 use crate::elab::lower_gen_break::expr_frames_demand_mode;
 use crate::elab::lower_interp::finish_zir_string_interp;
@@ -29,8 +30,6 @@ use crate::elab::lower_r3_ops::run_r3_step;
 use crate::elab::lower_reduce::run_zir_reduce;
 use crate::elab::lower_remap::run_remap_step;
 use crate::elab::lower_unit_rw::intercept;
-
-pub use crate::elab::lower_expr_with::lower_unit_to_zir;
 
 pub(crate) fn lower_expr_iter(
     ctx: &mut ZirLowerer<'_>,
@@ -44,7 +43,8 @@ pub(crate) fn lower_expr_iter(
             continue;
         };
         if let LowerStep::EnterExpr(eid) = step
-            && try_enter_gen_expr(ctx, eid, &mut work, &mut gen_state)
+            && (crate::elab::lower_read_facet::try_enter_unicode_read_facet(ctx, eid, &mut work)
+                || try_enter_gen_expr(ctx, eid, &mut work, &mut gen_state))
         {
             drain_gen_frames(ctx, &mut work, &mut vals, &mut gen_state);
             continue;

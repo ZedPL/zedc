@@ -30,6 +30,7 @@ mod kernel_bridge_with;
 mod kernel_call_args;
 mod kernel_coll_corpus;
 mod kernel_coll_quant;
+mod kernel_read_facet;
 mod kernel_unit_rw;
 mod lower_ad;
 mod lower_ad_fin;
@@ -86,6 +87,7 @@ mod lower_r3_finish;
 mod lower_r3_ops;
 mod lower_r7_wire;
 mod lower_r7_wire_kernel;
+mod lower_read_facet;
 mod lower_reduce;
 pub mod lower_remap;
 mod lower_show_kernel;
@@ -107,21 +109,6 @@ pub mod verify;
 pub mod zir_to_kernel;
 mod zir_to_kernel_coll;
 mod zir_to_kernel_ops;
-use std::collections::BTreeMap;
-
-use thiserror::Error;
-use zed_ds::DenseMap;
-use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
-use zed_kernel::{
-    BuiltinAtoms, Commutes, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
-    eval_with_ports,
-};
-use zed_resolve::{DefId, DefKind, ResolvedUnit};
-use zed_span::Span;
-use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
-use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
-
 pub use block_elab::prune_uniform_excused_resolve_errors;
 pub use block_elab::stdio_push::stdio_push_port_sym;
 pub use kernel_bridge::lower_unit_to_kernel;
@@ -134,10 +121,23 @@ pub use lower_gen_plan::{
 pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 pub use reach::{ElabReachRoots, ElabReachSummary, compute_live_top_decls};
+use std::collections::BTreeMap;
+use thiserror::Error;
 pub use verify::{
     elaborate_checked, elaborate_module_source, elaborate_unit_checked,
     elaborate_unit_checked_with_roots,
 };
+use zed_ds::DenseMap;
+use zed_hash::FastHashMap;
+use zed_intern::{Interner, SymId};
+use zed_kernel::{
+    BuiltinAtoms, Commutes, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
+    eval_with_ports,
+};
+use zed_resolve::{DefId, DefKind, ResolvedUnit};
+use zed_span::Span;
+use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
+use zed_zir::{FuncId, ModuleRcPlan, RcPlanError, ZirError, ZirModule};
 pub use zir_to_kernel::zir_module_to_kernel_oracle;
 
 /// Errors emitted when elaborating a typed R1 unit into ZIR and kernel terms.
