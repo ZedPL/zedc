@@ -39,9 +39,9 @@ pub(super) fn try_fuse_direct_callee_producer(
         return None;
     }
     let caller_body = module.funcs.get(caller_func)?.body;
-    let pre_else_atoms = collect_else_atom_sequence(module, caller_body);
     let reg = module.regions.get(enclosing)?;
     let (nodes, reg_results) = (reg.nodes.clone(), reg.results.clone());
+    let mut pre_else_atoms: Option<Vec<zed_intern::SymId>> = None;
     for apply_nid in nodes {
         let Some(NodeKind::Apply {
             target: ApplyTarget::Direct(callee),
@@ -63,6 +63,8 @@ pub(super) fn try_fuse_direct_callee_producer(
         if !is_carrier {
             continue;
         }
+        let pre =
+            pre_else_atoms.get_or_insert_with(|| collect_else_atom_sequence(module, caller_body));
         if let Some((cand, summary)) = try_inline_and_fuse_candidate(
             module,
             enclosing,
@@ -71,7 +73,7 @@ pub(super) fn try_fuse_direct_callee_producer(
             apply_nid,
             callee,
             buf_val,
-            &pre_else_atoms,
+            pre,
         ) {
             *module = cand;
             return Some(summary);

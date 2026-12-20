@@ -36,11 +36,9 @@ struct UnrollDiamond {
     guard_nodes: Vec<NodeId>,
 }
 
-/// Collapses all `unroll_tile` 4x `Gamma` diamonds inside `func` back to their
-/// scalar `Theta`, returning the number of diamonds collapsed.
-pub(super) fn collapse_unrolled_thetas_in_func(module: &mut ZirModule, func: FuncId) -> usize {
+fn collect_unroll_diamonds(module: &ZirModule, func: FuncId) -> Vec<UnrollDiamond> {
     let Some(root) = module.funcs.get(func).map(|f| f.body) else {
-        return 0;
+        return Vec::new();
     };
     let mut hits = Vec::new();
     let mut stack = vec![(root, false)];
@@ -67,10 +65,10 @@ pub(super) fn collapse_unrolled_thetas_in_func(module: &mut ZirModule, func: Fun
             }
         }
     }
-    if hits.is_empty() {
-        return 0;
-    }
-    let count = hits.len();
+    hits
+}
+
+fn apply_unroll_diamonds(module: &mut ZirModule, hits: Vec<UnrollDiamond>) -> Option<ZirModule> {
     let idx = ModuleIndex::build(module);
     let mut batch = RewriteBatch::new(module, usize::MAX);
     for hit in hits {
@@ -112,12 +110,36 @@ pub(super) fn collapse_unrolled_thetas_in_func(module: &mut ZirModule, func: Fun
             &mut batch,
         );
     }
-    match compact_module(module, &mut batch) {
-        Ok(compacted) => {
-            *module = compacted;
-            count
-        }
-        Err(_) => 0,
+    compact_module(module, &mut batch).ok()
+}
+
+/// Speculatively collapses `unroll_tile` 4x `Gamma` diamonds inside `func` into a
+/// new candidate [`ZirModule`], returning `None` without cloning when `func` has none.
+pub(super) fn try_collapse_unrolled_func_candidate(
+    module: &ZirModule,
+    func: FuncId,
+) -> Option<ZirModule> {
+    let hits = collect_unroll_diamonds(module, func);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut cand = module.clone();
+    apply_unroll_diamonds(&mut cand, hits)
+}
+
+/// Collapses all `unroll_tile` 4x `Gamma` diamonds inside `func` back to their
+/// scalar `Theta`, returning the number of diamonds collapsed.
+pub(super) fn collapse_unrolled_thetas_in_func(module: &mut ZirModule, func: FuncId) -> usize {
+    let hits = collect_unroll_diamonds(module, func);
+    let count = hits.len();
+    if count == 0 {
+        return 0;
+    }
+    if let Some(compacted) = apply_unroll_diamonds(module, hits) {
+        *module = compacted;
+        count
+    } else {
+        0
     }
 }
 

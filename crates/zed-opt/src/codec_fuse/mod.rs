@@ -51,7 +51,7 @@ use crate::codec_fuse::graph::scan_region_stage_graph;
 use crate::codec_fuse::inline_stage::try_fuse_direct_callee_producer;
 use crate::codec_fuse::scan_real::collect_else_atom_sequence;
 use crate::codec_fuse::unroll_undo::{
-    collapse_unrolled_thetas_in_func, reconcile_unrolled_else_atoms,
+    reconcile_unrolled_else_atoms, try_collapse_unrolled_func_candidate,
 };
 use crate::loop_record_sroa::sroa_loop_records_validated;
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
@@ -311,11 +311,10 @@ fn try_collapse_unrolled_intra(
         {
             continue;
         }
-        let pre_else = collect_else_atom_sequence(module, fbody);
-        let mut cand = module.clone();
-        if collapse_unrolled_thetas_in_func(&mut cand, fid) == 0 {
+        let Some(mut cand) = try_collapse_unrolled_func_candidate(module, fid) else {
             continue;
-        }
+        };
+        let pre_else = collect_else_atom_sequence(module, fbody);
         let Some(cbody) = cand.funcs.get(fid).map(|f| f.body) else {
             continue;
         };
