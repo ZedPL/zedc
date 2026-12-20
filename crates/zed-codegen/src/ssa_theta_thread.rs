@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, InstBuilder, types};
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_zir::{NodeId, NodeKind, RegionId, ValueId};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::match_gen::emit_switch_dispatch;
 use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_entry::emit_rc_ops;
@@ -19,6 +20,19 @@ use crate::ssa_share::emit_node_promotions;
 use crate::ssa_slp::lower_region_nodes;
 use crate::ssa_theta_dispatch::{SmLowerCtx, const_bool, const_int, pack_sm_active_vals};
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
+
+fn pack_block_args(
+    builder: &mut FunctionBuilder<'_>,
+    vals: &[SsaVal],
+    reprs: &[ValRepr],
+) -> Vec<BlockArg> {
+    let mut raw: Vec<Value> = Vec::new();
+    for (idx, &r) in reprs.iter().enumerate() {
+        let v = vals.get(idx).copied().unwrap_or(SsaVal::Unit);
+        convert_repr(builder, v, r).push_values(&mut raw);
+    }
+    raw.into_iter().map(BlockArg::Value).collect()
+}
 
 pub(crate) fn emit_sm_switch<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -31,33 +45,29 @@ pub(crate) fn emit_sm_switch<M: Module>(
         SsaVal::Bool(b) => fl.builder.ins().uextend(types::I64, b),
         other => box_to_word(&mut fl.builder, other).1,
     };
+    let packed = pack_sm_active_vals(fl, active_vals, ctx);
+    let args = pack_block_args(&mut fl.builder, &packed, &ctx.active_reprs);
     let k_count = ctx.state_blks.len();
-    let tramps: Vec<Block> = (0..k_count).map(|_| fl.builder.create_block()).collect();
     if k_count == 2 {
         let zero = fl.builder.ins().iconst(types::I64, 0);
         let is_one = fl.builder.ins().icmp(IntCC::NotEqual, sel_i64, zero);
         fl.builder
             .ins()
-            .brif(is_one, tramps[1], &[], tramps[0], &[]);
-    } else {
-        let default_blk = tramps[k_count - 1];
-        let cases: Vec<(i64, Block)> = tramps[..k_count - 1]
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| (i as i64, b))
-            .collect();
-        emit_switch_dispatch(&mut fl.builder, sel_i64, &cases, default_blk);
+            .brif(is_one, ctx.state_blks[1], &args, ctx.state_blks[0], &args);
+        return;
     }
+    let tramps: Vec<Block> = (0..k_count).map(|_| fl.builder.create_block()).collect();
+    let default_blk = tramps[k_count - 1];
+    let cases: Vec<(i64, Block)> = tramps[..k_count - 1]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| (i as i64, b))
+        .collect();
+    emit_switch_dispatch(&mut fl.builder, sel_i64, &cases, default_blk);
     for (s, &tramp) in tramps.iter().enumerate() {
         fl.builder.switch_to_block(tramp);
         fl.builder.seal_block(tramp);
-        let packed = pack_sm_active_vals(fl, active_vals, ctx);
-        jump_with_results(
-            &mut fl.builder,
-            ctx.state_blks[s],
-            &packed,
-            &ctx.active_reprs,
-        );
+        fl.builder.ins().jump(ctx.state_blks[s], &args);
     }
 }
 
@@ -276,14 +286,12 @@ pub(crate) fn lower_sm_region<M: Module>(
         .map_or(&[][..], |r| &r.results)
         .to_vec();
     let skip_sw = crate::match_plan::collect_region_switch_skip_nodes(fl.mctx, rid, &node_order);
-    let eff_order: Vec<NodeId> = if skip_sw.is_empty() {
-        node_order
-    } else {
-        node_order
-            .into_iter()
-            .filter(|n| !skip_sw.contains(n))
-            .collect()
-    };
+    let mut eff_order = Vec::with_capacity(node_order.len());
+    for n in node_order {
+        if !skip_sw.contains(&n) {
+            eff_order.push(n);
+        }
+    }
     let Some(&last_nid) = eff_order.last() else {
         let res = lower_region(fl, rid)?;
         emit_sm_jump(fl, &region_results, &res, ctx);
@@ -324,12 +332,10 @@ pub(crate) fn finish_dispatch_blk<M: Module>(
     };
     let next_carried = &vals[1..];
     let cont_blk = fl.builder.create_block();
-    let ex_tramp = fl.builder.create_block();
-    fl.builder.ins().brif(cond_b, cont_blk, &[], ex_tramp, &[]);
-
-    fl.builder.switch_to_block(ex_tramp);
-    fl.builder.seal_block(ex_tramp);
-    jump_with_results(&mut fl.builder, ctx.exit_blk, next_carried, &ctx.out_reprs);
+    let exit_args = pack_block_args(&mut fl.builder, next_carried, &ctx.out_reprs);
+    fl.builder
+        .ins()
+        .brif(cond_b, cont_blk, &[], ctx.exit_blk, &exit_args);
 
     fl.builder.switch_to_block(cont_blk);
     fl.builder.seal_block(cont_blk);
@@ -388,4 +394,103 @@ pub(crate) fn finish_fast_theta_branch<M: Module>(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod theta_thread_cov_tests {
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{
+        EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType, plan_module_rc,
+    };
+
+    use crate::ssa_lower_ext::ssa_theta_pingpong::plan::alias::test_helpers::{
+        emit_inner_theta, i64_f, mk_c, mk_g, mk_p,
+    };
+    use crate::{AtomTable, EmitKind, InspectConfig, OptLevel, inspect_module_codegen};
+
+    fn add_unroll_fn(
+        b: &mut ModuleBuilder,
+        intern: &mut Interner,
+        name: &str,
+        rem_gamma: bool,
+        rev_br: bool,
+        cmp_op: PrimOp,
+    ) {
+        let (sp, bf) = (Span::synthetic(), EdgeFact::typed(ZirType::Bool));
+        let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+        let (ip, ap) = (ParamSpec::new(i64_f()), ParamSpec::new(af.clone()));
+        let (gp, gb) = ([ap.clone(), ap.clone()], RegionKind::GammaBranch);
+        let (_, r, p) = b
+            .begin_function(intern.intern(name), &[ip.clone(), ap.clone()], true, sp)
+            .unwrap();
+        let z0 = mk_c(b, r, 0);
+        let (ob, op) = b
+            .create_region(RegionKind::ThetaBody, &[ip, ap.clone()])
+            .unwrap();
+        let (c0, c1) = (mk_c(b, ob, 0), mk_c(b, ob, 1));
+        let seed = mk_p(b, ob, PrimOp::ArrayMake, &[c0], af.clone());
+        let gc = mk_p(b, ob, PrimOp::Lt, &[c0, p[0]], bf.clone());
+        let (eb, ep) = b.create_region(gb, &gp).unwrap();
+        b.set_region_results(eb, &[ep[1]]).unwrap();
+        let (tb, tp) = b.create_region(gb, &gp).unwrap();
+        let uc = mk_p(b, tb, PrimOp::Lt, &[c1, p[0]], bf.clone());
+        let (sb, spm) = b.create_region(gb, &gp).unwrap();
+        let pv = rem_gamma.then_some(spm[0]);
+        let sres = emit_inner_theta(b, sb, c0, p[0], spm[1], pv, 1, cmp_op);
+        b.set_region_results(sb, &[sres]).unwrap();
+        let (ub, upm) = b.create_region(gb, &gp).unwrap();
+        let u0 = emit_inner_theta(b, ub, c0, p[0], upm[1], None, 2, PrimOp::Lt);
+        let ures = if rem_gamma {
+            let (r0, rp0) = b.create_region(gb, std::slice::from_ref(&ap)).unwrap();
+            let (r1, rp1) = b.create_region(gb, &[ap]).unwrap();
+            b.set_region_results(r0, &[rp0[0]]).unwrap();
+            let rt = emit_inner_theta(b, r1, c0, p[0], rp1[0], None, 1, PrimOp::Lt);
+            b.set_region_results(r1, &[rt]).unwrap();
+            let rbrs = if rev_br { [r1, r0] } else { [r0, r1] };
+            mk_g(b, ub, uc, &[u0], &rbrs, &af)
+        } else {
+            u0
+        };
+        b.set_region_results(ub, &[ures]).unwrap();
+        let ubrs = if rev_br { [ub, sb] } else { [sb, ub] };
+        let ug = mk_g(b, tb, uc, &[tp[0], tp[1]], &ubrs, &af);
+        b.set_region_results(tb, &[ug]).unwrap();
+        let go = mk_g(b, ob, gc, &[op[1], seed], &[eb, tb], &af);
+        let ni = mk_p(b, ob, PrimOp::Add, &[op[0], c1], i64_f());
+        let oc = mk_p(b, ob, PrimOp::Lt, &[ni, p[0]], bf);
+        b.set_region_results(ob, &[oc, ni, go]).unwrap();
+        let oo = b
+            .emit_theta(r, ob, &[z0, p[1]], &[i64_f(), af], sp)
+            .unwrap()
+            .1;
+        b.set_region_results(r, &[oo[1]]).unwrap();
+    }
+
+    #[test]
+    fn pingpong_unroll_gamma_and_gt_ge_bounds_lower() {
+        let (mut b, mut intern) = (ModuleBuilder::new(), Interner::new());
+        add_unroll_fn(&mut b, &mut intern, "pp_unroll_rem", true, true, PrimOp::Gt);
+        add_unroll_fn(
+            &mut b,
+            &mut intern,
+            "pp_unroll_direct",
+            false,
+            false,
+            PrimOp::Ge,
+        );
+        let zir = b.finish();
+        let rc = plan_module_rc(&zir).unwrap();
+        let cfg = InspectConfig {
+            opt_level: OptLevel::Speed,
+            emit: EmitKind::Clif,
+            enable_proof_opts: true,
+        };
+        assert_eq!(
+            inspect_module_codegen(&zir, &rc, AtomTable::default(), None, cfg)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }

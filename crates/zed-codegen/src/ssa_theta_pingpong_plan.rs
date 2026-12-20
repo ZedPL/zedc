@@ -3,23 +3,28 @@
 #![forbid(unsafe_code)]
 
 #[path = "ssa_theta_pingpong_alias.rs"]
-pub(super) mod alias;
+pub(crate) mod alias;
 
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, Value, types};
-use cranelift_module::Module;
-use zed_rt::{ARRAY_PREALLOC_FLAT_F64, ARRAY_PREALLOC_FLAT_I64, ObjTag};
+use zed_rt::ObjTag;
 use zed_zir::{
-    ConstVal, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+    ConstVal, ModuleRcPlan, NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ValueOrigin,
+    ZirModule,
 };
 
-use self::alias::{prev_is_readonly_and_single_dropped, seed_only_used_by_step};
-use crate::abi_map::{SsaVal, ValRepr};
+use self::alias::{
+    bound_available_at_seed, classify_flat_pair, find_push_chain_elem,
+    prev_is_readonly_and_single_dropped, seed_only_used_by_step,
+};
 use crate::proof_opts::ModuleOptPlan;
-use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_lower_frame::push_child_regions;
 
 const MAX_PINGPONG_SEED_ELEMS: usize = 4;
+const MAX_PINGPONG_TRAILING_PUSHES: usize = 4;
+
+pub(super) struct PlanCtx<'a> {
+    pub(super) zir: &'a ZirModule,
+    pub(super) opt: &'a ModuleOptPlan,
+    pub(super) rc: &'a ModuleRcPlan,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum BoundSource {
@@ -32,6 +37,7 @@ pub(super) struct OuterCandidate {
     pub(super) kind: u8,
     pub(super) seed_nid: NodeId,
     pub(super) seed_elems: Vec<ValueId>,
+    pub(super) trailing_pushes: usize,
     pub(super) inner_body: RegionId,
     pub(super) inner_slot: usize,
     pub(super) iv0: BoundSource,
@@ -40,66 +46,82 @@ pub(super) struct OuterCandidate {
 }
 
 struct InnerMatch {
-    step_nid: NodeId,
-    step_pos: usize,
-    inner_nid: NodeId,
-    inner_body: RegionId,
-    inner_slot: usize,
+    loc: StepLoc,
     inner_pvid: ValueId,
     inner_nvid: ValueId,
+    unroll_nid: Option<NodeId>,
+    unroll_body: Option<(RegionId, usize)>,
     seed_vid: ValueId,
-    else_br: Option<RegionId>,
     iv0: BoundSource,
     bound: BoundSource,
     inclusive: bool,
 }
 
-fn val_node(zir: &ZirModule, vid: ValueId) -> Option<(NodeId, usize)> {
-    match zir.values.get(vid)?.origin {
+pub(super) fn val_node(zir: &ZirModule, vid: ValueId) -> Option<(NodeId, usize)> {
+    zir.values.get(vid).and_then(|v| match v.origin {
         ValueOrigin::NodeOutput { node, index } => Some((node, index as usize)),
         ValueOrigin::RegionParam { .. } => None,
-    }
+    })
 }
 
-fn node_kind_ins(zir: &ZirModule, nid: NodeId) -> Option<(NodeKind, &[ValueId])> {
-    Some((zir.nodes.get(nid)?.kind, zir.node_inputs(nid)?))
+pub(super) fn node_kind_ins(zir: &ZirModule, nid: NodeId) -> Option<(NodeKind, &[ValueId])> {
+    zir.nodes
+        .get(nid)
+        .zip(zir.node_inputs(nid))
+        .map(|(n, ins)| (n.kind, ins))
 }
 
-pub(super) fn match_outer_slot<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
+fn theta_body_ins(zir: &ZirModule, nid: NodeId) -> Option<(RegionId, &[ValueId])> {
+    node_kind_ins(zir, nid).and_then(|(kind, ins)| match kind {
+        NodeKind::Theta { body } => Some((body, ins)),
+        _ => None,
+    })
+}
+
+pub(super) fn match_outer_slot(
+    cx: &PlanCtx<'_>,
     outer_body: RegionId,
     breg: &Region,
     prev_pvid: ValueId,
     next_vid: ValueId,
 ) -> Option<OuterCandidate> {
-    let zir = fl.mctx.zir;
+    let zir = cx.zir;
     if next_vid == prev_pvid || breg.results.contains(&prev_pvid) {
         return None;
     }
-    let step_vid = peel_record_get(zir, next_vid);
-    let im = match_inner_step(zir, breg, step_vid)?;
+    let rec_vid = peel_record_get(zir, next_vid);
+    let (step_raw, trailing_pos, trailing_pushes) = peel_trailing_pushes(zir, breg, rec_vid);
+    let im = match_inner_step(zir, breg, peel_record_get(zir, step_raw))?;
+    let final_pos = trailing_pos.unwrap_or(im.loc.step_pos);
     let (seed_nid, _) = val_node(zir, im.seed_vid)?;
     let seed_pos = breg.nodes.iter().position(|&n| n == seed_nid)?;
     let (seed_kind, seed_ins) = node_kind_ins(zir, seed_nid)?;
-    if seed_pos >= im.step_pos
-        || seed_kind != NodeKind::Prim(PrimOp::ArrayMake)
-        || seed_ins.len() > MAX_PINGPONG_SEED_ELEMS
-        || !bound_available_at_seed(zir, fl.mctx.opt, outer_body, breg, seed_pos, im.iv0)
-        || !bound_available_at_seed(zir, fl.mctx.opt, outer_body, breg, seed_pos, im.bound)
-        || !seed_only_used_by_step(
-            fl,
-            outer_body,
+    let (ob, opt) = (outer_body, cx.opt);
+    let ok_seed = seed_pos < im.loc.step_pos
+        && seed_kind == NodeKind::Prim(PrimOp::ArrayMake)
+        && seed_ins.len() <= MAX_PINGPONG_SEED_ELEMS
+        && bound_available_at_seed(zir, opt, ob, breg, seed_pos, im.iv0)
+        && bound_available_at_seed(zir, opt, ob, breg, seed_pos, im.bound)
+        && seed_only_used_by_step(
+            cx,
+            ob,
             im.seed_vid,
-            im.step_nid,
-            im.inner_nid,
-            im.else_br,
-        )
-    {
+            im.loc.step_nid,
+            im.loc.inner_nid,
+            im.unroll_nid,
+            im.loc.else_br,
+        );
+    if !ok_seed {
         return None;
     }
-    let elem_vid = find_single_push_elem(zir, im.inner_body, im.inner_pvid, im.inner_nvid)?;
-    let (kind, want_tag) = classify_flat_pair(zir, fl.mctx.opt, im.inner_pvid, elem_vid)?;
-    if !prev_is_readonly_and_single_dropped(fl, outer_body, im.step_nid, im.step_pos, prev_pvid) {
+    let elem_vid = find_push_chain_elem(cx, im.loc.inner_body, im.inner_pvid, im.inner_nvid, 1)?;
+    if let Some((ub, us)) = im.unroll_body {
+        let ur = zir.regions.get(ub)?;
+        find_push_chain_elem(cx, ub, *ur.params.get(us)?, *ur.results.get(us + 1)?, 8)?;
+    }
+    let (kind, want_tag) = classify_flat_pair(zir, opt, im.inner_pvid, elem_vid)?;
+    let tr = trailing_pushes > 0;
+    if !prev_is_readonly_and_single_dropped(cx, ob, im.loc.step_nid, final_pos, tr, prev_pvid) {
         return None;
     }
     Some(OuterCandidate {
@@ -107,12 +129,39 @@ pub(super) fn match_outer_slot<M: Module>(
         kind,
         seed_nid,
         seed_elems: seed_ins.to_vec(),
-        inner_body: im.inner_body,
-        inner_slot: im.inner_slot,
+        trailing_pushes,
+        inner_body: im.loc.inner_body,
+        inner_slot: im.loc.inner_slot,
         iv0: im.iv0,
         bound: im.bound,
         inclusive: im.inclusive,
     })
+}
+
+fn peel_trailing_pushes(
+    zir: &ZirModule,
+    breg: &Region,
+    mut vid: ValueId,
+) -> (ValueId, Option<usize>, usize) {
+    let (mut final_pos, mut count) = (None, 0usize);
+    while count < MAX_PINGPONG_TRAILING_PUSHES {
+        let Some((pos, arr)) = val_node(zir, vid).and_then(|(nid, _)| {
+            let pos = breg.nodes.iter().position(|&n| n == nid)?;
+            match node_kind_ins(zir, nid) {
+                Some((NodeKind::Prim(PrimOp::ArrayPush), [arr, _])) => Some((pos, *arr)),
+                _ => None,
+            }
+        }) else {
+            break;
+        };
+        if breg.results.contains(&arr) {
+            break;
+        }
+        final_pos.get_or_insert(pos);
+        vid = arr;
+        count += 1;
+    }
+    (vid, final_pos, count)
 }
 
 fn peel_record_get(zir: &ZirModule, vid: ValueId) -> ValueId {
@@ -147,54 +196,40 @@ fn match_theta_body(
     zir: &ZirModule,
     loc: StepLoc,
     theta_ins: &[ValueId],
-    unmap: impl Fn(ValueId) -> ValueId,
+    unmap: &dyn Fn(ValueId) -> ValueId,
 ) -> Option<InnerMatch> {
-    let StepLoc {
-        step_nid,
-        step_pos,
-        inner_nid,
-        inner_body,
-        inner_slot,
-        else_br,
-    } = loc;
-    let (Some(ireg), Some(&seed_in)) = (zir.regions.get(inner_body), theta_ins.get(inner_slot))
-    else {
-        return None;
-    };
+    let (ireg, &seed_in) = zir
+        .regions
+        .get(loc.inner_body)
+        .zip(theta_ins.get(loc.inner_slot))?;
     let (iv_idx, bound_vid, inclusive) = detect_inner_iv(zir, ireg)?;
-    let (Some(&inner_pvid), Some(&inner_nvid), Some(&iv_in)) = (
-        ireg.params.get(inner_slot),
-        ireg.results.get(inner_slot + 1),
-        theta_ins.get(iv_idx),
-    ) else {
-        return None;
-    };
+    let ((&inner_pvid, &inner_nvid), &iv_in) = ireg
+        .params
+        .get(loc.inner_slot)
+        .zip(ireg.results.get(loc.inner_slot + 1))
+        .zip(theta_ins.get(iv_idx))?;
     let seed_vid = unmap(seed_in);
     let iv0 = resolve_const_or_outer(zir, unmap(iv_in));
-    let bound_raw = if let Some(pos) = ireg.params.iter().position(|&p| p == bound_vid) {
-        *theta_ins.get(pos)?
-    } else if zir
-        .values
-        .get(bound_vid)
-        .is_some_and(|v| v.region != inner_body)
-    {
-        bound_vid
-    } else {
-        return None;
+    let bound_raw = match ireg.params.iter().position(|&p| p == bound_vid) {
+        Some(pos) => theta_ins.get(pos).copied().unwrap_or(bound_vid),
+        None if zir
+            .values
+            .get(bound_vid)
+            .is_some_and(|v| v.region != loc.inner_body) =>
+        {
+            bound_vid
+        }
+        None => return None,
     };
-    let bound = resolve_const_or_outer(zir, unmap(bound_raw));
     Some(InnerMatch {
-        step_nid,
-        step_pos,
-        inner_nid,
-        inner_body,
-        inner_slot,
+        loc,
         inner_pvid,
         inner_nvid,
+        unroll_nid: None,
+        unroll_body: None,
         seed_vid,
-        else_br,
         iv0,
-        bound,
+        bound: resolve_const_or_outer(zir, unmap(bound_raw)),
         inclusive,
     })
 }
@@ -215,7 +250,7 @@ fn match_inner_step(zir: &ZirModule, breg: &Region, next_vid: ValueId) -> Option
                 else_br: None,
             },
             step_ins,
-            |v| v,
+            &|v| v,
         ),
         NodeKind::Gamma { branches } => {
             match_gamma_wrapped_theta(zir, step_nid, step_pos, out_idx, step_ins, branches)
@@ -232,6 +267,28 @@ fn unmap_gamma_param(reg: &Region, gamma_fwd: &[ValueId], v: ValueId) -> ValueId
         .unwrap_or(v)
 }
 
+fn two_branches(zir: &ZirModule, branches: zed_zir::IdSpan) -> Option<[RegionId; 2]> {
+    zir.gamma_branches(branches)
+        .and_then(|bs| bs.try_into().ok())
+}
+
+fn gamma_branch_pair(
+    zir: &ZirModule,
+    a: RegionId,
+    b: RegionId,
+    out_idx: usize,
+) -> Option<(&Region, &Region, ValueId, ValueId)> {
+    zir.regions
+        .get(a)
+        .zip(zir.regions.get(b))
+        .and_then(|(ra, rb)| {
+            ra.results
+                .get(out_idx)
+                .zip(rb.results.get(out_idx))
+                .map(|(&va, &vb)| (ra, rb, va, vb))
+        })
+}
+
 fn match_gamma_wrapped_theta(
     zir: &ZirModule,
     gamma_nid: NodeId,
@@ -240,18 +297,25 @@ fn match_gamma_wrapped_theta(
     gamma_ins: &[ValueId],
     branches: zed_zir::IdSpan,
 ) -> Option<InnerMatch> {
-    let Some(&[b0, b1]) = zir.gamma_branches(branches) else {
-        return None;
-    };
+    let [b0, b1] = two_branches(zir, branches)?;
     let gfwd = gamma_ins.get(1..).unwrap_or(&[]);
-    for (else_br, then_br) in [(b0, b1), (b1, b0)] {
-        if let Some(im) =
+    [(b0, b1), (b1, b0)]
+        .into_iter()
+        .find_map(|(else_br, then_br)| {
             match_gamma_pair(zir, gamma_nid, gamma_pos, out_idx, gfwd, else_br, then_br)
-        {
-            return Some(im);
-        }
-    }
-    None
+        })
+        .or_else(|| {
+            match_unroll_gamma(
+                zir,
+                gamma_nid,
+                gamma_pos,
+                out_idx,
+                gfwd,
+                [b0, b1],
+                None,
+                &|v| v,
+            )
+        })
 }
 
 fn match_gamma_pair(
@@ -263,32 +327,119 @@ fn match_gamma_pair(
     else_br: RegionId,
     then_br: RegionId,
 ) -> Option<InnerMatch> {
-    let (Some(ereg), Some(treg)) = (zir.regions.get(else_br), zir.regions.get(then_br)) else {
-        return None;
-    };
-    let (Some(&else_res), Some(&then_res)) = (ereg.results.get(out_idx), treg.results.get(out_idx))
-    else {
-        return None;
-    };
-    let (inner_nid, inner_slot) = val_node(zir, then_res)?;
-    let Some((NodeKind::Theta { body: inner_body }, theta_ins)) = node_kind_ins(zir, inner_nid)
-    else {
-        return None;
-    };
-    let im = match_theta_body(
-        zir,
-        StepLoc {
-            step_nid: gamma_nid,
-            step_pos: gamma_pos,
-            inner_nid,
-            inner_body,
-            inner_slot,
-            else_br: Some(else_br),
+    gamma_branch_pair(zir, else_br, then_br, out_idx).and_then(
+        |(ereg, treg, else_res, then_res)| {
+            let (tnid, tslot) = val_node(zir, then_res)?;
+            let im = node_kind_ins(zir, tnid).and_then(|(tkind, tins)| match tkind {
+                NodeKind::Theta { body: inner_body } => match_theta_body(
+                    zir,
+                    StepLoc {
+                        step_nid: gamma_nid,
+                        step_pos: gamma_pos,
+                        inner_nid: tnid,
+                        inner_body,
+                        inner_slot: tslot,
+                        else_br: Some(else_br),
+                    },
+                    tins,
+                    &|v| unmap_gamma_param(treg, gfwd, v),
+                ),
+                NodeKind::Gamma { branches } => two_branches(zir, branches).and_then(|ubrs| {
+                    match_unroll_gamma(
+                        zir,
+                        gamma_nid,
+                        gamma_pos,
+                        tslot,
+                        tins.get(1..).unwrap_or(&[]),
+                        ubrs,
+                        Some(else_br),
+                        &|v| unmap_gamma_param(treg, gfwd, v),
+                    )
+                }),
+                _ => None,
+            })?;
+            (unmap_gamma_param(ereg, gfwd, else_res) == im.seed_vid).then_some(im)
         },
-        theta_ins,
-        |v| unmap_gamma_param(treg, gfwd, v),
-    )?;
-    (unmap_gamma_param(ereg, gfwd, else_res) == im.seed_vid).then_some(im)
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unroll-dispatch gamma matcher carries step location, branch pair, and outer param unmapper"
+)]
+fn match_unroll_gamma(
+    zir: &ZirModule,
+    step_nid: NodeId,
+    step_pos: usize,
+    out_idx: usize,
+    gfwd: &[ValueId],
+    brs: [RegionId; 2],
+    else_br: Option<RegionId>,
+    outer_unmap: &dyn Fn(ValueId) -> ValueId,
+) -> Option<InnerMatch> {
+    [(brs[0], brs[1]), (brs[1], brs[0])]
+        .into_iter()
+        .find_map(|(sbr, ubr)| {
+            gamma_branch_pair(zir, sbr, ubr, out_idx).and_then(|(sreg, ureg, sres, ures)| {
+                let (snid, sslot) = val_node(zir, sres)?;
+                let (sbody, sins) = theta_body_ins(zir, snid)?;
+                let mut im = match_theta_body(
+                    zir,
+                    StepLoc {
+                        step_nid,
+                        step_pos,
+                        inner_nid: snid,
+                        inner_body: sbody,
+                        inner_slot: sslot,
+                        else_br,
+                    },
+                    sins,
+                    &|v| outer_unmap(unmap_gamma_param(sreg, gfwd, v)),
+                )?;
+                unwrap_unrolled_theta(zir, ures).and_then(|(unid, ubody, uslot)| {
+                    node_kind_ins(zir, unid)
+                        .and_then(|(_, uins)| uins.get(uslot).copied())
+                        .and_then(|uv| {
+                            let useed = outer_unmap(unmap_gamma_param(ureg, gfwd, uv));
+                            (useed == im.seed_vid).then(|| {
+                                im.unroll_nid = Some(unid);
+                                im.unroll_body = Some((ubody, uslot));
+                                im
+                            })
+                        })
+                })
+            })
+        })
+}
+
+fn unwrap_unrolled_theta(zir: &ZirModule, res_vid: ValueId) -> Option<(NodeId, RegionId, usize)> {
+    val_node(zir, res_vid).and_then(|(nid, slot)| {
+        node_kind_ins(zir, nid).and_then(|(kind, ins)| match kind {
+            NodeKind::Theta { body } => Some((nid, body, slot)),
+            NodeKind::Gamma { branches } => two_branches(zir, branches).and_then(|[b0, b1]| {
+                let gfwd = ins.get(1..).unwrap_or(&[]);
+                [(b0, b1), (b1, b0)].into_iter().find_map(|(eb, tb)| {
+                    gamma_branch_pair(zir, eb, tb, slot).and_then(|(er, tr, er_res, tr_res)| {
+                        let u_vid = unmap_gamma_param(er, gfwd, er_res);
+                        val_node(zir, u_vid).zip(val_node(zir, tr_res)).and_then(
+                            |((unid, uslot), (tnid, tslot))| {
+                                theta_body_ins(zir, unid)
+                                    .zip(theta_body_ins(zir, tnid))
+                                    .and_then(|((ubody, _), (_, tins))| {
+                                        tins.get(tslot)
+                                            .is_some_and(|&v| {
+                                                unmap_gamma_param(tr, gfwd, v) == u_vid
+                                            })
+                                            .then_some((unid, ubody, uslot))
+                                    })
+                            },
+                        )
+                    })
+                })
+            }),
+            _ => None,
+        })
+    })
 }
 
 fn resolve_const_or_outer(zir: &ZirModule, vid: ValueId) -> BoundSource {
@@ -303,181 +454,47 @@ fn resolve_const_or_outer(zir: &ZirModule, vid: ValueId) -> BoundSource {
 }
 
 fn detect_inner_iv(zir: &ZirModule, ireg: &Region) -> Option<(usize, ValueId, bool)> {
-    let (&cond_vid, next_vids) = ireg.results.split_first()?;
-    let (cn, _) = val_node(zir, cond_vid)?;
-    let Some((kind, [lhs, rhs])) = node_kind_ins(zir, cn) else {
-        return None;
-    };
-    let inclusive = match kind {
-        NodeKind::Prim(PrimOp::Lt) => false,
-        NodeKind::Prim(PrimOp::Le) => true,
+    let (next_vids, kind, [lhs, rhs]) = ireg.results.split_first().and_then(|(&cv, nv)| {
+        val_node(zir, cv)
+            .and_then(|(cn, _)| node_kind_ins(zir, cn))
+            .and_then(|(k, ins)| match ins {
+                [l, r] => Some((nv, k, [l, r])),
+                _ => None,
+            })
+    })?;
+    let (iv_side, bnd_side, inclusive) = match kind {
+        NodeKind::Prim(PrimOp::Lt) => (*lhs, *rhs, false),
+        NodeKind::Prim(PrimOp::Le) => (*lhs, *rhs, true),
+        NodeKind::Prim(PrimOp::Gt) => (*rhs, *lhs, false),
+        NodeKind::Prim(PrimOp::Ge) => (*rhs, *lhs, true),
         _ => return None,
     };
     for (idx, (&pvid, &nvid)) in ireg.params.iter().zip(next_vids.iter()).enumerate() {
-        if (*lhs == nvid || *lhs == pvid) && is_add_one(zir, pvid, nvid) {
-            return Some((idx, *rhs, inclusive));
+        if (iv_side == nvid || iv_side == pvid) && is_add_one(zir, pvid, nvid) {
+            return Some((idx, bnd_side, inclusive));
         }
     }
     None
 }
 
 fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
-    let Some((node, _)) = val_node(zir, next) else {
+    let Some((NodeKind::Prim(PrimOp::Add), [a, b])) =
+        val_node(zir, next).and_then(|(n, _)| node_kind_ins(zir, n))
+    else {
         return false;
     };
-    let Some((NodeKind::Prim(PrimOp::Add), [a, b])) = node_kind_ins(zir, node) else {
-        return false;
-    };
-    let Some(other) = (*a == p).then_some(*b).or_else(|| (*b == p).then_some(*a)) else {
+    let other = if *a == p {
+        *b
+    } else if *b == p {
+        *a
+    } else {
         return false;
     };
     val_node(zir, other)
         .and_then(|(cn, _)| zir.nodes.get(cn))
-        .is_some_and(|n| {
-            matches!(
-                n.kind,
-                NodeKind::Const(cid)
-                    if matches!(zir.const_val(cid), Some(ConstVal::Int(k)) if k.to_i64() == Some(1))
-            )
+        .and_then(|n| match n.kind {
+            NodeKind::Const(cid) => zir.const_val(cid),
+            _ => None,
         })
-}
-
-fn find_single_push_elem(
-    zir: &ZirModule,
-    inner_body: RegionId,
-    pvid: ValueId,
-    nvid: ValueId,
-) -> Option<ValueId> {
-    let (push_nid, _) = val_node(zir, nvid)?;
-    let Some((NodeKind::Prim(PrimOp::ArrayPush), [arr, elem])) = node_kind_ins(zir, push_nid)
-    else {
-        return None;
-    };
-    if *arr != pvid {
-        return None;
-    }
-    let mut uses = 0usize;
-    let mut stack = vec![inner_body];
-    while let Some(rid) = stack.pop() {
-        if let Some(reg) = zir.regions.get(rid) {
-            for &nid in &reg.nodes {
-                for &inp in zir.node_inputs(nid).unwrap_or(&[]) {
-                    if inp == pvid {
-                        uses += 1;
-                    }
-                }
-                if let Some(n) = zir.nodes.get(nid) {
-                    push_child_regions(zir, n.kind, &mut stack);
-                }
-            }
-        }
-    }
-    (uses == 1).then_some(*elem)
-}
-
-fn classify_flat_pair(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    out_param: ValueId,
-    elem_vid: ValueId,
-) -> Option<(u8, ObjTag)> {
-    match opt.repr(elem_vid) {
-        ValRepr::UnboxedI64 => Some((ARRAY_PREALLOC_FLAT_I64, ObjTag::FlatI64)),
-        ValRepr::UnboxedF64 => Some((ARRAY_PREALLOC_FLAT_F64, ObjTag::FlatF64)),
-        _ => match zir.edge_fact(out_param).map(|f| &f.ty) {
-            Some(ZirType::Array(inner)) if **inner == ZirType::Int => {
-                Some((ARRAY_PREALLOC_FLAT_I64, ObjTag::FlatI64))
-            }
-            Some(ZirType::Array(inner)) if **inner == ZirType::F64 => {
-                Some((ARRAY_PREALLOC_FLAT_F64, ObjTag::FlatF64))
-            }
-            _ => None,
-        },
-    }
-}
-
-pub(super) fn eval_bound_source<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    src: BoundSource,
-) -> Option<Value> {
-    match src {
-        BoundSource::Const(k) => Some(fl.builder.ins().iconst(types::I64, k)),
-        BoundSource::Value(vid) => match fl.val(vid) {
-            SsaVal::I64(v) => Some(v),
-            _ => None,
-        },
-    }
-}
-
-pub(super) fn compute_trip_count<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    iv0: Value,
-    bound_v: Value,
-    inclusive: bool,
-) -> Value {
-    let b = &mut fl.builder;
-    let zero = b.ins().iconst(types::I64, 0);
-    let ovf = b.ins().iconst(types::I64, i64::MAX - 8);
-    let diff = b.ins().isub(bound_v, iv0);
-    let raw = if inclusive {
-        b.ins().iadd_imm_s(diff, 1)
-    } else {
-        diff
-    };
-    let no_ovf = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, raw, 0);
-    let safe_raw = b.ins().select(no_ovf, raw, ovf);
-    let cc = if inclusive {
-        IntCC::SignedLessThanOrEqual
-    } else {
-        IntCC::SignedLessThan
-    };
-    let ok = b.ins().icmp(cc, iv0, bound_v);
-    b.ins().select(ok, safe_raw, zero)
-}
-
-fn bound_available_at_seed(
-    zir: &ZirModule,
-    opt: &ModuleOptPlan,
-    outer_body: RegionId,
-    breg: &Region,
-    seed_pos: usize,
-    src: BoundSource,
-) -> bool {
-    let BoundSource::Value(vid) = src else {
-        return true;
-    };
-    if opt.repr(vid) != ValRepr::UnboxedI64 {
-        return false;
-    }
-    let Some(v) = zir.values.get(vid) else {
-        return false;
-    };
-    if v.region != outer_body {
-        return !region_contains(zir, outer_body, v.region);
-    }
-    match v.origin {
-        ValueOrigin::RegionParam { .. } => true,
-        ValueOrigin::NodeOutput { node, .. } => breg
-            .nodes
-            .iter()
-            .position(|&n| n == node)
-            .is_some_and(|p| p < seed_pos),
-    }
-}
-
-fn region_contains(zir: &ZirModule, root: RegionId, target: RegionId) -> bool {
-    let mut stack = vec![root];
-    while let Some(rid) = stack.pop() {
-        if rid == target {
-            return true;
-        }
-        if let Some(reg) = zir.regions.get(rid) {
-            for &nid in &reg.nodes {
-                if let Some(n) = zir.nodes.get(nid) {
-                    push_child_regions(zir, n.kind, &mut stack);
-                }
-            }
-        }
-    }
-    false
+        .is_some_and(|v| matches!(v, ConstVal::Int(k) if k.to_i64() == Some(1)))
 }

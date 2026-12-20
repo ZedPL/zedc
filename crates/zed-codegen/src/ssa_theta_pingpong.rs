@@ -2,25 +2,26 @@
 //!
 //! When an outer `Theta` loop carries a flat-array parameter `prev` (read-only
 //! inside the iteration, non-escaping, dropped once after an inner push-loop
-//! `Theta`—either direct or wrapped in a `while`-loop `Gamma` guard—that builds
-//! `prev'`), threads a loop-carried spare buffer `(spare_t, spare_p)` across
-//! iterations:
-//! - On iteration 0, `spare` is `Unit`, so the seed `ArrayMake` allocates once
-//!   with full preallocated capacity `trips + seed_elems.len()`.
+//! `Theta`—either direct or wrapped in a `while`-loop `Gamma` guard, with
+//! optional trailing boundary pushes—that builds `prev'`), threads a single
+//! unboxed loop-carried spare pointer `spare_p` (`0` = empty, non-zero =
+//! `HEAP_PTR`) across iterations:
+//! - On iteration 0, `spare_p` is `0`, so the seed `ArrayMake` allocates once
+//!   with full preallocated capacity `trips + seed_elems.len() + trailing_pushes`.
 //! - Before each outer back-edge, if `prev` is runtime-unique (`rc == 1` and
-//!   matching `FlatI64`/`FlatF64` tag), `prev` becomes `spare` with zero
-//!   `dec_rc` / `free`; otherwise `prev` is dropped normally (100% COW safe).
-//! - On subsequent iterations, lowering the seed `ArrayMake` checks `spare`
-//!   inline (`rc == 1`, matching tag, `cap >= needed_cap`) and reuses it in
-//!   place with zero runtime allocation calls; failing any check drops `spare`
-//!   and falls back to fresh preallocation.
-//! - On outer `Theta` exit (including fuel/cancel exits), `spare` is dropped once.
+//!   matching `FlatI64`/`FlatF64` tag), `prev`'s pointer becomes `spare_p` with
+//!   zero `dec_rc` / `free`; otherwise `prev` is dropped normally (100% COW safe).
+//! - On subsequent iterations, lowering the seed `ArrayMake` checks `spare_p`
+//!   inline (`sp != 0`, `rc == 1`, matching tag, `cap >= needed_cap`) and reuses
+//!   it in place with zero runtime allocation calls; failing any check drops
+//!   `spare_p` and falls back to fresh preallocation.
+//! - On outer `Theta` exit (including fuel/cancel exits), `spare_p` is dropped once.
 //! - Strictly disabled in `@cryptosafe` regions.
 
 #![forbid(unsafe_code)]
 
 #[path = "ssa_theta_pingpong_plan.rs"]
-mod plan;
+pub(crate) mod plan;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
@@ -30,7 +31,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_rt::{ARRAY_PREALLOC_FLAT_F64, ARRAY_PREALLOC_FLAT_I64, ObjTag, tag};
 use zed_zir::{NodeId, RegionId, ValueId};
 
-use self::plan::{BoundSource, compute_trip_count, eval_bound_source, match_outer_slot};
+use self::plan::{BoundSource, PlanCtx, match_outer_slot};
 use crate::abi_map::{SsaVal, box_to_word};
 use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
@@ -41,10 +42,10 @@ struct PingPongConsumer {
     inner_slot: usize,
     want_tag: ObjTag,
     kind: u8,
+    trailing_pushes: usize,
     iv0: BoundSource,
     bound: BoundSource,
     inclusive: bool,
-    spare_t: Variable,
     spare_p: Variable,
 }
 
@@ -54,7 +55,6 @@ struct OuterEntry {
     seed_nid: NodeId,
     inner_body: RegionId,
     inner_slot: usize,
-    spare_t: Variable,
     spare_p: Variable,
 }
 
@@ -85,7 +85,7 @@ pub(crate) struct PingPongOuterScope {
 }
 
 /// Analyzes an outer `Theta` body for eligible ping-pong array slots and
-/// initializes their loop-carried `(spare_t, spare_p)` SSA variables to `Unit`.
+/// initializes their unboxed loop-carried `spare_p` pointer SSA variables to `0`.
 pub(crate) fn enter_outer_pingpong<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -99,10 +99,14 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
     let Some(breg) = zir.regions.get(body) else {
         return PingPongOuterScope { entries };
     };
-    let unit_tag = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
     let zero = fl.builder.ins().iconst(types::I64, 0);
     for (&prev_pvid, &next_vid) in body_params.iter().zip(breg.results.iter().skip(1)) {
-        let Some(cand) = match_outer_slot(fl, body, breg, prev_pvid, next_vid) else {
+        let cx = PlanCtx {
+            zir,
+            opt: fl.mctx.opt,
+            rc: fl.mctx.rc,
+        };
+        let Some(cand) = match_outer_slot(&cx, body, breg, prev_pvid, next_vid) else {
             continue;
         };
         if fl
@@ -114,9 +118,7 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
         {
             continue;
         }
-        let spare_t = fl.builder.declare_var(types::I64);
         let spare_p = fl.builder.declare_var(types::I64);
-        fl.builder.def_var(spare_t, unit_tag);
         fl.builder.def_var(spare_p, zero);
         fl.mctx.ext.pingpong.suppressed_drops.insert(prev_pvid);
         fl.mctx.ext.pingpong.seed_consumers.insert(
@@ -127,10 +129,10 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
                     inner_slot: cand.inner_slot,
                     want_tag: cand.want_tag,
                     kind: cand.kind,
+                    trailing_pushes: cand.trailing_pushes,
                     iv0: cand.iv0,
                     bound: cand.bound,
                     inclusive: cand.inclusive,
-                    spare_t,
                     spare_p,
                 },
                 cand.seed_elems,
@@ -142,7 +144,6 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
             seed_nid: cand.seed_nid,
             inner_body: cand.inner_body,
             inner_slot: cand.inner_slot,
-            spare_t,
             spare_p,
         });
     }
@@ -152,7 +153,7 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
 impl PingPongOuterScope {
     /// Emits runtime uniqueness checks for each ping-pong `prev` slot before the
     /// outer `Theta` back-edge: unique (`rc == 1`, matching tag) buffers become
-    /// `spare` for the next iteration; shared buffers are dropped normally.
+    /// unboxed `spare_p` for the next iteration; shared buffers are dropped normally.
     pub(crate) fn recycle_prev_before_backedge<M: Module>(&self, fl: &mut FuncLowerCtx<'_, '_, M>) {
         if self.entries.is_empty() {
             return;
@@ -188,16 +189,13 @@ impl PingPongOuterScope {
 
             fl.builder.switch_to_block(keep_blk);
             fl.builder.seal_block(keep_blk);
-            fl.builder.def_var(e.spare_t, pt);
             fl.builder.def_var(e.spare_p, pp);
             fl.builder.ins().jump(done_blk, &[]);
 
             fl.builder.switch_to_block(drop_blk);
             fl.builder.seal_block(drop_blk);
             call_rc_if_heap(fl, pt, pp, fl.mctx.rt.dec_rc);
-            let unit_t = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
             let z0 = fl.builder.ins().iconst(types::I64, 0);
-            fl.builder.def_var(e.spare_t, unit_t);
             fl.builder.def_var(e.spare_p, z0);
             fl.builder.ins().jump(done_blk, &[]);
 
@@ -206,7 +204,7 @@ impl PingPongOuterScope {
         }
     }
 
-    /// Restores per-outer-loop state and drops any remaining `spare` buffer once
+    /// Restores per-outer-loop state and drops any remaining `spare_p` buffer once
     /// on outer `Theta` exit.
     pub(crate) fn finish_on_exit<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) {
         for e in self.entries {
@@ -217,15 +215,14 @@ impl PingPongOuterScope {
                 .pingpong
                 .claimed_slots
                 .remove(&(e.inner_body, e.inner_slot));
-            let st = fl.builder.use_var(e.spare_t);
             let sp = fl.builder.use_var(e.spare_p);
-            call_rc_if_heap(fl, st, sp, fl.mctx.rt.dec_rc);
+            call_dec_rc_if_nonnull(fl, sp);
         }
     }
 }
 
 /// Lowers a registered ping-pong seed `ArrayMake` node by claiming and seeding
-/// the outer `Theta`'s `spare` buffer in place (or preallocating on miss).
+/// the outer `Theta`'s unboxed `spare_p` buffer in place (or preallocating on miss).
 pub(crate) fn try_lower_pingpong_seed<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -234,19 +231,17 @@ pub(crate) fn try_lower_pingpong_seed<M: Module>(
     let iv0 = eval_bound_source(fl, cons.iv0)?;
     let bound_v = eval_bound_source(fl, cons.bound)?;
     let trips = compute_trip_count(fl, iv0, bound_v, cons.inclusive);
-    let need_cap = if seed_elems.is_empty() {
+    let extra = seed_elems.len() + cons.trailing_pushes;
+    let need_cap = if extra == 0 {
         trips
     } else {
-        fl.builder.ins().iadd_imm_s(trips, seed_elems.len() as i64)
+        fl.builder.ins().iadd_imm_s(trips, extra as i64)
     };
-    let st = fl.builder.use_var(cons.spare_t);
     let sp = fl.builder.use_var(cons.spare_p);
-    let unit_t = fl.builder.ins().iconst(types::I64, tag::UNIT as i64);
     let z0 = fl.builder.ins().iconst(types::I64, 0);
-    fl.builder.def_var(cons.spare_t, unit_t);
     fl.builder.def_var(cons.spare_p, z0);
 
-    let (at, ap) = emit_reuse_or_prealloc(fl, cons, &seed_elems, st, sp, need_cap);
+    let (at, ap) = emit_reuse_or_prealloc(fl, cons, &seed_elems, sp, need_cap);
     fl.mctx
         .ext
         .pingpong
@@ -259,15 +254,11 @@ fn emit_reuse_or_prealloc<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     cons: PingPongConsumer,
     seed_elems: &[ValueId],
-    st: Value,
     sp: Value,
     need_cap: Value,
 ) -> (Value, Value) {
     let mf = MachMemFlags::trusted();
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, st, tag::HEAP_PTR as i64);
+    let has_spare = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, sp, 0);
     let chk_blk = fl.builder.create_block();
     let reuse_blk = fl.builder.create_block();
     let alloc_blk = fl.builder.create_block();
@@ -275,7 +266,9 @@ fn emit_reuse_or_prealloc<M: Module>(
     fl.builder.set_cold_block(alloc_blk);
     fl.builder.append_block_param(merge_blk, types::I64);
     fl.builder.append_block_param(merge_blk, types::I64);
-    fl.builder.ins().brif(is_heap, chk_blk, &[], alloc_blk, &[]);
+    fl.builder
+        .ins()
+        .brif(has_spare, chk_blk, &[], alloc_blk, &[]);
 
     fl.builder.switch_to_block(chk_blk);
     fl.builder.seal_block(chk_blk);
@@ -295,14 +288,15 @@ fn emit_reuse_or_prealloc<M: Module>(
 
     fl.builder.switch_to_block(reuse_blk);
     fl.builder.seal_block(reuse_blk);
-    let (rt, rp) = write_seed_elems(fl, cons.kind, st, sp, seed_elems, true);
+    let ht = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+    let (rt, rp) = write_seed_elems(fl, cons.kind, ht, sp, seed_elems, true);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
 
     fl.builder.switch_to_block(alloc_blk);
     fl.builder.seal_block(alloc_blk);
-    call_rc_if_heap(fl, st, sp, fl.mctx.rt.dec_rc);
+    call_dec_rc_if_nonnull(fl, sp);
     let kind_v = fl.builder.ins().iconst(types::I64, i64::from(cons.kind));
     let atoms_ptr = fl.atoms_ptr_val();
     let alloc_fn = fl
@@ -395,6 +389,27 @@ fn write_seed_elems<M: Module>(
     (at, ap)
 }
 
+fn call_dec_rc_if_nonnull<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, sp: Value) {
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, sp, 0);
+    let call_blk = fl.builder.create_block();
+    let cont_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(call_blk);
+    fl.builder
+        .ins()
+        .brif(non_null, call_blk, &[], cont_blk, &[]);
+    fl.builder.switch_to_block(call_blk);
+    fl.builder.seal_block(call_blk);
+    let ht = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.dec_rc, fl.builder.func);
+    fl.builder.ins().call(callee, &[fl.ctx_val, ht, sp]);
+    fl.builder.ins().jump(cont_blk, &[]);
+    fl.builder.switch_to_block(cont_blk);
+    fl.builder.seal_block(cont_blk);
+}
+
 fn call_rc_if_heap<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
@@ -416,6 +431,47 @@ fn call_rc_if_heap<M: Module>(
     fl.builder.ins().jump(cont_blk, &[]);
     fl.builder.switch_to_block(cont_blk);
     fl.builder.seal_block(cont_blk);
+}
+
+fn eval_bound_source<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    src: BoundSource,
+) -> Option<Value> {
+    match src {
+        BoundSource::Const(k) => Some(fl.builder.ins().iconst(types::I64, k)),
+        BoundSource::Value(vid) => match fl.val(vid) {
+            SsaVal::I64(v) => Some(v),
+            _ => None,
+        },
+    }
+}
+
+fn compute_trip_count<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    iv0: Value,
+    bound_v: Value,
+    inclusive: bool,
+) -> Value {
+    let b = &mut fl.builder;
+    let (zero, ovf) = (
+        b.ins().iconst(types::I64, 0),
+        b.ins().iconst(types::I64, i64::MAX - 8),
+    );
+    let diff = b.ins().isub(bound_v, iv0);
+    let raw = if inclusive {
+        b.ins().iadd_imm_s(diff, 1)
+    } else {
+        diff
+    };
+    let no_ovf = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, raw, 0);
+    let safe_raw = b.ins().select(no_ovf, raw, ovf);
+    let cc = if inclusive {
+        IntCC::SignedLessThanOrEqual
+    } else {
+        IntCC::SignedLessThan
+    };
+    let ok = b.ins().icmp(cc, iv0, bound_v);
+    b.ins().select(ok, safe_raw, zero)
 }
 
 #[cfg(test)]

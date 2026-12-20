@@ -6,7 +6,8 @@
 //! user-written state machines):
 //! - Each state `s` gets its own Cranelift entry block `state_blk[s]` carrying
 //!   only non-invariant, non-exit-only loop state (omitting `state_id`,
-//!   loop-invariant parameters, and exit-only result accumulators).
+//!   loop-invariant parameters, and exit-only result accumulators), with
+//!   guaranteed heap-pointer parameters threaded as single unboxed `i64` words.
 //! - Tail-position nested `Gamma` branches thread directly to `state_blk[t]`
 //!   (when `cond == true` and `next_state == Const(t)`) or `exit_blk` (when
 //!   `cond == false`), eliminating the per-iteration `br_table` indirect jump,
@@ -18,14 +19,17 @@
 pub(crate) mod high_arity;
 
 use cranelift_codegen::ir::{Block, InstBuilder, types};
+use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
+use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_rt::tag;
-use zed_zir::{ConstVal, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{ConstVal, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule, ZirType};
 
 use crate::CodegenError;
 use crate::abi_map::box_to_word;
 use crate::abi_map::{SsaVal, ValRepr, convert_repr};
+use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_flat_header_licm::{hoist_theta_flat_headers, is_gamma_invariant_carried};
 use crate::ssa_loop_prealloc::prealloc_theta_builders;
 use crate::ssa_lower::FuncLowerCtx;
@@ -37,6 +41,19 @@ struct SmPlan {
     is_inv: Vec<bool>,
     is_exit_only: Vec<bool>,
     pub(crate) active_slots: Vec<usize>,
+}
+
+/// Returns `true` when `vid` is a non-atom-tainted `Theta` parameter whose ZIR
+/// type is guaranteed to always be represented with `tag::HEAP_PTR` (arrays,
+/// records, maps, sets, and non-empty tuples; never `SMALL_STR`/`SMALL_BYTES`).
+fn is_guaranteed_heap_param(opt: &ModuleOptPlan, zir: &ZirModule, vid: ValueId) -> bool {
+    opt.enabled
+        && !opt.atom_tainted.get(vid.index()).copied().unwrap_or(true)
+        && zir.edge_fact(vid).is_some_and(|f| match &f.ty {
+            ZirType::Array(_) | ZirType::Record(_) | ZirType::Map(_, _) | ZirType::Set(_) => true,
+            ZirType::Tuple(elems) => !elems.is_empty(),
+            _ => false,
+        })
 }
 
 pub(crate) fn pack_sm_active_vals<M: Module>(
@@ -276,7 +293,7 @@ fn match_state_machine_theta<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "state-machine lowering threads state blocks and ctx"
+    reason = "state-machine lowering threads state blocks, hoisted invariants, and ctx"
 )]
 fn lower_sm_states<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -284,7 +301,7 @@ fn lower_sm_states<M: Module>(
     is_inv: &[bool],
     is_exit_only: &[bool],
     body_params: &[ValueId],
-    init_vals: &[SsaVal],
+    hoisted_inits: &[SsaVal],
     param_reprs: &[ValRepr],
     ctx: &mut SmLowerCtx,
 ) -> Result<(), CodegenError> {
@@ -296,15 +313,16 @@ fn lower_sm_states<M: Module>(
         let st_val = convert_repr(&mut fl.builder, SsaVal::I64(st_i64), param_reprs[0]);
         fl.set_val(body_params[0], st_val);
         let mut active_pos = 0usize;
+        let mut heap_tag = None;
         for (k, &pvid) in body_params.iter().enumerate().skip(1) {
             if is_inv[k] || is_exit_only[k] {
-                let iv = init_vals.get(k).copied().unwrap_or(SsaVal::Unit);
-                let cv = convert_repr(&mut fl.builder, iv, param_reprs[k]);
-                fl.set_val(pvid, cv);
+                fl.set_val(pvid, hoisted_inits[k]);
             } else {
                 let v = match (ctx.active_heap_only[active_pos], active_vals[active_pos]) {
                     (true, SsaVal::I64(ptr)) => {
-                        let ht = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+                        let ht = *heap_tag.get_or_insert_with(|| {
+                            fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64)
+                        });
                         SsaVal::Word(ht, ptr)
                     }
                     (_, other) => other,
@@ -332,11 +350,7 @@ fn build_sm_lower_ctx<M: Module>(
         .iter()
         .map(|&k| {
             param_reprs[k] == ValRepr::BoxedWord
-                && crate::ssa_flat_push::is_guaranteed_heap_array(
-                    fl.mctx.opt,
-                    fl.mctx.zir,
-                    body_params[k],
-                )
+                && is_guaranteed_heap_param(fl.mctx.opt, fl.mctx.zir, body_params[k])
         })
         .collect();
     let active_reprs: Vec<ValRepr> = active_slots
@@ -374,6 +388,26 @@ fn build_sm_lower_ctx<M: Module>(
         param_reprs: param_reprs.to_vec(),
     };
     (ctx, active_inits)
+}
+
+fn hoist_sm_inits(
+    b: &mut FunctionBuilder<'_>,
+    init_vals: &[SsaVal],
+    plan: &SmPlan,
+    param_reprs: &[ValRepr],
+) -> Vec<SsaVal> {
+    param_reprs
+        .iter()
+        .enumerate()
+        .map(|(k, &repr)| {
+            let iv = init_vals.get(k).copied().unwrap_or(SsaVal::Unit);
+            if k > 0 && (plan.is_inv[k] || plan.is_exit_only[k]) {
+                convert_repr(b, iv, repr)
+            } else {
+                iv
+            }
+        })
+        .collect()
 }
 
 /// Attempts to lower a state-machine `Theta` with direct state-to-state jumps,
@@ -419,6 +453,7 @@ pub(crate) fn try_emit_state_machine_theta<M: Module>(
         crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &body_params, &init_vals);
     let licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
 
+    let hoisted_inits = hoist_sm_inits(&mut fl.builder, &init_vals, &plan, &param_reprs);
     let (mut ctx, active_inits) = build_sm_lower_ctx(
         fl,
         plan.active_slots,
@@ -438,7 +473,7 @@ pub(crate) fn try_emit_state_machine_theta<M: Module>(
         &plan.is_inv,
         &plan.is_exit_only,
         &body_params,
-        &init_vals,
+        &hoisted_inits,
         &param_reprs,
         &mut ctx,
     )?;
