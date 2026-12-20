@@ -207,6 +207,7 @@ fn emit_text_parse_plan<M: Module>(
     };
     let est_stack = 24 + plan.sorted_fields.len() * (48 + STACK_TEXT_FIELD_CAP);
     let wolaz_ok = plan.returns_record
+        && plan.all_ascii
         && est_stack <= MAX_WOLAZ_TEXT_BYTES
         && try_plan_wolaz_stage(fl, out_repr, StagedKind::Record, &fkinds);
 
@@ -243,7 +244,15 @@ fn emit_text_parse_plan<M: Module>(
     guard_step(&mut fl.builder, at_end, slow_blk);
 
     let res = if plan.returns_record {
-        emit_text_record_commit(fl, plan, wolaz_ok, view.data_ptr, &cap_starts, &cap_ends)
+        emit_text_record_commit(
+            fl,
+            plan,
+            wolaz_ok,
+            view.data_ptr,
+            &cap_starts,
+            &cap_ends,
+            slow_blk,
+        )
     } else {
         emit_retain_input_str(fl, st, sp)
     };
@@ -388,6 +397,7 @@ fn emit_text_record_commit<M: Module>(
     data_ptr: Value,
     cap_starts: &[Option<Value>],
     cap_ends: &[Option<Value>],
+    slow_blk: Block,
 ) -> (Value, Value) {
     let dummy = fl.builder.ins().iconst(types::I64, 0);
     let mut slots = vec![(dummy, dummy); plan.capture_syms.len()];
@@ -397,7 +407,7 @@ fn emit_text_record_commit<M: Module>(
                 fl.builder.ins().iadd(data_ptr, start),
                 fl.builder.ins().isub(end, start),
             );
-            slots[slot] = emit_materialize_str_slice(fl, sptr, slen, wolaz_ok && plan.all_ascii);
+            slots[slot] = emit_materialize_str_slice(fl, sptr, slen, wolaz_ok, slow_blk);
         }
     }
     emit_sorted_record_out(fl, wolaz_ok, &plan.sorted_fields, &slots)
@@ -408,6 +418,7 @@ fn emit_materialize_str_slice<M: Module>(
     slice_ptr: Value,
     slice_len: Value,
     can_stack_leaf: bool,
+    slow_blk: Block,
 ) -> (Value, Value) {
     let (small_blk, large_blk, done) = (
         fl.builder.create_block(),
@@ -441,15 +452,12 @@ fn emit_materialize_str_slice<M: Module>(
     fl.builder.switch_to_block(large_blk);
     fl.builder.seal_block(large_blk);
     if can_stack_leaf {
-        let (leaf_blk, heap_blk) = (fl.builder.create_block(), fl.builder.create_block());
         let fits = fl.builder.ins().icmp_imm_u(
             IntCC::UnsignedLessThanOrEqual,
             slice_len,
             STACK_TEXT_FIELD_CAP as i64,
         );
-        fl.builder.ins().brif(fits, leaf_blk, &[], heap_blk, &[]);
-        fl.builder.switch_to_block(leaf_blk);
-        fl.builder.seal_block(leaf_blk);
+        guard_step(&mut fl.builder, fits, slow_blk);
         let (lptr, len32) = (
             alloc_stack_ptr(fl, 24 + STACK_TEXT_FIELD_CAP),
             fl.builder.ins().ireduce(types::I32, slice_len),
@@ -469,11 +477,10 @@ fn emit_materialize_str_slice<M: Module>(
         super::codec_util::emit_byte_copy_loop(fl, lptr, off24, slice_ptr, slice_len);
         let htag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
         fl.builder.ins().jump(done, &[htag.into(), lptr.into()]);
-        fl.builder.switch_to_block(heap_blk);
-        fl.builder.seal_block(heap_blk);
+    } else {
+        let (ht, hp) = emit_rt_const_buf(fl, fl.mctx.rt.const_str, slice_ptr, slice_len);
+        fl.builder.ins().jump(done, &[ht.into(), hp.into()]);
     }
-    let (ht, hp) = emit_rt_const_buf(fl, fl.mctx.rt.const_str, slice_ptr, slice_len);
-    fl.builder.ins().jump(done, &[ht.into(), hp.into()]);
     fl.builder.switch_to_block(done);
     fl.builder.seal_block(done);
     let ps = fl.builder.block_params(done);

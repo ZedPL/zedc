@@ -377,3 +377,67 @@ fn fail_closed_barriers_reject_escape_crypto_impure_and_error_order() {
     let built = build_codec_fuse_cert(Digest::ZERO, Digest::ZERO, stages, 1);
     assert_eq!(d1, built.cert_digest);
 }
+
+#[test]
+fn demote_cloned_consumer_elses_covers_all_arities_and_guards() {
+    use crate::codec_fuse::scan_real::demote_cloned_consumer_elses;
+    use zed_zir::{ElseArm, NodeKind};
+
+    let mut interner = Interner::new();
+    let f_main = interner.intern("main");
+    let a_err = interner.intern("err");
+    let mut b = ModuleBuilder::new();
+    let (mr, _) = b
+        .create_region(RegionKind::Function, &[])
+        .unwrap_or_else(|_| unreachable!());
+    let (_, c0) = b
+        .emit_const(mr, ConstVal::Int(Int::from(0)), f_int(), sp())
+        .unwrap_or_else(|_| unreachable!());
+    let (_, cf) = b
+        .emit_const(mr, ConstVal::Bool(false), f_bool(), sp())
+        .unwrap_or_else(|_| unreachable!());
+    let mk_r = |b: &mut ModuleBuilder, kind: RegionKind, n: usize| {
+        let ps = vec![ParamSpec::new(EdgeFact::typed(ZirType::Unknown)); n];
+        let (r, _) = b
+            .create_region(kind, &ps)
+            .unwrap_or_else(|_| unreachable!());
+        let _ = b.set_region_results(r, &[c0]);
+        r
+    };
+    let mk_else = |b: &mut ModuleBuilder, n_params: Option<usize>| {
+        let eb = mk_r(b, RegionKind::ElseBody, 0);
+        let arms = match n_params {
+            None => Vec::new(),
+            Some(np) => vec![ElseArm {
+                atom: a_err,
+                handler: mk_r(b, RegionKind::ElseHandler, np),
+            }],
+        };
+        b.emit_else_handle(mr, eb, &arms, None, &[], &[f_int()], sp())
+            .unwrap_or_else(|_| unreachable!())
+            .0
+    };
+    let (n_empty, n_p2, n_ok0, n_ok1, n_keep) = (
+        mk_else(&mut b, None),
+        mk_else(&mut b, Some(2)),
+        mk_else(&mut b, Some(0)),
+        mk_else(&mut b, Some(1)),
+        mk_else(&mut b, Some(0)),
+    );
+    let _ = b.set_region_results(mr, &[c0]);
+    let _ = b.add_function(f_main, mr, true, sp());
+    let mut m = b.finish();
+    demote_cloned_consumer_elses(&mut m, mr, n_keep, cf, c0);
+    for n in [n_empty, n_p2, n_keep] {
+        assert!(matches!(
+            m.nodes.get(n).map(|x| x.kind),
+            Some(NodeKind::ElseHandle { .. })
+        ));
+    }
+    for n in [n_ok0, n_ok1] {
+        assert!(matches!(
+            m.nodes.get(n).map(|x| x.kind),
+            Some(NodeKind::Gamma { .. })
+        ));
+    }
+}
