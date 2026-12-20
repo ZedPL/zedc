@@ -15,6 +15,7 @@ import driver.live_patch.live_resume_helpers.{
   tombstone_removed_names,
   wx_code_to_summary_table,
 };
+import driver.live_patch.reconcile.{LiveValueStore};
 import driver.live_patch.recovery.{RecoveryContext, recover_paused_stack};
 import driver.live_patch.stack_osr.{
   LiveFrame,
@@ -49,8 +50,16 @@ import driver.s1_core.text.{dec_str};
 import hash.digest.{Digest};
 import intern.interner.{StringInterner};
 import syntax.ast.dot_assign.{SyntaxMode};
-import zir.arr.{get_str};
 import zir.ir.{ZirModule};
+
+/// Canonical discriminant codes for `RecoveryTier`.
+local RECOVERY_TIER_TAG = {
+  #tier0ZeroRewind -> 0,
+  #tier1StructuralOsr -> 1,
+  #tier2PureRewindReplay -> 2,
+  #tier3WaveCheckpoint -> 3,
+  #tier3DeferToBoundary -> 4,
+};
 
 /// Options controlling real source/ZIR-to-W^X live patching, reconciliation, and 4-tier native resume.
 ///
@@ -156,9 +165,9 @@ local find_frame_for_slot(frames: [LiveFrame], slot: FnSlotId, need_args: bool) 
   initial i = frames.len - 1;
   initial .hit: #none | #some(LiveFrame) = #none;
   while i >= 0 && hit is #none;
-  hit' = match frames[i] {
-    #outOfBounds -> hit,
-    f -> if f.fn_slot == slot && (!need_args || f.entry_args.len > 0) then #some(f) else hit,
+  f = frames[i];
+  if f.fn_slot == slot && (!need_args || f.entry_args.len > 0) {
+    hit' = #some(f);
   };
   i' = i - 1;
 }.hit;
@@ -189,13 +198,15 @@ local invoke_resumed_target(
           initial .args: [LiveVal] = [];
           initial .err: LivePatchError | #none = #none;
           while i < opts.osr_resume_locals.len && err is #none;
-          lname = get_str(opts.osr_resume_locals, i, "");
-          (na, ne) = match frame.live_locals.get(lname) {
-            #notFound -> (args, #lpIntegrityViolation("missing OSR resume local `" ++ lname ++ "` on frame")),
-            binding -> (args.push(wx_live_word_to_val(binding.value)), err),
+          lname = opts.osr_resume_locals[i];
+          match frame.live_locals.get(lname) {
+            #notFound -> {
+              err' = #lpIntegrityViolation("missing OSR resume local `" ++ lname ++ "` on frame");
+            },
+            binding -> {
+              args*.push(wx_live_word_to_val(binding.value));
+            },
           };
-          args' = na;
-          err' = ne;
         };
         match st.err { #none -> wx_invoke_native_slot_ref(eng.code, slot, st.args), e -> #err(e) }
       },
@@ -214,7 +225,7 @@ local invoke_from_entry_or_fallback(
     args = loop i {
       initial .out: [LiveVal] = [];
       while i < frame.entry_args.len;
-      out' = match frame.entry_args[i] { #outOfBounds -> out, w -> out.push(wx_live_word_to_val(w)) };
+      out*.push(wx_live_word_to_val(frame.entry_args[i]));
     }.out;
     wx_invoke_native_slot_ref(eng.code, slot, args)
   },
@@ -235,22 +246,15 @@ local resume_after_recovery(
     pinned = loop i {
       initial .out: [(FnSlotId, WxPageId)] = [];
       while i < stack.deferred_epochs.len;
-      out' = match stack.deferred_epochs[i] {
-        #outOfBounds -> out,
-        pair -> {
-          (slot, _) = pair;
-          match pre_pages.get(slot) { #notFound -> out, pid -> out.push((slot, pid)) }
-        },
-      };
+      (slot, _) = stack.deferred_epochs[i];
+      out' = match pre_pages.get(slot) { #notFound -> out, pid -> out.push((slot, pid)) };
     }.out;
     #ok((#none, pinned))
   },
   _ -> {
     target_slot: #none | #some(FnSlotId) = match opts.resume_slot {
       #some(s) -> #some(s),
-      #none -> if stack.frames.len > 0 {
-        match stack.frames[stack.frames.len - 1] { #outOfBounds -> #none, f -> #some(f.fn_slot) }
-      } else { #none },
+      #none -> if stack.frames.len > 0 { #some(stack.frames[stack.frames.len - 1].fn_slot) } else { #none },
     };
     match target_slot {
       #none -> #ok((#none, [])),
@@ -260,15 +264,6 @@ local resume_after_recovery(
       },
     }
   },
-};
-
-/// Consumes a [RecoveryTier] atom exhaustively so it does not bubble as an unhandled failure.
-local tier_tag_code(tier: RecoveryTier) -> int = match tier {
-  #tier0ZeroRewind -> 0,
-  #tier1StructuralOsr -> 1,
-  #tier2PureRewindReplay -> 2,
-  #tier3WaveCheckpoint -> 3,
-  #tier3DeferToBoundary -> 4,
 };
 
 /// Unions slots implicitly removed from [unit_name] into [removed_set].
@@ -284,13 +279,57 @@ local union_deleted_unit_slots(
   curr_set = loop i {
     initial .s: Set(int) = Set();
     while i < curr_u.len;
-    s' = match curr_u[i] { #outOfBounds -> s, sid -> s.insert(sid) };
+    s*.insert(curr_u[i]);
   }.s;
   loop i {
     initial .s = removed_set;
     while i < prev_u.len;
-    s' = match prev_u[i] { #outOfBounds -> s, sid -> if curr_set.contains(sid) then s else s.insert(sid) };
+    sid = prev_u[i];
+    if !curr_set.contains(sid) {
+      s*.insert(sid);
+    };
   }.s
+}
+
+/// Runs 4-tier stack recovery and synchronizes deferred epoch pins after value reconciliation.
+local recover_source_patch_stack(
+  e2: WxLivePatchEngine,
+  h1: LiveHeapState,
+  stack: LiveStackSnapshot,
+  changed_slots: Set(int),
+  stale_cl: Set(int),
+  incompat_sch: Set(int),
+  opts: LiveSourcePatchOptions,
+  has_active_secret: bool,
+  v1: LiveValueStore,
+  rep1: LivePatchReport,
+) -> #ok((WxLivePatchEngine, LiveHeapState, LiveStackSnapshot, LivePatchReport)) | #err(LivePatchError) {
+  rec_ctx = RecoveryContext(
+    changed_slots:,
+    stale_closures: stale_cl,
+    incompatible_schemas: incompat_sch,
+    osr_targets: opts.osr_targets,
+    preserved_idempotent_writes: opts.preserved_idempotent_writes,
+    replay_log: opts.replay_log,
+    policy: opts.effect_policy,
+    wave_checkpoint: opts.wave_checkpoint,
+    policy_b_sandbox: opts.policy_b_sandbox,
+    has_wind_forward: true,
+    has_osr_init: !has_active_secret,
+  );
+  prev_def = stack.deferred_epochs.len;
+  match recover_paused_stack(h1, wx_code_to_summary_table(e2.code), stack, rec_ctx, rep1) {
+    #err(e) -> #err(e),
+    #ok(r5) -> {
+      (h2, _, s2, rep2, tier) = r5;
+      _ = RECOVERY_TIER_TAG[tier];
+      c_pin = sync_deferred_pins(e2.code, prev_def, s2);
+      rep3 = if rep2.recompiled_count == 0
+        && rep2.selected_tier == #tier0ZeroRewind
+        && rep2.checkpoint == #alphaCutoff { rep2 with { values_reused_o1 = v1.cells.len } } else { rep2 };
+      #ok((e2 with { code = c_pin, values = v1 }, h2, s2, rep3))
+    },
+  }
 }
 
 /// Runs splice, reconciliation, and 4-tier recovery stages under one atomic transactional scope.
@@ -336,34 +375,18 @@ local run_source_patch_stages(
           #err(e) -> #err(e),
           #ok(rec5) -> {
             (v1, h1, rep1, stale_cl, incompat_sch) = rec5;
-            rec_ctx = RecoveryContext(
-              changed_slots: diff.changed_slots.union(all_removed),
-              stale_closures: stale_cl,
-              incompatible_schemas: incompat_sch,
-              osr_targets: opts.osr_targets,
-              preserved_idempotent_writes: opts.preserved_idempotent_writes,
-              replay_log: opts.replay_log,
-              policy: opts.effect_policy,
-              wave_checkpoint: opts.wave_checkpoint,
-              policy_b_sandbox: opts.policy_b_sandbox,
-              has_wind_forward: true,
-              has_osr_init: !has_active_secret,
-            );
-            prev_def = stack.deferred_epochs.len;
-            match recover_paused_stack(h1, wx_code_to_summary_table(e2.code), stack, rec_ctx, rep1) {
-              #err(e) -> #err(e),
-              #ok(r5) -> {
-                (h2, _, s2, rep2, tier) = r5;
-                _ = tier_tag_code(tier);
-                c_pin = sync_deferred_pins(e2.code, prev_def, s2);
-                rep3 = if rep2.recompiled_count == 0
-                  && rep2.selected_tier == #tier0ZeroRewind
-                  && rep2.checkpoint == #alphaCutoff { rep2 with { values_reused_o1 = v1.cells.len } } else {
-                  rep2
-                };
-                #ok((e2 with { code = c_pin, values = v1 }, h2, s2, rep3))
-              },
-            }
+            recover_source_patch_stack(
+              e2,
+              h1,
+              stack,
+              diff.changed_slots.union(all_removed),
+              stale_cl,
+              incompat_sch,
+              opts,
+              has_active_secret,
+              v1,
+              rep1,
+            )
           },
         }
       },
