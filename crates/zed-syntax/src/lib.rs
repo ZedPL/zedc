@@ -17,6 +17,7 @@ mod diag_dot_assign;
 pub mod error;
 pub mod format;
 pub mod lexer;
+pub mod outline_scan;
 pub mod parser;
 pub mod peg;
 pub mod token;
@@ -56,6 +57,10 @@ pub use format::{
     format_source_canonical_with_options, format_stmt, format_stmt_with_mode, format_type,
     reflow_comment_at_cursor, reflow_comment_block, split_where_match_body,
     verify_formatted_ast_equality,
+};
+pub use outline_scan::{
+    MAX_OUTLINE_BYTES, OutlineError, OutlineErrorKind, OutlineItem, OutlineItemKind, OutlineScan,
+    RelSpan, scan_outline, scan_outline_into,
 };
 pub use parser::{
     ParseOutput, parse_expr, parse_expr_with_mode, parse_module, parse_module_with_mode,

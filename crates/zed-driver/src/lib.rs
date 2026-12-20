@@ -48,6 +48,7 @@ mod incremental_session_graph;
 mod incremental_session_symbol;
 pub mod interleave_rt;
 pub mod intrinsics_driver;
+pub mod item_incremental;
 mod kernel_port_bridge;
 pub mod live_debug;
 pub mod live_eval;
@@ -96,7 +97,6 @@ mod workspace_fs;
 pub mod workspace_loader;
 pub mod zedi_cache;
 pub mod zedi_codec;
-
 use thiserror::Error;
 use zed_codegen::CodegenError;
 use zed_diag::Diagnostic;
@@ -181,6 +181,7 @@ pub use intrinsics_driver::{
     compile_source_with_cpu_tiers_with_mode, inspect_file_with_cpu_tiers,
     inspect_source_with_cpu_tiers, parse_cpu_tiers_flag, verify_multi_tier_differential,
 };
+pub use item_incremental::*;
 pub use live_debug::{
     DebugCheckpoint, FloatClass, LiveDebugConfig, LiveDebugError, LiveDebugSession,
     LiveDebugTimeline, NanOriginConfig, NanOriginReport, NanStageOrigin, ReplayContinueMode,
