@@ -4,7 +4,8 @@ Authoritative reference for every global switch, subcommand, subcommand flag, sh
 
 - **Related specifications:** [`design/06-01 §1.1`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes) · [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) · [`docs/README.md`](./README.md)
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
-- **Top-level formatting shorthand:** `zedc --format [--check] <PATH>` (and `--format=<PATH>`) is normalized directly to `zedc fmt [--check] <PATH>`.
+- **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
+- **Internal FFI isolation worker flag:** `zedc --zed-isolate-worker` (`crates/zedc/src/main.rs`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls and is not intended for direct user invocation.
 
 ---
 
@@ -56,7 +57,7 @@ zedc run <FILE> [OPTIONS] [-- <ARGS>...]
 | `<FILE>` | path (required) | Entry `.zed` source file. |
 | `--opt <LEVEL>` | `release` (default), `off`, `debug`, `fast`, `speed` | Optimization & middle-end level (`off` disables middle-end optimizations, UMP allocation elision, and proof-driven opts for debugging; `debug`/`fast` = fast codegen + debug middle-end; `release`/`speed` = full UMP + release middle-end + speed codegen). |
 | `--no-proof-opts` | flag | Disable proof-driven lowering optimizations (automatically disabled under `--opt off`). |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion call depth. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion call depth. |
 | `--verify-pins` | flag | Enforce strict framed BLAKE3 `@hash` import and `zed.pins` verification. |
 | `--remarks <CAT>` | `none` (default), `all`, `opt`, `reuse`, `tailcall`, `reactive` | Emit structured compiler optimization remarks. |
 | `--deny-warnings` | flag | Promote all compiler warnings to fatal errors. |
@@ -94,7 +95,7 @@ zedc build <FILE> [OPTIONS]
 | `--debug` | flag | Force debug middle-end lowering (`MiddleEndLevel::Debug`). |
 | `--debug-info` | flag | Emit full DWARF debug information. |
 | `--strict` | flag | Reject `@assume` / `proof-waiver` sites and deny warnings. |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion call depth compiled into the standalone entrypoint. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion call depth compiled into the standalone entrypoint. |
 | `--output-mode <MODE>` | `print` (default), `silent`, `exit-code` | Standalone entrypoint result mode (`print` prints canonical result; `silent` suppresses print; `exit-code` exits with integer status). |
 | `--cpu-tiers <SPEC>` | `multi`, or comma-separated host tiers (x86-64: `baseline`, `v2+`, `v3`, `v3+`, `crypto`, `v4`, `v4+`; aarch64: `baseline`, `crypto`, `sve2`; arm: `softfp`, `vfpv4-neon`; wasm32: `baseline`, `simd128`; riscv64: `rv64imac`, `rv64gc_zbb_zkt`) | Compile multi-versioned CPU microarchitecture tiers (`multi` expands to `baseline,v3+,v4+` on x86-64, with `v4+` sole 512-bit auto-vectorization). |
 | `--c-library` | flag | Build a C-ABI static/shared library exposing `@export` declarations (conflicts with cross-target triples). |
@@ -173,7 +174,7 @@ zedc test <FILE> [OPTIONS]
 | Switch | Values / Default | Description |
 | --- | --- | --- |
 | `<FILE>` | path (required) | `.zed` source file to test. |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion depth per test case. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion depth per test case. |
 | `--only <SUBSTR>` | string | Run only test cases whose label contains `<SUBSTR>`. |
 | `--skip <SUBSTR>` | string | Skip test cases whose label contains `<SUBSTR>`. |
 | `--replay-only` | flag | Verify sibling `zed.proof` witnesses via cold-cache replay with search disabled. |
@@ -209,7 +210,7 @@ zedc bench <FILE> [OPTIONS]
 | `--require-pmu` | flag (also honors `ZED_BENCH_REQUIRE_PMU=1`) | Fail closed if Linux hardware PMU instruction counters are unavailable or multiplexed. |
 | `--size <N>` | `64` (default) | Base input size `n` (measured at `n` vs `8 * n`). |
 | `--runs <N>` | `5` (default) | Number of measured repetitions per size (minimum work sample chosen). |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion depth per benchmark invocation. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion depth per benchmark invocation. |
 | `--only <SUBSTR>` | string | Run only benchmarks whose name contains `<SUBSTR>`. |
 | `--skip <SUBSTR>` | string | Skip benchmarks whose name contains `<SUBSTR>`. |
 | `--json` | flag | Emit deterministic JSON (`zedc.bench.v1`). |
@@ -227,7 +228,7 @@ zedc trace <FILE> [OPTIONS]
 | --- | --- | --- |
 | `<FILE>` | path (required) | Entry `.zed` source file. |
 | `-o`, `--out <PATH>` | optional path | Write canonical JSONL trace to `<PATH>` (prints to stdout when omitted). |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion call depth. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion call depth. |
 | `--mock-ports`, `--mock-spec <PATH>`, `--replay-log <PATH>`, `--max-steps <N>`, `--max-wall-ms <MS>`, `--max-heap-bytes <BYTES>` | `RunPortArgs` | Same deterministic port test-double and resource budget flags as [`zedc run`](#31-zedc-run). |
 | `--json` | flag | Emit structured JSON summary (with `--out`, writes JSONL to `--out`). |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
@@ -245,7 +246,7 @@ zedc replay <FILE> [<LOG>] [--check <TRACE_FILE>] [OPTIONS]
 | `<FILE>` | path (required) | Entry `.zed` source file. |
 | `<LOG>` | optional path | Binary `ZEDRLOG3` / `ZEDRLOG2` file (required unless `--check` is provided). |
 | `--check <TRACE_FILE>` | path | Verify execution against a canonical JSONL trace file produced by `zedc trace`. |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion call depth. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion call depth. |
 | `--json` | flag | Emit structured JSON verification report. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -411,7 +412,7 @@ zedc check-exe <BINARY> <SOURCE_OR_ZIR> [--max-bytes <N>] [--json] [--dot-assign
 | --- | --- | --- |
 | `<BINARY>` | path (required) | Standalone AOT ELF executable to audit. |
 | `<SOURCE_OR_ZIR>` | path (required) | Corresponding `.zed` source file or `.zir` artifact. |
-| `--max-bytes <N>` | `1048576` (`1 MiB`, default) | Strict maximum ELF size ceiling in bytes. |
+| `--max-bytes <N>` | `1000000` (`1 MB`, `MAX_STANDALONE_AOT_BYTES`, default) | Strict maximum ELF size ceiling in bytes. |
 | `--json` | flag | Emit deterministic JSON (`zedc.check_exe.v1`). |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -522,8 +523,8 @@ zedc rewrite <PATTERN_OR_FILE> [<FILE>] [OPTIONS]
 | `--scope <DECL>` | declaration name | Restrict rewrite and equivalence proof scope to one top-level declaration. |
 | `--verify-equiv` | flag | Certify semantic equivalence via direct partial evaluation (`mix`) and kernel verification. |
 | `--apply` | flag | Atomically write rewritten source to disk (dry-run by default; gated on `--verify-equiv` when set). |
-| `--work-limit <N>` | `u64` (`DEFAULT_WORK_LIMIT`) | Explicit partial-evaluation work bound `W`. |
-| `--mem-limit <BYTES>` | `usize` (`DEFAULT_MEM_LIMIT_BYTES`) | Explicit partial-evaluation memory bound `M` in bytes. |
+| `--work-limit <N>` | `100000000` (`DEFAULT_WORK_LIMIT`, `u64`) | Explicit partial-evaluation work bound `W`. |
+| `--mem-limit <BYTES>` | `67108864` (`64 MiB`, `DEFAULT_MEM_LIMIT_BYTES`, `usize`) | Explicit partial-evaluation memory bound `M` in bytes. |
 | `--json` | flag | Emit deterministic JSON (`zedc.rewrite.v1`). |
 
 ### 6.6 `zedc diff`
@@ -699,7 +700,7 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 | `--batch` | flag | Suppress interactive terminal prompts. |
 | `--json` | flag | Emit one JSON object per response. |
 | `--dot-assign` | flag | Parse `DotAssign` syntax. |
-| `--stack-limit <N>` | `u32` (`DEFAULT_STACK_LIMIT`) | Maximum recursion depth. |
+| `--stack-limit <N>` | `4096` (`DEFAULT_STACK_LIMIT`, `u32`) | Maximum recursion depth. |
 
 ---
 
@@ -717,9 +718,40 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 | `ZED_RT_ARCHIVE` | `zed-codegen` | Explicit path to a prebuilt `libzed_aot_rt.a` static runtime archive. |
 | `ZED_AOT_RT_CACHE_DIR` | `zed-codegen` | Directory for cached AOT runtime archives (`libzed_aot_rt.a`). |
 | `ZED_AOT_RT_LOW_MEM` | `zed-codegen` | Force low-memory AOT runtime archive compilation mode (`1`/`true`). |
+| `ZED_PURE_ZED_ROOT` | `zed-driver` | Explicit repo root override containing `zed/selfhost/stage1_driver/main.zed` and `zed/backend/x64_full/elf64.zed` for `--backend pure-zed`. |
+| `ZED_PURE_ZED_BACKEND_BIN` | `zed-driver` | Explicit path to a prebuilt pure-Zed backend executable. |
+| `ZED_PURE_ZED_ALLOW_CWD_ROOT` | `zed-driver` | Set to `1` to allow discovering the pure-Zed backend root from the current working directory. |
 | `ZED_PURE_ZED_CACHE_DIR` | `zed-driver` | Cache directory for `--backend pure-zed` artifacts. |
 | `ZED_PURE_ZED_RT_SHIM` | `zed-driver` | Explicit path to the pure-Zed runtime shim archive. |
 | `ZED_CUDA_ARCH` | `zed-codegen` | Override CUDA SM target architecture for `--target gpu --gpu-backend cuda` (default: `sm_86`). |
 | `ZED_FFI_LIB_PATH` | `zed-rt` | Additional search path for `@foreign` shared libraries. |
 | `ZED_FFI_ISOLATE_WORKER_EXE` | `zed-rt` | Override worker executable path for `isolate: true` sandboxed `@foreign` FFI calls. |
 | `SOURCE_DATE_EPOCH` | Hermetic builds | Unix timestamp (e.g. `0`) pinning deterministic timestamps during reproducible bootstrap builds. |
+---
+
+## 9. Common CLI Examples
+
+```sh
+# Format and verify a Zed source file in canonical DotAssign style (<= 110 cols)
+zedc fmt app.zed
+zedc --format --check app.zed
+
+# Strict type/refinement/domain check with warnings denied and JSON diagnostics
+zedc check app.zed --deny-warnings --dot-assign --json
+
+# Build a stripped standalone native ELF (< 1 MB) and audit it
+zedc build app.zed -o app --strip --opt release --deny-warnings --dot-assign
+zedc check-exe ./app app.zed --dot-assign --json
+
+# Run inline tests, mutation testing, and Core-0 hardware-PMU 1x -> 8x benchmarks
+zedc test app.zed --mutate --max-mutants 64 --dot-assign --json
+zedc bench app.zed --require-pmu --size 64 --runs 5 --dot-assign --json
+
+# Verify ZedDoc cross-links and executable documentation fences
+zedc doc app.zed --test --document-private --strict-links --dot-assign
+
+# Query typed holes, extract compiler-verified specs, and start the stdio MCP server
+zedc query app.zed --holes --dot-assign --json
+zedc spec app.zed --dot-assign --json
+zedc mcp --root .
+```

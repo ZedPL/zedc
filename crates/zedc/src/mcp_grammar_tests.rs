@@ -230,3 +230,153 @@ fn mcp_exposes_cli_switches_reference_and_prompt_links() {
             .contains(URI_CLI_REFERENCE)
     );
 }
+
+#[test]
+fn mcp_payload_preserves_verbatim_access_notice_and_required_links() {
+    let notice = CLAUDE_ACCESS_NOTICE.trim_end();
+    assert!(notice.len() > 200);
+    assert!(notice.contains("## Background"));
+    assert!(notice.contains("## Agreement"));
+    assert!(
+        !CLI_REFERENCE.to_ascii_lowercase().contains("zedlang"),
+        "branding leak in docs/CLI_REFERENCE.md"
+    );
+    assert!(
+        !AUTHORING_PROMPT.to_ascii_lowercase().contains("zedlang"),
+        "branding leak in design/ZED_AUTHORING_PROMPT.md"
+    );
+    assert!(
+        AUTHORING_PROMPT.contains(
+            "06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard"
+        ),
+        "AUTHORING_PROMPT missing ZedDoc standard link"
+    );
+
+    let reqs = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"zed://prompt/authoring"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"zed-authoring"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"zed-authoring","arguments":{"focus":"10. Durable"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"zed-engineering"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"zed-cli"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"zed-skill","arguments":{"topic":"core"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"full":true}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"section":"10. Durable"}}}"#.to_owned(),
+    ];
+    let resps = run_mcp(&reqs);
+    assert_eq!(resps.len(), reqs.len());
+
+    let authoring_res_desc = resps[0]["result"]["resources"][0]["description"]
+        .as_str()
+        .expect("authoring resource description");
+    for needle in [
+        "docs/CLI_REFERENCE.md",
+        URI_CLI_REFERENCE,
+        "zed/grammar/{notation,lexical,syntax}.peg",
+        URI_GRAMMAR_FULL,
+        "design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard",
+        "DAG architecture",
+        "<=500 LOC",
+        "DRY",
+        ">=95% coverage",
+        "O(n log n)",
+        "idiomatic Zed",
+    ] {
+        assert!(
+            authoring_res_desc.contains(needle),
+            "resources/list authoring description missing `{needle}`"
+        );
+    }
+
+    let read_auth = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(read_auth.starts_with(notice));
+    assert!(read_auth.ends_with(AUTHORING_PROMPT));
+
+    for (idx, resp) in resps.iter().enumerate().take(7).skip(2) {
+        let msg = resp["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            msg.starts_with(notice),
+            "prompt response idx={idx} missing verbatim access notice prefix"
+        );
+    }
+
+    for idx in [7usize, 8] {
+        let tool_json: Value =
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("skill_prompt json");
+        let content = tool_json["content"].as_str().unwrap();
+        assert!(content.starts_with(notice));
+        assert_eq!(tool_json["grammar_uri"].as_str(), Some(URI_GRAMMAR_FULL));
+        assert_eq!(
+            tool_json["cli_reference_uri"].as_str(),
+            Some(URI_CLI_REFERENCE)
+        );
+    }
+}
+
+#[test]
+fn cli_reference_exact_defaults_and_mcp_error_branches_covered() {
+    for needle in [
+        "4096",
+        "1000000",
+        "MAX_STANDALONE_AOT_BYTES",
+        "100000000",
+        "67108864",
+        "--zed-isolate-worker",
+        "--check --format",
+        "ZED_PURE_ZED_ROOT",
+        "ZED_PURE_ZED_BACKEND_BIN",
+        "ZED_PURE_ZED_ALLOW_CWD_ROOT",
+        "## 9. Common CLI Examples",
+    ] {
+        assert!(
+            CLI_REFERENCE.contains(needle),
+            "docs/CLI_REFERENCE.md missing `{needle}`"
+        );
+    }
+
+    assert!(crate::mcp_resources_prompts::extract_markdown_section("## A\nx\n", "   ").is_none());
+    let multi = crate::mcp_resources_prompts::extract_markdown_section(
+        "## Alpha One\na\n## Beta\nb\n## Alpha Two\nc\n",
+        "alpha",
+    )
+    .expect("multi-section match");
+    assert!(multi.contains("## Alpha One\na\n\n## Alpha Two\nc\n"));
+
+    let reqs = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"zed://skills/core"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"zed://skills/nonexistent"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"zed://unknown/uri"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"zed-authoring","arguments":{"section":"NoSuchHeading"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"zed-skill"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"zed-skill","arguments":{"topic":"no-such-topic"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"no-such-prompt"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"topic":"core"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"section":"NoSuchHeading"}}}"#.to_owned(),
+    ];
+    let resps = run_mcp(&reqs);
+    assert_eq!(resps.len(), reqs.len());
+    assert!(
+        resps[0]["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 20
+    );
+    assert_eq!(resps[1]["error"]["code"].as_i64(), Some(-32002));
+    assert_eq!(resps[2]["error"]["code"].as_i64(), Some(-32002));
+    assert_eq!(resps[3]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(resps[4]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(resps[5]["error"]["code"].as_i64(), Some(-32602));
+    assert_eq!(resps[6]["error"]["code"].as_i64(), Some(-32602));
+    assert!(
+        resps[7]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .len()
+            > 20
+    );
+    assert_eq!(resps[8]["result"]["isError"].as_bool(), Some(true));
+}

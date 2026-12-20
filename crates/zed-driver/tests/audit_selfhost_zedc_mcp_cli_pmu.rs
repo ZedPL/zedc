@@ -274,6 +274,7 @@ fn selfhost_zedc_mcp_cli_oracle_parity_and_4way_elf() -> TestRes {
         rd("zed/grammar/lexical.peg")?,
         rd("zed/grammar/syntax.peg")?,
     );
+    let exp_auth = format!("{}\n\n---\n\n{auth}", rd("CLAUDE.md")?.trim_end());
     let expected_full = format!(
         "# === zed/grammar/notation.peg ===\n{notat}\n# === zed/grammar/lexical.peg ===\n{lex}\n# === zed/grammar/syntax.peg ===\n{syn}"
     );
@@ -292,15 +293,14 @@ fn selfhost_zedc_mcp_cli_oracle_parity_and_4way_elf() -> TestRes {
         .map(|t| octx.heap.alloc_rope_str_owned(t))
         .collect::<Result<_, _>>()?;
     let [wa, wc, wn, wl, ws] = ws5.try_into().map_err(|_| "len")?;
-    let cases = [
-        ("zed://prompt/authoring", &auth),
+    for (uri, exp) in [
+        ("zed://prompt/authoring", &exp_auth),
         ("zed://docs/cli-reference", &cli),
         ("zed://grammar/full", &expected_full),
         ("zed://grammar/syntax", &syn),
         ("zed://grammar/lexical", &lex),
         ("zed://grammar/notation", &notat),
-    ];
-    for (uri, exp) in cases {
+    ] {
         let wu = octx.heap.alloc_rope_str_owned(uri)?;
         let out = ojit.call_func_owned(ofids[0], &mut octx, &[&wa, &wc, &wn, &wl, &ws, &wu])?;
         assert_eq!(

@@ -147,7 +147,7 @@ pub(crate) fn write_mcp_resources_list_result(w: &mut JsonWriter) {
     let digest = hash_source_hex(AUTHORING_PROMPT);
     let short_hash = &digest[..12.min(digest.len())];
     let prompt_desc = format!(
-        "Version-pinned Zed authoring & durable software engineering prompt (zedc {}, blake3:{short_hash}; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, Markdown docstrings; full PEG grammar at {URI_GRAMMAR_FULL}; all CLI switches at {URI_CLI_REFERENCE}).",
+        "Version-pinned Zed authoring & durable software engineering prompt (zedc {}, blake3:{short_hash}; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, idiomatic Zed, ZedDoc Markdown docstrings at design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard; full PEG grammar zed/grammar/{{notation,lexical,syntax}}.peg at {URI_GRAMMAR_FULL}; all CLI switches docs/CLI_REFERENCE.md at {URI_CLI_REFERENCE}).",
         env!("CARGO_PKG_VERSION")
     );
     let cli_digest = hash_source_hex(CLI_REFERENCE);
