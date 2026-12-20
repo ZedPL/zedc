@@ -128,23 +128,97 @@ mbx_disk_guard() {
       "${_mbx_shared_root}/.zed_shared_target_"* \
       "${_mbx_shared_root}/.shared_target_"* 2>/dev/null || true
   fi
-  # Reclaim stale temp spills and local rustdoc HTML / llvm-cov inode & disk hogs.
+  # Reclaim stale temp spills, redundant .crate archives, and local/sibling rustdoc HTML + llvm-cov hogs.
   find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
   find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
-  if [ -d "${PWD}/build/cargo/doc" ] && [ -z "$(find "${PWD}/build/cargo/doc" -mmin -10 -print -quit 2>/dev/null)" ]; then
-    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cargo/doc" 2>/dev/null || true
+  if [ -d "${_mbx_shared_root}/.cargo/registry/cache" ]; then
+    find "${_mbx_shared_root}/.cargo/registry/cache" -type f -name '*.crate' -mmin +60 -delete 2>/dev/null || true
   fi
-  if [ -d "${PWD}/build/cov" ] && [ -z "$(find "${PWD}/build/cov" -mmin -20 -print -quit 2>/dev/null)" ]; then
-    rm -rf --one-file-system --preserve-root=all "${PWD}/build/cov" 2>/dev/null || true
+  local d sub
+  for d in "${PWD}" "${_mbx_shared_root}"/c_*; do
+    [ -d "${d}" ] || continue
+    for sub in build/cargo/doc target/doc build/cov target/llvm-cov-target target/debug/incremental; do
+      if [ -d "${d}/${sub}" ] && [ -z "$(find "${d}/${sub}" -mmin -10 -print -quit 2>/dev/null)" ]; then
+        rm -rf --one-file-system --preserve-root=all "${d}/${sub}" 2>/dev/null || true
+      fi
+    done
+    find "${d}" -maxdepth 3 -name '*.profraw' -mmin +10 -delete 2>/dev/null || true
+  done
+  # Reap orphaned /working_dir/c_<deadConvId> directories ONLY when a fresh (<2h) multi-project allowlist exists
+  # AND no live process cwd references the directory AND no file was modified in the last 15 minutes.
+  local allow_file="${_mbx_root}/live_allowlist.txt"
+  if [ -f "${allow_file}" ] && [ -n "$(find "${allow_file}" -mmin -120 -print -quit 2>/dev/null)" ]; then
+    local live_cwds base
+    live_cwds="$(readlink -f /proc/[0-9]*/cwd 2>/dev/null || true)"
+    for d in "${_mbx_shared_root}"/c_*; do
+      [ -d "${d}" ] || continue
+      base="$(basename "${d}")"
+      grep -qxF "${base}" "${allow_file}" 2>/dev/null && continue
+      printf '%s\n' "${live_cwds}" | grep -qF "${d}" && continue
+      [ -n "$(find "${d}" -mmin -15 -print -quit 2>/dev/null)" ] && continue
+      rm -rf --one-file-system --preserve-root=all "${d}" 2>/dev/null || true
+    done
   fi
   local avail_kb avail_inodes
   avail_kb="$(df -Pk "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
   avail_inodes="$(df -Pi "${_mbx_shared_root}" 2>/dev/null | awk 'NR==2{print $4+0}')"
-  if { [ "${avail_kb:-0}" -lt 7340032 ] || [ "${avail_inodes:-0}" -lt 120000 ]; } && [ -x "${_mbx_bin}" ]; then
+  if { [ "${avail_kb:-0}" -lt 8388608 ] || [ "${avail_inodes:-0}" -lt 150000 ]; } && [ -x "${_mbx_bin}" ]; then
     MBX_CACHE_DIR="${_mbx_root}/cache" \
-    MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}" \
-    MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}" \
+    MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-1.5GiB}}" \
+    MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-8GiB}}" \
     "${_mbx_bin}" gc >/dev/null 2>&1 || true
+  fi
+  # Ensure ONE lightweight background disk-watchdog loop runs per shared VM (self-healing every 90s).
+  local wd="${_mbx_root}/bin/vm-disk-watchdog.sh"
+  if [ -w "${_mbx_root}/bin" ] && command -v flock >/dev/null 2>&1; then
+    if [ ! -x "${wd}" ]; then
+      cat > "${wd}" <<'EOF_WD'
+#!/usr/bin/env bash
+set -u
+ROOT="${MBX_SHARED_ROOT:-/working_dir}"
+MBX="${ROOT}/.mbx/bin/mbx"
+ALLOW="${ROOT}/.mbx/live_allowlist.txt"
+exec 9>"${ROOT}/.mbx/vm_disk_watchdog.lock" || exit 0
+flock -n 9 || exit 0
+while true; do
+  find "${ROOT}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
+  [ -d "${ROOT}/.cargo/registry/cache" ] && find "${ROOT}/.cargo/registry/cache" -type f -name '*.crate' -mmin +60 -delete 2>/dev/null || true
+  for d in "${ROOT}"/c_*; do
+    [ -d "${d}" ] || continue
+    for sub in build/cargo/doc target/doc build/cov target/llvm-cov-target target/debug/incremental; do
+      if [ -d "${d}/${sub}" ] && [ -z "$(find "${d}/${sub}" -mmin -10 -print -quit 2>/dev/null)" ]; then
+        rm -rf --one-file-system --preserve-root=all "${d}/${sub}" 2>/dev/null || true
+      fi
+    done
+    find "${d}" -maxdepth 3 -name '*.profraw' -mmin +10 -delete 2>/dev/null || true
+  done
+  if [ -f "${ALLOW}" ] && [ -n "$(find "${ALLOW}" -mmin -120 -print -quit 2>/dev/null)" ]; then
+    cwds="$(readlink -f /proc/[0-9]*/cwd 2>/dev/null || true)"
+    for d in "${ROOT}"/c_*; do
+      [ -d "${d}" ] || continue
+      base="$(basename "${d}")"
+      grep -qxF "${base}" "${ALLOW}" 2>/dev/null && continue
+      printf '%s\n' "${cwds}" | grep -qF "${d}" && continue
+      [ -n "$(find "${d}" -mmin -15 -print -quit 2>/dev/null)" ] && continue
+      rm -rf --one-file-system --preserve-root=all "${d}" 2>/dev/null || true
+    done
+  fi
+  avail_kb="$(df -Pk "${ROOT}" 2>/dev/null | awk 'NR==2{print $4+0}')"
+  avail_inodes="$(df -Pi "${ROOT}" 2>/dev/null | awk 'NR==2{print $4+0}')"
+  if { [ "${avail_kb:-0}" -lt 8388608 ] || [ "${avail_inodes:-0}" -lt 150000 ]; } && [ -x "${MBX}" ]; then
+    MBX_CACHE_DIR="${ROOT}/.mbx/cache" MBX_GC_MAX_TOTAL_SIZE="1.5GiB" MBX_GC_MIN_FREE_SIZE="8GiB" "${MBX}" gc >/dev/null 2>&1 || true
+  fi
+  sleep 90
+done
+EOF_WD
+      chmod +x "${wd}" 2>/dev/null || true
+    fi
+    if ! flock -n "${_mbx_root}/vm_disk_watchdog.lock" true 2>/dev/null; then
+      : # already running
+    else
+      nohup "${wd}" >/dev/null 2>&1 </dev/null &
+    fi
   fi
 }
 zed_disk_guard() { mbx_disk_guard "$@"; }
@@ -230,8 +304,8 @@ if [ -x "${_mbx_bin}" ] && [ -x "${_mbx_shim_dir}/cargo" ]; then
   export MBX_SCHEDULER_PRESSURE=true
   export MBX_SCHEDULER_TESTS=true
   export MBX_GC_AUTO=true
-  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-2GiB}}"
-  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-7GiB}}"
+  export MBX_GC_MAX_TOTAL_SIZE="${MBX_MAX_SIZE:-${ZED_MBX_MAX_SIZE:-1.5GiB}}"
+  export MBX_GC_MIN_FREE_SIZE="${MBX_MIN_FREE:-${ZED_MBX_MIN_FREE:-8GiB}}"
   export MBX_GC_INTERVAL=30s
   export MBX_TARGET_SEED=true
   export MBX_TARGET_VIEWS=true

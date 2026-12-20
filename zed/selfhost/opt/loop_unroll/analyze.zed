@@ -1,0 +1,495 @@
+//! Fail-closed eligibility analysis and profitability sizing for counted `Theta` loop unrolling (`2x`/`4x`).
+//!
+//! Mirrors: crates/zed-opt/src/loop_unroll/analyze.rs in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Rejects any `@cryptosafe` function, inner `Theta`, side-effecting/allocating primitive, or unsupported
+//!   node kind.
+//! - Rejects any `Const`/`LoadParam`/`Prim` with `outputs.len != 1`, out-of-bounds `LoadParam`, or `Gamma`
+//!   whose branches fail arity/result-count or recursive purity checks.
+
+import span.types.{span_synthetic};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ZirModule,
+  zir_const_val,
+  zir_is_cryptosafe_func,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+import intern.interner.{SymId};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp, id_span_empty};
+
+/// Named numeric constants for counted loop unrolling profitability and safety bounds.
+local C = {
+  #maxBodyNodes -> 40,
+  #maxUnroll4Nodes -> 20,
+  #maxModuleGrowth -> 2048,
+  #maxGammaDepth -> 4,
+  #unrollFactor4 -> 4,
+  #unrollFactor2 -> 2,
+  #growthOverhead -> 24,
+};
+
+/// Returns the `4x` unroll factor constant.
+unroll_factor_4() -> int = C[#unrollFactor4];
+
+/// Configuration for profitability-guided counted `Theta` loop unrolling. Fields:
+/// - [enabled]: Master enable switch for loop unrolling.
+/// - [max_body_nodes]: Maximum ZIR node count eligible for unrolling.
+/// - [max_unroll4_nodes]: Maximum node count eligible for `4x` unrolling.
+/// - [max_module_growth_nodes]: Hard module-wide node growth budget.
+struct LoopUnrollConfig {
+  enabled: bool,
+  max_body_nodes: int,
+  max_unroll4_nodes: int,
+  max_module_growth_nodes: int,
+}
+
+/// Returns the default release configuration (`4x` for `<= 20` nodes, `2x` for `21..=40`).
+loop_unroll_config_release() -> LoopUnrollConfig = LoopUnrollConfig(
+  enabled: true,
+  max_body_nodes: C[#maxBodyNodes],
+  max_unroll4_nodes: C[#maxUnroll4Nodes],
+  max_module_growth_nodes: C[#maxModuleGrowth],
+);
+
+/// Returns a disabled no-op [LoopUnrollConfig].
+loop_unroll_config_disabled() -> LoopUnrollConfig = loop_unroll_config_release() with { enabled = false };
+
+/// Verified counted `Theta` unrolling candidate. Fields:
+/// - [func_root]: Function root region containing [region].
+/// - [region]: Enclosing region directly owning [theta].
+/// - [theta]: Original counted `Theta` node ID.
+/// - [body]: Body region of [theta].
+/// - [iv_slot]: Zero-based slot index of the unit-stride induction variable.
+/// - [bound]: Loop-invariant upper bound value.
+/// - [factor]: Selected unroll factor (`4` or `2`).
+struct UnrollCandidate {
+  func_root: RegionId,
+  region: RegionId,
+  theta: NodeId,
+  body: RegionId,
+  iv_slot: int,
+  bound: ValueId,
+  factor: int,
+}
+
+/// Result of scanning a module for unroll candidates. Fields:
+/// - [candidates]: Profitable verified [UnrollCandidate] list.
+/// - [inspected]: Total `Theta` loops inspected outside `@cryptosafe` functions.
+/// - [skipped]: Total `Theta` loops conservatively skipped.
+struct FindCandidatesOut { candidates: [UnrollCandidate], inspected: int, skipped: int }
+
+/// Fallback sentinel [Node] for total bounds-checked arena lookups.
+local empty_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Fallback sentinel [Region] for total bounds-checked arena lookups.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Fallback sentinel [FuncDef] for total bounds-checked arena lookups.
+local empty_func() -> FuncDef = FuncDef(
+  name: SymId(raw: 0),
+  body: 0,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Builds a map from SSA `ValueId` to its defining `NodeId` for `#nodeOutput` values.
+local build_def_map(m: ZirModule) -> Map(int, int) {
+  loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < m.values.len;
+    acc' = match m.values[i] else #outOfBounds -> #none {
+      #none -> acc,
+      vdef -> match vdef.origin { #nodeOutput(nid, _) -> acc.set(i, nid), _ -> acc },
+    };
+  }.acc
+}
+
+/// Pure, non-allocating, non-mutating primitives safe for counted loop unrolling.
+is_safe_unroll_prim(op: PrimOp) -> bool {
+  match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #neg -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    #bitXor -> true,
+    #bitNot -> true,
+    #shl -> true,
+    #shr -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #and -> true,
+    #or -> true,
+    #not -> true,
+    #arrayGet -> true,
+    #arrayLen -> true,
+    #bytesGet -> true,
+    #bytesLen -> true,
+    #strByteAt -> true,
+    #strByteLen -> true,
+    #recordGet(_) -> true,
+    #tupleGet(_) -> true,
+    _ -> false,
+  }
+}
+
+/// Fail-closed purity, layout, and node-count analysis for [rid] and nested `Gamma` branches. Returns
+/// `#some(total_nodes)` when every node is pure, non-allocating, and cloneable, else `#none`.
+analyze_pure_region(m: ZirModule, rid: RegionId, depth: int) -> #none | #some(int) {
+  if depth > C[#maxGammaDepth] || rid < 0 || rid >= m.regions.len { #none } else {
+    reg = m.regions[rid] else #outOfBounds -> empty_region();
+    st = loop i {
+      initial .ok = true;
+      initial .total = reg.nodes.len;
+      while ok && i < reg.nodes.len;
+      nid = get_int(reg.nodes, i, -1);
+      (ok', total') = check_node_pure(m, reg, nid, depth, total);
+    };
+    if st.ok { #some(st.total) } else { #none }
+  }
+}
+
+/// Validates one node's kind, output arity, param bounds, and nested `Gamma` branches.
+local check_node_pure(m: ZirModule, reg: Region, nid: NodeId, depth: int, base: int) -> (bool, int) {
+  if nid < 0 || nid >= m.nodes.len { (false, base) } else {
+    match (zir_node_inputs(m, nid), zir_node_outputs(m, nid)) {
+      (#some(ins), #some(outs)) -> {
+        node = m.nodes[nid] else #outOfBounds -> empty_node();
+        match node.kind {
+          #constVal(cid) -> (
+            outs.len == 1 && match zir_const_val(m, cid) { #some(_) -> true, #none -> false },
+            base,
+          ),
+          #loadParam(idx) -> (outs.len == 1 && idx >= 0 && idx < reg.params.len, base),
+          #prim(op) -> (is_safe_unroll_prim(op) && outs.len == 1, base),
+          #gamma(bspan) -> check_gamma_pure(m, bspan, ins.len, outs.len, depth, base),
+          _ -> (false, base),
+        }
+      },
+      _ -> (false, base),
+    }
+  }
+}
+
+/// Validates a `Gamma` node's inputs, multi-output count, and branch arities, summing branch node counts.
+local check_gamma_pure(m: ZirModule, bspan: IdSpan, in_len: int, out_len: int, depth: int, base: int) -> (
+  bool,
+  int,
+) {
+  if in_len <= 0 || out_len <= 0 { (false, base) } else {
+    match zir_region_pool_slice(m, bspan) {
+      #none -> (false, base),
+      #some(brs) -> if brs.len == 0 { (false, base) } else {
+        exp_params = in_len - 1;
+        st = loop j {
+          initial .ok = true;
+          initial .total = base;
+          while ok && j < brs.len;
+          br = get_int(brs, j, -1);
+          (ok', total') = if br < 0 || br >= m.regions.len { (false, total) } else {
+            breg = m.regions[br] else #outOfBounds -> empty_region();
+            if breg.params.len != exp_params || breg.results.len != out_len { (false, total) } else {
+              match analyze_pure_region(m, br, depth + 1) {
+                #none -> (false, total),
+                #some(c) -> (true, total + c),
+              }
+            }
+          };
+        };
+        (st.ok, st.total)
+      },
+    }
+  }
+}
+
+/// Resolves a `LoadParam` alias inside [body_reg] to its underlying region parameter `ValueId`.
+local resolve_param_alias(m: ZirModule, def_map: Map(int, int), body_reg: Region, val: ValueId) -> ValueId {
+  nid = def_map[val] else #notFound -> -1;
+  if nid < 0 || nid >= m.nodes.len { val } else {
+    node = m.nodes[nid] else #outOfBounds -> empty_node();
+    match node.kind {
+      #loadParam(idx) -> if idx >= 0 && idx < body_reg.params.len {
+        get_int(body_reg.params, idx, val)
+      } else { val },
+      _ -> val,
+    }
+  }
+}
+
+/// Returns `true` when [val] is defined by an integer constant `1`.
+local is_const_one(m: ZirModule, def_map: Map(int, int), val: ValueId) -> bool {
+  nid = def_map[val] else #notFound -> -1;
+  if nid < 0 || nid >= m.nodes.len { false } else {
+    node = m.nodes[nid] else #outOfBounds -> empty_node();
+    match node.kind {
+      #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(n)) -> n == 1, _ -> false },
+      _ -> false,
+    }
+  }
+}
+
+/// Finds index of [needle] in [xs], or `-1` if absent.
+local index_of_int(xs: [int], needle: int) -> int {
+  loop i {
+    initial .pos = -1;
+    while pos < 0 && i < xs.len;
+    pos' = if get_int(xs, i, -1) == needle { i } else { -1 };
+  }.pos
+}
+
+/// Resolves a loop-invariant upper bound value, rejecting values computed inside [body_reg].
+local resolve_invariant_bound(
+  m: ZirModule,
+  def_map: Map(int, int),
+  theta_ins: [ValueId],
+  body_reg: Region,
+  raw: ValueId,
+) -> #none | #some(ValueId) {
+  val = resolve_param_alias(m, def_map, body_reg, raw);
+  pos = index_of_int(body_reg.params, val);
+  if pos >= 0 {
+    if pos + 1 >= body_reg.results.len || pos >= theta_ins.len { #none } else {
+      next = resolve_param_alias(m, def_map, body_reg, get_int(body_reg.results, pos + 1, -1));
+      if next == val { #some(get_int(theta_ins, pos, -1)) } else { #none }
+    }
+  } else {
+    nid = def_map[val] else #notFound -> -1;
+    if nid >= 0 && contains_int(body_reg.nodes, nid) { #none } else { #some(val) }
+  }
+}
+
+/// Matches a unit-stride counted `Theta` (`iv' = iv + 1`, `cont = iv' < bound`).
+local match_unit_stride_counted(
+  m: ZirModule,
+  def_map: Map(int, int),
+  theta_ins: [ValueId],
+  body_reg: Region,
+) -> #none | #some((int, ValueId)) {
+  if body_reg.results.len == 0 { #none } else {
+    pred_val = get_int(body_reg.results, 0, -1);
+    pred_nid = def_map[pred_val] else #notFound -> -1;
+    if pred_nid < 0 || pred_nid >= m.nodes.len { #none } else {
+      pnode = m.nodes[pred_nid] else #outOfBounds -> empty_node();
+      match pnode.kind {
+        #prim(#lt) -> match zir_node_inputs(m, pred_nid) {
+          #some(c_ins) -> if c_ins.len != 2 { #none } else {
+            lhs = get_int(c_ins, 0, -1);
+            rhs = get_int(c_ins, 1, -1);
+            match resolve_invariant_bound(m, def_map, theta_ins, body_reg, rhs) {
+              #none -> #none,
+              #some(bound) -> find_unit_stride_slot(m, def_map, body_reg, lhs, bound),
+            }
+          },
+          #none -> #none,
+        },
+        _ -> #none,
+      }
+    }
+  }
+}
+
+/// Searches `body_reg.params` for the slot whose updated value equals [lhs] and increments by `1`.
+local find_unit_stride_slot(
+  m: ZirModule,
+  def_map: Map(int, int),
+  body_reg: Region,
+  lhs: ValueId,
+  bound: ValueId,
+) -> #none | #some((int, ValueId)) {
+  st = loop slot {
+    initial .found = -1;
+    while found < 0 && slot < body_reg.params.len;
+    p_iv = get_int(body_reg.params, slot, -1);
+    next_v = get_int(body_reg.results, slot + 1, -1);
+    found' = if slot + 1 < body_reg.results.len && next_v == lhs {
+      if is_unit_increment(m, def_map, body_reg, p_iv, next_v) { slot } else { -1 }
+    } else { -1 };
+  };
+  if st.found >= 0 { #some((st.found, bound)) } else { #none }
+}
+
+/// Returns `true` when [next_v] is `Add(p_iv, 1)` or `Add(1, p_iv)`.
+local is_unit_increment(
+  m: ZirModule,
+  def_map: Map(int, int),
+  body_reg: Region,
+  p_iv: ValueId,
+  next_v: ValueId,
+) -> bool {
+  add_nid = def_map[next_v] else #notFound -> -1;
+  if add_nid < 0 || add_nid >= m.nodes.len { false } else {
+    anode = m.nodes[add_nid] else #outOfBounds -> empty_node();
+    match anode.kind {
+      #prim(#add) -> match zir_node_inputs(m, add_nid) {
+        #some(a_ins) -> if a_ins.len != 2 { false } else {
+          a0 = resolve_param_alias(m, def_map, body_reg, get_int(a_ins, 0, -1));
+          a1 = resolve_param_alias(m, def_map, body_reg, get_int(a_ins, 1, -1));
+          a0 == p_iv && is_const_one(m, def_map, a1) || a1 == p_iv && is_const_one(m, def_map, a0)
+        },
+        #none -> false,
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Checks one `Theta` node for eligibility and growth budget, returning `(opt_cand, new_growth)`.
+local check_theta(
+  m: ZirModule,
+  def_map: Map(int, int),
+  func_root: RegionId,
+  region: RegionId,
+  theta: NodeId,
+  body: RegionId,
+  cfg: LoopUnrollConfig,
+  growth_used: int,
+) -> (#none | #some(UnrollCandidate), int) {
+  if body < 0 || body >= m.regions.len { (#none, growth_used) } else {
+    body_reg = m.regions[body] else #outOfBounds -> empty_region();
+    match analyze_pure_region(m, body, 0) {
+      #none -> (#none, growth_used),
+      #some(body_nodes) -> if body_nodes <= 0 || body_nodes > cfg.max_body_nodes {
+        (#none, growth_used)
+      } else {
+        match zir_node_inputs(m, theta) {
+          #none -> (#none, growth_used),
+          #some(theta_ins) -> match match_unit_stride_counted(m, def_map, theta_ins, body_reg) {
+            #none -> (#none, growth_used),
+            #some((iv_slot, bound)) -> {
+              factor = if body_nodes <= cfg.max_unroll4_nodes { C[#unrollFactor4] } else {
+                C[#unrollFactor2]
+              };
+              est = body_nodes * (factor + 1) + C[#growthOverhead];
+              if growth_used + est > cfg.max_module_growth_nodes { (#none, growth_used) } else {
+                cand = UnrollCandidate(func_root:, region:, theta:, body:, iv_slot:, bound:, factor:);
+                (#some(cand), growth_used + est)
+              }
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Scans all non-`@cryptosafe` functions in [m] and returns verified profitable unroll candidates.
+find_unroll_candidates(m: ZirModule, cfg: LoopUnrollConfig) -> FindCandidatesOut {
+  def_map = build_def_map(m);
+  st = loop fid {
+    initial .cands: [UnrollCandidate] = [];
+    initial .inspected = 0;
+    initial .skipped = 0;
+    initial .growth = 0;
+    while fid < m.funcs.len;
+    (cands', inspected', skipped', growth') = if zir_is_cryptosafe_func(m, fid) {
+      (cands, inspected, skipped, growth)
+    } else {
+      fdef = m.funcs[fid] else #outOfBounds -> empty_func();
+      scan_func_regions(m, def_map, fdef.body, cfg, cands, inspected, skipped, growth)
+    };
+  };
+  FindCandidatesOut(candidates: st.cands, inspected: st.inspected, skipped: st.skipped)
+}
+
+/// Walks regions reachable from [func_root] in worklist order collecting eligible `Theta` candidates.
+local scan_func_regions(
+  m: ZirModule,
+  def_map: Map(int, int),
+  func_root: RegionId,
+  cfg: LoopUnrollConfig,
+  cands0: [UnrollCandidate],
+  insp0: int,
+  skip0: int,
+  growth0: int,
+) -> ([UnrollCandidate], int, int, int) {
+  st = loop {
+    initial .stack = [func_root];
+    initial .cands = cands0;
+    initial .insp = insp0;
+    initial .skip = skip0;
+    initial .growth = growth0;
+    while stack.len > 0;
+    rid = get_int(stack, stack.len - 1, -1);
+    popped = stack.slice(0, stack.len - 1);
+    (stack', cands', insp', skip', growth') = if rid < 0 || rid >= m.regions.len {
+      (popped, cands, insp, skip, growth)
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> empty_region();
+      scan_region_nodes(m, def_map, func_root, rid, reg.nodes, cfg, popped, cands, insp, skip, growth)
+    };
+  };
+  (st.cands, st.insp, st.skip, st.growth)
+}
+
+/// Scans [nodes] in [rid], queueing nested `Gamma`/`Lambda` regions and checking `Theta` nodes.
+local scan_region_nodes(
+  m: ZirModule,
+  def_map: Map(int, int),
+  func_root: RegionId,
+  rid: RegionId,
+  nodes: [NodeId],
+  cfg: LoopUnrollConfig,
+  stack0: [RegionId],
+  cands0: [UnrollCandidate],
+  insp0: int,
+  skip0: int,
+  growth0: int,
+) -> ([RegionId], [UnrollCandidate], int, int, int) {
+  st = loop i {
+    initial .stack = stack0;
+    initial .cands = cands0;
+    initial .insp = insp0;
+    initial .skip = skip0;
+    initial .growth = growth0;
+    while i < nodes.len;
+    nid = get_int(nodes, i, -1);
+    (stack', cands', insp', skip', growth') = if nid < 0 || nid >= m.nodes.len {
+      (stack, cands, insp, skip, growth)
+    } else {
+      node = m.nodes[nid] else #outOfBounds -> empty_node();
+      match node.kind {
+        #theta(body) -> {
+          (opt_c, ng) = check_theta(m, def_map, func_root, rid, nid, body, cfg, growth);
+          match opt_c {
+            #some(c) -> (stack, cands.push(c), insp + 1, skip, ng),
+            #none -> (stack, cands, insp + 1, skip + 1, ng),
+          }
+        },
+        #gamma(bspan) -> match zir_region_pool_slice(m, bspan) {
+          #some(brs) -> (push_all_ints(stack, brs), cands, insp, skip, growth),
+          #none -> (stack, cands, insp, skip, growth),
+        },
+        #lambda(body, _, _) -> (stack.push(body), cands, insp, skip, growth),
+        _ -> (stack, cands, insp, skip, growth),
+      }
+    };
+  };
+  (st.stack, st.cands, st.insp, st.skip, st.growth)
+}
+
+/// Appends every element of [extra] onto [dst].
+local push_all_ints(dst: [int], extra: [int]) -> [int] {
+  loop i {
+    initial .acc = dst;
+    while i < extra.len;
+    acc' = acc.push(get_int(extra, i, -1));
+  }.acc
+}

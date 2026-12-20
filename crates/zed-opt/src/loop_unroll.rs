@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod clone;
 mod rewrite;
 #[cfg(test)]
 mod tests;

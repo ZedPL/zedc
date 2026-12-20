@@ -1,0 +1,481 @@
+//! RVSDG ZIR rewriter for counted `Theta` `2x`/`4x` loop unrolling with exact scalar remainder epilogue
+//! (`!has_bulk || i_mid < bound`).
+//!
+//! Mirrors: `crates/zed-opt/src/loop_unroll/rewrite.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import ds.bitset.{bitset_with_capacity};
+import opt.loop_unroll.analyze.{
+  LoopUnrollConfig,
+  UnrollCandidate,
+  find_unroll_candidates,
+  loop_unroll_config_release,
+  unroll_factor_4,
+};
+import opt.loop_unroll.clone.{
+  RegionSnap,
+  bind_param_pairs,
+  bind_value_pairs,
+  clone_region_nodes,
+  collect_facts,
+  remap_vals,
+  replace_uses_in_func,
+  snapshot_region,
+  splice_region_nodes,
+};
+import span.types.{Span, span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_create_region,
+  builder_finish,
+  builder_set_region_results,
+  param_spec_new,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_prim, builder_emit_theta};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_node_span};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.validate.{validate_module};
+
+/// Summary counters returned by counted loop unrolling.
+///
+/// ## Fields
+/// - [loops_inspected]: Total `Theta` loops inspected outside `@cryptosafe` functions.
+/// - [loops_unrolled_4x]: Counted `Theta` loops unrolled by `4x`.
+/// - [loops_unrolled_2x]: Counted `Theta` loops unrolled by `2x`.
+/// - [loops_skipped]: Loops conservatively skipped.
+/// - [nodes_added]: Net ZIR nodes added across all unrolled loops.
+struct LoopUnrollReport {
+  loops_inspected: int,
+  loops_unrolled_4x: int,
+  loops_unrolled_2x: int,
+  loops_skipped: int,
+  nodes_added: int,
+}
+
+/// Fallback sentinel [Region] for total bounds-checked arena lookups.
+local empty_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Fallback sentinel [UnrollCandidate] for total bounds-checked lookups.
+local empty_candidate() -> UnrollCandidate = UnrollCandidate(
+  func_root: 0,
+  region: 0,
+  theta: 0,
+  body: 0,
+  iv_slot: 0,
+  bound: 0,
+  factor: 2,
+);
+
+/// Wraps an existing [ZirModule] into a [ModuleBuilder] for incremental emission.
+local builder_from_existing(m: ZirModule) -> ModuleBuilder {
+  ModuleBuilder(module: m, keypath_seen: bitset_with_capacity(0), remap_seen: bitset_with_capacity(0))
+}
+
+/// Emits `iv + factor <= bound` inside [reg] and returns `(builder, cond_val)`.
+local emit_iv_plus_u_le_bound(
+  b: ModuleBuilder,
+  reg: RegionId,
+  iv: ValueId,
+  factor: int,
+  bound: ValueId,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ZirError) {
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bool);
+  r1 = builder_emit_const(b, reg, #int(factor), fi, span);
+  match r1 { #err(e) -> #err(e), (b1, _, u_val) -> emit_add_le(b1, reg, iv, u_val, bound, fi, fb, span) }
+}
+
+/// Helper emitting `iv + u_val` followed by `<= bound`.
+local emit_add_le(
+  b: ModuleBuilder,
+  reg: RegionId,
+  iv: ValueId,
+  u_val: ValueId,
+  bound: ValueId,
+  fi: EdgeFact,
+  fb: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ZirError) {
+  match builder_emit_prim(b, reg, #add, [iv, u_val], fi, span) {
+    #err(e) -> #err(e),
+    (b1, _, iv_u) -> match builder_emit_prim(b1, reg, #le, [iv_u, bound], fb, span) {
+      #err(e) -> #err(e),
+      (b2, _, cond) -> (b2, cond),
+    },
+  }
+}
+
+/// Emits `!has_bulk || mid_iv < bound` inside [reg] and returns `(builder, need_rem)`.
+local emit_need_rem_cond(
+  b: ModuleBuilder,
+  reg: RegionId,
+  has_bulk: ValueId,
+  mid_iv: ValueId,
+  bound: ValueId,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ZirError) {
+  fb = edge_fact_typed(#bool);
+  match builder_emit_prim(b, reg, #not, [has_bulk], fb, span) {
+    #err(e) -> #err(e),
+    (b1, _, not_bulk) -> emit_lt_or(b1, reg, not_bulk, mid_iv, bound, fb, span),
+  }
+}
+
+/// Helper emitting `mid_iv < bound` followed by `not_bulk || mid_lt`.
+local emit_lt_or(
+  b: ModuleBuilder,
+  reg: RegionId,
+  not_bulk: ValueId,
+  mid_iv: ValueId,
+  bound: ValueId,
+  fb: EdgeFact,
+  span: Span,
+) -> (ModuleBuilder, ValueId) | #err(ZirError) {
+  match builder_emit_prim(b, reg, #lt, [mid_iv, bound], fb, span) {
+    #err(e) -> #err(e),
+    (b1, _, mid_lt) -> match builder_emit_prim(b1, reg, #or, [not_bulk, mid_lt], fb, span) {
+      #err(e) -> #err(e),
+      (b2, _, need_rem) -> (b2, need_rem),
+    },
+  }
+}
+
+/// Sets region results for [tb] and emits a `Theta` node in [dst].
+local finish_theta_node(
+  b: ModuleBuilder,
+  dst: RegionId,
+  tb: RegionId,
+  res: [ValueId],
+  br_params: [ValueId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match builder_set_region_results(b, tb, res) {
+    #err(e) -> #err(e),
+    b1 -> match builder_emit_theta(b1, dst, tb, br_params, out_facts, span) {
+      #err(e) -> #err(e),
+      (b2, _, outs) -> (b2, outs),
+    },
+  }
+}
+
+/// Emits `U`-unrolled bulk `Theta` inside [dst].
+local emit_bulk_theta(
+  b: ModuleBuilder,
+  dst: RegionId,
+  br_params: [ValueId],
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  cand: UnrollCandidate,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match builder_create_region(b, #thetaBody, specs) {
+    #err(e) -> #err(e),
+    (b1, tb, tparams) -> emit_bulk_steps(b1, dst, tb, tparams, br_params, out_facts, body_snap, cand, span),
+  }
+}
+
+/// Clones `cand.factor` copies of `body_snap` into [tb] and finalizes the bulk `Theta`.
+local emit_bulk_steps(
+  b1: ModuleBuilder,
+  dst: RegionId,
+  tb: RegionId,
+  tparams: [ValueId],
+  br_params: [ValueId],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  cand: UnrollCandidate,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  unrolled = loop step {
+    initial .st: (ModuleBuilder, [ValueId]) | #err(ZirError) = (b1, tparams);
+    while step < cand.factor;
+    st' = match st {
+      #err(e) -> #err(e),
+      (cb, cur_state) -> {
+        vmap0 = bind_param_pairs(Map(), body_snap.params, cur_state);
+        match clone_region_nodes(cb, body_snap, tb, vmap0, cur_state) {
+          #err(e) -> #err(e),
+          (cb1, vmap1) -> (cb1, remap_vals(body_snap.results.slice(1, body_snap.results.len), vmap1)),
+        }
+      },
+    };
+  }.st;
+  match unrolled {
+    #err(e) -> #err(e),
+    (b2, final_state) -> finish_bulk_theta(b2, dst, tb, br_params, out_facts, final_state, cand, span),
+  }
+}
+
+/// Emits bulk `Theta` continuation predicate (`iv + factor <= bound`) and final `Theta` node.
+local finish_bulk_theta(
+  b: ModuleBuilder,
+  dst: RegionId,
+  tb: RegionId,
+  br_params: [ValueId],
+  out_facts: [EdgeFact],
+  cur_state: [ValueId],
+  cand: UnrollCandidate,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  iv = get_int(cur_state, cand.iv_slot, -1);
+  match emit_iv_plus_u_le_bound(b, tb, iv, cand.factor, cand.bound, span) {
+    #err(e) -> #err(e),
+    (b1, cont) -> {
+      res = loop i {
+        initial .acc = [cont];
+        while i < cur_state.len;
+        acc' = acc.push(get_int(cur_state, i, -1));
+      }.acc;
+      finish_theta_node(b1, dst, tb, res, br_params, out_facts, span)
+    },
+  }
+}
+
+/// Emits the exact 1x scalar remainder `Theta` inside [dst].
+local emit_scalar_theta(
+  b: ModuleBuilder,
+  dst: RegionId,
+  br_params: [ValueId],
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match builder_create_region(b, #thetaBody, specs) {
+    #err(e) -> #err(e),
+    (b1, tb, tparams) -> {
+      vmap0 = bind_param_pairs(Map(), body_snap.params, tparams);
+      match clone_region_nodes(b1, body_snap, tb, vmap0, tparams) {
+        #err(e) -> #err(e),
+        (b2, vmap1) -> finish_theta_node(
+          b2,
+          dst,
+          tb,
+          remap_vals(body_snap.results, vmap1),
+          br_params,
+          out_facts,
+          span,
+        ),
+      }
+    },
+  }
+}
+
+/// Creates a passthrough `GammaBranch` region returning its parameters unchanged.
+local emit_passthrough_branch(b: ModuleBuilder, specs: [ParamSpec]) -> (ModuleBuilder, RegionId)
+  | #err(ZirError) {
+  match builder_create_region(b, #gammaBranch, specs) {
+    #err(e) -> #err(e),
+    (b1, bf, bfp) -> match builder_set_region_results(b1, bf, bfp) { #err(e) -> #err(e), b2 -> (b2, bf) },
+  }
+}
+
+/// Creates a `GammaBranch` containing either the bulk or scalar remainder `Theta`.
+local emit_theta_branch(
+  b: ModuleBuilder,
+  cand: UnrollCandidate,
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  is_bulk: bool,
+  span: Span,
+) -> (ModuleBuilder, RegionId) | #err(ZirError) {
+  match builder_create_region(b, #gammaBranch, specs) {
+    #err(e) -> #err(e),
+    (b1, bt, btp) -> {
+      t_res = if is_bulk { emit_bulk_theta(b1, bt, btp, specs, out_facts, body_snap, cand, span) } else {
+        emit_scalar_theta(b1, bt, btp, specs, out_facts, body_snap, span)
+      };
+      match t_res {
+        #err(e) -> #err(e),
+        (b2, touts) -> match builder_set_region_results(b2, bt, touts) { #err(e) -> #err(e), b3 -> (b3, bt) },
+      }
+    },
+  }
+}
+
+/// Emits a guarded passthrough-or-theta `Gamma` (bulk when [is_bulk] else scalar remainder).
+local emit_guard_gamma(
+  b: ModuleBuilder,
+  cand: UnrollCandidate,
+  cond: ValueId,
+  ins: [ValueId],
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  is_bulk: bool,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match emit_passthrough_branch(b, specs) {
+    #err(e) -> #err(e),
+    (b1, bf) -> match emit_theta_branch(b1, cand, specs, out_facts, body_snap, is_bulk, span) {
+      #err(e) -> #err(e),
+      (b2, bt) -> match builder_emit_gamma(b2, cand.region, cond, ins, [bf, bt], out_facts, span) {
+        #err(e) -> #err(e),
+        (b3, _, gouts) -> (b3, gouts),
+      },
+    },
+  }
+}
+
+/// Emits the guarded bulk `Gamma(i + U <= bound)` and remainder `Gamma(!has_bulk || mid_iv < bound)`.
+local emit_bulk_and_rem(
+  b: ModuleBuilder,
+  cand: UnrollCandidate,
+  theta_ins: [ValueId],
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  init_iv = get_int(theta_ins, cand.iv_slot, -1);
+  match emit_iv_plus_u_le_bound(b, cand.region, init_iv, cand.factor, cand.bound, span) {
+    #err(e) -> #err(e),
+    (b1, has_bulk) -> emit_bulk_then_rem(b1, cand, has_bulk, theta_ins, specs, out_facts, body_snap, span),
+  }
+}
+
+/// Emits the bulk `Gamma`, then computes `need_rem` and emits the remainder `Gamma`.
+local emit_bulk_then_rem(
+  b: ModuleBuilder,
+  cand: UnrollCandidate,
+  has_bulk: ValueId,
+  theta_ins: [ValueId],
+  specs: [ParamSpec],
+  out_facts: [EdgeFact],
+  body_snap: RegionSnap,
+  span: Span,
+) -> (ModuleBuilder, [ValueId]) | #err(ZirError) {
+  match emit_guard_gamma(b, cand, has_bulk, theta_ins, specs, out_facts, body_snap, true, span) {
+    #err(e) -> #err(e),
+    (b1, mid_vals) -> {
+      mid_iv = get_int(mid_vals, cand.iv_slot, -1);
+      match emit_need_rem_cond(b1, cand.region, has_bulk, mid_iv, cand.bound, span) {
+        #err(e) -> #err(e),
+        (b2, need_rem) -> emit_guard_gamma(
+          b2,
+          cand,
+          need_rem,
+          mid_vals,
+          specs,
+          out_facts,
+          body_snap,
+          false,
+          span,
+        ),
+      }
+    },
+  }
+}
+
+/// Unrolls a single verified [UnrollCandidate] inside [m].
+local unroll_one(m: ZirModule, cand: UnrollCandidate) -> ZirModule | #err(ZirError) {
+  span = match zir_node_span(m, cand.theta) { #some(s) -> s, #none -> span_synthetic() };
+  theta_ins = match zir_node_inputs(m, cand.theta) { #some(xs) -> xs, #none -> [] };
+  theta_outs = match zir_node_outputs(m, cand.theta) { #some(xs) -> xs, #none -> [] };
+  out_facts = collect_facts(m, theta_outs);
+  specs = loop i {
+    initial .acc: [ParamSpec] = [];
+    while i < out_facts.len;
+    acc' = acc.push(param_spec_new(out_facts[i] else #outOfBounds -> edge_fact_unknown()));
+  }.acc;
+  body_snap = snapshot_region(m, cand.body);
+  prev_len = if cand.region >= 0 && cand.region < m.regions.len {
+    (m.regions[cand.region] else #outOfBounds -> empty_region()).nodes.len
+  } else { 0 };
+  match emit_bulk_and_rem(builder_from_existing(m), cand, theta_ins, specs, out_facts, body_snap, span) {
+    #err(e) -> #err(e),
+    (b1, final_vals) -> {
+      m1 = splice_region_nodes(builder_finish(b1), cand.region, cand.theta, prev_len);
+      replace_uses_in_func(m1, cand.func_root, bind_value_pairs(Map(), theta_outs, final_vals))
+    },
+  }
+}
+
+/// Applies all verified [candidates] to [m], updating [report] counts.
+apply_unroll_candidates(m: ZirModule, candidates: [UnrollCandidate], report: LoopUnrollReport) -> (
+  ZirModule,
+  LoopUnrollReport,
+)
+  | #err(ZirError) {
+  loop i {
+    initial .st: (ZirModule, LoopUnrollReport) | #err(ZirError) = (m, report);
+    while i < candidates.len;
+    st' = match st {
+      #err(e) -> #err(e),
+      (cur_m, cur_rep) -> {
+        cand = candidates[i] else #outOfBounds -> empty_candidate();
+        match unroll_one(cur_m, cand) {
+          #err(e) -> #err(e),
+          nm -> {
+            nrep = if cand.factor == unroll_factor_4() {
+              cur_rep with { loops_unrolled_4x = cur_rep.loops_unrolled_4x + 1 }
+            } else { cur_rep with { loops_unrolled_2x = cur_rep.loops_unrolled_2x + 1 } };
+            (nm, nrep)
+          },
+        }
+      },
+    };
+  }.st
+}
+
+/// Returns an empty default [LoopUnrollReport].
+loop_unroll_report_empty() -> LoopUnrollReport = LoopUnrollReport(
+  loops_inspected: 0,
+  loops_unrolled_4x: 0,
+  loops_unrolled_2x: 0,
+  loops_skipped: 0,
+  nodes_added: 0,
+);
+
+/// Returns `true` if at least one `Theta` loop was unrolled in [rep].
+loop_unroll_report_changed(rep: LoopUnrollReport) -> bool = rep.loops_unrolled_4x > 0
+  || rep.loops_unrolled_2x > 0;
+
+/// Core unrolling driver shared by validated and validating entry points.
+local run_unroll_core(m: ZirModule, cfg: LoopUnrollConfig) -> (ZirModule, LoopUnrollReport) | #err(ZirError) {
+  before_nodes = m.nodes.len;
+  found = find_unroll_candidates(m, cfg);
+  rep0 = LoopUnrollReport(
+    loops_inspected: found.inspected,
+    loops_unrolled_4x: 0,
+    loops_unrolled_2x: 0,
+    loops_skipped: found.skipped,
+    nodes_added: 0,
+  );
+  if found.candidates.len == 0 { (m, rep0) } else {
+    match apply_unroll_candidates(m, found.candidates, rep0) {
+      #err(e) -> #err(e),
+      (m1, rep1) -> match validate_module(m1) {
+        #err(e) -> #err(e),
+        #ok -> {
+          added = if m1.nodes.len > before_nodes { m1.nodes.len - before_nodes } else { 0 };
+          (m1, rep1 with { nodes_added = added })
+        },
+      },
+    }
+  }
+}
+
+/// Unrolls eligible counted `Theta` loops in [m] with `2x`/`4x` bulk loops and exact scalar remainder
+/// epilogues, validating ZIR before and after.
+unroll_counted_loops_pass(m: ZirModule, cfg: LoopUnrollConfig) -> (ZirModule, LoopUnrollReport)
+  | #err(ZirError) {
+  match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> if !cfg.enabled { (m, loop_unroll_report_empty()) } else { run_unroll_core(m, cfg) },
+  }
+}
+
+/// Convenience entry point for already-validated middle-end modules using `loop_unroll_config_release()`,
+/// failing closed (leaving [m] untouched) on any internal error.
+unroll_counted_loops_validated_pass(m: ZirModule) -> (ZirModule, LoopUnrollReport) {
+  cfg = loop_unroll_config_release();
+  match run_unroll_core(m, cfg) { #err(_) -> (m, loop_unroll_report_empty()), ok -> ok }
+}

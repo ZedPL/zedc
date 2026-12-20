@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::Id;
 use zed_hash::FxHashMap;
 use zed_num::Int;
 use zed_zir::{
@@ -88,14 +87,9 @@ pub(super) fn find_unroll_candidates(
 
 fn build_def_map(module: &ZirModule) -> FxHashMap<ValueId, NodeId> {
     let mut map = FxHashMap::default();
-    for raw in 0..module.values.len() {
-        if let Ok(u) = u32::try_from(raw) {
-            let vid = ValueId::from_u32(u);
-            if let Some(vdef) = module.values.get(vid)
-                && let ValueOrigin::NodeOutput { node, .. } = vdef.origin
-            {
-                map.insert(vid, node);
-            }
+    for (vid, vdef) in module.values.iter_enumerated() {
+        if let ValueOrigin::NodeOutput { node, .. } = vdef.origin {
+            map.insert(vid, node);
         }
     }
     map
@@ -120,7 +114,7 @@ fn check_theta(
     if body_nodes == 0 || body_nodes > cfg.max_body_nodes {
         return None;
     }
-    if !is_pure_non_allocating_region(module, body, 0) {
+    if !is_pure_non_allocating_region(module, body) {
         return None;
     }
     let theta_ins = module.node_inputs(theta)?;
@@ -149,57 +143,60 @@ fn check_theta(
 }
 
 fn count_region_nodes(module: &ZirModule, rid: RegionId, depth: usize) -> Option<usize> {
-    if depth > 4 {
-        return None;
-    }
-    let reg = module.regions.get(rid)?;
+    let reg = (depth <= 4).then(|| module.regions.get(rid)).flatten()?;
     let mut total = reg.nodes.len();
     for &nid in &reg.nodes {
-        match module.nodes.get(nid).map(|n| n.kind)? {
-            NodeKind::Gamma { branches } => {
+        match module.nodes.get(nid).map(|n| n.kind) {
+            Some(NodeKind::Gamma { branches }) => {
                 for &br in module.gamma_branches(branches).unwrap_or(&[]) {
                     total = total.saturating_add(count_region_nodes(module, br, depth + 1)?);
                 }
             }
-            NodeKind::Theta { .. }
-            | NodeKind::Apply { .. }
-            | NodeKind::PortCall { .. }
-            | NodeKind::Lambda { .. }
-            | NodeKind::ElseHandle { .. }
-            | NodeKind::ParBool { .. }
-            | NodeKind::ParFork { .. }
-            | NodeKind::DagSchedule { .. } => return None,
-            _ => {}
+            Some(
+                NodeKind::Theta { .. }
+                | NodeKind::Apply { .. }
+                | NodeKind::PortCall { .. }
+                | NodeKind::Lambda { .. }
+                | NodeKind::ElseHandle { .. }
+                | NodeKind::ParBool { .. }
+                | NodeKind::ParFork { .. }
+                | NodeKind::DagSchedule { .. },
+            )
+            | None => return None,
+            Some(_) => {}
         }
     }
     Some(total)
 }
 
-fn is_pure_non_allocating_region(module: &ZirModule, rid: RegionId, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let Some(reg) = module.regions.get(rid) else {
-        return false;
-    };
-    for &nid in &reg.nodes {
-        match module.nodes.get(nid).map(|n| n.kind) {
-            Some(NodeKind::Const(_) | NodeKind::LoadParam { .. }) => {}
-            Some(NodeKind::Prim(op)) if is_safe_unroll_prim(op) => {}
-            Some(NodeKind::Gamma { branches }) => {
-                let brs = module.gamma_branches(branches).unwrap_or(&[]);
-                if brs.is_empty()
-                    || !brs
-                        .iter()
-                        .all(|&b| is_pure_non_allocating_region(module, b, depth + 1))
-                {
-                    return false;
+fn is_pure_non_allocating_region(module: &ZirModule, rid: RegionId) -> bool {
+    module.regions.get(rid).is_some_and(|reg| {
+        reg.nodes.iter().all(|&nid| {
+            let outs = module.node_outputs(nid).unwrap_or(&[]);
+            let ins = module.node_inputs(nid).unwrap_or(&[]);
+            match module.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::Const(cid)) => outs.len() == 1 && module.const_val(cid).is_some(),
+                Some(NodeKind::LoadParam { index }) => {
+                    outs.len() == 1 && (index as usize) < reg.params.len()
                 }
+                Some(NodeKind::Prim(op)) if is_safe_unroll_prim(op) => outs.len() == 1,
+                Some(NodeKind::Gamma { branches }) => {
+                    let brs = module.gamma_branches(branches).unwrap_or(&[]);
+                    !ins.is_empty()
+                        && !outs.is_empty()
+                        && !brs.is_empty()
+                        && brs.iter().all(|&b| {
+                            module.regions.get(b).is_some_and(|b_reg| {
+                                b_reg.params.len() == ins.len() - 1
+                                    && b_reg.results.len() == outs.len()
+                                    && is_pure_non_allocating_region(module, b)
+                            })
+                        })
+                }
+                _ => false,
             }
-            _ => return false,
-        }
-    }
-    true
+        })
+    })
 }
 
 /// Pure, non-allocating, non-mutating scalar/reduction/read primitives safe for
@@ -253,13 +250,15 @@ fn resolve_param_alias(
 }
 
 fn is_const_one(module: &ZirModule, def_map: &FxHashMap<ValueId, NodeId>, val: ValueId) -> bool {
-    let Some(&nid) = def_map.get(&val) else {
-        return false;
-    };
-    let Some(NodeKind::Const(cid)) = module.nodes.get(nid).map(|n| n.kind) else {
-        return false;
-    };
-    matches!(module.const_val(cid), Some(ConstVal::Int(n)) if *n == Int::from(1))
+    def_map
+        .get(&val)
+        .and_then(|&nid| module.nodes.get(nid))
+        .is_some_and(|n| match n.kind {
+            NodeKind::Const(cid) => {
+                matches!(module.const_val(cid), Some(ConstVal::Int(k)) if *k == Int::from(1))
+            }
+            _ => false,
+        })
 }
 
 fn match_unit_stride_counted(
@@ -268,31 +267,33 @@ fn match_unit_stride_counted(
     theta_ins: &[ValueId],
     body_reg: &Region,
 ) -> Option<(usize, ValueId)> {
-    let pred_val = *body_reg.results.first()?;
-    let pred_nid = *def_map.get(&pred_val)?;
-    if module.nodes.get(pred_nid)?.kind != NodeKind::Prim(PrimOp::Lt) {
-        return None;
-    }
-    let c_ins = module.node_inputs(pred_nid)?;
-    if c_ins.len() != 2 {
-        return None;
-    }
-    let bound = resolve_invariant_bound(module, def_map, theta_ins, body_reg, c_ins[1])?;
+    let pred_nid = *body_reg.results.first().and_then(|v| def_map.get(v))?;
+    let c_ins = match (
+        module.nodes.get(pred_nid).map(|n| n.kind),
+        module.node_inputs(pred_nid),
+    ) {
+        (Some(NodeKind::Prim(PrimOp::Lt)), Some([lhs, rhs])) => (*lhs, *rhs),
+        _ => return None,
+    };
+    let bound = resolve_invariant_bound(module, def_map, theta_ins, body_reg, c_ins.1)?;
     for (slot, &p_iv) in body_reg.params.iter().enumerate() {
-        let next_v = *body_reg.results.get(slot + 1)?;
-        if next_v != c_ins[0] {
+        let Some(&next_v) = body_reg.results.get(slot + 1) else {
+            continue;
+        };
+        if next_v != c_ins.0 {
             continue;
         }
-        let add_nid = *def_map.get(&next_v)?;
-        if module.nodes.get(add_nid)?.kind != NodeKind::Prim(PrimOp::Add) {
+        let Some(&add_nid) = def_map.get(&next_v) else {
             continue;
-        }
-        let a_ins = module.node_inputs(add_nid)?;
-        if a_ins.len() != 2 {
+        };
+        let (Some(NodeKind::Prim(PrimOp::Add)), Some([raw0, raw1])) = (
+            module.nodes.get(add_nid).map(|n| n.kind),
+            module.node_inputs(add_nid),
+        ) else {
             continue;
-        }
-        let a0 = resolve_param_alias(module, def_map, body_reg, a_ins[0]);
-        let a1 = resolve_param_alias(module, def_map, body_reg, a_ins[1]);
+        };
+        let a0 = resolve_param_alias(module, def_map, body_reg, *raw0);
+        let a1 = resolve_param_alias(module, def_map, body_reg, *raw1);
         let unit_step = (a0 == p_iv && is_const_one(module, def_map, a1))
             || (a1 == p_iv && is_const_one(module, def_map, a0));
         if unit_step {
