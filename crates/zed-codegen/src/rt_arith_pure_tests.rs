@@ -398,3 +398,67 @@ fn pure_str_eq_covers_equal_unequal_same_word_and_errors() {
         let _ = ctx.heap.dec_rc(s3);
     }
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "unit-testing >128-bit BigInt and zero-alloc i128 pure paths"
+)]
+fn pure_int_shims_cover_i128_zero_alloc_and_wide_bigint_fallbacks() {
+    let mut ctx = RtContext::new(64);
+    let (at, tm, i0, im1) = (atoms(), Word::atom(101), Word::int(0), Word::int(-1));
+    let p135 = Int::from(2_i64).pow_checked(&Int::from(135), 256).unwrap();
+    let big = int_to_word(&mut ctx, &p135);
+    let bneg = int_to_word(&mut ctx, &p135.neg());
+    let m64 = int_to_word(
+        &mut ctx,
+        &Int::from_bigint((num_bigint::BigInt::from(1u8) << 64) - 1u8),
+    );
+    // SAFETY: `ctx`, `at`, and all words are live in `ctx.heap`.
+    unsafe {
+        let bit = zed_jit_prim_int_bit_pure;
+        assert_eq!(
+            call(bit, &mut ctx, 19, &at, m64, Word::int(255)),
+            Word::int(255)
+        );
+        for (f, op) in [
+            (zed_jit_prim_int_addsub_pure as BinShim, 1),
+            (zed_jit_prim_int_addsub_pure, 2),
+            (zed_jit_prim_int_mul_pure, 3),
+            (zed_jit_prim_int_divmod_pure, 4),
+            (zed_jit_prim_int_divmod_pure, 5),
+            (bit, 19),
+            (bit, 20),
+            (bit, 21),
+        ] {
+            let out = call(f, &mut ctx, op, &at, big, big);
+            if out.is_heap_ptr() {
+                ctx.heap.dec_rc(out).unwrap();
+            }
+        }
+        assert_eq!(
+            call(bit, &mut ctx, 23, &at, big, im1),
+            Word::atom(at.invalid)
+        );
+        assert_eq!(
+            call(bit, &mut ctx, 24, &at, big, im1),
+            Word::atom(at.invalid)
+        );
+        for op in [23, 24] {
+            let w = call(bit, &mut ctx, op, &at, big, Word::int(2));
+            assert!(w.is_heap_ptr());
+            ctx.heap.dec_rc(w).unwrap();
+        }
+        assert_eq!(call(bit, &mut ctx, 24, &at, big, Word::int(500)), i0);
+        assert_eq!(call(bit, &mut ctx, 24, &at, bneg, Word::int(500)), im1);
+        assert_eq!(call(bit, &mut ctx, 99, &at, big, big), tm);
+        assert_eq!(
+            call(zed_jit_prim_int_ord_pure, &mut ctx, 11, &at, bneg, big),
+            Word::bool(true)
+        );
+        for w in [big, bneg, m64] {
+            ctx.heap.dec_rc(w).unwrap();
+        }
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

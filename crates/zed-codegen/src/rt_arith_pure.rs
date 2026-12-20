@@ -10,7 +10,11 @@ use zed_num::{CanonF32, DEFAULT_POW_MAX_BITS, Int, NumError};
 use zed_rt::{RtContext, Word, builtin_atom, tag};
 
 use crate::abi_map::{AtomTable, F32_OP_FLAG, INTERNAL_RAT_TAG};
-use crate::rt_arith::{int_to_word_with_atom, word_to_int};
+use crate::rt_arith::{i128_to_word_with_atom, int_to_word_with_atom, word_to_i128, word_to_int};
+use crate::rt_arith_fast::{FastI128Res, try_eval_i128_binary};
+use crate::rt_bigint::{
+    try_fast_int_addsub, try_fast_int_cmp, try_fast_int_divmod, try_fast_int_mul,
+};
 use crate::rt_cmp::is_rope;
 use crate::rt_shims::{atoms_ref, ctx_mut, or_atom, user_atom_id_of};
 
@@ -71,6 +75,15 @@ pub(crate) unsafe fn eval_int_bit_core(
             24 if (0..SHIFT_BITS_LIMIT).contains(&y) => return Word::int(x >> (y as u32)),
             _ => {}
         }
+    }
+    // SAFETY: Caller guarantees `a` and `b` are live words in `c.heap`.
+    if let (Some(x), Some(y)) = (unsafe { word_to_i128(c, a) }, unsafe { word_to_i128(c, b) })
+        && let Some(res) = try_eval_i128_binary(base_op, at, x, y)
+    {
+        return match res {
+            FastI128Res::Word(w) => w,
+            FastI128Res::Int(v) => i128_to_word_with_atom(c, v, at.alloc_failed),
+        };
     }
     // SAFETY: Caller guarantees `a` and `b` are live words in `c.heap`.
     let (Some(x), Some(y)) = (unsafe { word_to_int(c, a) }, unsafe { word_to_int(c, b) }) else {
@@ -185,25 +198,12 @@ pure_bin_shim!(
     zed_jit_prim_int_addsub_pure,
     |c, op, at, a, b| {
         let base_op = op & !F32_OP_FLAG;
-        if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
-            let fast = match base_op {
-                1 => x.checked_add(y),
-                2 => x.checked_sub(y),
-                _ => return Word::atom(at.type_mismatch),
-            };
-            if let Some(v) = fast {
-                return Word::int(v);
-            }
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(FastI128Res::Int(v)) = try_eval_i128_binary(base_op, at, x, y)
+        {
+            return i128_to_word_with_atom(c, v, at.alloc_failed);
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let out = match base_op {
-            1 => x.add(&y),
-            2 => x.sub(&y),
-            _ => return Word::atom(at.type_mismatch),
-        };
-        int_to_word_with_atom(c, &out, at.alloc_failed)
+        try_fast_int_addsub(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 );
 
@@ -211,15 +211,12 @@ pure_bin_shim!(
     "Pure `Int` multiply (`3`) without `merge_failure_words`.",
     zed_jit_prim_int_mul_pure,
     |c, _op, at, a, b| {
-        if let (Some(x), Some(y)) = (a.as_int(), b.as_int())
-            && let Some(v) = x.checked_mul(y)
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(prod) = x.checked_mul(y)
         {
-            return Word::int(v);
+            return i128_to_word_with_atom(c, prod, at.alloc_failed);
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        int_to_word_with_atom(c, &x.mul(&y), at.alloc_failed)
+        try_fast_int_mul(c, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 );
 
@@ -227,18 +224,16 @@ pure_bin_shim!(
     "Pure `Int` div (`4`) / mod (`5`) without `merge_failure_words`.",
     zed_jit_prim_int_divmod_pure,
     |c, op, at, a, b| {
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let res = match op & !F32_OP_FLAG {
-            4 => x.div_euclid(&y),
-            5 => x.rem_positive(&y),
-            _ => return Word::atom(at.type_mismatch),
-        };
-        match res {
-            Ok(v) => int_to_word_with_atom(c, &v, at.alloc_failed),
-            Err(_) => Word::atom(at.div_by_zero),
+        let base_op = op & !F32_OP_FLAG;
+        if let (Some(x), Some(y)) = (word_to_i128(c, a), word_to_i128(c, b))
+            && let Some(res) = try_eval_i128_binary(base_op, at, x, y)
+        {
+            return match res {
+                FastI128Res::Word(w) => w,
+                FastI128Res::Int(v) => i128_to_word_with_atom(c, v, at.alloc_failed),
+            };
         }
+        try_fast_int_divmod(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 );
 
@@ -258,13 +253,8 @@ pure_bin_shim!(
     "Pure `Int` ordering (`11..=14`) without `merge_failure_words`.",
     zed_jit_prim_int_ord_pure,
     |c, op, at, a, b| {
-        let ord = if let (Some(x), Some(y)) = (a.as_int(), b.as_int()) {
-            x.cmp(&y)
-        } else {
-            let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-                return Word::atom(at.type_mismatch);
-            };
-            x.cmp(&y)
+        let Some(ord) = try_fast_int_cmp(c, a, b) else {
+            return Word::atom(at.type_mismatch);
         };
         let hit = match op & !F32_OP_FLAG {
             11 => ord.is_lt(),
