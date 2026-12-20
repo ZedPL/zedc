@@ -1,0 +1,294 @@
+//! Pure-Zed Trusting-Trust stepping-stone ledger parser and fail-closed chain verifier.
+//!
+//! Validates pipe-delimited `bootstrap-step-N` ledger lines anchored at `rust-bootstrap-v0.1`:
+//! `tag|parent_tag|parent_blake3|fixpoint_sha256|fixpoint_blake3|ddc_b_sha256|ddc_b_blake3|summary|cmd`
+//!
+//! Error codes (`0 = OK`): 1 = invalid genesis tag or genesis digest 2 = empty ledger (zero stepping stones)
+//! 3 = malformed record (wrong pipe-field count) 4 = non-monotonic or invalid `bootstrap-step-N` tag 5 =
+//! broken parent link (`parent_tag` or `parent_blake3` mismatch) 6 = malformed or all-zero 64-hex SHA-256 /
+//! BLAKE3 digest 7 = Wheeler DDC divergence (`fixpoint != ddc_stage2_b` in SHA-256 or BLAKE3) 8 = empty
+//! summary or non-hermetic rebuild command (missing `SOURCE_DATE_EPOCH=0`)
+
+import digest.{
+  AttDigest256,
+  att_byte_at,
+  att_dig_eq,
+  att_dig_nonzero,
+  att_find_byte,
+  att_has_sde0,
+  att_is_nonzero_hex64,
+  att_parse_hex64_span,
+  att_parse_step_tag,
+  att_parse_step_tag_num,
+  att_seal_combine,
+  att_span_eq,
+  att_spans_equal,
+  att_valid_rust_genesis_tag,
+  att_zero_digest,
+};
+
+/// Structured result of verifying a stepping-stone ledger against its Rust genesis anchor.
+struct LedgerAttestation {
+  ok: bool,
+  verified_steps: int,
+  error_code: int,
+  failed_step: int,
+  tip_sha256: AttDigest256,
+  tip_blake3: AttDigest256,
+  chain_seal: AttDigest256,
+}
+
+/// Internal byte-offset boundaries for a single 9-field pipe-delimited stepping-stone line.
+local struct StepFields { ok: bool, p0: int, p1: int, p2: int, p3: int, p4: int, p5: int, p6: int, p7: int }
+
+/// Internal per-step validation result.
+local struct StepCheckResult { ok: bool, error_code: int, fix_sha: AttDigest256, fix_b3: AttDigest256 }
+
+local LEDGER_C = {
+  #pipe -> 124,
+  #lf -> 10,
+  #cr -> 13,
+  #hash -> 35,
+  #hexLen -> 64,
+  #errGenesis -> 1,
+  #errEmpty -> 2,
+  #errFormat -> 3,
+  #errStepMono -> 4,
+  #errParentLink -> 5,
+  #errDigest -> 6,
+  #errDdcDiverge -> 7,
+  #errHermetic -> 8,
+  #stepMask -> 16383,
+  #offMask -> 16777215,
+};
+
+/// Constructs a failed `LedgerAttestation` with zeroed digests.
+local att_ledger_fail(code: int, step: int, verified: int) -> LedgerAttestation = {
+  ok: false,
+  verified_steps: verified,
+  error_code: code,
+  failed_step: step,
+  tip_sha256: att_zero_digest(),
+  tip_blake3: att_zero_digest(),
+  chain_seal: att_zero_digest(),
+};
+
+/// Constructs a failed internal `StepCheckResult`.
+local att_step_fail(code: int) -> StepCheckResult = {
+  ok: false,
+  error_code: code,
+  fix_sha: att_zero_digest(),
+  fix_b3: att_zero_digest(),
+};
+
+/// Splits `buf[lo..hi]` into exactly 9 pipe-delimited fields (8 `|` separators).
+local att_split_step_fields(buf: Bytes, lo: int, hi: int) -> StepFields {
+  p0 = att_find_byte(buf, lo, hi, LEDGER_C[#pipe]);
+  p1 = if p0 >= 0 then att_find_byte(buf, p0 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p2 = if p1 >= 0 then att_find_byte(buf, p1 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p3 = if p2 >= 0 then att_find_byte(buf, p2 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p4 = if p3 >= 0 then att_find_byte(buf, p3 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p5 = if p4 >= 0 then att_find_byte(buf, p4 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p6 = if p5 >= 0 then att_find_byte(buf, p5 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p7 = if p6 >= 0 then att_find_byte(buf, p6 + 1, hi, LEDGER_C[#pipe]) else -1;
+  extra = if p7 >= 0 then att_find_byte(buf, p7 + 1, hi, LEDGER_C[#pipe]) else -1;
+  { ok: p7 >= 0 && extra < 0, p0: p0, p1: p1, p2: p2, p3: p3, p4: p4, p5: p5, p6: p6, p7: p7 }
+}
+
+/// Validates digests, Wheeler DDC bit-identity, summary, and hermetic command for one step.
+local att_validate_step_digests(
+  buf: Bytes,
+  f: StepFields,
+  hi: int,
+  expected_parent_b3: AttDigest256,
+) -> StepCheckResult {
+  par_b3 = att_parse_hex64_span(buf, f.p1 + 1, f.p2);
+  fix_sha = att_parse_hex64_span(buf, f.p2 + 1, f.p3);
+  fix_b3 = att_parse_hex64_span(buf, f.p3 + 1, f.p4);
+  ddc_sha = att_parse_hex64_span(buf, f.p4 + 1, f.p5);
+  ddc_b3 = att_parse_hex64_span(buf, f.p5 + 1, f.p6);
+  digs_ok = par_b3.ok
+    && fix_sha.ok
+    && fix_b3.ok
+    && ddc_sha.ok
+    && ddc_b3.ok
+    && att_dig_nonzero(par_b3.dig)
+    && att_dig_nonzero(fix_sha.dig)
+    && att_dig_nonzero(fix_b3.dig)
+    && att_dig_nonzero(ddc_sha.dig)
+    && att_dig_nonzero(ddc_b3.dig);
+  if !digs_ok { att_step_fail(LEDGER_C[#errDigest]) } else if !att_dig_eq(par_b3.dig, expected_parent_b3) {
+    att_step_fail(LEDGER_C[#errParentLink])
+  } else if !att_dig_eq(fix_sha.dig, ddc_sha.dig) || !att_dig_eq(fix_b3.dig, ddc_b3.dig) {
+    att_step_fail(LEDGER_C[#errDdcDiverge])
+  } else if f.p7 <= f.p6 + 1 || !att_has_sde0(buf, f.p7 + 1, hi) {
+    att_step_fail(LEDGER_C[#errHermetic])
+  } else { { ok: true, error_code: 0, fix_sha: fix_sha.dig, fix_b3: fix_b3.dig } }
+}
+
+/// Validates a single non-empty ledger line against expected step index and parent tag/digest.
+local att_check_step_line(
+  buf: Bytes,
+  lo: int,
+  hi: int,
+  expected_step: int,
+  genesis_tag: Bytes,
+  prev_tag_lo: int,
+  prev_tag_hi: int,
+  expected_parent_b3: AttDigest256,
+) -> StepCheckResult {
+  f = att_split_step_fields(buf, lo, hi);
+  if !f.ok { att_step_fail(LEDGER_C[#errFormat]) } else {
+    tag = att_parse_step_tag(buf, lo, f.p0);
+    if !tag.ok || tag.step != expected_step { att_step_fail(LEDGER_C[#errStepMono]) } else {
+      par_tag_ok = if expected_step == 1 { att_span_eq(buf, f.p0 + 1, f.p1, genesis_tag) } else {
+        att_spans_equal(buf, f.p0 + 1, f.p1, buf, prev_tag_lo, prev_tag_hi)
+      };
+      if !par_tag_ok { att_step_fail(LEDGER_C[#errParentLink]) } else {
+        att_validate_step_digests(buf, f, hi, expected_parent_b3)
+      }
+    }
+  }
+}
+
+/// Zero-alloc per-line validator returning `fixpoint_blake3` offset `>= 0` or `-error_code`.
+local att_check_step_stream(
+  buf: Bytes,
+  lo: int,
+  hi: int,
+  expected_step: int,
+  genesis_tag: Bytes,
+  genesis_b3_hex: Bytes,
+  prev_b3_lo: int,
+) -> int {
+  p0 = att_find_byte(buf, lo, hi, LEDGER_C[#pipe]);
+  p1 = if p0 >= 0 then att_find_byte(buf, p0 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p2 = if p1 >= 0 then att_find_byte(buf, p1 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p3 = if p2 >= 0 then att_find_byte(buf, p2 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p4 = if p3 >= 0 then att_find_byte(buf, p3 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p5 = if p4 >= 0 then att_find_byte(buf, p4 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p6 = if p5 >= 0 then att_find_byte(buf, p5 + 1, hi, LEDGER_C[#pipe]) else -1;
+  p7 = if p6 >= 0 then att_find_byte(buf, p6 + 1, hi, LEDGER_C[#pipe]) else -1;
+  extra = if p7 >= 0 then att_find_byte(buf, p7 + 1, hi, LEDGER_C[#pipe]) else -1;
+  if p7 < 0 || extra >= 0 { -LEDGER_C[#errFormat] } else if att_parse_step_tag_num(buf, lo, p0)
+    != expected_step { -LEDGER_C[#errStepMono] } else {
+    par_tag_ok = if expected_step == 1 { att_span_eq(buf, p0 + 1, p1, genesis_tag) } else {
+      att_parse_step_tag_num(buf, p0 + 1, p1) == expected_step - 1
+    };
+    if !par_tag_ok { -LEDGER_C[#errParentLink] } else {
+      digs_ok = att_is_nonzero_hex64(buf, p1 + 1, p2)
+        && att_is_nonzero_hex64(buf, p2 + 1, p3)
+        && att_is_nonzero_hex64(buf, p3 + 1, p4)
+        && att_is_nonzero_hex64(buf, p4 + 1, p5)
+        && att_is_nonzero_hex64(buf, p5 + 1, p6);
+      if !digs_ok { -LEDGER_C[#errDigest] } else {
+        par_b3_ok = if expected_step == 1 {
+          att_spans_equal(buf, p1 + 1, p2, genesis_b3_hex, 0, LEDGER_C[#hexLen])
+        } else {
+          att_spans_equal(buf, p1 + 1, p2, buf, prev_b3_lo, prev_b3_lo + LEDGER_C[#hexLen])
+        };
+        if !par_b3_ok { -LEDGER_C[#errParentLink] } else if !att_spans_equal(buf, p2 + 1, p3, buf, p4 + 1, p5)
+          || !att_spans_equal(buf, p3 + 1, p4, buf, p5 + 1, p6) {
+          -LEDGER_C[#errDdcDiverge]
+        } else if p7 <= p6 + 1 || !att_has_sde0(buf, p7 + 1, hi) { -LEDGER_C[#errHermetic] } else { p3 + 1 }
+      }
+    }
+  }
+}
+
+/// Zero-allocation linear stepping-stone verifier returning verified step count `> 0` on success or
+/// `-(error_code * 1000 + failed_step * 10)` on failure.
+att_verify_ledger_stream(genesis_tag: Bytes, genesis_b3_hex: Bytes, ledger: Bytes) -> int {
+  if !att_valid_rust_genesis_tag(genesis_tag, 0, genesis_tag.len)
+    || !att_is_nonzero_hex64(genesis_b3_hex, 0, genesis_b3_hex.len) { -1000 } else {
+    n = ledger.len;
+    final_st = loop i {
+      initial .st = 0;
+      while st >= 0 && shr(st, 38) < n;
+      pos = shr(st, 38);
+      prev_b3 = bitAnd(shr(st, 14), LEDGER_C[#offMask]);
+      steps = bitAnd(st, LEDGER_C[#stepMask]);
+      nl = att_find_byte(ledger, pos, n, LEDGER_C[#lf]);
+      raw_end = if nl >= 0 then nl else n;
+      line_end = if raw_end > pos && att_byte_at(ledger, raw_end - 1) == LEDGER_C[#cr] then raw_end
+        - 1 else raw_end;
+      next_pos = if nl >= 0 then nl + 1 else n;
+      skip = line_end <= pos || att_byte_at(ledger, pos) == LEDGER_C[#hash];
+      chk = if skip then prev_b3 else att_check_step_stream(
+        ledger,
+        pos,
+        line_end,
+        steps + 1,
+        genesis_tag,
+        genesis_b3_hex,
+        prev_b3,
+      );
+      st' = if skip { bitOr(shl(next_pos, 38), bitOr(shl(prev_b3, 14), steps)) } else if chk < 0 {
+        -((-chk) * 1000 + (steps + 1) * 10)
+      } else { bitOr(shl(next_pos, 38), bitOr(shl(chk, 14), steps + 1)) };
+    }.st;
+    if final_st < 0 { final_st } else {
+      verified = bitAnd(final_st, LEDGER_C[#stepMask]);
+      if verified == 0 then -2000 else verified
+    }
+  }
+}
+
+/// Verifies an entire stepping-stone ledger and returns a structured `LedgerAttestation` with seal.
+att_verify_ledger_text(genesis_tag: Bytes, genesis_b3_hex: Bytes, ledger: Bytes) -> LedgerAttestation {
+  gen_dig = att_parse_hex64_span(genesis_b3_hex, 0, genesis_b3_hex.len);
+  if !att_valid_rust_genesis_tag(genesis_tag, 0, genesis_tag.len)
+    || !gen_dig.ok
+    || !att_dig_nonzero(gen_dig.dig) { att_ledger_fail(LEDGER_C[#errGenesis], 0, 0) } else {
+    n = ledger.len;
+    init_seal = att_seal_combine(att_zero_digest(), gen_dig.dig, 0);
+    res = loop i {
+      initial .pos = 0;
+      initial .ok = true;
+      initial .err = 0;
+      initial .fail_step = 0;
+      initial .steps = 0;
+      initial .prev_lo = 0;
+      initial .prev_hi = 0;
+      initial .tip_sha = att_zero_digest();
+      initial .tip_b3 = gen_dig.dig;
+      initial .seal = init_seal;
+      while pos < n && ok;
+      nl = att_find_byte(ledger, pos, n, LEDGER_C[#lf]);
+      raw_end = if nl >= 0 then nl else n;
+      line_end = if raw_end > pos && att_byte_at(ledger, raw_end - 1) == LEDGER_C[#cr] then raw_end
+        - 1 else raw_end;
+      next_pos = if nl >= 0 then nl + 1 else n;
+      skip = line_end <= pos || att_byte_at(ledger, pos) == LEDGER_C[#hash];
+      chk = if skip { { ok: true, error_code: 0, fix_sha: tip_sha, fix_b3: tip_b3 } } else {
+        att_check_step_line(ledger, pos, line_end, steps + 1, genesis_tag, prev_lo, prev_hi, tip_b3)
+      };
+      tag_end = if skip then prev_hi else att_find_byte(ledger, pos, line_end, LEDGER_C[#pipe]);
+      pos' = next_pos;
+      ok' = chk.ok;
+      err' = if chk.ok then 0 else chk.error_code;
+      fail_step' = if chk.ok then 0 else steps + 1;
+      steps' = if skip || !chk.ok then steps else steps + 1;
+      prev_lo' = if skip || !chk.ok then prev_lo else pos;
+      prev_hi' = if skip || !chk.ok then prev_hi else tag_end;
+      tip_sha' = if skip || !chk.ok then tip_sha else chk.fix_sha;
+      tip_b3' = if skip || !chk.ok then tip_b3 else chk.fix_b3;
+      seal' = if skip || !chk.ok { seal } else {
+        att_seal_combine(att_seal_combine(seal, chk.fix_sha, steps + 1), chk.fix_b3, steps + 1001)
+      };
+    };
+    if !res.ok { att_ledger_fail(res.err, res.fail_step, res.steps) } else if res.steps == 0 {
+      att_ledger_fail(LEDGER_C[#errEmpty], 0, 0)
+    } else {
+      {
+        ok: true,
+        verified_steps: res.steps,
+        error_code: 0,
+        failed_step: 0,
+        tip_sha256: res.tip_sha,
+        tip_blake3: res.tip_b3,
+        chain_seal: res.seal,
+      }
+    }
+  }
+}
