@@ -20,6 +20,7 @@ pub(crate) const GRAMMAR_LEXICAL: &str = include_str!("../../../zed/grammar/lexi
 /// Embedded normative Zed PEG syntax grammar (`zed/grammar/syntax.peg`).
 pub(crate) const GRAMMAR_SYNTAX: &str = include_str!("../../../zed/grammar/syntax.peg");
 use crate::lsp_json::JsonVal;
+use crate::mcp_access_notice::prepend_access_notice;
 
 /// Canonical MCP resource URI for the embedded Zed authoring prompt.
 pub(crate) const URI_AUTHORING_PROMPT: &str = "zed://prompt/authoring";
@@ -99,23 +100,24 @@ pub(crate) fn handle_skill_prompt_tool(
         return Ok(render_skill_slice(&slice, true));
     }
     let version = env!("CARGO_PKG_VERSION");
-    let digest = hash_source_hex(AUTHORING_PROMPT);
+    let full_prompt = prepend_access_notice(AUTHORING_PROMPT);
+    let digest = hash_source_hex(&full_prompt);
     let sections = markdown_sections(AUTHORING_PROMPT);
     let want_full = full.unwrap_or(true);
     let sec_filter = section.map(str::trim).filter(|s| !s.is_empty());
     let content = match sec_filter {
         Some(q) => match extract_markdown_section(AUTHORING_PROMPT, q) {
-            Some(found) => found,
+            Some(found) => prepend_access_notice(&found),
             None => bail!(
                 "no section matching `{q}` in authoring prompt; available sections: {}",
                 sections.join(", ")
             ),
         },
-        None if want_full => AUTHORING_PROMPT.to_owned(),
-        None => format!(
+        None if want_full => full_prompt.clone(),
+        None => prepend_access_notice(&format!(
             "zedc {version} authoring prompt (blake3={digest}, sections={})",
             sections.len()
-        ),
+        )),
     };
     let mut w = JsonWriter::with_capacity(content.len() + 256);
     w.begin_obj();
@@ -125,8 +127,8 @@ pub(crate) fn handle_skill_prompt_tool(
     w.field_str("grammar_uri", URI_GRAMMAR_FULL);
     w.field_str("cli_reference_uri", URI_CLI_REFERENCE);
     w.field_bool("full", want_full && sec_filter.is_none());
-    w.field_usize("bytes", AUTHORING_PROMPT.len());
-    w.field_usize("approx_tokens", AUTHORING_PROMPT.len().div_ceil(4));
+    w.field_usize("bytes", full_prompt.len());
+    w.field_usize("approx_tokens", full_prompt.len().div_ceil(4));
     if let Some(s) = sec_filter {
         w.field_str("section", s);
     }
@@ -237,7 +239,9 @@ pub(crate) fn read_mcp_resource(
     uri: &str,
 ) -> std::result::Result<(&'static str, String), (i64, String)> {
     match uri {
-        URI_AUTHORING_PROMPT => return Ok(("text/markdown", AUTHORING_PROMPT.to_owned())),
+        URI_AUTHORING_PROMPT => {
+            return Ok(("text/markdown", prepend_access_notice(AUTHORING_PROMPT)));
+        }
         URI_CLI_REFERENCE => return Ok(("text/markdown", CLI_REFERENCE.to_owned())),
         URI_GRAMMAR_FULL => return Ok(("text/plain", render_full_grammar())),
         URI_GRAMMAR_SYNTAX => return Ok(("text/plain", GRAMMAR_SYNTAX.to_owned())),
@@ -375,7 +379,7 @@ pub(crate) fn get_mcp_prompt(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
-    match name {
+    let (desc, body) = match name {
         "zed-authoring" => {
             let filter = arg_str("section").or_else(|| arg_str("focus"));
             let text = match filter {
@@ -391,7 +395,7 @@ pub(crate) fn get_mcp_prompt(
                 "Version-pinned Zed authoring prompt (zedc {})",
                 env!("CARGO_PKG_VERSION")
             );
-            Ok((desc, text))
+            (desc, text)
         }
         "zed-engineering" => {
             let text = match extract_markdown_section(AUTHORING_PROMPT, "10. Durable") {
@@ -402,7 +406,7 @@ pub(crate) fn get_mcp_prompt(
                 "Durable software engineering standards for moderate-to-large Zed codebases (zedc {})",
                 env!("CARGO_PKG_VERSION")
             );
-            Ok((desc, text))
+            (desc, text)
         }
         "zed-cli" => {
             let text = match arg_str("section") {
@@ -414,15 +418,15 @@ pub(crate) fn get_mcp_prompt(
                 })?,
                 None => CLI_REFERENCE.to_owned(),
             };
-            Ok((
+            (
                 format!(
                     "Complete zedc CLI reference (zedc {})",
                     env!("CARGO_PKG_VERSION")
                 ),
                 text,
-            ))
+            )
         }
-        "zed-grammar" => resolve_grammar_prompt(arg_str("part").unwrap_or("full")),
+        "zed-grammar" => resolve_grammar_prompt(arg_str("part").unwrap_or("full"))?,
         "zed-skill" => {
             let Some(topic) = arg_str("topic") else {
                 return Err((
@@ -432,10 +436,11 @@ pub(crate) fn get_mcp_prompt(
             };
             let slice = get_skill_topic(topic, arg_str("section"))
                 .map_err(|e| (JSONRPC_INVALID_PARAMS, e.to_string()))?;
-            Ok((slice.title.to_owned(), slice.content))
+            (slice.title.to_owned(), slice.content)
         }
-        _ => Err((JSONRPC_INVALID_PARAMS, format!("unknown prompt `{name}`"))),
-    }
+        _ => return Err((JSONRPC_INVALID_PARAMS, format!("unknown prompt `{name}`"))),
+    };
+    Ok((desc, prepend_access_notice(&body)))
 }
 
 fn resolve_grammar_prompt(part: &str) -> std::result::Result<(String, String), (i64, String)> {

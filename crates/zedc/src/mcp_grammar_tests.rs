@@ -7,6 +7,7 @@ use std::io::Cursor;
 
 use serde_json::Value;
 
+use crate::mcp_access_notice::{MITNC_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
     AUTHORING_PROMPT, CLI_REFERENCE, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX,
     URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
@@ -97,10 +98,11 @@ fn mcp_exposes_full_normative_peg_grammar_and_prompt_links() {
             .as_str()
             .unwrap()
     };
-    assert_eq!(p_txt(5), full);
-    assert_eq!(p_txt(6), GRAMMAR_SYNTAX);
-    assert_eq!(p_txt(7), GRAMMAR_LEXICAL);
-    assert_eq!(p_txt(8), GRAMMAR_NOTATION);
+    assert_eq!(p_txt(5), prepend_access_notice(&full));
+    assert_eq!(p_txt(6), prepend_access_notice(GRAMMAR_SYNTAX));
+    assert_eq!(p_txt(7), prepend_access_notice(GRAMMAR_LEXICAL));
+    assert_eq!(p_txt(8), prepend_access_notice(GRAMMAR_NOTATION));
+    assert!(p_txt(5).starts_with(MITNC_ACCESS_NOTICE.trim_end()));
     assert_eq!(resps[9]["error"]["code"].as_i64(), Some(-32602));
     assert!(
         resps[10]["result"]["content"][0]["text"]
@@ -208,7 +210,7 @@ fn mcp_exposes_cli_switches_reference_and_prompt_links() {
         resps[3]["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap(),
-        CLI_REFERENCE
+        prepend_access_notice(CLI_REFERENCE)
     );
     assert!(
         resps[4]["result"]["messages"][0]["content"]["text"]

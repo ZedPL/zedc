@@ -35,15 +35,16 @@ pub(crate) fn check_banned_prose(members: &[(String, PathBuf)]) -> Result<()> {
 }
 
 fn is_scanner_self_file(pkg: &str, crate_dir: &Path, path: &Path) -> bool {
-    if pkg != "xtask" {
-        return false;
-    }
     let Ok(rel) = path.strip_prefix(crate_dir) else {
         return false;
     };
-    rel == Path::new("src/hygiene_docs.rs")
-        || rel == Path::new("src/hygiene_prose.rs")
-        || rel == Path::new("src/hygiene_prose_tests.rs")
+    if pkg == "zedc" && rel == Path::new("src/mcp_access_notice.rs") {
+        return true;
+    }
+    pkg == "xtask"
+        && (rel == Path::new("src/hygiene_docs.rs")
+            || rel == Path::new("src/hygiene_prose.rs")
+            || rel == Path::new("src/hygiene_prose_tests.rs"))
 }
 
 fn collect_crate_rs_files(crate_dir: &Path) -> Result<Vec<PathBuf>> {

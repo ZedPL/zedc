@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_driver::{EMBEDDED_SKILLS, hash_source_hex};
 
+use crate::mcp_access_notice::{MITNC_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
-    URI_AUTHORING_PROMPT, URI_SKILLS_INDEX, extract_markdown_section,
+    AUTHORING_PROMPT, URI_AUTHORING_PROMPT, URI_SKILLS_INDEX, extract_markdown_section,
 };
 use crate::protocol_commands::{serve_mcp_io, serve_mcp_io_with_root};
 use serde_json::Value;
@@ -142,11 +143,10 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
     let resources = resps[0]["result"]["resources"].as_array().unwrap();
     assert_eq!(resources.len(), 7 + EMBEDDED_SKILLS.len());
 
-    // resources/read authoring prompt matches verbatim AUTHORING_PROMPT
-    let prompt_txt = resps[1]["result"]["contents"].as_array().unwrap()[0]["text"]
-        .as_str()
-        .unwrap();
-    assert_eq!(prompt_txt, crate::mcp_resources_prompts::AUTHORING_PROMPT);
+    let prompt_txt = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
+    let expected_prompt = prepend_access_notice(AUTHORING_PROMPT);
+    assert_eq!(prompt_txt, expected_prompt);
+    assert!(prompt_txt.starts_with(MITNC_ACCESS_NOTICE.trim_end()));
     let r_txt = |idx: usize| {
         resps[idx]["result"]["contents"][0]["text"]
             .as_str()
@@ -164,7 +164,8 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
             .as_str()
             .unwrap()
     };
-    assert_eq!(p_txt(7), crate::mcp_resources_prompts::AUTHORING_PROMPT);
+    assert_eq!(p_txt(7), expected_prompt);
+    assert!(p_txt(8).starts_with(MITNC_ACCESS_NOTICE.trim_end()));
     assert!(p_txt(8).contains("## ") && !p_txt(10).is_empty());
     assert_eq!(resps[9]["error"]["code"].as_i64(), Some(-32602));
     assert_eq!(resps[11]["error"]["code"].as_i64(), Some(-32602));

@@ -38,6 +38,7 @@ mod lsp_json;
 mod lsp_json_commands_cov_tests;
 mod lsp_session_rpc;
 mod lsp_workspace;
+mod mcp_access_notice;
 mod mcp_lsp_bridge;
 mod mcp_lsp_queries;
 #[cfg(test)]
