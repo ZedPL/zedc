@@ -17,8 +17,9 @@ use zed_zir::{
 
 use crate::codec_fuse::cert::CarrierKind;
 use crate::codec_fuse::clone::{
-    clone_node_into, create_empty_region, push_region_pool, remap_val, splice_node_inputs,
-    splice_node_outputs, splice_region_params, splice_region_results,
+    clone_node_into, create_empty_region, hoist_independent_nodes_before_prod, push_region_pool,
+    remap_val, splice_node_inputs, splice_node_outputs, splice_region_params,
+    splice_region_results,
 };
 use crate::codec_fuse::emit::{
     EmitSpec, collect_dead_emit_rhs, emit_const_before, emit_const_byte_in_region,
@@ -26,6 +27,7 @@ use crate::codec_fuse::emit::{
 };
 use crate::codec_fuse::graph::{ConsumerPlan, ProducerPlan};
 use crate::codec_fuse::scan::node_tree_uses_val;
+use crate::codec_fuse::scan_real::resolve_gamma_arg;
 use crate::wave_o8_util::{push_value_pool, rewrite_uses_in_region_tree};
 
 /// Fuses one verified `(prod, cons)` pair in `enclosing` into a single product
@@ -58,12 +60,25 @@ pub(super) fn fuse_producer_consumer(
         );
         init_tuple.push(true_val);
     }
+    let (f_res_init, theta_init) = if prod.outer_node != prod.theta_node
+        && let Some(g_in) = prod.gamma_buf_in_idx
+    {
+        let (Some(f_br), Some(t_br)) = (prod.guard_false_branch, prod.guard_true_branch) else {
+            return None;
+        };
+        splice_node_inputs(module, prod.outer_node, g_in, &init_tuple);
+        let fp = splice_region_params(module, f_br, g_in - 1, &init_tuple);
+        let tp = splice_region_params(module, t_br, g_in - 1, &init_tuple);
+        (fp, tp)
+    } else {
+        (init_tuple.clone(), init_tuple.clone())
+    };
     let state_outs = rewrite_theta_buf_slot(
         module,
         prod.theta_node,
         prod.theta_body,
         prod.buf_slot,
-        &init_tuple,
+        &theta_init,
         prod.carrier,
         cons,
         unit_cid,
@@ -74,60 +89,17 @@ pub(super) fn fuse_producer_consumer(
         let (Some(f_br), Some(t_br)) = (prod.guard_false_branch, prod.guard_true_branch) else {
             return None;
         };
-        splice_region_results(module, f_br, prod.outer_buf_out_idx, &init_tuple);
+        splice_region_results(module, f_br, prod.outer_buf_out_idx, &f_res_init);
         splice_region_results(module, t_br, prod.outer_buf_out_idx, &state_outs);
         splice_node_outputs(module, prod.outer_node, prod.outer_buf_out_idx, &init_tuple)
     };
     let cons_outs = module.node_outputs(cons.outer_node).unwrap_or(&[]).to_vec();
     for (ci, &old_out) in cons_outs.iter().enumerate() {
-        let st_pos = cons.outer_out_to_state[ci];
-        rewrite_uses_in_region_tree(module, enclosing, old_out, outer_state_outs[st_pos]);
-    }
-    neutralize_dead_consumer(module, enclosing, prod, cons, unit_cid);
-    Some(())
-}
-
-pub(super) fn hoist_independent_nodes_before_prod(
-    module: &mut ZirModule,
-    enclosing: RegionId,
-    prod_outer: NodeId,
-    cons_outer: NodeId,
-) -> Option<()> {
-    let nodes = module
-        .regions
-        .get(enclosing)
-        .map_or_else(Vec::new, |r| r.nodes.clone());
-    let prod_pos = nodes.iter().position(|&n| n == prod_outer)?;
-    let cons_pos = nodes.iter().position(|&n| n == cons_outer)?;
-    if cons_pos <= prod_pos {
-        return None;
-    }
-    let mut dep_vals = FastHashSet::default();
-    for &v in module.node_outputs(prod_outer).unwrap_or(&[]) {
-        dep_vals.insert(v);
-    }
-    let mut hoist = Vec::new();
-    let mut keep_after = Vec::new();
-    for &nid in &nodes[(prod_pos + 1)..cons_pos] {
-        let depends = dep_vals.iter().any(|&v| node_tree_uses_val(module, nid, v));
-        if depends {
-            for &v in module.node_outputs(nid).unwrap_or(&[]) {
-                dep_vals.insert(v);
-            }
-            keep_after.push(nid);
-        } else {
-            hoist.push(nid);
+        if let Some(st_pos) = cons.outer_out_to_state[ci] {
+            rewrite_uses_in_region_tree(module, enclosing, old_out, outer_state_outs[st_pos]);
         }
     }
-    let mut new_nodes = Vec::with_capacity(nodes.len());
-    new_nodes.extend_from_slice(&nodes[..prod_pos]);
-    new_nodes.extend_from_slice(&hoist);
-    new_nodes.push(prod_outer);
-    new_nodes.extend_from_slice(&keep_after);
-    new_nodes.extend_from_slice(&nodes[cons_pos..]);
-    for r in module.regions.get_mut(enclosing).as_mut_slice() {
-        r.nodes = std::mem::take(&mut new_nodes);
-    }
+    neutralize_dead_consumer(module, enclosing, prod, cons, unit_cid);
     Some(())
 }
 
@@ -145,21 +117,20 @@ fn rewrite_theta_buf_slot(
     cons: &ConsumerPlan,
     unit_cid: ConstId,
 ) -> Option<Vec<ValueId>> {
-    splice_node_inputs(module, theta_node, buf_slot, init_tuple);
-    let old_buf_param = *module
+    let (old_buf_param, old_buf_res) = module
         .regions
         .get(theta_body)
-        .and_then(|r| r.params.get(buf_slot))?;
+        .and_then(|r| Some((*r.params.get(buf_slot)?, *r.results.get(buf_slot + 1)?)))?;
+    splice_node_inputs(module, theta_node, buf_slot, init_tuple);
     let state_params = splice_region_params(module, theta_body, buf_slot, init_tuple);
+    splice_region_results(module, theta_body, buf_slot + 1, &state_params);
     let mut buf_map = FastHashMap::default();
     buf_map.insert(old_buf_param, state_params);
     rewrite_buf_in_region(module, theta_body, &mut buf_map, carrier, cons, unit_cid)?;
-    let old_buf_res = *module
-        .regions
-        .get(theta_body)
-        .and_then(|r| r.results.get(buf_slot + 1))?;
     let final_state = buf_map.get(&old_buf_res)?.clone();
-    splice_region_results(module, theta_body, buf_slot + 1, &final_state);
+    for r in module.regions.get_mut(theta_body).as_mut_slice() {
+        r.results[buf_slot + 1..buf_slot + 1 + final_state.len()].copy_from_slice(&final_state);
+    }
     Some(splice_node_outputs(
         module, theta_node, buf_slot, init_tuple,
     ))
@@ -394,6 +365,7 @@ fn clone_step_body_into(
     for (st_pos, &slot) in cons.state_slots.iter().enumerate() {
         vmap.insert(body_params[slot], cur_state[st_pos]);
     }
+    clone_hoisted_branch_consts(module, dst_region, cons, &mut vmap);
     for nid in body_nodes {
         if nid == cons.elem_get_node
             || (!cons.keep_idx_state && nid == cons.next_idx_node)
@@ -415,7 +387,31 @@ fn clone_step_body_into(
     Some(out)
 }
 
-fn neutralize_1out_node(module: &mut ZirModule, nid: NodeId, cid: ConstId, ty: ZirType) {
+fn clone_hoisted_branch_consts(
+    module: &mut ZirModule,
+    dst_region: RegionId,
+    cons: &ConsumerPlan,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) {
+    let (mut t_params, mut t_nodes) = (Vec::new(), Vec::new());
+    if let Some(r) = module.regions.get(cons.cons_t_br) {
+        t_params.clone_from(&r.params);
+        t_nodes.clone_from(&r.nodes);
+    }
+    for bp in t_params {
+        vmap.insert(
+            bp,
+            resolve_gamma_arg(module, Some(cons.outer_node), Some(cons.cons_t_br), bp),
+        );
+    }
+    for nid in t_nodes {
+        if let Some(NodeKind::Const(_)) = module.nodes.get(nid).map(|n| n.kind) {
+            let _ = clone_node_into(module, nid, dst_region, vmap);
+        }
+    }
+}
+
+pub(super) fn neutralize_1out_node(module: &mut ZirModule, nid: NodeId, cid: ConstId, ty: ZirType) {
     for n in module.nodes.get_mut(nid).as_mut_slice() {
         n.kind = NodeKind::Const(cid);
         n.inputs = IdSpan::EMPTY;
@@ -459,6 +455,9 @@ fn neutralize_dead_consumer(
     }
     neutralize_1out_node(module, cons.bound_cmp_node, false_cid, ZirType::Bool);
     neutralize_1out_node(module, cons.len_node, unit_cid, ZirType::Unit);
+    if let Some(iln) = cons.inner_len_node {
+        neutralize_1out_node(module, iln, unit_cid, ZirType::Unit);
+    }
     for &gc in cons.guard_cond_node.as_slice() {
         neutralize_1out_node(module, gc, false_cid, ZirType::Bool);
     }

@@ -19,6 +19,7 @@ use zed_zir::{
 
 use crate::codec_fuse::cert::CarrierKind;
 use crate::codec_fuse::scan::{empty_buffer_init, node_tree_uses_val};
+use crate::codec_fuse::scan_real::{is_str_val, str_ascii_codepoint_elem};
 use crate::wave_o8_util::{push_child_regions, push_value_pool};
 
 /// Maximum number of elements unrolled from one multi-element `BytesMake`, `ArrayMake`,
@@ -73,6 +74,17 @@ pub(super) fn recognize_emit_op(
         }
         (CarrierKind::Str, Some(NodeKind::Prim(PrimOp::SeqConcat))) => {
             const_bytes_emit(module, ins[1], true)
+        }
+        (CarrierKind::Str, Some(NodeKind::Prim(PrimOp::Add)))
+            if module
+                .node_outputs(nid)
+                .and_then(|o| o.first())
+                .is_some_and(|&ov| is_str_val(module, ov)) =>
+        {
+            str_ascii_codepoint_elem(module, ins[1]).map(|(make_node, cp)| EmitSpec::MultiVals {
+                make_node,
+                elems: vec![cp],
+            })
         }
         _ => None,
     }

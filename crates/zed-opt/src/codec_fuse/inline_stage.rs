@@ -1,0 +1,338 @@
+//! Cross-function `local` stage inlining and fusion for multi-stage codec pipelines.
+//!
+//! Speculatively inlines a pure leaf `Direct(callee)` carrier producer (and optional
+//! single `Direct(consumer)` leaf) inside `enclosing`, normalizes any `[Bytes]`/`.fold`
+//! chunks, runs pairwise push-automaton fusion, and commits only if ZIR validation and
+//! `ElseHandle` atom-order invariance (`verify_carrier_codec_cert`) both hold.
+
+#![forbid(unsafe_code)]
+
+use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_zir::{
+    ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule, ZirType,
+    validate_module,
+};
+
+use crate::codec_fuse::cert::CodecStageSummary;
+use crate::codec_fuse::clone::{clone_node_into, push_region_pool};
+use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
+use crate::codec_fuse::fuse_pair::{fuse_producer_consumer, neutralize_1out_node};
+use crate::codec_fuse::graph::scan_region_stage_graph;
+use crate::codec_fuse::scan::{node_tree_uses_val, region_tree_has_impure_or_call};
+use crate::codec_fuse::scan_real::collect_else_atom_sequence;
+use crate::codec_fuse::unroll_undo::{
+    collapse_unrolled_thetas_in_func, reconcile_unrolled_else_atoms,
+};
+use crate::wave_o8_util::{push_value_pool, rewrite_uses_in_region_tree};
+
+/// Attempts cross-function `Direct(callee)` producer -> consumer fusion inside
+/// `enclosing` (`caller_func`), rolling back on any invariant or `ElseHandle`
+/// atom-order mismatch so `verify_carrier_codec_cert` always receives `Grade::Proved`.
+pub(super) fn try_fuse_direct_callee_producer(
+    module: &mut ZirModule,
+    enclosing: RegionId,
+    caller_func: FuncId,
+    is_crypto: bool,
+) -> Option<CodecStageSummary> {
+    if is_crypto {
+        return None;
+    }
+    let caller_body = module.funcs.get(caller_func)?.body;
+    let pre_else_atoms = collect_else_atom_sequence(module, caller_body);
+    let reg = module.regions.get(enclosing)?;
+    let (nodes, reg_results) = (reg.nodes.clone(), reg.results.clone());
+    for apply_nid in nodes {
+        let Some(NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        }) = module.nodes.get(apply_nid).map(|n| n.kind)
+        else {
+            continue;
+        };
+        if !is_pure_leaf_callee(module, caller_func, callee) {
+            continue;
+        }
+        let outs = module.node_outputs(apply_nid).unwrap_or(&[]);
+        if outs.len() != 1 || reg_results.contains(&outs[0]) {
+            continue;
+        }
+        let buf_val = outs[0];
+        let is_carrier = module
+            .edge_fact(buf_val)
+            .is_some_and(|f| matches!(f.ty, ZirType::Bytes | ZirType::Array(_) | ZirType::Str));
+        if !is_carrier {
+            continue;
+        }
+        if let Some((cand, summary)) = try_inline_and_fuse_candidate(
+            module,
+            enclosing,
+            caller_func,
+            caller_body,
+            apply_nid,
+            callee,
+            buf_val,
+            &pre_else_atoms,
+        ) {
+            *module = cand;
+            return Some(summary);
+        }
+    }
+    None
+}
+
+fn is_pure_leaf_callee(module: &ZirModule, caller: FuncId, callee: FuncId) -> bool {
+    if callee == caller
+        || module.is_cryptosafe_func(callee)
+        || module.foreign_imports.iter().any(|fi| fi.func == callee)
+    {
+        return false;
+    }
+    module
+        .funcs
+        .get(callee)
+        .is_some_and(|fdef| !region_tree_has_impure_or_call(module, fdef.body))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "speculative cross-function inline + fuse candidate verifier"
+)]
+fn try_inline_and_fuse_candidate(
+    module: &ZirModule,
+    enclosing: RegionId,
+    caller_func: FuncId,
+    caller_body: RegionId,
+    apply_nid: NodeId,
+    callee: FuncId,
+    buf_val: ValueId,
+    pre_else_atoms: &[zed_intern::SymId],
+) -> Option<(ZirModule, CodecStageSummary)> {
+    let mut cand = module.clone();
+    let prod_out = inline_callee_before_apply(&mut cand, enclosing, apply_nid, callee, buf_val)?;
+    if let Some((c_apply, c_callee, c_out)) =
+        find_single_direct_consumer(&cand, enclosing, prod_out)
+        && is_pure_leaf_callee(&cand, caller_func, c_callee)
+    {
+        inline_callee_before_apply(&mut cand, enclosing, c_apply, c_callee, c_out)?;
+    }
+    let (enclosing, caller_body) = if enclosing == caller_body
+        && collapse_unrolled_thetas_in_func(&mut cand, caller_func) > 0
+    {
+        let body = cand.funcs.get(caller_func)?.body;
+        (body, body)
+    } else {
+        (enclosing, caller_body)
+    };
+    let _ = normalize_array_fold_concat(&mut cand, enclosing, false);
+    let sg = scan_region_stage_graph(&cand, enclosing, false);
+    let (prod, cons) = sg.next_pair?;
+    fuse_producer_consumer(&mut cand, enclosing, &prod, &cons)?;
+    if collect_else_atom_sequence(&cand, caller_body) != pre_else_atoms
+        && matches!(
+            cand.nodes.get(cons.elem_get_node).map(|n| n.kind),
+            Some(NodeKind::ElseHandle { .. })
+        )
+    {
+        demote_dead_else_to_gamma(&mut cand, cons.elem_get_node, cons.guard_cond_node);
+    }
+    if !reconcile_unrolled_else_atoms(&mut cand, caller_body, pre_else_atoms)
+        || validate_module(&cand).is_err()
+    {
+        return None;
+    }
+    Some((
+        cand,
+        CodecStageSummary {
+            func: caller_func,
+            producer_role: prod.role,
+            consumer_role: cons.role,
+            carrier: prod.carrier,
+            emit_sites_rewritten: prod.emit_sites,
+            carried_state_slots: cons.state_slots.len() as u32,
+            has_early_stop: cons.early_stop_pred.is_some(),
+        },
+    ))
+}
+
+fn find_single_direct_consumer(
+    module: &ZirModule,
+    enclosing: RegionId,
+    buf_val: ValueId,
+) -> Option<(NodeId, FuncId, ValueId)> {
+    let mut hit = None;
+    for &nid in module
+        .regions
+        .get(enclosing)
+        .map_or(&[][..], |r| r.nodes.as_slice())
+    {
+        if !node_tree_uses_val(module, nid, buf_val) {
+            continue;
+        }
+        let Some(NodeKind::Apply {
+            target: ApplyTarget::Direct(callee),
+        }) = module.nodes.get(nid).map(|n| n.kind)
+        else {
+            return None;
+        };
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        if hit.is_some() || outs.is_empty() {
+            return None;
+        }
+        hit = Some((nid, callee, outs[0]));
+    }
+    hit
+}
+
+fn inline_callee_before_apply(
+    module: &mut ZirModule,
+    enclosing: RegionId,
+    apply_nid: NodeId,
+    callee: FuncId,
+    apply_out: ValueId,
+) -> Option<ValueId> {
+    let cbody = module.funcs.get(callee).map_or(enclosing, |f| f.body);
+    let c_params = module
+        .regions
+        .get(cbody)
+        .map_or(&[][..], |r| r.params.as_slice())
+        .to_vec();
+    let c_nodes = module
+        .regions
+        .get(cbody)
+        .map_or(&[][..], |r| r.nodes.as_slice())
+        .to_vec();
+    let c_results = module
+        .regions
+        .get(cbody)
+        .map_or(&[][..], |r| r.results.as_slice())
+        .to_vec();
+    let apply_ins = module.node_inputs(apply_nid).unwrap_or(&[]).to_vec();
+    if c_params.len() != apply_ins.len() || c_results.len() != 1 {
+        return None;
+    }
+    let mut vmap: FastHashMap<ValueId, ValueId> = c_params.into_iter().zip(apply_ins).collect();
+    let live = backward_live_nodes(module, &c_nodes, c_results[0]);
+    let prev_len = module.regions.get(enclosing).map_or(0, |r| r.nodes.len());
+    for nid in c_nodes {
+        if live.contains(&nid) {
+            clone_node_into(module, nid, enclosing, &mut vmap)?;
+        }
+    }
+    let new_res = vmap.get(&c_results[0]).copied().unwrap_or(c_results[0]);
+    for reg in module.regions.get_mut(enclosing).as_mut_slice() {
+        let cloned: Vec<NodeId> = reg.nodes.drain(prev_len..).collect();
+        let pos = reg.nodes.iter().position(|&n| n == apply_nid).unwrap_or(0);
+        reg.nodes.splice(pos..pos, cloned);
+    }
+    rewrite_uses_in_region_tree(module, enclosing, apply_out, new_res);
+    let unit_cid = module.consts.push(ConstVal::Unit);
+    neutralize_1out_node(module, apply_nid, unit_cid, ZirType::Unit);
+    Some(new_res)
+}
+
+pub(super) fn demote_dead_else_to_gamma(
+    module: &mut ZirModule,
+    else_nid: NodeId,
+    guard_cond_node: Option<NodeId>,
+) {
+    let Some(NodeKind::ElseHandle {
+        body,
+        arms,
+        default_arm: None,
+    }) = module.nodes.get(else_nid).map(|n| n.kind)
+    else {
+        return;
+    };
+    let handlers: Vec<RegionId> = module
+        .else_arms(arms)
+        .unwrap_or(&[])
+        .iter()
+        .map(|a| a.handler)
+        .collect();
+    let Some(pred_v) = guard_cond_node
+        .and_then(|g| module.node_outputs(g))
+        .and_then(|o| o.first().copied())
+    else {
+        return;
+    };
+    if handlers.len() != 1 {
+        return;
+    }
+    let h_rid = handlers[0];
+    let h_params = module
+        .regions
+        .get(h_rid)
+        .map(|r| r.params.clone())
+        .unwrap_or_default();
+    if h_params.len() > 1 {
+        return;
+    }
+    for breg in module.regions.get_mut(body).as_mut_slice() {
+        breg.kind = zed_zir::RegionKind::GammaBranch;
+    }
+    for hreg in module.regions.get_mut(h_rid).as_mut_slice() {
+        hreg.kind = zed_zir::RegionKind::GammaBranch;
+    }
+    let mut gamma_ins = vec![pred_v];
+    if let Some(&p0) = h_params.first() {
+        for ef in module.edge_facts.get_mut(p0.index()).as_mut_slice() {
+            **ef = zed_zir::EdgeFact::typed(ZirType::Bool);
+        }
+        let bp = module.values.push(zed_zir::ValueDef {
+            region: body,
+            origin: zed_zir::ValueOrigin::RegionParam {
+                region: body,
+                index: 0,
+            },
+            name: None,
+        });
+        module
+            .edge_facts
+            .push(zed_zir::EdgeFact::typed(ZirType::Bool));
+        for breg in module.regions.get_mut(body).as_mut_slice() {
+            breg.params.push(bp);
+        }
+        gamma_ins.push(pred_v);
+    }
+    let branches = push_region_pool(module, &[body, h_rid]);
+    let ins = push_value_pool(module, &gamma_ins);
+    for n in module.nodes.get_mut(else_nid).as_mut_slice() {
+        n.kind = NodeKind::Gamma { branches };
+        n.inputs = ins;
+    }
+}
+
+fn backward_live_nodes(
+    module: &ZirModule,
+    nodes: &[NodeId],
+    root_val: ValueId,
+) -> FastHashSet<NodeId> {
+    let mut live_vals = FastHashSet::default();
+    let mut live_nodes = FastHashSet::default();
+    live_vals.insert(root_val);
+    for &nid in nodes.iter().rev() {
+        let outs = module.node_outputs(nid).unwrap_or(&[]);
+        if outs.iter().any(|v| live_vals.contains(v)) {
+            live_nodes.insert(nid);
+            collect_node_used_vals(module, nid, &mut live_vals);
+        }
+    }
+    live_nodes
+}
+
+fn collect_node_used_vals(module: &ZirModule, nid: NodeId, out: &mut FastHashSet<ValueId>) {
+    let mut stack = vec![nid];
+    while let Some(cur) = stack.pop() {
+        out.extend(module.node_inputs(cur).unwrap_or(&[]).iter().copied());
+        for n in module.nodes.get(cur).as_slice() {
+            let mut regs = Vec::new();
+            crate::wave_o8_util::push_child_regions(module, n.kind, false, &mut regs);
+            for (rid, _) in regs {
+                for r in module.regions.get(rid).as_slice() {
+                    out.extend(r.results.iter().copied());
+                    stack.extend(r.nodes.iter().copied());
+                }
+            }
+        }
+    }
+}

@@ -272,6 +272,18 @@ pub(super) fn bounded_int_range(
         return Some((lo, hi));
     }
     let nid = idx.def_of(val)?;
+    if node_kind(module, nid) == Some(NodeKind::Prim(PrimOp::BitAnd)) {
+        let ins = node_ins(module, nid);
+        if ins.len() == 2 {
+            for &side in ins {
+                if let Some(mask) = const_int_of(module, idx, side).and_then(|n| n.to_i64())
+                    && (0..=127).contains(&mask)
+                {
+                    return Some((0, mask));
+                }
+            }
+        }
+    }
     if node_kind(module, nid) == Some(NodeKind::Prim(PrimOp::Mod)) {
         let ins = node_ins(module, nid);
         if let Some(m) = ins

@@ -6,8 +6,11 @@ use zed_hash::FastHashSet;
 use zed_zir::{ConstVal, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
-use crate::codec_fuse::emit::{collect_fail_atoms, same_const_or_empty_init};
+use crate::codec_fuse::emit::collect_fail_atoms;
 use crate::codec_fuse::graph::ConsumerPlan;
+use crate::codec_fuse::scan_real::{
+    extract_consumer_branch_theta, map_consumer_outer_outputs, resolve_gamma_arg,
+};
 use crate::wave_o8_util::push_child_regions;
 
 /// Checks if `val` is produced by an empty buffer constructor (`BytesMake([])`,
@@ -213,6 +216,21 @@ pub(super) fn find_single_elem_get(
     found.map(|(n, v)| (n, v, idx_used_elsewhere))
 }
 
+/// Parses a consumer `Theta` continuation predicate against any valid length value.
+pub(super) fn parse_continue_pred_any(
+    module: &ZirModule,
+    cont_val: ValueId,
+    next_idx_val: ValueId,
+    len_vals: &[ValueId],
+) -> Option<(NodeId, Option<ValueId>, Option<NodeId>)> {
+    for &lv in len_vals {
+        if let Some(hit) = parse_continue_pred(module, cont_val, next_idx_val, lv) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 /// Parses a consumer `Theta` continuation predicate into `(bound_cmp, early_stop, and_node)`.
 pub(super) fn parse_continue_pred(
     module: &ZirModule,
@@ -330,6 +348,7 @@ pub(super) fn region_tree_has_impure_or_call(module: &ZirModule, root: RegionId)
 
 pub(super) fn recognize_consumer(
     module: &ZirModule,
+    enclosing: RegionId,
     buf_val: ValueId,
     carrier: CarrierKind,
     len_node: NodeId,
@@ -355,29 +374,16 @@ pub(super) fn recognize_consumer(
         return None;
     }
     let (f_br, t_br) = (brs[0], brs[1]);
-    let t_nodes = module
-        .regions
-        .get(t_br)
-        .map_or(&[][..], |r| r.nodes.as_slice());
-    let mut found_theta: Option<(NodeId, RegionId)> = None;
-    for &tn in t_nodes {
-        match module.nodes.get(tn).map(|n| n.kind) {
-            Some(NodeKind::Theta { body }) if found_theta.is_none() => {
-                found_theta = Some((tn, body));
-            }
-            Some(NodeKind::Const(_)) => {}
-            Some(NodeKind::Prim(PrimOp::ArrayMake | PrimOp::BytesMake))
-                if module.node_inputs(tn).is_some_and(<[ValueId]>::is_empty) => {}
-            _ => return None,
-        }
-    }
-    let (theta_node, theta_body) = found_theta?;
+    let (theta_node, theta_body, inner_len_node) =
+        extract_consumer_branch_theta(module, t_br, buf_val, carrier)?;
     build_consumer_plan(
         module,
+        enclosing,
         buf_val,
         carrier,
         len_node,
         len_val,
+        inner_len_node,
         cons_outer,
         guard_cond_node,
         f_br,
@@ -387,16 +393,15 @@ pub(super) fn recognize_consumer(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal ZIR stage rewrite helper"
-)]
+#[expect(clippy::too_many_arguments, reason = "internal ZIR stage helper")]
 fn build_consumer_plan(
     module: &ZirModule,
+    enclosing: RegionId,
     buf_val: ValueId,
     carrier: CarrierKind,
     len_node: NodeId,
     len_val: ValueId,
+    inner_len_node: Option<NodeId>,
     outer_node: NodeId,
     guard_cond_node: NodeId,
     f_br: RegionId,
@@ -410,7 +415,18 @@ fn build_consumer_plan(
     if breg.params.len() != t_ins.len() || breg.results.len() != t_ins.len() + 1 {
         return None;
     }
-    let idx_slot = t_ins.iter().position(|&v| is_const_zero(module, v))?;
+    let resolved_inits: Vec<ValueId> = t_ins
+        .iter()
+        .map(|&v| resolve_gamma_arg(module, Some(outer_node), Some(t_br), v))
+        .collect();
+    let idx_slot = resolved_inits
+        .iter()
+        .position(|&v| is_const_zero(module, v))?;
+    let inner_len_val = inner_len_node.and_then(|n| module.node_outputs(n)?.first().copied());
+    let len_slot = t_ins.iter().enumerate().find_map(|(s, &v)| {
+        let is_len_v = v == len_val || inner_len_val == Some(v);
+        (s != idx_slot && is_len_v && breg.results[s + 1] == breg.params[s]).then_some(s)
+    });
     let idx_param = breg.params[idx_slot];
     let next_idx_val = breg.results[idx_slot + 1];
     let next_idx_node = find_idx_plus_one(module, idx_param, next_idx_val)?;
@@ -422,14 +438,29 @@ fn build_consumer_plan(
         next_idx_node,
         carrier,
     )?;
+    let mut len_vals = vec![len_val];
+    if let Some(iv) = inner_len_val {
+        len_vals.push(iv);
+    }
+    if let Some(ls) = len_slot {
+        len_vals.push(breg.params[ls]);
+    }
     let (bound_cmp_node, early_stop_pred, cont_and_node) =
-        parse_continue_pred(module, breg.results[0], next_idx_val, len_val)?;
+        parse_continue_pred_any(module, breg.results[0], next_idx_val, &len_vals)?;
     let state_slots: Vec<usize> = (0..t_ins.len())
-        .filter(|&i| keep_idx_state || i != idx_slot)
+        .filter(|&i| (keep_idx_state || i != idx_slot) && Some(i) != len_slot)
         .collect();
-    let state_inits: Vec<ValueId> = state_slots.iter().map(|&s| t_ins[s]).collect();
-    let outer_out_to_state =
-        map_outer_outputs(module, f_br, t_br, t_outs, &state_slots, &state_inits)?;
+    let state_inits: Vec<ValueId> = state_slots.iter().map(|&s| resolved_inits[s]).collect();
+    let outer_out_to_state = map_consumer_outer_outputs(
+        module,
+        enclosing,
+        outer_node,
+        f_br,
+        t_br,
+        t_outs,
+        &state_slots,
+        &state_inits,
+    )?;
     let produces_buf = state_inits
         .iter()
         .any(|&v| empty_buffer_init(module, v).is_some());
@@ -445,6 +476,7 @@ fn build_consumer_plan(
         guard_cond_node: Some(guard_cond_node),
         cons_t_br: t_br,
         len_node,
+        inner_len_node,
         theta_body,
         state_slots,
         state_inits,
@@ -459,35 +491,4 @@ fn build_consumer_plan(
         role,
         fail_atoms: collect_fail_atoms(module, theta_body, Some(elem_get_node)),
     })
-}
-
-fn map_outer_outputs(
-    module: &ZirModule,
-    f_br: RegionId,
-    t_br: RegionId,
-    t_outs: &[ValueId],
-    state_slots: &[usize],
-    state_inits: &[ValueId],
-) -> Option<Vec<usize>> {
-    let f_res = module
-        .regions
-        .get(f_br)
-        .map_or(&[][..], |r| r.results.as_slice());
-    let t_res = module
-        .regions
-        .get(t_br)
-        .map_or(&[][..], |r| r.results.as_slice());
-    if f_res.len() != t_res.len() {
-        return None;
-    }
-    let mut out_map = Vec::with_capacity(t_res.len());
-    for (&fv, &tv) in f_res.iter().zip(t_res.iter()) {
-        let t_out_idx = t_outs.iter().position(|&o| o == tv)?;
-        let st_pos = state_slots.iter().position(|&s| s == t_out_idx)?;
-        if !same_const_or_empty_init(module, fv, state_inits[st_pos]) {
-            return None;
-        }
-        out_map.push(st_pos);
-    }
-    Some(out_map)
 }

@@ -338,29 +338,158 @@ fn guarded_slice_get_on_heap_rc_element_preserves_valid_gamma_boundary_repr()
     let main_n = interner.intern("main");
     let mut b = ModuleBuilder::new();
     let arr_str = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str)));
-    let (root, params) = b.create_region(
-        RegionKind::Function,
-        &[
-            ParamSpec::new(arr_str.clone()),
-            ParamSpec::new(fi()),
-            ParamSpec::new(fi()),
-            ParamSpec::new(fi()),
-        ],
-    )?;
-    let (_, sl) = b.emit_prim(
-        root,
-        PrimOp::ArraySlice,
-        &[params[0], params[1], params[2]],
-        arr_str,
-        SP,
-    )?;
+    let pi = ParamSpec::new(fi());
+    let ps = [ParamSpec::new(arr_str.clone()), pi.clone(), pi.clone(), pi];
+    let (root, params) = b.create_region(RegionKind::Function, &ps)?;
+    let (_, sl) = b.emit_prim(root, PrimOp::ArraySlice, &params[0..3], arr_str, SP)?;
     let (_, got) = b.emit_prim(root, PrimOp::ArrayGet, &[sl, params[3]], fstr(), SP)?;
     b.set_region_results(root, &[got])?;
     b.add_function(main_n, root, true, SP)?;
     let mut m = b.finish();
-
     let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::default())?;
     assert!(rep.stats.indexed_slices_projected >= 1);
     zed_zir::validate_module(&m)?;
+    Ok(())
+}
+
+#[test]
+fn analysis_bitand_ascii_and_cryptosafe_skip_recording() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::carrier_fuse::analysis::is_ascii_codepoint_expr;
+    let mut interner = Interner::new();
+    let (main_n, e_oob) = (
+        interner.intern("crypto_main"),
+        interner.intern("outOfBounds"),
+    );
+    let mut b = ModuleBuilder::new();
+    let ai = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ps = [fi(), fbytes(), fstr(), ai].map(ParamSpec::new);
+    let (root, rp) = b.create_region(RegionKind::Function, &ps)?;
+    let (_, c64) = b.emit_const(root, ConstVal::Int(Int::from(64)), fi(), SP)?;
+    let (_, c63) = b.emit_const(root, ConstVal::Int(Int::from(63)), fi(), SP)?;
+    let (_, c200) = b.emit_const(root, ConstVal::Int(Int::from(200)), fi(), SP)?;
+    let (_, m1) = b.emit_prim(root, PrimOp::BitAnd, &[rp[0], c63], fi(), SP)?;
+    let (_, m2) = b.emit_prim(root, PrimOp::BitAnd, &[c63, rp[0]], fi(), SP)?;
+    let (_, m3) = b.emit_prim(root, PrimOp::BitAnd, &[rp[0], c200], fi(), SP)?;
+    let (_, a1) = b.emit_prim(root, PrimOp::Add, &[c64, m1], fi(), SP)?;
+    let (_, a2) = b.emit_prim(root, PrimOp::Add, &[m2, c64], fi(), SP)?;
+    let (_, a3) = b.emit_prim(root, PrimOp::Add, &[c64, m3], fi(), SP)?;
+    let (_, s_add) = b.emit_prim(root, PrimOp::Add, &[rp[2], rp[2]], fstr(), SP)?;
+    let (_, sq) = b.emit_prim(root, PrimOp::SeqMake, &[], EdgeFact::default(), SP)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, bmk) = b.emit_prim(eb, PrimOp::BytesMake, &[a1], fbytes(), SP)?;
+    b.set_region_results(eb, &[bmk])?;
+    let pd = [ParamSpec::new(EdgeFact::default())];
+    let (eh, _) = b.create_region(RegionKind::ElseHandler, &pd)?;
+    b.set_region_results(eh, &[rp[1]])?;
+    let (ed, _) = b.create_region(RegionKind::ElseHandler, &pd)?;
+    b.set_region_results(ed, &[rp[1]])?;
+    let arm = [zed_zir::ElseArm {
+        atom: e_oob,
+        handler: eh,
+    }];
+    let (_, eh_outs) = b.emit_else_handle(root, eb, &arm, Some(ed), &[], &[fbytes()], SP)?;
+    let _ = (a2, a3, s_add, sq, eh_outs);
+    b.set_region_results(root, &[a1])?;
+    let fid = b.add_function(main_n, root, true, SP)?;
+    let mut m: ZirModule = b.finish();
+    m.cryptosafe_funcs.push(fid);
+    let idx = UseDefIndex::build(&m, root);
+    for (v, ok) in [
+        (m1, true),
+        (m2, true),
+        (a1, true),
+        (a2, true),
+        (m3, false),
+        (a3, false),
+    ] {
+        assert_eq!(is_ascii_codepoint_expr(&m, &idx, v), ok);
+    }
+    assert_eq!(bounded_int_range(&m, &idx, m1), Some((0, 63)));
+    assert_eq!(bounded_int_range(&m, &idx, m3), None);
+    let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::default())?;
+    assert!(rep.stats.sites_skipped > 0);
+    Ok(())
+}
+
+#[test]
+fn codec_fuse_str_join_and_hoisted_consts() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::codec_fuse::{CodecFuseConfig, cert::CarrierKind, fold_norm, fuse_codec_pipelines};
+    use std::slice::from_ref;
+    let mut interner = Interner::new();
+    let f_main = interner.intern("main");
+    let (fs, fa) = (
+        EdgeFact::typed(ZirType::Str),
+        EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
+    );
+    let (pi, pfa) = (ParamSpec::new(fi()), ParamSpec::new(fa.clone()));
+    for (sep, expect) in [("", true), (",", false)] {
+        let mut b = ModuleBuilder::new();
+        let (mr, mp) = b.create_region(RegionKind::Function, from_ref(&pi))?;
+        let (_, c0) = b.emit_const(mr, ConstVal::Int(Int::from(0)), fi(), SP)?;
+        let (_, c1) = b.emit_const(mr, ConstVal::Int(Int::from(1)), fi(), SP)?;
+        let (_, c65) = b.emit_const(mr, ConstVal::Int(Int::from(65)), fi(), SP)?;
+        let (_, csep) = b.emit_const(mr, ConstVal::Str(sep.into()), fs.clone(), SP)?;
+        let (_, a0) = b.emit_prim(mr, PrimOp::ArrayMake, &[], fa.clone(), SP)?;
+        let (_, pc) = b.emit_prim(mr, PrimOp::Lt, &[c0, mp[0]], fb(), SP)?;
+        let (pf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(pf, &[a0])?;
+        let (pt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (ptb, ptp) = b.create_region(RegionKind::ThetaBody, &[pi.clone(), pfa.clone()])?;
+        let (_, ch) = b.emit_prim(ptb, PrimOp::StrFromCodepoint, &[c65], fs.clone(), SP)?;
+        let (_, a2) = b.emit_prim(ptb, PrimOp::ArrayPush, &[ptp[1], ch], fa.clone(), SP)?;
+        let (_, ni) = b.emit_prim(ptb, PrimOp::Add, &[ptp[0], c1], fi(), SP)?;
+        let (_, pgo) = b.emit_prim(ptb, PrimOp::Lt, &[ni, mp[0]], fb(), SP)?;
+        b.set_region_results(ptb, &[pgo, ni, a2])?;
+        let (_, pto) = b.emit_theta(pt, ptb, &[c0, a0], &[fi(), fa.clone()], SP)?;
+        b.set_region_results(pt, &[pto[1]])?;
+        let (_, pg) = b.emit_gamma(mr, pc, &[], &[pf, pt], from_ref(&fa), SP)?;
+        let (_, s) = b.emit_prim(mr, PrimOp::StrJoin, &[pg[0], csep], fs.clone(), SP)?;
+        let (_, slen) = b.emit_prim(mr, PrimOp::StrLen, &[s], fi(), SP)?;
+        let (_, cc) = b.emit_prim(mr, PrimOp::Lt, &[c0, slen], fb(), SP)?;
+        let (cf, _) = b.create_region(RegionKind::GammaBranch, from_ref(&pi))?;
+        b.set_region_results(cf, &[c0])?;
+        let (ct, brp) = b.create_region(RegionKind::GammaBranch, from_ref(&pi))?;
+        let (_, hc) = b.emit_const(ct, ConstVal::Int(Int::from(1)), fi(), SP)?;
+        let _ = b.emit_const(ct, ConstVal::Int(Int::from(2)), fi(), SP)?;
+        let (ctb, ctp) = b.create_region(RegionKind::ThetaBody, &[pi.clone(), pi.clone()])?;
+        let (_, bv) = b.emit_prim(ctb, PrimOp::StrByteAt, &[s, ctp[0]], fi(), SP)?;
+        let (_, t) = b.emit_prim(ctb, PrimOp::Add, &[bv, brp[0]], fi(), SP)?;
+        let (_, acc) = b.emit_prim(ctb, PrimOp::Add, &[ctp[1], t], fi(), SP)?;
+        let (_, nj) = b.emit_prim(ctb, PrimOp::Add, &[ctp[0], hc], fi(), SP)?;
+        let (_, cgo) = b.emit_prim(ctb, PrimOp::Lt, &[nj, slen], fb(), SP)?;
+        b.set_region_results(ctb, &[cgo, nj, acc])?;
+        let (_, cto) = b.emit_theta(ct, ctb, &[c0, c0], &[fi(), fi()], SP)?;
+        b.set_region_results(ct, &[cto[1]])?;
+        let (_, cg) = b.emit_gamma(mr, cc, &[c1], &[cf, ct], &[fi()], SP)?;
+        b.set_region_results(mr, &[cg[0]])?;
+        b.add_function(f_main, mr, true, SP)?;
+        let mut m = b.finish();
+        let res = fuse_codec_pipelines(&mut m, &interner, &CodecFuseConfig::default())?;
+        assert_eq!(res.report.stages_fused > 0, expect);
+    }
+    let (mut b, pfb) = (ModuleBuilder::new(), ParamSpec::new(fbytes()));
+    let (cr, cp) = b.create_region(RegionKind::Function, &[pfb.clone(), pfb.clone()])?;
+    let (_, co) = b.emit_prim(cr, PrimOp::BytesConcat, &[cp[0], cp[1]], fbytes(), SP)?;
+    b.set_region_results(cr, &[co])?;
+    let fid = b.add_function(interner.intern("cat"), cr, false, SP)?;
+    let (mr, mp) = b.create_region(RegionKind::Function, from_ref(&pfb))?;
+    let (_, bt) = b.emit_const(mr, ConstVal::Bool(true), fb(), SP)?;
+    let (r1, p1) = b.create_region(RegionKind::ThetaBody, &[pi.clone(), pfb.clone()])?;
+    let (_, d1) = b.emit_apply(
+        r1,
+        zed_zir::ApplyTarget::Direct(fid),
+        &[p1[1], mp[0]],
+        &[fbytes()],
+        SP,
+    )?;
+    b.set_region_results(r1, &[bt, p1[0], d1[0]])?;
+    let (r2, p2) = b.create_region(RegionKind::ThetaBody, &[pi, pfb])?;
+    let (_, d2) = b.emit_prim(r2, PrimOp::BytesConcat, &[p2[1], mp[0]], fbytes(), SP)?;
+    b.set_region_results(r2, &[bt, p2[0], d2])?;
+    b.set_region_results(mr, &[mp[0]])?;
+    b.add_function(f_main, mr, true, SP)?;
+    let m = b.finish();
+    assert!(fold_norm::find_concat_step_node(&m, r1, CarrierKind::Bytes).is_some());
+    assert!(fold_norm::find_concat_step_node(&m, r2, CarrierKind::Bytes).is_some());
     Ok(())
 }

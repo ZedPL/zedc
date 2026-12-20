@@ -4,13 +4,14 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::Span;
 use zed_zir::{
     EdgeFact, ElseArm, IdSpan, Node, NodeId, NodeKind, Region, RegionId, RegionKind, ValueDef,
     ValueId, ValueOrigin, ZirModule,
 };
 
+use crate::codec_fuse::scan::node_tree_uses_val;
 use crate::wave_o8_util::push_value_pool;
 
 /// Appends a slice of child [`RegionId`]s into `module.region_pool`.
@@ -248,14 +249,18 @@ pub(super) fn splice_region_params(
         .map(|r| r.params.clone())
         .unwrap_or_default();
     let first_vid = old[slot];
-    let first_fact = fact_of(module, fact_srcs[0]);
+    let first_fact = EdgeFact::typed(fact_of(module, fact_srcs[0]).ty);
     for ef in module.edge_facts.get_mut(first_vid.index()).as_mut_slice() {
         **ef = first_fact.clone();
     }
     let mut fresh = Vec::with_capacity(fact_srcs.len());
     fresh.push(first_vid);
     for (offset, &src) in fact_srcs.iter().enumerate().skip(1) {
-        fresh.push(alloc_region_param(module, rid, (slot + offset) as u32, src));
+        let vid = alloc_region_param(module, rid, (slot + offset) as u32, src);
+        for ef in module.edge_facts.get_mut(vid.index()).as_mut_slice() {
+            **ef = EdgeFact::typed(ef.ty.clone());
+        }
+        fresh.push(vid);
     }
     let mut next = Vec::with_capacity(old.len() + fresh.len());
     next.extend_from_slice(&old[..slot]);
@@ -306,14 +311,14 @@ pub(super) fn splice_node_outputs(
     let region = module.nodes.get(nid).map_or(RegionId(0), |n| n.region);
     let old = module.node_outputs(nid).unwrap_or(&[]).to_vec();
     let first_vid = old[slot];
-    let first_fact = fact_of(module, fact_srcs[0]);
+    let first_fact = EdgeFact::typed(fact_of(module, fact_srcs[0]).ty);
     for ef in module.edge_facts.get_mut(first_vid.index()).as_mut_slice() {
         **ef = first_fact.clone();
     }
     let mut fresh = Vec::with_capacity(fact_srcs.len());
     fresh.push(first_vid);
     for (offset, &src) in fact_srcs.iter().enumerate().skip(1) {
-        let fact = fact_of(module, src);
+        let fact = EdgeFact::typed(fact_of(module, src).ty);
         let vid = module.values.push(ValueDef {
             region,
             origin: ValueOrigin::NodeOutput {
@@ -342,4 +347,48 @@ pub(super) fn splice_node_outputs(
         n.outputs = span;
     }
     fresh
+}
+
+pub(super) fn hoist_independent_nodes_before_prod(
+    module: &mut ZirModule,
+    enclosing: RegionId,
+    prod_outer: NodeId,
+    cons_outer: NodeId,
+) -> Option<()> {
+    let nodes = module
+        .regions
+        .get(enclosing)
+        .map_or_else(Vec::new, |r| r.nodes.clone());
+    let prod_pos = nodes.iter().position(|&n| n == prod_outer)?;
+    let cons_pos = nodes.iter().position(|&n| n == cons_outer)?;
+    if cons_pos <= prod_pos {
+        return None;
+    }
+    let mut dep_vals = FastHashSet::default();
+    for &v in module.node_outputs(prod_outer).unwrap_or(&[]) {
+        dep_vals.insert(v);
+    }
+    let mut hoist = Vec::new();
+    let mut keep_after = Vec::new();
+    for &nid in &nodes[(prod_pos + 1)..cons_pos] {
+        let depends = dep_vals.iter().any(|&v| node_tree_uses_val(module, nid, v));
+        if depends {
+            for &v in module.node_outputs(nid).unwrap_or(&[]) {
+                dep_vals.insert(v);
+            }
+            keep_after.push(nid);
+        } else {
+            hoist.push(nid);
+        }
+    }
+    let mut new_nodes = Vec::with_capacity(nodes.len());
+    new_nodes.extend_from_slice(&nodes[..prod_pos]);
+    new_nodes.extend_from_slice(&hoist);
+    new_nodes.push(prod_outer);
+    new_nodes.extend_from_slice(&keep_after);
+    new_nodes.extend_from_slice(&nodes[cons_pos..]);
+    for r in module.regions.get_mut(enclosing).as_mut_slice() {
+        r.nodes = std::mem::take(&mut new_nodes);
+    }
+    Some(())
 }

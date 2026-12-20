@@ -13,6 +13,7 @@ use crate::codec_fuse::scan::{
     empty_buffer_init, node_tree_uses_val, recognize_consumer, region_tree_has_impure_or_call,
     region_tree_uses_any,
 };
+use crate::codec_fuse::scan_real::{gamma_buf_input_idx, resolve_gamma_arg};
 
 /// Reason a candidate stage pair was rejected (fail-closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +43,8 @@ pub struct ProducerPlan {
     pub theta_body: RegionId,
     /// Carried slot index of the output buffer on `theta_node`.
     pub buf_slot: usize,
+    /// Optional input slot index on `outer_node` when the empty buffer is passed via `Gamma` args.
+    pub gamma_buf_in_idx: Option<usize>,
     /// Output slot index of the produced buffer on `outer_node`.
     pub outer_buf_out_idx: usize,
     /// Produced intermediate buffer value in the enclosing region.
@@ -69,6 +72,8 @@ pub struct ConsumerPlan {
     pub cons_t_br: RegionId,
     /// The `BytesLen`/`ArrayLen`/`StrByteLen` node on `buf_val`.
     pub len_node: NodeId,
+    /// Optional LICM-hoisted `Len(buf_val)` inside the consumer `Gamma` true branch.
+    pub inner_len_node: Option<NodeId>,
     /// Body region of the consumer `Theta` node.
     pub theta_body: RegionId,
     /// Carried state slot indices on `theta_node` (all slots except `idx_slot`).
@@ -89,8 +94,8 @@ pub struct ConsumerPlan {
     pub early_stop_pred: Option<ValueId>,
     /// Optional `And(early_stop, bound_cmp)` node if `early_stop_pred.is_some()`.
     pub cont_and_node: Option<NodeId>,
-    /// Map from `outer_node` output index -> index inside `state_slots`.
-    pub outer_out_to_state: Vec<usize>,
+    /// Map from `outer_node` output index -> optional index inside `state_slots`.
+    pub outer_out_to_state: Vec<Option<usize>>,
     /// Semantic role of this consumer (`ConsumerNTo1`, `Transform1To1`, or `TerminalSink`).
     pub role: StageRole,
     /// Mid-stream failure atoms potentially raised inside `theta_body`.
@@ -203,10 +208,13 @@ fn recognize_theta_producer(
     if body_reg.params.len() != t_ins.len() || body_reg.results.len() != t_ins.len() + 1 {
         return None;
     }
+    let g_outer = (outer_node != theta_node).then_some(outer_node);
     for (slot, &init_val) in t_ins.iter().enumerate() {
-        let Some((init_nid, carrier)) = empty_buffer_init(module, init_val) else {
+        let resolved_init = resolve_gamma_arg(module, g_outer, guard_true_branch, init_val);
+        let Some((init_nid, carrier)) = empty_buffer_init(module, resolved_init) else {
             continue;
         };
+        let gamma_buf_in_idx = gamma_buf_input_idx(module, g_outer, guard_true_branch, init_val);
         let buf_param = body_reg.params[slot];
         let buf_res = body_reg.results[slot + 1];
         let Some(emit_sites) =
@@ -233,7 +241,10 @@ fn recognize_theta_producer(
                 .get(f_br)
                 .map_or(&[][..], |r| r.results.as_slice());
             let idx = t_res.iter().position(|&v| v == theta_buf_out)?;
-            let f_val = f_res.get(idx).copied();
+            let f_val = f_res
+                .get(idx)
+                .copied()
+                .map(|fv| resolve_gamma_arg(module, Some(outer_node), Some(f_br), fv));
             if f_val
                 .and_then(|fv| empty_buffer_init(module, fv))
                 .map(|(_, c)| c)
@@ -251,6 +262,7 @@ fn recognize_theta_producer(
             theta_node,
             theta_body,
             buf_slot: slot,
+            gamma_buf_in_idx,
             outer_buf_out_idx,
             buf_val,
             init_buf_node: init_nid,
@@ -446,6 +458,7 @@ fn find_exclusive_consumer(
     }
     Ok(recognize_consumer(
         module,
+        region,
         prod.buf_val,
         prod.carrier,
         len_node,

@@ -12,9 +12,12 @@
 pub mod cert;
 mod clone;
 mod emit;
+pub(crate) mod fold_norm;
 mod fuse_pair;
 pub mod graph;
+mod inline_stage;
 mod scan;
+mod scan_real;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -23,6 +26,13 @@ mod tests_cov;
 mod tests_cov_extra;
 #[cfg(test)]
 mod tests_multistage;
+#[cfg(test)]
+mod tests_real;
+#[cfg(test)]
+mod tests_real_cov;
+#[cfg(test)]
+mod tests_real_extra;
+mod unroll_undo;
 
 use thiserror::Error;
 use zed_ds::Id;
@@ -34,9 +44,15 @@ pub use crate::codec_fuse::cert::{
     CarrierKind, CodecFuseCert, CodecFuseCertError, CodecStageSummary, StageRole,
     compute_codec_fuse_cert_digest, verify_codec_fuse_cert,
 };
+use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
 use crate::codec_fuse::fuse_pair::fuse_producer_consumer;
 pub use crate::codec_fuse::graph::RejectReason;
 use crate::codec_fuse::graph::scan_region_stage_graph;
+use crate::codec_fuse::inline_stage::try_fuse_direct_callee_producer;
+use crate::codec_fuse::scan_real::collect_else_atom_sequence;
+use crate::codec_fuse::unroll_undo::{
+    collapse_unrolled_thetas_in_func, reconcile_unrolled_else_atoms,
+};
 use crate::loop_record_sroa::sroa_loop_records_validated;
 use crate::wave_o8_util::compute_region_preorder_and_crypto;
 
@@ -155,8 +171,14 @@ pub fn fuse_codec_pipelines(
     };
 
     let mut report = CodecFuseReport::default();
-    let mut cert_stages = Vec::new();
-    run_fusion_rounds(module, config.max_rounds, &mut report, &mut cert_stages);
+    let mut cert_stages: Vec<CodecStageSummary> = Vec::new();
+    let mut region_to_func = map_regions_to_funcs(module);
+
+    for _round in 0..config.max_rounds {
+        if !run_codec_fuse_round(module, &mut region_to_func, &mut report, &mut cert_stages) {
+            break;
+        }
+    }
 
     if report.changed() {
         if config.run_sroa_handoff {
@@ -186,51 +208,71 @@ pub fn fuse_codec_pipelines(
     Ok(CodecFuseResult { report, cert })
 }
 
-fn run_fusion_rounds(
+fn run_codec_fuse_round(
     module: &mut ZirModule,
-    max_rounds: usize,
+    region_to_func: &mut Vec<FuncId>,
     report: &mut CodecFuseReport,
     cert_stages: &mut Vec<CodecStageSummary>,
-) {
-    let region_to_func = map_regions_to_funcs(module);
-    for _round in 0..max_rounds {
-        let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
-        let mut round_fused = false;
-        for &rid in &preorder {
-            let is_crypto = in_crypto.get(rid.index()).copied().unwrap_or(false);
-            let sg = scan_region_stage_graph(module, rid, is_crypto);
-            for r in sg.rejections {
-                if !report.rejections.contains(&r) {
-                    report.rejections.push(r);
-                }
-            }
-            if let Some((prod, cons)) = sg.next_pair
-                && fuse_producer_consumer(module, rid, &prod, &cons).is_some()
-            {
-                let func = region_to_func
-                    .get(rid.index())
-                    .copied()
-                    .unwrap_or(FuncId(0));
-                report.stages_fused += 1;
-                report.buffers_eliminated += 1;
-                report.emit_sites_rewritten += prod.emit_sites as usize;
-                cert_stages.push(CodecStageSummary {
-                    func,
-                    producer_role: prod.role,
-                    consumer_role: cons.role,
-                    carrier: prod.carrier,
-                    emit_sites_rewritten: prod.emit_sites,
-                    carried_state_slots: cons.state_slots.len() as u32,
-                    has_early_stop: cons.early_stop_pred.is_some(),
-                });
-                round_fused = true;
-                break;
+) -> bool {
+    let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
+    for &rid in &preorder {
+        let is_crypto = in_crypto.get(rid.index()).copied().unwrap_or(false);
+        let func = region_to_func
+            .get(rid.index())
+            .copied()
+            .unwrap_or(FuncId(0));
+        if let Some((carrier, emits)) = normalize_array_fold_concat(module, rid, is_crypto) {
+            report.stages_fused += 1;
+            report.buffers_eliminated += 1;
+            report.emit_sites_rewritten += emits as usize;
+            cert_stages.push(CodecStageSummary {
+                func,
+                producer_role: StageRole::Producer1ToN,
+                consumer_role: StageRole::TerminalSink,
+                carrier,
+                emit_sites_rewritten: emits,
+                carried_state_slots: 1,
+                has_early_stop: false,
+            });
+            return true;
+        }
+        let sg = scan_region_stage_graph(module, rid, is_crypto);
+        for r in sg.rejections {
+            if !report.rejections.contains(&r) {
+                report.rejections.push(r);
             }
         }
-        if !round_fused {
-            break;
+        if let Some((prod, cons)) = sg.next_pair
+            && fuse_producer_consumer(module, rid, &prod, &cons).is_some()
+        {
+            report.stages_fused += 1;
+            report.buffers_eliminated += 1;
+            report.emit_sites_rewritten += prod.emit_sites as usize;
+            cert_stages.push(CodecStageSummary {
+                func,
+                producer_role: prod.role,
+                consumer_role: cons.role,
+                carrier: prod.carrier,
+                emit_sites_rewritten: prod.emit_sites,
+                carried_state_slots: cons.state_slots.len() as u32,
+                has_early_stop: cons.early_stop_pred.is_some(),
+            });
+            return true;
+        }
+        if let Some(summary) = try_fuse_direct_callee_producer(module, rid, func, is_crypto) {
+            report.stages_fused += 1;
+            report.buffers_eliminated += 1;
+            report.emit_sites_rewritten += summary.emit_sites_rewritten as usize;
+            cert_stages.push(summary);
+            *region_to_func = map_regions_to_funcs(module);
+            return true;
         }
     }
+    if try_collapse_unrolled_intra(module, &in_crypto, report, cert_stages) {
+        *region_to_func = map_regions_to_funcs(module);
+        return true;
+    }
+    false
 }
 
 fn map_regions_to_funcs(module: &ZirModule) -> Vec<FuncId> {
@@ -252,4 +294,69 @@ fn map_regions_to_funcs(module: &ZirModule) -> Vec<FuncId> {
         }
     }
     owners
+}
+
+fn try_collapse_unrolled_intra(
+    module: &mut ZirModule,
+    in_crypto: &[bool],
+    report: &mut CodecFuseReport,
+    cert_stages: &mut Vec<CodecStageSummary>,
+) -> bool {
+    let fids: Vec<FuncId> = (0..module.funcs.len()).map(|i| FuncId(i as u32)).collect();
+    for fid in fids {
+        let Some(fbody) = module.funcs.get(fid).map(|f| f.body) else {
+            continue;
+        };
+        if module.is_cryptosafe_func(fid) || in_crypto.get(fbody.index()).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        let pre_else = collect_else_atom_sequence(module, fbody);
+        let mut cand = module.clone();
+        if collapse_unrolled_thetas_in_func(&mut cand, fid) == 0 {
+            continue;
+        }
+        let Some(cbody) = cand.funcs.get(fid).map(|f| f.body) else {
+            continue;
+        };
+        if let Some((carrier, emits)) = normalize_array_fold_concat(&mut cand, cbody, false)
+            && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
+        {
+            *module = cand;
+            report.stages_fused += 1;
+            report.buffers_eliminated += 1;
+            report.emit_sites_rewritten += emits as usize;
+            cert_stages.push(CodecStageSummary {
+                func: fid,
+                producer_role: StageRole::Producer1ToN,
+                consumer_role: StageRole::TerminalSink,
+                carrier,
+                emit_sites_rewritten: emits,
+                carried_state_slots: 1,
+                has_early_stop: false,
+            });
+            return true;
+        }
+        let sg = scan_region_stage_graph(&cand, cbody, false);
+        if let Some((prod, cons)) = sg.next_pair
+            && fuse_producer_consumer(&mut cand, cbody, &prod, &cons).is_some()
+            && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
+        {
+            *module = cand;
+            report.stages_fused += 1;
+            report.buffers_eliminated += 1;
+            report.emit_sites_rewritten += prod.emit_sites as usize;
+            cert_stages.push(CodecStageSummary {
+                func: fid,
+                producer_role: prod.role,
+                consumer_role: cons.role,
+                carrier: prod.carrier,
+                emit_sites_rewritten: prod.emit_sites,
+                carried_state_slots: cons.state_slots.len() as u32,
+                has_early_stop: cons.early_stop_pred.is_some(),
+            });
+            return true;
+        }
+    }
+    false
 }

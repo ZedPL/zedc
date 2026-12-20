@@ -188,9 +188,7 @@ fn graph_and_fuse_pair_structural_rejections() {
     assert!(verify_append_only_buf(&m, r_g1, g1_p[0], g1_p[0], CarrierKind::Array).is_none());
     assert!(verify_append_only_buf(&m, r_g2, g2_p[0], g2_o[0], CarrierKind::Array).is_none());
     assert!(scan_region_stage_graph(&m, mr, false).next_pair.is_none());
-    assert!(
-        super::fuse_pair::hoist_independent_nodes_before_prod(&mut m, mr, n_c1, n_c0).is_none()
-    );
+    assert!(super::clone::hoist_independent_nodes_before_prod(&mut m, mr, n_c1, n_c0).is_none());
     // Cover Gamma with tracked value as direct input & Theta with malformed body results.
     let mut b2 = ModuleBuilder::new();
     let (mr2, mp2) = b2
@@ -365,7 +363,7 @@ fn scan_consumer_and_else_handle_rejections() {
     assert!(super::scan::region_tree_uses_any(&m, res_r, &set));
     for cand in [n_add, g3, gp, geq, g_emp, g_nt, g_fv, g_len] {
         assert!(
-            super::scan::recognize_consumer(&m, mp[0], CarrierKind::Array, n_len, v_len, cand)
+            super::scan::recognize_consumer(&m, mr, mp[0], CarrierKind::Array, n_len, v_len, cand)
                 .is_none()
         );
     }
@@ -457,4 +455,39 @@ fn clone_node_into_preserves_remap_and_covers_nested_regions() {
     assert!(super::clone::clone_node_into(&mut m, n_else_none, dst, &mut vmap).is_some());
     assert!(super::clone::clone_node_into(&mut m, n_else_some, dst, &mut vmap).is_some());
     assert!(super::clone::clone_node_into(&mut m, n_apply, dst, &mut vmap).is_none());
+}
+
+#[test]
+fn unroll_undo_valid_and_nested_gamma() -> Result<(), zed_zir::ZirError> {
+    use crate::codec_fuse::tests_real_cov::mk_unroll4_pair;
+    use crate::codec_fuse::unroll_undo::collapse_unrolled_thetas_in_func;
+    use zed_zir::FuncId;
+    let mut b = ModuleBuilder::new();
+    let (mr, mp) = b.create_region(RegionKind::Function, &[ParamSpec::new(fi())])?;
+    let (_, c0) = b.emit_const(mr, ConstVal::Int(Int::from(0)), fi(), sp())?;
+    let (_, c3) = b.emit_const(mr, ConstVal::Int(Int::from(3)), fi(), sp())?;
+    let (_, gt) = b.emit_prim(mr, PrimOp::Gt, &[mp[0], c3], fb(), sp())?;
+    let (_, lm3) = b.emit_prim(mr, PrimOp::Sub, &[mp[0], c3], fi(), sp())?;
+    let (_, lt) = b.emit_prim(mr, PrimOp::Lt, &[c0, lm3], fb(), sp())?;
+    let (_, ok) = b.emit_prim(mr, PrimOp::And, &[gt, lt], fb(), sp())?;
+    let (_, keep) = b.emit_prim(mr, PrimOp::Add, &[mp[0], c3], fi(), sp())?;
+    let p6 = mk_unroll4_pair(&mut b, gt, c0, mp[0])?;
+    let (_, g6) = b.emit_gamma(mr, ok, &[], &p6, &[fi()], sp())?;
+    let (wf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(wf, &[c0])?;
+    let (wt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let p7 = mk_unroll4_pair(&mut b, gt, c0, mp[0])?;
+    let (_, gt2) = b.emit_prim(mr, PrimOp::Gt, &[mp[0], mp[0]], fb(), sp())?;
+    let (_, lt2) = b.emit_prim(wt, PrimOp::Lt, &[c0, mp[0]], fb(), sp())?;
+    let (_, ok2) = b.emit_prim(wt, PrimOp::And, &[gt2, lt2], fb(), sp())?;
+    let (_, g7) = b.emit_gamma(wt, ok2, &[], &p7, &[fi()], sp())?;
+    b.set_region_results(wt, &[g7[0]])?;
+    let (_, gw) = b.emit_gamma(mr, gt, &[], &[wf, wt], &[fi()], sp())?;
+    b.set_region_results(mr, &[g6[0], keep, gt, gw[0]])?;
+    b.add_function(Interner::new().intern("main"), mr, true, sp())?;
+    assert_eq!(
+        collapse_unrolled_thetas_in_func(&mut b.finish(), FuncId(0)),
+        2
+    );
+    Ok(())
 }
