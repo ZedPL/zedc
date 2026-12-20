@@ -9,37 +9,27 @@ use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::inline_small::{CalleeEligibility, InlineSmallConfig};
 use crate::inline_small_clone::{clone_sub_region_pub, push_child_regions};
 
-#[derive(Default)]
-struct CalleeCounts {
-    nodes: usize,
-    gammas: usize,
-    thetas: usize,
-    has_direct_calls: bool,
-}
-
 fn scan_callee_node(
     module: &ZirModule,
     kind: NodeKind,
     theta_depth: usize,
-    counts: &mut CalleeCounts,
+    counts: &mut (usize, usize, usize, bool),
     work: &mut Vec<(RegionId, usize)>,
 ) -> bool {
-    counts.nodes += 1;
+    counts.0 += 1;
     match kind {
         NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } => true,
         NodeKind::Apply {
             target: ApplyTarget::Direct(_),
         } => {
-            counts.has_direct_calls = true;
+            counts.3 = true;
             true
         }
         NodeKind::Gamma { .. } => {
-            counts.gammas += 1;
+            counts.1 += 1;
             let mut kids = Vec::new();
             push_child_regions(module, kind, &mut kids);
-            for k in kids {
-                work.push((k, theta_depth));
-            }
+            work.extend(kids.into_iter().map(|k| (k, theta_depth)));
             true
         }
         NodeKind::ElseHandle {
@@ -47,32 +37,23 @@ fn scan_callee_node(
             arms,
             default_arm,
         } => {
-            counts.gammas += 1;
+            counts.1 += 1;
             let mut kids = Vec::new();
-            crate::inline_small_else::push_else_handle_regions(
-                module,
-                body,
-                arms,
-                default_arm,
-                &mut kids,
-            );
-            for k in kids {
-                work.push((k, theta_depth));
-            }
+            use crate::inline_small_else::push_else_handle_regions as push_eh;
+            push_eh(module, body, arms, default_arm, &mut kids);
+            work.extend(kids.into_iter().map(|k| (k, theta_depth)));
             true
         }
         NodeKind::Theta { body } => {
             if theta_depth >= 1 {
                 return false;
             }
-            counts.thetas += 1;
+            counts.2 += 1;
             work.push((body, theta_depth + 1));
             true
         }
         NodeKind::Lambda { .. }
-        | NodeKind::Apply {
-            target: ApplyTarget::Indirect,
-        }
+        | NodeKind::Apply { .. }
         | NodeKind::ParBool { .. }
         | NodeKind::ParFork { .. }
         | NodeKind::DagSchedule { .. }
@@ -91,17 +72,17 @@ pub(crate) fn classify_callee_theta_aware(
     is_special: bool,
     cfg: &InlineSmallConfig,
 ) -> CalleeEligibility {
-    if is_recursive {
-        return CalleeEligibility::Recursive;
-    }
-    if is_special {
-        return CalleeEligibility::ImpureOrSpecial;
+    if is_recursive || is_special {
+        return if is_recursive {
+            CalleeEligibility::Recursive
+        } else {
+            CalleeEligibility::ImpureOrSpecial
+        };
     }
     let Some(fdef) = module.funcs.get(fid) else {
         return CalleeEligibility::ImpureOrSpecial;
     };
-    let mut work: Vec<(RegionId, usize)> = vec![(fdef.body, 0)];
-    let mut counts = CalleeCounts::default();
+    let (mut work, mut counts) = (vec![(fdef.body, 0usize)], (0usize, 0usize, 0usize, false));
 
     while let Some((rid, theta_depth)) = work.pop() {
         if let Some(reg) = module.regions.get(rid) {
@@ -114,17 +95,17 @@ pub(crate) fn classify_callee_theta_aware(
             }
         }
     }
-    if counts.thetas > cfg.max_theta_nodes {
+    if counts.2 > cfg.max_theta_nodes {
         return if cfg.max_theta_nodes == 0 {
             CalleeEligibility::ImpureOrSpecial
         } else {
             CalleeEligibility::TooLarge
         };
     }
-    if counts.nodes > cfg.max_callee_nodes || counts.gammas > cfg.max_gamma_nodes {
+    if counts.0 > cfg.max_callee_nodes || counts.1 > cfg.max_gamma_nodes {
         return CalleeEligibility::TooLarge;
     }
-    CalleeEligibility::Eligible(counts.nodes, counts.has_direct_calls)
+    CalleeEligibility::Eligible(counts.0, counts.3)
 }
 
 /// Deep-clones a `NodeKind::Theta { body }` into a fresh `RegionKind::ThetaBody`
@@ -140,10 +121,8 @@ pub(crate) fn clone_theta_node(
 
 /// Deterministic `O(V + E)` bottom-up topological order over direct-call graph `adj`.
 pub(crate) fn compute_bottom_up_order(adj: &[Vec<usize>]) -> Vec<usize> {
-    let n = adj.len();
-    let mut state = vec![0u8; n];
-    let mut order = Vec::with_capacity(n);
-    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let (n, mut order) = (adj.len(), Vec::with_capacity(adj.len()));
+    let (mut state, mut stack): (Vec<u8>, Vec<(usize, usize)>) = (vec![0; n], Vec::new());
     for start in 0..n {
         if state[start] != 0 {
             continue;
@@ -217,7 +196,7 @@ fn collect_theta_param_projs(
                     }
                     _ => return None,
                 };
-                let &[ov] = module.node_outputs(nid).unwrap_or(&[]) else {
+                let &[ov] = module.node_outputs(nid)? else {
                     return None;
                 };
                 projs.push((nid, ov, fidx));
@@ -236,16 +215,15 @@ fn analyze_theta_aggregates(
     use crate::loop_record_sroa::{
         MAX_RECORD_SROA_FIELDS, count_uses_in_subtree, repr_conflict, val_repr,
     };
-    let (ins, outs) = (
-        module.node_inputs(theta_nid).unwrap_or(&[]),
-        module.node_outputs(theta_nid).unwrap_or(&[]),
-    );
+    let ins = module.node_inputs(theta_nid).unwrap_or(&[]);
+    let outs = module.node_outputs(theta_nid).unwrap_or(&[]);
     let Some(breg) = module.regions.get(body_rid) else {
         return Vec::new();
     };
-    if breg.params.len() != ins.len()
-        || outs.len() != ins.len()
-        || breg.results.len() != ins.len() + 1
+    let n = ins.len();
+    if breg.params.len() != n
+        || outs.len() != n
+        || breg.results.len() != n + 1
         || crate::inline_leaf::body_has_load_param(module, body_rid)
     {
         return Vec::new();
@@ -299,6 +277,7 @@ fn analyze_theta_aggregates(
     plans
 }
 
+#[derive(Default)]
 struct ThetaExpandAcc {
     new_ins: Vec<ValueId>,
     new_outs: Vec<ValueId>,
@@ -318,20 +297,17 @@ fn expand_theta_slot(
     acc: &mut ThetaExpandAcc,
     report: &mut crate::loop_record_sroa::LoopRecordSroaReport,
 ) {
-    use crate::inline_small_else::{emit_sroa_node, emit_theta_recon};
-    use crate::loop_record_sroa::{AggShape, set_edge_fact};
+    use crate::{inline_small_else as ise, loop_record_sroa as lrs};
     let (parent_rid, theta_nid, body_rid, span) = ctx;
     let (old_in, old_out, old_param) = old_io;
-    let (mut sp, mut se) = (
-        Vec::with_capacity(p.field_facts.len()),
-        Vec::with_capacity(p.field_facts.len()),
-    );
+    let nf = p.field_facts.len();
+    let (mut sp, mut se) = (Vec::with_capacity(nf), Vec::with_capacity(nf));
     for (fi, fact) in p.field_facts.iter().enumerate() {
         let op = match &p.shape {
-            AggShape::Tuple(_) => zed_zir::PrimOp::TupleGet(u32::try_from(fi).unwrap_or(u32::MAX)),
-            AggShape::Record(ks) => zed_zir::PrimOp::RecordGet(ks[fi]),
+            lrs::AggShape::Tuple(_) => zed_zir::PrimOp::TupleGet(fi as u32),
+            lrs::AggShape::Record(ks) => zed_zir::PrimOp::RecordGet(ks[fi]),
         };
-        let (pn, pv) = emit_sroa_node(
+        let (pn, pv) = ise::emit_sroa_node(
             module,
             parent_rid,
             NodeKind::Prim(op),
@@ -342,14 +318,15 @@ fn expand_theta_slot(
         acc.pre.push(pn);
         acc.new_ins.push(pv);
         let bv = if fi == 0 {
-            set_edge_fact(module, old_param, fact.clone());
+            lrs::set_edge_fact(module, old_param, fact.clone());
             old_param
         } else {
-            let orig = zed_zir::ValueOrigin::RegionParam {
+            use zed_zir::ValueOrigin::RegionParam;
+            let o = RegionParam {
                 region: body_rid,
                 index: 0,
             };
-            crate::wave_o8_util::alloc_value(module, body_rid, orig, fact.clone())
+            crate::wave_o8_util::alloc_value(module, body_rid, o, fact.clone())
         };
         let orig_o = zed_zir::ValueOrigin::NodeOutput {
             node: theta_nid,
@@ -361,15 +338,15 @@ fn expand_theta_slot(
         acc.new_params.push(bv);
         acc.new_outs.push(ev);
     }
+    report.record_gets_folded += p.projs.len();
     for (pnid, ov, fi) in p.projs {
         acc.proj_map.insert(ov, sp[fi]);
         acc.dead.push(pnid);
-        report.record_gets_folded += 1;
     }
     acc.new_results.extend(p.next_fields);
     acc.dead.push(p.make_nid);
     report.record_makes_eliminated += 1;
-    emit_theta_recon(
+    ise::emit_theta_recon(
         module,
         parent_rid,
         &p.shape,
@@ -391,44 +368,29 @@ pub(crate) fn sroa_theta_aggregates(
 ) {
     use crate::inline_small_else::{ThetaCommit, commit_theta_sroa};
     let plans = analyze_theta_aggregates(module, theta_nid, body_rid);
-    if plans.is_empty() {
+    let Some(r) = (!plans.is_empty())
+        .then(|| module.regions.get(body_rid))
+        .flatten()
+    else {
         return;
-    }
+    };
+    let (old_params, old_results) = (r.params.clone(), r.results.clone());
     let span = module
         .node_span(theta_nid)
         .unwrap_or_else(zed_span::Span::synthetic);
     let old_ins = module.node_inputs(theta_nid).unwrap_or(&[]).to_vec();
     let old_outs = module.node_outputs(theta_nid).unwrap_or(&[]).to_vec();
-    let Some((old_params, old_results)) = module
-        .regions
-        .get(body_rid)
-        .map(|r| (r.params.clone(), r.results.clone()))
-    else {
-        return;
-    };
-    let mut by_slot: FastHashMap<usize, ThetaSlotPlan> =
-        plans.into_iter().map(|p| (p.slot, p)).collect();
+
+    let mut by_slot: FastHashMap<_, _> = plans.into_iter().map(|p| (p.slot, p)).collect();
     let mut acc = ThetaExpandAcc {
-        new_ins: Vec::new(),
-        new_outs: Vec::new(),
-        new_params: Vec::new(),
         new_results: vec![old_results[0]],
-        pre: Vec::new(),
-        post: Vec::new(),
-        proj_map: FastHashMap::default(),
-        dead: Vec::new(),
+        ..Default::default()
     };
     for slot in 0..old_params.len() {
+        let io = (old_ins[slot], old_outs[slot], old_params[slot]);
+        let ctx = (parent_rid, theta_nid, body_rid, span);
         if let Some(p) = by_slot.remove(&slot) {
-            let io = (old_ins[slot], old_outs[slot], old_params[slot]);
-            expand_theta_slot(
-                module,
-                (parent_rid, theta_nid, body_rid, span),
-                io,
-                p,
-                &mut acc,
-                report,
-            );
+            expand_theta_slot(module, ctx, io, p, &mut acc, report);
         } else {
             acc.new_ins.push(old_ins[slot]);
             acc.new_outs.push(old_outs[slot]);
@@ -436,41 +398,100 @@ pub(crate) fn sroa_theta_aggregates(
             acc.new_results.push(old_results[slot + 1]);
         }
     }
-    commit_theta_sroa(
-        module,
-        ThetaCommit {
-            parent_rid,
-            theta_nid,
-            body_rid,
-            new_ins: &acc.new_ins,
-            new_outs: &acc.new_outs,
-            new_params: acc.new_params,
-            new_results: acc.new_results,
-            pre_nodes: &acc.pre,
-            post_nodes: &acc.post,
-            proj_map: &acc.proj_map,
-            dead_nodes: &acc.dead,
-        },
-        unit_cid,
-    );
+    let tc = ThetaCommit {
+        parent_rid,
+        theta_nid,
+        body_rid,
+        new_ins: &acc.new_ins,
+        new_outs: &acc.new_outs,
+        new_params: acc.new_params,
+        new_results: acc.new_results,
+        pre_nodes: &acc.pre,
+        post_nodes: &acc.post,
+        proj_map: &acc.proj_map,
+        dead_nodes: &acc.dead,
+    };
+    commit_theta_sroa(module, tc, unit_cid);
+}
+
+pub(crate) fn is_prelude_math_core(m: &ZirModule, body: RegionId) -> bool {
+    const K: [u64; 12] = [
+        0x40262e42fefa39ef,
+        0x3fd62e42fefa39ef,
+        0x3ff921fb50000000,
+        0x3e5110b460000000,
+        0x3c91a62630000000,
+        0x4170000000000000,
+        0x3ff6a09e667f3bcd,
+        0x3fe6a09e667f3bcc,
+        0x3fe62e42fefa39ef,
+        0x3e70000000000000,
+        0x40b0000000000000,
+        0x3f30000000000000,
+    ];
+    let (mut mask, mut work) = (0u16, vec![body]);
+    while let Some(rid) = work.pop() {
+        for &nid in m.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            if let Some(n) = m.nodes.get(nid) {
+                if let NodeKind::Const(c) = n.kind
+                    && let Some(zed_zir::ConstVal::F64(f)) = m.const_val(c)
+                    && let Some(i) = K.iter().position(|&r| r == f.get().to_bits())
+                {
+                    mask |= 1u16 << i;
+                }
+                push_child_regions(m, n.kind, &mut work);
+            }
+        }
+    }
+    [0x3, 0x1c, 0x1e0, 0xe20].iter().any(|&g| mask & g == g)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zed_zir::{ConstVal, EdgeFact, IntrinsicId, ModuleBuilder, ParamSpec, PrimOp, ZirType};
 
     #[test]
-    fn theta_helpers_handle_oob_func_and_region_cleanly() {
-        let mut m = ZirModule::new();
-        let cfg = InlineSmallConfig::default();
+    fn theta_and_prelude_math_guards_cover_oob_and_wrappers() {
+        let (mut z, cfg, g) = (
+            ZirModule::new(),
+            InlineSmallConfig::default(),
+            crate::inline_small::is_prelude_fast_math_wrapper,
+        );
         assert_eq!(
-            classify_callee_theta_aware(&m, FuncId(99), false, false, &cfg),
+            classify_callee_theta_aware(&z, FuncId(99), false, false, &cfg),
             CalleeEligibility::ImpureOrSpecial
         );
-        let vm = FastHashMap::default();
         assert!(
-            clone_theta_node(&mut m, RegionId(99), &vm).is_none()
-                && analyze_theta_aggregates(&m, zed_zir::NodeId(99), RegionId(99)).is_empty()
+            clone_theta_node(&mut z, RegionId(99), &FastHashMap::default()).is_none()
+                && !g(&z, FuncId(99))
         );
+        assert!(analyze_theta_aggregates(&z, zed_zir::NodeId(99), RegionId(99)).is_empty());
+        let (mut mb, mut it) = (ModuleBuilder::new(), zed_intern::Interner::new());
+        let (sp, ff) = (zed_span::Span::synthetic(), EdgeFact::typed(ZirType::F64));
+        let ps = [ParamSpec {
+            name: Some(it.intern("x")),
+            fact: ff.clone(),
+        }];
+        let [(fc, rc, _), (fw, rw, pw), (fb, rb, pb), (fs, rs, pv)] =
+            ["c", "w", "b", "s"].map(|n| mb.begin_function(it.intern(n), &ps, false, sp).expect(n));
+        let k = [11.090_354_888_959_125, 0.346_573_590_279_972_64].map(|v| {
+            mb.emit_const(rc, ConstVal::F64(zed_num::CanonF64::new(v)), ff.clone(), sp)
+                .expect("k")
+                .1
+        });
+        let ffs = std::slice::from_ref(&ff);
+        let [ow, ob] = [(rw, pw[0]), (rb, pb[0])].map(|(r, x)| {
+            mb.emit_apply(r, ApplyTarget::Direct(fc), &[x], ffs, sp)
+                .expect("a")
+                .1[0]
+        });
+        let (_, sb) = mb.emit_prim(rb, PrimOp::Add, &[ob, pb[0]], ff, sp).unwrap();
+        for (r, v) in [(rc, k[1]), (rw, ow), (rb, sb), (rs, pv[0])] {
+            mb.set_region_results(r, &[v]).unwrap();
+        }
+        mb.record_intrinsic(fs, IntrinsicId::MathSqrt);
+        let m = mb.finish();
+        assert!(g(&m, fw) && g(&m, fs) && !g(&m, fb) && !g(&m, fc));
     }
 }

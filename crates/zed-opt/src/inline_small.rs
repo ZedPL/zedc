@@ -139,21 +139,15 @@ pub(crate) fn compute_recursive_funcs(module: &ZirModule) -> Vec<bool> {
 
 fn tarjan_recursive_mask(adj: &[Vec<usize>], has_self: &[bool]) -> Vec<bool> {
     let n = adj.len();
-    let mut index = vec![u32::MAX; n];
-    let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut stack = Vec::new();
-    let mut recursive = has_self.to_vec();
-    let mut next_idx = 0u32;
+    let (mut index, mut low, mut on_stack) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
+    let (mut stack, mut recursive, mut next_idx) = (Vec::new(), has_self.to_vec(), 0u32);
     let mut dfs: Vec<(usize, usize)> = Vec::new();
 
     for start in 0..n {
         if index[start] != u32::MAX {
             continue;
         }
-        index[start] = next_idx;
-        low[start] = next_idx;
-        next_idx += 1;
+        (index[start], low[start], next_idx) = (next_idx, next_idx, next_idx + 1);
         on_stack[start] = true;
         stack.push(start);
         dfs.push((start, 0));
@@ -164,9 +158,7 @@ fn tarjan_recursive_mask(adj: &[Vec<usize>], has_self: &[bool]) -> Vec<bool> {
                 let v = adj[u][*ei];
                 *ei += 1;
                 if index[v] == u32::MAX {
-                    index[v] = next_idx;
-                    low[v] = next_idx;
-                    next_idx += 1;
+                    (index[v], low[v], next_idx) = (next_idx, next_idx, next_idx + 1);
                     on_stack[v] = true;
                     stack.push(v);
                     dfs.push((v, 0));
@@ -216,14 +208,8 @@ fn check_call_eligible(
         return None;
     }
     let node_count = match env.eligibility[callee_idx] {
-        CalleeEligibility::Eligible(node_count, has_direct_calls) => {
-            if env.recursive[caller_idx] && has_direct_calls {
-                stats.skipped_recursive += 1;
-                return None;
-            }
-            node_count
-        }
-        CalleeEligibility::Recursive => {
+        CalleeEligibility::Eligible(n, has_dc) if !(env.recursive[caller_idx] && has_dc) => n,
+        CalleeEligibility::Eligible(..) | CalleeEligibility::Recursive => {
             stats.skipped_recursive += 1;
             return None;
         }
@@ -236,13 +222,14 @@ fn check_call_eligible(
             return None;
         }
     };
+    let max_g = env.cfg.max_caller_growth;
     if !env.budget.can_inline_small(
         caller_idx,
         callee_idx,
         node_count,
         visit,
         caller_growth,
-        env.cfg.max_caller_growth,
+        max_g,
     ) {
         stats.skipped_budget += 1;
         return None;
@@ -305,14 +292,10 @@ fn inline_calls_in_region(
             new_nodes.push(nid);
             continue;
         };
-        let Some(node_count) = check_call_eligible(
-            env,
-            caller_idx,
-            callee_fid.index(),
-            *caller_growth,
-            visit,
-            stats,
-        ) else {
+        let cid = callee_fid.index();
+        let Some(node_count) =
+            check_call_eligible(env, caller_idx, cid, *caller_growth, visit, stats)
+        else {
             new_nodes.push(nid);
             continue;
         };
@@ -381,21 +364,71 @@ fn run_inline_phase(
                 fold_projections_and_dce_in_func(module, caller_body, stats);
             }
             let (rec, sp) = (env.recursive[caller_idx], special[caller_idx]);
-            let prev_c = matches!(
+            let prev = matches!(
                 env.eligibility[caller_idx],
                 CalleeEligibility::Eligible(_, true)
             );
-            env.eligibility[caller_idx] =
-                match crate::inline_small_theta::classify_callee_theta_aware(
-                    module, fid, rec, sp, env.cfg,
-                ) {
-                    CalleeEligibility::Eligible(n, c) => {
-                        CalleeEligibility::Eligible(n, c || prev_c)
-                    }
-                    other => other,
-                };
+            let c = crate::inline_small_theta::classify_callee_theta_aware(
+                module, fid, rec, sp, env.cfg,
+            );
+            env.eligibility[caller_idx] = match c {
+                CalleeEligibility::Eligible(n, dc) => CalleeEligibility::Eligible(n, dc || prev),
+                other => other,
+            };
         }
     }
+}
+
+fn is_guard_prim(op: zed_zir::PrimOp) -> bool {
+    use zed_zir::PrimOp as P;
+    matches!(
+        op,
+        P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge | P::And | P::Or | P::Not | P::Div | P::Neg
+    )
+}
+
+pub(crate) fn is_prelude_fast_math_wrapper(m: &ZirModule, fid: FuncId) -> bool {
+    use zed_zir::{IntrinsicId, ZirType as T};
+    let Some(body) = m.funcs.get(fid).map(|f| f.body) else {
+        return false;
+    };
+    let Some(reg) = m.regions.get(body) else {
+        return false;
+    };
+    let is_f = |v| {
+        m.edge_fact(v)
+            .is_some_and(|e| matches!(e.ty, T::F64 | T::F32))
+    };
+    if reg.params.len() != 1
+        || reg.results.len() != 1
+        || !is_f(reg.params[0])
+        || !is_f(reg.results[0])
+    {
+        return false;
+    }
+    if m.intrinsics
+        .iter()
+        .any(|t| t.func == fid && t.id == IntrinsicId::MathSqrt)
+    {
+        return true;
+    }
+    let (mut callee, mut work) = (None, vec![body]);
+    while let Some(rid) = work.pop() {
+        for &nid in m.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            let Some(n) = m.nodes.get(nid) else { continue };
+            match n.kind {
+                NodeKind::Apply {
+                    target: ApplyTarget::Direct(c),
+                } if callee.is_none() || callee == Some(c) => callee = Some(c),
+                NodeKind::Apply { .. } => return false,
+                NodeKind::Prim(op) if !is_guard_prim(op) => return false,
+                _ => push_child_regions(m, n.kind, &mut work),
+            }
+        }
+    }
+    callee
+        .and_then(|c| m.funcs.get(c))
+        .is_some_and(|fd| crate::inline_small_theta::is_prelude_math_core(m, fd.body))
 }
 
 /// Runs deterministic `O(V + E)` small pure non-recursive helper inlining and
@@ -410,23 +443,19 @@ pub fn inline_small_helpers(module: &mut ZirModule, cfg: &InlineSmallConfig) -> 
     let (adj, has_self) = build_call_graph(module);
     let recursive = tarjan_recursive_mask(&adj, &has_self);
     let bottom_up = crate::inline_small_theta::compute_bottom_up_order(&adj);
-    let special = crate::inline_small_else::build_special_func_mask(module);
+    let mut special = crate::inline_small_else::build_special_func_mask(module);
+    for (i, s) in special.iter_mut().enumerate() {
+        *s |= is_prelude_fast_math_wrapper(module, FuncId(i as u32));
+    }
     let mut cryptosafe = vec![false; func_count];
     for &fid in &module.cryptosafe_funcs {
         if let Some(slot) = cryptosafe.get_mut(fid.index()) {
             *slot = true;
         }
     }
+    let classify = crate::inline_small_theta::classify_callee_theta_aware;
     let eligibility = (0..func_count)
-        .map(|i| {
-            crate::inline_small_theta::classify_callee_theta_aware(
-                module,
-                FuncId(i as u32),
-                recursive[i],
-                special[i],
-                cfg,
-            )
-        })
+        .map(|i| classify(module, FuncId(i as u32), recursive[i], special[i], cfg))
         .collect();
     let mut env = InlineEnv {
         cfg,
