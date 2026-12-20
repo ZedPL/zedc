@@ -136,6 +136,10 @@ pub mod laws;
 /// reduction, and SIMD/parallel planning (`Wave O23`).
 pub mod loop_nest_opt;
 pub use certify_inline_sroa::{inline_small_helpers_certified, sroa_loop_records_certified};
+/// First-iteration `Theta` loop peeling pass (`docs/TODO.md` §6.1).
+pub mod loop_peel;
+#[cfg(test)]
+mod loop_peel_tests;
 pub mod loop_record_sroa;
 /// Profitability-guided counted `Theta` loop unrolling (`2x`/`4x` with exact remainder epilogue).
 pub mod loop_unroll;
@@ -315,6 +319,10 @@ pub use loop_nest_opt::{
     LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, hoist_nested_invariant_reductions,
     optimize_loop_nests, optimize_loop_nests_with_config, plan_loop_nest_par_vec,
     strength_reduce_unit_stride_mods,
+};
+pub use loop_peel::{
+    DEFAULT_MAX_PEEL_BODY_NODES, DEFAULT_MAX_PEEL_MODULE_GROWTH, DEFAULT_MAX_PEELS_PER_FUNC,
+    LoopPeelConfig, LoopPeelReport, peel_loops, peel_loops_validated,
 };
 pub use loop_record_sroa::{
     LoopRecordSroaReport, MAX_RECORD_SROA_FIELDS, sroa_loop_records, sroa_loop_records_validated,

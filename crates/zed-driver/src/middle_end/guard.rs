@@ -262,6 +262,9 @@ pub(super) fn run_wave_o8_fusion_and_loop_nests(
     report: &mut MiddleEndReport,
 ) -> Result<(), DriverError> {
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
+    let peeled = zed_opt::peel_loops_validated(opt, allow).loops_peeled;
+    report.loops_peeled += peeled;
+    needs_rc |= peeled > 0;
     needs_rc |= run_wave_o8_pre_fusion_passes(opt, report)?;
     if needs_rc {
         reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;

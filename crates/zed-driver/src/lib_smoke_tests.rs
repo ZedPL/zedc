@@ -15,6 +15,7 @@ use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 use zed_span::{BytePos, FileId, Span};
 use zed_stage::{CompileNodeId, CycleWitness};
 use zed_syntax::SyntaxMode;
+use zed_verify::Grade;
 use zed_zir::{NodeId, ZirNode, ZirOp, ZirRegion};
 
 use super::*;
@@ -486,4 +487,14 @@ fn slice_d_cov_diamond_format_tree_zedi_cache_and_targets() {
     )
     .unwrap();
     assert_eq!(empty_rep.passed, 0);
+    let mut poisoned = zed_rt::RtContext::new(zed_rt::DEFAULT_STACK_LIMIT);
+    let w = poisoned
+        .heap
+        .alloc_rope_str_owned("0123456789abcdef0123456789")
+        .unwrap();
+    let w2 = poisoned.heap.retain_owned(&w).unwrap();
+    assert!(poisoned.heap.assert_unique_inner(w.as_raw_word()).is_err());
+    assert!(crate::error_summary::check_zero_leaks(&poisoned).is_err());
+    poisoned.heap.release(w2).unwrap();
+    poisoned.heap.release(w).unwrap();
 }

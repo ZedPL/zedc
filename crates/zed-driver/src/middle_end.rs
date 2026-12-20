@@ -201,8 +201,9 @@ pub struct MiddleEndReport {
     pub closures_devirtualized: usize,
     /// Dead closure allocations eliminated by `zed_opt::closure_defunc`.
     pub closure_allocs_eliminated: usize,
+    /// Bounded `Theta` loops peeled by `zed_opt::loop_peel`.
+    pub loops_peeled: usize,
 }
-
 impl MiddleEndReport {
     /// Total law rewrites plus fusions applied to the module.
     #[must_use]
@@ -213,7 +214,6 @@ impl MiddleEndReport {
 
 /// Optimized residual module paired with its re-planned, balanced refcount plan.
 pub type OptimizedModule = (ZirModule, ModuleRcPlan);
-
 /// Module optimizer run by the middle end ([`optimize_module`] in production).
 pub(crate) type Optimizer =
     fn(&ZirModule, &Interner, &PipelineOptConfig) -> Result<PipelineOptResult, OptError>;
@@ -488,7 +488,6 @@ fn run_egraph_and_fusion_passes(
         .and_then(|_| ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow, report))?;
     Ok(eg.certs)
 }
-
 #[cfg(test)]
 #[path = "middle_end_o17_tests.rs"]
 mod o17_tests;
