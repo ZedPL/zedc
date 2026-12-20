@@ -9,7 +9,7 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_opt::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, DEFAULT_MAX_THETA_PER_CALLEE,
-    InlineSmallConfig, inline_small_helpers,
+    InlineSmallConfig, inline_small_helpers, sroa_loop_records, unpack_theta_aggregate_state,
 };
 use zed_span::Span;
 use zed_zir::{
@@ -267,5 +267,141 @@ fn bottom_up_order_flattens_three_level_reverse_func_id_chain() -> TestRes {
     verify_rc_balance(&m, &rc)?;
     let main_body = m.funcs.get(f0).ok_or("f0")?.body;
     assert_eq!(count_direct_applies(&m, main_body), 0);
+    Ok(())
+}
+
+/// Regression tests for BUG-W2-01: `sroa_loop_records` and
+/// `unpack_theta_aggregate_state` must join `init_val` and backedge field facts
+/// so `Atom(Some("none"))` vs `Unknown`/`Mixed` widens to `ZirType::Unknown`
+/// (`needs_rc() == true`) while `HeapRc` vs `UnboxedScalar` bails out.
+fn build_theta_rec_mod(use_with: bool) -> Result<(ZirModule, RegionId), Box<dyn Error>> {
+    let (mut it, mut mb) = (Interner::new(), ModuleBuilder::new());
+    let (k_tag, k_opt, none_sym) = (it.intern("tag"), it.intern("opt"), it.intern("none"));
+    let (f_none, f_mix) = (
+        EdgeFact::typed(ZirType::Atom(Some(none_sym))),
+        EdgeFact::typed(ZirType::Unknown),
+    );
+    let f_rec = EdgeFact::typed(ZirType::Record(vec![
+        (k_tag, ZirType::Int),
+        (k_opt, ZirType::Atom(Some(none_sym))),
+    ]));
+    let (f_m, r_m, mp) = mb.begin_function(
+        it.intern("main"),
+        &[ParamSpec::new(fi()), ParamSpec::new(f_mix.clone())],
+        true,
+        sp(),
+    )?;
+    mb.set_entry(f_m);
+    let kt_f = EdgeFact::typed(ZirType::Atom(Some(k_tag)));
+    let ko_f = EdgeFact::typed(ZirType::Atom(Some(k_opt)));
+    let (_, kt0) = mb.emit_const(r_m, ConstVal::Atom(k_tag), kt_f.clone(), sp())?;
+    let (_, ko0) = mb.emit_const(r_m, ConstVal::Atom(k_opt), ko_f.clone(), sp())?;
+    let (_, v_none) = mb.emit_const(r_m, ConstVal::Atom(none_sym), f_none, sp())?;
+    let (_, init_r) = mb.emit_prim(
+        r_m,
+        PrimOp::RecordMake,
+        &[kt0, mp[0], ko0, v_none],
+        f_rec.clone(),
+        sp(),
+    )?;
+    let (tb, tps) = mb.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_rec.clone()), ParamSpec::new(f_mix.clone())],
+    )?;
+    let (_, cur_tag) = mb.emit_prim(tb, PrimOp::RecordGet(k_tag), &[tps[0]], fi(), sp())?;
+    let next_r = if use_with {
+        mb.emit_prim(
+            tb,
+            PrimOp::RecordWith(k_opt),
+            &[tps[0], tps[1]],
+            f_rec.clone(),
+            sp(),
+        )?
+        .1
+    } else {
+        let (_, c1) = mb.emit_const(tb, ConstVal::Int(Int::from(1)), fi(), sp())?;
+        let (_, nt) = mb.emit_prim(tb, PrimOp::Add, &[cur_tag, c1], fi(), sp())?;
+        let (_, kt1) = mb.emit_const(tb, ConstVal::Atom(k_tag), kt_f, sp())?;
+        let (_, ko1) = mb.emit_const(tb, ConstVal::Atom(k_opt), ko_f, sp())?;
+        mb.emit_prim(
+            tb,
+            PrimOp::RecordMake,
+            &[kt1, nt, ko1, tps[1]],
+            f_rec.clone(),
+            sp(),
+        )?
+        .1
+    };
+    let (_, stop) = mb.emit_const(tb, ConstVal::Bool(false), fb(), sp())?;
+    mb.set_region_results(tb, &[stop, next_r, tps[1]])?;
+    let (_, to) = mb.emit_theta(r_m, tb, &[init_r, mp[1]], &[f_rec, f_mix], sp())?;
+    let (_, out_tag) = mb.emit_prim(r_m, PrimOp::RecordGet(k_tag), &[to[0]], fi(), sp())?;
+    mb.set_region_results(r_m, &[out_tag])?;
+    Ok((mb.finish(), tb))
+}
+
+#[test]
+fn theta_sroa_and_unpack_widen_init_atom_with_mixed_backedge_for_rc_soundness() -> TestRes {
+    for use_with in [false, true] {
+        let (mut m, tb) = build_theta_rec_mod(use_with)?;
+        if use_with {
+            let rep = unpack_theta_aggregate_state(&mut m)?;
+            assert!(rep.slots_unpacked >= 1, "expected Theta unpack: {rep:?}");
+        } else {
+            let rep = sroa_loop_records(&mut m)?;
+            assert!(
+                rep.record_makes_eliminated >= 1,
+                "expected Theta SROA: {rep:?}"
+            );
+        }
+        let body_reg = m.regions.get(tb).ok_or("missing theta body")?;
+        assert_eq!(
+            m.edge_fact(body_reg.params[0]).ok_or("tag")?.ty,
+            ZirType::Int
+        );
+        let opt_fact = m.edge_fact(body_reg.params[1]).ok_or("opt")?;
+        assert_eq!(opt_fact.ty, ZirType::Unknown);
+        assert!(opt_fact.value_repr().needs_rc());
+        validate_module(&m)?;
+        let rc = plan_module_rc(&m)?;
+        verify_rc_balance(&m, &rc)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn theta_sroa_and_unpack_bail_out_on_heap_rc_vs_unboxed_scalar_conflict() -> TestRes {
+    let (mut it, mut mb) = (Interner::new(), ModuleBuilder::new());
+    let k_x = it.intern("x");
+    let f_str = EdgeFact::typed(ZirType::Str);
+    let f_rec = EdgeFact::typed(ZirType::Record(vec![(k_x, ZirType::Str)]));
+    let (f_m, r_m, mp) = mb.begin_function(
+        it.intern("main"),
+        &[ParamSpec::new(f_str.clone()), ParamSpec::new(fb())],
+        true,
+        sp(),
+    )?;
+    mb.set_entry(f_m);
+    let kx_f = EdgeFact::typed(ZirType::Atom(Some(k_x)));
+    let (_, kx0) = mb.emit_const(r_m, ConstVal::Atom(k_x), kx_f.clone(), sp())?;
+    let (_, init_r) = mb.emit_prim(r_m, PrimOp::RecordMake, &[kx0, mp[0]], f_rec.clone(), sp())?;
+    let (tb, tps) = mb.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(f_rec.clone()), ParamSpec::new(fb())],
+    )?;
+    let _ = mb.emit_prim(tb, PrimOp::RecordGet(k_x), &[tps[0]], f_str, sp())?;
+    let (_, kx1) = mb.emit_const(tb, ConstVal::Atom(k_x), kx_f, sp())?;
+    let (_, next_r) = mb.emit_prim(tb, PrimOp::RecordMake, &[kx1, tps[1]], f_rec.clone(), sp())?;
+    let (_, stop) = mb.emit_const(tb, ConstVal::Bool(false), fb(), sp())?;
+    mb.set_region_results(tb, &[stop, next_r, tps[1]])?;
+    let (_, to) = mb.emit_theta(r_m, tb, &[init_r, mp[1]], &[f_rec, fb()], sp())?;
+    mb.set_region_results(r_m, &[to[1]])?;
+    let m0 = mb.finish();
+    let mut m1 = m0.clone();
+    assert_eq!(sroa_loop_records(&mut m1)?.record_makes_eliminated, 0);
+    let mut m2 = m0;
+    assert_eq!(unpack_theta_aggregate_state(&mut m2)?.slots_unpacked, 0);
+    validate_module(&m1)?;
+    validate_module(&m2)?;
     Ok(())
 }

@@ -341,15 +341,25 @@ pub(crate) fn detect_theta_plans(
             {
                 continue;
             }
-            let Some(field_facts) = field_facts_for_init(module, init_val, &shape) else {
+            let Some(init_facts) = field_facts_for_init(module, init_val, &shape) else {
                 continue;
             };
-            if field_facts
-                .iter()
-                .any(|f| matches!(f.ty, ZirType::State(_)))
-            {
+            if init_facts.iter().any(|f| matches!(f.ty, ZirType::State(_))) {
                 continue;
             }
+            let Some(field_facts) = init_facts
+                .into_iter()
+                .zip(&next_fields)
+                .map(|(ff, &nf)| match nf {
+                    NextFieldSource::SelfParam(_) => Some(ff),
+                    NextFieldSource::Value(v) => {
+                        crate::wave_o8_util::join_theta_field_fact(module, ff, v)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
             let Some(proj_nodes) = collect_aggregate_projections(
                 module,
                 body_rid,

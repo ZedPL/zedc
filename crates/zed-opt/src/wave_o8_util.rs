@@ -362,3 +362,36 @@ pub fn run_wave_o8_passes(
     gr.facts_refined += be.elided_else_handles;
     (gr, tl)
 }
+
+/// Joins `Theta` initial aggregate field facts with loop-carried backedge field
+/// facts, widening disagreeing types (e.g. `Atom(Some("none"))` vs `Union`) to
+/// `ZirType::Unknown` (`ValueRepr::Mixed`) while rejecting `HeapRc`/`UnboxedScalar`
+/// conflicts.
+pub(crate) fn join_theta_field_fact(
+    module: &ZirModule,
+    init: EdgeFact,
+    next: ValueId,
+) -> Option<EdgeFact> {
+    use crate::loop_record_sroa::{repr_conflict, val_repr};
+    (!repr_conflict(init.value_repr(), val_repr(module, next))).then(|| {
+        let same = module.edge_fact(next).is_some_and(|f| f.ty == init.ty);
+        EdgeFact::typed(if same {
+            init.ty
+        } else {
+            zed_zir::ZirType::Unknown
+        })
+    })
+}
+
+pub(crate) fn join_theta_field_facts(
+    module: &ZirModule,
+    init_v: ValueId,
+    shape: &crate::loop_record_sroa::AggShape,
+    next_fields: &[ValueId],
+) -> Option<Vec<EdgeFact>> {
+    crate::inline_leaf::theta_field_facts(module, init_v, shape)?
+        .into_iter()
+        .zip(next_fields)
+        .map(|(ff, &nf)| join_theta_field_fact(module, ff, nf))
+        .collect()
+}

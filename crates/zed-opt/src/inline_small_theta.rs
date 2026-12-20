@@ -273,21 +273,18 @@ fn analyze_theta_aggregates(
         if total_slots.saturating_sub(1) + next_fields.len() > MAX_RECORD_SROA_FIELDS {
             continue;
         }
-        let Some(field_facts) = crate::inline_leaf::theta_field_facts(module, init_v, &shape)
+        let Some(field_facts) =
+            crate::wave_o8_util::join_theta_field_facts(module, init_v, &shape, &next_fields)
         else {
             continue;
         };
         let Some(projs) = collect_theta_param_projs(module, body_rid, param_v, &shape) else {
             continue;
         };
-        let bad = field_facts
+        if !projs
             .iter()
-            .zip(&next_fields)
-            .any(|(ff, &nf)| repr_conflict(ff.value_repr(), val_repr(module, nf)))
-            || projs.iter().any(|&(_, ov, fi)| {
-                repr_conflict(field_facts[fi].value_repr(), val_repr(module, ov))
-            });
-        if !bad {
+            .any(|&(_, ov, fi)| repr_conflict(field_facts[fi].value_repr(), val_repr(module, ov)))
+        {
             total_slots = total_slots - 1 + next_fields.len();
             plans.push(ThetaSlotPlan {
                 slot,
