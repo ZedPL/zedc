@@ -1,16 +1,13 @@
 //! Wave O13 Z3-verified range-check fusion, branchless nested `select`/`cmov`,
-//! and bit-manipulation / LEA address-arithmetic SSA superoptimizations.
-//!
-//! Every algebraic and bitvector rule in this module was verified offline with
-//! Z3 across all 64-bit bitvectors and machine-checked in
-//! `verify/lean/ZedVerify.lean` (`namespace ZedVerify.Z3OptPass3`, `--trust=0`).
+//! dynamic zero-based non-negative slice/range bound fusion, and bit-manipulation /
+//! LEA address-arithmetic SSA superoptimizations (`verify/lean/ZedVerify.lean`).
 
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
-use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
+use zed_zir::{ConstVal, NodeKind, PrimOp, RcOp, RegionId, ValueId, ValueOrigin};
 
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::proof_fold::domain_i128_bounds;
@@ -40,8 +37,14 @@ pub enum BitIdiom {
     Blsi(ValueId),
 }
 
-/// Computes a Z3-verified single-unsigned-compare [`RangeCheckPlan`] for signed
-/// comparisons on the same `i64` combined with `And` (`is_and = true`) or `Or`.
+/// Extracted right-hand comparison bound (`Const(c)` or domain-proven `NonNegVal(n)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CmpBound {
+    Const(i64),
+    NonNegVal(ValueId),
+}
+
+/// Computes a Z3-verified single-unsigned-compare [`RangeCheckPlan`].
 #[must_use]
 pub fn fuse_range_bounds(
     is_and: bool,
@@ -69,27 +72,22 @@ pub fn fuse_range_bounds(
     })
 }
 
-/// Returns `true` when `mask >= 0` is `2^k - 1` (`0 <= k <= 62`) and
-/// `[lo, hi] ⊆ [0, mask]`, proving `(x & mask) == x`.
+/// Returns `true` when `mask >= 0` is `2^k - 1` (`0 <= k <= 62`) and `[lo, hi] ⊆ [0, mask]`.
 #[must_use]
 pub const fn is_redundant_bitmask(mask: i64, lo: i128, hi: i128) -> bool {
     let m = mask.cast_unsigned();
     mask >= 0 && (m & m.wrapping_add(1)) == 0 && lo >= 0 && hi <= (mask as i128)
 }
 
-/// Returns `true` when `x ≡ rem (mod modulus)` guarantees `(x & mask) == 0`
-/// (`rem == 0`, `modulus = 2^p` with `1 <= p <= 63`, and `mask` sets only bits `< p`).
+/// Returns `true` when `x ≡ rem (mod modulus)` guarantees `(x & mask) == 0`.
 #[must_use]
 pub const fn is_congruent_zero_bitmask(mask: i64, rem: i128, modulus: i128) -> bool {
     if rem != 0 || modulus < 2 || modulus > (1i128 << 63) {
         return false;
     }
     let m_u = modulus.cast_unsigned();
-    if !m_u.is_power_of_two() {
-        return false;
-    }
     let mask_u = mask.cast_unsigned() as u128;
-    (mask_u & (m_u - 1)) == mask_u
+    m_u.is_power_of_two() && (mask_u & (m_u - 1)) == mask_u
 }
 
 /// Returns `(shift, add_self)` for LEA-friendly multiplier `k ∈ {2, 3, 4, 5, 8, 9}`.
@@ -110,21 +108,19 @@ fn prim_producer<'a, M: Module>(
     fl: &'a FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
 ) -> Option<(PrimOp, &'a [ValueId])> {
-    fl.mctx.zir.values.get(vid).and_then(|v| match v.origin {
-        ValueOrigin::NodeOutput { node, .. } => {
-            fl.mctx.zir.nodes.get(node).and_then(|n| match n.kind {
-                NodeKind::Prim(op) => fl.mctx.zir.node_inputs(node).map(|ins| (op, ins)),
-                _ => None,
-            })
-        }
-        _ => None,
-    })
+    let ValueOrigin::NodeOutput { node, .. } = fl.mctx.zir.values.get(vid)?.origin else {
+        return None;
+    };
+    let NodeKind::Prim(op) = fl.mctx.zir.nodes.get(node)?.kind else {
+        return None;
+    };
+    fl.mctx.zir.node_inputs(node).map(|ins| (op, ins))
 }
 
 pub(crate) fn extract_i64_cmp_bound<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     vid: ValueId,
-) -> Option<(ValueId, PrimOp, i64)> {
+) -> Option<(ValueId, PrimOp, CmpBound)> {
     let (op, &[a, b]) = prim_producer(fl, vid)? else {
         return None;
     };
@@ -135,27 +131,65 @@ pub(crate) fn extract_i64_cmp_bound<M: Module>(
         PrimOp::Ge => PrimOp::Le,
         _ => return None,
     };
-    if let Some(c) = resolve_const_i64(fl, b)
-        && fl.mctx.opt.repr(a) == ValRepr::UnboxedI64
-    {
-        return Some((a, op, c));
+    let (ra, rb) = (
+        fl.mctx.opt.repr(a) == ValRepr::UnboxedI64,
+        fl.mctx.opt.repr(b) == ValRepr::UnboxedI64,
+    );
+    if ra && let Some(c) = resolve_const_i64(fl, b) {
+        return Some((a, op, CmpBound::Const(c)));
     }
-    resolve_const_i64(fl, a)
-        .filter(|_| fl.mctx.opt.repr(b) == ValRepr::UnboxedI64)
-        .map(|c| (b, flipped, c))
+    if rb && let Some(c) = resolve_const_i64(fl, a) {
+        return Some((b, flipped, CmpBound::Const(c)));
+    }
+    if ra && rb {
+        let a_nn = value_bounds(fl, a).is_some_and(|(lo, _)| lo >= 0);
+        let b_nn = value_bounds(fl, b).is_some_and(|(lo, _)| lo >= 0);
+        if !a_nn && b_nn {
+            return Some((a, op, CmpBound::NonNegVal(b)));
+        }
+        if a_nn && !b_nn {
+            return Some((b, flipped, CmpBound::NonNegVal(a)));
+        }
+    }
+    None
+}
+
+fn fuse_zero_nonneg_cc(is_and: bool, lo_op: PrimOp, lo_c: i64, hi_op: PrimOp) -> Option<IntCC> {
+    match (is_and, (lo_op, lo_c), hi_op) {
+        (true, (PrimOp::Ge, 0) | (PrimOp::Gt, -1), PrimOp::Lt) => Some(IntCC::UnsignedLessThan),
+        (true, (PrimOp::Ge, 0) | (PrimOp::Gt, -1), PrimOp::Le) => {
+            Some(IntCC::UnsignedLessThanOrEqual)
+        }
+        (false, (PrimOp::Lt, 0) | (PrimOp::Le, -1), PrimOp::Ge) => {
+            Some(IntCC::UnsignedGreaterThanOrEqual)
+        }
+        (false, (PrimOp::Lt, 0) | (PrimOp::Le, -1), PrimOp::Gt) => Some(IntCC::UnsignedGreaterThan),
+        _ => None,
+    }
 }
 
 pub(crate) fn emit_fused_range<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     is_and: bool,
-    lhs: (ValueId, PrimOp, i64),
-    rhs: (ValueId, PrimOp, i64),
+    lhs: (ValueId, PrimOp, CmpBound),
+    rhs: (ValueId, PrimOp, CmpBound),
 ) -> Option<SsaVal> {
-    let ((x1, op1, c1), (x2, op2, c2)) = (lhs, rhs);
-    if x1 != x2 {
+    let ((x1, op1, b1), (x2, op2, b2)) = (lhs, rhs);
+    let SsaVal::I64(xv) = (x1 == x2).then(|| fl.val(x1))? else {
         return None;
+    };
+    if let Some((lo_op, k, hi_op, nv)) = match (b1, b2) {
+        (CmpBound::Const(k), CmpBound::NonNegVal(nv)) => Some((op1, k, op2, nv)),
+        (CmpBound::NonNegVal(nv), CmpBound::Const(k)) => Some((op2, k, op1, nv)),
+        _ => None,
+    } {
+        let Some(SsaVal::I64(n_ssa)) = fl.val_map.get(nv).copied() else {
+            return None;
+        };
+        let cc = fuse_zero_nonneg_cc(is_and, lo_op, k, hi_op)?;
+        return Some(SsaVal::Bool(fl.builder.ins().icmp(cc, xv, n_ssa)));
     }
-    let SsaVal::I64(xv) = fl.val(x1) else {
+    let (CmpBound::Const(c1), CmpBound::Const(c2)) = (b1, b2) else {
         return None;
     };
     let plan = fuse_range_bounds(is_and, op1, c1, op2, c2)
@@ -191,23 +225,22 @@ pub(crate) fn try_emit_range_check_fusion<M: Module>(
         _ => return None,
     };
     let &[a, b] = inputs else { return None };
-    let lhs = extract_i64_cmp_bound(fl, a)?;
-    let rhs = extract_i64_cmp_bound(fl, b)?;
+    let (lhs, rhs) = (extract_i64_cmp_bound(fl, a)?, extract_i64_cmp_bound(fl, b)?);
     emit_fused_range(fl, is_and, lhs, rhs)
 }
 
 fn value_bounds<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option<(i128, i128)> {
-    fl.mctx
-        .zir
-        .edge_fact(vid)
-        .and_then(|f| f.domain.as_ref().and_then(domain_i128_bounds))
+    domain_i128_bounds(fl.mctx.zir.edge_fact(vid)?.domain.as_ref()?)
 }
 
 fn value_congruence<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> Option<(i128, i128)> {
-    let dom = fl.mctx.zir.edge_fact(vid)?.domain.as_ref()?;
-    if dom.is_bottom {
-        return None;
-    }
+    let dom = fl
+        .mctx
+        .zir
+        .edge_fact(vid)?
+        .domain
+        .as_ref()
+        .filter(|d| !d.is_bottom)?;
     let cong = dom.congruence.as_ref()?;
     Some((cong.rem.to_i128()?, cong.modulus.to_i128()?))
 }
@@ -276,8 +309,7 @@ fn try_emit_rotl32<M: Module>(
         (x1 == x2 && (1..32).contains(&k1) && k1.checked_add(k2) == Some(32)).then_some((x1, k1))
     };
     let (x_vid, k) = match_pair(lhs, rhs).or_else(|| match_pair(rhs, lhs))?;
-    let (lo, hi) = value_bounds(fl, x_vid).filter(|&(lo, hi)| lo >= 0 && hi <= 0xFFFF_FFFF)?;
-    let _ = (lo, hi);
+    let _ = value_bounds(fl, x_vid).filter(|&(lo, hi)| lo >= 0 && hi <= 0xFFFF_FFFF)?;
     let SsaVal::I64(xv) = fl.val(x_vid) else {
         return None;
     };
@@ -330,8 +362,7 @@ fn try_emit_bit_superopt<M: Module>(
         .flatten()
 }
 
-/// Returns `Some(k)` when `shl(lhs, rhs)` has constant shift `k in 0..64` and is
-/// proven not to overflow signed `i64`.
+/// Returns `Some(k)` when `shl(lhs, rhs)` has constant shift `k in 0..64` and fits `i64`.
 pub(crate) fn shl_const_fits_i64<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     lhs: ValueId,
@@ -348,9 +379,7 @@ pub(crate) fn shl_const_fits_i64<M: Module>(
     fits.then_some(k)
 }
 
-/// Applies Wave O13 Z3-verified `i64` bit-manipulation and LEA address-arithmetic
-/// superoptimizations (`BitAnd` redundant mask, `Shr`/`Shl` unboxed fast paths,
-/// 32-bit `rotl`, and `x * k + y` shift-add).
+/// Applies Wave O13 Z3-verified `i64` bit-manipulation and LEA superoptimizations.
 pub(crate) fn try_emit_i64_superopt<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -395,13 +424,20 @@ pub(crate) fn try_emit_i64_superopt<M: Module>(
     }
 }
 
+fn has_live_rc_ops<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, ops: &[RcOp]) -> bool {
+    ops.iter().any(|&op| {
+        !crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op)
+            && !matches!(op, RcOp::Drop(v) if fl.mctx.ext.o15b.borrowed_tuple_gets.contains(&v))
+    })
+}
+
 fn is_pure_range_branch<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> bool {
     let (Some(reg), Some(rplan)) = (fl.mctx.zir.regions.get(rid), fl.mctx.rc.region(rid)) else {
         return false;
     };
     if reg.results.len() != 1
-        || !rplan.entry_ops.is_empty()
-        || !rplan.exit_ops.is_empty()
+        || has_live_rc_ops(fl, &rplan.entry_ops)
+        || has_live_rc_ops(fl, &rplan.exit_ops)
         || !fl.mctx.rc.region_refills(rid).is_empty()
         || fl.mctx.share.has_region_exit_promotions(rid)
     {
@@ -417,12 +453,10 @@ fn is_pure_range_branch<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) 
             _ => None,
         });
     rplan.node_order.iter().all(|&nid| {
-        let has_rc = fl
-            .mctx
+        !fl.mctx
             .rc
             .node(nid)
-            .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty());
-        !has_rc
+            .is_some_and(|o| has_live_rc_ops(fl, &o.pre) || has_live_rc_ops(fl, &o.post))
             && !fl.mctx.share.has_node_promotions(nid)
             && (fl.mctx.opt.node(nid).is_dead
                 || Some(nid) == res_nid
@@ -437,27 +471,20 @@ pub(crate) fn region_const_bool<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
 ) -> Option<bool> {
-    if !is_pure_range_branch(fl, rid) {
+    let res = *is_pure_range_branch(fl, rid)
+        .then(|| fl.mctx.zir.regions.get(rid))??
+        .results
+        .first()?;
+    let ValueOrigin::NodeOutput { node, .. } = fl.mctx.zir.values.get(res)?.origin else {
         return None;
+    };
+    let NodeKind::Const(cid) = fl.mctx.zir.nodes.get(node)?.kind else {
+        return None;
+    };
+    match fl.mctx.zir.const_val(cid) {
+        Some(ConstVal::Bool(b)) => Some(*b),
+        _ => None,
     }
-    fl.mctx
-        .zir
-        .regions
-        .get(rid)
-        .and_then(|r| r.results.first().copied())
-        .and_then(|res| fl.mctx.zir.values.get(res))
-        .and_then(|v| match v.origin {
-            ValueOrigin::NodeOutput { node, .. } => fl.mctx.zir.nodes.get(node),
-            _ => None,
-        })
-        .and_then(|n| match n.kind {
-            NodeKind::Const(cid) => fl.mctx.zir.const_val(cid),
-            _ => None,
-        })
-        .and_then(|cv| match cv {
-            ConstVal::Bool(b) => Some(*b),
-            _ => None,
-        })
 }
 
 pub(crate) use crate::ssa_select_opt::{

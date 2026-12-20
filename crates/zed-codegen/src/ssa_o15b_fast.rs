@@ -1,7 +1,5 @@
-//! Wave O15-B general codegen optimizations (`0` `unsafe`):
-//! 1. Self-tail-call loop-invariant `FlatVec` LICM (`hoist_self_tail_flat_headers`).
-//! 2. Borrowed `TupleGet` RC elision for same-region read-only pattern inspection
-//!    (`collect_borrowed_tuple_gets`).
+//! Wave O15-B general codegen optimizations (`0` `unsafe`): self-tail-call `FlatVec` LICM,
+//! borrowed `TupleGet` RC elision, leaf inlining, and `Range` ZIR scalarization hooks.
 
 #![forbid(unsafe_code)]
 
@@ -9,8 +7,13 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_frontend::FunctionBuilder;
 use zed_hash::{FastHashMap, FastHashSet};
+use zed_num::Int;
 use zed_rt::{ObjTag, tag};
-use zed_zir::{ModuleRcPlan, NodeKind, PrimOp, RcOp, RegionId, ValueId, ZirModule};
+use zed_span::Span;
+use zed_zir::{
+    AliasClass, ConstVal, DomainSummary, EdgeFact, IdSpan, IntInterval, ModuleRcPlan, Node, NodeId,
+    NodeKind, PrimOp, RcOp, RegionId, ValueDef, ValueId, ValueOrigin, ZirModule, ZirType,
+};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
@@ -51,18 +54,15 @@ impl O15bLowerState {
 /// Perceus proves the extracted child is read-only and never retained.
 pub(crate) fn emit_tuple_get_borrowed<M: cranelift_module::Module>(
     fl: &mut crate::ssa_lower::FuncLowerCtx<'_, '_, M>,
-    nid: zed_zir::NodeId,
+    nid: NodeId,
     inputs: &[ValueId],
     idx: u32,
     out_repr: ValRepr,
     dismantle: bool,
 ) -> SsaVal {
-    fl.mctx.ext.o15b.active_borrowed_tuple_get = fl
-        .mctx
-        .zir
-        .node_outputs(nid)
-        .and_then(|o| o.first())
-        .is_some_and(|v| fl.mctx.ext.o15b.borrowed_tuple_gets.contains(v));
+    let bt = &fl.mctx.ext.o15b.borrowed_tuple_gets;
+    let out = fl.mctx.zir.node_outputs(nid).and_then(|o| o.first());
+    fl.mctx.ext.o15b.active_borrowed_tuple_get = out.is_some_and(|v| bt.contains(v));
     let res = crate::ssa_niche_pair::emit_tuple_get_or_niched(fl, inputs, idx, out_repr, dismantle);
     fl.mctx.ext.o15b.active_borrowed_tuple_get = false;
     res
@@ -80,12 +80,11 @@ pub(crate) fn hoist_self_tail_flat_headers(
     if !opt.enabled {
         return FlatLicmScope::empty();
     }
-    let mut invariant: FastHashSet<ValueId> = FastHashSet::default();
-    for (idx, &pvid) in formal_params.iter().enumerate() {
-        if !carried_indices.contains(&idx) {
-            invariant.insert(pvid);
-        }
-    }
+    let invariant: FastHashSet<ValueId> = formal_params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (!carried_indices.contains(&i)).then_some(p))
+        .collect();
     if invariant.is_empty() {
         return FlatLicmScope::empty();
     }
@@ -116,29 +115,24 @@ fn collect_invariant_array_gets(
     body: RegionId,
     invariant: &FastHashSet<ValueId>,
 ) -> (FastHashMap<ValueId, ObjTag>, FastHashMap<ValueId, ValueId>) {
-    let mut wants: FastHashMap<ValueId, ObjTag> = FastHashMap::default();
-    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    let mut stack = vec![body];
+    let (mut wants, mut aliases, mut stack) =
+        (FastHashMap::default(), FastHashMap::default(), vec![body]);
     while let Some(rid) = stack.pop() {
-        let Some(reg) = zir.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
+        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let Some(node) = zir.nodes.get(nid) else {
                 continue;
             };
             let nins = zir.node_inputs(nid).unwrap_or(&[]);
             match node.kind {
                 NodeKind::Prim(PrimOp::ArrayGet) => {
-                    if let Some(&arr) = nins.first()
-                        && let Some(&out) = zir.node_outputs(nid).and_then(|s| s.first())
-                    {
+                    let out = zir.node_outputs(nid).and_then(|s| s.first());
+                    if let (Some(&arr), Some(&out)) = (nins.first(), out) {
                         let root = aliases.get(&arr).copied().unwrap_or(arr);
-                        if invariant.contains(&root) {
-                            let want = crate::ssa_flat_licm::expected_flat_tag(zir, opt, out, root);
-                            if let Some(wt) = want {
-                                wants.entry(root).or_insert(wt);
-                            }
+                        let wt = crate::ssa_flat_licm::expected_flat_tag(zir, opt, out, root);
+                        if invariant.contains(&root)
+                            && let Some(wt) = wt
+                        {
+                            wants.entry(root).or_insert(wt);
                         }
                     }
                 }
@@ -159,9 +153,7 @@ fn collect_invariant_array_gets(
                     for arm in zir.else_arms(arms).unwrap_or(&[]) {
                         stack.push(arm.handler);
                     }
-                    if let Some(dr) = default_arm {
-                        stack.push(dr);
-                    }
+                    stack.extend(default_arm);
                 }
                 _ => crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack),
             }
@@ -188,41 +180,41 @@ fn bind_inv_aliases(
 }
 
 fn emit_preheader_eff_len(
-    builder: &mut FunctionBuilder<'_>,
+    b: &mut FunctionBuilder<'_>,
     ct: Value,
     cp: Value,
     want_tag: ObjTag,
 ) -> Value {
-    let zero = builder.ins().iconst(types::I64, 0);
-    let is_heap = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
-    let chk_blk = builder.create_block();
-    let done_blk = builder.create_block();
-    builder.append_block_param(done_blk, types::I64);
-    builder
-        .ins()
-        .brif(is_heap, chk_blk, &[], done_blk, &[BlockArg::Value(zero)]);
-
-    builder.switch_to_block(chk_blk);
-    builder.seal_block(chk_blk);
+    let zero = b.ins().iconst(types::I64, 0);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
+    let (chk_blk, done_blk) = (b.create_block(), b.create_block());
+    b.append_block_param(done_blk, types::I64);
+    let z_arg = [BlockArg::Value(zero)];
+    b.ins().brif(is_heap, chk_blk, &[], done_blk, &z_arg);
+    b.switch_to_block(chk_blk);
+    b.seal_block(chk_blk);
     let mf = MachMemFlags::trusted();
-    let obj_tag = builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let is_want = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64);
-    let len = builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
-    let eff = builder.ins().select(is_want, len, zero);
-    builder.ins().jump(done_blk, &[BlockArg::Value(eff)]);
-
-    builder.switch_to_block(done_blk);
-    builder.seal_block(done_blk);
-    builder.block_params(done_blk)[0]
+    let obj_tag = b.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let is_want = b.ins().icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64);
+    let len = b.ins().uload32(mf, cp, FLAT_LEN_OFF);
+    let eff = b.ins().select(is_want, len, zero);
+    b.ins().jump(done_blk, &[BlockArg::Value(eff)]);
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+    b.block_params(done_blk)[0]
 }
 
-/// Identifies `PrimOp::TupleGet` outputs that are only inspected by pure
-/// read-only tag/atom/length predicates in the same region and dropped by
-/// Perceus (`RcOp::Drop`) in the same region with zero `RcOp::Dup` ops.
+const fn is_readonly_borrow_pred(kind: NodeKind) -> bool {
+    use PrimOp as P;
+    matches!(
+        kind,
+        NodeKind::Prim(P::AtomIs(_) | P::IsAnyAtom | P::ArrayLen | P::BytesLen | P::RangeLen)
+            | NodeKind::Prim(P::MapLen | P::SetLen)
+    )
+}
+
+/// Identifies `PrimOp::TupleGet` outputs that are only inspected by pure read-only
+/// tag/atom/length predicates in the same region and dropped in the same region.
 #[must_use]
 pub(crate) fn collect_borrowed_tuple_gets(
     zir: &ZirModule,
@@ -250,10 +242,7 @@ pub(crate) fn collect_borrowed_tuple_gets(
             let Some(node) = zir.nodes.get(nid) else {
                 continue;
             };
-            let pure_pred = matches!(
-                node.kind,
-                NodeKind::Prim(PrimOp::AtomIs(_) | PrimOp::IsAnyAtom)
-            );
+            let pure_pred = is_readonly_borrow_pred(node.kind);
             for &inp in zir.node_inputs(nid).unwrap_or(&[]) {
                 if let Some(&(def_rid, _)) = candidates.get(&inp)
                     && (!pure_pred || def_rid != rid)
@@ -270,60 +259,36 @@ pub(crate) fn collect_borrowed_tuple_gets(
         .collect()
 }
 
-fn collect_region_rc_stats(
-    regions: &[RegionId],
-    rc_plan: &ModuleRcPlan,
-) -> (
+type RegionRcStats = (
     FastHashSet<ValueId>,
     FastHashMap<ValueId, RegionId>,
     FastHashMap<ValueId, usize>,
-) {
-    let mut inc_vals = FastHashSet::default();
-    let mut dec_region = FastHashMap::default();
-    let mut dec_count = FastHashMap::default();
+);
+
+fn collect_region_rc_stats(regions: &[RegionId], rc_plan: &ModuleRcPlan) -> RegionRcStats {
+    let (mut inc, mut dec_r, mut dec_c) = (
+        FastHashSet::default(),
+        FastHashMap::default(),
+        FastHashMap::default(),
+    );
     for &rid in regions {
         let Some(rp) = rc_plan.region(rid) else {
             continue;
         };
-        record_rc_ops(
-            &rp.entry_ops,
-            rid,
-            &mut inc_vals,
-            &mut dec_region,
-            &mut dec_count,
-        );
-        record_rc_ops(
-            &rp.exit_ops,
-            rid,
-            &mut inc_vals,
-            &mut dec_region,
-            &mut dec_count,
-        );
+        record_rc_ops(&rp.entry_ops, rid, &mut inc, &mut dec_r, &mut dec_c);
+        record_rc_ops(&rp.exit_ops, rid, &mut inc, &mut dec_r, &mut dec_c);
         for &nid in &rp.node_order {
             if let Some(nops) = rc_plan.node(nid) {
-                record_rc_ops(
-                    &nops.pre,
-                    rid,
-                    &mut inc_vals,
-                    &mut dec_region,
-                    &mut dec_count,
-                );
-                record_rc_ops(
-                    &nops.post,
-                    rid,
-                    &mut inc_vals,
-                    &mut dec_region,
-                    &mut dec_count,
-                );
+                record_rc_ops(&nops.pre, rid, &mut inc, &mut dec_r, &mut dec_c);
+                record_rc_ops(&nops.post, rid, &mut inc, &mut dec_r, &mut dec_c);
             }
         }
     }
-    (inc_vals, dec_region, dec_count)
+    (inc, dec_r, dec_c)
 }
 
-fn collect_body_regions(zir: &ZirModule, body: RegionId) -> Vec<RegionId> {
-    let mut regions = Vec::new();
-    let mut stack = vec![body];
+pub(crate) fn collect_body_regions(zir: &ZirModule, body: RegionId) -> Vec<RegionId> {
+    let (mut regions, mut stack) = (Vec::new(), vec![body]);
     while let Some(rid) = stack.pop() {
         let Some(reg) = zir.regions.get(rid) else {
             continue;
@@ -338,14 +303,14 @@ fn collect_body_regions(zir: &ZirModule, body: RegionId) -> Vec<RegionId> {
     regions
 }
 
-fn is_safe_borrowed_tuple_subject(ty: &zed_zir::ZirType, idx: usize) -> bool {
+fn is_safe_borrowed_tuple_subject(ty: &ZirType, idx: usize) -> bool {
     match ty {
-        zed_zir::ZirType::Tuple(elems) => idx < elems.len(),
-        zed_zir::ZirType::Union(arms) => {
+        ZirType::Tuple(elems) => idx < elems.len(),
+        ZirType::Union(arms) => {
             !arms.is_empty()
                 && arms.iter().all(|a| match a {
-                    zed_zir::ZirType::Atom(_) => true,
-                    zed_zir::ZirType::Tuple(elems) => idx < elems.len(),
+                    ZirType::Atom(_) => true,
+                    ZirType::Tuple(elems) => idx < elems.len(),
                     _ => false,
                 })
         }
@@ -378,14 +343,10 @@ fn collect_tuple_get_candidates(
     dec_region: &FastHashMap<ValueId, RegionId>,
     dec_count: &FastHashMap<ValueId, usize>,
 ) -> FastHashMap<ValueId, (RegionId, ValueId)> {
-    let mut candidates: FastHashMap<ValueId, (RegionId, ValueId)> = FastHashMap::default();
+    let mut candidates = FastHashMap::default();
     for &rid in regions {
-        let Some(reg) = zir.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            if let Some(node) = zir.nodes.get(nid)
-                && let NodeKind::Prim(PrimOp::TupleGet(idx)) = node.kind
+        for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            if let Some(NodeKind::Prim(PrimOp::TupleGet(idx))) = zir.nodes.get(nid).map(|n| n.kind)
                 && let Some(&tup) = zir.node_inputs(nid).and_then(|s| s.first())
                 && zir
                     .edge_fact(tup)
@@ -398,8 +359,8 @@ fn collect_tuple_get_candidates(
                 })
                 && let Some(&out) = zir.node_outputs(nid).and_then(|s| s.first())
                 && !inc_vals.contains(&out)
-                && dec_count.get(&out).copied() == Some(1)
-                && dec_region.get(&out).copied() == Some(rid)
+                && dec_count.get(&out) == Some(&1)
+                && dec_region.get(&out) == Some(&rid)
             {
                 candidates.insert(out, (rid, tup));
             }
@@ -429,25 +390,24 @@ fn record_rc_ops(
     }
 }
 
-/// Returns `true` iff `reprs` is a single boxed word plus zero or more trailing zero-register
-/// `UnboxedUnit` phantom state tokens.
+/// Returns `true` iff `reprs` is a single boxed word plus zero or more `UnboxedUnit` tokens.
 pub(crate) fn is_single_boxed_word_return(reprs: &[ValRepr]) -> bool {
-    matches!(
-        reprs.first(),
-        Some(ValRepr::BoxedWord | ValRepr::NichedPtr(_))
-    ) && reprs[1..].iter().all(|&r| r == ValRepr::UnboxedUnit)
+    reprs
+        .first()
+        .is_some_and(|r| matches!(r, ValRepr::BoxedWord | ValRepr::NichedPtr(_)))
+        && reprs[1..].iter().all(|&r| r == ValRepr::UnboxedUnit)
 }
 
-pub(crate) const fn is_compound_node(kind: zed_zir::NodeKind) -> bool {
-    use zed_zir::NodeKind as K;
+pub(crate) const fn is_compound_node(kind: NodeKind) -> bool {
+    use NodeKind::{DagSchedule, ElseHandle, Gamma, ParBool, ParFork, Theta};
     matches!(
         kind,
-        K::Gamma { .. }
-            | K::Theta { .. }
-            | K::ElseHandle { .. }
-            | K::ParBool { .. }
-            | K::ParFork { .. }
-            | K::DagSchedule { .. }
+        Gamma { .. }
+            | Theta { .. }
+            | ElseHandle { .. }
+            | ParBool { .. }
+            | ParFork { .. }
+            | DagSchedule { .. }
     )
 }
 
@@ -455,15 +415,84 @@ pub(crate) fn maybe_inline_leaf_calls(
     allow: bool,
     zir: &ZirModule,
     active_zir: &mut Option<ZirModule>,
-    active_rc: &mut Option<zed_zir::ModuleRcPlan>,
+    active_rc: &mut Option<ModuleRcPlan>,
 ) -> Result<(), crate::CodegenError> {
-    if allow && crate::leaf_inline::has_eligible_leaf_calls(active_zir.as_ref().unwrap_or(zir)) {
-        let mut inlined = active_zir.take().unwrap_or_else(|| zir.clone());
-        if crate::leaf_inline::inline_small_leaf_calls(&mut inlined) > 0 {
-            let rc = crate::tail_call::tree_shake_cg::plan_apply_verify_rc(&mut inlined)?;
-            *active_zir = Some(inlined);
-            *active_rc = Some(rc);
+    if !allow {
+        return Ok(());
+    }
+    let cur = active_zir.as_ref().unwrap_or(zir);
+    let w_inl = crate::leaf_inline::has_eligible_leaf_calls(cur);
+    let w_rng = crate::ssa_pvec_fast::has_scalarizable_ranges(cur);
+    if w_inl || w_rng {
+        let had = active_zir.is_some();
+        let (mut rw, mut chg) = (active_zir.take().unwrap_or_else(|| zir.clone()), 0usize);
+        if w_inl {
+            chg += crate::leaf_inline::inline_small_leaf_calls(&mut rw);
+        }
+        if chg > 0 || w_rng {
+            chg += crate::ssa_pvec_fast::scalarize_non_escaping_ranges(&mut rw);
+        }
+        if chg > 0 {
+            let rc = crate::tail_call::tree_shake_cg::plan_apply_verify_rc(&mut rw)?;
+            (*active_rc, *active_zir) = (Some(rc), Some(rw));
+        } else if had {
+            *active_zir = Some(rw);
         }
     }
     Ok(())
+}
+
+pub(crate) fn push_zir_node(
+    zir: &mut ZirModule,
+    ns: &mut Vec<NodeId>,
+    rid: RegionId,
+    kind: NodeKind,
+    ins: &[ValueId],
+    fact: EdgeFact,
+) -> ValueId {
+    let inputs = IdSpan::new(zir.value_pool.len() as u32, ins.len() as u32);
+    zir.value_pool.extend_from_slice(ins);
+    let outputs = IdSpan::EMPTY;
+    let nid = zir.nodes.push(Node {
+        region: rid,
+        kind,
+        inputs,
+        outputs,
+    });
+    zir.node_spans.push(Span::synthetic());
+    let origin = ValueOrigin::NodeOutput {
+        node: nid,
+        index: 0,
+    };
+    let ov = zir.values.push(ValueDef {
+        origin,
+        region: rid,
+        name: None,
+    });
+    zir.edge_facts.push(fact);
+    let os = zir.value_pool.len() as u32;
+    zir.value_pool.push(ov);
+    if let Some(n) = zir.nodes.get_mut(nid) {
+        n.outputs = IdSpan::new(os, 1);
+    }
+    ns.push(nid);
+    ov
+}
+
+pub(crate) fn kill_zir_node(zir: &mut ZirModule, nid: NodeId) {
+    let outs = zir.node_outputs(nid).unwrap_or(&[]).to_vec();
+    let ucid = zir.consts.push(ConstVal::Unit);
+    if let Some(n) = zir.nodes.get_mut(nid) {
+        (n.kind, n.inputs) = (NodeKind::Const(ucid), IdSpan::EMPTY);
+    }
+    for ov in outs {
+        if let Some(f) = zir.edge_facts.get_mut(ov.0 as usize) {
+            (f.ty, f.domain, f.alias) = (ZirType::Unit, None, AliasClass::Unknown);
+        }
+    }
+}
+
+pub(crate) fn bounded_i64_fact(lo: i64, hi: i64) -> EdgeFact {
+    let iv = IntInterval::closed(Int::from(lo), Int::from(hi.max(lo)));
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv))
 }

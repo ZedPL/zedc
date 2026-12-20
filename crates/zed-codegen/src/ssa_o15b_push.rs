@@ -1,9 +1,8 @@
 //! Wave O15-B preallocated `Theta` fast-push lowering (`0` `unsafe`):
 //! - Preallocates small non-empty seed `ArrayMake([e0..ek])` (`1 <= k <= 4`)
-//!   `Theta` loop builders.
+//!   `Theta` loop builders (including in-place `ObjTag::Array` seeding).
 //! - Installs preheader-verified `FastPushGuard`s with induction-derived
-//!   `base_off = init_len - iv0`, eliminating per-iteration `len` loads and
-//!   store-to-load forwarding stalls on unconditional single-use `ArrayPush`.
+//!   `base_off = init_len - iv0`, eliding redundant `rc == 1` checks when UMP-unique.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +18,7 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_ext::ssa_ump_elide::{emit_ump_assert_unique_if_poison, should_elide_cow};
 
 const MAX_SEED_ARRAY_LEN: usize = 4;
 
@@ -88,8 +88,9 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
             continue;
         };
         let kind = classify_flat_kind(zir, fl.mctx.opt, pvid, elem_vid);
+        let ump_unique = is_ump_unique_push_slot(fl, body, idx, inp, pvid, push_nid);
         if !seed_elems.is_empty() && !fl.mctx.ext.pingpong.is_claimed(body, idx) {
-            prealloc_seeded_array(fl, idx, kind, &seed_elems, trips, init_vals);
+            prealloc_seeded_array(fl, idx, kind, &seed_elems, trips, init_vals, ump_unique);
         }
         let want_tag = match kind {
             ARRAY_PREALLOC_FLAT_I64 => ObjTag::FlatI64,
@@ -97,7 +98,8 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
             _ => continue,
         };
         let (pt, pp) = box_to_word(&mut fl.builder, init_vals[idx]);
-        let (fast_ok, base_off) = emit_fast_push_preheader_guard(fl, pt, pp, want_tag, trips, iv0);
+        let (fast_ok, base_off) =
+            emit_fast_push_preheader_guard(fl, pt, pp, want_tag, trips, iv0, ump_unique);
         let guard = FastPushGuard {
             fast_ok,
             want_tag,
@@ -110,6 +112,22 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
     FastPushScope { saved }
 }
 
+fn is_ump_unique_push_slot<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    slot_idx: usize,
+    inp: ValueId,
+    pvid: ValueId,
+    push_nid: NodeId,
+) -> bool {
+    let ump = &fl.mctx.ext.ump;
+    let st_excl = ump.is_stack_excluded(fl.mctx.zir, &fl.mctx.ext.o15b.stack_uniq_vids, inp);
+    !fl.mctx.ext.pingpong.is_claimed(body, slot_idx)
+        && should_elide_cow(fl, Some(push_nid), Some(pvid))
+        && !st_excl
+        && !ump.arena.is_arena_elided(inp)
+}
+
 fn prealloc_seeded_array<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     slot_idx: usize,
@@ -117,14 +135,13 @@ fn prealloc_seeded_array<M: Module>(
     seed_elems: &[ValueId],
     trips: Value,
     init_vals: &mut [SsaVal],
+    ump_unique: bool,
 ) {
     let cap_v = fl.builder.ins().iadd_imm_s(trips, seed_elems.len() as i64);
     let kind_v = fl.builder.ins().iconst(types::I64, i64::from(kind));
     let atoms_ptr = fl.atoms_ptr_val();
-    let alloc_fn = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.array_with_capacity, fl.builder.func);
+    let fn_id = fl.mctx.rt.array_with_capacity;
+    let alloc_fn = fl.mctx.clif.declare_func_in_func(fn_id, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -136,29 +153,32 @@ fn prealloc_seeded_array<M: Module>(
     if !crate::ssa_ctrl::ssa_theta_fast_loop::ssa_min_reassoc::try_emit_inline_flat_seed_stores(
         fl, kind, at, ap, seed_elems,
     ) {
-        let push_fn = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.coll.pvec_push, fl.builder.func);
+        let p_id = fl.mctx.rt.coll.pvec_push;
         for &ev in seed_elems {
             let ev_val = fl.val(ev);
             let (vt, vp) = box_to_word(&mut fl.builder, ev_val);
-            call_rc_if_heap(fl, vt, vp, fl.mctx.rt.inc_rc);
+            drop_heap_if_live(fl, vt, vp, fl.mctx.rt.inc_rc);
+            let pf = fl.mctx.clif.declare_func_in_func(p_id, fl.builder.func);
             let pc = fl
                 .builder
                 .ins()
-                .call(push_fn, &[fl.ctx_val, atoms_ptr, at, ap, vt, vp]);
+                .call(pf, &[fl.ctx_val, atoms_ptr, at, ap, vt, vp]);
             let r = fl.builder.inst_results(pc);
-            at = r[0];
-            ap = r[1];
+            (at, ap) = (r[0], r[1]);
         }
     }
     let (ot, op) = box_to_word(&mut fl.builder, init_vals[slot_idx]);
-    call_rc_if_heap(fl, ot, op, fl.mctx.rt.dec_rc);
+    let drop_fn = if ump_unique && fl.restitute_mask.is_none() {
+        fl.mctx.ext.ump.stats.unique_drops_elided += 1;
+        fl.mctx.rt.ump.drop_unique
+    } else {
+        fl.mctx.rt.dec_rc
+    };
+    drop_heap_if_live(fl, ot, op, drop_fn);
     init_vals[slot_idx] = SsaVal::Word(at, ap);
 }
 
-fn call_rc_if_heap<M: Module>(
+fn drop_heap_if_live<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
     wp: Value,
@@ -168,9 +188,10 @@ fn call_rc_if_heap<M: Module>(
         .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
-    let rc_blk = fl.builder.create_block();
-    let cont_blk = fl.builder.create_block();
-    fl.builder.ins().brif(is_heap, rc_blk, &[], cont_blk, &[]);
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, wp, 0);
+    let live = fl.builder.ins().band(is_heap, non_null);
+    let (rc_blk, cont_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    fl.builder.ins().brif(live, rc_blk, &[], cont_blk, &[]);
     fl.builder.switch_to_block(rc_blk);
     fl.builder.seal_block(rc_blk);
     let callee = fl.mctx.clif.declare_func_in_func(rc_fn_id, fl.builder.func);
@@ -187,30 +208,39 @@ fn emit_fast_push_preheader_guard<M: Module>(
     want_tag: ObjTag,
     trips: Value,
     iv0: Value,
+    ump_unique: bool,
 ) -> (Value, Value) {
+    let false_v = fl.builder.ins().iconst(types::I8, 0);
+    let zero_v = fl.builder.ins().iconst(types::I64, 0);
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, pt, tag::HEAP_PTR as i64);
+    let (chk_blk, done_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    fl.builder.append_block_param(done_blk, types::I8);
+    fl.builder.append_block_param(done_blk, types::I64);
+    let def_args = [BlockArg::Value(false_v), BlockArg::Value(zero_v)];
+    fl.builder
+        .ins()
+        .brif(is_heap, chk_blk, &[], done_blk, &def_args);
+    fl.builder.switch_to_block(chk_blk);
+    fl.builder.seal_block(chk_blk);
+    if ump_unique {
+        fl.mctx.ext.ump.stats.cow_checks_elided += 1;
+        emit_ump_assert_unique_if_poison(fl, pt, pp);
+    }
     let b = &mut fl.builder;
-    let false_v = b.ins().iconst(types::I8, 0);
-    let zero_v = b.ins().iconst(types::I64, 0);
-    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, pt, tag::HEAP_PTR as i64);
-    let (chk_blk, done_blk) = (b.create_block(), b.create_block());
-    b.append_block_param(done_blk, types::I8);
-    b.append_block_param(done_blk, types::I64);
-    b.ins().brif(
-        is_heap,
-        chk_blk,
-        &[],
-        done_blk,
-        &[BlockArg::Value(false_v), BlockArg::Value(zero_v)],
-    );
-    b.switch_to_block(chk_blk);
-    b.seal_block(chk_blk);
     let mf = MachMemFlags::trusted();
-    let rc = b.ins().load(types::I64, mf, pp, FLAT_RC_OFF);
     let obj_tag = b.ins().uload8(types::I64, mf, pp, FLAT_TAG_OFF);
-    let rc_diff = b.ins().bxor_imm_s(rc, 1);
-    let tag_diff = b.ins().bxor_imm_s(obj_tag, want_tag as i64);
-    let hdr_diff = b.ins().bor(rc_diff, tag_diff);
-    let hdr_ok = b.ins().icmp_imm_s(IntCC::Equal, hdr_diff, 0);
+    let hdr_ok = if ump_unique {
+        b.ins().icmp_imm_s(IntCC::Equal, obj_tag, want_tag as i64)
+    } else {
+        let rc = b.ins().load(types::I64, mf, pp, FLAT_RC_OFF);
+        let rc_diff = b.ins().bxor_imm_s(rc, 1);
+        let tag_diff = b.ins().bxor_imm_s(obj_tag, want_tag as i64);
+        let hdr_diff = b.ins().bor(rc_diff, tag_diff);
+        b.ins().icmp_imm_s(IntCC::Equal, hdr_diff, 0)
+    };
     let len = b.ins().uload32(mf, pp, FLAT_LEN_OFF);
     let cap = b.ins().uload32(mf, pp, FLAT_CAP_OFF);
     let len_le_cap = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, len, cap);
@@ -219,10 +249,8 @@ fn emit_fast_push_preheader_guard<M: Module>(
     let cap_ok = b.ins().band(len_le_cap, trips_ok);
     let both = b.ins().band(hdr_ok, cap_ok);
     let base_off = b.ins().isub(len, iv0);
-    b.ins().jump(
-        done_blk,
-        &[BlockArg::Value(both), BlockArg::Value(base_off)],
-    );
+    let args = [BlockArg::Value(both), BlockArg::Value(base_off)];
+    b.ins().jump(done_blk, &args);
     b.switch_to_block(done_blk);
     b.seal_block(done_blk);
     let params = b.block_params(done_blk);
@@ -236,8 +264,10 @@ fn compute_trip_count<M: Module>(
     inclusive: bool,
 ) -> Value {
     let b = &mut fl.builder;
-    let one = b.ins().iconst(types::I64, 1);
-    let ovf = b.ins().iconst(types::I64, i64::MAX - 8);
+    let (one, ovf) = (
+        b.ins().iconst(types::I64, 1),
+        b.ins().iconst(types::I64, i64::MAX - 8),
+    );
     let diff = b.ins().isub(bound_v, iv0);
     let raw = if inclusive {
         b.ins().iadd_imm_s(diff, 1)
@@ -262,20 +292,15 @@ fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
         else {
             break;
         };
-        let mut found = None;
-        for (gnid, gnode) in zir.nodes.iter_enumerated() {
-            if let NodeKind::Gamma { branches } = gnode.kind
-                && zir
-                    .gamma_branches(branches)
-                    .is_some_and(|b| b.contains(&region))
-            {
-                found = zir
-                    .node_inputs(gnid)
-                    .and_then(|ins| ins.get(1 + index as usize))
-                    .copied();
-                break;
-            }
-        }
+        let found = zir.nodes.iter_enumerated().find_map(|(gnid, gnode)| {
+            let NodeKind::Gamma { branches } = gnode.kind else {
+                return None;
+            };
+            zir.gamma_branches(branches)
+                .is_some_and(|b| b.contains(&region))
+                .then(|| zir.node_inputs(gnid)?.get(1 + index as usize).copied())
+                .flatten()
+        });
         let Some(outer) = found else { break };
         vid = outer;
     }
@@ -283,18 +308,14 @@ fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
 }
 
 fn small_array_make_elems(zir: &ZirModule, vid: ValueId) -> Option<Vec<ValueId>> {
-    let v = unwrap_gamma_param(zir, vid);
-    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(v).map(|val| val.origin) else {
+    let ValueOrigin::NodeOutput { node, .. } = zir.values.get(unwrap_gamma_param(zir, vid))?.origin
+    else {
         return None;
     };
-    if !matches!(
-        zir.nodes.get(node).map(|n| n.kind),
-        Some(NodeKind::Prim(PrimOp::ArrayMake))
-    ) {
-        return None;
-    }
-    let elems = zir.node_inputs(node).unwrap_or(&[]);
-    (elems.len() <= MAX_SEED_ARRAY_LEN).then(|| elems.to_vec())
+    (zir.nodes.get(node)?.kind == NodeKind::Prim(PrimOp::ArrayMake))
+        .then(|| zir.node_inputs(node).unwrap_or(&[]))
+        .filter(|e| e.len() <= MAX_SEED_ARRAY_LEN)
+        .map(<[ValueId]>::to_vec)
 }
 
 fn single_array_push_use(
@@ -303,35 +324,26 @@ fn single_array_push_use(
     pvid: ValueId,
     nvid: ValueId,
 ) -> Option<NodeId> {
-    let Some(ValueOrigin::NodeOutput { node: push_nid, .. }) =
-        zir.values.get(nvid).map(|v| v.origin)
-    else {
+    let ValueOrigin::NodeOutput { node: push_nid, .. } = zir.values.get(nvid)?.origin else {
         return None;
     };
-    if !matches!(
-        zir.nodes.get(push_nid).map(|n| n.kind),
-        Some(NodeKind::Prim(PrimOp::ArrayPush))
-    ) {
-        return None;
-    }
-    let pins = zir.node_inputs(push_nid).unwrap_or(&[]);
-    if pins.len() != 2 || pins[0] != pvid {
+    if zir.nodes.get(push_nid)?.kind != NodeKind::Prim(PrimOp::ArrayPush)
+        || zir
+            .node_inputs(push_nid)
+            .is_none_or(|p| p.len() != 2 || p[0] != pvid)
+    {
         return None;
     }
     let mut uses = 0usize;
-    let mut stack = vec![body];
-    while let Some(rid) = stack.pop() {
-        let Some(reg) = zir.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
-            for &inp in zir.node_inputs(nid).unwrap_or(&[]) {
-                if inp == pvid {
-                    uses += 1;
-                }
-            }
-            if let Some(node) = zir.nodes.get(nid) {
-                crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+    for rid in crate::ssa_o15b_fast::collect_body_regions(zir, body) {
+        if let Some(reg) = zir.regions.get(rid) {
+            for &nid in &reg.nodes {
+                uses += zir
+                    .node_inputs(nid)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|&&v| v == pvid)
+                    .count();
             }
         }
     }
@@ -365,20 +377,18 @@ pub(crate) fn detect_simple_induction(
     if next_vids.len() != body_params.len() {
         return None;
     }
-    let Some(ValueOrigin::NodeOutput { node: cond_nid, .. }) =
-        zir.values.get(cond_vid).map(|v| v.origin)
-    else {
+    let ValueOrigin::NodeOutput { node: cond_nid, .. } = zir.values.get(cond_vid)?.origin else {
         return None;
     };
-    let inclusive = match zir.nodes.get(cond_nid).map(|n| n.kind) {
-        Some(NodeKind::Prim(PrimOp::Lt)) => false,
-        Some(NodeKind::Prim(PrimOp::Le)) => true,
+    let inclusive = match zir.nodes.get(cond_nid)?.kind {
+        NodeKind::Prim(PrimOp::Lt) => false,
+        NodeKind::Prim(PrimOp::Le) => true,
         _ => return None,
     };
     let &[lhs, rhs] = zir.node_inputs(cond_nid)?.first_chunk::<2>()?;
     let iv_idx = body_params
         .iter()
-        .zip(next_vids.iter())
+        .zip(next_vids)
         .enumerate()
         .find_map(|(i, (&p, &n))| (n == lhs && is_add_one(zir, p, n)).then_some(i))?;
     Some((iv_idx, rhs, inclusive, next_vids.to_vec()))
@@ -388,10 +398,7 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
     let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(next).map(|v| v.origin) else {
         return false;
     };
-    if !matches!(
-        zir.nodes.get(node).map(|n| n.kind),
-        Some(NodeKind::Prim(PrimOp::Add))
-    ) {
+    if zir.nodes.get(node).map(|n| n.kind) != Some(NodeKind::Prim(PrimOp::Add)) {
         return false;
     }
     let is_one = |v: ValueId| {
@@ -403,10 +410,7 @@ fn is_add_one(zir: &ZirModule, p: ValueId, next: ValueId) -> bool {
             |cid| matches!(zir.const_val(cid), Some(ConstVal::Int(n)) if n.to_i64() == Some(1));
         matches!(zir.nodes.get(cn).map(|n| n.kind), Some(NodeKind::Const(cid)) if c1(cid))
     };
-    matches!(
-        zir.node_inputs(node),
-        Some([a, b]) if (*a == p && is_one(*b)) || (*b == p && is_one(*a))
-    )
+    matches!(zir.node_inputs(node), Some([a, b]) if (*a == p && is_one(*b)) || (*b == p && is_one(*a)))
 }
 
 pub(crate) fn resolve_bound_i64<M: Module>(
@@ -418,13 +422,12 @@ pub(crate) fn resolve_bound_i64<M: Module>(
     bound_vid: ValueId,
 ) -> Option<Value> {
     if let Some(pos) = body_params.iter().position(|&p| p == bound_vid) {
-        if next_vids.get(pos).copied() != Some(bound_vid) {
-            return None;
-        }
-        return match init_vals.get(pos).copied() {
-            Some(SsaVal::I64(v)) => Some(v),
-            _ => None,
-        };
+        return (next_vids.get(pos) == Some(&bound_vid))
+            .then(|| match init_vals.get(pos).copied() {
+                Some(SsaVal::I64(v)) => Some(v),
+                _ => None,
+            })
+            .flatten();
     }
     if let Some(ValueOrigin::NodeOutput { node, .. }) =
         fl.mctx.zir.values.get(bound_vid).map(|v| v.origin)
@@ -451,17 +454,16 @@ pub(crate) fn try_fast_push_len<M: Module>(
     _ap: Value,
     slow_blk: cranelift_codegen::ir::Block,
 ) -> Option<Value> {
-    let g = inputs
-        .first()
-        .and_then(|v| fl.mctx.ext.o15b.fast_push_guards.get(v).copied())
-        .filter(|g| {
-            g.want_tag
-                == match elem {
-                    FlatElemSsa::I64(_) => ObjTag::FlatI64,
-                    FlatElemSsa::F64(_) => ObjTag::FlatF64,
-                    FlatElemSsa::Word(_, _) => ObjTag::Array,
-                }
-        })?;
+    let want = match elem {
+        FlatElemSsa::I64(_) => ObjTag::FlatI64,
+        FlatElemSsa::F64(_) => ObjTag::FlatF64,
+        FlatElemSsa::Word(_, _) => ObjTag::Array,
+    };
+    let guards = &fl.mctx.ext.o15b.fast_push_guards;
+    let g = guards
+        .get(inputs.first()?)
+        .copied()
+        .filter(|g| g.want_tag == want)?;
     let SsaVal::I64(iv) = fl.val(g.iv_pvid) else {
         return None;
     };
