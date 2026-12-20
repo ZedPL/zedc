@@ -5,7 +5,9 @@
 //! both Cranelift JIT and the standalone `< 1 MB` `libzed_aot_rt.a` archive.
 
 use zed_num::Int;
-use zed_rt::{ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, Word, builtin_atom};
+use zed_rt::{
+    ObjTag, RANGE_FLAG_INCLUSIVE, RANGE_FLAG_OPEN, RtContext, SMALL_INLINE_CAP, Word, builtin_atom,
+};
 
 use crate::abi_map::AtomTable;
 use crate::rt_arith::{int_to_word_with_atom, word_to_int};
@@ -33,31 +35,35 @@ pub(crate) unsafe extern "C" fn zed_jit_bytes_make_owned(
         const INLINE_BYTES_CAP: usize = 64;
         if items.len() <= INLINE_BYTES_CAP {
             let mut buf = [0u8; INLINE_BYTES_CAP];
-            for (dst, &w) in buf.iter_mut().zip(items.iter()) {
-                let Some(byte) = w.as_int().and_then(|k| u8::try_from(k).ok()).or_else(|| {
-                    word_to_int(c, w)?
-                        .to_i64()
-                        .and_then(|k| u8::try_from(k).ok())
-                }) else {
+            for (dst, &w) in buf.iter_mut().zip(items) {
+                let Some(byte) = word_to_byte(c, w) else {
                     return Word::atom(tbl.invalid);
                 };
                 *dst = byte;
+            }
+            if items.len() <= SMALL_INLINE_CAP {
+                return Word::small_bytes(&buf[..items.len()]).unwrap_or(Word::unit());
             }
             return or_rt_err(tbl, c.heap.alloc_bytes(&buf[..items.len()]));
         }
         let mut buf = Vec::with_capacity(items.len());
         for &w in items {
-            let Some(byte) = w.as_int().and_then(|k| u8::try_from(k).ok()).or_else(|| {
-                word_to_int(c, w)?
-                    .to_i64()
-                    .and_then(|k| u8::try_from(k).ok())
-            }) else {
+            let Some(byte) = word_to_byte(c, w) else {
                 return Word::atom(tbl.invalid);
             };
             buf.push(byte);
         }
         or_rt_err(tbl, c.heap.alloc_bytes(&buf))
     }
+}
+
+#[expect(unsafe_code, reason = "delegates to word_to_int over live RtContext")]
+unsafe fn word_to_byte(c: &RtContext, w: Word) -> Option<u8> {
+    // SAFETY: Caller passes valid live `c` and `w`.
+    let k = w
+        .as_int()
+        .or_else(|| unsafe { word_to_int(c, w) }?.to_i64())?;
+    u8::try_from(k).ok()
 }
 
 /// Indexes a borrowed `Bytes` value, returning `Word::int(0..=255)` or `#outOfBounds`.
@@ -432,39 +438,61 @@ mod o10_prealloc_tests {
     #[test]
     #[expect(
         unsafe_code,
-        reason = "exercises C-ABI zed_jit_array_with_capacity_owned shim"
+        reason = "unit-tests C-ABI array prealloc and bytes_make shims"
     )]
-    fn jit_array_with_capacity_owned_handles_null_neg_and_all_kinds() {
-        let atoms = AtomTable::default();
-        let atoms_ptr = &raw const atoms;
-        // SAFETY: Null ctx is guarded inside `zed_jit_array_with_capacity_owned`.
-        let null_w =
-            unsafe { zed_jit_array_with_capacity_owned(std::ptr::null_mut(), atoms_ptr, 1, 8) };
-        assert_eq!(null_w, Word::atom(builtin_atom::TYPE_MISMATCH));
-
-        let mut ctx = RtContext::new(256);
-        let ctx_ptr = &raw mut ctx;
-        // SAFETY: `ctx_ptr` and `atoms_ptr` are valid.
+    fn jit_array_prealloc_and_small_bytes_make_zero_alloc() {
+        let (atoms, mut ctx) = (AtomTable::default(), RtContext::new(256));
+        let (ap, cp, inv) = (&raw const atoms, &raw mut ctx, Word::atom(atoms.invalid));
+        // SAFETY: Valid `cp`, `ap`, and stack slices; null ctx is guarded inside both shims.
         unsafe {
-            let neg = zed_jit_array_with_capacity_owned(ctx_ptr, atoms_ptr, 0, -3);
+            assert_eq!(
+                zed_jit_array_with_capacity_owned(std::ptr::null_mut(), ap, 1, 8),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+            let neg = zed_jit_array_with_capacity_owned(cp, ap, 0, -3);
             assert_eq!(
                 ctx.heap.header(neg).map(|h| (h.tag, h.cap)),
                 Ok((ObjTag::FlatI64, 0))
             );
             let _ = ctx.heap.dec_rc(neg);
-
             for (k, tag) in [
                 (i64::from(ARRAY_PREALLOC_FLAT_I64), ObjTag::FlatI64),
                 (i64::from(ARRAY_PREALLOC_FLAT_F64), ObjTag::FlatF64),
                 (i64::from(ARRAY_PREALLOC_BOXED), ObjTag::Array),
             ] {
-                let w = zed_jit_array_with_capacity_owned(ctx_ptr, atoms_ptr, k, 6);
+                let w = zed_jit_array_with_capacity_owned(cp, ap, k, 6);
                 assert_eq!(
                     ctx.heap.header(w).map(|h| (h.tag, h.len, h.cap)),
                     Ok((tag, 0, 6))
                 );
                 let _ = ctx.heap.dec_rc(w);
             }
+            let mk = |ws: &[Word]| zed_jit_bytes_make_owned(cp, ap, ws.as_ptr(), ws.len());
+            assert_eq!(
+                zed_jit_bytes_make_owned(std::ptr::null_mut(), ap, std::ptr::null(), 0),
+                Word::atom(builtin_atom::TYPE_MISMATCH)
+            );
+            for len in (0..=15usize).chain([65]) {
+                let ws: Vec<Word> = (0..len).map(|i| Word::int((i & 0xFF) as i64)).collect();
+                let w = mk(&ws);
+                if len <= SMALL_INLINE_CAP {
+                    assert!(w.is_small_bytes() && w.unpack_small_bytes().1 == len);
+                    assert_eq!(ctx.heap.stats().live_objects, 0);
+                } else {
+                    assert!(ctx.heap.stats().live_objects > 0);
+                    let _ = ctx.heap.dec_rc(w);
+                }
+            }
+            let big = ctx.heap.alloc_bigint(1, &[42u64]).unwrap_or(Word::unit());
+            let (bb, bl) = mk(&[big]).unpack_small_bytes();
+            assert_eq!(&bb[..bl], &[42u8]);
+            let _ = ctx.heap.dec_rc(big);
+            for bad in [Word::int(-1), Word::int(256), Word::bool(true)] {
+                let mut h65 = [Word::int(1); 65];
+                h65[64] = bad;
+                assert_eq!((mk(&[Word::int(1), bad]), mk(&h65)), (inv, inv));
+            }
+            assert_eq!(mk(&[Word::int(1), inv]), inv);
         }
         assert_eq!(ctx.heap.stats().live_objects, 0);
     }
