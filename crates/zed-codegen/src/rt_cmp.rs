@@ -84,8 +84,8 @@ unsafe fn word_compound_eq_step(
         if let (Some(x), Some(y)) = (word_to_i128(ctx, a), word_to_i128(ctx, b)) {
             return x == y;
         }
-        if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
-            return x == y;
+        if let Some(eq) = crate::rt_bigint::try_fast_int_eq(ctx, a, b) {
+            return eq;
         }
         if let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_rat(ctx, b)) {
             return x == y;
@@ -197,8 +197,8 @@ unsafe fn order_leaf_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Option<Or
         if let (Some(x), Some(y)) = (word_to_i128(ctx, a), word_to_i128(ctx, b)) {
             return Some(Some(x.cmp(&y)));
         }
-        if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
-            return Some(Some(x.cmp(&y)));
+        if let Some(ord) = crate::rt_bigint::try_fast_int_cmp(ctx, a, b) {
+            return Some(Some(ord));
         }
         if let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_rat(ctx, b)) {
             return Some(Some(x.cmp(&y)));

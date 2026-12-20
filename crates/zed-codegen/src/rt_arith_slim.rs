@@ -5,12 +5,15 @@
 //! `div_rem_core`, bitwise), `Rat`, `word_surface_eq`, `word_cmp`, `map_fast`,
 //! and `rope_concat` independently per compiled program.
 
-use zed_num::{CanonF32, Int};
+use zed_num::CanonF32;
 use zed_rt::{RtContext, Word, builtin_atom};
 
 use crate::abi_map::{AtomTable, F32_OP_FLAG};
-use crate::rt_arith::{i128_to_word_with_atom, int_to_word_with_atom, word_to_i128, word_to_int};
+use crate::rt_arith::{i128_to_word_with_atom, word_to_i128};
 use crate::rt_arith_fast::{FastI128Res, try_eval_i128_binary};
+use crate::rt_bigint::{
+    try_fast_int_addsub, try_fast_int_cmp, try_fast_int_divmod, try_fast_int_mul,
+};
 use crate::rt_cmp::{eval_order_binary, is_rope, word_surface_eq};
 use crate::rt_shims::{atoms_ref, ctx_mut, or_atom, user_atom_id_of};
 
@@ -94,15 +97,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_addsub(
         {
             return i128_to_word_with_atom(c, v, at.alloc_failed);
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let out: Int = match base_op {
-            1 => x.add(&y),
-            2 => x.sub(&y),
-            _ => return Word::atom(at.type_mismatch),
-        };
-        int_to_word_with_atom(c, &out, at.alloc_failed)
+        try_fast_int_addsub(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 }
 
@@ -133,11 +128,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_mul(
         {
             return i128_to_word_with_atom(c, prod, at.alloc_failed);
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let out = x.mul(&y);
-        int_to_word_with_atom(c, &out, at.alloc_failed)
+        try_fast_int_mul(c, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 }
 
@@ -172,18 +163,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_divmod(
                 FastI128Res::Int(v) => i128_to_word_with_atom(c, v, at.alloc_failed),
             };
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let res = match base_op {
-            4 => x.div_euclid(&y),
-            5 => x.rem_positive(&y),
-            _ => return Word::atom(at.type_mismatch),
-        };
-        match res {
-            Ok(v) => int_to_word_with_atom(c, &v, at.alloc_failed),
-            Err(_) => Word::atom(at.div_by_zero),
-        }
+        try_fast_int_divmod(c, base_op, at, a, b).unwrap_or_else(|| Word::atom(at.type_mismatch))
     }
 }
 
@@ -331,10 +311,9 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_ord(
             };
             return Word::bool(hit);
         }
-        let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
+        let Some(ord) = try_fast_int_cmp(c, a, b) else {
             return Word::atom(at.type_mismatch);
         };
-        let ord = x.cmp(&y);
         let hit = match base_op {
             11 => ord.is_lt(),
             12 => ord.is_le(),

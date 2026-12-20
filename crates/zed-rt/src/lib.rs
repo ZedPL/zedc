@@ -54,6 +54,7 @@ pub mod abi_rt_compile;
 pub mod abi_str;
 pub mod abi_tls;
 pub mod abi_user_grammar;
+pub mod bigint_fast;
 pub mod bytes;
 pub mod bytes_mut;
 pub mod cancel_group;

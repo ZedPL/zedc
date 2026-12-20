@@ -72,6 +72,7 @@ pub(crate) mod rt_arith_slim;
 mod rt_arith_slim_tests;
 pub mod rt_atoms;
 mod rt_atoms_hole;
+pub(crate) mod rt_bigint;
 pub mod rt_cast_str;
 mod rt_cast_str_norm;
 pub mod rt_cli;

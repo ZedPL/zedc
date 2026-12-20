@@ -63,6 +63,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_arith",
     "rt_arith_fast",
     "rt_arith_slim",
+    "rt_bigint",
     "rt_cmp",
     "rt_coll",
     "rt_coll_seq",

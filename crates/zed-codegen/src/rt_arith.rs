@@ -266,9 +266,8 @@ unsafe fn eval_unary_num(
 ) -> Word {
     // SAFETY: Caller guarantees `a` is a live word in `ctx.heap`.
     unsafe {
-        if let Some(n) = word_to_int(ctx, a) {
-            let v = if is_abs { n.abs() } else { n.neg() };
-            return int_to_word_with_atom(ctx, &v, at.alloc_failed);
+        if let Some(out) = crate::rt_bigint::try_fast_int_unary(ctx, at, a, is_abs) {
+            return out;
         }
         if let Some(f) = a.as_f64() {
             let out = if is_f32 {
@@ -366,8 +365,15 @@ unsafe fn eval_arith_binary(
         if op == 1 && is_rope(ctx, a) && is_rope(ctx, b) {
             return or_atom(ctx.heap.rope_concat(a, b), at.alloc_failed);
         }
-        if let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b)) {
-            return eval_int_arith(ctx, op, at, &x, &y);
+        if op != 8
+            && let Some(out) = crate::rt_bigint::try_fast_int_binary(ctx, op, at, a, b)
+        {
+            return out;
+        }
+        if op == 8
+            && let (Some(x), Some(y)) = (word_to_int(ctx, a), word_to_int(ctx, b))
+        {
+            return eval_int_pow(ctx, at, &x, &y);
         }
         if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
             return if is_f32 {
@@ -402,21 +408,14 @@ unsafe fn eval_arith_binary(
     }
 }
 
-fn eval_int_arith(ctx: &mut RtContext, op: u32, at: &AtomTable, x: &Int, y: &Int) -> Word {
-    let res = match op {
-        1 => Ok(x.add(y)),
-        2 => Ok(x.sub(y)),
-        3 => Ok(x.mul(y)),
-        4 => x.div_euclid(y).map_err(|_| at.div_by_zero),
-        5 => x.rem_positive(y).map_err(|_| at.div_by_zero),
-        _ => x.pow_checked(y, DEFAULT_POW_MAX_BITS).map_err(|e| {
-            if matches!(e, NumError::NegativeExponent) {
-                at.invalid
-            } else {
-                at.int_overflow
-            }
-        }),
-    };
+fn eval_int_pow(ctx: &mut RtContext, at: &AtomTable, x: &Int, y: &Int) -> Word {
+    let res = x.pow_checked(y, DEFAULT_POW_MAX_BITS).map_err(|e| {
+        if matches!(e, NumError::NegativeExponent) {
+            at.invalid
+        } else {
+            at.int_overflow
+        }
+    });
     match res {
         Ok(v) => int_to_word_with_atom(ctx, &v, at.alloc_failed),
         Err(atom) => Word::atom(atom),
