@@ -391,6 +391,7 @@ fn record_rc_ops(
 }
 
 /// Returns `true` iff `reprs` is a single boxed word plus zero or more `UnboxedUnit` tokens.
+#[cfg(test)]
 pub(crate) fn is_single_boxed_word_return(reprs: &[ValRepr]) -> bool {
     reprs
         .first()

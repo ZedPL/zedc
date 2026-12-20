@@ -328,7 +328,7 @@ fn tail_lower_rejects_non_boxed_stack_guarded_return_fail_closed() {
     .ok_or("expected fail-closed Backend error for non-boxed stack-guarded return")
     .expect("ok");
     assert!(
-        matches!(err, CodegenError::Backend(ref msg) if msg.contains("single boxed word")),
+        matches!(err, CodegenError::Backend(ref msg) if msg.contains("boxed words")),
         "unexpected error: {err:?}"
     );
 }

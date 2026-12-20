@@ -28,6 +28,7 @@ mod mathjax;
 mod mathjax_gfm;
 mod plan_dag;
 mod plan_dag_validate;
+mod zero_panic_gate;
 
 #[cfg(test)]
 mod audit_ext_tests;
@@ -82,6 +83,18 @@ pub(crate) enum Task {
     CheckMathjax {
         /// Optional root directory to scan (defaults to the workspace root).
         dir: Option<PathBuf>,
+    },
+    /// Audit `zed/{selfhost,backend,bootstrap,bootstrap_full}/**` for silent swallowers, panic stubs, and RC=2 `.set` traps.
+    CheckZeroPanic {
+        /// Emit deterministic per-directory breakdown, top offenders, and JSON summary.
+        #[arg(long)]
+        report: bool,
+        /// Comma-separated clean/ratcheted directories that must have 0 violations.
+        #[arg(long, value_delimiter = ',')]
+        strict_dirs: Vec<String>,
+        /// Optional workspace root override.
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// Convert ```` ```zed ```` Markdown blocks into GFM-safe `<pre><code>` `<b>`/`<i>` HTML.
     HighlightGfm {
@@ -438,6 +451,12 @@ pub(crate) fn run_task_with(
                 summary.files_checked, summary.expressions_checked, summary.tables_checked
             );
         }
+        Task::CheckZeroPanic {
+            report,
+            strict_dirs,
+            root: dir,
+        } => zero_panic_gate::run_cli_task(dir.as_deref().unwrap_or(root), report, &strict_dirs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
         Task::HighlightGfm { check, paths } => {
             let summary = gfm_highlight::run_highlight_gfm(root, &paths, check)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -472,4 +491,6 @@ fn run_cli_dispatches_parsed_subcommand() {
     assert!(run_cli(&workspace_root(), mj).is_ok());
     let hl = Cli::try_parse_from(["xtask", "highlight-gfm", "--check", "docs/README.md"]);
     assert!(hl.is_ok());
+    let zp = Cli::try_parse_from(["xtask", "check-zero-panic", "--report"]);
+    assert!(zp.is_ok());
 }

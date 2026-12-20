@@ -444,8 +444,12 @@ fn build_archive_into(
         .env("CARGO_INCREMENTAL", "0")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_BUILD_RUSTFLAGS")
         .env_remove("LLVM_PROFILE_FILE")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER");
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_LLVM_COV")
+        .env_remove("CARGO_LLVM_COV_TARGET_DIR");
     if crate::rt_archive_src::low_mem_archive_mode() {
         cmd.env("CARGO_BUILD_JOBS", "1");
     }

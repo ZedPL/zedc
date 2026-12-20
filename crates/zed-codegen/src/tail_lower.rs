@@ -10,12 +10,17 @@ pub(crate) mod tail_return_call;
 #[path = "tail_return_indirect.rs"]
 pub(crate) mod tail_return_indirect;
 
-use cranelift_codegen::ir::{Block, SourceLoc, Value};
+use cranelift_codegen::ir::{Block, Value};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_zir::{ApplyTarget, NodeId, NodeKind, RcOp, RegionId, ValueId};
 
+use self::tail_return_call::{
+    emit_conditional_drop, emit_direct_tail_call, emit_self_tail_jump,
+    init_borrowed_flags_from_mask,
+};
+use self::tail_return_indirect::{emit_conditional_clo_drop, emit_indirect_tail_call};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, convert_repr};
 pub(crate) use crate::abi_map::{append_merge_params, jump_with_results, unpack_block_results};
@@ -28,12 +33,6 @@ use crate::ssa_share::emit_node_promotions;
 use crate::tail_call::{
     FuncTailPlan, analyze_func_tail_calls_with_plan, region_has_non_tail_calls_with_leaves,
 };
-
-use self::tail_return_call::{
-    emit_conditional_drop, emit_direct_tail_call, emit_self_tail_jump,
-    init_borrowed_flags_from_mask,
-};
-use self::tail_return_indirect::{emit_conditional_clo_drop, emit_indirect_tail_call};
 
 /// Control-flow completion state of lowering one RVSDG region.
 pub(crate) enum RegionOutcome {
@@ -466,16 +465,15 @@ pub(crate) fn define_top_function<M: Module>(
         &tail_plan,
         mctx.ext.tail_borrow.leaf_funcs(),
     );
-    if (needs_stack_guard || fuel_worker.is_some()) && !is_single_boxed_word_return(&result_reprs) {
-        return Err(CodegenError::Backend(
-            "stack-guarded or fueled function must return a single boxed word".to_owned(),
-        ));
+    if (needs_stack_guard || fuel_worker.is_some()) && !is_guarded_ret_ok(&result_reprs) {
+        let msg = "stack-guarded or fueled function must return boxed words";
+        return Err(CodegenError::Backend(msg.to_owned()));
     }
     let target_cfg = mctx.clif.target_config();
     let init_loc = if mctx.record_debug {
         mctx.alloc_srcloc(meta.span)
     } else {
-        SourceLoc::default()
+        Default::default()
     };
     let mut ctx = mctx.clif.make_context();
     ctx.func.signature = sig;
@@ -494,6 +492,8 @@ pub(crate) fn define_top_function<M: Module>(
     )?;
     finish_top_func_define(mctx, meta, fuel_worker, tail_count, &mut ctx, fb_ctx)
 }
+pub(crate) use crate::ssa_niche_pair::is_guarded_ret_ok;
+#[cfg(test)]
 pub(crate) use crate::ssa_o15b_fast::is_single_boxed_word_return;
 #[cfg(test)]
 #[path = "tail_lower_cov_tests.rs"]

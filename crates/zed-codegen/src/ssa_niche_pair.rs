@@ -304,7 +304,8 @@ pub(crate) fn emit_inc_val<M: Module>(
     fl.builder.ins().call(inc, &[fl.ctx_val, wt, wp]);
 }
 
-/// Emits the stack-guard overflow/cancel return for either a `NichedPtr` or boxed `Word` function.
+/// Emits the stack-guard overflow/cancel return for single- or multi-word `NichedPtr` / boxed
+/// `Word` functions (skipping zero-register `UnboxedUnit` state tokens).
 pub(crate) fn emit_stack_guard_return<M: Module>(
     mctx: &LowerModuleCtx<'_, M>,
     builder: &mut FunctionBuilder<'_>,
@@ -312,18 +313,29 @@ pub(crate) fn emit_stack_guard_return<M: Module>(
     st: Value,
     ret_p: Value,
 ) {
-    let first_ret = mctx
-        .zir
-        .regions
-        .get(body)
-        .and_then(|r| r.results.first())
-        .map(|&rv| mctx.opt.repr(rv));
-    if matches!(first_ret, Some(crate::abi_map::ValRepr::NichedPtr(_))) {
-        let shifted = builder.ins().ishl_imm_u(ret_p, 3);
-        let tagged = builder.ins().bor_imm_u(shifted, 1);
-        builder.ins().return_(&[tagged]);
-    } else {
+    let results = mctx.zir.regions.get(body).map_or(&[][..], |r| &r.results);
+    let mut tagged_niche: Option<Value> = None;
+    let mut ret_raw = Vec::with_capacity(results.len() * 2);
+    for &rv in results {
+        match mctx.opt.repr(rv) {
+            crate::abi_map::ValRepr::NichedPtr(_) => {
+                let tagged = *tagged_niche.get_or_insert_with(|| {
+                    let shifted = builder.ins().ishl_imm_u(ret_p, 3);
+                    builder.ins().bor_imm_u(shifted, 1)
+                });
+                ret_raw.push(tagged);
+            }
+            crate::abi_map::ValRepr::UnboxedUnit => {}
+            _ => {
+                ret_raw.push(st);
+                ret_raw.push(ret_p);
+            }
+        }
+    }
+    if ret_raw.is_empty() {
         builder.ins().return_(&[st, ret_p]);
+    } else {
+        builder.ins().return_(&ret_raw);
     }
 }
 
@@ -444,3 +456,21 @@ pub(crate) fn emit_heap_or_niched_dec_rc<M: Module>(
         _ => crate::ssa_flat_mut::emit_inline_rc_dec(fl, vid),
     }
 }
+
+/// Returns `true` iff `reprs` has >= 1 boxed/niched return word and only boxed/niched/unit results.
+pub(crate) fn is_guarded_ret_ok(reprs: &[crate::abi_map::ValRepr]) -> bool {
+    use crate::abi_map::ValRepr;
+    let mut has_word = false;
+    for &r in reprs {
+        match r {
+            ValRepr::BoxedWord | ValRepr::NichedPtr(_) => has_word = true,
+            ValRepr::UnboxedUnit => {}
+            _ => return false,
+        }
+    }
+    has_word
+}
+
+#[cfg(test)]
+#[path = "guarded_ret_cov_tests.rs"]
+mod guarded_ret_cov_tests;
