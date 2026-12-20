@@ -67,24 +67,19 @@ impl UseTracker {
                 continue;
             };
             for &rv in &reg.results {
-                if let Some(slot) = total.get_mut(rv.index()) {
-                    *slot = slot.saturating_add(1);
-                }
+                total[rv.index()] = total[rv.index()].saturating_add(1);
             }
             for &nid in &reg.nodes {
                 let inputs = module.node_inputs(nid).unwrap_or(&[]);
                 for &iv in inputs {
-                    if let Some(slot) = total.get_mut(iv.index()) {
-                        *slot = slot.saturating_add(1);
-                    }
+                    total[iv.index()] = total[iv.index()].saturating_add(1);
                 }
                 if module.nodes.get(nid).map(|node| node.kind)
                     == Some(NodeKind::Prim(PrimOp::SetContains))
                     && let &[s, _] = inputs
                     && module.values.get(s).is_some_and(|d| d.region == rid)
-                    && let Some(slot) = set_c.get_mut(s.index())
                 {
-                    *slot = slot.saturating_add(1);
+                    set_c[s.index()] = set_c[s.index()].saturating_add(1);
                 }
             }
         }
@@ -103,21 +98,18 @@ impl UseTracker {
         self.total[vid.index()] = self.total[vid.index()].saturating_add(by);
     }
     fn dec(&mut self, vid: ValueId, by: u32) {
-        if let Some(s) = self.total.get_mut(vid.index()) {
-            *s = s.saturating_sub(by);
-        }
+        self.ensure_len(vid.index() + 1);
+        self.total[vid.index()] = self.total[vid.index()].saturating_sub(by);
     }
     fn inc_contains(&mut self, module: &ZirModule, rid: RegionId, vid: ValueId) {
         if module.values.get(vid).is_some_and(|d| d.region == rid) {
             self.ensure_len(vid.index() + 1);
-            let s = &mut self.set_c[vid.index()];
-            *s = s.saturating_add(1);
+            self.set_c[vid.index()] = self.set_c[vid.index()].saturating_add(1);
         }
     }
     fn dec_contains(&mut self, vid: ValueId) {
-        if let Some(s) = self.set_c.get_mut(vid.index()) {
-            *s = s.saturating_sub(1);
-        }
+        self.ensure_len(vid.index() + 1);
+        self.set_c[vid.index()] = self.set_c[vid.index()].saturating_sub(1);
     }
     fn is_non_escaping_set(&self, vid: ValueId) -> bool {
         let t = self.total.get(vid.index()).copied().unwrap_or(0);
@@ -204,12 +196,13 @@ fn emit_bool_prim(
     span: Span,
 ) -> (NodeId, ValueId) {
     let in_span = push_value_pool(module, inputs);
-    let nid = module.nodes.push(Node {
+    let node = Node {
         region: rid,
         kind: NodeKind::Prim(op),
         inputs: in_span,
         outputs: IdSpan::EMPTY,
-    });
+    };
+    let nid = module.nodes.push(node);
     module.node_spans.push(span);
     let origin = ValueOrigin::NodeOutput {
         node: nid,
@@ -217,10 +210,17 @@ fn emit_bool_prim(
     };
     let out = alloc_value(module, rid, origin, EdgeFact::typed(ZirType::Bool));
     let out_span = push_value_pool(module, &[out]);
-    if let Some(node) = module.nodes.get_mut(nid) {
-        node.outputs = out_span;
+    if let Some(n) = module.nodes.get_mut(nid) {
+        n.outputs = out_span;
     }
     (nid, out)
+}
+
+fn set_node_kind_inputs(module: &mut ZirModule, nid: NodeId, kind: NodeKind, inputs: IdSpan) {
+    if let Some(node) = module.nodes.get_mut(nid) {
+        node.kind = kind;
+        node.inputs = inputs;
+    }
 }
 
 fn neutralize_node_unit(
@@ -235,14 +235,9 @@ fn neutralize_node_unit(
     }
     let cid = *unit_cid.get_or_insert_with(|| module.consts.push(ConstVal::Unit));
     let out = module.node_outputs(nid).and_then(|o| o.first().copied());
-    if let Some(node) = module.nodes.get_mut(nid) {
-        node.kind = NodeKind::Const(cid);
-        node.inputs = IdSpan::EMPTY;
-    }
-    if let Some(ov) = out
-        && let Some(fact) = module.edge_facts.get_mut(ov.index())
-    {
-        *fact = EdgeFact::typed(ZirType::Unit);
+    set_node_kind_inputs(module, nid, NodeKind::Const(cid), IdSpan::EMPTY);
+    if let Some(ov) = out {
+        module.edge_facts[ov.index()] = EdgeFact::typed(ZirType::Unit);
     }
 }
 
@@ -259,40 +254,36 @@ fn try_fuse_set_algebra_contains(
     let Some((prod_nid, prod_op)) = same_region_prim_producer(module, st.rid, s_vid) else {
         return false;
     };
-    if !matches!(
-        prod_op,
-        PrimOp::SetUnion | PrimOp::SetInter | PrimOp::SetDiff
-    ) {
-        return false;
-    }
+    let (comb_op, neg_rhs) = match prod_op {
+        PrimOp::SetUnion => (PrimOp::Or, false),
+        PrimOp::SetInter => (PrimOp::And, false),
+        PrimOp::SetDiff => (PrimOp::And, true),
+        _ => return false,
+    };
     let Some(&[a_vid, b_vid]) = module.node_inputs(prod_nid) else {
         return false;
     };
-    let span = module.node_span(nid).unwrap_or_else(Span::synthetic);
+    let span = module
+        .node_spans
+        .get(nid.index())
+        .copied()
+        .unwrap_or_else(Span::synthetic);
     let (ca_nid, ca_out) =
         emit_bool_prim(module, st.rid, PrimOp::SetContains, &[a_vid, x_vid], span);
     let (cb_nid, cb_out) =
         emit_bool_prim(module, st.rid, PrimOp::SetContains, &[b_vid, x_vid], span);
-    st.new_nodes.push(ca_nid);
-    st.new_nodes.push(cb_nid);
-
-    let (comb_op, rhs_val) = match prod_op {
-        PrimOp::SetUnion => (PrimOp::Or, cb_out),
-        PrimOp::SetInter => (PrimOp::And, cb_out),
-        PrimOp::SetDiff => {
-            let (not_nid, not_out) = emit_bool_prim(module, st.rid, PrimOp::Not, &[cb_out], span);
-            st.new_nodes.push(not_nid);
-            st.uses.inc(cb_out, 1);
-            (PrimOp::And, not_out)
-        }
-        _ => return false,
+    st.new_nodes.extend_from_slice(&[ca_nid, cb_nid]);
+    let rhs_val = if neg_rhs {
+        let (not_nid, not_out) = emit_bool_prim(module, st.rid, PrimOp::Not, &[cb_out], span);
+        st.new_nodes.push(not_nid);
+        st.uses.inc(cb_out, 1);
+        not_out
+    } else {
+        cb_out
     };
 
     let comb_inputs = push_value_pool(module, &[ca_out, rhs_val]);
-    if let Some(node) = module.nodes.get_mut(nid) {
-        node.kind = NodeKind::Prim(comb_op);
-        node.inputs = comb_inputs;
-    }
+    set_node_kind_inputs(module, nid, NodeKind::Prim(comb_op), comb_inputs);
     st.uses.dec(s_vid, 1);
     st.uses.dec_contains(s_vid);
     st.uses.inc(a_vid, 1);
@@ -347,22 +338,16 @@ fn try_fuse_map_update_query(
             true
         }
         (PrimOp::MapContains, PrimOp::MapSet | PrimOp::MapRemove) => {
-            let key_matches = match (prod_op, module.node_inputs(prod_nid)) {
-                (PrimOp::MapSet, Some(&[_, k1, _])) | (PrimOp::MapRemove, Some(&[_, k1])) => {
-                    k1 == k_vid
-                }
-                _ => false,
+            let Some(&k1) = module.node_inputs(prod_nid).and_then(|ins| ins.get(1)) else {
+                return false;
             };
-            if !key_matches {
+            if k1 != k_vid {
                 return false;
             }
             let cid = module
                 .consts
                 .push(ConstVal::Bool(prod_op == PrimOp::MapSet));
-            if let Some(node) = module.nodes.get_mut(nid) {
-                node.kind = NodeKind::Const(cid);
-                node.inputs = IdSpan::EMPTY;
-            }
+            set_node_kind_inputs(module, nid, NodeKind::Const(cid), IdSpan::EMPTY);
             st.uses.dec(m_vid, 1);
             st.uses.dec(k_vid, 1);
             st.candidate_dead.push(prod_nid);
@@ -391,10 +376,7 @@ fn try_fuse_map_proj_len(
         return false;
     };
     let in_span = push_value_pool(module, &[m_vid]);
-    if let Some(node) = module.nodes.get_mut(nid) {
-        node.kind = NodeKind::Prim(PrimOp::MapLen);
-        node.inputs = in_span;
-    }
+    set_node_kind_inputs(module, nid, NodeKind::Prim(PrimOp::MapLen), in_span);
     st.uses.dec(arr_vid, 1);
     st.uses.inc(m_vid, 1);
     st.candidate_dead.push(prod_nid);
@@ -454,21 +436,23 @@ fn fuse_region(
                 st.new_nodes.push(nid);
                 continue;
             };
-            let ins_vec: Vec<ValueId> = module.node_inputs(nid).unwrap_or(&[]).to_vec();
-            let fused = match (op, ins_vec.as_slice()) {
-                (PrimOp::SetContains, &[s, x])
+            let ins = module.node_inputs(nid).unwrap_or(&[]);
+            let fused = match (op, ins.len(), ins.first().copied(), ins.get(1).copied()) {
+                (PrimOp::SetContains, 2, Some(s), Some(x))
                     if try_fuse_set_algebra_contains(module, &mut st, nid, s, x) =>
                 {
                     report.set_algebra_fused += 1;
                     true
                 }
-                (PrimOp::MapGet | PrimOp::MapContains, &[m, k])
+                (PrimOp::MapGet | PrimOp::MapContains, 2, Some(m), Some(k))
                     if try_fuse_map_update_query(module, &mut st, nid, op, m, k) =>
                 {
                     report.map_update_folded += 1;
                     true
                 }
-                (PrimOp::ArrayLen, &[arr]) if try_fuse_map_proj_len(module, &mut st, nid, arr) => {
+                (PrimOp::ArrayLen, 1, Some(arr), None)
+                    if try_fuse_map_proj_len(module, &mut st, nid, arr) =>
+                {
                     report.map_proj_len_fused += 1;
                     true
                 }

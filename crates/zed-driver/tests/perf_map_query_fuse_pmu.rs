@@ -333,6 +333,13 @@ fn map_query_fuse_four_way_parity_and_stripped_elf() -> BenchRes {
     )?;
     let elf = inspect_elf64(&bytes)?;
     assert_eq!(elf.debug_bytes, 0, "stripped ELF has debug bytes");
+    eprintln!(
+        "MAP_QUERY_FUSE_ELF: canonical={} stripped_bytes={} debug_bytes={} live_objects={}",
+        rep.kernel_canonical,
+        bytes.len(),
+        elf.debug_bytes,
+        jit_run.live_objects
+    );
     Ok(())
 }
 
@@ -396,10 +403,11 @@ fn map_query_fuse_pmu_scaling_and_negative_controls() -> BenchRes {
             }
             black_box(acc)
         },
-    );
+    )
+    .and_then(|r| r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }));
     assert!(
         matches!(neg_super, Err(BenchError::WorkLimitExceeded { .. })),
-        "neg_super: quadratic workload must fail with WorkLimitExceeded, got {neg_super:?}"
+        "neg_super: expected WorkLimitExceeded, got {neg_super:?}"
     );
 
     // Negative control 2 (neg_sub): constant-work LCG loop rejected by Linear expectation.
@@ -417,12 +425,11 @@ fn map_query_fuse_pmu_scaling_and_negative_controls() -> BenchRes {
             }
             black_box(s)
         },
-    )?;
+    )
+    .and_then(|r| r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 }));
     assert!(
-        neg_sub
-            .assert_work(WorkExpectation::Linear { min_ratio: 4.0 })
-            .is_err(),
-        "neg_sub: constant LCG workload must fail Linear check"
+        neg_sub.is_err(),
+        "neg_sub: constant LCG workload must fail Linear check, got {neg_sub:?}"
     );
 
     // Negative control 3 (neg_alloc): unfused MiddleEndLevel::Off must fail ExpectZero.
@@ -451,14 +458,12 @@ fn map_query_fuse_pmu_scaling_and_negative_controls() -> BenchRes {
             }
             black_box(res)
         },
-    )?;
+    )
+    .and_then(|r| r.assert_bytes(BytesExpectation::ExpectZero));
     assert!(
-        matches!(
-            neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
-            Err(BenchError::UnexpectedAllocation { .. })
-        ),
-        "neg_alloc: expected UnexpectedAllocation, got bytes_small={}",
-        neg_alloc.bytes_small
+        matches!(neg_alloc, Err(BenchError::UnexpectedAllocation { .. })),
+        "neg_alloc: expected UnexpectedAllocation, got {neg_alloc:?}"
     );
+    eprintln!("MAP_QUERY_FUSE_NEG_CONTROLS: neg_super=ERR neg_sub=ERR neg_alloc=ERR");
     Ok(())
 }

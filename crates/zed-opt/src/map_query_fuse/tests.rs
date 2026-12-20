@@ -44,10 +44,13 @@ fn ep(
     Ok(b.emit_prim(r, op, ins, out, sp())?.1)
 }
 fn count_prim(m: &ZirModule, target: PrimOp) -> usize {
-    m.nodes
-        .values()
-        .filter(|n| n.kind == NodeKind::Prim(target))
-        .count()
+    let mut total = 0;
+    for n in m.nodes.values() {
+        if n.kind == NodeKind::Prim(target) {
+            total += 1;
+        }
+    }
+    total
 }
 
 #[test]
@@ -237,5 +240,72 @@ fn cryptosafe_function_is_skipped() -> Res {
     assert!(!rep.changed());
     assert_eq!(rep.cryptosafe_skipped, 1);
     assert_eq!(count_prim(&module, PrimOp::SetUnion), 1);
+    Ok(())
+}
+
+#[test]
+fn negative_guards_and_chained_replacement_paths() -> Res {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (f_main, body, ps) = b.begin_function(
+        interner.intern("neg_and_chain"),
+        &[
+            p(f_unk()),
+            p(f_unk()),
+            p(f_int()),
+            p(f_int()),
+            p(f_int()),
+            p(f_unk()),
+        ],
+        true,
+        sp(),
+    )?;
+    let (s, m, k1, k2, v0, arr_param) = (ps[0], ps[1], ps[2], ps[3], ps[4], ps[5]);
+
+    // SetContains on non-algebra PrimOp (SetInsert) -> L267.
+    let s_ins = ep(&mut b, body, PrimOp::SetInsert, &[s, k1], f_unk())?;
+    let c_ins = ep(&mut b, body, PrimOp::SetContains, &[s_ins, k2], f_bool())?;
+
+    // SetContains on non-Prim Const node -> L186-187.
+    let (_, c_val) = b.emit_const(body, ConstVal::Bool(false), f_unk(), sp())?;
+    let c_const = ep(&mut b, body, PrimOp::SetContains, &[c_val, k1], f_bool())?;
+
+    // MapGet/MapContains on param (not a Prim producer) -> L327.
+    let g_param = ep(&mut b, body, PrimOp::MapGet, &[m, k1], f_unk())?;
+
+    // MapContains(MapSet(m, k1, v0), k2) with k1 != k2 -> L354.
+    let m1 = ep(&mut b, body, PrimOp::MapSet, &[m, k1, v0], f_unk())?;
+    let c_diff_k = ep(&mut b, body, PrimOp::MapContains, &[m1, k2], f_bool())?;
+
+    // MapGet(MapRemove(m, k1), k1) -> _ => false (L368).
+    let mr = ep(&mut b, body, PrimOp::MapRemove, &[m, k1], f_unk())?;
+    let g_rem = ep(&mut b, body, PrimOp::MapGet, &[mr, k1], f_unk())?;
+
+    // Chained MapGet(MapSet(m, k2, MapGet(MapSet(m, k1, v0), k1)), k2) -> L339.
+    let m_a = ep(&mut b, body, PrimOp::MapSet, &[m, k1, v0], f_unk())?;
+    let g_a = ep(&mut b, body, PrimOp::MapGet, &[m_a, k1], f_int())?;
+    let m_b = ep(&mut b, body, PrimOp::MapSet, &[m, k2, g_a], f_unk())?;
+    let g_b = ep(&mut b, body, PrimOp::MapGet, &[m_b, k2], f_int())?;
+
+    // ArrayLen on param (L382) and on non-MapKeys/Values PrimOp (L385).
+    let l_param = ep(&mut b, body, PrimOp::ArrayLen, &[arr_param], f_int())?;
+    let a_new = ep(&mut b, body, PrimOp::ArrayMake, &[k1], f_unk())?;
+    let l_new = ep(&mut b, body, PrimOp::ArrayLen, &[a_new], f_int())?;
+
+    b.set_region_results(
+        body,
+        &[
+            c_ins, c_const, g_param, c_diff_k, g_rem, g_b, l_param, l_new,
+        ],
+    )?;
+    b.set_entry(f_main);
+    let mut module = b.finish();
+
+    let rep = super::fuse_map_queries_validated(&mut module);
+    assert_eq!(rep.map_update_folded, 2);
+    assert_eq!(rep.dead_intermediates_eliminated, 2);
+    assert_eq!(count_prim(&module, PrimOp::SetInsert), 1);
+    assert_eq!(count_prim(&module, PrimOp::MapRemove), 1);
+    assert_eq!(count_prim(&module, PrimOp::ArrayLen), 2);
     Ok(())
 }
