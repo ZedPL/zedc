@@ -44125,3 +44125,784 @@ info: 'ZedVerify.SsaThetaElseHandleSound.detach_dead_captures_body_sound' depend
 #print axioms ZedVerify.SsaThetaElseHandleSound.neg_omit_skip1_breaks_dead_capture_detachment
 
 end ZedVerify.SsaThetaElseHandleSound
+
+-- === Wave 5D-Lean6: Cross-Procedural Borrow Soundness ===
+
+/-
+  ZedVerify.CrossProcBorrowSound — Machine-checked Lean 4 soundness proofs for
+  Zed's Cross-Procedural Perceus Borrow-Parameter Elision & Callee Restitution
+  (`CrossProcBorrow`, `crates/zed-zir/src/rc_borrow/mod.rs`, `rc_restitute_plan.rs`):
+  * (a) Reference-count conservation (`evalBorrowed = evalOwned`): when callee `f`
+    borrows parameter `p` (read-only, non-escaping, never stored into heap/output or
+    dropped), omitting caller `inc_rc(p)` and callee `dec_rc(p)` preserves the exact
+    post-call heap reference-count map, payload map, and return value.
+  * (b) Transitive borrow safety across call chains `f -> g`, interprocedural elision
+    (`elideEnv`), and §2.4.1 outcome-conditioned callee restitution: eliding RC pairs
+    at all borrow boundaries preserves exact semantics and liveness (`rc(p) >= 1` throughout).
+  * (c) Negative control counterexamples: escaping `p` into return value without `inc_rc(p)`
+    causes dangling/UAF (`rc = 0` while reachable) after caller drop; callee drop breaks
+    elision; heap-store escape creates a dangling heap cell; error-path drop breaks restitution.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.CrossProcBorrowSound
+
+/-! ## Section 1: Values, Expressions, Heap & Perceus RC Primitives -/
+
+abbrev Loc := Nat
+abbrev FuncId := Nat
+
+inductive Val where
+  | scalar (n : Int) | ptr (l : Loc) | pair (a b : Val) | err (tag : Nat)
+  deriving DecidableEq, Repr
+
+/-- Reachability predicate: `true` iff heap location `p` appears inside value `v`. -/
+def valMentions (p : Loc) : Val → Bool
+  | .scalar _ | .err _ => false
+  | .ptr l => decide (l = p)
+  | .pair a b => valMentions p a || valMentions p b
+
+def valToInt : Val → Int
+  | .scalar n => n
+  | .ptr _ | .err _ => 0
+  | .pair a b => valToInt a + valToInt b
+
+inductive LocRef where | param | fixed (l : Loc) deriving DecidableEq, Repr
+def resolveLoc (p : Loc) : LocRef → Loc | .param => p | .fixed l => l
+
+inductive ValExpr where
+  | const (v : Val) | acc | locPtr (r : LocRef) | pair (a b : ValExpr)
+  deriving DecidableEq, Repr
+
+def evalExpr (p : Loc) (acc : Int) : ValExpr → Val
+  | .const v => v | .acc => .scalar acc | .locPtr r => .ptr (resolveLoc p r)
+  | .pair a b => .pair (evalExpr p acc a) (evalExpr p acc b)
+
+def exprMentions (p : Loc) : ValExpr → Bool
+  | .const v => valMentions p v | .acc => false | .locPtr r => decide (resolveLoc p r = p)
+  | .pair a b => exprMentions p a || exprMentions p b
+
+/-- Abstract Perceus heap: total RC map and cell payload map. -/
+structure Heap where
+  rc : Loc → Nat
+  data : Loc → Val
+
+def bumpRc (p : Loc) (h : Heap) : Heap := { h with rc := fun x => if x = p then h.rc x + 1 else h.rc x }
+def dropRc (p : Loc) (h : Heap) : Heap := { h with rc := fun x => if x = p then h.rc x - 1 else h.rc x }
+def writeData (l : Loc) (v : Val) (h : Heap) : Heap := { h with data := fun x => if x = l then v else h.data x }
+
+def incRc (h : Heap) (l : Loc) : Option Heap := if h.rc l ≥ 1 then some (bumpRc l h) else none
+def decRc (h : Heap) (l : Loc) : Option Heap := if h.rc l ≥ 1 then some (dropRc l h) else none
+def readLoc (h : Heap) (l : Loc) : Option Val := if h.rc l ≥ 1 then some (h.data l) else none
+def storeLoc (h : Heap) (l : Loc) (v : Val) : Option Heap := if h.rc l ≥ 1 then some (writeData l v h) else none
+
+/-- `v` is dangling in `h` iff some location reachable from `v` has `rc = 0`. -/
+def isDangling (h : Heap) (v : Val) : Prop := ∃ l, valMentions l v = true ∧ h.rc l = 0
+def NoHeapRefs (p : Loc) (h : Heap) : Prop := ∀ l, h.rc l ≥ 1 → valMentions p (h.data l) = false
+def OptP {α : Type} (P : α → Prop) : Option α → Prop | none => True | some a => P a
+
+/-! ## Section 2: Cross-Procedural Perceus IR, Semantics, Elision & Restitution -/
+
+inductive CallMode where | owned | borrowed deriving DecidableEq, Repr
+
+inductive Inst where
+  | readAcc (src : LocRef) (delta : Int)
+  | store (dst : LocRef) (v : ValExpr)
+  | inc (target : LocRef)
+  | dec (target : LocRef)
+  | call (callee : FuncId) (mode : CallMode)
+  deriving DecidableEq, Repr
+
+structure CalleeFn where
+  body : List Inst
+  ret : ValExpr
+  deriving DecidableEq, Repr
+
+abbrev Env := FuncId → Option CalleeFn
+
+def evalStep (evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val))
+    (p : Loc) (acc : Int) (inst : Inst) (h : Heap) : Option (Heap × Int) :=
+  match inst with
+  | .readAcc src delta => (readLoc h (resolveLoc p src)).map fun v => (h, acc + valToInt v + delta)
+  | .store dst v => (storeLoc h (resolveLoc p dst) (evalExpr p acc v)).map fun h' => (h', acc)
+  | .inc t => (incRc h (resolveLoc p t)).map fun h' => (h', acc)
+  | .dec t => (decRc h (resolveLoc p t)).map fun h' => (h', acc)
+  | .call c m => (evalC c p m h).map fun r => (r.1, acc + valToInt r.2)
+
+def evalInsts (evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val))
+    (p : Loc) (acc : Int) : List Inst → Heap → Option (Heap × Int)
+  | [], h => some (h, acc)
+  | i :: rest, h => (evalStep evalC p acc i h).bind fun r => evalInsts evalC p r.2 rest r.1
+
+def evalCall (env : Env) : Nat → FuncId → Loc → CallMode → Heap → Option (Heap × Val)
+  | 0, _, _, _, _ => none
+  | fuel + 1, fid, p, mode, h =>
+    (env fid).bind fun fn =>
+      match mode with
+      | .borrowed =>
+        if h.rc p ≥ 1 then
+          (evalInsts (evalCall env fuel) p 0 fn.body h).map fun r => (r.1, evalExpr p r.2 fn.ret)
+        else none
+      | .owned =>
+        (incRc h p).bind fun h1 =>
+          (evalInsts (evalCall env fuel) p 0 fn.body h1).bind fun r =>
+            (decRc r.1 p).map fun h3 => (h3, evalExpr p r.2 fn.ret)
+
+abbrev evalBorrowed (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (h : Heap) :=
+  evalCall env fuel fid p .borrowed h
+abbrev evalOwned (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (h : Heap) :=
+  evalCall env fuel fid p .owned h
+
+def BorrowSafeInst (safeC : FuncId → Prop) (p : Loc) : Inst → Prop
+  | .readAcc _ _ => True
+  | .store dst v => resolveLoc p dst ≠ p ∧ exprMentions p v = false
+  | .inc t | .dec t => resolveLoc p t ≠ p
+  | .call c _ => safeC c
+
+/-- Non-escaping read-only borrow predicate on `p` up to call depth `fuel`. -/
+def BorrowSafe (env : Env) : Nat → Loc → FuncId → Prop
+  | 0, _, _ => True
+  | fuel + 1, p, fid =>
+    OptP (fun fn => (∀ i ∈ fn.body, BorrowSafeInst (BorrowSafe env fuel p) p i) ∧ exprMentions p fn.ret = false) (env fid)
+
+/-- Step-by-step heap liveness (`rc(p) >= 1` at every instruction and nested call boundary). -/
+def InstsLive (callLive : FuncId → CallMode → Heap → Prop)
+    (evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val))
+    (p : Loc) (acc : Int) : List Inst → Heap → Prop
+  | [], h => h.rc p ≥ 1
+  | i :: rest, h =>
+    h.rc p ≥ 1 ∧ (match i with | .call c m => callLive c m h | _ => True) ∧
+    OptP (fun r => InstsLive callLive evalC p r.2 rest r.1) (evalStep evalC p acc i h)
+
+def CallLive (env : Env) : Nat → Loc → FuncId → CallMode → Heap → Prop
+  | 0, _, _, _, _ => True
+  | fuel + 1, p, fid, mode, h =>
+    OptP (fun fn =>
+      match mode with
+      | .borrowed => h.rc p ≥ 1 ∧ InstsLive (CallLive env fuel p) (evalCall env fuel) p 0 fn.body h
+      | .owned =>
+        h.rc p ≥ 1 ∧ OptP (fun h1 =>
+          h1.rc p ≥ 1 ∧ InstsLive (CallLive env fuel p) (evalCall env fuel) p 0 fn.body h1 ∧
+          OptP (fun r => r.1.rc p ≥ 1 ∧ OptP (fun h3 => h3.rc p ≥ 1) (decRc r.1 p))
+            (evalInsts (evalCall env fuel) p 0 fn.body h1)) (incRc h p)) (env fid)
+
+def elideInst (borrowing : FuncId → Bool) : Inst → Inst
+  | .call c .owned => if borrowing c then .call c .borrowed else .call c .owned
+  | i => i
+
+def elideEnv (borrowing : FuncId → Bool) (env : Env) : Env :=
+  fun fid => (env fid).map fun fn => { fn with body := fn.body.map (elideInst borrowing) }
+
+/-- Fallible callee for §2.4.1 outcome-conditioned callee restitution on untouched errors. -/
+structure FallibleCallee where
+  errBody : List Inst
+  errTag : Nat
+  deriving DecidableEq, Repr
+
+def evalFallibleDupDrop (env : Env) (fuel : Nat) (fc : FallibleCallee) (p : Loc) (h : Heap) : Option (Heap × Val) :=
+  (incRc h p).bind fun h1 =>
+    (evalInsts (evalCall env fuel) p 0 fc.errBody h1).bind fun r =>
+      (decRc r.1 p).map fun h3 => (h3, .err fc.errTag)
+
+def evalFallibleRestitute (env : Env) (fuel : Nat) (fc : FallibleCallee) (p : Loc) (h : Heap) : Option (Heap × Val) :=
+  if h.rc p ≥ 1 then (evalInsts (evalCall env fuel) p 0 fc.errBody h).map fun r => (r.1, .err fc.errTag) else none
+
+/-! ## Section 3: Algebraic Heap & Framing Lemmas -/
+
+private theorem valMentions_evalExpr (p : Loc) (acc : Int) (e : ValExpr) :
+    valMentions p (evalExpr p acc e) = exprMentions p e := by
+  induction e with
+  | const _ | acc | locPtr _ => rfl
+  | pair a b iha ihb =>
+    simp [evalExpr, valMentions, exprMentions, iha, ihb]
+
+private theorem dropRc_bumpRc (p : Loc) (h : Heap) : dropRc p (bumpRc p h) = h := by
+  cases h; simp only [dropRc, bumpRc, Heap.mk.injEq, and_true]; funext x
+  by_cases hx : x = p <;> simp [hx]
+
+private theorem decRc_bumpRc (p : Loc) (h : Heap) : decRc (bumpRc p h) p = some h := by
+  have hPos : (bumpRc p h).rc p ≥ 1 := by simp [bumpRc]
+  simp [decRc, hPos, dropRc_bumpRc]
+
+private theorem incRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
+    incRc (bumpRc p h) q = (incRc h q).map (bumpRc p) := by
+  have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
+  simp only [incRc, hRc]; split
+  · cases h; simp only [Option.map_some, Option.some.injEq, bumpRc, Heap.mk.injEq, and_true]
+    funext x; by_cases hxp : x = p <;> by_cases hxq : x = q <;> simp_all
+  · rfl
+
+private theorem decRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
+    decRc (bumpRc p h) q = (decRc h q).map (bumpRc p) := by
+  have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
+  simp only [decRc, hRc]; split
+  · cases h; simp only [Option.map_some, Option.some.injEq, dropRc, bumpRc, Heap.mk.injEq, and_true]
+    funext x; by_cases hxp : x = p <;> by_cases hxq : x = q <;> simp_all
+  · rfl
+
+private theorem readLoc_bumpRc (p l : Loc) (h : Heap) (hLive : h.rc p ≥ 1) :
+    readLoc (bumpRc p h) l = readLoc h l := by
+  by_cases hEq : l = p <;> simp [readLoc, bumpRc, hEq, hLive]
+
+private theorem storeLoc_bumpRc_ne (p q : Loc) (h : Heap) (v : Val) (hNe : q ≠ p) :
+    storeLoc (bumpRc p h) q v = (storeLoc h q v).map (bumpRc p) := by
+  have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
+  simp only [storeLoc, hRc]; split <;> rfl
+
+private theorem noHeapRefs_bump (p q : Loc) (h : Heap) (hLq : h.rc q ≥ 1) (hNo : NoHeapRefs p h) :
+    NoHeapRefs p (bumpRc q h) := fun l hl => by
+  by_cases hEq : l = q
+  · subst hEq; exact hNo l hLq
+  · simp only [bumpRc, hEq, ↓reduceIte] at hl; exact hNo l hl
+
+private theorem noHeapRefs_drop (p q : Loc) (h : Heap) (hNo : NoHeapRefs p h) :
+    NoHeapRefs p (dropRc q h) := fun l hl => by
+  by_cases hEq : l = q
+  · subst hEq; simp only [dropRc, ↓reduceIte] at hl; exact hNo l (by omega)
+  · simp only [dropRc, hEq, ↓reduceIte] at hl; exact hNo l hl
+
+/-! ## Section 4: Spec (a) — Reference-Count Conservation, Framing & Non-Escape -/
+
+private theorem evalStep_borrow_inv {p : Loc}
+    {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
+    (hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) →
+      h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1))
+    {acc a1 : Int} {i : Inst} {h h1 : Heap} (hLive : h.rc p ≥ 1)
+    (hSi : BorrowSafeInst safeC p i) (hSt : evalStep evalC p acc i h = some (h1, a1)) :
+    h1.rc p = h.rc p ∧ h1.data p = h.data p ∧ (NoHeapRefs p h → NoHeapRefs p h1) := by
+  cases i with
+  | readAcc _ _ =>
+    simp only [evalStep, Option.map_eq_some_iff] at hSt; rcases hSt with ⟨_, _, hEq⟩; cases hEq; exact ⟨rfl, rfl, id⟩
+  | store dst v =>
+    rcases hSi with ⟨hNe, hNm⟩
+    simp only [evalStep, Option.map_eq_some_iff, storeLoc] at hSt
+    rcases hSt with ⟨_, hS, hEq⟩; cases hEq; split at hS <;> cases hS
+    refine ⟨rfl, by simp [writeData, Ne.symm hNe], fun hNo l hl => ?_⟩
+    by_cases hEq : l = resolveLoc p dst
+    · subst hEq; simp only [writeData, ↓reduceIte, valMentions_evalExpr]; exact hNm
+    · simp only [writeData, hEq, ↓reduceIte]; exact hNo l hl
+  | inc _ =>
+    simp only [evalStep, Option.map_eq_some_iff, incRc] at hSt
+    rcases hSt with ⟨_, hI, hEq⟩; cases hEq; split at hI <;> cases hI
+    exact ⟨by simp [bumpRc, Ne.symm hSi], rfl, noHeapRefs_bump p _ h ‹_›⟩
+  | dec _ =>
+    simp only [evalStep, Option.map_eq_some_iff, decRc] at hSt
+    rcases hSt with ⟨_, hD, hEq⟩; cases hEq; split at hD <;> cases hD
+    exact ⟨by simp [dropRc, Ne.symm hSi], rfl, noHeapRefs_drop p _ h⟩
+  | call c m =>
+    simp only [evalStep, Option.map_eq_some_iff] at hSt
+    rcases hSt with ⟨⟨hr, vr⟩, hCall, hEq⟩; cases hEq; exact hC c m h hr vr hLive hSi hCall
+
+private theorem evalInsts_borrow_inv {p : Loc}
+    {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
+    (hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) →
+      h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1))
+    (acc : Int) (insts : List Inst) (h h' : Heap) (acc' : Int) (hLive : h.rc p ≥ 1)
+    (hSafe : ∀ i ∈ insts, BorrowSafeInst safeC p i)
+    (hEval : evalInsts evalC p acc insts h = some (h', acc')) :
+    h'.rc p = h.rc p ∧ h'.data p = h.data p ∧ (NoHeapRefs p h → NoHeapRefs p h') := by
+  induction insts generalizing acc h with
+  | nil =>
+    cases hEval; exact ⟨rfl, rfl, id⟩
+  | cons i rest ih =>
+    simp only [evalInsts, Option.bind_eq_some_iff] at hEval
+    rcases hEval with ⟨st, hSt, hRest⟩
+    have h1 := evalStep_borrow_inv hC hLive (hSafe i (List.mem_cons_self ..)) hSt
+    have h2 := ih st.2 st.1 (by omega) (fun j hj => hSafe j (List.mem_cons_of_mem _ hj)) hRest
+    exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, fun hNo => h2.2.2 (h1.2.2 hNo)⟩
+
+private theorem evalInsts_bump_commutes {p : Loc}
+    {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
+    (hInv : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) → h1.rc p = h0.rc p)
+    (hBump : ∀ f m h0, h0.rc p ≥ 1 → safeC f →
+      evalC f p m (bumpRc p h0) = (evalC f p m h0).map fun r => (bumpRc p r.1, r.2))
+    (acc : Int) (insts : List Inst) (h : Heap) (hLive : h.rc p ≥ 1)
+    (hSafe : ∀ i ∈ insts, BorrowSafeInst safeC p i) :
+    evalInsts evalC p acc insts (bumpRc p h) =
+      (evalInsts evalC p acc insts h).map fun r => (bumpRc p r.1, r.2) := by
+  induction insts generalizing acc h with
+  | nil => rfl
+  | cons i rest ih =>
+    have hSi := hSafe i (List.mem_cons_self ..)
+    have hSr : ∀ j ∈ rest, BorrowSafeInst safeC p j := fun j hj => hSafe j (List.mem_cons_of_mem _ hj)
+    simp only [evalInsts]
+    cases i with
+    | readAcc src delta =>
+      simp only [evalStep, readLoc_bumpRc p _ h hLive]
+      cases readLoc h (resolveLoc p src) with
+      | none => rfl
+      | some _ => exact ih _ h hLive hSr
+    | store dst v =>
+      simp only [evalStep, storeLoc_bumpRc_ne p _ h _ hSi.1]
+      cases hS : storeLoc h (resolveLoc p dst) (evalExpr p acc v) with
+      | none => rfl
+      | some _ =>
+        simp only [storeLoc] at hS; split at hS <;> cases hS; exact ih acc _ hLive hSr
+    | inc t =>
+      simp only [evalStep, incRc_bumpRc_ne p _ h hSi]
+      cases hI : incRc h (resolveLoc p t) with
+      | none => rfl
+      | some _ =>
+        simp only [incRc] at hI; split at hI <;> cases hI; exact ih acc _ (by simp [bumpRc, Ne.symm hSi, hLive]) hSr
+    | dec t =>
+      simp only [evalStep, decRc_bumpRc_ne p _ h hSi]
+      cases hD : decRc h (resolveLoc p t) with
+      | none => rfl
+      | some _ =>
+        simp only [decRc] at hD; split at hD <;> cases hD; exact ih acc _ (by simp [dropRc, Ne.symm hSi, hLive]) hSr
+    | call c m =>
+      simp only [evalStep, hBump c m h hLive hSi]
+      cases hCall : evalC c p m h with
+      | none => rfl
+      | some res =>
+        have hP := hInv c m h res.1 res.2 hLive hSi hCall
+        exact ih (acc + valToInt res.2) res.1 (by omega) hSr
+
+private theorem borrow_master (env : Env) (fuel : Nat) (p : Loc) :
+    (∀ fid mode h h' ret, h.rc p ≥ 1 → BorrowSafe env fuel p fid →
+      evalCall env fuel fid p mode h = some (h', ret) →
+      h'.rc p = h.rc p ∧ h'.data p = h.data p ∧ valMentions p ret = false ∧
+      (NoHeapRefs p h → NoHeapRefs p h')) ∧
+    (∀ fid mode h, h.rc p ≥ 1 → BorrowSafe env fuel p fid →
+      evalCall env fuel fid p mode (bumpRc p h) =
+        (evalCall env fuel fid p mode h).map fun r => (bumpRc p r.1, r.2)) ∧
+    (∀ fid h, h.rc p ≥ 1 → BorrowSafe env fuel p fid →
+      evalBorrowed env fuel fid p h = evalOwned env fuel fid p h) := by
+  induction fuel with
+  | zero =>
+    exact ⟨(fun _ _ _ _ _ _ _ hE => by cases hE), (fun _ _ _ _ _ => rfl), (fun _ _ _ _ => rfl)⟩
+  | succ fuel ih =>
+    rcases ih with ⟨ihInv, ihBump, _⟩
+    have hEq : ∀ fid h, h.rc p ≥ 1 → BorrowSafe env (fuel + 1) p fid →
+        evalBorrowed env (fuel + 1) fid p h = evalOwned env (fuel + 1) fid p h := by
+      intro fid h hLive hSafe; simp only [evalBorrowed, evalOwned, evalCall]
+      cases hFn : env fid with
+      | none => rfl
+      | some fn =>
+        have hSFn : ∀ i ∈ fn.body, BorrowSafeInst (BorrowSafe env fuel p) p i :=
+          (by simpa [BorrowSafe, OptP, hFn] using hSafe : _ ∧ _).1
+        simp only [Option.bind_some, hLive, ↓reduceIte, incRc]
+        rw [evalInsts_bump_commutes (fun f m h0 h1 r hl hs he => (ihInv f m h0 h1 r hl hs he).1)
+          ihBump 0 fn.body h hLive hSFn]
+        cases evalInsts (evalCall env fuel) p 0 fn.body h <;> simp [decRc_bumpRc]
+    have hBorInv : ∀ fid h h' ret, h.rc p ≥ 1 → BorrowSafe env (fuel + 1) p fid →
+        evalBorrowed env (fuel + 1) fid p h = some (h', ret) →
+        h'.rc p = h.rc p ∧ h'.data p = h.data p ∧ valMentions p ret = false ∧
+        (NoHeapRefs p h → NoHeapRefs p h') := by
+      intro fid h h' ret hLive hSafe hEval; simp only [evalBorrowed, evalCall] at hEval
+      cases hFn : env fid with
+      | none => simp [hFn] at hEval
+      | some fn =>
+        simp only [hFn, Option.bind_some, hLive, ↓reduceIte, Option.map_eq_some_iff] at hEval
+        rcases hEval with ⟨⟨h1, a1⟩, hB, hE⟩; cases hE
+        have hSFn : (∀ i ∈ fn.body, BorrowSafeInst (BorrowSafe env fuel p) p i) ∧ exprMentions p fn.ret = false := by
+          simpa [BorrowSafe, OptP, hFn] using hSafe
+        have hI := evalInsts_borrow_inv (fun f m h0 h1 r hl hs he =>
+          let t := ihInv f m h0 h1 r hl hs he; And.intro t.1 (And.intro t.2.1 t.2.2.2))
+          0 fn.body h h1 a1 hLive hSFn.1 hB
+        exact ⟨hI.1, hI.2.1, by rw [valMentions_evalExpr]; exact hSFn.2, hI.2.2⟩
+    have hBorBump : ∀ fid h, h.rc p ≥ 1 → BorrowSafe env (fuel + 1) p fid →
+        evalBorrowed env (fuel + 1) fid p (bumpRc p h) =
+          (evalBorrowed env (fuel + 1) fid p h).map fun r => (bumpRc p r.1, r.2) := by
+      intro fid h hLive hSafe; simp only [evalBorrowed, evalCall]
+      cases hFn : env fid with
+      | none => rfl
+      | some fn =>
+        have hPos : (bumpRc p h).rc p ≥ 1 := by simp [bumpRc]
+        have hSFn : ∀ i ∈ fn.body, BorrowSafeInst (BorrowSafe env fuel p) p i :=
+          (by simpa [BorrowSafe, OptP, hFn] using hSafe : _ ∧ _).1
+        simp only [Option.bind_some, hLive, hPos, ↓reduceIte, evalInsts_bump_commutes
+          (fun f m h0 h1 r hl hs he => (ihInv f m h0 h1 r hl hs he).1) ihBump 0 fn.body h hLive hSFn]
+        cases evalInsts (evalCall env fuel) p 0 fn.body h <;> rfl
+    refine ⟨fun fid mode h h' ret hl hs he => ?_, fun fid mode h hl hs => ?_, hEq⟩
+    · cases mode with
+      | borrowed => exact hBorInv fid h h' ret hl hs he
+      | owned => exact hBorInv fid h h' ret hl hs ((hEq fid h hl hs).trans he)
+    · cases mode with
+      | borrowed => exact hBorBump fid h hl hs
+      | owned =>
+        have hBL : (bumpRc p h).rc p ≥ 1 := by simp [bumpRc]
+        change evalOwned env (fuel + 1) fid p (bumpRc p h) = (evalOwned env (fuel + 1) fid p h).map _
+        rw [← hEq fid (bumpRc p h) hBL hs, ← hEq fid h hl hs]; exact hBorBump fid h hl hs
+
+
+end ZedVerify.CrossProcBorrowSound
+
+namespace ZedVerify.CrossProcBorrowSound
+
+/-- Theorem 1: Any borrow-safe call preserves `rc(p)`, `data(p)`, non-escaping return value,
+    and the non-escaping heap invariant. -/
+theorem borrow_invariants_preserved
+    (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (mode : CallMode) (h h' : Heap) (ret : Val)
+    (hLive : h.rc p ≥ 1) (hSafe : BorrowSafe env fuel p fid)
+    (hEval : evalCall env fuel fid p mode h = some (h', ret)) :
+    h'.rc p = h.rc p ∧ h'.rc p ≥ 1 ∧ h'.data p = h.data p ∧
+    valMentions p ret = false ∧ (NoHeapRefs p h → NoHeapRefs p h') :=
+  let t := (borrow_master env fuel p).1 fid mode h h' ret hLive hSafe hEval
+  ⟨t.1, by omega, t.2.1, t.2.2.1, t.2.2.2⟩
+
+/-- Theorem 2: RC-shift framing — bumping `rc(p)` by 1 commutes with any borrow-safe call. -/
+theorem borrow_bump_commutes
+    (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (mode : CallMode) (h : Heap)
+    (hLive : h.rc p ≥ 1) (hSafe : BorrowSafe env fuel p fid) :
+    evalCall env fuel fid p mode (bumpRc p h) =
+      (evalCall env fuel fid p mode h).map fun r => (bumpRc p r.1, r.2) :=
+  (borrow_master env fuel p).2.1 fid mode h hLive hSafe
+
+/-- Theorem 3 (Spec (a) — Reference-Count Conservation):
+    Omitting caller `inc_rc(p)` and callee `dec_rc(p)` for any borrow-safe callee `fid`
+    preserves the exact post-call heap RC map, payload map, and return value. -/
+theorem evalBorrowed_eq_evalOwned
+    (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (h : Heap)
+    (hLive : h.rc p ≥ 1) (hSafe : BorrowSafe env fuel p fid) :
+    evalBorrowed env fuel fid p h = evalOwned env fuel fid p h :=
+  (borrow_master env fuel p).2.2 fid h hLive hSafe
+
+/-- Theorem 4: Post-call caller drop safety — when unique owner (`rc(p) = 1`) drops `p`
+    after a borrow-safe call, neither return value nor live heap references `p`, and all
+    other live locations reachable from the return value stay live. -/
+theorem borrow_post_drop_no_dangling
+    (env : Env) (fuel : Nat) (fid : FuncId) (p : Loc) (h h' : Heap) (ret : Val)
+    (hUniq : h.rc p = 1) (hNoHeap : NoHeapRefs p h) (hSafe : BorrowSafe env fuel p fid)
+    (hEval : evalBorrowed env fuel fid p h = some (h', ret)) :
+    ∃ hDrop, decRc h' p = some hDrop ∧ hDrop.rc p = 0 ∧ valMentions p ret = false ∧
+      NoHeapRefs p hDrop ∧ (∀ l, valMentions l ret = true → h'.rc l ≥ 1 → hDrop.rc l ≥ 1) := by
+  have hI := borrow_invariants_preserved env fuel fid p .borrowed h h' ret (by omega) hSafe hEval
+  refine ⟨dropRc p h', by simp [decRc, hI.2.1], by simp [dropRc, hI.1, hUniq],
+    hI.2.2.2.1, noHeapRefs_drop p p h' (hI.2.2.2.2 hNoHeap), fun l hM hL => ?_⟩
+  have hNe : l ≠ p := fun hEq => by subst hEq; simp [hI.2.2.2.1] at hM
+  simp [dropRc, hNe, hL]
+
+/-! ## Section 5: Spec (b) — Transitive Borrow Safety (`f -> g`), Elision & Restitution -/
+
+/-- Theorem 5: Downward fuel monotonicity of the interprocedural borrow predicate. -/
+theorem borrowSafe_fuel_mono (env : Env) (fuel : Nat) (p : Loc) (fid : FuncId)
+    (hS : BorrowSafe env (fuel + 1) p fid) : BorrowSafe env fuel p fid := by
+  induction fuel generalizing fid with
+  | zero => trivial
+  | succ fuel ih =>
+    simp only [BorrowSafe] at hS ⊢
+    cases hFn : env fid with
+    | none => trivial
+    | some fn =>
+      simp only [hFn, OptP] at hS ⊢
+      refine ⟨fun i hi => ?_, hS.2⟩
+      have hI := hS.1 i hi
+      cases i with
+      | readAcc _ _ | store _ _ | inc _ | dec _ => exact hI
+      | call c _ => exact ih c hI
+
+/-- Theorem 6: Step-by-step heap liveness — `rc(p) >= 1` holds at EVERY intermediate
+    instruction and nested call boundary throughout execution. -/
+theorem callLive_of_borrowSafe
+    (env : Env) (fuel : Nat) (p : Loc) (fid : FuncId) (mode : CallMode) (h : Heap)
+    (hLive : h.rc p ≥ 1) (hSafe : BorrowSafe env fuel p fid) :
+    CallLive env fuel p fid mode h := by
+  induction fuel generalizing fid mode h with
+  | zero => trivial
+  | succ fuel ih =>
+    simp only [CallLive]
+    cases hFn : env fid with
+    | none => trivial
+    | some fn =>
+      simp only [OptP]
+      have hSFn : ∀ i ∈ fn.body, BorrowSafeInst (BorrowSafe env fuel p) p i :=
+        (by simpa [BorrowSafe, OptP, hFn] using hSafe : _ ∧ _).1
+      have hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → BorrowSafe env fuel p f →
+          evalCall env fuel f p m h0 = some (h1, r) →
+          h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1) :=
+        fun f m h0 h1 r hl hs he =>
+          let t := (borrow_master env fuel p).1 f m h0 h1 r hl hs he; ⟨t.1, t.2.1, t.2.2.2⟩
+      have hLI : ∀ acc insts h0, h0.rc p ≥ 1 → (∀ i ∈ insts, BorrowSafeInst (BorrowSafe env fuel p) p i) →
+          InstsLive (CallLive env fuel p) (evalCall env fuel) p acc insts h0 := by
+        intro acc insts; induction insts generalizing acc with
+        | nil => intro _ hl _; exact hl
+        | cons i rest ihL =>
+          intro h0 hl hs; have hSi := hs i (List.mem_cons_self ..)
+          refine ⟨hl, ?_, ?_⟩
+          · cases i with
+            | call c m => exact ih c m h0 hl hSi
+            | readAcc _ _ | store _ _ | inc _ | dec _ => trivial
+          · cases hSt : evalStep (evalCall env fuel) p acc i h0 with
+            | none => trivial
+            | some st =>
+              have hP := evalStep_borrow_inv hC hl hSi hSt
+              exact ihL st.2 st.1 (by omega) (fun j hj => hs j (List.mem_cons_of_mem _ hj))
+      cases mode with
+      | borrowed => exact ⟨hLive, hLI 0 fn.body h hLive hSFn⟩
+      | owned =>
+        have hBL : (bumpRc p h).rc p ≥ 1 := by simp [bumpRc]
+        refine ⟨hLive, ?_⟩; simp only [incRc, hLive, ↓reduceIte]
+        refine ⟨hBL, hLI 0 fn.body _ hBL hSFn, ?_⟩
+        cases hB : evalInsts (evalCall env fuel) p 0 fn.body (bumpRc p h) with
+        | none => trivial
+        | some res =>
+          have hI := evalInsts_borrow_inv hC 0 fn.body _ res.1 res.2 hBL hSFn hB
+          refine ⟨by omega, ?_⟩
+          cases hDec : decRc res.1 p with
+          | none => trivial
+          | some h3 =>
+            simp only [decRc] at hDec; split at hDec <;> cases hDec
+            have hRc : res.1.rc p = h.rc p + 1 := by simpa [bumpRc] using hI.1
+            simp [dropRc, hRc, hLive]
+
+private theorem borrowSafe_elideEnv (borrowing : FuncId → Bool)
+    (env : Env) (fuel : Nat) (p : Loc) (fid : FuncId) :
+    BorrowSafe (elideEnv borrowing env) fuel p fid ↔ BorrowSafe env fuel p fid := by
+  induction fuel generalizing fid with
+  | zero => exact Iff.rfl
+  | succ fuel ih =>
+    simp only [BorrowSafe, elideEnv]
+    cases hFn : env fid with
+    | none => exact Iff.rfl
+    | some fn =>
+      simp only [Option.map_some, OptP, List.mem_map]
+      refine and_congr_left' ⟨fun hL i hi => ?_, fun hR j ⟨i, hi, hEq⟩ => ?_⟩
+      · have hM := hL (elideInst borrowing i) ⟨i, hi, rfl⟩
+        cases i with
+        | readAcc _ _ | store _ _ | inc _ | dec _ => exact hM
+        | call c m =>
+          cases m with
+          | borrowed => exact (ih c).mp hM
+          | owned => simp only [elideInst] at hM; split at hM <;> exact (ih c).mp hM
+      · subst hEq; have hI := hR i hi
+        cases i with
+        | readAcc _ _ | store _ _ | inc _ | dec _ => exact hI
+        | call c m =>
+          cases m with
+          | borrowed => exact (ih c).mpr hI
+          | owned => simp only [elideInst]; split <;> exact (ih c).mpr hI
+
+/-- Theorem 7: Whole-program interprocedural borrow-parameter elision (`elideEnv`) preserves
+    exact operational semantics at every call site. -/
+theorem evalCall_elideEnv_eq
+    (env : Env) (borrowing : FuncId → Bool) (fuel : Nat) (fid : FuncId) (p : Loc) (mode : CallMode)
+    (h : Heap) (hAll : ∀ g, borrowing g = true → BorrowSafe env fuel p g) :
+    evalCall (elideEnv borrowing env) fuel fid p mode h = evalCall env fuel fid p mode h := by
+  induction fuel generalizing fid mode h with
+  | zero => rfl
+  | succ fuel ih =>
+    have hSub : ∀ g, borrowing g = true → BorrowSafe env fuel p g :=
+      fun g hg => borrowSafe_fuel_mono env fuel p g (hAll g hg)
+    simp only [evalCall, elideEnv]
+    cases hFn : env fid with
+    | none => rfl
+    | some fn =>
+      simp only [Option.map_some, Option.bind_some]
+      have hIEq : ∀ acc insts h0,
+          evalInsts (evalCall (elideEnv borrowing env) fuel) p acc (insts.map (elideInst borrowing)) h0 =
+          evalInsts (evalCall env fuel) p acc insts h0 := by
+        intro acc insts; induction insts generalizing acc with
+        | nil => intro _; rfl
+        | cons i rest ihL =>
+          intro h0; simp only [List.map_cons, evalInsts]
+          have hSEq : evalStep (evalCall (elideEnv borrowing env) fuel) p acc (elideInst borrowing i) h0 =
+              evalStep (evalCall env fuel) p acc i h0 := by
+            cases i with
+            | readAcc _ _ | store _ _ | inc _ | dec _ => rfl
+            | call c m =>
+              cases m with
+              | borrowed => simp only [elideInst, evalStep, ih c .borrowed h0 hSub]
+              | owned =>
+                simp only [elideInst]
+                cases hB : borrowing c with
+                | false => simp only [Bool.false_eq_true, ↓reduceIte, evalStep, ih c .owned h0 hSub]
+                | true =>
+                  simp only [↓reduceIte, evalStep, ih c .borrowed h0 hSub]
+                  by_cases hL : h0.rc p ≥ 1
+                  · exact congrArg (Option.map fun r => (r.1, acc + valToInt r.2))
+                      (evalBorrowed_eq_evalOwned env fuel c p h0 hL (hSub c hB))
+                  · cases fuel with
+                    | zero => rfl
+                    | succ _ => simp only [evalCall]; cases env c <;> simp [hL, incRc]
+          rw [hSEq]
+          cases evalStep (evalCall env fuel) p acc i h0 with
+          | none => rfl
+          | some _ => exact ihL _ _
+      cases mode with
+      | borrowed =>
+        by_cases hL : h.rc p ≥ 1 <;> simp [hL, hIEq]
+      | owned =>
+        cases incRc h p <;> simp [hIEq]
+
+/-- Theorem 8: Combined cross-procedural elision — eliding caller RC pair AND all marked
+    callee RC pairs preserves exact semantics AND step-by-step heap liveness. -/
+theorem cross_proc_elision_sound
+    (env : Env) (borrowing : FuncId → Bool) (fuel : Nat) (fid : FuncId) (p : Loc) (h : Heap)
+    (hLive : h.rc p ≥ 1) (hMark : borrowing fid = true)
+    (hAll : ∀ g, borrowing g = true → BorrowSafe env fuel p g) :
+    evalBorrowed (elideEnv borrowing env) fuel fid p h = evalOwned env fuel fid p h ∧
+    CallLive (elideEnv borrowing env) fuel p fid .borrowed h := by
+  have hSafe : BorrowSafe env fuel p fid := hAll fid hMark
+  refine ⟨?_, callLive_of_borrowSafe _ fuel p fid .borrowed h hLive
+    ((borrowSafe_elideEnv borrowing env fuel p fid).mpr hSafe)⟩
+  change evalCall (elideEnv borrowing env) fuel fid p .borrowed h = evalOwned env fuel fid p h
+  rw [evalCall_elideEnv_eq env borrowing fuel fid p .borrowed h hAll]
+  exact evalBorrowed_eq_evalOwned env fuel fid p h hLive hSafe
+
+/-- Theorem 9 (Spec (b) — Transitive Borrow Safety across Call Chain `f -> g`):
+    If both `f` and `g` satisfy the non-escaping borrow predicate on `p`, eliding RC pairs
+    at BOTH boundaries preserves exact semantics, keeps `rc(p) >= 1` throughout `f` and `g`,
+    and preserves `rc(p)` identically upon return. -/
+theorem chain_fg_transitive_borrow_sound
+    (env : Env) (fuel : Nat) (fId gId : FuncId) (p : Loc) (h : Heap) (hLive : h.rc p ≥ 1)
+    (hSafeF : BorrowSafe env fuel p fId) (hSafeG : BorrowSafe env fuel p gId) :
+    let borrowing := fun id => id == fId || id == gId
+    let envElided := elideEnv borrowing env
+    evalBorrowed envElided fuel fId p h = evalOwned env fuel fId p h ∧
+    CallLive envElided fuel p fId .borrowed h ∧
+    (∀ h' ret, evalBorrowed envElided fuel fId p h = some (h', ret) →
+      h'.rc p = h.rc p ∧ h'.rc p ≥ 1 ∧ valMentions p ret = false) := by
+  intro borrowing envElided
+  have hAll : ∀ g, borrowing g = true → BorrowSafe env fuel p g := by
+    intro g hg; simp only [borrowing, Bool.or_eq_true, beq_iff_eq] at hg
+    rcases hg with rfl | rfl <;> assumption
+  have hMain := cross_proc_elision_sound env borrowing fuel fId p h hLive (by simp [borrowing]) hAll
+  refine ⟨hMain.1, hMain.2, fun h' ret hEv => ?_⟩
+  have hI := borrow_invariants_preserved envElided fuel fId p .borrowed h h' ret hLive
+    ((borrowSafe_elideEnv borrowing env fuel p fId).mpr hSafeF) hEv
+  exact ⟨hI.1, hI.2.1, hI.2.2.2.1⟩
+
+/-- Theorem 10 (Callee Restitution — §2.4.1 Outcome-Conditioned Ownership Return):
+    On an untouched borrow-safe error path, omitting caller `inc_rc(p)` and callee `dec_rc(p)`
+    preserves the exact post-call heap RC map and restitutes live `p` (`rc(p) >= 1`). -/
+theorem callee_restitution_err_sound
+    (env : Env) (fuel : Nat) (fc : FallibleCallee) (p : Loc) (h : Heap) (hLive : h.rc p ≥ 1)
+    (hErrSafe : ∀ i ∈ fc.errBody, BorrowSafeInst (BorrowSafe env fuel p) p i) :
+    evalFallibleRestitute env fuel fc p h = evalFallibleDupDrop env fuel fc p h ∧
+    (∀ h' v, evalFallibleRestitute env fuel fc p h = some (h', v) →
+      v = .err fc.errTag ∧ h'.rc p = h.rc p ∧ h'.rc p ≥ 1 ∧ readLoc h' p = some (h.data p)) := by
+  have hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → BorrowSafe env fuel p f →
+      evalCall env fuel f p m h0 = some (h1, r) →
+      h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1) :=
+    fun f m h0 h1 r hl hs he =>
+      let t := (borrow_master env fuel p).1 f m h0 h1 r hl hs he; ⟨t.1, t.2.1, t.2.2.2⟩
+  refine ⟨?_, fun h' v hEv => ?_⟩
+  · simp only [evalFallibleRestitute, evalFallibleDupDrop, incRc, hLive, ↓reduceIte, Option.bind_some]
+    rw [evalInsts_bump_commutes (fun f m h0 h1 r hl hs he => (hC f m h0 h1 r hl hs he).1)
+      (borrow_master env fuel p).2.1 0 fc.errBody h hLive hErrSafe]
+    cases evalInsts (evalCall env fuel) p 0 fc.errBody h <;> simp [decRc_bumpRc]
+  · simp only [evalFallibleRestitute, hLive, ↓reduceIte, Option.map_eq_some_iff] at hEv
+    rcases hEv with ⟨⟨h1, a1⟩, hB, hEq⟩; cases hEq
+    have hI := evalInsts_borrow_inv hC 0 fc.errBody h h1 a1 hLive hErrSafe hB
+    have hPos : h1.rc p ≥ 1 := by omega
+    exact ⟨rfl, hI.1, hPos, by simp [readLoc, hPos, hI.2.1]⟩
+
+/-! ## Section 6: Spec (c) — Fail-Closed Negative Control Counterexamples -/
+
+private def sampleHeap (v : Int) : Heap :=
+  { rc := fun l => if l = 0 ∨ l = 1 then 1 else 0
+    data := fun l => if l = 0 then .scalar v else .scalar 0 }
+
+private def escapeEnv : Env :=
+  fun fid => if fid = 0 then some { body := [.readAcc .param 0], ret := .locPtr .param } else none
+private def dropReadEnv : Env :=
+  fun fid => if fid = 0 then some { body := [.dec .param, .readAcc .param 1], ret := .acc } else none
+private def heapEscapeEnv : Env :=
+  fun fid => if fid = 0 then some { body := [.store (.fixed 1) (.locPtr .param)], ret := .const (.scalar 0) } else none
+
+/-- Theorem 11 (Spec (c) — Negative Control: Escaping Return Value Causes Dangling/UAF):
+    If callee escapes `p` into its return value without `inc_rc(p)`, `BorrowSafe` rejects it,
+    and caller's subsequent drop leaves `rc(p) = 0` while `p` is still reachable (`isDangling`),
+    making dereference fault (`readLoc = none`) — whereas retaining `p` keeps it live. -/
+theorem neg_ctrl_escape_return_uaf (v : Int) :
+    ¬ BorrowSafe escapeEnv 1 0 0 ∧
+    (∃ h1 hDrop, evalBorrowed escapeEnv 1 0 0 (sampleHeap v) = some (h1, .ptr 0) ∧
+      decRc h1 0 = some hDrop ∧ hDrop.rc 0 = 0 ∧ valMentions 0 (.ptr 0) = true ∧
+      isDangling hDrop (.ptr 0) ∧ readLoc hDrop 0 = none) ∧
+    (∃ hRet hSafeDrop, incRc (sampleHeap v) 0 = some hRet ∧ decRc hRet 0 = some hSafeDrop ∧
+      hSafeDrop.rc 0 = 1 ∧ ¬ isDangling hSafeDrop (.ptr 0) ∧
+      readLoc hSafeDrop 0 = some (.scalar v)) := by
+  refine ⟨fun hS => ?_, ?_, ?_⟩
+  · have hR := hS.2; simp [exprMentions, resolveLoc] at hR
+  · refine ⟨sampleHeap v, dropRc 0 (sampleHeap v), ?_, by simp [decRc, sampleHeap],
+      by simp [dropRc, sampleHeap], rfl, ⟨0, rfl, by simp [dropRc, sampleHeap]⟩,
+      by simp [readLoc, dropRc, sampleHeap]⟩
+    simp [evalBorrowed, evalCall, escapeEnv, evalInsts, evalStep, readLoc, sampleHeap, evalExpr, resolveLoc]
+  · refine ⟨bumpRc 0 (sampleHeap v), sampleHeap v, by simp [incRc, sampleHeap],
+      decRc_bumpRc 0 (sampleHeap v), by simp [sampleHeap], ?_, by simp [readLoc, sampleHeap]⟩
+    rintro ⟨l, hM, hZ⟩; simp only [valMentions, decide_eq_true_eq] at hM; subst hM; simp [sampleHeap] at hZ
+
+/-- Theorem 12 (Negative Control: Dropping Borrowed Parameter Inside Callee Breaks Elision):
+    If callee drops `p` and reads it, `BorrowSafe` rejects it and `evalBorrowed ≠ evalOwned`. -/
+theorem neg_ctrl_callee_drop_breaks_elision (v : Int) :
+    ¬ BorrowSafe dropReadEnv 1 0 0 ∧
+    evalBorrowed dropReadEnv 1 0 0 (sampleHeap v) = none ∧
+    evalOwned dropReadEnv 1 0 0 (sampleHeap v) = some (dropRc 0 (sampleHeap v), .scalar (v + 1)) ∧
+    evalBorrowed dropReadEnv 1 0 0 (sampleHeap v) ≠ evalOwned dropReadEnv 1 0 0 (sampleHeap v) := by
+  have hBor : evalBorrowed dropReadEnv 1 0 0 (sampleHeap v) = none := by
+    simp [evalBorrowed, evalCall, dropReadEnv, evalInsts, evalStep, decRc, dropRc, readLoc, sampleHeap, resolveLoc]
+  have hOwn : evalOwned dropReadEnv 1 0 0 (sampleHeap v) =
+      some (dropRc 0 (sampleHeap v), .scalar (v + 1)) := by
+    have hInc : incRc (sampleHeap v) 0 = some (bumpRc 0 (sampleHeap v)) := by simp [incRc, sampleHeap]
+    have hD : decRc (bumpRc 0 (sampleHeap v)) 0 = some (sampleHeap v) := decRc_bumpRc 0 (sampleHeap v)
+    simp only [evalOwned, evalCall, dropReadEnv, ↓reduceIte, Option.bind_some, hInc, evalInsts, evalStep,
+      resolveLoc, hD, Option.map_some]
+    simp [readLoc, sampleHeap, valToInt, evalExpr, decRc]
+  refine ⟨fun hS => hS.1 (.dec .param) (List.mem_cons_self ..) rfl, hBor, hOwn, by rw [hBor, hOwn]; simp⟩
+
+/-- Theorem 13 (Negative Control: Heap-Store Escape Creates Dangling Live Heap Cell):
+    Storing `p` into live heap cell `1` without `inc_rc(p)` is rejected by `BorrowSafe`;
+    after caller drops `p`, live cell `1` (`rc = 1`) holds a dangling pointer to freed `0`. -/
+theorem neg_ctrl_heap_store_escape_dangling (v : Int) :
+    ¬ BorrowSafe heapEscapeEnv 1 0 0 ∧
+    (∃ h1 hDrop, evalBorrowed heapEscapeEnv 1 0 0 (sampleHeap v) = some (h1, .scalar 0) ∧
+      decRc h1 0 = some hDrop ∧ hDrop.rc 1 = 1 ∧ hDrop.rc 0 = 0 ∧
+      isDangling hDrop (hDrop.data 1)) := by
+  refine ⟨fun hS => ?_, writeData 1 (.ptr 0) (sampleHeap v),
+    dropRc 0 (writeData 1 (.ptr 0) (sampleHeap v)), ?_, by simp [decRc, writeData, sampleHeap],
+    by simp [dropRc, writeData, sampleHeap], by simp [dropRc, writeData, sampleHeap],
+    ⟨0, by simp [dropRc, writeData, sampleHeap, valMentions], by simp [dropRc, writeData, sampleHeap]⟩⟩
+  · have hA := (hS.1 (.store (.fixed 1) (.locPtr .param)) (List.mem_cons_self ..)).2
+    simp [exprMentions, resolveLoc] at hA
+  · simp [evalBorrowed, evalCall, heapEscapeEnv, evalInsts, evalStep, storeLoc, sampleHeap, evalExpr, resolveLoc]
+
+/-- Theorem 14 (Negative Control: Dropping `p` on Error Path Breaks Callee Restitution):
+    If a fallible callee drops `p` on its error path, restituting `p` without caller `inc_rc`
+    leaves `rc(p) = 0` (`readLoc = none` — UAF) in the caller's error handler. -/
+theorem neg_ctrl_restitute_after_drop_uaf (v : Int) :
+    let fc : FallibleCallee := { errBody := [.dec .param], errTag := 7 }
+    ¬ (∀ i ∈ fc.errBody, BorrowSafeInst (BorrowSafe escapeEnv 0 0) 0 i) ∧
+    evalFallibleRestitute escapeEnv 0 fc 0 (sampleHeap v) =
+      some (dropRc 0 (sampleHeap v), .err 7) ∧
+    readLoc (dropRc 0 (sampleHeap v)) 0 = none := by
+  refine ⟨fun hS => hS (.dec .param) (List.mem_cons_self ..) rfl, ?_, by simp [readLoc, dropRc, sampleHeap]⟩
+  simp [evalFallibleRestitute, sampleHeap, evalInsts, evalStep, resolveLoc, decRc]
+
+/-! ## Section 7: Zero-Trust Axiom Audit Guards -/
+
+/-- info: 'ZedVerify.CrossProcBorrowSound.borrow_invariants_preserved' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_invariants_preserved
+/-- info: 'ZedVerify.CrossProcBorrowSound.borrow_bump_commutes' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_bump_commutes
+/-- info: 'ZedVerify.CrossProcBorrowSound.evalBorrowed_eq_evalOwned' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.evalBorrowed_eq_evalOwned
+/-- info: 'ZedVerify.CrossProcBorrowSound.borrow_post_drop_no_dangling' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_post_drop_no_dangling
+/-- info: 'ZedVerify.CrossProcBorrowSound.borrowSafe_fuel_mono' does not depend on any axioms -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrowSafe_fuel_mono
+/-- info: 'ZedVerify.CrossProcBorrowSound.callLive_of_borrowSafe' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.callLive_of_borrowSafe
+/-- info: 'ZedVerify.CrossProcBorrowSound.evalCall_elideEnv_eq' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.evalCall_elideEnv_eq
+/-- info: 'ZedVerify.CrossProcBorrowSound.cross_proc_elision_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.cross_proc_elision_sound
+/--
+info: 'ZedVerify.CrossProcBorrowSound.chain_fg_transitive_borrow_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.chain_fg_transitive_borrow_sound
+/-- info: 'ZedVerify.CrossProcBorrowSound.callee_restitution_err_sound' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.callee_restitution_err_sound
+/-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_escape_return_uaf' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_escape_return_uaf
+/-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_callee_drop_breaks_elision' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_callee_drop_breaks_elision
+/-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_heap_store_escape_dangling' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_heap_store_escape_dangling
+/-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_restitute_after_drop_uaf' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_restitute_after_drop_uaf
+
+end ZedVerify.CrossProcBorrowSound
