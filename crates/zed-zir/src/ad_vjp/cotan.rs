@@ -16,7 +16,7 @@ use crate::builder::ParamSpec;
 use crate::facts::{EdgeFact, ZirType};
 use crate::ir::{ConstVal, PrimOp, RegionId, RegionKind, ValueId};
 
-use super::array_ops::{emit_is_nonempty_arr, emit_zero_array_by_len};
+use super::array_ops::{emit_is_nonempty_arr, emit_zero_array_by_len, normalize_cotan_type};
 use super::cotan_add::emit_cotan_add;
 use super::ctrl::VjpState;
 
@@ -134,7 +134,7 @@ pub(crate) fn cotan_type_for(
     may_kink: bool,
     not_diff_atom: Option<SymId>,
 ) -> ZirType {
-    let base = tangent_zir_type(orig_ty);
+    let base = normalize_cotan_type(tangent_zir_type(orig_ty));
     if may_kink {
         attach_not_diff_atom(base, not_diff_atom)
     } else {

@@ -123,6 +123,37 @@ fn validate_else_prefix<M: Module>(
     Some(local_vals)
 }
 
+fn collect_else_outer_deps<M: Module>(
+    mctx: &LowerModuleCtx<'_, M>,
+    nid: NodeId,
+    body: RegionId,
+    else_ins: &[ValueId],
+    arr_vid: ValueId,
+    base: IndexBase,
+) -> Vec<ValueId> {
+    let mut deps = else_ins.to_vec();
+    let mut push_dep = |v: ValueId| {
+        if !deps.contains(&v) {
+            deps.push(v);
+        }
+    };
+    push_dep(arr_vid);
+    match base {
+        IndexBase::Const => {}
+        IndexBase::Rel(v) => push_dep(v),
+        IndexBase::Sum(a, b) => {
+            push_dep(a);
+            push_dep(b);
+        }
+    }
+    super::plan::visit_node_uses(mctx.zir, mctx.opt, nid, |v| {
+        if mctx.zir.values.get(v).is_some_and(|vd| vd.region != body) {
+            push_dep(v);
+        }
+    });
+    deps
+}
+
 /// Matches an `ElseHandle` whose body is a pure scalar index prefix ending in `ArrayGet`.
 pub(super) fn match_else_array_get<M: Module>(
     mctx: &LowerModuleCtx<'_, M>,
@@ -179,12 +210,13 @@ pub(super) fn match_else_array_get<M: Module>(
     {
         return None;
     }
+    let outer_deps = collect_else_outer_deps(mctx, nid, body, else_ins, arr_vid, base);
     Some(ElseLoadMatch {
         arr_vid,
         base,
         off,
         elide_bounds: lopt.elide_bounds,
-        outer_deps: else_ins.to_vec(),
+        outer_deps,
     })
 }
 

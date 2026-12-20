@@ -86,7 +86,8 @@ fn kahn_pack_schedule(
                 if let Some(&prod) = val_to_act.get(&iv) {
                     adj[prod].push(ci);
                     indeg[ci] += 1;
-                } else if resolve_const_bits(zir, iv, c.carrier).is_none()
+                } else if (matches!(c.op, SlpCgOp::VecLoad | SlpCgOp::VecStore)
+                    || resolve_const_bits(zir, iv, c.carrier).is_none())
                     && let Some(vd) = zir.values.get(iv)
                     && vd.region == rid
                     && let ValueOrigin::NodeOutput { node: src_n, .. } = vd.origin

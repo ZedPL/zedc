@@ -110,20 +110,17 @@ fn build_pb_rev_ctx(
     for (&dst_v, &cap_p) in cap_vals.iter().zip(pb_params.iter().skip(q)) {
         dst_to_cap.insert(dst_v, cap_p);
     }
-    let mut primal_map: FastHashMap<ValueId, ValueId> = FastHashMap::default();
-    for &orig_v in cap_primal_keys {
-        if let Some(&cap_p) = dst_to_cap.get(&fwd.primal(orig_v)) {
-            primal_map.insert(orig_v, cap_p);
-        }
-    }
-    let mut pb_map: FastHashMap<NodeId, ValueId> = FastHashMap::default();
-    for &nid in cap_pb_keys {
-        if let Some(&dst_pb) = fwd.node_pullbacks.get(&nid)
-            && let Some(&cap_p) = dst_to_cap.get(&dst_pb)
-        {
-            pb_map.insert(nid, cap_p);
-        }
-    }
+    let primal_map: FastHashMap<ValueId, ValueId> = cap_primal_keys
+        .iter()
+        .filter_map(|&orig_v| dst_to_cap.get(&fwd.primal(orig_v)).map(|&c| (orig_v, c)))
+        .collect();
+    let pb_map: FastHashMap<NodeId, ValueId> = cap_pb_keys
+        .iter()
+        .filter_map(|&nid| {
+            let dst_pb = fwd.node_pullbacks.get(&nid)?;
+            dst_to_cap.get(dst_pb).map(|&c| (nid, c))
+        })
+        .collect();
     (
         pb_rid,
         pb_params,
@@ -147,9 +144,8 @@ fn collect_pb_captures(
     for &nid in orig_nodes {
         if let Some(&dst_pb) = fwd.node_pullbacks.get(&nid) {
             pb_keys.push(nid);
-            if seen.insert(dst_pb) {
-                cap_vals.push(dst_pb);
-            }
+            seen.insert(dst_pb);
+            cap_vals.push(dst_pb);
         }
         let Some(kind) = st.src.nodes.get(nid).map(|n| n.kind) else {
             continue;
@@ -165,6 +161,11 @@ fn collect_pb_captures(
             }
         };
         match kind {
+            NodeKind::Prim(PrimOp::ArraySet) => {
+                if let Some(&idx) = ins.get(1) {
+                    push_primal(idx);
+                }
+            }
             NodeKind::Prim(op) if prim_needs_primal_inputs(op) => {
                 for &v in ins {
                     push_primal(v);
@@ -199,7 +200,6 @@ const fn prim_needs_primal_inputs(op: PrimOp) -> bool {
             | PrimOp::Pow
             | PrimOp::Abs
             | PrimOp::ArrayGet
-            | PrimOp::ArraySet
             | PrimOp::ArrayPop
             | PrimOp::ArrayConcat
             | PrimOp::ArraySlice

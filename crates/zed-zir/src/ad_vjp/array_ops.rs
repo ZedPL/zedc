@@ -119,9 +119,107 @@ pub(crate) fn emit_zero_array_by_len(
     outs.first().copied().unwrap_or(len_v)
 }
 
+enum CotanNormWork {
+    Visit(ZirType),
+    BuildArray,
+    BuildTuple(usize),
+    BuildRecord(Vec<zed_intern::SymId>),
+    BuildUnion(usize),
+}
+
+/// Normalizes cotangent types iteratively so empty-array unions like
+/// `Union([Array(T), Array(Unknown)])` collapse to `Array(T)`.
+pub(crate) fn normalize_cotan_type(ty: ZirType) -> ZirType {
+    let mut work = vec![CotanNormWork::Visit(ty)];
+    let mut out: Vec<ZirType> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            CotanNormWork::Visit(ZirType::Array(e)) => {
+                work.push(CotanNormWork::BuildArray);
+                work.push(CotanNormWork::Visit(*e));
+            }
+            CotanNormWork::Visit(ZirType::Tuple(es)) => {
+                work.push(CotanNormWork::BuildTuple(es.len()));
+                for e in es.into_iter().rev() {
+                    work.push(CotanNormWork::Visit(e));
+                }
+            }
+            CotanNormWork::Visit(ZirType::Record(fs)) => {
+                let mut names = Vec::with_capacity(fs.len());
+                let mut tys = Vec::with_capacity(fs.len());
+                for (name, ft) in fs {
+                    names.push(name);
+                    tys.push(ft);
+                }
+                work.push(CotanNormWork::BuildRecord(names));
+                for ft in tys.into_iter().rev() {
+                    work.push(CotanNormWork::Visit(ft));
+                }
+            }
+            CotanNormWork::Visit(ZirType::Union(ms)) => {
+                work.push(CotanNormWork::BuildUnion(ms.len()));
+                for m in ms.into_iter().rev() {
+                    work.push(CotanNormWork::Visit(m));
+                }
+            }
+            CotanNormWork::Visit(other) => out.push(other),
+            CotanNormWork::BuildArray => {
+                let e = out.pop().unwrap_or(ZirType::Unknown);
+                out.push(ZirType::Array(Box::new(e)));
+            }
+            CotanNormWork::BuildTuple(n) => {
+                let start = out.len().saturating_sub(n);
+                let es = out.split_off(start);
+                out.push(ZirType::Tuple(es));
+            }
+            CotanNormWork::BuildRecord(names) => {
+                let start = out.len().saturating_sub(names.len());
+                let tys = out.split_off(start);
+                out.push(ZirType::Record(names.into_iter().zip(tys).collect()));
+            }
+            CotanNormWork::BuildUnion(n) => {
+                let start = out.len().saturating_sub(n);
+                let ms = out.split_off(start);
+                out.push(collapse_array_union(ms));
+            }
+        }
+    }
+    out.pop().unwrap_or(ZirType::Unknown)
+}
+
+fn collapse_array_union(ms: Vec<ZirType>) -> ZirType {
+    let mut concrete: Option<&ZirType> = None;
+    let mut has_unknown_arr = false;
+    for m in &ms {
+        match m {
+            ZirType::Array(e) if **e == ZirType::Unknown => has_unknown_arr = true,
+            ZirType::Array(e) => {
+                if let Some(prev) = concrete
+                    && prev != e.as_ref()
+                {
+                    return ZirType::Union(ms);
+                }
+                concrete = Some(e.as_ref());
+            }
+            _ => return ZirType::Union(ms),
+        }
+    }
+    if has_unknown_arr && let Some(el) = concrete {
+        return ZirType::Array(Box::new(el.clone()));
+    }
+    ZirType::Union(ms)
+}
+
 pub(crate) fn elem_ty_of(arr_ty: &ZirType, fallback: &ZirType) -> ZirType {
     match arr_ty {
-        ZirType::Array(e) => (**e).clone(),
+        ZirType::Array(e) if **e != ZirType::Unknown => (**e).clone(),
+        ZirType::Union(ms) => ms
+            .iter()
+            .find_map(|m| match m {
+                ZirType::Array(e) if **e != ZirType::Unknown => Some((**e).clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| fallback.clone()),
         _ => fallback.clone(),
     }
 }
@@ -246,12 +344,18 @@ fn emit_array_set_vjp(st: &mut VjpState<'_>, ctx: &PrimVjpCtx<'_>, cotans: &mut 
     let [orig_arr, orig_idx, orig_val] =
         st.builder
             .expect_n(ctx.orig_inputs, ctx.orig_nid, "ArraySet expects 3 inputs");
-    let (u, arr_cty) = cotans.get_with_ty(st, ctx.orig_out, &ctx.orig_out_fact.ty);
+    let (u, raw_arr_cty) = cotans.get_with_ty(st, ctx.orig_out, &ctx.orig_out_fact.ty);
     if matches!(u, CotanVal::Zero | CotanVal::Unit) {
         st.stats.zero_cotangents_elided += 1;
         return;
     }
-    let el_cty = elem_ty_of(&arr_cty, &ZirType::Unit);
+    let arr_cty = normalize_cotan_type(raw_arr_cty);
+    let val_cty = cotan_type_for(
+        &st.orig_ty(orig_val),
+        st.slice_has_kinks,
+        st.config.not_diff_atom(),
+    );
+    let el_cty = elem_ty_of(&arr_cty, &val_cty);
     let uv = materialize_cotan(&mut st.builder, ctx.rcx.rev_rid, u, &arr_cty, ctx.span);
     let p_idx = ctx.rcx.primal(orig_idx);
     let nonempty = emit_is_nonempty_arr(&mut st.builder, ctx.rcx.rev_rid, uv, ctx.span);
@@ -309,3 +413,7 @@ fn emit_array_set_vjp(st: &mut VjpState<'_>, ctx: &PrimVjpCtx<'_>, cotans: &mut 
         ctx.span,
     );
 }
+
+#[cfg(test)]
+#[path = "array_ops_cov_tests.rs"]
+mod array_ops_cov_tests;
