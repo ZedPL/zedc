@@ -71,11 +71,6 @@ pub(crate) struct FastLoopOptPlan {
 #[derive(Clone, Copy)]
 pub(crate) enum ShiftReadAction {
     UseCarried(Value, ObjTag),
-    LoadAndFeed {
-        slot: usize,
-        disp: i32,
-        want_tag: ObjTag,
-    },
 }
 
 /// Active fast-loop optimization tables installed while lowering `fast_header`.
@@ -85,7 +80,6 @@ pub(crate) struct FastLoopOptState {
     pub(crate) pinned_arr_ptrs: FastHashMap<Value, Value>,
     pub(crate) pinned_push_bases: FastHashMap<ValueId, Value>,
     pub(crate) shift_reads: FastHashMap<(Value, i64), ShiftReadAction>,
-    pub(crate) shift_next: Vec<Option<Value>>,
     pub(crate) capture_push: Option<Option<Value>>,
     pub(crate) preverified_inner: Option<(NodeId, Vec<soa::FastReadArr>)>,
 }
@@ -102,24 +96,21 @@ pub(crate) struct FastHeaderOptScope {
     prev_state: FastLoopOptState,
     saved_scalars: Vec<(ValueId, SsaVal)>,
     invariant_params: Vec<Value>,
-    shift_params: Vec<Value>,
+    shift_next: Vec<Value>,
 }
 
 impl FastHeaderOptScope {
-    /// Appends invariant and shift-register backedge arguments to `back_args`.
+    /// Appends invariant and header-preloaded shift-register backedge arguments to `back_args`.
     pub(crate) fn append_backedge_args<M: Module>(
         &self,
-        fl: &FuncLowerCtx<'_, '_, M>,
+        _fl: &FuncLowerCtx<'_, '_, M>,
         back_args: &mut Vec<BlockArg>,
     ) {
         for &v in &self.invariant_params {
             back_args.push(BlockArg::Value(v));
         }
-        let sn = &fl.mctx.ext.o15b.fast_loop_opt.shift_next;
-        for (idx, &fb) in self.shift_params.iter().enumerate() {
-            back_args.push(BlockArg::Value(
-                sn.get(idx).copied().flatten().unwrap_or(fb),
-            ));
+        for &next_v in &self.shift_next {
+            back_args.push(BlockArg::Value(next_v));
         }
     }
 

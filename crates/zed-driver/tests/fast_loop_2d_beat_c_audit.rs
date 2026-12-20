@@ -51,12 +51,12 @@ lev_pair(a: [int], b: [int]) -> int {
     final_row = loop i {
       initial .row: [int] = init_row;
       while i < m;
-      ai = a[i] else #outOfBounds -> 0;
+      ai = a[i];
       next = loop j {
         initial .out: [int] = [i + 1];
         initial .left: int = i + 1;
         while j < n;
-        bj = b[j] else #outOfBounds -> 0;
+        bj = b[j];
         cost = if ai == bj then 0 else 1;
         diag = row[j] else #outOfBounds -> 0;
         up = row[j + 1] else #outOfBounds -> 0;
@@ -156,12 +156,12 @@ cs_dp(a: [int], b: [int]) -> int {
   final_row = loop i {
     initial .row: [int] = init_row;
     while i < m;
-    ai = a[i] else #outOfBounds -> 0;
+    ai = a[i];
     next = loop j {
       initial .out: [int] = [i + 1];
       initial .left: int = i + 1;
       while j < n;
-      bj = b[j] else #outOfBounds -> 0;
+      bj = b[j];
       cost = if ai == bj then 0 else 1;
       diag = row[j] else #outOfBounds -> 0;
       up = row[j + 1] else #outOfBounds -> 0;
@@ -191,12 +191,12 @@ lev_pair(a: [int], b: [int]) -> int {
     final_row = loop i {
       initial .row: [int] = init_row;
       while i < m;
-      ai = a[i] else #outOfBounds -> 0;
+      ai = a[i];
       next = loop j {
         initial .out: [int] = [i + 1];
         initial .left: int = i + 1;
         while j < n;
-        bj = b[j] else #outOfBounds -> 0;
+        bj = b[j];
         cost = if ai == bj then 0 else 1;
         diag = row[j] else #outOfBounds -> 0;
         up = row[j + 1] else #outOfBounds -> 0;

@@ -265,7 +265,7 @@ fn emit_skew_prologue<M: Module>(
     let p0_shifts =
         make_carried_shifts(row_ptr, diag0, diag1_init, ctx.ext_ptr, bj0, plan.want_tag);
     let c1_init_vals: Vec<SsaVal> = ctx.carried_slots.iter().map(|&k| inits0[k]).collect();
-    let (v1_0, c1_after_0, _) = run_inner_step(
+    let (v1_0, c1_after_0) = run_inner_step(
         fl,
         outer_iv_pvid,
         i_val,
@@ -275,7 +275,6 @@ fn emit_skew_prologue<M: Module>(
         zero64,
         &c1_init_vals,
         p0_shifts,
-        0,
         true,
     )?;
     Ok((v1_0, diag1_init, bj0, c1_after_0))
@@ -295,33 +294,26 @@ fn emit_skew_main_step<M: Module>(
     (j_val, mid0, mid1, diag1, bj_prev): (Value, Value, Value, Value, Option<Value>),
     (c1_cur, c2_cur): (&[SsaVal], &[SsaVal]),
 ) -> Result<SkewStepOut, CodegenError> {
-    let mut p1_shifts = FastHashMap::default();
-    p1_shifts.insert(
-        (row_ptr, 0),
-        ShiftReadAction::UseCarried(diag1, plan.want_tag),
+    let mf = MachMemFlags::trusted();
+    let j_bytes = fl.builder.ins().ishl_imm_s(j_val, 3);
+    let r_ptr = fl.builder.ins().iadd(row_ptr, j_bytes);
+    let diag1_next = fl
+        .builder
+        .ins()
+        .load(ctx.elem_ty, mf, r_ptr, FLAT_DATA_OFF + 8);
+    let bj_next = ctx.ext_ptr.map(|ep| {
+        let ep_j = fl.builder.ins().iadd(ep, j_bytes);
+        fl.builder.ins().load(ctx.elem_ty, mf, ep_j, FLAT_DATA_OFF)
+    });
+    let p1_shifts = make_carried_shifts(
+        row_ptr,
+        diag1,
+        diag1_next,
+        ctx.ext_ptr,
+        bj_next,
+        plan.want_tag,
     );
-    p1_shifts.insert(
-        (row_ptr, 1),
-        ShiftReadAction::LoadAndFeed {
-            slot: 0,
-            disp: FLAT_DATA_OFF + 8,
-            want_tag: plan.want_tag,
-        },
-    );
-    let n_feeds = if let Some(ep) = ctx.ext_ptr {
-        p1_shifts.insert(
-            (ep, 0),
-            ShiftReadAction::LoadAndFeed {
-                slot: 1,
-                disp: FLAT_DATA_OFF,
-                want_tag: plan.want_tag,
-            },
-        );
-        2
-    } else {
-        1
-    };
-    let (v1_j, c1_next, feeds) = run_inner_step(
+    let (v1_j, c1_next) = run_inner_step(
         fl,
         outer_iv_pvid,
         i_val,
@@ -331,13 +323,10 @@ fn emit_skew_main_step<M: Module>(
         j_val,
         c1_cur,
         p1_shifts,
-        n_feeds,
         true,
     )?;
-    let diag1_next = feeds.first().copied().flatten().unwrap_or(diag1);
-    let bj_next = feeds.get(1).copied().flatten().or(bj_prev);
     let p2_shifts = make_carried_shifts(row_ptr, mid0, mid1, ctx.ext_ptr, bj_prev, plan.want_tag);
-    let (_, c2_next, _) = run_inner_step(
+    let (_, c2_next) = run_inner_step(
         fl,
         outer_iv_pvid,
         i_plus_1,
@@ -347,7 +336,6 @@ fn emit_skew_main_step<M: Module>(
         j_val,
         c2_cur,
         p2_shifts,
-        0,
         false,
     )?;
     Ok(SkewStepOut {
@@ -399,7 +387,6 @@ fn emit_skew_epilogue<M: Module>(
         inner_excl,
         &c2_end,
         epi_shifts,
-        0,
         false,
     )?;
     Ok(())

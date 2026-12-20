@@ -77,7 +77,7 @@ pub(super) fn collect_cg_mem_cands<M: Module>(
     reg_crypto: bool,
     depths: &[u32],
 ) -> Vec<RawCand> {
-    if reg_crypto {
+    if reg_crypto || !mctx.ext.o15b.fast_loop_opt.shift_reads.is_empty() {
         return Vec::new();
     }
     let mut cands = collect_cg_load_cands(mctx, node_order, tail_nid, depths);

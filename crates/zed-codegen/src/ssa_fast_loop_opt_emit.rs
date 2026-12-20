@@ -137,32 +137,45 @@ pub(crate) fn enter_fast_header_opt<M: Module>(
         };
         fl.set_val(vid, pinned_sv);
     }
-    let mut shift_params = Vec::with_capacity(opt_plan.shifts.len());
-    for (slot, sh) in opt_plan.shifts.iter().enumerate() {
-        let p = extra[cursor];
-        cursor += 1;
-        shift_params.push(p);
-        state.shift_reads.insert(
-            (sh.arr_ptr, sh.lo_off),
-            ShiftReadAction::UseCarried(p, sh.want_tag),
-        );
-        let hi_disp = FLAT_DATA_OFF + ((sh.lo_off + 1) * 8) as i32;
-        state.shift_reads.insert(
-            (sh.arr_ptr, sh.lo_off + 1),
-            ShiftReadAction::LoadAndFeed {
-                slot,
-                disp: hi_disp,
-                want_tag: sh.want_tag,
-            },
-        );
-        state.shift_next.push(None);
+    let mut shift_next = Vec::with_capacity(opt_plan.shifts.len());
+    if !opt_plan.shifts.is_empty()
+        && let Some(iv) = iv_val
+    {
+        let mf = MachMemFlags::trusted();
+        let iv_bytes = fl.builder.ins().ishl_imm_s(iv, 3);
+        for sh in &opt_plan.shifts {
+            let p = extra[cursor];
+            cursor += 1;
+            let base_ptr = state
+                .pinned_arr_ptrs
+                .get(&sh.arr_ptr)
+                .copied()
+                .unwrap_or(sh.arr_ptr);
+            let ptr = fl.builder.ins().iadd(base_ptr, iv_bytes);
+            let hi_disp = FLAT_DATA_OFF + ((sh.lo_off + 1) * 8) as i32;
+            let ty = if sh.want_tag == ObjTag::FlatF64 {
+                types::F64
+            } else {
+                types::I64
+            };
+            let next_v = fl.builder.ins().load(ty, mf, ptr, hi_disp);
+            state.shift_reads.insert(
+                (sh.arr_ptr, sh.lo_off),
+                ShiftReadAction::UseCarried(p, sh.want_tag),
+            );
+            state.shift_reads.insert(
+                (sh.arr_ptr, sh.lo_off + 1),
+                ShiftReadAction::UseCarried(next_v, sh.want_tag),
+            );
+            shift_next.push(next_v);
+        }
     }
     let prev_state = std::mem::replace(&mut fl.mctx.ext.o15b.fast_loop_opt, state);
     FastHeaderOptScope {
         prev_state,
         saved_scalars,
         invariant_params,
-        shift_params,
+        shift_next,
     }
 }
 
@@ -188,7 +201,7 @@ pub(crate) fn emit_fast_loop_array_get<M: Module>(
     let iv_off = iv_val.and_then(|iv| resolve_clif_iv_offset(fl.builder.func, idx_reg, iv));
 
     if let (Some(iv), Some(off)) = (iv_val, iv_off) {
-        if let Some(action) = fl
+        if let Some(ShiftReadAction::UseCarried(v, want_tag)) = fl
             .mctx
             .ext
             .o15b
@@ -197,30 +210,7 @@ pub(crate) fn emit_fast_loop_array_get<M: Module>(
             .get(&(h.ptr, off))
             .copied()
         {
-            match action {
-                ShiftReadAction::UseCarried(v, want_tag) => {
-                    return wrap_flat_scalar(fl, v, want_tag, out_repr);
-                }
-                ShiftReadAction::LoadAndFeed {
-                    slot,
-                    disp,
-                    want_tag,
-                } => {
-                    let mf = MachMemFlags::trusted();
-                    let bytes = fl.builder.ins().ishl_imm_s(iv, 3);
-                    let ptr = fl.builder.ins().iadd(base_ptr, bytes);
-                    let ty = if want_tag == ObjTag::FlatF64 {
-                        types::F64
-                    } else {
-                        types::I64
-                    };
-                    let v = fl.builder.ins().load(ty, mf, ptr, disp);
-                    if let Some(cell) = fl.mctx.ext.o15b.fast_loop_opt.shift_next.get_mut(slot) {
-                        *cell = Some(v);
-                    }
-                    return wrap_flat_scalar(fl, v, want_tag, out_repr);
-                }
-            }
+            return wrap_flat_scalar(fl, v, want_tag, out_repr);
         }
         if off > 0 {
             let mf = MachMemFlags::trusted();

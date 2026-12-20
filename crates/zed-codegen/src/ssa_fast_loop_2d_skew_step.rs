@@ -21,7 +21,7 @@ use crate::ssa_lower::{FuncLowerCtx, lower_node, lower_region};
 use crate::ssa_o15b_push::FastPushGuard;
 
 pub(super) type OuterRowSetup = (Vec<(ValueId, SsaVal)>, Value, Vec<SsaVal>);
-pub(super) type SkewedStepResult = (Value, Vec<SsaVal>, Vec<Option<Value>>);
+pub(super) type SkewedStepResult = (Value, Vec<SsaVal>);
 
 #[expect(
     clippy::too_many_arguments,
@@ -211,7 +211,6 @@ pub(super) fn run_inner_step<M: Module>(
     j_val: Value,
     carried_vals: &[SsaVal],
     shift_reads: FastHashMap<(Value, i64), ShiftReadAction>,
-    n_feeds: usize,
     capture_only: bool,
 ) -> Result<SkewedStepResult, CodegenError> {
     fl.set_val(outer_iv_pvid, SsaVal::I64(outer_iv_val));
@@ -227,7 +226,6 @@ pub(super) fn run_inner_step<M: Module>(
         pinned_arr_ptrs: FastHashMap::default(),
         pinned_push_bases: FastHashMap::default(),
         shift_reads,
-        shift_next: vec![None; n_feeds],
         capture_push: if capture_only { Some(None) } else { None },
         preverified_inner: None,
     };
@@ -246,7 +244,7 @@ pub(super) fn run_inner_step<M: Module>(
         .capture_push
         .flatten()
         .unwrap_or_else(|| fl.builder.ins().iconst(types::I64, 0));
-    Ok((captured, next_sub, after.shift_next))
+    Ok((captured, next_sub))
 }
 
 pub(crate) fn inner_carried_equals_push_elem(
