@@ -10,9 +10,11 @@
 
 #![forbid(unsafe_code)]
 
+mod else_load;
 mod mem;
 mod plan;
 mod schedule;
+mod seed;
 
 use cranelift_codegen::ir::{
     ConstantData, ExternalName, GlobalValueData, InstBuilder, Type, Value, types,
@@ -168,6 +170,7 @@ pub(super) struct ScheduledPack {
     pub(super) extract_mask: u8,
     pub(super) elide_bounds: bool,
     pub(super) mem_nodes: Option<[NodeId; 2]>,
+    pub(super) load_idx0: Option<(seed::IndexBase, i64)>,
 }
 
 /// Per-region horizontal SLP schedule consumed by [`crate::ssa_lower::lower_region_outcome`].
@@ -329,6 +332,7 @@ fn emit_pack_extracts<M: Module>(
 /// Emits every 128-bit SIMD SLP pack scheduled at `pos` in `node_order`.
 pub(crate) fn emit_scheduled_slp_packs<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
     plan: &RegionSlpPlan,
     state: &mut RegionSlpState,
     pos: usize,
@@ -345,7 +349,7 @@ pub(crate) fn emit_scheduled_slp_packs<M: Module>(
             continue;
         }
         if pack.op == SlpCgOp::VecLoad {
-            let Some(res_vec) = mem::emit_vec_load_pack(fl, pack) else {
+            let Some(res_vec) = mem::emit_vec_load_pack(fl, rid, pack) else {
                 continue;
             };
             state.live_vecs.insert(pid, res_vec);
@@ -403,7 +407,7 @@ where
     let mut pos = 0;
     while pos < node_order.len() {
         let nid = node_order[pos];
-        emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, pos);
+        emit_scheduled_slp_packs(fl, rid, &slp_plan, &mut slp_state, pos);
         if slp_plan.is_packed_node(nid) {
             pos += 1;
             continue;
@@ -415,7 +419,7 @@ where
                 && !slp_plan.is_packed_node(next_nid)
                 && crate::ssa_gamma_fuse::try_emit_fused_same_cond_gammas(fl, rid, nid, next_nid)?
             {
-                emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, pos + 1);
+                emit_scheduled_slp_packs(fl, rid, &slp_plan, &mut slp_state, pos + 1);
                 pos += 2;
                 continue;
             }
@@ -425,7 +429,7 @@ where
         }
         pos += 1;
     }
-    emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, node_order.len());
+    emit_scheduled_slp_packs(fl, rid, &slp_plan, &mut slp_state, node_order.len());
     Ok(false)
 }
 

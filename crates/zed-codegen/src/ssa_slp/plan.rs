@@ -6,8 +6,8 @@
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, IntrinsicId, NodeId, NodeKind, PrimOp, Purity, RegionId, RegionKind, ValueId,
-    ValueOrigin, ZirModule,
+    ApplyTarget, IntrinsicId, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
+    ZirModule,
 };
 
 use crate::abi_map::ValRepr;
@@ -33,9 +33,14 @@ pub(super) struct RawCand {
     pub(super) outputs: Vec<ValueId>,
     pub(super) inputs: Vec<Vec<ValueId>>,
     pub(super) elide_bounds: bool,
+    pub(super) load_idx0: Option<(super::seed::IndexBase, i64)>,
 }
 
-fn classify_cg_node(zir: &ZirModule, nid: NodeId, repr: ValRepr) -> Option<(SlpCgOp, SlpCarrier)> {
+pub(super) fn classify_cg_node(
+    zir: &ZirModule,
+    nid: NodeId,
+    repr: ValRepr,
+) -> Option<(SlpCgOp, SlpCarrier)> {
     let node = zir.nodes.get(nid)?;
     let carrier = match repr {
         ValRepr::UnboxedF64 => SlpCarrier::F64X2,
@@ -153,7 +158,7 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 }
 
 /// Returns `true` iff `src_node` transitively depends on `target_node` inside `rid`.
-fn node_depends_on(
+pub(super) fn node_depends_on(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     rid: RegionId,
@@ -212,11 +217,11 @@ pub(crate) fn build_region_slp_plan<M: Module>(
     }
     let reg_crypto = mctx.slp.crypto_regions.contains(&rid);
     let (pos_map, depths) = compute_depths_and_pos(mctx.zir, mctx.opt, rid, node_order);
-    let arith = collect_cands(
-        mctx, rid, node_order, tail_nid, reg_crypto, &pos_map, &depths,
-    );
     let mem =
         super::mem::collect_cg_mem_cands(mctx, rid, node_order, tail_nid, reg_crypto, &depths);
+    let arith = collect_cands(
+        mctx, rid, node_order, tail_nid, reg_crypto, &pos_map, &depths, &mem,
+    );
     let cands = super::schedule::dedup_mem_vs_arith(arith, mem);
     if cands.is_empty() {
         return RegionSlpPlan::default();
@@ -224,6 +229,7 @@ pub(crate) fn build_region_slp_plan<M: Module>(
     schedule_profitable_cands(mctx.zir, mctx.opt, rid, node_order, &pos_map, &cands)
 }
 
+#[expect(clippy::too_many_arguments, reason = "SLP region planning context")]
 fn collect_cands<M: Module>(
     mctx: &LowerModuleCtx<'_, M>,
     rid: RegionId,
@@ -232,64 +238,42 @@ fn collect_cands<M: Module>(
     reg_crypto: bool,
     pos_map: &FastHashMap<NodeId, usize>,
     depths: &[u32],
+    mem_cands: &[RawCand],
 ) -> Vec<RawCand> {
+    let eligible = super::seed::collect_eligible_arith(mctx, node_order, tail_nid, reg_crypto);
+    let mut paired = vec![false; eligible.len()];
+    let mut out = super::seed::pair_mem_seeded_cands(
+        mctx,
+        rid,
+        pos_map,
+        depths,
+        mem_cands,
+        &eligible,
+        &mut paired,
+    );
     let mut buckets: CgBucketMap = FastHashMap::default();
     let mut keys: Vec<(u32, SlpCgOp, SlpCarrier)> = Vec::new();
-    for (pos, &nid) in node_order.iter().enumerate() {
-        if tail_nid == Some(nid) {
+    for (ei, item) in eligible.iter().enumerate() {
+        if paired[ei] {
             continue;
         }
-        let nopt = mctx.opt.node(nid);
-        if nopt.is_dead || nopt.cse_alias.is_some() || nopt.const_fold.is_some() {
-            continue;
-        }
-        if mctx
-            .rc
-            .node(nid)
-            .is_some_and(|rc| !rc.pre.is_empty() || !rc.post.is_empty())
-        {
-            continue;
-        }
-        let Some(&[out_vid]) = mctx.zir.node_outputs(nid) else {
-            continue;
-        };
-        if mctx
-            .zir
-            .edge_fact(out_vid)
-            .is_none_or(|f| f.purity == Purity::Impure)
-        {
-            continue;
-        }
-        let repr = mctx.opt.repr(out_vid);
-        let Some((op, carrier)) = classify_cg_node(mctx.zir, nid, repr) else {
-            continue;
-        };
-        if reg_crypto && (carrier.is_float() || op.is_var_latency()) {
-            continue;
-        }
-        if carrier == SlpCarrier::I64X2 && op.needs_overflow_proof() && !nopt.elide_overflow {
-            continue;
-        }
-        let Some(ins) = mctx.zir.node_inputs(nid) else {
-            continue;
-        };
-        if ins.len() != op.arity() || !ins.iter().all(|&iv| mctx.opt.repr(iv) == repr) {
-            continue;
-        }
-        let key = (depths[pos], op, carrier);
+        let key = (depths[item.pos], item.op, item.carrier);
         buckets
             .entry(key)
             .or_insert_with(|| {
                 keys.push(key);
                 Vec::new()
             })
-            .push((nid, out_vid));
+            .push((item.nid, item.out_vid));
     }
     keys.sort_unstable();
-    chunk_cands(mctx.zir, mctx.opt, rid, pos_map, depths, &keys, &buckets)
+    out.extend(chunk_cands(
+        mctx.zir, mctx.opt, rid, pos_map, depths, &keys, &buckets,
+    ));
+    out
 }
 
-fn make_cand(
+pub(super) fn make_cand(
     zir: &ZirModule,
     topo_depth: u32,
     op: SlpCgOp,
@@ -315,6 +299,7 @@ fn make_cand(
         outputs,
         inputs,
         elide_bounds: false,
+        load_idx0: None,
     }
 }
 

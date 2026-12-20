@@ -8,12 +8,9 @@ use cranelift_codegen::ir::{BlockArg, ConstantData, InstBuilder, MachMemFlags, V
 use cranelift_module::Module;
 use zed_hash::FastHashMap;
 use zed_rt::{CANON_NAN_BITS, ObjTag};
-use zed_zir::{
-    ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule,
-};
+use zed_zir::{NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
-use crate::ssa_coll::emit_array_get_slow;
 use crate::ssa_flat_vec::{
     FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, call_array_set_slow_word,
     create_slow_merge, finish_word_merge, guard_heap_pre, guard_step,
@@ -21,61 +18,29 @@ use crate::ssa_flat_vec::{
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_restitute::compute_call_restitute_mask;
 
+use super::else_load::{
+    emit_index_base_ssa, emit_vec_load_slow, is_int_base_ok, is_int_idx_repr, match_else_array_get,
+};
 use super::plan::{RawCand, visit_node_uses};
+use super::schedule::has_intervening_mem_write;
+use super::seed::{IndexBase, classify_index};
 use super::{
     RegionSlpPlan, RegionSlpState, ScheduledPack, SlpCarrier, SlpCgOp, assemble_operand_vec,
     resolve_lane_ssa,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum IndexBase {
-    Const,
-    Rel(ValueId),
+type LoadBucketKey = (ValueId, IndexBase, SlpCarrier, bool);
+struct LoadEntry {
+    off: i64,
+    depth: u32,
+    pos: usize,
+    nid: NodeId,
+    out_vid: ValueId,
+    idx_vid: Option<ValueId>,
+    elide: bool,
+    outer_deps: Vec<ValueId>,
 }
-
-type LoadBucketKey = (ValueId, IndexBase, SlpCarrier);
-type LoadBucketMap =
-    FastHashMap<LoadBucketKey, Vec<(i64, u32, usize, NodeId, ValueId, ValueId, bool)>>;
-
-fn const_i64_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
-    if let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|v| v.origin)
-        && let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind)
-        && let Some(ConstVal::Int(i)) = zir.const_val(cid)
-    {
-        return i.to_i64();
-    }
-    None
-}
-
-fn classify_index(zir: &ZirModule, vid: ValueId) -> (IndexBase, i64) {
-    if let Some(k) = const_i64_of(zir, vid) {
-        return (IndexBase::Const, k);
-    }
-    if let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|v| v.origin)
-        && let Some(kind) = zir.nodes.get(node).map(|n| n.kind)
-        && let Some(&[a, b]) = zir.node_inputs(node)
-    {
-        match kind {
-            NodeKind::Prim(PrimOp::Add) => {
-                if let Some(k) = const_i64_of(zir, b) {
-                    return (IndexBase::Rel(a), k);
-                }
-                if let Some(k) = const_i64_of(zir, a) {
-                    return (IndexBase::Rel(b), k);
-                }
-            }
-            NodeKind::Prim(PrimOp::Sub) => {
-                if let Some(k) = const_i64_of(zir, b)
-                    && let Some(neg) = k.checked_neg()
-                {
-                    return (IndexBase::Rel(a), neg);
-                }
-            }
-            _ => {}
-        }
-    }
-    (IndexBase::Rel(vid), 0)
-}
+type LoadBucketMap = FastHashMap<LoadBucketKey, Vec<LoadEntry>>;
 
 fn flat_carrier_of(repr: ValRepr) -> Option<SlpCarrier> {
     match repr {
@@ -83,16 +48,6 @@ fn flat_carrier_of(repr: ValRepr) -> Option<SlpCarrier> {
         ValRepr::UnboxedI64 => Some(SlpCarrier::I64X2),
         _ => None,
     }
-}
-
-fn has_intervening_mem_write(zir: &ZirModule, node_order: &[NodeId], lo: usize, hi: usize) -> bool {
-    let (a, b) = (lo.min(hi), lo.max(hi));
-    node_order[a..=b].iter().any(|&nid| {
-        matches!(
-            zir.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::ArraySet))
-        )
-    })
 }
 
 fn node_mem_eligible<M: Module>(
@@ -132,6 +87,65 @@ pub(super) fn collect_cg_mem_cands<M: Module>(
     cands
 }
 
+fn try_match_load_entry<M: Module>(
+    mctx: &LowerModuleCtx<'_, M>,
+    nid: NodeId,
+    pos: usize,
+    depth: u32,
+    tail_nid: Option<NodeId>,
+) -> Option<(LoadBucketKey, LoadEntry)> {
+    if !node_mem_eligible(mctx, nid, tail_nid) {
+        return None;
+    }
+    let &[out_vid] = mctx.zir.node_outputs(nid)? else {
+        return None;
+    };
+    let carrier = flat_carrier_of(mctx.opt.repr(out_vid))?;
+    if mctx.zir.nodes.get(nid).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::ArrayGet)) {
+        let &[arr_vid, idx_vid] = mctx.zir.node_inputs(nid)? else {
+            return None;
+        };
+        let elide = mctx.opt.node(nid).elide_bounds;
+        let idx_repr = mctx.opt.repr(idx_vid);
+        let pure_ok = elide
+            || mctx
+                .zir
+                .edge_fact(out_vid)
+                .is_some_and(|f| f.purity != Purity::Impure);
+        if !pure_ok || !is_int_idx_repr(idx_repr) {
+            return None;
+        }
+        let (base, off) = classify_index(mctx.zir, idx_vid);
+        if !is_int_base_ok(mctx, base, off, None) {
+            return None;
+        }
+        let unboxed = idx_repr == ValRepr::UnboxedI64;
+        let entry = LoadEntry {
+            off,
+            depth,
+            pos,
+            nid,
+            out_vid,
+            idx_vid: unboxed.then_some(idx_vid),
+            elide,
+            outer_deps: if unboxed { Vec::new() } else { vec![idx_vid] },
+        };
+        return Some(((arr_vid, base, carrier, false), entry));
+    }
+    let em = match_else_array_get(mctx, nid)?;
+    let entry = LoadEntry {
+        off: em.off,
+        depth,
+        pos,
+        nid,
+        out_vid,
+        idx_vid: None,
+        elide: em.elide_bounds,
+        outer_deps: em.outer_deps,
+    };
+    Some(((em.arr_vid, em.base, carrier, true), entry))
+}
+
 fn collect_cg_load_cands<M: Module>(
     mctx: &LowerModuleCtx<'_, M>,
     node_order: &[NodeId],
@@ -141,63 +155,46 @@ fn collect_cg_load_cands<M: Module>(
     let mut buckets: LoadBucketMap = FastHashMap::default();
     let mut keys: Vec<LoadBucketKey> = Vec::new();
     for (pos, &nid) in node_order.iter().enumerate() {
-        if !node_mem_eligible(mctx, nid, tail_nid)
-            || mctx.zir.nodes.get(nid).map(|n| n.kind) != Some(NodeKind::Prim(PrimOp::ArrayGet))
-        {
-            continue;
+        if let Some((key, entry)) = try_match_load_entry(mctx, nid, pos, depths[pos], tail_nid) {
+            buckets
+                .entry(key)
+                .or_insert_with(|| {
+                    keys.push(key);
+                    Vec::new()
+                })
+                .push(entry);
         }
-        let (Some(&[out_vid]), Some(&[arr_vid, idx_vid])) =
-            (mctx.zir.node_outputs(nid), mctx.zir.node_inputs(nid))
-        else {
-            continue;
-        };
-        let Some(carrier) = flat_carrier_of(mctx.opt.repr(out_vid)) else {
-            continue;
-        };
-        if mctx
-            .zir
-            .edge_fact(out_vid)
-            .is_none_or(|f| f.purity == Purity::Impure)
-        {
-            continue;
-        }
-        if mctx.opt.repr(idx_vid) != ValRepr::UnboxedI64 {
-            continue;
-        }
-        let (base, off) = classify_index(mctx.zir, idx_vid);
-        if base == IndexBase::Const && off < 0 {
-            continue;
-        }
-        let key = (arr_vid, base, carrier);
-        let elide = mctx.opt.node(nid).elide_bounds;
-        buckets
-            .entry(key)
-            .or_insert_with(|| {
-                keys.push(key);
-                Vec::new()
-            })
-            .push((off, depths[pos], pos, nid, out_vid, idx_vid, elide));
     }
     keys.sort_unstable();
     let mut cands = Vec::new();
     for key in keys {
         if let Some(items) = buckets.get_mut(&key) {
-            items.sort_unstable_by_key(|&(off, _, pos, ..)| (off, pos));
+            items.sort_unstable_by_key(|e| (e.off, e.pos));
             let mut i = 0usize;
             while i + 1 < items.len() {
-                let (o0, d0, p0, n0, v0, idx0, e0) = items[i];
-                let (o1, d1, p1, n1, v1, idx1, e1) = items[i + 1];
-                if o1 == o0.saturating_add(1)
-                    && !has_intervening_mem_write(mctx.zir, node_order, p0, p1)
+                let (a, b) = (&items[i], &items[i + 1]);
+                if a.off.checked_add(1) == Some(b.off)
+                    && !has_intervening_mem_write(mctx.zir, node_order, a.pos, b.pos)
                 {
+                    let (idx_slot, load_idx0) = match (a.idx_vid, b.idx_vid) {
+                        (Some(i0), Some(i1)) => (vec![i0, i1], None),
+                        _ => (Vec::new(), Some((key.1, a.off))),
+                    };
+                    let mut inputs = vec![vec![key.0, key.0], idx_slot];
+                    if !a.outer_deps.is_empty() || !b.outer_deps.is_empty() {
+                        let mut deps = a.outer_deps.clone();
+                        deps.extend_from_slice(&b.outer_deps);
+                        inputs.push(deps);
+                    }
                     cands.push(RawCand {
-                        topo_depth: d0.max(d1),
+                        topo_depth: a.depth.max(b.depth),
                         op: SlpCgOp::VecLoad,
                         carrier: key.2,
-                        nodes: vec![n0, n1],
-                        outputs: vec![v0, v1],
-                        inputs: vec![vec![key.0, key.0], vec![idx0, idx1]],
-                        elide_bounds: e0 && e1,
+                        nodes: vec![a.nid, b.nid],
+                        outputs: vec![a.out_vid, b.out_vid],
+                        inputs,
+                        elide_bounds: a.elide && b.elide,
+                        load_idx0,
                     });
                     i += 2;
                 } else {
@@ -282,7 +279,7 @@ fn try_match_vec_store_pair<M: Module>(
         && c0 == c1
         && b0 == b1
         && !(b0 == IndexBase::Const && o0 < 0)
-        && o1 == o0.saturating_add(1);
+        && o0.checked_add(1) == Some(o1);
     ok.then(|| RawCand {
         topo_depth,
         op: SlpCgOp::VecStore,
@@ -291,6 +288,7 @@ fn try_match_vec_store_pair<M: Module>(
         outputs: vec![arr2],
         inputs: vec![vec![arr0], vec![idx0, idx1], vec![val0, val1]],
         elide_bounds: mctx.opt.node(n0).elide_bounds && mctx.opt.node(n1).elide_bounds,
+        load_idx0: None,
     })
 }
 
@@ -324,60 +322,84 @@ fn emit_vec_bounds_guard<M: Module>(
     guard_step(&mut fl.builder, both, slow_blk);
 }
 
+fn emit_flat_tag_guard<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    obj_tag: Value,
+    carrier: SlpCarrier,
+    slow_blk: cranelift_codegen::ir::Block,
+) {
+    let expected = if carrier == SlpCarrier::F64X2 {
+        ObjTag::FlatF64
+    } else {
+        ObjTag::FlatI64
+    } as i64;
+    let tag_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, obj_tag, expected);
+    guard_step(&mut fl.builder, tag_ok, slow_blk);
+}
+
 /// Emits a contiguous 128-bit `FlatF64`/`FlatI64` vector load with cold scalar fallback.
 pub(super) fn emit_vec_load_pack<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
     pack: &ScheduledPack,
 ) -> Option<Value> {
-    let (&[arr_vid, ..], &[idx0_vid, idx1_vid]) =
-        (pack.inputs[0].as_slice(), pack.inputs[1].as_slice())
-    else {
+    let &[arr_vid, ..] = pack.inputs.first()?.as_slice() else {
         return None;
     };
-    let (idx0_reg, idx1_reg) = resolve_lane_ssa(fl, SlpCarrier::I64X2, idx0_vid)
-        .zip(resolve_lane_ssa(fl, SlpCarrier::I64X2, idx1_vid))?;
-    let arr_v = fl.val(arr_vid);
-    let (ct, cp) = box_to_word(&mut fl.builder, arr_v);
     let repr = pack.carrier.repr();
     let v_ty = pack.carrier.vec_ty();
-    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
+    let mf = MachMemFlags::trusted();
     let hoisted_arr = fl
         .mctx
         .ext
         .active_frame_slots
         .flat_licm
         .lookup(arr_vid, repr);
+    let fast_idx0 = match pack.load_idx0 {
+        Some((base, off)) => emit_index_base_ssa(fl, base, off, None),
+        None => Some(resolve_lane_ssa(
+            fl,
+            SlpCarrier::I64X2,
+            *pack.inputs.get(1)?.first()?,
+        )?),
+    };
+    if let (Some(h), Some(idx0_reg)) = (hoisted_arr, fast_idx0)
+        && pack.elide_bounds
+    {
+        let off = fl.builder.ins().ishl_imm_s(idx0_reg, 3);
+        let ptr = fl.builder.ins().iadd(h.ptr, off);
+        return Some(fl.builder.ins().load(v_ty, mf, ptr, FLAT_DATA_OFF));
+    }
+    let arr_v = fl.val(arr_vid);
+    let (ct, cp) = box_to_word(&mut fl.builder, arr_v);
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
 
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, v_ty);
-
-    let mf = MachMemFlags::trusted();
+    let idx0_reg = match fast_idx0 {
+        Some(r) => r,
+        None => {
+            let (base, off) = pack.load_idx0?;
+            emit_index_base_ssa(fl, base, off, Some(slow_blk))?
+        }
+    };
     if hoisted.is_none() && hoisted_arr.is_none() {
         guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
     }
     if hoisted_arr.is_none() {
-        let obj_tag = if let Some(h) = hoisted {
-            h.obj_tag
-        } else {
-            fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF)
+        let obj_tag = match hoisted {
+            Some(h) => h.obj_tag,
+            None => fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
         };
-        let expected = if pack.carrier == SlpCarrier::F64X2 {
-            ObjTag::FlatF64
-        } else {
-            ObjTag::FlatI64
-        } as i64;
-        let tag_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, obj_tag, expected);
-        guard_step(&mut fl.builder, tag_ok, slow_blk);
+        emit_flat_tag_guard(fl, obj_tag, pack.carrier, slow_blk);
     }
     if !pack.elide_bounds {
-        let len = if let Some(h) = hoisted_arr {
-            h.eff_len
-        } else if let Some(h) = hoisted {
-            h.len
-        } else {
-            fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF)
+        let len = match (hoisted_arr, hoisted) {
+            (Some(h), _) => h.eff_len,
+            (None, Some(h)) => h.len,
+            (None, None) => fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF),
         };
         emit_vec_bounds_guard(fl, idx0_reg, len, slow_blk);
     }
@@ -389,21 +411,7 @@ pub(super) fn emit_vec_load_pack<M: Module>(
         .ins()
         .jump(merge_blk, &[BlockArg::Value(fast_vec)]);
 
-    fl.builder.switch_to_block(slow_blk);
-    fl.builder.seal_block(slow_blk);
-    let s0 = emit_array_get_slow(fl, ct, cp, SsaVal::I64(idx0_reg), repr, pack.elide_bounds);
-    let s1 = emit_array_get_slow(fl, ct, cp, SsaVal::I64(idx1_reg), repr, pack.elide_bounds);
-    let (SsaVal::F64(v0) | SsaVal::I64(v0)) = s0 else {
-        return None;
-    };
-    let (SsaVal::F64(v1) | SsaVal::I64(v1)) = s1 else {
-        return None;
-    };
-    let sv0 = fl.builder.ins().splat(v_ty, v0);
-    let slow_vec = fl.builder.ins().insertlane(sv0, v1, 1);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(slow_vec)]);
+    emit_vec_load_slow(fl, rid, pack, ct, cp, idx0_reg, slow_blk, merge_blk)?;
 
     fl.builder.switch_to_block(merge_blk);
     fl.builder.seal_block(merge_blk);
@@ -440,13 +448,7 @@ pub(super) fn emit_vec_store_pack<M: Module>(
     let uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
     guard_step(&mut fl.builder, uniq, slow_blk);
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
-    let expected = if pack.carrier == SlpCarrier::F64X2 {
-        ObjTag::FlatF64
-    } else {
-        ObjTag::FlatI64
-    } as i64;
-    let tag_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, obj_tag, expected);
-    guard_step(&mut fl.builder, tag_ok, slow_blk);
+    emit_flat_tag_guard(fl, obj_tag, pack.carrier, slow_blk);
     if !pack.elide_bounds {
         let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
         emit_vec_bounds_guard(fl, idx0_reg, len, slow_blk);

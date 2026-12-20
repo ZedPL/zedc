@@ -230,11 +230,12 @@ pub(super) fn materialize_plan(
                 }
             }
         }
-        let mem_nodes = if c.op == SlpCgOp::VecStore && c.nodes.len() == 2 {
-            Some([c.nodes[0], c.nodes[1]])
-        } else {
-            None
-        };
+        let mem_nodes =
+            if matches!(c.op, SlpCgOp::VecLoad | SlpCgOp::VecStore) && c.nodes.len() == 2 {
+                Some([c.nodes[0], c.nodes[1]])
+            } else {
+                None
+            };
         plan.packed_nodes.extend(c.nodes.iter().copied());
         plan.by_pos[emit_pos[ci]].push(pid);
         plan.packs.push(ScheduledPack {
@@ -245,6 +246,7 @@ pub(super) fn materialize_plan(
             extract_mask,
             elide_bounds: c.elide_bounds,
             mem_nodes,
+            load_idx0: c.load_idx0,
         });
     }
     plan
@@ -294,6 +296,32 @@ pub(super) fn dedup_mem_vs_arith(arith: Vec<RawCand>, mem: Vec<RawCand>) -> Vec<
         }
     }
     out
+}
+
+/// Returns `true` if any node in `node_order[lo..=hi]` may write to an array.
+pub(super) fn has_intervening_mem_write(
+    zir: &ZirModule,
+    node_order: &[NodeId],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    let (a, b) = (lo.min(hi), lo.max(hi));
+    node_order[a..=b]
+        .iter()
+        .any(|&nid| match zir.nodes.get(nid).map(|n| n.kind) {
+            Some(zed_zir::NodeKind::Prim(zed_zir::PrimOp::ArraySet)) => true,
+            Some(zed_zir::NodeKind::ElseHandle { body, .. }) => {
+                zir.regions.get(body).is_some_and(|r| {
+                    r.nodes.iter().any(|&cn| {
+                        matches!(
+                            zir.nodes.get(cn).map(|n| n.kind),
+                            Some(zed_zir::NodeKind::Prim(zed_zir::PrimOp::ArraySet))
+                        )
+                    })
+                })
+            }
+            _ => false,
+        })
 }
 
 #[cfg(test)]
