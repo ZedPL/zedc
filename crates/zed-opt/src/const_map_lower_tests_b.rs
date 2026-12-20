@@ -454,8 +454,16 @@ fn bimap_inverse_helper_folds_o1_and_collision_bails_out() -> Res {
     let cf = b
         .emit_apply(ib, ApplyTarget::Direct(f_fwd), &[], &[f_unk()], sp())?
         .1[0];
-    let inv_m = ep(&mut b, ib, PrimOp::MapInverse, &[cf], f_unk())?;
-    b.set_region_results(ib, &[inv_m])?;
+    let (eb, eps) = b.create_region(zed_zir::RegionKind::ElseBody, &[p(f_unk())])?;
+    let inv_m = ep(&mut b, eb, PrimOp::MapInverse, &[eps[0]], f_unk())?;
+    b.set_region_results(eb, &[inv_m])?;
+    let (eh, _) = b.create_region(zed_zir::RegionKind::ElseHandler, &[p(f_unk()), p(f_unk())])?;
+    let eh_res = ep(&mut b, eh, PrimOp::MapMake, &[], f_unk())?;
+    b.set_region_results(eh, &[eh_res])?;
+    let inv_eh = b
+        .emit_else_handle(ib, eb, &[], Some(eh), &[cf], &[f_unk()], sp())?
+        .1[0];
+    b.set_region_results(ib, &[inv_eh])?;
 
     let (f_main, body, ps) =
         b.begin_function(interner.intern("main"), &[p(f_int())], true, sp())?;

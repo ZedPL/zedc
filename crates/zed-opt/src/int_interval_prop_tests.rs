@@ -7,6 +7,10 @@ use zed_span::Span;
 use zed_zir::{ElseArm, ModuleBuilder, ParamSpec, RegionKind};
 
 use super::*;
+use crate::bv_peephole::nonneg_interval_bit_bounds;
+fn has_closed_i64(f: &EdgeFact) -> bool {
+    i64_iv(f).is_some()
+}
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -476,12 +480,12 @@ fn covers_non_i64_const_and_else_handle_default_arm_hull() {
     let mut m = b.finish();
     let changed = propagate_int_intervals_validated(&mut m);
     assert!(changed >= 1);
-    assert_eq!(hull_res(&m, &[zed_zir::RegionId(999)], 0, None), None);
-    assert_eq!(hull_res(&m, &[eb], 9, None), None);
-    assert!(hull_res(&m, &[rid], 0, None).is_some());
-    // Also cover non-closed branch result in hull_res.
+    assert_eq!(hull(&m, &[zed_zir::RegionId(999)], 0, None), None);
+    assert_eq!(hull(&m, &[eb], 9, None), None);
+    assert!(hull(&m, &[rid], 0, None).is_some());
+    // Also cover non-closed branch result in hull.
     m.regions.get_mut(eb).expect("eb").results = vec![ps[0]];
-    assert_eq!(hull_res(&m, &[eb], 0, None), None);
+    assert_eq!(hull(&m, &[eb], 0, None), None);
 }
 
 #[test]
@@ -489,4 +493,8 @@ fn mul_bounds_overflow_returns_none() {
     assert_eq!(mul_bounds(i128::MAX, i128::MAX, 2, 2), None);
     assert_eq!(mul_bounds(i128::MIN, 0, -1, 1), None);
     assert_eq!(mul_bounds(-3, 4, -2, 5), Some((-15, 20)));
+    assert!(mul_bounds(-100, 100, 16, 16) == Some((-1600, 1600)));
 }
+
+#[path = "int_interval_prop_cov_tests.rs"]
+mod cov_tests;

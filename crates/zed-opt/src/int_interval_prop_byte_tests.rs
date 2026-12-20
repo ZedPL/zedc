@@ -68,8 +68,8 @@ fn else_handle_byte_body_is_bounded_but_gamma_and_arm_bytes_are_not() -> Res {
     assert_eq!(zir_int_closed_i128(&m, ok[0]), Some((0, 255)));
     assert_eq!(zir_int_closed_i128(&m, arm_out[0]), None);
     assert_eq!(zir_int_closed_i128(&m, gouts[0]), None);
-    assert_eq!(hull_res(&m, &[eb], 0, None), None);
-    assert_eq!(hull_res(&m, &[br0], 0, None), None);
+    assert_eq!(hull(&m, &[eb], 0, None), None);
+    assert_eq!(hull(&m, &[br0], 0, None), None);
     Ok(())
 }
 
@@ -457,6 +457,7 @@ fn bv_peephole_rewrites_and_negative_soundness() -> Res {
     let (c55, cff, c0f, c80, c7f) = (kc(0x55)?, kc(0xff)?, kc(0x0f)?, kc(0x80)?, kc(0x7f)?);
     let (n_mod, _) = b.emit_prim(r, PrimOp::Mod, &[x, c16], int_fact(), sp())?;
     let (n_div, _) = b.emit_prim(r, PrimOp::Div, &[x, c16], int_fact(), sp())?;
+    let (n_mul, _) = b.emit_prim(r, PrimOp::Mul, &[x, c16], int_fact(), sp())?;
     let (n_nmod, _) = b.emit_prim(r, PrimOp::Mod, &[neg, c16], int_fact(), sp())?;
     let (n_ndiv, _) = b.emit_prim(r, PrimOp::Div, &[neg, c16], int_fact(), sp())?;
     let eff = int_fact().with_purity(Purity::Impure);
@@ -481,6 +482,7 @@ fn bv_peephole_rewrites_and_negative_soundness() -> Res {
     let k = |nid| m.nodes.get(nid).map(|n| n.kind);
     assert_eq!(k(n_mod), Some(NodeKind::Prim(PrimOp::BitAnd)));
     assert_eq!(k(n_div), Some(NodeKind::Prim(PrimOp::Shr)));
+    assert_eq!(k(n_mul), Some(NodeKind::Prim(PrimOp::Shl)));
     assert_eq!(k(n_nmod), Some(NodeKind::Prim(PrimOp::Mod)));
     assert_eq!(k(n_ndiv), Some(NodeKind::Prim(PrimOp::Div)));
     assert_eq!(k(n_div0), Some(NodeKind::Prim(PrimOp::Div)));
@@ -489,7 +491,7 @@ fn bv_peephole_rewrites_and_negative_soundness() -> Res {
     assert!(matches!(k(n_zero), Some(NodeKind::Const(_))));
     assert!(matches!(k(n_eqz), Some(NodeKind::Const(_))));
     assert_eq!(
-        m.regions.get(r).map(|rg| (rg.results[0], rg.results[1])),
+        m.regions.get(r).map(|g| (g.results[0], g.results[1])),
         Some((byte, x))
     );
     assert_eq!(zir_int_closed_i128(&m, v_not), Some((-256, -1)));

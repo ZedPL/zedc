@@ -348,10 +348,14 @@ fn is_const_map_producer(
             .node_outputs(nid)
             .and_then(|o| o.first().copied())
             .is_some_and(|v| value_const_key(module, v).is_some()),
-        Some(NodeKind::Prim(PrimOp::MapInverse | PrimOp::MapSet)) => module
-            .node_outputs(nid)
-            .and_then(|o| o.first().copied())
-            .is_some_and(|v| resolve_const_map(module, const_map_funcs, parent_node, v).is_some()),
+        Some(NodeKind::Prim(PrimOp::MapInverse | PrimOp::MapSet) | NodeKind::ElseHandle { .. }) => {
+            module
+                .node_outputs(nid)
+                .and_then(|o| o.first().copied())
+                .is_some_and(|v| {
+                    resolve_const_map(module, const_map_funcs, parent_node, v).is_some()
+                })
+        }
         Some(NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         }) => {

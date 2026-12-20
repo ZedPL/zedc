@@ -1,9 +1,6 @@
-//! Zero-allocation constant-map & `BiMap.inv` lowering (`MapMake`, `MapInverse`,
-//! `MapSet`, and 0-arg helper maps).
-//!
-//! Lowers `MapLen`, `MapContains`, and `MapGet` to constants, branchless `O(1)`
-//! integer-range checks (`lo <= k && k <= hi`), `O(1)` affine `Add(k, delta)`,
-//! or `.rodata` LUT-ready `Gamma` chains. Dynamic lowering skips `@cryptosafe`.
+//! Zero-allocation constant-map & `BiMap.inv` lowering (`MapMake`, `MapInverse`, `MapSet`, helpers).
+//! Lowers `MapLen`/`MapContains`/`MapGet` to constants, `O(1)` range/affine checks, or LUT `Gamma`
+//! chains (dynamic lowering skips `@cryptosafe`).
 
 #![forbid(unsafe_code)]
 
@@ -60,12 +57,10 @@ impl RegionLowerCtx<'_> {
     }
 }
 
-/// Validates `module`, lowers eligible constant-map operations, eliminates dead
-/// constant-map allocations, and re-validates when any rewrite occurred.
+/// Validates `module`, lowers eligible constant-map ops, eliminates dead maps, and re-validates.
 ///
 /// # Errors
-/// Returns [`ZirError`] if `module` fails structural validation before or after
-/// lowering.
+/// Returns [`ZirError`] if structural validation fails before or after lowering.
 pub fn lower_const_maps(
     module: &mut ZirModule,
     interner: &Interner,
@@ -84,9 +79,9 @@ pub fn lower_const_maps_validated(
     interner: &Interner,
 ) -> ConstMapLowerReport {
     let not_found_sym = interner.get("notFound");
-    let const_map_funcs = collect_const_map_funcs(module);
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
     let parent_node = build_region_parents(module, &preorder);
+    let const_map_funcs = collect_const_map_funcs(module, &parent_node);
     let mut report = ConstMapLowerReport::default();
 
     for &rid in preorder.iter().rev() {
@@ -109,9 +104,9 @@ pub fn lower_const_maps_validated(
         let (const_map_funcs, preorder, parent_node) = if has_const_cond_gamma(module)
             && crate::fold_gamma_constants_validated(module).changed()
         {
-            let cmf = collect_const_map_funcs(module);
             let (pre, _) = compute_region_preorder_and_crypto(module);
             let par = build_region_parents(module, &pre);
+            let cmf = collect_const_map_funcs(module, &par);
             (cmf, pre, par)
         } else {
             (const_map_funcs, preorder, parent_node)
@@ -125,16 +120,28 @@ pub fn lower_const_maps_validated(
                 &mut report,
             );
         }
-        if report.dead_maps_eliminated > 0 && !module.remaps.is_empty() {
-            module.remaps.retain(|i| {
-                module
-                    .nodes
-                    .get(i.node)
-                    .is_some_and(|n| n.kind == NodeKind::Prim(i.op.expected_prim()))
-            });
+        if report.dead_maps_eliminated > 0 {
+            if !module.remaps.is_empty() {
+                module.remaps.retain(|i| {
+                    module
+                        .nodes
+                        .get(i.node)
+                        .is_some_and(|n| n.kind == NodeKind::Prim(i.op.expected_prim()))
+                });
+            }
+            let mut batch = crate::laws::index::RewriteBatch::new(module, 0);
+            if let Ok(compacted) = crate::laws::compact::compact_module(module, &mut batch) {
+                *module = compacted;
+            }
         }
     }
     report
+}
+
+fn is_pure_const_map_region(m: &ZirModule, rid: RegionId) -> bool {
+    m.regions.get(rid).is_some_and(|r| {
+        r.results.len() == 1 && r.nodes.iter().all(|&n| is_pure_const_map_body_node(m, n))
+    })
 }
 
 fn is_pure_const_map_body_node(module: &ZirModule, nid: NodeId) -> bool {
@@ -145,6 +152,7 @@ fn is_pure_const_map_body_node(module: &ZirModule, nid: NodeId) -> bool {
                 PrimOp::MapMake | PrimOp::MapInverse | PrimOp::MapSet | PrimOp::TupleMake,
             ),
         ) => true,
+        Some(NodeKind::ElseHandle { body, .. }) => is_pure_const_map_region(module, body),
         Some(NodeKind::Apply {
             target: ApplyTarget::Direct(_),
         }) => module.node_inputs(nid).is_some_and(<[ValueId]>::is_empty),
@@ -152,27 +160,24 @@ fn is_pure_const_map_body_node(module: &ZirModule, nid: NodeId) -> bool {
     }
 }
 
-fn collect_const_map_funcs(module: &ZirModule) -> Vec<Option<ConstMapEntries>> {
-    let mut out = vec![None; module.funcs.len()];
+fn collect_const_map_funcs(
+    m: &ZirModule,
+    parents: &[Option<(RegionId, NodeId)>],
+) -> Vec<Option<ConstMapEntries>> {
+    let mut out = vec![None; m.funcs.len()];
     for _ in 0..MAX_HELPER_FIXPOINT_PASSES {
         let mut progress = false;
-        for (fid, func) in module.funcs.iter_enumerated() {
+        for (fid, func) in m.funcs.iter_enumerated() {
             if out[fid.index()].is_some() {
                 continue;
             }
-            let Some(body) = module.regions.get(func.body) else {
+            let Some(body) = m.regions.get(func.body) else {
                 continue;
             };
-            if !body.params.is_empty()
-                || body.results.len() != 1
-                || !body
-                    .nodes
-                    .iter()
-                    .all(|&nid| is_pure_const_map_body_node(module, nid))
-            {
+            if !body.params.is_empty() || !is_pure_const_map_region(m, func.body) {
                 continue;
             }
-            if let Some(entries) = resolve_const_map(module, &out, &[], body.results[0]) {
+            if let Some(entries) = resolve_const_map(m, &out, parents, body.results[0]) {
                 out[fid.index()] = Some(entries);
                 progress = true;
             }
@@ -230,6 +235,9 @@ fn resolve_const_map_bounded(
                         });
                     }
                     return Some(entries);
+                }
+                NodeKind::ElseHandle { body, .. } if is_pure_const_map_region(module, body) => {
+                    vid = module.regions.get(body)?.results[0];
                 }
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(fid),
@@ -321,6 +329,7 @@ pub(crate) fn replace_node_with_const(module: &mut ZirModule, nid: NodeId, cid: 
         node.kind = NodeKind::Const(cid);
         node.inputs = IdSpan::EMPTY;
     }
+    module.remaps.retain(|r| r.node != nid);
 }
 
 fn fold_const(
@@ -484,3 +493,7 @@ fn try_lower_map_get(
     report.dynamic_ops_lowered += 1;
     true
 }
+
+#[cfg(test)]
+#[path = "const_map_lower_cov_tests.rs"]
+mod cov_tests;
