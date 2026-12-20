@@ -365,6 +365,16 @@ fn record_single_bind_fact(
             && matches!(inputs.interner.resolve(*method), Some("set" | "map"))
             && let Some(src_path) = extract_place_path(inputs.ast, inputs.resolved, *receiver) =>
         {
+            if inputs.interner.resolve(*method) == Some("map") {
+                let src_is_dense = env.rel_bounds.is_dense_seq(&src_path)
+                    || env.expr_types.get(receiver.0).is_some_and(|&t| {
+                        let p = without_atoms(&mut env.arena, t);
+                        matches!(env.arena.get(p), Some(TypeNode::Array { .. }))
+                    });
+                if src_is_dense {
+                    env.rel_bounds.mark_dense_seq(dst_path.clone());
+                }
+            }
             env.rel_bounds
                 .add_eq_offset(SymTerm::Len(dst_path), SymTerm::Len(src_path), 0);
         }
@@ -390,9 +400,13 @@ fn record_single_bind_fact(
             record_array_fill_len(env, inputs, dst_path, n_expr);
         }
         _ => {
-            if is_arr
+            if (is_arr || is_coll)
                 && let Some(src_path) = extract_place_path(inputs.ast, inputs.resolved, val_expr)
+                && (is_arr || env.rel_bounds.is_dense_seq(&src_path))
             {
+                if !is_arr {
+                    env.rel_bounds.mark_dense_seq(dst_path.clone());
+                }
                 env.rel_bounds
                     .add_eq_offset(SymTerm::Len(dst_path), SymTerm::Len(src_path), 0);
                 return;

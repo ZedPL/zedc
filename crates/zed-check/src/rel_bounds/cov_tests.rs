@@ -381,3 +381,58 @@ bad(x: int) -> int = ovf_sym(x + 9223372036854775807);
         "E_WHERE_REFINEMENT_UNPROVED",
     );
 }
+
+#[test]
+fn map_int_len_does_not_prove_key_present() {
+    // Regression test: `m.len == 64` on a sparse `Map(int, int)` MUST NOT prove `m[0]` total;
+    // `#notFound` remains reachable and its `else #notFound` handler must emit zero warnings.
+    let typed = check_src(
+        r#"
+sparse_lookup(m: Map(int, int)) -> bool =
+  m.len == 64 && (m[0] else #notFound -> -1) == -1;
+present_lookup(m: Map(int, int), k: int) -> int =
+  if k in m { m[k] } else { -1 };
+dense_map_alias(xs: [int], i: int) -> int =
+  if 0 <= i && i < xs.len {
+    ys = xs.map(x -> x + 1);
+    zs = ys;
+    zs[i]
+  } else { 0 };
+"#,
+    );
+    assert!(
+        typed.diags.is_empty(),
+        "unexpected diagnostics on sparse Map(int, int) lookup: {:?}",
+        typed.diags
+    );
+    // Negative controls: omitting `else #notFound` under `m.len == 64` (or mapped sparse map) must fail.
+    assert_err(
+        r#"
+unsound_lookup(m: Map(int, int)) -> int =
+  if m.len == 64 { m[0] } else { 0 };
+"#,
+        "E_UNHANDLED_FAILURE",
+    );
+    assert_err(
+        r#"
+unsound_mapped_sparse(m: Map(int, int)) -> int {
+  m2 = m.map(v -> v + 1);
+  if m2.len == 64 { m2[0] } else { 0 }
+}
+"#,
+        "E_UNHANDLED_FAILURE",
+    );
+    // Unit-level DenseSeq mark/invalidate/rollback coverage.
+    let mut env = RelBoundsEnv::default();
+    let p = PlacePath::var(DefId(77));
+    let m0 = env.mark();
+    env.mark_dense_seq(p.clone());
+    assert!(env.is_dense_seq(&p));
+    let m1 = env.mark();
+    env.invalidate_def(DefId(77));
+    assert!(!env.is_dense_seq(&p));
+    env.rollback(m1);
+    assert!(env.is_dense_seq(&p));
+    env.rollback(m0);
+    assert!(!env.is_dense_seq(&p));
+}

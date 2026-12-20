@@ -169,12 +169,7 @@ pub(crate) fn try_prove_index_total(
             let contained = extract_place_path(inputs.ast, inputs.resolved, *index)
                 .is_some_and(|kp| env.rel_bounds.proves_map_contains(&map_path, &kp));
             let in_bounds_seq = !contained
-                && matches!(
-                    env.arena.get(pure_r),
-                    Some(TypeNode::Morphism { permission, .. })
-                        if zed_types::is_subtype(&env.arena, *permission, env.arena.int_ty)
-                            .unwrap_or(false)
-                )
+                && env.rel_bounds.is_dense_seq(&map_path)
                 && proves_index_in_bounds(env, inputs, *receiver, *index);
             if !contained && !in_bounds_seq {
                 return None;

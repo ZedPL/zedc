@@ -109,6 +109,10 @@ enum RelUndo {
         key: PlacePath,
         was_present: bool,
     },
+    DenseSeq {
+        path: PlacePath,
+        was_present: bool,
+    },
 }
 
 /// Undo-tracked relational bounds and membership fact store embedded in [`crate::env::TypeEnv`].
@@ -120,6 +124,7 @@ pub struct RelBoundsEnv {
     adj: FastHashMap<SymTerm, Vec<SymTerm>>,
     nonzero: FastHashSet<SymTerm>,
     map_contains: FastHashSet<(PlacePath, PlacePath)>,
+    dense_seq: FastHashSet<PlacePath>,
     undo: Vec<RelUndo>,
     pub(crate) fn_where_preconds: FastHashMap<DefId, Vec<FnWherePrecond>>,
     pub(crate) active_param_binder: Option<(SymId, Span)>,
@@ -150,6 +155,9 @@ impl RelBoundsEnv {
                     key,
                     was_present,
                 } => restore_set(&mut self.map_contains, (map, key), was_present),
+                RelUndo::DenseSeq { path, was_present } => {
+                    restore_set(&mut self.dense_seq, path, was_present);
+                }
             }
         }
     }
@@ -237,6 +245,17 @@ impl RelBoundsEnv {
         }
     }
 
+    /// Marks a morphism binding as having a provably dense `0..<len` integer domain
+    /// (e.g., produced by mapping an array or another dense sequence).
+    pub fn mark_dense_seq(&mut self, path: PlacePath) {
+        if self.dense_seq.insert(path.clone()) {
+            self.undo.push(RelUndo::DenseSeq {
+                path,
+                was_present: false,
+            });
+        }
+    }
+
     /// Invalidates all direct relational facts mentioning `def` (fail-closed).
     pub fn invalidate_def(&mut self, def: DefId) {
         for t in collect_matching_keys(self.lower.keys(), |t| t.root_def() == def) {
@@ -270,6 +289,13 @@ impl RelBoundsEnv {
             self.undo.push(RelUndo::MapContains {
                 map,
                 key,
+                was_present: true,
+            });
+        }
+        for path in collect_matching_keys(self.dense_seq.iter(), |p| p.root == def) {
+            self.dense_seq.remove(&path);
+            self.undo.push(RelUndo::DenseSeq {
+                path,
                 was_present: true,
             });
         }
@@ -364,6 +390,12 @@ impl RelBoundsEnv {
     #[must_use]
     pub fn proves_map_contains(&self, map: &PlacePath, key: &PlacePath) -> bool {
         self.map_contains.contains(&(map.clone(), key.clone()))
+    }
+
+    /// Returns `true` iff `path` is proved to be a dense `0..<len` indexed sequence.
+    #[must_use]
+    pub fn is_dense_seq(&self, path: &PlacePath) -> bool {
+        self.dense_seq.contains(path)
     }
 }
 
