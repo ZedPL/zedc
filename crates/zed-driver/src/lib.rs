@@ -43,6 +43,7 @@ pub mod dirty_cone;
 pub mod doc_site;
 pub mod format_tree;
 pub mod gardel;
+pub mod global_cache;
 pub mod incremental_session;
 mod incremental_session_graph;
 mod incremental_session_symbol;
@@ -346,8 +347,7 @@ pub use zed_rt::{
     MockPortHost, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
 };
 pub use zed_syntax::SyntaxMode;
-pub use zedi_cache::*;
-pub use zedi_codec::*;
+pub use {global_cache::*, zedi_cache::*, zedi_codec::*};
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunBackend {
