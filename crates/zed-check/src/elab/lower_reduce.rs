@@ -32,6 +32,7 @@ pub(crate) struct ZirReduceStep {
     pub(crate) rhs: ExprId,
     pub(crate) op_func: Option<BinOp>,
     pub(crate) par_fold: Option<ParFoldFlags>,
+    pub(crate) full_scan: bool,
     pub(crate) fact: EdgeFact,
     pub(crate) span: Span,
 }
@@ -84,7 +85,14 @@ pub(crate) fn enter_zir_reduce_with_policy(
     work: &mut Vec<LowerStep>,
 ) -> Result<(), ElabError> {
     let op_func = unwrap_op_func(ctx.ast, rhs);
-    let par_fold = plan_zir_par_fold(ctx, lhs, rhs, policy);
+    let full_scan = ctx.typed.effects.is_cryptosafe_full_scan_par_bool(eid);
+    let is_bool_op = matches!(
+        op_func,
+        Some(BinOp::ParAnd | BinOp::ParOr | BinOp::And | BinOp::Or)
+    );
+    let par_fold = (!full_scan || !is_bool_op)
+        .then(|| plan_zir_par_fold(ctx, lhs, rhs, policy))
+        .flatten();
     let skip_rhs = op_func.is_some() || par_fold.is_some();
     work.push(LowerStep::Reduce(Box::new(ZirReduceStep {
         eid,
@@ -92,6 +100,7 @@ pub(crate) fn enter_zir_reduce_with_policy(
         rhs,
         op_func,
         par_fold,
+        full_scan,
         fact,
         span,
     })));
@@ -155,6 +164,7 @@ pub(crate) fn run_zir_reduce(
         arr,
         fn_val,
         op_func: st.op_func,
+        full_scan: st.full_scan,
         empty_sym,
         admits_empty,
         known_empty,
@@ -172,6 +182,7 @@ struct ReduceEmitCfg {
     arr: ValueId,
     fn_val: Option<ValueId>,
     op_func: Option<BinOp>,
+    full_scan: bool,
     empty_sym: SymId,
     admits_empty: bool,
     known_empty: bool,
@@ -380,35 +391,33 @@ fn emit_op_func_combine(
     bool_fact: &EdgeFact,
 ) -> Result<ValueId, ElabError> {
     match op {
-        BinOp::And | BinOp::ParAnd => {
-            let (f_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            let f_val = ctx.emit_const(f_rid, ConstVal::Bool(false), bool_fact.clone(), cfg.span);
-            ctx.set_region_results(f_rid, &[f_val]);
-            let (t_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(t_rid, &[elem]);
-            Ok(ctx.emit_gamma(
-                theta_rid,
-                acc,
-                &[],
-                &[f_rid, t_rid],
-                &cfg.acc_fact,
-                cfg.span,
-            ))
-        }
-        BinOp::Or | BinOp::ParOr => {
-            let (f_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            ctx.set_region_results(f_rid, &[elem]);
-            let (t_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
-            let t_val = ctx.emit_const(t_rid, ConstVal::Bool(true), bool_fact.clone(), cfg.span);
-            ctx.set_region_results(t_rid, &[t_val]);
-            Ok(ctx.emit_gamma(
-                theta_rid,
-                acc,
-                &[],
-                &[f_rid, t_rid],
-                &cfg.acc_fact,
-                cfg.span,
-            ))
+        BinOp::And | BinOp::ParAnd if cfg.full_scan => Ok(ctx.emit_prim(
+            theta_rid,
+            PrimOp::And,
+            &[acc, elem],
+            cfg.acc_fact.clone(),
+            cfg.span,
+        )),
+        BinOp::Or | BinOp::ParOr if cfg.full_scan => Ok(ctx.emit_prim(
+            theta_rid,
+            PrimOp::Or,
+            &[acc, elem],
+            cfg.acc_fact.clone(),
+            cfg.span,
+        )),
+        BinOp::And | BinOp::ParAnd | BinOp::Or | BinOp::ParOr => {
+            let is_or = matches!(op, BinOp::Or | BinOp::ParOr);
+            let (c_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+            let c_val = ctx.emit_const(c_rid, ConstVal::Bool(is_or), bool_fact.clone(), cfg.span);
+            ctx.set_region_results(c_rid, &[c_val]);
+            let (e_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
+            ctx.set_region_results(e_rid, &[elem]);
+            let branches = if is_or {
+                [e_rid, c_rid]
+            } else {
+                [c_rid, e_rid]
+            };
+            Ok(ctx.emit_gamma(theta_rid, acc, &[], &branches, &cfg.acc_fact, cfg.span))
         }
         other => {
             let prim = match (other, &cfg.acc_fact.ty) {

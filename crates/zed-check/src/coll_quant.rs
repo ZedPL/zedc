@@ -31,92 +31,72 @@ pub(crate) struct QuantShape {
     pub(crate) unbounded: bool,
 }
 
+fn qshape(carrier: CollQuantCarrier, key_ty: TypeId, val_ty: TypeId) -> QuantShape {
+    QuantShape {
+        carrier,
+        key_ty,
+        val_ty,
+        len_dom: None,
+        unbounded: false,
+    }
+}
+
+fn map_len_dom(env: &TypeEnv, permission: TypeId) -> Option<IntDomain> {
+    if permission == env.arena.never {
+        return Some(IntDomain::singleton(Int::zero()));
+    }
+    let Some(TypeNode::Int(dom)) = env.arena.get(permission) else {
+        return None;
+    };
+    let (Some(Bound::Finite(lo)), Some(Bound::Finite(hi))) =
+        (dom.interval().lo(), dom.interval().hi())
+    else {
+        return None;
+    };
+    (hi >= lo).then(|| IntDomain::singleton(hi.sub(lo).add(&Int::one())))
+}
+
 /// Classifies `pure_ty` into one of the 7 uniform collection carriers.
 pub(crate) fn classify_quant_carrier(env: &mut TypeEnv, pure_ty: TypeId) -> Option<QuantShape> {
     if pure_ty == env.interval_set_ty {
-        return Some(QuantShape {
-            carrier: CollQuantCarrier::IntervalSet,
-            key_ty: env.arena.int_ty,
-            val_ty: env.arena.int_ty,
-            len_dom: None,
-            unbounded: false,
-        });
+        return Some(qshape(
+            CollQuantCarrier::IntervalSet,
+            env.arena.int_ty,
+            env.arena.int_ty,
+        ));
     }
     let non_neg = env.arena.int_interval(Interval::at_least(Int::zero()));
     match env.arena.get(pure_ty).cloned()? {
-        TypeNode::Array { elem, len } => Some(QuantShape {
-            carrier: CollQuantCarrier::Array,
-            key_ty: non_neg,
-            val_ty: elem,
-            len_dom: len,
-            unbounded: false,
-        }),
+        TypeNode::Array { elem, len } => {
+            let mut s = qshape(CollQuantCarrier::Array, non_neg, elem);
+            s.len_dom = len;
+            Some(s)
+        }
         TypeNode::Morphism {
-            guarantee,
             permission,
             val,
             finite,
             ..
         } => {
-            let (len_dom, is_seq_arr) = if permission == env.arena.never {
-                (Some(IntDomain::singleton(Int::zero())), true)
-            } else if let Some(TypeNode::Int(dom)) = env.arena.get(permission)
-                && let (Some(Bound::Finite(lo)), Some(Bound::Finite(hi))) =
-                    (dom.interval().lo(), dom.interval().hi())
-                && hi >= lo
-            {
-                let max_len = hi.sub(lo).add(&Int::one());
-                let is_arr = *lo == Int::zero() && guarantee == permission;
-                (Some(IntDomain::singleton(max_len)), is_arr)
-            } else {
-                (None, false)
-            };
-            Some(QuantShape {
-                carrier: if is_seq_arr {
-                    CollQuantCarrier::Array
-                } else {
-                    CollQuantCarrier::Map
-                },
-                key_ty: permission,
-                val_ty: val,
-                len_dom,
-                unbounded: !finite,
-            })
+            let mut s = qshape(CollQuantCarrier::Map, permission, val);
+            s.len_dom = map_len_dom(env, permission);
+            s.unbounded = !finite;
+            Some(s)
         }
-        TypeNode::Set(elem) => Some(QuantShape {
-            carrier: CollQuantCarrier::Set,
-            key_ty: elem,
-            val_ty: elem,
-            len_dom: None,
-            unbounded: false,
-        }),
+        TypeNode::Set(elem) => Some(qshape(CollQuantCarrier::Set, elem, elem)),
         TypeNode::Bytes => {
             let byte_ty = env.arena.int_interval(Interval::closed(
                 Bound::Finite(Int::zero()),
                 Bound::Finite(Int::from(MAX_BYTE_VAL)),
             ));
-            Some(QuantShape {
-                carrier: CollQuantCarrier::Bytes,
-                key_ty: non_neg,
-                val_ty: byte_ty,
-                len_dom: None,
-                unbounded: false,
-            })
+            Some(qshape(CollQuantCarrier::Bytes, non_neg, byte_ty))
         }
-        TypeNode::Range { elem, finite } => Some(QuantShape {
-            carrier: CollQuantCarrier::Range,
-            key_ty: non_neg,
-            val_ty: elem,
-            len_dom: None,
-            unbounded: !finite,
-        }),
-        TypeNode::Utf8String => Some(QuantShape {
-            carrier: CollQuantCarrier::Str,
-            key_ty: non_neg,
-            val_ty: env.arena.str_ty,
-            len_dom: None,
-            unbounded: false,
-        }),
+        TypeNode::Range { elem, finite } => {
+            let mut s = qshape(CollQuantCarrier::Range, non_neg, elem);
+            s.unbounded = !finite;
+            Some(s)
+        }
+        TypeNode::Utf8String => Some(qshape(CollQuantCarrier::Str, non_neg, env.arena.str_ty)),
         _ => None,
     }
 }
