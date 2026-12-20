@@ -137,6 +137,24 @@ pub enum PrimOp {
     BytesSlice,
     /// Byte-sequence concatenation `(lhs, rhs) -> Bytes`.
     BytesConcat,
+    /// Pre-allocated empty byte sequence `(cap) -> Bytes | #outOfBounds`.
+    BytesWithCap,
+    /// Append one byte `(bytes, byte) -> Bytes | #outOfBounds`.
+    BytesPush,
+    /// Append little-endian `u32` `(bytes, val) -> Bytes | #outOfBounds`.
+    BytesPushU32Le,
+    /// Append little-endian `u64` `(bytes, val) -> Bytes | #outOfBounds`.
+    BytesPushU64Le,
+    /// Append sub-slice `src[start..end]` `(dst, src, start, end) -> Bytes | #outOfBounds`.
+    BytesAppendSlice,
+    /// Update single byte at index `(bytes, idx, byte) -> Bytes | #outOfBounds`.
+    BytesSetAt,
+    /// Overlapping-safe intra-buffer byte shift `(bytes, src, dst, count) -> Bytes | #outOfBounds`.
+    BytesShiftRange,
+    /// Read little-endian `u32` at offset `(bytes, offset) -> int | #outOfBounds`.
+    BytesGetU32Le,
+    /// Read little-endian `u64` at offset `(bytes, offset) -> int | #outOfBounds`.
+    BytesGetU64Le,
     /// Finite integer range construction `(start, end) -> Range(int)`.
     RangeMake {
         /// `true` for inclusive (`start..=end`), `false` for exclusive (`start..<end`).
@@ -282,59 +300,10 @@ pub enum PrimOp {
 }
 
 impl PrimOp {
-    const fn is_unary_arity(self) -> bool {
-        matches!(
-            self,
-            Self::Neg
-                | Self::Abs
-                | Self::Not
-                | Self::BitNot
-                | Self::TupleGet(_)
-                | Self::ArrayLen
-                | Self::ArrayPop
-                | Self::MapLen
-                | Self::MapKeys
-                | Self::MapValues
-                | Self::MapInverse
-                | Self::MapImage
-                | Self::Classes
-                | Self::SeqOrderedValues
-                | Self::SetLen
-                | Self::BytesLen
-                | Self::StrFromCodepoint
-                | Self::StrLen
-                | Self::StrByteLen
-                | Self::StrBytes
-                | Self::StrFromBytes
-                | Self::CastToInt
-                | Self::CastToF64
-                | Self::CastToF32
-                | Self::CastToStr
-                | Self::CastF32ToStr
-                | Self::StrCodepoints
-                | Self::StrLower
-                | Self::StrUpper
-                | Self::StrTrim
-                | Self::StrNfc
-                | Self::StrNfd
-                | Self::StrNfkc
-                | Self::StrNfkd
-                | Self::RangeMakeOpen
-                | Self::RangeLen
-                | Self::AtomTag
-                | Self::AtomPayload
-                | Self::AtomIs(_)
-                | Self::IsAnyAtom
-                | Self::RecordGet(_)
-                | Self::KeypathOriginShow
-                | Self::KeypathEntries
-        )
-    }
-
     /// Returns the input arity rule for this primitive operation.
     #[must_use]
     pub const fn arity(self) -> PrimArity {
-        if self.is_unary_arity() {
+        if crate::prim_meta_ext::is_unary_arity(self) {
             return PrimArity::Exact(1);
         }
         match self {
@@ -343,6 +312,7 @@ impl PrimOp {
             | Self::ArraySet
             | Self::MapSet
             | Self::BytesSlice
+            | Self::BytesSetAt
             | Self::StrSlice
             | Self::RangeSlice
             | Self::SeqSlice
@@ -353,7 +323,10 @@ impl PrimOp {
             | Self::GrammarParse
             | Self::GrammarSerialize
             | Self::WriteHoleSlot => PrimArity::Exact(3),
-            Self::DbspApply | Self::GrammarParseRecover => PrimArity::Exact(4),
+            Self::DbspApply
+            | Self::GrammarParseRecover
+            | Self::BytesAppendSlice
+            | Self::BytesShiftRange => PrimArity::Exact(4),
             Self::TupleMake
             | Self::ArrayMake
             | Self::RecordMake

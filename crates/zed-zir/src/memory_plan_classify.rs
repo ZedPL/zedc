@@ -94,7 +94,9 @@ pub fn is_fresh_unique_node_output(
     match kind {
         NodeKind::Lambda { .. } => true,
         NodeKind::Prim(PrimOp::AtomWrap(_)) => !ins.is_empty(),
-        NodeKind::Prim(PrimOp::BytesMake) => inputs_cannot_propagate_rc_atom(module, ins),
+        NodeKind::Prim(PrimOp::BytesMake | PrimOp::BytesWithCap) => {
+            inputs_cannot_propagate_rc_atom(module, ins)
+        }
         NodeKind::Prim(PrimOp::StrBytes | PrimOp::StrFromBytes) => {
             ins.len() == 1 && inputs_cannot_propagate_rc_atom(module, ins)
         }
@@ -208,6 +210,9 @@ fn prim_borrowed_slot_may_retain(
         | PrimOp::SetContains
         | PrimOp::BytesLen
         | PrimOp::BytesGet
+        | PrimOp::BytesWithCap
+        | PrimOp::BytesGetU32Le
+        | PrimOp::BytesGetU64Le
         | PrimOp::StrLen
         | PrimOp::RangeLen
         | PrimOp::RangeContains
@@ -246,6 +251,12 @@ fn prim_borrowed_slot_may_retain(
                     .is_some_and(|f| is_struct_grammar_output_ty(&f.ty)))
         }
         PrimOp::GrammarSerialize => !(slot < 2 || (slot == 2 && is_record_only_ty(module, v))),
+        PrimOp::BytesPush
+        | PrimOp::BytesPushU32Le
+        | PrimOp::BytesPushU64Le
+        | PrimOp::BytesAppendSlice
+        | PrimOp::BytesSetAt
+        | PrimOp::BytesShiftRange => false,
         _ => true,
     }
 }

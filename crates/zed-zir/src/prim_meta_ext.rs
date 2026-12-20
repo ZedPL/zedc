@@ -1,5 +1,5 @@
 //! Extended payload-free [`PrimOp`] binary wire tags and canonical text names
-//! (tags `50..=89` and `91..=129`; tag `90` is reserved for parameterized
+//! (tags `50..=89` and `91..=138`; tag `90` is reserved for parameterized
 //! [`PrimOp::TargetHasIntrinsic`]) split from [`crate::prim_meta`] to keep metadata compact.
 
 #![forbid(unsafe_code)]
@@ -93,6 +93,15 @@ const fn prim_ext_meta_hi(op: PrimOp) -> Option<(u8, &'static str)> {
         PrimOp::StrNfkd => Some((127, "str-nfkd")),
         PrimOp::CollPartWin => Some((128, "coll-part-win")),
         PrimOp::StrJoin => Some((129, "str-join")),
+        PrimOp::BytesWithCap => Some((130, "bytes-with-cap")),
+        PrimOp::BytesPush => Some((131, "bytes-push")),
+        PrimOp::BytesPushU32Le => Some((132, "bytes-push-u32-le")),
+        PrimOp::BytesPushU64Le => Some((133, "bytes-push-u64-le")),
+        PrimOp::BytesAppendSlice => Some((134, "bytes-append-slice")),
+        PrimOp::BytesSetAt => Some((135, "bytes-set-at")),
+        PrimOp::BytesShiftRange => Some((136, "bytes-shift-range")),
+        PrimOp::BytesGetU32Le => Some((137, "bytes-get-u32-le")),
+        PrimOp::BytesGetU64Le => Some((138, "bytes-get-u64-le")),
         _ => None,
     }
 }
@@ -191,6 +200,15 @@ const fn prim_from_ext_tag_hi(tag: u8) -> Option<PrimOp> {
         127 => Some(PrimOp::StrNfkd),
         128 => Some(PrimOp::CollPartWin),
         129 => Some(PrimOp::StrJoin),
+        130 => Some(PrimOp::BytesWithCap),
+        131 => Some(PrimOp::BytesPush),
+        132 => Some(PrimOp::BytesPushU32Le),
+        133 => Some(PrimOp::BytesPushU64Le),
+        134 => Some(PrimOp::BytesAppendSlice),
+        135 => Some(PrimOp::BytesSetAt),
+        136 => Some(PrimOp::BytesShiftRange),
+        137 => Some(PrimOp::BytesGetU32Le),
+        138 => Some(PrimOp::BytesGetU64Le),
         _ => None,
     }
 }
@@ -290,6 +308,15 @@ fn prim_from_ext_text_hi(name: &str) -> Option<PrimOp> {
         "str-nfkd" => Some(PrimOp::StrNfkd),
         "coll-part-win" => Some(PrimOp::CollPartWin),
         "str-join" => Some(PrimOp::StrJoin),
+        "bytes-with-cap" => Some(PrimOp::BytesWithCap),
+        "bytes-push" => Some(PrimOp::BytesPush),
+        "bytes-push-u32-le" => Some(PrimOp::BytesPushU32Le),
+        "bytes-push-u64-le" => Some(PrimOp::BytesPushU64Le),
+        "bytes-append-slice" => Some(PrimOp::BytesAppendSlice),
+        "bytes-set-at" => Some(PrimOp::BytesSetAt),
+        "bytes-shift-range" => Some(PrimOp::BytesShiftRange),
+        "bytes-get-u32-le" => Some(PrimOp::BytesGetU32Le),
+        "bytes-get-u64-le" => Some(PrimOp::BytesGetU64Le),
         _ => None,
     }
 }
@@ -298,13 +325,71 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
     prim_from_ext_text_lo(name).or_else(|| prim_from_ext_text_hi(name))
 }
 
+/// Returns `true` when `op` takes exactly 1 input operand (`PrimArity::Exact(1)`).
+pub(crate) const fn is_unary_arity(op: PrimOp) -> bool {
+    use PrimOp::{
+        Abs, ArrayLen, ArrayPop, AtomIs, AtomPayload, AtomTag, BitNot, BytesLen, BytesWithCap,
+        CastF32ToStr, CastToF32, CastToF64, CastToInt, CastToStr, Classes, IsAnyAtom,
+        KeypathEntries, KeypathOriginShow, MapImage, MapInverse, MapKeys, MapLen, MapValues, Neg,
+        Not, RangeLen, RangeMakeOpen, RecordGet, SeqOrderedValues, SetLen, StrByteLen, StrBytes,
+        StrCodepoints, StrFromBytes, StrFromCodepoint, StrLen, StrLower, StrNfc, StrNfd, StrNfkc,
+        StrNfkd, StrTrim, StrUpper, TupleGet,
+    };
+    matches!(
+        op,
+        Neg | Abs
+            | Not
+            | BitNot
+            | TupleGet(_)
+            | ArrayLen
+            | ArrayPop
+            | MapLen
+            | MapKeys
+            | MapValues
+            | MapInverse
+            | MapImage
+            | Classes
+            | SeqOrderedValues
+            | SetLen
+            | BytesLen
+            | BytesWithCap
+            | StrFromCodepoint
+            | StrLen
+            | StrByteLen
+            | StrBytes
+            | StrFromBytes
+            | CastToInt
+            | CastToF64
+            | CastToF32
+            | CastToStr
+            | CastF32ToStr
+            | StrCodepoints
+            | StrLower
+            | StrUpper
+            | StrTrim
+            | StrNfc
+            | StrNfd
+            | StrNfkc
+            | StrNfkd
+            | RangeMakeOpen
+            | RangeLen
+            | AtomTag
+            | AtomPayload
+            | AtomIs(_)
+            | IsAnyAtom
+            | RecordGet(_)
+            | KeypathOriginShow
+            | KeypathEntries
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=129) {
+        for tag in (50u8..=89).chain(91u8..=138) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -318,7 +403,7 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(130), None);
+        assert_eq!(prim_from_ext_tag(139), None);
         assert_eq!(prim_from_ext_tag(u8::MAX), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);

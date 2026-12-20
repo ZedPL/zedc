@@ -29,6 +29,12 @@ pub(crate) const fn prim_aliases_slot(op: PrimOp, slot: usize) -> bool {
         | PrimOp::SetRemove
         | PrimOp::SetDiff
         | PrimOp::BytesSlice
+        | PrimOp::BytesPush
+        | PrimOp::BytesPushU32Le
+        | PrimOp::BytesPushU64Le
+        | PrimOp::BytesAppendSlice
+        | PrimOp::BytesSetAt
+        | PrimOp::BytesShiftRange
         | PrimOp::StrSlice
         | PrimOp::KeypathOriginShow => slot == 0,
         PrimOp::TupleMake
@@ -104,6 +110,9 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::BytesMake
             | PrimOp::BytesLen
             | PrimOp::BytesGet
+            | PrimOp::BytesWithCap
+            | PrimOp::BytesGetU32Le
+            | PrimOp::BytesGetU64Le
             | PrimOp::StrFromCodepoint
             | PrimOp::StrCharAt
             | PrimOp::StrByteAt

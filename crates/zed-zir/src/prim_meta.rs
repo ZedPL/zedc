@@ -188,7 +188,14 @@ pub(crate) const fn prim_consumes_slot(op: PrimOp, slot: usize) -> bool {
         PrimOp::ArraySet => slot == 0 || slot == 2,
         PrimOp::BoxAllocZeroed => slot >= 1,
         PrimOp::WriteHoleSlot => slot == 2,
-        PrimOp::MapRemove | PrimOp::SetRemove => slot == 0,
+        PrimOp::MapRemove
+        | PrimOp::SetRemove
+        | PrimOp::BytesPush
+        | PrimOp::BytesPushU32Le
+        | PrimOp::BytesPushU64Le
+        | PrimOp::BytesAppendSlice
+        | PrimOp::BytesSetAt
+        | PrimOp::BytesShiftRange => slot == 0,
         _ => false,
     }
 }
@@ -267,6 +274,9 @@ const fn prim_is_non_retaining_scalar_or_coll(op: PrimOp) -> bool {
             | PrimOp::MapLen
             | PrimOp::SetLen
             | PrimOp::BytesLen
+            | PrimOp::BytesWithCap
+            | PrimOp::BytesGetU32Le
+            | PrimOp::BytesGetU64Le
             | PrimOp::RangeLen
             | PrimOp::MapContains
             | PrimOp::SetContains
@@ -332,7 +342,13 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
     match op {
         PrimOp::MapGet => slot == 0,
         PrimOp::RtCompile => slot < 3,
-        PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,
+        PrimOp::ArraySet
+        | PrimOp::MapRemove
+        | PrimOp::SetRemove
+        | PrimOp::BytesPush
+        | PrimOp::BytesPushU32Le
+        | PrimOp::BytesPushU64Le => slot == 1,
+        PrimOp::BytesAppendSlice | PrimOp::BytesSetAt | PrimOp::BytesShiftRange => slot >= 1,
         _ => false,
     }
 }
@@ -408,6 +424,7 @@ pub(crate) const fn prim_produces_unique(op: PrimOp) -> bool {
             | PrimOp::RecordMake
             | PrimOp::MapMake
             | PrimOp::SetMake
+            | PrimOp::BytesWithCap
             | PrimOp::BoxAllocZeroed
     )
 }
@@ -432,6 +449,12 @@ pub(crate) const fn prim_is_cow_mutator(op: PrimOp) -> bool {
             | PrimOp::SetInter
             | PrimOp::SetDiff
             | PrimOp::BytesConcat
+            | PrimOp::BytesPush
+            | PrimOp::BytesPushU32Le
+            | PrimOp::BytesPushU64Le
+            | PrimOp::BytesAppendSlice
+            | PrimOp::BytesSetAt
+            | PrimOp::BytesShiftRange
             | PrimOp::SeqConcat
             | PrimOp::CollPatch
             | PrimOp::RecordWith(_)

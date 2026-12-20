@@ -89,6 +89,7 @@ pub fn register_ump_rt_symbols(builder: &mut JITBuilder) {
         "zed_jit_drop_residual_unique_owned",
         zed_jit_drop_residual_unique_owned as *const u8,
     );
+    crate::ssa_bytes_mut::register_bytes_mut_rt_symbols(builder);
 }
 
 /// Declares all `UMP-1B` statically-unique Perceus C-ABI shims in `module`.

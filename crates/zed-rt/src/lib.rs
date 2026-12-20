@@ -9,12 +9,11 @@
 //! - [`rope`]: AVL-balanced immutable UTF-8 rope strings.
 //! - [`objects`]: Tuples, flat arrays, boxed bigints, atoms, and closures.
 //! - [`limits`]: Checked `MainLimits` resource configuration and [`LimitTracker`].
-//! - [`ports`], [`port_fault_sim`], [`port_fault_wal`]: Capability ports & deterministic fault sim.
-//! - [`replay`]: Lossless binary [`ReplayLog`], [`RecordingHost`], and [`ReplayHost`].
-//! - [`stack`]: Explicit recursion depth [`StackGuard`] and per-execution [`RtContext`].
+//! - [`ports`], [`replay`], [`stack`]: Capability ports, lossless replay, and [`RtContext`].
 //! - [`abi`]: Unmangled `extern "C" fn zed_rt_*` entrypoints for Cranelift JIT & AOT.
 
 pub mod abi;
+pub mod abi_bytes_mut;
 pub mod abi_codecs;
 pub mod abi_collections;
 pub mod abi_dbsp;
@@ -56,6 +55,7 @@ pub mod abi_str;
 pub mod abi_tls;
 pub mod abi_user_grammar;
 pub mod bytes;
+pub mod bytes_mut;
 pub mod cancel_group;
 pub mod cancel_group_abi;
 mod cancel_group_clone;

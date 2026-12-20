@@ -452,6 +452,10 @@ fn lower_node_kind<M: Module>(
         NodeKind::Const(cid) => {
             emit_const(fl, cid, outputs.first().copied(), first_repr).map(|v| vec![v])
         }
+        NodeKind::Prim(op) if crate::ssa_bytes_mut::is_bytes_mut_prim(op) => {
+            crate::ssa_bytes_mut::emit_bytes_mut_prim(fl, nid, op, inputs, first_repr)
+                .map(|v| vec![v])
+        }
         NodeKind::Prim(op) => emit_prim(fl, nid, op, inputs, first_repr, opt).map(|v| vec![v]),
         NodeKind::Lambda { .. } => lower_lambda_node(fl, nid, inputs, opt.reuse_from),
         NodeKind::Apply {

@@ -288,7 +288,21 @@ fn prim_pure_total_with_table(
                 .and_then(|b| region_pure.get(b.index()).copied())
                 .unwrap_or(false)
         }),
-        P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
+        P::Pow
+        | P::Shl
+        | P::Shr
+        | P::BytesMake
+        | P::BytesGet
+        | P::BytesSlice
+        | P::BytesWithCap
+        | P::BytesPush
+        | P::BytesPushU32Le
+        | P::BytesPushU64Le
+        | P::BytesAppendSlice
+        | P::BytesSetAt
+        | P::BytesShiftRange
+        | P::BytesGetU32Le
+        | P::BytesGetU64Le => false,
         P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,

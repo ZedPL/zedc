@@ -8,6 +8,7 @@
 //! domain solvers cannot silently mask itself inside the verification check.
 
 pub mod bilinear;
+pub mod bytes_mut_verify;
 pub mod carrier_codec_cert;
 mod carrier_codec_cert_check;
 mod carrier_codec_cert_index;

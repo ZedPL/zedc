@@ -140,6 +140,7 @@ pub(crate) mod scalar_ret_lower;
 /// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds (`R7-02b/simd-vec`).
 pub mod simd;
 mod ssa_bytes_fast;
+mod ssa_bytes_mut;
 mod ssa_coll;
 #[cfg(test)]
 mod ssa_coll_cov_tests;

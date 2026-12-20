@@ -118,6 +118,7 @@ pub(crate) const fn is_fresh_alloc_prim(op: PrimOp) -> bool {
             | PrimOp::MapMake
             | PrimOp::SetMake
             | PrimOp::BytesMake
+            | PrimOp::BytesWithCap
             | PrimOp::SeqMake
             | PrimOp::ArrayConcat
             | PrimOp::BytesConcat
@@ -144,6 +145,12 @@ pub(crate) const fn is_linear_cow_mutator(op: PrimOp) -> bool {
             | PrimOp::MapRemove
             | PrimOp::SetInsert
             | PrimOp::SetRemove
+            | PrimOp::BytesPush
+            | PrimOp::BytesPushU32Le
+            | PrimOp::BytesPushU64Le
+            | PrimOp::BytesAppendSlice
+            | PrimOp::BytesSetAt
+            | PrimOp::BytesShiftRange
             | PrimOp::RecordWith(_)
     )
 }

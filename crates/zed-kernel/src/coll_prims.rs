@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::coll_bytes_mut::eval_bytes_mut_prim;
 use crate::coll_seq_prims::{
     eval_array_prim, eval_bytes_prim, eval_range_contains, eval_range_get, eval_range_slice,
 };
@@ -51,6 +52,15 @@ impl EvalSession<'_, '_> {
             | Prim::BytesGet
             | Prim::BytesSlice
             | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms)?,
+            Prim::BytesWithCap
+            | Prim::BytesPush
+            | Prim::BytesPushU32Le
+            | Prim::BytesPushU64Le
+            | Prim::BytesAppendSlice
+            | Prim::BytesSetAt
+            | Prim::BytesShiftRange
+            | Prim::BytesGetU32Le
+            | Prim::BytesGetU64Le => eval_bytes_mut_prim(&self.families, prim, args, self.atoms)?,
             Prim::CodecApply => self.eval_codec_apply_prim(args)??,
             Prim::DbspApply => self.eval_dbsp_apply_prim(args)??,
             Prim::RtCompile => self.eval_rt_compile_prim(args)?,

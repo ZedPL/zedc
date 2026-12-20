@@ -245,6 +245,24 @@ pub enum Prim {
     BytesSlice,
     /// Byte-sequence concatenation `a ++ b`.
     BytesConcat,
+    /// Pre-allocated empty byte sequence `bytes_with_cap(cap)`.
+    BytesWithCap,
+    /// Append one byte `bytes_push(bs, b)`.
+    BytesPush,
+    /// Append little-endian `u32` `bytes_push_u32_le(bs, v)`.
+    BytesPushU32Le,
+    /// Append little-endian `u64` `bytes_push_u64_le(bs, v)`.
+    BytesPushU64Le,
+    /// Append byte sub-slice `bytes_append_slice(dst, src, start, end)`.
+    BytesAppendSlice,
+    /// Update single byte `bytes_set_at(bs, idx, b)`.
+    BytesSetAt,
+    /// Overlapping-safe intra-buffer shift `bytes_shift_range(bs, src, dst, count)`.
+    BytesShiftRange,
+    /// Read little-endian `u32` `bytes_get_u32_le(bs, off)`.
+    BytesGetU32Le,
+    /// Read little-endian `u64` `bytes_get_u64_le(bs, off)`.
+    BytesGetU64Le,
     /// Range 0-based ordinal indexing `r[idx]` -> `elem | #outOfBounds`.
     RangeGet,
     /// Range integer membership test `k in r` / `r.contains(k)`.
@@ -383,6 +401,15 @@ impl Prim {
                 | Self::BytesGet
                 | Self::BytesSlice
                 | Self::BytesConcat
+                | Self::BytesWithCap
+                | Self::BytesPush
+                | Self::BytesPushU32Le
+                | Self::BytesPushU64Le
+                | Self::BytesAppendSlice
+                | Self::BytesSetAt
+                | Self::BytesShiftRange
+                | Self::BytesGetU32Le
+                | Self::BytesGetU64Le
                 | Self::RangeGet
                 | Self::RangeContains
                 | Self::RangeSlice

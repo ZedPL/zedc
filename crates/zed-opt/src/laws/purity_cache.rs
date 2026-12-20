@@ -294,6 +294,9 @@ fn prim_pure_total_with_table(
         | P::Join3
         | P::SeqSort => prim_dynamic_pure_total(module, idx, nid, op, region_pure),
         P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
+        P::BytesWithCap | P::BytesPush | P::BytesPushU32Le | P::BytesPushU64Le => false,
+        P::BytesAppendSlice | P::BytesSetAt | P::BytesShiftRange => false,
+        P::BytesGetU32Le | P::BytesGetU64Le => false,
         P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
         P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
         P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
