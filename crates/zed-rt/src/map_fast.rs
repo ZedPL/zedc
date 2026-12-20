@@ -1,35 +1,23 @@
-//! Perceus-unique (`rc == 1`) open-addressed Robin-Hood hash-table fast path
-//! (`ObjTag::FlatMap = 22`) for transient Zed `Map(K, V)` workloads.
+//! Perceus-unique (`rc == 1`) zero-tombstone 8-slot SWAR tag-window hash-table
+//! fast path (`ObjTag::FlatMap = 22`, `87.5%` load factor) for transient Zed `Map(K, V)`.
 //!
-//! Delivers `O(1)` lookup, in-place update/insert, and backward-shift deletion
-//! on uniquely owned maps while preserving 100% canonical deterministic key order
-//! on iteration, comparison, and hashing, and transparently converting to
-//! persistent AVL [`ObjTag::PMap`] whenever structural sharing (`rc > 1`) or
-//! persistent tree algebra is required.
+//! Delivers `O(1)` 8-wide tag-window lookup, in-place `RC == 1` mutation, and
+//! zero-tombstone deletion via home-overflow-mark clearing while preserving 100%
+//! canonical deterministic key order on iteration, comparison, and hashing, and
+//! transparently converting to persistent AVL [`ObjTag::PMap`] whenever structural
+//! sharing (`rc > 1`) or persistent tree algebra is required.
 
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-pub(crate) use crate::map_fast_hash::robin_hood_place_new;
-use crate::map_fast_hash::{
-    probe_dist, robin_hood_backshift_delete, robin_hood_displace_from, select_kth_kv_checked,
-    sort_kv_checked,
+use crate::map_fast_hash::{select_kth_kv_checked, sort_kv_checked};
+use crate::map_tag_window::{
+    InsertProbe, delete_at, find_slot, fits_load_875, next_tag_window_cap, place_new_distinct,
+    probe_insert, write_at_empty,
 };
 use crate::word::Word;
 
 pub(crate) use crate::map_fast_hash::read_flat_map_child_word;
-
-fn next_flat_cap(min_entries: usize) -> Result<u32, RtError> {
-    if min_entries == 0 {
-        return Ok(0);
-    }
-    let need = min_entries
-        .saturating_mul(10)
-        .div_ceil(7)
-        .max(8)
-        .next_power_of_two();
-    u32::try_from(need).map_err(|_| RtError::OutOfMemory { bytes: need })
-}
 
 enum BuildAvlTask {
     Range { lo: usize, hi: usize },
@@ -72,7 +60,7 @@ impl RtHeap {
         &mut self,
         entries: &[(Word, Word)],
     ) -> Result<Word, RtError> {
-        let cap = next_flat_cap(entries.len())?;
+        let cap = next_tag_window_cap(entries.len())?;
         let mut map = self.alloc_flat_map_with_cap(cap)?;
         for &(k, v) in entries {
             match self.flat_map_insert_inner(map, k, v) {
@@ -104,20 +92,8 @@ impl RtHeap {
             return Ok(None);
         }
         let slots = self.flat_map_slots_raw(ptr, cap);
-        let mask = cap - 1;
-        let mut idx = (hash as usize) & mask;
-        let mut dist = 0usize;
-        loop {
-            let slot = slots[idx];
-            if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
-                return Ok(None);
-            }
-            if slot.hash == hash && self.keys_equal_fast(key, slot.key)? {
-                return Ok(Some(idx));
-            }
-            idx = (idx + 1) & mask;
-            dist += 1;
-        }
+        let ctrl = self.flat_map_ctrl_raw(ptr, cap);
+        find_slot(slots, ctrl, hash, |sk| self.keys_equal_fast(key, sk))
     }
 
     /// Looks up `key` in a pre-validated [`ObjTag::FlatMap`] in `O(1)` expected time.
@@ -133,21 +109,10 @@ impl RtHeap {
         if len == 0 {
             return Ok(None);
         }
-        let slots = self.flat_map_slots_raw(ptr, cap as usize);
-        let mask = (cap as usize) - 1;
-        let mut idx = (hash as usize) & mask;
-        let mut dist = 0usize;
-        loop {
-            let slot = slots[idx];
-            if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
-                return Ok(None);
-            }
-            if slot.hash == hash && self.keys_equal_fast(key, slot.key)? {
-                return Ok(Some(slot.val));
-            }
-            idx = (idx + 1) & mask;
-            dist += 1;
-        }
+        let cap_u = cap as usize;
+        let slots = self.flat_map_slots_raw(ptr, cap_u);
+        let ctrl = self.flat_map_ctrl_raw(ptr, cap_u);
+        Ok(find_slot(slots, ctrl, hash, |sk| self.keys_equal_fast(key, sk))?.map(|i| slots[i].val))
     }
 
     /// Looks up `key` in an [`ObjTag::FlatMap`] in `O(1)` expected time.
@@ -183,46 +148,47 @@ impl RtHeap {
             return self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val);
         }
         let cap_u = cap as usize;
-        let mask = cap_u - 1;
-        let mut idx = (hash as usize) & mask;
-        let mut dist = 0usize;
-        loop {
-            let slot = self.flat_map_slots_raw(ptr, cap_u)[idx];
-            if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
+        let probe = {
+            let slots = self.flat_map_slots_raw(ptr, cap_u);
+            let ctrl = self.flat_map_ctrl_raw(ptr, cap_u);
+            probe_insert(slots, ctrl, hash, |sk| self.keys_equal_fast(key, sk))
+        };
+        let probe = match probe {
+            Ok(res) => res,
+            Err(err) => {
+                self.release_live(key);
+                self.release_live(val);
+                return Err(err);
+            }
+        };
+        match probe {
+            InsertProbe::Existing(idx) => {
+                let old_val = self.flat_map_slots_raw(ptr, cap_u)[idx].val;
+                self.flat_map_slots_mut_raw(ptr, cap_u)[idx].val = val;
+                self.bump_reuse_count();
+                if !key.is_scalar() {
+                    self.release_live(key);
+                }
+                if !old_val.is_scalar() {
+                    self.release_live(old_val);
+                }
+                Ok(old)
+            }
+            InsertProbe::Empty {
+                slot_idx,
+                home_group,
+            } => {
                 let next_len = len.saturating_add(1);
-                if (next_len as usize).saturating_mul(10) <= cap_u.saturating_mul(7) {
-                    let slots = self.flat_map_slots_mut_raw(ptr, cap_u);
-                    robin_hood_displace_from(slots, idx, dist, hash, key, val);
+                if fits_load_875(next_len as usize, cap_u) {
+                    let (slots, ctrl) = self.flat_map_slots_and_ctrl_mut_raw(ptr, cap_u);
+                    write_at_empty(slots, ctrl, home_group, slot_idx, hash, key, val);
                     self.set_header_len(ptr, next_len);
                     self.bump_reuse_count();
                     return Ok(old);
                 }
-                return self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val);
+                self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val)
             }
-            if slot.hash == hash {
-                let eq = match self.keys_equal_fast(key, slot.key) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        self.release_live(key);
-                        self.release_live(val);
-                        return Err(err);
-                    }
-                };
-                if eq {
-                    let old_val = slot.val;
-                    self.flat_map_slots_mut_raw(ptr, cap_u)[idx].val = val;
-                    self.bump_reuse_count();
-                    if !key.is_scalar() {
-                        self.release_live(key);
-                    }
-                    if !old_val.is_scalar() {
-                        self.release_live(old_val);
-                    }
-                    return Ok(old);
-                }
-            }
-            idx = (idx + 1) & mask;
-            dist += 1;
+            InsertProbe::Full => self.flat_map_grow_and_insert(old, ptr, len, cap, hash, key, val),
         }
     }
 
@@ -307,12 +273,13 @@ impl RtHeap {
                 s
             };
             if slot.hash != 0 {
-                let new_slots = self.flat_map_slots_mut_raw(new_ptr, new_cap as usize);
-                robin_hood_place_new(new_slots, slot.hash, slot.key, slot.val);
+                let (new_slots, new_ctrl) =
+                    self.flat_map_slots_and_ctrl_mut_raw(new_ptr, new_cap as usize);
+                place_new_distinct(new_slots, new_ctrl, slot.hash, slot.key, slot.val);
             }
         }
-        let new_slots = self.flat_map_slots_mut_raw(new_ptr, new_cap as usize);
-        robin_hood_place_new(new_slots, hash, key, val);
+        let (new_slots, new_ctrl) = self.flat_map_slots_and_ctrl_mut_raw(new_ptr, new_cap as usize);
+        place_new_distinct(new_slots, new_ctrl, hash, key, val);
         self.set_header_len(new_ptr, old_len + 1);
         self.set_header_len(old_ptr, 0);
         self.release_live(old);
@@ -346,9 +313,8 @@ impl RtHeap {
             return Ok(res);
         }
         let (removed_key, removed_val) = {
-            let slots = self.flat_map_slots_mut_raw(ptr, cap as usize);
-            let s = slots[found];
-            robin_hood_backshift_delete(slots, found);
+            let (slots, ctrl) = self.flat_map_slots_and_ctrl_mut_raw(ptr, cap as usize);
+            let s = delete_at(slots, ctrl, found);
             (s.key, s.val)
         };
         self.set_header_len(ptr, len - 1);

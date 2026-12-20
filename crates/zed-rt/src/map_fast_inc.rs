@@ -6,7 +6,7 @@
 //! overflow fallback, and persistent AVL [`ObjTag::PMap`] copy-on-write on `rc > 1`.
 
 use crate::heap::{ObjTag, RtError, RtHeap};
-use crate::map_fast::robin_hood_place_new;
+use crate::map_tag_window::{fits_load_875, place_new_distinct};
 use crate::owned::{OwnedWord, ReleaseError};
 use crate::word::{Word, tag};
 
@@ -89,12 +89,12 @@ impl RtHeap {
             }
             let init_val = Word::int(delta);
             self.retain_live(key);
-            let need_grow = cap == 0 || (u64::from(len) + 1) * 10 > u64::from(cap) * 7;
+            let need_grow = cap == 0 || !fits_load_875((len as usize) + 1, cap as usize);
             if need_grow {
                 return self.flat_map_grow_and_insert(map, ptr, len, cap, hash, key, init_val);
             }
-            let slots = self.flat_map_slots_mut_raw(ptr, cap as usize);
-            robin_hood_place_new(slots, hash, key, init_val);
+            let (slots, ctrl) = self.flat_map_slots_and_ctrl_mut_raw(ptr, cap as usize);
+            place_new_distinct(slots, ctrl, hash, key, init_val);
             self.set_header_len(ptr, len + 1);
             return Ok(map);
         }
@@ -416,12 +416,12 @@ mod tests {
         h.dec_rc_inner(m2).unwrap();
         assert_eq!(h.live_objects(), 0);
 
-        // Case 2 (need_grow): unique FlatMap at load-factor threshold (cap == 8, len == 5)
+        // Case 2 (need_grow): unique FlatMap at 87.5% load-factor threshold (cap == 8, len == 7)
         // incremented with itself as key. Without the guard, grow drains `m` and zeroes its len
-        // while keeping it as a key under the stale 5-entry hash.
+        // while keeping it as a key under the stale 7-entry hash.
         let mut g = h.alloc_flat_map_empty().unwrap();
         let mut pairs = Vec::new();
-        for k in 0..5i64 {
+        for k in 0..7i64 {
             g = inc_raw(&mut h, g, Word::int(k), k + 1).unwrap();
             pairs.push((Word::int(k), Word::int(k + 1)));
         }
@@ -431,7 +431,7 @@ mod tests {
         }
         let g2 = inc_raw(&mut h, g, g, 42).unwrap();
         assert_eq!(h.pmap_get_inner(g2, snap5).unwrap(), Some(Word::int(42)));
-        assert_eq!(h.pmap_len_inner(g2).unwrap(), 6);
+        assert_eq!(h.pmap_len_inner(g2).unwrap(), 8);
         h.dec_rc_inner(snap5).unwrap();
         h.dec_rc_inner(g2).unwrap();
         assert_eq!(h.live_objects(), 0);

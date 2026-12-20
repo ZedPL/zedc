@@ -126,13 +126,9 @@ fn probe_index_propagates_comparison_error_without_leaking_or_duplicating() {
     let bad_slot_key = heap.alloc_closure_inner(0x4000, 1, &[]).unwrap();
 
     let (ptr, _, cap) = heap.flat_map_header(fm).unwrap();
-    let idx = (hash as usize) & ((cap as usize) - 1);
     heap.retain_live(bad_slot_key);
-    heap.flat_map_slots_mut_raw(ptr, cap as usize)[idx] = FlatMapSlot {
-        hash,
-        key: bad_slot_key,
-        val: Word::int(10),
-    };
+    let (slots, ctrl) = heap.flat_map_slots_and_ctrl_mut_raw(ptr, cap as usize);
+    crate::map_tag_window::place_new_distinct(slots, ctrl, hash, bad_slot_key, Word::int(10));
     heap.set_header_len(ptr, 1);
 
     // 1. Lookup propagates `TagMismatch` instead of returning `Ok(None)`.
@@ -398,6 +394,103 @@ fn flat_map_public_wrappers_and_heap_kv_overwrite() {
     };
     assert_eq!(heap.pmap_get_inner(pmap, k).expect("get"), Some(v2));
     for w in [k, v1, v2, fm, pmap] {
+        heap.release_live(w);
+    }
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn flat_map_error_empty_grow_and_shared_oom_paths() {
+    let mut heap = RtHeap::new();
+    let big = heap.alloc_bigint(1, &[0, 9]).expect("big");
+    assert!(matches!(
+        heap.flat_map_get_inner(big, Word::int(1)),
+        Err(RtError::TagMismatch {
+            expected: ObjTag::FlatMap,
+            actual: ObjTag::BigInt,
+        })
+    ));
+    let empty = heap.alloc_flat_map_empty().expect("empty");
+    assert_eq!(heap.flat_map_get_inner(empty, Word::int(1)).unwrap(), None);
+    let bad = Word::from_addr(0);
+    assert!(heap.flat_map_get_inner(bad, Word::int(1)).is_err());
+    assert!(heap.flat_map_len_inner(bad).is_err());
+    assert!(
+        heap.flat_map_insert_inner(bad, Word::int(1), Word::int(1))
+            .is_err()
+    );
+    assert!(heap.flat_map_remove_inner(bad, Word::int(1)).is_err());
+    assert!(heap.flat_map_entries_sorted_inner(bad).is_err());
+    assert!(heap.flat_map_to_pmap_inner(bad).is_err());
+    assert!(heap.flat_map_kth_inner(bad, 0).is_err());
+    assert!(
+        heap.alloc_flat_map_inner(&[(Word::from_addr(0), Word::int(1))])
+            .is_err()
+    );
+
+    // 7 distinct keys fit in cap=8 (87.5%); 8th triggers flat_map_grow_and_insert.
+    let mut m = empty;
+    for i in 0..8i64 {
+        m = heap
+            .flat_map_insert_inner(m, Word::int(i), Word::int(i * 3))
+            .expect("ins");
+    }
+    assert_eq!(heap.flat_map_len_inner(m).unwrap(), 8);
+    assert!(heap.flat_map_get_inner(m, bad).is_err());
+    assert!(heap.flat_map_insert_inner(m, bad, Word::int(1)).is_err());
+    assert!(heap.flat_map_remove_inner(m, bad).is_err());
+    // Overflow guard on old_cap.checked_mul(2) in flat_map_grow_and_insert.
+    let m_ptr = RtHeap::ptr_of(m).expect("ptr");
+    assert!(matches!(
+        heap.flat_map_grow_and_insert(m, m_ptr, 8, u32::MAX, 1, Word::int(99), Word::int(1)),
+        Err(RtError::OutOfMemory { bytes: usize::MAX })
+    ));
+
+    // Shared insert OOM sweep covers both flat_map_to_pmap_inner and pmap_insert_inner OOM paths.
+    heap.retain_live(m);
+    let base_bytes = heap.stats().live_bytes;
+    for extra in (0..=4096).step_by(16) {
+        heap.max_live_bytes = Some(base_bytes + extra);
+        match heap.flat_map_insert_inner(m, Word::int(42), Word::int(84)) {
+            Ok(next) => {
+                heap.max_live_bytes = None;
+                heap.release_live(next);
+                break;
+            }
+            Err(_) => {
+                heap.max_live_bytes = None;
+            }
+        }
+    }
+    heap.max_live_bytes = None;
+    for w in [big, m] {
+        heap.release_live(w);
+    }
+    let (sa, sb) = ("a".repeat(1100), "b".repeat(1100));
+    let (r1, r2) = (
+        heap.alloc_rope_str(&sa).unwrap(),
+        heap.alloc_rope_str(&sb).unwrap(),
+    );
+    let rc = heap.rope_concat_inner(r1, r2).unwrap();
+    let fl = heap.alloc_rope_str(&format!("{sa}{sb}")).unwrap();
+    let mut hm = heap.alloc_flat_map_empty().unwrap();
+    for (k, v) in [
+        (rc, 1),
+        (Word::unit(), 2),
+        (Word::bool(true), 3),
+        (Word::f64(1.5), 4),
+        (Word::atom(77), 5),
+        (Word::int(0), 6),
+    ] {
+        hm = heap.flat_map_insert_inner(hm, k, Word::int(v)).unwrap();
+    }
+    assert_eq!(heap.flat_map_get_inner(hm, fl).unwrap(), Some(Word::int(1)));
+    let hp = RtHeap::ptr_of(hm).unwrap();
+    assert!(
+        heap.flat_map_ctrl_raw(hp, 0).is_empty()
+            && heap.flat_map_slots_and_ctrl_mut_raw(hp, 0).0.is_empty()
+    );
+    for w in [r1, r2, rc, fl, hm] {
         heap.release_live(w);
     }
     assert_eq!(heap.live_objects(), 0);

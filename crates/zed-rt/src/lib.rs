@@ -1,5 +1,4 @@
 //! Standalone minimal Zed native runtime (`R1-03a` + `R1-03b`).
-//!
 //! Intentionally depends on **zero compiler, kernel, or Cranelift crates** so
 //! compiled Zed executables stay well under 1 MB and decoupled from the compiler.
 //!
@@ -128,6 +127,7 @@ pub mod limits;
 pub mod map_fast;
 mod map_fast_hash;
 mod map_fast_inc;
+pub mod map_tag_window;
 pub mod math_fast;
 pub mod memo;
 pub mod objects;

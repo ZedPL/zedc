@@ -231,6 +231,17 @@ unsafe fn flat_map_base(ptr: NonNull<RcHeader>) -> *mut FlatMapSlot {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "offsetting past [FlatMapSlot; cap] to trailing [u64; cap >> 3] tag-window ctrl words"
+)]
+#[inline]
+unsafe fn flat_map_ctrl_base(ptr: NonNull<RcHeader>, cap: usize) -> *mut u64 {
+    // SAFETY: Caller guarantees `ptr` is a live `ObjTag::FlatMap` with `cap` slots
+    // followed immediately by `cap >> 3` aligned `u64` control words.
+    unsafe { flat_map_base(ptr).add(cap).cast::<u64>() }
+}
+
 /// Reads child `idx` (`0..cap * 2`: even = `key`, odd = `val`) from a `FlatMap`.
 #[inline]
 pub(crate) fn read_flat_map_child_word(ptr: NonNull<RcHeader>, idx: usize) -> Word {
@@ -269,13 +280,59 @@ impl RtHeap {
         }
     }
 
+    #[inline]
+    pub(crate) fn flat_map_ctrl_raw(&self, ptr: NonNull<RcHeader>, cap: usize) -> &[u64] {
+        let groups = cap >> 3;
+        if groups == 0 {
+            return &[];
+        }
+        #[expect(
+            unsafe_code,
+            reason = "borrowing initialized [u64; cap >> 3] ctrl words"
+        )]
+        // SAFETY: `ptr` is a live `ObjTag::FlatMap` with `cap >> 3` initialized `u64` ctrl words.
+        unsafe {
+            std::slice::from_raw_parts(flat_map_ctrl_base(ptr, cap), groups)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn flat_map_slots_and_ctrl_mut_raw(
+        &mut self,
+        ptr: NonNull<RcHeader>,
+        cap: usize,
+    ) -> (&mut [FlatMapSlot], &mut [u64]) {
+        let groups = cap >> 3;
+        if groups == 0 {
+            return (&mut [], &mut []);
+        }
+        #[expect(
+            unsafe_code,
+            reason = "mutably borrowing disjoint [FlatMapSlot; cap] and [u64; cap >> 3] slices"
+        )]
+        // SAFETY: `&mut self` grants exclusive access; slots and ctrl words are disjoint regions.
+        unsafe {
+            (
+                std::slice::from_raw_parts_mut(flat_map_base(ptr), cap),
+                std::slice::from_raw_parts_mut(flat_map_ctrl_base(ptr, cap), groups),
+            )
+        }
+    }
+
     pub(crate) fn init_flat_map_slots_empty(ptr: NonNull<RcHeader>, cap: usize) {
-        #[expect(unsafe_code, reason = "initializing fresh FlatMapSlot array to EMPTY")]
-        // SAFETY: `ptr` reserves `cap` `FlatMapSlot` slots at `+HEADER_SIZE`.
+        #[expect(
+            unsafe_code,
+            reason = "initializing fresh FlatMapSlot array and trailing ctrl words to EMPTY/0"
+        )]
+        // SAFETY: `ptr` reserves `cap` slots followed by `cap >> 3` `u64` control words.
         unsafe {
             let base = flat_map_base(ptr);
             for i in 0..cap {
                 base.add(i).write(FlatMapSlot::EMPTY);
+            }
+            let ctrl = flat_map_ctrl_base(ptr, cap);
+            for g in 0..(cap >> 3) {
+                ctrl.add(g).write(0u64);
             }
         }
     }
@@ -421,77 +478,5 @@ impl RtHeap {
             return Ok(false);
         }
         self.words_eq_inner(a, b)
-    }
-}
-
-#[inline]
-pub(crate) const fn probe_dist(idx: usize, hash: u64, mask: usize) -> usize {
-    idx.wrapping_sub(hash as usize) & mask
-}
-
-/// Displaces `(cur_h, cur_k, cur_v)` into `slots` starting at `(idx, cur_d)`.
-#[inline]
-pub(crate) fn robin_hood_displace_from(
-    slots: &mut [FlatMapSlot],
-    mut idx: usize,
-    mut cur_d: usize,
-    mut cur_h: u64,
-    mut cur_k: Word,
-    mut cur_v: Word,
-) {
-    let mask = slots.len() - 1;
-    loop {
-        let slot = slots[idx];
-        if slot.hash == 0 {
-            slots[idx] = FlatMapSlot {
-                hash: cur_h,
-                key: cur_k,
-                val: cur_v,
-            };
-            return;
-        }
-        let slot_d = probe_dist(idx, slot.hash, mask);
-        if cur_d > slot_d {
-            slots[idx] = FlatMapSlot {
-                hash: cur_h,
-                key: cur_k,
-                val: cur_v,
-            };
-            cur_h = slot.hash;
-            cur_k = slot.key;
-            cur_v = slot.val;
-            cur_d = slot_d;
-        }
-        idx = (idx + 1) & mask;
-        cur_d += 1;
-    }
-}
-
-/// Inserts a distinct `(hash, key, val)` into `slots` (guaranteed to have free space)
-/// using Robin-Hood displacement.
-#[inline]
-pub(crate) fn robin_hood_place_new(
-    slots: &mut [FlatMapSlot],
-    cur_h: u64,
-    cur_k: Word,
-    cur_v: Word,
-) {
-    let idx = (cur_h as usize) & (slots.len() - 1);
-    robin_hood_displace_from(slots, idx, 0, cur_h, cur_k, cur_v);
-}
-
-/// Deletes occupied slot `found_idx` via Robin-Hood backward shift (zero tombstones).
-pub(crate) fn robin_hood_backshift_delete(slots: &mut [FlatMapSlot], found_idx: usize) {
-    let mask = slots.len() - 1;
-    let mut hole = found_idx;
-    loop {
-        let next = (hole + 1) & mask;
-        let next_slot = slots[next];
-        if next_slot.hash == 0 || probe_dist(next, next_slot.hash, mask) == 0 {
-            slots[hole] = FlatMapSlot::EMPTY;
-            return;
-        }
-        slots[hole] = next_slot;
-        hole = next;
     }
 }

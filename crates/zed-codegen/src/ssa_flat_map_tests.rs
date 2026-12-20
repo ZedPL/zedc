@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::slice::from_ref as sref;
+
 use super::*;
 use crate::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
@@ -7,8 +9,8 @@ use zed_num::Int;
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, PrimOp, RegionKind,
-    ZirType, plan_module_rc,
+    ConstVal, DomainSummary, EdgeFact, ElseArm, IntInterval, ModuleBuilder, ParamSpec, PrimOp,
+    RegionKind, ZirType, plan_module_rc,
 };
 
 fn pspecs(facts: &[EdgeFact]) -> Vec<ParamSpec> {
@@ -320,17 +322,11 @@ fn boxed_array_push_and_filter_prealloc_theta_paths() {
     let rem = ep(&mut mb, body, PrimOp::Mod, &[pi, two], &i_f, sp);
     let is_even = ep(&mut mb, body, PrimOp::Eq, &[rem, zero], &b_f, sp);
     let (br_f, bfp) = mb
-        .create_region(
-            RegionKind::GammaBranch,
-            &pspecs(std::slice::from_ref(&arr_s)),
-        )
+        .create_region(RegionKind::GammaBranch, &pspecs(sref(&arr_s)))
         .expect("bf");
     mb.set_region_results(br_f, &[bfp[0]]).expect("bf");
     let (br_t, btp) = mb
-        .create_region(
-            RegionKind::GammaBranch,
-            &pspecs(std::slice::from_ref(&arr_s)),
-        )
+        .create_region(RegionKind::GammaBranch, &pspecs(sref(&arr_s)))
         .expect("bt");
     let (_, sval) = mb
         .emit_const(br_t, ConstVal::Str("ok".to_owned()), s_f, sp)
@@ -340,14 +336,7 @@ fn boxed_array_push_and_filter_prealloc_theta_paths() {
         .expect("push");
     mb.set_region_results(br_t, &[pushed]).expect("bt");
     let (_, gouts) = mb
-        .emit_gamma(
-            body,
-            is_even,
-            &[pout],
-            &[br_f, br_t],
-            std::slice::from_ref(&arr_s),
-            sp,
-        )
+        .emit_gamma(body, is_even, &[pout], &[br_f, br_t], sref(&arr_s), sp)
         .expect("gamma");
     let ni = ep(&mut mb, body, PrimOp::Add, &[pi, one], &i_f, sp);
     let cond = ep(&mut mb, body, PrimOp::Gt, &[lim, ni], &b_f, sp);
@@ -375,10 +364,7 @@ fn boxed_array_push_and_filter_prealloc_theta_paths() {
         .emit_const(r2, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp)
         .expect("c");
     let (bf2, bfp2) = m2
-        .create_region(
-            RegionKind::GammaBranch,
-            &pspecs(std::slice::from_ref(&arr_f)),
-        )
+        .create_region(RegionKind::GammaBranch, &pspecs(sref(&arr_f)))
         .expect("bf");
     let iv2 = ci(&mut m2, bf2, 1, &bounded_i64(0, 10), sp);
     let (_, pf2) = m2
@@ -386,10 +372,7 @@ fn boxed_array_push_and_filter_prealloc_theta_paths() {
         .expect("pf");
     m2.set_region_results(bf2, &[pf2]).expect("bfr");
     let (bt2, _) = m2
-        .create_region(
-            RegionKind::GammaBranch,
-            &pspecs(std::slice::from_ref(&arr_f)),
-        )
+        .create_region(RegionKind::GammaBranch, &pspecs(sref(&arr_f)))
         .expect("bt");
     let (_, sv2) = m2
         .emit_const(
@@ -412,5 +395,88 @@ fn boxed_array_push_and_filter_prealloc_theta_paths() {
     assert_eq!(
         crate::ssa_flat_push::extract_push_kind_from_next(&z2, &opt2, ea2, g2[0]),
         Some(zed_rt::ARRAY_PREALLOC_BOXED)
+    );
+}
+
+#[test]
+fn flat_map_theta_licm_with_gamma_and_nested_theta_aliases() {
+    let (mut it, sp) = (Interner::new(), Span::synthetic());
+    let (i_f, b_f) = (
+        bounded_i64(-1_000_000, 1_000_000),
+        EdgeFact::typed(ZirType::Bool),
+    );
+    let m_ii = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let mut mb = ModuleBuilder::new();
+    let (fid, r, _) = mb
+        .begin_function(it.intern("run_nested_licm"), &[], true, sp)
+        .expect("fn");
+    mb.set_entry(fid);
+    let [z, one, two, ten] = [0, 1, 2, 10].map(|n| ci(&mut mb, r, n, &i_f, sp));
+    let m0 = ep(&mut mb, r, PrimOp::MapMake, &[one, ten], &m_ii, sp);
+    let carried = [i_f.clone(), i_f.clone(), m_ii.clone()];
+    let (outer, op) = mb
+        .create_region(RegionKind::ThetaBody, &pspecs(&carried))
+        .expect("outer");
+    let (oi, oacc, omap) = (op[0], op[1], op[2]);
+    let o_cond = ep(&mut mb, outer, PrimOp::Eq, &[oi, z], &b_f, sp);
+    let brs: Vec<_> = (0..2)
+        .map(|_| {
+            let (br, bp) = mb
+                .create_region(RegionKind::GammaBranch, &pspecs(sref(&m_ii)))
+                .expect("br");
+            let v = ep(&mut mb, br, PrimOp::MapGet, &[bp[0], one], &i_f, sp);
+            mb.set_region_results(br, &[v]).expect("brr");
+            br
+        })
+        .collect();
+    let (_, gouts) = mb
+        .emit_gamma(outer, o_cond, &[omap], &brs, sref(&i_f), sp)
+        .expect("gamma");
+    let nf = it.intern("notFound");
+    let a_f = [EdgeFact::typed(ZirType::Atom(Some(nf))), m_ii.clone()];
+    let (eb, ep_ps) = mb
+        .create_region(RegionKind::ElseBody, &pspecs(sref(&m_ii)))
+        .expect("eb");
+    let ev = ep(&mut mb, eb, PrimOp::MapGet, &[ep_ps[0], one], &i_f, sp);
+    mb.set_region_results(eb, &[ev]).expect("ebr");
+    let (eh, _) = mb
+        .create_region(RegionKind::ElseHandler, &pspecs(&a_f))
+        .expect("eh");
+    mb.set_region_results(eh, &[z]).expect("ehr");
+    let arm = [ElseArm {
+        atom: nf,
+        handler: eh,
+    }];
+    let (_, eo) = mb
+        .emit_else_handle(outer, eb, &arm, None, &[omap], sref(&i_f), sp)
+        .expect("eh");
+    let (inner, ip) = mb
+        .create_region(RegionKind::ThetaBody, &pspecs(&carried))
+        .expect("in");
+    let iv = ep(&mut mb, inner, PrimOp::MapGet, &[ip[2], one], &i_f, sp);
+    let iacc2 = ep(&mut mb, inner, PrimOp::Add, &[ip[1], iv], &i_f, sp);
+    let ic1 = ci(&mut mb, inner, 1, &i_f, sp);
+    let ii2 = ep(&mut mb, inner, PrimOp::Add, &[ip[0], ic1], &i_f, sp);
+    let icond = ep(&mut mb, inner, PrimOp::Lt, &[ii2, two], &b_f, sp);
+    mb.set_region_results(inner, &[icond, ii2, iacc2, ip[2]])
+        .expect("ires");
+    let (_, itouts) = mb
+        .emit_theta(outer, inner, &[z, z, omap], &carried, sp)
+        .expect("it");
+    let s0 = ep(&mut mb, outer, PrimOp::Add, &[oacc, gouts[0]], &i_f, sp);
+    let s1 = ep(&mut mb, outer, PrimOp::Add, &[s0, eo[0]], &i_f, sp);
+    let oacc2 = ep(&mut mb, outer, PrimOp::Add, &[s1, itouts[1]], &i_f, sp);
+    let oc1 = ci(&mut mb, outer, 1, &i_f, sp);
+    let oi2 = ep(&mut mb, outer, PrimOp::Add, &[oi, oc1], &i_f, sp);
+    let ocond2 = ep(&mut mb, outer, PrimOp::Lt, &[oi2, two], &b_f, sp);
+    mb.set_region_results(outer, &[ocond2, oi2, oacc2, omap])
+        .expect("ores");
+    let (_, otouts) = mb
+        .emit_theta(r, outer, &[z, z, m0], &carried, sp)
+        .expect("ot");
+    mb.set_region_results(r, &[otouts[1]]).expect("fres");
+    assert_eq!(
+        run_entry_int(&mb.finish(), &mut it, &["run_nested_licm"]),
+        [80]
     );
 }

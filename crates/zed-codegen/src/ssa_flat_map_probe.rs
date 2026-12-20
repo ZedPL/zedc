@@ -1,9 +1,5 @@
-//! Inline open-addressed linear probe loop, `Theta` preheader `(obj_tag, cap)` LICM,
-//! `MapContains`, and `MapSet` fast paths for [`ObjTag::FlatMap`] (`tag = 22`).
-//!
-//! Preserves canonical `FlatMap` invariants: power-of-two `cap > 0`, zero tombstones
-//! (`slot.hash == 0` terminates probes), cold C-ABI fallback on `HEAP_PTR` key hash
-//! collisions (`SmallString` vs `Rope` equality), non-home inserts, growth, or `rc != 1`.
+//! Inline 8-slot SWAR tag-window probe (`87.5%` load), `Theta` preheader `(obj_tag, cap)`
+//! LICM, `MapContains`, and `MapSet` fast paths for [`ObjTag::FlatMap`] (`tag = 22`).
 
 #![forbid(unsafe_code)]
 
@@ -18,27 +14,17 @@ use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
 use crate::ssa_flat_header_licm::{is_gamma_invariant_carried, resolve_alias};
 use crate::ssa_flat_map::{
-    SLOT_HASH_OFF, SLOT_KEY_PAY_OFF, SLOT_KEY_TAG_OFF, SLOT_SIZE_I64, SLOT_VAL_PAY_OFF,
-    SLOT_VAL_TAG_OFF, call_map_rt_word, emit_key_hash, guard_flat_map_header,
+    SLOT_VAL_PAY_OFF, SLOT_VAL_TAG_OFF, call_map_rt_word, emit_key_hash, guard_flat_map_header,
     guard_flat_map_header_or_hoisted, is_cryptosafe_func,
 };
-use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step};
+use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_TAG_OFF, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_o15b_push::FastPushGuard;
 
-const LOAD_NUM_I64: i64 = 10;
-const LOAD_DEN_I64: i64 = 7;
+#[path = "ssa_flat_map_tag_probe.rs"]
+mod tag_probe;
 
-/// Outcome blocks of an inline open-addressed linear probe over a live non-empty
-/// [`ObjTag::FlatMap`] (`cap > 0`, power-of-two, zero tombstones).
-pub(super) struct ProbeBlocks {
-    /// Reached on exact `(hash, key.tag, key.payload)` match; param 0 = `slot_ptr: I64`.
-    pub(super) hit_blk: Block,
-    /// Reached on first empty slot (`slot.hash == 0`); param 0 = `slot_ptr: I64`.
-    pub(super) empty_blk: Block,
-    /// Home bucket pointer (`slots_base + (hash & (cap - 1)) * 40`).
-    pub(super) start_ptr: Value,
-}
+pub(super) use tag_probe::{emit_probe_flat_map_loop, emit_set_empty_home_insert};
 
 #[derive(Default)]
 struct BodyMapScan {
@@ -236,68 +222,6 @@ pub(crate) fn hoist_theta_flat_maps<M: Module>(
     }
 }
 
-/// Emits an inline open-addressed linear probe loop from `hash & (cap - 1)`.
-///
-/// Branches to `hit_blk(slot_ptr)` on exact `(hash, kt, kp)` match, `empty_blk(slot_ptr)`
-/// on `slot.hash == 0`, or `slow_blk` on a `HEAP_PTR` key hash collision.
-pub(super) fn emit_probe_flat_map_loop(
-    b: &mut FunctionBuilder<'_>,
-    mf: MachMemFlags,
-    mp: Value,
-    cap: Value,
-    hash: Value,
-    (kt, kp): (Value, Value),
-    slow_blk: Block,
-) -> ProbeBlocks {
-    let mask = b.ins().iadd_imm_s(cap, -1);
-    let slot_idx = b.ins().band(hash, mask);
-    let slot_off = b.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
-    let slots_base = b.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
-    let cap_bytes = b.ins().imul_imm_u(cap, SLOT_SIZE_I64);
-    let slots_end = b.ins().iadd(slots_base, cap_bytes);
-    let start_ptr = b.ins().iadd(slots_base, slot_off);
-
-    let [lb, cb, eqb, colb, sb, hit_blk, empty_blk] = std::array::from_fn(|_| b.create_block());
-    for blk in [lb, hit_blk, empty_blk] {
-        b.append_block_param(blk, types::I64);
-    }
-    b.ins().jump(lb, &[BlockArg::Value(start_ptr)]);
-    b.switch_to_block(lb);
-    let slot_ptr = b.block_params(lb)[0];
-    let sp = [BlockArg::Value(slot_ptr)];
-    let s_hash = b.ins().load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
-    let is_empty = b.ins().icmp_imm_s(IntCC::Equal, s_hash, 0);
-    b.ins().brif(is_empty, empty_blk, &sp, cb, &[]);
-    b.switch_to_block(cb);
-    b.seal_block(cb);
-    let h_eq = b.ins().icmp(IntCC::Equal, s_hash, hash);
-    b.ins().brif(h_eq, eqb, &[], sb, &[]);
-    b.switch_to_block(eqb);
-    b.seal_block(eqb);
-    let s_kt = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
-    let s_kp = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
-    let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
-    let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
-    let both_eq = b.ins().band(kt_eq, kp_eq);
-    b.ins().brif(both_eq, hit_blk, &sp, colb, &[]);
-    b.switch_to_block(colb);
-    b.seal_block(colb);
-    let is_heap_key = b.ins().icmp_imm_s(IntCC::Equal, s_kt, tag::HEAP_PTR as i64);
-    b.ins().brif(is_heap_key, slow_blk, &[], sb, &[]);
-    b.switch_to_block(sb);
-    b.seal_block(sb);
-    let next_raw = b.ins().iadd_imm_s(slot_ptr, SLOT_SIZE_I64);
-    let at_end = b.ins().icmp(IntCC::Equal, next_raw, slots_end);
-    let next_ptr = b.ins().select(at_end, slots_base, next_raw);
-    b.ins().jump(lb, &[BlockArg::Value(next_ptr)]);
-    b.seal_block(lb);
-    ProbeBlocks {
-        hit_blk,
-        empty_blk,
-        start_ptr,
-    }
-}
-
 /// Inline `MapContains` fast path for [`ObjTag::FlatMap`] with `Int`, `Atom`, or `SmallString` keys.
 pub(crate) fn emit_flat_map_contains_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -349,45 +273,6 @@ pub(crate) fn emit_flat_map_contains_fast<M: Module>(
     let ps = fl.builder.block_params(merge_blk);
     let (rt, rp) = (ps[0], ps[1]);
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inline empty-home FlatMap insert writes slot fields and updates header len"
-)]
-fn emit_set_empty_home_insert(
-    b: &mut FunctionBuilder<'_>,
-    mf: MachMemFlags,
-    (mt, mp): (Value, Value),
-    cap: Value,
-    hash: Value,
-    (kt, kp): (Value, Value),
-    (vt, vp): (Value, Value),
-    empty_blk: Block,
-    start_ptr: Value,
-    slow_blk: Block,
-    merge_blk: Block,
-) {
-    b.switch_to_block(empty_blk);
-    b.seal_block(empty_blk);
-    let slot_ptr = b.block_params(empty_blk)[0];
-    let is_home = b.ins().icmp(IntCC::Equal, slot_ptr, start_ptr);
-    let len = b.ins().uload32(mf, mp, FLAT_LEN_OFF);
-    let next_len = b.ins().iadd_imm_s(len, 1);
-    let lhs = b.ins().imul_imm_u(next_len, LOAD_NUM_I64);
-    let rhs = b.ins().imul_imm_u(cap, LOAD_DEN_I64);
-    let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, lhs, rhs);
-    let can_insert = b.ins().band(is_home, fits);
-    guard_step(b, can_insert, slow_blk);
-
-    b.ins().store(mf, hash, slot_ptr, SLOT_HASH_OFF);
-    b.ins().store(mf, kt, slot_ptr, SLOT_KEY_TAG_OFF);
-    b.ins().store(mf, kp, slot_ptr, SLOT_KEY_PAY_OFF);
-    b.ins().store(mf, vt, slot_ptr, SLOT_VAL_TAG_OFF);
-    b.ins().store(mf, vp, slot_ptr, SLOT_VAL_PAY_OFF);
-    b.ins().istore32(mf, next_len, mp, FLAT_LEN_OFF);
-    b.ins()
-        .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
 }
 
 fn emit_set_hit_update(
@@ -475,8 +360,7 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
         hash,
         (kt, kp),
         (vt, vp),
-        probe.empty_blk,
-        probe.start_ptr,
+        &probe,
         slow_blk,
         merge_blk,
     );
