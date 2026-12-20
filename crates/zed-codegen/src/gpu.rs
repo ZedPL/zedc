@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod dlpack;
 mod dlpack_codec;
+mod hermetic;
 pub mod ozaki;
 pub mod quant;
 mod schedule;
@@ -10,6 +11,10 @@ mod tiled_cuda;
 mod tiled_plan;
 mod tiled_spirv;
 pub mod vulkan_exec;
+pub use hermetic::{
+    GpuCompileOutcome, GpuIrValidationReport, GpuToolchainStatus, compile_gpu_or_validate_hermetic,
+    probe_gpu_toolchain, validate_gpu_ir_structure,
+};
 
 use crate::{
     AtomTable,
@@ -105,6 +110,11 @@ pub(super) fn lower_gpu_with_stride(
     debug: bool,
     verify: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<(String, usize), MlirLowerError> {
+    if !z.cryptosafe_funcs.is_empty() {
+        return Err(MlirLowerError::Invalid(
+            "cryptosafe module forbids GPU kernel lowering",
+        ));
+    }
     let mut p = graph::program(z, debug)?;
     if verify().map_err(MlirLowerError::Graph)?.as_slice() != include_bytes!("gpu/ozaki2.cert") {
         return Err(MlirLowerError::Invalid(
@@ -126,7 +136,11 @@ pub(super) fn lower_gpu_with_stride(
     }
     let mut s = String::new();
     if target == GpuTarget::Spirv {
-        s.push_str("#version 450\n#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n#pragma STDGL invariant(all)\n");
+        s.push_str(concat!(
+            "#version 450\n",
+            "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n",
+            "#pragma STDGL invariant(all)\n",
+        ));
     }
     let _ = writeln!(
         s,
@@ -150,7 +164,10 @@ pub(super) fn lower_gpu_with_stride(
         s.push_str(&runtime::host(z, names, debug));
         s.push_str(include_str!("gpu/launch.inc"));
     } else {
-        s.push_str("void main(){if(any(notEqual(gl_WorkGroupID,uvec3(0))))return;if(LANE==0){first_nan=-1;used=0;failed=0;}SYNC;compute_program();}\n");
+        s.push_str(concat!(
+            "void main(){if(any(notEqual(gl_WorkGroupID,uvec3(0))))return;",
+            "if(LANE==0){first_nan=-1;used=0;failed=0;}SYNC;compute_program();}\n",
+        ));
     }
     Ok((s, stride))
 }
@@ -212,12 +229,20 @@ pub fn compile_gpu(
     verify: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<(), MlirLowerError> {
     let src = lower_gpu(z, names, atoms, target, debug, verify)?;
+    compile_gpu_source(target, &src, path)
+}
+
+pub(super) fn compile_gpu_source(
+    target: GpuTarget,
+    src: &str,
+    path: &Path,
+) -> Result<(), MlirLowerError> {
     let tmp = Scratch::for_output(path)?;
     let source = match target {
         GpuTarget::Cuda => "program.cu",
         GpuTarget::Spirv => "program.comp",
     };
-    tmp.write(source, &src)?;
+    tmp.write(source, src)?;
     match target {
         GpuTarget::Cuda => {
             let nvcc = cuda_compiler_path();

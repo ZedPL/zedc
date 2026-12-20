@@ -44,7 +44,8 @@ double zed_ieee_add64(double a, double b) {
     return r;
 }
 double zed_ieee_sub64(double a, double b) {
-    return zed_ieee_add64(a, int64BitsToDouble(int64_t(uint64_t(doubleBitsToInt64(b)) ^ 0x8000000000000000UL)));
+    uint64_t neg_b = uint64_t(doubleBitsToInt64(b)) ^ 0x8000000000000000UL;
+    return zed_ieee_add64(a, int64BitsToDouble(int64_t(neg_b)));
 }
 double zed_ieee_mul64(double a, double b) {
     uint64_t ab = uint64_t(doubleBitsToInt64(a)), bb = uint64_t(doubleBitsToInt64(b));

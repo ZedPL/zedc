@@ -154,18 +154,18 @@ impl SimdKernelPlan {
             if self.is_cryptosafe && elem.is_float() {
                 return Err(SimdLowerError::CryptosafeFloatForbidden { elem });
             }
-            if profile.simd_lane_bits == 0 {
-                return Err(SimdLowerError::TargetBlocker {
-                    target: self.target,
-                    feature: "native_simd",
-                    reason: "target has simd_lane_bits == 0",
-                });
-            }
             if elem.is_float() && !profile.has_hw_fpu {
                 return Err(SimdLowerError::TargetBlocker {
                     target: self.target,
                     feature: "hw_fpu",
                     reason: "target lacks hardware FPU for float SIMD",
+                });
+            }
+            if profile.simd_lane_bits == 0 {
+                return Err(SimdLowerError::TargetBlocker {
+                    target: self.target,
+                    feature: "native_simd",
+                    reason: "target has simd_lane_bits == 0",
                 });
             }
             if elem == SimdElem::F64 && !profile.supports_f64 {
@@ -185,7 +185,10 @@ impl SimdKernelPlan {
             });
         }
         match self.op {
-            SimdKernelOp::SlpPackedBinOp { elem, lanes, .. } => {
+            SimdKernelOp::SlpPackedBinOp { elem, op, lanes } => {
+                if !op.supports_elem(elem) {
+                    return Err(SimdLowerError::UnsupportedVecBinOp { elem, op });
+                }
                 let min_lanes = elem.lanes_128() as u8;
                 if !matches!(lanes, 2 | 4 | 8) || lanes < min_lanes || (lanes % min_lanes) != 0 {
                     return Err(SimdLowerError::InvalidSlpLanes { elem, lanes });
@@ -231,4 +234,107 @@ pub struct SimdCodegenInspection {
     pub has_hw_div_op: bool,
     /// `true` iff CLIF contains single-branch unsigned comparison (`icmp ult`).
     pub has_unsigned_bounds_cmp: bool,
+}
+
+#[cfg(test)]
+mod plan_cov_tests {
+    use super::*;
+    use crate::simd::types::{FastDivParams, SimdVecBinOp};
+
+    #[test]
+    fn validate_all_target_and_layout_blockers() {
+        let dot_f64 = SimdKernelOp::DotProduct {
+            elem: SimdElem::F64,
+        };
+        let dot_f32 = SimdKernelOp::DotProduct {
+            elem: SimdElem::F32,
+        };
+        let dot_i64 = SimdKernelOp::DotProduct {
+            elem: SimdElem::I64,
+        };
+        assert!(matches!(
+            SimdKernelPlan::new("na", TargetKind::X86_64Avx2, dot_f64, false, false),
+            Err(SimdLowerError::NonAffineSwizzleBlocked)
+        ));
+        assert!(matches!(
+            SimdKernelPlan::new("cs", TargetKind::X86_64Avx2, dot_f64, true, true),
+            Err(SimdLowerError::CryptosafeFloatForbidden { .. })
+        ));
+        assert!(matches!(
+            SimdKernelPlan::new("fpu", TargetKind::McuCortexM, dot_f32, false, true),
+            Err(SimdLowerError::TargetBlocker {
+                feature: "hw_fpu",
+                ..
+            })
+        ));
+        assert!(matches!(
+            SimdKernelPlan::new("nosimd", TargetKind::WasmScalar, dot_i64, false, true),
+            Err(SimdLowerError::TargetBlocker {
+                feature: "native_simd",
+                ..
+            })
+        ));
+        assert!(matches!(
+            SimdKernelPlan::new("nof64", TargetKind::GpuMetal, dot_f64, false, true),
+            Err(SimdLowerError::TargetBlocker {
+                feature: "native_f64",
+                ..
+            })
+        ));
+        let evl_op = SimdKernelOp::MapAffine {
+            elem: SimdElem::F64,
+            scale_bits: 1.0_f64.to_bits(),
+            bias_bits: 0.0_f64.to_bits(),
+            tail: SimdTailMode::EvlPredicated,
+        };
+        assert!(matches!(
+            SimdKernelPlan::new("noevl", TargetKind::X86_64Avx2, evl_op, false, true),
+            Err(SimdLowerError::TargetBlocker {
+                feature: "evl_predication",
+                ..
+            })
+        ));
+        let bad_lanes = SimdKernelOp::SlpPackedBinOp {
+            elem: SimdElem::F64,
+            op: SimdVecBinOp::Add,
+            lanes: 3,
+        };
+        assert!(matches!(
+            SimdKernelPlan::new("badl", TargetKind::X86_64Avx2, bad_lanes, false, true),
+            Err(SimdLowerError::InvalidSlpLanes { .. })
+        ));
+        let wide_slp = SimdKernelOp::SlpPackedBinOp {
+            elem: SimdElem::F64,
+            op: SimdVecBinOp::Add,
+            lanes: 4,
+        };
+        assert!(matches!(
+            SimdKernelPlan::new("wide", TargetKind::Arm64Neon, wide_slp, false, true),
+            Err(SimdLowerError::TargetBlocker {
+                feature: "simd_width",
+                ..
+            })
+        ));
+        let params = FastDivParams::compute(7).expect("fd");
+        let mut p = SimdKernelPlan::new(
+            "fd",
+            TargetKind::X86_64Avx2,
+            SimdKernelOp::FastDivLoop { params },
+            false,
+            true,
+        )
+        .expect("plan");
+        p.op = SimdKernelOp::FastDivLoop {
+            params: FastDivParams {
+                divisor: 0,
+                magic_mul: 0,
+                is_power_of_two: false,
+                pow2_shift: 0,
+                post_shift: 0,
+                bias_quot: 0,
+                bias_rem: 0,
+            },
+        };
+        assert!(p.validate().is_err());
+    }
 }

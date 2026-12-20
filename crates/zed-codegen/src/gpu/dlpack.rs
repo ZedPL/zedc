@@ -208,7 +208,8 @@ pub struct DlAbiLayout {
     pub managed_size_align: (usize, usize),
     /// Exact byte offsets of `DLTensor` fields: `(data, device, ndim, dtype, shape, strides, byte_offset)`.
     pub tensor_field_offsets: [usize; 7],
-    /// Exact byte offsets of `DLManagedTensorVersioned` fields: `(version, manager_ctx, deleter, flags, dl_tensor)`.
+    /// Exact byte offsets of `DLManagedTensorVersioned` fields:
+    /// `(version, manager_ctx, deleter, flags, dl_tensor)`.
     pub managed_field_offsets: [usize; 5],
 }
 

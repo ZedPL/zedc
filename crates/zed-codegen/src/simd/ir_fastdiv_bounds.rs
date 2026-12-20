@@ -201,6 +201,10 @@ pub(crate) fn build_slp_packed_ir(
             SimdVecBinOp::Add => emit_add(&mut b, elem, va, vb),
             SimdVecBinOp::Sub => emit_sub(&mut b, elem, va, vb),
             SimdVecBinOp::Mul => emit_mul(&mut b, elem, va, vb),
+            SimdVecBinOp::Div => b.ins().fdiv(va, vb),
+            SimdVecBinOp::BitAnd => b.ins().band(va, vb),
+            SimdVecBinOp::BitOr => b.ins().bor(va, vb),
+            SimdVecBinOp::BitXor => b.ins().bxor(va, vb),
         };
         b.ins().store(simd_unaligned_mem(), vr, out, byte_off);
     }

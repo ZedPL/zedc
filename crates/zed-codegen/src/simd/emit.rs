@@ -268,3 +268,66 @@ pub fn inspect_simd_kernel_codegen(
 ) -> Result<SimdCodegenInspection, SimdLowerError> {
     inspect_simd_kernel_codegen_with_isa(plan, host_isa(opt)?)
 }
+
+#[cfg(test)]
+mod emit_cov_tests {
+    use super::*;
+    use crate::simd::types::SimdElem;
+    use crate::strategy::TargetKind;
+
+    #[test]
+    fn hw_div_mnemonic_detector_and_invalid_plan_paths() -> Result<(), Box<dyn std::error::Error>> {
+        for clif in [
+            "v1 = i64 sdiv v0, v2",
+            "v1 = i64 udiv v0, v2",
+            "v1 = i64 srem v0, v2",
+            "v1 = i64 urem v0, v2",
+            "v1 = sdiv.i64 v0, v2",
+            "v1 = udiv.i64 v0, v2",
+            "v1 = srem.i64 v0, v2",
+            "v1 = urem.i64 v0, v2",
+        ] {
+            assert!(contains_hw_div_mnemonic(clif, "mov rax, rbx"));
+        }
+        for vcode in [
+            "idiv rax",
+            "idivq rcx",
+            "idivl ecx",
+            "idivw cx",
+            "idivb cl",
+            "div rax",
+            "divq rcx",
+            "divl ecx",
+            "divw cx",
+            "divb cl",
+            "sdiv x0",
+            "udiv x0",
+        ] {
+            assert!(contains_hw_div_mnemonic("v1 = iadd v0, v2", vcode));
+        }
+        assert!(!contains_hw_div_mnemonic(
+            "v1 = iadd v0, v2",
+            "add rax, rbx"
+        ));
+
+        let mut plan = SimdKernelPlan::new(
+            "emit_ok",
+            TargetKind::X86_64Avx2,
+            SimdKernelOp::DotProduct {
+                elem: SimdElem::I64,
+            },
+            false,
+            true,
+        )?;
+        let compiled = compile_simd_kernel_jit(&plan, OptLevel::Speed)?;
+        assert_eq!(compiled.symbol(), "emit_ok");
+        assert_eq!(compiled.plan().symbol, "emit_ok");
+        assert!(!compiled.entry_ptr().is_null());
+
+        plan.symbol.clear();
+        assert!(compile_simd_kernel_jit(&plan, OptLevel::Speed).is_err());
+        assert!(emit_simd_kernel_object(&plan, OptLevel::Speed).is_err());
+        assert!(inspect_simd_kernel_codegen(&plan, OptLevel::Speed).is_err());
+        Ok(())
+    }
+}

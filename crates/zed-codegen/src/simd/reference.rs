@@ -167,6 +167,10 @@ pub fn eval_slp_ref_f64(op: SimdVecBinOp, lhs: &[f64], rhs: &[f64], out: &mut [f
             SimdVecBinOp::Add => a + b,
             SimdVecBinOp::Sub => a - b,
             SimdVecBinOp::Mul => a * b,
+            SimdVecBinOp::Div => a / b,
+            SimdVecBinOp::BitAnd => f64::from_bits(a.to_bits() & b.to_bits()),
+            SimdVecBinOp::BitOr => f64::from_bits(a.to_bits() | b.to_bits()),
+            SimdVecBinOp::BitXor => f64::from_bits(a.to_bits() ^ b.to_bits()),
         };
     }
 }
@@ -178,6 +182,10 @@ pub fn eval_slp_ref_f32(op: SimdVecBinOp, lhs: &[f32], rhs: &[f32], out: &mut [f
             SimdVecBinOp::Add => a + b,
             SimdVecBinOp::Sub => a - b,
             SimdVecBinOp::Mul => a * b,
+            SimdVecBinOp::Div => a / b,
+            SimdVecBinOp::BitAnd => f32::from_bits(a.to_bits() & b.to_bits()),
+            SimdVecBinOp::BitOr => f32::from_bits(a.to_bits() | b.to_bits()),
+            SimdVecBinOp::BitXor => f32::from_bits(a.to_bits() ^ b.to_bits()),
         };
     }
 }
@@ -189,6 +197,10 @@ pub fn eval_slp_ref_i64(op: SimdVecBinOp, lhs: &[i64], rhs: &[i64], out: &mut [i
             SimdVecBinOp::Add => a.wrapping_add(b),
             SimdVecBinOp::Sub => a.wrapping_sub(b),
             SimdVecBinOp::Mul => a.wrapping_mul(b),
+            SimdVecBinOp::Div => a.checked_div(b).unwrap_or(0),
+            SimdVecBinOp::BitAnd => a & b,
+            SimdVecBinOp::BitOr => a | b,
+            SimdVecBinOp::BitXor => a ^ b,
         };
     }
 }
@@ -200,6 +212,10 @@ pub fn eval_slp_ref_i32(op: SimdVecBinOp, lhs: &[i32], rhs: &[i32], out: &mut [i
             SimdVecBinOp::Add => a.wrapping_add(b),
             SimdVecBinOp::Sub => a.wrapping_sub(b),
             SimdVecBinOp::Mul => a.wrapping_mul(b),
+            SimdVecBinOp::Div => a.checked_div(b).unwrap_or(0),
+            SimdVecBinOp::BitAnd => a & b,
+            SimdVecBinOp::BitOr => a | b,
+            SimdVecBinOp::BitXor => a ^ b,
         };
     }
 }

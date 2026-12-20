@@ -108,6 +108,14 @@ pub enum SimdVecBinOp {
     Sub,
     /// Elementwise multiplication (`fmul` / `imul`).
     Mul,
+    /// Elementwise strict IEEE-754 floating-point division (`fdiv`; `f64x2`/`f32x4` only).
+    Div,
+    /// Elementwise bitwise AND (`band`; `i64x2`/`i32x4` only, constant-time safe).
+    BitAnd,
+    /// Elementwise bitwise OR (`bor`; `i64x2`/`i32x4` only, constant-time safe).
+    BitOr,
+    /// Elementwise bitwise XOR (`bxor`; `i64x2`/`i32x4` only, constant-time safe).
+    BitXor,
 }
 
 impl SimdVecBinOp {
@@ -119,6 +127,24 @@ impl SimdVecBinOp {
             Self::Add => 1,
             Self::Sub => 2,
             Self::Mul => 3,
+            Self::Div => 4,
+            Self::BitAnd => 5,
+            Self::BitOr => 6,
+            Self::BitXor => 7,
+        }
+    }
+
+    /// Returns `true` iff `self` is sound for lane element `elem`.
+    ///
+    /// Float-only `Div` is rejected on integer lanes (preventing trapping integer division
+    /// in favor of [`SimdKernelOp::FastDivLoop`]); bitwise ops are restricted to integer lanes.
+    #[inline]
+    #[must_use]
+    pub const fn supports_elem(self, elem: SimdElem) -> bool {
+        match self {
+            Self::Add | Self::Sub | Self::Mul => true,
+            Self::Div => elem.is_float(),
+            Self::BitAnd | Self::BitOr | Self::BitXor => !elem.is_float(),
         }
     }
 }
@@ -402,6 +428,14 @@ pub enum SimdLowerError {
         elem: SimdElem,
         /// Rejected lane count.
         lanes: u8,
+    },
+    /// Vector binary op is incompatible with the lane element carrier.
+    #[error("SIMD vector op {op:?} is unsupported for element {elem:?}")]
+    UnsupportedVecBinOp {
+        /// Element carrier.
+        elem: SimdElem,
+        /// Rejected vector binary operation.
+        op: SimdVecBinOp,
     },
     /// Runtime caller invoked a kernel with mismatched op variant or mismatched slice lengths.
     #[error("SIMD kernel execution argument mismatch: {reason}")]

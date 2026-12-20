@@ -239,7 +239,12 @@ fn control(
         Inst::Return(r) => {
             let _ = writeln!(
                 s,
-                "if(depth==0){{if(lane==0)answer=regs[base+{r}];pc=-1;}}else{{depth--;if(lane==0)regs[dest[depth]]=regs[base+{r}];base-=STRIDE;pc=retpc[depth];}}"
+                concat!(
+                    "if(depth==0){{if(lane==0)answer=regs[base+{r}];pc=-1;}}",
+                    "else{{depth--;if(lane==0)regs[dest[depth]]=regs[base+{r}];",
+                    "base-=STRIDE;pc=retpc[depth];}}",
+                ),
+                r = r
             );
         }
         Inst::Trace(r, id) => {

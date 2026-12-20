@@ -95,7 +95,10 @@ fn format_zir_vulkan_host_source(
          using I = long long;\n\
          struct alignas(16) W {{ I x; I y; }};\n\
          static double d64(I x) {{ double d; std::memcpy(&d, &x, sizeof(d)); return d; }}\n\
-         static float d32(I x) {{ unsigned u = static_cast<unsigned>(x); float f; std::memcpy(&f, &u, sizeof(f)); return f; }}\n\
+         static float d32(I x) {{\n\
+           unsigned u = static_cast<unsigned>(x); float f;\n\
+           std::memcpy(&f, &u, sizeof(f)); return f;\n\
+         }}\n\
          #define D64(v) d64(v)\n\
          #define D32(v) d32(v)\n\
          struct VkState {{\n\
@@ -135,22 +138,35 @@ fn push_embedded_spv_words(out: &mut String, spv_bytes: &[u8]) {
     out.push_str("\n};\n");
 }
 
-fn build_spv_and_runner(
-    tmp: &Scratch,
-    z: &ZirModule,
-    names: &Interner,
+struct VulkanBuildCtx<'a> {
+    z: &'a ZirModule,
+    names: &'a Interner,
     atoms: AtomTable,
     debug: bool,
+    cxx_bin: &'a str,
+}
+
+fn build_spv_and_runner_with(
+    tmp: &Scratch,
+    ctx: &VulkanBuildCtx<'_>,
     verify: impl FnOnce() -> Result<Vec<u8>, String>,
+    compile_spv: impl FnOnce(&Scratch, &str, &str) -> Result<(), MlirLowerError>,
 ) -> Result<(), MlirLowerError> {
-    let (glsl, stride) = lower_gpu_with_stride(z, names, atoms, GpuTarget::Spirv, debug, verify)?;
+    let (glsl, stride) = lower_gpu_with_stride(
+        ctx.z,
+        ctx.names,
+        ctx.atoms,
+        GpuTarget::Spirv,
+        ctx.debug,
+        verify,
+    )?;
     tmp.write("program.comp", &glsl)?;
-    compile_glsl_to_spv(tmp, "program.comp", "shader.spv")?;
+    compile_spv(tmp, "program.comp", "shader.spv")?;
     let spv_bytes = fs::read(tmp.0.join("shader.spv"))?;
-    let host_cpp = format_zir_vulkan_host_source(z, names, debug, stride, &spv_bytes);
+    let host_cpp = format_zir_vulkan_host_source(ctx.z, ctx.names, ctx.debug, stride, &spv_bytes);
     tmp.write("runner.cpp", &host_cpp)?;
     tmp.tool(
-        "c++",
+        ctx.cxx_bin,
         &[
             "-std=c++17",
             "-O2",
@@ -172,8 +188,24 @@ pub fn compile_zir_vulkan_runner(
     runner_out: &Path,
     verify: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<(), MlirLowerError> {
+    let ctx = VulkanBuildCtx {
+        z,
+        names,
+        atoms,
+        debug,
+        cxx_bin: "c++",
+    };
+    compile_zir_vulkan_runner_with(&ctx, runner_out, verify, compile_glsl_to_spv)
+}
+
+fn compile_zir_vulkan_runner_with(
+    ctx: &VulkanBuildCtx<'_>,
+    runner_out: &Path,
+    verify: impl FnOnce() -> Result<Vec<u8>, String>,
+    compile_spv: impl FnOnce(&Scratch, &str, &str) -> Result<(), MlirLowerError>,
+) -> Result<(), MlirLowerError> {
     let tmp = Scratch::for_output(runner_out)?;
-    build_spv_and_runner(&tmp, z, names, atoms, debug, verify)?;
+    build_spv_and_runner_with(&tmp, ctx, verify, compile_spv)?;
     tmp.publish(runner_out)
 }
 
@@ -187,8 +219,24 @@ pub fn compile_spirv_with_launcher(
     spv_out: &Path,
     verify: impl FnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<PathBuf, MlirLowerError> {
+    let ctx = VulkanBuildCtx {
+        z,
+        names,
+        atoms,
+        debug,
+        cxx_bin: "c++",
+    };
+    compile_spirv_with_launcher_with(&ctx, spv_out, verify, compile_glsl_to_spv)
+}
+
+fn compile_spirv_with_launcher_with(
+    ctx: &VulkanBuildCtx<'_>,
+    spv_out: &Path,
+    verify: impl FnOnce() -> Result<Vec<u8>, String>,
+    compile_spv: impl FnOnce(&Scratch, &str, &str) -> Result<(), MlirLowerError>,
+) -> Result<PathBuf, MlirLowerError> {
     let tmp = Scratch::for_output(spv_out)?;
-    build_spv_and_runner(&tmp, z, names, atoms, debug, verify)?;
+    build_spv_and_runner_with(&tmp, ctx, verify, compile_spv)?;
     let launcher_out = vulkan_launcher_path(spv_out);
     fs::rename(tmp.0.join("shader.spv"), spv_out)?;
     fs::rename(tmp.0.join("artifact"), &launcher_out)?;
@@ -200,10 +248,18 @@ pub fn compile_multiblock_vulkan_runner(
     c_src: &str,
     out_path: &Path,
 ) -> Result<(), MlirLowerError> {
+    compile_multiblock_vulkan_runner_with(c_src, out_path, "cc")
+}
+
+fn compile_multiblock_vulkan_runner_with(
+    c_src: &str,
+    out_path: &Path,
+    cc_bin: &str,
+) -> Result<(), MlirLowerError> {
     let tmp = Scratch::for_output(out_path)?;
     tmp.write("vk_host.c", c_src)?;
     tmp.tool(
-        "cc",
+        cc_bin,
         &["-O2", "vk_host.c", "-lvulkan", "-lm", "-o", "artifact"],
     )?;
     tmp.publish(out_path)
@@ -230,5 +286,64 @@ mod tests {
         let mut out = String::new();
         push_embedded_spv_words(&mut out, &fake);
         assert!(out.contains("0x07230203u"));
+
+        let dir = std::env::temp_dir().join("zed_vk_exec_unit_cov");
+        let _ = fs::create_dir_all(&dir);
+        let mock_cc = dir.join("mock_cc.sh");
+        assert!(fs::write(&mock_cc, "#!/bin/sh\necho ok > artifact\n").is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert!(fs::set_permissions(&mock_cc, fs::Permissions::from_mode(0o755)).is_ok());
+        }
+        let cc_str = mock_cc.to_string_lossy().into_owned();
+        assert!(
+            compile_multiblock_vulkan_runner_with(
+                "int main(){return 0;}",
+                &dir.join("mb.bin"),
+                &cc_str
+            )
+            .is_ok()
+        );
+
+        let mut names = Interner::new();
+        let mut b = zed_zir::ModuleBuilder::new();
+        let main_sym = names.intern("main");
+        let Ok((f, r, _)) = b.begin_function(main_sym, &[], true, zed_span::Span::synthetic())
+        else {
+            return;
+        };
+        let Ok((_, c)) = b.emit_const(
+            r,
+            zed_zir::ConstVal::Int(42i64.into()),
+            zed_zir::EdgeFact::typed(zed_zir::ZirType::Int),
+            zed_span::Span::synthetic(),
+        ) else {
+            return;
+        };
+        if b.set_region_results(r, &[c]).is_err() {
+            return;
+        }
+        b.set_entry(f);
+        let z = b.finish();
+        let cert = || Ok(include_bytes!("ozaki2.cert").to_vec());
+        let fake_spv = |tmp: &Scratch, _: &str, out_name: &str| -> Result<(), MlirLowerError> {
+            fs::write(tmp.0.join(out_name), fake)?;
+            Ok(())
+        };
+        let ctx = VulkanBuildCtx {
+            z: &z,
+            names: &names,
+            atoms: AtomTable::default(),
+            debug: false,
+            cxx_bin: &cc_str,
+        };
+        assert!(
+            compile_zir_vulkan_runner_with(&ctx, &dir.join("runner.bin"), cert, fake_spv).is_ok()
+        );
+        let spv_path = dir.join("out.spv");
+        let launcher = compile_spirv_with_launcher_with(&ctx, &spv_path, cert, fake_spv);
+        assert!(launcher.is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

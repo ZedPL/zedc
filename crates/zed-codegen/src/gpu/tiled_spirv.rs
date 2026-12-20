@@ -184,7 +184,8 @@ pub(super) fn emit_spv_mxfp8_dequant(spec: &TiledKernelSpec) -> String {
          layout(push_constant) uniform Params {{ uint num_blocks; }} params;\n\
          {GLSL_FP8_DECODE}\
          float decode_e8m0(uint b) {{\n\
-           return (b == 255u) ? uintBitsToFloat(0x7FC00000u) : ((b == 0u) ? uintBitsToFloat(0x00400000u) : uintBitsToFloat(b << 23u));\n\
+           if (b == 255u) return uintBitsToFloat(0x7FC00000u);\n\
+           return (b == 0u) ? uintBitsToFloat(0x00400000u) : uintBitsToFloat(b << 23u);\n\
          }}\n\
          void main() {{\n\
            uint gid = gl_WorkGroupID.x * {rx}u + gl_LocalInvocationID.x;\n\

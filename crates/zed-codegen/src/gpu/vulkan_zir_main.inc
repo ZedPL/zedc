@@ -165,7 +165,8 @@ int main(int argc, char** argv) {
   VkDescriptorSet ds = VK_NULL_HANDLE;
   VkCommandPool cp = VK_NULL_HANDLE;
   VkCommandBuffer cb = VK_NULL_HANDLE;
-  if (!vk_ok(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl), "vkCreateDescriptorSetLayout")) return 2;
+  if (!vk_ok(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl),
+             "vkCreateDescriptorSetLayout")) return 2;
   VkPipelineLayoutCreateInfo plci{};
   plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
   plci.setLayoutCount = 1;
@@ -178,7 +179,8 @@ int main(int argc, char** argv) {
   cpci.stage.module = sm;
   cpci.stage.pName = "main";
   cpci.layout = pl;
-  if (!vk_ok(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe), "vkCreateComputePipelines")) return 2;
+  if (!vk_ok(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe),
+             "vkCreateComputePipelines")) return 2;
   VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
   VkDescriptorPoolCreateInfo dpci{};
   dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
