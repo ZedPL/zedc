@@ -3,24 +3,18 @@
 //! Mirrors: crates/zed-codegen/src/ssa_loop_prealloc.rs
 
 import codegen.s2_core.abi.{ValRepr};
+import codegen.proof_opts.{ModuleOptPlan, module_opt_repr};
 import rt.flat_vec_prealloc.{array_prealloc_boxed, array_prealloc_flat_f64, array_prealloc_flat_i64};
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 /// Describes one empty-array loop builder eligible for entry-time capacity preallocation.
-///
-/// ## Fields
-/// - [slot]: `Theta` loop-carried state slot index (`0`-based).
-/// - [kind]: Preallocation kind (`0` = `FlatI64`, `1` = `FlatF64`, `2` = boxed `Array`).
-/// - [bound_slot]: Loop-invariant `Theta` slot holding the upper trip bound (`n`), or `-1`.
-/// - [inclusive]: `true` when the loop guard is `i <= n` (capacity `n + 1`), `false` for `i < n`.
 struct LoopBuilderPlan { slot: int, kind: int, bound_slot: int, inclusive: bool }
 
+/// Detected `Theta` induction variable and loop-invariant upper bound (`InductionInfo`).
+struct ThetaInductionInfo { iv_slot: int, iv_param: ValueId, bound_vid: ValueId, inclusive: bool }
+
 /// Classifies the preallocation kind for an `ArrayPush` element representation.
-///
-/// ## Params
-/// - [elem_repr]: Lowered SSA value representation of the pushed element.
-///
-/// ## Returns
-/// `0` (`FlatI64`), `1` (`FlatF64`), or `2` (boxed `Array`).
 prealloc_kind_for_repr(elem_repr: ValRepr) -> int {
   match elem_repr {
     #unboxedI64 -> array_prealloc_flat_i64(),
@@ -30,31 +24,239 @@ prealloc_kind_for_repr(elem_repr: ValRepr) -> int {
 }
 
 /// Computes the requested initial capacity from a loop upper bound [bound] and inclusivity flag.
-///
-/// ## Params
-/// - [bound]: Runtime value of the loop-invariant upper bound `n`.
-/// - [inclusive]: `true` for `i <= n`, `false` for `i < n`.
-///
-/// ## Returns
-/// Non-negative requested capacity (`0` when `bound < 0` or `bound == 0 && !inclusive`).
 compute_prealloc_cap(bound: int, inclusive: bool) -> int {
   if inclusive { if bound < 0 { 0 } else { bound + 1 } } else { if bound <= 0 { 0 } else { bound } }
 }
 
 /// Returns `true` when an index `i` driven by a `0..seq.len` induction loop (`step == 1`, initial `0`,
 /// strictly `< seq.len`) is guaranteed in-bounds on every iteration.
-///
-/// ## Params
-/// - [init_val]: Compile-time initial value of the induction variable.
-/// - [step_val]: Compile-time additive step per iteration.
-/// - [strict_lt_len]: `true` when the continuation guard is `i < seq.len`.
-/// - [entry_guarded]: `true` when the loop is entered only if `0 < seq.len`.
-///
-/// ## Returns
-/// `true` if bounds checks on `seq[i]` may be soundly elided.
 can_elide_theta_index_bounds(
   init_val: int,
   step_val: int,
   strict_lt_len: bool,
   entry_guarded: bool,
 ) -> bool = init_val == 0 && step_val == 1 && strict_lt_len && entry_guarded;
+
+/// Returns the producing [NodeId] of [vid] in [zir], if it originates from a node output.
+origin_node(zir: ZirModule, vid: ValueId) -> #none | #some(NodeId) {
+  if vid < 0 || vid >= zir.values.len { #none } else {
+    match zir.values[vid].origin { #nodeOutput(nid, _) -> #some(nid), _ -> #none }
+  }
+}
+
+/// Returns the compile-time integer constant value of [vid] in [zir], if any.
+const_i64_of(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
+  match origin_node(zir, vid) {
+    #none -> #none,
+    #some(nid) -> if nid >= 0 && nid < zir.nodes.len {
+      match zir.nodes[nid].kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) { #some(#int(n)) -> #some(n), _ -> #none },
+        _ -> #none,
+      }
+    } else { #none },
+  }
+}
+
+/// Returns `true` iff [next_vid] computes `iv_param + 1` or `1 + iv_param`.
+is_inc_by_one(zir: ZirModule, iv_param: ValueId, next_vid: ValueId) -> bool {
+  match origin_node(zir, next_vid) {
+    #none -> false,
+    #some(nid) -> if nid >= 0 && nid < zir.nodes.len {
+      is_add = match zir.nodes[nid].kind { #prim(#add) -> true, _ -> false };
+      if !is_add { false } else {
+        ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        if ins.len != 2 { false } else {
+          a_is_one = match const_i64_of(zir, ins[0]) { #some(n) -> n == 1, #none -> false };
+          b_is_one = match const_i64_of(zir, ins[1]) { #some(n) -> n == 1, #none -> false };
+          ins[0] == iv_param && b_is_one || ins[1] == iv_param && a_is_one
+        }
+      }
+    } else { false },
+  }
+}
+
+/// Returns `true` iff [vid] originates from an empty `ArrayMake()` node with 0 inputs.
+is_empty_array_origin(zir: ZirModule, vid: ValueId) -> bool {
+  match origin_node(zir, vid) {
+    #none -> false,
+    #some(nid) -> if nid >= 0 && nid < zir.nodes.len {
+      is_make = match zir.nodes[nid].kind { #prim(#arrayMake) -> true, _ -> false };
+      if !is_make { false } else {
+        ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        ins.len == 0
+      }
+    } else { false },
+  }
+}
+
+/// Returns the owning sequence [ValueId] if [len_vid] is `ArrayLen(seq)` or `StrByteLen(seq)` or
+/// `BytesLen(seq)`.
+len_owner_seq(zir: ZirModule, len_vid: ValueId) -> #none | #some(ValueId) {
+  match origin_node(zir, len_vid) {
+    #none -> #none,
+    #some(nid) -> if nid >= 0 && nid < zir.nodes.len {
+      is_len = match zir.nodes[nid].kind {
+        #prim(#arrayLen) -> true,
+        #prim(#strByteLen) -> true,
+        #prim(#bytesLen) -> true,
+        _ -> false,
+      };
+      if !is_len { #none } else {
+        ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        if ins.len >= 1 then #some(ins[0]) else #none
+      }
+    } else { #none },
+  }
+}
+
+/// Detects a standard `0..bound` (or `0..=bound`) induction pattern in `Theta` [body].
+detect_theta_induction(zir: ZirModule, body: RegionId) -> #none | #some(ThetaInductionInfo) {
+  if body < 0 || body >= zir.regions.len { #none } else {
+    reg = zir.regions[body];
+    if reg.results.len < 1 || reg.results.len != reg.params.len + 1 { #none } else {
+      cond_vid = reg.results[0];
+      nexts: [ValueId] = reg.results.slice(1, reg.results.len);
+      match origin_node(zir, cond_vid) {
+        #none -> #none,
+        #some(cnid) -> if cnid >= 0 && cnid < zir.nodes.len {
+          incl_opt: #none | #some(bool) = match zir.nodes[cnid].kind {
+            #prim(#lt) -> #some(false),
+            #prim(#le) -> #some(true),
+            _ -> #none,
+          };
+          match incl_opt {
+            #none -> #none,
+            #some(inclusive) -> {
+              ins: [ValueId] = match zir_node_inputs(zir, cnid) { #none -> [], #some(xs) -> xs };
+              if ins.len < 2 { #none } else {
+                lhs = ins[0];
+                rhs = ins[1];
+                iv_slot = loop i {
+                  initial .found = -1;
+                  while i < reg.params.len && i < nexts.len && found < 0;
+                  if (nexts[i] == lhs || reg.params[i] == lhs)
+                    && is_inc_by_one(zir, reg.params[i], nexts[i]) {
+                    found' = i;
+                  };
+                }.found;
+                if iv_slot >= 0 && iv_slot < reg.params.len {
+                  #some(
+                    ThetaInductionInfo(iv_slot:, iv_param: reg.params[iv_slot], bound_vid: rhs, inclusive:),
+                  )
+                } else { #none }
+              }
+            },
+          }
+        } else { #none },
+      }
+    }
+  }
+}
+
+/// Collects all empty-array builder slots in `Theta` [body] eligible for entry capacity preallocation.
+collect_prealloc_targets(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  body: RegionId,
+  inputs: [ValueId],
+) -> [LoopBuilderPlan] {
+  if body < 0 || body >= zir.regions.len { [] } else {
+    reg = zir.regions[body];
+    match detect_theta_induction(zir, body) {
+      #none -> [],
+      #some(ind) -> {
+        nexts: [ValueId] = if reg.results.len > 1 then reg.results.slice(1, reg.results.len) else [];
+        bound_slot = loop k {
+          initial .bs = -1;
+          while k < reg.params.len && bs < 0;
+          if reg.params[k] == ind.bound_vid {
+            bs' = k;
+          };
+        }.bs;
+        loop i {
+          initial .plans: [LoopBuilderPlan] = [];
+          while i < reg.params.len && i < nexts.len && i < inputs.len;
+          if is_empty_array_origin(zir, inputs[i]) {
+            plans' = match origin_node(zir, nexts[i]) {
+              #none -> plans,
+              #some(pnid) -> if pnid >= 0 && pnid < zir.nodes.len {
+                is_push = match zir.nodes[pnid].kind { #prim(#arrayPush) -> true, _ -> false };
+                if !is_push { plans } else {
+                  pins: [ValueId] = match zir_node_inputs(zir, pnid) { #none -> [], #some(xs) -> xs };
+                  if pins.len == 2 && pins[0] == reg.params[i] {
+                    kind = classify_builder_kind(zir, opt, reg.params[i], pins[1]);
+                    plans.push(LoopBuilderPlan(slot: i, kind:, bound_slot:, inclusive: ind.inclusive))
+                  } else { plans }
+                }
+              } else { plans },
+            };
+          };
+        }.plans
+      },
+    }
+  }
+}
+
+/// Classifies the preallocation kind for a builder slot using `opt` element representation and type facts.
+local classify_builder_kind(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  arr_param: ValueId,
+  elem_vid: ValueId,
+) -> int {
+  k0 = prealloc_kind_for_repr(module_opt_repr(opt, elem_vid));
+  if k0 != array_prealloc_boxed() { k0 } else {
+    match zir_edge_fact(zir, arr_param) {
+      #some(ef) -> match ef.ty {
+        #array(#int) -> array_prealloc_flat_i64(),
+        #array(#f64) -> array_prealloc_flat_f64(),
+        _ -> array_prealloc_boxed(),
+      },
+      #none -> array_prealloc_boxed(),
+    }
+  }
+}
+
+/// Collects all `ArrayGet(seq, iv)` node IDs inside [body] (and nested `Gamma` branches) whose index is
+/// proven in-bounds by a `0..seq.len` induction variable [iv_param].
+collect_inbounds_theta_gets(zir: ZirModule, body: RegionId, seq_vid: ValueId, iv_param: ValueId) -> Set(
+  int,
+) = loop {
+  initial stk: [RegionId] = [body];
+  initial .inbounds: Set(int) = Set();
+  while stk.len > 0;
+  (rest, rid) = stk.pop();
+  if rid >= 0 && rid < zir.regions.len {
+    reg = zir.regions[rid];
+    step = loop i {
+      initial .ib = inbounds;
+      initial .st = rest;
+      while i < reg.nodes.len;
+      nid = reg.nodes[i];
+      if nid >= 0 && nid < zir.nodes.len {
+        kind = zir.nodes[nid].kind;
+        if kind is #prim(#arrayGet) {
+          ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+          if ins.len >= 2 && ins[0] == seq_vid && ins[1] == iv_param {
+            ib*.insert(nid);
+          };
+        };
+        st' = match kind {
+          #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+            #none -> st,
+            #some(brs) -> loop b {
+              initial .s2 = st;
+              while b < brs.len;
+              s2*.push(brs[b]);
+            }.s2,
+          },
+          _ -> st,
+        };
+      };
+    };
+    inbounds' = step.ib;
+    stk' = step.st;
+  } else {
+    stk' = rest;
+  };
+}.inbounds;
