@@ -1,0 +1,334 @@
+//! ZIR rewriters for counted `0..<hi` indexable-producer deforestation (`Wave O24`).
+//!
+//! Replaces `ArrayLen(mid)` with `max(0, hi)` and each `ElseHandle(ArrayGet(mid, idx))` with a bounds-checked
+//! `#gamma` cloning the producer's element slice in-place, then deletes the dead producer loop and reorders
+//! affected regions topologically.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_passthrough_branch,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    insert_nodes_before,
+    set_region_at,
+};
+import opt.cross_fn_fuse.types.{
+    contains_int,
+    edge_fact_of,
+    get_val_or,
+    has_key,
+    sanitize_cloned_fact,
+    value_in_keypaths,
+};
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+    rewrite_value_in_regions,
+    topo_reorder_region,
+};
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, NO_IDX};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{ZirModule, zir_else_arms};
+import zir.ir_ops.{IdSpan};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Matched unconditional `0..<hi` `ArrayPush` producer whose element expression depends solely on loop
+/// induction variable [iv_param].
+struct IndexableProducer {
+    prod: ArrayPushProducer,
+    hi_val: ValueId,
+    iv_param: ValueId,
+    elem_val: ValueId,
+    elem_nodes: [NodeId],
+    elem_fact: EdgeFact,
+}
+
+/// Exclusive read of the intermediate array `mid`: either `ArrayLen` or `ElseHandle(ArrayGet)`.
+type MidReadUse = #lenRead(RegionId, NodeId, ValueId)
+    | #elseGet(RegionId, NodeId, ValueId, RegionId, ValueId, EdgeFact);
+
+/// Rewrites an [IndexableProducer] and all its exclusive [reads] in [m], returning `#some(updated_module)` on
+/// success or `#none` if any clone fails.
+rewrite_indexable_producer(m: ZirModule, root: RegionId, ip: IndexableProducer, reads: [MidReadUse]) -> #none
+    | #some(ZirModule) {
+    prod_rid = ip.prod.region;
+    (m1, z_n, z_v) = emit_const_in(m, prod_rid, #int(0), #int);
+    (m2, cmp_n, cmp_v) = emit_binop_in(m1, prod_rid, #lt, z_v, ip.hi_val, #bool);
+    (m3, br_f) = alloc_passthrough_branch(m2, [z_v]);
+    (m4, br_t) = alloc_passthrough_branch(m3, [ip.hi_val]);
+    (m5, len_n, len_outs) = emit_gamma_2way(m4, prod_rid, cmp_v, [], br_f, br_t, [edge_fact_typed(#int)]);
+    if len_outs.len > 0 {
+        len_v = len_outs[0];
+        m6 = insert_nodes_before(m5, prod_rid, ip.prod.outer_node, [z_n, cmp_n, len_n]);
+        dead0: [(RegionId, NodeId)] = [(prod_rid, ip.prod.outer_node), (prod_rid, ip.prod.init_arr_node)];
+        st = loop i {
+            initial .cur_m = m6;
+            initial .subst: int ->? int = Map();
+            initial .dead_pairs = dead0;
+            initial .rkeys: [RegionId] = [prod_rid];
+            initial .ok = true;
+            while i < reads.len && ok;
+            (nm, nsub, ndead, nrk, nok) = match reads[i] {
+                #lenRead(region, nid, out) -> {
+                    rk2 = if contains_int(rkeys, region) { rkeys } else { rkeys.push(region) };
+                    (cur_m, subst.set(out, len_v), dead_pairs.push((region, nid)), rk2, true)
+                },
+                #elseGet(region, else_nid, idx_val, fb_reg, out, out_fact) -> match emit_checked_elem_read(
+                    cur_m,
+                    region,
+                    else_nid,
+                    idx_val,
+                    len_v,
+                    fb_reg,
+                    ip,
+                    out_fact,
+                ) {
+                    #none -> (cur_m, subst, dead_pairs, rkeys, false),
+                    #some((m_next, rep)) -> {
+                        rk2 = if contains_int(rkeys, region) { rkeys } else { rkeys.push(region) };
+                        (m_next, subst.set(out, rep), dead_pairs.push((region, else_nid)), rk2, true)
+                    },
+                },
+            };
+            cur_m' = nm;
+            subst' = nsub;
+            dead_pairs' = ndead;
+            rkeys' = nrk;
+            ok' = nok;
+        };
+        if st.ok {
+            m7 = prune_dead_pairs(st.cur_m, st.rkeys, st.dead_pairs);
+            m8 = rewrite_value_in_regions(m7, collect_subtree_regions(m7, root), st.subst);
+            m9 = loop ki {
+                initial .cm = m8;
+                while ki < st.rkeys.len;
+                cm' = topo_reorder_region(cm, st.rkeys[ki]);
+            }.cm;
+            #some(m9)
+        } else { #none }
+    } else { #none }
+}
+
+/// Removes all `(region, node)` entries in [dead_pairs] from each region listed in [rkeys].
+local prune_dead_pairs(m: ZirModule, rkeys: [RegionId], dead_pairs: [(RegionId, NodeId)]) -> ZirModule {
+    loop ki {
+        initial .cm = m;
+        while ki < rkeys.len;
+        rid = rkeys[ki];
+        if rid >= 0 && rid < cm.regions.len {
+            reg = get_region_at(cm, rid);
+            kept = loop ni {
+                initial .out: [NodeId] = [];
+                while ni < reg.nodes.len;
+                nid = reg.nodes[ni];
+                if !is_dead_in_reg(dead_pairs, rid, nid) {
+                    out*.push(nid);
+                };
+            }.out;
+            cm' = set_region_at(cm, rid, reg with { nodes = kept });
+        };
+    }.cm
+}
+
+/// Returns `true` when `(rid, nid)` appears in [dead_pairs].
+local is_dead_in_reg(dead_pairs: [(RegionId, NodeId)], rid: RegionId, nid: NodeId) -> bool {
+    loop i {
+        initial .hit = false;
+        while i < dead_pairs.len && !hit;
+        (dr, dn) = dead_pairs[i];
+        if dr == rid && dn == nid {
+            hit' = true;
+        };
+    }.hit
+}
+
+/// Emits a bounds-checked `#gamma` replacing one `#elseHandle(ArrayGet(mid, idx_val))` at [else_nid].
+local emit_checked_elem_read(
+    m: ZirModule,
+    rid: RegionId,
+    else_nid: NodeId,
+    idx_val: ValueId,
+    len_v: ValueId,
+    fallback_reg: RegionId,
+    ip: IndexableProducer,
+    out_fact: EdgeFact,
+) -> #none | #some((ZirModule, ValueId)) {
+    (m1, z_n, z_v) = emit_const_in(m, rid, #int(0), #int);
+    (m2, ge_n, ge_v) = emit_binop_in(m1, rid, #ge, idx_val, z_v, #bool);
+    (m3, lt_n, lt_v) = emit_binop_in(m2, rid, #lt, idx_val, len_v, #bool);
+    (m4, inb_n, inb_v) = emit_binop_in(m3, rid, #and, ge_v, lt_v, #bool);
+    (m5, br_f) = alloc_passthrough_branch(m4, []);
+    empty_vm: int ->? int = Map();
+    empty_skip: [NodeId] = [];
+    (m6, fb_vm, fb_nodes) = clone_region_nodes_into(m5, fallback_reg, br_f, empty_vm, empty_skip);
+    fb_res_orig: [ValueId] = if fallback_reg >= 0 && fallback_reg < m6.regions.len {
+        get_region_at(m6, fallback_reg).results
+    } else { [] };
+    fb_res = loop ri {
+        initial .out: [ValueId] = [];
+        while ri < fb_res_orig.len;
+        out*.push(get_val_or(fb_vm, fb_res_orig[ri], fb_res_orig[ri]));
+    }.out;
+    m7 = if br_f >= 0 && br_f < m6.regions.len {
+        rf = get_region_at(m6, br_f);
+        set_region_at(m6, br_f, rf with { nodes = fb_nodes, results = fb_res })
+    } else { m6 };
+    (m8, br_t) = alloc_passthrough_branch(m7, []);
+    em0: int ->? int = Map();
+    em1 = em0.set(ip.iv_param, idx_val);
+    pnodes: [NodeId] = if ip.prod.prod_body >= 0 && ip.prod.prod_body < m8.regions.len {
+        get_region_at(m8, ip.prod.prod_body).nodes
+    } else { [] };
+    skip_non_elem = loop pi {
+        initial .sk: [NodeId] = [];
+        while pi < pnodes.len;
+        if !contains_int(ip.elem_nodes, pnodes[pi]) {
+            sk*.push(pnodes[pi]);
+        };
+    }.sk;
+    (cm_n, vm_n, t_nodes) = clone_region_nodes_into(m8, ip.prod.prod_body, br_t, em1, skip_non_elem);
+    mapped_elem = get_val_or(vm_n, ip.elem_val, ip.elem_val);
+    m9 = if br_t >= 0 && br_t < cm_n.regions.len {
+        rt = get_region_at(cm_n, br_t);
+        set_region_at(cm_n, br_t, rt with { nodes = t_nodes, results = [mapped_elem] })
+    } else { cm_n };
+    fact = match out_fact.ty { #unknown -> ip.elem_fact, _ -> out_fact };
+    (m10, g_n, g_outs) = emit_gamma_2way(m9, rid, inb_v, [], br_f, br_t, [fact]);
+    if g_outs.len > 0 {
+        m11 = insert_nodes_before(m10, rid, else_nid, [z_n, ge_n, lt_n, inb_n, g_n]);
+        #some((m11, g_outs[0]))
+    } else { #none }
+}
+
+/// Collects all exclusive `ArrayLen(mid)` and `#elseHandle(ArrayGet(mid, idx))` reads across [all_regions].
+collect_exclusive_len_get_reads(m: ZirModule, all_regions: [RegionId], mid: ValueId) -> #none
+    | #some([MidReadUse]) {
+    if value_in_keypaths(m, mid) { #none } else {
+        p1 = loop ri {
+            initial .reads: [MidReadUse] = [];
+            initial .skip: int ->? bool = Map();
+            initial .ok = true;
+            while ri < all_regions.len && ok;
+            rid = all_regions[ri];
+            if rid >= 0 && rid < m.regions.len {
+                reg = get_region_at(m, rid);
+                if contains_int(reg.results, mid) {
+                    ok' = false;
+                } else {
+                    inner = loop ni {
+                        initial .rs = reads;
+                        initial .sk = skip;
+                        while ni < reg.nodes.len;
+                        nid = reg.nodes[ni];
+                        (rs2, sk2) = match get_node_at(m, nid).kind {
+                            #elseHandle(body, arms, #none) -> match match_else_array_get(m, body, arms, mid) {
+                                #none -> (rs, sk),
+                                #some((idx_val, fb)) -> {
+                                    eouts = node_outs(m, nid);
+                                    if eouts.len > 0 {
+                                        out_v = eouts[0];
+                                        fact = sanitize_cloned_fact(m, out_v);
+                                        (
+                                            rs.push(#elseGet(rid, nid, idx_val, fb, out_v, fact)),
+                                            sk.set(body, true),
+                                        )
+                                    } else { (rs, sk) }
+                                },
+                            },
+                            _ -> (rs, sk),
+                        };
+                        rs' = rs2;
+                        sk' = sk2;
+                    };
+                    reads' = inner.rs;
+                    skip' = inner.sk;
+                };
+            };
+        };
+        if !p1.ok { #none } else {
+            p2 = loop ri {
+                initial .reads = p1.reads;
+                initial .ok = true;
+                while ri < all_regions.len && ok;
+                rid = all_regions[ri];
+                if !has_key(p1.skip, rid) && rid >= 0 && rid < m.regions.len {
+                    reg = get_region_at(m, rid);
+                    inner = loop ni {
+                        initial .rs = reads;
+                        initial .iok = true;
+                        while ni < reg.nodes.len && iok;
+                        nid = reg.nodes[ni];
+                        ins = node_ins(m, nid);
+                        if contains_int(ins, mid) {
+                            is_len = match get_node_at(m, nid).kind {
+                                #prim(#arrayLen) -> ins.len == 1 && ins[0] == mid,
+                                _ -> false,
+                            };
+                            outs = node_outs(m, nid);
+                            if is_len && outs.len > 0 {
+                                rs*.push(#lenRead(rid, nid, outs[0]));
+                            } else {
+                                iok' = false;
+                            };
+                        };
+                    };
+                    reads' = inner.rs;
+                    ok' = inner.iok;
+                };
+            };
+            if p2.ok && p2.reads.len > 0 { #some(p2.reads) } else { #none }
+        }
+    }
+}
+
+/// Matches `#elseHandle`([body], [arms]) wrapping a sole `ArrayGet(mid, idx: int)` with a param-free handler.
+local match_else_array_get(m: ZirModule, body: RegionId, arms: IdSpan, mid: ValueId) -> #none
+    | #some((ValueId, RegionId)) {
+    h_opt = match zir_else_arms(m, arms) {
+        #some(arms_list) -> if arms_list.len == 1 { #some(arms_list[0].handler) } else { #none },
+        #none -> #none,
+    };
+    match h_opt {
+        #none -> #none,
+        #some(handler) -> if handler < 0
+            || handler >= m.regions.len
+            || get_region_at(m, handler).params.len != 0
+            || body < 0
+            || body >= m.regions.len { #none } else {
+            breg = get_region_at(m, body);
+            st = loop i {
+                initial .ok = true;
+                initial .idx_v = NO_IDX;
+                initial .get_out = NO_IDX;
+                while i < breg.nodes.len && ok;
+                nid = breg.nodes[i];
+                is_get = match get_node_at(m, nid).kind { #prim(#arrayGet) -> true, _ -> false };
+                ins = node_ins(m, nid);
+                outs = node_outs(m, nid);
+                idx_is_int = if ins.len == 2 {
+                    match edge_fact_of(m, ins[1]).ty { #int -> true, _ -> false }
+                } else { false };
+                if !is_get
+                    || idx_v != NO_IDX
+                    || ins.len != 2
+                    || ins[0] != mid
+                    || !idx_is_int
+                    || outs.len == 0 {
+                    ok' = false;
+                } else {
+                    idx_v' = ins[1];
+                    get_out' = outs[0];
+                };
+            };
+            if st.ok && st.idx_v != NO_IDX && breg.results.len == 1 && breg.results[0] == st.get_out {
+                #some((st.idx_v, handler))
+            } else { #none }
+        },
+    }
+}

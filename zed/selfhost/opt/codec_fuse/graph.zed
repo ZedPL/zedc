@@ -1,0 +1,324 @@
+//! `O(V + E)` push-automaton stage recognition, non-escape verification, and failure-order / barrier analysis
+//! (`StageGraph`) for `codec_fuse` (`zed/selfhost/opt/codec_fuse/graph.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/graph.rs (with `consumer_len_and_guard_exclusive` synced).
+
+import intern.interner.{SymId};
+import opt.codec_fuse.emit_ops.{collect_fail_atoms, consumer_len_and_guard_exclusive};
+import opt.codec_fuse.graph_append.{verify_append_only_buf};
+import opt.codec_fuse.scan_real.{gamma_buf_input_idx, resolve_gamma_arg};
+import opt.codec_fuse.types.{
+    CodecCarrier,
+    CodecRejectReason,
+    ConsumerPlan,
+    NO_IDX,
+    ProducerPlan,
+    StageGraph,
+    empty_buffer_init,
+    node_tree_uses_val,
+    region_tree_has_impure_or_call,
+    same_carrier,
+};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at, get_region_at, node_ins, node_outs, region_pool_list};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Scans [region] in `O(V + E)` to find the next fusible `(ProducerPlan, ConsumerPlan)` pair connected by a
+/// single-use, non-escaping intermediate buffer, using [recognize_cons] and [depends_on_prod] callbacks.
+scan_region_stage_graph(
+    m: ZirModule,
+    region: RegionId,
+    is_crypto: bool,
+    recognize_cons: (ZirModule, RegionId, ValueId, CodecCarrier, NodeId, ValueId, NodeId) -> #none
+        | #some(ConsumerPlan),
+    depends_on_prod: (ZirModule, RegionId, NodeId, ConsumerPlan) -> bool,
+) -> StageGraph {
+    if is_crypto { StageGraph(next_pair: #none, rejections: [#cryptosafeBarrier]) } else {
+        nodes = get_region_at(m, region).nodes;
+        st = loop i {
+            initial .found: #none | #some((ProducerPlan, ConsumerPlan)) = #none;
+            initial .rejs: [CodecRejectReason] = [];
+            while i < nodes.len && match found { #none -> true, #some(_) -> false };
+            nid = get_int(nodes, i, NO_IDX);
+            (next_f, next_r) = match recognize_producer(m, nid) {
+                #none -> (found, rejs),
+                #some(prod) -> match find_exclusive_consumer(m, region, prod, recognize_cons) {
+                    #err(reason) -> (found, rejs.push(reason)),
+                    #ok(#none) -> (found, rejs),
+                    #ok(#some(cons)) -> match check_barriers_and_errors(m, prod, cons) {
+                        #some(reason) -> (found, rejs.push(reason)),
+                        #none -> if depends_on_prod(m, region, prod.outer_node, cons) { (found, rejs) } else {
+                            (#some((prod, cons)), rejs)
+                        },
+                    },
+                },
+            };
+            found' = next_f;
+            rejs' = next_r;
+        };
+        StageGraph(next_pair: st.found, rejections: st.rejs)
+    }
+}
+
+/// Checks impurity/call barriers and mid-stream failure-atom ordering between [prod] and [cons].
+local check_barriers_and_errors(m: ZirModule, prod: ProducerPlan, cons: ConsumerPlan) -> #none
+    | #some(CodecRejectReason) {
+    if region_tree_has_impure_or_call(m, prod.theta_body)
+        || region_tree_has_impure_or_call(m, cons.theta_body) {
+        #some(#impureOrFuelBarrier)
+    } else if prod.fail_atoms.len > 0
+        && cons.fail_atoms.len > 0
+        && !same_sym_seq(prod.fail_atoms, cons.fail_atoms) { #some(#errorOrderMismatch) } else { #none }
+}
+
+/// Returns `true` when [a] and [b] contain the exact same sequence of `SymId`s.
+local same_sym_seq(a: [SymId], b: [SymId]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial .eq = true;
+            while i < a.len && eq;
+            if a[i].raw != b[i].raw {
+                eq' = false;
+            };
+        }.eq
+    }
+}
+
+/// Recognizes a producer `#theta` or 2-branch `#gamma`-guarded `#theta` at [nid].
+recognize_producer(m: ZirModule, nid: NodeId) -> #none | #some(ProducerPlan) {
+    if nid < 0 || nid >= m.nodes.len { #none } else {
+        match m.nodes[nid].kind {
+            #theta(body) -> recognize_theta_producer(m, nid, #none, #none, nid, body),
+            #gamma(brs) -> {
+                bs = region_pool_list(m, brs);
+                if bs.len != 2 { #none } else {
+                    (f_br, t_br) = (bs[0], bs[1]);
+                    match find_first_theta_in_region(m, t_br) {
+                        #none -> #none,
+                        #some((theta_nid, body)) -> recognize_theta_producer(
+                            m,
+                            nid,
+                            #some(f_br),
+                            #some(t_br),
+                            theta_nid,
+                            body,
+                        ),
+                    }
+                }
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Finds the first `#theta` node and its body region inside [rid].
+local find_first_theta_in_region(m: ZirModule, rid: RegionId) -> #none | #some((NodeId, RegionId)) {
+    t_nodes = get_region_at(m, rid).nodes;
+    loop i {
+        initial .hit: #none | #some((NodeId, RegionId)) = #none;
+        while i < t_nodes.len && match hit { #none -> true, #some(_) -> false };
+        n = get_int(t_nodes, i, NO_IDX);
+        hit' = match get_node_at(m, n).kind { #theta(body) -> #some((n, body)), _ -> #none };
+    }.hit
+}
+
+/// Inspects carried slots of [theta_node] to build a `ProducerPlan` for an append-only carrier buffer.
+local recognize_theta_producer(
+    m: ZirModule,
+    outer_node: NodeId,
+    guard_false_branch: #none | #some(RegionId),
+    guard_true_branch: #none | #some(RegionId),
+    theta_node: NodeId,
+    theta_body: RegionId,
+) -> #none | #some(ProducerPlan) {
+    t_ins = node_ins(m, theta_node);
+    t_outs = node_outs(m, theta_node);
+    body_reg = get_region_at(m, theta_body);
+    if body_reg.params.len != t_ins.len || body_reg.results.len != t_ins.len + 1 { #none } else {
+        g_outer: #none | #some(NodeId) = if outer_node != theta_node then #some(outer_node) else #none;
+        loop slot {
+            initial .found: #none | #some(ProducerPlan) = #none;
+            while slot < t_ins.len && match found { #none -> true, #some(_) -> false };
+            found' = try_producer_slot(
+                m,
+                outer_node,
+                g_outer,
+                guard_false_branch,
+                guard_true_branch,
+                theta_node,
+                theta_body,
+                slot,
+                t_ins[slot],
+                get_int(t_outs, slot, NO_IDX),
+                body_reg.params[slot],
+                body_reg.results[slot + 1],
+            );
+        }.found
+    }
+}
+
+/// Checks one carried [slot] of a producer `#theta` for an empty buffer init and append-only body.
+local try_producer_slot(
+    m: ZirModule,
+    outer_node: NodeId,
+    g_outer: #none | #some(NodeId),
+    guard_false_branch: #none | #some(RegionId),
+    guard_true_branch: #none | #some(RegionId),
+    theta_node: NodeId,
+    theta_body: RegionId,
+    slot: int,
+    init_val: ValueId,
+    theta_buf_out: ValueId,
+    buf_param: ValueId,
+    buf_res: ValueId,
+) -> #none | #some(ProducerPlan) {
+    resolved_init = resolve_gamma_arg(m, g_outer, guard_true_branch, init_val);
+    match empty_buffer_init(m, resolved_init) {
+        #none -> #none,
+        #some((init_nid, carrier)) -> match verify_append_only_buf(
+            m,
+            theta_body,
+            buf_param,
+            buf_res,
+            carrier,
+        ) {
+            #none -> #none,
+            #some(emit_sites) -> if emit_sites == 0 { #none } else {
+                gamma_buf_in_idx = gamma_buf_input_idx(m, g_outer, guard_true_branch, init_val);
+                outer_pair = resolve_outer_producer_buf(
+                    m,
+                    outer_node,
+                    theta_node,
+                    guard_false_branch,
+                    guard_true_branch,
+                    slot,
+                    theta_buf_out,
+                    carrier,
+                );
+                match outer_pair {
+                    #none -> #none,
+                    #some((outer_buf_out_idx, buf_val)) -> #some(
+                        ProducerPlan(
+                            outer_node:,
+                            guard_false_branch:,
+                            guard_true_branch:,
+                            theta_node:,
+                            theta_body:,
+                            buf_slot: slot,
+                            gamma_buf_in_idx:,
+                            outer_buf_out_idx:,
+                            buf_val:,
+                            init_buf_node: init_nid,
+                            carrier:,
+                            emit_sites:,
+                            role: #producer1ToN,
+                            fail_atoms: collect_fail_atoms(m, theta_body, #none),
+                        ),
+                    ),
+                }
+            },
+        },
+    }
+}
+
+/// Resolves `(outer_buf_out_idx, buf_val)` on [outer_node], validating that a `#gamma` false branch returns
+/// an empty buffer of the same [carrier].
+local resolve_outer_producer_buf(
+    m: ZirModule,
+    outer_node: NodeId,
+    theta_node: NodeId,
+    guard_false_branch: #none | #some(RegionId),
+    guard_true_branch: #none | #some(RegionId),
+    slot: int,
+    theta_buf_out: ValueId,
+    carrier: CodecCarrier,
+) -> #none | #some((int, ValueId)) {
+    if outer_node == theta_node { #some((slot, theta_buf_out)) } else {
+        match guard_false_branch {
+            #none -> #none,
+            #some(f_br) -> match guard_true_branch {
+                #none -> #none,
+                #some(t_br) -> {
+                    t_res = get_region_at(m, t_br).results;
+                    f_res = get_region_at(m, f_br).results;
+                    idx = find_val_pos(t_res, theta_buf_out);
+                    outer_outs = node_outs(m, outer_node);
+                    if idx < 0 || idx >= f_res.len || idx >= outer_outs.len { #none } else {
+                        fv = resolve_gamma_arg(m, #some(outer_node), #some(f_br), f_res[idx]);
+                        f_ok = match empty_buffer_init(m, fv) {
+                            #some((_, c)) -> same_carrier(c, carrier),
+                            #none -> false,
+                        };
+                        if f_ok { #some((idx, outer_outs[idx])) } else { #none }
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Finds the unique sequential consumer of `prod.buf_val` in [region] and enforces
+/// `consumer_len_and_guard_exclusive` so no neutralized consumer node escapes.
+find_exclusive_consumer(
+    m: ZirModule,
+    region: RegionId,
+    prod: ProducerPlan,
+    recognize_cons: (ZirModule, RegionId, ValueId, CodecCarrier, NodeId, ValueId, NodeId) -> #none
+        | #some(ConsumerPlan),
+) -> #ok(#none | #some(ConsumerPlan)) | #err(CodecRejectReason) {
+    reg = get_region_at(m, region);
+    if contains_int(reg.results, prod.buf_val) { #err(#escapingIntermediate) } else {
+        users = loop i {
+            initial .len_nodes: [NodeId] = [];
+            initial .other_users: [NodeId] = [];
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid != prod.outer_node && node_tree_uses_val(m, nid, prod.buf_val) {
+                if is_carrier_len_node(m, nid, prod.carrier) {
+                    len_nodes*.push(nid);
+                } else {
+                    other_users*.push(nid);
+                };
+            };
+        };
+        if users.other_users.len == 0 && users.len_nodes.len == 0 { #ok(#none) } else if users.len_nodes.len
+            == 1
+            && users.other_users.len == 1 {
+            len_node = users.len_nodes[0];
+            cons_outer = users.other_users[0];
+            len_outs = node_outs(m, len_node);
+            if len_outs.len > 0 {
+                len_v = len_outs[0];
+                if contains_int(reg.results, len_v) { #err(#escapingIntermediate) } else {
+                    match recognize_cons(m, region, prod.buf_val, prod.carrier, len_node, len_v, cons_outer) {
+                        #none -> #ok(#none),
+                        #some(cons) -> if !consumer_len_and_guard_exclusive(m, region, cons) {
+                            #err(#escapingIntermediate)
+                        } else { #ok(#some(cons)) },
+                    }
+                }
+            } else { #err(#escapingIntermediate) }
+        } else { #err(#escapingIntermediate) }
+    }
+}
+
+/// Returns `true` when [nid] is the canonical length primitive for [carrier].
+local is_carrier_len_node(m: ZirModule, nid: NodeId, carrier: CodecCarrier) -> bool = match (
+    carrier,
+    get_node_at(m, nid).kind,
+) {
+    (#bytes, #prim(#bytesLen)) -> true,
+    (#array, #prim(#arrayLen)) -> true,
+    (#str, #prim(#strByteLen)) -> true,
+    _ -> false,
+};
+
+/// Returns the first index of [target] in [xs], or `NO_IDX`.
+local find_val_pos(xs: [ValueId], target: ValueId) -> int = loop i {
+    initial .pos = NO_IDX;
+    while i < xs.len && pos == NO_IDX;
+    if xs[i] == target {
+        pos' = i;
+    };
+}.pos;

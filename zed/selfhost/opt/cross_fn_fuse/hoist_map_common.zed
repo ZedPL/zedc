@@ -1,0 +1,435 @@
+//! Shared Map/Set fusion helpers, algebraic reduction classification, point-query/count-length rewriters, and
+//! `#elseHandle`-wrapped `#parFold` fusion (`Phase UMP-4`: Laws M1, M2a, M2b, M3).
+//!
+//! Extracted to keep the `cross_fn_fuse` module dependency graph strictly acyclic across `hoist_map`,
+//! `hoist_set`, `hoist_map_entries`, `hoist_map_pipe`, and `hoist_intra`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/{hoist_map,hoist_set,hoist_intra}.rs
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.emit_util.{
+    emit_const_in,
+    emit_post_atom_gamma,
+    emit_post_else_gamma,
+    emit_scalar_zero_const,
+    finalize_coll_rewrite,
+};
+import opt.cross_fn_fuse.hoist_map_emit.{rewrite_coll_producer};
+import opt.cross_fn_fuse.map_key_injective.{prove_theta_keys_injective, value_available_before};
+import opt.cross_fn_fuse.types.{
+    CollBuilderProducer,
+    ReductionAlgebra,
+    decode_parfold_op,
+    edge_fact_of,
+    has_key,
+    key_proof_is_proven,
+    unwrap_fallible_scalar_ty,
+};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at, get_region_at, get_value_at, node_ins, node_outs};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{ZirModule, zir_else_arms};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, PrimOp};
+import zir.par_fold_flags.{
+    par_fold_op_add,
+    par_fold_op_and,
+    par_fold_op_bit_and,
+    par_fold_op_bit_or,
+    par_fold_op_bit_xor,
+    par_fold_op_max,
+    par_fold_op_min,
+    par_fold_op_mul,
+    par_fold_op_or,
+};
+
+/// Which algebraic Map/Set fusion law succeeded.
+type MapFuseOutcome = #pointQuery | #injectiveStream | #idempotentFold | #pipeline;
+
+/// Fuses `MapContains(mid, q)` or `SetContains(mid, q)` directly into [prod].
+try_fuse_contains(m: ZirModule, root: RegionId, prod: CollBuilderProducer, use_nid: NodeId) -> (
+    ZirModule,
+    bool,
+) {
+    ins = node_ins(m, use_nid);
+    outs = node_outs(m, use_nid);
+    if ins.len == 2 && ins[0] == prod.mid_val && outs.len > 0 {
+        query = ins[1];
+        if !value_available_before(m, prod.region, query, prod.outer_node) { (m, false) } else {
+            out_v = outs[0];
+            (m1, init_n, init_v) = emit_const_in(m, prod.region, #bool(false), #bool);
+            match rewrite_coll_producer(m1, prod, #contains(query), [init_v], [edge_fact_typed(#bool)]) {
+                #none -> (m, false),
+                #some((m2, final_outs)) -> if final_outs.len > 0 {
+                    d0: int ->? bool = Map();
+                    dead = d0.set(prod.init_make_node, true).set(use_nid, true);
+                    s0: int ->? ValueId = Map();
+                    subst = s0.set(out_v, final_outs[0]);
+                    m3 = finalize_coll_rewrite(
+                        m2,
+                        root,
+                        prod.region,
+                        prod.outer_node,
+                        [init_n],
+                        [],
+                        dead,
+                        subst,
+                    );
+                    (m3, true)
+                } else { (m, false) },
+            }
+        }
+    } else { (m, false) }
+}
+
+/// Fuses `MapLen(mid)` or `SetLen(mid)` into an injective [prod] with no removals.
+try_fuse_count_len(m: ZirModule, root: RegionId, prod: CollBuilderProducer, use_nid: NodeId) -> (
+    ZirModule,
+    bool,
+) {
+    outs = node_outs(m, use_nid);
+    if !prod.has_remove
+        && outs.len > 0
+        && key_proof_is_proven(
+            prove_theta_keys_injective(m, prod.prod_body, prod.insert_keys, prod.max_inserts_per_iter),
+        ) {
+        out_v = outs[0];
+        (m1, z_n, z_v) = emit_const_in(m, prod.region, #int(0), #int);
+        match rewrite_coll_producer(m1, prod, #countLen, [z_v], [edge_fact_typed(#int)]) {
+            #none -> (m, false),
+            #some((m2, final_outs)) -> if final_outs.len > 0 {
+                d0: int ->? bool = Map();
+                dead = d0.set(prod.init_make_node, true).set(use_nid, true);
+                s0: int ->? ValueId = Map();
+                subst = s0.set(out_v, final_outs[0]);
+                m3 = finalize_coll_rewrite(m2, root, prod.region, prod.outer_node, [z_n], [], dead, subst);
+                (m3, true)
+            } else { (m, false) },
+        }
+    } else { (m, false) }
+}
+
+/// Checks whether a reduction with algebra [alg] is eligible under Laws M2a/M2b/M3.
+check_law_eligibility(alg: ReductionAlgebra, use_val: bool, injective: bool) -> #none
+    | #some(MapFuseOutcome) = match alg {
+    #idempotent -> if !use_val { #some(#idempotentFold) } else if injective { #some(#injectiveStream) } else {
+        #none
+    },
+    #assocCommNonIdempotent -> if injective { #some(#injectiveStream) } else { #none },
+    #disallowed -> #none,
+};
+
+/// Classifies a `#parFold` opcode [op_flag] over [ty] into a `ReductionAlgebra`.
+classify_pf_op_algebra(op_flag: int, ty: ZirType) -> ReductionAlgebra {
+    if op_flag == par_fold_op_min()
+        || op_flag == par_fold_op_max()
+        || op_flag == par_fold_op_and()
+        || op_flag == par_fold_op_or() { #idempotent } else if op_flag == par_fold_op_add()
+        || op_flag == par_fold_op_mul()
+        || op_flag == par_fold_op_bit_and()
+        || op_flag == par_fold_op_bit_or()
+        || op_flag == par_fold_op_bit_xor() {
+        match unwrap_fallible_scalar_ty(ty) {
+            #int -> #assocCommNonIdempotent,
+            #unknown -> #assocCommNonIdempotent,
+            _ -> #disallowed,
+        }
+    } else { #disallowed }
+}
+
+/// Classifies a primitive binary op [op] over [ty] into a `ReductionAlgebra`.
+classify_prim_algebra(op: PrimOp, ty: ZirType) -> ReductionAlgebra = match op {
+    #and -> #idempotent,
+    #or -> #idempotent,
+    #add -> is_int_or_unknown_alg(ty),
+    #mul -> is_int_or_unknown_alg(ty),
+    #bitAnd -> is_int_or_unknown_alg(ty),
+    #bitOr -> is_int_or_unknown_alg(ty),
+    #bitXor -> is_int_or_unknown_alg(ty),
+    _ -> #disallowed,
+};
+
+/// Returns `#assocCommNonIdempotent` for `#int` or `#unknown` scalar types, else `#disallowed`.
+local is_int_or_unknown_alg(ty: ZirType) -> ReductionAlgebra = match unwrap_fallible_scalar_ty(ty) {
+    #int -> #assocCommNonIdempotent,
+    #unknown -> #assocCommNonIdempotent,
+    _ -> #disallowed,
+};
+
+/// Splices a `#parFold` accumulator and `#elseHandle` empty fallback for a projected Map/Set stream.
+fuse_projected_parfold(
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    proj_nid: NodeId,
+    else_nid: NodeId,
+    op_flag: int,
+    handler_reg: RegionId,
+    out_v: ValueId,
+    elem_fact: EdgeFact,
+    use_val: bool,
+    injective: bool,
+) -> (ZirModule, #none | #some(MapFuseOutcome)) {
+    alg = classify_pf_op_algebra(op_flag, elem_fact.ty);
+    match check_law_eligibility(alg, use_val, injective) {
+        #none -> (m, #none),
+        #some(outcome) -> match emit_scalar_zero_const(m, prod.region, elem_fact.ty) {
+            #none -> (m, #none),
+            #some((m1, zv_n, zv_v)) -> {
+                (m2, f_n, f_v) = emit_const_in(m1, prod.region, #bool(false), #bool);
+                match rewrite_coll_producer(
+                    m2,
+                    prod,
+                    #parFold(op_flag, use_val, elem_fact),
+                    [f_v, zv_v],
+                    [edge_fact_typed(#bool), elem_fact],
+                ) {
+                    #none -> (m, #none),
+                    #some((m3, final_outs)) -> if final_outs.len >= 2 {
+                        match emit_post_else_gamma(
+                            m3,
+                            prod.region,
+                            final_outs[0],
+                            final_outs[1],
+                            handler_reg,
+                            elem_fact,
+                        ) {
+                            #none -> (m, #none),
+                            #some((m4, post_g, post_v)) -> {
+                                d0: int ->? bool = Map();
+                                dead = d0
+                                    .set(prod.init_make_node, true)
+                                    .set(proj_nid, true)
+                                    .set(else_nid, true);
+                                s0: int ->? ValueId = Map();
+                                subst = s0.set(out_v, post_v);
+                                m5 = finalize_coll_rewrite(
+                                    m4,
+                                    root,
+                                    prod.region,
+                                    prod.outer_node,
+                                    [f_n, zv_n],
+                                    [post_g],
+                                    dead,
+                                    subst,
+                                );
+                                (m5, #some(outcome))
+                            },
+                        }
+                    } else { (m, #none) },
+                }
+            },
+        },
+    }
+}
+
+/// Splices a bare `#parFold` accumulator returning `#atom(empty_sym)` when empty.
+fuse_projected_bare_parfold(
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    proj_nid: NodeId,
+    pf_nid: NodeId,
+    op_flag: int,
+    empty_sym: SymId,
+    out_v: ValueId,
+    elem_fact: EdgeFact,
+    use_val: bool,
+    injective: bool,
+) -> (ZirModule, #none | #some(MapFuseOutcome)) {
+    alg = classify_pf_op_algebra(op_flag, elem_fact.ty);
+    match check_law_eligibility(alg, use_val, injective) {
+        #none -> (m, #none),
+        #some(outcome) -> match emit_scalar_zero_const(m, prod.region, elem_fact.ty) {
+            #none -> (m, #none),
+            #some((m1, zv_n, zv_v)) -> {
+                (m2, f_n, f_v) = emit_const_in(m1, prod.region, #bool(false), #bool);
+                match rewrite_coll_producer(
+                    m2,
+                    prod,
+                    #parFold(op_flag, use_val, elem_fact),
+                    [f_v, zv_v],
+                    [edge_fact_typed(#bool), elem_fact],
+                ) {
+                    #none -> (m, #none),
+                    #some((m3, final_outs)) -> if final_outs.len >= 2 {
+                        (m4, post_g, post_v) = emit_post_atom_gamma(
+                            m3,
+                            prod.region,
+                            final_outs[0],
+                            final_outs[1],
+                            empty_sym,
+                            elem_fact,
+                        );
+                        d0: int ->? bool = Map();
+                        dead = d0.set(prod.init_make_node, true).set(proj_nid, true).set(pf_nid, true);
+                        s0: int ->? ValueId = Map();
+                        subst = s0.set(out_v, post_v);
+                        m5 = finalize_coll_rewrite(
+                            m4,
+                            root,
+                            prod.region,
+                            prod.outer_node,
+                            [f_n, zv_n],
+                            [post_g],
+                            dead,
+                            subst,
+                        );
+                        (m5, #some(outcome))
+                    } else { (m, #none) },
+                }
+            },
+        },
+    }
+}
+
+/// Fuses `#elseHandle` wrapping `[MapKeys|MapValues|SeqOrderedValues(mid), Const, ParFold]` with optional
+/// `#empty` atom verification via [empty_sym].
+try_fuse_else_wrapped_parfold(
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    else_nid: NodeId,
+    body: RegionId,
+    arms: IdSpan,
+    is_set: bool,
+    empty_sym: #none | #some(SymId),
+) -> (ZirModule, #none | #some(MapFuseOutcome)) {
+    if prod.has_remove || body < 0 || body >= m.regions.len { (m, #none) } else {
+        arm_opt = match zir_else_arms(m, arms) {
+            #some(arms_list) -> if arms_list.len == 1 { #some(arms_list[0]) } else { #none },
+            #none -> #none,
+        };
+        match arm_opt {
+            #none -> (m, #none),
+            #some(arm) -> {
+                sym_ok = match empty_sym { #some(es) -> arm.atom.raw == es.raw, #none -> true };
+                breg = get_region_at(m, body);
+                if sym_ok && breg.results.len == 1 {
+                    match get_value_at(m, breg.results[0]).origin {
+                        #nodeOutput(pf_nid, 0) -> {
+                            pf_node = get_node_at(m, pf_nid);
+                            is_pf = match pf_node.kind {
+                                #prim(#parFold) -> pf_node.region == body,
+                                _ -> false,
+                            };
+                            pf_ins = node_ins(m, pf_nid);
+                            eouts = node_outs(m, else_nid);
+                            if is_pf && pf_ins.len >= 2 && eouts.len > 0 {
+                                use_val_opt = resolve_else_parfold_proj(
+                                    m,
+                                    body,
+                                    prod.mid_val,
+                                    pf_ins[0],
+                                    is_set,
+                                );
+                                match use_val_opt {
+                                    #none -> (m, #none),
+                                    #some(use_val) -> match decode_parfold_op(m, pf_ins[1]) {
+                                        #none -> (m, #none),
+                                        #some(op_flag) -> {
+                                            out_v = eouts[0];
+                                            elem_fact = edge_fact_of(m, out_v);
+                                            inj = key_proof_is_proven(
+                                                prove_theta_keys_injective(
+                                                    m,
+                                                    prod.prod_body,
+                                                    prod.insert_keys,
+                                                    prod.max_inserts_per_iter,
+                                                ),
+                                            );
+                                            fuse_projected_parfold(
+                                                m,
+                                                root,
+                                                prod,
+                                                else_nid,
+                                                else_nid,
+                                                op_flag,
+                                                arm.handler,
+                                                out_v,
+                                                elem_fact,
+                                                use_val,
+                                                inj,
+                                            )
+                                        },
+                                    },
+                                }
+                            } else { (m, #none) }
+                        },
+                        _ -> (m, #none),
+                    }
+                } else { (m, #none) }
+            },
+        }
+    }
+}
+
+/// Resolves whether `#parFold` input [arg0] reads values (`true`) or keys (`false`) from [mid_val].
+local resolve_else_parfold_proj(
+    m: ZirModule,
+    body: RegionId,
+    mid_val: ValueId,
+    arg0: ValueId,
+    is_set: bool,
+) -> #none | #some(bool) {
+    if arg0 == mid_val { #some(!is_set) } else {
+        match get_value_at(m, arg0).origin {
+            #nodeOutput(proj_nid, 0) -> {
+                pn = get_node_at(m, proj_nid);
+                pins = node_ins(m, proj_nid);
+                if pn.region != body || pins.len != 1 || pins[0] != mid_val { #none } else {
+                    match pn.kind {
+                        #prim(#mapValues) -> if !is_set { #some(true) } else { #none },
+                        #prim(#mapKeys) -> #some(false),
+                        #prim(#seqOrderedValues) -> #some(false),
+                        _ -> #none,
+                    }
+                }
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Collects outputs of bare or `#elseHandle`-wrapped `MapGet(mid_alias, key)` nodes in [body].
+collect_map_get_reads(
+    m: ZirModule,
+    body: RegionId,
+    mid_aliases: int ->? bool,
+    k_set: int ->? bool,
+) -> [ValueId] {
+    if body < 0 || body >= m.regions.len { [] } else {
+        nodes = get_region_at(m, body).nodes;
+        loop i {
+            initial .out: [ValueId] = [];
+            while i < nodes.len;
+            nid = nodes[i];
+            get_opt = match get_node_at(m, nid).kind {
+                #prim(#mapGet) -> #some(nid),
+                #elseHandle(eb, _, _) -> if eb >= 0 && eb < m.regions.len {
+                    er = get_region_at(m, eb);
+                    if er.results.len == 1 {
+                        match get_value_at(m, er.results[0]).origin {
+                            #nodeOutput(node, 0) -> match get_node_at(m, node).kind {
+                                #prim(#mapGet) -> #some(node),
+                                _ -> #none,
+                            },
+                            _ -> #none,
+                        }
+                    } else { #none }
+                } else { #none },
+                _ -> #none,
+            };
+            out' = match get_opt {
+                #some(gn) -> {
+                    ins = node_ins(m, gn);
+                    outs = node_outs(m, nid);
+                    if ins.len == 2
+                        && has_key(mid_aliases, ins[0])
+                        && has_key(k_set, ins[1])
+                        && outs.len > 0 { out.push(outs[0]) } else { out }
+                },
+                #none -> out,
+            };
+        }.out
+    }
+}

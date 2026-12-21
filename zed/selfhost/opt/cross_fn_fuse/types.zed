@@ -1,0 +1,374 @@
+//! Shared data structures, constants, and read-only IR predicates for pure-Zed cross-function
+//! Map/Set/Range/ParFold/Zip fusion (`Phase UMP-4` / `Wave O24`).
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_intra.rs Mirrors:
+//! crates/zed-opt/src/cross_fn_fuse/hoist_map.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_entries.rs Mirrors:
+//! crates/zed-opt/src/cross_fn_fuse/hoist_parfold.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_set.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_slice.rs
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_child_regions,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+};
+import opt.cross_fn_fuse_ir.simplify.{const_int_of};
+import opt.cross_fn_fuse_ir.types.{CountedStreamConsumer, GuardedOuter, NO_IDX};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
+import zir.par_fold_flags.{par_fold_flags_decode};
+
+/// Named structural limits for cross-function algebraic collection fusion.
+CROSS_OPT_LIMITS = {
+    #maxExprDepth -> 8,
+    #maxTreeDepth -> 10,
+    #maxSliceDepth -> 5,
+    #maxChainStages -> 8,
+    #maxEntrySteps -> 8,
+};
+
+/// Maximum recursion depth for induction-stride and affine-key analysis.
+MAX_EXPR_DEPTH = CROSS_OPT_LIMITS[#maxExprDepth];
+
+/// Maximum recursion depth for linear `MapSet`/`SetInsert` tree verification.
+MAX_TREE_DEPTH = CROSS_OPT_LIMITS[#maxTreeDepth];
+
+/// Maximum nested `#gamma` depth for backward consumer slicing.
+MAX_SLICE_DEPTH = CROSS_OPT_LIMITS[#maxSliceDepth];
+
+/// Maximum number of `.where`/`.map` stages before a `ParFold` terminal.
+MAX_CHAIN_STAGES = CROSS_OPT_LIMITS[#maxChainStages];
+
+/// Maximum associative-commutative chain length in entry-fold updates.
+MAX_ENTRY_STEPS = CROSS_OPT_LIMITS[#maxEntrySteps];
+
+/// Which algebraic Map/Set fusion law succeeded.
+type MapFuseOutcome = #pointQuery | #injectiveStream | #idempotentFold | #pipeline;
+
+/// Algebraic classification of a reduction consumer over `MapKeys`/`MapValues`/`Set`.
+type ReductionAlgebra = #idempotent | #assocCommNonIdempotent | #disallowed;
+
+/// Proven key/element injectivity witness for a `#theta` Map or Set builder.
+type KeyInjectivityProof = #directIv(int, int)
+    | #affineIv(int, int, int, int)
+    | #tupleIv(int, int, int, int, int)
+    | #notProven;
+
+/// Single stage in a `.where` (`#discard`) / `.map` (`#reindex`) chain before `#parFold`.
+type ChainStage = #filter(RegionId) | #map(RegionId);
+
+/// Matched `MapMake`/`SetMake` + `#theta` (bare or `#gamma`-guarded) producer.
+struct CollBuilderProducer {
+    region: RegionId,
+    outer_node: NodeId,
+    init_make_node: NodeId,
+    guarded: #none | #some(GuardedOuter),
+    prod_theta: NodeId,
+    prod_body: RegionId,
+    theta_coll_slot: int,
+    mid_val: ValueId,
+    has_remove: bool,
+    max_inserts_per_iter: int,
+    insert_keys: [ValueId],
+}
+
+/// Specifies what accumulator update to emit at each `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` leaf.
+type CollEmitKind = #contains(ValueId)
+    | #mapGet(ValueId, EdgeFact)
+    | #countLen
+    | #streamFold(CountedStreamConsumer, RegionSlicePlan, bool)
+    | #parFold(int, bool, EdgeFact);
+
+/// Extended hoisting counters covering arrays, ranges, maps, and sets (`Phase UMP-4`).
+struct MapHoistStats {
+    intermediates_eliminated: int,
+    horizontal_fusions: int,
+    range_stream_hoists: int,
+    map_point_query_fusions: int,
+    map_injective_stream_fusions: int,
+    map_idempotent_fusions: int,
+    set_fusions: int,
+    maps_eliminated: int,
+    sets_eliminated: int,
+}
+
+/// Matched Law M1/M2a scalar `(k, v)` entry-fold consumer plan over an injective Map builder.
+struct MapEntriesFoldPlan {
+    keys_nid: NodeId,
+    pre_len_nid: NodeId,
+    pre_cmp_nid: NodeId,
+    gamma_nid: NodeId,
+    acc_out: ValueId,
+    acc_init: ValueId,
+    acc_param: ValueId,
+    acc_next: ValueId,
+    acc_fact: EdgeFact,
+    k_vals: [ValueId],
+    v_vals: [ValueId],
+    slice_nodes: [NodeId],
+    invariant_map: int ->? ValueId,
+}
+
+/// Matched Law M2c key-preserving Map-to-Map pipeline consumer plan.
+struct MapTransformPlan {
+    keys_nid: NodeId,
+    pre_len_nid: NodeId,
+    pre_cmp_nid: NodeId,
+    gamma_nid: NodeId,
+    out_val: ValueId,
+    out_init_val: ValueId,
+    out_fact: EdgeFact,
+    k_vals: [ValueId],
+    v_vals: [ValueId],
+    val_expr_nodes: [NodeId],
+    transformed_val: ValueId,
+    invariant_map: int ->? ValueId,
+}
+
+/// Matched `Discard`/`Reindex` + exact associative `ParFold` consumer chain.
+struct ParFoldChain {
+    stages: [ChainStage],
+    op: int,
+    elem_ty: ZirType,
+    empty_const: ConstVal,
+    needs_seen: bool,
+    terminal_out: ValueId,
+    dead_nodes: int ->? bool,
+}
+
+/// Backward dataflow slice plan for one consumer region, including projected `#gamma` nodes.
+struct RegionSlicePlan {
+    live_nodes: int ->? bool,
+    gammas: int ->? ProjectedGammaPlan,
+    used_param_indices: [int],
+}
+
+/// Projection descriptor for a live `#gamma` inside a backward-sliced consumer region.
+struct ProjectedGammaPlan { keep_outputs: [int], keep_fwds: [int], branch_plans: [RegionSlicePlan] }
+
+/// Immutable context threaded through recursive backward slicing of a consumer region.
+struct SliceCtx {
+    elem_vals: [ValueId],
+    j_param: ValueId,
+    disallowed: int ->? bool,
+    cons_subtree: int ->? bool,
+    dead_guard_r0: RegionId,
+    dead_guard_r1: RegionId,
+}
+
+/// Returns zero-initialized `MapHoistStats`.
+empty_map_hoist_stats() -> MapHoistStats = MapHoistStats(
+    intermediates_eliminated: 0,
+    horizontal_fusions: 0,
+    range_stream_hoists: 0,
+    map_point_query_fusions: 0,
+    map_injective_stream_fusions: 0,
+    map_idempotent_fusions: 0,
+    set_fusions: 0,
+    maps_eliminated: 0,
+    sets_eliminated: 0,
+);
+
+/// Returns `true` when [p] is a proven key-injectivity witness.
+key_proof_is_proven(p: KeyInjectivityProof) -> bool = match p { #notProven -> false, _ -> true };
+
+/// Returns `true` when [target] appears in [xs].
+contains_int(xs: [int], target: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    if xs[i] == target {
+        hit' = true;
+    };
+}.hit;
+
+/// Returns the first index of [target] in [xs], or `NO_IDX`.
+find_int_pos(xs: [int], target: int) -> int = loop i {
+    initial .pos = NO_IDX;
+    while i < xs.len && pos == NO_IDX;
+    if xs[i] == target {
+        pos' = i;
+    };
+}.pos;
+
+/// Returns `xs[idx]` when in bounds, otherwise [def_v].
+get_int(xs: [int], idx: int, def_v: int) -> int = if idx >= 0 && idx < xs.len { xs[idx] } else { def_v };
+
+/// Returns `true` when [k] is present in set-map [s].
+has_key(s: int ->? bool, k: int) -> bool = s.get(k) else #notFound -> @sentinel false;
+
+/// Returns `true` when [m] has a value bound for [k].
+has_val_key(m: int ->? ValueId, k: int) -> bool = match m.get(k) { #notFound -> false, _ -> true };
+
+/// Returns `m[k]` when present, otherwise [def_v].
+get_val_or(m: int ->? ValueId, k: int, def_v: ValueId) -> ValueId = m.get(k)
+    else #notFound -> @sentinel def_v;
+
+/// Returns `EdgeFact` for [vid], defaulting to `edge_fact_unknown()`.
+edge_fact_of(m: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(m, vid) {
+    #some(ef) -> ef,
+    #none -> edge_fact_unknown(),
+};
+
+/// Strips provenance/alias metadata from a cloned `EdgeFact`, preserving only its `ZirType`.
+sanitize_cloned_fact(m: ZirModule, vid: ValueId) -> EdgeFact = edge_fact_typed(edge_fact_of(m, vid).ty);
+
+/// Unwraps `#union([T, #atom(_)...])` to the sole non-atom scalar type `T`.
+unwrap_fallible_scalar_ty(ty: ZirType) -> ZirType = match ty {
+    #union(ms) -> {
+        st = loop i {
+            initial .count = 0;
+            initial .first: ZirType = ty;
+            while i < ms.len && count < 2;
+            is_atom = match ms[i] { #atomAny -> true, #atomSym(_) -> true, _ -> false };
+            if !is_atom {
+                if count == 0 {
+                    first' = ms[i];
+                };
+                count' = count + 1;
+            };
+        };
+        if st.count == 1 { st.first } else { ty }
+    },
+    _ -> ty,
+};
+
+/// Decodes a `#parFold` operation tag from constant flags value [v].
+decode_parfold_op(m: ZirModule, v: ValueId) -> #none | #some(int) = match const_int_of(m, v) {
+    #none -> #none,
+    #some(raw) -> match par_fold_flags_decode(raw) {
+        #some(f) -> #some(f.op),
+        #none -> if raw >= 0 && raw <= 255 { #some(raw) } else { #none },
+    },
+};
+
+/// Returns `true` when [vid] is referenced by any module keypath entry.
+value_in_keypaths(m: ZirModule, vid: ValueId) -> bool = loop i {
+    initial .hit = false;
+    while i < m.keypaths.len && !hit;
+    kp = m.keypaths[i];
+    if kp.value == vid || match kp.source { #some(sv) -> sv == vid, #none -> false } {
+        hit' = true;
+    };
+}.hit;
+
+/// Returns `true` when [rid] contains only `#constVal` and `#returnNode` nodes.
+region_has_only_consts(m: ZirModule, rid: RegionId) -> bool {
+    nodes = get_region_at(m, rid).nodes;
+    loop i {
+        initial .ok = true;
+        while i < nodes.len && ok;
+        ok' = match get_node_at(m, nodes[i]).kind { #constVal(_) -> true, #returnNode -> true, _ -> false };
+    }.ok
+}
+
+/// Finds the sole `#theta` node in [rid] when all sibling nodes are `#constVal`.
+find_sole_theta_only(m: ZirModule, rid: RegionId) -> #none | #some((NodeId, RegionId)) {
+    nodes = get_region_at(m, rid).nodes;
+    st = loop i {
+        initial .ok = true;
+        initial .found: #none | #some((NodeId, RegionId)) = #none;
+        while i < nodes.len && ok;
+        nid = nodes[i];
+        match get_node_at(m, nid).kind {
+            #theta(body) -> match found {
+                #none -> {
+                    found' = #some((nid, body));
+                },
+                #some(_) -> {
+                    ok' = false;
+                },
+            },
+            #constVal(_) -> {
+                ok' = true;
+            },
+            _ -> {
+                ok' = false;
+            },
+        };
+    };
+    if st.ok { st.found } else { #none }
+}
+
+/// Finds the sole `#theta` node in [rid] when all sibling nodes are pure LICM setup (`#constVal` or
+/// `#arrayLen`).
+find_sole_theta_with_pure_setup(m: ZirModule, rid: RegionId) -> #none | #some((NodeId, RegionId)) {
+    nodes = get_region_at(m, rid).nodes;
+    st = loop i {
+        initial .ok = true;
+        initial .found: #none | #some((NodeId, RegionId)) = #none;
+        while i < nodes.len && ok;
+        nid = nodes[i];
+        match get_node_at(m, nid).kind {
+            #theta(body) -> match found {
+                #none -> {
+                    found' = #some((nid, body));
+                },
+                #some(_) -> {
+                    ok' = false;
+                },
+            },
+            #constVal(_) -> {
+                ok' = true;
+            },
+            #prim(#arrayLen) -> {
+                ok' = true;
+            },
+            _ -> {
+                ok' = false;
+            },
+        };
+    };
+    if st.ok { st.found } else { #none }
+}
+
+/// Returns `true` when [target] is read by any node input or region result inside [root]'s subtree.
+val_used_in_subtree(m: ZirModule, root: RegionId, target: ValueId) -> bool {
+    regs = collect_subtree_regions(m, root);
+    loop i {
+        initial .hit = false;
+        while i < regs.len && !hit;
+        reg = get_region_at(m, regs[i]);
+        if contains_int(reg.results, target) {
+            hit' = true;
+        } else {
+            hit' = loop j {
+                initial .nh = false;
+                while j < reg.nodes.len && !nh;
+                if contains_int(node_ins(m, reg.nodes[j]), target) {
+                    nh' = true;
+                };
+            }.nh;
+        };
+    }.hit
+}
+
+/// Returns `true` when every node in [root]'s subtree is pure and avoids `#loadParam`, `#portCall`, and
+/// impure calls.
+subtree_is_pure_no_load_param(m: ZirModule, root: RegionId, pure_funcs: [bool]) -> bool {
+    regs = collect_subtree_regions(m, root);
+    loop i {
+        initial .ok = true;
+        while i < regs.len && ok;
+        nodes = get_region_at(m, regs[i]).nodes;
+        ok' = loop j {
+            initial .rok = true;
+            while j < nodes.len && rok;
+            rok' = match get_node_at(m, nodes[j]).kind {
+                #loadParam(_) -> false,
+                #portCall(_, _) -> false,
+                #apply(#direct(fid)) -> if fid >= 0 && fid < pure_funcs.len { pure_funcs[fid] } else {
+                    false
+                },
+                #apply(_) -> false,
+                _ -> true,
+            };
+        }.rok;
+    }.ok
+}

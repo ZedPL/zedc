@@ -1,0 +1,369 @@
+//! Shared ZIR emission, snapshot cloning, and tail-splicing helpers for carrier fan-out fusion
+//! (`zed/selfhost/opt/carrier_fuse/fanout_emit_util.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/fanout.rs and fanout_guarded_emit.rs (IR builder helpers).
+
+import opt.carrier_fuse.fanout_types.{CarrierFuseReport, CarrierKind, FusedStreamCert, NO_IDX, node_out0};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+    rewrite_value_in_regions,
+};
+import span.types.{Span, span_synthetic};
+import zir.arr.{get_int};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_edge_fact};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp, id_span_new};
+
+/// Immutable snapshot of a single IR node used during demand-driven region cloning.
+struct NodeSnap {
+    node: NodeId,
+    kind: NodeKind,
+    inputs: [ValueId],
+    outputs: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+    branch_snaps: [RegionSnap],
+}
+
+/// Snapshot of a nested branch region (`#gamma` arm) for recursive pure cloning.
+struct RegionSnap { params: [ValueId], nodes: [NodeSnap], results: [ValueId] }
+
+/// Collects a map from every output `ValueId` defined in [rid] (and nested `#gamma` branches) to its
+/// [NodeSnap], bounded by depth 16.
+snapshot_region_defs(m: ZirModule, rid: RegionId) -> int ->? NodeSnap {
+    snapshot_region_defs_fuel(m, rid, 16)
+}
+
+/// Fuel-bounded implementation of [snapshot_region_defs].
+local snapshot_region_defs_fuel(m: ZirModule, rid: RegionId, fuel: int[0..=16]) -> int ->? NodeSnap {
+    empty_snaps: int ->? NodeSnap = Map();
+    if fuel == 0 || rid < 0 || rid >= m.regions.len { empty_snaps } else {
+        reg = get_region_at(m, rid);
+        loop i {
+            initial .out = empty_snaps;
+            while i < reg.nodes.len;
+            nid = get_int(reg.nodes, i, NO_IDX);
+            snap = make_node_snap(m, nid, fuel - 1);
+            out' = loop j {
+                initial .o2 = out;
+                while j < snap.outputs.len;
+                o2*.set(get_int(snap.outputs, j, NO_IDX), snap);
+            }.o2;
+        }.out
+    }
+}
+
+/// Captures a single [NodeSnap] for [nid] including `#gamma` branch snapshots up to [fuel].
+local make_node_snap(m: ZirModule, nid: NodeId, fuel: int[0..=16]) -> NodeSnap {
+    nd = get_node_at(m, nid);
+    ins = node_ins(m, nid);
+    outs = node_outs(m, nid);
+    out_facts = for ov in outs {
+        match zir_edge_fact(m, ov) { #some(ef) -> ef, #none -> edge_fact_unknown() }
+    };
+    sp = if nid >= 0 && nid < m.node_spans.len { m.node_spans[nid] } else { span_synthetic() };
+    branch_snaps: [RegionSnap] = match nd.kind {
+        #gamma(brs) -> if fuel > 0 { snapshot_gamma_branches(m, brs, fuel - 1) } else { [] },
+        _ -> [],
+    };
+    NodeSnap(node: nid, kind: nd.kind, inputs: ins, outputs: outs, out_facts:, span: sp, branch_snaps:)
+}
+
+/// Captures [RegionSnap] entries for each `#gamma` branch in [brs].
+local snapshot_gamma_branches(m: ZirModule, brs: IdSpan, fuel: int[0..=16]) -> [RegionSnap] {
+    bs = region_pool_list(m, brs);
+    for b_rid in bs {
+        breg = get_region_at(m, b_rid);
+        b_snaps = for bn in breg.nodes { make_node_snap(m, bn, fuel) };
+        RegionSnap(params: breg.params, nodes: b_snaps, results: breg.results)
+    }
+}
+
+/// Allocates a new `Region` of [kind] with [param_facts] in [m], returning `(m1, rid, param_ids)`.
+emit_region(m: ZirModule, kind: RegionKind, param_facts: [EdgeFact]) -> (ZirModule, RegionId, [ValueId]) {
+    rid = m.regions.len;
+    st = loop i {
+        initial .vs = m.values;
+        initial .efs = m.edge_facts;
+        initial .pids: [ValueId] = [];
+        while i < param_facts.len;
+        vid = vs.len;
+        vs*.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
+        efs*.push(param_facts[i]);
+        pids*.push(vid);
+    };
+    reg = Region(kind:, params: st.pids, nodes: [], results: []);
+    m1 = m with { regions = m.regions.push(reg), values = st.vs, edge_facts = st.efs };
+    (m1, rid, st.pids)
+}
+
+/// Sets the result values of region [rid] in [m] to [results].
+emit_set_results(m: ZirModule, rid: RegionId, results: [ValueId]) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len { m } else {
+        reg = m.regions[rid] with { results = results };
+        m with { regions = m.regions.set(rid, reg) }
+    }
+}
+
+/// Appends a new `Node` of [kind] into [rid] with [inputs], [out_facts], and [sp].
+local emit_node_raw(
+    m: ZirModule,
+    rid: RegionId,
+    kind: NodeKind,
+    inputs: [ValueId],
+    out_facts: [EdgeFact],
+    sp: Span,
+) -> (ZirModule, NodeId, [ValueId]) {
+    nid = m.nodes.len;
+    (m1, in_span) = append_value_pool(m, inputs);
+    st = loop i {
+        initial .vs = m1.values;
+        initial .efs = m1.edge_facts;
+        initial .oids: [ValueId] = [];
+        while i < out_facts.len;
+        vid = vs.len;
+        vs*.push(ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none));
+        efs*.push(out_facts[i]);
+        oids*.push(vid);
+    };
+    m2 = m1 with { values = st.vs, edge_facts = st.efs };
+    (m3, out_span) = append_value_pool(m2, st.oids);
+    nd = Node(region: rid, kind:, inputs: in_span, outputs: out_span);
+    m4 = m3 with { nodes = m3.nodes.push(nd), node_spans = m3.node_spans.push(sp) };
+    m5 = if rid >= 0 && rid < m4.regions.len {
+        reg = m4.regions[rid];
+        m4 with { regions = m4.regions.set(rid, reg with { nodes = reg.nodes.push(nid) }) }
+    } else { m4 };
+    (m5, nid, st.oids)
+}
+
+/// Appends a `#constVal` node holding [cval] with [fact] into [rid].
+emit_const(m: ZirModule, rid: RegionId, cval: ConstVal, fact: EdgeFact, sp: Span) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    cid = m.consts.len;
+    m1 = m with { consts = m.consts.push(cval) };
+    (m2, nid, outs) = emit_node_raw(m1, rid, #constVal(cid), [], [fact], sp);
+    (m2, nid, get_int(outs, 0, NO_IDX))
+}
+
+/// Appends a `#prim(op)` node into [rid] with [inputs] and [out_fact].
+emit_prim(m: ZirModule, rid: RegionId, op: PrimOp, inputs: [ValueId], out_fact: EdgeFact, sp: Span) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, outs) = emit_node_raw(m, rid, #prim(op), inputs, [out_fact], sp);
+    (m1, nid, get_int(outs, 0, NO_IDX))
+}
+
+/// Appends a `#theta(body)` node into [rid] with [inputs] and [out_facts].
+emit_theta(
+    m: ZirModule,
+    rid: RegionId,
+    body: RegionId,
+    inputs: [ValueId],
+    out_facts: [EdgeFact],
+    sp: Span,
+) -> (ZirModule, NodeId, [ValueId]) {
+    emit_node_raw(m, rid, #theta(body), inputs, out_facts, sp)
+}
+
+/// Appends a `#gamma` node over [branches] into [rid] with [inputs] and [out_facts].
+emit_gamma_multi(
+    m: ZirModule,
+    rid: RegionId,
+    branches: [RegionId],
+    inputs: [ValueId],
+    out_facts: [EdgeFact],
+    sp: Span,
+) -> (ZirModule, NodeId, [ValueId]) {
+    start = m.region_pool.len;
+    rp = loop i {
+        initial .p = m.region_pool;
+        while i < branches.len;
+        p*.push(get_int(branches, i, NO_IDX));
+    }.p;
+    m1 = m with { region_pool = rp };
+    br_span = id_span_new(start, branches.len);
+    emit_node_raw(m1, rid, #gamma(br_span), inputs, out_facts, sp)
+}
+
+/// Demand-clones [val] and its pure transitive dependencies from [defs] into [dst_rid], returning
+/// `(m1, vmap1, cloned_val)`.
+clone_snap(m: ZirModule, dst_rid: RegionId, defs: int ->? NodeSnap, vmap: int ->? ValueId, val: ValueId) -> (
+    ZirModule,
+    int ->? ValueId,
+    ValueId,
+) {
+    clone_snap_fuel(m, dst_rid, defs, vmap, val, 16)
+}
+
+/// Fuel-bounded recursive implementation of [clone_snap].
+local clone_snap_fuel(
+    m: ZirModule,
+    dst_rid: RegionId,
+    defs: int ->? NodeSnap,
+    vmap: int ->? ValueId,
+    val: ValueId,
+    fuel: int[0..=16],
+) -> (ZirModule, int ->? ValueId, ValueId) {
+    mapped = vmap.get(val) else #notFound -> @sentinel NO_IDX;
+    if mapped != NO_IDX || fuel == 0 { (m, vmap, if mapped != NO_IDX then mapped else val) } else {
+        match defs.get(val) {
+            #notFound -> (m, vmap, val),
+            snap -> {
+                // Clone all input dependencies first.
+                st = loop i {
+                    initial .mc = m;
+                    initial .vm = vmap;
+                    initial .new_ins: [ValueId] = [];
+                    while i < snap.inputs.len;
+                    iv = get_int(snap.inputs, i, NO_IDX);
+                    (mc1, vm1, niv) = clone_snap_fuel(mc, dst_rid, defs, vm, iv, fuel - 1);
+                    mc' = mc1;
+                    vm' = vm1;
+                    new_ins*.push(niv);
+                };
+                (m2, outs) = emit_cloned_snap_node(st.mc, dst_rid, snap, st.new_ins, fuel - 1);
+                vm2 = loop j {
+                    initial .v = st.vm;
+                    while j < snap.outputs.len && j < outs.len;
+                    v*.set(get_int(snap.outputs, j, NO_IDX), get_int(outs, j, NO_IDX));
+                }.v;
+                res_v = vm2.get(val) else #notFound -> @sentinel val;
+                (m2, vm2, res_v)
+            },
+        }
+    }
+}
+
+/// Emits a cloned node from [snap] (including nested `#gamma` branches) into [dst_rid].
+local emit_cloned_snap_node(
+    m: ZirModule,
+    dst_rid: RegionId,
+    snap: NodeSnap,
+    new_ins: [ValueId],
+    fuel: int[0..=16],
+) -> (ZirModule, [ValueId]) {
+    match snap.kind {
+        #gamma(_) -> {
+            st = loop b_i {
+                initial .mc = m;
+                initial .br_ids: [RegionId] = [];
+                while b_i < snap.branch_snaps.len;
+                bs = snap.branch_snaps[b_i];
+                pfacts = for _ in bs.params { edge_fact_unknown() };
+                (mc1, b_rid, b_pids) = emit_region(mc, #gammaBranch, pfacts);
+                bvm0 = loop p_i {
+                    initial .vm: int ->? ValueId = Map();
+                    while p_i < bs.params.len && p_i < b_pids.len;
+                    vm*.set(get_int(bs.params, p_i, NO_IDX), get_int(b_pids, p_i, NO_IDX));
+                }.vm;
+                b_st = loop n_i {
+                    initial .mb = mc1;
+                    initial .bvm = bvm0;
+                    while n_i < bs.nodes.len;
+                    ns = bs.nodes[n_i];
+                    ns_ins = for iv in ns.inputs { bvm.get(iv) else #notFound -> @sentinel iv };
+                    (mb1, ns_outs) = if fuel > 0 {
+                        emit_cloned_snap_node(mb, b_rid, ns, ns_ins, fuel - 1)
+                    } else {
+                        (mb2, _, o2) = emit_node_raw(mb, b_rid, ns.kind, ns_ins, ns.out_facts, ns.span);
+                        (mb2, o2)
+                    };
+                    mb' = mb1;
+                    bvm' = loop o_i {
+                        initial .v = bvm;
+                        while o_i < ns.outputs.len && o_i < ns_outs.len;
+                        v*.set(get_int(ns.outputs, o_i, NO_IDX), get_int(ns_outs, o_i, NO_IDX));
+                    }.v;
+                };
+                b_res = for rv in bs.results { b_st.bvm.get(rv) else #notFound -> @sentinel rv };
+                mc' = emit_set_results(b_st.mb, b_rid, b_res);
+                br_ids*.push(b_rid);
+            };
+            (m2, _, g_outs) = emit_gamma_multi(st.mc, dst_rid, st.br_ids, new_ins, snap.out_facts, snap.span);
+            (m2, g_outs)
+        },
+        _ -> {
+            (m1, _, outs) = emit_node_raw(m, dst_rid, snap.kind, new_ins, snap.out_facts, snap.span);
+            (m1, outs)
+        },
+    }
+}
+
+/// Rewrites all references to [old_v] with [new_v] throughout the region subtree rooted at [root_rid].
+replace_value_in_tree(m: ZirModule, root_rid: RegionId, old_v: ValueId, new_v: ValueId) -> ZirModule {
+    regs = collect_subtree_regions(m, root_rid);
+    subst0: int ->? ValueId = Map();
+    subst = subst0.set(old_v, new_v);
+    rewrite_value_in_regions(m, regs, subst)
+}
+
+/// Moves the last [tail_count] nodes appended to [rid] so they appear immediately before [anchor].
+splice_tail_before(m: ZirModule, rid: RegionId, anchor: NodeId, tail_count: int) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len || tail_count <= 0 { m } else {
+        reg = m.regions[rid];
+        total = reg.nodes.len;
+        if tail_count >= total { m } else {
+            split = total - tail_count;
+            anchor_pos = loop i {
+                initial .pos = NO_IDX;
+                while i < split && pos == NO_IDX;
+                if get_int(reg.nodes, i, NO_IDX) == anchor {
+                    pos' = i;
+                };
+            }.pos;
+            if anchor_pos == NO_IDX { m } else {
+                reordered = loop i {
+                    initial .out: [NodeId] = [];
+                    while i < total;
+                    if i == anchor_pos {
+                        out' = loop t {
+                            initial .o2 = out;
+                            while t < tail_count;
+                            o2*.push(get_int(reg.nodes, split + t, NO_IDX));
+                        }.o2.push(get_int(reg.nodes, i, NO_IDX));
+                    } else if i < split {
+                        out*.push(get_int(reg.nodes, i, NO_IDX));
+                    };
+                }.out;
+                reg1 = reg with { nodes = reordered };
+                m with { regions = m.regions.set(rid, reg1) }
+            }
+        }
+    }
+}
+
+/// Records a `FusedStreamCert` and increments fused stream / allocation counters in [report].
+record_fused_cert(
+    report: CarrierFuseReport,
+    func: FuncId,
+    carrier: CarrierKind,
+    prod_node: NodeId,
+    cons_node: NodeId,
+    hoisted: int,
+) -> CarrierFuseReport {
+    cert = FusedStreamCert(
+        func:,
+        carrier:,
+        producer_node: prod_node,
+        consumer_node: cons_node,
+        eliminated_bytes_est: 0,
+    );
+    report with {
+        fused_streams = report.fused_streams + 1,
+        hoisted_allocations = report.hoisted_allocations + hoisted,
+        certs = report.certs.push(cert),
+    }
+}

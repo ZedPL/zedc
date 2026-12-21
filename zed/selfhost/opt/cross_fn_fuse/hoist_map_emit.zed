@@ -1,0 +1,469 @@
+//! ZIR rewriters for Algebraic Map & Set cross-function fusion (`Phase UMP-4`: Laws M1, M2a, M2b, M2c, and
+//! M3).
+//!
+//! Splices scalar accumulators (`found`, `(found, val)`, `count`, fold accumulators, or `#parFold`
+//! accumulators) directly into the producer's linear `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` tree and
+//! deletes the intermediate `MapMake`/`SetMake`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_passthrough_branch,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    rewrite_guarded_outer,
+    set_region_at,
+    splice_node_inputs,
+    splice_node_outputs,
+    splice_one_for_many,
+    splice_region_params,
+};
+import opt.cross_fn_fuse.hoist_map_tree.{find_captured_coll_in_branches};
+import opt.cross_fn_fuse.hoist_slice_clone.{clone_consumer_step_slice};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, CollEmitKind, edge_fact_of, unwrap_fallible_scalar_ty};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at, get_region_at, get_value_at, node_ins, region_pool_list};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import zir.facts.{EdgeFact};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, PrimOp};
+import zir.par_fold_flags.{
+    par_fold_op_add,
+    par_fold_op_and,
+    par_fold_op_bit_and,
+    par_fold_op_bit_or,
+    par_fold_op_bit_xor,
+    par_fold_op_max,
+    par_fold_op_min,
+    par_fold_op_mul,
+    par_fold_op_or,
+};
+
+/// Rewrites [prod] to carry the accumulator(s) required by [kind], returning the updated module and final
+/// post-loop accumulator value(s) in `prod.region`.
+rewrite_coll_producer(
+    m: ZirModule,
+    prod: CollBuilderProducer,
+    kind: CollEmitKind,
+    new_inits: [ValueId],
+    new_facts: [EdgeFact],
+) -> #none | #some((ZirModule, [ValueId])) {
+    if prod.prod_body < 0 || prod.prod_body >= m.regions.len { #none } else {
+        r = get_region_at(m, prod.prod_body);
+        slot = prod.theta_coll_slot;
+        if slot < 0 || slot >= r.params.len || 1 + slot >= r.results.len { #none } else {
+            old_p = r.params[slot];
+            old_out = r.results[1 + slot];
+            match splice_region_params(m, prod.prod_body, slot, new_facts) {
+                #none -> #none,
+                #some((m1, body_accs)) -> match rewrite_coll_tree_region(
+                    m1,
+                    prod.prod_body,
+                    old_p,
+                    old_out,
+                    body_accs,
+                    new_facts,
+                    kind,
+                ) {
+                    #none -> #none,
+                    #some((m2, body_nexts)) -> {
+                        breg = get_region_at(m2, prod.prod_body);
+                        m3 = set_region_at(
+                            m2,
+                            prod.prod_body,
+                            breg with { results = splice_one_for_many(breg.results, 1 + slot, body_nexts) },
+                        );
+                        match prod.guarded {
+                            #some(g) -> match rewrite_guarded_outer(
+                                m3,
+                                prod.region,
+                                prod.prod_theta,
+                                slot,
+                                g,
+                                new_inits,
+                                new_facts,
+                            ) {
+                                #none -> #none,
+                                #some((m4, outs)) -> #some((m4, outs)),
+                            },
+                            #none -> {
+                                m4 = splice_node_inputs(m3, prod.prod_theta, slot, new_inits);
+                                (m5, outs) = splice_node_outputs(
+                                    m4,
+                                    prod.region,
+                                    prod.prod_theta,
+                                    slot,
+                                    new_facts,
+                                );
+                                #some((m5, outs))
+                            },
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Recursively rewrites linear `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` and `#gamma` nodes in [cur_rid]
+/// transforming [old_in] into [old_out] to thread [cur_accs].
+local rewrite_coll_tree_region(
+    m: ZirModule,
+    cur_rid: RegionId,
+    old_in: ValueId,
+    old_out: ValueId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    kind: CollEmitKind,
+) -> #none | #some((ZirModule, [ValueId])) {
+    if old_in == old_out { #some((m, cur_accs)) } else {
+        match get_value_at(m, old_out).origin {
+            #nodeOutput(node, index) -> match get_node_at(m, node).kind {
+                #prim(op) -> if is_coll_update_op(op) {
+                    ins = node_ins(m, node);
+                    if ins.len < 2 { #none } else {
+                        match rewrite_coll_tree_region(
+                            m,
+                            cur_rid,
+                            old_in,
+                            ins[0],
+                            cur_accs,
+                            new_facts,
+                            kind,
+                        ) {
+                            #none -> #none,
+                            #some((m1, prev_accs)) -> splice_coll_op_node(
+                                m1,
+                                cur_rid,
+                                node,
+                                op,
+                                ins,
+                                prev_accs,
+                                kind,
+                            ),
+                        }
+                    }
+                } else { #none },
+                #gamma(branches) -> rewrite_coll_gamma_node(
+                    m,
+                    cur_rid,
+                    node,
+                    branches,
+                    index,
+                    old_in,
+                    cur_accs,
+                    new_facts,
+                    kind,
+                ),
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Returns `true` when [op] is one of `MapSet`, `MapRemove`, `SetInsert`, or `SetRemove`.
+local is_coll_update_op(op: PrimOp) -> bool = match op {
+    #mapSet -> true,
+    #mapRemove -> true,
+    #setInsert -> true,
+    #setRemove -> true,
+    _ -> false,
+};
+
+/// Returns `true` when [v] has a `#map` or `#set` edge fact type in [m].
+local is_map_or_set_val(m: ZirModule, v: ValueId) -> bool = match edge_fact_of(m, v).ty {
+    #map(_, _) -> true,
+    #set(_) -> true,
+    _ -> false,
+};
+
+/// Rewrites a 2-branch `#gamma` inside a linear Map/Set update tree.
+local rewrite_coll_gamma_node(
+    m: ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    branches: IdSpan,
+    g_out_idx: int,
+    old_in: ValueId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    kind: CollEmitKind,
+) -> #none | #some((ZirModule, [ValueId])) {
+    brs = region_pool_list(m, branches);
+    gins = node_ins(m, node);
+    if brs.len < 2 || gins.len == 0 { #none } else {
+        fwd_idx = loop fi {
+            initial .pos = NO_IDX;
+            while 1 + fi < gins.len && pos == NO_IDX;
+            v = gins[1 + fi];
+            if v == old_in || is_map_or_set_val(m, v) {
+                pos' = fi;
+            };
+        }.pos;
+        base_opt = if fwd_idx >= 0 && 1 + fwd_idx < gins.len { #some(gins[1 + fwd_idx]) } else {
+            find_captured_coll_in_branches(m, brs[0], brs[1], old_in)
+        };
+        match base_opt {
+            #none -> #none,
+            #some(base_in) -> {
+                base_res = if base_in == old_in { #some((m, cur_accs)) } else {
+                    rewrite_coll_tree_region(m, cur_rid, old_in, base_in, cur_accs, new_facts, kind)
+                };
+                match base_res {
+                    #none -> #none,
+                    #some((m1, base_accs)) -> rewrite_coll_gamma_branches(
+                        m1,
+                        cur_rid,
+                        node,
+                        brs,
+                        fwd_idx,
+                        base_in,
+                        base_accs,
+                        g_out_idx,
+                        new_facts,
+                        kind,
+                    ),
+                }
+            },
+        }
+    }
+}
+
+/// Rewrites every branch in [brs] for a `#gamma` inside a linear Map/Set update tree.
+local rewrite_coll_gamma_branches(
+    m: ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    brs: [RegionId],
+    fwd_idx: int,
+    base_in: ValueId,
+    base_accs: [ValueId],
+    g_out_idx: int,
+    new_facts: [EdgeFact],
+    kind: CollEmitKind,
+) -> #none | #some((ZirModule, [ValueId])) {
+    st = loop bi {
+        initial .cm = m;
+        initial .ok = true;
+        while bi < brs.len && ok;
+        br = brs[bi];
+        if br < 0 || br >= cm.regions.len {
+            ok' = false;
+        } else {
+            breg = get_region_at(cm, br);
+            if g_out_idx < 0 || g_out_idx >= breg.results.len {
+                ok' = false;
+            } else {
+                (cm1, b_old_in, b_old_out, br_accs, step_ok) = if fwd_idx >= 0 && fwd_idx < breg.params.len {
+                    match splice_region_params(cm, br, fwd_idx, new_facts) {
+                        #some((m_sp, accs_sp)) -> (
+                            m_sp,
+                            breg.params[fwd_idx],
+                            breg.results[g_out_idx],
+                            accs_sp,
+                            true,
+                        ),
+                        #none -> (cm, NO_IDX, NO_IDX, [], false),
+                    }
+                } else if fwd_idx < 0 { (cm, base_in, breg.results[g_out_idx], base_accs, true) } else {
+                    (cm, NO_IDX, NO_IDX, [], false)
+                };
+                if !step_ok {
+                    ok' = false;
+                } else {
+                    match rewrite_coll_tree_region(cm1, br, b_old_in, b_old_out, br_accs, new_facts, kind) {
+                        #none -> {
+                            ok' = false;
+                        },
+                        #some((cm2, br_nexts)) -> {
+                            breg2 = get_region_at(cm2, br);
+                            cm' = set_region_at(
+                                cm2,
+                                br,
+                                breg2 with {
+                                    results = splice_one_for_many(breg2.results, g_out_idx, br_nexts),
+                                },
+                            );
+                        },
+                    };
+                };
+            };
+        };
+    };
+    if !st.ok { #none } else {
+        m2 = if fwd_idx >= 0 { splice_node_inputs(st.cm, node, 1 + fwd_idx, base_accs) } else { st.cm };
+        (m3, outs) = splice_node_outputs(m2, cur_rid, node, g_out_idx, new_facts);
+        #some((m3, outs))
+    }
+}
+
+/// Replaces [op_nid] in [cur_rid] with the emitted scalar accumulator step for [kind].
+local splice_coll_op_node(
+    m: ZirModule,
+    cur_rid: RegionId,
+    op_nid: NodeId,
+    op: PrimOp,
+    ins: [ValueId],
+    prev_accs: [ValueId],
+    kind: CollEmitKind,
+) -> #none | #some((ZirModule, [ValueId])) {
+    if cur_rid < 0 || cur_rid >= m.regions.len { #none } else {
+        reg = get_region_at(m, cur_rid);
+        orig = reg.nodes;
+        st = loop i {
+            initial .cm = m;
+            initial .rebuilt: [NodeId] = [];
+            initial .out_nexts: [ValueId] = [];
+            initial .ok = true;
+            while i < orig.len && ok;
+            nid = orig[i];
+            if nid != op_nid {
+                rebuilt*.push(nid);
+            } else {
+                match emit_coll_step(cm, cur_rid, op, ins, prev_accs, kind) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some((cm1, step_nodes, next_vals)) -> {
+                        cm' = cm1;
+                        rebuilt' = loop si {
+                            initial .r = rebuilt;
+                            while si < step_nodes.len;
+                            r*.push(step_nodes[si]);
+                        }.r;
+                        out_nexts' = next_vals;
+                    },
+                };
+            };
+        };
+        if !st.ok { #none } else {
+            reg2 = get_region_at(st.cm, cur_rid);
+            #some((set_region_at(st.cm, cur_rid, reg2 with { nodes = st.rebuilt }), st.out_nexts))
+        }
+    }
+}
+
+/// Emits the accumulator update nodes for one `MapSet`/`MapRemove`/`SetInsert`/`SetRemove` leaf.
+local emit_coll_step(
+    m: ZirModule,
+    rid: RegionId,
+    op: PrimOp,
+    ins: [ValueId],
+    prev: [ValueId],
+    kind: CollEmitKind,
+) -> #none | #some((ZirModule, [NodeId], [ValueId])) {
+    if ins.len < 2 { #none } else {
+        key = ins[1];
+        is_remove = match op { #mapRemove -> true, #setRemove -> true, _ -> false };
+        match kind {
+            #contains(query) -> if prev.len > 0 {
+                found = prev[0];
+                if is_remove {
+                    (m1, n1, neq) = emit_binop_in(m, rid, #ne, key, query, #bool);
+                    (m2, n2, nf) = emit_binop_in(m1, rid, #and, found, neq, #bool);
+                    #some((m2, [n1, n2], [nf]))
+                } else {
+                    (m1, n1, eq) = emit_binop_in(m, rid, #eq, key, query, #bool);
+                    (m2, n2, nf) = emit_binop_in(m1, rid, #or, found, eq, #bool);
+                    #some((m2, [n1, n2], [nf]))
+                }
+            } else { #none },
+            #mapGet(query, val_fact) -> if prev.len >= 2 {
+                found = prev[0];
+                cur_val = prev[1];
+                if is_remove {
+                    (m1, n1, neq) = emit_binop_in(m, rid, #ne, key, query, #bool);
+                    (m2, n2, nf) = emit_binop_in(m1, rid, #and, found, neq, #bool);
+                    #some((m2, [n1, n2], [nf, cur_val]))
+                } else if ins.len >= 3 {
+                    val = ins[2];
+                    (m1, n1, eq) = emit_binop_in(m, rid, #eq, key, query, #bool);
+                    (m2, n2, nf) = emit_binop_in(m1, rid, #or, found, eq, #bool);
+                    (m3, br_f) = alloc_passthrough_branch(m2, [cur_val]);
+                    (m4, br_t) = alloc_passthrough_branch(m3, [val]);
+                    (m5, g_nid, gouts) = emit_gamma_2way(m4, rid, eq, [], br_f, br_t, [val_fact]);
+                    if gouts.len > 0 { #some((m5, [n1, n2, g_nid], [nf, gouts[0]])) } else { #none }
+                } else { #none }
+            } else { #none },
+            #countLen -> if prev.len > 0 {
+                (m1, c1_n, c1_v) = emit_const_in(m, rid, #int(1), #int);
+                (m2, add_n, nc) = emit_binop_in(m1, rid, #add, prev[0], c1_v, #int);
+                #some((m2, [c1_n, add_n], [nc]))
+            } else { #none },
+            #streamFold(consumer, slice_plan, use_val) -> {
+                elem_opt = if use_val { if ins.len >= 3 { #some(ins[2]) } else { #none } } else {
+                    #some(key)
+                };
+                match elem_opt {
+                    #none -> #none,
+                    #some(elem) -> clone_consumer_step_slice(m, rid, consumer, slice_plan, elem, prev, #none),
+                }
+            },
+            #parFold(op_flag, use_val, elem_fact) -> {
+                elem_opt = if use_val { if ins.len >= 3 { #some(ins[2]) } else { #none } } else {
+                    #some(key)
+                };
+                match elem_opt {
+                    #none -> #none,
+                    #some(elem) -> emit_parfold_step(m, rid, op_flag, elem, prev, elem_fact),
+                }
+            },
+        }
+    }
+}
+
+/// Emits one `#parFold` reduction step combining [prev] `(has_any, cur_acc)` with [elem].
+local emit_parfold_step(
+    m: ZirModule,
+    rid: RegionId,
+    op_flag: int,
+    elem: ValueId,
+    prev: [ValueId],
+    elem_fact: EdgeFact,
+) -> #none | #some((ZirModule, [NodeId], [ValueId])) {
+    if prev.len < 2 { #none } else {
+        has_any = prev[0];
+        cur_acc = prev[1];
+        comb_opt = if op_flag == par_fold_op_min() || op_flag == par_fold_op_max() {
+            cmp_op = if op_flag == par_fold_op_min() { #lt } else { #gt };
+            (m1, cn, cv) = emit_binop_in(m, rid, cmp_op, cur_acc, elem, #bool);
+            (m2, br_f) = alloc_passthrough_branch(m1, [elem]);
+            (m3, br_t) = alloc_passthrough_branch(m2, [cur_acc]);
+            (m4, gn, gouts) = emit_gamma_2way(m3, rid, cv, [], br_f, br_t, [elem_fact]);
+            ns: [NodeId] = [cn, gn];
+            if gouts.len > 0 { #some((m4, ns, gouts[0])) } else { #none }
+        } else {
+            prim_opt = if op_flag == par_fold_op_add() { #some(#add) } else if op_flag == par_fold_op_mul() {
+                #some(#mul)
+            } else if op_flag == par_fold_op_bit_and() { #some(#bitAnd) } else if op_flag
+                == par_fold_op_bit_or() { #some(#bitOr) } else if op_flag == par_fold_op_bit_xor() {
+                #some(#bitXor)
+            } else if op_flag == par_fold_op_and() { #some(#and) } else if op_flag == par_fold_op_or() {
+                #some(#or)
+            } else { #none };
+            match prim_opt {
+                #none -> #none,
+                #some(prim) -> {
+                    sty = unwrap_fallible_scalar_ty(elem_fact.ty);
+                    (m1, n, v) = emit_binop_in(m, rid, prim, cur_acc, elem, sty);
+                    ns: [NodeId] = [n];
+                    #some((m1, ns, v))
+                },
+            }
+        };
+        match comb_opt {
+            #none -> #none,
+            #some((m1, comb_nodes, combined)) -> {
+                (m2, tr_n, tr_v) = emit_const_in(m1, rid, #bool(true), #bool);
+                (m3, br_f) = alloc_passthrough_branch(m2, [elem]);
+                (m4, br_t) = alloc_passthrough_branch(m3, [combined]);
+                (m5, sel_n, sel_outs) = emit_gamma_2way(m4, rid, has_any, [], br_f, br_t, [elem_fact]);
+                if sel_outs.len > 0 {
+                    #some((m5, comb_nodes.push(tr_n).push(sel_n), [tr_v, sel_outs[0]]))
+                } else { #none }
+            },
+        }
+    }
+}

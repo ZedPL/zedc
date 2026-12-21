@@ -1,0 +1,477 @@
+//! Backward dataflow slicer and projected `#gamma` step cloner for counted stream consumers (`Wave O24`).
+//!
+//! Computes the minimal live backward slice of a consumer `#theta` body needed to compute its accumulator
+//! next-values, projecting nested `#gamma` nodes to only their live outputs and forwarded parameters, and
+//! promoting transitively referenced internal loop accumulators to fixed point.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_slice.rs
+
+import opt.cross_fn_fuse.emit_util.{alloc_value, clone_flat_node, set_node_at, set_region_at};
+import opt.cross_fn_fuse.types.{
+    ProjectedGammaPlan,
+    RegionSlicePlan,
+    SliceCtx,
+    contains_int,
+    find_int_pos,
+    has_key,
+    sanitize_cloned_fact,
+};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_child_regions,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+};
+import opt.cross_fn_fuse_ir.types.{ConsumerAccSlot, CountedStreamConsumer, NO_IDX};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Maximum recursion depth for backward slicing across nested `#gamma` nodes.
+MAX_SLICE_DEPTH: int = 5;
+
+/// Sorts an array of non-negative integers in ascending order (selection sort, O(k^2) for small k).
+local sort_ints_asc(xs: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    initial .used: int ->? bool = Map();
+    while i < xs.len;
+    best = loop j {
+        initial .bi = -1;
+        initial .bv = 0;
+        while j < xs.len;
+        if !has_key(used, j) && (bi < 0 || xs[j] < bv) {
+            bi' = j;
+            bv' = xs[j];
+        };
+    };
+    if best.bi >= 0 {
+        used*.set(best.bi, true);
+        out*.push(best.bv);
+    };
+}.out;
+
+/// Recursively builds a `RegionSlicePlan` for [rid] covering [targets] up to `MAX_SLICE_DEPTH`.
+build_region_slice_plan(
+    m: ZirModule,
+    rid: RegionId,
+    targets: [ValueId],
+    ctx: SliceCtx,
+    depth: int,
+    uses_idx0: bool,
+    captured_outer0: [ValueId],
+    parent_captures0: [ValueId],
+) -> #none | #some((RegionSlicePlan, bool, [ValueId], [ValueId])) {
+    if depth > MAX_SLICE_DEPTH || rid < 0 || rid >= m.regions.len { #none } else {
+        reg = m.regions[rid];
+        needed0 = loop i {
+            initial .s: int ->? bool = Map();
+            while i < targets.len;
+            s*.set(targets[i], true);
+        }.s;
+        bw = walk_region_backward(m, reg.nodes, needed0, ctx, depth, uses_idx0, captured_outer0);
+        match bw {
+            #none -> #none,
+            #some((live_nodes, gammas, needed1, u1, cap1)) -> match classify_needed_slice_values(
+                m,
+                rid,
+                reg.params,
+                needed1,
+                ctx,
+                u1,
+                cap1,
+                parent_captures0,
+            ) {
+                #none -> #none,
+                #some((used_params, u2, cap2, pcap2)) -> #some(
+                    (RegionSlicePlan(live_nodes:, gammas:, used_param_indices: used_params), u2, cap2, pcap2),
+                ),
+            },
+        }
+    }
+}
+
+/// Walks [nodes] in reverse order, marking live producers and projecting `#gamma` nodes.
+local walk_region_backward(
+    m: ZirModule,
+    nodes: [NodeId],
+    needed0: int ->? bool,
+    ctx: SliceCtx,
+    depth: int,
+    uses_idx0: bool,
+    cap0: [ValueId],
+) -> #none | #some((int ->? bool, int ->? ProjectedGammaPlan, int ->? bool, bool, [ValueId])) {
+    st = loop i {
+        initial .ok = true;
+        initial .live: int ->? bool = Map();
+        initial .gammas: int ->? ProjectedGammaPlan = Map();
+        initial .needed = needed0;
+        initial .uses_idx = uses_idx0;
+        initial .cap = cap0;
+        while i < nodes.len && ok;
+        rev_idx = nodes.len - 1 - i;
+        if rev_idx >= 0 && rev_idx < nodes.len {
+            nid = nodes[rev_idx];
+            outs = node_outs(m, nid);
+            keep_outs = loop oi {
+                initial .ks: [int] = [];
+                while oi < outs.len;
+                ov = outs[oi];
+                if has_key(needed, ov) && !contains_int(ctx.elem_vals, ov) {
+                    ks*.push(oi);
+                };
+            }.ks;
+            if keep_outs.len > 0 {
+                live*.set(nid, true);
+                match get_node_at(m, nid).kind {
+                    #gamma(branches) -> match build_projected_gamma_plan(
+                        m,
+                        nid,
+                        branches,
+                        keep_outs,
+                        ctx,
+                        depth,
+                        uses_idx,
+                        cap,
+                        needed,
+                    ) {
+                        #none -> {
+                            ok' = false;
+                        },
+                        #some((gplan, u1, c1, n1)) -> {
+                            gammas*.set(nid, gplan);
+                            uses_idx' = u1;
+                            cap' = c1;
+                            needed' = n1;
+                        },
+                    },
+                    _ -> match inspect_nested_node_captures(m, nid, ctx, uses_idx, cap, needed) {
+                        #none -> {
+                            ok' = false;
+                        },
+                        #some((u1, c1, n1)) -> {
+                            ins = node_ins(m, nid);
+                            needed' = loop k {
+                                initial .ns = n1;
+                                while k < ins.len;
+                                ns*.set(ins[k], true);
+                            }.ns;
+                            uses_idx' = u1;
+                            cap' = c1;
+                        },
+                    },
+                };
+            };
+        };
+    };
+    if st.ok { #some((st.live, st.gammas, st.needed, st.uses_idx, st.cap)) } else { #none }
+}
+
+/// Classifies all values in [needed] into region parameter indices, outer captures, or parent captures.
+local classify_needed_slice_values(
+    m: ZirModule,
+    rid: RegionId,
+    reg_params: [ValueId],
+    needed: int ->? bool,
+    ctx: SliceCtx,
+    uses_idx0: bool,
+    cap0: [ValueId],
+    pcap0: [ValueId],
+) -> #none | #some(([int], bool, [ValueId], [ValueId])) {
+    // Scan value ids in deterministic index order across `m.values`.
+    st = loop v {
+        initial .ok = true;
+        initial .used_ps: [int] = [];
+        initial .uses_idx = uses_idx0;
+        initial .cap = cap0;
+        initial .pcap = pcap0;
+        while v < m.values.len && ok;
+        if has_key(needed, v) && !contains_int(ctx.elem_vals, v) {
+            if has_key(ctx.disallowed, v) {
+                ok' = false;
+            } else {
+                if v == ctx.j_param {
+                    uses_idx' = true;
+                };
+                pi = find_int_pos(reg_params, v);
+                if pi >= 0 {
+                    used_ps*.push(pi);
+                };
+                def_r = m.values[v].region;
+                if def_r == ctx.dead_guard_r0 || def_r == ctx.dead_guard_r1 {
+                    ok' = false;
+                } else if !has_key(ctx.cons_subtree, def_r) {
+                    if !contains_int(cap, v) {
+                        cap*.push(v);
+                    };
+                } else if def_r != rid {
+                    pcap*.push(v);
+                };
+            };
+        };
+    };
+    if st.ok { #some((sort_ints_asc(st.used_ps), st.uses_idx, st.cap, st.pcap)) } else { #none }
+}
+
+/// Projects `#gamma` [nid] to [keep_outputs] and collects live forwarded inputs across all branches.
+local build_projected_gamma_plan(
+    m: ZirModule,
+    nid: NodeId,
+    branches: IdSpan,
+    keep_outputs: [int],
+    ctx: SliceCtx,
+    depth: int,
+    uses_idx0: bool,
+    cap0: [ValueId],
+    needed0: int ->? bool,
+) -> #none | #some((ProjectedGammaPlan, bool, [ValueId], int ->? bool)) {
+    brs = region_pool_list(m, branches);
+    gins = node_ins(m, nid);
+    if gins.len > 0 {
+        st = loop bi {
+            initial .ok = true;
+            initial .keep_fwd_set: int ->? bool = Map();
+            initial .br_plans: [RegionSlicePlan] = [];
+            initial .uses_idx = uses_idx0;
+            initial .cap = cap0;
+            initial .needed = needed0;
+            while bi < brs.len && ok;
+            br = brs[bi];
+            breg = get_region_at(m, br);
+            bt = loop k {
+                initial .ts: [ValueId] = [];
+                initial .all_in = true;
+                while k < keep_outputs.len && all_in;
+                oi = keep_outputs[k];
+                if oi >= 0 && oi < breg.results.len {
+                    ts*.push(breg.results[oi]);
+                } else {
+                    all_in' = false;
+                };
+            };
+            if !bt.all_in {
+                ok' = false;
+            } else {
+                match build_region_slice_plan(m, br, bt.ts, ctx, depth + 1, uses_idx, cap, []) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some((bp, u1, c1, child_caps)) -> {
+                        keep_fwd_set' = loop fi {
+                            initial .kf = keep_fwd_set;
+                            while fi < bp.used_param_indices.len;
+                            kf*.set(bp.used_param_indices[fi], true);
+                        }.kf;
+                        needed' = loop ci {
+                            initial .ns = needed;
+                            while ci < child_caps.len;
+                            ns*.set(child_caps[ci], true);
+                        }.ns;
+                        br_plans*.push(bp);
+                        uses_idx' = u1;
+                        cap' = c1;
+                    },
+                };
+            };
+        };
+        if !st.ok { #none } else {
+            finalize_projected_gamma_plan(
+                gins,
+                keep_outputs,
+                st.keep_fwd_set,
+                st.br_plans,
+                st.uses_idx,
+                st.cap,
+                st.needed,
+            )
+        }
+    } else { #none }
+}
+
+/// Validates captures inside nested child regions of non-`#gamma` node [nid].
+local inspect_nested_node_captures(
+    m: ZirModule,
+    nid: NodeId,
+    ctx: SliceCtx,
+    uses_idx0: bool,
+    cap0: [ValueId],
+    needed0: int ->? bool,
+) -> #none | #some((bool, [ValueId], int ->? bool)) {
+    seeds = collect_child_regions(m, get_node_at(m, nid).kind);
+    if seeds.len == 0 { #some((uses_idx0, cap0, needed0)) } else {
+        nested_list = loop i {
+            initial .acc: [RegionId] = [];
+            while i < seeds.len;
+            sub = collect_subtree_regions(m, seeds[i]);
+            acc' = loop j {
+                initial .a = acc;
+                while j < sub.len;
+                a*.push(sub[j]);
+            }.a;
+        }.acc;
+        nested_set = loop i {
+            initial .s: int ->? bool = Map();
+            while i < nested_list.len;
+            s*.set(nested_list[i], true);
+        }.s;
+        st = loop ri {
+            initial .ok = true;
+            initial .uses_idx = uses_idx0;
+            initial .cap = cap0;
+            initial .needed = needed0;
+            while ri < nested_list.len && ok;
+            creg = get_region_at(m, nested_list[ri]);
+            vals = loop ni {
+                initial .vs = creg.results;
+                while ni < creg.nodes.len;
+                ins = node_ins(m, creg.nodes[ni]);
+                vs' = loop k {
+                    initial .a = vs;
+                    while k < ins.len;
+                    a*.push(ins[k]);
+                }.a;
+            }.vs;
+            step = loop vi {
+                initial .s_ok = true;
+                initial .u = uses_idx;
+                initial .c = cap;
+                initial .n = needed;
+                while vi < vals.len && s_ok;
+                v = vals[vi];
+                if contains_int(ctx.elem_vals, v) {
+                    n*.set(v, true);
+                } else if has_key(ctx.disallowed, v) {
+                    s_ok' = false;
+                } else {
+                    if v == ctx.j_param {
+                        u' = true;
+                    };
+                    def_r = get_value_at(m, v).region;
+                    if def_r == ctx.dead_guard_r0 || def_r == ctx.dead_guard_r1 {
+                        s_ok' = false;
+                    } else if !has_key(nested_set, def_r) {
+                        if has_key(ctx.cons_subtree, def_r) {
+                            n*.set(v, true);
+                        } else if !contains_int(c, v) {
+                            c*.push(v);
+                        };
+                    };
+                };
+            };
+            ok' = step.s_ok;
+            uses_idx' = step.u;
+            cap' = step.c;
+            needed' = step.n;
+        };
+        if st.ok { #some((st.uses_idx, st.cap, st.needed)) } else { #none }
+    }
+}
+
+/// Runs fixed-point backward slicing on [cons_body], promoting mutated internal loop slots referenced by the
+/// live slice into [acc_slots0].
+slice_with_internal_state_closure(
+    m: ZirModule,
+    cons_body: RegionId,
+    mutated_internal: int ->? ValueId,
+    ctx: SliceCtx,
+    acc_slots0: [ConsumerAccSlot],
+) -> #none | #some((RegionSlicePlan, bool, [ValueId], [ConsumerAccSlot])) {
+    breg = get_region_at(m, cons_body);
+    st = loop step_i {
+        initial .done = false;
+        initial .ok = true;
+        initial .promoted: int ->? bool = Map();
+        initial .acc_slots = acc_slots0;
+        initial .last_plan = RegionSlicePlan(live_nodes: Map(), gammas: Map(), used_param_indices: []);
+        initial .last_uses_idx = false;
+        initial .last_caps: [ValueId] = [];
+        // Upper bound `breg.params.len + 1` guarantees termination without unbounded loops.
+        while step_i <= breg.params.len && !done && ok;
+        targets = loop k {
+            initial .ts: [ValueId] = [];
+            while k < acc_slots.len;
+            ts*.push(acc_slots[k].body_next);
+        }.ts;
+        match build_region_slice_plan(m, cons_body, targets, ctx, 0, false, [], []) {
+            #none -> {
+                ok' = false;
+            },
+            #some((plan, uses_idx, captured_outer, _)) -> {
+                promo = loop k {
+                    initial .added = false;
+                    initial .pr = promoted;
+                    initial .slots = acc_slots;
+                    while k < plan.used_param_indices.len;
+                    si = plan.used_param_indices[k];
+                    if !has_key(pr, si) && si >= 0 && si < breg.params.len && 1 + si < breg.results.len {
+                        (a1, p1, s1) = match mutated_internal.get(si) {
+                            #notFound -> (added, pr, slots),
+                            init_val -> {
+                                bp = breg.params[si];
+                                slot = ConsumerAccSlot(
+                                    init_val:,
+                                    body_param: bp,
+                                    body_next: breg.results[1 + si],
+                                    caller_out: NO_IDX,
+                                    fact: sanitize_cloned_fact(m, bp),
+                                );
+                                (true, pr.set(si, true), slots.push(slot))
+                            },
+                        };
+                        added' = a1;
+                        pr' = p1;
+                        slots' = s1;
+                    };
+                };
+                promoted' = promo.pr;
+                acc_slots' = promo.slots;
+                last_plan' = plan;
+                last_uses_idx' = uses_idx;
+                last_caps' = captured_outer;
+                if !promo.added {
+                    done' = true;
+                };
+            },
+        };
+    };
+    if st.ok && st.done { #some((st.last_plan, st.last_uses_idx, st.last_caps, st.acc_slots)) } else { #none }
+}
+
+/// Finalizes a `ProjectedGammaPlan` and marks the predicate and kept forwarded inputs as needed.
+local finalize_projected_gamma_plan(
+    gins: [ValueId],
+    keep_outputs: [int],
+    keep_fwd_set: int ->? bool,
+    branch_plans: [RegionSlicePlan],
+    uses_idx: bool,
+    cap: [ValueId],
+    needed: int ->? bool,
+) -> #none | #some((ProjectedGammaPlan, bool, [ValueId], int ->? bool)) {
+    if gins.len > 0 {
+        keep_fwds = loop fi {
+            initial .kf: [int] = [];
+            while 1 + fi < gins.len;
+            if has_key(keep_fwd_set, fi) {
+                kf*.push(fi);
+            };
+        }.kf;
+        n_pred = needed.set(gins[0], true);
+        n_all = loop k {
+            initial .ns = n_pred;
+            initial .all_ok = true;
+            while k < keep_fwds.len && all_ok;
+            slot = 1 + keep_fwds[k];
+            if slot >= 0 && slot < gins.len {
+                ns*.set(gins[slot], true);
+            } else {
+                all_ok' = false;
+            };
+        };
+        if n_all.all_ok {
+            #some((ProjectedGammaPlan(keep_outputs:, keep_fwds:, branch_plans:), uses_idx, cap, n_all.ns))
+        } else { #none }
+    } else { #none }
+}

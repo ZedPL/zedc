@@ -1,0 +1,440 @@
+//! Shared `ParFold` + `Discard`/`Reindex` push-tree splicer (`Wave O24`).
+//!
+//! Splices a matched `.where` (`#discard`) / `.map` (`#reindex`) + `#parFold` consumer chain directly into an
+//! `ArrayPush` producer's `#theta` (or `#gamma`-guarded `#theta`) push tree, eliminating the intermediate
+//! array and fusing the entire reduction pipeline into scalar loop accumulators.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold_emit.rs
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_passthrough_branch,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    rewrite_guarded_outer,
+    set_region_at,
+    splice_node_inputs,
+    splice_node_outputs,
+    splice_one_for_many,
+    splice_region_params,
+};
+import opt.cross_fn_fuse.types.{ChainStage, ParFoldChain, get_val_or, has_key};
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    region_pool_list,
+    rewrite_value_in_regions,
+};
+import opt.cross_fn_fuse_ir.simplify.{const_bool_of};
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, NO_IDX};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{Region, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, PrimOp};
+import zir.par_fold_flags.{
+    par_fold_op_add,
+    par_fold_op_and,
+    par_fold_op_bit_and,
+    par_fold_op_bit_or,
+    par_fold_op_bit_xor,
+    par_fold_op_max,
+    par_fold_op_min,
+    par_fold_op_mul,
+    par_fold_op_or,
+};
+
+/// Maps a binary `#parFold` op code to its scalar `PrimOp`, or `#none` for min/max/unsupported ops.
+local parfold_binop_prim(op: int) -> #none | #some(PrimOp) = if op == par_fold_op_add() {
+    #some(#add)
+} else if op == par_fold_op_mul() { #some(#mul) } else if op == par_fold_op_bit_and() {
+    #some(#bitAnd)
+} else if op == par_fold_op_bit_or() { #some(#bitOr) } else if op == par_fold_op_bit_xor() {
+    #some(#bitXor)
+} else if op == par_fold_op_and() { #some(#and) } else if op == par_fold_op_or() { #some(#or) } else {
+    #none
+};
+
+/// Emits one `#parFold` combine step (plus optional `seen` guard for min/max) in [rid].
+local emit_combine_step(
+    m: ZirModule,
+    rid: RegionId,
+    chain: ParFoldChain,
+    cur_accs: [ValueId],
+    elem: ValueId,
+    out_nodes0: [NodeId],
+) -> #none | #some((ZirModule, [NodeId], [ValueId])) {
+    if cur_accs.len > 0 {
+        acc = cur_accs[0];
+        comb = match parfold_binop_prim(chain.op) {
+            #some(prim) -> {
+                (m1, n, v) = emit_binop_in(m, rid, prim, acc, elem, chain.elem_ty);
+                #some((m1, out_nodes0.push(n), v))
+            },
+            #none -> if chain.op == par_fold_op_min() || chain.op == par_fold_op_max() {
+                cmp = if chain.op == par_fold_op_min() { #lt } else { #gt };
+                (m1, cn, cv) = emit_binop_in(m, rid, cmp, acc, elem, #bool);
+                (m2, br_f) = alloc_passthrough_branch(m1, [elem]);
+                (m3, br_t) = alloc_passthrough_branch(m2, [acc]);
+                (m4, gn, gouts) = emit_gamma_2way(
+                    m3,
+                    rid,
+                    cv,
+                    [],
+                    br_f,
+                    br_t,
+                    [edge_fact_typed(chain.elem_ty)],
+                );
+                if gouts.len > 0 { #some((m4, out_nodes0.push(cn).push(gn), gouts[0])) } else { #none }
+            } else { #none },
+        };
+        match comb {
+            #none -> #none,
+            #some((m1, nodes1, combined)) -> if !chain.needs_seen {
+                #some((m1, nodes1, [combined]))
+            } else if cur_accs.len > 1 {
+                seen = cur_accs[1];
+                (m2, br_f) = alloc_passthrough_branch(m1, [elem]);
+                (m3, br_t) = alloc_passthrough_branch(m2, [combined]);
+                (m4, gn, gouts) = emit_gamma_2way(
+                    m3,
+                    rid,
+                    seen,
+                    [],
+                    br_f,
+                    br_t,
+                    [edge_fact_typed(chain.elem_ty)],
+                );
+                (m5, tn, tv) = emit_const_in(m4, rid, #bool(true), #bool);
+                if gouts.len > 0 { #some((m5, nodes1.push(gn).push(tn), [gouts[0], tv])) } else { #none }
+            } else { #none },
+        }
+    } else { #none }
+}
+
+/// Recursively emits chained `#filter`/`#map` stages from [stage_idx] onward, terminating in `#parFold`.
+local emit_stage_chain_step(
+    m: ZirModule,
+    rid: RegionId,
+    stage_idx: int,
+    chain: ParFoldChain,
+    elem: ValueId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    out_nodes0: [NodeId],
+) -> #none | #some((ZirModule, [NodeId], [ValueId])) {
+    if stage_idx >= chain.stages.len || stage_idx < 0 {
+        emit_combine_step(m, rid, chain, cur_accs, elem, out_nodes0)
+    } else {
+        (lam_body, is_filter) = match chain.stages[stage_idx] {
+            #map(b) -> (b, false),
+            #filter(b) -> (b, true),
+        };
+        lreg = get_region_at(m, lam_body);
+        if lreg.params.len > 0 && lreg.results.len > 0 {
+            vmap0: int ->? ValueId = Map().set(lreg.params[0], elem);
+            (m1, vm1, cloned_nodes) = clone_region_nodes_into(m, lam_body, rid, vmap0, []);
+            out_v = get_val_or(vm1, lreg.results[0], lreg.results[0]);
+            nodes1 = loop i {
+                initial .ns = out_nodes0;
+                while i < cloned_nodes.len;
+                ns*.push(cloned_nodes[i]);
+            }.ns;
+            if !is_filter {
+                emit_stage_chain_step(m1, rid, stage_idx + 1, chain, out_v, cur_accs, new_facts, nodes1)
+            } else {
+                match const_bool_of(m1, out_v) {
+                    #some(true) -> emit_stage_chain_step(
+                        m1,
+                        rid,
+                        stage_idx + 1,
+                        chain,
+                        elem,
+                        cur_accs,
+                        new_facts,
+                        nodes1,
+                    ),
+                    #some(false) -> #some((m1, nodes1, cur_accs)),
+                    #none -> {
+                        (m2, br_f) = alloc_passthrough_branch(m1, cur_accs);
+                        br_t = m2.regions.len;
+                        m3 = m2 with {
+                            regions = m2.regions.push(
+                                Region(kind: #gammaBranch, params: [], nodes: [], results: []),
+                            ),
+                        };
+                        match emit_stage_chain_step(
+                            m3,
+                            br_t,
+                            stage_idx + 1,
+                            chain,
+                            elem,
+                            cur_accs,
+                            new_facts,
+                            [],
+                        ) {
+                            #none -> #none,
+                            #some((m4, t_nodes, t_next)) -> {
+                                m5 = set_region_at(
+                                    m4,
+                                    br_t,
+                                    Region(kind: #gammaBranch, params: [], nodes: t_nodes, results: t_next),
+                                );
+                                (m6, gn, gouts) = emit_gamma_2way(m5, rid, out_v, [], br_f, br_t, new_facts);
+                                #some((m6, nodes1.push(gn), gouts))
+                            },
+                        }
+                    },
+                }
+            }
+        } else { #none }
+    }
+}
+
+/// Replaces one `ArrayPush` [node] in [cur_rid] with the emitted `ParFold` stage chain.
+local rewrite_parfold_push_node(
+    m: ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    chain: ParFoldChain,
+) -> #none | #some((ZirModule, [ValueId])) {
+    ins = node_ins(m, node);
+    if ins.len >= 2 {
+        elem = ins[1];
+        orig = get_region_at(m, cur_rid).nodes;
+        st = loop i {
+            initial .ok = true;
+            initial .cur = m;
+            initial .rebuilt: [NodeId] = [];
+            initial .next_accs: #none | #some([ValueId]) = #none;
+            while i < orig.len && ok;
+            nid = orig[i];
+            if nid != node {
+                rebuilt*.push(nid);
+            } else {
+                match emit_stage_chain_step(cur, cur_rid, 0, chain, elem, cur_accs, new_facts, rebuilt) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some((m1, rb1, na)) -> {
+                        cur' = m1;
+                        rebuilt' = rb1;
+                        next_accs' = #some(na);
+                    },
+                };
+            };
+        };
+        if !st.ok { #none } else {
+            match st.next_accs {
+                #none -> #none,
+                #some(na) -> {
+                    reg = get_region_at(st.cur, cur_rid);
+                    #some((set_region_at(st.cur, cur_rid, reg with { nodes = st.rebuilt }), na))
+                },
+            }
+        }
+    } else { #none }
+}
+
+/// Recursively splices the `ArrayPush`/`#gamma` push tree in [cur_rid] for [chain].
+local rewrite_parfold_push_tree(
+    m: ZirModule,
+    cur_rid: RegionId,
+    old_arr_in: ValueId,
+    old_arr_out: ValueId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    chain: ParFoldChain,
+) -> #none | #some((ZirModule, [ValueId])) {
+    if old_arr_in == old_arr_out { #some((m, cur_accs)) } else {
+        match get_value_at(m, old_arr_out).origin {
+            #nodeOutput(node, index) -> match get_node_at(m, node).kind {
+                #prim(#arrayPush) -> rewrite_parfold_push_node(m, cur_rid, node, cur_accs, new_facts, chain),
+                #gamma(branches) -> rewrite_parfold_gamma_node(
+                    m,
+                    cur_rid,
+                    node,
+                    branches,
+                    index,
+                    old_arr_in,
+                    cur_accs,
+                    new_facts,
+                    chain,
+                ),
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Rewrites one `#gamma` node inside an `ArrayPush` tree to carry scalar `ParFold` accumulators.
+local rewrite_parfold_gamma_node(
+    m: ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    branches: IdSpan,
+    g_out_idx: int,
+    old_arr_in: ValueId,
+    cur_accs: [ValueId],
+    new_facts: [EdgeFact],
+    chain: ParFoldChain,
+) -> #none | #some((ZirModule, [ValueId])) {
+    brs = region_pool_list(m, branches);
+    gins = node_ins(m, node);
+    fwd_idx = loop fi {
+        initial .pos = NO_IDX;
+        while 1 + fi < gins.len && pos == NO_IDX;
+        if gins[1 + fi] == old_arr_in {
+            pos' = fi;
+        };
+    }.pos;
+    bst = loop bi {
+        initial .ok = true;
+        initial .cur = m;
+        while bi < brs.len && ok;
+        br = brs[bi];
+        breg = get_region_at(cur, br);
+        if g_out_idx < 0 || g_out_idx >= breg.results.len {
+            ok' = false;
+        } else {
+            b_out = breg.results[g_out_idx];
+            prep = if fwd_idx >= 0 && fwd_idx < breg.params.len {
+                match splice_region_params(cur, br, fwd_idx, new_facts) {
+                    #none -> #none,
+                    #some((m1, br_accs)) -> #some((m1, breg.params[fwd_idx], br_accs)),
+                }
+            } else if fwd_idx < 0 { #some((cur, old_arr_in, cur_accs)) } else { #none };
+            match prep {
+                #none -> {
+                    ok' = false;
+                },
+                #some((m1, b_in, br_accs)) -> match rewrite_parfold_push_tree(
+                    m1,
+                    br,
+                    b_in,
+                    b_out,
+                    br_accs,
+                    new_facts,
+                    chain,
+                ) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some((m2, br_nexts)) -> {
+                        breg2 = get_region_at(m2, br);
+                        cur' = set_region_at(
+                            m2,
+                            br,
+                            breg2 with { results = splice_one_for_many(breg2.results, g_out_idx, br_nexts) },
+                        );
+                    },
+                },
+            };
+        };
+    };
+    if !bst.ok { #none } else {
+        m1 = if fwd_idx >= 0 { splice_node_inputs(bst.cur, node, 1 + fwd_idx, cur_accs) } else { bst.cur };
+        (m2, new_outs) = splice_node_outputs(m1, cur_rid, node, g_out_idx, new_facts);
+        #some((m2, new_outs))
+    }
+}
+
+/// Emits initial scalar accumulator constant(s) for [chain] and prepends them to [prod_region].
+local build_parfold_inits(m: ZirModule, prod_region: RegionId, chain: ParFoldChain) -> (
+    ZirModule,
+    [ValueId],
+    [EdgeFact],
+) {
+    acc_fact = edge_fact_typed(chain.elem_ty);
+    (m1, init_n, init_v) = emit_const_in(m, prod_region, chain.empty_const, chain.elem_ty);
+    inits0: [ValueId] = [init_v];
+    facts0: [EdgeFact] = [acc_fact];
+    pre0: [NodeId] = [init_n];
+    (m2, inits, facts, pre) = if chain.needs_seen {
+        (ms, sn, sv) = emit_const_in(m1, prod_region, #bool(false), #bool);
+        (ms, inits0.push(sv), facts0.push(edge_fact_typed(#bool)), pre0.push(sn))
+    } else { (m1, inits0, facts0, pre0) };
+    reg = get_region_at(m2, prod_region);
+    rebuilt = loop i {
+        initial .ns = pre;
+        while i < reg.nodes.len;
+        ns*.push(reg.nodes[i]);
+    }.ns;
+    (set_region_at(m2, prod_region, reg with { nodes = rebuilt }), inits, facts)
+}
+
+/// Rewrites `ArrayPush` producer [prod] in [root] to compute [chain] directly, returning `#some(m1)` on
+/// success.
+rewrite_producer_with_parfold(
+    m: ZirModule,
+    root: RegionId,
+    prod: ArrayPushProducer,
+    chain: ParFoldChain,
+) -> #none | #some(ZirModule) {
+    (m1, new_inits, new_facts) = build_parfold_inits(m, prod.region, chain);
+    breg = get_region_at(m1, prod.prod_body);
+    slot = prod.theta_arr_slot;
+    if slot < 0 || slot >= breg.params.len || 1 + slot >= breg.results.len { #none } else {
+        old_arr_p = breg.params[slot];
+        old_arr_out = breg.results[1 + slot];
+        match splice_region_params(m1, prod.prod_body, slot, new_facts) {
+            #none -> #none,
+            #some((m2, body_accs)) -> match rewrite_parfold_push_tree(
+                m2,
+                prod.prod_body,
+                old_arr_p,
+                old_arr_out,
+                body_accs,
+                new_facts,
+                chain,
+            ) {
+                #none -> #none,
+                #some((m3, body_nexts)) -> {
+                    breg3 = get_region_at(m3, prod.prod_body);
+                    m4 = set_region_at(
+                        m3,
+                        prod.prod_body,
+                        breg3 with { results = splice_one_for_many(breg3.results, 1 + slot, body_nexts) },
+                    );
+                    outer_res = if prod.has_guard {
+                        rewrite_guarded_outer(
+                            m4,
+                            prod.region,
+                            prod.prod_theta,
+                            slot,
+                            prod.guard,
+                            new_inits,
+                            new_facts,
+                        )
+                    } else {
+                        m5 = splice_node_inputs(m4, prod.prod_theta, slot, new_inits);
+                        #some(splice_node_outputs(m5, prod.region, prod.prod_theta, slot, new_facts))
+                    };
+                    match outer_res {
+                        #none -> #none,
+                        #some((m6, final_outs)) -> if final_outs.len > 0 {
+                            dead = chain.dead_nodes.set(prod.init_arr_node, true);
+                            preg = get_region_at(m6, prod.region);
+                            kept = loop i {
+                                initial .ns: [NodeId] = [];
+                                while i < preg.nodes.len;
+                                if !has_key(dead, preg.nodes[i]) {
+                                    ns*.push(preg.nodes[i]);
+                                };
+                            }.ns;
+                            m7 = set_region_at(m6, prod.region, preg with { nodes = kept });
+                            subst: int ->? ValueId = Map().set(chain.terminal_out, final_outs[0]);
+                            #some(rewrite_value_in_regions(m7, collect_subtree_regions(m7, root), subst))
+                        } else { #none },
+                    }
+                },
+            },
+        }
+    }
+}

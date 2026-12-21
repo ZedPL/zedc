@@ -1,0 +1,324 @@
+//! Zero-trip guarded multi-consumer carrier fan-out emitter
+//! (`zed/selfhost/opt/carrier_fuse/fanout_guarded_emit.zed`, `PortCaps = []`).
+//!
+//! Emits a single zero-trip guarded `#gamma(cond, zero_br, nonzero_br)` where `zero_br` returns all consumer
+//! zero-trip defaults and `nonzero_br` hosts one fused `#theta` carrying `(iv, accs...)`, eliminating the
+//! intermediate carrier allocation and all redundant consumer loops.
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/fanout_guarded_emit.rs.
+
+import opt.carrier_fuse.fanout_emit_util.{
+    clone_snap,
+    emit_const,
+    emit_gamma_multi,
+    emit_prim,
+    emit_region,
+    emit_set_results,
+    emit_theta,
+    record_fused_cert,
+    replace_value_in_tree,
+    snapshot_region_defs,
+    splice_tail_before,
+};
+import opt.carrier_fuse.fanout_guarded_types.{GuardedCons, GuardedProd, LiveAcc, gamma_forwarded_inputs};
+import opt.carrier_fuse.fanout_types.{CarrierFuseReport, CarrierKind, NO_IDX, node_out0};
+import opt.cross_fn_fuse_ir.ir_util.{get_region_at, node_ins};
+import span.types.{Span, span_synthetic};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Emits the fused zero-trip guarded `#gamma` + `#theta` for [prod] and [consumers], rewrites every consumer
+/// `#gamma` output and `len(carrier)` use in [root_region], and updates [report].
+emit_fused_guarded_fanout(
+    m: ZirModule,
+    root_region: RegionId,
+    func: FuncId,
+    prod: GuardedProd,
+    eff_carrier: CarrierKind,
+    consumers: [GuardedCons],
+    len_nodes: [NodeId],
+    report: CarrierFuseReport,
+) -> (ZirModule, CarrierFuseReport) {
+    sp = if prod.outer_gamma >= 0 && prod.outer_gamma < m.node_spans.len {
+        m.node_spans[prod.outer_gamma]
+    } else { span_synthetic() };
+    (outer_fwd, fwd_facts) = collect_outer_forwarded_vals(m, prod, consumers);
+    (zero_res, out_facts) = collect_zero_results_and_facts(m, consumers);
+    (m1, zero_br, zero_params) = emit_region(m, #gammaBranch, fwd_facts);
+    z_mapped = remap_to_branch_params(outer_fwd, zero_params, zero_res);
+    m2 = emit_set_results(m1, zero_br, z_mapped);
+    (m3, nz_br, nz_params) = emit_region(m2, #gammaBranch, fwd_facts);
+    nz_map = build_val_map(outer_fwd, nz_params);
+    (m4, f_outs) = emit_nonzero_fused_theta(m3, nz_br, prod, consumers, nz_map, sp);
+    m5 = emit_set_results(m4, nz_br, f_outs);
+    (m6, _, g_outs) = emit_gamma_multi(
+        m5,
+        root_region,
+        [zero_br, nz_br],
+        [prod.cond_val] ++ outer_fwd,
+        out_facts,
+        sp,
+    );
+    m7 = splice_tail_before(m6, root_region, prod.outer_gamma, 1);
+    m8 = rewrite_guarded_outputs(m7, root_region, prod.n_val, consumers, len_nodes, g_outs);
+    r1 = record_guarded_certs(report, func, eff_carrier, prod, consumers);
+    (m8, r1)
+}
+
+/// Collects the deduplicated list of outer values forwarded into the fused `#gamma` branches (trip count `n`,
+/// producer IV init, and every live consumer zero/init accumulator value).
+local collect_outer_forwarded_vals(m: ZirModule, prod: GuardedProd, consumers: [GuardedCons]) -> (
+    [ValueId],
+    [EdgeFact],
+) {
+    prod_iv_init = get_int(node_ins(m, prod.theta_node), prod.iv_slot, NO_IDX);
+    prod_fwd = gamma_forwarded_inputs(m, prod.outer_gamma);
+    base0: [ValueId] = push_unique([], prod.n_val);
+    base1 = push_unique(base0, prod_iv_init);
+    base2 = loop p_i {
+        initial .xs = base1;
+        while p_i < prod_fwd.len;
+        xs' = push_unique(xs, get_int(prod_fwd, p_i, NO_IDX));
+    }.xs;
+    all_vs = loop c_i {
+        initial .xs = base2;
+        while c_i < consumers.len;
+        c = consumers[c_i];
+        c_fwd = gamma_forwarded_inputs(m, c.outer_gamma);
+        xs1 = loop f_i {
+            initial .ys = xs;
+            while f_i < c_fwd.len;
+            ys' = push_unique(ys, get_int(c_fwd, f_i, NO_IDX));
+        }.ys;
+        xs' = loop a_i {
+            initial .ys = xs1;
+            while a_i < c.live_accs.len;
+            la = c.live_accs[a_i];
+            ys1 = push_unique(ys, la.zero_val);
+            ys' = push_unique(ys1, la.init_val);
+        }.ys;
+    }.xs;
+    facts = for v in all_vs { match zir_edge_fact(m, v) { #some(ef) -> ef, #none -> edge_fact_unknown() } };
+    (all_vs, facts)
+}
+
+/// Collects the ordered zero-trip return values and output `EdgeFact`s across all live consumer accumulators.
+local collect_zero_results_and_facts(m: ZirModule, consumers: [GuardedCons]) -> ([ValueId], [EdgeFact]) {
+    st = loop c_i {
+        initial .zvs: [ValueId] = [];
+        initial .efs: [EdgeFact] = [];
+        while c_i < consumers.len;
+        c = consumers[c_i];
+        acc_st = loop a_i {
+            initial .zv = zvs;
+            initial .ef = efs;
+            while a_i < c.live_accs.len;
+            la = c.live_accs[a_i];
+            zv*.push(la.zero_val);
+            fact = match zir_edge_fact(m, la.gamma_out) { #some(f) -> f, #none -> edge_fact_unknown() };
+            ef*.push(fact);
+        };
+        zvs' = acc_st.zv;
+        efs' = acc_st.ef;
+    };
+    (st.zvs, st.efs)
+}
+
+/// Emits the fused `#theta` inside the non-zero `#gamma` branch [nz_br] and returns the slice of accumulator
+/// outputs (skipping the leading IV output at slot 0).
+local emit_nonzero_fused_theta(
+    m: ZirModule,
+    nz_br: RegionId,
+    prod: GuardedProd,
+    consumers: [GuardedCons],
+    nz_map: int ->? ValueId,
+    sp: Span,
+) -> (ZirModule, [ValueId]) {
+    prod_defs = snapshot_region_defs(m, prod.body);
+    prod_iv_init = get_int(node_ins(m, prod.theta_node), prod.iv_slot, NO_IDX);
+    mapped_iv_init = nz_map.get(prod_iv_init) else #notFound -> @sentinel prod_iv_init;
+    mapped_n = nz_map.get(prod.n_val) else #notFound -> @sentinel prod.n_val;
+    (fused_inits, fused_facts) = build_guarded_theta_inits(m, mapped_iv_init, consumers, nz_map);
+    (m1, f_body, f_params) = emit_region(m, #thetaBody, fused_facts);
+    f_iv = get_int(f_params, 0, NO_IDX);
+    pvm = seed_branch_map(m1, prod.nonzero_branch, prod.outer_gamma, nz_map).set(prod.iv_param, f_iv);
+    (m2, _, f_elem) = clone_snap(m1, f_body, prod_defs, pvm, prod.elem_val);
+    (m3, acc_nexts) = clone_guarded_consumers(m2, f_body, consumers, f_params, f_iv, f_elem, nz_map);
+    (m4, _, c_one) = emit_const(m3, f_body, #int(1), edge_fact_typed(#int), sp);
+    (m5, _, iv_next) = emit_prim(m4, f_body, #add, [f_iv, c_one], edge_fact_typed(#int), sp);
+    (m6, _, cond_v) = emit_prim(m5, f_body, #lt, [iv_next, mapped_n], edge_fact_typed(#bool), sp);
+    m7 = emit_set_results(m6, f_body, [cond_v, iv_next] ++ acc_nexts);
+    (m8, _, f_outs) = emit_theta(m7, nz_br, f_body, fused_inits, fused_facts, sp);
+    acc_outs = loop i {
+        initial .out: [ValueId] = [];
+        while i + 1 < f_outs.len;
+        out*.push(get_int(f_outs, i + 1, NO_IDX));
+    }.out;
+    (m8, acc_outs)
+}
+
+/// Builds the carry initializers and `EdgeFact`s `(iv_init, acc_inits...)` inside the non-zero branch.
+local build_guarded_theta_inits(
+    m: ZirModule,
+    mapped_iv_init: ValueId,
+    consumers: [GuardedCons],
+    nz_map: int ->? ValueId,
+) -> ([ValueId], [EdgeFact]) {
+    st = loop c_i {
+        initial .inits: [ValueId] = [mapped_iv_init];
+        initial .facts: [EdgeFact] = [edge_fact_typed(#int)];
+        while c_i < consumers.len;
+        c = consumers[c_i];
+        acc_st = loop a_i {
+            initial .iv = inits;
+            initial .fv = facts;
+            while a_i < c.live_accs.len;
+            la = c.live_accs[a_i];
+            mv = nz_map.get(la.init_val) else #notFound -> @sentinel la.init_val;
+            ef = match zir_edge_fact(m, la.init_val) { #some(f) -> f, #none -> edge_fact_unknown() };
+            iv*.push(mv);
+            fv*.push(ef);
+        };
+        inits' = acc_st.iv;
+        facts' = acc_st.fv;
+    };
+    (st.inits, st.facts)
+}
+
+/// Seeds a value-substitution map linking a `#gamma` branch's parameters to the fused branch's remapped
+/// parameter values.
+local seed_branch_map(
+    m: ZirModule,
+    br_rid: RegionId,
+    gamma_nid: NodeId,
+    nz_map: int ->? ValueId,
+) -> int ->? ValueId {
+    b_params = get_region_at(m, br_rid).params;
+    g_fwd = gamma_forwarded_inputs(m, gamma_nid);
+    loop i {
+        initial .vm = nz_map;
+        while i < b_params.len && i < g_fwd.len;
+        outer_v = get_int(g_fwd, i, NO_IDX);
+        mapped_v = nz_map.get(outer_v) else #notFound -> @sentinel outer_v;
+        vm*.set(get_int(b_params, i, NO_IDX), mapped_v);
+    }.vm
+}
+
+/// Clones every guarded consumer's live accumulator update into [f_body], replacing `get_out` with [f_elem].
+local clone_guarded_consumers(
+    m: ZirModule,
+    f_body: RegionId,
+    consumers: [GuardedCons],
+    f_params: [ValueId],
+    f_iv: ValueId,
+    f_elem: ValueId,
+    nz_map: int ->? ValueId,
+) -> (ZirModule, [ValueId]) {
+    st = loop c_i {
+        initial .mc = m;
+        initial .nexts: [ValueId] = [];
+        initial .offset = 1;
+        while c_i < consumers.len;
+        c = consumers[c_i];
+        c_defs = snapshot_region_defs(mc, c.body);
+        c_reg = get_region_at(mc, c.body);
+        vm0 = seed_branch_map(mc, c.nonzero_branch, c.outer_gamma, nz_map)
+            .set(c.iv_param, f_iv)
+            .set(c.get_out, f_elem);
+        vm1 = loop a_i {
+            initial .v = vm0;
+            while a_i < c.live_accs.len;
+            la = c.live_accs[a_i];
+            old_p = get_int(c_reg.params, la.acc_slot, NO_IDX);
+            new_p = get_int(f_params, offset + a_i, NO_IDX);
+            v*.set(old_p, new_p);
+        }.v;
+        acc_st = loop a_i {
+            initial .ma = mc;
+            initial .vma = vm1;
+            initial .na = nexts;
+            while a_i < c.live_accs.len;
+            la = c.live_accs[a_i];
+            old_next = get_int(c_reg.results, la.acc_slot + 1, NO_IDX);
+            (ma1, vma1, new_next) = clone_snap(ma, f_body, c_defs, vma, old_next);
+            ma' = ma1;
+            vma' = vma1;
+            na*.push(new_next);
+        };
+        mc' = acc_st.ma;
+        nexts' = acc_st.na;
+        offset' = offset + c.live_accs.len;
+    };
+    (st.mc, st.nexts)
+}
+
+/// Rewrites every live consumer `#gamma` output and `len(carrier)` output across [root_region].
+local rewrite_guarded_outputs(
+    m: ZirModule,
+    root_region: RegionId,
+    n_val: ValueId,
+    consumers: [GuardedCons],
+    len_nodes: [NodeId],
+    g_outs: [ValueId],
+) -> ZirModule {
+    m1 = loop c_i {
+        initial .mc = m;
+        initial .offset = 0;
+        while c_i < consumers.len;
+        c = consumers[c_i];
+        mc' = loop a_i {
+            initial .ma = mc;
+            while a_i < c.live_accs.len;
+            old_o = c.live_accs[a_i].gamma_out;
+            new_o = get_int(g_outs, offset + a_i, NO_IDX);
+            ma' = if old_o != NO_IDX && new_o != NO_IDX {
+                replace_value_in_tree(ma, root_region, old_o, new_o)
+            } else { ma };
+        }.ma;
+        offset' = offset + c.live_accs.len;
+    }.mc;
+    loop l_i {
+        initial .ml = m1;
+        while l_i < len_nodes.len;
+        l_out = node_out0(ml, get_int(len_nodes, l_i, NO_IDX));
+        ml' = if l_out != NO_IDX { replace_value_in_tree(ml, root_region, l_out, n_val) } else { ml };
+    }.ml
+}
+
+/// Records one `FusedStreamCert` per fused guarded consumer in [report].
+local record_guarded_certs(
+    report: CarrierFuseReport,
+    func: FuncId,
+    eff_carrier: CarrierKind,
+    prod: GuardedProd,
+    consumers: [GuardedCons],
+) -> CarrierFuseReport {
+    loop i {
+        initial .r = report;
+        while i < consumers.len;
+        hoist_n = if i == 0 { 1 } else { 0 };
+        r' = record_fused_cert(r, func, eff_carrier, prod.theta_node, consumers[i].theta_node, hoist_n);
+    }.r
+}
+
+/// Appends [v] to [xs] when `v != NO_IDX` and [v] is not already present.
+local push_unique(xs: [ValueId], v: ValueId) -> [ValueId] {
+    if v == NO_IDX || contains_int(xs, v) { xs } else { xs.push(v) }
+}
+
+/// Builds a map from each key in [keys] to the parallel value in [vals].
+local build_val_map(keys: [ValueId], vals: [ValueId]) -> int ->? ValueId {
+    loop i {
+        initial .vm: int ->? ValueId = Map();
+        while i < keys.len && i < vals.len;
+        vm*.set(get_int(keys, i, NO_IDX), get_int(vals, i, NO_IDX));
+    }.vm
+}
+
+/// Maps each value in [vals] through `(outer_fwd -> branch_params)`.
+local remap_to_branch_params(outer_fwd: [ValueId], branch_params: [ValueId], vals: [ValueId]) -> [ValueId] {
+    vm = build_val_map(outer_fwd, branch_params);
+    for v in vals { vm.get(v) else #notFound -> @sentinel v }
+}

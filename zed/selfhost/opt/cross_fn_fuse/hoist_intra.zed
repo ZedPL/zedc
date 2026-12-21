@@ -1,0 +1,281 @@
+//! Intra-procedural Map/Set hoisting driver and builder-ownership helper (`Phase UMP-4`).
+//!
+//! Directly fuses non-escaping `MapMake`/`SetMake` + `#theta` producers inside a caller function without
+//! requiring a callee boundary, rolling back atomically when no Map or Set producer is eliminated.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_intra.rs
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.{CrossFnFuseConfig, CrossFnFuseStats};
+import opt.cross_fn_fuse.hoist_map.{record_map_hoist_stats, try_hoist_map_producer};
+import opt.cross_fn_fuse.hoist_map_common.{MapFuseOutcome};
+import opt.cross_fn_fuse.hoist_set.{try_hoist_set_producer};
+import opt.cross_fn_fuse.types.{MapHoistStats, empty_map_hoist_stats};
+import opt.cross_fn_fuse_ir.analyze.{analyze_module_funcs, get_bool};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_child_regions,
+    collect_subtree_regions,
+    compute_subtree_uses,
+    get_node_at,
+    get_region_at,
+};
+import opt.cross_fn_fuse_ir.simplify.{simplify_region_tree};
+import opt.cross_fn_fuse_ir.types.{FuncAnalysis, MAX_HOIST_ROUNDS};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+/// Returns `true` when [theta_body] (excluding nested `#theta` and `#lambda` subtrees) owns at least one
+/// `ArrayPush`, `MapSet`, or `SetInsert` builder primitive.
+theta_owns_builder_op(m: ZirModule, theta_body: RegionId) -> bool {
+    loop step {
+        initial .work: [RegionId] = [theta_body];
+        initial .found = false;
+        while work.len > 0 && !found;
+        rid = work[work.len - 1];
+        rest = work.slice(0, work.len - 1);
+        if rid >= 0 && rid < m.regions.len {
+            nodes = get_region_at(m, rid).nodes;
+            scan = loop j {
+                initial .nw = rest;
+                initial .hit = false;
+                while j < nodes.len && !hit;
+                kind = get_node_at(m, nodes[j]).kind;
+                is_builder = match kind {
+                    #prim(#arrayPush) -> true,
+                    #prim(#mapSet) -> true,
+                    #prim(#setInsert) -> true,
+                    _ -> false,
+                };
+                if is_builder {
+                    hit' = true;
+                } else {
+                    skip_nested = match kind { #theta(_) -> true, #lambda(_) -> true, _ -> false };
+                    if !skip_nested {
+                        kids = collect_child_regions(m, kind);
+                        nw' = push_regions(nw, kids);
+                    };
+                };
+            };
+            work' = scan.nw;
+            found' = scan.hit;
+        } else {
+            work' = rest;
+        };
+    }.found
+}
+
+/// Attempts intra-procedural Map/Set hoisting on [caller_fid] when the function directly builds and consumes
+/// a non-escaping `Map` or `Set` without a callee boundary. Rolls back atomically on miss.
+try_hoist_intra_proc_maps_sets(
+    work: ZirModule,
+    caller_fid: FuncId,
+    fa: FuncAnalysis,
+    cfg: CrossFnFuseConfig,
+    stats: CrossFnFuseStats,
+    not_found_sym: #none | #some(SymId),
+    empty_sym: #none | #some(SymId),
+) -> (ZirModule, FuncAnalysis, CrossFnFuseStats, MapHoistStats) {
+    empty_hs = empty_map_hoist_stats();
+    if caller_fid < 0
+        || caller_fid >= fa.roles.len
+        || caller_fid >= work.funcs.len
+        || get_bool(fa.recursive, caller_fid, false)
+        || get_bool(fa.cryptosafe, caller_fid, false)
+        || get_bool(fa.special_caller, caller_fid, false) { (work, fa, stats, empty_hs) } else {
+        cur_body = work.funcs[caller_fid].body;
+        regs = collect_subtree_regions(work, cur_body);
+        has_crypto = any_region_cryptosafe(regs, fa.cryptosafe_regions);
+        has_coll = !has_crypto && any_region_has_map_or_set_make(work, regs);
+        if !has_coll { (work, fa, stats, empty_hs) } else {
+            pre_builders = count_collection_producers(work, cur_body);
+            (cand, hs) = hoist_maps_sets_in_tree(work, cur_body, fa.pure_body, not_found_sym, empty_sym);
+            if hs.maps_eliminated + hs.sets_eliminated == 0 {
+                // Atomic rollback: discard `cand` and return original `work` unchanged.
+                (work, fa, stats, empty_hs)
+            } else {
+                post_builders = count_collection_producers(cand, cur_body);
+                stats1 = record_map_hoist_stats(hs, stats, pre_builders, post_builders, 0, false);
+                fa1 = analyze_module_funcs(cand, cfg);
+                (cand, fa1, stats1, hs)
+            }
+        }
+    }
+}
+
+/// Runs iterative fixed-point Map/Set hoisting over [root] up to `MAX_HOIST_ROUNDS`, simplifying after each
+/// successful fusion so Law M2c pipelines chain directly into downstream queries or reductions.
+hoist_maps_sets_in_tree(
+    m: ZirModule,
+    root: RegionId,
+    pure_funcs: [bool],
+    not_found_sym: #none | #some(SymId),
+    empty_sym: #none | #some(SymId),
+) -> (ZirModule, MapHoistStats) {
+    st = loop round {
+        initial .cm = m;
+        initial .hs = empty_map_hoist_stats();
+        initial .progress = true;
+        while round < MAX_HOIST_ROUNDS && progress;
+        (m1, hs1, did) = hoist_one_map_set_round(cm, root, pure_funcs, not_found_sym, empty_sym, hs);
+        cm' = if did { simplify_region_tree(m1, root) } else { m1 };
+        hs' = hs1;
+        progress' = did;
+    };
+    (st.cm, st.hs)
+}
+
+/// Executes one sweep over all regions in [root], stopping after the first fused Map or Set producer.
+local hoist_one_map_set_round(
+    m: ZirModule,
+    root: RegionId,
+    pure_funcs: [bool],
+    not_found_sym: #none | #some(SymId),
+    empty_sym: #none | #some(SymId),
+    hs0: MapHoistStats,
+) -> (ZirModule, MapHoistStats, bool) {
+    regions = collect_subtree_regions(m, root);
+    uses = compute_subtree_uses(m, regions);
+    st = loop ri {
+        initial .cm = m;
+        initial .hs = hs0;
+        initial .did = false;
+        while ri < regions.len && !did;
+        rid = regions[ri];
+        nodes = get_region_at(cm, rid).nodes;
+        inner = loop ni {
+            initial .im = cm;
+            initial .ihs = hs;
+            initial .hit = false;
+            while ni < nodes.len && !hit;
+            nid = nodes[ni];
+            (nm, nhs, nhit) = match get_node_at(im, nid).kind {
+                #prim(#mapMake) -> {
+                    (m1, out_opt) = try_hoist_map_producer(
+                        im,
+                        root,
+                        regions,
+                        uses,
+                        rid,
+                        nid,
+                        pure_funcs,
+                        not_found_sym,
+                        empty_sym,
+                    );
+                    match out_opt {
+                        #some(out) -> (m1, bump_map_outcome(ihs, out), true),
+                        #none -> (im, ihs, false),
+                    }
+                },
+                #prim(#setMake) -> {
+                    (m1, out_opt) = try_hoist_set_producer(
+                        im,
+                        root,
+                        regions,
+                        uses,
+                        rid,
+                        nid,
+                        pure_funcs,
+                        empty_sym,
+                    );
+                    match out_opt { #some(_) -> (m1, bump_set_outcome(ihs), true), #none -> (im, ihs, false) }
+                },
+                _ -> (im, ihs, false),
+            };
+            im' = nm;
+            ihs' = nhs;
+            hit' = nhit;
+        };
+        cm' = inner.im;
+        hs' = inner.ihs;
+        did' = inner.hit;
+    };
+    (st.cm, st.hs, st.did)
+}
+
+/// Increments [hs] counters for a fused Map producer outcome [out].
+local bump_map_outcome(hs: MapHoistStats, out: MapFuseOutcome) -> MapHoistStats = match out {
+    #pointQuery -> hs with {
+        map_point_query_fusions = hs.map_point_query_fusions + 1,
+        maps_eliminated = hs.maps_eliminated + 1,
+    },
+    #injectiveStream -> hs with {
+        map_injective_stream_fusions = hs.map_injective_stream_fusions + 1,
+        maps_eliminated = hs.maps_eliminated + 1,
+    },
+    #idempotentFold -> hs with {
+        map_idempotent_fusions = hs.map_idempotent_fusions + 1,
+        maps_eliminated = hs.maps_eliminated + 1,
+    },
+    #pipeline -> hs with {
+        map_injective_stream_fusions = hs.map_injective_stream_fusions + 1,
+        maps_eliminated = hs.maps_eliminated + 1,
+    },
+};
+
+/// Increments [hs] counters for a fused Set producer.
+local bump_set_outcome(hs: MapHoistStats) -> MapHoistStats = hs with {
+    set_fusions = hs.set_fusions + 1,
+    sets_eliminated = hs.sets_eliminated + 1,
+};
+
+/// Counts `ArrayMake`/`MapMake`/`SetMake` collection producer nodes inside [root]'s region subtree.
+local count_collection_producers(m: ZirModule, root: RegionId) -> int {
+    regs = collect_subtree_regions(m, root);
+    loop ri {
+        initial .total = 0;
+        while ri < regs.len;
+        nodes = get_region_at(m, regs[ri]).nodes;
+        sub = loop ni {
+            initial .c = 0;
+            while ni < nodes.len;
+            is_make = match get_node_at(m, nodes[ni]).kind {
+                #prim(#arrayMake) -> true,
+                #prim(#mapMake) -> true,
+                #prim(#setMake) -> true,
+                _ -> false,
+            };
+            if is_make {
+                c' = c + 1;
+            };
+        }.c;
+        total' = total + sub;
+    }.total
+}
+
+/// Returns `true` when any region in [regs] is marked cryptosafe in [crypto_flags].
+local any_region_cryptosafe(regs: [RegionId], crypto_flags: [bool]) -> bool = loop i {
+    initial .hit = false;
+    while i < regs.len && !hit;
+    if get_bool(crypto_flags, regs[i], false) {
+        hit' = true;
+    };
+}.hit;
+
+/// Returns `true` when any region in [regs] contains a `MapMake` or `SetMake` node.
+local any_region_has_map_or_set_make(m: ZirModule, regs: [RegionId]) -> bool = loop ri {
+    initial .hit = false;
+    while ri < regs.len && !hit;
+    nodes = get_region_at(m, regs[ri]).nodes;
+    sub = loop ni {
+        initial .ok = false;
+        while ni < nodes.len && !ok;
+        is_ms = match get_node_at(m, nodes[ni]).kind {
+            #prim(#mapMake) -> true,
+            #prim(#setMake) -> true,
+            _ -> false,
+        };
+        if is_ms {
+            ok' = true;
+        };
+    }.ok;
+    if sub {
+        hit' = true;
+    };
+}.hit;
+
+/// Appends every region ID in [kids] onto [dst].
+local push_regions(dst: [RegionId], kids: [RegionId]) -> [RegionId] = loop i {
+    initial .out = dst;
+    while i < kids.len;
+    out' = out.push(kids[i]);
+}.out;

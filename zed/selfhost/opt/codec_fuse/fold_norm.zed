@@ -1,0 +1,433 @@
+//! Normalization of `[Bytes]` / `[Utf8String]` push-loops followed by
+//! `.fold(empty, (acc, x) -> acc.concat(x))` or `.join("")` into direct carrier-concat loops
+//! (`zed/selfhost/opt/codec_fuse/fold_norm.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/fold_norm.rs.
+
+import opt.codec_fuse.fold_norm_emit.{FoldConcatPlan, gamma_branch2, rewrite_array_fold_to_direct};
+import opt.codec_fuse.scan_real.{is_str_val, resolve_gamma_arg};
+import opt.codec_fuse.types.{
+    CodecCarrier,
+    NO_IDX,
+    ProducerPlan,
+    empty_buffer_init,
+    is_const_zero,
+    node_tree_uses_val,
+    origin_node_id,
+    region_tree_has_impure_or_call,
+};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at, get_region_at, get_value_at, node_ins, node_outs};
+import zir.arr.{contains_int};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.validate.{validate_module};
+
+/// Rewrites one non-escaping `[Bytes]` / `[Utf8String]` push-loop + `.fold(empty, concat)` or `.join("")`
+/// pair in [enclosing] into a direct carrier-concat loop, committing only when `validate_module` passes.
+normalize_array_fold_concat(m: ZirModule, enclosing: RegionId, is_crypto: bool) -> (
+    ZirModule,
+    #none | #some((CodecCarrier, int)),
+) {
+    if is_crypto { (m, #none) } else {
+        reg = get_region_at(m, enclosing);
+        nodes = reg.nodes;
+        reg_results = reg.results;
+        st = loop i {
+            initial .cur_m = m;
+            initial .res: #none | #some((CodecCarrier, int)) = #none;
+            while i < nodes.len && match res { #none -> true, #some(_) -> false };
+            outer_node = nodes[i];
+            (next_m, next_res) = match scan_array_push_producer(cur_m, outer_node, reg_results) {
+                #none -> (cur_m, #none),
+                #some(prod) -> match find_exclusive_concat_fold(cur_m, enclosing, prod) {
+                    #none -> (cur_m, #none),
+                    #some(fp) -> {
+                        cand = rewrite_array_fold_to_direct(cur_m, enclosing, prod, fp);
+                        match validate_module(cand) {
+                            #ok -> (cand, #some((fp.target_carrier, prod.emit_sites))),
+                            #err(_) -> (cur_m, #none),
+                        }
+                    },
+                },
+            };
+            cur_m' = next_m;
+            res' = next_res;
+        };
+        (st.cur_m, st.res)
+    }
+}
+
+/// Scans [outer_node] for an array-push-only producer whose output buffer does not escape [reg_results].
+local scan_array_push_producer(m: ZirModule, outer_node: NodeId, reg_results: [ValueId]) -> #none
+    | #some(ProducerPlan) {
+    head = match get_node_at(m, outer_node).kind {
+        #theta(body) -> #some((#none, #none, outer_node, body)),
+        #gamma(_) -> match gamma_branch2(m, outer_node) {
+            #none -> #none,
+            #some((fb, tb)) -> match find_theta_in_region(m, tb) {
+                #none -> #none,
+                #some((tn, body)) -> #some((#some(fb), #some(tb), tn, body)),
+            },
+        },
+        _ -> #none,
+    };
+    match head {
+        #none -> #none,
+        #some((f_br, t_br, theta_node, theta_body)) -> {
+            breg = get_region_at(m, theta_body);
+            if breg.results.len != breg.params.len + 1 || region_tree_has_impure_or_call(m, theta_body) {
+                #none
+            } else {
+                t_ins = node_ins(m, theta_node);
+                t_outs = node_outs(m, theta_node);
+                loop slot {
+                    initial .hit: #none | #some(ProducerPlan) = #none;
+                    while slot < t_ins.len && match hit { #none -> true, #some(_) -> false };
+                    hit' = if slot < breg.params.len && slot + 1 < breg.results.len && slot < t_outs.len {
+                        try_array_push_slot(
+                            m,
+                            outer_node,
+                            f_br,
+                            t_br,
+                            theta_node,
+                            theta_body,
+                            slot,
+                            t_ins[slot],
+                            t_outs[slot],
+                            breg.params[slot],
+                            breg.results[slot + 1],
+                            reg_results,
+                        )
+                    } else { #none };
+                }.hit
+            }
+        },
+    }
+}
+
+/// Finds the first `#theta` node and body inside [rid].
+local find_theta_in_region(m: ZirModule, rid: RegionId) -> #none | #some((NodeId, RegionId)) {
+    nodes = get_region_at(m, rid).nodes;
+    loop i {
+        initial .hit: #none | #some((NodeId, RegionId)) = #none;
+        while i < nodes.len && match hit { #none -> true, #some(_) -> false };
+        n = nodes[i];
+        hit' = match get_node_at(m, n).kind { #theta(body) -> #some((n, body)), _ -> #none };
+    }.hit
+}
+
+/// Checks one carried [slot] for an empty `#array` init and push-only body.
+local try_array_push_slot(
+    m: ZirModule,
+    outer_node: NodeId,
+    f_br: #none | #some(RegionId),
+    t_br: #none | #some(RegionId),
+    theta_node: NodeId,
+    theta_body: RegionId,
+    slot: int,
+    raw_init: ValueId,
+    theta_out: ValueId,
+    buf_param: ValueId,
+    back_val: ValueId,
+    reg_results: [ValueId],
+) -> #none | #some(ProducerPlan) {
+    resolved = resolve_gamma_arg(m, #some(outer_node), t_br, raw_init);
+    match empty_buffer_init(m, resolved) {
+        #some((init_buf_node, #array)) -> {
+            emit_sites = verify_array_push_only(m, theta_body, buf_param, back_val);
+            if emit_sites <= 0 { #none } else {
+                outer_info = match (f_br, t_br) {
+                    (#some(fb), #some(tb)) -> {
+                        t_res = get_region_at(m, tb).results;
+                        f_res = get_region_at(m, fb).results;
+                        out_idx = find_val_pos(t_res, theta_out);
+                        outer_outs = node_outs(m, outer_node);
+                        if out_idx < 0 || out_idx >= f_res.len || out_idx >= outer_outs.len {
+                            #none
+                        } else if resolve_gamma_arg(m, #some(outer_node), #some(fb), f_res[out_idx])
+                            != resolved { #none } else {
+                            g_in: #none | #some(int) = if raw_init >= 0 && raw_init < m.values.len {
+                                match get_value_at(m, raw_init).origin {
+                                    #regionParam(r, idx) -> if r == tb then #some(idx + 1) else #none,
+                                    #nodeOutput(_, _) -> #none,
+                                }
+                            } else { #none };
+                            #some((outer_outs[out_idx], out_idx, g_in))
+                        }
+                    },
+                    _ -> #some((theta_out, slot, #none)),
+                };
+                match outer_info {
+                    #none -> #none,
+                    #some((buf_val, outer_buf_out_idx, gamma_buf_in_idx)) -> if contains_int(
+                        reg_results,
+                        buf_val,
+                    ) { #none } else {
+                        #some(
+                            ProducerPlan(
+                                outer_node:,
+                                guard_false_branch: f_br,
+                                guard_true_branch: t_br,
+                                theta_node:,
+                                theta_body:,
+                                buf_slot: slot,
+                                gamma_buf_in_idx:,
+                                outer_buf_out_idx:,
+                                buf_val:,
+                                init_buf_node:,
+                                carrier: #array,
+                                emit_sites:,
+                                role: #producer1ToN,
+                                fail_atoms: [],
+                            ),
+                        )
+                    },
+                }
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Verifies that [buf_param] is only updated via `#arrayPush` inside [body], returning emit count or `-1`.
+local verify_array_push_only(m: ZirModule, body: RegionId, buf_param: ValueId, back_val: ValueId) -> int {
+    nodes = get_region_at(m, body).nodes;
+    t0: int ->? bool = Map();
+    st = loop i {
+        initial .tracked = t0.set(buf_param, true);
+        initial .emits = 0;
+        initial .ok = true;
+        while i < nodes.len && ok;
+        nid = nodes[i];
+        ins = node_ins(m, nid);
+        uses = loop j {
+            initial .u = false;
+            while j < ins.len && !u;
+            u' = tracked.get(ins[j]) else #notFound -> @sentinel false;
+        }.u;
+        if uses {
+            is_push = match get_node_at(m, nid).kind { #prim(#arrayPush) -> true, _ -> false }
+                && ins.len == 2
+                && (tracked.get(ins[0]) else #notFound -> @sentinel false)
+                && !(tracked.get(ins[1]) else #notFound -> @sentinel false);
+            outs = node_outs(m, nid);
+            if !is_push {
+                ok' = false;
+            } else if outs.len > 0 {
+                tracked*.set(outs[0], true);
+                emits' = emits + 1;
+            };
+        };
+    };
+    back_ok = st.tracked.get(back_val) else #notFound -> @sentinel false;
+    if st.ok && back_ok { st.emits } else { NO_IDX }
+}
+
+/// Finds an exclusive `.join("")` or `.fold(empty, concat)` consumer of `prod.buf_val` in [enclosing].
+local find_exclusive_concat_fold(m: ZirModule, enclosing: RegionId, prod: ProducerPlan) -> #none
+    | #some(FoldConcatPlan) {
+    nodes = get_region_at(m, enclosing).nodes;
+    st = loop i {
+        initial .is_atom_node: #none | #some(NodeId) = #none;
+        initial .outer_gamma: #none | #some(NodeId) = #none;
+        initial .join_node: #none | #some(NodeId) = #none;
+        initial .ok = true;
+        while i < nodes.len && ok;
+        nid = nodes[i];
+        if nid != prod.outer_node && node_tree_uses_val(m, nid, prod.buf_val) {
+            ins = node_ins(m, nid);
+            none_all = match is_atom_node { #none -> true, _ -> false }
+                && match outer_gamma { #none -> true, _ -> false }
+                && match join_node { #none -> true, _ -> false };
+            no_join = match join_node { #none -> true, _ -> false };
+            (ia1, og1, jn1, ok1) = match get_node_at(m, nid).kind {
+                #prim(#strJoin) -> if none_all
+                    && ins.len == 2
+                    && ins[0] == prod.buf_val
+                    && match empty_buffer_init(m, ins[1]) { #some((_, #str)) -> true, _ -> false } {
+                    (is_atom_node, outer_gamma, #some(nid), true)
+                } else { (is_atom_node, outer_gamma, join_node, false) },
+                #prim(#isAnyAtom) -> if no_join
+                    && match is_atom_node { #none -> true, _ -> false }
+                    && ins.len == 1
+                    && ins[0] == prod.buf_val { (#some(nid), outer_gamma, join_node, true) } else {
+                    (is_atom_node, outer_gamma, join_node, false)
+                },
+                #gamma(_) -> if no_join && match outer_gamma { #none -> true, _ -> false } {
+                    (is_atom_node, #some(nid), join_node, true)
+                } else { (is_atom_node, outer_gamma, join_node, false) },
+                _ -> (is_atom_node, outer_gamma, join_node, false),
+            };
+            is_atom_node' = ia1;
+            outer_gamma' = og1;
+            join_node' = jn1;
+            ok' = ok1;
+        };
+    };
+    if !st.ok { #none } else {
+        match st.join_node {
+            #some(jn) -> {
+                outs = node_outs(m, jn);
+                if outs.len > 0 {
+                    #some(FoldConcatPlan(target_carrier: #str, outer_out: outs[0], cleanup: #strJoin(jn)))
+                } else { #none }
+            },
+            #none -> match (st.is_atom_node, st.outer_gamma) {
+                (#some(ia), #some(og)) -> verify_fold_gamma_nest(m, ia, og),
+                _ -> #none,
+            },
+        }
+    }
+}
+
+/// Verifies the lowered 3-level `#gamma` -> `#theta` `.fold(empty, concat)` nest under [outer_gamma].
+local verify_fold_gamma_nest(m: ZirModule, is_atom_node: NodeId, outer_gamma: NodeId) -> #none
+    | #some(FoldConcatPlan) {
+    ia_outs = node_outs(m, is_atom_node);
+    og_ins = node_ins(m, outer_gamma);
+    og_outs = node_outs(m, outer_gamma);
+    if ia_outs.len > 0 && og_ins.len == 1 && og_outs.len > 0 {
+        if og_ins[0] != ia_outs[0] { #none } else {
+            match gamma_branch2(m, outer_gamma) {
+                #none -> #none,
+                #some((ob0, _)) -> {
+                    inner_nodes = get_region_at(m, ob0).nodes;
+                    if inner_nodes.len < 2 { #none } else {
+                        match gamma_branch2(m, inner_nodes[1]) {
+                            #none -> #none,
+                            #some((ib0, _)) -> {
+                                ib_nodes = get_region_at(m, ib0).nodes;
+                                last_i = ib_nodes.len - 1;
+                                if last_i < 0 || last_i >= ib_nodes.len { #none } else {
+                                    match gamma_branch2(m, ib_nodes[last_i]) {
+                                        #none -> #none,
+                                        #some((_, fb1)) -> {
+                                            t_nodes = get_region_at(m, fb1).nodes;
+                                            if t_nodes.len != 1 { #none } else {
+                                                match get_node_at(m, t_nodes[0]).kind {
+                                                    #theta(fbody) -> verify_fold_theta_body(
+                                                        m,
+                                                        t_nodes[0],
+                                                        fbody,
+                                                        is_atom_node,
+                                                        outer_gamma,
+                                                        og_outs[0],
+                                                    ),
+                                                    _ -> #none,
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    } else { #none }
+}
+
+/// Verifies the fold `#theta`'s initializers `(0, empty)` and concat step node.
+local verify_fold_theta_body(
+    m: ZirModule,
+    theta_nid: NodeId,
+    fbody: RegionId,
+    is_atom_node: NodeId,
+    outer_gamma: NodeId,
+    outer_out: ValueId,
+) -> #none | #some(FoldConcatPlan) {
+    t_ins = node_ins(m, theta_nid);
+    if t_ins.len != 2 || !is_const_zero(m, t_ins[0]) { #none } else {
+        match empty_buffer_init(m, t_ins[1]) {
+            #some((init_node, tc)) -> {
+                valid_c = match tc { #bytes -> true, #str -> true, #array -> false };
+                if !valid_c { #none } else {
+                    match find_concat_step_node(m, fbody, tc) {
+                        #none -> #none,
+                        #some(apply_node) -> #some(
+                            FoldConcatPlan(
+                                target_carrier: tc,
+                                outer_out:,
+                                cleanup: #fold(init_node, apply_node, is_atom_node, outer_gamma),
+                            ),
+                        ),
+                    }
+                }
+            },
+            #none -> #none,
+        }
+    }
+}
+
+/// Recognizes the accumulator step node in a fold `#theta` body [fbody] for [target_carrier].
+find_concat_step_node(m: ZirModule, fbody: RegionId, target_carrier: CodecCarrier) -> #none | #some(NodeId) {
+    reg = get_region_at(m, fbody);
+    if reg.params.len < 2 || reg.results.len < 3 { #none } else {
+        acc_param = reg.params[1];
+        step_nid = origin_node_id(m, reg.results[2]);
+        if step_nid == NO_IDX { #none } else {
+            ins = node_ins(m, step_nid);
+            ok = match get_node_at(m, step_nid).kind {
+                #apply(#indirect) -> ins.len == 3
+                    && ins[1] == acc_param
+                    && is_concat_lambda(m, origin_node_id(m, ins[0]), target_carrier),
+                #apply(#direct(fid)) -> ins.len == 2
+                    && ins[0] == acc_param
+                    && fid >= 0
+                    && fid < m.funcs.len
+                    && is_concat_region(m, m.funcs[fid].body, target_carrier),
+                _ -> ins.len == 2 && ins[0] == acc_param && is_concat_prim(m, step_nid, target_carrier),
+            };
+            if ok { #some(step_nid) } else { #none }
+        }
+    }
+}
+
+/// Returns `true` when [op_nid] is `BytesConcat` (for `#bytes`) or string `Add` (for `#str`).
+local is_concat_prim(m: ZirModule, op_nid: NodeId, carrier: CodecCarrier) -> bool = match (
+    carrier,
+    get_node_at(m, op_nid).kind,
+) {
+    (#bytes, #prim(#bytesConcat)) -> true,
+    (#str, #prim(#add)) -> {
+        outs = node_outs(m, op_nid);
+        outs.len > 0 && is_str_val(m, outs[0])
+    },
+    _ -> false,
+};
+
+/// Returns `true` when [body] is a 2-param, 1-node concat function `(a, x) -> a.concat(x)`.
+local is_concat_region(m: ZirModule, body: RegionId, carrier: CodecCarrier) -> bool {
+    reg = get_region_at(m, body);
+    if reg.params.len != 2 || reg.nodes.len != 1 || reg.results.len != 1 { false } else {
+        op_nid = reg.nodes[0];
+        ins = node_ins(m, op_nid);
+        outs = node_outs(m, op_nid);
+        ins.len == 2
+            && ins[0] == reg.params[0]
+            && ins[1] == reg.params[1]
+            && outs.len > 0
+            && outs[0] == reg.results[0]
+            && is_concat_prim(m, op_nid, carrier)
+    }
+}
+
+/// Returns `true` when [lam_nid] is a `#lambda` whose body is a pure concat region for [carrier].
+is_concat_lambda(m: ZirModule, lam_nid: NodeId, carrier: CodecCarrier) -> bool {
+    if lam_nid == NO_IDX { false } else {
+        match get_node_at(m, lam_nid).kind {
+            #lambda(body, _, _) -> is_concat_region(m, body, carrier),
+            _ -> false,
+        }
+    }
+}
+
+/// Returns the first index of [target] in [xs], or `NO_IDX`.
+local find_val_pos(xs: [ValueId], target: ValueId) -> int = loop i {
+    initial .pos = NO_IDX;
+    while i < xs.len && pos == NO_IDX;
+    if xs[i] == target {
+        pos' = i;
+    };
+}.pos;
