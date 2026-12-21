@@ -105,22 +105,8 @@ fn multi_seed_determinism_and_fault_metadata() -> TestRes {
 #[test]
 fn wal_torn_write_prefix_and_tx_vs_idempotent_recovery() -> TestRes {
     let mut vfs = WalVfs::new();
-    let tx1_a = WalRecord {
-        seq: 1,
-        tx_id: 10,
-        strength: CommitStrength::Transactional,
-        is_commit: false,
-        idem_key: String::new(),
-        payload: b"debit-50".to_vec(),
-    };
-    let tx1_b = WalRecord {
-        seq: 2,
-        tx_id: 10,
-        strength: CommitStrength::Transactional,
-        is_commit: true,
-        idem_key: String::new(),
-        payload: b"credit-50".to_vec(),
-    };
+    let tx1_a = make_tx_rec(1, 10, false, b"debit-50");
+    let tx1_b = make_tx_rec(2, 10, true, b"credit-50");
     let idem_1 = WalRecord {
         seq: 3,
         tx_id: 0,
@@ -145,14 +131,7 @@ fn wal_torn_write_prefix_and_tx_vs_idempotent_recovery() -> TestRes {
         idem_key: String::new(),
         payload: b"metric".to_vec(),
     };
-    let tx2_uncommitted = WalRecord {
-        seq: 6,
-        tx_id: 20,
-        strength: CommitStrength::Transactional,
-        is_commit: false,
-        idem_key: String::new(),
-        payload: b"partial-tx".to_vec(),
-    };
+    let tx2_uncommitted = make_tx_rec(6, 20, false, b"partial-tx");
 
     for r in [
         &tx1_a,
@@ -303,64 +282,27 @@ fn scheduled_faults_all_kinds_and_cap_checks() -> TestRes {
     ));
 
     // Explicit schedule exercising every fault kind deterministically.
+    let fse = |step, kind, param| FaultScheduleEntry { step, kind, param };
     let sched = [
-        FaultScheduleEntry {
-            step: 0,
-            kind: FaultKind::IoTimeout,
-            param: 1,
-        },
-        FaultScheduleEntry {
-            step: 1,
-            kind: FaultKind::Eintr,
-            param: 2,
-        },
-        FaultScheduleEntry {
-            step: 2,
-            kind: FaultKind::TornWrite,
-            param: 5,
-        },
-        FaultScheduleEntry {
-            step: 3,
-            kind: FaultKind::FsyncDrop,
-            param: 3,
-        },
-        FaultScheduleEntry {
-            step: 4,
-            kind: FaultKind::FsyncDrop,
-            param: 4,
-        },
-        FaultScheduleEntry {
-            step: 5,
-            kind: FaultKind::PermissionDenied,
-            param: 6,
-        },
-        FaultScheduleEntry {
-            step: 6,
-            kind: FaultKind::ClockSkew,
-            param: 1234,
-        },
-        FaultScheduleEntry {
-            step: 7,
-            kind: FaultKind::CrashStop,
-            param: 77,
-        },
+        fse(0, FaultKind::IoTimeout, 1),
+        fse(1, FaultKind::Eintr, 2),
+        fse(2, FaultKind::TornWrite, 5),
+        fse(3, FaultKind::FsyncDrop, 3),
+        fse(4, FaultKind::FsyncDrop, 4),
+        fse(5, FaultKind::PermissionDenied, 6),
+        fse(6, FaultKind::ClockSkew, 1234),
+        fse(7, FaultKind::CrashStop, 77),
     ];
     let mut cfg = FaultSimConfig::new(42, FaultMask::ALL, 0);
     cfg.max_disk_bytes = 64;
     let mut host = FaultSimPortHost::new(full_caps()?, cfg).with_schedule(&sched);
     assert!(host.caps().clock);
-    assert!(matches!(
-        host.file_write("db/a", b"hello-world"),
-        Err(PortError::Io { .. })
-    ));
-    assert!(matches!(
-        host.file_write("db/a", b"hello-world"),
-        Err(PortError::Io { .. })
-    ));
-    assert!(matches!(
-        host.file_write("db/a", b"hello-world"),
-        Err(PortError::Io { .. })
-    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            host.file_write("db/a", b"hello-world"),
+            Err(PortError::Io { .. })
+        ));
+    }
     assert!(host.file_write("db/b", b"buffered").is_ok());
     assert!(host.fsync_path("db/b").is_ok()); // fsyncDrop silently drops durability
     assert!(matches!(
@@ -467,5 +409,89 @@ fn ddmin_shrink_proves_one_minimality_on_single_and_pair_faults() -> TestRes {
     });
     assert_eq!(shrunk.minimal.len(), 1);
     assert!(shrunk.is_one_minimal);
+    Ok(())
+}
+
+fn make_tx_rec(seq: u64, tx_id: u64, is_commit: bool, payload: &[u8]) -> WalRecord {
+    WalRecord {
+        seq,
+        tx_id,
+        strength: CommitStrength::Transactional,
+        is_commit,
+        idem_key: String::new(),
+        payload: payload.to_vec(),
+    }
+}
+
+#[test]
+fn wal_vfs_append_interleaved_fsync_crash_torn_and_initial_file() -> TestRes {
+    let mut vfs = WalVfs::new();
+    let r0 = make_tx_rec(1, 1, false, b"init-a");
+    let r1 = make_tx_rec(2, 1, true, b"init-b");
+    let r2 = make_tx_rec(3, 2, false, b"post-fsync-a");
+    let r3 = make_tx_rec(4, 2, true, b"post-fsync-b");
+
+    // 1. Non-existing-file initial append populates pending only, never durable.
+    assert!(vfs.read_visible("db/seq.wal").is_none());
+    vfs.append_wal_record("db/seq.wal", &r0);
+    assert_eq!(
+        vfs.read_visible("db/seq.wal"),
+        Some(encode_wal_record(&r0).as_slice())
+    );
+    assert!(vfs.read_durable("db/seq.wal").is_none());
+
+    // 2. Sequential append + fsync persists exact concatenation; post-fsync append dropped on FsyncDrop crash.
+    vfs.append_wal_record("db/seq.wal", &r1);
+    assert!(vfs.fsync("db/seq.wal"));
+    let synced_len = vfs
+        .read_durable("db/seq.wal")
+        .ok_or("missing durable")?
+        .len();
+    vfs.append_wal_record("db/seq.wal", &r2);
+    vfs.append_wal_record("db/seq.wal", &r3);
+    assert!(vfs.total_bytes() > synced_len);
+    let drop_sum = vfs.simulate_crash(17, FaultMask::of(FaultKind::FsyncDrop));
+    assert_eq!(drop_sum.dropped_paths, 1);
+    assert_eq!(
+        vfs.read_durable("db/seq.wal").map(<[u8]>::len),
+        Some(synced_len)
+    );
+    assert_eq!(vfs.recover_wal("db/seq.wal").committed_tx.len(), 2);
+
+    // 3. Re-append after crash + TornWrite crash truncates pending tail; recovery discards only torn tail.
+    vfs.append_wal_record("db/seq.wal", &r2);
+    vfs.append_wal_record("db/seq.wal", &r3);
+    let torn_sum = vfs.simulate_crash(29, FaultMask::of(FaultKind::TornWrite));
+    assert_eq!(torn_sum.torn_paths, 1);
+    let dur = vfs
+        .read_durable("db/seq.wal")
+        .ok_or("missing torn durable")?;
+    let rec_torn = vfs.recover_wal("db/seq.wal");
+    assert_eq!(
+        rec_torn.valid_bytes + rec_torn.discarded_tail_bytes,
+        dur.len()
+    );
+
+    // 4. Explicit write_torn_prefix followed by append_wal_record + ReorderPending + write_pending overwrite.
+    let mut full = encode_wal_record(&r0);
+    full.extend_from_slice(&encode_wal_record(&r1));
+    vfs.write_torn_prefix("db/torn.wal", &full, encode_wal_record(&r0).len() + 5);
+    let rec_pre = vfs.recover_wal("db/torn.wal");
+    assert_eq!(rec_pre.discarded_tail_bytes, 5);
+    assert_eq!(rec_pre.rolled_back_tx_records, 1);
+
+    let mut rvfs = WalVfs::new();
+    rvfs.append_wal_record("db/r.wal", &r0);
+    rvfs.append_wal_record("db/r.wal", &r1);
+    let r_sum = rvfs.simulate_crash(7, FaultMask::of(FaultKind::ReorderPending));
+    assert_eq!(r_sum.reordered_writes, 1);
+    assert!(rvfs.read_durable("db/r.wal").is_some());
+
+    let mut ovfs = WalVfs::new();
+    ovfs.append_wal_record("db/o.wal", &r0);
+    ovfs.write_pending("db/o.wal", b"overwritten".to_vec());
+    let o_sum = ovfs.simulate_crash(3, FaultMask::of(FaultKind::ReorderPending));
+    assert_eq!(o_sum.reordered_writes, 1);
+    assert!(ovfs.read_durable("db/o.wal").is_some());
     Ok(())
 }

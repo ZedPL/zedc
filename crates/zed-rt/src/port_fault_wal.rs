@@ -231,17 +231,12 @@ pub struct CrashSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingWrite {
-    path: String,
-    bytes: Vec<u8>,
-}
+struct PendingWrite(String, Option<Vec<u8>>, usize);
 
-/// Encodes one [`WalRecord`] into a self-framing CRC32-protected byte buffer.
-#[must_use]
-pub fn encode_wal_record(rec: &WalRecord) -> Vec<u8> {
+fn encode_wal_record_into(out: &mut Vec<u8>, rec: &WalRecord) {
+    let start = out.len();
     let kbytes = rec.idem_key.as_bytes();
-    let total = WAL_HEADER_BYTES + kbytes.len() + rec.payload.len() + WAL_CRC_BYTES;
-    let mut out = Vec::with_capacity(total);
+    out.reserve(WAL_HEADER_BYTES + kbytes.len() + rec.payload.len() + WAL_CRC_BYTES);
     out.extend_from_slice(&WAL_FRAME_MAGIC);
     out.push(if rec.is_commit { WAL_FLAG_COMMIT } else { 0 });
     out.push(match rec.strength {
@@ -251,19 +246,20 @@ pub fn encode_wal_record(rec: &WalRecord) -> Vec<u8> {
     });
     out.extend_from_slice(&rec.seq.to_le_bytes());
     out.extend_from_slice(&rec.tx_id.to_le_bytes());
-    out.extend_from_slice(
-        &u32::try_from(kbytes.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    out.extend_from_slice(
-        &u32::try_from(rec.payload.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
+    let klen = u32::try_from(kbytes.len()).unwrap_or(u32::MAX);
+    let plen = u32::try_from(rec.payload.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&klen.to_le_bytes());
+    out.extend_from_slice(&plen.to_le_bytes());
     out.extend_from_slice(kbytes);
     out.extend_from_slice(&rec.payload);
-    out.extend_from_slice(&crc32_ieee(&out).to_le_bytes());
+    out.extend_from_slice(&crc32_ieee(&out[start..]).to_le_bytes());
+}
+
+/// Encodes one [`WalRecord`] into a self-framing CRC32-protected byte buffer.
+#[must_use]
+pub fn encode_wal_record(rec: &WalRecord) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_wal_record_into(&mut out, rec);
     out
 }
 
@@ -295,17 +291,15 @@ fn decode_one_wal_record(buf: &[u8]) -> Option<(WalRecord, usize)> {
         .ok()?
         .to_owned();
     let payload = buf[WAL_HEADER_BYTES + klen..body_end].to_vec();
-    Some((
-        WalRecord {
-            seq,
-            tx_id,
-            strength,
-            is_commit,
-            idem_key,
-            payload,
-        },
-        frame_end,
-    ))
+    let rec = WalRecord {
+        seq,
+        tx_id,
+        strength,
+        is_commit,
+        idem_key,
+        payload,
+    };
+    Some((rec, frame_end))
 }
 
 /// Decodes the longest valid CRC32-verified prefix of WAL records from `bytes`
@@ -325,14 +319,15 @@ pub fn recover_wal_bytes(bytes: &[u8]) -> WalRecovery {
                     rec.committed_tx.extend(batch);
                 }
             }
-            CommitStrength::Idempotent => match rec.idempotent_entries.entry(entry.idem_key) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(entry.payload);
-                }
-                std::collections::btree_map::Entry::Occupied(_) => {
+            CommitStrength::Idempotent => {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    rec.idempotent_entries.entry(entry.idem_key)
+                {
+                    e.insert(entry.payload);
+                } else {
                     rec.deduplicated_retries += 1;
                 }
-            },
+            }
             CommitStrength::Raw => rec.raw_records.push(entry),
         }
     }
@@ -374,19 +369,31 @@ impl WalVfs {
     }
     /// Writes `bytes` into the buffered (`pending`) layer for `path` without fsyncing.
     pub fn write_pending(&mut self, path: &str, bytes: Vec<u8>) {
+        if let Some(prev) = self.pending.get(path) {
+            for w in &mut self.pending_log {
+                if w.0 == path && w.1.is_none() {
+                    w.1 = Some(prev[..w.2.min(prev.len())].to_vec());
+                }
+            }
+        }
         self.pending.insert(path.to_owned(), bytes.clone());
-        self.pending_log.push(PendingWrite {
-            path: path.to_owned(),
-            bytes,
-        });
+        self.pending_log
+            .push(PendingWrite(path.to_owned(), Some(bytes), 0));
     }
-    /// Appends one CRC32-framed [`WalRecord`] to the pending WAL image at `path`.
+    /// Appends one CRC32-framed [`WalRecord`] in place to the pending WAL image at `path`.
     pub fn append_wal_record(&mut self, path: &str, record: &WalRecord) {
-        let mut buf = self
-            .read_visible(path)
-            .map_or_else(Vec::new, <[u8]>::to_vec);
-        buf.extend_from_slice(&encode_wal_record(record));
-        self.write_pending(path, buf);
+        let prefix_len = if let Some(buf) = self.pending.get_mut(path) {
+            encode_wal_record_into(buf, record);
+            buf.len()
+        } else {
+            let mut buf = self.durable.get(path).cloned().unwrap_or_default();
+            encode_wal_record_into(&mut buf, record);
+            let len = buf.len();
+            self.pending.insert(path.to_owned(), buf);
+            len
+        };
+        self.pending_log
+            .push(PendingWrite(path.to_owned(), None, prefix_len));
     }
     /// Flushes the buffered (`pending`) image of `path` to `durable` storage.
     pub fn fsync(&mut self, path: &str) -> bool {
@@ -394,7 +401,7 @@ impl WalVfs {
             return false;
         };
         self.durable.insert(path.to_owned(), bytes);
-        self.pending_log.retain(|w| w.path != path);
+        self.pending_log.retain(|w| w.0 != path);
         true
     }
     /// Persists a strict prefix of `bytes` directly into `durable` and syncs `pending`.
@@ -402,7 +409,7 @@ impl WalVfs {
         let torn = bytes[..prefix_len.min(bytes.len())].to_vec();
         self.durable.insert(path.to_owned(), torn.clone());
         self.pending.insert(path.to_owned(), torn);
-        self.pending_log.retain(|w| w.path != path);
+        self.pending_log.retain(|w| w.0 != path);
     }
     /// Returns the visible bytes for `path` (`pending` if present, else `durable`).
     #[must_use]
@@ -420,13 +427,8 @@ impl WalVfs {
     /// Lists all known paths in sorted order.
     #[must_use]
     pub fn paths(&self) -> Vec<String> {
-        self.durable
-            .keys()
-            .chain(self.pending.keys())
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let set: BTreeSet<&String> = self.durable.keys().chain(self.pending.keys()).collect();
+        set.into_iter().cloned().collect()
     }
     /// Returns total pending bytes across all paths.
     #[must_use]
@@ -443,8 +445,13 @@ impl WalVfs {
         self.open_handles.clear();
         if mask.contains(FaultKind::ReorderPending) && self.pending_log.len() > 1 {
             let pick = usize::try_from(prng.next_range(self.pending_log.len() as u64)).unwrap_or(0);
-            let chosen = self.pending_log[pick].clone();
-            self.durable.insert(chosen.path, chosen.bytes);
+            let chosen = &self.pending_log[pick];
+            let bytes = chosen.1.clone().unwrap_or_else(|| {
+                self.pending
+                    .get(&chosen.0)
+                    .map_or_else(Vec::new, |b| b[..chosen.2.min(b.len())].to_vec())
+            });
+            self.durable.insert(chosen.0.clone(), bytes);
             summary.reordered_writes = 1;
         }
         let dirty: Vec<String> = self

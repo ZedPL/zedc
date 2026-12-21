@@ -19,7 +19,7 @@ use zed_benchkit::{
     WorkExpectation, black_box, check_scaling_fresh,
 };
 use zed_rt::port_fault_sim::{FaultSimConfig, FaultSimPortHost};
-use zed_rt::port_fault_wal::{FaultMask, WalRecord, encode_wal_record, recover_wal_bytes};
+use zed_rt::port_fault_wal::{FaultMask, WalRecord, WalVfs, encode_wal_record, recover_wal_bytes};
 use zed_rt::{CommitStrength, PortCaps};
 
 #[global_allocator]
@@ -150,6 +150,55 @@ fn o_n_steady_state_fault_decision_zero_alloc_2048_to_16384() -> TestRes {
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     )
+}
+
+#[test]
+fn o_n_wal_vfs_append_wal_record_128_to_1024() -> TestRes {
+    let rep = check_scaling_fresh(
+        "o_n_wal_vfs_append_wal_record_128_to_1024",
+        128,
+        BENCH_RUNS,
+        build_records,
+        |recs| {
+            let mut vfs = WalVfs::new();
+            for r in &recs {
+                vfs.append_wal_record("db/main.wal", r);
+            }
+            black_box(vfs.total_bytes())
+        },
+    )?;
+    assert_linear(
+        &rep,
+        BytesExpectation::MustAllocate,
+        4.0,
+        PREFERRED_RATIO,
+        PREFERRED_RATIO,
+    )
+}
+
+#[test]
+fn wal_vfs_append_negative_control_quadratic_clone() -> TestRes {
+    let quad_append = check_scaling_fresh(
+        "neg_ctrl_quadratic_wal_append_clone",
+        64,
+        BENCH_RUNS,
+        build_records,
+        |recs| {
+            let mut buf = Vec::new();
+            for r in &recs {
+                let mut cloned = buf.clone();
+                cloned.extend_from_slice(&encode_wal_record(r));
+                buf = cloned;
+            }
+            black_box(buf.len())
+        },
+    );
+    eprintln!("[port_fault_sim_scaling] neg_ctrl_quadratic_wal_append: {quad_append:?}");
+    assert!(matches!(
+        quad_append,
+        Err(BenchError::BytesLimitExceeded { .. } | BenchError::WorkLimitExceeded { .. })
+    ));
+    Ok(())
 }
 
 #[test]
