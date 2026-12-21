@@ -13,7 +13,7 @@ use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
-    ZirModule, ZirType,
+    ZirModule, ZirType, validate_module,
 };
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
@@ -47,8 +47,12 @@ pub(super) fn normalize_array_fold_concat(
         let Some(fold_plan) = find_exclusive_concat_fold(module, enclosing, &prod) else {
             continue;
         };
-        rewrite_array_fold_to_direct(module, enclosing, &prod, &fold_plan);
-        return Some((fold_plan.target_carrier, prod.emit_sites));
+        let mut cand = module.clone();
+        rewrite_array_fold_to_direct(&mut cand, enclosing, &prod, &fold_plan);
+        if validate_module(&cand).is_ok() {
+            *module = cand;
+            return Some((fold_plan.target_carrier, prod.emit_sites));
+        }
     }
     None
 }

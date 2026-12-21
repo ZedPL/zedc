@@ -25,6 +25,8 @@ mod tests_cov;
 #[cfg(test)]
 mod tests_cov_extra;
 #[cfg(test)]
+mod tests_cycle_guard;
+#[cfg(test)]
 mod tests_multistage;
 #[cfg(test)]
 mod tests_real;
@@ -328,6 +330,7 @@ fn try_collapse_unrolled_intra(
         };
         if let Some((carrier, emits)) = normalize_array_fold_concat(&mut cand, cbody, false)
             && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
+            && validate_module(&cand).is_ok()
         {
             *module = cand;
             report.stages_fused += 1;
@@ -348,6 +351,7 @@ fn try_collapse_unrolled_intra(
         if let Some((prod, cons)) = sg.next_pair
             && fuse_producer_consumer(&mut cand, cbody, &prod, &cons).is_some()
             && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
+            && validate_module(&cand).is_ok()
         {
             *module = cand;
             report.stages_fused += 1;

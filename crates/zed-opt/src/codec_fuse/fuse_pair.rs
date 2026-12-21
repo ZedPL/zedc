@@ -17,9 +17,9 @@ use zed_zir::{
 
 use crate::codec_fuse::cert::CarrierKind;
 use crate::codec_fuse::clone::{
-    clone_node_into, create_empty_region, hoist_independent_nodes_before_prod, push_region_pool,
-    remap_val, splice_node_inputs, splice_node_outputs, splice_region_params,
-    splice_region_results,
+    clone_node_into, consumer_depends_on_prod_closure, create_empty_region,
+    hoist_independent_nodes_before_prod, push_region_pool, remap_val, splice_node_inputs,
+    splice_node_outputs, splice_region_params, splice_region_results,
 };
 use crate::codec_fuse::emit::{
     EmitSpec, collect_dead_emit_rhs, emit_const_before, emit_const_byte_in_region,
@@ -38,6 +38,9 @@ pub(super) fn fuse_producer_consumer(
     prod: &ProducerPlan,
     cons: &ConsumerPlan,
 ) -> Option<()> {
+    if consumer_depends_on_prod_closure(module, enclosing, prod.outer_node, cons) {
+        return None;
+    }
     hoist_independent_nodes_before_prod(module, enclosing, prod.outer_node, cons.outer_node)?;
     let unit_cid = module.consts.push(ConstVal::Unit);
     let mut init_tuple = Vec::with_capacity(cons.state_inits.len() + 1);

@@ -11,7 +11,9 @@ use zed_zir::{
     ValueId, ValueOrigin, ZirModule,
 };
 
+use crate::codec_fuse::graph::ConsumerPlan;
 use crate::codec_fuse::scan::node_tree_uses_val;
+use crate::codec_fuse::scan_real::resolve_gamma_arg;
 use crate::wave_o8_util::push_value_pool;
 
 /// Appends a slice of child [`RegionId`]s into `module.region_pool`.
@@ -391,4 +393,64 @@ pub(super) fn hoist_independent_nodes_before_prod(
         r.nodes = std::mem::take(&mut new_nodes);
     }
     Some(())
+}
+
+/// Returns `true` if `cons` (via its state initializers, cloned step body, or
+/// captured `Gamma` branch arguments) depends on any output of `prod_outer` or
+/// any intermediate node between `prod_outer` and `cons.outer_node` that
+/// transitively depends on `prod_outer` (and thus cannot be hoisted before it).
+pub(super) fn consumer_depends_on_prod_closure(
+    module: &ZirModule,
+    enclosing: RegionId,
+    prod_outer: NodeId,
+    cons: &ConsumerPlan,
+) -> bool {
+    let nodes = module
+        .regions
+        .get(enclosing)
+        .map_or(&[][..], |r| r.nodes.as_slice());
+    let Some((prod_pos, cons_pos)) = nodes
+        .iter()
+        .position(|&n| n == prod_outer)
+        .zip(nodes.iter().position(|&n| n == cons.outer_node))
+        .filter(|(p, c)| c > p)
+    else {
+        return true;
+    };
+    let mut dep_vals = FastHashSet::default();
+    for &v in module.node_outputs(prod_outer).unwrap_or(&[]) {
+        dep_vals.insert(v);
+    }
+    for &nid in &nodes[(prod_pos + 1)..cons_pos] {
+        if dep_vals.iter().any(|&v| node_tree_uses_val(module, nid, v)) {
+            for &v in module.node_outputs(nid).unwrap_or(&[]) {
+                dep_vals.insert(v);
+            }
+        }
+    }
+    for t_reg in module.regions.get(cons.cons_t_br).as_slice() {
+        for &bp in &t_reg.params {
+            let resolved =
+                resolve_gamma_arg(module, Some(cons.outer_node), Some(cons.cons_t_br), bp);
+            if dep_vals.contains(&resolved) {
+                dep_vals.insert(bp);
+            }
+        }
+    }
+    if cons.state_inits.iter().any(|v| dep_vals.contains(v)) {
+        return true;
+    }
+    module.regions.get(cons.theta_body).is_none_or(|breg| {
+        breg.nodes.iter().any(|&nid| {
+            nid != cons.elem_get_node
+                && (cons.keep_idx_state || nid != cons.next_idx_node)
+                && nid != cons.bound_cmp_node
+                && cons.cont_and_node != Some(nid)
+                && dep_vals.iter().any(|&v| node_tree_uses_val(module, nid, v))
+        }) || cons.state_slots.iter().any(|&slot| {
+            breg.results
+                .get(slot + 1)
+                .is_some_and(|v| dep_vals.contains(v))
+        }) || cons.early_stop_pred.is_some_and(|v| dep_vals.contains(&v))
+    })
 }

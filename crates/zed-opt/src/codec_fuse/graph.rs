@@ -8,6 +8,7 @@ use zed_intern::SymId;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
+use crate::codec_fuse::clone::consumer_depends_on_prod_closure;
 use crate::codec_fuse::emit::{collect_fail_atoms, recognize_emit_op};
 use crate::codec_fuse::scan::{
     empty_buffer_init, node_tree_uses_val, recognize_consumer, region_tree_has_impure_or_call,
@@ -136,6 +137,9 @@ pub(super) fn scan_region_stage_graph(
             Ok(Some(cons)) => {
                 if let Some(reason) = check_barriers_and_errors(module, &prod, &cons) {
                     graph.rejections.push(reason);
+                    continue;
+                }
+                if consumer_depends_on_prod_closure(module, region, prod.outer_node, &cons) {
                     continue;
                 }
                 graph.next_pair = Some((prod, cons));
