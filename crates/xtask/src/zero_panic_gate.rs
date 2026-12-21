@@ -66,104 +66,10 @@ pub(crate) struct GateReport {
     pub(crate) files: Vec<(String, Counts)>,
 }
 
-// Token tags: b'I'=Ident, b'A'=Atom, b'>'=Arrow, b'?'=Other, else literal punct byte.
-#[derive(Clone, Copy)]
-struct Tok(u8, usize, usize, usize);
+#[path = "zero_panic_lex.rs"]
+mod lex;
 
-fn skip_string(b: &[u8], mut i: usize, line: &mut usize) -> usize {
-    let (n, tri) = (b.len(), i + 2 < b.len() && b[i..i + 3] == *b"\"\"\"");
-    i += if tri { 3 } else { 1 };
-    while i < n {
-        if b[i] == b'\\' && i + 1 < n {
-            *line += usize::from(tri && b[i + 1] == b'\n');
-            i += 2;
-        } else if (tri && i + 2 < n && b[i..i + 3] == *b"\"\"\"") || (!tri && b[i] == b'"') {
-            return i + if tri { 3 } else { 1 };
-        } else if !tri && b[i] == b'\n' {
-            return i;
-        } else {
-            *line += usize::from(b[i] == b'\n');
-            i += 1;
-        }
-    }
-    i
-}
-
-fn lex_one(b: &[u8], i: usize, line: usize) -> (Tok, usize) {
-    let (n, c) = (b.len(), b[i]);
-    let id0 = |x: u8| x.is_ascii_alphabetic() || x == b'_';
-    let idc = |x: u8| x.is_ascii_alphanumeric() || x == b'_';
-    let scan = |mut e: usize, prime: bool| {
-        while e < n && idc(b[e]) {
-            e += 1;
-        }
-        e + usize::from(prime && e < n && b[e] == b'\'')
-    };
-    if c == b'#' && i + 1 < n && id0(b[i + 1]) {
-        if b[i + 1] == b'_' && (i + 2 >= n || !idc(b[i + 2])) {
-            return (Tok(b'?', i, i + 2, line), i + 2);
-        }
-        let e = scan(i + 2, true);
-        return (Tok(b'A', i, e, line), e);
-    }
-    if id0(c) {
-        let e = scan(i + 1, true);
-        return (Tok(b'I', i, e, line), e);
-    }
-    if c.is_ascii_digit() {
-        let e = scan(i + 1, false);
-        return (Tok(b'?', i, e, line), e);
-    }
-    if c == b'-' && i + 1 < n && b[i + 1] == b'>' {
-        let (k, w) = if i + 2 < n && b[i + 2] == b'?' {
-            (b'?', 3)
-        } else {
-            (b'>', 2)
-        };
-        return (Tok(k, i, i + w, line), i + w);
-    }
-    let k = if matches!(c, b'(' | b')' | b'{' | b'}' | b'.' | b',' | b'!') {
-        c
-    } else {
-        b'?'
-    };
-    (Tok(k, i, i + 1, line), i + 1)
-}
-
-fn lex_zed(src: &str) -> Vec<Tok> {
-    let (b, n) = (src.as_bytes(), src.len());
-    let (mut toks, mut i, mut line) = (Vec::with_capacity(n / 6 + 8), 0usize, 1usize);
-    while i < n {
-        if matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
-            line += usize::from(b[i] == b'\n');
-            i += 1;
-        } else if i + 1 < n && b[i..i + 2] == *b"//" {
-            i += 2;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < n && b[i..i + 2] == *b"/*" {
-            let (mut d, mut j) = (1usize, i + 2);
-            while j < n && d > 0 {
-                if j + 1 < n && (b[j..j + 2] == *b"/*" || b[j..j + 2] == *b"*/") {
-                    d = if b[j] == b'/' { d + 1 } else { d - 1 };
-                    j += 2;
-                } else {
-                    line += usize::from(b[j] == b'\n');
-                    j += 1;
-                }
-            }
-            i = j;
-        } else if b[i] == b'"' {
-            i = skip_string(b, i, &mut line);
-        } else {
-            let (tok, ni) = lex_one(b, i, line);
-            toks.push(tok);
-            i = ni;
-        }
-    }
-    toks
-}
+use lex::{Tok, lex_zed};
 
 fn is_silent_pat(src: &str, t: Tok) -> bool {
     let s = &src[t.1..t.2];
@@ -209,16 +115,95 @@ fn matches_recv(src: &str, toks: &[Tok], dot: usize, rhs: usize) -> bool {
     rhs + m == toks.len() || !matches!(toks[rhs + m].0, b'.' | b'(')
 }
 
+fn is_sentinel_at(src: &str, toks: &[Tok], r: usize) -> bool {
+    r + 1 < toks.len()
+        && toks[r].0 == b'@'
+        && toks[r + 1].0 == b'I'
+        && &src[toks[r + 1].1..toks[r + 1].2] == "sentinel"
+}
+
+fn is_explicit_atom_or_sentinel(src: &str, toks: &[Tok], mut r: usize) -> bool {
+    while r < toks.len() && toks[r].0 == b'(' {
+        r += 1;
+    }
+    if r >= toks.len() {
+        return false;
+    }
+    if is_sentinel_at(src, toks, r) {
+        return true;
+    }
+    toks[r].0 == b'A'
+        && !matches!(
+            &src[toks[r].1..toks[r].2],
+            "#panic" | "#todo" | "#unimplemented"
+        )
+}
+
+/// Returns `true` iff the handler RHS after `->` is an explicit `@sentinel`, disjoint `#atom`,
+/// or `if ... then ... else ...` whose every branch is explicitly marked `@sentinel` or `#atom`.
+fn is_explicit_handler_rhs(src: &str, toks: &[Tok], arrow: usize) -> bool {
+    let (n, mut r) = (toks.len(), arrow + 1);
+    while r < n && toks[r].0 == b'(' {
+        r += 1;
+    }
+    if is_explicit_atom_or_sentinel(src, toks, r) {
+        return true;
+    }
+    if r >= n || toks[r].0 != b'I' || &src[toks[r].1..toks[r].2] != "if" {
+        return false;
+    }
+    let (mut depth, mut seen_then, mut seen_else) = (0usize, false, false);
+    for (i, t) in toks.iter().enumerate().skip(r + 1) {
+        if matches!(t.0, b'(' | b'{') {
+            depth += 1;
+        } else if matches!(t.0, b')' | b'}') {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        } else if depth == 0 && matches!(t.0, b';' | b',') {
+            break;
+        } else if depth == 0 && t.0 == b'I' {
+            match &src[t.1..t.2] {
+                "then" => {
+                    seen_then = true;
+                    if !is_explicit_atom_or_sentinel(src, toks, i + 1) {
+                        return false;
+                    }
+                }
+                "else" => {
+                    seen_else = true;
+                    let is_elif = i + 1 < n
+                        && toks[i + 1].0 == b'I'
+                        && &src[toks[i + 1].1..toks[i + 1].2] == "if";
+                    if !is_elif && !is_explicit_atom_or_sentinel(src, toks, i + 1) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    seen_then && seen_else
+}
+
 fn is_rc2_set(src: &str, toks: &[Tok], dot: usize, rp: usize) -> bool {
     let n = toks.len();
     if rp + 1 >= n || toks[rp + 1].0 != b'I' || &src[toks[rp + 1].1..toks[rp + 1].2] != "else" {
         return false;
     }
-    (rp + 3 < n && toks[rp + 3].0 == b'>' && matches_recv(src, toks, dot, rp + 4))
+    let skip_s = |j: usize| {
+        if is_sentinel_at(src, toks, j) {
+            j + 2
+        } else {
+            j
+        }
+    };
+    (rp + 3 < n && toks[rp + 3].0 == b'>' && matches_recv(src, toks, dot, skip_s(rp + 4)))
         || (rp + 4 < n
             && toks[rp + 2].0 == b'{'
             && toks[rp + 4].0 == b'>'
-            && matches_recv(src, toks, dot, rp + 5))
+            && matches_recv(src, toks, dot, skip_s(rp + 5)))
 }
 
 /// Scans a `.zed` source string in `O(N)` time and returns all Zero-Panic gate violations.
@@ -263,12 +248,21 @@ pub(crate) fn scan_zed_source(src: &str) -> FileAudit {
             if let Some(r) = b_arm.last_mut() {
                 *r = false;
             }
-            if is_silent_pat(src, t) && k + 1 < n && toks[k + 1].0 == b'>' {
+            if is_silent_pat(src, t)
+                && k + 1 < n
+                && toks[k + 1].0 == b'>'
+                && !is_explicit_handler_rhs(src, &toks, k + 1)
+            {
                 out.record(t.3, 0);
             }
         }
         let is_else = t.0 == b'I' && &src[t.1..t.2] == "else";
-        if is_else && k + 2 < n && is_silent_pat(src, toks[k + 1]) && toks[k + 2].0 == b'>' {
+        if is_else
+            && k + 2 < n
+            && is_silent_pat(src, toks[k + 1])
+            && toks[k + 2].0 == b'>'
+            && !is_explicit_handler_rhs(src, &toks, k + 2)
+        {
             out.record(t.3, 0);
         }
         if is_panic_stub(src, &toks, k) {
@@ -437,57 +431,5 @@ pub(crate) fn run_cli_task(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scanner_and_strict_dirs_work() {
-        let src = "// else #outOfBounds -> 0 panic(\"no\") xs.set(0, 1) else #outOfBounds -> xs\n\
-            /* nested /* else _ -> 0 unreachable() */ still */\n\
-            s1 = \"else #notFound -> 0 \\\" trap()\"; s2 = \"\"\"else #divByZero -> 0\n todo!()\"\"\";\n\
-            f(xs: [int], m: Map[int, int], a: int, b: int) ->? int {\n\
-              x = xs[0] else #outOfBounds -> -1; y = m.get(1) else #notFound -> 0;\n\
-              z = a div b else #divByZero -> 0; w = xs[0] else _ -> 0;\n\
-              u = xs[0] else { #outOfBounds -> 1, _ -> 2 };\n\
-              p1 = panic(\"boom\"); p2 = unreachable!(); p3 = #todo; _t = #_;\n\
-              ok = env.unreachable + 0x1f + (if true { 1 } else { match x { _ -> 2 } });\n\
-              xs2 = xs.set(0, 1) else #outOfBounds -> xs; _plain = xs.set(0, 1);\n\
-              st2 = st.arr.set(0, 1) else { #outOfBounds -> st.arr };\n\
-              ok_s = (xs.set(0, 1) else #err -> ys, xs.set(0, 1) else #err -> xs.len, (xs).set(0, 1) else #err -> xs);\n\
-              x + y + z + w + u + ok\n}\n";
-        let c = scan_zed_source(src).counts;
-        assert_eq!((c.sw, c.stub, c.rc2, c.total()), (8, 3, 2, 13));
-        assert_eq!(scan_zed_source("\"unterm\n\"eof").counts.total(), 0);
-        assert_eq!(scan_zed_source("a.b.set(0, 1) else #e -> a").counts.rc2, 0);
-        let root = std::env::temp_dir().join(format!("zed_zp_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        for d in ["zed/selfhost/ok", "zed/selfhost/bad", "zed/selfhost/nil"] {
-            fs::create_dir_all(root.join(d)).expect("mkdir");
-        }
-        let ok = "zed/selfhost/ok";
-        let bad_s = "f(xs: [int]) -> int = xs[0] else #outOfBounds -> 0;\n";
-        let _ = fs::write(root.join(ok).join("a.zed"), "add(a: int) -> int = a;\n");
-        let _ = fs::write(root.join("zed/selfhost/bad/b.zed"), bad_s);
-        let _ = fs::write(root.join("zed/selfhost/bad/c.zed"), bad_s);
-        assert_eq!(enforce_strict_dirs(&root, &[ok.into()]), Ok(1));
-        for b in [
-            "zed/selfhost/bad",
-            "zed/selfhost/no",
-            "zed/selfhost/nil",
-            "",
-        ] {
-            assert!(enforce_strict_dirs(&root, &[b.into()]).is_err());
-        }
-        assert!(
-            collect_zed_files(&root.join("zed/selfhost/no"), &mut Vec::new()).is_err()
-                && read_src(&root.join("no")).is_err()
-        );
-        let rep = format_report(&audit_dirs(&root, TARGET_ROOTS).expect("a"));
-        assert!(rep.contains("\"total_violations\":2"));
-        assert!(run_cli_task(&root, false, &[]).is_ok());
-        assert!(run_cli_task(&root, true, &[ok.into()]).is_ok());
-        assert_eq!(dir_bucket("a/b"), "a");
-        assert_eq!(dir_bucket("a/b/c"), "a/b");
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "zero_panic_gate_tests.rs"]
+mod tests;
