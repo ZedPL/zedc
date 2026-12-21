@@ -11,11 +11,10 @@ use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::NodeOptInfo;
-use crate::ssa_fast_div::{
-    emit_const_euclid_div, emit_const_euclid_mod_pos, try_emit_bounded_const_div_mod,
-};
+use crate::ssa_fast_div::emit_const_euclid_div;
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_prim::ssa_bv_fastdiv::try_emit_const_div_or_mod;
 
 /// Emits a `wt == tag::HEAP_PTR`-guarded RC call (`inc_rc`/`dec_rc`) so inline scalars
 /// skip C-ABI RC overhead (Cranelift folds constant scalar tags away).
@@ -242,24 +241,6 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
 /// Lowers unboxed `i64` `Div`/`Mod` via power-of-two shift/mask reduction, Lemire
 /// `fastmod` / Granlund-Montgomery `FastDiv`, branchless Euclidean ops when proved
 /// safe, or cold-guarded zero/overflow fallbacks otherwise.
-fn try_emit_const_div_or_mod<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
-    inputs: &[ValueId],
-    a: Value,
-    d: i64,
-    a_nonneg: bool,
-) -> Option<SsaVal> {
-    let val = match op {
-        PrimOp::Div if d > 0 || d <= -2 => try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
-            .or_else(|| emit_const_euclid_div(fl, a, d, a_nonneg))?,
-        PrimOp::Mod if d > 0 => try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
-            .or_else(|| emit_const_euclid_mod_pos(fl, inputs, a, d, a_nonneg))?,
-        _ => return None,
-    };
-    Some(SsaVal::I64(val))
-}
-
 pub(crate) fn emit_i64_div_or_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -270,7 +251,7 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
     if let Some(d) = const_b
-        && let Some(res) = try_emit_const_div_or_mod(fl, op, inputs, a, d, a_nonneg)
+        && let Some(res) = try_emit_const_div_or_mod(fl, op, inputs, a, d, a_nonneg, opt)
     {
         return Some(res);
     }

@@ -28,9 +28,11 @@ use crate::ssa_niche_pair::emit_tuple_make_or_niched;
 use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
 use crate::ssa_prim_boxed_f64 as pf64;
+#[path = "ssa_bv_fastdiv.rs"]
+pub(crate) mod ssa_bv_fastdiv;
 #[path = "ssa_prim_int_fast.rs"]
-mod ssa_prim_int_fast;
-use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
+pub(crate) mod ssa_prim_int_fast;
+use crate::ssa_prim_domain::try_emit_domain_shift;
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_prim_f64 as sf64;
 use crate::ssa_prim_small_int::{
@@ -43,9 +45,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use num_bigint::Sign;
-use ssa_prim_int_fast::{
-    domain_proves_binop_no_overflow, try_emit_domain_i64_shift, try_emit_domain_i64_unary,
-};
+use ssa_prim_int_fast::{domain_proves_binop_no_overflow, try_emit_domain_i64_shift};
 use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
 
 /// Encodes a scalar/boxed [`PrimOp`] into its C-ABI `u32` opcode (`Backend` error otherwise).
@@ -370,13 +370,9 @@ fn try_emit_unboxed_fast_path<M: Module>(
     };
     let no_ovf = opt.elide_overflow || domain_proves_binop_no_overflow(fl, op, inputs);
     match vals {
-        [SsaVal::I64(a)] => match op {
-            PrimOp::Neg => try_emit_domain_i64_unary(fl, op, inputs, *a, opt.elide_overflow),
-            PrimOp::Abs => try_emit_domain_abs(fl, inputs, *a, opt.elide_overflow)
-                .or_else(|| try_emit_domain_i64_unary(fl, op, inputs, *a, opt.elide_overflow)),
-            PrimOp::BitNot => Some(SsaVal::I64(fl.builder.ins().bnot(*a))),
-            _ => None,
-        },
+        [SsaVal::I64(a)] => {
+            ssa_bv_fastdiv::try_emit_i64_unary_peephole(fl, op, inputs, *a, opt.elide_overflow)
+        }
         [SsaVal::F32(a)] if op == PrimOp::Neg => Some(SsaVal::F32(fl.builder.ins().fneg(*a))),
         [SsaVal::F32(a)] if op == PrimOp::Abs => Some(SsaVal::F32(fl.builder.ins().fabs(*a))),
         [SsaVal::F64(a)] if op == PrimOp::Neg => Some(SsaVal::F64(fl.builder.ins().fneg(*a))),
@@ -434,11 +430,11 @@ fn try_fast_i64_binop<M: Module>(
     b: Value,
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
-    if let Some(v) = crate::ssa_range_opt::try_emit_i64_superopt(fl, op, inputs, a, b, opt) {
-        return Some(v);
-    }
     let no_ovf = opt.elide_overflow || domain_proves_binop_no_overflow(fl, op, inputs);
-    if let Some(v) = try_emit_bv_peephole_binop(fl, op, inputs, a, no_ovf) {
+    if let Some(v) = ssa_bv_fastdiv::try_emit_bv_peephole_binop_ext(fl, op, inputs, a, b, no_ovf)
+        .or_else(|| crate::ssa_range_opt::try_emit_i64_superopt(fl, op, inputs, a, b, opt))
+        .or_else(|| try_emit_bv_peephole_binop(fl, op, inputs, a, no_ovf))
+    {
         return Some(v);
     }
     match op {
