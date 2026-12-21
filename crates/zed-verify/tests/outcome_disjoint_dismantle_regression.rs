@@ -329,13 +329,37 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
 
     // Negative control 8: `a_in` ALSO returned in enclosing region results (`has_dup_or_post_use`
     // rejects post-ElseHandle escape of parent value).
-    let mut m2_esc = m2;
+    let mut m2_esc = m2.clone();
     if let Some(freg) = m2_esc.regions.get_mut(fr2) {
         freg.results.push(a_in);
     }
     assert!(
         verify_outcome_disjoint_plan(&m2_esc, &rc2, None).is_err(),
         "Restitute when parent value escapes via region results must fail closed"
+    );
+
+    // Negative control 9: duplicate `v_body` in two input slots of `call_nid` -> `check_body_disjoint`
+    // rejects (`slot.is_some()`).
+    let mut m2_dup_slot = m2.clone();
+    if let Some(n) = m2_dup_slot.nodes.get(set_n2) {
+        let s = n.inputs.start as usize;
+        if s + 1 < m2_dup_slot.value_pool.len() {
+            m2_dup_slot.value_pool[s + 1] = ebp2[0];
+        }
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2_dup_slot, &rc2, None).is_err(),
+        "Restitute when v_body appears in multiple call input slots must fail closed"
+    );
+
+    // Negative control 10: missing `eh_nid` in parent `node_order` -> `has_dup_or_post_use` fails closed.
+    let mut rc2_no_ord = rc2.clone();
+    if let Some(rp) = rc2_no_ord.regions.get_mut(fr2) {
+        rp.node_order.clear();
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2, &rc2_no_ord, None).is_err(),
+        "Restitute with missing parent node_order entry must fail closed"
     );
     Ok(())
 }

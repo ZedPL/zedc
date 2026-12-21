@@ -404,3 +404,44 @@ fn for_each_outer_lambda(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec};
+
+    #[test]
+    fn cast_to_f64_numeric_vs_str_and_always_total_prims() {
+        let mut it = Interner::new();
+        let sp = Span::synthetic();
+        let mut mb = ModuleBuilder::new();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let str_f = EdgeFact::typed(ZirType::Str);
+        let f64_f = EdgeFact::typed(ZirType::F64);
+        let (f1, r1, p1) = mb
+            .begin_function(it.intern("f_num"), &[ParamSpec::new(int_f)], true, sp)
+            .expect("f1");
+        let (_, v_num) = mb
+            .emit_prim(r1, PrimOp::CastToF64, &[p1[0]], f64_f.clone(), sp)
+            .expect("cast num");
+        mb.set_region_results(r1, &[v_num]).expect("r1");
+        let (_, r2, p2) = mb
+            .begin_function(it.intern("f_str"), &[ParamSpec::new(str_f)], true, sp)
+            .expect("f2");
+        let (_, v_str) = mb
+            .emit_prim(r2, PrimOp::CastToF64, &[p2[0]], f64_f, sp)
+            .expect("cast str");
+        mb.set_region_results(r2, &[v_str]).expect("r2");
+        mb.set_entry(f1);
+        let m = mb.finish();
+        let idx = VerifyIndex::build(&m);
+        let cache = VerifyPurityCache::build(&m, &idx);
+        assert!(cache.region_pure_total[r1.index()]);
+        assert!(!cache.region_pure_total[r2.index()]);
+        assert!(is_always_total_prim(PrimOp::StrLower));
+        assert!(!is_always_total_prim(PrimOp::CastFloatFormat));
+        assert!(!is_always_total_prim(PrimOp::CastToF64));
+    }
+}
