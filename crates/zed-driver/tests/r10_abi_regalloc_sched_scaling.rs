@@ -80,26 +80,30 @@ import regalloc_split.{RaSpillPolicy};
 import sched_model.{SchedBlock};
 import spec.{abi_o1_profile_probe, abi_spec_for_target};
 
+struct RaOptFixture { prog: RaProgram, pol: RaSpillPolicy }
+
 make_ra(n: int) -> RaProgram = bench_build_ra_workload(n);
+make_ra_opt(n: int) -> RaOptFixture {
+  prog = bench_build_ra_workload(n);
+  depths = loop i { initial .o: [int] = []; while i < n; o' = o.push(bitAnd(i, 3)); }.o;
+  remats = loop i { initial .o: [int] = []; while i < n; o' = o.push(if bitAnd(i, 7) == 0 then 1 else 0); }.o;
+  RaOptFixture(prog:, pol: RaSpillPolicy(loop_depth: depths, is_remat: remats, enable_call_split: true))
+}
 run_ra(prog: RaProgram, tid: int) -> int = bench_run_ra_workload(prog, tid);
-run_ra_opt(prog: RaProgram, tid: int) -> int = match abi_spec_for_target(tid) {
+run_ra_opt(fx: RaOptFixture, tid: int) -> int = match abi_spec_for_target(tid) {
   #invalidTarget -> -1,
   sp -> {
     m = arch_reg_model_from_abi(sp);
-    n = prog.num_vregs;
-    depths = loop i { initial .o: [int] = []; while i < n; o' = o.push(bitAnd(i, 3)); }.o;
-    remats = loop i { initial .o: [int] = []; while i < n; o' = o.push(if bitAnd(i, 7) == 0 then 1 else 0); }.o;
-    pol = RaSpillPolicy(loop_depth: depths, is_remat: remats, enable_call_split: true);
-    match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), pol) {
+    match wimmer_franz_alloc_opt(m, fx.prog, ra_move_hints_empty(fx.prog.num_vregs), fx.pol) {
       #reservedRegViolation -> -2,
-      opt -> if verify_ra_opt_result(m, pol, opt) then opt.effective_prog.num_vregs else -3,
+      opt -> if verify_ra_opt_result(m, fx.pol, opt) then opt.effective_prog.num_vregs else -3,
     }
   },
 };
 make_sched(n: int, cs: int) -> SchedBlock = bench_build_sched_workload(n, cs != 0);
 run_sched(blk: SchedBlock, tid: int) -> int = bench_run_sched_workload(blk, tid);
 run_o1_abi(n: int) -> int = abi_o1_profile_probe(n, bitAnd(n, 1) == 1);
-main() -> int = run_ra(make_ra(16), 2) + run_ra_opt(make_ra(16), 2) + run_sched(make_sched(16, 0), 4) + run_o1_abi(4);
+main() -> int = run_ra(make_ra(16), 2) + run_ra_opt(make_ra_opt(16), 2) + run_sched(make_sched(16, 0), 4) + run_o1_abi(4);
 "#;
 
 impl AbiBenchJit {
@@ -323,12 +327,13 @@ fn wimmer_franz_regalloc_win64_and_apple_arm64_pmu_scaling() -> BenchRes {
     )?;
 
     // Wave O29 weighted + rematerializing + call-splitting allocator: `128 -> 1024` intervals.
+    let make_ra_opt = b.sym("make_ra_opt")?;
     let run_ra_opt = b.sym("run_ra_opt")?;
     let rep_opt = check_scaling(
         "abi_regalloc_opt_win64_x64_128_to_1024",
         128,
         5,
-        |n| PrebuiltFixture::build(&b.jit, make_ra, &[OwnedWord::int(n as i64)], 2),
+        |n| PrebuiltFixture::build(&b.jit, make_ra_opt, &[OwnedWord::int(n as i64)], 2),
         |fx| invoke_prebuilt(&b.jit, run_ra_opt, fx, 128),
     )?;
     rep_opt.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;

@@ -292,5 +292,24 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         verify_outcome_disjoint_plan(&m2, &rc2, None).is_err(),
         "Restitute with post-ArraySet read of v_body in ElseBody must fail closed"
     );
+
+    // Negative controls 5 & 6: `is_duped(rc, call_nid, v_body)` and non-owned slot (`!slot_owned`)
+    // inside `check_body_disjoint` -> must fail closed.
+    let mut rc_dup = rc2.clone();
+    if let Some(nops) = rc_dup.node_ops.get_mut(set_n2) {
+        nops.pre.push(RcOp::Dup(ebp2[0]));
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2, &rc_dup, None).is_err(),
+        "Restitute when v_body is duped before call_nid must fail closed"
+    );
+    let mut rc_bor = rc2;
+    if let Some(nops) = rc_bor.node_ops.get_mut(set_n2) {
+        nops.input_modes[0] = zed_zir::OwnershipMode::Borrowed;
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2, &rc_bor, None).is_err(),
+        "Restitute when v_body input slot is Borrowed must fail closed"
+    );
     Ok(())
 }

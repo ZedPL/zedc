@@ -270,14 +270,36 @@ fn obj_emit_wrappers_grants_slim_scalar_and_archive_key_coverage() {
         ..AotConfig::default()
     };
     assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_limits).is_ok());
-    let cfg_bad_limits = AotConfig {
+    let cfg_steps_only = AotConfig {
         main_limits: MainLimits {
-            max_steps: Some(u64::MAX),
-            ..MainLimits::default()
+            max_steps: Some(1_000),
+            max_wall_ns: None,
+            max_heap_bytes: None,
+            max_stack_depth: None,
         },
         ..AotConfig::default()
     };
-    assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_bad_limits).is_err());
+    assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_steps_only).is_ok());
+    for bad_lim in [
+        MainLimits {
+            max_steps: Some(u64::MAX),
+            ..MainLimits::default()
+        },
+        MainLimits {
+            max_wall_ns: Some(u64::MAX),
+            ..MainLimits::default()
+        },
+        MainLimits {
+            max_heap_bytes: Some(usize::MAX),
+            ..MainLimits::default()
+        },
+    ] {
+        let cfg_bad_limits = AotConfig {
+            main_limits: bad_lim,
+            ..AotConfig::default()
+        };
+        assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_bad_limits).is_err());
+    }
 
     let cfg = AotConfig::default();
     assert!(emit_module_object_with_fuel(&m_int, &rc_plan, None, None, &cfg, &fuel).is_ok());
