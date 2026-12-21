@@ -11,9 +11,10 @@ use zed_zir::{
 };
 
 use super::{
-    MainShimFlags, build_aot_cli_spec, entry_ret_is_slim_scalar, module_ports_stdout_stderr_only,
-    select_aot_runner,
+    MainShimFlags, build_aot_cli_spec, encode_grant_table, entry_ret_is_slim_scalar,
+    module_ports_stdout_stderr_only, select_aot_runner,
 };
+use crate::CodegenError;
 use crate::obj_emit::{AotConfig, AotOutputMode};
 use crate::proof_opts::analyze_module_opts;
 
@@ -38,6 +39,21 @@ fn obj_emit_main_helpers_cover_port_selection_slim_scalar_and_missing_entry() {
     assert!(build_aot_cli_spec(&m_empty, &rc_empty, FuncId(99), Some(&it)).is_none());
     assert!(!entry_ret_is_slim_scalar(&m_empty, &opt_empty, FuncId(99)));
     assert!(!entry_ret_is_slim_scalar(&m_empty, &opt_empty, fid));
+    let mut m_no_reg = m_empty.clone();
+    m_no_reg.regions = zed_ds::Arena::default();
+    assert!(build_aot_cli_spec(&m_no_reg, &rc_empty, fid, Some(&it)).is_none());
+    assert!(!entry_ret_is_slim_scalar(&m_no_reg, &opt_empty, fid));
+
+    let mut bad_caps = zed_rt::PortCaps::default();
+    bad_caps.net_connect.insert(zed_rt::port_net::NetGrant {
+        host: zed_rt::port_net::HostPattern::ipv4_cidr(std::net::Ipv4Addr::LOCALHOST, 32)
+            .expect("cidr"),
+        ports: zed_rt::port_net::PortRange { start: 80, end: 10 },
+    });
+    assert!(matches!(
+        encode_grant_table(&bad_caps, &zed_rt::MainLimits::default()),
+        Err(CodegenError::UnencodableCaps)
+    ));
 
     // 2. `entry_ret_is_slim_scalar`: union of scalars (true), ASCII vs non-ASCII Str const.
     let mut b_u = ModuleBuilder::new();
