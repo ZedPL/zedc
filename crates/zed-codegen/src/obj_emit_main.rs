@@ -460,3 +460,7 @@ pub(crate) fn emit_main_shim_if_requested<M: Module>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "obj_emit_main_tests.rs"]
+mod tests;

@@ -16,6 +16,8 @@
 
 mod env;
 #[cfg(test)]
+mod env_tests;
+#[cfg(test)]
 mod tests;
 
 use zed_zir::{

@@ -480,3 +480,7 @@ fn for_each_outer_lambda_body(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "purity_cache_tests.rs"]
+mod tests;
