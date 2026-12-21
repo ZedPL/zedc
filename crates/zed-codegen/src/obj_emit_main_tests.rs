@@ -195,11 +195,33 @@ fn obj_emit_main_helpers_cover_port_selection_slim_scalar_and_missing_entry() {
         select_aot_runner(&cfg_stdin, log_flags, false, false),
         "zed_aot_run_scalar"
     );
+    let cfg_silent = AotConfig {
+        output_mode: AotOutputMode::Silent,
+        ..AotConfig::default()
+    };
+    assert_eq!(
+        select_aot_runner(&cfg_silent, pure_non_slim, false, false),
+        "zed_aot_run_pure_imm"
+    );
 
-    // 5. `emit_module_object` with `entry = None` -> `MissingEntry` arm in `emit_main_shim_if_requested`.
+    // 5. `emit_module_object` with `emit_main = false` (hits line 417) and `entry = None` (MissingEntry).
     let mut m_no_entry = m_u;
-    m_no_entry.entry = None;
     let rc_no_entry = zed_zir::plan_module_rc(&m_no_entry).expect("rc");
+    let cfg_no_main = AotConfig {
+        emit_main: false,
+        ..AotConfig::default()
+    };
+    assert!(
+        crate::obj_emit::emit_module_object(
+            &m_no_entry,
+            &rc_no_entry,
+            None,
+            Some(&it),
+            &cfg_no_main
+        )
+        .is_ok()
+    );
+    m_no_entry.entry = None;
     let res_no_entry =
         crate::obj_emit::emit_module_object(&m_no_entry, &rc_no_entry, None, Some(&it), &cfg);
     assert!(matches!(res_no_entry, Err(CodegenError::MissingEntry)));

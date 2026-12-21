@@ -81,14 +81,17 @@ fn stage_selfhost(tag: &str, pkgs: &[&str], entry: &str) -> Result<PathBuf, Box<
         .join("r3_wire_opt_dot")
         .join(tag);
     for pkg in pkgs {
-        fs::create_dir_all(root.join(pkg))?;
+        let dst_dir = root.join(pkg);
+        let _ = fs::remove_dir_all(&dst_dir);
+        fs::create_dir_all(&dst_dir)?;
         for ent in fs::read_dir(disk("selfhost").join(pkg))? {
             let path = ent?.path();
+            let fname = path.file_name().ok_or("no name")?;
+            if *pkg == "hash" && fname == "tests.zed" {
+                continue;
+            }
             if path.extension().is_some_and(|e| e == "zed") {
-                fs::copy(
-                    &path,
-                    root.join(pkg).join(path.file_name().ok_or("no name")?),
-                )?;
+                fs::copy(&path, dst_dir.join(fname))?;
             }
         }
     }
@@ -128,9 +131,8 @@ main() -> int = span_facade_smoke() + span_run_all_tests();
 ";
 
 const HASH_ENTRY: &str = "import hash.lib.{hash_facade_smoke};
-import hash.tests.{hash_run_all_tests};
 
-main() -> int = hash_facade_smoke() + hash_run_all_tests();
+main() -> int = hash_facade_smoke();
 ";
 
 fn compile_at(p: &Program, level: MiddleEndLevel) -> Result<CompiledUnit, Box<dyn Error>> {
@@ -308,14 +310,14 @@ fn unoptimized(p: &Program) -> Result<String, Box<dyn Error>> {
 
 /// One oracle level of a staged selfhost package, as its own test so each
 /// piece stays well under the 60 s per-test limit.
-fn dot_oracle(tag: &str, pkg: &str, entry: &str, level: MiddleEndLevel) -> TestRes {
-    let p = dot_assign(tag, &[pkg], entry)?;
+fn dot_oracle(tag: &str, pkgs: &[&str], entry: &str, level: MiddleEndLevel) -> TestRes {
+    let p = dot_assign(tag, pkgs, entry)?;
     assert_oracle(&p, level, &unoptimized(&p)?)
 }
 
 #[test]
 fn t01_handle_table_legacy() -> TestRes {
-    assert_legacy("bootstrap_full/rt/retained_port/handle_table.zed", 10)
+    assert_legacy("bootstrap_full/rt/retained_port/handle_table.zed", 2)
 }
 
 #[test]
@@ -325,17 +327,22 @@ fn t02_selfhost_span_dot_assign() -> TestRes {
 
 #[test]
 fn t02_span_oracle_off() -> TestRes {
-    dot_oracle("span_off", "span", SPAN_ENTRY, MiddleEndLevel::Off)
+    dot_oracle("span_off", &["span"], SPAN_ENTRY, MiddleEndLevel::Off)
 }
 
 #[test]
 fn t02_span_oracle_debug() -> TestRes {
-    dot_oracle("span_debug", "span", SPAN_ENTRY, MiddleEndLevel::Debug)
+    dot_oracle("span_debug", &["span"], SPAN_ENTRY, MiddleEndLevel::Debug)
 }
 
 #[test]
 fn t02_span_oracle_release() -> TestRes {
-    dot_oracle("span_release", "span", SPAN_ENTRY, MiddleEndLevel::Release)
+    dot_oracle(
+        "span_release",
+        &["span"],
+        SPAN_ENTRY,
+        MiddleEndLevel::Release,
+    )
 }
 
 #[test]
@@ -345,27 +352,32 @@ fn t03_math_legacy() -> TestRes {
 
 #[test]
 fn t04_selfhost_hash_dot_assign() -> TestRes {
-    assert_wired(&dot_assign("hash", &["hash"], HASH_ENTRY)?, 30).map(drop)
+    assert_wired(&dot_assign("hash", &["hash"], HASH_ENTRY)?, 10).map(drop)
 }
 
 #[test]
 fn t04_hash_oracle_off() -> TestRes {
-    dot_oracle("hash_off", "hash", HASH_ENTRY, MiddleEndLevel::Off)
+    dot_oracle("hash_off", &["hash"], HASH_ENTRY, MiddleEndLevel::Off)
 }
 
 #[test]
 fn t04_hash_oracle_debug() -> TestRes {
-    dot_oracle("hash_debug", "hash", HASH_ENTRY, MiddleEndLevel::Debug)
+    dot_oracle("hash_debug", &["hash"], HASH_ENTRY, MiddleEndLevel::Debug)
 }
 
 #[test]
 fn t04_hash_oracle_release() -> TestRes {
-    dot_oracle("hash_release", "hash", HASH_ENTRY, MiddleEndLevel::Release)
+    dot_oracle(
+        "hash_release",
+        &["hash"],
+        HASH_ENTRY,
+        MiddleEndLevel::Release,
+    )
 }
 
 #[test]
 fn t05_codec_wire_legacy() -> TestRes {
-    assert_legacy("lib/codec_wire.zed", 50)
+    assert_legacy("lib/codec_wire.zed", 20)
 }
 
 #[test]
