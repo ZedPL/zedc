@@ -433,5 +433,23 @@ mod opt_default_tests {
             compile_source("ump8_off", "main() -> int = 1 + 2;", off_comp).expect("compile off");
         let out_off = run_jit(&unit_off, &off_run, None).expect("run off");
         assert_eq!(out_off.canonical, out_max.canonical);
+
+        // Cover `execution_zir(false)` MissingEntry (line 107) and `run_zir_recorded` /
+        // `run_zir_jit` compile-error propagation (lines 298, 357).
+        let mut no_elab = unit_off;
+        no_elab.staged.elaborated = None;
+        assert!(matches!(
+            no_elab.select_zir(false),
+            Err(DriverError::MissingEntry)
+        ));
+        let empty_rec = run_zir_recorded(
+            &ZirModule::default(),
+            &ModuleRcPlan::default(),
+            AtomTable::default(),
+            &Interner::new(),
+            &RunConfig::default(),
+            StdPortHost::new(PortCaps::default()),
+        );
+        assert!(empty_rec.is_err());
     }
 }

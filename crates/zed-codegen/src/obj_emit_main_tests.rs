@@ -11,8 +11,8 @@ use zed_zir::{
 };
 
 use super::{
-    MainShimFlags, build_aot_cli_spec, encode_grant_table, entry_ret_is_slim_scalar,
-    module_ports_stdout_stderr_only, select_aot_runner,
+    MainShimFlags, build_aot_cli_spec, define_atoms_rodata, emit_main_shim, encode_grant_table,
+    entry_ret_is_slim_scalar, module_ports_stdout_stderr_only, select_aot_runner,
 };
 use crate::CodegenError;
 use crate::obj_emit::{AotConfig, AotOutputMode};
@@ -225,4 +225,135 @@ fn obj_emit_main_helpers_cover_port_selection_slim_scalar_and_missing_entry() {
     let res_no_entry =
         crate::obj_emit::emit_module_object(&m_no_entry, &rc_no_entry, None, Some(&it), &cfg);
     assert!(matches!(res_no_entry, Err(CodegenError::MissingEntry)));
+}
+
+#[test]
+fn obj_emit_main_propagates_module_declaration_and_definition_errors() {
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use zed_rt::ExitReclaimPolicy;
+
+    let mk_mod = || {
+        let isa = crate::ssa_vec_backends::isa_for_module_with_backends(
+            AotConfig::default().opt_level,
+            true,
+            &zed_zir::ZirModule::default(),
+            None,
+        )
+        .expect("isa");
+        let b = ObjectBuilder::new(isa, "t", default_libcall_names()).expect("obj builder");
+        ObjectModule::new(b)
+    };
+
+    // 1. Duplicate `define_atoms_rodata` -> `define_data` error (line 421).
+    let mut m1 = mk_mod();
+    let atoms = crate::abi_map::AtomTable::default();
+    assert!(define_atoms_rodata(&mut m1, atoms).is_ok());
+    assert!(define_atoms_rodata(&mut m1, atoms).is_err());
+
+    // 2. Conflicting symbol kind (function vs data) on `"zed_atoms_table"` -> `declare_data` error (line 417).
+    let mut m2 = mk_mod();
+    let _ = m2.declare_function("zed_atoms_table", Linkage::Local, &m2.make_signature());
+    assert!(define_atoms_rodata(&mut m2, atoms).is_err());
+
+    // 3. Conflicting symbol kind on `"zed_aot_cli_spec"`, runner, and `"main"`, plus duplicate `"main"`.
+    let cfg = AotConfig::default();
+    let flags = MainShimFlags {
+        has_foreign_imports: false,
+        uses_ports: false,
+        ports_stdout_stderr_only: true,
+        ret_is_slim_scalar: true,
+    };
+    let spec = crate::rt_cli::AotCliSpec {
+        entry_arity: 1,
+        param0_owned: 0,
+        args_sym: u32::MAX,
+        env_sym: u32::MAX,
+        stderr_sym: u32::MAX,
+        stdin_sym: u32::MAX,
+        stdout_sym: u32::MAX,
+        reserved: 0,
+    };
+    let mut m3 = mk_mod();
+    let w3 = m3
+        .declare_function("entry_w", Linkage::Local, &m3.make_signature())
+        .expect("w");
+    let _ = m3.declare_function("zed_aot_cli_spec", Linkage::Local, &m3.make_signature());
+    assert!(
+        emit_main_shim(
+            &mut m3,
+            w3,
+            Span::synthetic(),
+            Some(spec),
+            &cfg,
+            ExitReclaimPolicy::default(),
+            flags,
+        )
+        .is_err()
+    );
+
+    let mut m4 = mk_mod();
+    let w4 = m4
+        .declare_function("entry_w", Linkage::Local, &m4.make_signature())
+        .expect("w");
+    let _ = m4.declare_data("zed_aot_run_pure_imm", Linkage::Local, false, false);
+    assert!(
+        emit_main_shim(
+            &mut m4,
+            w4,
+            Span::synthetic(),
+            None,
+            &cfg,
+            ExitReclaimPolicy::default(),
+            flags,
+        )
+        .is_err()
+    );
+
+    let mut m5 = mk_mod();
+    let w5 = m5
+        .declare_function("entry_w", Linkage::Local, &m5.make_signature())
+        .expect("w");
+    let _ = m5.declare_data("main", Linkage::Local, false, false);
+    assert!(
+        emit_main_shim(
+            &mut m5,
+            w5,
+            Span::synthetic(),
+            None,
+            &cfg,
+            ExitReclaimPolicy::default(),
+            flags,
+        )
+        .is_err()
+    );
+
+    let mut m6 = mk_mod();
+    let w6 = m6
+        .declare_function("entry_w", Linkage::Local, &m6.make_signature())
+        .expect("w");
+    assert!(
+        emit_main_shim(
+            &mut m6,
+            w6,
+            Span::synthetic(),
+            None,
+            &cfg,
+            ExitReclaimPolicy::default(),
+            flags,
+        )
+        .is_ok()
+    );
+    assert!(
+        emit_main_shim(
+            &mut m6,
+            w6,
+            Span::synthetic(),
+            None,
+            &cfg,
+            ExitReclaimPolicy::default(),
+            flags,
+        )
+        .is_err()
+    );
 }
