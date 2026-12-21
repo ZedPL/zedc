@@ -55,13 +55,16 @@ if [ -d "${_mbx_shared_root}" ] && [ -w "${_mbx_shared_root}" ]; then
         *) export PATH="${HOME}/.cargo/bin:${PATH}" ;;
       esac
     fi
-    if [ -d "${HOME}/.cargo/registry" ] && [ ! -d "${_mbx_shared_root}/.cargo/registry" ] && command -v flock >/dev/null 2>&1; then
+    if [ -d "${HOME}/.cargo/registry/cache" ] && [ ! -d "${_mbx_shared_root}/.cargo/registry" ] && command -v flock >/dev/null 2>&1; then
       flock "${_mbx_root}/cargo_home.lock" bash -c '
         src="$1"; dst="$2"
-        if [ -d "${src}/registry" ] && [ ! -d "${dst}/registry" ]; then
-          cp -a "${src}/registry" "${dst}/registry.tmp.$$" 2>/dev/null && mv -f "${dst}/registry.tmp.$$" "${dst}/registry" || rm -rf "${dst}/registry.tmp.$$"
+        if [ -d "${src}/registry/cache" ] && [ ! -d "${dst}/registry" ]; then
+          mkdir -p "${dst}/registry.tmp.$$"
+          cp -a "${src}/registry/cache" "${dst}/registry.tmp.$$/cache" 2>/dev/null || true
+          [ -d "${src}/registry/index" ] && cp -a "${src}/registry/index" "${dst}/registry.tmp.$$/index" 2>/dev/null || true
+          mv -f "${dst}/registry.tmp.$$" "${dst}/registry" || rm -rf "${dst}/registry.tmp.$$"
         fi
-        if [ -d "${dst}/registry" ] && [ -d "${src}/registry/cache" ]; then
+        if [ -d "${dst}/registry/cache" ] && [ -d "${src}/registry/cache" ]; then
           rm -rf "${src}/registry/cache" "${src}/registry/src" 2>/dev/null || true
         fi
       ' _ "${HOME}/.cargo" "${_mbx_shared_root}/.cargo" || true
