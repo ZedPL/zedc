@@ -266,14 +266,21 @@ fn theta_builder_negative_controls_reject_gamma_input_else_leak_dup_result_and_m
         let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
         let (_, x) = b.emit_const(tb, ConstVal::Str("a".into()), str_f.clone(), sp)?;
         let (_, app) = b.emit_prim(tb, PrimOp::SeqConcat, &[tps[0], x], str_f.clone(), sp)?;
-        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp)?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
         b.set_region_results(tb, &[cont, app])?;
         let (ofb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
         b.set_region_results(ofb, &[alt])?;
         let (otb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
         let (_, to) = b.emit_theta(otb, tb, &[emp], std::slice::from_ref(&str_f), sp)?;
         b.set_region_results(otb, &[to[0]])?;
-        let (_, ogo) = b.emit_gamma(rid, ps[0], &[], &[ofb, otb], &[str_f], sp)?;
+        let (_, ogo) = b.emit_gamma(
+            rid,
+            ps[0],
+            &[],
+            &[ofb, otb],
+            std::slice::from_ref(&str_f),
+            sp,
+        )?;
         b.set_region_results(rid, &[ogo[0]])?;
         let mut m = b.finish();
         validate_module(&m)?;
@@ -284,6 +291,72 @@ fn theta_builder_negative_controls_reject_gamma_input_else_leak_dup_result_and_m
             1
         );
         validate_module(&m)?;
+    }
+
+    // Case 5: Valid Gamma-guarded Theta with non-empty `init_str` ("pre") and empty-string chunk `""`
+    // append inside the loop body (covers guard-branch plan, non-empty init, and empty-chunk skip).
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            it.intern("main"),
+            &[ParamSpec::new(bool_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, pre) = b.emit_const(rid, ConstVal::Str("pre".into()), str_f.clone(), sp)?;
+        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
+        let (_, emp) = b.emit_const(tb, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (_, ch) = b.emit_const(tb, ConstVal::Str("x".into()), str_f.clone(), sp)?;
+        let (_, a1) = b.emit_prim(tb, PrimOp::SeqConcat, &[tps[0], emp], str_f.clone(), sp)?;
+        let (_, a2) = b.emit_prim(tb, PrimOp::SeqConcat, &[a1, ch], str_f.clone(), sp)?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
+        b.set_region_results(tb, &[cont, a2])?;
+        let (ofb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(ofb, &[pre])?;
+        let (otb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, to) = b.emit_theta(otb, tb, &[pre], std::slice::from_ref(&str_f), sp)?;
+        b.set_region_results(otb, &[to[0]])?;
+        let (_, ogo) = b.emit_gamma(
+            rid,
+            ps[0],
+            &[],
+            &[ofb, otb],
+            std::slice::from_ref(&str_f),
+            sp,
+        )?;
+        b.set_region_results(rid, &[ogo[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            1
+        );
+        validate_module(&m)?;
+    }
+
+    // Case 6: Theta body appends to `acc` but drops the result (`hit.is_none() && appends > 0`).
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, _) = b.begin_function(it.intern("main"), &[], true, sp)?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (_, fresh) = b.emit_const(rid, ConstVal::Str("fresh".into()), str_f.clone(), sp)?;
+        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
+        let (_, ch) = b.emit_const(tb, ConstVal::Str("x".into()), str_f.clone(), sp)?;
+        let (_, _dropped) = b.emit_prim(tb, PrimOp::SeqConcat, &[tps[0], ch], str_f.clone(), sp)?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp)?;
+        b.set_region_results(tb, &[cont, fresh])?;
+        let (_, to) = b.emit_theta(rid, tb, &[emp], &[str_f], sp)?;
+        b.set_region_results(rid, &[to[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            0
+        );
     }
     Ok(())
 }

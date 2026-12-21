@@ -389,6 +389,10 @@ fn run_child_mode(mode: &str) -> TestRes {
             let cfg = CrossBuildConfig::for_triple(ReleaseTargetTriple::X86_64Linux);
             assert!(matches!(
                 build_cross_target(Path::new("absent.zed"), Path::new("out"), &cfg),
+                Err(PureZedBeError::Io(_))
+            ));
+            assert!(matches!(
+                build_cross_target(Path::new("wasi_app.zed"), Path::new("out"), &cfg),
                 Err(PureZedBeError::CompilerNotFound(_))
             ));
         }

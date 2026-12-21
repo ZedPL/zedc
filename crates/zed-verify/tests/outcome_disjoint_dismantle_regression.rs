@@ -215,5 +215,23 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         ),
         "unexpected error: {err2:?}"
     );
+
+    // Negative controls 3a/3b: body with 0 results or non-NodeOutput result -> `body_result_node` None.
+    let mut m_empty_res = m.clone();
+    if let Some(r) = m_empty_res.regions.get_mut(eb) {
+        r.results.clear();
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m_empty_res, &bad_tag_rc, Some(&mp)).is_err(),
+        "ElseBody with empty results must fail closed"
+    );
+    let mut m_param_res = m.clone();
+    if let Some(r) = m_param_res.regions.get_mut(eb) {
+        r.results = vec![fp[0]];
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m_param_res, &bad_tag_rc, Some(&mp)).is_err(),
+        "ElseBody returning outer RegionParam must fail closed"
+    );
     Ok(())
 }
