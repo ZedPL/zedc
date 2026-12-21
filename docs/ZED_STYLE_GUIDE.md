@@ -174,17 +174,23 @@ main() -> int | #badFrame {
 }
 ```
 
-## 5. Algebraic Error Atoms & Explicit `else #err -> ...`
+## 5. Algebraic Error Atoms, `@sentinel`, & Explicit `else #err -> ...`
 
-1. **Failure as data, never sentinels:** Return `#ok(V) | #err(E)` or loose failure unions
-   (`int | #divByZero`, `T | #outOfBounds`). Never invent `-1` or `0` error sentinels.
-2. **Single explicit `else` clause:** Handle failures with `else #atom -> val`,
+1. **Failure as data, never silent sentinels:** Return `#ok(V) | #err(E)` or loose failure
+   unions (`int | #divByZero`, `T | #outOfBounds`). Returning an unannotated same-domain
+   fallback silently swallows failure (`W_SILENT_SENTINEL`).
+2. **Explicit `@sentinel` vs. disjoint domain-atom rewrites:** When an API boundary genuinely
+   needs an in-band sentinel, mark it explicitly (`else #outOfBounds -> @sentinel -1`). When
+   rewriting a failure atom to a disjoint domain atom (`else #notFound -> #userNotFound`),
+   omit `@sentinel` (`W_REDUNDANT_SENTINEL`). Using `@sentinel` outside an `else` failure arm
+   or degenerate identity-unwrap `match` failure arm is an error (`E_MISPLACED_SENTINEL`).
+3. **Single explicit `else` clause:** Handle failures with `else #atom -> val`,
    `else #a -> v1, #b -> v2`, or `else { #a -> v1, #b -> v2 }`. Never write bare `e else v`
    (`E_SYN_BARE_ELSE`), never chain `else ... else ...` (`E_SYNTAX_CHAINED_ELSE`), and never
    use wildcard `else _ ->` in `zed/selfhost/`.
-3. **Exhaustive `match` ordering:** Place `#atom` arms before value binders (`#notFound -> 0,
-   v -> v`), parenthesize operator patterns (`(a | b)`, `(0..=9)`), and omit `_ ->` on closed
-   domains.
+4. **Exhaustive `match` ordering:** Place `#atom` arms before value binders (`#notFound ->
+   @sentinel 0, v -> v`), parenthesize operator patterns (`(a | b)`, `(0..=9)`), and omit
+   `_ ->` on closed domains.
 
 ```zed
 type Err = #empty | #big;
@@ -195,9 +201,21 @@ checked_half(n: int) -> #ok(int) | #err(Err) {
 
 safe_div(a: int, b: int) -> int | #zeroDivisor = a div b else #divByZero -> #zeroDivisor;
 
-main() -> int | #zeroDivisor {
+find_or_sentinel(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+
+lookup_user(m: int ->? int, uid: int) -> int | #userNotFound {
+  m.get(uid) else #notFound -> #userNotFound
+}
+
+main() -> int | #zeroDivisor | #userNotFound {
   a = match checked_half(42) { #ok(v) -> v, #err(#empty) -> 0, #err(#big) -> 1000 };
-  match safe_div(20, 4) { #zeroDivisor -> #zeroDivisor, v -> a + v }
+  s = find_or_sentinel([10, 20], 5);
+  m: int ->? int = Map();
+  u = lookup_user(m.set(1, 7), 1);
+  match u {
+    #userNotFound -> #userNotFound,
+    uv -> match safe_div(20, 4) { #zeroDivisor -> #zeroDivisor, dv -> a + dv + s + uv },
+  }
 }
 ```
 
@@ -311,6 +329,7 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 | **`<= O(n log n)` PMU** | `1x -> 8x` hardware-PMU scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
 | **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[sym]` links; backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
 | **Capabilities & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, `with taint(...)` + `@sanitizer` on untrusted input, `@cryptosafe(#secret)` on secret crypto. | `zedc ports`, `zedc diff` |
+| **Structural AST Audits** | Run whole-codebase typed AST & signature audits (e.g. `RC == 2` `.set`, silent sentinels) via `zedc query --ast-match` / `--sig-match` or MCP `lsp_ast_match` (`zed/astSearch`). | `zedc query --ast-match`, `lsp_ast_match` |
 
 See the normative docstring specification in
 [`design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)
