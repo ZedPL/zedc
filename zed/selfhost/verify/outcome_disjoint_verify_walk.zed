@@ -1,0 +1,319 @@
+//! Region-tree and subtree-use traversal helpers for `verify.outcome_disjoint_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/outcome_disjoint_verify_walk.rs
+//!
+//! Builds a dense `O(R)` region ancestry index (`parent`, `in_par`, `theta_body`) and provides an iterative
+//! worklist subtree-use query (`node_subtree_uses`) with zero recursion, zero panics, and Perceus `RC == 1`
+//! in-place array updates.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Dense region-tree ancestry, parallel-context, and enclosing-`Theta` index over a `ZirModule`.
+///
+/// ## Fields
+/// - [parent]: Dense map `region_id -> parent_region_id` (`-1` when root or absent).
+/// - [in_par]: Dense flag mask `true` iff `region_id` lies strictly inside a `ParBool`, `ParFork`, or
+///   `DagSchedule` subtree.
+/// - [theta_body]: Dense map `region_id -> innermost enclosing Theta body` (`-1` when none or reset by a
+///   `Lambda` boundary).
+struct RegionIndex { parent: [int], in_par: [bool], theta_body: [int] }
+
+/// Worklist queue entry for iterative [region_index_build] traversal.
+///
+/// ## Fields
+/// - [rid]: Current region ID being visited.
+/// - [par]: `true` when [rid] lies inside an enclosing parallel region.
+/// - [tb]: Innermost enclosing `Theta` body region ID, or `-1` when none.
+local struct WalkFrame { rid: RegionId, par: bool, tb: int }
+
+/// Returns `true` iff [vals] contains [target].
+///
+/// ## Params
+/// - [vals]: Dense slice of value IDs.
+/// - [target]: Value ID to search for.
+///
+/// ## Returns
+/// `true` when at least one element equals [target].
+values_contains(vals: [ValueId], target: ValueId) -> bool {
+    loop i {
+        initial .found = false;
+        while !found && i < vals.len;
+        if vals[i] == target {
+            found' = true;
+        };
+    }.found
+}
+
+/// Appends every direct child region owned by [kind] in [module] onto [out].
+///
+/// ## Params
+/// - [module]: ZIR module providing region-pool and else-arm slices.
+/// - [kind]: Node kind whose child regions are collected.
+/// - [out]: Accumulator vector of child `RegionId`s.
+///
+/// ## Returns
+/// Updated vector containing all direct child regions of [kind].
+local push_children(module: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] {
+    match kind {
+        #theta(body) -> out.push(body),
+        #lambda(body, _, _) -> out.push(body),
+        #gamma(branches) -> push_region_span(module, branches, out),
+        #parBool(_, _, branches) -> push_region_span(module, branches, out),
+        #parFork(_, _, _, branches) -> push_region_span(module, branches, out),
+        #dagSchedule(_, branches, _) -> push_region_span(module, branches, out),
+        #elseHandle(body, arms, default_arm) -> {
+            out1 = out.push(body);
+            out2 = match zir_else_arms(module, arms) {
+                #none -> out1,
+                #some(arm_slice) -> loop i {
+                    initial .acc = out1;
+                    while i < arm_slice.len;
+                    acc' = acc.push(arm_slice[i].handler);
+                }.acc,
+            };
+            match default_arm { #none -> out2, #some(d) -> out2.push(d) }
+        },
+        _ -> out,
+    }
+}
+
+/// Appends all region IDs in [branches] from [module] onto [out].
+///
+/// ## Params
+/// - [module]: ZIR module owning `region_pool`.
+/// - [branches]: Pool span of child regions.
+/// - [out]: Accumulator vector.
+///
+/// ## Returns
+/// Updated accumulator vector.
+local push_region_span(module: ZirModule, branches: IdSpan, out: [RegionId]) -> [RegionId] {
+    match zir_region_pool_slice(module, branches) {
+        #none -> out,
+        #some(xs) -> loop i {
+            initial .acc = out;
+            while i < xs.len;
+            acc' = acc.push(xs[i]);
+        }.acc,
+    }
+}
+
+/// Returns `true` iff [kind] introduces a parallel execution boundary (`ParBool`, `ParFork`, or
+/// `DagSchedule`).
+///
+/// ## Params
+/// - [kind]: RVSDG node kind.
+///
+/// ## Returns
+/// `true` for parallel-region control nodes.
+local kind_is_par(kind: NodeKind) -> bool = match kind {
+    #parBool(_, _, _) -> true,
+    #parFork(_, _, _, _) -> true,
+    #dagSchedule(_, _, _) -> true,
+    _ -> false,
+};
+
+/// Computes the next innermost `Theta` body region ID propagated into children of [kind].
+///
+/// ## Params
+/// - [kind]: RVSDG node kind.
+/// - [tb]: Current enclosing `Theta` body region ID (`-1` when none).
+///
+/// ## Returns
+/// `body` for `#theta`, `-1` for `#lambda` (closure boundary resets enclosing loop), else [tb].
+local next_theta_body(kind: NodeKind, tb: int) -> int = match kind {
+    #theta(body) -> body,
+    #lambda(_, _, _) -> -1,
+    _ -> tb,
+};
+
+/// Processes all nodes inside region [rid], recording child parents and appending child [WalkFrame]s onto
+/// [queue].
+///
+/// ## Params
+/// - [module]: ZIR module under traversal.
+/// - [rid]: Current region ID.
+/// - [par]: Whether [rid] is inside a parallel region.
+/// - [tb]: Innermost enclosing `Theta` body ID (`-1` when none).
+/// - [parent]: Running dense parent table.
+/// - [queue]: Running BFS worklist queue.
+///
+/// ## Returns
+/// Updated `(parent, queue)` pair.
+local expand_region_children(
+    module: ZirModule,
+    rid: RegionId,
+    par: bool,
+    tb: int,
+    parent: [int],
+    queue: [WalkFrame],
+) -> ([int], [WalkFrame]) {
+    if rid < 0 || rid >= module.regions.len { (parent, queue) } else {
+        reg = module.regions[rid];
+        res = loop i {
+            initial .p = parent;
+            initial .q = queue;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < module.nodes.len {
+                node = module.nodes[nid];
+                kids = push_children(module, node.kind, []);
+                child_par = par || kind_is_par(node.kind);
+                child_tb = next_theta_body(node.kind, tb);
+                inner = loop k {
+                    initial .ip = p;
+                    initial .iq = q;
+                    while k < kids.len;
+                    child = kids[k];
+                    ip' = set_int(ip, child, rid);
+                    iq' = iq.push(WalkFrame(rid: child, par: child_par, tb: child_tb));
+                };
+                p' = inner.ip;
+                q' = inner.iq;
+            };
+        };
+        (res.p, res.q)
+    }
+}
+
+/// Builds a [RegionIndex] covering every function body in [module] via iterative worklist traversal.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+///
+/// ## Returns
+/// Dense [RegionIndex] for all regions reachable from `module.funcs`.
+region_index_build(module: ZirModule) -> RegionIndex {
+    n_reg = module.regions.len;
+    // Seed worklist with every function body root (non-parallel, no enclosing Theta).
+    init_queue = loop fi {
+        initial .q: [WalkFrame] = [];
+        while fi < module.funcs.len;
+        q' = q.push(WalkFrame(rid: module.funcs[fi].body, par: false, tb: -1));
+    }.q;
+    // Cursor-indexed BFS guarantees `cursor < queue.len` statically and guards against malformed cycles via
+    // `seen`.
+    res = loop cursor {
+        initial .parent = fill_ints(n_reg, -1);
+        initial .in_par = fill_bools(n_reg, false);
+        initial .theta_body = fill_ints(n_reg, -1);
+        initial seen = fill_bools(n_reg, false);
+        initial queue = init_queue;
+        while cursor < queue.len;
+        frame = queue[cursor];
+        in_par1 = if frame.par then set_bool(in_par, frame.rid, true) else in_par;
+        tb1 = if frame.tb >= 0 then set_int(theta_body, frame.rid, frame.tb) else theta_body;
+        if frame.rid >= 0 && frame.rid < n_reg && !seen[frame.rid] {
+            seen' = set_bool(seen, frame.rid, true);
+            (parent1, queue1) = expand_region_children(module, frame.rid, frame.par, frame.tb, parent, queue);
+            parent' = parent1;
+            queue' = queue1;
+        };
+        in_par' = in_par1;
+        theta_body' = tb1;
+    };
+    RegionIndex(parent: res.parent, in_par: res.in_par, theta_body: res.theta_body)
+}
+
+/// Returns `true` iff region [rid] lies inside a parallel region (`ParBool`, `ParFork`, or `DagSchedule`).
+///
+/// ## Params
+/// - [idx]: Built [RegionIndex].
+/// - [rid]: Region ID to query.
+///
+/// ## Returns
+/// `true` when [rid] is inside a parallel region.
+region_index_in_par(idx: RegionIndex, rid: RegionId) -> bool {
+    if rid >= 0 && rid < idx.in_par.len { idx.in_par[rid] } else { false }
+}
+
+/// Returns the innermost enclosing `Theta` body region ID for [rid], or `-1` when none.
+///
+/// ## Params
+/// - [idx]: Built [RegionIndex].
+/// - [rid]: Region ID to query.
+///
+/// ## Returns
+/// Enclosing `Theta` body `RegionId` (`>= 0`), or `-1` when outside any `Theta` (or separated by `Lambda`).
+region_index_theta_body(idx: RegionIndex, rid: RegionId) -> int {
+    if rid >= 0 && rid < idx.theta_body.len { idx.theta_body[rid] } else { -1 }
+}
+
+/// Returns `true` iff region [anc] is an ancestor of (or equal to) [cur] in the region tree.
+///
+/// ## Params
+/// - [idx]: Built [RegionIndex].
+/// - [anc]: Candidate ancestor region ID.
+/// - [cur]: Descendant region ID to walk upward from.
+///
+/// ## Returns
+/// `true` when walking `parent` pointers from [cur] reaches [anc].
+region_index_is_ancestor(idx: RegionIndex, anc: RegionId, cur: RegionId) -> bool {
+    // Bound step count by `parent.len` so even a malformed cyclic parent map terminates cleanly.
+    n = idx.parent.len;
+    walk = loop steps {
+        initial .node = cur;
+        initial .stopped = false;
+        while node != anc && !stopped && steps < n;
+        if node < 0 || node >= n {
+            stopped' = true;
+        } else {
+            p = idx.parent[node];
+            if p < 0 {
+                stopped' = true;
+            } else {
+                node' = p;
+            };
+        };
+    };
+    walk.node == anc
+}
+
+/// Returns `true` iff any nested region under node [nid] references value [vid] as a region result or node
+/// input.
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [nid]: Root node whose child subregions are searched.
+/// - [vid]: Value ID to detect.
+///
+/// ## Returns
+/// `true` iff [vid] is used anywhere inside the nested region subtree of [nid].
+node_subtree_uses(module: ZirModule, nid: NodeId, vid: ValueId) -> bool {
+    init_queue: [RegionId] = if nid >= 0 && nid < module.nodes.len {
+        push_children(module, module.nodes[nid].kind, [])
+    } else { [] };
+    n_reg = module.regions.len;
+    walk = loop cursor {
+        initial .found = false;
+        initial seen = fill_bools(n_reg, false);
+        initial queue = init_queue;
+        while !found && cursor < queue.len;
+        rid = queue[cursor];
+        if rid >= 0 && rid < n_reg && !seen[rid] {
+            seen' = set_bool(seen, rid, true);
+            reg = module.regions[rid];
+            if values_contains(reg.results, vid) {
+                found' = true;
+            } else {
+                inner = loop j {
+                    initial .hit = false;
+                    initial .q = queue;
+                    while !hit && j < reg.nodes.len;
+                    cnid = reg.nodes[j];
+                    ins = match zir_node_inputs(module, cnid) { #none -> [], #some(xs) -> xs };
+                    if values_contains(ins, vid) {
+                        hit' = true;
+                    } else if cnid >= 0 && cnid < module.nodes.len {
+                        q' = push_children(module, module.nodes[cnid].kind, q);
+                    };
+                };
+                found' = inner.hit;
+                queue' = inner.q;
+            };
+        };
+    };
+    walk.found
+}

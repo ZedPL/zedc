@@ -1,11 +1,18 @@
-//! Plan-flag encoding helpers for R3 sequence ordering, prefix scans, and 3-region / N-way joins shared
-//! between ZIR and `zed-kernel` lowering (`R3-02b`).
+//! Shared operand-extraction and flag-encoding helpers for R3 sequence ordering, prefix scans, and 3-region /
+//! N-way joins shared between RVSDG ZIR and `zed-kernel` lowering (`R3-02b`).
 //!
 //! Mirrors: crates/zed-check/src/elab/r3_plan_flags.rs
 
-import types.arena_node.{TypeArena, TypeId, arena_carriers};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.expr.{Expr};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{ExprId};
+import types.arena_node.{TypeArena, TypeId, TypeNode, arena_carriers, arena_get};
 import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
-import zir.scan_plan.{ScanIdentity};
+import zir.scan_plan.{AssociativeCombiner, AtomicCombiner, ScanIdentity, ScanPlan};
+import zir.scan_types.{ScanDirection, ScanExecutionStrategy, ScanMonoidOp, ScanScalarCarrier, ScanSemiring};
+import check.elab.{ArgPun, ArgSource};
 import check.s4_core.plan_types.{
     CheckedJoinPlan,
     CheckedOrderPlan,
@@ -13,15 +20,75 @@ import check.s4_core.plan_types.{
     JoinRegionPolicy,
     OrderOpKind,
 };
+import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
 
 /// Bijective 2-bit wire tags for 3-region join policies (`0..=2`).
 JOIN_POLICY_CODE = { #drop <-> 0, #keep <-> 1, #assertEmpty <-> 2 };
 
-/// Bit shifts packing `(left_only, both, right_only)` into one join policy bitfield.
-local JOIN_SHIFT = { #both <-> 2, #right <-> 4 };
+/// Bijective 2-bit wire tags for join absence tags (`0..=2`).
+ABSENCE_TAG_CODE = { #omitted <-> 0, #noneAtom <-> 1, #notFoundAtom <-> 2 };
+
+/// Bijective wire tags for join diff modes (`0..=3`).
+DIFF_MODE_CODE = { #symmetric <-> 0, #leftOnly <-> 1, #rightOnly <-> 2, #addedOrChanged <-> 3 };
+
+/// Bit shifts packing `(left_only, both, right_only, left_abs, right_abs)` into one join bitfield.
+local JOIN_SHIFT = { #both <-> 2, #right <-> 4, #leftAbs <-> 6, #rightAbs <-> 8 };
+
+/// Wire bit flags for 3-region join handlers and left-semi projection.
+JOIN3_FLAG = { #hasHandlers <-> 1024, #leftSemi <-> 2048 };
+
+/// Wire bit flags for `SeqSort` ordering and key-projection modes.
+SORT_FLAG = { #desc <-> 1, #reverseOnly <-> 2, #hasKeyFn <-> 4 };
+
+/// Wire bit flags for `SeqSliceByKey` lowering.
+SLICE_KEY_FLAG = {
+    #desc <-> 1,
+    #hasKeyFn <-> 2,
+    #rangeArg <-> 4,
+    #inclusiveHi <-> 8,
+    #keyFnMayFail <-> 16,
+    #keyProjIdentity <-> 32,
+};
+
+/// Bijective mode codes for `JoinNWay` / interval overlap / range algebra (`0..=6`).
+NWAY_MODE = {
+    #joinInner <-> 0,
+    #zip <-> 1,
+    #intervalClosed <-> 2,
+    #intervalHalfOpen <-> 3,
+    #rangeUnion <-> 4,
+    #rangeIntersect <-> 5,
+    #rangeDiff <-> 6,
+};
 
 /// Bijective execution flag bits for `CheckedScanPlan`.
 SCAN_FLAG = { #inclusive <-> 1, #arraySrc <-> 2, #monoid <-> 4, #affine <-> 8 };
+
+/// Bijective parallel scan summary kind codes (`1..=6`, packed at bit 11 of `PrefixScan` flags).
+PAR_SUMMARY = {
+    #affineAddMul <-> 1,
+    #affineMaxAdd <-> 2,
+    #affineMinAdd <-> 3,
+    #affineOrAnd <-> 4,
+    #fsmTable <-> 5,
+    #tupleAffine <-> 6,
+};
+
+/// Bit shifts for packed `PrefixScan` lowering flags (`compute_scan_lower_info`).
+local SCAN_BIT = {
+    #strat -> 2,
+    #hasInit -> 4,
+    #fastOp -> 5,
+    #allowAtomAcc -> 10,
+    #parSummary -> 11,
+    #dim -> 15,
+};
+
+/// Bijective wire codes for `ScanDirection` (`0..=1`).
+local SCAN_DIR_CODE = { #inclusive <-> 0, #exclusive <-> 1 };
+
+/// Bijective wire codes for `ScanExecutionStrategy` (`0..=2`).
+local SCAN_STRAT_CODE = { #sequentialLeftToRight <-> 0, #canonicalTreeScan <-> 1, #blellochParallel <-> 2 };
 
 /// Bijective discriminant codes for `ScanIdentity` variants (`0..=15`).
 SCAN_ID_TAG = {
@@ -59,28 +126,104 @@ ORDER_OP_CODE = {
     #maxBy <-> 8,
 };
 
+/// Computed lowering descriptor for a checked prefix scan (`r3_plan_flags.rs::ScanLowerInfo`).
+///
+/// ## Fields
+/// - [flags]: Packed `i64` `PrefixScan` lowering bitfield.
+/// - [fast_op]: Direct monoid fast-op code (`0` = generic, `1..=15` = direct).
+/// - [has_explicit_init]: `true` when the surface call supplied an explicit initial seed.
+/// - [synth_init]: `true` when an exclusive scan synthesizes its initial seed from `plan.identity`.
+struct ScanLowerInfo { flags: int, fast_op: int, has_explicit_init: bool, synth_init: bool }
+
+/// Extracts `[receiver, args...]` for `#methodCall`, `[args...]` for `#call`, and `[receiver]` for
+/// `#field`/`#safeField` (`extract_all_arg_sources`).
+extract_all_arg_sources(expr: Expr) -> [ArgSource] = match expr {
+    #methodCall(mc) -> append_call_args([#expr(mc.receiver)], mc.args),
+    #call(c) -> append_call_args([], c.args),
+    #field(f) -> [#expr(f.receiver)],
+    #safeField(f) -> [#expr(f.receiver)],
+    _ -> [],
+};
+
+/// Appends explicit and punned call argument sources from [args] onto [out].
+local append_call_args(out: [ArgSource], args: [CallArg]) -> [ArgSource] = loop i {
+    initial .acc = out;
+    while i < args.len;
+    a = args[i];
+    acc' = match a.value {
+        #none -> match a.label {
+            #none -> acc,
+            sym -> acc.push(#pun(ArgPun(sym:, span: a.span, site: #none))),
+        },
+        e -> acc.push(#expr(e)),
+    };
+}.acc;
+
+/// Inspects [eid]'s unique non-atom semantic `TypeNode` in `typed.arena` iteratively without cloning.
+local pure_type_node(typed: TypedUnit, eid: ExprId) -> TypeNode | #none = match typed_expr_type(typed, eid) {
+    #none -> #none,
+    root -> match arena_get(typed.arena, root) {
+        (#none | #atom(_) | #atomPayload(_, _) | #never) -> #none,
+        #union(members) -> {
+            st = loop {
+                initial stack = members;
+                initial .found: TypeNode | #none = #none;
+                initial .ok = true;
+                while stack.len > 0 && ok;
+                (rest, tid) = stack.pop();
+                match arena_get(typed.arena, tid) {
+                    #none -> {
+                        stack' = rest;
+                        ok' = false;
+                    },
+                    (#atom(_) | #atomPayload(_, _) | #never) -> {
+                        stack' = rest;
+                    },
+                    #union(inner) -> {
+                        stack' = loop j {
+                            initial .s = rest;
+                            while j < inner.len;
+                            s*.push(inner[j]);
+                        }.s;
+                    },
+                    other -> {
+                        stack' = rest;
+                        if found is #none {
+                            found' = other;
+                        } else {
+                            ok' = false;
+                        };
+                    },
+                };
+            };
+            if st.ok then st.found else #none
+        },
+        other -> other,
+    },
+};
+
+/// Returns `true` when [eid]'s pure (atom-stripped) type in [typed] is `#array` (`is_pure_array_expr`).
+is_pure_array_expr(typed: TypedUnit, eid: ExprId) -> bool = pure_type_node(typed, eid) is #array(_, _);
+
+/// Returns `true` when [eid]'s pure (atom-stripped) type in [typed] is `#set` (`is_pure_set_expr`).
+is_pure_set_expr(typed: TypedUnit, eid: ExprId) -> bool = pure_type_node(typed, eid) is #set(_);
+
+/// Returns `true` when [eid]'s pure (atom-stripped) type in [typed] is `#fnTy` (`is_pure_fn_expr`).
+is_pure_fn_expr(typed: TypedUnit, eid: ExprId) -> bool = pure_type_node(typed, eid) is #fnTy(_, _);
+
+/// Returns the parameter count when [eid]'s pure (atom-stripped) type is `#fnTy` (`pure_fn_arity`).
+pure_fn_arity(typed: TypedUnit, eid: ExprId) -> int | #none = match pure_type_node(typed, eid) {
+    #fnTy(params, _) -> params.len,
+    _ -> #none,
+};
+
 /// Encodes a 3-region `JoinRegionPolicy` into its canonical 2-bit wire tag (`0 = drop`, `1 = keep`,
 /// `2 = assertEmpty`).
 ///
-/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::policy_code`.
-///
-/// ## Params
-/// - [pol]: Join region policy.
-///
-/// ## Returns
-/// Integer code in `0..=2`.
+/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_region_pol`.
 join_policy_code(pol: JoinRegionPolicy) -> int = JOIN_POLICY_CODE[pol];
 
-/// Packs a 3-region `CheckedJoinPlan`'s Venn policies into a canonical bitfield
-/// `(left_only) | (both << 2) | (right_only << 4)`.
-///
-/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_join_policy_flags`.
-///
-/// ## Params
-/// - [plan]: Checked join plan.
-///
-/// ## Returns
-/// Encoded Venn triple integer flag.
+/// Packs a 3-region `CheckedJoinPlan`'s Venn policies into `(left_only) | (both << 2) | (right_only << 4)`.
 encode_join_policy_flags(plan: CheckedJoinPlan) -> int {
     l = join_policy_code(plan.left_only);
     b = join_policy_code(plan.both);
@@ -88,16 +231,29 @@ encode_join_policy_flags(plan: CheckedJoinPlan) -> int {
     bitOr(l, bitOr(shl(b, JOIN_SHIFT[#both]), shl(r, JOIN_SHIFT[#right])))
 }
 
+/// Encodes full 3-region join Venn policies, absence tags, handler bit, and left-semi bit
+/// (`encode_join3_flags`).
+encode_join3_flags_full(
+    left_only: JoinRegionPolicy,
+    both: JoinRegionPolicy,
+    right_only: JoinRegionPolicy,
+    left_abs: #omitted | #noneAtom | #notFoundAtom,
+    right_abs: #omitted | #noneAtom | #notFoundAtom,
+    left_semi: bool,
+    has_handlers: bool,
+) -> int {
+    lp = JOIN_POLICY_CODE[left_only];
+    bp = shl(JOIN_POLICY_CODE[both], JOIN_SHIFT[#both]);
+    rp = shl(JOIN_POLICY_CODE[right_only], JOIN_SHIFT[#right]);
+    la = shl(ABSENCE_TAG_CODE[left_abs], JOIN_SHIFT[#leftAbs]);
+    ra = shl(ABSENCE_TAG_CODE[right_abs], JOIN_SHIFT[#rightAbs]);
+    hf = if has_handlers then JOIN3_FLAG[#hasHandlers] else 0;
+    ls = if left_semi then JOIN3_FLAG[#leftSemi] else 0;
+    bitOr(bitOr(bitOr(lp, bp), bitOr(rp, la)), bitOr(ra, bitOr(hf, ls)))
+}
+
 /// Encodes a `CheckedScanPlan`'s execution flags (inclusive bit 0, array-source bit 1, monoid bit 2, affine
 /// bit 3).
-///
-/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::encode_scan_flags`.
-///
-/// ## Params
-/// - [plan]: Checked scan plan.
-///
-/// ## Returns
-/// Encoded scan flag bitmask.
 encode_scan_flags(plan: CheckedScanPlan) -> int {
     b0 = if plan.is_inclusive then SCAN_FLAG[#inclusive] else 0;
     b1 = if plan.is_array_src then SCAN_FLAG[#arraySrc] else 0;
@@ -106,13 +262,171 @@ encode_scan_flags(plan: CheckedScanPlan) -> int {
     bitOr(bitOr(b0, b1), bitOr(b2, b3))
 }
 
-/// Returns the canonical integer code for a `ScanIdentity` variant.
-///
-/// ## Params
-/// - [id]: Scan algebraic identity descriptor.
-///
-/// ## Returns
-/// Non-negative discriminant code.
+/// Computes `PrefixScan` lowering flags and direct `fast_op` code (`compute_scan_lower_info`).
+compute_scan_lower_info(
+    ast: AstArena,
+    interner: StringInterner,
+    plan: ScanPlan,
+    step_expr: ExprId | #none,
+    has_explicit_init: bool,
+) -> ScanLowerInfo {
+    dir = SCAN_DIR_CODE[plan.direction];
+    strat = SCAN_STRAT_CODE[plan.strategy];
+    fast_op = detect_direct_fast_op(ast, interner, plan.combiner, step_expr);
+    synth_init = !has_explicit_init
+        && plan.direction == #exclusive
+        && has_state_carrier_identity(plan.identity);
+    has_init = if has_explicit_init || synth_init then 1 else 0;
+    allow_atom_acc = match plan.combiner { #single(#finiteStateMap(_)) -> 1, _ -> 0 };
+    par_summary = detect_par_summary_flags(plan);
+    flags = bitOr(
+        bitOr(dir, shl(strat, SCAN_BIT[#strat])),
+        bitOr(
+            bitOr(shl(has_init, SCAN_BIT[#hasInit]), shl(fast_op, SCAN_BIT[#fastOp])),
+            bitOr(shl(allow_atom_acc, SCAN_BIT[#allowAtomAcc]), par_summary),
+        ),
+    );
+    ScanLowerInfo(flags:, fast_op:, has_explicit_init:, synth_init:)
+}
+
+/// Encodes parallel Blelloch summary flags when [plan] uses `#blellochParallel` and proven associativity.
+local detect_par_summary_flags(plan: ScanPlan) -> int = if plan.strategy != #blellochParallel
+    || !plan.laws.associative { 0 } else {
+    match plan.combiner {
+        #single(#affineLinear(semiring, carrier)) -> {
+            kind = match (semiring, carrier) {
+                (#addMul, #int) -> PAR_SUMMARY[#affineAddMul],
+                (#maxAdd, #int) -> PAR_SUMMARY[#affineMaxAdd],
+                (#minAdd, #int) -> PAR_SUMMARY[#affineMinAdd],
+                (#orAnd, #bool) -> PAR_SUMMARY[#affineOrAnd],
+                _ -> 0,
+            };
+            shl(kind, SCAN_BIT[#parSummary])
+        },
+        #single(#matrixAffine(#addMul, #int, dim)) -> if dim >= 2 && dim <= 4 {
+            bitOr(shl(PAR_SUMMARY[#tupleAffine], SCAN_BIT[#parSummary]), shl(dim, SCAN_BIT[#dim]))
+        } else { 0 },
+        #single(#finiteStateMap(states)) -> if states >= 1 && states <= 64 {
+            bitOr(shl(PAR_SUMMARY[#fsmTable], SCAN_BIT[#parSummary]), shl(states, SCAN_BIT[#dim]))
+        } else { 0 },
+        _ -> 0,
+    }
+};
+
+/// Detects a direct monoid `fast_op` code (`1..=15`) when [combiner] and [step_expr] match directly.
+detect_direct_fast_op(
+    ast: AstArena,
+    interner: StringInterner,
+    combiner: AssociativeCombiner,
+    step_expr: ExprId | #none,
+) -> int = match combiner {
+    #single(#directMonoid(op, carrier)) -> match step_expr {
+        #none -> 0,
+        se -> if !is_pure_direct_step_expr(ast, interner, se, op) { 0 } else {
+            match (op, carrier) {
+                (#add, #int) -> 1,
+                (#mul, #int) -> 2,
+                (#min, #int) -> 3,
+                (#max, #int) -> 4,
+                (#bitAnd, #int) -> 5,
+                (#bitOr, #int) -> 6,
+                (#bitXor, #int) -> 7,
+                (#and, #bool) -> 8,
+                (#or, #bool) -> 9,
+                (#xor, #bool) -> 10,
+                (#add, #f64) -> 11,
+                (#mul, #f64) -> 12,
+                (#min, #f64) -> 13,
+                (#max, #f64) -> 14,
+                (#concat, #str) -> 15,
+                _ -> 0,
+            }
+        },
+    },
+    _ -> 0,
+};
+
+/// Returns `true` when [se] is a pure direct step expression matching [op].
+local is_pure_direct_step_expr(
+    ast: AstArena,
+    interner: StringInterner,
+    se: ExprId,
+    op: ScanMonoidOp,
+) -> bool = match arena_expr(ast, se) {
+    #opFunc(_) -> true,
+    #name(sym) -> match interner_resolve(interner, sym) { #none -> false, nm -> nm == "min" || nm == "max" },
+    #lambda(lm) -> if lm.params.len == 2 {
+        p0 = lm.params[0].name;
+        p1 = lm.params[1].name;
+        match arena_expr(ast, lm.body) {
+            #binary(b) -> binop_matches_scan_op(b.op, op) && is_param_pair(ast, b.lhs, b.rhs, p0, p1),
+            #call(c) -> if c.args.len == 2 {
+                ok_name = match arena_expr(ast, c.callee) {
+                    #name(s) -> match interner_resolve(interner, s) {
+                        #none -> false,
+                        nm -> nm == "min" && op == #min || nm == "max" && op == #max,
+                    },
+                    _ -> false,
+                };
+                match c.args[0].value {
+                    #none -> false,
+                    a -> match c.args[1].value {
+                        #none -> false,
+                        b -> ok_name && is_param_pair(ast, a, b, p0, p1),
+                    },
+                }
+            } else { false },
+            _ -> false,
+        }
+    } else { false },
+    _ -> false,
+};
+
+/// Returns `true` when `(lhs, rhs)` are bare `#name` references to `(p0, p1)` in order.
+local is_param_pair(ast: AstArena, lhs: ExprId, rhs: ExprId, p0: SymId, p1: SymId) -> bool = match (
+    arena_expr(ast, lhs),
+    arena_expr(ast, rhs),
+) {
+    (#name(a), #name(b)) -> a.raw == p0.raw && b.raw == p1.raw,
+    _ -> false,
+};
+
+/// Returns `true` when binary AST operator [bop] matches [sop].
+local binop_matches_scan_op(bop: BinOp, sop: ScanMonoidOp) -> bool = match (bop, sop) {
+    (#add, #add) -> true,
+    (#mul, #mul) -> true,
+    (#and, #and) -> true,
+    (#or, #or) -> true,
+    (#concat, #concat) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [root] provides a direct state-carrier seed value (excluding `#noIdentity` and lifted
+/// affine/matrix/FSM identities).
+has_state_carrier_identity(root: ScanIdentity) -> bool = loop {
+    initial stack: [ScanIdentity] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (rest, id) = stack.pop();
+    match id {
+        (#noIdentity | #affineIdentity(_) | #matrixIdentity(_, _) | #fsmIdentity(_)) -> {
+            stack' = rest;
+            ok' = false;
+        },
+        #tuple(elems) -> {
+            stack' = loop i {
+                initial .s = rest;
+                while i < elems.len;
+                s*.push(elems[i]);
+            }.s;
+        },
+        _ -> {
+            stack' = rest;
+        },
+    };
+}.ok;
+
+/// Returns the canonical integer code for a `ScanIdentity` variant (`0..=15`).
 scan_identity_tag(id: ScanIdentity) -> int = match id {
     #noIdentity -> SCAN_ID_TAG[#noIdentity],
     #intZero -> SCAN_ID_TAG[#intZero],
@@ -134,15 +448,6 @@ scan_identity_tag(id: ScanIdentity) -> int = match id {
 
 /// Returns the carrier hint byte (`0 = generic`, `1 = int`, `2 = f64`, `3 = bool`, `4 = str`) for range
 /// summary lowering.
-///
-/// Mirrors `crates/zed-check/src/elab/r3_plan_flags.rs::range_summary_carrier_hint`.
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [elem_ty]: Element semantic `TypeId`.
-///
-/// ## Returns
-/// Carrier hint tag in `0..=4`.
 range_summary_carrier_hint(arena: TypeArena, elem_ty: TypeId) -> int {
     na = carrier_mask_diff(arena_carriers(arena, elem_ty), carrier_mask(#atom));
     if carrier_mask_is_empty(na) { CARRIER_HINT[#generic] } else if carrier_mask_is_empty(
@@ -156,13 +461,7 @@ range_summary_carrier_hint(arena: TypeArena, elem_ty: TypeId) -> int {
     } else { CARRIER_HINT[#generic] }
 }
 
-/// Returns the canonical operation code for an `OrderOpKind`.
-///
-/// ## Params
-/// - [op]: Checked order operation kind.
-///
-/// ## Returns
-/// Operation code in `0..=8`.
+/// Returns the canonical operation code for an `OrderOpKind` (`0..=8`).
 order_op_code(op: OrderOpKind) -> int = match op {
     #orderedValues -> ORDER_OP_CODE[#orderedValues],
     #sort(_) -> ORDER_OP_CODE[#sort],

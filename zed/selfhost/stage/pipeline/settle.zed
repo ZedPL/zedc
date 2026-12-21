@@ -1,6 +1,6 @@
-//! Publish specialized code, intrinsics multi-tier staging, post-quiescence `@decides` verification, and
-//! settled call-graph fact-wave summaries (`ProductionStaging`) for a checked compilation unit
-//! (`design/05-02 §2.10`).
+//! Publish specialized code, direct `mix` candidate selection, intrinsics multi-tier staging, post-quiescence
+//! `@decides` verification, and settled call-graph fact-wave summaries (`ProductionStaging`) for a checked
+//! compilation unit (`design/05-02 §2.10`).
 //!
 //! Mirrors: crates/zed-stage/src/pipeline/settle.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -20,11 +20,14 @@ import stage.intrinsics_stage.{
     stage_intrinsics_multi_tier,
     stage_intrinsics_single_target,
 };
+import stage.mix.types.{MixError, MixOutput};
 import stage.p2_core.check_types.{ExternalEffects, TerminationTable};
 import stage.p2_core.dag_types.{CompileDag, CompileNodeId, compile_dag_build_iterable_subgraph};
 import stage.p2_core.limits.{StageError, StageLimits, stage_error_is_budget_limit};
 import stage.pe_barrier.{ScheduleMetrics};
+import stage.core_types.{StageSideTable};
 import stage.residual.{ResidualZir};
+import stage.residual_topo.{StageTag};
 import stage.tree_shake.{compose_tree_shake_stats};
 
 /// Results of the production partial evaluator, intrinsics staging, fact waves, residual queries, and
@@ -32,16 +35,27 @@ import stage.tree_shake.{compose_tree_shake_stats};
 ///
 /// Mirrors `ProductionStaging`.
 struct ProductionStaging {
+    /// Units prepared in multi-unit heartbeat batches during workspace linking.
     parallel_link_units: int,
+    /// Number of input ZIR nodes classified by binding-time analysis.
     bta_analyzed: int,
+    /// Total content-addressed hits in the per-unit mix cache (`l1_hits + l2_hits`).
     mix_cache_hits: int,
+    /// Number of specialized functions emitted by `mix` before tree shaking.
     mix_specializations: int,
+    /// Additional nodes removed from the published residual by the `mix` pass.
     mix_nodes_eliminated: int,
+    /// Number of monotone propagation waves executed.
     fact_waves_run: int,
+    /// Quiescent specialized call-graph facts for downstream consumers.
     facts: FactWaveReport | #none,
+    /// Graph addressed by source residual queries, captured before target-specific tree shaking.
     queried_residual: ResidualZir | #none,
+    /// Compile-time residual views in declaration order.
     residual_views: [CallableResidualView],
+    /// Sealed post-`mix` `@decides` reflection and `ProofKernel` `#chain` summary (`#none` on clean units).
     decides: DecidesWireSummary | #none,
+    /// Post-specialization intrinsics single-target / multi-tier staging report.
     intrinsic_report: IntrinsicStageReport | #none,
 }
 
@@ -78,9 +92,9 @@ mix_can_rebuild(module: ZirModule) -> bool = module.keypaths.len == 0
     && module.linalg_tags.len == 0
     && module.ad_sites.len == 0;
 
-/// Maps a [FactWaveError] into a [StageError], preserving explicit `(W, M)` budget exhaustion.
+/// Maps a `FactWaveError` into a `StageError`, preserving explicit `(W, M)` budget exhaustion.
 ///
-/// Mirrors `fact_wave_error`.
+/// Mirrors `crates/zed-stage/src/pipeline/settle.rs::fact_wave_error`.
 map_fact_wave_error(err: FactWaveError) -> StageError = match err {
     #stage(e) -> e,
     #selfReferentialFactGuard(_, _) -> #specialization("self-referential fact guard cycle"),
@@ -89,11 +103,106 @@ map_fact_wave_error(err: FactWaveError) -> StageError = match err {
     #summaryDrift(_) -> #specialization("fact-wave summary drift"),
 };
 
+/// Maps a `MixError` into a `StageError`, preserving explicit `(W, M)` budget exhaustion from both `mix` and
+/// nested `BtaError::Stage`.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/settle.rs::mix_error`.
+map_mix_error(err: MixError) -> StageError = match err {
+    #stageErr(e) -> e,
+    #btaErr(#stageErr(e)) -> e,
+    #btaErr(#hintEscapesToDynamic(_)) -> #specialization("bta hint escapes to dynamic"),
+    #btaErr(#nonSubtermRecursiveInstantiation(_)) -> #specialization(
+        "bta non-subterm recursive instantiation",
+    ),
+    #unresolvedHintGuard(_, _) -> #specialization("unresolved mix hint guard"),
+    #targetFuncOutOfBounds(_, _) -> #specialization("mix target function out of bounds"),
+};
+
 /// Returns `true` when [err] is an explicit `(W, M)` staging budget exhaustion that degrades cleanly to the
 /// pre-`mix` certified residual.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/settle.rs::is_budget_limit`.
 is_settle_budget_limit(err: StageError) -> bool = stage_error_is_budget_limit(err);
 
-/// Attaches settled [FactWaveReport] and published [CallableResidualView]s onto [staging].
+/// Returns `true` iff every verdict in [term_table] carries no `@total`, `@preallocated`, `@fuel`, or
+/// size-change-graph annotations that pin pre-compaction IDs.
+local termination_table_allows_mix_replace(term_table: TerminationTable) -> bool {
+    // Check all termination verdicts in deterministic `def_order` so `mix` never discards pre-compaction
+    // termination metadata.
+    loop i {
+        initial .ok = true;
+        while i < term_table.def_order.len && ok;
+        def_id = term_table.def_order[i];
+        ok' = match term_table.verdicts.get(def_id.raw) {
+            #notFound -> true,
+            v -> !v.is_total_annotated
+                && !v.is_preallocated
+                && v.fuel_limit is #none
+                && v.size_change_graphs.len == 0,
+        };
+    }.ok
+}
+
+/// Translates a `mix` `StageSideTable` (`#dynamicTag`/`#prunedTag`) into a `ResidualZir` side table.
+local convert_mix_side_table(src: StageSideTable) -> Map(int, StageTag) {
+    ks = src.keys();
+    loop i {
+        initial .out: Map(int, StageTag) = Map();
+        while i < ks.len;
+        k = ks[i];
+        out' = match src.get(k) {
+            #notFound -> out,
+            #dynamicTag -> out.set(k, #dynamic),
+            #prunedTag -> out.set(k, #pruned),
+            #staticConst(v) -> out.set(k, #staticConst(v)),
+        };
+    }.out
+}
+
+/// Records `mix` cache telemetry and specialization counts onto [staging] and promotes [out]'s residual when
+/// [canonical_to_func_count] is `0`, [term_table] has no pinned termination annotations, and [out] strictly
+/// reduces the residual ZIR node count.
+///
+/// Mirrors `crates/zed-stage/src/pipeline/settle.rs::publish_candidate`.
+publish_mix_candidate(
+    staging: ProductionStaging,
+    residual_opt: ResidualZir | #none,
+    canonical_to_func_count: int,
+    term_table: TerminationTable,
+    out: MixOutput,
+) -> (ProductionStaging, ResidualZir | #none) {
+    tel = out.stats.cache_telemetry;
+    s1 = staging with {
+        mix_cache_hits = tel.l1_hits + tel.l2_hits,
+        mix_specializations = out.stats.specialized_funcs,
+    };
+    if canonical_to_func_count != 0 || !termination_table_allows_mix_replace(term_table) {
+        (s1, residual_opt)
+    } else {
+        match residual_opt {
+            #none -> (s1, #none),
+            old -> {
+                old_n = old.residual_module.nodes.len;
+                new_n = out.residual.residual_module.nodes.len;
+                if new_n < old_n {
+                    r = out.residual;
+                    promoted = ResidualZir(
+                        pre_spec_hash: r.pre_spec_hash,
+                        residual_module: r.residual_module,
+                        residual_rc_plan: r.residual_rc_plan,
+                        side_table: convert_mix_side_table(r.side_table),
+                        folded_values: r.folded_values,
+                        pruned_branches: r.pruned_branches,
+                        tree_shake_stats: r.tree_shake_stats,
+                    );
+                    (s1 with { mix_nodes_eliminated = old_n - new_n }, promoted)
+                } else { (s1, old) }
+            },
+        }
+    }
+}
+
+/// Attaches settled `FactWaveReport` and published `CallableResidualView` items onto [staging].
 settle_attach_facts_and_views(
     staging: ProductionStaging,
     facts_opt: FactWaveReport | #none,

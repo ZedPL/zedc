@@ -1,0 +1,261 @@
+//! Direct and tagged-switch `ApplyTarget::Indirect` rewriters for `opt.closure_defunc`.
+//!
+//! Mirrors: crates/zed-opt/src/closure_defunc/rewrite_apply.rs
+//!
+//! Includes the asymmetric multi-variant switch fix: variants in a closed-set tagged `Gamma` join may carry
+//! distinct capture counts/sets; all resolved capture `ValueId`s are deduplicated into a shared `fwd_vals`
+//! vector (`call_args ++ unique_captures`), and each branch region forwards `br_params[..call_arity]`
+//! followed by only its own `cap_pos` capture slots to its specialized direct callee.
+
+import opt.closure_defunc.plan.{
+    CapEnv,
+    CapRef,
+    ClosureDefuncCertEntry,
+    SwitchVariant,
+    alloc_value,
+    cap_env_resolve,
+    cap_env_resolve_all,
+    push_region_pool,
+    push_value_pool,
+};
+import span.types.{Span, span_synthetic};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_node_span};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{id_span_empty};
+
+/// Rewrites an indirect call [apply_nid] into a direct call to [spec_fid] appending unboxed [cap_vals].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [apply_nid]: Indirect `#apply(#indirect)` `NodeId`.
+/// - [spec_fid]: Specialized unboxed callee `FuncId`.
+/// - [cap_vals]: Concrete capture `ValueId`s to append after the call arguments.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+rewrite_direct_apply(
+    module: ZirModule,
+    apply_nid: NodeId,
+    spec_fid: FuncId,
+    cap_vals: [ValueId],
+) -> ZirModule {
+    old_in: [ValueId] = match zir_node_inputs(module, apply_nid) { #none -> [], #some(xs) -> xs };
+    // Drop input[0] (the closure value) and append unboxed scalar captures.
+    call_args = loop i {
+        initial .out: [ValueId] = [];
+        while i < old_in.len;
+        if i > 0 {
+            out' = out.push(old_in[i]);
+        };
+    }.out;
+    new_in = call_args ++ cap_vals;
+    (m1, in_span) = push_value_pool(module, new_in);
+    if apply_nid >= 0 && apply_nid < m1.nodes.len {
+        nd1 = m1.nodes[apply_nid] with { kind = #apply(#direct(spec_fid)), inputs = in_span };
+        m1 with { nodes = m1.nodes.set(apply_nid, nd1) }
+    } else { m1 }
+}
+
+/// Emits one `GammaBranch` region calling [spec_fid] with `br_params[..call_arity]` and `br_params[cap_pos]`.
+local emit_switch_branch(
+    module: ZirModule,
+    spec_fid: FuncId,
+    fwd_vals: [ValueId],
+    call_arity: int,
+    cap_pos: [int],
+    out_facts: [EdgeFact],
+    span: Span,
+) -> (ZirModule, RegionId) {
+    br_rid = module.regions.len;
+    empty_reg = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+    m0 = module with { regions = module.regions.push(empty_reg) };
+    // Allocate one RegionParam per forwarded value (call args + deduplicated variant captures).
+    p_res = loop p_idx {
+        initial .cur = m0;
+        initial .br_params: [ValueId] = [];
+        while p_idx < fwd_vals.len;
+        fact = match zir_edge_fact(cur, fwd_vals[p_idx]) { #none -> edge_fact_unknown(), #some(f) -> f };
+        (cur1, pvid) = alloc_value(cur, br_rid, #regionParam(br_rid, p_idx), #none, fact);
+        cur' = cur1;
+        br_params' = br_params.push(pvid);
+    };
+    br_params = p_res.br_params;
+    // Build direct call inputs: first `call_arity` call args, then this variant's indexed captures.
+    arg_in = loop i {
+        initial .xs: [ValueId] = [];
+        while i < call_arity && i < br_params.len;
+        xs' = xs.push(br_params[i]);
+    }.xs;
+    direct_in = loop i {
+        initial .xs = arg_in;
+        while i < cap_pos.len;
+        pos = cap_pos[i];
+        if pos >= 0 && pos < br_params.len {
+            xs' = xs.push(br_params[pos]);
+        };
+    }.xs;
+    (m1, in_span) = push_value_pool(p_res.cur, direct_in);
+    call_nid = m1.nodes.len;
+    call_node = Node(
+        region: br_rid,
+        kind: #apply(#direct(spec_fid)),
+        inputs: in_span,
+        outputs: id_span_empty(),
+    );
+    m2 = m1 with { nodes = m1.nodes.push(call_node), node_spans = m1.node_spans.push(span) };
+    o_res = loop o_idx {
+        initial .cur = m2;
+        initial .call_outs: [ValueId] = [];
+        while o_idx < out_facts.len;
+        (cur1, ovid) = alloc_value(cur, br_rid, #nodeOutput(call_nid, o_idx), #none, out_facts[o_idx]);
+        cur' = cur1;
+        call_outs' = call_outs.push(ovid);
+    };
+    (m3, out_span) = push_value_pool(o_res.cur, o_res.call_outs);
+    m4 = if call_nid >= 0 && call_nid < m3.nodes.len {
+        cn = m3.nodes[call_nid] with { outputs = out_span };
+        m3 with { nodes = m3.nodes.set(call_nid, cn) }
+    } else { m3 };
+    m5 = if br_rid >= 0 && br_rid < m4.regions.len {
+        br = m4.regions[br_rid] with { params = br_params, nodes = [call_nid], results = o_res.call_outs };
+        m4 with { regions = m4.regions.set(br_rid, br) }
+    } else { m4 };
+    (m5, br_rid)
+}
+
+/// Resolved capture positions for one switch variant referencing indices in `fwd_vals`.
+local struct ResolvedVariant { lambda_nid: NodeId, spec_fid: FuncId, cap_pos: [int] }
+
+/// Resolves all variants' captures into a deduplicated `fwd_vals` table (`call_args ++ unique_captures`) so
+/// asymmetric multi-variant switches share a uniform `Gamma` signature without duplicating capture edges.
+local resolve_switch_variants(
+    call_args: [ValueId],
+    variants: [SwitchVariant],
+    spec_funcs: Map(NodeId, FuncId),
+    env: CapEnv,
+) -> #none | #some(([ValueId], [ResolvedVariant])) {
+    res = loop i {
+        initial .fwd = call_args;
+        initial .pos_map: Map(ValueId, int) = Map();
+        initial .out: [ResolvedVariant] = [];
+        initial .ok = true;
+        while i < variants.len && ok;
+        v = variants[i];
+        if !spec_funcs.contains(v.lambda_nid) {
+            ok' = false;
+        } else {
+            spec_fid = spec_funcs[v.lambda_nid];
+            match cap_env_resolve_all(env, v.captures) {
+                #none -> {
+                    ok' = false;
+                },
+                #some(caps) -> {
+                    cstep = loop j {
+                        initial .cfwd = fwd;
+                        initial .cmap = pos_map;
+                        initial .cpos: [int] = [];
+                        while j < caps.len;
+                        cv = caps[j];
+                        if cmap.contains(cv) {
+                            cpos' = cpos.push(cmap[cv]);
+                        } else {
+                            p = cfwd.len;
+                            cfwd' = cfwd.push(cv);
+                            cmap' = cmap.set(cv, p);
+                            cpos' = cpos.push(p);
+                        };
+                    };
+                    fwd' = cstep.cfwd;
+                    pos_map' = cstep.cmap;
+                    out' = out.push(
+                        ResolvedVariant(lambda_nid: v.lambda_nid, spec_fid:, cap_pos: cstep.cpos),
+                    );
+                },
+            };
+        };
+    };
+    if res.ok then #some((res.fwd, res.out)) else #none
+}
+
+/// Rewrites an indirect call [apply_nid] over a closed set of [variants] into a tagged-switch `#gamma` node
+/// dispatching on [tag_ref].
+///
+/// ## Params
+/// - [module]: Target `ZirModule`.
+/// - [apply_nid]: Indirect `#apply(#indirect)` `NodeId`.
+/// - [tag_ref]: Scalar integer tag `CapRef` selecting the active variant (`0..variants.len`).
+/// - [variants]: Closed list of switch variants (may have asymmetric capture sets/counts).
+/// - [spec_funcs]: Map from source `Lambda` `NodeId` to specialized `FuncId`.
+/// - [env]: Capture resolution environment.
+///
+/// ## Returns
+/// Tuple `(updated_module, #none | #some(ClosureDefuncCertEntry))`.
+rewrite_switch_apply(
+    module: ZirModule,
+    apply_nid: NodeId,
+    tag_ref: CapRef,
+    variants: [SwitchVariant],
+    spec_funcs: Map(NodeId, FuncId),
+    env: CapEnv,
+) -> (ZirModule, #none | #some(ClosureDefuncCertEntry)) = match cap_env_resolve(env, tag_ref) {
+    #none -> (module, #none),
+    #some(tag_vid) -> {
+        old_in: [ValueId] = match zir_node_inputs(module, apply_nid) { #none -> [], #some(xs) -> xs };
+        old_out: [ValueId] = match zir_node_outputs(module, apply_nid) { #none -> [], #some(xs) -> xs };
+        call_args = loop i {
+            initial .xs: [ValueId] = [];
+            while i < old_in.len;
+            if i > 0 {
+                xs' = xs.push(old_in[i]);
+            };
+        }.xs;
+        out_facts = for v in old_out {
+            match zir_edge_fact(module, v) { #none -> edge_fact_unknown(), #some(f) -> f }
+        };
+        span = match zir_node_span(module, apply_nid) { #none -> span_synthetic(), #some(s) -> s };
+        match resolve_switch_variants(call_args, variants, spec_funcs, env) {
+            #none -> (module, #none),
+            #some((fwd_vals, resolved)) -> {
+                emitted = loop i {
+                    initial .cur = module;
+                    initial .br_rids: [RegionId] = [];
+                    initial .src_lams: [NodeId] = [];
+                    initial .spec_fids: [FuncId] = [];
+                    initial .cap_cnts: [int] = [];
+                    while i < resolved.len;
+                    rv = resolved[i];
+                    (cur1, br_rid) = emit_switch_branch(
+                        cur,
+                        rv.spec_fid,
+                        fwd_vals,
+                        call_args.len,
+                        rv.cap_pos,
+                        out_facts,
+                        span,
+                    );
+                    cur' = cur1;
+                    br_rids' = br_rids.push(br_rid);
+                    src_lams' = src_lams.push(rv.lambda_nid);
+                    spec_fids' = spec_fids.push(rv.spec_fid);
+                    cap_cnts' = cap_cnts.push(rv.cap_pos.len);
+                };
+                (m1, br_span) = push_region_pool(emitted.cur, emitted.br_rids);
+                gamma_in = [tag_vid] ++ fwd_vals;
+                (m2, in_span) = push_value_pool(m1, gamma_in);
+                m3 = if apply_nid >= 0 && apply_nid < m2.nodes.len {
+                    nd1 = m2.nodes[apply_nid] with { kind = #gamma(br_span), inputs = in_span };
+                    m2 with { nodes = m2.nodes.set(apply_nid, nd1) }
+                } else { m2 };
+                entry = ClosureDefuncCertEntry(
+                    apply_nid:,
+                    mode: #switch(variants.len),
+                    source_lambdas: emitted.src_lams,
+                    specialized_funcs: emitted.spec_fids,
+                    capture_counts: emitted.cap_cnts,
+                );
+                (m3, #some(entry))
+            },
+        }
+    },
+};

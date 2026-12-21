@@ -1,21 +1,35 @@
-//! Pattern type classification and scrutinee-guided carrier extraction shared by ZIR and kernel pattern
-//! lowering.
+//! Pattern type classification, immutable projected pattern-type sets, and scrutinee-guided carrier
+//! extraction shared by ZIR and `KernelOracle` pattern lowering.
 //!
 //! Mirrors: crates/zed-check/src/elab/pat_ty.rs
+//!
+//! Allows pattern lowering (which reads `TypeArena` immutably) to project tuple elements, record fields, and
+//! atom payloads — and progressively filter union variants after discriminating tests — without cloning or
+//! mutating the type arena.
 
+import domains.product.{idom_contains};
 import intern.interner.{StringInterner, SymId, interner_resolve};
 import syntax.ast.{AstArena, arena_pat};
 import syntax.ast.ids.{PatId};
 import syntax.ast.ty_pat.{PatField};
-import types.arena_node.{TypeArena, TypeId, arena_carriers, arena_get};
-import types.carrier.{Carrier, carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+import types.arena_node.{RecordType, TypeArena, TypeId, TypeNode, arena_carriers, arena_get};
+import types.carrier.{
+    Carrier,
+    CarrierMask,
+    carrier_mask,
+    carrier_mask_contains,
+    carrier_mask_diff,
+    carrier_mask_empty,
+    carrier_mask_floats,
+    carrier_mask_intersects,
+    carrier_mask_is_empty,
+    carrier_mask_union,
+};
 import check.elab.lower_ty.{readonly_record_field_type};
 import check.s4_core.typed_unit.{TypedUnit, typed_pat_is_type};
 import check.s4_core.util.{parse_int_lexeme};
 
 /// Classified scrutinee type shape used when compiling pattern predicates and binders.
-///
-/// Mirrors `crates/zed-check/src/elab/pat_ty.rs::PatType`.
 ///
 /// ## Variants
 /// - [#any]: Unconstrained or mixed carrier scrutinee.
@@ -37,16 +51,367 @@ type PatType = #any
     | #record(TypeId)
     | #union([TypeId]);
 
+/// Semantic type set carried by a pattern scrutinee during lowering without mutating `TypeArena`.
+///
+/// Mirrors `crates/zed-check/src/elab/pat_ty.rs::PatType`.
+///
+/// ## Variants
+/// - [#single]: Singleton semantic `TypeId`.
+/// - [#union]: Canonical sorted deduplicated list of two or more semantic `TypeId`s.
+type PatTypeSet = #single(TypeId) | #union([TypeId]);
+
+/// Internal projection selector for [project_set].
+local type ProjKind = #tuple(int, int) | #recordField(SymId) | #atomPayload(SymId);
+
+/// Wraps a single semantic [ty] in a [PatTypeSet] (`PatType::single`).
+pat_type_set_single(ty: TypeId) -> PatTypeSet = #single(ty);
+
+/// Returns the underlying `[TypeId]` members of [pt].
+local set_members(pt: PatTypeSet) -> [TypeId] = match pt { #single(id) -> [id], #union(xs) -> xs };
+
+/// Canonicalizes a list of projected [items] into a deduplicated, sorted [PatTypeSet] in `O(n log n)`.
+local set_from_members(arena: TypeArena, items: [TypeId]) -> PatTypeSet {
+    scan = loop i {
+        initial .has_any = false;
+        initial .seen: Set(int) = Set();
+        while i < items.len && !has_any;
+        t = items[i];
+        if t.raw == arena.any.raw {
+            has_any' = true;
+        } else if t.raw != arena.never.raw {
+            seen*.insert(t.raw);
+        };
+    };
+    if scan.has_any { #single(arena.any) } else {
+        raws = scan.seen.orderedValues;
+        if raws.len == 0 { #single(arena.never) } else if raws.len == 1 {
+            #single(TypeId(raw: raws[0]))
+        } else { #union(for r in raws { TypeId(raw: r) }) }
+    }
+}
+
+/// Computes the union of carrier masks across all members of [pt] (`PatType::carriers`).
+pat_type_set_carriers(pt: PatTypeSet, arena: TypeArena) -> CarrierMask {
+    ms = set_members(pt);
+    loop i {
+        initial .mask = carrier_mask_empty();
+        while i < ms.len;
+        mask' = carrier_mask_union(mask, arena_carriers(arena, ms[i]));
+    }.mask
+}
+
+/// Returns `true` when any member of [pt] resolves to `#any` (`PatType::is_any`).
+pat_type_set_is_any(pt: PatTypeSet, arena: TypeArena) -> bool {
+    ms = set_members(pt);
+    loop i {
+        initial .hit = false;
+        while i < ms.len && !hit;
+        hit' = arena_get(arena, ms[i]) is #any;
+    }.hit
+}
+
+/// Projects tuple slot [index] of tuples with length [arity] from [pt] (`PatType::project_tuple_elem`).
+pat_type_set_project_tuple_elem(pt: PatTypeSet, arena: TypeArena, arity: int, index: int) -> PatTypeSet {
+    project_set(pt, arena, #tuple(arity, index))
+}
+
+/// Projects record field [field] from [pt] (`PatType::project_record_field`).
+pat_type_set_project_record_field(pt: PatTypeSet, arena: TypeArena, field: SymId) -> PatTypeSet {
+    project_set(pt, arena, #recordField(field))
+}
+
+/// Projects payload of atom tag [target] from [pt] (`PatType::project_atom_payload`).
+pat_type_set_project_atom_payload(pt: PatTypeSet, arena: TypeArena, target: SymId) -> PatTypeSet {
+    project_set(pt, arena, #atomPayload(target))
+}
+
+/// Looks up [field] in canonical [rec] (`RecordType::field`), returning `#some(ty)` or `#absent`.
+local rec_lookup_field(rec: RecordType, field: SymId) -> #some(TypeId) | #absent = loop i {
+    initial .found: #some(TypeId) | #absent = #absent;
+    while i < rec.fields.len && found is #absent;
+    f = rec.fields[i];
+    if f.name == field.raw {
+        found' = #some(f.ty);
+    };
+}.found;
+
+/// Appends [ids] onto [stack] in place (`RC == 1`).
+local push_type_ids(stack: [TypeId], ids: [TypeId]) -> [TypeId] = loop i {
+    initial .s = stack;
+    while i < ids.len;
+    s*.push(ids[i]);
+}.s;
+
+/// Pushes non-negated intersection members carrying [target] onto [stack], returning `(stack, pushed)`.
+local push_inter_members(arena: TypeArena, arms: [TypeId], target: Carrier, stack: [TypeId]) -> (
+    [TypeId],
+    bool,
+) {
+    st = loop i {
+        initial .s = stack;
+        initial .pushed = false;
+        while i < arms.len;
+        a = arms[i];
+        is_neg = arena_get(arena, a) is #neg(_);
+        if !is_neg && carrier_mask_contains(arena_carriers(arena, a), target) {
+            s*.push(a);
+            pushed' = true;
+        };
+    };
+    (st.s, st.pushed)
+}
+
+/// Projects one leaf [node] according to [kind] (`project_leaf`).
+local project_leaf(arena: TypeArena, node: TypeNode, kind: ProjKind) -> TypeId = match kind {
+    #tuple(arity, index) -> match node {
+        #tuple(elems) -> if elems.len == arity && index >= 0 && index < elems.len { elems[index] } else {
+            arena.never
+        },
+        _ -> arena.never,
+    },
+    #atomPayload(target) -> match node {
+        #atomPayload(tag, payload) -> if tag == target.raw then payload else arena.never,
+        #anyAtom -> arena.any,
+        _ -> arena.never,
+    },
+    #recordField(field) -> match node {
+        #record(rec) -> match rec_lookup_field(rec, field) {
+            #absent -> if rec.open then arena.any else arena.never,
+            #some(fty) -> fty,
+        },
+        _ -> arena.never,
+    },
+};
+
+/// Iteratively projects [pt] along [kind] without mutating [arena] (`PatType::project`).
+local project_set(pt: PatTypeSet, arena: TypeArena, kind: ProjKind) -> PatTypeSet {
+    target = match kind { #tuple(_, _) -> #tuple, #recordField(_) -> #struct, #atomPayload(_) -> #atom };
+    st = loop {
+        initial stack = set_members(pt);
+        initial .out: [TypeId] = [];
+        initial .hit_any = false;
+        while stack.len > 0 && !hit_any;
+        (rest, id) = stack.pop();
+        if !carrier_mask_contains(arena_carriers(arena, id), target) {
+            stack' = rest;
+        } else {
+            match arena_get(arena, id) {
+                #none -> {
+                    stack' = rest;
+                },
+                (#any | #neg(_)) -> {
+                    stack' = rest;
+                    hit_any' = true;
+                },
+                #union(arms) -> {
+                    stack' = push_type_ids(rest, arms);
+                },
+                #diff(lhs, _) -> {
+                    stack' = rest.push(lhs);
+                },
+                #inter(arms) -> {
+                    (s1, pushed) = push_inter_members(arena, arms, target, rest);
+                    stack' = s1;
+                    if !pushed {
+                        hit_any' = true;
+                    };
+                },
+                other -> {
+                    leaf = project_leaf(arena, other, kind);
+                    stack' = rest;
+                    if leaf.raw == arena.any.raw {
+                        hit_any' = true;
+                    } else if leaf.raw != arena.never.raw {
+                        out*.push(leaf);
+                    };
+                },
+            };
+        };
+    };
+    if st.hit_any then #single(arena.any) else set_from_members(arena, st.out)
+}
+
+/// Returns `true` when [pt] may inhabit bare `#target` without payload (`PatType::may_have_bare_atom`).
+pat_type_set_may_have_bare_atom(pt: PatTypeSet, arena: TypeArena, target: SymId) -> bool {
+    may_have_atom_kind(pt, arena, target, false)
+}
+
+/// Returns `true` when [pt] may inhabit payload-carrying `#target(..)` (`PatType::may_have_atom_payload`).
+pat_type_set_may_have_atom_payload(pt: PatTypeSet, arena: TypeArena, target: SymId) -> bool {
+    may_have_atom_kind(pt, arena, target, true)
+}
+
+/// Iteratively checks whether [pt] may inhabit bare or payload `#target` (`PatType::may_have_atom_kind`).
+local may_have_atom_kind(pt: PatTypeSet, arena: TypeArena, target: SymId, want_payload: bool) -> bool = loop {
+    initial stack = set_members(pt);
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, id) = stack.pop();
+    if !carrier_mask_contains(arena_carriers(arena, id), #atom) {
+        stack' = rest;
+    } else {
+        match arena_get(arena, id) {
+            (#any | #anyAtom | #neg(_)) -> {
+                stack' = rest;
+                hit' = true;
+            },
+            #atom(sym) -> {
+                stack' = rest;
+                if !want_payload && sym == target.raw {
+                    hit' = true;
+                };
+            },
+            #atomPayload(tag, _) -> {
+                stack' = rest;
+                if want_payload && tag == target.raw {
+                    hit' = true;
+                };
+            },
+            #union(arms) -> {
+                stack' = push_type_ids(rest, arms);
+            },
+            #diff(lhs, _) -> {
+                stack' = rest.push(lhs);
+            },
+            #inter(arms) -> {
+                (s1, pushed) = push_inter_members(arena, arms, #atom, rest);
+                stack' = s1;
+                if !pushed {
+                    hit' = true;
+                };
+            },
+            _ -> {
+                stack' = rest;
+            },
+        };
+    };
+}.hit;
+
+/// Flattens union/diff members into leaf `TypeId`s, or `#none` if `#any`/`#inter`/`#neg` prevents filtering.
+local flatten_filterable_leaves(pt: PatTypeSet, arena: TypeArena) -> [TypeId] | #none {
+    st = loop {
+        initial stack = set_members(pt);
+        initial .out: [TypeId] = [];
+        initial .ok = true;
+        while stack.len > 0 && ok;
+        (rest, id) = stack.pop();
+        match arena_get(arena, id) {
+            (#none | #any | #inter(_) | #neg(_)) -> {
+                stack' = rest;
+                ok' = false;
+            },
+            #union(arms) -> {
+                stack' = push_type_ids(rest, arms);
+            },
+            #diff(lhs, _) -> {
+                stack' = rest.push(lhs);
+            },
+            _ -> {
+                stack' = rest;
+                out*.push(id);
+            },
+        };
+    };
+    if st.ok then st.out else #none
+}
+
+/// Narrows tuple union variants in [pt] to those whose [index]-th slot can match [sub_pat]
+/// (`PatType::filter_tuple_elem`).
+pat_type_set_filter_tuple_elem(
+    pt: PatTypeSet,
+    arena: TypeArena,
+    ast: AstArena,
+    interner: StringInterner,
+    arity: int,
+    index: int,
+    sub_pat: PatId,
+) -> PatTypeSet = match flatten_filterable_leaves(pt, arena) {
+    #none -> pt,
+    leaves -> {
+        kept = loop i {
+            initial .acc: [TypeId] = [];
+            while i < leaves.len;
+            id = leaves[i];
+            keep = match arena_get(arena, id) {
+                #tuple(elems) -> elems.len == arity
+                    && index >= 0
+                    && index < elems.len
+                    && type_can_match_pat(arena, ast, interner, elems[index], sub_pat),
+                _ -> false,
+            };
+            if keep {
+                acc*.push(id);
+            };
+        }.acc;
+        if kept.len == 0 then pt else set_from_members(arena, kept)
+    },
+};
+
+/// Narrows record union variants in [pt] to those whose [field] can match [sub_pat]
+/// (`PatType::filter_record_field`).
+pat_type_set_filter_record_field(
+    pt: PatTypeSet,
+    arena: TypeArena,
+    ast: AstArena,
+    interner: StringInterner,
+    field: SymId,
+    sub_pat: PatId,
+) -> PatTypeSet = match flatten_filterable_leaves(pt, arena) {
+    #none -> pt,
+    leaves -> {
+        kept = loop i {
+            initial .acc: [TypeId] = [];
+            while i < leaves.len;
+            id = leaves[i];
+            keep = match arena_get(arena, id) {
+                #record(rec) -> match rec_lookup_field(rec, field) {
+                    #absent -> rec.open,
+                    #some(fty) -> type_can_match_pat(arena, ast, interner, fty, sub_pat),
+                },
+                _ -> false,
+            };
+            if keep {
+                acc*.push(id);
+            };
+        }.acc;
+        if kept.len == 0 then pt else set_from_members(arena, kept)
+    },
+};
+
+/// Returns `true` when semantic [ty] can inhabit a value matched by pattern [pid] (`type_can_match_pat`).
+type_can_match_pat(
+    arena: TypeArena,
+    ast: AstArena,
+    interner: StringInterner,
+    ty: TypeId,
+    pid: PatId,
+) -> bool = match arena_pat(ast, pid) {
+    (#wild | #name(_) | #error) -> true,
+    #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
+        pat_type_set_may_have_bare_atom(#single(ty), arena, pa.name)
+    } else { pat_type_set_may_have_atom_payload(#single(ty), arena, pa.name) },
+    #bool(b) -> if !carrier_mask_contains(arena_carriers(arena, ty), #bool) { false } else {
+        match arena_get(arena, ty) { #boolLit(v) -> v == b, _ -> true }
+    },
+    #int(pi) -> if !carrier_mask_contains(arena_carriers(arena, ty), #int) { false } else {
+        match arena_get(arena, ty) {
+            #int(dom) -> match interner_resolve(interner, pi.text) {
+                #none -> true,
+                raw -> match parse_int_lexeme(raw, pi.neg) { #none -> true, n -> idom_contains(dom, n) },
+            },
+            _ -> true,
+        }
+    },
+    #string(_) -> carrier_mask_contains(arena_carriers(arena, ty), #utf8String),
+    #rat(_) -> carrier_mask_contains(arena_carriers(arena, ty), #rat),
+    #float(_) -> carrier_mask_intersects(arena_carriers(arena, ty), carrier_mask_floats()),
+    #range(_) -> carrier_mask_contains(arena_carriers(arena, ty), #int),
+    #tuple(_) -> carrier_mask_contains(arena_carriers(arena, ty), #tuple),
+    (#record(_) | #ctor(_)) -> carrier_mask_contains(arena_carriers(arena, ty), #struct),
+    _ -> true,
+};
+
 /// Classifies semantic scrutinee [ty] into a compact [PatType] for pattern compilation.
-///
-/// Mirrors `PatType::from_type`.
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [ty]: Scrutinee semantic `TypeId`.
-///
-/// ## Returns
-/// Classified [PatType].
 pat_type_from_type(arena: TypeArena, ty: TypeId) -> PatType = match arena_get(arena, ty) {
     #int(_) -> #int,
     (#bool | #boolLit(_)) -> #bool,
@@ -61,14 +426,6 @@ pat_type_from_type(arena: TypeArena, ty: TypeId) -> PatType = match arena_get(ar
 };
 
 /// Projects the semantic type of tuple slot [slot] from scrutinee [ty], or `arena.any`.
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [ty]: Scrutinee `TypeId`.
-/// - [slot]: Zero-based tuple element index.
-///
-/// ## Returns
-/// Projected element `TypeId`.
 pat_tuple_elem_ty(arena: TypeArena, ty: TypeId, slot: int) -> TypeId = match arena_get(arena, ty) {
     #tuple(elems) -> if slot >= 0 && slot < elems.len then elems[slot] else arena.any,
     #diff(lhs, _) -> pat_tuple_elem_ty(arena, lhs, slot),
@@ -76,28 +433,13 @@ pat_tuple_elem_ty(arena: TypeArena, ty: TypeId, slot: int) -> TypeId = match are
 };
 
 /// Projects the semantic element type of list/array scrutinee [ty], or `arena.any`.
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [ty]: Scrutinee `TypeId`.
-///
-/// ## Returns
-/// Element `TypeId`.
 pat_list_elem_ty(arena: TypeArena, ty: TypeId) -> TypeId = match arena_get(arena, ty) {
     #array(elem, _) -> elem,
     #diff(lhs, _) -> pat_list_elem_ty(arena, lhs),
     _ -> arena.any,
 };
 
-/// Projects the semantic field type of record/struct field [field] from scrutinee [ty].
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [ty]: Scrutinee `TypeId`.
-/// - [field]: Field name symbol.
-///
-/// ## Returns
-/// Projected field `TypeId`, or `arena.any` if unknown.
+/// Projects the semantic field type of record/struct field [field] from scrutinee [ty], or `arena.any`.
 pat_record_field_ty(arena: TypeArena, ty: TypeId, field: SymId) -> TypeId = readonly_record_field_type(
     arena,
     ty,
@@ -106,27 +448,12 @@ pat_record_field_ty(arena: TypeArena, ty: TypeId, field: SymId) -> TypeId = read
     else #none -> @sentinel arena.any;
 
 /// Returns `true` when semantic [ty] is strictly contained within carrier [c].
-///
-/// ## Params
-/// - [arena]: Semantic `TypeArena`.
-/// - [ty]: Semantic `TypeId`.
-/// - [c]: Target `Carrier`.
-///
-/// ## Returns
-/// `true` iff all carriers of [ty] equal [c].
 ty_is_strictly_carrier(arena: TypeArena, ty: TypeId, c: Carrier) -> bool {
     mask = arena_carriers(arena, ty);
     !carrier_mask_is_empty(mask) && carrier_mask_is_empty(carrier_mask_diff(mask, carrier_mask(c)))
 }
 
 /// Checks whether pattern [pid] is irrefutable (always matches any value of its scrutinee type).
-///
-/// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [pid]: Pattern handle.
-///
-/// ## Returns
-/// `true` for `#wild`, `#name`, and irrefutable `#tuple` patterns.
 pat_is_irrefutable(ast: AstArena, pid: PatId) -> bool = loop {
     initial stack: [PatId] = [pid];
     initial .ok = true;
@@ -166,8 +493,4 @@ pat_const_int(ast: AstArena, interner: StringInterner, pid: PatId) -> int | #non
 };
 
 /// Collects all field names referenced by a `#record` or `#ctor` pattern.
-pat_field_names(fields: [PatField]) -> [SymId] = loop i {
-    initial .out: [SymId] = [];
-    while i < fields.len;
-    out*.push(fields[i].name);
-}.out;
+pat_field_names(fields: [PatField]) -> [SymId] = for f in fields { f.name };
