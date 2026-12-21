@@ -382,7 +382,7 @@ Normative Spec: [`design/06-tooling-and-architecture/05-zed-executor-zedsh-and-s
 
 Curated external software systems and architectures to consult for `libzed` design, verification architecture, conformance targets, and flagship pure-Zed ports.
 
-> **Usage rule:** Consult these projects for architectural structure, API ergonomics, edge-case coverage, and conformance criteria. All Zed standard-library and application implementations are authored idiomatically in pure Zed under MIT-compatible licensing, exercising Zed's native static proofs, Perceus memory management, deterministic parallelism, and verification pipeline.
+> **Usage & naming rule:** Consult these projects for architectural structure, API ergonomics, edge-case coverage, and conformance criteria. All Zed standard-library and application implementations are authored idiomatically in pure Zed under MIT-compatible licensing, exercising Zed's native static proofs, Perceus memory management, deterministic parallelism, and verification pipeline. **Every ported app or library MUST be given a new, creative, catchy, non-melodramatic original name** (short, memorable, clean — never a derivative `Zed<Upstream>` / `Franken<Upstream>` label or overly dramatic name).
 
 ### 11.1 FrankenTorch — Numerical Computing, Tensors & Autograd
 - **URL:** <https://frankentorch.com/>
@@ -440,6 +440,18 @@ Curated external software systems and architectures to consult for `libzed` desi
   - **XLA-class whole-graph fusion with `< 1 MB` AOT footprint:** Zero interpreter/tracer overhead, Ozaki II high-precision Tensor Core GEMM lowering, exact balanced-tree reductions, and certified `FPTaylor` numerical error bounds.
 - **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
   - Staged ODE/PDE stencils, batched `vmap(grad(f))` per-example gradients, `scan`-based RNN/state-space models (Mamba/SSM), batched linear algebra (Cholesky/QR/SVD/GEMM), compile-plus-run cold start vs steady-state throughput, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU speedups directly against JAX/XLA.
+
+### 11.7 Fastify-Inspired Pure-Zed Web Backend & REST Services Framework *(Post-Pure-Zed Flagship Port — Naming Candidates: `Velo`, `Camber`, `Spindle`, `Loom`)*
+- **Reference URL:** <https://fastify.dev/> (<https://github.com/fastify/fastify>)
+- **Goal:** Make Zed a first-class, effortless, ultra-high-throughput platform for building production **web backends, HTTP/1.1 + HTTP/2 + HTTP/3 REST APIs, WebSockets, and SSE microservices** — pairing Fastify's crisp plugin/schema/hook ergonomics with Zed's static proofs, `S0` partial evaluation, and zero-allocation Perceus runtime.
+- **Core Capabilities & Zed-Native Advantages:**
+  - **`S0`-Specialized Zero-Alloc Radix Router & Content-Type Dispatch:** Compile static route tables, path parameters (`/users/:id`), wildcard/prefix scopes, and method dispatch tables at `S0` partial-evaluation time into flat jump/trie tables with **0 B per-request routing heap allocation** and statically typed path/query/header extractors.
+  - **Type-Driven Request Validation, Serialization & Automatic OpenAPI 3.1 Generation:** Replace Fastify's separate runtime JSON Schema + `fast-json-stringify` codegen with Zed's native refinement types (`int[1..=1000]`, `Utf8String`, `f64[finite]`, `IntervalSet`, closed `#atom` unions) and declarative `struct ... grammar` codecs — generating compile-time-specialized zero-copy JSON/Protobuf parsers & serializers (`0 B` scratch allocations) AND deterministic OpenAPI 3.1 / JSON Schema specs from a single source of truth.
+  - **Encapsulated Plugin Tree, Lifecycle Hooks & Explicit `PortCaps` Dependency Injection:** Port Fastify's encapsulated plugin scopes (`register`, prefix isolation, scoped hooks `onRequest` / `preParsing` / `preValidation` / `preHandler` / `preSerialization` / `onSend` / `onResponse` / `onError`, and typed decorators) atop Zed's explicit `PortCaps` — ensuring pure route handlers cannot touch DB/network/FS without declared ports and enabling 100% deterministic in-process `inject()` integration testing (`MockPortHost`, zero sockets, `live_objects() == 0`).
+  - **Compile-Time Security & Taint Enforcement:** Automatically tag untrusted HTTP headers, query params, path segments, cookies, and request bodies with `with taint(#httpInput)` so SQL queries, HTML templates, redirects, and shell/FS sinks fail closed at compile time unless routed through verified `@sanitizer` decoders, paired with `@cryptosafe(#secret)` constant-time JWT/HMAC/session verification and built-in rate-limiting/body-cap/header-timeout DoS guards.
+  - **Structured Concurrency, Streaming & Ergonomic REST Ecosystem:** Built-in `EventLoop` multiplexed I/O with per-request `CancelGroup` deadlines, backpressure-bounded SSE/WebSocket/chunked streaming, multipart upload streaming, CORS/ETag/gzip-zstd compression, structured JSON logging, health/metrics endpoints, and graceful zero-drop shutdown.
+- **Benchmark & Parity Targets (`ZedPL/zed-benchmarks`):**
+  - Head-to-head throughput (req/s), p50/p99/p99.9 tail latency, RSS, `0 B` steady-state per-request arena churn, `1..16`-core scaling, and `< 1 MB` stripped ELF size against upstream **Fastify (Node.js)**, **Axum/Actix (Rust)**, **Fiber/net-http (Go)**, and idiomatic C — with Zed leading on throughput, tail latency, memory, and binary footprint.
 
 ---
 
