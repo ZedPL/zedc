@@ -201,13 +201,21 @@ pub fn build_cross_target(
     output_path: &Path,
     config: &CrossBuildConfig,
 ) -> Result<CrossBuildOutput, PureZedBeError> {
-    let session = CrossLinkerSession::load()?;
-    build_cross_target_with_session(&session, entry_file, output_path, config)
+    build_cross_target_inner(None, entry_file, output_path, config)
 }
 
 /// Same as [`build_cross_target`], reusing a pre-loaded [`CrossLinkerSession`].
 pub fn build_cross_target_with_session(
     session: &CrossLinkerSession,
+    entry_file: &Path,
+    output_path: &Path,
+    config: &CrossBuildConfig,
+) -> Result<CrossBuildOutput, PureZedBeError> {
+    build_cross_target_inner(Some(session), entry_file, output_path, config)
+}
+
+fn build_cross_target_inner(
+    session: Option<&CrossLinkerSession>,
     entry_file: &Path,
     output_path: &Path,
     config: &CrossBuildConfig,
@@ -228,7 +236,15 @@ pub fn build_cross_target_with_session(
         super::fixpoint::ensure_cross_replay_eligible(unit, config.triple)?;
         let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
         let ident = derive_codesign_ident(entry_file);
-        let bytes = session.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;
+        let owned_session;
+        let linker = match session {
+            Some(s) => s,
+            None => {
+                owned_session = CrossLinkerSession::load()?;
+                &owned_session
+            }
+        };
+        let bytes = linker.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;
         (bytes, exit_code)
     };
     write_cross_artifact(output_path, &bytes, config.triple).map_err(be_io)?;

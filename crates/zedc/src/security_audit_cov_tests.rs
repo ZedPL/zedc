@@ -63,21 +63,33 @@ fn commands_remaining_arms_lsp_queue_cap_and_repl_bench_edges() {
     let unreadable = tmp.join("unreadable.zed");
     fs::write(&unreadable, "u() = 3;\n").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_dir = tmp.join("unreadable_dir.zed");
+    fs::create_dir_all(&unreadable_dir).unwrap();
     let mut docs = zed_hash::FastHashMap::default();
     let _ = load_scoped_imports_for_doc(
         &path_to_file_uri(&tmp.join("a.zed")),
-        "import unreadable;\na() = 1;\n",
+        "import unreadable;\nimport unreadable_dir;\na() = 1;\n",
         std::slice::from_ref(&tmp),
         &mut docs,
     );
     assert!(
         load_doc_on_demand(
-            &path_to_file_uri(&unreadable),
+            &path_to_file_uri(&unreadable_dir),
             std::slice::from_ref(&tmp),
             &mut docs
         )
         .is_none()
     );
+    if fs::read_to_string(&unreadable).is_err() {
+        assert!(
+            load_doc_on_demand(
+                &path_to_file_uri(&unreadable),
+                std::slice::from_ref(&tmp),
+                &mut docs
+            )
+            .is_none()
+        );
+    }
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
     let _ = fs::remove_dir_all(&tmp);
 

@@ -15,7 +15,9 @@ use zed_zir::{
 use crate::codec_fuse::cert::CarrierKind;
 use crate::codec_fuse::clone::clone_node_into;
 use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
-use crate::codec_fuse::inline_stage::{demote_dead_else_to_gamma, try_fuse_direct_callee_producer};
+use crate::codec_fuse::inline_stage::{
+    LeafStageSummary, demote_dead_else_to_gamma, try_fuse_direct_callee_producer,
+};
 use crate::codec_fuse::scan_real::{
     collect_else_atom_sequence, is_str_val, str_ascii_codepoint_elem,
 };
@@ -180,8 +182,9 @@ fn scan_real_and_inline_stage_negative_guards() -> Result<(), Box<dyn std::error
     assert!(str_ascii_codepoint_elem(&m, s_mod).is_some());
     assert!(str_ascii_codepoint_elem(&m, mp[1]).is_none());
     assert!(normalize_array_fold_concat(&mut m, mr, true).is_none());
-    assert!(try_fuse_direct_callee_producer(&mut m, mr, fid, true).is_none());
-    assert!(try_fuse_direct_callee_producer(&mut m, mr, fid, false).is_none());
+    let ls = LeafStageSummary::build(&m);
+    assert!(try_fuse_direct_callee_producer(&mut m, mr, fid, true, &ls).is_none());
+    assert!(try_fuse_direct_callee_producer(&mut m, mr, fid, false, &ls).is_none());
     assert_eq!(CarrierKind::Str, CarrierKind::Str);
     Ok(())
 }
@@ -418,7 +421,8 @@ fn inline_stage_demote_else_and_negative_guards() -> Result<(), Box<dyn std::err
 
     // Foreign import + cryptosafe guards
     m.cryptosafe_funcs.push(cons_fid);
-    assert!(try_fuse_direct_callee_producer(&mut m, mr, main_fid, false).is_none());
+    let ls = LeafStageSummary::build(&m);
+    assert!(try_fuse_direct_callee_producer(&mut m, mr, main_fid, false, &ls).is_none());
 
     // Direct demote_dead_else_to_gamma guards: non-ElseHandle, None guard, 2-arm, then valid 1-arm
     demote_dead_else_to_gamma(&mut m, cond_n, Some(cond_n));

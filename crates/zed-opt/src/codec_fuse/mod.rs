@@ -50,7 +50,7 @@ use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
 use crate::codec_fuse::fuse_pair::fuse_producer_consumer;
 pub use crate::codec_fuse::graph::RejectReason;
 use crate::codec_fuse::graph::scan_region_stage_graph;
-use crate::codec_fuse::inline_stage::try_fuse_direct_callee_producer;
+use crate::codec_fuse::inline_stage::{LeafStageSummary, try_fuse_direct_callee_producer};
 use crate::codec_fuse::scan_real::collect_else_atom_sequence;
 use crate::codec_fuse::unroll_undo::{
     reconcile_unrolled_else_atoms, try_collapse_unrolled_func_candidate,
@@ -217,6 +217,7 @@ fn run_codec_fuse_round(
     cert_stages: &mut Vec<CodecStageSummary>,
 ) -> bool {
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
+    let leaf_summary = LeafStageSummary::build(module);
     for &rid in &preorder {
         let is_crypto = in_crypto.get(rid.index()).copied().unwrap_or(false);
         let func = region_to_func
@@ -269,7 +270,9 @@ fn run_codec_fuse_round(
                 return true;
             }
         }
-        if let Some(summary) = try_fuse_direct_callee_producer(module, rid, func, is_crypto) {
+        if let Some(summary) =
+            try_fuse_direct_callee_producer(module, rid, func, is_crypto, &leaf_summary)
+        {
             report.stages_fused += 1;
             report.buffers_eliminated += 1;
             report.emit_sites_rewritten += summary.emit_sites_rewritten as usize;

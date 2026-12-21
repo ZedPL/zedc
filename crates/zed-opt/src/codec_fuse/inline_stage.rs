@@ -19,12 +19,75 @@ use crate::codec_fuse::clone::{clone_node_into, push_region_pool};
 use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
 use crate::codec_fuse::fuse_pair::{fuse_producer_consumer, neutralize_1out_node};
 use crate::codec_fuse::graph::scan_region_stage_graph;
-use crate::codec_fuse::scan::{node_tree_uses_val, region_tree_has_impure_or_call};
+use crate::codec_fuse::scan::node_tree_uses_val;
 use crate::codec_fuse::scan_real::collect_else_atom_sequence;
 use crate::codec_fuse::unroll_undo::{
     collapse_unrolled_thetas_in_func, reconcile_unrolled_else_atoms,
 };
-use crate::wave_o8_util::{push_value_pool, rewrite_uses_in_region_tree};
+use crate::wave_o8_util::{push_child_regions, push_value_pool, rewrite_uses_in_region_tree};
+
+/// Precomputed `O(N)` per-function leaf/loop summary eliminating quadratic
+/// speculative `ZirModule::clone` in [`try_fuse_direct_callee_producer`].
+pub(super) struct LeafStageSummary {
+    is_pure_leaf: Vec<bool>,
+    has_theta: Vec<bool>,
+}
+
+impl LeafStageSummary {
+    /// Computes per-function purity and `Theta` presence in a single linear pass.
+    pub(super) fn build(module: &ZirModule) -> Self {
+        let foreign: FastHashSet<FuncId> =
+            module.foreign_imports.iter().map(|fi| fi.func).collect();
+        let n = module.funcs.len();
+        let (mut is_pure_leaf, mut has_theta) = (vec![false; n], vec![false; n]);
+        let mut stack = Vec::new();
+        for (fid, fdef) in module.funcs.iter_enumerated() {
+            if module.is_cryptosafe_func(fid) || foreign.contains(&fid) {
+                continue;
+            }
+            stack.clear();
+            stack.push((fdef.body, false));
+            let (mut impure, mut theta) = (false, false);
+            'walk: while let Some((rid, _)) = stack.pop() {
+                for reg in module.regions.get(rid).as_slice() {
+                    for &nid in &reg.nodes {
+                        for node in module.nodes.get(nid).as_slice() {
+                            if matches!(
+                                node.kind,
+                                NodeKind::PortCall { .. } | NodeKind::Apply { .. }
+                            ) {
+                                impure = true;
+                                break 'walk;
+                            }
+                            if matches!(node.kind, NodeKind::Theta { .. }) {
+                                theta = true;
+                            }
+                            push_child_regions(module, node.kind, false, &mut stack);
+                        }
+                    }
+                }
+            }
+            if !impure {
+                is_pure_leaf[fid.index()] = true;
+                has_theta[fid.index()] = theta;
+            }
+        }
+        Self {
+            is_pure_leaf,
+            has_theta,
+        }
+    }
+
+    fn is_leaf_loop(&self, caller: FuncId, callee: FuncId) -> bool {
+        callee != caller
+            && self
+                .is_pure_leaf
+                .get(callee.index())
+                .copied()
+                .unwrap_or(false)
+            && self.has_theta.get(callee.index()).copied().unwrap_or(false)
+    }
+}
 
 /// Attempts cross-function `Direct(callee)` producer -> consumer fusion inside
 /// `enclosing` (`caller_func`), rolling back on any invariant or `ElseHandle`
@@ -34,6 +97,7 @@ pub(super) fn try_fuse_direct_callee_producer(
     enclosing: RegionId,
     caller_func: FuncId,
     is_crypto: bool,
+    leaf_summary: &LeafStageSummary,
 ) -> Option<CodecStageSummary> {
     if is_crypto {
         return None;
@@ -42,14 +106,14 @@ pub(super) fn try_fuse_direct_callee_producer(
     let reg = module.regions.get(enclosing)?;
     let (nodes, reg_results) = (reg.nodes.clone(), reg.results.clone());
     let mut pre_else_atoms: Option<Vec<zed_intern::SymId>> = None;
-    for apply_nid in nodes {
+    for (idx, &apply_nid) in nodes.iter().enumerate() {
         let Some(NodeKind::Apply {
             target: ApplyTarget::Direct(callee),
         }) = module.nodes.get(apply_nid).map(|n| n.kind)
         else {
             continue;
         };
-        if !is_pure_leaf_callee(module, caller_func, callee) {
+        if !leaf_summary.is_leaf_loop(caller_func, callee) {
             continue;
         }
         let outs = module.node_outputs(apply_nid).unwrap_or(&[]);
@@ -60,7 +124,15 @@ pub(super) fn try_fuse_direct_callee_producer(
         let is_carrier = module
             .edge_fact(buf_val)
             .is_some_and(|f| matches!(f.ty, ZirType::Bytes | ZirType::Array(_) | ZirType::Str));
-        if !is_carrier {
+        if !is_carrier
+            || !has_potential_loop_consumer(
+                module,
+                &nodes[idx + 1..],
+                buf_val,
+                caller_func,
+                leaf_summary,
+            )
+        {
             continue;
         }
         let pre =
@@ -74,6 +146,7 @@ pub(super) fn try_fuse_direct_callee_producer(
             callee,
             buf_val,
             pre,
+            leaf_summary,
         ) {
             *module = cand;
             return Some(summary);
@@ -82,17 +155,60 @@ pub(super) fn try_fuse_direct_callee_producer(
     None
 }
 
-fn is_pure_leaf_callee(module: &ZirModule, caller: FuncId, callee: FuncId) -> bool {
-    if callee == caller
-        || module.is_cryptosafe_func(callee)
-        || module.foreign_imports.iter().any(|fi| fi.func == callee)
-    {
+fn node_tree_has_theta(module: &ZirModule, root_nid: NodeId) -> bool {
+    let Some(root_kind) = module.nodes.get(root_nid).map(|n| n.kind) else {
         return false;
+    };
+    if matches!(root_kind, NodeKind::Theta { .. }) {
+        return true;
     }
-    module
-        .funcs
-        .get(callee)
-        .is_some_and(|fdef| !region_tree_has_impure_or_call(module, fdef.body))
+    let mut stack = Vec::new();
+    push_child_regions(module, root_kind, false, &mut stack);
+    while let Some((rid, _)) = stack.pop() {
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for n in module.nodes.get(nid).as_slice() {
+                    if matches!(n.kind, NodeKind::Theta { .. }) {
+                        return true;
+                    }
+                    push_child_regions(module, n.kind, false, &mut stack);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_potential_loop_consumer(
+    module: &ZirModule,
+    tail_nodes: &[NodeId],
+    buf_val: ValueId,
+    caller_func: FuncId,
+    leaf_summary: &LeafStageSummary,
+) -> bool {
+    for &nid in tail_nodes {
+        let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
+            continue;
+        };
+        match kind {
+            NodeKind::Apply {
+                target: ApplyTarget::Direct(c_callee),
+            } if leaf_summary.is_leaf_loop(caller_func, c_callee)
+                && module
+                    .node_inputs(nid)
+                    .is_some_and(|ins| ins.contains(&buf_val)) =>
+            {
+                return true;
+            }
+            NodeKind::Theta { .. } | NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. }
+                if node_tree_uses_val(module, nid, buf_val) && node_tree_has_theta(module, nid) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[expect(
@@ -108,12 +224,13 @@ fn try_inline_and_fuse_candidate(
     callee: FuncId,
     buf_val: ValueId,
     pre_else_atoms: &[zed_intern::SymId],
+    leaf_summary: &LeafStageSummary,
 ) -> Option<(ZirModule, CodecStageSummary)> {
     let mut cand = module.clone();
     let prod_out = inline_callee_before_apply(&mut cand, enclosing, apply_nid, callee, buf_val)?;
     if let Some((c_apply, c_callee, c_out)) =
         find_single_direct_consumer(&cand, enclosing, prod_out)
-        && is_pure_leaf_callee(&cand, caller_func, c_callee)
+        && leaf_summary.is_leaf_loop(caller_func, c_callee)
     {
         inline_callee_before_apply(&mut cand, enclosing, c_apply, c_callee, c_out)?;
     }
