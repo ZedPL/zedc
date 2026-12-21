@@ -98,6 +98,13 @@ pub(crate) fn check_region_iso(
     for (&pb, &pa) in rb.params.iter().zip(ra.params.iter()) {
         vmap.insert(pb, pa);
     }
+    // Pre-bind every node output in this region before checking inputs or nested
+    // regions: valid ZIR regions are acyclic DAGs whose `nodes` slice need not be
+    // stored in topological order (e.g. hoisted producers appended after consumers
+    // or control nodes that capture them).
+    for (&nb, &na) in rb.nodes.iter().zip(ra.nodes.iter()) {
+        bind_node_outputs(before, after, nb, na, mode, vmap)?;
+    }
     for (&nb, &na) in rb.nodes.iter().zip(ra.nodes.iter()) {
         check_node_iso(before, after, nb, na, mode, in_par, vmap)?;
     }
@@ -113,6 +120,26 @@ pub(crate) fn check_region_iso(
     Ok(())
 }
 
+fn bind_node_outputs(
+    before: &ZirModule,
+    after: &ZirModule,
+    nb: NodeId,
+    na: NodeId,
+    mode: &IsoMode<'_>,
+    vmap: &mut FastHashMap<ValueId, ValueId>,
+) -> Result<(), RcSpecCertError> {
+    let (Some(outs_b), Some(outs_a)) = (before.node_outputs(nb), after.node_outputs(na)) else {
+        return Err(mode.err("missing node handle during isomorphism check"));
+    };
+    if outs_b.len() != outs_a.len() {
+        return Err(mode.err("node output arity mismatch"));
+    }
+    for (&ob, &oa) in outs_b.iter().zip(outs_a.iter()) {
+        vmap.insert(ob, oa);
+    }
+    Ok(())
+}
+
 fn check_node_iso(
     before: &ZirModule,
     after: &ZirModule,
@@ -122,9 +149,6 @@ fn check_node_iso(
     in_par: bool,
     vmap: &mut FastHashMap<ValueId, ValueId>,
 ) -> Result<(), RcSpecCertError> {
-    let (Some(node_b), Some(node_a)) = (before.nodes.get(nb), after.nodes.get(na)) else {
-        return Err(mode.err("missing node handle during isomorphism check"));
-    };
     let ins_b = before.node_inputs(nb).unwrap_or(&[]);
     let ins_a = after.node_inputs(na).unwrap_or(&[]);
     if ins_b.len() != ins_a.len()
@@ -135,16 +159,9 @@ fn check_node_iso(
     {
         return Err(mode.err("node input edge wiring mismatch"));
     }
-    check_kind_iso(before, after, node_b.kind, node_a.kind, mode, in_par, vmap)?;
-    let outs_b = before.node_outputs(nb).unwrap_or(&[]);
-    let outs_a = after.node_outputs(na).unwrap_or(&[]);
-    if outs_b.len() != outs_a.len() {
-        return Err(mode.err("node output arity mismatch"));
-    }
-    for (&ob, &oa) in outs_b.iter().zip(outs_a.iter()) {
-        vmap.insert(ob, oa);
-    }
-    Ok(())
+    let kb = before.nodes.get(nb).map_or(NodeKind::Return, |n| n.kind);
+    let ka = after.nodes.get(na).map_or(NodeKind::Return, |n| n.kind);
+    check_kind_iso(before, after, kb, ka, mode, in_par, vmap)
 }
 
 fn check_kind_iso(
@@ -312,3 +329,7 @@ fn check_else_iso(
         _ => Err(mode.err("ElseHandle default arm presence mismatch")),
     }
 }
+
+#[cfg(test)]
+#[path = "rc_spec_iso_tests.rs"]
+mod tests;

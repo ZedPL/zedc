@@ -4,13 +4,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+
 use zed_intern::Interner;
 use zed_opt::rc_specialize::{RcSpecConfig, RcSpecError, RcSpecResult, specialize_rc_ownership};
 use zed_verify::{
     build_memory_plan_cert, find_multi_use_unique_values, verify_memory_plan_cert,
     verify_rc_spec_cert,
 };
-use zed_zir::{AliasClass, ModuleRcPlan, ZirModule, plan_static_memory};
+use zed_zir::{
+    AliasClass, ModuleRcPlan, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
+    plan_static_memory,
+};
 
 use super::{MiddleEndReport, validate_and_plan_rc};
 use crate::DriverError;
@@ -53,6 +58,7 @@ pub fn run_ump_rc_spec_pass_with(
         return Ok(false);
     }
     downgrade_conflicting_unique_in_place(opt);
+    canonicalize_region_node_orders(opt);
     let out = match spec_fn(opt, interner, &RcSpecConfig::release()) {
         Ok(v) => v,
         Err(e) => {
@@ -152,3 +158,257 @@ fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) {
             .map(|ef| ef.alias = AliasClass::Shared);
     }
 }
+
+/// Canonicalizes every region's `nodes` slice into a valid topological order
+/// (respecting both direct intra-region edges and nested control-region captures)
+/// in `O(|R| + |N| + |E|)` time, skipping already-ordered regions with zero
+/// graph allocations.
+fn canonicalize_region_node_orders(module: &mut ZirModule) {
+    let r_count = module.regions.len();
+    if r_count == 0 {
+        return;
+    }
+    let mut local_pos = vec![u32::MAX; module.nodes.len()];
+    for (_, reg) in module.regions.iter_enumerated() {
+        for (pos, &nid) in reg.nodes.iter().enumerate() {
+            if let Some(slot) = local_pos.get_mut(nid.0 as usize) {
+                *slot = u32::try_from(pos).unwrap_or(u32::MAX);
+            }
+        }
+    }
+    let capture_edges = collect_capture_edges(module, r_count);
+    let mut updates: Vec<(RegionId, Vec<NodeId>)> = Vec::new();
+    for (rid, reg) in module.regions.iter_enumerated() {
+        if let Some(sorted) = topo_sort_region_if_needed(
+            module,
+            rid,
+            &reg.nodes,
+            &capture_edges[rid.0 as usize],
+            &local_pos,
+        ) {
+            updates.push((rid, sorted));
+        }
+    }
+    for (rid, sorted) in updates {
+        let _ = module.regions.get_mut(rid).map(|r| r.nodes = sorted);
+    }
+}
+
+struct CaptureFrame {
+    rid: RegionId,
+    child_idx: usize,
+    active_ctrl: bool,
+}
+
+fn collect_capture_edges(module: &ZirModule, r_count: usize) -> Vec<Vec<(NodeId, NodeId)>> {
+    let mut child_links: Vec<Vec<(NodeId, RegionId)>> = vec![Vec::new(); r_count];
+    let mut has_parent = vec![false; r_count];
+    let mut tmp = Vec::new();
+    for (rid, reg) in module.regions.iter_enumerated() {
+        for &nid in &reg.nodes {
+            if let Some(node) = module.nodes.get(nid) {
+                tmp.clear();
+                push_child_regions(module, node.kind, &mut tmp);
+                for &child in &tmp {
+                    let c_idx = child.0 as usize;
+                    if c_idx < r_count {
+                        child_links[rid.0 as usize].push((nid, child));
+                        has_parent[c_idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut capture_edges: Vec<Vec<(NodeId, NodeId)>> = vec![Vec::new(); r_count];
+    let mut active_owner = vec![u32::MAX; r_count];
+    let mut visited = vec![false; r_count];
+    let mut stack: Vec<CaptureFrame> = Vec::new();
+    for root_idx in 0..r_count {
+        if has_parent[root_idx] || visited[root_idx] {
+            continue;
+        }
+        let root_rid = RegionId(u32::try_from(root_idx).unwrap_or(u32::MAX));
+        visited[root_idx] = true;
+        stack.push(CaptureFrame {
+            rid: root_rid,
+            child_idx: 0,
+            active_ctrl: false,
+        });
+        while let Some(top) = stack.last_mut() {
+            let r_idx = top.rid.0 as usize;
+            if top.active_ctrl {
+                active_owner[r_idx] = u32::MAX;
+                top.active_ctrl = false;
+            }
+            if top.child_idx < child_links[r_idx].len() {
+                let (ctrl_nid, child_rid) = child_links[r_idx][top.child_idx];
+                top.child_idx += 1;
+                let c_idx = child_rid.0 as usize;
+                if visited[c_idx] {
+                    continue;
+                }
+                visited[c_idx] = true;
+                active_owner[r_idx] = ctrl_nid.0;
+                top.active_ctrl = true;
+                record_region_outer_uses(module, child_rid, &active_owner, &mut capture_edges);
+                stack.push(CaptureFrame {
+                    rid: child_rid,
+                    child_idx: 0,
+                    active_ctrl: false,
+                });
+            } else {
+                stack.pop();
+            }
+        }
+    }
+    capture_edges
+}
+
+fn push_child_regions(module: &ZirModule, kind: NodeKind, out: &mut Vec<RegionId>) {
+    match kind {
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => out.push(body),
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => out.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[])),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            out.push(body);
+            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                out.push(arm.handler);
+            }
+            if let Some(def) = default_arm {
+                out.push(def);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_region_outer_uses(
+    module: &ZirModule,
+    rid: RegionId,
+    active_owner: &[u32],
+    capture_edges: &mut [Vec<(NodeId, NodeId)>],
+) {
+    let Some(reg) = module.regions.get(rid) else {
+        return;
+    };
+    for &nid in &reg.nodes {
+        for &vid in module.node_inputs(nid).unwrap_or(&[]) {
+            record_outer_val_edge(module, rid, vid, active_owner, capture_edges);
+        }
+    }
+    for &vid in &reg.results {
+        record_outer_val_edge(module, rid, vid, active_owner, capture_edges);
+    }
+}
+
+fn record_outer_val_edge(
+    module: &ZirModule,
+    use_rid: RegionId,
+    vid: ValueId,
+    active_owner: &[u32],
+    capture_edges: &mut [Vec<(NodeId, NodeId)>],
+) {
+    let Some(vdef) = module.values.get(vid) else {
+        return;
+    };
+    if vdef.region == use_rid {
+        return;
+    }
+    let ValueOrigin::NodeOutput { node: src_nid, .. } = vdef.origin else {
+        return;
+    };
+    let def_idx = vdef.region.0 as usize;
+    if let Some(&owner_raw) = active_owner.get(def_idx)
+        && owner_raw != u32::MAX
+    {
+        capture_edges[def_idx].push((src_nid, NodeId(owner_raw)));
+    }
+}
+
+fn topo_sort_region_if_needed(
+    module: &ZirModule,
+    rid: RegionId,
+    nodes: &[NodeId],
+    capture_edges: &[(NodeId, NodeId)],
+    local_pos: &[u32],
+) -> Option<Vec<NodeId>> {
+    let n = nodes.len();
+    if n <= 1 {
+        return None;
+    }
+    let mut ordered = true;
+    for_each_intra_edge(module, rid, nodes, capture_edges, local_pos, |src, dst| {
+        ordered &= src < dst;
+    });
+    if ordered {
+        return None;
+    }
+    let mut indeg = vec![0usize; n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for_each_intra_edge(module, rid, nodes, capture_edges, local_pos, |src, dst| {
+        succs[src].push(dst);
+        indeg[dst] += 1;
+    });
+    let mut queue: VecDeque<usize> = indeg
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &d)| (d == 0).then_some(idx))
+        .collect();
+    let mut sorted = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        sorted.push(nodes[u]);
+        for &v in &succs[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    (sorted.len() == n).then_some(sorted)
+}
+
+fn for_each_intra_edge(
+    module: &ZirModule,
+    rid: RegionId,
+    nodes: &[NodeId],
+    capture_edges: &[(NodeId, NodeId)],
+    local_pos: &[u32],
+    mut f: impl FnMut(usize, usize),
+) {
+    for (dst_pos, &nid) in nodes.iter().enumerate() {
+        for &vid in module.node_inputs(nid).unwrap_or(&[]) {
+            if let Some(vdef) = module.values.get(vid)
+                && vdef.region == rid
+                && let ValueOrigin::NodeOutput { node: src_nid, .. } = vdef.origin
+                && let Some(&src_raw) = local_pos.get(src_nid.0 as usize)
+                && src_raw != u32::MAX
+                && (src_raw as usize) != dst_pos
+            {
+                f(src_raw as usize, dst_pos);
+            }
+        }
+    }
+    for &(src_nid, dst_nid) in capture_edges {
+        if let (Some(&s), Some(&d)) = (
+            local_pos.get(src_nid.0 as usize),
+            local_pos.get(dst_nid.0 as usize),
+        ) && s != u32::MAX
+            && d != u32::MAX
+            && s != d
+        {
+            f(s as usize, d as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "ump_rc_spec_pass_tests.rs"]
+mod tests;
