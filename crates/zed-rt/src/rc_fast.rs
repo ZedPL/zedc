@@ -368,6 +368,32 @@ mod tests {
             tptr.as_ref().refcount.store(1, Ordering::Relaxed);
         }
         heap.dec_rc_inner(tup).expect("cleanup tuple");
+
+        // High non-atomic RC (>= FAST_RC_CEIL, < RC_COUNT_MASK - 1) increments via Done,
+        // and non-scalar Tuple2 slab returns Slow on rc==1.
+        let live_before = heap.live_objects();
+        let s = heap.alloc_rope_str("heap-child-for-tuple2").expect("str");
+        let t_heap = heap
+            .alloc_tuple_inner(&[s, crate::Word::int(1)])
+            .expect("tup heap");
+        let th_ptr = RtHeap::ptr_of(t_heap).expect("th_ptr");
+        #[expect(unsafe_code, reason = "unit test high non-atomic rc check")]
+        // SAFETY: `th_ptr` is an exclusively owned live heap header in this test.
+        unsafe {
+            th_ptr
+                .as_ref()
+                .refcount
+                .store(1u64 << 62, Ordering::Relaxed);
+            assert!(matches!(try_inc_rc_fast(th_ptr), FastInc::Done));
+            th_ptr.as_ref().refcount.store(1, Ordering::Relaxed);
+        }
+        assert!(matches!(
+            try_dec_rc_fast(&mut heap.flat_slab, th_ptr),
+            FastDec::Slow
+        ));
+        heap.dec_rc_inner(t_heap).expect("cleanup t_heap");
+        heap.dec_rc_inner(s).expect("cleanup s");
+        assert_eq!(heap.live_objects(), live_before);
     }
 
     #[test]
