@@ -163,4 +163,44 @@ fn obj_emit_main_helpers_cover_port_selection_slim_scalar_and_missing_entry() {
         select_aot_runner(&cfg, pure_slim, false, true),
         "zed_aot_run"
     );
+    let mut cfg_log = cfg.clone();
+    cfg_log.port_caps.log = true;
+    let log_flags = MainShimFlags {
+        has_foreign_imports: false,
+        uses_ports: true,
+        ports_stdout_stderr_only: false,
+        ret_is_slim_scalar: true,
+    };
+    assert_eq!(
+        select_aot_runner(&cfg_log, log_flags, false, false),
+        "zed_aot_run"
+    );
+    let foreign_flags = MainShimFlags {
+        has_foreign_imports: true,
+        ..pure_slim
+    };
+    assert_eq!(
+        select_aot_runner(&cfg, foreign_flags, false, false),
+        "zed_aot_run"
+    );
+    let mut cfg_stdout = cfg.clone();
+    cfg_stdout.port_caps.stdout = true;
+    assert_eq!(
+        select_aot_runner(&cfg_stdout, log_flags, false, false),
+        "zed_aot_run_stdout_imm"
+    );
+    let mut cfg_stdin = cfg.clone();
+    cfg_stdin.port_caps.stdin = true;
+    assert_eq!(
+        select_aot_runner(&cfg_stdin, log_flags, false, false),
+        "zed_aot_run_scalar"
+    );
+
+    // 5. `emit_module_object` with `entry = None` -> `MissingEntry` arm in `emit_main_shim_if_requested`.
+    let mut m_no_entry = m_u;
+    m_no_entry.entry = None;
+    let rc_no_entry = zed_zir::plan_module_rc(&m_no_entry).expect("rc");
+    let res_no_entry =
+        crate::obj_emit::emit_module_object(&m_no_entry, &rc_no_entry, None, Some(&it), &cfg);
+    assert!(matches!(res_no_entry, Err(CodegenError::MissingEntry)));
 }
