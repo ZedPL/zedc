@@ -1,20 +1,39 @@
 //! Single-header non-atomic and atomic RC fast paths (`Wave O32c` + Wave 3 P0 Fix #4).
 //!
 //! Mirrors: crates/zed-rt/src/rc_fast.rs
+//!
+//! ## Architecture & Invariants
+//! - Fast-path non-atomic increments cover both the primary range `1 <= raw < FAST_RC_CEIL` (`1 << 62`) and
+//!   the high non-atomic range `FAST_RC_CEIL <= raw < RC_COUNT_MASK - 1` (excluding `DEAD_SLAB_FLAG`,
+//!   `REGION_ARENA_FLAG`, `RC_REGION_ARENA`, `RC_COUNT_MASK - 1` overflow guard, `RC_ATOMIC_BIT`, and
+//!   `RC_FRAME_IMMORTAL`).
+//! - Dead nodes sitting in `FlatSlab` carry `DEAD_SLAB_FLAG` (`0x2000`) and store a bit-62 tagged intrusive
+//!   `next` pointer in `hdr.refcount` (`DEAD_SLAB_LINK_BIT` / `DEAD_SLAB_NONE_RAW`) so inline fast paths
+//!   always fall through and fail closed with `dead_slab_uaf_err()`.
 
-import rt.heap_raw.{RtHeap, heap_slot_at_known_address, heap_slot_get, heap_slot_set, object_layout};
+import rt.heap_raw.{
+    RtHeap,
+    heap_empty_slot,
+    heap_slot_at_known_address,
+    heap_slot_get,
+    heap_slot_set,
+    object_layout,
+    rt_stats_zero,
+};
 import rt.heap_tags.{
     RtError,
     obj_tag_bytes_buf,
     obj_tag_flat_f64,
     obj_tag_flat_i64,
     obj_tag_rope_leaf,
+    rc_atomic_bit,
+    rc_count_mask,
     rc_frame_immortal,
     rt_err_ref_count,
 };
 import rt.iter_drop_raw.{dealloc_dead_node, rc_is_atomic};
 
-/// Grouped integer constants for `rc_fast` (Wave 3: `DEAD_SLAB_FLAG = 0x2000`, bit-62 tagged links, and
+/// Grouped integer constants for `rc_fast` (`DEAD_SLAB_FLAG = 0x2000`, bit-62 tagged dead links, and
 /// `FAST_RC_CEIL = 1 << 62`).
 local RC_FAST_CFG = {
     #regionArenaFlag -> 2,
@@ -53,40 +72,69 @@ fast_rc_ceil() -> int = FAST_RC_CEIL;
 /// Canonical fail-closed error returned when any RC operation touches a `DEAD_SLAB_FLAG` node.
 dead_slab_uaf_err() -> RtError = rt_err_ref_count("double free detected (FlatSlab dead node)");
 
-/// Outcome of `try_inc_rc_fast`.
+/// Outcome of [try_inc_rc_fast].
 type FastInc = #done(RtHeap) | #arena | #slow(int);
 
-/// Outcome of `try_dec_rc_fast`.
+/// Outcome of [try_dec_rc_fast].
 type FastDec = #done(RtHeap) | #freedLeaf(RtHeap, int) | #arena | #slow;
 
-/// Extended Wave 3 outcome of `try_inc_rc_fast_v2` distinguishing `#deadSlab` from `#arena`.
+/// Extended Wave 3 outcome of [try_inc_rc_fast_v2] distinguishing `#deadSlab` from `#arena`.
 type FastIncV2 = #done(RtHeap) | #arena | #deadSlab | #slow(int);
 
-/// Extended Wave 3 outcome of `try_dec_rc_fast_v2` distinguishing `#deadSlab` from `#arena`.
+/// Extended Wave 3 outcome of [try_dec_rc_fast_v2] distinguishing `#deadSlab` from `#arena`.
 type FastDecV2 = #done(RtHeap) | #freedLeaf(RtHeap, int) | #arena | #deadSlab | #slow;
 
 /// Returns `true` iff [tag] is a scalar-only leaf recyclable without child traversal.
+///
+/// ## Params
+/// - [tag]: Runtime object tag discriminant.
+///
+/// ## Returns
+/// `true` for `FlatI64`, `FlatF64`, `BytesBuf`, and `RopeLeaf`.
 is_scalar_leaf_tag(tag: int) -> bool = tag == obj_tag_flat_i64()
     || tag == obj_tag_flat_f64()
     || tag == obj_tag_bytes_buf()
     || tag == obj_tag_rope_leaf();
 
 /// Returns `true` iff [flags] has `DEAD_SLAB_FLAG` (`0x2000`) set.
+///
+/// ## Params
+/// - [flags]: Header `flags` bitmask.
+///
+/// ## Returns
+/// `true` when the dead-slab bit is active.
 is_dead_slab_header(flags: int) -> bool = bitAnd(flags, DEAD_SLAB_FLAG) != 0;
 
 /// Returns `true` iff header [flags] or [raw] refcount mark a `RegionArena` object.
+///
+/// ## Params
+/// - [flags]: Header `flags` bitmask.
+/// - [raw]: Raw 64-bit header refcount word.
+///
+/// ## Returns
+/// `true` when the header belongs to a bump `RegionArena`.
 is_arena_header_pub(flags: int, raw: int) -> bool {
     arena_rc = rc_frame_immortal() - RC_FAST_CFG[#rcRegionArenaDelta];
     bitAnd(flags, RC_FAST_CFG[#regionArenaFlag]) != 0 || raw == arena_rc
 }
 
-/// Internal alias for `is_arena_header_pub`.
+/// Internal alias for [is_arena_header_pub].
 local is_arena_header(flags: int, raw: int) -> bool = is_arena_header_pub(flags, raw);
 
 /// Marks dead slot [addr] with `DEAD_SLAB_FLAG = 0x2000` and links [head] with bit-62 set at offset 0
-/// (`hdr.refcount`) so inline RC fast paths (`rc - 1 < (1 << 62) - 2`) always fall through to slow path.
+/// (`hdr.refcount`) so inline RC fast paths (`rc - 2 < (1 << 62) - 2`) always fall through to slow path.
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [head]: Current bucket freelist head address (`0` when empty).
+/// - [len]: Current bucket freelist length.
+/// - [addr]: Live slot address transitioning to dead-in-slab.
+///
+/// ## Returns
+/// Updated `(heap, new_head, new_len)`.
 slab_push_dead(heap: RtHeap, head: int, len: int, addr: int) -> (RtHeap, int, int) {
     slot = heap_slot_at_known_address(heap, addr);
+    // Bit-62 tag ensures offset-0 intrusive link never resembles a live fast-path refcount.
     encoded = if head == 0 then DEAD_SLAB_NONE_RAW else bitOr(head, DEAD_SLAB_LINK_BIT);
     nhdr = slot.hdr with { flags = bitOr(slot.hdr.flags, DEAD_SLAB_FLAG), refcount = encoded };
     h2 = heap_slot_set(heap, addr, slot with { hdr = nhdr, next_dead = encoded });
@@ -94,6 +142,14 @@ slab_push_dead(heap: RtHeap, head: int, len: int, addr: int) -> (RtHeap, int, in
 }
 
 /// Unlinks and returns `(addr_or_zero, next_head, next_len)` from a bit-62 tagged `FlatSlab` bucket.
+///
+/// ## Params
+/// - [heap]: Borrowed `RtHeap`.
+/// - [head]: Current bucket freelist head address (`0` when empty).
+/// - [len]: Current bucket freelist length.
+///
+/// ## Returns
+/// `(popped_addr_or_zero, next_head, next_len)`.
 slab_pop_dead(heap: RtHeap, head: int, len: int) -> (int, int, int) {
     if head == 0 { (0, 0, len) } else {
         slot = heap_slot_at_known_address(heap, head);
@@ -105,22 +161,46 @@ slab_pop_dead(heap: RtHeap, head: int, len: int) -> (int, int, int) {
 }
 
 /// Extended single-header non-atomic RC increment fast path returning `#deadSlab` on `DEAD_SLAB_FLAG`.
+///
+/// Mirrors `crates/zed-rt/src/rc_fast.rs::try_inc_rc_fast`: covers both the primary fast range
+/// `1 <= raw < FAST_RC_CEIL` (`raw.wrapping_sub(1) < FAST_RC_CEIL - 1`) and the high non-atomic range
+/// `FAST_RC_CEIL <= raw < RC_COUNT_MASK - 1` after ruling out dead-slab and arena headers.
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [addr]: Heap slot address.
+///
+/// ## Returns
+/// [FastIncV2] outcome or `RtError` if [addr] is invalid.
 try_inc_rc_fast_v2(heap: RtHeap, addr: int) -> FastIncV2 | RtError = match heap_slot_get(heap, addr) {
     #rtErr(e) -> #rtErr(e),
     slot -> {
         raw = slot.hdr.refcount;
         flags = slot.hdr.flags;
         special = bitOr(RC_FAST_CFG[#regionArenaFlag], DEAD_SLAB_FLAG);
-        if bitAnd(flags, special) == 0 && raw >= RC_FAST_CFG[#fastDecMinLive] && raw < FAST_RC_CEIL - 1 {
+        // Primary fast path: `1 <= raw < FAST_RC_CEIL` matches `raw.wrapping_sub(1) < FAST_RC_CEIL - 1`.
+        if bitAnd(flags, special) == 0 && raw >= RC_FAST_CFG[#fastDecMinLive] && raw < FAST_RC_CEIL {
             nhdr = slot.hdr with { refcount = raw + 1 };
             #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
         } else if is_dead_slab_header(flags) { #deadSlab } else if is_arena_header(flags, raw) {
             #arena
+        } else if raw >= FAST_RC_CEIL && raw < rc_count_mask() - 1 {
+            // High non-atomic refcount in `[FAST_RC_CEIL, RC_COUNT_MASK - 1)`: safe to increment in-place
+            // without tripping the `RC_COUNT_MASK - 1` overflow guard or `RC_ATOMIC_BIT`.
+            nhdr = slot.hdr with { refcount = raw + 1 };
+            #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
         } else { #slow(raw) }
     },
 };
 
 /// Single-header non-atomic RC increment fast path on slot [addr].
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [addr]: Heap slot address.
+///
+/// ## Returns
+/// [FastInc] outcome, or `RtError` on invalid address or `DEAD_SLAB_FLAG` UAF.
 try_inc_rc_fast(heap: RtHeap, addr: int) -> FastInc | RtError = match try_inc_rc_fast_v2(heap, addr) {
     #rtErr(e) -> #rtErr(e),
     #done(h2) -> #done(h2),
@@ -130,12 +210,20 @@ try_inc_rc_fast(heap: RtHeap, addr: int) -> FastInc | RtError = match try_inc_rc
 };
 
 /// Extended single-header non-atomic RC decrement fast path returning `#deadSlab` on `DEAD_SLAB_FLAG`.
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [addr]: Heap slot address.
+///
+/// ## Returns
+/// [FastDecV2] outcome or `RtError` if [addr] is invalid.
 try_dec_rc_fast_v2(heap: RtHeap, addr: int) -> FastDecV2 | RtError = match heap_slot_get(heap, addr) {
     #rtErr(e) -> #rtErr(e),
     slot -> {
         raw = slot.hdr.refcount;
         flags = slot.hdr.flags;
         special = bitOr(RC_FAST_CFG[#regionArenaFlag], DEAD_SLAB_FLAG);
+        // Primary fast path: `2 <= raw < FAST_RC_CEIL` matches `raw.wrapping_sub(2) < FAST_RC_CEIL - 2`.
         if bitAnd(flags, special) == 0 && raw > RC_FAST_CFG[#fastDecMinLive] && raw < FAST_RC_CEIL {
             nhdr = slot.hdr with { refcount = raw - 1 };
             #done(heap_slot_set(heap, addr, slot with { hdr = nhdr }))
@@ -156,6 +244,13 @@ try_dec_rc_fast_v2(heap: RtHeap, addr: int) -> FastDecV2 | RtError = match heap_
 };
 
 /// Single-header non-atomic RC decrement and scalar-leaf direct reclaim fast path.
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [addr]: Heap slot address.
+///
+/// ## Returns
+/// [FastDec] outcome, or `RtError` on invalid address or `DEAD_SLAB_FLAG` UAF.
 try_dec_rc_fast(heap: RtHeap, addr: int) -> FastDec | RtError = match try_dec_rc_fast_v2(heap, addr) {
     #rtErr(e) -> #rtErr(e),
     #done(h2) -> #done(h2),
@@ -167,6 +262,13 @@ try_dec_rc_fast(heap: RtHeap, addr: int) -> FastDec | RtError = match try_dec_rc
 
 /// Fast-path decrement for `dec_rc_atomic`: handles immortal and live shared non-atomic headers while
 /// excluding `REGION_ARENA_FLAG | DEAD_SLAB_FLAG`.
+///
+/// ## Params
+/// - [heap]: Owned `RtHeap`.
+/// - [addr]: Heap slot address.
+///
+/// ## Returns
+/// `(handled, updated_heap)` or `RtError` on invalid address.
 try_dec_rc_atomic_fast(heap: RtHeap, addr: int) -> (bool, RtHeap) | RtError = match heap_slot_get(
     heap,
     addr,
@@ -184,3 +286,72 @@ try_dec_rc_atomic_fast(heap: RtHeap, addr: int) -> (bool, RtHeap) | RtError = ma
         } else { (false, heap) }
     },
 };
+
+/// Constructs a single-slot test `RtHeap` with header `(refcount, flags)`.
+local mk_rc_test_heap(refcount: int, flags: int) -> RtHeap {
+    base = heap_empty_slot();
+    slot = base with { alive = true, hdr = base.hdr with { refcount = refcount, flags = flags } };
+    RtHeap(
+        heap_id: 1,
+        next_heap_id: 2,
+        slots: [slot],
+        free_list: [],
+        stats: rt_stats_zero(),
+        has_max_live_bytes: false,
+        max_live_bytes: 0,
+        atomic_freed_objects: 0,
+        atomic_freed_bytes: 0,
+        retire_head: 0,
+        retire_len: 0,
+        retire_quantum: 0,
+    )
+}
+
+/// Verifies `try_inc_rc_fast_v2` returns `#done` with `refcount == want_rc` for `(rc, flags)`.
+local check_inc_done(rc: int, flags: int, want_rc: int) -> bool {
+    h0 = mk_rc_test_heap(rc, flags);
+    match try_inc_rc_fast_v2(h0, 1) {
+        #done(h1) -> heap_slot_at_known_address(h1, 1).hdr.refcount == want_rc,
+        #arena -> false,
+        #deadSlab -> false,
+        #slow(_) -> false,
+        #rtErr(_) -> false,
+    }
+}
+
+/// Verifies `try_inc_rc_fast_v2` parity across primary, high non-atomic, overflow, atomic, dead, and arena
+/// refcount boundaries matching `crates/zed-rt/src/rc_fast.rs`.
+local rc_fast_high_non_atomic_parity_test() -> bool {
+    ok_primary = check_inc_done(1, 0, 2) && check_inc_done(FAST_RC_CEIL - 1, 0, FAST_RC_CEIL);
+    ok_high = check_inc_done(FAST_RC_CEIL, 0, FAST_RC_CEIL + 1)
+        && check_inc_done(rc_count_mask() - 2, 0, rc_count_mask() - 1);
+    ok_overflow = match try_inc_rc_fast_v2(mk_rc_test_heap(rc_count_mask() - 1, 0), 1) {
+        #slow(r) -> r == rc_count_mask() - 1,
+        #done(_) -> false,
+        #arena -> false,
+        #deadSlab -> false,
+        #rtErr(_) -> false,
+    };
+    ok_atomic = match try_inc_rc_fast_v2(mk_rc_test_heap(bitOr(rc_atomic_bit(), 2), 0), 1) {
+        #slow(_) -> true,
+        #done(_) -> false,
+        #arena -> false,
+        #deadSlab -> false,
+        #rtErr(_) -> false,
+    };
+    ok_dead = match try_inc_rc_fast_v2(mk_rc_test_heap(FAST_RC_CEIL, DEAD_SLAB_FLAG), 1) {
+        #deadSlab -> true,
+        #done(_) -> false,
+        #arena -> false,
+        #slow(_) -> false,
+        #rtErr(_) -> false,
+    };
+    ok_arena = match try_inc_rc_fast_v2(mk_rc_test_heap(rc_frame_immortal() - 1, 0), 1) {
+        #arena -> true,
+        #done(_) -> false,
+        #deadSlab -> false,
+        #slow(_) -> false,
+        #rtErr(_) -> false,
+    };
+    ok_primary && ok_high && ok_overflow && ok_atomic && ok_dead && ok_arena
+} test { rc_fast_high_non_atomic_parity_test() -> true }

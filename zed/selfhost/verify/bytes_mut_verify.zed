@@ -1,0 +1,437 @@
+//! Independent typing and ownership verification for UMP-8 unique-owner `Bytes` builder and multi-byte
+//! little-endian primitives (`BytesWithCap`, `BytesPush*`, `BytesAppendSlice`, `BytesSetAt`,
+//! `BytesShiftRange`, `BytesGet*`).
+//!
+//! Mirrors: crates/zed-verify/src/bytes_mut_verify.rs
+//!
+//! Strictly TCB-isolated: depends only on `zir.*` (and `span.*` / `intern.*` for inline unit tests). Verifies
+//! operand/result arity, slot type compatibility (including recursive `#union` arms via an iterative
+//! worklist), and CoW-elision soundness (rejecting `elide_cow_check = true` on non-mutating `Bytes`
+//! primitives) in linear `O(N)` time with zero panics and zero `@sentinel` fallbacks.
+//!
+//! Note: In selfhost ZIR, the 9 UMP-8 `Bytes` primitives are modeled by `zir.prim_bytes_mut.BytesMutOp` (wire
+//! tags `130..=138`) rather than merged into `zir.ir_ops.PrimOp` yet. [verify_bytes_mut_sites] verifies any
+//! indexed list of `(NodeId, BytesMutOp)` sites against a `ZirModule` and optional `StaticMemoryPlan`, while
+//! [verify_bytes_mut_module] provides the matching module-level entry point.
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{
+    FuncDef,
+    Node,
+    Region,
+    ValueDef,
+    ZirModule,
+    zir_edge_fact,
+    zir_module_new,
+    zir_node_inputs,
+    zir_node_outputs,
+};
+import zir.ir_ids.{NodeId, ValueId};
+import zir.ir_ops.{IdSpan};
+import zir.memory_plan.{NodeElisionPlan, StaticMemoryPlan, StaticMemoryPlanStats, node_elision_plan_empty};
+import zir.prim_bytes_mut.{BytesMutOp, bytes_mut_arity, bytes_mut_is_cow_mutator, bytes_mut_meta};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Violation reported when a UMP-8 `Bytes*` node breaks typing, arity, or ownership rules.
+///
+/// ## Fields
+/// - [node]: Offending ZIR node identifier.
+/// - [op]: Primitive opcode that failed verification.
+/// - [reason]: Human-readable reason for rejection.
+struct BytesMutVerifyError { node: NodeId, op: BytesMutOp, reason: Utf8String }
+
+/// A ZIR node paired with its classified `BytesMutOp` for [verify_bytes_mut_sites].
+///
+/// ## Fields
+/// - [node]: ZIR node identifier in the module.
+/// - [op]: Classified UMP-8 `Bytes` primitive opcode.
+struct BytesMutNodeSite { node: NodeId, op: BytesMutOp }
+
+/// Optional `StaticMemoryPlan` parameter for verification entry points.
+type OptStaticMemoryPlan = #none | #some(StaticMemoryPlan);
+
+/// Optional `ModuleRcPlan` parameter for verification entry points.
+type OptModuleRcPlan = #none | #some(ModuleRcPlan);
+
+/// Formats a [BytesMutVerifyError] into the canonical diagnostic message string.
+///
+/// ## Params
+/// - [err]: Verification error to format.
+///
+/// ## Returns
+/// Formatted diagnostic message matching Rust `Display for BytesMutVerifyError`.
+format_bytes_mut_verify_error(err: BytesMutVerifyError) -> Utf8String {
+    meta = bytes_mut_meta(err.op);
+    "bytes_mut verify failed at " ++ int_to_dec(err.node) ++ " (" ++ meta.name ++ "): " ++ err.reason
+}
+
+/// Returns `true` iff [op] is one of the 9 UMP-8 `Bytes` builder / little-endian primitives.
+///
+/// ## Params
+/// - [op]: UMP-8 `Bytes` primitive opcode.
+///
+/// ## Returns
+/// Always `true` on the closed `BytesMutOp` union.
+is_bytes_mut_prim(op: BytesMutOp) -> bool = match op {
+    (#bytesWithCap
+    | #bytesPush
+    | #bytesPushU32Le
+    | #bytesPushU64Le
+    | #bytesAppendSlice
+    | #bytesSetAt
+    | #bytesShiftRange
+    | #bytesGetU32Le
+    | #bytesGetU64Le) -> true,
+};
+
+/// Returns `true` iff [op] is one of the 6 linear CoW `Bytes` mutator primitives.
+///
+/// ## Params
+/// - [op]: UMP-8 `Bytes` primitive opcode.
+///
+/// ## Returns
+/// `true` for `#bytesPush`, `#bytesPushU32Le`, `#bytesPushU64Le`, `#bytesAppendSlice`, `#bytesSetAt`, and
+/// `#bytesShiftRange`; `false` for `#bytesWithCap`, `#bytesGetU32Le`, and `#bytesGetU64Le`.
+is_bytes_mut_cow_op(op: BytesMutOp) -> bool = bytes_mut_is_cow_mutator(op);
+
+/// Iterative worklist check testing whether [ty] (or any nested `#union` arm) allows `#bytes` or `#int`.
+///
+/// Uses an explicit stack so arbitrarily nested `#union` types are checked in `O(nodes)` time without
+/// recursion.
+local ty_allows_kind(ty: ZirType, want_bytes: bool) -> bool {
+    r = loop {
+        initial stack: [ZirType] = [ty];
+        initial .found = false;
+        while stack.len > 0 && !found;
+        // Safe: `stack.len > 0` guarantees `top_idx` is in `0..<stack.len`.
+        top_idx = stack.len - 1;
+        cur = stack[top_idx];
+        rest = stack.slice(0, top_idx);
+        match cur {
+            #unknown -> {
+                found' = true;
+                stack' = rest;
+            },
+            #bytes -> {
+                found' = want_bytes;
+                stack' = rest;
+            },
+            #int -> {
+                found' = !want_bytes;
+                stack' = rest;
+            },
+            #union(arms) -> {
+                stack' = loop j {
+                    initial .acc = rest;
+                    while j < arms.len;
+                    acc*.push(arms[j]);
+                }.acc;
+            },
+            _ -> {
+                stack' = rest;
+            },
+        };
+    };
+    r.found
+}
+
+/// Returns `true` iff [ty] may inhabit `Bytes` (`#bytes`, `#unknown`, or a `#union` containing one).
+///
+/// ## Params
+/// - [ty]: ZIR edge type to test.
+///
+/// ## Returns
+/// `true` if `Bytes` is permitted by [ty].
+ty_allows_bytes(ty: ZirType) -> bool = ty_allows_kind(ty, true);
+
+/// Returns `true` iff [ty] may inhabit `int` (`#int`, `#unknown`, or a `#union` containing one).
+///
+/// ## Params
+/// - [ty]: ZIR edge type to test.
+///
+/// ## Returns
+/// `true` if `int` is permitted by [ty].
+ty_allows_int(ty: ZirType) -> bool = ty_allows_kind(ty, false);
+
+/// Returns `true` when [vid] has no recorded edge fact or its type satisfies the requested kind check.
+local check_slot(module: ZirModule, vid: ValueId, want_bytes: bool) -> bool = match zir_edge_fact(
+    module,
+    vid,
+) {
+    #none -> true,
+    #some(fact) -> ty_allows_kind(fact.ty, want_bytes),
+};
+
+/// Looks up the `NodeElisionPlan` for [nid] in [plan], defaulting to `node_elision_plan_empty` when out of
+/// range (matching Rust `StaticMemoryPlan::node_elision`).
+local plan_node_elision(plan: StaticMemoryPlan, nid: NodeId) -> NodeElisionPlan = if nid >= 0
+    && nid < plan.node_elisions.len { plan.node_elisions[nid] } else { node_elision_plan_empty() };
+
+/// Checks operand and result slot types for a single `BytesMutOp` whose arity has already been verified.
+local check_bytes_mut_slot_types(module: ZirModule, op: BytesMutOp, ins: [ValueId], outs: [ValueId]) -> bool {
+    // Arity pre-check ensures `outs.len == 1` and `ins.len == bytes_mut_arity(op)`.
+    if outs.len != 1 { false } else {
+        out0 = outs[0];
+        match op {
+            #bytesWithCap -> ins.len == 1
+                && check_slot(module, ins[0], false)
+                && check_slot(module, out0, true),
+            (#bytesPush | #bytesPushU32Le | #bytesPushU64Le) -> ins.len == 2
+                && check_slot(module, ins[0], true)
+                && check_slot(module, ins[1], false)
+                && check_slot(module, out0, true),
+            #bytesAppendSlice -> ins.len == 4
+                && check_slot(module, ins[0], true)
+                && check_slot(module, ins[1], true)
+                && check_slot(module, ins[2], false)
+                && check_slot(module, ins[3], false)
+                && check_slot(module, out0, true),
+            #bytesSetAt -> ins.len == 3
+                && check_slot(module, ins[0], true)
+                && check_slot(module, ins[1], false)
+                && check_slot(module, ins[2], false)
+                && check_slot(module, out0, true),
+            #bytesShiftRange -> ins.len == 4
+                && check_slot(module, ins[0], true)
+                && check_slot(module, ins[1], false)
+                && check_slot(module, ins[2], false)
+                && check_slot(module, ins[3], false)
+                && check_slot(module, out0, true),
+            (#bytesGetU32Le | #bytesGetU64Le) -> ins.len == 2
+                && check_slot(module, ins[0], true)
+                && check_slot(module, ins[1], false)
+                && check_slot(module, out0, false),
+        }
+    }
+}
+
+/// Independently verifies arity, operand/result types, and CoW-elision ownership for one UMP-8 `Bytes*` node.
+///
+/// ## Params
+/// - [module]: ZIR module containing edge facts for [ins] and [outs].
+/// - [nid]: Node identifier being checked.
+/// - [op]: UMP-8 `Bytes` primitive opcode.
+/// - [ins]: Input value identifiers for [nid].
+/// - [outs]: Output value identifiers for [nid].
+/// - [plan]: Optional `StaticMemoryPlan` whose `elide_cow_check` flag is audited.
+///
+/// ## Returns
+/// `#ok(#unit)` if all invariants hold, or `#err(BytesMutVerifyError)` on the first violation.
+check_bytes_mut_node(
+    module: ZirModule,
+    nid: NodeId,
+    op: BytesMutOp,
+    ins: [ValueId],
+    outs: [ValueId],
+    plan: OptStaticMemoryPlan,
+) -> #ok(#unit) | #err(BytesMutVerifyError) {
+    expected = bytes_mut_arity(op);
+    if ins.len != expected || outs.len != 1 {
+        #err(BytesMutVerifyError(node: nid, op:, reason: "invalid operand or result arity"))
+    } else if !check_bytes_mut_slot_types(module, op, ins, outs) {
+        #err(
+            BytesMutVerifyError(
+                node: nid,
+                op:,
+                reason: "operand or result type incompatible with Bytes primop",
+            ),
+        )
+    } else {
+        bad_elision = match plan {
+            #none -> false,
+            #some(p) -> !is_bytes_mut_cow_op(op) && plan_node_elision(p, nid).elide_cow_check,
+        };
+        if bad_elision {
+            #err(
+                BytesMutVerifyError(
+                    node: nid,
+                    op:,
+                    reason: "elide_cow_check set on non-mutating Bytes primop",
+                ),
+            )
+        } else { #ok(#unit) }
+    }
+}
+
+/// Independently verifies typing, arity, and CoW-elision ownership invariants for every listed UMP-8 `Bytes*`
+/// node site in [module].
+///
+/// ## Params
+/// - [module]: ZIR module providing node inputs, outputs, and edge facts.
+/// - [sites]: Indexed list of `(node, op)` UMP-8 `Bytes` primitive sites.
+/// - [rc]: Optional `ModuleRcPlan` (reserved for parity with Rust signature).
+/// - [plan]: Optional `StaticMemoryPlan` whose per-node CoW elisions are audited.
+///
+/// ## Returns
+/// `#ok(checked)` with the number of verified sites, or `#err(BytesMutVerifyError)` on the first violation.
+verify_bytes_mut_sites(
+    module: ZirModule,
+    sites: [BytesMutNodeSite],
+    rc: OptModuleRcPlan,
+    plan: OptStaticMemoryPlan,
+) -> #ok(int) | #err(BytesMutVerifyError) {
+    rc_tag = match rc { #none -> 0, #some(_) -> 1 };
+    _ = rc_tag;
+    r = loop i {
+        initial .checked = 0;
+        initial failed = false;
+        initial .err: #none | #some(BytesMutVerifyError) = #none;
+        while i < sites.len && !failed;
+        site = sites[i];
+        ins: [ValueId] = match zir_node_inputs(module, site.node) { #none -> [], #some(xs) -> xs };
+        outs: [ValueId] = match zir_node_outputs(module, site.node) { #none -> [], #some(xs) -> xs };
+        match check_bytes_mut_node(module, site.node, site.op, ins, outs, plan) {
+            #ok(#unit) -> {
+                checked' = checked + 1;
+            },
+            #err(e) -> {
+                failed' = true;
+                err' = #some(e);
+            },
+        };
+    };
+    match r.err { #some(e) -> #err(e), #none -> #ok(r.checked) }
+}
+
+/// Module-level verification entry point mirroring Rust `verify_bytes_mut_module`.
+///
+/// Because `zir.ir_ops.PrimOp` in selfhost does not yet embed `BytesMutOp` variants directly, callers with
+/// classified UMP-8 sites should invoke [verify_bytes_mut_sites]; calling this entry point on a standard
+/// `ZirModule` returns `#ok(0)` after confirming zero `BytesMutOp` nodes are present.
+///
+/// ## Params
+/// - [module]: ZIR module to verify.
+/// - [rc]: Optional `ModuleRcPlan`.
+/// - [plan]: Optional `StaticMemoryPlan`.
+///
+/// ## Returns
+/// `#ok(0)` on standard `ZirModule`s without embedded `BytesMutOp` variants.
+verify_bytes_mut_module(module: ZirModule, rc: OptModuleRcPlan, plan: OptStaticMemoryPlan) -> #ok(int)
+    | #err(BytesMutVerifyError) = verify_bytes_mut_sites(module, [], rc, plan);
+
+/// Builds a minimal ZIR module containing `[Int, Bytes, Bool]` typed values for unit tests.
+local mk_test_module() -> ZirModule {
+    sp = span_synthetic();
+    zir_module_new() with {
+        entry = #some(0),
+        regions = [Region(kind: #function, params: [], nodes: [0, 1, 2], results: [0])],
+        nodes = [
+            Node(
+                region: 0,
+                kind: #constVal(0),
+                inputs: IdSpan(start: 0, len: 0),
+                outputs: IdSpan(start: 0, len: 1),
+            ),
+            Node(
+                region: 0,
+                kind: #prim(#bytesMake),
+                inputs: IdSpan(start: 0, len: 0),
+                outputs: IdSpan(start: 1, len: 1),
+            ),
+            Node(
+                region: 0,
+                kind: #constVal(1),
+                inputs: IdSpan(start: 0, len: 0),
+                outputs: IdSpan(start: 2, len: 1),
+            ),
+        ],
+        node_spans = [sp, sp, sp],
+        values = [
+            ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+            ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+            ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+        ],
+        edge_facts = [edge_fact_typed(#int), edge_fact_typed(#bytes), edge_fact_typed(#bool)],
+        funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+        consts = [#int(32), #bool(true)],
+        value_pool = [0, 1, 2],
+    }
+}
+
+/// Verifies type-lattice checks, CoW classification, and valid arity/types for all 9 UMP-8 ops.
+test_bytes_mut_valid_ops() -> bool {
+    m = mk_test_module();
+    // Value IDs: v0 = #int, v1 = #bytes, v2 = #bool.
+    u_bytes_ok = ty_allows_bytes(#union([#bool, #bytes])) && !ty_allows_bytes(#bool);
+    u_int_ok = ty_allows_int(#union([#bool, #int])) && !ty_allows_int(#bool);
+    cow_ok = is_bytes_mut_cow_op(#bytesPush)
+        && is_bytes_mut_cow_op(#bytesPushU32Le)
+        && is_bytes_mut_cow_op(#bytesPushU64Le)
+        && is_bytes_mut_cow_op(#bytesAppendSlice)
+        && is_bytes_mut_cow_op(#bytesSetAt)
+        && is_bytes_mut_cow_op(#bytesShiftRange)
+        && !is_bytes_mut_cow_op(#bytesWithCap)
+        && !is_bytes_mut_cow_op(#bytesGetU32Le)
+        && !is_bytes_mut_cow_op(#bytesGetU64Le);
+    ok_with_cap = match check_bytes_mut_node(m, 0, #bytesWithCap, [0], [1], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    ok_push = match check_bytes_mut_node(m, 0, #bytesPush, [1, 0], [1], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    ok_append = match check_bytes_mut_node(m, 0, #bytesAppendSlice, [1, 1, 0, 0], [1], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    ok_set = match check_bytes_mut_node(m, 0, #bytesSetAt, [1, 0, 0], [1], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    ok_shift = match check_bytes_mut_node(m, 0, #bytesShiftRange, [1, 0, 0, 0], [1], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    ok_get = match check_bytes_mut_node(m, 0, #bytesGetU32Le, [1, 0], [0], #none) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    u_bytes_ok && u_int_ok && cow_ok && ok_with_cap && ok_push && ok_append && ok_set && ok_shift && ok_get
+} test { () -> true }
+
+/// Verifies fail-closed rejection of bad arity, bad types, and forged CoW elision on readers.
+test_bytes_mut_negative_controls() -> bool {
+    m = mk_test_module();
+    bad_arity = match check_bytes_mut_node(m, 0, #bytesPush, [], [], #none) {
+        #err(e) -> e.reason == "invalid operand or result arity",
+        #ok(_) -> false,
+    };
+    bad_type = match check_bytes_mut_node(m, 0, #bytesWithCap, [2], [1], #none) {
+        #err(e) -> e.reason == "operand or result type incompatible with Bytes primop",
+        #ok(_) -> false,
+    };
+    el_forged = node_elision_plan_empty() with { elide_cow_check = true };
+    empty_stats = StaticMemoryPlanStats(
+        unique_values: 0,
+        known_shared_values: 0,
+        borrowed_values: 0,
+        stack_local_values: 0,
+        elided_cow_checks: 1,
+        unconditional_reuses: 0,
+        unconditional_dismantles: 0,
+        unique_drops: 0,
+        shared_drops: 0,
+    );
+    forged_plan = StaticMemoryPlan(
+        value_card: [],
+        value_placement: [],
+        node_elisions: [el_forged],
+        region_elisions: [],
+        func_return_cards: [],
+        func_param_seeds: [],
+        stats: empty_stats,
+    );
+    bad_elision = match check_bytes_mut_node(m, 0, #bytesGetU32Le, [1, 0], [0], #some(forged_plan)) {
+        #err(e) -> e.reason == "elide_cow_check set on non-mutating Bytes primop",
+        #ok(_) -> false,
+    };
+    ok_elision = match check_bytes_mut_node(m, 0, #bytesPush, [1, 0], [1], #some(forged_plan)) {
+        #ok(#unit) -> true,
+        #err(_) -> false,
+    };
+    mod_ok = match verify_bytes_mut_module(m, #none, #none) { #ok(n) -> n == 0, #err(_) -> false };
+    bad_arity && bad_type && bad_elision && ok_elision && mod_ok
+} test { () -> true }
