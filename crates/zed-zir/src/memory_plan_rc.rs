@@ -5,7 +5,7 @@
 
 use zed_ds::Id;
 
-use crate::ir::{RegionId, ValueId};
+use crate::ir::{NodeId, RegionId, ValueId};
 use crate::memory_plan::StaticCard;
 use crate::memory_plan_eval::Analyzer;
 use crate::memory_plan_ops::LiveState;
@@ -65,15 +65,19 @@ impl Analyzer<'_> {
                 }
                 RcOp::Restitute { value, .. } => {
                     self.stack_disqualified.insert(value.index());
-                    let mut st = self
-                        .live
-                        .get(value.index())
-                        .copied()
-                        .unwrap_or(LiveState::dynamic());
-                    st.escaped = true;
-                    st.exact_rc = 0;
-                    st.card = StaticCard::Dynamic;
-                    self.write_live(value, st);
+                    if !in_par && self.active_restituted_unique.contains(&(rid, value)) {
+                        self.define_val(value, LiveState::unique(None, false));
+                    } else {
+                        let mut st = self
+                            .live
+                            .get(value.index())
+                            .copied()
+                            .unwrap_or(LiveState::dynamic());
+                        st.escaped = true;
+                        st.exact_rc = 0;
+                        st.card = StaticCard::Dynamic;
+                        self.write_live(value, st);
+                    }
                 }
             }
         }
@@ -175,6 +179,8 @@ impl Analyzer<'_> {
         }
         let max_iters = if deep { 1 } else { 3 };
         let mut pass2 = Vec::new();
+        let prev_theta_body = self.theta_body_rid;
+        self.theta_body_rid = Some(body);
         self.theta_depth += 1;
         for iter in 0..max_iters {
             if iter == 2 {
@@ -197,6 +203,43 @@ impl Analyzer<'_> {
             *converged = next;
         }
         self.theta_depth -= 1;
+        self.theta_body_rid = prev_theta_body;
         pass2
+    }
+
+    pub(crate) fn activate_else_restituted_unique(
+        &mut self,
+        rid: RegionId,
+        eh_nid: NodeId,
+        in_cards: &[StaticCard],
+        in_par: bool,
+        in_theta: bool,
+    ) -> Vec<(RegionId, ValueId)> {
+        if in_par {
+            return Vec::new();
+        }
+        let mut added = Vec::new();
+        for site in self.outcome_disjoint.sites_for_else(eh_nid) {
+            if self.is_outer_in_theta(site.parent_value, rid, in_theta) {
+                continue;
+            }
+            let parent_unique = if let Some(k) = site.fwd_slot {
+                in_cards.get(k).copied().is_some_and(StaticCard::is_unique)
+            } else {
+                self.live
+                    .get(site.parent_value.index())
+                    .copied()
+                    .is_some_and(LiveState::is_provably_unique)
+            };
+            if parent_unique {
+                for &(hrid, hval, _) in &site.restituted_arms {
+                    added.push((hrid, hval));
+                }
+            }
+        }
+        for &key in &added {
+            self.active_restituted_unique.insert(key);
+        }
+        added
     }
 }

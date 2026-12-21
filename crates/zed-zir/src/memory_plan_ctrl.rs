@@ -5,7 +5,7 @@
 
 use zed_ds::Id;
 
-use crate::ir::{ApplyTarget, IdSpan, NodeKind, RegionId, ValueId};
+use crate::ir::{ApplyTarget, IdSpan, NodeId, NodeKind, RegionId, ValueId};
 use crate::memory_plan::classify::{
     allows_branch_drop_stack_local, is_fresh_unique_node_output, is_stack_local_eligible_node,
     propagate_reuse_stack_disqualifications,
@@ -25,6 +25,7 @@ impl Analyzer<'_> {
     pub(crate) fn eval_node_outputs(
         &mut self,
         rid: RegionId,
+        nid: NodeId,
         kind: NodeKind,
         ins: &[ValueId],
         outs: &[ValueId],
@@ -60,6 +61,8 @@ impl Analyzer<'_> {
                 default_arm,
             } => {
                 self.eval_else_outputs(
+                    rid,
+                    nid,
                     body,
                     arms,
                     default_arm,
@@ -360,6 +363,8 @@ impl Analyzer<'_> {
     )]
     fn eval_else_outputs(
         &mut self,
+        rid: RegionId,
+        eh_nid: NodeId,
         body: RegionId,
         arms: IdSpan,
         default_arm: Option<RegionId>,
@@ -369,6 +374,7 @@ impl Analyzer<'_> {
         in_crypto: bool,
         in_theta: bool,
     ) {
+        let added = self.activate_else_restituted_unique(rid, eh_nid, in_cards, in_par, in_theta);
         let mut touched = Vec::new();
         let mark_b = self.undo.len();
         let mut joined = self.eval_region(body, in_cards, in_par, in_crypto, in_theta);
@@ -394,6 +400,9 @@ impl Analyzer<'_> {
             for (oi, slot) in joined.iter_mut().enumerate() {
                 *slot = slot.join(dres.get(oi).copied().unwrap_or(StaticCard::Dynamic));
             }
+        }
+        for key in added {
+            self.active_restituted_unique.remove(&key);
         }
         self.demote_touched_outer(&touched, !in_par);
         for (oi, &ov) in outs.iter().enumerate() {

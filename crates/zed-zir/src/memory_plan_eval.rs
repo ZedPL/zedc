@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use zed_ds::{BitSet, DenseMap, Id};
 
 use crate::ir::{FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -20,6 +22,7 @@ use crate::memory_plan_ops::{
     clamp_param_seed, is_linear_cow_mutator, snapshot_input_cards, state_from_param_card,
     validate_observed_seeds,
 };
+use crate::rc::outcome_disjoint::{OutcomeDisjointPlan, analyze_outcome_disjoint};
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_model::{ModuleRcPlan, NodeRcOps};
 use crate::rc_plan::OwnershipMode;
@@ -43,6 +46,9 @@ pub(crate) struct Analyzer<'a> {
     pub(crate) stack_disqualified: BitSet,
     pub(crate) branch_consumed: Vec<bool>,
     pub(crate) theta_depth: u32,
+    pub(crate) theta_body_rid: Option<RegionId>,
+    pub(crate) outcome_disjoint: OutcomeDisjointPlan,
+    pub(crate) active_restituted_unique: BTreeSet<(RegionId, ValueId)>,
 }
 
 pub(crate) fn analyze_static_memory(
@@ -138,6 +144,9 @@ impl<'a> Analyzer<'a> {
             stack_disqualified: BitSet::with_capacity(nv),
             branch_consumed: vec![false; nv],
             theta_depth: 0,
+            theta_body_rid: None,
+            outcome_disjoint: analyze_outcome_disjoint(module, rc),
+            active_restituted_unique: BTreeSet::new(),
         }
     }
 
@@ -208,6 +217,8 @@ impl<'a> Analyzer<'a> {
         let nv = self.module.values.len();
         self.stack_disqualified = BitSet::with_capacity(nv);
         self.branch_consumed.fill(false);
+        self.theta_body_rid = None;
+        self.active_restituted_unique.clear();
     }
 
     pub(crate) fn write_live(&mut self, vid: ValueId, st: LiveState) {
@@ -248,7 +259,14 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(crate) fn is_outer_in_theta(&self, vid: ValueId, rid: RegionId, in_theta: bool) -> bool {
-        in_theta && self.module.values.get(vid).is_some_and(|d| d.region != rid)
+        if !in_theta {
+            return false;
+        }
+        let anchor = self.theta_body_rid.unwrap_or(rid);
+        self.module
+            .values
+            .get(vid)
+            .is_some_and(|d| !self.region_tree.is_ancestor(anchor, d.region))
     }
 
     pub(crate) fn eval_region(
@@ -392,6 +410,7 @@ impl<'a> Analyzer<'a> {
         self.consume_owned_inputs(node.kind, &ins, &outs, &nops.input_modes);
         self.eval_node_outputs(
             rid,
+            nid,
             node.kind,
             &ins,
             &outs,

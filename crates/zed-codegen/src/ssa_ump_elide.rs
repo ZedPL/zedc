@@ -48,6 +48,8 @@ pub struct UmpElisionStats {
     pub arena_allocs_lowered: usize,
     /// Number of `RcOp::Dup`/`RcOp::Drop` ops elided on `RegionArena` values.
     pub arena_rc_ops_elided: usize,
+    /// Number of outcome-disjoint `ElseHandle` restitution edges certified.
+    pub outcome_disjoint_verified: usize,
 }
 
 /// Paired bitmasks identifying `Unique` and `KnownShared` `RcOp::Drop` slots.
@@ -98,7 +100,7 @@ impl UmpLowerState {
         scalar: &crate::scalar_ret_lower::ScalarRetState,
         (mut plan, cert): (StaticMemoryPlan, &MemoryPlanCert),
     ) -> Result<Self, MemoryPlanCertError> {
-        verify_memory_plan_cert(zir, interner, rc, &plan, cert)?;
+        let audit = verify_memory_plan_cert(zir, interner, rc, &plan, cert)?;
         let stack = StackOriginTracker::build(zir, frame_index);
         let unique_dismantled_aggs =
             crate::ssa_lower_ext::ssa_ump_reuse::collect_unique_dismantled_aggs(zir, rc, &plan);
@@ -118,7 +120,10 @@ impl UmpLowerState {
             stack,
             unique_dismantled_aggs,
             arena,
-            stats: UmpElisionStats::default(),
+            stats: UmpElisionStats {
+                outcome_disjoint_verified: audit.outcome_disjoint_verified,
+                ..UmpElisionStats::default()
+            },
         })
     }
 

@@ -44,6 +44,7 @@ pub mod map_fuse_check;
 pub mod memory_plan_arena_check;
 mod memory_plan_arena_graph;
 pub mod memory_plan_check;
+pub mod outcome_disjoint_verify;
 pub mod par_fork_verify;
 pub mod proof_kernel;
 pub mod proof_replay;
@@ -181,6 +182,9 @@ pub use memory_plan_arena_check::{RegionArenaAuditReport, verify_region_arena_pl
 pub use memory_plan_check::{
     MEMORY_PLAN_CERT_HASH_TAG, MemoryPlanAuditReport, MemoryPlanCert, MemoryPlanCertError,
     build_memory_plan_cert, compute_memory_plan_cert_digest, verify_memory_plan_cert,
+};
+pub use outcome_disjoint_verify::{
+    OutcomeDisjointVerifyError, OutcomeDisjointVerifyReport, verify_outcome_disjoint_plan,
 };
 pub use par_fork_verify::{
     ParForkVerifyError, ParForkVerifyPolicy, ParForkVerifyReport, verify_par_fork_module,

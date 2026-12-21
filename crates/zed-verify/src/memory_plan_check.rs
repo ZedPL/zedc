@@ -24,6 +24,7 @@ use crate::fuse_check::find_multi_use_unique_values_with_rc;
 use crate::memory_plan_arena_check::{
     verify_region_arena_placements, verify_stack_local_placements,
 };
+use crate::outcome_disjoint_verify::{OutcomeDisjointVerifyError, verify_outcome_disjoint_plan};
 
 /// Domain-separation version tag for [`MemoryPlanCert`] BLAKE3 commitments.
 pub const MEMORY_PLAN_CERT_HASH_TAG: &str = "zed.verify.memory_plan_cert.v1";
@@ -59,6 +60,8 @@ pub struct MemoryPlanAuditReport {
     pub unique_drops_verified: usize,
     /// Certified non-freeing `rc >= 2` drops.
     pub shared_drops_verified: usize,
+    /// Certified outcome-disjoint `ElseHandle` restitution edges.
+    pub outcome_disjoint_verified: usize,
     /// Proof grade (`Grade::Proved` on successful verification).
     pub grade: Grade,
 }
@@ -72,6 +75,9 @@ pub enum MemoryPlanCertError {
     /// Underlying Perceus RC plan failed balance or soundness verification.
     #[error("RC plan failed balance verification during memory-plan check: {0}")]
     InvalidRcPlan(#[from] RcPlanError),
+    /// Outcome-disjoint restitution check failed.
+    #[error("outcome-disjoint restitution verification failed: {0}")]
+    OutcomeDisjoint(#[from] OutcomeDisjointVerifyError),
     /// Certificate digest commitment disagreed with the module or plan.
     #[error("memory-plan certificate commitment mismatch: {reason}")]
     CertMismatch {
@@ -234,7 +240,9 @@ pub fn verify_memory_plan_cert(
         })?;
     let _ = verify_stack_local_placements(module, rc_plan, plan)?;
     let arena_rep = verify_region_arena_placements(module, rc_plan, plan)?;
+    let od_rep = verify_outcome_disjoint_plan(module, rc_plan, Some(plan))?;
     let mut report = verify_value_claims(module, plan, &truth, arena_rep.verified_arena_values)?;
+    report.outcome_disjoint_verified = od_rep.edges_verified;
     verify_node_elisions(module, plan, &truth, &mut report)?;
     verify_region_elisions(module, plan, &truth, &mut report)?;
     verify_func_return_cards(module, plan, &truth)?;
@@ -282,6 +290,7 @@ fn verify_value_claims(
         unconditional_dismantles_verified: 0,
         unique_drops_verified: 0,
         shared_drops_verified: 0,
+        outcome_disjoint_verified: 0,
         grade: Grade::Proved,
     };
     for idx in 0..module.values.len() {

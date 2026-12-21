@@ -142,6 +142,8 @@ pub mod port_ops;
 pub mod pretty;
 mod prim_meta;
 mod prim_meta_ext;
+/// Perceus RC analysis extensions (including generalized Outcome-Disjoint Restitution).
+pub mod rc;
 mod rc_alias;
 /// Interprocedural and intra-region Perceus borrow inference (`O(V + E)`).
 pub mod rc_borrow;
@@ -356,6 +358,10 @@ pub use patch::{
     lower_splice_plan_to_zir, validate_patch_plan, validate_splice_plan,
 };
 pub use pretty::{format_module, format_summary, parse_module};
+pub use rc::outcome_disjoint::{
+    OutcomeDisjointPlan, OutcomeDisjointSite, OutcomeDisjointStats, OutcomeDisjointSummary,
+    analyze_outcome_disjoint, can_restitute_default_arm,
+};
 pub use rc_borrow::{BorrowPlan, infer_borrows};
 pub use rc_dismantle::{
     AggregateOwnershipLayout, FieldSlotInfo, SlotMask, compute_ownership_layout,

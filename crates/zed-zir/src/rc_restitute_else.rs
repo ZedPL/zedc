@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zed_intern::SymId;
 
 use crate::ir::{IdSpan, NodeId, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::rc::outcome_disjoint::can_restitute_default_arm;
 use crate::rc_borrow::BorrowPlan;
 use crate::rc_liveness::{LastUseSite, ModuleLiveness};
 use crate::rc_outcomes::ModuleOutcomes;
@@ -279,19 +280,11 @@ fn check_else_handlers_sound(
     let Some(def_rid) = ctx.default_arm else {
         return Some(DefaultRestitute::Dead);
     };
-    let mut first_uncaught: Option<SymId> = None;
-    let mut all_uncaught_ok = !unknown;
-    for atom in all_atoms {
-        if !ctx.arm_list.iter().any(|&(arm_a, _)| arm_a == atom) {
-            if first_uncaught.is_none() {
-                first_uncaught = Some(atom);
-            }
-            if !tag_set.contains(&atom) {
-                all_uncaught_ok = false;
-            }
-        }
-    }
-    let can_restitute_default = all_uncaught_ok && first_uncaught.is_some();
+    let covered: Vec<SymId> = ctx.arm_list.iter().map(|&(a, _)| a).collect();
+    let first_uncaught = all_atoms.iter().copied().find(|a| !covered.contains(a));
+    let atom_vec: Vec<SymId> = all_atoms.into_iter().collect();
+    let can_restitute_default =
+        first_uncaught.is_some() && can_restitute_default_arm(&atom_vec, unknown, &covered, tags);
     let default_is_dead = !unknown && first_uncaught.is_none();
     let all_tags_explicit = tags
         .iter()
