@@ -407,3 +407,81 @@ fn audit_s2_trivial_gamma_refuses_fallible_unknown_and_impure_predicates()
     }
     Ok(())
 }
+
+#[test]
+fn else_wrapped_parfold_over_map_not_hijacked_by_map_get_fusion() -> Result<(), zed_zir::ZirError> {
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType,
+        validate_module,
+    };
+
+    let sp = Span::synthetic();
+    let mut it = Interner::new();
+    let f_main = it.intern("main");
+    let nf = it.intern("notFound");
+    let empty = it.intern("empty");
+    let _ = nf;
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let fm = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let mut b = ModuleBuilder::new();
+    let (fid, root, ps) = b.begin_function(f_main, &[ParamSpec::new(fi.clone())], true, sp)?;
+    b.set_entry(fid);
+    let (_, z) = b.emit_const(root, ConstVal::Int(Int::from(0)), fi.clone(), sp)?;
+    let (_, m0) = b.emit_prim(root, PrimOp::MapMake, &[], fm.clone(), sp)?;
+    let (tb, tp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[
+            ParamSpec::new(fi.clone()),
+            ParamSpec::new(fm.clone()),
+            ParamSpec::new(fi.clone()),
+        ],
+    )?;
+    let (_, one) = b.emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)?;
+    let (_, val) = b.emit_prim(tb, PrimOp::Mul, &[tp[0], tp[0]], fi.clone(), sp)?;
+    let (_, m_next) = b.emit_prim(tb, PrimOp::MapSet, &[tp[1], tp[0], val], fm.clone(), sp)?;
+    let (_, i_next) = b.emit_prim(tb, PrimOp::Add, &[tp[0], one], fi.clone(), sp)?;
+    let (_, cond) = b.emit_prim(tb, PrimOp::Lt, &[i_next, tp[2]], fb, sp)?;
+    b.set_region_results(tb, &[cond, i_next, m_next, tp[2]])?;
+    let (_, t_outs) = b.emit_theta(root, tb, &[z, m0, ps[0]], &[fi.clone(), fm, fi.clone()], sp)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, pf_flags) = b.emit_const(eb, ConstVal::Int(Int::from(321)), fi.clone(), sp)?;
+    let (_, pf_out) = b.emit_prim(eb, PrimOp::ParFold, &[t_outs[1], pf_flags], fi.clone(), sp)?;
+    b.set_region_results(eb, &[pf_out])?;
+    let (eh, _) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(EdgeFact::typed(ZirType::Atom(Some(empty))))],
+    )?;
+    let (_, eh_z) = b.emit_const(eh, ConstVal::Int(Int::from(0)), fi.clone(), sp)?;
+    b.set_region_results(eh, &[eh_z])?;
+    let (_, eh_outs) = b.emit_else_handle(
+        root,
+        eb,
+        &[ElseArm {
+            atom: empty,
+            handler: eh,
+        }],
+        None,
+        &[],
+        &[fi],
+        sp,
+    )?;
+    b.set_region_results(root, &eh_outs)?;
+    let m = b.finish();
+    validate_module(&m)?;
+    let res = fuse_cross_function_collections(&m, &it, &CrossFnFuseConfig::release())
+        .expect("cross-fn fusion must succeed");
+    assert_eq!(
+        res.stats.map_point_query_fusions, 0,
+        "ElseHandle(ParFold(map, 321)) must never be hijacked as MapGet!"
+    );
+    assert!(
+        res.stats.map_injective_stream_fusions >= 1,
+        "expected injective stream ParFold fusion, got {:?}",
+        res.stats
+    );
+    validate_module(&res.module)
+}

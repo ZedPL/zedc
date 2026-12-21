@@ -268,7 +268,7 @@ main() -> int = dbl(21);\n",
     }
     let mcp_out = mcp.wait_with_output()?;
     assert!(mcp_out.status.success());
-    assert!(String::from_utf8(mcp_out.stdout)?.contains("\"server\":\"zedc-mcp\""));
+    assert!(String::from_utf8(mcp_out.stdout)?.contains("\"name\":\"zedc-mcp\""));
 
     let mut kern = Command::new(zedc)
         .args(["kernel", "--once", "--dot-assign"])

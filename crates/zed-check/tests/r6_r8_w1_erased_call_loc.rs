@@ -527,11 +527,11 @@ main() -> int = {{ @erased local _g = Sub(); 0 }};
         "M01 RL: `import R, import L` must pick R's pure default"
     );
 
-    // M06: `else #err(q) -> q()` propagates base origin into failure-arm payload binder.
+    // M06: `else #err(q) -> @sentinel q()` propagates base origin into failure-arm payload binder.
     let m06 = format!(
         "{HDR}
 f(r: int | #err(() -> int)) -> int = {{
-    @erased local _x = (r else #err(q) -> q());
+    @erased local _x = (r else #err(q) -> @sentinel q());
     0
 }};
 "

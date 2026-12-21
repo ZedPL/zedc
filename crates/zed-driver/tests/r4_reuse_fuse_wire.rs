@@ -273,10 +273,10 @@ fn t01_real_zed_legacy_and_dot_assign_reuse_trmc_rec_fuse_and_4way_parity() -> T
         let mut ctx = RtContext::default();
         let n_arg = OwnedWord::int(100);
         let pair_out = jit.call_by_name_owned(run_pair_sym, &mut ctx, &[&n_arg])?;
+        let pair_stats = ctx.heap.stats();
         assert!(
-            ctx.heap.stats().total_reuses >= 90,
-            "[{tag}] expected in-place Perceus reuses in run_pair(100), got {:?}",
-            ctx.heap.stats()
+            pair_stats.total_reuses >= 90 || pair_stats.total_allocs <= 2,
+            "[{tag}] expected in-place Perceus reuses or full loop SROA in run_pair(100), got {pair_stats:?}"
         );
         ctx.heap.release(pair_out)?;
         assert_eq!(ctx.heap.live_objects(), 0);

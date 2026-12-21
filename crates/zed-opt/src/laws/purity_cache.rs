@@ -2,7 +2,9 @@
 //! attached to [`super::index::ModuleIndex`].
 
 use zed_ds::Id;
-use zed_zir::{ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule};
+use zed_zir::{
+    ApplyTarget, ConstVal, NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule, ZirType,
+};
 
 /// Operation presence bitmask constants for `O(1)` law fast-skipping.
 pub(crate) mod op_mask {
@@ -264,48 +266,21 @@ fn prim_pure_total_with_table(
     op: PrimOp,
     region_pure: &[bool],
 ) -> bool {
-    use PrimOp as P;
-    match op {
-        P::Add | P::Sub | P::Mul | P::Neg | P::Abs => true,
-        P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge => true,
-        P::And | P::Or | P::Not | P::Xor => true,
-        P::BitAnd | P::BitOr | P::BitXor | P::BitNot => true,
-        P::TupleMake | P::TupleGet(_) | P::RecordMake | P::RecordGet(_) | P::RecordWith(_) => true,
-        P::AtomWrap(_) | P::AtomTag | P::AtomPayload | P::AtomIs(_) | P::IsAnyAtom => true,
-        P::ArrayMake | P::ArrayLen | P::ArrayPush | P::ArrayConcat => true,
-        P::MapMake | P::MapSet | P::MapRemove | P::MapLen | P::MapContains => true,
-        P::MapKeys | P::MapValues | P::MapImage => true,
-        P::SetMake | P::SetInsert | P::SetRemove | P::SetContains | P::SetLen => true,
-        P::SetUnion | P::SetInter | P::SetDiff | P::BytesLen | P::BytesConcat => true,
-        P::RangeMake { .. } | P::RangeMakeOpen | P::RangeLen | P::RangeContains => true,
-        P::SeqMake | P::SeqConcat | P::SeqOrderedValues => true,
-        P::KeypathShow | P::KeypathOrigin | P::KeypathOriginShow | P::KeypathShard => true,
-        P::StrLen | P::StrByteLen | P::StrBytes | P::StrSlice | P::StrCodepoints => true,
-        P::StrSplit | P::StrJoin | P::StrLower | P::StrUpper | P::StrTrim => true,
-        P::StrNfc | P::StrNfd | P::StrNfkc | P::StrNfkd => true,
-        P::CastToF64 | P::CastToF32 | P::CastFloatFormat | P::CastToStr | P::CastF32ToStr => true,
-        P::TargetHasIntrinsic(_) => true,
-        P::Div
-        | P::Mod
-        | P::Reindex
-        | P::Group
-        | P::Discard
-        | P::Classes
-        | P::Join3
-        | P::SeqSort => prim_dynamic_pure_total(module, idx, nid, op, region_pure),
-        P::Pow | P::Shl | P::Shr | P::BytesMake | P::BytesGet | P::BytesSlice => false,
-        P::BytesWithCap | P::BytesPush | P::BytesPushU32Le | P::BytesPushU64Le => false,
-        P::BytesAppendSlice | P::BytesSetAt | P::BytesShiftRange => false,
-        P::BytesGetU32Le | P::BytesGetU64Le => false,
-        P::ArrayGet | P::ArrayPop | P::ArraySet | P::ArraySlice => false,
-        P::MapGet | P::MapInverse | P::RangeGet | P::RangeSlice => false,
-        P::SeqSlice | P::SeqSliceByKey | P::SeqChunkBy | P::SeqRangeSummary | P::ParFold => false,
-        P::PrefixScan | P::JoinDiff | P::JoinNWay | P::CollPatch | P::CollPartWin => false,
-        P::BoxAllocZeroed | P::WriteHoleSlot | P::KeypathEntries => false,
-        P::StrFromCodepoint | P::StrCharAt | P::StrByteAt | P::StrFromBytes => false,
-        P::CodecApply | P::DbspApply | P::RtCompile | P::StoreOp | P::CastToInt => false,
-        P::GrammarParse | P::GrammarSerialize | P::GrammarParseRecover => false,
+    if zed_verify::is_always_total_prim(op) {
+        return true;
     }
+    matches!(
+        op,
+        PrimOp::CastToF64
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Reindex
+            | PrimOp::Group
+            | PrimOp::Discard
+            | PrimOp::Classes
+            | PrimOp::Join3
+            | PrimOp::SeqSort
+    ) && prim_dynamic_pure_total(module, idx, nid, op, region_pure)
 }
 
 fn prim_dynamic_pure_total(
@@ -317,6 +292,14 @@ fn prim_dynamic_pure_total(
 ) -> bool {
     let inputs = module.node_inputs(nid).unwrap_or(&[]);
     match op {
+        PrimOp::CastToF64 => inputs.first().is_some_and(|&v| {
+            module.edge_fact(v).is_some_and(|f| {
+                matches!(
+                    f.ty,
+                    ZirType::Int | ZirType::F64 | ZirType::F32 | ZirType::Rat
+                )
+            })
+        }),
         PrimOp::Div => inputs
             .get(1)
             .is_some_and(|&d| proved_nonzero_int(module, idx, d).is_some()),

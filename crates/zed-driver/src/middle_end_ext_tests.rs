@@ -15,7 +15,7 @@ fn middle_end_and_ddg_and_validate_helper_propagate_errors_and_vector_par_replan
         run_middle_end_and_ddg(
             &mut unit.staged,
             &empty_diags,
-            &unit.interner,
+            &mut unit.interner,
             MiddleEndLevel::Release
         )
         .is_err()
@@ -30,7 +30,7 @@ fn middle_end_and_ddg_and_validate_helper_propagate_errors_and_vector_par_replan
         run_middle_end_and_ddg(
             &mut unit_elab_bad.staged,
             &empty_diags,
-            &unit_elab_bad.interner,
+            &mut unit_elab_bad.interner,
             MiddleEndLevel::Off,
         )
         .is_err()

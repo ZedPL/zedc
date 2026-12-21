@@ -143,7 +143,7 @@ pub use fptaylor::{
 };
 pub use fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, find_multi_use_unique_values,
-    verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
+    is_always_total_prim, verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
 };
 pub use hoist_cert::{
     HoistCertBytesError, KIND_HOIST_CERT, decode_hoist_cert, encode_hoist_cert,

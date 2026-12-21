@@ -4,7 +4,6 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
-use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_rt::{ObjTag, tag};
@@ -19,7 +18,9 @@ use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa, guard_heap_pre, guard_step,
 };
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_lower_ext::ssa_ump_elide::guard_uniq_and_tag_ump;
+use crate::ssa_lower_ext::ssa_ump_elide::{
+    emit_ump_assert_unique_if_poison, guard_uniq_and_tag_ump, should_elide_cow,
+};
 
 fn ops_have_dup(ops: &[RcOp], target: Option<ValueId>) -> bool {
     ops.iter()
@@ -159,41 +160,57 @@ pub(crate) fn can_chain_flat_out<M: Module>(
     value_has_no_dup(fl, ovid)
 }
 
-/// Emits a dominance-preserving `HEAP_PTR && ptr != 0 && rc == 1 && obj_tag == expected` check
-/// using sequential short-circuit branches (no `setcc` + `and` + `testb` materialization).
-pub(crate) fn emit_chain_header_guard(
-    b: &mut FunctionBuilder<'_>,
+/// Emits a dominance-preserving `HEAP_PTR && ptr != 0 && (rc == 1) && obj_tag == expected` check,
+/// eliding the `FLAT_RC_OFF` load and `rc == 1` branch when `elide_cow` is UMP-certified.
+pub(crate) fn emit_chain_header_guard<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
     at: Value,
     ap: Value,
     expected_tag: ObjTag,
+    elide_cow: bool,
 ) -> (HoistedMutFlat, Value) {
     let mf = MachMemFlags::trusted();
-    let (nn_blk, hdr_blk, tag_blk) = (b.create_block(), b.create_block(), b.create_block());
-    let (ok_blk, fail_blk, join_blk) = (b.create_block(), b.create_block(), b.create_block());
-    b.set_cold_block(fail_blk);
-    for ty in [types::I64, types::I64, types::I64, types::I8] {
-        b.append_block_param(join_blk, ty);
+    let (ok_blk, fail_blk, join_blk) = {
+        let b = &mut fl.builder;
+        let (nn_blk, tag_blk, ok_blk, fail_blk, join_blk) = (
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+            b.create_block(),
+        );
+        b.set_cold_block(fail_blk);
+        for ty in [types::I64, types::I64, types::I64, types::I8] {
+            b.append_block_param(join_blk, ty);
+        }
+        let is_heap = b.ins().icmp_imm_s(IntCC::Equal, at, tag::HEAP_PTR as i64);
+        b.ins().brif(is_heap, nn_blk, &[], fail_blk, &[]);
+        b.switch_to_block(nn_blk);
+        b.seal_block(nn_blk);
+        let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, ap, 0);
+        if elide_cow {
+            b.ins().brif(non_null, tag_blk, &[], fail_blk, &[]);
+        } else {
+            let hdr_blk = b.create_block();
+            b.ins().brif(non_null, hdr_blk, &[], fail_blk, &[]);
+            b.switch_to_block(hdr_blk);
+            b.seal_block(hdr_blk);
+            let rc = b.ins().load(types::I64, mf, ap, FLAT_RC_OFF);
+            let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+            b.ins().brif(is_uniq, tag_blk, &[], fail_blk, &[]);
+        }
+        b.switch_to_block(tag_blk);
+        b.seal_block(tag_blk);
+        (ok_blk, fail_blk, join_blk)
+    };
+    if elide_cow {
+        fl.mctx.ext.ump.stats.cow_checks_elided += 1;
+        emit_ump_assert_unique_if_poison(fl, at, ap);
     }
-    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, at, tag::HEAP_PTR as i64);
-    b.ins().brif(is_heap, nn_blk, &[], fail_blk, &[]);
-
-    b.switch_to_block(nn_blk);
-    b.seal_block(nn_blk);
-    let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, ap, 0);
-    b.ins().brif(non_null, hdr_blk, &[], fail_blk, &[]);
-
-    b.switch_to_block(hdr_blk);
-    b.seal_block(hdr_blk);
-    let rc = b.ins().load(types::I64, mf, ap, FLAT_RC_OFF);
-    let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-    b.ins().brif(is_uniq, tag_blk, &[], fail_blk, &[]);
-
-    b.switch_to_block(tag_blk);
-    b.seal_block(tag_blk);
+    let b = &mut fl.builder;
     let otag = b.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
     let tag_ok = b.ins().icmp_imm_s(IntCC::Equal, otag, expected_tag as i64);
     b.ins().brif(tag_ok, ok_blk, &[], fail_blk, &[]);
-
     b.switch_to_block(ok_blk);
     b.seal_block(ok_blk);
     let (len, one8) = (
@@ -202,7 +219,6 @@ pub(crate) fn emit_chain_header_guard(
     );
     b.ins()
         .jump(join_blk, &[ap.into(), otag.into(), len.into(), one8.into()]);
-
     b.switch_to_block(fail_blk);
     b.seal_block(fail_blk);
     let (sent, z64, z8) = (
@@ -212,18 +228,19 @@ pub(crate) fn emit_chain_header_guard(
     );
     b.ins()
         .jump(join_blk, &[sent.into(), z64.into(), z64.into(), z8.into()]);
-
     b.switch_to_block(join_blk);
     b.seal_block(join_blk);
     let ps = b.block_params(join_blk);
-    let mh = HoistedMutFlat {
-        pre_ptr: ps[0],
-        obj_tag: ps[1],
-        len: ps[2],
-        known_tag: Some(expected_tag),
-        invariant_ok: None,
-    };
-    (mh, ps[3])
+    (
+        HoistedMutFlat {
+            pre_ptr: ps[0],
+            obj_tag: ps[1],
+            len: ps[2],
+            known_tag: Some(expected_tag),
+            invariant_ok: None,
+        },
+        ps[3],
+    )
 }
 
 /// Shared guard + straight-line uniqueness/header chain forwarding for `ArraySet` and `FusedElse(Set)`.
@@ -271,7 +288,8 @@ pub(crate) fn guard_and_chain_set<M: Module>(
         && allow_new_chain
         && let (Some(exp_tag), Some(ovid)) = (expected, out_vid)
     {
-        let (mh, hdr_ok) = emit_chain_header_guard(&mut fl.builder, at, ap, exp_tag);
+        let elide_cow = should_elide_cow(fl, Some(nid), inputs.first().copied());
+        let (mh, hdr_ok) = emit_chain_header_guard(fl, at, ap, exp_tag, elide_cow);
         guard_step(&mut fl.builder, hdr_ok, slow_blk);
         if let Some(iok) = idx_ok {
             guard_step(&mut fl.builder, iok, slow_blk);
@@ -355,7 +373,13 @@ pub(crate) fn pre_chain_fused_set_input<M: Module>(
         ObjTag::FlatI64
     };
     let (at, ap) = box_to_word(&mut fl.builder, arr_sv);
-    let (mh, _) = emit_chain_header_guard(&mut fl.builder, at, ap, exp);
+    let elide_cow = fl
+        .mctx
+        .rc
+        .region(body)
+        .is_none_or(|rp| rp.entry_ops.is_empty())
+        && should_elide_cow(fl, Some(nid), Some(arr_vid));
+    let (mh, _) = emit_chain_header_guard(fl, at, ap, exp, elide_cow);
     fl.mctx.ext.hoisted_mut_flat_vecs.insert_scoped(arr_vid, mh);
 }
 
@@ -408,30 +432,15 @@ mod tests {
 
         let atom = it.intern("outOfBounds");
         let arm = |handler| [ElseArm { atom, handler }];
+        let u1 = std::slice::from_ref(&unk);
         let (n_e1, v_e1) = mb
-            .emit_else_handle(
-                r_main,
-                r_ok,
-                &arm(r_ok),
-                None,
-                &[ps[0]],
-                std::slice::from_ref(&unk),
-                sp,
-            )
+            .emit_else_handle(r_main, r_ok, &arm(r_ok), None, &[ps[0]], u1, sp)
             .unwrap();
         let (n_e2, _) = mb
-            .emit_else_handle(
-                r_main,
-                r_ok,
-                &arm(r_mut),
-                None,
-                &[ps[0]],
-                std::slice::from_ref(&unk),
-                sp,
-            )
+            .emit_else_handle(r_main, r_ok, &arm(r_mut), None, &[ps[0]], u1, sp)
             .unwrap();
         let (n_e3, _) = mb
-            .emit_else_handle(r_main, r_ok, &arm(r_call), None, &[ps[0]], &[unk], sp)
+            .emit_else_handle(r_main, r_ok, &arm(r_call), None, &[ps[0]], u1, sp)
             .unwrap();
         mb.set_region_results(r_main, &[v_e1[0]]).unwrap();
         let zir = mb.finish();

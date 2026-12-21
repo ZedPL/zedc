@@ -13,8 +13,6 @@ use zed_zir::{
 };
 
 use super::clone::push_value_slice;
-use crate::inline_small_clone::alloc_value_pub;
-
 use super::hoist_intra::try_fuse_else_wrapped_parfold;
 use super::hoist_map_emit::{
     CollBuilderProducer, CollEmitKind, emit_post_atom_gamma, emit_post_else_gamma,
@@ -29,17 +27,14 @@ use super::hoist_map_pipe::try_fuse_map_pipeline;
 use super::hoist_parfold_emit::emit_const_in;
 use super::hoist_set::{emit_scalar_zero_const, try_fuse_projected_stream};
 use super::map_key_injective::prove_theta_keys_injective;
+use crate::inline_small_clone::alloc_value_pub;
 
 /// Which algebraic Map fusion law succeeded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MapFuseOutcome {
-    /// Law M1: `MapGet` / `MapContains` point-query inversion.
     PointQuery,
-    /// Law M2a: Injective-key `MapLen` / `MapKeys` / `MapValues` fold.
     InjectiveStream,
-    /// Law M2b: Duplicate-invariant / idempotent `MapKeys` fold.
     IdempotentFold,
-    /// Law M2c: Key-preserving Map-to-Map pipeline fusion.
     Pipeline,
 }
 
@@ -89,10 +84,21 @@ pub(super) fn try_hoist_map_producer(
             arms,
             default_arm: None,
         } => {
-            if try_fuse_else_map_get(module, root, &prod, use_nid, body, arms) {
+            if let Some(nf) = coll_syms.0
+                && try_fuse_else_map_get(module, root, &prod, use_nid, body, arms, nf)
+            {
                 Some(MapFuseOutcome::PointQuery)
             } else {
-                try_fuse_else_wrapped_parfold(module, root, &prod, use_nid, body, arms, false)
+                try_fuse_else_wrapped_parfold(
+                    module,
+                    root,
+                    &prod,
+                    use_nid,
+                    body,
+                    arms,
+                    false,
+                    coll_syms.1,
+                )
             }
         }
         NodeKind::Prim(PrimOp::MapLen) => try_fuse_count_len(module, root, &prod, use_nid)
@@ -215,9 +221,13 @@ fn try_fuse_else_map_get(
     else_nid: NodeId,
     body: RegionId,
     arms: zed_zir::IdSpan,
+    not_found_sym: SymId,
 ) -> bool {
     let arm_slice = module.else_arms(arms).unwrap_or(&[]);
-    if arm_slice.len() != 1 || !module.node_inputs(else_nid).unwrap_or(&[]).is_empty() {
+    if arm_slice.len() != 1
+        || arm_slice[0].atom != not_found_sym
+        || !module.node_inputs(else_nid).unwrap_or(&[]).is_empty()
+    {
         return false;
     }
     let handler_reg = arm_slice[0].handler;
@@ -227,6 +237,9 @@ fn try_fuse_else_map_get(
     else {
         return false;
     };
+    if module.nodes.get(get_nid).map(|n| n.kind) != Some(NodeKind::Prim(PrimOp::MapGet)) {
+        return false;
+    }
     let gins = module.node_inputs(get_nid).unwrap_or(&[]);
     if !breg.nodes.iter().all(|&n| {
         n == get_nid

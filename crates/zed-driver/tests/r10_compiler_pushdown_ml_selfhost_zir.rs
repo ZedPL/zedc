@@ -106,7 +106,7 @@ main() -> Utf8String {
   digs = loop i {
     initial .ds: [Digest] = [];
     while i < fmts.len;
-    f = fmts[i] else #outOfBounds -> #i2;
+    f = fmts[i];
     sb = match f { #q4k -> 256, _ -> 0 };
     p = QuantKernelPlan(
       theta: 1,

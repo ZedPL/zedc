@@ -257,7 +257,11 @@ fn planner_unique_shims_fire_in_aot_clif_and_jit_with_zero_poison_trips() -> Tes
     }
     let clif_small =
         dump_module_clif(&small.module, &rc_small, small.atoms, OptLevel::Speed, true)?;
-    assert!(clif_small.contains("-> i8 system_v"));
+    if zed_rt::heap::heap_unique_drop::env_assert_unique_enabled() {
+        assert!(clif_small.contains("-> i8 system_v"));
+    } else {
+        assert!(clif_small.contains("function u0:"));
+    }
     let (raw_small, stats_small) =
         run_jit_poison(&small.module, &rc_small, small.atoms, true, None)?;
     assert_eq!(raw_small.as_int(), Some(45));

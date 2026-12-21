@@ -379,5 +379,16 @@ main(x: int) -> int = choose(true, x);
         assert!(!staged.typed.has_errors());
         assert!(staged.residual.is_some());
         assert_eq!(staged.spec_dedup.shared_after, 0);
+
+        // Also cover `finish` tight work-budget fallback across BTA / mix / fact waves.
+        let mut it2 = Interner::new();
+        let tiny = StageLimits {
+            work_limit: 1,
+            mem_limit_bytes: 32,
+        };
+        let staged2 = compile_unit_interleaved(FileId(2), src, &mut it2, tiny)
+            .expect("tight budget finish still returns cleanly");
+        assert!(!staged2.typed.has_errors());
+        assert!(staged2.residual.is_some());
     }
 }

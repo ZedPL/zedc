@@ -2129,20 +2129,13 @@ fn ssa_gen_obj_emit_ssa_rt_compile_tail_join_and_str_cover_all_gaps() -> TestRes
     let hits = find_disallowed_symbols(&obj_sr.bytes, &["zed_kernel"])?;
     assert!(!hits.is_empty());
 
-    // 6c. `tail_lower.rs`: stack-guarded function returning unboxed I64 -> lines 443-445!
+    // 6c. `tail_lower.rs`: stack-guarded function returning zero results -> lines 468-470!
     {
         let mut mb_t = ModuleBuilder::new();
         let (f_top, r_top, _) = mb_t.begin_function(interner.intern("t_top"), &[], true, sp)?;
-        let (_, c_res) = mb_t.emit_apply(
-            r_top,
-            ApplyTarget::Direct(f_top),
-            &[],
-            &[int_f(), int_f()],
-            sp,
-        )?;
-        let (_, one) = mb_t.emit_const(r_top, ConstVal::Int(1.into()), int_f(), sp)?;
-        let (_, sum) = mb_t.emit_prim(r_top, PrimOp::Add, &[c_res[0], one], int_f(), sp)?;
-        mb_t.set_region_results(r_top, &[sum, one])?;
+        let _ = mb_t.emit_apply(r_top, ApplyTarget::Direct(f_top), &[], &[], sp)?;
+        let _ = mb_t.emit_apply(r_top, ApplyTarget::Direct(f_top), &[], &[], sp)?;
+        mb_t.set_region_results(r_top, &[])?;
         mb_t.set_entry(f_top);
         let mod_t = mb_t.finish();
         let rc_t = plan_module_rc(&mod_t)?;

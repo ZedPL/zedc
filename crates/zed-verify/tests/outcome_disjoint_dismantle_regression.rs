@@ -303,13 +303,39 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         verify_outcome_disjoint_plan(&m2, &rc_dup, None).is_err(),
         "Restitute when v_body is duped before call_nid must fail closed"
     );
-    let mut rc_bor = rc2;
+    let mut rc_bor = rc2.clone();
     if let Some(nops) = rc_bor.node_ops.get_mut(set_n2) {
         nops.input_modes[0] = zed_zir::OwnershipMode::Borrowed;
     }
     assert!(
         verify_outcome_disjoint_plan(&m2, &rc_bor, None).is_err(),
         "Restitute when v_body input slot is Borrowed must fail closed"
+    );
+
+    // Negative control 7: `Restitute` targeting handler param index 0 (failure atom) ->
+    // `resolve_parent` rejects (`index.checked_sub(1)` == None).
+    let mut rc_atom_p = rc2.clone();
+    if let Some(rplan) = rc_atom_p.regions.get_mut(hr2) {
+        for op in &mut rplan.entry_ops {
+            if let RcOp::Restitute { value, .. } = op {
+                *value = hrp2[0];
+            }
+        }
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2, &rc_atom_p, None).is_err(),
+        "Restitute targeting failure-atom param 0 must fail closed"
+    );
+
+    // Negative control 8: `a_in` ALSO returned in enclosing region results (`has_dup_or_post_use`
+    // rejects post-ElseHandle escape of parent value).
+    let mut m2_esc = m2;
+    if let Some(freg) = m2_esc.regions.get_mut(fr2) {
+        freg.results.push(a_in);
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2_esc, &rc2, None).is_err(),
+        "Restitute when parent value escapes via region results must fail closed"
     );
     Ok(())
 }

@@ -359,9 +359,18 @@ fn obj_emit_wrappers_grants_slim_scalar_and_archive_key_coverage() {
     });
     let cfg_rich = AotConfig {
         port_caps: rich_caps,
+        emit_dwarf: true,
         ..AotConfig::default()
     };
     assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_rich).is_ok());
+    let cfg_no_main = AotConfig {
+        emit_main: false,
+        ..AotConfig::default()
+    };
+    assert!(emit_module_object(&m_int, &rc_plan, None, None, &cfg_no_main).is_ok());
+    let mut m_no_entry = m_int.clone();
+    m_no_entry.entry = None;
+    assert!(emit_module_object(&m_no_entry, &rc_plan, None, None, &AotConfig::default()).is_err());
 
     // Cover archive_cache_key and RuntimeArchiveCache warm-hit path.
     let rt_cfg = RuntimeArchiveConfig::default();

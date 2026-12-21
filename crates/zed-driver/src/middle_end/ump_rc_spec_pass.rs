@@ -24,9 +24,7 @@ use crate::oracle_opt::ensure_proved_grade;
 /// Injectable UMP-2 specialization hook (used by fail-closed tamper tests).
 pub type RcSpecFn = fn(&ZirModule, &Interner, &RcSpecConfig) -> Result<RcSpecResult, RcSpecError>;
 
-/// Runs certified polyvariant Perceus RC ownership specialization (`UMP-2`) in
-/// `MiddleEndLevel::Release`, skipped under `@fuel(n)` (`!allow_rec_transform`)
-/// or `@cryptosafe` isolation.
+/// Runs certified polyvariant Perceus RC ownership specialization (`UMP-2`).
 pub(super) fn run_ump_rc_spec_pass(
     opt: &mut ZirModule,
     rc: &mut ModuleRcPlan,
@@ -34,14 +32,8 @@ pub(super) fn run_ump_rc_spec_pass(
     allow_rec_transform: bool,
     report: &mut MiddleEndReport,
 ) -> Result<bool, DriverError> {
-    run_ump_rc_spec_pass_with(
-        opt,
-        rc,
-        interner,
-        allow_rec_transform,
-        report,
-        specialize_rc_ownership,
-    )
+    let f = specialize_rc_ownership;
+    run_ump_rc_spec_pass_with(opt, rc, interner, allow_rec_transform, report, f)
 }
 
 /// Runs UMP-2 RC specialization with an injectable `spec_fn`; every tiny-TCB
@@ -405,6 +397,92 @@ fn for_each_intra_edge(
             && s != d
         {
             f(s as usize, d as usize);
+        }
+    }
+}
+
+/// Assigns unique `SymId` names to private RC-specialized duplicate clones and mirrors
+/// matching 1-member `TerminationCert`s / caller `external_callees` in `rec_effects`.
+pub(crate) fn disambiguate_rc_spec_clones_for_ddg(
+    module: &mut ZirModule,
+    rec_effects: &mut zed_stage::RecEffectsTable,
+    interner: &mut Interner,
+) {
+    let renamed = rename_duplicate_rc_spec_clones(module, interner);
+    if !renamed.is_empty() && !rec_effects.sccs.is_empty() {
+        mirror_rc_spec_termination_certs(rec_effects, &renamed);
+    }
+}
+
+fn rename_duplicate_rc_spec_clones(
+    module: &mut ZirModule,
+    interner: &mut Interner,
+) -> Vec<(String, String)> {
+    let (mut first, mut renamed, entry) =
+        (zed_hash::FastHashMap::default(), Vec::new(), module.entry);
+    for (fid, func) in module.funcs.iter_enumerated_mut() {
+        let Some(base) = first.get(&func.name).cloned() else {
+            if let Some(nm) = interner.resolve(func.name) {
+                first.insert(func.name, nm.to_owned());
+            }
+            continue;
+        };
+        if func.exported || entry == Some(fid) {
+            continue;
+        }
+        let mut cand = format!("{base}__rc_spec_{}", fid.0);
+        for s in 1u32.. {
+            if interner.get(&cand).is_none() {
+                break;
+            }
+            cand = format!("{base}__rc_spec_{}_{s}", fid.0);
+        }
+        func.name = interner.intern(&cand);
+        renamed.push((base, cand));
+    }
+    renamed
+}
+
+fn mirror_rc_spec_termination_certs(
+    rec_effects: &mut zed_stage::RecEffectsTable,
+    renamed: &[(String, String)],
+) {
+    let mut next_scc = rec_effects.sccs.iter().fold(0, |a, s| a.max(s.scc_id + 1));
+    for (base_name, spec_name) in renamed {
+        let pos = rec_effects.sccs.iter().position(|s| {
+            s.cert
+                .as_ref()
+                .is_some_and(|c| c.scc.members.len() == 1 && c.scc.members[0].name == *base_name)
+        });
+        if let Some(pos) = pos
+            && let Some(tc) = rec_effects.sccs[pos].cert.as_ref()
+        {
+            let mut scc = tc.scc.clone();
+            (scc.scc_id, scc.members[0].name) = (next_scc, spec_name.clone());
+            let mut cloned = rec_effects.sccs[pos].clone();
+            (cloned.scc_id, cloned.cert) = (next_scc, Some(zed_verify::TerminationCert::new(scc)));
+            rec_effects.sccs.insert(pos + 1, cloned);
+            next_scc += 1;
+        }
+    }
+    for scc_rec in &mut rec_effects.sccs {
+        let Some(mut scc) = scc_rec.cert.as_ref().map(|tc| tc.scc.clone()) else {
+            continue;
+        };
+        let mut changed = false;
+        for m in &mut scc.members {
+            for (base, spec) in renamed {
+                if let Some(mut c) = m.external_callees.iter().find(|e| e.name == *base).cloned()
+                    && !m.external_callees.iter().any(|e| e.name == *spec)
+                {
+                    c.name = spec.clone();
+                    m.external_callees.push(c);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            scc_rec.cert = Some(zed_verify::TerminationCert::new(scc));
         }
     }
 }

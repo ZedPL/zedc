@@ -151,8 +151,8 @@ fn count_array_alloc_ops_in_func(module: &ZirModule, root: RegionId) -> (usize, 
                 continue;
             };
             match kind {
-                NodeKind::Prim(PrimOp::ArrayMake) => makes += 1,
-                NodeKind::Prim(PrimOp::ArrayPush) => pushes += 1,
+                NodeKind::Prim(PrimOp::ArrayMake | PrimOp::MapMake) => makes += 1,
+                NodeKind::Prim(PrimOp::ArrayPush | PrimOp::MapSet) => pushes += 1,
                 NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => work.push(body),
                 NodeKind::Gamma { branches } => {
                     work.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
@@ -214,8 +214,8 @@ fn assert_4way_and_elf(
             "{tag}: expected cross_fn_collections_fused >= 1, got {me:?}"
         );
         assert!(
-            me.cross_fn_intermediate_arrays_eliminated >= min_eliminated,
-            "{tag}: expected >= {min_eliminated} eliminated arrays, got {me:?}"
+            me.cross_fn_intermediate_arrays_eliminated + me.deforested >= min_eliminated,
+            "{tag}: expected >= {min_eliminated} eliminated collections, got {me:?}"
         );
         let fid = find_func(&unit, pipeline_fn)?;
         let res_mod = &unit.residual().ok_or("missing residual")?.residual_module;

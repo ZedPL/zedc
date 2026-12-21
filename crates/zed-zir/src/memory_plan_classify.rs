@@ -179,6 +179,58 @@ pub fn borrowed_slot_may_retain(
     }
 }
 
+const fn is_non_retaining_borrowed_prim(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::ArrayLen
+            | PrimOp::ArrayGet
+            | PrimOp::TupleGet(_)
+            | PrimOp::RecordGet(_)
+            | PrimOp::MapLen
+            | PrimOp::MapGet
+            | PrimOp::MapContains
+            | PrimOp::SetLen
+            | PrimOp::SetContains
+            | PrimOp::BytesLen
+            | PrimOp::BytesGet
+            | PrimOp::BytesWithCap
+            | PrimOp::BytesGetU32Le
+            | PrimOp::BytesGetU64Le
+            | PrimOp::StrLen
+            | PrimOp::RangeLen
+            | PrimOp::RangeContains
+            | PrimOp::RangeGet
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::GrammarParseRecover
+            | PrimOp::StrByteLen
+            | PrimOp::StrByteAt
+            | PrimOp::StrCharAt
+            | PrimOp::StrBytes
+            | PrimOp::StrFromBytes
+            | PrimOp::StrCodepoints
+            | PrimOp::StrSplit
+            | PrimOp::StrJoin
+            | PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
+            | PrimOp::ParFold
+            | PrimOp::KeypathShard
+            | PrimOp::BytesPush
+            | PrimOp::BytesPushU32Le
+            | PrimOp::BytesPushU64Le
+            | PrimOp::BytesAppendSlice
+            | PrimOp::BytesSetAt
+            | PrimOp::BytesShiftRange
+    )
+}
+
 fn prim_borrowed_slot_may_retain(
     module: &ZirModule,
     op: PrimOp,
@@ -188,7 +240,12 @@ fn prim_borrowed_slot_may_retain(
 ) -> bool {
     if matches!(
         op,
-        PrimOp::Eq | PrimOp::Ne | PrimOp::AtomIs(_) | PrimOp::IsAnyAtom | PrimOp::AtomTag
+        PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+            | PrimOp::AtomTag
+            | PrimOp::AtomPayload
     ) {
         return false;
     }
@@ -198,48 +255,10 @@ fn prim_borrowed_slot_may_retain(
     if value_may_be_atom(module, v) {
         return true;
     }
+    if is_non_retaining_borrowed_prim(op) {
+        return false;
+    }
     match op {
-        PrimOp::ArrayLen
-        | PrimOp::ArrayGet
-        | PrimOp::TupleGet(_)
-        | PrimOp::RecordGet(_)
-        | PrimOp::MapLen
-        | PrimOp::MapGet
-        | PrimOp::MapContains
-        | PrimOp::SetLen
-        | PrimOp::SetContains
-        | PrimOp::BytesLen
-        | PrimOp::BytesGet
-        | PrimOp::BytesWithCap
-        | PrimOp::BytesGetU32Le
-        | PrimOp::BytesGetU64Le
-        | PrimOp::StrLen
-        | PrimOp::RangeLen
-        | PrimOp::RangeContains
-        | PrimOp::RangeGet
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::AtomPayload
-        | PrimOp::GrammarParseRecover
-        | PrimOp::StrByteLen
-        | PrimOp::StrByteAt
-        | PrimOp::StrCharAt
-        | PrimOp::StrBytes
-        | PrimOp::StrFromBytes
-        | PrimOp::StrCodepoints
-        | PrimOp::StrSplit
-        | PrimOp::StrJoin
-        | PrimOp::StrLower
-        | PrimOp::StrUpper
-        | PrimOp::StrTrim
-        | PrimOp::StrNfc
-        | PrimOp::StrNfd
-        | PrimOp::StrNfkc
-        | PrimOp::StrNfkd
-        | PrimOp::ParFold
-        | PrimOp::KeypathShard => false,
         PrimOp::GrammarParse => {
             !(slot < 2
                 || module
@@ -251,12 +270,6 @@ fn prim_borrowed_slot_may_retain(
                     .is_some_and(|f| is_struct_grammar_output_ty(&f.ty)))
         }
         PrimOp::GrammarSerialize => !(slot < 2 || (slot == 2 && is_record_only_ty(module, v))),
-        PrimOp::BytesPush
-        | PrimOp::BytesPushU32Le
-        | PrimOp::BytesPushU64Le
-        | PrimOp::BytesAppendSlice
-        | PrimOp::BytesSetAt
-        | PrimOp::BytesShiftRange => false,
         _ => true,
     }
 }
@@ -432,6 +445,7 @@ mod tests {
         assert!(bmr(P::ArrayLen, 0, &[kx], &[]));
         assert!(bmr(P::Lt, 0, &[kx, c0], &[]));
         assert!(!bmr(P::Eq, 0, &[kx, c0], &[]));
+        assert!(!bmr(P::AtomPayload, 0, &[kx], &[]));
         let mut rc = ok(plan_module_rc(&m));
         let mut plan = ok(plan_static_memory(&m, &rc));
         let tn = match m.nodes.iter_enumerated().next() {

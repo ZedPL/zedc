@@ -145,8 +145,8 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
     let any_atom_src = concat!(
         "f(x: int | #_) -> int | #_ = { _ = x; 0 };\n",
         "g(x: !#_) -> int = { _ = x; 0 };\n",
-        "h(x: !int) -> int = { _ = x else _ -> 0; 0 };\n",
-        "main() -> int = g(\"ok\") + h(\"ok\") + (f(#err) else _ -> 5);\n",
+        "h(x: !int) -> int = { _ = x else _ -> @sentinel 0; 0 };\n",
+        "main() -> int = g(\"ok\") + h(\"ok\") + (f(#err) else _ -> @sentinel 5);\n",
     );
     let mut a_int = Interner::new();
     let (_, _, a_unit) = check_module_source(FileId(0), any_atom_src, &mut a_int);

@@ -392,3 +392,51 @@ fn skips_cryptosafe_and_preserves_theta_and_else_handle() {
     assert!(rep2.preds_folded >= 7);
     assert!(validate_module(&b2.0).is_ok());
 }
+
+#[test]
+fn union_bool_not_eq_uses_neg_fact_without_assuming_complement() {
+    let mut it = Interner::new();
+    let fmain = it.intern("main");
+    let mut b = Builder(ZirModule::default());
+    let u_fact = EdgeFact::typed(ZirType::Union(vec![ZirType::Bool, ZirType::Str]));
+    let fi = EdgeFact::typed(ZirType::Int);
+    let (mr, ps) = b.region(RegionKind::Function, std::slice::from_ref(&u_fact));
+    let v = ps[0];
+    let c_true = b.c_bool(mr, true);
+    let is_t = b.prim(mr, PrimOp::Eq, &[v, c_true], ZirType::Bool);
+
+    // False branch of `v == true` knows `v != true`, NOT `v == false` (because `v` may be Str!).
+    let (bf, bf_p) = b.region(RegionKind::GammaBranch, std::slice::from_ref(&u_fact));
+    let bf_f = b.c_bool(bf, false);
+    let bf_t = b.c_bool(bf, true);
+    let inner_eq_f = b.prim(bf, PrimOp::Eq, &[bf_p[0], bf_f], ZirType::Bool);
+    let inner_eq_t = b.prim(bf, PrimOp::Eq, &[bf_p[0], bf_t], ZirType::Bool);
+    let inner_ne_t = b.prim(bf, PrimOp::Ne, &[bf_p[0], bf_t], ZirType::Bool);
+    let (bf0, _) = b.region(RegionKind::GammaBranch, &[]);
+    let r0 = b.c_int(bf0, 30);
+    b.set_res(bf0, &[r0]);
+    let (bf1, _) = b.region(RegionKind::GammaBranch, &[]);
+    let r1 = b.c_int(bf1, 20);
+    b.set_res(bf1, &[r1]);
+    let inner_out = b.gamma(bf, &[inner_eq_f], &[bf0, bf1], std::slice::from_ref(&fi))[0];
+    let _ = (inner_eq_t, inner_ne_t);
+    b.set_res(bf, &[inner_out]);
+
+    let (bt, _) = b.region(RegionKind::GammaBranch, std::slice::from_ref(&u_fact));
+    let rt = b.c_int(bt, 10);
+    b.set_res(bt, &[rt]);
+
+    let out = b.gamma(mr, &[is_t, v], &[bf, bt], std::slice::from_ref(&fi))[0];
+    b.set_res(mr, &[out]);
+    b.func(fmain, mr);
+
+    let rep = fold_gamma_constants(&mut b.0).expect("union bool neg-fact fold");
+    // `inner_eq_t` -> false and `inner_ne_t` -> true fold, while `inner_eq_f` MUST NOT fold!
+    assert!(rep.preds_folded >= 2);
+    assert_eq!(
+        count_gammas(&b.0),
+        2,
+        "inner `v == false` Gamma on `bool | Str` must survive!"
+    );
+    assert!(validate_module(&b.0).is_ok());
+}

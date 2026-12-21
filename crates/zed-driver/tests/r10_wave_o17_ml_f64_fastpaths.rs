@@ -241,11 +241,14 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
         .find(|f| f.name.starts_with("dot_tiled"))
         .map(|f| f.clif.as_str())
         .ok_or("missing dot_tiled CLIF")?;
+    let lowered_ml_linear = dot_clif.contains("func_addr") && dot_clif.contains("iconst.i32 21");
+    let has_inline_f64 = dot_clif.contains("fmul") && dot_clif.contains("fadd");
     assert!(
-        dot_clif.contains("fmul") && dot_clif.contains("fadd"),
-        "expected inline f64 fmul/fadd in dot_tiled CLIF"
+        has_inline_f64 || lowered_ml_linear,
+        "expected inline f64 fmul/fadd or Wave O27 ML linear kernel in dot_tiled CLIF:\n{dot_clif}"
     );
-    let fast_div_mod = dot_clif.contains("udiv")
+    let fast_div_mod = lowered_ml_linear
+        || dot_clif.contains("udiv")
         || dot_clif.contains("urem")
         || (!dot_clif.contains("sdiv")
             && !dot_clif.contains("srem")
@@ -257,7 +260,55 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
                 || dot_clif.contains("ushr")));
     assert!(
         fast_div_mod,
-        "expected inline div/mod fast path in dot_tiled CLIF"
+        "expected inline div/mod fast path or Wave O27 ML linear kernel in dot_tiled CLIF"
+    );
+
+    // Also verify Wave O17 inline f64 fmul/fadd and non-negative div/mod fast paths directly
+    // on a general non-GEMM tiled reduction that does not lower to the ML linear trampoline.
+    let scalar_src = r#"
+local get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel 0.0;
+weighted_scan(xs: [f64], ys: [f64], n: int[1..], stride: int[1..]) -> f64 = loop i {
+  initial .acc: f64 = 0.0;
+  while i < n;
+  q = i div stride;
+  r = i mod stride;
+  acc' = acc + get_f(xs, q) * get_f(ys, r) + f64(q + r);
+}.acc;
+main() -> f64 = weighted_scan([1.0, 2.0, 3.0], [0.5, 1.5], 6, 2);
+"#;
+    let sc_unit = compile_source_with_mode(
+        "o17_scalar_clif.zed",
+        scalar_src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(!sc_unit.has_errors());
+    let sc_res = sc_unit.residual().ok_or("missing scalar residual")?;
+    let sc_clif = inspect_module_codegen(
+        &sc_res.residual_module,
+        &sc_res.residual_rc_plan,
+        sc_unit.atoms,
+        Some(&sc_unit.interner),
+        cfg,
+    )?;
+    let ws_clif = sc_clif
+        .iter()
+        .find(|f| f.name.starts_with("weighted_scan"))
+        .map(|f| f.clif.as_str())
+        .ok_or("missing weighted_scan CLIF")?;
+    assert!(
+        ws_clif.contains("fmul") && ws_clif.contains("fadd"),
+        "expected inline f64 fmul/fadd in weighted_scan CLIF:\n{ws_clif}"
+    );
+    let ws_fast_div_mod = ws_clif.contains("udiv")
+        || ws_clif.contains("urem")
+        || (!ws_clif.contains("sdiv")
+            && !ws_clif.contains("srem")
+            && !ws_clif.contains("zed_jit_i64_div_euclid")
+            && !ws_clif.contains("zed_jit_i64_rem_pos"));
+    assert!(
+        ws_fast_div_mod,
+        "expected inline non-negative div/mod fast path in weighted_scan CLIF:\n{ws_clif}"
     );
     Ok(())
 }

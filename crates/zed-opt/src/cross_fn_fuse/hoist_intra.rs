@@ -134,6 +134,10 @@ pub(super) fn try_hoist_intra_proc_maps_sets(
 
 /// Fuses `ElseHandle { body: [MapKeys|MapValues|SeqOrderedValues(mid), Const, ParFold], arms }`
 /// when `mid` is built in an outer region before the `ElseHandle`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches ElseHandle-wrapped ParFold over Map/Set producer with empty-atom verification"
+)]
 pub(super) fn try_fuse_else_wrapped_parfold(
     module: &mut ZirModule,
     root: RegionId,
@@ -142,6 +146,7 @@ pub(super) fn try_fuse_else_wrapped_parfold(
     body: RegionId,
     arms: IdSpan,
     is_set: bool,
+    empty_sym: Option<zed_intern::SymId>,
 ) -> Option<MapFuseOutcome> {
     if prod.has_remove {
         return None;
@@ -149,6 +154,9 @@ pub(super) fn try_fuse_else_wrapped_parfold(
     let &[arm] = module.else_arms(arms)? else {
         return None;
     };
+    if empty_sym.is_some_and(|e| arm.atom != e) {
+        return None;
+    }
     let breg = &module.regions.as_slice()[body.0 as usize];
     if breg.results.len() != 1 {
         return None;
@@ -165,8 +173,8 @@ pub(super) fn try_fuse_else_wrapped_parfold(
         return None;
     }
     let pf_ins = module.node_inputs(pf_nid)?;
-    let use_val = if is_set && pf_ins[0] == prod.mid_val {
-        false
+    let use_val = if pf_ins[0] == prod.mid_val {
+        !is_set
     } else {
         let ValueOrigin::NodeOutput {
             node: proj_nid,

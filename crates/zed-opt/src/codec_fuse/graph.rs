@@ -9,7 +9,9 @@ use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::codec_fuse::cert::{CarrierKind, StageRole};
 use crate::codec_fuse::clone::consumer_depends_on_prod_closure;
-use crate::codec_fuse::emit::{collect_fail_atoms, recognize_emit_op};
+use crate::codec_fuse::emit::{
+    collect_fail_atoms, consumer_len_and_guard_exclusive, recognize_emit_op,
+};
 use crate::codec_fuse::scan::{
     empty_buffer_init, node_tree_uses_val, recognize_consumer, region_tree_has_impure_or_call,
     region_tree_uses_any,
@@ -460,7 +462,7 @@ fn find_exclusive_consumer(
     if reg_results.contains(&len_val) {
         return Err(RejectReason::EscapingIntermediate);
     }
-    Ok(recognize_consumer(
+    let Some(cons) = recognize_consumer(
         module,
         region,
         prod.buf_val,
@@ -468,5 +470,11 @@ fn find_exclusive_consumer(
         len_node,
         len_val,
         cons_outer,
-    ))
+    ) else {
+        return Ok(None);
+    };
+    if !consumer_len_and_guard_exclusive(module, region, &cons) {
+        return Err(RejectReason::EscapingIntermediate);
+    }
+    Ok(Some(cons))
 }

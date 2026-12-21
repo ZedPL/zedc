@@ -29,7 +29,9 @@ pub(super) fn run_cross_fn_fuse_pass(
         .and_then(|out| {
             report.cross_fn_collections_fused += out.stats.cross_fn_collections_fused;
             report.cross_fn_intermediate_arrays_eliminated +=
-                out.stats.cross_fn_intermediate_arrays_eliminated;
+                out.stats.cross_fn_intermediate_arrays_eliminated
+                    + out.stats.cross_fn_intermediate_maps_eliminated
+                    + out.stats.cross_fn_intermediate_sets_eliminated;
             if out.stats.cross_fn_collections_fused == 0 {
                 return Ok(false);
             }

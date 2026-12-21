@@ -441,3 +441,100 @@ fn demote_cloned_consumer_elses_covers_all_arities_and_guards() {
         ));
     }
 }
+
+#[test]
+fn escaping_len_or_guard_rejects_codec_fusion_fail_closed() {
+    let mut it = Interner::new();
+    let (fi, fb) = (f_int(), f_bool());
+    let fa = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let ft = EdgeFact::typed(ZirType::Tuple(vec![ZirType::Int, ZirType::Int]));
+    let mut b = ModuleBuilder::new();
+    let (fid, mr, ps) = b
+        .begin_function(it.intern("main"), &[ParamSpec::new(fi.clone())], true, sp())
+        .unwrap();
+    b.set_entry(fid);
+    let (_, z) = b
+        .emit_const(mr, ConstVal::Int(Int::from(0)), fi.clone(), sp())
+        .unwrap();
+    let (_, a0) = b
+        .emit_prim(mr, PrimOp::ArrayMake, &[], fa.clone(), sp())
+        .unwrap();
+    let (pb, pp) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(fi.clone()), ParamSpec::new(fa.clone())],
+        )
+        .unwrap();
+    let (_, one_p) = b
+        .emit_const(pb, ConstVal::Int(Int::from(1)), fi.clone(), sp())
+        .unwrap();
+    let (_, a1) = b
+        .emit_prim(pb, PrimOp::ArrayPush, &[pp[1], pp[0]], fa.clone(), sp())
+        .unwrap();
+    let (_, i1) = b
+        .emit_prim(pb, PrimOp::Add, &[pp[0], one_p], fi.clone(), sp())
+        .unwrap();
+    let (_, pc) = b
+        .emit_prim(pb, PrimOp::Lt, &[i1, ps[0]], fb.clone(), sp())
+        .unwrap();
+    b.set_region_results(pb, &[pc, i1, a1]).unwrap();
+    let (_, p_outs) = b
+        .emit_theta(mr, pb, &[z, a0], &[fi.clone(), fa], sp())
+        .unwrap();
+    let buf = p_outs[1];
+    let (_, len_v) = b
+        .emit_prim(mr, PrimOp::ArrayLen, &[buf], fi.clone(), sp())
+        .unwrap();
+    let (_, guard) = b
+        .emit_prim(mr, PrimOp::Gt, &[len_v, z], fb.clone(), sp())
+        .unwrap();
+    let (gf, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    b.set_region_results(gf, &[z]).unwrap();
+    let (gt, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+    let (cb, cp) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(fi.clone()), ParamSpec::new(fi.clone())],
+        )
+        .unwrap();
+    let (_, one_c) = b
+        .emit_const(cb, ConstVal::Int(Int::from(1)), fi.clone(), sp())
+        .unwrap();
+    let (_, elem) = b
+        .emit_prim(cb, PrimOp::ArrayGet, &[buf, cp[0]], fi.clone(), sp())
+        .unwrap();
+    let (_, sum1) = b
+        .emit_prim(cb, PrimOp::Add, &[cp[1], elem], fi.clone(), sp())
+        .unwrap();
+    let (_, ci1) = b
+        .emit_prim(cb, PrimOp::Add, &[cp[0], one_c], fi.clone(), sp())
+        .unwrap();
+    let (_, cc) = b
+        .emit_prim(cb, PrimOp::Lt, &[ci1, len_v], fb, sp())
+        .unwrap();
+    b.set_region_results(cb, &[cc, ci1, sum1]).unwrap();
+    let (_, c_outs) = b
+        .emit_theta(gt, cb, &[z, z], &[fi.clone(), fi.clone()], sp())
+        .unwrap();
+    b.set_region_results(gt, &[c_outs[1]]).unwrap();
+    let (_, g_outs) = b
+        .emit_gamma(mr, guard, &[], &[gf, gt], &[fi], sp())
+        .unwrap();
+    let (_, tup) = b
+        .emit_prim(mr, PrimOp::TupleMake, &[g_outs[0], len_v], ft, sp())
+        .unwrap();
+    b.set_region_results(mr, &[tup]).unwrap();
+    let mut m = b.finish();
+    let res = fuse_codec_pipelines(&mut m, &it, &CodecFuseConfig::release()).unwrap();
+    assert_eq!(
+        res.report.stages_fused, 0,
+        "escaping len_val must block codec fusion"
+    );
+    assert!(
+        res.report
+            .rejections
+            .contains(&RejectReason::EscapingIntermediate),
+        "expected EscapingIntermediate rejection, got {:?}",
+        res.report
+    );
+}

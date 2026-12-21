@@ -147,6 +147,10 @@ pub(crate) fn try_inc_rc_fast(ptr: NonNull<RcHeader>) -> FastInc {
         if (hdr.flags & REGION_ARENA_FLAG) != 0 || raw == RC_REGION_ARENA {
             return FastInc::Arena;
         }
+        if (FAST_RC_CEIL..crate::heap_atomic::RC_COUNT_MASK - 1).contains(&raw) {
+            hdr.refcount.store(raw + 1, Ordering::Relaxed);
+            return FastInc::Done;
+        }
         FastInc::Slow(raw)
     }
 }

@@ -252,7 +252,7 @@ fn compile_single_interleaved_unit(
     let me = crate::middle_end::run_middle_end_and_ddg(
         &mut out.staged,
         &diagnostics,
-        &interner,
+        &mut interner,
         compile_cfg.middle_end,
     )?;
 

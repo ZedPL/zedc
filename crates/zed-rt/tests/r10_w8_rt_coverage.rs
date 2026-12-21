@@ -263,7 +263,7 @@ fn rope_and_bytes_inline_heap_boundary_and_oom_coverage() -> TestRes {
 )]
 fn flat_map_full_lifecycle_hashing_cmp_interop_and_oom_coverage() -> TestRes {
     assert!(layout_on_cycle(ObjTag::FlatMap));
-    assert_eq!(object_layout(ObjTag::FlatMap, 8)?.size(), 24 + 8 * 40);
+    assert_eq!(object_layout(ObjTag::FlatMap, 8)?.size(), 24 + 8 * 40 + 8);
     assert!(!format!("{:?}", zed_rt::FlatMapSlot::EMPTY).is_empty());
 
     // SAFETY: All raw words belong exclusively to each local `RtHeap` / `RtContext`.

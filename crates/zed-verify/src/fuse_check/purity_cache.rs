@@ -2,7 +2,7 @@
 //! to [`super::index::VerifyIndex`].
 
 use zed_ds::Id;
-use zed_zir::{ApplyTarget, NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule};
+use zed_zir::{ApplyTarget, NodeId, NodeKind, PrimOp, Purity, RegionId, ZirModule, ZirType};
 
 use super::guards::{
     const_i64_val, lambda_body_of, proved_nonzero_int, proved_positive_int, static_failure_atom,
@@ -180,7 +180,7 @@ pub(crate) fn node_pure_total_with_tables(
     }
 }
 
-fn is_always_total_prim(op: PrimOp) -> bool {
+const fn is_always_total_core_prim(op: PrimOp) -> bool {
     use PrimOp as P;
     matches!(
         op,
@@ -213,7 +213,18 @@ fn is_always_total_prim(op: PrimOp) -> bool {
             | P::AtomPayload
             | P::AtomIs(_)
             | P::IsAnyAtom
-            | P::ArrayMake
+            | P::CastToF32
+            | P::CastToStr
+            | P::CastF32ToStr
+            | P::TargetHasIntrinsic(_)
+    )
+}
+
+const fn is_always_total_coll_str_prim(op: PrimOp) -> bool {
+    use PrimOp as P;
+    matches!(
+        op,
+        P::ArrayMake
             | P::ArrayLen
             | P::ArrayPush
             | P::ArrayConcat
@@ -242,7 +253,31 @@ fn is_always_total_prim(op: PrimOp) -> bool {
             | P::SeqMake
             | P::SeqConcat
             | P::SeqOrderedValues
+            | P::KeypathShow
+            | P::KeypathOrigin
+            | P::KeypathOriginShow
+            | P::KeypathShard
+            | P::StrLen
+            | P::StrByteLen
+            | P::StrBytes
+            | P::StrSlice
+            | P::StrCodepoints
+            | P::StrSplit
+            | P::StrJoin
+            | P::StrLower
+            | P::StrUpper
+            | P::StrTrim
+            | P::StrNfc
+            | P::StrNfd
+            | P::StrNfkc
+            | P::StrNfkd
     )
+}
+
+/// Returns `true` iff `op` is unconditionally pure and total on all valid inputs.
+#[must_use]
+pub const fn is_always_total_prim(op: PrimOp) -> bool {
+    is_always_total_core_prim(op) || is_always_total_coll_str_prim(op)
 }
 
 fn prim_pure_total(
@@ -258,6 +293,14 @@ fn prim_pure_total(
     }
     let inputs = node_ins(module, nid);
     match op {
+        P::CastToF64 => inputs.first().is_some_and(|&v| {
+            module.edge_fact(v).is_some_and(|f| {
+                matches!(
+                    f.ty,
+                    ZirType::Int | ZirType::F64 | ZirType::F32 | ZirType::Rat
+                )
+            })
+        }),
         P::Div => inputs
             .get(1)
             .is_some_and(|&d| proved_nonzero_int(module, idx, d)),

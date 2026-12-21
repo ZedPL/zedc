@@ -243,7 +243,7 @@ fn bug1_source(n: usize) -> String {
            st = loop i {{\n\
              initial .s: ScanState = {{ .sum = 0; .hits = 0; .last = 0; }};\n\
              while i < tbl.len;\n\
-             cur = tbl[i] else #outOfBounds -> 0;\n\
+             cur = tbl[i];\n\
              s' = s with {{ sum = s.sum + cur, hits = s.hits + 1, last = cur }};\n\
            }}.s;\n\
            st.sum + st.hits + st.last\n\
@@ -282,7 +282,7 @@ local scan(tbl: [int]) -> int {\n\
   st = loop i {\n\
     initial .s: ScanState = { .sum = 0; .hits = 0; .last = 0; };\n\
     while i < tbl.len;\n\
-    cur = tbl[i] else #outOfBounds -> 0;\n\
+    cur = tbl[i];\n\
     s' = s with { sum = s.sum + cur, hits = s.hits + 1, last = cur };\n\
   }.s;\n\
   st.sum + st.hits + st.last\n\
@@ -315,7 +315,7 @@ main() -> int {\n\
     log' = log.push(p);\n\
     p' = p with { a = p.a + i, b = p.b + 1 };\n\
   };\n\
-  last = res.log[7] else #outOfBounds -> res.p;\n\
+  last = res.log[7] else #outOfBounds -> @sentinel res.p;\n\
   res.p.a + res.p.b + last.a * 3 + last.b\n\
 }\n";
 

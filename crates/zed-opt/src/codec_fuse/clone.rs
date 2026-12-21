@@ -428,12 +428,32 @@ pub(super) fn consumer_depends_on_prod_closure(
             }
         }
     }
+    if let Some(ilv) = cons
+        .inner_len_node
+        .and_then(|n| module.node_outputs(n)?.first().copied())
+    {
+        dep_vals.insert(ilv);
+    }
     for t_reg in module.regions.get(cons.cons_t_br).as_slice() {
         for &bp in &t_reg.params {
             let resolved =
                 resolve_gamma_arg(module, Some(cons.outer_node), Some(cons.cons_t_br), bp);
             if dep_vals.contains(&resolved) {
                 dep_vals.insert(bp);
+            }
+        }
+        for &tnid in &t_reg.nodes {
+            if let Some(NodeKind::Theta { body }) = module.nodes.get(tnid).map(|n| n.kind)
+                && body == cons.theta_body
+                && let Some(breg) = module.regions.get(body)
+            {
+                for (s, &tin) in module.node_inputs(tnid).unwrap_or(&[]).iter().enumerate() {
+                    if dep_vals.contains(&tin)
+                        && let Some(&tp) = breg.params.get(s)
+                    {
+                        dep_vals.insert(tp);
+                    }
+                }
             }
         }
     }

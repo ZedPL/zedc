@@ -170,7 +170,7 @@ fn middle_end_ddg_errors_ad_opt_fuel_and_mixed_cryptosafe_branches() -> TestRes 
     let ddg_out = run_middle_end_and_ddg(
         &mut unit.staged,
         &err_diags,
-        &unit.interner,
+        &mut unit.interner,
         MiddleEndLevel::Release,
     )?;
     assert!(ddg_out.middle_end.is_none());

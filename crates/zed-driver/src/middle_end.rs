@@ -253,24 +253,27 @@ pub fn run_middle_end(
 pub(crate) fn run_middle_end_and_ddg(
     staged: &mut StagedUnit,
     diagnostics: &zed_diag::DiagBag,
-    interner: &Interner,
+    interner: &mut Interner,
     level: MiddleEndLevel,
 ) -> Result<MiddleEndDdgOutput, DriverError> {
     let (mut middle_end, egraph_certs) = if diagnostics.has_errors() {
         (None, Vec::new())
     } else {
         let (rep, certs) = run_middle_end_with_certs(staged, interner, level)?;
+        if let Some(res) = staged.residual.as_mut() {
+            ump_rc_spec_pass::disambiguate_rc_spec_clones_for_ddg(
+                &mut res.residual_module,
+                &mut staged.rec_effects,
+                interner,
+            );
+        }
         (Some(rep), certs)
     };
     let (pre_spec_trace_order_cert, trace_order_cert) =
         crate::ddg_emit::attach_compiled_ddg_certs(staged, diagnostics, interner)?;
     if let Some(ref mut rep) = middle_end {
-        enrich_report_with_ddg_unlocks(
-            rep,
-            staged.residual.as_ref(),
-            trace_order_cert.as_ref(),
-            interner,
-        )?;
+        let res = staged.residual.as_ref();
+        enrich_report_with_ddg_unlocks(rep, res, trace_order_cert.as_ref(), interner)?;
     }
     Ok(MiddleEndDdgOutput {
         middle_end,

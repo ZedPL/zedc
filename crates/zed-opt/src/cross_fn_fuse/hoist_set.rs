@@ -72,7 +72,9 @@ pub(super) fn try_hoist_set_producer(
             body,
             arms,
             default_arm: None,
-        } => try_fuse_else_wrapped_parfold(module, root, &prod, use_nid, body, arms, true),
+        } => {
+            try_fuse_else_wrapped_parfold(module, root, &prod, use_nid, body, arms, true, empty_sym)
+        }
         _ => None,
     }
 }

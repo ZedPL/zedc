@@ -33,6 +33,7 @@ mod unique_alias;
 mod unique_alias_tree;
 
 pub use self::error::FuseCheckError;
+pub use self::purity_cache::is_always_total_prim;
 pub(crate) use self::unique_alias::downgrade_shared_container_aliases;
 pub use self::unique_alias::{find_multi_use_unique_values, find_multi_use_unique_values_with_rc};
 

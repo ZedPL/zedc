@@ -22,10 +22,11 @@ use zed_zir::{NodeId, ValueId, ZirType};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, unbox_from_word};
 use crate::ssa_flat_mut_licm::guard_mut_flat_set;
 use crate::ssa_flat_vec::{
-    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa, call_array_set_slow_word,
+    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, FlatElemSsa, call_array_set_slow_word,
     create_slow_merge, finish_word_merge, guard_step, ssa_flat_chain,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_ext::ssa_ump_elide::emit_ump_cow_guard_or_elide;
 use crate::ssa_restitute::{compute_call_restitute_mask, emit_array_set_fast};
 
 use super::is_cryptosafe_func;
@@ -126,30 +127,37 @@ fn static_scalar_flat_kind<M: Module>(
     }
 }
 
-fn emit_inline_guards(
-    b: &mut FunctionBuilder<'_>,
+fn emit_inline_guards<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    arr_vid: Option<ValueId>,
     at: Value,
     ap: Value,
     spec: ScalarSetSpec,
     slow_blk: Block,
 ) {
     let mf = MachMemFlags::trusted();
-    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, at, tag::HEAP_PTR as i64);
-    guard_step(b, is_heap, slow_blk);
-    let non_null = b.ins().icmp_imm_u(IntCC::NotEqual, ap, 0);
-    guard_step(b, non_null, slow_blk);
-    let rc = b.ins().load(types::I64, mf, ap, FLAT_RC_OFF);
-    let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-    guard_step(b, is_uniq, slow_blk);
-    let otag = b.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
-    let tag_ok = b
+    let is_heap = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, at, tag::HEAP_PTR as i64);
+    guard_step(&mut fl.builder, is_heap, slow_blk);
+    let non_null = fl.builder.ins().icmp_imm_u(IntCC::NotEqual, ap, 0);
+    guard_step(&mut fl.builder, non_null, slow_blk);
+    emit_ump_cow_guard_or_elide(fl, Some(nid), arr_vid, at, ap, false, slow_blk);
+    let otag = fl.builder.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
+    let tag_ok = fl
+        .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, otag, spec.kind.obj_tag() as i64);
-    guard_step(b, tag_ok, slow_blk);
+    guard_step(&mut fl.builder, tag_ok, slow_blk);
     if !spec.elide_bounds {
-        let len = b.ins().uload32(mf, ap, FLAT_LEN_OFF);
-        let in_b = b.ins().icmp(IntCC::UnsignedLessThan, spec.idx_reg, len);
-        guard_step(b, in_b, slow_blk);
+        let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
+        let in_b = fl
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, spec.idx_reg, len);
+        guard_step(&mut fl.builder, in_b, slow_blk);
     }
 }
 
@@ -202,7 +210,7 @@ fn emit_scalar_array_set_fast<M: Module>(
         }
         mh.pre_ptr
     } else {
-        emit_inline_guards(&mut fl.builder, at, ap, spec, slow_blk);
+        emit_inline_guards(fl, nid, inputs.first().copied(), at, ap, spec, slow_blk);
         spec.store.emit_val_tag_guard(&mut fl.builder, slow_blk);
         ap
     };

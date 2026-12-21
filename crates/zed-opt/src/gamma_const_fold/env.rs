@@ -29,6 +29,7 @@ pub(super) enum KnownFact {
     reason = "negative fact variants all denote negated predicates"
 )]
 pub(super) enum NegFact {
+    NotBool(bool),
     NotInt(i128),
     NotAtom(SymId),
     NotAtomTag(SymId),
@@ -270,6 +271,12 @@ fn eval_eq_ne(
         (Some(KnownFact::Atom(x)), Some(KnownFact::Atom(y))) => {
             Some(ConstVal::Bool((x == y) == is_eq))
         }
+        (None, Some(KnownFact::Bool(k))) if env.has_neg(a, NegFact::NotBool(k)) => {
+            Some(ConstVal::Bool(!is_eq))
+        }
+        (Some(KnownFact::Bool(k)), None) if env.has_neg(b, NegFact::NotBool(k)) => {
+            Some(ConstVal::Bool(!is_eq))
+        }
         (None, Some(KnownFact::Int(k))) if env.has_neg(a, NegFact::NotInt(k)) => {
             Some(ConstVal::Bool(!is_eq))
         }
@@ -351,14 +358,21 @@ fn extract_bool_pred_facts(
                 };
                 out.push(fact);
             }
-            (PrimOp::Eq, [a, b]) => push_eq_facts(env, *a, *b, pol, out),
-            (PrimOp::Ne, [a, b]) => push_eq_facts(env, *a, *b, !pol, out),
+            (PrimOp::Eq, [a, b]) => push_eq_facts(module, env, *a, *b, pol, out),
+            (PrimOp::Ne, [a, b]) => push_eq_facts(module, env, *a, *b, !pol, out),
             _ => {}
         }
     }
 }
 
-fn push_eq_facts(env: &ScopedEnv, a: ValueId, b: ValueId, eq_holds: bool, out: &mut Vec<ArmFact>) {
+fn push_eq_facts(
+    module: &ZirModule,
+    env: &ScopedEnv,
+    a: ValueId,
+    b: ValueId,
+    eq_holds: bool,
+    out: &mut Vec<ArmFact>,
+) {
     let pair = match (env.get_fact(a), env.get_fact(b)) {
         (None, Some(k)) => Some((a, k)),
         (Some(k), None) => Some((b, k)),
@@ -371,7 +385,13 @@ fn push_eq_facts(env: &ScopedEnv, a: ValueId, b: ValueId, eq_holds: bool, out: &
         out.push(ArmFact::Pos(target, fact));
     } else {
         match fact {
-            KnownFact::Bool(bv) => out.push(ArmFact::Pos(target, KnownFact::Bool(!bv))),
+            KnownFact::Bool(bv) => {
+                if matches!(module.edge_fact(target).map(|f| &f.ty), Some(ZirType::Bool)) {
+                    out.push(ArmFact::Pos(target, KnownFact::Bool(!bv)));
+                } else {
+                    out.push(ArmFact::Neg(target, NegFact::NotBool(bv)));
+                }
+            }
             KnownFact::Int(k) => out.push(ArmFact::Neg(target, NegFact::NotInt(k))),
             KnownFact::Atom(s) => out.push(ArmFact::Neg(target, NegFact::NotAtom(s))),
             KnownFact::AtomTag(_) => {}

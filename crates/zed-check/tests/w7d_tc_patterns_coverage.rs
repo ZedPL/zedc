@@ -170,7 +170,7 @@ fn failure_repairs_widen_all_payload_kinds_and_recheck_cleanly() -> TestRes {
     // Absent tag in multi-tag `else` gets `never` payload (unioned with present tag's `int`).
     let absent_tag = r#"
 g() -> int | #a(int) = #a(5);
-h() -> int = g() else (#a(x) | #b(x)) -> x + 1;
+h() -> int = g() else (#a(x) | #b(x)) -> @sentinel (x + 1);
 "#;
     assert!(check_codes(absent_tag).is_empty());
 

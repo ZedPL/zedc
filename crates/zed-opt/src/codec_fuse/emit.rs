@@ -392,3 +392,53 @@ pub(super) fn emit_const_before(
     }
     vid
 }
+
+/// Verifies that every node neutralized when eliminating `cons` (`len_node`,
+/// `guard_cond_node`, and any unmapped outputs of `cons.outer_node`) has NO
+/// escaping uses in `enclosing`.
+pub(super) fn consumer_len_and_guard_exclusive(
+    module: &ZirModule,
+    enclosing: RegionId,
+    cons: &crate::codec_fuse::graph::ConsumerPlan,
+) -> bool {
+    let Some(reg) = module.regions.get(enclosing) else {
+        return false;
+    };
+    let len_val = module
+        .node_outputs(cons.len_node)
+        .and_then(|o| o.first().copied());
+    if let Some(lv) = len_val
+        && (reg.results.contains(&lv)
+            || reg.nodes.iter().any(|&nid| {
+                nid != cons.outer_node
+                    && cons.guard_cond_node != Some(nid)
+                    && crate::codec_fuse::scan::node_tree_uses_val(module, nid, lv)
+            }))
+    {
+        return false;
+    }
+    if let Some(gv) = cons
+        .guard_cond_node
+        .and_then(|n| module.node_outputs(n)?.first().copied())
+        && (reg.results.contains(&gv)
+            || reg.nodes.iter().any(|&nid| {
+                nid != cons.outer_node
+                    && crate::codec_fuse::scan::node_tree_uses_val(module, nid, gv)
+            }))
+    {
+        return false;
+    }
+    module
+        .node_outputs(cons.outer_node)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .all(|(ci, &ov)| {
+            cons.outer_out_to_state.get(ci).copied().flatten().is_some()
+                || (!reg.results.contains(&ov)
+                    && !reg
+                        .nodes
+                        .iter()
+                        .any(|&nid| crate::codec_fuse::scan::node_tree_uses_val(module, nid, ov)))
+        })
+}

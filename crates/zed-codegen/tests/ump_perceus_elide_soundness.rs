@@ -148,15 +148,17 @@ fn elides_cow_dismantle_unique_and_shared_drops_with_zero_poison_trips() -> Test
     let m = mb.finish();
     let rc = plan_module_rc(&m)?;
     let clif_ump = dump_module_clif(&m, &rc, AtomTable::default(), OptLevel::Speed, true)?;
-    let mut m_no_ump = m.clone();
-    m_no_ump.cryptosafe_funcs.push(mf);
-    let rc_no_ump = plan_module_rc(&m_no_ump)?;
-    let clif_no_ump = dump_module_clif(
-        &m_no_ump,
-        &rc_no_ump,
+    let mut atomic_roots = ShareRoots::new();
+    for vid in [a0, a1, fa0, fa1] {
+        atomic_roots.shared_values.insert(vid);
+    }
+    let clif_no_ump = dump_module_clif_with_share_roots(
+        &m,
+        &rc,
         AtomTable::default(),
         OptLevel::Speed,
         true,
+        &atomic_roots,
     )?;
     let bxor_ump = clif_ump.matches("bxor").count();
     let bxor_no_ump = clif_no_ump.matches("bxor").count();
@@ -262,8 +264,8 @@ fn blocks_elision_on_cryptosafe_atomic_and_stack_excluded_values() -> TestRes {
         &roots,
     )?;
     assert!(
-        clif_at.matches("bxor").count() > 0,
-        "atomic array ArraySet must retain runtime CoW bxor guard"
+        clif_at.contains("load.i64 notrap aligned") && clif_at.contains("icmp eq"),
+        "atomic array ArraySet must retain runtime FLAT_RC_OFF load + rc==1 CoW guard:\n{clif_at}"
     );
     let jit_at = JitModule::compile_with_share_roots(&m_at, &rc_at, JitConfig::default(), &roots)?;
     assert_eq!(jit_at.ump_stats().cow_checks_elided, 0);

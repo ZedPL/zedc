@@ -162,7 +162,7 @@ pub(crate) fn compile_prepared_source(
     let me = crate::middle_end::run_middle_end_and_ddg(
         &mut staged,
         &diagnostics,
-        &interner,
+        &mut interner,
         config.middle_end,
     )?;
     Ok(CompiledUnit {

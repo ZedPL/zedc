@@ -58,17 +58,12 @@ fn compiler_rejects_multi_result_guarded_fn_bad_arity_64_restitute_params_and_bo
         let atoms = AtomTable::from_interner(&mut interner);
         let sp = Span::synthetic();
 
-        // 1. Multi-result stack-guarded function rejected cleanly.
+        // 1. Zero-result stack-guarded function rejected cleanly.
         let mut b1 = ModuleBuilder::new();
-        let (fid, rid, _) = b1.begin_function(interner.intern("multi_rec"), &[], true, sp)?;
-        let (_, c) = b1.emit_apply(
-            rid,
-            ApplyTarget::Direct(fid),
-            &[],
-            &[EdgeFact::unknown(), EdgeFact::unknown()],
-            sp,
-        )?;
-        b1.set_region_results(rid, &[c[1], c[0]])?;
+        let (fid, rid, _) = b1.begin_function(interner.intern("empty_rec"), &[], true, sp)?;
+        let _ = b1.emit_apply(rid, ApplyTarget::Direct(fid), &[], &[], sp)?;
+        let _ = b1.emit_apply(rid, ApplyTarget::Direct(fid), &[], &[], sp)?;
+        b1.set_region_results(rid, &[])?;
         let m1 = b1.finish();
         let rc1 = plan_module_rc(&m1)?;
         assert!(matches!(
