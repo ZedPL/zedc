@@ -70,18 +70,18 @@ The package adheres to GitHub Linguist's grammar guidelines:
 
 | Construct | Example | Scope |
 |---|---|---|
-| Doc / line / nested block comments | `///`, `//`, `/* /* */ */` | `comment.line.documentation.zed`, `comment.line.double-slash.zed`, `comment.block.zed` |
+| Doc / watch / line / nested block comments | `///`, `//!`, `//>`, `//`, `/* /* */ */` | `comment.line.documentation.zed`, `comment.line.watch-probe.zed`, `comment.line.double-slash.zed`, `comment.block.zed` |
 | Single / triple strings & escapes | `"a\n\u{202E}"`, `"""..."""`, `${e}` | `string.quoted.{double,triple}.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
 | Numbers | `0xFF`, `0o75`, `0b10`, `0.1r`, `1.0f64`, `1_000` | `constant.numeric.{integer.*,rational,float}.zed` |
-| Atoms & annotations | `#ok`, `#_`, `@checked` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.zed` / `entity.name.tag.annotation.zed` |
+| Atoms & annotations | `#ok`, `#_`, `@sentinel`, `@intrinsic`, `@idempotentWrite`, `@decides` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.zed` / `entity.name.tag.annotation.zed` |
 | Reserved keywords (36) | `if`, `else`, `match`, `loop`, `struct`, `initial`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
-| Position-sensitive words (6) | `if c then a else b`, `where`, `with carryForward`, `>< (+) tree`, `grammar { a sep "," }` | Context-scoped keywords without clobbering `outer.then(inner)` or `xs.where(p)` |
+| Position-sensitive words (7) | `if c then a else b`, `where`, `with carryForward`, `>< (+) tree`, `grammar { bytes(0x5A) a sep "," }` | Context-scoped keywords & binary grammar `bytes(...)` without clobbering `outer.then(inner)` or `xs.where(p)` |
 | Dot-exposed bindings | `.x = e;`, `.x: T = e;`, `.(a, b) = e;`, `.{ a } = e;`, `initial .x = 0;` | `punctuation.accessor.expose.zed`, `variable.other.exposed.zed` |
 | Primed state variables | `x'`, `pos'.x` | `variable.other.primed.zed`, `punctuation.accessor.prime.zed` |
 | Infix calls & meta-reads | `a ~plus~ b`, `xs::len`, `main::files` | `entity.name.function.infix.zed`, `support.variable.property.meta.zed` |
-| Operators | `<-`, `><`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
+| Operators | `<->`, `<-`, `><`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
 | Types & type variables | `int`, `f64`, `Utf8String`, `Point`, `T`, `T1` | `support.type.{primitive,builtin}.zed`, `entity.name.type.zed`, `entity.name.type.parameter.zed` |
-| Declarations, calls & labels | `struct Point`, `law assoc`, `Point.origin`, `f(x)`, `label:`, `pl:` | `entity.name.type.*`, `entity.name.function.*`, `variable.parameter.label.zed` |
+| Declarations, calls & labels | `struct Point`, `law assoc`, `proof lemma`, `Point.origin`, `f(x)`, `label:`, `pl:` | `entity.name.type.*`, `entity.name.function.*`, `variable.parameter.label.zed` |
 
 ## Verification
 

@@ -523,7 +523,67 @@ function verifyManifestAndBranding() {
   }
 }
 
+
+function verifyPostStage0SyncConstructs() {
+  const allAnnots = [
+    "sentinel", "idempotentWrite", "intrinsic", "equivalent", "memoized",
+    "decides", "cost", "require", "approx", "exactEmulate", "cryptosafe",
+    "foreign", "export", "total", "pure", "ensure", "invariant", "measure",
+    "fuel", "exact", "sanitizer", "borrowed", "preallocated", "erased",
+  ];
+  const src = [
+    "//! Module documentation header",
+    "/// Item documentation comment",
+    "//> watch_expr + 1",
+    "type RegMap = #fp | #lr <-> int[0..=31];",
+    "regs: #fp | #lr <-> int = { #fp <-> 29, #lr <-> 30 };",
+    "rev = regs.inv;",
+    "s1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;",
+    "s2(xs: [int], i: int, c: bool) -> int = xs[i] else #outOfBounds -> @sentinel if c then -1 else -2;",
+    "s3(xs: [int], i: int, c: bool) -> int = xs[i] else #outOfBounds -> if c then @sentinel -1 else @sentinel -2;",
+    "par = (xs >< (&&&), ys >< (|||), xs >< (&&&) tree, ys >< (|||) unordered);",
+    "struct FrameHdr grammar { bytes(0x5A, 0x45) kind: u8 seq: u16 with endian(#big) }",
+    "wm1 = for x in xs where match { #ok(v) -> v };",
+    "wm2 = for x in xs where match x { #ok(v) -> v, #_ -> 0 };",
+    "proof lemma(x: int) { x == x }",
+    "law id_law(x: int) = x == x proof { x == x }",
+    "loop outer { initial outer::frames[0].acc = 0; initial .count = 0; .x = 1; .(a, b) = p; .{ k, v } = r; x*.push(1); .count' = count + 1; }",
+    "annots = (" + allAnnots.map((a) => `@${a}`).join(", ") + ");",
+  ].join("\n");
+
+  const { tokens, finalStackDepth } = tokenize(src);
+  if (finalStackDepth !== 1) throw new Error(`unbalanced sync stack: ${finalStackDepth}`);
+  assertAllNonWsScoped(tokens, "post-stage0-sync");
+
+  for (const [txt, sc, lbl] of [
+    ["//!", "punctuation.definition.comment.zed", "module-doc-punct"],
+    [" Module documentation header", "comment.line.documentation.zed", "module-doc"],
+    ["///", "punctuation.definition.comment.zed", "item-doc-punct"],
+    ["//>", "punctuation.definition.comment.zed", "watch-punct"],
+    ["<->", "keyword.operator.bijective.zed", "bijective-arrow"],
+    ["&&&", "keyword.operator.logical.parallel.zed", "par-and-reduce"],
+    ["|||", "keyword.operator.logical.parallel.zed", "par-or-reduce"],
+    ["bytes", "support.function.grammar.bytes.zed", "grammar-bytes"],
+    ["FrameHdr", "entity.name.type.struct.zed", "grammar-struct"],
+    ["lemma", "entity.name.function.proof.zed", "proof-decl-name"],
+    ["proof", "keyword.declaration.proof.zed", "proof-decl-kw"],
+    ["frames", "support.variable.property.meta.zed", "frame-boundary-meta"],
+    ["push", "entity.name.function.method.zed", "mut-method-push"],
+    ["*.", "keyword.operator.accessor.zed", "mut-method-op"],
+  ]) {
+    assertScope(tokens, txt, sc, lbl);
+  }
+  for (const a of allAnnots) {
+    assertScope(tokens, a, "entity.name.tag.annotation.zed", `annot-${a}`);
+  }
+  // Ensure `bytes(...)` outside grammar blocks is NOT scoped as grammar-bytes
+  const outsideBytes = tokenize("b = bytes(4);").tokens;
+  assertAllNonWsScoped(outsideBytes, "outside-bytes");
+  assertNotScope(outsideBytes, "bytes", "support.function.grammar.bytes.zed", "outside-bytes-not-grammar");
+}
+
 verifyManifestAndBranding();
+verifyPostStage0SyncConstructs();
 verifyCoreConstructs();
 verifyMemberAndRangeAccess();
 const { corpusCount, totalTokens } = verifyKeywordsAndCorpus();

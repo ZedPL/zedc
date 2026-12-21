@@ -1,0 +1,299 @@
+//! Pure-Zed mirror of the per-heap generational table backing Perceus-counted resource boxes.
+//!
+//! Models `RtResourceStats`, `pack_slot_token`/`unpack_slot_token` (12-bit generation + 20-bit slot index +
+//! bit 31 reclaimed marker), idempotent `close_once` latching, `notify_error` delivery with optional
+//! `on_error_closes`, and slot reclamation on Perceus drop with `RC=1` in-place updates.
+//!
+//! Mirrors: crates/zed-rt/src/abi_resource_table.rs
+
+/// Generational slot token bit-layout constants (`crates/zed-rt/src/abi_resource_table.rs`).
+RESOURCE_TOKEN_BITS = {
+    // Low 20 bits encode slot index (`0..=1_048_575`).
+    #idxBits -> 20,
+    #idxMask -> 1048575,
+    // Next 12 bits encode slot generation (`0..=4095`).
+    #genMask -> 4095,
+    // Bit 31 (`1 << 31`) marks a reclaimed slot inside its stored generation word.
+    #reclaimedBit -> 2147483648,
+};
+
+/// Conservation counters for Perceus resources owned by one runtime heap.
+struct RtResourceStats {
+    /// Total resources acquired in this heap.
+    init_count: int,
+    /// Resources currently open (acquired and not yet physically closed).
+    open_resources: int,
+    /// Physical `close` executions performed (invariant: `<= init_count`).
+    physical_close_count: int,
+    /// Duplicate `close` calls suppressed idempotently by the `closed` latch.
+    idempotent_noop_close_count: int,
+    /// Total `on_error` notifications delivered to live resources.
+    on_error_count: int,
+}
+
+/// Returns `true` iff every initialized resource has been physically closed strictly once.
+///
+/// ## Returns
+/// `true` iff `open_resources == 0 && physical_close_count == init_count`.
+RtResourceStats.is_conserved -> bool = this.open_resources == 0
+    && this.physical_close_count == this.init_count;
+
+/// Packs `(generation, idx)` into a 32-bit generational resource slot token.
+///
+/// ## Params
+/// - [generation]: Slot generation (`0..=4095`, masked to 12 bits).
+/// - [idx]: Slot index (`0..=1_048_575`, masked to 20 bits).
+///
+/// ## Returns
+/// Packed 32-bit slot token `((generation & 0x0FFF) << 20) | (idx & 0xFFFFF)`.
+rt_pack_slot_token(generation: int, idx: int) -> int = bitOr(
+    shl(bitAnd(generation, RESOURCE_TOKEN_BITS[#genMask]), RESOURCE_TOKEN_BITS[#idxBits]),
+    bitAnd(idx, RESOURCE_TOKEN_BITS[#idxMask]),
+);
+
+/// Unpacks a 32-bit generational slot token [token] into `(generation, idx)`.
+///
+/// ## Params
+/// - [token]: Packed 32-bit slot token.
+///
+/// ## Returns
+/// `(generation, idx)` tuple.
+rt_unpack_slot_token(token: int) -> (int, int) = (
+    bitAnd(shr(token, RESOURCE_TOKEN_BITS[#idxBits]), RESOURCE_TOKEN_BITS[#genMask]),
+    bitAnd(token, RESOURCE_TOKEN_BITS[#idxMask]),
+);
+
+/// Single slot in [RtResourceTable] tracking one Perceus-counted resource handle.
+struct RtResourceSlot {
+    /// Caller-assigned resource kind discriminant.
+    kind_tag: int,
+    /// Opaque user payload passed to the finalizer on physical close.
+    user_payload: int,
+    /// Whether `notify_error` immediately triggers an idempotent physical close.
+    on_error_closes: bool,
+    /// Idempotent close latch (`true` once physically closed).
+    closed: bool,
+    /// Packed generation (`0..=4095`) plus `RECLAIMED_BIT` (bit 31) when reclaimed.
+    generation: int,
+    /// Number of `on_error` notifications delivered while open.
+    on_error_count: int,
+    /// Most recent error code delivered via `notify_error`.
+    last_error_code: int,
+}
+
+/// Per-heap generational table backing Perceus-counted resource boxes (`design/05-09 §1`).
+struct RtResourceTable {
+    /// Flat slot arena indexed by the low 20 bits of each slot token.
+    slots: [RtResourceSlot],
+    /// LIFO free-list of reclaimed slot indices ready for reuse.
+    free_list: [int],
+    /// Running conservation statistics for all resources owned by this table.
+    stats: RtResourceStats,
+}
+
+/// Creates an empty [RtResourceTable] with zeroed conservation counters.
+///
+/// ## Returns
+/// Fresh empty [RtResourceTable].
+rt_resource_table_new() -> RtResourceTable = RtResourceTable(
+    slots: [],
+    free_list: [],
+    stats: RtResourceStats(
+        init_count: 0,
+        open_resources: 0,
+        physical_close_count: 0,
+        idempotent_noop_close_count: 0,
+        on_error_count: 0,
+    ),
+);
+
+/// Updates [slots] at [idx] in `O(1)` via Perceus `RC=1` in-place reuse (bounds pre-checked).
+local slots_set_unique(slots: [RtResourceSlot], idx: int, slot: RtResourceSlot) -> [RtResourceSlot] = if idx
+    >= 0
+    && idx < slots.len { slots.set(idx, slot) } else { [] };
+
+/// Validates [token] against [tbl] and returns `(slot_idx, slot)` if live and non-stale.
+local lookup_live_slot(tbl: RtResourceTable, token: int) -> (int, RtResourceSlot) | #staleSlot {
+    (gen, idx) = rt_unpack_slot_token(token);
+    if idx < 0 || idx >= tbl.slots.len { #staleSlot } else {
+        slot = tbl.slots[idx];
+        // A reclaimed slot has `RECLAIMED_BIT` set so its stored generation never equals `gen`.
+        if slot.generation != gen then #staleSlot else (idx, slot)
+    }
+}
+
+/// Acquires a new resource slot in [tbl], reusing a reclaimed slot from `free_list` when available.
+///
+/// ## Params
+/// - [tbl]: Resource table.
+/// - [kind_tag]: Resource kind discriminant.
+/// - [user_payload]: Opaque payload delivered to close callback.
+/// - [on_error_closes]: Whether `notify_error` closes the resource.
+///
+/// ## Returns
+/// `(updated_table, packed_slot_token)`, or `#slotExhausted` if `>= 2^20` slots are live.
+rt_resource_acquire(tbl: RtResourceTable, kind_tag: int, user_payload: int, on_error_closes: bool) -> (
+    RtResourceTable,
+    int,
+)
+    | #slotExhausted {
+    next_stats = tbl.stats with {
+        init_count = tbl.stats.init_count + 1,
+        open_resources = tbl.stats.open_resources + 1,
+    };
+    if tbl.free_list.len > 0 {
+        // Pop last free index in O(1); `free_list.len > 0` proves `last_pos` is in bounds.
+        last_pos = tbl.free_list.len - 1;
+        idx = tbl.free_list[last_pos];
+        new_free = tbl.free_list.slice(0, last_pos);
+        if idx < 0 || idx >= tbl.slots.len { #slotExhausted } else {
+            prev = tbl.slots[idx];
+            // Strip `RECLAIMED_BIT` and bump generation modulo 4096.
+            next_gen = bitAnd(prev.generation + 1, RESOURCE_TOKEN_BITS[#genMask]);
+            fresh = RtResourceSlot(
+                kind_tag:,
+                user_payload:,
+                on_error_closes:,
+                closed: false,
+                generation: next_gen,
+                on_error_count: 0,
+                last_error_code: 0,
+            );
+            next_slots = slots_set_unique(tbl.slots, idx, fresh);
+            (
+                RtResourceTable(slots: next_slots, free_list: new_free, stats: next_stats),
+                rt_pack_slot_token(next_gen, idx),
+            )
+        }
+    } else if tbl.slots.len > RESOURCE_TOKEN_BITS[#idxMask] { #slotExhausted } else {
+        idx = tbl.slots.len;
+        fresh = RtResourceSlot(
+            kind_tag:,
+            user_payload:,
+            on_error_closes:,
+            closed: false,
+            generation: 0,
+            on_error_count: 0,
+            last_error_code: 0,
+        );
+        (
+            RtResourceTable(slots: tbl.slots.push(fresh), free_list: tbl.free_list, stats: next_stats),
+            rt_pack_slot_token(0, idx),
+        )
+    }
+}
+
+/// Returns whether the live resource addressed by [token] in [tbl] is already closed.
+///
+/// ## Params
+/// - [tbl]: Resource table.
+/// - [token]: Packed 32-bit slot token.
+///
+/// ## Returns
+/// `true` if closed, `false` if open, or `#staleSlot` when [token] is stale or reclaimed.
+rt_resource_is_closed(tbl: RtResourceTable, token: int) -> bool | #staleSlot = match lookup_live_slot(
+    tbl,
+    token,
+) {
+    #staleSlot -> #staleSlot,
+    (_, slot) -> slot.closed,
+};
+
+/// Idempotently closes the resource addressed by [token] in [tbl].
+///
+/// ## Params
+/// - [tbl]: Resource table.
+/// - [token]: Packed 32-bit slot token.
+///
+/// ## Returns
+/// `(updated_table, did_physical_close)` where `did_physical_close` is `true` only on the first close, or
+/// `#staleSlot` when [token] is stale or reclaimed.
+rt_resource_close_once(tbl: RtResourceTable, token: int) -> (RtResourceTable, bool)
+    | #staleSlot = match lookup_live_slot(tbl, token) {
+    #staleSlot -> #staleSlot,
+    (idx, slot) -> if slot.closed {
+        s1 = tbl.stats with { idempotent_noop_close_count = tbl.stats.idempotent_noop_close_count + 1 };
+        (tbl with { stats = s1 }, false)
+    } else {
+        closed_slot = slot with { closed = true };
+        s1 = tbl.stats with {
+            physical_close_count = tbl.stats.physical_close_count + 1,
+            open_resources = tbl.stats.open_resources - 1,
+        };
+        next_slots = slots_set_unique(tbl.slots, idx, closed_slot);
+        (RtResourceTable(slots: next_slots, free_list: tbl.free_list, stats: s1), true)
+    },
+};
+
+/// Delivers an error notification [err_code] to the live resource at [token] in [tbl].
+///
+/// If the slot is already closed, returns `(tbl, false)` without incrementing counters. When
+/// `on_error_closes` is set on the slot, performs an idempotent physical close immediately.
+///
+/// ## Params
+/// - [tbl]: Resource table.
+/// - [token]: Packed 32-bit slot token.
+/// - [err_code]: 32-bit failure atom code.
+///
+/// ## Returns
+/// `(updated_table, did_physical_close)` or `#staleSlot`.
+rt_resource_notify_error(tbl: RtResourceTable, token: int, err_code: int) -> (RtResourceTable, bool)
+    | #staleSlot = match lookup_live_slot(tbl, token) {
+    #staleSlot -> #staleSlot,
+    (idx, slot) -> if slot.closed { (tbl, false) } else {
+        noted = slot with { on_error_count = slot.on_error_count + 1, last_error_code = err_code };
+        s1 = tbl.stats with { on_error_count = tbl.stats.on_error_count + 1 };
+        if noted.on_error_closes {
+            closed_slot = noted with { closed = true };
+            s2 = s1 with {
+                physical_close_count = s1.physical_close_count + 1,
+                open_resources = s1.open_resources - 1,
+            };
+            next_slots = slots_set_unique(tbl.slots, idx, closed_slot);
+            (RtResourceTable(slots: next_slots, free_list: tbl.free_list, stats: s2), true)
+        } else {
+            next_slots = slots_set_unique(tbl.slots, idx, noted);
+            (RtResourceTable(slots: next_slots, free_list: tbl.free_list, stats: s1), false)
+        }
+    },
+};
+
+/// Closes (if still open) and reclaims the slot addressed by [token] on Perceus drop.
+///
+/// Mirrors `close_slot_on_drop` in `crates/zed-rt/src/abi_resource_table.rs`: sets `RECLAIMED_BIT` on the
+/// slot's generation so any stale token fails `lookup_live_slot`, and pushes `idx` onto `free_list` for O(1)
+/// reuse.
+///
+/// ## Params
+/// - [tbl]: Resource table.
+/// - [token]: Packed 32-bit slot token.
+///
+/// ## Returns
+/// Updated [RtResourceTable] (stale tokens are ignored cleanly).
+rt_resource_reclaim_on_drop(tbl: RtResourceTable, token: int) -> RtResourceTable = match lookup_live_slot(
+    tbl,
+    token,
+) {
+    #staleSlot -> tbl,
+    (idx, slot) -> {
+        was_open = !slot.closed;
+        reclaimed = slot with {
+            closed = true,
+            generation = bitOr(slot.generation, RESOURCE_TOKEN_BITS[#reclaimedBit]),
+        };
+        s1 = if was_open {
+            tbl.stats with {
+                physical_close_count = tbl.stats.physical_close_count + 1,
+                open_resources = tbl.stats.open_resources - 1,
+            }
+        } else { tbl.stats };
+        next_slots = slots_set_unique(tbl.slots, idx, reclaimed);
+        RtResourceTable(slots: next_slots, free_list: tbl.free_list.push(idx), stats: s1)
+    },
+};
+
+/// Returns the total number of backing slots ever allocated in [tbl].
+rt_resource_allocated_slots(tbl: RtResourceTable) -> int = tbl.slots.len;
+
+/// Returns a snapshot of [tbl]'s [RtResourceStats] conservation counters.
+rt_resource_stats(tbl: RtResourceTable) -> RtResourceStats = tbl.stats;
