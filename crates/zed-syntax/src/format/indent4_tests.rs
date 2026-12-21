@@ -60,9 +60,9 @@ fn collect_zed_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Box<dyn E
 
 #[test]
 fn indent_width_options_scaling_and_cli_parsing() -> TestRes {
-    assert_eq!(CANON_INDENT_WIDTH, 2);
+    assert_eq!(CANON_INDENT_WIDTH, 4);
     assert_eq!(CANON_INDENT_WIDTH_4, 4);
-    assert_eq!(IndentWidth::default(), IndentWidth::Two);
+    assert_eq!(IndentWidth::default(), IndentWidth::Four);
     assert_eq!(IndentWidth::Two.spaces(), 2);
     assert_eq!(IndentWidth::Four.spaces(), 4);
 
@@ -72,14 +72,14 @@ fn indent_width_options_scaling_and_cli_parsing() -> TestRes {
     assert_eq!(IndentWidth::from_spaces(8), None);
 
     assert_eq!(IndentWidth::Two.scale_indent(0), 0);
-    assert_eq!(IndentWidth::Two.scale_indent(2), 2);
-    assert_eq!(IndentWidth::Two.scale_indent(4), 4);
+    assert_eq!(IndentWidth::Two.scale_indent(4), 2);
+    assert_eq!(IndentWidth::Two.scale_indent(8), 4);
     assert_eq!(IndentWidth::Four.scale_indent(0), 0);
-    assert_eq!(IndentWidth::Four.scale_indent(2), 4);
-    assert_eq!(IndentWidth::Four.scale_indent(4), 8);
-    assert_eq!(IndentWidth::Four.scale_indent(6), 12);
+    assert_eq!(IndentWidth::Four.scale_indent(4), 4);
+    assert_eq!(IndentWidth::Four.scale_indent(8), 8);
+    assert_eq!(IndentWidth::Four.scale_indent(12), 12);
 
-    assert_eq!(IndentWidth::parse_cli_args(&[])?, IndentWidth::Two);
+    assert_eq!(IndentWidth::parse_cli_args(&[])?, IndentWidth::Four);
     assert_eq!(
         IndentWidth::parse_cli_args(&["--check", "--indent", "4"])?,
         IndentWidth::Four
@@ -113,7 +113,7 @@ fn stateless_render_width_tag_switches_indent_cleanly() {
     let rb = arena.static_text("}");
     let root = arena.concat(&[lb, nested, nl, rb]);
 
-    assert_eq!(arena.render(root, CANON_LINE_WIDTH), "{\n  x\n}\n");
+    assert_eq!(arena.render(root, CANON_LINE_WIDTH), "{\n    x\n}\n");
     assert_eq!(
         arena.render(root, IndentWidth::Two.encode_render_width(CANON_LINE_WIDTH)),
         "{\n  x\n}\n"
@@ -129,7 +129,7 @@ fn stateless_render_width_tag_switches_indent_cleanly() {
         arena.render_with_indent(root, CANON_LINE_WIDTH, IndentWidth::Four),
         "{\n    x\n}\n"
     );
-    assert_eq!(arena.render(root, CANON_LINE_WIDTH), "{\n  x\n}\n");
+    assert_eq!(arena.render(root, CANON_LINE_WIDTH), "{\n    x\n}\n");
 }
 
 #[test]
@@ -204,8 +204,10 @@ fn canon4_depths_packed_imports_wrapping_and_modes() -> TestRes {
     );
     assert!(out_nest.contains("\n        _ -> 3,\n    }\n"));
 
-    // 2. Default 2-space formatter remains completely unaffected.
-    let out2 = format_source_canonical(fid, src_nest)?;
+    // 2. Default formatter now emits canonical 4-space indentation; explicit 2-space remains available.
+    let out_def = format_source_canonical(fid, src_nest)?;
+    assert_eq!(out_def.formatted, out_nest);
+    let out2 = format_source_canonical_with_indent(fid, src_nest, IndentWidth::Two)?;
     assert!(out2.formatted.contains("\n  v = x + 1;\n  match v {\n"));
 
     // 3. Packed consecutive top-level imports & 4-space wrapped multi-line import.

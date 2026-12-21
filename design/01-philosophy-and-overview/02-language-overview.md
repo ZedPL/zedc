@@ -12,7 +12,7 @@ Every executable Zed program enters at `main`, which receives one `MainArgs` rec
 
 <pre><code><i>// Hello, world (exit status 0)</i>
 main(m: <b>MainArgs</b>) {
-  m.stdout &lt;- "Hello, world!\n";
+    m.stdout &lt;- "Hello, world!\n";
 }</code></pre>
 
 Streams and files are ordinary morphisms. Pushing a rank-keyed collection into an ordered output port writes its entries in rank order:
@@ -161,7 +161,7 @@ p1 = Point(x: 1.0, y: 2.0);
 p2 = p1 <b>with</b> { x = 3.0 };
 
 area(s: Shape) -&gt; <b>f64</b> {
-  <b>match</b> s { Circle(r:) -&gt; 3.141592653589793 * r * r, Rect(w:, h:) -&gt; w * h }
+    <b>match</b> s { Circle(r:) -&gt; 3.141592653589793 * r * r, Rect(w:, h:) -&gt; w * h }
 }</code></pre>
 
 Operator-built patterns (`|`, ranges, `is`) are always explicitly parenthesized so patterns never need a precedence table:

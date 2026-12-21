@@ -82,25 +82,25 @@ cancelAll: (ring: Ptr(Ring)) -&gt; <b>i32</b> | <b>#lost</b>;
 
 <b><i>@foreign</i></b>("uringshim", "ring_init")
 ringInit: (entries: <b>u32</b>) -&gt; Ptr(Ring) | <b>#none</b> <b>with</b> release(
-  ring -&gt; {
-    n = cancelAll(ring) <b>else</b> <b>#lost</b> -&gt; 0;
-    <b><i>@after</i></b>(n)
-    _ = ringExit(ring) <b>else</b> <b>#lost</b> -&gt; <b>#ok</b>;
-    <b>#ok</b>
-  },
+    ring -&gt; {
+        n = cancelAll(ring) <b>else</b> <b>#lost</b> -&gt; 0;
+        <b><i>@after</i></b>(n)
+        _ = ringExit(ring) <b>else</b> <b>#lost</b> -&gt; <b>#ok</b>;
+        <b>#ok</b>
+    },
 );
 
 <b><i>@foreign</i></b>("uringshim", "submit_read")
 submitRead: (
-  ring: Ptr(Ring),
-  fd: <b>i32</b>,
-  offset: <b>u64</b>,
-  page: Ptr(Page) <b>with</b> held(by: ring, aligned: 4096),
+    ring: Ptr(Ring),
+    fd: <b>i32</b>,
+    offset: <b>u64</b>,
+    page: Ptr(Page) <b>with</b> held(by: ring, aligned: 4096),
 ) -&gt; <b>i32</b> | <b>#lost</b>;
 
 <b><i>@foreign</i></b>("uringshim", "wait_read")
 waitRead: (ring: Ptr(Ring)) -&gt; (<b>i32</b>, Ptr(Page) | <b>#none</b> <b>with</b> arg(1) <b>with</b> handedBack())
-  | <b>#lost</b>;
+    | <b>#lost</b>;
 
 <b><i>@foreign</i></b>("uringshim", "unregister_pages")
 unregisterPages: (ring: Ptr(Ring) <b>with</b> dropsHeld()) -&gt; <b>i32</b> | <b>#lost</b>;</code></pre>

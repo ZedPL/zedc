@@ -1,7 +1,7 @@
 # Zed Canonical Style Guide
 
 > **Purpose:** Authoritative guidelines for writing clean, elegant, idiomatic **Zed** code
-> (`SyntaxMode::DotAssign`, **2-space** indent, `110`-col `CanonFmt`, `<= 500` LOC/file,
+> (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`, `<= 500` LOC/file,
 > `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and prompt
 > `zed-style-guide` by `zedc mcp`.
 > **Companion References:** Normative PEG grammar (`zed://grammar/full`,
@@ -45,13 +45,13 @@ ALU_OP = { #bic -> 0, #orn -> 1, #eon -> 2 };
 FRAME_REG = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
 
 is_frame_reg(reg: int[0..=31]) -> bool {
-  reg == FRAME_REG[#fp] || reg == FRAME_REG[#lr] || reg == FRAME_REG[#sp]
+    reg == FRAME_REG[#fp] || reg == FRAME_REG[#lr] || reg == FRAME_REG[#sp]
 }
 
 main() -> int {
-  inv_sym = FRAME_REG.inv[30];
-  bonus = if is_frame_reg(FRAME_REG[#sp]) then 10 else 0;
-  ALU_OP[#orn] + FRAME_REG[inv_sym] + bonus
+    inv_sym = FRAME_REG.inv[30];
+    bonus = if is_frame_reg(FRAME_REG[#sp]) then 10 else 0;
+    ALU_OP[#orn] + FRAME_REG[inv_sym] + bonus
 }
 ```
 
@@ -88,27 +88,27 @@ Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
 
 /// Form 3: private `initial c`, `c*.bump(...)`, trailing `c'` returns final state.
 run_tail(k: int[0..=100]) -> int {
-  end_c = loop i {
-    initial c = Counter(n: 0, step: 3);
-    while i < k;
-    if i mod 2 == 0 {
-      c*.bump(c.step);
+    end_c = loop i {
+        initial c = Counter(n: 0, step: 3);
+        while i < k;
+        if i mod 2 == 0 {
+            c*.bump(c.step);
+        };
+        c'
     };
-    c'
-  };
-  end_c.n
+    end_c.n
 }
 
 /// Form 2: dot-exposed final frame (`initial .c` + top-level `.seen'`).
 run_frame(k: int[0..=100]) -> int {
-  r = loop i {
-    initial .c = Counter(n: 0, step: 3);
-    initial seen = 0;
-    while i < k;
-    old = c*.take(c.step);
-    .seen' = seen + old;
-  };
-  r.c.n + r.seen'
+    r = loop i {
+        initial .c = Counter(n: 0, step: 3);
+        initial seen = 0;
+        while i < k;
+        old = c*.take(c.step);
+        .seen' = seen + old;
+    };
+    r.c.n + r.seen'
 }
 
 main() -> int = run_tail(5) + run_frame(4);
@@ -135,14 +135,14 @@ After (idiomatic — `for` range comprehension, `.where`, `.map`, `.foldl`, `><`
 ```zed
 /// Keep positive even numbers and square them via `.where` + `.map` + `.foldl`.
 sum_even_squares(n: int[0..=100]) -> int {
-  nums = for i in 0..<n { i + 1 };
-  evens = nums.where(x -> x mod 2 == 0).orderedValues;
-  evens.map(x -> x * x).orderedValues.foldl(0, (a, b) -> a + b)
+    nums = for i in 0..<n { i + 1 };
+    evens = nums.where(x -> x mod 2 == 0).orderedValues;
+    evens.map(x -> x * x).orderedValues.foldl(0, (a, b) -> a + b)
 }
 
 main() -> int {
-  total = [1, 2, 3, 4] >< (+);
-  sum_even_squares(6) + total
+    total = [1, 2, 3, 4] >< (+);
+    sum_even_squares(6) + total
 }
 ```
 
@@ -164,13 +164,13 @@ After (idiomatic — declarative binary `struct ... grammar` with explicit `#syn
 struct FrameHdr grammar { bytes(0x5A, 0x45) kind: u8 seq: u16 with endian(#big) }
 
 decode_sum(raw: Bytes) -> int | #badFrame {
-  decoded = FrameHdr.parseBytes(raw) else #syntaxError(_) -> #badFrame;
-  match decoded { #badFrame -> #badFrame, h -> h.kind + h.seq }
+    decoded = FrameHdr.parseBytes(raw) else #syntaxError(_) -> #badFrame;
+    match decoded { #badFrame -> #badFrame, h -> h.kind + h.seq }
 }
 
 main() -> int | #badFrame {
-  raw = FrameHdr(kind: 7, seq: 512).serializeBytes;
-  decode_sum(raw)
+    raw = FrameHdr(kind: 7, seq: 512).serializeBytes;
+    decode_sum(raw)
 }
 ```
 
@@ -196,7 +196,7 @@ main() -> int | #badFrame {
 type Err = #empty | #big;
 
 checked_half(n: int) -> #ok(int) | #err(Err) {
-  if n <= 0 { #err(#empty) } else if n > 1000 { #err(#big) } else { #ok(n div 2) }
+    if n <= 0 { #err(#empty) } else if n > 1000 { #err(#big) } else { #ok(n div 2) }
 }
 
 safe_div(a: int, b: int) -> int | #zeroDivisor = a div b else #divByZero -> #zeroDivisor;
@@ -204,18 +204,18 @@ safe_div(a: int, b: int) -> int | #zeroDivisor = a div b else #divByZero -> #zer
 find_or_sentinel(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
 
 lookup_user(m: int ->? int, uid: int) -> int | #userNotFound {
-  m.get(uid) else #notFound -> #userNotFound
+    m.get(uid) else #notFound -> #userNotFound
 }
 
 main() -> int | #zeroDivisor | #userNotFound {
-  a = match checked_half(42) { #ok(v) -> v, #err(#empty) -> 0, #err(#big) -> 1000 };
-  s = find_or_sentinel([10, 20], 5);
-  m: int ->? int = Map();
-  u = lookup_user(m.set(1, 7), 1);
-  match u {
-    #userNotFound -> #userNotFound,
-    uv -> match safe_div(20, 4) { #zeroDivisor -> #zeroDivisor, dv -> a + dv + s + uv },
-  }
+    a = match checked_half(42) { #ok(v) -> v, #err(#empty) -> 0, #err(#big) -> 1000 };
+    s = find_or_sentinel([10, 20], 5);
+    m: int ->? int = Map();
+    u = lookup_user(m.set(1, 7), 1);
+    match u {
+        #userNotFound -> #userNotFound,
+        uv -> match safe_div(20, 4) { #zeroDivisor -> #zeroDivisor, dv -> a + dv + s + uv },
+    }
 }
 ```
 
@@ -241,10 +241,10 @@ After (idiomatic — relational loop bound `while i < xs.len` & total bounded ar
 ```zed
 /// Statically total indexing inside a relational loop bound (zero `#outOfBounds`).
 sum_proven(xs: [int]) -> int = loop i {
-  initial acc = 0;
-  while i < xs.len;
-  acc' = acc + xs[i];
-  acc'
+    initial acc = 0;
+    while i < xs.len;
+    acc' = acc + xs[i];
+    acc'
 };
 
 /// Statically total nibble-to-ASCII byte (zero catch-alls, zero match ladders).
@@ -254,8 +254,8 @@ nibble_ascii(n: int[0..=15]) -> int[0..=255] = if n < 10 then 48 + n else 87 + n
 pos_div(n: int, d: int[1..]) -> int = n div d;
 
 main() -> int {
-  xs = [10, 20, 30];
-  sum_proven(xs) + nibble_ascii(10) + pos_div(27, 3)
+    xs = [10, 20, 30];
+    sum_proven(xs) + nibble_ascii(10) + pos_div(27, 3)
 }
 ```
 
@@ -281,13 +281,13 @@ After (idiomatic — `RC == 1` in-place reuse with bounds check before `.set`):
 ```zed
 /// Updates [xs] at [idx] in O(1) via Perceus `RC == 1` in-place reuse (statically total).
 set_unique(xs: [int], idx: int, val: int) -> [int] {
-  if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
 }
 
 main() -> int {
-  base = for i in 0..<4 { i * 10 };
-  out = set_unique(base, 2, 99);
-  if out.len > 2 then out[2] else 0
+    base = for i in 0..<4 { i * 10 };
+    out = set_unique(base, 2, 99);
+    if out.len > 2 then out[2] else 0
 }
 ```
 
@@ -306,13 +306,13 @@ ESCAPE_CP = IntervalSet([0..<32, 34, 92, 127]);
 needs_escape(cp: int[0..=0x10FFFF]) -> bool = cp in ESCAPE_CP;
 
 speed(dist: f64 with units("m"), time: f64 with units("s")) -> f64 with units("m/s") {
-  dist / time
+    dist / time
 }
 
 main() -> int {
-  v = speed(100.0 with units("m"), 4.0 with units("s"));
-  esc = if needs_escape(92) && 65 not in ESCAPE_CP then 1 else 0;
-  if v > 20.0 with units("m/s") then esc + 25 else esc
+    v = speed(100.0 with units("m"), 4.0 with units("s"));
+    esc = if needs_escape(92) && 65 not in ESCAPE_CP then 1 else 0;
+    if v > 20.0 with units("m/s") then esc + 25 else esc
 }
 ```
 

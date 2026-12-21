@@ -140,7 +140,7 @@ fn ffi_ring_reproducer_formats_without_retired_local() -> TestRes {
     let out = canon_ok(FFI_RING_SRC, SyntaxMode::DotAssign)?;
     assert!(!out.contains("local "), "retired `local` emitted:\n{out}");
     assert!(
-        out.contains("    @after(n)\n    _ = ringExit(ring) else #lost -> #ok;\n"),
+        out.contains("        @after(n)\n        _ = ringExit(ring) else #lost -> #ok;\n"),
         "{out}"
     );
     let plain = plain_fmt_roundtrip(FFI_RING_SRC, SyntaxMode::DotAssign)?;
@@ -184,23 +184,23 @@ fn annotated_block_bindings_of_every_shape_drop_local_under_dot_assign() -> Test
     let cases: [(&str, &str); 5] = [
         (
             "f(n: int) {\n  @after(n) x = 1;\n  x\n}\n",
-            "  @after(n)\n  x = 1;\n",
+            "    @after(n)\n    x = 1;\n",
         ),
         (
             "f(n: int, p: (int, int)) {\n  @after(n) (a, b) = p;\n  a + b\n}\n",
-            "  @after(n)\n  (a, b) = p;\n",
+            "    @after(n)\n    (a, b) = p;\n",
         ),
         (
             "f(n: int, r: { a: int, b: int }) {\n  @after(n) { a, b } = r;\n  a + b\n}\n",
-            "  @after(n)\n  { a, b } = r;\n",
+            "    @after(n)\n    { a, b } = r;\n",
         ),
         (
             "f(n: int) {\n  @after(n) dp[i in 0..<3] = i;\n  dp\n}\n",
-            "  @after(n)\n  dp[i in 0..<3] = i;\n",
+            "    @after(n)\n    dp[i in 0..<3] = i;\n",
         ),
         (
             "f(n: int) {\n  @after(n) .x = 1;\n}\n",
-            "  @after(n)\n  .x = 1;\n",
+            "    @after(n)\n    .x = 1;\n",
         ),
     ];
     for (src, want) in cases {
@@ -244,9 +244,9 @@ fn unit_top_level_local_bindings_keep_local_under_dot_assign() -> TestRes {
 fn legacy_annotated_block_locals_keep_local_negative_control() -> TestRes {
     let src = "f(n) {\n  @after(n) local x = 1;\n  @after(x) local dp[i in 0..<3] = i;\n  x\n}\n";
     let out = canon_ok(src, SyntaxMode::Legacy)?;
-    assert!(out.contains("@after(n)\n  local x = 1;\n"), "{out}");
+    assert!(out.contains("@after(n)\n    local x = 1;\n"), "{out}");
     assert!(
-        out.contains("@after(x)\n  local dp[i in 0..<3] = i;\n"),
+        out.contains("@after(x)\n    local dp[i in 0..<3] = i;\n"),
         "{out}"
     );
     let plain = plain_fmt_roundtrip(src, SyntaxMode::Legacy)?;

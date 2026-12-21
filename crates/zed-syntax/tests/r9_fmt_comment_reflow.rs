@@ -115,7 +115,7 @@ fn preserves_blank_comment_lines_source_blanks_trailing_and_banners() -> TestRes
         "{out}"
     );
     assert!(
-        out.contains("  a = x + 1;  // trailing comment never merges\n  // leading comment below trailing unwraps only with itself\n"),
+        out.contains("    a = x + 1;  // trailing comment never merges\n    // leading comment below trailing unwraps only with itself\n"),
         "{out}"
     );
     assert!(
@@ -555,7 +555,7 @@ fn mixed_prefix_dangling_anchor_len_mismatch_and_cursor_boundaries() -> TestRes 
     // Mixed-prefix dangling and EOF comments exercise non-blank adjacency.
     let src = "f() -> int {\n  1\n  // d1\n  /// d2\n}\n// eof1\n/// eof2\n";
     let out = canon_dot(src)?;
-    assert!(out.contains("  // d1\n  /// d2\n}"), "{out}");
+    assert!(out.contains("    // d1\n    /// d2\n}"), "{out}");
     assert!(out.contains("// eof1\n/// eof2\n"), "{out}");
 
     // Word-count mismatch negative controls (both extra word and missing word):

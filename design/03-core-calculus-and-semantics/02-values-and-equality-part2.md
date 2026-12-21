@@ -181,26 +181,26 @@ process exit statuses (`#signal(Signal)`) and `main` signal handlers
 (`with handles(#sigint)`) — by the closed prelude union `Signal`:
 
 <pre><code><b>type</b> Signal = <b>#sigint</b>
-  | <b>#sigterm</b>
-  | <b>#sighup</b>
-  | <b>#sigkill</b>
-  | <b>#sigquit</b>
-  | <b>#sigpipe</b>
-  | <b>#sigabrt</b>
-  | <b>#sigsegv</b>
-  | <b>#sigfpe</b>
-  | <b>#sigill</b>
-  | <b>#sigbus</b>
-  | <b>#sigalrm</b>
-  | <b>#sigusr1</b>
-  | <b>#sigusr2</b>
-  | <b>#sigchld</b>
-  | <b>#sigstop</b>
-  | <b>#sigtstp</b>
-  | <b>#sigcont</b>
-  | <b>#sigxcpu</b>
-  | <b>#sigxfsz</b>
-  | <b>#other</b>(number: <b>int</b>);</code></pre>
+    | <b>#sigterm</b>
+    | <b>#sighup</b>
+    | <b>#sigkill</b>
+    | <b>#sigquit</b>
+    | <b>#sigpipe</b>
+    | <b>#sigabrt</b>
+    | <b>#sigsegv</b>
+    | <b>#sigfpe</b>
+    | <b>#sigill</b>
+    | <b>#sigbus</b>
+    | <b>#sigalrm</b>
+    | <b>#sigusr1</b>
+    | <b>#sigusr2</b>
+    | <b>#sigchld</b>
+    | <b>#sigstop</b>
+    | <b>#sigtstp</b>
+    | <b>#sigcont</b>
+    | <b>#sigxcpu</b>
+    | <b>#sigxfsz</b>
+    | <b>#other</b>(number: <b>int</b>);</code></pre>
 
 Because `Signal` is a named atom family, programs inspect it with exhaustive
 `match` without coupling to platform-specific signal numbers (only `#other(number:)`

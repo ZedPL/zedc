@@ -104,7 +104,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 
 | Element | Canonical Output | Notes |
 |---|---|---|
-| **Indentation** | 2 ASCII spaces (`"  "`) per block level | Zero tabs in formatted output. |
+| **Indentation** | 4 ASCII spaces (`"    "`) per block level | Zero tabs in formatted output. |
 | **Top-level separation** | Consecutive top-level `import` declarations are packed on adjacent lines (`\n`, no blank line between them); one blank line (`\n\n`) separates the import block from following declarations and separates all other top-level declarations; trailing `\n` at EOF | Unit annotations print `@name;`; declaration annotations print one per line directly above the declaration. |
 | **Colons (`:`) & Punning** | Flush to name, one space after: `x: int = 1;`, `Point(x: 1, y: 2)`, `Point(x:, y:)` | Never `x : int` in source text (`:` spaced on both sides is prose typing-judgment notation only). Under `DotAssign`, matching `name: name` canonically puns to `name:` in calls, struct constructors, record displays, and record/struct patterns. |
 | **Dot-Exposed Bindings** | Tight leading dot on exposed targets: `.x = e;`, `.a, b = e;`, `.{ a, b } = e;`, `initial .acc = 0;` | Bare `x = e;` is private block-local; no space between `.` and target identifier/destructuring head. |
@@ -116,7 +116,7 @@ Every canonical printer (formatter, type printer, diagnostic renderer) obeys the
 | **Conditionals (`if`)** | Block form: `if cond { ... } else { ... }`; expression form: `if cond then e1 else e2` | Preserves the author's chosen valid form (`Block` vs `ThenElse`); wraps long expression-`if` cleanly across lines. |
 | **Failure recovery (`else`)** | Single arm: `e else P -> d`; multi-arm: `e else P1 -> d1, P2 -> d2` (or braced `e else { P1 -> d1, P2 -> d2 }` directly inside an unparenthesized `match` arm) | Strictly one `else` keyword per expression; `#_` atom wildcard prints `#_` (and `#tag(#_)` retains payload parens). |
 | **Lambdas** | Single simple param: `x -> x + 1`; otherwise: `(x: int) -> x + 1`, `(a, b) -> a + b`, `() -> 0` | Single parameter omits parens iff `ty.is_none() && default.is_none()`. |
-| **Function / Method bodies** | Block body: `f(x) {\n  ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
+| **Function / Method bodies** | Block body: `f(x) {\n    ...\n}` (no `=`, no `;`); expr body: `f(x) = x + 1;` | If a `test { a -> b, ... }` trailer follows an expr body, the `;` before `test` is omitted. |
 | **Method with 0 extra params** | `T.m = e;` or `T.m { ... }` | Empty `()` parameter list omitted on zero-extra-argument methods. |
 | **Patterns** | Operator patterns always parenthesized: `(a \| b)`, `(0..=9)`, `(n is T)`, `(is T)` | Matches `syntax.peg` directly; `pat_list` prints `[a, ..rest]`; `pat_record` prints `{ x:, y: 1 }`. |
 | **Shared diagnostic types** | `T -> (Part1, Part1) with type Part1 = (T, T)` | Large repeated sub-types factor into `with type PartN = ...` rather than expanding exponentially. |
@@ -146,9 +146,9 @@ Zed's formatter is **strictly non-configurable** (zero style knobs, `.fmt.toml` 
 
 1. **110-column Wadler–Lindig optimal line breaking:** Every group (parameter list, argument list, tuple, array, record, struct fields, match arms, method chain, binary chain) measures its flattened single-line width; if the group fits within **110 columns** (chosen so formatted code always fits cleanly inside GitHub's 114-column Markdown viewport with 4 characters of leeway and zero horizontal scrollbars) and contains no embedded comment or hard newline, it stays on one line; otherwise it breaks consistently across all items in that group.
 2. **Diff-clean trailing commas:** Multi-line comma-separated lists (parameters, arguments, tuples, arrays, records, struct fields, match arms, `test` rows) **always** include a trailing comma on the final item so adding or reordering lines produces a 1-line diff; single-line lists **never** emit a trailing comma (except mandatory 1-tuples `(a,)`).
-3. **Blank-line & whitespace hygiene:** Strictly 2-space indentation, LF (`\n`) endings, single trailing `\n` at EOF, zero trailing horizontal whitespace; top-level declarations are separated by one blank line; inside blocks, an author's single blank line separating logical paragraphs is preserved, while `>= 2` consecutive blank lines collapse to 1.
-4. **Fluent method chains:** Method/pipeline chains (`xs.where(p).map(f).fold(0, g)`) stay inline when `<= 110` columns; when broken, each `.method(...)` aligns on its own line indented `+2` spaces from the receiver.
-5. **Leading-operator alignment on wrapped chains:** Multi-line binary/boolean chains (`&&`, `||`, `&&&`, `|||`, `+`, `++`, `|`) place the operator at the start of each continuation line indented `+2` spaces so the connective structure is immediately scannable without chasing ragged line endings.
+3. **Blank-line & whitespace hygiene:** Strictly 4-space indentation, LF (`\n`) endings, single trailing `\n` at EOF, zero trailing horizontal whitespace; top-level declarations are separated by one blank line; inside blocks, an author's single blank line separating logical paragraphs is preserved, while `>= 2` consecutive blank lines collapse to 1.
+4. **Fluent method chains:** Method/pipeline chains (`xs.where(p).map(f).fold(0, g)`) stay inline when `<= 110` columns; when broken, each `.method(...)` aligns on its own line indented `+4` spaces from the receiver.
+5. **Leading-operator alignment on wrapped chains:** Multi-line binary/boolean chains (`&&`, `||`, `&&&`, `|||`, `+`, `++`, `|`) place the operator at the start of each continuation line indented `+4` spaces so the connective structure is immediately scannable without chasing ragged line endings.
 6. **No fragile vertical column alignment:** Assignment `=`, type `:`, and match `->` are never padded to align vertically across sibling lines (avoiding unrelated multi-line diff churn when one identifier changes length).
 
 ---

@@ -203,7 +203,7 @@ fn corpus_and_prelude_all_files_pass_ast_eq_and_idempotence() -> TestRes {
 #[test]
 fn line_width_wrapping_and_diff_clean_trailing_commas() -> TestRes {
     assert_eq!(CANON_LINE_WIDTH, 110);
-    assert_eq!(CANON_INDENT_WIDTH, 2);
+    assert_eq!(CANON_INDENT_WIDTH, 4);
 
     // 1. Short containers stay single-line without trailing commas (except 1-tuples).
     let short = "struct Pt { x: int, y: int }\n\
@@ -214,15 +214,15 @@ fn line_width_wrapping_and_diff_clean_trailing_commas() -> TestRes {
     assert!(fmt_short.contains("(a,)"));
     assert!(fmt_short.contains("{ x: a, y: b }"));
 
-    // 2. Long struct (> 110 cols) breaks with 2-space indent + trailing comma.
+    // 2. Long struct (> 110 cols) breaks with 4-space indent + trailing comma.
     let long_struct = "struct VeryLongConfigurationRecord { alpha_field_name: int, beta_field_name: int, gamma_field_name: int, delta_field_name: int = 42 }\n";
     let fmt_struct = assert_canon_idempotent("long_struct", long_struct)?;
     assert!(
-        fmt_struct.contains("struct VeryLongConfigurationRecord {\n  alpha_field_name: int,\n"),
+        fmt_struct.contains("struct VeryLongConfigurationRecord {\n    alpha_field_name: int,\n"),
         "expected wrapped struct:\n{fmt_struct}"
     );
     assert!(
-        fmt_struct.contains("  delta_field_name: int = 42,\n}"),
+        fmt_struct.contains("    delta_field_name: int = 42,\n}"),
         "expected trailing comma on wrapped struct:\n{fmt_struct}"
     );
 
@@ -239,21 +239,21 @@ compute(first_param_name: int, second_param_name: int, third_param_name: int, fo
   call_res + arr[0] + tup[0] + upd.alpha_key + fifth_param_name\n\
 } test { (1000, 2000, 3000, 4000) -> 10000, (5000, 6000, 7000, 8000) -> 26000, (9000, 10000, 11000, 12000) -> 42000 }\n";
     let fmt_long = assert_canon_idempotent("long_all", long_all)?;
-    assert!(fmt_long.contains("  sixth_symbol,\n}"));
-    assert!(fmt_long.contains("  fifth_param_name: int,\n) -> int {"));
-    assert!(fmt_long.contains("  1000000009,\n  ];"));
-    assert!(fmt_long.contains("  500,\n  );"));
-    assert!(fmt_long.contains("  delta_key: fourth_param_name,\n  };"));
-    assert!(fmt_long.contains("  gamma_key = third_param_name + 3,\n  };"));
-    assert!(fmt_long.contains("  _ -> third_param_name + 99,\n  };"));
-    assert!(fmt_long.contains("  eps: res,\n  );"));
-    assert!(fmt_long.contains("  (9000, 10000, 11000, 12000) -> 42000,\n}"));
+    assert!(fmt_long.contains("    sixth_symbol,\n}"));
+    assert!(fmt_long.contains("    fifth_param_name: int,\n) -> int {"));
+    assert!(fmt_long.contains("        1000000009,\n    ];"));
+    assert!(fmt_long.contains("        500,\n    );"));
+    assert!(fmt_long.contains("        delta_key: fourth_param_name,\n    };"));
+    assert!(fmt_long.contains("        gamma_key = third_param_name + 3,\n    };"));
+    assert!(fmt_long.contains("        _ -> third_param_name + 99,\n    };"));
+    assert!(fmt_long.contains("        eps: res,\n    );"));
+    assert!(fmt_long.contains("    (9000, 10000, 11000, 12000) -> 42000,\n}"));
     Ok(())
 }
 
 #[test]
 fn fluent_chains_and_leading_operator_alignment() -> TestRes {
-    // Fluent method chain: inline when <= 110 cols, aligned `.method(...)` at +2 when > 110 cols.
+    // Fluent method chain: inline when <= 110 cols, aligned `.method(...)` at +4 when > 110 cols.
     let chains = "\
 short_chain(xs) = xs.filter(x -> x > 0).map(x -> x + 1);\n\
 long_chain(input_items) = input_items.filter(item -> item > 0).map(item -> item * 2 + 1).filter(item -> item < 1000).fold(0, (acc, item) -> acc + item);\n\
@@ -265,15 +265,15 @@ type BigUnion = FirstVeryLongVariantName | SecondVeryLongVariantName | ThirdVery
     let out = assert_canon_idempotent("chains_and_ops", chains)?;
     assert!(out.contains("short_chain(xs) = xs.filter(x -> x > 0).map(x -> x + 1);"));
     assert!(
-        out.contains("input_items\n  .filter(item -> item > 0)\n  .map("),
+        out.contains("input_items\n    .filter(item -> item > 0)\n    .map("),
         "expected aligned fluent method chain:\n{out}"
     );
     assert!(
-        out.contains("\n  && second_very_long_condition(b)\n  && third_very_long_condition(c)"),
+        out.contains("\n    && second_very_long_condition(b)\n    && third_very_long_condition(c)"),
         "expected leading-operator && alignment:\n{out}"
     );
     assert!(
-        out.contains("\n  &&& second_parallel_condition_name(b)"),
+        out.contains("\n    &&& second_parallel_condition_name(b)"),
         "expected leading-operator &&& alignment:\n{out}"
     );
     assert!(
@@ -281,11 +281,11 @@ type BigUnion = FirstVeryLongVariantName | SecondVeryLongVariantName | ThirdVery
         "expected tight exponentiation:\n{out}"
     );
     assert!(
-        out.contains("\n  else #notFound ->"),
+        out.contains("\n    else #notFound ->"),
         "expected leading else alignment:\n{out}"
     );
     assert!(
-        out.contains("type BigUnion = FirstVeryLongVariantName\n  | SecondVeryLongVariantName"),
+        out.contains("type BigUnion = FirstVeryLongVariantName\n    | SecondVeryLongVariantName"),
         "expected leading | on continuation lines only:\n{out}"
     );
     Ok(())
@@ -321,13 +321,15 @@ foo(x: int) -> int { // enter foo\r\n\
     assert!(out.contains("// File header note\n\n/// Doc comment with code fence:"));
     assert!(out.contains("///   foo(1) == 2   // verbatim inside doc"));
     assert!(out.contains("foo(x: int) -> int {  // enter foo"));
-    assert!(out.contains("  /* outer /* nested */ comment */"));
-    assert!(out.contains("  a = x + 1;  // increment\n\n  // paragraph two"));
+    assert!(out.contains("    /* outer /* nested */ comment */"));
+    assert!(out.contains("    a = x + 1;  // increment\n\n    // paragraph two"));
     assert!(out.contains("s = \"// not a comment /* nope */\";"));
     assert!(
-        out.contains("if a > 0 { a }  // positive branch\n  else if a == 0 { 0 }  // zero branch")
+        out.contains(
+            "if a > 0 { a }  // positive branch\n    else if a == 0 { 0 }  // zero branch"
+        )
     );
-    assert!(out.contains("  // trailing dangling inside block\n}"));
+    assert!(out.contains("    // trailing dangling inside block\n}"));
     assert!(out.ends_with("/* trailing file block comment */\n"));
 
     // Bare CR (`\r`) line breaks normalize identically to CRLF and LF (`design/02-01 §1`).
@@ -778,7 +780,7 @@ type TArrow = (a: int, b: bool) -> int for a in int, b in bool;\n\
 // eof 3\n";
     let out = assert_canon_idempotent("trivia_and_edges", trivia_src)?;
     assert!(out.contains("/* multi-line\nblock comment */"));
-    assert!(out.contains("// dangling 1\n\n  // dangling 2 dangling 3"));
+    assert!(out.contains("// dangling 1\n\n    // dangling 2 dangling 3"));
     assert!(out.contains("// eof 1\n\n// eof 2 eof 3\n"));
 
     // 4. Extra type/pattern mismatch edges for `ast_eq/ty_pat.rs` coverage.

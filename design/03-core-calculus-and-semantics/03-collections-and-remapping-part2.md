@@ -94,27 +94,27 @@ propagated across arbitrarily deep stacks so a failure in layer 4 reports the
 exact byte offset in the underlying input.
 
 <pre><code><b>type</b> LossyCodec(W, V) = {
-  name: <b>Utf8String</b>,
-  decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
-    V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
-  ),
-  encode: Stream(V) -&gt; Stream(W),
+    name: <b>Utf8String</b>,
+    decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+        V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
+    ),
+    encode: Stream(V) -&gt; Stream(W),
 };
 
 interface Codec(W, V) {
-  name: <b>Utf8String</b>,
-  decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
-    V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
-  ),
-  encode: Stream(V) -&gt; Stream(W),
-  law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
+    name: <b>Utf8String</b>,
+    decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+        V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
+    ),
+    encode: Stream(V) -&gt; Stream(W),
+    law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
 }
 
 interface CanonicalCodec(W, V) {
-  <b>import</b> Codec(W, V),
-  law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(
-    encode(vs) == ws,
-  ),
+    <b>import</b> Codec(W, V),
+    law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(
+        encode(vs) == ws,
+    ),
 }</code></pre>
 
 ### Robustness Principle for Codecs (Liberal Accept, Strict Canonical Emit)

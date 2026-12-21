@@ -100,41 +100,41 @@ outer binding**, NOT a new exposed block binding. Therefore:
 <i>// the bare final `acc'` returns the final updated sum (bare `acc` always holds the</i>
 <i>// pre-update value of step `i` and would return the penultimate sum!).</i>
 sum_positive(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
-  <b>initial</b> acc = 0;
-  <b>while</b> i &lt; xs.len();
-  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
-  acc' = <b>if</b> v &gt; 0 { acc + v } <b>else</b> { acc };
-  acc'
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; xs.len();
+    v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+    acc' = <b>if</b> v &gt; 0 { acc + v } <b>else</b> { acc };
+    acc'
 };
 
 <i>// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch</i>
 <i>// only (automatic carry-forward: unwritten `acc'` on `else` carries `acc' = acc`!):</i>
 step_sum(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
-  <b>initial</b> acc = 0;
-  <b>while</b> i &lt; xs.len();
-  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
-  bonus = <b>if</b> v &gt; 10 {
-    acc' = acc + v;  <i>// outer-scope state update permitted in Form 3!</i>
-    v - 10  <i>// bare final return value for `bonus`</i>
-  } <b>else</b> {
-    0  <i>// `acc` carries forward automatically — no `acc' = acc;` needed!</i>
-  };
-  acc' + bonus
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; xs.len();
+    v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+    bonus = <b>if</b> v &gt; 10 {
+        acc' = acc + v;  <i>// outer-scope state update permitted in Form 3!</i>
+        v - 10  <i>// bare final return value for `bonus`</i>
+    } <b>else</b> {
+        0  <i>// `acc` carries forward automatically — no `acc' = acc;` needed!</i>
+    };
+    acc' + bonus
 };
 
 <i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one</i>
 <i>// branch only:</i>
 run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = <b>loop</b> i {
-  <b>initial</b> .total = 0;
-  <b>while</b> i &lt; xs.len();
-  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
-  step = <b>if</b> v &gt;= 0 {
-    total' = total + v;  <i>// outer-scope `total'` is NOT an exposed field of `step`</i>
-    .tag = 1;
-  } <b>else</b> {
-    .tag = -1;  <i>// `total` carries forward automatically; only `.tag` must match!</i>
-  };
-  .last_tag = step.tag;
+    <b>initial</b> .total = 0;
+    <b>while</b> i &lt; xs.len();
+    v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+    step = <b>if</b> v &gt;= 0 {
+        total' = total + v;  <i>// outer-scope `total'` is NOT an exposed field of `step`</i>
+        .tag = 1;
+    } <b>else</b> {
+        .tag = -1;  <i>// `total` carries forward automatically; only `.tag` must match!</i>
+    };
+    .last_tag = step.tag;
 };
 
 <i>// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm</i>

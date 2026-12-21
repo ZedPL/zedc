@@ -121,7 +121,10 @@ fn formatter_preserves_fortress_infix_and_brace_body_parens() {
     // while standalone `Block`/`Record` bodies remain clean and unparenthesized.
     for (src, expected) in [
         ("x -> ({ a: 1 }.a)", "x -> ({ a: 1 }.a)"),
-        ("x -> ({ y = 1; y } + 1)", "x -> ({\n  y = 1;\n  y\n} + 1)"),
+        (
+            "x -> ({ y = 1; y } + 1)",
+            "x -> ({\n    y = 1;\n    y\n} + 1)",
+        ),
         (
             "match v { _ -> ({ a: 1 }.a) }",
             "match v { _ -> ({ a: 1 }.a) }",

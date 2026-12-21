@@ -71,25 +71,25 @@ intent:
 
 <pre><code><i>// Form 3 bare-return function: zero `local` clutter</i>
 hypot_scaled(x: <b>f64</b>, y: <b>f64</b>) -&gt; <b>f64</b> {
-  ax = abs(x);
-  ay = abs(y);
-  hi = max(ax, ay);
-  lo = min(ax, ay);
-  <b>if</b> hi == 0.0 { 0.0 } <b>else</b> {
-    r = lo / hi;
-    hi * sqrt(1.0 + r * r)
-  }
+    ax = abs(x);
+    ay = abs(y);
+    hi = max(ax, ay);
+    lo = min(ax, ay);
+    <b>if</b> hi == 0.0 { 0.0 } <b>else</b> {
+        r = lo / hi;
+        hi * sqrt(1.0 + r * r)
+    }
 }
 
 <i>// Form 2 exposed-record conditional: `.field` visibly marks exported fields</i>
 stats = <b>if</b> xs.len() &gt; 0 {
-  n = xs.len();  <i>// block-local helper (private)</i>
-  s = xs &gt;&lt; (+);  <i>// block-local helper (private)</i>
-  .count = n;  <i>// exposed field -&gt; stats.count</i>
-  .mean = s / n;  <i>// exposed field -&gt; stats.mean</i>
+    n = xs.len();  <i>// block-local helper (private)</i>
+    s = xs &gt;&lt; (+);  <i>// block-local helper (private)</i>
+    .count = n;  <i>// exposed field -&gt; stats.count</i>
+    .mean = s / n;  <i>// exposed field -&gt; stats.mean</i>
 } <b>else</b> {
-  .count = 0;  <i>// exposed field -&gt; stats.count</i>
-  .mean = 0.0;  <i>// exposed field -&gt; stats.mean</i>
+    .count = 0;  <i>// exposed field -&gt; stats.count</i>
+    .mean = 0.0;  <i>// exposed field -&gt; stats.mean</i>
 };</code></pre>
 
 ### 1.2 Normative Binding Semantics Inside Blocks

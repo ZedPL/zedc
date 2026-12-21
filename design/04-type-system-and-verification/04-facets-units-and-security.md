@@ -35,29 +35,29 @@ Every facet declares one of three kinds, and the type checker enforces the power
 A user-defined facet is an ordinary compile-time value of the prelude struct `Facet(E, V)` backed by a `Lattice(E)` value. No dedicated `facet` keyword exists.
 
 <pre><code><b>struct</b> Lattice(E) {
-  le: (E, E) -&gt; <b>bool</b>,
-  join: (E, E) -&gt; E,
-  top: E,
-  meet: ((E, E) -&gt; E | <b>#empty</b>) | <b>#none</b>,
-  widen: (E, E) -&gt; E = join,
-  narrow: (E, E) -&gt; E = (a, b) -&gt; b,
-  law reflexive(a: E) = le(a, a),
-  law antisymmetric(a: E, b: E) = (le(a, b) &amp;&amp; le(b, a)).implies(a == b),
-  law transitive(a: E, b: E, c: E) = (le(a, b) &amp;&amp; le(b, c)).implies(le(a, c)),
-  law topAbove(a: E) = le(a, top),
-  law joinAbove(a: E, b: E) = le(a, join(a, b)) &amp;&amp; le(b, join(a, b)),
-  law joinLeast(a: E, b: E, c: E) = (le(a, c) &amp;&amp; le(b, c)).implies(le(join(a, b), c)),
-  law meetGreatest(a: E, b: E, c: E) = <b>match</b> meet {
-    <b>#none</b> -&gt; <b>true</b>,
-    m -&gt; <b>match</b> m(a, b) {
-      <b>#empty</b> -&gt; !(le(c, a) &amp;&amp; le(c, b)),
-      d -&gt; le(d, a) &amp;&amp; le(d, b) &amp;&amp; (le(c, a) &amp;&amp; le(c, b)).implies(le(c, d)),
+    le: (E, E) -&gt; <b>bool</b>,
+    join: (E, E) -&gt; E,
+    top: E,
+    meet: ((E, E) -&gt; E | <b>#empty</b>) | <b>#none</b>,
+    widen: (E, E) -&gt; E = join,
+    narrow: (E, E) -&gt; E = (a, b) -&gt; b,
+    law reflexive(a: E) = le(a, a),
+    law antisymmetric(a: E, b: E) = (le(a, b) &amp;&amp; le(b, a)).implies(a == b),
+    law transitive(a: E, b: E, c: E) = (le(a, b) &amp;&amp; le(b, c)).implies(le(a, c)),
+    law topAbove(a: E) = le(a, top),
+    law joinAbove(a: E, b: E) = le(a, join(a, b)) &amp;&amp; le(b, join(a, b)),
+    law joinLeast(a: E, b: E, c: E) = (le(a, c) &amp;&amp; le(b, c)).implies(le(join(a, b), c)),
+    law meetGreatest(a: E, b: E, c: E) = <b>match</b> meet {
+        <b>#none</b> -&gt; <b>true</b>,
+        m -&gt; <b>match</b> m(a, b) {
+            <b>#empty</b> -&gt; !(le(c, a) &amp;&amp; le(c, b)),
+            d -&gt; le(d, a) &amp;&amp; le(d, b) &amp;&amp; (le(c, a) &amp;&amp; le(c, b)).implies(le(c, d)),
+        },
     },
-  },
-  law widenAbove(a: E, b: E) = le(a, widen(a, b)) &amp;&amp; le(b, widen(a, b)),
-  law narrowBetween(a: E, b: E) = le(b, a).implies(
-    le(b, narrow(a, b)) &amp;&amp; le(narrow(a, b), a),
-  ),
+    law widenAbove(a: E, b: E) = le(a, widen(a, b)) &amp;&amp; le(b, widen(a, b)),
+    law narrowBetween(a: E, b: E) = le(b, a).implies(
+        le(b, narrow(a, b)) &amp;&amp; le(narrow(a, b), a),
+    ),
 }
 
 <b>type</b> UnaryOp = <b>#neg</b> | <b>#abs</b> | <b>#not</b>;
@@ -65,87 +65,91 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
 <b>type</b> BinaryOp = <b>#add</b> | <b>#sub</b> | <b>#mul</b> | <b>#div</b> | <b>#mod</b> | <b>#and</b> | <b>#or</b>;
 
 <b>struct</b> <b>Facet</b>(E, V) {
-  kind: <b>#semantic</b> | <b>#evidence</b> | <b>#hint</b>,
-  lattice: Lattice(E),
-  holds: ((E, V) -&gt; <b>bool</b>) | <b>#none</b> <b>where</b> holds <b>is</b> <b>#none</b> == (kind != <b>#evidence</b>) = <b>#none</b>,
-  evalUnary: (UnaryOp, V) -&gt; V,
-  evalBinary: (BinaryOp, V, V) -&gt; V,
-  transfer: ((UnaryOp, (E,)) -&gt; E) | ((BinaryOp, (E, E)) -&gt; E),
-  abstract: ((Zir, Zir, Zir -&gt; E) -&gt; E) | <b>#none</b> = <b>#none</b>,
-  project1: (UnaryOp, (E, E), <b>int</b>[0..=1]) -&gt; E = (op, (a, _), i) -&gt; <b>if</b> i == 1 {
-    transfer(op, (a,))
-  } <b>else</b> { lattice.top },
-  project2: (BinaryOp, (E, E, E), <b>int</b>[0..=2]) -&gt; E = (op, (a, b, _), i) -&gt; <b>if</b> i == 2 {
-    transfer(op, (a, b))
-  } <b>else</b> { lattice.top },
-  shares: E -&gt; <b>#constant</b>(V) | <b>#none</b> = e -&gt; <b>#none</b>,
-  show: ((E, Zir) -&gt; Zir) | <b>#none</b> = <b>#none</b>,
-  reject: ((E, E, Zir) -&gt; Rejection(_)) | <b>#none</b> = <b>#none</b>,
-  printedForm: <b>#annotation</b> | <b>#with</b> = <b>#with</b>,
-  typeChange: Type -&gt; Type = t -&gt; t,
-  removable: <b>bool</b> = <b>false</b>,
-  repeatable: <b>bool</b> <b>where</b> !(repeatable &amp;&amp; removable) = <b>false</b>,
-  law transferMono1(op: UnaryOp, a: E, c: E) = lattice
-    .le(a, c)
-    .implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
-  law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c)
-    &amp;&amp; lattice.le(b, d)).implies(lattice.le(transfer(op, (a, b)), transfer(op, (c, d)))),
-  law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: <b>int</b>[0..=1]) = {
-    le = lattice.le;
-    (le(a, c) &amp;&amp; le(r, s)).implies(le(project1(op, (a, r), i), project1(op, (c, s), i)))
-  },
-  law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = {
-    le = lattice.le;
-    (le(a, c) &amp;&amp; le(b, d) &amp;&amp; le(r, s)).implies(
-      le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
-    )
-  },
-  law topSound(x: V) = <b>match</b> holds { <b>#none</b> -&gt; <b>true</b>, h -&gt; h(lattice.top, x) },
-  law transferSound1(op: UnaryOp, a: E, x: V) = <b>match</b> holds {
-    <b>#none</b> -&gt; <b>true</b>,
-    h -&gt; h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
-  },
-  law transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = <b>match</b> holds {
-    <b>#none</b> -&gt; <b>true</b>,
-    h -&gt; (h(a, x) &amp;&amp; h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
-  },
-  law projectSound1(op: UnaryOp, a: E, r: E, x: V) = <b>match</b> holds {
-    <b>#none</b> -&gt; <b>true</b>,
-    h -&gt; (h(a, x) &amp;&amp; h(r, evalUnary(op, x))).implies(
-      h(project1(op, (a, r), 0), x) &amp;&amp; h(project1(op, (a, r), 1), evalUnary(op, x)),
+    kind: <b>#semantic</b> | <b>#evidence</b> | <b>#hint</b>,
+    lattice: Lattice(E),
+    holds: ((E, V) -&gt; <b>bool</b>) | <b>#none</b> <b>where</b> holds <b>is</b> <b>#none</b> == (kind != <b>#evidence</b>) = <b>#none</b>,
+    evalUnary: (UnaryOp, V) -&gt; V,
+    evalBinary: (BinaryOp, V, V) -&gt; V,
+    transfer: ((UnaryOp, (E,)) -&gt; E) | ((BinaryOp, (E, E)) -&gt; E),
+    abstract: ((Zir, Zir, Zir -&gt; E) -&gt; E) | <b>#none</b> = <b>#none</b>,
+    project1: (UnaryOp, (E, E), <b>int</b>[0..=1]) -&gt; E = (op, (a, _), i) -&gt; <b>if</b> i == 1 {
+        transfer(op, (a,))
+    } <b>else</b> { lattice.top },
+    project2: (BinaryOp, (E, E, E), <b>int</b>[0..=2]) -&gt; E = (op, (a, b, _), i) -&gt; <b>if</b> i == 2 {
+        transfer(op, (a, b))
+    } <b>else</b> { lattice.top },
+    shares: E -&gt; <b>#constant</b>(V) | <b>#none</b> = e -&gt; <b>#none</b>,
+    show: ((E, Zir) -&gt; Zir) | <b>#none</b> = <b>#none</b>,
+    reject: ((E, E, Zir) -&gt; Rejection(_)) | <b>#none</b> = <b>#none</b>,
+    printedForm: <b>#annotation</b> | <b>#with</b> = <b>#with</b>,
+    typeChange: Type -&gt; Type = t -&gt; t,
+    removable: <b>bool</b> = <b>false</b>,
+    repeatable: <b>bool</b> <b>where</b> !(repeatable &amp;&amp; removable) = <b>false</b>,
+    law transferMono1(op: UnaryOp, a: E, c: E) = lattice
+        .le(a, c)
+        .implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
+    law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c)
+        &amp;&amp; lattice.le(b, d)).implies(
+        lattice.le(transfer(op, (a, b)), transfer(op, (c, d))),
     ),
-  },
-  law projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = <b>match</b> holds {
-    <b>#none</b> -&gt; <b>true</b>,
-    h -&gt; (h(a, x) &amp;&amp; h(b, y) &amp;&amp; h(r, evalBinary(op, x, y))).implies(
-      h(project2(op, (a, b, r), 0), x)
-        &amp;&amp; h(project2(op, (a, b, r), 1), y)
-        &amp;&amp; h(project2(op, (a, b, r), 2), evalBinary(op, x, y)),
-    ),
-  },
-  law meetSound(a: E, b: E, x: V) = <b>match</b> (holds, lattice.meet) {
-    (<b>#none</b>, _) -&gt; <b>true</b>,
-    (_, <b>#none</b>) -&gt; <b>true</b>,
-    (h, m) -&gt; (h(a, x) &amp;&amp; h(b, x)).implies(<b>match</b> m(a, b) { <b>#empty</b> -&gt; <b>false</b>, c -&gt; h(c, x) }),
-  },
-  law sharesSound(e: E, x: V) = <b>match</b> (holds, shares(e)) {
-    (<b>#none</b>, _) -&gt; <b>true</b>,
-    (_, <b>#none</b>) -&gt; <b>true</b>,
-    (h, <b>#constant</b>(c)) -&gt; h(e, x).implies(x == c),
-  },
+    law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: <b>int</b>[0..=1]) = {
+        le = lattice.le;
+        (le(a, c) &amp;&amp; le(r, s)).implies(le(project1(op, (a, r), i), project1(op, (c, s), i)))
+    },
+    law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = {
+        le = lattice.le;
+        (le(a, c) &amp;&amp; le(b, d) &amp;&amp; le(r, s)).implies(
+            le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
+        )
+    },
+    law topSound(x: V) = <b>match</b> holds { <b>#none</b> -&gt; <b>true</b>, h -&gt; h(lattice.top, x) },
+    law transferSound1(op: UnaryOp, a: E, x: V) = <b>match</b> holds {
+        <b>#none</b> -&gt; <b>true</b>,
+        h -&gt; h(a, x).implies(h(transfer(op, (a,)), evalUnary(op, x))),
+    },
+    law transferSound2(op: BinaryOp, a: E, b: E, x: V, y: V) = <b>match</b> holds {
+        <b>#none</b> -&gt; <b>true</b>,
+        h -&gt; (h(a, x) &amp;&amp; h(b, y)).implies(h(transfer(op, (a, b)), evalBinary(op, x, y))),
+    },
+    law projectSound1(op: UnaryOp, a: E, r: E, x: V) = <b>match</b> holds {
+        <b>#none</b> -&gt; <b>true</b>,
+        h -&gt; (h(a, x) &amp;&amp; h(r, evalUnary(op, x))).implies(
+            h(project1(op, (a, r), 0), x) &amp;&amp; h(project1(op, (a, r), 1), evalUnary(op, x)),
+        ),
+    },
+    law projectSound2(op: BinaryOp, a: E, b: E, r: E, x: V, y: V) = <b>match</b> holds {
+        <b>#none</b> -&gt; <b>true</b>,
+        h -&gt; (h(a, x) &amp;&amp; h(b, y) &amp;&amp; h(r, evalBinary(op, x, y))).implies(
+            h(project2(op, (a, b, r), 0), x)
+                &amp;&amp; h(project2(op, (a, b, r), 1), y)
+                &amp;&amp; h(project2(op, (a, b, r), 2), evalBinary(op, x, y)),
+        ),
+    },
+    law meetSound(a: E, b: E, x: V) = <b>match</b> (holds, lattice.meet) {
+        (<b>#none</b>, _) -&gt; <b>true</b>,
+        (_, <b>#none</b>) -&gt; <b>true</b>,
+        (h, m) -&gt; (h(a, x) &amp;&amp; h(b, x)).implies(
+            <b>match</b> m(a, b) { <b>#empty</b> -&gt; <b>false</b>, c -&gt; h(c, x) },
+        ),
+    },
+    law sharesSound(e: E, x: V) = <b>match</b> (holds, shares(e)) {
+        (<b>#none</b>, _) -&gt; <b>true</b>,
+        (_, <b>#none</b>) -&gt; <b>true</b>,
+        (h, <b>#constant</b>(c)) -&gt; h(e, x).implies(x == c),
+    },
 }
 
 <b>struct</b> Reduction(E, R, V) {
-  of: <b>Facet</b>(E, V),
-  from: <b>Facet</b>(R, V),
-  reduce: (E, R) -&gt; E,
-  law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2)
-    &amp;&amp; from.lattice.le(r, r2)).implies(of.lattice.le(reduce(e, r), reduce(e2, r2))),
-  law reduceSound(e: E, r: R, x: V) = <b>match</b> (of.holds, from.holds) {
-    (<b>#none</b>, _) -&gt; <b>true</b>,
-    (_, <b>#none</b>) -&gt; <b>true</b>,
-    (h, g) -&gt; (h(e, x) &amp;&amp; g(r, x)).implies(h(reduce(e, r), x)),
-  },
+    of: <b>Facet</b>(E, V),
+    from: <b>Facet</b>(R, V),
+    reduce: (E, R) -&gt; E,
+    law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2)
+        &amp;&amp; from.lattice.le(r, r2)).implies(of.lattice.le(reduce(e, r), reduce(e2, r2))),
+    law reduceSound(e: E, r: R, x: V) = <b>match</b> (of.holds, from.holds) {
+        (<b>#none</b>, _) -&gt; <b>true</b>,
+        (_, <b>#none</b>) -&gt; <b>true</b>,
+        (h, g) -&gt; (h(e, x) &amp;&amp; g(r, x)).implies(h(reduce(e, r), x)),
+    },
 }
 
 <b>struct</b> Rejection(W) { site: Zir, witness: W, menu: [Zir] }</code></pre>
@@ -155,19 +159,22 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
 <pre><code><b>type</b> Parity = <b>#even</b> | <b>#odd</b> | <b>#either</b>;
 
 parity: <b>Facet</b>(Parity, <b>int</b>) = <b>Facet</b>(
-  kind: <b>#evidence</b>,
-  lattice: flat([<b>#even</b>, <b>#odd</b>], top: <b>#either</b>),
-  holds: (p, x) -&gt; <b>match</b> p { <b>#even</b> -&gt; x <b>mod</b> 2 == 0, <b>#odd</b> -&gt; x <b>mod</b> 2 == 1, <b>#either</b> -&gt; <b>true</b> },
-  transfer: (op, es) -&gt; <b>match</b> (op, es) {
-    (<b>#neg</b>, (a,)) -&gt; a,
-    (<b>#add</b>, (a, b)) -&gt; <b>if</b> a == <b>#either</b> || b == <b>#either</b> { <b>#either</b> } <b>else</b> <b>if</b> a == b {
-      <b>#even</b>
-    } <b>else</b> { <b>#odd</b> },
-    (<b>#mul</b>, (a, b)) -&gt; <b>if</b> a == <b>#even</b> || b == <b>#even</b> { <b>#even</b> } <b>else</b> <b>if</b> a == <b>#odd</b> &amp;&amp; b == <b>#odd</b> {
-      <b>#odd</b>
-    } <b>else</b> { <b>#either</b> },
-    _ -&gt; <b>#either</b>,
-  },
+    kind: <b>#evidence</b>,
+    lattice: flat([<b>#even</b>, <b>#odd</b>], top: <b>#either</b>),
+    holds: (p, x) -&gt; <b>match</b> p {
+        <b>#even</b> -&gt; x <b>mod</b> 2 == 0,
+        <b>#odd</b> -&gt; x <b>mod</b> 2 == 1,
+        <b>#either</b> -&gt; <b>true</b>,
+    },
+    transfer: (op, es) -&gt; <b>match</b> (op, es) {
+        (<b>#neg</b>, (a,)) -&gt; a,
+        (<b>#add</b>, (a, b)) -&gt; <b>if</b> a == <b>#either</b> || b == <b>#either</b> { <b>#either</b> } <b>else</b> <b>if</b> a == b {
+            <b>#even</b>
+        } <b>else</b> { <b>#odd</b> },
+        (<b>#mul</b>, (a, b)) -&gt; <b>if</b> a == <b>#even</b> || b == <b>#even</b> { <b>#even</b> } <b>else</b> <b>if</b> a == <b>#odd</b>
+            &amp;&amp; b == <b>#odd</b> { <b>#odd</b> } <b>else</b> { <b>#either</b> },
+        _ -&gt; <b>#either</b>,
+    },
 );
 
 half(x: <b>int</b> <b>with</b> parity(<b>#even</b>)) = x <b>div</b> 2;

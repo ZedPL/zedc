@@ -31,20 +31,20 @@ value read from an input port carries the prelude taint `#untrusted`.
 - **Transitive call-graph & higher-order inheritance (`O(V + E)`):** Computed as a monotone least fixpoint over call-graph SCCs (Tarjan SCC). Function and closure types propagate their inferred `(readsExternal, writesExternal)` summary to callers; pure higher-order combinators (`map`, `where`, `foldl`, etc.) inherit the effect summary of their supplied function arguments.
 - **Path-sensitive dead-branch exclusion & call-site polyvariant specialization:** `readsExternal` and `writesExternal` **never** propagate across control-flow boundaries statically proved unreachable (via compile-time constants, occurrence/domain narrowing, or `GuardSelect` dead-arm pruning inside `CompileDag`; see [Interleaved Check–PE DAG §2.5 & §2.10](../05-compilation-and-runtime/02-interleaved-check-pe-dag.md#210-call-site-polyvariant-specialization-canonical-post-fold-deduplication-and-quiescent-fact-wave-propagation)). Effect summaries are evaluated **per specialized call site** once upstream partial evaluation and transitive call-graph specialization reach quiescence:
   <pre><code>maybeLog(debug: <b>bool</b>, msg: <b>Utf8String</b>) {
-  <b>if</b> debug {
-    m.stdout &lt;- msg;
-  };
+    <b>if</b> debug {
+        m.stdout &lt;- msg;
+    };
 }
 
 pureCaller() -&gt; <b>int</b> {
-  <i>// Specialized `maybeLog[false]` prunes the write arm: !writesExternal!</i>
-  maybeLog(<b>false</b>, "ignored");
-  42
+    <i>// Specialized `maybeLog[false]` prunes the write arm: !writesExternal!</i>
+    maybeLog(<b>false</b>, "ignored");
+    42
 }
 
 ioCaller(m: <b>MainArgs</b>) {
-  <i>// Specialized `maybeLog[true]` keeps the write arm: writesExternal!</i>
-  maybeLog(<b>true</b>, "started");
+    <i>// Specialized `maybeLog[true]` keeps the write arm: writesExternal!</i>
+    maybeLog(<b>true</b>, "started");
 }</code></pre>
   Two call sites whose specializations fold to the same control flow and residual code share a single deduplicated `CanonicalSpecId` via post-fold α-invariant hashing (`CanonicalSpecHash`), with zero duplicated codegen. Inside `@cryptosafe`, branches conditioned on secret values execute branchlessly via `ctselect` and are excluded only when the condition is a non-secret compile-time constant.
 - **Unification with purity and dead-block rejection:** A callable, specialization, or region is structurally **pure** iff `!readsExternal && !writesExternal`. A functionally empty (Form 0) block outside enclosing-loop/stream state/control effects (`break;`, `emit`, `x' =`, `x*.m()`) **MUST** carry `writesExternal` (`readsExternal` alone does not suffice) or it is statically rejected (`E_DEAD_EFFECTLESS_BLOCK`; see [Values and Equality — Blocks](./02-values-and-equality.md#blocks-exposed-bindings-local-masking-and-return)). When `GuardSelect` or call-site specialization prunes an effectful branch of a well-formed conditional (`if (DEBUG) { m.stdout <- msg; };` or `maybeLog(false)`), the specialized site elides cleanly to a pure no-op (`!writesExternal`) without falsely rejecting the well-formed conditional or callee as `E_DEAD_EFFECTLESS_BLOCK`.
@@ -160,22 +160,22 @@ ownership rule as foreign `with release(f)` handles):
 Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: IoReason, text: Utf8String)` with closed prelude union:
 
 <pre><code><b>type</b> IoReason = <b>#notFound</b>
-  | <b>#notAFile</b>
-  | <b>#notADirectory</b>
-  | <b>#denied</b>
-  | <b>#exists</b>
-  | <b>#busy</b>
-  | <b>#noSpace</b>
-  | <b>#limit</b>
-  | <b>#tooLarge</b>
-  | <b>#badName</b>
-  | <b>#notExecutable</b>
-  | <b>#refused</b>
-  | <b>#unreachable</b>
-  | <b>#lost</b>
-  | <b>#deviceError</b>
-  | <b>#unsupported</b>
-  | <b>#other</b>(code: <b>int</b>);</code></pre>
+    | <b>#notAFile</b>
+    | <b>#notADirectory</b>
+    | <b>#denied</b>
+    | <b>#exists</b>
+    | <b>#busy</b>
+    | <b>#noSpace</b>
+    | <b>#limit</b>
+    | <b>#tooLarge</b>
+    | <b>#badName</b>
+    | <b>#notExecutable</b>
+    | <b>#refused</b>
+    | <b>#unreachable</b>
+    | <b>#lost</b>
+    | <b>#deviceError</b>
+    | <b>#unsupported</b>
+    | <b>#other</b>(code: <b>int</b>);</code></pre>
 
 - **Retryable by `retry`:** `#busy`, `#limit`, `#refused`, `#unreachable`,
   `#lost`. All other reasons are non-transient and not retried automatically.
@@ -230,11 +230,11 @@ Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: 
 **Normative.** Every executable program starts at `main(m: MainArgs) -> int` (where `MainArgs` is a shadowable prelude structural record seeded in `crates/zed-check/src/prelude_seed.rs::make_main_args_type`):
 
 <pre><code><b>struct</b> <b>MainArgs</b> {
-  args: [<b>Utf8String</b>],
-  stdin: [<b>Utf8String</b>],
-  stdout: [<b>Utf8String</b>],
-  stderr: [<b>Utf8String</b>],
-  env: <b>Map</b>(<b>Utf8String</b>, <b>Utf8String</b>),
+    args: [<b>Utf8String</b>],
+    stdin: [<b>Utf8String</b>],
+    stdout: [<b>Utf8String</b>],
+    stderr: [<b>Utf8String</b>],
+    env: <b>Map</b>(<b>Utf8String</b>, <b>Utf8String</b>),
 }</code></pre>
 
 - **CLI arguments & raw UTF-8 stdio (`crates/zed-codegen/src/{obj_emit_main,rt_cli}.rs`, `crates/zed-check/src/elab/block_elab/stdio_push.rs`, `crates/zed-driver/src/oracle_cli.rs`):**

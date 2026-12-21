@@ -16,11 +16,11 @@ Assignment does not overwrite a shared memory cell; it defines the next
 generation `t` from committed earlier generations.
 
 <pre><code>sim = <b>loop</b> {
-  <b>initial</b> .pos = p0;  <i>// sentinel value at frame -1</i>
-  <b>initial</b> .vel = v0;
-  pos' = pos + vel * dt;  <i>// x' builds frame t; bare x reads frame t - 1</i>
-  vel' = vel + accel(pos) * dt;
-  <b>until</b> pos'.x &gt; bound;
+    <b>initial</b> .pos = p0;  <i>// sentinel value at frame -1</i>
+    <b>initial</b> .vel = v0;
+    pos' = pos + vel * dt;  <i>// x' builds frame t; bare x reads frame t - 1</i>
+    vel' = vel + accel(pos) * dt;
+    <b>until</b> pos'.x &gt; bound;
 };</code></pre>
 
 ### Naming Rules and Step Clock
@@ -135,24 +135,24 @@ they cannot be mixed in the same loop, `E_BLOCK_BARE_WITH_EXPOSED`):
 
 <pre><code><i>// 1. Form 3 readout: unexposed `initial acc`, final value via trailing `acc'`</i>
 sum_to(n: <b>int</b>) -&gt; <b>int</b> = <b>loop</b> i {
-  <b>initial</b> acc = 0;
-  <b>while</b> i &lt; n;
-  acc' = acc + i;
-  acc'  <i>// final state s_N (bare `acc` would return penultimate s_{N-1})</i>
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; n;
+    acc' = acc + i;
+    acc'  <i>// final state s_N (bare `acc` would return penultimate s_{N-1})</i>
 };
 
 <i>// 2. Form 2 readout: dot-exposed final-frame record via `initial .x` &amp; `.y'`</i>
 stats(n: <b>int</b>) -&gt; <b>int</b> {
-  r = <b>loop</b> i {
-    <b>initial</b> .total = 0;  <i>// exposed as r.total (works across if/match arms)</i>
-    <b>initial</b> last = 0;  <i>// private initial; exposed below as r.last'</i>
-    <b>while</b> i &lt; n;
-    <b>if</b> i <b>mod</b> 2 == 0 {
-      total' = total + i;
+    r = <b>loop</b> i {
+        <b>initial</b> .total = 0;  <i>// exposed as r.total (works across if/match arms)</i>
+        <b>initial</b> last = 0;  <i>// private initial; exposed below as r.last'</i>
+        <b>while</b> i &lt; n;
+        <b>if</b> i <b>mod</b> 2 == 0 {
+            total' = total + i;
+        };
+        .last' = i;  <i>// top-level dot-exposed post-update field</i>
     };
-    .last' = i;  <i>// top-level dot-exposed post-update field</i>
-  };
-  r.total + r.last'
+    r.total + r.last'
 }</code></pre>
 
 ### Mutating Method Calls (`inst*.method(...)`) and Pure-Method Desugaring
@@ -181,22 +181,22 @@ Counter.bump(d: <b>int</b>) -&gt; Counter = <b>this with</b> { n = <b>this</b>.n
 Counter.take(d: <b>int</b>) -&gt; (Counter, <b>int</b>) = (<b>this with</b> { n = <b>this</b>.n + d }, <b>this</b>.n);
 
 run_counters(k: <b>int</b>) -&gt; <b>int</b> {
-  <i>// Form 3 readout with state-only `c*.bump(...)`:</i>
-  final_c = <b>loop</b> i {
-    <b>initial</b> c = Counter(n: 0, step: 2);
-    <b>while</b> i &lt; k;
-    c*.bump(c.step);  <i>// desugars to: c' = c.bump(c.step);</i>
-    c'
-  };
-  <i>// Form 2 final-frame readout with value-returning `c*.take(...)`:</i>
-  frame = <b>loop</b> i {
-    <b>initial</b> .c = Counter(n: 0, step: 2);
-    <b>initial</b> prev_sum = 0;
-    <b>while</b> i &lt; k;
-    old = c*.take(c.step);  <i>// desugars to: (c', old) = c.take(c.step);</i>
-    .prev_sum' = prev_sum + old;
-  };
-  final_c.n + frame.c.n + frame.prev_sum'
+    <i>// Form 3 readout with state-only `c*.bump(...)`:</i>
+    final_c = <b>loop</b> i {
+        <b>initial</b> c = Counter(n: 0, step: 2);
+        <b>while</b> i &lt; k;
+        c*.bump(c.step);  <i>// desugars to: c' = c.bump(c.step);</i>
+        c'
+    };
+    <i>// Form 2 final-frame readout with value-returning `c*.take(...)`:</i>
+    frame = <b>loop</b> i {
+        <b>initial</b> .c = Counter(n: 0, step: 2);
+        <b>initial</b> prev_sum = 0;
+        <b>while</b> i &lt; k;
+        old = c*.take(c.step);  <i>// desugars to: (c', old) = c.take(c.step);</i>
+        .prev_sum' = prev_sum + old;
+    };
+    final_c.n + frame.c.n + frame.prev_sum'
 }</code></pre>
 
 - **Nested place paths (`outer.sub.c*.m(a)`, `grid[j]*.m(a)`, `mp[k]*.m(a)`):**
@@ -355,18 +355,18 @@ than falling back to source statement order.
 
 - **Independent breaks (parallel-safe):**
   <pre><code>r = <b>loop</b> i {
-  <b>while</b> i &lt; n;
-  <b>initial</b> .s = 0;
-  a = xs[i];
-  b = ys[i];
-  <b>if</b> a &lt; 0 {
-    <b>break</b>;
-  };  <i>// b1: level 1</i>
-  <b>if</b> b &lt; 0 {
-    <b>break</b>;
-  };  <i>// b2: level 1</i>
-  na = a * 2;  <i>// outside U_1</i>
-  s' = s + a + b;  <i>// outside U_1 (never commits on break)</i>
+    <b>while</b> i &lt; n;
+    <b>initial</b> .s = 0;
+    a = xs[i];
+    b = ys[i];
+    <b>if</b> a &lt; 0 {
+        <b>break</b>;
+    };  <i>// b1: level 1</i>
+    <b>if</b> b &lt; 0 {
+        <b>break</b>;
+    };  <i>// b2: level 1</i>
+    na = a * 2;  <i>// outside U_1</i>
+    s' = s + a + b;  <i>// outside U_1 (never commits on break)</i>
 };</code></pre>
   Both `b1` and `b2` share checkpoint 1 with `U_1 = { a, b }`. Whether `b1`,
   `b2`, or both fire, `a` and `b` are present, `na` is `#skippedByBreak`, and

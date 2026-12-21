@@ -86,18 +86,18 @@ The argument to `units(...)`, `assumedUnits(...)`, and `.to(...)` must be a comp
 Every unit name must be declared at top level in scope by a compile-time-constant `UnitDef` or `UnitSpelling`:
 
 <pre><code><b>struct</b> UnitDef {
-  name: UnitName,
-  <b>unit</b>: UnitText | <b>#base</b>,
-  factor: <b>rat</b> = 1r,
-  piPower: <b>int</b> = 0,
-  offset: <b>rat</b> = 0r,
-  ascii: UnitName | <b>#none</b> = <b>#none</b>,
-  symbols: [UnitName] = [],
-  words: [UnitName] = [],
-  prefixes: [UnitName] = [],
-  law positive() = factor &gt; 0r,
-  law baseIsOne() = (<b>unit</b> == <b>#base</b>).implies(factor == 1r &amp;&amp; piPower == 0 &amp;&amp; offset == 0r),
-  law pointUnprefixed() = (offset != 0r).implies(prefixes == []),
+    name: UnitName,
+    <b>unit</b>: UnitText | <b>#base</b>,
+    factor: <b>rat</b> = 1r,
+    piPower: <b>int</b> = 0,
+    offset: <b>rat</b> = 0r,
+    ascii: UnitName | <b>#none</b> = <b>#none</b>,
+    symbols: [UnitName] = [],
+    words: [UnitName] = [],
+    prefixes: [UnitName] = [],
+    law positive() = factor &gt; 0r,
+    law baseIsOne() = (<b>unit</b> == <b>#base</b>).implies(factor == 1r &amp;&amp; piPower == 0 &amp;&amp; offset == 0r),
+    law pointUnprefixed() = (offset != 0r).implies(prefixes == []),
 }
 
 <b>struct</b> UnitSpelling { spelling: UnitName, means: UnitText }</code></pre>

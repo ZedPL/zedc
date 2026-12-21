@@ -12,18 +12,20 @@ use super::{CanonicalFormatError, CanonicalFormatOutput, FormatOptions};
 
 /// Target line width in Unicode scalar columns (`design/02-03 §6`).
 pub const CANON_LINE_WIDTH: usize = 110;
-/// Base block/continuation indentation width (`design/02-03 §§4, 6`).
-pub const CANON_INDENT_WIDTH: usize = 2;
-/// Target 4-space canonical block/continuation indentation width (`docs/TODO.md §1.2`).
+/// Base block/continuation indentation width (`design/02-03 §§4, 6`, `docs/TODO.md §1.2`).
+pub const CANON_INDENT_WIDTH: usize = 4;
+/// Legacy 2-space block/continuation indentation width.
+pub const CANON_INDENT_WIDTH_2: usize = 2;
+/// Canonical 4-space block/continuation indentation width (`docs/TODO.md §1.2`).
 pub const CANON_INDENT_WIDTH_4: usize = 4;
 
 /// Configurable block and continuation indentation width (`docs/TODO.md §1.2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum IndentWidth {
-    /// Current repo-wide 2-space indentation (`CANON_INDENT_WIDTH`).
-    #[default]
+    /// Explicit 2-space indentation (`CANON_INDENT_WIDTH_2`).
     Two = 2,
-    /// Target 4-space canonical indentation (`CANON_INDENT_WIDTH_4`).
+    /// Canonical repo-wide 4-space indentation (`CANON_INDENT_WIDTH`).
+    #[default]
     Four = 4,
 }
 
@@ -51,9 +53,9 @@ impl IndentWidth {
         }
     }
 
-    /// Parses `--indent <2|4>` or `--indent=<2|4>` CLI flags, defaulting to [`Self::Two`].
+    /// Parses `--indent <2|4>` or `--indent=<2|4>` CLI flags, defaulting to [`Self::Four`].
     pub fn parse_cli_args(args: &[&str]) -> Result<Self, &'static str> {
-        let (mut out, mut it) = (Self::Two, args.iter().copied());
+        let (mut out, mut it) = (Self::Four, args.iter().copied());
         while let Some(arg) = it.next() {
             let val = match arg.strip_prefix("--indent=") {
                 Some(v) => v,
@@ -70,17 +72,17 @@ impl IndentWidth {
     }
 }
 
-const INDENT_FOUR_WIDTH_TAG: usize = 1usize << (usize::BITS - 1);
+const INDENT_TWO_WIDTH_TAG: usize = 1usize << (usize::BITS - 1);
 
 impl IndentWidth {
     /// Encodes `self` into a `FormatOptions::line_width` value for stateless forwarding
     /// through [`DocArena::render`].
     #[must_use]
     pub const fn encode_render_width(self, line_width: usize) -> usize {
-        let base = line_width & !INDENT_FOUR_WIDTH_TAG;
+        let base = line_width & !INDENT_TWO_WIDTH_TAG;
         match self {
-            Self::Two => base,
-            Self::Four => base | INDENT_FOUR_WIDTH_TAG,
+            Self::Four => base,
+            Self::Two => base | INDENT_TWO_WIDTH_TAG,
         }
     }
 }
@@ -351,10 +353,10 @@ impl DocArena {
     /// Renders `root` using strictly iterative Wadler–Lindig layout at `max_width` columns.
     #[must_use]
     pub fn render(&self, root: DocId, max_width: usize) -> String {
-        let (width, indent) = if (max_width & INDENT_FOUR_WIDTH_TAG) != 0 {
-            (max_width & !INDENT_FOUR_WIDTH_TAG, IndentWidth::Four)
+        let (width, indent) = if (max_width & INDENT_TWO_WIDTH_TAG) != 0 {
+            (max_width & !INDENT_TWO_WIDTH_TAG, IndentWidth::Two)
         } else {
-            (max_width, IndentWidth::Two)
+            (max_width, IndentWidth::Four)
         };
         self.render_with_indent(root, width, indent)
     }

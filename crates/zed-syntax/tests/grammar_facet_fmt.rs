@@ -116,7 +116,7 @@ struct AltGrammar grammar {
     assert_eq!(f1.formatted, f2.formatted);
     assert!(
         f1.formatted
-            .contains("\n  version: u8 with bits(4) with bitorder(#msb)\n")
+            .contains("\n    version: u8 with bits(4) with bitorder(#msb)\n")
     );
     for (idx, line) in f1.formatted.lines().enumerate() {
         assert!(

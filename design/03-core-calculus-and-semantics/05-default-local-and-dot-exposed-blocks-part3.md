@@ -183,21 +183,21 @@ non-empty field set `F ⊆ SymId`):
 
 <pre><code><i>// Example A — Branch Form 2: 3-level nested `if..else` lifting exact field set {a, b}</i>
 res = <b>if</b> c1 {
-  scale = 2;  <i>// bare local at outer `then` — private!</i>
-  <b>if</b> c2 {
-    tmp = scale + 1;  <i>// bare local at inner `then` — private!</i>
-    .a = tmp;  <i>// exposed</i>
-    .b = tmp * 2;  <i>// exposed</i>
-  } <b>else</b> {
-    .a = scale * 3;  <i>// exposed</i>
-    .b = 4;  <i>// exposed</i>
-  }
+    scale = 2;  <i>// bare local at outer `then` — private!</i>
+    <b>if</b> c2 {
+        tmp = scale + 1;  <i>// bare local at inner `then` — private!</i>
+        .a = tmp;  <i>// exposed</i>
+        .b = tmp * 2;  <i>// exposed</i>
+    } <b>else</b> {
+        .a = scale * 3;  <i>// exposed</i>
+        .b = 4;  <i>// exposed</i>
+    }
 } <b>else</b> <b>if</b> c3 {
-  .a = 5;  <i>// exposed</i>
-  .b = 6;  <i>// exposed</i>
+    .a = 5;  <i>// exposed</i>
+    .b = 6;  <i>// exposed</i>
 } <b>else</b> {
-  .a = 7;  <i>// exposed</i>
-  .b = 8;  <i>// exposed</i>
+    .a = 7;  <i>// exposed</i>
+    .b = 8;  <i>// exposed</i>
 };
 
 <i>// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -&gt;</i>
@@ -207,25 +207,25 @@ res = <b>if</b> c1 {
 <i>// Example B — Branch Form 3: deep nested `if..else` returning `int | Utf8String | bool`</i>
 <i>// with bare locals AND outer-scope `acc' = ...` mutation inside a leaf!</i>
 classify_step(xs: [<b>int</b>]) -&gt; <b>int</b> | <b>Utf8String</b> | <b>bool</b> = <b>loop</b> i {
-  <b>initial</b> acc = 0;
-  <b>while</b> i &lt; xs.len();
-  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
-  out = <b>if</b> v &lt; 0 {
-    <b>if</b> v &lt; -10 {
-      acc' = acc - 1;  <i>// outer-scope state update permitted in Form 3!</i>
-      "severe"  <i>// leaf B_1 : Utf8String</i>
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; xs.len();
+    v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+    out = <b>if</b> v &lt; 0 {
+        <b>if</b> v &lt; -10 {
+            acc' = acc - 1;  <i>// outer-scope state update permitted in Form 3!</i>
+            "severe"  <i>// leaf B_1 : Utf8String</i>
+        } <b>else</b> {
+            <b>false</b>  <i>// leaf B_2 : bool (`acc` carries forward automatically!)</i>
+        }
+    } <b>else</b> <b>if</b> v == 0 {
+        <b>true</b>  <i>// leaf B_3 : bool (`acc` carries forward automatically!)</i>
     } <b>else</b> {
-      <b>false</b>  <i>// leaf B_2 : bool (`acc` carries forward automatically!)</i>
-    }
-  } <b>else</b> <b>if</b> v == 0 {
-    <b>true</b>  <i>// leaf B_3 : bool (`acc` carries forward automatically!)</i>
-  } <b>else</b> {
-    delta = v * 2;  <i>// bare local permitted in Form 3!</i>
-    acc' = acc + delta;
-    delta  <i>// leaf B_4 : int</i>
-  };
-  <i>// Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!</i>
-  out
+        delta = v * 2;  <i>// bare local permitted in Form 3!</i>
+        acc' = acc + delta;
+        delta  <i>// leaf B_4 : int</i>
+    };
+    <i>// Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!</i>
+    out
 };</code></pre>
 
 #### Deep Nested `if..else` Tree Verification Matrix
@@ -377,7 +377,7 @@ implements the identical `DotAssign` specification:
    is the bare identifier matching the label with no intervening trivia), and
    omit redundant no-op loop self-assignments (`x' = x;`).
 7. Use a canonical wrap width of **110 columns** (`CANON_LINE_WIDTH = 110`,
-   2-space indent `CANON_INDENT_WIDTH = 2`, across both Rust
+   4-space indent `CANON_INDENT_WIDTH = 4`, across both Rust
    `crates/zed-syntax/src/format/` and pure-Zed `zed/selfhost/syntax/format/`),
    and preserve valid `IfStyle` (`if cond then e1 else e2` vs
    `if cond { ... } else { ... }`).

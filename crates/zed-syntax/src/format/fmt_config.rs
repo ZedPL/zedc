@@ -16,7 +16,7 @@ use zed_span::FileId;
 use crate::ast::{AstArena, DeclId, SyntaxMode};
 
 use super::doc::{
-    CANON_INDENT_WIDTH, CANON_INDENT_WIDTH_4, CANON_LINE_WIDTH, IndentWidth,
+    CANON_INDENT_WIDTH, CANON_INDENT_WIDTH_2, CANON_INDENT_WIDTH_4, CANON_LINE_WIDTH, IndentWidth,
     format_module_canonical_with_indent, format_source_canonical_with_options_and_indent,
 };
 use super::{CanonicalFormatError, CanonicalFormatOutput, FormatOptions};
@@ -38,21 +38,21 @@ pub struct CanonFmtConfig {
 
 impl Default for CanonFmtConfig {
     fn default() -> Self {
-        Self::TWO_SPACE
+        Self::FOUR_SPACE
     }
 }
 
 impl CanonFmtConfig {
-    /// Current repo-wide 2-space canonical configuration (`2` spaces, `110` cols, `#dotAssign`).
+    /// Explicit 2-space canonical configuration (`2` spaces, `110` cols, `#dotAssign`).
     pub const TWO_SPACE: Self = Self {
-        indent_spaces: CANON_INDENT_WIDTH,
+        indent_spaces: CANON_INDENT_WIDTH_2,
         max_col: CANON_LINE_WIDTH,
         mode: SyntaxMode::DotAssign,
     };
 
-    /// Target 4-space canonical configuration (`4` spaces, `110` cols, `#dotAssign`).
+    /// Canonical 4-space configuration (`4` spaces, `110` cols, `#dotAssign`).
     pub const FOUR_SPACE: Self = Self {
-        indent_spaces: CANON_INDENT_WIDTH_4,
+        indent_spaces: CANON_INDENT_WIDTH,
         max_col: CANON_LINE_WIDTH,
         mode: SyntaxMode::DotAssign,
     };
@@ -72,7 +72,7 @@ impl CanonFmtConfig {
     /// Constructs a validated [`CanonFmtConfig`] (`indent_spaces` must be `2` or `4`,
     /// `max_col` must be `> 0`).
     pub const fn new(indent_spaces: usize, max_col: usize) -> Result<Self, &'static str> {
-        if indent_spaces != CANON_INDENT_WIDTH && indent_spaces != CANON_INDENT_WIDTH_4 {
+        if indent_spaces != CANON_INDENT_WIDTH_2 && indent_spaces != CANON_INDENT_WIDTH_4 {
             return Err("unsupported indent_spaces (expected 2 or 4)");
         }
         if max_col == 0 {
@@ -111,12 +111,12 @@ impl CanonFmtConfig {
         }
     }
 
-    /// Returns the effective [`IndentWidth`] (`4` -> [`IndentWidth::Four`], otherwise [`IndentWidth::Two`]).
+    /// Returns the effective [`IndentWidth`] (`2` -> [`IndentWidth::Two`], otherwise [`IndentWidth::Four`]).
     #[must_use]
     pub const fn effective_indent_width(self) -> IndentWidth {
         match self.indent_spaces {
-            CANON_INDENT_WIDTH_4 => IndentWidth::Four,
-            _ => IndentWidth::Two,
+            CANON_INDENT_WIDTH_2 => IndentWidth::Two,
+            _ => IndentWidth::Four,
         }
     }
 
@@ -169,7 +169,7 @@ impl CanonFmtConfig {
 
 fn parse_indent_str(val: &str) -> Result<usize, &'static str> {
     match val {
-        "2" => Ok(CANON_INDENT_WIDTH),
+        "2" => Ok(CANON_INDENT_WIDTH_2),
         "4" => Ok(CANON_INDENT_WIDTH_4),
         _ => Err("unsupported --indent width (expected 2 or 4)"),
     }
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn config_constructors_builders_and_cli_parsing() {
-        assert_eq!(CanonFmtConfig::default(), CanonFmtConfig::TWO_SPACE);
+        assert_eq!(CanonFmtConfig::default(), CanonFmtConfig::FOUR_SPACE);
         assert_eq!(CanonFmtConfig::two_space(), CanonFmtConfig::TWO_SPACE);
         assert_eq!(CanonFmtConfig::four_space(), CanonFmtConfig::FOUR_SPACE);
         assert_eq!(CanonFmtConfig::FOUR_SPACE.indent_spaces, 4);
@@ -338,7 +338,7 @@ mod tests {
         let (f4, f2) = (CanonFmtConfig::FOUR_SPACE, CanonFmtConfig::TWO_SPACE);
         assert_eq!(f4.indent_width(), Ok(IndentWidth::Four));
         assert_eq!(f2.indent_width(), Ok(IndentWidth::Two));
-        assert_eq!((f4.scale_indent(2), f2.scale_indent(2)), (4, 2));
+        assert_eq!((f4.scale_indent(4), f2.scale_indent(4)), (4, 2));
         let custom = f4.with_max_col(80).with_mode(SyntaxMode::Legacy);
         assert_eq!(CanonFmtConfig::new(4, 80), Ok(f4.with_max_col(80)));
         assert_eq!(custom.indent_spaces, 4);
@@ -353,12 +353,12 @@ mod tests {
             mode: SyntaxMode::DotAssign,
         };
         assert!(bad_manual.indent_width().is_err());
-        assert_eq!(bad_manual.effective_indent_width(), IndentWidth::Two);
+        assert_eq!(bad_manual.effective_indent_width(), IndentWidth::Four);
         assert_eq!(bad_manual.effective_max_col(), CANON_LINE_WIDTH);
         assert!(CanonFmtConfig::new(3, 110).is_err());
         assert!(CanonFmtConfig::new(4, 0).is_err());
 
-        assert_eq!(CanonFmtConfig::from_cli_args(&[]), Ok(f2));
+        assert_eq!(CanonFmtConfig::from_cli_args(&[]), Ok(f4));
         assert_eq!(
             CanonFmtConfig::from_cli_args(&["--check", "--indent", "4", "--max-col", "96"]),
             CanonFmtConfig::new(4, 96)
@@ -451,13 +451,15 @@ process_all(xs: [int], p: Point) -> int {
             )
         );
 
-        // Default 2-space formatter remains completely unaffected pre-freeze.
-        let out2 = format_source_canonical(FileId(0), src)?;
-        assert!(out2.formatted.contains("\n  #alpha -> 1,\n"));
+        // Default formatter emits canonical 4-space indentation; explicit 2-space still works.
+        let out_def = format_source_canonical(FileId(0), src)?;
+        assert_eq!(out_def.formatted, out4);
         assert_eq!(
             format_source_with_config(FileId(0), src, CanonFmtConfig::default())?.formatted,
-            out2.formatted
+            out4
         );
+        let out2 = format_source_with_config(FileId(0), src, CanonFmtConfig::TWO_SPACE)?;
+        assert!(out2.formatted.contains("\n  #alpha -> 1,\n"));
 
         // Module-level APIs (`format_module_4space` and `format_module_with_config`).
         let mut it = Interner::new();

@@ -49,12 +49,12 @@ demand-driven recomputation purely by cost without altering program meaning.
    <pre><code>x = <b>if</b> c { 5 } <b>else</b> { 10 };</code></pre>
 2. **Form 2 — Exposed-bindings (record) block (no bare expression):** Contains **no** bare (non-assignment) expression or `return`, and one or more dot-exposed `.x = e;` bindings (if there is only one binding, no trailing `;` is needed: `{ .a = 1 }`). **Bare local (`step = 1;`) and dot-exposed (`.a = step;`) assignments freely coexist in Form 2:** dot-exposed bindings become the fields of the block's returned closed structural record (`x.a`, `x.b`), while bare local bindings remain private helpers hidden from the returned record and excluded from branch field-set agreement:
    <pre><code>x = <b>if</b> c {
-  step = 1;
-  .a = step;
-  .b = step + 1;
+    step = 1;
+    .a = step;
+    .b = step + 1;
 } <b>else</b> {
-  .a = 2;
-  .b = 10;
+    .a = 2;
+    .b = 10;
 };
 <i>// x.a and x.b are directly readable; `step` is block-local and unreachable on `x`.</i></code></pre>
    - **Exact branch shape agreement, nested `if..else` collapsing, and one-armed `if`:** Across any conditional (`if`/`else`, `else if` chain, nested `if..else` tree, or `match`), **all reachable branches MUST agree on their external block shape**:
@@ -64,11 +64,11 @@ demand-driven recomputation purely by cost without altering program meaning.
    - **Loops (`loop` and `for`):** Applying Form 2 to a `loop` body exposes `initial .x = e;` generation variables and dot-exposed `.f = e;` step bindings on both the final value (`r.a`, `r.b`) and every retained frame (`r::frames[i].a`, `r::frames[i].b`), while bare `initial` and bare step bindings remain private helpers (`initial tmp = ...;`, `h = ...;`). Applying Form 2 to a `for` body yields a collection whose element at each key is the exposed-bindings record.
 3. **Form 3 — Local helpers plus one final bare (non-assignment) expression:** Contains one or more bare local bindings (or outer-loop `x' = e;` updates) **and** exactly one bare (non-assignment) expression `e` (or `return e;`). Bare assignments are private by default with zero `local` clutter:
    <pre><code>y = <b>if</b> c {
-  tmp = 2;
-  tmp + 3
+    tmp = 2;
+    tmp + 3
 } <b>else</b> {
-  tmp = 4;
-  tmp + 6
+    tmp = 4;
+    tmp + 6
 };</code></pre>
    - **Rich compile-time rejection (`E_BLOCK_BARE_WITH_EXPOSED`):** Mixing one or more dot-exposed `.x = e;` bindings with a bare (non-assignment) expression (or `return e;`) in **any** block — including `loop` and `for` bodies — is a compile-time error showing both the `.x` binding and the bare expression with verified closed repairs (remove the leading `.` to keep it block-local, or remove the bare expression to return the Form 2 exposed-field record).
    - **At most one bare (non-assignment) expression per block (`E_MULTIPLE_BARE_EXPRESSIONS`):** A block may contain **at most one** bare (non-assignment) expression (counting the trailing expression, explicit `return e;`, and any value-producing expression statement `e;` — excluding statement-only forms such as bindings, `_ = e;`, `initial`, `while`/`until`/`break;`, `emit`, port pushes `p <- e;`, mutating `x*.m();` calls, and functionally empty statement-form `if c { ... };` conditionals). Having two or more bare (non-assignment) expressions in the same block is a compile-time error showing both bare expressions' source lines with verified closed repairs.

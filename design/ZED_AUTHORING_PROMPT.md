@@ -1,6 +1,6 @@
 # Zed Authoring Prompt (Authoritative Idiomatic `DotAssign` Reference)
 
-> **Usage:** Copy this document verbatim as a system prompt for authoring idiomatic, bounded, warning-free **Zed** code (`SyntaxMode::DotAssign`, **2-space** indent, `110`-col `CanonFmt`), including durable multi-module codebases (Section 10) and pure-Zed self-hosting compiler modules (`zed/selfhost/`). Every section links to [`design/`](./README.md).
+> **Usage:** Copy this document verbatim as a system prompt for authoring idiomatic, bounded, warning-free **Zed** code (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`), including durable multi-module codebases (Section 10) and pure-Zed self-hosting compiler modules (`zed/selfhost/`). Every section links to [`design/`](./README.md).
 > **Full Normative Grammar (PEG):** To check exact valid Zed syntax or lexical productions, read [`zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), [`zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), and [`zed/grammar/notation.peg`](../zed/grammar/notation.peg) ([online on GitHub](https://github.com/ZedPL/zedc/tree/main/zed/grammar)), or fetch MCP resources `zed://grammar/full` (`zed://grammar/syntax`, `zed://grammar/lexical`, `zed://grammar/notation`) / MCP prompt `zed-grammar` from `zedc mcp`.
 > **Complete Compiler CLI Reference:** For every `zedc` global switch, subcommand, flag, shorthand, and environment variable, read [`docs/CLI_REFERENCE.md`](../docs/CLI_REFERENCE.md) ([online on GitHub](https://github.com/ZedPL/zedc/blob/main/docs/CLI_REFERENCE.md)), or fetch MCP resource `zed://docs/cli-reference` / MCP prompt `zed-cli` from `zedc mcp`.
 > **Normative Docstring & Commenting Standard:** See [`06-01 §1.2 Normative Docstring & Commenting Standard`](./06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard) ([online on GitHub](https://github.com/ZedPL/zedc/blob/main/design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)).
@@ -46,30 +46,30 @@ pair(n: int) -> (int, int) = (n + 1, n + 2);
 
 // Form 2 record block: `h` is private; `.a` and `.b` expose fields on the returned record.
 mk_pair(n: int) {
-  h = n * scale_factor();
-  .a = h;
-  .b: int = h + 1;
+    h = n * scale_factor();
+    .a = h;
+    .b: int = h + 1;
 }
 
 // Mixed local/exposed comma, tuple, and record destructuring inside a Form 2 block.
 combine(n: int) {
-  .p, q = pair(n);
-  (.r, s) = pair(q);
-  .(u, v) = pair(s);
-  { a: .rx, b: ry } = mk_pair(n);
-  .{ a, b } = mk_pair(u);
-  .total = p + r + u + v + rx + ry + a + b;
+    .p, q = pair(n);
+    (.r, s) = pair(q);
+    .(u, v) = pair(s);
+    { a: .rx, b: ry } = mk_pair(n);
+    .{ a, b } = mk_pair(u);
+    .total = p + r + u + v + rx + ry + a + b;
 }
 
 // Form 3 bare-return function consuming Form 2 records with zero `local` boilerplate.
 main() -> int {
-  w = combine(3);
-  s = {
-    .v = w.total + 7;
-  };  // single-binding Form 2 block shorthand
-  { v } = s;
-  _ = v;  // explicit discard suppresses W_UNUSED_VALUE
-  v
+    w = combine(3);
+    s = {
+        .v = w.total + 7;
+    };  // single-binding Form 2 block shorthand
+    { v } = s;
+    _ = v;  // explicit discard suppresses W_UNUSED_VALUE
+    v
 }
 ```
 ```zed
@@ -107,38 +107,38 @@ bucket(x: int) -> int = if x < 0 then -1 else if x == 0 then 0 else if x > 10 th
 
 // Nested Form 2 `if`: `base` stays private; all reachable arms lift identical `{ a, b }`.
 pick_fields(c1: bool, c2: bool) = if c1 {
-  base = 2;
-  if c2 {
-    .a = base + 1;
-    .b = base * 3;
-  } else {
-    .a = base * 4;
-    .b = 5;
-  }
+    base = 2;
+    if c2 {
+        .a = base + 1;
+        .b = base * 3;
+    } else {
+        .a = base * 4;
+        .b = 5;
+    }
 } else {
-  .a = 7;
-  .b = 8;
+    .a = 7;
+    .b = 8;
 };
 
 // Form 1 bare-expr `if` returning `int | #neg`, plus Form 2 discriminated record union.
 describe(x: int) -> int | #neg = if x < 0 { #neg } else if x == 0 { 0 } else { x * 2 };
 
 tagged(c: bool) = if c {
-  .tag = 1;
-  .val = 33;
+    .tag = 1;
+    .val = 33;
 } else {
-  .tag = 2;
-  .val = "txt";
+    .tag = 2;
+    .val = "txt";
 };
 
 // Consume Form 2 lifted records and narrow `#neg` and tagged record unions exhaustively.
 main() -> int {
-  r = pick_fields(true, false);
-  d = describe(4);
-  n = match d { #neg -> 0, v -> v };
-  t = tagged(true);
-  k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
-  bucket(-3) + r.a + r.b + n + k
+    r = pick_fields(true, false);
+    d = describe(4);
+    n = match d { #neg -> 0, v -> v };
+    t = tagged(true);
+    k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
+    bucket(-3) + r.a + r.b + n + k
 }
 ```
 ```zed
@@ -173,13 +173,13 @@ apply_twice(x: int, f: int -> int) -> int = f(f(x));
 fact(n: int[0..=20]) -> int = if n <= 1 then 1 else n * fact(n - 1);
 
 main() -> int {
-  step = 4;
-  a = step_add(10, step:);  // canonical punning (`step: step` -> `step:`)
-  b = 5.step_add(step: 3);  // UFCS (`step_add(5, step: 3)`)
-  add10 = make_adder(10);  // curried closure `(int) -> int`
-  c = add10(add10(1));
-  d = apply_twice(2, x -> x * 3);  // inline lambda
-  a + b + c + d + fact(5)
+    step = 4;
+    a = step_add(10, step:);  // canonical punning (`step: step` -> `step:`)
+    b = 5.step_add(step: 3);  // UFCS (`step_add(5, step: 3)`)
+    add10 = make_adder(10);  // curried closure `(int) -> int`
+    c = add10(add10(1));
+    d = apply_twice(2, x -> x * 3);  // inline lambda
+    a + b + c + d + fact(5)
 }
 ```
 
@@ -214,14 +214,14 @@ nibble_to_ascii(n: Nibble) -> Byte = if n < 10 then 48 + n else 87 + n;
 
 // Bind bounded field to a local so occurrence narrowing proves `r + 1` stays in `0..=10`.
 bump_retries(c: Config) -> Config {
-  r = c.retries;
-  if r < 10 then c with { retries = r + 1 } else c
+    r = c.retries;
+    if r < 10 then c with { retries = r + 1 } else c
 }
 
 main() -> int {
-  cfg = bump_retries(Config(secret_tag: 7, port: 8080, retries: 2));
-  c1 = if needs_escape(92) && in_escape_set(10) && 65 not in ESCAPE_SET then 1 else 0;
-  c1 + nibble_to_ascii(10) + cfg.retries
+    cfg = bump_retries(Config(secret_tag: 7, port: 8080, retries: 2));
+    c1 = if needs_escape(92) && in_escape_set(10) && 65 not in ESCAPE_SET then 1 else 0;
+    c1 + nibble_to_ascii(10) + cfg.retries
 }
 ```
 
@@ -242,17 +242,17 @@ A64_REG = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
 
 // Name every hardware/domain constant instead of scattering bare magic integers.
 is_frame_reg(reg: int[0..=31]) -> bool {
-  fp = A64_REG[#fp];
-  lr = A64_REG[#lr];
-  sp = A64_REG[#sp];
-  reg == fp || reg == lr || reg == sp
+    fp = A64_REG[#fp];
+    lr = A64_REG[#lr];
+    sp = A64_REG[#sp];
+    reg == fp || reg == lr || reg == sp
 }
 
 logic_code(op: LogicOp) -> int = A64_LOGIC[op];
 
 main() -> int {
-  inv_reg = A64_REG.inv[30];
-  logic_code(#orn) + A64_REG[inv_reg] + (if is_frame_reg(A64_REG[#sp]) then 10 else 0)
+    inv_reg = A64_REG.inv[30];
+    logic_code(#orn) + A64_REG[inv_reg] + (if is_frame_reg(A64_REG[#sp]) then 10 else 0)
 }
 ```
 ```zed
@@ -280,8 +280,8 @@ safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> 0;
 
 // Handle `#outOfBounds` before the value binder so `n` narrows strictly to `int`.
 main() -> int {
-  v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> 0, n -> n };
-  tri_score(1) + v + safe_ratio(20, 0)
+    v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> 0, n -> n };
+    tri_score(1) + v + safe_ratio(20, 0)
 }
 ```
 
@@ -311,29 +311,29 @@ step(x: int) -> (int, int) = (x * 2, x + 3);
 
 // Form 3 loop summing even `0..<n`; odd steps carry `acc` forward automatically.
 sum_evens(n: int) -> int = loop i {
-  initial acc = 0;
-  while i < n;
-  if i mod 2 == 0 {
-    acc' = acc + i;
-  };
-  acc'
+    initial acc = 0;
+    while i < n;
+    if i mod 2 == 0 {
+        acc' = acc + i;
+    };
+    acc'
 };
 
 // Form 2 loop exposing `.total` while keeping `cur` private; `break` exits at `i == 3`.
 sum_record(n: int) = loop i {
-  initial .total = 0;
-  initial cur = 1;
-  while i < n;
-  if i == 3 {
-    break;
-  };
-  total' = total + cur;
-  _, cur' = step(cur);  // discard doubled value, advance only `cur'`
+    initial .total = 0;
+    initial cur = 1;
+    while i < n;
+    if i == 3 {
+        break;
+    };
+    total' = total + cur;
+    _, cur' = step(cur);  // discard doubled value, advance only `cur'`
 };
 
 main() -> int {
-  r = sum_record(6);
-  sum_evens(6) + r.total
+    r = sum_record(6);
+    sum_evens(6) + r.total
 }
 ```
 
@@ -347,25 +347,25 @@ Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
 
 // Readout 1 (Form 3): private `initial c`, bare trailing `c'` returns final state.
 count_tail(k: int) -> int {
-  final_c = loop i {
-    initial c = Counter(n: 0, step: 2);
-    while i < k;
-    c*.bump(c.step);
-    c'
-  };
-  final_c.n
+    final_c = loop i {
+        initial c = Counter(n: 0, step: 2);
+        while i < k;
+        c*.bump(c.step);
+        c'
+    };
+    final_c.n
 }
 
 // Readout 2 (Form 2): dot-exposed final frame (`initial .c` -> `r.c`, `.seen'`).
 count_frame(k: int) -> int {
-  r = loop i {
-    initial .c = Counter(n: 0, step: 2);
-    initial seen = 0;
-    while i < k;
-    old = c*.take(c.step);
-    .seen' = seen + old;
-  };
-  r.c.n + r.seen'
+    r = loop i {
+        initial .c = Counter(n: 0, step: 2);
+        initial seen = 0;
+        while i < k;
+        old = c*.take(c.step);
+        .seen' = seen + old;
+    };
+    r.c.n + r.seen'
 }
 
 main() -> int = count_tail(4) + count_frame(4);
@@ -391,21 +391,21 @@ f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { .x' = x + 1; }; 
 ```zed
 // Declarative pipeline: square elements, extract ordered values, compute prefix sums.
 prefix_squares() -> [int] {
-  sq = [1, 2, 3, 4].map(v -> v * v).orderedValues;
-  sq.scan(0, (a, b) -> a + b)
+    sq = [1, 2, 3, 4].map(v -> v * v).orderedValues;
+    sq.scan(0, (a, b) -> a + b)
 }
 
 lookup_or_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> 0;
 
 main() -> int {
-  // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
-  sq = for i in 0..<4 { i * i };
-  ps = prefix_squares();
-  m: int ->? int = Map();
-  m1 = m.set(1, 10).set(2, 20);
-  // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
-  got = lookup_or_zero(m1, 2);
-  (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
+    // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
+    sq = for i in 0..<4 { i * i };
+    ps = prefix_squares();
+    m: int ->? int = Map();
+    m1 = m.set(1, 10).set(2, 20);
+    // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
+    got = lookup_or_zero(m1, 2);
+    (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
 }
 ```
 
@@ -432,23 +432,23 @@ Prefer `@intrinsic("<id>")`-backed prelude functions (`popcount`, `clz`, `ctz`, 
 ```zed
 // Branchless SWAR 8-bit popcount (exact for all `x: int[0..=255]`, result in `0..=8`).
 popcount_swar8(x: int[0..=255]) -> int {
-  // Sum 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.
-  a = x - bitAnd(shr(x, 1), 85);
-  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
-  bitAnd(b + shr(b, 4), 15)
+    // Sum 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.
+    a = x - bitAnd(shr(x, 1), 85);
+    b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
+    bitAnd(b + shr(b, 4), 15)
 }
 
 // Portable 8-bit shift-and-count loop (identical to `popcount_swar8` on `0..=255`).
 popcount_loop8(x: int[0..=255]) -> int = loop i {
-  initial acc = 0;
-  while i < 8;
-  acc' = acc + bitAnd(shr(x, i), 1);
-  acc'
+    initial acc = 0;
+    while i < 8;
+    acc' = acc + bitAnd(shr(x, i), 1);
+    acc'
 };
 
 // Target-adaptive dispatch verified equivalent across both distinct implementations.
 bit_weight(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic("bit.popcount") {
-  popcount_swar8(x)
+    popcount_swar8(x)
 } else { popcount_loop8(x) };
 
 main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
@@ -461,18 +461,18 @@ main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
 ```zed
 // ✓ IDIOMATIC (RC=1 -> O(1) Perceus in-place reuse; matches `zed/selfhost/ds/id.zed`):
 set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
+    xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 // Build a length-n table iteratively in O(n) with zero RC=2 copies and zero recursion.
 main() -> int {
-  arr = loop i {
-    initial .out: [int] = [];
-    while i < 4;
-    out' = out.push(i);
-  }.out;
-  updated = set_int(arr, 2, 99);
-  updated[2] else #outOfBounds -> 0
+    arr = loop i {
+        initial .out: [int] = [];
+        while i < 4;
+        out' = out.push(i);
+    }.out;
+    updated = set_int(arr, 2, 99);
+    updated[2] else #outOfBounds -> 0
 }
 ```
 
@@ -484,7 +484,7 @@ main() -> int {
 ## 9. Formatting (`CanonFmt`), `ZedDoc` (`--strict-links`), & `zed/selfhost/` Porting Rules ([`02-03 §4–§6`](./02-lexical-and-syntax/03-canonical-formatting.md#4-canonical-layout-spacing-and-punctuation-rules), [`03-06 §6.1`](./03-core-calculus-and-semantics/06-ports-capabilities-and-units.md#61-ports-purity-commit-strength-and-the-determinism-contract), [`06-01 §1.1–§1.2`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes), [`06-02 §2.1`](./06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#21-bootstrap-philosophy-and-scope))
 
 - **`CanonFmt(DotAssign)` 0-drift rules (`zedc fmt` / `zedc --format`):**
-  - Strictly **2 ASCII spaces** per indent (`CANON_INDENT_WIDTH = 2`, NOT 4), **`<= 110` cols** (`CANON_LINE_WIDTH = 110`), LF endings, single trailing `\n`, `<= 500` LOC/file, `<= 80` LOC/fn.
+  - Strictly **4 ASCII spaces** per indent (`CANON_INDENT_WIDTH = 4`, NOT 2), **`<= 110` cols** (`CANON_LINE_WIDTH = 110`), LF endings, single trailing `\n`, `<= 500` LOC/file, `<= 80` LOC/fn.
   - Flush colons (`x: int = 1;`), tight `^` (`2^32`), tight ranges (`0..<n`), tight `.` on exposed targets (`.x = e;`), canonical punning (`x:` not `x: x`), trailing commas on multi-line lists only (except `(a,)`), consecutive top-level `import` declarations packed with no blank line between them, and one blank line between the import block and all other top-level declarations.
 - **`zedc doc --test --document-private --strict-links --dot-assign` hygiene:**
   - Start every module with `//!` module docs and put `///` directly above **every** top-level decl (including `local`).
@@ -510,22 +510,22 @@ main() -> int {
 ```zed
 // Form 0 effect-only helper taking explicit capability handle `m`; zero ambient I/O.
 log_msg(m, flag: bool, msg: Utf8String) {
-  if flag {
-    m.stdout <- msg;
-  };
+    if flag {
+        m.stdout <- msg;
+    };
 }
 
 // Capability port enters at `main(m)` and flows explicitly into effectful helpers.
 main(m) {
-  log_msg(m, true, "ok\n");
+    log_msg(m, true, "ok\n");
 }
 ```
 
 ```zed
 // Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.
 main(m: MainArgs) {
-  raw_n = m.args[1] else #outOfBounds -> "10";
-  m.stdout <- raw_n;
+    raw_n = m.args[1] else #outOfBounds -> "10";
+    m.stdout <- raw_n;
 }
 ```
 

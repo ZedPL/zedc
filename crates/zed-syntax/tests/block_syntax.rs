@@ -324,7 +324,7 @@ fn canonical_formatter_is_idempotent_and_unifies_single_binding_blocks() {
     let f_bare = format_expr(&a_bare, &interner, r_bare);
     let f_semi = format_expr(&a_semi, &interner, r_semi);
     assert_eq!(f_bare, f_semi);
-    assert_eq!(f_bare, "{\n  a = 1;\n}");
+    assert_eq!(f_bare, "{\n    a = 1;\n}");
 
     for src in [
         "{ .a = 1 }",
