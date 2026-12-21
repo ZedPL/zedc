@@ -1,0 +1,488 @@
+//! Standalone, strictly $O(N)$ brace/delimiter-balanced outline scanner (`body-skip`) with item-relative span
+//! indexing (`zed/selfhost/syntax/outline_scan.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/outline_scan.rs (and cursor skip helpers from
+//! crates/zed-syntax/src/outline_scan_head.rs).
+//!
+//! Scans top-level Zed declarations without building an AST, token vector, or interner table. Every item's
+//! header, name, and body spans are stored as `RelSpan` byte offsets relative to the item's `base_offset`, so
+//! editing an upstream item shifts downstream `base_offset`s without perturbing any downstream item-relative
+//! span.
+
+import syntax.outline_scan_head.{build_outline_item};
+import syntax.outline_scan_types.{
+    DelimEntry,
+    MAX_OUTLINE_BYTES,
+    OutlineError,
+    OutlineItem,
+    OutlineScan,
+    StrFrame,
+    outline_byte_at,
+    outline_is_ws,
+};
+
+/// Named ASCII and UTF-8 BOM byte constants for single-pass outline scanning.
+local C = {
+    #lf -> 10,
+    #cr -> 13,
+    #bang -> 33,
+    #quote -> 34,
+    #dollar -> 36,
+    #lparen -> 40,
+    #rparen -> 41,
+    #star -> 42,
+    #slash -> 47,
+    #colon -> 58,
+    #semi -> 59,
+    #lt -> 60,
+    #eq -> 61,
+    #gt -> 62,
+    #lbrack -> 91,
+    #backslash -> 92,
+    #rbrack -> 93,
+    #lbrace -> 123,
+    #rbrace -> 125,
+    #bom0 -> 0xEF,
+    #bom1 -> 0xBB,
+    #bom2 -> 0xBF,
+};
+
+/// Returns the matching opening delimiter byte for closing delimiter [close] (`}`, `)`, or `]`).
+///
+/// Mirrors `matching_open`.
+///
+/// ## Params
+/// - [close]: Closing ASCII delimiter byte.
+///
+/// ## Returns
+/// Matching opening delimiter byte (`{`, `(`, or `[`).
+local matching_open(close: int) -> int {
+    if close == C[#rbrace] then C[#lbrace] else if close == C[#rparen] then C[#lparen] else C[#lbrack]
+}
+
+/// Internal cursor state threaded functionally through the single-pass outline scanner.
+///
+/// ## Fields
+/// - [bytes]: Source UTF-8 bytes being scanned.
+/// - [pos]: Current byte offset into [bytes].
+/// - [items]: Top-level `OutlineItem` values accumulated so far.
+/// - [errors]: Fail-closed `OutlineError` values accumulated so far.
+/// - [delim_stack]: Open delimiter stack for the active item.
+/// - [str_stack]: Active nested string/interpolation frame stack.
+local struct OutlineCursor {
+    local _tag: #outlineCursor = #outlineCursor,
+    bytes: Bytes,
+    pos: int,
+    items: [OutlineItem],
+    errors: [OutlineError],
+    delim_stack: [DelimEntry],
+    str_stack: [StrFrame],
+}
+
+/// Returns the byte at `this.pos + offset`, or `-1` past the end of `this.bytes`.
+///
+/// Mirrors `OutlineCursor::peek`.
+///
+/// ## Params
+/// - [offset]: Non-negative lookahead offset from `this.pos`.
+///
+/// ## Returns
+/// Byte value `0..=255`, or `-1` out of bounds.
+local OutlineCursor.peek(offset: int) -> int = outline_byte_at(this.bytes, this.pos + offset);
+
+/// Returns the byte immediately before `this.pos`, or `-1` at byte `0`.
+///
+/// Mirrors `OutlineCursor::prev_byte`.
+///
+/// ## Returns
+/// Previous byte `0..=255`, or `-1` when `this.pos == 0`.
+local cur_prev_byte(c: OutlineCursor) -> int = outline_byte_at(c.bytes, c.pos - 1);
+
+/// Advances past a `// ...` line comment starting at `this.pos`.
+///
+/// Mirrors `OutlineCursor::skip_line_comment`.
+///
+/// ## Returns
+/// Updated [OutlineCursor] positioned at the terminating `\n`, `\r`, or EOF.
+local cur_skip_line_comment(c: OutlineCursor) -> OutlineCursor {
+    bs = c.bytes;
+    next_pos = loop {
+        initial p = c.pos + 2;
+        while p >= 0 && p < bs.len && outline_byte_at(bs, p) != C[#lf] && outline_byte_at(bs, p) != C[#cr];
+        p' = p + 1;
+        p'
+    };
+    c with { pos = next_pos }
+}
+
+/// Advances past a nested `/* ... */` block comment starting at `this.pos`, recording
+/// `#unterminatedBlockComment` if EOF is reached while still open.
+///
+/// Mirrors `OutlineCursor::skip_block_comment`.
+///
+/// ## Returns
+/// Updated [OutlineCursor] after the closing `*/` (or at EOF with an error recorded).
+local cur_skip_block_comment(c: OutlineCursor) -> OutlineCursor {
+    bs = c.bytes;
+    start = c.pos;
+    r = loop {
+        initial .p = start + 2;
+        initial .depth = 1;
+        while p >= 0 && p < bs.len && depth > 0;
+        b = outline_byte_at(bs, p);
+        if b == C[#slash] && outline_byte_at(bs, p + 1) == C[#star] {
+            depth' = depth + 1;
+            p' = p + 2;
+        } else if b == C[#star] && outline_byte_at(bs, p + 1) == C[#slash] {
+            depth' = depth - 1;
+            p' = p + 2;
+        } else {
+            p' = p + 1;
+        };
+    };
+    next_errors = if r.depth > 0 {
+        c.errors.push(OutlineError(kind: #unterminatedBlockComment, offset: start))
+    } else { c.errors };
+    c with { pos = r.p, errors = next_errors }
+}
+
+/// Advances past leading whitespace, `//` line comments, and nested `/* ... */` block comments.
+///
+/// Mirrors `OutlineCursor::skip_trivia`.
+///
+/// ## Returns
+/// Updated [OutlineCursor] positioned at the next non-trivia byte (or EOF).
+local cur_skip_trivia(start_c: OutlineCursor) -> OutlineCursor {
+    loop {
+        initial c = start_c;
+        initial done = false;
+        while !done && c.pos >= 0 && c.pos < c.bytes.len;
+        b = outline_byte_at(c.bytes, c.pos);
+        if outline_is_ws(b) {
+            c' = c with { pos = c.pos + 1 };
+        } else if b == C[#slash] && c.peek(1) == C[#slash] {
+            c' = cur_skip_line_comment(c);
+        } else if b == C[#slash] && c.peek(1) == C[#star] {
+            c' = cur_skip_block_comment(c);
+        } else {
+            done' = true;
+        };
+        c'
+    }
+}
+
+/// Pops the top element of [frames] when non-empty, returning the shortened stack.
+///
+/// ## Params
+/// - [frames]: Active `StrFrame` stack.
+///
+/// ## Returns
+/// Stack with its final frame removed (or `[]` if already empty).
+local pop_str_frame(frames: [StrFrame]) -> [StrFrame] {
+    if frames.len > 0 { frames.slice(0, frames.len - 1) } else { frames }
+}
+
+/// Updates `hole_braces` on the top `StrFrame` in place (`RC == 1` `.set` after explicit length check).
+///
+/// ## Params
+/// - [frames]: Active `StrFrame` stack.
+/// - [val]: Signed delta (`+1`/`-1`) when [is_delta] is `true`, or direct value (`1`) otherwise.
+/// - [is_delta]: `true` for relative adjustment, `false` for direct assignment.
+///
+/// ## Returns
+/// Updated `StrFrame` stack.
+local update_top_hole_braces(frames: [StrFrame], val: int, is_delta: bool) -> [StrFrame] {
+    n = frames.len;
+    if n > 0 {
+        top = frames[n - 1];
+        next_hb = if is_delta then top.hole_braces + val else val;
+        frames.set(n - 1, top with { hole_braces = next_hb })
+    } else { frames }
+}
+
+/// Consumes one byte/escape/delimiter inside the body of an active string literal.
+///
+/// Mirrors `OutlineCursor::step_string_body`.
+///
+/// ## Params
+/// - [triple]: `true` when the active frame is a `"""..."""` triple-quoted string.
+///
+/// ## Returns
+/// Pair `(next_cursor, keep_going)` where `keep_going == false` signals an unescaped newline in a single-line
+/// string.
+local OutlineCursor.step_string_body(triple: bool) -> (OutlineCursor, bool) {
+    bs = this.bytes;
+    p = this.pos;
+    b = outline_byte_at(bs, p);
+    if triple && b == C[#quote] && this.peek(1) == C[#quote] && this.peek(2) == C[#quote] {
+        (this with { pos = p + 3, str_stack = pop_str_frame(this.str_stack) }, true)
+    } else if !triple && b == C[#quote] {
+        (this with { pos = p + 1, str_stack = pop_str_frame(this.str_stack) }, true)
+    } else if !triple && (b == C[#lf] || b == C[#cr]) { (this, false) } else if b == C[#backslash] {
+        next_p = if p + 2 < bs.len then p + 2 else bs.len;
+        (this with { pos = next_p }, true)
+    } else if b == C[#dollar] && this.peek(1) == C[#lbrace] {
+        (this with { pos = p + 2, str_stack = update_top_hole_braces(this.str_stack, 1, false) }, true)
+    } else { (this with { pos = p + 1 }, true) }
+}
+
+/// Consumes one byte/comment/nested-string inside a `${ ... }` interpolation hole.
+///
+/// Mirrors `OutlineCursor::step_string_hole`.
+///
+/// ## Returns
+/// Updated [OutlineCursor].
+local cur_step_string_hole(c: OutlineCursor) -> OutlineCursor {
+    b = outline_byte_at(c.bytes, c.pos);
+    if b == C[#lbrace] {
+        c with { pos = c.pos + 1, str_stack = update_top_hole_braces(c.str_stack, 1, true) }
+    } else if b == C[#rbrace] {
+        c with { pos = c.pos + 1, str_stack = update_top_hole_braces(c.str_stack, -1, true) }
+    } else if b == C[#quote] {
+        inner_triple = c.peek(1) == C[#quote] && c.peek(2) == C[#quote];
+        step = if inner_triple then 3 else 1;
+        c with {
+            pos = c.pos + step,
+            str_stack = c.str_stack.push(StrFrame(triple: inner_triple, hole_braces: 0)),
+        }
+    } else if b == C[#slash] && c.peek(1) == C[#slash] { cur_skip_line_comment(c) } else if b == C[#slash]
+        && c.peek(1) == C[#star] { cur_skip_block_comment(c) } else { c with { pos = c.pos + 1 } }
+}
+
+/// Skips a single-line `"..."` or triple-quoted `"""..."""` string literal, including arbitrarily nested
+/// `${ ... }` interpolation holes and comments.
+///
+/// Mirrors `OutlineCursor::skip_string`.
+///
+/// ## Returns
+/// Updated [OutlineCursor], recording `#unterminatedString` on EOF or unescaped newline.
+local cur_skip_string(start_c: OutlineCursor) -> OutlineCursor {
+    start = start_c.pos;
+    triple = start_c.peek(1) == C[#quote] && start_c.peek(2) == C[#quote];
+    init_step = if triple then 3 else 1;
+    init_cur = start_c with { pos = start + init_step, str_stack = [StrFrame(triple:, hole_braces: 0)] };
+    after = loop {
+        initial c = init_cur;
+        initial ok = true;
+        while ok && c.pos < c.bytes.len && c.str_stack.len > 0;
+        // Guarded by `c.str_stack.len > 0`, so indexing `len - 1` is statically total.
+        top = c.str_stack[c.str_stack.len - 1];
+        if top.hole_braces > 0 {
+            c' = cur_step_string_hole(c);
+        } else {
+            (nc, keep) = c.step_string_body(top.triple);
+            c' = nc;
+            ok' = keep;
+        };
+        c'
+    };
+    if after.str_stack.len > 0 {
+        after with {
+            str_stack = [],
+            errors = after.errors.push(OutlineError(kind: #unterminatedString, offset: start)),
+        }
+    } else { after }
+}
+
+/// Processes a delimiter byte (`{`, `(`, `[`, `}`, `)`, `]`), updating the balance stack and tracking
+/// top-level `{` / `(` markers.
+///
+/// Mirrors `OutlineCursor::step_delimiter`. Uses `-1` for absent [first_brace].
+///
+/// ## Params
+/// - [b]: Current byte at `this.pos`.
+/// - [first_brace]: First top-level `{` offset seen so far, or `-1`.
+/// - [saw_paren]: Whether a top-level `(` has been seen so far.
+///
+/// ## Returns
+/// Tuple `(cursor, first_brace, saw_paren, handled)`.
+local OutlineCursor.step_delimiter(b: int, first_brace: int, saw_paren: bool) -> (
+    OutlineCursor,
+    int,
+    bool,
+    bool,
+) {
+    if b == C[#lbrace] || b == C[#lparen] || b == C[#lbrack] {
+        at_top = this.delim_stack.len == 0;
+        next_brace = if at_top && b == C[#lbrace] && first_brace < 0 then this.pos else first_brace;
+        next_paren = saw_paren || at_top && b == C[#lparen];
+        nc = this with {
+            pos = this.pos + 1,
+            delim_stack = this.delim_stack.push(DelimEntry(open: b, offset: this.pos)),
+        };
+        (nc, next_brace, next_paren, true)
+    } else if b == C[#rbrace] || b == C[#rparen] || b == C[#rbrack] {
+        expected = matching_open(b);
+        stk = this.delim_stack;
+        n = stk.len;
+        matched = if n > 0 { stk[n - 1].open == expected } else { false };
+        nc = if matched && n > 0 {
+            this with { pos = this.pos + 1, delim_stack = stk.slice(0, n - 1) }
+        } else {
+            this with {
+                pos = this.pos + 1,
+                errors = this.errors.push(OutlineError(kind: #unmatchedClose(b), offset: this.pos)),
+            }
+        };
+        (nc, first_brace, saw_paren, true)
+    } else { (this, first_brace, saw_paren, false) }
+}
+
+/// Returns `true` when `=` at `c.pos` is a standalone assignment/definition `=` rather than part of `==`,
+/// `=>`, `!=`, `<=`, or `>=`.
+///
+/// ## Params
+/// - [c]: Active [OutlineCursor] positioned at `=`.
+///
+/// ## Returns
+/// `true` iff `=` is a standalone top-level definition `=`.
+local is_standalone_eq(c: OutlineCursor) -> bool {
+    nxt = c.peek(1);
+    prv = cur_prev_byte(c);
+    nxt != C[#eq] && nxt != C[#gt] && prv != C[#bang] && prv != C[#lt] && prv != C[#gt]
+}
+
+/// Unwinds any remaining open delimiters from `delim_stack` (LIFO order, matching Rust's
+/// `while let Some((open, off)) = delim_stack.pop()`) into `errors`.
+///
+/// ## Params
+/// - [c]: Cursor at item termination.
+///
+/// ## Returns
+/// Updated [OutlineCursor] with an empty `delim_stack` and `#unclosedDelimiter` errors appended.
+local unwind_unclosed_delims(c: OutlineCursor) -> OutlineCursor {
+    stk = c.delim_stack;
+    errs = loop {
+        initial i = stk.len - 1;
+        initial acc = c.errors;
+        while i >= 0;
+        entry = stk[i];
+        acc' = acc.push(OutlineError(kind: #unclosedDelimiter(entry.open), offset: entry.offset));
+        i' = i - 1;
+        acc'
+    };
+    c with { delim_stack = [], errors = errs }
+}
+
+/// Scans one top-level item starting at `this.pos` until a top-level `;` or EOF.
+///
+/// Mirrors `OutlineCursor::scan_one_item`.
+///
+/// ## Returns
+/// Updated [OutlineCursor] with the classified `OutlineItem` appended to `items`.
+local cur_scan_one_item(start_c: OutlineCursor) -> OutlineCursor {
+    start = start_c.pos;
+    r = loop {
+        initial .c = start_c;
+        initial .eq_pos = -1;
+        initial .first_brace = -1;
+        initial .saw_paren = false;
+        initial .saw_colon = false;
+        initial done = false;
+        while !done && c.pos >= 0 && c.pos < c.bytes.len;
+        b = outline_byte_at(c.bytes, c.pos);
+        if b == C[#slash] && c.peek(1) == C[#slash] {
+            c' = cur_skip_line_comment(c);
+        } else if b == C[#slash] && c.peek(1) == C[#star] {
+            c' = cur_skip_block_comment(c);
+        } else if b == C[#quote] {
+            c' = cur_skip_string(c);
+        } else {
+            (dc, nb, np, handled) = c.step_delimiter(b, first_brace, saw_paren);
+            if handled {
+                c' = dc;
+                first_brace' = nb;
+                saw_paren' = np;
+            } else if c.delim_stack.len == 0 && b == C[#semi] {
+                c' = c with { pos = c.pos + 1 };
+                done' = true;
+            } else {
+                if c.delim_stack.len == 0 && b == C[#eq] && eq_pos < 0 && is_standalone_eq(c) {
+                    eq_pos' = c.pos;
+                } else if c.delim_stack.len == 0 && b == C[#colon] && eq_pos < 0 {
+                    saw_colon' = true;
+                };
+                c' = c with { pos = c.pos + 1 };
+            };
+        };
+    };
+    unwound = unwind_unclosed_delims(r.c);
+    item = build_outline_item(
+        unwound.bytes,
+        start,
+        unwound.pos,
+        r.eq_pos,
+        r.first_brace,
+        r.saw_paren,
+        r.saw_colon,
+    );
+    unwound with { items = unwound.items.push(item) }
+}
+
+/// Scans [source] in a single strictly $O(N)$ byte pass with an explicit [max_bytes] ceiling.
+///
+/// Mirrors `scan_outline_into_bounded`.
+///
+/// ## Params
+/// - [source]: Complete UTF-8 source text.
+/// - [max_bytes]: Maximum accepted byte length before returning `#sourceTooLarge`.
+///
+/// ## Returns
+/// Populated `OutlineScan` with top-level items and fail-closed errors.
+scan_outline_into_bounded(source: Utf8String, max_bytes: int) -> OutlineScan {
+    bs = source.bytes();
+    if bs.len > max_bytes {
+        OutlineScan(items: [], errors: [OutlineError(kind: #sourceTooLarge, offset: 0)], bytes_scanned: 0)
+    } else {
+        // Skip leading UTF-8 BOM (`0xEF 0xBB 0xBF`) to match Rust `source.starts_with('\u{FEFF}')`.
+        start_pos = if bs.len >= 3 && bs[0] == C[#bom0] && bs[1] == C[#bom1] && bs[2] == C[#bom2] { 3 } else {
+            0
+        };
+        init_cur = OutlineCursor(
+            bytes: bs,
+            pos: start_pos,
+            items: [],
+            errors: [],
+            delim_stack: [],
+            str_stack: [],
+        );
+        final_cur = loop {
+            initial c = init_cur;
+            initial done = false;
+            while !done && c.pos < c.bytes.len;
+            c1 = cur_skip_trivia(c);
+            if c1.pos >= c1.bytes.len {
+                c' = c1;
+                done' = true;
+            } else {
+                c' = cur_scan_one_item(c1);
+            };
+            c'
+        };
+        OutlineScan(items: final_cur.items, errors: final_cur.errors, bytes_scanned: bs.len)
+    }
+}
+
+/// Scans [source] in a single strictly $O(N)$ byte pass bounded by `MAX_OUTLINE_BYTES`.
+///
+/// Mirrors `scan_outline` and `scan_outline_into`.
+///
+/// ## Params
+/// - [source]: Complete UTF-8 source text.
+///
+/// ## Returns
+/// Populated `OutlineScan`.
+scan_outline(source: Utf8String) -> OutlineScan = scan_outline_into_bounded(source, MAX_OUTLINE_BYTES);
+
+/// Pure functional equivalent of `scan_outline_into`, clearing any prior `OutlineScan` and returning the
+/// freshly scanned `OutlineScan`.
+///
+/// Mirrors `scan_outline_into`.
+///
+/// ## Params
+/// - [source]: Complete UTF-8 source text.
+/// - [_prev]: Prior `OutlineScan` value (discarded under pure value semantics).
+///
+/// ## Returns
+/// Populated `OutlineScan`.
+scan_outline_into(source: Utf8String, _prev: OutlineScan) -> OutlineScan = scan_outline(source);

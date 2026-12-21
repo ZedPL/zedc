@@ -1,0 +1,255 @@
+//! 256-bit dual-128b SIMD horizontal reductions (`DotProduct`, `ReduceSumFast`, `ReduceXorInt`) with zero
+//! internal NaN canonicalization (canonicalizing once after final horizontal reduction) and branch-compact
+//! scalar epilogues.
+//!
+//! Mirrors: crates/zed-codegen/src/simd/ir_reduce_evl/fast.rs
+
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrType,
+    canonicalize_f32_ir,
+    canonicalize_f64_ir,
+    ir_append_block_param,
+    ir_append_entry_params,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_func_new,
+    ir_iconst,
+    ir_seal_block,
+    ir_switch_to_block,
+};
+import codegen.simd.ir_vec.{simd_kernel_sig, simd_scalar_type, simd_vec_type};
+import codegen.simd.types.{SimdElem, simd_elem_byte_size, simd_elem_is_float, simd_elem_lanes_128};
+
+/// Entry-parameter slot indices and 128-bit vector stride constants for dual-accumulator kernels.
+local FAST_REDUCE_CFG = { #argX -> 0, #argY -> 1, #argLen -> 4, #vecBytes128 -> 16 };
+
+/// Reads entry parameter register at [idx] from [ps], defaulting to `0`.
+local param_reg(ps: [int], idx: int) -> int = if idx >= 0 && idx < ps.len then ps[idx] else 0;
+
+/// Emits vector/scalar combine (`bxor` when [is_xor], else `fadd` / `iadd` for [elem]).
+local emit_vec_combine(f: IrFunc, elem: SimdElem, ty: IrType, a: int, c: int, is_xor: bool) -> (IrFunc, int) {
+    op = if is_xor then "bxor" else if simd_elem_is_float(elem) then "fadd" else "iadd";
+    ir_emit1(f, op, ty, [a, c], 0, "")
+}
+
+/// Emits vector/scalar multiplication (`fmul` for floats, `imul` for integers).
+local emit_vec_mul(f: IrFunc, elem: SimdElem, ty: IrType, a: int, c: int) -> (IrFunc, int) {
+    op = if simd_elem_is_float(elem) then "fmul" else "imul";
+    ir_emit1(f, op, ty, [a, c], 0, "")
+}
+
+/// Emits a zero scalar constant matching [elem].
+local emit_zero_scalar(f: IrFunc, elem: SimdElem) -> (IrFunc, int) = match elem {
+    #f64 -> ir_emit1(f, "f64const", #f64, [], 0, "0.0"),
+    #f32 -> ir_emit1(f, "f32const", #f32, [], 0, "0.0"),
+    #i64 -> ir_iconst(f, #i64, 0),
+    #i32 -> ir_iconst(f, #i32, 0),
+};
+
+/// Encodes the final reduced scalar [acc] as a canonical 64-bit return register.
+local emit_encode_scalar_ret(f: IrFunc, elem: SimdElem, acc: int) -> (IrFunc, int) = match elem {
+    #f64 -> {
+        (f1, cv) = canonicalize_f64_ir(f, acc);
+        ir_emit1(f1, "bitcast", #i64, [cv], 0, "f64")
+    },
+    #f32 -> {
+        (f1, cv) = canonicalize_f32_ir(f, acc);
+        (f2, b32) = ir_emit1(f1, "bitcast", #i32, [cv], 0, "f32");
+        ir_emit1(f2, "uextend", #i64, [b32], 0, "")
+    },
+    #i64 -> (f, acc),
+    #i32 -> ir_emit1(f, "sextend", #i64, [acc], 0, ""),
+};
+
+/// Horizontally reduces all lanes of 128-bit vector [v] into a single scalar of [elem].
+local horizontal_reduce_vec(f: IrFunc, elem: SimdElem, v: int, is_xor: bool) -> (IrFunc, int) {
+    sty = simd_scalar_type(elem);
+    match elem {
+        (#f64 | #i64) -> {
+            (f1, l0) = ir_emit1(f, "extractlane", sty, [v], 0, "");
+            (f2, l1) = ir_emit1(f1, "extractlane", sty, [v], 1, "");
+            emit_vec_combine(f2, elem, sty, l0, l1, is_xor)
+        },
+        (#f32 | #i32) -> {
+            (f1, l0) = ir_emit1(f, "extractlane", sty, [v], 0, "");
+            (f2, l1) = ir_emit1(f1, "extractlane", sty, [v], 1, "");
+            (f3, l2) = ir_emit1(f2, "extractlane", sty, [v], 2, "");
+            (f4, l3) = ir_emit1(f3, "extractlane", sty, [v], 3, "");
+            (f5, p01) = emit_vec_combine(f4, elem, sty, l0, l1, is_xor);
+            (f6, p23) = emit_vec_combine(f5, elem, sty, l2, l3, is_xor);
+            emit_vec_combine(f6, elem, sty, p01, p23, is_xor)
+        },
+    }
+}
+
+/// Computes element address `base + idx * sizeof(elem)` in SSA IR.
+local emit_ptr_at(f: IrFunc, base: int, idx: int, elem: SimdElem) -> (IrFunc, int) {
+    (f1, off) = ir_emit1(f, "imul_imm", #i64, [idx], simd_elem_byte_size(elem), "");
+    ir_emit1(f1, "iadd", #i64, [base, off], 0, "")
+}
+
+/// Loads one 128-bit vector term at byte offset [off] from [px], multiplying with [py_opt] for dot.
+local load_vec_term(f: IrFunc, elem: SimdElem, px: int, py_opt: #none | #some(int), off: int) -> (
+    IrFunc,
+    int,
+) {
+    vty = simd_vec_type(elem);
+    (f1, v0) = ir_emit1(f, "load", vty, [px], off, "unaligned");
+    match py_opt {
+        #none -> (f1, v0),
+        #some(py) -> {
+            (f2, v1) = ir_emit1(f1, "load", vty, [py], off, "unaligned");
+            emit_vec_mul(f2, elem, vty, v0, v1)
+        },
+    }
+}
+
+/// Emits the optional single-128b remainder vector step bridging dual-128b main loop to [tail_hdr].
+local emit_rem_vec_reduce(
+    f: IrFunc,
+    elem: SimdElem,
+    rem_vec: int,
+    tail_hdr: int,
+    x_ptr: int,
+    y_opt: #none | #some(int),
+    iv: int,
+    len_r: int,
+    acc0: int,
+    acc1: int,
+    is_xor: bool,
+) -> IrFunc {
+    vty = simd_vec_type(elem);
+    lanes = simd_elem_lanes_128(elem);
+    (f1, rem_body) = ir_create_block(f);
+    f2 = ir_seal_block(ir_switch_to_block(f1, rem_vec), rem_vec);
+    (f3, merged_v) = emit_vec_combine(f2, elem, vty, acc0, acc1, is_xor);
+    (f4, next_one) = ir_emit1(f3, "iadd_imm", #i64, [iv], lanes, "");
+    (f5, has_one) = ir_emit1(f4, "icmp", #i8, [next_one, len_r], 0, "sle");
+    (f6, h_pre) = horizontal_reduce_vec(f5, elem, merged_v, is_xor);
+    f7 = ir_emit0(f6, "brif", #i8, [has_one, iv, h_pre], rem_body, "rem_vec_or_tail");
+    f8 = ir_seal_block(ir_switch_to_block(f7, rem_body), rem_body);
+    (f9, px_r) = emit_ptr_at(f8, x_ptr, iv, elem);
+    (f10, py_r) = match y_opt {
+        #none -> (f9, #none),
+        #some(yp) -> {
+            (fa, p) = emit_ptr_at(f9, yp, iv, elem);
+            (fa, #some(p))
+        },
+    };
+    (f11, tr) = load_vec_term(f10, elem, px_r, py_r, 0);
+    (f12, merged_rem) = emit_vec_combine(f11, elem, vty, merged_v, tr, is_xor);
+    (f13, h_rem) = horizontal_reduce_vec(f12, elem, merged_rem, is_xor);
+    ir_emit0(f13, "jump", #i64, [next_one, h_rem], tail_hdr, "")
+}
+
+/// Emits the branch-compact scalar epilogue loop and single canonical return in `exit_blk`.
+local finish_scalar_reduce_tail(
+    f: IrFunc,
+    elem: SimdElem,
+    tail_hdr: int,
+    it: int,
+    s_acc: int,
+    x_ptr: int,
+    y_opt: #none | #some(int),
+    len_r: int,
+    is_xor: bool,
+) -> IrFunc {
+    sty = simd_scalar_type(elem);
+    (f1, tail_body) = ir_create_block(f);
+    (f2, exit_blk) = ir_create_block(f1);
+    f3 = ir_switch_to_block(f2, tail_hdr);
+    (f4, has_t) = ir_emit1(f3, "icmp", #i8, [it, len_r], 0, "slt");
+    f5 = ir_emit0(f4, "brif", #i8, [has_t], tail_body, "tail_exit");
+    f6 = ir_switch_to_block(f5, tail_body);
+    (f7, p0) = emit_ptr_at(f6, x_ptr, it, elem);
+    (f8, sv0) = ir_emit1(f7, "load", sty, [p0], 0, "trusted");
+    (f9, term) = match y_opt {
+        #none -> (f8, sv0),
+        #some(yp) -> {
+            (fa, p1) = emit_ptr_at(f8, yp, it, elem);
+            (fb, sv1) = ir_emit1(fa, "load", sty, [p1], 0, "trusted");
+            emit_vec_mul(fb, elem, sty, sv0, sv1)
+        },
+    };
+    (f10, next_s) = emit_vec_combine(f9, elem, sty, s_acc, term, is_xor);
+    (f11, next_t) = ir_emit1(f10, "iadd_imm", #i64, [it], 1, "");
+    f12 = ir_seal_block(
+        ir_seal_block(ir_emit0(f11, "jump", #i64, [next_t, next_s], tail_hdr, ""), tail_body),
+        tail_hdr,
+    );
+    f13 = ir_seal_block(ir_switch_to_block(f12, exit_blk), exit_blk);
+    (f14, ret) = emit_encode_scalar_ret(f13, elem, s_acc);
+    ir_emit0(f14, "return", #i64, [ret], 0, "")
+}
+
+/// Core dual-128b (256-bit) accumulator horizontal reduction IR emitter.
+local emit_dual_reduce_ir(sym: Utf8String, elem: SimdElem, is_dot: bool, is_xor: bool) -> IrFunc {
+    vty = simd_vec_type(elem);
+    sty = simd_scalar_type(elem);
+    lanes = simd_elem_lanes_128(elem);
+    f0 = ir_func_new(sym, simd_kernel_sig());
+    (f1, entry) = ir_create_block(f0);
+    (f2, ps) = ir_append_entry_params(f1, entry);
+    f3 = ir_seal_block(ir_switch_to_block(f2, entry), entry);
+    x_ptr = param_reg(ps, FAST_REDUCE_CFG[#argX]);
+    y_opt = if is_dot then #some(param_reg(ps, FAST_REDUCE_CFG[#argY])) else #none;
+    len_r = param_reg(ps, FAST_REDUCE_CFG[#argLen]);
+    (f4, zero_i) = ir_iconst(f3, #i64, 0);
+    (f5, s_zero) = emit_zero_scalar(f4, elem);
+    (f6, v_zero) = ir_emit1(f5, "splat", vty, [s_zero], 0, "");
+    (f7, dual_hdr) = ir_create_block(f6);
+    (f8, dual_body) = ir_create_block(f7);
+    (f9, rem_vec) = ir_create_block(f8);
+    (f10, tail_hdr) = ir_create_block(f9);
+    (f11, iv) = ir_append_block_param(f10, dual_hdr, #i64);
+    (f12, acc0) = ir_append_block_param(f11, dual_hdr, vty);
+    (f13, acc1) = ir_append_block_param(f12, dual_hdr, vty);
+    (f14, it) = ir_append_block_param(f13, tail_hdr, #i64);
+    (f15, s_acc) = ir_append_block_param(f14, tail_hdr, sty);
+    f16 = ir_emit0(f15, "jump", #i64, [zero_i, v_zero, v_zero], dual_hdr, "");
+    f17 = ir_switch_to_block(f16, dual_hdr);
+    (f18, next_dual) = ir_emit1(f17, "iadd_imm", #i64, [iv], lanes * 2, "");
+    (f19, has_dual) = ir_emit1(f18, "icmp", #i8, [next_dual, len_r], 0, "sle");
+    f20 = ir_emit0(f19, "brif", #i8, [has_dual], dual_body, "rem_vec");
+    f21 = ir_switch_to_block(f20, dual_body);
+    (f22, px) = emit_ptr_at(f21, x_ptr, iv, elem);
+    (f23, py) = match y_opt {
+        #none -> (f22, #none),
+        #some(yp) -> {
+            (fa, p) = emit_ptr_at(f22, yp, iv, elem);
+            (fa, #some(p))
+        },
+    };
+    (f24, t0) = load_vec_term(f23, elem, px, py, 0);
+    (f25, t1) = load_vec_term(f24, elem, px, py, FAST_REDUCE_CFG[#vecBytes128]);
+    (f26, n_acc0) = emit_vec_combine(f25, elem, vty, acc0, t0, is_xor);
+    (f27, n_acc1) = emit_vec_combine(f26, elem, vty, acc1, t1, is_xor);
+    f28 = ir_seal_block(
+        ir_seal_block(ir_emit0(f27, "jump", #i64, [next_dual, n_acc0, n_acc1], dual_hdr, ""), dual_body),
+        dual_hdr,
+    );
+    f29 = emit_rem_vec_reduce(f28, elem, rem_vec, tail_hdr, x_ptr, y_opt, iv, len_r, acc0, acc1, is_xor);
+    finish_scalar_reduce_tail(f29, elem, tail_hdr, it, s_acc, x_ptr, y_opt, len_r, is_xor)
+}
+
+/// Emits a 256-bit (dual-128b accumulator) SIMD horizontal sum reduction with zero internal NaN
+/// canonicalization and a single canonicalization at exit.
+build_reduce_sum_fast_ir(sym: Utf8String, elem: SimdElem) -> IrFunc = emit_dual_reduce_ir(
+    sym,
+    elem,
+    false,
+    false,
+);
+
+/// Emits a 256-bit (dual-128b accumulator) SIMD horizontal XOR reduction for contiguous `i64`
+/// (`elem_is_i64 == true`) or `i32` slices.
+build_reduce_xor_int_ir(sym: Utf8String, elem_is_i64: bool) -> IrFunc {
+    elem: SimdElem = if elem_is_i64 then #i64 else #i32;
+    emit_dual_reduce_ir(sym, elem, false, true)
+}
+
+/// Emits a 256-bit (dual-128b accumulator) SIMD contiguous dot product `sum_i (x[i] * y[i])` with zero
+/// internal NaN canonicalization and a single final canonicalization after reduction.
+build_dot_product_ir(sym: Utf8String, elem: SimdElem) -> IrFunc = emit_dual_reduce_ir(sym, elem, true, false);
