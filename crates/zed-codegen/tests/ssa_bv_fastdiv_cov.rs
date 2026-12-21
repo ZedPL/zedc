@@ -151,17 +151,20 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
     let (_, shl_1) = mb.emit_prim(r1, P::Shl, &[x, k1], fact_iv(0, 64), sp)?;
     let (_, shl_2) = mb.emit_prim(r1, P::Shl, &[shl_1, k2], fact_iv(0, 256), sp)?;
 
-    // Arith identities: (x + y) - y, (x + y) - x, (x - y) + y, y + (x - y).
+    // Arith identities: (x + y) - y, (x + y) - x, (x - y) + y, y + (x - y), (-z) + y, -(0 - z).
     let (_, xy_add) = mb.emit_prim(r1, P::Add, &[x, y], fact_iv(0, 32), sp)?;
     let (_, sub_c1) = mb.emit_prim(r1, P::Sub, &[xy_add, y], fpos.clone(), sp)?;
     let (_, sub_c2) = mb.emit_prim(r1, P::Sub, &[xy_add, x], fpos.clone(), sp)?;
     let (_, xy_sub) = mb.emit_prim(r1, P::Sub, &[x, y], fact_iv(-16, 16), sp)?;
     let (_, add_c1) = mb.emit_prim(r1, P::Add, &[y, xy_sub], fpos.clone(), sp)?;
+    let (_, neg_add) = mb.emit_prim(r1, P::Add, &[neg_z, y], fsgn.clone(), sp)?;
+    let (_, sub0_z) = mb.emit_prim(r1, P::Sub, &[k0, z], fsgn.clone(), sp)?;
+    let (_, neg_sub0) = mb.emit_prim(r1, P::Neg, &[sub0_z], fsgn.clone(), sp)?;
 
     let terms = [
         d_m1, d_3, m_3, abs_z, neg_neg_z, x_xor_m1, m1_xor_x, xor_c1, xor_c2, abs_and, abs_or,
         elide_m, elide_m2, or_m1, and_0, and_id, xor_bnot, shr_u2, shr_s2, shr_0b, shl_2, sub_c1,
-        sub_c2, add_c1,
+        sub_c2, add_c1, neg_add, neg_sub0,
     ];
     let mut acc = terms[0];
     for &t in &terms[1..] {
@@ -186,6 +189,15 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
     mb.set_region_results(r2, &[cs_sum])?;
 
     let m = mb.finish();
+    // Exercise ObjectModule (`AotConfig`) monomorphization alongside `JitModule` on all identities.
+    let rc_plan_aot = plan_module_rc(&m)?;
+    zed_codegen::emit_module_object(
+        &m,
+        &rc_plan_aot,
+        None,
+        None,
+        &zed_codegen::AotConfig::default(),
+    )?;
     let got1 = compile_and_run_i64(&m, atoms, f1_name, &[10, 6, -15])?;
     let expected1: i64 = [
         15,
@@ -212,6 +224,8 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
         10,
         6,
         10,
+        15 + 6,
+        -15,
     ]
     .into_iter()
     .sum();

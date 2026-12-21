@@ -162,6 +162,41 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         "DismantleTake on moved_outer agg must fail closed"
     );
 
+    // Negative control 1c: inject `Dup(take_xs)` before `call_nid` -> `check_body_disjoint` rejects.
+    let call_nid = m
+        .regions
+        .get(eb)
+        .and_then(|r| {
+            r.nodes.iter().copied().find(|&nid| {
+                matches!(
+                    m.nodes.get(nid).map(|n| n.kind),
+                    Some(zed_zir::NodeKind::Prim(PrimOp::ArraySet))
+                )
+            })
+        })
+        .ok_or("missing ArraySet in ElseBody")?;
+    let mut dup_body_rc = rc.clone();
+    dup_body_rc
+        .node_ops
+        .get_mut(call_nid)
+        .ok_or("missing node_ops for ArraySet")?
+        .pre
+        .push(RcOp::Dup(take_xs));
+    assert!(
+        verify_outcome_disjoint_plan(&m, &dup_body_rc, Some(&mp)).is_err(),
+        "Dup on dismantled body target must fail closed"
+    );
+
+    // Negative control 1d: mark `call_nid` input slot Borrowed -> `check_body_disjoint` rejects.
+    let mut borrow_body_rc = rc.clone();
+    if let Some(nops) = borrow_body_rc.node_ops.get_mut(call_nid) {
+        nops.input_modes.fill(zed_zir::OwnershipMode::Borrowed);
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m, &borrow_body_rc, Some(&mp)).is_err(),
+        "Borrowed slot on dismantled body target must fail closed"
+    );
+
     // Negative control 2: tamper failure tag on Restitute -> verifier MUST reject fail-closed.
     let mut bad_tag_rc = rc;
     if let Some(rp) = bad_tag_rc.regions.get_mut(hr) {

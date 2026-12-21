@@ -117,3 +117,173 @@ fn deep_gamma_theta_builder_is_linear_and_rejects_passthrough_reads() -> Res {
     );
     Ok(())
 }
+
+#[test]
+fn theta_builder_negative_controls_reject_gamma_input_else_leak_dup_result_and_mismatch() -> Res {
+    let sp = Span::synthetic();
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let str_f = EdgeFact::typed(ZirType::Str);
+
+    // Case 1: Gamma takes `acc` directly as a Gamma input (`uses_tracked == true` on Gamma).
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            it.intern("main"),
+            &[ParamSpec::new(bool_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
+        let (fb, fbp) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(str_f.clone())])?;
+        b.set_region_results(fb, &[fbp[0]])?;
+        let (trb, trp) =
+            b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(str_f.clone())])?;
+        let (_, x) = b.emit_const(trb, ConstVal::Str("a".into()), str_f.clone(), sp)?;
+        let (_, app) = b.emit_prim(trb, PrimOp::SeqConcat, &[trp[0], x], str_f.clone(), sp)?;
+        b.set_region_results(trb, &[app])?;
+        let (_, go) = b.emit_gamma(
+            tb,
+            ps[0],
+            &[tps[0]],
+            &[fb, trb],
+            std::slice::from_ref(&str_f),
+            sp,
+        )?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
+        b.set_region_results(tb, &[cont, go[0]])?;
+        let (_, to) = b.emit_theta(rid, tb, &[emp], std::slice::from_ref(&str_f), sp)?;
+        b.set_region_results(rid, &[to[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            0
+        );
+    }
+
+    // Case 2: Child ElseHandle reads `acc` in its body (hits `region_uses_any` -> true).
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, _) = b.begin_function(it.intern("main"), &[], true, sp)?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
+        let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        b.set_region_results(eb, &[tps[0]])?;
+        let (_, _eo) =
+            b.emit_else_handle(tb, eb, &[], None, &[], std::slice::from_ref(&str_f), sp)?;
+        let (_, x) = b.emit_const(tb, ConstVal::Str("a".into()), str_f.clone(), sp)?;
+        let (_, app) = b.emit_prim(tb, PrimOp::SeqConcat, &[tps[0], x], str_f.clone(), sp)?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
+        b.set_region_results(tb, &[cont, app])?;
+        let (_, to) = b.emit_theta(rid, tb, &[emp], std::slice::from_ref(&str_f), sp)?;
+        b.set_region_results(rid, &[to[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            0
+        );
+    }
+
+    // Case 3: Gamma branches disagree on which result slot returns `tracked` + duplicate tracked
+    // return (`hit.is_some()`), plus Gamma-guarded Theta where `f_br` returns non-`init_str`.
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            it.intern("main"),
+            &[ParamSpec::new(bool_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (_, alt) = b.emit_const(rid, ConstVal::Str("z".into()), str_f.clone(), sp)?;
+
+        let (tb, tps) = b.create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(str_f.clone()), ParamSpec::new(str_f.clone())],
+        )?;
+        let (g0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, x0) = b.emit_const(g0, ConstVal::Str("a".into()), str_f.clone(), sp)?;
+        let (_, a0) = b.emit_prim(g0, PrimOp::SeqConcat, &[tps[0], x0], str_f.clone(), sp)?;
+        b.set_region_results(g0, &[a0, alt])?;
+        let (g1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(g1, &[alt, tps[0]])?;
+        let (_, go) = b.emit_gamma(
+            tb,
+            ps[0],
+            &[],
+            &[g0, g1],
+            &[str_f.clone(), str_f.clone()],
+            sp,
+        )?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f.clone(), sp)?;
+        b.set_region_results(tb, &[cont, go[0], go[1]])?;
+
+        // Wrap in outer Gamma where false branch returns `alt != emp`.
+        let (ofb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(ofb, &[alt])?;
+        let (otb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, to) = b.emit_theta(otb, tb, &[emp, alt], &[str_f.clone(), str_f.clone()], sp)?;
+        b.set_region_results(otb, &[to[0]])?;
+        let (_, ogo) = b.emit_gamma(
+            rid,
+            ps[0],
+            &[],
+            &[ofb, otb],
+            std::slice::from_ref(&str_f),
+            sp,
+        )?;
+        b.set_region_results(rid, &[ogo[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            0
+        );
+    }
+
+    // Case 4: Gamma-guarded Theta with valid single append where false branch returns `alt != init_str`.
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let (fid, rid, ps) = b.begin_function(
+            it.intern("main"),
+            &[ParamSpec::new(bool_f.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f.clone(), sp)?;
+        let (_, alt) = b.emit_const(rid, ConstVal::Str("z".into()), str_f.clone(), sp)?;
+        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f.clone())])?;
+        let (_, x) = b.emit_const(tb, ConstVal::Str("a".into()), str_f.clone(), sp)?;
+        let (_, app) = b.emit_prim(tb, PrimOp::SeqConcat, &[tps[0], x], str_f.clone(), sp)?;
+        let (_, cont) = b.emit_const(tb, ConstVal::Bool(false), bool_f, sp)?;
+        b.set_region_results(tb, &[cont, app])?;
+        let (ofb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(ofb, &[alt])?;
+        let (otb, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, to) = b.emit_theta(otb, tb, &[emp], std::slice::from_ref(&str_f), sp)?;
+        b.set_region_results(otb, &[to[0]])?;
+        let (_, ogo) = b.emit_gamma(rid, ps[0], &[], &[ofb, otb], &[str_f], sp)?;
+        b.set_region_results(rid, &[ogo[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        // Outer Gamma-guarded plan skips because `ofb` returns `alt != emp`; inner Theta in `otb`
+        // still fuses cleanly on its own without disturbing `ofb`.
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            1
+        );
+        validate_module(&m)?;
+    }
+    Ok(())
+}

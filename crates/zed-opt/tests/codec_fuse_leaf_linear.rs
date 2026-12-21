@@ -202,3 +202,81 @@ fn cross_function_leaf_producer_and_direct_leaf_consumer_still_fuse() -> Result<
     validate_module(&m)?;
     Ok(())
 }
+
+#[test]
+fn inline_gamma_theta_consumer_and_non_theta_gamma_cover_has_potential_consumer()
+-> Result<(), Box<dyn Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+
+    // Leaf producer: loop emitting bytes 0..n.
+    let f_prod = interner.intern("mk_bytes_g");
+    let (pr, pp) = b.create_region(RegionKind::Function, &[ParamSpec::new(fi())])?;
+    let (_, p0) = b.emit_const(pr, ConstVal::Int(Int::from(0)), fi(), SP)?;
+    let (_, p1) = b.emit_const(pr, ConstVal::Int(Int::from(1)), fi(), SP)?;
+    let (_, pb0) = b.emit_prim(pr, PrimOp::BytesMake, &[], fbytes(), SP)?;
+    let (ptb, ptp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(fi()), ParamSpec::new(fbytes())],
+    )?;
+    let (_, pbm) = b.emit_prim(ptb, PrimOp::BytesMake, &[ptp[0]], fbytes(), SP)?;
+    let (_, pbc) = b.emit_prim(ptb, PrimOp::BytesConcat, &[ptp[1], pbm], fbytes(), SP)?;
+    let (_, pni) = b.emit_prim(ptb, PrimOp::Add, &[ptp[0], p1], fi(), SP)?;
+    let (_, plt) = b.emit_prim(ptb, PrimOp::Lt, &[pni, pp[0]], fb(), SP)?;
+    b.set_region_results(ptb, &[plt, pni, pbc])?;
+    let (_, po) = b.emit_theta(pr, ptb, &[p0, pb0], &[fi(), fbytes()], SP)?;
+    b.set_region_results(pr, &[po[1]])?;
+    let prod_fid = b.add_function(f_prod, pr, false, SP)?;
+
+    // Main: first calls mk_bytes_g into a loop-free Gamma (hits node_tree_has_theta == false),
+    // then calls mk_bytes_g into an inline Gamma-guarded Theta consumer (hits == true + fuses!).
+    let f_main = interner.intern("main");
+    let (mr, mp) = b.create_region(RegionKind::Function, &[ParamSpec::new(fi())])?;
+    let (_, c0) = b.emit_const(mr, ConstVal::Int(Int::from(0)), fi(), SP)?;
+    let (_, c1) = b.emit_const(mr, ConstVal::Int(Int::from(1)), fi(), SP)?;
+
+    let (_, buf_nt) = b.emit_apply(mr, ApplyTarget::Direct(prod_fid), &[mp[0]], &[fbytes()], SP)?;
+    let (_, nlen) = b.emit_prim(mr, PrimOp::BytesLen, &[buf_nt[0]], fi(), SP)?;
+    let (_, ncond) = b.emit_prim(mr, PrimOp::Lt, &[c0, nlen], fb(), SP)?;
+    let (ngf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(ngf, &[c0])?;
+    let (ngt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, nl2) = b.emit_prim(ngt, PrimOp::BytesLen, &[buf_nt[0]], fi(), SP)?;
+    b.set_region_results(ngt, &[nl2])?;
+    let (_, ngo) = b.emit_gamma(mr, ncond, &[], &[ngf, ngt], &[fi()], SP)?;
+
+    let (_, buf) = b.emit_apply(mr, ApplyTarget::Direct(prod_fid), &[mp[0]], &[fbytes()], SP)?;
+    let (_, blen) = b.emit_prim(mr, PrimOp::BytesLen, &[buf[0]], fi(), SP)?;
+    let (_, cond) = b.emit_prim(mr, PrimOp::Lt, &[c0, blen], fb(), SP)?;
+    let (ctb, ctp) = b.create_region(
+        RegionKind::ThetaBody,
+        &[ParamSpec::new(fi()), ParamSpec::new(fi())],
+    )?;
+    let (_, bg) = b.emit_prim(ctb, PrimOp::BytesGet, &[buf[0], ctp[0]], fi(), SP)?;
+    let (_, acc1) = b.emit_prim(ctb, PrimOp::Add, &[ctp[1], bg], fi(), SP)?;
+    let (_, cni) = b.emit_prim(ctb, PrimOp::Add, &[ctp[0], c1], fi(), SP)?;
+    let (_, clt) = b.emit_prim(ctb, PrimOp::Lt, &[cni, blen], fb(), SP)?;
+    b.set_region_results(ctb, &[clt, cni, acc1])?;
+    let (gf, gfp) = b.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(fi()), ParamSpec::new(fi())],
+    )?;
+    b.set_region_results(gf, &[gfp[0], gfp[1]])?;
+    let (gt, gtp) = b.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(fi()), ParamSpec::new(fi())],
+    )?;
+    let (_, cto) = b.emit_theta(gt, ctb, &[gtp[0], gtp[1]], &[fi(), fi()], SP)?;
+    b.set_region_results(gt, &[cto[0], cto[1]])?;
+    let (_, co) = b.emit_gamma(mr, cond, &[c0, c0], &[gf, gt], &[fi(), fi()], SP)?;
+    let (_, sum) = b.emit_prim(mr, PrimOp::Add, &[ngo[0], co[1]], fi(), SP)?;
+    b.set_region_results(mr, &[sum])?;
+    let _main_fid = b.add_function(f_main, mr, true, SP)?;
+
+    let mut m = b.finish();
+    validate_module(&m)?;
+    let res = fuse_codec_pipelines(&mut m, &interner, &CodecFuseConfig::default())?;
+    assert!(res.report.stages_fused >= 1);
+    validate_module(&m)?;
+    Ok(())
+}
