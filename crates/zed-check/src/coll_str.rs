@@ -145,10 +145,11 @@ fn check_str_indexed(
     }
     let (atoms, idx_p) = split_arg(env, args[0].ty);
     require_int(env, interner, name, idx_p, args[0].span);
-    let total = const_str_literal_lens(ast, interner, call_id).is_some_and(|(chars, bytes)| {
-        let bound = if by_char { chars } else { bytes };
-        idx_proved_in_bounds(&env.arena, idx_p, bound)
-    });
+    let total =
+        const_str_literal_lens(ast, interner, call_id).is_some_and(|(chars, bytes)| {
+            let bound = if by_char { chars } else { bytes };
+            idx_proved_in_bounds(&env.arena, idx_p, bound)
+        }) || crate::rel_bounds::proves_str_call_in_bounds(env, ast, interner, call_id, by_char);
     (atoms, total)
 }
 

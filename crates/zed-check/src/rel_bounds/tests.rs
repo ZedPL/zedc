@@ -349,3 +349,122 @@ bitset_trimmed_len(bs: BitSet) -> int = loop {
         "expected zero #outOfBounds in bitset_trimmed_len expr types, got: {all_tys:?}"
     );
 }
+
+#[test]
+fn str_byte_at_char_at_and_bytes_relational_totality() {
+    let src = r#"
+struct Slice { src: Utf8String }
+
+byte_if(s: Utf8String, i: int) -> int[0..=255] =
+  if 0 <= i && i < s.byte_len { s.byte_at(i) } else { 0 };
+
+byte_method_len(s: Utf8String, i: int) -> int[0..=255] =
+  if 0 <= i && i < s.byte_len() { (@checked s).byte_at(i) } else { 0 };
+
+byte_loop_sum(s: Utf8String) -> int = loop i {
+  initial .acc = 0;
+  while i < s.byte_len;
+  acc' = acc + s.byte_at(i);
+}.acc;
+
+byte_for_range(s: Utf8String) -> [int[0..=255]] =
+  for i in 0..<s.byte_len { s.byte_at(i) };
+
+byte_edges(s: Utf8String) -> int {
+  n = s.byte_len;
+  a = if n > 0 { s.byte_at(0) + s.byte_at(n - 1) } else { 0 };
+  b = if s.byte_len >= 2 { s.byte_at(s.byte_len - 1) + s.byte_at(n - 2) } else { 0 };
+  c = if s.byte_len > 0 { m = s.byte_len; k = m - 1; s.byte_at(k) } else { 0 };
+  a + b + c
+}
+
+byte_sum_offset(s: Utf8String, start: int, i: int) -> int =
+  if start >= 0 && i >= 0 && start + i < s.byte_len {
+    s.byte_at(start + i) + s.byte_at(i + start)
+  } else { 0 };
+
+byte_sum_plus1(s: Utf8String, start: int, i: int) -> int =
+  if start >= 0 && i >= 0 && start + i + 1 < s.byte_len {
+    s.byte_at(start + i) + s.byte_at(start + i + 1)
+  } else { 0 };
+
+byte_from_char_len(s: Utf8String, i: int) -> int {
+  a = if !s.isEmpty { s.byte_at(0) } else { 0 };
+  b = if 0 <= i && i < s.len { s.byte_at(i) } else { 0 };
+  a + b
+}
+
+byte_field(sl: Slice, i: int) -> int[0..=255] =
+  if 0 <= i && i < sl.src.byte_len { sl.src.byte_at(i) } else { 0 };
+
+char_total(s: Utf8String, i: int) -> Utf8String {
+  a = if 0 <= i && i < s.len { s.char_at(i) } else { "" };
+  b = if 0 <= i && i < s.count { s.char_at(i) } else { "" };
+  c = if 0 <= i && i < s.len() { s.char_at(i) } else { "" };
+  d = if !s.isEmpty { s.char_at(0) } else { "" };
+  _ = a; _ = b; _ = c; d
+}
+
+bytes_idx_total(b: Bytes, i: int) -> int[0..=255] =
+  if 0 <= i && i < b.len { b[i] } else { 0 };
+"#;
+    let (typed, interner) = check_src(src);
+    assert!(
+        !typed.has_errors(),
+        "unexpected errors:\n{:#?}",
+        typed.diags
+    );
+    let all_tys: Vec<String> = typed
+        .expr_types
+        .iter()
+        .map(|(_, &t)| format_type(&typed.arena, &interner, t))
+        .collect();
+    assert!(
+        !all_tys.iter().any(|t| t.contains("outOfBounds")),
+        "expected zero #outOfBounds across all total string/bytes functions, got: {all_tys:?}"
+    );
+}
+
+#[test]
+fn str_soundness_negative_controls_keep_out_of_bounds() {
+    // CRITICAL: `i < s.byte_len` must NEVER prove `s.char_at(i)` total (UTF-8 len <= byte_len)!
+    assert_err(
+        r#"
+bad_char_from_byte_len(s: Utf8String, i: int) -> Utf8String =
+  if 0 <= i && i < s.byte_len { s.char_at(i) } else { "" };
+"#,
+        "outOfBounds",
+    );
+    // Off-by-one `i <= s.byte_len` must still produce `#outOfBounds`
+    assert_err(
+        r#"
+bad_off_by_one(s: Utf8String, i: int) -> int[0..=255] =
+  if 0 <= i && i <= s.byte_len { s.byte_at(i) } else { 0 };
+"#,
+        "outOfBounds",
+    );
+    // Potentially negative `i` must still produce `#outOfBounds`
+    assert_err(
+        r#"
+bad_neg_idx(s: Utf8String, i: int) -> int[0..=255] =
+  if i < s.byte_len { s.byte_at(i) } else { 0 };
+"#,
+        "outOfBounds",
+    );
+    // Potentially negative `start` in `start + i` must still produce `#outOfBounds`
+    assert_err(
+        r#"
+bad_neg_start(s: Utf8String, start: int, i: int) -> int[0..=255] =
+  if i >= 0 && start + i < s.byte_len { s.byte_at(start + i) } else { 0 };
+"#,
+        "outOfBounds",
+    );
+    // Asymmetric strings: `i < s1.byte_len` must not prove `s2.byte_at(i)` total
+    assert_err(
+        r#"
+bad_asym(s1: Utf8String, s2: Utf8String, i: int) -> int[0..=255] =
+  if 0 <= i && i < s1.byte_len { s2.byte_at(i) } else { 0 };
+"#,
+        "outOfBounds",
+    );
+}

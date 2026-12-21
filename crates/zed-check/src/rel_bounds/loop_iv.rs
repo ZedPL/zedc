@@ -158,7 +158,7 @@ fn apply_loop_iv_fact(
                 }
             } else if let Some((t, off)) =
                 extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, init_expr)
-                && !mutated_defs.contains(&t.root_def())
+                && !t.mentions_any(mutated_defs)
             {
                 if kind == IvKind::Unchanged {
                     env.rel_bounds.add_eq_offset(SymTerm::Var(var_path), t, off);
@@ -175,7 +175,7 @@ fn apply_loop_iv_fact(
                 env.rel_bounds.add_upper(SymTerm::Var(var_path), c);
             } else if let Some((t, off)) =
                 extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, init_expr)
-                && !mutated_defs.contains(&t.root_def())
+                && !t.mentions_any(mutated_defs)
             {
                 env.rel_bounds.add_diff_le(SymTerm::Var(var_path), t, off);
             }

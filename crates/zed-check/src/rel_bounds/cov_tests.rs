@@ -436,3 +436,48 @@ unsound_mapped_sparse(m: Map(int, int)) -> int {
     env.rollback(m0);
     assert!(!env.is_dense_seq(&p));
 }
+
+#[test]
+fn cov_byte_len_and_sum_term_edges() {
+    let mut env = RelBoundsEnv::default();
+    let d1 = DefId(501);
+    let d2 = DefId(502);
+    let p1 = PlacePath::var(d1);
+    let p2 = PlacePath::var(d2);
+    let f1 = PlacePath::with_fields(d1, vec![zed_intern::SymId(1)]);
+    let f2 = PlacePath::with_fields(d1, vec![zed_intern::SymId(2)]);
+    let bl = SymTerm::ByteLen(p1.clone());
+    let sum_ab = SymTerm::sum(p1.clone(), p2.clone());
+    let sum_ba = SymTerm::sum(p2.clone(), p1.clone());
+    assert_eq!(sum_ab, sum_ba);
+    assert_eq!(SymTerm::sum(f1.clone(), f2.clone()), SymTerm::sum(f2, f1));
+    assert_eq!(bl.root_def(), d1);
+    assert_eq!(sum_ab.root_def(), d1);
+    assert!(bl.mentions_def(d1) && !bl.mentions_def(d2) && sum_ab.mentions_def(d2));
+    let mut muts = zed_hash::FastHashSet::default();
+    muts.insert(d2);
+    assert!(!bl.mentions_any(&muts) && sum_ab.mentions_any(&muts));
+    assert_eq!(env.lower_bound(&bl), Some(0));
+    env.add_diff_le(sum_ab.clone(), bl.clone(), -1);
+    let m = env.mark();
+    env.invalidate_def(d2);
+    assert_eq!(env.diff_le_bound(&sum_ab, &bl), None);
+    env.rollback(m);
+    assert_eq!(env.diff_le_bound(&sum_ab, &bl), Some(-1));
+
+    assert_ok(
+        r#"
+cov_str_edges(s: Utf8String, a: int, b: int) -> int {
+  u1 = if a + b >= 0 && a + b <= 3 && a >= 0 && b >= 0 && a <= 1 && b <= 1 && s.byte_len >= 4 {
+    s.byte_at(a + b)
+  } else { 0 };
+  u2 = s.trim().byte_at(0) else #outOfBounds -> @sentinel 0;
+  u3 = if a + (b * 2) < s.byte_len { 1 } else { 0 };
+  u4 = if s.upper() == "" { 0 } else { 1 };
+  u5 = if s.count() > 0 { s.char_at(0).byte_len } else { 0 };
+  u6 = s.byte_at(a * 2) else #outOfBounds -> @sentinel 0;
+  u1 + u2 + u3 + u4 + u5 + u6
+}
+"#,
+    );
+}

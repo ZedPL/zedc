@@ -31,7 +31,8 @@ pub(crate) use self::extract::{record_bind_stmt, record_rel_cond};
 pub(crate) use self::loop_iv::{record_for_gen_bounds, seed_loop_invariants};
 pub(crate) use self::queries::{
     check_array_elem_method, env_lower_bound, env_upper_bound, proves_call_map_contains,
-    refine_div_result, try_prove_index_total, type_array_len_hi, type_array_len_lo,
+    proves_str_call_in_bounds, refine_div_result, try_prove_index_total, type_array_len_hi,
+    type_array_len_lo,
 };
 pub(crate) use self::where_pre::{FnWherePrecond, check_call_where_preconds};
 pub use self::where_pre::{
@@ -73,16 +74,57 @@ pub enum SymTerm {
     Var(PlacePath),
     /// Collection length (`xs.len`, `bs.words.len`).
     Len(PlacePath),
+    /// UTF-8 string byte length (`s.byte_len`, `s.byte_len()`).
+    ByteLen(PlacePath),
+    /// Canonicalized sum of two integer place paths (`a + b`).
+    Sum(PlacePath, PlacePath),
 }
 
 impl SymTerm {
-    /// Returns the root [`DefId`] referenced by this symbolic term.
+    /// Builds a canonically ordered sum term so `a + b` and `b + a` normalize identically.
+    #[must_use]
+    pub fn sum(a: PlacePath, b: PlacePath) -> Self {
+        if place_cmp(&a, &b).is_le() {
+            Self::Sum(a, b)
+        } else {
+            Self::Sum(b, a)
+        }
+    }
+
+    /// Returns the primary root [`DefId`] referenced by this symbolic term.
     #[must_use]
     pub const fn root_def(&self) -> DefId {
         match self {
-            Self::Var(p) | Self::Len(p) => p.root,
+            Self::Var(p) | Self::Len(p) | Self::ByteLen(p) | Self::Sum(p, _) => p.root,
         }
     }
+
+    /// Returns `true` iff any place path in this term is rooted at `def`.
+    #[must_use]
+    pub const fn mentions_def(&self, def: DefId) -> bool {
+        match self {
+            Self::Var(p) | Self::Len(p) | Self::ByteLen(p) => p.root.0 == def.0,
+            Self::Sum(a, b) => a.root.0 == def.0 || b.root.0 == def.0,
+        }
+    }
+
+    /// Returns `true` iff any place path in this term is rooted in `defs`.
+    #[must_use]
+    pub(crate) fn mentions_any(&self, defs: &FastHashSet<DefId>) -> bool {
+        match self {
+            Self::Var(p) | Self::Len(p) | Self::ByteLen(p) => defs.contains(&p.root),
+            Self::Sum(a, b) => defs.contains(&a.root) || defs.contains(&b.root),
+        }
+    }
+}
+
+fn place_cmp(a: &PlacePath, b: &PlacePath) -> std::cmp::Ordering {
+    a.root.0.cmp(&b.root.0).then_with(|| {
+        a.fields
+            .iter()
+            .map(|f| f.0)
+            .cmp(b.fields.iter().map(|f| f.0))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -258,16 +300,16 @@ impl RelBoundsEnv {
 
     /// Invalidates all direct relational facts mentioning `def` (fail-closed).
     pub fn invalidate_def(&mut self, def: DefId) {
-        for t in collect_matching_keys(self.lower.keys(), |t| t.root_def() == def) {
+        for t in collect_matching_keys(self.lower.keys(), |t| t.mentions_def(def)) {
             let prev = self.lower.remove(&t);
             self.undo.push(RelUndo::Lower { term: t, prev });
         }
-        for t in collect_matching_keys(self.upper.keys(), |t| t.root_def() == def) {
+        for t in collect_matching_keys(self.upper.keys(), |t| t.mentions_def(def)) {
             let prev = self.upper.remove(&t);
             self.undo.push(RelUndo::Upper { term: t, prev });
         }
         for (lhs, rhs) in collect_matching_keys(self.diff_le.keys(), |(a, b)| {
-            a.root_def() == def || b.root_def() == def
+            a.mentions_def(def) || b.mentions_def(def)
         }) {
             let prev = self.diff_le.remove(&(lhs.clone(), rhs.clone()));
             if let Some(nbrs) = self.adj.get_mut(&lhs) {
@@ -275,7 +317,7 @@ impl RelBoundsEnv {
             }
             self.undo.push(RelUndo::Diff { lhs, rhs, prev });
         }
-        for t in collect_matching_keys(self.nonzero.iter(), |t| t.root_def() == def) {
+        for t in collect_matching_keys(self.nonzero.iter(), |t| t.mentions_def(def)) {
             self.nonzero.remove(&t);
             self.undo.push(RelUndo::NonZero {
                 term: t,
@@ -352,12 +394,12 @@ impl RelBoundsEnv {
     #[must_use]
     pub fn lower_bound(&self, term: &SymTerm) -> Option<i64> {
         let mut lo = self.lower.get(term).copied();
-        if matches!(term, SymTerm::Len(_)) {
+        if matches!(term, SymTerm::Len(_) | SymTerm::ByteLen(_)) {
             lo = Some(lo.map_or(0, |v| v.max(0)));
         }
-        for ((src, dst), &k) in &self.diff_le {
-            if dst == term
-                && let Some(&src_lo) = self.lower.get(src)
+        for (src, &src_lo) in &self.lower {
+            if src != term
+                && let Some(k) = self.diff_le_bound(src, term)
                 && let Some(derived) = src_lo.checked_sub(k)
             {
                 lo = Some(lo.map_or(derived, |v| v.max(derived)));

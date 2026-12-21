@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 use zed_domains::{Bound, IntDomain};
+use zed_intern::Interner;
 use zed_num::Int;
-use zed_syntax::ast::{BinOp, Expr, ExprId};
+use zed_resolve::ResolvedUnit;
+use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId};
 use zed_types::{LookupOutcome, TypeId, TypeNode, classify_lookup, is_disjoint, without_atoms};
 
 use crate::coll_ops::CollectionOp;
@@ -13,7 +15,10 @@ use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
 use super::SymTerm;
-use super::extract::{extract_const_i64, extract_place_path, extract_sym_term};
+use super::extract::{
+    extract_const_i64, extract_place_path, extract_place_path_with_scope, extract_sym_term,
+    extract_sym_term_with_scope,
+};
 
 /// Computes the best known constant lower bound for `term` using both
 /// `env.rel_bounds` and `env`'s scalar/array-length type domains.
@@ -33,6 +38,15 @@ pub(crate) fn env_lower_bound(env: &TypeEnv, term: &SymTerm) -> Option<i64> {
         && let Some(len_lo) = type_array_len_lo(env, ty)
     {
         lo = Some(lo.map_or(len_lo, |v| v.max(len_lo)));
+    }
+    if let SymTerm::Sum(a, b) = term
+        && let (Some(la), Some(lb)) = (
+            env_lower_bound(env, &SymTerm::Var(a.clone())),
+            env_lower_bound(env, &SymTerm::Var(b.clone())),
+        )
+        && let Some(sum_lo) = la.checked_add(lb)
+    {
+        lo = Some(lo.map_or(sum_lo, |v| v.max(sum_lo)));
     }
     lo
 }
@@ -55,6 +69,15 @@ pub(crate) fn env_upper_bound(env: &TypeEnv, term: &SymTerm) -> Option<i64> {
         && let Some(len_hi) = type_array_len_hi(env, ty)
     {
         hi = Some(hi.map_or(len_hi, |v| v.min(len_hi)));
+    }
+    if let SymTerm::Sum(a, b) = term
+        && let (Some(ha), Some(hb)) = (
+            env_upper_bound(env, &SymTerm::Var(a.clone())),
+            env_upper_bound(env, &SymTerm::Var(b.clone())),
+        )
+        && let Some(sum_hi) = ha.checked_add(hb)
+    {
+        hi = Some(hi.map_or(sum_hi, |v| v.min(sum_hi)));
     }
     hi
 }
@@ -93,23 +116,19 @@ pub(crate) fn type_array_len_hi(env: &TypeEnv, ty: TypeId) -> Option<i64> {
     domain_bound(d, false)
 }
 
-/// Returns `true` iff `0 <= idx_expr < recv_expr.len` is statically proved.
-#[must_use]
-pub(crate) fn proves_index_in_bounds(
+fn proves_term_index_in_bounds(
     env: &TypeEnv,
-    inputs: &CheckInputs<'_>,
-    recv_expr: ExprId,
+    ast: &AstArena,
+    resolved: Option<&ResolvedUnit>,
+    interner: &Interner,
+    bound_term: &SymTerm,
     idx_expr: ExprId,
 ) -> bool {
-    let Some(recv_path) = extract_place_path(inputs.ast, inputs.resolved, recv_expr) else {
-        return false;
-    };
-    let len_term = SymTerm::Len(recv_path);
-    if let Some(c) = extract_const_i64(inputs.ast, inputs.interner, idx_expr) {
-        return c >= 0 && env_lower_bound(env, &len_term).is_some_and(|lo| c < lo);
+    if let Some(c) = extract_const_i64(ast, interner, idx_expr) {
+        return c >= 0 && env_lower_bound(env, bound_term).is_some_and(|lo| c < lo);
     }
     let Some((idx_term, off)) =
-        extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, idx_expr)
+        extract_sym_term_with_scope(ast, resolved, interner, Some(env), idx_expr)
     else {
         return false;
     };
@@ -124,19 +143,81 @@ pub(crate) fn proves_index_in_bounds(
     };
     if env
         .rel_bounds
-        .diff_le_bound(&idx_term, &len_term)
+        .diff_le_bound(&idx_term, bound_term)
         .is_some_and(|d| d <= need_diff)
     {
         return true;
     }
     if let (Some(idx_hi), Some(len_lo)) = (
         env_upper_bound(env, &idx_term),
-        env_lower_bound(env, &len_term),
+        env_lower_bound(env, bound_term),
     ) && let Some(actual_hi) = idx_hi.checked_add(off)
     {
         return actual_hi < len_lo;
     }
     false
+}
+
+/// Returns `true` iff `0 <= idx_expr < recv_expr.len` is statically proved.
+#[must_use]
+pub(crate) fn proves_index_in_bounds(
+    env: &TypeEnv,
+    inputs: &CheckInputs<'_>,
+    recv_expr: ExprId,
+    idx_expr: ExprId,
+) -> bool {
+    let Some(recv_path) = extract_place_path(inputs.ast, inputs.resolved, recv_expr) else {
+        return false;
+    };
+    proves_term_index_in_bounds(
+        env,
+        inputs.ast,
+        Some(inputs.resolved),
+        inputs.interner,
+        &SymTerm::Len(recv_path),
+        idx_expr,
+    )
+}
+
+/// Hook for `coll_str::check_str_indexed`: proves `s.char_at(i)` total iff
+/// `0 <= i < s.len`, and `s.byte_at(i)` total iff `0 <= i < s.byte_len` (or
+/// `0 <= i < s.len`, since UTF-8 satisfies `s.len <= s.byte_len`).
+#[must_use]
+pub(crate) fn proves_str_call_in_bounds(
+    env: &TypeEnv,
+    ast: &AstArena,
+    interner: &Interner,
+    call_id: ExprId,
+    by_char: bool,
+) -> bool {
+    let Some(Expr::MethodCall { receiver, args, .. }) = ast.expr(call_id) else {
+        return false;
+    };
+    let Some(idx_expr) = args.first().and_then(|a| a.value) else {
+        return false;
+    };
+    let Some(recv_path) = extract_place_path_with_scope(ast, None, Some(env), *receiver) else {
+        return false;
+    };
+    if by_char {
+        proves_term_index_in_bounds(env, ast, None, interner, &SymTerm::Len(recv_path), idx_expr)
+    } else {
+        proves_term_index_in_bounds(
+            env,
+            ast,
+            None,
+            interner,
+            &SymTerm::ByteLen(recv_path.clone()),
+            idx_expr,
+        ) || proves_term_index_in_bounds(
+            env,
+            ast,
+            None,
+            interner,
+            &SymTerm::Len(recv_path),
+            idx_expr,
+        )
+    }
 }
 
 /// Hook for `coll_ops::check_index_op`: attempts to prove `recv[idx]` is `Total`.

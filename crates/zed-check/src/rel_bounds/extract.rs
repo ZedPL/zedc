@@ -25,20 +25,21 @@ pub(crate) fn extract_place_path(
     resolved: &ResolvedUnit,
     expr: ExprId,
 ) -> Option<PlacePath> {
-    extract_place_path_with_scope(ast, resolved, None, expr)
+    extract_place_path_with_scope(ast, Some(resolved), None, expr)
 }
 
 pub(crate) fn extract_place_path_with_scope(
     ast: &AstArena,
-    resolved: &ResolvedUnit,
+    resolved: Option<&ResolvedUnit>,
     scope: Option<&TypeEnv>,
     mut expr: ExprId,
 ) -> Option<PlacePath> {
     let mut rev_fields = Vec::new();
     loop {
         match ast.expr(expr)? {
+            Expr::Annotated { expr: inner, .. } => expr = *inner,
             Expr::Name(sym) => {
-                let def_id = match resolved.expr_resolution(expr) {
+                let def_id = match resolved.and_then(|r| r.expr_resolution(expr)) {
                     Some(Resolution::Single(d)) => *d,
                     _ => scope?.lookup_scope_sym(*sym)?,
                 };
@@ -69,12 +70,12 @@ pub(crate) fn extract_sym_term(
     interner: &Interner,
     expr: ExprId,
 ) -> Option<(SymTerm, i64)> {
-    extract_sym_term_with_scope(ast, resolved, interner, None, expr)
+    extract_sym_term_with_scope(ast, Some(resolved), interner, None, expr)
 }
 
 pub(crate) fn extract_sym_term_with_scope(
     ast: &AstArena,
-    resolved: &ResolvedUnit,
+    resolved: Option<&ResolvedUnit>,
     interner: &Interner,
     scope: Option<&TypeEnv>,
     mut expr: ExprId,
@@ -82,6 +83,7 @@ pub(crate) fn extract_sym_term_with_scope(
     let mut offset: i64 = 0;
     loop {
         match ast.expr(expr)? {
+            Expr::Annotated { expr: inner, .. } => expr = *inner,
             Expr::Binary {
                 op: BinOp::Add,
                 lhs,
@@ -90,10 +92,16 @@ pub(crate) fn extract_sym_term_with_scope(
                 if let Some(c) = extract_const_i64(ast, interner, *rhs) {
                     offset = offset.checked_add(c)?;
                     expr = *lhs;
-                } else {
-                    let c = extract_const_i64(ast, interner, *lhs)?;
+                } else if let Some(c) = extract_const_i64(ast, interner, *lhs) {
                     offset = offset.checked_add(c)?;
                     expr = *rhs;
+                } else if let (Some(a), Some(b)) = (
+                    extract_place_path_with_scope(ast, resolved, scope, *lhs),
+                    extract_place_path_with_scope(ast, resolved, scope, *rhs),
+                ) {
+                    return Some((SymTerm::sum(a, b), offset));
+                } else {
+                    return None;
                 }
             }
             Expr::Binary {
@@ -105,12 +113,35 @@ pub(crate) fn extract_sym_term_with_scope(
                 offset = offset.checked_sub(c)?;
                 expr = *lhs;
             }
-            Expr::Field { receiver, field }
-                if matches!(interner.resolve(*field), Some("len" | "count")) =>
-            {
-                let p = extract_place_path_with_scope(ast, resolved, scope, *receiver)?;
-                return Some((SymTerm::Len(p), offset));
-            }
+            Expr::Field { receiver, field } => match interner.resolve(*field) {
+                Some("len" | "count") => {
+                    let p = extract_place_path_with_scope(ast, resolved, scope, *receiver)?;
+                    return Some((SymTerm::Len(p), offset));
+                }
+                Some("byte_len") => {
+                    let p = extract_place_path_with_scope(ast, resolved, scope, *receiver)?;
+                    return Some((SymTerm::ByteLen(p), offset));
+                }
+                _ => {
+                    let p = extract_place_path_with_scope(ast, resolved, scope, expr)?;
+                    return Some((SymTerm::Var(p), offset));
+                }
+            },
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } if args.is_empty() => match interner.resolve(*method) {
+                Some("len" | "count") => {
+                    let p = extract_place_path_with_scope(ast, resolved, scope, *receiver)?;
+                    return Some((SymTerm::Len(p), offset));
+                }
+                Some("byte_len") => {
+                    let p = extract_place_path_with_scope(ast, resolved, scope, *receiver)?;
+                    return Some((SymTerm::ByteLen(p), offset));
+                }
+                _ => return None,
+            },
             Expr::Call { callee, args }
                 if args.len() == 1
                     && matches!(ast.expr(*callee), Some(Expr::Name(s)) if interner.resolve(*s) == Some("len")) =>
@@ -240,8 +271,10 @@ fn record_emptiness_prop(
 fn record_rel_cmp(env: &mut TypeEnv, ctx: NarrowCtx<'_>, cmp: CmpOp, lhs: ExprId, rhs: ExprId) {
     let l_const = extract_const_i64(ctx.ast, ctx.interner, lhs);
     let r_const = extract_const_i64(ctx.ast, ctx.interner, rhs);
-    let l_sym = extract_sym_term_with_scope(ctx.ast, ctx.resolved, ctx.interner, Some(env), lhs);
-    let r_sym = extract_sym_term_with_scope(ctx.ast, ctx.resolved, ctx.interner, Some(env), rhs);
+    let l_sym =
+        extract_sym_term_with_scope(ctx.ast, Some(ctx.resolved), ctx.interner, Some(env), lhs);
+    let r_sym =
+        extract_sym_term_with_scope(ctx.ast, Some(ctx.resolved), ctx.interner, Some(env), rhs);
 
     if let (Some((term, off)), Some(c)) = (l_sym.clone(), r_const) {
         apply_term_cmp_const(env, term, off, cmp, c);
