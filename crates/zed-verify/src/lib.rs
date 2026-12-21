@@ -30,6 +30,7 @@ pub mod egraph_verify;
 mod farkas;
 pub mod fptaylor;
 mod fuse_check;
+pub mod hoist_cert;
 pub mod hoist_check;
 mod hoist_check_replay;
 pub mod inline_check;
@@ -142,6 +143,10 @@ pub use fptaylor::{
 pub use fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, find_multi_use_unique_values,
     verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
+};
+pub use hoist_cert::{
+    HoistCertBytesError, KIND_HOIST_CERT, decode_hoist_cert, encode_hoist_cert,
+    verify_hoist_cert_bytes, verify_hoist_cert_strict,
 };
 pub use hoist_check::{
     HOIST_CERT_HASH_TAG, HoistAuditReport, HoistCert, HoistCheckError, HoistStepCert,

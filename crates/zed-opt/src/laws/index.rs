@@ -229,7 +229,9 @@ impl RewriteBatch {
     }
 
     pub(crate) fn mark_dead(&mut self, nid: NodeId) {
-        if let Some(slot) = self.dead_nodes.get_mut(nid.index()) {
+        if !self.is_protected(nid)
+            && let Some(slot) = self.dead_nodes.get_mut(nid.index())
+        {
             *slot = true;
         }
     }

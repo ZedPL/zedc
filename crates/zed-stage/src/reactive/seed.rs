@@ -265,8 +265,12 @@ fn seed_node_facts(
             && let Some(breg) = module.regions.get(body)
         {
             let depth = region_loop_depth[body.index()].max(1);
+            let body_in_crypto = region_in_crypto.get(body.index()).copied().unwrap_or(false);
             for (slot, &pvid) in breg.params.iter().enumerate() {
-                if breg.results.get(slot + 1).copied() != Some(pvid) {
+                if body_in_crypto {
+                    vals.secret[pvid.index()] = true;
+                    vals.strata[pvid.index()] = ChangeStratum::HotTransient;
+                } else if breg.results.get(slot + 1).copied() != Some(pvid) {
                     vals.strata[pvid.index()] =
                         vals.strata[pvid.index()].join(ChangeStratum::LoopInvariant(depth));
                 }
@@ -372,6 +376,97 @@ pub(super) fn propagate_direct_apply(
             vals.secret[arg.index()] | node_sec,
             vals.untrusted[arg.index()] | node_unt,
             changed,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, ParamSpec, ZirType};
+
+    #[test]
+    fn seed_covers_cryptosafe_params_lambda_init_once_and_apply_edges() {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let fi = EdgeFact::typed(ZirType::Int);
+        let fb = EdgeFact::typed(ZirType::Bool);
+        let pi = ParamSpec::typed(None, ZirType::Int);
+        let mut b = ModuleBuilder::new();
+        let (fid, r_fn, fp) = b
+            .begin_function(interner.intern("sec"), std::slice::from_ref(&pi), true, sp)
+            .expect("test");
+        b.record_cryptosafe(fid);
+        let (r_lam, lp) = b
+            .create_region(RegionKind::Lambda, std::slice::from_ref(&pi))
+            .expect("test");
+        b.set_region_results(r_lam, &[lp[0]]).expect("test");
+        let (r_th, tp) = b
+            .create_region(RegionKind::ThetaBody, std::slice::from_ref(&pi))
+            .expect("test");
+        let (_, tc) = b
+            .emit_const(r_th, ConstVal::Bool(false), fb, sp)
+            .expect("test");
+        b.set_region_results(r_th, &[tc, tp[0]]).expect("test");
+        let (_, tout) = b
+            .emit_theta(r_fn, r_th, &[fp[0]], std::slice::from_ref(&fi), sp)
+            .expect("test");
+        b.set_region_results(r_fn, &[tout[0]]).expect("test");
+        let (r_lam2, lp2) = b
+            .create_region(RegionKind::Lambda, std::slice::from_ref(&pi))
+            .expect("test");
+        let (_, c1) = b
+            .emit_const(r_lam2, ConstVal::Int(Int::from(1)), fi, sp)
+            .expect("test");
+        b.set_region_results(r_lam2, &[c1]).expect("test");
+        let m = b.finish();
+
+        let mut spec = WaveRootSpec::default();
+        spec.init_once_values.insert(lp2[0]);
+        let rdepth = vec![0u16, 0, 1, 0];
+        let rcrypto = vec![true, true, true, false];
+        let mut vals = ValueState {
+            strata: vec![ChangeStratum::Static; m.values.len()],
+            secret: vec![false; m.values.len()],
+            untrusted: vec![false; m.values.len()],
+        };
+        let mut ns = vec![ChangeStratum::Static; m.nodes.len()];
+        let mut nsec = vec![false; m.nodes.len()];
+        let mut nunt = vec![false; m.nodes.len()];
+        let mut nimp = vec![false; m.nodes.len()];
+        seed_initial_facts(
+            &m, &spec, &rdepth, &rcrypto, &mut vals, &mut ns, &mut nsec, &mut nunt, &mut nimp,
+        );
+        assert!(
+            vals.secret[fp[0].index()] && vals.secret[lp[0].index()] && vals.secret[tp[0].index()]
+        );
+        assert_eq!(vals.strata[lp2[0].index()], ChangeStratum::InitOnce);
+
+        let mut changed = Vec::new();
+        propagate_direct_apply(
+            &m,
+            FuncId(999),
+            &[],
+            &[],
+            ChangeStratum::Static,
+            false,
+            false,
+            &mut vals,
+            &mut changed,
+        );
+        propagate_direct_apply(
+            &m,
+            fid,
+            &[],
+            &[],
+            ChangeStratum::Static,
+            false,
+            false,
+            &mut vals,
+            &mut changed,
         );
     }
 }

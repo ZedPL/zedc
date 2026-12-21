@@ -1,7 +1,5 @@
-//! Vertical producer-consumer Weld builder fusion and deforestation across all
-//! 5 [`BuilderKind`]s (`Appender`, `Merger`, `DictMerger`, `GroupMerger`,
-//! `VecMerger`), dispatching counted `Theta` consumers directly and High-ZIR
-//! consumers via [`super::emit_vertical_high`].
+//! Vertical producer-consumer Weld builder fusion across all 5 [`BuilderKind`]s,
+//! dispatching counted `Theta` and High-ZIR consumers via [`super::emit_vertical_high`].
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +36,16 @@ pub(crate) struct ProducerChain<'a> {
     pub(crate) may_shrink_to_empty: bool,
 }
 
-/// Runs one `O(V + E)` vertical fusion sweep targeting `target_builder`.
+fn skip_target(
+    idx: &ModuleIndex,
+    batch: &RewriteBatch,
+    claimed: &[bool],
+    rid: RegionId,
+    nid: NodeId,
+) -> bool {
+    batch.is_dead(nid) || idx.is_cryptosafe_region(rid) || is_claimed(claimed, nid)
+}
+
 pub(crate) fn run_vertical_fusion_sweep(
     module: &mut ZirModule,
     idx: &ModuleIndex,
@@ -52,8 +59,7 @@ pub(crate) fn run_vertical_fusion_sweep(
 
     for cl in view.loops.iter().rev() {
         if cl.role.builder_kind() != target_builder
-            || batch.is_dead(cl.outer_node)
-            || is_claimed(&claimed, cl.outer_node)
+            || skip_target(idx, batch, &claimed, cl.region, cl.outer_node)
         {
             continue;
         }
@@ -67,8 +73,7 @@ pub(crate) fn run_vertical_fusion_sweep(
 
     for hn in view.high_nodes.iter().rev() {
         if hn.op.consumer_builder_kind() != Some(target_builder)
-            || batch.is_dead(hn.node)
-            || is_claimed(&claimed, hn.node)
+            || skip_target(idx, batch, &claimed, hn.region, hn.node)
             || (target_builder == BuilderKind::Appender
                 && deferred_to_downstream_consumer(module, idx, view, hn, batch))
         {
@@ -290,10 +295,7 @@ fn verify_stage_properties(stages: &[ProducerStage<'_>]) -> Option<(bool, bool, 
     for st in stages {
         match st {
             ProducerStage::ThetaApp(pl) => {
-                if !index_preserving && pl.uses_idx_in_body {
-                    return None;
-                }
-                if !pl.is_guarded && may_shrink {
+                if (!index_preserving && pl.uses_idx_in_body) || (!pl.is_guarded && may_shrink) {
                     return None;
                 }
                 if matches!(

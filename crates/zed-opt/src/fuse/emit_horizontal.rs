@@ -232,7 +232,11 @@ pub(crate) fn run_horizontal_fusion_sweep(
 ) -> Vec<PendingFusion> {
     let mut by_key: BTreeMap<(RegionId, ValueId), Vec<usize>> = BTreeMap::new();
     for (li, cl) in view.loops.iter().enumerate() {
-        if config.is_builder_enabled(cl.role.builder_kind()) && !batch.is_dead(cl.outer_node) {
+        if config.is_builder_enabled(cl.role.builder_kind())
+            && !batch.is_dead(cl.outer_node)
+            && !idx.is_cryptosafe_region(cl.region)
+            && !batch.is_protected(cl.outer_node)
+        {
             by_key.entry((cl.region, cl.src)).or_default().push(li);
         }
     }

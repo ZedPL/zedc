@@ -264,6 +264,9 @@ pub(crate) fn region_is_fuse_safe(
     allowed_else_handles: &[NodeId],
     allow_inner_theta: Option<RegionId>,
 ) -> bool {
+    if idx.is_cryptosafe_region(root) {
+        return false;
+    }
     let mut dirty_regions = FxHashSet::default();
     let mut mark_ancestors = |mut rid: RegionId| {
         while dirty_regions.insert(rid) {
@@ -393,15 +396,16 @@ pub(crate) fn apply_is_fuse_safe(
     target: ApplyTarget,
 ) -> bool {
     match target {
-        ApplyTarget::Direct(fid) => module
-            .funcs
-            .get(fid)
-            .is_some_and(|f| fuse_region_cannot_fail(module, idx, f.body)),
+        ApplyTarget::Direct(fid) => module.funcs.get(fid).is_some_and(|f| {
+            !idx.is_cryptosafe_region(f.body) && fuse_region_cannot_fail(module, idx, f.body)
+        }),
         ApplyTarget::Indirect => node_ins(module, nid)
             .first()
             .copied()
             .and_then(|callee| super::analyze_high::callee_lambda_body_of(module, idx, callee))
-            .is_some_and(|body| fuse_region_cannot_fail(module, idx, body)),
+            .is_some_and(|body| {
+                !idx.is_cryptosafe_region(body) && fuse_region_cannot_fail(module, idx, body)
+            }),
     }
 }
 
