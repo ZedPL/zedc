@@ -211,7 +211,7 @@ fn check_else_body_consumer(
     let tags = ctx
         .outcomes
         .node_untouched_tags(ctx.module, ctx.call_nid, call_slot);
-    if tags.is_empty() {
+    if tags.is_empty() && ctx.outcomes.node_possible_atoms(ctx.module, ctx.call_nid).1 {
         return None;
     }
     let border = &ctx.liveness.region(ctx.body)?.node_order;
@@ -260,6 +260,7 @@ fn check_else_handlers_sound(
     target: ElseTarget,
 ) -> Option<DefaultRestitute> {
     let tag_set: BTreeSet<SymId> = tags.iter().copied().collect();
+    let (all_atoms, unknown) = ctx.outcomes.node_possible_atoms(ctx.module, ctx.call_nid);
     let handler_uses = |h_rid: RegionId| -> bool {
         match target {
             ElseTarget::Fwd(k) => ctx
@@ -270,14 +271,14 @@ fn check_else_handlers_sound(
         }
     };
     for &(atom, h_rid) in ctx.arm_list {
-        if handler_uses(h_rid) && !tag_set.contains(&atom) {
+        let is_dead_arm = !unknown && !all_atoms.contains(&atom);
+        if handler_uses(h_rid) && !tag_set.contains(&atom) && !is_dead_arm {
             return None;
         }
     }
     let Some(def_rid) = ctx.default_arm else {
         return Some(DefaultRestitute::Dead);
     };
-    let (all_atoms, unknown) = ctx.outcomes.node_possible_atoms(ctx.module, ctx.call_nid);
     let mut first_uncaught: Option<SymId> = None;
     let mut all_uncaught_ok = !unknown;
     for atom in all_atoms {
@@ -291,10 +292,11 @@ fn check_else_handlers_sound(
         }
     }
     let can_restitute_default = all_uncaught_ok && first_uncaught.is_some();
+    let default_is_dead = !unknown && first_uncaught.is_none();
     let all_tags_explicit = tags
         .iter()
         .all(|t| ctx.arm_list.iter().any(|&(a, _)| a == *t));
-    if (handler_uses(def_rid) && !can_restitute_default)
+    if (handler_uses(def_rid) && !can_restitute_default && !default_is_dead)
         || (!can_restitute_default && !all_tags_explicit)
     {
         return None;
@@ -371,8 +373,10 @@ fn commit_else_restitute_outer(
     if let Some(def_rid) = ctx.default_arm {
         record_default_arm(plan, def_rid, v, ctx.call_nid, default_rest);
     }
-    let unhandled = collect_unhandled(ctx, tags, v);
-    register_restituted_call(plan, ctx.call_nid, call_slot, tags, unhandled);
+    if !tags.is_empty() {
+        let unhandled = collect_unhandled(ctx, tags, v);
+        register_restituted_call(plan, ctx.call_nid, call_slot, tags, unhandled);
+    }
 }
 
 #[expect(
@@ -430,6 +434,8 @@ fn commit_else_restitute_fwd(
     {
         record_default_arm(plan, def_rid, dp, ctx.call_nid, default_rest);
     }
-    let unhandled = collect_unhandled(ctx, tags, v_parent);
-    register_restituted_call(plan, ctx.call_nid, call_slot, tags, unhandled);
+    if !tags.is_empty() {
+        let unhandled = collect_unhandled(ctx, tags, v_parent);
+        register_restituted_call(plan, ctx.call_nid, call_slot, tags, unhandled);
+    }
 }

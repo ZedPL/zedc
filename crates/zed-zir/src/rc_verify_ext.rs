@@ -111,7 +111,7 @@ pub(crate) fn build_verify_ext(
             return Err(RcPlanError::MissingRegionPlan { region: rid });
         }
     }
-    verify_moved_outer_table(module, plan, liveness, &mut ext)?;
+    verify_moved_outer_table(module, plan, liveness, outcomes, &mut ext)?;
     verify_else_nodes_ext(module, plan, liveness, outcomes, &mut ext)?;
     verify_gamma_restitutions_ext(module, plan, liveness, outcomes, &mut ext)?;
     Ok(ext)
@@ -121,6 +121,7 @@ fn verify_moved_outer_table(
     module: &ZirModule,
     plan: &ModuleRcPlan,
     liveness: &ModuleLiveness,
+    outcomes: &ModuleOutcomes,
     ext: &mut VerifyExt,
 ) -> Result<(), RcPlanError> {
     for (&nid, moved) in &plan.moved_outer {
@@ -130,33 +131,19 @@ fn verify_moved_outer_table(
         let inputs = module.node_inputs(nid).unwrap_or(&[]);
         let mut seen = BTreeSet::new();
         for &ov in moved {
+            let err = |msg| Err(rest_err(node.region, Some(nid), ov, msg));
             if !seen.insert(ov) || ov.index() >= module.values.len() || !value_needs_rc(module, ov)
             {
-                return Err(rest_err(
-                    node.region,
-                    Some(nid),
-                    ov,
-                    "invalid or duplicate value in moved_outer",
-                ));
+                return err("invalid or duplicate value in moved_outer");
             }
             if inputs.contains(&ov) {
-                return Err(rest_err(
-                    node.region,
-                    Some(nid),
-                    ov,
-                    "moved_outer value cannot also be a direct node input",
-                ));
+                return err("moved_outer value cannot also be a direct node input");
             }
             match node.kind {
                 NodeKind::Gamma { branches } => {
                     let brs = module.gamma_branches(branches).unwrap_or(&[]);
                     if !brs.iter().any(|&b| outer_live_contains(liveness, b, ov)) {
-                        return Err(rest_err(
-                            node.region,
-                            Some(nid),
-                            ov,
-                            "Gamma moved_outer value is not live in any branch",
-                        ));
+                        return err("Gamma moved_outer value is not live in any branch");
                     }
                     for &br in brs {
                         ext.region_moved_outer.entry(br).or_default().push(ov);
@@ -168,33 +155,50 @@ fn verify_moved_outer_table(
                     default_arm,
                 } => {
                     if !outer_live_contains(liveness, body, ov) {
-                        return Err(rest_err(
-                            node.region,
-                            Some(nid),
-                            ov,
-                            "ElseHandle moved_outer value is not live in body",
-                        ));
+                        return err("ElseHandle moved_outer value is not live in body");
                     }
                     ext.region_moved_outer.entry(body).or_default().push(ov);
-                    for arm in module.else_arms(arms).unwrap_or(&[]) {
-                        ext.dead_on_entry.entry(arm.handler).or_default().insert(ov);
-                    }
-                    if let Some(def_rid) = default_arm {
-                        ext.dead_on_entry.entry(def_rid).or_default().insert(ov);
-                    }
-                }
-                _ => {
-                    return Err(rest_err(
-                        node.region,
-                        Some(nid),
+                    mark_else_arms_dead_on_entry(
+                        module,
+                        outcomes,
+                        body,
+                        arms,
+                        default_arm,
                         ov,
-                        "moved_outer is only valid on Gamma or ElseHandle nodes",
-                    ));
+                        ext,
+                    );
                 }
+                _ => return err("moved_outer is only valid on Gamma or ElseHandle nodes"),
             }
         }
     }
     Ok(())
+}
+
+fn mark_else_arms_dead_on_entry(
+    module: &ZirModule,
+    outcomes: &ModuleOutcomes,
+    body: RegionId,
+    arms: crate::ir::IdSpan,
+    default_arm: Option<RegionId>,
+    val: ValueId,
+    ext: &mut VerifyExt,
+) {
+    let arm_slice = module.else_arms(arms).unwrap_or(&[]);
+    let known = else_known_atoms(module, outcomes, body);
+    for arm in arm_slice {
+        if known.as_ref().is_none_or(|a| a.contains(&arm.atom)) {
+            ext.dead_on_entry
+                .entry(arm.handler)
+                .or_default()
+                .insert(val);
+        }
+    }
+    if let Some(def_rid) = default_arm
+        && default_arm_reachable(known.as_ref(), arm_slice)
+    {
+        ext.dead_on_entry.entry(def_rid).or_default().insert(val);
+    }
 }
 
 fn verify_else_nodes_ext(
@@ -290,12 +294,17 @@ fn record_else_owned_fwd(
             return Err(mode_err(node_region(module, nid), nid, k));
         }
         ext.else_owned_fwd.entry(nid).or_default().insert(k);
-        for &(_, h_rid) in &arm_list {
-            if let Some(&hp) = module.regions.get(h_rid).and_then(|r| r.params.get(k + 1)) {
+        let known = else_known_atoms(module, outcomes, body);
+        let arm_slice = module.else_arms(arms).unwrap_or(&[]);
+        for &(atom, h_rid) in &arm_list {
+            if known.as_ref().is_none_or(|a| a.contains(&atom))
+                && let Some(&hp) = module.regions.get(h_rid).and_then(|r| r.params.get(k + 1))
+            {
                 ext.dead_on_entry.entry(h_rid).or_default().insert(hp);
             }
         }
         if let Some(def_rid) = default_arm
+            && default_arm_reachable(known.as_ref(), arm_slice)
             && let Some(&dp) = module
                 .regions
                 .get(def_rid)
@@ -328,7 +337,7 @@ fn check_else_restitute_body_call(
         return false;
     };
     let tags = outcomes.node_untouched_tags(module, call_nid, call_slot);
-    if tags.is_empty() {
+    if tags.is_empty() && outcomes.node_possible_atoms(module, call_nid).1 {
         return false;
     }
     if default_arm.is_some() && !tags.iter().all(|t| arm_list.iter().any(|&(a, _)| a == *t)) {
@@ -424,6 +433,27 @@ pub(crate) fn value_used_after_node_in_region(
                 )
             })
             || node_children_mention(module, liveness, nid, val)
+    })
+}
+
+fn else_known_atoms(
+    module: &ZirModule,
+    outcomes: &ModuleOutcomes,
+    body: RegionId,
+) -> Option<BTreeSet<SymId>> {
+    let call_nid = else_body_result_node(module, body)?;
+    let (atoms, unknown) = outcomes.node_possible_atoms(module, call_nid);
+    (!unknown).then_some(atoms)
+}
+
+fn default_arm_reachable(
+    known: Option<&BTreeSet<SymId>>,
+    arm_slice: &[crate::ir::ElseArm],
+) -> bool {
+    known.is_none_or(|atoms| {
+        atoms
+            .iter()
+            .any(|a| !arm_slice.iter().any(|arm| arm.atom == *a))
     })
 }
 

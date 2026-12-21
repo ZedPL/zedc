@@ -227,13 +227,13 @@ fn verify_rejects_remaining_dismantle_ext_restitute_and_mode_faults() -> TestRes
         sp,
     )?;
 
-    // 3c. ElseBody calls ArrayPush (`tags.is_empty()` -> ext:310)
+    // 3c. ElseBody calls ArrayPush with unknown outcomes (`tags.is_empty()` && `unknown` -> ext)
     let (eb3c, ebp3c) = b.create_region(RegionKind::ElseBody, &[ParamSpec::new(arr_f.clone())])?;
     let (_, ap3c) = b.emit_prim(
         eb3c,
         PrimOp::ArrayPush,
         &[ebp3c[0], p3[2]],
-        arr_f.clone(),
+        EdgeFact::unknown(),
         sp,
     )?;
     b.set_region_results(eb3c, &[ap3c])?;

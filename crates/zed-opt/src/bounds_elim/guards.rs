@@ -246,7 +246,7 @@ impl BoundsCtx<'_> {
     }
 
     pub(super) fn extract_guard(&self, pred: ValueId, neg: bool, out: &mut RegionFacts, d: usize) {
-        if d >= 8 {
+        if d >= 24 {
             return;
         }
         let Some((nid, _)) = self.origin(pred) else {
@@ -281,7 +281,7 @@ impl BoundsCtx<'_> {
             (PrimOp::Ge, [a, b], false) | (PrimOp::Lt, [a, b], true) => {
                 self.record_cmp_lt(*b, *a, -1, out);
             }
-            (PrimOp::Eq, [a, b], false) => {
+            (PrimOp::Eq, [a, b], false) | (PrimOp::Ne, [a, b], true) => {
                 self.record_cmp_lt(*a, *b, -1, out);
                 self.record_cmp_lt(*b, *a, -1, out);
             }
@@ -307,15 +307,15 @@ impl BoundsCtx<'_> {
             self.region_single_result(*b0),
             self.region_single_result(*b1),
         );
-        if !neg && r0.is_some_and(|v| self.const_bool(v) == Some(false)) {
+        if r0.is_some_and(|v| self.const_bool(v) == Some(neg)) {
             self.extract_guard(sel, false, out, d + 1);
             if let Some(v1) = r1 {
-                self.extract_guard(v1, false, out, d + 1);
+                self.extract_guard(v1, neg, out, d + 1);
             }
-        } else if neg && r1.is_some_and(|v| self.const_bool(v) == Some(true)) {
+        } else if r1.is_some_and(|v| self.const_bool(v) == Some(neg)) {
             self.extract_guard(sel, true, out, d + 1);
             if let Some(v0) = r0 {
-                self.extract_guard(v0, true, out, d + 1);
+                self.extract_guard(v0, neg, out, d + 1);
             }
         }
     }
