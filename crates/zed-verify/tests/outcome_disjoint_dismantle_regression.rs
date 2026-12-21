@@ -277,20 +277,36 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
     b2.set_region_results(fr2, &[eh_o2[0]])?;
     let m2 = b2.finish();
     let mut rc2 = plan_module_rc(&m2)?;
+    let eh2_nid = m2
+        .nodes
+        .iter_enumerated()
+        .find_map(|(nid, n)| matches!(n.kind, zed_zir::NodeKind::ElseHandle { .. }).then_some(nid))
+        .ok_or("missing ElseHandle in m2")?;
+    if let Some(nops) = rc2.node_ops.get_mut(eh2_nid) {
+        nops.pre.clear();
+    }
     if let Some(nops) = rc2.node_ops.get_mut(set_n2) {
         nops.pre.clear();
         nops.input_modes[0] = zed_zir::OwnershipMode::Owned;
     }
     if let Some(rplan) = rc2.regions.get_mut(hr2) {
+        rplan.entry_ops.clear();
         rplan.entry_ops.push(RcOp::Restitute {
             value: hrp2[1],
             source_node: set_n2,
             tag: oob,
         });
     }
+    let res4 = verify_outcome_disjoint_plan(&m2, &rc2, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2, &rc2, None).is_err(),
-        "Restitute with post-ArraySet read of v_body in ElseBody must fail closed"
+        matches!(
+            res4,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "body mutator not uniquely consuming",
+                ..
+            })
+        ),
+        "Restitute with post-ArraySet read of v_body in ElseBody must fail closed, got {res4:?}"
     );
 
     // Negative controls 5 & 6: `is_duped(rc, call_nid, v_body)` and non-owned slot (`!slot_owned`)
@@ -299,17 +315,31 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
     if let Some(nops) = rc_dup.node_ops.get_mut(set_n2) {
         nops.pre.push(RcOp::Dup(ebp2[0]));
     }
+    let res5 = verify_outcome_disjoint_plan(&m2, &rc_dup, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2, &rc_dup, None).is_err(),
-        "Restitute when v_body is duped before call_nid must fail closed"
+        matches!(
+            res5,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "body mutator not uniquely consuming",
+                ..
+            })
+        ),
+        "Restitute when v_body is duped before call_nid must fail closed, got {res5:?}"
     );
     let mut rc_bor = rc2.clone();
     if let Some(nops) = rc_bor.node_ops.get_mut(set_n2) {
         nops.input_modes[0] = zed_zir::OwnershipMode::Borrowed;
     }
+    let res6 = verify_outcome_disjoint_plan(&m2, &rc_bor, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2, &rc_bor, None).is_err(),
-        "Restitute when v_body input slot is Borrowed must fail closed"
+        matches!(
+            res6,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "body mutator not uniquely consuming",
+                ..
+            })
+        ),
+        "Restitute when v_body input slot is Borrowed must fail closed, got {res6:?}"
     );
 
     // Negative control 7: `Restitute` targeting handler param index 0 (failure atom) ->
@@ -322,9 +352,16 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
             }
         }
     }
+    let res7 = verify_outcome_disjoint_plan(&m2, &rc_atom_p, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2, &rc_atom_p, None).is_err(),
-        "Restitute targeting failure-atom param 0 must fail closed"
+        matches!(
+            res7,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "missing owned parent",
+                ..
+            })
+        ),
+        "Restitute targeting failure-atom param 0 must fail closed, got {res7:?}"
     );
 
     // Negative control 8: `a_in` ALSO returned in enclosing region results (`has_dup_or_post_use`
@@ -333,9 +370,16 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
     if let Some(freg) = m2_esc.regions.get_mut(fr2) {
         freg.results.push(a_in);
     }
+    let res8 = verify_outcome_disjoint_plan(&m2_esc, &rc2, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2_esc, &rc2, None).is_err(),
-        "Restitute when parent value escapes via region results must fail closed"
+        matches!(
+            res8,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "parent duplicated or live after ElseHandle",
+                ..
+            })
+        ),
+        "Restitute when parent value escapes via region results must fail closed, got {res8:?}"
     );
 
     // Negative control 9: duplicate `v_body` in two input slots of `call_nid` -> `check_body_disjoint`
@@ -347,9 +391,16 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
             m2_dup_slot.value_pool[s + 1] = ebp2[0];
         }
     }
+    let res9 = verify_outcome_disjoint_plan(&m2_dup_slot, &rc2, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2_dup_slot, &rc2, None).is_err(),
-        "Restitute when v_body appears in multiple call input slots must fail closed"
+        matches!(
+            res9,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "body mutator not uniquely consuming",
+                ..
+            })
+        ),
+        "Restitute when v_body appears in multiple call input slots must fail closed, got {res9:?}"
     );
 
     // Negative control 10: missing `eh_nid` in parent `node_order` -> `has_dup_or_post_use` fails closed.
@@ -357,9 +408,39 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
     if let Some(rp) = rc2_no_ord.regions.get_mut(fr2) {
         rp.node_order.clear();
     }
+    let res10 = verify_outcome_disjoint_plan(&m2, &rc2_no_ord, None);
     assert!(
-        verify_outcome_disjoint_plan(&m2, &rc2_no_ord, None).is_err(),
-        "Restitute with missing parent node_order entry must fail closed"
+        matches!(
+            res10,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "parent duplicated or live after ElseHandle",
+                ..
+            })
+        ),
+        "Restitute with missing parent node_order entry must fail closed, got {res10:?}"
     );
+
+    // Negative control 11: body `params` cleared -> `slot OOB` error path.
+    let mut m2_oob = m2.clone();
+    if let Some(r) = m2_oob.regions.get_mut(eb2) {
+        r.params.clear();
+    }
+    let res11 = verify_outcome_disjoint_plan(&m2_oob, &rc2, None);
+    assert!(
+        matches!(
+            res11,
+            Err(OutcomeDisjointVerifyError::InvalidRestitutionEdge {
+                reason: "slot OOB",
+                ..
+            })
+        ),
+        "Restitute when ElseBody params are missing must fail closed with slot OOB, got {res11:?}"
+    );
+
+    // Edge case 12: handler region absent from `ModuleRcPlan::regions` -> skipped cleanly (`0` edges).
+    let mut rc2_empty = rc2;
+    rc2_empty.regions.clear();
+    let empty_rep = verify_outcome_disjoint_plan(&m2, &rc2_empty, None)?;
+    assert_eq!(empty_rep.edges_verified, 0);
     Ok(())
 }

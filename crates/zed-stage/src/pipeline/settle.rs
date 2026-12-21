@@ -390,5 +390,95 @@ main(x: int) -> int = choose(true, x);
             .expect("tight budget finish still returns cleanly");
         assert!(!staged2.typed.has_errors());
         assert!(staged2.residual.is_some());
+
+        // Cover `mix_staged_unit` on valid elaborated unit + `finish` non-budget BTA error
+        // + `finish` tight `mem_limit_bytes` mix-budget fallback.
+        let mut it3 = Interner::new();
+        let mut valid = compile_unit_interleaved(FileId(3), src, &mut it3, StageLimits::default())
+            .expect("valid unit compiles");
+        let mut cache3 = MixResidualCache::default();
+        assert!(
+            mix_staged_unit(&valid, &mut it3, MixConfig::default(), &mut cache3)
+                .expect("mix_staged_unit succeeds on valid unit")
+                .is_some()
+        );
+        let tiny_mem = StageLimits {
+            work_limit: 100_000,
+            mem_limit_bytes: 1,
+        };
+        let valid_after_mem = finish(valid, &mut it3, tiny_mem)
+            .expect("mix memory budget limit in finish falls back cleanly");
+        assert!(valid_after_mem.residual.is_some());
+
+        valid = compile_unit_interleaved(FileId(4), src, &mut it3, StageLimits::default())
+            .expect("fresh valid unit");
+        if let Some(elab) = valid.elaborated.as_mut() {
+            elab.module.regions = zed_ds::Arena::default();
+        }
+        assert!(
+            finish(valid, &mut it3, StageLimits::default()).is_err(),
+            "corrupt elaborated ZIR must surface non-budget error from finish"
+        );
+    }
+
+    #[test]
+    fn solve_sig_iterable_scc_handles_empty_non_sig_and_unmapped_members() {
+        let mut interner = Interner::new();
+        let parsed = zed_syntax::parse_module(FileId(5), "f(x: int) -> int = x;\n", &mut interner);
+        let resolved = zed_resolve::resolve_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &interner,
+            &zed_resolve::PreludeConfig::default(),
+        );
+        let mut env = zed_check::TypeEnv::new(&resolved, &mut interner);
+        let empty_pure = PureFnTable::default();
+        let mut active_pure = PureFnTable::default();
+        let def_to_decl = zed_hash::FastHashMap::default();
+        let arm_parent_if = zed_hash::FastHashMap::default();
+        let if_join_nodes = zed_hash::FastHashMap::default();
+        let guard_prune = zed_hash::FastHashMap::default();
+        let mut exec = InterleavedExecutor {
+            inputs: zed_check::CheckInputs {
+                ast: &parsed.arena,
+                resolved: &resolved,
+                interner: &mut interner,
+                source: None,
+            },
+            env: &mut env,
+            known: zed_check::cone::KnownFacts::default(),
+            barrier: zed_check::cone::PendingPeBarrier::default(),
+            all_pure_fns: &empty_pure,
+            active_pure_fns: &mut active_pure,
+            def_to_decl: &def_to_decl,
+            arm_parent_if: &arm_parent_if,
+            if_join_nodes: &if_join_nodes,
+            guard_prune_subtrees: &guard_prune,
+            arm_narrowings: zed_hash::FastHashMap::default(),
+            arm_rel_conds: zed_hash::FastHashMap::default(),
+            arm_results: zed_hash::FastHashMap::default(),
+            pruned_if_arms: zed_hash::FastHashMap::default(),
+            pruned_dead_exprs: Vec::new(),
+            limits: StageLimits::default(),
+            pe_cache: crate::eval_r1::PeCache::default(),
+            limit_error: None,
+            deferred_limit_errors: Vec::new(),
+            errored_nodes: zed_hash::FastHashSet::default(),
+            guard_feeders: None,
+        };
+        let mut dag = CompileDag::default();
+        let sig_node = dag.add_node(
+            CompileNodeKind::Sig(zed_resolve::DefId(999)),
+            "sig",
+            zed_span::Span::synthetic(),
+        );
+        assert!(solve_sig_iterable_scc(&mut exec, &dag, &[], &[]));
+        assert!(solve_sig_iterable_scc(
+            &mut exec,
+            &dag,
+            &[CompileNodeId(999)],
+            &[]
+        ));
+        assert!(solve_sig_iterable_scc(&mut exec, &dag, &[sig_node], &[]));
     }
 }
