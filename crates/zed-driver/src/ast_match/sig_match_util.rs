@@ -197,10 +197,10 @@ pub(super) fn match_sig_return_arms(
         .filter(|(i, _)| !used[*i])
         .map(|(_, &t)| t)
         .collect();
-    if remaining.is_empty() {
-        return false;
-    }
     for (idx_s, (name, anon, atom_only)) in slot_arms.iter().enumerate() {
+        if remaining.is_empty() {
+            return false;
+        }
         if *atom_only {
             let Some(pos) = remaining.iter().position(|&t| {
                 matches!(
