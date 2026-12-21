@@ -49,6 +49,8 @@ fn env_rollback_static_gamma_and_eval_prim_cover_all_arms() {
     assert!(env.add_neg(fp[1], NegFact::NotInt(8)));
     assert!(env.apply_arm_fact(ArmFact::Pos(fp[2], KnownFact::Atom(sym_a))));
     assert!(env.apply_arm_fact(ArmFact::Neg(fp[2], NegFact::NotAtomTag(sym_b))));
+    env.copy_from(fp[0], fp[4]);
+    assert_eq!(env.get_fact(fp[4]), Some(KnownFact::Bool(false)));
     env.copy_from(fp[1], fp[3]);
     assert!(env.has_neg(fp[3], NegFact::NotInt(7)));
     env.rollback(mark);
@@ -324,4 +326,9 @@ fn extract_gamma_arm_facts_covers_int_bool_compound_and_step_cap() {
     let deep_arms = extract_gamma_arm_facts(&m, &env, cur, 2);
     assert_eq!(deep_arms.len(), 2);
     assert!(deep_arms[1].len() <= 40);
+
+    // Cover non-Int `br_count != 2` arm and `KnownFact::AtomTag` disequality fallback.
+    assert_eq!(extract_gamma_arm_facts(&m, &env, fp[0], 3).len(), 3);
+    env.set_fact(c_atom, KnownFact::AtomTag(sym_a));
+    assert_eq!(extract_gamma_arm_facts(&m, &env, eq_a, 2).len(), 2);
 }
