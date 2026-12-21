@@ -148,6 +148,20 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         "unexpected error: {err1:?}"
     );
 
+    // Negative control 1b: if `agg` is also in `moved_outer` (contradicting outer shell dismantle),
+    // `find_dismantled_shell_agg` must skip it and reject fail-closed.
+    let mut moved_agg_rc = rc.clone();
+    let eh_nid = m
+        .nodes
+        .iter_enumerated()
+        .find_map(|(nid, n)| matches!(n.kind, zed_zir::NodeKind::ElseHandle { .. }).then_some(nid))
+        .ok_or("missing ElseHandle")?;
+    moved_agg_rc.moved_outer.entry(eh_nid).or_default().push(st);
+    assert!(
+        verify_outcome_disjoint_plan(&m, &moved_agg_rc, Some(&mp)).is_err(),
+        "DismantleTake on moved_outer agg must fail closed"
+    );
+
     // Negative control 2: tamper failure tag on Restitute -> verifier MUST reject fail-closed.
     let mut bad_tag_rc = rc;
     if let Some(rp) = bad_tag_rc.regions.get_mut(hr) {

@@ -32,6 +32,7 @@ fn compile_and_run_i64(
     args: &[i64],
 ) -> Res<i64> {
     let rc = plan_module_rc(m)?;
+    zed_codegen::emit_module_object(m, &rc, None, None, &zed_codegen::AotConfig::default())?;
     let jit = JitModule::compile(
         m,
         &rc,
@@ -173,9 +174,15 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
     let (f2, r2, ps2) = mb.begin_function(f2_name, &[ParamSpec::new(fsgn.clone())], true, sp)?;
     mb.record_cryptosafe(f2);
     let (_, k5) = mb.emit_const(r2, ConstVal::Int(Int::from(5i64)), fact_iv(5, 5), sp)?;
+    let (_, k1_cs) = mb.emit_const(r2, ConstVal::Int(Int::from(1i64)), fact_iv(1, 1), sp)?;
     let (_, cs_abs) = mb.emit_prim(r2, P::Abs, &[ps2[0]], fact_iv(0, 1000), sp)?;
     let (_, cs_div) = mb.emit_prim(r2, P::Div, &[cs_abs, k5], fact_iv(0, 200), sp)?;
-    let (_, cs_sum) = mb.emit_prim(r2, P::Add, &[cs_abs, cs_div], fact_iv(0, 1200), sp)?;
+    let (_, cs_mod) = mb.emit_prim(r2, P::Mod, &[cs_abs, k5], fact_iv(0, 4), sp)?;
+    let (_, cs_shr1) = mb.emit_prim(r2, P::Shr, &[cs_abs, k1_cs], fact_iv(0, 500), sp)?;
+    let (_, cs_shr2) = mb.emit_prim(r2, P::Shr, &[cs_shr1, k1_cs], fact_iv(0, 250), sp)?;
+    let (_, cs_s1) = mb.emit_prim(r2, P::Add, &[cs_abs, cs_div], fact_iv(0, 1200), sp)?;
+    let (_, cs_s2) = mb.emit_prim(r2, P::Add, &[cs_s1, cs_mod], fact_iv(0, 1204), sp)?;
+    let (_, cs_sum) = mb.emit_prim(r2, P::Add, &[cs_s2, cs_shr2], fact_iv(0, 1500), sp)?;
     mb.set_region_results(r2, &[cs_sum])?;
 
     let m = mb.finish();
@@ -211,7 +218,7 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
     assert_eq!(got1, expected1);
 
     let got2 = compile_and_run_i64(&m, atoms, f2_name, &[-27])?;
-    assert_eq!(got2, 27 + 5);
+    assert_eq!(got2, 27 + 5 + 2 + (27 >> 2));
     Ok(())
 }
 

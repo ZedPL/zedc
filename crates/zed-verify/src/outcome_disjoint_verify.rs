@@ -317,26 +317,25 @@ fn resolve_parent(
 
 fn find_dismantled_shell_agg(ctx: &VerifyCtx<'_>, value: ValueId) -> Option<ValueId> {
     let breg = ctx.module.regions.get(ctx.body)?;
-    for &bnid in &breg.nodes {
-        let Some(nops) = ctx.rc.node(bnid) else {
-            continue;
-        };
-        for &op in &nops.pre {
-            if let RcOp::DismantleTake { agg, dst, .. } = op
-                && dst == value
-                && ctx
-                    .module
-                    .values
-                    .get(agg)
-                    .is_some_and(|d| d.region != ctx.body)
-                && !ctx.rc.moved_outer_values(ctx.eh_nid).contains(&agg)
-                && !ctx.eh_inputs.contains(&agg)
+    breg.nodes
+        .iter()
+        .filter_map(|&bnid| ctx.rc.node(bnid))
+        .flat_map(|nops| nops.pre.iter().copied())
+        .find_map(|op| match op {
+            RcOp::DismantleTake { agg, dst, .. }
+                if dst == value
+                    && ctx
+                        .module
+                        .values
+                        .get(agg)
+                        .is_some_and(|d| d.region != ctx.body)
+                    && !ctx.rc.moved_outer_values(ctx.eh_nid).contains(&agg)
+                    && !ctx.eh_inputs.contains(&agg) =>
             {
-                return Some(agg);
+                Some(agg)
             }
-        }
-    }
-    None
+            _ => None,
+        })
 }
 
 fn is_duped(rc: &ModuleRcPlan, nid: NodeId, v: ValueId) -> bool {
