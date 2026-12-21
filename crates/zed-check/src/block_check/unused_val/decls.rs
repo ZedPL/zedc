@@ -154,6 +154,13 @@ pub(super) fn handle_stmt_decl(
             body,
             tests,
             ..
+        }
+        | Decl::Method {
+            name,
+            params,
+            body,
+            tests,
+            ..
         } => handle_local_fn(
             ctx, did, *name, params, *body, tests, stmt_span, dspan, owner, depth,
         ),

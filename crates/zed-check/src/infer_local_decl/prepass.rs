@@ -258,3 +258,14 @@ pub(super) fn push_contract_annot_steps(
         }
     }
 }
+
+pub(super) fn def_fn_param_tys(
+    sigs: &zed_hash::FastHashMap<DefId, FnSig>,
+    d: DefId,
+    fallback: &[TypeId],
+) -> Vec<TypeId> {
+    sigs.get(&d).filter(|s| s.is_method).map_or_else(
+        || fallback.to_vec(),
+        |s| s.params.iter().map(|p| p.ty).collect(),
+    )
+}
