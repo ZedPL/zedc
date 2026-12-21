@@ -1,0 +1,458 @@
+//! Extended zero-buffer fused quantized GEMM (`Q4_0`/`Q8_0`/`f32`) and on-the-fly IEEE-754 `f16` (`u16`)
+//! GEMV/GEMM micro-kernels.
+//!
+//! Mirrors: crates/zed-opt/src/quant_gemm_fuse/fused_ext.rs (`f16_to_f32`, `f16_to_f64`, `f32_to_f16`,
+//! `quant_gemm_fused_nt_into`, `quant_gemm_fused_into`, `quant_gemm_reference`, `quant_gemv_f32_fused_into`,
+//! `quant_gemv_f32_reference`, `f16_gemv_fused_into`, `f16_gemv_reference`, and `f16_gemm_fused_into`).
+//!
+//! ## Invariants
+//! - `f16_to_f32_bits` and `f32_bits_to_f16` implement exact IEEE-754 binary16 <-> binary32 conversion with
+//!   round-to-nearest-even and zero lookup tables.
+//! - All `_into` kernels update caller-owned output buffers in place via bounds-checked Perceus `RC=1`
+//!   setters (`set_f64` / `set_f32`) without materializing intermediate dense dequantization buffers.
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_f64};
+import opt.fold_plan_exec_neumaier.{fill_f64s, get_f64, set_f64};
+import zir.ml_kernel.{QuantKernelPlan, quant_codec_extract};
+
+/// Bit-layout constants for IEEE-754 binary16 (`f16`) and binary32 (`f32`) codecs.
+local F16_BITS = {
+    #signMask -> 0x8000,
+    #expShift -> 10,
+    #expMask -> 0x1F,
+    #fracMask -> 0x03FF,
+    #infExp -> 0x1F,
+    #infBits -> 0x7C00,
+    #qnanBits -> 0x7E00,
+    #f32Inf -> 0x7F800000,
+    #f32Qnan -> 0x7FC00000,
+    #f32Implicit -> 0x00800000,
+    #f32FracMask -> 0x007FFFFF,
+    #f32ExpMask -> 0xFF,
+    #f32ExpShift -> 23,
+    #f32RoundMask -> 0x1FFF,
+    #f32HalfBit -> 0x1000,
+    #biasDiff -> 112,
+};
+
+/// Structural view of a row-major block-quantized matrix operand (compatible with `QuantOperand`).
+type QuantOperandView = {
+    words: [int],
+    scales: [f64],
+    super_scales: [f64],
+    lut: [f64],
+    rows: int,
+    cols: int,
+};
+
+/// Reads an `f32` element at [idx] from [xs], returning `0.0` when out of bounds.
+local get_f32(xs: [f32], idx: int) -> f32 = if idx >= 0 && idx < xs.len { xs[idx] } else { f32(0.0) };
+
+/// Bounds-guarded Perceus `RC=1` `[f32]` setter.
+local set_f32(xs: [f32], idx: int, val: f32) -> [f32] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, val)
+} else { xs };
+
+/// Reads a `u16` bit-pattern element at [idx] from [xs], returning `0` when out of bounds.
+local get_u16(xs: [int], idx: int) -> int[0..=65535] = if idx >= 0 && idx < xs.len {
+    bitAnd(xs[idx], 0xFFFF)
+} else { 0 };
+
+/// Reads scale element at block index `g div blk` (or `0` when `blk <= 0`).
+local scale_at(xs: [f64], blk: int, g: int) -> f64 {
+    idx = if blk <= 0 then 0 else g div blk;
+    get_f64(xs, idx, 0.0)
+}
+
+/// Combined scale of global element [g], computed as `super * sub` for two-level scales.
+local op_scale(op: QuantOperandView, plan: QuantKernelPlan, g: int) -> f64 = if plan.super_block == 0 {
+    scale_at(op.scales, plan.block, g)
+} else { scale_at(op.super_scales, plan.super_block, g) * scale_at(op.scales, plan.block, g) };
+
+/// Dequantized code value of global element [g] before scaling.
+local op_decode(op: QuantOperandView, plan: QuantKernelPlan, g: int) -> f64 {
+    code = quant_codec_extract(plan.codec, op.words, g);
+    if plan.codec.lut then get_f64(op.lut, code, 0.0) else f64(code)
+}
+
+/// Counts normalization left-shift `1..=10` for a nonzero 10-bit `f16` subnormal significand [frac].
+local f16_subnormal_shift(frac: int[1..=1023]) -> int[1..=10] {
+    s = loop {
+        initial cur = frac;
+        initial .shift = 1;
+        while cur < 512 && shift < 10;
+        cur' = shl(cur, 1);
+        shift' = shift + 1;
+    }.shift;
+    max(1, min(10, s))
+}
+
+/// Decodes an IEEE-754 binary16 (`f16`) bit pattern [bits] into its exact IEEE-754 `f32` `u32` bit pattern.
+///
+/// ## Params
+/// - [bits]: 16-bit IEEE-754 half-precision bit pattern (`0..=65535`).
+f16_to_f32_bits(bits: int[0..=65535]) -> int {
+    sign = shl(bitAnd(bits, F16_BITS[#signMask]), 16);
+    exp = bitAnd(shr(bits, F16_BITS[#expShift]), F16_BITS[#expMask]);
+    frac = bitAnd(bits, F16_BITS[#fracMask]);
+    if exp == 0 {
+        if frac == 0 { sign } else {
+            shift = f16_subnormal_shift(frac);
+            norm_frac = bitAnd(shl(frac, shift), F16_BITS[#fracMask]);
+            norm_exp = shl(127 - 14 - shift, F16_BITS[#f32ExpShift]);
+            bitOr(bitOr(sign, norm_exp), shl(norm_frac, 13))
+        }
+    } else if exp == F16_BITS[#infExp] {
+        if frac == 0 { bitOr(sign, F16_BITS[#f32Inf]) } else {
+            bitOr(bitOr(sign, F16_BITS[#f32Qnan]), shl(frac, 13))
+        }
+    } else { bitOr(bitOr(sign, shl(exp + F16_BITS[#biasDiff], F16_BITS[#f32ExpShift])), shl(frac, 13)) }
+}
+
+/// Decodes an IEEE-754 binary16 (`f16`) bit pattern [bits] into an exact `f64` (`f16_to_f64`).
+///
+/// ## Params
+/// - [bits]: 16-bit IEEE-754 half-precision bit pattern (`0..=65535`).
+f16_to_f64(bits: int[0..=65535]) -> f64 = canon_f32_to_f64(canon_f32_from_bits(f16_to_f32_bits(bits)));
+
+/// Decodes an IEEE-754 binary16 (`f16`) bit pattern [bits] into an exact `f32` (`f16_to_f32`).
+///
+/// ## Params
+/// - [bits]: 16-bit IEEE-754 half-precision bit pattern (`0..=65535`).
+f16_to_f32(bits: int[0..=65535]) -> f32 = f32(f16_to_f64(bits));
+
+/// Encodes an IEEE-754 `f32` `u32` bit pattern [bits] into binary16 (`f16`) with round-to-nearest-even
+/// (`f32_to_f16`).
+///
+/// ## Params
+/// - [bits]: 32-bit IEEE-754 single-precision bit pattern.
+f32_bits_to_f16(bits: int) -> int[0..=65535] {
+    sign = bitAnd(shr(bits, 16), F16_BITS[#signMask]);
+    exp = bitAnd(shr(bits, F16_BITS[#f32ExpShift]), F16_BITS[#f32ExpMask]);
+    frac = bitAnd(bits, F16_BITS[#f32FracMask]);
+    if exp == F16_BITS[#f32ExpMask] {
+        if frac == 0 { bitOr(sign, F16_BITS[#infBits]) } else {
+            bitOr(bitOr(sign, F16_BITS[#qnanBits]), bitAnd(shr(frac, 13), F16_BITS[#fracMask]))
+        }
+    } else {
+        half_exp = exp - F16_BITS[#biasDiff];
+        if half_exp >= F16_BITS[#infExp] { bitOr(sign, F16_BITS[#infBits]) } else if half_exp <= 0 {
+            if half_exp < -10 { sign } else {
+                mant = bitOr(frac, F16_BITS[#f32Implicit]);
+                shift = 14 - half_exp;
+                half = shl(1, shift - 1);
+                rounded = mant + half - 1 + bitAnd(shr(mant, shift), 1);
+                bitOr(sign, bitAnd(shr(rounded, shift), 0x7FFF))
+            }
+        } else {
+            round_bit = bitAnd(frac, F16_BITS[#f32RoundMask]) + bitAnd(shr(frac, 13), 1);
+            inc = if round_bit > F16_BITS[#f32HalfBit] then 1 else 0;
+            rounded = shr(frac, 13) + inc;
+            out_exp = half_exp + shr(rounded, 10);
+            if out_exp >= F16_BITS[#infExp] { bitOr(sign, F16_BITS[#infBits]) } else {
+                bitOr(
+                    bitOr(sign, shl(bitAnd(out_exp, F16_BITS[#expMask]), F16_BITS[#expShift])),
+                    bitAnd(rounded, F16_BITS[#fracMask]),
+                )
+            }
+        }
+    }
+}
+
+/// Evaluates one fused quantized row [r] dot product against activation slice `b_cols[x_lo..x_lo+cols]`.
+local fused_row_at_offset(
+    plan: QuantKernelPlan,
+    op: QuantOperandView,
+    b_cols: [f64],
+    x_lo: int,
+    r: int,
+) -> f64 {
+    block = max(1, if plan.block <= 0 then op.cols else plan.block);
+    blocks = if op.cols <= 0 then 0 else (op.cols + block - 1) div block;
+    base = r * op.cols;
+    sb = plan.super_block;
+    aligned = plan.block <= 0 || base mod block == 0 && (sb <= 0 || base mod sb == 0 && sb mod block == 0);
+    loop blk_idx {
+        initial .acc = 0.0;
+        while blk_idx < blocks;
+        col_lo = blk_idx * block;
+        col_hi = min(col_lo + block, op.cols);
+        s_hoisted = if aligned then op_scale(op, plan, base + col_lo) else 0.0;
+        acc' = loop k {
+            initial .a = acc;
+            while k < col_hi;
+            s = if aligned then s_hoisted else op_scale(op, plan, base + k);
+            w = s * op_decode(op, plan, base + k);
+            a' = a + w * get_f64(b_cols, x_lo + k, 0.0);
+        }.a;
+    }.acc
+}
+
+/// Zero-allocation fused quantized GEMM (`C[m x n] = W_quant[m x k] * B_col_major[n x k]^T`) writing into
+/// [out0] (`quant_gemm_fused_nt_into`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [b_cols]: Column-major activation matrix (`n` contiguous columns of length `op.cols`).
+/// - [n]: Number of output columns.
+/// - [out0]: Caller-owned output buffer (`length >= op.rows * n`).
+quant_gemm_fused_nt_into(
+    plan: QuantKernelPlan,
+    op: QuantOperandView,
+    b_cols: [f64],
+    n: int,
+    out0: [f64],
+) -> [f64] = loop r {
+    initial .out = out0;
+    while r < op.rows;
+    out_row = r * n;
+    out' = loop c {
+        initial .cur = out;
+        while c < n;
+        val = fused_row_at_offset(plan, op, b_cols, c * op.cols, r);
+        cur' = set_f64(cur, out_row + c, val);
+    }.cur;
+}.out;
+
+/// Accumulates `out[out_base + j] += w * b[b_base + j]` across `j in 0..<n` in place (`RC=1`).
+local axpy_f64_row(out0: [f64], out_base: int, b: [f64], b_base: int, n: int, w: f64) -> [f64] = if n > 0
+    && b_base >= 0
+    && b_base + n <= b.len
+    && out_base >= 0
+    && out_base + n <= out0.len {
+    loop j {
+        initial .out = out0;
+        while j < n;
+        cur = get_f64(out, out_base + j, 0.0);
+        out' = set_f64(out, out_base + j, cur + w * get_f64(b, b_base + j, 0.0));
+    }.out
+} else { out0 };
+
+/// Zero-allocation fused quantized GEMM (`C[m x n] = W_quant[m x k] * B[k x n]`) writing into [out0]
+/// (`quant_gemm_fused_into`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [b]: Row-major activation matrix (`op.cols x n`).
+/// - [n]: Number of output columns.
+/// - [out0]: Caller-owned output buffer.
+quant_gemm_fused_into(plan: QuantKernelPlan, op: QuantOperandView, b: [f64], n: int, out0: [f64]) -> [f64] {
+    total_out = min(out0.len, max(0, op.rows) * max(0, n));
+    zeroed = loop i {
+        initial .z = out0;
+        while i < total_out;
+        z' = set_f64(z, i, 0.0);
+    }.z;
+    block = max(1, if plan.block <= 0 then op.cols else plan.block);
+    blocks = if op.cols <= 0 then 0 else (op.cols + block - 1) div block;
+    sb = plan.super_block;
+    loop r {
+        initial .out = zeroed;
+        while r < op.rows;
+        base = r * op.cols;
+        out_base = r * n;
+        aligned = plan.block <= 0
+            || base mod block == 0 && (sb <= 0 || base mod sb == 0 && sb mod block == 0);
+        out' = loop blk_idx {
+            initial .cur = out;
+            while blk_idx < blocks;
+            col_lo = blk_idx * block;
+            col_hi = min(col_lo + block, op.cols);
+            s_hoisted = if aligned then op_scale(op, plan, base + col_lo) else 0.0;
+            cur' = loop k {
+                initial .m = cur;
+                while k < col_hi;
+                s = if aligned then s_hoisted else op_scale(op, plan, base + k);
+                w = s * op_decode(op, plan, base + k);
+                m' = axpy_f64_row(m, out_base, b, k * n, n, w);
+            }.m;
+        }.cur;
+    }.out
+}
+
+/// Unfused scalar GEMM reference (`C[m x n] = W_quant[m x k] * B[k x n]`): materializes the full `O(m * k)`
+/// dense `f64` matrix before multiplying (`quant_gemm_reference`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [b]: Row-major activation matrix (`op.cols x n`).
+/// - [n]: Number of output columns.
+quant_gemm_reference(plan: QuantKernelPlan, op: QuantOperandView, b: [f64], n: int) -> [f64] {
+    total_w = max(0, op.rows) * max(0, op.cols);
+    dense = loop g {
+        initial .d: [f64] = [];
+        while g < total_w;
+        d*.push(op_scale(op, plan, g) * op_decode(op, plan, g));
+    }.d;
+    init_out = fill_f64s(max(0, op.rows) * max(0, n), 0.0);
+    loop r {
+        initial .out = init_out;
+        while r < op.rows;
+        out_base = r * n;
+        out' = loop k {
+            initial .cur = out;
+            while k < op.cols;
+            w = get_f64(dense, r * op.cols + k, 0.0);
+            cur' = axpy_f64_row(cur, out_base, b, k * n, n, w);
+        }.cur;
+    }.out
+}
+
+/// Zero-allocation fused quantized `f32` GEMV writing directly into [out0] (`quant_gemv_f32_fused_into`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [x]: `f32` input activation vector.
+/// - [out0]: Caller-owned `f32` output buffer (`length >= op.rows`).
+quant_gemv_f32_fused_into(plan: QuantKernelPlan, op: QuantOperandView, x: [f32], out0: [f32]) -> [f32] {
+    block = max(1, if plan.block <= 0 then op.cols else plan.block);
+    blocks = if op.cols <= 0 then 0 else (op.cols + block - 1) div block;
+    n_rows = min(op.rows, out0.len);
+    loop r {
+        initial .out = out0;
+        while r < n_rows;
+        base = r * op.cols;
+        row_acc = loop blk_idx {
+            initial .acc = f32(0.0);
+            while blk_idx < blocks;
+            col_lo = blk_idx * block;
+            col_len = min(block, max(0, op.cols - col_lo));
+            start = base + col_lo;
+            acc' = loop l {
+                initial .a = acc;
+                while l < col_len;
+                sl = f32(op_scale(op, plan, start + l));
+                dl = f32(op_decode(op, plan, start + l));
+                xv = get_f32(x, col_lo + l);
+                a' = a + sl * dl * xv;
+            }.a;
+        }.acc;
+        out' = set_f32(out, r, row_acc);
+    }.out
+}
+
+/// Unfused `f32` quantized GEMV reference materializing the full `O(rows * cols)` `f32` buffer
+/// (`quant_gemv_f32_reference`).
+///
+/// ## Params
+/// - [plan]: Lowered `QuantKernelPlan`.
+/// - [op]: Quantized matrix operand.
+/// - [x]: `f32` input activation vector.
+quant_gemv_f32_reference(plan: QuantKernelPlan, op: QuantOperandView, x: [f32]) -> [f32] {
+    total = max(0, op.rows) * max(0, op.cols);
+    dense = loop g {
+        initial .d: [f32] = [];
+        while g < total;
+        d*.push(f32(op_scale(op, plan, g)) * f32(op_decode(op, plan, g)));
+    }.d;
+    loop r {
+        initial .ys: [f32] = [];
+        while r < op.rows;
+        base = r * op.cols;
+        n = min(op.cols, x.len);
+        dot = loop c {
+            initial .acc = f32(0.0);
+            while c < n;
+            acc' = acc + get_f32(dense, base + c) * get_f32(x, c);
+        }.acc;
+        ys*.push(dot);
+    }.ys
+}
+
+/// Zero-allocation on-the-fly `f16` (`u16`) GEMV decoding each weight in registers and accumulating into
+/// [out0] (`f16_gemv_fused_into`).
+///
+/// ## Params
+/// - [w_f16]: Row-major `f16` bit patterns (`0..=65535`).
+/// - [rows]: Row count.
+/// - [cols]: Column count.
+/// - [x]: `f32` input activation vector.
+/// - [out0]: Caller-owned `f32` output buffer.
+f16_gemv_fused_into(w_f16: [int], rows: int, cols: int, x: [f32], out0: [f32]) -> [f32] {
+    n_rows = min(rows, out0.len);
+    loop r {
+        initial .out = out0;
+        while r < n_rows;
+        lo = r * cols;
+        n = min(cols, x.len);
+        dot = loop c {
+            initial .acc = f32(0.0);
+            while c < n;
+            acc' = acc + f16_to_f32(get_u16(w_f16, lo + c)) * get_f32(x, c);
+        }.acc;
+        out' = set_f32(out, r, dot);
+    }.out
+}
+
+/// Unfused `f16` GEMV reference materializing the full `O(rows * cols)` `f32` buffer (`f16_gemv_reference`).
+///
+/// ## Params
+/// - [w_f16]: Row-major `f16` bit patterns (`0..=65535`).
+/// - [rows]: Row count.
+/// - [cols]: Column count.
+/// - [x]: `f32` input activation vector.
+f16_gemv_reference(w_f16: [int], rows: int, cols: int, x: [f32]) -> [f32] {
+    total = min(w_f16.len, max(0, rows) * max(0, cols));
+    dense = loop i {
+        initial .d: [f32] = [];
+        while i < total;
+        d*.push(f16_to_f32(get_u16(w_f16, i)));
+    }.d;
+    loop r {
+        initial .ys: [f32] = [];
+        while r < rows;
+        lo = r * cols;
+        n = min(cols, x.len);
+        dot = loop c {
+            initial .acc = f32(0.0);
+            while c < n;
+            acc' = acc + get_f32(dense, lo + c) * get_f32(x, c);
+        }.acc;
+        ys*.push(dot);
+    }.ys
+}
+
+/// Zero-allocation on-the-fly `f16` (`u16`) GEMM (`C[m x n] = W_f16[m x k] * B[k x n]`) writing into [out0]
+/// (`f16_gemm_fused_into`).
+///
+/// ## Params
+/// - [w_f16]: Row-major `f16` bit patterns (`m x k`).
+/// - [b]: Row-major `f32` activation matrix (`k x n`).
+/// - [m]: Output row count.
+/// - [n]: Output column count.
+/// - [k]: Inner reduction dimension.
+/// - [out0]: Caller-owned `f32` output buffer (`length >= m * n`).
+f16_gemm_fused_into(w_f16: [int], b: [f32], m: int, n: int, k: int, out0: [f32]) -> [f32] {
+    total = min(out0.len, max(0, m) * max(0, n));
+    zeroed = loop i {
+        initial .z = out0;
+        while i < total;
+        z' = set_f32(z, i, f32(0.0));
+    }.z;
+    loop r {
+        initial .out = zeroed;
+        while r < m;
+        w_base = r * k;
+        c_base = r * n;
+        out' = loop kk {
+            initial .cur = out;
+            while kk < k;
+            wf = if w_base + kk >= 0 && w_base + kk < w_f16.len {
+                f16_to_f32(get_u16(w_f16, w_base + kk))
+            } else { f32(0.0) };
+            b_base = kk * n;
+            cur' = if n > 0 && b_base >= 0 && b_base + n <= b.len && c_base >= 0 && c_base + n <= cur.len {
+                loop j {
+                    initial .c_row = cur;
+                    while j < n;
+                    prev = get_f32(c_row, c_base + j);
+                    c_row' = set_f32(c_row, c_base + j, prev + wf * get_f32(b, b_base + j));
+                }.c_row
+            } else { cur };
+        }.cur;
+    }.out
+}
