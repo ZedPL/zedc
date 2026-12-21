@@ -327,22 +327,24 @@ fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
     let (_, s3) = mb.emit_prim(r4, P::Add, &[s2, mask_l], fsgn.clone(), sp)?;
     mb.set_region_results(r4, &[s3])?;
 
-    // Function 5: BitNot involution/complements, unbounded-int fallbacks (`d == -1`, `Neg`, `Abs`,
-    // `Shl`, `Add`/`Sub`), bit reassoc misses, shift-combine misses, and cryptosafe static cmp skip.
+    // Function 5: BitNot involution/complements, `i64::MIN..=0` unboxed overflow fallbacks
+    // (`d == -1`, `Neg`, `Abs`, `Shl`, `Add`/`Sub`), bit reassoc (`BitOr 0`, `BitXor -1`), shift misses.
     let f_ext = it.intern("bitnot_and_fallbacks");
     let fi_unb = EdgeFact::typed(ZirType::Int);
+    let f_min = fact_iv(i64::MIN, 0);
     let (_, r5, p5) = mb.begin_function(
         f_ext,
         &[
             ParamSpec::new(fpos.clone()),
             ParamSpec::new(fsgn.clone()),
-            ParamSpec::new(fi_unb.clone()),
+            ParamSpec::new(f_min),
         ],
         true,
         sp,
     )?;
     let (bx, bz, bu) = (p5[0], p5[1], p5[2]);
     let (_, km1_5) = mb.emit_const(r5, ConstVal::Int(Int::from(-1i64)), fact_iv(-1, -1), sp)?;
+    let (_, km6_5) = mb.emit_const(r5, ConstVal::Int(Int::from(-6i64)), fact_iv(-6, -6), sp)?;
     let (_, k0_5) = mb.emit_const(r5, ConstVal::Int(Int::from(0i64)), fact_iv(0, 0), sp)?;
     let (_, k1_5) = mb.emit_const(r5, ConstVal::Int(Int::from(1i64)), fact_iv(1, 1), sp)?;
     let (_, k2_5) = mb.emit_const(r5, ConstVal::Int(Int::from(2i64)), fact_iv(2, 2), sp)?;
@@ -359,19 +361,22 @@ fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
     let (_, and_bn) = mb.emit_prim(r5, P::BitAnd, &[bx, bn1], fpos.clone(), sp)?;
     let (_, or_bn) = mb.emit_prim(r5, P::BitOr, &[bn1, bx], fsgn.clone(), sp)?;
     let (_, xor_bn) = mb.emit_prim(r5, P::BitXor, &[bx, bn1], fsgn.clone(), sp)?;
-    // Bit reassoc misses (`iop != op`, no inner const, xor combined == 0).
+    // Bit reassoc hits & misses: `(z | 0) | 0`, `(z ^ 5) ^ -6` -> bnot, `iop != op`, no inner const.
+    let (_, z_or0a) = mb.emit_prim(r5, P::BitOr, &[bz, k0_5], fsgn.clone(), sp)?;
+    let (_, z_or0b) = mb.emit_prim(r5, P::BitOr, &[z_or0a, k0_5], fsgn.clone(), sp)?;
+    let (_, z_x5) = mb.emit_prim(r5, P::BitXor, &[bz, k5_5], fsgn.clone(), sp)?;
+    let (_, z_xm1) = mb.emit_prim(r5, P::BitXor, &[z_x5, km6_5], fsgn.clone(), sp)?;
+    let (_, z_x0) = mb.emit_prim(r5, P::BitXor, &[z_x5, k5_5], fsgn.clone(), sp)?;
     let (_, or_1) = mb.emit_prim(r5, P::BitOr, &[bz, k1_5], fsgn.clone(), sp)?;
     let (_, miss_iop) = mb.emit_prim(r5, P::BitAnd, &[or_1, k2_5], fsgn.clone(), sp)?;
     let (_, xy_and) = mb.emit_prim(r5, P::BitAnd, &[bx, bz], fsgn.clone(), sp)?;
     let (_, miss_noc) = mb.emit_prim(r5, P::BitAnd, &[xy_and, k2_5], fsgn.clone(), sp)?;
-    let (_, z_x5) = mb.emit_prim(r5, P::BitXor, &[bz, k5_5], fsgn.clone(), sp)?;
-    let (_, z_x0) = mb.emit_prim(r5, P::BitXor, &[z_x5, k5_5], fsgn.clone(), sp)?;
     // Shift combine misses (`iop != op`, `combine_shift_amounts == None`).
     let (_, shl_1) = mb.emit_prim(r5, P::Shl, &[bx, k1_5], fact_iv(0, 64), sp)?;
     let (_, sh_miss1) = mb.emit_prim(r5, P::Shr, &[shl_1, k1_5], fpos.clone(), sp)?;
     let (_, shr_40) = mb.emit_prim(r5, P::Shr, &[bz, k40_5], fsgn.clone(), sp)?;
     let (_, sh_miss2) = mb.emit_prim(r5, P::Shr, &[shr_40, k30_5], fsgn.clone(), sp)?;
-    // Arith misses: `(bx + bz) - k5`, `bx - bz` (non-Add LHS), unbounded `Div(-1)`/`Neg`/`Abs`/`Shl`.
+    // Arith misses + unboxed `i64::MIN..=0` overflow fallbacks (`Div(-1)`, `Neg`, `Abs`, `Shl`).
     let (_, add_xz) = mb.emit_prim(r5, P::Add, &[bx, bz], fsgn.clone(), sp)?;
     let (_, sub_miss1) = mb.emit_prim(r5, P::Sub, &[add_xz, k5_5], fsgn.clone(), sp)?;
     let (_, sub_miss2) = mb.emit_prim(r5, P::Sub, &[bx, bz], fsgn.clone(), sp)?;
@@ -394,8 +399,8 @@ fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
 
     let mut acc5 = bn2;
     for t in [
-        bn_xr, bn_xl, and_bn, or_bn, xor_bn, miss_iop, miss_noc, z_x0, sh_miss1, sh_miss2,
-        sub_miss1, sub_miss2, u_div_m1, u_neg, u_abs, u_shl2, u_add_neg,
+        bn_xr, bn_xl, and_bn, or_bn, xor_bn, z_or0b, z_xm1, miss_iop, miss_noc, z_x0, sh_miss1,
+        sh_miss2, sub_miss1, sub_miss2, u_div_m1, u_neg, u_abs, u_shl2, u_add_neg,
     ] {
         acc5 = mb.emit_prim(r5, P::Add, &[acc5, t], fi_unb.clone(), sp)?.1;
     }
@@ -433,6 +438,7 @@ fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let a10 = OwnedWord::int(10);
     let a6 = OwnedWord::int(6);
+    let am6 = OwnedWord::int(-6);
     let am9 = OwnedWord::int(-9);
     let o_d0 = jit.call_by_name_owned(f_div0, &mut ctx, &[&a10])?;
     assert_eq!(o_d0.as_atom(), Some(atoms.div_by_zero));
@@ -445,11 +451,11 @@ fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
         o_r.as_int(),
         Some((-9 & 5 & 3) + (-9 | 5 | 6) + (-9 ^ 5 ^ 6) + 10)
     );
-    let o_e = jit.call_by_name_owned(f_ext, &mut ctx, &[&a10, &am9, &a6])?;
+    let o_e = jit.call_by_name_owned(f_ext, &mut ctx, &[&a10, &am9, &am6])?;
     assert!(o_e.as_int().is_some());
     let o_cs = jit.call_by_name_owned(f_cs2, &mut ctx, &[&a10])?;
     assert_eq!(o_cs.as_bool(), Some(true));
-    for w in [a10, a6, am9, o_d0, o_mn, o_c, o_r, o_e, o_cs] {
+    for w in [a10, a6, am6, am9, o_d0, o_mn, o_c, o_r, o_e, o_cs] {
         ctx.heap.release(w)?;
     }
     assert_eq!(ctx.heap.live_objects(), 0);

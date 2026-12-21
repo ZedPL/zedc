@@ -53,7 +53,7 @@ loops_acc(n: int[1..=2000], u: int[1..=100]) -> int {
   loop k {
     initial total = 0;
     while k < a.len;
-    v = a[k] else #outOfBounds -> 0;
+    v = a[k];
     total' = total + v;
     total'
   }
@@ -76,22 +76,22 @@ lev_pair(a: [int], b: [int]) -> int {
     final_row = loop i {
       initial .row: [int] = init_row;
       while i < m;
-      ai = a[i] else #outOfBounds -> 0;
+      ai = a[i];
       next = loop j {
         initial .out: [int] = [i + 1];
         initial .left: int = i + 1;
         while j < n;
-        bj = b[j] else #outOfBounds -> 0;
+        bj = b[j];
         cost = if ai == bj then 0 else 1;
-        diag = row[j] else #outOfBounds -> 0;
-        up = row[j + 1] else #outOfBounds -> 0;
+        diag = row[j] else #outOfBounds -> @sentinel 0;
+        up = row[j + 1] else #outOfBounds -> @sentinel 0;
         v = min(min(up + 1, left + 1), diag + cost);
         left' = v;
         out' = out.push(v);
       };
       row' = next.out;
     }.row;
-    final_row[n] else #outOfBounds -> 0
+    final_row[n] else #outOfBounds -> @sentinel 0
   }
 }
 main() -> int = lev_pair([1, 2, 3, 4, 2, 1, 3, 2], [1, 3, 2, 4, 4, 1, 2, 3]);
@@ -109,8 +109,8 @@ f64_seed_scan(n: int[1..=256]) -> int {
   ys = loop j {
     initial .b: [f64] = [2.0];
     while j < n;
-    v = xs[j] else #outOfBounds -> 0.0;
-    u = xs[j + 1] else #outOfBounds -> 0.0;
+    v = xs[j] else #outOfBounds -> @sentinel 0.0;
+    u = xs[j + 1] else #outOfBounds -> @sentinel 0.0;
     b' = b.push(v + u);
   }.b;
   ys.len
@@ -143,13 +143,13 @@ dp_row(n: int[1..=65536]) -> int {
     initial .out: [int] = [1];
     initial .left: int = 1;
     while j < n;
-    diag = row[j] else #outOfBounds -> 0;
-    up = row[j + 1] else #outOfBounds -> 0;
+    diag = row[j] else #outOfBounds -> @sentinel 0;
+    up = row[j + 1] else #outOfBounds -> @sentinel 0;
     v = min(min(up + 1, left + 1), diag + (j mod 2));
     left' = v;
     out' = out.push(v);
   };
-  next.out[n] else #outOfBounds -> 0
+  next.out[n] else #outOfBounds -> @sentinel 0
 }
 main() -> int = dp_row(16);
 "#;

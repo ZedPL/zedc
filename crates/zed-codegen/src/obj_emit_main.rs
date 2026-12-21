@@ -132,7 +132,10 @@ fn append_grant_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), CodegenEr
 
 fn zir_type_is_slim_scalar(ty: &ZirType) -> bool {
     match ty {
-        ZirType::Unit | ZirType::Bool | ZirType::Int | ZirType::F64 | ZirType::Atom(_) => true,
+        // `ZirType::Atom(_)` can carry heap-allocated `ObjTag::AtomPayload` values (e.g.
+        // `#errs(Map(..))`, `#ok(v)`), which `zed_aot_run_pure_imm` cannot format; bare
+        // constant atoms (`ConstVal::Atom`) still take the slim path via the const check below.
+        ZirType::Unit | ZirType::Bool | ZirType::Int | ZirType::F64 => true,
         ZirType::Union(alts) => !alts.is_empty() && alts.iter().all(zir_type_is_slim_scalar),
         _ => false,
     }

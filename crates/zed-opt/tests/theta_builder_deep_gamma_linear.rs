@@ -358,5 +358,93 @@ fn theta_builder_negative_controls_reject_gamma_input_else_leak_dup_result_and_m
             0
         );
     }
+
+    // Case 7: ElseHandle body with a node reading `tps[0]` (hits `region_uses_any` node loop -> true),
+    // plus an ElseHandle body with a nested Gamma NOT touching `tps[0]` (hits `push_child_regions` + false).
+    {
+        let mut it = Interner::new();
+        let mut b = ModuleBuilder::new();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let bool_f7 = EdgeFact::typed(ZirType::Bool);
+        let str_f7 = EdgeFact::typed(ZirType::Str);
+        let (fid, rid, ps) = b.begin_function(
+            it.intern("main"),
+            &[ParamSpec::new(bool_f7.clone())],
+            true,
+            sp,
+        )?;
+        b.set_entry(fid);
+        let (_, emp) = b.emit_const(rid, ConstVal::Str(String::new()), str_f7.clone(), sp)?;
+        let (_, z0) = b.emit_const(rid, ConstVal::Int(0.into()), int_f.clone(), sp)?;
+        // Subcase 7a: ElseBody has node `StrByteLen(tps[0])` (result does not return `tps[0]`).
+        let (tb1, tps1) =
+            b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f7.clone())])?;
+        let (eb1, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        let (_, blen) = b.emit_prim(eb1, PrimOp::StrByteLen, &[tps1[0]], int_f.clone(), sp)?;
+        b.set_region_results(eb1, &[blen])?;
+        let (_, _eo1) =
+            b.emit_else_handle(tb1, eb1, &[], None, &[], std::slice::from_ref(&int_f), sp)?;
+        let (_, ch1) = b.emit_const(tb1, ConstVal::Str("a".into()), str_f7.clone(), sp)?;
+        let (_, ap1) = b.emit_prim(tb1, PrimOp::SeqConcat, &[tps1[0], ch1], str_f7.clone(), sp)?;
+        let (_, c1) = b.emit_const(tb1, ConstVal::Bool(false), bool_f7.clone(), sp)?;
+        b.set_region_results(tb1, &[c1, ap1])?;
+        let (_, _t1) = b.emit_theta(rid, tb1, &[emp], std::slice::from_ref(&str_f7), sp)?;
+
+        // Subcase 7b: ElseBody contains nested Gamma NOT referencing `tps[0]` -> fusion SUCCEEDS!
+        let (tb2, tps2) =
+            b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f7.clone())])?;
+        let (eb2, _) = b.create_region(RegionKind::ElseBody, &[])?;
+        let (g0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(g0, &[z0])?;
+        let (g1, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(g1, &[z0])?;
+        let (_, go2) =
+            b.emit_gamma(eb2, ps[0], &[], &[g0, g1], std::slice::from_ref(&int_f), sp)?;
+        b.set_region_results(eb2, &[go2[0]])?;
+        let (_, _eo2) =
+            b.emit_else_handle(tb2, eb2, &[], None, &[], std::slice::from_ref(&int_f), sp)?;
+        let (_, ch2) = b.emit_const(tb2, ConstVal::Str("b".into()), str_f7.clone(), sp)?;
+        let (_, ap2) = b.emit_prim(tb2, PrimOp::SeqConcat, &[tps2[0], ch2], str_f7.clone(), sp)?;
+        let (_, c2) = b.emit_const(tb2, ConstVal::Bool(false), bool_f7.clone(), sp)?;
+        b.set_region_results(tb2, &[c2, ap2])?;
+        let (_, t2) = b.emit_theta(rid, tb2, &[emp], std::slice::from_ref(&str_f7), sp)?;
+
+        // Subcase 7c: 3-branch Gamma (hits `brs.len() != 2`) + 2-branch Gamma whose `t_br` doesn't return `to[0]`.
+        let (b30, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(b30, &[t2[0]])?;
+        let (b31, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(b31, &[t2[0]])?;
+        let (b32, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(b32, &[t2[0]])?;
+        let (_, g3) = b.emit_gamma(
+            rid,
+            z0,
+            &[],
+            &[b30, b31, b32],
+            std::slice::from_ref(&str_f7),
+            sp,
+        )?;
+        let (tb3, tps3) =
+            b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(str_f7.clone())])?;
+        let (_, ch3) = b.emit_const(tb3, ConstVal::Str("c".into()), str_f7.clone(), sp)?;
+        let (_, ap3) = b.emit_prim(tb3, PrimOp::SeqConcat, &[tps3[0], ch3], str_f7.clone(), sp)?;
+        let (_, c3) = b.emit_const(tb3, ConstVal::Bool(false), bool_f7, sp)?;
+        b.set_region_results(tb3, &[c3, ap3])?;
+        let (nf, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        b.set_region_results(nf, &[g3[0]])?;
+        let (nt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+        let (_, _unused_t3) = b.emit_theta(nt, tb3, &[emp], std::slice::from_ref(&str_f7), sp)?;
+        b.set_region_results(nt, &[g3[0]])?;
+        let (_, g_end) = b.emit_gamma(rid, ps[0], &[], &[nf, nt], &[str_f7], sp)?;
+        b.set_region_results(rid, &[g_end[0]])?;
+        let mut m = b.finish();
+        validate_module(&m)?;
+        // Subcase 7b + inner Theta of 7c fuse; 7a skips due to ElseBody StrByteLen leak.
+        assert_eq!(
+            fuse_string_builders_validated(&mut m).theta_builders_fused,
+            2
+        );
+        validate_module(&m)?;
+    }
     Ok(())
 }

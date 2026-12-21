@@ -90,12 +90,16 @@ pub(super) fn specialize(
         &dag_out.metrics.refused_cycles,
         limits,
     );
-    let spec_dedup = crate::spec_dedup::apply_staged(
+    let spec_dedup = match crate::spec_dedup::apply_staged(
         (parsed, resolved, typed, &spec),
         (&dag_out.known, &active_pure_fns.settled_zero_arg, limits),
         (&mut folded, rec_effects),
         interner,
-    )?;
+    ) {
+        Ok(dedup) => dedup,
+        Err(err) if is_budget_limit(&err) => crate::DeduplicatedSpecUnit::default(),
+        Err(err) => return Err(err),
+    };
     Ok((folded, spec, spec_dedup))
 }
 
@@ -357,5 +361,23 @@ mod tests {
                 .expect("ok none")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn specialize_falls_back_to_base_residual_when_spec_dedup_hits_budget() {
+        let src = "\
+choose(flag: bool, x: int) -> int = if flag { x + 1 } else { x - 1 };
+main(x: int) -> int = choose(true, x);
+";
+        let mut interner = Interner::new();
+        let tight = StageLimits {
+            work_limit: 100_000,
+            mem_limit_bytes: 32,
+        };
+        let staged = compile_unit_interleaved(FileId(1), src, &mut interner, tight)
+            .expect("optional spec_dedup budget limit falls back to base residual");
+        assert!(!staged.typed.has_errors());
+        assert!(staged.residual.is_some());
+        assert_eq!(staged.spec_dedup.shared_after, 0);
     }
 }

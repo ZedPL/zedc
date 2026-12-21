@@ -230,6 +230,31 @@ fn obj_emit_wrappers_grants_slim_scalar_and_archive_key_coverage() {
         &empty_plan,
         m_unit_any.entry.unwrap()
     ));
+    // Bare constant atom stays slim, while non-const `ZirType::Atom(_)` (may carry `AtomPayload`)
+    // must use the full canonical formatter rather than `zed_aot_run_pure_imm`.
+    let m_const_atom = build_const_module(
+        ConstVal::Atom(zed_intern::SymId(7)),
+        ZirType::Atom(Some(zed_intern::SymId(7))),
+    );
+    assert!(entry_ret_is_slim_scalar(
+        &m_const_atom,
+        &empty_plan,
+        m_const_atom.entry.unwrap()
+    ));
+    let mut b_atom_param = ModuleBuilder::new();
+    let atom_f = zed_zir::EdgeFact::typed(ZirType::Atom(Some(zed_intern::SymId(8))));
+    let (fa, ra, pa) = b_atom_param
+        .begin_function(
+            zed_intern::SymId(0),
+            &[zed_zir::ParamSpec::new(atom_f)],
+            true,
+            zed_span::Span::synthetic(),
+        )
+        .unwrap();
+    b_atom_param.set_entry(fa);
+    b_atom_param.set_region_results(ra, &[pa[0]]).unwrap();
+    let m_atom_param = b_atom_param.finish();
+    assert!(!entry_ret_is_slim_scalar(&m_atom_param, &empty_plan, fa));
 
     // Cover obj_emit wrappers + MainLimits encoding (valid & invalid u64::MAX).
     let m_int = build_const_module(ConstVal::Int(zed_num::Int::from(1i64)), ZirType::Int);

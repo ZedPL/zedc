@@ -119,6 +119,7 @@ pub(crate) fn push_expr_children_for_scan(
 ) {
     match expr {
         Expr::Unary { operand: e, .. }
+        | Expr::Annotated { expr: e, .. }
         | Expr::Is { expr: e, .. }
         | Expr::Field { receiver: e, .. }
         | Expr::SafeField { receiver: e, .. }

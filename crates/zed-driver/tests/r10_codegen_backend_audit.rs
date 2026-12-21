@@ -168,9 +168,9 @@ build_scopes(n: int) -> int {
     #some(sc) -> sc.raw,
     #none -> -1,
   };
-  s0 = st.ss[0] else #outOfBounds -> Span(lo: 0, hi: 0);
-  slast = st.ss[n] else #outOfBounds -> Span(lo: 0, hi: 0);
-  dlast = st.ds[n] else #outOfBounds -> -1;
+  s0 = st.ss[0] else #outOfBounds -> @sentinel Span(lo: 0, hi: 0);
+  slast = st.ss[n] else #outOfBounds -> @sentinel Span(lo: 0, hi: 0);
+  dlast = st.ds[n] else #outOfBounds -> @sentinel -1;
   p0 + plast + s0.lo + s0.hi + slast.lo + slast.hi + dlast + st.ps.len + st.ds.len + st.ss.len
 }
 
@@ -198,7 +198,7 @@ grow_variant(n: int) -> int {
     lim' = if i < n then lim + 1 else lim;
     i' = i + 1;
   }.arr;
-  xs.len + (xs[xs.len - 1] else #outOfBounds -> 0)
+  xs.len + (xs[xs.len - 1] else #outOfBounds -> @sentinel 0)
 }
 
 zero_trip_seed(n: int) -> int {
@@ -209,7 +209,7 @@ zero_trip_seed(n: int) -> int {
     arr' = arr.push(i);
     i' = i + 1;
   }.arr;
-  xs.len * 100 + (xs[0] else #outOfBounds -> 0)
+  xs.len * 100 + (xs[0] else #outOfBounds -> @sentinel 0)
 }
 
 main() -> int = grow_variant(12) + zero_trip_seed(5);

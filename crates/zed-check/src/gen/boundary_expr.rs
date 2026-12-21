@@ -293,6 +293,7 @@ pub fn extract_index_key_start_const(
 pub(crate) fn push_expr_children(arena: &AstArena, expr: &Expr, stack: &mut Vec<ExprId>) {
     match expr {
         Expr::Unary { operand, .. }
+        | Expr::Annotated { expr: operand, .. }
         | Expr::Field {
             receiver: operand, ..
         }

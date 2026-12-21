@@ -233,5 +233,64 @@ fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejec
         verify_outcome_disjoint_plan(&m_param_res, &bad_tag_rc, Some(&mp)).is_err(),
         "ElseBody returning outer RegionParam must fail closed"
     );
+
+    // Negative control 4: ElseBody with a post-`ArraySet` node using `take_xs` and a pre-`ArraySet`
+    // node owning `take_xs` -> covers `check_body_disjoint` pre/post-use rejection lines.
+    let mut b2 = ModuleBuilder::new();
+    let arr_t2 = ZirType::Array(Box::new(ZirType::Int));
+    let set_t2 = ZirType::Union(vec![arr_t2.clone(), ZirType::Atom(Some(oob))]);
+    let af2 = EdgeFact::typed(arr_t2);
+    let if2 = EdgeFact::typed(ZirType::Int);
+    let sf2 = EdgeFact::typed(set_t2);
+    let of2 = EdgeFact::typed(ZirType::Atom(Some(oob)));
+    let (f2, fr2, fp2) = b2.begin_function(
+        it.intern("body_post_use"),
+        &[ParamSpec::new(if2.clone()), ParamSpec::new(if2.clone())],
+        true,
+        sp,
+    )?;
+    b2.set_entry(f2);
+    let (_, a_in) = b2.emit_prim(fr2, PrimOp::ArrayMake, &[fp2[0]], af2.clone(), sp)?;
+    let (eb2, ebp2) = b2.create_region(RegionKind::ElseBody, &[ParamSpec::new(af2.clone())])?;
+    let (_, _pre_len) = b2.emit_prim(eb2, PrimOp::ArrayLen, &[ebp2[0]], if2.clone(), sp)?;
+    let (set_n2, set_v2) =
+        b2.emit_prim(eb2, PrimOp::ArraySet, &[ebp2[0], fp2[0], fp2[1]], sf2, sp)?;
+    let (_, _post_len) = b2.emit_prim(eb2, PrimOp::ArrayLen, &[ebp2[0]], if2, sp)?;
+    b2.set_region_results(eb2, &[set_v2])?;
+    let (hr2, hrp2) = b2.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(of2), ParamSpec::new(af2.clone())],
+    )?;
+    b2.set_region_results(hr2, &[hrp2[1]])?;
+    let (_, eh_o2) = b2.emit_else_handle(
+        fr2,
+        eb2,
+        &[ElseArm {
+            atom: oob,
+            handler: hr2,
+        }],
+        None,
+        &[a_in],
+        &[af2],
+        sp,
+    )?;
+    b2.set_region_results(fr2, &[eh_o2[0]])?;
+    let m2 = b2.finish();
+    let mut rc2 = plan_module_rc(&m2)?;
+    if let Some(nops) = rc2.node_ops.get_mut(set_n2) {
+        nops.pre.clear();
+        nops.input_modes[0] = zed_zir::OwnershipMode::Owned;
+    }
+    if let Some(rplan) = rc2.regions.get_mut(hr2) {
+        rplan.entry_ops.push(RcOp::Restitute {
+            value: hrp2[1],
+            source_node: set_n2,
+            tag: oob,
+        });
+    }
+    assert!(
+        verify_outcome_disjoint_plan(&m2, &rc2, None).is_err(),
+        "Restitute with post-ArraySet read of v_body in ElseBody must fail closed"
+    );
     Ok(())
 }
