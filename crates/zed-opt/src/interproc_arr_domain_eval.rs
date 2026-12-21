@@ -84,6 +84,15 @@ fn set_refined_int(st: &mut PropState<'_>, out: ValueId, cand: Option<(i128, i12
     st.vals[out.index()].refine_int = force && merged.is_some_and(|iv| is_tighter_i64(base, iv));
 }
 
+fn apply_agg_facts(st: &mut PropState<'_>, out: ValueId, f: Option<ValFacts>) {
+    apply_facts(
+        st,
+        out,
+        f.unwrap_or_default(),
+        f.is_some_and(|x| x.refine_int),
+    );
+}
+
 fn eval_prim(st: &mut PropState<'_>, op: PrimOp, ins: &[ValueId], out: ValueId) {
     let k_len = ins.len() as i128;
     match op {
@@ -147,12 +156,8 @@ fn eval_prim(st: &mut PropState<'_>, op: PrimOp, ins: &[ValueId], out: ValueId) 
 fn eval_array_make(st: &mut PropState<'_>, ins: &[ValueId], out: ValueId, k_len: i128) {
     st.vals[out.index()].len1 = Some((k_len, k_len));
     if ins.is_empty() {
-        let e = Some(ArrIv::Empty);
-        (
-            st.vals[out.index()].arr1,
-            st.vals[out.index()].arr2,
-            st.vals[out.index()].len2,
-        ) = (e, e, e);
+        let (v, e) = (&mut st.vals[out.index()], Some(ArrIv::Empty));
+        (v.arr1, v.arr2, v.len2) = (e, e, e);
         return;
     }
     if is_arr1(st.m, out) {
@@ -202,36 +207,33 @@ fn eval_access_or_scalar_prim(st: &mut PropState<'_>, op: PrimOp, ins: &[ValueId
                 if is_arr1_or_union(st.m, out) {
                     st.vals[out.index()].arr1 = va.arr2;
                 }
-                if let Some(ArrIv::Bounded(l, h)) = va.len2 {
-                    st.vals[out.index()].len1 = Some((l, h));
-                }
+                st.vals[out.index()].len1 = match va.len2 {
+                    Some(ArrIv::Bounded(l, h)) => Some((l, h)),
+                    _ => None,
+                };
             }
         }
         PrimOp::RecordGet(field) => {
-            if let Some(&rec) = ins.first()
-                && let Some(f) =
-                    resolve_agg_facts(st, rec, 0, &|n| find_record_make_field(st.m, n, field))
-            {
-                apply_facts(st, out, f, f.refine_int);
-            }
+            let f = ins.first().and_then(|&r| {
+                resolve_agg_facts(st, r, 0, &|n| find_record_make_field(st.m, n, field))
+            });
+            apply_agg_facts(st, out, f);
         }
         PrimOp::TupleGet(idx) => {
-            if let Some(&tup) = ins.first()
-                && let Some(f) = resolve_agg_facts(st, tup, 0, &|n| {
+            let f = ins.first().and_then(|&t| {
+                resolve_agg_facts(st, t, 0, &|n| {
                     (st.m.nodes.get(n)?.kind == NodeKind::Prim(PrimOp::TupleMake))
                         .then(|| st.m.node_inputs(n)?.get(idx as usize).copied())
                         .flatten()
                 })
-            {
-                apply_facts(st, out, f, f.refine_int);
-            }
+            });
+            apply_agg_facts(st, out, f);
         }
         _ if is_pure_int(st.m, out) => {
             let force = ins.iter().any(|&v| st.vals[v.index()].refine_int)
                 || matches!(op, PrimOp::Mod | PrimOp::BitAnd);
-            if let Some(iv) = eval_prim_interval_with(op, ins, &|v| st.vals[v.index()].int_iv) {
-                set_refined_int(st, out, Some(iv), force);
-            }
+            let iv = eval_prim_interval_with(op, ins, &|v| st.vals[v.index()].int_iv);
+            set_refined_int(st, out, iv, force);
         }
         _ => {}
     }
@@ -434,11 +436,8 @@ fn eval_theta(st: &mut PropState<'_>, body: RegionId, ins: &[ValueId], outs: &[V
     let converged = (0..MAX_THETA_ITERS).any(|_| !step_theta_arrays(st, body, reg, n));
     if !converged {
         for &pv in reg.params.iter().take(n) {
-            (
-                st.vals[pv.index()].arr1,
-                st.vals[pv.index()].arr2,
-                st.vals[pv.index()].len2,
-            ) = (None, None, None);
+            let v = &mut st.vals[pv.index()];
+            (v.arr1, v.arr2, v.len2) = (None, None, None);
         }
         eval_region(st, body);
     }

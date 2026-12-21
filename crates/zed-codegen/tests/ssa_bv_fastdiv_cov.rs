@@ -1,0 +1,216 @@
+//! Comprehensive coverage tests for `ssa_bv_fastdiv` (`bv_peephole` identities,
+//! constant-divisor `Div`/`Mod` fast paths, reflexive comparisons, static `BitAnd == 0`,
+//! absorption/cancellation, shift combining, arithmetic identities, and `@cryptosafe` Abs).
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
+use zed_intern::Interner;
+use zed_num::Int;
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
+use zed_span::Span;
+use zed_zir::{
+    ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, PrimOp as P, ZirType,
+    plan_module_rc,
+};
+
+type Res<T = ()> = Result<T, Box<dyn Error>>;
+
+fn fact_iv(lo: i64, hi: i64) -> EdgeFact {
+    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(IntInterval::closed(
+        Int::from(lo),
+        Int::from(hi),
+    )))
+}
+
+fn compile_and_run_i64(
+    m: &zed_zir::ZirModule,
+    atoms: AtomTable,
+    fname: zed_intern::SymId,
+    args: &[i64],
+) -> Res<i64> {
+    let rc = plan_module_rc(m)?;
+    let jit = JitModule::compile(
+        m,
+        &rc,
+        JitConfig {
+            atoms,
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let owned: Vec<OwnedWord> = args.iter().map(|&v| OwnedWord::int(v)).collect();
+    let refs: Vec<&OwnedWord> = owned.iter().collect();
+    let out = jit.call_by_name_owned(fname, &mut ctx, &refs)?;
+    let val = out.as_int().ok_or("expected int result")?;
+    ctx.heap.release(out)?;
+    for w in owned {
+        ctx.heap.release(w)?;
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(val)
+}
+
+#[test]
+fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
+    let mut it = Interner::new();
+    let atoms = AtomTable::from_interner(&mut it);
+    let sp = Span::synthetic();
+    let mut mb = ModuleBuilder::new();
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let fpos = fact_iv(0, 15);
+    let fmid = fact_iv(4, 7);
+    let fsgn = fact_iv(-1000, 1000);
+    let funion = EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Atom(None)]));
+
+    // Function 1: non-cryptosafe covering const div/mod, reflexive cmps, static bitand==0,
+    // bit absorption/xor cancel/mask elision, shift combine (ushr, sshr, 0, shl), arith cancel.
+    let f1_name = it.intern("peep_all");
+    let (f1, r1, ps1) = mb.begin_function(
+        f1_name,
+        &[
+            ParamSpec::new(fpos.clone()),
+            ParamSpec::new(fmid.clone()),
+            ParamSpec::new(fsgn.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    mb.set_entry(f1);
+    let (x, y, z) = (ps1[0], ps1[1], ps1[2]);
+
+    let c = |mb: &mut ModuleBuilder, n: i64| -> Res<zed_zir::ValueId> {
+        Ok(mb
+            .emit_const(r1, ConstVal::Int(Int::from(n)), fact_iv(n, n), sp)?
+            .1)
+    };
+    let k0 = c(&mut mb, 0)?;
+    let km1 = c(&mut mb, -1)?;
+    let km3 = c(&mut mb, -3)?;
+    let k1 = c(&mut mb, 1)?;
+    let k2 = c(&mut mb, 2)?;
+    let k3 = c(&mut mb, 3)?;
+    let k4 = c(&mut mb, 4)?;
+    let k16 = c(&mut mb, 16)?;
+    let k255 = c(&mut mb, 255)?;
+
+    // Const Div/Mod paths: d == -1, d == 3, d == 4, Mod d == 3, Mod d == 0 / d == -3 (atom).
+    let (_, d_m1) = mb.emit_prim(r1, P::Div, &[z, km1], fsgn.clone(), sp)?;
+    let (_, d_3) = mb.emit_prim(r1, P::Div, &[z, k3], fsgn.clone(), sp)?;
+    let (_, m_3) = mb.emit_prim(r1, P::Mod, &[x, k3], fpos.clone(), sp)?;
+    let (_, _d_0) = mb.emit_prim(r1, P::Div, &[x, k0], funion.clone(), sp)?;
+    let (_, _m_neg) = mb.emit_prim(r1, P::Mod, &[x, km3], funion, sp)?;
+
+    // Unary: Abs (non-cryptosafe), Neg(Neg(z)).
+    let (_, abs_z) = mb.emit_prim(r1, P::Abs, &[z], fact_iv(0, 1000), sp)?;
+    let (_, neg_z) = mb.emit_prim(r1, P::Neg, &[z], fsgn.clone(), sp)?;
+    let (_, neg_neg_z) = mb.emit_prim(r1, P::Neg, &[neg_z], fsgn.clone(), sp)?;
+
+    // Reflexive comparisons (all 6) + static (x & mask) ==/!= 0 (both true & false, both arg orders).
+    for op in [P::Eq, P::Ne, P::Lt, P::Le, P::Gt, P::Ge] {
+        let _ = mb.emit_prim(r1, op, &[x, x], fb.clone(), sp)?;
+    }
+    let (_, x_and_16) = mb.emit_prim(r1, P::BitAnd, &[x, k16], fpos.clone(), sp)?;
+    let (_, y_and_4) = mb.emit_prim(r1, P::BitAnd, &[y, k4], fpos.clone(), sp)?;
+    let _ = mb.emit_prim(r1, P::Eq, &[x_and_16, k0], fb.clone(), sp)?;
+    let _ = mb.emit_prim(r1, P::Ne, &[k0, y_and_4], fb.clone(), sp)?;
+
+    // Bit identities: xor -1 (both sides), double xor cancel (both orders), absorption (&/|),
+    // mask zero + mask elision (both sides), bit reassoc to 0 / -1 / bnot / identity.
+    let (_, x_xor_m1) = mb.emit_prim(r1, P::BitXor, &[x, km1], fsgn.clone(), sp)?;
+    let (_, m1_xor_x) = mb.emit_prim(r1, P::BitXor, &[km1, x], fsgn.clone(), sp)?;
+    let (_, xy_xor) = mb.emit_prim(r1, P::BitXor, &[x, y], fpos.clone(), sp)?;
+    let (_, xor_c1) = mb.emit_prim(r1, P::BitXor, &[xy_xor, x], fpos.clone(), sp)?;
+    let (_, xor_c2) = mb.emit_prim(r1, P::BitXor, &[y, xy_xor], fpos.clone(), sp)?;
+    let (_, x_or_y) = mb.emit_prim(r1, P::BitOr, &[x, y], fpos.clone(), sp)?;
+    let (_, abs_and) = mb.emit_prim(r1, P::BitAnd, &[x_or_y, x], fpos.clone(), sp)?;
+    let (_, x_and_y) = mb.emit_prim(r1, P::BitAnd, &[x, y], fpos.clone(), sp)?;
+    let (_, abs_or) = mb.emit_prim(r1, P::BitOr, &[y, x_and_y], fpos.clone(), sp)?;
+    let (_, elide_m) = mb.emit_prim(r1, P::BitAnd, &[x, k255], fpos.clone(), sp)?;
+    let (_, elide_m2) = mb.emit_prim(r1, P::BitAnd, &[k16, x], fpos.clone(), sp)?;
+    let (_, or_m1_inner) = mb.emit_prim(r1, P::BitOr, &[z, k1], fsgn.clone(), sp)?;
+    let (_, or_m1) = mb.emit_prim(r1, P::BitOr, &[or_m1_inner, km1], fsgn.clone(), sp)?;
+    let (_, and_0_inner) = mb.emit_prim(r1, P::BitAnd, &[z, k1], fsgn.clone(), sp)?;
+    let (_, and_0) = mb.emit_prim(r1, P::BitAnd, &[and_0_inner, k2], fsgn.clone(), sp)?;
+    let (_, and_id_inner) = mb.emit_prim(r1, P::BitAnd, &[z, km1], fsgn.clone(), sp)?;
+    let (_, and_id) = mb.emit_prim(r1, P::BitAnd, &[and_id_inner, km1], fsgn.clone(), sp)?;
+    let (_, xor_bnot_inner) = mb.emit_prim(r1, P::BitXor, &[z, k0], fsgn.clone(), sp)?;
+    let (_, xor_bnot) = mb.emit_prim(r1, P::BitXor, &[xor_bnot_inner, km1], fsgn.clone(), sp)?;
+
+    // Shift combining: Shr nonneg (ushr), Shr signed (sshr), total==0, Shl proven fit.
+    let (_, shr_u1) = mb.emit_prim(r1, P::Shr, &[x, k1], fpos.clone(), sp)?;
+    let (_, shr_u2) = mb.emit_prim(r1, P::Shr, &[shr_u1, k1], fpos.clone(), sp)?;
+    let (_, shr_s1) = mb.emit_prim(r1, P::Shr, &[z, k1], fsgn.clone(), sp)?;
+    let (_, shr_s2) = mb.emit_prim(r1, P::Shr, &[shr_s1, k1], fsgn.clone(), sp)?;
+    let (_, shr_0a) = mb.emit_prim(r1, P::Shr, &[x, k0], fpos.clone(), sp)?;
+    let (_, shr_0b) = mb.emit_prim(r1, P::Shr, &[shr_0a, k0], fpos.clone(), sp)?;
+    let (_, shl_1) = mb.emit_prim(r1, P::Shl, &[x, k1], fact_iv(0, 64), sp)?;
+    let (_, shl_2) = mb.emit_prim(r1, P::Shl, &[shl_1, k2], fact_iv(0, 256), sp)?;
+
+    // Arith identities: (x + y) - y, (x + y) - x, (x - y) + y, y + (x - y).
+    let (_, xy_add) = mb.emit_prim(r1, P::Add, &[x, y], fact_iv(0, 32), sp)?;
+    let (_, sub_c1) = mb.emit_prim(r1, P::Sub, &[xy_add, y], fpos.clone(), sp)?;
+    let (_, sub_c2) = mb.emit_prim(r1, P::Sub, &[xy_add, x], fpos.clone(), sp)?;
+    let (_, xy_sub) = mb.emit_prim(r1, P::Sub, &[x, y], fact_iv(-16, 16), sp)?;
+    let (_, add_c1) = mb.emit_prim(r1, P::Add, &[y, xy_sub], fpos.clone(), sp)?;
+
+    let terms = [
+        d_m1, d_3, m_3, abs_z, neg_neg_z, x_xor_m1, m1_xor_x, xor_c1, xor_c2, abs_and, abs_or,
+        elide_m, elide_m2, or_m1, and_0, and_id, xor_bnot, shr_u2, shr_s2, shr_0b, shl_2, sub_c1,
+        sub_c2, add_c1,
+    ];
+    let mut acc = terms[0];
+    for &t in &terms[1..] {
+        acc = mb.emit_prim(r1, P::Add, &[acc, t], fsgn.clone(), sp)?.1;
+    }
+    mb.set_region_results(r1, &[acc])?;
+
+    // Function 2: `@cryptosafe` covering branchless Abs + const Div/Mod under cryptosafe.
+    let f2_name = it.intern("cs_abs_div");
+    let (f2, r2, ps2) = mb.begin_function(f2_name, &[ParamSpec::new(fsgn.clone())], true, sp)?;
+    mb.record_cryptosafe(f2);
+    let (_, k5) = mb.emit_const(r2, ConstVal::Int(Int::from(5i64)), fact_iv(5, 5), sp)?;
+    let (_, cs_abs) = mb.emit_prim(r2, P::Abs, &[ps2[0]], fact_iv(0, 1000), sp)?;
+    let (_, cs_div) = mb.emit_prim(r2, P::Div, &[cs_abs, k5], fact_iv(0, 200), sp)?;
+    let (_, cs_sum) = mb.emit_prim(r2, P::Add, &[cs_abs, cs_div], fact_iv(0, 1200), sp)?;
+    mb.set_region_results(r2, &[cs_sum])?;
+
+    let m = mb.finish();
+    let got1 = compile_and_run_i64(&m, atoms, f1_name, &[10, 6, -15])?;
+    let expected1: i64 = [
+        15,
+        -5,
+        1,
+        15,
+        -15,
+        !10,
+        !10,
+        6,
+        10,
+        10,
+        6,
+        10,
+        0,
+        -1,
+        0,
+        -15,
+        !(-15),
+        10 >> 2,
+        -15 >> 2,
+        10,
+        10 << 3,
+        10,
+        6,
+        10,
+    ]
+    .into_iter()
+    .sum();
+    assert_eq!(got1, expected1);
+
+    let got2 = compile_and_run_i64(&m, atoms, f2_name, &[-27])?;
+    assert_eq!(got2, 27 + 5);
+    Ok(())
+}
