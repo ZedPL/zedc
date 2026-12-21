@@ -95,7 +95,7 @@ fn lean_theta_recordwith_unpack_zero_trust_gate() {
         .filter_map(|l| l.trim().strip_prefix("theorem "))
         .filter_map(|r| r.split_whitespace().next())
         .collect();
-    assert!(theorems.len() >= 24, "expected >= 24 theorems");
+    assert!(theorems.len() >= 25, "expected >= 25 theorems");
     for thm in &theorems {
         let needle = format!("#print axioms ZedVerify.ThetaRecordWithUnpack.{thm}");
         assert!(
@@ -283,6 +283,14 @@ fn record_with_chain_exclusivity_and_schema_conformance() {
         &[WithUpdate(31, 1)]
     ));
     assert!(!can_unpack_record_with(&[1, 2], &[], ctx, &ok_sites));
+    assert!(ok_sites.iter().all(|s| !site_has_remaining_use(ctx, s)));
+    let empty_vals_ctx = ChainCtx { vals: &[], ..ctx };
+    let missing_top_ctx = ChainCtx {
+        top_val: 999,
+        ..ctx
+    };
+    assert!(!chain_is_exclusive(empty_vals_ctx, &ok_sites));
+    assert!(!chain_is_exclusive(missing_top_ctx, &ok_sites));
 }
 
 // --- Part 2: Multi-State Theta Bisimulation & RC == 1 Reuse ---

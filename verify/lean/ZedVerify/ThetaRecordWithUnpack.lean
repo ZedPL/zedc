@@ -247,6 +247,25 @@ info: 'ZedVerify.ThetaRecordWithUnpack.canUnpackRecordWith_iff' depends on axiom
 #guard_msgs in
 #print axioms ZedVerify.ThetaRecordWithUnpack.canUnpackRecordWith_iff
 
+theorem canUnpackRecordWith_sound_nextField_and_dead (schema : List Nat) (updates : List WithUpdate)
+    (bodyRid slot topVal : Nat) (chainNodes chainVals : List Nat) (sites : List UseSite)
+    (r : List (Nat × Int)) (k : Nat)
+    (hok : canUnpackRecordWith schema updates bodyRid slot topVal chainNodes chainVals sites = true)
+    (hk : (lookupField k r).isSome = true) :
+    lookupField k (applyWithChain updates r) = resolveNextField updates r k ∧
+      ∀ s ∈ sites, siteHasRemainingUse bodyRid slot topVal chainNodes chainVals s = false := by
+  have h := (canUnpackRecordWith_iff schema updates bodyRid slot topVal chainNodes chainVals sites).mp hok
+  exact ⟨applyWithChain_eq_resolveNextField updates r k hk,
+    exclusive_implies_all_chain_nodes_dead bodyRid slot topVal chainNodes chainVals sites h.2.2⟩
+
+/--
+info: 'ZedVerify.ThetaRecordWithUnpack.canUnpackRecordWith_sound_nextField_and_dead' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ThetaRecordWithUnpack.canUnpackRecordWith_sound_nextField_and_dead
+
 /-! ### Part 3: Multi-State `Theta` Packed vs. Unpacked Bisimulation & `RC == 1` Reuse -/
 
 structure PackedRec where
