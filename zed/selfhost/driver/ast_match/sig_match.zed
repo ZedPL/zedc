@@ -1,0 +1,496 @@
+//! Phase 2 type-signature compilation and matching over typed units (Ch. VI.6 §6.5).
+//!
+//! Mirrors: crates/zed-driver/src/ast_match/sig_match.rs
+//!
+//! Compiles surface type-signature patterns (`($xs...) -> ${ok:type} | ${err:atom}`), evaluates declaration
+//! filters (`exported_only`, `decl_kinds`, `pure_only`, `no_writes`, `receiver_type`, `return_overlaps`), and
+//! runs iterative/backtracking variadic parameter and union-arm matching.
+
+import check.s4_core.typed_unit.{TypedUnit, typed_def_type};
+import diag.text_util.{str_slice_bytes, str_trim};
+import driver.agent_json.{hash_source_hex};
+import driver.ast_match.line_index.{line_index_new};
+import driver.ast_match.model.{AstMatchEntry, AstMatchRequest, SlotConstraint, WherePred};
+import driver.ast_match.pattern_lex.{lex_pattern};
+import driver.ast_match.pattern_lex_slots.{LexedPattern};
+import driver.ast_match.sig_match_types.{
+    CompiledSigPattern,
+    SigReturnArm,
+    SigReturnSlot,
+    non_never_subtype,
+    unwrap_annot_decl,
+};
+import driver.ast_match.sig_match_util.{
+    build_sig_entry,
+    check_sig_where,
+    match_sig_return_arms,
+    matches_receiver_type,
+    matches_return_overlaps,
+};
+import driver.ast_match.type_lower.{
+    SigParamPat,
+    SigParamSingle,
+    is_local_decl,
+    lower_type_str,
+    parse_sig_params,
+    split_top_level,
+    split_top_level_arrow,
+};
+import driver.ast_match.types.{PatError, SigTypeMode, pat_error};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import resolve.lookup.{ResolvedUnit};
+import resolve.model.{DefId};
+import span.types.{Span};
+import syntax.ast.{AstArena, arena_decl_span};
+import syntax.ast.ids.{DeclId};
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+/// Intermediate result of matching a signature pattern against a candidate `TypeId`.
+struct SigMatchOutcome {
+    matched: bool,
+    arena: TypeArena,
+    interner: StringInterner,
+    slot_tys: Map(Utf8String, TypeId),
+    variadic_counts: Map(Utf8String, int),
+}
+
+/// Compiles a Ch. VI.6 §6.5 type-signature pattern string into a `CompiledSigPattern`.
+///
+/// Mirrors `sig_match::compile_sig_pattern`.
+///
+/// ## Params
+/// - [sig]: Surface signature pattern string.
+/// - [constraints]: Per-slot `SlotConstraint` map.
+/// - [where_clauses]: Cross-slot `WherePred` list for symbol validation.
+/// - [extra_sources]: Extra pattern fragments sharing `$` uniqueness scope.
+///
+/// ## Returns
+/// Compiled `CompiledSigPattern` or `PatError`.
+compile_sig_pattern(
+    sig: Utf8String,
+    constraints: Map(Utf8String, SlotConstraint),
+    where_clauses: [WherePred],
+    extra_sources: [Utf8String],
+) -> CompiledSigPattern | PatError {
+    trimmed = str_trim(sig);
+    if trimmed.byte_len == 0 { pat_error("E_PAT_SYNTAX", "signature pattern cannot be empty") } else {
+        where_syms = loop i {
+            initial .ws: [(Utf8String, Utf8String)] = [];
+            while i < where_clauses.len;
+            w = where_clauses[i];
+            ws*.push((w.lhs, w.rhs));
+        }.ws;
+        lexed = lex_pattern(trimmed, constraints, extra_sources, where_syms);
+        if lexed is LexedPattern {
+            named_order = loop i {
+                initial .ns: [Utf8String] = [];
+                while i < lexed.slots.len;
+                sl = lexed.slots[i];
+                if !sl.anonymous {
+                    ns*.push(sl.name);
+                };
+            }.ns;
+            arrow = split_top_level_arrow(trimmed);
+            match arrow {
+                #none -> {
+                    ret_arms = parse_return_arms(trimmed);
+                    if ret_arms is PatError { ret_arms } else {
+                        CompiledSigPattern(raw: trimmed, params: #none, ret_arms:, named_order:)
+                    }
+                },
+                (lhs, rhs) -> {
+                    inner = strip_outer_parens(lhs);
+                    params = parse_sig_params(inner, constraints);
+                    if params is PatError { params } else {
+                        ret_arms = parse_return_arms(rhs);
+                        if ret_arms is PatError { ret_arms } else {
+                            CompiledSigPattern(raw: trimmed, params:, ret_arms:, named_order:)
+                        }
+                    }
+                },
+            }
+        } else { lexed }
+    }
+}
+
+/// Strips a single matching pair of outer parentheses from [s] when present.
+local strip_outer_parens(s: Utf8String) -> Utf8String {
+    t = str_trim(s);
+    bs = t.bytes();
+    if bs.len >= 2 && bs[0] == 40 && bs[bs.len - 1] == 41 { str_slice_bytes(t, 1, bs.len - 1) } else { t }
+}
+
+/// Splits a signature return-type expression on top-level `|` into `[SigReturnArm]`.
+local parse_return_arms(ret_str: Utf8String) -> [SigReturnArm] | PatError {
+    parts = split_top_level(ret_str, 124);
+    r = loop i {
+        initial .arms: [SigReturnArm] = [];
+        initial .err: PatError | #none = #none;
+        while i < parts.len && !(err is PatError);
+        p = str_trim(parts[i]);
+        if p.byte_len > 0 {
+            bs = p.bytes();
+            if bs.len > 0 && bs[0] == 36 {
+                lexed = lex_pattern(p, Map(), [], []);
+                if lexed is LexedPattern {
+                    if lexed.tokens.len == 1 && lexed.slots.len > 0 {
+                        spec = lexed.slots[0];
+                        arms*.push(
+                            #slot(
+                                SigReturnSlot(
+                                    name: spec.name,
+                                    anonymous: spec.anonymous,
+                                    atom_only: spec.kind == #atom,
+                                ),
+                            ),
+                        );
+                    } else {
+                        arms*.push(#concrete(p));
+                    };
+                } else {
+                    err' = lexed;
+                };
+            } else {
+                arms*.push(#concrete(p));
+            };
+        };
+    };
+    match r.err { #none -> r.arms, e -> e }
+}
+
+/// Matches all declarations in a typed unit against an optional `CompiledSigPattern` and semantic filters.
+///
+/// Mirrors `sig_match::match_signature_in_unit`.
+///
+/// ## Params
+/// - [uri]: Target file URI.
+/// - [file]: Target file display path.
+/// - [source]: Complete UTF-8 source text.
+/// - [ast]: Parsed `AstArena`.
+/// - [top_decls]: Top-level `DeclId` list of the unit.
+/// - [interner]: Unit `StringInterner`.
+/// - [resolved]: Resolved unit metadata.
+/// - [typed]: Type-checked unit metadata.
+/// - [sig]: Optional compiled `CompiledSigPattern`.
+/// - [req]: Active `AstMatchRequest`.
+///
+/// ## Returns
+/// Matching `(DeclId, AstMatchEntry)` pairs in top-level declaration order.
+match_signature_in_unit(
+    uri: Utf8String,
+    file: Utf8String,
+    source: Utf8String,
+    ast: AstArena,
+    top_decls: [DeclId],
+    interner: StringInterner,
+    resolved: ResolvedUnit,
+    typed: TypedUnit,
+    sig: CompiledSigPattern | #none,
+    req: AstMatchRequest,
+) -> [(DeclId, AstMatchEntry)] {
+    idx = line_index_new(source);
+    file_hash = "blake3:" ++ hash_source_hex(source);
+    (wa0, wi0, recv_ty) = lower_opt_type(req.receiver_type, typed.arena, interner);
+    (wa1, wi1, ret_ov) = lower_opt_type(req.return_overlaps, wa0, wi0);
+    loop i {
+        initial .out: [(DeclId, AstMatchEntry)] = [];
+        initial .wa = wa1;
+        initial .wi = wi1;
+        while i < top_decls.len;
+        did = top_decls[i];
+        if decl_matches_filters(ast, did, req) {
+            meta = decl_sig_meta(ast, did, interner);
+            sp_opt = arena_decl_span(ast, did);
+            if meta is (Utf8String, Utf8String, bool) && sp_opt is Span {
+                (dname, dkind, is_inf) = meta;
+                def_opt = find_def_by_span(resolved, sp_opt);
+                if def_opt is DefId {
+                    cand_opt = typed_def_type(typed, def_opt);
+                    if cand_opt is TypeId && decl_effects_ok(typed, def_opt, req) {
+                        recv_ok = match recv_ty {
+                            #none -> true,
+                            rt -> matches_receiver_type(ast, did, interner, wa, cand_opt, rt),
+                        };
+                        ov_ok = match ret_ov {
+                            #none -> true,
+                            ov -> matches_return_overlaps(wa, cand_opt, ov),
+                        };
+                        if recv_ok && ov_ok {
+                            res = match sig {
+                                #none -> SigMatchOutcome(
+                                    matched: true,
+                                    arena: wa,
+                                    interner: wi,
+                                    slot_tys: Map(),
+                                    variadic_counts: Map(),
+                                ),
+                                pat -> match_sig_type(pat, cand_opt, req.sig_type_mode, wa, wi),
+                            };
+                            wa' = res.arena;
+                            wi' = res.interner;
+                            if res.matched && check_sig_where(res.arena, req.where_clauses, res.slot_tys) {
+                                entry = build_sig_entry(
+                                    idx,
+                                    source,
+                                    file,
+                                    uri,
+                                    file_hash,
+                                    sp_opt,
+                                    dname,
+                                    dkind,
+                                    is_inf,
+                                    cand_opt,
+                                    res.arena,
+                                    res.interner,
+                                    sig,
+                                    res.slot_tys,
+                                    res.variadic_counts,
+                                );
+                                out*.push((did, entry));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    }.out
+}
+
+/// Lowers an optional surface type string into `(TypeArena, StringInterner, TypeId | #none)`.
+local lower_opt_type(spec_opt: Utf8String | #none, arena: TypeArena, interner: StringInterner) -> (
+    TypeArena,
+    StringInterner,
+    TypeId | #none,
+) = match spec_opt {
+    #none -> (arena, interner, #none),
+    s -> {
+        res = lower_type_str(s, arena, interner);
+        if res is (TypeArena, StringInterner, TypeId) {
+            (a2, i2, tid) = res;
+            (a2, i2, tid)
+        } else { (arena, interner, #none) }
+    },
+};
+
+/// Finds the `DefId` in [resolved] whose span matches [sp].
+local find_def_by_span(resolved: ResolvedUnit, sp: Span) -> DefId | #none = loop i {
+    initial .found: DefId | #none = #none;
+    while i < resolved.defs.len && !(found is DefId);
+    d = resolved.defs[i];
+    if d.span.file.raw == sp.file.raw && d.span.start.raw == sp.start.raw && d.span.end.raw == sp.end.raw {
+        found' = DefId(raw: i);
+    };
+}.found;
+
+/// Returns `true` if [def_id] satisfies `req.pure_only` and `req.no_writes`.
+local decl_effects_ok(typed: TypedUnit, def_id: DefId, req: AstMatchRequest) -> bool {
+    writes_ext = typed.effects.writes_external_defs.contains(def_id.raw);
+    if req.pure_only && writes_ext { false } else if req.no_writes && writes_ext { false } else { true }
+}
+
+/// Returns `true` if [did] passes `req.exported_only` and `req.decl_kinds`.
+local decl_matches_filters(arena: AstArena, did: DeclId, req: AstMatchRequest) -> bool {
+    if req.exported_only && is_local_decl(arena, did) { false } else if req.decl_kinds.len == 0 {
+        true
+    } else {
+        tag = match unwrap_annot_decl(arena, did) {
+            #function(_) -> "function",
+            #method(_) -> "method",
+            #signature(_) -> "signature",
+            #typeAlias(_) -> "type_alias",
+            #bind(_) -> "bind",
+            _ -> "other",
+        };
+        loop i {
+            initial .hit = false;
+            while i < req.decl_kinds.len && !hit;
+            if req.decl_kinds[i] == tag {
+                hit' = true;
+            };
+        }.hit
+    }
+}
+
+/// Extracts `(display_name, ast_kind_label, is_inferred_sig)` for declaration [did].
+local decl_sig_meta(arena: AstArena, did: DeclId, interner: StringInterner) -> (Utf8String, Utf8String, bool)
+    | #none = match unwrap_annot_decl(arena, did) {
+    #function(f) -> (interner_resolve_or_empty(interner, f.name), "Decl::Function", f.ret_ty is #none),
+    #method(m) -> (
+        interner_resolve_or_empty(interner, m.receiver) ++ "." ++ interner_resolve_or_empty(interner, m.name),
+        "Decl::Method",
+        m.ret_ty is #none,
+    ),
+    #signature(s) -> (interner_resolve_or_empty(interner, s.name), "Decl::Signature", false),
+    #bind(_) -> ("bind", "Decl::Bind", true),
+    _ -> #none,
+};
+
+/// Matches a `CompiledSigPattern` against candidate `TypeId` under [mode].
+local match_sig_type(
+    pat: CompiledSigPattern,
+    cand_ty: TypeId,
+    mode: SigTypeMode,
+    arena: TypeArena,
+    interner: StringInterner,
+) -> SigMatchOutcome = match pat.params {
+    #none -> {
+        (ok, a1, i1, st) = match_sig_return_arms(pat.ret_arms, cand_ty, mode, arena, interner, Map());
+        SigMatchOutcome(matched: ok, arena: a1, interner: i1, slot_tys: st, variadic_counts: Map())
+    },
+    p_pats -> match arena_get(arena, cand_ty) {
+        #fnTy((c_params, c_ret)) -> {
+            pm = match_sig_param_at(p_pats, 0, c_params, 0, mode, arena, interner, Map(), Map());
+            if !pm.matched { pm } else {
+                (ok, a2, i2, st2) = match_sig_return_arms(
+                    pat.ret_arms,
+                    c_ret,
+                    mode,
+                    pm.arena,
+                    pm.interner,
+                    pm.slot_tys,
+                );
+                SigMatchOutcome(
+                    matched: ok,
+                    arena: a2,
+                    interner: i2,
+                    slot_tys: st2,
+                    variadic_counts: pm.variadic_counts,
+                )
+            }
+        },
+        _ -> SigMatchOutcome(matched: false, arena:, interner:, slot_tys: Map(), variadic_counts: Map()),
+    },
+};
+
+/// Backtracking parameter-list matcher supporting single and variadic `SigParamPat` slots.
+local match_sig_param_at(
+    p_pats: [SigParamPat],
+    pi: int,
+    c_params: [TypeId],
+    ci: int,
+    mode: SigTypeMode,
+    arena: TypeArena,
+    interner: StringInterner,
+    slot_tys: Map(Utf8String, TypeId),
+    variadic_counts: Map(Utf8String, int),
+) -> SigMatchOutcome {
+    if pi >= p_pats.len {
+        SigMatchOutcome(matched: ci == c_params.len, arena:, interner:, slot_tys:, variadic_counts:)
+    } else if pi < 0 {
+        SigMatchOutcome(matched: false, arena:, interner:, slot_tys:, variadic_counts:)
+    } else {
+        match p_pats[pi] {
+            #single(sp) -> match_sig_single_param(
+                sp,
+                p_pats,
+                pi,
+                c_params,
+                ci,
+                mode,
+                arena,
+                interner,
+                slot_tys,
+                variadic_counts,
+            ),
+            #variadic(vp) -> {
+                rem = c_params.len - ci;
+                hi = match vp.quant.max { #none -> rem, mx -> if mx < rem { mx } else { rem } };
+                loop {
+                    initial .take = vp.quant.min;
+                    initial .best = SigMatchOutcome(
+                        matched: false,
+                        arena:,
+                        interner:,
+                        slot_tys:,
+                        variadic_counts:,
+                    );
+                    while take <= hi && !best.matched;
+                    vc2 = if vp.anonymous { variadic_counts } else { variadic_counts.set(vp.name, take) };
+                    res = match_sig_param_at(
+                        p_pats,
+                        pi + 1,
+                        c_params,
+                        ci + take,
+                        mode,
+                        best.arena,
+                        best.interner,
+                        slot_tys,
+                        vc2,
+                    );
+                    best' = res;
+                    take' = take + 1;
+                }.best
+            },
+        }
+    }
+}
+
+/// Matches a single non-variadic parameter pattern [sp] against `c_params[ci]` and recurses.
+local match_sig_single_param(
+    sp: SigParamSingle,
+    p_pats: [SigParamPat],
+    pi: int,
+    c_params: [TypeId],
+    ci: int,
+    mode: SigTypeMode,
+    arena: TypeArena,
+    interner: StringInterner,
+    slot_tys: Map(Utf8String, TypeId),
+    variadic_counts: Map(Utf8String, int),
+) -> SigMatchOutcome {
+    if ci < 0 || ci >= c_params.len {
+        SigMatchOutcome(matched: false, arena:, interner:, slot_tys:, variadic_counts:)
+    } else {
+        ct = c_params[ci];
+        match sp.slot_name {
+            #none -> if sp.raw_ty == "_" {
+                match_sig_param_at(
+                    p_pats,
+                    pi + 1,
+                    c_params,
+                    ci + 1,
+                    mode,
+                    arena,
+                    interner,
+                    slot_tys,
+                    variadic_counts,
+                )
+            } else {
+                res = lower_type_str(sp.raw_ty, arena, interner);
+                if res is (TypeArena, StringInterner, TypeId) {
+                    (a2, i2, spec) = res;
+                    ok = match mode {
+                        #subtype -> non_never_subtype(a2, spec, ct),
+                        _ -> non_never_subtype(a2, ct, spec),
+                    };
+                    if !ok {
+                        SigMatchOutcome(matched: false, arena: a2, interner: i2, slot_tys:, variadic_counts:)
+                    } else {
+                        match_sig_param_at(
+                            p_pats,
+                            pi + 1,
+                            c_params,
+                            ci + 1,
+                            mode,
+                            a2,
+                            i2,
+                            slot_tys,
+                            variadic_counts,
+                        )
+                    }
+                } else { SigMatchOutcome(matched: false, arena:, interner:, slot_tys:, variadic_counts:) }
+            },
+            name -> match_sig_param_at(
+                p_pats,
+                pi + 1,
+                c_params,
+                ci + 1,
+                mode,
+                arena,
+                interner,
+                slot_tys.set(name, ct),
+                variadic_counts,
+            ),
+        }
+    }
+}
