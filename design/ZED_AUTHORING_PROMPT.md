@@ -96,7 +96,7 @@ main() -> int { dead = 1 + 2; 0 }                 // ✗ W_UNUSED_VALUE
 
 ## 2. Brace-Less `if..then..else`, Block `if`, & Branch Trichotomy ([`03-05b §4`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md#4-nested-ifelse-tree-trichotomy-x-lifting-and-union-of-return-types-typing))
 
-- **Expression form:** `if cond then expr1 else expr2` (chains via `else if cond2 then expr2 else expr3`). Mandatory `else` (`E_IF_THEN_MISSING_ELSE`); both arms must be single non-block `Or` expressions (`{ a: 1 }` is a record literal, not a block). Parenthesize an error tail inside a branch: `if c then (f() else #e -> 0) else 1` (unparenthesized `else #e -> 0` attaches outside the whole `if`).
+- **Expression form:** `if cond then expr1 else expr2` (chains via `else if cond2 then expr2 else expr3`). Mandatory `else` (`E_IF_THEN_MISSING_ELSE`); both arms must be single non-block `Or` expressions (`{ a: 1 }` is a record literal, not a block). Parenthesize an error tail inside a branch: `if c then (f() else #e -> @sentinel 0) else 1` (unparenthesized `else #e -> @sentinel 0` attaches outside the whole `if`).
 - **Block form:** `if cond { ... } else { ... }` (chains via `else if cond2 { ... } else { ... }`). One-armed `if cond { ... };` is valid **only** for **Form 0** effects (`m.stdout <- ...;` or `x' = ...;`).
 - **Strict branch-form symmetry:** Mixing `then expr` with `else { ... }` fails with `E_MIXED_IF_BRANCH_FORM`.
 - **Three-form trichotomy (`if` and `match`):** Every reachable arm in a nested `if..else` or `match` must agree on one shape: all **Form 0** (effect-only), all **Form 2** with identical lifted `.x` field sets (`E_BRANCH_EXPOSED_MISMATCH`), or all **Form 1 / Form 3** yielding union `T1 | T2 | ...` (`E_BRANCH_SHAPE_MISMATCH`). Statically dead arms are excluded.
@@ -135,7 +135,7 @@ tagged(c: bool) = if c {
 main() -> int {
     r = pick_fields(true, false);
     d = describe(4);
-    n = match d { #neg -> 0, v -> v };
+    n = match d { #neg -> @sentinel 0, v -> v };
     t = tagged(true);
     k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
     bucket(-3) + r.a + r.b + n + k
@@ -188,8 +188,8 @@ main() -> int {
 - **Type combinators:** Union `A | B`, intersection `A & B`, difference `(A | B) \ C` (never mix `\` with `|`/`&` unparenthesized), complement `!T`. Generics use parentheses (`Map(K, V)`, `Set(T)`, `Stream(T)`), never `<...>`. Unions on arrow LHS require parens: `(int | #a) -> int`; single-tuple key uses `((A, B)) -> C`.
 - **Structs & records:** `struct S { local tag: int, x: int }` supports width subtyping and functional update `s with { x = s.x + 1 }`. Braced `{ f: T }` is a structural record type; `{..}` is open record.
 - **Bounded domains & `IntervalSet`:** `int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `int[0..]`, `int[0..=0xD7FF, 0xE000..=0x10FFFF]`, `f64[finite]`. Multi-range `cp is int[0..<32, 92, 127, 128..=159]` (and `is not`) and `IntervalSet([...])` (`in`, `not in`, `.union`, `.intersect`, `.diff`) fold at PE time into 64-bit bitmasks, `.rodata` bitsets, or `O(log K)` binary search (and lower branchlessly under `@cryptosafe`).
-- **Failure atoms, typed `?` holes, & algebraic unions:** Fallible ops (`a div b`, `xs[i]`, `m.get(k)`) yield `#divByZero`, `#outOfBounds`, `#notFound`. Algebraic results use bare or payload atoms (`#ok(V) | #err(E)`; reject `#e()`; use `#e(..)` in type position for any payload). Handle locally via `else #atom -> val` or `else (#a | #b) -> val` (bare `e else val` is `E_SYN_BARE_ELSE`; prefer explicit `#atom` over `else _ ->`), or let atoms bubble in return unions. Use `?` in expression or type-annotation positions for compiler-assisted typed holes (`E_TYPED_HOLE`), queried with sorted subtype-compatible in-scope candidates and verified repairs via `zedc query --holes --json [--dot-assign]`.
-- **Exhaustive `match`:** Operator patterns **MUST** be parenthesized: `(a | b)`, `(0..=9)`, `(n is T)`, `(is T)`. Put `#atom` arms before value binders (`#outOfBounds -> 0, n -> n`), narrow tagged records with `{ tag: 1, val: x } -> x`, and omit `_ ->` on closed domains.
+- **Failure atoms, typed `?` holes, & algebraic unions:** Fallible ops (`a div b`, `xs[i]`, `m.get(k)`) yield `#divByZero`, `#outOfBounds`, `#notFound`. Algebraic results use bare or payload atoms (`#ok(V) | #err(E)`; reject `#e()`; use `#e(..)` in type position for any payload). Handle locally via `else #atom -> #domainErr`, `else #atom -> @sentinel val`, or `else (#a | #b) -> @sentinel val` (bare `e else val` is `E_SYN_BARE_ELSE`; unannotated same-domain fallbacks trigger `W_SILENT_SENTINEL`; prefer explicit `#atom` over `else _ ->`), or let atoms bubble in return unions. Use `?` in expression or type-annotation positions for compiler-assisted typed holes (`E_TYPED_HOLE`), queried with sorted subtype-compatible in-scope candidates and verified repairs via `zedc query --holes --json [--dot-assign]`.
+- **Exhaustive `match`:** Operator patterns **MUST** be parenthesized: `(a | b)`, `(0..=9)`, `(n is T)`, `(is T)`. Put `#atom` arms before value binders (`#outOfBounds -> @sentinel 0, n -> n`), narrow tagged records with `{ tag: 1, val: x } -> x`, and omit `_ ->` on closed domains.
 
 ```zed
 // Exact bounded domain aliases (zero sentinel values; compile-time range enforcement).
@@ -273,14 +273,14 @@ type Tri = int[-1..=1];
 
 tri_score(t: Tri) -> int = match t { -1 -> 10, 0 -> 20, 1 -> 30 };
 
-// Failure bubbles (`#outOfBounds`) vs. handled locally (`else #divByZero -> 0`).
+// Failure bubbles (`#outOfBounds`) vs. explicit `@sentinel` fallback.
 lookup_or_bubble(xs: [int], i: int) -> int | #outOfBounds = xs[i];
 
-safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> 0;
+safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> @sentinel 0;
 
 // Handle `#outOfBounds` before the value binder so `n` narrows strictly to `int`.
 main() -> int {
-    v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> 0, n -> n };
+    v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> @sentinel 0, n -> n };
     tri_score(1) + v + safe_ratio(20, 0)
 }
 ```
@@ -395,7 +395,7 @@ prefix_squares() -> [int] {
     sq.scan(0, (a, b) -> a + b)
 }
 
-lookup_or_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> 0;
+lookup_or_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> @sentinel 0;
 
 main() -> int {
     // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
@@ -403,9 +403,11 @@ main() -> int {
     ps = prefix_squares();
     m: int ->? int = Map();
     m1 = m.set(1, 10).set(2, 20);
-    // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
+    // Guard array indices with relational bounds; mark map defaults `@sentinel`.
     got = lookup_or_zero(m1, 2);
-    (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
+    s3 = if sq.len > 3 then sq[3] else 0;
+    p3 = if ps.len > 3 then ps[3] else 0;
+    s3 + p3 + got
 }
 ```
 
@@ -456,13 +458,13 @@ main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
 
 ## 8. Pure-Zed Performance (`<= O(n log n)`), UMP / Perceus `RC=1` Idioms, & Anti-Patterns ([`05-01 §2.4`](./05-compilation-and-runtime/01-zir-and-memory.md#24-perceus-exact-rc-borrow-inference-and-in-place-reuse))
 
-1. **The #1 Pure-Zed Perf Trap — UMP (Unified Memory Plan) & Perceus `RC=2` `.set` Copying:** Under UMP (compile-time Perceus elision, certified `RC=1` reuse, `Theta` SROA, scoped `RegionArena`, and zero-RAM fusion), referencing `xs` inside the `else` fallback of `xs.set(i, v)` (`✗ xs.set(i, v) else #outOfBounds -> xs`) keeps `xs` alive at `RC=2`, forcing an `O(n)` full-array copy on every update (`O(n^2)` in loops!). Always bounds-check **before** `.set` and return `[]` in the unreachable error arm so `xs` stays uniquely owned (`RC=1`, `O(1)` in-place reuse):
+1. **The #1 Pure-Zed Perf Trap — UMP (Unified Memory Plan) & Perceus `RC=2` `.set` Copying:** Under UMP (compile-time Perceus elision, certified `RC=1` reuse, `Theta` SROA, scoped `RegionArena`, and zero-RAM fusion), referencing `xs` inside the `else` fallback of `xs.set(i, v)` (`✗ xs.set(i, v) else #outOfBounds -> xs`) keeps `xs` alive at `RC=2`, forcing an `O(n)` full-array copy on every update (`O(n^2)` in loops!). Always bounds-check **before** `.set` so `zedc` proves `xs.set(idx, val)` statically total with `xs` uniquely owned (`RC=1`, `O(1)` in-place reuse; never alias `xs` in a fallback):
 
 ```zed
-// ✓ IDIOMATIC (RC=1 -> O(1) Perceus in-place reuse; matches `zed/selfhost/ds/id.zed`):
-set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-    xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
+// ✓ IDIOMATIC (RC=1 -> O(1) Perceus in-place reuse; statically total under guard):
+set_int(xs: [int], idx: int, val: int) -> [int] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
 
 // Build a length-n table iteratively in O(n) with zero RC=2 copies and zero recursion.
 main() -> int {
@@ -472,7 +474,7 @@ main() -> int {
         out' = out.push(i);
     }.out;
     updated = set_int(arr, 2, 99);
-    updated[2] else #outOfBounds -> 0
+    if updated.len > 2 then updated[2] else 0
 }
 ```
 
@@ -524,7 +526,7 @@ main(m) {
 ```zed
 // Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.
 main(m: MainArgs) {
-    raw_n = m.args[1] else #outOfBounds -> "10";
+    raw_n = if m.args.len > 1 then m.args[1] else "10";
     m.stdout <- raw_n;
 }
 ```
@@ -537,12 +539,12 @@ main(m: MainArgs) {
 2. **Modularity & DRY Pushdown:** Keep durable files `<= 500` LOC (`OVER_500 = 0`), prod functions `<= 80` LOC, lines `<= 110` cols (`zedc fmt --check`). Search `zed/prelude`, `zed/lib`, `libzed.<domain>.<mod>`, and lower rings before writing helpers; push reusable code downward rather than duplicating.
 3. **Testing, Coverage, & Parity:** Target `>= 95.0%` unrounded R/F/L coverage with zero failed/ignored tests, fail-closed negative controls, and 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `live_objects == 0`).
 4. **Hardware-PMU `<= O(n log n)` Benchmarks:** Verify `1x -> 8x` scaling (`zedc bench --require-pmu`) at `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` for `O(1)`, `<= 2.0x` for `O(log n)`, with explicit heap budgets and quadratic negative controls.
-5. **Markdown Docstrings & Static Totality:** Document every module (`//!`) and top-level decl (`///`) per [`06-01 §1.2`](06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard) (`zedc doc --test --document-private --strict-links --dot-assign`). Enforce Static totality via refinement bounds (zero silent `#outOfBounds` swallowers), pure core capabilities (`PortCaps = []`), `with taint(...)` / `@cryptosafe(#secret)` boundaries, and maximal idiomatic Zed (`zed://docs/style-guide`).
+5. **Markdown Docstrings & Static Totality:** Document every module (`//!`) and top-level decl (`///`) per [`06-01 §1.2`](06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard) (`zedc doc --test --document-private --strict-links --dot-assign`). Enforce static totality via refinement bounds (zero silent `#outOfBounds` swallowers), pure core capabilities (`PortCaps = []`), `with taint(...)` / `@cryptosafe(#secret)` boundaries, and maximal idiomatic Zed (`zed://docs/style-guide`).
 
 ### Pre-Emit Authoring Checklist
 
 1. **Drill down on specifics:** Consult `zed://docs/style-guide` (`docs/ZED_STYLE_GUIDE.md`), `zed://grammar/full` (`zed/grammar/{lexical,syntax}.peg`), `zed://docs/cli-reference` (`docs/CLI_REFERENCE.md`), `06-01 §1.2` docstrings, and `design/` chapters whenever any syntax, switch, or idiom is uncertain.
 2. **Block polarity & branches:** Zero block `local`; `if c then a else b` or `if c { ... } else { ... }` (never mixed); matching `.x` sets across Form 2 arms; no redundant `x' = x;` or unused locals (`_ = e;`).
-3. **Boundedness, maps, & errors:** Narrow integer domains (`int[0..=15]`, `int[0..<xs.len]`), bare `#atom` discriminants, total maps / `K <-> V` bijective maps, explicit `else #atom -> ...`, zero `.filter(` (use `.where`/`.whereMap`), and zero magic numbers.
-4. **Zero-copy & formatting:** Bounds-check before `.set` with `else #outOfBounds -> []` (`RC == 1`); iterative flat-arena `<= O(n log n)` loops; auto-format with `zedc fmt <file.zed>` and verify `zedc fmt --check` + `zedc check --deny-warnings --dot-assign`.
+3. **Boundedness, maps, & errors:** Narrow integer domains (`int[0..=15]`, `int[0..<xs.len]`), bare `#atom` discriminants, total maps / `K <-> V` bijective maps, explicit `else #atom -> #domainErr` or `@sentinel` (zero silent swallowers), zero `.filter(` (use `.where`/`.whereMap`), and zero magic numbers.
+4. **Zero-copy & formatting:** Bounds-check before `.set` so `xs.set(idx, val)` is statically total (`RC == 1`, never alias `xs` in a fallback); iterative flat-arena `<= O(n log n)` loops; auto-format with `zedc fmt <file.zed>` and verify `zedc fmt --check` + `zedc check --deny-warnings --dot-assign`.
 5. **Durability gates:** Enforce 3-level DAG layering, `<= 500` LOC/file, DRY pushdown, `>= 95.0%` coverage, `1x -> 8x` `<= 9.0x` PMU benchmarks, and `zedc doc --test --strict-links` (`zed://docs/style-guide` §9).
