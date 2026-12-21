@@ -22,7 +22,9 @@
    (zero `#notFound`, zero `else` boilerplate) and constant-folds at compile time (`S0`).
 4. **First-class bijective maps (`K <-> V` + `.inv`):** Use `{ #fp <-> 29, #lr <-> 30 }` for
    invertible tables. Both `REG[#lr]` and `REG.inv[30]` are statically total and fold to
-   immediates without UFCS shadowing.
+   immediates without UFCS shadowing. Reserve `K <-> V` for tables whose `.inv` is actually
+   queried; use one-way `K -> V` when only forward lookup is needed (especially for
+   string-valued tables).
 5. **Preserve singleton types on scalar constants:** Omit `: int` on top-level integer
    constants (`WORD_BYTES = 4;`, never `WORD_BYTES: int = 4;`) so `zed-check` keeps exact
    singleton bounds (`int[4..=4]`).
@@ -68,9 +70,19 @@ main() -> int {
      state; bare `c` returns the penultimate state!).
    - **Form 2 (`.` last-frame record, leading `.`):** Omit any bare tail and dot-expose state
      via `initial .c = ...;` (read `.c`) or top-level `.seen' = ...;` (read `.seen'`).
-4. **Automatic carry-forward & canonical punning:** Omit `x' = x;` on unchanged branches
-   (`W_REDUNDANT_SELF_NEXT_ASSIGN`), write `x'` at most once per path, and pun matching names
-   (`Counter(n:, step:)`, never `Counter(n: n, step: step)`).
+4. **Automatic carry-forward, zero dead Form 0 `{}` arms, & canonical punning:** Omit
+   `x' = x;` on unchanged branches (`W_REDUNDANT_SELF_NEXT_ASSIGN`), write `x'` at most once
+   per path, and pun matching names (`Counter(n:, step:)`, never `Counter(n: n, step: step)`).
+   Never write empty `#none -> {}` / `_ -> {}` arms (`E_DEAD_EFFECTLESS_BLOCK`) — use a
+   value-returning `match` (`acc' = match opt { #none -> acc, v -> f(acc, v) };`) or
+   one-armed `if cond { acc' = v; };`. Never combine primed updates (`x' = v;`) with `break;`
+   on the same path (use an explicit `done` flag when the final step must commit). Annotate
+   tuple loop accumulators (`initial .acc: (int, int) = (0, 0);`) and avoid nested LHS tuple
+   destructuring (`(rest, (a, b)) = ...`) — flatten or use a named struct.
+5. **Functional struct update (`s with { ... }`) & branch symmetry:** Prefer `s with { x = v }`
+   over manual 6+ field reconstructors. Never mix `if c then a` with `else { b }` (`{ b }`
+   parses as a `Set(T)` literal or `E_MIXED_IF_BRANCH_FORM`); inside indented `match` arms or
+   long lines, prefer braced `if c { a } else { b }` to avoid deep `CanonFmt` wrapping.
 
 Before (avoid — redundant `x' = x;`, unpunned constructor, manual tuple plumbing):
 ```text
@@ -117,11 +129,15 @@ main() -> int = run_tail(5) + run_frame(4);
 ## 3. Declarative Pipelines: `.where(...)` / `.whereMap(...)`, Ranges, & `><` Reductions
 
 1. **Use `.where(...)` / `.whereMap(...)` — NEVER `.filter(`:** `.filter(` is banned in Zed
-   source. Use `.where(p)` to keep matching elements (e.g. `xs.where(keep)`) and `.whereMap(f)`
-   to transform and drop `#none` in one fused pass.
-2. **Comprehensions & fused pipelines:** Prefer `for i in 0..<n { expr }`, `.where`, `.map`,
-   `.scan`, `.foldl`, and `.orderedValues` over hand-allocated scratch vectors — UMP fuses
-   them in registers with zero intermediate heap allocations.
+   source. Use `.where(p)` to keep matching elements and `.whereMap(f)` to transform and drop
+   `#none` in one fused pass. **Important:** `xs.where(p)` on `[T]` returns key-preserving
+   `Map(int[0..], T)`, NOT `[T]` — append `.orderedValues` when you need a dense `[T]`.
+2. **Comprehensions & fused pipelines:** Prefer `for i in 0..<n { expr }` (never wrap in
+   `[for ...]`, as `for` already yields `[T]`), `.where`, `.map`, `.any`/`.all`, `.scan`,
+   `.foldl`, `Set(int)` + `.orderedValues` (for `O(n log n)` deduplication), and `.orderedValues`
+   over hand-allocated `loop`/`.push` fillers — UMP fuses them in registers with zero
+   intermediate heap allocations. Note `++` concatenates `Utf8String`, while `[T]` uses
+   `.concat(...)` / `.push(...)`; partial maps `K ->? V` have no `.len` (`E_NON_FINITE_OP`).
 3. **Deterministic parallel reductions (`><`):** Use `xs >< (+) tree` (default canonical
    balanced tree — bit-identical floats across core counts) or `compensated` (Neumaier `O(eps)`).
    Filter failure atoms with `.where` before reducing.
@@ -179,18 +195,26 @@ main() -> int | #badFrame {
 1. **Failure as data, never silent sentinels:** Return `#ok(V) | #err(E)` or loose failure
    unions (`int | #divByZero`, `T | #outOfBounds`). Returning an unannotated same-domain
    fallback silently swallows failure (`W_SILENT_SENTINEL`).
-2. **Explicit `@sentinel` vs. disjoint domain-atom rewrites:** When an API boundary genuinely
-   needs an in-band sentinel, mark it explicitly (`else #outOfBounds -> @sentinel -1`). When
-   rewriting a failure atom to a disjoint domain atom (`else #notFound -> #userNotFound`),
-   omit `@sentinel` (`W_REDUNDANT_SENTINEL`). Using `@sentinel` outside an `else` failure arm
-   or degenerate identity-unwrap `match` failure arm is an error (`E_MISPLACED_SENTINEL`).
+2. **Explicit `@sentinel` vs. direct `match` & `.contains(k)`:** Prefer direct continuation
+   `match m.get(k) { #notFound -> ..., v -> ... }` (or `match xs.pop()`) over `@sentinel -1` /
+   `@sentinel ""` + follow-up `if idx >= 0` checks. For pure boolean membership maps storing
+   only `true`, use `m.contains(k)` or `Set(K)` instead of `m.get(k) else #notFound ->
+   @sentinel false` *(note: if a `Map(K, bool)` stores both `true` and `false`, `.contains(k)`
+   is NOT equivalent)*. When an API boundary genuinely needs an in-band sentinel — including
+   same-domain fallback chains (`try_a() else #err -> @sentinel try_b()`) — mark it explicitly
+   with `@sentinel`. When rewriting a failure atom to a disjoint domain atom (`else #notFound
+   -> #userNotFound`), omit `@sentinel` (`W_REDUNDANT_SENTINEL`). Using `@sentinel` outside an
+   `else` failure arm or degenerate identity-unwrap `match` failure arm is an error
+   (`E_MISPLACED_SENTINEL`).
 3. **Single explicit `else` clause:** Handle failures with `else #atom -> val`,
    `else #a -> v1, #b -> v2`, or `else { #a -> v1, #b -> v2 }`. Never write bare `e else v`
    (`E_SYN_BARE_ELSE`), never chain `else ... else ...` (`E_SYNTAX_CHAINED_ELSE`), and never
    use wildcard `else _ ->` in `zed/selfhost/`.
-4. **Exhaustive `match` ordering:** Place `#atom` arms before value binders (`#notFound ->
-   @sentinel 0, v -> v`), parenthesize operator patterns (`(a | b)`, `(0..=9)`), and omit
-   `_ ->` on closed domains.
+4. **Exhaustive `match` ordering & `is` predicates:** Place `#atom` arms before value binders
+   (`#notFound -> @sentinel 0, v -> v`), parenthesize operator patterns (`(a | b)`, `(0..=9)`),
+   omit `_ ->` on closed domains, and remember or-patterns (`#a | #b`) cannot bind variables.
+   Use `x is #atom` (never `x == #atom`) on sum types containing non-finite/payload variants
+   (`E_NON_FINITE_OP`), and `(v is T) -> ...` for concise union-forwarding arms.
 
 ```zed
 type Err = #empty | #big;
@@ -224,10 +248,19 @@ main() -> int | #zeroDivisor | #userNotFound {
 1. **Tight domain types:** Constrain parameters and struct fields (`int[0..=15]`,
    `int[0..=255]`, `int[0..<xs.len]`, `int[1..]`, `f64[finite]`). Never accept unbounded `int`
    with silent `_ ->` catch-alls or 10–97-arm character `match` ladders.
-2. **Prove safety statically:** Use relational bounds (`idx: int[0..<xs.len]`), `where`,
-   `@ensure`, or explicit pre-checks so the checker proves array indexing, division, and map
-   lookups total. Do not mask real indexing bugs behind silent `else #outOfBounds -> 0`
-   swallowers.
+2. **Prove safety statically via positive guards & pre-bound locals:**
+   - Prefer **positive length guards** (`if xs.len > 0 { ... xs[0] ... } else { ... }`, and
+     `if xs.len > 1` for `xs[0]` + `xs.pop()`) over negated `if xs.len == 0 ... else` so
+     `zed-check` narrows `0 < xs.len` directly.
+   - Guard `.pop()` with `while stk.len > 0` or `if stk.len > 0 { (stk', top) = stk.pop(); }`
+     (statically total, `RC == 1`; hoist struct-field stacks to a local `stk = st.stk;` first
+     and never wrap `.pop()` in a 1-line helper across a `while stk.len > 0` loop).
+   - Guard `s.byte_at(i)` with `i >= 0 && i < s.byte_len`, `m.get(k)` with `if m.contains(k)`,
+     `a div d` / `a mod d` with `d: int[1..]` or `if d > 0` (preserving `int[0..<d]` intervals!),
+     and `shl`/`shr` shift counts with `int[0..]` (bind differences like `rem = a - b;` BEFORE
+     `if rem > 0` so narrowing tracks `rem` directly).
+   - Never mask real indexing bugs behind silent `else #outOfBounds -> 0` swallowers; use
+     cursor-indexed loops (`initial head = 0; while head < q.len;`) for total `O(n)` BFS queues.
 3. **Use prelude bounded helpers:** Use `from_codepoint`, constant `.char_at(n)`, and
    `zed/prelude/text.zed` (`hex_nibble`, `dec_digit`, `byte_to_hex`, `int_to_dec`).
 
@@ -263,14 +296,19 @@ main() -> int {
 
 1. **Avoid the `RC == 2` `.set` copy trap:** Referencing `xs` in `xs.set(i, v) else
    #outOfBounds -> xs` keeps `xs` live at `RC == 2`, forcing an `O(n)` copy per update
-   (`O(n^2)` in loops). Always guard bounds **before** `.set` and return `[]` in the
-   unreachable error arm so `xs` stays uniquely owned (`RC == 1`, `O(1)` in-place reuse).
+   (`O(n^2)` in loops). Always guard bounds **before** `.set` (`if idx >= 0 && idx < xs.len
+   { xs.set(idx, val) } else { xs }`) so `zedc` proves `.set` statically total with `xs`
+   uniquely owned (`RC == 1`, `O(1)` in-place reuse) — omit any redundant `else #outOfBounds`
+   arm (`W_UNREACHABLE_HANDLER`).
 2. **Flat arenas + iterative worklists:** Store graphs, ASTs, and IRs in flat `[Node]` arenas
    indexed by integer IDs and traverse with explicit `loop` worklists (`<= O(n log n)`).
    Never use unbounded recursion or `O(n^2)` nested scans.
-3. **Zero trivial 1-line forwarding wrappers:** Never write passthroughs like
-   `foo_new(x) = Foo(x:)` or `set_union(a, b) = a.union(b)` — call constructors and methods
-   directly inline.
+3. **Clean splits & zero forwarding wrappers:** Split large passes along `match_* -> Plan` /
+   `emit_*` or loop-state struct + step-helper boundaries to stay `<= 500` LOC/file and `<= 80`
+   LOC/fn. Never write trivial 1-line forwarding wrappers (`foo_new(x) = Foo(x:)`). Alias union
+   map values (`type V = A | B; K ->? V`), avoid reserved keywords as identifiers (`desc`,
+   `law`, `emit`), and note `import m.{Sym}` does not re-export `Sym` (use `import a.b as ab;`
+   for module aliases).
 
 Before (avoid — aliases `xs` in `else`, forcing `RC == 2` full-array copy on every step):
 ```text
@@ -334,4 +372,24 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 See the normative docstring specification in
 [`design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)
 for complete ZedDoc rules and executable doc-test fence tags (`zed`, `zed no-run`,
-`zed pseudo`).
+`zed pseudo`). Note for `zedc doc --test --document-private --strict-links --dot-assign`:
+`[sym]` resolves same-unit decls, params, and fields; backtick imported cross-module types,
+dotted field paths (`` `plan.out_val` ``), and non-link brackets (`` `[int]` ``, `` `xs[i]` ``).
+Place extracted `local` helpers *above* the parent function's `///` docblock, write inline
+`test { expr -> expected, ... }` with comma-separated rows, and return `bool` from `@test` /
+`test_*` functions.
+
+## 10. Standard Whole-Codebase Structural Audits (`zedc query --ast-match`)
+
+Run these verified Ch. VI.6 structural queries (or MCP `lsp_ast_match`) to sweep an entire
+workspace for legacy anti-patterns in seconds:
+
+| Audit Target | `zedc query --root <DIR> --dot-assign --json --ast-match ...` |
+|---|---|
+| Perceus `RC == 2` `.set` trap | `'${xs}.set(${i}, ${v}) else #outOfBounds -> ${fb}' --where-json '[{"same_symbol":["$xs","$fb"]}]'` |
+| Redundant `.set` fallback | `'${xs}.set(${i}, ${v}) else #outOfBounds -> []'` |
+| Banned `.filter(` calls | `'${xs}.filter(${f})'` |
+| Wildcard `else _ ->` | `'${e} else _ -> ${fb}'` |
+| Map membership `@sentinel false` | `'${m}.get(${k}) else #notFound -> @sentinel false'` *(check `false` is never stored!)* |
+| Guardable `.pop()` / `.first` | `'${xs}.pop() else #empty -> @sentinel ${d}'` / `'${xs}.first else #none -> @sentinel ${d}'` |
+| Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
