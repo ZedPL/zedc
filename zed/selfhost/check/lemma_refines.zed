@@ -1,0 +1,345 @@
+//! Static checking for `lemma(P)` proof hints and `@refines(spec, ...)` relational accuracy specs.
+//!
+//! `lemma(P)` asserts a pure boolean predicate `P` that is statically discharged by the surface obligation
+//! evaluator in `#releaseErased` mode (or left as a debug check in `#debugCheck` mode) and completely erased
+//! from runtime codegen. `@refines(spec, rel_err:, abs_err:)` relates an optimized implementation function to
+//! a strict reference specification function and certifies its error budget.
+//!
+//! Mirrors: crates/zed-check/src/lemma_refines.rs
+
+import check.cone_walk.{collect_expr_preorder};
+import check.lemma_refines.refines_eval.{check_unit_refines, unwrap_fn_decl};
+import check.lemma_refines.types.{
+    CheckedLemmaSite,
+    CheckedRefinesSite,
+    E_LEMMA_ARITY,
+    E_LEMMA_IMPURE,
+    E_LEMMA_NON_BOOL,
+    E_LEMMA_REFUTED,
+    E_LEMMA_UNPROVED,
+    E_REFINES_BOUND_VIOLATED,
+    E_REFINES_BUDGET_CONFLICT,
+    E_REFINES_INVALID_ARGS,
+    E_REFINES_INVALID_TOLERANCE,
+    E_REFINES_IN_CRYPTOSAFE,
+    E_REFINES_PLACEMENT,
+    E_REFINES_SELF_REF,
+    E_REFINES_SIGNATURE_MISMATCH,
+    E_REFINES_SPEC_NOT_STRICT,
+    E_REFINES_UNKNOWN_SPEC,
+    LemmaMode,
+    LemmaRefinesConfig,
+    LemmaRefinesReport,
+    LemmaStatus,
+    RefinesSpec,
+    lemma_refines_config_default,
+    lemma_refines_report_empty,
+};
+import check.obligations.surface_eval.{eval_surface_obligation};
+import diag.bag.{diag_bag_push};
+import diag.model.{DiagDoc, diag_error};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Outcome of inspecting a call expression as a `lemma(...)` builtin invocation.
+///
+/// ## Variants
+/// - `#notLemma`: Call is not a `lemma(...)` invocation.
+/// - `#lemmaOk`: Valid `lemma(P)` call returning `unit` (`()`).
+/// - `#lemmaErr`: Rejected `lemma(...)` call carrying its diagnostic.
+type LemmaCallCheck = #notLemma | #lemmaOk(CheckedLemmaSite) | #lemmaErr(DiagDoc);
+
+/// Returns `true` iff [name] is a pure-surface builtin permitted inside `lemma(P)` predicates.
+local is_pure_lemma_builtin(name: Utf8String) -> bool = match name {
+    "abs" -> true,
+    "min" -> true,
+    "max" -> true,
+    "len" -> true,
+    "implies" -> true,
+    "sqrt" -> true,
+    "sin" -> true,
+    "cos" -> true,
+    "exp" -> true,
+    "ln" -> true,
+    "fma" -> true,
+    "floor" -> true,
+    "ceil" -> true,
+    "trunc" -> true,
+    "is_finite" -> true,
+    "is_nan" -> true,
+    "all" -> true,
+    "any" -> true,
+    "count" -> true,
+    "sum" -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [callee_name] is the erased `lemma` builtin name.
+is_erased_lemma_callee(callee_name: Utf8String) -> bool = callee_name == "lemma";
+
+/// Returns `true` when [callee_expr] is a bare `#name` resolving to `"lemma"`.
+try_enter_lemma_zir(ast: AstArena, interner: StringInterner, callee_expr: ExprId) -> bool = match arena_expr(
+    ast,
+    callee_expr,
+) {
+    #none -> false,
+    #name(sym) -> match interner_resolve(interner, sym) { #none -> false, nm -> is_erased_lemma_callee(nm) },
+    _ -> false,
+};
+
+/// Kernel-mode counterpart of [try_enter_lemma_zir]: returns `true` iff [callee_name] is `"lemma"`.
+try_enter_lemma_kernel(callee_name: Utf8String) -> bool = is_erased_lemma_callee(callee_name);
+
+/// Checks all `lemma(...)` and `@refines(...)` sites in a unit using the default release-erased config.
+check_unit_lemma_refines(
+    ast: AstArena,
+    interner: StringInterner,
+    top_decls: [DeclId],
+) -> LemmaRefinesReport = check_unit_lemma_refines_with_config(
+    ast,
+    interner,
+    top_decls,
+    lemma_refines_config_default(),
+);
+
+/// Checks all `lemma(...)` and `@refines(...)` sites in a unit under explicit [cfg].
+check_unit_lemma_refines_with_config(
+    ast: AstArena,
+    interner: StringInterner,
+    top_decls: [DeclId],
+    cfg: LemmaRefinesConfig,
+) -> LemmaRefinesReport {
+    fn_map = collect_top_fn_map(ast, top_decls);
+    rep0 = lemma_refines_report_empty();
+    rep1 = check_unit_lemmas(ast, interner, top_decls, cfg.lemma_mode, rep0);
+    check_unit_refines(ast, interner, top_decls, fn_map, cfg, rep1)
+}
+
+/// Builds a `Map(SymId.raw, DeclId)` of all top-level function declarations in [top_decls].
+collect_top_fn_map(ast: AstArena, top_decls: [DeclId]) -> Map(int, DeclId) = loop i {
+    initial .m: Map(int, DeclId) = Map();
+    while i < top_decls.len;
+    did = top_decls[i];
+    m' = match unwrap_fn_decl(ast, did) { #none -> m, df -> m.set(df.name.raw, did) };
+}.m;
+
+/// Scans every top-level function, method, bind, and expression declaration for `lemma(...)` calls.
+check_unit_lemmas(
+    ast: AstArena,
+    interner: StringInterner,
+    top_decls: [DeclId],
+    mode: LemmaMode,
+    report: LemmaRefinesReport,
+) -> LemmaRefinesReport = loop i {
+    initial .rep = report;
+    while i < top_decls.len;
+    did = top_decls[i];
+    rep' = check_decl_lemmas(ast, interner, did, mode, rep);
+}.rep;
+
+/// Unwraps `#annotated` wrappers and scans a single declaration's body expression for `lemma(...)` sites.
+local check_decl_lemmas(
+    ast: AstArena,
+    interner: StringInterner,
+    did: DeclId,
+    mode: LemmaMode,
+    report: LemmaRefinesReport,
+) -> LemmaRefinesReport {
+    inner = loop {
+        initial .cur = did;
+        initial .done = false;
+        while !done;
+        match arena_decl(ast, cur) {
+            #annotated(da) -> {
+                cur' = da.decl;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    }.cur;
+    match arena_decl(ast, inner) {
+        #function(df) -> scan_expr_for_lemmas(ast, interner, df.body, df.params, mode, report),
+        #method(dm) -> scan_expr_for_lemmas(ast, interner, dm.body, dm.params, mode, report),
+        #bind(db) -> scan_expr_for_lemmas(ast, interner, db.value, [], mode, report),
+        #expr(eid) -> scan_expr_for_lemmas(ast, interner, eid, [], mode, report),
+        _ -> report,
+    }
+}
+
+/// Walks every expression in [root] in preorder and checks every `lemma(...)` call site.
+scan_expr_for_lemmas(
+    ast: AstArena,
+    interner: StringInterner,
+    root: ExprId,
+    params: [Param],
+    mode: LemmaMode,
+    report: LemmaRefinesReport,
+) -> LemmaRefinesReport {
+    nodes = collect_expr_preorder(ast, root);
+    loop i {
+        initial .rep = report;
+        while i < nodes.len;
+        eid = nodes[i];
+        rep' = match try_check_lemma_call(ast, interner, eid, params, mode) {
+            #notLemma -> rep,
+            #lemmaOk(site) -> rep with { lemma_sites = rep.lemma_sites.push(site) },
+            #lemmaErr(d) -> rep with { diags = diag_bag_push(rep.diags, d) },
+        };
+    }.rep
+}
+
+/// Checks whether [call_expr] is a `lemma(...)` invocation and verifies arity, boolean shape, purity, and
+/// static discharge under [mode].
+try_check_lemma_call(
+    ast: AstArena,
+    interner: StringInterner,
+    call_expr: ExprId,
+    params: [Param],
+    mode: LemmaMode,
+) -> LemmaCallCheck = match arena_expr(ast, call_expr) {
+    #call(c) -> if !try_enter_lemma_zir(ast, interner, c.callee) { #notLemma } else {
+        call_span = if call_expr >= 0
+            && call_expr < ast.expr_spans.len then ast.expr_spans[call_expr] else span_synthetic();
+        try_check_lemma_builtin(ast, interner, call_expr, c.args, call_span, params, mode)
+    },
+    _ -> #notLemma,
+};
+
+/// Validates arguments and verifies a `lemma(...)` builtin call site.
+try_check_lemma_builtin(
+    ast: AstArena,
+    interner: StringInterner,
+    call_expr: ExprId,
+    args: [CallArg],
+    call_span: Span,
+    params: [Param],
+    mode: LemmaMode,
+) -> LemmaCallCheck {
+    if args.len != 1 {
+        #lemmaErr(diag_error(E_LEMMA_ARITY, call_span, "`lemma(...)` requires exactly 1 boolean argument"))
+    } else {
+        match args[0].value {
+            #none -> #lemmaErr(
+                diag_error(E_LEMMA_ARITY, call_span, "`lemma(...)` requires a predicate expression"),
+            ),
+            pred_expr -> if !looks_bool_predicate(ast, pred_expr) {
+                #lemmaErr(
+                    diag_error(
+                        E_LEMMA_NON_BOOL,
+                        call_span,
+                        "`lemma(P)` argument must be a boolean predicate",
+                    ),
+                )
+            } else { verify_lemma_site(ast, interner, call_expr, pred_expr, call_span, params, mode) },
+        }
+    }
+}
+
+/// Verifies purity and discharges [pred_expr] via `eval_surface_obligation` under [mode].
+verify_lemma_site(
+    ast: AstArena,
+    interner: StringInterner,
+    call_expr: ExprId,
+    pred_expr: ExprId,
+    call_span: Span,
+    params: [Param],
+    mode: LemmaMode,
+) -> LemmaCallCheck {
+    if expr_has_impure_call(ast, interner, pred_expr) {
+        #lemmaErr(
+            diag_error(
+                E_LEMMA_IMPURE,
+                call_span,
+                "`lemma(P)` predicate must be pure and cannot perform effects or impure calls",
+            ),
+        )
+    } else {
+        match eval_surface_obligation(ast, pred_expr, params, interner) {
+            #proved(grade) -> #lemmaOk(
+                CheckedLemmaSite(
+                    expr_id: call_expr,
+                    predicate_expr: pred_expr,
+                    span: call_span,
+                    status: #dischargedStatic(grade),
+                ),
+            ),
+            #refuted(witness) -> #lemmaErr(
+                diag_error(E_LEMMA_REFUTED, call_span, "`lemma(P)` statically refuted: " ++ witness),
+            ),
+            #open -> match mode {
+                #debugCheck -> #lemmaOk(
+                    CheckedLemmaSite(
+                        expr_id: call_expr,
+                        predicate_expr: pred_expr,
+                        span: call_span,
+                        status: #checkModeVerified,
+                    ),
+                ),
+                #releaseErased -> #lemmaErr(
+                    diag_error(
+                        E_LEMMA_UNPROVED,
+                        call_span,
+                        "`lemma(P)` could not be statically discharged in release mode",
+                    ),
+                ),
+            },
+        }
+    }
+}
+
+/// Returns `true` iff [expr] contains any effectful/impure construct or unapproved call.
+expr_has_impure_call(ast: AstArena, interner: StringInterner, expr: ExprId) -> bool {
+    nodes = collect_expr_preorder(ast, expr);
+    loop i {
+        initial .impure = false;
+        while i < nodes.len && !impure;
+        impure' = match arena_expr(ast, nodes[i]) {
+            #mutMethodCall(_) -> true,
+            #call(c) -> match arena_expr(ast, c.callee) {
+                #none -> true,
+                #name(sym) -> match interner_resolve(interner, sym) {
+                    #none -> true,
+                    nm -> !is_pure_lemma_builtin(nm),
+                },
+                _ -> true,
+            },
+            #methodCall(mc) -> match interner_resolve(interner, mc.method) {
+                #none -> true,
+                nm -> !is_pure_lemma_builtin(nm),
+            },
+            _ -> false,
+        };
+    }.impure
+}
+
+/// Conservatively rejects obvious non-boolean literal/arithmetic roots passed to `lemma(P)`.
+local looks_bool_predicate(ast: AstArena, expr: ExprId) -> bool = match arena_expr(ast, expr) {
+    #int(_) -> false,
+    #rat(_) -> false,
+    #float(_) -> false,
+    #string(_) -> false,
+    #stringInterp(_) -> false,
+    #atom(_) -> false,
+    #array(_) -> false,
+    #tuple(_) -> false,
+    #record(_) -> false,
+    #binary(b) -> match b.op {
+        #eq -> true,
+        #ne -> true,
+        #lt -> true,
+        #le -> true,
+        #gt -> true,
+        #ge -> true,
+        #and -> true,
+        #or -> true,
+        #in -> true,
+        #notIn -> true,
+        _ -> false,
+    },
+    #annotated(a) -> looks_bool_predicate(ast, a.expr),
+    _ -> true,
+};

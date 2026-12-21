@@ -1,0 +1,494 @@
+//! UMP Algebraic Map/Set Query Fusion & Intermediate Materialization Elision (`map_query_fuse`).
+//!
+//! Mirrors: crates/zed-opt/src/map_query_fuse.rs
+//!
+//! Strictly iterative `O(|V| + |E|)` with zero `@sentinel` sites. Laws:
+//! - (a) non-escaping `SetUnion`/`SetInter`/`SetDiff` + `SetContains` fusion;
+//! - (b) exact-SSA-key `MapSet`/`MapRemove` query folding (non-float keys, `#notFound`-safe);
+//! - (c) `ArrayLen(MapKeys/MapValues(m))` -> `MapLen(m)` with dead-producer elision. `@cryptosafe` and
+//!   `full_scan` `ParBool` regions are never rewritten.
+
+import opt.map_query_fuse_state.{
+    MapQueryFuseReport,
+    RegionFuseState,
+    UseTracker,
+    emit_bool_prim,
+    is_pure_query_out,
+    map_query_fuse_report_default,
+    neutralize_node_unit,
+    push_value_pool_slice,
+    resolve_repl,
+    rewrite_uses_in_region_tree,
+    same_region_prim_producer,
+    set_node_kind_inputs,
+    use_tracker_build,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.error.{ZirError};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, PrimOp, id_span_empty};
+import zir.validate.{validate_module};
+
+/// Bounded per-region fixpoint passes so cascaded fusions converge without unbounded looping.
+MAX_REGION_FIXPOINT_PASSES = 4;
+
+/// Output bundle returned by [fuse_map_queries] and [fuse_map_queries_validated].
+struct MapQueryFuseOut {
+    /// Potentially rewritten ZIR module.
+    module: ZirModule,
+    /// Summary metrics of algebraic rewrites and dead-intermediate eliminations.
+    report: MapQueryFuseReport,
+}
+
+/// Appends `(rid, flag)` for every region ID in pool span [bs] onto [st].
+local push_tagged_span(m: ZirModule, bs: IdSpan, flag: bool, st: [(RegionId, bool)]) -> [(
+    RegionId,
+    bool,
+)] = match zir_region_pool_slice(m, bs) {
+    #none -> st,
+    #some(rs) -> loop k {
+        initial .s = st;
+        while k < rs.len;
+        s*.push((rs[k], flag));
+    }.s,
+};
+
+/// Computes iterative preorder region list and per-region `@cryptosafe`/`full_scan` mask.
+local compute_preorder_and_crypto(m: ZirModule) -> ([RegionId], [bool]) {
+    init_crypto = for _ in 0..<m.regions.len { false };
+    init_seen = for _ in 0..<m.regions.len { false };
+    init_stack = loop i {
+        initial .st: [(RegionId, bool)] = [];
+        while i < m.funcs.len;
+        idx = m.funcs.len - 1 - i;
+        st*.push((m.funcs[idx].body, zir_is_cryptosafe_func(m, idx)));
+    }.st;
+    res = loop {
+        initial .stack = init_stack;
+        initial .seen = init_seen;
+        initial .crypto = init_crypto;
+        initial .order: [RegionId] = [];
+        while stack.len > 0;
+        (rest, item) = stack.pop();
+        (rid, is_c) = item;
+        if rid < 0 || rid >= m.regions.len || get_bool(seen, rid, true) {
+            stack' = rest;
+        } else {
+            seen' = if rid < seen.len { seen.set(rid, true) } else { seen };
+            crypto' = if is_c && rid < crypto.len { crypto.set(rid, true) } else { crypto };
+            order*.push(rid);
+            reg = m.regions[rid];
+            stack' = loop i {
+                initial .st = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                st' = if nid >= 0 && nid < m.nodes.len {
+                    match m.nodes[nid].kind {
+                        #theta(b) -> st.push((b, is_c)),
+                        #lambda(_, _, b) -> st.push((b, is_c)),
+                        #parBool(_, full_scan, bs) -> push_tagged_span(m, bs, is_c || full_scan, st),
+                        #gamma(bs) -> push_tagged_span(m, bs, is_c, st),
+                        #parFork(_, _, _, bs) -> push_tagged_span(m, bs, is_c, st),
+                        #dagSchedule(_, bs, _) -> push_tagged_span(m, bs, is_c, st),
+                        #elseHandle(body, arms_sp, def_arm) -> {
+                            s1 = st.push((body, is_c));
+                            s2 = match zir_else_arms(m, arms_sp) {
+                                #none -> s1,
+                                #some(arms) -> loop k {
+                                    initial .s = s1;
+                                    while k < arms.len;
+                                    s*.push((arms[k].handler, is_c));
+                                }.s,
+                            };
+                            match def_arm { #some(d) -> s2.push((d, is_c)), #none -> s2 }
+                        },
+                        _ -> st,
+                    }
+                } else { st };
+            }.st;
+        };
+    };
+    (res.order, res.crypto)
+}
+
+/// Law (a): fuses `SetContains(SetUnion/SetInter/SetDiff(a, b), x)` on a non-escaping set [s_vid].
+local try_fuse_set_algebra_contains(
+    m: ZirModule,
+    st: RegionFuseState,
+    nid: NodeId,
+    s_vid: ValueId,
+    x_vid: ValueId,
+) -> (ZirModule, RegionFuseState, bool) {
+    if is_pure_query_out(m, nid) is #none || !st.uses.is_non_escaping_set(s_vid) { (m, st, false) } else {
+        match same_region_prim_producer(m, st.rid, s_vid) {
+            #none -> (m, st, false),
+            #some((prod_nid, prod_op)) -> {
+                comb: #none | #some((PrimOp, bool)) = match prod_op {
+                    #setUnion -> #some((#or, false)),
+                    #setInter -> #some((#and, false)),
+                    #setDiff -> #some((#and, true)),
+                    _ -> #none,
+                };
+                match comb {
+                    #none -> (m, st, false),
+                    #some((comb_op, neg_rhs)) -> match zir_node_inputs(m, prod_nid) {
+                        #some(pins) -> if pins.len == 2 {
+                            a_vid = pins[0];
+                            b_vid = pins[1];
+                            sp = if nid >= 0 && nid < m.node_spans.len { m.node_spans[nid] } else {
+                                span_synthetic()
+                            };
+                            (m1, ca_nid, ca_out) = emit_bool_prim(
+                                m,
+                                st.rid,
+                                #setContains,
+                                [a_vid, x_vid],
+                                sp,
+                            );
+                            (m2, cb_nid, cb_out) = emit_bool_prim(
+                                m1,
+                                st.rid,
+                                #setContains,
+                                [b_vid, x_vid],
+                                sp,
+                            );
+                            nn1 = st.new_nodes.push(ca_nid).push(cb_nid);
+                            (m3, nn2, u1, rhs_val) = if neg_rhs {
+                                (mn, not_nid, not_out) = emit_bool_prim(m2, st.rid, #not, [cb_out], sp);
+                                (mn, nn1.push(not_nid), st.uses.inc(cb_out, 1), not_out)
+                            } else { (m2, nn1, st.uses, cb_out) };
+                            (m4, comb_ins) = push_value_pool_slice(m3, [ca_out, rhs_val]);
+                            m5 = set_node_kind_inputs(m4, nid, #prim(comb_op), comb_ins);
+                            u2 = u1
+                                .dec(s_vid, 1)
+                                .dec_contains(s_vid)
+                                .inc(a_vid, 1)
+                                .inc_contains(m5, st.rid, a_vid)
+                                .inc(b_vid, 1)
+                                .inc_contains(m5, st.rid, b_vid)
+                                .inc(x_vid, 1)
+                                .inc(ca_out, 1)
+                                .inc(rhs_val, 1);
+                            st1 = st with {
+                                uses = u2,
+                                new_nodes = nn2,
+                                candidate_dead = st.candidate_dead.push(prod_nid),
+                            };
+                            (m5, st1, true)
+                        } else { (m, st, false) },
+                        #none -> (m, st, false),
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Folds `MapContains(MapSet/MapRemove(m, k, ...), k)` into `Const(#bool(result_val))`.
+local fold_map_contains_const(
+    m: ZirModule,
+    st: RegionFuseState,
+    nid: NodeId,
+    prod_nid: NodeId,
+    m_vid: ValueId,
+    k_vid: ValueId,
+    result_val: bool,
+) -> (ZirModule, RegionFuseState, bool) = match zir_node_inputs(m, prod_nid) {
+    #some(pins) -> if pins.len >= 2 && pins[1] == k_vid {
+        cid = m.consts.len;
+        m1 = m with { consts = m.consts.push(#bool(result_val)) };
+        m2 = set_node_kind_inputs(m1, nid, #constVal(cid), id_span_empty());
+        u1 = st.uses.dec(m_vid, 1).dec(k_vid, 1);
+        st1 = st with { uses = u1, candidate_dead = st.candidate_dead.push(prod_nid) };
+        (m2, st1, true)
+    } else { (m, st, false) },
+    #none -> (m, st, false),
+};
+
+/// Law (b): folds exact-SSA-key `MapGet`/`MapContains` over `MapSet`/`MapRemove` (non-float keys).
+local try_fuse_map_update_query(
+    m: ZirModule,
+    st: RegionFuseState,
+    nid: NodeId,
+    op: PrimOp,
+    m_vid: ValueId,
+    k_vid: ValueId,
+) -> (ZirModule, RegionFuseState, bool) {
+    is_float_key = match zir_edge_fact(m, k_vid) {
+        #some(f) -> match f.ty { #f32 -> true, #f64 -> true, _ -> false },
+        #none -> false,
+    };
+    if is_float_key { (m, st, false) } else {
+        match is_pure_query_out(m, nid) {
+            #none -> (m, st, false),
+            #some(out_vid) -> match same_region_prim_producer(m, st.rid, m_vid) {
+                #none -> (m, st, false),
+                #some((prod_nid, prod_op)) -> match (op, prod_op) {
+                    (#mapGet, #mapSet) -> match zir_node_inputs(m, prod_nid) {
+                        #some(pins) -> if pins.len == 3 && pins[1] == k_vid {
+                            target = resolve_repl(st.repl, pins[2], st.repl_count);
+                            out_uses = get_int(st.uses.total, out_vid, 0);
+                            u1 = st.uses.inc(target, out_uses).dec(out_vid, out_uses);
+                            (m1, ucid1, u2) = neutralize_node_unit(m, nid, st.unit_cid, u1);
+                            st1 = st with {
+                                uses = u2,
+                                repl = st.repl.set(out_vid, target),
+                                repl_count = st.repl_count + 1,
+                                candidate_dead = st.candidate_dead.push(prod_nid),
+                                unit_cid = ucid1,
+                            };
+                            (m1, st1, true)
+                        } else { (m, st, false) },
+                        #none -> (m, st, false),
+                    },
+                    (#mapContains, #mapSet) -> fold_map_contains_const(
+                        m,
+                        st,
+                        nid,
+                        prod_nid,
+                        m_vid,
+                        k_vid,
+                        true,
+                    ),
+                    (#mapContains, #mapRemove) -> fold_map_contains_const(
+                        m,
+                        st,
+                        nid,
+                        prod_nid,
+                        m_vid,
+                        k_vid,
+                        false,
+                    ),
+                    _ -> (m, st, false),
+                },
+            },
+        }
+    }
+}
+
+/// Law (c): rewrites `ArrayLen(MapKeys/MapValues(m))` directly to `MapLen(m)`.
+local try_fuse_map_proj_len(m: ZirModule, st: RegionFuseState, nid: NodeId, arr_vid: ValueId) -> (
+    ZirModule,
+    RegionFuseState,
+    bool,
+) {
+    if is_pure_query_out(m, nid) is #none { (m, st, false) } else {
+        match same_region_prim_producer(m, st.rid, arr_vid) {
+            #none -> (m, st, false),
+            #some((prod_nid, prod_op)) -> {
+                is_proj = match prod_op { #mapKeys -> true, #mapValues -> true, _ -> false };
+                if !is_proj { (m, st, false) } else {
+                    match zir_node_inputs(m, prod_nid) {
+                        #some(pins) -> if pins.len == 1 {
+                            m_vid = pins[0];
+                            (m1, in_span) = push_value_pool_slice(m, [m_vid]);
+                            m2 = set_node_kind_inputs(m1, nid, #prim(#mapLen), in_span);
+                            u1 = st.uses.dec(arr_vid, 1).inc(m_vid, 1);
+                            st1 = st with { uses = u1, candidate_dead = st.candidate_dead.push(prod_nid) };
+                            (m2, st1, true)
+                        } else { (m, st, false) },
+                        #none -> (m, st, false),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Neutralizes dead intermediate collection producers whose use count dropped to `0`.
+local eliminate_dead_candidates(
+    m: ZirModule,
+    candidates: [NodeId],
+    unit_cid: #none | #some(ConstId),
+    uses: UseTracker,
+    report: MapQueryFuseReport,
+) -> (ZirModule, #none | #some(ConstId), UseTracker, MapQueryFuseReport) {
+    res = loop i {
+        initial .cm = m;
+        initial .uc = unit_cid;
+        initial .u = uses;
+        initial .rep = report;
+        while i < candidates.len;
+        prod_nid = candidates[i];
+        already_const = if prod_nid >= 0 && prod_nid < cm.nodes.len {
+            match cm.nodes[prod_nid].kind { #constVal(_) -> true, _ -> false }
+        } else { true };
+        if !already_const {
+            dead = match zir_node_outputs(cm, prod_nid) {
+                #some(outs) -> outs.len > 0 && get_int(u.total, outs[0], 1) == 0,
+                #none -> false,
+            };
+            if dead {
+                (cm1, uc1, u1) = neutralize_node_unit(cm, prod_nid, uc, u);
+                cm' = cm1;
+                uc' = uc1;
+                u' = u1;
+                rep' = rep with { dead_intermediates_eliminated = rep.dead_intermediates_eliminated + 1 };
+            };
+        };
+    };
+    (res.cm, res.uc, res.u, res.rep)
+}
+
+/// Attempts Laws (a), (b), and (c) on a single node [nid] during one region pass.
+local fuse_one_node(m: ZirModule, st: RegionFuseState, nid: NodeId, rep: MapQueryFuseReport) -> (
+    ZirModule,
+    RegionFuseState,
+    MapQueryFuseReport,
+    bool,
+) {
+    op_opt = if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind { #prim(op) -> #some(op), _ -> #none }
+    } else { #none };
+    match op_opt {
+        #none -> (m, st, rep, false),
+        #some(op) -> {
+            empty_v: [ValueId] = [];
+            ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+            if ins.len == 2 {
+                match op {
+                    #setContains -> {
+                        (m1, s1, ok) = try_fuse_set_algebra_contains(m, st, nid, ins[0], ins[1]);
+                        r1 = if ok then rep with { set_algebra_fused = rep.set_algebra_fused + 1 } else rep;
+                        (m1, s1, r1, ok)
+                    },
+                    #mapGet -> {
+                        (m1, s1, ok) = try_fuse_map_update_query(m, st, nid, op, ins[0], ins[1]);
+                        r1 = if ok then rep with { map_update_folded = rep.map_update_folded + 1 } else rep;
+                        (m1, s1, r1, ok)
+                    },
+                    #mapContains -> {
+                        (m1, s1, ok) = try_fuse_map_update_query(m, st, nid, op, ins[0], ins[1]);
+                        r1 = if ok then rep with { map_update_folded = rep.map_update_folded + 1 } else rep;
+                        (m1, s1, r1, ok)
+                    },
+                    _ -> (m, st, rep, false),
+                }
+            } else if ins.len == 1 {
+                match op {
+                    #arrayLen -> {
+                        (m1, s1, ok) = try_fuse_map_proj_len(m, st, nid, ins[0]);
+                        r1 = if ok then rep with { map_proj_len_fused = rep.map_proj_len_fused + 1 } else rep;
+                        (m1, s1, r1, ok)
+                    },
+                    _ -> (m, st, rep, false),
+                }
+            } else { (m, st, rep, false) }
+        },
+    }
+}
+
+/// Runs bounded fixpoint fusion passes over a single non-`@cryptosafe` region [rid].
+local fuse_region(m: ZirModule, rid: RegionId, uses: UseTracker, report: MapQueryFuseReport) -> (
+    ZirModule,
+    UseTracker,
+    MapQueryFuseReport,
+) {
+    empty_repl: int ->? int = Map();
+    res = loop pass {
+        initial .cm = m;
+        initial .u = uses;
+        initial .rep = report;
+        initial .uc: #none | #some(ConstId) = #none;
+        initial .keep_going = true;
+        while pass < MAX_REGION_FIXPOINT_PASSES && keep_going;
+        if rid < 0 || rid >= cm.regions.len {
+            keep_going' = false;
+        } else {
+            orig_nodes = cm.regions[rid].nodes;
+            st0 = RegionFuseState(
+                rid:,
+                uses: u,
+                new_nodes: [],
+                repl: empty_repl,
+                repl_count: 0,
+                candidate_dead: [],
+                unit_cid: uc,
+            );
+            step = loop i {
+                initial .m_cur = cm;
+                initial .st = st0;
+                initial .r_cur = rep;
+                initial .changed = false;
+                while i < orig_nodes.len;
+                nid = orig_nodes[i];
+                (m1, st1, r1, fused) = fuse_one_node(m_cur, st, nid, r_cur);
+                m_cur' = m1;
+                st' = st1 with { new_nodes = st1.new_nodes.push(nid) };
+                r_cur' = r1;
+                changed' = changed || fused;
+            };
+            if !step.changed {
+                keep_going' = false;
+            } else {
+                regs = step.m_cur.regions;
+                m_nodes = if rid < regs.len {
+                    step.m_cur with { regions = regs.set(rid, regs[rid] with { nodes = step.st.new_nodes }) }
+                } else { step.m_cur };
+                m_rw = if step.st.repl_count > 0 {
+                    rewrite_uses_in_region_tree(m_nodes, rid, step.st.repl, step.st.repl_count)
+                } else { m_nodes };
+                (m_done, uc_done, u_done, rep_done) = eliminate_dead_candidates(
+                    m_rw,
+                    step.st.candidate_dead,
+                    step.st.unit_cid,
+                    step.st.uses,
+                    step.r_cur,
+                );
+                cm' = m_done;
+                uc' = uc_done;
+                u' = u_done;
+                rep' = rep_done;
+            };
+        };
+    };
+    (res.cm, res.u, res.rep)
+}
+
+/// Runs algebraic Map/Set query fusion on an already-validated `ZirModule`.
+fuse_map_queries_validated(m: ZirModule) -> MapQueryFuseOut {
+    (preorder, in_crypto) = compute_preorder_and_crypto(m);
+    uses0 = use_tracker_build(m, preorder);
+    res = loop i {
+        initial .cm = m;
+        initial .u = uses0;
+        initial .rep = map_query_fuse_report_default();
+        while i < preorder.len;
+        idx = preorder.len - 1 - i;
+        if idx >= 0 && idx < preorder.len {
+            rid = preorder[idx];
+            if get_bool(in_crypto, rid, false) {
+                rep' = rep with { cryptosafe_skipped = rep.cryptosafe_skipped + 1 };
+            } else {
+                (cm1, u1, rep1) = fuse_region(cm, rid, u, rep);
+                cm' = cm1;
+                u' = u1;
+                rep' = rep1;
+            };
+        };
+    };
+    out_mod = if res.rep.changed() { res.cm with { ddg_ranks = [] } } else { res.cm };
+    MapQueryFuseOut(module: out_mod, report: res.rep)
+}
+
+/// Validates [m], runs algebraic Map/Set query fusion and intermediate materialization elision, and
+/// re-validates when any rewrite occurred.
+fuse_map_queries(m: ZirModule) -> MapQueryFuseOut | ZirError = match validate_module(m) {
+    #ok -> {
+        out = fuse_map_queries_validated(m);
+        if out.report.changed() { match validate_module(out.module) { #ok -> out, #err(e) -> e } } else {
+            out
+        }
+    },
+    #err(e) -> e,
+};

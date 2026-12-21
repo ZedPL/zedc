@@ -1,0 +1,437 @@
+//! Global content-addressed bounded-LRU build cache and `.zedi` interface-hash early-cutoff DAG orchestrator
+//! (`DOCS/TODO §10.2`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/global_cache.rs
+//!
+//! Layers workspace-level DAG caching, Zed source public-interface extraction, fail-closed tamper eviction,
+//! and `O(1)` warm-hit early cutoff on top of `driver.zedi_cache` and `driver.zedi_codec`.
+
+import driver.zedi_cache.{
+    ZediCacheConfig,
+    ZediCacheLookup,
+    ZediDiskCache,
+    ZediWorkspaceCutoff,
+    compute_zedi_cache_key,
+    zedi_cutoff_apply_edits,
+    zedi_cutoff_new,
+    zedi_cutoff_register_unit,
+    zedi_disk_cache_get,
+    zedi_disk_cache_open,
+    zedi_disk_cache_put,
+    zedi_lru_stats,
+};
+import driver.zedi_codec.{
+    ZediDepDigest,
+    ZediSummary,
+    ZediUnitInput,
+    build_zedi_summary,
+    interface_cutoff_unchanged,
+};
+import hash.digest.{Digest};
+import driver.global_cache_extract.{digest_unit_source, extract_zed_unit_input};
+
+/// Payload for `#unknownDependency` errors in [GlobalCacheError].
+struct UnknownDepInfo { unit: Utf8String, dependency: Utf8String }
+
+/// Errors produced by [GlobalBuildCache] operations.
+///
+/// Mirrors `global_cache::GlobalCacheError`.
+type GlobalCacheError = #io(Utf8String) | #unknownDependency(UnknownDepInfo) | #compileFailed(Utf8String);
+
+/// Formats [err] identically to Rust `Display for GlobalCacheError`.
+global_cache_error_display(err: GlobalCacheError) -> Utf8String = match err {
+    #io(msg) -> "global cache I/O error: " ++ msg,
+    #unknownDependency(info) -> "unit '"
+        ++ info.unit
+        ++ "' depends on unknown unit '"
+        ++ info.dependency
+        ++ "'",
+    #compileFailed(msg) -> "cold unit compilation failed: " ++ msg,
+};
+
+/// Cumulative counters and live occupancy stats for [GlobalBuildCache].
+///
+/// Mirrors `global_cache::GlobalCacheMetrics`.
+struct GlobalCacheMetrics {
+    warm_hits: int,
+    cold_builds: int,
+    cutoff_skips: int,
+    tamper_evictions: int,
+    evicted_entries: int,
+    evicted_bytes: int,
+    bypasses: int,
+    entry_count: int,
+    total_bytes: int,
+}
+
+/// Zeroed default [GlobalCacheMetrics].
+global_cache_metrics_zero() -> GlobalCacheMetrics = GlobalCacheMetrics(
+    warm_hits: 0,
+    cold_builds: 0,
+    cutoff_skips: 0,
+    tamper_evictions: 0,
+    evicted_entries: 0,
+    evicted_bytes: 0,
+    bypasses: 0,
+    entry_count: 0,
+    total_bytes: 0,
+);
+
+/// Declarative unit specification supplied to [GlobalBuildCache] DAG builds.
+///
+/// Mirrors `global_cache::GlobalUnitSpec`.
+struct GlobalUnitSpec { unit_path: Utf8String, source: Utf8String, dep_units: [Utf8String] }
+
+/// Structured outcome returned by workspace DAG build and incremental rebuild passes.
+///
+/// Mirrors `global_cache::GlobalBuildOutcome`.
+struct GlobalBuildOutcome {
+    summaries: Map(Utf8String, ZediSummary),
+    warm_hit_units: [Utf8String],
+    recompiled_units: [Utf8String],
+    cutoff_units: [Utf8String],
+    invalidated_dependents: [Utf8String],
+    metrics: GlobalCacheMetrics,
+}
+
+/// Creates an empty [GlobalBuildOutcome].
+global_build_outcome_empty() -> GlobalBuildOutcome = GlobalBuildOutcome(
+    summaries: Map(),
+    warm_hit_units: [],
+    recompiled_units: [],
+    cutoff_units: [],
+    invalidated_dependents: [],
+    metrics: global_cache_metrics_zero(),
+);
+
+/// Global content-addressed bounded-LRU build cache with `.zedi` interface-hash early cutoff.
+///
+/// Mirrors `global_cache::GlobalBuildCache`.
+struct GlobalBuildCache {
+    disk: ZediDiskCache,
+    cutoff: ZediWorkspaceCutoff,
+    metrics: GlobalCacheMetrics,
+    key_index: Set(Utf8String),
+}
+
+/// Opens or initializes a [GlobalBuildCache] using an explicit `ZediCacheConfig`.
+///
+/// Mirrors `GlobalBuildCache::open`.
+global_build_cache_open(config: ZediCacheConfig) -> GlobalBuildCache {
+    disk = zedi_disk_cache_open(config);
+    st = zedi_lru_stats(disk.index);
+    metrics = global_cache_metrics_zero() with { entry_count = st.entry_count, total_bytes = st.total_bytes };
+    GlobalBuildCache(disk:, cutoff: zedi_cutoff_new(), metrics:, key_index: Set())
+}
+
+/// Returns a snapshot of cumulative metrics and live occupancy on [cache].
+///
+/// Mirrors `GlobalBuildCache::metrics`.
+global_build_cache_metrics(cache: GlobalBuildCache) -> GlobalCacheMetrics {
+    st = zedi_lru_stats(cache.disk.index);
+    cache.metrics with { entry_count = st.entry_count, total_bytes = st.total_bytes }
+}
+
+/// Returns the cached `ZediSummary` currently registered in the cutoff tracker for [unit_path], or `#none`.
+///
+/// Mirrors `GlobalBuildCache::registered_summary`.
+global_build_cache_registered_summary(cache: GlobalBuildCache, unit_path: Utf8String) -> ZediSummary
+    | #none = if cache.cutoff.summaries.contains(unit_path) { cache.cutoff.summaries.get(unit_path) } else {
+    #none
+};
+
+/// Zero-allocation `O(1)` warm-cache index probe for a content-addressed [key].
+///
+/// Mirrors `GlobalBuildCache::probe_warm_index`.
+global_build_cache_probe_warm_index(
+    cache: GlobalBuildCache,
+    key: Digest,
+) -> bool = !cache.disk.config.no_cache && cache.key_index.contains(key.to_hex);
+
+/// Verifies and loads a cached `.zedi` entry, tracking hits, bypasses, and fail-closed tamper evictions.
+///
+/// Mirrors `GlobalBuildCache::get_verified`.
+global_build_cache_get_verified(cache: GlobalBuildCache, key: Digest) -> (GlobalBuildCache, ZediCacheLookup) {
+    (disk2, lookup) = zedi_disk_cache_get(cache.disk, key);
+    key_hex = key.to_hex;
+    (m2, idx2) = match lookup {
+        #hit(_) -> (
+            cache.metrics with { warm_hits = cache.metrics.warm_hits + 1 },
+            cache.key_index.insert(key_hex),
+        ),
+        #miss(#bypassed) -> (cache.metrics with { bypasses = cache.metrics.bypasses + 1 }, cache.key_index),
+        #miss(#corrupt) -> (
+            cache.metrics with { tamper_evictions = cache.metrics.tamper_evictions + 1 },
+            cache.key_index.remove(key_hex),
+        ),
+        #miss(#ioError) -> (cache.metrics, cache.key_index.remove(key_hex)),
+        #miss(#notFound) -> (cache.metrics, cache.key_index),
+    };
+    (cache with { disk = disk2, metrics = m2, key_index = idx2 }, lookup)
+}
+
+/// Resolves direct upstream dependency interface digests for [spec] against [built] and [cutoff].
+///
+/// Mirrors `global_cache::resolve_dep_digests`.
+local resolve_dep_digests(
+    spec: GlobalUnitSpec,
+    built: Map(Utf8String, ZediSummary),
+    cutoff: ZediWorkspaceCutoff,
+) -> #ok([ZediDepDigest]) | #err(GlobalCacheError) {
+    st = loop i {
+        initial .acc: [ZediDepDigest] = [];
+        initial .err: GlobalCacheError | #none = #none;
+        while i < spec.dep_units.len && err is #none;
+        dep_name = spec.dep_units[i];
+        if built.contains(dep_name) {
+            acc*.push(ZediDepDigest(unit: dep_name, interface_hash: built.get(dep_name).interface_hash));
+        } else if cutoff.summaries.contains(dep_name) {
+            acc*.push(
+                ZediDepDigest(unit: dep_name, interface_hash: cutoff.summaries.get(dep_name).interface_hash),
+            );
+        } else {
+            err' = #unknownDependency(UnknownDepInfo(unit: spec.unit_path, dependency: dep_name));
+        };
+    };
+    match st.err { #none -> #ok(st.acc), e -> #err(e) }
+}
+
+/// Core build-or-fetch step without registering [spec] in `cutoff`.
+local build_unit_raw(
+    cache: GlobalBuildCache,
+    spec: GlobalUnitSpec,
+    abi_tag: Utf8String,
+    deps: [ZediDepDigest],
+    compile_fn: (GlobalUnitSpec, [ZediDepDigest]) -> #ok([int]) | #err(Utf8String),
+) -> #ok((GlobalBuildCache, ZediSummary, bool)) | #err(GlobalCacheError) {
+    src_digest = digest_unit_source(spec.source);
+    key = compute_zedi_cache_key(spec.unit_path, abi_tag, src_digest, deps);
+    (c1, lookup) = global_build_cache_get_verified(cache, key);
+    match lookup {
+        #hit(summary) -> #ok((c1, summary, true)),
+        #miss(_) -> match compile_fn(spec, deps) {
+            #err(msg) -> #err(#compileFailed(msg)),
+            #ok(payload) -> {
+                input = extract_zed_unit_input(spec.unit_path, spec.source, abi_tag, deps, payload);
+                summary = build_zedi_summary(input);
+                (disk2, st) = zedi_disk_cache_put(c1.disk, key, summary);
+                m2 = c1.metrics with {
+                    cold_builds = c1.metrics.cold_builds + 1,
+                    evicted_entries = c1.metrics.evicted_entries + st.evicted_entries,
+                    evicted_bytes = c1.metrics.evicted_bytes + st.evicted_bytes,
+                };
+                idx2 = if !disk2.config.no_cache && st.entry_count > 0 {
+                    c1.key_index.insert(key.to_hex)
+                } else { c1.key_index };
+                #ok((c1 with { disk = disk2, metrics = m2, key_index = idx2 }, summary, false))
+            },
+        },
+    }
+}
+
+/// Builds or fetches one unit from [cache] and registers its `ZediSummary` in the cutoff tracker.
+///
+/// Mirrors `GlobalBuildCache::build_unit`.
+global_build_cache_build_unit(
+    cache: GlobalBuildCache,
+    spec: GlobalUnitSpec,
+    abi_tag: Utf8String,
+    deps: [ZediDepDigest],
+    compile_fn: (GlobalUnitSpec, [ZediDepDigest]) -> #ok([int]) | #err(Utf8String),
+) -> #ok((GlobalBuildCache, ZediSummary, bool)) | #err(GlobalCacheError) = match build_unit_raw(
+    cache,
+    spec,
+    abi_tag,
+    deps,
+    compile_fn,
+) {
+    #err(e) -> #err(e),
+    #ok((c1, summary, was_hit)) -> {
+        cutoff2 = zedi_cutoff_register_unit(c1.cutoff, summary);
+        #ok((c1 with { cutoff = cutoff2 }, summary, was_hit))
+    },
+};
+
+/// Records a unit path into `warm_hit_units` or `recompiled_units` on [outcome].
+local record_unit_hit(
+    outcome: GlobalBuildOutcome,
+    unit_path: Utf8String,
+    was_hit: bool,
+) -> GlobalBuildOutcome = if was_hit {
+    outcome with { warm_hit_units = outcome.warm_hit_units.push(unit_path) }
+} else { outcome with { recompiled_units = outcome.recompiled_units.push(unit_path) } };
+
+/// Builds a topologically ordered workspace DAG through [cache].
+///
+/// Mirrors `GlobalBuildCache::build_workspace_dag`.
+global_build_cache_build_workspace_dag(
+    cache: GlobalBuildCache,
+    specs: [GlobalUnitSpec],
+    abi_tag: Utf8String,
+    compile_fn: (GlobalUnitSpec, [ZediDepDigest]) -> #ok([int]) | #err(Utf8String),
+) -> #ok((GlobalBuildCache, GlobalBuildOutcome)) | #err(GlobalCacheError) {
+    st = loop i {
+        initial .c = cache;
+        initial .out = global_build_outcome_empty();
+        initial .err: GlobalCacheError | #none = #none;
+        while i < specs.len && err is #none;
+        spec = specs[i];
+        match resolve_dep_digests(spec, out.summaries, c.cutoff) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok(deps) -> match global_build_cache_build_unit(c, spec, abi_tag, deps, compile_fn) {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok((c2, summary, was_hit)) -> {
+                    c' = c2;
+                    out' = record_unit_hit(out, spec.unit_path, was_hit) with {
+                        summaries = out.summaries.set(spec.unit_path, summary),
+                    };
+                },
+            },
+        };
+    };
+    match st.err {
+        #none -> #ok((st.c, st.out with { metrics = global_build_cache_metrics(st.c) })),
+        e -> #err(e),
+    }
+}
+
+/// Phase-2 helper for [global_build_cache_rebuild_after_edits]: rebuilds invalidated dependents in order.
+local rebuild_invalidated_dependents(
+    cache: GlobalBuildCache,
+    out0: GlobalBuildOutcome,
+    all_specs: [GlobalUnitSpec],
+    edited_inputs: [ZediUnitInput],
+    abi_tag: Utf8String,
+    compile_fn: (GlobalUnitSpec, [ZediDepDigest]) -> #ok([int]) | #err(Utf8String),
+) -> #ok((GlobalBuildCache, GlobalBuildOutcome)) | #err(GlobalCacheError) {
+    (cutoff2, plan) = zedi_cutoff_apply_edits(cache.cutoff, edited_inputs);
+    c_mid = cache with { cutoff = cutoff2 };
+    inv_set = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < plan.invalidated_dependents.len;
+        s*.insert(plan.invalidated_dependents[i]);
+    }.s;
+    phase2 = loop i {
+        initial .c = c_mid;
+        initial .out = out0;
+        initial .err: GlobalCacheError | #none = #none;
+        while i < all_specs.len && err is #none;
+        spec = all_specs[i];
+        if inv_set.contains(spec.unit_path) {
+            match resolve_dep_digests(spec, out.summaries, c.cutoff) {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok(deps) -> match global_build_cache_build_unit(c, spec, abi_tag, deps, compile_fn) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    #ok((c2, summary, was_hit)) -> {
+                        c' = c2;
+                        out' = record_unit_hit(out, spec.unit_path, was_hit) with {
+                            summaries = out.summaries.set(spec.unit_path, summary),
+                        };
+                    },
+                },
+            };
+        };
+    };
+    match phase2.err {
+        #none -> #ok(
+            (
+                phase2.c,
+                phase2.out with {
+                    invalidated_dependents = plan.invalidated_dependents,
+                    metrics = global_build_cache_metrics(phase2.c),
+                },
+            ),
+        ),
+        e -> #err(e),
+    }
+}
+
+/// Applies [edited_units] and enforces `.zedi` interface-hash early cutoff across [all_specs].
+///
+/// Mirrors `GlobalBuildCache::rebuild_after_edits`.
+global_build_cache_rebuild_after_edits(
+    cache: GlobalBuildCache,
+    all_specs: [GlobalUnitSpec],
+    edited_units: [Utf8String],
+    abi_tag: Utf8String,
+    compile_fn: (GlobalUnitSpec, [ZediDepDigest]) -> #ok([int]) | #err(Utf8String),
+) -> #ok((GlobalBuildCache, GlobalBuildOutcome)) | #err(GlobalCacheError) {
+    edited_set = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < edited_units.len;
+        s*.insert(edited_units[i]);
+    }.s;
+    phase1 = loop i {
+        initial .c = cache;
+        initial .out = global_build_outcome_empty();
+        initial .edited_inputs: [ZediUnitInput] = [];
+        initial .err: GlobalCacheError | #none = #none;
+        while i < all_specs.len && err is #none;
+        spec = all_specs[i];
+        if edited_set.contains(spec.unit_path) {
+            prev = global_build_cache_registered_summary(c, spec.unit_path);
+            match resolve_dep_digests(spec, out.summaries, c.cutoff) {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok(deps) -> match build_unit_raw(c, spec, abi_tag, deps, compile_fn) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    #ok((c2, summary, was_hit)) -> {
+                        out1 = record_unit_hit(out, spec.unit_path, was_hit);
+                        unchanged = match prev {
+                            #none -> false,
+                            p -> interface_cutoff_unchanged(p, summary),
+                        };
+                        if unchanged {
+                            c' = c2 with {
+                                cutoff = zedi_cutoff_register_unit(c2.cutoff, summary),
+                                metrics = c2.metrics with { cutoff_skips = c2.metrics.cutoff_skips + 1 },
+                            };
+                            out' = out1 with {
+                                cutoff_units = out1.cutoff_units.push(spec.unit_path),
+                                summaries = out1.summaries.set(spec.unit_path, summary),
+                            };
+                        } else {
+                            c' = c2;
+                            edited_inputs*.push(
+                                extract_zed_unit_input(
+                                    spec.unit_path,
+                                    spec.source,
+                                    abi_tag,
+                                    deps,
+                                    summary.s0_payload,
+                                ),
+                            );
+                            out' = out1 with { summaries = out1.summaries.set(spec.unit_path, summary) };
+                        };
+                    },
+                },
+            };
+        };
+    };
+    match phase1.err {
+        #none -> if phase1.edited_inputs.len == 0 {
+            #ok((phase1.c, phase1.out with { metrics = global_build_cache_metrics(phase1.c) }))
+        } else {
+            rebuild_invalidated_dependents(
+                phase1.c,
+                phase1.out,
+                all_specs,
+                phase1.edited_inputs,
+                abi_tag,
+                compile_fn,
+            )
+        },
+        e -> #err(e),
+    }
+}

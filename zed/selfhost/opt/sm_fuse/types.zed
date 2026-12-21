@@ -1,0 +1,381 @@
+//! Core data structures, configuration, and low-level ZIR builders for state-machine fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/{mod,extract,product,emit,emit_zir}.rs (types & ZIR builders)
+//!
+//! ## Architecture
+//! Holds the shared configuration ([SmFuseConfig]), statistics ([SmFuseStats]), automaton descriptors
+//! ([ProducerAutomaton], [ConsumerAutomaton], [EarlyExitSpec]), fusion candidates ([ProductCandidate],
+//! [InterProcCandidate]), and pure zero-panic flat-arena ZIR construction helpers used across
+//! `opt.sm_fuse.*`. All slice indices are statically bounds-checked before access.
+
+import opt.laws.op_mask.{edge_fact_of, node_inputs_arr, node_outputs_arr, region_slice_arr};
+import span.types.{Span, span_synthetic};
+import verify.sm_fuse_check.{SmFuseCert};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule};
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, PrimOp};
+
+/// Default maximum node count of an inter-procedural callee eligible for fusion inlining.
+DEFAULT_SM_FUSE_MAX_CALLEE_NODES = 256;
+
+/// Default maximum combined state variables in a fused product state machine.
+DEFAULT_MAX_PRODUCT_STATE_VARS = 16;
+
+/// Default maximum `ArrayPush` emission sites per producer step.
+DEFAULT_MAX_EMISSION_SITES_PER_STEP = 4;
+
+/// Default numerator for the 1.5x module-growth cap (`3 / 2`).
+DEFAULT_MAX_MODULE_GROWTH_NUM = 3;
+
+/// Default denominator for the 1.5x module-growth cap (`3 / 2`).
+DEFAULT_MAX_MODULE_GROWTH_DEN = 2;
+
+/// Minimum baseline node count before the module-growth budget is enforced.
+MIN_GROWTH_BASELINE_NODES = 16;
+
+/// Maximum inner `Theta` nesting depth permitted inside a producer automaton.
+MAX_INNER_THETA_DEPTH = 2;
+
+/// Configuration budgets for `fuse_state_machines`.
+///
+/// ## Fields
+/// - [max_callee_nodes]: Maximum callee node count for inter-procedural fusion inlining.
+/// - [max_product_state_vars]: Maximum combined state variables (`A + B + early_exit`).
+/// - [max_emission_sites_per_step]: Maximum `ArrayPush` emission sites inside a producer step.
+/// - [max_module_growth_num]: Numerator of the allowed module node growth ratio.
+/// - [max_module_growth_den]: Positive denominator of the allowed module node growth ratio.
+struct SmFuseConfig {
+    max_callee_nodes: int,
+    max_product_state_vars: int,
+    max_emission_sites_per_step: int,
+    max_module_growth_num: int,
+    max_module_growth_den: int,
+}
+
+/// Returns the default [SmFuseConfig] matching Rust `SmFuseConfig::default()`.
+///
+/// ## Returns
+/// Default budget configuration (`256` callee nodes, `16` state vars, `4` emission sites, `3/2` growth).
+sm_fuse_config_default() -> SmFuseConfig = SmFuseConfig(
+    max_callee_nodes: DEFAULT_SM_FUSE_MAX_CALLEE_NODES,
+    max_product_state_vars: DEFAULT_MAX_PRODUCT_STATE_VARS,
+    max_emission_sites_per_step: DEFAULT_MAX_EMISSION_SITES_PER_STEP,
+    max_module_growth_num: DEFAULT_MAX_MODULE_GROWTH_NUM,
+    max_module_growth_den: DEFAULT_MAX_MODULE_GROWTH_DEN,
+);
+
+/// Counters recorded during a state-machine fusion pass.
+///
+/// ## Fields
+/// - [intra_fused]: Intra-procedural producer->consumer fusions committed.
+/// - [inter_fused]: Inter-procedural `consume(produce(x))` fusions committed.
+/// - [rejected_budget]: Candidates skipped due to state-arity or emission-site budget.
+/// - [rejected_cert]: Candidates rolled back after ZIR validation or certificate verification failure.
+/// - [rejected_growth]: Candidates skipped because module growth exceeded the configured ratio.
+struct SmFuseStats {
+    intra_fused: int,
+    inter_fused: int,
+    rejected_budget: int,
+    rejected_cert: int,
+    rejected_growth: int,
+}
+
+/// Returns a zero-initialized [SmFuseStats].
+///
+/// ## Returns
+/// Empty statistics record.
+sm_fuse_stats_empty() -> SmFuseStats = SmFuseStats(
+    intra_fused: 0,
+    inter_fused: 0,
+    rejected_budget: 0,
+    rejected_cert: 0,
+    rejected_growth: 0,
+);
+
+/// Result returned by `fuse_state_machines`.
+///
+/// ## Fields
+/// - [stats]: Aggregated fusion and rejection counters.
+/// - [certs]: Cryptographically verified `SmFuseCert` certificates for every committed fusion.
+struct SmFuseResult { stats: SmFuseStats, certs: [SmFuseCert] }
+
+/// Extracted producer state-machine automaton that builds an intermediate array via `ArrayPush`.
+///
+/// ## Fields
+/// - [outer_node]: Outermost node in the enclosing region (either `theta_node` or its guard `Gamma`).
+/// - [guard_cond]: Optional guard condition `ValueId` when wrapped in a 2-arm guard `Gamma`.
+/// - [theta_node]: Inner `#theta` loop node.
+/// - [body_region]: Body `RegionId` of [theta_node].
+/// - [coll_slot]: 0-based loop state slot holding the intermediate collection.
+/// - [elem_ty]: Element `ZirType` pushed into the intermediate collection.
+/// - [emission_sites]: Number of `ArrayPush` emission sites inside the producer body.
+/// - [state_arity]: Number of non-collection loop state variables carried by the producer.
+/// - [proved_total]: `true` iff the producer body is strictly total (no traps/ports/calls/div).
+/// - [mid_val]: Output `ValueId` of [outer_node] carrying the produced intermediate array.
+/// - [init_coll_node]: Empty `#arrayMake` node initializing the collection slot.
+struct ProducerAutomaton {
+    outer_node: NodeId,
+    guard_cond: #none | #some(ValueId),
+    theta_node: NodeId,
+    body_region: RegionId,
+    coll_slot: int,
+    elem_ty: ZirType,
+    emission_sites: int,
+    state_arity: int,
+    proved_total: bool,
+    mid_val: ValueId,
+    init_coll_node: NodeId,
+}
+
+/// Initial liveness expression for an early-exit consumer state machine.
+///
+/// ## Variants
+/// - [#constTrue]: Consumer starts unconditionally alive (`true`).
+/// - [#value]: Consumer starts alive iff the given pre-loop `ValueId` is `true`.
+type InitAliveExpr = #constTrue | #value(ValueId);
+
+/// Early-exit specification for a consumer that may stop before exhausting the intermediate array.
+///
+/// ## Fields
+/// - [alive_slot]: Consumer state slot carrying the liveness flag (`-1` when implicit).
+/// - [init_alive_expr]: Initial liveness expression before the loop.
+/// - [cont_extra]: Extra continuation predicate `ValueId` conjoined with `idx < len(mid)`.
+/// - [has_guard_init]: `true` when [init_alive_expr] came from the outer guard `Gamma`.
+struct EarlyExitSpec {
+    alive_slot: int,
+    init_alive_expr: InitAliveExpr,
+    cont_extra: ValueId,
+    has_guard_init: bool,
+}
+
+/// Extracted consumer state-machine automaton that folds over the intermediate array sequentially.
+///
+/// ## Fields
+/// - [outer_node]: Outermost node in the enclosing region (either `theta_node` or its guard `Gamma`).
+/// - [guard_cond]: Optional guard condition `ValueId` when wrapped in a 2-arm guard `Gamma`.
+/// - [theta_node]: Inner `#theta` loop node.
+/// - [body_region]: Body `RegionId` of [theta_node].
+/// - [idx_slot]: 0-based loop state slot holding the sequential index (`0`, `idx + 1`).
+/// - [state_arity]: Number of non-index loop state variables carried by the consumer.
+/// - [early_exit]: Optional [EarlyExitSpec] when the consumer can terminate early.
+/// - [elem_load_node]: `ArrayGet(mid, idx)` (or enclosing `ElseHandle`) loading the current element.
+/// - [elem_val]: Output `ValueId` of [elem_load_node] inside [body_region].
+/// - [mid_len_nodes]: `ArrayLen(mid)` nodes inside the consumer that become dead after fusion.
+/// - [live_out_slots]: Consumer state slots whose final outputs are live after [outer_node].
+struct ConsumerAutomaton {
+    outer_node: NodeId,
+    guard_cond: #none | #some(ValueId),
+    theta_node: NodeId,
+    body_region: RegionId,
+    idx_slot: int,
+    state_arity: int,
+    early_exit: #none | #some(EarlyExitSpec),
+    elem_load_node: NodeId,
+    elem_val: ValueId,
+    mid_len_nodes: [NodeId],
+    live_out_slots: [int],
+}
+
+/// Unwrapped loop structure returned by `unwrap_loop_node`.
+///
+/// ## Fields
+/// - [outer_node]: Outermost node (either the `#theta` itself or its 2-arm guard `#gamma`).
+/// - [guard_cond]: Optional guard predicate `ValueId`.
+/// - [theta_node]: Underlying `#theta` node.
+/// - [body_region]: Body `RegionId` of [theta_node].
+/// - [out_map]: Mapping from outer output index to `theta_node` output index.
+struct UnwrappedLoop {
+    outer_node: NodeId,
+    guard_cond: #none | #some(ValueId),
+    theta_node: NodeId,
+    body_region: RegionId,
+    out_map: [int],
+}
+
+/// Matched intra-procedural producer->consumer pair ready for product-automaton emission.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId` owning both `producer.outer_node` and `consumer.outer_node`.
+/// - [producer]: Extracted [ProducerAutomaton].
+/// - [consumer]: Extracted [ConsumerAutomaton].
+/// - [early_exit_short_circuit]: `true` iff early-exit short-circuiting is sound (`proved_total`).
+struct ProductCandidate {
+    region: RegionId,
+    producer: ProducerAutomaton,
+    consumer: ConsumerAutomaton,
+    early_exit_short_circuit: bool,
+}
+
+/// Matched inter-procedural `consume(produce(x))` call pair eligible for inline + fusion.
+///
+/// ## Fields
+/// - [region]: Enclosing `RegionId` owning both direct calls.
+/// - [prod_call]: Direct call node invoking [prod_func].
+/// - [cons_call]: Direct call node invoking [cons_func].
+/// - [prod_func]: Producer `FuncId`.
+/// - [cons_func]: Consumer `FuncId`.
+struct InterProcCandidate {
+    region: RegionId,
+    prod_call: NodeId,
+    cons_call: NodeId,
+    prod_func: FuncId,
+    cons_func: FuncId,
+}
+
+/// Current consumer state values threaded through a producer region during emission.
+///
+/// ## Fields
+/// - [slot_vals]: Current `ValueId` for each non-index consumer state variable.
+/// - [alive_val]: Optional `ValueId` for the consumer's `alive` flag (when early-exit is active).
+struct CollState { slot_vals: [ValueId], alive_val: #none | #some(ValueId) }
+
+/// Appends [vals] onto `m.value_pool` and returns `(updated_module, span)`.
+sm_push_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+    start = m.value_pool.len;
+    vp = loop i {
+        initial .acc = m.value_pool;
+        while i < vals.len;
+        acc' = acc.push(vals[i]);
+    };
+    (m with { value_pool = vp.acc }, IdSpan(start:, len: vals.len))
+}
+
+/// Appends [regs] onto `m.region_pool` and returns `(updated_module, span)`.
+sm_push_region_pool(m: ZirModule, regs: [RegionId]) -> (ZirModule, IdSpan) {
+    start = m.region_pool.len;
+    rp = loop i {
+        initial .acc = m.region_pool;
+        while i < regs.len;
+        acc' = acc.push(regs[i]);
+    };
+    (m with { region_pool = rp.acc }, IdSpan(start:, len: regs.len))
+}
+
+/// Appends [arms] onto `m.else_arm_pool` and returns `(updated_module, span)`.
+sm_push_else_arms(m: ZirModule, arms: [ElseArm]) -> (ZirModule, IdSpan) {
+    start = m.else_arm_pool.len;
+    ep = loop i {
+        initial .acc = m.else_arm_pool;
+        while i < arms.len;
+        acc' = acc.push(arms[i]);
+    };
+    (m with { else_arm_pool = ep.acc }, IdSpan(start:, len: arms.len))
+}
+
+/// Appends a constant [cv] to `m.consts` and returns `(updated_module, cid)`.
+sm_push_const(m: ZirModule, cv: ConstVal) -> (ZirModule, ConstId) {
+    cid = m.consts.len;
+    (m with { consts = m.consts.push(cv) }, cid)
+}
+
+/// Allocates a new empty `Region` of kind [kind] with [param_tys] parameter types.
+sm_new_region(m: ZirModule, kind: RegionKind, param_tys: [ZirType]) -> (ZirModule, RegionId, [ValueId]) {
+    rid = m.regions.len;
+    st = loop i {
+        initial .vs = m.values;
+        initial .efs = m.edge_facts;
+        initial .pids: [ValueId] = [];
+        while i < param_tys.len;
+        vid = vs.len;
+        vs' = vs.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
+        efs' = efs.push(edge_fact_typed(param_tys[i]));
+        pids' = pids.push(vid);
+    };
+    reg = Region(kind:, params: st.pids, nodes: [], results: []);
+    m1 = m with { regions = m.regions.push(reg), values = st.vs, edge_facts = st.efs };
+    (m1, rid, st.pids)
+}
+
+/// Allocates a node of kind [kind] in [region] with [inputs], [out_tys], and [span], appending it to
+/// `m.regions[region].nodes`.
+sm_emit_raw_node(
+    m: ZirModule,
+    region: RegionId,
+    kind: NodeKind,
+    inputs: [ValueId],
+    out_tys: [ZirType],
+    span: Span,
+) -> (ZirModule, NodeId, [ValueId]) {
+    (m1, in_span) = sm_push_value_pool(m, inputs);
+    nid = m1.nodes.len;
+    st = loop i {
+        initial .vs = m1.values;
+        initial .efs = m1.edge_facts;
+        initial .outs: [ValueId] = [];
+        while i < out_tys.len;
+        vid = vs.len;
+        vs' = vs.push(ValueDef(region:, origin: #nodeOutput(nid, i), name: #none));
+        efs' = efs.push(edge_fact_typed(out_tys[i]));
+        outs' = outs.push(vid);
+    };
+    m2 = m1 with { values = st.vs, edge_facts = st.efs };
+    (m3, out_span) = sm_push_value_pool(m2, st.outs);
+    node = Node(region:, kind:, inputs: in_span, outputs: out_span);
+    m4 = m3 with { nodes = m3.nodes.push(node), node_spans = m3.node_spans.push(span) };
+    m5 = if region >= 0 && region < m4.regions.len {
+        r = m4.regions[region];
+        r1 = r with { nodes = r.nodes.push(nid) };
+        m4 with { regions = m4.regions.set(region, r1) }
+    } else { m4 };
+    (m5, nid, st.outs)
+}
+
+/// Emits a boolean constant node `#constVal(#bool(b))` in [region].
+sm_emit_const_bool(m: ZirModule, region: RegionId, b: bool) -> (ZirModule, NodeId, ValueId) {
+    (m1, cid) = sm_push_const(m, #bool(b));
+    (m2, nid, outs) = sm_emit_raw_node(m1, region, #constVal(cid), [], [#bool], span_synthetic());
+    vid = if outs.len > 0 then outs[0] else -1;
+    (m2, nid, vid)
+}
+
+/// Emits a single-output primitive node `#prim(op)` in [region].
+sm_emit_prim_node(m: ZirModule, region: RegionId, op: PrimOp, inputs: [ValueId], ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, outs) = sm_emit_raw_node(m, region, #prim(op), inputs, [ty], span_synthetic());
+    vid = if outs.len > 0 then outs[0] else -1;
+    (m1, nid, vid)
+}
+
+/// Emits a `#theta(body)` loop node in [region] with [inputs] and [out_tys].
+sm_emit_theta_node(m: ZirModule, region: RegionId, body: RegionId, inputs: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) = sm_emit_raw_node(m, region, #theta(body), inputs, out_tys, span_synthetic());
+
+/// Emits a `#gamma(branches)` node in [region] with [cond], [captures], [branches], and [out_tys].
+sm_emit_gamma_node(
+    m: ZirModule,
+    region: RegionId,
+    cond: ValueId,
+    captures: [ValueId],
+    branches: [RegionId],
+    out_tys: [ZirType],
+) -> (ZirModule, NodeId, [ValueId]) {
+    (m1, br_span) = sm_push_region_pool(m, branches);
+    ins = loop i {
+        initial .acc: [ValueId] = [cond];
+        while i < captures.len;
+        acc' = acc.push(captures[i]);
+    };
+    sm_emit_raw_node(m1, region, #gamma(br_span), ins.acc, out_tys, span_synthetic())
+}
+
+/// Returns the `ZirType` of value [vid] in [m], or `#unknown` if out of bounds.
+sm_val_ty(m: ZirModule, vid: ValueId) -> ZirType = edge_fact_of(m, vid).ty;
+
+/// Returns the `EdgeFact` of value [vid] in [m], or `edge_fact_unknown()` if out of bounds.
+sm_val_fact(m: ZirModule, vid: ValueId) -> EdgeFact = edge_fact_of(m, vid);
+
+/// Returns input `ValueId`s of node [nid] in [m].
+sm_node_ins(m: ZirModule, nid: NodeId) -> [ValueId] = node_inputs_arr(m, nid);
+
+/// Returns output `ValueId`s of node [nid] in [m].
+sm_node_outs(m: ZirModule, nid: NodeId) -> [ValueId] = node_outputs_arr(m, nid);
+
+/// Returns branch `RegionId`s for [span] in `m.region_pool`.
+sm_region_slice(m: ZirModule, span: IdSpan) -> [RegionId] = region_slice_arr(m, span);

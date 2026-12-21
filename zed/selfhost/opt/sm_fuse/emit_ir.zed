@@ -1,0 +1,434 @@
+//! Low-level ZIR cloning, region wiring, inlining, and cleanup helpers for state-machine fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/emit_zir.rs (+ cloning helpers from emit_helpers.rs)
+//!
+//! ## Architecture
+//! Provides pure zero-panic arena mutation helpers needed by `opt.sm_fuse.emit_product`:
+//! - [clone_plain_node] and [clone_sub_region_with_map] for deep-cloning nodes and nested regions (`Theta`,
+//!   `Gamma`, `ElseHandle`) under a value substitution map.
+//! - [reposition_fused_nodes] for placing newly emitted fused nodes immediately before the anchor.
+//! - [prune_dead_pure_nodes_in_region] for sweeping dead `ArrayMake`/`ArrayLen`/guard nodes after rewiring.
+//! - [inline_direct_call_in_region] for Phase 2 inter-procedural `consume(produce(x))` inlining.
+//! - [finalize_fused_wiring] for rewriting consumer outputs and neutralizing superseded loop nodes.
+
+import opt.laws.op_mask.{else_arms_arr, node_child_regions};
+import opt.sm_fuse.types.{
+    sm_emit_raw_node,
+    sm_new_region,
+    sm_node_ins,
+    sm_node_outs,
+    sm_push_const,
+    sm_push_else_arms,
+    sm_push_region_pool,
+    sm_push_value_pool,
+    sm_region_slice,
+    sm_val_ty,
+};
+import span.types.{span_synthetic};
+import zir.arr.{contains_int};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, ZirModule};
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Maps [vid] through [vmap], returning [vid] unchanged when absent.
+sm_remap_val(vmap: int ->? ValueId, vid: ValueId) -> ValueId = match vmap.get(vid) {
+    #notFound -> @sentinel vid,
+    v -> v,
+};
+
+/// Maps every element of [vals] through [vmap].
+sm_remap_vals(vmap: int ->? ValueId, vals: [ValueId]) -> [ValueId] = loop i {
+    initial .acc: [ValueId] = [];
+    while i < vals.len;
+    acc' = acc.push(sm_remap_val(vmap, vals[i]));
+}.acc;
+
+/// Sets `m.regions[rid].results` to [results] when [rid] is in bounds.
+sm_set_region_results(m: ZirModule, rid: RegionId, results: [ValueId]) -> ZirModule {
+    if rid >= 0 && rid < m.regions.len {
+        r = m.regions[rid];
+        m with { regions = m.regions.set(rid, r with { results = results }) }
+    } else { m }
+}
+
+/// Deep-clones [src_rid] into a fresh region of the same kind, mapping external inputs through [outer_map]
+/// and returning `(updated_module, new_region_id)`.
+clone_sub_region_with_map(m: ZirModule, src_rid: RegionId, outer_map: int ->? ValueId) -> (
+    ZirModule,
+    RegionId,
+) {
+    if src_rid < 0 || src_rid >= m.regions.len { (m, src_rid) } else {
+        sreg = m.regions[src_rid];
+        ptys = loop i {
+            initial .acc: [ZirType] = [];
+            while i < sreg.params.len;
+            acc' = acc.push(sm_val_ty(m, sreg.params[i]));
+        }.acc;
+        (m1, dst_rid, dst_params) = sm_new_region(m, sreg.kind, ptys);
+        vmap0 = loop i {
+            initial .vm = outer_map;
+            while i < sreg.params.len && i < dst_params.len;
+            vm' = vm.set(sreg.params[i], dst_params[i]);
+        }.vm;
+        st = loop ni {
+            initial .cm = m1;
+            initial .vm = vmap0;
+            while ni < sreg.nodes.len;
+            (cm1, _, vm1) = clone_plain_node(cm, sreg.nodes[ni], dst_rid, vm);
+            cm' = cm1;
+            vm' = vm1;
+        };
+        new_res = sm_remap_vals(st.vm, sreg.results);
+        m2 = sm_set_region_results(st.cm, dst_rid, new_res);
+        (m2, dst_rid)
+    }
+}
+
+/// Clones the `NodeKind` of a node (recursively cloning child regions for `Theta`, `Gamma`, and `ElseHandle`)
+/// under [vmap].
+local clone_node_kind(m: ZirModule, kind: NodeKind, vmap: int ->? ValueId) -> (ZirModule, NodeKind) {
+    match kind {
+        #theta(body) -> {
+            (m1, new_body) = clone_sub_region_with_map(m, body, vmap);
+            (m1, #theta(new_body))
+        },
+        #gamma(br_span) -> {
+            brs = sm_region_slice(m, br_span);
+            st = loop i {
+                initial .cm = m;
+                initial .new_brs: [RegionId] = [];
+                while i < brs.len;
+                (cm1, nb) = clone_sub_region_with_map(cm, brs[i], vmap);
+                cm' = cm1;
+                new_brs' = new_brs.push(nb);
+            };
+            (m2, new_span) = sm_push_region_pool(st.cm, st.new_brs);
+            (m2, #gamma(new_span))
+        },
+        #elseHandle(body_rid, arms_span, default_opt) -> {
+            (m1, new_body) = clone_sub_region_with_map(m, body_rid, vmap);
+            arms = else_arms_arr(m1, arms_span);
+            arm_st = loop i {
+                initial .cm = m1;
+                initial .new_arms: [ElseArm] = [];
+                while i < arms.len;
+                a = arms[i];
+                (cm1, nh) = clone_sub_region_with_map(cm, a.handler, vmap);
+                cm' = cm1;
+                new_arms' = new_arms.push(ElseArm(atom: a.atom, handler: nh));
+            };
+            (m2, new_arms_span) = sm_push_else_arms(arm_st.cm, arm_st.new_arms);
+            (m3, new_def) = match default_opt {
+                #none -> (m2, #none),
+                #some(dr) -> {
+                    (md, ndr) = clone_sub_region_with_map(m2, dr, vmap);
+                    (md, #some(ndr))
+                },
+            };
+            (m3, #elseHandle(new_body, new_arms_span, new_def))
+        },
+        other -> (m, other),
+    }
+}
+
+/// Clones node [src_nid] into [dst_rid] with inputs remapped through [vmap], updating [vmap] with all newly
+/// created output `ValueId`s.
+clone_plain_node(m: ZirModule, src_nid: NodeId, dst_rid: RegionId, vmap: int ->? ValueId) -> (
+    ZirModule,
+    NodeId,
+    int ->? ValueId,
+) {
+    if src_nid < 0 || src_nid >= m.nodes.len { (m, -1, vmap) } else {
+        snode = m.nodes[src_nid];
+        ins = sm_remap_vals(vmap, sm_node_ins(m, src_nid));
+        old_outs = sm_node_outs(m, src_nid);
+        out_tys = loop i {
+            initial .acc: [ZirType] = [];
+            while i < old_outs.len;
+            acc' = acc.push(sm_val_ty(m, old_outs[i]));
+        }.acc;
+        span = if src_nid < m.node_spans.len then m.node_spans[src_nid] else span_synthetic();
+        (m1, new_kind) = clone_node_kind(m, snode.kind, vmap);
+        (m2, new_nid, new_outs) = sm_emit_raw_node(m1, dst_rid, new_kind, ins, out_tys, span);
+        vm1 = loop i {
+            initial .vm = vmap;
+            while i < old_outs.len && i < new_outs.len;
+            vm' = vm.set(old_outs[i], new_outs[i]);
+        }.vm;
+        (m2, new_nid, vm1)
+    }
+}
+
+/// Rewrites every use of [from_v] to [to_v] across [root]'s region subtree.
+sm_rewrite_uses_in_subtree(m: ZirModule, root: RegionId, from_v: ValueId, to_v: ValueId) -> ZirModule {
+    if from_v == to_v { m } else {
+        loop {
+            initial .cm = m;
+            initial .stack: [RegionId] = [root];
+            while stack.len > 0;
+            rid = stack[stack.len - 1];
+            rest = stack.slice(0, stack.len - 1);
+            if rid >= 0 && rid < cm.regions.len {
+                reg = cm.regions[rid];
+                // Rewrite region results.
+                new_res = loop ri {
+                    initial .acc: [ValueId] = [];
+                    while ri < reg.results.len;
+                    v = reg.results[ri];
+                    acc' = acc.push(if v == from_v then to_v else v);
+                }.acc;
+                cm1 = cm with { regions = cm.regions.set(rid, reg with { results = new_res }) };
+                // Rewrite node inputs in `value_pool` and enqueue child regions.
+                step = loop ni {
+                    initial .mc = cm1;
+                    initial .ns = rest;
+                    while ni < reg.nodes.len;
+                    nid = reg.nodes[ni];
+                    if nid >= 0 && nid < mc.nodes.len {
+                        nd = mc.nodes[nid];
+                        vp_new = loop ii {
+                            initial .vp = mc.value_pool;
+                            while ii < nd.inputs.len;
+                            idx = nd.inputs.start + ii;
+                            if idx >= 0 && idx < vp.len && vp[idx] == from_v {
+                                vp' = vp.set(idx, to_v);
+                            };
+                        }.vp;
+                        mc' = mc with { value_pool = vp_new };
+                        kids = node_child_regions(mc, nid);
+                        ns' = loop ki {
+                            initial .ks = ns;
+                            while ki < kids.len;
+                            ks' = ks.push(kids[ki]);
+                        }.ks;
+                    };
+                };
+                cm' = step.mc;
+                stack' = step.ns;
+            } else {
+                stack' = rest;
+            };
+        }.cm
+    }
+}
+
+/// Moves [emitted_nodes] (which were appended at the end of `m.regions[rid].nodes`) to immediately precede
+/// [anchor_nid] in `m.regions[rid].nodes`.
+reposition_fused_nodes(
+    m: ZirModule,
+    rid: RegionId,
+    anchor_nid: NodeId,
+    emitted_nodes: [NodeId],
+) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len || emitted_nodes.len == 0 { m } else {
+        reg = m.regions[rid];
+        kept = loop i {
+            initial .acc: [NodeId] = [];
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if !contains_int(emitted_nodes, nid) {
+                acc' = acc.push(nid);
+            };
+        }.acc;
+        rebuilt = loop i {
+            initial .acc: [NodeId] = [];
+            initial .placed = false;
+            while i < kept.len;
+            nid = kept[i];
+            if !placed && nid == anchor_nid {
+                acc_pre = loop j {
+                    initial .a = acc;
+                    while j < emitted_nodes.len;
+                    a' = a.push(emitted_nodes[j]);
+                }.a;
+                acc' = acc_pre.push(nid);
+                placed' = true;
+            } else {
+                acc' = acc.push(nid);
+            };
+        };
+        final_nodes = if rebuilt.placed { rebuilt.acc } else {
+            loop j {
+                initial .a = rebuilt.acc;
+                while j < emitted_nodes.len;
+                a' = a.push(emitted_nodes[j]);
+            }.a
+        };
+        m with { regions = m.regions.set(rid, reg with { nodes = final_nodes }) }
+    }
+}
+
+/// Neutralizes [nid] into `#constVal(unit_cid)` with empty inputs and `#unit` outputs so dead loops or calls
+/// cannot retain dangling references.
+sm_neutralize_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule {
+    if nid < 0 || nid >= m.nodes.len { m } else {
+        nd = m.nodes[nid];
+        outs = sm_node_outs(m, nid);
+        efs1 = loop i {
+            initial .efs = m.edge_facts;
+            while i < outs.len;
+            vid = outs[i];
+            if vid >= 0 && vid < efs.len {
+                efs' = efs.set(vid, edge_fact_typed(#unit));
+            };
+        }.efs;
+        (m1, empty_in) = sm_push_value_pool(m with { edge_facts = efs1 }, []);
+        nd1 = Node(region: nd.region, kind: #constVal(unit_cid), inputs: empty_in, outputs: nd.outputs);
+        if nid < m1.nodes.len { m1 with { nodes = m1.nodes.set(nid, nd1) } } else { m1 }
+    }
+}
+
+/// Returns `true` iff [kind] is a side-effect-free pure operation that may be pruned when unused.
+local is_prunable_pure_kind(kind: NodeKind) -> bool = match kind {
+    #constVal(_) -> true,
+    #prim(#arrayMake) -> true,
+    #prim(#arrayLen) -> true,
+    #prim(#lt) -> true,
+    #prim(#gt) -> true,
+    #prim(#le) -> true,
+    #prim(#ge) -> true,
+    #prim(#ne) -> true,
+    #prim(#eq) -> true,
+    #prim(#and) -> true,
+    #prim(#or) -> true,
+    #prim(#not) -> true,
+    _ -> false,
+};
+
+/// Prunes unused pure nodes in [rid] (such as dead `ArrayMake`, `ArrayLen`, and length-guard comparisons left
+/// behind after fusing a producer/consumer pair).
+prune_dead_pure_nodes_in_region(m: ZirModule, rid: RegionId) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len { m } else {
+        // Compute live `ValueId` set across `rid` and all nested child regions.
+        used_map = loop {
+            initial .stack: [RegionId] = [rid];
+            initial .um: int ->? bool = Map();
+            while stack.len > 0;
+            cur = stack[stack.len - 1];
+            rest = stack.slice(0, stack.len - 1);
+            if cur >= 0 && cur < m.regions.len {
+                r = m.regions[cur];
+                um1 = loop ri {
+                    initial .u = um;
+                    while ri < r.results.len;
+                    u' = u.set(r.results[ri], true);
+                }.u;
+                step = loop ni {
+                    initial .u = um1;
+                    initial .ns = rest;
+                    while ni < r.nodes.len;
+                    nid = r.nodes[ni];
+                    ins = sm_node_ins(m, nid);
+                    u' = loop ii {
+                        initial .uu = u;
+                        while ii < ins.len;
+                        uu' = uu.set(ins[ii], true);
+                    }.uu;
+                    if nid >= 0 && nid < m.nodes.len {
+                        kids = node_child_regions(m, nid);
+                        ns' = loop ki {
+                            initial .ks = ns;
+                            while ki < kids.len;
+                            ks' = ks.push(kids[ki]);
+                        }.ks;
+                    };
+                };
+                um' = step.u;
+                stack' = step.ns;
+            } else {
+                stack' = rest;
+            };
+        }.um;
+        reg = m.regions[rid];
+        kept = loop i {
+            initial .acc: [NodeId] = [];
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            drop = if nid >= 0 && nid < m.nodes.len && is_prunable_pure_kind(m.nodes[nid].kind) {
+                outs = sm_node_outs(m, nid);
+                loop oi {
+                    initial .all_dead = true;
+                    while oi < outs.len && all_dead;
+                    all_dead' = !used_map.contains(outs[oi]);
+                }.all_dead
+            } else { false };
+            if !drop {
+                acc' = acc.push(nid);
+            };
+        }.acc;
+        m with { regions = m.regions.set(rid, reg with { nodes = kept }) }
+    }
+}
+
+/// Inlines a direct `#apply(#direct(callee_fid))` call [call_nid] into [enclosing_rid], replacing uses of the
+/// call's outputs with the cloned callee results and neutralizing [call_nid].
+inline_direct_call_in_region(
+    m: ZirModule,
+    enclosing_rid: RegionId,
+    call_nid: NodeId,
+    callee_fid: FuncId,
+) -> #none | #some(ZirModule) {
+    if callee_fid < 0 || callee_fid >= m.funcs.len || enclosing_rid < 0 || enclosing_rid >= m.regions.len {
+        #none
+    } else {
+        callee_body = m.funcs[callee_fid].body;
+        if callee_body < 0 || callee_body >= m.regions.len { #none } else {
+            breg = m.regions[callee_body];
+            call_ins = sm_node_ins(m, call_nid);
+            call_outs = sm_node_outs(m, call_nid);
+            if call_ins.len != breg.params.len || call_outs.len != breg.results.len { #none } else {
+                vmap0 = loop i {
+                    initial .vm: int ->? ValueId = Map();
+                    while i < breg.params.len;
+                    vm' = vm.set(breg.params[i], call_ins[i]);
+                }.vm;
+                cloned = loop ni {
+                    initial .cm = m;
+                    initial .vm = vmap0;
+                    initial .emitted: [NodeId] = [];
+                    while ni < breg.nodes.len;
+                    (cm1, nn, vm1) = clone_plain_node(cm, breg.nodes[ni], enclosing_rid, vm);
+                    cm' = cm1;
+                    vm' = vm1;
+                    emitted' = if nn >= 0 then emitted.push(nn) else emitted;
+                };
+                m1 = reposition_fused_nodes(cloned.cm, enclosing_rid, call_nid, cloned.emitted);
+                // Rewire every call output to its corresponding cloned callee result.
+                m2 = loop oi {
+                    initial .cm = m1;
+                    while oi < call_outs.len;
+                    res_v = sm_remap_val(cloned.vm, breg.results[oi]);
+                    cm' = sm_rewrite_uses_in_subtree(cm, enclosing_rid, call_outs[oi], res_v);
+                }.cm;
+                (m3, ucid) = sm_push_const(m2, #unit);
+                m4 = sm_neutralize_node(m3, call_nid, ucid);
+                m5 = prune_dead_pure_nodes_in_region(m4, enclosing_rid);
+                #some(m5)
+            }
+        }
+    }
+}
+
+/// Finalizes wiring after emitting the fused outer loop: rewires consumer outputs to [fused_cons_outs],
+/// neutralizes both original loops, and prunes dead pure nodes in [enclosing].
+finalize_fused_wiring(
+    m: ZirModule,
+    enclosing: RegionId,
+    prod_outer: NodeId,
+    cons_outer: NodeId,
+    cons_old_outs: [ValueId],
+    fused_cons_outs: [ValueId],
+    emitted_nodes: [NodeId],
+) -> ZirModule {
+    m1 = reposition_fused_nodes(m, enclosing, prod_outer, emitted_nodes);
+    m2 = loop i {
+        initial .cm = m1;
+        while i < cons_old_outs.len && i < fused_cons_outs.len;
+        cm' = sm_rewrite_uses_in_subtree(cm, enclosing, cons_old_outs[i], fused_cons_outs[i]);
+    }.cm;
+    (m3, ucid) = sm_push_const(m2, #unit);
+    m4 = sm_neutralize_node(m3, cons_outer, ucid);
+    m5 = sm_neutralize_node(m4, prod_outer, ucid);
+    prune_dead_pure_nodes_in_region(m5, enclosing)
+}

@@ -1,0 +1,376 @@
+//! State, use-count tracking, and ZIR mutation helpers for `map_query_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/map_query_fuse.rs (state, use tracker, and ZIR helpers)
+//!
+//! Split from `map_query_fuse.zed` so every module stays strictly `<= 500` LOC while maintaining 1:1 semantic
+//! parity, `RC == 1` in-place array updates, and zero `@sentinel` sites.
+
+import span.types.{Span};
+import zir.arr.{get_int};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{
+    Node,
+    ValueDef,
+    ZirModule,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp, id_span_empty, id_span_new};
+
+/// Summary metrics returned by `fuse_map_queries` and `fuse_map_queries_validated`.
+struct MapQueryFuseReport {
+    /// Law (a): non-escaping `SetUnion`/`SetInter`/`SetDiff` + `SetContains` fusions.
+    set_algebra_fused: int,
+    /// Law (b): exact-SSA-key `MapSet`/`MapRemove` query folds.
+    map_update_folded: int,
+    /// Law (c): `ArrayLen(MapKeys/MapValues(m))` -> `MapLen(m)` rewrites.
+    map_proj_len_fused: int,
+    /// Dead intermediate collection producers neutralized after fusion.
+    dead_intermediates_eliminated: int,
+    /// Number of `@cryptosafe` or `full_scan` regions skipped.
+    cryptosafe_skipped: int,
+}
+
+/// Zero-initialized [MapQueryFuseReport].
+map_query_fuse_report_default() -> MapQueryFuseReport = MapQueryFuseReport(
+    set_algebra_fused: 0,
+    map_update_folded: 0,
+    map_proj_len_fused: 0,
+    dead_intermediates_eliminated: 0,
+    cryptosafe_skipped: 0,
+);
+
+/// Total algebraic query rewrites applied across Laws (a), (b), and (c).
+MapQueryFuseReport.total_rewrites -> int = this.set_algebra_fused
+    + this.map_update_folded
+    + this.map_proj_len_fused;
+
+/// Returns `true` iff at least one query fusion or dead-intermediate cleanup ran.
+MapQueryFuseReport.changed -> bool = this.total_rewrites() > 0 || this.dead_intermediates_eliminated > 0;
+
+/// Per-value total use counts and same-region `SetContains` receiver counts.
+struct UseTracker {
+    /// Total uses of each `ValueId` across all regions in the module.
+    total: [int],
+    /// Uses of each `ValueId` as the set receiver of a same-region `SetContains`.
+    set_c: [int],
+}
+
+/// Mutable state threaded through one region fixpoint pass.
+struct RegionFuseState {
+    /// Region currently being rewritten.
+    rid: RegionId,
+    /// Incremental use-count tracker.
+    uses: UseTracker,
+    /// Rebuilt node list for `rid` in topological order.
+    new_nodes: [NodeId],
+    /// Value replacement map (`old_vid -> new_vid`) applied at end of pass.
+    repl: int ->? int,
+    /// Number of entries inserted into `repl` during this pass.
+    repl_count: int,
+    /// Producer nodes that may have become dead after their consumer was fused.
+    candidate_dead: [NodeId],
+    /// Lazily interned `#unit` constant ID for dead-node neutralization.
+    unit_cid: #none | #some(ConstId),
+}
+
+/// Extends [xs] with zeros until `xs.len >= target_len` (`RC == 1` in-place push).
+local ensure_zero_len(xs: [int], target_len: int) -> [int] = loop {
+    initial .arr = xs;
+    while arr.len < target_len;
+    arr*.push(0);
+}.arr;
+
+/// Ensures both tracking arrays in [u] cover indices `0..<min_len`.
+use_tracker_ensure_len(u: UseTracker, min_len: int) -> UseTracker = if u.total.len >= min_len
+    && u.set_c.len >= min_len { u } else {
+    UseTracker(total: ensure_zero_len(u.total, min_len), set_c: ensure_zero_len(u.set_c, min_len))
+};
+
+/// Adds [by] to `total[vid]` (preserving `RC == 1` via pre-checked `.set`).
+UseTracker.inc(vid: ValueId, by: int) -> UseTracker {
+    if vid < 0 || by <= 0 { this } else {
+        u = use_tracker_ensure_len(this, vid + 1);
+        t = u.total;
+        next_t = if vid < t.len { t.set(vid, t[vid] + by) } else { t };
+        u with { total = next_t }
+    }
+}
+
+/// Subtracts [by] from `total[vid]`, saturating at `0`.
+UseTracker.dec(vid: ValueId, by: int) -> UseTracker {
+    if vid < 0 || by <= 0 { this } else {
+        u = use_tracker_ensure_len(this, vid + 1);
+        t = u.total;
+        next_t = if vid < t.len {
+            nv = t[vid] - by;
+            t.set(vid, if nv > 0 { nv } else { 0 })
+        } else { t };
+        u with { total = next_t }
+    }
+}
+
+/// Increments same-region `SetContains` count for [vid] when defined in [rid].
+UseTracker.inc_contains(m: ZirModule, rid: RegionId, vid: ValueId) -> UseTracker {
+    if vid >= 0 && vid < m.values.len && m.values[vid].region == rid {
+        u = use_tracker_ensure_len(this, vid + 1);
+        sc = u.set_c;
+        next_sc = if vid < sc.len { sc.set(vid, sc[vid] + 1) } else { sc };
+        u with { set_c = next_sc }
+    } else { this }
+}
+
+/// Decrements same-region `SetContains` count for [vid], saturating at `0`.
+UseTracker.dec_contains(vid: ValueId) -> UseTracker {
+    if vid < 0 { this } else {
+        u = use_tracker_ensure_len(this, vid + 1);
+        sc = u.set_c;
+        next_sc = if vid < sc.len {
+            nv = sc[vid] - 1;
+            sc.set(vid, if nv > 0 { nv } else { 0 })
+        } else { sc };
+        u with { set_c = next_sc }
+    }
+}
+
+/// Returns `true` iff [vid] has `> 0` total uses and every use is a same-region `SetContains`.
+UseTracker.is_non_escaping_set(vid: ValueId) -> bool {
+    t = get_int(this.total, vid, 0);
+    t > 0 && t == get_int(this.set_c, vid, 0)
+}
+
+/// Builds initial `O(|V| + |E|)` [UseTracker] across all regions in [preorder].
+use_tracker_build(m: ZirModule, preorder: [RegionId]) -> UseTracker {
+    n = m.values.len;
+    u0 = UseTracker(total: for _ in 0..<n { 0 }, set_c: for _ in 0..<n { 0 });
+    empty_v: [ValueId] = [];
+    loop ri {
+        initial .u = u0;
+        while ri < preorder.len;
+        rid = preorder[ri];
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            u1 = loop j {
+                initial .ur = u;
+                while j < reg.results.len;
+                ur*.inc(reg.results[j], 1);
+            }.ur;
+            u' = loop ni {
+                initial .un = u1;
+                while ni < reg.nodes.len;
+                nid = reg.nodes[ni];
+                ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+                un1 = loop k {
+                    initial .uk = un;
+                    while k < ins.len;
+                    uk*.inc(ins[k], 1);
+                }.uk;
+                is_sc = if nid >= 0 && nid < m.nodes.len {
+                    match m.nodes[nid].kind { #prim(#setContains) -> true, _ -> false }
+                } else { false };
+                un' = if is_sc && ins.len == 2 { un1.inc_contains(m, rid, ins[0]) } else { un1 };
+            }.un;
+        };
+    }.u
+}
+
+/// Returns `true` iff [vid] has `#pure` purity and is not a linear `#state` token.
+is_pure_val(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(f) -> match f.purity { #pure -> match f.ty { #state(_) -> false, _ -> true }, _ -> false },
+};
+
+/// Returns `(prod_nid, prod_op)` if [vid] is produced by a pure `Prim` node in [rid].
+same_region_prim_producer(m: ZirModule, rid: RegionId, vid: ValueId) -> #none | #some((NodeId, PrimOp)) {
+    if vid < 0 || vid >= m.values.len { #none } else {
+        vdef = m.values[vid];
+        if vdef.region != rid || !is_pure_val(m, vid) { #none } else {
+            match vdef.origin {
+                #nodeOutput(nid, 0) -> if nid >= 0 && nid < m.nodes.len {
+                    match m.nodes[nid].kind { #prim(op) -> #some((nid, op)), _ -> #none }
+                } else { #none },
+                _ -> #none,
+            }
+        }
+    }
+}
+
+/// Returns the single pure output `ValueId` of node [nid], if present.
+is_pure_query_out(m: ZirModule, nid: NodeId) -> #none | #some(ValueId) = match zir_node_outputs(m, nid) {
+    #some(outs) -> if outs.len == 1 && is_pure_val(m, outs[0]) { #some(outs[0]) } else { #none },
+    #none -> #none,
+};
+
+/// Appends [vals] to `m.value_pool` and returns the resulting `IdSpan`.
+push_value_pool_slice(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+    start = m.value_pool.len;
+    vp = loop i {
+        initial .p = m.value_pool;
+        while i < vals.len;
+        p*.push(vals[i]);
+    }.p;
+    (m with { value_pool = vp }, id_span_new(start, vals.len))
+}
+
+/// Appends a boolean-typed primitive node [op] with [inputs] and [span] in region [rid].
+emit_bool_prim(m: ZirModule, rid: RegionId, op: PrimOp, inputs: [ValueId], span: Span) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, in_span) = push_value_pool_slice(m, inputs);
+    nid = m1.nodes.len;
+    nd = Node(region: rid, kind: #prim(op), inputs: in_span, outputs: id_span_empty());
+    m2 = m1 with { nodes = m1.nodes.push(nd), node_spans = m1.node_spans.push(span) };
+    out = m2.values.len;
+    vd = ValueDef(region: rid, origin: #nodeOutput(nid, 0), name: #none);
+    m3 = m2 with { values = m2.values.push(vd), edge_facts = m2.edge_facts.push(edge_fact_typed(#bool)) };
+    (m4, out_span) = push_value_pool_slice(m3, [out]);
+    ns = m4.nodes;
+    m5 = if nid < ns.len { m4 with { nodes = ns.set(nid, ns[nid] with { outputs = out_span }) } } else { m4 };
+    (m5, nid, out)
+}
+
+/// Updates `kind` and `inputs` of node [nid] in place (`RC == 1`).
+set_node_kind_inputs(m: ZirModule, nid: NodeId, kind: NodeKind, inputs: IdSpan) -> ZirModule {
+    ns = m.nodes;
+    if nid >= 0 && nid < ns.len {
+        m with { nodes = ns.set(nid, ns[nid] with { kind = kind, inputs = inputs }) }
+    } else { m }
+}
+
+/// Neutralizes dead node [nid] to `Const(#unit)`, decrementing its input use counts.
+neutralize_node_unit(m: ZirModule, nid: NodeId, unit_cid: #none | #some(ConstId), uses: UseTracker) -> (
+    ZirModule,
+    #none | #some(ConstId),
+    UseTracker,
+) {
+    empty_v: [ValueId] = [];
+    old_ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+    u1 = loop i {
+        initial .u = uses;
+        while i < old_ins.len;
+        u*.dec(old_ins[i], 1);
+    }.u;
+    (m1, cid) = match unit_cid {
+        #some(c) -> (m, c),
+        #none -> (m with { consts = m.consts.push(#unit) }, m.consts.len),
+    };
+    m2 = set_node_kind_inputs(m1, nid, #constVal(cid), id_span_empty());
+    m3 = match zir_node_outputs(m2, nid) {
+        #some(outs) -> if outs.len > 0 {
+            ef = m2.edge_facts;
+            ov = outs[0];
+            if ov >= 0 && ov < ef.len { m2 with { edge_facts = ef.set(ov, edge_fact_typed(#unit)) } } else {
+                m2
+            }
+        } else { m2 },
+        #none -> m2,
+    };
+    (m3, #some(cid), u1)
+}
+
+/// Resolves transitive value replacement chain in [repl] (bounded by [max_steps] hops).
+resolve_repl(repl: int ->? int, v: ValueId, max_steps: int) -> ValueId = loop {
+    initial .cur = v;
+    initial .steps = 0;
+    initial .done = false;
+    while !done && steps <= max_steps;
+    match repl.get(cur) {
+        #notFound -> {
+            done' = true;
+        },
+        nxt -> {
+            cur' = nxt;
+            steps' = steps + 1;
+        },
+    };
+}.cur;
+
+/// Appends all region IDs from pool span [bs] onto [st].
+local push_reg_span_plain(
+    m: ZirModule,
+    bs: IdSpan,
+    st: [RegionId],
+) -> [RegionId] = match zir_region_pool_slice(m, bs) {
+    #none -> st,
+    #some(rs) -> loop k {
+        initial .s = st;
+        while k < rs.len;
+        s*.push(rs[k]);
+    }.s,
+};
+
+/// Rewrites every value use mapped in [repl] across [root_rid] and all descendant regions.
+rewrite_uses_in_region_tree(
+    m: ZirModule,
+    root_rid: RegionId,
+    repl: int ->? int,
+    repl_count: int,
+) -> ZirModule {
+    loop {
+        initial .cm = m;
+        initial .stack = [root_rid];
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        if rid < 0 || rid >= cm.regions.len {
+            stack' = rest;
+        } else {
+            reg = cm.regions[rid];
+            new_res = for rv in reg.results { resolve_repl(repl, rv, repl_count) };
+            regs = cm.regions;
+            cm1 = cm with { regions = regs.set(rid, reg with { results = new_res }) };
+            step = loop i {
+                initial .m_cur = cm1;
+                initial .st = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m_cur.nodes.len {
+                    nd = m_cur.nodes[nid];
+                    sp = nd.inputs;
+                    m_cur' = if sp.len > 0 && sp.start >= 0 && sp.start + sp.len <= m_cur.value_pool.len {
+                        vp = loop j {
+                            initial .p = m_cur.value_pool;
+                            while j < sp.len;
+                            idx = sp.start + j;
+                            if idx >= 0 && idx < p.len {
+                                nv = resolve_repl(repl, p[idx], repl_count);
+                                if nv != p[idx] {
+                                    p' = p.set(idx, nv);
+                                };
+                            };
+                        }.p;
+                        m_cur with { value_pool = vp }
+                    } else { m_cur };
+                    st' = match nd.kind {
+                        #theta(b) -> st.push(b),
+                        #lambda(_, _, b) -> st.push(b),
+                        #gamma(bs) -> push_reg_span_plain(m_cur, bs, st),
+                        #parBool(_, _, bs) -> push_reg_span_plain(m_cur, bs, st),
+                        #parFork(_, _, _, bs) -> push_reg_span_plain(m_cur, bs, st),
+                        #dagSchedule(_, bs, _) -> push_reg_span_plain(m_cur, bs, st),
+                        #elseHandle(body, arms_sp, def_arm) -> {
+                            s1 = st.push(body);
+                            s2 = match zir_else_arms(m_cur, arms_sp) {
+                                #none -> s1,
+                                #some(arms) -> loop k {
+                                    initial .s = s1;
+                                    while k < arms.len;
+                                    s*.push(arms[k].handler);
+                                }.s,
+                            };
+                            match def_arm { #some(d) -> s2.push(d), #none -> s2 }
+                        },
+                        _ -> st,
+                    };
+                };
+            };
+            cm' = step.m_cur;
+            stack' = step.st;
+        };
+    }.cm
+}

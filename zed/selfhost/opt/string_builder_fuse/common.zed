@@ -1,0 +1,499 @@
+//! Shared report, ZIR arena mutation, region traversal, and string-predicate helpers for
+//! `opt.string_builder_fuse`.
+//!
+//! Mirrors: crates/zed-opt/src/string_builder_fuse/mod.rs (shared helpers)
+//!
+//! All arena updates guard bounds before `.set` to preserve Perceus `RC == 1` in-place reuse and static
+//! totality with zero silent `#outOfBounds` swallowers.
+
+import opt.laws.op_mask.{else_arms_arr, node_inputs_arr, node_outputs_arr, region_slice_arr};
+import span.types.{span_synthetic};
+import zir.arr.{concat_ints, contains_int};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_edge_fact};
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, id_span_empty, id_span_new};
+
+/// Maximum `Gamma` nesting depth walked by [unwrap_gamma_param].
+MAX_GAMMA_UNWRAP = 4;
+
+/// Summary counters produced by `fuse_string_builders`.
+///
+/// ## Fields
+/// - [str_chains_fused]: Multi-way `StrConcat` chains lowered to single-pass `ArrayMake` + `StrJoin`.
+/// - [identities_folded]: Empty-string / empty-bytes identities and adjacent constants folded.
+/// - [bytes_chains_fused]: Multi-way `BytesConcat` chains coalesced or balanced.
+/// - [theta_builders_fused]: `Theta` loops lowered from `O(n^2)` concat accumulation to `O(n)` builder.
+/// - [cryptosafe_skipped]: Regions skipped due to `@cryptosafe` barrier.
+struct StringBuilderFuseReport {
+    str_chains_fused: int,
+    identities_folded: int,
+    bytes_chains_fused: int,
+    theta_builders_fused: int,
+    cryptosafe_skipped: int,
+}
+
+/// Returns a zero-initialized [StringBuilderFuseReport].
+///
+/// ## Returns
+/// Empty [StringBuilderFuseReport].
+string_builder_fuse_report_empty() -> StringBuilderFuseReport = StringBuilderFuseReport(
+    str_chains_fused: 0,
+    identities_folded: 0,
+    bytes_chains_fused: 0,
+    theta_builders_fused: 0,
+    cryptosafe_skipped: 0,
+);
+
+/// Returns the total number of semantic-preserving rewrites recorded in `this`.
+StringBuilderFuseReport.total_rewrites -> int {
+    this.str_chains_fused + this.identities_folded + this.bytes_chains_fused + this.theta_builders_fused
+}
+
+/// Returns `true` iff at least one rewrite fired.
+StringBuilderFuseReport.changed -> bool = this.total_rewrites() > 0;
+
+/// Returns `true` iff [vid] has a known `ZirType::Str` (`#str`) edge fact.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when [vid]'s edge fact type is `#str`.
+is_str_val(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #some(ef) -> match ef.ty { #str -> true, _ -> false },
+    #none -> false,
+};
+
+/// Returns `true` iff [nid] is a binary string concatenation (`#add` or `#seqConcat` on `Utf8String`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when [nid] has 2 `#str` inputs, 1 `#str` output, and kind `#prim(#add | #seqConcat)`.
+is_str_concat_node(m: ZirModule, nid: NodeId) -> bool {
+    is_op = if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind { #prim(#add) -> true, #prim(#seqConcat) -> true, _ -> false }
+    } else { false };
+    if !is_op { false } else {
+        ins = node_inputs_arr(m, nid);
+        outs = node_outputs_arr(m, nid);
+        ins.len == 2
+            && outs.len == 1
+            && is_str_val(m, outs[0])
+            && is_str_val(m, ins[0])
+            && is_str_val(m, ins[1])
+    }
+}
+
+/// Returns the constant string literal of [vid] if [vid] is produced by a `#constVal(#str(s))` node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `#some(s)` when [vid] is a constant string, else `#none`.
+str_const_of(m: ZirModule, vid: ValueId) -> #none | #some(Utf8String) {
+    if vid < 0 || vid >= m.values.len { #none } else {
+        match m.values[vid].origin {
+            #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+                match m.nodes[nid].kind {
+                    #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+                        match m.consts[cid] { #str(s) -> #some(s), _ -> #none }
+                    } else { #none },
+                    _ -> #none,
+                }
+            } else { #none },
+            #regionParam(_, _) -> #none,
+        }
+    }
+}
+
+/// Returns `true` iff [vid] is the empty string literal `""`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [vid]: Target `ValueId`.
+///
+/// ## Returns
+/// `true` when [vid] resolves to `""`.
+is_empty_str_const(m: ZirModule, vid: ValueId) -> bool = match str_const_of(m, vid) {
+    #some(s) -> s.byte_len == 0,
+    #none -> false,
+};
+
+/// Appends [vals] onto `m.value_pool` and returns `(updated_module, span)`.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [vals]: Values to append.
+///
+/// ## Returns
+/// Updated `ZirModule` and covering `IdSpan`.
+push_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+    start = m.value_pool.len;
+    pool1 = concat_ints(m.value_pool, vals);
+    (m with { value_pool = pool1 }, id_span_new(start, vals.len))
+}
+
+/// Appends a constant [cv] to `m.consts` and returns `(updated_module, cid)`.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [cv]: Constant payload to intern.
+///
+/// ## Returns
+/// Updated `ZirModule` and fresh `ConstId`.
+push_const(m: ZirModule, cv: ConstVal) -> (ZirModule, ConstId) {
+    cid = m.consts.len;
+    (m with { consts = m.consts.push(cv) }, cid)
+}
+
+/// Emits a new single-output node in [region] (caller inserts `NodeId` into `region.nodes`).
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [region]: Owning `RegionId`.
+/// - [kind]: New node's `NodeKind`.
+/// - [inputs]: Input `ValueId` list.
+/// - [ty]: Output `ZirType`.
+///
+/// ## Returns
+/// `(updated_module, nid, vid)`.
+alloc_1out_node(m: ZirModule, region: RegionId, kind: NodeKind, inputs: [ValueId], ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, in_span) = push_value_pool(m, inputs);
+    nid = m1.nodes.len;
+    vid = m1.values.len;
+    nd = Node(region:, kind:, inputs: in_span, outputs: id_span_empty());
+    vdef = ValueDef(region:, origin: #nodeOutput(nid, 0), name: #none);
+    m2 = m1 with {
+        nodes = m1.nodes.push(nd),
+        node_spans = m1.node_spans.push(span_synthetic()),
+        values = m1.values.push(vdef),
+        edge_facts = m1.edge_facts.push(edge_fact_typed(ty)),
+    };
+    (m3, out_span) = push_value_pool(m2, [vid]);
+    nodes3 = if nid >= 0 && nid < m3.nodes.len {
+        cur = m3.nodes[nid];
+        m3.nodes.set(nid, cur with { outputs = out_span })
+    } else { m3.nodes };
+    (m3 with { nodes = nodes3 }, nid, vid)
+}
+
+/// Updates the `EdgeFact` of [vid] in [m] to `edge_fact_typed(ty)` with `RC == 1` bounds guard.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [vid]: Target `ValueId`.
+/// - [ty]: Replacement `ZirType`.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+set_val_ty(m: ZirModule, vid: ValueId, ty: ZirType) -> ZirModule {
+    if vid >= 0 && vid < m.edge_facts.len {
+        m with { edge_facts = m.edge_facts.set(vid, edge_fact_typed(ty)) }
+    } else { m }
+}
+
+/// Neutralizes node [nid] into `#constVal(unit_cid)` with empty inputs and `#unit` outputs.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [nid]: Target `NodeId`.
+/// - [unit_cid]: Pooled `#unit` constant ID.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+neutralize_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule {
+    outs = node_outputs_arr(m, nid);
+    m1 = if nid >= 0 && nid < m.nodes.len {
+        cur = m.nodes[nid];
+        m with { nodes = m.nodes.set(nid, cur with { kind = #constVal(unit_cid), inputs = id_span_empty() }) }
+    } else { m };
+    loop i {
+        initial .cm = m1;
+        while i < outs.len;
+        cm' = set_val_ty(cm, outs[i], #unit);
+    }.cm
+}
+
+/// Splices [new_nodes] into `m.regions[rid].nodes` right before [anchor] (or at end if absent).
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [anchor]: Existing `NodeId` to insert before.
+/// - [new_nodes]: Nodes to insert.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+insert_nodes_before(m: ZirModule, rid: RegionId, anchor: NodeId, new_nodes: [NodeId]) -> ZirModule {
+    if new_nodes.len == 0 || rid < 0 || rid >= m.regions.len { m } else {
+        reg = m.regions[rid];
+        old = reg.nodes;
+        pos = loop i {
+            initial .found = old.len;
+            while i < old.len && found == old.len;
+            if old[i] == anchor {
+                found' = i;
+            };
+        }.found;
+        prefix = loop i {
+            initial .out: [NodeId] = [];
+            while i < pos && i < old.len;
+            out' = out.push(old[i]);
+        }.out;
+        suffix = loop i {
+            initial .out: [NodeId] = [];
+            while pos + i < old.len;
+            idx = pos + i;
+            if idx >= 0 && idx < old.len {
+                out' = out.push(old[idx]);
+            };
+        }.out;
+        merged = concat_ints(concat_ints(prefix, new_nodes), suffix);
+        m with { regions = m.regions.set(rid, reg with { nodes = merged }) }
+    }
+}
+
+/// Splices [new_nodes] into `m.regions[rid].nodes` right after [anchor] (or at end if absent).
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [anchor]: Existing `NodeId` to insert after.
+/// - [new_nodes]: Nodes to insert.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+insert_nodes_after(m: ZirModule, rid: RegionId, anchor: NodeId, new_nodes: [NodeId]) -> ZirModule {
+    if new_nodes.len == 0 || rid < 0 || rid >= m.regions.len { m } else {
+        reg = m.regions[rid];
+        old = reg.nodes;
+        pos = loop i {
+            initial .found = old.len;
+            while i < old.len && found == old.len;
+            if old[i] == anchor {
+                found' = i + 1;
+            };
+        }.found;
+        prefix = loop i {
+            initial .out: [NodeId] = [];
+            while i < pos && i < old.len;
+            out' = out.push(old[i]);
+        }.out;
+        suffix = loop i {
+            initial .out: [NodeId] = [];
+            while pos + i < old.len;
+            idx = pos + i;
+            if idx >= 0 && idx < old.len {
+                out' = out.push(old[idx]);
+            };
+        }.out;
+        merged = concat_ints(concat_ints(prefix, new_nodes), suffix);
+        m with { regions = m.regions.set(rid, reg with { nodes = merged }) }
+    }
+}
+
+/// Appends direct child regions of [kind] onto [stack], inheriting `@cryptosafe` flag [crypto].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [kind]: Inspected `NodeKind`.
+/// - [crypto]: Enclosing `@cryptosafe` flag.
+/// - [stack]: Worklist stack of `(RegionId, bool)`.
+///
+/// ## Returns
+/// Extended worklist stack.
+push_child_regions(m: ZirModule, kind: NodeKind, crypto: bool, stack: [(RegionId, bool)]) -> [(
+    RegionId,
+    bool,
+)] = match kind {
+    #theta(body) -> stack.push((body, crypto)),
+    #lambda(body, _, _) -> stack.push((body, crypto)),
+    #gamma(brs) -> push_branch_list(region_slice_arr(m, brs), crypto, stack),
+    #parFork(_, _, _, brs) -> push_branch_list(region_slice_arr(m, brs), crypto, stack),
+    #dagSchedule(_, brs, _) -> push_branch_list(region_slice_arr(m, brs), crypto, stack),
+    #parBool(_, full_scan, brs) -> push_branch_list(region_slice_arr(m, brs), crypto || full_scan, stack),
+    #elseHandle(body, arms, def_opt) -> {
+        s1 = stack.push((body, crypto));
+        arm_list = else_arms_arr(m, arms);
+        s2 = loop i {
+            initial .st = s1;
+            while i < arm_list.len;
+            st' = st.push((arm_list[i].handler, crypto));
+        }.st;
+        match def_opt { #some(def_rid) -> s2.push((def_rid, crypto)), #none -> s2 }
+    },
+    _ -> stack,
+};
+
+/// Pushes every region in [brs] onto [stack] with flag [crypto].
+local push_branch_list(brs: [RegionId], crypto: bool, stack: [(RegionId, bool)]) -> [(RegionId, bool)] {
+    loop i {
+        initial .st = stack;
+        while i < brs.len;
+        st' = st.push((brs[i], crypto));
+    }.st
+}
+
+/// Computes an iterative DFS region preorder and per-region `@cryptosafe` boolean table (`O(V + E)`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+///
+/// ## Returns
+/// `(preorder, in_crypto)` where `in_crypto[rid]` is `true` inside `@cryptosafe` or `full_scan` regions.
+compute_region_preorder_and_crypto(m: ZirModule) -> ([RegionId], [bool]) {
+    r_len = m.regions.len;
+    init_crypto: [bool] = for _ in 0..<r_len { false };
+    init_stack: [(RegionId, bool)] = for fid in 0..<m.funcs.len {
+        (m.funcs[fid].body, contains_int(m.cryptosafe_funcs, fid))
+    };
+    st = loop {
+        initial stack = init_stack;
+        initial .preorder: [RegionId] = [];
+        initial .in_crypto = init_crypto;
+        while stack.len > 0;
+        last = stack.len - 1;
+        (rid, crypto) = stack[last];
+        popped: [(RegionId, bool)] = for i in 0..<last { stack[i] };
+        if rid >= 0 && rid < m.regions.len {
+            in_crypto' = if rid < in_crypto.len { in_crypto.set(rid, crypto) } else { in_crypto };
+            preorder' = preorder.push(rid);
+            rnodes = m.regions[rid].nodes;
+            stack' = loop j {
+                initial .s = popped;
+                while j < rnodes.len;
+                nid = rnodes[j];
+                if nid >= 0 && nid < m.nodes.len {
+                    s' = push_child_regions(m, m.nodes[nid].kind, crypto, s);
+                };
+            }.s;
+        } else {
+            stack' = popped;
+        };
+    };
+    (st.preorder, st.in_crypto)
+}
+
+/// Rewrites every use of [from_vid] to [to_vid] in [root] and all nested child regions (`O(N)`).
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [root]: Root `RegionId` to rewrite.
+/// - [from_vid]: Original `ValueId`.
+/// - [to_vid]: Replacement `ValueId`.
+///
+/// ## Returns
+/// Updated `ZirModule`.
+rewrite_uses_in_region_tree(m: ZirModule, root: RegionId, from_vid: ValueId, to_vid: ValueId) -> ZirModule {
+    loop {
+        initial .cm = m;
+        initial stack: [(RegionId, bool)] = [(root, false)];
+        while stack.len > 0;
+        last = stack.len - 1;
+        (rid, _) = stack[last];
+        popped: [(RegionId, bool)] = for i in 0..<last { stack[i] };
+        if rid >= 0 && rid < cm.regions.len {
+            reg = cm.regions[rid];
+            new_res: [ValueId] = for i in 0..<reg.results.len {
+                if reg.results[i] == from_vid then to_vid else reg.results[i]
+            };
+            cm1 = cm with { regions = cm.regions.set(rid, reg with { results = new_res }) };
+            rnodes = reg.nodes;
+            step = loop j {
+                initial .im = cm1;
+                initial .st = popped;
+                while j < rnodes.len;
+                nid = rnodes[j];
+                if nid >= 0 && nid < im.nodes.len {
+                    nd = im.nodes[nid];
+                    sp = nd.inputs;
+                    pool1 = if sp.start >= 0 && sp.len > 0 && sp.start + sp.len <= im.value_pool.len {
+                        loop k {
+                            initial .vp = im.value_pool;
+                            while k < sp.len;
+                            idx = sp.start + k;
+                            if idx >= 0 && idx < vp.len && vp[idx] == from_vid {
+                                vp' = vp.set(idx, to_vid);
+                            };
+                        }.vp
+                    } else { im.value_pool };
+                    im' = im with { value_pool = pool1 };
+                    st' = push_child_regions(im, nd.kind, false, st);
+                };
+            };
+            cm' = step.im;
+            stack' = step.st;
+        } else {
+            stack' = popped;
+        };
+    }.cm
+}
+
+/// Unwraps up to `MAX_GAMMA_UNWRAP` enclosing `Gamma` branch parameters back to their outer capture value.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [gamma_parents]: Map from branch `RegionId` to parent `Gamma` `NodeId`.
+/// - [vid]: Candidate `ValueId`.
+///
+/// ## Returns
+/// Unwrapped outer `ValueId`.
+unwrap_gamma_param(m: ZirModule, gamma_parents: int ->? NodeId, vid: ValueId) -> ValueId {
+    loop step {
+        initial .cur = vid;
+        initial done = false;
+        while !done && step < MAX_GAMMA_UNWRAP;
+        if cur < 0 || cur >= m.values.len {
+            done' = true;
+        } else {
+            match m.values[cur].origin {
+                #regionParam(region, index) -> match gamma_parents.get(region) {
+                    #notFound -> {
+                        done' = true;
+                    },
+                    gnid -> {
+                        ins = node_inputs_arr(m, gnid);
+                        slot = 1 + index;
+                        if slot >= 0 && slot < ins.len {
+                            cur' = ins[slot];
+                        } else {
+                            done' = true;
+                        };
+                    },
+                },
+                #nodeOutput(_, _) -> {
+                    done' = true;
+                },
+            };
+        };
+    }.cur
+}
+
+/// Reverses an integer array [xs] with statically proved bounds (zero `#outOfBounds`).
+///
+/// ## Params
+/// - [xs]: Source integer array.
+///
+/// ## Returns
+/// Reversed copy of [xs].
+rev_ints(xs: [int]) -> [int] {
+    loop i {
+        initial .out: [int] = [];
+        while i < xs.len;
+        idx = xs.len - 1 - i;
+        if idx >= 0 && idx < xs.len {
+            out' = out.push(xs[idx]);
+        };
+    }.out
+}

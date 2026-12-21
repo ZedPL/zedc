@@ -1,0 +1,318 @@
+//! Multi-way `BytesConcat` tree fusion: empty-bytes identity elimination, adjacent `ConstVal::Bytes` and
+//! `BytesMake` coalescing, and balanced binary tree reassociation.
+//!
+//! Mirrors: crates/zed-opt/src/string_builder_fuse/bytes_chain.rs
+//!
+//! Eliminates `O(k^2)` left-nested `BytesConcat` chains by folding adjacent byte constants, coalescing
+//! single-use `BytesMake` batches up to `MAX_BYTES_MAKE_COALESCE`, and balancing remaining operands into an
+//! `O(log k)`-depth binary tree.
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+import opt.string_builder_fuse.common.{
+    rev_ints,
+    StringBuilderFuseReport,
+    alloc_1out_node,
+    insert_nodes_before,
+    neutralize_node,
+    push_const,
+    rewrite_uses_in_region_tree,
+};
+import zir.arr.{concat_ints};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+/// Maximum total byte elements coalesced into a single `BytesMake` node.
+MAX_BYTES_MAKE_COALESCE = 64;
+
+/// Minimum leaf count required to trigger balanced tree reassociation without other folds.
+MIN_BYTES_BALANCE_LEAVES = 4;
+
+/// Classified leaf operand inside a flattened `BytesConcat` tree.
+///
+/// ## Variants
+/// - [#dyn]: Dynamic `Bytes` value kept as-is.
+/// - [#constBytes]: Constant byte array (`[int]`) eligible for adjacent constant merging.
+/// - [#make]: Single-use `BytesMake` operand list eligible for adjacent batch coalescing.
+local type BytesPart = #dyn(ValueId) | #constBytes([int]) | #make([ValueId]);
+
+/// Returns `true` iff [nid] is a binary `#bytesConcat` primitive node.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId`.
+///
+/// ## Returns
+/// `true` when [nid] is `#prim(#bytesConcat)` with 2 inputs and 1 output.
+is_bytes_concat_node(m: ZirModule, nid: NodeId) -> bool {
+    is_op = if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind { #prim(#bytesConcat) -> true, _ -> false }
+    } else { false };
+    if !is_op { false } else {
+        ins = node_inputs_arr(m, nid);
+        outs = node_outputs_arr(m, nid);
+        ins.len == 2 && outs.len == 1
+    }
+}
+
+/// Looks up the use count of [vid] in [use_counts], returning `0` when absent.
+local use_count_of(use_counts: int ->? int, vid: ValueId) -> int = match use_counts.get(vid) {
+    #notFound -> @sentinel 0,
+    n -> n,
+};
+
+/// Iteratively flattens a single-use `BytesConcat` tree rooted at [root_nid] in left-to-right order.
+local collect_bytes_leaves(m: ZirModule, rid: RegionId, root_nid: NodeId, use_counts: int ->? int) -> (
+    [ValueId],
+    [NodeId],
+) {
+    init_ins = node_inputs_arr(m, root_nid);
+    // Push in reverse so stack pop visits left-to-right.
+    init_stack = rev_ints(init_ins);
+    st = loop {
+        initial stack = init_stack;
+        initial .leaves: [ValueId] = [];
+        initial .internal: [NodeId] = [];
+        while stack.len > 0;
+        last = stack.len - 1;
+        popped: [ValueId] = for i in 0..<last { stack[i] };
+        v = if last >= 0 && last < stack.len { stack[last] } else { -1 };
+        child = if v >= 0 && v < m.values.len {
+            match m.values[v].origin { #nodeOutput(c, _) -> c, #regionParam(_, _) -> -1 }
+        } else { -1 };
+        can_inline = child >= 0
+            && child < m.nodes.len
+            && m.nodes[child].region == rid
+            && is_bytes_concat_node(m, child)
+            && use_count_of(use_counts, v) == 1;
+        if can_inline {
+            cins = node_inputs_arr(m, child);
+            rev_cins = rev_ints(cins);
+            internal' = internal.push(child);
+            stack' = concat_ints(popped, rev_cins);
+        } else {
+            leaves' = leaves.push(v);
+            stack' = popped;
+        };
+    };
+    (st.leaves, st.internal)
+}
+
+/// Classifies one leaf [v] as empty (`#none`), `#constBytes`, single-use `#make`, or `#dyn`.
+local classify_bytes_leaf(m: ZirModule, rid: RegionId, v: ValueId, use_counts: int ->? int) -> #none
+    | #some((BytesPart, #none | #some(NodeId))) {
+    nid = if v >= 0 && v < m.values.len {
+        match m.values[v].origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 }
+    } else { -1 };
+    if nid < 0 || nid >= m.nodes.len { #some((#dyn(v), #none)) } else {
+        nd = m.nodes[nid];
+        match nd.kind {
+            #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+                match m.consts[cid] {
+                    #bytes(bs) -> if bs.len == 0 then #none else #some((#constBytes(bs), #none)),
+                    _ -> #some((#dyn(v), #none)),
+                }
+            } else { #some((#dyn(v), #none)) },
+            #prim(#bytesMake) -> if nd.region == rid {
+                ins = node_inputs_arr(m, nid);
+                if ins.len == 0 { #none } else if use_count_of(use_counts, v) == 1 {
+                    #some((#make(ins), #some(nid)))
+                } else { #some((#dyn(v), #none)) }
+            } else { #some((#dyn(v), #none)) },
+            _ -> #some((#dyn(v), #none)),
+        }
+    }
+}
+
+/// Folds empty leaves, adjacent `#constBytes`, and adjacent `#make` batches up to `MAX_BYTES_MAKE_COALESCE`.
+local fold_bytes_leaves(m: ZirModule, rid: RegionId, raw_leaves: [ValueId], use_counts: int ->? int) -> (
+    [BytesPart],
+    [NodeId],
+    bool,
+) {
+    st = loop i {
+        initial .folded: [BytesPart] = [];
+        initial .dead_makes: [NodeId] = [];
+        initial .did_fold = false;
+        while i < raw_leaves.len;
+        v = raw_leaves[i];
+        match classify_bytes_leaf(m, rid, v, use_counts) {
+            #none -> {
+                did_fold' = true;
+            },
+            #some((part, maybe_mk)) -> {
+                if folded.len > 0 {
+                    last_idx = folded.len - 1;
+                    prev = folded[last_idx];
+                    merged: #none | #some(BytesPart) = match prev {
+                        #constBytes(p_bs) -> match part {
+                            #constBytes(n_bs) -> #some(#constBytes(concat_ints(p_bs, n_bs))),
+                            _ -> #none,
+                        },
+                        #make(p_el) -> match part {
+                            #make(n_el) -> if p_el.len + n_el.len <= MAX_BYTES_MAKE_COALESCE {
+                                #some(#make(concat_ints(p_el, n_el)))
+                            } else { #none },
+                            _ -> #none,
+                        },
+                        #dyn(_) -> #none,
+                    };
+                    match merged {
+                        #some(mp) -> {
+                            folded' = folded.set(last_idx, mp);
+                            did_fold' = true;
+                            dead_makes' = match maybe_mk {
+                                #some(mk) -> dead_makes.push(mk),
+                                #none -> dead_makes,
+                            };
+                        },
+                        #none -> {
+                            folded' = folded.push(part);
+                            dead_makes' = match part {
+                                #make(_) -> match maybe_mk {
+                                    #some(mk) -> dead_makes.push(mk),
+                                    #none -> dead_makes,
+                                },
+                                _ -> dead_makes,
+                            };
+                        },
+                    };
+                } else {
+                    folded' = folded.push(part);
+                    dead_makes' = match part {
+                        #make(_) -> match maybe_mk { #some(mk) -> dead_makes.push(mk), #none -> dead_makes },
+                        _ -> dead_makes,
+                    };
+                };
+            },
+        };
+    };
+    (st.folded, st.dead_makes, st.did_fold)
+}
+
+/// Materializes folded [BytesPart] entries into `ValueId`s, recording newly allocated nodes.
+local materialize_bytes_parts(m: ZirModule, rid: RegionId, parts: [BytesPart], inserted: [NodeId]) -> (
+    ZirModule,
+    [ValueId],
+    [NodeId],
+) {
+    st = loop i {
+        initial .cm = m;
+        initial .vals: [ValueId] = [];
+        initial .ins = inserted;
+        while i < parts.len;
+        match parts[i] {
+            #dyn(v) -> {
+                vals' = vals.push(v);
+            },
+            #constBytes(bs) -> {
+                (cm1, cid) = push_const(cm, #bytes(bs));
+                (cm2, cn, cv) = alloc_1out_node(cm1, rid, #constVal(cid), [], #bytes);
+                cm' = cm2;
+                ins' = ins.push(cn);
+                vals' = vals.push(cv);
+            },
+            #make(elems) -> {
+                (cm1, mn, mv) = alloc_1out_node(cm, rid, #prim(#bytesMake), elems, #bytes);
+                cm' = cm1;
+                ins' = ins.push(mn);
+                vals' = vals.push(mv);
+            },
+        };
+    };
+    (st.cm, st.vals, st.ins)
+}
+
+/// Iteratively builds a balanced binary `#bytesConcat` tree over non-empty [vals] (`O(k)` nodes, `O(log k)`
+/// depth).
+local emit_balanced_bytes_concat(m: ZirModule, rid: RegionId, vals: [ValueId], inserted: [NodeId]) -> (
+    ZirModule,
+    ValueId,
+    [NodeId],
+) {
+    st = loop {
+        initial .cm = m;
+        initial .cur = vals;
+        initial .ins = inserted;
+        while cur.len > 1;
+        pairs = cur.len div 2;
+        step = loop j {
+            initial .im = cm;
+            initial .next_layer: [ValueId] = [];
+            initial .iins = ins;
+            while j < pairs;
+            i0 = j * 2;
+            i1 = i0 + 1;
+            if i0 >= 0 && i1 < cur.len {
+                lhs = cur[i0];
+                rhs = cur[i1];
+                (im1, nid, vid) = alloc_1out_node(im, rid, #prim(#bytesConcat), [lhs, rhs], #bytes);
+                im' = im1;
+                next_layer' = next_layer.push(vid);
+                iins' = iins.push(nid);
+            };
+        };
+        layer_out = if cur.len mod 2 == 1 { step.next_layer.push(cur[cur.len - 1]) } else { step.next_layer };
+        cm' = step.im;
+        cur' = layer_out;
+        ins' = step.iins;
+    };
+    res_vid = if st.cur.len > 0 then st.cur[0] else -1;
+    (st.cm, res_vid, st.ins)
+}
+
+/// Attempts to fuse a `BytesConcat` tree rooted at [root_nid] inside region [rid].
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [root_nid]: Root `#bytesConcat` `NodeId`.
+/// - [use_counts]: Value use-count map for [rid]'s subtree.
+/// - [consumed]: Set of neutralized internal `NodeId`s.
+/// - [unit_cid]: Lazily allocated `#unit` `ConstId`.
+/// - [report]: Running `StringBuilderFuseReport`.
+///
+/// ## Returns
+/// `(updated_module, updated_consumed, updated_unit_cid, updated_report)`.
+try_fuse_bytes_tree(
+    m: ZirModule,
+    rid: RegionId,
+    root_nid: NodeId,
+    use_counts: int ->? int,
+    consumed: int ->? bool,
+    unit_cid: #none | #some(ConstId),
+    report: StringBuilderFuseReport,
+) -> (ZirModule, int ->? bool, #none | #some(ConstId), StringBuilderFuseReport) {
+    (raw_leaves, internal) = collect_bytes_leaves(m, rid, root_nid, use_counts);
+    (folded, dead_makes, did_fold) = fold_bytes_leaves(m, rid, raw_leaves, use_counts);
+    outs = node_outputs_arr(m, root_nid);
+    if outs.len > 0 && (did_fold || folded.len >= MIN_BYTES_BALANCE_LEAVES) {
+        root_out = outs[0];
+        (m1, vals, ins1) = materialize_bytes_parts(m, rid, folded, []);
+        (m2, replacement, ins2, rep2) = if vals.len > 0 {
+            first = vals[0];
+            if vals.len == 1 {
+                (m1, first, ins1, report with { bytes_chains_fused = report.bytes_chains_fused + 1 })
+            } else {
+                (ma, rv, ins_b) = emit_balanced_bytes_concat(m1, rid, vals, ins1);
+                (ma, rv, ins_b, report with { bytes_chains_fused = report.bytes_chains_fused + 1 })
+            }
+        } else {
+            (ma, mn, mv) = alloc_1out_node(m1, rid, #prim(#bytesMake), [], #bytes);
+            (ma, mv, ins1.push(mn), report with { identities_folded = report.identities_folded + 1 })
+        };
+        m3 = insert_nodes_before(m2, rid, root_nid, ins2);
+        m4 = rewrite_uses_in_region_tree(m3, rid, root_out, replacement);
+        (m5, ucid) = match unit_cid { #some(c) -> (m4, c), #none -> push_const(m4, #unit) };
+        m6 = neutralize_node(m5, root_nid, ucid);
+        all_dead = concat_ints(internal, dead_makes);
+        fin = loop i {
+            initial .fm = m6;
+            initial .fc = consumed;
+            while i < all_dead.len;
+            nid = all_dead[i];
+            fm' = neutralize_node(fm, nid, ucid);
+            fc' = fc.set(nid, true);
+        };
+        (fin.fm, fin.fc, #some(ucid), rep2)
+    } else { (m, consumed, unit_cid, report) }
+}

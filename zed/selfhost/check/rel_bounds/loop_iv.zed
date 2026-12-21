@@ -1,0 +1,377 @@
+//! `for`-range bounds and `loop` monotone induction-variable invariant seeding for relational bounds.
+//!
+//! Mirrors: crates/zed-check/src/rel_bounds/loop_iv.rs
+
+import check.env.{type_env_effective_type};
+import check.rel_bounds.{place_var};
+import check.rel_bounds.extract.{extract_const_i64, extract_place_path, extract_sym_term};
+import check.rel_bounds.state.{
+    RelBoundsState,
+    ext_term_mentions_any,
+    rel_state_add_diff_le,
+    rel_state_add_eq_offset,
+    rel_state_add_lower,
+    rel_state_add_upper,
+    rel_state_invalidate_def,
+};
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+import intern.interner.{SymId, interner_get, interner_resolve};
+import resolve.model.{DefId};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.expr.{ForGen};
+import syntax.ast.gen.{LoopSyntaxSummary, primed_base_name};
+import syntax.ast.ids.{ExprId, StmtId};
+import types.arena_node.{TypeId, arena_get};
+import types.atoms.{without_atoms};
+
+/// Monotonicity classification of a loop generation variable across all loop-body update paths.
+///
+/// ## Variants
+/// - [#unchanged]: Variable is never modified (or only assigned `x' = x` / `x + 0`).
+/// - [#monotoneInc]: Every update increases the variable by a positive constant (`x + k`, `k > 0`).
+/// - [#monotoneDec]: Every update decreases the variable by a positive constant (`x - k`, `k > 0`).
+/// - [#lenPreserving]: Every update preserves collection length (`xs.set(...)` or `xs.map(...)`).
+/// - [#unknown]: Updates are non-monotone or mix incompatible update kinds.
+type IvKind = #unchanged | #monotoneInc | #monotoneDec | #lenPreserving | #unknown;
+
+/// Records relational bounds for `for i in lo..<hi` / `for i in lo..=hi` generators into [st].
+record_for_gen_bounds(
+    st: RelBoundsState,
+    inputs: CheckInputs,
+    gens: [ForGen],
+    bound_keys: [(SymId, DefId | #none, TypeId)],
+) -> RelBoundsState = loop i {
+    initial .cur = st;
+    initial .key_idx = 0;
+    while i < gens.len;
+    g = gens[i];
+    count = g.binders.len;
+    if count == 1 && key_idx >= 0 && key_idx < bound_keys.len {
+        (_, def_opt, _) = bound_keys[key_idx];
+        cur' = match def_opt { #none -> cur, def_id -> record_single_for_range(cur, inputs, def_id, g.iter) };
+    };
+    key_idx' = key_idx + count;
+}.cur;
+
+/// Records lower and upper relational bounds for a single `for` range generator `lo..<hi` or `lo..=hi`.
+local record_single_for_range(
+    st: RelBoundsState,
+    inputs: CheckInputs,
+    var_def: DefId,
+    iter_expr: ExprId,
+) -> RelBoundsState = match arena_expr(inputs.ast, iter_expr) {
+    #range(rg) -> match rg.end {
+        #none -> st,
+        end_expr -> {
+            var_t = #base(#symVar(place_var(var_def)));
+            s1 = match extract_const_i64(inputs.ast, inputs.interner, rg.start) {
+                #none -> match extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, rg.start) {
+                    #none -> st,
+                    (lo_t, lo_off) -> rel_state_add_diff_le(st, lo_t, var_t, 0 - lo_off),
+                },
+                lo_c -> rel_state_add_lower(st, var_t, lo_c),
+            };
+            strict_adj = if rg.kind == #below then -1 else 0;
+            match extract_const_i64(inputs.ast, inputs.interner, end_expr) {
+                #none -> match extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, end_expr) {
+                    #none -> s1,
+                    (hi_t, hi_off) -> rel_state_add_diff_le(s1, var_t, hi_t, hi_off + strict_adj),
+                },
+                hi_c -> rel_state_add_upper(s1, var_t, hi_c + strict_adj),
+            }
+        },
+    },
+    _ -> st,
+};
+
+/// Seeds sound loop invariants for monotone induction variables and length-preserving loop-carried
+/// collections, while invalidating mutated generation variables fail-closed.
+seed_loop_invariants(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    summary: LoopSyntaxSummary,
+    body: ExprId,
+    init_stmts: [StmtId],
+    var_defs: Map(int, [DefId]),
+) -> (RelBoundsState, TypeEnv) {
+    mutated = collect_mutated_defs(summary, var_defs);
+    init_exprs = collect_initial_exprs(inputs, init_stmts);
+    kinds = classify_loop_updates(inputs, body, summary.gen_vars);
+    res = loop i {
+        initial .cur_st = st;
+        initial .cur_env = env;
+        while i < summary.gen_vars.len;
+        gv = summary.gen_vars[i];
+        defs_opt = var_defs.get(gv.raw) else #notFound -> #none;
+        init_opt = init_exprs.get(gv.raw) else #notFound -> #none;
+        (cur_st', cur_env') = match defs_opt {
+            #none -> (cur_st, cur_env),
+            defs -> match init_opt {
+                #none -> (cur_st, cur_env),
+                init_expr -> {
+                    kind: IvKind = kinds.get(gv.raw) else #notFound -> #unchanged;
+                    step = loop j {
+                        initial .s = cur_st;
+                        initial .e = cur_env;
+                        while j < defs.len;
+                        d = defs[j];
+                        s1 = rel_state_invalidate_def(s, d);
+                        (s', e') = apply_loop_iv_fact(s1, e, inputs, d, init_expr, kind, mutated);
+                    };
+                    (step.s, step.e)
+                },
+            },
+        };
+    };
+    (res.cur_st, res.cur_env)
+}
+
+/// Collects the set of mutated `DefId.raw` values from [summary] generation updates.
+local collect_mutated_defs(summary: LoopSyntaxSummary, var_defs: Map(int, [DefId])) -> Set(int) = loop i {
+    initial .out: Set(int) = Set();
+    while i < summary.gen_updates.len;
+    out' = match summary.gen_updates[i].base_sym {
+        #none -> out,
+        base -> match var_defs.get(base.raw) {
+            #notFound -> out,
+            defs -> loop j {
+                initial .acc = out;
+                while j < defs.len;
+                acc' = acc.insert(defs[j].raw);
+            }.acc,
+        },
+    };
+}.out;
+
+/// Maps each single-target `initial` binder `SymId.raw` to its initializer expression ID.
+local collect_initial_exprs(inputs: CheckInputs, init_stmts: [StmtId]) -> Map(int, ExprId) = loop i {
+    initial .out: Map(int, ExprId) = Map();
+    while i < init_stmts.len;
+    out' = match arena_stmt(inputs.ast, init_stmts[i]) {
+        #initial(st_init) -> {
+            sym_opt: SymId | #none = match st_init.target {
+                #typed(t) -> t.name,
+                #names(syms) -> if syms.len == 1 { syms[0] } else { #none },
+                _ -> #none,
+            };
+            match sym_opt { #none -> out, s -> out.set(s.raw, st_init.value) }
+        },
+        _ -> out,
+    };
+}.out;
+
+/// Seeds initial relational facts for a single loop generation variable [def_id] based on its [kind].
+local apply_loop_iv_fact(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    def_id: DefId,
+    init_expr: ExprId,
+    kind: IvKind,
+    mutated: Set(int),
+) -> (RelBoundsState, TypeEnv) {
+    var_t = #base(#symVar(place_var(def_id)));
+    match kind {
+        (#monotoneInc | #unchanged) -> {
+            s1 = match extract_const_i64(inputs.ast, inputs.interner, init_expr) {
+                #none -> match extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, init_expr) {
+                    #none -> st,
+                    (t, off) -> if ext_term_mentions_any(t, mutated) { st } else if kind == #unchanged {
+                        rel_state_add_eq_offset(st, var_t, t, off)
+                    } else { rel_state_add_diff_le(st, t, var_t, 0 - off) },
+                },
+                c -> {
+                    sa = rel_state_add_lower(st, var_t, c);
+                    if kind == #unchanged { rel_state_add_upper(sa, var_t, c) } else { sa }
+                },
+            };
+            if kind == #unchanged { maybe_seed_len_eq(s1, env, inputs, def_id, init_expr, mutated) } else {
+                (s1, env)
+            }
+        },
+        #monotoneDec -> {
+            s1 = match extract_const_i64(inputs.ast, inputs.interner, init_expr) {
+                #none -> match extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, init_expr) {
+                    #none -> st,
+                    (t, off) -> if ext_term_mentions_any(t, mutated) { st } else {
+                        rel_state_add_diff_le(st, var_t, t, off)
+                    },
+                },
+                c -> rel_state_add_upper(st, var_t, c),
+            };
+            (s1, env)
+        },
+        #lenPreserving -> maybe_seed_len_eq(st, env, inputs, def_id, init_expr, mutated),
+        #unknown -> (st, env),
+    }
+}
+
+/// Seeds `def_id.len == init_expr.len` when [def_id] has array type and [init_expr] is unmutated.
+local maybe_seed_len_eq(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    def_id: DefId,
+    init_expr: ExprId,
+    mutated: Set(int),
+) -> (RelBoundsState, TypeEnv) = match type_env_effective_type(env, def_id) {
+    #none -> (st, env),
+    ty -> {
+        wa = without_atoms(env.arena, ty);
+        env1 = env with { arena = wa.arena };
+        is_arr = match arena_get(env1.arena, wa.id) { #array(_, _) -> true, _ -> false };
+        if !is_arr { (st, env1) } else {
+            match extract_place_path(inputs.ast, inputs.resolved, init_expr) {
+                #none -> (st, env1),
+                src_p -> if mutated.contains(src_p.root.raw) { (st, env1) } else {
+                    (
+                        rel_state_add_eq_offset(
+                            st,
+                            #base(#symLen(place_var(def_id))),
+                            #base(#symLen(src_p)),
+                            0,
+                        ),
+                        env1,
+                    )
+                },
+            }
+        }
+    },
+};
+
+/// Iteratively walks [body] to classify every primed update to tracked [gen_vars].
+local classify_loop_updates(inputs: CheckInputs, body: ExprId, gen_vars: [SymId]) -> Map(int, IvKind) {
+    tracked = loop i {
+        initial .s: Set(int) = Set();
+        while i < gen_vars.len;
+        s' = s.insert(gen_vars[i].raw);
+    }.s;
+    loop {
+        initial .kinds: Map(int, IvKind) = Map();
+        initial .stack: [ExprId] = [body];
+        while stack.len > 0;
+        (rest, eid) = stack.pop();
+        match arena_expr(inputs.ast, eid) {
+            #block(blk) -> {
+                s0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+                step = loop j {
+                    initial .ks = kinds;
+                    initial .stk = s0;
+                    while j < blk.stmts.len;
+                    (ks', stk') = visit_stmt_for_iv(inputs, blk.stmts[j], tracked, ks, stk);
+                };
+                kinds' = step.ks;
+                stack' = step.stk;
+            },
+            #if(ife) -> {
+                s1 = rest.push(ife.then_branch);
+                stack' = match ife.else_branch { #none -> s1, eb -> s1.push(eb) };
+            },
+            #match(me) -> {
+                stack' = loop j {
+                    initial .stk = rest;
+                    while j < me.arms.len;
+                    stk' = stk.push(me.arms[j].body);
+                }.stk;
+            },
+            _ -> {
+                stack' = rest;
+            },
+        };
+    }.kinds
+}
+
+/// Processes a single loop-body statement [sid], updating [kinds] or pushing nested expression work.
+local visit_stmt_for_iv(
+    inputs: CheckInputs,
+    sid: StmtId,
+    tracked: Set(int),
+    kinds: Map(int, IvKind),
+    stack: [ExprId],
+) -> (Map(int, IvKind), [ExprId]) = match arena_stmt(inputs.ast, sid) {
+    #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+            #name(sym) -> match primed_base_name(inputs.interner, sym) {
+                #none -> (kinds, stack),
+                base_str -> match interner_get(inputs.interner, base_str) {
+                    #none -> (kinds, stack),
+                    base_sym -> if !tracked.contains(base_sym.raw) { (kinds, stack) } else {
+                        step_k = classify_single_update(inputs, base_sym, b.value);
+                        prev: IvKind = kinds.get(base_sym.raw) else #notFound -> #unchanged;
+                        (kinds.set(base_sym.raw, join_iv_kind(prev, step_k)), stack)
+                    },
+                },
+            },
+            #wild -> (kinds, stack),
+        }
+    } else { (kinds, stack) },
+    #expr(e) -> (kinds, stack.push(e)),
+    _ -> (kinds, stack),
+};
+
+/// Unwraps `#annotated` wrappers around [rhs].
+local unwrap_annot(ast: AstArena, rhs: ExprId) -> ExprId = loop {
+    initial .cur = rhs;
+    initial .done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+        #annotated(a) -> {
+            cur' = a.expr;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Returns `true` iff [eid] is a direct `#name` matching [base].
+local is_name_sym(ast: AstArena, eid: ExprId, base: SymId) -> bool = match arena_expr(ast, eid) {
+    #name(s) -> s.raw == base.raw,
+    _ -> false,
+};
+
+/// Classifies a single primed update RHS `base' = rhs` into an [IvKind].
+local classify_single_update(inputs: CheckInputs, base: SymId, raw_rhs: ExprId) -> IvKind {
+    rhs = unwrap_annot(inputs.ast, raw_rhs);
+    match arena_expr(inputs.ast, rhs) {
+        #name(s) -> if s.raw == base.raw then #unchanged else #unknown,
+        #binary(b) -> match b.op {
+            #add -> {
+                step_opt: int | #none = if is_name_sym(inputs.ast, b.lhs, base) {
+                    extract_const_i64(inputs.ast, inputs.interner, b.rhs)
+                } else if is_name_sym(inputs.ast, b.rhs, base) {
+                    extract_const_i64(inputs.ast, inputs.interner, b.lhs)
+                } else { #none };
+                match step_opt {
+                    #none -> #unknown,
+                    k -> if k == 0 then #unchanged else if k > 0 then #monotoneInc else #monotoneDec,
+                }
+            },
+            #sub -> if is_name_sym(inputs.ast, b.lhs, base) {
+                match extract_const_i64(inputs.ast, inputs.interner, b.rhs) {
+                    #none -> #unknown,
+                    k -> if k == 0 then #unchanged else if k > 0 then #monotoneDec else #monotoneInc,
+                }
+            } else { #unknown },
+            _ -> #unknown,
+        },
+        #methodCall(mc) -> if is_name_sym(inputs.ast, mc.receiver, base) {
+            match interner_resolve(inputs.interner, mc.method) {
+                ("set" | "map") -> #lenPreserving,
+                _ -> #unknown,
+            }
+        } else { #unknown },
+        _ -> #unknown,
+    }
+}
+
+/// Joins two [IvKind] classifications across control-flow branches.
+local join_iv_kind(a: IvKind, b: IvKind) -> IvKind = match (a, b) {
+    (#unchanged, x) -> x,
+    (x, #unchanged) -> x,
+    (#monotoneInc, #monotoneInc) -> #monotoneInc,
+    (#monotoneDec, #monotoneDec) -> #monotoneDec,
+    (#lenPreserving, #lenPreserving) -> #lenPreserving,
+    _ -> #unknown,
+};

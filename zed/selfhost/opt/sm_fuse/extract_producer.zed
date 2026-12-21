@@ -1,0 +1,293 @@
+//! Producer region validator for state-machine fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/extract_producer.rs
+//!
+//! ## Architecture
+//! Walks a producer `Theta` body region to verify that the intermediate collection is strictly append-only
+//! (via `ArrayPush` in the body, collection-threaded `Gamma` branches with all-or-none output agreement, and
+//! bounded inner `Theta` loops up to `MAX_INNER_THETA_DEPTH = 2` without free capture of tracked collection
+//! values). Counts emission sites along the way.
+
+import opt.laws.op_mask.{node_child_regions};
+import opt.sm_fuse.types.{MAX_INNER_THETA_DEPTH, sm_node_ins, sm_node_outs, sm_region_slice};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Returns `true` iff [targets] contains [vid].
+local tracked_has(targets: int ->? bool, vid: ValueId) -> bool = targets.contains(vid);
+
+/// Returns `true` iff any value in [xs] is present in [targets].
+local any_tracked(xs: [ValueId], targets: int ->? bool) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = tracked_has(targets, xs[i]);
+}.hit;
+
+/// Returns `true` iff any node input or region result in [root]'s subtree uses a value in [targets].
+subtree_uses_any(m: ZirModule, root: RegionId, targets: int ->? bool) -> bool {
+    st = loop {
+        initial .stack: [RegionId] = [root];
+        initial .used = false;
+        while stack.len > 0 && !used;
+        rid = stack[stack.len - 1];
+        rest = stack.slice(0, stack.len - 1);
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            if any_tracked(reg.results, targets) {
+                used' = true;
+                stack' = rest;
+            } else {
+                scan = loop ni {
+                    initial .hit = false;
+                    initial .ns = rest;
+                    while ni < reg.nodes.len && !hit;
+                    nid = reg.nodes[ni];
+                    if any_tracked(sm_node_ins(m, nid), targets) {
+                        hit' = true;
+                    } else {
+                        kids = node_child_regions(m, nid);
+                        ns' = loop ki {
+                            initial .ks = ns;
+                            while ki < kids.len;
+                            ks' = ks.push(kids[ki]);
+                        }.ks;
+                    };
+                };
+                used' = scan.hit;
+                stack' = scan.ns;
+            };
+        } else {
+            stack' = rest;
+        };
+    };
+    st.used
+}
+
+/// Validates every branch of a collection-threaded `Gamma` whose tracked capture sits at [cap_i].
+///
+/// Requires all branches to agree on the unique tracked result slot and returns `(total_sites, result_slot)`.
+local validate_gamma_tracked_branches(m: ZirModule, brs: [RegionId], cap_i: int, depth: int) -> #none
+    | #some((int, int)) {
+    br_st = loop bi {
+        initial .ok = brs.len > 0;
+        initial .total_sites = 0;
+        initial .agreed: #none | #some(int) = #none;
+        while bi < brs.len && ok;
+        brid = brs[bi];
+        if brid >= 0 && brid < m.regions.len {
+            breg = m.regions[brid];
+            if cap_i >= 0 && cap_i < breg.params.len {
+                b_tracked: int ->? bool = Map().set(breg.params[cap_i], true);
+                match validate_producer_region(m, brid, b_tracked, depth) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some((sites, res_slot)) -> {
+                        total_sites' = total_sites + sites;
+                        match res_slot {
+                            #none -> {
+                                ok' = false;
+                            },
+                            #some(rs) -> match agreed {
+                                #none -> {
+                                    agreed' = #some(rs);
+                                },
+                                #some(prev) -> if prev != rs {
+                                    ok' = false;
+                                },
+                            },
+                        };
+                    },
+                };
+            } else {
+                ok' = false;
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    if !br_st.ok { #none } else {
+        match br_st.agreed { #none -> #none, #some(rs) -> #some((br_st.total_sites, rs)) }
+    }
+}
+
+/// Validates a `Gamma` node inside a producer region.
+///
+/// Requires that the condition does not use tracked values; if no capture is tracked, verifies no branch uses
+/// tracked values; otherwise verifies every branch agrees on the unique tracked output slot and threads the
+/// collection cleanly.
+local validate_producer_gamma(
+    m: ZirModule,
+    nid: NodeId,
+    branches_span: IdSpan,
+    tracked: int ->? bool,
+    depth: int,
+) -> #none | #some((int, int ->? bool)) {
+    ins = sm_node_ins(m, nid);
+    outs = sm_node_outs(m, nid);
+    brs = sm_region_slice(m, branches_span);
+    if ins.len > 0 && !tracked_has(tracked, ins[0]) {
+        // Check which capture slots (inputs[1..]) carry tracked collection values.
+        cap_scan = loop ci {
+            initial .cap_idx = -1;
+            initial .cap_count = 0;
+            while ci + 1 < ins.len;
+            if tracked_has(tracked, ins[ci + 1]) {
+                cap_idx' = ci;
+                cap_count' = cap_count + 1;
+            };
+        };
+        if cap_scan.cap_count > 1 { #none } else if cap_scan.cap_count == 0 {
+            // Untracked Gamma: no branch may capture a tracked value freely.
+            clean = loop bi {
+                initial .ok = true;
+                while bi < brs.len && ok;
+                ok' = !subtree_uses_any(m, brs[bi], tracked);
+            }.ok;
+            if clean then #some((0, tracked)) else #none
+        } else {
+            match validate_gamma_tracked_branches(m, brs, cap_scan.cap_idx, depth) {
+                #none -> #none,
+                #some((total_sites, rs)) -> if rs >= 0 && rs < outs.len {
+                    #some((total_sites, tracked.set(outs[rs], true)))
+                } else { #none },
+            }
+        }
+    } else { #none }
+}
+
+/// Validates a nested inner `Theta` node inside a producer region (bounded by `MAX_INNER_THETA_DEPTH`).
+local validate_producer_theta(
+    m: ZirModule,
+    nid: NodeId,
+    inner_body: RegionId,
+    tracked: int ->? bool,
+    depth: int,
+) -> #none | #some((int, int ->? bool)) {
+    ins = sm_node_ins(m, nid);
+    outs = sm_node_outs(m, nid);
+    // Count how many inner Theta inputs carry a tracked collection value.
+    in_scan = loop ii {
+        initial .slot = -1;
+        initial .cnt = 0;
+        while ii < ins.len;
+        if tracked_has(tracked, ins[ii]) {
+            slot' = ii;
+            cnt' = cnt + 1;
+        };
+    };
+    if in_scan.cnt == 0 {
+        if subtree_uses_any(m, inner_body, tracked) then #none else #some((0, tracked))
+    } else if in_scan.cnt > 1 || depth >= MAX_INNER_THETA_DEPTH { #none } else if inner_body >= 0
+        && inner_body < m.regions.len {
+        breg = m.regions[inner_body];
+        slot = in_scan.slot;
+        // Inner Theta must not freely capture outer tracked values, and must thread `slot` -> `slot + 1`.
+        if slot < 0 || slot >= breg.params.len || slot >= outs.len || slot + 1 >= breg.results.len {
+            #none
+        } else if subtree_uses_any(m, inner_body, tracked) { #none } else {
+            inner_tracked: int ->? bool = Map().set(breg.params[slot], true);
+            match validate_producer_region(m, inner_body, inner_tracked, depth + 1) {
+                #none -> #none,
+                #some((sites, res_opt)) -> match res_opt {
+                    #some(rs) -> if rs == slot + 1 { #some((sites, tracked.set(outs[slot], true))) } else {
+                        #none
+                    },
+                    #none -> #none,
+                },
+            }
+        }
+    } else { #none }
+}
+
+/// Finds the unique result index in [results] that carries a value in [tracked], returning `#none` if two or
+/// more results are tracked.
+local find_unique_tracked_result(results: [ValueId], tracked: int ->? bool) -> #none
+    | #some(#none | #some(int)) {
+    res_scan = loop ri {
+        initial .found: #none | #some(int) = #none;
+        initial .dup = false;
+        while ri < results.len && !dup;
+        if tracked_has(tracked, results[ri]) {
+            match found {
+                #none -> {
+                    found' = #some(ri);
+                },
+                #some(_) -> {
+                    dup' = true;
+                },
+            };
+        };
+    };
+    if res_scan.dup then #none else #some(res_scan.found)
+}
+
+/// Validates a single node [nid] inside a producer region against [tracked], returning
+/// `#some((sites, tracked1))` when valid or `#none` on any escape/violation.
+local validate_producer_node(m: ZirModule, nid: NodeId, tracked: int ->? bool, depth: int) -> #none
+    | #some((int, int ->? bool)) {
+    if nid < 0 || nid >= m.nodes.len { #none } else {
+        node = m.nodes[nid];
+        ins = sm_node_ins(m, nid);
+        outs = sm_node_outs(m, nid);
+        match node.kind {
+            #prim(#arrayPush) -> if ins.len == 2 && tracked_has(tracked, ins[0]) {
+                // Pushed element itself must not be the tracked collection.
+                if tracked_has(tracked, ins[1]) || outs.len != 1 { #none } else {
+                    #some((1, tracked.set(outs[0], true)))
+                }
+            } else if any_tracked(ins, tracked) { #none } else { #some((0, tracked)) },
+            #gamma(br_span) -> validate_producer_gamma(m, nid, br_span, tracked, depth),
+            #theta(inner_body) -> validate_producer_theta(m, nid, inner_body, tracked, depth),
+            _ -> if any_tracked(ins, tracked) { #none } else {
+                kids = node_child_regions(m, nid);
+                kid_bad = loop ki {
+                    initial .bad = false;
+                    while ki < kids.len && !bad;
+                    bad' = subtree_uses_any(m, kids[ki], tracked);
+                }.bad;
+                if kid_bad then #none else #some((0, tracked))
+            },
+        }
+    }
+}
+
+/// Validates that [region] only uses values in [tracked_in] via `ArrayPush`, collection-threaded `Gamma`
+/// branches, or bounded inner `Theta` loops (up to `MAX_INNER_THETA_DEPTH`).
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region]: Target producer region (`Theta` body or `Gamma` arm).
+/// - [tracked_in]: Set of `ValueId`s currently representing the intermediate collection.
+/// - [depth]: Current inner `Theta` nesting depth (`0` at outer producer body).
+///
+/// ## Returns
+/// `#some((emission_sites, unique_tracked_result_idx))` when valid, or `#none` on any escape/violation.
+validate_producer_region(m: ZirModule, region: RegionId, tracked_in: int ->? bool, depth: int) -> #none
+    | #some((int, #none | #some(int))) {
+    if region < 0 || region >= m.regions.len { #none } else {
+        reg = m.regions[region];
+        st = loop ni {
+            initial .ok = true;
+            initial .tracked = tracked_in;
+            initial .sites = 0;
+            while ni < reg.nodes.len && ok;
+            match validate_producer_node(m, reg.nodes[ni], tracked, depth) {
+                #none -> {
+                    ok' = false;
+                },
+                #some((n_sites, n_tracked)) -> {
+                    sites' = sites + n_sites;
+                    tracked' = n_tracked;
+                },
+            };
+        };
+        if !st.ok { #none } else {
+            match find_unique_tracked_result(reg.results, st.tracked) {
+                #none -> #none,
+                #some(found) -> #some((st.sites, found)),
+            }
+        }
+    }
+}

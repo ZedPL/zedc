@@ -1,0 +1,381 @@
+//! Item-level incremental compilation cache backed by the `O(N)` outline scanner (`body-skip`) and
+//! item-relative span table (`PortCaps = []`).
+//!
+//! Mirrors: crates/zed-driver/src/item_incremental.rs
+//!
+//! Each top-level item stores domain-separated BLAKE3 [ItemFingerprint]s (`header_hash` and `content_hash`)
+//! derived solely from its own text and `RelSpan` coordinates — never from file-relative `base_offset`s.
+//! Editing one function body leaves every sibling item's relative spans and content hashes 100% invariant
+//! (serial-green fast path), enabling `O(1)` localized invalidation.
+
+import driver.item_incremental_scan.{
+    OutlineError,
+    OutlineItem,
+    OutlineItemKind,
+    RelSpan,
+    outline_item_header,
+    outline_item_name,
+    outline_item_slice,
+    outline_kind_tag,
+    outline_scan_is_balanced,
+    rel_span_to_file_span,
+    scan_outline,
+};
+import hash.digest.{Digest, digest_eq};
+import hash.hasher.{hasher_new};
+import span.types.{FileId, Span};
+
+/// Maximum number of lazy shift anchors buffered before falling back to a full `O(N)` scan (`4`).
+local MAX_SHIFT_ANCHORS = 4;
+
+/// Domain-separated content hashes for a single top-level item.
+///
+/// Computed exclusively from item-local bytes and `RelSpan` offsets so upstream edits that shift
+/// file-relative byte offsets never perturb downstream fingerprints.
+///
+/// ## Fields
+/// - [kind]: Coarse `OutlineItemKind`.
+/// - [header_hash]: BLAKE3 digest of `(kind, name, header, name_rel, header_rel)`.
+/// - [content_hash]: BLAKE3 digest of `(kind, full_item_bytes, name_rel, header_rel, body_rel)`.
+struct ItemFingerprint { kind: OutlineItemKind, header_hash: Digest, content_hash: Digest }
+
+/// Computes the position-independent [ItemFingerprint] for one scanned `OutlineItem`.
+///
+/// Mirrors `item_incremental::hash_outline_item`.
+///
+/// ## Params
+/// - [source]: Full source text containing [item].
+/// - [item]: Scanned `OutlineItem`.
+///
+/// ## Returns
+/// Deterministic domain-separated [ItemFingerprint].
+hash_outline_item(source: Utf8String, item: OutlineItem) -> ItemFingerprint {
+    slice = outline_item_slice(source, item);
+    name = outline_item_name(source, item);
+    header = outline_item_header(source, item);
+    tag = outline_kind_tag(item.kind);
+    header_hash = hasher_new(#ast)
+        .write_u8(tag)
+        .write_str(name)
+        .write_str(header)
+        .write_u32(item.name_rel.start)
+        .write_u32(item.name_rel.end)
+        .write_u32(item.header_rel.start)
+        .write_u32(item.header_rel.end).finish;
+    ch0 = hasher_new(#source)
+        .write_u8(tag)
+        .write_str(slice)
+        .write_u32(item.name_rel.start)
+        .write_u32(item.name_rel.end)
+        .write_u32(item.header_rel.start)
+        .write_u32(item.header_rel.end);
+    ch1 = match item.body_rel {
+        #none -> ch0.write_u8(0),
+        b -> ch0.write_u8(1).write_u32(b.start).write_u32(b.end),
+    };
+    ItemFingerprint(kind: item.kind, header_hash:, content_hash: ch1.finish)
+}
+
+/// Cached per-item metadata, item-relative spans, and revision epochs.
+///
+/// Mirrors `item_incremental::CachedItemEntry`.
+struct CachedItemEntry {
+    kind: OutlineItemKind,
+    base_offset: int,
+    len: int,
+    name_rel: RelSpan,
+    header_rel: RelSpan,
+    body_rel: RelSpan | #none,
+    fingerprint: ItemFingerprint,
+    revision: int,
+    body_revision: int,
+    sig_revision: int,
+}
+
+/// Payload for `#unbalancedOutline` failure returned by [item_cache_update_source].
+struct UnbalancedOutlineInfo { error_count: int, first_error: OutlineError }
+
+/// Fail-closed error returned by [item_cache_update_source].
+///
+/// Mirrors `item_incremental::ItemIncrementalError`.
+type ItemIncrementalError = #unbalancedOutline(UnbalancedOutlineInfo);
+
+/// Summary of one full-file [item_cache_update_source] pass.
+///
+/// Mirrors `item_incremental::ItemUpdateSummary`.
+struct ItemUpdateSummary {
+    epoch: int,
+    total_items: int,
+    unchanged_count: int,
+    body_dirty_count: int,
+    sig_dirty_count: int,
+    added_count: int,
+    removed_count: int,
+    serial_green_fast_path: bool,
+}
+
+/// Reason a localized single-item edit refused the `O(1)` fast path.
+///
+/// Mirrors `item_incremental::LocalEditRejectReason`.
+type LocalEditRejectReason = #indexOutOfBounds | #unbalancedOutline | #itemCountChanged | #shiftTableFull;
+
+/// Payload for `#unchanged` local edit outcomes.
+struct LocalEditUnchanged { item_idx: int, epoch: int }
+
+/// Payload for `#bodyOnlyDirty` and `#signatureDirty` local edit outcomes.
+struct LocalEditDirty { item_idx: int, epoch: int, byte_delta: int }
+
+/// Outcome of an `O(1)` localized edit via [item_cache_apply_local_item_edit].
+///
+/// Mirrors `item_incremental::LocalEditOutcome`.
+type LocalEditOutcome = #unchanged(LocalEditUnchanged)
+    | #bodyOnlyDirty(LocalEditDirty)
+    | #signatureDirty(LocalEditDirty)
+    | #fallbackFullScanRequired(LocalEditRejectReason);
+
+/// Lazy shift anchor `(anchor_item_idx, signed_byte_delta)` accumulated by `O(1)` localized edits.
+struct ShiftAnchor { anchor: int, delta: int }
+
+/// Reusable item-level incremental cache with item-relative span resolution.
+///
+/// Mirrors `item_incremental::ItemIncrementalCache`.
+struct ItemIncrementalCache { epoch: int, entries: [CachedItemEntry], shifts: [ShiftAnchor] }
+
+/// Creates an empty [ItemIncrementalCache] at epoch `0`.
+///
+/// Mirrors `ItemIncrementalCache::default` / `with_capacity`.
+item_cache_new() -> ItemIncrementalCache = ItemIncrementalCache(epoch: 0, entries: [], shifts: []);
+
+/// Returns the cached entry at [item_idx] in `O(1)`, or `#none` when out of bounds.
+///
+/// Mirrors `ItemIncrementalCache::entry`.
+item_cache_entry(cache: ItemIncrementalCache, item_idx: int) -> CachedItemEntry | #none = if item_idx >= 0
+    && item_idx < cache.entries.len { cache.entries[item_idx] } else { #none };
+
+/// Computes the effective file-relative `base_offset` of [item_idx] in `O(1)`, incorporating any lazy
+/// localized edit shift anchors.
+///
+/// Mirrors `ItemIncrementalCache::effective_base_offset`.
+item_cache_effective_base_offset(cache: ItemIncrementalCache, item_idx: int) -> int | #none = if item_idx < 0
+    || item_idx >= cache.entries.len { #none } else {
+    entry = cache.entries[item_idx];
+    base = loop i {
+        initial .acc = entry.base_offset;
+        while i < cache.shifts.len;
+        sh = cache.shifts[i];
+        if item_idx > sh.anchor {
+            acc' = acc + sh.delta;
+        };
+    }.acc;
+    if base < 0 then 0 else base
+};
+
+/// Materializes an item-relative `RelSpan` [rel] into a file-relative `Span` in `O(1)`.
+///
+/// Mirrors `ItemIncrementalCache::resolve_file_span`.
+item_cache_resolve_file_span(cache: ItemIncrementalCache, file: FileId, item_idx: int, rel: RelSpan) -> Span
+    | #none = match item_cache_effective_base_offset(cache, item_idx) {
+    #none -> #none,
+    base -> rel_span_to_file_span(rel, file, base),
+};
+
+/// Constructs a freshly initialized [CachedItemEntry] at [epoch].
+local new_entry(
+    item: OutlineItem,
+    fingerprint: ItemFingerprint,
+    epoch: int,
+) -> CachedItemEntry = CachedItemEntry(
+    kind: item.kind,
+    base_offset: item.base_offset,
+    len: item.len,
+    name_rel: item.name_rel,
+    header_rel: item.header_rel,
+    body_rel: item.body_rel,
+    fingerprint:,
+    revision: epoch,
+    body_revision: epoch,
+    sig_revision: epoch,
+);
+
+/// Refreshes the positional geometry fields on [old] from newly scanned [item].
+local refresh_entry_geometry(old: CachedItemEntry, item: OutlineItem) -> CachedItemEntry = old with {
+    kind = item.kind,
+    base_offset = item.base_offset,
+    len = item.len,
+    name_rel = item.name_rel,
+    header_rel = item.header_rel,
+    body_rel = item.body_rel,
+};
+
+/// Performs a full `O(N)` outline scan + per-item content-hash diff against cached entries.
+///
+/// Mirrors `ItemIncrementalCache::update_source`. Fails closed with `#unbalancedOutline` without mutating
+/// cached entries when delimiter balance fails.
+///
+/// ## Params
+/// - [cache]: Current [ItemIncrementalCache].
+/// - [source]: Updated full file source text.
+///
+/// ## Returns
+/// `#ok((updated_cache, summary))` or `#err(ItemIncrementalError)`.
+item_cache_update_source(cache: ItemIncrementalCache, source: Utf8String) -> #ok(
+    (ItemIncrementalCache, ItemUpdateSummary),
+)
+    | #err(ItemIncrementalError) {
+    scan = scan_outline(source);
+    if scan.errors.len > 0 {
+        #err(
+            #unbalancedOutline(
+                UnbalancedOutlineInfo(error_count: scan.errors.len, first_error: scan.errors[0]),
+            ),
+        )
+    } else {
+        next_epoch = cache.epoch + 1;
+        old_len = cache.entries.len;
+        new_len = scan.items.len;
+        common = if old_len < new_len then old_len else new_len;
+        diff = loop idx {
+            initial .entries = cache.entries;
+            initial .unchanged = 0;
+            initial .body_dirty = 0;
+            initial .sig_dirty = 0;
+            while idx < common && idx < scan.items.len && idx < entries.len;
+            item = scan.items[idx];
+            fp = hash_outline_item(source, item);
+            old = entries[idx];
+            base_updated = refresh_entry_geometry(old, item);
+            if digest_eq(old.fingerprint.content_hash, fp.content_hash) {
+                unchanged' = unchanged + 1;
+                entries' = entries.set(idx, base_updated);
+            } else if digest_eq(old.fingerprint.header_hash, fp.header_hash) {
+                body_dirty' = body_dirty + 1;
+                entries' = entries.set(
+                    idx,
+                    base_updated with { fingerprint = fp, revision = next_epoch, body_revision = next_epoch },
+                );
+            } else {
+                sig_dirty' = sig_dirty + 1;
+                entries' = entries.set(
+                    idx,
+                    base_updated with {
+                        fingerprint = fp,
+                        revision = next_epoch,
+                        body_revision = next_epoch,
+                        sig_revision = next_epoch,
+                    },
+                );
+            };
+        };
+        added_count = if new_len > old_len then new_len - old_len else 0;
+        removed_count = if old_len > new_len then old_len - new_len else 0;
+        entries_resized = if added_count > 0 {
+            loop k {
+                initial .es = diff.entries;
+                while old_len + k < new_len;
+                item = scan.items[old_len + k];
+                fp = hash_outline_item(source, item);
+                es*.push(new_entry(item, fp, next_epoch));
+            }.es
+        } else if removed_count > 0 { diff.entries.slice(0, new_len) } else { diff.entries };
+        any_change = diff.body_dirty > 0 || diff.sig_dirty > 0 || added_count > 0 || removed_count > 0;
+        final_epoch = if any_change then next_epoch else cache.epoch;
+        serial_green = diff.sig_dirty == 0 && added_count == 0 && removed_count == 0;
+        next_cache = ItemIncrementalCache(epoch: final_epoch, entries: entries_resized, shifts: []);
+        summary = ItemUpdateSummary(
+            epoch: final_epoch,
+            total_items: new_len,
+            unchanged_count: diff.unchanged,
+            body_dirty_count: diff.body_dirty,
+            sig_dirty_count: diff.sig_dirty,
+            added_count:,
+            removed_count:,
+            serial_green_fast_path: serial_green,
+        );
+        #ok((next_cache, summary))
+    }
+}
+
+/// Records or coalesces a lazy shift anchor `(anchor, delta)` in [shifts], returning `#none` when the
+/// `MAX_SHIFT_ANCHORS` table is full.
+local record_shift(shifts: [ShiftAnchor], anchor: int, delta: int) -> #none | #some([ShiftAnchor]) {
+    hit = loop i {
+        initial .idx = -1;
+        while i < shifts.len && idx < 0;
+        if shifts[i].anchor == anchor {
+            idx' = i;
+        };
+    }.idx;
+    if hit >= 0 && hit < shifts.len {
+        prev = shifts[hit];
+        #some(shifts.set(hit, prev with { delta = prev.delta + delta }))
+    } else if shifts.len >= MAX_SHIFT_ANCHORS { #none } else {
+        #some(shifts.push(ShiftAnchor(anchor:, delta:)))
+    }
+}
+
+/// Applies a localized edit to a single top-level item in `O(1)` w.r.t. total module item count `N`.
+///
+/// Mirrors `ItemIncrementalCache::apply_local_item_edit`. Fails closed with `#fallbackFullScanRequired` if
+/// the edited text is unbalanced, splits/merges items, or overflows the lazy shift anchor table.
+///
+/// ## Params
+/// - [cache]: Current [ItemIncrementalCache].
+/// - [item_idx]: Zero-based target item index.
+/// - [edited_item_src]: Replacement source slice for the single target item.
+///
+/// ## Returns
+/// `(updated_cache, outcome)`.
+item_cache_apply_local_item_edit(cache: ItemIncrementalCache, item_idx: int, edited_item_src: Utf8String) -> (
+    ItemIncrementalCache,
+    LocalEditOutcome,
+) {
+    if item_idx < 0 || item_idx >= cache.entries.len {
+        (cache, #fallbackFullScanRequired(#indexOutOfBounds))
+    } else {
+        old = cache.entries[item_idx];
+        local_scan = scan_outline(edited_item_src);
+        if !outline_scan_is_balanced(local_scan) {
+            (cache, #fallbackFullScanRequired(#unbalancedOutline))
+        } else if local_scan.items.len != 1 { (cache, #fallbackFullScanRequired(#itemCountChanged)) } else {
+            item = local_scan.items[0];
+            fp = hash_outline_item(edited_item_src, item);
+            byte_delta = item.len - old.len;
+            if digest_eq(fp.content_hash, old.fingerprint.content_hash) && byte_delta == 0 {
+                (cache, #unchanged(LocalEditUnchanged(item_idx:, epoch: cache.epoch)))
+            } else {
+                shifts_res: #none | #some([ShiftAnchor]) = if byte_delta != 0 {
+                    record_shift(cache.shifts, item_idx, byte_delta)
+                } else { #some(cache.shifts) };
+                match shifts_res {
+                    #none -> (cache, #fallbackFullScanRequired(#shiftTableFull)),
+                    #some(next_shifts) -> {
+                        next_epoch = cache.epoch + 1;
+                        body_only = digest_eq(fp.header_hash, old.fingerprint.header_hash);
+                        updated_entry = old with {
+                            kind = item.kind,
+                            len = item.len,
+                            name_rel = item.name_rel,
+                            header_rel = item.header_rel,
+                            body_rel = item.body_rel,
+                            fingerprint = fp,
+                            revision = next_epoch,
+                            body_revision = next_epoch,
+                            sig_revision = if body_only then old.sig_revision else next_epoch,
+                        };
+                        next_entries = cache.entries.set(item_idx, updated_entry);
+                        next_cache = ItemIncrementalCache(
+                            epoch: next_epoch,
+                            entries: next_entries,
+                            shifts: next_shifts,
+                        );
+                        payload = LocalEditDirty(item_idx:, epoch: next_epoch, byte_delta:);
+                        outcome: LocalEditOutcome = if body_only { #bodyOnlyDirty(payload) } else {
+                            #signatureDirty(payload)
+                        };
+                        (next_cache, outcome)
+                    },
+                }
+            }
+        }
+    }
+}

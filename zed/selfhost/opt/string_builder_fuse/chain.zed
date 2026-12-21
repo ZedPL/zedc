@@ -1,0 +1,321 @@
+//! Multi-way `StrConcat` (`#add` / `#seqConcat` on `Utf8String`) tree fusion and shared region chain-fusion
+//! driver.
+//!
+//! Mirrors: crates/zed-opt/src/string_builder_fuse/chain.rs
+//!
+//! Flattens single-use `StrConcat` trees iteratively (`O(k)`), drops empty-string identities, merges adjacent
+//! string literals, and lowers `k >= 3` chains into one exact-size `ArrayMake` + `StrJoin(..., "")`.
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr};
+import opt.string_builder_fuse.bytes_chain.{is_bytes_concat_node, try_fuse_bytes_tree};
+import opt.string_builder_fuse.common.{
+    rev_ints,
+    StringBuilderFuseReport,
+    alloc_1out_node,
+    insert_nodes_before,
+    is_empty_str_const,
+    is_str_concat_node,
+    neutralize_node,
+    push_child_regions,
+    push_const,
+    rewrite_uses_in_region_tree,
+    str_const_of,
+};
+import zir.arr.{concat_ints};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+/// Minimum folded leaf count required to emit `ArrayMake` + `StrJoin` without identity folds.
+MIN_STR_JOIN_LEAVES = 3;
+
+/// Classified leaf operand inside a flattened `StrConcat` tree.
+///
+/// ## Variants
+/// - [#dyn]: Dynamic `Utf8String` SSA value.
+/// - [#lit]: Folded constant `Utf8String` literal.
+local type StrPart = #dyn(ValueId) | #lit(Utf8String);
+
+/// Looks up the use count of [vid] in [use_counts], returning `0` when absent.
+local use_count_of(use_counts: int ->? int, vid: ValueId) -> int = match use_counts.get(vid) {
+    #notFound -> @sentinel 0,
+    n -> n,
+};
+
+/// Counts every use of each `ValueId` (region results + node inputs) across [root]'s region subtree (`O(N)`).
+local count_uses_in_region_tree(m: ZirModule, root: RegionId) -> int ->? int {
+    loop {
+        initial .counts: int ->? int = Map();
+        initial stack: [(RegionId, bool)] = [(root, false)];
+        while stack.len > 0;
+        last = stack.len - 1;
+        (rid, _) = stack[last];
+        popped: [(RegionId, bool)] = for i in 0..<last { stack[i] };
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            c1 = loop r {
+                initial .cm = counts;
+                while r < reg.results.len;
+                rv = reg.results[r];
+                cm' = cm.set(rv, use_count_of(cm, rv) + 1);
+            }.cm;
+            step = loop j {
+                initial .cm = c1;
+                initial .st = popped;
+                while j < reg.nodes.len;
+                nid = reg.nodes[j];
+                ins = node_inputs_arr(m, nid);
+                cm' = loop k {
+                    initial .icm = cm;
+                    while k < ins.len;
+                    iv = ins[k];
+                    icm' = icm.set(iv, use_count_of(icm, iv) + 1);
+                }.icm;
+                if nid >= 0 && nid < m.nodes.len {
+                    st' = push_child_regions(m, m.nodes[nid].kind, false, st);
+                };
+            };
+            counts' = step.cm;
+            stack' = step.st;
+        } else {
+            stack' = popped;
+        };
+    }.counts
+}
+
+/// Iteratively flattens a single-use `StrConcat` tree rooted at [root_nid] in left-to-right order.
+local collect_str_leaves(m: ZirModule, rid: RegionId, root_nid: NodeId, use_counts: int ->? int) -> (
+    [ValueId],
+    [NodeId],
+) {
+    init_ins = node_inputs_arr(m, root_nid);
+    init_stack = rev_ints(init_ins);
+    st = loop {
+        initial stack = init_stack;
+        initial .leaves: [ValueId] = [];
+        initial .internal: [NodeId] = [];
+        while stack.len > 0;
+        last = stack.len - 1;
+        popped: [ValueId] = for i in 0..<last { stack[i] };
+        v = if last >= 0 && last < stack.len { stack[last] } else { -1 };
+        child = if v >= 0 && v < m.values.len {
+            match m.values[v].origin { #nodeOutput(c, _) -> c, #regionParam(_, _) -> -1 }
+        } else { -1 };
+        can_inline = child >= 0
+            && child < m.nodes.len
+            && m.nodes[child].region == rid
+            && is_str_concat_node(m, child)
+            && use_count_of(use_counts, v) == 1;
+        if can_inline {
+            cins = node_inputs_arr(m, child);
+            rev_cins = rev_ints(cins);
+            internal' = internal.push(child);
+            stack' = concat_ints(popped, rev_cins);
+        } else {
+            leaves' = leaves.push(v);
+            stack' = popped;
+        };
+    };
+    (st.leaves, st.internal)
+}
+
+/// Eliminates empty-string identities and merges adjacent string literals across [raw_leaves].
+local fold_str_leaves(m: ZirModule, raw_leaves: [ValueId]) -> ([StrPart], bool) {
+    st = loop i {
+        initial .folded: [StrPart] = [];
+        initial .did_fold = false;
+        while i < raw_leaves.len;
+        v = raw_leaves[i];
+        if is_empty_str_const(m, v) {
+            did_fold' = true;
+        } else {
+            match str_const_of(m, v) {
+                #some(s) -> if folded.len > 0 {
+                    last_idx = folded.len - 1;
+                    match folded[last_idx] {
+                        #lit(prev) -> {
+                            folded' = folded.set(last_idx, #lit(prev ++ s));
+                            did_fold' = true;
+                        },
+                        #dyn(_) -> {
+                            folded' = folded.push(#lit(s));
+                        },
+                    };
+                } else {
+                    folded' = folded.push(#lit(s));
+                },
+                #none -> {
+                    folded' = folded.push(#dyn(v));
+                },
+            };
+        };
+    };
+    (st.folded, st.did_fold)
+}
+
+/// Materializes folded [StrPart] entries into `ValueId`s, emitting `#constVal(#str)` for literals.
+local materialize_str_parts(m: ZirModule, rid: RegionId, parts: [StrPart], inserted: [NodeId]) -> (
+    ZirModule,
+    [ValueId],
+    [NodeId],
+) {
+    st = loop i {
+        initial .cm = m;
+        initial .vals: [ValueId] = [];
+        initial .ins = inserted;
+        while i < parts.len;
+        match parts[i] {
+            #dyn(v) -> {
+                vals' = vals.push(v);
+            },
+            #lit(s) -> {
+                (cm1, cid) = push_const(cm, #str(s));
+                (cm2, cn, cv) = alloc_1out_node(cm1, rid, #constVal(cid), [], #str);
+                cm' = cm2;
+                ins' = ins.push(cn);
+                vals' = vals.push(cv);
+            },
+        };
+    };
+    (st.cm, st.vals, st.ins)
+}
+
+/// Emits the optimal replacement IR for [folded] (`Const("")`, identity, binary `#add`, or
+/// `ArrayMake+StrJoin`).
+local emit_str_replacement(
+    m: ZirModule,
+    rid: RegionId,
+    folded: [StrPart],
+    inserted: [NodeId],
+    report: StringBuilderFuseReport,
+) -> (ZirModule, ValueId, [NodeId], StringBuilderFuseReport) {
+    if folded.len > 0 {
+        first = folded[0];
+        if folded.len == 1 {
+            match first {
+                #dyn(only) -> (
+                    m,
+                    only,
+                    inserted,
+                    report with { identities_folded = report.identities_folded + 1 },
+                ),
+                #lit(s) -> {
+                    (m1, cid) = push_const(m, #str(s));
+                    (m2, cn, cv) = alloc_1out_node(m1, rid, #constVal(cid), [], #str);
+                    (
+                        m2,
+                        cv,
+                        inserted.push(cn),
+                        report with { identities_folded = report.identities_folded + 1 },
+                    )
+                },
+            }
+        } else {
+            (m1, vals, ins1) = materialize_str_parts(m, rid, folded, inserted);
+            if vals.len == 2 {
+                (m2, add_n, add_v) = alloc_1out_node(m1, rid, #prim(#add), vals, #str);
+                (
+                    m2,
+                    add_v,
+                    ins1.push(add_n),
+                    report with { identities_folded = report.identities_folded + 1 },
+                )
+            } else {
+                (m2, arr_n, arr_v) = alloc_1out_node(m1, rid, #prim(#arrayMake), vals, #array(#str));
+                (m3, empty_cid) = push_const(m2, #str(""));
+                (m4, sep_n, sep_v) = alloc_1out_node(m3, rid, #constVal(empty_cid), [], #str);
+                (m5, join_n, join_v) = alloc_1out_node(m4, rid, #prim(#strJoin), [arr_v, sep_v], #str);
+                ins2 = ins1.push(arr_n).push(sep_n).push(join_n);
+                (m5, join_v, ins2, report with { str_chains_fused = report.str_chains_fused + 1 })
+            }
+        }
+    } else {
+        (m1, cid) = push_const(m, #str(""));
+        (m2, cn, cv) = alloc_1out_node(m1, rid, #constVal(cid), [], #str);
+        (m2, cv, inserted.push(cn), report with { identities_folded = report.identities_folded + 1 })
+    }
+}
+
+/// Attempts to fuse a `StrConcat` tree rooted at [root_nid] inside region [rid].
+local try_fuse_str_tree(
+    m: ZirModule,
+    rid: RegionId,
+    root_nid: NodeId,
+    use_counts: int ->? int,
+    consumed: int ->? bool,
+    unit_cid: #none | #some(ConstId),
+    report: StringBuilderFuseReport,
+) -> (ZirModule, int ->? bool, #none | #some(ConstId), StringBuilderFuseReport) {
+    (raw_leaves, internal) = collect_str_leaves(m, rid, root_nid, use_counts);
+    (folded, did_fold) = fold_str_leaves(m, raw_leaves);
+    outs = node_outputs_arr(m, root_nid);
+    if outs.len > 0 && (did_fold || folded.len >= MIN_STR_JOIN_LEAVES) {
+        root_out = outs[0];
+        (m1, replacement, inserted, rep1) = emit_str_replacement(m, rid, folded, [], report);
+        m2 = insert_nodes_before(m1, rid, root_nid, inserted);
+        m3 = rewrite_uses_in_region_tree(m2, rid, root_out, replacement);
+        (m4, ucid) = match unit_cid { #some(c) -> (m3, c), #none -> push_const(m3, #unit) };
+        m5 = neutralize_node(m4, root_nid, ucid);
+        fin = loop i {
+            initial .fm = m5;
+            initial .fc = consumed;
+            while i < internal.len;
+            cn = internal[i];
+            fm' = neutralize_node(fm, cn, ucid);
+            fc' = fc.set(cn, true);
+        };
+        (fin.fm, fin.fc, #some(ucid), rep1)
+    } else { (m, consumed, unit_cid, report) }
+}
+
+/// Fuses multi-way `StrConcat` and `BytesConcat` trees inside region [rid].
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [rid]: Target `RegionId`.
+/// - [report]: Running `StringBuilderFuseReport`.
+///
+/// ## Returns
+/// `(updated_module, updated_report)`.
+fuse_concat_chains_in_region(m: ZirModule, rid: RegionId, report: StringBuilderFuseReport) -> (
+    ZirModule,
+    StringBuilderFuseReport,
+) {
+    nodes: [NodeId] = if rid >= 0 && rid < m.regions.len then m.regions[rid].nodes else [];
+    if nodes.len == 0 { (m, report) } else {
+        use_counts = count_uses_in_region_tree(m, rid);
+        st = loop i {
+            initial .cm = m;
+            initial .consumed: int ->? bool = Map();
+            initial .unit_cid: #none | #some(ConstId) = #none;
+            initial .rep = report;
+            while i < nodes.len;
+            ridx = nodes.len - 1 - i;
+            nid = if ridx >= 0 && ridx < nodes.len then nodes[ridx] else -1;
+            already = consumed.contains(nid);
+            if !already {
+                if is_str_concat_node(cm, nid) {
+                    (cm1, c1, u1, r1) = try_fuse_str_tree(cm, rid, nid, use_counts, consumed, unit_cid, rep);
+                    cm' = cm1;
+                    consumed' = c1;
+                    unit_cid' = u1;
+                    rep' = r1;
+                } else if is_bytes_concat_node(cm, nid) {
+                    (cm1, c1, u1, r1) = try_fuse_bytes_tree(
+                        cm,
+                        rid,
+                        nid,
+                        use_counts,
+                        consumed,
+                        unit_cid,
+                        rep,
+                    );
+                    cm' = cm1;
+                    consumed' = c1;
+                    unit_cid' = u1;
+                    rep' = r1;
+                };
+            };
+        };
+        (st.cm, st.rep)
+    }
+}

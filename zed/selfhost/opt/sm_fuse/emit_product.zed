@@ -1,0 +1,440 @@
+//! Product state-machine emitter for producer->consumer fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/emit.rs
+//!
+//! ## Architecture
+//! Rewrites a matched `ProductCandidate` into a single fused product `Theta` with zero intermediate
+//! collection allocation:
+//! - Producer state variables (excluding `coll_slot`) are concatenated with consumer state variables
+//!   (excluding `idx_slot`) and an optional `alive` boolean slot when early-exit is active.
+//! - Each `ArrayPush(coll, elem)` emission site in the producer body (including inside `Gamma` branches and
+//!   bounded inner `Theta` loops) is replaced in-place by `emit_consumer_step_at_push`.
+//! - When `early_exit_short_circuit` is enabled (`producer.proved_total`), the fused loop continuation
+//!   conjoins `prod_cont && alive_next`.
+
+import opt.sm_fuse.emit_ir.{clone_plain_node, finalize_fused_wiring, sm_remap_val, sm_set_region_results};
+import opt.sm_fuse.emit_step.{
+    coll_state_from_vals,
+    coll_state_lookup,
+    coll_state_vals,
+    emit_consumer_step_at_push,
+    sm_append_vals,
+    sm_bind_non_tracked_params,
+    sm_collect_val_tys,
+};
+import opt.sm_fuse.types.{
+    CollState,
+    ConsumerAutomaton,
+    ProductCandidate,
+    sm_emit_const_bool,
+    sm_emit_gamma_node,
+    sm_emit_prim_node,
+    sm_emit_theta_node,
+    sm_new_region,
+    sm_node_ins,
+    sm_node_outs,
+    sm_region_slice,
+    sm_val_ty,
+};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Rewrites one branch [src_br] of a collection-threaded producer `Gamma`, returning
+/// `(updated_module, new_branch_rid, tracked_result_idx)`.
+local rewrite_gamma_branch(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    src_br: RegionId,
+    cap_tys: [ZirType],
+    cap_idx: int,
+    new_caps_len: int,
+    has_alive: bool,
+    vmap: int ->? ValueId,
+) -> (ZirModule, RegionId, int) {
+    (cm1, dst_br, bp) = sm_new_region(m, #gammaBranch, cap_tys);
+    if src_br >= 0 && src_br < cm1.regions.len {
+        sreg = cm1.regions[src_br];
+        b_vm = sm_bind_non_tracked_params(vmap, sreg.params, bp, cap_idx);
+        b_cs_vals = if new_caps_len <= bp.len then bp.slice(new_caps_len, bp.len) else [];
+        b_cs = coll_state_from_vals(b_cs_vals, has_alive);
+        b_cm: int ->? CollState = if cap_idx >= 0 && cap_idx < sreg.params.len {
+            Map().set(sreg.params[cap_idx], b_cs)
+        } else { Map() };
+        (cm2, b_vm2, b_cm2) = rewrite_producer_region(cm1, cons, src_br, dst_br, b_vm, b_cm);
+        r_scan = loop ri {
+            initial .acc: [ValueId] = [];
+            initial .t_idx = -1;
+            initial .t_cs = b_cs;
+            while ri < sreg.results.len;
+            rv = sreg.results[ri];
+            step = match b_cm2.get(rv) {
+                #notFound -> (acc.push(sm_remap_val(b_vm2, rv)), t_idx, t_cs),
+                rcs -> (acc, ri, rcs),
+            };
+            (acc', t_idx', t_cs') = step;
+        };
+        full_res = sm_append_vals(r_scan.acc, coll_state_vals(r_scan.t_cs));
+        (sm_set_region_results(cm2, dst_br, full_res), dst_br, r_scan.t_idx)
+    } else { (cm1, dst_br, -1) }
+}
+
+/// Emits a rewritten `Gamma` whose tracked capture at [cap_idx] carries [in_cs].
+local rewrite_tracked_gamma(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    cond_v: ValueId,
+    ins: [ValueId],
+    old_outs: [ValueId],
+    brs: [RegionId],
+    cap_idx: int,
+    in_cs: CollState,
+    dst_rid: RegionId,
+    vmap: int ->? ValueId,
+    coll_map: int ->? CollState,
+) -> (ZirModule, int ->? ValueId, int ->? CollState) {
+    has_alive = match in_cs.alive_val { #some(_) -> true, #none -> false };
+    cs_vals = coll_state_vals(in_cs);
+    new_caps = loop ci {
+        initial .acc: [ValueId] = [];
+        while ci + 1 < ins.len;
+        if ci != cap_idx {
+            acc' = acc.push(sm_remap_val(vmap, ins[ci + 1]));
+        };
+    }.acc;
+    all_caps = sm_append_vals(new_caps, cs_vals);
+    cap_tys = sm_collect_val_tys(m, all_caps);
+    br_loop = loop bi {
+        initial .cm = m;
+        initial .new_brs: [RegionId] = [];
+        initial .tracked_res_idx = -1;
+        while bi < brs.len;
+        (cm1, dst_br, ti) = rewrite_gamma_branch(
+            cm,
+            cons,
+            brs[bi],
+            cap_tys,
+            cap_idx,
+            new_caps.len,
+            has_alive,
+            vmap,
+        );
+        cm' = cm1;
+        new_brs' = new_brs.push(dst_br);
+        if ti != -1 {
+            tracked_res_idx' = ti;
+        };
+    };
+    out_tys = loop oi {
+        initial .acc: [ZirType] = [];
+        while oi < old_outs.len;
+        if oi != br_loop.tracked_res_idx {
+            acc' = acc.push(sm_val_ty(br_loop.cm, old_outs[oi]));
+        };
+    }.acc;
+    all_out_tys = loop i {
+        initial .acc = out_tys;
+        while i < cs_vals.len;
+        acc' = acc.push(sm_val_ty(br_loop.cm, cs_vals[i]));
+    }.acc;
+    (m2, _, g_outs) = sm_emit_gamma_node(br_loop.cm, dst_rid, cond_v, all_caps, br_loop.new_brs, all_out_tys);
+    vm_out = sm_bind_non_tracked_params(vmap, old_outs, g_outs, br_loop.tracked_res_idx);
+    out_cs_vals = if out_tys.len <= g_outs.len then g_outs.slice(out_tys.len, g_outs.len) else [];
+    cm_out = if br_loop.tracked_res_idx >= 0 && br_loop.tracked_res_idx < old_outs.len {
+        coll_map.set(old_outs[br_loop.tracked_res_idx], coll_state_from_vals(out_cs_vals, has_alive))
+    } else { coll_map };
+    (m2, vm_out, cm_out)
+}
+
+/// Rewrites one producer `Gamma` node that threads a tracked collection into a fused `Gamma` threading
+/// `CollState`.
+local rewrite_producer_gamma(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    src_nid: NodeId,
+    dst_rid: RegionId,
+    vmap: int ->? ValueId,
+    coll_map: int ->? CollState,
+) -> (ZirModule, int ->? ValueId, int ->? CollState) {
+    ins = sm_node_ins(m, src_nid);
+    old_outs = sm_node_outs(m, src_nid);
+    brs: [RegionId] = if src_nid >= 0 && src_nid < m.nodes.len {
+        match m.nodes[src_nid].kind { #gamma(bs) -> sm_region_slice(m, bs), _ -> [] }
+    } else { [] };
+    if ins.len > 0 && brs.len > 0 {
+        cap_st = loop ci {
+            initial .c_idx = -1;
+            initial .c_state: #none | #some(CollState) = #none;
+            while ci + 1 < ins.len && c_idx == -1;
+            step = match coll_map.get(ins[ci + 1]) { #notFound -> (-1, #none), cs -> (ci, #some(cs)) };
+            (c_idx', c_state') = step;
+        };
+        match cap_st.c_state {
+            #none -> {
+                (m1, _, vm1) = clone_plain_node(m, src_nid, dst_rid, vmap);
+                (m1, vm1, coll_map)
+            },
+            #some(in_cs) -> rewrite_tracked_gamma(
+                m,
+                cons,
+                sm_remap_val(vmap, ins[0]),
+                ins,
+                old_outs,
+                brs,
+                cap_st.c_idx,
+                in_cs,
+                dst_rid,
+                vmap,
+                coll_map,
+            ),
+        }
+    } else { (m, vmap, coll_map) }
+}
+
+/// Rewrites an inner producer `Theta` node that threads a tracked collection into a fused inner `Theta`
+/// threading `CollState`.
+local rewrite_producer_theta(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    src_nid: NodeId,
+    inner_body: RegionId,
+    dst_rid: RegionId,
+    vmap: int ->? ValueId,
+    coll_map: int ->? CollState,
+) -> (ZirModule, int ->? ValueId, int ->? CollState) {
+    ins = sm_node_ins(m, src_nid);
+    old_outs = sm_node_outs(m, src_nid);
+    in_st = loop ii {
+        initial .slot = -1;
+        initial .cs_opt: #none | #some(CollState) = #none;
+        while ii < ins.len && slot == -1;
+        step = match coll_map.get(ins[ii]) { #notFound -> (-1, #none), cs -> (ii, #some(cs)) };
+        (slot', cs_opt') = step;
+    };
+    match in_st.cs_opt {
+        #none -> {
+            (m1, _, vm1) = clone_plain_node(m, src_nid, dst_rid, vmap);
+            (m1, vm1, coll_map)
+        },
+        #some(in_cs) -> if inner_body < 0 || inner_body >= m.regions.len { (m, vmap, coll_map) } else {
+            has_alive = match in_cs.alive_val { #some(_) -> true, #none -> false };
+            sreg = m.regions[inner_body];
+            p_inits = loop ii {
+                initial .acc: [ValueId] = [];
+                while ii < ins.len;
+                if ii != in_st.slot {
+                    acc' = acc.push(sm_remap_val(vmap, ins[ii]));
+                };
+            }.acc;
+            all_inits = sm_append_vals(p_inits, coll_state_vals(in_cs));
+            ptys = sm_collect_val_tys(m, all_inits);
+            (m1, new_body, bp) = sm_new_region(m, #thetaBody, ptys);
+            b_vm = sm_bind_non_tracked_params(vmap, sreg.params, bp, in_st.slot);
+            b_cs = coll_state_from_vals(
+                if p_inits.len <= bp.len then bp.slice(p_inits.len, bp.len) else [],
+                has_alive,
+            );
+            b_cm: int ->? CollState = if in_st.slot >= 0 && in_st.slot < sreg.params.len {
+                Map().set(sreg.params[in_st.slot], b_cs)
+            } else { Map() };
+            (m2, b_vm2, b_cm2) = rewrite_producer_region(m1, cons, inner_body, new_body, b_vm, b_cm);
+            cont_v = if sreg.results.len > 0 then sm_remap_val(b_vm2, sreg.results[0]) else -1;
+            p_res = loop ri {
+                initial .acc: [ValueId] = [cont_v];
+                while ri + 1 < sreg.results.len;
+                if ri != in_st.slot {
+                    acc' = acc.push(sm_remap_val(b_vm2, sreg.results[ri + 1]));
+                };
+            }.acc;
+            res_cs = if in_st.slot >= 0 && in_st.slot + 1 < sreg.results.len {
+                coll_state_lookup(b_cm2, sreg.results[in_st.slot + 1], b_cs)
+            } else { b_cs };
+            m3 = sm_set_region_results(m2, new_body, sm_append_vals(p_res, coll_state_vals(res_cs)));
+            (m4, _, t_outs) = sm_emit_theta_node(m3, dst_rid, new_body, all_inits, ptys);
+            vm_out = sm_bind_non_tracked_params(vmap, old_outs, t_outs, in_st.slot);
+            out_cs = coll_state_from_vals(
+                if p_inits.len <= t_outs.len then t_outs.slice(p_inits.len, t_outs.len) else [],
+                has_alive,
+            );
+            cm_out = if in_st.slot >= 0 && in_st.slot < old_outs.len {
+                coll_map.set(old_outs[in_st.slot], out_cs)
+            } else { coll_map };
+            (m4, vm_out, cm_out)
+        },
+    }
+}
+
+/// Rewrites every node in producer region [src_rid] into [dst_rid], replacing `ArrayPush` on tracked
+/// collection values with fused consumer steps.
+rewrite_producer_region(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    src_rid: RegionId,
+    dst_rid: RegionId,
+    vmap_in: int ->? ValueId,
+    coll_map_in: int ->? CollState,
+) -> (ZirModule, int ->? ValueId, int ->? CollState) {
+    if src_rid < 0 || src_rid >= m.regions.len { (m, vmap_in, coll_map_in) } else {
+        nodes = m.regions[src_rid].nodes;
+        st = loop ni {
+            initial .cm = m;
+            initial .vm = vmap_in;
+            initial .cmap = coll_map_in;
+            while ni < nodes.len;
+            nid = nodes[ni];
+            if nid >= 0 && nid < cm.nodes.len {
+                step = match cm.nodes[nid].kind {
+                    #prim(#arrayPush) -> {
+                        ins = sm_node_ins(cm, nid);
+                        outs = sm_node_outs(cm, nid);
+                        if ins.len == 2 && outs.len == 1 {
+                            match cmap.get(ins[0]) {
+                                #notFound -> {
+                                    (cm1, _, vm1) = clone_plain_node(cm, nid, dst_rid, vm);
+                                    (cm1, vm1, cmap)
+                                },
+                                cs -> {
+                                    (cm1, next_cs) = emit_consumer_step_at_push(
+                                        cm,
+                                        cons,
+                                        dst_rid,
+                                        sm_remap_val(vm, ins[1]),
+                                        cs,
+                                    );
+                                    (cm1, vm, cmap.set(outs[0], next_cs))
+                                },
+                            }
+                        } else {
+                            (cm1, _, vm1) = clone_plain_node(cm, nid, dst_rid, vm);
+                            (cm1, vm1, cmap)
+                        }
+                    },
+                    #gamma(_) -> rewrite_producer_gamma(cm, cons, nid, dst_rid, vm, cmap),
+                    #theta(inner_body) -> rewrite_producer_theta(
+                        cm,
+                        cons,
+                        nid,
+                        inner_body,
+                        dst_rid,
+                        vm,
+                        cmap,
+                    ),
+                    _ -> {
+                        (cm1, _, vm1) = clone_plain_node(cm, nid, dst_rid, vm);
+                        (cm1, vm1, cmap)
+                    },
+                };
+                (cm', vm', cmap') = step;
+            };
+        };
+        (st.cm, st.vm, st.cmap)
+    }
+}
+
+/// Materializes the optional initial `alive` value for an early-exit consumer in [enclosing].
+local materialize_init_alive(m: ZirModule, cons: ConsumerAutomaton, enclosing: RegionId) -> (
+    ZirModule,
+    #none | #some(ValueId),
+    [NodeId],
+) = match cons.early_exit {
+    #none -> (m, #none, []),
+    #some(ee) -> match ee.init_alive_expr {
+        #constTrue -> {
+            (ma, cn, cv) = sm_emit_const_bool(m, enclosing, true);
+            (ma, #some(cv), [cn])
+        },
+        #value(v) -> (m, #some(v), []),
+    },
+};
+
+/// Collects all elements of [xs] except the element at [skip_idx].
+local filter_skip_slot(xs: [ValueId], skip_idx: int) -> [ValueId] = loop i {
+    initial .acc: [ValueId] = [];
+    while i < xs.len;
+    if i != skip_idx {
+        acc' = acc.push(xs[i]);
+    };
+}.acc;
+
+/// Emits the fused product state machine for [cand] in `cand.region`, eliminating the intermediate collection
+/// and returning `#some(updated_module)` on success.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [cand]: Verified `ProductCandidate` ready for emission.
+///
+/// ## Returns
+/// `#some(updated_module)` when emission succeeds, or `#none` if structural indices are invalid.
+emit_fused_product(m: ZirModule, cand: ProductCandidate) -> #none | #some(ZirModule) {
+    prod = cand.producer;
+    cons = cand.consumer;
+    enclosing = cand.region;
+    if prod.body_region < 0
+        || prod.body_region >= m.regions.len
+        || cons.body_region < 0
+        || cons.body_region >= m.regions.len { #none } else {
+        preg = m.regions[prod.body_region];
+        p_inits = filter_skip_slot(sm_node_ins(m, prod.theta_node), prod.coll_slot);
+        c_inits = filter_skip_slot(sm_node_ins(m, cons.theta_node), cons.idx_slot);
+        (m1, init_alive_opt, pre_emitted) = materialize_init_alive(m, cons, enclosing);
+        has_alive = match init_alive_opt { #some(_) -> true, #none -> false };
+        fused_inits0 = sm_append_vals(p_inits, c_inits);
+        fused_inits = match init_alive_opt { #none -> fused_inits0, #some(av) -> fused_inits0.push(av) };
+        fused_tys = sm_collect_val_tys(m1, fused_inits);
+        (m2, fused_body, bp) = sm_new_region(m1, #thetaBody, fused_tys);
+        p_vm0 = sm_bind_non_tracked_params(Map(), preg.params, bp, prod.coll_slot);
+        c_start = p_inits.len;
+        c_end = p_inits.len + c_inits.len;
+        init_cs_slots = if c_start <= c_end && c_end <= bp.len then bp.slice(c_start, c_end) else [];
+        init_cs_alive: #none | #some(ValueId) = if has_alive && c_end < bp.len then #some(
+            bp[c_end],
+        ) else #none;
+        init_cs = CollState(slot_vals: init_cs_slots, alive_val: init_cs_alive);
+        init_cmap: int ->? CollState = if prod.coll_slot >= 0 && prod.coll_slot < preg.params.len {
+            Map().set(preg.params[prod.coll_slot], init_cs)
+        } else { Map() };
+        (m3, p_vm1, p_cmap1) = rewrite_producer_region(
+            m2,
+            cons,
+            prod.body_region,
+            fused_body,
+            p_vm0,
+            init_cmap,
+        );
+        raw_cont = if preg.results.len > 0 then sm_remap_val(p_vm1, preg.results[0]) else -1;
+        res_cs = if prod.coll_slot >= 0 && prod.coll_slot + 1 < preg.results.len {
+            coll_state_lookup(p_cmap1, preg.results[prod.coll_slot + 1], init_cs)
+        } else { init_cs };
+        (m4, final_cont) = if cand.early_exit_short_circuit {
+            match res_cs.alive_val {
+                #some(av) -> {
+                    (ma, _, and_v) = sm_emit_prim_node(m3, fused_body, #and, [raw_cont, av], #bool);
+                    (ma, and_v)
+                },
+                #none -> (m3, raw_cont),
+            }
+        } else { (m3, raw_cont) };
+        body_res0 = loop s {
+            initial .acc: [ValueId] = [final_cont];
+            while s + 1 < preg.results.len;
+            if s != prod.coll_slot {
+                acc' = acc.push(sm_remap_val(p_vm1, preg.results[s + 1]));
+            };
+        }.acc;
+        m5 = sm_set_region_results(m4, fused_body, sm_append_vals(body_res0, coll_state_vals(res_cs)));
+        (m6, fused_theta, fused_outs) = sm_emit_theta_node(m5, enclosing, fused_body, fused_inits, fused_tys);
+        fused_cons_outs = if c_start <= c_end && c_end <= fused_outs.len {
+            fused_outs.slice(c_start, c_end)
+        } else { [] };
+        m7 = finalize_fused_wiring(
+            m6,
+            enclosing,
+            prod.outer_node,
+            cons.outer_node,
+            sm_node_outs(m6, cons.outer_node),
+            fused_cons_outs,
+            pre_emitted.push(fused_theta),
+        );
+        #some(m7)
+    }
+}
