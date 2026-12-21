@@ -91,7 +91,7 @@ flags = ["-n", "--color=never"];
 lines = fs["notes.txt"] | `wc`["-l"] with stderr: #drop else #_ -> "0";
 
 // Multi-stage pipeline capturing each stage's stderr into immutable Zed bindings:
-`rg`["TODO", "src/"] with stderr: => rg_err
+`rg`["WARN", "src/"] with stderr: => rg_err
   | `sort` with stderr: m.stderr
   | `uniq`["-c"] with stderr: #drop
   => summary;
@@ -144,8 +144,8 @@ Prefixing a backtick command with Zed's existing `@annotation` syntax refines it
 
 ```zed
 // Parallel read-only searches + named lock serialization for builds:
-(hits_a, hits_b) = (@readOnly `rg`["TODO", "crates/"] with stderr: #drop)
-  &&& (@readOnly `rg`["TODO", "zed/"] with stderr: #drop);
+(hits_a, hits_b) = (@readOnly `rg`["WARN", "crates/"] with stderr: #drop)
+  &&& (@readOnly `rg`["WARN", "zed/"] with stderr: #drop);
 
 @idempotent `mkdir`["-p", out_dir] with stderr: #drop => _;
 @serial(lock: "gpu0") `bench_gpu`["--iters", "100"] => (gpu_out, m.stderr);
@@ -155,7 +155,7 @@ Prefixing a backtick command with Zed's existing `@annotation` syntax refines it
 
 ## 5.4 Standard Stdio Helpers (`print*`) and Structured Playground/Shell `show(...)`
 
-### 5.4.1 Prelude Stdio Helpers (`zed/prelude/io.zed`)
+### 5.4.1 Prelude Stdio Helpers (`print*` / `printErr*`)
 
 **Normative.** While general library code receives explicit capability ports through `main` (`m.stdout <- s; m.stderr <- s;`), Zed provides four ergonomic stdio routines backed directly by the active `main` stdio port capability (and automatically bound in `zed`, `zedsh` REPL, and the browser playground `docs/site/`):
 

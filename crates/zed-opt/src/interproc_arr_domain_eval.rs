@@ -31,10 +31,8 @@ pub(super) fn eval_region(st: &mut PropState<'_>, rid: RegionId) {
         let Some(node) = st.m.nodes.get(nid) else {
             continue;
         };
-        let (ins, outs) = (
-            st.m.node_inputs(nid).unwrap_or(&[]),
-            st.m.node_outputs(nid).unwrap_or(&[]),
-        );
+        let ins = st.m.node_inputs(nid).unwrap_or(&[]);
+        let outs = st.m.node_outputs(nid).unwrap_or(&[]);
         match node.kind {
             NodeKind::LoadParam { index } => {
                 if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first()) {
@@ -48,11 +46,12 @@ pub(super) fn eval_region(st: &mut PropState<'_>, rid: RegionId) {
             }
             NodeKind::Apply {
                 target: ApplyTarget::Direct(c),
-            } => {
-                if let Some(&ov) = outs.first()
-                    && !st.crypto.get(c.index()).copied().unwrap_or(true)
-                    && let Some(&ret) = st.fn_ret.get(c.index())
-                {
+            } if !st.m.is_foreign_import(c) => {
+                if let (Some(&ov), false, Some(&ret)) = (
+                    outs.first(),
+                    st.crypto.get(c.index()).copied().unwrap_or(true),
+                    st.fn_ret.get(c.index()),
+                ) {
                     apply_facts(st, ov, ret, true);
                 }
             }

@@ -274,7 +274,7 @@ fn run_fixed_point(st: &mut PropState<'_>) {
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
         for (fid, fdef) in st.m.funcs.iter_enumerated() {
-            if st.crypto[fid.index()] {
+            if st.crypto[fid.index()] || st.m.is_foreign_import(fid) {
                 continue;
             }
             eval::eval_region(st, fdef.body);

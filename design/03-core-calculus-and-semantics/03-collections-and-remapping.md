@@ -370,10 +370,9 @@ Universal PE (`S0`).
 (good, bad) = results.partition(v -&gt; !(v <b>is</b> <b>#atom</b>));
 
 <i>// Implicit &amp; explicit `for ... where match` (zero `#none` sentinel ambiguity):</i>
-bigErrs = <b>for</b> e <b>in</b> events <b>where</b> <b>match</b> {
-  <b>#timeout</b>(ms:) <b>where</b> ms &gt; 500 -&gt; ms * 2,
-  <b>#ioError</b>(code:) -&gt; code,
-};
+bigErrs = <b>for</b> e <b>in</b> events <b>where</b> <b>match</b> { <b>#timeout</b>(ms:) <b>where</b> ms &gt; 500 -&gt; ms * 2, <b>#ioError</b>(
+  code:,
+) -&gt; code };
 
 okKinds = <b>for</b> e <b>in</b> events <b>where</b> <b>match</b> e.kind { <b>#ok</b>(v) -&gt; v };
 

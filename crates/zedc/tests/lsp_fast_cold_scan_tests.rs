@@ -112,10 +112,16 @@ fn cold_open_mop_rules_with_repo_root_uri_stays_fast_and_accurate()
         "expected full ArmInst struct type on inst hover, got: {hov}"
     );
 
+    let encode_src = std::fs::read_to_string(&encode_path)?;
+    let arm_inst_line = encode_src
+        .lines()
+        .position(|l| l.trim_start().starts_with("struct ArmInst "))
+        .ok_or("missing struct ArmInst in encode.zed")?;
     let def = send_def(&mut srv, 3, &mop_uri, sig_line, arm_col);
     assert!(
-        def.contains(&encode_uri) && def.contains("\"line\":92"),
-        "expected encode.zed line 92 (1-based 93), got: {def}"
+        def.contains(&encode_uri) && def.contains(&format!("\"line\":{arm_inst_line}")),
+        "expected encode.zed line {arm_inst_line} (1-based {}), got: {def}",
+        arm_inst_line + 1
     );
 
     // Negative control: hovering/defining on a blank/comment line yields null.

@@ -7,7 +7,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin};
+use zed_zir::{ConstVal, NodeKind, PrimOp, Purity, ValueId, ValueOrigin, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::proof_fold::{domain_i128_bounds, domain_singleton_i64};
@@ -36,7 +36,9 @@ pub(crate) fn resolve_const_i64<M: Module>(
         }
     }
     let f = fl.mctx.zir.edge_fact(vid)?;
-    domain_singleton_i64(f.domain.as_ref()?)
+    (f.purity == Purity::Pure && f.ty == ZirType::Int)
+        .then(|| domain_singleton_i64(f.domain.as_ref()?))
+        .flatten()
 }
 
 /// Resolves inclusive `i128` domain bounds `(lo, hi)` for `vid`.
