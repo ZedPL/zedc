@@ -214,3 +214,129 @@ fn bv_peephole_const_div_cmp_bit_shift_arith_and_cryptosafe_abs() -> Res {
     assert_eq!(got2, 27 + 5);
     Ok(())
 }
+
+#[test]
+fn bv_peephole_div_zero_live_cmps_reassoc_and_aot_coverage() -> Res {
+    let mut it = Interner::new();
+    let atoms = AtomTable::from_interner(&mut it);
+    let sp = Span::synthetic();
+    let mut mb = ModuleBuilder::new();
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let fpos = fact_iv(0, 15);
+    let fmid = fact_iv(4, 7);
+    let fsgn = fact_iv(-1000, 1000);
+    let funion = EdgeFact::typed(ZirType::Union(vec![ZirType::Int, ZirType::Atom(None)]));
+
+    // Function 1: live `x div 0` -> `#divByZero` (covers `emit_const_div_by_zero` on `Div`).
+    let f_div0 = it.intern("div_zero");
+    let (fd0, rd0, pd0) = mb.begin_function(f_div0, &[ParamSpec::new(fpos.clone())], true, sp)?;
+    mb.set_entry(fd0);
+    let (_, z0) = mb.emit_const(rd0, ConstVal::Int(Int::from(0i64)), fact_iv(0, 0), sp)?;
+    let (_, r_div0) = mb.emit_prim(rd0, P::Div, &[pd0[0], z0], funion.clone(), sp)?;
+    mb.set_region_results(rd0, &[r_div0])?;
+
+    // Function 2: live `x mod -3` -> `#divByZero` (covers `Mod && d < 0` branch).
+    let f_modneg = it.intern("mod_neg");
+    let (_, rmn, pmn) = mb.begin_function(f_modneg, &[ParamSpec::new(fpos.clone())], true, sp)?;
+    let (_, km3) = mb.emit_const(rmn, ConstVal::Int(Int::from(-3i64)), fact_iv(-3, -3), sp)?;
+    let (_, r_modn) = mb.emit_prim(rmn, P::Mod, &[pmn[0], km3], funion, sp)?;
+    mb.set_region_results(rmn, &[r_modn])?;
+
+    // Function 3: live reflexive comparisons (all 6) + live static `(x & mask) ==/!= 0` (all arg orders & outcomes).
+    let f_cmps = it.intern("live_cmps");
+    let (_, rc, pc) = mb.begin_function(
+        f_cmps,
+        &[ParamSpec::new(fpos.clone()), ParamSpec::new(fmid.clone())],
+        true,
+        sp,
+    )?;
+    let (cx, cy) = (pc[0], pc[1]);
+    let (_, cz) = mb.emit_const(rc, ConstVal::Int(Int::from(0i64)), fact_iv(0, 0), sp)?;
+    let (_, c16) = mb.emit_const(rc, ConstVal::Int(Int::from(16i64)), fact_iv(16, 16), sp)?;
+    let (_, c4) = mb.emit_const(rc, ConstVal::Int(Int::from(4i64)), fact_iv(4, 4), sp)?;
+    let (_, c3) = mb.emit_const(rc, ConstVal::Int(Int::from(3i64)), fact_iv(3, 3), sp)?;
+    let (_, c_eq) = mb.emit_prim(rc, P::Eq, &[cx, cx], fb.clone(), sp)?;
+    let (_, c_le) = mb.emit_prim(rc, P::Le, &[cx, cx], fb.clone(), sp)?;
+    let (_, c_ge) = mb.emit_prim(rc, P::Ge, &[cx, cx], fb.clone(), sp)?;
+    let (_, c_ne) = mb.emit_prim(rc, P::Ne, &[cx, cx], fb.clone(), sp)?;
+    let (_, c_lt) = mb.emit_prim(rc, P::Lt, &[cx, cx], fb.clone(), sp)?;
+    let (_, c_gt) = mb.emit_prim(rc, P::Gt, &[cx, cx], fb.clone(), sp)?;
+    let (_, xa16) = mb.emit_prim(rc, P::BitAnd, &[cx, c16], fpos.clone(), sp)?;
+    let (_, a16x) = mb.emit_prim(rc, P::BitAnd, &[c16, cx], fpos.clone(), sp)?;
+    let (_, ya4) = mb.emit_prim(rc, P::BitAnd, &[cy, c4], fmid.clone(), sp)?;
+    let (_, xa3) = mb.emit_prim(rc, P::BitAnd, &[cx, c3], fpos.clone(), sp)?;
+    let (_, s1) = mb.emit_prim(rc, P::Eq, &[xa16, cz], fb.clone(), sp)?;
+    let (_, s2) = mb.emit_prim(rc, P::Eq, &[cz, a16x], fb.clone(), sp)?;
+    let (_, s3) = mb.emit_prim(rc, P::Ne, &[ya4, cz], fb.clone(), sp)?;
+    let (_, s4) = mb.emit_prim(rc, P::Eq, &[xa3, cz], fb.clone(), sp)?;
+    let mut bacc = c_eq;
+    for b_v in [c_le, c_ge, s1, s2, s3] {
+        bacc = mb.emit_prim(rc, P::And, &[bacc, b_v], fb.clone(), sp)?.1;
+    }
+    let (_, any_f) = mb.emit_prim(rc, P::Or, &[c_ne, c_lt], fb.clone(), sp)?;
+    let (_, any_f2) = mb.emit_prim(rc, P::Or, &[any_f, c_gt], fb.clone(), sp)?;
+    let (_, not_f) = mb.emit_prim(rc, P::Not, &[any_f2], fb.clone(), sp)?;
+    let (_, bres) = mb.emit_prim(rc, P::And, &[bacc, not_f], fb.clone(), sp)?;
+    let (_, bres2) = mb.emit_prim(rc, P::Or, &[bres, s4], fb, sp)?;
+    mb.set_region_results(rc, &[bres2])?;
+
+    // Function 4: live non-trivial bit reassoc (c2 on left & c1 on left), bitmask elision (left mask),
+    // and cryptosafe `Mod` + `BitAnd` non-elision.
+    let f_re = it.intern("bit_reassoc_left");
+    let (_, r4, p4) = mb.begin_function(
+        f_re,
+        &[ParamSpec::new(fpos.clone()), ParamSpec::new(fsgn.clone())],
+        true,
+        sp,
+    )?;
+    let (rx, rz) = (p4[0], p4[1]);
+    let (_, k3) = mb.emit_const(r4, ConstVal::Int(Int::from(3i64)), fact_iv(3, 3), sp)?;
+    let (_, k5) = mb.emit_const(r4, ConstVal::Int(Int::from(5i64)), fact_iv(5, 5), sp)?;
+    let (_, k6) = mb.emit_const(r4, ConstVal::Int(Int::from(6i64)), fact_iv(6, 6), sp)?;
+    let (_, k255) = mb.emit_const(r4, ConstVal::Int(Int::from(255i64)), fact_iv(255, 255), sp)?;
+    let (_, a_in) = mb.emit_prim(r4, P::BitAnd, &[k5, rz], fsgn.clone(), sp)?;
+    let (_, a_out) = mb.emit_prim(r4, P::BitAnd, &[k3, a_in], fsgn.clone(), sp)?;
+    let (_, o_in) = mb.emit_prim(r4, P::BitOr, &[k5, rz], fsgn.clone(), sp)?;
+    let (_, o_out) = mb.emit_prim(r4, P::BitOr, &[k6, o_in], fsgn.clone(), sp)?;
+    let (_, x_in) = mb.emit_prim(r4, P::BitXor, &[k5, rz], fsgn.clone(), sp)?;
+    let (_, x_out) = mb.emit_prim(r4, P::BitXor, &[k6, x_in], fsgn.clone(), sp)?;
+    let (_, mask_l) = mb.emit_prim(r4, P::BitAnd, &[k255, rx], fpos, sp)?;
+    let (_, s1) = mb.emit_prim(r4, P::Add, &[a_out, o_out], fsgn.clone(), sp)?;
+    let (_, s2) = mb.emit_prim(r4, P::Add, &[s1, x_out], fsgn.clone(), sp)?;
+    let (_, s3) = mb.emit_prim(r4, P::Add, &[s2, mask_l], fsgn, sp)?;
+    mb.set_region_results(r4, &[s3])?;
+
+    let m = mb.finish();
+    let rc_plan = plan_module_rc(&m)?;
+    // Exercise both ObjectModule (`AotConfig`) and `JitModule` monomorphizations.
+    zed_codegen::emit_module_object(&m, &rc_plan, None, None, &zed_codegen::AotConfig::default())?;
+    let jit = JitModule::compile(
+        &m,
+        &rc_plan,
+        JitConfig {
+            atoms,
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let a10 = OwnedWord::int(10);
+    let a6 = OwnedWord::int(6);
+    let am9 = OwnedWord::int(-9);
+    let o_d0 = jit.call_by_name_owned(f_div0, &mut ctx, &[&a10])?;
+    assert_eq!(o_d0.as_atom(), Some(atoms.div_by_zero));
+    let o_mn = jit.call_by_name_owned(f_modneg, &mut ctx, &[&a10])?;
+    assert_eq!(o_mn.as_atom(), Some(atoms.div_by_zero));
+    let o_c = jit.call_by_name_owned(f_cmps, &mut ctx, &[&a10, &a6])?;
+    assert_eq!(o_c.as_bool(), Some(true));
+    let o_r = jit.call_by_name_owned(f_re, &mut ctx, &[&a10, &am9])?;
+    assert_eq!(
+        o_r.as_int(),
+        Some((-9 & 5 & 3) + (-9 | 5 | 6) + (-9 ^ 5 ^ 6) + 10)
+    );
+    for w in [a10, a6, am9, o_d0, o_mn, o_c, o_r] {
+        ctx.heap.release(w)?;
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}

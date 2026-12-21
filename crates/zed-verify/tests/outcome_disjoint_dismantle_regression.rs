@@ -1,0 +1,170 @@
+//! Regression test ensuring `verify_outcome_disjoint_plan` accepts valid §2.4.2
+//! `DismantleTake` + §2.4.1 `ElseHandle` `Restitute` edges (e.g.,
+//! `state with { xs = state.xs.set(i, v) else #outOfBounds -> state.xs }`,
+//! reproducing `libzed::sys_eventloop_audit_test`) while failing closed when
+//! the dismantled field or failure tag is tampered.
+
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+
+use zed_intern::Interner;
+use zed_span::Span;
+use zed_verify::{OutcomeDisjointVerifyError, verify_outcome_disjoint_plan};
+use zed_zir::{
+    ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParamSpec, PrimOp, RcOp, RegionKind, ZirType,
+    plan_module_rc, plan_static_memory,
+};
+
+type Res<T = ()> = Result<T, Box<dyn Error>>;
+
+#[test]
+fn verify_outcome_disjoint_accepts_else_dismantle_take_shell_restitute_and_rejects_tamper() -> Res {
+    let mut it = Interner::new();
+    let sp = Span::synthetic();
+    let oob = it.intern("outOfBounds");
+    let bad_atom = it.intern("otherErr");
+    let f_xs = it.intern("xs");
+    let f_n = it.intern("n");
+    let arr_ty = ZirType::Array(Box::new(ZirType::Int));
+    let rec_ty = ZirType::Record(vec![(f_xs, arr_ty.clone()), (f_n, ZirType::Int)]);
+    let set_ty = ZirType::Union(vec![arr_ty.clone(), ZirType::Atom(Some(oob))]);
+
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let arr_f = EdgeFact::typed(arr_ty);
+    let rec_f = EdgeFact::typed(rec_ty);
+    let set_f = EdgeFact::typed(set_ty);
+    let oob_f = EdgeFact::typed(ZirType::Atom(Some(oob)));
+
+    let mut b = ModuleBuilder::new();
+    let fname = it.intern("update_rec_xs");
+    let (fid, fr, fp) = b.begin_function(
+        fname,
+        &[ParamSpec::new(int_f.clone()), ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    b.set_entry(fid);
+
+    // Construct owned unique record `st = { xs: [i], n: v }`.
+    let (_, a0) = b.emit_prim(fr, PrimOp::ArrayMake, &[fp[0]], arr_f.clone(), sp)?;
+    let (_, k_xs) = b.emit_const(
+        fr,
+        ConstVal::Atom(f_xs),
+        EdgeFact::typed(ZirType::Atom(Some(f_xs))),
+        sp,
+    )?;
+    let (_, k_n) = b.emit_const(
+        fr,
+        ConstVal::Atom(f_n),
+        EdgeFact::typed(ZirType::Atom(Some(f_n))),
+        sp,
+    )?;
+    let (_, st) = b.emit_prim(
+        fr,
+        PrimOp::RecordMake,
+        &[k_xs, a0, k_n, fp[1]],
+        rec_f.clone(),
+        sp,
+    )?;
+
+    // ElseHandle body: `st.xs.set(fp[0], fp[1])` (dismantles `st.xs` via `DismantleTake`!).
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, take_xs) = b.emit_prim(eb, PrimOp::RecordGet(f_xs), &[st], arr_f.clone(), sp)?;
+    let (_, set_v) = b.emit_prim(eb, PrimOp::ArraySet, &[take_xs, fp[0], fp[1]], set_f, sp)?;
+    b.set_region_results(eb, &[set_v])?;
+
+    // ElseHandle arm `#outOfBounds`: refills `st.xs` and returns it.
+    let (hr, _) = b.create_region(RegionKind::ElseHandler, &[ParamSpec::new(oob_f)])?;
+    let (_, h_xs) = b.emit_prim(hr, PrimOp::RecordGet(f_xs), &[st], arr_f.clone(), sp)?;
+    b.set_region_results(hr, &[h_xs])?;
+
+    let (_, eh_out) = b.emit_else_handle(
+        fr,
+        eb,
+        &[ElseArm {
+            atom: oob,
+            handler: hr,
+        }],
+        None,
+        &[],
+        &[arr_f],
+        sp,
+    )?;
+    // Parent RecordWith refills `st` with the resulting `xs`.
+    let (_, st2) = b.emit_prim(fr, PrimOp::RecordWith(f_xs), &[st, eh_out[0]], rec_f, sp)?;
+    b.set_region_results(fr, &[st2])?;
+
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    // Confirm the Perceus planner actually emitted `DismantleTake` + `Restitute` on `take_xs`.
+    let has_dismantle_take = m
+        .regions
+        .get(eb)
+        .into_iter()
+        .flat_map(|r| r.nodes.iter())
+        .any(|&nid| {
+            rc.node(nid).is_some_and(|n| {
+                n.pre
+                    .iter()
+                    .any(|op| matches!(op, RcOp::DismantleTake { dst, .. } if *dst == take_xs))
+            })
+        });
+    assert!(
+        has_dismantle_take,
+        "expected Perceus planner to emit DismantleTake in ElseBody"
+    );
+    let has_restitute = rc.region(hr).is_some_and(|rp| {
+        rp.entry_ops
+            .iter()
+            .any(|op| matches!(op, RcOp::Restitute { value, .. } if *value == take_xs))
+    });
+    assert!(
+        has_restitute,
+        "expected Perceus planner to emit Restitute on dismantled field"
+    );
+
+    let mp = plan_static_memory(&m, &rc)?;
+    let rep = verify_outcome_disjoint_plan(&m, &rc, Some(&mp))?;
+    // 2 verified edges: dismantled shell field `take_xs` + owned outer `Int` value `fp[1]`.
+    assert_eq!(rep.edges_verified, 2);
+
+    // Negative control 1: strip `DismantleTake` -> verifier MUST reject with `missing owned parent`.
+    let mut forged_rc = rc.clone();
+    if let Some(breg) = m.regions.get(eb) {
+        for &nid in &breg.nodes {
+            if let Some(n) = forged_rc.node_ops.get_mut(nid) {
+                n.pre.clear();
+            }
+        }
+    }
+    let err1 = verify_outcome_disjoint_plan(&m, &forged_rc, Some(&mp))
+        .expect_err("forged Restitute without DismantleTake must fail closed");
+    assert!(
+        matches!(
+            err1,
+            OutcomeDisjointVerifyError::InvalidRestitutionEdge { .. }
+        ),
+        "unexpected error: {err1:?}"
+    );
+
+    // Negative control 2: tamper failure tag on Restitute -> verifier MUST reject fail-closed.
+    let mut bad_tag_rc = rc;
+    if let Some(rp) = bad_tag_rc.regions.get_mut(hr) {
+        for op in &mut rp.entry_ops {
+            if let RcOp::Restitute { tag, .. } = op {
+                *tag = bad_atom;
+            }
+        }
+    }
+    let err2 = verify_outcome_disjoint_plan(&m, &bad_tag_rc, Some(&mp))
+        .expect_err("mismatched tag on dismantled Restitute must fail closed");
+    assert!(
+        matches!(
+            err2,
+            OutcomeDisjointVerifyError::InvalidRestitutionEdge { .. }
+        ),
+        "unexpected error: {err2:?}"
+    );
+    Ok(())
+}

@@ -166,22 +166,30 @@ fn verify_edge(
     if explicit_atom.is_some_and(|a| a != tag) {
         return Err(err(ctx.eh_nid, "explicit arm atom disagrees with tag"));
     }
-    let (v_parent, fwd_slot) =
-        resolve_parent(ctx, h_rid, value).ok_or_else(|| err(ctx.eh_nid, "missing owned parent"))?;
-    if has_dup_or_post_use(ctx, v_parent, fwd_slot) {
-        return Err(err(
-            ctx.eh_nid,
-            "parent duplicated or live after ElseHandle",
-        ));
-    }
-    let v_body = match fwd_slot {
-        Some(k) => *ctx
-            .module
-            .regions
-            .get(ctx.body)
-            .and_then(|r| r.params.get(k))
-            .ok_or_else(|| err(ctx.eh_nid, "slot OOB"))?,
-        None => v_parent,
+    let (v_parent, v_body) = if let Some((vp, fwd_slot)) = resolve_parent(ctx, h_rid, value) {
+        if has_dup_or_post_use(ctx, vp, fwd_slot) {
+            return Err(err(
+                ctx.eh_nid,
+                "parent duplicated or live after ElseHandle",
+            ));
+        }
+        let vb = match fwd_slot {
+            Some(k) => *ctx
+                .module
+                .regions
+                .get(ctx.body)
+                .and_then(|r| r.params.get(k))
+                .ok_or_else(|| err(ctx.eh_nid, "slot OOB"))?,
+            None => vp,
+        };
+        (vp, vb)
+    } else if let Some(agg) = find_dismantled_shell_agg(ctx, value) {
+        // §2.4.2 DismantleTake + §2.4.1 Restitute (`state with { xs = state.xs.set(...) else -> state.xs }`):
+        // `value` is the projection taken uniquely out of outer aggregate `agg` inside `ctx.body` and
+        // refilled on failure via `ShellRefill` (independently verified by `rc_verify_dismantle`).
+        (agg, value)
+    } else {
+        return Err(err(ctx.eh_nid, "missing owned parent"));
     };
     let call_slot = check_body_disjoint(ctx.module, ctx.rc, ctx.body, call_nid, v_body)
         .ok_or_else(|| err(call_nid, "body mutator not uniquely consuming"))?;
@@ -305,6 +313,30 @@ fn resolve_parent(
         .get(&ctx.eh_nid)
         .filter(|m| m.contains(&value))
         .map(|_| (value, None))
+}
+
+fn find_dismantled_shell_agg(ctx: &VerifyCtx<'_>, value: ValueId) -> Option<ValueId> {
+    let breg = ctx.module.regions.get(ctx.body)?;
+    for &bnid in &breg.nodes {
+        let Some(nops) = ctx.rc.node(bnid) else {
+            continue;
+        };
+        for &op in &nops.pre {
+            if let RcOp::DismantleTake { agg, dst, .. } = op
+                && dst == value
+                && ctx
+                    .module
+                    .values
+                    .get(agg)
+                    .is_some_and(|d| d.region != ctx.body)
+                && !ctx.rc.moved_outer_values(ctx.eh_nid).contains(&agg)
+                && !ctx.eh_inputs.contains(&agg)
+            {
+                return Some(agg);
+            }
+        }
+    }
+    None
 }
 
 fn is_duped(rc: &ModuleRcPlan, nid: NodeId, v: ValueId) -> bool {
