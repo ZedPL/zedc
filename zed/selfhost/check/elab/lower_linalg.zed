@@ -7,9 +7,13 @@ import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
 import resolve.model.{DefId};
 import span.types.{Span};
 import types.arena_node.{TypeArena, TypeId, arena_get};
+import zir.builder.{ParamSpec, builder_add_function, param_spec_new};
+import zir.facts.{EdgeFact, edge_fact_unknown};
 import zir.ir_ids.{FuncId};
-import zir.linalg_ad_meta.{ZirLinalgOp, ZirLinalgTag, ZirStructuredKind};
-import check.elab.lower_expr_step.{ZirLowerer};
+import zir.layout.core.{OptSwizzle};
+import zir.linalg_ad_meta.{OptZirLayout, ZirLinalgOp, ZirLinalgTag, ZirStructuredKind};
+import zir.ir.{zir_edge_fact};
+import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_apply, zir_set_region_results};
 import check.s4_core.typed_unit.{typed_def_type};
 
 /// Bijective constant map from structured matrix `alg_tag` atom names to `ZirStructuredKind`.
@@ -19,6 +23,11 @@ local STRUCTURED_KIND_BY_NAME = {
   "lowerTriangular" <-> #lowerTriangular,
   "symmetric" <-> #symmetric,
 };
+
+/// Static dense-matmul specialization metadata at a call site (`m`, `k`, `n`, and optional layout).
+///
+/// Mirrors `crates/zed-check/src/ad/wire.rs::LinalgCallSite`.
+struct LinalgCallSpec { m: int | #none, k: int | #none, n: int | #none, layout: OptZirLayout }
 
 /// Returns `true` iff [tid] is a 1D `f64` vector `[f64]`.
 local is_f64_vec(arena: TypeArena, tid: TypeId) -> bool = match arena_get(arena, tid) {
@@ -46,16 +55,47 @@ local structured_kind_of(arena: TypeArena, interner: StringInterner, tid: TypeId
     initial .found: ZirStructuredKind | #none = #none;
     while i < rec.fields.len && found is #none;
     f = rec.fields[i];
-    found' = if (interner_resolve(interner, SymId(raw: f.name)) else #none -> "") == "alg_tag" {
+    fname = match interner_resolve(interner, SymId(raw: f.name)) { #none -> "", s -> s };
+    found' = if fname == "alg_tag" {
       match arena_get(arena, f.ty) {
-        #atom(sym_raw) -> STRUCTURED_KIND_BY_NAME[interner_resolve(interner, SymId(raw: sym_raw))
-          else #none -> ""]
-          else #notFound -> #none,
+        #atom(sym_raw) -> match interner_resolve(interner, SymId(raw: sym_raw)) {
+          #none -> #none,
+          tag_s -> match STRUCTURED_KIND_BY_NAME.get(tag_s) { #notFound -> #none, k -> k },
+        },
         _ -> #none,
       }
     } else { #none };
   }.found,
   _ -> #none,
+};
+
+/// Resolves the `(dimensionMismatch, singularMatrix)` error-atom symbol pair from [interner].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_linalg.rs::linalg_error_atoms`.
+linalg_error_atoms(interner: StringInterner) -> (SymId, SymId) {
+  dim_a = match interner_get(interner, "dimensionMismatch") { #none -> SymId(raw: 0), s -> s };
+  sng_a = match interner_get(interner, "singularMatrix") { #none -> SymId(raw: 0), s -> s };
+  (dim_a, sng_a)
+}
+
+/// Looks up a recorded [ZirLinalgTag] for [fid] inside [tags], or `#none`.
+linalg_tag_of(tags: [ZirLinalgTag], fid: FuncId) -> ZirLinalgTag | #none = loop i {
+  initial .found: ZirLinalgTag | #none = #none;
+  while i < tags.len && found is #none;
+  t = tags[i];
+  if t.func == fid {
+    found' = t;
+  };
+}.found;
+
+/// Returns the expected parameter arity of a classified [ZirLinalgOp].
+linalg_op_arity(op: ZirLinalgOp) -> int = match op { #inv -> 1, _ -> 2 };
+
+/// Returns `true` iff [op] dispatches through a structured-matrix kernel.
+linalg_op_is_structured(op: ZirLinalgOp) -> bool = match op {
+  #matmulStructured(_, _, _) -> true,
+  #matvecStructured(_, _) -> true,
+  _ -> false,
 };
 
 /// Classifies a prelude linear-algebra function `(fn_name, params)` into its `ZirLinalgOp`, or `#none`.
@@ -98,6 +138,16 @@ classify_prelude_linalg_op(
   if is_f64_mat(arena, p0) then #inv else #none
 } else { #none };
 
+/// Specializes a dense `matmul` [ZirLinalgOp] with static `(m, k, n)` dimensions and optional layout swizzle.
+specialize_dense_matmul_op(op: ZirLinalgOp, m: int, k: int, n: int, layout: OptZirLayout) -> ZirLinalgOp
+  | #none = match op {
+  #matmulDense(_, _, _, _) -> {
+    sw: OptSwizzle = match layout { #none -> #none, #some(l) -> l.swizzle };
+    #matmulDense(#some(m), #some(k), #some(n), sw)
+  },
+  _ -> #none,
+};
+
 /// Tags a trusted embedded-prelude linear-algebra function with `ZirLinalgTag` on `ctx.builder.module`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_linalg.rs::record_decl_linalg_tag`.
@@ -124,11 +174,7 @@ record_decl_linalg_tag(
           ) {
             #none -> ctx,
             op -> {
-              dim_a = match interner_get(ctx.interner, "dimensionMismatch") {
-                #none -> SymId(raw: 0),
-                s -> s,
-              };
-              sng_a = match interner_get(ctx.interner, "singularMatrix") { #none -> SymId(raw: 0), s -> s };
+              (dim_a, sng_a) = linalg_error_atoms(ctx.interner);
               tag = ZirLinalgTag(
                 func: fid,
                 op:,
@@ -146,5 +192,68 @@ record_decl_linalg_tag(
         },
       },
     }
+  },
+};
+
+/// Synthesizes a thin specialized forwarding `FuncId` when [fid] is a tagged dense `matmul` with static
+/// `(m, k, n)` dimensions and optional layout metadata.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_linalg.rs::maybe_specialize_linalg_call`.
+maybe_specialize_linalg_call(
+  ctx: ZirLowerer,
+  fid: FuncId,
+  spec: LinalgCallSpec,
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, FuncId) = match spec.m {
+  #none -> (ctx, fid),
+  m -> match spec.k {
+    #none -> (ctx, fid),
+    k -> match spec.n {
+      #none -> (ctx, fid),
+      n -> match linalg_tag_of(ctx.builder.module.linalg_tags, fid) {
+        #none -> (ctx, fid),
+        base_tag -> match specialize_dense_matmul_op(base_tag.op, m, k, n, spec.layout) {
+          #none -> (ctx, fid),
+          spec_op -> if fid < 0 || fid >= ctx.builder.module.funcs.len { (ctx, fid) } else {
+            fdef = ctx.builder.module.funcs[fid];
+            if fdef.body < 0 || fdef.body >= ctx.builder.module.regions.len { (ctx, fid) } else {
+              reg = ctx.builder.module.regions[fdef.body];
+              if reg.params.len != 2 { (ctx, fid) } else {
+                specs = loop i {
+                  initial .out: [ParamSpec] = [];
+                  while i < reg.params.len;
+                  ef = match zir_edge_fact(ctx.builder.module, reg.params[i]) {
+                    #none -> edge_fact_unknown(),
+                    #some(f) -> f,
+                  };
+                  out' = out.push(param_spec_new(ef));
+                }.out;
+                (c1, spec_body, p_vids) = zir_create_region(ctx, #function, specs);
+                (c2, call_res) = zir_emit_apply(c1, spec_body, #direct(fid), p_vids, ret_fact, span);
+                c3 = zir_set_region_results(c2, spec_body, [call_res]);
+                match builder_add_function(c3.builder, fdef.name, spec_body, false, span) {
+                  #err(_) -> (c3, fid),
+                  (b4, spec_fid) -> {
+                    tag = ZirLinalgTag(
+                      func: spec_fid,
+                      op: spec_op,
+                      layout: spec.layout,
+                      dim_mismatch_atom: base_tag.dim_mismatch_atom,
+                      singular_atom: base_tag.singular_atom,
+                    );
+                    m4 = b4.module;
+                    c4 = c3 with {
+                      builder = b4 with { module = m4 with { linalg_tags = m4.linalg_tags.push(tag) } },
+                    };
+                    (c4, spec_fid)
+                  },
+                }
+              }
+            }
+          },
+        },
+      },
+    },
   },
 };

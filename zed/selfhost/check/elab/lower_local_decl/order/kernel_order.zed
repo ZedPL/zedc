@@ -1,9 +1,11 @@
-//! Dependency-ordered statement chunk scheduling for `KernelLowerer` blocks and raw argument source ordering.
+//! Single-pass `O(V + E)` intra-block local-function ordering, SCC cycle classification, and punned argument
+//! source construction for `KernelLowerer`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs
 
 import ds.graph.{digraph_from_edges};
 import ds.id.{NodeId};
+import ds.scc.{tarjan_scc};
 import ds.topo.{topo_sort};
 import resolve.lookup.{ResolvedUnit};
 import resolve.model.{DefId};
@@ -14,6 +16,93 @@ import check.elab.{ArgPun, ArgSource};
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
 import check.s4_core.ast_walk.{resolved_decl_def};
 import check.s4_core.typed_unit.{TypedUnit};
+
+/// Synthetic local-function symbol bitmask (`0x8000_0000`) tagging local `DefId`-backed binders.
+local LOCAL_FN_SYM_BIT = 2147483648;
+
+/// Diagnostic message emitted when a non-function statement participates in a cycle with a local function.
+MSG_KERNEL_STMT_FN_CYCLE = "local function cycle interleaves non-function statement";
+
+/// Classification of one intra-block SCC component during kernel block chunk ordering.
+///
+/// ## Variants
+/// - [#single]: Single statement index `idx` emitted in place.
+/// - [#mutualFns]: Mutually recursive cycle of local function statement indices (sorted ascending).
+/// - [#stmtFnCycle]: Invalid cycle mixing a non-function statement with a local function.
+type KBlockSccKind = #single(int) | #mutualFns([int]) | #stmtFnCycle([int]);
+
+/// Returns `true` when [sym_raw] carries the synthetic `DefId` tag bit (`0x8000_0000`).
+is_local_fn_synth_sym(sym_raw: int) -> bool = sym_raw >= LOCAL_FN_SYM_BIT;
+
+/// Extracts the underlying `DefId` raw value from a tagged synthetic local-function symbol.
+local_fn_synth_def_raw(sym_raw: int) -> int = if sym_raw >= LOCAL_FN_SYM_BIT {
+  sym_raw - LOCAL_FN_SYM_BIT
+} else { sym_raw };
+
+/// Returns `true` when any directed edge `(src -> dst)` in [edges] is a forward reference (`dst > src`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs::order_kblock_chunks`
+/// forward-edge fast-path check.
+has_forward_dep_edge(edges: [(NodeId, NodeId)]) -> bool = loop i {
+  initial .found = false;
+  while i < edges.len && !found;
+  (src, dst) = edges[i];
+  if dst.raw > src.raw {
+    found' = true;
+  };
+}.found;
+
+/// Inserts [val] into a sorted ascending `[int]` array (`O(k)` per small SCC).
+local insert_sorted_int(xs: [int], val: int) -> [int] {
+  st = loop i {
+    initial .out: [int] = [];
+    initial .placed = false;
+    while i < xs.len;
+    cur = xs[i];
+    if !placed && val < cur {
+      out' = out.push(val).push(cur);
+      placed' = true;
+    } else {
+      out*.push(cur);
+    };
+  };
+  if st.placed { st.out } else { st.out.push(val) }
+}
+
+/// Classifies all Tarjan SCCs over a block's statement dependency graph (`n` statements, [edges]) given
+/// [is_fn_stmt] (`is_fn_stmt[i] == true` iff statement `i` is a local function declaration).
+///
+/// Mirrors `kernel_stmt_cycle_error` + `emit_kmutual_fn_scc` dispatch in `kernel_order.rs`.
+classify_kblock_sccs(n: int, edges: [(NodeId, NodeId)], is_fn_stmt: [bool]) -> [KBlockSccKind] {
+  if n <= 0 { [] } else {
+    scc = tarjan_scc(digraph_from_edges(n, edges));
+    loop c {
+      initial .out: [KBlockSccKind] = [];
+      while c < scc.components.len;
+      comp = scc.components[c];
+      if comp.len == 1 {
+        out*.push(#single(comp[0].raw));
+      } else if comp.len > 1 {
+        info = loop j {
+          initial .sorted: [int] = [];
+          initial .has_non_fn = false;
+          while j < comp.len;
+          idx = comp[j].raw;
+          sorted' = insert_sorted_int(sorted, idx);
+          is_fn = if idx >= 0 && idx < is_fn_stmt.len { is_fn_stmt[idx] } else { false };
+          if !is_fn {
+            has_non_fn' = true;
+          };
+        };
+        if info.has_non_fn {
+          out*.push(#stmtFnCycle(info.sorted));
+        } else {
+          out*.push(#mutualFns(info.sorted));
+        };
+      };
+    }.out
+  }
+}
 
 /// Orders block statements [stmts] into dependency-respecting evaluation indices using Kahn's algorithm while
 /// preserving source order among independent statements (`O((V + E) log V)`).
@@ -37,7 +126,10 @@ order_kblock_chunks(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, stm
       #ok(ord) -> loop i {
         initial .out: [StmtId] = [];
         while i < ord.len;
-        out*.push(stmts[ord[i].raw] else #outOfBounds -> -1);
+        idx = ord[i].raw;
+        if idx >= 0 && idx < stmts.len {
+          out*.push(stmts[idx]);
+        };
       }.out,
       #cycle(_) -> stmts,
     }
@@ -87,17 +179,22 @@ local add_dep_edges(dst: int, refs: [DefId], owners: Map(int, int), edges: [(Nod
   initial .es = edges;
   initial seen: Set(int) = Set();
   while j < refs.len;
-  src = owners.get(refs[j].raw) else #notFound -> -1;
-  if src >= 0 && src < dst && !seen.contains(src) {
+  src = owners.get(refs[j].raw);
+  if src is not #notFound && src >= 0 && src < dst && !seen.contains(src) {
     seen*.insert(src);
     es*.push((NodeId(raw: src), NodeId(raw: dst)));
   };
 }.es;
 
-/// Converts raw call arguments into written-order `[ArgSource]` without signature reordering.
+/// Converts raw call arguments into written-order `[ArgSource]` tagged with exact `PunSite` offsets.
 ///
-/// Mirrors `raw_karg_sources`.
-raw_karg_sources(call_id: ExprId, receiver: ExprId | #none, args: [CallArg]) -> [ArgSource] {
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/kernel_order.rs::raw_karg_sources`.
+raw_karg_sources_offset(
+  call_id: ExprId,
+  arg_offset: int,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] {
   s0: [ArgSource] = match receiver { #none -> [], r -> [#expr(r)] };
   loop idx {
     initial .out = s0;
@@ -106,9 +203,18 @@ raw_karg_sources(call_id: ExprId, receiver: ExprId | #none, args: [CallArg]) -> 
     out' = match a.value {
       #none -> match a.label {
         #none -> out,
-        sym -> out.push(#pun(ArgPun(sym:, span: a.span, site: #callArg(call_id, idx)))),
+        sym -> out.push(#pun(ArgPun(sym:, span: a.span, site: #callArg(call_id, arg_offset + idx)))),
       },
       ve -> out.push(#expr(ve)),
     };
   }.out
 }
+
+/// Converts raw call arguments into written-order `[ArgSource]` without signature reordering.
+///
+/// Mirrors `raw_karg_sources`.
+raw_karg_sources(
+  call_id: ExprId,
+  receiver: ExprId | #none,
+  args: [CallArg],
+) -> [ArgSource] = raw_karg_sources_offset(call_id, 0, receiver, args);
