@@ -135,15 +135,25 @@ fn verify_append_only_str(
 ) -> bool {
     let mut tracked = FastHashSet::default();
     tracked.insert(acc_param);
-    verify_str_region(module, region, &mut tracked, acc_res).is_some_and(|c| c > 0)
+    let Some((appends, Some(ri))) = verify_str_region_once(module, region, &mut tracked) else {
+        return false;
+    };
+    appends > 0
+        && module
+            .regions
+            .get(region)
+            .and_then(|r| r.results.get(ri))
+            .copied()
+            == Some(acc_res)
 }
 
-fn verify_str_region(
+/// Verifies `region` in a single `O(|region|)` pass (visiting every node and nested
+/// `Gamma` branch at most once) and returns `(append_count, unique_tracked_result_idx)`.
+fn verify_str_region_once(
     module: &ZirModule,
     region: RegionId,
     tracked: &mut FastHashSet<ValueId>,
-    acc_res: ValueId,
-) -> Option<u32> {
+) -> Option<(u32, Option<usize>)> {
     let mut appends = 0_u32;
     let nodes = module
         .regions
@@ -186,13 +196,25 @@ fn verify_str_region(
             None => {}
         }
     }
-    let tracked_results = module.regions.get(region).map_or(0, |r| {
-        r.results
-            .iter()
-            .filter(|&&rv| tracked.contains(&rv))
-            .count()
-    });
-    (tracked_results == 1 && tracked.contains(&acc_res)).then_some(appends)
+    let mut hit: Option<usize> = None;
+    for (ri, &rv) in module
+        .regions
+        .get(region)
+        .map_or(&[][..], |r| r.results.as_slice())
+        .iter()
+        .enumerate()
+    {
+        if tracked.contains(&rv) {
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some(ri);
+        }
+    }
+    if hit.is_none() && appends > 0 {
+        return None;
+    }
+    Some((appends, hit))
 }
 
 fn verify_str_gamma(
@@ -203,35 +225,14 @@ fn verify_str_gamma(
     let brs = module.gamma_branches(branches).unwrap_or(&[]);
     let mut total = 0_u32;
     let mut out_idx: Option<usize> = None;
-    for &br in brs {
-        let bres = module
-            .regions
-            .get(br)
-            .map_or(&[][..], |r| r.results.as_slice());
-        let mut br_hit = None;
-        for (ri, &rv) in bres.iter().enumerate() {
-            if outer_tracked.contains(&rv) {
-                br_hit = Some(ri);
-                break;
-            }
-            let mut local = outer_tracked.clone();
-            if let Some(c) = verify_str_region(module, br, &mut local, rv)
-                && c > 0
-            {
-                total = total.saturating_add(c);
-                br_hit = Some(ri);
-                break;
-            }
-        }
-        match (br_hit, out_idx) {
-            (Some(ri), None) => out_idx = Some(ri),
-            (Some(ri), Some(prev)) if ri == prev => {}
-            (None, None) => {
-                if region_uses_any(module, br, outer_tracked) {
-                    return None;
-                }
-            }
-            _ => return None,
+    for (idx, &br) in brs.iter().enumerate() {
+        let mut local = outer_tracked.clone();
+        let (c, br_hit) = verify_str_region_once(module, br, &mut local)?;
+        total = total.saturating_add(c);
+        if idx == 0 {
+            out_idx = br_hit;
+        } else if br_hit != out_idx {
+            return None;
         }
     }
     Some((total, out_idx))
