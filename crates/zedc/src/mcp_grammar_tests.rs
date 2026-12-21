@@ -10,8 +10,8 @@ use serde_json::Value;
 use crate::mcp_access_notice::{CLAUDE_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
     AUTHORING_PROMPT, CLI_REFERENCE, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX,
-    URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
-    URI_GRAMMAR_SYNTAX, render_full_grammar,
+    STYLE_GUIDE, URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
+    URI_GRAMMAR_SYNTAX, URI_STYLE_GUIDE, render_full_grammar,
 };
 use crate::protocol_commands::serve_mcp_io;
 
@@ -379,4 +379,97 @@ fn cli_reference_exact_defaults_and_mcp_error_branches_covered() {
             > 20
     );
     assert_eq!(resps[8]["result"]["isError"].as_bool(), Some(true));
+}
+
+#[test]
+fn mcp_exposes_style_guide_resource_prompt_and_drilldown_links() {
+    assert!(STYLE_GUIDE.lines().count() <= 495);
+    assert!(!STYLE_GUIDE.to_ascii_lowercase().contains("zedlang"));
+    for needle in [
+        "docs/ZED_STYLE_GUIDE.md",
+        URI_STYLE_GUIDE,
+        "zed-style-guide",
+        "Resource Drill-Down Directive",
+        "zed/grammar/{notation,lexical,syntax}.peg",
+        "docs/CLI_REFERENCE.md",
+    ] {
+        assert!(
+            AUTHORING_PROMPT.contains(needle),
+            "AUTHORING_PROMPT missing `{needle}`"
+        );
+    }
+    for topic in [
+        "K <-> V",
+        ".inv",
+        "x*.method()",
+        ".where(",
+        "struct ... grammar",
+        "else #",
+        "RC == 1",
+        "IntervalSet",
+        "with units(",
+        "make-no-mistakes",
+        "<= 500",
+        ">= 95.0%",
+        "normative-docstring--commenting-standard",
+    ] {
+        assert!(
+            STYLE_GUIDE.contains(topic),
+            "docs/ZED_STYLE_GUIDE.md missing `{topic}`"
+        );
+    }
+
+    let reqs = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{{"uri":"{URI_STYLE_GUIDE}"}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"zed-style-guide"}}"#
+            .to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"zed-style-guide","arguments":{"section":"Perceus"}}}"#
+            .to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"zed-style-guide","arguments":{"section":"NoSuchStyleSection"}}}"#
+            .to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"skill_prompt","arguments":{"full":false}}}"#
+            .to_owned(),
+    ];
+    let resps = run_mcp(&reqs);
+    assert_eq!(resps.len(), reqs.len());
+
+    let uris: Vec<&str> = resps[0]["result"]["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(uris.contains(&URI_STYLE_GUIDE));
+    assert_eq!(
+        resps[1]["result"]["contents"][0]["text"].as_str().unwrap(),
+        STYLE_GUIDE
+    );
+    let prompts: Vec<&str> = resps[2]["result"]["prompts"]
+        .as_array()
+        .expect("prompts")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(prompts.contains(&"zed-style-guide"));
+    assert_eq!(
+        resps[3]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap(),
+        prepend_access_notice(STYLE_GUIDE)
+    );
+    assert!(
+        resps[4]["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RC == 1")
+    );
+    assert_eq!(resps[5]["error"]["code"].as_i64(), Some(-32602));
+    let tool_json: Value =
+        serde_json::from_str(resps[6]["result"]["content"][0]["text"].as_str().unwrap())
+            .expect("skill_prompt json");
+    assert_eq!(tool_json["style_guide_uri"].as_str(), Some(URI_STYLE_GUIDE));
 }

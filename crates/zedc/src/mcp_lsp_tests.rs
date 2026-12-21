@@ -141,7 +141,7 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
 
     // resources/list has authoring + CLI reference + 4 grammar resources + index + every EMBEDDED_SKILLS topic
     let resources = resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 7 + EMBEDDED_SKILLS.len());
+    assert_eq!(resources.len(), 8 + EMBEDDED_SKILLS.len());
 
     let prompt_txt = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
     let expected_prompt = prepend_access_notice(AUTHORING_PROMPT);
@@ -158,7 +158,7 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
 
     // prompts/list + prompts/get
     let prompts = resps[6]["result"]["prompts"].as_array().unwrap();
-    assert_eq!(prompts.len(), 5);
+    assert_eq!(prompts.len(), 6);
     let p_txt = |idx: usize| {
         resps[idx]["result"]["messages"][0]["content"]["text"]
             .as_str()

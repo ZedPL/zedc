@@ -150,7 +150,7 @@ fn write_core_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "skill_prompt",
-        "Return version-pinned Zed authoring & durable engineering prompt (linking `zed://grammar/full`, DAG architecture, <=500 LOC, DRY, coverage, 1x->8x O(n log n) PMU scaling, and Markdown docstrings) or a specific embedded skill topic/section.",
+        "Return version-pinned Zed authoring summary & index (linking `zed://docs/style-guide`, `zed://grammar/full`, `zed://docs/cli-reference`, DAG architecture, <=500 LOC, DRY, coverage, 1x->8x O(n log n) PMU scaling, and Markdown docstrings) or a specific embedded skill topic/section.",
         &[
             ("topic", "string", "Optional embedded skill topic id."),
             ("section", "string", "Optional `##` section heading filter."),
