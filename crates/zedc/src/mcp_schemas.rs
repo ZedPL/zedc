@@ -229,6 +229,65 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
         )],
         &["query"],
     );
+    write_tool_schema(
+        w,
+        "lsp_ast_match",
+        "Typed structural AST pattern & type-signature search across the workspace (`zed/astSearch`, Ch. VI.6).",
+        &[
+            (
+                "pattern",
+                "string",
+                "Zed AST pattern with self-delimited `${...}` metavariables (unique `$sym` names).",
+            ),
+            (
+                "signature",
+                "string",
+                "Zed type-signature pattern (e.g. `($T, int) -> $R`).",
+            ),
+            (
+                "kind",
+                "string",
+                "Root: auto|expr|stmt|stmts|decl|type|pat|arm|else_arm|annot|unit|signature.",
+            ),
+            (
+                "slots",
+                "object",
+                "Per-slot constraints keyed by `$sym` (kind, in, not_in, regex, type, type_mode, has_annot, lacks_annot, pure, primed, has_payload, dot_exposed, if_style).",
+            ),
+            (
+                "where",
+                "array",
+                "Cross-slot relations (`same_symbol`, `same_ast`, `same_def`, `same_type`, `subtype`, `disjoint_type`, `overlaps_type`, `in_scope_of`, and `not_*`).",
+            ),
+            (
+                "root",
+                "string",
+                "Optional confined workspace root directory.",
+            ),
+            ("globs", "array", "Optional workspace-relative path globs."),
+            (
+                "files",
+                "array",
+                "Optional explicit file paths or file:// URIs.",
+            ),
+            (
+                "max_matches",
+                "integer",
+                "Maximum matches returned (default 1000).",
+            ),
+            (
+                "include_types",
+                "boolean",
+                "Attach resolved `inferred_type` on captures.",
+            ),
+            (
+                "include_defs",
+                "boolean",
+                "Attach resolved `def_location` on symbol captures.",
+            ),
+        ],
+        &[],
+    );
 }
 
 fn write_lsp_edit_tools(w: &mut JsonWriter) {

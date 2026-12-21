@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::lsp_commands::LspServer;
+use crate::lsp_json::{read_lsp_frame, write_lsp_frame};
+use anyhow::Result;
+use std::io::{BufRead, Write};
 use zed_diag::{DiagDoc, Severity};
 use zed_driver::JsonWriter;
 use zed_span::FileId;
@@ -163,6 +167,7 @@ pub(crate) fn build_initialize_response(id: &RpcId, default_max_width: usize) ->
     w.field_usize("defaultMaxWidth", default_max_width);
     w.end_obj();
     write_live_evolve_experimental(&mut w);
+    crate::lsp_ast_match::write_ast_search_experimental(&mut w);
     w.end_obj();
     w.end_obj();
     w.begin_field_obj("serverInfo");
@@ -228,4 +233,39 @@ pub(crate) fn build_reflow_comment_response(
     w.end_obj();
     w.end_obj();
     w.finish()
+}
+
+/// Runs the stdio LSP framing loop; returns `Ok(true)` on clean exit.
+pub(crate) fn serve_lsp_io(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    max_width: usize,
+    mode: SyntaxMode,
+    once: bool,
+    enable_live_patch: bool,
+) -> Result<bool> {
+    let mut server = LspServer::new(max_width, mode);
+    if enable_live_patch {
+        server.enable_live_patch();
+    }
+    loop {
+        let payload = match read_lsp_frame(reader) {
+            Ok(Some(body)) => body,
+            Ok(None) => return Ok(true),
+            Err(err) => {
+                let e = json_rpc_error(&RpcId::Null, -32700, &err.to_string());
+                let _ = write_lsp_frame(writer, &e);
+                return Ok(false);
+            }
+        };
+        if let Some(resp) = server.handle_message(&payload) {
+            write_lsp_frame(writer, &resp)?;
+        }
+        for notif in server.drain_notifications() {
+            write_lsp_frame(writer, &notif)?;
+        }
+        if server.exited || once {
+            return Ok(!server.exited || server.shutdown_requested);
+        }
+    }
 }

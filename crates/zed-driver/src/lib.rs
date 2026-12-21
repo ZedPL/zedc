@@ -33,6 +33,7 @@ mod agent_targets_triples;
 pub mod agent_view;
 pub mod analyzer_plugin;
 mod analyzer_plugin_meta;
+pub mod ast_match;
 mod codec_eval;
 pub mod compile_dag_budget;
 mod dbsp_eval;

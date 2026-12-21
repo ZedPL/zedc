@@ -88,10 +88,10 @@ pub(crate) struct QueryArgs {
     #[arg(long = "type", value_name = "SIG", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "by_hash", "duplicates", "holes"])]
     pub(crate) type_sig: Option<String>,
     /// Restrict `--type` matches to pure declarations (`!readsExternal && !writesExternal`).
-    #[arg(long = "pure", requires = "type_sig")]
+    #[arg(long = "pure")]
     pub(crate) pure_only: bool,
     /// Restrict `--type` matches to declarations without external writes (`!writesExternal`).
-    #[arg(long = "no-writes", requires = "type_sig")]
+    #[arg(long = "no-writes")]
     pub(crate) no_writes: bool,
     /// Lookup declarations matching an α-invariant ZIR/AST BLAKE3 hex prefix.
     #[arg(long = "by-hash", value_name = "HEX", conflicts_with_all = ["refs", "calls", "uses_port", "handle", "type_sig", "duplicates", "holes"])]

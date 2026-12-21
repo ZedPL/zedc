@@ -30,6 +30,10 @@ mod incremental_cmd;
 mod info_and_test;
 mod inspect_commands;
 mod live_debug_commands;
+mod lsp_ast_match;
+mod lsp_ast_match_parse;
+#[cfg(test)]
+mod lsp_ast_match_tests;
 mod lsp_commands;
 mod lsp_diagnostics;
 mod lsp_framing;

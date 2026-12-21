@@ -132,6 +132,12 @@ impl LspWorkspaceSession {
         self.by_uri.get(uri).map(|&i| self.units[i].source.as_str())
     }
 
+    /// Borrows the cached compiled unit of an open workspace unit.
+    #[must_use]
+    pub fn unit_compiled(&self, uri: &str) -> Option<&CompiledUnit> {
+        self.by_uri.get(uri).map(|&i| &self.units[i].compiled)
+    }
+
     /// Rebuilds the cross-file overlay span index of `uri` using current open unit buffers.
     pub fn refresh_unit_overlay(&mut self, uri: &str) -> bool {
         let Some(&idx) = self.by_uri.get(uri) else {

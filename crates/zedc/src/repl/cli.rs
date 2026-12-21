@@ -3,6 +3,7 @@
 use crate::bench_cmd::{BenchArgs, TestBenchOptions, cmd_bench};
 use crate::diff_commands::{DiffExtraOptions, cmd_diff_with_options};
 use crate::info_and_test::{CacheOptions, GardelTestOptions, HardeningOptions, PropertyOptions};
+use crate::lsp_ast_match::{AstMatchQueryOptions, cmd_ast_match_query};
 use crate::trace_commands::{TraceArgs, cmd_trace};
 use crate::{Cli, Command, ToolingCommand, command_wants_json, normalize_top_level_format_args};
 use anyhow::Result;
@@ -33,7 +34,10 @@ fn execute(json: &mut bool) -> Result<String> {
             ))
         })
         .mut_subcommand("diff", DiffExtraOptions::augment_args)
-        .mut_subcommand("doc", CacheOptions::augment_args);
+        .mut_subcommand("doc", CacheOptions::augment_args)
+        .mut_subcommand("query", |c| {
+            AstMatchQueryOptions::augment_args(c).mut_arg("file", |a| a.required(false))
+        });
     let matches = command.get_matches_from(normalize_top_level_format_args(std::env::args_os()));
     if let Some(args) = matches.subcommand_matches("repl") {
         let opts: super::ReplArgs = parsed(args);
@@ -49,6 +53,17 @@ fn execute(json: &mut bool) -> Result<String> {
         let opts: TraceArgs = parsed(args);
         *json = opts.json;
         return cmd_trace(opts);
+    }
+    if let Some(q) = matches.subcommand_matches("query") {
+        let opts: AstMatchQueryOptions = parsed(q);
+        if opts.ast_match.is_some() || opts.sig_match.is_some() {
+            *json = q.get_flag("json");
+            let file = q.get_one::<std::path::PathBuf>("file").cloned();
+            let pure_only = q.get_flag("pure_only");
+            let no_writes = q.get_flag("no_writes");
+            let dot_assign = q.get_flag("dot_assign");
+            return cmd_ast_match_query(opts, file, pure_only, no_writes, dot_assign, *json);
+        }
     }
     let cli = parsed::<Cli>(&matches);
     *json = command_wants_json(&cli.command);

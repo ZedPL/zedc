@@ -120,6 +120,7 @@ impl McpLspBridge {
             "lsp_references" => self.tool_references(args),
             "lsp_code_actions" => self.tool_code_actions(args),
             "lsp_rename_preview" => self.tool_rename_preview(args),
+            "lsp_ast_match" => crate::lsp_ast_match::handle_mcp_ast_match(self, args),
             _ => bail!("unknown MCP tool `{tool}`"),
         }
     }

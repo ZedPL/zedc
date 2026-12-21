@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -17,7 +17,7 @@ use crate::lsp_diagnostics::{
     build_publish_diagnostics_notification, build_pull_diagnostics_response,
     build_reflow_comment_response,
 };
-use crate::lsp_json::{JsonVal, LineIndex, RpcId, parse_json, read_lsp_frame, write_lsp_frame};
+use crate::lsp_json::{JsonVal, LineIndex, RpcId, parse_json};
 use crate::lsp_session_rpc::{
     dispatch_session_request, extract_position, json_rpc_error, json_rpc_null_result,
 };
@@ -85,8 +85,8 @@ pub struct LspServer {
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
-    shutdown_requested: bool,
-    exited: bool,
+    pub(crate) shutdown_requested: bool,
+    pub(crate) exited: bool,
 }
 
 impl LspServer {
@@ -124,6 +124,10 @@ impl LspServer {
     pub fn session_mut(&mut self) -> &mut LspWorkspaceSession {
         &mut self.session
     }
+    /// Borrows open in-memory document overlays (`uri -> text`).
+    pub(crate) fn open_docs(&self) -> &FastHashMap<String, String> {
+        &self.st.docs
+    }
 
     /// Drains queued server-to-client JSON-RPC notifications (e.g. `publishDiagnostics`).
     pub fn drain_notifications(&mut self) -> Vec<String> {
@@ -160,6 +164,16 @@ impl LspServer {
                 }
             }
             return Some(build_initialize_response(&req_id, self.default_max_width));
+        }
+        if method == "zed/astSearch" {
+            return Some(crate::lsp_ast_match::handle_lsp_ast_search(
+                &mut self.session,
+                &self.st.docs,
+                &self.st.workspace_roots,
+                &req_id,
+                params,
+                self.syntax_mode,
+            ));
         }
         self.ensure_request_doc_loaded(params);
         self.flush_dirty(Self::request_doc_uri(params));
@@ -464,37 +478,4 @@ impl LspServer {
     }
 }
 
-/// Runs the stdio LSP framing loop; returns `Ok(true)` on clean exit.
-pub(crate) fn serve_lsp_io(
-    reader: &mut dyn BufRead,
-    writer: &mut dyn Write,
-    max_width: usize,
-    mode: SyntaxMode,
-    once: bool,
-    enable_live_patch: bool,
-) -> Result<bool> {
-    let mut server = LspServer::new(max_width, mode);
-    if enable_live_patch {
-        server.enable_live_patch();
-    }
-    loop {
-        let payload = match read_lsp_frame(reader) {
-            Ok(Some(body)) => body,
-            Ok(None) => return Ok(true),
-            Err(err) => {
-                let e = json_rpc_error(&RpcId::Null, -32700, &err.to_string());
-                let _ = write_lsp_frame(writer, &e);
-                return Ok(false);
-            }
-        };
-        if let Some(resp) = server.handle_message(&payload) {
-            write_lsp_frame(writer, &resp)?;
-        }
-        for notif in server.drain_notifications() {
-            write_lsp_frame(writer, &notif)?;
-        }
-        if server.exited || once {
-            return Ok(!server.exited || server.shutdown_requested);
-        }
-    }
-}
+pub(crate) use crate::lsp_diagnostics::serve_lsp_io;

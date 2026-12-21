@@ -83,7 +83,7 @@ fn mcp_lifecycle_capabilities_notifications_ping_and_tools_list() {
     // tools/list advertises all 19 tools (6 core + 1 skill_prompt + 12 lsp_*)
     let tools = resps[2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    let expected_tools = "dev explain skills ports cover patch_apply skill_prompt lsp_diagnostics lsp_hover lsp_definition lsp_references lsp_document_symbols lsp_workspace_symbols lsp_completions lsp_inlay_hints lsp_code_actions lsp_rename_preview lsp_format lsp_semantic_tokens";
+    let expected_tools = "dev explain skills ports cover patch_apply skill_prompt lsp_diagnostics lsp_hover lsp_definition lsp_references lsp_document_symbols lsp_workspace_symbols lsp_completions lsp_inlay_hints lsp_code_actions lsp_rename_preview lsp_format lsp_semantic_tokens lsp_ast_match";
     for expected in expected_tools.split_whitespace() {
         assert!(names.contains(&expected), "missing tool `{expected}`");
     }
