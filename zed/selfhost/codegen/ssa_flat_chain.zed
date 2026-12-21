@@ -1,0 +1,316 @@
+//! Straight-line `FlatI64`/`FlatF64` uniqueness & header chain forwarding (`0` `unsafe`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_chain.rs
+//!
+//! Verifies that an array output has no `RcOp::Dup` anywhere in the enclosing function and that `ElseHandle`
+//! handlers are non-mutating (`can_chain_flat_out`), emits dominance-preserving
+//! `HEAP_PTR && ptr != 0 && (rc == 1) && obj_tag == expected` header guards with UMP-1B CoW elision
+//! (`should_elide_cow`) and poisoned-heap `zed_rt_assert_unique` audit emission
+//! (`emit_ump_assert_unique_if_poison`), and maintains a scoped `HoistedMutFlatTable` to prevent branch
+//! leaks.
+
+import codegen.s3_core.abi.{ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    ir_append_block_param,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_seal_block,
+    ir_switch_to_block,
+};
+import rt.word_atoms.{tag_heap_ptr};
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Header offsets and IR immediates for straight-line flat-vector header chains.
+local CHAIN_CFG = { #rcOff -> 0, #tagOff -> 8, #lenOff -> 12, #uniqueRc -> 1, #zero -> 0, #one -> 1 };
+
+/// Hoisted unique flat-vector header registers cached across a straight-line mutation chain.
+struct HoistedMutFlat { pre_ptr: int, obj_tag: int, len: int, known_tag: #none | #some(int) }
+
+/// Undo log entry recorded by [HoistedMutFlatTable] for branch-scoped restore.
+struct ScopeUndoEntry { vid: ValueId, prev: #none | #some(HoistedMutFlat) }
+
+/// Branch-scoped map from `ValueId` to [HoistedMutFlat] preventing cross-branch leaks.
+struct HoistedMutFlatTable { entries: Map(ValueId, HoistedMutFlat), undo: [ScopeUndoEntry] }
+
+/// Result of [emit_chain_header_guard]: updated IR, hoisted header registers, guard flag, and UMP elision.
+struct ChainHeaderGuardResult {
+    func: IrFunc,
+    hoisted: HoistedMutFlat,
+    hdr_ok_reg: int,
+    cow_elided: bool,
+    poison_emitted: bool,
+}
+
+/// Creates an empty [HoistedMutFlatTable].
+hoisted_mut_flat_table_empty() -> HoistedMutFlatTable = HoistedMutFlatTable(entries: {}, undo: []);
+
+/// Looks up a cached [HoistedMutFlat] for [vid].
+hoisted_mut_flat_get(tbl: HoistedMutFlatTable, vid: ValueId) -> #none
+    | #some(HoistedMutFlat) = match tbl.entries[vid] { #notFound -> #none, h -> #some(h) };
+
+/// Returns the current undo mark for [hoisted_mut_flat_restore_scope].
+hoisted_mut_flat_save_scope(tbl: HoistedMutFlatTable) -> int = tbl.undo.len;
+
+/// Inserts `(vid, mh)` into [tbl], recording its prior binding in the undo log.
+hoisted_mut_flat_insert_scoped(
+    tbl: HoistedMutFlatTable,
+    vid: ValueId,
+    mh: HoistedMutFlat,
+) -> HoistedMutFlatTable {
+    prev = hoisted_mut_flat_get(tbl, vid);
+    tbl with { entries = tbl.entries.set(vid, mh), undo = tbl.undo.push(ScopeUndoEntry(vid:, prev:)) }
+}
+
+/// Restores [tbl] back to undo [mark], undoing any bindings inserted in a nested branch scope.
+hoisted_mut_flat_restore_scope(tbl: HoistedMutFlatTable, mark: int) -> HoistedMutFlatTable {
+    if mark < 0 || mark >= tbl.undo.len { tbl } else {
+        restored = loop i {
+            initial .entries = tbl.entries;
+            while i < tbl.undo.len - mark;
+            idx = tbl.undo.len - 1 - i;
+            if idx >= 0 && idx < tbl.undo.len {
+                e = tbl.undo[idx];
+                entries' = match e.prev {
+                    #some(old) -> entries.set(e.vid, old),
+                    #none -> entries.remove(e.vid),
+                };
+            };
+        }.entries;
+        HoistedMutFlatTable(entries: restored, undo: tbl.undo.slice(0, mark))
+    }
+}
+
+/// Returns `true` iff [ops] contains an `RcOp::Dup` matching [target] (or any `Dup` when `#none`).
+ops_have_dup(ops: [RcOp], target: #none | #some(ValueId)) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] { #dup(v) -> match target { #none -> true, #some(t) -> v == t }, _ -> false };
+}.hit;
+
+/// Returns `true` iff region [rid] or any node in [nodes] emits an `RcOp::Dup` matching [target].
+region_has_dup(rc: ModuleRcPlan, rid: RegionId, nodes: [NodeId], target: #none | #some(ValueId)) -> bool {
+    reg_hit = if rid >= 0 && rid < rc.regions.len && rid < rc.regions_present.len && rc.regions_present[rid] {
+        rp = rc.regions[rid];
+        ops_have_dup(rp.entry_ops, target) || ops_have_dup(rp.exit_ops, target)
+    } else { false };
+    if reg_hit { true } else {
+        loop i {
+            initial .hit = false;
+            while i < nodes.len && !hit;
+            nid = nodes[i];
+            hit' = if nid >= 0
+                && nid < rc.node_ops.len
+                && nid < rc.node_ops_present.len
+                && rc.node_ops_present[nid] {
+                no = rc.node_ops[nid];
+                ops_have_dup(no.pre, target) || ops_have_dup(no.post, target)
+            } else { false };
+        }.hit
+    }
+}
+
+/// Pushes child regions of [nid] onto [stack] during iterative function-wide `Dup` search.
+local push_child_regions(
+    zir: ZirModule,
+    nid: NodeId,
+    stack: [RegionId],
+) -> [RegionId] = match zir.nodes[nid] {
+    #outOfBounds -> stack,
+    node -> match node.kind {
+        #theta(body) -> stack.push(body),
+        #gamma(br) -> match zir_region_pool_slice(zir, br) {
+            #none -> stack,
+            #some(bs) -> loop i {
+                initial .st = stack;
+                while i < bs.len;
+                st' = st.push(bs[i]);
+            }.st,
+        },
+        #elseHandle(body, arms, da) -> {
+            s1 = stack.push(body);
+            s2 = match zir_else_arms(zir, arms) {
+                #none -> s1,
+                #some(xs) -> loop i {
+                    initial .st = s1;
+                    while i < xs.len;
+                    st' = st.push(xs[i].handler);
+                }.st,
+            };
+            match da { #none -> s2, #some(dr) -> s2.push(dr) }
+        },
+        _ -> stack,
+    },
+};
+
+/// Returns `true` iff [vid] has zero `RcOp::Dup` operations anywhere inside function [func_id].
+value_has_no_dup(zir: ZirModule, rc: ModuleRcPlan, func_id: FuncId, vid: ValueId) -> bool {
+    match zir.funcs[func_id] {
+        #outOfBounds -> false,
+        fn_def -> loop {
+            initial .stack: [RegionId] = [fn_def.body];
+            initial .ok = true;
+            while stack.len > 0 && ok;
+            last_idx = stack.len - 1;
+            rid = stack[last_idx];
+            rest = stack.slice(0, last_idx);
+            nodes: [NodeId] = match zir.regions[rid] { #outOfBounds -> [], r -> r.nodes };
+            if region_has_dup(rc, rid, nodes, #some(vid)) {
+                ok' = false;
+                stack' = [];
+            } else {
+                stack' = loop i {
+                    initial .st = rest;
+                    while i < nodes.len;
+                    st' = push_child_regions(zir, nodes[i], st);
+                }.st;
+            };
+        }.ok,
+    }
+}
+
+/// Checks whether a single `ElseHandle` handler region [rid] is free of `Dup`s and array mutations.
+local handler_region_non_mutating(zir: ZirModule, rc: ModuleRcPlan, rid: RegionId) -> bool {
+    nodes: [NodeId] = match zir.regions[rid] { #outOfBounds -> [], r -> r.nodes };
+    if region_has_dup(rc, rid, nodes, #none) { false } else {
+        loop i {
+            initial .ok = true;
+            while i < nodes.len && ok;
+            ok' = match zir.nodes[nodes[i]] {
+                #outOfBounds -> false,
+                node -> match node.kind {
+                    #loadParam(_) -> true,
+                    #constVal(_) -> true,
+                    #prim(#arrayPush) -> false,
+                    #prim(#arrayPop) -> false,
+                    #prim(#arraySet) -> false,
+                    #prim(#arraySlice) -> false,
+                    #prim(_) -> true,
+                    _ -> false,
+                },
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff every handler in [arms] (plus optional [default_arm]) is non-mutating and `Dup`-free.
+else_handlers_non_mutating(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    arms: IdSpan,
+    default_arm: #none | #some(RegionId),
+) -> bool {
+    h0: [RegionId] = match zir_else_arms(zir, arms) {
+        #none -> [],
+        #some(xs) -> loop i {
+            initial .acc: [RegionId] = [];
+            while i < xs.len;
+            acc' = acc.push(xs[i].handler);
+        }.acc,
+    };
+    handlers = match default_arm { #none -> h0, #some(dr) -> h0.push(dr) };
+    loop i {
+        initial .ok = true;
+        while i < handlers.len && ok;
+        ok' = handler_region_non_mutating(zir, rc, handlers[i]);
+    }.ok
+}
+
+/// Returns `true` when [out_vid] can safely forward its verified unique `FlatI64`/`FlatF64` header.
+can_chain_flat_out(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    opt_enabled: bool,
+    func_id: FuncId,
+    out_vid: ValueId,
+    out_repr: ValRepr,
+    use_count: int,
+    has_node_promotions: bool,
+    is_else_handle: bool,
+) -> bool {
+    is_boxed = match out_repr { #boxedWord -> true, _ -> false };
+    if !opt_enabled || !is_boxed || use_count <= 0 || has_node_promotions { false } else {
+        match zir.values[out_vid] {
+            #outOfBounds -> false,
+            vdef -> match vdef.origin {
+                #nodeOutput(nid, _) -> {
+                    eh_ok = if !is_else_handle { true } else {
+                        match zir.nodes[nid] {
+                            #outOfBounds -> false,
+                            n -> match n.kind {
+                                #elseHandle(_, arms, da) -> else_handlers_non_mutating(zir, rc, arms, da),
+                                _ -> false,
+                            },
+                        }
+                    };
+                    eh_ok && value_has_no_dup(zir, rc, func_id, out_vid)
+                },
+                _ -> false,
+            },
+        }
+    }
+}
+
+/// Emits a dominance-preserving `HEAP_PTR && ptr != 0 && (rc == 1) && obj_tag == expected_tag` check, eliding
+/// `FLAT_RC_OFF` load + `rc == 1` branch when [elide_cow] (`should_elide_cow`) is UMP-certified and emitting
+/// `zed_rt_assert_unique` when [poison_assert] (`ZED_RT_ASSERT_UNIQUE=1`) is enabled.
+emit_chain_header_guard(
+    f: IrFunc,
+    ctx_reg: int,
+    at: int,
+    ap: int,
+    expected_tag: int,
+    elide_cow: bool,
+    poison_assert: bool,
+) -> ChainHeaderGuardResult {
+    (f1, nn_blk) = ir_create_block(f);
+    (f2, tag_blk) = ir_create_block(f1);
+    (f3, ok_blk) = ir_create_block(f2);
+    (f4, fail_blk) = ir_create_block(f3);
+    (f5, join_blk) = ir_create_block(f4);
+    (f6, p_ptr) = ir_append_block_param(f5, join_blk, #i64);
+    (f7, p_tag) = ir_append_block_param(f6, join_blk, #i64);
+    (f8, p_len) = ir_append_block_param(f7, join_blk, #i64);
+    (f9, p_ok) = ir_append_block_param(f8, join_blk, #i8);
+    (f10, is_heap) = ir_emit1(f9, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+    f11 = ir_emit0(f10, "brif", #i8, [is_heap], nn_blk, "fail");
+    f12 = ir_seal_block(ir_switch_to_block(f11, nn_blk), nn_blk);
+    (f13, non_null) = ir_emit1(f12, "icmp_imm", #i8, [ap], CHAIN_CFG[#zero], "ne");
+    f14 = if elide_cow { ir_emit0(f13, "brif", #i8, [non_null], tag_blk, "fail") } else {
+        (fa, hdr_blk) = ir_create_block(f13);
+        fb = ir_emit0(fa, "brif", #i8, [non_null], hdr_blk, "fail");
+        fc = ir_seal_block(ir_switch_to_block(fb, hdr_blk), hdr_blk);
+        (fd, rc) = ir_emit1(fc, "load", #i64, [ap], CHAIN_CFG[#rcOff], "");
+        (fe, is_uniq) = ir_emit1(fd, "icmp_imm", #i8, [rc], CHAIN_CFG[#uniqueRc], "eq");
+        ir_emit0(fe, "brif", #i8, [is_uniq], tag_blk, "fail")
+    };
+    f15 = ir_seal_block(ir_switch_to_block(f14, tag_blk), tag_blk);
+    poison_emitted = elide_cow && poison_assert;
+    f16 = if poison_emitted {
+        ir_emit0(f15, "call", #i64, [ctx_reg, at, ap], CHAIN_CFG[#zero], "zed_rt_assert_unique")
+    } else { f15 };
+    (f17, otag) = ir_emit1(f16, "uload8", #i64, [ap], CHAIN_CFG[#tagOff], "");
+    (f18, tag_ok) = ir_emit1(f17, "icmp_imm", #i8, [otag], expected_tag, "eq");
+    f19 = ir_emit0(f18, "brif", #i8, [tag_ok], ok_blk, "fail");
+    f20 = ir_seal_block(ir_switch_to_block(f19, ok_blk), ok_blk);
+    (f21, len_v) = ir_emit1(f20, "uload32", #i64, [ap], CHAIN_CFG[#lenOff], "");
+    (f22, one8) = ir_emit1(f21, "iconst", #i8, [], CHAIN_CFG[#one], "");
+    f23 = ir_emit0(f22, "jump", #i64, [ap, otag, len_v, one8], join_blk, "");
+    f24 = ir_seal_block(ir_switch_to_block(f23, fail_blk), fail_blk);
+    (f25, sent) = ir_emit1(f24, "iconst", #i64, [], CHAIN_CFG[#one], "");
+    (f26, z64) = ir_emit1(f25, "iconst", #i64, [], CHAIN_CFG[#zero], "");
+    (f27, z8) = ir_emit1(f26, "iconst", #i8, [], CHAIN_CFG[#zero], "");
+    f28 = ir_emit0(f27, "jump", #i64, [sent, z64, z64, z8], join_blk, "");
+    f29 = ir_seal_block(ir_switch_to_block(f28, join_blk), join_blk);
+    ChainHeaderGuardResult(
+        func: f29,
+        hoisted: HoistedMutFlat(pre_ptr: p_ptr, obj_tag: p_tag, len: p_len, known_tag: #some(expected_tag)),
+        hdr_ok_reg: p_ok,
+        cow_elided: elide_cow,
+        poison_emitted:,
+    )
+}
