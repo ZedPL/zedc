@@ -5,17 +5,28 @@
 //! Mirrors: crates/zed-opt/src/cse_record_len/hoist.rs
 //!
 //! Eliminates duplicate pure `#recordGet`, `#arrayLen`, `#strLen`, `#bytesLen`, and `#tupleGet` projections
-//! on the same canonical SSA base value within a region (or dominated inner region), strictly skipping
-//! `@cryptosafe` functions and `ParBool(full_scan: true)` regions.
+//! on the same canonical SSA base value within a region (or strictly dominated inner `Gamma`/`Theta` region),
+//! identifies loop-invariant non-atom `Theta` projections safe to hoist, and strictly skips `@cryptosafe`
+//! functions and `ParBool(full_scan: true)` regions.
 
 import opt.laws.compact.{compact_module};
 import opt.laws.index.{ModuleIndex, module_index_build};
 import opt.laws.index_batch.{RewriteBatch, batch_mark_dead, batch_new, batch_substitute};
 import zir.arr.{get_bool, get_int};
 import zir.error.{ZirError};
-import zir.facts.{EdgeFact};
-import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+import zir.facts.{EdgeFact, ZirType};
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
 import zir.validate.{validate_module};
+
+/// File-local numeric constants for key packing and batch limits.
+local K = { #projShift -> 1048576, #projTagMul -> 8, #defaultBatchLimit -> 1000000 };
 
 /// Summary metrics returned by [cse_record_len] and [cse_record_len_validated].
 struct CseRecordLenReport {
@@ -35,7 +46,7 @@ type CseRecordLenRes = #ok(CseRecordLenOut) | #err(ZirError);
 type ProjOp = #recordGet(int) | #arrayLen | #strLen | #bytesLen | #tupleGet(int);
 
 /// Classified pure immutable projection node.
-struct ProjInfo { ok: bool, key: int, base: int, out_vid: int }
+struct ProjInfo { ok: bool, op: ProjOp, key: int, base: int, out_vid: int }
 
 /// Creates a zero-initialized [CseRecordLenReport].
 cse_record_len_report_empty() -> CseRecordLenReport = CseRecordLenReport(
@@ -60,66 +71,254 @@ proj_key_pack(op: ProjOp, base: int) -> int {
     #tupleGet(idx) -> (4, idx + 1),
     #recordGet(sym) -> (5, sym + 1),
   };
-  (base * 1048576 + aux) * 8 + tag
+  (base * K[#projShift] + aux) * K[#projTagMul] + tag
 }
 
 /// Checks whether [ef] is a pure non-`#state` edge fact.
 local is_pure_non_state(ef: EdgeFact) -> bool = ef.purity == #pure
   && match ef.ty { #state(_) -> false, _ -> true };
 
+/// Returns `true` iff [ty] or any nested union member may be an `#atom` or `#unknown` value.
+local zir_type_may_be_atom(ty: ZirType) -> bool = loop {
+  initial stack: [ZirType] = [ty];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  (rest, cur) = stack.pop();
+  match cur {
+    #atomAny -> {
+      found' = true;
+      stack' = rest;
+    },
+    #atomSym(_) -> {
+      found' = true;
+      stack' = rest;
+    },
+    #unknown -> {
+      found' = true;
+      stack' = rest;
+    },
+    #union(elems) -> {
+      stack' = rest ++ elems;
+    },
+    _ -> {
+      stack' = rest;
+    },
+  };
+}.found;
+
+/// Returns `true` iff SSA value [vid] may evaluate to an error/failure atom (`hoist.rs::value_may_be_atom`).
+value_may_be_atom(m: ZirModule, vid: int) -> bool {
+  if vid < 0 || vid >= m.values.len { true } else {
+    vd = m.values[vid];
+    origin_atom = match vd.origin {
+      #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind {
+          #prim(#atomWrap(_)) -> true,
+          #constVal(cid) -> match zir_const_val(m, cid) { #some(#atom(_)) -> true, _ -> false },
+          _ -> false,
+        }
+      } else { false },
+      _ -> false,
+    };
+    if origin_atom { true } else {
+      match zir_edge_fact(m, vid) { #some(ef) -> zir_type_may_be_atom(ef.ty), #none -> true }
+    }
+  }
+}
+
+/// Checks whether hoisting projection [op] on [base] out of a `Theta` loop is provably total and non-atom.
+///
+/// Mirrors `crates/zed-opt/src/cse_record_len/hoist.rs::is_safe_hoist_proj`.
+is_safe_hoist_proj(m: ZirModule, op: ProjOp, base: int) -> bool {
+  if value_may_be_atom(m, base) { false } else {
+    match zir_edge_fact(m, base) {
+      #none -> false,
+      #some(ef) -> match op {
+        #arrayLen -> ef.ty is #array(_),
+        #bytesLen -> ef.ty is #bytes,
+        #strLen -> ef.ty is #str,
+        #tupleGet(idx) -> match ef.ty { #tuple(ts) -> idx >= 0 && idx < ts.len, _ -> false },
+        #recordGet(sym_raw) -> match ef.ty {
+          #record(fs) -> loop i {
+            initial .hit = false;
+            while i < fs.len && !hit;
+            if fs[i].field.raw == sym_raw {
+              hit' = true;
+            };
+          }.hit,
+          _ -> false,
+        },
+      },
+    }
+  }
+}
+
 /// Classifies node [nid] as a pure immutable projection, returning `ok = false` otherwise.
 classify_proj_node(m: ZirModule, nid: int) -> ProjInfo {
-  op_opt = match m.nodes[nid] else #outOfBounds -> #none {
-    #none -> #none,
-    node -> match node.kind {
+  empty = ProjInfo(ok: false, op: #arrayLen, key: 0, base: -1, out_vid: -1);
+  if nid < 0 || nid >= m.nodes.len { empty } else {
+    op_opt = match m.nodes[nid].kind {
       #prim(#recordGet(sym)) -> #some(#recordGet(sym.raw)),
       #prim(#arrayLen) -> #some(#arrayLen),
       #prim(#strLen) -> #some(#strLen),
       #prim(#bytesLen) -> #some(#bytesLen),
       #prim(#tupleGet(idx)) -> #some(#tupleGet(idx)),
       _ -> #none,
-    },
-  };
-  match op_opt {
-    #none -> ProjInfo(ok: false, key: 0, base: -1, out_vid: -1),
-    #some(op) -> {
-      ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
-      outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
-      if ins.len != 1 || outs.len != 1 { ProjInfo(ok: false, key: 0, base: -1, out_vid: -1) } else {
-        base = get_int(ins, 0, -1);
-        ov = get_int(outs, 0, -1);
-        pure_ok = match zir_edge_fact(m, ov) { #some(ef) -> is_pure_non_state(ef), #none -> false };
-        if pure_ok && base >= 0 && ov >= 0 {
-          ProjInfo(ok: true, key: proj_key_pack(op, base), base:, out_vid: ov)
-        } else { ProjInfo(ok: false, key: 0, base: -1, out_vid: -1) }
-      }
-    },
+    };
+    match op_opt {
+      #none -> empty,
+      #some(op) -> {
+        ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
+        outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
+        if ins.len != 1 || outs.len != 1 { empty } else {
+          base = get_int(ins, 0, -1);
+          ov = get_int(outs, 0, -1);
+          pure_ok = match zir_edge_fact(m, ov) { #some(ef) -> is_pure_non_state(ef), #none -> false };
+          if pure_ok && base >= 0 && ov >= 0 {
+            ProjInfo(ok: true, op:, key: proj_key_pack(op, base), base:, out_vid: ov)
+          } else { empty }
+        }
+      },
+    }
   }
 }
 
-/// Runs single-region O(|nodes|) redundant-projection CSE on region [rid].
-local cse_region(m: ZirModule, b: RewriteBatch, rid: int, rep: CseRecordLenReport) -> (
-  RewriteBatch,
-  CseRecordLenReport,
-) {
-  reg_nodes: [int] = match m.regions[rid] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
-  st = loop i {
-    initial .seen: Map(int, int) = {};
-    initial .cb = b;
-    initial .cr = rep;
-    while i < reg_nodes.len;
-    nid = get_int(reg_nodes, i, -1);
-    info = if nid >= 0 { classify_proj_node(m, nid) } else {
-      ProjInfo(ok: false, key: 0, base: -1, out_vid: -1)
-    };
-    if info.ok {
-      prev = seen[info.key] else #notFound -> -1;
-      if prev >= 0 {
-        cb' = batch_mark_dead(batch_substitute(cb, info.out_vid, prev), nid);
-        cr' = cr with { loads_eliminated = cr.loads_eliminated + 1 };
-      } else {
-        seen' = seen.set(info.key, info.out_vid);
+/// Builds the map of loop-invariant `Theta` body parameter `ValueId -> outer_input ValueId`.
+build_theta_invariant_params(m: ZirModule, theta_nid: int, body_rid: int) -> Map(int, int) {
+  empty: Map(int, int) = {};
+  if body_rid < 0 || body_rid >= m.regions.len { empty } else {
+    body = m.regions[body_rid];
+    t_ins: [int] = match zir_node_inputs(m, theta_nid) { #some(v) -> v, #none -> [] };
+    loop i {
+      initial .inv: Map(int, int) = {};
+      while i < body.params.len && i < t_ins.len && i + 1 < body.results.len;
+      p = body.params[i];
+      r = body.results[i + 1];
+      if r == p {
+        inv' = inv.set(p, t_ins[i]);
       };
+    }.inv
+  }
+}
+
+/// Counts provably loop-invariant, non-atom projections inside `Theta` [theta_nid]'s [body_rid] safe to
+/// hoist.
+count_theta_hoistable_projs(m: ZirModule, theta_nid: int, body_rid: int) -> int {
+  if body_rid < 0 || body_rid >= m.regions.len { 0 } else {
+    inv_params = build_theta_invariant_params(m, theta_nid, body_rid);
+    body = m.regions[body_rid];
+    loop i {
+      initial .cnt = 0;
+      initial .inv_vals = inv_params;
+      while i < body.nodes.len;
+      nid = body.nodes[i];
+      info = classify_proj_node(m, nid);
+      if info.ok && inv_vals.contains(info.base) && is_safe_hoist_proj(m, info.op, info.base) {
+        cnt' = cnt + 1;
+        inv_vals' = inv_vals.set(info.out_vid, info.out_vid);
+      };
+    }.cnt
+  }
+}
+
+/// Checks if any `ParBool(full_scan: true)` node in [m] owns a child region, returning a dense exclusion
+/// mask.
+local compute_full_scan_regions(m: ZirModule) -> [bool] {
+  base = loop i {
+    initial .out: [bool] = [];
+    while i < m.regions.len;
+    out*.push(false);
+  }.out;
+  loop nid {
+    initial .mask = base;
+    while nid < m.nodes.len;
+    mask' = match m.nodes[nid].kind {
+      #parBool(_, full_scan, brs_sp) -> if full_scan {
+        brs: [int] = match zir_region_pool_slice(m, brs_sp) { #some(xs) -> xs, #none -> [] };
+        loop k {
+          initial .mk = mask;
+          while k < brs.len;
+          r = brs[k];
+          if r >= 0 && r < mk.len {
+            mk' = mk.set(r, true);
+          };
+        }.mk
+      } else { mask },
+      _ -> mask,
+    };
+  }.mask
+}
+
+/// Runs dominator-scoped projection CSE on region [rid] inheriting [parent_seen], recursing iteratively into
+/// dominated `Gamma` and `Theta` child regions (never crossing `Lambda` closure boundaries).
+local cse_region_tree(
+  m: ZirModule,
+  idx: ModuleIndex,
+  full_scan: [bool],
+  b0: RewriteBatch,
+  root_rid: int,
+  rep0: CseRecordLenReport,
+) -> (RewriteBatch, CseRecordLenReport) {
+  init_seen: Map(int, int) = {};
+  st = loop {
+    initial stack: [(int, Map(int, int))] = [(root_rid, init_seen)];
+    initial .cb = b0;
+    initial .cr = rep0;
+    while stack.len > 0;
+    (rest, top) = stack.pop();
+    (rid, seen0) = top;
+    if rid < 0 || rid >= m.regions.len || get_bool(full_scan, rid, false) {
+      stack' = rest;
+    } else if get_bool(idx.cryptosafe_regions, rid, false) {
+      cr' = cr with { cryptosafe_skipped = cr.cryptosafe_skipped + 1 };
+      stack' = rest;
+    } else {
+      reg = m.regions[rid];
+      step = loop i {
+        initial .seen = seen0;
+        initial .sb = cb;
+        initial .sr = cr;
+        initial .child_work = rest;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i];
+        info = classify_proj_node(m, nid);
+        if info.ok {
+          if seen.contains(info.key) {
+            prev = seen[info.key];
+            sb' = batch_mark_dead(batch_substitute(sb, info.out_vid, prev), nid);
+            sr' = sr with { loads_eliminated = sr.loads_eliminated + 1 };
+          } else {
+            seen' = seen.set(info.key, info.out_vid);
+          };
+        } else if nid >= 0 && nid < m.nodes.len {
+          (nsr, ncw) = match m.nodes[nid].kind {
+            #gamma(brs_sp) -> {
+              brs: [int] = match zir_region_pool_slice(m, brs_sp) { #some(xs) -> xs, #none -> [] };
+              cw1 = loop k {
+                initial .cw = child_work;
+                while k < brs.len;
+                cw*.push((brs[k], seen));
+              }.cw;
+              (sr, cw1)
+            },
+            #theta(body_rid) -> if get_bool(idx.cryptosafe_regions, body_rid, false) {
+              (sr with { cryptosafe_skipped = sr.cryptosafe_skipped + 1 }, child_work)
+            } else {
+              h_cnt = count_theta_hoistable_projs(m, nid, body_rid);
+              sr1 = if h_cnt > 0 {
+                sr with { loads_hoisted = sr.loads_hoisted + h_cnt, thetas_hoisted = sr.thetas_hoisted + 1 }
+              } else { sr };
+              (sr1, child_work ++ [(body_rid, seen)])
+            },
+            _ -> (sr, child_work),
+          };
+          sr' = nsr;
+          child_work' = ncw;
+        };
+      };
+      cb' = step.sb;
+      cr' = step.sr;
+      stack' = step.child_work;
     };
   };
   (st.cb, st.cr)
@@ -128,19 +327,17 @@ local cse_region(m: ZirModule, b: RewriteBatch, rid: int, rep: CseRecordLenRepor
 /// Runs dominator-scoped projection CSE on an already-validated [ZirModule].
 cse_record_len_validated(m: ZirModule) -> CseRecordLenOut {
   idx = module_index_build(m);
-  st = loop rid {
-    initial .cb = batch_new(m, 1000000);
+  full_scan = compute_full_scan_regions(m);
+  st = loop fi {
+    initial .cb = batch_new(m, K[#defaultBatchLimit]);
     initial .cr = cse_record_len_report_empty();
-    while rid < m.regions.len;
-    if get_bool(idx.cryptosafe_regions, rid, false) {
-      cr' = cr with { cryptosafe_skipped = cr.cryptosafe_skipped + 1 };
-    } else {
-      (cb1, cr1) = cse_region(m, cb, rid, cr);
-      cb' = cb1;
-      cr' = cr1;
-    };
+    while fi < m.funcs.len;
+    body_rid = m.funcs[fi].body;
+    (cb1, cr1) = cse_region_tree(m, idx, full_scan, cb, body_rid, cr);
+    cb' = cb1;
+    cr' = cr1;
   };
-  if cse_record_len_changed(st.cr) {
+  if st.cr.loads_eliminated > 0 {
     compacted = compact_module(m, st.cb) with { ddg_ranks = [] };
     CseRecordLenOut(module: compacted, report: st.cr)
   } else { CseRecordLenOut(module: m, report: st.cr) }
@@ -151,7 +348,7 @@ cse_record_len(m: ZirModule) -> CseRecordLenRes = match validate_module(m) {
   #err(e) -> #err(e),
   #ok -> {
     res = cse_record_len_validated(m);
-    if cse_record_len_changed(res.report) {
+    if res.report.loads_eliminated > 0 {
       match validate_module(res.module) { #err(e) -> #err(e), #ok -> #ok(res) }
     } else { #ok(res) }
   },
