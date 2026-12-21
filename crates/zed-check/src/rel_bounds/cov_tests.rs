@@ -389,7 +389,7 @@ fn map_int_len_does_not_prove_key_present() {
     let typed = check_src(
         r#"
 sparse_lookup(m: Map(int, int)) -> bool =
-  m.len == 64 && (m[0] else #notFound -> -1) == -1;
+  m.len == 64 && (m[0] else #notFound -> @sentinel -1) == -1;
 present_lookup(m: Map(int, int), k: int) -> int =
   if k in m { m[k] } else { -1 };
 dense_map_alias(xs: [int], i: int) -> int =

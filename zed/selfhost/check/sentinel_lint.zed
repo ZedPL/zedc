@@ -1,0 +1,457 @@
+//! Explicit `@sentinel` failure-handling lint (`W_SILENT_SENTINEL`, `W_REDUNDANT_SENTINEL`,
+//! `E_MISPLACED_SENTINEL`).
+//!
+//! Mirrors: crates/zed-check/src/sentinel_lint.rs
+
+import check.failure.{classify_else_pat};
+import check.s5a_core.arr.{s5a_contains_int};
+import check.s5a_core.types.{CheckInputs, TypeEnv};
+import diag.model.{DiagDoc, diag_error, diag_warning, diag_with_note, diag_with_repair};
+import diag.repair.{RepairOption, repair_single};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+import syntax.ast.ids.{ExprId, PatId};
+import types.arena_node.{TypeArena, TypeId, arena_carriers, type_id_eq};
+import types.atoms.{atom_tags, extract_atoms, without_atoms};
+import types.carrier.{
+  carrier_mask,
+  carrier_mask_contains,
+  carrier_mask_diff,
+  carrier_mask_eq,
+  carrier_mask_inter,
+  carrier_mask_is_empty,
+};
+import types.print.{format_type};
+import types.subtype.{checker_is_disjoint, checker_new};
+
+/// Diagnostic code emitted when a failure arm silently swallows a failure atom into an in-domain value.
+W_SILENT_SENTINEL = "W_SILENT_SENTINEL";
+
+/// Diagnostic code emitted when `@sentinel` marks a disjoint domain failure atom rewrite.
+W_REDUNDANT_SENTINEL = "W_REDUNDANT_SENTINEL";
+
+/// Hard error code emitted when `@sentinel` appears outside a failure-handler arm's return position.
+E_MISPLACED_SENTINEL = "E_MISPLACED_SENTINEL";
+
+/// Tracks `@sentinel`-annotated expressions seen during a single expression check pass.
+///
+/// ## Fields
+/// - [seen]: Expression handles carrying `@sentinel` recorded during checking.
+/// - [legal]: Expression handles accepted inside legal failure-handler return positions.
+struct SentinelTracker { seen: [ExprId], legal: [ExprId] }
+
+/// Constructs an empty [SentinelTracker].
+sentinel_tracker_new() -> SentinelTracker = SentinelTracker(seen: [], legal: []);
+
+/// Records [id] in [tr] if it is an `Expr::Annotated` carrying `@sentinel`.
+sentinel_record_if(
+  tr: SentinelTracker,
+  ast: AstArena,
+  it: StringInterner,
+  id: ExprId,
+) -> SentinelTracker = match arena_expr(ast, id) {
+  #annotated(an) -> match find_sentinel_annot(an.annots, it) {
+    #none -> tr,
+    _ -> tr with { seen = tr.seen.push(id) },
+  },
+  _ -> tr,
+};
+
+/// Marks `@sentinel` expression [id] as legal in [tr].
+sentinel_mark_legal(tr: SentinelTracker, id: ExprId) -> SentinelTracker = tr with {
+  legal = tr.legal.push(id),
+};
+
+/// Emits `E_MISPLACED_SENTINEL` for every recorded `@sentinel` not marked legal.
+sentinel_emit_misplaced(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  tr: SentinelTracker,
+) -> TypeEnv = if tr.seen.len == 0 { env } else {
+  loop i {
+    initial .e = env;
+    while i < tr.seen.len;
+    id = tr.seen[i];
+    e' = if s5a_contains_int(tr.legal, id) { e } else {
+      sp = sentinel_annot_span(ast, it, id);
+      msg = "`@sentinel` is only allowed on a return expression inside a failure-handler arm "
+        ++ "(`else` or a degenerate failure-unwrap `match`)";
+      e with { diags = e.diags.push(diag_error(E_MISPLACED_SENTINEL, sp, msg)) }
+    };
+  }.e
+};
+
+/// Returns `true` when [leaf_ty] is a non-empty pure atom disjoint from [ok_ty].
+is_disjoint_failure_atom(arena: TypeArena, leaf_ty: TypeId, ok_ty: TypeId) -> bool = if type_id_eq(
+  leaf_ty,
+  arena.never,
+)
+  || !carrier_mask_eq(arena_carriers(arena, leaf_ty), carrier_mask(#atom)) {
+  false
+} else if !carrier_mask_contains(arena_carriers(arena, ok_ty), #atom) { true } else {
+  match checker_is_disjoint(checker_new(arena), leaf_ty.raw, ok_ty.raw) {
+    #ok(out) -> out.ans,
+    #refusal(_) -> false,
+  }
+};
+
+/// Returns `true` when [leaf_ty] overlaps [ok_ty] set-theoretically or by non-atom carrier.
+leaf_overlaps_ok(arena: TypeArena, leaf_ty: TypeId, ok_ty: TypeId) -> bool = if type_id_eq(
+  leaf_ty,
+  arena.never,
+)
+  || type_id_eq(ok_ty, arena.never)
+  || is_disjoint_failure_atom(arena, leaf_ty, ok_ty) { false } else {
+  disj = match checker_is_disjoint(checker_new(arena), leaf_ty.raw, ok_ty.raw) {
+    #ok(out) -> out.ans,
+    #refusal(_) -> false,
+  };
+  if !disj { true } else {
+    shared = carrier_mask_inter(arena_carriers(arena, leaf_ty), arena_carriers(arena, ok_ty));
+    !carrier_mask_is_empty(carrier_mask_diff(shared, carrier_mask(#atom)))
+  }
+};
+
+/// Lints one completed `else` failure arm body against non-atom success type [non_atom].
+check_else_arm_sentinel(
+  env: TypeEnv,
+  inputs: CheckInputs,
+  arm: ElseArm,
+  non_atom: TypeId,
+  base_ty: TypeId,
+  arm_dead: bool,
+  tr: SentinelTracker,
+) -> (TypeEnv, SentinelTracker) {
+  (names, mark_only) = if arm_dead || type_id_eq(non_atom, env.arena.never) { ([], true) } else {
+    match classify_else_pat(inputs.ast, arm.pat) {
+      #invalid(_) -> ([], true),
+      #tags(tags, _) -> (resolve_sym_names(inputs.interner, tags), false),
+      #catchAll(_) -> (resolve_raw_tag_names(inputs.interner, atom_tags(env.arena, base_ty)), false),
+    }
+  };
+  walk_arm_body(env, inputs.ast, inputs.interner, arm.body, non_atom, names, mark_only, tr)
+}
+
+/// Anti-bypass lint for degenerate identity-unwrap `match` over `T_ok | F`.
+check_match_sentinel(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  scrutinee_ty: TypeId,
+  arms: [MatchArm],
+  reachable_arms: [ExprId],
+  tr: SentinelTracker,
+) -> (TypeEnv, SentinelTracker) {
+  na = without_atoms(env.arena, scrutinee_ty);
+  fa = extract_atoms(na.arena, scrutinee_ty);
+  env0 = env with { arena = fa.arena };
+  if type_id_eq(na.id, env0.arena.never) || type_id_eq(fa.id, env0.arena.never) { (env0, tr) } else {
+    scan = loop i {
+      initial .id_count = 0;
+      initial .fail_idxs: [int] = [];
+      initial .valid = true;
+      while i < arms.len && valid;
+      arm = arms[i];
+      if !s5a_contains_int(reachable_arms, arm.body) {
+        valid' = true;
+      } else if is_identity_passthrough_arm(ast, arm) {
+        id_count' = id_count + 1;
+        valid' = id_count + 1 <= 1;
+      } else if is_failure_match_pat(ast, arm.pat) {
+        fail_idxs' = fail_idxs.push(i);
+      } else {
+        valid' = false;
+      };
+    };
+    if !scan.valid || scan.id_count != 1 || scan.fail_idxs.len == 0 { (env0, tr) } else {
+      fb_tags = atom_tags(env0.arena, fa.id);
+      out = loop j {
+        initial .e = env0;
+        initial .t = tr;
+        while j < scan.fail_idxs.len;
+        idx = scan.fail_idxs[j];
+        if idx >= 0 && idx < arms.len {
+          arm = arms[idx];
+          names = collect_match_pat_atoms(ast, it, arm.pat, fb_tags);
+          (e', t') = walk_arm_body(e, ast, it, arm.body, na.id, names, false, t);
+        };
+      };
+      (out.e, out.t)
+    }
+  }
+}
+
+/// Iteratively walks the return-leaf spine of a failure arm body.
+local walk_arm_body(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  root: ExprId,
+  ok_ty: TypeId,
+  handled_names: [Utf8String],
+  mark_only: bool,
+  tr: SentinelTracker,
+) -> (TypeEnv, SentinelTracker) {
+  res = loop {
+    initial .e = env;
+    initial .t = tr;
+    initial .stack: [(ExprId, bool)] = [(root, mark_only)];
+    while stack.len > 0;
+    (rest, item) = stack.pop();
+    (eid, covered) = item;
+    match arena_expr(ast, eid) {
+      #annotated(an) -> match find_sentinel_annot(an.annots, it) {
+        #none -> {
+          stack' = rest.push((an.expr, covered));
+        },
+        a -> {
+          t1 = sentinel_mark_legal(t, eid);
+          e1 = if !mark_only {
+            ty = lookup_expr_ty(e, eid);
+            if is_disjoint_failure_atom(e.arena, ty, ok_ty) {
+              msg = "`@sentinel` is unnecessary when rewriting to a disjoint domain failure atom; "
+                ++ "remove `@sentinel`";
+              e with { diags = e.diags.push(diag_warning(W_REDUNDANT_SENTINEL, a.span, msg)) }
+            } else { e }
+          } else { e };
+          e' = e1;
+          t' = t1;
+          stack' = rest.push((an.expr, true));
+        },
+      },
+      #if(ie) -> {
+        s1 = match ie.else_branch { #none -> rest, eb -> rest.push((eb, covered)) };
+        stack' = s1.push((ie.then_branch, covered));
+      },
+      #match(me) -> {
+        stack' = loop k {
+          initial .s = rest;
+          while k < me.arms.len;
+          idx = me.arms.len - 1 - k;
+          if idx >= 0 && idx < me.arms.len {
+            s' = s.push((me.arms[idx].body, covered));
+          };
+        }.s;
+      },
+      #block(bk) -> {
+        stack' = match bk.tail { #none -> rest, tl -> rest.push((tl, covered)) };
+      },
+      _ -> {
+        stack' = rest;
+        if !covered {
+          leaf_ty = lookup_expr_ty(e, eid);
+          if leaf_overlaps_ok(e.arena, leaf_ty, ok_ty) {
+            e' = emit_silent_sentinel(e, ast, it, eid, leaf_ty, ok_ty, handled_names);
+          };
+        };
+      },
+    };
+  };
+  (res.e, res.t)
+}
+
+/// Emits `W_SILENT_SENTINEL` with structured `@sentinel` and domain-atom repair options.
+local emit_silent_sentinel(
+  env: TypeEnv,
+  ast: AstArena,
+  it: StringInterner,
+  leaf_id: ExprId,
+  leaf_ty: TypeId,
+  ok_ty: TypeId,
+  handled_names: [Utf8String],
+) -> TypeEnv {
+  sp = match arena_expr_span(ast, leaf_id) { #none -> @sentinel span_synthetic(), s -> s };
+  atom_desc = if handled_names.len == 0 { "a failure atom" } else {
+    loop i {
+      initial .parts: [Utf8String] = [];
+      while i < handled_names.len;
+      parts' = parts.push("`#" ++ handled_names[i] ++ "`");
+    }.parts.concat(" / ")
+  };
+  ex_atom = if str_list_contains(handled_names, "outOfBounds") { "#invalidIndex" } else if str_list_contains(
+    handled_names,
+    "notFound",
+  ) { "#domainNotFound" } else if str_list_contains(handled_names, "divByZero") { "#divisionError" } else {
+    "#domainError"
+  };
+  l_str = format_type(env.arena, it, leaf_ty.raw);
+  o_str = format_type(env.arena, it, ok_ty.raw);
+  msg = "failure arm silently swallows "
+    ++ atom_desc
+    ++ " into an in-domain `"
+    ++ l_str
+    ++ "` value overlapping `"
+    ++ o_str
+    ++ "`; rewrite to a disjoint domain failure atom (e.g. `"
+    ++ ex_atom
+    ++ "`) or mark the intentional sentinel with `@sentinel`";
+  d0 = diag_warning(W_SILENT_SENTINEL, sp, msg);
+  r1: RepairOption = repair_single(
+    sp,
+    "@sentinel value",
+    "mark this intentional in-domain sentinel explicitly with `@sentinel`",
+  );
+  r2: RepairOption = repair_single(
+    sp,
+    ex_atom,
+    "rewrite the failure to a disjoint domain-specific atom (`" ++ ex_atom ++ "`)",
+  );
+  d1 = diag_with_repair(diag_with_repair(d0, r1), r2);
+  d2 = if str_list_contains(handled_names, "outOfBounds") {
+    diag_with_note(
+      d1,
+      "or guard statically before indexing (e.g. `if i >= 0 && i < xs.len { ... }`) "
+        ++ "to eliminate `#outOfBounds`",
+    )
+  } else { d1 };
+  d3 = if str_list_contains(handled_names, "divByZero") {
+    diag_with_note(
+      d2,
+      "or guard statically before dividing (e.g. `if d != 0 { ... }`) to eliminate `#divByZero`",
+    )
+  } else { d2 };
+  env with { diags = env.diags.push(d3) }
+}
+
+/// Checks whether [arm] is an unguarded pure identity pass-through `x -> x`.
+local is_identity_passthrough_arm(ast: AstArena, arm: MatchArm) -> bool = if arm.guard is not #none {
+  false
+} else {
+  bound = match arena_pat(ast, arm.pat) { #name(s) -> s, #is(ip) -> ip.binder, _ -> #none };
+  match bound {
+    #none -> false,
+    sym -> {
+      leaf = loop {
+        initial .cur = arm.body;
+        initial .go = true;
+        while go;
+        match arena_expr(ast, cur) {
+          #block(bk) -> if bk.stmts.len == 0 {
+            match bk.tail {
+              #none -> {
+                go' = false;
+              },
+              tl -> {
+                cur' = tl;
+              },
+            }
+          } else {
+            go' = false;
+          },
+          _ -> {
+            go' = false;
+          },
+        };
+      }.cur;
+      match arena_expr(ast, leaf) { #name(bs) -> bs.raw == sym.raw, _ -> false }
+    },
+  }
+};
+
+/// Checks whether [pat_id] matches only failure atoms or a wildcard.
+local is_failure_match_pat(ast: AstArena, pat_id: PatId) -> bool = loop {
+  initial .stack: [PatId] = [pat_id];
+  initial .ok = true;
+  while stack.len > 0 && ok;
+  (rest, pid) = stack.pop();
+  match arena_pat(ast, pid) {
+    #atom(_) -> {
+      stack' = rest;
+    },
+    #wild -> {
+      stack' = rest;
+    },
+    #name(_) -> {
+      stack' = rest;
+    },
+    #or(items) -> {
+      stack' = loop k {
+        initial .s = rest;
+        while k < items.len;
+        s' = s.push(items[k]);
+      }.s;
+    },
+    _ -> {
+      stack' = rest;
+      ok' = false;
+    },
+  };
+}.ok;
+
+/// Collects atom tag names from a match arm pattern, falling back to [fallback_tags].
+local collect_match_pat_atoms(
+  ast: AstArena,
+  it: StringInterner,
+  pat_id: PatId,
+  fallback_tags: [int],
+) -> [Utf8String] {
+  found = loop {
+    initial .stack: [PatId] = [pat_id];
+    initial .tags: [SymId] = [];
+    while stack.len > 0;
+    (rest, pid) = stack.pop();
+    match arena_pat(ast, pid) {
+      #atom(pa) -> {
+        stack' = rest;
+        tags' = tags.push(pa.name);
+      },
+      #or(items) -> {
+        stack' = loop k {
+          initial .s = rest;
+          while k < items.len;
+          s' = s.push(items[k]);
+        }.s;
+      },
+      _ -> {
+        stack' = rest;
+      },
+    };
+  }.tags;
+  if found.len == 0 { resolve_raw_tag_names(it, fallback_tags) } else { resolve_sym_names(it, found) }
+}
+
+/// Resolves a list of [SymId] tag names via [it].
+local resolve_sym_names(it: StringInterner, tags: [SymId]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < tags.len;
+  out' = match interner_resolve(it, tags[i]) { #none -> out, nm -> out.push(nm) };
+}.out;
+
+/// Resolves raw integer symbol IDs via [it].
+local resolve_raw_tag_names(it: StringInterner, tags: [int]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < tags.len;
+  out' = match interner_resolve(it, SymId(raw: tags[i])) { #none -> out, nm -> out.push(nm) };
+}.out;
+
+/// Finds a `@sentinel` annotation inside [annots].
+local find_sentinel_annot(annots: [Annot], it: StringInterner) -> Annot | #none = loop i {
+  initial .res: Annot | #none = #none;
+  while i < annots.len && res is #none;
+  a = annots[i];
+  res' = match interner_resolve(it, a.name) { #none -> #none, nm -> if nm == "sentinel" then a else #none };
+}.res;
+
+/// Returns the `@sentinel` annotation span on [id], falling back to the expression span.
+local sentinel_annot_span(ast: AstArena, it: StringInterner, id: ExprId) -> Span {
+  fb = match arena_expr_span(ast, id) { #none -> @sentinel span_synthetic(), s -> s };
+  match arena_expr(ast, id) {
+    #annotated(an) -> match find_sentinel_annot(an.annots, it) { #none -> fb, a -> a.span },
+    _ -> fb,
+  }
+}
+
+/// Looks up the inferred type of [eid] in [env], defaulting to `never`.
+local lookup_expr_ty(env: TypeEnv, eid: ExprId) -> TypeId = env.expr_types[eid]
+  else #notFound -> @sentinel env.arena.never;
+
+/// Checks whether [items] contains [needle].
+local str_list_contains(items: [Utf8String], needle: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < items.len && !found;
+  found' = items[i] == needle;
+}.found;

@@ -72,17 +72,26 @@ pub fn check_expr_iter(
     let mut callables: Vec<CallableFrame> =
         vec![CallableFrame::with_def(fn_ctx, env.active_fn_def)];
     let mut aliases: FastHashMap<DefId, OverloadSetId> = FastHashMap::default();
+    let mut sentinels = crate::sentinel_lint::SentinelTracker::default();
     let gen_frame_base = env.gen_plans.frames.len();
     while let Some(step) = work.pop() {
-        step_engine(
+        let post_id = step.order_expr_id();
+        crate::gen_check::track_block_step(env, inputs, &step);
+        route_step(
             env,
             inputs,
             &mut callables,
             &mut aliases,
+            &mut sentinels,
             step,
             &mut work,
             &mut vals,
         );
+        if let Some(eid) = post_id
+            && let Some(ty) = env.expr_types.get(eid.0).copied()
+        {
+            crate::order::propagate_expr_order(env, inputs, eid, ty);
+        }
         if env.gen_plans.frames.len() > gen_frame_base {
             crate::gen_check::drain_ready_gen_frames(
                 env,
@@ -94,6 +103,7 @@ pub fn check_expr_iter(
             );
         }
     }
+    sentinels.emit_misplaced(env, inputs);
     let body_ty = vals.pop().unwrap_or(env.arena.never);
     debug_assert!(
         vals.is_empty(),
@@ -110,30 +120,16 @@ pub fn check_expr_iter(
     body_ty
 }
 
-fn step_engine(
-    env: &mut TypeEnv,
-    inputs: &CheckInputs<'_>,
-    callables: &mut Vec<CallableFrame>,
-    aliases: &mut FastHashMap<DefId, OverloadSetId>,
-    step: Step,
-    work: &mut Vec<Step>,
-    vals: &mut Vec<TypeId>,
-) {
-    let post_id = step.order_expr_id();
-    crate::gen_check::track_block_step(env, inputs, &step);
-    route_step(env, inputs, callables, aliases, step, work, vals);
-    if let Some(eid) = post_id
-        && let Some(ty) = env.expr_types.get(eid.0).copied()
-    {
-        crate::order::propagate_expr_order(env, inputs, eid, ty);
-    }
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "step router threads worklist, aliases, and sentinel tracker"
+)]
 fn route_step(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
     callables: &mut Vec<CallableFrame>,
     aliases: &mut FastHashMap<DefId, OverloadSetId>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -217,7 +213,9 @@ fn route_step(
         | Step::AfterMatchScrutinee { .. }
         | Step::NextMatchArm(_)
         | Step::AfterMatchGuard { .. }
-        | Step::AfterMatchArm { .. } => step_else_and_match(env, inputs, step, work, vals),
+        | Step::AfterMatchArm { .. } => {
+            step_else_and_match(env, inputs, sentinels, step, work, vals)
+        }
     }
 }
 

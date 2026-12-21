@@ -124,6 +124,7 @@ mod remap_topdown;
 pub mod repairs;
 pub mod rt_compile_wire;
 pub mod scan;
+pub mod sentinel_lint;
 pub mod store_schema;
 mod stream_ops;
 mod stream_ops_types;
@@ -429,6 +430,7 @@ pub use scan::{
     derive_scan_output_order, finite_state_cardinality, parse_scan_method_name,
     scalar_carrier_of_type, synthesize_scan_combiner,
 };
+pub use sentinel_lint::{E_MISPLACED_SENTINEL, W_REDUNDANT_SENTINEL, W_SILENT_SENTINEL};
 pub use tx::{TrialTx, TxMark, UndoEntry};
 pub use ty_lower::{lower_builtin_type_name, lower_type};
 pub use ufcs::index_ufcs_candidates;

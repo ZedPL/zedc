@@ -142,7 +142,7 @@ Every type printed in a diagnostic, hover, obligation report, or hole **must par
 
 ## 6. Categorized Normative Diagnostic Catalog
 
-The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`393`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`crates/zed-diag/src/diag_catalog*.rs`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
+The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`400`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`crates/zed-diag/src/diag_catalog*.rs`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
 
 ### 6.1 Types, Domains, Literals, Casts, and Operators
 
@@ -153,6 +153,7 @@ The tables below consolidate the normative rejection and warning families across
 | `No int equals the value` (`int(7r/2r)`, unproved-whole `int(x)`) | Cast site, constant value or domain containing non-integer | `round`, `round(..., ties: #away)`, `floor`, `ceil`, `trunc`, `awayFromZero`; runtime guard `r: f64 = trunc(x); if x.isFinite && x == r { int(x) } else { ... }` |
 | Value outside integer domain (`mod`, `floatMod`, bit ops, `^`, `isqrt`/`ilog2`, parameter refinement) | Call + argument domain, required domain (`int[1..]`, `int[0..<2^w]`, etc.), refinement site | Guarded `if` test (binding complex expr to fresh name), `rat` power (`2r^k`) for `^`, wider literal `width`, or `.refine(p)` |
 | Loose / family atom unhandled at call, index, `if`, destructuring, or non-bubbling position | Operation, keypath position, atom(s) with introduction sites | Explicit `else #a -> d` or multi-arm `else #a -> d1, #b -> d2` (using bare atom or `#_` patterns), `match` covering each atom + `rest -> rest`, or `where` filter on level |
+| Silent in-domain sentinel / redundant or misplaced `@sentinel` (`W_SILENT_SENTINEL`, `W_REDUNDANT_SENTINEL`, `E_MISPLACED_SENTINEL`) | Handled failure atom(s), overlapping leaf type & `T_ok`, or illegal `@sentinel` site | Mark intentional sentinel with `@sentinel` (`@sentinel -1`, `@sentinel if ...`), rewrite to a disjoint domain failure atom (`#invalidIndex`, `#domainNotFound`), statically guard (`if i >= 0 && i < xs.len`), or remove redundant/misplaced `@sentinel` |
 | Operation that always fails / unsatisfiable declared constraints | Failing operation, disjoint domain/refinement derivation | Fix constant/domain or widen type; never silently accept dead always-failing code |
 | Linear / residue / opaque-predicate structural refusal | Expression, undecided constraints/atoms, nearest tractable rule | Runtime `if` / `.refine(...)`, rewrite inside tractable fragment, split helper functions (`f1`, `f2`), or rung-8 `proof { }` |
 | Non-contractive, non-regular, or non-monotone recursive type | Cycle of recursive `type` declarations and offending negative/expanding occurrence | Guard recursion under a constructor (`#cons`, struct field) or remove non-monotone negation |

@@ -12,6 +12,7 @@ use crate::diag_catalog_part6::RULES_PART6;
 use crate::diag_catalog_part7::RULES_PART7;
 use crate::diag_catalog_part8::RULES_PART8;
 use crate::diag_catalog_part9::RULES_PART9;
+use crate::diag_catalog_part10::RULES_PART10;
 use crate::model::Severity;
 use crate::render_json::write_json_str;
 use crate::repair::RepairSafety;
@@ -27,6 +28,7 @@ const PARTS: &[&[RuleExplain]] = &[
     RULES_PART7,
     RULES_PART8,
     RULES_PART9,
+    RULES_PART10,
 ];
 
 const fn total_rule_count() -> usize {

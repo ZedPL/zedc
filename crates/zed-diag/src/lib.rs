@@ -6,6 +6,7 @@
 
 mod diag_catalog;
 mod diag_catalog_part1;
+mod diag_catalog_part10;
 mod diag_catalog_part2;
 mod diag_catalog_part3;
 mod diag_catalog_part4;

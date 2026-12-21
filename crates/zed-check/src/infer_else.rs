@@ -21,6 +21,7 @@ use crate::ops::synth_logical;
 pub(crate) fn step_else_and_match(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -41,13 +42,14 @@ pub(crate) fn step_else_and_match(
         Step::FinishAnnotated { id } => {
             let ty = vals.pop().unwrap_or(env.arena.never);
             crate::elab::reduce_plan::validate_annotated_fold_policy(env, inputs, id);
+            sentinels.record_if_sentinel(inputs, id);
             record(env, id, ty, vals);
         }
         Step::EnterElse { .. }
         | Step::AfterElseBase { .. }
         | Step::NextElseArm { .. }
-        | Step::AfterElseArm { .. } => step_else(env, inputs, step, work, vals),
-        _ => step_match(env, inputs, step, work, vals),
+        | Step::AfterElseArm { .. } => step_else(env, inputs, sentinels, step, work, vals),
+        _ => step_match(env, inputs, sentinels, step, work, vals),
     }
 }
 
@@ -195,6 +197,7 @@ fn short_circuit_only_ty(arena: &TypeArena, op: BinOp, pure_lhs: TypeId) -> Type
 fn step_else(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -264,7 +267,7 @@ fn step_else(
                 arm_tys,
                 mode,
             };
-            finish_else_arm(env, st, mark, work, vals);
+            finish_else_arm(env, inputs, sentinels, st, mark, work, vals);
         }
         _ => {}
     }
@@ -272,6 +275,8 @@ fn step_else(
 
 fn finish_else_arm(
     env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     mut st: ElseState,
     mark: crate::tx::TxMark,
     work: &mut Vec<Step>,
@@ -282,6 +287,17 @@ fn finish_else_arm(
         .arms
         .get(st.idx)
         .is_some_and(|a| env.effects.dead_branches.is_dead_branch_root(a.body));
+    if let Some(&arm) = st.arms.get(st.idx) {
+        crate::sentinel_lint::check_else_arm_sentinel(
+            env,
+            inputs,
+            st.id,
+            arm,
+            st.non_atom,
+            arm_dead,
+            sentinels,
+        );
+    }
     if !arm_dead {
         st.arm_tys.push(arm_ty);
     }
@@ -408,6 +424,7 @@ fn next_else_arm(
 fn step_match(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     step: Step,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
@@ -439,7 +456,7 @@ fn step_match(
             let scrutinee_ty = vals.pop().unwrap_or(env.arena.never);
             start_match(env, inputs, id, scrutinee, scrutinee_ty, arms, mode, work);
         }
-        Step::NextMatchArm(st) => step_next_match_arm(env, inputs, *st, work, vals),
+        Step::NextMatchArm(st) => step_next_match_arm(env, inputs, sentinels, *st, work, vals),
         Step::AfterMatchGuard {
             guard_expr,
             arm_body,

@@ -349,3 +349,56 @@ fn block_annotated_wildcards_negated_expr_stmts_and_bare_asc_trailing_comma() ->
     assert_plain_and_canon_roundtrip(691, long_call)?;
     Ok(())
 }
+
+#[test]
+fn sentinel_annot_never_consumes_paren_expr_as_args() -> TestRes {
+    let mut interner = Interner::new();
+    // `@sentinel (-1)` inside match arm followed by another arm starting with an Ident (`x -> x`).
+    let src =
+        "f(xs: [int], i: int) -> int = match xs[i] { #outOfBounds -> @sentinel (-1), x -> x };\n";
+    let parsed = parse_module(FileId(90), src, &mut interner);
+    assert!(
+        parsed.errors.is_empty(),
+        "unexpected errors: {:?}",
+        parsed.errors
+    );
+    let Some(Decl::Function { body, .. }) = parsed.arena.decl(parsed.top_decls[0]) else {
+        return Err("expected Decl::Fn".into());
+    };
+    let Some(Expr::Match { arms, .. }) = parsed.arena.expr(*body) else {
+        return Err("expected Expr::Match".into());
+    };
+    assert_eq!(arms.len(), 2);
+    let Some(Expr::Annotated { annots, expr }) = parsed.arena.expr(arms[0].body) else {
+        return Err("expected Expr::Annotated in match arm".into());
+    };
+    assert_eq!(annots.len(), 1);
+    assert_eq!(interner.resolve(annots[0].name), Some("sentinel"));
+    assert!(!annots[0].has_parens && annots[0].args.is_empty());
+    assert!(matches!(parsed.arena.expr(*expr), Some(Expr::Unary { .. })));
+
+    // `@sentinel (a + b)` in an `else` arm followed by another `else` arm.
+    let (a2, e2, errs2) = parse_expr(
+        FileId(91),
+        "xs[i] else #outOfBounds -> @sentinel (a + b), #notFound -> @sentinel (-1)",
+        &mut interner,
+    );
+    assert!(errs2.is_empty(), "unexpected errors: {errs2:?}");
+    let Some(Expr::Else { arms: earms, .. }) = a2.expr(e2) else {
+        return Err("expected Expr::Else".into());
+    };
+    assert_eq!(earms.len(), 2);
+    let Some(Expr::Annotated {
+        annots: a0,
+        expr: ex0,
+    }) = a2.expr(earms[0].body)
+    else {
+        return Err("expected Expr::Annotated for `@sentinel (a + b)`".into());
+    };
+    assert!(!a0[0].has_parens && a0[0].args.is_empty());
+    assert!(matches!(
+        a2.expr(*ex0),
+        Some(Expr::Binary { op: BinOp::Add, .. })
+    ));
+    Ok(())
+}

@@ -89,12 +89,13 @@ pub(crate) fn start_match(
 pub(crate) fn step_next_match_arm(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     mut st: MatchCheckState,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
 ) {
     if st.idx >= st.arms.len() {
-        finish_match(env, inputs, st, vals);
+        finish_match(env, inputs, sentinels, st, vals);
         return;
     }
     let arm = st.arms[st.idx];
@@ -297,6 +298,7 @@ pub(crate) fn step_after_match_arm(
 fn finish_match(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
+    sentinels: &mut crate::sentinel_lint::SentinelTracker,
     st: MatchCheckState,
     vals: &mut Vec<TypeId>,
 ) {
@@ -354,6 +356,14 @@ fn finish_match(
             refusal_diag(span, &refusal),
         ),
     }
+    crate::sentinel_lint::check_match_sentinel(
+        env,
+        inputs,
+        st.scrutinee_ty,
+        &st.arms,
+        &st.reachable_arms,
+        sentinels,
+    );
     if env.config.enforce_uniform_blocks {
         crate::block_check::check_match_uniform_branches(env, inputs, st.id, &st.reachable_arms);
     }

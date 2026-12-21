@@ -297,6 +297,12 @@ impl Parser<'_> {
     }
 
     fn annot_parens_are_args(&self, in_head: bool, allow_decl_or_semi: bool) -> bool {
+        if matches!(
+            self.peek(),
+            TokenKind::Annot(sym) if self.interner.resolve(sym) == Some("sentinel")
+        ) {
+            return false;
+        }
         let Some(close) = self.find_matching_paren(self.pos + 1) else {
             return true;
         };
