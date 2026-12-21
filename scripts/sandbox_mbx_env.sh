@@ -131,12 +131,10 @@ mbx_disk_guard() {
       "${_mbx_shared_root}/.zed_shared_target_"* \
       "${_mbx_shared_root}/.shared_target_"* 2>/dev/null || true
   fi
-  # Reclaim stale temp spills, redundant .crate archives, and local/sibling rustdoc HTML + llvm-cov hogs.
+  # Reclaim stale temp spills and local/sibling rustdoc HTML + llvm-cov hogs
+  # (NEVER delete .cargo/registry/cache/*.crate — Cargo expects cached tarballs to remain intact).
   find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
   find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
-  if [ -d "${_mbx_shared_root}/.cargo/registry/cache" ]; then
-    find "${_mbx_shared_root}/.cargo/registry/cache" -type f -name '*.crate' -mmin +60 -delete 2>/dev/null || true
-  fi
   local d sub
   for d in "${PWD}" "${_mbx_shared_root}"/c_*; do
     [ -d "${d}" ] || continue
@@ -186,7 +184,6 @@ flock -n 9 || exit 0
 while true; do
   find "${ROOT}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
   find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
-  [ -d "${ROOT}/.cargo/registry/cache" ] && find "${ROOT}/.cargo/registry/cache" -type f -name '*.crate' -mmin +60 -delete 2>/dev/null || true
   for d in "${ROOT}"/c_*; do
     [ -d "${d}" ] || continue
     for sub in build/cargo/doc target/doc build/cov target/llvm-cov-target target/debug/incremental; do
