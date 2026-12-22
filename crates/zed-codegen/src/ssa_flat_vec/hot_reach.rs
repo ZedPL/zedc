@@ -14,7 +14,9 @@ use cranelift_frontend::FunctionBuilder;
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_rt::{ObjTag, tag};
-use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ValueId, ZirModule, ZirType};
+#[cfg(test)]
+use zed_zir::FuncId;
+use zed_zir::{ApplyTarget, NodeKind, RegionId, ValueId, ZirModule, ZirType};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_lower::FuncLowerCtx;
@@ -126,7 +128,7 @@ fn mark_cycle_funcs(adj: &[Vec<usize>], hot: &mut [bool], queue: &mut Vec<usize>
 }
 
 /// Computes transitive loop-hot reachability for `zir` via a bounded call-graph fixed-point.
-pub(super) fn compute_transitive_loop_hot(zir: &ZirModule) -> Vec<bool> {
+pub(crate) fn compute_transitive_loop_hot(zir: &ZirModule) -> Vec<bool> {
     let n = zir.funcs.len();
     if n == 0 {
         return Vec::new();
@@ -191,11 +193,6 @@ pub(super) fn compute_transitive_loop_hot(zir: &ZirModule) -> Vec<bool> {
     hot
 }
 
-fn is_transitively_loop_hot(zir: &ZirModule, fid: FuncId) -> bool {
-    let table = compute_transitive_loop_hot(zir);
-    table.get(fid.index()).copied().unwrap_or(false)
-}
-
 /// Returns `true` when `fl` should emit inline `FlatVec` `get`/`set` fast paths:
 /// either already in a direct loop / small module, or transitively reachable from a loop.
 pub(super) fn should_inline_flat_vec<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
@@ -205,7 +202,7 @@ pub(super) fn should_inline_flat_vec<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) ->
     fl.mctx
         .ext
         .active_func_id
-        .is_some_and(|fid| is_transitively_loop_hot(fl.mctx.zir, fid))
+        .is_some_and(|fid| fl.mctx.ext.loop_hot_funcs.is_flat_vec_hot(fid))
 }
 
 /// Returns the static unboxed element representation (`UnboxedI64` / `UnboxedF64`)
@@ -288,6 +285,14 @@ pub(super) fn try_emit_specialized_get<M: Module>(
         );
     }
     None
+}
+
+#[cfg(test)]
+pub(super) fn is_transitively_loop_hot(zir: &ZirModule, fid: FuncId) -> bool {
+    compute_transitive_loop_hot(zir)
+        .get(fid.0 as usize)
+        .copied()
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

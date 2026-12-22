@@ -415,6 +415,8 @@ fn emit_module_object_inner(
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
     builder.per_function_section(true);
     let mut obj_mod = UnwindObjectModule::new(ObjectModule::new(builder), config.emit_dwarf);
+    let defer_clif_opt = opt_plan.enabled && obj_mod.is_parallel();
+    obj_mod.set_optimize_clif(defer_clif_opt);
     let rt = declare_rt_symbols(&mut obj_mod)?;
     let atoms_did = define_atoms_rodata(&mut obj_mod, config.atoms)?;
 
@@ -431,6 +433,7 @@ fn emit_module_object_inner(
         fuel_limits: prep.fuel(ov.fuel_limits),
         backends: remapped_b.as_ref().or(ov.backends),
         par_lowering: config.target.par_lowering(),
+        defer_clif_opt,
         ..LowerOpts::default()
     };
     let (mut lowered, _, _) = lower_module_inner(
@@ -442,6 +445,7 @@ fn emit_module_object_inner(
         config.atoms,
         lower_opts,
     )?;
+    obj_mod.set_optimize_clif(false);
     opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
     opt_plan.stats.linalg_kernels_lowered = lowered.linalg_kernels_lowered;
@@ -469,7 +473,7 @@ fn finish_object_product(
     sources: Option<&SourceMap>,
     config: &AotConfig,
 ) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
-    let (mut product, cie, unwinds) = obj_mod.finish();
+    let (mut product, cie, unwinds) = obj_mod.finish().map_err(|e| *e)?;
     let debug_summary = emit_dwarf_if_enabled(
         &mut product,
         &lowered.debug_funcs,

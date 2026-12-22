@@ -1,13 +1,12 @@
 //! Iterative structural, acyclicity, arity, and dominance validator for ZIR modules.
 
+mod facts_par;
 mod repr;
 
 use zed_ds::{BitSet, Id};
-use zed_hash::FastHashSet;
 
 use crate::ddg_validate::{check_attached_plans, check_ddg_ranks};
 use crate::error::ZirError;
-use crate::facts::{AliasClass, ZirType};
 use crate::ir::{
     ApplyTarget, IdSpan, NodeId, NodeKind, PrimOp, RegionId, RegionKind, ValueId, ValueOrigin,
     ZirModule,
@@ -67,46 +66,7 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
             count: module.funcs.len(),
         });
     }
-    let mut type_stack: Vec<&ZirType> = Vec::new();
-    let mut field_seen: FastHashSet<zed_intern::SymId> = FastHashSet::default();
-    for (idx, fact) in module.edge_facts.iter().enumerate() {
-        let vid = ValueId(u32::try_from(idx).unwrap_or(u32::MAX));
-        if let AliasClass::Region(rid) = fact.alias
-            && rid.index() >= module.regions.len()
-        {
-            return Err(ZirError::RegionOutOfBounds {
-                region: rid,
-                count: module.regions.len(),
-            });
-        }
-        let bad_fact = fact
-            .domain
-            .as_ref()
-            .and_then(|dom| {
-                if dom
-                    .interval
-                    .as_ref()
-                    .is_some_and(|iv| iv.is_inverted() && !dom.is_bottom)
-                {
-                    Some("inverted integer interval on non-bottom domain")
-                } else if dom.congruence.as_ref().is_some_and(|c| !c.is_valid()) {
-                    Some("invalid congruence modulus or remainder")
-                } else if dom
-                    .finite_set
-                    .as_ref()
-                    .is_some_and(|v| v.windows(2).any(|w| w[0] >= w[1]))
-                {
-                    Some("finite_set must be strictly ascending without duplicates")
-                } else {
-                    None
-                }
-            })
-            .or_else(|| (!fact.cost.is_valid()).then_some("invalid WorkSpan cost hint"));
-        if let Some(reason) = bad_fact {
-            return Err(ZirError::InvalidEdgeFact { value: vid, reason });
-        }
-        check_type_well_formed(vid, &fact.ty, &mut type_stack, &mut field_seen)?;
-    }
+    facts_par::check_edge_facts_parallel(module)?;
     check_keypath_table(module)?;
     check_remap_table(module)?;
     let rank_by_val = check_ddg_ranks(module)?;
@@ -114,70 +74,6 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
     crate::ffi_meta::validate_ffi_metadata(module)?;
     crate::linalg_ad_meta::validate_linalg_ad_metadata(module)?;
     check_attached_plans(module, &rank_by_val)
-}
-
-fn is_leaf_type(ty: &ZirType) -> bool {
-    !matches!(
-        ty,
-        ZirType::Record(_)
-            | ZirType::Tuple(_)
-            | ZirType::Union(_)
-            | ZirType::Array(_)
-            | ZirType::Set(_)
-            | ZirType::Range(_)
-            | ZirType::Map(_, _)
-            | ZirType::Function { .. }
-    )
-}
-
-fn check_type_well_formed<'a>(
-    vid: ValueId,
-    root: &'a ZirType,
-    stack: &mut Vec<&'a ZirType>,
-    seen: &mut FastHashSet<zed_intern::SymId>,
-) -> Result<(), ZirError> {
-    if is_leaf_type(root) {
-        return Ok(());
-    }
-    stack.clear();
-    stack.push(root);
-    while let Some(ty) = stack.pop() {
-        match ty {
-            ZirType::Record(fields) => {
-                let dup = if fields.len() > 8 {
-                    seen.clear();
-                    seen.reserve(fields.len());
-                    fields.iter().any(|(sym, fty)| {
-                        stack.push(fty);
-                        !seen.insert(*sym)
-                    })
-                } else {
-                    fields.iter().enumerate().any(|(i, (sym, fty))| {
-                        stack.push(fty);
-                        fields[..i].iter().any(|(prev, _)| prev == sym)
-                    })
-                };
-                if dup {
-                    return Err(ZirError::InvalidEdgeFact {
-                        value: vid,
-                        reason: "record type contains duplicate field name",
-                    });
-                }
-            }
-            ZirType::Tuple(items) | ZirType::Union(items) => stack.extend(items.iter()),
-            ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => stack.push(elem),
-            ZirType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            ZirType::Function { params, results } => {
-                stack.extend(params.iter());
-                stack.extend(results.iter());
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn check_required_remap_descriptors(module: &ZirModule) -> Result<(), ZirError> {

@@ -9,9 +9,11 @@ use crate::ir::{ApplyTarget, NodeId, NodeKind, PortOp, RegionId, ValueId, ValueO
 use crate::validate::for_each_child_region;
 
 /// Returns `true` iff `ty` contains [`ZirType::State`] anywhere inside its
-/// type tree (iteratively, covering `Function`, `Union`, `Tuple`, `Record`,
-/// `Array`, `Map`, `Set`, and `Range`).
-pub(crate) fn type_has_state(ty: &ZirType) -> bool {
+/// type tree using caller-supplied `stack` scratch (zero per-call heap allocs).
+pub(super) fn type_has_state_with_scratch<'a>(
+    ty: &'a ZirType,
+    stack: &mut Vec<&'a ZirType>,
+) -> bool {
     match ty {
         ZirType::State(_) => return true,
         ZirType::Unknown
@@ -26,7 +28,8 @@ pub(crate) fn type_has_state(ty: &ZirType) -> bool {
         | ZirType::Atom(_) => return false,
         _ => {}
     }
-    let mut stack = vec![ty];
+    stack.clear();
+    stack.push(ty);
     while let Some(cur) = stack.pop() {
         match cur {
             ZirType::State(_) => return true,
@@ -58,13 +61,35 @@ pub(crate) fn type_has_state(ty: &ZirType) -> bool {
     false
 }
 
+/// Returns `true` iff `ty` contains [`ZirType::State`] anywhere inside its
+/// type tree (iteratively, covering `Function`, `Union`, `Tuple`, `Record`,
+/// `Array`, `Map`, `Set`, and `Range`).
+pub(crate) fn type_has_state(ty: &ZirType) -> bool {
+    let mut stack = Vec::new();
+    type_has_state_with_scratch(ty, &mut stack)
+}
+
 /// Returns `true` iff a runtime value of type `ty` is directly a linear state
 /// token or a [`ZirType::Union`] containing a linear state token.
 pub(super) fn is_state_value_ty(ty: &ZirType) -> bool {
     let ZirType::Union(top) = ty else {
         return matches!(ty, ZirType::State(_));
     };
-    let mut stack: Vec<&ZirType> = top.iter().collect();
+    let mut nested = false;
+    for arm in top {
+        match arm {
+            ZirType::State(_) => return true,
+            ZirType::Union(_) => nested = true,
+            _ => {}
+        }
+    }
+    if !nested {
+        return false;
+    }
+    let mut stack: Vec<&ZirType> = top
+        .iter()
+        .filter(|t| matches!(t, ZirType::Union(_)))
+        .collect();
     while let Some(cur) = stack.pop() {
         match cur {
             ZirType::State(_) => return true,

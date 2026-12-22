@@ -412,18 +412,37 @@ impl ZirType {
         if let Some(repr) = classify_non_union_repr(self, domain) {
             return repr;
         }
-        let mut stack: Vec<&Self> = vec![self];
-        let mut acc: Option<ValueRepr> = None;
-        while let Some(cur) = stack.pop() {
-            let Some(part) = classify_non_union_repr(cur, domain) else {
-                if let Self::Union(arms) = cur {
-                    stack.extend(arms.iter());
-                }
-                continue;
+        let Self::Union(top) = self else {
+            return ValueRepr::UnboxedScalar;
+        };
+        let (mut acc, mut nested) = (None, None);
+        for (i, arm) in top.iter().enumerate() {
+            let Some(part) = classify_non_union_repr(arm, domain) else {
+                nested = Some(i);
+                break;
             };
-            acc = Some(acc.map_or(part, |prev| prev.union(part)));
+            acc = Some(acc.map_or(part, |p: ValueRepr| p.union(part)));
             if acc == Some(ValueRepr::Mixed) {
                 return ValueRepr::Mixed;
+            }
+        }
+        let Some(start) = nested else {
+            return acc.unwrap_or(ValueRepr::UnboxedScalar);
+        };
+        let mut stack: Vec<&Self> = top[start..].iter().collect();
+        while let Some(cur) = stack.pop() {
+            match classify_non_union_repr(cur, domain) {
+                Some(part) => {
+                    acc = Some(acc.map_or(part, |p| p.union(part)));
+                    if acc == Some(ValueRepr::Mixed) {
+                        return ValueRepr::Mixed;
+                    }
+                }
+                None => {
+                    if let Self::Union(arms) = cur {
+                        stack.extend(arms.iter());
+                    }
+                }
             }
         }
         acc.unwrap_or(ValueRepr::UnboxedScalar)
@@ -438,58 +457,35 @@ fn classify_non_union_repr(ty: &ZirType, domain: Option<&DomainSummary>) -> Opti
         | ZirType::F32
         | ZirType::State(_)
         | ZirType::Atom(Some(_)) => ValueRepr::UnboxedScalar,
-        ZirType::Int => {
-            if domain.is_some_and(int_domain_fits_machine_word) {
-                ValueRepr::UnboxedScalar
-            } else {
-                ValueRepr::Mixed
-            }
+        ZirType::Int if domain.is_some_and(int_domain_fits_machine_word) => {
+            ValueRepr::UnboxedScalar
         }
-        ZirType::Rat
-        | ZirType::Str
-        | ZirType::Bytes
-        | ZirType::Tuple(_)
-        | ZirType::Record(_)
-        | ZirType::Array(_)
-        | ZirType::Map(_, _)
-        | ZirType::Set(_)
-        | ZirType::Range(_)
-        | ZirType::Function { .. } => ValueRepr::HeapRc,
-        ZirType::Unknown | ZirType::Atom(None) => ValueRepr::Mixed,
+        ZirType::Int | ZirType::Unknown | ZirType::Atom(None) => ValueRepr::Mixed,
         ZirType::Union(_) => return None,
+        _ => ValueRepr::HeapRc,
     })
 }
 
-/// Returns `true` iff every value of the integer domain is representable as an
-/// inline signed machine word (`i64`), matching the runtime's single inline
-/// integer tag. Values in `[2^63, u64::MAX]` are heap-allocated big integers at
-/// runtime and therefore MUST stay reference-counted.
+/// Returns `true` iff every value of the integer domain fits in an inline `i64`.
 fn int_domain_fits_machine_word(dom: &DomainSummary) -> bool {
     if dom.is_bottom {
         return true;
     }
-    if let Some(interval) = &dom.interval
-        && let (Some(lo), Some(hi)) = (&interval.lo, &interval.hi)
+    if let Some(iv) = &dom.interval
+        && let (Some(lo), Some(hi)) = (&iv.lo, &iv.hi)
         && range_fits_machine_word(lo, hi)
     {
         return true;
     }
-    if let Some(cong) = &dom.congruence
-        && cong.modulus.is_zero()
-        && range_fits_machine_word(&cong.rem, &cong.rem)
+    if let Some(c) = &dom.congruence
+        && c.modulus.is_zero()
+        && range_fits_machine_word(&c.rem, &c.rem)
     {
         return true;
     }
-    if let Some(vals) = &dom.finite_set
-        && !vals.is_empty()
-    {
-        let i64_lo = Int::from(i64::MIN);
-        let i64_hi = Int::from(i64::MAX);
-        if vals.iter().all(|v| *v >= i64_lo && *v <= i64_hi) {
-            return true;
-        }
-    }
-    false
+    dom.finite_set
+        .as_ref()
+        .is_some_and(|vals| !vals.is_empty() && vals.iter().all(|v| range_fits_machine_word(v, v)))
 }
 
 fn range_fits_machine_word(lo: &Int, hi: &Int) -> bool {

@@ -15,8 +15,8 @@ use super::core::EGraph;
 use super::ematch::{EGraphIndex, EmatchConfig, EmatchHit, EmatchProgram};
 use super::ematch_vm::run_ematch_indexed_tracked;
 use super::fold::{TaintState, apply_const_folds, apply_nary_ac_reductions, map_limit_stop};
-use super::node::{EClassId, EGraphError, EUnaryOp};
-use super::pat::{EPat, EPatNode, EmatchError};
+use super::node::{EClassId, EGraphError};
+use super::pat::EmatchError;
 use super::rules::{EGraphRewriteRule, ProofLawSet};
 
 /// Configuration for [`BackoffScheduler`].
@@ -133,6 +133,11 @@ pub enum SaturationError {
     EGraph(#[from] EGraphError),
 }
 
+/// Precompiled e-matching rule set reusable across [`BackoffScheduler`] runs.
+pub struct CompiledRules<'a> {
+    rules: Vec<CompiledRule<'a>>,
+}
+
 struct CompiledRule<'a> {
     rule: &'a EGraphRewriteRule,
     program: EmatchProgram,
@@ -140,6 +145,9 @@ struct CompiledRule<'a> {
     dropped_var_slots: Vec<usize>,
     rhs_has_float: bool,
     rhs_has_wipe: bool,
+}
+
+struct RuleBackoff {
     match_limit: usize,
     ban_length: usize,
     ban_remaining: usize,
@@ -158,6 +166,19 @@ impl BackoffScheduler {
         Ok(Self { config })
     }
 
+    /// Compiles and validates `rules` once for repeated [`Self::saturate_compiled`] calls.
+    pub fn compile_rules<'a>(
+        &self,
+        rules: &'a [EGraphRewriteRule],
+    ) -> Result<CompiledRules<'a>, SaturationError> {
+        if self.config.check_acyclicity {
+            check_weak_term_acyclicity(rules)?;
+        }
+        Ok(CompiledRules {
+            rules: compile_rules_inner(rules)?,
+        })
+    }
+
     /// Runs deterministic equality saturation on `eg` under `rules` until
     /// fixpoint or an explicit budget limit is reached.
     pub fn saturate(
@@ -165,33 +186,42 @@ impl BackoffScheduler {
         eg: &mut EGraph,
         rules: &[EGraphRewriteRule],
     ) -> Result<SaturationReport, SaturationError> {
-        if self.config.check_acyclicity {
-            check_weak_term_acyclicity(rules)?;
-        }
-        let mut compiled = compile_rules(rules, self.config)?;
-        let mut report = SaturationReport::default();
+        let compiled = self.compile_rules(rules)?;
+        self.saturate_compiled(eg, &compiled)
+    }
 
+    /// Runs deterministic equality saturation on `eg` using precompiled `compiled` rules.
+    pub fn saturate_compiled(
+        &self,
+        eg: &mut EGraph,
+        compiled: &CompiledRules<'_>,
+    ) -> Result<SaturationReport, SaturationError> {
+        let mut backoff: Vec<RuleBackoff> = (0..compiled.rules.len())
+            .map(|_| RuleBackoff {
+                match_limit: self.config.default_match_limit,
+                ban_length: self.config.default_ban_length,
+                ban_remaining: 0,
+            })
+            .collect();
+        let mut report = SaturationReport::default();
         if !eg.is_clean()
             && let Err(err) = eg.rebuild()
         {
             report.stop_reason = Some(map_limit_stop(err)?);
             return Ok(report);
         }
-
         for _ in 0..self.config.max_iterations {
-            unban_if_all_banned(&mut compiled);
+            unban_if_all_banned(&mut backoff);
             report.iterations += 1;
-
             let index = EGraphIndex::build(eg);
             let mut taint = TaintState::build(eg);
             let (matched_batches, vm_step_limited) =
-                self.match_iteration(&index, &mut compiled, &mut report);
-
+                self.match_iteration(&index, &compiled.rules, &mut backoff, &mut report);
             let iter_merges = self.apply_iteration(
                 eg,
                 &index,
                 &mut taint,
-                &compiled,
+                &compiled.rules,
                 &matched_batches,
                 &mut report,
             )?;
@@ -210,7 +240,7 @@ impl BackoffScheduler {
             };
             if iter_merges == 0
                 && rstats.congruence_merges == 0
-                && !fast_forward_banned(&mut compiled)
+                && !fast_forward_banned(&mut backoff)
             {
                 report.stop_reason = Some(if vm_step_limited {
                     SaturationStopReason::VmStepLimit
@@ -227,27 +257,27 @@ impl BackoffScheduler {
     fn match_iteration(
         &self,
         index: &EGraphIndex,
-        compiled: &mut [CompiledRule<'_>],
+        compiled: &[CompiledRule<'_>],
+        backoff: &mut [RuleBackoff],
         report: &mut SaturationReport,
     ) -> (Vec<(usize, Vec<EmatchHit>)>, bool) {
-        let mut matched_batches = Vec::new();
-        let mut any_step_limited = false;
-        for (idx, cr) in compiled.iter_mut().enumerate() {
-            if cr.ban_remaining > 0 {
-                cr.ban_remaining -= 1;
+        let (mut matched_batches, mut any_step_limited) = (Vec::new(), false);
+        for (idx, (cr, bo)) in compiled.iter().zip(backoff.iter_mut()).enumerate() {
+            if bo.ban_remaining > 0 {
+                bo.ban_remaining -= 1;
                 continue;
             }
             let em_cfg = EmatchConfig {
-                max_matches_per_rule: cr.match_limit,
+                max_matches_per_rule: bo.match_limit,
                 max_vm_steps: self.config.max_vm_steps,
             };
             let (hits, step_limited) =
                 run_ematch_indexed_tracked(index, &cr.program, em_cfg).unwrap_or_default();
             any_step_limited |= step_limited;
-            if hits.len() >= cr.match_limit {
-                cr.ban_remaining = cr.ban_length;
-                cr.match_limit = cr.match_limit.saturating_mul(2);
-                cr.ban_length = cr
+            if hits.len() >= bo.match_limit {
+                bo.ban_remaining = bo.ban_length;
+                bo.match_limit = bo.match_limit.saturating_mul(2);
+                bo.ban_length = bo
                     .ban_length
                     .saturating_mul(2)
                     .min(self.config.max_ban_length);
@@ -382,15 +412,8 @@ fn check_rule_hit_guards(
     (allowed, retained_wipe, retained_float)
 }
 
-fn compile_rules<'a>(
-    rules: &'a [EGraphRewriteRule],
-    config: SchedulerConfig,
-) -> Result<Vec<CompiledRule<'a>>, EmatchError> {
-    let mut order: Vec<(u32, usize)> = rules
-        .iter()
-        .enumerate()
-        .map(|(idx, r)| (r.id, idx))
-        .collect();
+fn compile_rules_inner(rules: &[EGraphRewriteRule]) -> Result<Vec<CompiledRule<'_>>, EmatchError> {
+    let mut order: Vec<(u32, usize)> = rules.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
     order.sort_unstable();
     let mut out = Vec::with_capacity(rules.len());
     for (_, idx) in order {
@@ -398,8 +421,7 @@ fn compile_rules<'a>(
         rule.rhs.validate_rhs_vars(&rule.lhs)?;
         let program = EmatchProgram::compile_valid(&rule.lhs);
         let rhs_vars = rule.rhs.collect_vars();
-        let mut retained_var_slots = Vec::new();
-        let mut dropped_var_slots = Vec::new();
+        let (mut retained_var_slots, mut dropped_var_slots) = (Vec::new(), Vec::new());
         for (slot, v) in program.vars().iter().enumerate() {
             if rhs_vars.binary_search(v).is_ok() {
                 retained_var_slots.push(slot);
@@ -407,7 +429,7 @@ fn compile_rules<'a>(
                 dropped_var_slots.push(slot);
             }
         }
-        let (rhs_has_float, rhs_has_wipe) = scan_pat_taint_markers(&rule.rhs);
+        let (rhs_has_float, rhs_has_wipe) = super::fold::scan_pat_taint_markers(&rule.rhs);
         out.push(CompiledRule {
             rule,
             program,
@@ -415,56 +437,30 @@ fn compile_rules<'a>(
             dropped_var_slots,
             rhs_has_float,
             rhs_has_wipe,
-            match_limit: config.default_match_limit,
-            ban_length: config.default_ban_length,
-            ban_remaining: 0,
         });
     }
     Ok(out)
 }
 
-fn scan_pat_taint_markers(pat: &EPat) -> (bool, bool) {
-    let nodes = pat.nodes();
-    let mut visited = vec![false; nodes.len()];
-    let mut stack = vec![pat.root()];
-    let (mut has_float, mut has_wipe) = (false, false);
-    while let Some(pid) = stack.pop() {
-        let idx = pid.0 as usize;
-        if visited[idx] {
-            continue;
-        }
-        visited[idx] = true;
-        match &nodes[idx] {
-            EPatNode::ConstF64(_) | EPatNode::ConstF32(_) => has_float = true,
-            EPatNode::Unary(EUnaryOp::Wipe, a) => {
-                has_wipe = true;
-                stack.push(*a);
-            }
-            other => other.for_each_child(|c| stack.push(c)),
-        }
-    }
-    (has_float, has_wipe)
-}
-
-fn unban_if_all_banned(compiled: &mut [CompiledRule<'_>]) {
-    if !compiled.is_empty() && compiled.iter().all(|c| c.ban_remaining > 0) {
-        let _ = fast_forward_banned(compiled);
+fn unban_if_all_banned(backoff: &mut [RuleBackoff]) {
+    if !backoff.is_empty() && backoff.iter().all(|c| c.ban_remaining > 0) {
+        let _ = fast_forward_banned(backoff);
     }
 }
 
-fn fast_forward_banned(compiled: &mut [CompiledRule<'_>]) -> bool {
-    let min_ban = compiled
+fn fast_forward_banned(backoff: &mut [RuleBackoff]) -> bool {
+    let Some(delta) = backoff
         .iter()
         .filter(|c| c.ban_remaining > 0)
         .map(|c| c.ban_remaining)
-        .min();
-    if let Some(delta) = min_ban {
-        for cr in compiled {
-            cr.ban_remaining = cr.ban_remaining.saturating_sub(delta);
-        }
-        return true;
+        .min()
+    else {
+        return false;
+    };
+    for bo in backoff {
+        bo.ban_remaining = bo.ban_remaining.saturating_sub(delta);
     }
-    false
+    true
 }
 
 fn classify_hit(

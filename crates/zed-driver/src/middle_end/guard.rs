@@ -8,7 +8,10 @@ use zed_opt::{OptError, PipelineOptConfig};
 use zed_zir::ModuleRcPlan;
 use zed_zir::{AliasClass, ZirModule, validate_module};
 
-use super::pass_cert::{MiddleEndPassKind, certify_and_verify_middle_end_pass};
+use super::pass_cert::{
+    MiddleEndPassKind, ModuleSnapshot, certify_and_verify_from_snapshot,
+    certify_and_verify_middle_end_pass,
+};
 use super::{
     MiddleEndLevel, MiddleEndOutput, MiddleEndReport, OptimizedModule, Optimizer, host_target_kind,
     validate_cryptosafe_fast_path, vector_par_pass,
@@ -55,6 +58,33 @@ fn all_funcs_cryptosafe(m: &ZirModule) -> bool {
     count == n
 }
 
+pub(super) fn optimize_and_check_owned(
+    mut before: ZirModule,
+    interner: &Interner,
+    cfg: &PipelineOptConfig,
+    optimizer: Optimizer,
+    report: &mut MiddleEndReport,
+) -> Result<OptimizedModule, DriverError> {
+    for fact in &mut before.edge_facts {
+        if fact.alias == AliasClass::Unique {
+            fact.alias = AliasClass::Unknown;
+        }
+    }
+    validate_module(&before).map_err(OptError::from)?;
+    let out = optimizer(&before, interner, cfg)?;
+    report.law_rewrites = out.law_stats.rewrites_applied;
+    report.fusions = out.fuse_stats.fusions_applied;
+    report.deforested = out.fuse_stats.deforested_intermediates;
+    report.cert_steps = out.cert.steps.len();
+    let mut opt = out.module;
+    validate_module(&opt).map_err(OptError::from)?;
+    check_r3_opt_audit(&before, &opt, &out.cert, interner, true)?;
+    drop(before);
+    let rc = plan_and_verify_opt_rc(&mut opt)?;
+    Ok((opt, rc))
+}
+
+#[cfg(test)]
 pub(super) fn optimize_and_check(
     before: &ZirModule,
     interner: &Interner,
@@ -62,32 +92,7 @@ pub(super) fn optimize_and_check(
     optimizer: Optimizer,
     report: &mut MiddleEndReport,
 ) -> Result<OptimizedModule, DriverError> {
-    let before = &untrusted_unique(before);
-    validate_module(before).map_err(OptError::from)?;
-    let out = optimizer(before, interner, cfg)?;
-    report.law_rewrites = out.law_stats.rewrites_applied;
-    report.fusions = out.fuse_stats.fusions_applied;
-    report.deforested = out.fuse_stats.deforested_intermediates;
-    report.cert_steps = out.cert.steps.len();
-    let mut opt = out.module;
-    validate_module(&opt).map_err(OptError::from)?;
-    check_r3_opt_audit(before, &opt, &out.cert, interner, true)?;
-    let rc = plan_and_verify_opt_rc(&mut opt)?;
-    Ok((opt, rc))
-}
-
-/// Copy of `module` with every input `AliasClass::Unique` edge fact reset to
-/// `Unknown`. The refcount planner never trusts input `Unique` either; the
-/// re-planning step writes back `Unique` only where it proves exclusive
-/// ownership, so laws gated on `Unique` never act on an unproved claim.
-fn untrusted_unique(module: &ZirModule) -> ZirModule {
-    let mut out = module.clone();
-    for fact in &mut out.edge_facts {
-        if fact.alias == AliasClass::Unique {
-            fact.alias = AliasClass::Unknown;
-        }
-    }
-    out
+    optimize_and_check_owned(before.clone(), interner, cfg, optimizer, report)
 }
 
 pub(super) fn run_ad_opt_pass(
@@ -155,20 +160,19 @@ pub(super) fn run_rec_dp_pass(
     if !allow_rec_transform {
         return Ok(());
     }
-    let before = opt.clone();
+    let before_snap = ModuleSnapshot::capture(opt);
     let cfg = zed_opt::RecDpConfig::default();
     let stats = match zed_opt::rec_dp_module(opt, interner, &cfg) {
         Ok(v) => v,
         Err(e) => return Err(DriverError::Runtime(format!("rec_dp failed: {e}"))),
     };
     if stats.funcs_lowered > 0 {
-        certify_and_verify_middle_end_pass(
+        certify_and_verify_from_snapshot(
             MiddleEndPassKind::RecDp,
-            &before,
+            &before_snap,
             opt,
             stats.funcs_lowered,
         )?;
-        drop(before);
         report.cert_steps += 1;
         report.rec_dp_lowered += stats.funcs_lowered;
         report.rec_dp_wavefronts += stats.wavefront_lowered;
@@ -189,7 +193,7 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
     let sas = zed_opt::sroa_small_arrays_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
-    let before_o8 = opt.clone();
+    let before_o8 = ModuleSnapshot::capture(opt);
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     let cse = zed_opt::cse_record_len_validated(opt);
     let fdc = zed_opt::fast_div_const_validated(opt);
@@ -209,10 +213,9 @@ pub(super) fn run_wave_o8_pre_fusion_passes(
         + sb.total_rewrites()
         + dae.total_rewrites();
     if o8_changes > 0 {
-        certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
+        certify_and_verify_from_snapshot(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
     }
-    drop(before_o8);
     let gh = zed_opt::hoist_and_sink_gamma_validated(opt);
     let db = zed_opt::narrow_demanded_bits_validated(opt);
     Ok(pc.changed()

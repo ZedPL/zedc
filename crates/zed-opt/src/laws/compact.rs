@@ -45,7 +45,7 @@ pub(crate) fn compact_module_with_node_map(
     let maps = assign_reachable_ids(module, batch);
     let mut out = ZirModule::new();
     out.entry = module.entry;
-    out.consts = module.consts.clone();
+    out.consts = std::mem::take(&mut module.consts);
     for (_, func) in module.funcs.iter_enumerated() {
         let new_body = maps.region_map[func.body.index()].unwrap_or(func.body);
         out.funcs.push(FuncDef {
@@ -203,14 +203,18 @@ fn remap_edge_fact(mut fact: EdgeFact, region_map: &[Option<RegionId>]) -> EdgeF
     fact
 }
 
-fn allocate_placeholder_arenas(module: &ZirModule, maps: &CompactMaps, out: &mut ZirModule) {
+fn allocate_placeholder_arenas(module: &mut ZirModule, maps: &CompactMaps, out: &mut ZirModule) {
+    let mut old_facts = std::mem::take(&mut module.edge_facts);
     for &old_rid in &maps.reachable_regions {
         if let Some(old_reg) = module.regions.get(old_rid) {
             let new_rid = maps.region_map[old_rid.index()].unwrap_or(old_rid);
             let mut new_params = Vec::with_capacity(old_reg.params.len());
             for (idx, &old_p) in old_reg.params.iter().enumerate() {
                 let fact = remap_edge_fact(
-                    module.edge_fact(old_p).cloned().unwrap_or_default(),
+                    old_facts
+                        .get_mut(old_p.index())
+                        .map(std::mem::take)
+                        .unwrap_or_default(),
                     &maps.region_map,
                 );
                 let name = module.values.get(old_p).and_then(|v| v.name);
@@ -240,7 +244,10 @@ fn allocate_placeholder_arenas(module: &ZirModule, maps: &CompactMaps, out: &mut
                         .enumerate()
                     {
                         let fact = remap_edge_fact(
-                            module.edge_fact(old_v).cloned().unwrap_or_default(),
+                            old_facts
+                                .get_mut(old_v.index())
+                                .map(std::mem::take)
+                                .unwrap_or_default(),
                             &maps.region_map,
                         );
                         let name = module.values.get(old_v).and_then(|v| v.name);

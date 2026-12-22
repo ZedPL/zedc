@@ -11,8 +11,8 @@ use zed_intern::SymId;
 
 use super::linearity::summarize_region;
 use super::state_graph::{CallableIndex, is_concrete_non_state, is_state_value_ty};
-use super::type_check::mark_initial_non_token_origins;
-use super::{LinearToken, MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
+use super::type_check::{mark_initial_non_token_origins, precompute_fn_state_flags};
+use super::{MSG_LAM_OUTER, RegionStateSummary, is_root_unit_const, port_err};
 use crate::error::ZirError;
 use crate::facts::ZirType;
 use crate::ir::{ApplyTarget, NodeId, NodeKind, RegionId, ValueId, ZirModule};
@@ -63,11 +63,14 @@ pub(super) struct ParametricSolver<'a> {
     pub(super) cls_state_ty: Vec<Option<&'a ZirType>>,
     pub(super) cls_concrete_non_state: Vec<bool>,
     pub(super) cls_violation: Vec<Option<PortViolation>>,
+    pub(super) val_is_state_ty: Vec<bool>,
+    pub(super) val_is_concrete_non_state: Vec<bool>,
+    pub(super) val_fn_has_state: Option<Vec<bool>>,
     pub(super) state: Vec<bool>,
     pub(super) val_poly_slot: Vec<u32>,
     pub(super) summaries: Vec<CallableSummary<'a>>,
     pub(super) scc_poly_violations: Vec<Vec<Option<PortViolation>>>,
-    region_sums: Vec<RegionStateSummary>,
+    pub(super) region_sums: Vec<RegionStateSummary>,
     poly_rep: Vec<(u64, ValueId)>,
     pub(super) root_poly: Vec<(u64, u32)>,
     pub(super) stamp: u64,
@@ -80,23 +83,26 @@ impl<'a> ParametricSolver<'a> {
         let uf_parent = (0..v_len)
             .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
             .collect();
-        let mut cls_fixed_state = vec![false; v_len];
-        let mut cls_state_ty = vec![None; v_len];
+        let (mut cls_fixed_state, mut cls_state_ty) = (vec![false; v_len], vec![None; v_len]);
         let mut cls_concrete_non_state = vec![false; v_len];
+        let (mut val_is_state_ty, mut val_is_concrete_non_state) =
+            (vec![false; v_len], vec![false; v_len]);
         for (i, fact) in m.edge_facts.iter().enumerate() {
             let vid = ValueId(u32::try_from(i).unwrap_or(u32::MAX));
             if is_state_value_ty(&fact.ty) {
-                cls_fixed_state[i] = true;
-                cls_state_ty[i] = Some(&fact.ty);
-            } else if is_concrete_non_state(&fact.ty) && !idx.is_lambda_capture_val(m, vid) {
-                cls_concrete_non_state[i] = true;
+                (cls_fixed_state[i], cls_state_ty[i], val_is_state_ty[i]) =
+                    (true, Some(&fact.ty), true);
+            } else if is_concrete_non_state(&fact.ty) {
+                val_is_concrete_non_state[i] = true;
+                cls_concrete_non_state[i] = !idx.is_lambda_capture_val(m, vid);
             }
         }
+        let val_fn_has_state = precompute_fn_state_flags(m);
         mark_initial_non_token_origins(m, &cls_fixed_state, &mut cls_concrete_non_state);
         let state = cls_fixed_state.to_vec();
+        let scc_len = idx.sccs.components.len();
         let mut summaries = Vec::new();
         summaries.resize_with(idx.callables.len(), CallableSummary::default);
-        let scc_poly_violations = vec![Vec::new(); idx.sccs.components.len()];
         let mut region_sums = Vec::new();
         region_sums.resize_with(m.regions.len(), RegionStateSummary::default);
         Self {
@@ -108,10 +114,13 @@ impl<'a> ParametricSolver<'a> {
             cls_state_ty,
             cls_concrete_non_state,
             cls_violation: vec![None; v_len],
+            val_is_state_ty,
+            val_is_concrete_non_state,
+            val_fn_has_state,
             state,
             val_poly_slot: vec![u32::MAX; v_len],
             summaries,
-            scc_poly_violations,
+            scc_poly_violations: vec![Vec::new(); scc_len],
             region_sums,
             poly_rep: Vec::new(),
             root_poly: vec![(0, u32::MAX); v_len],
@@ -192,20 +201,7 @@ impl<'a> ParametricSolver<'a> {
             }
         }
         self.summarize_scc_regions(&comp, &mut poly_assign.violations)?;
-        let mut scc_minted: Vec<SymId> = Vec::new();
-        for &cid in &comp {
-            let body = self.idx.callables[cid].body;
-            for &tok in &self.region_sums[body.index()].fixed.consumed_outer {
-                if let LinearToken::RootPort(port) = tok {
-                    scc_minted.push(port);
-                }
-            }
-        }
-        scc_minted.sort_unstable();
-        scc_minted.dedup();
-        // Call sites refuse callees minting > 1 port (`MSG_ROOT_MULTI`), so keeping <= 2
-        // witnesses makes per-member copies and call-site replays `O(1)`.
-        scc_minted.truncate(2);
+        let scc_minted = self.collect_scc_minted(&comp);
         let recheck = !scc_minted.is_empty() && self.scc_has_internal_call(scc_idx, &comp);
         self.store_scc_summaries(scc_idx, &comp, poly_assign, scc_minted);
         // Member visit order affects which error fires first, never the rejected module set.

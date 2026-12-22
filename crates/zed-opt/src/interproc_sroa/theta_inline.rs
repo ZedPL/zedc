@@ -19,6 +19,13 @@ const MAX_THETA_INLINE_NODES: usize = 96;
 /// Maximum inlining rounds inside `Theta` bodies (covers multi-stage pipelines).
 const MAX_INLINE_ROUNDS: usize = 3;
 
+/// Returns `true` iff at least one bounded private non-recursive record helper
+/// call inside a non-crypto `Theta` body is eligible for inlining.
+pub(crate) fn has_theta_inline_candidates(module: &ZirModule, closed_world: bool) -> bool {
+    let scan = scan_module(module, closed_world);
+    !find_theta_inline_candidates(module, &scan).is_empty()
+}
+
 /// Inlines bounded private non-recursive record helpers called inside non-crypto
 /// `Theta` loop bodies. Returns the number of call sites inlined.
 pub(crate) fn inline_theta_record_helpers(module: &mut ZirModule, closed_world: bool) -> usize {

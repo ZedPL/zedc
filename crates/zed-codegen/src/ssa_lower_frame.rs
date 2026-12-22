@@ -477,6 +477,7 @@ pub(crate) struct LowerOpts<'a> {
     pub(crate) fuel_limits: Option<&'a FuelLimits>,
     pub(crate) backends: Option<&'a crate::ssa_vec_backends::BackendKernelBundle>,
     pub(crate) par_lowering: crate::strategy::ParLowering,
+    pub(crate) defer_clif_opt: bool,
 }
 
 pub(crate) type LowerInnerOut = (

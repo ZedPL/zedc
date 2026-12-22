@@ -120,7 +120,7 @@ fn mcp_exposes_full_normative_peg_grammar_and_prompt_links() {
         "1x -> 8x",
         "<= 9.0x",
         "normative-docstring--commenting-standard",
-        "Static totality",
+        "Static Totality",
     ] {
         assert!(eng.contains(needle), "missing engineering rule `{needle}`");
     }

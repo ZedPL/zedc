@@ -16,7 +16,7 @@ use zed_zir::{
 
 use crate::codec_fuse::cert::CodecStageSummary;
 use crate::codec_fuse::clone::{clone_node_into, push_region_pool};
-use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
+use crate::codec_fuse::fold_norm::normalize_array_fold_concat_cand;
 use crate::codec_fuse::fuse_pair::{fuse_producer_consumer, neutralize_1out_node};
 use crate::codec_fuse::graph::scan_region_stage_graph;
 use crate::codec_fuse::scan::node_tree_uses_val;
@@ -90,15 +90,15 @@ impl LeafStageSummary {
 }
 
 /// Attempts cross-function `Direct(callee)` producer -> consumer fusion inside
-/// `enclosing` (`caller_func`), rolling back on any invariant or `ElseHandle`
-/// atom-order mismatch so `verify_carrier_codec_cert` always receives `Grade::Proved`.
+/// `enclosing` (`caller_func`), returning the validated candidate module and
+/// summary without mutating `module` until the caller commits.
 pub(super) fn try_fuse_direct_callee_producer(
-    module: &mut ZirModule,
+    module: &ZirModule,
     enclosing: RegionId,
     caller_func: FuncId,
     is_crypto: bool,
     leaf_summary: &LeafStageSummary,
-) -> Option<CodecStageSummary> {
+) -> Option<(ZirModule, CodecStageSummary)> {
     if is_crypto {
         return None;
     }
@@ -148,8 +148,7 @@ pub(super) fn try_fuse_direct_callee_producer(
             pre,
             leaf_summary,
         ) {
-            *module = cand;
-            return Some(summary);
+            return Some((cand, summary));
         }
     }
     None
@@ -242,7 +241,9 @@ fn try_inline_and_fuse_candidate(
     } else {
         (enclosing, caller_body)
     };
-    let _ = normalize_array_fold_concat(&mut cand, enclosing, false);
+    if let Some((c2, _, _)) = normalize_array_fold_concat_cand(&cand, enclosing, false) {
+        cand = c2;
+    }
     let sg = scan_region_stage_graph(&cand, enclosing, false);
     let (prod, cons) = sg.next_pair?;
     fuse_producer_consumer(&mut cand, enclosing, &prod, &cons)?;

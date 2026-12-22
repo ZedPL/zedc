@@ -296,15 +296,23 @@ pub(crate) fn run_vector_par_passes(
 ) -> Result<bool, DriverError> {
     let cfg = VectorParConfig::default();
     let promoted = promote_admitted_par_forks(module, &cfg.fork_config)?;
-    let mut work_mod;
-    let (plan_mod, cert) = if needs_trace_order_cert(module) {
-        work_mod = module.clone();
-        let c = crate::ddg_emit::emit_module_ddg_ranks(&mut work_mod, interner)?;
-        (&work_mod, Some(c))
+    let (cert, saved_ddg) = if needs_trace_order_cert(module) {
+        let prev = std::mem::take(&mut module.ddg_ranks);
+        match crate::ddg_emit::emit_module_ddg_ranks(module, interner) {
+            Ok(c) => (Some(c), Some(prev)),
+            Err(err) => {
+                module.ddg_ranks = prev;
+                return Err(err);
+            }
+        }
     } else {
-        (module as &ZirModule, None)
+        (None, None)
     };
-    let bundle = analyze_with_populated_ddg(plan_mod, cert.as_ref(), &cfg)?;
+    let bundle_res = analyze_with_populated_ddg(module, cert.as_ref(), &cfg);
+    if let Some(prev) = saved_ddg {
+        module.ddg_ranks = prev;
+    }
+    let bundle = bundle_res?;
     report.vectorized_loops = bundle.stats.vectorized_loops;
     report.tier_vector_plans = bundle.stats.tier_vector_plans;
     report.intrinsic_vec_rewrites = bundle.stats.intrinsic_vec_rewrites;

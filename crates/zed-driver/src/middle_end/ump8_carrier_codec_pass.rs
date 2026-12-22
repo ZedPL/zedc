@@ -154,6 +154,7 @@ pub fn run_ump8_carrier_codec_pass_with(
     )?;
     run_codec_fuse_stage(
         &mut candidate,
+        if stats.changed() { None } else { Some(&*opt) },
         interner,
         &mut stats,
         &mut touched_funcs,
@@ -271,6 +272,7 @@ fn run_carrier_fuse_stage(
 
 fn run_codec_fuse_stage(
     candidate: &mut ZirModule,
+    unchanged_orig: Option<&ZirModule>,
     interner: &Interner,
     stats: &mut Ump8PassStats,
     touched: &mut Vec<FuncId>,
@@ -280,7 +282,14 @@ fn run_codec_fuse_stage(
         &CodecFuseConfig,
     ) -> Result<CodecFuseResult, CodecFuseError>,
 ) -> Result<(), DriverError> {
-    let pre_codec = candidate.clone();
+    let owned_pre;
+    let pre_codec: &ZirModule = match unchanged_orig {
+        Some(orig) => orig,
+        None => {
+            owned_pre = candidate.clone();
+            &owned_pre
+        }
+    };
     let res = map_rt(
         stage_fn(candidate, interner, &CodecFuseConfig::release()),
         "codec_fuse failed",
@@ -294,7 +303,7 @@ fn run_codec_fuse_stage(
         ));
     };
     map_rt(
-        verify_codec_fuse_cert(&pre_codec, candidate, interner, cert),
+        verify_codec_fuse_cert(pre_codec, candidate, interner, cert),
         "codec_fuse_cert rejected",
     )?;
     for st in &cert.stages {

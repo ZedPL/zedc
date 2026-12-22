@@ -9,6 +9,8 @@ use zed_num::Int;
 #[path = "fold_ac.rs"]
 mod fold_ac;
 
+pub(crate) use fold_ac::scan_pat_taint_markers;
+
 const MAX_EGRAPH_CONST_INT_BITS: u64 = 4096;
 
 use super::analysis::{ConstLattice, MergeReason, RewriteSafety};
@@ -189,9 +191,25 @@ pub(crate) fn apply_const_folds(
 ) -> Result<usize, SaturationError> {
     let mut merges = 0usize;
     for &raw_root in index.live_roots() {
+        let init_root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
+        if taint.is_float(init_root)
+            || taint.is_wipe(init_root)
+            || matches!(
+                eg.classes_ref()[init_root.0 as usize].const_val,
+                ConstLattice::Int(_) | ConstLattice::Bool(_)
+            )
+        {
+            continue;
+        }
         for node in index.nodes_of(raw_root) {
             let root = EClassId(eg.uf_ref().find_immutable(raw_root.0));
-            if taint.is_float(root) || taint.is_wipe(root) {
+            if taint.is_float(root)
+                || taint.is_wipe(root)
+                || matches!(
+                    eg.classes_ref()[root.0 as usize].const_val,
+                    ConstLattice::Int(_) | ConstLattice::Bool(_)
+                )
+            {
                 break;
             }
             let Some(folded) = eval_exact_const_node(eg, node) else {

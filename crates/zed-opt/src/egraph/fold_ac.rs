@@ -12,8 +12,32 @@
 
 use super::super::analysis::MergeReason;
 use super::super::core::EGraph;
-use super::super::node::{EAcOp, EClassId, ENode};
+use super::super::node::{EAcOp, EClassId, ENode, EUnaryOp};
+use super::super::pat::{EPat, EPatNode};
 use super::super::rules::{ProofLawFlag, ProofLawSet};
+
+pub(crate) fn scan_pat_taint_markers(pat: &EPat) -> (bool, bool) {
+    let nodes = pat.nodes();
+    let mut visited = vec![false; nodes.len()];
+    let mut stack = vec![pat.root()];
+    let (mut has_float, mut has_wipe) = (false, false);
+    while let Some(pid) = stack.pop() {
+        let idx = pid.0 as usize;
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        match &nodes[idx] {
+            EPatNode::ConstF64(_) | EPatNode::ConstF32(_) => has_float = true,
+            EPatNode::Unary(EUnaryOp::Wipe, a) => {
+                has_wipe = true;
+                stack.push(*a);
+            }
+            other => other.for_each_child(|c| stack.push(c)),
+        }
+    }
+    (has_float, has_wipe)
+}
 
 /// Attempts a single-level multiset-preserving flatten of a nested `BitAnd` or
 /// `BitOr` `AcMulti` node strictly when flattening exposes at least one

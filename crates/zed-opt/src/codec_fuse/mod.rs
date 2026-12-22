@@ -46,7 +46,7 @@ pub use crate::codec_fuse::cert::{
     CarrierKind, CodecFuseCert, CodecFuseCertError, CodecStageSummary, StageRole,
     compute_codec_fuse_cert_digest, verify_codec_fuse_cert,
 };
-use crate::codec_fuse::fold_norm::normalize_array_fold_concat;
+use crate::codec_fuse::fold_norm::normalize_array_fold_concat_cand;
 use crate::codec_fuse::fuse_pair::fuse_producer_consumer;
 pub use crate::codec_fuse::graph::RejectReason;
 use crate::codec_fuse::graph::scan_region_stage_graph;
@@ -166,18 +166,21 @@ pub fn fuse_codec_pipelines(
         });
     }
     validate_module(module)?;
-    let before_snapshot = if config.certify {
-        Some((module.clone(), alpha_hash_module(module, interner)?))
-    } else {
-        None
-    };
+    let mut before_mod: Option<ZirModule> = None;
 
     let mut report = CodecFuseReport::default();
     let mut cert_stages: Vec<CodecStageSummary> = Vec::new();
     let mut region_to_func = map_regions_to_funcs(module);
 
     for _round in 0..config.max_rounds {
-        if !run_codec_fuse_round(module, &mut region_to_func, &mut report, &mut cert_stages) {
+        if !run_codec_fuse_round(
+            module,
+            config.certify,
+            &mut before_mod,
+            &mut region_to_func,
+            &mut report,
+            &mut cert_stages,
+        ) {
             break;
         }
     }
@@ -191,9 +194,10 @@ pub fn fuse_codec_pipelines(
         validate_module(module)?;
     }
 
-    let cert = if let Some((before_mod, before_digest)) = before_snapshot
+    let cert = if let Some(before_mod) = before_mod
         && !cert_stages.is_empty()
     {
+        let before_digest = alpha_hash_module(&before_mod, interner)?;
         let after_digest = alpha_hash_module(module, interner)?;
         let c = build_codec_fuse_cert(
             before_digest,
@@ -210,8 +214,23 @@ pub fn fuse_codec_pipelines(
     Ok(CodecFuseResult { report, cert })
 }
 
+fn commit_cand(
+    module: &mut ZirModule,
+    cand: ZirModule,
+    capture_before: bool,
+    before_mod: &mut Option<ZirModule>,
+) {
+    if capture_before && before_mod.is_none() {
+        *before_mod = Some(std::mem::replace(module, cand));
+    } else {
+        *module = cand;
+    }
+}
+
 fn run_codec_fuse_round(
     module: &mut ZirModule,
+    capture_before: bool,
+    before_mod: &mut Option<ZirModule>,
     region_to_func: &mut Vec<FuncId>,
     report: &mut CodecFuseReport,
     cert_stages: &mut Vec<CodecStageSummary>,
@@ -224,7 +243,10 @@ fn run_codec_fuse_round(
             .get(rid.index())
             .copied()
             .unwrap_or(FuncId(0));
-        if let Some((carrier, emits)) = normalize_array_fold_concat(module, rid, is_crypto) {
+        if let Some((cand, carrier, emits)) =
+            normalize_array_fold_concat_cand(module, rid, is_crypto)
+        {
+            commit_cand(module, cand, capture_before, before_mod);
             report.stages_fused += 1;
             report.buffers_eliminated += 1;
             report.emit_sites_rewritten += emits as usize;
@@ -254,7 +276,7 @@ fn run_codec_fuse_round(
                 && reconcile_unrolled_else_atoms(&mut cand, fbody, &pre_else)
                 && validate_module(&cand).is_ok()
             {
-                *module = cand;
+                commit_cand(module, cand, capture_before, before_mod);
                 report.stages_fused += 1;
                 report.buffers_eliminated += 1;
                 report.emit_sites_rewritten += prod.emit_sites as usize;
@@ -270,9 +292,10 @@ fn run_codec_fuse_round(
                 return true;
             }
         }
-        if let Some(summary) =
+        if let Some((cand, summary)) =
             try_fuse_direct_callee_producer(module, rid, func, is_crypto, &leaf_summary)
         {
+            commit_cand(module, cand, capture_before, before_mod);
             report.stages_fused += 1;
             report.buffers_eliminated += 1;
             report.emit_sites_rewritten += summary.emit_sites_rewritten as usize;
@@ -281,7 +304,14 @@ fn run_codec_fuse_round(
             return true;
         }
     }
-    if try_collapse_unrolled_intra(module, &in_crypto, report, cert_stages) {
+    if try_collapse_unrolled_intra(
+        module,
+        capture_before,
+        before_mod,
+        &in_crypto,
+        report,
+        cert_stages,
+    ) {
         *region_to_func = map_regions_to_funcs(module);
         return true;
     }
@@ -311,6 +341,8 @@ fn map_regions_to_funcs(module: &ZirModule) -> Vec<FuncId> {
 
 fn try_collapse_unrolled_intra(
     module: &mut ZirModule,
+    capture_before: bool,
+    before_mod: &mut Option<ZirModule>,
     in_crypto: &[bool],
     report: &mut CodecFuseReport,
     cert_stages: &mut Vec<CodecStageSummary>,
@@ -331,11 +363,12 @@ fn try_collapse_unrolled_intra(
         let Some(cbody) = cand.funcs.get(fid).map(|f| f.body) else {
             continue;
         };
-        if let Some((carrier, emits)) = normalize_array_fold_concat(&mut cand, cbody, false)
-            && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
-            && validate_module(&cand).is_ok()
+        if let Some((mut cand2, carrier, emits)) =
+            normalize_array_fold_concat_cand(&cand, cbody, false)
+            && reconcile_unrolled_else_atoms(&mut cand2, cbody, &pre_else)
+            && validate_module(&cand2).is_ok()
         {
-            *module = cand;
+            commit_cand(module, cand2, capture_before, before_mod);
             report.stages_fused += 1;
             report.buffers_eliminated += 1;
             report.emit_sites_rewritten += emits as usize;
@@ -356,7 +389,7 @@ fn try_collapse_unrolled_intra(
             && reconcile_unrolled_else_atoms(&mut cand, cbody, &pre_else)
             && validate_module(&cand).is_ok()
         {
-            *module = cand;
+            commit_cand(module, cand, capture_before, before_mod);
             report.stages_fused += 1;
             report.buffers_eliminated += 1;
             report.emit_sites_rewritten += prod.emit_sites as usize;

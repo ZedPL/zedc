@@ -4,23 +4,96 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use zed_intern::Interner;
-use zed_opt::egraph::EGraph;
-use zed_opt::egraph::cert::emit_egraph_cert_for_extracted;
+use zed_opt::egraph::cert::{emit_egraph_cert_for_extracted, rules_to_verified_custom};
 use zed_opt::egraph::zir_bridge::{
     PureSubdag, SubdagConfig, SubdagReplacement, ZirBridgeError, collect_nested_regions,
     emit_extracted_to_zir_module, extract_pure_subdags_in_region, lower_pure_subdag_to_egraph,
     splice_extracted_subdags_into_module,
 };
-use zed_opt::egraph::{ExtractedDag, ExtractedNode};
+use zed_opt::egraph::{
+    BackoffScheduler, CompiledRules, EGraph, EGraphRewriteRule, ExtractedDag, ExtractedNode,
+    ProofLawFlag, distributive_rule, standard_algebraic_rules,
+};
 use zed_span::Span;
+use zed_verify::egraph_verify::{CertLawFlags, CertSort, VerifyPolicy};
 use zed_zir::{FuncId, NodeKind, PrimOp, Region, ZirModule, ZirType, validate_module};
 
 use super::egraph_pass::{
-    EGraphCertEntry, EGraphPassConfig, build_cert_and_policy, check_egraph_cert_with_policy,
-    egraph_err, egraph_err_val, is_skippable_egraph_err, saturate_and_extract,
+    EGraphCertEntry, EGraphPassConfig, check_egraph_cert_with_policy, egraph_err, egraph_err_val,
+    is_skippable_egraph_err, saturate_and_extract_compiled,
 };
 use crate::DriverError;
+
+fn egraph_thread_count() -> usize {
+    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
+
+/// Evaluates `f` over `items` across CPU cores with lock-free work-stealing and
+/// returns outputs in exact `0..items.len()` deterministic order.
+pub(super) fn run_parallel_ordered<T, R, F>(items: &[T], f: F) -> Result<Vec<R>, DriverError>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R, DriverError> + Sync,
+{
+    let n = items.len();
+    let threads = egraph_thread_count();
+    if n < 8 || threads <= 1 {
+        let mut out = Vec::with_capacity(n);
+        for item in items {
+            out.push(f(item)?);
+        }
+        return Ok(out);
+    }
+    let workers = threads.min(n);
+    let next = AtomicUsize::new(0);
+    let batches: Vec<Vec<(usize, Result<R, DriverError>)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next_ref = &next;
+                let f_ref = &f;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        local.push((idx, f_ref(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut ordered: Vec<Option<Result<R, DriverError>>> = (0..n).map(|_| None).collect();
+    for batch in batches {
+        for (idx, res) in batch {
+            ordered[idx] = Some(res);
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for slot in ordered {
+        let res = slot
+            .ok_or_else(|| DriverError::Runtime("parallel e-graph worker panicked".to_owned()))?;
+        out.push(res?);
+    }
+    Ok(out)
+}
 
 /// Mutable accumulators updated by [`run_subdag_pass`].
 pub(super) struct SubdagAccum<'a> {
@@ -37,9 +110,7 @@ struct PendingSubdag {
     span: Span,
 }
 
-/// Runs bounded pure scalar sub-DAG e-graph convergence over `candidates`
-/// (functions containing `Theta`/`Gamma` or non-flat ops skipped by whole-func
-/// lowering) and splices all independently verified improvements into `module`.
+#[cfg(test)]
 pub(super) fn run_subdag_pass(
     module: &ZirModule,
     candidates: &[(FuncId, bool)],
@@ -47,41 +118,84 @@ pub(super) fn run_subdag_pass(
     interner: &Interner,
     acc: &mut SubdagAccum<'_>,
 ) -> Result<Option<ZirModule>, DriverError> {
+    let (rules, sched) = build_egraph_rules_and_sched(cfg)?;
+    let compiled = sched.compile_rules(&rules).map_err(egraph_err_val)?;
+    run_subdag_pass_compiled(
+        module, candidates, cfg, interner, &rules, sched, &compiled, acc,
+    )
+}
+
+/// Runs bounded pure scalar sub-DAG e-graph convergence over `candidates`
+/// (functions containing `Theta`/`Gamma` or non-flat ops skipped by whole-func
+/// lowering) in parallel and splices all independently verified improvements
+/// into `module` in exact deterministic candidate order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares precompiled e-graph rules across workers"
+)]
+pub(super) fn run_subdag_pass_compiled(
+    module: &ZirModule,
+    candidates: &[(FuncId, bool)],
+    cfg: &EGraphPassConfig,
+    interner: &Interner,
+    rules: &[EGraphRewriteRule],
+    sched: BackoffScheduler,
+    compiled: &CompiledRules<'_>,
+    acc: &mut SubdagAccum<'_>,
+) -> Result<Option<ZirModule>, DriverError> {
     if candidates.is_empty() {
         return Ok(None);
     }
     let sd_cfg = SubdagConfig::default();
-    let mut pending: Vec<PendingSubdag> = Vec::new();
-    let mut touched_funcs = 0usize;
-
-    for &(fid, is_cryptosafe) in candidates {
+    let per_cand = run_parallel_ordered(candidates, |&(fid, is_cryptosafe)| {
         let Some(fdef) = module.funcs.get(fid) else {
-            continue;
+            return Ok(Vec::new());
         };
         let regions = collect_nested_regions(module, fdef.body, sd_cfg.max_regions_per_func);
-        let mut func_improved = false;
+        let mut items: Vec<(EGraphCertEntry, PendingSubdag)> = Vec::new();
         for rid in regions {
             let subdags = extract_pure_subdags_in_region(module, rid, sd_cfg);
             for sd in subdags {
-                let Some((entry, extracted)) =
-                    converge_one_subdag(module, fid, fdef.name, is_cryptosafe, &sd, cfg, interner)?
+                let Some((entry, extracted)) = converge_one_subdag(
+                    module,
+                    fid,
+                    fdef.name,
+                    is_cryptosafe,
+                    &sd,
+                    cfg,
+                    interner,
+                    rules,
+                    sched,
+                    compiled,
+                )?
                 else {
                     continue;
                 };
-                *acc.merges += entry.rule_merges;
-                *acc.newton_sccs += entry.newton_sccs;
-                acc.certs.push(entry);
-                pending.push(PendingSubdag {
-                    subdag: sd,
-                    extracted,
-                    span: fdef.span,
-                });
-                func_improved = true;
+                items.push((
+                    entry,
+                    PendingSubdag {
+                        subdag: sd,
+                        extracted,
+                        span: fdef.span,
+                    },
+                ));
             }
         }
-        if func_improved {
-            *acc.funcs += 1;
-            touched_funcs += 1;
+        Ok(items)
+    })?;
+    let mut pending: Vec<PendingSubdag> = Vec::new();
+    let mut touched_funcs = 0usize;
+    for items in per_cand {
+        if items.is_empty() {
+            continue;
+        }
+        *acc.funcs += 1;
+        touched_funcs += 1;
+        for (entry, pend) in items {
+            *acc.merges += entry.rule_merges;
+            *acc.newton_sccs += entry.newton_sccs;
+            acc.certs.push(entry);
+            pending.push(pend);
         }
     }
 
@@ -118,6 +232,10 @@ fn skip_or_egraph_err(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares precompiled e-graph rules across workers"
+)]
 fn converge_one_subdag(
     module: &ZirModule,
     fid: FuncId,
@@ -126,6 +244,9 @@ fn converge_one_subdag(
     sd: &PureSubdag,
     cfg: &EGraphPassConfig,
     interner: &Interner,
+    rules: &[EGraphRewriteRule],
+    sched: BackoffScheduler,
+    compiled: &CompiledRules<'_>,
 ) -> Result<Option<(EGraphCertEntry, ExtractedDag)>, DriverError> {
     let mut eg = EGraph::with_capacity(sd.node_ids.len() * 4 + 16, cfg.converge.limits)
         .map_err(egraph_err_val)?;
@@ -138,7 +259,7 @@ fn converge_one_subdag(
     }
 
     let result_is_float = matches!(sd.root_type, ZirType::F64 | ZirType::F32);
-    let sat = saturate_and_extract(&mut eg, root, result_is_float, cfg)?;
+    let sat = saturate_and_extract_compiled(&mut eg, root, result_is_float, cfg, sched, compiled)?;
     let extracted_ops: usize = sat
         .extracted
         .nodes
@@ -162,7 +283,7 @@ fn converge_one_subdag(
         Vec::new()
     };
     let (cert_cfg, policy) = build_cert_and_policy(cfg, &sd.var_types, &secret_vars);
-    let cert = emit_egraph_cert_for_extracted(&eg, root, &sat.extracted, &sat.rules, &cert_cfg)
+    let cert = emit_egraph_cert_for_extracted(&eg, root, &sat.extracted, rules, &cert_cfg)
         .map_err(egraph_err_val)?;
     let verify_report = check_egraph_cert_with_policy(&cert, &policy)?;
     let (_canon_mod, canonical_digest) = emit_extracted_to_zir_module(
@@ -188,6 +309,70 @@ fn converge_one_subdag(
         verify_report,
     };
     Ok(Some((entry, sat.extracted)))
+}
+
+pub(super) fn build_egraph_rules_and_sched(
+    cfg: &EGraphPassConfig,
+) -> Result<(Vec<EGraphRewriteRule>, BackoffScheduler), DriverError> {
+    let mut rules = standard_algebraic_rules();
+    if cfg.converge.include_distributive {
+        rules.push(distributive_rule());
+    }
+    rules.extend(cfg.converge.extra_rules.iter().cloned());
+    let mut sched_cfg = cfg.converge.scheduler;
+    sched_cfg.active_flags = sched_cfg.active_flags.without(ProofLawFlag::ApproxOrReals);
+    let sched = BackoffScheduler::new(sched_cfg).map_err(egraph_err_val)?;
+    Ok((rules, sched))
+}
+
+pub(super) fn build_cert_and_policy(
+    cfg: &EGraphPassConfig,
+    param_types: &[ZirType],
+    secret_params: &[u32],
+) -> (zed_opt::egraph::cert::CertEmitConfig, VerifyPolicy) {
+    let mut cert_cfg = cfg.converge.cert.clone();
+    let clean_bits = cert_cfg.active_flags.bits() & !CertLawFlags::APPROX_OR_REALS_BIT;
+    cert_cfg.active_flags =
+        CertLawFlags::from_bits(clean_bits).unwrap_or(CertLawFlags::EXACT_DEFAULT);
+    if cfg.converge.include_distributive {
+        cert_cfg.active_flags = cert_cfg
+            .active_flags
+            .with_bits(CertLawFlags::DISTRIBUTIVE_BIT);
+    }
+    cert_cfg.extra_secret_vars.extend_from_slice(secret_params);
+    cert_cfg.extra_secret_vars.sort_unstable();
+    cert_cfg.extra_secret_vars.dedup();
+    if cert_cfg.var_sorts.is_empty() {
+        cert_cfg.var_sorts = derive_var_sorts(param_types);
+    }
+    let mut policy = VerifyPolicy::strict_default()
+        .with_secret_vars(cert_cfg.extra_secret_vars.clone())
+        .with_var_sorts(cert_cfg.var_sorts.clone());
+    if cfg.converge.include_distributive {
+        policy = policy.allow_distributive();
+    }
+    if !cfg.converge.extra_rules.is_empty() {
+        policy = policy.with_custom_rules(rules_to_verified_custom(&cfg.converge.extra_rules));
+    }
+    (cert_cfg, policy)
+}
+
+pub(super) fn derive_var_sorts(param_types: &[ZirType]) -> Vec<(u32, CertSort)> {
+    param_types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, ty)| {
+            let s = match ty {
+                ZirType::Int => CertSort::Int,
+                ZirType::Rat => CertSort::Rat,
+                ZirType::F64 => CertSort::F64,
+                ZirType::F32 => CertSort::F32,
+                ZirType::Bool => CertSort::Bool,
+                _ => return None,
+            };
+            u32::try_from(i).ok().map(|v| (v, s))
+        })
+        .collect()
 }
 
 pub(super) fn region_has_ac_op(module: &ZirModule, region: &Region) -> bool {

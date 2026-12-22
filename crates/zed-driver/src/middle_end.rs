@@ -39,7 +39,7 @@ pub use strategy_driver::{
 use crate::oracle_opt::plan_and_verify_opt_rc;
 pub use guard::unsupported_table;
 use guard::{
-    lower_const_maps_with_ddg, optimize_and_check, reemit_ddg_and_replan_rc, run_ad_opt_pass,
+    lower_const_maps_with_ddg, optimize_and_check_owned, reemit_ddg_and_replan_rc, run_ad_opt_pass,
     run_contify_scc_pass, run_reactive_and_stream_passes, run_rec_dp_pass,
     run_unsupported_table_path, run_wave_o8_fusion_and_loop_nests,
 };
@@ -396,10 +396,9 @@ fn optimize_residual_owned(
     } else {
         PipelineOptConfig::debug_fast()
     };
-    let opt_input = ad_cleaned.as_ref().unwrap_or(&module);
-    let (mut opt, mut rc) = optimize_and_check(opt_input, interner, &cfg, optimizer, &mut report)?;
-    drop(ad_cleaned);
-    drop(module);
+    let opt_input = ad_cleaned.unwrap_or(module);
+    let (mut opt, mut rc) =
+        optimize_and_check_owned(opt_input, interner, &cfg, optimizer, &mut report)?;
     let egraph_certs = if schedule.run_egraph {
         run_egraph_and_fusion_passes(
             &mut opt,

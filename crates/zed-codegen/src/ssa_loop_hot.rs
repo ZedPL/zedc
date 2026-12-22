@@ -19,6 +19,7 @@ const HOT_HELPER_MAX_NODES: usize = 256;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LoopHotFuncs {
     hot: Vec<bool>,
+    flat_vec_hot: Vec<bool>,
 }
 
 impl LoopHotFuncs {
@@ -109,7 +110,8 @@ impl LoopHotFuncs {
                 hot[idx] = false;
             }
         }
-        Self { hot }
+        let flat_vec_hot = crate::ssa_flat_vec::hot_reach::compute_transitive_loop_hot(zir);
+        Self { hot, flat_vec_hot }
     }
 
     /// Returns `true` when `fid` is transitively reachable from a loop body.
@@ -118,6 +120,13 @@ impl LoopHotFuncs {
     pub(crate) fn is_hot(&self, fid: Option<FuncId>) -> bool {
         fid.and_then(|f| self.hot.get(f.index()).copied())
             .unwrap_or(false)
+    }
+
+    /// Returns `true` when `fid` is transitively loop-hot for inline `FlatVec` lowering.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_flat_vec_hot(&self, fid: FuncId) -> bool {
+        self.flat_vec_hot.get(fid.index()).copied().unwrap_or(false)
     }
 }
 

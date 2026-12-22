@@ -129,7 +129,13 @@ pub(crate) fn define_and_capture_top<M: Module>(
     tail_count: usize,
     ctx: &mut cranelift_codegen::Context,
 ) -> Result<(), CodegenError> {
-    if mctx.opt.enabled {
+    let tier_isa = mctx.ext.tier_index.tier_isa_for_func(meta.zir_id);
+    if mctx.opt.enabled
+        && (!mctx.ext.defer_clif_opt
+            || tier_isa.is_some()
+            || mctx.clif_dump.is_some()
+            || mctx.inspect_capture.is_some())
+    {
         clif_opt::optimize_clif_function(&mut ctx.func);
         clif_opt_peephole::optimize_clif_peepholes(&mut ctx.func);
     }
@@ -156,7 +162,6 @@ pub(crate) fn define_and_capture_top<M: Module>(
         }
         (want_vcode, ctx.func.display().to_string())
     });
-    let tier_isa = mctx.ext.tier_index.tier_isa_for_func(meta.zir_id);
     crate::intrinsics::define_func_with_tier_isa(mctx.clif, meta.clif_id, tier_isa, ctx)?;
     let dbg_name = mctx.func_debug_name(meta);
     if let (Some((want_vcode, clif)), Some(cap), Some(cc)) = (

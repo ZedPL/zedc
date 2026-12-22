@@ -9,6 +9,7 @@
 pub(crate) mod captures;
 /// Canonical `O(log F)` order-independent prefix Merkle multiset trie for module function digests.
 pub mod merkle;
+pub(crate) mod par;
 mod scc;
 mod scc_canon;
 mod scc_fast;
@@ -62,7 +63,8 @@ pub fn alpha_hash_module_with_funcs(
     module: &ZirModule,
     interner: &Interner,
 ) -> Result<(Digest, DenseMap<FuncId, Digest>), ZirError> {
-    let (func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner)?;
+    let indices = par::HashIndices::build(module);
+    let (func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner, &indices)?;
     let entry_digest = match module.entry {
         Some(fid) => {
             let d = func_digests
@@ -139,7 +141,9 @@ pub fn alpha_hash_region(
             count: module.regions.len(),
         });
     }
-    let (func_digests, mut hasher) = compute_all_func_digests_with_hasher(module, interner)?;
+    let indices = par::HashIndices::build(module);
+    let (func_digests, mut hasher) =
+        compute_all_func_digests_with_hasher(module, interner, &indices)?;
     if let Some(digest) = hasher.region_digest(region) {
         return Ok(digest);
     }
@@ -164,7 +168,8 @@ pub(crate) fn compute_module_value_digests(
     module: &ZirModule,
     interner: &Interner,
 ) -> Result<DenseMap<ValueId, Digest>, ZirError> {
-    let (_func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner)?;
+    let indices = par::HashIndices::build(module);
+    let (_func_digests, hasher) = compute_all_func_digests_with_hasher(module, interner, &indices)?;
     Ok(hasher.into_value_digests())
 }
 
@@ -172,57 +177,48 @@ fn compute_all_func_digests(
     module: &ZirModule,
     interner: &Interner,
 ) -> Result<DenseMap<FuncId, Digest>, ZirError> {
-    let (digests, _) = compute_all_func_digests_with_hasher(module, interner)?;
+    let indices = par::HashIndices::build(module);
+    let (digests, _) = compute_all_func_digests_with_hasher(module, interner, &indices)?;
     Ok(digests)
 }
 
 fn compute_all_func_digests_with_hasher<'a>(
     module: &'a ZirModule,
     interner: &'a Interner,
+    indices: &'a par::HashIndices,
 ) -> Result<(DenseMap<FuncId, Digest>, RegionHasher<'a>), ZirError> {
     let f_count = module.funcs.len();
     let mut digests: DenseMap<FuncId, Digest> = DenseMap::with_capacity(f_count);
-    let mut hasher = RegionHasher::new(module, interner);
+    let mut hasher = RegionHasher::with_indices(module, interner, indices);
     if f_count == 0 {
         return Ok((digests, hasher));
     }
 
     let call_graph = build_call_graph(module)?;
     let sccs = tarjan_scc(&call_graph);
-    let mut ranks: DenseMap<FuncId, u32> = DenseMap::new();
-    let mut tied_scratch = scc::TiedSccScratch::default();
-
-    for comp in &sccs.components {
-        let is_recursive = comp.len() > 1
-            || comp
-                .first()
-                .is_some_and(|&u| call_graph.successors(u).contains(&u));
-
-        if !is_recursive {
-            let fid = FuncId(comp[0].0);
-            let body = func_body(module, fid)?;
-            let d = hasher.hash_region_tree(body, &digests, None, Some(fid))?;
-            digests.insert(fid, d);
-        } else {
-            hash_recursive_scc(
-                module,
-                interner,
-                comp,
-                &mut hasher,
-                &mut digests,
-                &mut ranks,
-                &mut tied_scratch,
-            )?;
-        }
-    }
+    par::compute_scc_waves(
+        module,
+        interner,
+        indices,
+        &call_graph,
+        &sccs,
+        &mut hasher,
+        &mut digests,
+    )?;
     Ok((digests, hasher))
 }
 
-fn hash_recursive_scc(
-    module: &ZirModule,
-    interner: &Interner,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1-WL SCC refinement sharing precomputed indices and worker pool"
+)]
+pub(crate) fn hash_recursive_scc<'a>(
+    module: &'a ZirModule,
+    interner: &'a Interner,
+    indices: &'a par::HashIndices,
     comp: &[DsNodeId],
-    hasher: &mut RegionHasher<'_>,
+    hasher: &mut RegionHasher<'a>,
+    worker_pool: &mut Vec<RegionHasher<'a>>,
     digests: &mut DenseMap<FuncId, Digest>,
     ranks: &mut DenseMap<FuncId, u32>,
     tied_scratch: &mut scc::TiedSccScratch,
@@ -239,11 +235,24 @@ fn hash_recursive_scc(
 
     loop {
         round.clear();
-        for &u in comp {
-            let fid = FuncId(u.0);
-            let body = func_body(module, fid)?;
-            let d = hasher.hash_region_tree_fresh(body, digests, Some(ranks), Some(fid))?;
-            round.push((d, fid, body));
+        if comp.len() >= 4 {
+            par::hash_scc_round_parallel(
+                module,
+                interner,
+                indices,
+                comp,
+                digests,
+                ranks,
+                worker_pool,
+                &mut round,
+            )?;
+        } else {
+            for &u in comp {
+                let fid = FuncId(u.0);
+                let body = func_body(module, fid)?;
+                let d = hasher.hash_region_tree_fresh(body, digests, Some(ranks), Some(fid))?;
+                round.push((d, fid, body));
+            }
         }
         round.sort_unstable_by_key(|&(d, _, _)| d);
 
@@ -272,7 +281,15 @@ fn hash_recursive_scc(
                     &mut round,
                 )?;
             }
-            finalize_scc_digests(&round, hasher, digests)?;
+            finalize_scc_digests(
+                module,
+                interner,
+                indices,
+                &round,
+                hasher,
+                worker_pool,
+                digests,
+            )?;
             for &u in comp {
                 ranks.remove(FuncId(u.0));
             }
@@ -282,9 +299,13 @@ fn hash_recursive_scc(
     }
 }
 
-fn finalize_scc_digests(
+fn finalize_scc_digests<'a>(
+    module: &'a ZirModule,
+    interner: &'a Interner,
+    indices: &'a par::HashIndices,
     round: &[(Digest, FuncId, RegionId)],
-    hasher: &mut RegionHasher<'_>,
+    hasher: &mut RegionHasher<'a>,
+    worker_pool: &mut Vec<RegionHasher<'a>>,
     digests: &mut DenseMap<FuncId, Digest>,
 ) -> Result<(), ZirError> {
     // Mix every sorted member digest into a single α-invariant group digest
@@ -307,10 +328,15 @@ fn finalize_scc_digests(
     // Re-hash every member region tree using finalized SCC function digests so
     // per-value digests and nested region digests distinguish recursive calls
     // across distinct SCCs while staying strictly α-invariant.
-    for &(_, _, body) in round {
-        let _ = hasher.hash_region_tree(body, digests, None, None)?;
-    }
-    Ok(())
+    par::finalize_scc_regions_parallel(
+        module,
+        interner,
+        indices,
+        round,
+        digests,
+        worker_pool,
+        hasher,
+    )
 }
 
 pub(crate) fn func_body(module: &ZirModule, fid: FuncId) -> Result<RegionId, ZirError> {

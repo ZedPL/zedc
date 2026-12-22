@@ -11,6 +11,7 @@ use super::dead::{DeadCtx, DeadScratch, collect_dead_peers, collect_used_outside
 use crate::builder::{ModuleBuilder, ParamSpec};
 use crate::error::ZirError;
 use crate::facts::{EdgeFact, ZirType};
+use crate::hash::par::HashIndices;
 use crate::hash_region::{LiveTag, RegionHasher};
 use crate::ir::{ApplyTarget, ConstVal, FuncId, PrimOp, RegionKind};
 use crate::keypath::{KeyPath, KeyStep, LineageTransform, OriginDescriptor, ValueKeyPath};
@@ -145,7 +146,8 @@ fn dead_peer_outside_region_escape_sets_complex_without_child_walk() -> Result<(
         let digests: DenseMap<FuncId, Digest> = DenseMap::new();
         let visited_nodes = vec![0u64; module.nodes.len()];
         let live_slot = vec![0u32; module.nodes.len()];
-        let mut hasher = RegionHasher::new(&module, &interner);
+        let hash_indices = HashIndices::build(&module);
+        let mut hasher = RegionHasher::with_indices(&module, &interner, &hash_indices);
         let tag = LiveTag {
             visited: &visited_nodes,
             stamp: 1,

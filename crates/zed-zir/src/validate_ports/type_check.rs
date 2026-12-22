@@ -4,7 +4,9 @@
 use zed_ds::Id;
 use zed_intern::SymId;
 
-use super::state_graph::{is_non_token_output, is_state_value_ty, type_has_state};
+use super::state_graph::{
+    is_non_token_output, is_state_value_ty, type_has_state, type_has_state_with_scratch,
+};
 use super::summary::{CallableSummary, ParametricSolver, PolySlotAssign, PortViolation};
 use super::{MSG_BAD_IN, MSG_ESC_LAM_SIG, MSG_STATE_ORIGIN, port_err};
 use crate::error::ZirError;
@@ -13,8 +15,12 @@ use crate::ir::{NodeId, NodeKind, RegionKind, ValueId, ValueOrigin, ZirModule};
 
 /// Returns `true` iff `ty` contains a [`ZirType::Function`] (directly or nested
 /// inside `Union`, `Tuple`, `Record`, `Array`, `Map`, `Set`, or `Range`) whose
-/// signature mentions [`ZirType::State`] anywhere.
-pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
+/// signature mentions [`ZirType::State`] anywhere, reusing `stack` and `inner`.
+pub(super) fn fn_type_has_state_with_scratch<'a>(
+    ty: &'a ZirType,
+    stack: &mut Vec<&'a ZirType>,
+    inner: &mut Vec<&'a ZirType>,
+) -> bool {
     if !matches!(
         ty,
         ZirType::Function { .. }
@@ -28,12 +34,13 @@ pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
     ) {
         return false;
     }
-    let mut stack = vec![ty];
+    stack.clear();
+    stack.push(ty);
     while let Some(cur) = stack.pop() {
         match cur {
-            ZirType::Function { .. } if type_has_state(cur) => return true,
-            ZirType::Array(inner) | ZirType::Set(inner) | ZirType::Range(inner) => {
-                stack.push(inner);
+            ZirType::Function { .. } if type_has_state_with_scratch(cur, inner) => return true,
+            ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => {
+                stack.push(elem);
             }
             ZirType::Map(k, v) => {
                 stack.push(k);
@@ -45,6 +52,72 @@ pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` iff `ty` contains a [`ZirType::Function`] (directly or nested
+/// inside `Union`, `Tuple`, `Record`, `Array`, `Map`, `Set`, or `Range`) whose
+/// signature mentions [`ZirType::State`] anywhere.
+pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
+    let mut stack = Vec::new();
+    let mut inner = Vec::new();
+    fn_type_has_state_with_scratch(ty, &mut stack, &mut inner)
+}
+
+fn fn_state_thread_count() -> usize {
+    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        return n.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16)
+}
+
+fn scan_fn_state_chunk(facts: &[crate::facts::EdgeFact]) -> Option<Vec<bool>> {
+    let mut stack = Vec::new();
+    let mut inner = Vec::new();
+    let mut flags: Option<Vec<bool>> = None;
+    for (i, fact) in facts.iter().enumerate() {
+        if fn_type_has_state_with_scratch(&fact.ty, &mut stack, &mut inner) {
+            let vec = flags.get_or_insert_with(|| vec![false; facts.len()]);
+            vec[i] = true;
+        }
+    }
+    flags
+}
+
+/// Precomputes `fn_type_has_state` once across all `m.edge_facts` in parallel using
+/// reusable scratch stacks. Returns `None` when zero values carry `State`-bearing
+/// function types so hot per-edge checks short-circuit in `O(1)`.
+pub(super) fn precompute_fn_state_flags(m: &ZirModule) -> Option<Vec<bool>> {
+    let total = m.edge_facts.len();
+    let threads = fn_state_thread_count();
+    if total < 8192 || threads <= 1 {
+        return scan_fn_state_chunk(&m.edge_facts);
+    }
+    let chunk_size = total.div_ceil(threads).max(4096);
+    let chunks: Vec<&[crate::facts::EdgeFact]> = m.edge_facts.chunks(chunk_size).collect();
+    let parts: Vec<Option<Vec<bool>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|&slice| s.spawn(move || scan_fn_state_chunk(slice)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    let mut out: Option<Vec<bool>> = None;
+    for (ci, part_opt) in parts.into_iter().enumerate() {
+        if let Some(part) = part_opt {
+            let dst = out.get_or_insert_with(|| vec![false; total]);
+            let base = ci * chunk_size;
+            dst[base..base + part.len()].copy_from_slice(&part);
+        }
+    }
+    out
 }
 
 /// Returns `true` iff `val_ty` disagrees with a concrete `State`-bearing `slot_ty`
@@ -164,6 +237,22 @@ pub(super) fn fn_state_types_compatible(a: &ZirType, b: &ZirType) -> bool {
 }
 
 impl<'a> ParametricSolver<'a> {
+    pub(super) fn collect_scc_minted(&self, comp: &[usize]) -> Vec<SymId> {
+        let mut minted = Vec::new();
+        for &cid in comp {
+            let body = self.idx.callables[cid].body;
+            for &tok in &self.region_sums[body.index()].fixed.consumed_outer {
+                if let super::LinearToken::RootPort(port) = tok {
+                    minted.push(port);
+                }
+            }
+        }
+        minted.sort_unstable();
+        minted.dedup();
+        minted.truncate(2);
+        minted
+    }
+
     pub(super) fn merge_state_ty(&mut self, root: usize, ty: Option<&'a ZirType>, blame: ValueId) {
         let Some(new_ty) = ty else {
             return;

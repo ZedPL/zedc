@@ -106,7 +106,9 @@ impl ParametricSolver<'_> {
     }
 
     fn is_slot_ty_mismatch(&self, val: ValueId, slot: ValueId) -> bool {
-        if self.idx.is_lambda_capture_val(self.m, val) && self.state[val.index()] {
+        if (!self.val_is_state_ty[val.index()] && !self.val_is_state_ty[slot.index()])
+            || (self.idx.is_lambda_capture_val(self.m, val) && self.state[val.index()])
+        {
             return false;
         }
         let vt = self.m.edge_fact(val).map(|f| &f.ty);
@@ -122,14 +124,19 @@ impl ParametricSolver<'_> {
         src: ValueId,
         dst: ValueId,
     ) -> Result<(), ZirError> {
+        let Some(flags) = self.val_fn_has_state.as_deref() else {
+            return Ok(());
+        };
+        if !(flags[src.index()] || flags[dst.index()]) {
+            return Ok(());
+        }
         let (sa, sb) = (
             self.m.edge_fact(src).map(|f| &f.ty),
             self.m.edge_fact(dst).map(|f| &f.ty),
         );
-        if (sa.is_some_and(fn_type_has_state) || sb.is_some_and(fn_type_has_state))
-            && !sa
-                .zip(sb)
-                .is_some_and(|(a, b)| fn_state_types_compatible(a, b))
+        if !sa
+            .zip(sb)
+            .is_some_and(|(a, b)| fn_state_types_compatible(a, b))
         {
             return Err(port_err(rid, nid, src, MSG_ESC_LAM_SIG));
         }
@@ -137,11 +144,7 @@ impl ParametricSolver<'_> {
     }
 
     pub(super) fn is_bad_concrete_val(&self, v: ValueId) -> bool {
-        !self.idx.is_lambda_capture_val(self.m, v)
-            && self
-                .m
-                .edge_fact(v)
-                .is_some_and(|f| is_concrete_non_state(&f.ty))
+        self.val_is_concrete_non_state[v.index()] && !self.idx.is_lambda_capture_val(self.m, v)
     }
 
     pub(super) fn is_pair_state_err(&self, a: ValueId, b: ValueId) -> bool {
@@ -213,13 +216,11 @@ impl ParametricSolver<'_> {
                 Ok(())
             }
             NodeKind::Prim(_) | NodeKind::PortCall { .. } | NodeKind::Const(_) => {
-                for &v in ins.iter().chain(outs) {
-                    if self
-                        .m
-                        .edge_fact(v)
-                        .is_some_and(|f| fn_type_has_state(&f.ty))
-                    {
-                        return Err(port_err(rid, nid, v, MSG_ESC_LAM_SIG));
+                if let Some(flags) = self.val_fn_has_state.as_deref() {
+                    for &v in ins.iter().chain(outs) {
+                        if flags[v.index()] {
+                            return Err(port_err(rid, nid, v, MSG_ESC_LAM_SIG));
+                        }
                     }
                 }
                 Ok(())

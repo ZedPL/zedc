@@ -488,7 +488,7 @@ pub(crate) fn emit_array_set_fast<M: Module>(
 }
 
 #[path = "ssa_flat_vec/hot_reach.rs"]
-mod hot_reach;
+pub(crate) mod hot_reach;
 
 #[path = "ssa_flat_chain.rs"]
 pub(crate) mod ssa_flat_chain;

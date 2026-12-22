@@ -1,11 +1,5 @@
-//! Normalization of `[Bytes]` / `[Utf8String]` push-loops followed by
-//! `.fold(empty, (acc, x) -> acc.concat(x))` into direct carrier-concat loops.
-//!
-//! Real Zed codec stages often collect per-iteration chunks into a local `[Bytes]`
-//! or `[Utf8String]` array and flatten them via `.fold(Bytes(), (a, x) -> a.concat(x))`.
-//! When the intermediate `[T]` array does not escape, rewriting `ArrayMake` ->
-//! `BytesMake()`/`""` and `ArrayPush` -> `BytesConcat`/`Add(Str)` eliminates the
-//! entire array and fold loop so downstream `codec_fuse` can deforest the stage.
+//! Normalization of non-escaping `[Bytes]` / `[Utf8String]` push-loops followed by
+//! `.fold(empty, concat)` into direct carrier-concat loops for downstream `codec_fuse`.
 
 #![forbid(unsafe_code)]
 
@@ -26,12 +20,12 @@ use crate::codec_fuse::scan_real::{is_str_val, resolve_gamma_arg};
 use crate::wave_o8_util::rewrite_uses_in_region_tree;
 
 /// Rewrites one non-escaping `[Bytes]`/`[Utf8String]` push-loop + `.fold(empty, concat)`
-/// pair in `enclosing` into a direct carrier-concat loop.
-pub(super) fn normalize_array_fold_concat(
-    module: &mut ZirModule,
+/// pair into a direct carrier-concat loop without mutating `module` until commit.
+pub(super) fn normalize_array_fold_concat_cand(
+    module: &ZirModule,
     enclosing: RegionId,
     is_crypto: bool,
-) -> Option<(CarrierKind, u32)> {
+) -> Option<(ZirModule, CarrierKind, u32)> {
     if is_crypto {
         return None;
     }
@@ -50,11 +44,21 @@ pub(super) fn normalize_array_fold_concat(
         let mut cand = module.clone();
         rewrite_array_fold_to_direct(&mut cand, enclosing, &prod, &fold_plan);
         if validate_module(&cand).is_ok() {
-            *module = cand;
-            return Some((fold_plan.target_carrier, prod.emit_sites));
+            return Some((cand, fold_plan.target_carrier, prod.emit_sites));
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(super) fn normalize_array_fold_concat(
+    module: &mut ZirModule,
+    enclosing: RegionId,
+    is_crypto: bool,
+) -> Option<(CarrierKind, u32)> {
+    let (cand, c, e) = normalize_array_fold_concat_cand(module, enclosing, is_crypto)?;
+    *module = cand;
+    Some((c, e))
 }
 
 fn gamma_branch2(module: &ZirModule, nid: NodeId) -> Option<[RegionId; 2]> {

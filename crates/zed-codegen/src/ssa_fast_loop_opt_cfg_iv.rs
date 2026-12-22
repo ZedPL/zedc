@@ -3,28 +3,37 @@
 
 #![forbid(unsafe_code)]
 
+use cranelift_codegen::dominator_tree::DominatorTree;
+use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, DataFlowGraph, Function, Inst, InstructionData, Opcode, Value, ValueDef, types,
 };
 use zed_hash::{FastHashMap, FastHashSet};
 
-use super::{Interval, build_predecessors, reachable_blocks};
+use super::{
+    Interval, build_dom_children, build_predecessors, collect_dom_subtree, extract_edge_args,
+};
 use crate::code_inspect::clif_opt::{resolve_i64_const, unwrap_bool_cond};
 
 const MAX_SAFE_IV_HI: i64 = 1 << 31;
 
-pub(super) type DomScope = (
-    FastHashSet<Block>,
-    FastHashSet<Value>,
-    FastHashMap<Value, Interval>,
-);
+pub(super) type DomScope = (Vec<Block>, FastHashSet<Value>, FastHashMap<Value, Interval>);
+
+fn lookup_iv(
+    local: &FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
+    v: Value,
+) -> Option<Interval> {
+    local.get(&v).or_else(|| base.get(&v)).copied()
+}
 
 fn collect_conjunct_facts(
     dfg: &DataFlowGraph,
     cond: Value,
     true_set: &mut FastHashSet<Value>,
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
     let mut stack = vec![cond];
     while let Some(raw) = stack.pop() {
@@ -48,7 +57,7 @@ fn collect_conjunct_facts(
                 cond: cc,
                 args: [lhs, rhs],
             } => {
-                record_cmp_bound(dfg, cc, lhs, rhs, iv_map);
+                record_cmp_bound(dfg, cc, lhs, rhs, iv_map, base);
             }
             _ => {}
         }
@@ -61,6 +70,7 @@ fn record_cmp_bound(
     lhs: Value,
     rhs: Value,
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
     let x = dfg.resolve_aliases(lhs);
     let Some(c) = resolve_i64_const(dfg, rhs) else {
@@ -88,7 +98,7 @@ fn record_cmp_bound(
         _ => None,
     };
     if let Some(iv) = bound {
-        let cur = iv_map.get(&x).copied().unwrap_or(Interval {
+        let cur = lookup_iv(iv_map, base, x).unwrap_or(Interval {
             lo: i64::MIN,
             hi: i64::MAX,
         });
@@ -114,20 +124,41 @@ fn seed_const_intervals(func: &Function) -> FastHashMap<Value, Interval> {
 
 pub(super) fn collect_dominated_scopes(func: &Function) -> Vec<DomScope> {
     let mut scopes = Vec::new();
-    let Some(entry) = func.layout.entry_block() else {
+    if func.layout.entry_block().is_none() {
         return scopes;
-    };
-    let all_live = reachable_blocks(func, entry, None);
+    }
+    let cfg = ControlFlowGraph::with_function(func);
+    let domtree = DominatorTree::with_function(func, &cfg);
+    let mut layout_pos: FastHashMap<Block, usize> = FastHashMap::default();
+    let mut all_live = Vec::new();
+    for (idx, b) in func.layout.blocks().enumerate() {
+        layout_pos.insert(b, idx);
+        if domtree.is_reachable(b) {
+            all_live.push(b);
+        }
+    }
+    let dom_children = build_dom_children(func, &domtree, &layout_pos);
     let preds = build_predecessors(func);
     let base_consts = seed_const_intervals(func);
 
     let mut entry_iv = base_consts.clone();
+    let empty_base = FastHashMap::default();
     for _ in 0..3 {
-        propagate_scope_intervals(func, entry, &all_live, &preds, &mut entry_iv);
+        propagate_scope_intervals(
+            func,
+            &domtree,
+            &all_live,
+            &preds,
+            &mut entry_iv,
+            &empty_base,
+        );
     }
-    scopes.push((all_live.clone(), FastHashSet::default(), entry_iv));
+    scopes.push((all_live, FastHashSet::default(), entry_iv));
 
     for pred in func.layout.blocks() {
+        if !domtree.is_reachable(pred) {
+            continue;
+        }
         let Some(term) = func.layout.last_inst(pred) else {
             continue;
         };
@@ -139,25 +170,32 @@ pub(super) fn collect_dominated_scopes(func: &Function) -> Vec<DomScope> {
         };
         let t_blk = dests[0].block(&func.dfg.value_lists);
         let f_blk = dests[1].block(&func.dfg.value_lists);
-        if t_blk == f_blk || preds.get(&t_blk).map(Vec::as_slice) != Some(&[pred]) {
+        if t_blk == f_blk
+            || !domtree.is_reachable(t_blk)
+            || preds.get(&t_blk).map(Vec::as_slice) != Some(&[pred])
+        {
             continue;
         }
-        let without_t = reachable_blocks(func, entry, Some(t_blk));
-        let dom_set: FastHashSet<Block> = all_live
-            .iter()
-            .copied()
-            .filter(|b| !without_t.contains(b))
-            .collect();
-        if dom_set.is_empty() {
+        let dom_blocks = collect_dom_subtree(t_blk, &dom_children, &layout_pos);
+        if dom_blocks.is_empty() {
             continue;
         }
         let mut facts = FastHashSet::default();
-        let mut iv_map = base_consts.clone();
-        collect_conjunct_facts(&func.dfg, arg, &mut facts, &mut iv_map);
-        for _ in 0..4 {
-            propagate_scope_intervals(func, entry, &dom_set, &preds, &mut iv_map);
+        let mut iv_map = FastHashMap::default();
+        collect_conjunct_facts(&func.dfg, arg, &mut facts, &mut iv_map, &base_consts);
+        if !iv_map.is_empty() {
+            for _ in 0..4 {
+                propagate_scope_intervals(
+                    func,
+                    &domtree,
+                    &dom_blocks,
+                    &preds,
+                    &mut iv_map,
+                    &base_consts,
+                );
+            }
         }
-        scopes.push((dom_set, facts, iv_map));
+        scopes.push((dom_blocks, facts, iv_map));
     }
     scopes
 }
@@ -167,8 +205,8 @@ pub(in crate::code_inspect::clif_opt) fn compute_proven_loop_ivs(
     func: &Function,
 ) -> FastHashMap<(Block, Value), Interval> {
     let mut out = FastHashMap::default();
-    for (dom_set, _, iv_map) in collect_dominated_scopes(func) {
-        for &b in &dom_set {
+    for (dom_blocks, _, iv_map) in collect_dominated_scopes(func) {
+        for &b in &dom_blocks {
             for &p in func.dfg.block_params(b) {
                 if let Some(&iv) = iv_map.get(&p) {
                     out.entry((b, p))
@@ -187,48 +225,30 @@ pub(in crate::code_inspect::clif_opt) fn compute_proven_loop_ivs(
 
 fn propagate_scope_intervals(
     func: &Function,
-    entry: Block,
-    dom_set: &FastHashSet<Block>,
+    domtree: &DominatorTree,
+    dom_blocks: &[Block],
     preds: &FastHashMap<Block, Vec<Block>>,
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
-    for b in func.layout.blocks() {
-        if !dom_set.contains(&b) {
-            continue;
-        }
+    for &b in dom_blocks {
         if let Some(ps) = preds.get(&b) {
             if ps.len() == 1 {
                 if let Some(args) = extract_edge_args(func, ps[0], b) {
                     for (&p, &a) in func.dfg.block_params(b).iter().zip(args.iter()) {
-                        if let Some(&iv) = iv_map.get(&a) {
+                        if let Some(iv) = lookup_iv(iv_map, base, a) {
                             iv_map.insert(p, iv);
                         }
                     }
                 }
             } else if ps.len() == 2 {
-                propagate_two_pred_header(func, entry, b, ps, preds, iv_map);
+                propagate_two_pred_header(func, domtree, b, ps, preds, iv_map, base);
             }
         }
         for inst in func.layout.block_insts(b) {
-            propagate_inst_interval(&func.dfg, inst, iv_map);
+            propagate_inst_interval(&func.dfg, inst, iv_map, base);
         }
     }
-}
-
-fn extract_edge_args(func: &Function, pred: Block, target: Block) -> Option<Vec<Value>> {
-    let term = func.layout.last_inst(pred)?;
-    for bc in
-        func.dfg.insts[term].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
-    {
-        if bc.block(&func.dfg.value_lists) == target {
-            let mut out = Vec::new();
-            for a in bc.args(&func.dfg.value_lists) {
-                out.push(func.dfg.resolve_aliases(a.as_value()?));
-            }
-            return Some(out);
-        }
-    }
-    None
 }
 
 fn unwrap_one_pred_val(
@@ -282,19 +302,20 @@ fn is_plus_one_of(
 
 fn propagate_two_pred_header(
     func: &Function,
-    entry: Block,
+    domtree: &DominatorTree,
     hdr: Block,
     ps: &[Block],
     preds: &FastHashMap<Block, Vec<Block>>,
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
-    let without_hdr = reachable_blocks(func, entry, Some(hdr));
-    let (entry_pred, back_pred) = match (without_hdr.contains(&ps[0]), without_hdr.contains(&ps[1]))
-    {
+    let d0 = domtree.dominates(hdr, ps[0], &func.layout);
+    let d1 = domtree.dominates(hdr, ps[1], &func.layout);
+    let (entry_pred, back_pred) = match (!d0, !d1) {
         (true, false) => (ps[0], ps[1]),
         (false, true) => (ps[1], ps[0]),
         _ => {
-            propagate_acyclic_two_pred(func, hdr, ps, iv_map);
+            propagate_acyclic_two_pred(func, hdr, ps, iv_map, base);
             return;
         }
     };
@@ -309,12 +330,13 @@ fn propagate_two_pred_header(
     for (idx, &p) in params.iter().enumerate() {
         if back_args.get(idx) == Some(&p)
             && let Some(&ia) = init_args.get(idx)
-            && let Some(&iv0) = iv_map.get(&ia)
+            && let Some(iv0) = lookup_iv(iv_map, base, ia)
         {
             iv_map.insert(p, iv0);
         }
     }
-    let Some((cmp_l, bound_iv)) = extract_backedge_bound(func, preds, iv_map, hdr, term) else {
+    let Some((cmp_l, bound_iv)) = extract_backedge_bound(func, preds, iv_map, base, hdr, term)
+    else {
         return;
     };
     if bound_iv.hi > MAX_SAFE_IV_HI {
@@ -325,7 +347,7 @@ fn propagate_two_pred_header(
             && ba != p
             && unwrap_one_pred_val(func, preds, ba) == unwrap_one_pred_val(func, preds, cmp_l)
             && is_plus_one_of(func, preds, ba, p)
-            && let Some(&iv0) = iv_map.get(&ia)
+            && let Some(iv0) = lookup_iv(iv_map, base, ia)
             && iv0.lo >= 0
             && iv0.hi <= MAX_SAFE_IV_HI
         {
@@ -345,6 +367,7 @@ fn propagate_acyclic_two_pred(
     blk: Block,
     ps: &[Block],
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
     let (Some(a0), Some(a1)) = (
         extract_edge_args(func, ps[0], blk),
@@ -354,7 +377,7 @@ fn propagate_acyclic_two_pred(
     };
     for (idx, &p) in func.dfg.block_params(blk).iter().enumerate() {
         if let (Some(&v0), Some(&v1)) = (a0.get(idx), a1.get(idx))
-            && let (Some(&i0), Some(&i1)) = (iv_map.get(&v0), iv_map.get(&v1))
+            && let (Some(i0), Some(i1)) = (lookup_iv(iv_map, base, v0), lookup_iv(iv_map, base, v1))
         {
             iv_map.insert(
                 p,
@@ -371,8 +394,9 @@ fn propagate_inst_interval(
     dfg: &DataFlowGraph,
     inst: Inst,
     iv_map: &mut FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) {
-    if let Some((res, interval)) = eval_inst_interval(dfg, inst, iv_map) {
+    if let Some((res, interval)) = eval_inst_interval(dfg, inst, iv_map, base) {
         iv_map.insert(res, interval);
     }
 }
@@ -381,6 +405,7 @@ fn eval_inst_interval(
     dfg: &DataFlowGraph,
     inst: Inst,
     iv_map: &FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
 ) -> Option<(Value, Interval)> {
     let &res = dfg.inst_results(inst).first()?;
     if dfg.value_type(res) != types::I64 {
@@ -395,8 +420,8 @@ fn eval_inst_interval(
             opcode,
             args: [a, b],
         } => {
-            let ia = iv_map.get(&dfg.resolve_aliases(a)).copied()?;
-            let ib = iv_map.get(&dfg.resolve_aliases(b)).copied()?;
+            let ia = lookup_iv(iv_map, base, dfg.resolve_aliases(a))?;
+            let ib = lookup_iv(iv_map, base, dfg.resolve_aliases(b))?;
             match opcode {
                 Opcode::Iadd | Opcode::SaddOverflow => ia.checked_add(ib),
                 Opcode::Isub | Opcode::SsubOverflow => ia.checked_sub(ib),
@@ -412,8 +437,8 @@ fn eval_inst_interval(
             opcode: Opcode::Select,
             args: [_, t, f],
         } => {
-            let it = iv_map.get(&dfg.resolve_aliases(t)).copied()?;
-            let jf = iv_map.get(&dfg.resolve_aliases(f)).copied()?;
+            let it = lookup_iv(iv_map, base, dfg.resolve_aliases(t))?;
+            let jf = lookup_iv(iv_map, base, dfg.resolve_aliases(f))?;
             Some(Interval {
                 lo: it.lo.min(jf.lo),
                 hi: it.hi.max(jf.hi),
@@ -428,6 +453,7 @@ fn extract_backedge_bound(
     func: &Function,
     preds: &FastHashMap<Block, Vec<Block>>,
     iv_map: &FastHashMap<Value, Interval>,
+    base: &FastHashMap<Value, Interval>,
     hdr: Block,
     term: cranelift_codegen::ir::Inst,
 ) -> Option<(Value, Interval)> {
@@ -456,6 +482,6 @@ fn extract_backedge_bound(
     };
     Some((
         cmp_l,
-        *iv_map.get(&unwrap_one_pred_val(func, preds, cmp_r))?,
+        lookup_iv(iv_map, base, unwrap_one_pred_val(func, preds, cmp_r))?,
     ))
 }

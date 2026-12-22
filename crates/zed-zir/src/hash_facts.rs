@@ -59,85 +59,11 @@ pub fn hash_const(h: &mut Hasher, val: &ConstVal, interner: &Interner) {
     }
 }
 
-/// Hashes a [`ZirType`] iteratively using an explicit stack (zero native recursion).
-pub fn hash_type(h: &mut Hasher, root: &ZirType, interner: &Interner) {
-    let mut stack: Vec<&ZirType> = vec![root];
-    while let Some(ty) = stack.pop() {
-        match ty {
-            ZirType::Unknown => h.write_tag(0),
-            ZirType::Unit => h.write_tag(1),
-            ZirType::Bool => h.write_tag(2),
-            ZirType::Int => h.write_tag(3),
-            ZirType::Rat => h.write_tag(4),
-            ZirType::F64 => h.write_tag(5),
-            ZirType::F32 => h.write_tag(6),
-            ZirType::Str => h.write_tag(7),
-            ZirType::Bytes => h.write_tag(8),
-            ZirType::Atom(opt) => h.write_variant(9, |h| {
-                h.write_option(opt.as_ref(), |h, &s| {
-                    h.write_str(interner.resolve_or_empty(s));
-                });
-            }),
-            ZirType::State(sym) => {
-                h.write_variant(10, |h| h.write_str(interner.resolve_or_empty(*sym)));
-            }
-            ZirType::Tuple(elems) => {
-                h.write_tag(11);
-                h.write_u64(elems.len() as u64);
-                for elem in elems.iter().rev() {
-                    stack.push(elem);
-                }
-            }
-            ZirType::Array(elem) | ZirType::Set(elem) | ZirType::Range(elem) => {
-                let tag = match ty {
-                    ZirType::Array(_) => 12,
-                    ZirType::Set(_) => 17,
-                    _ => 18,
-                };
-                h.write_tag(tag);
-                stack.push(elem);
-            }
-            ZirType::Function { params, results } => {
-                h.write_tag(13);
-                h.write_u64(params.len() as u64);
-                h.write_u64(results.len() as u64);
-                for res in results.iter().rev() {
-                    stack.push(res);
-                }
-                for param in params.iter().rev() {
-                    stack.push(param);
-                }
-            }
-            ZirType::Union(alts) => {
-                h.write_tag(14);
-                h.write_u64(alts.len() as u64);
-                for alt in alts.iter().rev() {
-                    stack.push(alt);
-                }
-            }
-            ZirType::Record(fields) => {
-                h.write_tag(15);
-                h.write_u64(fields.len() as u64);
-                let mut ordered: Vec<(&str, &ZirType)> = fields
-                    .iter()
-                    .map(|(name, fty)| (interner.resolve_or_empty(*name), fty))
-                    .collect();
-                ordered.sort_by(|a, b| a.0.cmp(b.0));
-                for (name_str, _) in &ordered {
-                    h.write_str(name_str);
-                }
-                for (_, fty) in ordered.into_iter().rev() {
-                    stack.push(fty);
-                }
-            }
-            ZirType::Map(k, v) => {
-                h.write_tag(16);
-                stack.push(v);
-                stack.push(k);
-            }
-        }
-    }
-}
+#[path = "hash_type.rs"]
+mod hash_type_impl;
+
+pub use self::hash_type_impl::hash_type;
+pub(crate) use self::hash_type_impl::hash_type_with_scratch;
 
 /// Hashes an [`EdgeFact`] modulo raw `RegionId` numbering via `region_depths`.
 pub fn hash_edge_fact(
@@ -146,7 +72,18 @@ pub fn hash_edge_fact(
     interner: &Interner,
     region_depths: &DenseMap<RegionId, u32>,
 ) {
-    hash_type(h, &fact.ty, interner);
+    let mut stack = Vec::new();
+    hash_edge_fact_with_scratch(h, fact, interner, region_depths, &mut stack);
+}
+
+pub(crate) fn hash_edge_fact_with_scratch<'a>(
+    h: &mut Hasher,
+    fact: &'a EdgeFact,
+    interner: &Interner,
+    region_depths: &DenseMap<RegionId, u32>,
+    stack: &mut Vec<&'a ZirType>,
+) {
+    hash_type_with_scratch(h, &fact.ty, interner, stack);
     h.write_option(fact.domain.as_ref(), hash_domain);
     match fact.alias {
         AliasClass::Unknown => h.write_tag(0),

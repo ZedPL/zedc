@@ -78,5 +78,6 @@ pub use rules::{
     standard_algebraic_rules,
 };
 pub use scheduler::{
-    BackoffScheduler, SaturationError, SaturationReport, SaturationStopReason, SchedulerConfig,
+    BackoffScheduler, CompiledRules, SaturationError, SaturationReport, SaturationStopReason,
+    SchedulerConfig,
 };

@@ -265,6 +265,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         wavefront_2d_families,
         ct_rc_scopes,
     });
+    mctx.ext.defer_clif_opt = opts.defer_clif_opt;
     mctx.ext
         .ump
         .arena

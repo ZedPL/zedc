@@ -8,19 +8,17 @@
 
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_opt::egraph::cert::{emit_egraph_cert_for_extracted, rules_to_verified_custom};
+use zed_opt::egraph::cert::emit_egraph_cert_for_extracted;
 use zed_opt::egraph::zir_bridge::{
     ZirBridgeError, ZirConvergeConfig, emit_extracted_to_zir_module, lower_zir_func_to_egraph,
 };
 use zed_opt::egraph::{
-    BackoffScheduler, DefaultCostModel, EClassId, EGraph, EGraphError, EGraphRewriteRule,
-    ExtractedDag, ExtractedNode, ProofLawFlag, SaturationReport, distributive_rule,
-    extract_acyclic, extract_dag_aware, standard_algebraic_rules,
+    BackoffScheduler, CompiledRules, DefaultCostModel, EClassId, EGraph, EGraphError,
+    EGraphRewriteRule, ExtractedDag, ExtractedNode, SaturationReport, extract_acyclic,
+    extract_dag_aware,
 };
 use zed_opt::newton_fix::NewtonConfig;
-use zed_verify::egraph_verify::{
-    CertLawFlags, CertSort, EGraphCert, EGraphVerifyReport, VerifyPolicy, verify_egraph_cert,
-};
+use zed_verify::egraph_verify::{EGraphCert, EGraphVerifyReport, VerifyPolicy, verify_egraph_cert};
 use zed_zir::{FuncDef, FuncId, Region, ZirModule, ZirType};
 
 pub use super::egraph_newton::solve_egraph_newton_costs;
@@ -172,15 +170,22 @@ pub fn egraph_pass_with_config(
             *slot = true;
         }
     }
+    let (rules, sched) = super::egraph_subdag::build_egraph_rules_and_sched(cfg)?;
+    let compiled = sched.compile_rules(&rules).map_err(egraph_err_val)?;
+    let mut work: Vec<(FuncId, bool)> = Vec::with_capacity(is_cs.len());
     for (idx, &cs) in is_cs.iter().enumerate() {
         let fid = FuncId(u32::try_from(idx).unwrap_or(u32::MAX));
         if cfg.skip_cryptosafe && cs {
             cryptosafe_skipped += 1;
             continue;
         }
-        if let Some((entry, extracted, should_replace)) =
-            converge_single_func_cs(module, fid, cs, cfg, interner)?
-        {
+        work.push((fid, cs));
+    }
+    let outcomes = super::egraph_subdag::run_parallel_ordered(&work, |&(fid, cs)| {
+        converge_single_func_cs(module, fid, cs, cfg, interner, &rules, sched, &compiled)
+    })?;
+    for ((fid, cs), outcome) in work.into_iter().zip(outcomes) {
+        if let Some((entry, extracted, should_replace)) = outcome {
             funcs += 1;
             merges += entry.rule_merges;
             newton_sccs += entry.newton_sccs;
@@ -204,9 +209,16 @@ pub fn egraph_pass_with_config(
         newton_sccs: &mut newton_sccs,
         certs: &mut certs,
     };
-    if let Some(sd_mod) =
-        super::egraph_subdag::run_subdag_pass(base_ref, &subdag_cands, cfg, interner, &mut acc)?
-    {
+    if let Some(sd_mod) = super::egraph_subdag::run_subdag_pass_compiled(
+        base_ref,
+        &subdag_cands,
+        cfg,
+        interner,
+        &rules,
+        sched,
+        &compiled,
+        &mut acc,
+    )? {
         spliced = Some(sd_mod);
     }
     Ok(EGraphPassOutput {
@@ -242,7 +254,6 @@ pub fn check_egraph_cert_with_policy(
 }
 
 pub(super) struct SaturatedFunc {
-    pub(super) rules: Vec<EGraphRewriteRule>,
     pub(super) saturation: SaturationReport,
     pub(super) extracted: ExtractedDag,
     pub(super) newton_sccs: usize,
@@ -265,15 +276,33 @@ pub(super) fn converge_single_func(
     cfg: &EGraphPassConfig,
     interner: &Interner,
 ) -> Result<Option<(EGraphCertEntry, ExtractedDag, bool)>, DriverError> {
-    converge_single_func_cs(module, fid, module.is_cryptosafe_func(fid), cfg, interner)
+    let (rules, sched) = super::egraph_subdag::build_egraph_rules_and_sched(cfg)?;
+    let compiled = sched.compile_rules(&rules).map_err(egraph_err_val)?;
+    converge_single_func_cs(
+        module,
+        fid,
+        module.is_cryptosafe_func(fid),
+        cfg,
+        interner,
+        &rules,
+        sched,
+        &compiled,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares precompiled e-graph rules across workers"
+)]
 fn converge_single_func_cs(
     module: &ZirModule,
     fid: FuncId,
     is_cryptosafe: bool,
     cfg: &EGraphPassConfig,
     interner: &Interner,
+    rules: &[EGraphRewriteRule],
+    sched: BackoffScheduler,
+    compiled: &CompiledRules<'_>,
 ) -> Result<Option<(EGraphCertEntry, ExtractedDag, bool)>, DriverError> {
     let Some(fdef) = module.funcs.get(fid) else {
         return Ok(None);
@@ -302,7 +331,7 @@ fn converge_single_func_cs(
 
     let result_type = module.edge_facts[region.results[0].0 as usize].ty.clone();
     let result_is_float = matches!(result_type, ZirType::F64 | ZirType::F32);
-    let sat = saturate_and_extract(&mut eg, root, result_is_float, cfg)?;
+    let sat = saturate_and_extract_compiled(&mut eg, root, result_is_float, cfg, sched, compiled)?;
     let fctx = FuncConvergeCtx {
         module,
         fid,
@@ -312,26 +341,34 @@ fn converge_single_func_cs(
         secret_params: &secret_params,
         result_type: &result_type,
     };
-    certify_and_emit(&fctx, &eg, root, sat, cfg, interner).map(Some)
+    certify_and_emit(&fctx, &eg, root, sat, rules, cfg, interner).map(Some)
 }
 
+#[cfg(test)]
+pub(super) use super::egraph_subdag::derive_var_sorts;
+
+#[cfg(test)]
 pub(super) fn saturate_and_extract(
     eg: &mut EGraph,
     root: EClassId,
     result_is_float: bool,
     cfg: &EGraphPassConfig,
 ) -> Result<SaturatedFunc, DriverError> {
-    let mut rules = standard_algebraic_rules();
-    if cfg.converge.include_distributive {
-        rules.push(distributive_rule());
-    }
-    rules.extend(cfg.converge.extra_rules.iter().cloned());
+    let (rules, sched) = super::egraph_subdag::build_egraph_rules_and_sched(cfg)?;
+    let compiled = sched.compile_rules(&rules).map_err(egraph_err_val)?;
+    saturate_and_extract_compiled(eg, root, result_is_float, cfg, sched, &compiled)
+}
 
-    let mut sched_cfg = cfg.converge.scheduler;
-    sched_cfg.active_flags = sched_cfg.active_flags.without(ProofLawFlag::ApproxOrReals);
-    let saturation = BackoffScheduler::new(sched_cfg)
-        .map_err(egraph_err_val)?
-        .saturate(eg, &rules)
+pub(super) fn saturate_and_extract_compiled(
+    eg: &mut EGraph,
+    root: EClassId,
+    result_is_float: bool,
+    cfg: &EGraphPassConfig,
+    sched: BackoffScheduler,
+    compiled: &CompiledRules<'_>,
+) -> Result<SaturatedFunc, DriverError> {
+    let saturation = sched
+        .saturate_compiled(eg, compiled)
         .map_err(egraph_err_val)?;
 
     if result_is_float && saturation.rule_merges > 0 {
@@ -360,7 +397,6 @@ pub(super) fn saturate_and_extract(
         0
     };
     Ok(SaturatedFunc {
-        rules,
         saturation,
         extracted,
         newton_sccs,
@@ -372,6 +408,7 @@ fn certify_and_emit(
     eg: &EGraph,
     root: EClassId,
     sat: SaturatedFunc,
+    rules: &[EGraphRewriteRule],
     cfg: &EGraphPassConfig,
     interner: &Interner,
 ) -> Result<(EGraphCertEntry, ExtractedDag, bool), DriverError> {
@@ -382,8 +419,9 @@ fn certify_and_emit(
         .map(|v| fctx.module.edge_facts[v.0 as usize].ty.clone())
         .collect();
     let result_is_float = matches!(fctx.result_type, ZirType::F64 | ZirType::F32);
-    let (cert_cfg, policy) = build_cert_and_policy(cfg, &param_types, fctx.secret_params);
-    let cert = emit_egraph_cert_for_extracted(eg, root, &sat.extracted, &sat.rules, &cert_cfg)
+    let (cert_cfg, policy) =
+        super::egraph_subdag::build_cert_and_policy(cfg, &param_types, fctx.secret_params);
+    let cert = emit_egraph_cert_for_extracted(eg, root, &sat.extracted, rules, &cert_cfg)
         .map_err(egraph_err_val)?;
     let verify_report = check_egraph_cert_with_policy(&cert, &policy)?;
     let (_canon_mod, canonical_digest) = emit_extracted_to_zir_module(
@@ -435,57 +473,6 @@ fn collect_secret_params(
     secrets.sort_unstable();
     secrets.dedup();
     secrets
-}
-
-pub(super) fn build_cert_and_policy(
-    cfg: &EGraphPassConfig,
-    param_types: &[ZirType],
-    secret_params: &[u32],
-) -> (zed_opt::egraph::cert::CertEmitConfig, VerifyPolicy) {
-    let mut cert_cfg = cfg.converge.cert.clone();
-    let clean_bits = cert_cfg.active_flags.bits() & !CertLawFlags::APPROX_OR_REALS_BIT;
-    cert_cfg.active_flags =
-        CertLawFlags::from_bits(clean_bits).unwrap_or(CertLawFlags::EXACT_DEFAULT);
-    if cfg.converge.include_distributive {
-        cert_cfg.active_flags = cert_cfg
-            .active_flags
-            .with_bits(CertLawFlags::DISTRIBUTIVE_BIT);
-    }
-    cert_cfg.extra_secret_vars.extend_from_slice(secret_params);
-    cert_cfg.extra_secret_vars.sort_unstable();
-    cert_cfg.extra_secret_vars.dedup();
-    if cert_cfg.var_sorts.is_empty() {
-        cert_cfg.var_sorts = derive_var_sorts(param_types);
-    }
-
-    let mut policy = VerifyPolicy::strict_default()
-        .with_secret_vars(cert_cfg.extra_secret_vars.clone())
-        .with_var_sorts(cert_cfg.var_sorts.clone());
-    if cfg.converge.include_distributive {
-        policy = policy.allow_distributive();
-    }
-    if !cfg.converge.extra_rules.is_empty() {
-        policy = policy.with_custom_rules(rules_to_verified_custom(&cfg.converge.extra_rules));
-    }
-    (cert_cfg, policy)
-}
-
-pub(super) fn derive_var_sorts(param_types: &[ZirType]) -> Vec<(u32, CertSort)> {
-    param_types
-        .iter()
-        .enumerate()
-        .filter_map(|(i, ty)| {
-            let s = match ty {
-                ZirType::Int => CertSort::Int,
-                ZirType::Rat => CertSort::Rat,
-                ZirType::F64 => CertSort::F64,
-                ZirType::F32 => CertSort::F32,
-                ZirType::Bool => CertSort::Bool,
-                _ => return None,
-            };
-            u32::try_from(i).ok().map(|v| (v, s))
-        })
-        .collect()
 }
 
 pub(crate) fn egraph_err(err: &dyn std::fmt::Display) -> DriverError {

@@ -154,14 +154,20 @@ pub fn sroa_interproc_aggregates(
         });
     }
     validate_module(module)?;
-    let before = cfg.certify.then(|| module.clone());
     let plan = analyze::analyze_interproc_sroa(module, cfg);
+    let mut before: Option<ZirModule> = (cfg.certify && !plan.is_empty()).then(|| module.clone());
     let mut stats = if plan.is_empty() {
         InterprocSroaStats::default()
     } else {
         rewrite::apply_interproc_sroa(module, &plan)
     };
-    let loop_changed = run_loop_record_sroa(module, cfg.closed_world, &mut stats);
+    let loop_changed = run_loop_record_sroa(
+        module,
+        cfg.closed_world,
+        cfg.certify,
+        &mut before,
+        &mut stats,
+    );
     if !plan.is_empty() || loop_changed {
         module.ddg_ranks.clear();
         validate_module(module)?;
@@ -189,13 +195,27 @@ pub fn sroa_interproc_aggregates(
 fn run_loop_record_sroa(
     module: &mut ZirModule,
     closed_world: bool,
+    certify: bool,
+    before: &mut Option<ZirModule>,
     stats: &mut InterprocSroaStats,
 ) -> bool {
-    let pre_inline = module.clone();
-    let inlined = theta_inline::inline_theta_record_helpers(module, closed_world);
+    let (pre_inline, inlined) = if theta_inline::has_theta_inline_candidates(module, closed_world) {
+        if certify && before.is_none() {
+            *before = Some(module.clone());
+        }
+        let saved = module.clone();
+        let n = theta_inline::inline_theta_record_helpers(module, closed_world);
+        (Some(saved), n)
+    } else {
+        (None, 0)
+    };
     let mut any_sroa = false;
     for _ in 0..MAX_LOOP_SROA_ROUNDS {
         let scan = scan::scan_module(module, closed_world);
+        if certify && before.is_none() {
+            // Snapshot lazily before the first potential loop/gamma mutation.
+            *before = Some(module.clone());
+        }
         let theta_changed = loop_sroa::sroa_theta_records(module, &scan, stats);
         let gamma_changed = if theta_changed {
             let scan2 = scan::scan_module(module, closed_world);
@@ -209,7 +229,9 @@ fn run_loop_record_sroa(
         any_sroa = true;
     }
     if inlined > 0 && !any_sroa {
-        *module = pre_inline;
+        if let Some(saved) = pre_inline {
+            *module = saved;
+        }
         return false;
     }
     any_sroa

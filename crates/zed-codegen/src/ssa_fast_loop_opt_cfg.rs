@@ -13,11 +13,67 @@ pub(super) mod iv;
 pub(super) use iv::compute_proven_loop_ivs;
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
+use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     Block, BlockArg, DataFlowGraph, Function, Inst, InstBuilder, InstructionData, Opcode, Value,
     ValueDef,
 };
+
+pub(super) fn build_dom_children(
+    func: &Function,
+    domtree: &DominatorTree,
+    layout_pos: &FastHashMap<Block, usize>,
+) -> FastHashMap<Block, Vec<Block>> {
+    let mut children: FastHashMap<Block, Vec<Block>> = FastHashMap::default();
+    for b in func.layout.blocks() {
+        if domtree.is_reachable(b)
+            && let Some(parent) = domtree.idom(b)
+            && parent != b
+        {
+            children.entry(parent).or_default().push(b);
+        }
+    }
+    for kids in children.values_mut() {
+        kids.sort_unstable_by_key(|b| layout_pos.get(b).copied().unwrap_or(usize::MAX));
+    }
+    children
+}
+
+pub(super) fn extract_edge_args(func: &Function, pred: Block, target: Block) -> Option<Vec<Value>> {
+    let term = func.layout.last_inst(pred)?;
+    for bc in
+        func.dfg.insts[term].branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
+    {
+        if bc.block(&func.dfg.value_lists) == target {
+            let mut out = Vec::new();
+            for a in bc.args(&func.dfg.value_lists) {
+                out.push(func.dfg.resolve_aliases(a.as_value()?));
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+pub(super) fn collect_dom_subtree(
+    root: Block,
+    children: &FastHashMap<Block, Vec<Block>>,
+    layout_pos: &FastHashMap<Block, usize>,
+) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(b) = stack.pop() {
+        out.push(b);
+        if let Some(kids) = children.get(&b) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    if out.len() > 1 {
+        out.sort_unstable_by_key(|b| layout_pos.get(b).copied().unwrap_or(usize::MAX));
+    }
+    out
+}
 use zed_hash::{FastHashMap, FastHashSet};
 
 use super::unwrap_bool_cond;
@@ -292,10 +348,31 @@ fn coalesce_trivial_jumps(func: &mut Function) -> bool {
 }
 
 fn fold_proven_overflows_and_guards(func: &mut Function) -> bool {
+    let mut brif_count = 0usize;
+    let mut has_ovf = false;
+    for b in func.layout.blocks() {
+        for inst in func.layout.block_insts(b) {
+            match func.dfg.insts[inst] {
+                InstructionData::Binary {
+                    opcode: Opcode::SaddOverflow | Opcode::SsubOverflow | Opcode::SmulOverflow,
+                    ..
+                } => has_ovf = true,
+                InstructionData::Brif { .. } => brif_count += 1,
+                _ => {}
+            }
+        }
+    }
+    if !has_ovf && brif_count < 2 {
+        return false;
+    }
     let scopes = iv::collect_dominated_scopes(func);
     let mut changed = false;
-    for (dom_set, facts, iv_map) in scopes {
-        for block in dom_set {
+    let base_iv = scopes.first().map(|(_, _, iv)| iv);
+    for (idx, (dom_set, facts, iv_map)) in scopes.iter().enumerate() {
+        if idx > 0 && facts.is_empty() && iv_map.is_empty() {
+            continue;
+        }
+        for &block in dom_set {
             if !func.layout.is_block_inserted(block) {
                 continue;
             }
@@ -314,7 +391,10 @@ fn fold_proven_overflows_and_guards(func: &mut Function) -> bool {
                 cur.func.layout.remove_inst(term);
                 changed = true;
             }
-            changed |= fold_block_overflows(func, block, &iv_map);
+            if has_ovf && !iv_map.is_empty() {
+                changed |=
+                    fold_block_overflows(func, block, iv_map, if idx > 0 { base_iv } else { None });
+            }
         }
     }
     if changed {
@@ -327,6 +407,7 @@ fn fold_block_overflows(
     func: &mut Function,
     block: Block,
     iv_map: &FastHashMap<Value, Interval>,
+    fallback_iv: Option<&FastHashMap<Value, Interval>>,
 ) -> bool {
     let mut changed = false;
     let insts: Vec<Inst> = func.layout.block_insts(block).collect();
@@ -339,7 +420,15 @@ fn fold_block_overflows(
             continue;
         };
         let (ra, rb) = (func.dfg.resolve_aliases(a), func.dfg.resolve_aliases(b));
-        let (Some(&ia), Some(&ib)) = (iv_map.get(&ra), iv_map.get(&rb)) else {
+        let ia = iv_map
+            .get(&ra)
+            .or_else(|| fallback_iv.and_then(|m| m.get(&ra)))
+            .copied();
+        let ib = iv_map
+            .get(&rb)
+            .or_else(|| fallback_iv.and_then(|m| m.get(&rb)))
+            .copied();
+        let (Some(ia), Some(ib)) = (ia, ib) else {
             continue;
         };
         let safe = match op {

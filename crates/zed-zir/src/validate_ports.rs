@@ -19,7 +19,7 @@ use zed_ds::Id;
 use zed_hash::FastHashSet;
 use zed_intern::SymId;
 
-use self::state_graph::{CallableIndex, canon_val, type_has_state};
+use self::state_graph::{CallableIndex, canon_val};
 use self::summary::{CallableSummary, ParametricSolver, PortViolation};
 use crate::error::ZirError;
 use crate::facts::ZirType;
@@ -139,14 +139,20 @@ pub(super) struct RegionStateSummary {
 /// Validates linear single-consumption of port state tokens across every
 /// executable path in `m` via iterative `O(V + E)` parametric summaries.
 pub(crate) fn validate_port_linearity(m: &ZirModule) -> Result<(), ZirError> {
-    let has_port_state = m
+    let has_port_call = m
         .nodes
         .as_slice()
         .iter()
-        .any(|n| matches!(n.kind, NodeKind::PortCall { .. }))
-        || m.edge_facts.iter().any(|f| type_has_state(&f.ty));
-    if !has_port_state {
-        return Ok(());
+        .any(|n| matches!(n.kind, NodeKind::PortCall { .. }));
+    if !has_port_call {
+        let mut stack = Vec::new();
+        let has_state_ty = m
+            .edge_facts
+            .iter()
+            .any(|f| state_graph::type_has_state_with_scratch(&f.ty, &mut stack));
+        if !has_state_ty {
+            return Ok(());
+        }
     }
     ParametricSolver::new(m).solve_all()
 }

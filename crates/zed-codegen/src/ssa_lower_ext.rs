@@ -15,7 +15,6 @@ pub(crate) mod ssa_ump_arena;
 pub(crate) mod ssa_ump_elide;
 #[path = "ssa_ump_reuse.rs"]
 pub(crate) mod ssa_ump_reuse;
-
 use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue};
 use crate::ssa_flat_mut_licm::lower_top_func_tail_body;
@@ -68,6 +67,7 @@ pub(crate) struct LowerExtState {
     pub(crate) ump: ssa_ump_elide::UmpLowerState,
     pub(crate) loop_hot_funcs: crate::ssa_loop_hot::LoopHotFuncs,
     pub(crate) static_str_eq: crate::ssa_str_eq_static::StaticStrEqPlan,
+    pub(crate) defer_clif_opt: bool,
 }
 
 impl LowerExtState {
