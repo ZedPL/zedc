@@ -10,6 +10,7 @@
 //! - Fails closed on invalid ZIR, non-affine swizzles, impure ops, `@cryptosafe` floats, and scalar-only
 //!   targets.
 
+import ds.id.{fill_ints, set_int};
 import hash.digest.{Digest};
 import hash.hasher.{hasher_with_domain};
 import opt.vectorize.slp_plan_core.{
@@ -34,7 +35,7 @@ import opt.vectorize.types.{
 import zir.arr.{get_int, sort_dedup_ints, sort_ints};
 import zir.error_show.{zir_error_show};
 import zir.facts.{edge_fact_unknown};
-import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_outputs};
+import zir.ir.{Node, Region, ZirModule};
 import zir.ir_ops.{PrimOp, id_span_empty};
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
 import zir.validate.{validate_module};
@@ -47,14 +48,6 @@ import zir.validate.{validate_module};
 /// - [skipped_nodes]: Total candidate scalar nodes left unpacked.
 struct SlpAcc { packs: [SlpPack], packed_nodes: int, skipped_nodes: int }
 
-/// Sentinel `Node` used for safe out-of-bounds arena reads.
-local slp_empty_node() -> Node = Node(
-    region: -1,
-    kind: #returnNode,
-    inputs: id_span_empty(),
-    outputs: id_span_empty(),
-);
-
 /// Packs sorted candidate `NodeId`s for one `(rid, depth, op)` bucket into `8`/`4`/`2`-lane packs.
 ///
 /// ## Params
@@ -63,7 +56,7 @@ local slp_empty_node() -> Node = Node(
 /// - [op]: Shared `SlpPackOp`.
 /// - [max_lanes]: Native SIMD lane width for `slp_pack_op_elem(op)`.
 /// - [sorted_nids]: Candidate `NodeId`s in strictly ascending order.
-/// - [nid_to_out]: Lookup map from `NodeId` to its single output `ValueId`.
+/// - [nid_to_out]: Dense table indexed by `NodeId` holding each node's single output `ValueId`.
 /// - [acc]: Incoming [SlpAcc] state.
 ///
 /// ## Returns
@@ -74,7 +67,7 @@ local emit_packs_for_bucket(
     op: SlpPackOp,
     max_lanes: int,
     sorted_nids: [int],
-    nid_to_out: Map(int, int),
+    nid_to_out: [int],
     acc: SlpAcc,
 ) -> SlpAcc {
     total = sorted_nids.len;
@@ -91,7 +84,7 @@ local emit_packs_for_bucket(
             initial .os: [int] = [];
             while j < width;
             nid = get_int(sorted_nids, pos + j, -1);
-            vid = nid_to_out.get(nid) else #notFound -> @sentinel -1;
+            vid = get_int(nid_to_out, nid, -1);
             ns' = ns.push(nid);
             os' = os.push(vid);
         };
@@ -112,11 +105,12 @@ local emit_packs_for_bucket(
     SlpAcc(packs: step.packs, packed_nodes: step.packed, skipped_nodes: acc.skipped_nodes + leftover)
 }
 
-/// Scans region [rid], groups eligible isomorphic nodes by `(depth, op)`, and emits packs.
+/// Scans validated region [reg] at [rid], groups eligible isomorphic nodes by `(depth, op)`, and emits packs.
 ///
 /// ## Params
-/// - [module]: Owning `ZirModule`.
+/// - [module]: Validated `ZirModule`.
 /// - [rid]: Target `RegionId`.
+/// - [reg]: Target `Region` (`module.regions[rid]`).
 /// - [target]: Target `SimdTargetSpec`.
 /// - [is_cryptosafe]: Whether `@cryptosafe` float restrictions apply.
 /// - [non_affine]: Set of `NodeId`s guarded by non-affine GF(2) XOR swizzles.
@@ -127,26 +121,29 @@ local emit_packs_for_bucket(
 local pack_single_region(
     module: ZirModule,
     rid: int,
+    reg: Region,
     target: SimdTargetSpec,
     is_cryptosafe: bool,
     non_affine: Map(int, bool),
     acc: SlpAcc,
 ) -> SlpAcc {
-    reg = if rid >= 0 && rid < module.regions.len { module.regions[rid] } else {
-        Region(kind: #function, params: [], nodes: [], results: [])
-    };
     depths = compute_region_topo_depths(module, rid, reg.nodes);
     // Bucket key encodes `(depth, op_tag)` as `depth * 16 + op_tag` (since `op_tag in 1..=12`).
     scanned = loop i {
         initial .buckets: Map(int, [int]) = Map();
-        initial .nid_to_out: Map(int, int) = Map();
+        initial .nid_to_out = fill_ints(module.nodes.len, -1);
         initial .keys: [int] = [];
         initial .skipped = acc.skipped_nodes;
         while i < reg.nodes.len;
         nid = get_int(reg.nodes, i, -1);
         depth = get_int(depths, i, 0);
-        nd = if nid >= 0 && nid < module.nodes.len { module.nodes[nid] } else { slp_empty_node() };
-        outs = match zir_node_outputs(module, nid) { #some(xs) -> xs, #none -> [] };
+        nd = module.nodes[nid]
+            else #outOfBounds -> @sentinel Node(
+                region: -1,
+                kind: #returnNode,
+                inputs: id_span_empty(),
+                outputs: id_span_empty(),
+            );
         prim_opt: { has: bool, op: PrimOp } = match nd.kind {
             #prim(p) -> {
                 .has = true;
@@ -157,33 +154,30 @@ local pack_single_region(
                 .op = #add;
             },
         };
-        if prim_opt.has && outs.len == 1 {
-            out_vid = get_int(outs, 0, -1);
-            if out_vid >= 0 && out_vid < module.edge_facts.len {
-                fact = match zir_edge_fact(module, out_vid) { #some(f) -> f, #none -> edge_fact_unknown() };
-                cls = classify_slp_op(prim_opt.op, fact.ty);
-                if cls.has && inputs_match_elem_type(module, nid, prim_opt.op, fact) {
-                    elem = slp_pack_op_elem(cls.op);
-                    is_impure = match fact.purity { #impure -> true, _ -> false };
-                    is_f64 = match elem { #f64 -> true, _ -> false };
-                    guarded = non_affine.get(nid)
-                        else #notFound -> @sentinel false
-                            || is_impure
-                            || (is_cryptosafe || target.is_cryptosafe_target) && simd_elem_is_float(elem)
-                            || is_f64 && !target.supports_f64
-                            || simd_target_lanes_for(target, elem) < 2;
-                    if guarded {
-                        skipped' = skipped + 1;
-                    } else {
-                        key = depth * 16 + slp_pack_op_tag(cls.op);
-                        empty_ns: [int] = [];
-                        prev = buckets.get(key) else #notFound -> @sentinel empty_ns;
-                        if prev.len == 0 {
-                            keys' = keys.push(key);
-                        };
-                        buckets' = buckets.set(key, prev.push(nid));
-                        nid_to_out' = nid_to_out.set(nid, out_vid);
+        if prim_opt.has && nd.outputs.len == 1 {
+            out_vid = get_int(module.value_pool, nd.outputs.start, -1);
+            fact = module.edge_facts[out_vid] else #outOfBounds -> @sentinel edge_fact_unknown();
+            cls = classify_slp_op(prim_opt.op, fact.ty);
+            if cls.has && inputs_match_elem_type(module, nid, prim_opt.op, fact) {
+                elem = slp_pack_op_elem(cls.op);
+                is_impure = match fact.purity { #impure -> true, _ -> false };
+                is_f64 = match elem { #f64 -> true, _ -> false };
+                guarded = non_affine.contains(nid)
+                    || is_impure
+                    || (is_cryptosafe || target.is_cryptosafe_target) && simd_elem_is_float(elem)
+                    || is_f64 && !target.supports_f64
+                    || simd_target_lanes_for(target, elem) < 2;
+                if guarded {
+                    skipped' = skipped + 1;
+                } else {
+                    key = depth * 16 + slp_pack_op_tag(cls.op);
+                    empty_ns: [int] = [];
+                    prev = buckets.get(key) else #notFound -> @sentinel empty_ns;
+                    if prev.len == 0 {
+                        keys' = keys.push(key);
                     };
+                    buckets' = buckets.set(key, prev.push(nid));
+                    nid_to_out' = set_int(nid_to_out, nid, out_vid);
                 };
             };
         };
@@ -282,7 +276,7 @@ plan_module_slp_packs_with_guards(
         acc = loop rid {
             initial .cur = SlpAcc(packs: [], packed_nodes: 0, skipped_nodes: 0);
             while rid < module.regions.len;
-            cur' = pack_single_region(module, rid, target, eff_crypto, non_affine, cur);
+            cur' = pack_single_region(module, rid, module.regions[rid], target, eff_crypto, non_affine, cur);
         }.cur;
         SlpPackPlan(
             target:,
