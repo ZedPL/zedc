@@ -24,11 +24,23 @@ enum IntExtract {
     Domain(IntDomain),
 }
 
-/// Reusable per-unit memoization cache for translating semantic [`TypeId`]s
-/// into [`EdgeFact`]s without re-traversing shared type-DAG prefixes.
-/// Maximum expanded tree node count for a single lowered [`ZirType`], preventing
-/// `O(2^d)` heap blowup when lowering DAG-shared type aliases into tree-shaped ZIR types.
+/// Max expanded tree nodes for a single lowered [`ZirType`], preventing `O(2^d)` blowup.
 const MAX_ZIR_TYPE_NODES: usize = 2048;
+/// Max nodes for a nested `Record`/`Union`/`Function` child inside another compound type.
+/// Keeps top-level fields exact on every value while preventing multi-GiB `edge_facts` cloning.
+const MAX_NESTED_COMPOUND_NODES: usize = 16;
+
+fn prune_nested_child(ty: ZirType, sz: usize) -> (ZirType, usize) {
+    let big_compound = matches!(
+        ty,
+        ZirType::Record(_) | ZirType::Union(_) | ZirType::Function { .. }
+    );
+    if sz > MAX_NESTED_COMPOUND_NODES && big_compound {
+        (ZirType::Unknown, 1)
+    } else {
+        (ty, sz)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct TypeFactCache {
@@ -38,31 +50,24 @@ pub(crate) struct TypeFactCache {
 }
 
 impl TypeFactCache {
-    /// Creates an empty cache.
     #[must_use]
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
-    /// Lowers an optional [`TypeId`], returning [`EdgeFact::unknown`] for `None`.
     #[must_use]
     pub(crate) fn lower_opt(&mut self, arena: &TypeArena, ty: Option<TypeId>) -> EdgeFact {
         ty.map_or_else(EdgeFact::unknown, |t| self.lower_fact(arena, t))
     }
-
-    /// Read-only lookup falling back to a local DAG pass on cache miss.
     #[must_use]
     pub(crate) fn lower_opt_readonly(&self, arena: &TypeArena, ty: Option<TypeId>) -> EdgeFact {
         let Some(t) = ty else {
             return EdgeFact::unknown();
         };
-        if let Some(fact) = self.facts.get(&t) {
-            return fact.clone();
-        }
-        lower_type_to_edge_fact_dag(arena, t)
+        self.facts
+            .get(&t)
+            .cloned()
+            .unwrap_or_else(|| lower_type_to_edge_fact_dag(arena, t))
     }
-
-    /// Lowers `root` into an [`EdgeFact`], reusing cached sub-DAG results.
     #[must_use]
     pub(crate) fn lower_fact(&mut self, arena: &TypeArena, root: TypeId) -> EdgeFact {
         lower_fact_with_state(arena, root, self)
@@ -119,17 +124,13 @@ fn lower_zir_type_cached(
     if let Some((cached, _)) = cache.get(&root) {
         return cached.clone();
     }
-    let mut work = vec![TyStep::Enter(root)];
-    let mut vals: Vec<(ZirType, usize)> = Vec::new();
+    let (mut work, mut vals) = (vec![TyStep::Enter(root)], Vec::<(ZirType, usize)>::new());
     while let Some(step) = work.pop() {
         match step {
-            TyStep::Enter(id) => {
-                if let Some(cached) = cache.get(&id) {
-                    vals.push(cached.clone());
-                } else {
-                    enter_type_node(arena, id, &mut work, &mut vals, cache);
-                }
-            }
+            TyStep::Enter(id) => match cache.get(&id) {
+                Some(cached) => vals.push(cached.clone()),
+                None => enter_type_node(arena, id, &mut work, &mut vals, cache),
+            },
             TyStep::Alias(id) => {
                 let entry = vals.last().cloned().unwrap_or((ZirType::Unknown, 1));
                 cache.insert(id, entry);
@@ -248,10 +249,26 @@ fn enter_compound_type_node(
     }
 }
 
+fn drain_pruned(
+    vals: &mut Vec<(ZirType, usize)>,
+    n: usize,
+    base: usize,
+) -> Option<(Vec<ZirType>, usize)> {
+    let start = vals.len().saturating_sub(n);
+    let mut total = base;
+    let mut out = Vec::with_capacity(vals.len() - start);
+    for (t, s) in vals.drain(start..) {
+        let (pt, ps) = prune_nested_child(t, s);
+        total = total.saturating_add(ps);
+        out.push(pt);
+    }
+    (total <= MAX_ZIR_TYPE_NODES).then_some((out, total))
+}
+
 fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirType, usize) {
     match frame {
         TyFrame::Unary(kind) => {
-            let (elem, sz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
+            let (elem, sz) = prune_nested_child_opt(vals.pop());
             let total = sz.saturating_add(1);
             if total > MAX_ZIR_TYPE_NODES {
                 return (ZirType::Unknown, 1);
@@ -264,8 +281,8 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirTy
             (ty, total)
         }
         TyFrame::Map => {
-            let (val, vsz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
-            let (key, ksz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
+            let (val, vsz) = prune_nested_child_opt(vals.pop());
+            let (key, ksz) = prune_nested_child_opt(vals.pop());
             let total = ksz.saturating_add(vsz).saturating_add(1);
             if total > MAX_ZIR_TYPE_NODES {
                 return (ZirType::Unknown, 1);
@@ -273,15 +290,9 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirTy
             (ZirType::Map(Box::new(key), Box::new(val)), total)
         }
         TyFrame::Tuple(n) => {
-            let start = vals.len().saturating_sub(n);
-            let total = vals[start..]
-                .iter()
-                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
-            if total > MAX_ZIR_TYPE_NODES {
-                vals.truncate(start);
+            let Some((elems, total)) = drain_pruned(vals, n, 1) else {
                 return (ZirType::Unknown, 1);
-            }
-            let elems: Vec<ZirType> = vals.drain(start..).map(|(t, _)| t).collect();
+            };
             (
                 if elems.is_empty() {
                     ZirType::Unit
@@ -292,30 +303,19 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirTy
             )
         }
         TyFrame::Record(names) => {
-            let start = vals.len().saturating_sub(names.len());
-            let total = vals[start..]
-                .iter()
-                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
-            if total > MAX_ZIR_TYPE_NODES {
-                vals.truncate(start);
+            let Some((ftys, total)) = drain_pruned(vals, names.len(), 1) else {
                 return (ZirType::Unknown, 1);
-            }
-            let ftys = vals.drain(start..).map(|(t, _)| t);
+            };
             (
                 ZirType::Record(names.into_iter().zip(ftys).collect()),
                 total,
             )
         }
         TyFrame::Union(n) => {
-            let start = vals.len().saturating_sub(n);
-            let total = vals[start..]
-                .iter()
-                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
-            if total > MAX_ZIR_TYPE_NODES {
-                vals.truncate(start);
+            let Some((arms, total)) = drain_pruned(vals, n, 1) else {
                 return (ZirType::Unknown, 1);
-            }
-            let mut dedup = dedup_zir_union(vals.drain(start..).map(|(t, _)| t).collect());
+            };
+            let mut dedup = dedup_zir_union(arms);
             let ty = match dedup.len() {
                 0 => ZirType::Unit,
                 1 => dedup.pop().unwrap_or(ZirType::Unit),
@@ -324,16 +324,10 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirTy
             (ty, total)
         }
         TyFrame::Fn { params } => {
-            let (ret, rsz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
-            let start = vals.len().saturating_sub(params);
-            let total = vals[start..]
-                .iter()
-                .fold(rsz.saturating_add(1), |acc, (_, s)| acc.saturating_add(*s));
-            if total > MAX_ZIR_TYPE_NODES {
-                vals.truncate(start);
+            let (ret, rsz) = prune_nested_child_opt(vals.pop());
+            let Some((ps, total)) = drain_pruned(vals, params, rsz.saturating_add(1)) else {
                 return (ZirType::Unknown, 1);
-            }
-            let ps: Vec<ZirType> = vals.drain(start..).map(|(t, _)| t).collect();
+            };
             (
                 ZirType::Function {
                     params: ps,
@@ -343,6 +337,11 @@ fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirTy
             )
         }
     }
+}
+
+fn prune_nested_child_opt(entry: Option<(ZirType, usize)>) -> (ZirType, usize) {
+    let (ty, sz) = entry.unwrap_or((ZirType::Unknown, 1));
+    prune_nested_child(ty, sz)
 }
 
 enum DomStep {
