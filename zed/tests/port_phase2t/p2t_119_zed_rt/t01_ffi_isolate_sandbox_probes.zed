@@ -1,0 +1,380 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_ffi_isolate.rs` (Part 1: spawn config validation, Landlock
+//! `Strict` vs `BestEffort` ENOENT enforcement, sandbox probes, sealed `memfd` launcher mode, contained codec
+//! faults, pre-send `max_payload_bytes` limit preserving live workers/handles, and init crash exit).
+//!
+//! Ports: crates/zed-rt/tests/r7_ffi_isolate.rs
+
+/// Grouped limits, ports, ABIs, exit codes, and hash constants for isolated worker sandbox tests.
+local SBX_K = {
+    #exitInitCrash -> 77,
+    #minPayloadInit -> 128,
+    #tinyPayload -> 64,
+    #netPayloadLimit -> 2048,
+    #bigPayloadLen -> 4096,
+    #defaultPayloadLimit -> 16777216,
+    #defaultMemBytes -> 536870912,
+    #oomReqBytes -> 2147483648,
+    #landlockAbi6 -> 6,
+    #landlockNetMinAbi -> 4,
+    #tcpHttps -> 443,
+    #fnvSeed -> 1469598103,
+    #fnvPrime -> 16777619,
+    #hashMask -> 2147483647,
+};
+
+/// Isolated worker launcher mode.
+type LauncherMode = #memfdExecveat | #selfExeFallback;
+
+/// Landlock / seccomp enforcement strictness.
+type SandboxEnforcement = #strict | #bestEffort;
+
+/// Failure atom classification returned to callers.
+type FailureAtom = #lost | #exit;
+
+/// Isolated worker sandbox probe opcodes.
+type ProbeOp = #emptyOk | #faultReply | #oomAlloc | #sandboxProbes | #writeAllowed;
+
+/// Structured isolation failure union mirroring `IsolateFailure`.
+type IsolateFailure = #invalidConfig(Utf8String)
+    | #resourceLimit(Utf8String)
+    | #sandboxViolation(Utf8String)
+    | #lost(Utf8String, FailureAtom)
+    | #exit(int, FailureAtom);
+
+/// Call outcome union for raw worker requests.
+type CallOutcome = #ok([int]) | #fail(IsolateFailure);
+
+/// Handle lifecycle state for manual worker handle tracking.
+type HandleState = #live | #lost;
+
+/// Configuration for spawning an isolated FFI worker.
+struct IsolateConfig {
+    library: Utf8String,
+    launcher: LauncherMode,
+    cpu_secs: int,
+    memory_bytes: int,
+    max_payload_bytes: int,
+    read_paths: [Utf8String],
+    write_paths: [Utf8String],
+    allow_network: bool,
+    allowed_tcp_ports: [int],
+    allow_processes: bool,
+    enforcement: SandboxEnforcement,
+}
+
+/// Active sandbox enforcement report emitted after child handshake.
+struct SandboxReport {
+    dumpable_disabled: bool,
+    rlimits_applied: bool,
+    no_new_privs_applied: bool,
+    landlock_abi_detected: int,
+    landlock_enforced: bool,
+    seccomp_enforced: bool,
+    launcher_used: LauncherMode,
+}
+
+/// Stateful isolated worker runtime handle.
+struct WorkerState {
+    pid: int,
+    cfg: IsolateConfig,
+    policy_digest: int,
+    report: SandboxReport,
+    alive: bool,
+    reaped: bool,
+    pgroup_alive: bool,
+    tracked: [int],
+    files: [Utf8String],
+    written_files: [Utf8String],
+}
+
+/// Builds default valid [IsolateConfig] for [lib].
+local default_cfg(lib: Utf8String) -> IsolateConfig = IsolateConfig(
+    library: lib,
+    launcher: #selfExeFallback,
+    cpu_secs: 30,
+    memory_bytes: SBX_K[#defaultMemBytes],
+    max_payload_bytes: SBX_K[#defaultPayloadLimit],
+    read_paths: [],
+    write_paths: [],
+    allow_network: false,
+    allowed_tcp_ports: [],
+    allow_processes: false,
+    enforcement: #strict,
+);
+
+/// Updates [HandleState] at [idx] in [xs] in place (`RC=1`).
+local set_state(xs: [HandleState], idx: int, v: HandleState) -> [HandleState] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Mixes integer [v] into deterministic hash accumulator [h].
+local hash_mix(h: int, v: int) -> int = bitAnd(h * SBX_K[#fnvPrime] + v + 1, SBX_K[#hashMask]);
+
+/// Hashes all bytes of [s] into accumulator [h].
+local hash_str(h: int, s: Utf8String) -> int = loop i {
+    initial acc = h;
+    while i < s.byte_len;
+    acc' = hash_mix(acc, s.byte_at(i));
+    acc'
+};
+
+/// Returns `true` when [s] contains a NUL byte (`0`).
+local has_nul(s: Utf8String) -> bool = loop i {
+    initial found = false;
+    while i < s.byte_len && !found;
+    if s.byte_at(i) == 0 {
+        found' = true;
+    };
+    found'
+};
+
+/// Returns `true` when [target] appears in string list [xs].
+local str_in(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+    initial found = false;
+    while i < xs.len && !found;
+    if xs[i] == target {
+        found' = true;
+    };
+    found'
+};
+
+/// Removes first occurrence of [id] from [tracked] and returns `(next_tracked, removed)`.
+local untrack_handle(tracked: [int], id: int) -> ([int], bool) {
+    res = loop i {
+        initial .out: [int] = [];
+        initial .removed = false;
+        while i < tracked.len;
+        cur = tracked[i];
+        if !removed && cur == id {
+            removed' = true;
+        } else {
+            out' = out.push(cur);
+        };
+    };
+    (res.out, res.removed)
+}
+
+/// Marks all tracked handle IDs of [w] as `#lost` inside [states].
+local mark_tracked_lost(w: WorkerState, states: [HandleState]) -> (WorkerState, [HandleState], int) {
+    res = loop i {
+        initial .st = states;
+        initial .cnt = 0;
+        while i < w.tracked.len;
+        id = w.tracked[i];
+        if id >= 0 && id < st.len && st[id] == #live {
+            st' = set_state(st, id, #lost);
+            cnt' = cnt + 1;
+        };
+    };
+    (w with { tracked = [] }, res.st, res.cnt)
+}
+
+/// Spawns an isolated worker enforcing config, launcher, Landlock, and init checks.
+local spawn_worker(
+    cfg: IsolateConfig,
+    extra_args: [Utf8String],
+    existing: [Utf8String],
+    ll_abi: int,
+    memfd_ok: bool,
+    crash_init: bool,
+) -> WorkerState | IsolateFailure {
+    bad_arg = loop i {
+        initial bad = false;
+        while i < extra_args.len && !bad;
+        if has_nul(extra_args[i]) {
+            bad' = true;
+        };
+        bad'
+    };
+    missing = loop i {
+        initial miss = false;
+        while i < cfg.read_paths.len && !miss;
+        if !str_in(existing, cfg.read_paths[i]) {
+            miss' = true;
+        };
+        miss'
+    };
+    if cfg.cpu_secs <= 0 { #invalidConfig("cpu_secs") } else if bad_arg {
+        #invalidConfig("extra_child_args")
+    } else if cfg.max_payload_bytes < SBX_K[#minPayloadInit] {
+        #resourceLimit("max_payload_bytes")
+    } else if crash_init { #exit(SBX_K[#exitInitCrash], #exit) } else if missing
+        && cfg.enforcement == #strict
+        && ll_abi > 0 { #sandboxViolation("landlock") } else {
+        ll_enf = ll_abi > 0 && (cfg.allowed_tcp_ports.len == 0 || ll_abi >= SBX_K[#landlockNetMinAbi]);
+        used_l = match cfg.launcher {
+            #memfdExecveat -> if memfd_ok then #memfdExecveat else #selfExeFallback,
+            #selfExeFallback -> #selfExeFallback,
+        };
+        rep = SandboxReport(
+            dumpable_disabled: true,
+            rlimits_applied: true,
+            no_new_privs_applied: true,
+            landlock_abi_detected: ll_abi,
+            landlock_enforced: ll_enf,
+            seccomp_enforced: true,
+            launcher_used: used_l,
+        );
+        WorkerState(
+            pid: 4201,
+            cfg:,
+            policy_digest: hash_str(hash_mix(SBX_K[#fnvSeed], cfg.max_payload_bytes), cfg.library),
+            report: rep,
+            alive: true,
+            reaped: false,
+            pgroup_alive: true,
+            tracked: [],
+            files: existing,
+            written_files: [],
+        )
+    }
+}
+
+/// Dispatches a non-fatal or pre-send-checked raw call against [w].
+local worker_call(w: WorkerState, op: ProbeOp, payload_len: int, path: Utf8String) -> (
+    WorkerState,
+    CallOutcome,
+) {
+    if !w.alive || w.reaped { (w, #fail(#lost("worker dead", #lost))) } else if payload_len
+        > w.cfg.max_payload_bytes { (w, #fail(#resourceLimit("max_payload_bytes"))) } else {
+        match op {
+            #emptyOk -> (w, #ok([])),
+            #faultReply -> (w, #fail(#lost("contained_codec_fault", #lost))),
+            #oomAlloc -> (w, #ok([if SBX_K[#oomReqBytes] > w.cfg.memory_bytes then 1 else 0])),
+            #sandboxProbes -> {
+                tcp_b = if !w.cfg.allow_network then 1 else 0;
+                wr_b = if w.report.landlock_enforced then 1 else 0;
+                rd_ok = if w.cfg.read_paths.len > 0 && str_in(w.files, w.cfg.read_paths[0]) then 1 else 0;
+                p_b = if !w.cfg.allow_processes then 1 else 0;
+                (w, #ok([tcp_b, wr_b, rd_ok, p_b, p_b]))
+            },
+            #writeAllowed -> if str_in(w.cfg.write_paths, path) {
+                (w with { written_files = w.written_files.push(path) }, #ok([1]))
+            } else { (w, #fail(#lost("write denied", #lost))) },
+        }
+    }
+}
+
+/// Idempotently shuts down and reaps [w].
+local worker_shutdown(w: WorkerState) -> WorkerState = w with {
+    alive = false,
+    reaped = true,
+    pgroup_alive = false,
+};
+
+/// Verifies spawn config validation, tiny init payload rejection, init crash exit `77`, and Landlock `Strict`
+/// vs `BestEffort` ENOENT enforcement.
+test_spawn_validation_landlock_and_init_crash() -> bool {
+    abi = SBX_K[#landlockAbi6];
+    ok1 = spawn_worker(
+        default_cfg("libbad") with { cpu_secs = 0 },
+        [],
+        [],
+        abi,
+        true,
+        false,
+    ) is #invalidConfig("cpu_secs");
+    ok2 = spawn_worker(
+        default_cfg("libnul"),
+        ["bad" ++ from_codepoint(0) ++ "arg"],
+        [],
+        abi,
+        true,
+        false,
+    ) is #invalidConfig("extra_child_args");
+    ok3 = spawn_worker(
+        default_cfg("libtiny") with { max_payload_bytes = SBX_K[#tinyPayload] },
+        [],
+        [],
+        abi,
+        true,
+        false,
+    ) is #resourceLimit("max_payload_bytes");
+    ok4 = spawn_worker(default_cfg("lib_init"), [], [], abi, true, true) is #exit(77, #exit);
+    bad_ll = default_cfg("lib_ll") with { read_paths = ["/nonexistent_9999"], enforcement = #strict };
+    ok5 = spawn_worker(bad_ll, [], [], abi, true, false) is #sandboxViolation("landlock");
+    be_ll = default_cfg("lib_be") with {
+        read_paths = ["/nonexistent_9999"],
+        allow_network = true,
+        enforcement = #bestEffort,
+    };
+    ok6 = match spawn_worker(be_ll, [], [], abi, true, false) {
+        (w is WorkerState) -> w.report.landlock_enforced && w.report.seccomp_enforced,
+        _ -> false,
+    };
+    open_ll = default_cfg("lib_open") with { allow_network = true, enforcement = #strict };
+    ok7 = match spawn_worker(open_ll, [], [], abi, true, false) {
+        (w is WorkerState) -> w.report.landlock_enforced && worker_shutdown(w).reaped,
+        _ -> false,
+    };
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+} test { () -> true }
+
+/// Verifies live sandbox probes, allowed/denied writes, OOM guard, manual handle tracking, contained codec
+/// faults, `memfd` launcher mode, and pre-send `max_payload_bytes` preserving live worker & handles.
+test_sandbox_probes_manual_handles_and_presend_limit() -> bool {
+    abi = SBX_K[#landlockAbi6];
+    cfg = default_cfg("libcodec") with { read_paths = ["/ro/in"], write_paths = ["/rw/out"] };
+    ok_a = match spawn_worker(cfg, [], ["/ro/in"], abi, true, false) {
+        (w0 is WorkerState) -> {
+            (w1, pr) = worker_call(w0, #sandboxProbes, 16, "");
+            ok_pr = match pr {
+                #ok(v) -> v.len == 5 && v[0] == 1 && v[1] == 1 && v[2] == 1 && v[3] == 1 && v[4] == 1,
+                #fail(_) -> false,
+            };
+            (w2, wr) = worker_call(w1, #writeAllowed, 7, "/rw/out");
+            (w3, em) = worker_call(w2, #emptyOk, 0, "");
+            (w4, flt) = worker_call(w3, #faultReply, 0, "");
+            (w5, oom) = worker_call(w4, #oomAlloc, 0, "");
+            // Manual track / untrack / mark_tracked_lost checks.
+            (tr1, rem1) = untrack_handle([0, 1], 0);
+            (tr2, rem2) = untrack_handle(tr1, 0);
+            (w6, st1, cnt) = mark_tracked_lost(w5 with { tracked = tr2 }, [#live, #live]);
+            wend = worker_shutdown(worker_shutdown(w6));
+            w0.pid > 0
+                && w0.policy_digest != 0
+                && w0.report.dumpable_disabled
+                && w0.report.rlimits_applied
+                && w0.report.no_new_privs_applied
+                && ok_pr
+                && wr is #ok(_)
+                && str_in(w2.written_files, "/rw/out")
+                && em is #ok(_)
+                && flt is #fail(#lost("contained_codec_fault", #lost))
+                && w4.alive
+                && oom is #ok(_)
+                && rem1
+                && !rem2
+                && cnt == 1
+                && st1.len == 2
+                && st1[1] == #lost
+                && wend.reaped
+                && !wend.alive
+                && !wend.pgroup_alive
+        },
+        _ -> false,
+    };
+    ncfg = default_cfg("libnet") with {
+        max_payload_bytes = SBX_K[#netPayloadLimit],
+        allow_network = true,
+        allowed_tcp_ports = [SBX_K[#tcpHttps]],
+        launcher = #memfdExecveat,
+    };
+    ok_b = match spawn_worker(ncfg, [], [], abi, true, false) {
+        (wn0 is WorkerState) -> {
+            (wn1, big) = worker_call(wn0 with { tracked = [0] }, #oomAlloc, SBX_K[#bigPayloadLen], "");
+            (wn2, st_after, cnt) = mark_tracked_lost(wn1, [#live]);
+            wn0.report.launcher_used == #memfdExecveat
+                && wn0.report.landlock_enforced
+                && big is #fail(#resourceLimit("max_payload_bytes"))
+                && wn1.alive
+                && !wn1.reaped
+                && cnt == 1
+                && st_after.len == 1
+                && st_after[0] == #lost
+                && !worker_shutdown(wn2).pgroup_alive
+        },
+        _ -> false,
+    };
+    ok_a && ok_b
+} test { () -> true }

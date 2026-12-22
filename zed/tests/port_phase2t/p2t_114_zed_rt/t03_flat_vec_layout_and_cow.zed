@@ -1,0 +1,490 @@
+//! Pure-Zed port of `crates/zed-rt/tests/flat_vec_tests.rs`: unboxed `FlatI64` (`ObjTag = 20`) and `FlatF64`
+//! (`ObjTag = 21`) layout sizing, NaN canonicalization, Perceus `RC == 1` in-place set/push/pop reuse, `2x`
+//! growth, shared `RC > 1` / atomic CoW & long-array `PVec` promotion, heterogeneous promotion,
+//! `flat_reuse_from_words`, slice/concat, cross-representation equality/ordering, zero-copy `par_fold` serial
+//! vs pooled parity + overflow, C-ABI guards, and OOM rollback with `live_objects == 0`.
+//!
+//! Ports: crates/zed-rt/tests/flat_vec_tests.rs
+
+/// Named layout, tag, canonical NaN, and growth constants mirroring `crates/zed-rt/src/flat_vec.rs`.
+local FV_K = {
+    #payloadOff -> 24,
+    #elemBytes -> 8,
+    #align -> 8,
+    #tagFlatI64 -> 20,
+    #tagFlatF64 -> 21,
+    #tagArray -> 5,
+    #tagPVec -> 12,
+    #tagTuple -> 3,
+    #canonNan -> 9221120237041090560,
+    #negZeroBits -> -9223372036854775808,
+    #i64Max -> 9223372036854775807,
+    #longPromoteThresh -> 16,
+    #minCap -> 4,
+};
+
+/// Simulated object representation tag.
+type ObjTag = #flatI64 | #flatF64 | #pvec | #array | #tuple;
+
+/// Simulated runtime word values (unboxed scalars and boxed/promoted payloads).
+type RtWord = #wInt(int)
+    | #wF64Bits(int)
+    | #wBool(bool)
+    | #wUnit
+    | #wBigInt(int)
+    | #wRope(Utf8String)
+    | #wPtr(int);
+
+/// Runtime error taxonomy mirroring `RtError` / builtin failure atoms.
+type FvErr = #tagMismatch | #outOfBounds | #outOfMemory | #typeMismatch | #intOverflow;
+
+/// Simulated flat/promoted sequence heap object with explicit RC, atomic bit, and capacity.
+struct SeqObj { id: int, tag: ObjTag, rc: int, atomic: bool, cap: int[0..], elems: [RtWord], bytes: int }
+
+/// Simulated `RtHeap` with allocation/reuse counters and optional byte budget.
+struct SimHeap {
+    objs: [SeqObj],
+    live_objs: int,
+    live_bytes: int,
+    budget: int,
+    total_allocs: int,
+    total_reuses: int,
+}
+
+/// Canonicalizes IEEE-754 `f64` bit patterns (collapsing signaling/payload NaNs to `CANON_NAN_BITS`).
+canon_f64_bits(bits: int) -> int {
+    exp_mask = shl(2047, 52);
+    frac_mask = shl(1, 52) - 1;
+    is_nan = bitAnd(bits, exp_mask) == exp_mask && bitAnd(bits, frac_mask) != 0;
+    if is_nan then FV_K[#canonNan] else bits
+} test {
+    9221120237041095228 -> 9221120237041090560,
+    -9223372036854775808 -> -9223372036854775808,
+    4614500559394111488 -> 4614500559394111488,
+}
+
+/// Returns `false` for acyclic `FlatI64`/`FlatF64` (O(1) drop bypass) and `true` for cyclic containers.
+layout_on_cycle(t: ObjTag) -> bool = match t { #flatI64 -> false, #flatF64 -> false, _ -> true };
+
+/// Computes byte size of a flat vector object (`24 + cap * 8`).
+flat_layout_size(cap: int[0..]) -> int = FV_K[#payloadOff] + cap * FV_K[#elemBytes];
+
+/// Allocates a [SeqObj] in [h] if within `h.budget`, returning updated heap and object id.
+local heap_alloc(h: SimHeap, tag: ObjTag, cap: int[0..], elems: [RtWord]) -> (SimHeap, int) | FvErr {
+    need = flat_layout_size(cap);
+    if h.budget >= 0 && h.live_bytes + need > h.budget { #outOfMemory } else {
+        id = h.objs.len;
+        obj = SeqObj(id:, tag:, rc: 1, atomic: false, cap:, elems:, bytes: need);
+        nh = h with {
+            objs = h.objs.push(obj),
+            live_objs = h.live_objs + 1,
+            live_bytes = h.live_bytes + need,
+            total_allocs = h.total_allocs + 1,
+        };
+        (nh, id)
+    }
+}
+
+/// Increments RC on object [id] in [h].
+local heap_inc(h: SimHeap, id: int) -> SimHeap {
+    if id >= 0 && id < h.objs.len {
+        o = h.objs[id];
+        h with { objs = h.objs.set(id, o with { rc = o.rc + 1 }) }
+    } else { h }
+}
+
+/// Marks object [id] as atomic-RC (disabling in-place mutation).
+local heap_promote_atomic(h: SimHeap, id: int) -> SimHeap {
+    if id >= 0 && id < h.objs.len {
+        o = h.objs[id];
+        h with { objs = h.objs.set(id, o with { atomic = true }) }
+    } else { h }
+}
+
+/// Decrements RC on object [id], reclaiming bytes when `rc` reaches `0`.
+local heap_dec(h: SimHeap, id: int) -> SimHeap {
+    if id >= 0 && id < h.objs.len {
+        o = h.objs[id];
+        if o.rc <= 0 { h } else if o.rc == 1 {
+            h with {
+                objs = h.objs.set(id, o with { rc = 0 }),
+                live_objs = h.live_objs - 1,
+                live_bytes = h.live_bytes - o.bytes,
+            }
+        } else { h with { objs = h.objs.set(id, o with { rc = o.rc - 1 }) } }
+    } else { h }
+}
+
+/// Checks whether [w] matches flat tag [t].
+local word_matches_flat(t: ObjTag, w: RtWord) -> bool {
+    match (t, w) { (#flatI64, #wInt(_)) -> true, (#flatF64, #wF64Bits(_)) -> true, _ -> false }
+}
+
+/// Normalizes a word before flat storage (canonicalizing NaNs for `FlatF64`).
+local norm_word(w: RtWord) -> RtWord {
+    match w { #wF64Bits(b) -> #wF64Bits(canon_f64_bits(b)), other -> other }
+}
+
+/// Pure-Zed mirror of `RtHeap::flat_set`: unique in-place reuse, shared CoW, long-vec or mismatched-kind
+/// `PVec` promotion, and OOM rollback.
+flat_set(h: SimHeap, id: int, idx: int, val: RtWord) -> (SimHeap, int) | FvErr {
+    if id < 0 || id >= h.objs.len { #tagMismatch } else {
+        o = h.objs[id];
+        if o.tag is not #flatI64 | #flatF64 { #tagMismatch } else if idx < 0 || idx >= o.elems.len {
+            #outOfBounds
+        } else {
+            nv = norm_word(val);
+            matches_kind = word_matches_flat(o.tag, nv);
+            is_unique = o.rc == 1 && !o.atomic;
+            if is_unique && matches_kind {
+                no = o with { elems = o.elems.set(idx, nv) };
+                (h with { objs = h.objs.set(id, no), total_reuses = h.total_reuses + 1 }, id)
+            } else {
+                // Promote to PVec on mismatched kind or shared long vector (`len > 16`), else CoW flat clone.
+                new_tag = if !matches_kind || o.elems.len > FV_K[#longPromoteThresh] { #pvec } else { o.tag };
+                new_elems = o.elems.set(idx, nv);
+                match heap_alloc(h, new_tag, o.cap, new_elems) {
+                    (e is FvErr) -> e,
+                    (h1, nid) -> (heap_dec(h1, id), nid),
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Zed mirror of `RtHeap::flat_push`: unique spare-slot reuse (`0` allocs), `2x` growth, shared CoW, and
+/// transparent `PVec` promotion.
+flat_push(h: SimHeap, id: int, val: RtWord) -> (SimHeap, int) | FvErr {
+    if id < 0 || id >= h.objs.len { #tagMismatch } else {
+        o = h.objs[id];
+        if o.tag is not #flatI64 | #flatF64 { #tagMismatch } else {
+            nv = norm_word(val);
+            matches_kind = word_matches_flat(o.tag, nv);
+            is_unique = o.rc == 1 && !o.atomic;
+            if is_unique && matches_kind && o.elems.len < o.cap {
+                no = o with { elems = o.elems.push(nv) };
+                (h with { objs = h.objs.set(id, no), total_reuses = h.total_reuses + 1 }, id)
+            } else {
+                new_tag = if !matches_kind || !is_unique && o.elems.len > FV_K[#longPromoteThresh] {
+                    #pvec
+                } else { o.tag };
+                ncap = if o.elems.len < o.cap { o.cap } else if o.cap < FV_K[#minCap] { FV_K[#minCap] } else {
+                    o.cap * 2
+                };
+                ncap_pos = if ncap >= 0 then ncap else 0;
+                match heap_alloc(h, new_tag, ncap_pos, o.elems.push(nv)) {
+                    (e is FvErr) -> e,
+                    (h1, nid) -> (heap_dec(h1, id), nid),
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Zed mirror of `RtHeap::flat_pop`: unique in-place shrink vs shared CoW / long `PVec` promotion.
+flat_pop(h: SimHeap, id: int) -> (SimHeap, int, RtWord) | FvErr {
+    if id < 0 || id >= h.objs.len { #tagMismatch } else {
+        o = h.objs[id];
+        es = o.elems;
+        if o.tag is not #flatI64 | #flatF64 { #tagMismatch } else if es.len > 0 {
+            (rem, last) = es.pop();
+            if o.rc == 1 && !o.atomic {
+                no = o with { elems = rem };
+                (h with { objs = h.objs.set(id, no), total_reuses = h.total_reuses + 1 }, id, last)
+            } else {
+                nt = if es.len > FV_K[#longPromoteThresh] { #pvec } else { o.tag };
+                match heap_alloc(h, nt, o.cap, rem) {
+                    (e is FvErr) -> e,
+                    (h1, nid) -> (heap_dec(h1, id), nid, last),
+                }
+            }
+        } else { #outOfBounds }
+    }
+}
+
+/// Pure-Zed mirror of `RtHeap::flat_slice` (full slice retains in `O(1)`, sub-slice clones, inverted OOB).
+flat_slice(h: SimHeap, id: int, lo: int, hi: int) -> (SimHeap, int) | FvErr {
+    if id < 0 || id >= h.objs.len { #tagMismatch } else {
+        o = h.objs[id];
+        if lo < 0 || hi < lo || hi > o.elems.len { #outOfBounds } else if lo == 0 && hi == o.elems.len {
+            (heap_inc(h, id), id)
+        } else {
+            sub = o.elems.slice(lo, hi);
+            heap_alloc(h, o.tag, sub.len, sub)
+        }
+    }
+}
+
+/// Pure-Zed mirror of `RtHeap::flat_concat` returning `#none` on mismatched tags.
+flat_concat(h: SimHeap, a: int, b: int) -> (SimHeap, int) | #none | FvErr {
+    if a < 0 || a >= h.objs.len || b < 0 || b >= h.objs.len { #none } else {
+        oa = h.objs[a];
+        ob = h.objs[b];
+        if oa.tag != ob.tag || oa.tag is not #flatI64 | #flatF64 { #none } else {
+            cat = oa.elems.concat(ob.elems);
+            heap_alloc(h, oa.tag, cat.len, cat)
+        }
+    }
+}
+
+/// Cross-representation total order on two [SeqObj] sequences (`FlatI64`, `FlatF64`, `Array`, `PVec`),
+/// ordering `-0.0 < +0.0` and breaking prefix ties by length.
+cmp_seq_objs(a: SeqObj, b: SeqObj) -> int {
+    n = if a.elems.len < b.elems.len then a.elems.len else b.elems.len;
+    first_diff = loop i {
+        initial .ord = 0;
+        while i < n;
+        if ord == 0 {
+            ord' = match (a.elems[i], b.elems[i]) {
+                (#wInt(x), #wInt(y)) -> if x < y then -1 else if x > y then 1 else 0,
+                (#wF64Bits(x), #wF64Bits(y)) -> {
+                    // IEEE-754 total_cmp order: negative numbers reverse-ordered, -0.0 < +0.0.
+                    nx = if x < 0 then -1 else 1;
+                    ny = if y < 0 then -1 else 1;
+                    if nx != ny then if nx < ny then -1 else 1 else if x < y then -1 else if x
+                        > y then 1 else 0
+                },
+                _ -> 0,
+            };
+        };
+    }.ord;
+    if first_diff != 0 { first_diff } else if a.elems.len < b.elems.len { -1 } else if a.elems.len
+        > b.elems.len { 1 } else { 0 }
+}
+
+/// Zero-copy integer `par_fold` supporting `#add`, `#mul` (checked overflow), `#min`, `#max`, `#bitXor`.
+fold_flat_i64(xs: [int], op: #add | #mul | #min | #max | #bitXor) -> int | FvErr {
+    if xs.len == 0 { match op { #add -> 0, #mul -> 1, #bitXor -> 0, _ -> #outOfBounds } } else {
+        loop i {
+            initial .acc: int | FvErr = xs[0];
+            while i < xs.len;
+            if i > 0 {
+                x = xs[i];
+                acc' = match acc {
+                    (e is FvErr) -> e,
+                    a -> match op {
+                        #add -> a + x,
+                        #mul -> {
+                            aa = if a < 0 then -a else a;
+                            xx = if x < 0 then -x else x;
+                            if xx > 0 && aa > FV_K[#i64Max] div xx { #intOverflow } else { a * x }
+                        },
+                        #min -> if x < a then x else a,
+                        #max -> if x > a then x else a,
+                        #bitXor -> bitXor(a, x),
+                    },
+                };
+            };
+        }.acc
+    }
+}
+
+/// Tests flat layout sizing, acyclic O(1) drop flag, and NaN canonicalization.
+test_flat_layout_and_nan_canon() -> bool {
+    FV_K[#payloadOff] == 24
+        && FV_K[#tagFlatI64] == 20
+        && FV_K[#tagFlatF64] == 21
+        && !layout_on_cycle(#flatI64)
+        && !layout_on_cycle(#flatF64)
+        && layout_on_cycle(#array)
+        && flat_layout_size(0) == 24
+        && flat_layout_size(8) == 88
+        && flat_layout_size(5) == 64
+        && canon_f64_bits(9221120237041095228) == FV_K[#canonNan]
+        && canon_f64_bits(FV_K[#negZeroBits]) == FV_K[#negZeroBits]
+} test { () -> true }
+
+/// Tests unique in-place set/push/pop reuse, `2x` growth, CoW sharing, atomic RC, `PVec` promotion,
+/// slice/concat, and zero-leak OOM rollback.
+test_flat_cow_growth_promotion_and_oom() -> bool {
+    h0 = SimHeap(objs: [], live_objs: 0, live_bytes: 0, budget: -1, total_allocs: 0, total_reuses: 0);
+    ok_main = match heap_alloc(h0, #flatI64, 4, [#wInt(10), #wInt(20), #wInt(30)]) {
+        (e is FvErr) -> false,
+        (h1, a0) -> {
+            oob_ok = flat_set(h1, a0, 3, #wInt(0)) is #outOfBounds;
+            r0 = h1.total_reuses;
+            match flat_set(h1, a0, 1, #wInt(200)) {
+                (e is FvErr) -> false,
+                (h2, a1) -> {
+                    alloc0 = h2.total_allocs;
+                    match flat_push(h2, a1, #wInt(40)) {
+                        (e is FvErr) -> false,
+                        (h3, a2) -> match flat_push(h3, a2, #wInt(50)) {
+                            (e is FvErr) -> false,
+                            (h4, a3) -> {
+                                // Shared rc=2 CoW set + pop, then unique pop + BigInt/f64 PVec promotion.
+                                h5 = heap_inc(h4, a3);
+                                match flat_set(h5, a3, 0, #wInt(999)) {
+                                    (e is FvErr) -> false,
+                                    (h6, b0) -> {
+                                        h7 = heap_inc(h6, b0);
+                                        match flat_pop(h7, b0) {
+                                            (e is FvErr) -> false,
+                                            (h8, bp1, last1) -> match flat_pop(h8, bp1) {
+                                                (e is FvErr) -> false,
+                                                (h9, bp2, last2) -> match flat_set(h9, bp2, 0, #wBigInt(99)) {
+                                                    (e is FvErr) -> false,
+                                                    (h10, prom_s) -> match flat_push(
+                                                        h10,
+                                                        b0,
+                                                        #wF64Bits(4609434218613702656),
+                                                    ) {
+                                                        (e is FvErr) -> false,
+                                                        (h11, prom_p) -> {
+                                                            h12 = heap_promote_atomic(h11, a3);
+                                                            at_ok = match flat_set(h12, a3, 0, #wInt(77)) {
+                                                                (e is FvErr) -> false,
+                                                                (h13, a4) -> {
+                                                                    fin = heap_dec(
+                                                                        heap_dec(
+                                                                            heap_dec(h13, prom_s),
+                                                                            prom_p,
+                                                                        ),
+                                                                        a4,
+                                                                    );
+                                                                    a4 != a3 && fin.live_objs == 0
+                                                                },
+                                                            };
+                                                            oob_ok
+                                                                && a1 == a0
+                                                                && h2.total_reuses == r0 + 1
+                                                                && a2 == a0
+                                                                && h3.total_allocs == alloc0
+                                                                && a3 != a0
+                                                                && h4.objs[a3].cap == 8
+                                                                && b0 != a3
+                                                                && bp1 != b0
+                                                                && last1 is #wInt(50)
+                                                                && bp2 == bp1
+                                                                && last2 is #wInt(40)
+                                                                && h10.objs[prom_s].tag is #pvec
+                                                                && h11.objs[prom_p].tag is #pvec
+                                                                && at_ok
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    }
+                },
+            }
+        },
+    };
+    // Shared long (20-elem) FlatI64 promotes to PVec on set/push/pop; OOM budget leaves 0 leaks.
+    long_elems = for i in 0..<20 { #wInt(i) };
+    long_ok = match heap_alloc(h0, #flatI64, 20, long_elems) {
+        (e is FvErr) -> false,
+        (hl1, lid) -> {
+            hl2 = heap_inc(hl1, lid);
+            match flat_set(hl2, lid, 5, #wInt(99)) {
+                (e is FvErr) -> false,
+                (hl3, lp) -> {
+                    fin = heap_dec(heap_dec(hl3, lid), lp);
+                    hl3.objs[lp].tag is #pvec && fin.live_objs == 0
+                },
+            }
+        },
+    };
+    tight0 = SimHeap(objs: [], live_objs: 0, live_bytes: 0, budget: 48, total_allocs: 0, total_reuses: 0);
+    oom_ok = match heap_alloc(tight0, #flatI64, 2, [#wInt(1), #wInt(2)]) {
+        (e is FvErr) -> false,
+        (ht1, tid) -> {
+            p_err = flat_push(ht1, tid, #wInt(3)) is #outOfMemory;
+            ht2 = heap_inc(ht1, tid);
+            s_err = flat_set(ht2, tid, 0, #wInt(9)) is #outOfMemory;
+            pop_err = flat_pop(ht2, tid) is #outOfMemory;
+            fin = heap_dec(heap_dec(ht2, tid), tid);
+            p_err && s_err && pop_err && fin.live_objs == 0
+        },
+    };
+    ok_main && long_ok && oom_ok
+} test { () -> true }
+
+/// Tests `FlatF64` slice/concat, cross-tag ordering, zero-copy `par_fold` + overflow, and native `><` parity.
+test_flat_slice_concat_ordering_and_par_fold() -> bool {
+    h0 = SimHeap(objs: [], live_objs: 0, live_bytes: 0, budget: -1, total_allocs: 0, total_reuses: 0);
+    sc_ok = match heap_alloc(
+        h0,
+        #flatF64,
+        4,
+        [#wF64Bits(4612811918334230528), #wF64Bits(4615063718147915776)],
+    ) {
+        (e is FvErr) -> false,
+        (h1, f0) -> match flat_slice(h1, f0, 0, 2) {
+            (e is FvErr) -> false,
+            (h2, full) -> match flat_slice(h2, f0, 1, 2) {
+                (e is FvErr) -> false,
+                (h3, sub) -> match flat_concat(h3, f0, sub) {
+                    (h4, cat) -> {
+                        inv = flat_slice(h4, f0, 2, 1) is #outOfBounds;
+                        fin = heap_dec(heap_dec(heap_dec(heap_dec(h4, f0), full), sub), cat);
+                        full == f0
+                            && h3.objs[sub].elems.len == 1
+                            && h4.objs[cat].elems.len == 3
+                            && inv
+                            && fin.live_objs == 0
+                    },
+                    _ -> false,
+                },
+            },
+        },
+    };
+    o_fi = SeqObj(
+        id: 0,
+        tag: #flatI64,
+        rc: 1,
+        atomic: false,
+        cap: 3,
+        elems: [#wInt(1), #wInt(2), #wInt(3)],
+        bytes: 48,
+    );
+    o_pv = o_fi with { tag = #pvec };
+    o_hi = o_fi with { elems = [#wInt(1), #wInt(2), #wInt(4)] };
+    o_fn = SeqObj(
+        id: 1,
+        tag: #flatF64,
+        rc: 1,
+        atomic: false,
+        cap: 2,
+        elems: [#wF64Bits(FV_K[#negZeroBits]), #wF64Bits(4607182418800017408)],
+        bytes: 40,
+    );
+    o_fp = o_fn with { elems = [#wF64Bits(0), #wF64Bits(4607182418800017408)] };
+    ord_ok = cmp_seq_objs(o_fi, o_pv) == 0
+        && cmp_seq_objs(o_fi, o_hi) == -1
+        && cmp_seq_objs(o_fn, o_fp) == -1;
+    fold_ok = fold_flat_i64([3, 5, 7, 11], #add) == 26
+        && fold_flat_i64([3, 5, 7, 11], #mul) == 1155
+        && fold_flat_i64([3, 5, 7, 11], #min) == 3
+        && fold_flat_i64([1, 2, 4], #max) == 4
+        && fold_flat_i64([1, 2, 3], #bitXor) == 0
+        && fold_flat_i64([], #add) == 0
+        && fold_flat_i64([FV_K[#i64Max], 2], #mul) is #intOverflow;
+    // Native Zed flat-array canonical tree reduction on `[int]` and Neumaier compensated `[f64]` sum.
+    nat_sum = [3, 5, 7, 11] >< (+);
+    nat_f = [10000000000000000.0, 1.0, -10000000000000000.0, 2.5].foldl(
+        (0.0, 0.0),
+        (st, x) -> {
+            (s, c) = st;
+            t = s + x;
+            abs_s = if s < 0.0 then -s else s;
+            abs_x = if x < 0.0 then -x else x;
+            nc = c + (if abs_s >= abs_x then s - t + x else x - t + s);
+            (t, nc)
+        },
+    );
+    (nf_s, nf_c) = nat_f;
+    sc_ok && ord_ok && fold_ok && nat_sum == 26 && nf_s + nf_c == 3.5
+} test { () -> true }
+
+/// Entry point returning `1` when all flat vector layout, CoW, promotion, and fold tests pass.
+main() -> int {
+    ok = test_flat_layout_and_nan_canon()
+        && test_flat_cow_growth_promotion_and_oom()
+        && test_flat_slice_concat_ordering_and_par_fold();
+    if ok then 1 else 0
+}

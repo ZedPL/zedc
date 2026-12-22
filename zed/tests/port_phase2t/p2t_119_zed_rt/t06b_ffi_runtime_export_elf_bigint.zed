@@ -1,0 +1,368 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_ffi_runtime_wire.rs` (Part 2: `zed_rt_export_invoke` C-ABI
+//! marshaling & `ZEDARNA1` arena return + leak rejection, ELF64 `audit_elf64_no_user_ctors` section &
+//! `PT_DYNAMIC` constructor ban, symlink `O_NOFOLLOW` + runtime grant allowlist policy, and `CG-03` exact
+//! `u64`/`usize` >= `2^63` BigInt marshaling round-trip & negative/overflow rejection).
+//!
+//! Ports: crates/zed-rt/tests/r7_ffi_runtime_wire.rs
+
+/// ELF64 header/section/dynamic tags and BigInt boundary constants.
+local SEC_K = {
+    #elfHdrLen -> 64,
+    #elfClass64 -> 2,
+    #elfData2Lsb -> 1,
+    #shtProgbits -> 1,
+    #shtStrtab -> 3,
+    #shtInitArray -> 14,
+    #shtPreinitArray -> 16,
+    #ptDynamic -> 2,
+    #dtInitArraySz -> 27,
+    #dtPreinitArraySz -> 33,
+    #argRawWord -> 0,
+    #argLentUtf8 -> 1,
+    #arenaMinLen -> 64,
+    #u64HiBitLimb -> 9223372036854775807,
+};
+
+/// `ExportInvokeArg` descriptor passed into `export_invoke`.
+struct ExportArg { kind: int, a: int, b: int, bytes: [int] }
+
+/// Target entry stub kind exercised by `export_invoke`.
+type ExportStub = #echoFirst | #atomPayload | #leakHeap;
+
+/// Result of `export_invoke` (`rc == 0` on success, `1` on fail-closed error).
+struct ExportOut { rc: int, out_tag: Utf8String, out_val: int, arena_magic: Utf8String, arena_len: int }
+
+/// Signed/unsigned BigInt representation (`sign: -1|0|1`, base-`2^64` limbs modeled as non-negative ints).
+type BigWord = #int(int) | #bool(bool) | #bigInt(int, [int]);
+
+/// Runtime FFI library grant policy state.
+struct FfiPolicy { deny_all: bool, allowed: [Utf8String] }
+
+/// Reads byte [idx] from [bs] or `0` when out of bounds.
+local get_b(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len { bs[idx] } else { 0 };
+
+/// Updates byte slot [idx] in [bs] in place (`RC=1`).
+local set_b(bs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < bs.len { bs.set(idx, v) } else {
+    bs
+};
+
+/// Reads little-endian 16-bit unsigned integer from [bs] at [off].
+local read_u16_le(bs: [int], off: int) -> int = get_b(bs, off) + get_b(bs, off + 1) * 256;
+
+/// Reads little-endian 32-bit unsigned integer from [bs] at [off].
+local read_u32_le(bs: [int], off: int) -> int = get_b(bs, off)
+    + get_b(bs, off + 1) * 256
+    + get_b(bs, off + 2) * 65536
+    + get_b(bs, off + 3) * 16777216;
+
+/// Reads little-endian 64-bit integer from [bs] at [off] (non-negative small offsets/sizes).
+local read_u64_le(bs: [int], off: int) -> int = read_u32_le(bs, off) + read_u32_le(bs, off + 4) * 4294967296;
+
+/// Writes little-endian 16-bit value [v] into [bs] at [off].
+local write_u16_le(bs: [int], off: int, v: int) -> [int] = set_b(
+    set_b(bs, off, bitAnd(v, 255)),
+    off + 1,
+    bitAnd(shr(v, 8), 255),
+);
+
+/// Writes little-endian 32-bit value [v] into [bs] at [off].
+local write_u32_le(bs: [int], off: int, v: int) -> [int] = write_u16_le(
+    write_u16_le(bs, off, bitAnd(v, 65535)),
+    off + 2,
+    bitAnd(shr(v, 16), 65535),
+);
+
+/// Extracts NUL-terminated ASCII section name from [bs] starting at [start].
+local read_cstr(bs: [int], start: int) -> Utf8String = loop i {
+    initial out = "";
+    initial done = false;
+    while !done && start + i < bs.len && i < 64;
+    c = get_b(bs, start + i);
+    if c == 0 {
+        done' = true;
+    } else if c >= 32 && c < 127 {
+        out' = out ++ from_codepoint(c);
+    };
+    out'
+};
+
+/// Audits an ELF64 shared-object image [bs] fail-closed to ensure zero static constructors exist in section
+/// headers (`SHT_PREINIT_ARRAY`, `SHT_INIT_ARRAY`, `.ctors`, `.init_array`) or `PT_DYNAMIC` entries.
+local audit_elf64_no_user_ctors(bs: [int]) -> bool {
+    if bs.len < SEC_K[#elfHdrLen]
+        || get_b(bs, 0) != 127
+        || get_b(bs, 1) != 69
+        || get_b(bs, 2) != 76
+        || get_b(bs, 3) != 70
+        || get_b(bs, 4) != SEC_K[#elfClass64]
+        || get_b(bs, 5) != SEC_K[#elfData2Lsb] { false } else {
+        // 1. Validate program headers (`PT_DYNAMIC` -> `DT_INIT_ARRAYSZ` / `DT_PREINIT_ARRAYSZ`).
+        phoff = read_u64_le(bs, 32);
+        phentsize = read_u16_le(bs, 54);
+        phnum = read_u16_le(bs, 56);
+        ph_ok = if phnum == 0 { true } else if phentsize < 56 || phoff + phnum * phentsize > bs.len {
+            false
+        } else {
+            loop i {
+                initial ok = true;
+                while i < phnum && ok;
+                p_off = phoff + i * phentsize;
+                if read_u32_le(bs, p_off) == SEC_K[#ptDynamic] {
+                    dyn_off = read_u64_le(bs, p_off + 8);
+                    dyn_sz = read_u64_le(bs, p_off + 32);
+                    if dyn_off + dyn_sz > bs.len {
+                        ok' = false;
+                    } else {
+                        ok' = loop j {
+                            initial dok = true;
+                            while j + 16 <= dyn_sz && dok;
+                            tag = read_u64_le(bs, dyn_off + j);
+                            val = read_u64_le(bs, dyn_off + j + 8);
+                            if (tag == SEC_K[#dtInitArraySz] || tag == SEC_K[#dtPreinitArraySz]) && val > 0 {
+                                dok' = false;
+                            };
+                            dok'
+                        };
+                    };
+                };
+                ok'
+            }
+        };
+        // 2. Validate section headers (`SHT_INIT_ARRAY`, `SHT_PREINIT_ARRAY`, `.ctors`, `.init_array`).
+        shoff = read_u64_le(bs, 40);
+        shentsize = read_u16_le(bs, 58);
+        shnum = read_u16_le(bs, 60);
+        shstrndx = read_u16_le(bs, 62);
+        sh_ok = if shnum == 0 { true } else if shentsize < 64
+            || shoff + shnum * shentsize > bs.len
+            || shstrndx >= shnum { false } else {
+            str_hdr = shoff + shstrndx * shentsize;
+            str_off = read_u64_le(bs, str_hdr + 24);
+            loop i {
+                initial ok = true;
+                while i < shnum && ok;
+                s_off = shoff + i * shentsize;
+                sh_name = read_u32_le(bs, s_off);
+                sh_type = read_u32_le(bs, s_off + 4);
+                sh_size = read_u64_le(bs, s_off + 32);
+                name = if str_off + sh_name < bs.len { read_cstr(bs, str_off + sh_name) } else { "" };
+                if (sh_type == SEC_K[#shtPreinitArray] || sh_type == SEC_K[#shtInitArray]) && sh_size > 0 {
+                    ok' = false;
+                } else if (name == ".ctors" || name == ".init_array" || name == ".preinit_array")
+                    && sh_size > 0 {
+                    ok' = false;
+                };
+                ok'
+            }
+        };
+        ph_ok && sh_ok
+    }
+}
+
+/// Builds a clean minimal 64-byte ELF64 header image.
+local make_clean_elf() -> [int] {
+    z = for _ in 0..<SEC_K[#elfHdrLen] { 0 };
+    set_b(set_b(set_b(set_b(set_b(set_b(z, 0, 127), 1, 69), 2, 76), 3, 70), 4, 2), 5, 1)
+}
+
+/// Synthesizes an ELF64 image with a named section `(name_bytes, sh_type, sh_size)` plus `.shstrtab`.
+local synth_elf_section(name_bytes: [int], sh_type: int, sh_size: int) -> [int] {
+    shstr0 = [0].concat(name_bytes).push(0);
+    s_off = shstr0.len;
+    // ".shstrtab\0"
+    shstr = shstr0.concat([46, 115, 104, 115, 116, 114, 116, 97, 98, 0]);
+    base = make_clean_elf();
+    str_pos = base.len;
+    b1 = base.concat(shstr);
+    shoff = b1.len;
+    sh0 = for _ in 0..<64 { 0 };
+    sh1 = write_u32_le(write_u32_le(write_u32_le(sh0, 0, 1), 4, sh_type), 32, sh_size);
+    sh2 = write_u32_le(
+        write_u32_le(write_u32_le(write_u32_le(sh0, 0, s_off), 4, SEC_K[#shtStrtab]), 24, str_pos),
+        32,
+        shstr.len,
+    );
+    b2 = b1.concat(sh0).concat(sh1).concat(sh2);
+    write_u16_le(write_u16_le(write_u16_le(write_u32_le(b2, 40, shoff), 58, 64), 60, 3), 62, 2)
+}
+
+/// Synthesizes an ELF64 image with a `PT_DYNAMIC` segment carrying one `(d_tag, d_val)` entry.
+local synth_elf_dyn(d_tag: int, d_val: int) -> [int] {
+    b0 = write_u16_le(write_u16_le(write_u32_le(make_clean_elf(), 32, 64), 54, 56), 56, 1);
+    ph0 = for _ in 0..<56 { 0 };
+    ph1 = write_u32_le(write_u32_le(write_u32_le(ph0, 0, SEC_K[#ptDynamic]), 8, 120), 32, 32);
+    dyn0 = for _ in 0..<32 { 0 };
+    dyn1 = write_u32_le(write_u32_le(dyn0, 0, d_tag), 8, d_val);
+    b0.concat(ph1).concat(dyn1)
+}
+
+/// Simulates `zed_rt_export_invoke` marshaling, arena framing, atom unwrapping, and leak detection.
+local run_export_invoke(
+    stub: ExportStub,
+    args: [ExportArg],
+    out_present: bool,
+    arena_mode: int,
+) -> ExportOut {
+    if !out_present { ExportOut(rc: 1, out_tag: "err", out_val: 0, arena_magic: "", arena_len: 0) } else {
+        args_ok = loop i {
+            initial ok = true;
+            while i < args.len && ok;
+            a = args[i];
+            if a.kind == SEC_K[#argRawWord] {
+                ok' = true;
+            } else if a.kind == SEC_K[#argLentUtf8] {
+                utf_ok = loop j {
+                    initial u = true;
+                    while j < a.bytes.len && u;
+                    if a.bytes[j] >= 128 {
+                        u' = false;
+                    };
+                    u'
+                };
+                if !utf_ok {
+                    ok' = false;
+                };
+            } else {
+                ok' = false;
+            };
+            ok'
+        };
+        if !args_ok { ExportOut(rc: 1, out_tag: "err", out_val: 0, arena_magic: "", arena_len: 0) } else {
+            match stub {
+                #leakHeap -> ExportOut(rc: 1, out_tag: "leak", out_val: 0, arena_magic: "", arena_len: 0),
+                #atomPayload -> ExportOut(rc: 0, out_tag: "atom", out_val: 77, arena_magic: "", arena_len: 0),
+                #echoFirst -> if args.len > 0 {
+                    a0 = args[0];
+                    if a0.kind == SEC_K[#argRawWord] {
+                        ExportOut(rc: 0, out_tag: "int", out_val: a0.b, arena_magic: "", arena_len: 0)
+                    } else if arena_mode == 1 {
+                        ExportOut(
+                            rc: 0,
+                            out_tag: "arena",
+                            out_val: a0.bytes.len,
+                            arena_magic: "ZEDARNA1",
+                            arena_len: SEC_K[#arenaMinLen] + a0.bytes.len,
+                        )
+                    } else {
+                        ExportOut(rc: 0, out_tag: "str", out_val: a0.bytes.len, arena_magic: "", arena_len: 0)
+                    }
+                } else { ExportOut(rc: 0, out_tag: "int", out_val: 123, arena_magic: "", arena_len: 0) },
+            }
+        }
+    }
+}
+
+/// Checks whether [lib] is permitted under runtime FFI capability policy [pol] and symlink check
+/// [is_symlink].
+local is_lib_permitted(pol: FfiPolicy, lib: Utf8String, is_symlink: bool) -> bool {
+    if is_symlink || pol.deny_all { false } else {
+        loop i {
+            initial ok = false;
+            while i < pol.allowed.len && !ok;
+            if pol.allowed[i] == lib {
+                ok' = true;
+            };
+            ok'
+        }
+    }
+}
+
+/// Marshals a `u64`/`usize` value [w] through `fn_u64_add1`, returning BigInt for values `>= 2^63`.
+local marshal_u64_add1(w: BigWord) -> BigWord | #lost {
+    match w {
+        #bool(_) -> #lost,
+        #int(v) -> if v < 0 { #lost } else if v == SEC_K[#u64HiBitLimb] {
+            // `2^63 - 1 + 1 = 2^63` promotes to 1-limb positive BigInt (represented by `(1, [hi_limb])`).
+            #bigInt(1, [v, 1])
+        } else { #int(v + 1) },
+        #bigInt(sign, limbs) -> if sign < 0 || limbs.len > 1 { #lost } else if sign > 0 && limbs.len > 0 {
+            #bigInt(1, [limbs[0] + 1])
+        } else { #int(1) },
+    }
+}
+
+/// Verifies `zed_rt_export_invoke` across all arg kinds, invalid UTF-8, `ZEDARNA1` arena return, atom payload
+/// unwrapping, and fail-closed heap leak detection.
+test_export_invoke_marshaling_and_arena() -> bool {
+    r1 = run_export_invoke(#echoFirst, [], false, 0);
+    r2 = run_export_invoke(#echoFirst, [], true, 0);
+    r3 = run_export_invoke(#echoFirst, [ExportArg(kind: 0, a: 1, b: 55, bytes: [])], true, 0);
+    r4 = run_export_invoke(#echoFirst, [ExportArg(kind: 99, a: 0, b: 0, bytes: [])], true, 0);
+    r5 = run_export_invoke(
+        #echoFirst,
+        [
+            ExportArg(kind: 1, a: 0, b: 2, bytes: [111, 107]),
+            ExportArg(kind: 1, a: 0, b: 2, bytes: [255, 254]),
+        ],
+        true,
+        0,
+    );
+    r6 = run_export_invoke(#echoFirst, [ExportArg(kind: 1, a: 0, b: 0, bytes: [])], true, 0);
+    r7 = run_export_invoke(
+        #echoFirst,
+        [ExportArg(kind: 1, a: 0, b: 5, bytes: [104, 101, 108, 108, 111])],
+        true,
+        1,
+    );
+    r8 = run_export_invoke(#atomPayload, [], true, 1);
+    r9 = run_export_invoke(#leakHeap, [], true, 0);
+    r1.rc == 1
+        && r2.rc == 0
+        && r2.out_val == 123
+        && r3.rc == 0
+        && r3.out_val == 55
+        && r4.rc == 1
+        && r5.rc == 1
+        && r6.rc == 0
+        && r7.rc == 0
+        && r7.arena_magic == "ZEDARNA1"
+        && r7.arena_len >= SEC_K[#arenaMinLen]
+        && r8.rc == 0
+        && r8.out_tag == "atom"
+        && r8.out_val == 77
+        && r9.rc == 1
+} test { () -> true }
+
+/// Verifies ELF64 constructor ban (`audit_elf64_no_user_ctors`), symlink `O_NOFOLLOW`, FFI grant allowlist,
+/// and `CG-03` exact `u64`/`usize` BigInt marshaling.
+test_elf64_ctor_ban_policy_and_u64_bigint() -> bool {
+    clean = make_clean_elf();
+    bad_shent = write_u16_le(write_u16_le(write_u32_le(clean, 40, 64), 58, 32), 60, 1);
+    trunc_sec = write_u16_le(write_u16_le(write_u16_le(write_u32_le(clean, 40, 64), 58, 64), 60, 1), 62, 5);
+    trunc_ph = write_u16_le(write_u16_le(write_u32_le(clean, 32, 64), 54, 56), 56, 1);
+    // ASCII names: ".preinit_array", ".ctors", ".init_array"
+    n_pre = [46, 112, 114, 101, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+    n_ctors = [46, 99, 116, 111, 114, 115];
+    n_init = [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+    ok_elf = !audit_elf64_no_user_ctors([110, 111, 116, 45, 101, 108, 102])
+        && audit_elf64_no_user_ctors(clean)
+        && !audit_elf64_no_user_ctors(bad_shent)
+        && !audit_elf64_no_user_ctors(synth_elf_section(n_pre, SEC_K[#shtPreinitArray], 8))
+        && !audit_elf64_no_user_ctors(synth_elf_section(n_ctors, SEC_K[#shtProgbits], 8))
+        && !audit_elf64_no_user_ctors(synth_elf_section(n_init, SEC_K[#shtInitArray], 8))
+        && audit_elf64_no_user_ctors(synth_elf_section(n_init, SEC_K[#shtInitArray], 0))
+        && !audit_elf64_no_user_ctors(synth_elf_section(n_init, SEC_K[#shtProgbits], 8))
+        && !audit_elf64_no_user_ctors(synth_elf_dyn(SEC_K[#dtPreinitArraySz], 8))
+        && !audit_elf64_no_user_ctors(synth_elf_dyn(SEC_K[#dtInitArraySz], 16))
+        && audit_elf64_no_user_ctors(synth_elf_dyn(SEC_K[#dtInitArraySz], 0))
+        && !audit_elf64_no_user_ctors(trunc_sec)
+        && !audit_elf64_no_user_ctors(trunc_ph);
+    p_deny = FfiPolicy(deny_all: true, allowed: ["/tmp/libu64.so"]);
+    p_allow = FfiPolicy(deny_all: false, allowed: ["/tmp/libu64.so"]);
+    ok_pol = !is_lib_permitted(p_deny, "/tmp/libu64.so", false)
+        && !is_lib_permitted(p_allow, "/tmp/libu64.so", true)
+        && is_lib_permitted(p_allow, "/tmp/libu64.so", false)
+        && !is_lib_permitted(p_allow, "/tmp/other.so", false);
+    hi_ok = match marshal_u64_add1(#bigInt(1, [9000000000000000000])) {
+        #bigInt(1, ls) -> ls.len == 1 && ls[0] == 9000000000000000001,
+        _ -> false,
+    };
+    ok_u64 = marshal_u64_add1(#int(1)) is #int(2)
+        && marshal_u64_add1(#bigInt(0, [])) is #int(1)
+        && hi_ok
+        && marshal_u64_add1(#int(-1)) is #lost
+        && marshal_u64_add1(#bigInt(-1, [5])) is #lost
+        && marshal_u64_add1(#bigInt(1, [1, 1])) is #lost
+        && marshal_u64_add1(#bool(true)) is #lost;
+    ok_elf && ok_pol && ok_u64
+} test { () -> true }

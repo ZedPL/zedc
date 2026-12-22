@@ -1,0 +1,439 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_ffi_isolate_policy.rs` (Part 1a: `FailureAtom` tags, scalar &
+//! path/port/env config validation, canonical config digest invariance, Landlock ABI `0..=6/99` compilation,
+//! and binary sandbox policy wire codec with truncation and corrupt-field rejections).
+//!
+//! Ports: crates/zed-rt/tests/r7_ffi_isolate_policy.rs
+
+/// Wire tags, limits, and Landlock ABI constants for policy and codec validation tests.
+local POL_K = {
+    #atomSignalTag -> 8,
+    #atomExitTag -> 9,
+    #minMemBytes -> 65536,
+    #minPayloadBytes -> 64,
+    #landlockMaxAbi -> 6,
+    #landlockNetAbi -> 4,
+    #attrSzLow -> 8,
+    #attrSzMid -> 16,
+    #attrSzHigh -> 24,
+    #bpfLdAbs -> 32,
+    #bpfJmpJeq -> 21,
+    #bpfRetK -> 6,
+    #fnvSeed -> 1469598103,
+    #fnvPrime -> 16777619,
+    #hashMask -> 2147483647,
+};
+
+/// Bijective failure-atom tag table for `#signal` and `#exit`.
+local FAIL_ATOM_TAG = { #signal <-> 8, #exit <-> 9 };
+
+/// Sandbox enforcement mode.
+type Enforcement = #strict | #bestEffort;
+
+/// Validation error union for config, Landlock, and policy wire codecs.
+type PolicyErr = #invalidConfig(Utf8String) | #sandboxViolation(Utf8String) | #protocolError(Utf8String);
+
+/// Configuration for an isolated worker policy.
+struct PolicyConfig {
+    library: Utf8String,
+    dispatch_arg: Utf8String,
+    memory_bytes: int,
+    cpu_secs: int,
+    timeout_ms: int,
+    max_payload: int,
+    read_paths: [Utf8String],
+    write_paths: [Utf8String],
+    allow_network: bool,
+    tcp_ports: [int],
+    enforcement: Enforcement,
+}
+
+/// Compiled Landlock plan for a target kernel ABI.
+struct LandlockPlan {
+    abi: int,
+    attr_size: int,
+    path_count: int,
+    net_port_count: int,
+    scoped: int,
+    paths: [Utf8String],
+    ports: [int],
+}
+
+/// Returns default valid [PolicyConfig] for [lib].
+local base_cfg(lib: Utf8String) -> PolicyConfig = PolicyConfig(
+    library: lib,
+    dispatch_arg: "worker",
+    memory_bytes: 16777216,
+    cpu_secs: 30,
+    timeout_ms: 1500,
+    max_payload: 4096,
+    read_paths: [],
+    write_paths: [],
+    allow_network: false,
+    tcp_ports: [],
+    enforcement: #bestEffort,
+);
+
+/// Reads byte at [idx] from [bs] or returns `-1` when out of bounds.
+local get_b(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len { bs[idx] } else { -1 };
+
+/// Updates byte slot [idx] in [bs] in place (`RC=1`).
+local set_b(bs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < bs.len { bs.set(idx, v) } else {
+    bs
+};
+
+/// Mixes integer [v] into hash accumulator [h].
+local mix(h: int, v: int) -> int = bitAnd(h * POL_K[#fnvPrime] + v + 1, POL_K[#hashMask]);
+
+/// Returns `true` when [s] is empty, `.`, `..`, or contains forbidden path/control bytes.
+local bad_token(s: Utf8String) -> bool = s.byte_len == 0
+    || s == "."
+    || s == ".."
+    || loop i {
+        initial bad = false;
+        while i < s.byte_len && !bad;
+        b = s.byte_at(i);
+        if b == 47 || b == 92 || b == 0 || b == 10 {
+            bad' = true;
+        };
+        bad'
+    };
+
+/// Returns `true` when [p] is a canonical absolute path free of `..`, `\`, NUL, and LF.
+local valid_abs_path(p: Utf8String) -> bool = p.byte_len > 0
+    && p.byte_at(0) == 47
+    && loop i {
+        initial ok = true;
+        while i < p.byte_len && ok;
+        b = p.byte_at(i);
+        if b == 92 || b == 0 || b == 10 {
+            ok' = false;
+        } else if b == 46 && i + 1 < p.byte_len && p.byte_at(i + 1) == 46 {
+            ok' = false;
+        };
+        ok'
+    };
+
+/// Validates [cfg] and returns `#ok` or `#invalidConfig(field)`.
+local validate_cfg(cfg: PolicyConfig) -> #ok | PolicyErr {
+    bad_rd = loop i {
+        initial bad = false;
+        while i < cfg.read_paths.len && !bad;
+        if !valid_abs_path(cfg.read_paths[i]) {
+            bad' = true;
+        };
+        bad'
+    };
+    bad_port = loop i {
+        initial bad = false;
+        while i < cfg.tcp_ports.len && !bad;
+        p = cfg.tcp_ports[i];
+        if p <= 0 || p > 65535 {
+            bad' = true;
+        };
+        bad'
+    };
+    if bad_token(cfg.library) { #invalidConfig("library") } else if bad_token(cfg.dispatch_arg) {
+        #invalidConfig("worker_dispatch_arg")
+    } else if cfg.memory_bytes < POL_K[#minMemBytes] { #invalidConfig("memory_bytes") } else if cfg.cpu_secs
+        <= 0 { #invalidConfig("cpu_secs") } else if cfg.timeout_ms <= 0 {
+        #invalidConfig("call_timeout_ms")
+    } else if cfg.max_payload < POL_K[#minPayloadBytes] {
+        #invalidConfig("max_payload_bytes")
+    } else if bad_rd { #invalidConfig("read_paths") } else if !cfg.allow_network && cfg.tcp_ports.len > 0
+        || bad_port { #invalidConfig("allowed_tcp_ports") } else { #ok }
+}
+
+/// Validates child environment key [k] (rejects empty keys or keys containing `=` or NUL).
+local validate_env_key(k: Utf8String) -> #ok | PolicyErr {
+    bad = k.byte_len == 0
+        || loop i {
+            initial f = false;
+            while i < k.byte_len && !f;
+            b = k.byte_at(i);
+            if b == 61 || b == 0 {
+                f' = true;
+            };
+            f'
+        };
+    if bad { #invalidConfig("child_env") } else { #ok }
+}
+
+/// Deduplicates and canonically orders string list [xs] via `Set(Utf8String)`.
+local canon_strs(xs: [Utf8String]) -> [Utf8String] = loop i {
+    initial s: Set(Utf8String) = Set();
+    while i < xs.len;
+    s' = s.insert(xs[i]);
+    s'
+}.orderedValues;
+
+/// Deduplicates and canonically orders integer list [xs] via `Set(int)`.
+local canon_ints(xs: [int]) -> [int] = loop i {
+    initial s: Set(int) = Set();
+    while i < xs.len;
+    s' = s.insert(xs[i]);
+    s'
+}.orderedValues;
+
+/// Computes order- and duplicate-invariant canonical digest of [cfg].
+local config_digest(cfg: PolicyConfig) -> int {
+    rds = canon_strs(cfg.read_paths);
+    wrs = canon_strs(cfg.write_paths);
+    pts = canon_ints(cfg.tcp_ports);
+    h1 = mix(mix(POL_K[#fnvSeed], if cfg.allow_network then 1 else 0), rds.len);
+    h2 = loop i {
+        initial h = h1;
+        while i < rds.len;
+        s = rds[i];
+        h' = loop j {
+            initial a = mix(h, s.byte_len);
+            while j < s.byte_len;
+            a' = mix(a, s.byte_at(j));
+            a'
+        };
+        h'
+    };
+    h3 = loop i {
+        initial h = mix(h2, wrs.len);
+        while i < wrs.len;
+        s = wrs[i];
+        h' = loop j {
+            initial a = mix(h, s.byte_len);
+            while j < s.byte_len;
+            a' = mix(a, s.byte_at(j));
+            a'
+        };
+        h'
+    };
+    loop i {
+        initial h = mix(h3, pts.len);
+        while i < pts.len;
+        h' = mix(h, pts[i]);
+        h'
+    }
+}
+
+/// Compiles Landlock plan for [cfg] at kernel ABI [abi], rejecting `Strict` at ABI `0`.
+local compile_landlock(cfg: PolicyConfig, abi: int) -> LandlockPlan | PolicyErr {
+    if cfg.enforcement == #strict && abi == 0 { #sandboxViolation("landlock") } else {
+        clamped = if abi > POL_K[#landlockMaxAbi] { POL_K[#landlockMaxAbi] } else if abi < 0 { 0 } else {
+            abi
+        };
+        sz = if clamped >= POL_K[#landlockMaxAbi] { POL_K[#attrSzHigh] } else if clamped
+            >= POL_K[#landlockNetAbi] { POL_K[#attrSzMid] } else { POL_K[#attrSzLow] };
+        all_paths = canon_strs(cfg.read_paths.concat(cfg.write_paths));
+        ports = if clamped >= POL_K[#landlockNetAbi] { canon_ints(cfg.tcp_ports) } else { [] };
+        LandlockPlan(
+            abi: clamped,
+            attr_size: sz,
+            path_count: all_paths.len,
+            net_port_count: ports.len,
+            scoped: if clamped >= POL_K[#landlockMaxAbi] then 1 else 0,
+            paths: all_paths,
+            ports:,
+        )
+    }
+}
+
+/// Encodes [ll] + 2 canonical BPF instructions into wire bytes.
+local encode_policy_wire(ll: LandlockPlan) -> [int] {
+    hdr = [90, 83, 66, 88, 1, ll.abi, ll.path_count, ll.net_port_count];
+    w1 = loop i {
+        initial bs = hdr;
+        while i < ll.paths.len;
+        p = ll.paths[i];
+        bs' = loop j {
+            initial b = bs.push(p.byte_len);
+            while j < p.byte_len;
+            b' = b.push(p.byte_at(j));
+            b'
+        };
+        bs'
+    };
+    w2 = loop i {
+        initial bs = w1;
+        while i < ll.ports.len;
+        pt = ll.ports[i];
+        bs' = bs.push(bitAnd(pt, 255)).push(bitAnd(shr(pt, 8), 255));
+        bs'
+    };
+    w2.concat([2, POL_K[#bpfLdAbs], 0, 0, POL_K[#bpfRetK], 0, 0])
+}
+
+/// Decodes and validates wire policy bytes [bs], rejecting truncation, trailing bytes, and corrupt fields.
+local decode_policy_wire(bs: [int]) -> int | PolicyErr {
+    if bs.len < 9
+        || get_b(bs, 0) != 90
+        || get_b(bs, 1) != 83
+        || get_b(bs, 2) != 66
+        || get_b(bs, 3) != 88
+        || get_b(bs, 4) != 1 { #protocolError("bad header") } else if get_b(bs, 5) > POL_K[#landlockMaxAbi] {
+        #protocolError("bad abi")
+    } else {
+        pcnt = get_b(bs, 6);
+        port_cnt = get_b(bs, 7);
+        p_res = loop i {
+            initial .pos = 8;
+            initial .ok = pcnt >= 0 && pcnt <= 64;
+            while i < pcnt && ok;
+            plen = get_b(bs, pos);
+            if plen <= 0 || pos + 1 + plen > bs.len || get_b(bs, pos + 1) != 47 {
+                ok' = false;
+            } else {
+                bad_p = loop j {
+                    initial b = false;
+                    while j < plen && !b;
+                    c = get_b(bs, pos + 1 + j);
+                    if c == 255 || c == 46 && j + 1 < plen && get_b(bs, pos + 2 + j) == 46 {
+                        b' = true;
+                    };
+                    b'
+                };
+                if bad_p {
+                    ok' = false;
+                } else {
+                    pos' = pos + 1 + plen;
+                };
+            };
+        };
+        icnt_pos = p_res.pos + port_cnt * 2;
+        icnt = get_b(bs, icnt_pos);
+        if !p_res.ok
+            || port_cnt < 0
+            || port_cnt > 64
+            || icnt <= 0
+            || icnt > 64
+            || icnt_pos + 1 + icnt * 3 != bs.len { #protocolError("bad counts or len") } else {
+            ports_ok = loop i {
+                initial ok = true;
+                while i < port_cnt && ok;
+                off = p_res.pos + i * 2;
+                if get_b(bs, off) + get_b(bs, off + 1) * 256 == 0 {
+                    ok' = false;
+                };
+                ok'
+            };
+            ops_ok = loop i {
+                initial ok = true;
+                while i < icnt && ok;
+                op = get_b(bs, icnt_pos + 1 + i * 3);
+                if op != POL_K[#bpfLdAbs] && op != POL_K[#bpfJmpJeq] && op != POL_K[#bpfRetK] {
+                    ok' = false;
+                };
+                ok'
+            };
+            if ports_ok && ops_ok { get_b(bs, 5) } else { #protocolError("corrupt field") }
+        }
+    }
+}
+
+/// Verifies `FailureAtom` bijective tags, 7 scalar config rejections, 5 bad paths, port/env rejections, and
+/// canonical digest invariance.
+test_failure_atoms_config_validation_and_digest() -> bool {
+    ok_atoms = FAIL_ATOM_TAG[#signal] == POL_K[#atomSignalTag]
+        && FAIL_ATOM_TAG.inv[8] == #signal
+        && FAIL_ATOM_TAG[#exit] == POL_K[#atomExitTag]
+        && FAIL_ATOM_TAG.inv[9] == #exit;
+    b = base_cfg("libpng16");
+    ok_scalars = validate_cfg(b) == #ok
+        && validate_cfg(b with { library = "/tmp/lib.so" }) is #invalidConfig("library")
+        && validate_cfg(b with { library = "." }) is #invalidConfig("library")
+        && validate_cfg(b with { dispatch_arg = "../evil" }) is #invalidConfig("worker_dispatch_arg")
+        && validate_cfg(b with { memory_bytes = 1024 }) is #invalidConfig("memory_bytes")
+        && validate_cfg(b with { cpu_secs = 0 }) is #invalidConfig("cpu_secs")
+        && validate_cfg(b with { timeout_ms = 0 }) is #invalidConfig("call_timeout_ms")
+        && validate_cfg(b with { max_payload = 8 }) is #invalidConfig("max_payload_bytes");
+    bad_paths = ["relative/path", "/a/../b", "/a\\b", "/a" ++ from_codepoint(0) ++ "b", "/a\nb"];
+    ok_paths = loop i {
+        initial ok = true;
+        while i < bad_paths.len && ok;
+        if !(validate_cfg(b with { read_paths = [bad_paths[i]] }) is #invalidConfig("read_paths")) {
+            ok' = false;
+        };
+        ok'
+    };
+    ok_ports = validate_cfg(b with { allow_network = false, tcp_ports = [443] }) is #invalidConfig(
+        "allowed_tcp_ports",
+    )
+        && validate_cfg(b with { allow_network = true, tcp_ports = [0] }) is #invalidConfig(
+            "allowed_tcp_ports",
+        )
+        && validate_env_key("BAD=KEY") is #invalidConfig("child_env");
+    c1 = b with {
+        read_paths = ["/b", "/a", "/a"],
+        write_paths = ["/w2", "/w1"],
+        allow_network = true,
+        tcp_ports = [443, 80, 443],
+    };
+    c2 = b with {
+        read_paths = ["/a", "/b"],
+        write_paths = ["/w1", "/w2"],
+        allow_network = true,
+        tcp_ports = [80, 443],
+    };
+    ok_atoms
+        && ok_scalars
+        && ok_paths
+        && ok_ports
+        && config_digest(c1) == config_digest(c2)
+        && config_digest(c1) != config_digest(b)
+} test { () -> true }
+
+/// Verifies Landlock ABI `0..=6/99` compilation, `Strict` ABI `0` rejection, policy wire round-trip, every
+/// prefix truncation, trailing byte, and all 9 corrupt-field mutations.
+test_landlock_abi_and_policy_wire_codec() -> bool {
+    cfg = base_cfg("libpng16") with {
+        read_paths = ["/data", "/shared"],
+        write_paths = ["/shared"],
+        allow_network = true,
+        tcp_ports = [443, 80],
+    };
+    abis = [0, 1, 2, 3, 4, 5, 6, 99];
+    exp_sz = [8, 8, 8, 8, 16, 16, 24, 24];
+    ok_abis = loop i {
+        initial ok = true;
+        while i < abis.len && ok;
+        a = abis[i];
+        step = match compile_landlock(cfg, a) {
+            (pl is LandlockPlan) -> pl.attr_size == exp_sz[i]
+                && pl.path_count == 2
+                && pl.net_port_count == (if a >= 4 then 2 else 0)
+                && (pl.scoped != 0) == a >= 6,
+            _ -> false,
+        };
+        if !step {
+            ok' = false;
+        };
+        ok'
+    };
+    ok_strict0 = compile_landlock(cfg with { enforcement = #strict }, 0) is #sandboxViolation("landlock");
+    wcfg = base_cfg("libpng16") with { read_paths = ["/abc"], allow_network = true, tcp_ports = [443] };
+    ok_wire = match compile_landlock(wcfg, 6) {
+        (ll is LandlockPlan) -> {
+            raw = encode_policy_wire(ll);
+            ok_rt = decode_policy_wire(raw) == 6;
+            ok_trunc = loop cut {
+                initial ok = true;
+                while cut < raw.len && ok;
+                if !(decode_policy_wire(raw.slice(0, cut)) is PolicyErr) {
+                    ok' = false;
+                };
+                ok'
+            };
+            // Header/path/port/BPF-count/opcode mutations (9 corruptions + trailing byte).
+            ok_mut = decode_policy_wire(raw.push(0)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 0, 9)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 5, 99)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 6, 200)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 7, 200)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 10, 255)) is PolicyErr
+                && decode_policy_wire(set_b(set_b(raw, 10, 46), 11, 46)) is PolicyErr
+                && decode_policy_wire(set_b(set_b(raw, 13, 0), 14, 0)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 15, 0)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 15, 99)) is PolicyErr
+                && decode_policy_wire(set_b(raw, 16, 153)) is PolicyErr;
+            ok_rt && ok_trunc && ok_mut
+        },
+        _ -> false,
+    };
+    ok_abis && ok_strict0 && ok_wire
+} test { () -> true }

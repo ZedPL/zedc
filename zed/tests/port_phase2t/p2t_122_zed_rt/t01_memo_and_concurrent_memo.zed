@@ -1,0 +1,498 @@
+//! Pure-Zed port of `wave1b_cov_memo.rs` covering context-scoped, standalone, and concurrent memo arenas,
+//! mixed scalar/heap argument hashing (`<= 8` and `> 8` args), unhashable closure and null-pointer guards,
+//! cross-heap mismatch detection, early cutoff updates, capacity caps, and Perceus `live_objects == 0`
+//! accounting.
+//!
+//! Ports: crates/zed-rt/tests/wave1b_cov_memo.rs
+
+/// Named memo status, cutoff, and fixture constants.
+local MEMO_K = {
+    #statusSkip -> 0,
+    #statusMiss -> 1,
+    #statusHit -> 2,
+    #cutoffError -> 0,
+    #cutoffUnchanged -> 1,
+    #cutoffUpdated -> 2,
+    #heapA -> 1,
+    #heapB -> 2,
+    #fnId -> 1,
+    #argInt -> 7,
+    #valOverwrite -> 1234,
+    #valCutoff -> 55,
+    #valConc -> 77,
+    #keyAlt -> 999,
+    #tenArgs -> 10,
+    #capOne -> 1,
+    #bytesCap -> 4096,
+    #entryBytes -> 64,
+    #fnvOffset -> 2166136261,
+    #fnvPrime -> 16777619,
+    #u32Mask -> 0xFFFFFFFF,
+};
+
+/// Runtime word representation mirroring scalar, heap rope, closure, null-heap, and error atoms.
+type MemoWord = #unit
+    | #intVal(int)
+    | #ropeVal(int, int, Utf8String)
+    | #closureVal(int, int)
+    | #nullHeap
+    | #atomErr(#contractMismatch | #typeMismatch);
+
+/// Perceus reference-counted heap object slot tracked for leak-free verification.
+struct HeapObj { id: int, rc: int, is_closure: bool, text: Utf8String }
+
+/// Simulated runtime heap with unique `heap_id` and reference-counted objects.
+struct MemoHeap { heap_id: int, next_id: int, objs: [HeapObj] }
+
+/// Stored memo cache entry carrying owning heap, value, content digest, and access epoch.
+struct MemoEntry { heap_id: int, val: MemoWord, digest: int, epoch: int }
+
+/// Standalone or concurrent memo arena with entry/byte limits and hit/miss counters.
+struct MemoArena {
+    max_entries: int,
+    max_bytes: int,
+    concurrent: bool,
+    entries: Map(int, MemoEntry),
+    entry_keys: [int],
+    hits: int,
+    misses: int,
+}
+
+/// Runtime context holding heap state and an optional active scoped memo arena.
+struct MemoCtx { heap: MemoHeap, scope_active: bool, scope_arena: MemoArena }
+
+/// Lookup outcome returning status code, optional key digest, value word, and updated arena/context.
+struct LookupRes { status: int, key_digest: int, out_val: MemoWord, arena: MemoArena, heap: MemoHeap }
+
+/// Cutoff update outcome returning cutoff code, updated arena, and updated heap.
+struct CutoffRes { code: int, arena: MemoArena, heap: MemoHeap }
+
+/// Creates an empty [MemoHeap] tagged with [heap_id].
+local heap_new(heap_id: int) -> MemoHeap = MemoHeap(heap_id:, next_id: 1, objs: []);
+
+/// Allocates a heap rope on [h] with initial refcount `1`.
+local heap_alloc_rope(h: MemoHeap, text: Utf8String) -> (MemoHeap, MemoWord) {
+    oid = h.next_id;
+    obj = HeapObj(id: oid, rc: 1, is_closure: false, text:);
+    (h with { next_id = oid + 1, objs = h.objs.push(obj) }, #ropeVal(h.heap_id, oid, text))
+}
+
+/// Allocates an unhashable closure object on [h] with initial refcount `1`.
+local heap_alloc_closure(h: MemoHeap) -> (MemoHeap, MemoWord) {
+    oid = h.next_id;
+    obj = HeapObj(id: oid, rc: 1, is_closure: true, text: "");
+    (h with { next_id = oid + 1, objs = h.objs.push(obj) }, #closureVal(h.heap_id, oid))
+}
+
+/// Updates the refcount of object [oid] on [h] by [delta] using `RC == 1` guarded `.set`.
+local heap_bump_rc(h: MemoHeap, oid: int, delta: int) -> MemoHeap {
+    idx = loop i {
+        initial found = -1;
+        while i < h.objs.len;
+        if found < 0 && h.objs[i].id == oid {
+            found' = i;
+        };
+        found'
+    };
+    if idx >= 0 && idx < h.objs.len {
+        cur = h.objs[idx];
+        next_rc = if cur.rc + delta < 0 then 0 else cur.rc + delta;
+        h with { objs = h.objs.set(idx, cur with { rc = next_rc }) }
+    } else { h }
+}
+
+/// Retains a [MemoWord] if it references a live object on [h].
+local heap_retain(h: MemoHeap, w: MemoWord) -> MemoHeap = match w {
+    #ropeVal(hid, oid, _) -> if hid == h.heap_id then heap_bump_rc(h, oid, 1) else h,
+    #closureVal(hid, oid) -> if hid == h.heap_id then heap_bump_rc(h, oid, 1) else h,
+    _ -> h,
+};
+
+/// Releases a [MemoWord] if it references a live object on [h].
+local heap_release(h: MemoHeap, w: MemoWord) -> MemoHeap = match w {
+    #ropeVal(hid, oid, _) -> if hid == h.heap_id then heap_bump_rc(h, oid, -1) else h,
+    #closureVal(hid, oid) -> if hid == h.heap_id then heap_bump_rc(h, oid, -1) else h,
+    _ -> h,
+};
+
+/// Counts live objects (`rc > 0`) remaining on [h].
+local heap_live_objects(h: MemoHeap) -> int = loop i {
+    initial live = 0;
+    while i < h.objs.len;
+    if h.objs[i].rc > 0 {
+        live' = live + 1;
+    };
+    live'
+};
+
+/// Folds one byte into a deterministic 32-bit FNV-1a accumulator.
+local fnv_step(acc: int, byte_val: int) -> int {
+    bitAnd(bitXor(acc, bitAnd(byte_val, 0xFF)) * MEMO_K[#fnvPrime], MEMO_K[#u32Mask])
+}
+
+/// Hashes a UTF-8 string deterministically via FNV-1a.
+local hash_str(seed: int, s: Utf8String) -> int = loop i {
+    initial h = seed;
+    while i < s.byte_len;
+    b = s.byte_at(i);
+    h' = fnv_step(h, b);
+    h'
+};
+
+/// Hashes a single [MemoWord] if hashable; rejects closures and null heap pointers.
+local hash_word(seed: int, w: MemoWord) -> #ok(int) | #unhashable = match w {
+    #unit -> #ok(fnv_step(seed, 1)),
+    #intVal(n) -> #ok(fnv_step(fnv_step(seed, 2), n)),
+    #ropeVal(_, _, txt) -> #ok(hash_str(fnv_step(seed, 3), txt)),
+    #closureVal(_, _) -> #unhashable,
+    #nullHeap -> #unhashable,
+    #atomErr(_) -> #unhashable,
+};
+
+/// Hashes `[fn_id]` and any number of mixed scalar/heap arguments (`<= 8` and `> 8` args).
+local hash_args(fn_id: int, args: [MemoWord]) -> #ok(int) | #unhashable {
+    seed0 = fnv_step(fnv_step(MEMO_K[#fnvOffset], fn_id), args.len);
+    r = loop i {
+        initial .h = seed0;
+        initial .ok = true;
+        while i < args.len && ok;
+        match hash_word(h, args[i]) {
+            #ok(nh) -> {
+                h' = nh;
+            },
+            #unhashable -> {
+                ok' = false;
+            },
+        };
+    };
+    if r.ok then #ok(r.h) else #unhashable
+}
+
+/// Creates a new [MemoArena] with entry limit, byte cap, and concurrency flag.
+local memo_arena_new(max_entries: int, max_bytes: int, concurrent: bool) -> MemoArena {
+    empty: Map(int, MemoEntry) = Map();
+    MemoArena(max_entries:, max_bytes:, concurrent:, entries: empty, entry_keys: [], hits: 0, misses: 0)
+}
+
+/// Releases all entries stored in [arena] against [h] and returns the number of released entries.
+local memo_arena_free(h: MemoHeap, arena: MemoArena, has_ctx: bool) -> (MemoHeap, int) {
+    if !has_ctx { (h, 0) } else {
+        r = loop i {
+            initial .cur_h = h;
+            initial .released = 0;
+            while i < arena.entry_keys.len;
+            k = arena.entry_keys[i];
+            (cur_h', released') = match arena.entries.get(k) {
+                #notFound -> (cur_h, released),
+                ent -> (heap_release(cur_h, ent.val), released + 1),
+            };
+        };
+        (r.cur_h, r.released)
+    }
+}
+
+/// Enters a scoped memo arena on [ctx].
+local memo_scope_enter(ctx: MemoCtx) -> MemoCtx {
+    ctx with { scope_active = true, scope_arena = memo_arena_new(64, MEMO_K[#bytesCap], false) }
+}
+
+/// Exits the scoped memo arena on [ctx], releasing all retained entries.
+local memo_scope_exit(ctx: MemoCtx) -> (MemoCtx, int) {
+    if !ctx.scope_active { (ctx, 0) } else {
+        (h1, count) = memo_arena_free(ctx.heap, ctx.scope_arena, true);
+        (ctx with { heap = h1, scope_active = false, scope_arena = memo_arena_new(0, 0, false) }, count)
+    }
+}
+
+/// Looks up `(fn_id, args)` in [arena] on [h], handling null guards, closures, and cross-heap checks.
+local memo_lookup_core(
+    h: MemoHeap,
+    arena: MemoArena,
+    has_ctx: bool,
+    has_out: bool,
+    fn_id: int,
+    args: [MemoWord],
+) -> LookupRes {
+    if !has_ctx || !has_out {
+        LookupRes(status: MEMO_K[#statusSkip], key_digest: 0, out_val: #unit, arena:, heap: h)
+    } else {
+        match hash_args(fn_id, args) {
+            #unhashable -> {
+                out_w = if arena.concurrent then #atomErr(#typeMismatch) else #unit;
+                LookupRes(status: MEMO_K[#statusSkip], key_digest: 0, out_val: out_w, arena:, heap: h)
+            },
+            #ok(kd) -> match arena.entries.get(kd) {
+                #notFound -> LookupRes(
+                    status: MEMO_K[#statusMiss],
+                    key_digest: kd,
+                    out_val: #unit,
+                    arena: arena with { misses = arena.misses + 1 },
+                    heap: h,
+                ),
+                ent -> if ent.heap_id != h.heap_id {
+                    LookupRes(
+                        status: MEMO_K[#statusSkip],
+                        key_digest: kd,
+                        out_val: #atomErr(#contractMismatch),
+                        arena:,
+                        heap: h,
+                    )
+                } else {
+                    h1 = heap_retain(h, ent.val);
+                    LookupRes(
+                        status: MEMO_K[#statusHit],
+                        key_digest: kd,
+                        out_val: ent.val,
+                        arena: arena with { hits = arena.hits + 1 },
+                        heap: h1,
+                    )
+                },
+            },
+        }
+    }
+}
+
+/// Inserts `(kd, val)` into [arena] with capacity/byte checks and overwrite release semantics.
+local memo_insert_by_key(h: MemoHeap, arena: MemoArena, kd: int, val: MemoWord, epoch: int) -> (
+    MemoHeap,
+    MemoArena,
+    bool,
+) {
+    val_digest = match hash_word(MEMO_K[#fnvOffset], val) { #ok(d) -> d, #unhashable -> -1 };
+    if arena.concurrent && val_digest < 0 { (h, arena, false) } else {
+        match arena.entries.get(kd) {
+            #notFound -> {
+                next_len = arena.entry_keys.len + 1;
+                next_bytes = next_len * MEMO_K[#entryBytes];
+                if arena.max_entries > 0 && next_len > arena.max_entries
+                    || arena.max_bytes > 0 && next_bytes > arena.max_bytes { (h, arena, false) } else {
+                    h1 = heap_retain(h, val);
+                    ent = MemoEntry(heap_id: h.heap_id, val:, digest: val_digest, epoch:);
+                    a1 = arena with {
+                        entries = arena.entries.set(kd, ent),
+                        entry_keys = arena.entry_keys.push(kd),
+                    };
+                    (h1, a1, true)
+                }
+            },
+            old_ent -> {
+                h1 = heap_release(h, old_ent.val);
+                h2 = heap_retain(h1, val);
+                ent = MemoEntry(heap_id: h.heap_id, val:, digest: val_digest, epoch:);
+                (h2, arena with { entries = arena.entries.set(kd, ent) }, true)
+            },
+        }
+    }
+}
+
+/// Inserts `(fn_id, args) -> val` into [arena], rejecting unhashable args or invalid values.
+local memo_insert_args(
+    h: MemoHeap,
+    arena: MemoArena,
+    has_ctx: bool,
+    fn_id: int,
+    args: [MemoWord],
+    val: MemoWord,
+    epoch: int,
+) -> (MemoHeap, MemoArena, bool) {
+    if !has_ctx { (h, arena, false) } else {
+        match hash_args(fn_id, args) {
+            #unhashable -> (h, arena, false),
+            #ok(kd) -> memo_insert_by_key(h, arena, kd, val, epoch),
+        }
+    }
+}
+
+/// Performs an early-cutoff update comparing content digests before replacing an entry.
+local memo_cutoff_update(
+    h: MemoHeap,
+    arena: MemoArena,
+    has_ctx: bool,
+    fn_id: int,
+    args: [MemoWord],
+    val: MemoWord,
+    epoch: int,
+) -> CutoffRes {
+    if !has_ctx { CutoffRes(code: MEMO_K[#cutoffError], arena:, heap: h) } else {
+        match (hash_args(fn_id, args), hash_word(MEMO_K[#fnvOffset], val)) {
+            (#ok(kd), #ok(new_dig)) -> match arena.entries.get(kd) {
+                #notFound -> {
+                    (h1, a1, ok) = memo_insert_by_key(h, arena, kd, val, epoch);
+                    c = if ok then MEMO_K[#cutoffUpdated] else MEMO_K[#cutoffError];
+                    CutoffRes(code: c, arena: a1, heap: h1)
+                },
+                old_ent -> if old_ent.digest == new_dig {
+                    CutoffRes(code: MEMO_K[#cutoffUnchanged], arena:, heap: h)
+                } else {
+                    (h1, a1, ok) = memo_insert_by_key(h, arena, kd, val, epoch);
+                    c = if ok then MEMO_K[#cutoffUpdated] else MEMO_K[#cutoffError];
+                    CutoffRes(code: c, arena: a1, heap: h1)
+                },
+            },
+            _ -> CutoffRes(code: MEMO_K[#cutoffError], arena:, heap: h),
+        }
+    }
+}
+
+/// Builds a 10-element argument list (`> 8` args) with an optional trailing closure.
+local make_ten_args(rope_w: MemoWord, tail_w: MemoWord) -> [MemoWord] {
+    for i in 0..<MEMO_K[#tenArgs] { if i == 9 then tail_w else rope_w }
+}
+
+/// Verifies context-scoped memo enter/exit, null/closure guards, `> 8` args hashing, overwrite, and cleanup.
+test_ctx_scoped_memo_matrix() -> bool {
+    h0 = heap_new(MEMO_K[#heapA]);
+    (h1, r) = heap_alloc_rope(h0, "mixed-arg-heap-rope");
+    (h2, clo) = heap_alloc_closure(h1);
+    ctx0 = MemoCtx(heap: h2, scope_active: false, scope_arena: memo_arena_new(0, 0, false));
+    mixed = [#intVal(MEMO_K[#argInt]), r];
+    bad = [#intVal(MEMO_K[#argInt]), clo];
+    ten_ok = make_ten_args(r, r);
+    ten_bad = make_ten_args(r, clo);
+
+    (ctx1, exit_inactive) = memo_scope_exit(ctx0);
+    no_scope_l = memo_lookup_core(ctx1.heap, ctx1.scope_arena, false, true, MEMO_K[#fnId], mixed);
+    ctx2 = memo_scope_enter(ctx1);
+    skip_null_out = memo_lookup_core(ctx2.heap, ctx2.scope_arena, true, false, MEMO_K[#fnId], mixed);
+    skip_bad = memo_lookup_core(ctx2.heap, ctx2.scope_arena, true, true, MEMO_K[#fnId], bad);
+    skip_ten_bad = memo_lookup_core(ctx2.heap, ctx2.scope_arena, true, true, MEMO_K[#fnId], ten_bad);
+
+    miss_ten = memo_lookup_core(ctx2.heap, ctx2.scope_arena, true, true, MEMO_K[#fnId], ten_ok);
+    (h3, a1, ins1) = memo_insert_by_key(miss_ten.heap, miss_ten.arena, miss_ten.key_digest, r, 1);
+    (h4, a2, ins2) = memo_insert_by_key(h3, a1, miss_ten.key_digest, #intVal(MEMO_K[#valOverwrite]), 2);
+    hit_ten = memo_lookup_core(h4, a2, true, true, MEMO_K[#fnId], ten_ok);
+    ctx3 = ctx2 with { heap = hit_ten.heap, scope_arena = hit_ten.arena };
+    (ctx4, released) = memo_scope_exit(ctx3);
+    h_end = heap_release(heap_release(ctx4.heap, r), clo);
+
+    hit_ok = match hit_ten.out_val { #intVal(v) -> v == MEMO_K[#valOverwrite], _ -> false };
+    exit_inactive == 0
+        && no_scope_l.status == MEMO_K[#statusSkip]
+        && skip_null_out.status == MEMO_K[#statusSkip]
+        && skip_bad.status == MEMO_K[#statusSkip]
+        && skip_ten_bad.status == MEMO_K[#statusSkip]
+        && miss_ten.status == MEMO_K[#statusMiss]
+        && ins1
+        && ins2
+        && hit_ten.status == MEMO_K[#statusHit]
+        && hit_ok
+        && released == 1
+        && heap_live_objects(h_end) == 0
+} test { test_ctx_scoped_memo_matrix() -> true }
+
+/// Verifies standalone memo arena null/closure guards, cross-heap mismatch, capacity cap, and early cutoff.
+test_standalone_memo_cross_heap_and_cutoff() -> bool {
+    (h1, r) = heap_alloc_rope(heap_new(MEMO_K[#heapA]), "mixed-arg-heap-rope");
+    (h2, r2) = heap_alloc_rope(h1, "value-v2-heap-rope");
+    (h3, clo) = heap_alloc_closure(h2);
+    mixed = [#intVal(MEMO_K[#argInt]), r];
+    bad = [#intVal(MEMO_K[#argInt]), clo];
+    k2 = [#intVal(MEMO_K[#keyAlt])];
+    a0 = memo_arena_new(MEMO_K[#capOne], MEMO_K[#bytesCap], false);
+
+    l_null_h = memo_lookup_core(h3, a0, true, true, MEMO_K[#fnId], [#nullHeap]);
+    l_bad = memo_lookup_core(h3, a0, true, true, MEMO_K[#fnId], bad);
+    l_miss = memo_lookup_core(h3, a0, true, true, MEMO_K[#fnId], mixed);
+    (h4, a1, ins_bad) = memo_insert_args(l_miss.heap, l_miss.arena, true, MEMO_K[#fnId], bad, #intVal(1), 0);
+    (h5, a2, ins_r) = memo_insert_args(h4, a1, true, MEMO_K[#fnId], mixed, r, 1);
+    (h6, a3, ins_r2) = memo_insert_args(h5, a2, true, MEMO_K[#fnId], mixed, r2, 1);
+    l_hit = memo_lookup_core(h6, a3, true, true, MEMO_K[#fnId], mixed);
+    h7 = heap_release(l_hit.heap, l_hit.out_val);
+
+    // Cross-heap lookup returns `#statusSkip` + `#contractMismatch`.
+    (oh1, other_r) = heap_alloc_rope(heap_new(MEMO_K[#heapB]), "mixed-arg-heap-rope");
+    l_xheap = memo_lookup_core(
+        oh1,
+        l_hit.arena,
+        true,
+        true,
+        MEMO_K[#fnId],
+        [#intVal(MEMO_K[#argInt]), other_r],
+    );
+    oh2 = heap_release(l_xheap.heap, other_r);
+    xheap_ok = match l_xheap.out_val { #atomErr(#contractMismatch) -> true, _ -> false };
+
+    // Capacity cap (1) rejects second distinct key `k2`; early cutoff distinguishes unchanged vs updated.
+    (h8, a4, ins_cap) = memo_insert_args(h7, l_hit.arena, true, MEMO_K[#fnId], k2, r, 1);
+    c_bad = memo_cutoff_update(h8, a4, true, MEMO_K[#fnId], bad, #intVal(1), 0);
+    c_null = memo_cutoff_update(c_bad.heap, c_bad.arena, true, MEMO_K[#fnId], mixed, #nullHeap, 1);
+    c_unch = memo_cutoff_update(c_null.heap, c_null.arena, true, MEMO_K[#fnId], mixed, r2, 2);
+    c_upd = memo_cutoff_update(
+        c_unch.heap,
+        c_unch.arena,
+        true,
+        MEMO_K[#fnId],
+        mixed,
+        #intVal(MEMO_K[#valCutoff]),
+        3,
+    );
+    c_cap = memo_cutoff_update(c_upd.heap, c_upd.arena, true, MEMO_K[#fnId], k2, r, 4);
+    (h9, freed_cnt) = memo_arena_free(c_cap.heap, c_cap.arena, true);
+    (_, freed_null) = memo_arena_free(h9, memo_arena_new(0, 0, false), false);
+    h_end = heap_release(heap_release(heap_release(h9, r), r2), clo);
+
+    l_null_h.status == MEMO_K[#statusSkip]
+        && l_bad.status == MEMO_K[#statusSkip]
+        && l_miss.status == MEMO_K[#statusMiss]
+        && !ins_bad
+        && ins_r
+        && ins_r2
+        && l_hit.status == MEMO_K[#statusHit]
+        && l_xheap.status == MEMO_K[#statusSkip]
+        && xheap_ok
+        && heap_live_objects(oh2) == 0
+        && !ins_cap
+        && c_bad.code == MEMO_K[#cutoffError]
+        && c_null.code == MEMO_K[#cutoffError]
+        && c_unch.code == MEMO_K[#cutoffUnchanged]
+        && c_upd.code == MEMO_K[#cutoffUpdated]
+        && c_cap.code == MEMO_K[#cutoffError]
+        && c_cap.arena.hits == 1
+        && c_cap.arena.misses == 1
+        && freed_cnt == 1
+        && freed_null == 0
+        && heap_live_objects(h_end) == 0
+} test { test_standalone_memo_cross_heap_and_cutoff() -> true }
+
+/// Verifies concurrent memo arena closure/null-heap rejection, idempotent overwrite, capacity cap, and
+/// cleanup.
+test_concurrent_memo_matrix() -> bool {
+    (h1, r) = heap_alloc_rope(heap_new(MEMO_K[#heapA]), "mixed-arg-heap-rope");
+    (h2, clo) = heap_alloc_closure(h1);
+    mixed = [#intVal(MEMO_K[#argInt]), r];
+    bad = [#intVal(MEMO_K[#argInt]), clo];
+    k2 = [#intVal(MEMO_K[#keyAlt])];
+    ca0 = memo_arena_new(MEMO_K[#capOne], MEMO_K[#bytesCap], true);
+
+    l_no_out = memo_lookup_core(h2, ca0, true, false, MEMO_K[#fnId], mixed);
+    l_bad = memo_lookup_core(h2, ca0, true, true, MEMO_K[#fnId], bad);
+    bad_is_tm = match l_bad.out_val { #atomErr(#typeMismatch) -> true, _ -> false };
+    l_miss = memo_lookup_core(h2, ca0, true, true, MEMO_K[#fnId], mixed);
+    (h3, ca1, i_bad_a) = memo_insert_args(l_miss.heap, l_miss.arena, true, MEMO_K[#fnId], bad, #intVal(1), 0);
+    (h4, ca2, i_null_v) = memo_insert_args(h3, ca1, true, MEMO_K[#fnId], mixed, #nullHeap, 0);
+    (h5, ca3, i_clo_v) = memo_insert_args(h4, ca2, true, MEMO_K[#fnId], mixed, clo, 0);
+    (h6, ca4, i_ok1) = memo_insert_args(h5, ca3, true, MEMO_K[#fnId], mixed, #intVal(MEMO_K[#valConc]), 1);
+    (h7, ca5, i_ok2) = memo_insert_args(h6, ca4, true, MEMO_K[#fnId], mixed, #intVal(MEMO_K[#valConc]), 2);
+    l_hit = memo_lookup_core(h7, ca5, true, true, MEMO_K[#fnId], mixed);
+    hit_ok = match l_hit.out_val { #intVal(v) -> v == MEMO_K[#valConc], _ -> false };
+    (h8, ca6, i_cap) = memo_insert_args(l_hit.heap, l_hit.arena, true, MEMO_K[#fnId], k2, r, 2);
+    (h9, freed_cnt) = memo_arena_free(h8, ca6, true);
+    (_, freed_null) = memo_arena_free(h9, memo_arena_new(0, 0, true), false);
+    h_end = heap_release(heap_release(h9, r), clo);
+
+    l_no_out.status == MEMO_K[#statusSkip]
+        && l_bad.status == MEMO_K[#statusSkip]
+        && bad_is_tm
+        && l_miss.status == MEMO_K[#statusMiss]
+        && !i_bad_a
+        && !i_null_v
+        && !i_clo_v
+        && i_ok1
+        && i_ok2
+        && l_hit.status == MEMO_K[#statusHit]
+        && hit_ok
+        && !i_cap
+        && freed_cnt == 1
+        && freed_null == 0
+        && heap_live_objects(h_end) == 0
+} test { test_concurrent_memo_matrix() -> true }

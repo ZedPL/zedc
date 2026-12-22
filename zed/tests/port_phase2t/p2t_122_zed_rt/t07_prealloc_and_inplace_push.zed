@@ -1,0 +1,467 @@
+//! Pure-Zed port of `wave_o10_prealloc.rs` covering Wave O10 budget-clamped array preallocation (`FlatI64`,
+//! `FlatF64` with `NaN`/`-0.0`/`+Inf`, `BoxedArray`), Perceus `RC == 1` in-place push vs. `RC == 2` COW,
+//! overflow promotion to `PVecRoot`, BUG #5 self-insertion cycle-leak regression, OOM rollback across
+//! `Array -> PVec` promotion sweeps, and non-array tag-mismatch guards.
+//!
+//! Ports: crates/zed-rt/tests/wave_o10_prealloc.rs
+
+/// Named preallocation kinds, caps, header sizes, and test constants.
+local PRE_K = {
+    #kindBoxed -> 0,
+    #kindFlatI64 -> 1,
+    #kindFlatF64 -> 2,
+    #kindUnknown -> 99,
+    #headerBytes -> 24,
+    #slotBytes -> 8,
+    #boxedSlotBytes -> 16,
+    #maxPreallocCap -> 1048576,
+    #tightBudget -> 256,
+    #tinyBudget -> 8,
+    #hugeReq -> 1000000000,
+    #pvecPromoteCap -> 32,
+};
+
+/// Heap object tag mirroring `zed_rt::ObjTag`.
+type ArrTag = #flatI64 | #flatF64 | #array | #pvecRoot | #rope | #tuple;
+
+/// Element value stored inside preallocated arrays and `PVec`s (including IEEE-754 float specials).
+type ElemVal = #intE(int) | #f64E(f64) | #atomE(int) | #ptrE(int);
+
+/// Heap object slot tracking refcount, tag, logical length, capacity, elements, and allocated bytes.
+struct HeapSlot { id: int, rc: int, tag: ArrTag, cap: int, elems: [ElemVal], bytes: int }
+
+/// Simulated Perceus heap with budget clamping, reuse counters, and live-object accounting.
+struct PreHeap {
+    budget: int,
+    live_bytes: int,
+    live_objects: int,
+    total_reuses: int,
+    next_id: int,
+    slots: [HeapSlot],
+}
+
+/// Outcome of prealloc / push / get / set / slice operations.
+type ArrRes = #okPtr(int) | #okElem(ElemVal) | #typeMismatch | #outOfMemory | #outOfBounds;
+
+/// Creates an empty [PreHeap] with optional byte [budget] (`0` = unbounded).
+local pre_heap_new(budget: int) -> PreHeap {
+    PreHeap(budget:, live_bytes: 0, live_objects: 0, total_reuses: 0, next_id: 1, slots: [])
+}
+
+/// Finds the array index of slot [oid] in [h], or `-1` if absent.
+local find_slot_idx(h: PreHeap, oid: int) -> int = loop i {
+    initial found = -1;
+    while i < h.slots.len && found < 0;
+    if h.slots[i].id == oid {
+        found' = i;
+    };
+    found'
+};
+
+/// Computes the byte width per element slot for [tag].
+local elem_stride(tag: ArrTag) -> int = match tag {
+    #flatI64 -> PRE_K[#slotBytes],
+    #flatF64 -> PRE_K[#slotBytes],
+    _ -> PRE_K[#boxedSlotBytes],
+};
+
+/// Clamps requested preallocation capacity against `MAX_PREALLOC_CAP` and half the remaining budget.
+local clamp_prealloc_cap(h: PreHeap, tag: ArrTag, req_cap: int) -> int {
+    pos_req = if req_cap > 0 then req_cap else 0;
+    capped = if pos_req > PRE_K[#maxPreallocCap] then PRE_K[#maxPreallocCap] else pos_req;
+    if h.budget <= 0 { capped } else {
+        rem = h.budget - h.live_bytes;
+        if rem < PRE_K[#headerBytes] { 0 } else {
+            half_rem = (rem - PRE_K[#headerBytes]) div 2;
+            stride = elem_stride(tag);
+            max_by_budget = if half_rem > 0 && stride > 0 then half_rem div stride else 0;
+            if capped < max_by_budget then capped else max_by_budget
+        }
+    }
+}
+
+/// Allocates a new heap slot of [tag], [cap], and initial [elems] enforcing `h.budget`.
+local alloc_slot(h: PreHeap, tag: ArrTag, cap: int, elems: [ElemVal]) -> (PreHeap, ArrRes) {
+    real_cap = if elems.len > cap then elems.len else cap;
+    need = PRE_K[#headerBytes] + real_cap * elem_stride(tag);
+    if h.budget > 0 && h.live_bytes + need > h.budget { (h, #outOfMemory) } else {
+        oid = h.next_id;
+        slot = HeapSlot(id: oid, rc: 1, tag:, cap: real_cap, elems:, bytes: need);
+        h1 = h with {
+            live_bytes = h.live_bytes + need,
+            live_objects = h.live_objects + 1,
+            next_id = oid + 1,
+            slots = h.slots.push(slot),
+        };
+        (h1, #okPtr(oid))
+    }
+}
+
+/// Increments the refcount of heap object [oid] (`inc_rc`).
+local heap_inc_rc(h: PreHeap, oid: int) -> PreHeap {
+    idx = find_slot_idx(h, oid);
+    if idx >= 0 && idx < h.slots.len {
+        s = h.slots[idx];
+        if s.rc > 0 { h with { slots = h.slots.set(idx, s with { rc = s.rc + 1 }) } } else { h }
+    } else { h }
+}
+
+/// Decrements the refcount of heap object [start_oid] iteratively, cascading drops to child `#ptrE` refs.
+local heap_dec_rc(h: PreHeap, start_oid: int) -> PreHeap = loop step {
+    initial cur_h = h;
+    initial work = [start_oid];
+    while work.len > 0;
+    (w_rest, oid) = work.pop();
+    idx = find_slot_idx(cur_h, oid);
+    if idx >= 0 && idx < cur_h.slots.len {
+        s = cur_h.slots[idx];
+        if s.rc > 1 {
+            cur_h' = cur_h with { slots = cur_h.slots.set(idx, s with { rc = s.rc - 1 }) };
+            work' = w_rest;
+        } else if s.rc == 1 {
+            children = loop j {
+                initial q = w_rest;
+                while j < s.elems.len;
+                q' = match s.elems[j] { #ptrE(cid) -> q.push(cid), _ -> q };
+                q'
+            };
+            nb = if cur_h.live_bytes >= s.bytes then cur_h.live_bytes - s.bytes else 0;
+            nl = if cur_h.live_objects > 0 then cur_h.live_objects - 1 else 0;
+            cur_h' = cur_h with {
+                live_bytes = nb,
+                live_objects = nl,
+                slots = cur_h.slots.set(idx, s with { rc = 0, elems = [] }),
+            };
+            work' = children;
+        } else {
+            work' = w_rest;
+        };
+    } else {
+        work' = w_rest;
+    };
+    cur_h'
+};
+
+/// Mirrors `zed_rt_array_with_capacity(ctx, kind, cap)` with budget clamping and unknown-kind fallback.
+local array_with_capacity(h: PreHeap, has_ctx: bool, kind: int, req_cap: int) -> (PreHeap, ArrRes) {
+    if !has_ctx { (h, #typeMismatch) } else {
+        tag = if kind == PRE_K[#kindFlatI64] { #flatI64 } else if kind == PRE_K[#kindFlatF64] {
+            #flatF64
+        } else { #array };
+        clamped = clamp_prealloc_cap(h, tag, req_cap);
+        alloc_slot(h, tag, clamped, [])
+    }
+}
+
+/// Checks whether [tag] is an array/vector carrier (`FlatI64`, `FlatF64`, `Array`, `PVecRoot`).
+local is_array_tag(tag: ArrTag) -> bool = match tag {
+    #flatI64 -> true,
+    #flatF64 -> true,
+    #array -> true,
+    #pvecRoot -> true,
+    _ -> false,
+};
+
+/// Mirrors `zed_rt_array_push(ctx, arr_id, elem)` with `RC == 1` in-place reuse, self-insertion COW (BUG #5
+/// fix), shared COW, and `Array -> PVecRoot` overflow promotion with OOM rollback.
+local array_push(h: PreHeap, arr_id: int, elem: ElemVal) -> (PreHeap, ArrRes) {
+    idx = find_slot_idx(h, arr_id);
+    if idx < 0 || idx >= h.slots.len { (h, #typeMismatch) } else {
+        s = h.slots[idx];
+        if s.rc <= 0 || !is_array_tag(s.tag) { (h, #typeMismatch) } else {
+            self_insert = match elem { #ptrE(eid) -> eid == arr_id, _ -> false };
+            can_reuse = s.rc == 1 && !self_insert && s.elems.len < s.cap && !(s.tag is #pvecRoot);
+            if can_reuse {
+                h_ret = match elem { #ptrE(eid) -> heap_inc_rc(h, eid), _ -> h };
+                s_idx = find_slot_idx(h_ret, arr_id);
+                if s_idx >= 0 && s_idx < h_ret.slots.len {
+                    cur_s = h_ret.slots[s_idx];
+                    upd = cur_s with { elems = cur_s.elems.push(elem) };
+                    h2 = h_ret with {
+                        total_reuses = h_ret.total_reuses + 1,
+                        slots = h_ret.slots.set(s_idx, upd),
+                    };
+                    (h2, #okPtr(arr_id))
+                } else { (h_ret, #typeMismatch) }
+            } else {
+                // Promote / COW into PVecRoot, retaining existing elements + new element; release old on
+                // success.
+                next_elems = s.elems.push(elem);
+                new_tag = match s.tag { #flatI64 -> #flatI64, #flatF64 -> #flatF64, _ -> #pvecRoot };
+                new_cap = if next_elems.len > s.cap then next_elems.len + 4 else s.cap;
+                (h1, alloc) = alloc_slot(h, new_tag, new_cap, next_elems);
+                match alloc {
+                    #okPtr(new_id) -> {
+                        // Retain every heap child referenced in the newly allocated vector, then release old
+                        // handle.
+                        h2 = loop j {
+                            initial ch = h1;
+                            while j < next_elems.len;
+                            ch' = match next_elems[j] { #ptrE(cid) -> heap_inc_rc(ch, cid), _ -> ch };
+                            ch'
+                        };
+                        // Note: for self_insert (`elem == #ptrE(arr_id)`), `next_elems` retained `arr_id`
+                        // once as a distinct element; releasing the transferred `arr_id` handle leaves zero
+                        // cycle!
+                        h3 = heap_dec_rc(h2, arr_id);
+                        (h3, #okPtr(new_id))
+                    },
+                    err -> (h1, err),
+                }
+            }
+        }
+    }
+}
+
+/// Returns the logical length of array [oid], or `-1` on non-array tags (`zed_rt_array_len`).
+local array_len(h: PreHeap, oid: int) -> int {
+    idx = find_slot_idx(h, oid);
+    if idx < 0 || idx >= h.slots.len { -1 } else {
+        s = h.slots[idx];
+        if s.rc > 0 && is_array_tag(s.tag) then s.elems.len else -1
+    }
+}
+
+/// Reads element [pos] from array [oid], rejecting non-array tags and OOB indices.
+local array_get(h: PreHeap, oid: int, pos: int) -> ArrRes {
+    idx = find_slot_idx(h, oid);
+    if idx < 0 || idx >= h.slots.len { #typeMismatch } else {
+        s = h.slots[idx];
+        if s.rc <= 0 || !is_array_tag(s.tag) { #typeMismatch } else if pos < 0 || pos >= s.elems.len {
+            #outOfBounds
+        } else { #okElem(s.elems[pos]) }
+    }
+}
+
+/// Unwraps `#okPtr(id)` or returns `-1`.
+local unwrap_ptr(r: ArrRes) -> int = match r { #okPtr(id) -> id, _ -> -1 };
+
+/// Verifies `FlatI64`, `FlatF64` (`-0.0`/`+Inf`/`NaN`), and `BoxedArray` in-place reuse, COW, and PVec
+/// promotion.
+test_prealloc_all_kinds_and_inplace_push_reuse() -> bool {
+    h0 = pre_heap_new(0);
+    // 1. FlatI64 prealloc + 4 in-place pushes without reallocation.
+    (h1, fi_r) = array_with_capacity(h0, true, PRE_K[#kindFlatI64], 4);
+    fi = unwrap_ptr(fi_r);
+    fi_hdr_ok = find_slot_idx(h1, fi) >= 0 && h1.slots[find_slot_idx(h1, fi)].cap == 4;
+    st_i = loop k {
+        initial .ch = h1;
+        initial .cur = fi;
+        while k < 4;
+        (nh, pr) = array_push(ch, cur, #intE(k * 10));
+        ch' = nh;
+        cur' = unwrap_ptr(pr);
+    };
+    fi_g3 = array_get(st_i.ch, st_i.cur, 3);
+    fi_val_ok = match fi_g3 { #okElem(#intE(v)) -> v == 30, _ -> false };
+    h2 = heap_dec_rc(st_i.ch, st_i.cur);
+
+    // 2. FlatF64 prealloc + 1.5, -0.0, +Inf, NaN preservation.
+    (h3, ff_r) = array_with_capacity(h2, true, PRE_K[#kindFlatF64], 4);
+    ff = unwrap_ptr(ff_r);
+    fvals = [1.5, -0.0, 1.0 / 0.0, 0.0 / 0.0];
+    st_f = loop k {
+        initial .ch = h3;
+        initial .cur = ff;
+        while k < fvals.len;
+        (nh, pr) = array_push(ch, cur, #f64E(fvals[k]));
+        ch' = nh;
+        cur' = unwrap_ptr(pr);
+    };
+    g_f0 = array_get(st_f.ch, st_f.cur, 0);
+    g_f1 = array_get(st_f.ch, st_f.cur, 1);
+    g_f3 = array_get(st_f.ch, st_f.cur, 3);
+    f0_ok = match g_f0 { #okElem(#f64E(x)) -> x == 1.5, _ -> false };
+    f1_neg_zero = match g_f1 { #okElem(#f64E(x)) -> x == 0.0 && 1.0 / x < 0.0, _ -> false };
+    f3_nan = match g_f3 { #okElem(#f64E(x)) -> x != x, _ -> false };
+    h4 = heap_dec_rc(st_f.ch, st_f.cur);
+
+    // 3. BoxedArray: RC == 1 in-place reuse -> RC == 2 COW -> back to unique -> overflow to PVecRoot.
+    (h5, ba_r) = array_with_capacity(h4, true, PRE_K[#kindBoxed], 3);
+    ba = unwrap_ptr(ba_r);
+    reuses0 = h5.total_reuses;
+    (h6, ba1_r) = array_push(h5, ba, #atomE(1));
+    ba1 = unwrap_ptr(ba1_r);
+    (h7, ba2_r) = array_push(h6, ba1, #atomE(2));
+    ba2 = unwrap_ptr(ba2_r);
+    reused_ok = ba1 == ba && ba2 == ba && h7.total_reuses >= reuses0 + 2;
+
+    h8 = heap_inc_rc(h7, ba2);
+    (h9, cow_r) = array_push(h8, ba2, #atomE(99));
+    ba_cow = unwrap_ptr(cow_r);
+    cow_ok = ba_cow != ba2 && array_len(h9, ba2) == 2 && array_len(h9, ba_cow) == 3;
+    h10 = heap_dec_rc(h9, ba_cow);
+
+    (h11, ba3_r) = array_push(h10, ba2, #atomE(3));
+    ba3 = unwrap_ptr(ba3_r);
+    (h12, ba4_r) = array_push(h11, ba3, #atomE(4));
+    ba4 = unwrap_ptr(ba4_r);
+    idx4 = find_slot_idx(h12, ba4);
+    prom_ok = ba3 == ba2
+        && idx4 >= 0
+        && idx4 < h12.slots.len
+        && h12.slots[idx4].tag is #pvecRoot
+        && array_len(h12, ba4) == 4;
+    h_end = heap_dec_rc(h12, ba4);
+
+    fi_hdr_ok
+        && st_i.cur == fi
+        && array_len(st_i.ch, st_i.cur) == 4
+        && fi_val_ok
+        && f0_ok
+        && f1_neg_zero
+        && f3_nan
+        && reused_ok
+        && cow_ok
+        && prom_ok
+        && h_end.live_objects == 0
+} test { test_prealloc_all_kinds_and_inplace_push_reuse() -> true }
+
+/// Verifies budget clamping, zero/negative/unknown-kind/null-ctx edge cases, and `MAX_PREALLOC_CAP`.
+test_prealloc_budget_clamping_and_cabi_edges() -> bool {
+    (h1, clamped_r) = array_with_capacity(
+        pre_heap_new(PRE_K[#tightBudget]),
+        true,
+        PRE_K[#kindFlatF64],
+        PRE_K[#hugeReq],
+    );
+    cid = unwrap_ptr(clamped_r);
+    cidx = find_slot_idx(h1, cid);
+    clamp_ok = cidx >= 0 && cidx < h1.slots.len && h1.slots[cidx].tag is #flatF64 && h1.slots[cidx].cap <= 16;
+    h2 = heap_dec_rc(h1, cid);
+
+    (h3, z_r) = array_with_capacity(h2, true, PRE_K[#kindFlatI64], 0);
+    (h4, u_r) = array_with_capacity(h3, true, PRE_K[#kindUnknown], 2);
+    zid = unwrap_ptr(z_r);
+    uid = unwrap_ptr(u_r);
+    zidx = find_slot_idx(h4, zid);
+    uidx = find_slot_idx(h4, uid);
+    zu_ok = zidx >= 0
+        && zidx < h4.slots.len
+        && h4.slots[zidx].cap == 0
+        && uidx >= 0
+        && uidx < h4.slots.len
+        && h4.slots[uidx].tag is #array;
+    h5 = heap_dec_rc(heap_dec_rc(h4, zid), uid);
+
+    (_, tiny_err) = array_with_capacity(pre_heap_new(PRE_K[#tinyBudget]), true, PRE_K[#kindFlatI64], 100);
+    (b1, huge_r) = array_with_capacity(
+        pre_heap_new(0),
+        true,
+        PRE_K[#kindFlatI64],
+        PRE_K[#maxPreallocCap] + 999,
+    );
+    hid = unwrap_ptr(huge_r);
+    hidx = find_slot_idx(b1, hid);
+    max_cap_ok = hidx >= 0 && hidx < b1.slots.len && b1.slots[hidx].cap == PRE_K[#maxPreallocCap];
+    b2 = heap_dec_rc(b1, hid);
+
+    (_, null_res) = array_with_capacity(b2, false, PRE_K[#kindFlatF64], 8);
+    (b3, neg_r) = array_with_capacity(b2, true, PRE_K[#kindFlatF64], -5);
+    nid = unwrap_ptr(neg_r);
+    nidx = find_slot_idx(b3, nid);
+    neg_ok = nidx >= 0 && nidx < b3.slots.len && b3.slots[nidx].cap == 0;
+    b4 = heap_dec_rc(b3, nid);
+
+    clamp_ok
+        && zu_ok
+        && tiny_err is #outOfMemory
+        && max_cap_ok
+        && null_res is #typeMismatch
+        && neg_ok
+        && h5.live_objects == 0
+        && b4.live_objects == 0
+} test { test_prealloc_budget_clamping_and_cabi_edges() -> true }
+
+/// Verifies BUG #5 self-insertion cycle-leak regression and non-array tag-mismatch guards.
+test_prealloc_self_insert_and_tag_guards() -> bool {
+    h0 = pre_heap_new(0);
+    (h1, a0_r) = array_with_capacity(h0, true, PRE_K[#kindBoxed], 4);
+    (h2, el_r) = alloc_slot(h1, #tuple, 1, [#intE(7)]);
+    a0 = unwrap_ptr(a0_r);
+    el = unwrap_ptr(el_r);
+    (h3, a1_r) = array_push(h2, a0, #ptrE(el));
+    a1 = unwrap_ptr(a1_r);
+    h4 = heap_dec_rc(heap_dec_rc(h3, el), a1);
+
+    // BUG #5: self-insertion `array_push(arr, arr)` must NOT create an uncollectable RC cycle.
+    (h5, arr_r) = array_with_capacity(h4, true, PRE_K[#kindBoxed], 4);
+    arr = unwrap_ptr(arr_r);
+    (h6, self_r) = array_push(h5, arr, #ptrE(arr));
+    out_id = unwrap_ptr(self_r);
+    self_len = array_len(h6, out_id);
+    h7 = heap_dec_rc(h6, out_id);
+
+    // Tag-mismatch guards on non-array rope object.
+    (h8, rope_r) = alloc_slot(h7, #rope, 0, []);
+    rid = unwrap_ptr(rope_r);
+    bad_len = array_len(h8, rid);
+    bad_get = array_get(h8, rid, 0);
+    (h9, bad_push) = array_push(h8, rid, #intE(1));
+    h_end = heap_dec_rc(h9, rid);
+
+    a1 == a0
+        && h4.live_objects == 0
+        && self_len == 1
+        && h7.live_objects == 0
+        && bad_len == -1
+        && bad_get is #typeMismatch
+        && bad_push is #typeMismatch
+        && h_end.live_objects == 0
+} test { test_prealloc_self_insert_and_tag_guards() -> true }
+
+/// Verifies tight-budget OOM sweep across `Array(cap=32) -> PVec` promotion leaves zero live objects.
+test_prealloc_pvec_promotion_oom_sweep() -> bool {
+    sweep = loop step {
+        initial .saw_oom = false;
+        initial .all_zero = true;
+        while step < 24;
+        lim = 512 + step * 48;
+        (oh1, oarr_r) = array_with_capacity(
+            pre_heap_new(lim),
+            true,
+            PRE_K[#kindBoxed],
+            PRE_K[#pvecPromoteCap],
+        );
+        match oarr_r {
+            #okPtr(oid) -> {
+                fill = loop k {
+                    initial .ch = oh1;
+                    initial .cur = oid;
+                    initial .ok = true;
+                    while k < PRE_K[#pvecPromoteCap] && ok;
+                    (nh, pr) = array_push(ch, cur, #intE(k));
+                    ch' = nh;
+                    match pr {
+                        #okPtr(nid) -> {
+                            cur' = nid;
+                        },
+                        _ -> {
+                            ok' = false;
+                        },
+                    };
+                };
+                if fill.ok {
+                    (nh2, prom_r) = array_push(fill.ch, fill.cur, #intE(32));
+                    live_id = match prom_r { #okPtr(pid) -> pid, _ -> fill.cur };
+                    if !(prom_r is #okPtr(..)) {
+                        saw_oom' = true;
+                    };
+                    nh3 = heap_dec_rc(nh2, live_id);
+                    if nh3.live_objects != 0 {
+                        all_zero' = false;
+                    };
+                } else {
+                    nh3 = heap_dec_rc(fill.ch, fill.cur);
+                    if nh3.live_objects != 0 {
+                        all_zero' = false;
+                    };
+                };
+            },
+            _ -> {
+                saw_oom' = true;
+            },
+        };
+    };
+    sweep.saw_oom && sweep.all_zero
+} test { test_prealloc_pvec_promotion_oom_sweep() -> true }

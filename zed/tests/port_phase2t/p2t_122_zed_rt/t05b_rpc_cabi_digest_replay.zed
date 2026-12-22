@@ -1,0 +1,485 @@
+//! Pure-Zed port of `wave1b_cov_rpc_cabi.rs` covering `zed_rt_rpc_frame_encode`, `zed_rt_rpc_frame_decode`,
+//! and `zed_rt_rpc_call`: raw 32-byte & 64-char concatenated-hex digests, `BytesSlice` inputs, UTF-8 vs.
+//! raw-bytes payload decoding, schema/route/replay/kind validation, client dispatch modes
+//! (ok/transport/garbage/error-frame/replay/echo), OOM rollback, and zero leaks.
+//!
+//! Ports: crates/zed-rt/tests/wave1b_cov_rpc_cabi.rs
+
+/// Named RPC C-ABI constants and test fixtures.
+local RCABI_K = {
+    #kindReq -> 1,
+    #kindResp -> 2,
+    #kindErr -> 3,
+    #kindInvalid -> 99,
+    #digestBytes -> 32,
+    #hexDigestLen -> 64,
+    #digestFillA -> 0xA5,
+    #digestFillB -> 0x5A,
+    #headerOverhead -> 80,
+    #tightBudget -> 300,
+    #tightBaseBytes -> 240,
+    #badUtf8 -> 0xFF,
+};
+
+/// Dynamic C-ABI word carrier for RPC encode/decode/call inputs and outputs.
+type CabiWord = #intW(int)
+    | #bytesW(int, [int])
+    | #strW(int, Utf8String)
+    | #atomErr(
+        #typeMismatch
+            | #invalidLimit
+            | #invalidUtf8
+            | #contractMismatch
+            | #notFound
+            | #permissionDenied
+            | #ioError
+            | #allocFailed,
+    );
+
+/// Structured RPC frame payload used in C-ABI round-trips.
+struct CabiFrame { kind: int, nonce: int, digest: [int], route: Utf8String, payload: [int] }
+
+/// Mock RPC pipe/loopback dispatch mode mirroring the 6 modes in `wave1b_cov_rpc_cabi.rs`.
+type ClientMode = #none | #okResp | #transportDown | #garbage | #errorFrame | #replayNonceOne | #echo;
+
+/// Simulated C-ABI RPC context tracking heap budget, live allocations, client mode, and nonces.
+struct CabiCtx {
+    budget: int,
+    live_bytes: int,
+    live_objects: int,
+    client_mode: ClientMode,
+    next_nonce: int,
+    last_resp_nonce: int,
+}
+
+/// Allocates a heap word of size [bytes] on [ctx] or fails closed with `#allocFailed`.
+local ctx_alloc(ctx: CabiCtx, bytes: int) -> (CabiCtx, #ok(int) | #allocFailed) {
+    if ctx.budget > 0 && ctx.live_bytes + bytes > ctx.budget { (ctx, #allocFailed) } else {
+        (ctx with { live_bytes = ctx.live_bytes + bytes, live_objects = ctx.live_objects + 1 }, #ok(bytes))
+    }
+}
+
+/// Releases any heap object carried by [w] on [ctx].
+local ctx_release(ctx: CabiCtx, w: CabiWord) -> CabiCtx {
+    sz = match w { #bytesW(n, _) -> n, #strW(n, _) -> n, _ -> 0 };
+    if sz <= 0 || ctx.live_objects <= 0 { ctx } else {
+        nb = if ctx.live_bytes >= sz then ctx.live_bytes - sz else 0;
+        ctx with { live_bytes = nb, live_objects = ctx.live_objects - 1 }
+    }
+}
+
+/// Decodes a single ASCII hex nibble (`0..=15`) or returns `-1` if invalid.
+local hex_val(b: int) -> int {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 {
+        b - 55
+    } else { -1 }
+}
+
+/// Decodes a 32-byte schema digest from either raw 32-byte `Bytes` or a 64-char hex string.
+local parse_digest_word(w: CabiWord) -> #ok([int]) | #invalidLimit = match w {
+    #bytesW(_, bs) -> if bs.len == RCABI_K[#digestBytes] then #ok(bs) else #invalidLimit,
+    #strW(_, s) -> if s.byte_len != RCABI_K[#hexDigestLen] { #invalidLimit } else {
+        r = loop i {
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < RCABI_K[#digestBytes] && ok;
+            p0 = i * 2;
+            p1 = p0 + 1;
+            if p0 >= 0 && p1 < s.byte_len {
+                hi = hex_val(s.byte_at(p0));
+                lo = hex_val(s.byte_at(p1));
+                if hi < 0 || lo < 0 {
+                    ok' = false;
+                } else {
+                    out' = out.push(shl(hi, 4) + lo);
+                };
+            } else {
+                ok' = false;
+            };
+        };
+        if r.ok then #ok(r.out) else #invalidLimit
+    },
+    _ -> #invalidLimit,
+};
+
+/// Extracts a bounded sub-slice `[start .. start + count)` from [bs].
+local slice_ints(bs: [int], start: int, count: int) -> [int] = loop i {
+    initial acc: [int] = [];
+    while i < count;
+    idx = start + i;
+    if idx >= 0 && idx < bs.len {
+        acc' = acc.push(bs[idx]);
+    };
+    acc'
+};
+
+/// Validates ASCII bytes into a `Utf8String`, rejecting bytes outside `0..=127`.
+local bytes_to_ascii(bs: [int]) -> #ok(Utf8String) | #invalidUtf8 {
+    r = loop i {
+        initial .s = "";
+        initial .ok = true;
+        while i < bs.len && ok;
+        b = bs[i];
+        if b >= 0 && b <= 127 {
+            s' = s ++ from_codepoint(b);
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok then #ok(r.s) else #invalidUtf8
+}
+
+/// Decodes a route argument (`str` or UTF-8 `bytes`), distinguishing `#typeMismatch` vs `#invalidUtf8`.
+local parse_route_word(w: CabiWord) -> #ok(Utf8String) | #typeMismatch | #invalidUtf8 = match w {
+    #strW(_, s) -> #ok(s),
+    #bytesW(_, bs) -> bytes_to_ascii(bs),
+    _ -> #typeMismatch,
+};
+
+/// Extracts raw payload bytes from a `bytes` or `str` word.
+local parse_payload_word(w: CabiWord) -> #ok([int]) | #typeMismatch = match w {
+    #bytesW(_, bs) -> #ok(bs),
+    #strW(_, s) -> {
+        out = loop i {
+            initial acc: [int] = [];
+            while i < s.byte_len;
+            acc' = acc.push(s.byte_at(i));
+            acc'
+        };
+        #ok(out)
+    },
+    _ -> #typeMismatch,
+};
+
+/// Validates raw byte array equality.
+local bytes_eq(a: [int], b: [int]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial eq = true;
+            while i < a.len && eq;
+            if a[i] != b[i] {
+                eq' = false;
+            };
+            eq'
+        }
+    }
+}
+
+/// Encodes a [CabiFrame] into wire bytes `[0x5A, 0x52, kind, nonce, rlen, dig..., route..., pay...]`.
+local serialize_cabi_frame(f: CabiFrame) -> [int] {
+    base = [0x5A, 0x52, f.kind, f.nonce, f.route.byte_len].concat(f.digest);
+    with_route = loop i {
+        initial acc = base;
+        while i < f.route.byte_len;
+        acc' = acc.push(f.route.byte_at(i));
+        acc'
+    };
+    with_route.concat(f.payload)
+}
+
+/// Decodes a wire byte sequence back into a [CabiFrame] or fails with `#invalidLimit`.
+local deserialize_cabi_frame(raw: [int]) -> #ok(CabiFrame) | #invalidLimit {
+    min_hdr = 5 + RCABI_K[#digestBytes];
+    if raw.len < 6 || raw.len < min_hdr || raw[0] != 0x5A || raw[1] != 0x52 { #invalidLimit } else {
+        kind = raw[2];
+        nonce = raw[3];
+        rlen = raw[4];
+        if rlen <= 0 || min_hdr + rlen > raw.len { #invalidLimit } else {
+            dig = slice_ints(raw, 5, RCABI_K[#digestBytes]);
+            match bytes_to_ascii(slice_ints(raw, min_hdr, rlen)) {
+                #invalidUtf8 -> #invalidLimit,
+                #ok(route) -> {
+                    pay_start = min_hdr + rlen;
+                    pay = slice_ints(raw, pay_start, raw.len - pay_start);
+                    #ok(CabiFrame(kind:, nonce:, digest: dig, route:, payload: pay))
+                },
+            }
+        }
+    }
+}
+
+/// Converts payload bytes into a `bytes` or validated `str` [CabiWord] with budget tracking.
+local alloc_payload_out(ctx: CabiCtx, pay: [int], as_utf8: bool) -> (CabiCtx, CabiWord) {
+    if as_utf8 {
+        match bytes_to_ascii(pay) {
+            #invalidUtf8 -> (ctx, #atomErr(#invalidUtf8)),
+            #ok(s) -> {
+                (c1, al) = ctx_alloc(ctx, 24 + pay.len);
+                match al { #allocFailed -> (c1, #atomErr(#allocFailed)), #ok(sz) -> (c1, #strW(sz, s)) }
+            },
+        }
+    } else {
+        (c1, al) = ctx_alloc(ctx, 24 + pay.len);
+        match al { #allocFailed -> (c1, #atomErr(#allocFailed)), #ok(sz) -> (c1, #bytesW(sz, pay)) }
+    }
+}
+
+/// Mirrors `zed_rt_rpc_frame_encode` including digest/route/payload validation and OOM guard.
+local cabi_rpc_encode(
+    ctx: CabiCtx,
+    has_ctx: bool,
+    kind: int,
+    nonce: int,
+    dig_w: CabiWord,
+    route_w: CabiWord,
+    pay_w: CabiWord,
+) -> (CabiCtx, CabiWord) {
+    if !has_ctx { (ctx, #atomErr(#typeMismatch)) } else {
+        match parse_digest_word(dig_w) {
+            #invalidLimit -> (ctx, #atomErr(#invalidLimit)),
+            #ok(dig) -> match parse_route_word(route_w) {
+                #typeMismatch -> (ctx, #atomErr(#typeMismatch)),
+                #invalidUtf8 -> (ctx, #atomErr(#invalidUtf8)),
+                #ok(route) -> match parse_payload_word(pay_w) {
+                    #typeMismatch -> (ctx, #atomErr(#typeMismatch)),
+                    #ok(pay) -> {
+                        valid_k = kind == RCABI_K[#kindReq]
+                            || kind == RCABI_K[#kindResp]
+                            || kind == RCABI_K[#kindErr];
+                        if !valid_k || route.byte_len == 0 { (ctx, #atomErr(#invalidLimit)) } else {
+                            wire = serialize_cabi_frame(
+                                CabiFrame(kind:, nonce:, digest: dig, route:, payload: pay),
+                            );
+                            (c1, al) = ctx_alloc(ctx, RCABI_K[#headerOverhead] + wire.len);
+                            match al {
+                                #allocFailed -> (c1, #atomErr(#allocFailed)),
+                                #ok(sz) -> (c1, #bytesW(sz, wire)),
+                            }
+                        }
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Mirrors `zed_rt_rpc_frame_decode` with kind, digest, route, replay-nonce, and UTF-8 checks.
+local cabi_rpc_decode(
+    ctx: CabiCtx,
+    has_ctx: bool,
+    exp_kind: int,
+    dig_w: CabiWord,
+    route_w: CabiWord,
+    last_nonce: int,
+    frame_w: CabiWord,
+    as_utf8: bool,
+) -> (CabiCtx, CabiWord) {
+    if !has_ctx { (ctx, #atomErr(#typeMismatch)) } else {
+        match parse_digest_word(dig_w) {
+            #invalidLimit -> (ctx, #atomErr(#invalidLimit)),
+            #ok(exp_dig) -> match parse_route_word(route_w) {
+                #typeMismatch -> (ctx, #atomErr(#typeMismatch)),
+                #invalidUtf8 -> (ctx, #atomErr(#invalidUtf8)),
+                #ok(exp_route) -> match frame_w {
+                    #bytesW(_, raw) -> match deserialize_cabi_frame(raw) {
+                        #invalidLimit -> (ctx, #atomErr(#invalidLimit)),
+                        #ok(f) -> if f.kind != exp_kind { (ctx, #atomErr(#invalidLimit)) } else if !bytes_eq(
+                            f.digest,
+                            exp_dig,
+                        ) { (ctx, #atomErr(#contractMismatch)) } else if f.route != exp_route {
+                            (ctx, #atomErr(#notFound))
+                        } else if f.nonce <= last_nonce { (ctx, #atomErr(#contractMismatch)) } else {
+                            alloc_payload_out(ctx, f.payload, as_utf8)
+                        },
+                    },
+                    _ -> (ctx, #atomErr(#typeMismatch)),
+                },
+            },
+        }
+    }
+}
+
+/// Builds a mock transport reply frame for [mode].
+local mk_reply_frame(mode: ClientMode, rn: int, dig: [int], route: Utf8String, pay: [int]) -> #ok([int])
+    | #ioErr = match mode {
+    #okResp -> #ok(
+        serialize_cabi_frame(
+            CabiFrame(
+                kind: RCABI_K[#kindResp],
+                nonce: rn,
+                digest: dig,
+                route:,
+                payload: [111, 107, 45, 114, 101, 115, 112],
+            ),
+        ),
+    ),
+    #garbage -> #ok([103, 97, 114, 98, 97, 103, 101]),
+    #errorFrame -> #ok(
+        serialize_cabi_frame(
+            CabiFrame(kind: RCABI_K[#kindErr], nonce: rn, digest: dig, route:, payload: [101]),
+        ),
+    ),
+    #replayNonceOne -> #ok(
+        serialize_cabi_frame(
+            CabiFrame(kind: RCABI_K[#kindResp], nonce: 1, digest: dig, route:, payload: [114]),
+        ),
+    ),
+    #echo -> #ok(
+        serialize_cabi_frame(
+            CabiFrame(kind: RCABI_K[#kindResp], nonce: rn, digest: dig, route:, payload: pay),
+        ),
+    ),
+    _ -> #ioErr,
+};
+
+/// Mirrors `zed_rt_rpc_call` across unattached client, pipe error modes, replay, and echo loopback.
+local cabi_rpc_call(
+    ctx: CabiCtx,
+    has_ctx: bool,
+    route_w: CabiWord,
+    dig_w: CabiWord,
+    pay_w: CabiWord,
+    as_utf8: bool,
+) -> (CabiCtx, CabiWord) {
+    if !has_ctx { (ctx, #atomErr(#typeMismatch)) } else {
+        match (parse_route_word(route_w), parse_digest_word(dig_w), parse_payload_word(pay_w)) {
+            (#typeMismatch, _, _) -> (ctx, #atomErr(#typeMismatch)),
+            (#invalidUtf8, _, _) -> (ctx, #atomErr(#invalidUtf8)),
+            (_, #invalidLimit, _) -> (ctx, #atomErr(#invalidLimit)),
+            (_, _, #typeMismatch) -> (ctx, #atomErr(#typeMismatch)),
+            (#ok(route), #ok(dig), #ok(pay)) -> match ctx.client_mode {
+                #none -> (ctx, #atomErr(#permissionDenied)),
+                mode -> if route.byte_len == 0 { (ctx, #atomErr(#invalidLimit)) } else {
+                    rn = ctx.next_nonce;
+                    c1 = ctx with { next_nonce = rn + 1 };
+                    match mk_reply_frame(mode, rn, dig, route, pay) {
+                        #ioErr -> (c1, #atomErr(#ioError)),
+                        #ok(wire) -> {
+                            (c2, dw) = cabi_rpc_decode(
+                                c1,
+                                true,
+                                RCABI_K[#kindResp],
+                                dig_w,
+                                route_w,
+                                c1.last_resp_nonce,
+                                #bytesW(0, wire),
+                                as_utf8,
+                            );
+                            match dw { #atomErr(_) -> (c2, dw), _ -> (c2 with { last_resp_nonce = rn }, dw) }
+                        },
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Builds a 32-byte digest filled with [fill].
+local mk_digest(fill: int) -> [int] = for _ in 0..<RCABI_K[#digestBytes] { fill };
+
+/// Verifies `zed_rt_rpc_frame_encode` / `decode` across hex/raw digests, `BytesSlice`, UTF-8, and error
+/// matrix.
+test_rpc_cabi_encode_and_decode_matrix() -> bool {
+    c0 = CabiCtx(
+        budget: 0,
+        live_bytes: 0,
+        live_objects: 0,
+        client_mode: #none,
+        next_nonce: 1,
+        last_resp_nonce: 0,
+    );
+    dig_bytes = #bytesW(0, mk_digest(RCABI_K[#digestFillA]));
+    dig_hex = #strW(0, "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" ++ "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5");
+    dig_b = #bytesW(0, mk_digest(RCABI_K[#digestFillB]));
+    bad_dig_len = #bytesW(0, [1, 2, 3]);
+    bad_dig_hex = #strW(0, "gggggggggggggggggggggggggggggggg" ++ "gggggggggggggggggggggggggggggggg");
+    route_r = #strW(0, "svc/echo");
+    route_other = #strW(0, "svc/other");
+    route_bad_utf8 = #bytesW(0, [0xFF, 0xFE]);
+    pay_slice = #bytesW(0, [104, 101, 108, 108, 111]);
+    bad_utf8_pay = #bytesW(0, [RCABI_K[#badUtf8]]);
+    int_w = #intW(7);
+
+    (_, n1) = cabi_rpc_encode(c0, false, RCABI_K[#kindReq], 1, dig_bytes, route_r, pay_slice);
+    (_, n2) = cabi_rpc_decode(c0, false, RCABI_K[#kindReq], dig_bytes, route_r, 0, pay_slice, false);
+    (_, e1) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, bad_dig_len, route_r, pay_slice);
+    (_, e2) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, bad_dig_hex, route_r, pay_slice);
+    (_, e3) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, int_w, route_r, pay_slice);
+    (_, e4) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, dig_hex, int_w, pay_slice);
+    (_, e5) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, dig_hex, route_bad_utf8, pay_slice);
+    (_, e6) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 1, dig_hex, route_r, int_w);
+    (_, e7) = cabi_rpc_encode(c0, true, RCABI_K[#kindInvalid], 1, dig_hex, route_r, pay_slice);
+
+    (c1, frame_w) = cabi_rpc_encode(c0, true, RCABI_K[#kindReq], 5, dig_hex, route_r, pay_slice);
+    (c2, dec_b) = cabi_rpc_decode(c1, true, RCABI_K[#kindReq], dig_bytes, route_r, 4, frame_w, false);
+    (c3, dec_s) = cabi_rpc_decode(c2, true, RCABI_K[#kindReq], dig_hex, route_r, 4, frame_w, true);
+    (_, d_kind) = cabi_rpc_decode(c3, true, RCABI_K[#kindResp], dig_bytes, route_r, 0, frame_w, false);
+    (_, d_dig) = cabi_rpc_decode(c3, true, RCABI_K[#kindReq], dig_b, route_r, 0, frame_w, false);
+    (_, d_rt) = cabi_rpc_decode(c3, true, RCABI_K[#kindReq], dig_bytes, route_other, 0, frame_w, false);
+    (_, d_rep) = cabi_rpc_decode(c3, true, RCABI_K[#kindReq], dig_bytes, route_r, 5, frame_w, false);
+    (_, d_badf) = cabi_rpc_decode(c3, true, RCABI_K[#kindReq], dig_bytes, route_r, 0, pay_slice, false);
+    (c4, bad_uf) = cabi_rpc_encode(c3, true, RCABI_K[#kindReq], 9, dig_bytes, route_r, bad_utf8_pay);
+    (_, d_utf8) = cabi_rpc_decode(c4, true, RCABI_K[#kindReq], dig_bytes, route_r, 0, bad_uf, true);
+    c_end = ctx_release(ctx_release(ctx_release(ctx_release(c4, bad_uf), dec_s), dec_b), frame_w);
+
+    dec_s_ok = match dec_s { #strW(_, s) -> s == "hello", _ -> false };
+    n1 is #atomErr(#typeMismatch)
+        && n2 is #atomErr(#typeMismatch)
+        && e1 is #atomErr(#invalidLimit)
+        && e2 is #atomErr(#invalidLimit)
+        && e3 is #atomErr(#invalidLimit)
+        && e4 is #atomErr(#typeMismatch)
+        && e5 is #atomErr(#invalidUtf8)
+        && e6 is #atomErr(#typeMismatch)
+        && e7 is #atomErr(#invalidLimit)
+        && dec_s_ok
+        && d_kind is #atomErr(#invalidLimit)
+        && d_dig is #atomErr(#contractMismatch)
+        && d_rt is #atomErr(#notFound)
+        && d_rep is #atomErr(#contractMismatch)
+        && d_badf is #atomErr(#invalidLimit)
+        && d_utf8 is #atomErr(#invalidUtf8)
+        && c_end.live_objects == 0
+} test { test_rpc_cabi_encode_and_decode_matrix() -> true }
+
+/// Verifies `zed_rt_rpc_call` across unattached client, all pipe error modes, echo loopback, and tight-heap
+/// OOM.
+test_rpc_cabi_call_modes_and_oom() -> bool {
+    c0 = CabiCtx(
+        budget: 0,
+        live_bytes: 0,
+        live_objects: 0,
+        client_mode: #none,
+        next_nonce: 1,
+        last_resp_nonce: 0,
+    );
+    dig = #bytesW(0, mk_digest(RCABI_K[#digestFillA]));
+    route_r = #strW(0, "svc/echo");
+    route_empty = #strW(0, "");
+    pay_slice = #bytesW(0, [104, 101, 108, 108, 111]);
+
+    (_, c_null) = cabi_rpc_call(c0, false, route_r, dig, pay_slice, false);
+    (_, c_bad_r) = cabi_rpc_call(c0, true, #intW(7), dig, pay_slice, false);
+    (_, c_bad_p) = cabi_rpc_call(c0, true, route_r, dig, #intW(7), false);
+    (_, c_no_cl) = cabi_rpc_call(c0, true, route_r, dig, pay_slice, false);
+
+    (c1, ok_r) = cabi_rpc_call(c0 with { client_mode = #okResp }, true, route_r, dig, pay_slice, true);
+    (_, emp_r) = cabi_rpc_call(c1, true, route_empty, dig, pay_slice, false);
+    (c2, m1) = cabi_rpc_call(c1 with { client_mode = #transportDown }, true, route_r, dig, pay_slice, false);
+    (c3, m2) = cabi_rpc_call(c2 with { client_mode = #garbage }, true, route_r, dig, pay_slice, false);
+    (c4, m3) = cabi_rpc_call(c3 with { client_mode = #errorFrame }, true, route_r, dig, pay_slice, false);
+    (c5, m4) = cabi_rpc_call(c4 with { client_mode = #replayNonceOne }, true, route_r, dig, pay_slice, false);
+    (c6, echo_r) = cabi_rpc_call(c5 with { client_mode = #echo }, true, route_r, dig, pay_slice, true);
+    c_end = ctx_release(ctx_release(c6, echo_r), ok_r);
+
+    // Tight-heap OOM returns #allocFailed with zero leaks.
+    tight0 = c0 with { budget = RCABI_K[#tightBudget], live_bytes = RCABI_K[#tightBaseBytes] };
+    (tight1, oom_r) = cabi_rpc_encode(tight0, true, RCABI_K[#kindReq], 1, dig, #strW(0, "r"), pay_slice);
+
+    ok_r_ok = match ok_r { #strW(_, s) -> s == "ok-resp", _ -> false };
+    echo_ok = match echo_r { #strW(_, s) -> s == "hello", _ -> false };
+    c_null is #atomErr(#typeMismatch)
+        && c_bad_r is #atomErr(#typeMismatch)
+        && c_bad_p is #atomErr(#typeMismatch)
+        && c_no_cl is #atomErr(#permissionDenied)
+        && ok_r_ok
+        && emp_r is #atomErr(#invalidLimit)
+        && m1 is #atomErr(#ioError)
+        && m2 is #atomErr(#invalidLimit)
+        && m3 is #atomErr(#invalidLimit)
+        && m4 is #atomErr(#contractMismatch)
+        && echo_ok
+        && c_end.live_objects == 0
+        && oom_r is #atomErr(#allocFailed)
+        && tight1.live_objects == 0
+} test { test_rpc_cabi_call_modes_and_oom() -> true }

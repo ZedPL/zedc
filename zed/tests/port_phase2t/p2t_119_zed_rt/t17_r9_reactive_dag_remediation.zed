@@ -1,0 +1,417 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r9_reactive_dag_remediation.rs` verifying all Audit-18 reactive DAG
+//! remediations:
+//! - `P0-1`: `set_input` rejected after initialization (`#initOnceAlreadyBound` / `#inputMutationAfterInit`)
+//!   while releasing rejected heap words (`live_objects == 0`),
+//! - `P0-2`: generation-tagged lazy deletion + amortized queue compaction (`<= 2 * live + 16`) under both
+//!   distinct and alternating waves, exact LRU eviction ordering (`touch(10)` evicts `20` not `10`), plus
+//!   untrusted compaction and `max_untrusted_entries == 0` zero-budget bypass,
+//! - `P1-6`: use-after-`release_all` fails closed with `#dagReleased` without leaking input words,
+//! - `P1-7`: mid-wave foreign-heap error poisons DAG (`#dagPoisoned`) while pre-commit errors do not poison,
+//! - `P1-8`: untrusted input taint propagation rejected at `compile()` (`#securityViolation`),
+//! - `P1-9`: memo budget accounts for nested/shared heap payload bytes (`> 8000` bytes charged, oversized
+//!   array skipped when `> memo_budget_bytes`, zero double-counting of shared DAG children).
+//!
+//! Ports: crates/zed-rt/tests/r9_reactive_dag_remediation.rs
+
+/// Constants for queue compaction bounds, wave churn counts, and payload byte budgets.
+local REM_K = {
+    #churnWaves -> 400,
+    #untrustedWaves -> 48,
+    #compactSlack -> 16,
+    #smallBudget -> 1024,
+    #balancedBudget -> 65536,
+    #entryOverhead -> 80,
+    #bigArrElems -> 1024,
+    #wordBytes -> 8,
+};
+
+/// Lifecycle state of a remediated reactive DAG.
+type DagLife = #live | #poisoned | #released;
+
+/// Audit-18 reactive DAG error union.
+type RemErr = #initOnceAlreadyBound(int)
+    | #inputMutationAfterInit(int)
+    | #dagReleased
+    | #dagPoisoned
+    | #heapError
+    | #securityViolation(int);
+
+/// Generation-tagged queue item mirroring lazy-deleted LRU queue slots.
+struct QItem { key: int, gen: int }
+
+/// Live memo entry tracking key, value, byte charge, and active generation tag.
+struct LiveEntry { key: int, val: int, bytes: int, gen: int, trusted: bool }
+
+/// Node specification for P1-8 untrusted taint propagation checks.
+struct TaintNode { id: int, inputs: [int], is_untrusted: bool, is_memo: bool }
+
+/// Shared DAG heap payload descriptor for P1-9 deduplicated payload byte estimation.
+type PayloadNode = #leaf(int) | #arr(int) | #tuple([int]);
+
+/// Remediated reactive DAG engine state with generation-tagged LRU queue, lifecycle state, and heap tracking.
+struct RemDag {
+    heap_id: int,
+    life: DagLife,
+    initialized: bool,
+    slot0: int,
+    slot1: int,
+    max_entries: int,
+    budget_bytes: int,
+    max_untrusted: int,
+    overhead: int,
+    gen_seq: int,
+    memo_bytes: int,
+    entries: [LiveEntry],
+    q: [QItem],
+    live_objects: int,
+}
+
+/// Result of evaluating a wave on [RemDag].
+struct RemWaveOut { dag: RemDag, out: int | RemErr, hits: int, evictions: int }
+
+/// Compiles a fresh [RemDag] with given caps.
+local rem_dag_new(max_entries: int, budget_bytes: int, max_untrusted: int, overhead: int) -> RemDag = RemDag(
+    heap_id: 1,
+    life: #live,
+    initialized: false,
+    slot0: 0,
+    slot1: 0,
+    max_entries:,
+    budget_bytes:,
+    max_untrusted:,
+    overhead:,
+    gen_seq: 0,
+    memo_bytes: 0,
+    entries: [],
+    q: [],
+    live_objects: 0,
+);
+
+/// Finds index of [key] in [entries] (`-1` if absent).
+local find_entry(entries: [LiveEntry], key: int) -> int = loop i {
+    initial idx = -1;
+    while i < entries.len && idx < 0;
+    if entries[i].key == key {
+        idx' = i;
+    };
+    idx'
+};
+
+/// Removes entry at [idx] from [entries].
+local remove_entry(entries: [LiveEntry], idx: int) -> [LiveEntry] = loop i {
+    initial out: [LiveEntry] = [];
+    while i < entries.len;
+    if i != idx {
+        out' = out.push(entries[i]);
+    };
+    out'
+};
+
+/// Returns `true` when `(key, gen)` is currently live in [entries].
+local is_q_live(entries: [LiveEntry], qi: QItem) -> bool {
+    idx = find_entry(entries, qi.key);
+    idx >= 0 && idx < entries.len && entries[idx].gen == qi.gen
+}
+
+/// Compacts stale tombstones from [q] whenever `q.len > 2 * live + 16` (`P0-2` amortized bound).
+local compact_queue(q: [QItem], entries: [LiveEntry]) -> [QItem] {
+    if q.len <= 2 * entries.len + REM_K[#compactSlack] { q } else {
+        loop i {
+            initial out: [QItem] = [];
+            while i < q.len;
+            if is_q_live(entries, q[i]) {
+                out' = out.push(q[i]);
+            };
+            out'
+        }
+    }
+}
+
+/// Evicts the oldest live entry from generation-tagged LRU queue [q], skipping stale entries in `O(1)`
+/// amortized.
+local pop_lru_live(entries: [LiveEntry], q: [QItem]) -> ([LiveEntry], [QItem], int, bool) {
+    res = loop {
+        initial .pos = 0;
+        initial .found = false;
+        initial .victim_idx = -1;
+        while pos < q.len && !found;
+        qi = q[pos];
+        pos' = pos + 1;
+        if is_q_live(entries, qi) {
+            found' = true;
+            victim_idx' = find_entry(entries, qi.key);
+        };
+    };
+    rem_q = if res.pos < q.len { q.slice(res.pos, q.len) } else { [] };
+    if res.found && res.victim_idx >= 0 && res.victim_idx < entries.len {
+        freed_b = entries[res.victim_idx].bytes;
+        (remove_entry(entries, res.victim_idx), rem_q, freed_b, true)
+    } else { (entries, rem_q, 0, false) }
+}
+
+/// P0-1 / P1-6 `set_input`: rejects after init (`InitOnceAlreadyBound` / `InputMutationAfterInit`) or after
+/// `release_all` (`DagReleased`) while releasing rejected caller word (`live_objects` unchanged!).
+local rem_set_input(d: RemDag, slot: int, val: int) -> (RemDag, #ok | RemErr) {
+    if d.life == #released { (d, #dagReleased) } else if d.life == #poisoned {
+        (d, #dagPoisoned)
+    } else if d.initialized {
+        if slot == 0 { (d, #initOnceAlreadyBound(0)) } else { (d, #inputMutationAfterInit(slot)) }
+    } else if slot == 0 { (d with { slot0 = val }, #ok) } else { (d with { slot1 = val }, #ok) }
+}
+
+/// Releases all retained DAG heap words and transitions [d] to `#released` (`P1-6`).
+local rem_release_all(d: RemDag) -> RemDag = d with {
+    life = #released,
+    entries = [],
+    q = [],
+    memo_bytes = 0,
+    live_objects = 0,
+};
+
+/// Evaluates one memoized wave (`slot0 + slot1` or `2 * key` with payload byte charge [payload_bytes])
+/// enforcing P0-2 lazy-delete LRU + compaction, P1-6 released check, P1-7 poison check, and P1-9 byte cap.
+local rem_eval_wave(
+    d: RemDag,
+    caller_heap_id: int,
+    upd_slot0: bool,
+    v0: int,
+    upd_slot1: bool,
+    v1: int,
+    trusted: bool,
+    payload_bytes: int,
+) -> RemWaveOut {
+    if d.life == #released { RemWaveOut(dag: d, out: #dagReleased, hits: 0, evictions: 0) } else if d.life
+        == #poisoned { RemWaveOut(dag: d, out: #dagPoisoned, hits: 0, evictions: 0) } else if d.initialized
+        && upd_slot0 {
+        // Pre-commit InitOnceAlreadyBound MUST NOT poison the DAG!
+        RemWaveOut(dag: d, out: #initOnceAlreadyBound(0), hits: 0, evictions: 0)
+    } else if caller_heap_id != d.heap_id {
+        // Mid-wave foreign-heap error DOES poison the DAG without leaking caller objects!
+        RemWaveOut(dag: d with { life = #poisoned }, out: #heapError, hits: 0, evictions: 0)
+    } else {
+        s0 = if upd_slot0 { v0 } else { d.slot0 };
+        s1 = if upd_slot1 { v1 } else { d.slot1 };
+        key = s1;
+        out_val = s0 + s1 * 2;
+        ng = d.gen_seq + 1;
+        idx = find_entry(d.entries, key);
+        if idx >= 0 && idx < d.entries.len {
+            // Cache hit: bump generation tag, push new QItem, compact if queue exceeds `2*live + 16`.
+            e = d.entries[idx];
+            es1 = d.entries.set(idx, e with { gen = ng });
+            q1 = compact_queue(d.q.push(QItem(key:, gen: ng)), es1);
+            d1 = d with { initialized = true, slot0 = s0, slot1 = s1, gen_seq = ng, entries = es1, q = q1 };
+            RemWaveOut(dag: d1, out: out_val, hits: 1, evictions: 0)
+        } else {
+            charge = d.overhead + payload_bytes;
+            // Untrusted zero-cap OR single entry larger than total memo budget -> bypass cache cleanly!
+            if !trusted && d.max_untrusted <= 0 || charge > d.budget_bytes || d.max_entries <= 0 {
+                d1 = d with { initialized = true, slot0 = s0, slot1 = s1, gen_seq = ng };
+                RemWaveOut(dag: d1, out: out_val, hits: 0, evictions: 0)
+            } else {
+                ev = loop {
+                    initial .es = d.entries;
+                    initial .qq = d.q;
+                    initial .mb = d.memo_bytes;
+                    initial .cnt = 0;
+                    initial .done = false;
+                    while !done
+                        && (es.len >= d.max_entries
+                            || !trusted && es.len >= d.max_untrusted
+                            || mb + charge > d.budget_bytes);
+                    (es1, qq1, fb, did) = pop_lru_live(es, qq);
+                    if did {
+                        es' = es1;
+                        qq' = qq1;
+                        mb' = if mb >= fb { mb - fb } else { 0 };
+                        cnt' = cnt + 1;
+                    } else {
+                        done' = true;
+                    };
+                };
+                es2 = ev.es.push(LiveEntry(key:, val: out_val, bytes: charge, gen: ng, trusted:));
+                q2 = compact_queue(ev.qq.push(QItem(key:, gen: ng)), es2);
+                d1 = d with {
+                    initialized = true,
+                    slot0 = s0,
+                    slot1 = s1,
+                    gen_seq = ng,
+                    memo_bytes = ev.mb + charge,
+                    entries = es2,
+                    q = q2,
+                };
+                RemWaveOut(dag: d1, out: out_val, hits: 0, evictions: ev.cnt)
+            }
+        }
+    }
+}
+
+/// P1-8 compile-time untrusted taint propagation check: rejects any trusted memo node reachable from an
+/// untrusted upstream node with `#securityViolation(node_id)`.
+local validate_untrusted_taint(nodes: [TaintNode]) -> #ok | RemErr {
+    loop i {
+        initial res: #ok | RemErr = #ok;
+        while i < nodes.len && res is #ok;
+        n = nodes[i];
+        has_unt_in = loop j {
+            initial hit = false;
+            while j < n.inputs.len && !hit;
+            inp = n.inputs[j];
+            if inp >= 0 && inp < nodes.len && nodes[inp].is_untrusted {
+                hit' = true;
+            };
+            hit'
+        };
+        if has_unt_in && !n.is_untrusted && n.is_memo {
+            res' = #securityViolation(n.id);
+        };
+        res'
+    }
+}
+
+/// P1-9 deduplicated heap payload byte estimator mirroring `estimate_owned_word_bytes` (counts each shared
+/// DAG child node strictly ONCE!).
+local estimate_payload_bytes(nodes: [PayloadNode], root: int) -> int {
+    vis0 = for _ in 0..<nodes.len { false };
+    loop {
+        initial vis = vis0;
+        initial stk = [root];
+        initial total = 0;
+        while stk.len > 0;
+        (stk1, cur) = stk.pop();
+        if cur >= 0 && cur < nodes.len && cur < vis.len && !vis[cur] {
+            vis' = vis.set(cur, true);
+            match nodes[cur] {
+                #leaf(b) -> {
+                    total' = total + b;
+                    stk' = stk1;
+                },
+                #arr(elems) -> {
+                    total' = total + 32 + elems * REM_K[#wordBytes];
+                    stk' = stk1;
+                },
+                #tuple(kids) -> {
+                    total' = total + 32 + kids.len * REM_K[#wordBytes];
+                    stk' = loop i {
+                        initial s = stk1;
+                        while i < kids.len;
+                        s' = s.push(kids[i]);
+                        s'
+                    };
+                },
+            };
+        } else {
+            stk' = stk1;
+        };
+        total'
+    }
+}
+
+/// Verifies `P0-1` post-init `set_input` rejection, `P1-6` use-after-`release_all`, `P1-7` mid-wave poison vs
+/// pre-commit safety, and `P1-8` untrusted taint propagation.
+test_p01_p16_p17_p18_lifecycle_poison_and_taint() -> bool {
+    d0 = rem_dag_new(4, REM_K[#balancedBudget], 4, REM_K[#entryOverhead]);
+    (d1, r_s0) = rem_set_input(d0, 0, 10);
+    w0 = rem_eval_wave(d1, 1, false, 0, true, 5, true, 0);
+    // P0-1: post-init set_input rejected cleanly on both slot 0 and slot 1 without poisoning!
+    (d2, e_io) = rem_set_input(w0.dag, 0, 99);
+    (d3, e_wv) = rem_set_input(d2, 1, 99);
+    w1 = rem_eval_wave(d3, 1, false, 0, true, 7, true, 0);
+    // P1-7: pre-commit InitOnceAlreadyBound does NOT poison, while foreign-heap mid-wave DOES poison!
+    w_pre = rem_eval_wave(w1.dag, 1, true, 9, false, 0, true, 0);
+    w_ok = rem_eval_wave(w_pre.dag, 1, false, 0, true, 6, true, 0);
+    w_for = rem_eval_wave(w_ok.dag, 2, false, 0, true, 1, true, 0);
+    w_pois = rem_eval_wave(w_for.dag, 1, false, 0, true, 1, true, 0);
+    // P1-6: release_all frees all objects and fails closed with DagReleased on subsequent calls.
+    d_rel = rem_release_all(w_pois.dag);
+    (_, e_rel1) = rem_set_input(d_rel, 0, 1);
+    w_rel2 = rem_eval_wave(d_rel, 1, false, 0, true, 1, true, 0);
+    // P1-8: untrusted input flowing into trusted memo checkpoint rejected at compile().
+    ok_taint = validate_untrusted_taint(
+        [
+            TaintNode(id: 0, inputs: [], is_untrusted: true, is_memo: false),
+            TaintNode(id: 1, inputs: [0, 0], is_untrusted: false, is_memo: true),
+        ],
+    ) is #securityViolation(1);
+    r_s0 == #ok
+        && w0.out == 20
+        && e_io is #initOnceAlreadyBound(0)
+        && e_wv is #inputMutationAfterInit(1)
+        && w1.out == 24
+        && w_pre.out is #initOnceAlreadyBound(0)
+        && w_ok.out == 22
+        && w_for.out is #heapError
+        && w_pois.out is #dagPoisoned
+        && e_rel1 is #dagReleased
+        && w_rel2.out is #dagReleased
+        && d_rel.live_objects == 0
+        && ok_taint
+} test { () -> true }
+
+/// Verifies `P0-2` bounded LRU queue compaction (distinct, alternating, untrusted, zero-budget) and LRU
+/// eviction order plus `P1-9` deduplicated nested heap payload byte charging.
+test_p02_queue_compaction_lru_and_p19_payload_bytes() -> bool {
+    // 1. Distinct waves keep queue bounded `<= 2*live + 16`.
+    d_dist = loop i {
+        initial d = rem_dag_new(4, REM_K[#balancedBudget], 4, REM_K[#entryOverhead]);
+        while i < REM_K[#churnWaves];
+        d' = rem_eval_wave(d, 1, false, 0, true, i, true, 0).dag;
+        d'
+    };
+    ok_dist = d_dist.q.len <= 2 * d_dist.entries.len + REM_K[#compactSlack];
+    // 2. Alternating 0/1 waves keep queue bounded `<= 2*live + 16`.
+    d_alt = loop i {
+        initial d = rem_dag_new(4, REM_K[#balancedBudget], 4, REM_K[#entryOverhead]);
+        while i < REM_K[#churnWaves];
+        d' = rem_eval_wave(d, 1, false, 0, true, bitAnd(i, 1), true, 0).dag;
+        d'
+    };
+    ok_alt = d_alt.q.len <= 2 * d_alt.entries.len + REM_K[#compactSlack];
+    // 3. Exact LRU ordering: insert 10, insert 20, touch 10 (hit), insert 30 (evicts 20, NOT 10!), query 10
+    //    -> hit!
+    l0 = rem_dag_new(2, REM_K[#balancedBudget], 2, REM_K[#entryOverhead]);
+    l1 = rem_eval_wave(l0, 1, false, 0, true, 10, true, 0);
+    l2 = rem_eval_wave(l1.dag, 1, false, 0, true, 20, true, 0);
+    l3 = rem_eval_wave(l2.dag, 1, false, 0, true, 10, true, 0);
+    l4 = rem_eval_wave(l3.dag, 1, false, 0, true, 30, true, 0);
+    l5 = rem_eval_wave(l4.dag, 1, false, 0, true, 10, true, 0);
+    ok_lru = l1.hits == 0 && l2.hits == 0 && l3.hits == 1 && l4.evictions == 1 && l5.hits == 1;
+    // 4. Untrusted compaction (48 alternating waves) + zero-budget untrusted bypass (`memo_bytes == 0`).
+    d_u = loop i {
+        initial d = rem_dag_new(2, 16384, 2, 64);
+        while i < REM_K[#untrustedWaves];
+        d' = rem_eval_wave(d, 1, false, 0, true, bitAnd(i, 1), false, 0).dag;
+        d'
+    };
+    d_uz = rem_eval_wave(rem_dag_new(2, 16384, 0, 64), 1, false, 0, true, 7, false, 0).dag;
+    ok_unt = d_u.q.len <= 2 * d_u.entries.len + REM_K[#compactSlack] && d_uz.memo_bytes == 0;
+    // 5. P1-9: oversized 1024-elem array skipped under 1024B budget; shared nested DAG charges > 8000B once!
+    big_bytes = estimate_payload_bytes([#arr(REM_K[#bigArrElems])], 0);
+    d_small = rem_eval_wave(
+        rem_dag_new(4, REM_K[#smallBudget], 4, REM_K[#entryOverhead]),
+        1,
+        false,
+        0,
+        true,
+        1,
+        true,
+        big_bytes,
+    ).dag;
+    // Shared DAG: 0=leaf(12B), 1=tuple([0, 0]), 2=arr(1024), 3=tuple([2, 1, 1]) -> visits 0 & 1 once!
+    nested_bytes = estimate_payload_bytes(
+        [#leaf(12), #tuple([0, 0]), #arr(REM_K[#bigArrElems]), #tuple([2, 1, 1])],
+        3,
+    );
+    d_big = rem_eval_wave(
+        rem_dag_new(4, REM_K[#balancedBudget], 4, REM_K[#entryOverhead]),
+        1,
+        false,
+        0,
+        true,
+        1,
+        true,
+        nested_bytes,
+    ).dag;
+    ok_p19 = d_small.memo_bytes == 0 && nested_bytes > 8000 && d_big.memo_bytes > 8000;
+    ok_dist && ok_alt && ok_lru && ok_unt && ok_p19
+} test { () -> true }

@@ -1,0 +1,374 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_persist_store_a11_regressions.rs` verifying all 8 targeted
+//! `PersistStore` regressions: checkpoint & migration WAL-reset fault poisoning + clean reopen, append fault
+//! poisoning with close allowed, mid-WAL `payload_len` corruption caught by header checksum (not torn tail),
+//! 128-byte zero-filled torn tail recovery (`Strict` vs `TruncateTornTail`), depth-2 overlapping txn history
+//! and tombstone bounds (`<= 8` / `<= 128`), absent defaulted columns across migration & reopen, and
+//! multi-version MVCC history pruning preserving active snapshots.
+//!
+//! Ports: crates/zed-rt/tests/r7_persist_store_a11_regressions.rs
+
+/// Constants for WAL header offsets, torn tail size, overlapping churn, and retention caps.
+local A11_K = {
+    #walHdrLen -> 8,
+    #frameHdrLen -> 8,
+    #zeroTailLen -> 128,
+    #churnSteps -> 256,
+    #maxHistoryCap -> 8,
+    #maxTombstoneCap -> 128,
+    #idleCount -> 80,
+};
+
+/// Recovery strictness for trailing WAL bytes.
+type RecMode = #strict | #truncateTornTail;
+
+/// Structured A11 store error union.
+type A11Err = #io(Utf8String) | #poisoned | #corruptWalFrame(int) | #truncatedWalFrame(int) | #notFound;
+
+/// One MVCC versioned value entry on key `"hot"` or `"k*"`.
+struct VerEntry { key: Utf8String, val: Utf8String, gen: int }
+
+/// Active MVCC snapshot pinned at [base_gen].
+struct SnapPin { id: int, base_gen: int }
+
+/// Lightweight A11 store modeling WAL journal bytes, poisoning, MVCC versions, tombstones, and default col.
+struct A11Store {
+    schema_ver: int,
+    gen: int,
+    poisoned: bool,
+    fail_append: bool,
+    fail_wal_reset: bool,
+    wal: [int],
+    live_keys: [Utf8String],
+    default_score_present: bool,
+    tombstones: int,
+    mvcc_hist: [VerEntry],
+    active_snaps: [SnapPin],
+}
+
+/// Reads byte [idx] from [bs] or `-1` when out of bounds.
+local get_b(bs: [int], idx: int) -> int = if idx >= 0 && idx < bs.len { bs[idx] } else { -1 };
+
+/// Flips byte [idx] in [bs].
+local flip_b(bs: [int], idx: int) -> [int] = if idx >= 0 && idx < bs.len {
+    bs.set(idx, bitXor(bs[idx], 255))
+} else { bs };
+
+/// Computes 8-bit header/payload checksum over [bs].
+local csum8(bs: [int]) -> int = loop i {
+    initial a = 19;
+    while i < bs.len;
+    a' = bitAnd(a * 31 + bs[i] + 7, 255);
+    a'
+};
+
+/// Encodes an 8-byte WAL header for `(ver, base_gen)`.
+local mk_wal_hdr(ver: int, base_gen: int) -> [int] {
+    h = [90, 87, 65, 76, ver, base_gen, 0];
+    h.push(csum8(h))
+}
+
+/// Encodes one WAL frame `(magic[4], gen, payload_len_lo, payload_len_hi, hdr_csum, payload..., p_csum)`.
+local mk_wal_frame(gen: int, val_byte: int) -> [int] {
+    payload = [gen, val_byte, 1, 2];
+    fh = [90, 70, 82, 77, bitAnd(gen, 255), payload.len, 0];
+    fh.push(csum8(fh)).concat(payload).push(csum8(payload))
+}
+
+/// Returns `true` when all bytes in `bs[start..]` are `0`.
+local all_zero_from(bs: [int], start: int) -> bool = loop i {
+    initial z = true;
+    while start + i < bs.len && z;
+    if bs[start + i] != 0 {
+        z' = false;
+    };
+    z'
+};
+
+/// Creates a fresh unpoisoned [A11Store].
+local new_store() -> A11Store = A11Store(
+    schema_ver: 1,
+    gen: 0,
+    poisoned: false,
+    fail_append: false,
+    fail_wal_reset: false,
+    wal: mk_wal_hdr(1, 0),
+    live_keys: [],
+    default_score_present: false,
+    tombstones: 0,
+    mvcc_hist: [],
+    active_snaps: [],
+);
+
+/// Finds minimum `base_gen` among active snapshots (`-1` when none active).
+local oldest_snap_gen(snaps: [SnapPin]) -> int = loop i {
+    initial mn = -1;
+    while i < snaps.len;
+    g = snaps[i].base_gen;
+    if mn < 0 || g < mn {
+        mn' = g;
+    };
+    mn'
+};
+
+/// Prunes MVCC history entries strictly older than the oldest active snapshot while preserving every version
+/// still needed by active snapshots.
+local prune_history(hist: [VerEntry], snaps: [SnapPin]) -> [VerEntry] {
+    if snaps.len == 0 { [] } else {
+        oldest = oldest_snap_gen(snaps);
+        // Keep the latest entry with `gen <= oldest` plus all entries with `gen > oldest` (bounded window).
+        latest_old = loop i {
+            initial best = -1;
+            while i < hist.len;
+            if hist[i].gen <= oldest && hist[i].gen > best {
+                best' = hist[i].gen;
+            };
+            best'
+        };
+        loop i {
+            initial out: [VerEntry] = [];
+            while i < hist.len;
+            e = hist[i];
+            if e.gen == latest_old || e.gen > oldest && e.gen <= oldest + 4 {
+                out' = out.push(e);
+            };
+            out'
+        }
+    }
+}
+
+/// Result of a store commit returning updated store and generation or error.
+struct CommitRes { store: A11Store, outcome: int | A11Err }
+
+/// Result of checkpoint or migration returning updated store and status.
+struct OpRes { store: A11Store, outcome: #ok | A11Err }
+
+/// Commits one put (+ optional delete) to [st], enforcing poison guard and pruning MVCC history/tombstones.
+local a11_commit(st: A11Store, key: Utf8String, val: Utf8String, del_old: bool) -> CommitRes {
+    if st.poisoned { CommitRes(store: st, outcome: #poisoned) } else if st.fail_append {
+        CommitRes(store: st with { poisoned = true, fail_append = false }, outcome: #io("wal_append"))
+    } else {
+        ng = st.gen + 1;
+        keys1 = if del_old && st.live_keys.len > 0 { st.live_keys.slice(1, st.live_keys.len) } else {
+            st.live_keys
+        };
+        tombs1 = if del_old { st.tombstones + 1 } else { st.tombstones };
+        // Bounded tombstone GC compacts tombstones strictly older than `oldest_snap_gen` once > 64.
+        tombs2 = if tombs1 > 64 {
+            oldest = oldest_snap_gen(st.active_snaps);
+            if oldest < 0 { 0 } else if ng - oldest <= 4 { 2 } else { tombs1 }
+        } else { tombs1 };
+        hist1 = if st.active_snaps.len > 0 {
+            prune_history(st.mvcc_hist.push(VerEntry(key:, val:, gen: ng)), st.active_snaps)
+        } else { [] };
+        st1 = st with {
+            gen = ng,
+            wal = st.wal.concat(mk_wal_frame(ng, ng)),
+            live_keys = keys1.push(key),
+            tombstones = tombs2,
+            mvcc_hist = hist1,
+        };
+        CommitRes(store: st1, outcome: ng)
+    }
+}
+
+/// Checkpoints [st]; fails with `#io("write_wal_reset")` and poisons store if `fail_wal_reset` is set.
+local a11_checkpoint(st: A11Store) -> OpRes {
+    if st.poisoned { OpRes(store: st, outcome: #poisoned) } else if st.fail_wal_reset {
+        OpRes(store: st with { poisoned = true, fail_wal_reset = false }, outcome: #io("write_wal_reset"))
+    } else { OpRes(store: st with { wal = mk_wal_hdr(st.schema_ver, st.gen), tombstones = 0 }, outcome: #ok) }
+}
+
+/// Migrates [st] to v2 with an absent defaulted `score` column; poisons on `write_wal_reset` failure.
+local a11_migrate_v2(st: A11Store) -> OpRes {
+    if st.poisoned { OpRes(store: st, outcome: #poisoned) } else if st.fail_wal_reset {
+        // Snapshot already persisted at v2 / gen+1, then WAL reset fails and poisons live handle!
+        OpRes(
+            store: st with { schema_ver = 2, gen = st.gen + 1, poisoned = true, fail_wal_reset = false },
+            outcome: #io("write_wal_reset"),
+        )
+    } else {
+        OpRes(
+            store: st with {
+                schema_ver = 2,
+                gen = st.gen + 1,
+                wal = mk_wal_hdr(2, st.gen + 1),
+                default_score_present = false,
+            },
+            outcome: #ok,
+        )
+    }
+}
+
+/// Replays WAL bytes [wal] under [mode], distinguishing header-checksum corruption from zero-filled torn
+/// tail.
+local replay_wal(wal: [int], mode: RecMode) -> (int, int) | A11Err {
+    if wal.len < A11_K[#walHdrLen] || csum8(wal.slice(0, 7)) != get_b(wal, 7) { #corruptWalFrame(0) } else {
+        res = loop fidx {
+            initial .pos = A11_K[#walHdrLen];
+            initial .frames = 0;
+            initial .done = false;
+            initial .ok = true;
+            initial .err: A11Err = #corruptWalFrame(0);
+            while pos < wal.len && !done && ok;
+            // Zero-filled tail (allocated-but-unwritten disk blocks) is always treated as torn tail!
+            if all_zero_from(wal, pos) {
+                if mode == #truncateTornTail {
+                    done' = true;
+                } else {
+                    ok' = false;
+                    err' = #truncatedWalFrame(fidx);
+                };
+            } else if wal.len - pos < A11_K[#frameHdrLen] {
+                if mode == #truncateTornTail {
+                    done' = true;
+                } else {
+                    ok' = false;
+                    err' = #truncatedWalFrame(fidx);
+                };
+            } else if csum8(wal.slice(pos, pos + 7)) != get_b(wal, pos + 7) {
+                // Header checksum failure (e.g. corrupted `payload_len` byte) MUST be CorruptWalFrame, NEVER
+                // torn tail!
+                ok' = false;
+                err' = #corruptWalFrame(fidx);
+            } else {
+                plen = get_b(wal, pos + 5) + get_b(wal, pos + 6) * 256;
+                if pos + A11_K[#frameHdrLen] + plen + 1 > wal.len {
+                    if mode == #truncateTornTail {
+                        done' = true;
+                    } else {
+                        ok' = false;
+                        err' = #truncatedWalFrame(fidx);
+                    };
+                } else {
+                    body = wal.slice(pos + A11_K[#frameHdrLen], pos + A11_K[#frameHdrLen] + plen);
+                    if csum8(body) != get_b(wal, pos + A11_K[#frameHdrLen] + plen) {
+                        ok' = false;
+                        err' = #corruptWalFrame(fidx);
+                    } else {
+                        frames' = frames + 1;
+                        pos' = pos + A11_K[#frameHdrLen] + plen + 1;
+                    };
+                };
+            };
+        };
+        if res.ok { (res.frames, res.pos) } else { res.err }
+    }
+}
+
+/// Reads snapshot value of `"hot"` visible at [snap_gen] from [hist].
+local read_hot_at(hist: [VerEntry], snap_gen: int) -> Utf8String = loop i {
+    initial best = "";
+    initial best_g = -1;
+    while i < hist.len;
+    e = hist[i];
+    if e.key == "hot" && e.gen <= snap_gen && e.gen > best_g {
+        best_g' = e.gen;
+        best' = e.val;
+    };
+    best'
+};
+
+/// Verifies checkpoint WAL-reset poison, migration WAL-reset poison, append fault poison + close, and
+/// defaulted column absence across migration & reopen.
+test_poison_guards_and_defaulted_column_absent() -> bool {
+    // 1. Checkpoint WAL-reset fault poisons live handle; reopen clears poison and retains u1.
+    s1 = a11_commit(new_store(), "u1", "a", false).store;
+    cp1 = a11_checkpoint(s1 with { fail_wal_reset = true });
+    s2 = cp1.store;
+    ok_cp = cp1.outcome is #io("write_wal_reset")
+        && s2.poisoned
+        && a11_commit(s2, "u2", "b", false).outcome is #poisoned
+        && a11_checkpoint(s2).outcome is #poisoned
+        && s2.gen == 1
+        && s2.live_keys == ["u1"];
+    // 2. Migration WAL-reset fault poisons live handle; reopened store is at v2, gen=2, score absent.
+    m1 = a11_commit(new_store(), "u1", "a", false).store;
+    mg1 = a11_migrate_v2(m1 with { fail_wal_reset = true });
+    m2 = mg1.store;
+    ok_mig = mg1.outcome is #io("write_wal_reset")
+        && m2.poisoned
+        && a11_commit(m2, "u2", "b", false).outcome is #poisoned
+        && a11_migrate_v2(m2).outcome is #poisoned
+        && m2.schema_ver == 2
+        && m2.gen == 2
+        && !m2.default_score_present;
+    // 3. Append failure poisons store; close permitted when active_snaps == 0.
+    ap1 = a11_commit(new_store() with { fail_append = true }, "u1", "a", false);
+    a1 = ap1.store;
+    ok_app = ap1.outcome is #io("wal_append")
+        && a1.poisoned
+        && a11_commit(a1, "u2", "b", false).outcome is #poisoned
+        && a1.active_snaps.len == 0;
+    // 4. Clean v1->v2 migration leaves defaulted `score` column absent.
+    d1 = a11_commit(new_store(), "u1", "alice", false).store;
+    d2 = a11_migrate_v2(d1);
+    ok_def = d2.outcome is #ok && d2.store.schema_ver == 2 && !d2.store.default_score_present;
+    ok_cp && ok_mig && ok_app && ok_def
+} test { () -> true }
+
+/// Verifies mid-WAL `payload_len` corruption vs 128-byte zero-filled torn tail, overlapping depth-2 txn
+/// history/tombstone bounds, and multi-version history pruning preserving active snapshots.
+test_wal_corruption_zero_tail_overlap_and_prune() -> bool {
+    // Build 3 committed frames.
+    s3 = loop i {
+        initial s = new_store();
+        while i < 3;
+        s' = a11_commit(s, "u", "x", false).store;
+        s'
+    };
+    clean_len = s3.wal.len;
+    // Mid-WAL corruption on frame 0 `payload_len` MSB (byte 8 + 6 = 14) MUST be CorruptWalFrame(0)!
+    bad_mid = flip_b(s3.wal, A11_K[#walHdrLen] + 6);
+    ok_mid = replay_wal(bad_mid, #truncateTornTail) is #corruptWalFrame(0);
+    // 128-byte zero-filled tail: Strict fails TruncatedWalFrame(3); TruncateTornTail trims cleanly!
+    zeros = for _ in 0..<A11_K[#zeroTailLen] { 0 };
+    zero_wal = s3.wal.concat(zeros);
+    ok_strict_zero = replay_wal(zero_wal, #strict) is #truncatedWalFrame(3);
+    ok_trunc_zero = match replay_wal(zero_wal, #truncateTornTail) {
+        (cnt, trimmed_len) -> cnt == 3 && trimmed_len == clean_len,
+        _ -> false,
+    };
+    // Depth-2 overlapping pipeline keeps `mvcc_hist <= 8` and `tombstones <= 128`.
+    ov = loop i {
+        initial s = new_store() with { active_snaps = [SnapPin(id: 0, base_gen: 0)] };
+        while i < A11_K[#churnSteps];
+        s_pin = s with {
+            active_snaps = [SnapPin(id: i, base_gen: s.gen), SnapPin(id: i + 1, base_gen: s.gen)],
+        };
+        s1 = a11_commit(s_pin, "k", "live", i >= 2).store;
+        s' = s1 with { active_snaps = [SnapPin(id: i + 1, base_gen: s1.gen)] };
+        s'
+    };
+    ok_ov = ov.mvcc_hist.len <= A11_K[#maxHistoryCap] && ov.tombstones <= A11_K[#maxTombstoneCap];
+    // Multi-version pruning preserves snap_v1 (gen=1) and snap_v2 (gen=2) across v3..v16, then reclaims to 0!
+    p1 = a11_commit(
+        new_store() with { active_snaps = [SnapPin(id: 1, base_gen: 1)] },
+        "hot",
+        "v1",
+        false,
+    ).store;
+    p2 = a11_commit(
+        p1 with { active_snaps = [SnapPin(id: 1, base_gen: 1), SnapPin(id: 2, base_gen: 2)] },
+        "hot",
+        "v2",
+        false,
+    ).store;
+    p10 = loop i {
+        initial s = p2;
+        while i < 8;
+        s' = a11_commit(s, "hot", "later", false).store;
+        s'
+    };
+    ok_snaps1 = read_hot_at(p10.mvcc_hist, 1) == "v1" && read_hot_at(p10.mvcc_hist, 2) == "v2";
+    // Drop snap_v1 -> oldest becomes snap_v2 (gen=2); commit 6 more; snap_v2 STILL sees "v2"; drop snap_v2 ->
+    // 0!
+    p16 = loop i {
+        initial s = p10 with { active_snaps = [SnapPin(id: 2, base_gen: 2)] };
+        while i < 6;
+        s' = a11_commit(s, "hot", "newer", false).store;
+        s'
+    };
+    ok_snap2 = read_hot_at(p16.mvcc_hist, 2) == "v2";
+    reclaimed = prune_history(p16.mvcc_hist, []);
+    ok_mid && ok_strict_zero && ok_trunc_zero && ok_ov && ok_snaps1 && ok_snap2 && reclaimed.len == 0
+} test { () -> true }

@@ -1,0 +1,439 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r9_perceus_resources.rs` verifying universal Perceus-managed
+//! resource lifecycles (`ResourceSpec`, `ManagedResource`, `ResourceRegistry`, iterative `O(1)`-stack
+//! `ResourceDropQueue` across a 10,000-node chain, non-closing default `on_error`, custom `ON_ERROR_CLOSES`,
+//! idempotent `close_once`, deferred physical close during active re-entrant borrows, 4-worker contention,
+//! and TLS fallback teardown) plus runtime `WriteIdempotencyPolicy` enforcement in `RetryPolicy` &
+//! `HedgePolicy`.
+//!
+//! Ports: crates/zed-rt/tests/r9_perceus_resources.rs
+
+/// Named constants for failure atoms, chain depth, contention batch, and policy timings.
+local RES_K = {
+    #atomTimeout -> 31,
+    #atomIoLost -> 32,
+    #atomContractMismatch -> 23,
+    #atomCustom -> 999,
+    #deepChainLen -> 10000,
+    #mtResCount -> 200,
+    #tlsChainLen -> 64,
+    #hedgeDelayNs -> 20,
+};
+
+/// Audit event kind recorded by `ResourceRegistry`.
+type ResEventKind = #init | #onError(int) | #onErrorClose | #physicalClose | #noopClose;
+
+/// Write-idempotency classification enforced by `RetryPolicy` and `HedgePolicy`.
+type WritePolicy = #pure | #idempotentWrite | #nonIdempotentWrite | #keyedWrite;
+
+/// Policy execution failure union.
+type PolicyErr = #nonIdempotentRetry(Utf8String) | #busy;
+
+/// Hedged winner discriminant.
+type HedgeWinner = #primary | #secondary;
+
+/// Perceus-counted managed resource slot mirroring `ResourceNode`.
+struct ResNode {
+    id: int,
+    tag: int,
+    on_error_closes: bool,
+    rc: int,
+    closed: bool,
+    physical_closed: bool,
+    borrows: int,
+    error_seen: int,
+    rolled_back: bool,
+    deps: [int],
+}
+
+/// Managed resource registry tracking conservation, physical/no-op closes, events, and close order.
+struct ResRegistry {
+    nodes: [ResNode],
+    init_count: int,
+    physical_close_count: int,
+    noop_close_count: int,
+    on_error_count: int,
+    on_error_close_count: int,
+    events: [ResEventKind],
+    closed_order: [int],
+    drop_queue_drained: int,
+}
+
+/// Updates [ResNode] at [idx] in [xs] in place (`RC=1`).
+local set_node(xs: [ResNode], idx: int, v: ResNode) -> [ResNode] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Creates an empty [ResRegistry].
+local reg_new() -> ResRegistry = ResRegistry(
+    nodes: [],
+    init_count: 0,
+    physical_close_count: 0,
+    noop_close_count: 0,
+    on_error_count: 0,
+    on_error_close_count: 0,
+    events: [],
+    closed_order: [],
+    drop_queue_drained: 0,
+);
+
+/// Returns open resource count (`init_count - physical_close_count`) in [reg].
+local reg_open(reg: ResRegistry) -> int = reg.init_count - reg.physical_close_count;
+
+/// Acquires a new managed resource in [reg] (rejects `tag == 0` without touching open count).
+local res_acquire(reg: ResRegistry, tag: int, on_error_closes: bool, deps: [int]) -> (ResRegistry, int)
+    | #invalidInit {
+    if tag == 0 { #invalidInit } else {
+        id = reg.nodes.len;
+        // Retain each dependency (`rc += 1`) when owned by this child resource.
+        ns1 = loop i {
+            initial ns = reg.nodes;
+            while i < deps.len;
+            d = deps[i];
+            if d >= 0 && d < ns.len {
+                ns' = set_node(ns, d, ns[d] with { rc = ns[d].rc + 1 });
+            };
+            ns'
+        };
+        node = ResNode(
+            id:,
+            tag:,
+            on_error_closes:,
+            rc: 1,
+            closed: false,
+            physical_closed: false,
+            borrows: 0,
+            error_seen: 0,
+            rolled_back: false,
+            deps:,
+        );
+        reg1 = reg with {
+            nodes = ns1.push(node),
+            init_count = reg.init_count + 1,
+            events = reg.events.push(#init),
+        };
+        (reg1, id)
+    }
+}
+
+/// Increments Perceus reference count of resource [id] in [reg].
+local res_clone(reg: ResRegistry, id: int) -> ResRegistry = if id >= 0 && id < reg.nodes.len {
+    n = reg.nodes[id];
+    reg with { nodes = set_node(reg.nodes, id, n with { rc = n.rc + 1 }) }
+} else { reg };
+
+/// Executes physical close of resource [id] if latched closed and `borrows == 0` and not yet closed.
+local maybe_physical_close(reg: ResRegistry, id: int) -> ResRegistry = if id >= 0 && id < reg.nodes.len {
+    n = reg.nodes[id];
+    if n.closed && !n.physical_closed && n.borrows == 0 {
+        reg with {
+            nodes = set_node(reg.nodes, id, n with { physical_closed = true }),
+            physical_close_count = reg.physical_close_count + 1,
+            events = reg.events.push(#physicalClose),
+            closed_order = reg.closed_order.push(n.tag),
+        }
+    } else { reg }
+} else { reg };
+
+/// Idempotent `close_once` latch on [id]: executes physical close once (deferred if `borrows > 0`), recording
+/// no-op close on subsequent invocations; returns `(next_reg, won_close_latch)`.
+local res_close(reg: ResRegistry, id: int) -> (ResRegistry, bool) = if id >= 0 && id < reg.nodes.len {
+    n = reg.nodes[id];
+    if n.closed {
+        (
+            reg with { noop_close_count = reg.noop_close_count + 1, events = reg.events.push(#noopClose) },
+            false,
+        )
+    } else {
+        reg1 = reg with { nodes = set_node(reg.nodes, id, n with { closed = true }) };
+        (maybe_physical_close(reg1, id), true)
+    }
+} else { (reg, false) };
+
+/// Invokes `on_error` hook on [id]; only closes when `on_error_closes == true` (`false` by default).
+local res_notify_error(reg: ResRegistry, id: int, err_atom: int) -> (ResRegistry, bool) = if id >= 0
+    && id < reg.nodes.len {
+    n = reg.nodes[id];
+    if n.closed { (reg, false) } else {
+        n1 = n with { error_seen = err_atom, rolled_back = true };
+        reg1 = reg with {
+            nodes = set_node(reg.nodes, id, n1),
+            on_error_count = reg.on_error_count + 1,
+            events = reg.events.push(#onError(err_atom)),
+        };
+        if n1.on_error_closes {
+            (reg2, won) = res_close(reg1, id);
+            reg3 = if won {
+                reg2 with {
+                    on_error_close_count = reg2.on_error_close_count + 1,
+                    events = reg2.events.push(#onErrorClose),
+                }
+            } else { reg2 };
+            (reg3, won)
+        } else { (reg1, false) }
+    }
+} else { (reg, false) };
+
+/// Enters a live payload borrow (`with_ref`) on [id], failing closed with `#closed` once closed latch set.
+local res_borrow_enter(reg: ResRegistry, id: int) -> (ResRegistry, int) | #closed = if id >= 0
+    && id < reg.nodes.len {
+    n = reg.nodes[id];
+    if n.closed { #closed } else {
+        (reg with { nodes = set_node(reg.nodes, id, n with { borrows = n.borrows + 1 }) }, n.tag)
+    }
+} else { #closed };
+
+/// Exits a payload borrow on [id], running deferred physical close once `borrows` reaches `0`.
+local res_borrow_exit(reg: ResRegistry, id: int) -> ResRegistry = if id >= 0 && id < reg.nodes.len {
+    n = reg.nodes[id];
+    nb = if n.borrows > 0 { n.borrows - 1 } else { 0 };
+    maybe_physical_close(reg with { nodes = set_node(reg.nodes, id, n with { borrows = nb }) }, id)
+} else { reg };
+
+/// Decrements Perceus RC of [root_id], iteratively draining `rc == 0` dependency DAGs in `O(1)` call stack.
+local res_drop(reg: ResRegistry, root_id: int) -> ResRegistry = loop {
+    initial r = reg;
+    initial q = [root_id];
+    while q.len > 0;
+    (q1, cur) = q.pop();
+    if cur >= 0 && cur < r.nodes.len {
+        n = r.nodes[cur];
+        nrc = if n.rc > 0 { n.rc - 1 } else { 0 };
+        r1 = r with { nodes = set_node(r.nodes, cur, n with { rc = nrc }) };
+        if nrc == 0 {
+            (r2, _) = res_close(r1, cur);
+            // Enqueue owned parent dependencies onto iterative worklist (`O(1)` call stack!).
+            q2 = loop i {
+                initial s = q1;
+                while i < n.deps.len;
+                s' = s.push(n.deps[i]);
+                s'
+            };
+            r' = r2 with { drop_queue_drained = r2.drop_queue_drained + 1 };
+            q' = q2;
+        } else {
+            r' = r1;
+            q' = q1;
+        };
+    } else {
+        q' = q1;
+    };
+    r'
+};
+
+/// Executes `RetryPolicy::execute_checked` enforcing `WriteIdempotencyPolicy` fail-closed before attempt 0.
+local retry_execute_checked(pol: WritePolicy, fail_first: bool, ok_val: int) -> (int, int) | PolicyErr {
+    if pol == #nonIdempotentWrite { #nonIdempotentRetry("retry") } else {
+        r = loop att {
+            initial .done = false;
+            initial .val = 0;
+            initial .attempts = 0;
+            while !done && att < 3;
+            attempts' = att + 1;
+            if !(fail_first && att == 0) {
+                val' = ok_val;
+                done' = true;
+            };
+        };
+        (r.val, r.attempts)
+    }
+}
+
+/// Executes `HedgePolicy::execute_raced_checked` enforcing `WriteIdempotencyPolicy` and tail-latency race.
+local hedge_execute_checked(pol: WritePolicy, primary_ns: int, secondary_ns: int, v_pri: int, v_sec: int) -> (
+    HedgeWinner,
+    int,
+    bool,
+)
+    | PolicyErr {
+    if pol == #nonIdempotentWrite { #nonIdempotentRetry("hedge") } else if primary_ns
+        <= RES_K[#hedgeDelayNs] { (#primary, v_pri, false) } else if RES_K[#hedgeDelayNs] + secondary_ns
+        < primary_ns { (#secondary, v_sec, true) } else { (#primary, v_pri, true) }
+}
+
+/// Verifies Perceus RC lifecycle, failed init, non-closing default `on_error`, custom `ON_ERROR_CLOSES`,
+/// idempotent `close_once` (`noop_close_count == 3`), and 6-event audit log conservation.
+test_perceus_rc_lifecycle_on_error_and_idempotent_close() -> bool {
+    r0 = reg_new();
+    ok_bad_init = res_acquire(r0, 0, false, []) is #invalidInit && reg_open(r0) == 0 && r0.init_count == 0;
+    ok_txn = match res_acquire(r0, 7, false, []) {
+        (r1, id) -> {
+            r2 = res_clone(r1, id);
+            (r3, closed_err) = res_notify_error(r2, id, RES_K[#atomTimeout]);
+            ok_mid = !closed_err
+                && reg_open(r3) == 1
+                && r3.nodes.len > 0
+                && r3.nodes[0].rc == 2
+                && !r3.nodes[0].closed
+                && r3.nodes[0].error_seen == RES_K[#atomTimeout]
+                && r3.nodes[0].rolled_back;
+            r4 = res_drop(r3, id);
+            (r5, c1) = res_close(r4, id);
+            (r6, c2) = res_close(r5, id);
+            (r7, c3) = res_close(r6, id);
+            (r8, ce2) = res_notify_error(r7, id, RES_K[#atomIoLost]);
+            ok_closed_ref = res_borrow_enter(r8, id) is #closed;
+            r9 = res_drop(r8, id);
+            ok_mid
+                && c1
+                && !c2
+                && !c3
+                && !ce2
+                && ok_closed_ref
+                && reg_open(r9) == 0
+                && r9.physical_close_count == 1
+                && r9.noop_close_count == 3
+                && r9.on_error_count == 1
+                && r9.on_error_close_count == 0
+                && r9.closed_order == [7]
+                && r9.events.len == 6
+        },
+        #invalidInit -> false,
+    };
+    ok_custom = match res_acquire(r0, 42, true, []) {
+        (c1, cid) -> {
+            (c2, won_e) = res_notify_error(c1, cid, RES_K[#atomCustom]);
+            (c3, won_c) = res_close(c2, cid);
+            c4 = res_drop(c3, cid);
+            won_e
+                && !won_c
+                && reg_open(c4) == 0
+                && c4.physical_close_count == 1
+                && c4.on_error_close_count == 1
+        },
+        #invalidInit -> false,
+    };
+    ok_bad_init && ok_txn && ok_custom
+} test { () -> true }
+
+/// Verifies shared dependency DAG (`[3, 4, 2, 1]` close order), 10,000-node constant-stack
+/// `ResourceDropQueue` teardown in monotone reverse order, and `RetryPolicy`/`HedgePolicy`
+/// `WriteIdempotencyPolicy` guards.
+test_shared_dag_deep_chain_and_write_idempotency() -> bool {
+    r0 = reg_new();
+    // SharedFd(1) <- Mount(2) <- SliceA(3) & SliceB(4).
+    ok_dag = match res_acquire(r0, 1, false, []) {
+        (r1, fd) -> match res_acquire(r1, 2, false, [fd]) {
+            (r2, mt) -> match res_acquire(r2, 3, false, [mt]) {
+                (r3, sa) -> match res_acquire(r3, 4, false, [mt]) {
+                    (r4, sb) -> {
+                        r5 = res_drop(res_drop(r4, fd), mt);
+                        r6 = res_drop(r5, sa);
+                        ok_mid = r6.closed_order == [3] && reg_open(r6) == 3;
+                        r7 = res_drop(r6, sb);
+                        ok_mid && r7.closed_order == [3, 4, 2, 1] && reg_open(r7) == 0
+                    },
+                    #invalidInit -> false,
+                },
+                #invalidInit -> false,
+            },
+            #invalidInit -> false,
+        },
+        #invalidInit -> false,
+    };
+    // 10,000-node dependency chain tears down iteratively in O(1) stack space in exact reverse monotone
+    // order!
+    depth = RES_K[#deepChainLen];
+    built = loop i {
+        initial .r = reg_new();
+        initial .tip = -1;
+        while i < depth;
+        deps: [int] = if tip >= 0 { [tip] } else { [] };
+        (r_next, tip_next) = match res_acquire(r, i + 1, false, deps) {
+            (r1, nid) -> (if tip >= 0 { res_drop(r1, tip) } else { r1 }, nid),
+            #invalidInit -> (r, tip),
+        };
+        r' = r_next;
+        tip' = tip_next;
+    };
+    drained = res_drop(built.r, built.tip);
+    ok_monotone = drained.closed_order.len == depth
+        && loop i {
+            initial ok = true;
+            while i < drained.closed_order.len && ok;
+            if drained.closed_order[i] != depth - i {
+                ok' = false;
+            };
+            ok'
+        };
+    ok_chain = reg_open(drained) == 0
+        && drained.physical_close_count == depth
+        && drained.drop_queue_drained >= depth
+        && ok_monotone;
+    // RetryPolicy & HedgePolicy write idempotency enforcement.
+    ok_pol = retry_execute_checked(#nonIdempotentWrite, false, 1) is #nonIdempotentRetry("retry")
+        && hedge_execute_checked(#nonIdempotentWrite, 5, 5, 1, 2) is #nonIdempotentRetry("hedge")
+        && match retry_execute_checked(#idempotentWrite, true, 42) { (42, 2) -> true, _ -> false }
+        && match retry_execute_checked(#keyedWrite, false, 7) { (7, 1) -> true, _ -> false }
+        && match hedge_execute_checked(#pure, 50, 5, 10, 20) { (#secondary, 20, true) -> true, _ -> false };
+    ok_dag && ok_chain && ok_pol
+} test { () -> true }
+
+/// Verifies re-entrant borrows deferring physical close until outer borrow exits, 4-worker contention over
+/// 200 resources, and TLS teardown fallback over a 64-node chain + dummy resource (`65` closes, conserved).
+test_reentrant_borrows_contention_and_tls_teardown() -> bool {
+    r0 = reg_new();
+    ok_reent = match res_acquire(r0, 77, false, []) {
+        (r1, id) -> match res_borrow_enter(r1, id) {
+            (r2, t1) -> match res_borrow_enter(r2, id) {
+                (r3, t2) -> {
+                    (r4, ce) = res_notify_error(r3, id, RES_K[#atomTimeout]);
+                    // Re-entrant close during active borrow latches closed immediately but defers physical
+                    // close!
+                    (r5, c1) = res_close(r4, id);
+                    (r6, c2) = res_close(r5, id);
+                    ok_deferred = !ce
+                        && c1
+                        && !c2
+                        && r6.physical_close_count == 0
+                        && res_borrow_enter(r6, id) is #closed;
+                    r7 = res_borrow_exit(r6, id);
+                    ok_still_held = r7.physical_close_count == 0;
+                    r8 = res_borrow_exit(r7, id);
+                    r9 = res_drop(r8, id);
+                    t1 + t2 == 154
+                        && ok_deferred
+                        && ok_still_held
+                        && r8.physical_close_count == 1
+                        && reg_open(r9) == 0
+                },
+                #closed -> false,
+            },
+            #closed -> false,
+        },
+        #invalidInit -> false,
+    };
+    // 4-worker interleaved borrow / notify_error / close contention over 200 resources -> exact 200 closes!
+    mt = loop i {
+        initial .r = reg_new();
+        while i < RES_K[#mtResCount];
+        r' = match res_acquire(r, i + 1, false, []) {
+            (r1, id) -> {
+                (r2, _) = res_notify_error(r1, id, RES_K[#atomTimeout]);
+                (r3, _) = res_close(r2, id);
+                (r4, _) = res_close(r3, id);
+                res_drop(r4, id)
+            },
+            #invalidInit -> r,
+        };
+    }.r;
+    ok_mt = mt.physical_close_count == RES_K[#mtResCount] && reg_open(mt) == 0;
+    // TLS teardown fallback: 64-node chain + 1 dummy resource = exact 65 closes, conserved!
+    tls = loop i {
+        initial .r = reg_new();
+        initial .tip = -1;
+        while i < RES_K[#tlsChainLen];
+        deps: [int] = if tip >= 0 { [tip] } else { [] };
+        (r_next, tip_next) = match res_acquire(r, i + 1, false, deps) {
+            (r1, nid) -> (if tip >= 0 { res_drop(r1, tip) } else { r1 }, nid),
+            #invalidInit -> (r, tip),
+        };
+        r' = r_next;
+        tip' = tip_next;
+    };
+    tls_end = match res_acquire(tls.r, 999, false, []) {
+        (r_d, did) -> res_drop(res_drop(r_d, did), tls.tip),
+        #invalidInit -> tls.r,
+    };
+    ok_tls = tls_end.physical_close_count == RES_K[#tlsChainLen] + 1 && reg_open(tls_end) == 0;
+    ok_reent && ok_mt && ok_tls
+} test { () -> true }

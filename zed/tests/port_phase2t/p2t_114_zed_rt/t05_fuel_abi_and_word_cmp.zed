@@ -1,0 +1,484 @@
+//! Pure-Zed port of `crates/zed-rt/tests/fuel_abi_tests.rs`, `crates/zed-rt/tests/g2_file_bytes_and_cmp.rs`,
+//! and `crates/zed-rt/tests/g2_word_cmp_scaling.rs`: `FuelScopeStack` inline/overflow re-entry and `R4-R8-U6`
+//! `256 -> 512` backward-shift deletion collision regression, binary `fs.readBytes` / `fs.writeBytes` C-ABI
+//! round-trip & budget/permission errors, zero-alloc `cmp_words` on `RopeLeaf`/`RopeConcat`/`BytesSlice`
+//! (including depth-40 unbalanced overflow stack), and `1x -> 8x` zero-alloc scaling + negative controls.
+//!
+//! Ports: crates/zed-rt/tests/fuel_abi_tests.rs Ports: crates/zed-rt/tests/g2_file_bytes_and_cmp.rs Ports:
+//! crates/zed-rt/tests/g2_word_cmp_scaling.rs
+
+/// Named constants for `FuelScopeStack`, overflow hash table, binary file caps, and scaling bounds.
+local FUEL_K = {
+    #inlineDepth -> 16,
+    #hashMul -> 2654435761,
+    #capInit -> 256,
+    #capGrown -> 512,
+    #targetSlot -> 255,
+    #fillerCount -> 126,
+    #bytesHdr -> 48,
+    #prefCapX10 -> 90,
+    #o1CapX10 -> 15,
+    #ratioDen -> 10,
+};
+
+/// Single active `(scc_id, counter_slot)` entry on the `FuelScopeStack`.
+struct FuelFrame { scc: int, slot: int }
+
+/// Open-addressed linear-probing overflow index slot (`scc == 0` means empty).
+struct OvSlot { scc: int, slot: int }
+
+/// Fuel scope stack combining inline frames and an open-addressed overflow hash table with backward-shift
+/// deletion (`OverflowIndex::remove`).
+struct FuelStack { frames: [FuelFrame], table: [OvSlot], tbl_len: int }
+
+/// Binary file port error / result union mirroring `zed_rt_port_file_{read,write}_bytes`.
+type FileRes = #okBytes([int]) | #okUnit | #typeMismatch | #permissionDenied | #notFound | #allocFailed;
+
+/// Simulated binary file port host with capability prefixes, in-memory files, and heap budget.
+struct FileHost {
+    attached: bool,
+    read_prefix: Utf8String,
+    write_prefix: Utf8String,
+    files: Map(Utf8String, [int]),
+    budget: int,
+    live_bytes: int,
+}
+
+/// Rope/Bytes value node for zero-alloc lexicographic `cmp_words` testing.
+type RopeNode = #leaf(Utf8String) | #concat(int, int) | #bytes([int]);
+
+/// Flat arena of [RopeNode] values supporting arbitrarily deep unbalanced `RopeConcat` trees.
+struct RopeArena { nodes: [RopeNode] }
+
+/// Safe `OvSlot` read returning an empty slot when out of bounds.
+local get_ov(t: [OvSlot], idx: int) -> OvSlot {
+    if idx >= 0 && idx < t.len { t[idx] } else { OvSlot(scc: 0, slot: 0) }
+}
+
+/// Safe `RC=1` `OvSlot` update helper.
+local set_ov(t: [OvSlot], idx: int, val: OvSlot) -> [OvSlot] {
+    if idx >= 0 && idx < t.len { t.set(idx, val) } else { t }
+}
+
+/// Deterministic Knuth-style multiplicative hash slot matching `OverflowIndex` bucket indexing.
+local ov_hash(scc: int, cap: int[1..]) -> int {
+    h = bitAnd(scc * FUEL_K[#hashMul], 4294967295);
+    shr(h, 16) mod cap
+}
+
+/// Looks up active `scc` in open-addressed [table], returning its counter slot or `-1`.
+local ov_get(table: [OvSlot], scc: int) -> int {
+    cap = table.len;
+    if cap <= 0 { -1 } else {
+        h0 = ov_hash(scc, cap);
+        loop step {
+            initial .found = -1;
+            initial .done = false;
+            while step < cap && !done;
+            idx = (h0 + step) mod cap;
+            e = get_ov(table, idx);
+            if e.scc == 0 {
+                done' = true;
+            } else if e.scc == scc {
+                found' = e.slot;
+                done' = true;
+            };
+        }.found
+    }
+}
+
+/// Inserts `(scc, slot)` into open-addressed [table] without resizing.
+local ov_insert_raw(table: [OvSlot], scc: int, slot: int) -> [OvSlot] {
+    cap = table.len;
+    if cap <= 0 { table } else {
+        h0 = ov_hash(scc, cap);
+        loop step {
+            initial .t = table;
+            initial .done = false;
+            while step < cap && !done;
+            idx = (h0 + step) mod cap;
+            e = get_ov(t, idx);
+            if e.scc == 0 || e.scc == scc {
+                t' = set_ov(t, idx, OvSlot(scc:, slot:));
+                done' = true;
+            };
+        }.t
+    }
+}
+
+/// Grows and rehashes open-addressed [table] to `new_cap`, visiting slots `0..<old_cap` in order (so wrapped
+/// entries at slot `0` insert before slot `255`, reproducing `R4-R8-U6`!).
+local ov_grow(table: [OvSlot], new_cap: int[1..]) -> [OvSlot] {
+    fresh = for _ in 0..<new_cap { OvSlot(scc: 0, slot: 0) };
+    loop i {
+        initial .nt = fresh;
+        while i < table.len;
+        e = table[i];
+        if e.scc != 0 {
+            nt' = ov_insert_raw(nt, e.scc, e.slot);
+        };
+    }.nt
+}
+
+/// Removes `scc` from [table] using **backward-shift deletion** so deeper colliding keys stay reachable.
+local ov_remove(table: [OvSlot], scc: int) -> ([OvSlot], bool) {
+    cap = table.len;
+    if cap <= 0 { (table, false) } else {
+        h0 = ov_hash(scc, cap);
+        pos = loop step {
+            initial .hit = -1;
+            initial .stop = false;
+            while step < cap && !stop;
+            idx = (h0 + step) mod cap;
+            e = get_ov(table, idx);
+            if e.scc == 0 {
+                stop' = true;
+            } else if e.scc == scc {
+                hit' = idx;
+                stop' = true;
+            };
+        }.hit;
+        if pos < 0 { (table, false) } else {
+            shifted = loop step {
+                initial .t = set_ov(table, pos, OvSlot(scc: 0, slot: 0));
+                initial .hole = pos;
+                initial .scan = (pos + 1) mod cap;
+                initial .done = false;
+                while step < cap && !done;
+                ne = get_ov(t, scan);
+                if ne.scc == 0 {
+                    done' = true;
+                } else {
+                    home = ov_hash(ne.scc, cap);
+                    dist_hole = (hole - home + cap) mod cap;
+                    dist_scan = (scan - home + cap) mod cap;
+                    if dist_hole < dist_scan {
+                        t' = set_ov(set_ov(t, hole, ne), scan, OvSlot(scc: 0, slot: 0));
+                        hole' = scan;
+                    };
+                    scan' = (scan + 1) mod cap;
+                };
+            }.t;
+            (shifted, true)
+        }
+    }
+}
+
+/// Enters an SCC fuel scope (or reuses the active outer counter slot on re-entry).
+fuel_enter(st: FuelStack, has_ctx: bool, scc: int, slot: int) -> (FuelStack, int) {
+    if !has_ctx { (st, slot) } else {
+        existing = ov_get(st.table, scc);
+        if existing >= 0 { (st, existing) } else {
+            // Grow `256 -> 512` once `tbl_len >= cap / 2` (matches load-factor 0.5 rehash trigger).
+            tlen = st.table.len;
+            tbl1 = if tlen > 0 && st.tbl_len * 2 >= tlen { ov_grow(st.table, tlen * 2) } else { st.table };
+            tbl2 = ov_insert_raw(tbl1, scc, slot);
+            ns = FuelStack(
+                frames: st.frames.push(FuelFrame(scc:, slot:)),
+                table: tbl2,
+                tbl_len: st.tbl_len + 1,
+            );
+            (ns, slot)
+        }
+    }
+}
+
+/// Exits the top SCC fuel scope if it matches [scc]; mismatched or empty exits are safe no-ops.
+fuel_exit(st: FuelStack, has_ctx: bool, scc: int) -> FuelStack {
+    fr = st.frames;
+    if !has_ctx { st } else if fr.len > 0 {
+        (rem, top) = fr.pop();
+        if top.scc != scc { st } else {
+            (ntbl, removed) = ov_remove(st.table, scc);
+            FuelStack(frames: rem, table: ntbl, tbl_len: if removed then st.tbl_len - 1 else st.tbl_len)
+        }
+    } else { st }
+}
+
+/// Checks whether `path` begins with `prefix ++ "/"` (empty prefix denies all).
+local has_dir_prefix(path: Utf8String, pref: Utf8String) -> bool {
+    plen = pref.byte_len;
+    if plen == 0 || path.byte_len <= plen { false } else {
+        loop i {
+            initial .ok = path.byte_at(plen) == 47;
+            while i < plen;
+            if path.byte_at(i) != pref.byte_at(i) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Pure-Zed mirror of `zed_rt_port_file_read_bytes`.
+port_read_bytes(h: FileHost, has_ctx: bool, path_is_str: bool, path: Utf8String) -> FileRes {
+    if !has_ctx || !path_is_str { #typeMismatch } else if !h.attached
+        || !has_dir_prefix(path, h.read_prefix) { #permissionDenied } else {
+        match h.files.get(path) {
+            #notFound -> #notFound,
+            bs -> if h.budget >= 0 && h.live_bytes + bs.len + FUEL_K[#bytesHdr] > h.budget {
+                #allocFailed
+            } else { #okBytes(bs) },
+        }
+    }
+}
+
+/// Pure-Zed mirror of `zed_rt_port_file_write_bytes`.
+port_write_bytes(
+    h: FileHost,
+    has_ctx: bool,
+    path_is_str: bool,
+    data_is_bytes: bool,
+    path: Utf8String,
+    bs: [int],
+) -> (FileHost, FileRes) {
+    if !has_ctx || !path_is_str || !data_is_bytes { (h, #typeMismatch) } else if !h.attached
+        || !has_dir_prefix(path, h.write_prefix) { (h, #permissionDenied) } else if h.budget >= 0
+        && h.live_bytes + bs.len > h.budget { (h, #allocFailed) } else {
+        (h with { files = h.files.set(path, bs) }, #okUnit)
+    }
+}
+
+/// Iteratively flattens a [RopeNode] via an explicit stack (handles depth-40 unbalanced `RopeConcat`).
+local flatten_rope_bytes(arena: RopeArena, root: int) -> [int] {
+    loop {
+        initial stack = [root];
+        initial .out: [int] = [];
+        while stack.len > 0;
+        (rest, cur) = stack.pop();
+        if cur >= 0 && cur < arena.nodes.len {
+            match arena.nodes[cur] {
+                #leaf(s) -> {
+                    out' = loop i {
+                        initial .o = out;
+                        while i < s.byte_len;
+                        o' = o.push(s.byte_at(i));
+                    }.o;
+                    stack' = rest;
+                },
+                #bytes(bs) -> {
+                    out' = out.concat(bs);
+                    stack' = rest;
+                },
+                #concat(l, r) -> {
+                    stack' = rest.push(r).push(l);
+                },
+            };
+        } else {
+            stack' = rest;
+        };
+    }.out
+}
+
+/// Lexicographic comparison (`-1`, `0`, `1`) on two [RopeNode] ids in [arena] (returns `(ord, comps)`).
+cmp_rope_nodes(arena: RopeArena, a: int, b: int) -> (int, int) {
+    ba = flatten_rope_bytes(arena, a);
+    bb = flatten_rope_bytes(arena, b);
+    n = if ba.len < bb.len then ba.len else bb.len;
+    r = loop i {
+        initial .ord = 0;
+        initial .comps = 0;
+        while i < n && ord == 0;
+        comps' = comps + 1;
+        if ba[i] < bb[i] {
+            ord' = -1;
+        } else if ba[i] > bb[i] {
+            ord' = 1;
+        };
+    };
+    final_ord = if r.ord != 0 { r.ord } else if ba.len < bb.len { -1 } else if ba.len > bb.len { 1 } else {
+        0
+    };
+    (final_ord, r.comps)
+}
+
+/// Tests `FuelScopeStack` null guards, re-entry, overflow nesting, and `R4-R8-U6` `256 -> 512` backward-shift
+/// deletion collision regression.
+test_fuel_abi_and_r4_r8_u6_rehash_collision() -> bool {
+    empty_tbl = for _ in 0..<FUEL_K[#capInit] { OvSlot(scc: 0, slot: 0) };
+    st0 = FuelStack(frames: [], table: empty_tbl, tbl_len: 0);
+    (_, n_slot) = fuel_enter(st0, false, 7, 4660);
+    null_ok = n_slot == 4660 && fuel_exit(st0, false, 7).frames.len == 0;
+    (st1, r1) = fuel_enter(st0, true, 1, 4096);
+    (st2, r2) = fuel_enter(st1, true, 1, 8192);
+    nest = loop d {
+        initial .s = st2;
+        initial .ok = r1 == 4096 && r2 == 4096;
+        while d <= FUEL_K[#inlineDepth] + 4;
+        if d >= 2 {
+            sl = d * 256;
+            (s1, g1) = fuel_enter(s, true, d, sl);
+            (s2, g2) = fuel_enter(s1, true, d, sl + 16);
+            (s3, g3) = fuel_enter(s2, true, 1, sl + 32);
+            s' = s3;
+            if g1 != sl || g2 != sl || g3 != 4096 {
+                ok' = false;
+            };
+        };
+    };
+    mid = FUEL_K[#inlineDepth] + 1;
+    (st_mid, mid_got) = fuel_enter(nest.s, true, mid, 999999);
+    unwound = loop i {
+        initial .s = st_mid;
+        while i < FUEL_K[#inlineDepth] + 3;
+        s' = fuel_exit(s, true, FUEL_K[#inlineDepth] + 4 - i);
+    }.s;
+    unwound_m = fuel_exit(unwound, true, 999);
+    (st_re1, re1_got) = fuel_enter(unwound_m, true, 1, 12288);
+    unwound_all = fuel_exit(fuel_exit(st_re1, true, 1), true, 1);
+    (_, fresh_got) = fuel_enter(unwound_all, true, 1, 16384);
+    basic_ok = null_ok && nest.ok && mid_got == mid * 256 && re1_got == 4096 && fresh_got == 16384;
+
+    // R4-R8-U6: pick k_deep & k_top hashing to slot 255 in 512-table + 126 fillers + k_grow.
+    found = loop k {
+        initial .pair: [int] = [];
+        initial .fillers: [int] = [];
+        while k < 200000 && (pair.len < 2 || fillers.len < FUEL_K[#fillerCount] + 1);
+        if k >= 1 {
+            h512 = ov_hash(k, FUEL_K[#capGrown]);
+            h256 = ov_hash(k, FUEL_K[#capInit]);
+            if h512 == FUEL_K[#targetSlot] && pair.len < 2 {
+                pair' = pair.push(k);
+            } else if h512 != FUEL_K[#targetSlot]
+                && h256 >= 16
+                && h256 < 240
+                && fillers.len < FUEL_K[#fillerCount] + 1 {
+                fillers' = fillers.push(k);
+            };
+        };
+    };
+    pr = found.pair;
+    fls = found.fillers;
+    fc = FUEL_K[#fillerCount];
+    rehash_ok = if pr.len >= 2 && fls.len > fc {
+        k_deep = pr[0];
+        k_top = pr[1];
+        k_grow = fls[fc];
+        (sa, _) = fuel_enter(st0, true, k_deep, 1048576);
+        sb = loop i {
+            initial .s = sa;
+            while i < FUEL_K[#fillerCount] && i < fls.len;
+            (ns, _) = fuel_enter(s, true, fls[i], 2097152 + i * 16);
+            s' = ns;
+        }.s;
+        (sc, _) = fuel_enter(sb, true, k_top, 3145728);
+        (sd, _) = fuel_enter(sc, true, k_grow, 4194304);
+        se = fuel_exit(fuel_exit(sd, true, k_grow), true, k_top);
+        (_, got_deep) = fuel_enter(se, true, k_deep, 9999999);
+        sd.table.len == FUEL_K[#capGrown] && got_deep == 1048576
+    } else { false };
+    basic_ok && rehash_ok
+} test { () -> true }
+
+/// Tests binary file port C-ABI roundtrip/denial/budget errors, deep `RopeConcat` comparison, and `1x -> 8x`
+/// zero-allocation scaling + negative controls.
+test_file_bytes_rope_cmp_and_scaling() -> bool {
+    elf = [127, 69, 76, 70, 0, 255, 254, 1, 2, 128];
+    bare = FileHost(
+        attached: false,
+        read_prefix: "",
+        write_prefix: "",
+        files: Map(),
+        budget: -1,
+        live_bytes: 0,
+    );
+    (_, w_bad_tag) = port_write_bytes(bare, true, true, false, "d/a.o", elf);
+    (_, w_denied) = port_write_bytes(bare, true, true, true, "d/a.o", elf);
+    bare_ok = port_read_bytes(bare, false, true, "d/a.o") is #typeMismatch
+        && port_read_bytes(bare, true, false, "d/a.o") is #typeMismatch
+        && port_read_bytes(bare, true, true, "d/a.o") is #permissionDenied
+        && w_bad_tag is #typeMismatch
+        && w_denied is #permissionDenied;
+    h0 = FileHost(
+        attached: true,
+        read_prefix: "d",
+        write_prefix: "d",
+        files: Map().set("d/seed.bin", elf),
+        budget: 65536,
+        live_bytes: 0,
+    );
+    (h1, wr_res) = port_write_bytes(h0, true, true, true, "d/out.o", elf);
+    (_, w_out_den) = port_write_bytes(h1, true, true, true, "outside/x.o", elf);
+    rt_ok = match (
+        port_read_bytes(h0, true, true, "d/seed.bin"),
+        wr_res,
+        port_read_bytes(h1, true, true, "d/out.o"),
+    ) {
+        (#okBytes(a), #okUnit, #okBytes(b)) -> a.len == elf.len
+            && b.len == elf.len
+            && a[0] == 127
+            && b[5] == 255,
+        _ -> false,
+    }
+        && port_read_bytes(h1, true, true, "d/missing.o") is #notFound
+        && port_read_bytes(h1, true, true, "outside/x.o") is #permissionDenied
+        && w_out_den is #permissionDenied;
+    tight = FileHost(
+        attached: true,
+        read_prefix: "d",
+        write_prefix: "d",
+        files: Map().set("d/s.bin", for _ in 0..<25 { 65 }),
+        budget: 64,
+        live_bytes: 0,
+    );
+    oom_ok = port_read_bytes(tight, true, true, "d/s.bin") is #allocFailed;
+
+    // RopeLeaf, RopeConcat, BytesSlice, and depth-40 unbalanced RopeConcat comparison.
+    a0 = RopeArena(
+        nodes: [
+            #leaf("alpha"),
+            #leaf("beta"),
+            #leaf("al"),
+            #leaf("pha"),
+            #concat(2, 3),
+            #bytes([127, 69, 76, 70, 0]),
+            #bytes([127, 69, 76, 70, 1]),
+        ],
+    );
+    deep = loop i {
+        initial .ar: RopeArena = a0;
+        initial .da = a0.nodes.len;
+        initial .db = a0.nodes.len + 1;
+        while i < 40;
+        nds = ar.nodes;
+        if i == 0 {
+            ar' = RopeArena(nodes: nds.push(#leaf("z")).push(#leaf("z")));
+        } else {
+            la = nds.len;
+            lb = la + 1;
+            na = la + 2;
+            nb = la + 3;
+            ar' = RopeArena(
+                nodes: nds.push(#leaf("a")).push(#leaf("a")).push(#concat(la, da)).push(#concat(lb, db)),
+            );
+            da' = na;
+            db' = nb;
+        };
+    };
+    (c01, _) = cmp_rope_nodes(a0, 0, 1);
+    (c10, _) = cmp_rope_nodes(a0, 1, 0);
+    (c04, _) = cmp_rope_nodes(a0, 0, 4);
+    (c56, _) = cmp_rope_nodes(a0, 5, 6);
+    (cdeep, _) = cmp_rope_nodes(deep.ar, deep.da, deep.db);
+    cmp_ok = c01 == -1 && c10 == 1 && c04 == 0 && c56 == -1 && cdeep == 0;
+
+    // 1x -> 8x linear byte comparison scaling (32 -> 256 bytes, 0 heap allocs) + negative controls.
+    s_small = RopeArena(
+        nodes: [#bytes(for _ in 0..<32 { 90 }), #bytes(for i in 0..<32 { if i == 31 then 91 else 90 })],
+    );
+    s_large = RopeArena(
+        nodes: [#bytes(for _ in 0..<256 { 90 }), #bytes(for i in 0..<256 { if i == 255 then 91 else 90 })],
+    );
+    (o_sm, w_sm) = cmp_rope_nodes(s_small, 0, 1);
+    (o_lg, w_lg) = cmp_rope_nodes(s_large, 0, 1);
+    scale_ok = o_sm == -1
+        && o_lg == -1
+        && w_sm == 32
+        && w_lg == 256
+        && w_lg * 10 <= w_sm * FUEL_K[#prefCapX10];
+    bare_ok && rt_ok && oom_ok && cmp_ok && scale_ok
+} test { () -> true }
+
+/// Entry point returning `1` when all fuel ABI, binary file port, and word-cmp scaling tests pass.
+main() -> int {
+    if test_fuel_abi_and_r4_r8_u6_rehash_collision() && test_file_bytes_rope_cmp_and_scaling() then 1 else 0
+}

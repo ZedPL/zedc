@@ -1,0 +1,357 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_ffi_isolate.rs` (Part 2: diamond DAG arena deduplicating
+//! encode/decode content-hash parity with zero leaks, tiny `max_bytes` rejection, and fault containment
+//! across `SIGSEGV`, `SIGABRT`, `SIGILL`, `Exit(42)`, `EOF`, and `Timeout(120ms)` with atomic handle-DAG
+//! `#lost` cascade and pinned-word release).
+//!
+//! Ports: crates/zed-rt/tests/r7_ffi_isolate.rs
+
+/// Named signals, exit codes, limits, and hash constants for arena and fault containment tests.
+local FAULT_K = {
+    #sigill -> 4,
+    #sigabrt -> 6,
+    #sigsegv -> 11,
+    #exit42 -> 42,
+    #timeoutDefaultMs -> 1500,
+    #timeoutShortMs -> 120,
+    #defaultMaxBytes -> 16777216,
+    #tinyMaxBytes -> 8,
+    #fnvSeed -> 1469598103,
+    #fnvPrime -> 16777619,
+    #hashMask -> 2147483647,
+};
+
+/// Node in a shared arena DAG (`#str` leaf or `#tuple` referencing child IDs).
+type DagNode = #str(Utf8String) | #tuple(int, int);
+
+/// Reference-counted arena heap with live object accounting.
+struct ArenaHeap { nodes: [DagNode], rcs: [int], live_objects: int }
+
+/// Deduplicated flat arena payload carrying node count and content digest.
+struct EncodedArena { node_count: int, content_hash: int, wire_bytes: int, nodes: [DagNode] }
+
+/// Handle lifecycle state inside [HandleRegistry].
+type HandleState = #live | #lost;
+
+/// Handle kind covering opaque pointers and held DMA buffers.
+type HandleKind = #opaquePtr(int) | #heldBuffer(int);
+
+/// Registered FFI handle record with dependency edges and pinned-word reference.
+struct HandleEntry { id: int, kind: HandleKind, keeps: [int], state: HandleState, pinned_word_id: int }
+
+/// Handle registry tracking live/lost state and pinned word count.
+struct HandleRegistry { entries: [HandleEntry], pinned_words: int }
+
+/// Failure atom classification for fatal worker faults.
+type FailureAtom = #lost | #signal | #exit;
+
+/// Fatal worker fault opcode variants.
+type FaultOp = #sigsegv | #sigabrt | #sigill | #exit42 | #eof | #timeout | #ping;
+
+/// Structured fatal isolation failure union.
+type FaultResult = #ok
+    | #signal(int, FailureAtom)
+    | #exit(int, FailureAtom)
+    | #lost(FailureAtom)
+    | #timeout(int, FailureAtom);
+
+/// Minimal worker handle tracking liveness, reaping, timeout, and bound handles.
+struct FaultWorker { alive: bool, reaped: bool, pgroup_alive: bool, timeout_ms: int, tracked: [int] }
+
+/// Updates integer slot [idx] in [xs] in place (`RC=1`).
+local set_int(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len { xs.set(idx, v) } else {
+    xs
+};
+
+/// Updates [HandleEntry] at [idx] in [xs] in place (`RC=1`).
+local set_handle(xs: [HandleEntry], idx: int, v: HandleEntry) -> [HandleEntry] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Mixes integer [v] into hash accumulator [h].
+local hash_mix(h: int, v: int) -> int = bitAnd(h * FAULT_K[#fnvPrime] + v + 1, FAULT_K[#hashMask]);
+
+/// Hashes all bytes of [s] into accumulator [h].
+local hash_str(h: int, s: Utf8String) -> int = loop i {
+    initial acc = h;
+    while i < s.byte_len;
+    acc' = hash_mix(acc, s.byte_at(i));
+    acc'
+};
+
+/// Returns `true` when [target] appears in [xs].
+local int_in(xs: [int], target: int) -> bool = loop i {
+    initial found = false;
+    while i < xs.len && !found;
+    if xs[i] == target {
+        found' = true;
+    };
+    found'
+};
+
+/// Allocates [node] in [heap] with `rc == 1`, incrementing child RCs for `#tuple`.
+local heap_alloc(heap: ArenaHeap, node: DagNode) -> (ArenaHeap, int) {
+    id = heap.nodes.len;
+    rcs1 = match node {
+        #str(_) -> heap.rcs,
+        #tuple(a, b) -> {
+            ra = if a >= 0 && a < heap.rcs.len { set_int(heap.rcs, a, heap.rcs[a] + 1) } else { heap.rcs };
+            if b >= 0 && b < ra.len { set_int(ra, b, ra[b] + 1) } else { ra }
+        },
+    };
+    (ArenaHeap(nodes: heap.nodes.push(node), rcs: rcs1.push(1), live_objects: heap.live_objects + 1), id)
+}
+
+/// Iteratively decrements RC of [root_id] and transitive children in [heap].
+local heap_release(heap: ArenaHeap, root_id: int) -> ArenaHeap = loop {
+    initial h = heap;
+    initial stk = [root_id];
+    while stk.len > 0;
+    (stk1, cur) = stk.pop();
+    if cur >= 0 && cur < h.rcs.len && cur < h.nodes.len && h.rcs[cur] > 0 {
+        next_rc = h.rcs[cur] - 1;
+        rcs1 = set_int(h.rcs, cur, next_rc);
+        if next_rc == 0 {
+            stk2 = match h.nodes[cur] { #str(_) -> stk1, #tuple(a, b) -> stk1.push(a).push(b) };
+            h' = ArenaHeap(nodes: h.nodes, rcs: rcs1, live_objects: h.live_objects - 1);
+            stk' = stk2;
+        } else {
+            h' = ArenaHeap(nodes: h.nodes, rcs: rcs1, live_objects: h.live_objects);
+            stk' = stk1;
+        };
+    } else {
+        stk' = stk1;
+    };
+    h'
+};
+
+/// Encodes reachable DAG from [root_id] with pointer deduplication and checks [max_bytes].
+local encode_dag_arena(heap: ArenaHeap, root_id: int, max_bytes: int) -> EncodedArena | #limitExceeded {
+    n = heap.nodes.len;
+    vis0 = for _ in 0..<n { -1 };
+    built = loop {
+        initial .vis = vis0;
+        initial .out: [DagNode] = [];
+        initial .stk = [root_id];
+        initial .wire = 64;
+        while stk.len > 0;
+        (stk1, cur) = stk.pop();
+        if cur >= 0 && cur < n && cur < vis.len && vis[cur] < 0 {
+            match heap.nodes[cur] {
+                #str(s) -> {
+                    vis' = set_int(vis, cur, out.len);
+                    out' = out.push(#str(s));
+                    wire' = wire + 32 + s.byte_len;
+                    stk' = stk1;
+                },
+                #tuple(a, b) -> {
+                    va = if a >= 0 && a < vis.len { vis[a] } else { -1 };
+                    vb = if b >= 0 && b < vis.len { vis[b] } else { -1 };
+                    if va >= 0 && vb >= 0 {
+                        vis' = set_int(vis, cur, out.len);
+                        out' = out.push(#tuple(va, vb));
+                        wire' = wire + 40;
+                        stk' = stk1;
+                    } else {
+                        s2 = if va < 0 { stk1.push(cur).push(a) } else { stk1.push(cur) };
+                        stk' = if vb < 0 && b != a { s2.push(b) } else { s2 };
+                    };
+                },
+            };
+        } else {
+            stk' = stk1;
+        };
+    };
+    if built.wire > max_bytes { #limitExceeded } else {
+        digest = loop i {
+            initial h = FAULT_K[#fnvSeed];
+            while i < built.out.len;
+            h' = match built.out[i] {
+                #str(s) -> hash_str(hash_mix(h, 1), s),
+                #tuple(a, b) -> hash_mix(hash_mix(hash_mix(h, 2), a), b),
+            };
+            h'
+        };
+        EncodedArena(
+            node_count: built.out.len,
+            content_hash: digest,
+            wire_bytes: built.wire,
+            nodes: built.out,
+        )
+    }
+}
+
+/// Decodes [arena] into [heap], preserving shared DAG structure and returning root node ID.
+local decode_dag_arena(heap: ArenaHeap, arena: EncodedArena) -> (ArenaHeap, int) {
+    res = loop i {
+        initial .h = heap;
+        initial .ids: [int] = [];
+        while i < arena.nodes.len;
+        mapped = match arena.nodes[i] {
+            #str(s) -> #str(s),
+            #tuple(a, b) -> #tuple(
+                if a >= 0 && a < ids.len { ids[a] } else { 0 },
+                if b >= 0 && b < ids.len { ids[b] } else { 0 },
+            ),
+        };
+        (h1, nid) = heap_alloc(h, mapped);
+        h' = h1;
+        ids' = ids.push(nid);
+    };
+    root = if res.ids.len > 0 { res.ids[res.ids.len - 1] } else { 0 };
+    hf = loop i {
+        initial cur_h = res.h;
+        while i + 1 < res.ids.len;
+        cur_h' = heap_release(cur_h, res.ids[i]);
+        cur_h'
+    };
+    (hf, root)
+}
+
+/// Registers a handle in [reg] with pinned word [pin_id] and returns `(next_reg, handle_id)`.
+local reg_add(reg: HandleRegistry, kind: HandleKind, keeps: [int], pin_id: int) -> (HandleRegistry, int) {
+    id = reg.entries.len;
+    e = HandleEntry(id:, kind:, keeps:, state: #live, pinned_word_id: pin_id);
+    pins = if pin_id >= 0 { reg.pinned_words + 1 } else { reg.pinned_words };
+    (HandleRegistry(entries: reg.entries.push(e), pinned_words: pins), id)
+}
+
+/// Atomically marks [w]'s tracked handles and transitive dependents `#lost`, releasing pinned words.
+local mark_tracked_lost(w: FaultWorker, reg: HandleRegistry) -> (FaultWorker, HandleRegistry) {
+    res = loop {
+        initial .r = reg;
+        initial .stk = w.tracked;
+        while stk.len > 0;
+        (stk1, cur) = stk.pop();
+        if cur >= 0 && cur < r.entries.len && r.entries[cur].state == #live {
+            e = r.entries[cur];
+            stk2 = loop j {
+                initial s = stk1;
+                while j < r.entries.len;
+                c = r.entries[j];
+                dep = c.state == #live
+                    && (int_in(c.keeps, cur) || match c.kind { #heldBuffer(h) -> h == cur, _ -> false });
+                if dep {
+                    s' = s.push(j);
+                };
+                s'
+            };
+            pins = if e.pinned_word_id >= 0 { r.pinned_words - 1 } else { r.pinned_words };
+            upd = e with { state = #lost, pinned_word_id = -1 };
+            r' = HandleRegistry(entries: set_handle(r.entries, cur, upd), pinned_words: pins);
+            stk' = stk2;
+        } else {
+            stk' = stk1;
+        };
+    };
+    (w with { tracked = [] }, res.r)
+}
+
+/// Audits that zero `#live` handles remain in [reg].
+local audit_scope_exit(reg: HandleRegistry) -> bool = loop i {
+    initial ok = true;
+    while i < reg.entries.len && ok;
+    if reg.entries[i].state == #live {
+        ok' = false;
+    };
+    ok'
+};
+
+/// Executes [op] on [w], reaping and cascading handle loss on fatal faults.
+local dispatch_fault(w: FaultWorker, reg: HandleRegistry, op: FaultOp) -> (
+    FaultWorker,
+    HandleRegistry,
+    FaultResult,
+) {
+    if !w.alive || w.reaped { (w, reg, #lost(#lost)) } else if op == #ping { (w, reg, #ok) } else {
+        (w1, reg1) = mark_tracked_lost(w, reg);
+        dead = w1 with { alive = false, reaped = true, pgroup_alive = false };
+        res: FaultResult = match op {
+            #sigsegv -> #signal(FAULT_K[#sigsegv], #signal),
+            #sigabrt -> #signal(FAULT_K[#sigabrt], #signal),
+            #sigill -> #signal(FAULT_K[#sigill], #signal),
+            #exit42 -> #exit(FAULT_K[#exit42], #exit),
+            #eof -> #lost(#lost),
+            _ -> #timeout(w.timeout_ms, #lost),
+        };
+        (dead, reg1, res)
+    }
+}
+
+/// Verifies diamond DAG arena deduplicating encode/decode hash parity, tiny-limit rejection, and zero leaks.
+test_diamond_dag_arena_echo_and_zero_leaks() -> bool {
+    h0 = ArenaHeap(nodes: [], rcs: [], live_objects: 0);
+    (h1, leaf) = heap_alloc(h0, #str("shared-isolated-dag-leaf"));
+    (h2, pair) = heap_alloc(h1, #tuple(leaf, leaf));
+    (h3, top) = heap_alloc(h2, #tuple(pair, pair));
+    h4 = heap_release(heap_release(h3, pair), leaf);
+    ok_diamond = match encode_dag_arena(h4, top, FAULT_K[#defaultMaxBytes]) {
+        (enc_a is EncodedArena) -> {
+            (h5, dec) = decode_dag_arena(h4, enc_a);
+            ok_hash = match encode_dag_arena(h5, dec, FAULT_K[#defaultMaxBytes]) {
+                (enc_b is EncodedArena) -> enc_a.content_hash == enc_b.content_hash && enc_a.node_count == 3,
+                #limitExceeded -> false,
+            };
+            h6 = heap_release(heap_release(h5, dec), top);
+            ok_tiny = encode_dag_arena(h4, top, FAULT_K[#tinyMaxBytes]) is #limitExceeded;
+            ok_hash && ok_tiny && h6.live_objects == 0
+        },
+        #limitExceeded -> false,
+    };
+    (s1, sw) = heap_alloc(h0, #str("sealed-memfd-echo"));
+    ok_memfd = match encode_dag_arena(s1, sw, FAULT_K[#defaultMaxBytes]) {
+        (es is EncodedArena) -> {
+            (s2, echoed) = decode_dag_arena(s1, es);
+            ok_str = echoed >= 0
+                && echoed < s2.nodes.len
+                && match s2.nodes[echoed] { #str(txt) -> txt == "sealed-memfd-echo", #tuple(_, _) -> false };
+            s3 = heap_release(heap_release(s2, echoed), sw);
+            ok_str && s3.live_objects == 0
+        },
+        #limitExceeded -> false,
+    };
+    ok_diamond && ok_memfd
+} test { () -> true }
+
+/// Verifies fault containment across `SIGSEGV`, `SIGABRT`, `SIGILL`, `Exit(42)`, `EOF`, and `Timeout(120ms)`
+/// with atomic handle-DAG `#lost` cascade, pinned-word release, and dead-worker rejection.
+test_six_fault_containment_and_handle_dag_loss() -> bool {
+    ops: [FaultOp] = [#sigsegv, #sigabrt, #sigill, #exit42, #eof, #timeout];
+    loop i {
+        initial ok = true;
+        while i < ops.len && ok;
+        op = ops[i];
+        tmo = if op == #timeout then FAULT_K[#timeoutShortMs] else FAULT_K[#timeoutDefaultMs];
+        (r1, db) = reg_add(HandleRegistry(entries: [], pinned_words: 0), #opaquePtr(16384), [], 0);
+        (r2, stmt) = reg_add(r1, #opaquePtr(16512), [db], 1);
+        (r3, held) = reg_add(r2, #heldBuffer(db), [], 2);
+        w0 = FaultWorker(
+            alive: true,
+            reaped: false,
+            pgroup_alive: true,
+            timeout_ms: tmo,
+            tracked: [db, stmt, held],
+        );
+        (w1, r4, res) = dispatch_fault(w0, r3, op);
+        (_, _, dead_call) = dispatch_fault(w1, r4, #ping);
+        ok_err = match op {
+            #sigsegv -> res is #signal(11, #signal),
+            #sigabrt -> res is #signal(6, #signal),
+            #sigill -> res is #signal(4, #signal),
+            #exit42 -> res is #exit(42, #exit),
+            #eof -> res is #lost(#lost),
+            _ -> res is #timeout(120, #lost),
+        };
+        step_ok = ok_err
+            && dead_call is #lost(#lost)
+            && w1.reaped
+            && !w1.alive
+            && !w1.pgroup_alive
+            && w1.tracked.len == 0
+            && r4.pinned_words == 0
+            && audit_scope_exit(r4);
+        if !step_ok {
+            ok' = false;
+        };
+        ok'
+    }
+} test { () -> true }

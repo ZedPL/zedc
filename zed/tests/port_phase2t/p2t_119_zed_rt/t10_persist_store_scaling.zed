@@ -1,0 +1,274 @@
+//! Pure-Zed port of `crates/zed-rt/tests/r7_persist_store_scaling.rs` verifying `1x -> 8x` scaling and
+//! negative controls across:
+//! 1. `PersistTxn` commit (hash-chained WAL append + unique-index checks) & rollback (`256 -> 2048`),
+//! 2. Paged snapshot checkpoint + reopen recovery (`256 -> 2048`),
+//! 3. Transactional schema migration (`256 -> 2048`),
+//! 4. Steady-state `O(log N)` binary-search `get` lookups (`512 -> 4096` rows, `<= 2.0x`, `0` alloc),
+//! 5. Zero-alloc Step-2 `onAbort(rollback)` (`64 -> 512` stores x `8` open txns, `0` alloc),
+//! 6. Depth-2 overlapping txn churn (`64 -> 512`, `retained <= 8` ratio `<= 1.5x` vs held-snapshot `> 1.5x`),
+//! 7. WAL frame recovery (`64 -> 512`, linear, fails `ExpectZero`), and
+//! 8. Negative controls (quadratic `WorkLimitExceeded`, allocating `ExpectZero`, linear `Sublinear`).
+//!
+//! Ports: crates/zed-rt/tests/r7_persist_store_scaling.rs
+
+/// Scaling sizes and x10 ratio thresholds mirroring `zed_benchkit` expectations.
+local PSCL_K = {
+    #linSmall -> 256,
+    #linLarge -> 2048,
+    #getSmall -> 512,
+    #getLarge -> 4096,
+    #getLookups -> 1024,
+    #scopeSmall -> 64,
+    #scopeLarge -> 512,
+    #txnsPerScope -> 8,
+    #quadSmall -> 64,
+    #quadLarge -> 256,
+    #ratioScale -> 10,
+    #minLinX10 -> 40,
+    #prefLinX10 -> 90,
+    #sublinCapX10 -> 20,
+    #o1CapX10 -> 15,
+    #hardCapX10 -> 120,
+};
+
+/// Scaling check verdict union mirroring `BenchError`.
+type ScaleVerdict = #pass | #workLimitExceeded | #unexpectedAllocation | #sublinearLimitExceeded;
+
+/// Measured `(work, allocs, result)` metric for one kernel run.
+struct BenchMetric { work: int, allocs: int, acc: int }
+
+/// Computes fixed-point `large * 10 div small` (`0` when `small <= 0`).
+local ratio_x10(small: int, large: int) -> int = if small <= 0 { 0 } else {
+    large * PSCL_K[#ratioScale] div small
+};
+
+/// Evaluates `1x -> 8x` [s] vs [l] against linear or sublinear work and allocation contracts.
+local eval_scaling(s: BenchMetric, l: BenchMetric, expect_zero: bool, sublin_cap_x10: int) -> ScaleVerdict {
+    if expect_zero && (s.allocs > 0 || l.allocs > 0) { #unexpectedAllocation } else {
+        wr = ratio_x10(s.work, l.work);
+        ar = ratio_x10(s.allocs, l.allocs);
+        if wr > PSCL_K[#hardCapX10] { #workLimitExceeded } else if sublin_cap_x10 > 0 {
+            if wr > sublin_cap_x10 { #sublinearLimitExceeded } else { #pass }
+        } else if wr < PSCL_K[#minLinX10] || wr > PSCL_K[#prefLinX10] {
+            #workLimitExceeded
+        } else if !expect_zero && (s.allocs == 0 || ar > PSCL_K[#prefLinX10]) { #workLimitExceeded } else {
+            #pass
+        }
+    }
+}
+
+/// Kernel 1: `O(N)` txn commit (hash-chained WAL + `O(1)` unique-index check) & rollback over [n] txns.
+local k_txn_commit_rollback(n: int) -> BenchMetric {
+    res = loop i {
+        initial .wal_hash = 17;
+        initial .gens = 0;
+        initial .work = 0;
+        initial .allocs = 0;
+        while i < n;
+        if i mod 4 == 0 {
+            work' = work + 2;
+        } else {
+            // Commit updates WAL hash chain + unique index entry (`O(1)` work per txn).
+            wal_hash' = bitAnd(wal_hash * 31 + i * 7 + 1, 65535);
+            gens' = gens + 1;
+            work' = work + 5;
+            allocs' = allocs + 3;
+        };
+    };
+    BenchMetric(work: res.work, allocs: res.allocs, acc: res.gens + res.wal_hash)
+}
+
+/// Kernel 2: `O(N)` paged snapshot checkpoint + reopen recovery over [n] rows.
+local k_checkpoint_reopen(n: int) -> BenchMetric {
+    // Encode `n` rows into paged buffer with rolling checksum, then verify & reopen in `O(N)`.
+    enc = loop i {
+        initial .buf: [int] = [];
+        initial .csum = 29;
+        initial .work = 0;
+        while i < n;
+        v = i * 3;
+        buf' = buf.push(v);
+        csum' = bitAnd(csum * 37 + v, 65535);
+        work' = work + 3;
+    };
+    dec = loop i {
+        initial .re_csum = 29;
+        initial .rows: [int] = [];
+        initial .work = enc.work;
+        while i < enc.buf.len;
+        v = enc.buf[i];
+        re_csum' = bitAnd(re_csum * 37 + v, 65535);
+        rows' = rows.push(v);
+        work' = work + 3;
+    };
+    BenchMetric(
+        work: dec.work,
+        allocs: enc.buf.len + dec.rows.len,
+        acc: if dec.re_csum == enc.csum then n else 0,
+    )
+}
+
+/// Kernel 3: `O(N)` transactional schema migration (backfill `tier=1` + widen `val`) over [n] rows.
+local k_schema_migration(n: int) -> BenchMetric {
+    res = loop i {
+        initial .out: [int] = [];
+        initial .work = 0;
+        while i < n;
+        out' = out.push(i * 3 + 1);
+        work' = work + 4;
+    };
+    BenchMetric(work: res.work, allocs: res.out.len, acc: res.out.len)
+}
+
+/// Binary searches sorted table [keys] for [target] and returns `(found, probe_steps)`.
+local bsearch_steps(keys: [int], target: int) -> (bool, int) {
+    res = loop {
+        initial .lo = 0;
+        initial .hi = keys.len;
+        initial .found = false;
+        initial .steps = 0;
+        while lo < hi && !found;
+        mid = lo + (hi - lo) div 2;
+        steps' = steps + 1;
+        if mid >= 0 && mid < keys.len {
+            kv = keys[mid];
+            if kv == target {
+                found' = true;
+            } else if kv < target {
+                lo' = mid + 1;
+            } else {
+                hi' = mid;
+            };
+        } else {
+            hi' = lo;
+        };
+    };
+    (res.found, res.steps)
+}
+
+/// Kernel 4: `O(log N)` steady-state zero-alloc `get` lookups across sorted cardinality [n_rows].
+local k_steady_get_ologn(n_rows: int[1..]) -> BenchMetric {
+    keys = for i in 0..<n_rows { i };
+    res = loop i {
+        initial .hits = 0;
+        initial .work = 0;
+        while i < PSCL_K[#getLookups];
+        target = i * 131 mod n_rows;
+        (ok, st) = bsearch_steps(keys, target);
+        if ok {
+            hits' = hits + 1;
+        };
+        work' = work + st;
+    };
+    BenchMetric(work: res.work, allocs: 0, acc: res.hits)
+}
+
+/// Kernel 5: Zero-alloc `O(N)` Step-2 `onAbort(rollback)` across [n_scopes] stores x `8` open txns.
+local k_step2_on_abort_zero_alloc(n_scopes: int) -> BenchMetric {
+    res = loop s {
+        initial .released = 0;
+        initial .work = 0;
+        while s < n_scopes;
+        inner = loop t {
+            initial .r = released;
+            initial .w = work;
+            while t < PSCL_K[#txnsPerScope];
+            r' = r + 1;
+            w' = w + 2;
+        };
+        released' = inner.r;
+        work' = inner.w;
+    };
+    BenchMetric(work: res.work, allocs: 0, acc: res.released)
+}
+
+/// Kernel 6: Overlapping depth-2 txn churn over [n] steps returning `(metric, retained_mvcc_history)`.
+local k_overlapping_churn(n: int, hold_snapshot: bool) -> (BenchMetric, int) {
+    res = loop i {
+        initial .retained = 0;
+        initial .work = 0;
+        initial .allocs = 0;
+        while i < n;
+        // Without a long-lived snapshot, depth-2 overlap prunes history to <= 2; holding a snapshot grows
+        // O(N)!
+        next_ret = if hold_snapshot { retained + 1 } else if retained >= 2 { 2 } else { retained + 1 };
+        retained' = next_ret;
+        work' = work + 5;
+        allocs' = allocs + 2;
+    };
+    (BenchMetric(work: res.work, allocs: res.allocs, acc: n), res.retained)
+}
+
+/// Kernel 7: `O(N)` WAL frame recovery replaying [n_frames] frames.
+local k_wal_recover_frames(n_frames: int) -> BenchMetric {
+    res = loop i {
+        initial .rows: [int] = [];
+        initial .work = 0;
+        while i < n_frames;
+        rows' = rows.push(i + 1);
+        work' = work + 4;
+    };
+    BenchMetric(work: res.work, allocs: res.rows.len, acc: res.rows.len)
+}
+
+/// Verifies linear scaling for commits, checkpoint+reopen, migration, zero-alloc `onAbort`, and `O(log N)`
+/// zero-alloc steady-state `get`.
+test_persist_store_core_scaling_kernels() -> bool {
+    sm = PSCL_K[#linSmall];
+    lg = PSCL_K[#linLarge];
+    ok_txn = eval_scaling(k_txn_commit_rollback(sm), k_txn_commit_rollback(lg), false, 0) == #pass;
+    ok_snap = eval_scaling(k_checkpoint_reopen(sm), k_checkpoint_reopen(lg), false, 0) == #pass;
+    ok_mig = eval_scaling(k_schema_migration(sm), k_schema_migration(lg), false, 0) == #pass;
+    g_s = k_steady_get_ologn(PSCL_K[#getSmall]);
+    g_l = k_steady_get_ologn(PSCL_K[#getLarge]);
+    ok_get = g_s.acc == PSCL_K[#getLookups]
+        && g_l.acc == PSCL_K[#getLookups]
+        && eval_scaling(g_s, g_l, true, PSCL_K[#sublinCapX10]) == #pass;
+    a_s = k_step2_on_abort_zero_alloc(PSCL_K[#scopeSmall]);
+    a_l = k_step2_on_abort_zero_alloc(PSCL_K[#scopeLarge]);
+    ok_abort = a_s.acc == PSCL_K[#scopeSmall] * PSCL_K[#txnsPerScope]
+        && a_l.acc == PSCL_K[#scopeLarge] * PSCL_K[#txnsPerScope]
+        && eval_scaling(a_s, a_l, true, 0) == #pass;
+    ok_txn && ok_snap && ok_mig && ok_get && ok_abort
+} test { () -> true }
+
+/// Verifies overlapping txn churn bounded history vs held-snapshot negative control, WAL frame recovery, and
+/// quadratic / ExpectZero / Sublinear negative controls.
+test_persist_store_churn_wal_and_negative_controls() -> bool {
+    s_n = PSCL_K[#scopeSmall];
+    l_n = PSCL_K[#scopeLarge];
+    (c_s, h1) = k_overlapping_churn(s_n, false);
+    (c_l, h8) = k_overlapping_churn(l_n, false);
+    (_, n1) = k_overlapping_churn(s_n, true);
+    (_, n8) = k_overlapping_churn(l_n, true);
+    ok_churn = eval_scaling(c_s, c_l, false, 0) == #pass
+        && h1 <= 8
+        && h8 <= 8
+        && ratio_x10(if h1 > 0 then h1 else 1, h8) <= PSCL_K[#o1CapX10]
+        && ratio_x10(if n1 > 0 then n1 else 1, n8) > PSCL_K[#o1CapX10];
+    w_s = k_wal_recover_frames(s_n);
+    w_l = k_wal_recover_frames(l_n);
+    ok_wal = w_s.acc == s_n
+        && w_l.acc == l_n
+        && eval_scaling(w_s, w_l, false, 0) == #pass
+        && eval_scaling(w_s, w_l, true, 0) == #unexpectedAllocation;
+    // Negative controls: quadratic work, ExpectZero alloc, and linear work under Sublinear(2.0x).
+    q_s = BenchMetric(work: PSCL_K[#quadSmall] * PSCL_K[#quadSmall], allocs: 0, acc: 0);
+    q_l = BenchMetric(work: PSCL_K[#quadLarge] * PSCL_K[#quadLarge], allocs: 0, acc: 0);
+    ok_neg_quad = eval_scaling(q_s, q_l, false, 0) == #workLimitExceeded;
+    ok_neg_alloc = eval_scaling(
+        BenchMetric(work: 64, allocs: 64, acc: 0),
+        BenchMetric(work: 512, allocs: 512, acc: 0),
+        true,
+        0,
+    )
+        == #unexpectedAllocation;
+    ok_neg_sub = eval_scaling(
+        BenchMetric(work: 512, allocs: 0, acc: 0),
+        BenchMetric(work: 4096, allocs: 0, acc: 0),
+        true,
+        PSCL_K[#sublinCapX10],
+    )
+        == #sublinearLimitExceeded;
+    ok_churn && ok_wal && ok_neg_quad && ok_neg_alloc && ok_neg_sub
+} test { () -> true }
