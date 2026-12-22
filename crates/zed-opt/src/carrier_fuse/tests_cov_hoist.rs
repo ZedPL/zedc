@@ -426,3 +426,31 @@ fn horizontal_fanout_fuses_sum_and_gamma_max_into_single_theta() -> Res {
     assert!(rep.certs.iter().all(verify_carrier_fuse_cert));
     Ok(())
 }
+
+/// Regression: when `fuse_carriers` performs zero rewrites (`!rep.stats.changed()`),
+/// pre-existing dead constants/carrier nodes must NOT be silently pruned — otherwise
+/// downstream `ump8_carrier_codec_pass` sees a mutated `candidate` while assuming it
+/// matches `opt` and rejects `codec_fuse_cert` with `before_digest mismatch`.
+#[test]
+fn unchanged_func_does_not_silently_prune_dead_nodes() -> Result<(), Box<dyn std::error::Error>> {
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (root, ps) = b.create_region(RegionKind::Function, &[ParamSpec::new(fi())])?;
+    let _dead_const = b.emit_const(root, ConstVal::Int(Int::from(99)), fi(), SP)?;
+    let _dead_bytes = b.emit_prim(root, PrimOp::BytesMake, &[], fbytes(), SP)?;
+    b.set_region_results(root, &[ps[0]])?;
+    let fname = interner.intern("unchanged_with_dead_nodes");
+    b.add_function(fname, root, true, SP)?;
+    let mut m = b.finish();
+
+    let before_hash = zed_zir::alpha_hash_module(&m, &interner)?;
+    let rep = fuse_carriers(&mut m, &mut interner, CarrierFuseConfig::release())?;
+    assert!(!rep.stats.changed());
+    assert!(rep.certs.is_empty());
+    let after_hash = zed_zir::alpha_hash_module(&m, &interner)?;
+    assert_eq!(
+        before_hash, after_hash,
+        "fuse_carriers must not mutate module digest when stats.changed() is false"
+    );
+    Ok(())
+}

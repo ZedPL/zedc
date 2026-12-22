@@ -349,6 +349,7 @@ fn fuse_carriers_zir(
             continue;
         }
 
+        let prev_certs = report.certs.len();
         let step = if cfg.algebraic_laws {
             algebraic::apply_algebraic_laws(module, interner, fid, root_region, &mut report)
         } else {
@@ -362,7 +363,9 @@ fn fuse_carriers_zir(
             }
         });
         step?;
-        any_pruned |= rewrite::prune_dead_carrier_nodes(module, root_region);
+        if report.certs.len() > prev_certs {
+            any_pruned |= rewrite::prune_dead_carrier_nodes(module, root_region);
+        }
     }
 
     rewrite::finalize_module(module, report.stats.changed() || any_pruned)?;
