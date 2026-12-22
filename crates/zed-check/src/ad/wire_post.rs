@@ -120,7 +120,7 @@ pub(crate) fn harvest_linalg_layouts(
             let a_dims = layout_2d_dims(&lay);
             let b_dims = b_lay.as_ref().and_then(layout_2d_dims).or_else(|| {
                 let sh = extract_expr_shape(ast, resolved, &param_map, interner, b_eid)?;
-                (sh.dims.len() == 2).then_some((sh.dims[0], sh.dims[1]))
+                (sh.dims.len() == 2).then(|| (sh.dims[0], sh.dims[1]))
             });
             let entry = typed
                 .linalg_ad

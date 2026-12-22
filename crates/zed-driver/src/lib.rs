@@ -311,9 +311,10 @@ pub use test_runner::{
     run_tests_source_with_mode,
 };
 pub use unit_link::{
-    CompiledWorkspace, build_workspace_aot, compile_workspace_file, compile_workspace_for_build,
-    link_workspace_to_source, run_workspace_jit,
+    CompiledWorkspace, build_workspace_aot, compile_workspace_file, compile_workspace_file_mapped,
+    compile_workspace_for_build, link_workspace_to_source, run_workspace_jit,
 };
+pub use unit_link_map::LinkedSpanMap;
 pub use value_codec::{
     format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
     word_to_kernel,

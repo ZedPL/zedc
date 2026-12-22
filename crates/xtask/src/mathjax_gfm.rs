@@ -112,7 +112,7 @@ pub(crate) fn fence_marker(trimmed: &str) -> Option<(u8, usize, &str)> {
         return None;
     }
     let len = bytes.iter().take_while(|&&b| b == ch).count();
-    (len >= 3).then_some((ch, len, trimmed[len..].trim()))
+    (len >= 3).then(|| (ch, len, trimmed[len..].trim()))
 }
 
 fn count_unescaped_pipes(s: &str) -> usize {

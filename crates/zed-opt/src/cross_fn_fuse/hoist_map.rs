@@ -406,7 +406,7 @@ pub(super) fn collect_map_get_reads(
             Some(NodeKind::ElseHandle { body: eb, .. }) => module
                 .regions
                 .get(eb)
-                .and_then(|r| (r.results.len() == 1).then_some(r.results[0]))
+                .and_then(|r| (r.results.len() == 1).then(|| r.results[0]))
                 .and_then(|rv| match module.values.get(rv)?.origin {
                     ValueOrigin::NodeOutput { node, index: 0 }
                         if module.nodes.get(node).map(|n| n.kind)

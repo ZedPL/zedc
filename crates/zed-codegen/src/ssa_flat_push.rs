@@ -378,7 +378,7 @@ fn push_elem_of(zir: &ZirModule, arr_vid: ValueId, cand_vid: ValueId) -> Option<
         return None;
     }
     let pins = zir.node_inputs(nid).unwrap_or(&[]);
-    (pins.len() == 2 && pins[0] == arr_vid).then_some(pins[1])
+    (pins.len() == 2 && pins[0] == arr_vid).then(|| pins[1])
 }
 
 pub(crate) fn extract_push_kind_from_next(

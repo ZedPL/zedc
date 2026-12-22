@@ -142,13 +142,23 @@ pub(super) fn instrument(
     source_len: usize,
     port: SymId,
 ) -> Result<(TermArena, Vec<Site>)> {
+    let file = unit
+        .sources
+        .get(unit.file_id)
+        .context("missing probe source")?;
+    instrument_with_source(unit, file, source_len, port)
+}
+
+pub(super) fn instrument_with_source(
+    unit: &CompiledUnit,
+    file: &zed_span::SourceFile,
+    source_len: usize,
+    port: SymId,
+) -> Result<(TermArena, Vec<Site>)> {
     let kernel = &unit.elaborated().context("missing kernel oracle")?.kernel;
     let owners = Owners::of(unit, source_len);
     let mut p = Probes {
-        file: unit
-            .sources
-            .get(unit.file_id)
-            .context("missing probe source")?,
+        file,
         arena: &kernel.arena,
         port,
         extra: Vec::new(),

@@ -17,6 +17,27 @@ pub(crate) struct Case {
     pub names: [zed_intern::SymId; 2],
 }
 
+pub(crate) enum CoverCase {
+    BoolFn {
+        label: String,
+        sym: zed_intern::SymId,
+    },
+    Pair {
+        label: String,
+        actual: zed_intern::SymId,
+        expected: zed_intern::SymId,
+    },
+}
+
+pub(crate) struct CoverSuite {
+    pub unit: CompiledUnit,
+    pub rows: Vec<CoverCase>,
+    pub source_len: usize,
+    pub linked_source: String,
+    pub span_map: Option<zed_driver::LinkedSpanMap>,
+    pub orig_sources: zed_span::SourceMap,
+}
+
 pub(crate) type Origins = (
     zed_span::SourceMap,
     zed_hash::FastHashMap<zed_span::Span, zed_span::Span>,
@@ -76,6 +97,106 @@ pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result
         source_len: source.len(),
         origins,
     })
+}
+
+/// Fast single-compile workspace cover loader (`middle_end: false`, direct `LinkedSpanMap`
+/// attribution, and zero re-compile when the file uses zero-arg `test_*()` functions or `main()`).
+pub(crate) fn open_for_cover(path: &Path, mode: SyntaxMode) -> Result<CoverSuite> {
+    let (ws, span_map) = zed_driver::compile_workspace_file_mapped(
+        path,
+        zed_driver::PackageConfig {
+            syntax_mode: mode,
+            middle_end: zed_driver::MiddleEndLevel::Off,
+            ..Default::default()
+        },
+    )?;
+    ws.require_compiled()?;
+    let label = path.display().to_string();
+    let (source, base) = ws
+        .linked_source
+        .zip(ws.compiled)
+        .context("incomplete checked workspace")?;
+    let source_len = source.len();
+    let orig_sources = base.sources.clone();
+    let (direct_bools, has_inline_rows) = collect_direct_bool_tests(&base, source_len);
+    if !has_inline_rows {
+        return Ok(CoverSuite {
+            unit: base,
+            rows: direct_bools,
+            source_len,
+            linked_source: source,
+            span_map,
+            orig_sources,
+        });
+    }
+    let (text, cases) = plan(&base, &source, mode);
+    let unit = native::check_no_opt(&label, &text, mode)?;
+    let mut rows = Vec::with_capacity(cases.len());
+    for c in cases {
+        let (actual, expected) = unit
+            .interner
+            .get(&c.actual)
+            .zip(unit.interner.get(&c.expected))
+            .context("compiled harness is missing a test symbol")?;
+        rows.push(CoverCase::Pair {
+            label: c.label,
+            actual,
+            expected,
+        });
+    }
+    Ok(CoverSuite {
+        unit,
+        rows,
+        source_len,
+        linked_source: source,
+        span_map,
+        orig_sources,
+    })
+}
+
+fn collect_direct_bool_tests(base: &CompiledUnit, source_len: usize) -> (Vec<CoverCase>, bool) {
+    let parsed = &base.staged.parsed;
+    let ast = &parsed.arena;
+    let mut direct = Vec::new();
+    let mut has_inline = false;
+    for &id in &parsed.top_decls {
+        if ast
+            .decl_span(id)
+            .is_none_or(|s| s.start.as_usize() >= source_len)
+        {
+            continue;
+        }
+        let decl = ast.decl(crate::doc_commands::unwrap_annotated_id(ast, id));
+        match decl {
+            Some(Decl::Function {
+                name,
+                params,
+                tests,
+                ..
+            }) => {
+                let s = base.interner.resolve_or_empty(*name);
+                if s.starts_with("__zed_u") {
+                    continue;
+                }
+                if !tests.is_empty() {
+                    has_inline = true;
+                } else if params.is_empty() && s.starts_with("test_") {
+                    direct.push(CoverCase::BoolFn {
+                        label: s.to_owned(),
+                        sym: *name,
+                    });
+                }
+            }
+            Some(Decl::Method { name, tests, .. })
+                if !base.interner.resolve_or_empty(*name).starts_with("__zed_u")
+                    && !tests.is_empty() =>
+            {
+                has_inline = true;
+            }
+            _ => {}
+        }
+    }
+    (direct, has_inline)
 }
 
 pub(super) fn build(

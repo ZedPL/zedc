@@ -18,6 +18,20 @@ pub(crate) fn check(label: &str, source: &str, mode: SyntaxMode) -> Result<Compi
     Ok(unit)
 }
 
+pub(crate) fn check_no_opt(label: &str, source: &str, mode: SyntaxMode) -> Result<CompiledUnit> {
+    let cfg = zed_driver::CompileConfig {
+        middle_end: zed_driver::MiddleEndLevel::Off,
+        ..Default::default()
+    };
+    let unit = compile_source_with_mode(label, source, cfg, mode)?;
+    ensure!(
+        !unit.has_errors(),
+        "{}",
+        unit.render_diagnostics(DiagFormat::Plain)
+    );
+    Ok(unit)
+}
+
 pub(crate) fn compile(unit: &CompiledUnit) -> Result<JitModule> {
     let res = unit.residual().context("missing residual ZIR")?;
     JitModule::compile(

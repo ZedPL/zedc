@@ -211,7 +211,9 @@ fn resolve_invariant_in_theta(
     val: ValueId,
 ) -> Option<ValueId> {
     if let Some(pos) = body_reg.params.iter().position(|&p| p == val) {
-        return (body_reg.results.get(pos + 1) == Some(&val)).then_some(theta_ins[pos]);
+        return (body_reg.results.get(pos + 1) == Some(&val))
+            .then(|| theta_ins.get(pos).copied())
+            .flatten();
     }
     Some(val)
 }
@@ -288,7 +290,7 @@ fn extract_singleton_elem(
         return None;
     }
     let ins = node_ins(module, nid);
-    (ins.len() == 1).then_some(ins[0])
+    (ins.len() == 1).then(|| ins[0])
 }
 
 fn extract_str_unit_elem(

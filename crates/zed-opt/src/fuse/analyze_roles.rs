@@ -248,7 +248,7 @@ fn match_branch_push(
         return None;
     }
     let ins = node_ins(module, push_nid);
-    (ins.len() == 2 && ins[0] == acc_param).then_some((push_nid, ins[1]))
+    (ins.len() == 2 && ins[0] == acc_param).then(|| (push_nid, ins[1]))
 }
 
 fn match_flat_map_gamma(

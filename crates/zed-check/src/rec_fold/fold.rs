@@ -390,7 +390,7 @@ fn extract_all_algebras(
         let arms = collect_arrow_arms(&env.arena, pure_alg);
         let unary: Vec<(TypeId, TypeId)> = arms
             .into_iter()
-            .filter_map(|(params, ret)| (params.len() == 1).then_some((params[0], ret)))
+            .filter_map(|(params, ret)| (params.len() == 1).then(|| (params[0], ret)))
             .collect();
         if unary.is_empty() {
             let mname = member

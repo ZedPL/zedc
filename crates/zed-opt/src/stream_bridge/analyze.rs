@@ -303,7 +303,7 @@ fn unwrap_else_elem_get(
         NodeKind::Prim(PrimOp::ArrayGet | PrimOp::BytesGet | PrimOp::RangeGet)
     ) && gins.len() == 2
         && gins[1] == idx_param)
-        .then_some(gins[0])
+        .then(|| gins[0])
 }
 
 pub(super) fn resolve_theta_param(

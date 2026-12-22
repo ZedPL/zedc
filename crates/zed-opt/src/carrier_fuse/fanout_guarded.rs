@@ -113,7 +113,7 @@ fn match_zero_lt_pred(module: &ZirModule, idx: &UseDefIndex, pred: ValueId) -> O
         return None;
     }
     let ins = node_ins(module, nid);
-    (ins.len() == 2 && const_int_of(module, idx, ins[0]) == Some(Int::from(0))).then_some(ins[1])
+    (ins.len() == 2 && const_int_of(module, idx, ins[0]) == Some(Int::from(0))).then(|| ins[1])
 }
 
 fn find_sole_pure_theta(module: &ZirModule, rid: RegionId) -> Option<(NodeId, RegionId)> {

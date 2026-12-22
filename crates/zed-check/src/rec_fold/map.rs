@@ -336,7 +336,7 @@ fn check_single_map_callback(
     let pure_f = without_atoms(&mut env.arena, arg.ty);
     let unary: Vec<(TypeId, TypeId)> = collect_arrow_arms(&env.arena, pure_f)
         .into_iter()
-        .filter_map(|(params, ret)| (params.len() == 1).then_some((params[0], ret)))
+        .filter_map(|(params, ret)| (params.len() == 1).then(|| (params[0], ret)))
         .collect();
     if unary.is_empty() {
         let pname = inputs.interner.resolve(m.param_decl.name).unwrap_or("?");

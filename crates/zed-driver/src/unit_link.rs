@@ -115,7 +115,8 @@ pub fn compile_workspace_file(
     compile_workspace_with_overlays(entry_file, config, &BTreeMap::new()).map(|(ws, _)| ws)
 }
 
-pub(crate) fn compile_workspace_file_mapped(
+/// Compiles `entry_file` and returns the optional multi-unit [`LinkedSpanMap`].
+pub fn compile_workspace_file_mapped(
     entry_file: &Path,
     config: PackageConfig,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {

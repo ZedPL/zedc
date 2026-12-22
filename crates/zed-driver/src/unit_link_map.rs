@@ -62,7 +62,7 @@ impl LinkedSpanMap {
     /// back to its originating file span, returning `None` when unmapped (e.g.
     /// synthetic or embedded prelude spans).
     #[must_use]
-    pub(crate) fn remap_linked_span(&self, span: Span) -> Option<Span> {
+    pub fn remap_linked_span(&self, span: Span) -> Option<Span> {
         self.remap_span(span, self.linked_file)
     }
 

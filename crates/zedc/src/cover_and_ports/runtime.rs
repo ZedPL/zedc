@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use super::{
     CoverArgs,
-    probes::{Site, instrument},
+    probes::{Site, instrument, instrument_with_source},
 };
 use crate::info_and_test::harness;
 use anyhow::{Context, Result, bail};
@@ -17,15 +17,28 @@ pub(super) fn measure_file(
     check_assertions: bool,
 ) -> Result<Vec<Site>> {
     let label = file.display().to_string();
-    let harness::Suite {
+    let harness::CoverSuite {
         mut unit,
         rows,
         source_len,
-        origins,
-    } = harness::open(file, mode, true)?;
+        linked_source,
+        span_map,
+        orig_sources,
+    } = harness::open_for_cover(file, mode)?;
     let port = unit.interner.intern("<coverage>");
-    let (arena, mut sites) = instrument(&unit, source_len, port)?;
-    remap(&mut sites, unit.file_id, origins, &label);
+    let (arena, mut sites) = if span_map.is_some() {
+        let mut linked_sm = zed_span::SourceMap::new();
+        let fid = linked_sm
+            .add_file_raw(&label, &linked_source)
+            .map_err(|e| anyhow::anyhow!("failed to index linked source: {e}"))?;
+        let sf = linked_sm.get(fid).context("missing linked source file")?;
+        instrument_with_source(&unit, sf, source_len, port)?
+    } else {
+        instrument(&unit, source_len, port)?
+    };
+    if let Some(smap) = &span_map {
+        remap_via_span_map(&mut sites, &orig_sources, smap, &label);
+    }
     let arity = zed_driver::entry_arity(&unit, false);
     let kernel = &mut unit
         .staged
@@ -39,12 +52,35 @@ pub(super) fn measure_file(
     zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
     if !rows.is_empty() {
         for row in &rows {
-            let actual =
-                kernel.eval_call_with_ports(row.names[0], &[], &mut ports, &mut unit.interner)?;
-            let expected =
-                kernel.eval_call_with_ports(row.names[1], &[], &mut ports, &mut unit.interner)?;
-            if check_assertions && actual != expected {
-                bail!("test `{}` failed: actual != expected", row.label);
+            match row {
+                harness::CoverCase::BoolFn { label, sym } => {
+                    let actual =
+                        kernel.eval_call_with_ports(*sym, &[], &mut ports, &mut unit.interner)?;
+                    if check_assertions && actual != Value::Bool(true) {
+                        bail!("test `{label}` failed: expected `true`, got `{actual:?}`");
+                    }
+                }
+                harness::CoverCase::Pair {
+                    label,
+                    actual,
+                    expected,
+                } => {
+                    let a = kernel.eval_call_with_ports(
+                        *actual,
+                        &[],
+                        &mut ports,
+                        &mut unit.interner,
+                    )?;
+                    let e = kernel.eval_call_with_ports(
+                        *expected,
+                        &[],
+                        &mut ports,
+                        &mut unit.interner,
+                    )?;
+                    if check_assertions && a != e {
+                        bail!("test `{label}` failed: actual != expected");
+                    }
+                }
             }
         }
     } else if arity.is_some()
@@ -68,6 +104,32 @@ pub(super) fn measure_file(
         }
     }
     Ok(sites)
+}
+
+fn remap_via_span_map(
+    sites: &mut [Site],
+    sources: &zed_span::SourceMap,
+    span_map: &zed_driver::LinkedSpanMap,
+    label: &str,
+) {
+    for site in sites {
+        let linked = zed_span::Span::new(
+            zed_span::FileId(0),
+            zed_span::BytePos(site.start_byte),
+            zed_span::BytePos(site.end_byte),
+        );
+        if let Some(span) = span_map.remap_linked_span(linked)
+            && let Some(file) = sources.get(span.file)
+        {
+            site.file = file.name().to_owned();
+            site.start_byte = span.start.0;
+            site.end_byte = span.end.0;
+            site.line = file.line_col(span.start).line;
+            site.end_line = file.line_col(span.end).line;
+        } else {
+            site.file = format!("<linked {label}>");
+        }
+    }
 }
 
 pub(super) fn run(args: CoverArgs) -> Result<String> {
