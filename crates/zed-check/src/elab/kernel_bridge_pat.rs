@@ -217,14 +217,19 @@ pub(crate) fn build_guarded_kmatch(
         if let Some(g_term) = guard_opt {
             rest = wrap_guarded_arm(ctx, s_var, pats, g_term, body, rest, arm.span);
         } else {
+            let irref = pats
+                .iter()
+                .any(|p| matches!(p, KPattern::Wildcard | KPattern::Bind(_)));
             let mut karms: Vec<KMatchArm> = pats
                 .into_iter()
                 .map(|pattern| KMatchArm { pattern, body })
                 .collect();
-            karms.push(KMatchArm {
-                pattern: KPattern::Wildcard,
-                body: rest,
-            });
+            if !irref {
+                karms.push(KMatchArm {
+                    pattern: KPattern::Wildcard,
+                    body: rest,
+                });
+            }
             rest = ctx.arena.alloc_spanned(
                 Term::Match {
                     scrutinee: s_var,
@@ -447,15 +452,12 @@ mod tests {
             "g() -> int | #a = #a;\nf() -> int = g() else #a -> 1, #a -> 2;\n",
             &mut interner,
         );
-        let oracle = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner);
-        assert!(oracle.is_ok());
-        if let Ok(o) = oracle {
-            let fs = interner.intern("f");
-            assert_eq!(
-                o.eval_call(fs, &[], &mut interner).ok(),
-                Some(Value::Int(Int::from(1)))
-            );
-        }
+        let o = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner).expect("oracle");
+        let fs = interner.intern("f");
+        assert_eq!(
+            o.eval_call(fs, &[], &mut interner).ok(),
+            Some(Value::Int(Int::from(1)))
+        );
         for bad in [
             "struct Node { next: Node | #none }\nf(x: Node | int) -> int = match x { (is Node) -> 1, _ -> 0 };",
             "f(x: int) -> int = match x { (is int[0..=100000000000000000000]) -> 1, _ -> 0 };",
