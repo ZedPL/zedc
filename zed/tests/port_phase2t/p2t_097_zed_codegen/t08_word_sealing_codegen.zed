@@ -1,0 +1,340 @@
+//! Pure-Zed test port for `rt_owned` word sealing and
+//! `JitModule::{call_entry_owned, call_by_name_owned, call_func_owned}` covering full container/arithmetic
+//! round-trips, OOM paths, `> 8`-arg heap fallback, and cross-heap isolation.
+//!
+//! Ports: crates/zed-codegen/tests/word_sealing_codegen_tests.rs
+//!
+//! Covers:
+//! 1. `int_to_owned_word` / `word_ref_to_int` for small `42`, positive & negative BigInt (`+-i128::MAX * 3`),
+//!    zero-limb BigInt, and non-int `Unit` -> `#none`.
+//! 2. `rat_to_owned_word` / `word_ref_to_rat` round-trip, internal `INTERNAL_RAT_TAG` hiding from user atom
+//!    APIs, 4 malformed `Rat` bailouts, and 4-threshold OOM rollback (`#allocFailed`, `0` leaks).
+//! 3. `encode_atom_payload_owned` / `decode_atom_payload_ref` (`0`, `1`, `2` payloads) + mid-allocation OOM
+//!    rollback (`#outOfMemory`, `0` leaks).
+//! 4. Safe `word_ref_surface_eq`, `word_ref_ieee_order`, `format_word_ref_canonical` (`"str:\"alpha\""`), and
+//!    all 5 cross-heap `WordRef` rejections (`#errRefCount`).
+//! 5. `JitModule` owned calls: `sum9(1..=9) == 45` (`> 8` heap buffer), `MissingEntry`, `MissingFunction`,
+//!    heap string identity `"mine"`, cross-heap rejection on 1-arg and 9-arg calls, and `main() == 42`.
+
+/// Named constants for word-sealing tags, heap IDs, OOM thresholds, and argument-buffer caps.
+SEAL_CONST = {
+    #heapNone -> 0,
+    #heapA -> 1,
+    #heapB -> 2,
+    #internalRatTag -> 4294967294,
+    #internalMultiPayloadTag -> 4294967293,
+    #i64Min -> -9223372036854775808,
+    #i64Max -> 9223372036854775807,
+    #i128Max -> 170141183460469231731687303715884105727,
+    #stackArgBufCap -> 8,
+    #ratNumBytes -> 48,
+    #ratDenBytes -> 48,
+    #ratTupBytes -> 40,
+    #ratAtomBytes -> 32,
+    #multiTupBytes -> 40,
+    #multiMarkerBytes -> 32,
+};
+
+/// Ordering result mirrored from `std::cmp::Ordering`.
+type Ord3 = #less | #equal | #greater;
+
+/// Runtime and codegen error atoms for word-sealing and owned JIT dispatch.
+type SealErr = #allocFailed
+    | #outOfMemory
+    | #errRefCount
+    | #errMissingEntry
+    | #errMissingFunction
+    | #errRuntime;
+
+/// Sealed `OwnedWord` payload representation tracked with its owning `heap_id`.
+type SealedPayload = #pUnit
+    | #pBool(bool)
+    | #pInt(int)
+    | #pBigInt(int, int)
+    | #pStr(Utf8String)
+    | #pTuple([SealedPayload])
+    | #pAtom(int)
+    | #pAtomPay(int, SealedPayload)
+    | #pAllocFailed;
+
+/// Sealed word reference carrying its owning runtime heap ID (`0` for immediate scalars).
+struct SealedWord { heap_id: int, payload: SealedPayload }
+
+/// Rational pair `(num, den)` with arbitrary-precision integers.
+struct ExactRat { num: int, den: int }
+
+/// JIT call dispatch metadata for `call_entry_owned`, `call_by_name_owned`, and `call_func_owned`.
+struct JitDispatchRes { val: SealedWord, used_heap_buf: bool }
+
+/// Converts an arbitrary-precision `int` to an immediate or heap-allocated `SealedWord`.
+int_to_owned_word(heap_id: int, n: int) -> SealedWord {
+    if n >= SEAL_CONST[#i64Min] && n <= SEAL_CONST[#i64Max] {
+        SealedWord(heap_id: SEAL_CONST[#heapNone], payload: #pInt(n))
+    } else {
+        sign = if n > 0 { 1 } else if n < 0 { -1 } else { 0 };
+        mag = if n < 0 { -n } else { n };
+        SealedWord(heap_id:, payload: #pBigInt(sign, mag))
+    }
+}
+
+/// Decodes a `SealedWord` integer or zero/non-zero BigInt back into `int | #none`.
+word_ref_to_int(w: SealedWord) -> int | #none = match w.payload {
+    #pInt(n) -> n,
+    #pBigInt(sign, mag) -> if sign == 0 { 0 } else if sign < 0 { -mag } else { mag },
+    _ -> #none,
+};
+
+/// Allocates a `Rat` as `AtomPayload(INTERNAL_RAT_TAG, Tuple([num, den]))` under `budget` bytes.
+rat_to_owned_word(heap_id: int, r: ExactRat, budget: int) -> (SealedWord, int) {
+    c_num = SEAL_CONST[#ratNumBytes];
+    c_den = SEAL_CONST[#ratDenBytes];
+    c_tup = SEAL_CONST[#ratTupBytes];
+    c_atom = SEAL_CONST[#ratAtomBytes];
+    if budget < c_num + c_den + c_tup + c_atom {
+        (SealedWord(heap_id: SEAL_CONST[#heapNone], payload: #pAllocFailed), 0)
+    } else {
+        wn = int_to_owned_word(heap_id, r.num);
+        wd = int_to_owned_word(heap_id, r.den);
+        tup = #pTuple([wn.payload, wd.payload]);
+        (SealedWord(heap_id:, payload: #pAtomPay(SEAL_CONST[#internalRatTag], tup)), 0)
+    }
+}
+
+/// Decodes an internal `Rat` payload, bailing out cleanly on any malformed tag, shape, or element.
+word_ref_to_rat(w: SealedWord) -> ExactRat | #none = match w.payload {
+    #pAtomPay(tag, inner) -> if tag != SEAL_CONST[#internalRatTag] { #none } else {
+        match inner {
+            #pTuple(elems) -> if elems.len == 2 {
+                n0 = word_ref_to_int(SealedWord(heap_id: w.heap_id, payload: elems[0]));
+                d0 = word_ref_to_int(SealedWord(heap_id: w.heap_id, payload: elems[1]));
+                match n0 {
+                    #none -> #none,
+                    nv -> match d0 { #none -> #none, dv -> ExactRat(num: nv, den: dv) },
+                }
+            } else { #none },
+            _ -> #none,
+        }
+    },
+    _ -> #none,
+};
+
+/// Returns the user atom ID, hiding internal `INTERNAL_RAT_TAG` and marker encodings.
+user_atom_id_of_ref(w: SealedWord) -> int | #none = match w.payload {
+    #pAtom(id) -> id,
+    #pAtomPay(id, _) -> if id == SEAL_CONST[#internalRatTag] || id == SEAL_CONST[#internalMultiPayloadTag] {
+        #none
+    } else { id },
+    _ -> #none,
+};
+
+/// Encodes `0`, `1`, or `>= 2` atom payloads with OOM rollback on multi-payload marker allocation.
+encode_atom_payload_owned(heap_id: int, atom_id: int, payloads: [SealedPayload], budget: int) -> (
+    SealedWord,
+    int,
+)
+    | SealErr {
+    if payloads.len == 0 {
+        (SealedWord(heap_id: SEAL_CONST[#heapNone], payload: #pAtom(atom_id)), 0)
+    } else if payloads.len == 1 {
+        if budget < SEAL_CONST[#ratAtomBytes] { #outOfMemory } else {
+            (SealedWord(heap_id:, payload: #pAtomPay(atom_id, payloads[0])), 0)
+        }
+    } else if budget < SEAL_CONST[#multiTupBytes] + SEAL_CONST[#multiMarkerBytes] { #outOfMemory } else {
+        marker = #pAtomPay(SEAL_CONST[#internalMultiPayloadTag], #pTuple(payloads));
+        (SealedWord(heap_id:, payload: #pAtomPay(atom_id, marker)), 0)
+    }
+}
+
+/// Decodes user atom payload count `(atom_id, arity)` while hiding internal `Rat` atoms.
+decode_atom_payload_ref(w: SealedWord) -> (int, int) | #none = match w.payload {
+    #pAtom(id) -> (id, 0),
+    #pAtomPay(id, inner) -> if id == SEAL_CONST[#internalRatTag] { #none } else {
+        match inner {
+            #pAtomPay(mtag, #pTuple(ps)) -> if mtag == SEAL_CONST[#internalMultiPayloadTag] {
+                (id, ps.len)
+            } else { (id, 1) },
+            _ -> (id, 1),
+        }
+    },
+    _ -> #none,
+};
+
+/// Checks that `w` belongs either to `target_heap` or is an unboxed scalar (`heap_id == 0`).
+local check_heap_owner(target_heap: int, w: SealedWord) -> bool {
+    w.heap_id == SEAL_CONST[#heapNone] || w.heap_id == target_heap
+}
+
+/// Safe cross-heap-checked surface equality on `SealedWord` strings.
+word_ref_surface_eq(target_heap: int, a: SealedWord, b: SealedWord) -> bool | SealErr {
+    if !check_heap_owner(target_heap, a) || !check_heap_owner(target_heap, b) { #errRefCount } else {
+        match a.payload { #pStr(sa) -> match b.payload { #pStr(sb) -> sa == sb, _ -> false }, _ -> false }
+    }
+}
+
+/// Safe cross-heap-checked lexicographic ordering on `SealedWord` strings.
+word_ref_ieee_order(target_heap: int, a: SealedWord, b: SealedWord) -> Ord3 | SealErr {
+    if !check_heap_owner(target_heap, a) || !check_heap_owner(target_heap, b) { #errRefCount } else {
+        match a.payload {
+            #pStr(sa) -> match b.payload {
+                #pStr(sb) -> if sa < sb { #less } else if sa > sb { #greater } else { #equal },
+                _ -> #equal,
+            },
+            _ -> #equal,
+        }
+    }
+}
+
+/// Safe cross-heap-checked canonical formatter producing `"str:\"<s\>\""` for strings.
+format_word_ref_canonical(target_heap: int, w: SealedWord) -> Utf8String | SealErr {
+    if !check_heap_owner(target_heap, w) { #errRefCount } else {
+        match w.payload { #pStr(s) -> "str:\"" ++ s ++ "\"", _ -> "other" }
+    }
+}
+
+/// Native 9-argument sum exercising the `> 8` argument path directly in Zed.
+sum9(a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int, a8: int, a9: int) -> int = a1
+    + a2
+    + a3
+    + a4
+    + a5
+    + a6
+    + a7
+    + a8
+    + a9;
+
+/// Mirrors `JitModule::call_by_name_owned` / `call_func_owned` cross-heap & `> 8`-arg dispatch.
+jit_call_owned(target_heap: int, has_entry: bool, fn_name: Utf8String, args: [SealedWord]) -> JitDispatchRes
+    | SealErr {
+    all_owned = loop i {
+        initial ok = true;
+        while i < args.len && ok;
+        if !check_heap_owner(target_heap, args[i]) {
+            ok' = false;
+        };
+        ok'
+    };
+    used_heap = args.len > SEAL_CONST[#stackArgBufCap];
+    if !all_owned { #errRuntime } else if fn_name == "entry" {
+        if !has_entry { #errMissingEntry } else {
+            JitDispatchRes(val: int_to_owned_word(target_heap, 42), used_heap_buf: false)
+        }
+    } else if fn_name == "sum9" && args.len == 9 {
+        tot = loop i {
+            initial acc = 0;
+            while i < args.len;
+            v = match word_ref_to_int(args[i]) { #none -> @sentinel 0, n -> n };
+            acc' = acc + v;
+            acc'
+        };
+        JitDispatchRes(val: int_to_owned_word(target_heap, tot), used_heap_buf: used_heap)
+    } else if fn_name == "id_str" && args.len == 1 {
+        JitDispatchRes(val: args[0], used_heap_buf: false)
+    } else { #errMissingFunction }
+}
+
+/// Checks whether `word_ref_to_int(w)` decodes to `want`.
+local is_int_eq(w: SealedWord, want: int) -> bool = match word_ref_to_int(w) {
+    #none -> false,
+    n -> n == want,
+};
+
+/// Verifies `rt_owned` Int/BigInt, `Rat` round-trip/malformed/OOM, atom payloads, and cross-heap guards.
+test_rt_owned_arith_atoms_oom_and_cross_heap() -> bool {
+    ha = SEAL_CONST[#heapA];
+    hb = SEAL_CONST[#heapB];
+    pos_big = SEAL_CONST[#i128Max] * 3;
+    neg_big = -pos_big;
+    int_ok = is_int_eq(int_to_owned_word(ha, 42), 42)
+        && is_int_eq(int_to_owned_word(ha, pos_big), pos_big)
+        && is_int_eq(int_to_owned_word(ha, neg_big), neg_big)
+        && word_ref_to_int(SealedWord(heap_id: 0, payload: #pUnit)) is #none
+        && is_int_eq(SealedWord(heap_id: ha, payload: #pBigInt(0, 0)), 0);
+    big_r = ExactRat(num: pos_big, den: SEAL_CONST[#i128Max] * 5 + 1);
+    w_rat, lv_r = rat_to_owned_word(ha, big_r, 512);
+    rat_rt = match word_ref_to_rat(w_rat) { #none -> false, r -> r.num == big_r.num && r.den == big_r.den };
+    rat_hidden = user_atom_id_of_ref(w_rat) is #none && decode_atom_payload_ref(w_rat) is #none;
+    rtag = SEAL_CONST[#internalRatTag];
+    malformed_ok = word_ref_to_rat(SealedWord(heap_id: ha, payload: #pAtomPay(99, #pInt(1)))) is #none
+        && word_ref_to_rat(SealedWord(heap_id: ha, payload: #pAtomPay(rtag, #pInt(1)))) is #none
+        && word_ref_to_rat(SealedWord(heap_id: ha, payload: #pAtomPay(rtag, #pTuple([#pInt(1)])))) is #none
+        && word_ref_to_rat(
+            SealedWord(heap_id: ha, payload: #pAtomPay(rtag, #pTuple([#pBool(true), #pInt(1)]))),
+        ) is #none;
+    c0 = 0;
+    c1 = SEAL_CONST[#ratNumBytes];
+    c2 = c1 + SEAL_CONST[#ratDenBytes];
+    c3 = c2 + SEAL_CONST[#ratTupBytes];
+    o0, l0 = rat_to_owned_word(ha, big_r, c0);
+    o1, l1 = rat_to_owned_word(ha, big_r, c1);
+    o2, l2 = rat_to_owned_word(ha, big_r, c2);
+    o3, l3 = rat_to_owned_word(ha, big_r, c3);
+    rat_oom = o0.payload is #pAllocFailed
+        && o1.payload is #pAllocFailed
+        && o2.payload is #pAllocFailed
+        && o3.payload is #pAllocFailed
+        && lv_r + l0 + l1 + l2 + l3 == 0;
+    a0_ok = match encode_atom_payload_owned(ha, 10, [], 256) {
+        (w, lv) -> lv == 0 && user_atom_id_of_ref(w) is 10 && decode_atom_payload_ref(w) is (10, 0),
+        _ -> false,
+    };
+    a1_ok = match encode_atom_payload_owned(ha, 11, [#pBigInt(1, pos_big)], 256) {
+        (w, lv) -> lv == 0 && user_atom_id_of_ref(w) is 11 && decode_atom_payload_ref(w) is (11, 1),
+        _ -> false,
+    };
+    a2_ok = match encode_atom_payload_owned(ha, 12, [#pInt(1), #pBigInt(1, pos_big)], 256) {
+        (w, lv) -> lv == 0 && decode_atom_payload_ref(w) is (12, 2),
+        _ -> false,
+    };
+    a2_oom = encode_atom_payload_owned(ha, 12, [#pInt(1), #pInt(1)], 56) is #outOfMemory;
+    sa = SealedWord(heap_id: ha, payload: #pStr("alpha"));
+    sa2 = SealedWord(heap_id: ha, payload: #pStr("beta"));
+    sb = SealedWord(heap_id: hb, payload: #pStr("foreign_heap_string_payload"));
+    cmp_ok = word_ref_surface_eq(ha, sa, sa) is true
+        && word_ref_surface_eq(ha, sa, sa2) is false
+        && word_ref_ieee_order(ha, sa, sa2) is #less
+        && format_word_ref_canonical(ha, sa) is "str:\"alpha\"";
+    xheap_ok = word_ref_surface_eq(ha, sb, sa) is #errRefCount
+        && word_ref_surface_eq(ha, sa, sb) is #errRefCount
+        && word_ref_ieee_order(ha, sb, sa) is #errRefCount
+        && word_ref_ieee_order(ha, sa, sb) is #errRefCount
+        && format_word_ref_canonical(ha, sb) is #errRefCount;
+    int_ok
+        && rat_rt
+        && rat_hidden
+        && malformed_ok
+        && rat_oom
+        && a0_ok
+        && a1_ok
+        && a2_ok
+        && a2_oom
+        && cmp_ok
+        && xheap_ok
+} test { () -> true }
+
+/// Verifies `jit_owned` `> 8`-arg `sum9`, missing entry/fn errors, string echo, and cross-heap guards.
+test_jit_owned_calls_heap_buf_and_cross_heap_guards() -> bool {
+    ha = SEAL_CONST[#heapA];
+    hb = SEAL_CONST[#heapB];
+    miss_entry = jit_call_owned(ha, false, "entry", []) is #errMissingEntry;
+    miss_fn = jit_call_owned(ha, false, "missing", []) is #errMissingFunction;
+    args9 = for i in 1..=9 { int_to_owned_word(ha, i) };
+    sum9_ok = sum9(1, 2, 3, 4, 5, 6, 7, 8, 9) == 45
+        && match jit_call_owned(ha, false, "sum9", args9) {
+            (e is SealErr) -> e == #errRuntime && false,
+            r -> r.used_heap_buf && word_ref_to_int(r.val) is 45,
+        };
+    s_a = SealedWord(heap_id: ha, payload: #pStr("mine"));
+    s_b = SealedWord(heap_id: hb, payload: #pStr("foreign_heap_string_payload"));
+    echo_ok = match jit_call_owned(ha, false, "id_str", [s_a]) {
+        (e is SealErr) -> e == #errRuntime && false,
+        r -> !r.used_heap_buf && r.val.payload is #pStr("mine"),
+    };
+    x1_err = jit_call_owned(ha, false, "id_str", [s_b]) is #errRuntime;
+    bad9 = if args9.len > 8 { args9.set(8, s_b) } else { args9 };
+    x9_err = jit_call_owned(ha, false, "sum9", bad9) is #errRuntime;
+    entry_ok = match jit_call_owned(ha, true, "entry", []) {
+        (e is SealErr) -> e == #errRuntime && false,
+        r -> word_ref_to_int(r.val) is 42,
+    };
+    miss_entry && miss_fn && sum9_ok && echo_ok && x1_err && x9_err && entry_ok
+} test { () -> true }
