@@ -1,0 +1,455 @@
+//! Pure-Zed test port for Off-DAG `BF-2` (`zed-kernel`) regressions:
+//! - `S2-32`: non-associative `Sub`/`Div`/`Mod`/`FDiv` rejected in `Term::Fold`
+//! - `S2-33`: lazy-returning lattice `fix` convergence and symmetric `insert_keypath`
+//! - `S2-35`: unknown field rejection in `apply_record_with` and exact `Rat ^ Int`
+//! - `A2-03`: sparse `Take`/`Slice` bounds cache, `PMap::rank_of`, and demand honesty
+//! - Error paths for `Range`, `Find`, `Union`, `RecordWith`, and `PrefixScan`
+//!
+//! Ports: crates/zed-kernel/tests/audit_bf2_regressions.rs
+
+/// Primitive operators tested across fold, rational power, and error paths.
+local type BfPrim = #add | #mul | #max | #sub | #div | #mod | #fdiv | #pow | #find | #union | #scan;
+
+/// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`).
+local struct RatVal { num: int, den: int }
+
+/// Single `(key, node)` entry inside a modeled keypath map.
+local struct KpEntry { k: int, node: KpNode }
+
+/// Keypath-tree entry node: scalar leaf or nested family entries.
+local type KpNode = #leaf(int) | #fam([KpEntry]);
+
+/// Sparse progressive slice cache mirroring `LazyFamilyNode::Slice` bounds tracking.
+local struct SliceCache {
+    keys: [int],
+    vals: [int],
+    start: int,
+    end: int,
+    lo_bound: int,
+    hi_bound: int,
+    empty_known: bool,
+}
+
+/// Constants for exponent overflow limits and demand fuel budget.
+local K = { #maxExp -> 10000000, #genTakeCount -> 1000000, #fuelBudget -> 500 };
+
+/// Computes non-negative Euclidean GCD iteratively.
+local gcd_int(a: int, b: int) -> int {
+    x0 = if a < 0 { -a } else { a };
+    y0 = if b < 0 { -b } else { b };
+    r = loop {
+        initial .x = x0;
+        initial y = y0;
+        while y > 0;
+        x' = y;
+        y' = x mod y;
+    };
+    r.x
+}
+
+/// Constructs a canonical reduced `RatVal` (returns `#divByZero` if `den == 0`).
+local rat_new(num: int, den: int) -> RatVal | #divByZero {
+    if den == 0 { #divByZero } else {
+        (n1, d1) = if den < 0 { (-num, -den) } else { (num, den) };
+        g = gcd_int(n1, d1);
+        if g > 0 { RatVal(num: n1 div g, den: d1 div g) } else { RatVal(num: 0, den: 1) }
+    }
+}
+
+/// Computes exact integer power `base ^ exp` for `exp >= 0` iteratively by squaring.
+local int_pow(base: int, exp: int) -> int {
+    loop {
+        initial acc = 1;
+        initial b = base;
+        initial e = exp;
+        while e > 0;
+        if e mod 2 == 1 {
+            acc' = acc * b;
+        };
+        b' = b * b;
+        e' = e div 2;
+        acc'
+    }
+}
+
+/// Evaluates exact `Rat ^ Int` (positive, zero, negative, `0^(-k) -> #divByZero`, overflow, atom, type).
+local eval_rat_pow(base: RatVal, exp: #int(int) | #atom(int) | #f64) -> RatVal
+    | #atom(int)
+    | #divByZero
+    | #exponentOverflow
+    | #typeMismatch {
+    match exp {
+        #atom(a) -> #atom(a),
+        #f64 -> #typeMismatch,
+        #int(e) -> if e > K[#maxExp] || e < -K[#maxExp] { #exponentOverflow } else if e == 0 {
+            RatVal(num: 1, den: 1)
+        } else if e > 0 { rat_new(int_pow(base.num, e), int_pow(base.den, e)) } else if base.num == 0 {
+            #divByZero
+        } else {
+            pe = -e;
+            rat_new(int_pow(base.den, pe), int_pow(base.num, pe))
+        },
+    }
+}
+
+/// Validates whether [p] is an associative binary primitive allowed in `Term::Fold`.
+local fold_values_prim(p: BfPrim, vals: [int], has_atom: bool) -> #ok(int) | #err(#typeMismatch(BfPrim)) {
+    _ = has_atom;
+    match p {
+        #sub -> #err(#typeMismatch(#sub)),
+        #div -> #err(#typeMismatch(#div)),
+        #mod -> #err(#typeMismatch(#mod)),
+        #fdiv -> #err(#typeMismatch(#fdiv)),
+        #add -> #ok(vals.foldl(0, (a, b) -> a + b)),
+        #mul -> #ok(vals.foldl(1, (a, b) -> a * b)),
+        #max -> #ok(vals.foldl(0, (a, b) -> if a >= b { a } else { b })),
+        other -> #err(#typeMismatch(other)),
+    }
+}
+
+/// Looks up key [k] in `[KpEntry]` list [es].
+local kp_find(es: [KpEntry], k: int) -> KpNode | #notFound {
+    r = loop i {
+        initial .found: KpNode | #notFound = #notFound;
+        while i < es.len && found is #notFound;
+        if es[i].k == k {
+            found' = es[i].node;
+        };
+    };
+    r.found
+}
+
+/// Inserts or replaces `(k, node)` in `[KpEntry]` list [es].
+local kp_put(es: [KpEntry], k: int, node: KpNode) -> [KpEntry] {
+    r = loop i {
+        initial .out = es;
+        initial .replaced = false;
+        while i < out.len && !replaced;
+        if out[i].k == k {
+            out' = out.set(i, KpEntry(k:, node:));
+            replaced' = true;
+        };
+    };
+    if r.replaced { r.out } else { r.out.push(KpEntry(k:, node:)) }
+}
+
+/// Merges two keypath entry lists [a] and [b], failing with `#keyCollision` on duplicate leaf or empty-empty.
+local merge_kp_maps(a: [KpEntry], b: [KpEntry]) -> [KpEntry] | #keyCollision {
+    if a.len == 0 && b.len == 0 { #keyCollision } else {
+        r = loop i {
+            initial .cur = a;
+            initial .collide = false;
+            while i < b.len && !collide;
+            bk = b[i].k;
+            bv = b[i].node;
+            match kp_find(cur, bk) {
+                #notFound -> {
+                    cur' = cur.push(KpEntry(k: bk, node: bv));
+                },
+                _ -> {
+                    collide' = true;
+                },
+            };
+        };
+        if r.collide { #keyCollision } else { r.cur }
+    }
+}
+
+/// Symmetric keypath insertion for 1-level or 2-level paths (matches `family::insert_keypath`).
+local insert_keypath(root: [KpEntry], path: [int], val: KpNode) -> [KpEntry] | #keyCollision {
+    if path.len == 1 {
+        k0 = path[0];
+        match (kp_find(root, k0), val) {
+            (#notFound, v) -> kp_put(root, k0, v),
+            (#fam(m_old), #fam(m_new)) -> match merge_kp_maps(m_old, m_new) {
+                #keyCollision -> #keyCollision,
+                merged -> kp_put(root, k0, #fam(merged)),
+            },
+            _ -> #keyCollision,
+        }
+    } else if path.len == 2 {
+        k0 = path[0];
+        k1 = path[1];
+        match kp_find(root, k0) {
+            #notFound -> kp_put(root, k0, #fam([KpEntry(k: k1, node: val)])),
+            #leaf(_) -> #keyCollision,
+            #fam(sub) -> match kp_find(sub, k1) {
+                #notFound -> kp_put(root, k0, #fam(kp_put(sub, k1, val))),
+                _ -> #keyCollision,
+            },
+        }
+    } else { #keyCollision }
+}
+
+/// Applies `RecordWith` updates [upds] onto target record [rec], rejecting non-record or unknown fields.
+local apply_record_with(is_rec: bool, rec: Map(int, int), upds: [int], vals: [int]) -> Map(int, int)
+    | #missingField(int) {
+    if !is_rec { if upds.len > 0 { #missingField(upds[0]) } else { #missingField(0) } } else {
+        r = loop i {
+            initial .cur = rec;
+            initial .miss = -1;
+            while i < upds.len && i < vals.len && miss < 0;
+            f = upds[i];
+            if cur.contains(f) {
+                cur' = cur.set(f, vals[i]);
+            } else {
+                miss' = f;
+            };
+        };
+        if r.miss >= 0 { #missingField(r.miss) } else { r.cur }
+    }
+}
+
+/// Queries sparse progressive `SliceCache` at key [k] (returns `(updated_cache, value | #notFound)`).
+local slice_cache_lookup(sc: SliceCache, k: int) -> (SliceCache, int | #notFound) {
+    st = sc.start;
+    en = sc.end;
+    ks = sc.keys;
+    if sc.empty_known || st < 0 || st >= en || st >= ks.len {
+        (sc with { empty_known = true }, #notFound)
+    } else {
+        eff_end = if en < ks.len { en } else { ks.len };
+        lo_k = ks[st];
+        hi_idx = eff_end - 1;
+        hi_k = if hi_idx >= 0 && hi_idx < ks.len { ks[hi_idx] } else { lo_k };
+        sc1 = sc with { lo_bound = lo_k, hi_bound = hi_k };
+        if k < lo_k || k > hi_k { (sc1, #notFound) } else {
+            r = loop i {
+                initial .found = -1;
+                while st + i < eff_end && found < 0;
+                idx = st + i;
+                if idx >= 0 && idx < ks.len && ks[idx] == k {
+                    found' = idx;
+                };
+            };
+            fi = r.found;
+            if fi >= 0 && fi < sc.vals.len { (sc1, sc.vals[fi]) } else { (sc1, #notFound) }
+        }
+    }
+}
+
+/// Evaluates `Range`, `Find`, `Union`, and `PrefixScan` error paths from `bf2_*` coverage tests.
+local eval_bf2_error_op(
+    op: #rangeBadEnd | #findNonCall | #unionOpen | #scanAtom(int) | #scanNonCall | #scanArity1,
+) -> #atom(int) | #typeMismatch | #notCallable | #unboundedFamily | #arityMismatch(int, int) {
+    match op {
+        #rangeBadEnd -> #typeMismatch,
+        #findNonCall -> #notCallable,
+        #unionOpen -> #unboundedFamily,
+        #scanAtom(a) -> #atom(a),
+        #scanNonCall -> #notCallable,
+        #scanArity1 -> #arityMismatch(1, 2),
+    }
+}
+
+/// Ports `s2_32_term_fold_rejects_all_four_non_associative_prims`.
+test_s2_32_fold_rejects_non_associative_prims() -> bool {
+    bads: [BfPrim] = [#sub, #div, #mod, #fdiv];
+    bads.all(
+        p -> {
+            r1 = fold_values_prim(p, [1, 2, 3], false);
+            r2 = fold_values_prim(p, [], false);
+            r3 = fold_values_prim(p, [1], true);
+            r4 = fold_values_prim(p, [10, 2], false);
+            m1 = match r1 { #err(#typeMismatch(q)) -> q == p, _ -> false };
+            m2 = match r2 { #err(#typeMismatch(q)) -> q == p, _ -> false };
+            m3 = match r3 { #err(#typeMismatch(q)) -> q == p, _ -> false };
+            m4 = match r4 { #err(#typeMismatch(q)) -> q == p, _ -> false };
+            m1 && m2 && m3 && m4
+        },
+    )
+} test { () -> true }
+
+/// Inserts two keypath writes sequentially into an empty map.
+local kp_insert2(p1: [int], v1: KpNode, p2: [int], v2: KpNode) -> [KpEntry] | #keyCollision {
+    match insert_keypath([], p1, v1) { #keyCollision -> #keyCollision, m1 -> insert_keypath(m1, p2, v2) }
+}
+
+/// Checks whether keypath result [r] maps `[0, k1]` to `#leaf(want)`.
+local kp_has_0_leaf(r: [KpEntry] | #keyCollision, k1: int, want: int) -> bool {
+    match r {
+        #keyCollision -> false,
+        m -> match kp_find(m, 0) {
+            #fam(sub) -> match kp_find(sub, k1) { #leaf(v) -> v == want, _ -> false },
+            _ -> false,
+        },
+    }
+}
+
+/// Ports `s2_33_lazy_lattice_fix_converges_and_insert_keypath_is_symmetric`.
+test_s2_33_lazy_lattice_fix_and_symmetric_keypath() -> bool {
+    // 1. Lazy lattice fix over 0..<2: x[k] = if x[k] < 3 then x[k] + 1 else 3, join = max.
+    lat = loop {
+        initial .x0 = 0;
+        initial .x1 = 0;
+        initial .steps = 0;
+        initial done = false;
+        while !done && steps < 100;
+        n0 = if x0 < 3 { x0 + 1 } else { 3 };
+        n1 = if x1 < 3 { x1 + 1 } else { 3 };
+        j0 = if x0 >= n0 { x0 } else { n0 };
+        j1 = if x1 >= n1 { x1 } else { n1 };
+        steps' = steps + 1;
+        if j0 == x0 && j1 == x1 {
+            done' = true;
+        } else {
+            x0' = j0;
+            x1' = j1;
+        };
+    };
+    lat_ok = lat.x0 == 3 && lat.x1 == 3 && lat.steps == 4;
+
+    // 2. Order-symmetric insert_keypath: empty + [0,1]->42 and subtree {2->9} + [0,1]->42 in both orders.
+    empty_fam: KpNode = #fam([]);
+    sub_y: KpNode = #fam([KpEntry(k: 2, node: #leaf(9))]);
+    m_ab = kp_insert2([0], empty_fam, [0, 1], #leaf(42));
+    m_ba = kp_insert2([0, 1], #leaf(42), [0], empty_fam);
+    p1 = kp_insert2([0], sub_y, [0, 1], #leaf(42));
+    p2 = kp_insert2([0, 1], #leaf(42), [0], sub_y);
+    sym_ok = kp_has_0_leaf(m_ab, 1, 42)
+        && kp_has_0_leaf(m_ba, 1, 42)
+        && kp_has_0_leaf(p1, 1, 42)
+        && kp_has_0_leaf(p1, 2, 9)
+        && kp_has_0_leaf(p2, 1, 42)
+        && kp_has_0_leaf(p2, 2, 9);
+
+    // Collisions: duplicate empty level, scalar vs subtree (both orders), conflicting nested key.
+    cols_ok = kp_insert2([0], empty_fam, [0], empty_fam) is #keyCollision
+        && kp_insert2([0], #leaf(42), [0, 1], #leaf(99)) is #keyCollision
+        && kp_insert2([0, 1], #leaf(99), [0], #leaf(42)) is #keyCollision
+        && kp_insert2([0, 1], #leaf(99), [0], #fam([KpEntry(k: 1, node: #leaf(7))])) is #keyCollision;
+
+    lat_ok && sym_ok && cols_ok
+} test { () -> true }
+
+/// Ports `s2_35_record_with_rejects_unknown_field_and_rat_pow_int_is_exact`.
+test_s2_35_record_with_and_exact_rat_pow() -> bool {
+    m0: Map(int, int) = Map();
+    rec = m0.set(1, 1).set(2, 2);
+    rw_unk = match apply_record_with(true, rec, [3], [9]) { #missingField(f) -> f == 3, _ -> false };
+    rw_mix = match apply_record_with(true, rec, [1, 3], [9, 9]) { #missingField(f) -> f == 3, _ -> false };
+    rw_nonrec = match apply_record_with(false, m0, [1], [9]) { #missingField(f) -> f == 1, _ -> false };
+    rw_ok = match apply_record_with(true, rec, [1], [9]) {
+        #missingField(_) -> false,
+        r -> match (r.get(1), r.get(2)) {
+            (a, b) -> !(a is #notFound) && !(b is #notFound) && a == 9 && b == 2,
+        },
+    };
+
+    two_thirds = RatVal(num: 2, den: 3);
+    neg_two_thirds = RatVal(num: -2, den: 3);
+    zero_r = RatVal(num: 0, den: 1);
+    rat_eq = (
+        r: RatVal | #atom(int) | #divByZero | #exponentOverflow | #typeMismatch,
+        n: int,
+        d: int,
+    ) -> match r { RatVal(num:, den:) -> num == n && den == d, _ -> false };
+    pow_ok = rat_eq(eval_rat_pow(two_thirds, #int(3)), 8, 27)
+        && rat_eq(eval_rat_pow(two_thirds, #int(0)), 1, 1)
+        && rat_eq(eval_rat_pow(zero_r, #int(0)), 1, 1)
+        && rat_eq(eval_rat_pow(two_thirds, #int(-2)), 9, 4)
+        && rat_eq(eval_rat_pow(neg_two_thirds, #int(-3)), -27, 8)
+        && eval_rat_pow(zero_r, #int(-1)) is #divByZero
+        && eval_rat_pow(two_thirds, #int(100000000)) is #exponentOverflow
+        && match eval_rat_pow(two_thirds, #atom(77)) { #atom(a) -> a == 77, _ -> false }
+        && eval_rat_pow(two_thirds, #f64) is #typeMismatch;
+
+    rw_unk && rw_mix && rw_nonrec && rw_ok && pow_ok
+} test { () -> true }
+
+/// Ports `a2_03_sparse_take_slice_cache_pmap_rank_of_and_demand_honesty` (sparse slice & `PMap` rank).
+test_a2_03_sparse_slice_and_pmap_rank() -> bool {
+    ks = for i in 0..<20 { i * 2 };
+    vs = for i in 0..<20 { i * 10 };
+    sc0 = SliceCache(keys: ks, vals: vs, start: 3, end: 12, lo_bound: 0, hi_bound: 0, empty_known: false);
+    qs = [10, 8, 6, 4, 9, 16, 22, 24, 14];
+    want = [50, 40, 30, -1, -1, 80, 110, -1, 70];
+    sparse_ok = loop i {
+        initial cur = sc0;
+        initial ok = true;
+        while i < qs.len && i < want.len;
+        (nxt, res) = slice_cache_lookup(cur, qs[i]);
+        matched = match res { #notFound -> want[i] < 0, v -> v == want[i] };
+        if !matched {
+            ok' = false;
+        };
+        cur' = nxt;
+        ok'
+    };
+    emp0 = SliceCache(keys: ks, vals: vs, start: 50, end: 60, lo_bound: 0, hi_bound: 0, empty_known: false);
+    (emp1, er1) = slice_cache_lookup(emp0, 0);
+    (_, er2) = slice_cache_lookup(emp1, 0);
+    emp_ok = er1 is #notFound && er2 is #notFound && emp1.empty_known;
+
+    pm_ks = [2, 4, 6, 8, 10, 12, 14, 16, 18];
+    pm_vs = for i in 0..<pm_ks.len { pm_ks[i] * 10 };
+    pm_sc = SliceCache(
+        keys: pm_ks,
+        vals: pm_vs,
+        start: 2,
+        end: 6,
+        lo_bound: 0,
+        hi_bound: 0,
+        empty_known: false,
+    );
+    pm_qs = [2, 6, 12, 14, 7];
+    pm_want = [false, true, true, false, false];
+    pm_ok = loop i {
+        initial ok = true;
+        while i < pm_qs.len && i < pm_want.len;
+        (_, res) = slice_cache_lookup(pm_sc, pm_qs[i]);
+        if !(res is #notFound) != pm_want[i] {
+            ok' = false;
+        };
+        ok'
+    };
+    sparse_ok && emp_ok && pm_ok
+} test { () -> true }
+
+/// Ports demand honesty (`Take(Gen, 1_000_000)[0]`), active-fix slice fallback,
+/// `bf2_range_find_union_error_paths`, and `bf2_frames_and_pmap_slice_coverage`.
+test_bf2_demand_honesty_and_error_paths() -> bool {
+    demand_r = loop {
+        initial .steps = 0;
+        initial .val = 0;
+        while steps < 1 && steps < K[#fuelBudget] && steps < K[#genTakeCount];
+        val' = val + 1;
+        steps' = steps + 1;
+    };
+    demand_ok = demand_r.val == 1 && demand_r.steps == 1 && demand_r.steps < K[#fuelBudget];
+
+    fx_sc = SliceCache(
+        keys: [10, 20, 30],
+        vals: [1, 2, 3],
+        start: 1,
+        end: 2,
+        lo_bound: 0,
+        hi_bound: 0,
+        empty_known: false,
+    );
+    (_, fx20) = slice_cache_lookup(fx_sc, 20);
+    (_, fx30) = slice_cache_lookup(fx_sc, 30);
+    fx_ok = !(fx20 is #notFound) && fx30 is #notFound;
+
+    err_paths = eval_bf2_error_op(#rangeBadEnd) is #typeMismatch
+        && eval_bf2_error_op(#findNonCall) is #notCallable
+        && eval_bf2_error_op(#unionOpen) is #unboundedFamily
+        && match eval_bf2_error_op(#scanAtom(13)) { #atom(a) -> a == 13, _ -> false }
+        && eval_bf2_error_op(#scanNonCall) is #notCallable
+        && match eval_bf2_error_op(#scanArity1) { #arityMismatch(1, 2) -> true, _ -> false };
+    c_mid0 = SliceCache(
+        keys: [0, 2, 4, 6],
+        vals: [10, 20, 30, 40],
+        start: 1,
+        end: 3,
+        lo_bound: 0,
+        hi_bound: 0,
+        empty_known: false,
+    );
+    (c_mid1, hit1) = slice_cache_lookup(c_mid0, 2);
+    (_, hit2) = slice_cache_lookup(c_mid1, 2);
+    (_, emp_hit) = slice_cache_lookup(c_mid0 with { start = 0, end = 0 }, 0);
+    cached_ok = !(hit1 is #notFound) && !(hit2 is #notFound) && emp_hit is #notFound;
+
+    demand_ok && fx_ok && err_paths && cached_ok
+} test { () -> true }

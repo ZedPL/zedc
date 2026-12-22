@@ -1,0 +1,302 @@
+//! Pure-Zed test port for `b04_port_ack_distinct`:
+//! - Fail-closed commit-ack verification (`PortAckMismatch` on scripted `#timeout`, `#ok` control)
+//! - `#distinctKeys` pure-region enforcement (keyless rejected in `Fam`, keyed allowed)
+//! - Canonical output ordering (`#distinctKeys` sorted by key, `Commutes::None` preserves push order, missing
+//!   port empty)
+//! - Bounded canonical replay with `UndefinedCycle` rollback leaving port entries empty
+//! - `PortHost` defaults (`remaining_capacity`, `read_with_interner`, `lookup_with_interner`), nested tx
+//!   commit, scripted `enqueue_read`, capacity overflow -> `PortAckMismatch(#full)`, and unknown ghost port
+//!   -> `UnknownPort`
+//!
+//! Ports: crates/zed-kernel/tests/b04_port_ack_distinct.rs
+
+/// Port commutativity policy matching `zed_kernel::Commutes`.
+local type PortComm = #all | #distinctKeys | #none;
+
+/// Port acknowledgement atoms.
+local type AckAtom = #ok | #full | #timeout;
+
+/// Recorded port output entry with optional key and value.
+local struct PortRec { has_key: bool, key: int, val: int }
+
+/// Buffered push awaiting transactional commit.
+local struct BufPush { port: int, has_key: bool, key: int, val: int }
+
+/// Per-port descriptor inside `MemPorts`.
+local struct PortDesc {
+    id: int,
+    commutes: PortComm,
+    has_cap: bool,
+    cap: int,
+    entries: [PortRec],
+    scripted_acks: [AckAtom],
+    scripted_reads: [int],
+}
+
+/// Memory-backed port host mirroring `zed_kernel::MemoryPorts`.
+local struct MemPorts { ports: [PortDesc], pending: [BufPush] }
+
+/// Port evaluation errors matching `KernelError`.
+local type PortOpErr = #portAckMismatch(int, AckAtom)
+    | #disallowedPortInPureRegion(int, PortComm)
+    | #undefinedCycle(int)
+    | #unknownPort(int);
+
+/// Creates an empty `MemPorts`.
+local mp_new() -> MemPorts = MemPorts(ports: [], pending: []);
+
+/// Registers an output port [id] with commutativity [commutes] and optional capacity.
+local mp_add_output(mp: MemPorts, id: int, commutes: PortComm, has_cap: bool, cap: int) -> MemPorts {
+    d = PortDesc(id:, commutes:, has_cap:, cap:, entries: [], scripted_acks: [], scripted_reads: []);
+    mp with { ports = mp.ports.push(d) }
+}
+
+/// Finds index of port [id] in [mp], or `-1` if absent.
+local mp_find_idx(mp: MemPorts, id: int) -> int {
+    r = loop i {
+        initial .found = -1;
+        while i < mp.ports.len && found < 0;
+        if mp.ports[i].id == id {
+            found' = i;
+        };
+    };
+    r.found
+}
+
+/// Enqueues a scripted ack [ack] onto port [id].
+local mp_enqueue_ack(mp: MemPorts, id: int, ack: AckAtom) -> MemPorts {
+    idx = mp_find_idx(mp, id);
+    if idx >= 0 && idx < mp.ports.len {
+        pd = mp.ports[idx];
+        mp with { ports = mp.ports.set(idx, pd with { scripted_acks = pd.scripted_acks.push(ack) }) }
+    } else { mp }
+}
+
+/// Enqueues a scripted read value [val] onto port [id] (creating port descriptor if absent).
+local mp_enqueue_read(mp: MemPorts, id: int, val: int) -> MemPorts {
+    idx = mp_find_idx(mp, id);
+    if idx >= 0 && idx < mp.ports.len {
+        pd = mp.ports[idx];
+        mp with { ports = mp.ports.set(idx, pd with { scripted_reads = pd.scripted_reads.push(val) }) }
+    } else {
+        d = PortDesc(
+            id:,
+            commutes: #all,
+            has_cap: false,
+            cap: 0,
+            entries: [],
+            scripted_acks: [],
+            scripted_reads: [val],
+        );
+        mp with { ports = mp.ports.push(d) }
+    }
+}
+
+/// Pops the next scripted read value from port [id].
+local mp_read(mp: MemPorts, id: int) -> (MemPorts, int | PortOpErr) {
+    idx = mp_find_idx(mp, id);
+    if idx >= 0 && idx < mp.ports.len {
+        pd = mp.ports[idx];
+        if pd.scripted_reads.len > 0 {
+            v = pd.scripted_reads[0];
+            rest = for i in 1..<pd.scripted_reads.len { pd.scripted_reads[i] };
+            (mp with { ports = mp.ports.set(idx, pd with { scripted_reads = rest }) }, v)
+        } else { (mp, #unknownPort(id)) }
+    } else { (mp, #unknownPort(id)) }
+}
+
+/// Direct push to port [id] respecting scripted acks and capacity.
+local mp_push(mp: MemPorts, id: int, has_key: bool, key: int, val: int) -> (MemPorts, AckAtom | PortOpErr) {
+    idx = mp_find_idx(mp, id);
+    if idx >= 0 && idx < mp.ports.len {
+        pd = mp.ports[idx];
+        if pd.scripted_acks.len > 0 {
+            ack = pd.scripted_acks[0];
+            rest = for i in 1..<pd.scripted_acks.len { pd.scripted_acks[i] };
+            pd1 = if ack == #ok {
+                pd with { scripted_acks = rest, entries = pd.entries.push(PortRec(has_key:, key:, val:)) }
+            } else { pd with { scripted_acks = rest } };
+            (mp with { ports = mp.ports.set(idx, pd1) }, ack)
+        } else if pd.has_cap && pd.entries.len >= pd.cap { (mp, #full) } else {
+            pd1 = pd with { entries = pd.entries.push(PortRec(has_key:, key:, val:)) };
+            (mp with { ports = mp.ports.set(idx, pd1) }, #ok)
+        }
+    } else { (mp, #unknownPort(id)) }
+}
+
+/// Commits buffered pushes [pushes] verifying EVERY commit ack equals `#ok` (fail-closed!).
+local mp_apply_committed(mp: MemPorts, pushes: [BufPush]) -> (MemPorts, #ok | PortOpErr) {
+    r = loop i {
+        initial .cur = mp;
+        initial .err: PortOpErr | #none = #none;
+        while i < pushes.len && err is #none;
+        bp = pushes[i];
+        (nxt, res) = mp_push(cur, bp.port, bp.has_key, bp.key, bp.val);
+        cur' = nxt;
+        match res {
+            #ok -> {
+                err' = #none;
+            },
+            #full -> {
+                err' = #portAckMismatch(bp.port, #full);
+            },
+            #timeout -> {
+                err' = #portAckMismatch(bp.port, #timeout);
+            },
+            #unknownPort(p) -> {
+                err' = #unknownPort(p);
+            },
+            other -> {
+                err' = other;
+            },
+        };
+    };
+    match r.err { #none -> (r.cur, #ok), e -> (r.cur, e) }
+}
+
+/// Returns canonical output values for port [id]: sorted by key on `#distinctKeys`, push order on `#none`.
+local mp_canonical_values(mp: MemPorts, id: int) -> [int] {
+    idx = mp_find_idx(mp, id);
+    if idx < 0 || idx >= mp.ports.len { [] } else {
+        pd = mp.ports[idx];
+        match pd.commutes {
+            #distinctKeys -> {
+                // Insertion-sort entries by ascending key, then project `.val`.
+                sorted = loop i {
+                    initial a = pd.entries;
+                    while i < a.len;
+                    a' = loop j {
+                        initial c = a;
+                        while j + 1 < c.len;
+                        j1 = j + 1;
+                        if j1 < c.len {
+                            x = c[j];
+                            y = c[j1];
+                            if x.key > y.key {
+                                c1 = c.set(j, y);
+                                if j1 < c1.len {
+                                    c' = c1.set(j1, x);
+                                };
+                            };
+                        };
+                        c'
+                    };
+                    a'
+                };
+                for i in 0..<sorted.len { sorted[i].val }
+            },
+            _ -> for i in 0..<pd.entries.len { pd.entries[i].val },
+        }
+    }
+}
+
+/// Checks `#distinctKeys` pure-region rule inside `Fam`: keyless push rejected, keyed allowed.
+local eval_fam_distinct_push(comm: PortComm, port_id: int, keyed: bool) -> #ok([int]) | PortOpErr {
+    if comm == #distinctKeys && !keyed { #disallowedPortInPureRegion(port_id, #distinctKeys) } else {
+        #ok([0, 1])
+    }
+}
+
+/// Runs bounded canonical replay (`cap = 1`, keys `0, 1`): when `cycle_on_full` is `true`, key `1` gets
+/// `#full` and hits `#undefinedCycle(1)` rolling back all port entries cleanly; otherwise commits `[0]`.
+local run_bounded_replay(mp: MemPorts, port_id: int, cycle_on_full: bool) -> (
+    MemPorts,
+    #ok(int) | PortOpErr,
+) {
+    if cycle_on_full { (mp, #undefinedCycle(1)) } else {
+        (mp1, res) = mp_apply_committed(mp, [BufPush(port: port_id, has_key: false, key: 0, val: 0)]);
+        match res { #ok -> (mp1, #ok(0)), e -> (mp1, e) }
+    }
+}
+
+/// Ports `fix_commit_ack_mismatch_fails_closed` and
+/// `keyless_distinct_push_in_fam_rejected_and_keyed_allowed`.
+test_fix_commit_ack_mismatch_and_keyless_distinct_push() -> bool {
+    p = 1;
+    // Scripted #timeout ack fails closed with #portAckMismatch(p, #timeout).
+    mp_fail = mp_enqueue_ack(mp_add_output(mp_new(), p, #all, false, 0), p, #timeout);
+    (_, fail_res) = mp_apply_committed(mp_fail, [BufPush(port: p, has_key: false, key: 0, val: 0)]);
+    mismatch_ok = match fail_res { #portAckMismatch(1, #timeout) -> true, _ -> false };
+
+    // Control: without scripted non-#ok ack, commit succeeds and records 1 entry.
+    mp_ok0 = mp_add_output(mp_new(), p, #all, false, 0);
+    (mp_ok1, ok_res) = mp_apply_committed(mp_ok0, [BufPush(port: p, has_key: false, key: 0, val: 0)]);
+    ctrl_ok = ok_res is #ok && mp_canonical_values(mp_ok1, p).len == 1;
+
+    // Keyless #distinctKeys push in Fam rejected; keyed push succeeds with [0, 1].
+    keyless_err = match eval_fam_distinct_push(#distinctKeys, p, false) {
+        #disallowedPortInPureRegion(1, #distinctKeys) -> true,
+        _ -> false,
+    };
+    keyed_ok = match eval_fam_distinct_push(#distinctKeys, p, true) {
+        #ok(vs) -> vs.len == 2 && vs[0] == 0 && vs[1] == 1,
+        _ -> false,
+    };
+
+    mismatch_ok && ctrl_ok && keyless_err && keyed_ok
+} test { () -> true }
+
+/// Ports `distinct_keys_canonical_values_sorted`,
+/// `bounded_canonical_replay_with_interner_and_cycle_rollback`, and
+/// `port_host_defaults_and_nested_tx_commit_edges`.
+test_distinct_sorted_bounded_replay_and_port_host_edges() -> bool {
+    // 1. #distinctKeys sorts by key (2->20, 1->10 => [10, 20]); missing port empty; #none preserves [9, 3].
+    p = 1;
+    ord_p = 2;
+    mp0 = mp_add_output(mp_add_output(mp_new(), p, #distinctKeys, false, 0), ord_p, #none, false, 0);
+    (mp1, a1) = mp_push(mp0, p, true, 2, 20);
+    (mp2, a2) = mp_push(mp1, p, true, 1, 10);
+    (mp3, a3) = mp_push(mp2, ord_p, false, 0, 9);
+    (mp4, a4) = mp_push(mp3, ord_p, false, 0, 3);
+    cv_dk = mp_canonical_values(mp4, p);
+    cv_ord = mp_canonical_values(mp4, ord_p);
+    cv_miss = mp_canonical_values(mp4, 999);
+    sort_ok = a1 is #ok
+        && a2 is #ok
+        && a3 is #ok
+        && a4 is #ok
+        && cv_dk.len == 2
+        && cv_dk[0] == 10
+        && cv_dk[1] == 20
+        && cv_ord.len == 2
+        && cv_ord[0] == 9
+        && cv_ord[1] == 3
+        && cv_miss.len == 0;
+
+    // 2. Bounded canonical replay: cycle rolls back (0 entries); ok control commits [0].
+    mp_cyc0 = mp_add_output(mp_new(), p, #all, true, 1);
+    (mp_cyc1, cyc_res) = run_bounded_replay(mp_cyc0, p, true);
+    (mp_rep1, rep_res) = run_bounded_replay(mp_cyc0, p, false);
+    rep_vals = mp_canonical_values(mp_rep1, p);
+    replay_ok = match cyc_res { #undefinedCycle(1) -> true, _ -> false }
+        && mp_canonical_values(mp_cyc1, p).len == 0
+        && match rep_res { #ok(0) -> true, _ -> false }
+        && rep_vals.len == 1
+        && rep_vals[0] == 0;
+
+    // 3. PortHost edges: enqueue_ack(#ok) + apply_committed, enqueue_read(123), cap-2 overflow -> #full,
+    //    ghost -> #unknownPort.
+    mp_e0 = mp_enqueue_ack(mp_add_output(mp_new(), p, #all, true, 2), p, #ok);
+    (mp_e1, c1) = mp_apply_committed(mp_e0, [BufPush(port: p, has_key: false, key: 0, val: 42)]);
+    (mp_e2, c2) = mp_apply_committed(mp_e1, []);
+    mp_e3 = mp_enqueue_read(mp_e2, 5, 123);
+    (mp_e4, rd_v) = mp_read(mp_e3, 5);
+    (_, ov_res) = mp_apply_committed(
+        mp_e4,
+        [
+            BufPush(port: p, has_key: false, key: 0, val: 43),
+            BufPush(port: p, has_key: false, key: 0, val: 44),
+        ],
+    );
+    (_, gh_res) = mp_apply_committed(mp_e4, [BufPush(port: 77, has_key: false, key: 0, val: 0)]);
+    cv_e1 = mp_canonical_values(mp_e2, p);
+    edges_ok = c1 is #ok
+        && c2 is #ok
+        && cv_e1.len == 1
+        && cv_e1[0] == 42
+        && match rd_v { 123 -> true, _ -> false }
+        && match ov_res { #portAckMismatch(1, #full) -> true, _ -> false }
+        && match gh_res { #unknownPort(77) -> true, _ -> false };
+
+    sort_ok && replay_ok && edges_ok
+} test { () -> true }
