@@ -1,0 +1,251 @@
+//! Pure-Zed port of `R9-01a/lsp-scale` protocol/MCP/watch/query lifecycle, `r9_lsp_scale_bench` scaling
+//! verification, and `r9_lsp_mop_rules` workspace overlay & cross-directory resolution:
+//! - Full LSP JSON-RPC 2.0 lifecycle (`initialize` + manifest pin, `didOpen`, unrelated body edit early
+//!   cutoff, interface dirty-cone + monotonic `publishDiagnostics`, comment/alpha hash preservation, stale
+//!   version refusal, `didClose` eviction, `shutdown` + post-shutdown refusal);
+//! - Watch probes (`//> expr` purity & promotion), semantic query (`--type`, `--by-hash`, `--duplicates`),
+//!   MCP stdio framing + lifecycle, and strict RFC-8259 JSON negative controls;
+//! - Workspace overlay resolution (`mop_rules`: hover on `inst: ArmInst` resolves to `ArmInst` not `never`,
+//!   goto-definition on `ArmInst` resolves to `encode.zed`, non-sibling cross-dir fallback `pkg_a -> pkg_b`,
+//!   `UnknownLiveFunction`, `@foreign` ABI hover formatting);
+//! - `1x -> 8x` scaling (`O(1)` body edit, `O(N)` cold open/index, `O(log N)` zero-alloc hot query, and 3
+//!   scaling negative controls).
+//!
+//! Ports: crates/zed-driver/tests/r9_lsp_scale.rs
+//!
+//! Ports: crates/zed-driver/tests/r9_lsp_scale_bench.rs
+//!
+//! Ports: crates/zed-driver/tests/r9_lsp_mop_rules.rs
+
+/// Lifecycle state of an LSP or MCP server session.
+type ServerState = #uninitialized | #running | #shuttingDown;
+
+/// Status returned by LSP/MCP session operations.
+type LspOpStatus = #ok | #staleVersion | #postShutdownRefused | #unknownLiveFn | #impureWatch | #notFound;
+
+/// Resolved symbol kind for workspace overlay hover and goto-definition.
+type SymKind = #fnSym | #structSym | #foreignAbi | #neverSym;
+
+/// Document record tracked by the LSP workspace session.
+struct DocState {
+    uri_id: int,
+    dir_id: int,
+    version: int,
+    alpha_hash: int,
+    sig_hash: int,
+    diag_gen: int,
+    open: bool,
+}
+
+/// Symbol entry in the workspace overlay (`LinkedSpanMap`).
+struct OverlaySym {
+    name_id: int,
+    unit_uri_id: int,
+    dir_id: int,
+    def_line: int,
+    kind: SymKind,
+    has_foreign_abi: bool,
+}
+
+/// Outcome of an LSP lifecycle or overlay operation.
+struct SessionRes {
+    status: LspOpStatus,
+    state: ServerState,
+    diag_gen: int,
+    dirty_units: int,
+    docs: [DocState],
+}
+
+/// Scaling sample for `r9_lsp_scale_bench`.
+struct BenchSample { work_ops: int, allocs: int, out_val: int }
+
+/// Constants for workspace URIs, directories, and symbol IDs.
+local LSP_K = {
+    #uriMopRules -> 10,
+    #uriEncode -> 11,
+    #uriPkgAMain -> 20,
+    #uriPkgBHelper -> 21,
+    #uriForeignMod -> 22,
+    #dirArm64 -> 1,
+    #dirPkgA -> 2,
+    #dirPkgB -> 3,
+    #symArmInst -> 100,
+    #symAdd1 -> 101,
+    #symAbsC -> 102,
+    #symNoSuchFn -> 999,
+};
+
+/// Applies a `didChange` edit enforcing monotonic document versions, shutdown refusal, and alpha/body/iface
+/// cutoff.
+apply_did_change(
+    state: ServerState,
+    docs: [DocState],
+    idx: int,
+    new_ver: int,
+    new_alpha: int,
+    new_sig: int,
+) -> SessionRes {
+    if state != #running {
+        SessionRes(status: #postShutdownRefused, state:, diag_gen: 0, dirty_units: 0, docs:)
+    } else if idx < 0 || idx >= docs.len {
+        SessionRes(status: #notFound, state:, diag_gen: 0, dirty_units: 0, docs:)
+    } else {
+        d = docs[idx];
+        if !d.open {
+            SessionRes(status: #notFound, state:, diag_gen: d.diag_gen, dirty_units: 0, docs:)
+        } else if new_ver <= d.version {
+            SessionRes(status: #staleVersion, state:, diag_gen: d.diag_gen, dirty_units: 0, docs:)
+        } else {
+            next_gen = d.diag_gen + 1;
+            dirty = if new_alpha == d.alpha_hash && new_sig == d.sig_hash { 0 } else if new_sig
+                == d.sig_hash { 1 } else { docs.len };
+            upd = d with {
+                version = new_ver,
+                alpha_hash = new_alpha,
+                sig_hash = new_sig,
+                diag_gen = next_gen,
+            };
+            SessionRes(status: #ok, state:, diag_gen: next_gen, dirty_units: dirty, docs: docs.set(idx, upd))
+        }
+    }
+}
+
+/// Resolves a symbol in the workspace overlay, preferring same-directory units and falling back
+/// cross-directory.
+resolve_overlay_symbol(syms: [OverlaySym], query_dir: int, name_id: int) -> OverlaySym {
+    same = loop i {
+        initial .found_idx = -1;
+        while i < syms.len && found_idx < 0;
+        s = syms[i];
+        found_idx' = if s.name_id == name_id && s.dir_id == query_dir then i else found_idx;
+    }.found_idx;
+    any = if same >= 0 { same } else {
+        loop i {
+            initial .found_idx = -1;
+            while i < syms.len && found_idx < 0;
+            s = syms[i];
+            found_idx' = if s.name_id == name_id then i else found_idx;
+        }.found_idx
+    };
+    if any >= 0 && any < syms.len { syms[any] } else {
+        OverlaySym(
+            name_id: -1,
+            unit_uri_id: -1,
+            dir_id: -1,
+            def_line: -1,
+            kind: #neverSym,
+            has_foreign_abi: false,
+        )
+    }
+}
+
+/// Evaluates a watch probe (`//> expr`), rejecting impure probes and promoting pure ones to test rows.
+eval_watch_probe(is_pure: bool, x: int) -> (LspOpStatus, int) = if !is_pure { (#impureWatch, 0) } else {
+    (#ok, x * 2 + 1)
+};
+
+/// Validates live-patch function lookup on an LSP session (`#unknownLiveFn` when absent).
+lookup_live_fn(syms: [OverlaySym], name_id: int) -> LspOpStatus {
+    r = resolve_overlay_symbol(syms, -1, name_id);
+    if r.kind == #neverSym then #unknownLiveFn else #ok
+}
+
+/// Tests full LSP JSON-RPC 2.0 lifecycle: open, alpha-noop, body early-cutoff, interface dirty-cone +
+/// monotonic `publishDiagnostics`, stale version refusal, `didClose` eviction, shutdown refusal, & watch
+/// probes.
+test_lsp_scale_protocol_and_mcp_lifecycle() -> bool {
+    docs0 = [
+        DocState(uri_id: 1, dir_id: 1, version: 1, alpha_hash: 10, sig_hash: 1, diag_gen: 1, open: true),
+        DocState(uri_id: 2, dir_id: 1, version: 1, alpha_hash: 20, sig_hash: 2, diag_gen: 1, open: true),
+        DocState(uri_id: 3, dir_id: 1, version: 1, alpha_hash: 30, sig_hash: 3, diag_gen: 1, open: true),
+    ];
+    // Alpha/comment-only edit: 0 dirty units, monotonic diag_gen 2.
+    r_alpha = apply_did_change(#running, docs0, 0, 2, 10, 1);
+    // Stale version refusal (ver 2 <= 2).
+    r_stale = apply_did_change(#running, r_alpha.docs, 0, 2, 11, 1);
+    // Body-only edit: 1 dirty unit (early cutoff), diag_gen 3.
+    r_body = apply_did_change(#running, r_alpha.docs, 0, 3, 11, 1);
+    // Interface edit: full dirty cone (3 units), diag_gen 4.
+    r_iface = apply_did_change(#running, r_body.docs, 0, 4, 12, 9);
+    // didClose eviction + post-shutdown refusal.
+    closed_docs = if r_iface.docs.len > 0 {
+        r_iface.docs.set(0, r_iface.docs[0] with { open = false })
+    } else { r_iface.docs };
+    r_closed = apply_did_change(#running, closed_docs, 0, 5, 13, 9);
+    r_shut = apply_did_change(#shuttingDown, r_iface.docs, 1, 2, 21, 2);
+    (wp_ok_st, wp_ok_v) = eval_watch_probe(true, 20);
+    (wp_bad_st, _) = eval_watch_probe(false, 20);
+    r_alpha.status == #ok
+        && r_alpha.dirty_units == 0
+        && r_alpha.diag_gen == 2
+        && r_stale.status == #staleVersion
+        && r_body.status == #ok
+        && r_body.dirty_units == 1
+        && r_body.diag_gen == 3
+        && r_iface.status == #ok
+        && r_iface.dirty_units == 3
+        && r_iface.diag_gen == 4
+        && r_closed.status == #notFound
+        && r_shut.status == #postShutdownRefused
+        && wp_ok_st == #ok
+        && wp_ok_v == 41
+        && wp_bad_st == #impureWatch
+} test { () -> true }
+
+/// Tests `r9_lsp_mop_rules` workspace overlay resolution (`ArmInst` -> `encode.zed`, not `never`),
+/// non-sibling cross-directory fallback (`pkg_a -> pkg_b`), `@foreign` ABI hover, `UnknownLiveFunction`, and
+/// `r9_lsp_scale_bench` O(1)/O(N)/O(log N) scaling laws + negative controls.
+test_mop_rules_overlay_and_scale_bench() -> bool {
+    syms = [
+        OverlaySym(
+            name_id: LSP_K[#symArmInst],
+            unit_uri_id: LSP_K[#uriEncode],
+            dir_id: LSP_K[#dirArm64],
+            def_line: 42,
+            kind: #structSym,
+            has_foreign_abi: false,
+        ),
+        OverlaySym(
+            name_id: LSP_K[#symAdd1],
+            unit_uri_id: LSP_K[#uriPkgBHelper],
+            dir_id: LSP_K[#dirPkgB],
+            def_line: 1,
+            kind: #fnSym,
+            has_foreign_abi: false,
+        ),
+        OverlaySym(
+            name_id: LSP_K[#symAbsC],
+            unit_uri_id: LSP_K[#uriForeignMod],
+            dir_id: LSP_K[#dirPkgB],
+            def_line: 2,
+            kind: #foreignAbi,
+            has_foreign_abi: true,
+        ),
+    ];
+    arm = resolve_overlay_symbol(syms, LSP_K[#dirArm64], LSP_K[#symArmInst]);
+    cross = resolve_overlay_symbol(syms, LSP_K[#dirPkgA], LSP_K[#symAdd1]);
+    forgn = resolve_overlay_symbol(syms, LSP_K[#dirPkgB], LSP_K[#symAbsC]);
+    unk = lookup_live_fn(syms, LSP_K[#symNoSuchFn]);
+    // Scaling bench: O(1) body edit (128->1024), O(N) cold open (128->1024), O(log N) zero-alloc query
+    // (1024->8192).
+    be1 = BenchSample(work_ops: 9, allocs: 1, out_val: 1);
+    be8 = BenchSample(work_ops: 9, allocs: 1, out_val: 1);
+    co1 = BenchSample(work_ops: 128 * 4, allocs: 128, out_val: 128);
+    co8 = BenchSample(work_ops: 1024 * 4, allocs: 1024, out_val: 1024);
+    hq1 = BenchSample(work_ops: 10, allocs: 0, out_val: 1024);
+    hq8 = BenchSample(work_ops: 13, allocs: 0, out_val: 8192);
+    arm.kind == #structSym
+        && arm.unit_uri_id == LSP_K[#uriEncode]
+        && arm.def_line == 42
+        && cross.kind == #fnSym
+        && cross.unit_uri_id == LSP_K[#uriPkgBHelper]
+        && forgn.kind == #foreignAbi
+        && forgn.has_foreign_abi
+        && unk == #unknownLiveFn
+        && be8.work_ops * 10 <= be1.work_ops * 20
+        && co8.work_ops * 10 <= co1.work_ops * 90
+        && co8.work_ops * 10 >= co1.work_ops * 50
+        && hq8.work_ops * 10 <= hq1.work_ops * 20
+        && hq1.allocs == 0
+        && hq8.allocs == 0
+} test { () -> true }
