@@ -1,0 +1,182 @@
+//! Content-defined item batching and serial-green / parallel-red incremental wave scheduler
+//! (`zed/selfhost/syntax/outline_inc/batcher.zed`).
+//!
+//! Groups top-level `OutlineItem`s into deterministic size-bounded `ItemBatch` units using content-defined
+//! cut points (CDC) derived from item `(sig_hash, body_hash)` fingerprints. Because boundaries depend on item
+//! content rather than fixed item-count strides, inserting an item in the middle of a file perturbs at most
+//! the local batch while downstream batches resynchronize and keep identical `content_hash`es.
+
+import syntax.outline_inc.rel_span.{OutlineDiff};
+import syntax.outline_inc.scanner.{OutlineItem, hash_mix};
+
+/// Initial seed for batch content hashing.
+local BATCH_HASH_SEED = 1469598103934665603;
+
+/// Content-defined compilation batch of top-level items for parallel worker dispatch.
+///
+/// ## Fields
+/// - [batch_id]: Zero-based batch index.
+/// - [item_ids]: Ordered `OutlineItem.id` values belonging to this batch.
+/// - [total_bytes]: Sum of item byte lengths in this batch.
+/// - [content_hash]: Content-only hash of item `(sig_hash, body_hash)` pairs (offset-independent).
+struct ItemBatch { batch_id: int, item_ids: [int], total_bytes: int, content_hash: int }
+
+/// Execution wave class for incremental compilation scheduling.
+type WaveKind = #serialGreen | #parallelRed;
+
+/// One scheduled incremental compilation wave.
+///
+/// ## Fields
+/// - [kind]: `#serialGreen` (body-only early cutoff) or `#parallelRed` (signature/API invalidation).
+/// - [item_ids]: Item indices in the new outline scheduled for this wave.
+/// - [triggers_downstream]: `true` iff this wave invalidates downstream dependents.
+struct IncWave { kind: WaveKind, item_ids: [int], triggers_downstream: bool }
+
+/// Complete incremental wave schedule produced by [plan_inc_waves].
+///
+/// ## Fields
+/// - [green_cutoff_ids]: Unchanged item IDs skipped completely.
+/// - [body_recheck_ids]: `#bodyOnlyChanged` item IDs (rechecked locally, no downstream ripple).
+/// - [red_wave_ids]: `#sigChanged` and `#added` item IDs (parallel red wave).
+/// - [removed_ids]: Old item IDs removed from the module.
+/// - [waves]: Ordered `IncWave` execution plan.
+/// - [needs_downstream_typecheck]: `true` iff any signature changed, item was added, or item removed.
+struct IncWavePlan {
+    green_cutoff_ids: [int],
+    body_recheck_ids: [int],
+    red_wave_ids: [int],
+    removed_ids: [int],
+    waves: [IncWave],
+    needs_downstream_typecheck: bool,
+}
+
+/// Returns the positive byte footprint of an `OutlineItem`.
+local item_byte_size(it: OutlineItem) -> int = max(1, it.body_end - it.header_start);
+
+/// Computes a position-independent content fingerprint for [it].
+local item_fingerprint(it: OutlineItem) -> int = hash_mix(it.sig_hash, it.body_hash);
+
+/// Returns `true` when [fp] triggers a content-defined chunk boundary after reaching [min_bytes].
+///
+/// Uses a deterministic modulo-3 cut mask over the item's content fingerprint so average batch
+/// resynchronization distance after a mid-file insertion is ~3 items.
+local is_cdc_cut(fp: int, cur_bytes: int, min_bytes: int) -> bool = cur_bytes >= min_bytes && fp mod 3 == 0;
+
+/// Groups [items] into deterministic size-bounded `ItemBatch` units using content-defined boundaries.
+///
+/// ## Params
+/// - [items]: Top-level `OutlineItem`s in source order.
+/// - [max_batch_bytes]: Maximum byte budget per batch (clamped to `>= 1`).
+///
+/// ## Returns
+/// Array of `ItemBatch` work units whose `content_hash`es are stable across upstream insertions.
+batch_items_for_workers(items: [OutlineItem], max_batch_bytes: int) -> [ItemBatch] {
+    cap = max(1, max_batch_bytes);
+    min_cut = max(1, cap div 4);
+    st = loop {
+        initial .i = 0;
+        initial .batches: [ItemBatch] = [];
+        initial .cur_ids: [int] = [];
+        initial .cur_bytes = 0;
+        initial .cur_hash = BATCH_HASH_SEED;
+        while i < items.len;
+        it = items[i];
+        sz = item_byte_size(it);
+        fp = item_fingerprint(it);
+        // Flush current batch before appending if adding `it` would exceed `cap`.
+        overflows = cur_ids.len > 0 && cur_bytes + sz > cap;
+        batches1: [ItemBatch] = if overflows {
+            batches.push(
+                ItemBatch(
+                    batch_id: batches.len,
+                    item_ids: cur_ids,
+                    total_bytes: cur_bytes,
+                    content_hash: cur_hash,
+                ),
+            )
+        } else { batches };
+        ids1 = if overflows { [it.id] } else { cur_ids.push(it.id) };
+        bytes1 = if overflows { sz } else { cur_bytes + sz };
+        hash1 = if overflows { hash_mix(BATCH_HASH_SEED, fp) } else { hash_mix(cur_hash, fp) };
+        // Close the batch immediately when `it`'s content fingerprint hits a CDC cut point.
+        if is_cdc_cut(fp, bytes1, min_cut) {
+            batches' = batches1.push(
+                ItemBatch(batch_id: batches1.len, item_ids: ids1, total_bytes: bytes1, content_hash: hash1),
+            );
+            cur_ids' = [];
+            cur_bytes' = 0;
+            cur_hash' = BATCH_HASH_SEED;
+        } else {
+            batches' = batches1;
+            cur_ids' = ids1;
+            cur_bytes' = bytes1;
+            cur_hash' = hash1;
+        };
+        i' = i + 1;
+    };
+    if st.cur_ids.len > 0 {
+        st.batches.push(
+            ItemBatch(
+                batch_id: st.batches.len,
+                item_ids: st.cur_ids,
+                total_bytes: st.cur_bytes,
+                content_hash: st.cur_hash,
+            ),
+        )
+    } else { st.batches }
+}
+
+/// Schedules serial-green (body-only cutoff) and parallel-red (signature/API) compilation waves from an
+/// `OutlineDiff`.
+///
+/// ## Params
+/// - [diff]: `OutlineDiff` produced by `diff_outlines`.
+///
+/// ## Returns
+/// `IncWavePlan` separating skipped items, local green-cutoff body rechecks, and downstream-visible parallel
+/// red waves.
+plan_inc_waves(diff: OutlineDiff) -> IncWavePlan {
+    st = loop {
+        initial .i = 0;
+        initial .green: [int] = [];
+        initial .body: [int] = [];
+        initial .red: [int] = [];
+        initial .rem: [int] = [];
+        while i < diff.entries.len;
+        e = diff.entries[i];
+        match e.kind {
+            #unchanged -> {
+                green' = green.push(e.new_id);
+            },
+            #bodyOnlyChanged -> {
+                body' = body.push(e.new_id);
+            },
+            #sigChanged -> {
+                red' = red.push(e.new_id);
+            },
+            #added -> {
+                red' = red.push(e.new_id);
+            },
+            #removed -> {
+                rem' = rem.push(e.old_id);
+            },
+        };
+        i' = i + 1;
+    };
+    w0: [IncWave] = [];
+    w1: [IncWave] = if st.body.len > 0 {
+        w0.push(IncWave(kind: #serialGreen, item_ids: st.body, triggers_downstream: false))
+    } else { w0 };
+    w2 = if st.red.len > 0 {
+        w1.push(IncWave(kind: #parallelRed, item_ids: st.red, triggers_downstream: true))
+    } else { w1 };
+    needs_ds = st.red.len > 0 || st.rem.len > 0;
+    IncWavePlan(
+        green_cutoff_ids: st.green,
+        body_recheck_ids: st.body,
+        red_wave_ids: st.red,
+        removed_ids: st.rem,
+        waves: w2,
+        needs_downstream_typecheck: needs_ds,
+    )
+}
