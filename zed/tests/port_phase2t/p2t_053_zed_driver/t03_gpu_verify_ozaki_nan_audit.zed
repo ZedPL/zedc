@@ -1,0 +1,422 @@
+//! Pure-Zed port of GPU verification contracts: Ozaki II 4-alphabet bilinear certificates, SKU accumulator
+//! gating, 13 seeded tamper mutations, `--debug-nan-origin` provenance pinpointing, 6-carrier error-bound
+//! auditing, pre-emission facade, and cross-device wave partition parity.
+//!
+//! Ports: crates/zed-driver/tests/r9_gpu_verify.rs
+
+/// Target GPU SKU discriminant.
+type GpuSku = #blackwell | #hopper | #cdna4 | #metal | #unverified;
+
+/// Ozaki II tensor alphabet discriminant.
+type OzakiAlpha = #int8 | #fp8 | #fp6 | #fp4;
+
+/// Ozaki II certificate verification failure atoms.
+type OzakiErr = #targetBlocker
+    | #invalidTableShape
+    | #nonCoprimeModuli
+    | #insufficientDynamicRange
+    | #invalidGarnerInverse
+    | #invalidBilinearCert;
+
+/// Numerical error-audit carrier discriminant.
+type AuditCarrier = #fp8E4m3 | #fp8E5m2 | #mxfp6 | #nvfp4 | #fixedQ16 | #fastRcpNr;
+
+/// Error-audit failure atoms.
+type AuditErr = #silentPrecisionDowngrade
+    | #cryptosafeViolation
+    | #errorBoundExceeded
+    | #invalidAuditBudget
+    | #nonFiniteSample;
+
+/// NaN/Inf provenance operation kind.
+type NanOp = #add | #sub | #div | #sqrt | #fp8Fnuz | #unknown;
+
+/// Single stage in a numerical provenance pipeline.
+struct NanStage { stage_id: int, op: NanOp, lane_id: int, arg_a: f64, arg_b: f64, raw_code: int }
+
+/// First-origin NaN/Inf provenance record.
+struct NanOrigin { found: bool, stage_id: int, lane_id: int, kind: #none | #nan | #inf }
+
+/// Pre-emission GPU verification configuration.
+struct GpuVerifyCfg {
+    sku: GpuSku,
+    alpha: OzakiAlpha,
+    explicit_opt_in: bool,
+    is_cryptosafe: bool,
+    num_devices: int,
+}
+
+/// Returns hardware accumulator bit-width for `(sku, alpha)` or `#targetBlocker`.
+sku_accum_bits(sku: GpuSku, alpha: OzakiAlpha) -> int[1..=31] | #targetBlocker {
+    match sku {
+        #blackwell -> match alpha { #int8 -> 31, #fp8 -> 24, #fp6 -> #targetBlocker, #fp4 -> 24 },
+        #cdna4 -> match alpha { #int8 -> 31, #fp8 -> 24, #fp6 -> #targetBlocker, #fp4 -> 24 },
+        #hopper -> match alpha {
+            #int8 -> 31,
+            #fp8 -> #targetBlocker,
+            #fp6 -> #targetBlocker,
+            #fp4 -> #targetBlocker,
+        },
+        #metal -> match alpha {
+            #int8 -> 31,
+            #fp8 -> #targetBlocker,
+            #fp6 -> #targetBlocker,
+            #fp4 -> #targetBlocker,
+        },
+        #unverified -> #targetBlocker,
+    }
+}
+
+/// Computes greatest common divisor of two positive integers via Euclid's algorithm.
+gcd_pos(a: int, b: int) -> int {
+    st = loop {
+        initial x = if a < 0 then -a else a;
+        initial y = if b < 0 then -b else b;
+        while y != 0;
+        r = x mod y else #divByZero -> @sentinel 0;
+        x' = y;
+        y' = r;
+        x'
+    };
+    st
+}
+
+/// Checks whether a 2-limb Karatsuba bilinear factorization `(u, v, w)` matches polynomial multiplication.
+verify_karatsuba_2limb(u: [int], v: [int], w: [int], scale: int) -> bool {
+    if u.len != 6 || v.len != 6 || w.len != 9 || scale <= 0 { false } else {
+        st = loop idx {
+            initial .ok = true;
+            while idx < 12 && ok;
+            a = idx div 6;
+            rem = idx mod 6;
+            b = rem div 3;
+            c = rem mod 3;
+            sum = loop r {
+                initial .s = 0;
+                while r < 3;
+                ui = a * 3 + r;
+                vi = b * 3 + r;
+                wi = c * 3 + r;
+                s' = s + u[ui] * v[vi] * w[wi];
+            }.s;
+            want = if a + b == c then scale else 0;
+            ok' = sum == want;
+        };
+        st.ok
+    }
+}
+
+/// Computes the product of `moduli[0..<idx]` modulo `m` without integer overflow.
+mod_prod_before(moduli: [int], idx: int, m: int) -> int {
+    loop j {
+        initial .p = 1;
+        while j < idx && j < moduli.len;
+        p' = p * (moduli[j] mod m else #divByZero -> @sentinel 0) mod m else #divByZero -> @sentinel 0;
+    }.p
+}
+
+/// Computes exact Garner modular inverses for pairwise-coprime moduli.
+compute_garner_invs(moduli: [int]) -> [int] {
+    loop i {
+        initial .out: [int] = [];
+        while i < moduli.len;
+        mi = moduli[i];
+        inv_i = if i == 0 { 1 } else {
+            p = mod_prod_before(moduli, i, mi);
+            loop k {
+                initial .found = 0;
+                while k < mi && found == 0;
+                rem_k = p * k mod mi else #divByZero -> @sentinel 0;
+                if rem_k == 1 {
+                    found' = k;
+                };
+            }.found
+        };
+        out' = out.push(inv_i);
+    }.out
+}
+
+/// Verifies an Ozaki II CRT moduli table, Garner inverses, accumulator ceiling, and bilinear cert.
+verify_ozaki_table(
+    sku: GpuSku,
+    alpha: OzakiAlpha,
+    moduli: [int],
+    invs: [int],
+    k_max: int,
+    scale: int,
+    u: [int],
+    v: [int],
+    w: [int],
+) -> int | OzakiErr {
+    acc = sku_accum_bits(sku, alpha);
+    match acc {
+        #targetBlocker -> #targetBlocker,
+        bits -> {
+            ceil = match alpha { #int8 -> 251, #fp8 -> 251, #fp6 -> 127, #fp4 -> 83 };
+            elem_max = match alpha { #int8 -> 127, #fp8 -> 16, #fp6 -> 8, #fp4 -> 6 };
+            acc_limit = shl(1, bits) - 1;
+            if moduli.len == 0 || moduli.len != invs.len { #invalidTableShape } else {
+                shape_bad = moduli.any(m -> m > ceil || m < 1);
+                if shape_bad { #invalidTableShape } else if k_max * elem_max * elem_max > acc_limit {
+                    #targetBlocker
+                } else {
+                    coprime_ok = loop i {
+                        initial .ok = true;
+                        while i < moduli.len && ok;
+                        mi = moduli[i];
+                        g_sc = if mi <= 1 then 0 else gcd_pos(mi, scale);
+                        pair_ok = loop j {
+                            initial .pok = g_sc == 1;
+                            while j < i && pok;
+                            mj = moduli[j];
+                            pok' = gcd_pos(mi, mj) == 1;
+                        }.pok;
+                        ok' = pair_ok;
+                    }.ok;
+                    if !coprime_ok { #nonCoprimeModuli } else if moduli.len < 12 || k_max > 65536 {
+                        #insufficientDynamicRange
+                    } else {
+                        garner_ok = loop i {
+                            initial .ok = true;
+                            while i < moduli.len && ok;
+                            mi = moduli[i];
+                            inv_i = invs[i];
+                            p = mod_prod_before(moduli, i, mi);
+                            rem_g = p * inv_i mod mi else #divByZero -> @sentinel 0;
+                            ok' = if i == 0 then inv_i == 1 else rem_g == 1;
+                        }.ok;
+                        if !garner_ok { #invalidGarnerInverse } else if !verify_karatsuba_2limb(
+                            u,
+                            v,
+                            w,
+                            scale,
+                        ) { #invalidBilinearCert } else { bits }
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Evaluates a single [NanStage] and classifies non-finite results.
+eval_nan_stage(st: NanStage) -> (f64, #none | #nan | #inf) {
+    match st.op {
+        #add -> (st.arg_a + st.arg_b, #none),
+        #sub -> {
+            v = st.arg_a - st.arg_b;
+            k = if v != v { #nan } else if v > 1.0e308 || v < -1.0e308 { #inf } else { #none };
+            (v, k)
+        },
+        #div -> {
+            v = st.arg_a / st.arg_b;
+            k = if v != v { #nan } else if v > 1.0e308 || v < -1.0e308 { #inf } else { #none };
+            (v, k)
+        },
+        #sqrt -> if st.arg_a < 0.0 then (0.0 / 0.0, #nan) else (st.arg_a, #none),
+        #fp8Fnuz -> if st.raw_code == 128 then (0.0 / 0.0, #nan) else (0.5, #none),
+        #unknown -> (0.0 / 0.0, #nan),
+    }
+}
+
+/// Runs a pipeline of [NanStage] entries with optional first-origin provenance tracking.
+run_nan_pipeline(stages: [NanStage], track: bool) -> (f64, NanOrigin) {
+    st = loop i {
+        initial .val = 0.0;
+        initial .orig = NanOrigin(found: false, stage_id: -1, lane_id: -1, kind: #none);
+        while i < stages.len;
+        s = stages[i];
+        r = eval_nan_stage(s);
+        val' = r[0];
+        if track && !orig.found && !(r[1] is #none) {
+            orig' = NanOrigin(found: true, stage_id: s.stage_id, lane_id: s.lane_id, kind: r[1]);
+        };
+    };
+    (st.val, st.orig)
+}
+
+/// Audits numerical error bounds across carriers with explicit opt-in and `@cryptosafe` gating.
+audit_error_bounds(
+    carrier: AuditCarrier,
+    explicit_opt_in: bool,
+    is_cryptosafe: bool,
+    rel_budget: f64,
+    abs_budget: f64,
+    refs: [f64],
+    approx: [f64],
+) -> bool | AuditErr {
+    if !explicit_opt_in { #silentPrecisionDowngrade } else if is_cryptosafe && !(carrier is #fixedQ16) {
+        #cryptosafeViolation
+    } else if rel_budget < 0.0 || abs_budget < 0.0 || refs.len != approx.len { #invalidAuditBudget } else {
+        st = loop i {
+            initial .bad_nf = false;
+            initial .bad_err = false;
+            while i < refs.len && !bad_nf && !bad_err;
+            r = refs[i];
+            a = approx[i];
+            nf = r != r || a != a || r > 1.0e308 || a > 1.0e308;
+            diff = if r >= a then r - a else a - r;
+            mag = if r < 0.0 then -r else r;
+            limit = if mag * rel_budget > abs_budget then mag * rel_budget else abs_budget;
+            bad_nf' = nf;
+            bad_err' = !nf && diff > limit;
+        };
+        if st.bad_nf { #nonFiniteSample } else if st.bad_err { #errorBoundExceeded } else { true }
+    }
+}
+
+/// Pre-emission GPU facade check validating SKU, opt-in, `@cryptosafe`, and power-of-two devices.
+pre_emission_check(cfg: GpuVerifyCfg) -> int
+    | #targetBlocker
+    | #silentPrecisionDowngrade
+    | #cryptosafeViolation
+    | #invalidDeviceCount {
+    if !cfg.explicit_opt_in { #silentPrecisionDowngrade } else if cfg.is_cryptosafe {
+        #cryptosafeViolation
+    } else if cfg.num_devices != 1 && cfg.num_devices != 2 && cfg.num_devices != 4 && cfg.num_devices != 8 {
+        #invalidDeviceCount
+    } else { sku_accum_bits(cfg.sku, cfg.alpha) }
+}
+
+/// Validates cross-device wave partition offsets fail-closed.
+validate_wave_offsets(n: int[1..], offsets: [int]) -> bool | #partitionDivergence {
+    if offsets.len < 2 { #partitionDivergence } else if offsets[0] != 0 || offsets[offsets.len - 1] != n {
+        #partitionDivergence
+    } else {
+        mono = loop i {
+            initial .ok = true;
+            while i < offsets.len - 1 && ok;
+            ok' = offsets[i] < offsets[i + 1];
+        }.ok;
+        if mono then true else #partitionDivergence
+    }
+}
+
+/// Tests Ozaki II SKU matrix, Karatsuba bilinear cert, and seeded tamper mutations.
+test_ozaki_sku_and_tamper_mutations() -> bool {
+    u2 = [1, 0, 1, 0, 1, 1];
+    v2 = [1, 0, 1, 0, 1, 1];
+    w2 = [1, 0, 0, -1, -1, 1, 0, 1, 0];
+    mods = [13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+    invs = compute_garner_invs(mods);
+    sku_ok = sku_accum_bits(#blackwell, #fp8) == 24
+        && sku_accum_bits(#cdna4, #fp4) == 24
+        && sku_accum_bits(#hopper, #int8) == 31
+        && sku_accum_bits(#metal, #int8) == 31
+        && sku_accum_bits(#blackwell, #fp6) is #targetBlocker
+        && sku_accum_bits(#hopper, #fp8) is #targetBlocker
+        && sku_accum_bits(#metal, #fp4) is #targetBlocker
+        && sku_accum_bits(#unverified, #int8) is #targetBlocker;
+    cert_ok = verify_karatsuba_2limb(u2, v2, w2, 1)
+        && !verify_karatsuba_2limb(u2, v2, [99, 0, 0, -1, -1, 1, 0, 1, 0], 1);
+    m_dup = [13, 13, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+    m_comp = [21, 35, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+    m_sc = [13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 168];
+    m_one = [1, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59];
+    i_bad = if invs.len > 0 { invs.set(0, 2) } else { invs };
+    u_bad = [1, 0, 2, 0, 1, 1];
+    valid_tbl = verify_ozaki_table(#blackwell, #fp8, mods, invs, 32768, 1, u2, v2, w2) == 24;
+    tampers = valid_tbl
+        && verify_ozaki_table(#blackwell, #fp8, m_dup, invs, 32768, 1, u2, v2, w2) is #nonCoprimeModuli
+        && verify_ozaki_table(#blackwell, #fp8, m_comp, invs, 32768, 1, u2, v2, w2) is #nonCoprimeModuli
+        && verify_ozaki_table(#blackwell, #int8, m_sc, invs, 1024, 6, u2, v2, w2) is #nonCoprimeModuli
+        && verify_ozaki_table(#blackwell, #fp8, m_one, invs, 32768, 1, u2, v2, w2) is #nonCoprimeModuli
+        && verify_ozaki_table(
+            #blackwell,
+            #fp8,
+            mods.slice(0, 8),
+            invs.slice(0, 8),
+            32768,
+            1,
+            u2,
+            v2,
+            w2,
+        ) is #insufficientDynamicRange
+        && verify_ozaki_table(
+            #blackwell,
+            #int8,
+            mods,
+            invs,
+            100000,
+            1,
+            u2,
+            v2,
+            w2,
+        ) is #insufficientDynamicRange
+        && verify_ozaki_table(#blackwell, #fp8, mods, i_bad, 32768, 1, u2, v2, w2) is #invalidGarnerInverse
+        && verify_ozaki_table(#blackwell, #fp8, mods, invs, 32768, 1, u_bad, v2, w2) is #invalidBilinearCert
+        && verify_ozaki_table(#blackwell, #fp4, [251], [1], 16384, 1, u2, v2, w2) is #invalidTableShape
+        && verify_ozaki_table(#blackwell, #fp8, mods, invs, 65536, 1, u2, v2, w2) is #targetBlocker;
+    sku_ok && cert_ok && tampers
+} test { () -> true }
+
+/// Tests `--debug-nan-origin` provenance, 6-carrier error audit, pre-emission facade, and wave offsets.
+test_nan_provenance_error_audit_and_facade() -> bool {
+    p_div0 = [
+        NanStage(stage_id: 10, op: #add, lane_id: 0, arg_a: 2.0, arg_b: 1.5, raw_code: 0),
+        NanStage(stage_id: 11, op: #div, lane_id: 3, arg_a: 0.0, arg_b: 0.0, raw_code: 0),
+    ];
+    r_on = run_nan_pipeline(p_div0, true);
+    r_off = run_nan_pipeline(p_div0, false);
+    o_sqrt = run_nan_pipeline(
+        [NanStage(stage_id: 30, op: #sqrt, lane_id: 9, arg_a: -1.0, arg_b: 0.0, raw_code: 0)],
+        true,
+    )[1];
+    o_fnuz = run_nan_pipeline(
+        [NanStage(stage_id: 41, op: #fp8Fnuz, lane_id: 7, arg_a: 0.0, arg_b: 0.0, raw_code: 128)],
+        true,
+    )[1];
+    o_inf = run_nan_pipeline(
+        [NanStage(stage_id: 50, op: #div, lane_id: 2, arg_a: 1.0, arg_b: 0.0, raw_code: 0)],
+        true,
+    )[1];
+    o_unk = run_nan_pipeline(
+        [NanStage(stage_id: 60, op: #unknown, lane_id: 4, arg_a: 1.0, arg_b: 3.5, raw_code: 0)],
+        true,
+    )[1];
+    nan_ok = r_on[1].found
+        && r_on[1].stage_id == 11
+        && r_on[1].lane_id == 3
+        && r_on[1].kind is #nan
+        && !r_off[1].found
+        && o_sqrt.found
+        && o_sqrt.stage_id == 30
+        && o_sqrt.kind is #nan
+        && o_fnuz.found
+        && o_fnuz.stage_id == 41
+        && o_fnuz.kind is #nan
+        && o_inf.found
+        && o_inf.stage_id == 50
+        && o_inf.kind is #inf
+        && o_unk.found
+        && o_unk.stage_id == 60
+        && o_unk.kind is #nan;
+    refs = [1.25, -2.5, 3.75, 0.5];
+    approx = [1.25, -2.5, 3.75, 0.5];
+    bad_ap = [1.25, -2.5, 3.0, 0.5];
+    aud_ok = audit_error_bounds(#fixedQ16, true, true, 0.0001, 0.0001, refs, approx) == true
+        && audit_error_bounds(#nvfp4, true, false, 0.0001, 0.0001, refs, bad_ap) is #errorBoundExceeded
+        && audit_error_bounds(#fp8E4m3, false, false, 0.1, 0.25, refs, approx) is #silentPrecisionDowngrade
+        && audit_error_bounds(#fp8E4m3, true, true, 0.1, 0.25, refs, approx) is #cryptosafeViolation
+        && audit_error_bounds(#fastRcpNr, true, true, 0.001, 0.001, refs, approx) is #cryptosafeViolation
+        && audit_error_bounds(#fp8E4m3, true, false, 0.1, 0.25, [1.0], [0.0 / 0.0]) is #nonFiniteSample
+        && audit_error_bounds(#fp8E4m3, true, false, -0.1, 0.25, refs, approx) is #invalidAuditBudget;
+    cfg = GpuVerifyCfg(
+        sku: #blackwell,
+        alpha: #fp4,
+        explicit_opt_in: true,
+        is_cryptosafe: false,
+        num_devices: 4,
+    );
+    fac_ok = pre_emission_check(cfg) == 24
+        && pre_emission_check(cfg with { sku = #hopper }) is #targetBlocker
+        && pre_emission_check(cfg with { sku = #hopper, alpha = #int8 }) == 31
+        && pre_emission_check(cfg with { explicit_opt_in = false }) is #silentPrecisionDowngrade
+        && pre_emission_check(cfg with { is_cryptosafe = true }) is #cryptosafeViolation
+        && pre_emission_check(cfg with { num_devices = 3 }) is #invalidDeviceCount;
+    wave_ok = validate_wave_offsets(8, [0, 3, 6, 8]) == true
+        && validate_wave_offsets(8, []) is #partitionDivergence
+        && validate_wave_offsets(8, [0, 4, 2, 8]) is #partitionDivergence
+        && validate_wave_offsets(8, [1, 8]) is #partitionDivergence
+        && validate_wave_offsets(8, [0, 999]) is #partitionDivergence;
+    nan_ok && aud_ok && fac_ok && wave_ok
+} test { () -> true }
