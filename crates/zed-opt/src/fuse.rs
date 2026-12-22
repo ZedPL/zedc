@@ -169,8 +169,29 @@ pub fn optimize_module(
     interner: &Interner,
     config: &PipelineOptConfig,
 ) -> Result<PipelineOptResult, OptError> {
-    let law_res = optimize_laws(module, interner, &config.laws)?;
-    let fuse_res = fuse_module_owned(law_res.module, interner, &config.fuse)?;
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let law_res = {
+        let mut _g = prof.phase("opt.optimize_laws");
+        let r = optimize_laws(module, interner, &config.laws)?;
+        _g.set_detail(|| {
+            format!(
+                "passes={} rewrites={}",
+                r.stats.passes_run, r.stats.rewrites_applied
+            )
+        });
+        r
+    };
+    let fuse_res = {
+        let mut _g = prof.phase("opt.fuse_module");
+        let r = fuse_module_owned(law_res.module, interner, &config.fuse)?;
+        _g.set_detail(|| {
+            format!(
+                "passes={} fusions={}",
+                r.stats.passes_run, r.stats.fusions_applied
+            )
+        });
+        r
+    };
     let law_step_offset = law_res.cert.steps.len();
     let mut combined_steps = law_res.cert.steps;
     combined_steps.extend(fuse_res.cert.steps);

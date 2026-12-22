@@ -7,6 +7,7 @@
 //! extended with §2.4.1 outcome-conditioned argument restitution and §2.4.2
 //! residual-shell field dismantling.
 
+mod par;
 mod scratch;
 
 use std::collections::BTreeMap;
@@ -41,44 +42,44 @@ use self::scratch::RegionInsertScratch;
 pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
     validate_module(module)?;
     let liveness = analyze_liveness(module)?;
-    check_no_uncaptured_lambda_refs(module, &liveness)?;
-    let mut borrows = infer_borrows_with_liveness(module, &liveness)?;
-    let outcomes = analyze_outcomes(module, &liveness, &borrows)?;
-    let mut rest = plan_restitutions(module, &liveness, &mut borrows, &outcomes);
-    let layouts = infer_value_layouts(module, &liveness);
+    plan_module_rc_with_liveness(module, &liveness)
+}
+
+/// Computes a complete Perceus RC plan reusing an already-validated `module`
+/// and precomputed [`ModuleLiveness`].
+pub(crate) fn plan_module_rc_with_liveness(
+    module: &ZirModule,
+    liveness: &ModuleLiveness,
+) -> Result<ModuleRcPlan, RcPlanError> {
+    check_no_uncaptured_lambda_refs(module, liveness)?;
+    let mut borrows = infer_borrows_with_liveness(module, liveness)?;
+    let outcomes = analyze_outcomes(module, liveness, &borrows)?;
+    let mut rest = plan_restitutions(module, liveness, &mut borrows, &outcomes);
+    let layouts = infer_value_layouts(module, liveness);
     promote_reuse_owned_params(
         module,
-        &liveness,
+        liveness,
         &outcomes,
         &layouts,
         &mut borrows,
         &mut rest,
     );
     let mut bufs = init_module_buffers(module);
-    let mut regions = DenseMap::with_capacity(module.regions.len());
-    let mut scratch = RegionInsertScratch::new(module.values.len());
-    let mut child_buf = Vec::new();
-
-    for &rid in &liveness.region_postorder {
-        let mut pctx = RegionPlanCtx {
-            module,
-            liveness: &liveness,
-            borrows: &borrows,
-            rest: &rest,
-            pre_map: &mut bufs.pre_map,
-            post_map: &mut bufs.post_map,
-            scratch: &mut scratch,
-            child_buf: &mut child_buf,
-        };
-        regions.insert(rid, plan_single_region(&mut pctx, rid)?);
-    }
+    let (mut regions, was_duped) = par::plan_regions_parallel(
+        module,
+        liveness,
+        &borrows,
+        &rest,
+        &mut bufs.pre_map,
+        &mut bufs.post_map,
+    )?;
 
     refine_all_aliases(
         module,
-        &liveness,
+        liveness,
         &borrows,
         &regions,
-        &scratch.was_duped,
+        &was_duped,
         &mut bufs.inferred_alias,
     );
     let callee_restitute = compute_callee_restitute_map_with_calls(
@@ -90,7 +91,7 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
     let mut refill_sites = BTreeMap::new();
     plan_module_dismantle(&mut DismantleCtx {
         module,
-        liveness: &liveness,
+        liveness,
         outcomes: &outcomes,
         callee_restitute: &callee_restitute,
         aliases: &bufs.inferred_alias,
@@ -103,7 +104,7 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
     });
     run_module_reuse_pairing(
         module,
-        &liveness,
+        liveness,
         &layouts,
         &bufs.inferred_alias,
         &callee_restitute,
@@ -152,15 +153,14 @@ fn init_module_buffers(module: &ZirModule) -> ModuleBuffers {
     }
 }
 
-struct RegionPlanCtx<'a> {
-    module: &'a ZirModule,
-    liveness: &'a ModuleLiveness,
-    borrows: &'a BorrowPlan,
-    rest: &'a RestitutionPlan,
-    pre_map: &'a mut DenseMap<NodeId, Vec<RcOp>>,
-    post_map: &'a mut DenseMap<NodeId, Vec<RcOp>>,
-    scratch: &'a mut RegionInsertScratch,
-    child_buf: &'a mut Vec<RegionId>,
+pub(in crate::rc_insert) struct RegionPlanCtx<'a> {
+    pub(in crate::rc_insert) module: &'a ZirModule,
+    pub(in crate::rc_insert) liveness: &'a ModuleLiveness,
+    pub(in crate::rc_insert) borrows: &'a BorrowPlan,
+    pub(in crate::rc_insert) rest: &'a RestitutionPlan,
+    pub(in crate::rc_insert) patches: &'a mut Vec<(NodeId, Vec<RcOp>, Vec<RcOp>)>,
+    pub(in crate::rc_insert) scratch: &'a mut RegionInsertScratch,
+    pub(in crate::rc_insert) child_buf: &'a mut Vec<RegionId>,
 }
 
 fn assemble_node_ops(
@@ -205,7 +205,7 @@ fn collect_tracked_outer(pctx: &RegionPlanCtx<'_>, rid: RegionId) -> Vec<ValueId
     tracked_outer
 }
 
-fn plan_single_region(
+pub(in crate::rc_insert) fn plan_single_region(
     pctx: &mut RegionPlanCtx<'_>,
     rid: RegionId,
 ) -> Result<RegionRcPlan, RcPlanError> {
@@ -363,45 +363,45 @@ fn plan_single_node(
     moved_child_uses: &BTreeMap<RegionId, Vec<ValueId>>,
 ) -> Result<(), RcPlanError> {
     tally_node_uses(pctx, rid, nid, moved_child_uses)?;
-    if let (Some(pre), Some(post)) = (pctx.pre_map.get_mut(nid), pctx.post_map.get_mut(nid)) {
-        let src_moves = pctx.rest.gamma_source_moves.get(&nid);
-        for &vid in &pctx.scratch.used_vals {
-            let owned_u = pctx.scratch.owned_cnt[vid.index()];
-            let borrow_u = pctx.scratch.borrow_cnt[vid.index()];
-            let is_borrowed = is_borrowed_in_region(pctx.module, rid, vid, param_modes, pctx.rest);
-            let live_after = if src_moves.is_some_and(|s| s.contains(&vid)) {
-                false
-            } else {
-                !is_borrowed
-                    && is_live_after_in(pctx.module, rid, pctx.liveness, outer_last, vid, pos)
-            };
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let src_moves = pctx.rest.gamma_source_moves.get(&nid);
+    for &vid in &pctx.scratch.used_vals {
+        let owned_u = pctx.scratch.owned_cnt[vid.index()];
+        let borrow_u = pctx.scratch.borrow_cnt[vid.index()];
+        let is_borrowed = is_borrowed_in_region(pctx.module, rid, vid, param_modes, pctx.rest);
+        let live_after = if src_moves.is_some_and(|s| s.contains(&vid)) {
+            false
+        } else {
+            !is_borrowed && is_live_after_in(pctx.module, rid, pctx.liveness, outer_last, vid, pos)
+        };
 
-            let (dups, drop_after) = if is_borrowed {
-                (owned_u, false)
-            } else if owned_u > 0 && borrow_u == 0 && !live_after {
-                (owned_u - 1, false)
-            } else {
-                (owned_u, !live_after)
-            };
+        let (dups, drop_after) = if is_borrowed {
+            (owned_u, false)
+        } else if owned_u > 0 && borrow_u == 0 && !live_after {
+            (owned_u - 1, false)
+        } else {
+            (owned_u, !live_after)
+        };
 
-            if dups > 0 {
-                pctx.scratch.was_duped.insert(vid.index());
-                for _ in 0..dups {
-                    pre.push(RcOp::Dup(vid));
-                }
-            }
-            if drop_after {
-                post.push(RcOp::Drop(vid));
+        if dups > 0 {
+            pctx.scratch.was_duped.insert(vid.index());
+            for _ in 0..dups {
+                pre.push(RcOp::Dup(vid));
             }
         }
-
-        for &out in pctx.module.node_outputs(nid).unwrap_or(&[]) {
-            if value_needs_rc(pctx.module, out)
-                && pctx.liveness.last_use(out) == LastUseSite::Unused
-            {
-                post.push(RcOp::Drop(out));
-            }
+        if drop_after {
+            post.push(RcOp::Drop(vid));
         }
+    }
+
+    for &out in pctx.module.node_outputs(nid).unwrap_or(&[]) {
+        if value_needs_rc(pctx.module, out) && pctx.liveness.last_use(out) == LastUseSite::Unused {
+            post.push(RcOp::Drop(out));
+        }
+    }
+    if !pre.is_empty() || !post.is_empty() {
+        pctx.patches.push((nid, pre, post));
     }
     Ok(())
 }

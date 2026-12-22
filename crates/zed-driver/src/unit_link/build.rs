@@ -54,12 +54,19 @@ pub fn compile_workspace_for_build(
         use_prelude: true,
         middle_end: config.middle_end,
     };
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let _t_total = prof.phase("build.compile_workspace_for_build");
     let empty = BTreeMap::new();
     if let Some(cw) = try_single_file_fast_path(entry_file, &config, &empty, cfg, false)? {
         let policy = crate::derive_workspace_runtime_policy(&cw);
         return Ok((cw, policy));
     }
-    let ws = load_workspace_with_overlays_opts(entry_file, &config, &empty, false)?;
+    let ws = {
+        let mut _g = prof.phase("ws.load_workspace");
+        let w = load_workspace_with_overlays_opts(entry_file, &config, &empty, false)?;
+        _g.set_detail(|| format!("units={}", w.units.len()));
+        w
+    };
     let policy = crate::manifest_caps::derive_loaded_workspace_policy(&ws);
     if ws.has_errors() {
         let diagnostics = ws.diagnostics.clone();
@@ -74,19 +81,30 @@ pub fn compile_workspace_for_build(
         ));
     }
     let mut parallel_units = 0;
-    let (linked, mut span_map) = link_workspace_to_source_mapped(
-        &ws,
-        config.link_workers,
-        ws.syntax_mode,
-        &mut parallel_units,
-    );
+    let (linked, mut span_map) = {
+        let mut _g = prof.phase("ws.link_workspace");
+        let out = link_workspace_to_source_mapped(
+            &ws,
+            config.link_workers,
+            ws.syntax_mode,
+            &mut parallel_units,
+        );
+        _g.set_detail(|| format!("bytes={} par_units={parallel_units}", out.0.len()));
+        out
+    };
     let (ws_sources, entry_fid, syntax_mode, use_prelude) = into_build_sources(ws);
     cfg.use_prelude = use_prelude;
     let name = entry_file.display().to_string();
-    let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, syntax_mode)?;
+    let mut unit = {
+        let _g = prof.phase("ws.compile_linked_source");
+        crate::compile_source_with_mode(&name, &linked, cfg, syntax_mode)?
+    };
     drop(linked);
     unit.staged.staging.parallel_link_units = parallel_units;
-    remap_compiled_unit_spans_with_sources(&mut span_map, ws_sources, entry_fid, &mut unit);
+    {
+        let _g = prof.phase("ws.remap_spans");
+        remap_compiled_unit_spans_with_sources(&mut span_map, ws_sources, entry_fid, &mut unit);
+    }
     drop(span_map);
     let diagnostics = unit.diagnostics.clone();
     Ok((

@@ -154,13 +154,9 @@ impl Analyzer<'_> {
     }
 
     fn eval_par_outputs(&mut self, branches: IdSpan, outs: &[ValueId], in_crypto: bool) {
-        if let Some(brs) = self
-            .module
-            .gamma_branches(branches)
-            .map(<[RegionId]>::to_vec)
-        {
+        if let Some(brs) = self.module.gamma_branches(branches) {
             let mut touched = Vec::new();
-            for br in brs {
+            for &br in brs {
                 let mark = self.undo.len();
                 let _ = self.eval_region(br, &[], true, in_crypto, false);
                 self.rollback(mark, &mut touched, br);
@@ -255,16 +251,18 @@ impl Analyzer<'_> {
         if let ApplyTarget::Direct(fid) = target {
             record_call_site_cards(&mut self.observed_call_cards, fid, in_cards, in_par);
         }
-        let callee_rets = match target {
+        let ret_fi = match target {
             ApplyTarget::Direct(fid) if !in_par && !self.memoized_mask.contains(fid.index()) => {
-                self.func_return_cards.get(fid.index()).cloned()
+                Some(fid.index())
             }
             _ => None,
         };
         for (idx, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());
-            } else if callee_rets.as_deref().and_then(|r| r.get(idx)).copied()
+            } else if ret_fi
+                .and_then(|fi| self.func_return_cards.get(fi)?.get(idx))
+                .copied()
                 == Some(StaticCard::Unique)
             {
                 self.define_val(ov, LiveState::unique(None, false));
@@ -285,17 +283,13 @@ impl Analyzer<'_> {
         in_crypto: bool,
         in_theta: bool,
     ) {
-        let Some(br_list) = self
-            .module
-            .gamma_branches(branches)
-            .map(<[RegionId]>::to_vec)
-        else {
+        let Some(br_list) = self.module.gamma_branches(branches) else {
             self.set_outputs_dynamic(outs);
             return;
         };
         let mut joined = vec![StaticCard::Scalar; outs.len()];
         let mut touched = Vec::new();
-        for (bi, br) in br_list.into_iter().enumerate() {
+        for (bi, &br) in br_list.iter().enumerate() {
             let mark = self.undo.len();
             let res = self.eval_region(br, fwd, in_par, in_crypto, in_theta);
             self.rollback(mark, &mut touched, br);
@@ -379,12 +373,9 @@ impl Analyzer<'_> {
         let mark_b = self.undo.len();
         let mut joined = self.eval_region(body, in_cards, in_par, in_crypto, in_theta);
         self.rollback(mark_b, &mut touched, body);
-        if let Some(handlers) = self
-            .module
-            .else_arms(arms)
-            .map(|s| s.iter().map(|a| a.handler).collect::<Vec<_>>())
-        {
-            for hrid in handlers {
+        if let Some(arm_slice) = self.module.else_arms(arms) {
+            for arm in arm_slice {
+                let hrid = arm.handler;
                 let mark_h = self.undo.len();
                 let hres = self.eval_region(hrid, &[], in_par, in_crypto, in_theta);
                 self.rollback(mark_h, &mut touched, hrid);

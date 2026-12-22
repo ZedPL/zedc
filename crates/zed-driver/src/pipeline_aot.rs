@@ -287,10 +287,17 @@ pub fn build_aot_consuming(
     unit: CompiledUnit,
     config: &BuildConfig,
 ) -> Result<BuildOutput, DriverError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     if let Some(output) = try_build_minimal_static_elf(&unit, config)? {
         return Ok(output);
     }
-    let obj = emit_aot_object_consuming(unit, config)?;
+    let obj = {
+        let mut _g = prof.phase("aot.emit_object_consuming");
+        let o = emit_aot_object_consuming(unit, config)?;
+        _g.set_detail(|| format!("obj_bytes={}", o.bytes.len()));
+        o
+    };
+    let _g = prof.phase("aot.link_and_hygiene");
     link_aot_object(&obj, config)
 }
 

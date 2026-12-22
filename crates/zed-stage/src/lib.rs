@@ -124,10 +124,17 @@ pub fn compile_unit_interleaved_with_mode_and_hook(
     mode: zed_syntax::SyntaxMode,
     post_check_hook: PostCheckHook<'_>,
 ) -> Result<StagedUnit, StageError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let start = intrinsic_cfg.trusted_prelude_start;
-    let parsed = zed_syntax::parse_module_with_prelude(file, source, interner, mode, start);
-    let prelude = zed_check::standard_prelude_with_collections(interner);
-    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let parsed = {
+        let _g = prof.phase("stage.parse_linked");
+        zed_syntax::parse_module_with_prelude(file, source, interner, mode, start)
+    };
+    let resolved = {
+        let _g = prof.phase("stage.resolve_linked");
+        let prelude = zed_check::standard_prelude_with_collections(interner);
+        zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude)
+    };
     pipeline::compile_parsed_unit_with_intrinsics(
         parsed,
         resolved,
@@ -155,10 +162,17 @@ pub fn compile_unit_interleaved_with_taint_and_hook(
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
     post_check_hook: PostCheckHook<'_>,
 ) -> Result<StagedUnit, StageError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let start = intrinsic_cfg.trusted_prelude_start;
-    let parsed = zed_syntax::parse_module_with_prelude(file, source, interner, mode, start);
-    let prelude = zed_check::standard_prelude_with_collections(interner);
-    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    let parsed = {
+        let _g = prof.phase("stage.parse_linked");
+        zed_syntax::parse_module_with_prelude(file, source, interner, mode, start)
+    };
+    let resolved = {
+        let _g = prof.phase("stage.resolve_linked");
+        let prelude = zed_check::standard_prelude_with_collections(interner);
+        zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude)
+    };
     pipeline::compile_parsed_unit_with_intrinsics(
         parsed,
         resolved,

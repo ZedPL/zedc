@@ -177,24 +177,66 @@ pub fn optimize_loop_nests_with_config(
         };
     }
     let mut work = module.clone();
-    run_checked(&mut work, &mut report, |w, r| {
+    let plans = run_loop_nest_passes_batched(&mut work, cfg, &mut report);
+    if report.changed && !validate_and_check_rc(&work) {
+        work = module.clone();
+        report = LoopNestOptReport::default();
+        let fallback_plans = run_loop_nest_passes_checked(&mut work, cfg, &mut report);
+        return LoopNestOptResult {
+            module: work,
+            report,
+            plans: fallback_plans,
+        };
+    }
+    LoopNestOptResult {
+        module: work,
+        report,
+        plans,
+    }
+}
+
+fn run_loop_nest_passes_batched(
+    work: &mut ZirModule,
+    cfg: &LoopNestOptConfig,
+    report: &mut LoopNestOptReport,
+) -> Vec<ThetaLoopPlanEntry> {
+    nested_licm::inner::hoist_inner_invariants_in_place(work, report);
+    nested_licm::hoist_nested_in_place(work, cfg, report);
+    iv_mod_sr::strength_reduce_in_place(work, report);
+    iv_mod_sr::affine::strength_reduce_affine_in_place(work, report);
+    let plans = par_vec_plan::plan_in_place(work, cfg, report);
+    unroll_tile::unroll_inner_in_place(work, report);
+    report.changed = report.inner_invariants_hoisted > 0
+        || report.nested_reductions_hoisted > 0
+        || report.iv_mod_strength_reduced > 0
+        || report.iv_affine_strength_reduced > 0
+        || report.inner_loops_unrolled > 0;
+    plans
+}
+
+fn run_loop_nest_passes_checked(
+    work: &mut ZirModule,
+    cfg: &LoopNestOptConfig,
+    report: &mut LoopNestOptReport,
+) -> Vec<ThetaLoopPlanEntry> {
+    run_checked(work, report, |w, r| {
         nested_licm::inner::hoist_inner_invariants_in_place(w, r);
         r.inner_invariants_hoisted > 0
     });
-    run_checked(&mut work, &mut report, |w, r| {
+    run_checked(work, report, |w, r| {
         nested_licm::hoist_nested_in_place(w, cfg, r);
         r.nested_reductions_hoisted > 0
     });
-    run_checked(&mut work, &mut report, |w, r| {
+    run_checked(work, report, |w, r| {
         iv_mod_sr::strength_reduce_in_place(w, r);
         r.iv_mod_strength_reduced > 0
     });
-    run_checked(&mut work, &mut report, |w, r| {
+    run_checked(work, report, |w, r| {
         iv_mod_sr::affine::strength_reduce_affine_in_place(w, r);
         r.iv_affine_strength_reduced > 0
     });
-    let plans = par_vec_plan::plan_in_place(&work, cfg, &mut report);
-    run_checked(&mut work, &mut report, |w, r| {
+    let plans = par_vec_plan::plan_in_place(work, cfg, report);
+    run_checked(work, report, |w, r| {
         unroll_tile::unroll_inner_in_place(w, r);
         r.inner_loops_unrolled > 0
     });
@@ -203,11 +245,13 @@ pub fn optimize_loop_nests_with_config(
         || report.iv_mod_strength_reduced > 0
         || report.iv_affine_strength_reduced > 0
         || report.inner_loops_unrolled > 0;
-    LoopNestOptResult {
-        module: work,
-        report,
-        plans,
-    }
+    plans
+}
+
+fn validate_and_check_rc(work: &ZirModule) -> bool {
+    zed_zir::plan_module_rc(work)
+        .and_then(|plan| zed_zir::verify_rc_balance(work, &plan))
+        .is_ok()
 }
 
 fn run_checked(
@@ -227,10 +271,7 @@ pub(super) fn commit_or_rollback(work: &mut ZirModule, before: ZirModule, change
     if !changed {
         return true;
     }
-    let rc_ok = zed_zir::plan_module_rc(work)
-        .and_then(|plan| zed_zir::verify_rc_balance(work, &plan))
-        .is_ok();
-    if validate_module(work).is_err() || !rc_ok {
+    if !validate_and_check_rc(work) {
         *work = before;
         return false;
     }

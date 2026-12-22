@@ -21,7 +21,7 @@ use zed_intern::Interner;
 use zed_verify::{RcSpecCert, RcSpecCertError, RcSpecCloneEntry, build_rc_spec_cert};
 use zed_zir::{
     FuncId, ModuleRcPlan, RcPlanError, StaticCard, StaticMemoryPlan, ZirError, ZirModule,
-    plan_module_rc, plan_static_memory, plan_static_memory_with_seeds, validate_module,
+    plan_module_rc, plan_static_memory, plan_static_memory_with_seeds,
     verify_param_seeds_inductive,
 };
 
@@ -196,7 +196,6 @@ fn run_batch_trial(
             self_rec,
         });
     }
-    validate_module(&trial).ok()?;
     let rc_plan = plan_module_rc(&trial).ok()?;
     let memory_plan = plan_static_memory_with_seeds(&trial, &rc_plan, &seeds).ok()?;
     Some(BatchTrial {
@@ -265,7 +264,6 @@ pub fn specialize_rc_ownership(
     interner: &Interner,
     cfg: &RcSpecConfig,
 ) -> Result<RcSpecResult, RcSpecError> {
-    validate_module(module)?;
     let base_rc = plan_module_rc(module)?;
     let base_plan = plan_static_memory(module, &base_rc)?;
 

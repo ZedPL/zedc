@@ -51,28 +51,25 @@ pub fn run_ump_rc_spec_pass_with(
     }
     downgrade_conflicting_unique_in_place(opt);
     canonicalize_region_node_orders(opt);
-    let out = match spec_fn(opt, interner, &RcSpecConfig::release()) {
-        Ok(v) => v,
-        Err(e) => {
-            return Err(DriverError::Runtime(format!(
-                "ump rc_specialize failed: {e}"
-            )));
-        }
-    };
+    let out = spec_fn(opt, interner, &RcSpecConfig::release())
+        .map_err(|e| DriverError::Runtime(format!("ump rc_specialize failed: {e}")))?;
     if out.stats.functions_specialized == 0 {
         return Ok(false);
     }
-    let cert_report = match verify_rc_spec_cert(opt, &out.module, interner, &out.cert) {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(DriverError::Runtime(format!(
-                "ump rc_spec_cert rejected: {e}"
-            )));
-        }
-    };
+    let cert_report = verify_rc_spec_cert(opt, &out.module, interner, &out.cert)
+        .map_err(|e| DriverError::Runtime(format!("ump rc_spec_cert rejected: {e}")))?;
     ensure_proved_grade(cert_report.grade)?;
     let had_ddg = !opt.ddg_ranks.is_empty();
-    let (candidate, new_rc) = finalize_rc_spec_candidate(out.module, interner, had_ddg)?;
+    let mut candidate = out.module;
+    let new_rc = out.rc_plan;
+    zed_zir::apply_alias_facts(&mut candidate, &new_rc);
+    downgrade_conflicting_unique_in_place(&mut candidate);
+    if had_ddg {
+        crate::ddg_emit::emit_module_ddg_ranks(&mut candidate, interner)?;
+    }
+    zed_zir::validate_module(&candidate).map_err(zed_opt::OptError::from)?;
+    zed_zir::verify_rc_balance(&candidate, &new_rc)
+        .map_err(zed_codegen::CodegenError::InvalidRcPlan)?;
     report.ump_rc_clones_emitted += out.stats.functions_specialized;
     *opt = candidate;
     *rc = new_rc;

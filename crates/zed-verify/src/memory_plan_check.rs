@@ -183,18 +183,8 @@ pub fn build_memory_plan_cert(
     })
 }
 
-/// Independently verifies `cert` and `plan` against `(module, rc_plan)` in `O(V + E)` time.
-///
-/// A candidate plan is accepted if and only if:
-/// 1. `module` validates structurally and `rc_plan` passes [`verify_rc_balance`],
-/// 2. `cert` matches `alpha_hash_module(module)` and `plan.digest()`,
-/// 3. `find_multi_use_unique_values_with_rc(module, Some(rc_plan))` reports zero conflicts, and
-/// 4. Every cardinality, placement, and node/region elision claim in `plan` passes independent
-///    structural escape/containment checks and is equal to or strictly more conservative than
-///    the independently re-derived authoritative plan.
-///
-/// # Errors
-/// Returns [`MemoryPlanCertError`] fail-closed on any commitment or soundness mismatch.
+/// Independently verifies `cert` and `plan` against `(module, rc_plan)` in `O(V + E)` time,
+/// failing closed on any commitment, structural escape/containment, or soundness mismatch.
 pub fn verify_memory_plan_cert(
     module: &ZirModule,
     interner: &Interner,
@@ -204,7 +194,6 @@ pub fn verify_memory_plan_cert(
 ) -> Result<MemoryPlanAuditReport, MemoryPlanCertError> {
     validate_module(module)?;
     verify_rc_balance(module, rc_plan)?;
-
     let expected_mod = alpha_hash_module(module, interner)?;
     if cert.module_digest != expected_mod {
         return Err(MemoryPlanCertError::CertMismatch {
@@ -217,18 +206,11 @@ pub fn verify_memory_plan_cert(
             reason: "plan_digest disagrees with plan.digest()",
         });
     }
-    let expected_cert = compute_memory_plan_cert_digest(expected_mod, expected_plan);
-    if cert.cert_digest != expected_cert {
+    if cert.cert_digest != compute_memory_plan_cert_digest(expected_mod, expected_plan) {
         return Err(MemoryPlanCertError::CertMismatch {
             reason: "cert_digest disagrees with framed commitment",
         });
     }
-
-    let conflicts = find_multi_use_unique_values_with_rc(module, Some(rc_plan));
-    if let Some(&vid) = conflicts.first() {
-        return Err(MemoryPlanCertError::MultiUseUniqueConflict { value: vid });
-    }
-
     let truth =
         verify_param_seeds_inductive(module, rc_plan, &plan.func_param_seeds).map_err(|v| {
             MemoryPlanCertError::UnsoundParamSeed {
@@ -238,15 +220,29 @@ pub fn verify_memory_plan_cert(
                 reason: v.reason,
             }
         })?;
+    verify_memory_plan_body(module, rc_plan, plan, &truth)
+}
+
+/// Runs all independent structural escape, containment, outcome-disjoint,
+/// cardinality, placement, and elision checks for `plan` against `truth`.
+pub(crate) fn verify_memory_plan_body(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    plan: &StaticMemoryPlan,
+    truth: &StaticMemoryPlan,
+) -> Result<MemoryPlanAuditReport, MemoryPlanCertError> {
+    let conflicts = find_multi_use_unique_values_with_rc(module, Some(rc_plan));
+    if let Some(&vid) = conflicts.first() {
+        return Err(MemoryPlanCertError::MultiUseUniqueConflict { value: vid });
+    }
     let _ = verify_stack_local_placements(module, rc_plan, plan)?;
     let arena_rep = verify_region_arena_placements(module, rc_plan, plan)?;
     let od_rep = verify_outcome_disjoint_plan(module, rc_plan, Some(plan))?;
-    let mut report = verify_value_claims(module, plan, &truth, arena_rep.verified_arena_values)?;
+    let mut report = verify_value_claims(module, plan, truth, arena_rep.verified_arena_values)?;
     report.outcome_disjoint_verified = od_rep.edges_verified;
-    verify_node_elisions(module, plan, &truth, &mut report)?;
-    verify_region_elisions(module, plan, &truth, &mut report)?;
-    verify_func_return_cards(module, plan, &truth)?;
-
+    verify_node_elisions(module, plan, truth, &mut report)?;
+    verify_region_elisions(module, plan, truth, &mut report)?;
+    verify_func_return_cards(module, plan, truth)?;
     Ok(report)
 }
 

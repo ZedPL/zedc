@@ -157,7 +157,8 @@ impl<M: Module> LowerModuleCtx<'_, M> {
             .map_or_else(|| format!("zed_fn_{}", meta.zir_id.0), str::to_owned)
     }
 
-    /// Extracts machine-code size and sorted `(offset, Span)` locations from `ctx`.
+    /// Extracts machine-code size and sorted `(offset, Span)` locations from `ctx`,
+    /// or records a deferred stub when AOT compilation is queued for parallel flush.
     pub fn record_compiled_debug(
         &mut self,
         clif_id: ClifFuncId,
@@ -165,10 +166,21 @@ impl<M: Module> LowerModuleCtx<'_, M> {
         span: Span,
         ctx: &cranelift_codegen::Context,
     ) {
-        if self.record_debug
-            && let Some(info) = extract_compiled_debug(clif_id, name, span, &self.span_table, ctx)
+        if !self.record_debug {
+            return;
+        }
+        if let Some(info) =
+            extract_compiled_debug(clif_id, name.clone(), span, &self.span_table, ctx)
         {
             self.debug_funcs.push(info);
+        } else {
+            self.debug_funcs.push(FuncDebugInfo {
+                clif_id,
+                name,
+                span,
+                code_size: 0,
+                line_locs: Vec::new(),
+            });
         }
     }
 }

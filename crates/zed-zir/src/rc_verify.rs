@@ -16,13 +16,13 @@ use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::rc_borrow::{infer_borrows_with_liveness, value_needs_rc};
 use crate::rc_liveness::{ModuleLiveness, analyze_liveness};
 use crate::rc_model::{ModuleRcPlan, NodeRcOps, RcPlanError};
-use crate::rc_outcomes::{ModuleOutcomes, analyze_outcomes};
+use crate::rc_outcomes::analyze_outcomes;
 use crate::rc_plan::OwnershipMode;
 use crate::rc_reuse::{ReuseLayout, infer_value_layouts};
 use crate::rc_verify_dismantle::{
     verify_else_shell_parent_step, verify_region_refills, verify_residual_input_use,
 };
-use crate::rc_verify_ext::{VerifyExt, build_verify_ext};
+use crate::rc_verify_ext::build_verify_ext;
 use crate::rc_verify_modes::verify_cross_region_modes;
 pub(crate) use crate::rc_verify_ops::check_no_uncaptured_lambda_refs;
 use crate::rc_verify_ops::{apply_ops, verify_node_schedule};
@@ -31,9 +31,11 @@ use crate::validate::validate_module;
 mod calls;
 mod indep_layout;
 mod indep_liveness;
+mod par;
 mod state;
 mod tables;
 
+pub(crate) use par::VerifyCtx;
 pub(crate) use state::VerifyState;
 
 /// Verifies ownership conservation, mode agreement, scalar elision, schedule
@@ -62,6 +64,17 @@ pub fn verify_rc_balance_with_assumptions(
     verify_rc_balance_checked(module, plan, assumed_liveness, assumed_layouts)
 }
 
+/// Verifies `plan` on an already-validated `module` reusing precomputed
+/// `assumed_liveness` and `assumed_layouts` (still independently cross-checked).
+pub(crate) fn verify_rc_balance_validated(
+    module: &ZirModule,
+    plan: &ModuleRcPlan,
+    assumed_liveness: &ModuleLiveness,
+    assumed_layouts: &DenseMap<ValueId, Option<ReuseLayout>>,
+) -> Result<(), RcPlanError> {
+    verify_rc_balance_checked(module, plan, assumed_liveness, assumed_layouts)
+}
+
 fn verify_rc_balance_checked(
     module: &ZirModule,
     plan: &ModuleRcPlan,
@@ -75,7 +88,6 @@ fn verify_rc_balance_checked(
     let outcomes = analyze_outcomes(module, assumed_liveness, &borrows)?;
     let indep_layouts = indep_layout::compute_independent_layouts(module, &indep_live);
     let ext = build_verify_ext(module, plan, assumed_liveness, &borrows, &outcomes)?;
-
     let ctx = VerifyCtx {
         module,
         plan,
@@ -85,29 +97,13 @@ fn verify_rc_balance_checked(
         layouts: &indep_layouts,
         ext: &ext,
     };
-    let mut state = VerifyState::new(module.values.len());
-    let mut child_buf: Vec<RegionId> = Vec::new();
-    let mut pos_of = vec![u32::MAX; module.nodes.len()];
-
-    for &rid in &indep_live.region_postorder {
-        verify_region(&ctx, rid, &mut state, &mut child_buf, &mut pos_of)?;
-    }
+    par::verify_regions_parallel(&ctx, &indep_live.region_postorder)?;
     indep_layout::cross_check_reuse_layouts(module, plan, &indep_layouts, assumed_layouts)?;
     verify_cross_region_modes(module, plan)?;
     tables::verify_published_tables(module, plan, &outcomes, &ext)
 }
 
-pub(crate) struct VerifyCtx<'a> {
-    pub(crate) module: &'a ZirModule,
-    pub(crate) plan: &'a ModuleRcPlan,
-    pub(crate) liveness: &'a ModuleLiveness,
-    indep_live: &'a indep_liveness::IndepLiveness,
-    pub(crate) outcomes: &'a ModuleOutcomes,
-    pub(crate) layouts: &'a DenseMap<ValueId, Option<ReuseLayout>>,
-    pub(crate) ext: &'a VerifyExt,
-}
-
-fn verify_region(
+pub(super) fn verify_region(
     ctx: &VerifyCtx<'_>,
     rid: RegionId,
     st: &mut VerifyState,

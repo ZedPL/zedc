@@ -14,8 +14,8 @@ mod eval;
 use zed_ds::Id;
 use zed_num::Int;
 use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, FuncId, IntInterval, NodeKind, PrimOp, Purity, RegionId,
-    ValueId, ValueOrigin, ZirModule, ZirType, validate_module,
+    ApplyTarget, ConstVal, DomainSummary, FuncId, IntInterval, NodeId, NodeKind, PrimOp, Purity,
+    RegionId, ValueId, ValueOrigin, ZirModule, ZirType, validate_module,
 };
 
 use crate::theta_iv_eval::{fits_i64, peel_load_param};
@@ -151,7 +151,8 @@ pub(super) struct PropState<'a> {
     pub(super) seed_int: Vec<Option<(i128, i128)>>,
     pub(super) vals: Vec<ValFacts>,
     pub(super) fn_ret: Vec<ValFacts>,
-    pub(super) calls: &'a [Vec<Vec<ValueId>>],
+    pub(super) calls: &'a [Vec<NodeId>],
+    pub(super) body_to_func: &'a [Option<FuncId>],
     pub(super) closed: &'a [bool],
     pub(super) crypto: &'a [bool],
 }
@@ -177,12 +178,18 @@ pub fn propagate_interproc_arr_domains(module: &mut ZirModule) -> InterprocArrDo
         } = node.kind
             && c.index() < n_funcs
         {
-            calls[c.index()].push(module.node_inputs(nid).unwrap_or(&[]).to_vec());
+            calls[c.index()].push(nid);
+        }
+    }
+    let mut body_to_func = vec![None; module.regions.len()];
+    for (fid, f) in module.funcs.iter_enumerated() {
+        if let Some(slot) = body_to_func.get_mut(f.body.index()) {
+            *slot = Some(fid);
         }
     }
     let mut total = InterprocArrDomainReport::default();
     for _ in 0..2 {
-        let rep = run_interproc_round(module, &calls, &closed, &crypto);
+        let rep = run_interproc_round(module, &calls, &body_to_func, &closed, &crypto);
         if !rep.changed() {
             break;
         }
@@ -228,7 +235,8 @@ fn compute_closed_funcs(m: &ZirModule, crypto: &[bool]) -> Vec<bool> {
 
 fn run_interproc_round(
     module: &mut ZirModule,
-    calls: &[Vec<Vec<ValueId>>],
+    calls: &[Vec<NodeId>],
+    body_to_func: &[Option<FuncId>],
     closed: &[bool],
     crypto: &[bool],
 ) -> InterprocArrDomainReport {
@@ -246,6 +254,7 @@ fn run_interproc_round(
         vals,
         fn_ret: vec![ValFacts::default(); module.funcs.len()],
         calls,
+        body_to_func,
         closed,
         crypto,
     };
@@ -254,20 +263,16 @@ fn run_interproc_round(
     write_back_domains(module, &final_vals)
 }
 
-/// Validated wrapper: runs [`propagate_interproc_arr_domains`] and restores on validation error.
+/// Validated wrapper: runs [`propagate_interproc_arr_domains`] over a validated module.
+/// Because domain narrowing only attaches closed `i64` intervals (`lo <= hi`), it
+/// preserves ZIR structural validity without cloning the module.
 pub fn propagate_interproc_arr_domains_validated(
     module: &mut ZirModule,
 ) -> InterprocArrDomainReport {
     if validate_module(module).is_err() {
         return InterprocArrDomainReport::default();
     }
-    let snap = module.clone();
-    let rep = propagate_interproc_arr_domains(module);
-    if rep.changed() && validate_module(module).is_err() {
-        *module = snap;
-        return InterprocArrDomainReport::default();
-    }
-    rep
+    propagate_interproc_arr_domains(module)
 }
 
 fn run_fixed_point(st: &mut PropState<'_>) {
@@ -324,8 +329,9 @@ fn seed_closed_params(st: &mut PropState<'_>, fid: FuncId, body: RegionId) -> bo
     for (k, &pvid) in reg.params.iter().enumerate() {
         let joined = sites
             .iter()
-            .try_fold(None::<ValFacts>, |acc, site| {
-                let f = st.vals.get(site.get(k)?.index()).copied()?;
+            .try_fold(None::<ValFacts>, |acc, &call_nid| {
+                let ins = st.m.node_inputs(call_nid)?;
+                let f = st.vals.get(ins.get(k)?.index()).copied()?;
                 Some(Some(acc.map_or(f, |prev| prev.join(f))))
             })
             .flatten()

@@ -65,22 +65,47 @@ pub(super) fn optimize_and_check_owned(
     optimizer: Optimizer,
     report: &mut MiddleEndReport,
 ) -> Result<OptimizedModule, DriverError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     for fact in &mut before.edge_facts {
         if fact.alias == AliasClass::Unique {
             fact.alias = AliasClass::Unknown;
         }
     }
-    validate_module(&before).map_err(OptError::from)?;
-    let out = optimizer(&before, interner, cfg)?;
+    {
+        let _g = prof.phase("me.laws_fuse.pre_validate");
+        validate_module(&before).map_err(OptError::from)?;
+    }
+    let out = {
+        let mut _g = prof.phase("me.laws_and_fuse_opt");
+        let o = optimizer(&before, interner, cfg)?;
+        _g.set_detail(|| {
+            format!(
+                "laws={} fusions={} steps={}",
+                o.law_stats.rewrites_applied,
+                o.fuse_stats.fusions_applied,
+                o.cert.steps.len()
+            )
+        });
+        o
+    };
     report.law_rewrites = out.law_stats.rewrites_applied;
     report.fusions = out.fuse_stats.fusions_applied;
     report.deforested = out.fuse_stats.deforested_intermediates;
     report.cert_steps = out.cert.steps.len();
     let mut opt = out.module;
-    validate_module(&opt).map_err(OptError::from)?;
-    check_r3_opt_audit(&before, &opt, &out.cert, interner, true)?;
+    {
+        let _g = prof.phase("me.laws_fuse.post_validate");
+        validate_module(&opt).map_err(OptError::from)?;
+    }
+    {
+        let _g = prof.phase("me.laws_fuse.r3_cert_audit");
+        check_r3_opt_audit(&before, &opt, &out.cert, interner, true)?;
+    }
     drop(before);
-    let rc = plan_and_verify_opt_rc(&mut opt)?;
+    let rc = {
+        let _g = prof.phase("me.laws_fuse.rc_plan_verify");
+        plan_and_verify_opt_rc(&mut opt)?
+    };
     Ok((opt, rc))
 }
 
@@ -181,61 +206,20 @@ pub(super) fn run_rec_dp_pass(
     Ok(())
 }
 
-pub(super) fn run_wave_o8_pre_fusion_passes(
-    opt: &mut ZirModule,
-    report: &mut MiddleEndReport,
-) -> Result<bool, DriverError> {
-    let pc = zed_opt::canon_primops_validated(opt);
-    let p2 = zed_opt::primop_desugar_p2_validated(opt);
-    let gcf = zed_opt::fold_gamma_constants_validated(opt);
-    let uts = zed_opt::sroa_union_tags_validated(opt);
-    let rs = zed_opt::sroa_loop_records_validated(opt);
-    let sas = zed_opt::sroa_small_arrays_validated(opt);
-    let gs = zed_opt::split_gamma_tuples_validated(opt);
-    report.gamma_tuples_split = gs.gammas_split;
-    let before_o8 = ModuleSnapshot::capture(opt);
-    let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
-    let cse = zed_opt::cse_record_len_validated(opt);
-    let fdc = zed_opt::fast_div_const_validated(opt);
-    let mqf = zed_opt::fuse_map_queries_validated(opt);
-    let sb = zed_opt::fuse_string_builders_validated(opt);
-    let dae = zed_opt::eliminate_dead_args_validated(opt);
-    let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
-    report.gamma_facts_refined = gr.facts_refined;
-    report.theta_licm_hoisted = tl.nodes_hoisted + cse.loads_hoisted;
-    let o8_changes = gr.facts_refined
-        + tl.nodes_hoisted
-        + cse.total_rewrites()
-        + p2.total_rewrites()
-        + uts.total_rewrites()
-        + fdc.total_rewrites()
-        + mqf.total_rewrites()
-        + sb.total_rewrites()
-        + dae.total_rewrites();
-    if o8_changes > 0 {
-        certify_and_verify_from_snapshot(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
-        report.cert_steps += 1;
-    }
-    let gh = zed_opt::hoist_and_sink_gamma_validated(opt);
-    let db = zed_opt::narrow_demanded_bits_validated(opt);
-    Ok(pc.changed()
-        | gcf.changed()
-        | rs.changed()
-        | sas.changed()
-        | ad.changed()
-        | fdc.changed()
-        | sb.changed()
-        | (gs.gammas_split > 0)
-        | (o8_changes > 0)
-        | gh.changed()
-        | db.changed())
-}
+#[cfg(test)]
+pub(super) use super::release_passes::{
+    run_wave_o8_fusion_and_loop_nests, run_wave_o8_pre_fusion_passes,
+};
 
 pub(super) fn run_loop_nest_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> Result<bool, DriverError> {
-    let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let ln = {
+        let _g = prof.phase("me.loop_nest.optimize");
+        zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release)
+    };
     report.nested_reductions_hoisted = ln.report.nested_reductions_hoisted;
     report.iv_mod_strength_reduced = ln.report.iv_mod_strength_reduced;
     report.vectorized_loops += ln.report.data_parallel_loops + ln.report.simd_reduction_loops;
@@ -244,6 +228,7 @@ pub(super) fn run_loop_nest_passes(
             + ln.report.iv_mod_strength_reduced
             + ln.report.data_parallel_loops
             + ln.report.simd_reduction_loops;
+        let _g = prof.phase("me.loop_nest.certify");
         certify_and_verify_middle_end_pass(
             MiddleEndPassKind::LoopNest,
             opt,
@@ -253,45 +238,11 @@ pub(super) fn run_loop_nest_passes(
         report.cert_steps += 1;
         *opt = ln.module;
     }
-    let lu = zed_opt::unroll_counted_loops_validated(opt);
+    let lu = {
+        let _g = prof.phase("me.loop_nest.unroll_counted");
+        zed_opt::unroll_counted_loops_validated(opt)
+    };
     Ok(ln.report.changed | lu.changed())
-}
-
-pub(super) fn run_wave_o8_fusion_and_loop_nests(
-    opt: &mut ZirModule,
-    rc: &mut zed_zir::ModuleRcPlan,
-    interner: &Interner,
-    allow: bool,
-    had_ddg: bool,
-    mut needs_rc: bool,
-    report: &mut MiddleEndReport,
-) -> Result<(), DriverError> {
-    let saved_ddg = std::mem::take(&mut opt.ddg_ranks);
-    let want_ddg = had_ddg || !saved_ddg.is_empty();
-    needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
-    let peeled = zed_opt::peel_loops_validated(opt, allow).loops_peeled;
-    report.loops_peeled += peeled;
-    needs_rc |= peeled > 0;
-    needs_rc |= run_wave_o8_pre_fusion_passes(opt, report)?;
-    if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, want_ddg)?;
-        needs_rc = false;
-    } else {
-        opt.ddg_ranks = saved_ddg;
-    }
-    let _ = super::ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)?;
-    let saved_ddg2 = std::mem::take(&mut opt.ddg_ranks);
-    let want_ddg2 = want_ddg || !saved_ddg2.is_empty();
-    if allow {
-        needs_rc |= run_loop_nest_passes(opt, report)?;
-    }
-    report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
-    if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, want_ddg2)?;
-    } else {
-        opt.ddg_ranks = saved_ddg2;
-    }
-    Ok(())
 }
 
 fn reemit_ddg_and_rc(

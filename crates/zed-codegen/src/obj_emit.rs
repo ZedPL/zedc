@@ -16,12 +16,11 @@ use zed_zir::{ModuleRcPlan, ShareRoots, ShareStats, ZirModule};
 use crate::abi_map::{AtomTable, declare_rt_symbols};
 use crate::dwarf5::DwarfSummary;
 use crate::dwarf5::frame::UnwindObjectModule;
-use crate::obj_emit_main::{
-    define_atoms_rodata, emit_dwarf_if_enabled, emit_main_shim_if_requested,
-};
+use crate::obj_emit_main::{define_atoms_rodata, emit_main_shim_if_requested};
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
 use crate::ssa_lower_fuel::FuelLimits;
+use crate::ssa_lower_types::finish_object_product;
 use crate::strategy::TargetSpec;
 use crate::tail_call::prepare_module_with_overrides;
 use crate::{CodegenError, OptLevel, backend_err};
@@ -401,10 +400,17 @@ fn emit_module_object_inner(
     config: &AotConfig,
     ov: AotEmitOverrides<'_>,
 ) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let fe = config.atoms.fuel_exhausted;
-    let prep = prepare_module_with_overrides(module, rc_plan, ov.share_roots, ov.fuel_limits, fe)?;
+    let prep = {
+        let _g = prof.phase("cg.prepare_module");
+        prepare_module_with_overrides(module, rc_plan, ov.share_roots, ov.fuel_limits, fe)?
+    };
     let (zir, rc) = (prep.zir(), prep.rc());
-    let mut opt_plan = analyze_module_opts(zir, rc, config.enable_proof_opts);
+    let mut opt_plan = {
+        let _g = prof.phase("cg.analyze_module_opts");
+        analyze_module_opts(zir, rc, config.enable_proof_opts)
+    };
 
     let isa = crate::ssa_vec_backends::isa_for_module_with_backends(
         config.opt_level,
@@ -415,7 +421,7 @@ fn emit_module_object_inner(
     let mut builder = ObjectBuilder::new(isa, config.module_name.clone(), default_libcall_names())?;
     builder.per_function_section(true);
     let mut obj_mod = UnwindObjectModule::new(ObjectModule::new(builder), config.emit_dwarf);
-    let defer_clif_opt = opt_plan.enabled && obj_mod.is_parallel();
+    let defer_clif_opt = opt_plan.enabled;
     obj_mod.set_optimize_clif(defer_clif_opt);
     let rt = declare_rt_symbols(&mut obj_mod)?;
     let atoms_did = define_atoms_rodata(&mut obj_mod, config.atoms)?;
@@ -436,15 +442,18 @@ fn emit_module_object_inner(
         defer_clif_opt,
         ..LowerOpts::default()
     };
-    let (mut lowered, _, _) = lower_module_inner(
-        zir,
-        rc,
-        &opt_plan,
-        &mut obj_mod,
-        rt,
-        config.atoms,
-        lower_opts,
-    )?;
+    let (mut lowered, _, _) = {
+        let _g = prof.phase("cg.lower_module_inner");
+        lower_module_inner(
+            zir,
+            rc,
+            &opt_plan,
+            &mut obj_mod,
+            rt,
+            config.atoms,
+            lower_opts,
+        )?
+    };
     obj_mod.set_optimize_clif(false);
     opt_plan.stats.contified_lambdas = prep.prepared.contify_stats().lambdas_contified;
     opt_plan.stats.tail_calls_lowered = lowered.tail_calls_lowered;
@@ -452,44 +461,19 @@ fn emit_module_object_inner(
     let exit_reclaim = ov
         .exit_reclaim
         .unwrap_or(ExitReclaimPolicy::FullTeardownVerify);
-    emit_main_shim_if_requested(
-        zir,
-        rc,
-        &opt_plan,
-        names,
-        config,
-        exit_reclaim,
-        &mut obj_mod,
-        &mut lowered,
-    )?;
+    {
+        let _g = prof.phase("cg.emit_main_shim");
+        emit_main_shim_if_requested(
+            zir,
+            rc,
+            &opt_plan,
+            names,
+            config,
+            exit_reclaim,
+            &mut obj_mod,
+            &mut lowered,
+        )?;
+    }
 
     finish_object_product(obj_mod, opt_plan.stats, lowered, sources, config)
-}
-
-fn finish_object_product(
-    obj_mod: UnwindObjectModule,
-    opt_stats: OptStats,
-    lowered: crate::ssa_lower::LoweredModule,
-    sources: Option<&SourceMap>,
-    config: &AotConfig,
-) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
-    let (mut product, cie, unwinds) = obj_mod.finish().map_err(|e| *e)?;
-    let debug_summary = emit_dwarf_if_enabled(
-        &mut product,
-        &lowered.debug_funcs,
-        sources,
-        config,
-        cie,
-        &unwinds,
-    )?;
-    let bytes = product.emit().map_err(backend_err)?;
-    Ok((
-        AotObject {
-            bytes,
-            opt_stats,
-            debug_summary,
-            share_stats: lowered.share_stats,
-        },
-        lowered.vec_backends,
-    ))
 }

@@ -135,47 +135,63 @@ pub fn run_ump8_carrier_codec_pass_with(
     if !allow_rec_transform || !opt.cryptosafe_funcs.is_empty() {
         return Ok(Ump8PassStats::default());
     }
+    let prof = zed_ds::PhaseProfiler::from_env();
     let mut candidate = opt.clone();
     let mut stats = Ump8PassStats::default();
     let mut touched_funcs: Vec<FuncId> = Vec::new();
 
-    run_stream_bridge_stage(
-        &mut candidate,
-        &mut stats,
-        &mut touched_funcs,
-        hooks.stream_bridge,
-    )?;
-    run_carrier_fuse_stage(
-        &mut candidate,
-        interner,
-        &mut stats,
-        &mut touched_funcs,
-        hooks.carrier_fuse,
-    )?;
-    run_codec_fuse_stage(
-        &mut candidate,
-        if stats.changed() { None } else { Some(&*opt) },
-        interner,
-        &mut stats,
-        &mut touched_funcs,
-        hooks.codec_fuse,
-    )?;
+    {
+        let _g = prof.phase("me.ump8.stream_bridge");
+        run_stream_bridge_stage(
+            &mut candidate,
+            &mut stats,
+            &mut touched_funcs,
+            hooks.stream_bridge,
+        )?;
+    }
+    {
+        let _g = prof.phase("me.ump8.carrier_fuse");
+        run_carrier_fuse_stage(
+            &mut candidate,
+            interner,
+            &mut stats,
+            &mut touched_funcs,
+            hooks.carrier_fuse,
+        )?;
+    }
+    {
+        let _g = prof.phase("me.ump8.codec_fuse");
+        run_codec_fuse_stage(
+            &mut candidate,
+            if stats.changed() { None } else { Some(&*opt) },
+            interner,
+            &mut stats,
+            &mut touched_funcs,
+            hooks.codec_fuse,
+        )?;
+    }
 
     if !stats.changed() {
         return Ok(stats);
     }
 
-    verify_boundary_carrier_codec_cert(
-        opt,
-        &candidate,
-        interner,
-        &touched_funcs,
-        hooks.verify_carrier_codec,
-    )?;
+    {
+        let _g = prof.phase("me.ump8.boundary_cert");
+        verify_boundary_carrier_codec_cert(
+            opt,
+            &candidate,
+            interner,
+            &touched_funcs,
+            hooks.verify_carrier_codec,
+        )?;
+    }
     stats.certs_verified += 1;
 
     let had_ddg = !opt.ddg_ranks.is_empty();
-    let (final_mod, new_rc) = finalize_rc_spec_candidate(candidate, interner, had_ddg)?;
+    let (final_mod, new_rc) = {
+        let _g = prof.phase("me.ump8.finalize_rc_mem_plan");
+        finalize_rc_spec_candidate(candidate, interner, had_ddg)?
+    };
     record_ump8_report(report, stats);
     *opt = final_mod;
     *rc = new_rc;

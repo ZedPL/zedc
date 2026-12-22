@@ -26,6 +26,8 @@ use zed_zir::{
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
 
+mod dce;
+
 /// Maximum transitive fixed-point rounds for cascading dead arguments across helpers.
 const MAX_ROUNDS: usize = 4;
 
@@ -84,17 +86,41 @@ pub fn eliminate_dead_args(module: &mut ZirModule) -> Result<DeadArgElimReport, 
 /// Runs interprocedural dead-argument and unused-return-slot elimination on an
 /// already-validated [`ZirModule`], failing closed on any ZIR or Perceus RC error.
 pub fn eliminate_dead_args_validated(module: &mut ZirModule) -> DeadArgElimReport {
+    let mut initial_snap: Option<ZirModule> = None;
+    let total = run_elim_rounds(module, false, &mut initial_snap);
+    if let Some(before_all) = initial_snap {
+        let rc_ok = plan_module_rc(module)
+            .and_then(|rc| verify_rc_balance(module, &rc))
+            .is_ok();
+        if !rc_ok {
+            *module = before_all;
+            let mut unused = None;
+            return run_elim_rounds(module, true, &mut unused);
+        }
+    }
+    total
+}
+
+fn run_elim_rounds(
+    module: &mut ZirModule,
+    verify_rc_now: bool,
+    initial_snap: &mut Option<ZirModule>,
+) -> DeadArgElimReport {
     let mut total = DeadArgElimReport::default();
     for round in 0..MAX_ROUNDS {
         let mut round_rep = DeadArgElimReport::default();
-        if !run_single_round(module, round == 0, &mut round_rep) {
-            if round == 0 {
-                total.cryptosafe_skipped = round_rep.cryptosafe_skipped;
-            }
-            break;
-        }
+        let ok = run_single_round(
+            module,
+            round == 0,
+            verify_rc_now,
+            initial_snap,
+            &mut round_rep,
+        );
         if round == 0 {
             total.cryptosafe_skipped = round_rep.cryptosafe_skipped;
+        }
+        if !ok {
+            break;
         }
         total.funcs_rewritten += round_rep.funcs_rewritten;
         total.params_eliminated += round_rep.params_eliminated;
@@ -133,26 +159,18 @@ fn collect_pinned_funcs(
             mark(fid);
         }
     }
-    for t in &module.intrinsics {
-        mark(t.func);
-    }
-    for t in &module.linalg_tags {
-        mark(t.func);
-    }
-    for tv in &module.tier_variants {
+    module.intrinsics.iter().for_each(|t| mark(t.func));
+    module.linalg_tags.iter().for_each(|t| mark(t.func));
+    module.tier_variants.iter().for_each(|tv| {
         mark(tv.base_func);
         mark(tv.variant_func);
-    }
-    for fi in &module.foreign_imports {
-        mark(fi.func);
-    }
-    for ce in &module.c_exports {
-        mark(ce.func);
-    }
-    for s in &module.ad_sites {
+    });
+    module.foreign_imports.iter().for_each(|fi| mark(fi.func));
+    module.c_exports.iter().for_each(|ce| mark(ce.func));
+    module.ad_sites.iter().for_each(|s| {
         mark(s.func);
         mark(s.primal_func);
-    }
+    });
     pinned
 }
 
@@ -258,6 +276,8 @@ fn plan_func_shrink(
 fn run_single_round(
     module: &mut ZirModule,
     count_crypto: bool,
+    verify_rc_now: bool,
+    initial_snap: &mut Option<ZirModule>,
     report: &mut DeadArgElimReport,
 ) -> bool {
     let pinned = collect_pinned_funcs(module, count_crypto, report);
@@ -278,8 +298,10 @@ fn run_single_round(
     if plans.is_empty() {
         return false;
     }
-
-    let before = module.clone();
+    if !verify_rc_now && initial_snap.is_none() {
+        *initial_snap = Some(module.clone());
+    }
+    let before = verify_rc_now.then(|| module.clone());
     let mut batch = RewriteBatch::new(module, usize::MAX);
     for plan in &plans {
         apply_func_shrink(module, &mut batch, plan, &direct_calls[plan.fid.index()]);
@@ -288,20 +310,28 @@ fn run_single_round(
         report.return_slots_eliminated += plan.dropped_results;
         report.call_sites_updated += direct_calls[plan.fid.index()].len();
     }
-    mark_dead_pure_nodes(module, &mut batch);
+    dce::mark_dead_pure_nodes(module, &mut batch);
 
     let compacted = match compact_module(module, &mut batch) {
         Ok(c) => c,
         Err(_) => {
-            *module = before;
+            if let Some(b) = before {
+                *module = b;
+            }
             return false;
         }
     };
-    let rc_ok = plan_module_rc(&compacted)
-        .and_then(|rc| verify_rc_balance(&compacted, &rc))
-        .is_ok();
-    if validate_module(&compacted).is_err() || !rc_ok {
-        *module = before;
+    let ok = if verify_rc_now {
+        plan_module_rc(&compacted)
+            .and_then(|rc| verify_rc_balance(&compacted, &rc))
+            .is_ok()
+    } else {
+        validate_module(&compacted).is_ok()
+    };
+    if !ok {
+        if let Some(b) = before {
+            *module = b;
+        }
         return false;
     }
     *module = compacted;
@@ -382,41 +412,30 @@ fn apply_func_shrink(
     rewrite_call_sites(module, plan, sites);
 }
 
+fn filter_kept(vals: &[ValueId], keep: &[bool]) -> Vec<ValueId> {
+    vals.iter()
+        .enumerate()
+        .filter_map(|(i, &v)| keep.get(i).copied().unwrap_or(true).then_some(v))
+        .collect()
+}
+
 fn rewrite_call_sites(module: &mut ZirModule, plan: &FuncShrinkPlan, sites: &[NodeId]) {
     for &call_nid in sites {
         if plan.dropped_params > 0 {
-            let new_ins: Vec<ValueId> = module
-                .node_inputs(call_nid)
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &v)| {
-                    plan.keep_params
-                        .get(i)
-                        .copied()
-                        .unwrap_or(true)
-                        .then_some(v)
-                })
-                .collect();
+            let new_ins = filter_kept(
+                module.node_inputs(call_nid).unwrap_or(&[]),
+                &plan.keep_params,
+            );
             let in_span = push_pool_slice(module, &new_ins);
             if let Some(node) = module.nodes.get_mut(call_nid) {
                 node.inputs = in_span;
             }
         }
         if plan.dropped_results > 0 {
-            let new_outs: Vec<ValueId> = module
-                .node_outputs(call_nid)
-                .unwrap_or(&[])
-                .iter()
-                .enumerate()
-                .filter_map(|(r, &v)| {
-                    plan.keep_results
-                        .get(r)
-                        .copied()
-                        .unwrap_or(true)
-                        .then_some(v)
-                })
-                .collect();
+            let new_outs = filter_kept(
+                module.node_outputs(call_nid).unwrap_or(&[]),
+                &plan.keep_results,
+            );
             for (new_r, &ov) in new_outs.iter().enumerate() {
                 if let Some(def) = module.values.get_mut(ov) {
                     def.origin = ValueOrigin::NodeOutput {
@@ -428,67 +447,6 @@ fn rewrite_call_sites(module: &mut ZirModule, plan: &FuncShrinkPlan, sites: &[No
             let out_span = push_pool_slice(module, &new_outs);
             if let Some(node) = module.nodes.get_mut(call_nid) {
                 node.outputs = out_span;
-            }
-        }
-    }
-}
-
-fn mark_dead_pure_nodes(module: &ZirModule, batch: &mut RewriteBatch) {
-    let (preorder, in_crypto) = crate::wave_o8_util::compute_region_preorder_and_crypto(module);
-    let (mut uses, _) = scan_uses_and_calls(module);
-    for &rid in preorder.iter().rev() {
-        if in_crypto.get(rid.index()).copied().unwrap_or(true) {
-            continue;
-        }
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in reg.nodes.iter().rev() {
-            let is_pure = module.nodes.get(nid).is_some_and(|n| {
-                matches!(
-                    n.kind,
-                    NodeKind::Const(_)
-                        | NodeKind::Prim(
-                            zed_zir::PrimOp::Add
-                                | zed_zir::PrimOp::Sub
-                                | zed_zir::PrimOp::Mul
-                                | zed_zir::PrimOp::Neg
-                                | zed_zir::PrimOp::Abs
-                                | zed_zir::PrimOp::BitAnd
-                                | zed_zir::PrimOp::BitOr
-                                | zed_zir::PrimOp::BitXor
-                                | zed_zir::PrimOp::BitNot
-                                | zed_zir::PrimOp::Eq
-                                | zed_zir::PrimOp::Ne
-                                | zed_zir::PrimOp::Lt
-                                | zed_zir::PrimOp::Le
-                                | zed_zir::PrimOp::Gt
-                                | zed_zir::PrimOp::Ge
-                                | zed_zir::PrimOp::And
-                                | zed_zir::PrimOp::Or
-                                | zed_zir::PrimOp::Not
-                                | zed_zir::PrimOp::TupleMake
-                                | zed_zir::PrimOp::RecordMake
-                                | zed_zir::PrimOp::TupleGet(_)
-                                | zed_zir::PrimOp::RecordGet(_)
-                        )
-                )
-            });
-            if !is_pure {
-                continue;
-            }
-            let outs = module.node_outputs(nid).unwrap_or(&[]);
-            if !outs.is_empty()
-                && outs
-                    .iter()
-                    .all(|v| uses.get(v.index()).copied().unwrap_or(0) == 0)
-            {
-                batch.mark_dead(nid);
-                for &iv in module.node_inputs(nid).unwrap_or(&[]) {
-                    if let Some(c) = uses.get_mut(iv.index()) {
-                        *c = c.saturating_sub(1);
-                    }
-                }
             }
         }
     }

@@ -11,15 +11,7 @@ use crate::ir::{ValueId, ZirModule};
 const MIN_PARALLEL_FACTS: usize = 8192;
 
 fn validate_thread_count() -> usize {
-    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(16)
+    zed_ds::par::compile_jobs_capped(16)
 }
 
 fn is_leaf_type(ty: &ZirType) -> bool {

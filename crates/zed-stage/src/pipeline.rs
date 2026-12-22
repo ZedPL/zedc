@@ -40,25 +40,26 @@ pub type PostCheckHook<'a> =
 
 pub(crate) use queries::compile_parsed_unit_with_intrinsics;
 
+type CoreStageOpts = (IntrinsicCheckConfig, StageLimits, bool, bool);
+
 pub(crate) fn compile_parsed_unit_core(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
-    (intrinsic_cfg, limits, settle_production, kernel_cover): (
-        IntrinsicCheckConfig,
-        StageLimits,
-        bool,
-        bool,
-    ),
+    (intrinsic_cfg, limits, settle_production, kernel_cover): CoreStageOpts,
     interner: &mut Interner,
     post_check_hook: Option<PostCheckHook<'_>>,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
 ) -> Result<StagedUnit, StageError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let _g = prof.phase("stage.build_compile_dag");
     let mut built = build_unit_compile_dag(&parsed.arena, &parsed.top_decls, &resolved, interner);
+    drop(_g);
     let mut active_pure_fns = PureFnTable {
         purity: built.pure_fns.purity.clone(),
         ..PureFnTable::default()
     };
+    let _g = prof.phase("stage.interleaved_check_pe");
     let (mut typed, dag_out) = run_interleaved_dag(
         &built,
         &parsed,
@@ -69,6 +70,7 @@ pub(crate) fn compile_parsed_unit_core(
         &mut active_pure_fns,
         limits,
     )?;
+    drop(_g);
     if settle_production {
         queries::audit(
             &parsed,
@@ -78,11 +80,13 @@ pub(crate) fn compile_parsed_unit_core(
             &dag_out.pruned_dead_exprs,
         );
     }
+    let _g = prof.phase("stage.finalize_unit_effects");
     let mut rec_effects = settle::finalize_unit_effects(
         (&parsed, &mut resolved, source, interner),
         (&dag_out.pruned_dead_exprs, &mut built.dag, &mut typed),
         taint_cfg,
     );
+    drop(_g);
     if let Some(hook) = post_check_hook {
         hook(&parsed, &resolved, &mut typed, interner);
     }
@@ -323,6 +327,22 @@ impl InterleavedExecutor<'_> {
             .any(|dg| dg.severity == Severity::Error)
     }
 
+    fn outcome_from(&self, diag_before: usize) -> CheckOutcome {
+        if self.has_new_error(diag_before) {
+            CheckOutcome::Poisoned
+        } else {
+            CheckOutcome::SettledDynamic
+        }
+    }
+
+    fn finish_fn_outcome(&mut self, diag_before: usize, def: Option<DefId>) -> CheckOutcome {
+        if self.has_new_error(diag_before) {
+            return CheckOutcome::Poisoned;
+        }
+        self.mark_fn_checked(def);
+        CheckOutcome::SettledDynamic
+    }
+
     pub(crate) fn check_decl_node(&mut self, decl: DeclId, def: Option<DefId>) -> CheckOutcome {
         let Some(d) = self.inputs.ast.decl(decl) else {
             return CheckOutcome::SettledDynamic;
@@ -347,11 +367,7 @@ impl InterleavedExecutor<'_> {
             Decl::Struct { .. } => {
                 let diag_before = self.env.diags.len();
                 check_struct_defaults(self.env, &self.inputs, decl);
-                if self.has_new_error(diag_before) {
-                    CheckOutcome::Poisoned
-                } else {
-                    CheckOutcome::SettledDynamic
-                }
+                self.outcome_from(diag_before)
             }
             Decl::Expr(e) | Decl::Push { value: e, .. } => self.check_top_expr(*e),
             _ => CheckOutcome::SettledDynamic,
@@ -373,11 +389,7 @@ impl InterleavedExecutor<'_> {
             emit_blocked_check_diag(self.env, &self.inputs, expr);
             return CheckOutcome::Poisoned;
         }
-        if self.has_new_error(diag_before) {
-            CheckOutcome::Poisoned
-        } else {
-            CheckOutcome::SettledDynamic
-        }
+        self.outcome_from(diag_before)
     }
 
     pub(crate) fn check_fn_body(
@@ -406,12 +418,7 @@ impl InterleavedExecutor<'_> {
         };
         verify_fn_return(self.env, &self.inputs, decl, expr, body_ty, fn_ctx);
         self.env.rollback_branch_narrowings(mark);
-        if self.has_new_error(diag_before) {
-            CheckOutcome::Poisoned
-        } else {
-            self.mark_fn_checked(def);
-            CheckOutcome::SettledDynamic
-        }
+        self.finish_fn_outcome(diag_before, def)
     }
 
     pub(crate) fn check_arm_node(
@@ -448,11 +455,7 @@ impl InterleavedExecutor<'_> {
             self.arm_results.entry(if_expr).or_default().push(arm_ty);
         }
         self.env.rollback_branch_narrowings(mark);
-        if self.has_new_error(diag_before) {
-            CheckOutcome::Poisoned
-        } else {
-            CheckOutcome::SettledDynamic
-        }
+        self.outcome_from(diag_before)
     }
 
     pub(crate) fn check_if_join_node(
@@ -478,11 +481,7 @@ impl InterleavedExecutor<'_> {
         }
         let fn_ctx = fn_return_ctx(self.env, &self.inputs, decl);
         verify_fn_return(self.env, &self.inputs, decl, info.if_expr, joined, fn_ctx);
-        if self.has_new_error(diag_before) {
-            return CheckOutcome::Poisoned;
-        }
-        self.mark_fn_checked(def);
-        CheckOutcome::SettledDynamic
+        self.finish_fn_outcome(diag_before, def)
     }
 
     fn mark_fn_checked(&mut self, def: Option<DefId>) {

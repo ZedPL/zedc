@@ -51,15 +51,7 @@ type FuncHashOut = (
 );
 
 fn hash_thread_count() -> usize {
-    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(MAX_HASH_WORKERS)
+    zed_ds::par::compile_jobs_capped(MAX_HASH_WORKERS)
 }
 
 fn compute_scc_levels(call_graph: &DiGraph, sccs: &SccResult) -> Vec<Vec<usize>> {

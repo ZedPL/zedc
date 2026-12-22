@@ -114,17 +114,41 @@ fn apply_unroll_diamonds(module: &mut ZirModule, hits: Vec<UnrollDiamond>) -> Op
 }
 
 /// Speculatively collapses `unroll_tile` 4x `Gamma` diamonds inside `func` into a
-/// new candidate [`ZirModule`], returning `None` without cloning when `func` has none.
+/// new candidate [`ZirModule`], returning `None` without cloning when `func` has
+/// none or contains no carrier-emission ops eligible for `codec_fuse`.
 pub(super) fn try_collapse_unrolled_func_candidate(
     module: &ZirModule,
     func: FuncId,
 ) -> Option<ZirModule> {
+    if !func_has_carrier_emit(module, func) {
+        return None;
+    }
     let hits = collect_unroll_diamonds(module, func);
     if hits.is_empty() {
         return None;
     }
     let mut cand = module.clone();
     apply_unroll_diamonds(&mut cand, hits)
+}
+
+fn func_has_carrier_emit(module: &ZirModule, func: FuncId) -> bool {
+    let Some(root) = module.funcs.get(func).map(|f| f.body) else {
+        return false;
+    };
+    let mut stack = vec![(root, false)];
+    while let Some((rid, _)) = stack.pop() {
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                for n in module.nodes.get(nid).as_slice() {
+                    if crate::codec_fuse::inline_stage::is_carrier_emit_node(module, nid, n.kind) {
+                        return true;
+                    }
+                    push_child_regions(module, n.kind, false, &mut stack);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Collapses all `unroll_tile` 4x `Gamma` diamonds inside `func` back to their

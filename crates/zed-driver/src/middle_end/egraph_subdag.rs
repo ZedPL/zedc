@@ -4,8 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use zed_intern::Interner;
 use zed_opt::egraph::cert::{emit_egraph_cert_for_extracted, rules_to_verified_custom};
 use zed_opt::egraph::zir_bridge::{
@@ -27,17 +25,6 @@ use super::egraph_pass::{
 };
 use crate::DriverError;
 
-fn egraph_thread_count() -> usize {
-    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-}
-
 /// Evaluates `f` over `items` across CPU cores with lock-free work-stealing and
 /// returns outputs in exact `0..items.len()` deterministic order.
 pub(super) fn run_parallel_ordered<T, R, F>(items: &[T], f: F) -> Result<Vec<R>, DriverError>
@@ -46,53 +33,7 @@ where
     R: Send,
     F: Fn(&T) -> Result<R, DriverError> + Sync,
 {
-    let n = items.len();
-    let threads = egraph_thread_count();
-    if n < 8 || threads <= 1 {
-        let mut out = Vec::with_capacity(n);
-        for item in items {
-            out.push(f(item)?);
-        }
-        return Ok(out);
-    }
-    let workers = threads.min(n);
-    let next = AtomicUsize::new(0);
-    let batches: Vec<Vec<(usize, Result<R, DriverError>)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let next_ref = &next;
-                let f_ref = &f;
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
-                        }
-                        local.push((idx, f_ref(&items[idx])));
-                    }
-                    local
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut ordered: Vec<Option<Result<R, DriverError>>> = (0..n).map(|_| None).collect();
-    for batch in batches {
-        for (idx, res) in batch {
-            ordered[idx] = Some(res);
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    for slot in ordered {
-        let res = slot
-            .ok_or_else(|| DriverError::Runtime("parallel e-graph worker panicked".to_owned()))?;
-        out.push(res?);
-    }
-    Ok(out)
+    zed_ds::par::par_map_ordered(items, 8, f)
 }
 
 /// Mutable accumulators updated by [`run_subdag_pass`].

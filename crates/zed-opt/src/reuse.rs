@@ -21,8 +21,9 @@ use zed_intern::Interner;
 use zed_verify::ReuseCheckError;
 use zed_zir::{
     AliasClass, ModuleRcPlan, ReuseLoopError, ReuseLoopPlan, ZirError, ZirModule,
-    alpha_hash_module, apply_alias_facts, compute_reuse_loop_digest, encode_reuse_loop_plan,
-    lower_trmc_module, plan_reuse_loop_with_trmc, validate_module, verify_reuse_loop_plan,
+    alpha_hash_module, apply_alias_facts, compute_reuse_loop_digest_with_mod_digest,
+    encode_reuse_loop_plan, lower_trmc_module, plan_reuse_loop_with_trmc, validate_module,
+    verify_reuse_loop_plan_with_mod_digest,
 };
 
 use crate::laws::OptLevel;
@@ -204,14 +205,14 @@ pub fn optimize_reuse(
             }
         }
     }
+    let after_digest = alpha_hash_module(&opt_module, interner)?;
     if plan_dirty {
-        plan.digest = compute_reuse_loop_digest(&plan, &opt_module, interner)?;
+        plan.digest = compute_reuse_loop_digest_with_mod_digest(&plan, after_digest);
     }
     if config.verify_after {
-        verify_reuse_loop_plan(&opt_module, &rc_plan, &plan, interner)?;
+        verify_reuse_loop_plan_with_mod_digest(&opt_module, &rc_plan, &plan, after_digest)?;
     }
 
-    let after_digest = alpha_hash_module(&opt_module, interner)?;
     let plan_bytes = config
         .emit_binary_plan
         .then(|| encode_reuse_loop_plan(&plan));

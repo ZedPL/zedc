@@ -131,6 +131,7 @@ pub(crate) fn compile_prepared_source(
     mode: SyntaxMode,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
 ) -> Result<CompiledUnit, DriverError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let effective = prepared.source.as_ref();
     let mut sources = SourceMap::new();
     let file_id = sources.add_file_raw(file_name, effective).map_err(io_err)?;
@@ -142,29 +143,38 @@ pub(crate) fn compile_prepared_source(
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
     let mut proof_discharge = crate::proof_discharge::ProofDischargeReport::default();
-    let mut staged = compile_unit_interleaved_with_taint_and_hook(
-        file_id,
-        effective,
-        icfg,
-        &mut interner,
-        config.stage_limits,
-        mode,
-        taint_cfg,
-        &mut |p, r, t, s| {
-            proof_discharge = crate::proof_discharge::discharge_residual_obligations(p, r, t, s);
-        },
-    )?;
+    let mut staged = {
+        let _g = prof.phase("driver.stage_interleaved");
+        compile_unit_interleaved_with_taint_and_hook(
+            file_id,
+            effective,
+            icfg,
+            &mut interner,
+            config.stage_limits,
+            mode,
+            taint_cfg,
+            &mut |p, r, t, s| {
+                let _pg = prof.phase("driver.proof_discharge");
+                proof_discharge =
+                    crate::proof_discharge::discharge_residual_obligations(p, r, t, s);
+            },
+        )?
+    };
     let diagnostics = collect_unit_diagnostics(&staged, &interner);
     if !diagnostics.has_errors() {
+        let _g = prof.phase("driver.ad_and_intrinsics");
         crate::ad_lower::lower_staged_ad_sites(&mut staged, &interner, Some(&sources))?;
         crate::intrinsics_driver::stage_unit_default_intrinsics(&mut staged)?;
     }
-    let me = crate::middle_end::run_middle_end_and_ddg(
-        &mut staged,
-        &diagnostics,
-        &mut interner,
-        config.middle_end,
-    )?;
+    let me = {
+        let _g = prof.phase("driver.middle_end_and_ddg");
+        crate::middle_end::run_middle_end_and_ddg(
+            &mut staged,
+            &diagnostics,
+            &mut interner,
+            config.middle_end,
+        )?
+    };
     Ok(CompiledUnit {
         sources,
         file_id,

@@ -22,12 +22,12 @@ use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::Interner;
 use zed_zir::{
     FuncId, RcPlanError, StaticCard, ZirError, ZirModule, alpha_hash_module, plan_module_rc,
-    plan_static_memory_with_seeds, validate_module, verify_param_seeds_inductive,
+    validate_module, verify_param_seeds_inductive, verify_rc_balance,
 };
 
 use crate::Grade;
 use crate::memory_plan_check::{
-    MemoryPlanAuditReport, MemoryPlanCertError, build_memory_plan_cert, verify_memory_plan_cert,
+    MemoryPlanAuditReport, MemoryPlanCertError, verify_memory_plan_body,
 };
 use crate::rc_spec_iso::{IsoMode, check_region_iso};
 
@@ -274,21 +274,20 @@ pub fn verify_rc_spec_cert(
     verify_original_funcs_preserved(before, after, &allowed_rewires)?;
 
     let after_rc = plan_module_rc(after)?;
+    verify_rc_balance(after, &after_rc)?;
     let mut claimed_seeds: DenseMap<FuncId, Vec<StaticCard>> = DenseMap::default();
     for entry in &cert.clones {
         claimed_seeds.insert(entry.spec_func, entry.param_sig.clone());
     }
-    if let Err(v) = verify_param_seeds_inductive(after, &after_rc, &claimed_seeds) {
-        return Err(RcSpecCertError::UnprovedUniqueParam {
-            spec_func: v.func,
-            param_index: v.param_index,
-            proved: StaticCard::Dynamic,
-        });
-    }
-    let after_plan = plan_static_memory_with_seeds(after, &after_rc, &claimed_seeds)?;
-    let mem_cert = build_memory_plan_cert(after, interner, &after_plan)?;
-    let memory_report =
-        verify_memory_plan_cert(after, interner, &after_rc, &after_plan, &mem_cert)?;
+    let after_plan =
+        verify_param_seeds_inductive(after, &after_rc, &claimed_seeds).map_err(|v| {
+            RcSpecCertError::UnprovedUniqueParam {
+                spec_func: v.func,
+                param_index: v.param_index,
+                proved: StaticCard::Dynamic,
+            }
+        })?;
+    let memory_report = verify_memory_plan_body(after, &after_rc, &after_plan, &after_plan)?;
 
     Ok(RcSpecAuditReport {
         clones_verified: cert.clones.len(),
@@ -329,11 +328,18 @@ fn verify_original_funcs_preserved(
     after: &ZirModule,
     allowed_rewires: &FastHashSet<(FuncId, FuncId)>,
 ) -> Result<(), RcSpecCertError> {
-    for ((fid, bdef), (_, adef)) in before
-        .funcs
-        .iter_enumerated()
-        .zip(after.funcs.iter_enumerated())
-    {
+    let fids: Vec<FuncId> = before.funcs.iter_enumerated().map(|(fid, _)| fid).collect();
+    let _ = zed_ds::par::par_map_ordered(&fids, 16, |&fid| {
+        let Some(bdef) = before.funcs.get(fid) else {
+            return Ok(());
+        };
+        let Some(adef) = after.funcs.get(fid) else {
+            return Err(RcSpecCertError::CloneBodyMismatch {
+                base_func: fid,
+                spec_func: fid,
+                reason: "original function missing from after module",
+            });
+        };
         if bdef.exported != adef.exported || bdef.name != adef.name {
             return Err(RcSpecCertError::CloneBodyMismatch {
                 base_func: fid,
@@ -346,8 +352,8 @@ fn verify_original_funcs_preserved(
             func: fid,
             allowed_rewires,
         };
-        check_region_iso(before, after, bdef.body, adef.body, &mode, false, &mut vmap)?;
-    }
+        check_region_iso(before, after, bdef.body, adef.body, &mode, false, &mut vmap)
+    })?;
     Ok(())
 }
 

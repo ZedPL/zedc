@@ -142,12 +142,17 @@ pub fn run_reuse_fuse_pass_with(
             replaced: None,
         });
     }
-    validate_module(module).map_err(zed_opt::OptError::from)?;
+    let prof = zed_ds::PhaseProfiler::from_env();
+    {
+        let _g = prof.phase("me.reuse.pre_validate");
+        validate_module(module).map_err(zed_opt::OptError::from)?;
+    }
     let can_reshape = allow_rec_transform && !has_unclonable_parallel_nodes(module);
     let has_loop_plans = !module.theta_plans.is_empty() || !module.frame_plans.is_empty();
     let clean_in = prepare_reuse_input(module, has_loop_plans);
 
     let (working, rec_fusions_verified) = if can_reshape {
+        let _g = prof.phase("me.reuse.rec_fuse");
         run_verified_rec_fuse(clean_in.as_ref(), interner, rec_fuse_fn)?
     } else {
         (Cow::Borrowed(clean_in.as_ref()), 0)
@@ -159,9 +164,15 @@ pub fn run_reuse_fuse_pass_with(
         verify_after: false,
         ..ReuseOptConfig::release()
     };
-    let reused = reuse_fn(working.as_ref(), interner, &reuse_cfg)
-        .map_err(|err| DriverError::Runtime(format!("reuse optimization failed: {err}")))?;
-    let reuse_audit = verify_reuse_opt_result(working.as_ref(), &reused, interner)?;
+    let reused = {
+        let _g = prof.phase("me.reuse.optimize_reuse");
+        reuse_fn(working.as_ref(), interner, &reuse_cfg)
+            .map_err(|err| DriverError::Runtime(format!("reuse optimization failed: {err}")))?
+    };
+    let reuse_audit = {
+        let _g = prof.phase("me.reuse.verify_cert");
+        verify_reuse_opt_result(working.as_ref(), &reused, interner)?
+    };
     drop(working);
     drop(clean_in);
 
@@ -171,13 +182,20 @@ pub fn run_reuse_fuse_pass_with(
         final_mod.frame_plans = module.frame_plans.clone();
     }
     let final_rc = reused.rc_plan;
-    downgrade_conflicting_unique_in_place(&mut final_mod);
-    if !module.ddg_ranks.is_empty() {
+    let downgraded = downgrade_conflicting_unique_in_place(&mut final_mod);
+    let reemitted_ddg = !module.ddg_ranks.is_empty();
+    if reemitted_ddg {
+        let _g = prof.phase("me.reuse.ddg_reemit");
         final_mod.ddg_ranks.clear();
         crate::ddg_emit::emit_module_ddg_ranks(&mut final_mod, interner)?;
     }
-    validate_module(&final_mod).map_err(zed_opt::OptError::from)?;
-    verify_rc_balance(&final_mod, &final_rc).map_err(CodegenError::InvalidRcPlan)?;
+    if has_loop_plans || downgraded || reemitted_ddg {
+        let _g = prof.phase("me.reuse.post_validate_and_rc");
+        validate_module(&final_mod).map_err(zed_opt::OptError::from)?;
+        if downgraded {
+            verify_rc_balance(&final_mod, &final_rc).map_err(CodegenError::InvalidRcPlan)?;
+        }
+    }
 
     let stats = ReuseFuseStats {
         reuse_tokens_paired: reuse_audit.reuse_sites_verified,
@@ -297,12 +315,17 @@ fn prepare_reuse_input(module: &ZirModule, strip_loop_plans: bool) -> Cow<'_, Zi
     Cow::Owned(cleaned)
 }
 
-fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) {
-    for vid in find_multi_use_unique_values(module) {
+fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) -> bool {
+    let multi = find_multi_use_unique_values(module);
+    if multi.is_empty() {
+        return false;
+    }
+    for vid in multi {
         if let Some(ef) = module.edge_facts.get_mut(vid.0 as usize) {
             ef.alias = AliasClass::Shared;
         }
     }
+    true
 }
 
 #[cfg(test)]

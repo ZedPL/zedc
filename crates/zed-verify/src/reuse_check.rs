@@ -13,8 +13,8 @@ use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
 use zed_zir::{
     ModuleRcPlan, ReuseLoopError, ReuseLoopPlan, ZirError, ZirModule, alpha_hash_module,
-    apply_alias_facts, decode_reuse_loop_plan, lower_trmc_module, plan_reuse_loop_with_trmc,
-    validate_module, verify_reuse_loop_plan,
+    apply_alias_facts, decode_reuse_loop_plan, lower_trmc_module, plan_module_rc, validate_module,
+    verify_reuse_loop_plan_with_mod_digest,
 };
 
 use crate::Grade;
@@ -135,7 +135,7 @@ pub fn verify_reuse_opt_cert(
         });
     }
 
-    verify_reuse_loop_plan(after, rc_plan, plan, interner)?;
+    verify_reuse_loop_plan_with_mod_digest(after, rc_plan, plan, actual_after)?;
     if let Some(bytes) = &cert.plan_bytes {
         let decoded = decode_reuse_loop_plan(bytes)?;
         if decoded != *plan {
@@ -161,12 +161,13 @@ fn hash_mod(module: &ZirModule, interner: &Interner) -> Result<Digest, ReuseChec
 
 fn replay_writeback_digest(
     base: &ZirModule,
-    trmc_funcs: Vec<zed_zir::TrmcLoweredFunc>,
+    _trmc_funcs: Vec<zed_zir::TrmcLoweredFunc>,
     interner: &Interner,
 ) -> Result<Digest, ReuseCheckError> {
-    let (_, expected_rc) = plan_reuse_loop_with_trmc(base, trmc_funcs, interner)?;
+    let expected_rc = plan_module_rc(base).map_err(ReuseLoopError::from)?;
     let mut wb_mod = base.clone();
     apply_alias_facts(&mut wb_mod, &expected_rc);
+    drop(expected_rc);
     hash_mod(&wb_mod, interner)
 }
 

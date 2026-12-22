@@ -9,6 +9,8 @@ mod bitset;
 mod dom;
 mod graph;
 mod id;
+pub mod par;
+pub mod phase_prof;
 mod radix;
 mod scc;
 mod union_find;
@@ -21,6 +23,11 @@ pub use bitset::{BitSet, BitSetOnes};
 pub use dom::Dominators;
 pub use graph::{DiGraph, DiGraphBuilder, topo_sort};
 pub use id::{Id, NodeId};
+pub use par::{
+    ENV_CODEGEN_THREADS, ENV_COMPILE_JOBS, compile_jobs, compile_jobs_capped,
+    par_chunks_ordered_with_jobs, par_map_lpt_stateful, par_map_ordered, par_map_ordered_with_jobs,
+};
+pub use phase_prof::{ENV_PROFILE_PHASES, PhaseGuard, PhaseProfiler, phase_profiling_enabled};
 pub use radix::{radix_sort_by_u32, radix_sort_by_u64};
 pub use scc::{SccResult, tarjan_scc};
 pub use union_find::UnionFind;

@@ -216,8 +216,13 @@ pub(crate) fn run_r3_opt_on_zir(
 pub(crate) fn plan_and_verify_opt_rc(
     opt_zir: &mut ZirModule,
 ) -> Result<zed_zir::ModuleRcPlan, DriverError> {
-    let opt_rc = plan_module_rc(opt_zir).map_err(CodegenError::InvalidRcPlan)?;
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let opt_rc = {
+        let _g = prof.phase("zir.plan_module_rc");
+        plan_module_rc(opt_zir).map_err(CodegenError::InvalidRcPlan)?
+    };
     apply_alias_facts(opt_zir, &opt_rc);
+    let _g = prof.phase("zir.verify_rc_balance");
     verify_rc_balance(opt_zir, &opt_rc)
         .map_err(CodegenError::InvalidRcPlan)
         .map(|()| opt_rc)

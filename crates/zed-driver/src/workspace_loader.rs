@@ -58,7 +58,7 @@ pub struct PackageConfig {
 impl Default for PackageConfig {
     fn default() -> Self {
         Self {
-            link_workers: std::thread::available_parallelism().map_or(1, usize::from),
+            link_workers: zed_ds::par::compile_jobs(),
             stage_limits: StageLimits::default(),
             verify_pins: false,
             grant_policy: GrantPolicy::AllNonPrelude,
@@ -194,6 +194,7 @@ fn load_workspace_inner(
     allow_test_harness: bool,
     halt_on_tampered_dep_bytes: bool,
 ) -> Result<LoadedWorkspace, DriverError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let abs_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
     let mut st = new_loader_state(
         &abs_entry,
@@ -209,18 +210,28 @@ fn load_workspace_inner(
     )?;
     st.root_is_libzed =
         manifest.as_ref().and_then(|m| m.cprefix.as_deref()) == Some(LIBZED_PKG_NAME);
-    let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
-    let entry_unit =
-        register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?.unwrap_or(UnitId(0));
-    let mut queue = VecDeque::from([(entry_path, false)]);
-    let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
-    let missing_count = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
-    let cycle_graph = populate_import_graphs(&mut st, entry_unit);
-    let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
+    let (entry_unit, missing_count) = {
+        let mut _g = prof.phase("ws.load.discover_and_parse");
+        let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
+        let entry_unit =
+            register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?.unwrap_or(UnitId(0));
+        let mut queue = VecDeque::from([(entry_path, false)]);
+        let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
+        let missing = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
+        _g.set_detail(|| format!("units={}", st.units.len()));
+        (entry_unit, missing)
+    };
+    let (cycle_graph, cycles) = {
+        let _g = prof.phase("ws.load.import_graphs_and_cycles");
+        let cg = populate_import_graphs(&mut st, entry_unit);
+        let cy = canonical_import_cycles(&cg, &st.interner);
+        (cg, cy)
+    };
     st.diagnostics
         .extend_docs(cycles.iter().map(|r| import_cycle_to_doc(r, &st.interner)));
     let can_resolve = cycles.is_empty() && missing_count == 0 && st.prelex_tampered_deps.is_empty();
     let (resolved, compile_order) = if can_resolve {
+        let _g = prof.phase("ws.load.resolve_and_grants");
         resolve_and_check_grants(
             entry_unit,
             manifest.as_ref(),
@@ -233,14 +244,17 @@ fn load_workspace_inner(
     } else {
         (None, Vec::new())
     };
-    let pin_mismatches = verify_preloaded_workspace_pins(
-        &st.preloaded_pins,
-        &st.units,
-        &st.dep_byte_hashes,
-        &st.interner,
-        config.verify_pins,
-        &mut st.diagnostics,
-    );
+    let pin_mismatches = {
+        let _g = prof.phase("ws.load.verify_pins");
+        verify_preloaded_workspace_pins(
+            &st.preloaded_pins,
+            &st.units,
+            &st.dep_byte_hashes,
+            &st.interner,
+            config.verify_pins,
+            &mut st.diagnostics,
+        )
+    };
     st.diagnostics.sort_and_dedup();
     let syntax_mode = effective_workspace_mode(st.config.syntax_mode, &st.units);
     Ok(LoadedWorkspace {

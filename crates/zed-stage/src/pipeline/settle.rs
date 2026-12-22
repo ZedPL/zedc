@@ -66,7 +66,9 @@ pub(super) fn specialize(
     ),
     StageError,
 > {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let (parsed, resolved, typed) = frontend;
+    let _g_ef = prof.phase("stage.elaborate_and_fold");
     let mut folded = elaborate_and_verify_folded(
         parsed,
         resolved,
@@ -79,6 +81,8 @@ pub(super) fn specialize(
         limits,
         interner,
     )?;
+    drop(_g_ef);
+    let _g_sp = prof.phase("stage.unit_specialization");
     let spec = run_unit_specialization(
         parsed,
         resolved,
@@ -90,6 +94,8 @@ pub(super) fn specialize(
         &dag_out.metrics.refused_cycles,
         limits,
     );
+    drop(_g_sp);
+    let _g_sd = prof.phase("stage.spec_dedup");
     let spec_dedup = match crate::spec_dedup::apply_staged(
         (parsed, resolved, typed, &spec),
         (&dag_out.known, &active_pure_fns.settled_zero_arg, limits),
@@ -100,6 +106,7 @@ pub(super) fn specialize(
         Err(err) if is_budget_limit(&err) => crate::DeduplicatedSpecUnit::default(),
         Err(err) => return Err(err),
     };
+    drop(_g_sd);
     Ok((folded, spec, spec_dedup))
 }
 
@@ -108,32 +115,36 @@ pub(crate) fn finish(
     interner: &mut Interner,
     limits: StageLimits,
 ) -> Result<StagedUnit, StageError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let Some(elab) = &unit.elaborated else {
         return Ok(unit);
     };
     let mut cache = MixResidualCache::with_limits(limits);
-    // These attachments reference pre-compaction IDs. Keep the certified residual
-    // when the mix builder cannot transfer them to its new arenas.
     let cfg = MixConfig::default().with_limits(limits);
     let seeds = extract_staged_bta_seeds(&unit, interner);
-    let protected = match analyze_bta(&elab.module, &seeds, interner, cfg.bta)
-        .map_err(|e| mix_error(e.into()))
-    {
+    let bta_res = {
+        let _g = prof.phase("stage.finish.bta");
+        analyze_bta(&elab.module, &seeds, interner, cfg.bta).map_err(|e| mix_error(e.into()))
+    };
+    let protected = match bta_res {
         Ok(bta) => {
             unit.staging.bta_analyzed = bta.nodes.len();
             let protected = super::queries::protected_callables(interner, &bta, &seeds);
             if mix_can_rebuild(&elab.module)
                 && let Some(base) = &unit.residual
             {
-                let result = mix_classified(
-                    &elab.module,
-                    &seeds,
-                    (base.pre_spec_hash, bta),
-                    cfg,
-                    &unit.spec_dedup.table,
-                    &mut cache,
-                    interner,
-                );
+                let result = {
+                    let _g = prof.phase("stage.finish.mix_classified");
+                    mix_classified(
+                        &elab.module,
+                        &seeds,
+                        (base.pre_spec_hash, bta),
+                        cfg,
+                        &unit.spec_dedup.table,
+                        &mut cache,
+                        interner,
+                    )
+                };
                 match result.map_err(mix_error) {
                     Ok(out) => publish_candidate(&mut unit, out),
                     Err(err) if is_budget_limit(&err) => {}
@@ -145,7 +156,11 @@ pub(crate) fn finish(
         Err(err) if is_budget_limit(&err) => None,
         Err(err) => return Err(err),
     };
-    match verify_staged_fact_waves(&unit, interner, limits).map_err(fact_wave_error) {
+    let fw_res = {
+        let _g = prof.phase("stage.finish.fact_waves");
+        verify_staged_fact_waves(&unit, interner, limits).map_err(fact_wave_error)
+    };
+    match fw_res {
         Ok(facts) => {
             unit.staging.fact_waves_run = facts.waves_run;
             unit.staging.facts = Some(facts);
@@ -157,6 +172,7 @@ pub(crate) fn finish(
     if !unit.staging.residual_views.is_empty() {
         unit.staging.queried_residual = unit.residual.clone();
     }
+    let _g = prof.phase("stage.finish.decides_wire");
     crate::decides_wire::run_unit_decides(&mut unit, interner, limits);
     Ok(unit)
 }

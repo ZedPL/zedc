@@ -15,16 +15,17 @@
 //! 5. Exact [`ReuseLoopStats`] consistency and α-invariant BLAKE3 digest.
 
 use zed_ds::Id;
+use zed_hash::Digest;
 use zed_intern::Interner;
 
 use crate::ir::{NodeId, NodeKind, RegionId, ValueId, ZirModule};
 use crate::rc_liveness::analyze_liveness;
 use crate::rc_model::ModuleRcPlan;
 use crate::rc_reuse::{RcOp, ReuseLayout, alloc_layout, infer_value_layouts};
-use crate::rc_verify::verify_rc_balance;
+use crate::rc_verify::verify_rc_balance_validated;
 use crate::validate::validate_module;
 
-use super::codec::compute_reuse_loop_digest;
+use super::codec::compute_reuse_loop_digest_with_mod_digest;
 use super::escape::{build_func_escape_summaries, compute_escape_fixpoint};
 use super::pair::{
     collect_dismantled_values, compute_region_restituted_mask, compute_region_scopes,
@@ -47,15 +48,37 @@ pub fn verify_reuse_loop_plan(
     interner: &Interner,
 ) -> Result<(), ReuseLoopError> {
     validate_module(module)?;
-    verify_rc_balance(module, rc_plan)?;
+    let mod_digest = crate::hash::alpha_hash_module(module, interner)?;
+    verify_reuse_loop_plan_with_mod_digest(module, rc_plan, plan, mod_digest)
+}
 
+/// Independently verifies every soundness invariant of `plan` and `rc_plan`
+/// against an already-validated `module` and its precomputed α-invariant
+/// `mod_digest` (`alpha_hash_module(module, interner)`).
+pub fn verify_reuse_loop_plan_with_mod_digest(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    plan: &ReuseLoopPlan,
+    mod_digest: Digest,
+) -> Result<(), ReuseLoopError> {
+    validate_module(module)?;
+    let liveness = analyze_liveness(module)?;
+    let layouts = infer_value_layouts(module, &liveness);
+    verify_rc_balance_validated(module, rc_plan, &liveness, &layouts)?;
+    verify_reuse_loop_plan_checked(module, rc_plan, plan, &layouts, mod_digest)
+}
+
+pub(super) fn verify_reuse_loop_plan_checked(
+    module: &ZirModule,
+    rc_plan: &ModuleRcPlan,
+    plan: &ReuseLoopPlan,
+    layouts: &zed_ds::DenseMap<ValueId, Option<ReuseLayout>>,
+    mod_digest: Digest,
+) -> Result<(), ReuseLoopError> {
     let escapes = compute_escape_fixpoint(module);
     verify_escape_summaries(module, &escapes, plan)?;
     verify_closure_sites(module, rc_plan, &escapes, &plan.closure_sites)?;
-
-    let liveness = analyze_liveness(module)?;
-    let layouts = infer_value_layouts(module, &liveness);
-    verify_reuse_sites(module, rc_plan, &layouts, plan)?;
+    verify_reuse_sites(module, rc_plan, layouts, plan)?;
     verify_trmc_funcs(module, &plan.trmc_funcs)?;
 
     let expected_stats = compute_stats(&plan.reuse_sites, &plan.trmc_funcs, &plan.closure_sites);
@@ -64,7 +87,7 @@ pub fn verify_reuse_loop_plan(
             reason: "plan.stats disagrees with verified site/closure/trmc counts",
         });
     }
-    let expected_digest = compute_reuse_loop_digest(plan, module, interner)?;
+    let expected_digest = compute_reuse_loop_digest_with_mod_digest(plan, mod_digest);
     if plan.digest != expected_digest {
         return Err(ReuseLoopError::DigestMismatch);
     }

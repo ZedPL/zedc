@@ -31,6 +31,16 @@ pub fn compute_reuse_loop_digest(
     interner: &Interner,
 ) -> Result<Digest, ReuseLoopError> {
     let mod_digest = alpha_hash_module(module, interner)?;
+    Ok(compute_reuse_loop_digest_with_mod_digest(plan, mod_digest))
+}
+
+/// Computes the α-invariant framed BLAKE3-256 digest of `plan` bound to an
+/// already-computed `mod_digest` (`alpha_hash_module(module, interner)`).
+#[must_use]
+pub fn compute_reuse_loop_digest_with_mod_digest(
+    plan: &ReuseLoopPlan,
+    mod_digest: Digest,
+) -> Digest {
     let mut h = Hasher::new(Domain::Zir);
     h.write_str(REUSE_LOOP_HASH_TAG);
     h.write_bytes(mod_digest.as_bytes());
@@ -41,7 +51,7 @@ pub fn compute_reuse_loop_digest(
         &plan.func_escapes,
         &plan.closure_sites,
     );
-    Ok(h.finish())
+    h.finish()
 }
 
 fn hash_reuse_sites(h: &mut Hasher, sites: &[ReuseSitePlan]) {

@@ -16,10 +16,10 @@ use zed_hash::Digest;
 use zed_intern::Interner;
 
 use crate::ir::{FuncId, NodeId, RegionId, ValueId, ZirModule};
-use crate::rc_insert::{ModuleRcPlan, plan_module_rc};
+use crate::rc_insert::{ModuleRcPlan, plan_module_rc_with_liveness};
 use crate::rc_liveness::analyze_liveness;
 use crate::rc_reuse::{ReuseLayout, ReuseSizeClass, infer_value_layouts};
-use crate::rc_verify::verify_rc_balance;
+use crate::rc_verify::verify_rc_balance_validated;
 use crate::validate::validate_module;
 
 #[path = "reuse_loop_clone.rs"]
@@ -50,7 +50,8 @@ mod verify;
 pub use crate::prim_meta::prim_is_non_retaining_read;
 pub use codec::{
     REUSE_LOOP_CODEC_MAGIC, REUSE_LOOP_CODEC_VERSION, REUSE_LOOP_HASH_TAG,
-    compute_reuse_loop_digest, decode_reuse_loop_plan, encode_reuse_loop_plan,
+    compute_reuse_loop_digest, compute_reuse_loop_digest_with_mod_digest, decode_reuse_loop_plan,
+    encode_reuse_loop_plan,
 };
 pub use error::ReuseLoopError;
 pub use escape::{FrameCallableAnalysis, analyze_frame_callables};
@@ -59,7 +60,7 @@ pub use eval::{
     eval_trmc_reference, eval_trmc_value_hole, eval_trmc_value_hole_in_place,
 };
 pub use trmc::{detect_trmc_candidates, lower_trmc_module};
-pub use verify::verify_reuse_loop_plan;
+pub use verify::{verify_reuse_loop_plan, verify_reuse_loop_plan_with_mod_digest};
 
 /// Sentinel reference-count header value for stack-allocated non-escaping
 /// closures (`design/05-01 §2.4.3(2)`).
@@ -377,11 +378,11 @@ pub fn plan_reuse_loop_with_trmc(
     validate_module(module)?;
     let liveness = analyze_liveness(module)?;
     let layouts = infer_value_layouts(module, &liveness);
-    let mut rc_plan = plan_module_rc(module)?;
+    let mut rc_plan = plan_module_rc_with_liveness(module, &liveness)?;
     let (func_escapes, closure_sites) =
         escape::analyze_frame_callables_with_liveness(module, &liveness)?;
     pair::scrub_frame_callable_reuses(&mut rc_plan, &closure_sites);
-    verify_rc_balance(module, &rc_plan)?;
+    verify_rc_balance_validated(module, &rc_plan, &liveness, &layouts)?;
 
     let reuse_sites = pair::classify_reuse_sites(module, &rc_plan, &layouts, &closure_sites);
     let stats = compute_stats(&reuse_sites, &trmc_funcs, &closure_sites);
@@ -393,8 +394,9 @@ pub fn plan_reuse_loop_with_trmc(
         stats,
         digest: Digest::ZERO,
     };
-    plan.digest = compute_reuse_loop_digest(&plan, module, interner)?;
-    verify_reuse_loop_plan(module, &rc_plan, &plan, interner)?;
+    let mod_digest = crate::hash::alpha_hash_module(module, interner)?;
+    plan.digest = compute_reuse_loop_digest_with_mod_digest(&plan, mod_digest);
+    verify::verify_reuse_loop_plan_checked(module, &rc_plan, &plan, &layouts, mod_digest)?;
     Ok((plan, rc_plan))
 }
 

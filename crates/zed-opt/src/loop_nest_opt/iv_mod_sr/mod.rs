@@ -58,7 +58,7 @@ pub fn strength_reduce_unit_stride_mods(module: &mut ZirModule) -> Result<usize,
 pub(crate) fn strength_reduce_in_place(module: &mut ZirModule, report: &mut LoopNestOptReport) {
     let (preorder, in_crypto) = compute_region_preorder_and_crypto(module);
     let signs = prove_value_signs(module);
-    let idx = ModuleIndex::build(module);
+    let mut idx: Option<ModuleIndex> = None;
     let mut batch = RewriteBatch::new(module, usize::MAX);
 
     for parent_rid in preorder {
@@ -87,7 +87,8 @@ pub(crate) fn strength_reduce_in_place(module: &mut ZirModule, report: &mut Loop
                 rewrite_proved_pos(module, &mut batch, ctx, &sites);
                 report.iv_mod_strength_reduced += sites.len();
             } else if let Some(&site) = sites.iter().find(|s| s.in_direct_body) {
-                rewrite_unswitched(module, &idx, &mut batch, ctx, site);
+                let idx_ref = idx.get_or_insert_with(|| ModuleIndex::build(module));
+                rewrite_unswitched(module, idx_ref, &mut batch, ctx, site);
                 report.iv_mod_strength_reduced += 1;
                 report.iv_mod_guarded_unswitched += 1;
             }

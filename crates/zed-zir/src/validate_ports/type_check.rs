@@ -64,15 +64,7 @@ pub(super) fn fn_type_has_state(ty: &ZirType) -> bool {
 }
 
 fn fn_state_thread_count() -> usize {
-    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(16)
+    zed_ds::par::compile_jobs_capped(16)
 }
 
 fn scan_fn_state_chunk(facts: &[crate::facts::EdgeFact]) -> Option<Vec<bool>> {

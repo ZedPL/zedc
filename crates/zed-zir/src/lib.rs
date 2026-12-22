@@ -398,10 +398,10 @@ pub use reuse_loop::{
     REUSE_LOOP_HASH_TAG, ReuseDispatchKind, ReuseLoopError, ReuseLoopPlan, ReuseLoopStats,
     ReuseScope, ReuseSitePlan, TrmcCandidate, TrmcHoleOp, TrmcLoweredFunc, ValueHoleEvalResult,
     ValueHoleEvalStats, ValueHoleNode, ValueHoleOp, ValueHoleProgram, analyze_frame_callables,
-    compute_reuse_loop_digest, decode_reuse_loop_plan, detect_trmc_candidates,
-    encode_reuse_loop_plan, eval_trmc_reference, eval_trmc_value_hole,
+    compute_reuse_loop_digest, compute_reuse_loop_digest_with_mod_digest, decode_reuse_loop_plan,
+    detect_trmc_candidates, encode_reuse_loop_plan, eval_trmc_reference, eval_trmc_value_hole,
     eval_trmc_value_hole_in_place, lower_trmc_module, plan_reuse_loop, plan_reuse_loop_with_trmc,
-    verify_reuse_loop_plan,
+    verify_reuse_loop_plan, verify_reuse_loop_plan_with_mod_digest,
 };
 pub use scan::{
     AffineElem, AssociativeCombiner, AtomicCombiner, BlellochPhase, ExtInt, FsmMap, MAX_FSM_STATES,

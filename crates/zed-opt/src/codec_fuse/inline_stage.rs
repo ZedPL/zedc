@@ -10,7 +10,7 @@
 use zed_ds::Id;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType,
     validate_module,
 };
 
@@ -31,15 +31,52 @@ use crate::wave_o8_util::{push_child_regions, push_value_pool, rewrite_uses_in_r
 pub(super) struct LeafStageSummary {
     is_pure_leaf: Vec<bool>,
     has_theta: Vec<bool>,
+    has_carrier_emit: Vec<bool>,
+    has_carrier_read: Vec<bool>,
+}
+
+pub(super) fn is_carrier_emit_node(module: &ZirModule, nid: NodeId, kind: NodeKind) -> bool {
+    match kind {
+        NodeKind::Prim(
+            PrimOp::ArrayPush
+            | PrimOp::ArrayConcat
+            | PrimOp::BytesConcat
+            | PrimOp::SeqConcat
+            | PrimOp::StrJoin,
+        ) => true,
+        NodeKind::Prim(PrimOp::Add) => module
+            .node_outputs(nid)
+            .and_then(|o| o.first().copied())
+            .and_then(|v| module.edge_fact(v))
+            .is_some_and(|f| f.ty == ZirType::Str),
+        _ => false,
+    }
+}
+
+fn is_carrier_read_node(kind: NodeKind) -> bool {
+    use PrimOp as P;
+    matches!(
+        kind,
+        NodeKind::Prim(
+            P::BytesGet
+                | P::ArrayGet
+                | P::StrByteAt
+                | P::BytesLen
+                | P::ArrayLen
+                | P::StrByteLen
+                | P::StrJoin
+        )
+    )
 }
 
 impl LeafStageSummary {
-    /// Computes per-function purity and `Theta` presence in a single linear pass.
+    /// Computes per-function purity, `Theta`, and carrier emit/read presence in one linear pass.
     pub(super) fn build(module: &ZirModule) -> Self {
         let foreign: FastHashSet<FuncId> =
             module.foreign_imports.iter().map(|fi| fi.func).collect();
         let n = module.funcs.len();
         let (mut is_pure_leaf, mut has_theta) = (vec![false; n], vec![false; n]);
+        let (mut has_carrier_emit, mut has_carrier_read) = (vec![false; n], vec![false; n]);
         let mut stack = Vec::new();
         for (fid, fdef) in module.funcs.iter_enumerated() {
             if module.is_cryptosafe_func(fid) || foreign.contains(&fid) {
@@ -47,7 +84,7 @@ impl LeafStageSummary {
             }
             stack.clear();
             stack.push((fdef.body, false));
-            let (mut impure, mut theta) = (false, false);
+            let (mut impure, mut theta, mut emit, mut read) = (false, false, false, false);
             'walk: while let Some((rid, _)) = stack.pop() {
                 for reg in module.regions.get(rid).as_slice() {
                     for &nid in &reg.nodes {
@@ -59,33 +96,46 @@ impl LeafStageSummary {
                                 impure = true;
                                 break 'walk;
                             }
-                            if matches!(node.kind, NodeKind::Theta { .. }) {
-                                theta = true;
-                            }
+                            theta |= matches!(node.kind, NodeKind::Theta { .. });
+                            emit |= is_carrier_emit_node(module, nid, node.kind);
+                            read |= is_carrier_read_node(node.kind);
                             push_child_regions(module, node.kind, false, &mut stack);
                         }
                     }
                 }
             }
             if !impure {
-                is_pure_leaf[fid.index()] = true;
-                has_theta[fid.index()] = theta;
+                let i = fid.index();
+                (
+                    is_pure_leaf[i],
+                    has_theta[i],
+                    has_carrier_emit[i],
+                    has_carrier_read[i],
+                ) = (true, theta, emit, read);
             }
         }
         Self {
             is_pure_leaf,
             has_theta,
+            has_carrier_emit,
+            has_carrier_read,
         }
     }
 
-    fn is_leaf_loop(&self, caller: FuncId, callee: FuncId) -> bool {
+    fn is_leaf_producer(&self, caller: FuncId, callee: FuncId) -> bool {
+        let i = callee.index();
         callee != caller
-            && self
-                .is_pure_leaf
-                .get(callee.index())
-                .copied()
-                .unwrap_or(false)
-            && self.has_theta.get(callee.index()).copied().unwrap_or(false)
+            && self.is_pure_leaf.get(i).copied().unwrap_or(false)
+            && self.has_theta.get(i).copied().unwrap_or(false)
+            && self.has_carrier_emit.get(i).copied().unwrap_or(false)
+    }
+
+    fn is_leaf_consumer(&self, caller: FuncId, callee: FuncId) -> bool {
+        let i = callee.index();
+        callee != caller
+            && self.is_pure_leaf.get(i).copied().unwrap_or(false)
+            && self.has_theta.get(i).copied().unwrap_or(false)
+            && self.has_carrier_read.get(i).copied().unwrap_or(false)
     }
 }
 
@@ -113,7 +163,7 @@ pub(super) fn try_fuse_direct_callee_producer(
         else {
             continue;
         };
-        if !leaf_summary.is_leaf_loop(caller_func, callee) {
+        if !leaf_summary.is_leaf_producer(caller_func, callee) {
             continue;
         }
         let outs = module.node_outputs(apply_nid).unwrap_or(&[]);
@@ -154,20 +204,21 @@ pub(super) fn try_fuse_direct_callee_producer(
     None
 }
 
-fn node_tree_has_theta(module: &ZirModule, root_nid: NodeId) -> bool {
+fn node_tree_has_theta_and_read(module: &ZirModule, root_nid: NodeId) -> bool {
     let Some(root_kind) = module.nodes.get(root_nid).map(|n| n.kind) else {
         return false;
     };
-    if matches!(root_kind, NodeKind::Theta { .. }) {
-        return true;
-    }
+    let mut has_theta = matches!(root_kind, NodeKind::Theta { .. });
+    let mut has_read = is_carrier_read_node(root_kind);
     let mut stack = Vec::new();
     push_child_regions(module, root_kind, false, &mut stack);
     while let Some((rid, _)) = stack.pop() {
         for reg in module.regions.get(rid).as_slice() {
             for &nid in &reg.nodes {
                 for n in module.nodes.get(nid).as_slice() {
-                    if matches!(n.kind, NodeKind::Theta { .. }) {
+                    has_theta |= matches!(n.kind, NodeKind::Theta { .. });
+                    has_read |= is_carrier_read_node(n.kind);
+                    if has_theta && has_read {
                         return true;
                     }
                     push_child_regions(module, n.kind, false, &mut stack);
@@ -175,7 +226,7 @@ fn node_tree_has_theta(module: &ZirModule, root_nid: NodeId) -> bool {
             }
         }
     }
-    false
+    has_theta && has_read
 }
 
 fn has_potential_loop_consumer(
@@ -192,7 +243,7 @@ fn has_potential_loop_consumer(
         match kind {
             NodeKind::Apply {
                 target: ApplyTarget::Direct(c_callee),
-            } if leaf_summary.is_leaf_loop(caller_func, c_callee)
+            } if leaf_summary.is_leaf_consumer(caller_func, c_callee)
                 && module
                     .node_inputs(nid)
                     .is_some_and(|ins| ins.contains(&buf_val)) =>
@@ -200,7 +251,8 @@ fn has_potential_loop_consumer(
                 return true;
             }
             NodeKind::Theta { .. } | NodeKind::Gamma { .. } | NodeKind::ElseHandle { .. }
-                if node_tree_uses_val(module, nid, buf_val) && node_tree_has_theta(module, nid) =>
+                if node_tree_uses_val(module, nid, buf_val)
+                    && node_tree_has_theta_and_read(module, nid) =>
             {
                 return true;
             }
@@ -229,7 +281,7 @@ fn try_inline_and_fuse_candidate(
     let prod_out = inline_callee_before_apply(&mut cand, enclosing, apply_nid, callee, buf_val)?;
     if let Some((c_apply, c_callee, c_out)) =
         find_single_direct_consumer(&cand, enclosing, prod_out)
-        && leaf_summary.is_leaf_loop(caller_func, c_callee)
+        && leaf_summary.is_leaf_consumer(caller_func, c_callee)
     {
         inline_callee_before_apply(&mut cand, enclosing, c_apply, c_callee, c_out)?;
     }
@@ -311,21 +363,9 @@ fn inline_callee_before_apply(
     apply_out: ValueId,
 ) -> Option<ValueId> {
     let cbody = module.funcs.get(callee).map_or(enclosing, |f| f.body);
-    let c_params = module
-        .regions
-        .get(cbody)
-        .map_or(&[][..], |r| r.params.as_slice())
-        .to_vec();
-    let c_nodes = module
-        .regions
-        .get(cbody)
-        .map_or(&[][..], |r| r.nodes.as_slice())
-        .to_vec();
-    let c_results = module
-        .regions
-        .get(cbody)
-        .map_or(&[][..], |r| r.results.as_slice())
-        .to_vec();
+    let reg = module.regions.get(cbody)?;
+    let (c_params, c_nodes, c_results) =
+        (reg.params.clone(), reg.nodes.clone(), reg.results.clone());
     let apply_ins = module.node_inputs(apply_nid).unwrap_or(&[]).to_vec();
     if c_params.len() != apply_ins.len() || c_results.len() != 1 {
         return None;

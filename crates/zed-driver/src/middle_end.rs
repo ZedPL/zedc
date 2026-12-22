@@ -13,6 +13,7 @@ pub mod middle_end_defunc;
 pub mod pass_cert;
 pub mod reactive_pass;
 pub mod reactive_remarks;
+mod release_passes;
 pub mod reuse_fuse_pass;
 mod sm_fuse_pass;
 pub mod strategy_driver;
@@ -39,15 +40,12 @@ pub use strategy_driver::{
 use crate::oracle_opt::plan_and_verify_opt_rc;
 pub use guard::unsupported_table;
 use guard::{
-    lower_const_maps_with_ddg, optimize_and_check_owned, reemit_ddg_and_replan_rc, run_ad_opt_pass,
-    run_contify_scc_pass, run_reactive_and_stream_passes, run_rec_dp_pass,
-    run_unsupported_table_path, run_wave_o8_fusion_and_loop_nests,
+    optimize_and_check_owned, reemit_ddg_and_replan_rc, run_ad_opt_pass, run_unsupported_table_path,
 };
+use release_passes::run_egraph_and_fusion_passes;
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
-use zed_opt::{
-    Determinism, OptError, PipelineOptConfig, PipelineOptResult, apply_fold_plans, optimize_module,
-};
+use zed_opt::{OptError, PipelineOptConfig, PipelineOptResult, optimize_module};
 use zed_stage::{StageLimits, StagedUnit};
 use zed_zir::{ModuleRcPlan, ZirModule, validate_module};
 
@@ -256,10 +254,14 @@ pub(crate) fn run_middle_end_and_ddg(
     interner: &mut Interner,
     level: MiddleEndLevel,
 ) -> Result<MiddleEndDdgOutput, DriverError> {
+    let prof = zed_ds::PhaseProfiler::from_env();
     let (mut middle_end, egraph_certs) = if diagnostics.has_errors() {
         (None, Vec::new())
     } else {
-        let (rep, certs) = run_middle_end_with_certs(staged, interner, level)?;
+        let (rep, certs) = {
+            let _g = prof.phase("me.run_middle_end_with_certs");
+            run_middle_end_with_certs(staged, interner, level)?
+        };
         if let Some(res) = staged.residual.as_mut() {
             ump_rc_spec_pass::disambiguate_rc_spec_clones_for_ddg(
                 &mut res.residual_module,
@@ -269,9 +271,12 @@ pub(crate) fn run_middle_end_and_ddg(
         }
         (Some(rep), certs)
     };
-    let (pre_spec_trace_order_cert, trace_order_cert) =
-        crate::ddg_emit::attach_compiled_ddg_certs(staged, diagnostics, interner)?;
+    let (pre_spec_trace_order_cert, trace_order_cert) = {
+        let _g = prof.phase("me.attach_compiled_ddg_certs");
+        crate::ddg_emit::attach_compiled_ddg_certs(staged, diagnostics, interner)?
+    };
     if let Some(ref mut rep) = middle_end {
+        let _g = prof.phase("me.enrich_ddg_unlocks");
         let res = staged.residual.as_ref();
         enrich_report_with_ddg_unlocks(rep, res, trace_order_cert.as_ref(), interner)?;
     }
@@ -415,7 +420,11 @@ fn optimize_residual_owned(
         }
         Vec::new()
     };
-    let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;
+    let prof = zed_ds::PhaseProfiler::from_env();
+    let unlocks = {
+        let _g = prof.phase("me.compute_proof_unlocks");
+        compute_module_proof_unlocks(&opt, None, &schedule)?
+    };
     report.strategy_digest = unlocks.strategy_digest;
     report.codegen_strategy_digest = unlocks.codegen_plan_digest;
     report.proof_unlocks = unlocks.unlocked_proof_count;
@@ -428,67 +437,6 @@ fn optimize_residual_owned(
         report,
         egraph_certs,
     })
-}
-
-fn run_egraph_and_fusion_passes(
-    opt: &mut ZirModule,
-    rc: &mut ModuleRcPlan,
-    interner: &Interner,
-    schedule: &StrategySchedule,
-    allow: bool,
-    report: &mut MiddleEndReport,
-) -> Result<Vec<EGraphCertEntry>, DriverError> {
-    let mut needs_rc = cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow, report)
-        .and_then(|c| sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow).map(|s| c | s))
-        .and_then(|c| {
-            middle_end_defunc::run_closure_defunc_and_inline_phase(opt, interner, allow, report)
-                .map(|d| c | d)
-        })?;
-    needs_rc |= lower_const_maps_with_ddg(opt, interner)?;
-    let fp = run_rec_dp_pass(opt, rc, interner, allow, report)
-        .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow, report))
-        .and_then(|()| {
-            if allow {
-                let at =
-                    zed_opt::assoc_tre_module_validated(opt, &zed_opt::AssocTreConfig::release())
-                        .map_err(OptError::from)?;
-                if at.stats.funcs_lowered > 0 {
-                    (*opt, *rc, needs_rc) = (at.module, ModuleRcPlan::default(), true);
-                }
-            }
-            apply_fold_plans(opt, Determinism::BitIdentical).map_err(DriverError::from)
-        })?;
-    report.fold_plans = fp.total_plans;
-    needs_rc |= fp.changed;
-    if needs_rc && !opt.ddg_ranks.is_empty() {
-        crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
-    }
-    let eg_cfg = EGraphPassConfig {
-        skip_cryptosafe: true,
-        run_newton_cost_check: schedule.run_newton_fix,
-        ..EGraphPassConfig::default()
-    };
-    let eg = egraph_pass_with_config(opt, interner, &eg_cfg)?;
-    report.egraph_funcs = eg.funcs;
-    report.egraph_merges = eg.merges;
-    report.egraph_certs_verified = eg.certs.len();
-    report.egraph_newton_sccs = eg.newton_sccs;
-    if let Some(spliced) = eg.module {
-        (*opt, *rc, needs_rc) = (spliced, ModuleRcPlan::default(), true);
-    }
-    let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow)?;
-    reuse_fuse_pass::record_report(report, rf.stats);
-    if let Some((rf_mod, rf_rc)) = rf.replaced {
-        (*opt, *rc) = (rf_mod, rf_rc);
-    }
-    needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
-    needs_rc |= allow && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
-    needs_rc |= lower_const_maps_with_ddg(opt, interner)?;
-    let had_ddg = !opt.ddg_ranks.is_empty();
-    run_wave_o8_fusion_and_loop_nests(opt, rc, interner, allow, had_ddg, needs_rc, report)
-        .and_then(|()| ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report))
-        .and_then(|_| ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow, report))?;
-    Ok(eg.certs)
 }
 #[cfg(test)]
 #[path = "middle_end_o17_tests.rs"]

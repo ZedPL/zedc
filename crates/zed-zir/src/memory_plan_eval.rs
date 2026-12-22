@@ -24,7 +24,7 @@ use crate::memory_plan_ops::{
 };
 use crate::rc::outcome_disjoint::{OutcomeDisjointPlan, analyze_outcome_disjoint};
 use crate::rc_borrow::value_needs_rc;
-use crate::rc_model::{ModuleRcPlan, NodeRcOps};
+use crate::rc_model::{ModuleRcPlan, RcOp};
 use crate::rc_plan::OwnershipMode;
 
 pub(crate) struct Analyzer<'a> {
@@ -365,21 +365,18 @@ impl<'a> Analyzer<'a> {
         let Some(node) = self.module.nodes.get(nid) else {
             return;
         };
-        let nops: NodeRcOps = self.rc.node(nid).cloned().unwrap_or_default();
-        let ins = self.module.node_inputs(nid).unwrap_or(&[]).to_vec();
-        let outs = self.module.node_outputs(nid).unwrap_or(&[]).to_vec();
-        let mut el = check_pre_reuse_dismantle(
-            self.module,
-            &self.live,
-            rid,
-            nid,
-            &nops.pre,
-            in_par,
-            in_theta,
-        );
+        let (pre_ops, post_ops, input_modes): (&[RcOp], &[RcOp], &[OwnershipMode]) =
+            match self.rc.node(nid) {
+                Some(n) => (&n.pre, &n.post, &n.input_modes),
+                None => (&[], &[], &[]),
+            };
+        let ins = self.module.node_inputs(nid).unwrap_or(&[]);
+        let outs = self.module.node_outputs(nid).unwrap_or(&[]);
+        let mut el =
+            check_pre_reuse_dismantle(self.module, &self.live, rid, nid, pre_ops, in_par, in_theta);
         self.apply_rc_ops(
             rid,
-            &nops.pre,
+            pre_ops,
             &mut el.unique_pre_drop_mask,
             &mut el.shared_pre_drop_mask,
             in_par,
@@ -389,7 +386,7 @@ impl<'a> Analyzer<'a> {
             && matches!(node.kind, NodeKind::Prim(op) if is_linear_cow_mutator(op))
             && ins.first().copied().is_some_and(|v0| {
                 !self.is_outer_in_theta(v0, rid, in_theta)
-                    && nops.input_modes.first().copied() == Some(OwnershipMode::Owned)
+                    && input_modes.first().copied() == Some(OwnershipMode::Owned)
                     && self
                         .live
                         .get(v0.index())
@@ -398,22 +395,32 @@ impl<'a> Analyzer<'a> {
                     && !ins[1..].contains(&v0)
             });
         el.elide_cow_check = cow_slot0_unique;
-        let in_cards = snapshot_input_cards(
-            self.module,
-            &self.live,
-            rid,
-            &ins,
-            &nops.input_modes,
-            in_par,
-            in_theta,
-        );
-        self.consume_owned_inputs(node.kind, &ins, &outs, &nops.input_modes);
+        let in_cards = if matches!(
+            node.kind,
+            NodeKind::Apply { .. }
+                | NodeKind::Gamma { .. }
+                | NodeKind::Theta { .. }
+                | NodeKind::ElseHandle { .. }
+        ) {
+            snapshot_input_cards(
+                self.module,
+                &self.live,
+                rid,
+                ins,
+                input_modes,
+                in_par,
+                in_theta,
+            )
+        } else {
+            Vec::new()
+        };
+        self.consume_owned_inputs(node.kind, ins, outs, input_modes);
         self.eval_node_outputs(
             rid,
             nid,
             node.kind,
-            &ins,
-            &outs,
+            ins,
+            outs,
             &in_cards,
             cow_slot0_unique,
             in_par,
@@ -422,7 +429,7 @@ impl<'a> Analyzer<'a> {
         );
         self.apply_rc_ops(
             rid,
-            &nops.post,
+            post_ops,
             &mut el.unique_post_drop_mask,
             &mut el.shared_post_drop_mask,
             in_par,

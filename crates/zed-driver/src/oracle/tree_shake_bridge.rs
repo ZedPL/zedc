@@ -286,15 +286,20 @@ pub(crate) fn emit_aot_shaken_consuming(
     drop(staged.spec);
     drop(staged.spec_dedup);
     drop(staged.rec_effects);
+    let prof = zed_ds::PhaseProfiler::from_env();
     let (eff_mod, eff_rc, exec_remap) = if has_exec {
+        let mut _g = prof.phase("aot.tree_shake_residual");
         let roots = executable_entry_roots(&residual_module, &extra);
         let reach = compute_reachable_funcs(&residual_module, &roots)
             .map_err(zed_stage::StageError::from)?;
         if reach.iter().all(|&live| live) {
+            _g.set_detail(|| format!("funcs={} shaken=0", residual_module.funcs.len()));
             (residual_module, residual_rc_plan, None)
         } else {
+            let before_n = residual_module.funcs.len();
             drop(residual_rc_plan);
             let (shaken, rc_plan, stats) = shake_residual_module(residual_module, &roots)?;
+            _g.set_detail(|| format!("funcs={before_n}->{}", shaken.funcs.len()));
             (shaken, rc_plan, Some(stats.func_remap))
         }
     } else {

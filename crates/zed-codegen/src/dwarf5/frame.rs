@@ -16,11 +16,25 @@ use cranelift_object::{ObjectModule, ObjectProduct};
 use gimli::write::{Address, CommonInformationEntry, Expression, FrameTable};
 use zed_hash::{FastHashMap, FastHashSet};
 
+/// Machine-code byte size and resolved `(code_offset, SourceLoc)` pairs captured
+/// during parallel Cranelift compilation for post-flush DWARF5 hydration.
+pub(crate) type CompiledSrcLocs = (u32, Vec<(u32, ir::SourceLoc)>);
+
+/// Finalized [`ObjectProduct`] together with captured System V CFI and deferred
+/// per-function DWARF5 source locations.
+pub(crate) struct FinishedObject {
+    pub(crate) product: ObjectProduct,
+    pub(crate) cie: Option<CommonInformationEntry>,
+    pub(crate) unwinds: FastHashMap<ClifFuncId, SysVUnwindInfo>,
+    pub(crate) srclocs: FastHashMap<ClifFuncId, CompiledSrcLocs>,
+}
+
 struct PendingClifFunc {
     func_id: ClifFuncId,
     func: ir::Function,
     ctrl_plane: ControlPlane,
     optimize_clif: bool,
+    capture_debug: bool,
 }
 
 struct CompiledClifFunc {
@@ -28,17 +42,8 @@ struct CompiledClifFunc {
     alignment: u64,
     bytes: Vec<u8>,
     relocs: Vec<ModuleReloc>,
-}
-
-fn codegen_thread_count() -> usize {
-    if let Ok(raw) = std::env::var("ZED_CODEGEN_THREADS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
+    unwind: Option<SysVUnwindInfo>,
+    srclocs: Option<CompiledSrcLocs>,
 }
 
 type BoxedModRes<T> = Result<T, Box<ModuleError>>;
@@ -71,35 +76,55 @@ fn compile_pending_func(
         .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, job.func_id))
         .collect();
     let bytes = compiled.buffer.data().to_vec();
+    let (unwind, srclocs) = if job.capture_debug {
+        let unwind = match compiled.create_unwind_info(isa) {
+            Ok(Some(UnwindInfo::SystemV(sysv))) => Some(sysv),
+            _ => None,
+        };
+        let code_size = bytes.len() as u32;
+        let base = ctx.func.params.base_srcloc();
+        let locs: Vec<(u32, ir::SourceLoc)> = compiled
+            .buffer
+            .get_srclocs_sorted()
+            .iter()
+            .map(|msl| {
+                (
+                    msl.start,
+                    crate::ssa_lower_ext::resolve_mach_srcloc(msl.loc, base),
+                )
+            })
+            .collect();
+        (unwind, Some((code_size, locs)))
+    } else {
+        (None, None)
+    };
     Ok(CompiledClifFunc {
         func_id: job.func_id,
         alignment,
         bytes,
         relocs,
+        unwind,
+        srclocs,
     })
 }
 
-/// Transparent [`ObjectModule`] wrapper that captures System V unwind metadata
-/// when `capture_unwind` is enabled and compiles queued AOT functions across
-/// CPU cores in deterministic insertion order when `capture_unwind` is disabled.
+/// Transparent [`ObjectModule`] wrapper that compiles queued AOT functions
+/// across CPU cores in deterministic insertion order while capturing System V
+/// unwind metadata and DWARF5 source locations whenever `capture_unwind` is set.
 pub(crate) struct UnwindObjectModule {
     inner: ObjectModule,
     capture_unwind: bool,
     parallel_threads: usize,
     optimize_clif: bool,
     unwinds: FastHashMap<ClifFuncId, SysVUnwindInfo>,
+    compiled_srclocs: FastHashMap<ClifFuncId, CompiledSrcLocs>,
     defined_or_queued: FastHashSet<ClifFuncId>,
     pending: Vec<PendingClifFunc>,
 }
 
 impl UnwindObjectModule {
     pub(crate) fn new(inner: ObjectModule, capture_unwind: bool) -> Self {
-        let threads = if capture_unwind {
-            1
-        } else {
-            codegen_thread_count()
-        };
-        Self::with_threads(inner, capture_unwind, threads)
+        Self::with_threads(inner, capture_unwind, zed_ds::par::compile_jobs())
     }
 
     pub(crate) fn with_threads(
@@ -110,20 +135,13 @@ impl UnwindObjectModule {
         Self {
             inner,
             capture_unwind,
-            parallel_threads: if capture_unwind {
-                1
-            } else {
-                parallel_threads.max(1)
-            },
+            parallel_threads: parallel_threads.max(1),
             optimize_clif: false,
             unwinds: FastHashMap::default(),
+            compiled_srclocs: FastHashMap::default(),
             defined_or_queued: FastHashSet::default(),
             pending: Vec::new(),
         }
-    }
-
-    pub(crate) const fn is_parallel(&self) -> bool {
-        !self.capture_unwind && self.parallel_threads > 1
     }
 
     pub(crate) const fn set_optimize_clif(&mut self, enable: bool) {
@@ -135,92 +153,47 @@ impl UnwindObjectModule {
         if pending.is_empty() {
             return Ok(());
         }
-        if pending.len() == 1 || self.parallel_threads <= 1 {
-            let mut ctx = Context::new();
-            for job in pending {
-                let c = compile_pending_func(self.inner.isa(), &mut ctx, job)?;
-                self.inner
-                    .define_function_bytes(c.func_id, c.alignment, &c.bytes, &c.relocs)
-                    .map_err(Box::new)?;
-                ctx.clear();
-            }
-            return Ok(());
-        }
         let isa = self.inner.isa();
-        let n = pending.len();
-        let workers = self.parallel_threads.min(n);
-        // Greedy longest-processing-time (LPT) partitioning by IR instruction
-        // count balances compile time across threads with zero Mutex/OnceLock.
-        let mut indexed: Vec<(usize, usize, PendingClifFunc)> = pending
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.func.dfg.num_insts(), p))
-            .collect();
-        indexed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut buckets: Vec<Vec<(usize, PendingClifFunc)>> =
-            (0..workers).map(|_| Vec::new()).collect();
-        let mut loads = vec![0usize; workers];
-        for (idx, weight, job) in indexed {
-            let best = loads
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &w)| w)
-                .map_or(0, |(bi, _)| bi);
-            loads[best] += weight.max(1);
-            buckets[best].push((idx, job));
-        }
-        let batches: Vec<Vec<(usize, BoxedModRes<CompiledClifFunc>)>> = std::thread::scope(|s| {
-            let handles: Vec<_> = buckets
-                .into_iter()
-                .map(|bucket| {
-                    s.spawn(move || {
-                        let mut ctx = Context::new();
-                        let mut out = Vec::with_capacity(bucket.len());
-                        for (idx, job) in bucket {
-                            let res = compile_pending_func(isa, &mut ctx, job);
-                            out.push((idx, res));
-                            ctx.clear();
-                        }
-                        out
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
-        let mut ordered: Vec<Option<BoxedModRes<CompiledClifFunc>>> =
-            (0..n).map(|_| None).collect();
-        for batch in batches {
-            for (idx, res) in batch {
-                ordered[idx] = Some(res);
-            }
-        }
-        for res in ordered.into_iter().flatten() {
-            let c = res?;
+        let compiled_all = zed_ds::par::par_map_lpt_stateful(
+            pending,
+            |p| p.func.dfg.num_insts(),
+            self.parallel_threads,
+            2,
+            Context::new,
+            |ctx, job| {
+                let res = compile_pending_func(isa, ctx, job);
+                ctx.clear();
+                res
+            },
+        )?;
+        for c in compiled_all {
             self.inner
                 .define_function_bytes(c.func_id, c.alignment, &c.bytes, &c.relocs)
                 .map_err(Box::new)?;
+            if let Some(sysv) = c.unwind {
+                self.unwinds.insert(c.func_id, sysv);
+            }
+            if let Some(sl) = c.srclocs {
+                self.compiled_srclocs.insert(c.func_id, sl);
+            }
         }
         Ok(())
     }
 
     /// Compiles any queued parallel functions in deterministic insertion order,
     /// captures the target System V CIE, and finalizes the underlying [`ObjectProduct`].
-    pub(crate) fn finish(
-        mut self,
-    ) -> BoxedModRes<(
-        ObjectProduct,
-        Option<CommonInformationEntry>,
-        FastHashMap<ClifFuncId, SysVUnwindInfo>,
-    )> {
+    pub(crate) fn finish(mut self) -> BoxedModRes<FinishedObject> {
         self.flush_parallel()?;
         let cie = self
             .capture_unwind
             .then(|| self.inner.isa().create_systemv_cie())
             .flatten();
-        Ok((self.inner.finish(), cie, self.unwinds))
+        Ok(FinishedObject {
+            product: self.inner.finish(),
+            cie,
+            unwinds: self.unwinds,
+            srclocs: self.compiled_srclocs,
+        })
     }
 }
 
@@ -279,15 +252,20 @@ impl Module for UnwindObjectModule {
                 .unwrap_or_else(|| format!("func_{}", func.as_u32()));
             return Err(ModuleError::DuplicateDefinition(name));
         }
-        if !self.capture_unwind && self.parallel_threads > 1 {
+        if self.parallel_threads > 1 {
             let ir_func = std::mem::replace(&mut ctx.func, ir::Function::new());
             self.pending.push(PendingClifFunc {
                 func_id: func,
                 func: ir_func,
                 ctrl_plane: ctrl_plane.clone(),
                 optimize_clif: self.optimize_clif,
+                capture_debug: self.capture_unwind,
             });
             return Ok(());
+        }
+        if self.optimize_clif {
+            crate::code_inspect::clif_opt::optimize_clif_function(&mut ctx.func);
+            crate::code_inspect::clif_opt_peephole::optimize_clif_peepholes(&mut ctx.func);
         }
         self.inner
             .define_function_with_control_plane(func, ctx, ctrl_plane)?;
@@ -420,12 +398,13 @@ mod tests {
                                     )
                                     .is_err()
                             );
-                            let (_product, cie, unwinds) = wrapped.finish().unwrap();
-                            assert!(cie.is_some());
-                            assert_eq!(unwinds.len(), 1);
-                            assert!(build_frame_table(None, &[], &unwinds).is_none());
+                            let fin = wrapped.finish().unwrap();
+                            assert!(fin.cie.is_some());
+                            assert_eq!(fin.unwinds.len(), 1);
+                            assert!(build_frame_table(None, &[], &fin.unwinds).is_none());
                             assert!(
-                                build_frame_table(cie, &[(fid2, 0), (fid, 1)], &unwinds).is_some()
+                                build_frame_table(fin.cie, &[(fid2, 0), (fid, 1)], &fin.unwinds)
+                                    .is_some()
                             );
                             fid
                         })
@@ -439,10 +418,10 @@ mod tests {
                             .ok()
                     })
                     .map(|b2| {
-                        let (_p2, cie2, u2) = UnwindObjectModule::new(ObjectModule::new(b2), true)
+                        let fin2 = UnwindObjectModule::new(ObjectModule::new(b2), true)
                             .finish()
                             .unwrap();
-                        assert!(build_frame_table(cie2, &[(fid, 0)], &u2).is_none());
+                        assert!(build_frame_table(fin2.cie, &[(fid, 0)], &fin2.unwinds).is_none());
                     })
             });
         assert!(ok.is_some());
@@ -450,12 +429,15 @@ mod tests {
 
     #[test]
     fn parallel_object_emission_is_bit_identical_to_serial() {
-        let build_obj = |threads: usize| -> Vec<u8> {
+        let build_obj = |capture_unwind: bool, threads: usize| -> (Vec<u8>, usize, usize) {
             let isa = host_isa_pic(OptLevel::Speed).expect("host isa");
             let builder =
                 ObjectBuilder::new(isa, "par_det".to_owned(), default_libcall_names()).unwrap();
-            let mut m =
-                UnwindObjectModule::with_threads(ObjectModule::new(builder), false, threads);
+            let mut m = UnwindObjectModule::with_threads(
+                ObjectModule::new(builder),
+                capture_unwind,
+                threads,
+            );
             let mut sig = m.make_signature();
             sig.params.push(ir::AbiParam::new(ir::types::I64));
             sig.returns.push(ir::AbiParam::new(ir::types::I64));
@@ -469,6 +451,7 @@ mod tests {
                 let mut fbc = FunctionBuilderContext::new();
                 {
                     let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+                    fb.set_srcloc(ir::SourceLoc::new(i as u32));
                     let entry = fb.create_block();
                     fb.append_block_params_for_function_params(entry);
                     fb.switch_to_block(entry);
@@ -481,11 +464,21 @@ mod tests {
                 }
                 m.define_function(fid, &mut ctx).unwrap();
             }
-            let (prod, cie, unwinds) = m.finish().unwrap();
-            assert!(cie.is_none());
-            assert!(unwinds.is_empty());
-            prod.emit().unwrap()
+            let fin = m.finish().unwrap();
+            assert_eq!(fin.cie.is_some(), capture_unwind);
+            let n_unw = fin.unwinds.len();
+            let n_sl = fin.srclocs.len();
+            (fin.product.emit().unwrap(), n_unw, n_sl)
         };
-        assert_eq!(build_obj(1), build_obj(4));
+        let (b1, u1, _) = build_obj(false, 1);
+        let (b4, u4, _) = build_obj(false, 4);
+        assert_eq!(b1, b4);
+        assert_eq!((u1, u4), (0, 0));
+        let (d1, du1, _) = build_obj(true, 1);
+        let (d4, du4, dsl4) = build_obj(true, 4);
+        assert_eq!(d1, d4);
+        assert_eq!(du1, 16);
+        assert_eq!(du4, 16);
+        assert_eq!(dsl4, 16);
     }
 }

@@ -15,13 +15,11 @@ use zed_zir::{
 
 use crate::CodegenError;
 use crate::abi_map::{AtomTable, ValRepr, aot_run_sig, make_sig};
-use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
 use crate::obj_emit::{AotConfig, AotOutputMode, decode_port_caps, encode_port_caps};
 use crate::proof_opts::ModuleOptPlan;
 use crate::rt_cli::{AotCliSpec, encode_output_mode_and_reclaim};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::FuncDebugInfo;
-use zed_span::SourceMap;
 
 /// Builds an [`AotCliSpec`] when `entry_fid` takes `1` parameter (`main(m: MainArgs)`),
 /// or `None` for 0-argument `main()` (and other arities).
@@ -231,10 +229,38 @@ pub(crate) struct MainShimFlags {
 
 /// Emits exported C `main(argc: i32, argv: *const *const u8) -> i32` calling
 /// `zed_aot_run*(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv)`.
+#[cfg(test)]
 pub(crate) fn emit_main_shim<M: Module>(
     obj_mod: &mut M,
     entry_wrapper: ClifFuncId,
     entry_span: Span,
+    cli_spec: Option<AotCliSpec>,
+    config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
+    flags: MainShimFlags,
+) -> Result<Option<FuncDebugInfo>, CodegenError> {
+    let mut local_spans = Vec::new();
+    emit_main_shim_inner(
+        obj_mod,
+        entry_wrapper,
+        entry_span,
+        &mut local_spans,
+        cli_spec,
+        config,
+        exit_reclaim,
+        flags,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads main shim inputs and span table"
+)]
+fn emit_main_shim_inner<M: Module>(
+    obj_mod: &mut M,
+    entry_wrapper: ClifFuncId,
+    entry_span: Span,
+    span_table: &mut Vec<Span>,
     cli_spec: Option<AotCliSpec>,
     config: &AotConfig,
     exit_reclaim: ExitReclaimPolicy,
@@ -273,10 +299,12 @@ pub(crate) fn emit_main_shim<M: Module>(
 
     let mut ctx = obj_mod.make_context();
     ctx.func.signature = main_sig;
-    let span_table = if entry_span.is_synthetic() {
-        Vec::new()
+    let main_sl = if entry_span.is_synthetic() {
+        None
     } else {
-        vec![entry_span]
+        let idx = span_table.len() as u32;
+        span_table.push(entry_span);
+        Some(SourceLoc::new(idx))
     };
     build_main_shim_ir(
         obj_mod,
@@ -284,14 +312,23 @@ pub(crate) fn emit_main_shim<M: Module>(
         entry_wrapper,
         run_id,
         spec_did,
-        !span_table.is_empty(),
+        main_sl,
         config,
         exit_reclaim,
     );
 
     obj_mod.define_function(main_id, &mut ctx)?;
     let dbg = if config.emit_dwarf {
-        extract_compiled_debug(main_id, "main".to_owned(), entry_span, &span_table, &ctx)
+        Some(
+            extract_compiled_debug(main_id, "main".to_owned(), entry_span, span_table, &ctx)
+                .unwrap_or_else(|| FuncDebugInfo {
+                    clif_id: main_id,
+                    name: "main".to_owned(),
+                    span: entry_span,
+                    code_size: 0,
+                    line_locs: Vec::new(),
+                }),
+        )
     } else {
         None
     };
@@ -337,15 +374,15 @@ fn build_main_shim_ir<M: Module>(
     entry_wrapper: ClifFuncId,
     run_id: ClifFuncId,
     spec_did: Option<cranelift_module::DataId>,
-    has_span: bool,
+    main_srcloc: Option<SourceLoc>,
     config: &AotConfig,
     exit_reclaim: ExitReclaimPolicy,
 ) {
     let target_cfg = obj_mod.target_config();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
-    if has_span {
-        builder.set_srcloc(SourceLoc::new(0));
+    if let Some(sl) = main_srcloc {
+        builder.set_srcloc(sl);
     }
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -385,31 +422,6 @@ fn build_main_shim_ir<M: Module>(
     builder.finalize(target_cfg);
 }
 
-pub(crate) fn emit_dwarf_if_enabled(
-    product: &mut cranelift_object::ObjectProduct,
-    debug_funcs: &[FuncDebugInfo],
-    sources: Option<&SourceMap>,
-    config: &AotConfig,
-    cie: Option<gimli::write::CommonInformationEntry>,
-    unwinds: &zed_hash::FastHashMap<
-        cranelift_module::FuncId,
-        cranelift_codegen::isa::unwind::systemv::UnwindInfo,
-    >,
-) -> Result<DwarfSummary, CodegenError> {
-    if !config.emit_dwarf {
-        return Ok(DwarfSummary::default());
-    }
-    emit_dwarf5_sections_with_cfi(
-        product,
-        debug_funcs,
-        sources,
-        &config.comp_dir,
-        &config.module_name,
-        cie,
-        unwinds,
-    )
-}
-
 pub(crate) fn define_atoms_rodata<M: Module>(
     obj_mod: &mut M,
     atoms: AtomTable,
@@ -447,10 +459,11 @@ pub(crate) fn emit_main_shim_if_requested<M: Module>(
         ports_stdout_stderr_only: module_ports_stdout_stderr_only(zir, names),
         ret_is_slim_scalar: entry_ret_is_slim_scalar(zir, opt_plan, entry_meta.zir_id),
     };
-    if let Some(main_dbg) = emit_main_shim(
+    if let Some(main_dbg) = emit_main_shim_inner(
         obj_mod,
         entry_meta.wrapper_id,
         entry_meta.span,
+        &mut lowered.span_table,
         cli_spec,
         config,
         exit_reclaim,

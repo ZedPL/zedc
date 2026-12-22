@@ -248,14 +248,11 @@ fn resolve_agg_facts(
     let ap = (d < 6).then(|| peel_load_param(st.m, agg))?;
     match st.m.values.get(ap)?.origin {
         ValueOrigin::RegionParam { region, index } => {
-            let (fid, _) =
-                st.m.funcs
-                    .iter_enumerated()
-                    .find(|(_, f)| f.body == region)?;
+            let fid = st.body_to_func.get(region.index()).copied().flatten()?;
             let sites = st.closed[fid.index()].then(|| &st.calls[fid.index()])?;
             let vs: Option<Vec<_>> = sites
                 .iter()
-                .map(|s| s.get(index as usize).copied())
+                .map(|&call_nid| st.m.node_inputs(call_nid)?.get(index as usize).copied())
                 .collect();
             join_agg_vals(st, &vs?, d + 1, extract)
         }

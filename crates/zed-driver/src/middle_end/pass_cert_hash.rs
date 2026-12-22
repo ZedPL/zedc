@@ -318,48 +318,24 @@ fn hash_edge_fact_structural<'a>(h: &mut Hasher, ef: &'a EdgeFact, stack: &mut V
     h.write_option(ef.fact_addr.as_ref(), |h, a| h.write_digest(a.0));
 }
 
+const EF_HASH_CHUNK_SIZE: usize = 4096;
+
 fn hash_edge_facts_parallel(h: &mut Hasher, facts: &[EdgeFact]) {
-    let total = facts.len();
-    let threads = std::env::var("ZED_CODEGEN_THREADS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map_or_else(
-            || {
-                std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-                    .min(16)
-            },
-            |n| n.max(1),
-        );
-    if total < 8192 || threads <= 1 {
-        let mut type_stack = Vec::new();
-        for ef in facts {
-            hash_edge_fact_structural(h, ef, &mut type_stack);
-        }
+    if facts.is_empty() {
+        h.write_tag(0xEE);
+        h.write_u64(0);
         return;
     }
-    let chunk_size = total.div_ceil(threads).max(4096);
-    let chunks: Vec<&[EdgeFact]> = facts.chunks(chunk_size).collect();
-    let digests: Vec<Digest> = std::thread::scope(|s| {
-        let handles: Vec<_> = chunks
-            .iter()
-            .map(|&slice| {
-                s.spawn(move || {
-                    let mut ch = Hasher::with_domain("zed.middle_end.pass_cert.v3.ef_chunk");
-                    let mut type_stack = Vec::new();
-                    for ef in slice {
-                        hash_edge_fact_structural(&mut ch, ef, &mut type_stack);
-                    }
-                    ch.finish()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|jh| jh.join().ok())
-            .collect()
-    });
+    let jobs = zed_ds::par::compile_jobs_capped(16);
+    let Ok(digests) =
+        zed_ds::par::par_chunks_ordered_with_jobs(facts, EF_HASH_CHUNK_SIZE, jobs, |_, slice| {
+            let mut ch = Hasher::with_domain("zed.middle_end.pass_cert.v3.ef_chunk");
+            let mut type_stack = Vec::new();
+            for ef in slice {
+                hash_edge_fact_structural(&mut ch, ef, &mut type_stack);
+            }
+            Ok::<Digest, std::convert::Infallible>(ch.finish())
+        });
     h.write_tag(0xEE);
     h.write_u64(digests.len() as u64);
     for d in digests {
