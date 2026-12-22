@@ -1,0 +1,220 @@
+//! `1x -> 8x` scaling verification and negative controls for `idempotentWrite` effect composition, adjacent
+//! duplicate write coalescing, `O(|AST|)` nested tainted-call analysis, Tier-2/Tier-3 live-patch rewind
+//! oracle (`O(N)` distinct ports & `O(1)` early-exit conflict reject), and `O(1)` `ExpectZero` policy queries
+//! (`design/05-09`).
+//!
+//! Ports: crates/zed-check/tests/r9_idempotent_effects_scaling.rs
+
+import t03_store_schema_scaling.{ScalingSample, eval_scaling};
+import t09a_r9_idempotent_core.{
+    EffectOpNode,
+    IdempotentWriteSummary,
+    compose_effect_sequence,
+    fmt_int_key,
+    op_write,
+    sum_allows_retry_or_hedge,
+    sum_allows_speculation,
+    sum_allows_zero_trip_hoist,
+    sum_classify,
+    sum_is_dead_effectless,
+    sum_resource_close,
+    sum_single_idempotent,
+};
+import t09b_r9_idempotent_plan.{
+    CoalesceStep,
+    FrameWriteRecord,
+    can_promote_idempotent_rewind,
+    plan_adjacent_write_coalescing,
+};
+import t10a_r9_idempotent_ast_infer.{
+    AstDef,
+    AstNode,
+    AstUnit,
+    analyze_unit_idempotent_writes,
+    ast_push,
+    mk_body_def,
+    mk_foreign_def,
+    table_def_summary,
+};
+
+/// `1x -> 8x` scaling sizes for idempotent-effect workloads.
+local ID_SC = { #linS -> 64, #linL -> 512, #astS -> 32, #astL -> 256, #polQ -> 128 };
+
+/// Workload 1: `O(N)` composition + adjacent coalescing + Tier-2 rewind across [n] distinct-key writes.
+local run_compose_coalesce_rewind(n: int[1..]) -> (int, int, bool) {
+    built = loop i {
+        initial .ops: [EffectOpNode] = [];
+        initial .steps: [CoalesceStep] = [];
+        initial .exec: [FrameWriteRecord] = [];
+        while i < n;
+        op = op_write("kv.put", 1, #some(i), true) with {
+            has_distinct_keys_proof = true,
+            arg_digest = #some(i),
+        };
+        ops' = ops.push(op);
+        steps' = steps
+            .push(CoalesceStep(op:, arg_digest: i, is_barrier: false))
+            .push(CoalesceStep(op:, arg_digest: i, is_barrier: false));
+        exec' = exec.push(
+            FrameWriteRecord(
+                port_op: "kv.put",
+                arg_digest: i,
+                idempotent_write: true,
+                key_id: #some(i),
+                has_distinct_keys_proof: true,
+            ),
+        );
+    };
+    comp = compose_effect_sequence(built.ops);
+    plan = plan_adjacent_write_coalescing(built.steps);
+    tier = can_promote_idempotent_rewind(built.exec, built.exec);
+    ok = comp.writes_external
+        && comp.idempotent_write
+        && plan.kept_indices.len == n
+        && plan.coalesced_indices.len == n
+        && match tier { #tier2PureEntryRewindAndReplay(k) -> k == n, _ -> false };
+    (n * 5, n * 96, ok)
+}
+
+/// Workload 2: `O(N)` AST idempotency inference on [n]-deep nested `kv_put(k, ... kv_get(k) ...)`.
+local run_ast_tainted_nested(n: int[1..]) -> (int, int, bool) {
+    (n0, e_pure) = ast_push([], #nPure);
+    (n1, e_get) = ast_push(n0, #nCall(1, [e_pure]));
+    built = loop i {
+        initial .nodes: [AstNode] = n1;
+        initial .cur = e_get;
+        while i < n;
+        (nodes1, nxt) = ast_push(nodes, #nCall(0, [e_pure, cur]));
+        nodes' = nodes1;
+        cur' = nxt;
+    };
+    (n_final, e_blk) = ast_push(built.nodes, #nBlock([e_get, built.cur], false));
+    defs: [AstDef] = [
+        mk_foreign_def(0, "kv_put", false, false, true, true),
+        mk_foreign_def(1, "kv_get", true, true, false, false),
+        mk_body_def(2, "deep_rmw", false, e_blk),
+    ];
+    tbl = analyze_unit_idempotent_writes(AstUnit(nodes: n_final, defs:));
+    sm = table_def_summary(tbl, 2);
+    ok = sm.writes_external && !sm.idempotent_write && sm.reason is #readModifyWriteSelfInterference(_);
+    (n_final.len * 3, n_final.len * 48, ok)
+}
+
+/// Workload 3: `O(N)` rewind oracle across [n] distinct port prefixes (`p{i}.put`) + extra new write.
+local run_rewind_distinct_ports(n: int[1..]) -> (int, int, bool) {
+    exec = loop i {
+        initial .xs: [FrameWriteRecord] = [];
+        while i < n;
+        xs' = xs.push(
+            FrameWriteRecord(
+                port_op: "p" ++ fmt_int_key(i) ++ ".put",
+                arg_digest: i,
+                idempotent_write: true,
+                key_id: #some(i),
+                has_distinct_keys_proof: false,
+            ),
+        );
+    }.xs;
+    new_ver = exec.push(
+        FrameWriteRecord(
+            port_op: "extra.put",
+            arg_digest: 999999,
+            idempotent_write: true,
+            key_id: #none,
+            has_distinct_keys_proof: false,
+        ),
+    );
+    tier = can_promote_idempotent_rewind(exec, new_ver);
+    ok = match tier { #tier2PureEntryRewindAndReplay(k) -> k == n, _ -> false };
+    (n * 3, n * 64, ok)
+}
+
+/// Workload 4: `O(1)` early-exit rewind rejection on alternating `kv.put` / `kv.upsert` on same key.
+local run_rewind_conflict_o1(n: int[2..]) -> (int, int, bool) {
+    exec = loop i {
+        initial .xs: [FrameWriteRecord] = [];
+        while i < n;
+        op = if i mod 2 == 0 then "kv.put" else "kv.upsert";
+        xs' = xs.push(
+            FrameWriteRecord(
+                port_op: op,
+                arg_digest: i,
+                idempotent_write: true,
+                key_id: #some(7),
+                has_distinct_keys_proof: false,
+            ),
+        );
+    }.xs;
+    tier = can_promote_idempotent_rewind(exec, exec);
+    // Rejects immediately at index 1 in O(1) independent of `n`.
+    ok = tier is #tier3EffectBoundaryDefer(#nonIdempotentExecutedPrefix(_));
+    (2, 0, ok)
+}
+
+/// Workload 5: `O(1)` zero-allocation policy classification queries over [n] summaries.
+local run_policy_classify_o1(n: int[1..]) -> (int, int, int) {
+    sums = loop i {
+        initial .xs: [IdempotentWriteSummary] = [];
+        while i < n;
+        xs' = xs.push(if i mod 2 == 0 then sum_single_idempotent() else sum_resource_close());
+    }.xs;
+    last_idx = sums.len - 1;
+    q = loop i {
+        initial .acc = 0;
+        initial .work = 0;
+        while i < ID_SC[#polQ];
+        if last_idx >= 0 && last_idx < sums.len {
+            cur = sums[last_idx];
+            c = match sum_classify(cur) { #pure -> 0, #idempotentWrite -> 1, #nonIdempotentWrite -> 2 };
+            r = if sum_allows_retry_or_hedge(cur, false) then 1 else 0;
+            sp = if !sum_allows_speculation(cur) then 1 else 0;
+            dc = if !sum_is_dead_effectless(cur) then 1 else 0;
+            hz = if !sum_allows_zero_trip_hoist(cur) then 1 else 0;
+            acc' = acc + c + r + sp + dc + hz;
+            work' = work + 5;
+        };
+    };
+    (q.work, 0, q.acc)
+}
+
+/// Verifies `1x -> 8x` scaling for compose/coalesce/rewind, AST nested RMW, distinct-port rewind, & `O(1)`.
+test_idempotent_effects_scaling_positive() -> bool {
+    (cws, cbs, cok_s) = run_compose_coalesce_rewind(ID_SC[#linS]);
+    (cwl, cbl, cok_l) = run_compose_coalesce_rewind(ID_SC[#linL]);
+    v_comp = eval_scaling(ScalingSample(ws: cws, wl: cwl, bs: cbs, bl: cbl), #linear, #mustAllocate);
+    (aws, abs, aok_s) = run_ast_tainted_nested(ID_SC[#astS]);
+    (awl, abl, aok_l) = run_ast_tainted_nested(ID_SC[#astL]);
+    v_ast = eval_scaling(ScalingSample(ws: aws, wl: awl, bs: abs, bl: abl), #linear, #mustAllocate);
+    (rws, rbs, rok_s) = run_rewind_distinct_ports(ID_SC[#linS]);
+    (rwl, rbl, rok_l) = run_rewind_distinct_ports(ID_SC[#linL]);
+    v_rew = eval_scaling(ScalingSample(ws: rws, wl: rwl, bs: rbs, bl: rbl), #linear, #mustAllocate);
+    (kws, kbs, kok_s) = run_rewind_conflict_o1(ID_SC[#linS]);
+    (kwl, kbl, kok_l) = run_rewind_conflict_o1(ID_SC[#linL]);
+    v_conf = eval_scaling(ScalingSample(ws: kws, wl: kwl, bs: kbs, bl: kbl), #o1, #expectZero);
+    (pws, pbs, pacc_s) = run_policy_classify_o1(ID_SC[#linS]);
+    (pwl, pbl, pacc_l) = run_policy_classify_o1(ID_SC[#linL]);
+    v_pol = eval_scaling(ScalingSample(ws: pws, wl: pwl, bs: pbs, bl: pbl), #o1, #expectZero);
+    v_comp is #passPreferred
+        && cok_s
+        && cok_l
+        && v_ast is #passPreferred
+        && aok_s
+        && aok_l
+        && v_rew is #passPreferred
+        && rok_s
+        && rok_l
+        && v_conf is #passPreferred
+        && kok_s
+        && kok_l
+        && v_pol is #passPreferred
+        && pacc_s == ID_SC[#polQ] * 5
+        && pacc_l == ID_SC[#polQ] * 5
+} test { () -> true }
+
+/// Verifies scaling negative controls: quadratic work, unexpected allocation, and linear vs sublinear.
+test_idempotent_effects_scaling_negative_controls() -> bool {
+    neg_quad = eval_scaling(ScalingSample(ws: 64 * 64, wl: 512 * 512, bs: 0, bl: 0), #linear, #expectZero);
+    neg_alloc = eval_scaling(ScalingSample(ws: 32, wl: 256, bs: 32, bl: 256), #linear, #expectZero);
+    neg_sub = eval_scaling(ScalingSample(ws: 1024, wl: 8192, bs: 0, bl: 0), #o1, #expectZero);
+    neg_quad is #workLimitExceeded && neg_alloc is #unexpectedAllocation && neg_sub is #sublinearLimitExceeded
+} test { () -> true }

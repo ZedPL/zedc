@@ -1,0 +1,497 @@
+//! Persistent store schema migration core verifier: step validation, column/index diff engine, lossless
+//! evolution chain checking (`v1 -> v2 -> v3`), and `check_validated_migration`.
+//!
+//! Ports: crates/zed-check/tests/r7_store_schema.rs
+
+import t01a_store_schema_validate.{
+    COMMIT_RANK,
+    StoreCol,
+    StoreDiag,
+    StoreFieldType,
+    StoreSchema,
+    ValidatedSchema,
+    field_is_subtype,
+    is_blank_str,
+    mk_col,
+    orders_v1_schema,
+    push_diag,
+    validate_store_schema,
+    validated_column,
+    validated_has_index,
+};
+
+/// Schema migration verification mode.
+type MigrationMode = #strictLossless | #allowExplicitLossy;
+
+/// Classified safe/transformed schema evolution change kinds.
+type MigrationChangeKind = #columnWidened
+    | #columnAddedSafe
+    | #columnNullabilityWidened
+    | #uniqueConstraintDropped
+    | #columnRenamed
+    | #columnAddedBackfilled
+    | #columnConverted
+    | #columnNullsCoalesced
+    | #columnDroppedWithTransform
+    | #uniqueConstraintAdded;
+
+/// Optional column name for `DropWithTransform` archival targets.
+type OptCol = #none | #some(Utf8String);
+
+/// Single explicit migration transformation step.
+type MigrationStep = #rename(Utf8String, Utf8String)
+    | #backfill(Utf8String, [Utf8String], Utf8String)
+    | #convert(Utf8String, Utf8String, bool, Utf8String)
+    | #coalesceNull(Utf8String, Utf8String)
+    | #dropWithTransform(Utf8String, OptCol, bool, Utf8String)
+    | #dedupUnique(Utf8String, Utf8String)
+    | #rebuildPk(Utf8String, bool);
+
+/// Versioned migration plan between two pinned store schemas.
+struct MigrationPlan { from_version: int, to_version: int, mode: MigrationMode, steps: [MigrationStep] }
+
+/// Verified migration summary report.
+struct MigrationReport {
+    from_version: int,
+    to_version: int,
+    is_lossless: bool,
+    changes: [MigrationChangeKind],
+}
+
+/// Indexed step lookup tables collected during plan validation.
+local struct StepIndex {
+    src_kind: Map(Utf8String, int),
+    src_target: Map(Utf8String, Utf8String),
+    src_lossless: Map(Utf8String, bool),
+    dst_writer: Map(Utf8String, int),
+    coalesced: Map(Utf8String, bool),
+    deduped: Map(Utf8String, bool),
+    errs: [StoreDiag],
+}
+
+/// Step tag constants for indexed source/target step maps.
+local STEP_TAG = { #rename -> 1, #convert -> 2, #drop -> 3, #backfill -> 4, #archive -> 5 };
+
+/// Appends one [MigrationChangeKind] to [cs] preserving exact element type.
+local push_chg(cs: [MigrationChangeKind], k: MigrationChangeKind) -> [MigrationChangeKind] = cs.push(k);
+
+/// Checks structural equality between two `StoreFieldType` values via bidirectional subtyping.
+local ft_eq(a: StoreFieldType, b: StoreFieldType) -> bool = field_is_subtype(a, b) && field_is_subtype(b, a);
+
+/// Checks whether two string arrays contain the exact same sequence of column names.
+local str_vec_eq(a: [Utf8String], b: [Utf8String]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            if a[i] != b[i] {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Checks whether [vf] and [vt] have identical primary-key column sets.
+local pks_match(vf: ValidatedSchema, vt: ValidatedSchema) -> bool {
+    if vf.pk_count != vt.pk_count { false } else {
+        loop i {
+            initial .ok = true;
+            while i < vf.schema.cols.len && ok;
+            fc = vf.schema.cols[i];
+            if fc.pk {
+                ok' = match validated_column(vt, fc.name) { #notFound -> false, tc -> tc.pk };
+            };
+        }.ok
+    }
+}
+
+/// Checks common source/target existence, uniqueness, and silent-overwrite guards for a column writer step.
+local check_writer_guards(
+    vf: ValidatedSchema,
+    vt: ValidatedSchema,
+    st: StepIndex,
+    f: Utf8String,
+    t: Utf8String,
+    init_e: [StoreDiag],
+) -> [StoreDiag] {
+    e0 = if !vf.col_idx.contains(f) { push_diag(init_e, #migrationBreaking, "unknown src col") } else {
+        init_e
+    };
+    e1 = if !vt.col_idx.contains(t) { push_diag(e0, #migrationBreaking, "unknown dst col") } else { e0 };
+    e2 = if st.src_kind.contains(f) { push_diag(e1, #migrationBreaking, "duplicate src step") } else { e1 };
+    e3 = if st.dst_writer.contains(t) { push_diag(e2, #migrationBreaking, "conflicting dst writer") } else {
+        e2
+    };
+    if t != f && vf.col_idx.contains(t) {
+        push_diag(e3, #migrationLossy, "silent overwrite of existing col")
+    } else { e3 }
+}
+
+/// Indexes a `#dropWithTransform` step, including optional archival target validation.
+local index_drop_step(
+    vf: ValidatedSchema,
+    vt: ValidatedSchema,
+    mode: MigrationMode,
+    st: StepIndex,
+    f: Utf8String,
+    arch: OptCol,
+    lossless: bool,
+    xf: Utf8String,
+) -> StepIndex {
+    e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else { st.errs };
+    e1 = if !vf.col_idx.contains(f) { push_diag(e0, #migrationBreaking, "unknown drop src") } else { e0 };
+    e2 = if st.src_kind.contains(f) { push_diag(e1, #migrationBreaking, "duplicate src step") } else { e1 };
+    e3 = if !lossless && mode is #strictLossless {
+        push_diag(e2, #migrationLossy, "lossy drop forbidden in StrictLossless")
+    } else { e2 };
+    match arch {
+        #none -> st with {
+            src_kind = st.src_kind.set(f, STEP_TAG[#drop]),
+            src_lossless = st.src_lossless.set(f, lossless),
+            errs = e3,
+        },
+        #some(ac) -> {
+            e4 = if !vt.col_idx.contains(ac) {
+                push_diag(e3, #migrationBreaking, "unknown archive col")
+            } else { e3 };
+            e5 = if st.dst_writer.contains(ac) {
+                push_diag(e4, #migrationBreaking, "conflicting archive writer")
+            } else { e4 };
+            e6 = if ac != f && vf.col_idx.contains(ac) {
+                push_diag(e5, #migrationLossy, "archive overwrites existing col")
+            } else { e5 };
+            e7 = if lossless {
+                match validated_column(vf, f) {
+                    #notFound -> e6,
+                    fc -> match validated_column(vt, ac) {
+                        #notFound -> e6,
+                        tc -> if !field_is_subtype(fc.ft, tc.ft) {
+                            push_diag(e6, #migrationLossy, "narrowing archive col type")
+                        } else { e6 },
+                    },
+                }
+            } else { e6 };
+            st with {
+                src_kind = st.src_kind.set(f, STEP_TAG[#drop]),
+                src_target = st.src_target.set(f, ac),
+                src_lossless = st.src_lossless.set(f, lossless),
+                dst_writer = st.dst_writer.set(ac, STEP_TAG[#archive]),
+                errs = e7,
+            }
+        },
+    }
+}
+
+/// Validates a single [MigrationStep] and inserts it into [st].
+local index_one_step(
+    vf: ValidatedSchema,
+    vt: ValidatedSchema,
+    mode: MigrationMode,
+    step: MigrationStep,
+    st: StepIndex,
+) -> StepIndex = match step {
+    #rename(f, t) -> st with {
+        src_kind = st.src_kind.set(f, STEP_TAG[#rename]),
+        src_target = st.src_target.set(f, t),
+        src_lossless = st.src_lossless.set(f, true),
+        dst_writer = st.dst_writer.set(t, STEP_TAG[#rename]),
+        errs = check_writer_guards(vf, vt, st, f, t, st.errs),
+    },
+    #convert(f, t, lossless, xf) -> {
+        e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else {
+            st.errs
+        };
+        e1 = check_writer_guards(vf, vt, st, f, t, e0);
+        e2 = if !lossless && mode is #strictLossless {
+            push_diag(e1, #migrationLossy, "lossy convert forbidden in StrictLossless")
+        } else { e1 };
+        st with {
+            src_kind = st.src_kind.set(f, STEP_TAG[#convert]),
+            src_target = st.src_target.set(f, t),
+            src_lossless = st.src_lossless.set(f, lossless),
+            dst_writer = st.dst_writer.set(t, STEP_TAG[#convert]),
+            errs = e2,
+        }
+    },
+    #dropWithTransform(f, arch, lossless, xf) -> index_drop_step(vf, vt, mode, st, f, arch, lossless, xf),
+    #backfill(t, srcs, xf) -> {
+        e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else {
+            st.errs
+        };
+        e1 = if !vt.col_idx.contains(t) {
+            push_diag(e0, #migrationBreaking, "unknown backfill target")
+        } else { e0 };
+        e2 = if st.dst_writer.contains(t) {
+            push_diag(e1, #migrationBreaking, "conflicting dst writer")
+        } else { e1 };
+        e3 = if vf.col_idx.contains(t) {
+            push_diag(e2, #migrationLossy, "backfill overwrites existing col")
+        } else { e2 };
+        e4 = loop j {
+            initial .es = e3;
+            while j < srcs.len;
+            if !vf.col_idx.contains(srcs[j]) {
+                es' = push_diag(es, #migrationBreaking, "unknown backfill source");
+            };
+        }.es;
+        st with { dst_writer = st.dst_writer.set(t, STEP_TAG[#backfill]), errs = e4 }
+    },
+    #coalesceNull(c, xf) -> {
+        e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else {
+            st.errs
+        };
+        e1 = if !vf.col_idx.contains(c) || !vt.col_idx.contains(c) {
+            push_diag(e0, #migrationBreaking, "unknown coalesce col")
+        } else { e0 };
+        st with { coalesced = st.coalesced.set(c, true), errs = e1 }
+    },
+    #dedupUnique(ixn, xf) -> {
+        e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else {
+            st.errs
+        };
+        is_ucol = match validated_column(vt, ixn) { #notFound -> false, c -> c.unique };
+        e1 = if !is_ucol && !validated_has_index(vt, ixn) {
+            push_diag(e0, #migrationBreaking, "unknown dedup target")
+        } else { e0 };
+        st with { deduped = st.deduped.set(ixn, true), errs = e1 }
+    },
+    #rebuildPk(xf, _) -> {
+        e0 = if is_blank_str(xf) { push_diag(st.errs, #migrationBreaking, "empty transform") } else {
+            st.errs
+        };
+        st with { errs = push_diag(e0, #migrationBreaking, "RebuildPrimaryKey forbidden by runtime") }
+    },
+};
+
+/// Checks a retained column [fc] against its target column [tc] using [st].
+local diff_same_col(
+    fc: StoreCol,
+    tc: StoreCol,
+    st: StepIndex,
+    errs: [StoreDiag],
+    chgs: [MigrationChangeKind],
+) -> ([StoreDiag], [MigrationChangeKind]) {
+    e1 = if !ft_eq(fc.ft, tc.ft) && !field_is_subtype(fc.ft, tc.ft) {
+        push_diag(errs, #migrationLossy, "type narrowing without ConvertType")
+    } else { errs };
+    c1 = if !ft_eq(fc.ft, tc.ft) && field_is_subtype(fc.ft, tc.ft) { push_chg(chgs, #columnWidened) } else {
+        chgs
+    };
+    e2 = if fc.nullable && !tc.nullable && !st.coalesced.contains(tc.name) {
+        push_diag(e1, #migrationLossy, "NULL -> NOT NULL without CoalesceNull")
+    } else { e1 };
+    c2 = if !fc.nullable && tc.nullable { push_chg(c1, #columnNullabilityWidened) } else if fc.nullable
+        && !tc.nullable
+        && st.coalesced.contains(tc.name) { push_chg(c1, #columnNullsCoalesced) } else { c1 };
+    e3 = if !fc.unique && tc.unique && !st.deduped.contains(tc.name) {
+        push_diag(e2, #migrationBreaking, "new unique col needs DeduplicateUnique")
+    } else { e2 };
+    c3 = if fc.unique && !tc.unique { push_chg(c2, #uniqueConstraintDropped) } else if !fc.unique
+        && tc.unique
+        && st.deduped.contains(tc.name) { push_chg(c2, #uniqueConstraintAdded) } else { c2 };
+    (e3, c3)
+}
+
+/// Checks all `from` column transitions against `to` and indexed plan steps.
+local diff_from_cols(vf: ValidatedSchema, vt: ValidatedSchema, st: StepIndex) {
+    loop i {
+        initial .errs: [StoreDiag] = st.errs;
+        initial .chgs: [MigrationChangeKind] = [];
+        initial .lossless = true;
+        while i < vf.schema.cols.len;
+        fc = vf.schema.cols[i];
+        sk = match st.src_kind.get(fc.name) { #notFound -> @sentinel 0, k -> k };
+        if sk == STEP_TAG[#rename] {
+            chgs' = push_chg(chgs, #columnRenamed);
+            errs' = match st.src_target.get(fc.name) {
+                #notFound -> errs,
+                tn -> match validated_column(vt, tn) {
+                    #notFound -> errs,
+                    tc -> {
+                        e0 = if !field_is_subtype(fc.ft, tc.ft) {
+                            push_diag(errs, #migrationLossy, "rename narrowing")
+                        } else { errs };
+                        if fc.nullable && !tc.nullable && !st.coalesced.contains(tc.name) {
+                            push_diag(e0, #migrationLossy, "rename NULL->NOT NULL")
+                        } else { e0 }
+                    },
+                },
+            };
+        } else if sk == STEP_TAG[#convert] || sk == STEP_TAG[#drop] {
+            chgs' = push_chg(
+                chgs,
+                if sk == STEP_TAG[#convert] then #columnConverted else #columnDroppedWithTransform,
+            );
+            ok_l = match st.src_lossless.get(fc.name) { #notFound -> @sentinel true, b -> b };
+            if !ok_l {
+                lossless' = false;
+            };
+        } else {
+            (e_nxt, c_nxt) = match validated_column(vt, fc.name) {
+                #notFound -> (push_diag(errs, #migrationLossy, "column silently dropped"), chgs),
+                tc -> diff_same_col(fc, tc, st, errs, chgs),
+            };
+            errs' = e_nxt;
+            chgs' = c_nxt;
+        };
+    }
+}
+
+/// Checks whether index [name] with [cols] matches the identically named index in [v].
+local idx_matches(v: ValidatedSchema, name: Utf8String, cols: [Utf8String]) -> bool = match v.idx_map.get(
+    name,
+) {
+    #notFound -> false,
+    i -> if i >= 0 && i < v.schema.idxs.len then str_vec_eq(cols, v.schema.idxs[i].cols) else false,
+};
+
+/// Checks newly added columns and unique index additions/removals in [vt].
+local diff_to_additions(
+    vf: ValidatedSchema,
+    vt: ValidatedSchema,
+    st: StepIndex,
+    init_errs: [StoreDiag],
+    init_chgs: [MigrationChangeKind],
+) {
+    r_cols = loop i {
+        initial .errs = init_errs;
+        initial .chgs = init_chgs;
+        while i < vt.schema.cols.len;
+        tc = vt.schema.cols[i];
+        if !vf.col_idx.contains(tc.name) {
+            w = match st.dst_writer.get(tc.name) { #notFound -> @sentinel 0, k -> k };
+            e0 = if w > 0 || tc.nullable || tc.has_default { errs } else {
+                push_diag(errs, #migrationBreaking, "new NOT NULL col needs BackfillRequired")
+            };
+            c0 = if w == STEP_TAG[#backfill] { push_chg(chgs, #columnAddedBackfilled) } else if w == 0
+                && (tc.nullable || tc.has_default) { push_chg(chgs, #columnAddedSafe) } else { chgs };
+            errs' = if tc.unique && !st.deduped.contains(tc.name) {
+                push_diag(e0, #migrationBreaking, "new UNIQUE col needs DeduplicateUnique")
+            } else { e0 };
+            chgs' = if tc.unique && st.deduped.contains(tc.name) {
+                push_chg(c0, #uniqueConstraintAdded)
+            } else { c0 };
+        };
+    };
+    r_drop_ix = loop i {
+        initial .chgs = r_cols.chgs;
+        while i < vf.schema.idxs.len;
+        fx = vf.schema.idxs[i];
+        if !idx_matches(vt, fx.name, fx.cols) {
+            chgs' = push_chg(chgs, #uniqueConstraintDropped);
+        };
+    };
+    loop i {
+        initial .errs = r_cols.errs;
+        initial .chgs = r_drop_ix.chgs;
+        while i < vt.schema.idxs.len;
+        tx = vt.schema.idxs[i];
+        if !idx_matches(vf, tx.name, tx.cols) {
+            if st.deduped.contains(tx.name) {
+                chgs' = push_chg(chgs, #uniqueConstraintAdded);
+            } else {
+                errs' = push_diag(errs, #migrationBreaking, "new unique index needs DeduplicateUnique");
+            };
+        };
+    }
+}
+
+/// Checks migration header invariants (`version`, `plan`, `kind`, `commit`, PK equality).
+local check_mig_header(vf: ValidatedSchema, vt: ValidatedSchema, plan: MigrationPlan) -> [StoreDiag] {
+    e0: [StoreDiag] = [];
+    e1 = if vt.schema.version <= vf.schema.version { push_diag(e0, #migrationBreaking, "rollback") } else {
+        e0
+    };
+    e2 = if plan.from_version != vf.schema.version || plan.to_version != vt.schema.version {
+        push_diag(e1, #migrationBreaking, "plan version mismatch")
+    } else { e1 };
+    e3 = if vf.schema.kind != vt.schema.kind { push_diag(e2, #migrationBreaking, "kind change") } else { e2 };
+    e4 = if COMMIT_RANK[vt.schema.commit] < COMMIT_RANK[vf.schema.commit] {
+        push_diag(e3, #migrationBreaking, "commit strength downgrade")
+    } else { e3 };
+    if !pks_match(vf, vt) { push_diag(e4, #migrationBreaking, "primary key changed") } else { e4 }
+}
+
+/// Checks a migration plan between two already-validated store schemas.
+check_validated_migration(vf: ValidatedSchema, vt: ValidatedSchema, plan: MigrationPlan) -> #ok(
+    MigrationReport,
+)
+    | #err([StoreDiag]) {
+    st0 = StepIndex(
+        src_kind: Map(),
+        src_target: Map(),
+        src_lossless: Map(),
+        dst_writer: Map(),
+        coalesced: Map(),
+        deduped: Map(),
+        errs: check_mig_header(vf, vt, plan),
+    );
+    st = loop i {
+        initial cur = st0;
+        while i < plan.steps.len;
+        cur' = index_one_step(vf, vt, plan.mode, plan.steps[i], cur);
+        cur'
+    };
+    r_from = diff_from_cols(vf, vt, st);
+    r_all = diff_to_additions(vf, vt, st, r_from.errs, r_from.chgs);
+    if r_all.errs.len > 0 { #err(r_all.errs) } else {
+        #ok(
+            MigrationReport(
+                from_version: vf.schema.version,
+                to_version: vt.schema.version,
+                is_lossless: r_from.lossless,
+                changes: r_all.chgs,
+            ),
+        )
+    }
+}
+
+/// Validates both [from] and [to] schemas and checks [plan].
+check_schema_migration(from: StoreSchema, to: StoreSchema, plan: MigrationPlan) -> #ok(MigrationReport)
+    | #err([StoreDiag]) = match (validate_store_schema(from), validate_store_schema(to)) {
+    (#err(es), _) -> #err(es),
+    (_, #err(es)) -> #err(es),
+    (#ok(vf), #ok(vt)) -> check_validated_migration(vf, vt, plan),
+};
+
+/// Verifies a multi-version migration chain (`schemas.len >= 2`, `plans.len == schemas.len - 1`).
+check_migration_chain(schemas: [StoreSchema], plans: [MigrationPlan]) -> #ok([MigrationReport])
+    | #err([StoreDiag]) {
+    if schemas.len < 2 || plans.len != schemas.len - 1 {
+        #err([StoreDiag(code: #migrationBreaking, msg: "invalid migration chain length")])
+    } else {
+        r = loop i {
+            initial .reps: [MigrationReport] = [];
+            initial .errs: [StoreDiag] = [];
+            while i < plans.len && errs.len == 0;
+            if i + 1 < schemas.len {
+                match check_schema_migration(schemas[i], schemas[i + 1], plans[i]) {
+                    #ok(rep) -> {
+                        reps' = reps.push(rep);
+                    },
+                    #err(es) -> {
+                        errs' = es;
+                    },
+                };
+            };
+        };
+        if r.errs.len > 0 { #err(r.errs) } else { #ok(r.reps) }
+    }
+}
+
+/// Smoke test verifying `check_schema_migration` accepts safe widening and rejects narrowing.
+test_migration_core_widen_vs_narrow() -> bool {
+    v1 = orders_v1_schema();
+    c_w = if v1.cols.len > 2 { v1.cols.set(2, mk_col("total", #sfInt64)) } else { v1.cols };
+    c_n = if v1.cols.len > 0 { v1.cols.set(0, mk_col("id", #sfInt32) with { pk = true }) } else { v1.cols };
+    p = MigrationPlan(from_version: 1, to_version: 2, mode: #strictLossless, steps: []);
+    match (
+        check_schema_migration(v1, v1 with { version = 2, cols = c_w }, p),
+        check_schema_migration(v1, v1 with { version = 2, cols = c_n }, p),
+    ) {
+        (#ok(rep), #err(ds)) -> rep.is_lossless
+            && rep.changes.any(c -> c is #columnWidened)
+            && ds.any(d -> d.code is #migrationLossy),
+        _ -> false,
+    }
+} test { () -> true }
