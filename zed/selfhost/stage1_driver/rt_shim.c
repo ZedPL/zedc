@@ -2763,6 +2763,21 @@ static inline int s1_is_heap_ptr(int64_t w) {
     uintptr_t u = (uintptr_t)w;
     return u >= 0x10000u && (u & 7u) == 0u && !s1_is_bi(w);
 }
+
+int64_t s1_arr_unbox_tagged_rc(int64_t a_ptr, int64_t out_elem_rc) {
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
+    int64_t out = s1_arr_empty();
+    for (int64_t i = 0; i < a->len; ++i) {
+        int64_t pw = s1_arr_at(a, i);
+        int64_t val = (pw != 0 && s1_is_heap_ptr(pw)
+                       && s1_hdr_kind(s1_chdr((const void *)(uintptr_t)pw)) == S1_KIND_PAIR)
+            ? ((const int64_t *)(uintptr_t)pw)[1]
+            : pw;
+        if (out_elem_rc) s1_rc_dup(val);
+        out = s1_arr_push_rc(out, val, out_elem_rc);
+    }
+    return out;
+}
 int64_t s1_int_to_dec(int64_t x) {
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%lld", (long long)x);

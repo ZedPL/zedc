@@ -573,14 +573,14 @@ pub fn self_compile_stage(
     })
 }
 
-/// Links a user `.o` emitted by `stage2`/`stage3` with a tiny C `zed_main` wrapper (plus
-/// `rt_shim.c` when `include_rt_shim` is true), executes it on live x86-64 hardware, and returns
-/// the printed `i64` result.
+/// Links a user `.o` emitted by `stage2`/`stage3` with a tiny C `zed_main` wrapper and `rt_shim.c`
+/// (which provides the pure-C99 arbitrary-precision `s1_int_*_slow` & Perceus runtime symbols),
+/// executes it on live x86-64 hardware, and returns the printed `i64` result.
 pub fn link_and_run_user_hw(
     work: &Path,
     tag: &str,
     obj_path: &Path,
-    include_rt_shim: bool,
+    _include_rt_shim: bool,
 ) -> Res<(i64, usize)> {
     let c_path = work.join(format!("{tag}_hw.c"));
     fs::write(
@@ -596,10 +596,8 @@ pub fn link_and_run_user_hw(
         "-fno-strict-aliasing",
         "-Wl,--build-id=none",
     ])
-    .arg(&c_path);
-    if include_rt_shim {
-        cmd.arg(stage1_driver_dir().join("rt_shim.c"));
-    }
+    .arg(&c_path)
+    .arg(stage1_driver_dir().join("rt_shim.c"));
     let cc = cmd.arg(obj_path).args(["-o"]).arg(&exe).output()?;
     assert!(
         cc.status.success(),

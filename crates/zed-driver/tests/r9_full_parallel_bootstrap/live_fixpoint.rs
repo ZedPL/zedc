@@ -213,9 +213,17 @@ fn link_and_run_user_hw(work: &Path, tag: &str, obj_path: &Path) -> Result<i64, 
          int main(void) { printf(\"%lld\\n\", (long long)zed_main()); return 0; }\n",
     )?;
     let exe = work.join(format!("{tag}_hw"));
+    let shim = repo_root().join("zed/selfhost/stage1_driver/rt_shim.c");
     let cc = Command::new("/usr/bin/cc")
-        .args(["-O2", "-no-pie", "-s", "-Wl,--build-id=none"])
+        .args([
+            "-O2",
+            "-no-pie",
+            "-fno-strict-aliasing",
+            "-s",
+            "-Wl,--build-id=none",
+        ])
         .arg(&c_path)
+        .arg(&shim)
         .arg(obj_path)
         .args(["-o"])
         .arg(&exe)
