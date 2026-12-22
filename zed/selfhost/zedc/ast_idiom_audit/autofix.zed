@@ -1,0 +1,382 @@
+//! Safe deterministic non-overlapping span-replacement engine and JSON/SARIF/CLI report renderers for
+//! `zedc audit --idioms`.
+//!
+//! All text rewrites validate exact byte bounds and source-slice equality before applying edits, skipping
+//! overlapping or stale spans fail-closed without corrupting surrounding code.
+
+import diag.text_util.{diag_int_dec};
+import syntax.format.text_util.{join_balanced};
+import syntax.lexer.scanner.{bytes_text};
+import zedc.ast_idiom_audit.rules.{
+    AuditFinding,
+    IdiomRuleId,
+    is_safe_autofix_rule,
+    rule_code,
+    rule_rank,
+    severity_label,
+    sort_findings,
+};
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_int,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zedc.core.text.{str_join, str_slice_bytes_safe};
+
+/// Byte-offset constants for line-table indexing.
+local FIX_K = { #lf -> 10 };
+
+/// Verified byte-range text replacement generated from an idiom finding.
+///
+/// ## Fields
+/// - [start_byte]: Inclusive UTF-8 byte start offset in the source buffer.
+/// - [end_byte]: Exclusive UTF-8 byte end offset in the source buffer.
+/// - [replacement]: Idiomatic replacement text.
+/// - [rule]: [IdiomRuleId] that produced this edit.
+struct SafeTextEdit { start_byte: int, end_byte: int, replacement: Utf8String, rule: IdiomRuleId }
+
+/// Outcome of running [apply_safe_fixes] over a source buffer.
+///
+/// ## Fields
+/// - [source]: Rewritten UTF-8 source text.
+/// - [applied_count]: Number of non-overlapping edits applied.
+/// - [skipped_overlap_count]: Number of out-of-bounds or overlapping edits safely skipped.
+struct AutofixResult { source: Utf8String, applied_count: int, skipped_overlap_count: int }
+
+/// Orders two [SafeTextEdit] records by `(start_byte asc, end_byte asc, rule_rank asc)`.
+local edit_lte(a: SafeTextEdit, b: SafeTextEdit) -> bool = if a.start_byte != b.start_byte {
+    a.start_byte < b.start_byte
+} else if a.end_byte != b.end_byte { a.end_byte < b.end_byte } else {
+    rule_rank(a.rule) <= rule_rank(b.rule)
+};
+
+/// Merges two sorted [SafeTextEdit] slices onto [acc].
+local merge_edit_slices(left: [SafeTextEdit], right: [SafeTextEdit], acc: [SafeTextEdit]) -> [SafeTextEdit] {
+    m1 = loop {
+        initial .i: int[0..] = 0;
+        initial .j: int[0..] = 0;
+        initial .out = acc;
+        while i < left.len && j < right.len;
+        ai = left[i];
+        bj = right[j];
+        if edit_lte(ai, bj) {
+            out*.push(ai);
+            i' = i + 1;
+        } else {
+            out*.push(bj);
+            j' = j + 1;
+        };
+    };
+    m2 = loop {
+        initial i: int[0..] = m1.i;
+        initial .out = m1.out;
+        while i < left.len;
+        out*.push(left[i]);
+        i' = i + 1;
+    }.out;
+    loop {
+        initial j: int[0..] = m1.j;
+        initial .out = m2;
+        while j < right.len;
+        out*.push(right[j]);
+        j' = j + 1;
+    }.out
+}
+
+/// Deterministically sorts [edits] in `O(n log n)` via bottom-up merge sort.
+local sort_edits(edits: [SafeTextEdit]) -> [SafeTextEdit] {
+    n = edits.len;
+    if n <= 1 { edits } else {
+        loop {
+            initial .cur = edits;
+            initial width = 1;
+            while width < n;
+            cur_n = cur.len;
+            cur' = loop {
+                initial lo = 0;
+                initial .out: [SafeTextEdit] = [];
+                while lo < cur_n;
+                mid = min(lo + width, cur_n);
+                hi = min(lo + width * 2, cur_n);
+                out' = merge_edit_slices(cur.slice(lo, mid), cur.slice(mid, hi), out);
+                lo' = lo + width * 2;
+            }.out;
+            width' = width * 2;
+        }.cur
+    }
+}
+
+/// Applies non-overlapping [edits] to [source] deterministically in `O(n + m log m)` time.
+///
+/// Overlapping or out-of-bounds edits are skipped and counted in `skipped_overlap_count`.
+///
+/// ## Params
+/// - [source]: Original UTF-8 source text.
+/// - [edits]: Candidate byte-range edits (need not be pre-sorted).
+///
+/// ## Returns
+/// [AutofixResult] containing the rewritten source and applied/skipped counts.
+apply_safe_fixes(source: Utf8String, edits: [SafeTextEdit]) -> AutofixResult {
+    ordered = sort_edits(edits);
+    bs = source.bytes();
+    n = bs.len;
+    st = loop {
+        initial i: int[0..] = 0;
+        initial .cursor = 0;
+        initial .applied = 0;
+        initial .skipped = 0;
+        initial .parts: [Utf8String] = [];
+        while i < ordered.len;
+        e = ordered[i];
+        valid = e.start_byte >= cursor && e.end_byte >= e.start_byte && e.end_byte <= n;
+        if valid {
+            p1 = if e.start_byte > cursor then parts.push(bytes_text(bs, cursor, e.start_byte)) else parts;
+            parts' = p1.push(e.replacement);
+            cursor' = e.end_byte;
+            applied' = applied + 1;
+        } else {
+            skipped' = skipped + 1;
+        };
+        i' = i + 1;
+    };
+    final_parts = if st.cursor < n then st.parts.push(bytes_text(bs, st.cursor, n)) else st.parts;
+    AutofixResult(
+        source: join_balanced(final_parts),
+        applied_count: st.applied,
+        skipped_overlap_count: st.skipped,
+    )
+}
+
+/// Computes the 0-based byte start offset of every 1-based line in [source].
+local line_start_offsets(source: Utf8String) -> [int] {
+    bs = source.bytes();
+    n = bs.len;
+    loop {
+        initial i: int[0..] = 0;
+        initial .starts: [int] = [0];
+        while i < n;
+        if bs[i] == FIX_K[#lf] {
+            starts*.push(i + 1);
+        };
+        i' = i + 1;
+    }.starts
+}
+
+/// Extracts verified [SafeTextEdit] records from auto-fixable [findings] against [source].
+///
+/// Only rules satisfying [is_safe_autofix_rule] whose exact `span_text` matches [source] at `(line, col)` are
+/// emitted; stale or mismatched spans are omitted fail-closed.
+///
+/// ## Params
+/// - [source]: Original UTF-8 source text.
+/// - [findings]: Findings produced by `audit_source`.
+///
+/// ## Returns
+/// Verified [SafeTextEdit] array ready for [apply_safe_fixes].
+edits_from_findings(source: Utf8String, findings: [AuditFinding]) -> [SafeTextEdit] {
+    starts = line_start_offsets(source);
+    loop {
+        initial i: int[0..] = 0;
+        initial .out: [SafeTextEdit] = [];
+        while i < findings.len;
+        f = findings[i];
+        if is_safe_autofix_rule(f.rule) && f.span_text.byte_len > 0 && f.line >= 1 && f.col >= 1 {
+            line_idx = f.line - 1;
+            if line_idx < starts.len {
+                sb = starts[line_idx] + f.col - 1;
+                eb = sb + f.span_text.byte_len;
+                if str_slice_bytes_safe(source, sb, eb) == f.span_text {
+                    out*.push(
+                        SafeTextEdit(
+                            start_byte: sb,
+                            end_byte: eb,
+                            replacement: f.suggestion_code,
+                            rule: f.rule,
+                        ),
+                    );
+                };
+            };
+        };
+        i' = i + 1;
+    }.out
+}
+
+/// Extracts and applies all verified safe auto-fixes for [findings] onto [source].
+///
+/// ## Params
+/// - [source]: Original UTF-8 source text.
+/// - [findings]: Audit findings for [source].
+///
+/// ## Returns
+/// [AutofixResult] with updated source and edit counts.
+apply_findings_fixes(source: Utf8String, findings: [AuditFinding]) -> AutofixResult = apply_safe_fixes(
+    source,
+    edits_from_findings(source, findings),
+);
+
+/// Counts `(errors, warnings, notes)` across [findings].
+local count_severities(findings: [AuditFinding]) -> (int, int, int) {
+    st = loop {
+        initial i: int[0..] = 0;
+        initial .errs = 0;
+        initial .warns = 0;
+        initial .notes = 0;
+        while i < findings.len;
+        match findings[i].severity {
+            #error -> {
+                errs' = errs + 1;
+            },
+            #warning -> {
+                warns' = warns + 1;
+            },
+            #note -> {
+                notes' = notes + 1;
+            },
+        };
+        i' = i + 1;
+    };
+    (st.errs, st.warns, st.notes)
+}
+
+/// Writes one [AuditFinding] JSON object into [w].
+local write_finding_json(w: JsonWriter, f: AuditFinding) -> JsonWriter {
+    w0 = jw_begin_obj(w);
+    w1 = jw_field_str(w0, "rule", rule_code(f.rule));
+    w2 = jw_field_str(w1, "severity", severity_label(f.severity));
+    w3 = jw_field_str(w2, "file", f.file);
+    w4 = jw_field_int(w3, "line", f.line);
+    w5 = jw_field_int(w4, "col", f.col);
+    w6 = jw_field_str(w5, "span_text", f.span_text);
+    w7 = jw_field_str(w6, "message", f.message);
+    w8 = jw_field_str(w7, "suggestion_code", f.suggestion_code);
+    jw_end_obj(w8)
+}
+
+/// Renders [findings] as deterministic RFC-8259 JSON for `zedc audit --idioms --json`.
+///
+/// ## Params
+/// - [findings]: Audit findings (sorted deterministically before rendering).
+///
+/// ## Returns
+/// Compact deterministic JSON payload string.
+render_audit_json(findings: [AuditFinding]) -> Utf8String {
+    ordered = sort_findings(findings);
+    (errs, warns, notes) = count_severities(ordered);
+    w0 = jw_begin_obj(jw_new());
+    w1 = jw_field_str(w0, "tool", "zedc audit --idioms");
+    w2 = jw_field_int(w1, "total", ordered.len);
+    w3 = jw_field_int(w2, "errors", errs);
+    w4 = jw_field_int(w3, "warnings", warns);
+    w5 = jw_field_int(w4, "notes", notes);
+    w6 = jw_begin_field_arr(w5, "findings");
+    w7 = loop {
+        initial i: int[0..] = 0;
+        initial .w = w6;
+        while i < ordered.len;
+        w' = write_finding_json(w, ordered[i]);
+        i' = i + 1;
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w7)))
+}
+
+/// Writes one SARIF 2.1.0 result object for [f] into [w].
+local write_sarif_result(w: JsonWriter, f: AuditFinding) -> JsonWriter {
+    w0 = jw_begin_obj(w);
+    w1 = jw_field_str(w0, "ruleId", rule_code(f.rule));
+    w2 = jw_field_str(w1, "level", severity_label(f.severity));
+    w3 = jw_end_obj(jw_field_str(jw_begin_field_obj(w2, "message"), "text", f.message));
+    w4 = jw_begin_field_arr(w3, "locations");
+    w5 = jw_begin_field_obj(jw_begin_obj(w4), "physicalLocation");
+    w6 = jw_end_obj(jw_field_str(jw_begin_field_obj(w5, "artifactLocation"), "uri", f.file));
+    w7 = jw_end_obj(
+        jw_field_int(
+            jw_field_int(jw_begin_field_obj(w6, "region"), "startLine", f.line),
+            "startColumn",
+            f.col,
+        ),
+    );
+    w8 = jw_end_arr(jw_end_obj(jw_end_obj(w7)));
+    jw_end_obj(jw_field_str(w8, "suggestion", f.suggestion_code))
+}
+
+/// Renders [findings] as a SARIF 2.1.0 JSON report for `zedc audit --idioms --sarif`.
+///
+/// ## Params
+/// - [findings]: Audit findings (sorted deterministically before rendering).
+///
+/// ## Returns
+/// Deterministic SARIF 2.1.0 JSON string.
+render_audit_sarif(findings: [AuditFinding]) -> Utf8String {
+    ordered = sort_findings(findings);
+    w0 = jw_begin_obj(jw_new());
+    w1 = jw_field_str(w0, "version", "2.1.0");
+    w2 = jw_begin_obj(jw_begin_field_arr(w1, "runs"));
+    w3 = jw_end_obj(
+        jw_end_obj(
+            jw_field_str(
+                jw_begin_field_obj(jw_begin_field_obj(w2, "tool"), "driver"),
+                "name",
+                "zedc audit --idioms",
+            ),
+        ),
+    );
+    w4 = jw_begin_field_arr(w3, "results");
+    w5 = loop {
+        initial i: int[0..] = 0;
+        initial .w = w4;
+        while i < ordered.len;
+        w' = write_sarif_result(w, ordered[i]);
+        i' = i + 1;
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(jw_end_obj(jw_end_arr(w5)))))
+}
+
+/// Renders [findings] as a human-readable CLI summary for `zedc audit --idioms`.
+///
+/// ## Params
+/// - [findings]: Audit findings (sorted deterministically before rendering).
+///
+/// ## Returns
+/// Multi-line CLI summary string.
+render_audit_cli(findings: [AuditFinding]) -> Utf8String {
+    ordered = sort_findings(findings);
+    if ordered.len == 0 { "zedc audit --idioms: 0 findings (clean)" } else {
+        (errs, warns, notes) = count_severities(ordered);
+        lines = loop {
+            initial i: int[0..] = 0;
+            initial .out: [Utf8String] = [];
+            while i < ordered.len;
+            f = ordered[i];
+            hdr = f.file
+                ++ ":"
+                ++ diag_int_dec(f.line)
+                ++ ":"
+                ++ diag_int_dec(f.col)
+                ++ ": ["
+                ++ severity_label(f.severity)
+                ++ "] "
+                ++ rule_code(f.rule)
+                ++ ": "
+                ++ f.message;
+            out' = out.push(hdr).push("  suggestion: " ++ f.suggestion_code);
+            i' = i + 1;
+        }.out;
+        summary = "summary: "
+            ++ diag_int_dec(ordered.len)
+            ++ " findings ("
+            ++ diag_int_dec(errs)
+            ++ " errors, "
+            ++ diag_int_dec(warns)
+            ++ " warnings, "
+            ++ diag_int_dec(notes)
+            ++ " notes)";
+        str_join(lines.push(summary), "\n")
+    }
+}
