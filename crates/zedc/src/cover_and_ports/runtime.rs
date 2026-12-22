@@ -48,7 +48,7 @@ pub(super) fn measure_file(
         .kernel;
     kernel.arena = arena;
     let mut ports = MemoryPorts::new();
-    ports.add_log(port);
+    ports.add_counter_log(port, sites.len());
     zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
     if !rows.is_empty() {
         for row in &rows {
@@ -96,12 +96,8 @@ pub(super) fn measure_file(
         };
         kernel.eval_call_with_ports(name, &args, &mut ports, &mut unit.interner)?;
     }
-    for event in ports.output_entries(port) {
-        if let Value::Int(id) = &event.value
-            && let Some(idx) = id.to_i64()
-        {
-            sites[idx as usize].hits += 1;
-        }
+    for (site, &hits) in sites.iter_mut().zip(ports.counter_hits(port)) {
+        site.hits += hits;
     }
     Ok(sites)
 }
@@ -173,17 +169,13 @@ pub(super) fn run(args: CoverArgs) -> Result<String> {
         .kernel;
     kernel.arena = arena;
     let mut ports = MemoryPorts::new();
-    ports.add_log(port);
+    ports.add_counter_log(port, sites.len());
     zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
     for (name, values) in calls {
         kernel.eval_call_with_ports(name, &values, &mut ports, &mut unit.interner)?;
     }
-    for event in ports.output_entries(port) {
-        if let Value::Int(id) = &event.value
-            && let Some(idx) = id.to_i64()
-        {
-            sites[idx as usize].hits += 1;
-        }
+    for (site, &hits) in sites.iter_mut().zip(ports.counter_hits(port)) {
+        site.hits += hits;
     }
     let checked = unit.elaborated().context("missing checked ZIR")?;
     let z = &checked.module;

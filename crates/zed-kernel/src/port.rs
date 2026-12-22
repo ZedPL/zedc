@@ -42,13 +42,10 @@ pub struct PortTxMark(pub usize);
 pub trait PortHost {
     /// Returns the declared commutation class of `port`, or `None` if undeclared.
     fn commutes(&self, port: SymId) -> Option<Commutes>;
-
     /// Returns `true` if `port` is the diagnostic `log` port.
     fn is_log(&self, port: SymId) -> bool;
-
     /// Reads the whole value of input port `port` at evaluation `keypath`.
     fn read(&mut self, port: SymId, keypath: &[Value]) -> Result<Value, KernelError>;
-
     /// Looks up `key` in lookup port `port` at evaluation `keypath`.
     fn lookup(
         &mut self,
@@ -67,28 +64,22 @@ pub trait PortHost {
         keypath: &[Value],
         atoms: BuiltinAtoms,
     ) -> Result<Value, KernelError>;
-
     /// Starts a rollback-capable port transaction for a speculative `fix` step.
     fn begin_tx(&mut self) -> PortTxMark;
-
     /// Discards every push recorded since `mark` (invoked on `Stop::Undefined`).
     fn rollback_tx(&mut self, mark: PortTxMark);
-
     /// Pops buffered pushes since `mark` so `fix` can commit them in canonical key order.
     fn take_tx(&mut self, mark: PortTxMark) -> Vec<BufferedPush>;
-
     /// Replays a list of committed pushes into the active transaction or live log.
     fn apply_committed(
         &mut self,
         pushes: Vec<BufferedPush>,
         atoms: BuiltinAtoms,
     ) -> Result<(), KernelError>;
-
     /// Returns the remaining write capacity of a bounded output port, if known.
     fn remaining_capacity(&self, _port: SymId) -> Option<usize> {
         None
     }
-
     /// Reads an input port with optional interner for `#interchangeable` keypath hashing.
     fn read_with_interner(
         &mut self,
@@ -98,7 +89,6 @@ pub trait PortHost {
     ) -> Result<Value, KernelError> {
         self.read(port, keypath)
     }
-
     /// Looks up `key` with optional interner for `#interchangeable` keypath hashing.
     fn lookup_with_interner(
         &mut self,
@@ -110,7 +100,6 @@ pub trait PortHost {
     ) -> Result<Value, KernelError> {
         self.lookup(port, key, keypath, atoms)
     }
-
     /// Executes a synchronous port/store/policy call `(port, op, args) -> Value`.
     fn sync(
         &mut self,
@@ -131,6 +120,7 @@ struct OutputPortState {
     capacity: Option<usize>,
     entries: Vec<PortEntry>,
     written_keys: BTreeSet<Value>,
+    hit_counts: Option<Vec<usize>>,
 }
 
 /// Deterministic in-memory port host for reference evaluation, scripting, and `fix` rollback.
@@ -169,7 +159,6 @@ impl MemoryPorts {
         self.commutes_map.insert(port, commutes);
         self.inputs.insert(port, value);
     }
-
     /// Enqueues a scripted FIFO read value for `port` (consumed ahead of static `inputs`).
     pub fn enqueue_read(&mut self, port: SymId, value: Value) {
         self.scripted_reads
@@ -177,32 +166,42 @@ impl MemoryPorts {
             .or_default()
             .push_back(value);
     }
-
     /// Enqueues a scripted FIFO ack value (e.g. `#timeout`/`#ioError`) for `port` pushes.
     pub fn enqueue_ack(&mut self, port: SymId, ack: Value) {
         self.scripted_acks.entry(port).or_default().push_back(ack);
     }
-
     /// Registers a keyed lookup port (`#distinctKeys` by default).
     pub fn add_lookup(&mut self, port: SymId, table: BTreeMap<Value, Value>, commutes: Commutes) {
         self.commutes_map.insert(port, commutes);
         self.lookups.insert(port, table);
     }
-
     /// Registers an `#interchangeable` deterministic keypath-derived input port.
     pub fn add_interchangeable(&mut self, port: SymId, seed: u64) {
         self.commutes_map.insert(port, Commutes::Interchangeable);
         self.interchangeable_seeds.insert(port, seed);
     }
-
     /// Registers an output port with `commutes` and optional `capacity`.
     pub fn add_output(&mut self, port: SymId, commutes: Commutes, capacity: Option<usize>) {
         self.insert_output(port, commutes, false, capacity);
     }
-
     /// Registers the diagnostic `log` output port (allowed in `fold` and `fix`).
     pub fn add_log(&mut self, log_sym: SymId) {
         self.insert_output(log_sym, Commutes::Keypath, true, None);
+    }
+    /// Registers a fixed-memory `O(num_sites)` integer counter log port (used by `zedc cover`).
+    pub fn add_counter_log(&mut self, log_sym: SymId, num_sites: usize) {
+        self.insert_output(log_sym, Commutes::Keypath, true, None);
+        if let Some(st) = self.outputs.get_mut(&log_sym) {
+            st.hit_counts = Some(vec![0; num_sites]);
+        }
+    }
+    /// Returns accumulated hit counts for a counter log port registered with [`Self::add_counter_log`].
+    #[must_use]
+    pub fn counter_hits(&self, port: SymId) -> &[usize] {
+        self.outputs
+            .get(&port)
+            .and_then(|s| s.hit_counts.as_deref())
+            .unwrap_or(&[])
     }
 
     fn insert_output(
@@ -221,6 +220,7 @@ impl MemoryPorts {
                 capacity,
                 entries: Vec::new(),
                 written_keys: BTreeSet::new(),
+                hit_counts: None,
             },
         );
     }
@@ -297,6 +297,10 @@ impl MemoryPorts {
             && let Some(ref key) = push.key
         {
             state.written_keys.insert(key.clone());
+        }
+        if let Some(counts) = &mut state.hit_counts {
+            record_counter_hit(counts, &push.value);
+            return Ok(Value::atom(atoms.ok));
         }
         state.entries.push(PortEntry {
             keypath: push.keypath,
@@ -387,6 +391,13 @@ impl PortHost for MemoryPorts {
         keypath: &[Value],
         atoms: BuiltinAtoms,
     ) -> Result<Value, KernelError> {
+        if self.tx_stack.is_empty()
+            && let Some(state) = self.outputs.get_mut(&port)
+            && let Some(counts) = &mut state.hit_counts
+        {
+            record_counter_hit(counts, &value);
+            return Ok(Value::atom(atoms.ok));
+        }
         let Some(state) = self.outputs.get(&port) else {
             return Err(KernelError::UnknownPort(port));
         };
@@ -471,5 +482,14 @@ impl PortHost for MemoryPorts {
         let cap = state.capacity?;
         let used = state.entries.len() + self.pending_counts.get(&port).copied().unwrap_or(0);
         Some(cap.saturating_sub(used))
+    }
+}
+
+fn record_counter_hit(counts: &mut [usize], value: &Value) {
+    if let Value::Int(id) = value
+        && let Some(idx) = id.to_i64()
+        && let Some(slot) = usize::try_from(idx).ok().and_then(|i| counts.get_mut(i))
+    {
+        *slot = slot.saturating_add(1);
     }
 }
