@@ -1,0 +1,496 @@
+//! Unit tests for `zir.rc_dismantle_else_scan`.
+//!
+//! Exercises `first_output`, `find_else_body_dismantle_call` (record and tuple takes, scalar projections,
+//! missing/multiple/OOB/bad-span/non-projection/child-mention rejections, duplicate and `>= 64` call slots,
+//! pre-map `#dup`, live-after, extra body use, child mention of `dst`, and empty untouched tags), and
+//! `check_handler_agg_access` (safe non-overlapping read, single live read, OOB/result/child-mention/
+//! non-projection/unknown-field/partial-overlap/no-output/unused-output/duplicate-read `#unsafe` paths).
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp, id_span_empty, id_span_new};
+import zir.rc_dismantle_else_scan.{check_handler_agg_access, find_else_body_dismantle_call, first_output};
+import zir.rc_dismantle_layout.{
+    AggregateOwnershipLayout,
+    FieldSlotInfo,
+    aggregate_layout_empty,
+    compute_ownership_layout,
+};
+import zir.rc_dismantle_types.{DismantleCtx};
+import zir.rc_liveness.{LastUseSite, ModuleLiveness, analyze_liveness};
+import zir.rc_liveness.tree.{region_tree_build};
+import zir.rc_model.{RcOp, RegionRcPlan, region_rc_plan_empty};
+import zir.rc_outcomes_types.{RestitutedCallSite, ShellRefill, callee_restitute_empty, module_outcomes_empty};
+
+/// Computes `analyze_liveness` with an empty fallback for malformed modules.
+local safe_liveness(m: ZirModule) -> ModuleLiveness = match analyze_liveness(m) {
+    #err(_) -> @sentinel ModuleLiveness(
+        regions: [],
+        regions_present: [],
+        last_use: [],
+        region_postorder: [],
+        region_owner: [],
+        tree: region_tree_build(m, [], [], []),
+    ),
+    lv -> lv,
+};
+
+/// Safely replaces an element in a `[Region]` array.
+local set_region(xs: [Region], idx: int, v: Region) -> [Region] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, v) } else { xs }
+}
+
+/// Safely reads an element from a `[Region]` array.
+local get_region(xs: [Region], idx: int) -> Region {
+    if idx >= 0 && idx < xs.len { xs[idx] } else {
+        Region(kind: #function, params: [], nodes: [], results: [])
+    }
+}
+
+/// Safely replaces an element in a `[Node]` array.
+local set_node(xs: [Node], idx: int, v: Node) -> [Node] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, v) } else { xs }
+}
+
+/// Safely reads an element from a `[Node]` array.
+local get_node(xs: [Node], idx: int) -> Node {
+    if idx >= 0 && idx < xs.len { xs[idx] } else {
+        Node(region: 0, kind: #prim(#neg), inputs: id_span_empty(), outputs: id_span_empty())
+    }
+}
+
+/// Safely replaces an element in a `[ValueDef]` array.
+local set_val(xs: [ValueDef], idx: int, v: ValueDef) -> [ValueDef] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, v) } else { xs }
+}
+
+/// Safely replaces an element in a `[LastUseSite]` array.
+local set_lu(xs: [LastUseSite], idx: int, v: LastUseSite) -> [LastUseSite] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, v) } else { xs }
+}
+
+/// Builds a `DismantleCtx` for `rc_dismantle_else_scan` tests.
+local mk_ctx(
+    m: ZirModule,
+    lv: ModuleLiveness,
+    regions: [RegionRcPlan],
+    regions_present: [bool],
+    pre_map: [[RcOp]],
+) -> DismantleCtx {
+    moved: int ->? [ValueId] = Map();
+    rest_calls: int ->? RestitutedCallSite = Map();
+    refills: int ->? [ShellRefill] = Map();
+    DismantleCtx(
+        module: m,
+        liveness: lv,
+        outcomes: module_outcomes_empty(),
+        callee_restitute: callee_restitute_empty(),
+        aliases: [],
+        regions:,
+        regions_present:,
+        pre_map:,
+        post_map: [],
+        moved_outer: moved,
+        restituted_calls: rest_calls,
+        restituted_call_keys: [],
+        refill_sites: refills,
+        refill_site_keys: [],
+    )
+}
+
+/// Verifies `first_output` on OOB node, bad output span, 0 outputs, and 1 output.
+test_first_output() -> bool {
+    sp = span_synthetic();
+    n0 = Node(region: 0, kind: #prim(#neg), inputs: id_span_empty(), outputs: id_span_empty());
+    n1 = Node(region: 0, kind: #prim(#neg), inputs: id_span_empty(), outputs: id_span_new(99, 1));
+    n2 = Node(region: 0, kind: #prim(#neg), inputs: id_span_empty(), outputs: id_span_new(0, 1));
+    m = zir_module_new() with { nodes = [n0, n1, n2], node_spans = [sp, sp, sp], value_pool = [42] };
+    first_output(m, -1) is #none
+        && first_output(m, 99) is #none
+        && first_output(m, 0) is #none
+        && first_output(m, 1) is #none
+        && match first_output(m, 2) { #some(42) -> true, _ -> false }
+} test { test_first_output() -> true }
+
+/// Builds a canonical valid `ElseBody` fixture where `r0` owns `agg` (`v0`) and `r1` (`#elseBody`) projects
+/// `v0` (either `#recordGet(s_arr)` or `#tupleGet(0)`) into `v1` (`[int]`) and calls `#arrayPop(v1)` -> `v2`
+/// (`(int, [int]) | #empty`).
+local build_body_fixture(use_tuple: bool) -> (ZirModule, AggregateOwnershipLayout) {
+    sp = span_synthetic();
+    s_arr = sym_id(1);
+    s_sc = sym_id(2);
+    s_empty = sym_id(7);
+    agg_ty: ZirType = if use_tuple then #tuple([#array(#int), #bool]) else #record(
+        [ZirRecordField(field: s_arr, ty: #array(#int)), ZirRecordField(field: s_sc, ty: #bool)],
+    );
+    lay = match compute_ownership_layout(agg_ty) { #some(l) -> l, #none -> aggregate_layout_empty() };
+    pop_res_ty: ZirType = #union([#tuple([#int, #array(#int)]), #atomSym(s_empty)]);
+    get_op: PrimOp = if use_tuple then #tupleGet(0) else #recordGet(s_arr);
+    sc_op: PrimOp = if use_tuple then #tupleGet(1) else #recordGet(s_sc);
+    // vp: [0(n1 in), 1(n1 out), 0(n2 in), 3(n2 out), 1(n3 in), 2(n3 out)]
+    vp = [0, 1, 0, 3, 1, 2];
+    n0 = Node(
+        region: 0,
+        kind: #elseHandle(1, id_span_empty(), #none),
+        inputs: id_span_empty(),
+        outputs: id_span_empty(),
+    );
+    // n1: projection of RC field (`v0 -> v1`)
+    n1 = Node(region: 1, kind: #prim(get_op), inputs: id_span_new(0, 1), outputs: id_span_new(1, 1));
+    // n2: projection of scalar field (`v0 -> v3`, slot_count == 0 -> skipped!)
+    n2 = Node(region: 1, kind: #prim(sc_op), inputs: id_span_new(2, 1), outputs: id_span_new(3, 1));
+    // n3: `#arrayPop(v1) -> v2` (untouched tag `#empty` on slot 0)
+    n3 = Node(region: 1, kind: #prim(#arrayPop), inputs: id_span_new(4, 1), outputs: id_span_new(5, 1));
+    r0 = Region(kind: #function, params: [0], nodes: [0], results: []);
+    r1 = Region(kind: #elseBody, params: [], nodes: [1, 2, 3], results: [2]);
+    m = zir_module_new() with {
+        regions = [r0, r1],
+        nodes = [n0, n1, n2, n3],
+        node_spans = [sp, sp, sp, sp],
+        values = [
+            ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+            ValueDef(region: 1, origin: #nodeOutput(1, 0), name: #none),
+            ValueDef(region: 1, origin: #nodeOutput(3, 0), name: #none),
+            ValueDef(region: 1, origin: #nodeOutput(2, 0), name: #none),
+        ],
+        edge_facts = [
+            edge_fact_typed(agg_ty),
+            edge_fact_typed(#array(#int)),
+            edge_fact_typed(pop_res_ty),
+            edge_fact_typed(#bool),
+        ],
+        funcs = [FuncDef(name: sym_id(10), body: 0, exported: true, span: sp)],
+        value_pool = vp,
+    };
+    (m, lay)
+}
+
+/// Verifies `find_else_body_dismantle_call` happy paths (record and tuple) and region/result/origin
+/// rejections.
+test_find_else_body_happy_and_shape_guards() -> bool {
+    (m_rec, lay_rec) = build_body_fixture(false);
+    (m_tup, lay_tup) = build_body_fixture(true);
+    lv_rec = safe_liveness(m_rec);
+    lv_tup = safe_liveness(m_tup);
+    rp0 = region_rc_plan_empty(0);
+    rp1 = region_rc_plan_empty(1) with { node_order = [1, 2, 3] };
+    ctx_rec = mk_ctx(m_rec, lv_rec, [rp0, rp1], [true, true], [[], [], [], []]);
+    ctx_tup = mk_ctx(m_tup, lv_tup, [rp0, rp1], [true, true], [[], [], [], []]);
+    ok_rec = match find_else_body_dismantle_call(ctx_rec, 1, 0, lay_rec) {
+        #some(bt) -> bt.get_nid == 1
+            && bt.dst == 1
+            && bt.call_nid == 3
+            && bt.call_slot == 0
+            && bt.tags.len == 1,
+        #none -> false,
+    };
+    ok_tup = match find_else_body_dismantle_call(ctx_tup, 1, 0, lay_tup) {
+        #some(bt) -> bt.get_nid == 1 && bt.info.field_index == 0 && bt.tags.len == 1,
+        #none -> false,
+    };
+    // Guard checks: OOB body, short regions_present, present=false, 0 results, OOB result value,
+    // `#regionParam` result, `oi != 0` result, `def.region != body` result.
+    ok_oob = find_else_body_dismantle_call(ctx_rec, -1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec, 99, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { regions = [] }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { regions_present = [true] }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(
+            ctx_rec with { regions_present = [true, false] },
+            1,
+            0,
+            lay_rec,
+        ) is #none;
+    r0_rec = get_region(m_rec.regions, 0);
+    r1_rec = get_region(m_rec.regions, 1);
+    m_empty = m_rec with { regions = [r0_rec, r1_rec with { results = [] }] };
+    m_negv = m_rec with { regions = [r0_rec, r1_rec with { results = [-1] }] };
+    m_oobv = m_rec with { regions = [r0_rec, r1_rec with { results = [99] }] };
+    m_param = m_rec with { regions = [r0_rec, r1_rec with { results = [0] }] };
+    v2_oi1 = ValueDef(region: 1, origin: #nodeOutput(3, 1), name: #none);
+    v2_reg0 = ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none);
+    m_oi1 = m_rec with { values = set_val(m_rec.values, 2, v2_oi1) };
+    m_reg0 = m_rec with { values = set_val(m_rec.values, 2, v2_reg0) };
+    ok_guards = find_else_body_dismantle_call(ctx_rec with { module = m_empty }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { module = m_negv }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { module = m_oobv }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { module = m_param }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { module = m_oi1 }, 1, 0, lay_rec) is #none
+        && find_else_body_dismantle_call(ctx_rec with { module = m_reg0 }, 1, 0, lay_rec) is #none;
+    ok_rec && ok_tup && ok_oob && ok_guards
+} test { test_find_else_body_happy_and_shape_guards() -> true }
+
+/// Verifies `find_else_body_dismantle_call` rejections inside `find_single_body_agg_get`, `unique_call_slot`,
+/// `call_take_blocked`, and empty untouched tags.
+test_find_else_body_rejections() -> bool {
+    sp = span_synthetic();
+    (m0, lay) = build_body_fixture(false);
+    lv0 = safe_liveness(m0);
+    rp0 = region_rc_plan_empty(0);
+    rp1 = region_rc_plan_empty(1) with { node_order = [1, 2, 3] };
+    ctx0 = mk_ctx(m0, lv0, [rp0, rp1], [true, true], [[], [], [], []]);
+    // 1. Negative & OOB node in border, no RC get in border (`[2, 3]`), duplicate RC get (`[1, 1, 3]`).
+    rp_neg = rp1 with { node_order = [-1, 1, 3] };
+    rp_oob = rp1 with { node_order = [99, 1, 3] };
+    rp_noget = rp1 with { node_order = [2, 3] };
+    rp_dupget = rp1 with { node_order = [1, 1, 3] };
+    ok_1 = find_else_body_dismantle_call(ctx0 with { regions = [rp0, rp_neg] }, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx0 with { regions = [rp0, rp_oob] }, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx0 with { regions = [rp0, rp_noget] }, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx0 with { regions = [rp0, rp_dupget] }, 1, 0, lay) is #none;
+    // 2. Projection with 0 outputs, `#notProjection` using `agg`, `#unknownField` using `agg`, bad
+    //    call_inputs.
+    m0_n1 = get_node(m0.nodes, 1);
+    m0_n3 = get_node(m0.nodes, 3);
+    n1_noout = m0_n1 with { outputs = id_span_empty() };
+    n1_notproj = m0_n1 with { kind = #prim(#add) };
+    n1_unkf = m0_n1 with { kind = #prim(#recordGet(sym_id(99))) };
+    n3_badin = m0_n3 with { inputs = id_span_new(99, 1) };
+    ok_2 = find_else_body_dismantle_call(
+        ctx0 with { module = m0 with { nodes = set_node(m0.nodes, 1, n1_noout) } },
+        1,
+        0,
+        lay,
+    ) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m0 with { nodes = set_node(m0.nodes, 1, n1_notproj) } },
+            1,
+            0,
+            lay,
+        ) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m0 with { nodes = set_node(m0.nodes, 1, n1_unkf) } },
+            1,
+            0,
+            lay,
+        ) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m0 with { nodes = set_node(m0.nodes, 3, n3_badin) } },
+            1,
+            0,
+            lay,
+        ) is #none;
+    // 3. `unique_call_slot`: missing dst, duplicate dst `[1, 1]`, and dst at slot 64 (`>= 64`).
+    vp_dup = m0.value_pool.concat([1, 1]);
+    n3_empty_in = m0_n3 with { inputs = id_span_empty() };
+    n3_dup_in = m0_n3 with { inputs = id_span_new(m0.value_pool.len, 2) };
+    pad64 = for _i in 0..<64 { 3 };
+    vp_65 = m0.value_pool.concat(pad64).push(1);
+    n3_slot64 = m0_n3 with { inputs = id_span_new(m0.value_pool.len, 65) };
+    ok_3 = find_else_body_dismantle_call(
+        ctx0 with { module = m0 with { nodes = set_node(m0.nodes, 3, n3_empty_in) } },
+        1,
+        0,
+        lay,
+    ) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m0 with { value_pool = vp_dup, nodes = set_node(m0.nodes, 3, n3_dup_in) } },
+            1,
+            0,
+            lay,
+        ) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m0 with { value_pool = vp_65, nodes = set_node(m0.nodes, 3, n3_slot64) } },
+            1,
+            0,
+            lay,
+        ) is #none;
+    // 4. `call_take_blocked`: pre_map `#dup(1)`, non-matching pre_map `[#dup(0), #drop(1)]` (still
+    //    succeeds!), call_nid not in border, `liveness_is_live_after`, another node uses `v1`, and empty
+    //    untouched tags.
+    ctx_dup_pre = ctx0 with { pre_map = [[], [], [], [#dup(0), #drop(1), #dup(1)]] };
+    ctx_benign_pre = ctx0 with { pre_map = [[], [], [], [#dup(0), #drop(1)]] };
+    ctx_short_pre = ctx0 with { pre_map = [] };
+    rp_nocall = rp1 with { node_order = [1, 2] };
+    lu_live: [LastUseSite] = set_lu(lv0.last_use, 1, #regionExit);
+    ctx_live = ctx0 with { liveness = lv0 with { last_use = lu_live } };
+    // Extra node n4 in r1 using v1 directly.
+    n4_use = Node(region: 1, kind: #prim(#arrayLen), inputs: id_span_new(4, 1), outputs: id_span_empty());
+    m_use = m0 with { nodes = m0.nodes.push(n4_use), node_spans = m0.node_spans.push(sp) };
+    rp_use = rp1 with { node_order = [1, 3, 4] };
+    // Non-fallible call (`#arrayLen`) -> empty untouched tags.
+    m_notags = m0 with { nodes = set_node(m0.nodes, 3, m0_n3 with { kind = #prim(#arrayLen) }) };
+    ok_4 = find_else_body_dismantle_call(ctx_dup_pre, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx_benign_pre, 1, 0, lay) is #some(_)
+        && find_else_body_dismantle_call(ctx_short_pre, 1, 0, lay) is #some(_)
+        && find_else_body_dismantle_call(ctx0 with { regions = [rp0, rp_nocall] }, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx_live, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(
+            ctx0 with { module = m_use, regions = [rp0, rp_use] },
+            1,
+            0,
+            lay,
+        ) is #none
+        && find_else_body_dismantle_call(ctx0 with { module = m_notags }, 1, 0, lay) is #none;
+    // 5. `node_children_mention` in body: nested gamma branch r2 uses agg (v0) or dst (v1).
+    n_g = Node(region: 1, kind: #gamma(id_span_new(0, 1)), inputs: id_span_empty(), outputs: id_span_empty());
+    n_c_agg = Node(
+        region: 2,
+        kind: #prim(#recordGet(sym_id(1))),
+        inputs: id_span_new(0, 1),
+        outputs: id_span_empty(),
+    );
+    n_c_dst = Node(region: 2, kind: #prim(#arrayLen), inputs: id_span_new(4, 1), outputs: id_span_empty());
+    r2_agg = Region(kind: #gammaBranch, params: [], nodes: [5], results: []);
+    r2_dst = Region(kind: #gammaBranch, params: [], nodes: [5], results: []);
+    r0_ch = get_region(m0.regions, 0);
+    r1_ch = get_region(m0.regions, 1) with { nodes = [1, 2, 3, 4] };
+    m_ch_agg = m0 with {
+        regions = [r0_ch, r1_ch, r2_agg],
+        nodes = m0.nodes.push(n_g).push(n_c_agg),
+        node_spans = m0.node_spans.push(sp).push(sp),
+        region_pool = [2],
+    };
+    m_ch_dst = m0 with {
+        regions = [r0_ch, r1_ch, r2_dst],
+        nodes = m0.nodes.push(n_g).push(n_c_dst),
+        node_spans = m0.node_spans.push(sp).push(sp),
+        region_pool = [2],
+    };
+    rp_ch = rp1 with { node_order = [1, 2, 3, 4] };
+    ctx_ch_agg = mk_ctx(
+        m_ch_agg,
+        safe_liveness(m_ch_agg),
+        [rp0, rp_ch, region_rc_plan_empty(2)],
+        [true, true, true],
+        [],
+    );
+    ctx_ch_dst = mk_ctx(
+        m_ch_dst,
+        safe_liveness(m_ch_dst),
+        [rp0, rp_ch, region_rc_plan_empty(2)],
+        [true, true, true],
+        [],
+    );
+    ok_5 = find_else_body_dismantle_call(ctx_ch_agg, 1, 0, lay) is #none
+        && find_else_body_dismantle_call(ctx_ch_dst, 1, 0, lay) is #none;
+    ok_1 && ok_2 && ok_3 && ok_4 && ok_5
+} test { test_find_else_body_rejections() -> true }
+
+/// Verifies `check_handler_agg_access` across safe reads (none, disjoint field, single live taken field) and
+/// every `#unsafe` rejection path.
+test_check_handler_agg_access() -> bool {
+    sp = span_synthetic();
+    s_a = sym_id(1);
+    s_b = sym_id(2);
+    s_bad = sym_id(9);
+    rec_ty: ZirType = #record(
+        [ZirRecordField(field: s_a, ty: #tuple([#str, #bytes])), ZirRecordField(field: s_b, ty: #str)],
+    );
+    lay = match compute_ownership_layout(rec_ty) { #some(l) -> l, #none -> aggregate_layout_empty() };
+    info_a = if lay.fields.len > 0 { lay.fields[0] } else {
+        FieldSlotInfo(field_index: 0, field_name: #some(s_a), slot_offset: 0, slot_count: 2, mask: 3)
+    };
+    // Synthetic partial-overlap `FieldSlotInfo` (mask=1 overlaps info_a.mask=3 but != 3).
+    partial_info = FieldSlotInfo(
+        field_index: 0,
+        field_name: #some(s_a),
+        slot_offset: 0,
+        slot_count: 1,
+        mask: 1,
+    );
+    // Build a module with r0 (func with param v0=agg, v1=bool) and handler regions testing every path: r1:
+    // clean no-read of taken field (reads disjoint field s_b and unrelated node) -> `#access(#none)` r2:
+    // single live read of s_a (`n2 -> v2`, returned in r2.results) -> `#access(#some(2))` r3: returns `agg`
+    // directly -> `#unsafe` r4: contains OOB node 99 -> `#unsafe` r5: contains `#notProjection` (`#add` on
+    // v0) -> `#unsafe` r6: contains `#unknownField` (`#recordGet(s_bad)` on v0) -> `#unsafe` r7: contains
+    // read of s_a with 0 outputs (`first_output == #none`) -> `#unsafe` r8: contains read of s_a with unused
+    // output `v3` -> `#unsafe` r9: contains TWO live reads of s_a (`n8 -> v4`, `n9 -> v5`) -> `#unsafe` r10:
+    // contains child `#gamma(r11)` where r11 mentions `agg` -> `#unsafe`
+    vp = [1, 0, 0, 2, 0, 0, 0, 0, 3, 0, 4, 0, 5, 0];
+    n0 = Node(region: 1, kind: #prim(#neg), inputs: id_span_new(0, 1), outputs: id_span_empty());
+    n1 = Node(region: 1, kind: #prim(#recordGet(s_b)), inputs: id_span_new(1, 1), outputs: id_span_empty());
+    n2 = Node(region: 2, kind: #prim(#recordGet(s_a)), inputs: id_span_new(2, 1), outputs: id_span_new(3, 1));
+    n3 = Node(region: 5, kind: #prim(#add), inputs: id_span_new(4, 1), outputs: id_span_empty());
+    n4 = Node(region: 6, kind: #prim(#recordGet(s_bad)), inputs: id_span_new(5, 1), outputs: id_span_empty());
+    n5 = Node(region: 7, kind: #prim(#recordGet(s_a)), inputs: id_span_new(6, 1), outputs: id_span_empty());
+    n6 = Node(region: 8, kind: #prim(#recordGet(s_a)), inputs: id_span_new(7, 1), outputs: id_span_new(8, 1));
+    n7 = Node(
+        region: 9,
+        kind: #prim(#recordGet(s_a)),
+        inputs: id_span_new(9, 1),
+        outputs: id_span_new(10, 1),
+    );
+    n8 = Node(
+        region: 9,
+        kind: #prim(#recordGet(s_a)),
+        inputs: id_span_new(11, 1),
+        outputs: id_span_new(12, 1),
+    );
+    n9 = Node(region: 10, kind: #gamma(id_span_new(0, 1)), inputs: id_span_empty(), outputs: id_span_empty());
+    n10 = Node(
+        region: 11,
+        kind: #prim(#recordGet(s_b)),
+        inputs: id_span_new(13, 1),
+        outputs: id_span_empty(),
+    );
+    // Hook all handlers under r0 via gamma so `analyze_liveness` visits every region.
+    n_root = Node(
+        region: 0,
+        kind: #gamma(id_span_new(1, 10)),
+        inputs: id_span_new(0, 1),
+        outputs: id_span_empty(),
+    );
+    r0 = Region(kind: #function, params: [0, 1], nodes: [11], results: []);
+    r1 = Region(kind: #elseHandler, params: [], nodes: [0, 1], results: []);
+    r2 = Region(kind: #elseHandler, params: [], nodes: [2], results: [2]);
+    r3 = Region(kind: #elseHandler, params: [], nodes: [], results: [0]);
+    r4 = Region(kind: #elseHandler, params: [], nodes: [99], results: []);
+    r5 = Region(kind: #elseHandler, params: [], nodes: [3], results: []);
+    r6 = Region(kind: #elseHandler, params: [], nodes: [4], results: []);
+    r7 = Region(kind: #elseHandler, params: [], nodes: [5], results: []);
+    r8 = Region(kind: #elseHandler, params: [], nodes: [6], results: []);
+    r9 = Region(kind: #elseHandler, params: [], nodes: [7, 8], results: [4, 5]);
+    r10 = Region(kind: #elseHandler, params: [], nodes: [9], results: []);
+    r11 = Region(kind: #gammaBranch, params: [], nodes: [10], results: []);
+    tf = edge_fact_typed(#tuple([#str, #bytes]));
+    m_base = zir_module_new() with {
+        regions = [
+            r0,
+            r1,
+            r2,
+            r3,
+            Region(kind: #elseHandler, params: [], nodes: [], results: []),
+            r5,
+            r6,
+            r7,
+            r8,
+            r9,
+            r10,
+            r11,
+        ],
+        nodes = [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n_root],
+        node_spans = for _i in 0..<12 { sp },
+        values = [
+            ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 1), name: #none),
+            ValueDef(region: 2, origin: #nodeOutput(2, 0), name: #none),
+            ValueDef(region: 8, origin: #nodeOutput(6, 0), name: #none),
+            ValueDef(region: 9, origin: #nodeOutput(7, 0), name: #none),
+            ValueDef(region: 9, origin: #nodeOutput(8, 0), name: #none),
+        ],
+        edge_facts = [edge_fact_typed(rec_ty), edge_fact_typed(#bool), tf, tf, tf, tf],
+        funcs = [FuncDef(name: sym_id(10), body: 0, exported: true, span: sp)],
+        value_pool = vp,
+        region_pool = [11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+    };
+    lv = safe_liveness(m_base);
+    m = m_base with { regions = set_region(m_base.regions, 4, r4) };
+    ctx = mk_ctx(m, lv, [], [], []);
+    ok_safe = match check_handler_agg_access(ctx, 1, 0, lay, info_a) { #access(#none) -> true, _ -> false }
+        && match check_handler_agg_access(ctx, 2, 0, lay, info_a) { #access(#some(2)) -> true, _ -> false };
+    ok_unsafe = check_handler_agg_access(ctx, -1, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 99, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 3, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 4, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 5, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 6, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 7, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 8, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 9, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 10, 0, lay, info_a) is #unsafe
+        && check_handler_agg_access(ctx, 2, 0, lay, partial_info) is #unsafe;
+    ok_safe && ok_unsafe
+} test { test_check_handler_agg_access() -> true }
