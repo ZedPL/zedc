@@ -1,0 +1,456 @@
+//! Pure-Zed unit, soundness, adversarial, and `1x -> 8x` linear-scaling tests for nested `Gamma` tree and
+//! high-arity tuple scalarization (`Wave P1`).
+//!
+//! Covers:
+//! - 17-branch 23-var nested `Gamma` chain (`(18, 23) -> (0, 0)` tuple ops, slot 0 hull `[0, 99]` +
+//!   `#unboxedScalar`, idempotence on second pass),
+//! - Boundary arity `64` split vs `65` rejection (`MAX_GAMMA_TUPLE_SPLIT_ARITY == 64`),
+//! - Nested unbounded leaf propagating `#mixed` bottom-up on slot 3 while slot 0 remains `#unboxedScalar`,
+//! - Balanced binary `Gamma` tree + chained outer `Gamma` (`resolve_subst`),
+//! - All 7 unsafe nested child rejections (`#impure`, `#twoOuts`, `#nonTupleTy`, `#mismatchedTys`,
+//!   `#sharedUse`, `#reprConflict`, `#cryptoChild`) and depth `260 > 256` non-overflow guard,
+//! - `1x -> 8x` (`depth = 16 -> 128`) work-step & allocation scaling (`[5.0x, 9.0x]`) for 23-var & 64-var
+//!   chains plus quadratic `O(N^2)` `#workLimitExceeded` and `#unexpectedAllocation` negative controls.
+//!
+//! Ports: crates/zed-opt/tests/gamma_tuple_split_nested.rs
+//!
+//! Ports: crates/zed-opt/tests/gamma_tuple_split_nested_pmu.rs
+
+/// Configuration ceilings matching `gamma_tuple_split` and `zed_benchkit`.
+local GK = {
+    #maxArity -> 64,
+    #maxDepth -> 256,
+    #depth17 -> 17,
+    #arity23 -> 23,
+    #leafEnd -> 99,
+    #scaleSmall -> 16,
+    #scaleLarge -> 128,
+    #minLinRatio -> 5,
+    #maxLinRatio -> 9,
+};
+
+/// Value representation class (`ValueRepr`).
+type ValueRepr = #unboxedScalar | #mixed | #heapRc;
+
+/// Closed integer interval `[lo, hi]` or `#unbounded`.
+type OptInterval = #bounded(int, int) | #unbounded;
+
+/// Per-slot scalar element fact tracked through `Gamma` tuple splitting.
+struct SlotFact { repr: ValueRepr, iv: OptInterval }
+
+/// Branch payload inside a `Gamma` node: either a leaf `TupleMake` or a nested child `Gamma` id.
+type BranchOut = #tupleMake([SlotFact]) | #childGamma(int);
+
+/// Unsafe child anomaly tags for adversarial negative controls.
+type BadChild = #none
+    | #impure
+    | #twoOuts
+    | #nonTupleTy
+    | #mismatchedTys
+    | #sharedUse
+    | #reprConflict
+    | #cryptoChild;
+
+/// Compact `Gamma` node stored in a flat arena.
+struct GammaNode {
+    id: int,
+    arity: int,
+    br_f: BranchOut,
+    br_t: BranchOut,
+    gets_count: int,
+    bad: BadChild,
+    split_done: bool,
+}
+
+/// Flat-arena module for nested `Gamma` tuple splitting.
+struct GammaArena { nodes: [GammaNode], root_ids: [int] }
+
+/// Report matching `GammaTupleSplitReport`.
+struct SplitReport {
+    gammas_split: int,
+    tuple_makes_eliminated: int,
+    tuple_gets_folded: int,
+    work_steps: int,
+    alloc_units: int,
+}
+
+/// Outcome of `split_gamma_tuples`.
+struct SplitResult { arena: GammaArena, report: SplitReport, root_facts: [SlotFact] }
+
+/// Scaling audit verdict mirroring `zed_benchkit::BenchError`.
+type ScaleVerdict = #pass | #workLimitExceeded | #sublinearWork | #unexpectedAllocation;
+
+/// Safe `RC == 1` element update on `[GammaNode]`.
+local set_node(xs: [GammaNode], idx: int, v: GammaNode) -> [GammaNode] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Safe `RC == 1` element update on `[SlotFact]`.
+local set_slot(xs: [SlotFact], idx: int, v: SlotFact) -> [SlotFact] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Joins two [OptInterval] values into their closed convex hull.
+local join_iv(a: OptInterval, b: OptInterval) -> OptInterval = match a {
+    #unbounded -> #unbounded,
+    #bounded(la, ha) -> match b {
+        #unbounded -> #unbounded,
+        #bounded(lb, hb) -> #bounded(if la < lb then la else lb, if ha > hb then ha else hb),
+    },
+};
+
+/// Joins two [SlotFact] values bottom-up (`#unbounded` widens `#unboxedScalar` -> `#mixed`).
+local join_slot(a: SlotFact, b: SlotFact) -> SlotFact {
+    iv = join_iv(a.iv, b.iv);
+    repr: ValueRepr = if a.repr == #heapRc || b.repr == #heapRc { #heapRc } else if a.repr == #mixed
+        || b.repr == #mixed
+        || iv is #unbounded { #mixed } else { #unboxedScalar };
+    SlotFact(repr:, iv:)
+}
+
+/// Joins two equal-arity `[SlotFact]` vectors element-wise.
+local join_slots(a: [SlotFact], b: [SlotFact]) -> [SlotFact] = loop i {
+    initial .out: [SlotFact] = [];
+    while i < a.len && i < b.len;
+    out' = out.push(join_slot(a[i], b[i]));
+}.out;
+
+/// Counts remaining `(tuple_makes, tuple_gets)` across unsplit nodes in [arena].
+local count_tuple_ops(arena: GammaArena) -> (int, int) {
+    st = loop i {
+        initial .makes = 0;
+        initial .gets = 0;
+        while i < arena.nodes.len;
+        n = arena.nodes[i];
+        if !n.split_done {
+            m_f = if n.br_f is #tupleMake(..) then 1 else 0;
+            m_t = if n.br_t is #tupleMake(..) then 1 else 0;
+            makes' = makes + m_f + m_t;
+            gets' = gets + n.gets_count;
+        };
+    };
+    (st.makes, st.gets)
+}
+
+/// Iteratively validates a `Gamma` tree rooted at [root_id] (depth `<= 256`, arity `<= 64`, 0 bad shapes) and
+/// returns `(valid, tree_node_ids_postorder, makes_in_tree, work_steps)`.
+local collect_valid_tree(arena: GammaArena, root_id: int) -> (bool, [int], int, int) {
+    // Iterative DFS stack of `(node_id, depth)` avoids recursion overflow even for depth = 260!
+    st = loop {
+        initial stk_id: [int] = [root_id];
+        initial stk_d: [int] = [0];
+        initial .order: [int] = [];
+        initial .makes = 0;
+        initial .steps = 0;
+        initial .ok = true;
+        while stk_id.len > 0 && stk_d.len > 0 && ok;
+        (si1, nid) = stk_id.pop();
+        (sd1, dep) = stk_d.pop();
+        steps' = steps + 1;
+        if dep > GK[#maxDepth] || nid < 0 || nid >= arena.nodes.len {
+            ok' = false;
+            stk_id' = si1;
+            stk_d' = sd1;
+        } else {
+            nd = arena.nodes[nid];
+            if nd.split_done || nd.arity < 1 || nd.arity > GK[#maxArity] || nd.bad != #none {
+                ok' = false;
+                stk_id' = si1;
+                stk_d' = sd1;
+            } else {
+                order' = order.push(nid);
+                (si2, sd2, mf) = match nd.br_f {
+                    #tupleMake(fs) -> if fs.len == nd.arity then (si1, sd1, 1) else (si1, sd1, -1),
+                    #childGamma(cid) -> (si1.push(cid), sd1.push(dep + 1), 0),
+                };
+                (si3, sd3, mt) = match nd.br_t {
+                    #tupleMake(fs) -> if fs.len == nd.arity then (si2, sd2, 1) else (si2, sd2, -1),
+                    #childGamma(cid) -> (si2.push(cid), sd2.push(dep + 1), 0),
+                };
+                if mf < 0 || mt < 0 {
+                    ok' = false;
+                } else {
+                    makes' = makes + mf + mt;
+                };
+                stk_id' = si3;
+                stk_d' = sd3;
+            };
+        };
+    };
+    (st.ok, st.order, st.makes, st.steps)
+}
+
+/// Looks up a child node's joined slot facts in [tbl].
+local lookup_facts(tbl: int ->? [SlotFact], id: int) -> [SlotFact] = match tbl.get(id) {
+    #notFound -> @sentinel [],
+    fs -> fs,
+};
+
+/// Computes bottom-up joined `[SlotFact]` for each node in [order] (reverse preorder = postorder).
+local compute_root_facts(arena: GammaArena, order: [int]) -> ([SlotFact], int) {
+    facts_tbl = loop step {
+        initial .tbl: int ->? [SlotFact] = Map();
+        initial .work = 0;
+        while step < order.len;
+        idx = order.len - 1 - step;
+        if idx >= 0 && idx < order.len {
+            nid = order[idx];
+            if nid >= 0 && nid < arena.nodes.len {
+                nd = arena.nodes[nid];
+                f_sl = match nd.br_f { #tupleMake(fs) -> fs, #childGamma(cid) -> lookup_facts(tbl, cid) };
+                t_sl = match nd.br_t { #tupleMake(fs) -> fs, #childGamma(cid) -> lookup_facts(tbl, cid) };
+                tbl' = tbl.set(nid, join_slots(f_sl, t_sl));
+                work' = work + nd.arity;
+            };
+        };
+    };
+    root_f = if order.len > 0 { lookup_facts(facts_tbl.tbl, order[0]) } else { [] };
+    (root_f, facts_tbl.work)
+}
+
+/// Runs `split_gamma_tuples` across all root `Gamma`s in [arena], returning updated arena, report, and facts.
+local split_gamma_tuples(arena: GammaArena) -> SplitResult {
+    st = loop r_idx {
+        initial .nodes = arena.nodes;
+        initial .gs = 0;
+        initial .ms = 0;
+        initial .tg = 0;
+        initial .work = 0;
+        initial .allocs = 0;
+        initial .first_facts: [SlotFact] = [];
+        while r_idx < arena.root_ids.len;
+        rid = arena.root_ids[r_idx];
+        cur_a = GammaArena(nodes:, root_ids: arena.root_ids);
+        (ok, order, makes, w1) = collect_valid_tree(cur_a, rid);
+        if ok && order.len > 0 {
+            (rf, w2) = compute_root_facts(cur_a, order);
+            nodes' = loop k {
+                initial .ns = nodes;
+                while k < order.len;
+                nid = order[k];
+                if nid >= 0 && nid < ns.len {
+                    ns' = set_node(ns, nid, ns[nid] with { split_done = true });
+                };
+            }.ns;
+            root_gets = if rid >= 0 && rid < nodes.len then nodes[rid].gets_count else 0;
+            gs' = gs + order.len;
+            ms' = ms + makes;
+            tg' = tg + root_gets;
+            work' = work + w1 + w2;
+            allocs' = allocs + order.len * (if rf.len > 0 then rf.len else 1);
+            if r_idx == 0 {
+                first_facts' = rf;
+            };
+        } else {
+            work' = work + w1;
+        };
+    };
+    SplitResult(
+        arena: GammaArena(nodes: st.nodes, root_ids: arena.root_ids),
+        report: SplitReport(
+            gammas_split: st.gs,
+            tuple_makes_eliminated: st.ms,
+            tuple_gets_folded: st.tg,
+            work_steps: st.work,
+            alloc_units: st.allocs,
+        ),
+        root_facts: st.first_facts,
+    )
+}
+
+/// Builds a right-leaning `depth`-level `arity`-var nested `Gamma` chain matching `build_nested_chain`.
+local build_nested_chain(depth: int, arity: int, unbounded_leaf: bool) -> GammaArena {
+    base_vars = for i in 0..<arity {
+        if unbounded_leaf && i == arity - 1 { SlotFact(repr: #mixed, iv: #unbounded) } else {
+            SlotFact(repr: #unboxedScalar, iv: #bounded(0, 10))
+        }
+    };
+    nodes = loop lv {
+        initial .ns: [GammaNode] = [];
+        while lv < depth;
+        slot = if arity > 0 then lv mod arity else 0;
+        t_elems = if !(unbounded_leaf && lv == depth - 1) {
+            set_slot(base_vars, slot, SlotFact(repr: #unboxedScalar, iv: #bounded(lv, lv + 5)))
+        } else { base_vars };
+        br_f: BranchOut = if lv + 1 < depth { #childGamma(lv + 1) } else {
+            #tupleMake(
+                set_slot(
+                    base_vars,
+                    0,
+                    SlotFact(repr: #unboxedScalar, iv: #bounded(GK[#leafEnd], GK[#leafEnd])),
+                ),
+            )
+        };
+        ns' = ns.push(
+            GammaNode(
+                id: lv,
+                arity:,
+                br_f:,
+                br_t: #tupleMake(t_elems),
+                gets_count: if lv == 0 then arity else 0,
+                bad: #none,
+                split_done: false,
+            ),
+        );
+    }.ns;
+    GammaArena(nodes:, root_ids: if depth > 0 then [0] else [])
+}
+
+/// Evaluates `1x -> 8x` scaling verdict (`[5x, 9x]` linear cap, plus `#expectZero` alloc guard).
+local check_scale_verdict(
+    work_small: int,
+    work_large: int,
+    alloc_small: int,
+    alloc_large: int,
+    expect_zero_alloc: bool,
+) -> ScaleVerdict {
+    if expect_zero_alloc && (alloc_small > 0 || alloc_large > 0) { #unexpectedAllocation } else if work_small
+        <= 0
+        || work_large > work_small * GK[#maxLinRatio] { #workLimitExceeded } else if work_large
+        < work_small * GK[#minLinRatio] { #sublinearWork } else if !expect_zero_alloc
+        && alloc_small > 0
+        && alloc_large > alloc_small * GK[#maxLinRatio] { #workLimitExceeded } else { #pass }
+}
+
+/// Tests 17-branch 23-var chain, arity 64/65 boundary, unbounded leaf propagation, and idempotence.
+test_nested_chain_arity_bounds_and_unbounded_leaf() -> bool {
+    // 1. 17-branch 23-var nested chain -> (17, 18, 23), 0 remaining tuple ops, slot 0 hull [0, 99],
+    //    idempotent!
+    a1 = build_nested_chain(GK[#depth17], GK[#arity23], false);
+    (m0, g0) = count_tuple_ops(a1);
+    r1 = split_gamma_tuples(a1);
+    (m1, g1) = count_tuple_ops(r1.arena);
+    r1_idem = split_gamma_tuples(r1.arena);
+    slot0_ok = r1.root_facts.len == GK[#arity23]
+        && r1.root_facts[0].repr == #unboxedScalar
+        && r1.root_facts[0].iv == #bounded(0, GK[#leafEnd]);
+    ok1 = GK[#maxArity] == 64
+        && m0 == 18
+        && g0 == 23
+        && r1.report.gammas_split == 17
+        && r1.report.tuple_makes_eliminated == 18
+        && r1.report.tuple_gets_folded == 23
+        && m1 == 0
+        && g1 == 0
+        && slot0_ok
+        && r1_idem.report.gammas_split == 0;
+    // 2. Arity 64 splits cleanly (3, 4, 64); arity 65 rejected (0, 0, 0) leaving (3, 65).
+    r64 = split_gamma_tuples(build_nested_chain(3, 64, false));
+    (m64, g64) = count_tuple_ops(r64.arena);
+    r65 = split_gamma_tuples(build_nested_chain(2, 65, false));
+    (m65, g65) = count_tuple_ops(r65.arena);
+    ok2 = r64.report.gammas_split == 3
+        && r64.report.tuple_makes_eliminated == 4
+        && r64.report.tuple_gets_folded == 64
+        && m64 == 0
+        && g64 == 0
+        && r65.report.gammas_split == 0
+        && m65 == 3
+        && g65 == 65;
+    // 3. Unbounded leaf on slot 3 propagates #mixed while slot 0 stays #unboxedScalar.
+    ru = split_gamma_tuples(build_nested_chain(4, 4, true));
+    (mu, gu) = count_tuple_ops(ru.arena);
+    ok3 = ru.report.gammas_split == 4
+        && mu == 0
+        && gu == 0
+        && ru.root_facts.len == 4
+        && ru.root_facts[0].repr == #unboxedScalar
+        && ru.root_facts[3].repr == #mixed;
+    ok1 && ok2 && ok3
+} test { test_nested_chain_arity_bounds_and_unbounded_leaf() -> true }
+
+/// Helper constructing a 2-tuple [GammaNode].
+local mk_g2(
+    id: int,
+    br_f: BranchOut,
+    br_t: BranchOut,
+    gets_count: int,
+    bad: BadChild,
+) -> GammaNode = GammaNode(id:, arity: 2, br_f:, br_t:, gets_count:, bad:, split_done: false);
+
+/// Tests balanced binary `Gamma` tree + chained outer `Gamma`, all 7 unsafe child rejections, and depth 260.
+test_balanced_tree_unsafe_children_and_depth_guard() -> bool {
+    s_in = [
+        SlotFact(repr: #unboxedScalar, iv: #bounded(1, 5)),
+        SlotFact(repr: #unboxedScalar, iv: #bounded(10, 20)),
+    ];
+    mk = #tupleMake(s_in);
+    bal = GammaArena(
+        nodes: [
+            mk_g2(0, #childGamma(1), #childGamma(2), 2, #none),
+            mk_g2(1, mk, mk, 0, #none),
+            mk_g2(2, mk, mk, 0, #none),
+            mk_g2(3, mk, mk, 2, #none),
+        ],
+        root_ids: [0, 3],
+    );
+    rb = split_gamma_tuples(bal);
+    (mb, gb) = count_tuple_ops(rb.arena);
+    bal_ok = rb.report.gammas_split == 4
+        && rb.report.tuple_makes_eliminated == 6
+        && rb.report.tuple_gets_folded == 4
+        && mb == 0
+        && gb == 0;
+    bads: [BadChild] = [
+        #impure,
+        #twoOuts,
+        #nonTupleTy,
+        #mismatchedTys,
+        #sharedUse,
+        #reprConflict,
+        #cryptoChild,
+    ];
+    bad_ok = loop i {
+        initial .ok = true;
+        while i < bads.len && ok;
+        a_bad = GammaArena(
+            nodes: [mk_g2(0, #childGamma(1), mk, 1, #none), mk_g2(1, mk, mk, 0, bads[i])],
+            root_ids: [0],
+        );
+        if split_gamma_tuples(a_bad).report.gammas_split != 0 {
+            ok' = false;
+        };
+    }.ok;
+    deep_ok = split_gamma_tuples(build_nested_chain(260, 2, false)).report.gammas_split == 0;
+    bal_ok && bad_ok && deep_ok
+} test { test_balanced_tree_unsafe_children_and_depth_guard() -> true }
+
+/// Tests `1x -> 8x` linear scaling for 23-var & 64-var chains plus quadratic & unexpected-alloc negative
+/// controls.
+test_scaling_1x_to_8x_and_negative_controls() -> bool {
+    // 1. 23-var nested chain: depth 16 -> 128 (`8x` input -> `~8x` work & allocs, strictly <= 9x!).
+    r23_s = split_gamma_tuples(build_nested_chain(GK[#scaleSmall], GK[#arity23], false)).report;
+    r23_l = split_gamma_tuples(build_nested_chain(GK[#scaleLarge], GK[#arity23], false)).report;
+    v23 = check_scale_verdict(
+        r23_s.work_steps,
+        r23_l.work_steps,
+        r23_s.alloc_units,
+        r23_l.alloc_units,
+        false,
+    );
+    // 2. 64-var high-arity nested chain: depth 16 -> 128 (`~8x` linear scaling!).
+    r64_s = split_gamma_tuples(build_nested_chain(GK[#scaleSmall], GK[#maxArity], false)).report;
+    r64_l = split_gamma_tuples(build_nested_chain(GK[#scaleLarge], GK[#maxArity], false)).report;
+    v64 = check_scale_verdict(
+        r64_s.work_steps,
+        r64_l.work_steps,
+        r64_s.alloc_units,
+        r64_l.alloc_units,
+        false,
+    );
+    // 3. Negative control: quadratic O(N^2) work (64 -> 512 gives 64x > 9x) fails closed!
+    quad_work = (n: int) -> loop i {
+        initial .steps = 0;
+        while i < n;
+        steps' = steps + n;
+    }.steps;
+    v_quad = check_scale_verdict(quad_work(16), quad_work(128), 0, 0, true);
+    // 4. Negative control: unexpected allocation under `#expectZero` fails closed!
+    v_alloc = check_scale_verdict(64, 512, 64, 512, true);
+    r23_s.gammas_split == GK[#scaleSmall]
+        && r64_s.gammas_split == GK[#scaleSmall]
+        && v23 == #pass
+        && v64 == #pass
+        && v_quad == #workLimitExceeded
+        && v_alloc == #unexpectedAllocation
+} test { test_scaling_1x_to_8x_and_negative_controls() -> true }

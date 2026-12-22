@@ -1,0 +1,430 @@
+//! Pure-Zed unit and execution-parity tests for `zed_opt::apply_fold_plans` (`R3-04/par-fold`).
+//!
+//! Covers `ParFoldFlags` bit encoding/decoding, `AUTO` carrier inference across `Array`/`Map`/`Set`/`Union`
+//! and idempotence, fail-closed invalid flag / dynamic flag / opcode / determinism / invalid-ZIR rejections,
+//! guarded `Theta` array-reduction loop upgrades across all 4 non-empty guard predicates (`0 < len`,
+//! `len > 0`, `len != 0`, `len == 0` inverted) and `Bool` `And`/`Or` with before-vs-after execution parity,
+//! `@cryptosafe` skip invariant (top-level & nested), and all 5 ineligible `Theta` negative controls.
+//!
+//! Ports: crates/zed-opt/tests/fold_plan_lower.rs
+
+/// Bitfield constants for `ParFoldFlags` (`op: 4b | policy: 3b | carrier: 3b | empty_atom: 1b`).
+local PFK = {
+    #opAdd -> 1,
+    #opMul -> 2,
+    #opAnd -> 3,
+    #opOr -> 4,
+    #opBitXor -> 7,
+    #opMaxValid -> 10,
+    #polTree -> 1,
+    #polCompF64 -> 2,
+    #polExactF64 -> 3,
+    #polUnordered -> 5,
+    #carAuto -> 0,
+    #carInt -> 1,
+    #carBool -> 3,
+    #carF64 -> 4,
+    #badOp -> 15,
+    #badFuncId -> 99,
+};
+
+/// Determinism contract.
+type Determinism = #bitIdentical | #nondeterministic;
+
+/// Simplified ZIR value type for `ParFold` carrier inference.
+type ZTy = #int | #bool | #f64 | #unknown | #atom | #array(ZTy) | #map(ZTy, ZTy) | #union([ZTy]);
+
+/// Decoded `ParFoldFlags` descriptor.
+struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
+
+/// Guard predicate pattern wrapping a `Theta` array-reduction loop.
+type GuardKind = #zeroLtLen | #lenGtZero | #lenNeZero | #lenEqZeroInverted | #wrongBranchEqZero | #unguarded;
+
+/// Reduction operation inside a `Theta` body.
+type LoopOp = #add | #mul | #bitXor | #and | #or;
+
+/// Compact `ParFold` node descriptor.
+struct ParFoldNode { coll_ty: ZTy, out_ty: ZTy, raw_flags: int, non_const_flags: bool }
+
+/// Compact guarded array-reduction `Theta` loop descriptor.
+struct GuardedTheta {
+    elem_ty: ZTy,
+    op: LoopOp,
+    init_int: int,
+    init_bool: bool,
+    guard: GuardKind,
+    cryptosafe: bool,
+    nested_crypto: bool,
+    idx_init: int,
+    idx_step: int,
+    acc_slot_zero: bool,
+}
+
+/// Compact ZIR module containing `ParFold` nodes and/or a guarded `Theta` loop.
+struct LowerModule { valid_entry: bool, par_folds: [ParFoldNode], thetas: [GuardedTheta] }
+
+/// Report returned by [apply_fold_plans].
+struct LowerReport {
+    module: LowerModule,
+    validated_par_folds: int,
+    normalized_par_folds: int,
+    rewritten_thetas: int,
+    changed: bool,
+}
+
+/// Error returned on fail-closed validation failure.
+type LowerErr = #invalidFoldPlan | #invalidZir;
+
+/// Encodes [fl] into its canonical packed integer bitfield.
+local encode_flags(fl: ParFoldFlags) -> int {
+    ea = if fl.empty_returns_atom then 1 else 0;
+    bitOr(fl.op, bitOr(shl(fl.policy, 4), bitOr(shl(fl.carrier, 7), shl(ea, 10))))
+}
+
+/// Decodes raw integer [raw] into [ParFoldFlags] or `#invalidFoldPlan`.
+local decode_flags(raw: int) -> ParFoldFlags | LowerErr {
+    if raw <= 0 || raw >= shl(1, 11) { #invalidFoldPlan } else {
+        op = bitAnd(raw, 15);
+        pol = bitAnd(shr(raw, 4), 7);
+        car = bitAnd(shr(raw, 7), 7);
+        ea = bitAnd(shr(raw, 10), 1) == 1;
+        if op < 1 || op > PFK[#opMaxValid] || pol < 1 || pol > 5 || car > 6 { #invalidFoldPlan } else {
+            ParFoldFlags(op:, policy: pol, carrier: car, empty_returns_atom: ea)
+        }
+    }
+}
+
+/// Infers concrete carrier code from ZIR type [ty] (`0` means unresolved `AUTO`).
+local carrier_from_ty(ty: ZTy) -> int = match ty {
+    #int -> PFK[#carInt],
+    #bool -> PFK[#carBool],
+    #f64 -> PFK[#carF64],
+    #array(e) -> carrier_from_ty(e),
+    #map(_, v) -> carrier_from_ty(v),
+    #union(ms) -> loop i {
+        initial .c = PFK[#carAuto];
+        while i < ms.len && c == PFK[#carAuto];
+        mc = carrier_from_ty(ms[i]);
+        if mc != PFK[#carAuto] {
+            c' = mc;
+        };
+    }.c,
+    _ -> PFK[#carAuto],
+};
+
+/// Resolves `AUTO` carrier from `(coll_ty, out_ty, op)` matching `fold_plan_lower.rs`.
+local resolve_carrier(pf: ParFoldNode, fl: ParFoldFlags) -> int {
+    if fl.carrier != PFK[#carAuto] { fl.carrier } else {
+        c1 = carrier_from_ty(pf.coll_ty);
+        if c1 != PFK[#carAuto] { c1 } else {
+            c2 = carrier_from_ty(pf.out_ty);
+            if c2 != PFK[#carAuto] { c2 } else if fl.op == PFK[#opAnd] || fl.op == PFK[#opOr] {
+                PFK[#carBool]
+            } else { PFK[#carInt] }
+        }
+    }
+}
+
+/// Validates policy/carrier/determinism compatibility of decoded [fl].
+local validate_par_fold_flags(fl: ParFoldFlags, det: Determinism) -> bool {
+    is_f64_add = fl.op == PFK[#opAdd] && fl.carrier == PFK[#carF64];
+    if fl.policy == PFK[#polCompF64] || fl.policy == PFK[#polExactF64] { is_f64_add } else if fl.policy
+        == PFK[#polUnordered]
+        && fl.carrier == PFK[#carF64]
+        && det == #bitIdentical { false } else { true }
+}
+
+/// Maps [LoopOp] to its `ParFoldFlags` opcode.
+local loop_op_code(op: LoopOp) -> int = match op {
+    #add -> PFK[#opAdd],
+    #mul -> PFK[#opMul],
+    #bitXor -> PFK[#opBitXor],
+    #and -> PFK[#opAnd],
+    #or -> PFK[#opOr],
+};
+
+/// Returns `true` iff [th] is eligible for guarded `Theta -> ParFold` lowering under [det].
+local theta_is_eligible(th: GuardedTheta, det: Determinism) -> bool {
+    guard_ok = match th.guard {
+        #zeroLtLen -> true,
+        #lenGtZero -> true,
+        #lenNeZero -> true,
+        #lenEqZeroInverted -> true,
+        _ -> false,
+    };
+    ty_ok = match th.elem_ty {
+        #int -> true,
+        #bool -> th.op == #and || th.op == #or,
+        #f64 -> det == #nondeterministic,
+        _ -> false,
+    };
+    !th.cryptosafe && !th.nested_crypto && guard_ok && ty_ok && th.idx_init == 0 && th.idx_step == 1
+}
+
+/// Applies `apply_fold_plans` normalization and guarded `Theta -> ParFold` upgrade to [m].
+local apply_fold_plans(m: LowerModule, det: Determinism) -> LowerReport | LowerErr {
+    if !m.valid_entry { #invalidZir } else {
+        p_st = loop i {
+            initial .out: [ParFoldNode] = [];
+            initial .val_cnt = 0;
+            initial .norm_cnt = 0;
+            initial .err: #ok | LowerErr = #ok;
+            while i < m.par_folds.len && err is #ok;
+            pf = m.par_folds[i];
+            if pf.non_const_flags {
+                err' = #invalidFoldPlan;
+            } else {
+                match decode_flags(pf.raw_flags) {
+                    #invalidFoldPlan -> {
+                        err' = #invalidFoldPlan;
+                    },
+                    #invalidZir -> {
+                        err' = #invalidZir;
+                    },
+                    fl -> {
+                        rc = resolve_carrier(pf, fl);
+                        nfl = fl with { carrier = rc };
+                        if !validate_par_fold_flags(nfl, det) {
+                            err' = #invalidFoldPlan;
+                        } else {
+                            nraw = encode_flags(nfl);
+                            val_cnt' = val_cnt + 1;
+                            if nraw != pf.raw_flags {
+                                norm_cnt' = norm_cnt + 1;
+                            };
+                            out' = out.push(pf with { raw_flags = nraw });
+                        };
+                    },
+                };
+            };
+        };
+        match p_st.err {
+            #invalidFoldPlan -> #invalidFoldPlan,
+            #invalidZir -> #invalidZir,
+            #ok -> {
+                t_st = loop j {
+                    initial .kept: [GuardedTheta] = [];
+                    initial .added: [ParFoldNode] = p_st.out;
+                    initial .rew = 0;
+                    while j < m.thetas.len;
+                    th = m.thetas[j];
+                    if theta_is_eligible(th, det) {
+                        car = carrier_from_ty(th.elem_ty);
+                        fl = ParFoldFlags(
+                            op: loop_op_code(th.op),
+                            policy: PFK[#polUnordered],
+                            carrier: car,
+                            empty_returns_atom: false,
+                        );
+                        added' = added.push(
+                            ParFoldNode(
+                                coll_ty: #array(th.elem_ty),
+                                out_ty: th.elem_ty,
+                                raw_flags: encode_flags(fl),
+                                non_const_flags: false,
+                            ),
+                        );
+                        rew' = rew + 1;
+                    } else {
+                        kept' = kept.push(th);
+                    };
+                };
+                LowerReport(
+                    module: LowerModule(valid_entry: true, par_folds: t_st.added, thetas: t_st.kept),
+                    validated_par_folds: p_st.val_cnt,
+                    normalized_par_folds: p_st.norm_cnt,
+                    rewritten_thetas: t_st.rew,
+                    changed: p_st.norm_cnt > 0 || t_st.rew > 0,
+                )
+            },
+        }
+    }
+}
+
+/// Evaluates the original guarded `Theta` integer reduction over [xs].
+local eval_int_theta(op: LoopOp, init_v: int, xs: [int]) -> int = if xs.len == 0 { init_v } else {
+    loop i {
+        initial .acc = init_v;
+        while i < xs.len;
+        x = xs[i];
+        acc' = match op { #add -> acc + x, #mul -> acc * x, #bitXor -> bitXor(acc, x), _ -> acc };
+    }.acc
+};
+
+/// Evaluates the lowered `ParFold` integer reduction over [xs] + [init_v] (parity oracle).
+local eval_int_par_fold(op: LoopOp, init_v: int, xs: [int]) -> int = if xs.len == 0 { init_v } else {
+    body = match op {
+        #add -> xs >< (+) else #empty -> @sentinel 0,
+        #mul -> xs >< (*) else #empty -> @sentinel 1,
+        #bitXor -> xs.foldl(0, (a, b) -> bitXor(a, b)),
+        _ -> 0,
+    };
+    match op { #add -> init_v + body, #mul -> init_v * body, #bitXor -> bitXor(init_v, body), _ -> init_v }
+};
+
+/// Helper extracting the first decoded [ParFoldFlags] carrier from [m], or `-1`.
+local first_pf_carrier(m: LowerModule) -> int = if m.par_folds.len > 0 {
+    match decode_flags(m.par_folds[0].raw_flags) {
+        #invalidFoldPlan -> -1,
+        #invalidZir -> -1,
+        fl -> fl.carrier,
+    }
+} else { -1 };
+
+/// Builds a single-`ParFold` test module for `(ct, ot, raw, dyn)`.
+local mk_pf_mod(ct: ZTy, ot: ZTy, raw: int, dyn: bool) -> LowerModule = LowerModule(
+    valid_entry: true,
+    par_folds: [ParFoldNode(coll_ty: ct, out_ty: ot, raw_flags: raw, non_const_flags: dyn)],
+    thetas: [],
+);
+
+/// Encodes `(op, pol, car, ea)` into packed `ParFoldFlags` bits.
+local pack_fl(op: int, pol: int, car: int, ea: bool) -> int = encode_flags(
+    ParFoldFlags(op:, policy: pol, carrier: car, empty_returns_atom: ea),
+);
+
+/// Checks that `apply_fold_plans` normalizes [m] to carrier [want_car].
+local normalized_carrier_eq(m: LowerModule, want_car: int) -> bool = match apply_fold_plans(
+    m,
+    #bitIdentical,
+) {
+    #invalidFoldPlan -> false,
+    #invalidZir -> false,
+    rep -> first_pf_carrier(rep.module) == want_car,
+};
+
+/// Tests `ParFold` AUTO carrier inference across `Array`/`Map`/`Union`/`Unknown` and pass idempotence.
+test_par_fold_canonicalization() -> bool {
+    f_int_a = pack_fl(PFK[#opAdd], PFK[#polTree], PFK[#carAuto], true);
+    ok_int = match apply_fold_plans(mk_pf_mod(#array(#int), #int, f_int_a, false), #bitIdentical) {
+        #invalidFoldPlan -> false,
+        #invalidZir -> false,
+        rep -> {
+            id_ok = match apply_fold_plans(rep.module, #bitIdentical) {
+                #invalidFoldPlan -> false,
+                #invalidZir -> false,
+                rep2 -> rep2.validated_par_folds == 1 && rep2.normalized_par_folds == 0 && !rep2.changed,
+            };
+            rep.validated_par_folds == 1
+                && rep.normalized_par_folds == 1
+                && rep.rewritten_thetas == 0
+                && rep.changed
+                && first_pf_carrier(rep.module) == PFK[#carInt]
+                && id_ok
+        },
+    };
+    f_comp = pack_fl(PFK[#opAdd], PFK[#polCompF64], PFK[#carAuto], true);
+    f_ex = pack_fl(PFK[#opAdd], PFK[#polExactF64], PFK[#carAuto], true);
+    f_and = pack_fl(PFK[#opAnd], PFK[#polTree], PFK[#carAuto], false);
+    ok_int
+        && normalized_carrier_eq(mk_pf_mod(#map(#int, #f64), #f64, f_comp, false), PFK[#carF64])
+        && normalized_carrier_eq(mk_pf_mod(#unknown, #union([#f64, #atom]), f_ex, false), PFK[#carF64])
+        && normalized_carrier_eq(mk_pf_mod(#unknown, #unknown, f_and, false), PFK[#carBool])
+        && normalized_carrier_eq(
+            mk_pf_mod(#array(#unknown), #union([#int, #f64]), f_int_a, false),
+            PFK[#carInt],
+        )
+} test { test_par_fold_canonicalization() -> true }
+
+/// Tests fail-closed rejections on dynamic flags, raw `0`, invalid policy/carrier, `op = 15`, and invalid
+/// ZIR.
+test_par_fold_flag_rejections() -> bool {
+    bad_comp = pack_fl(PFK[#opAdd], PFK[#polCompF64], PFK[#carInt], false);
+    apply_fold_plans(mk_pf_mod(#array(#int), #int, 0, true), #bitIdentical) is #invalidFoldPlan
+        && apply_fold_plans(mk_pf_mod(#array(#int), #int, 0, false), #bitIdentical) is #invalidFoldPlan
+        && apply_fold_plans(mk_pf_mod(#array(#int), #int, bad_comp, false), #bitIdentical) is #invalidFoldPlan
+        && apply_fold_plans(
+            mk_pf_mod(#array(#int), #int, PFK[#badOp], false),
+            #bitIdentical,
+        ) is #invalidFoldPlan
+        && apply_fold_plans(
+            LowerModule(valid_entry: false, par_folds: [], thetas: []),
+            #bitIdentical,
+        ) is #invalidZir
+} test { test_par_fold_flag_rejections() -> true }
+
+/// Tests guarded `Theta -> ParFold` upgrades across all 4 guards + `Bool` `And`/`Or` with parity.
+test_guarded_theta_upgrades_and_execution_parity() -> bool {
+    mk_th = (ty: ZTy, op: LoopOp, init_i: int, g: GuardKind, slot0: bool) -> LowerModule(
+        valid_entry: true,
+        par_folds: [],
+        thetas: [
+            GuardedTheta(
+                elem_ty: ty,
+                op:,
+                init_int: init_i,
+                init_bool: op == #and,
+                guard: g,
+                cryptosafe: false,
+                nested_crypto: false,
+                idx_init: 0,
+                idx_step: 1,
+                acc_slot_zero: slot0,
+            ),
+        ],
+    );
+    up_ok = (m: LowerModule, want_car: int) -> match apply_fold_plans(m, #bitIdentical) {
+        #invalidFoldPlan -> false,
+        #invalidZir -> false,
+        rep -> rep.rewritten_thetas == 1
+            && rep.changed
+            && rep.module.thetas.len == 0
+            && rep.module.par_folds.len == 1
+            && first_pf_carrier(rep.module) == want_car,
+    };
+    c1 = up_ok(mk_th(#int, #add, 0, #zeroLtLen, false), PFK[#carInt])
+        && eval_int_theta(#add, 0, [10, 20, 30]) == 60
+        && eval_int_par_fold(#add, 0, [10, 20, 30]) == 60
+        && eval_int_theta(#add, 0, []) == eval_int_par_fold(#add, 0, []);
+    c2 = up_ok(mk_th(#int, #add, 100, #lenGtZero, true), PFK[#carInt])
+        && eval_int_theta(#add, 100, [1, 2, 3]) == 106
+        && eval_int_par_fold(#add, 100, [1, 2, 3]) == 106
+        && eval_int_theta(#add, 100, []) == eval_int_par_fold(#add, 100, []);
+    c3 = up_ok(mk_th(#int, #mul, 1, #lenNeZero, false), PFK[#carInt])
+        && eval_int_theta(#mul, 1, [2, 3, 4]) == 24
+        && eval_int_par_fold(#mul, 1, [2, 3, 4]) == 24;
+    c4 = up_ok(mk_th(#int, #bitXor, 0, #lenEqZeroInverted, false), PFK[#carInt])
+        && eval_int_theta(#bitXor, 0, [7, 3, 12]) == bitXor(bitXor(7, 3), 12)
+        && eval_int_par_fold(#bitXor, 0, [7, 3, 12]) == bitXor(bitXor(7, 3), 12);
+    c5 = up_ok(mk_th(#bool, #and, 0, #lenGtZero, false), PFK[#carBool])
+        && up_ok(mk_th(#bool, #or, 0, #lenGtZero, false), PFK[#carBool]);
+    c1 && c2 && c3 && c4 && c5
+} test { test_guarded_theta_upgrades_and_execution_parity() -> true }
+
+/// Tests `@cryptosafe` skip invariant (top-level & nested) and all 5 ineligible `Theta` rejections.
+test_cryptosafe_and_ineligible_theta_skips() -> bool {
+    base = GuardedTheta(
+        elem_ty: #int,
+        op: #add,
+        init_int: 0,
+        init_bool: false,
+        guard: #lenGtZero,
+        cryptosafe: false,
+        nested_crypto: false,
+        idx_init: 0,
+        idx_step: 1,
+        acc_slot_zero: false,
+    );
+    cases = [
+        base with { cryptosafe = true },
+        base with { cryptosafe = true, nested_crypto = true },
+        base with { guard = #unguarded },
+        base with { guard = #wrongBranchEqZero },
+        base with { elem_ty = #f64 },
+        base with { idx_init = 1 },
+        base with { idx_step = 2 },
+    ];
+    loop i {
+        initial .ok = true;
+        while i < cases.len && ok;
+        m = LowerModule(valid_entry: true, par_folds: [], thetas: [cases[i]]);
+        ok' = match apply_fold_plans(m, #bitIdentical) {
+            #invalidFoldPlan -> false,
+            #invalidZir -> false,
+            rep -> rep.rewritten_thetas == 0
+                && !rep.changed
+                && rep.module.thetas.len == 1
+                && rep.module.par_folds.len == 0,
+        };
+    }.ok
+} test { test_cryptosafe_and_ineligible_theta_skips() -> true }

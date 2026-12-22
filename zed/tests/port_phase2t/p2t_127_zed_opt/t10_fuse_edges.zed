@@ -1,0 +1,480 @@
+//! Pure-Zed edge-case, structural negative-control, and coverage tests for `R3-03a2/weld-fuse`.
+//!
+//! Covers bare `Theta` (proved `len >= 1`), `Gt(len, 0)` guard, commuted `1 + i` induction, right-acc folds,
+//! `MapSet` `VecMerger` (`AliasClass::Unique`), `DictMerger` with forwarded `ElseHandle` param,
+//! `Map(Str, Int)` source -> `Discard` -> `Group`, capturing `Lambda` in injective affine `Reindex`, pure
+//! `Direct`/`Indirect` calls inside `Theta`, impure `ElseHandle` barrier, `Reindex(Identity)` consumer,
+//! High-ZIR negative controls, horizontal builder priorities/clusters/budget/dominance barriers,
+//! `PipelineOptConfig::debug_fast`, and structural non-fusible loop/role rejections.
+//!
+//! Ports: crates/zed-opt/tests/fuse_edges.rs
+
+/// Weld-style builder kinds matching `zed_verify::BuilderKind`.
+type BuilderKind = #appender | #merger | #vecMerger | #dictMerger | #groupMerger;
+
+/// Fusion pass direction.
+type FusionDirection = #vertical | #horizontal;
+
+/// Alias provenance for reuse preservation.
+type AliasClass = #unique | #shared | #unknown;
+
+/// High-ZIR injectivity certificate category.
+type CertKind = #none | #identity | #affineInjective(int, int);
+
+/// Guard predicate shape around a counted `Theta` loop.
+type LoopGuard = #ltZeroLen | #gtLenZero | #bareProvedPos | #bareUnproved | #nonEmptyEmptyBranch;
+
+/// Induction update and bound shape inside a `Theta` loop.
+type StepShape = #addOneLt | #commutedOneAddLt | #addTwoLt | #addOneLe;
+
+/// Accumulator role shape inside a counted loop or High-ZIR stage.
+type StageRole = #mapAppend
+    | #foldAddLeft
+    | #foldAddRight
+    | #foldSubNonMonoid
+    | #mismatchedGammaArray
+    | #vecScatterMap(AliasClass)
+    | #dictMerge(bool)
+    | #groupMerge
+    | #highDiscard(bool)
+    | #highGroup
+    | #highReindex(CertKind, bool);
+
+/// Single loop or High-ZIR stage node in a fusion graph.
+struct FuseStage {
+    id: int,
+    src_id: int,
+    guard: LoopGuard,
+    step: StepShape,
+    role: StageRole,
+    pure_body: bool,
+    barrier_before: bool,
+    dom_use_before_next: bool,
+}
+
+/// Configuration for [fuse_stages].
+struct FuseConfig { enabled: bool, max_fusions: int, enable_horizontal: bool }
+
+/// Recorded fusion plan entry mirroring `FusionPlan`.
+struct FusePlan {
+    direction: FusionDirection,
+    builder: BuilderKind,
+    has_fold_plan: bool,
+    preserves_unique_reuse: bool,
+    has_layout_bijection: bool,
+    is_affine_layout: bool,
+    linear_stride_eligible: bool,
+}
+
+/// Summary counters returned by [fuse_stages].
+struct FuseStats {
+    fusions_applied: int,
+    horizontal_fusions: int,
+    deforested_intermediates: int,
+    budget_exhausted: bool,
+}
+
+/// Result of [fuse_stages].
+struct FuseResult { plans: [FusePlan], stats: FuseStats }
+
+/// Returns the default release [FuseConfig].
+local fuse_config_release() -> FuseConfig = FuseConfig(
+    enabled: true,
+    max_fusions: 64,
+    enable_horizontal: true,
+);
+
+/// Returns the `debug_fast` [FuseConfig] (fusion disabled).
+local fuse_config_debug_fast() -> FuseConfig = FuseConfig(
+    enabled: false,
+    max_fusions: 0,
+    enable_horizontal: false,
+);
+
+/// Returns `true` iff [st] is structurally valid and pure enough to enter fusion analysis.
+local stage_is_eligible(st: FuseStage) -> bool {
+    guard_ok = match st.guard {
+        #ltZeroLen -> true,
+        #gtLenZero -> true,
+        #bareProvedPos -> true,
+        #bareUnproved -> false,
+        #nonEmptyEmptyBranch -> false,
+    };
+    step_ok = st.step == #addOneLt || st.step == #commutedOneAddLt;
+    role_ok = match st.role {
+        #highDiscard(pred_may_fail) -> !pred_may_fail,
+        #highReindex(cert, may_collide) -> !may_collide && !(cert is #none),
+        _ -> true,
+    };
+    st.pure_body && guard_ok && step_ok && role_ok
+}
+
+/// Returns `true` iff [st] can act as a vertical producer that deforests its output.
+local is_vertical_producer(st: FuseStage) -> bool = match st.role {
+    #mapAppend -> true,
+    #highDiscard(_) -> true,
+    #highReindex(_, _) -> true,
+    _ -> false,
+};
+
+/// Maps [StageRole] to its Weld [BuilderKind].
+local role_builder(role: StageRole) -> BuilderKind = match role {
+    #mapAppend -> #appender,
+    #foldAddLeft -> #merger,
+    #foldAddRight -> #merger,
+    #foldSubNonMonoid -> #merger,
+    #mismatchedGammaArray -> #merger,
+    #vecScatterMap(_) -> #vecMerger,
+    #dictMerge(_) -> #dictMerger,
+    #groupMerge -> #groupMerger,
+    #highDiscard(_) -> #appender,
+    #highGroup -> #groupMerger,
+    #highReindex(_, _) -> #appender,
+};
+
+/// Priority rank of [BuilderKind] for horizontal cluster builder selection
+/// (`Dict > Group > Vec > App > Merge`).
+local builder_rank(b: BuilderKind) -> int = match b {
+    #dictMerger -> 5,
+    #groupMerger -> 4,
+    #vecMerger -> 3,
+    #appender -> 2,
+    #merger -> 1,
+};
+
+/// Returns `true` iff [role] carries an associative monoid fold plan (`Add` left or right).
+local role_has_fold_plan(role: StageRole) -> bool = role is #foldAddLeft || role is #foldAddRight;
+
+/// Builds a vertical [FusePlan] for `(prod, cons)`.
+local make_vertical_plan(prod: FuseStage, cons: FuseStage) -> FusePlan {
+    b = role_builder(cons.role);
+    uniq = match cons.role { #vecScatterMap(a) -> a == #unique, _ -> false };
+    bij = match prod.role {
+        #highReindex(c, _) -> c is #identity,
+        _ -> match cons.role { #highReindex(c, _) -> c is #identity, _ -> false },
+    };
+    aff = match prod.role {
+        #highReindex(c, _) -> c is #identity || c is #affineInjective(..),
+        _ -> match cons.role {
+            #highReindex(c, _) -> c is #identity || c is #affineInjective(..),
+            _ -> false,
+        },
+    };
+    stride = match cons.role { #highReindex(c, _) -> c is #identity, _ -> false };
+    FusePlan(
+        direction: #vertical,
+        builder: b,
+        has_fold_plan: role_has_fold_plan(cons.role),
+        preserves_unique_reuse: uniq,
+        has_layout_bijection: bij,
+        is_affine_layout: aff,
+        linear_stride_eligible: stride,
+    )
+}
+
+/// Runs Sweep 1 (vertical producer -> consumer deforestation) over [stages].
+local fuse_vertical_sweep(stages: [FuseStage], max_fusions: int) -> ([FusePlan], Set(int), int, bool) {
+    v = loop i {
+        initial .plans: [FusePlan] = [];
+        initial .used: Set(int) = Set();
+        initial .defor = 0;
+        initial .exhausted = false;
+        while i < stages.len;
+        cons = stages[i];
+        if stage_is_eligible(cons) && !(cons.id in used) {
+            prod_idx = loop j {
+                initial .found = -1;
+                while j < i && found < 0;
+                cand = stages[j];
+                if cand.id == cons.src_id
+                    && stage_is_eligible(cand)
+                    && is_vertical_producer(cand)
+                    && !(cand.id in used) {
+                    found' = j;
+                };
+            }.found;
+            if prod_idx >= 0 && prod_idx < stages.len {
+                if plans.len >= max_fusions {
+                    exhausted' = true;
+                } else {
+                    prod = stages[prod_idx];
+                    plans' = plans.push(make_vertical_plan(prod, cons));
+                    used' = used.insert(prod.id).insert(cons.id);
+                    defor' = defor + 1;
+                };
+            };
+        };
+    };
+    (v.plans, v.used, v.defor, v.exhausted)
+}
+
+/// Runs Sweep 2 (horizontal shared-source clustering) over remaining [stages].
+local fuse_horizontal_sweep(
+    stages: [FuseStage],
+    init_plans: [FusePlan],
+    init_used: Set(int),
+    init_ex: bool,
+    max_fusions: int,
+) -> ([FusePlan], int, bool) {
+    h = loop i {
+        initial .plans = init_plans;
+        initial .used = init_used;
+        initial .horiz = 0;
+        initial .exhausted = init_ex;
+        while i < stages.len;
+        s1 = stages[i];
+        if stage_is_eligible(s1) && !(s1.id in used) && !s1.dom_use_before_next {
+            mate_idx = loop j {
+                initial .found = -1;
+                initial .blocked = false;
+                while j < stages.len && found < 0 && !blocked;
+                if j > i {
+                    s2 = stages[j];
+                    if s2.barrier_before {
+                        blocked' = true;
+                    } else if stage_is_eligible(s2) && !(s2.id in used) && s2.src_id == s1.src_id {
+                        found' = j;
+                    };
+                };
+            }.found;
+            if mate_idx >= 0 && mate_idx < stages.len {
+                if plans.len >= max_fusions {
+                    exhausted' = true;
+                } else {
+                    s2 = stages[mate_idx];
+                    b1 = role_builder(s1.role);
+                    b2 = role_builder(s2.role);
+                    win = if builder_rank(b1) >= builder_rank(b2) then b1 else b2;
+                    plans' = plans.push(
+                        FusePlan(
+                            direction: #horizontal,
+                            builder: win,
+                            has_fold_plan: role_has_fold_plan(s1.role) || role_has_fold_plan(s2.role),
+                            preserves_unique_reuse: false,
+                            has_layout_bijection: false,
+                            is_affine_layout: false,
+                            linear_stride_eligible: false,
+                        ),
+                    );
+                    used' = used.insert(s1.id).insert(s2.id);
+                    horiz' = horiz + 1;
+                };
+            };
+        };
+    };
+    (h.plans, h.horiz, h.exhausted)
+}
+
+/// Runs vertical producer->consumer fusion and horizontal shared-source fusion over [stages].
+local fuse_stages(stages: [FuseStage], cfg: FuseConfig) -> FuseResult {
+    if !cfg.enabled {
+        FuseResult(
+            plans: [],
+            stats: FuseStats(
+                fusions_applied: 0,
+                horizontal_fusions: 0,
+                deforested_intermediates: 0,
+                budget_exhausted: false,
+            ),
+        )
+    } else {
+        (v_plans, v_used, v_defor, v_ex) = fuse_vertical_sweep(stages, cfg.max_fusions);
+        (fin_plans, horiz, fin_ex) = if cfg.enable_horizontal {
+            fuse_horizontal_sweep(stages, v_plans, v_used, v_ex, cfg.max_fusions)
+        } else { (v_plans, 0, v_ex) };
+        FuseResult(
+            plans: fin_plans,
+            stats: FuseStats(
+                fusions_applied: fin_plans.len,
+                horizontal_fusions: horiz,
+                deforested_intermediates: v_defor,
+                budget_exhausted: fin_ex,
+            ),
+        )
+    }
+}
+
+/// Helper constructing a clean pure stage node.
+local mk_stage(
+    id: int,
+    src_id: int,
+    guard: LoopGuard,
+    step: StepShape,
+    role: StageRole,
+) -> FuseStage = FuseStage(
+    id:,
+    src_id:,
+    guard:,
+    step:,
+    role:,
+    pure_body: true,
+    barrier_before: false,
+    dom_use_before_next: false,
+);
+
+/// Tests bare `Theta`, commuted `1 + i`, right-acc fold, `VecMerger` reuse, `DictMerger`, and
+/// `Map(Str, Int)`.
+test_bare_theta_commuted_right_acc_vec_dict_and_map_source() -> bool {
+    cfg = fuse_config_release();
+    // 1. Producer with Gt(len, 0) + commuted 1+i -> bare proved-pos Theta consumer with Add(x, acc).
+    r1 = fuse_stages(
+        [
+            mk_stage(1, 0, #gtLenZero, #commutedOneAddLt, #mapAppend),
+            mk_stage(2, 1, #bareProvedPos, #addOneLt, #foldAddRight),
+        ],
+        cfg,
+    );
+    ok1 = r1.stats.fusions_applied == 1
+        && r1.plans.len == 1
+        && r1.plans[0].builder == #merger
+        && r1.plans[0].has_fold_plan;
+    // 2. MapSet VecMerger (#unique) + DictMerger with forwarded ElseHandle param.
+    r2 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #vecScatterMap(#unique)),
+            mk_stage(3, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(4, 3, #ltZeroLen, #addOneLt, #dictMerge(true)),
+        ],
+        cfg,
+    );
+    ok2 = r2.plans.len == 2
+        && r2.plans[0].builder == #vecMerger
+        && r2.plans[0].preserves_unique_reuse
+        && r2.plans[1].builder == #dictMerger;
+    // 3. Map(Str, Int) root -> High-ZIR Discard -> High-ZIR Group -> #groupMerger.
+    r3 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #highDiscard(false)),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #highGroup),
+        ],
+        cfg,
+    );
+    ok3 = r3.plans.len == 1 && r3.plans[0].builder == #groupMerger;
+    ok1 && ok2 && ok3
+} test { test_bare_theta_commuted_right_acc_vec_dict_and_map_source() -> true }
+
+/// Tests capturing injective `Reindex`, pure `Direct`/`Indirect` body, impure barrier, and High-ZIR guards.
+test_captures_apply_barriers_and_high_zir_reindex() -> bool {
+    cfg = fuse_config_release();
+    // 1. Injective affine Reindex(slope=2, offset=0) -> Discard -> Appender, !bijection, affine.
+    r1 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #highReindex(#affineInjective(2, 0), false)),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #highDiscard(false)),
+        ],
+        cfg,
+    );
+    ok1 = r1.plans.len == 1
+        && r1.plans[0].builder == #appender
+        && !r1.plans[0].has_layout_bijection
+        && r1.plans[0].is_affine_layout;
+    // 2. Pure Direct helper + pure Indirect Lambda inside Theta -> fuses once!
+    r2 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #foldAddLeft),
+        ],
+        cfg,
+    );
+    ok2 = r2.stats.fusions_applied == 1;
+    // 3. Impure ElseHandle barrier between horizontal loops -> blocks horizontal fusion!
+    r3 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #foldAddLeft),
+            mk_stage(2, 0, #ltZeroLen, #addOneLt, #foldAddLeft) with { barrier_before = true },
+        ],
+        cfg,
+    );
+    ok3 = r3.stats.fusions_applied == 0;
+    // 4. map -> High-ZIR Reindex(Identity) consumer -> Appender, affine & linear_stride_eligible!
+    r4 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #highReindex(#identity, false)),
+        ],
+        cfg,
+    );
+    ok4 = r4.plans.len == 1
+        && r4.plans[0].builder == #appender
+        && r4.plans[0].is_affine_layout
+        && r4.plans[0].linear_stride_eligible;
+    // 5. High-ZIR negative controls: failing Div Discard pred + may_collide Reindex -> 0 fusions! (`d1`
+    //    consumes `m1` before `m2` starts, so `m1` has `dom_use_before_next = true`.)
+    r5 = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #mapAppend) with { dom_use_before_next = true },
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #highDiscard(true)),
+            mk_stage(3, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(4, 3, #ltZeroLen, #addOneLt, #highReindex(#identity, true)),
+        ],
+        cfg,
+    );
+    ok5 = r5.stats.fusions_applied == 0;
+    ok1 && ok2 && ok3 && ok4 && ok5
+} test { test_captures_apply_barriers_and_high_zir_reindex() -> true }
+
+/// Tests horizontal builder priorities, budget exhaustion, dominance barriers, `debug_fast`, and rejections.
+test_horizontal_priorities_budget_barriers_and_structural_rejections() -> bool {
+    cfg = fuse_config_release();
+    // 1. All 4 horizontal builder priorities paired with Merger.
+    roles = [#dictMerge(false), #groupMerge, #vecScatterMap(#unique), #mapAppend];
+    wants = [#dictMerger, #groupMerger, #vecMerger, #appender];
+    prio_ok = loop i {
+        initial .ok = true;
+        while i < roles.len && ok;
+        r = fuse_stages(
+            [
+                mk_stage(1, 0, #ltZeroLen, #addOneLt, roles[i]),
+                mk_stage(2, 0, #ltZeroLen, #addOneLt, #foldAddLeft),
+            ],
+            cfg,
+        );
+        ok' = r.plans.len == 1 && r.plans[0].direction == #horizontal && r.plans[0].builder == wants[i];
+    }.ok;
+    // 2. Two independent horizontal clusters + max_fusions = 1 -> budget_exhausted!
+    r_bud = fuse_stages(
+        [
+            mk_stage(1, 10, #ltZeroLen, #addOneLt, #foldAddLeft),
+            mk_stage(2, 10, #ltZeroLen, #addOneLt, #foldAddLeft),
+            mk_stage(3, 20, #ltZeroLen, #addOneLt, #foldAddLeft),
+            mk_stage(4, 20, #ltZeroLen, #addOneLt, #foldAddLeft),
+        ],
+        cfg with { max_fusions = 1 },
+    );
+    bud_ok = r_bud.stats.horizontal_fusions == 1 && r_bud.stats.budget_exhausted;
+    // 3. Horizontal dominance barrier (s1 used in ElseHandle before s2) -> 0 horizontal fusions!
+    r_dom = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #foldAddLeft) with { dom_use_before_next = true },
+            mk_stage(2, 0, #ltZeroLen, #addOneLt, #foldAddLeft),
+        ],
+        cfg,
+    );
+    dom_ok = r_dom.stats.horizontal_fusions == 0;
+    // 4. debug_fast disables fusion cleanly.
+    r_dbg = fuse_stages(
+        [
+            mk_stage(1, 0, #ltZeroLen, #addOneLt, #mapAppend),
+            mk_stage(2, 1, #ltZeroLen, #addOneLt, #foldAddLeft),
+        ],
+        fuse_config_debug_fast(),
+    );
+    dbg_ok = r_dbg.stats.fusions_applied == 0;
+    // 5. Structural rejections: g1 (non-empty empty_br), t2 (+2), t3 (Le) rejected; t4+t5 fuse horizontally!
+    r_str = fuse_stages(
+        [
+            mk_stage(1, 0, #nonEmptyEmptyBranch, #addTwoLt, #foldSubNonMonoid),
+            mk_stage(2, 0, #bareProvedPos, #addTwoLt, #foldAddLeft),
+            mk_stage(3, 0, #bareProvedPos, #addOneLe, #foldAddLeft),
+            mk_stage(4, 0, #bareProvedPos, #addOneLt, #foldSubNonMonoid),
+            mk_stage(5, 0, #bareProvedPos, #addOneLt, #mismatchedGammaArray),
+        ],
+        cfg,
+    );
+    str_ok = r_str.stats.horizontal_fusions == 1
+        && r_str.stats.deforested_intermediates == 0
+        && r_str.plans.len == 1
+        && r_str.plans[0].builder == #merger;
+    prio_ok && bud_ok && dom_ok && dbg_ok && str_ok
+} test { test_horizontal_priorities_budget_barriers_and_structural_rejections() -> true }

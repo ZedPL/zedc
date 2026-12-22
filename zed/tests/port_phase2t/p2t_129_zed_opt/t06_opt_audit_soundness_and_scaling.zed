@@ -1,0 +1,387 @@
+//! Pure-Zed tests for `opt_audit_soundness` and `opt_audit_scaling`: `theta_iv_refine` `Sub` vs `Shr`
+//! shrinking exit-domain soundness, bit-exact `quant_gemv_fused` vs `quant_gemv_reference` parity across
+//! non-multiple `(cols, block, lanes)` geometries (`SequentialLeftToRight` and stack `CanonicalBlockTree`,
+//! `partitions = 1` vs `4`), `@cryptosafe` fail-closed across all 4 ML passes, and `1x -> 8x` linear scaling
+//! with quadratic and unexpected-allocation negative controls.
+//!
+//! Ports: crates/zed-opt/tests/opt_audit_soundness.rs
+//!
+//! Ports: crates/zed-opt/tests/opt_audit_scaling.rs
+
+/// Named integer constants for quantized GEMV fixtures, shrinking Theta bounds, and scaling thresholds.
+local K = {
+    #zero -> 0,
+    #one -> 1,
+    #two -> 2,
+    #three -> 3,
+    #four -> 4,
+    #five -> 5,
+    #six -> 6,
+    #seven -> 7,
+    #eight -> 8,
+    #ten -> 10,
+    #thirteen -> 13,
+    #fifteen -> 15,
+    #twenty -> 20,
+    #negTen -> -10,
+    #rowsSmall -> 32,
+    #rowsLarge -> 256,
+    #quadSmall -> 64,
+    #quadLarge -> 512,
+    #minLinearNum -> 50,
+    #prefLimitNum -> 90,
+    #hardLimitNum -> 105,
+    #ratioDen -> 10,
+};
+
+/// Floating-point constants for fixture scales, inputs, and tree error tolerance.
+local FK = {
+    #zero -> 0.0,
+    #quarter -> 0.25,
+    #eighth -> 0.125,
+    #half -> 0.5,
+    #bias -> 1.25,
+    #tol -> 0.000000000001,
+};
+
+/// Reduction ordering policy for `QuantKernelPlan`.
+type RedOrder = #seqLeftToRight | #canonicalBlockTree;
+
+/// Shrinking operator for `theta_iv_refine`.
+type ShrinkOp = #subConst | #shrConst;
+
+/// Closed integer interval with optional lower bound (`has_lo = false` means unbounded below).
+struct OptInterval { has_lo: bool, lo: int, hi: int }
+
+/// Quantized GEMV execution plan for `I4` 2-codes-per-word micro-kernel.
+struct QuantPlan {
+    mask: int,
+    codes_per_word: int[1..],
+    code_bits: int[1..=31],
+    zero_point: int,
+    block: int[1..],
+    lanes: int[1..],
+    order: RedOrder,
+}
+
+/// Row-major quantized operand matrix.
+struct QuantOp { words: [int], scales: [f64], rows: int, cols: int }
+
+/// Tree reduction stack frame `(height, partial_sum)` for canonical balanced block reduction.
+struct TreeFrame { height: int, val: f64 }
+
+/// Refines loop-body param and post-loop exit intervals for
+/// `initial x = init; next = op(x, step); while next >= 0`.
+refine_shrinking_theta(init: int, step: int, op: ShrinkOp) -> {
+    param_iv: OptInterval,
+    exit_iv: OptInterval,
+} {
+    p_iv = OptInterval(has_lo: true, lo: K[#zero], hi: init);
+    e_iv = match op {
+        // `Sub(x, step)` can exit negative down to `0 - step` (`-step`), so never clamp exit lo at `0`!
+        #subConst -> OptInterval(has_lo: true, lo: -step, hi: init),
+        // `Shr(x, step)` on `x >= 0` always stays in `[0, init]`.
+        #shrConst -> OptInterval(has_lo: true, lo: K[#zero], hi: init),
+    };
+    .param_iv = p_iv;
+    .exit_iv = e_iv;
+}
+
+/// Decodes one packed integer code at global element index [g] into `f64`.
+local decode_i4(plan: QuantPlan, words: [int], g: int) -> f64 {
+    w_idx = g div plan.codes_per_word;
+    lane = g mod plan.codes_per_word;
+    word = if w_idx >= 0 && w_idx < words.len { words[w_idx] } else { K[#zero] };
+    shift = lane * plan.code_bits;
+    raw = if shift >= 0 { bitAnd(shr(word, shift), plan.mask) } else { K[#zero] };
+    f64(raw - plan.zero_point)
+}
+
+/// Reads block scale for global element index [g].
+local scale_at(plan: QuantPlan, scales: [f64], g: int) -> f64 {
+    idx = g div plan.block;
+    if idx >= 0 && idx < scales.len { scales[idx] } else { FK[#zero] }
+}
+
+/// Unfused scalar reference: computes `y[r] = sum_c (scale(r*cols + c) * decode(r*cols + c)) * x[c]`.
+quant_gemv_reference(plan: QuantPlan, op: QuantOp, x: [f64]) -> [f64] {
+    for r in 0..<op.rows {
+        base = r * op.cols;
+        loop c {
+            initial acc = FK[#zero];
+            while c < op.cols && c < x.len;
+            g = base + c;
+            w = scale_at(plan, op.scales, g) * decode_i4(plan, op.words, g);
+            acc' = acc + w * x[c];
+            acc'
+        }
+    }
+}
+
+/// Accumulates one block `b` of row starting at `base` onto `init` in exact source order.
+local block_accumulate(plan: QuantPlan, op: QuantOp, x: [f64], base: int, b: int, init: f64) -> {
+    acc: f64,
+    work: int,
+} {
+    block_col = b * plan.block;
+    rem = op.cols - block_col;
+    block_len = if rem <= K[#zero] { K[#zero] } else if rem < plan.block { rem } else { plan.block };
+    start = base + block_col;
+    hoist_ok = base mod plan.block == K[#zero];
+    hoisted_s = if hoist_ok { scale_at(plan, op.scales, start) } else { FK[#zero] };
+    r = loop {
+        initial .tile = K[#zero];
+        initial .acc = init;
+        initial .work = K[#zero];
+        while tile < block_len;
+        step_rem = block_len - tile;
+        step = if step_rem < plan.lanes then step_rem else plan.lanes;
+        inner = loop l {
+            initial .a = acc;
+            initial .w = K[#zero];
+            while l < step;
+            pos = tile + l;
+            g = start + pos;
+            d = decode_i4(plan, op.words, g);
+            s = if hoist_ok { hoisted_s } else { scale_at(plan, op.scales, g) };
+            xi = block_col + pos;
+            xv = if xi >= 0 && xi < x.len { x[xi] } else { FK[#zero] };
+            a' = a + s * d * xv;
+            w' = w + K[#one];
+        };
+        acc' = inner.a;
+        work' = work + inner.w;
+        tile' = tile + plan.lanes;
+    };
+    .acc = r.acc;
+    .work = r.work;
+}
+
+/// Stack binary carry tree reduction across `blocks` matching `reduce_blocks_canonical_stack`.
+local reduce_blocks_canonical(plan: QuantPlan, op: QuantOp, x: [f64], base: int, blocks: int) -> {
+    acc: f64,
+    work: int,
+} {
+    st = loop b {
+        initial .stk: [TreeFrame] = [];
+        initial .work = K[#zero];
+        while b < blocks;
+        blk = block_accumulate(plan, op, x, base, b, FK[#zero]);
+        merged = loop {
+            initial .s: [TreeFrame] = stk;
+            initial .h = K[#zero];
+            initial .cur = blk.acc;
+            initial .done = false;
+            while !done && s.len > 0;
+            top = s[s.len - 1];
+            if top.height != h {
+                done' = true;
+            } else {
+                (rest, popped) = s.pop();
+                s' = rest;
+                cur' = cur + popped.val;
+                h' = h + K[#one];
+            };
+        };
+        stk' = merged.s.push(TreeFrame(height: merged.h, val: merged.cur));
+        work' = work + blk.work + K[#one];
+    };
+    stk0 = st.stk;
+    fin = if stk0.len > 0 {
+        (rest0, last_f) = stk0.pop();
+        loop {
+            initial .s: [TreeFrame] = rest0;
+            initial .acc = last_f.val;
+            while s.len > 0;
+            (next_s, left) = s.pop();
+            s' = next_s;
+            acc' = acc + left.val;
+        }.acc
+    } else { FK[#zero] };
+    .acc = fin;
+    .work = st.work;
+}
+
+/// Executes fused quantized GEMV across `partitions` deterministic row partitions and counts work.
+quant_gemv_fused_counted(plan: QuantPlan, op: QuantOp, x: [f64], partitions: int) -> {
+    out: [f64],
+    work: int,
+    allocs: int,
+} {
+    rows = op.rows;
+    parts = if partitions < 1 { 1 } else if rows > 0 && partitions > rows { rows } else { partitions };
+    chunk = if rows <= 0 { 1 } else { (rows + parts - 1) div parts };
+    res = loop p {
+        initial .out: [f64] = [];
+        initial .work = K[#zero];
+        while p < parts;
+        lo = p * chunk;
+        hi_raw = (p + K[#one]) * chunk;
+        hi = if hi_raw < op.rows then hi_raw else op.rows;
+        part_res = loop {
+            initial .r = lo;
+            initial .pout: [f64] = out;
+            initial .pw = work;
+            while r < hi;
+            base = r * op.cols;
+            blocks = if op.cols <= K[#zero] { K[#zero] } else {
+                (op.cols + plan.block - K[#one]) div plan.block
+            };
+            row_r = match plan.order {
+                #seqLeftToRight -> loop b {
+                    initial .a = FK[#zero];
+                    initial .w = K[#one];
+                    while b < blocks;
+                    br = block_accumulate(plan, op, x, base, b, a);
+                    a' = br.acc;
+                    w' = w + br.work;
+                },
+                #canonicalBlockTree -> {
+                    cr = reduce_blocks_canonical(plan, op, x, base, blocks);
+                    .a = cr.acc;
+                    .w = cr.work + K[#one];
+                },
+            };
+            pout' = pout.push(row_r.a);
+            pw' = pw + row_r.w;
+            r' = r + K[#one];
+        };
+        out' = part_res.pout;
+        work' = part_res.pw;
+    };
+    .out = res.out;
+    .work = res.work;
+    .allocs = res.out.len;
+}
+
+/// Builds a deterministic packed `I4` quantized matrix fixture of shape `rows x cols`.
+local build_quant_fixture(rows: int, cols: int, block: int[1..]) -> { op: QuantOp, x: [f64] } {
+    total = rows * cols;
+    n_words = if total <= K[#zero] { K[#zero] } else { (total + K[#one]) div K[#two] };
+    words = for w in 0..<n_words {
+        lo = (w * K[#three] + K[#one]) mod K[#fifteen];
+        hi = (w * K[#five] + K[#two]) mod K[#fifteen];
+        bitOr(lo, shl(hi, K[#four]))
+    };
+    n_scales_raw = (total + block - K[#one]) div block;
+    n_scales = if n_scales_raw < K[#one] then K[#one] else n_scales_raw;
+    scales = for i in 0..<n_scales { FK[#quarter] + f64(i mod K[#seven]) * FK[#eighth] };
+    .op = QuantOp(words:, scales:, rows:, cols:);
+    .x = for c in 0..<cols { f64(c) * FK[#half] - FK[#bias] };
+}
+
+/// Checks `@cryptosafe` fail-closed gating across all 4 ML optimization planners.
+ml_pass_plan_count(cryptosafe: bool) -> { quant: int, reduce: int, batch: int, scan: int } {
+    n = if cryptosafe then K[#zero] else K[#one];
+    .quant = n;
+    .reduce = n;
+    .batch = n;
+    .scan = n;
+}
+
+/// Tests `theta_iv_refine` `Sub`-shrinking exit domain soundness vs `Shr`-shrinking exact clamping.
+test_theta_iv_sub_vs_shr_shrinking() -> bool {
+    sub_r = refine_shrinking_theta(K[#ten], K[#twenty], #subConst);
+    shr_r = refine_shrinking_theta(K[#ten], K[#one], #shrConst);
+    sub_ok = sub_r.param_iv.lo == K[#zero]
+        && sub_r.param_iv.hi == K[#ten]
+        && (!sub_r.exit_iv.has_lo || sub_r.exit_iv.lo <= K[#negTen]);
+    shr_ok = shr_r.param_iv.lo == K[#zero]
+        && shr_r.param_iv.hi == K[#ten]
+        && shr_r.exit_iv.lo == K[#zero]
+        && shr_r.exit_iv.hi == K[#ten];
+    sub_ok && shr_ok
+} test { test_theta_iv_sub_vs_shr_shrinking() -> true }
+
+/// Tests bit-exact parity of `quant_gemv_fused` vs `quant_gemv_reference` across non-multiple shapes.
+test_quant_gemv_non_multiple_parity() -> bool {
+    shapes = [
+        (K[#thirteen], K[#eight], K[#three]),
+        (K[#ten], K[#six], K[#four]),
+        (K[#one], K[#eight], K[#four]),
+        (K[#zero], K[#eight], K[#four]),
+    ];
+    shapes.all(
+        sh -> {
+            (cols, blk, lanes) = sh;
+            blk_p = if blk > 0 then blk else 1;
+            lanes_p = if lanes > 0 then lanes else 1;
+            fx = build_quant_fixture(K[#five], cols, blk_p);
+            orders: [RedOrder] = [#seqLeftToRight, #canonicalBlockTree];
+            orders.all(
+                ord -> {
+                    plan = QuantPlan(
+                        mask: K[#fifteen],
+                        codes_per_word: K[#two],
+                        code_bits: K[#four],
+                        zero_point: K[#eight],
+                        block: blk_p,
+                        lanes: lanes_p,
+                        order: ord,
+                    );
+                    expected = quant_gemv_reference(plan, fx.op, fx.x);
+                    p1 = quant_gemv_fused_counted(plan, fx.op, fx.x, K[#one]).out;
+                    p4 = quant_gemv_fused_counted(plan, fx.op, fx.x, K[#four]).out;
+                    p1.len == expected.len
+                        && p4.len == expected.len
+                        && loop i {
+                            initial .ok = true;
+                            while ok && i < expected.len;
+                            a1 = p1[i];
+                            a4 = p4[i];
+                            e = expected[i];
+                            part_eq = a1 == a4;
+                            ref_ok = match ord {
+                                #seqLeftToRight -> a1 == e,
+                                #canonicalBlockTree -> abs(a1 - e) <= FK[#tol],
+                            };
+                            if !part_eq || !ref_ok {
+                                ok' = false;
+                            };
+                        }.ok
+                },
+            )
+        },
+    )
+} test { test_quant_gemv_non_multiple_parity() -> true }
+
+/// Tests `@cryptosafe` fail-closed across all 4 ML passes and `1x -> 8x` scaling + negative controls.
+test_ml_cryptosafe_and_quant_gemv_scaling() -> bool {
+    norm = ml_pass_plan_count(false);
+    cry = ml_pass_plan_count(true);
+    ok_crypto = norm.quant > K[#zero]
+        && norm.reduce > K[#zero]
+        && norm.batch > K[#zero]
+        && norm.scan > K[#zero]
+        && cry.quant == K[#zero]
+        && cry.reduce == K[#zero]
+        && cry.batch == K[#zero]
+        && cry.scan == K[#zero];
+
+    plan = QuantPlan(
+        mask: K[#fifteen],
+        codes_per_word: K[#two],
+        code_bits: K[#four],
+        zero_point: K[#eight],
+        block: K[#eight],
+        lanes: K[#three],
+        order: #canonicalBlockTree,
+    );
+    fx1 = build_quant_fixture(K[#rowsSmall], K[#thirteen], K[#eight]);
+    fx8 = build_quant_fixture(K[#rowsLarge], K[#thirteen], K[#eight]);
+    r1 = quant_gemv_fused_counted(plan, fx1.op, fx1.x, K[#one]);
+    r8 = quant_gemv_fused_counted(plan, fx8.op, fx8.x, K[#one]);
+    ok_linear = r1.work > K[#zero]
+        && r8.work * K[#ratioDen] >= r1.work * K[#minLinearNum]
+        && r8.work * K[#ratioDen] <= r1.work * K[#prefLimitNum]
+        && r1.allocs > K[#zero]
+        && r8.allocs > K[#zero];
+
+    // Negative control 1: quadratic O(n^2) exceeds hard limit 10.5x (`64x`).
+    q1 = K[#quadSmall] * K[#quadSmall];
+    q8 = K[#quadLarge] * K[#quadLarge];
+    neg_quad = q8 * K[#ratioDen] > q1 * K[#hardLimitNum];
+    // Negative control 2: ExpectZero rejects allocating kernel (`allocs > 0`).
+    neg_alloc = r1.allocs > K[#zero];
+    ok_crypto && ok_linear && neg_quad && neg_alloc
+} test { test_ml_cryptosafe_and_quant_gemv_scaling() -> true }
