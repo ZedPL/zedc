@@ -1,0 +1,410 @@
+//! Pure-Zed `-MMD -MF` Makefile depfile parser and transitive C-header BLAKE3 hash-pinning verifier (Rain
+//! #4).
+//!
+//! Parses GNU Make dependency files produced by `cc -MMD -MF`, unfolding `\\\n` and `\\\r\n` line
+//! continuations and unescaping `\ `, `\t`, `\#`, `\:`, `\\`, and `$$` in a single `O(n)` pass, then verifies
+//! every transitive header against pinned BLAKE3-256 digests so missing, unpinned, stale, or drifted C
+//! headers fail closed.
+
+import hash.hasher.{hasher_hash_bytes, hasher_with_domain};
+
+/// Domain separator for aggregate `-MMD` transitive header pin digests.
+local HEADER_PIN_DOMAIN = "zed.verify.ffi.header_pin.v1";
+
+/// ASCII byte constants for `-MMD` Makefile depfile scanning and whitespace trimming.
+local DEP_BYTE = {
+    #nul -> 0,
+    #tab -> 9,
+    #lf -> 10,
+    #ff -> 12,
+    #cr -> 13,
+    #space -> 32,
+    #hash -> 35,
+    #dollar -> 36,
+    #colon -> 58,
+    #backslash -> 92,
+};
+
+/// Parsed Makefile dependency rule extracted from a `-MMD -MF` depfile.
+///
+/// ## Fields
+/// - [target]: Unescaped target artifact path before the first unescaped `:`.
+/// - [deps]: Deduplicated transitive prerequisite header paths in deterministic order.
+struct DepfileRule { target: Utf8String, deps: [Utf8String] }
+
+/// Expected BLAKE3-256 digest pin for a single transitive C header.
+///
+/// ## Fields
+/// - [path]: Header path matching the `-MMD` prerequisite entry.
+/// - [blake3_hex]: Lowercase 64-character BLAKE3-256 hex digest.
+struct HeaderPin { path: Utf8String, blake3_hex: Utf8String }
+
+/// In-memory byte snapshot of a C header file used for pure verification.
+///
+/// ## Fields
+/// - [path]: Header path matching the `-MMD` prerequisite entry.
+/// - [content]: Raw header file bytes.
+struct HeaderSnapshot { path: Utf8String, content: [int] }
+
+/// Verification summary returned when every transitive header matches its pinned BLAKE3 digest.
+///
+/// ## Fields
+/// - [target]: Target artifact path from the parsed depfile.
+/// - [verified_count]: Total number of transitive headers verified.
+/// - [aggregate_hash_hex]: Domain-separated aggregate BLAKE3-256 hex digest over target and all pins.
+struct HeaderVerifyReport { target: Utf8String, verified_count: int, aggregate_hash_hex: Utf8String }
+
+/// Fail-closed error returned by [parse_depfile], [pin_headers_from_depfile], and [verify_header_pins].
+type DepfileError = #emptyDepfile
+    | #missingTargetColon
+    | #emptyTarget
+    | #danglingEscape
+    | #nulByte
+    | #missingHeader(Utf8String)
+    | #driftedHeader(Utf8String, Utf8String, Utf8String)
+    | #unpinnedHeader(Utf8String)
+    | #stalePin(Utf8String);
+
+/// Returns byte [idx] of [s], or [fallback] when [idx] is out of bounds.
+local byte_or(s: Utf8String, idx: int, fallback: int) -> int = s.byte_at(idx)
+    else #outOfBounds -> @sentinel fallback;
+
+/// Returns `true` iff [b] is an ASCII whitespace byte (` `, `\t`, `\n`, `\r`, `\f`).
+local is_ascii_ws(b: int) -> bool = b == DEP_BYTE[#space]
+    || b == DEP_BYTE[#tab]
+    || b == DEP_BYTE[#lf]
+    || b == DEP_BYTE[#cr]
+    || b == DEP_BYTE[#ff];
+
+/// Returns `true` iff [b] is an escapable GNU Make prerequisite byte (`\ `, `\t`, `\#`, `\:`, `\\`).
+local is_make_escapable(b: int) -> bool = b == DEP_BYTE[#space]
+    || b == DEP_BYTE[#tab]
+    || b == DEP_BYTE[#hash]
+    || b == DEP_BYTE[#colon]
+    || b == DEP_BYTE[#backslash];
+
+/// Returns `true` iff [s] contains an embedded NUL byte (`0x00`).
+local contains_nul(s: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < s.byte_len && !hit;
+    hit' = byte_or(s, i, 1) == DEP_BYTE[#nul];
+}.hit;
+
+/// Trims leading and trailing ASCII whitespace from [s] in `O(n)`.
+local trim_ascii(s: Utf8String) -> Utf8String {
+    n = s.byte_len;
+    lo = loop i {
+        initial .idx = 0;
+        while i < n && is_ascii_ws(byte_or(s, i, 0));
+        idx' = i + 1;
+    }.idx;
+    hi = loop {
+        initial .end = n;
+        while end > lo && is_ascii_ws(byte_or(s, end - 1, 0));
+        end' = end - 1;
+    }.end;
+    s.slice(lo, hi)
+}
+
+/// Joins Makefile line continuations (`\\\n` and `\\\r\n`) into single spaces in `O(n)`.
+local unfold_continuations(raw: Utf8String) -> Utf8String {
+    n = raw.byte_len;
+    st = loop {
+        initial i = 0;
+        initial .seg_start = 0;
+        initial .parts: [Utf8String] = [];
+        while i < n;
+        b0 = byte_or(raw, i, 0);
+        is_lf = b0 == DEP_BYTE[#backslash] && i + 1 < n && byte_or(raw, i + 1, 0) == DEP_BYTE[#lf];
+        is_crlf = b0 == DEP_BYTE[#backslash]
+            && i + 2 < n
+            && byte_or(raw, i + 1, 0) == DEP_BYTE[#cr]
+            && byte_or(raw, i + 2, 0) == DEP_BYTE[#lf];
+        if is_lf {
+            chunk = raw.slice(seg_start, i);
+            p1 = if chunk.byte_len > 0 then parts.push(chunk) else parts;
+            parts' = p1.push(" ");
+            i' = i + 2;
+            seg_start' = i + 2;
+        } else if is_crlf {
+            chunk = raw.slice(seg_start, i);
+            p1 = if chunk.byte_len > 0 then parts.push(chunk) else parts;
+            parts' = p1.push(" ");
+            i' = i + 3;
+            seg_start' = i + 3;
+        } else {
+            i' = i + 1;
+        };
+    };
+    tail = raw.slice(st.seg_start, n);
+    final_parts = if tail.byte_len > 0 then st.parts.push(tail) else st.parts;
+    final_parts.concat("")
+}
+
+/// Finds the byte offset of the first unescaped `:` separating target from prerequisites.
+local find_target_colon(line: Utf8String) -> #none | #some(int) {
+    n = line.byte_len;
+    loop {
+        initial i = 0;
+        initial .found: #none | #some(int) = #none;
+        while i < n && match found { #none -> true, #some(_) -> false };
+        b = byte_or(line, i, 0);
+        if b == DEP_BYTE[#backslash] && i + 1 < n {
+            i' = i + 2;
+        } else if b == DEP_BYTE[#colon] {
+            found' = #some(i);
+            i' = i + 1;
+        } else {
+            i' = i + 1;
+        };
+    }.found
+}
+
+/// Flushes buffered token segments [seg_parts] into [tokens] when non-empty.
+local flush_token(tokens: [Utf8String], seg_parts: [Utf8String]) -> [Utf8String] {
+    if seg_parts.len == 0 then tokens else tokens.push(seg_parts.concat(""))
+}
+
+/// Tokenizes GNU Make prerequisite paths in `O(n)`, handling `\ `, `\t`, `\#`, `\:`, `\\`, and `$$`.
+local tokenize_prereqs(rhs: Utf8String) -> #ok([Utf8String]) | #err(DepfileError) {
+    n = rhs.byte_len;
+    st = loop {
+        initial i = 0;
+        initial .seg_start = 0;
+        initial .cur_parts: [Utf8String] = [];
+        initial .tokens: [Utf8String] = [];
+        initial .dangling = false;
+        while i < n && !dangling;
+        b = byte_or(rhs, i, 0);
+        if b == DEP_BYTE[#backslash] {
+            if i + 1 >= n {
+                dangling' = true;
+            } else {
+                nxt = byte_or(rhs, i + 1, 0);
+                if is_make_escapable(nxt) {
+                    pre = rhs.slice(seg_start, i);
+                    esc = rhs.slice(i + 1, i + 2);
+                    p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+                    cur_parts' = p1.push(esc);
+                    i' = i + 2;
+                    seg_start' = i + 2;
+                } else {
+                    i' = i + 2;
+                };
+            };
+        } else if b == DEP_BYTE[#dollar] && i + 1 < n && byte_or(rhs, i + 1, 0) == DEP_BYTE[#dollar] {
+            pre = rhs.slice(seg_start, i);
+            p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+            cur_parts' = p1.push("$");
+            i' = i + 2;
+            seg_start' = i + 2;
+        } else if is_ascii_ws(b) {
+            pre = rhs.slice(seg_start, i);
+            p1 = if pre.byte_len > 0 then cur_parts.push(pre) else cur_parts;
+            tokens' = flush_token(tokens, p1);
+            cur_parts' = [];
+            i' = i + 1;
+            seg_start' = i + 1;
+        } else {
+            i' = i + 1;
+        };
+    };
+    if st.dangling { #err(#danglingEscape) } else {
+        tail = rhs.slice(st.seg_start, n);
+        p_end = if tail.byte_len > 0 then st.cur_parts.push(tail) else st.cur_parts;
+        #ok(flush_token(st.tokens, p_end))
+    }
+}
+
+/// Deduplicates prerequisite paths [items] while preserving first-seen deterministic order in `O(n)`.
+local dedup_paths(items: [Utf8String]) -> [Utf8String] {
+    loop i {
+        initial seen: Map(Utf8String, bool) = Map();
+        initial .out: [Utf8String] = [];
+        while i < items.len;
+        p = items[i];
+        if !seen.contains(p) {
+            seen' = seen.set(p, true);
+            out' = out.push(p);
+        };
+    }.out
+}
+
+/// Parses a `-MMD -MF` Makefile depfile string [raw] into a [DepfileRule].
+///
+/// ## Params
+/// - [raw]: Raw text content of a compiler-generated `-MMD -MF` depfile.
+///
+/// ## Returns
+/// `#ok(DepfileRule)` on valid syntax, or `#err(DepfileError)` on NUL bytes, missing `:`, empty target, or
+/// dangling trailing escapes.
+parse_depfile(raw: Utf8String) -> #ok(DepfileRule) | #err(DepfileError) {
+    if contains_nul(raw) { #err(#nulByte) } else {
+        unfolded = trim_ascii(unfold_continuations(raw));
+        if unfolded.byte_len == 0 { #err(#emptyDepfile) } else {
+            match find_target_colon(unfolded) {
+                #none -> #err(#missingTargetColon),
+                #some(colon_idx) -> {
+                    raw_target = trim_ascii(unfolded.slice(0, colon_idx));
+                    if raw_target.byte_len == 0 { #err(#emptyTarget) } else {
+                        match tokenize_prereqs(raw_target) {
+                            #err(e) -> #err(e),
+                            #ok(tgt_toks) -> {
+                                target = tgt_toks.concat(" ");
+                                rhs = unfolded.slice(colon_idx + 1, unfolded.byte_len);
+                                match tokenize_prereqs(rhs) {
+                                    #err(e) -> #err(e),
+                                    #ok(deps) -> #ok(DepfileRule(target:, deps: dedup_paths(deps))),
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Computes the canonical lowercase BLAKE3-256 hex digest of header file [content].
+///
+/// ## Params
+/// - [content]: Raw header bytes.
+compute_header_hash(content: [int]) -> Utf8String = hasher_hash_bytes(#source, content).to_hex;
+
+/// Computes the domain-separated aggregate BLAKE3-256 hex digest over [target] and ordered [pins].
+///
+/// ## Params
+/// - [target]: Depfile target path.
+/// - [pins]: Ordered header pins to bind into the aggregate digest.
+compute_aggregate_pin_hash(target: Utf8String, pins: [HeaderPin]) -> Utf8String {
+    h0 = hasher_with_domain(HEADER_PIN_DOMAIN).write_str(target).write_u64(pins.len);
+    h_end = loop i {
+        initial .h = h0;
+        while i < pins.len;
+        p = pins[i];
+        h' = h.write_str(p.path).write_str(p.blake3_hex);
+    }.h;
+    h_end.finish.to_hex
+}
+
+/// Indexes [snapshots] by header path for `O(1)` lookup during pinning and verification.
+local index_snapshots(snapshots: [HeaderSnapshot]) -> Map(Utf8String, [int]) {
+    loop i {
+        initial .m: Map(Utf8String, [int]) = Map();
+        while i < snapshots.len;
+        s = snapshots[i];
+        m' = m.set(s.path, s.content);
+    }.m
+}
+
+/// Generates deterministic [HeaderPin] entries for every transitive header referenced by [raw].
+///
+/// ## Params
+/// - [raw]: Raw `-MMD -MF` depfile text.
+/// - [snapshots]: Available header file byte snapshots.
+///
+/// ## Returns
+/// `#ok([HeaderPin])` in depfile order, or `#err(#missingHeader(path))` if any transitive header is absent.
+pin_headers_from_depfile(raw: Utf8String, snapshots: [HeaderSnapshot]) -> #ok([HeaderPin])
+    | #err(DepfileError) {
+    match parse_depfile(raw) {
+        #err(e) -> #err(e),
+        #ok(rule) -> {
+            snap_map = index_snapshots(snapshots);
+            st = loop i {
+                initial .pins: [HeaderPin] = [];
+                initial .err: #none | #some(DepfileError) = #none;
+                while i < rule.deps.len && match err { #none -> true, #some(_) -> false };
+                dep = rule.deps[i];
+                match snap_map.get(dep) {
+                    #notFound -> {
+                        err' = #some(#missingHeader(dep));
+                    },
+                    bs -> {
+                        pins' = pins.push(HeaderPin(path: dep, blake3_hex: compute_header_hash(bs)));
+                    },
+                };
+            };
+            match st.err { #some(e) -> #err(e), #none -> #ok(st.pins) }
+        },
+    }
+}
+
+/// Verifies every transitive C header parsed from [raw] against [expected_pins] and live [snapshots],
+/// rejecting missing, unpinned, stale, or drifted headers fail-closed.
+///
+/// ## Params
+/// - [raw]: Raw `-MMD -MF` depfile text.
+/// - [expected_pins]: Pinned BLAKE3-256 digests expected for the transitive header set.
+/// - [snapshots]: Live header file byte snapshots to hash and verify.
+///
+/// ## Returns
+/// `#ok(HeaderVerifyReport)` when all headers match exactly, or `#err(DepfileError)` on any drift or
+/// mismatch.
+verify_header_pins(raw: Utf8String, expected_pins: [HeaderPin], snapshots: [HeaderSnapshot]) -> #ok(
+    HeaderVerifyReport,
+)
+    | #err(DepfileError) {
+    match parse_depfile(raw) {
+        #err(e) -> #err(e),
+        #ok(rule) -> {
+            snap_map = index_snapshots(snapshots);
+            pin_map = loop i {
+                initial .m: Map(Utf8String, Utf8String) = Map();
+                while i < expected_pins.len;
+                p = expected_pins[i];
+                m' = m.set(p.path, p.blake3_hex);
+            }.m;
+            st = loop i {
+                initial .verified: [HeaderPin] = [];
+                initial .seen_deps: Map(Utf8String, bool) = Map();
+                initial .err: #none | #some(DepfileError) = #none;
+                while i < rule.deps.len && match err { #none -> true, #some(_) -> false };
+                dep = rule.deps[i];
+                seen_deps' = seen_deps.set(dep, true);
+                match pin_map.get(dep) {
+                    #notFound -> {
+                        err' = #some(#unpinnedHeader(dep));
+                    },
+                    expected_hex -> match snap_map.get(dep) {
+                        #notFound -> {
+                            err' = #some(#missingHeader(dep));
+                        },
+                        bs -> {
+                            actual_hex = compute_header_hash(bs);
+                            if actual_hex != expected_hex {
+                                err' = #some(#driftedHeader(dep, expected_hex, actual_hex));
+                            } else {
+                                verified' = verified.push(HeaderPin(path: dep, blake3_hex: actual_hex));
+                            };
+                        },
+                    },
+                };
+            };
+            match st.err {
+                #some(e) -> #err(e),
+                #none -> {
+                    // Fail closed if any expected pin is absent from the parsed depfile set.
+                    stale = loop j {
+                        initial .found: #none | #some(Utf8String) = #none;
+                        while j < expected_pins.len && match found { #none -> true, #some(_) -> false };
+                        ep = expected_pins[j];
+                        if !st.seen_deps.contains(ep.path) {
+                            found' = #some(ep.path);
+                        };
+                    }.found;
+                    match stale {
+                        #some(p) -> #err(#stalePin(p)),
+                        #none -> #ok(
+                            HeaderVerifyReport(
+                                target: rule.target,
+                                verified_count: st.verified.len,
+                                aggregate_hash_hex: compute_aggregate_pin_hash(rule.target, st.verified),
+                            ),
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}
