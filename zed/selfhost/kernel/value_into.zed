@@ -1,26 +1,35 @@
-//! Consuming `O(1)` accessors that extract owned payloads from a semantic value in `ValArena`.
+//! Consuming `O(1)` accessors and iterative `ClosureRef` materialization for semantic values in `ValArena`.
 //!
 //! Mirrors: crates/zed-kernel/src/value_into.rs
 
 import intern.interner.{SymId};
+import kernel.closure_pool.{ClosurePool, closure_pool_get, closure_pool_is_empty};
 import kernel.value_types.{
     Closure,
     FamilyEntry,
     IntRange,
     RecordEntry,
+    TermId,
     ValArena,
     ValId,
     ValNode,
     int_range_open,
+    val_atom_payload,
+    val_closure,
+    val_family_raw,
     val_get,
+    val_keypath,
+    val_record_raw,
+    val_tuple,
 };
 import num.int.{Int, int_zero};
 import num.rat.{Rat, rat_zero};
 
 /// Replaces the slot at [id] in [va] with [replacement] in `O(1)` at Perceus `RC=1`.
-local replace_slot(va: ValArena, id: ValId, replacement: ValNode) -> ValArena = ValArena(
-    nodes: va.nodes.set(id.raw, replacement) else #outOfBounds -> @sentinel va.nodes,
-);
+local replace_slot(va: ValArena, id: ValId, replacement: ValNode) -> ValArena {
+    idx = id.raw;
+    if idx >= 0 && idx < va.nodes.len { ValArena(nodes: va.nodes.set(idx, replacement)) } else { va }
+}
 
 /// Moves the parameter list and captures out of [cl], returning `(extracted, emptied_with_same_body)`.
 take_closure(cl: Closure) -> (Closure, Closure) = (
@@ -116,4 +125,289 @@ val_into_atom(va: ValArena, id: ValId) -> #ok(ValArena, SymId, [ValId])
     | #err(ValArena, ValId) = match val_get(va, id) {
     #atom(name, payload) -> #ok(replace_slot(va, id, #atom(name, [])), name, payload),
     _ -> #err(va, id),
+};
+
+/// Appends every element of [xs] onto [stk] in `O(|xs|)`.
+local push_vids(stk: [ValId], xs: [ValId]) -> [ValId] = loop i {
+    initial .s = stk;
+    while i < xs.len;
+    s*.push(xs[i]);
+}.s;
+
+/// Returns `true` iff [root] contains any session-internal `#closureRef` (`value_has_closure_ref`).
+value_has_closure_ref(va: ValArena, root: ValId) -> bool = match val_get(va, root) {
+    (#unit
+    | #bool(_)
+    | #int(_)
+    | #rat(_)
+    | #f64(_)
+    | #str(_)
+    | #bytes(_)
+    | #range(_)
+    | #intervalSet(_)
+    | #lazy(_)
+    | #unboundKey) -> false,
+    #closureRef(_) -> true,
+    _ -> loop {
+        initial .stk: [ValId] = [root];
+        initial .found = false;
+        while stk.len > 0 && !found;
+        (rest, v) = stk.pop();
+        match val_get(va, v) {
+            #closureRef(_) -> {
+                found' = true;
+                stk' = rest;
+            },
+            #atom(_, ps) -> {
+                stk' = push_vids(rest, ps);
+            },
+            #tuple(xs) -> {
+                stk' = push_vids(rest, xs);
+            },
+            #keyPath(xs) -> {
+                stk' = push_vids(rest, xs);
+            },
+            #record(fs) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < fs.len;
+                    s*.push(fs[i].val);
+                }.s;
+            },
+            #family(es) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < es.len;
+                    e = es[i];
+                    s' = s.push(e.key).push(e.val);
+                }.s;
+            },
+            #closure(cl) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < cl.captures.len;
+                    s*.push(cl.captures[i].val);
+                }.s;
+            },
+            _ -> {
+                stk' = rest;
+            },
+        };
+    }.found,
+};
+
+/// Compound finish step for iterative `materialize_value_closures`.
+local type MatClosureFinish = #finishAtom(SymId, int)
+    | #finishTuple(int)
+    | #finishKeyPath(int)
+    | #finishRecord([SymId])
+    | #finishFamily(int)
+    | #finishClosure([SymId], TermId, [SymId]);
+
+/// Iterative worklist task for `materialize_value_closures`.
+local type MatClosureWork = #enter(ValId) | #finish(MatClosureFinish);
+
+/// Pushes `#enter(v)` for [xs] in reverse order so elements pop left-to-right.
+local push_mat_rev(xs: [ValId], work: [MatClosureWork]) -> [MatClosureWork] = loop {
+    initial cur = xs;
+    initial .w = work;
+    while cur.len > 0;
+    (rest, v) = cur.pop();
+    w*.push(#enter(v));
+    cur' = rest;
+}.w;
+
+/// Pushes `#enter(e.val)` for record/capture entries [es] in reverse order.
+local push_mat_rec_rev(es: [RecordEntry], work: [MatClosureWork]) -> [MatClosureWork] = loop {
+    initial cur = es;
+    initial .w = work;
+    while cur.len > 0;
+    (rest, e) = cur.pop();
+    w*.push(#enter(e.val));
+    cur' = rest;
+}.w;
+
+/// Pops [n] materialized values from [res] in original push order.
+local pop_mat_n(res: [ValId], n: int) -> ([ValId], [ValId]) {
+    popped = loop k {
+        initial .rem = res;
+        initial .rev: [ValId] = [];
+        while k < n && rem.len > 0;
+        (r1, v) = rem.pop();
+        rem' = r1;
+        rev*.push(v);
+    };
+    out = loop {
+        initial cur = popped.rev;
+        initial .acc: [ValId] = [];
+        while cur.len > 0;
+        (r, v) = cur.pop();
+        acc*.push(v);
+        cur' = r;
+    }.acc;
+    (popped.rem, out)
+}
+
+/// Zips keys [ks] and materialized values [vs] into `[RecordEntry]`.
+local zip_mat_recs(ks: [SymId], vs: [ValId]) -> [RecordEntry] = loop i {
+    initial .out: [RecordEntry] = [];
+    while i < ks.len && i < vs.len;
+    out*.push(RecordEntry(key: ks[i], val: vs[i]));
+}.out;
+
+/// Expands one `#enter(vid)` step during `materialize_value_closures`.
+local step_mat_enter(
+    va: ValArena,
+    vid: ValId,
+    closures: ClosurePool,
+    rest: [MatClosureWork],
+    res: [ValId],
+) -> (ValArena, [MatClosureWork], [ValId]) = match val_get(va, vid) {
+    #closureRef(cid) -> match closure_pool_get(closures, cid) {
+        #none -> (va, rest, res.push(vid)),
+        cl -> if cl.captures.len == 0 {
+            (va1, cv) = val_closure(va, Closure(params: cl.params, body: cl.body, captures: []));
+            (va1, rest, res.push(cv))
+        } else {
+            ks = for e in cl.captures { e.key };
+            (
+                va,
+                push_mat_rec_rev(cl.captures, rest.push(#finish(#finishClosure(cl.params, cl.body, ks)))),
+                res,
+            )
+        },
+    },
+    #closure(cl) -> if !cl.captures.any(e -> value_has_closure_ref(va, e.val)) {
+        (va, rest, res.push(vid))
+    } else {
+        ks = for e in cl.captures { e.key };
+        (va, push_mat_rec_rev(cl.captures, rest.push(#finish(#finishClosure(cl.params, cl.body, ks)))), res)
+    },
+    #atom(name, ps) -> if !ps.any(p -> value_has_closure_ref(va, p)) { (va, rest, res.push(vid)) } else {
+        (va, push_mat_rev(ps, rest.push(#finish(#finishAtom(name, ps.len)))), res)
+    },
+    #tuple(xs) -> if !xs.any(x -> value_has_closure_ref(va, x)) { (va, rest, res.push(vid)) } else {
+        (va, push_mat_rev(xs, rest.push(#finish(#finishTuple(xs.len)))), res)
+    },
+    #keyPath(xs) -> if !xs.any(x -> value_has_closure_ref(va, x)) { (va, rest, res.push(vid)) } else {
+        (va, push_mat_rev(xs, rest.push(#finish(#finishKeyPath(xs.len)))), res)
+    },
+    #record(fs) -> if !fs.any(f -> value_has_closure_ref(va, f.val)) { (va, rest, res.push(vid)) } else {
+        ks = for f in fs { f.key };
+        (va, push_mat_rec_rev(fs, rest.push(#finish(#finishRecord(ks)))), res)
+    },
+    #family(es) -> if !es.any(e -> value_has_closure_ref(va, e.key) || value_has_closure_ref(va, e.val)) {
+        (va, rest, res.push(vid))
+    } else {
+        w1 = loop {
+            initial cur = es;
+            initial .w = rest.push(#finish(#finishFamily(es.len)));
+            while cur.len > 0;
+            (r, e) = cur.pop();
+            w' = w.push(#enter(e.val)).push(#enter(e.key));
+            cur' = r;
+        }.w;
+        (va, w1, res)
+    },
+    _ -> (va, rest, res.push(vid)),
+};
+
+/// Finishes one compound node during `materialize_value_closures`.
+local step_mat_finish(va: ValArena, task: MatClosureFinish, res: [ValId]) -> (
+    ValArena,
+    [ValId],
+) = match task {
+    #finishAtom(name, n) -> {
+        (rem, ps) = pop_mat_n(res, n);
+        (va1, v) = val_atom_payload(va, name, ps);
+        (va1, rem.push(v))
+    },
+    #finishTuple(n) -> {
+        (rem, xs) = pop_mat_n(res, n);
+        (va1, v) = val_tuple(va, xs);
+        (va1, rem.push(v))
+    },
+    #finishKeyPath(n) -> {
+        (rem, xs) = pop_mat_n(res, n);
+        (va1, v) = val_keypath(va, xs);
+        (va1, rem.push(v))
+    },
+    #finishRecord(ks) -> {
+        (rem, vs) = pop_mat_n(res, ks.len);
+        (va1, v) = val_record_raw(va, zip_mat_recs(ks, vs));
+        (va1, rem.push(v))
+    },
+    #finishFamily(n) -> {
+        (rem, flat) = pop_mat_n(res, n * 2);
+        es = loop i {
+            initial .out: [FamilyEntry] = [];
+            while i < n;
+            i2 = i * 2;
+            if i2 + 1 < flat.len {
+                out*.push(FamilyEntry(key: flat[i2], val: flat[i2 + 1]));
+            };
+        }.out;
+        (va1, v) = val_family_raw(va, es);
+        (va1, rem.push(v))
+    },
+    #finishClosure(params, body, ks) -> {
+        (rem, vs) = pop_mat_n(res, ks.len);
+        (va1, v) = val_closure(va, Closure(params:, body:, captures: zip_mat_recs(ks, vs)));
+        (va1, rem.push(v))
+    },
+};
+
+/// Iteratively replaces any session-internal `#closureRef` in [root] with standalone `#closure` values before
+/// returning from `eval` (`value_into.rs::materialize_value_closures`).
+materialize_value_closures(va: ValArena, root: ValId, closures: ClosurePool) -> (
+    ValArena,
+    ValId,
+) = if closure_pool_is_empty(closures) || !value_has_closure_ref(va, root) { (va, root) } else {
+    st = loop {
+        initial .cur_va = va;
+        initial .work: [MatClosureWork] = [#enter(root)];
+        initial .res: [ValId] = [];
+        while work.len > 0;
+        (rest, task) = work.pop();
+        match task {
+            #enter(vid) -> {
+                (va1, w1, r1) = step_mat_enter(cur_va, vid, closures, rest, res);
+                cur_va' = va1;
+                work' = w1;
+                res' = r1;
+            },
+            #finish(fin) -> {
+                (va1, r1) = step_mat_finish(cur_va, fin, res);
+                cur_va' = va1;
+                work' = rest;
+                res' = r1;
+            },
+        };
+    };
+    out = st.res;
+    (st.cur_va, if out.len > 0 { out[out.len - 1] } else { root })
+};
+
+/// Replaces all `#closureRef` values stored in lexical environment [env] (`materialize_env_closures`).
+materialize_env_closures(va: ValArena, env: Map(int, ValId), closures: ClosurePool) -> (
+    ValArena,
+    Map(int, ValId),
+) = if closure_pool_is_empty(closures) { (va, env) } else {
+    ks = env.keys;
+    st = loop i {
+        initial .cur_va = va;
+        initial .cur_env = env;
+        while i < ks.len;
+        k = ks[i];
+        (va1, e1) = match cur_env.get(k) {
+            #notFound -> (cur_va, cur_env),
+            v -> if value_has_closure_ref(cur_va, v) {
+                (va_m, vm) = materialize_value_closures(cur_va, v, closures);
+                (va_m, cur_env.set(k, vm))
+            } else { (cur_va, cur_env) },
+        };
+        cur_va' = va1;
+        cur_env' = e1;
+    };
+    (st.cur_va, st.cur_env)
 };
