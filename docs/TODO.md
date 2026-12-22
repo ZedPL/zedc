@@ -240,7 +240,8 @@ Normative Specs: [`design/03-core-calculus-and-semantics/03-collections-and-rema
     - **Deep nested `Gamma` chains (`D = 2 -> 16`) inside high-arity multi-slot `Theta` loops (`R = 2 -> 16`)** (specifically closing the $O((2R)^D)$ tree-walk blind spot exposed by `theta_builder.rs` on `genie/tests/m1_net_test.zed`),
     - **Deeply nested `ElseHandle` / `DismantleTake` / `Restitute` chains** and chained `state with { ... }` record updates,
     - **Long sequential basic-block / `let`-binding / `match`-arm / mutual-call chains**,
-    - **High fan-out / diamond call graphs and wide record/tuple/union arities**.
+    - **High fan-out / diamond call graphs and wide record/tuple/union arities**,
+    - **Large multi-hundred-unit merged compiler workspaces (`383–553` units, e.g. `ast_match/tests.zed`, `watch_probe.zed`, `watch_probe_purity.zed`)**: run early reachability tree-shaking *before* heavy middle-end fusion/RC passes in `zedc test` / `unit_link`, eliminate whole-`ZirModule` cloning inside `sm_fuse` (per-function / transactional delta updates instead of $O(M \cdot K)$ module clone+drop), and avoid redundant full-module `plan_module_rc` + `validate_module` re-runs after every individual fusion wave (also fixing the Stage 0 `contify_dispatch.zed` `SymId(0)` elaboration quirk).
   - Enforce `<= O(N log N)` compile-time scaling (`<= 9.0x` preferred / `< 10.5x` hard cap across `1x -> 8x`) with fail-closed negative controls proving every scaling check can catch super-linear regressions.
 - [ ] **Adversarial stateful & multi-feature differential fuzzer generators on pure-Zed `zedc` (pre-optimization correctness gate):**
   - Expand the self-hosted differential fuzzer (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`, `ZED_RT_ASSERT_UNIQUE=1`, `live_objects() == 0`, `unique_poison_trips() == 0`, plus `stage2 == stage3`) with structured generators specifically synthesizing:
