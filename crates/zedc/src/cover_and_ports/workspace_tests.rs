@@ -90,3 +90,53 @@ fn workspace_cover_enforces_anti_shadow_and_unimported_prod_gates() {
     assert!(ok.contains("\"below_min_count\":0"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_cover_unions_sites_across_test_files_with_distinct_unit_ids() {
+    use super::canonicalize_site_func;
+    assert_eq!(canonicalize_site_func("__zed_u11_pub_abs_i"), "abs_i");
+    assert_eq!(canonicalize_site_func("__zed_u4_loc_helper"), "helper");
+    assert_eq!(canonicalize_site_func("__zed_u0_raw"), "raw");
+    assert_eq!(canonicalize_site_func("__zed_u_bad"), "__zed_u_bad");
+    assert_eq!(canonicalize_site_func("plain_fn"), "plain_fn");
+
+    let dir = tmp_dir("union_uids");
+    fs::write(
+        dir.join("zed.manifest"),
+        "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
+    )
+    .unwrap();
+    fs::write(dir.join("helper.zed"), "id_i(x: int) -> int = x;\n").unwrap();
+    fs::write(
+        dir.join("math.zed"),
+        "abs_i(x: int) -> int = if x < 0 then -x else x;\n",
+    )
+    .unwrap();
+    // Test 1 imports only `math` -> `math` gets unit id 0, covers negative arm.
+    fs::write(
+        dir.join("neg_test.zed"),
+        "import math.{abs_i};\ntest_neg() -> bool = abs_i(-5) == 5;\n",
+    )
+    .unwrap();
+    // Test 2 imports `helper` then `math` -> `math` gets unit id 1, covers non-negative arm.
+    fs::write(
+        dir.join("pos_test.zed"),
+        "import helper.{id_i};\nimport math.{abs_i};\ntest_pos() -> bool = abs_i(id_i(4)) == 4;\n",
+    )
+    .unwrap();
+
+    let out = run(CoverArgs {
+        file: dir.clone(),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(2),
+        ..CoverArgs::default()
+    })
+    .expect("two test files with different unit IDs must union to 100%");
+    assert!(out.contains("\"below_min_count\":0"));
+    assert!(out.contains("\"imported_func_pct\":100.0"));
+    assert!(out.contains("\"imported_branch_pct\":100.0"));
+    let _ = fs::remove_dir_all(&dir);
+}

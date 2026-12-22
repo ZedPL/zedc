@@ -273,6 +273,26 @@ fn build_rows(
     rows
 }
 
+/// Strips the per-link unit-index prefix (`__zed_u<digits>_(pub_|loc_)?`) so that
+/// multiple test files importing the same production module under different unit
+/// IDs union their hit counts onto a single canonical [`SiteKey`].
+pub(super) fn canonicalize_site_func(func: &str) -> String {
+    if let Some(rest) = func.strip_prefix("__zed_u") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'_') {
+            let after_u = &rest[digits_len + 1..];
+            if let Some(name) = after_u
+                .strip_prefix("pub_")
+                .or_else(|| after_u.strip_prefix("loc_"))
+            {
+                return name.to_owned();
+            }
+            return after_u.to_owned();
+        }
+    }
+    func.to_owned()
+}
+
 /// Executes `zedc cover --workspace <DIR> [--min-pct N] [--jobs J] [--exclude P] [--json]`.
 pub(super) fn run(args: CoverArgs) -> Result<String> {
     let root = fs::canonicalize(&args.file)
@@ -302,7 +322,7 @@ pub(super) fn run(args: CoverArgs) -> Result<String> {
         }
         for (p, s) in out.prod_sites {
             let key = SiteKey {
-                func: s.func,
+                func: canonicalize_site_func(&s.func),
                 kind: s.kind.to_owned(),
                 arm: s.arm,
                 start_byte: s.start_byte,
