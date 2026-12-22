@@ -1,0 +1,475 @@
+//! Unit tests for `zir.rc_reuse.layout_infer`.
+//!
+//! Covers `alloc_layout`, `union_single_tuple_layout`, and `infer_value_layouts` across direct allocations,
+//! edge-fact fallbacks, `Gamma` branch forwarding, `Theta` loop-carried forwarding, and defensive bounds
+//! handling.
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_emit_node,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{
+    builder_emit_const,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_prim,
+    builder_emit_theta,
+};
+import zir.error.{ZirError};
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
+import zir.rc_liveness.{analyze_liveness};
+import zir.rc_reuse.layout.{ReuseLayout, reuse_layout_key};
+import zir.rc_reuse.layout_infer.{alloc_layout, infer_value_layouts, union_single_tuple_layout};
+
+/// Unwraps `builder_begin_function` with fallback builder [fb].
+///
+/// ## Params
+/// - [res]: Builder call result.
+/// - [fb]: Fallback builder on error.
+///
+/// ## Returns
+/// `(ModuleBuilder, FuncId, RegionId, [ValueId])`.
+local u_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    FuncId,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, -1, []));
+
+/// Unwraps `builder_create_region` with fallback builder [fb].
+///
+/// ## Params
+/// - [res]: Builder call result.
+/// - [fb]: Fallback builder on error.
+///
+/// ## Returns
+/// `(ModuleBuilder, RegionId, [ValueId])`.
+local u_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps a single-output builder emitter with fallback builder [fb].
+///
+/// ## Params
+/// - [res]: Builder call result.
+/// - [fb]: Fallback builder on error.
+///
+/// ## Returns
+/// `(ModuleBuilder, NodeId, ValueId)`.
+local u_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    ValueId,
+) = res else #err(_) -> @sentinel ((fb, -1, -1));
+
+/// Unwraps a multi-output builder emitter with fallback builder [fb].
+///
+/// ## Params
+/// - [res]: Builder call result.
+/// - [fb]: Fallback builder on error.
+///
+/// ## Returns
+/// `(ModuleBuilder, NodeId, [ValueId])`.
+local u_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps a builder-only result with fallback builder [fb].
+///
+/// ## Params
+/// - [res]: Builder call result.
+/// - [fb]: Fallback builder on error.
+///
+/// ## Returns
+/// Updated `ModuleBuilder`.
+local u_b(res: ModuleBuilder | #err(ZirError), fb: ModuleBuilder) -> ModuleBuilder = res
+    else #err(_) -> @sentinel fb;
+
+/// Replaces region [rid] in [regs] safely at `RC=1`.
+///
+/// ## Params
+/// - [regs]: Region array.
+/// - [rid]: Target region index.
+/// - [val]: Replacement region.
+///
+/// ## Returns
+/// Updated region array.
+local set_reg(regs: [Region], rid: int, val: Region) -> [Region] = if rid >= 0 && rid < regs.len {
+    regs.set(rid, val)
+} else { regs };
+
+/// Checks that [opt] equals [expected] using `reuse_layout_key`.
+///
+/// ## Params
+/// - [opt]: Computed layout or `#none`.
+/// - [expected]: Expected layout.
+///
+/// ## Returns
+/// `true` iff [opt] is a layout with the same key as [expected].
+local layout_eq(opt: ReuseLayout | #none, expected: ReuseLayout) -> bool = match opt {
+    #none -> false,
+    l -> reuse_layout_key(l) == reuse_layout_key(expected),
+};
+
+/// Checks that [opt] is `#none`.
+///
+/// ## Params
+/// - [opt]: Computed layout or `#none`.
+///
+/// ## Returns
+/// `true` iff [opt] is `#none`.
+local layout_is_none(opt: ReuseLayout | #none) -> bool = match opt { #none -> true, _ -> false };
+
+/// Checks that [m] maps [vid] to [expected].
+///
+/// ## Params
+/// - [m]: Inferred layout map.
+/// - [vid]: Value id to look up.
+/// - [expected]: Expected layout.
+///
+/// ## Returns
+/// `true` iff [vid] is mapped to [expected].
+local map_has(m: Map(int, ReuseLayout), vid: int, expected: ReuseLayout) -> bool = match m.get(vid) {
+    #notFound -> false,
+    l -> reuse_layout_key(l) == reuse_layout_key(expected),
+};
+
+/// Checks that [m] has no entry for [vid].
+///
+/// ## Params
+/// - [m]: Inferred layout map.
+/// - [vid]: Value id to look up.
+///
+/// ## Returns
+/// `true` iff [vid] is absent from [m].
+local map_absent(m: Map(int, ReuseLayout), vid: int) -> bool = match m.get(vid) {
+    #notFound -> true,
+    _ -> false,
+};
+
+/// Tests `alloc_layout` on every allocation node kind, range atom guards, non-alloc nodes, and invalid spans.
+///
+/// ## Returns
+/// `true` iff every node kind produces the expected static layout or `#none`.
+test_alloc_layout_all_kinds() -> bool {
+    sp = span_synthetic();
+    f_int = edge_fact_typed(#int);
+    f_atom = edge_fact_typed(#atomAny);
+    f_rng = edge_fact_typed(#range(#int));
+    f_unk = edge_fact_unknown();
+    op_aw: PrimOp = #atomWrap(sym_id(2));
+    op_rm_t: PrimOp = #rangeMake(true);
+    op_rm_f: PrimOp = #rangeMake(false);
+    cv0: ConstVal = #int(0);
+    b0 = builder_new();
+    (b1, _fid, body, ps) = u_fn(
+        builder_begin_function(
+            b0,
+            sym_id(1),
+            [
+                param_spec_typed(#none, #int),
+                param_spec_typed(#none, #atomAny),
+                param_spec_typed(#none, #range(#int)),
+            ],
+            true,
+            sp,
+        ),
+        b0,
+    );
+    v_int = get_int(ps, 0, -1);
+    v_atom = get_int(ps, 1, -1);
+    v_rng = get_int(ps, 2, -1);
+    (b2, n_const, v_c0) = u_nv(builder_emit_const(b1, body, cv0, f_int, sp), b1);
+    (b3, n_tup, _) = u_nv(builder_emit_prim(b2, body, #tupleMake, [v_int, v_int], f_unk, sp), b2);
+    (b4, n_arr, _) = u_nv(builder_emit_prim(b3, body, #arrayMake, [v_int, v_int, v_int], f_unk, sp), b3);
+    (b5, n_aw1, _) = u_nv(builder_emit_prim(b4, body, op_aw, [v_int], f_atom, sp), b4);
+    (b6, n_aw2, _) = u_nv(builder_emit_prim(b5, body, op_aw, [v_int, v_int], f_atom, sp), b5);
+    (b7, n_box, _) = u_nv(builder_emit_prim(b6, body, #boxAllocZeroed, [v_c0, v_int, v_int], f_unk, sp), b6);
+    (b8, n_rm_ok, _) = u_nv(builder_emit_prim(b7, body, op_rm_t, [v_int, v_int], f_rng, sp), b7);
+    (b9, n_rm_atom, _) = u_nv(builder_emit_prim(b8, body, op_rm_f, [v_atom, v_int], f_rng, sp), b8);
+    (b10, n_rmo_ok, _) = u_nv(builder_emit_prim(b9, body, #rangeMakeOpen, [v_int], f_rng, sp), b9);
+    (b11, n_rmo_atom, _) = u_nv(builder_emit_prim(b10, body, #rangeMakeOpen, [v_atom], f_rng, sp), b10);
+    (b12, n_rs_ok, _) = u_nv(
+        builder_emit_prim(b11, body, #rangeSlice, [v_rng, v_int, v_int], f_rng, sp),
+        b11,
+    );
+    (b13, n_rs_atom, _) = u_nv(
+        builder_emit_prim(b12, body, #rangeSlice, [v_rng, v_atom, v_int], f_rng, sp),
+        b12,
+    );
+    (b14, lam_r, _) = u_reg(builder_create_region(b13, #lambda, []), b13);
+    (b15, n_lam, _) = u_nv(builder_emit_lambda(b14, body, lam_r, 0, 0, [v_int, v_rng], f_unk, sp), b14);
+    m0 = builder_finish(b15);
+    bad_nd = Node(
+        region: body,
+        kind: #prim(#tupleMake),
+        inputs: id_span_new(999, 2),
+        outputs: id_span_new(0, 0),
+    );
+    n_bad = m0.nodes.len;
+    m = m0 with { nodes = m0.nodes.push(bad_nd) };
+    layout_is_none(alloc_layout(m, -1))
+        && layout_is_none(alloc_layout(m, m.nodes.len))
+        && layout_is_none(alloc_layout(m, n_const))
+        && layout_eq(alloc_layout(m, n_tup), #tuple(2))
+        && layout_eq(alloc_layout(m, n_arr), #array(3))
+        && layout_eq(alloc_layout(m, n_aw1), #atomPayload)
+        && layout_is_none(alloc_layout(m, n_aw2))
+        && layout_eq(alloc_layout(m, n_box), #tuple(2))
+        && layout_eq(alloc_layout(m, n_rm_ok), #range)
+        && layout_is_none(alloc_layout(m, n_rm_atom))
+        && layout_eq(alloc_layout(m, n_rmo_ok), #range)
+        && layout_is_none(alloc_layout(m, n_rmo_atom))
+        && layout_eq(alloc_layout(m, n_rs_ok), #range)
+        && layout_is_none(alloc_layout(m, n_rs_atom))
+        && layout_eq(alloc_layout(m, n_lam), #closure(2))
+        && layout_eq(alloc_layout(m, n_bad), #tuple(0))
+}
+
+/// Tests `union_single_tuple_layout` on empty, scalar-only, nested, single-tuple, multi-tuple, and RC unions.
+///
+/// ## Returns
+/// `true` iff every union classification matches expected semantics.
+test_union_single_tuple_layout_cases() -> bool {
+    empty_t: [ZirType] = [];
+    scalars: [ZirType] = [#bool, #f64, #atomSym(sym_id(1))];
+    single: [ZirType] = [#atomSym(sym_id(1)), #tuple([#int, #str])];
+    nested: [ZirType] = [#bool, #union([#f64, #tuple([#int, #int, #int])])];
+    two_tups: [ZirType] = [#tuple([#int]), #tuple([#int, #int])];
+    tup_and_arr: [ZirType] = [#tuple([#int]), #array(#int)];
+    only_str: [ZirType] = [#str];
+    layout_is_none(union_single_tuple_layout(empty_t))
+        && layout_is_none(union_single_tuple_layout(scalars))
+        && layout_eq(union_single_tuple_layout(single), #tuple(2))
+        && layout_eq(union_single_tuple_layout(nested), #tuple(3))
+        && layout_is_none(union_single_tuple_layout(two_tups))
+        && layout_is_none(union_single_tuple_layout(tup_and_arr))
+        && layout_is_none(union_single_tuple_layout(only_str))
+}
+
+/// Tests `infer_value_layouts` direct layouts, `Gamma` forwarding, range atom withholding, and bounds guards.
+///
+/// ## Returns
+/// `true` iff direct facts, branch forwarding, withholding, and defensive guards all behave accurately.
+test_infer_direct_and_gamma_forwarding() -> bool {
+    sp = span_synthetic();
+    f_unk = edge_fact_unknown();
+    t_tup2: ZirType = #tuple([#int, #int]);
+    t_tup3: ZirType = #tuple([#int, #int, #int]);
+    t_union: ZirType = #union([#atomSym(sym_id(5)), t_tup2]);
+    k_add: NodeKind = #prim(#add);
+    b0 = builder_new();
+    (b1, _fid, body, ps) = u_fn(
+        builder_begin_function(
+            b0,
+            sym_id(10),
+            [
+                param_spec_typed(#none, #bool),
+                param_spec_typed(#none, t_tup2),
+                param_spec_typed(#none, #range(#int)),
+                param_spec_typed(#none, #int),
+                param_spec_typed(#none, t_union),
+            ],
+            true,
+            sp,
+        ),
+        b0,
+    );
+    p_sel = get_int(ps, 0, -1);
+    p_tup = get_int(ps, 1, -1);
+    p_rng = get_int(ps, 2, -1);
+    p_int = get_int(ps, 3, -1);
+    p_uni = get_int(ps, 4, -1);
+    (b2, _n_add, add_outs) = u_nvs(
+        builder_emit_node(
+            b1,
+            body,
+            k_add,
+            [p_int, p_int],
+            [edge_fact_typed(t_tup2), edge_fact_typed(#range(#int))],
+            sp,
+        ),
+        b1,
+    );
+    v_add0 = get_int(add_outs, 0, -1);
+    v_add1 = get_int(add_outs, 1, -1);
+    (b3, br0, b0_ps) = u_reg(
+        builder_create_region(
+            b2,
+            #gammaBranch,
+            [param_spec_typed(#none, #unknown), param_spec_typed(#none, #int)],
+        ),
+        b2,
+    );
+    (b4, br1, b1_ps) = u_reg(
+        builder_create_region(
+            b3,
+            #gammaBranch,
+            [param_spec_typed(#none, t_tup3), param_spec_typed(#none, #atomAny)],
+        ),
+        b3,
+    );
+    b0_p0 = get_int(b0_ps, 0, -1);
+    b0_p1 = get_int(b0_ps, 1, -1);
+    b1_p0 = get_int(b1_ps, 0, -1);
+    b1_p1 = get_int(b1_ps, 1, -1);
+    b5 = u_b(builder_set_region_results(b4, br0, [b0_p0]), b4);
+    b6 = u_b(builder_set_region_results(b5, br1, [b1_p0]), b5);
+    (b7, _n_gam, g_outs) = u_nvs(
+        builder_emit_gamma(b6, body, p_sel, [p_tup, p_rng, p_int, p_uni], [br0, br1], [f_unk], sp),
+        b6,
+    );
+    b8 = u_b(builder_set_region_results(b7, body, g_outs), b7);
+    m_ok = builder_finish(b8);
+    match analyze_liveness(m_ok) {
+        #err(_) -> false,
+        lv -> {
+            lay = infer_value_layouts(m_ok, lv);
+            d_ok = map_has(lay, p_tup, #tuple(2))
+                && map_has(lay, p_rng, #range)
+                && map_absent(lay, p_int)
+                && map_has(lay, p_uni, #tuple(2))
+                && map_has(lay, v_add0, #tuple(2))
+                && map_has(lay, v_add1, #range);
+            b0_ok = map_has(lay, b0_p0, #tuple(2)) && map_has(lay, b0_p1, #range);
+            b1_ok = map_has(lay, b1_p0, #tuple(3)) && map_absent(lay, b1_p1);
+            bad_g1 = Node(
+                region: body,
+                kind: #gamma(id_span_new(999, 1)),
+                inputs: id_span_new(999, 1),
+                outputs: id_span_new(0, 0),
+            );
+            bad_th = Node(
+                region: body,
+                kind: #theta(999),
+                inputs: id_span_new(0, 0),
+                outputs: id_span_new(0, 0),
+            );
+            bad_th_neg = Node(
+                region: body,
+                kind: #theta(-1),
+                inputs: id_span_new(0, 0),
+                outputs: id_span_new(0, 0),
+            );
+            vp0 = m_ok.value_pool.len;
+            rp0 = m_ok.region_pool.len;
+            bad_g2 = Node(
+                region: body,
+                kind: #gamma(id_span_new(rp0, 2)),
+                inputs: id_span_new(vp0, 2),
+                outputs: id_span_new(0, 0),
+            );
+            id_g1 = m_ok.nodes.len;
+            id_th = id_g1 + 1;
+            id_th_neg = id_g1 + 2;
+            id_g2 = id_g1 + 3;
+            extra_v = ValueDef(region: body, origin: #regionParam(body, 9), name: #none);
+            v_nofact = m_ok.values.len;
+            def_r: Region = Region(kind: #function, params: [], nodes: [], results: []);
+            breg = if body >= 0 && body < m_ok.regions.len { m_ok.regions[body] } else { def_r };
+            breg2 = breg with { nodes = breg.nodes.concat([-1, id_g1, id_th, id_th_neg, id_g2]) };
+            m_bad = m_ok with {
+                nodes = m_ok.nodes.concat([bad_g1, bad_th, bad_th_neg, bad_g2]),
+                value_pool = m_ok.value_pool.concat([p_sel, p_tup]),
+                region_pool = m_ok.region_pool.concat([-1, 999]),
+                values = m_ok.values.push(extra_v),
+                regions = set_reg(m_ok.regions, body, breg2),
+            };
+            lv_bad = lv with { region_postorder = lv.region_postorder.concat([-1, 999]) };
+            lay_bad = infer_value_layouts(m_bad, lv_bad);
+            d_ok && b0_ok && b1_ok && map_absent(lay_bad, v_nofact)
+        },
+    }
+}
+
+/// Tests `infer_value_layouts` `Theta` forwarding: pass-through, same rebuild, mismatch, missing, short body.
+///
+/// ## Returns
+/// `true` iff only pass-through and same-layout-rebuilt loop params receive forwarded layouts.
+test_infer_theta_forwarding() -> bool {
+    sp = span_synthetic();
+    f_unk = edge_fact_unknown();
+    t_tup2: ZirType = #tuple([#int, #int]);
+    b0 = builder_new();
+    (b1, _fid, body, ps) = u_fn(
+        builder_begin_function(
+            b0,
+            sym_id(20),
+            [param_spec_typed(#none, t_tup2), param_spec_typed(#none, #int), param_spec_typed(#none, #bool)],
+            true,
+            sp,
+        ),
+        b0,
+    );
+    init_tup = get_int(ps, 0, -1);
+    init_int = get_int(ps, 1, -1);
+    cond = get_int(ps, 2, -1);
+    (b2, tbody, tps) = u_reg(
+        builder_create_region(
+            b1,
+            #thetaBody,
+            [
+                param_spec_typed(#none, #unknown),
+                param_spec_typed(#none, #unknown),
+                param_spec_typed(#none, #unknown),
+                param_spec_typed(#none, #unknown),
+                param_spec_typed(#none, #unknown),
+            ],
+        ),
+        b1,
+    );
+    tp0 = get_int(tps, 0, -1);
+    tp1 = get_int(tps, 1, -1);
+    tp2 = get_int(tps, 2, -1);
+    tp3 = get_int(tps, 3, -1);
+    tp4 = get_int(tps, 4, -1);
+    (b3, _n_same, v_same) = u_nv(
+        builder_emit_prim(b2, tbody, #tupleMake, [init_int, init_int], f_unk, sp),
+        b2,
+    );
+    (b4, _n_diff, v_diff) = u_nv(
+        builder_emit_prim(b3, tbody, #tupleMake, [init_int, init_int, init_int], f_unk, sp),
+        b3,
+    );
+    b5 = u_b(builder_set_region_results(b4, tbody, [cond, tp0, v_same, v_diff, init_int, init_int]), b4);
+    (b6, _n_th, th_outs) = u_nvs(
+        builder_emit_theta(
+            b5,
+            body,
+            tbody,
+            [init_tup, init_tup, init_tup, init_tup, init_int, init_tup],
+            [f_unk, f_unk, f_unk, f_unk, f_unk, f_unk],
+            sp,
+        ),
+        b5,
+    );
+    b7 = u_b(builder_set_region_results(b6, body, [get_int(th_outs, 0, -1)]), b6);
+    m = builder_finish(b7);
+    match analyze_liveness(m) {
+        #err(_) -> false,
+        lv -> {
+            lay = infer_value_layouts(m, lv);
+            map_has(lay, tp0, #tuple(2))
+                && map_has(lay, tp1, #tuple(2))
+                && map_absent(lay, tp2)
+                && map_absent(lay, tp3)
+                && map_absent(lay, tp4)
+        },
+    }
+}
