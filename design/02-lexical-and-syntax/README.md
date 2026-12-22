@@ -4,7 +4,7 @@
 
 Part II defines the exact lexical grammar, surface syntax, syntactic disambiguation rules, kernel desugaring contract, and canonical minimal-parentheses formatting for Zed.
 
-Every rule in this part is strictly synchronized with the executable grammar files and parser/formatter crates in this repository:
+Every rule in this part is strictly synchronized with the executable grammar files and parser/formatter packages in this repository:
 
 - **Lexical PEG:** [`../../zed/grammar/lexical.peg`](../../zed/grammar/lexical.peg)
 - **Syntactic PEG:** [`../../zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg)

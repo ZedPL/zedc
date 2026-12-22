@@ -48,7 +48,7 @@ This report maps every Rust integration test suite under `crates/*/tests/` (`2,3
 | `t10_codecs_grammars_regex_ffi_and_static_elf.zed` | Dependent/tagged binary wire `struct ... grammar` round-trips, generational FFI handle-table ABA/double-free protection, and static-syscall `W^X` ELF64 program-header invariants |
 | `t11_text_grammar_and_dfa_regex.zed` | Bijective declarative text grammars (`parseText`, `parseTextRecovering`) and deterministic byte-level DFA regular-expression matching |
 
-## Crate-by-Crate Rust-to-Pure-Zed Coverage Mapping
+## Package-by-Package Rust-to-Pure-Zed Coverage Mapping
 
 | Rust Crate (`crates/*/tests/`) | Rust Test Files | Pure-Zed Coverage Mapping | Status |
 | --- | ---: | --- | --- |

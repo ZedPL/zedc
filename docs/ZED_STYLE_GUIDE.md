@@ -360,7 +360,7 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 
 | Pillar | Standard | Verification Gate |
 |---|---|---|
-| **3-Level DAG Layering** | Outer **rings** (`R0 -> R1 -> ...`), middle **goal/module** acyclic DAG, inner **task/file** sub-DAG ([`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)). Zero cycles or layer skips. | `cargo run -p xtask -- check-dag` |
+| **3-Level DAG Layering** | Outer **rings** (`R0 -> R1 -> ...`), middle **goal/package** acyclic DAG, inner **task/file** sub-DAG ([`make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)). Always call Zed modules/libraries **packages** (never "crates", which is Rust/Cargo terminology). Zero cycles or layer skips. | `cargo run -p xtask -- check-dag` |
 | **Modularity Ceilings** | Every durable source file `<= 500` LOC (`OVER_500 = 0`), every prod fn `<= 80` LOC, lines `<= 110` cols (`<= 92` cols in Markdown fences). | `zedc fmt --check` |
 | **DRY & Layer Pushdown** | Search `zed/prelude`, `zed/lib`, `libzed.<domain>.<mod>`, and lower rings first. Push reusable logic down instead of copying across siblings. | Code & DAG audit |
 | **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded R/F/L coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover`, `llvm-cov` |
