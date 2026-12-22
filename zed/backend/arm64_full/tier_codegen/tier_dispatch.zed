@@ -1,0 +1,323 @@
+//! Unified ARM64 three-tier router with generation-indexed scratch arenas and certified fallback
+//! (`PortCaps = []`).
+//!
+//! Routes Low-ZIR functions through `#baseline`, `#quick`, or `#o3` under shared AAPCS64 ABI caps, reuses
+//! flat generation-stamped worker scratch tables in `$O(1)` reset time, and automatically falls back
+//! per-function from `#o3` / `#quick` to certified `#baseline` whenever `arm64_validate_alloc`,
+//! `verify_meets_with_relocs`, lowering, or fuel limits decline a pass.
+
+import ir.{IrFunc, validate_ir_func};
+import isa_tiers.{fill_i, gi, set_i};
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn, arm64_compile_cfg_fn_unopt};
+import mop_verify.{verify_meets_with_relocs};
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+import tier_codegen.alloc_validate.{Arm64AllocReport, arm64_validate_alloc};
+import tier_codegen.tier_config.{
+    Arm64FallbackReason,
+    Arm64Tier,
+    Arm64TierTelemetry,
+    arm64_empty_telemetry,
+    arm64_tier_apply_caps,
+    arm64_tier_config,
+    arm64_tier_fits_fuel,
+};
+
+/// Internal dispatch status and scratch-slot constants.
+local DISP_K = {
+    #status_ok -> 0,
+    #status_err -> -1,
+    #min_cap -> 8,
+    #slot_code -> 0,
+    #slot_mops -> 1,
+    #extra_slots -> 2,
+};
+
+/// Generation-indexed worker scratch arena supporting `$O(1)` logical clears across functions.
+///
+/// ## Fields
+/// - [generation]: Monotonically increasing compilation stamp (`0` before first use).
+/// - [reuses]: Count of compilations that reused existing capacity without reallocating.
+/// - [cap]: Current flat buffer length of [gen_marks] and [scratch_vals].
+/// - [gen_marks]: Per-slot generation stamp (`gen_marks[i] == generation` iff slot `i` is live).
+/// - [scratch_vals]: Flat integer scratch values indexed by slot.
+struct Arm64ScratchArena { generation: int, reuses: int, cap: int, gen_marks: [int], scratch_vals: [int] }
+
+/// Output bundle returned by [arm64_compile_tiered] and [arm64_compile_tiered_checked].
+///
+/// ## Fields
+/// - [image]: Finalized, verified [Arm64UnitImage] (or fail-closed error image with `status == -1`).
+/// - [telemetry]: Per-function tier execution, verification, fallback, and scratch telemetry.
+/// - [arena]: Updated [Arm64ScratchArena] ready for reuse on the next function.
+struct Arm64TierCompileResult {
+    image: Arm64UnitImage,
+    telemetry: Arm64TierTelemetry,
+    arena: Arm64ScratchArena,
+}
+
+/// Internal result of a single certified tier attempt before optional `#baseline` fallback.
+local struct TierAttempt {
+    ok: bool,
+    reason: Arm64FallbackReason,
+    image: Arm64UnitImage,
+    alloc_rep: Arm64AllocReport,
+    mop_count: int,
+}
+
+/// Allocates a new [Arm64ScratchArena] with at least [initial_cap] slots (clamped to `>= 8`).
+///
+/// ## Params
+/// - [initial_cap]: Requested initial scratch slot capacity.
+///
+/// ## Returns
+/// Fresh [Arm64ScratchArena] at generation `0` with zero reuses.
+arm64_scratch_new(initial_cap: int) -> Arm64ScratchArena {
+    c = if initial_cap < DISP_K[#min_cap] then DISP_K[#min_cap] else initial_cap;
+    Arm64ScratchArena(generation: 0, reuses: 0, cap: c, gen_marks: fill_i(c, 0), scratch_vals: fill_i(c, 0))
+}
+
+/// Begins a new generation in [arena] for a function needing [needed] scratch slots.
+///
+/// Bumps `generation` in `$O(1)` without zeroing buffers when `needed <= arena.cap`; only grows the flat
+/// backing arrays when [needed] exceeds `arena.cap`.
+///
+/// ## Params
+/// - [arena]: Existing worker scratch arena.
+/// - [needed]: Minimum number of scratch slots required for the next compilation.
+///
+/// ## Returns
+/// `(updated_arena, reused)` where `reused` is `true` iff existing capacity sufficed after gen `0`.
+arm64_scratch_begin(arena: Arm64ScratchArena, needed: int) -> (Arm64ScratchArena, bool) {
+    next_gen = arena.generation + 1;
+    if needed <= arena.cap {
+        reused = arena.generation > 0;
+        next_reuses = if reused then arena.reuses + 1 else arena.reuses;
+        (arena with { generation = next_gen, reuses = next_reuses }, reused)
+    } else {
+        grown = if needed > arena.cap * 2 then needed else arena.cap * 2;
+        (
+            Arm64ScratchArena(
+                generation: next_gen,
+                reuses: arena.reuses,
+                cap: grown,
+                gen_marks: fill_i(grown, 0),
+                scratch_vals: fill_i(grown, 0),
+            ),
+            false,
+        )
+    }
+}
+
+/// Writes [val] into slot [idx] of [arena] under the active generation stamp.
+///
+/// ## Params
+/// - [arena]: Active worker scratch arena.
+/// - [idx]: Scratch slot index.
+/// - [val]: Integer value to store.
+///
+/// ## Returns
+/// Updated [Arm64ScratchArena] (unchanged if [idx] is out of bounds).
+arm64_scratch_put(arena: Arm64ScratchArena, idx: int, val: int) -> Arm64ScratchArena = if idx >= 0
+    && idx < arena.cap {
+    arena with {
+        gen_marks = set_i(arena.gen_marks, idx, arena.generation),
+        scratch_vals = set_i(arena.scratch_vals, idx, val),
+    }
+} else { arena };
+
+/// Reads slot [idx] from [arena], returning [default_val] when out of bounds or from an older gen.
+///
+/// ## Params
+/// - [arena]: Active worker scratch arena.
+/// - [idx]: Scratch slot index.
+/// - [default_val]: Fallback value when slot [idx] was not written in the current generation.
+///
+/// ## Returns
+/// Stored value for the current generation, or [default_val].
+arm64_scratch_get(arena: Arm64ScratchArena, idx: int, default_val: int) -> int = if idx >= 0
+    && idx < arena.cap
+    && gi(arena.gen_marks, idx, 0) == arena.generation then gi(
+    arena.scratch_vals,
+    idx,
+    default_val,
+) else default_val;
+
+/// Constructs the canonical fail-closed empty [Arm64UnitImage] (`status == -1`).
+local empty_err_image() -> Arm64UnitImage {
+    e: [int] = [];
+    Arm64UnitImage(
+        status: DISP_K[#status_err],
+        words: e,
+        code: e,
+        rodata: e,
+        rodata_base: 0,
+        reloc_offs: e,
+        reloc_kinds: e,
+        reloc_syms: e,
+        reloc_addends: e,
+        patch_offs: e,
+        patch_is_bl: e,
+        frame_bytes: 0,
+        spill_slots: 0,
+        callee_gpr_count: 0,
+        callee_fp_count: 0,
+        csel_count: 0,
+        dit_count: 0,
+        wipe_count: 0,
+        branch_count: 0,
+        tail_call_count: 0,
+    )
+}
+
+/// Constructs an empty [Arm64AllocReport] for failed attempt placeholders.
+local empty_alloc_report() -> Arm64AllocReport = Arm64AllocReport(
+    checked_insts: 0,
+    checked_uses: 0,
+    checked_phis: 0,
+    spill_slots: 0,
+);
+
+/// Executes one certified tier attempt: `arm64_validate_alloc` -> lower -> `verify_meets_with_relocs`.
+local run_tier_attempt(
+    capped_fn: IrFunc,
+    enable_opt: bool,
+    ra: RegAllocResult,
+    force_mop_reject: bool,
+) -> TierAttempt = match arm64_validate_alloc(capped_fn, ra) {
+    (#invalidPlan | #clobberViolation | #allocMismatch) -> TierAttempt(
+        ok: false,
+        reason: #allocRejected,
+        image: empty_err_image(),
+        alloc_rep: empty_alloc_report(),
+        mop_count: 0,
+    ),
+    rep -> {
+        img = if enable_opt then arm64_compile_cfg_fn(capped_fn) else arm64_compile_cfg_fn_unopt(capped_fn);
+        m = verify_meets_with_relocs(img.words, img.reloc_offs);
+        passed = img.status == DISP_K[#status_ok] && m.ok && !force_mop_reject;
+        if passed {
+            TierAttempt(ok: true, reason: #none, image: img, alloc_rep: rep, mop_count: m.mop_count)
+        } else {
+            TierAttempt(
+                ok: false,
+                reason: #mopRejected,
+                image: empty_err_image(),
+                alloc_rep: rep,
+                mop_count: m.mop_count,
+            )
+        }
+    },
+};
+
+/// Packages a successful [TierAttempt] and stamps code/MOp metrics into [arena].
+local finish_ok_result(
+    att: TierAttempt,
+    req_tier: Arm64Tier,
+    exec_tier: Arm64Tier,
+    fell_back: bool,
+    reason: Arm64FallbackReason,
+    arena: Arm64ScratchArena,
+    reused: bool,
+) -> Arm64TierCompileResult {
+    a1 = arm64_scratch_put(arena, DISP_K[#slot_code], att.image.code.len);
+    a2 = arm64_scratch_put(a1, DISP_K[#slot_mops], att.mop_count);
+    tel = Arm64TierTelemetry(
+        requested_tier: req_tier,
+        executed_tier: exec_tier,
+        fell_back:,
+        fallback_reason: reason,
+        alloc_checked_insts: att.alloc_rep.checked_insts,
+        alloc_checked_uses: att.alloc_rep.checked_uses,
+        alloc_checked_phis: att.alloc_rep.checked_phis,
+        mop_count: att.mop_count,
+        scratch_gen: a2.generation,
+        scratch_reused: reused,
+        code_bytes: att.image.code.len,
+    );
+    Arm64TierCompileResult(image: att.image, telemetry: tel, arena: a2)
+}
+
+/// Packages a fail-closed error result when validation or lowering declines [fn].
+local finish_err_result(
+    req_tier: Arm64Tier,
+    reason: Arm64FallbackReason,
+    arena: Arm64ScratchArena,
+    reused: bool,
+) -> Arm64TierCompileResult {
+    tel = arm64_empty_telemetry(req_tier) with {
+        executed_tier = #baseline,
+        fell_back = req_tier != #baseline,
+        fallback_reason = reason,
+        scratch_gen = arena.generation,
+        scratch_reused = reused,
+    };
+    Arm64TierCompileResult(image: empty_err_image(), telemetry: tel, arena:)
+}
+
+/// Runs the certified `#baseline` fallback with freshly allocated baseline registers.
+local run_baseline_fallback(
+    fn: IrFunc,
+    req_tier: Arm64Tier,
+    reason: Arm64FallbackReason,
+    arena: Arm64ScratchArena,
+    reused: bool,
+) -> Arm64TierCompileResult {
+    base_fn = arm64_tier_apply_caps(fn, arm64_tier_config(#baseline));
+    att = run_tier_attempt(base_fn, false, arm64_regalloc_cfg(base_fn), false);
+    finish_ok_result(att, req_tier, #baseline, true, reason, arena, reused)
+}
+
+/// Routes [fn] through [tier] with explicit [ra_candidate] and optional [force_mop_reject] hook.
+///
+/// When [tier] is `#quick` or `#o3`, automatically falls back to certified `#baseline` if fuel limits,
+/// [arm64_validate_alloc], lowering, or [verify_meets_with_relocs] reject the pass.
+///
+/// ## Params
+/// - [fn]: Candidate Low-ZIR function.
+/// - [tier]: Requested compilation tier (`#baseline`, `#quick`, or `#o3`).
+/// - [ra_candidate]: Candidate register allocation for the requested tier.
+/// - [force_mop_reject]: Diagnostic hook forcing `MOp` rejection to verify certified fallback.
+/// - [arena]: Reusable generation-indexed worker scratch arena.
+///
+/// ## Returns
+/// Certified [Arm64TierCompileResult] with telemetry and updated [Arm64ScratchArena].
+arm64_compile_tiered_checked(
+    fn: IrFunc,
+    tier: Arm64Tier,
+    ra_candidate: RegAllocResult,
+    force_mop_reject: bool,
+    arena: Arm64ScratchArena,
+) -> Arm64TierCompileResult {
+    (a1, reused) = arm64_scratch_begin(arena, fn.ops.len + DISP_K[#extra_slots]);
+    cfg = arm64_tier_config(tier);
+    capped = arm64_tier_apply_caps(fn, cfg);
+    if validate_ir_func(capped) < 0 { finish_err_result(tier, #lowerFailed, a1, reused) } else if tier
+        != #baseline
+        && !arm64_tier_fits_fuel(capped, cfg) {
+        run_baseline_fallback(fn, tier, #fuelExceeded, a1, reused)
+    } else {
+        att = run_tier_attempt(capped, cfg.enable_opt, ra_candidate, force_mop_reject);
+        if att.ok { finish_ok_result(att, tier, tier, false, #none, a1, reused) } else if tier == #baseline {
+            finish_err_result(#baseline, att.reason, a1, reused)
+        } else { run_baseline_fallback(fn, tier, att.reason, a1, reused) }
+    }
+}
+
+/// Compiles [fn] at requested [tier] using unified AAPCS64 regalloc, validation, and scratch reuse.
+///
+/// ## Params
+/// - [fn]: Candidate Low-ZIR function.
+/// - [tier]: Requested compilation tier (`#baseline`, `#quick`, or `#o3`).
+/// - [arena]: Reusable generation-indexed worker scratch arena.
+///
+/// ## Returns
+/// Certified [Arm64TierCompileResult] with automatic `#o3`/`#quick -> #baseline` fallback.
+arm64_compile_tiered(fn: IrFunc, tier: Arm64Tier, arena: Arm64ScratchArena) -> Arm64TierCompileResult {
+    capped = arm64_tier_apply_caps(fn, arm64_tier_config(tier));
+    if validate_ir_func(capped) < 0 {
+        (a1, reused) = arm64_scratch_begin(arena, fn.ops.len + DISP_K[#extra_slots]);
+        finish_err_result(tier, #lowerFailed, a1, reused)
+    } else {
+        ra = arm64_regalloc_cfg(capped);
+        arm64_compile_tiered_checked(fn, tier, ra, false, arena)
+    }
+}

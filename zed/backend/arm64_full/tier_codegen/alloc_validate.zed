@@ -1,0 +1,490 @@
+//! `$O(N \log N)` Rideau–Leroy symbolic location equation validator for AAPCS64 (`PortCaps = []`).
+//!
+//! Tracks abstract symbolic `(vreg -> phys_gpr | phys_fpr | spill_slot)` equations across Low-ZIR
+//! instructions, `bl` call clobber boundaries, and CFG phi edges using a binary min-heap for `$O(\log N)`
+//! expiration, rejecting any clobber, bank mismatch, reserved register, or unsaved callee-register violation
+//! fail-closed.
+
+import consts.{A64_ENC, A64_REG};
+import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst, ir_op_produces_val};
+import ir_consts.{IR_INTRIN_ID, IR_OP, IR_RC, ir_op_is_any_call, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+import regalloc.{RegAllocResult};
+
+/// Dense location-space constants and AAPCS64 caller-saved register bank bounds.
+local VAL_K = {
+    #fp_base -> 32,
+    #spill_base -> 64,
+    #gpr_caller_lo -> 9,
+    #gpr_caller_hi -> 15,
+    #fp_caller_lo -> 16,
+    #fp_caller_hi -> 28,
+    #stack_align_mask -> 15,
+    #none -> -1,
+    #bit_on -> 1,
+    #step -> 1,
+    #heap_arity -> 2,
+    #reg_bits -> 32,
+};
+
+/// Internal equational validation status atom (`#ok` or fail-closed violation).
+local type AllocErr = #ok | #clobberViolation | #allocMismatch;
+
+/// Certified summary returned when [arm64_validate_alloc] accepts an `(IrFunc, RegAllocResult)` pair.
+///
+/// ## Fields
+/// - [checked_insts]: Total Low-ZIR instructions verified.
+/// - [checked_uses]: Total operand and call-argument equations verified (`loc_val[home(u)] == u`).
+/// - [checked_phis]: Total CFG block-parameter phi transfers verified across edges.
+/// - [spill_slots]: Verified spill-slot count in the allocation result.
+struct Arm64AllocReport { checked_insts: int, checked_uses: int, checked_phis: int, spill_slots: int }
+
+/// Binary min-heap keyed by live-interval `end_pos` for `$O(\log N)` equation expiration.
+local struct LiveHeap { ends: [int], locs: [int], vregs: [int], len: int }
+
+/// Symbolic equational abstract state threaded through the `$O(N \log N)` sweep.
+local struct EqState { loc_val: Map(int, int), heap: LiveHeap, uses_ok: int, phis_ok: int, err: AllocErr }
+
+/// Looks up [k] in [m], returning `@sentinel def` when absent.
+local mget(m: Map(int, int), k: int, def: int) -> int = match m.get(k) { #notFound -> @sentinel def, v -> v };
+
+/// Returns `true` iff bit [idx] (`0..=31`) is set in [mask].
+local bit_has(mask: int, idx: int) -> bool = idx >= 0
+    && idx < VAL_K[#reg_bits]
+    && bitAnd(shr(mask, idx), VAL_K[#bit_on]) != 0;
+
+/// Maps SSA vreg [vid] to its dense location key (`0..=31` GPR, `32..=63` FP, `64+slot` spill, or `-1`).
+///
+/// ## Params
+/// - [fn]: Low-ZIR function.
+/// - [ra]: Candidate AAPCS64 register allocation result.
+/// - [vid]: Virtual register index (`0..<fn.ops.len`).
+///
+/// ## Returns
+/// Dense location key, or `-1` if [vid] has no valid home location.
+vreg_eq_loc(fn: IrFunc, ra: RegAllocResult, vid: int) -> int {
+    r = gi(ra.vreg_phys, vid, VAL_K[#none]);
+    sp = gi(ra.vreg_spill, vid, VAL_K[#none]);
+    is_fp = ir_op_is_fp_dst(gi(fn.ops, vid, VAL_K[#none]), gi(fn.vty, vid, VAL_K[#none]));
+    if r >= 0 && sp < 0 { if is_fp { VAL_K[#fp_base] + r } else { r } } else if r < 0 && sp >= 0 {
+        VAL_K[#spill_base] + sp
+    } else { VAL_K[#none] }
+}
+
+/// Pushes `(end_pos, loc, vreg)` onto min-heap [h] in `$O(\log N)`.
+local lheap_push(h: LiveHeap, end_pos: int, loc: int, vreg: int) -> LiveHeap {
+    idx0 = h.len;
+    es0 = if idx0 < h.ends.len then set_i(h.ends, idx0, end_pos) else h.ends.push(end_pos);
+    ls0 = if idx0 < h.locs.len then set_i(h.locs, idx0, loc) else h.locs.push(loc);
+    vs0 = if idx0 < h.vregs.len then set_i(h.vregs, idx0, vreg) else h.vregs.push(vreg);
+    sift = loop {
+        initial .es = es0;
+        initial .ls = ls0;
+        initial .vs = vs0;
+        initial cur = idx0;
+        while cur > 0 && gi(es, cur, 0) < gi(es, (cur - VAL_K[#step]) div VAL_K[#heap_arity], 0);
+        par = (cur - VAL_K[#step]) div VAL_K[#heap_arity];
+        pe = gi(es, par, 0);
+        pl = gi(ls, par, 0);
+        pv = gi(vs, par, 0);
+        es' = set_i(set_i(es, par, gi(es, cur, 0)), cur, pe);
+        ls' = set_i(set_i(ls, par, gi(ls, cur, 0)), cur, pl);
+        vs' = set_i(set_i(vs, par, gi(vs, cur, 0)), cur, pv);
+        cur' = par;
+    };
+    LiveHeap(ends: sift.es, locs: sift.ls, vregs: sift.vs, len: idx0 + VAL_K[#step])
+}
+
+/// Pops the minimum-`end_pos` entry from non-empty min-heap [h] in `$O(\log N)`.
+local lheap_pop(h: LiveHeap) -> LiveHeap {
+    nlen = h.len - VAL_K[#step];
+    if nlen <= 0 { LiveHeap(ends: h.ends, locs: h.locs, vregs: h.vregs, len: 0) } else {
+        sift = loop {
+            initial .es = set_i(h.ends, 0, gi(h.ends, nlen, 0));
+            initial .ls = set_i(h.locs, 0, gi(h.locs, nlen, 0));
+            initial .vs = set_i(h.vregs, 0, gi(h.vregs, nlen, 0));
+            initial cur = 0;
+            initial done = false;
+            while !done;
+            lc = cur * VAL_K[#heap_arity] + VAL_K[#step];
+            rc = lc + VAL_K[#step];
+            s1 = if lc < nlen && gi(es, lc, 0) < gi(es, cur, 0) then lc else cur;
+            sm = if rc < nlen && gi(es, rc, 0) < gi(es, s1, 0) then rc else s1;
+            if sm == cur {
+                done' = true;
+            } else {
+                ce = gi(es, cur, 0);
+                cl = gi(ls, cur, 0);
+                cv = gi(vs, cur, 0);
+                es' = set_i(set_i(es, cur, gi(es, sm, 0)), sm, ce);
+                ls' = set_i(set_i(ls, cur, gi(ls, sm, 0)), sm, cl);
+                vs' = set_i(set_i(vs, cur, gi(vs, sm, 0)), sm, cv);
+                cur' = sm;
+            };
+        };
+        LiveHeap(ends: sift.es, locs: sift.ls, vregs: sift.vs, len: nlen)
+    }
+}
+
+/// Builds a 32-bit bitmask of unique callee-saved physical registers in `[lo ..= hi]`, else `-1`.
+local build_callee_mask(regs: [int], lo: int[0..=31], hi: int[0..=31]) -> int {
+    res = loop i {
+        initial .mask = 0;
+        initial .ok = true;
+        while i < regs.len && ok;
+        r = gi(regs, i, VAL_K[#none]);
+        if r < lo || r > hi || bit_has(mask, r) {
+            ok' = false;
+        } else {
+            mask' = bitOr(mask, shl(VAL_K[#bit_on], r));
+        };
+    };
+    if res.ok then res.mask else VAL_K[#none]
+}
+
+/// Checks whether physical GPR [r] is allocatable and saved if callee-saved (`x19..x28`, `x9..x15`).
+local valid_gpr_phys(r: int, cal_gpr: int) -> bool = r >= VAL_K[#gpr_caller_lo] && r <= VAL_K[#gpr_caller_hi]
+    || r >= A64_REG[#callee_saved_lo] && r <= A64_REG[#callee_gpr_hi] && bit_has(cal_gpr, r);
+
+/// Checks whether physical FP reg [r] is allocatable and saved if callee-saved (`d8..d15`, `d16..d28`).
+local valid_fp_phys(r: int, cal_fp: int) -> bool = r >= VAL_K[#fp_caller_lo] && r <= VAL_K[#fp_caller_hi]
+    || r >= A64_REG[#simd_callee_lo] && r <= A64_REG[#simd_callee_hi] && bit_has(cal_fp, r);
+
+/// Validates structural AAPCS64 frame alignment, callee-save sets, and home locations in `$O(N)`.
+local verify_plan_structure(fn: IrFunc, ra: RegAllocResult) -> bool {
+    n = fn.ops.len;
+    cal_gpr = build_callee_mask(ra.callee_gprs, A64_REG[#callee_saved_lo], A64_REG[#callee_gpr_hi]);
+    cal_fp = build_callee_mask(ra.callee_fps, A64_REG[#simd_callee_lo], A64_REG[#simd_callee_hi]);
+    hdr_ok = n >= 1
+        && ra.vreg_phys.len == n
+        && ra.vreg_is_fp.len == n
+        && ra.vreg_spill.len == n
+        && ra.spill_slots >= 0
+        && ra.frame_bytes >= A64_ENC[#stack_align]
+        && bitAnd(ra.frame_bytes, VAL_K[#stack_align_mask]) == 0
+        && cal_gpr >= 0
+        && cal_fp >= 0;
+    if !hdr_ok { false } else {
+        loop i {
+            initial .ok = true;
+            while i < n && ok;
+            op = gi(fn.ops, i, VAL_K[#none]);
+            im = gi(fn.imm, i, 0);
+            if ir_op_produces_val(op, im) {
+                r = gi(ra.vreg_phys, i, VAL_K[#none]);
+                sp = gi(ra.vreg_spill, i, VAL_K[#none]);
+                is_fp = ir_op_is_fp_dst(op, gi(fn.vty, i, VAL_K[#none]));
+                flag_ok = gi(ra.vreg_is_fp, i, VAL_K[#none]) == (if is_fp then 1 else 0);
+                has_reg = r >= 0 && sp < 0;
+                has_sp = r < 0 && sp >= 0 && sp < ra.spill_slots;
+                reg_ok = has_reg && (if is_fp then valid_fp_phys(r, cal_fp) else valid_gpr_phys(r, cal_gpr));
+                if !(flag_ok && (reg_ok || has_sp)) {
+                    ok' = false;
+                };
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff [op] consumes operand `a0` as a value vreg.
+local op_reads_u0(op: int) -> bool = op >= IR_OP[#add] && op <= IR_OP[#load_idx]
+    || op == IR_OP[#call_indirect]
+    || op >= IR_OP[#tail_call_indirect] && op <= IR_OP[#wipe]
+    || op >= IR_OP[#br_if] && op <= IR_OP[#ret];
+
+/// Returns `true` iff [op] with immediate [im] consumes operand `a1` as a value vreg.
+local op_reads_u1(op: int, im: int) -> bool = op >= IR_OP[#add] && op <= IR_OP[#sar]
+    || op >= IR_OP[#cmp_eq] && op <= IR_OP[#fdiv]
+    || op == IR_OP[#fmadd]
+    || op == IR_OP[#fcmp_lt]
+    || op == IR_OP[#fcmp_eq]
+    || op == IR_OP[#store_off]
+    || op == IR_OP[#load_idx]
+    || op == IR_OP[#make_word_pair]
+    || op == IR_OP[#rc_op] && im == IR_RC[#closure_new]
+    || op == IR_OP[#intrin] && im >= IR_INTRIN_ID[#pmull] && im <= IR_INTRIN_ID[#tbl];
+
+/// Extends live end [ends] for one operand [u] used at position [pos].
+local touch_use(ends: [int], u: int, pos: int) -> [int] = if u >= 0
+    && u < ends.len
+    && pos > gi(ends, u, VAL_K[#none]) then set_i(ends, u, pos) else ends;
+
+/// Extends live ends for all source vregs on phi edge [eid] at branch position [pos].
+local touch_edge_uses(fn: IrFunc, ends: [int], eid: int, pos: int) -> [int] {
+    st = gi(fn.edge_start, eid, 0);
+    ln = gi(fn.edge_len, eid, 0);
+    loop k {
+        initial .ee = ends;
+        while k < ln;
+        ee' = touch_use(ee, gi(fn.edge_srcs, st + k, VAL_K[#none]), pos);
+    }.ee
+}
+
+/// Updates live ends for all operands, call args, and phi edges of instruction [i].
+local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
+    op = gi(fn.ops, i, 0);
+    u0 = gi(fn.a0, i, VAL_K[#none]);
+    u1 = gi(fn.a1, i, VAL_K[#none]);
+    u2 = gi(fn.a2, i, VAL_K[#none]);
+    im = gi(fn.imm, i, 0);
+    ax = gi(fn.aux, i, VAL_K[#none]);
+    e0 = if i > gi(ends, i, VAL_K[#none]) then set_i(ends, i, i) else ends;
+    e1 = if op_reads_u0(op) then touch_use(e0, u0, i) else e0;
+    e2 = if op_reads_u1(op, im) then touch_use(e1, u1, i) else e1;
+    e3 = if op == IR_OP[#select] || op == IR_OP[#fmadd] then touch_use(e2, u2, i) else e2;
+    e4 = if ir_op_is_any_call(op) {
+        loop k {
+            initial .ee = e3;
+            while k < u1;
+            ee' = touch_use(ee, gi(fn.call_args, u2 + k, VAL_K[#none]), i);
+        }.ee
+    } else if op == IR_OP[#ret] {
+        ew1 = if u1 >= 0 then touch_use(e3, u1, i) else e3;
+        if u0 >= 0 && gi(fn.ops, u0, VAL_K[#none]) == IR_OP[#make_word_pair] {
+            touch_use(touch_use(ew1, gi(fn.a0, u0, VAL_K[#none]), i), gi(fn.a1, u0, VAL_K[#none]), i)
+        } else { ew1 }
+    } else { e3 };
+    if op == IR_OP[#jmp] || op == IR_OP[#br_if] {
+        ea = if im >= 0 then touch_edge_uses(fn, e4, im, i) else e4;
+        if op == IR_OP[#br_if] && ax >= 0 then touch_edge_uses(fn, ea, ax, i) else ea
+    } else { e4 }
+}
+
+/// Computes exact live-interval end positions with loop backedge extension in `$O(N + B)`.
+local compute_live_ends(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    scan = loop i {
+        initial .ends = fill_i(n, 0);
+        initial .blk_phi_end = fill_i(fn.num_blocks, VAL_K[#none]);
+        initial .loop_ext = fill_i(fn.num_blocks, VAL_K[#none]);
+        while i < n;
+        ends' = touch_inst_uses(fn, ends, i);
+        op = gi(fn.ops, i, 0);
+        cur_b = gi(fn.blk, i, 0);
+        if op == IR_OP[#block_param] {
+            blk_phi_end' = set_i(blk_phi_end, cur_b, i);
+        };
+        u0 = gi(fn.a0, i, VAL_K[#none]);
+        u1 = gi(fn.a1, i, VAL_K[#none]);
+        u2 = gi(fn.a2, i, VAL_K[#none]);
+        if op == IR_OP[#jmp] && u0 <= cur_b && i > gi(loop_ext, u0, VAL_K[#none]) {
+            loop_ext' = set_i(loop_ext, u0, i);
+        } else if op == IR_OP[#br_if] {
+            le1 = if u1 <= cur_b && i > gi(loop_ext, u1, VAL_K[#none]) then set_i(
+                loop_ext,
+                u1,
+                i,
+            ) else loop_ext;
+            loop_ext' = if u2 <= cur_b && i > gi(le1, u2, VAL_K[#none]) then set_i(le1, u2, i) else le1;
+        };
+    };
+    hdr_end = loop b {
+        initial .out = fill_i(fn.num_blocks, VAL_K[#none]);
+        initial cur_max = VAL_K[#none];
+        while b < fn.num_blocks;
+        v = gi(scan.loop_ext, b, VAL_K[#none]);
+        nx = if v > cur_max then v else cur_max;
+        cur_max' = nx;
+        out' = set_i(out, b, nx);
+    }.out;
+    loop i {
+        initial .ee = scan.ends;
+        while i < n;
+        e0 = gi(ee, i, i);
+        phi_min = if gi(fn.ops, i, 0) == IR_OP[#block_param] then gi(
+            scan.blk_phi_end,
+            gi(fn.blk, i, 0),
+            e0,
+        ) else e0;
+        e_cur = if phi_min > e0 then phi_min else e0;
+        ext = gi(hdr_end, gi(fn.blk, e_cur, 0), VAL_K[#none]);
+        best = if ext > e_cur then ext else e_cur;
+        if best > e0 {
+            ee' = set_i(ee, i, best);
+        };
+    }.ee
+}
+
+/// Expires all live equations with `end_pos < pos` from [st] in amortized `$O(\log N)`.
+local expire_equations(st: EqState, pos: int) -> EqState {
+    res = loop {
+        initial .h = st.heap;
+        initial .lv = st.loc_val;
+        while h.len > 0 && gi(h.ends, 0, 0) < pos;
+        loc = gi(h.locs, 0, VAL_K[#none]);
+        v = gi(h.vregs, 0, VAL_K[#none]);
+        if mget(lv, loc, VAL_K[#none]) == v {
+            lv*.set(loc, VAL_K[#none]);
+        };
+        h' = lheap_pop(h);
+    };
+    st with { heap = res.h, loc_val = res.lv }
+}
+
+/// Verifies the Rideau–Leroy symbolic equation `loc_val[home(u)] == u` for one operand [u].
+local check_use_eq(st: EqState, fn: IrFunc, ra: RegAllocResult, u: int) -> EqState {
+    if st.err != #ok { st } else if u < 0 || u >= fn.ops.len { st with { err = #allocMismatch } } else {
+        loc = vreg_eq_loc(fn, ra, u);
+        held = mget(st.loc_val, loc, VAL_K[#none]);
+        if loc < 0 { st with { err = #allocMismatch } } else if held != u {
+            st with { err = #clobberViolation }
+        } else { st with { uses_ok = st.uses_ok + VAL_K[#step] } }
+    }
+}
+
+/// Verifies all `call_args[start .. start + len)` operand equations in `$O(\text{len} \cdot \log N)`.
+local check_call_arg_eqs(
+    st: EqState,
+    fn: IrFunc,
+    ra: RegAllocResult,
+    start: int,
+    len: int,
+) -> EqState = loop k {
+    initial .s = st;
+    while k < len && s.err == #ok;
+    s' = check_use_eq(s, fn, ra, gi(fn.call_args, start + k, VAL_K[#none]));
+}.s;
+
+/// Clobbers all AAPCS64 caller-saved GPRs (`x9..x15`) and FP regs (`d16..d28`) at call site [pos].
+local clobber_caller_saved(st: EqState, ends: [int], pos: int) -> EqState {
+    g_res = loop k {
+        initial .lv = st.loc_val;
+        initial .err = st.err;
+        while k <= VAL_K[#gpr_caller_hi] - VAL_K[#gpr_caller_lo] && err == #ok;
+        r = VAL_K[#gpr_caller_lo] + k;
+        held = mget(lv, r, VAL_K[#none]);
+        if held >= 0 {
+            if gi(ends, held, VAL_K[#none]) > pos {
+                err' = #clobberViolation;
+            };
+            lv*.set(r, VAL_K[#none]);
+        };
+    };
+    f_res = loop k {
+        initial .lv = g_res.lv;
+        initial .err = g_res.err;
+        while k <= VAL_K[#fp_caller_hi] - VAL_K[#fp_caller_lo] && err == #ok;
+        loc = VAL_K[#fp_base] + VAL_K[#fp_caller_lo] + k;
+        held = mget(lv, loc, VAL_K[#none]);
+        if held >= 0 {
+            if gi(ends, held, VAL_K[#none]) > pos {
+                err' = #clobberViolation;
+            };
+            lv*.set(loc, VAL_K[#none]);
+        };
+    };
+    st with { loc_val = f_res.lv, err = f_res.err }
+}
+
+/// Validates CFG phi edge [eid]: source equations, FP/GPR bank parity, and distinct dst locations.
+local check_phi_edge(st: EqState, fn: IrFunc, ra: RegAllocResult, eid: int) -> EqState {
+    if st.err != #ok || eid < 0 { st } else if eid >= fn.edge_start.len {
+        st with { err = #allocMismatch }
+    } else {
+        base = gi(fn.edge_start, eid, 0);
+        ln = gi(fn.edge_len, eid, 0);
+        loop k {
+            initial .s = st;
+            initial .seen: Map(int, int) = Map();
+            while k < ln && s.err == #ok;
+            sv = gi(fn.edge_srcs, base + k, VAL_K[#none]);
+            dv = gi(fn.edge_dsts, base + k, VAL_K[#none]);
+            s1 = check_use_eq(s, fn, ra, sv);
+            if s1.err != #ok {
+                s' = s1;
+            } else if dv < 0 || dv >= fn.ops.len || gi(fn.ops, dv, VAL_K[#none]) != IR_OP[#block_param] {
+                s' = s1 with { err = #allocMismatch };
+            } else {
+                s_fp = ir_op_is_fp_dst(gi(fn.ops, sv, VAL_K[#none]), gi(fn.vty, sv, VAL_K[#none]));
+                d_fp = ir_op_is_fp_dst(gi(fn.ops, dv, VAL_K[#none]), gi(fn.vty, dv, VAL_K[#none]));
+                dloc = vreg_eq_loc(fn, ra, dv);
+                if s_fp != d_fp || dloc < 0 || mget(seen, dloc, VAL_K[#none]) >= 0 {
+                    s' = s1 with { err = #allocMismatch };
+                } else {
+                    seen*.set(dloc, dv);
+                    s' = s1 with { phis_ok = s1.phis_ok + VAL_K[#step] };
+                };
+            };
+        }.s
+    }
+}
+
+/// Validates one Low-ZIR instruction [i] during the `$O(N \log N)` Rideau–Leroy equational sweep.
+local step_inst_eq(st: EqState, fn: IrFunc, ends: [int], ra: RegAllocResult, i: int) -> EqState {
+    op = gi(fn.ops, i, VAL_K[#none]);
+    u0 = gi(fn.a0, i, VAL_K[#none]);
+    u1 = gi(fn.a1, i, VAL_K[#none]);
+    u2 = gi(fn.a2, i, VAL_K[#none]);
+    im = gi(fn.imm, i, 0);
+    ax = gi(fn.aux, i, VAL_K[#none]);
+    s0 = expire_equations(st, i);
+    s1 = if op_reads_u0(op) && !(op == IR_OP[#ret] && u0 < 0) then check_use_eq(s0, fn, ra, u0) else s0;
+    s2 = if op_reads_u1(op, im) then check_use_eq(s1, fn, ra, u1) else s1;
+    s3 = if op == IR_OP[#select] || op == IR_OP[#fmadd] then check_use_eq(s2, fn, ra, u2) else s2;
+    s4 = if ir_op_is_any_call(op) { check_call_arg_eqs(s3, fn, ra, u2, u1) } else if op == IR_OP[#ret] {
+        sr1 = if u1 >= 0 then check_use_eq(s3, fn, ra, u1) else s3;
+        if u0 >= 0 && gi(fn.ops, u0, VAL_K[#none]) == IR_OP[#make_word_pair] {
+            check_use_eq(
+                check_use_eq(sr1, fn, ra, gi(fn.a0, u0, VAL_K[#none])),
+                fn,
+                ra,
+                gi(fn.a1, u0, VAL_K[#none]),
+            )
+        } else { sr1 }
+    } else { s3 };
+    s5 = if op == IR_OP[#jmp] || op == IR_OP[#br_if] {
+        se1 = check_phi_edge(s4, fn, ra, im);
+        if op == IR_OP[#br_if] then check_phi_edge(se1, fn, ra, ax) else se1
+    } else { s4 };
+    clobbers = ir_op_is_call(op) || !fn.cryptosafe && ir_op_is_checked_int(op, im);
+    s6 = if s5.err == #ok && clobbers then clobber_caller_saved(s5, ends, i) else s5;
+    if s6.err != #ok || !ir_op_produces_val(op, im) { s6 } else {
+        loc = vreg_eq_loc(fn, ra, i);
+        held = mget(s6.loc_val, loc, VAL_K[#none]);
+        if loc < 0 { s6 with { err = #allocMismatch } } else if held >= 0
+            && held != i
+            && gi(ends, held, VAL_K[#none]) > i { s6 with { err = #clobberViolation } } else {
+            s6 with { loc_val = s6.loc_val.set(loc, i), heap = lheap_push(s6.heap, gi(ends, i, i), loc, i) }
+        }
+    }
+}
+
+/// Validates semantic `(vreg -> phys_gpr | phys_fpr | spill_slot)` equivalence in `$O(N \log N)`.
+///
+/// ## Params
+/// - [fn]: Validated pre-allocation Low-ZIR SSA function.
+/// - [ra]: Candidate [RegAllocResult] from AAPCS64 register allocation.
+///
+/// ## Returns
+/// Certified [Arm64AllocReport], or fail-closed `#invalidPlan` / `#clobberViolation` / `#allocMismatch`.
+arm64_validate_alloc(fn: IrFunc, ra: RegAllocResult) -> Arm64AllocReport
+    | #invalidPlan
+    | #clobberViolation
+    | #allocMismatch {
+    if !verify_plan_structure(fn, ra) { #invalidPlan } else {
+        ends = compute_live_ends(fn);
+        n = fn.ops.len;
+        init_st = EqState(
+            loc_val: Map(),
+            heap: LiveHeap(ends: [], locs: [], vregs: [], len: 0),
+            uses_ok: 0,
+            phis_ok: 0,
+            err: #ok,
+        );
+        fin = loop i {
+            initial .st = init_st;
+            while i < n && st.err == #ok;
+            st' = step_inst_eq(st, fn, ends, ra, i);
+        }.st;
+        match fin.err {
+            #ok -> Arm64AllocReport(
+                checked_insts: n,
+                checked_uses: fin.uses_ok,
+                checked_phis: fin.phis_ok,
+                spill_slots: ra.spill_slots,
+            ),
+            #clobberViolation -> #clobberViolation,
+            #allocMismatch -> #allocMismatch,
+        }
+    }
+}
