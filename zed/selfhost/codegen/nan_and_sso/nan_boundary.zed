@@ -1,0 +1,246 @@
+//! Boundary-only IEEE-754 `f64` NaN canonicalization classifier and IR rewrite pass (Phase E / Rain #2).
+//!
+//! Pure unboxed arithmetic instructions (`#fadd`, `#fsub`, `#fmul`, `#fdiv`, `#fsqrt`, `#fma`) stay
+//! branch-free with zero post-op NaN canonicalization stalls inside hot loops, while every observation and
+//! boxing boundary (`#boxWord`, `#toBits`, `#fromBits`, `#signbit`, `#copySign`, `#totalOrder`, `#hash`,
+//! `#minMax`, `#wireEncode`, `#ffiExport`, `#format`) canonicalizes any quiet or signaling NaN payload
+//! bit-identically to `CANON_QNAN_BITS` (`0x7ff8_0000_0000_0000`). Passing `--debug-nan-origin` overrides the
+//! pass to retain NaN canonicalization checks on all float ops for origin debugging.
+//!
+//! ## Invariants
+//! - Every `FloatBoundaryOp` retains `emit_nan_canon == true` in both `#boundaryOnly` and `#debugNanOrigin`
+//!   modes.
+//! - Every `FloatArithOp` has `emit_nan_canon == false` in `#boundaryOnly` mode and `true` in
+//!   `#debugNanOrigin` mode.
+//! - Non-NaN IEEE-754 `f64` bit patterns (including `+0.0`, `-0.0`, subnormals, and `+-Inf`) are preserved
+//!   bit-identically by `canonicalize_qnan_bits`.
+
+/// IEEE-754 binary64 bit-layout constants for pure-integer NaN detection and canonicalization.
+local F64_IEEE = {
+    #canonQnanBits -> 9221120237041090560,
+    #mantissaScale -> 4503599627370496,
+    #expMask -> 2048,
+    #expAllOnes -> 2047,
+    #signBitMask -> 9223372036854775807,
+};
+
+/// Canonical quiet-NaN IEEE-754 `f64` bit pattern (`0x7ff8_0000_0000_0000`).
+CANON_QNAN_BITS = F64_IEEE[#canonQnanBits];
+
+/// Pure unboxed IEEE-754 arithmetic operations that remain branch-free under boundary-only NaN canon.
+type FloatArithOp = #fadd | #fsub | #fmul | #fdiv | #fsqrt | #fma;
+
+/// Observation and boxing boundaries where NaN payloads become bit-observable and must be canonicalized.
+type FloatBoundaryOp = #boxWord
+    | #toBits
+    | #fromBits
+    | #signbit
+    | #copySign
+    | #totalOrder
+    | #hash
+    | #minMax
+    | #wireEncode
+    | #ffiExport
+    | #format;
+
+/// Closed union of all float operations inspected by the boundary-only NaN canonicalization pass.
+type FloatOp = FloatArithOp | FloatBoundaryOp;
+
+/// Classification bucket assigned to each [FloatOp].
+type FloatOpClass = #unboxedArith | #observationBoundary;
+
+/// NaN canonicalization policy mode (`#boundaryOnly` default vs. `--debug-nan-origin` override).
+type NanCanonMode = #boundaryOnly | #debugNanOrigin;
+
+/// Single float IR instruction processed by [rewrite_nan_boundaries].
+///
+/// ## Fields
+/// - [id]: Non-negative SSA instruction identifier.
+/// - [op]: Float arithmetic or boundary operation kind.
+/// - [in_loop]: `true` when this instruction resides inside a loop body.
+/// - [emit_nan_canon]: Whether a post-op NaN canonicalization sequence is emitted.
+/// - [origin_tag]: Non-negative source-origin tag preserved for `--debug-nan-origin`.
+struct FloatIrInst { id: int[0..], op: FloatOp, in_loop: bool, emit_nan_canon: bool, origin_tag: int[0..] }
+
+/// Telemetry counters recorded by [rewrite_nan_boundaries].
+///
+/// ## Fields
+/// - [total_ops]: Total float IR instructions visited.
+/// - [arith_ops]: Count of `#unboxedArith` instructions.
+/// - [boundary_ops]: Count of `#observationBoundary` instructions.
+/// - [canon_kept]: Count of instructions emitting NaN canonicalization after rewriting.
+/// - [canon_eliminated]: Count of redundant NaN canonicalization sequences removed.
+/// - [inner_loop_stalls_eliminated]: Eliminated NaN stalls specifically inside loop bodies.
+struct NanRewriteTelemetry {
+    total_ops: int[0..],
+    arith_ops: int[0..],
+    boundary_ops: int[0..],
+    canon_kept: int[0..],
+    canon_eliminated: int[0..],
+    inner_loop_stalls_eliminated: int[0..],
+}
+
+/// Output of [rewrite_nan_boundaries] containing rewritten instructions, telemetry, and active mode.
+///
+/// ## Fields
+/// - [insts]: Rewritten float IR instruction stream.
+/// - [telemetry]: Pass statistics including eliminated inner-loop NaN stalls.
+/// - [mode]: Active [NanCanonMode] applied during the rewrite.
+struct NanRewriteResult { insts: [FloatIrInst], telemetry: NanRewriteTelemetry, mode: NanCanonMode }
+
+/// Parses a CLI flag string into a [NanCanonMode] (`"--debug-nan-origin"` enables full checks).
+///
+/// ## Params
+/// - [flag]: Raw CLI flag token.
+///
+/// ## Returns
+/// `#debugNanOrigin` when [flag] equals `"--debug-nan-origin"`, otherwise `#boundaryOnly`.
+nan_mode_from_flag(flag: Utf8String) -> NanCanonMode = if flag == "--debug-nan-origin" {
+    #debugNanOrigin
+} else { #boundaryOnly };
+
+/// Classifies a [FloatOp] into `#unboxedArith` vs. `#observationBoundary`.
+///
+/// ## Params
+/// - [op]: Float operation to classify.
+///
+/// ## Returns
+/// `#unboxedArith` for pure unboxed arithmetic ops; `#observationBoundary` for all observation/boxing ops.
+classify_float_op(op: FloatOp) -> FloatOpClass = match op {
+    (#fadd | #fsub | #fmul | #fdiv | #fsqrt | #fma) -> #unboxedArith,
+    (#boxWord
+    | #toBits
+    | #fromBits
+    | #signbit
+    | #copySign
+    | #totalOrder
+    | #hash
+    | #minMax
+    | #wireEncode
+    | #ffiExport
+    | #format) -> #observationBoundary,
+};
+
+/// Returns `true` iff [op] requires post-op NaN canonicalization under [mode].
+///
+/// ## Params
+/// - [op]: Float operation being lowered.
+/// - [mode]: Active [NanCanonMode].
+///
+/// ## Returns
+/// Always `true` in `#debugNanOrigin` mode; `true` only for `#observationBoundary` in `#boundaryOnly`.
+float_op_needs_nan_canon(op: FloatOp, mode: NanCanonMode) -> bool = match mode {
+    #debugNanOrigin -> true,
+    #boundaryOnly -> classify_float_op(op) == #observationBoundary,
+};
+
+/// Returns `true` iff raw 64-bit IEEE-754 pattern [bits] encodes any signaling or quiet NaN.
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 `f64` bit pattern.
+///
+/// ## Returns
+/// `true` iff the 11-bit exponent is all-ones (`2047`) and the 52-bit mantissa is non-zero.
+f64_bits_is_nan(bits: int) -> bool {
+    // Mask off the sign bit so positive and negative NaN payloads share one arithmetic path.
+    mag = bitAnd(bits, F64_IEEE[#signBitMask]);
+    q = mag div F64_IEEE[#mantissaScale];
+    mant = mag - q * F64_IEEE[#mantissaScale];
+    exp = q - q div F64_IEEE[#expMask] * F64_IEEE[#expMask];
+    exp == F64_IEEE[#expAllOnes] && mant != 0
+}
+
+/// Canonicalizes any NaN bit pattern to `CANON_QNAN_BITS`, preserving all non-NaN bit patterns verbatim.
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 `f64` bit pattern.
+///
+/// ## Returns
+/// `CANON_QNAN_BITS` if [bits] is NaN, otherwise [bits] unchanged.
+canonicalize_qnan_bits(bits: int) -> int = if f64_bits_is_nan(bits) { CANON_QNAN_BITS } else { bits };
+
+/// Evaluates the boundary-only NaN canonicalization effect for [op] on [raw_bits] under [mode].
+///
+/// ## Params
+/// - [op]: Float operation being executed.
+/// - [raw_bits]: Raw 64-bit IEEE-754 `f64` bit pattern produced or observed by [op].
+/// - [mode]: Active [NanCanonMode].
+///
+/// ## Returns
+/// Canonicalized bit pattern when [op] requires NaN canonicalization under [mode], else [raw_bits].
+apply_boundary_nan_canon(op: FloatOp, raw_bits: int, mode: NanCanonMode) -> int = if float_op_needs_nan_canon(
+    op,
+    mode,
+) { canonicalize_qnan_bits(raw_bits) } else { raw_bits };
+
+/// Rewrites a float IR instruction stream to drop redundant inner NaN canonicalization stalls.
+///
+/// ## Params
+/// - [insts]: Input float IR instructions (typically with conservative `emit_nan_canon: true`).
+/// - [mode]: Active [NanCanonMode] (`#boundaryOnly` or `#debugNanOrigin`).
+///
+/// ## Returns
+/// [NanRewriteResult] holding rewritten instructions and stall-elimination telemetry.
+rewrite_nan_boundaries(insts: [FloatIrInst], mode: NanCanonMode) -> NanRewriteResult {
+    r = loop i {
+        initial .out: [FloatIrInst] = [];
+        initial .arith_ops: int[0..] = 0;
+        initial .boundary_ops: int[0..] = 0;
+        initial .canon_kept: int[0..] = 0;
+        initial .canon_eliminated: int[0..] = 0;
+        initial .loop_stalls_elim: int[0..] = 0;
+        while i < insts.len;
+        inst = insts[i];
+        cls = classify_float_op(inst.op);
+        keep = float_op_needs_nan_canon(inst.op, mode);
+        eliminated = inst.emit_nan_canon && !keep;
+        if cls == #unboxedArith {
+            arith_ops' = arith_ops + 1;
+        } else {
+            boundary_ops' = boundary_ops + 1;
+        };
+        if keep {
+            canon_kept' = canon_kept + 1;
+        };
+        if eliminated {
+            canon_eliminated' = canon_eliminated + 1;
+            if inst.in_loop {
+                loop_stalls_elim' = loop_stalls_elim + 1;
+            };
+        };
+        out' = out.push(inst with { emit_nan_canon = keep });
+    };
+    telemetry = NanRewriteTelemetry(
+        total_ops: insts.len,
+        arith_ops: r.arith_ops,
+        boundary_ops: r.boundary_ops,
+        canon_kept: r.canon_kept,
+        canon_eliminated: r.canon_eliminated,
+        inner_loop_stalls_eliminated: r.loop_stalls_elim,
+    );
+    NanRewriteResult(insts: r.out, telemetry:, mode:)
+}
+
+/// Verifies post-rewrite invariants across every instruction and telemetry counter in [res].
+///
+/// ## Params
+/// - [res]: Completed [NanRewriteResult] to audit.
+///
+/// ## Returns
+/// `true` iff every instruction's `emit_nan_canon` matches [float_op_needs_nan_canon] and telemetry sums
+/// hold.
+verify_boundary_invariants(res: NanRewriteResult) -> bool {
+    insts = res.insts;
+    t = res.telemetry;
+    counts_ok = t.total_ops == insts.len
+        && t.arith_ops + t.boundary_ops == t.total_ops
+        && t.inner_loop_stalls_eliminated <= t.canon_eliminated;
+    loop i {
+        initial .ok = counts_ok;
+        while i < insts.len && ok;
+        inst = insts[i];
+        if inst.emit_nan_canon != float_op_needs_nan_canon(inst.op, res.mode) {
+            ok' = false;
+        };
+    }.ok
+}
