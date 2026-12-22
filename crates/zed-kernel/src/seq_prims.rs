@@ -241,7 +241,7 @@ impl EvalSession<'_, '_> {
             };
             let mut pairs: Vec<(&Value, bool)> = vec![(&coll, coll_ok)];
             if let Some(ref kf) = key_fn {
-                pairs.push((kf, matches!(kf, Value::Closure(_))));
+                pairs.push((kf, self.borrow_closure(kf).is_some()));
             }
             return propagate_args(prim, &pairs, self.atoms)
                 .map(EvalOutcome::Value)
@@ -258,7 +258,9 @@ impl EvalSession<'_, '_> {
         let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(entries.len());
         if has_key {
             let kf = key_fn.ok_or(KernelError::TypeMismatch { prim })?;
-            let two_arg = matches!(kf, Value::Closure(ref c) if c.params.len() == 2);
+            let two_arg = self
+                .borrow_closure(&kf)
+                .is_some_and(|c| c.params.len() == 2);
             for (k_val, elem) in entries {
                 let call_args = if two_arg {
                     vec![k_val, elem.clone()]
@@ -305,14 +307,16 @@ impl EvalSession<'_, '_> {
             let coll_ok = is_ordered_coll(&self.families, &coll);
             let pairs = [
                 (&coll, coll_ok),
-                (&key_fn, matches!(key_fn, Value::Closure(_))),
+                (&key_fn, self.borrow_closure(&key_fn).is_some()),
             ];
             return propagate_args(prim, &pairs, self.atoms)
                 .map(EvalOutcome::Value)
                 .map_err(EvalBreak::Err);
         }
         let entries = self.extract_ordered_kv(prim, "chunkBy", coll)?;
-        let two_arg = matches!(key_fn, Value::Closure(ref c) if c.params.len() == 2);
+        let two_arg = self
+            .borrow_closure(&key_fn)
+            .is_some_and(|c| c.params.len() == 2);
         let mut chunks: Vec<Value> = Vec::new();
         let mut cur_key: Option<Value> = None;
         let mut cur_run: Vec<Value> = Vec::new();

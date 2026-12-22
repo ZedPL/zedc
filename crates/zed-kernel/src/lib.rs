@@ -128,6 +128,7 @@ pub use crate::value::{
     Closure, FamilyId, IntRange, SurfaceOrdering, Value, ieee_order, merge_failure_atoms,
     surface_eq, surface_max, surface_min, surface_order, try_surface_eq,
 };
+pub use crate::value_into::ClosureId;
 pub use crate::value_ord::canonical_value_cmp;
 
 /// Deterministic reference evaluator over [`TermArena`] using an empty

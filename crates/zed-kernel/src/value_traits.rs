@@ -19,6 +19,7 @@ fn is_scalar_value(v: &Value) -> bool {
             | Value::Bytes(_)
             | Value::Range(_)
             | Value::IntervalSet(_)
+            | Value::ClosureRef(_)
             | Value::Lazy(_)
             | Value::UnboundKey
     )
@@ -35,6 +36,7 @@ fn clone_scalar(v: &Value) -> Option<Value> {
         Value::Bytes(b) => Value::Bytes(b.clone()),
         Value::Range(r) => Value::Range(r.clone()),
         Value::IntervalSet(ivs) => Value::IntervalSet(ivs.clone()),
+        Value::ClosureRef(id) => Value::ClosureRef(*id),
         Value::Lazy(id) => Value::Lazy(*id),
         Value::UnboundKey => Value::UnboundKey,
         _ => return None,

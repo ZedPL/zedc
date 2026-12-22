@@ -258,6 +258,7 @@ fn step_other_diff_eq(mut a: Value, mut b: Value, stack: &mut Vec<(Value, Value)
         (Value::Range(x), Value::Range(y)) => x == y,
         (Value::IntervalSet(x), Value::IntervalSet(y)) => x == y,
         (Value::Closure(x), Value::Closure(y)) => x == y,
+        (Value::ClosureRef(x), Value::ClosureRef(y)) => x == y,
         (
             Value::Atom {
                 name: na,
@@ -345,7 +346,9 @@ impl EvalSession<'_, '_> {
         key_fn: Option<&Value>,
         get_pair: impl Fn(&Self, usize) -> (Value, Value),
     ) -> Result<(usize, usize), SliceStop> {
-        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let two_arg = key_fn
+            .and_then(|v| self.borrow_closure(v))
+            .is_some_and(|c| c.params.len() == 2);
         let below_hi = |s: &Self, k: &Value, hi: &Value| match s.cmp_keys(k, hi) {
             Ordering::Less => true,
             Ordering::Equal => bounds.inclusive_hi,
@@ -435,7 +438,9 @@ impl EvalSession<'_, '_> {
         preserve_map: bool,
     ) -> Result<EvalOutcome, EvalBreak> {
         let entries = self.extract_ordered_kv(Prim::SeqSliceByKey, "sliceByKey", coll)?;
-        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let two_arg = key_fn
+            .and_then(|v| self.borrow_closure(v))
+            .is_some_and(|c| c.params.len() == 2);
         let (mut out_map, mut out_vec) = (BTreeMap::new(), Vec::new());
         for (k_val, elem) in entries {
             let key = match self.eval_slice_key_opt(

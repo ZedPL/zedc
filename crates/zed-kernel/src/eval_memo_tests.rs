@@ -166,7 +166,8 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
             &multi_caps,
             &[Value::Int(Int::from(1))],
             &fa,
-            Some(&interner)
+            &[],
+            Some(&interner),
         )
         .is_some()
     );

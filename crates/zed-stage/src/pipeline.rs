@@ -38,14 +38,18 @@ use crate::{StageError, StageLimits};
 pub type PostCheckHook<'a> =
     &'a mut dyn FnMut(&ParseOutput, &ResolvedUnit, &mut TypedUnit, &Interner);
 
-/// Runs the interleaved `Check <-> PE` compilation DAG and residual ZIR builder
-/// over an already-parsed and already-resolved unit with explicit intrinsic and
-/// optional custom taint configuration.
-pub(crate) fn compile_parsed_unit_with_intrinsics(
+pub(crate) use queries::compile_parsed_unit_with_intrinsics;
+
+pub(crate) fn compile_parsed_unit_core(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
-    (intrinsic_cfg, limits, settle_production): (IntrinsicCheckConfig, StageLimits, bool),
+    (intrinsic_cfg, limits, settle_production, kernel_cover): (
+        IntrinsicCheckConfig,
+        StageLimits,
+        bool,
+        bool,
+    ),
     interner: &mut Interner,
     post_check_hook: Option<PostCheckHook<'_>>,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
@@ -82,15 +86,21 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
     if let Some(hook) = post_check_hook {
         hook(&parsed, &resolved, &mut typed, interner);
     }
-    let (folded, spec, spec_dedup) = settle::specialize(
-        (&parsed, &resolved, &mut typed),
-        &dag_out,
-        &active_pure_fns,
-        &mut built,
-        &mut rec_effects,
-        interner,
-        limits,
-    )?;
+    let (folded, spec, spec_dedup) =
+        if kernel_cover && !zed_check::elab::verify::typed_unit_has_ad_calls(&typed) {
+            let f = queries::kernel_cover_only(&parsed, &resolved, &typed, interner)?;
+            (f, Default::default(), Default::default())
+        } else {
+            settle::specialize(
+                (&parsed, &resolved, &mut typed),
+                &dag_out,
+                &active_pure_fns,
+                &mut built,
+                &mut rec_effects,
+                interner,
+                limits,
+            )?
+        };
     let unit = StagedUnit {
         staging: Default::default(),
         parsed,

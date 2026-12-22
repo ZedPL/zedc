@@ -192,6 +192,10 @@ pub fn encode_val_obs(root: &Value) -> Vec<i128> {
                 Value::Rat(_) => out.push(15),
                 Value::IntervalSet(_) => out.push(16),
                 Value::UnboundKey => out.push(17),
+                Value::ClosureRef(cid) => {
+                    out.push(18);
+                    out.push(i128::from(cid.0));
+                }
             },
         }
     }

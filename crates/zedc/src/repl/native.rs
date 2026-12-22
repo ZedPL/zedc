@@ -18,12 +18,16 @@ pub(crate) fn check(label: &str, source: &str, mode: SyntaxMode) -> Result<Compi
     Ok(unit)
 }
 
-pub(crate) fn check_no_opt(label: &str, source: &str, mode: SyntaxMode) -> Result<CompiledUnit> {
+pub(crate) fn check_kernel_cover(
+    label: &str,
+    source: &str,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit> {
     let cfg = zed_driver::CompileConfig {
         middle_end: zed_driver::MiddleEndLevel::Off,
         ..Default::default()
     };
-    let unit = compile_source_with_mode(label, source, cfg, mode)?;
+    let unit = zed_driver::compile_source_for_kernel_cover(label, source, cfg, mode)?;
     ensure!(
         !unit.has_errors(),
         "{}",

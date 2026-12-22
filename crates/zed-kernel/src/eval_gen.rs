@@ -171,7 +171,13 @@ impl EvalSession<'_, '_> {
         };
         let captures = self.capture_free_vars(body, &[key_var]);
         let eager = !self.families.is_unbounded(dom_id)
-            && has_eager_port_push_with_captures(self.arena, body, self.ports, &captures);
+            && has_eager_port_push_with_captures(
+                self.arena,
+                body,
+                self.ports,
+                &captures,
+                &self.closures,
+            );
         let fam_id = self.families.alloc(LazyFamilyNode::Fam {
             domain: dom_id,
             key_var,
@@ -216,7 +222,13 @@ impl EvalSession<'_, '_> {
             };
             let captures = self.capture_free_vars(nv, &bound);
             let eager = !self.families.is_unbounded(src_id)
-                && has_eager_port_push_with_captures(self.arena, nv, self.ports, &captures);
+                && has_eager_port_push_with_captures(
+                    self.arena,
+                    nv,
+                    self.ports,
+                    &captures,
+                    &self.closures,
+                );
             (
                 LazyFamilyNode::Map {
                     source: src_id,
@@ -234,10 +246,21 @@ impl EvalSession<'_, '_> {
                 captures.extend(self.capture_free_vars(nv, &bound));
             }
             let eager = !self.families.is_unbounded(src_id)
-                && (has_eager_port_push_with_captures(self.arena, new_key, self.ports, &captures)
-                    || new_val.is_some_and(|nv| {
-                        has_eager_port_push_with_captures(self.arena, nv, self.ports, &captures)
-                    }));
+                && (has_eager_port_push_with_captures(
+                    self.arena,
+                    new_key,
+                    self.ports,
+                    &captures,
+                    &self.closures,
+                ) || new_val.is_some_and(|nv| {
+                    has_eager_port_push_with_captures(
+                        self.arena,
+                        nv,
+                        self.ports,
+                        &captures,
+                        &self.closures,
+                    )
+                }));
             (
                 LazyFamilyNode::Reindex {
                     source: src_id,
@@ -280,7 +303,13 @@ impl EvalSession<'_, '_> {
         };
         let captures = self.capture_free_vars(pred, &[key_var, val_var]);
         let eager = !self.families.is_unbounded(src_id)
-            && has_eager_port_push_with_captures(self.arena, pred, self.ports, &captures);
+            && has_eager_port_push_with_captures(
+                self.arena,
+                pred,
+                self.ports,
+                &captures,
+                &self.closures,
+            );
         let fam_id = self.families.alloc(LazyFamilyNode::Discard {
             source: src_id,
             key_var,

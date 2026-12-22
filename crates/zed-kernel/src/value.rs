@@ -204,9 +204,11 @@ pub enum Value {
     Family(BTreeMap<Value, Value>),
     /// First-class lexical closure.
     Closure(Closure),
-    /// Handle to a demand-driven family inside an active evaluation session.
+    /// Session-arena closure handle (`O(1)` copy across DAG captures).
+    ClosureRef(crate::value_into::ClosureId),
+    /// Demand-driven family handle.
     Lazy(FamilyId),
-    /// Internal kernel sentinel for missing keys below an empty level during `reindex`.
+    /// Missing key sentinel during `reindex`.
     UnboundKey,
 }
 
@@ -219,13 +221,11 @@ impl Value {
             payload: Vec::new(),
         }
     }
-
     /// Returns `true` if this value is an atom.
     #[must_use]
     pub const fn is_atom(&self) -> bool {
         matches!(self, Self::Atom { .. })
     }
-
     /// Returns `true` if this value is a family-like value (`Family`, `Range`, or `Lazy`).
     #[must_use]
     pub const fn is_family_like(&self) -> bool {
@@ -256,7 +256,7 @@ fn contains_closure(root: &Value) -> bool {
     let mut stack = vec![root];
     while let Some(v) = stack.pop() {
         match v {
-            Value::Closure(_) => return true,
+            Value::Closure(_) | Value::ClosureRef(_) => return true,
             Value::Atom { payload, .. } | Value::Tuple(payload) | Value::KeyPath(payload) => {
                 stack.extend(payload);
             }
@@ -278,7 +278,8 @@ pub fn try_surface_eq(lhs: &Value, rhs: &Value) -> Option<bool> {
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
         match (a, b) {
-            (Value::Closure(_), _) | (_, Value::Closure(_)) => return None,
+            (Value::Closure(_) | Value::ClosureRef(_), _)
+            | (_, Value::Closure(_) | Value::ClosureRef(_)) => return None,
             (Value::Unit, Value::Unit) | (Value::UnboundKey, Value::UnboundKey) => {}
             (Value::Bool(x), Value::Bool(y)) => equal &= x == y,
             (Value::Int(x), Value::Int(y)) => equal &= x == y,

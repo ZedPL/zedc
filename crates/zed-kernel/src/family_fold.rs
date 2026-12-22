@@ -348,7 +348,7 @@ impl EvalSession<'_, '_> {
             }
             return Ok(Some(merge_failure_atoms(found, self.atoms)));
         }
-        let Value::Closure(cl) = func else {
+        let Some(cl) = self.borrow_closure(func) else {
             return Err(KernelError::NotCallable.into());
         };
         if cl.params.len() != 2 {

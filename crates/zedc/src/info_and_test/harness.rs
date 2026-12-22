@@ -99,10 +99,11 @@ pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result
     })
 }
 
-/// Fast single-compile workspace cover loader (`middle_end: false`, direct `LinkedSpanMap`
-/// attribution, and zero re-compile when the file uses zero-arg `test_*()` functions or `main()`).
+/// Fast single-compile workspace cover loader (kernel-only lowering when no AD
+/// sites exist, direct `LinkedSpanMap` attribution, and zero re-compile when the
+/// file uses zero-arg `test_*()` functions or `main()`).
 pub(crate) fn open_for_cover(path: &Path, mode: SyntaxMode) -> Result<CoverSuite> {
-    let (ws, span_map) = zed_driver::compile_workspace_file_mapped(
+    let (ws, span_map) = zed_driver::compile_workspace_for_cover(
         path,
         zed_driver::PackageConfig {
             syntax_mode: mode,
@@ -130,7 +131,7 @@ pub(crate) fn open_for_cover(path: &Path, mode: SyntaxMode) -> Result<CoverSuite
         });
     }
     let (text, cases) = plan(&base, &source, mode);
-    let unit = native::check_no_opt(&label, &text, mode)?;
+    let unit = native::check_kernel_cover(&label, &text, mode)?;
     let mut rows = Vec::with_capacity(cases.len());
     for c in cases {
         let (actual, expected) = unit

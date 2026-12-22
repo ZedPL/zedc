@@ -55,6 +55,54 @@ pub(crate) fn runtime_declarations<'a>(
     )
 }
 
+pub(crate) fn compile_parsed_unit_with_intrinsics(
+    parsed: ParseOutput,
+    resolved: ResolvedUnit,
+    source: Option<&str>,
+    (intrinsic_cfg, limits, settle_production): (
+        zed_check::IntrinsicCheckConfig,
+        crate::StageLimits,
+        bool,
+    ),
+    interner: &mut Interner,
+    post_check_hook: Option<super::PostCheckHook<'_>>,
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
+) -> Result<StagedUnit, crate::StageError> {
+    super::compile_parsed_unit_core(
+        parsed,
+        resolved,
+        source,
+        (intrinsic_cfg, limits, settle_production, false),
+        interner,
+        post_check_hook,
+        taint_cfg,
+    )
+}
+
+pub(super) fn kernel_cover_only(
+    parsed: &ParseOutput,
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+) -> Result<crate::unit_env::ElabFoldOut, crate::StageError> {
+    let elaborated = match zed_check::elab::verify::elaborate_unit_kernel_only(
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        typed,
+        interner,
+    ) {
+        Ok(elab) => Some(elab),
+        Err(zed_check::ElabError::UntypecheckedInput { .. }) => None,
+        Err(err) => return Err(crate::StageError::Elab(err)),
+    };
+    Ok(crate::unit_env::ElabFoldOut {
+        elaborated,
+        residual: None,
+        pre_spec_hash: None,
+    })
+}
+
 pub(super) fn audit(
     parsed: &ParseOutput,
     resolved: &ResolvedUnit,

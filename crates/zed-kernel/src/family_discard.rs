@@ -402,7 +402,9 @@ impl EvalSession<'_, '_> {
         bounds: &KeySliceBounds,
         key_fn: Option<&Value>,
     ) -> Result<(Int, Int), SliceStop> {
-        let two_arg = matches!(key_fn, Some(Value::Closure(c)) if c.params.len() == 2);
+        let two_arg = key_fn
+            .and_then(|v| self.borrow_closure(v))
+            .is_some_and(|c| c.params.len() == 2);
         let (s, e) = if !bounds.desc {
             let p_lo = RangeBoundPred::AscLo(&bounds.lo);
             let s = self.bsearch_range_part(start, end_excl, key_fn, two_arg, p_lo)?;

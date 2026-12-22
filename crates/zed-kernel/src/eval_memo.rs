@@ -131,7 +131,7 @@ fn enter_memo_hash(
     results: &mut Vec<Digest>,
 ) -> Option<()> {
     match val {
-        Value::Closure(_) => return None,
+        Value::Closure(_) | Value::ClosureRef(_) => return None,
         Value::Lazy(fid) => {
             if let Some(root) = families.pvec_root(fid) {
                 push_seq_hash(MEMO_TAG_PVEC, families.pvecs.to_vec(root), work);
@@ -284,7 +284,7 @@ fn value_contains_closure_in_arena(root: &Value, families: &FamilyArena) -> bool
     let mut stack: Vec<Value> = vec![root.clone()];
     while let Some(v) = stack.pop() {
         match &v {
-            Value::Closure(_) => return true,
+            Value::Closure(_) | Value::ClosureRef(_) => return true,
             Value::Tuple(xs) | Value::KeyPath(xs) | Value::Atom { payload: xs, .. } => {
                 stack.extend(xs.iter().cloned());
             }
@@ -313,7 +313,7 @@ fn hash_memo_args(
     families: &FamilyArena,
     interner: Option<&Interner>,
 ) -> Option<Digest> {
-    hash_memo_call_key(fn_id, &BTreeMap::new(), args, families, interner)
+    hash_memo_call_key(fn_id, &BTreeMap::new(), args, families, &[], interner)
 }
 
 fn write_sym_for_memo(h: &mut Hasher, sym: SymId, interner: Option<&Interner>) {
@@ -343,6 +343,7 @@ fn hash_captures_for_memo(
     h: &mut Hasher,
     root_captures: &BTreeMap<SymId, Value>,
     families: &FamilyArena,
+    closures: &[crate::value::Closure],
     interner: Option<&Interner>,
 ) -> Option<()> {
     let mut stack: Vec<(SymId, &Value)> = Vec::new();
@@ -351,7 +352,12 @@ fn hash_captures_for_memo(
     push_sorted_captures(&mut stack, root_captures, interner);
     while let Some((sym, val)) = stack.pop() {
         write_sym_for_memo(h, sym, interner);
-        if let Value::Closure(clo) = val {
+        let clo_opt = match val {
+            Value::Closure(c) => Some(c),
+            Value::ClosureRef(cid) => closures.get(cid.0 as usize),
+            _ => None,
+        };
+        if let Some(clo) = clo_opt {
             h.write_tag(0x5D);
             h.write_u32(clo.body.0);
             h.write_u64(clo.params.len() as u64);
@@ -374,13 +380,14 @@ fn hash_memo_call_key(
     captures: &BTreeMap<SymId, Value>,
     args: &[Value],
     families: &FamilyArena,
+    closures: &[crate::value::Closure],
     interner: Option<&Interner>,
 ) -> Option<Digest> {
     let mut h = Hasher::new(Domain::Value);
     h.write_tag(0x5B);
     h.write_u32(fn_id);
     if !captures.is_empty() {
-        hash_captures_for_memo(&mut h, captures, families, interner)?;
+        hash_captures_for_memo(&mut h, captures, families, closures, interner)?;
     }
     h.write_u64(args.len() as u64);
     for arg in args {
@@ -422,6 +429,7 @@ impl EvalSession<'_, '_> {
         let Self {
             func_memo,
             families,
+            closures,
             interner,
             ..
         } = self;
@@ -431,7 +439,8 @@ impl EvalSession<'_, '_> {
         let Some(&fn_id) = state.table.fn_bodies.get(&body) else {
             return MemoLookup::NotMemoized;
         };
-        let Some(key_digest) = hash_memo_call_key(fn_id, captures, args, families, *interner)
+        let Some(key_digest) =
+            hash_memo_call_key(fn_id, captures, args, families, closures, *interner)
         else {
             return MemoLookup::Skip;
         };

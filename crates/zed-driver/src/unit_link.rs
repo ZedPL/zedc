@@ -4,7 +4,10 @@ mod build;
 mod frontier;
 mod interp;
 
-pub use self::build::{compile_workspace_for_build, compile_workspace_for_check};
+pub use self::build::{
+    compile_source_for_kernel_cover, compile_workspace_for_build, compile_workspace_for_check,
+    compile_workspace_for_cover,
+};
 
 use std::collections::BTreeMap;
 use std::fs;

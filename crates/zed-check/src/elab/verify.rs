@@ -130,6 +130,39 @@ pub fn elaborate_unit_checked_with_roots(
     })
 }
 
+/// Returns `true` when `typed` contains surface AD/symbolic call sites that require
+/// ZIR AD lowering rather than direct AST-to-kernel lowering.
+#[must_use]
+pub fn typed_unit_has_ad_calls(typed: &TypedUnit) -> bool {
+    !typed.linalg_ad.ad_calls.is_empty()
+}
+
+/// Elaborates a checked, zero-error, non-AD unit directly into its `zed-kernel`
+/// reference oracle without building or validating ZIR (used by fast kernel
+/// coverage measurement).
+pub fn elaborate_unit_kernel_only(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    typed: &TypedUnit,
+    interner: &Interner,
+) -> Result<ElaboratedUnit, ElabError> {
+    let type_errors = typed.diags.error_count();
+    let resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
+    if type_errors > 0 || resolve_errors > 0 {
+        return Err(ElabError::UntypecheckedInput {
+            error_count: type_errors.saturating_add(resolve_errors),
+        });
+    }
+    let kernel = lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)?;
+    Ok(ElaboratedUnit {
+        module: zed_zir::ZirModule::new(),
+        rc_plan: zed_zir::ModuleRcPlan::default(),
+        kernel,
+        func_ids: DenseMap::new(),
+    })
+}
+
 fn remap_zir_oracle_defs(kernel: &mut KernelOracle, func_ids: &DenseMap<DefId, FuncId>) {
     let mut by_fid: DenseMap<FuncId, DefId> = DenseMap::with_capacity(func_ids.len());
     for (did, &fid) in func_ids.iter() {

@@ -166,9 +166,9 @@ impl EvalSession<'_, '_> {
         })
     }
 
-    fn eval_rt_compile_prim(&self, args: Vec<Value>) -> Result<Value, KernelError> {
+    fn eval_rt_compile_prim(&mut self, args: Vec<Value>) -> Result<Value, KernelError> {
         let mut it = args.into_iter();
-        let (Some(_fid), Some(work_v), Some(mem_v), Some(mut target_v)) =
+        let (Some(_fid), Some(work_v), Some(mem_v), Some(target_v)) =
             (it.next(), it.next(), it.next(), it.next())
         else {
             return Err(KernelError::TypeMismatch {
@@ -185,7 +185,7 @@ impl EvalSession<'_, '_> {
         if wl.to_i64().is_none_or(|v| v <= 0) || ml.to_i64().is_none_or(|v| v <= 0) {
             return Ok(Value::atom(invalid_lim));
         }
-        let Value::Closure(clo) = &mut target_v else {
+        let Ok(mut clo) = self.extract_closure(target_v) else {
             return Ok(Value::atom(self.atoms.invalid));
         };
         let static_args: Vec<Value> = it.collect();
@@ -195,7 +195,7 @@ impl EvalSession<'_, '_> {
         for (param_sym, val) in clo.params.drain(..static_args.len()).zip(static_args) {
             clo.captures.insert(param_sym, val);
         }
-        Ok(target_v)
+        Ok(self.alloc_closure(clo))
     }
 
     fn eval_grammar_prim(&mut self, prim: Prim, args: Vec<Value>) -> Result<Value, EvalBreak> {

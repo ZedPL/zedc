@@ -9,14 +9,14 @@ use zed_intern::SymId;
 use crate::analysis::collect_term_children;
 use crate::port::PortHost;
 use crate::term::{FixKind, FoldOp, PortOp, Term, TermArena, TermId};
-use crate::value::Value;
+use crate::value::{Closure, Value};
 
 /// Returns `true` if `root` contains a non-`log` port push that may execute
 /// during entry evaluation (including through invoked lambdas, memoized `O(V + E)`).
 #[must_use]
 pub fn has_eager_port_push(arena: &TermArena, root: TermId, ports: &dyn PortHost) -> bool {
     let empty = BTreeMap::new();
-    has_eager_port_push_with_captures(arena, root, ports, &empty)
+    has_eager_port_push_with_captures(arena, root, ports, &empty, &[])
 }
 
 /// Memoized eager-port-push detector that also follows
@@ -28,6 +28,7 @@ pub(crate) fn has_eager_port_push_with_captures(
     root: TermId,
     ports: &dyn PortHost,
     captures: &BTreeMap<SymId, Value>,
+    closures: &[Closure],
 ) -> bool {
     let mut visited: FastHashSet<(TermId, bool, usize)> = FastHashSet::default();
     let mut local_defs: FastHashMap<SymId, Vec<TermId>> = FastHashMap::default();
@@ -48,6 +49,7 @@ pub(crate) fn has_eager_port_push_with_captures(
             call_pos,
             cap_idx,
             ports,
+            closures,
             &mut local_defs,
             &mut closure_caps,
             &mut cap_intern,
@@ -68,6 +70,7 @@ fn step_eager_push_term<'a>(
     call_pos: bool,
     cap_idx: usize,
     ports: &dyn PortHost,
+    closures: &'a [Closure],
     local_defs: &mut FastHashMap<SymId, Vec<TermId>>,
     closure_caps: &mut Vec<&'a BTreeMap<SymId, Value>>,
     cap_intern: &mut FastHashMap<*const BTreeMap<SymId, Value>, usize>,
@@ -92,7 +95,12 @@ fn step_eager_push_term<'a>(
                     work.push((def_tid, true, cap_idx));
                 }
             }
-            if let Some(Value::Closure(cl)) = closure_caps[cap_idx].get(sym) {
+            let cl_opt = match closure_caps[cap_idx].get(sym) {
+                Some(Value::Closure(cl)) => Some(cl),
+                Some(Value::ClosureRef(cid)) => closures.get(cid.0 as usize),
+                _ => None,
+            };
+            if let Some(cl) = cl_opt {
                 let cap_ref: &'a BTreeMap<SymId, Value> = &cl.captures;
                 let ptr = std::ptr::from_ref(cap_ref);
                 let next_cap = *cap_intern.entry(ptr).or_insert_with(|| {

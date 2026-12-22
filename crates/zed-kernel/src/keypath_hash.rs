@@ -323,6 +323,7 @@ fn hash_leaf_value(val: &Value) -> Digest {
         }),
         Value::Lazy(_) => h.write_tag(14),
         Value::UnboundKey => h.write_tag(15),
+        Value::ClosureRef(cid) => h.write_variant(17, |h| h.write_u32(cid.0)),
         _ => {}
     }
     h.finish()
@@ -434,6 +435,9 @@ fn push_value_diag<'a>(
         }
         Value::Closure(cl) => {
             let _ = write!(out, "closure(t{})", cl.body.0);
+        }
+        Value::ClosureRef(cid) => {
+            let _ = write!(out, "closure(c{})", cid.0);
         }
         Value::Lazy(fid) => {
             let _ = write!(out, "lazy(f{})", fid.0);

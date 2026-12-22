@@ -37,6 +37,7 @@ pub(crate) const fn value_variant_rank(v: &Value) -> u8 {
         Value::Closure(_) => 14,
         Value::Lazy(_) => 15,
         Value::UnboundKey => 16,
+        Value::ClosureRef(_) => 17,
     }
 }
 
@@ -80,6 +81,7 @@ fn cmp_val_step<'a>(
         (Value::Range(x), Value::Range(y)) => x.cmp(y),
         (Value::IntervalSet(x), Value::IntervalSet(y)) => x.cmp(y),
         (Value::Lazy(x), Value::Lazy(y)) => x.cmp(y),
+        (Value::ClosureRef(x), Value::ClosureRef(y)) => x.cmp(y),
         (
             Value::Atom {
                 name: nx,
@@ -185,7 +187,9 @@ pub(crate) fn value_has_symbol(val: &Value) -> bool {
     let mut stack = vec![val];
     while let Some(cur) = stack.pop() {
         match cur {
-            Value::Atom { .. } | Value::Record(_) | Value::Closure(_) => return true,
+            Value::Atom { .. } | Value::Record(_) | Value::Closure(_) | Value::ClosureRef(_) => {
+                return true;
+            }
             Value::Tuple(items) | Value::KeyPath(items) => stack.extend(items.iter()),
             Value::Family(entries) => {
                 for (k, v) in entries {

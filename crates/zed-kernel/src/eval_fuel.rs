@@ -175,7 +175,7 @@ impl EvalSession<'_, '_> {
         if callee.is_atom() {
             return Ok(FrameResult::Next(StepTarget::Apply(callee)));
         }
-        let Ok(closure) = callee.into_closure() else {
+        let Ok(closure) = self.extract_closure(callee) else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {
@@ -237,7 +237,7 @@ impl EvalSession<'_, '_> {
         if callee.is_atom() {
             return Ok(EvalOutcome::Value(callee));
         }
-        let Ok(closure) = callee.into_closure() else {
+        let Ok(closure) = self.extract_closure(callee) else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {

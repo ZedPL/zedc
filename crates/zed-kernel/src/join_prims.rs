@@ -189,7 +189,9 @@ impl EvalSession<'_, '_> {
         handlers: Option<&Join3Handlers>,
     ) -> Result<EvalOutcome, EvalBreak> {
         if let Some(h) = handlers {
-            let two_arg = matches!(h.on_left, Value::Closure(ref c) if c.params.len() == 2);
+            let two_arg = self
+                .borrow_closure(&h.on_left)
+                .is_some_and(|c| c.params.len() == 2);
             let call_args = if two_arg {
                 vec![k.clone(), va.clone()]
             } else {
@@ -221,7 +223,9 @@ impl EvalSession<'_, '_> {
         handlers: Option<&Join3Handlers>,
     ) -> Result<EvalOutcome, EvalBreak> {
         if let Some(h) = handlers {
-            let three_arg = matches!(h.on_both, Value::Closure(ref c) if c.params.len() == 3);
+            let three_arg = self
+                .borrow_closure(&h.on_both)
+                .is_some_and(|c| c.params.len() == 3);
             let call_args = if three_arg {
                 vec![k.clone(), va.clone(), vb.clone()]
             } else {
@@ -247,7 +251,9 @@ impl EvalSession<'_, '_> {
         handlers: Option<&Join3Handlers>,
     ) -> Result<EvalOutcome, EvalBreak> {
         if let Some(h) = handlers {
-            let two_arg = matches!(h.on_right, Value::Closure(ref c) if c.params.len() == 2);
+            let two_arg = self
+                .borrow_closure(&h.on_right)
+                .is_some_and(|c| c.params.len() == 2);
             let call_args = if two_arg {
                 vec![k.clone(), vb.clone()]
             } else {

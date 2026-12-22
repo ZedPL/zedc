@@ -194,6 +194,7 @@ enum MirrorValue {
     IntervalSet(Vec<(i64, i64)>),
     Family(BTreeMap<MirrorValue, MirrorValue>),
     Closure(MirrorClosure),
+    ClosureRef(zed_kernel::ClosureId),
     Lazy(FamilyId),
     UnboundKey,
 }
@@ -249,6 +250,7 @@ fn to_mirror(v: &Value) -> MirrorValue {
                 .map(|(&k, v)| (k, to_mirror(v)))
                 .collect(),
         }),
+        Value::ClosureRef(id) => MirrorValue::ClosureRef(*id),
         Value::Lazy(id) => MirrorValue::Lazy(*id),
         Value::UnboundKey => MirrorValue::UnboundKey,
     }

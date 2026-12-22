@@ -39,7 +39,7 @@ pub(super) fn measure_file(
     if let Some(smap) = &span_map {
         remap_via_span_map(&mut sites, &orig_sources, smap, &label);
     }
-    let arity = zed_driver::entry_arity(&unit, false);
+    let arity = cover_main_arity(&unit);
     let kernel = &mut unit
         .staged
         .elaborated
@@ -102,6 +102,20 @@ pub(super) fn measure_file(
     Ok(sites)
 }
 
+fn cover_main_arity(unit: &zed_driver::CompiledUnit) -> Option<usize> {
+    let parsed = &unit.staged.parsed;
+    let ast = &parsed.arena;
+    for &id in &parsed.top_decls {
+        if let Some(zed_syntax::ast::Decl::Function { name, params, .. }) =
+            ast.decl(crate::doc_commands::unwrap_annotated_id(ast, id))
+            && unit.interner.resolve_or_empty(*name) == "main"
+        {
+            return Some(params.len());
+        }
+    }
+    zed_driver::entry_arity(unit, false)
+}
+
 fn remap_via_span_map(
     sites: &mut [Site],
     sources: &zed_span::SourceMap,
@@ -140,7 +154,7 @@ pub(super) fn run(args: CoverArgs) -> Result<String> {
     let port = unit.interner.intern("<coverage>");
     let (arena, mut sites) = instrument(&unit, source_len, port)?;
     remap(&mut sites, unit.file_id, origins, &label);
-    let arity = zed_driver::entry_arity(&unit, false);
+    let arity = cover_main_arity(&unit);
     let mut calls = Vec::new();
     for row in &rows {
         for name in row.names {

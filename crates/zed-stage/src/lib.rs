@@ -169,6 +169,33 @@ pub fn compile_unit_interleaved_with_taint_and_hook(
         taint_cfg,
     )
 }
+
+/// Runs full `Check <-> PE` and contract checks, then lowers directly to the
+/// `zed-kernel` oracle without building/optimizing ZIR (falling back to full
+/// elaboration automatically when AD calls are present).
+pub fn compile_unit_for_kernel_cover(
+    file: zed_span::FileId,
+    source: &str,
+    intrinsic_cfg: zed_check::IntrinsicCheckConfig,
+    interner: &mut zed_intern::Interner,
+    limits: StageLimits,
+    mode: zed_syntax::SyntaxMode,
+    post_check_hook: PostCheckHook<'_>,
+) -> Result<StagedUnit, StageError> {
+    let start = intrinsic_cfg.trusted_prelude_start;
+    let parsed = zed_syntax::parse_module_with_prelude(file, source, interner, mode, start);
+    let prelude = zed_check::standard_prelude_with_collections(interner);
+    let resolved = zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude);
+    pipeline::compile_parsed_unit_core(
+        parsed,
+        resolved,
+        Some(source),
+        (intrinsic_cfg, limits, false, true),
+        interner,
+        Some(post_check_hook),
+        None,
+    )
+}
 pub use rec_effects::{
     CompiledRecEffect, PublishedEndingVerdict, PublishedEulerKind, PublishedEulerOp,
     RecEffectsTable, StagedRecEffects, VerifiedSccEffects, compile_and_publish_rec_effects,

@@ -58,6 +58,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) interner: Option<&'a Interner>,
     pub(crate) env: BTreeMap<SymId, Value>,
     pub(crate) families: FamilyArena,
+    pub(crate) closures: Vec<Closure>,
     pub(crate) ports: &'p mut dyn PortHost,
     pub(crate) atoms: BuiltinAtoms,
     pub(crate) config: EvalConfig,
@@ -110,6 +111,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             interner: None,
             env,
             families: FamilyArena::new(),
+            closures: Vec::new(),
             ports,
             atoms,
             config,
@@ -143,6 +145,11 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 Err(KernelError::UndefinedCycle { keys: vec![key] })
             }
         }?;
+        let result = if crate::value_into::value_has_closure_ref(&result) {
+            crate::value_into::materialize_value_closures(result, &self.closures)
+        } else {
+            result
+        };
         if self.provenance.is_some() && !self.has_recorded_provenance(&KeyPath::root()) {
             self.record_entry_provenance(
                 root,
@@ -170,20 +177,17 @@ impl<'a, 'p> EvalSession<'a, 'p> {
     pub const fn env(&self) -> &BTreeMap<SymId, Value> {
         &self.env
     }
-
     /// Extracts the final environment after evaluation.
     #[must_use]
     pub fn into_env(self) -> BTreeMap<SymId, Value> {
-        self.env
+        crate::value_into::materialize_env_closures(self.env, &self.closures)
     }
-
     /// Installs a pre-populated lazy family arena.
     #[must_use]
     pub fn with_families(mut self, families: FamilyArena) -> Self {
         self.families = families;
         self
     }
-
     /// Extracts `(env, families)` so callers can drop owned state outside timed windows.
     #[must_use]
     pub fn into_parts(self) -> (BTreeMap<SymId, Value>, FamilyArena) {
@@ -263,7 +267,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
             Term::Lambda { params, body } => {
                 let captures = self.capture_free_vars(*body, params);
-                Ok(StepTarget::Apply(Value::Closure(Closure {
+                Ok(StepTarget::Apply(self.alloc_closure(Closure {
                     params: params.clone(),
                     body: *body,
                     captures,

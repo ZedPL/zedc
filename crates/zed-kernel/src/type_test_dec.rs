@@ -284,7 +284,7 @@ pub(crate) fn matches_carrier(families: &FamilyArena, code: u8, val: &Value) -> 
         11 => matches!(val, Value::IntervalSet(_)),
         12 => matches!(val, Value::Record(_)),
         13 => matches!(val, Value::Tuple(_)),
-        14 => matches!(val, Value::Closure(_)),
+        14 => matches!(val, Value::Closure(_) | Value::ClosureRef(_)),
         15 => matches!(val, Value::Atom { .. }),
         16 => true,
         _ => false,

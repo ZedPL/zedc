@@ -59,21 +59,21 @@ pub(crate) struct LatticeFixState {
     pub(crate) join: Value,
 }
 
-fn check_unary_or_binary_closure(fn_val: &Value) -> Result<bool, KernelError> {
-    let Value::Closure(cl) = fn_val else {
-        return Err(KernelError::NotCallable);
-    };
-    match cl.params.len() {
-        1 => Ok(false),
-        2 => Ok(true),
-        n => Err(KernelError::ArityMismatch {
-            expected: n,
-            got: 1,
-        }),
-    }
-}
-
 impl EvalSession<'_, '_> {
+    fn check_unary_or_binary_closure(&self, fn_val: &Value) -> Result<bool, KernelError> {
+        let Some(cl) = self.borrow_closure(fn_val) else {
+            return Err(KernelError::NotCallable);
+        };
+        match cl.params.len() {
+            1 => Ok(false),
+            2 => Ok(true),
+            n => Err(KernelError::ArityMismatch {
+                expected: n,
+                got: 1,
+            }),
+        }
+    }
+
     pub(crate) fn bind_traced_var(
         &mut self,
         name: zed_intern::SymId,
@@ -157,7 +157,7 @@ impl EvalSession<'_, '_> {
             }
             if pred.is_atom() {
                 found.push(pred);
-            } else if !matches!(pred, Value::Closure(_)) {
+            } else if self.borrow_closure(&pred).is_none() {
                 return Err(KernelError::TypeMismatch { prim: Prim::Refine });
             }
             return Ok(FrameResult::Next(StepTarget::Apply(
@@ -234,13 +234,14 @@ impl EvalSession<'_, '_> {
                 fam_val,
                 pred_val,
                 self.is_cursor_pred_carrier(fam_val),
-                matches!(pred_val, Value::Closure(cl) if matches!(cl.params.len(), 1 | 2)),
+                self.borrow_closure(pred_val)
+                    .is_some_and(|cl| matches!(cl.params.len(), 1 | 2)),
                 self.atoms,
             )?;
             return Ok(FrameResult::Next(StepTarget::Apply(v)));
         }
         let fid = self.ensure_cursor_pred_fid(fam_val.clone(), prim)?;
-        let two_arg = check_unary_or_binary_closure(pred_val)?;
+        let two_arg = self.check_unary_or_binary_closure(pred_val)?;
         let cursor = self.open_cursor(fid)?;
         self.advance_cursor_pred(mode, cursor, pred_val.clone(), two_arg, frames)
     }
@@ -331,13 +332,14 @@ impl EvalSession<'_, '_> {
                 fam_val,
                 key_fn,
                 fam_ok,
-                matches!(key_fn, Value::Closure(cl) if matches!(cl.params.len(), 1 | 2)),
+                self.borrow_closure(key_fn)
+                    .is_some_and(|cl| matches!(cl.params.len(), 1 | 2)),
                 self.atoms,
             )?;
             return Ok(FrameResult::Next(StepTarget::Apply(v)));
         }
         let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
-        let two_arg = check_unary_or_binary_closure(key_fn)?;
+        let two_arg = self.check_unary_or_binary_closure(key_fn)?;
         let mut iter = map.into_iter();
         let Some((cur_k, cur_v)) = iter.next() else {
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(
