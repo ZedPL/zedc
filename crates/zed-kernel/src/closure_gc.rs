@@ -119,20 +119,40 @@ fn tail_reaches_restore_env_cid(frames: &[Frame], target_cid: ClosureId) -> bool
 }
 
 impl EvalSession<'_, '_> {
-    pub(crate) fn gc_closures(&mut self, frames: &[Frame]) {
-        let len = self.closures.slots.len();
-        if len == 0 {
+    pub(crate) fn maybe_gc_arenas(&mut self, frames: &[Frame], extra_val: Option<&Value>) {
+        if self.eval_depth == 1
+            && self.tx_journal_depth == 0
+            && self.value_trace.is_none()
+            && (self.closures.needs_gc() || self.families.pmaps.needs_gc())
+        {
+            self.gc_arenas(frames, extra_val);
+        }
+    }
+
+    pub(crate) fn gc_arenas(&mut self, frames: &[Frame], extra_val: Option<&Value>) {
+        let clen = self.closures.slots.len();
+        let flen = self.families.nodes.len();
+        let pnlen = self.families.pmaps.node_slot_count();
+        let pelen = self.families.pmaps.entry_slot_count();
+        if clen == 0 && pnlen == 0 && pelen == 0 {
             return;
         }
-        let marked = {
-            let mut st = MarkState::new(len);
+        let (marked, pmap_nodes, pmap_entries) = {
+            let mut st = MarkState::new(clen, flen, pnlen, pelen);
             st.mark_map(&self.env);
+            if let Some(v) = extra_val {
+                st.mark_value(v);
+            }
             for f in frames {
                 st.mark_frame(f);
             }
-            st.mark_family_arena(&self.families);
-            for (_, v) in &self.active_fixes {
+            st.mark_family_side_roots(&self.families);
+            for (fid, v) in &self.active_fixes {
+                st.mark_fid(*fid);
                 st.mark_value(v);
+            }
+            for fid in self.active_cap_fids.iter().flatten() {
+                st.mark_fid(*fid);
             }
             if let Some(disc) = &self.fix_discovery {
                 for v in &disc.deps {
@@ -152,12 +172,17 @@ impl EvalSession<'_, '_> {
                     st.mark_value(v);
                 }
             }
-            while let Some(cid) = st.work.pop() {
-                if let Some(slot) = self.closures.get_slot(cid) {
-                    st.mark_map(&slot.closure.captures);
+            while !st.work.is_empty() || !st.fam_work.is_empty() {
+                while let Some(cid) = st.work.pop() {
+                    if let Some(slot) = self.closures.get_slot(cid) {
+                        st.mark_map(&slot.closure.captures);
+                    }
+                }
+                while let Some(fid) = st.fam_work.pop() {
+                    st.mark_family_node(&self.families, fid);
                 }
             }
-            st.marked
+            (st.marked, st.pmap_nodes, st.pmap_entries)
         };
         let mut live = 0usize;
         for (i, is_live) in marked.into_iter().enumerate() {
@@ -172,6 +197,9 @@ impl EvalSession<'_, '_> {
         }
         self.closures.allocs_since_gc = 0;
         self.closures.gc_threshold = (live * 2).max(INITIAL_GC_THRESHOLD);
+        if pnlen > 0 || pelen > 0 {
+            self.families.pmaps.sweep(&pmap_nodes, &pmap_entries);
+        }
     }
 
     pub(crate) fn eval_lambda_term(
@@ -180,13 +208,7 @@ impl EvalSession<'_, '_> {
         body: TermId,
         frames: &[Frame],
     ) -> StepTarget {
-        if self.eval_depth == 1
-            && self.tx_journal_depth == 0
-            && self.value_trace.is_none()
-            && self.closures.needs_gc()
-        {
-            self.gc_closures(frames);
-        }
+        self.maybe_gc_arenas(frames, None);
         let captures = self.capture_free_vars(body, params);
         StepTarget::Apply(self.alloc_closure(Closure {
             params: params.to_vec(),

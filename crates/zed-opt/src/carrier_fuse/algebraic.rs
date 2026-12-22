@@ -37,10 +37,11 @@ pub(super) fn apply_algebraic_laws(
     interner: &mut Interner,
     func: FuncId,
     root_region: RegionId,
+    meta_refs: &zed_hash::FastHashSet<ValueId>,
     report: &mut CarrierFuseReport,
 ) -> Result<(), ZirError> {
     for _ in 0..MAX_ALGEBRAIC_ROUNDS {
-        let idx = UseDefIndex::build(module, root_region);
+        let idx = UseDefIndex::build_with_meta(module, root_region, meta_refs);
         let mut changed = false;
         for rid in collect_regions(module, root_region) {
             let nodes = module

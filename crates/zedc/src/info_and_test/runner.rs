@@ -29,7 +29,7 @@ pub(super) fn run(
     gardel: GardelTestOptions,
 ) -> Result<(TestSuiteReport, usize, Option<MutantSummary>)> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
-    let suite = harness::open(&args.file, mode, false)?;
+    let suite = harness::open(&args.file, mode)?;
     if gardel.black_box {
         let bb = check_black_box_unit(&suite.unit, suite.source_len);
         if !bb.passed {
@@ -138,7 +138,7 @@ pub(super) fn run_cached_mutations(
     prop: &PropertyOptions,
 ) -> Result<MutantSummary> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
-    let suite = harness::open(&args.file, mode, false)?;
+    let suite = harness::open(&args.file, mode)?;
     let keys = UnitKeys::new(&suite.unit, mode, args.stack_limit)?;
     let cache = opts.open(&args.file);
     run_cached_mutations_with_suite(&suite, &keys, &cache, args, prop, None)

@@ -282,3 +282,91 @@ fn reentrant_gen_closure_churn_does_not_sweep_outer_live_closures() {
         .expect("outer closure must remain callable after re-entrant Gen churn");
     assert_eq!(val, Value::Int(Int::from(1_510)));
 }
+
+#[test]
+fn pmap_gc_and_zero_clone_rebuild_keep_large_record_updates_bounded() {
+    let mut interner = Interner::new();
+    let atoms = BuiltinAtoms::from_interner(&mut interner);
+    let rec = interner.intern("go");
+    let i_sym = interner.intern("i");
+    let m_sym = interner.intern("m");
+    let big_sym = interner.intern("big_rec");
+    let mut arena = TermArena::new();
+
+    // Build a 128-field Record value stored repeatedly into a persistent map across
+    // 8,000 updates over 64 keys — exercises Copy PMapNode path-copying and multiple
+    // top-level PMapArena mark-and-sweep GC cycles without unbounded heap growth.
+    let mut fields = BTreeMap::new();
+    for f in 0..128usize {
+        let k = interner.intern(&format!("f{f}"));
+        fields.insert(k, Value::Int(Int::from(f as i64)));
+    }
+    let mut env = BTreeMap::new();
+    env.insert(big_sym, Value::Record(fields));
+
+    let zero = arena.alloc(Term::Lit(Value::Int(Int::from(0))));
+    let one = arena.alloc(Term::Lit(Value::Int(Int::from(1))));
+    let k_mod = arena.alloc(Term::Lit(Value::Int(Int::from(64))));
+    let n_lit = arena.alloc(Term::Lit(Value::Int(Int::from(8_000))));
+    let empty_map = arena.alloc(Term::Prim {
+        prim: Prim::MapMake,
+        args: vec![],
+    });
+    let i_var = arena.alloc(Term::Var(i_sym));
+    let m_var = arena.alloc(Term::Var(m_sym));
+    let big_var = arena.alloc(Term::Var(big_sym));
+    let rec_var = arena.alloc(Term::Var(rec));
+
+    let key = arena.alloc(Term::Prim {
+        prim: Prim::Mod,
+        args: vec![i_var, k_mod],
+    });
+    let next_m = arena.alloc(Term::Prim {
+        prim: Prim::MapSet,
+        args: vec![m_var, key, big_var],
+    });
+    let next_i = arena.alloc(Term::Prim {
+        prim: Prim::Add,
+        args: vec![i_var, one],
+    });
+    let cond = arena.alloc(Term::Prim {
+        prim: Prim::Lt,
+        args: vec![i_var, n_lit],
+    });
+    let tail_call = arena.alloc(Term::App {
+        callee: rec_var,
+        args: vec![next_i, next_m],
+    });
+    let final_count = arena.alloc(Term::Prim {
+        prim: Prim::Count,
+        args: vec![m_var],
+    });
+    let branch = arena.alloc(Term::If {
+        cond,
+        then_br: tail_call,
+        else_br: final_count,
+    });
+    let inner_lam = arena.alloc(Term::Lambda {
+        params: vec![i_sym, m_sym],
+        body: branch,
+    });
+    let gen_f = arena.alloc(Term::Lambda {
+        params: vec![rec],
+        body: inner_lam,
+    });
+    let fixed = arena.alloc(Term::Prim {
+        prim: Prim::RecFix,
+        args: vec![gen_f],
+    });
+    let root = arena.alloc(Term::App {
+        callee: fixed,
+        args: vec![zero, empty_map],
+    });
+
+    let mut ports = MemoryPorts::new();
+    let mut sess = EvalSession::new(&arena, env, &mut ports, atoms, EvalConfig::default());
+    let val = sess
+        .eval(root)
+        .expect("8k PMap updates with large records must succeed under GC");
+    assert_eq!(val, Value::Int(Int::from(64)));
+}

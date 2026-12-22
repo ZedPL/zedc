@@ -7,8 +7,8 @@ use zed_hash::FastHashSet;
 use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use super::extract::{
-    ConsumerAutomaton, EarlyExitSpec, collect_subtree_regions, defining_node, is_const_bool,
-    is_const_int, unwrap_loop_node,
+    ConsumerAutomaton, EarlyExitSpec, collect_region_subtree, collect_subtree_regions,
+    defining_node, is_const_bool, is_const_int, unwrap_loop_node,
 };
 
 /// Attempts to extract a [`ConsumerAutomaton`] consuming `mid_value` from `outer_nid`.
@@ -436,17 +436,24 @@ fn collect_mid_len_nodes(
     module: &ZirModule,
     mid_value: ValueId,
 ) -> Option<(Vec<NodeId>, FastHashSet<ValueId>)> {
+    let def_rid = module.values.get(mid_value)?.region;
     let mut len_nodes = Vec::new();
     let mut len_vals = FastHashSet::default();
-    for (nid, node) in module.nodes.iter_enumerated() {
-        if matches!(node.kind, NodeKind::Prim(PrimOp::ArrayLen))
-            && module.node_inputs(nid) == Some(&[mid_value])
-        {
-            len_nodes.push(nid);
-            let _ = module
-                .node_outputs(nid)
-                .and_then(|o| o.first())
-                .map(|&lv| len_vals.insert(lv));
+    for rid in collect_region_subtree(module, def_rid) {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            if let Some(node) = module.nodes.get(nid)
+                && matches!(node.kind, NodeKind::Prim(PrimOp::ArrayLen))
+                && module.node_inputs(nid) == Some(&[mid_value])
+            {
+                len_nodes.push(nid);
+                let _ = module
+                    .node_outputs(nid)
+                    .and_then(|o| o.first())
+                    .map(|&lv| len_vals.insert(lv));
+            }
         }
     }
     if len_vals.is_empty() {
@@ -466,12 +473,17 @@ fn idx_exposed_externally(
 ) -> bool {
     if let Some(pos) = outer_to_theta_out.iter().position(|&s| s == idx_slot)
         && let Some(&ov) = module.node_outputs(outer_nid).and_then(|o| o.get(pos))
+        && let Some(ov_rid) = module.values.get(ov).map(|v| v.region)
     {
-        let used = module.regions.values().any(|r| r.results.contains(&ov))
-            || (0..module.nodes.len()).any(|i| {
-                let nid = zed_ds::Id::from_u32(i as u32);
-                module.node_inputs(nid).is_some_and(|ins| ins.contains(&ov))
-            });
+        let subtree = collect_region_subtree(module, ov_rid);
+        let used = subtree.iter().any(|&rid| {
+            module.regions.get(rid).is_some_and(|r| {
+                r.results.contains(&ov)
+                    || r.nodes
+                        .iter()
+                        .any(|&nid| module.node_inputs(nid).is_some_and(|ins| ins.contains(&ov)))
+            })
+        });
         if used {
             return true;
         }

@@ -228,6 +228,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                     }
                 }
                 StepTarget::Apply(val) => {
+                    self.maybe_gc_arenas(&frames, Some(&val));
                     let Some(frame) = frames.pop() else {
                         break Ok(EvalOutcome::Value(val));
                     };

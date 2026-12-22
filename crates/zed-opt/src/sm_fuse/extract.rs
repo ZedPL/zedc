@@ -103,6 +103,21 @@ pub(crate) fn violates_isolation(module: &ZirModule, fid: FuncId, loop_nid: Node
     false
 }
 
+/// Collects `root` and all regions nested inside `root` (BFS/DFS).
+pub(crate) fn collect_region_subtree(module: &ZirModule, root: RegionId) -> Vec<RegionId> {
+    let mut stack = vec![root];
+    let mut out = Vec::new();
+    while let Some(rid) = stack.pop() {
+        out.push(rid);
+        let _ = module.regions.get(rid).map(|reg| {
+            for n in reg.nodes.iter().filter_map(|&c| module.nodes.get(c)) {
+                push_child_regions(module, n.kind, &mut stack);
+            }
+        });
+    }
+    out
+}
+
 /// Collects all regions nested inside `nid` (BFS/DFS).
 pub(crate) fn collect_subtree_regions(module: &ZirModule, nid: NodeId) -> Vec<RegionId> {
     let mut stack = Vec::new();

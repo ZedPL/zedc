@@ -11,11 +11,11 @@ use crate::value::Value;
 
 /// Sentinel handle denoting an empty persistent map.
 pub(crate) const PMAP_EMPTY: u32 = u32::MAX;
+const INITIAL_PMAP_GC_THRESHOLD: usize = 2048;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct PMapNode {
-    key: Value,
-    val: Value,
+    kv: u32,
     left: u32,
     right: u32,
     height: u8,
@@ -23,22 +23,143 @@ struct PMapNode {
 }
 
 /// Flat arena of immutable path-copied AVL nodes indexed by `u32`.
+///
+/// Key/value payloads live in `entries` indexed by `PMapNode::kv`, so AVL
+/// path-copying and rotations are `Copy` (`20 B`/node) with zero `Value`
+/// cloning, and unreachable nodes/entries are reclaimed on top-level GC.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PMapArena {
     nodes: Vec<PMapNode>,
+    free_nodes: Vec<u32>,
+    entries: Vec<Option<(Value, Value)>>,
+    free_entries: Vec<u32>,
+    allocs_since_gc: usize,
+    gc_threshold: usize,
 }
 
 impl PMapArena {
     #[must_use]
     pub(crate) const fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            free_nodes: Vec::new(),
+            entries: Vec::new(),
+            free_entries: Vec::new(),
+            allocs_since_gc: 0,
+            gc_threshold: INITIAL_PMAP_GC_THRESHOLD,
+        }
     }
 
-    pub(crate) fn for_each_value<'a>(&'a self, mut f: impl FnMut(&'a Value)) {
-        for n in &self.nodes {
-            f(&n.key);
-            f(&n.val);
+    pub(crate) const fn node_slot_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) const fn entry_slot_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn needs_gc(&self) -> bool {
+        self.allocs_since_gc >= self.gc_threshold.max(INITIAL_PMAP_GC_THRESHOLD)
+    }
+
+    pub(crate) fn mark_tree<'a>(
+        &'a self,
+        root: u32,
+        marked_nodes: &mut [bool],
+        marked_entries: &mut [bool],
+        mut visit_val: impl FnMut(&'a Value),
+    ) {
+        if root == PMAP_EMPTY {
+            return;
         }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if id == PMAP_EMPTY {
+                continue;
+            }
+            let Some(slot) = marked_nodes.get_mut(id as usize) else {
+                continue;
+            };
+            if *slot {
+                continue;
+            }
+            *slot = true;
+            let node = self.nodes[id as usize];
+            if let Some(eslot) = marked_entries.get_mut(node.kv as usize)
+                && !*eslot
+            {
+                *eslot = true;
+                if let Some((k, v)) = self.entries.get(node.kv as usize).and_then(Option::as_ref) {
+                    visit_val(k);
+                    visit_val(v);
+                }
+            }
+            if node.left != PMAP_EMPTY {
+                stack.push(node.left);
+            }
+            if node.right != PMAP_EMPTY {
+                stack.push(node.right);
+            }
+        }
+    }
+
+    pub(crate) fn sweep(&mut self, marked_nodes: &[bool], marked_entries: &[bool]) {
+        let mut live_nodes = 0usize;
+        for (i, &is_live) in marked_nodes.iter().enumerate() {
+            if is_live {
+                live_nodes += 1;
+            } else if self.nodes[i].height != 0 {
+                self.nodes[i].height = 0;
+                self.free_nodes.push(u32::try_from(i).unwrap_or(u32::MAX));
+            }
+        }
+        let mut live_entries = 0usize;
+        for (i, &is_live) in marked_entries.iter().enumerate() {
+            if is_live {
+                live_entries += 1;
+            } else if self.entries[i].is_some() {
+                self.entries[i] = None;
+                self.free_entries.push(u32::try_from(i).unwrap_or(u32::MAX));
+            }
+        }
+        self.allocs_since_gc = 0;
+        self.gc_threshold =
+            (live_nodes.saturating_add(live_entries) * 2).max(INITIAL_PMAP_GC_THRESHOLD);
+    }
+
+    fn kv_ref(&self, kv: u32) -> Option<&(Value, Value)> {
+        self.entries.get(kv as usize).and_then(Option::as_ref)
+    }
+
+    fn alloc_entry(&mut self, key: Value, val: Value) -> u32 {
+        self.allocs_since_gc += 1;
+        if let Some(idx) = self.free_entries.pop() {
+            self.entries[idx as usize] = Some((key, val));
+            return idx;
+        }
+        let id = u32::try_from(self.entries.len()).unwrap_or(u32::MAX - 1);
+        self.entries.push(Some((key, val)));
+        id
+    }
+
+    fn alloc_node(&mut self, kv: u32, left: u32, right: u32) -> u32 {
+        self.allocs_since_gc += 1;
+        let h = self.height(left).max(self.height(right)) + 1;
+        let sz = (self.len(left) + self.len(right) + 1) as u32;
+        let node = PMapNode {
+            kv,
+            left,
+            right,
+            height: u8::try_from(h).unwrap_or(u8::MAX),
+            size: sz,
+        };
+        if let Some(idx) = self.free_nodes.pop() {
+            self.nodes[idx as usize] = node;
+            return idx;
+        }
+        let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX - 1);
+        self.nodes.push(node);
+        id
     }
 
     #[must_use]
@@ -59,55 +180,40 @@ impl PMapArena {
         }
     }
 
-    fn alloc(&mut self, key: Value, val: Value, left: u32, right: u32) -> u32 {
-        let h = self.height(left).max(self.height(right)) + 1;
-        let sz = (self.len(left) + self.len(right) + 1) as u32;
-        let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX - 1);
-        self.nodes.push(PMapNode {
-            key,
-            val,
-            left,
-            right,
-            height: u8::try_from(h).unwrap_or(u8::MAX),
-            size: sz,
-        });
-        id
-    }
-
-    fn balance(&mut self, key: Value, val: Value, left: u32, right: u32) -> u32 {
+    fn balance(&mut self, kv: u32, left: u32, right: u32) -> u32 {
         let bf = self.height(left) - self.height(right);
         if bf > 1 {
-            let l = self.nodes[left as usize].clone();
+            let l = self.nodes[left as usize];
             if self.height(l.left) >= self.height(l.right) {
-                let nr = self.alloc(key, val, l.right, right);
-                return self.alloc(l.key, l.val, l.left, nr);
+                let nr = self.alloc_node(kv, l.right, right);
+                return self.alloc_node(l.kv, l.left, nr);
             }
-            let lr = self.nodes[l.right as usize].clone();
-            let nl = self.alloc(l.key, l.val, l.left, lr.left);
-            let nr = self.alloc(key, val, lr.right, right);
-            return self.alloc(lr.key, lr.val, nl, nr);
+            let lr = self.nodes[l.right as usize];
+            let nl = self.alloc_node(l.kv, l.left, lr.left);
+            let nr = self.alloc_node(kv, lr.right, right);
+            return self.alloc_node(lr.kv, nl, nr);
         }
         if bf < -1 {
-            let r = self.nodes[right as usize].clone();
+            let r = self.nodes[right as usize];
             if self.height(r.right) >= self.height(r.left) {
-                let nl = self.alloc(key, val, left, r.left);
-                return self.alloc(r.key, r.val, nl, r.right);
+                let nl = self.alloc_node(kv, left, r.left);
+                return self.alloc_node(r.kv, nl, r.right);
             }
-            let rl = self.nodes[r.left as usize].clone();
-            let nl = self.alloc(key, val, left, rl.left);
-            let nr = self.alloc(r.key, r.val, rl.right, r.right);
-            return self.alloc(rl.key, rl.val, nl, nr);
+            let rl = self.nodes[r.left as usize];
+            let nl = self.alloc_node(kv, left, rl.left);
+            let nr = self.alloc_node(r.kv, rl.right, r.right);
+            return self.alloc_node(rl.kv, nl, nr);
         }
-        self.alloc(key, val, left, right)
+        self.alloc_node(kv, left, right)
     }
 
     fn rebuild_path(&mut self, mut cur: u32, mut path: Vec<(u32, bool)>) -> u32 {
         while let Some((pid, went_left)) = path.pop() {
-            let p = self.nodes[pid as usize].clone();
+            let p = self.nodes[pid as usize];
             cur = if went_left {
-                self.balance(p.key, p.val, cur, p.right)
+                self.balance(p.kv, cur, p.right)
             } else {
-                self.balance(p.key, p.val, p.left, cur)
+                self.balance(p.kv, p.left, cur)
             };
         }
         cur
@@ -118,8 +224,11 @@ impl PMapArena {
         let mut path: Vec<(u32, bool)> = Vec::new();
         let mut cur = root;
         while cur != PMAP_EMPTY {
-            let node = &self.nodes[cur as usize];
-            match key.cmp(&node.key) {
+            let node = self.nodes[cur as usize];
+            let Some((nk, _)) = self.kv_ref(node.kv) else {
+                break;
+            };
+            match key.cmp(nk) {
                 Ordering::Less => {
                     path.push((cur, true));
                     cur = node.left;
@@ -129,13 +238,14 @@ impl PMapArena {
                     cur = node.right;
                 }
                 Ordering::Equal => {
-                    let (l, r) = (node.left, node.right);
-                    let replaced = self.alloc(key, val, l, r);
+                    let kv = self.alloc_entry(key, val);
+                    let replaced = self.alloc_node(kv, node.left, node.right);
                     return self.rebuild_path(replaced, path);
                 }
             }
         }
-        let leaf = self.alloc(key, val, PMAP_EMPTY, PMAP_EMPTY);
+        let kv = self.alloc_entry(key, val);
+        let leaf = self.alloc_node(kv, PMAP_EMPTY, PMAP_EMPTY);
         self.rebuild_path(leaf, path)
     }
 
@@ -144,8 +254,11 @@ impl PMapArena {
         let mut path: Vec<(u32, bool)> = Vec::new();
         let mut cur = root;
         while cur != PMAP_EMPTY {
-            let node = &self.nodes[cur as usize];
-            match key.cmp(&node.key) {
+            let node = self.nodes[cur as usize];
+            let Some((nk, _)) = self.kv_ref(node.kv) else {
+                break;
+            };
+            match key.cmp(nk) {
                 Ordering::Less => {
                     path.push((cur, true));
                     cur = node.left;
@@ -161,8 +274,8 @@ impl PMapArena {
                     } else if r == PMAP_EMPTY {
                         l
                     } else {
-                        let (sk, sv, new_r) = self.pop_min(r);
-                        self.balance(sk, sv, l, new_r)
+                        let (skv, new_r) = self.pop_min(r);
+                        self.balance(skv, l, new_r)
                     };
                     return self.rebuild_path(replacement, path);
                 }
@@ -171,27 +284,28 @@ impl PMapArena {
         root
     }
 
-    fn pop_min(&mut self, root: u32) -> (Value, Value, u32) {
+    fn pop_min(&mut self, root: u32) -> (u32, u32) {
         let mut path: Vec<(u32, bool)> = Vec::new();
         let mut cur = root;
         while self.nodes[cur as usize].left != PMAP_EMPTY {
             path.push((cur, true));
             cur = self.nodes[cur as usize].left;
         }
-        let min_node = self.nodes[cur as usize].clone();
+        let min_node = self.nodes[cur as usize];
         let new_root = self.rebuild_path(min_node.right, path);
-        (min_node.key, min_node.val, new_root)
+        (min_node.kv, new_root)
     }
 
     /// Iterative `O(log n)` lookup.
     #[must_use]
     pub(crate) fn get(&self, mut cur: u32, key: &Value) -> Option<&Value> {
         while cur != PMAP_EMPTY {
-            let node = &self.nodes[cur as usize];
-            match key.cmp(&node.key) {
+            let node = self.nodes[cur as usize];
+            let (nk, nv) = self.kv_ref(node.kv)?;
+            match key.cmp(nk) {
                 Ordering::Less => cur = node.left,
                 Ordering::Greater => cur = node.right,
-                Ordering::Equal => return Some(&node.val),
+                Ordering::Equal => return Some(nv),
             }
         }
         None
@@ -207,8 +321,9 @@ impl PMapArena {
     pub(crate) fn rank_of(&self, mut cur: u32, key: &Value) -> Option<usize> {
         let mut rank = 0usize;
         while cur != PMAP_EMPTY {
-            let node = &self.nodes[cur as usize];
-            match key.cmp(&node.key) {
+            let node = self.nodes[cur as usize];
+            let (nk, _) = self.kv_ref(node.kv)?;
+            match key.cmp(nk) {
                 Ordering::Less => cur = node.left,
                 Ordering::Greater => {
                     rank += self.len(node.left) + 1;
@@ -229,8 +344,8 @@ impl PMapArena {
         while self.nodes[cur as usize].left != PMAP_EMPTY {
             cur = self.nodes[cur as usize].left;
         }
-        let n = &self.nodes[cur as usize];
-        Some((&n.key, &n.val))
+        let (k, v) = self.kv_ref(self.nodes[cur as usize].kv)?;
+        Some((k, v))
     }
 
     /// Iterative `O(log n)` maximum entry.
@@ -242,8 +357,8 @@ impl PMapArena {
         while self.nodes[cur as usize].right != PMAP_EMPTY {
             cur = self.nodes[cur as usize].right;
         }
-        let n = &self.nodes[cur as usize];
-        Some((&n.key, &n.val))
+        let (k, v) = self.kv_ref(self.nodes[cur as usize].kv)?;
+        Some((k, v))
     }
 
     /// Builds a balanced persistent tree from a sorted `BTreeMap` in `O(n)` time.
@@ -278,7 +393,8 @@ impl PMapArena {
                     let right = built.pop().unwrap_or(PMAP_EMPTY);
                     let left = built.pop().unwrap_or(PMAP_EMPTY);
                     let (k, v) = &items[mid];
-                    built.push(self.alloc(k.clone(), v.clone(), left, right));
+                    let kv = self.alloc_entry(k.clone(), v.clone());
+                    built.push(self.alloc_node(kv, left, right));
                 }
             }
         }
@@ -297,8 +413,10 @@ impl PMapArena {
                 cur = self.nodes[cur as usize].left;
             }
             if let Some(id) = stack.pop() {
-                let n = &self.nodes[id as usize];
-                out.push((n.key.clone(), n.val.clone()));
+                let n = self.nodes[id as usize];
+                if let Some((k, v)) = self.kv_ref(n.kv) {
+                    out.push((k.clone(), v.clone()));
+                }
                 cur = n.right;
             }
         }
@@ -323,8 +441,8 @@ impl PMapArena {
                 cur = self.nodes[cur as usize].left;
             }
             if let Some(id) = stack.pop() {
-                let n = &self.nodes[id as usize];
-                let Value::Int(ref k) = n.key else {
+                let n = self.nodes[id as usize];
+                let Some((Value::Int(k), _)) = self.kv_ref(n.kv) else {
                     return false;
                 };
                 if let Some(p) = prev

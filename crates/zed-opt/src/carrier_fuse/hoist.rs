@@ -46,13 +46,14 @@ pub(super) fn hoist_producer_consumer_carriers(
     module: &mut ZirModule,
     func: FuncId,
     root_region: RegionId,
+    meta_refs: &zed_hash::FastHashSet<ValueId>,
     report: &mut CarrierFuseReport,
 ) -> Result<(), ZirError> {
     let mut seen_thetas: FxHashSet<NodeId> = FxHashSet::default();
     let mut fused_any = true;
     while fused_any {
         fused_any = false;
-        let idx = UseDefIndex::build(module, root_region);
+        let idx = UseDefIndex::build_with_meta(module, root_region, meta_refs);
         let nodes = module
             .regions
             .get(root_region)

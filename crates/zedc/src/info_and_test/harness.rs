@@ -38,20 +38,13 @@ pub(crate) struct CoverSuite {
     pub orig_sources: zed_span::SourceMap,
 }
 
-pub(crate) type Origins = (
-    zed_span::SourceMap,
-    zed_hash::FastHashMap<zed_span::Span, zed_span::Span>,
-    Vec<(zed_span::Span, zed_span::Span)>,
-);
-
 pub(crate) struct Suite {
     pub unit: CompiledUnit,
     pub rows: Vec<Case>,
     pub source_len: usize,
-    pub origins: Option<Origins>,
 }
 
-pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result<Suite> {
+pub(crate) fn open(path: &Path, mode: SyntaxMode) -> Result<Suite> {
     let ws = zed_driver::compile_workspace_file(
         path,
         zed_driver::PackageConfig {
@@ -65,37 +58,11 @@ pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result
         .linked_source
         .zip(ws.compiled)
         .context("incomplete checked workspace")?;
-    let (base, origins) = if map_locations && ws.workspace.is_some() {
-        let linked = native::check(&label, &source, mode)?;
-        let (raw, mapped) = linked
-            .elaborated()
-            .zip(base.elaborated())
-            .context("missing linked or original ZIR")?;
-        let (raw, mapped) = (&raw.module, &mapped.module);
-        let nodes = raw
-            .node_spans
-            .iter()
-            .copied()
-            .zip(mapped.node_spans.iter().copied());
-        let mut func_ranges: Vec<(zed_span::Span, zed_span::Span)> = raw
-            .funcs
-            .as_slice()
-            .iter()
-            .zip(mapped.funcs.as_slice())
-            .map(|(a, b)| (a.span, b.span))
-            .collect();
-        let origins = nodes.chain(func_ranges.iter().copied()).collect();
-        func_ranges.sort_by_key(|(raw_s, _)| (raw_s.start, raw_s.end));
-        (linked, Some((base.sources, origins, func_ranges)))
-    } else {
-        (base, None)
-    };
     let (unit, rows) = build(&label, &source, mode, base)?;
     Ok(Suite {
         unit,
         rows,
         source_len: source.len(),
-        origins,
     })
 }
 

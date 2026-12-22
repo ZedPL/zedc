@@ -4,10 +4,9 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
-use zed_zir::{
-    ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
-};
+use zed_zir::{ConstVal, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 
 use super::{CarrierFuseReport, CarrierKind, SkipReason, SkippedCarrierSite};
 
@@ -20,63 +19,80 @@ pub(super) struct UseSite {
     pub slot: usize,
 }
 
-/// Flat `O(V + E)` use-def index scoped to a single function's region tree.
+/// Flat `O(|func|)` use-def index scoped to a single function's region tree.
 pub(super) struct UseDefIndex {
-    def_node: Vec<Option<NodeId>>,
-    uses: Vec<Vec<UseSite>>,
-    region_result: Vec<bool>,
+    def_node: FastHashMap<ValueId, NodeId>,
+    uses: FastHashMap<ValueId, Vec<UseSite>>,
+    region_result: FastHashSet<ValueId>,
+    vlen: usize,
+}
+
+/// Collects all module-level metadata value references once per `fuse_carriers` pass.
+pub(super) fn collect_module_meta_refs(module: &ZirModule) -> FastHashSet<ValueId> {
+    let mut deps = Vec::new();
+    zed_zir::collect_metadata_value_deps(module, &mut deps);
+    for rank in &module.ddg_ranks {
+        deps.extend(rank.source);
+    }
+    for pf in &module.par_fork_plans {
+        deps.extend(pf.guard);
+    }
+    deps.into_iter().collect()
 }
 
 impl UseDefIndex {
     /// Builds the use-def index over `root_region` and all nested child regions.
+    #[cfg(test)]
     pub(super) fn build(module: &ZirModule, root_region: RegionId) -> Self {
-        let vlen = module.values.len();
-        let mut idx = Self {
-            def_node: vec![None; vlen],
-            uses: vec![Vec::new(); vlen],
-            region_result: vec![false; vlen],
-        };
-        for (raw, slot) in idx.def_node.iter_mut().enumerate() {
-            if let Ok(raw_u32) = u32::try_from(raw)
-                && let Some(vdef) = module.values.get(ValueId::from_u32(raw_u32))
-                && let ValueOrigin::NodeOutput { node, .. } = vdef.origin
-            {
-                *slot = Some(node);
-            }
-        }
-        idx.visit_region(module, root_region);
-        idx.mark_metadata_refs(module);
-        idx
+        let meta = collect_module_meta_refs(module);
+        Self::build_with_meta(module, root_region, &meta)
     }
 
-    fn mark_metadata_refs(&mut self, module: &ZirModule) {
-        let mut deps = Vec::new();
-        zed_zir::collect_metadata_value_deps(module, &mut deps);
-        for rank in &module.ddg_ranks {
-            deps.extend(rank.source);
-        }
-        for pf in &module.par_fork_plans {
-            deps.extend(pf.guard);
-        }
-        for val in deps {
-            if let Some(flag) = self.region_result.get_mut(val.to_u32() as usize) {
-                *flag = true;
+    /// Builds the `O(|func|)` use-def index reusing precomputed module metadata refs.
+    pub(super) fn build_with_meta(
+        module: &ZirModule,
+        root_region: RegionId,
+        meta_refs: &FastHashSet<ValueId>,
+    ) -> Self {
+        let mut idx = Self {
+            def_node: FastHashMap::default(),
+            uses: FastHashMap::default(),
+            region_result: FastHashSet::default(),
+            vlen: module.values.len(),
+        };
+        idx.visit_region(module, root_region);
+        if !meta_refs.is_empty() {
+            if meta_refs.len() <= idx.def_node.len() {
+                for &val in meta_refs {
+                    if idx.def_node.contains_key(&val) {
+                        idx.region_result.insert(val);
+                    }
+                }
+            } else {
+                for &val in idx.def_node.keys() {
+                    if meta_refs.contains(&val) {
+                        idx.region_result.insert(val);
+                    }
+                }
             }
         }
+        idx
     }
 
     fn visit_region(&mut self, module: &ZirModule, rid: RegionId) {
         if let Some(region) = module.regions.get(rid) {
             for &res in &region.results {
-                if let Some(flag) = self.region_result.get_mut(res.to_u32() as usize) {
-                    *flag = true;
-                }
+                self.region_result.insert(res);
             }
             for &nid in &region.nodes {
+                for &out in module.node_outputs(nid).unwrap_or(&[]) {
+                    self.def_node.insert(out, nid);
+                }
                 for (slot, &val) in module.node_inputs(nid).unwrap_or(&[]).iter().enumerate() {
-                    if let Some(list) = self.uses.get_mut(val.to_u32() as usize) {
-                        list.push(UseSite { node: nid, slot });
-                    }
+                    self.uses
+                        .entry(val)
+                        .or_default()
+                        .push(UseSite { node: nid, slot });
                 }
                 for child in child_regions(module, nid) {
                     self.visit_region(module, child);
@@ -87,22 +103,17 @@ impl UseDefIndex {
 
     /// Returns the defining [`NodeId`] of `val`, if any.
     pub(super) fn def_of(&self, val: ValueId) -> Option<NodeId> {
-        self.def_node.get(val.to_u32() as usize).copied().flatten()
+        self.def_node.get(&val).copied()
     }
 
     /// Returns all node-input use sites of `val`.
     pub(super) fn uses_of(&self, val: ValueId) -> &[UseSite] {
-        self.uses
-            .get(val.to_u32() as usize)
-            .map_or(&[], Vec::as_slice)
+        self.uses.get(&val).map_or(&[], Vec::as_slice)
     }
 
     /// Returns `true` iff `val` is yielded as any region's result.
     pub(super) fn is_region_result(&self, val: ValueId) -> bool {
-        self.region_result
-            .get(val.to_u32() as usize)
-            .copied()
-            .unwrap_or(true)
+        (val.to_u32() as usize) >= self.vlen || self.region_result.contains(&val)
     }
 }
 

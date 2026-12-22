@@ -10,21 +10,34 @@ use crate::eval_fold_trampoline::FoldFlatMode;
 use crate::eval_frames::Frame;
 use crate::family::{DiscardDecision, FamilyArena, GenEnd, LazyFamilyNode};
 use crate::family_stream::{CursorNode, StreamCursor};
-use crate::value::Value;
+use crate::value::{FamilyId, Value};
 use crate::value_into::ClosureId;
 
-/// Reusable scratch state for a single mark-and-sweep closure GC pass.
+/// Reusable scratch state for a single mark-and-sweep closure + `PMapArena` GC pass.
 pub(crate) struct MarkState<'a> {
     pub(crate) marked: Vec<bool>,
     pub(crate) work: Vec<ClosureId>,
+    pub(crate) marked_fams: Vec<bool>,
+    pub(crate) fam_work: Vec<FamilyId>,
+    pub(crate) pmap_nodes: Vec<bool>,
+    pub(crate) pmap_entries: Vec<bool>,
     pub(crate) stack: Vec<&'a Value>,
 }
 
 impl<'a> MarkState<'a> {
-    pub(crate) fn new(slot_count: usize) -> Self {
+    pub(crate) fn new(
+        closure_slots: usize,
+        fam_slots: usize,
+        pmap_node_slots: usize,
+        pmap_entry_slots: usize,
+    ) -> Self {
         Self {
-            marked: vec![false; slot_count],
+            marked: vec![false; closure_slots],
             work: Vec::new(),
+            marked_fams: vec![false; fam_slots],
+            fam_work: Vec::new(),
+            pmap_nodes: vec![false; pmap_node_slots],
+            pmap_entries: vec![false; pmap_entry_slots],
             stack: Vec::new(),
         }
     }
@@ -35,6 +48,15 @@ impl<'a> MarkState<'a> {
         {
             *slot = true;
             self.work.push(cid);
+        }
+    }
+
+    pub(crate) fn mark_fid(&mut self, fid: FamilyId) {
+        if let Some(slot) = self.marked_fams.get_mut(fid.0 as usize)
+            && !*slot
+        {
+            *slot = true;
+            self.fam_work.push(fid);
         }
     }
 
@@ -49,10 +71,13 @@ impl<'a> MarkState<'a> {
             | Value::Bytes(_)
             | Value::Range(_)
             | Value::IntervalSet(_)
-            | Value::Lazy(_)
             | Value::UnboundKey => return,
             Value::ClosureRef(cid) => {
                 self.mark_cid(*cid);
+                return;
+            }
+            Value::Lazy(fid) => {
+                self.mark_fid(*fid);
                 return;
             }
             _ => {}
@@ -61,6 +86,7 @@ impl<'a> MarkState<'a> {
         while let Some(v) = self.stack.pop() {
             match v {
                 Value::ClosureRef(cid) => self.mark_cid(*cid),
+                Value::Lazy(fid) => self.mark_fid(*fid),
                 Value::Atom { payload, .. } | Value::Tuple(payload) | Value::KeyPath(payload) => {
                     self.stack.extend(payload)
                 }
@@ -82,6 +108,7 @@ impl<'a> MarkState<'a> {
         for node in &cursor.nodes {
             match node {
                 CursorNode::Concrete(st) | CursorNode::ReindexCached(st) => {
+                    self.mark_fid(st.fid);
                     if let Some(k) = &st.last_key {
                         self.mark_value(k);
                     }
@@ -96,6 +123,11 @@ impl<'a> MarkState<'a> {
                         self.mark_value(v);
                     }
                 }
+                CursorNode::Fam { fam_id, .. } => self.mark_fid(*fam_id),
+                CursorNode::Map { map_id, .. } => self.mark_fid(*map_id),
+                CursorNode::Discard { disc_id, .. } => self.mark_fid(*disc_id),
+                CursorNode::Gen { gen_id, .. } => self.mark_fid(*gen_id),
+                CursorNode::ActiveFix { fix_id, .. } => self.mark_fid(*fix_id),
                 _ => {}
             }
         }
@@ -155,6 +187,7 @@ impl<'a> MarkState<'a> {
                 }
             }
             Frame::FoldFlat(st) => {
+                self.mark_fid(st.fid);
                 self.mark_value(&st.func);
                 for k in &st.folded_keys {
                     self.mark_value(k);
@@ -237,92 +270,16 @@ impl<'a> MarkState<'a> {
         }
     }
 
-    pub(crate) fn mark_family_arena(&mut self, families: &'a FamilyArena) {
-        for node in &families.nodes {
-            match node {
-                LazyFamilyNode::Concrete { entries, .. } => {
-                    for (k, v) in entries {
-                        self.mark_value(k);
-                        self.mark_value(v);
-                    }
-                }
-                LazyFamilyNode::Fam {
-                    captures, cache, ..
-                }
-                | LazyFamilyNode::Map {
-                    captures, cache, ..
-                } => {
-                    self.mark_map(captures);
-                    for (k, v) in cache {
-                        self.mark_value(k);
-                        self.mark_value(v);
-                    }
-                }
-                LazyFamilyNode::Reindex {
-                    captures,
-                    materialized,
-                    ..
-                } => {
-                    self.mark_map(captures);
-                    if let Some(m) = materialized {
-                        for (k, v) in m {
-                            self.mark_value(k);
-                            self.mark_value(v);
-                        }
-                    }
-                }
-                LazyFamilyNode::Discard {
-                    captures, decided, ..
-                } => {
-                    self.mark_map(captures);
-                    for (k, d) in decided {
-                        self.mark_value(k);
-                        match d {
-                            DiscardDecision::Drop => {}
-                            DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => {
-                                self.mark_value(v);
-                            }
-                        }
-                    }
-                }
-                LazyFamilyNode::Gen {
-                    captures,
-                    frames,
-                    finished,
-                    ..
-                } => {
-                    self.mark_map(captures);
-                    for v in frames {
-                        self.mark_value(v);
-                    }
-                    if let Some(GenEnd::Atom(v)) = finished {
-                        self.mark_value(v);
-                    }
-                }
-                LazyFamilyNode::DefinednessFix {
-                    captures, defined, ..
-                } => {
-                    self.mark_map(captures);
-                    for (k, v) in defined {
-                        self.mark_value(k);
-                        self.mark_value(v);
-                    }
-                }
-                LazyFamilyNode::Range(_)
-                | LazyFamilyNode::Take { .. }
-                | LazyFamilyNode::Drop { .. }
-                | LazyFamilyNode::Slice { .. }
-                | LazyFamilyNode::PMap { .. }
-                | LazyFamilyNode::PVec { .. }
-                | LazyFamilyNode::PBytes { .. } => {}
+    pub(crate) fn mark_family_side_roots(&mut self, families: &'a FamilyArena) {
+        families.pvecs.for_each_leaf_item(|v| self.mark_value(v));
+        for (&fid, opt_v) in &families.drop_first_kept {
+            self.mark_fid(fid);
+            if let Some(v) = opt_v {
+                self.mark_value(v);
             }
         }
-        families.pmaps.for_each_value(|v| self.mark_value(v));
-        families.pvecs.for_each_leaf_item(|v| self.mark_value(v));
-        for v in families.drop_first_kept.values().flatten() {
-            self.mark_value(v);
-        }
-        for sc in families.slice_scan_cache.values() {
+        for (&fid, sc) in &families.slice_scan_cache {
+            self.mark_fid(fid);
             if let Some(c) = &sc.cursor {
                 self.mark_cursor(c);
             }
@@ -333,10 +290,131 @@ impl<'a> MarkState<'a> {
                 self.mark_value(v);
             }
         }
-        for path in families.origin_keypaths.values() {
+        for (&fid, path) in &families.origin_keypaths {
+            self.mark_fid(fid);
             for v in path {
                 self.mark_value(v);
             }
+        }
+    }
+
+    pub(crate) fn mark_family_node(&mut self, families: &'a FamilyArena, fid: FamilyId) {
+        let Some(node) = families.get(fid) else {
+            return;
+        };
+        match node {
+            LazyFamilyNode::PMap { root } => {
+                let mut vals: Vec<&'a Value> = Vec::new();
+                families.pmaps.mark_tree(
+                    *root,
+                    &mut self.pmap_nodes,
+                    &mut self.pmap_entries,
+                    |v| vals.push(v),
+                );
+                for v in vals {
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::Concrete { entries, .. } => {
+                for (k, v) in entries {
+                    self.mark_value(k);
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::Fam {
+                domain,
+                captures,
+                cache,
+                ..
+            } => {
+                self.mark_fid(*domain);
+                self.mark_map(captures);
+                for (k, v) in cache {
+                    self.mark_value(k);
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::Map {
+                source,
+                captures,
+                cache,
+                ..
+            } => {
+                self.mark_fid(*source);
+                self.mark_map(captures);
+                for (k, v) in cache {
+                    self.mark_value(k);
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::Reindex {
+                source,
+                captures,
+                materialized,
+                ..
+            } => {
+                self.mark_fid(*source);
+                self.mark_map(captures);
+                if let Some(m) = materialized {
+                    for (k, v) in m {
+                        self.mark_value(k);
+                        self.mark_value(v);
+                    }
+                }
+            }
+            LazyFamilyNode::Discard {
+                source,
+                captures,
+                decided,
+                ..
+            } => {
+                self.mark_fid(*source);
+                self.mark_map(captures);
+                for (k, d) in decided {
+                    self.mark_value(k);
+                    match d {
+                        DiscardDecision::Drop => {}
+                        DiscardDecision::Keep(v) | DiscardDecision::Boundary(v) => {
+                            self.mark_value(v);
+                        }
+                    }
+                }
+            }
+            LazyFamilyNode::Take { source, .. }
+            | LazyFamilyNode::Drop { source, .. }
+            | LazyFamilyNode::Slice { source, .. } => self.mark_fid(*source),
+            LazyFamilyNode::Gen {
+                captures,
+                frames,
+                finished,
+                ..
+            } => {
+                self.mark_map(captures);
+                for v in frames {
+                    self.mark_value(v);
+                }
+                if let Some(GenEnd::Atom(v)) = finished {
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::DefinednessFix {
+                domain,
+                captures,
+                defined,
+                ..
+            } => {
+                if let Some(d) = domain {
+                    self.mark_fid(*d);
+                }
+                self.mark_map(captures);
+                for (k, v) in defined {
+                    self.mark_value(k);
+                    self.mark_value(v);
+                }
+            }
+            LazyFamilyNode::Range(_)
+            | LazyFamilyNode::PVec { .. }
+            | LazyFamilyNode::PBytes { .. } => {}
         }
     }
 }

@@ -351,10 +351,14 @@ pub(super) fn emit_guarded_slice_get(
 
 /// Removes dead pure carrier-related nodes (and dead pure `Theta` producers)
 /// in reverse topological order so elided allocations disappear from the region.
-pub(super) fn prune_dead_carrier_nodes(module: &mut ZirModule, root_region: RegionId) -> bool {
+pub(super) fn prune_dead_carrier_nodes(
+    module: &mut ZirModule,
+    root_region: RegionId,
+    meta_refs: &zed_hash::FastHashSet<ValueId>,
+) -> bool {
     let mut any_removed = false;
     loop {
-        let idx = UseDefIndex::build(module, root_region);
+        let idx = UseDefIndex::build_with_meta(module, root_region, meta_refs);
         if prune_region_pass(module, &idx, root_region) == 0 {
             break;
         }

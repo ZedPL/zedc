@@ -326,6 +326,7 @@ fn fuse_carriers_zir(
         .map(|(fid, fdef)| (fid, fdef.body))
         .collect();
 
+    let meta_refs = analysis::collect_module_meta_refs(module);
     let mut any_pruned = false;
     for (fid, root_region) in func_entries {
         if module.is_cryptosafe_func(fid) {
@@ -351,20 +352,33 @@ fn fuse_carriers_zir(
 
         let prev_certs = report.certs.len();
         let step = if cfg.algebraic_laws {
-            algebraic::apply_algebraic_laws(module, interner, fid, root_region, &mut report)
+            algebraic::apply_algebraic_laws(
+                module,
+                interner,
+                fid,
+                root_region,
+                &meta_refs,
+                &mut report,
+            )
         } else {
             Ok(())
         };
         let step = step.and_then(|()| {
             if cfg.hoist_producers {
-                hoist::hoist_producer_consumer_carriers(module, fid, root_region, &mut report)
+                hoist::hoist_producer_consumer_carriers(
+                    module,
+                    fid,
+                    root_region,
+                    &meta_refs,
+                    &mut report,
+                )
             } else {
                 Ok(())
             }
         });
         step?;
         if report.certs.len() > prev_certs {
-            any_pruned |= rewrite::prune_dead_carrier_nodes(module, root_region);
+            any_pruned |= rewrite::prune_dead_carrier_nodes(module, root_region, &meta_refs);
         }
     }
 

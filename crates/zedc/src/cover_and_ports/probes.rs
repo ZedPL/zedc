@@ -105,13 +105,13 @@ impl Probes<'_> {
 
 /// Each 64-byte block points to the first declaration that can overlap it.
 /// A lookup checks at most one enclosing declaration plus 64 declaration starts.
-struct Owners {
+pub(super) struct Owners {
     decls: Vec<(Span, String)>,
     first: Vec<usize>,
 }
 
 impl Owners {
-    fn of(unit: &CompiledUnit, source_len: usize) -> Self {
+    pub(super) fn of(unit: &CompiledUnit, source_len: usize) -> Self {
         let ast = &unit.staged.parsed.arena;
         let names = &unit.interner;
         let mut decls = Vec::new();
@@ -137,7 +137,7 @@ impl Owners {
         Self { decls, first }
     }
 
-    fn at(&self, span: Span) -> Option<&(Span, String)> {
+    pub(super) fn at(&self, span: Span) -> Option<&(Span, String)> {
         let &first = self.first.get(span.start.as_usize() / 64)?;
         self.decls[first..]
             .iter()

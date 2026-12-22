@@ -223,11 +223,24 @@ fn find_inter_proc_in_region(
             if prod_call.is_none() && cons_call.is_none() {
                 continue;
             }
-            if !module
-                .node_inputs(cons_nid)
-                .unwrap_or(&[])
-                .contains(&mid_val)
-            {
+            let cons_ins = module.node_inputs(cons_nid).unwrap_or(&[]);
+            let Some(arg_pos) = cons_ins.iter().position(|&v| v == mid_val) else {
+                continue;
+            };
+            let prod_ok = match prod_call {
+                Some((_, pf)) => func_has_extractable_producer(module, pf, cfg),
+                None => {
+                    extract_producer(module, prod_nid, cfg.max_emission_sites_per_step).is_some()
+                }
+            };
+            if !prod_ok {
+                continue;
+            }
+            let cons_ok = match cons_call {
+                Some((_, cf)) => func_has_extractable_consumer_param(module, cf, arg_pos),
+                None => extract_consumer(module, cons_nid, mid_val).is_some(),
+            };
+            if !cons_ok {
                 continue;
             }
             return Some(InterProcCandidate {
@@ -239,6 +252,34 @@ fn find_inter_proc_in_region(
         }
     }
     None
+}
+
+fn func_has_extractable_producer(module: &ZirModule, fid: FuncId, cfg: &SmFuseConfig) -> bool {
+    let Some(func) = module.funcs.get(fid) else {
+        return false;
+    };
+    let Some(reg) = module.regions.get(func.body) else {
+        return false;
+    };
+    reg.nodes.iter().any(|&nid| {
+        extract_producer(module, nid, cfg.max_emission_sites_per_step)
+            .is_some_and(|p| reg.results.first() == Some(&p.mid_value))
+    })
+}
+
+fn func_has_extractable_consumer_param(module: &ZirModule, fid: FuncId, param_idx: usize) -> bool {
+    let Some(func) = module.funcs.get(fid) else {
+        return false;
+    };
+    let Some(reg) = module.regions.get(func.body) else {
+        return false;
+    };
+    let Some(&param_v) = reg.params.get(param_idx) else {
+        return false;
+    };
+    reg.nodes
+        .iter()
+        .any(|&nid| extract_consumer(module, nid, param_v).is_some())
 }
 
 fn is_array_value(module: &ZirModule, v: ValueId) -> bool {

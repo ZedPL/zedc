@@ -176,143 +176,125 @@ fn remap_via_span_map(
 pub(super) fn run(args: CoverArgs) -> Result<String> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let label = args.file.display().to_string();
-    let harness::Suite {
+    let harness::CoverSuite {
         mut unit,
         rows,
         source_len,
-        origins,
-    } = harness::open(&args.file, mode, true)?;
+        linked_source,
+        span_map,
+        orig_sources,
+    } = harness::open_for_cover(&args.file, mode)?;
     let port = unit.interner.intern("<coverage>");
-    let (arena, mut sites) = instrument(&unit, source_len, port)?;
-    remap(&mut sites, unit.file_id, origins, &label);
-    let arity = cover_main_arity(&unit);
-    let mut calls = Vec::new();
-    for row in &rows {
-        for name in row.names {
-            calls.push((name, vec![]));
-        }
+    let (arena, mut sites) = if span_map.is_some() {
+        let mut linked_sm = zed_span::SourceMap::new();
+        let fid = linked_sm
+            .add_file_raw(&label, &linked_source)
+            .map_err(|e| anyhow::anyhow!("failed to index linked source: {e}"))?;
+        let sf = linked_sm.get(fid).context("missing linked source file")?;
+        instrument_with_source(&unit, sf, source_len, port)?
+    } else {
+        instrument(&unit, source_len, port)?
+    };
+    if let Some(smap) = &span_map {
+        remap_via_span_map(&mut sites, &orig_sources, smap, &label);
     }
-    if calls.is_empty()
-        && arity.is_some()
-        && let Some(name) = unit.interner.get("main")
+    let arity = cover_main_arity(&unit);
+    let atoms_owned = failure_exits_from_kernel(&unit, source_len)?;
+    let mut interner = unit.interner;
+    let mut kernel = unit
+        .staged
+        .elaborated
+        .context("missing kernel oracle")?
+        .kernel;
+    drop(linked_source);
+    drop(span_map);
+    drop(orig_sources);
+    drop(unit.staged.parsed);
+    drop(unit.staged.resolved);
+    drop(unit.staged.typed);
+    drop(unit.sources);
+    kernel.arena = arena;
+    let cfg = cover_eval_config();
+    let mut ports = MemoryPorts::new();
+    ports.add_counter_log(port, sites.len());
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut interner);
+    if !rows.is_empty() {
+        for row in &rows {
+            match row {
+                harness::CoverCase::BoolFn { sym, .. } => {
+                    kernel.eval_call_with_ports_config(
+                        *sym,
+                        &[],
+                        &mut ports,
+                        &mut interner,
+                        cfg,
+                    )?;
+                }
+                harness::CoverCase::Pair {
+                    actual, expected, ..
+                } => {
+                    kernel.eval_call_with_ports_config(
+                        *actual,
+                        &[],
+                        &mut ports,
+                        &mut interner,
+                        cfg,
+                    )?;
+                    kernel.eval_call_with_ports_config(
+                        *expected,
+                        &[],
+                        &mut ports,
+                        &mut interner,
+                        cfg,
+                    )?;
+                }
+            }
+        }
+    } else if arity.is_some()
+        && let Some(name) = interner.get("main")
     {
         let args = if arity == Some(1) {
-            vec![zed_driver::build_kernel_main_args(
-                &mut unit.interner,
-                &[&label],
-            )]
+            vec![zed_driver::build_kernel_main_args(&mut interner, &[&label])]
         } else {
             vec![]
         };
-        calls.push((name, args));
-    }
-    let kernel = &mut unit
-        .staged
-        .elaborated
-        .as_mut()
-        .context("missing kernel oracle")?
-        .kernel;
-    kernel.arena = arena;
-    let mut ports = MemoryPorts::new();
-    ports.add_counter_log(port, sites.len());
-    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
-    for (name, values) in calls {
-        kernel.eval_call_with_ports(name, &values, &mut ports, &mut unit.interner)?;
+        kernel.eval_call_with_ports_config(name, &args, &mut ports, &mut interner, cfg)?;
     }
     for (site, &hits) in sites.iter_mut().zip(ports.counter_hits(port)) {
         site.hits += hits;
     }
-    let checked = unit.elaborated().context("missing checked ZIR")?;
-    let z = &checked.module;
-    let count = |m: &zed_zir::ZirModule| {
-        m.nodes
-            .iter_enumerated()
-            .filter(|(_, n)| matches!(n.kind, zed_zir::NodeKind::Gamma { .. }))
-            .count()
-    };
-    let unreachable =
-        count(z).saturating_sub(unit.residual().map_or(0, |r| count(&r.residual_module)));
-    let atoms = failure_exits(z, &unit.interner);
-    render(&label, &sites, &atoms, unreachable, args.json)
+    let atoms: Vec<(&str, &str)> = atoms_owned
+        .iter()
+        .map(|(f, a)| (f.as_str(), a.as_str()))
+        .collect();
+    render(&label, &sites, &atoms, 0, args.json)
 }
 
-fn remap(
-    sites: &mut [Site],
-    file_id: zed_span::FileId,
-    origins: Option<harness::Origins>,
-    label: &str,
-) {
-    if let Some((sources, origins, func_ranges)) = origins {
-        for site in sites {
-            let linked = zed_span::Span::new(
-                file_id,
-                zed_span::BytePos(site.start_byte),
-                zed_span::BytePos(site.end_byte),
-            );
-            let mapped_span = origins.get(&linked).copied().or_else(|| {
-                // Fall back to the innermost enclosing function span so branch/arm
-                // sites inside imported modules attribute to their original `.zed` file.
-                let pos = func_ranges.partition_point(|(r, _)| r.start <= linked.start);
-                func_ranges[..pos]
-                    .iter()
-                    .rev()
-                    .find(|(r, _)| r.file == linked.file && linked.end <= r.end)
-                    .map(|(r, orig)| {
-                        let rel_s = linked.start.0.saturating_sub(r.start.0);
-                        let rel_e = linked.end.0.saturating_sub(r.start.0);
-                        let orig_len = orig.end.0.saturating_sub(orig.start.0);
-                        let s = orig.start.0.saturating_add(rel_s.min(orig_len));
-                        let e = orig.start.0.saturating_add(rel_e.min(orig_len)).max(s);
-                        zed_span::Span::new(orig.file, zed_span::BytePos(s), zed_span::BytePos(e))
-                    })
-            });
-            if let Some(span) = mapped_span
-                && let Some(file) = sources.get(span.file)
-            {
-                site.file = file.name().to_owned();
-                site.start_byte = span.start.0;
-                site.end_byte = span.end.0;
-                site.line = file.line_col(span.start).line;
-                site.end_line = file.line_col(span.end).line;
-            } else {
-                site.file = format!("<linked {label}>");
-            }
-        }
-    }
-}
-
-fn failure_exits<'a>(
-    z: &zed_zir::ZirModule,
-    interner: &'a zed_intern::Interner,
-) -> Vec<(&'a str, &'a str)> {
+fn failure_exits_from_kernel(
+    unit: &zed_driver::CompiledUnit,
+    source_len: usize,
+) -> Result<Vec<(String, String)>> {
+    let kernel = &unit.elaborated().context("missing kernel oracle")?.kernel;
+    let owners = super::probes::Owners::of(unit, source_len);
     let mut atoms = Vec::new();
-    for (_, func) in z.funcs.iter_enumerated() {
-        let mut stack = vec![func.body];
-        let owner = interner.resolve_or_empty(func.name);
-        while let Some(region) = stack.pop() {
-            for node in z
-                .regions
-                .get(region)
-                .into_iter()
-                .flat_map(|r| &r.nodes)
-                .filter_map(|&id| z.nodes.get(id))
-            {
-                super::push_child_regions(z, &node.kind, &mut stack);
-                let atom = match node.kind {
-                    zed_zir::NodeKind::Const(c) => match z.const_val(c) {
-                        Some(zed_zir::ConstVal::Atom(a)) => Some(*a),
-                        _ => None,
-                    },
-                    zed_zir::NodeKind::Prim(zed_zir::PrimOp::AtomWrap(a)) => Some(a),
-                    _ => None,
-                };
-                if let Some(a) = atom {
-                    atoms.push((owner, interner.resolve_or_empty(a)));
-                }
-            }
+    for i in 0..kernel.arena.len() {
+        let id = zed_kernel::TermId(i as u32);
+        let Some(term) = kernel.arena.get(id) else {
+            continue;
+        };
+        let atom = match term {
+            zed_kernel::Term::Lit(Value::Atom { name, .. })
+            | zed_kernel::Term::Atom { name, .. } => Some(*name),
+            _ => None,
+        };
+        if let Some(a) = atom
+            && let Some(span) = kernel.arena.span(id)
+            && let Some((_, owner)) = owners.at(span)
+        {
+            atoms.push((owner.clone(), unit.interner.resolve_or_empty(a).to_owned()));
         }
     }
-    atoms
+    Ok(atoms)
 }
 
 fn percent(taken: usize, total: usize) -> f64 {
