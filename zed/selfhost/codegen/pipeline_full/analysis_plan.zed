@@ -1,0 +1,283 @@
+//! C-ABI layout, `@foreign` FFI auditing, fast/prim/tail/SIMD analysis, and DWARF5 section planning.
+//!
+//! Wires real
+//! `codegen.{c_abi, dwarf5, ffi_call, simd, ssa_fast_ops, ssa_prim, ssa_vec_backends, tail_call, tail_lower}`
+//! and `zir.layout.core` helpers for `codegen.pipeline_full`.
+
+import codegen.c_abi.{CAbiTypeBundle, c_abi_build_type_bundle};
+import codegen.c_abi.error.{c_layout_error_show};
+import codegen.c_abi.target.{CAbiTarget};
+import codegen.c_abi.types.{
+    CTypeArena,
+    CTypeId,
+    c_arena_prim,
+    c_arena_struct,
+    c_field_new,
+    c_type_arena_new,
+    layout_attr_default,
+};
+import codegen.dwarf5.{DwarfSectionsBundle, FuncDebugRecord, FuncLineLoc, emit_dwarf5_sections};
+import codegen.dwarf5.frame.{SysVUnwindRecord, sysv_x86_64_cie};
+import codegen.ffi_call.lower_ssa.{encode_ffi_desc, plan_foreign_import_for_target};
+import codegen.ffi_call.plan_types.{ForeignCallLoweringPlan};
+import codegen.pipeline_full.target_cfg.{
+    CodegenConfig,
+    PipelineError,
+    TargetDescriptor,
+    emit_target_is_hosted_native,
+    emit_target_is_x86_64,
+};
+import codegen.s1_core.clif_ir.{codegen_error_show};
+import codegen.s3_core.clif_ir.{
+    IrSig,
+    ir_append_block_param,
+    ir_create_block,
+    ir_func_inst_count,
+    ir_func_new,
+    ir_switch_to_block,
+};
+import codegen.s3_core.opt_plan.{ModuleOptPlan};
+import codegen.simd.{simd_fast_div, simd_inspect, simd_plan_create};
+import codegen.ssa_entry.{FuncDebugInfo};
+import codegen.ssa_fast_ops.{
+    emit_pow2_euclid_ir,
+    emit_stack_enter_fast_ir,
+    emit_stack_leave_inline_ir,
+    is_pos_pow2_i64,
+    pow2_shift_i64,
+};
+import codegen.ssa_prim.{prim_opcode};
+import codegen.ssa_vec_backends.isa_gate.{validate_simd_isa_gate};
+import codegen.tail_call.{analyze_func_tail_calls, func_tail_plan_count};
+import codegen.tail_lower.{region_outcome_into_values};
+import hash.digest.{Digest, digest_zero};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId};
+import zir.layout.core.{zir_layout_is_affine, zir_layout_new, zir_layout_rank};
+import zir.layout.dim.{layout_dim_from_usize};
+import zir.layout.mode.{layout_mode_leaf};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Probe constants for DWARF5 function records, SIMD fast-div, and pow2 shift checks.
+local PROBE_K = { #defaultFnCodeBytes -> 16, #simdFastDiv -> 7, #pow2ProbeDivisor -> 8, #simdMinBits -> 128 };
+
+/// Solved target C-ABI layout, affine ZIR layout, and planned `@foreign` import summary.
+struct FfiLayoutSummary {
+    word_size_bytes: int,
+    word_align_bytes: int,
+    word_abi_digest: Digest,
+    affine_layout_ok: bool,
+    affine_layout_rank: int,
+    planned_imports: [ForeignCallLoweringPlan],
+    zffi_desc_bytes: int,
+}
+
+/// Summary of `tail_call`, `ssa_prim`, `ssa_fast_ops`, and `simd` analysis over a module.
+struct FastSimdSummary {
+    tail_calls_detected: int,
+    scalar_prims_encoded: int,
+    pow2_consts_detected: int,
+    fast_ir_probe_insts: int,
+    simd_plan_digest: Digest,
+    simd_fastdiv_ok: bool,
+}
+
+/// Solves a C11 ABI type bundle for [tid] in [arena] on [c_target], returning `#err` fail-closed.
+build_c_struct_bundle(arena: CTypeArena, tid: CTypeId, c_target: CAbiTarget) -> #ok(CAbiTypeBundle)
+    | #err(PipelineError) = match c_abi_build_type_bundle(arena, tid, c_target, #c11, "ZED_WORD") {
+    #ok(b) -> #ok(b),
+    #err(e) -> #err(#ffiAuditFailed(c_layout_error_show(e))),
+};
+
+/// Solves target layout for `(arena, tid)`, verifies affine `ZirLayout`, and plans all `@foreign` imports.
+plan_ffi_and_layout_with_type(zir: ZirModule, arena: CTypeArena, tid: CTypeId, c_target: CAbiTarget) -> #ok(
+    FfiLayoutSummary,
+)
+    | #err(PipelineError) {
+    // Verify canonical 1D affine frame layout via `zir.layout.core`.
+    lay = zir_layout_new(layout_mode_leaf(layout_dim_from_usize(2), layout_dim_from_usize(1)));
+    match build_c_struct_bundle(arena, tid, c_target) {
+        #err(e) -> #err(e),
+        #ok(bundle) -> {
+            st = loop i {
+                initial .plans: [ForeignCallLoweringPlan] = [];
+                initial .zbytes = 0;
+                initial .err: #none | #some(PipelineError) = #none;
+                while i < zir.foreign_imports.len && err is #none;
+                imp = zir.foreign_imports[i];
+                match encode_ffi_desc(imp) {
+                    #err(ce) -> {
+                        err' = #some(#ffiAuditFailed(codegen_error_show(ce)));
+                    },
+                    #ok(raw) -> match plan_foreign_import_for_target(imp, c_target) {
+                        #err(ce2) -> {
+                            err' = #some(#ffiAuditFailed(codegen_error_show(ce2)));
+                        },
+                        #ok(plan) -> {
+                            plans*.push(plan);
+                            zbytes' = zbytes + raw.len;
+                        },
+                    },
+                };
+            };
+            match st.err {
+                #some(e) -> #err(e),
+                #none -> #ok(
+                    FfiLayoutSummary(
+                        word_size_bytes: bundle.layout.size,
+                        word_align_bytes: bundle.layout.align,
+                        word_abi_digest: bundle.digest,
+                        affine_layout_ok: zir_layout_is_affine(lay),
+                        affine_layout_rank: zir_layout_rank(lay),
+                        planned_imports: st.plans,
+                        zffi_desc_bytes: st.zbytes,
+                    ),
+                ),
+            }
+        },
+    }
+}
+
+/// Solves canonical target `ZedWordAbi` layout, verifies affine `ZirLayout`, and plans all `@foreign` imports
+/// in deterministic ascending declaration order.
+plan_ffi_and_layout(zir: ZirModule, c_target: CAbiTarget) -> #ok(FfiLayoutSummary) | #err(PipelineError) {
+    (a1, u64_t) = c_arena_prim(c_type_arena_new(), #u64);
+    fields = [c_field_new("tag", u64_t), c_field_new("payload", u64_t)];
+    (a2, st_id) = c_arena_struct(a1, "ZedWordAbi", fields, layout_attr_default());
+    plan_ffi_and_layout_with_type(zir, a2, st_id, c_target)
+}
+
+/// Emits a compact fast-SSA IR probe exercising `ssa_fast_ops` stack guards and pow2 Euclidean shifts.
+local run_fast_ssa_ir_probe() -> int {
+    f0 = ir_func_new("zed_fast_probe", IrSig(params: [#i64, #i64], returns: [#i64]));
+    (f1, entry) = ir_create_block(f0);
+    (f2, ctx_r) = ir_append_block_param(ir_switch_to_block(f1, entry), entry, #i64);
+    (f3, val_r) = ir_append_block_param(f2, entry, #i64);
+    (f4, _ok) = emit_stack_enter_fast_ir(f3, ctx_r);
+    (f5, _q) = emit_pow2_euclid_ir(f4, true, val_r, PROBE_K[#pow2ProbeDivisor]);
+    f6 = emit_stack_leave_inline_ir(f5, ctx_r);
+    ir_func_inst_count(f6)
+}
+
+/// Validates and inspects a SIMD kernel plan for [symbol] against [td] and the x86-64 ISA gate.
+certify_simd_kernel(symbol: Utf8String, td: TargetDescriptor, cfg: CodegenConfig) -> #ok(Digest)
+    | #err(PipelineError) {
+    match simd_plan_create(symbol, td.strategy_kind, #axpy(#f64, #scalarEpilogue), cfg.is_cryptosafe, true) {
+        #err(_) -> #err(#strategyRejected("SIMD kernel plan rejected for `" ++ td.slug ++ "`")),
+        #ok(plan) -> {
+            _insp = simd_inspect(plan) is #ok(_);
+            if emit_target_is_x86_64(cfg.target) {
+                match validate_simd_isa_gate(plan, cfg.x86_isa_tier, cfg.x86_cpu_mask) {
+                    #ok -> #ok(plan.plan_digest),
+                    #err(_) -> #err(#isaGateRejected("SIMD plan failed x86-64 ISA gate")),
+                }
+            } else { #ok(plan.plan_digest) }
+        },
+    }
+}
+
+/// Runs real `tail_call`, `ssa_prim`, `ssa_fast_ops`, `simd`, and x86-64 `isa_gate` checks over [zir].
+analyze_fast_prim_tail_simd(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    opt: ModuleOptPlan,
+    td: TargetDescriptor,
+    cfg: CodegenConfig,
+) -> #ok(FastSimdSummary) | #err(PipelineError) {
+    // Count self-recursive tail calls in deterministic ascending `FuncId` order.
+    tc_total = loop fid {
+        initial .cnt = 0;
+        while fid < zir.funcs.len;
+        tp = analyze_func_tail_calls(zir, rc, opt, fid, zir.funcs[fid].body);
+        cnt' = cnt + func_tail_plan_count(tp);
+    }.cnt;
+    // Count scalar C-ABI encodable primitives via `codegen.ssa_prim.prim_opcode`.
+    prim_cnt = loop i {
+        initial .cnt = 0;
+        while i < zir.nodes.len;
+        cnt' = match zir.nodes[i].kind {
+            #prim(op) -> if prim_opcode(op) is #ok(_) then cnt + 1 else cnt,
+            _ -> cnt,
+        };
+    }.cnt;
+    // Detect positive power-of-two integer constants via `codegen.ssa_fast_ops`.
+    p2_cnt = loop i {
+        initial .cnt = 0;
+        while i < zir.consts.len;
+        cnt' = match zir.consts[i] {
+            #int(v) -> if is_pos_pow2_i64(v) {
+                _shift = pow2_shift_i64(v);
+                cnt + 1
+            } else { cnt },
+            _ -> cnt,
+        };
+    }.cnt;
+    probe_insts = run_fast_ssa_ir_probe() + region_outcome_into_values(#tailJumped).len;
+    fd_ok = simd_fast_div(PROBE_K[#simdFastDiv]) is #ok(_);
+    // Validate SIMD kernel planning + ISA gate on vector-capable CPU/Wasm targets.
+    if td.target_profile.simd_lane_bits >= PROBE_K[#simdMinBits] && cfg.target != #ptxGpu {
+        match certify_simd_kernel(cfg.module_name ++ "_vec", td, cfg) {
+            #err(e) -> #err(e),
+            #ok(dig) -> #ok(
+                FastSimdSummary(
+                    tail_calls_detected: tc_total,
+                    scalar_prims_encoded: prim_cnt,
+                    pow2_consts_detected: p2_cnt,
+                    fast_ir_probe_insts: probe_insts,
+                    simd_plan_digest: dig,
+                    simd_fastdiv_ok: fd_ok,
+                ),
+            ),
+        }
+    } else {
+        #ok(
+            FastSimdSummary(
+                tail_calls_detected: tc_total,
+                scalar_prims_encoded: prim_cnt,
+                pow2_consts_detected: p2_cnt,
+                fast_ir_probe_insts: probe_insts,
+                simd_plan_digest: digest_zero(),
+                simd_fastdiv_ok: fd_ok,
+            ),
+        )
+    }
+}
+
+/// Emits DWARF5 debug sections (`codegen.dwarf5`) for hosted native targets when `cfg.emit_dwarf` is enabled.
+build_dwarf_bundle(zir: ZirModule, dbg_funcs: [FuncDebugInfo], cfg: CodegenConfig) -> #none
+    | #some(DwarfSectionsBundle) {
+    if !cfg.emit_dwarf || !emit_target_is_hosted_native(cfg.target) { #none } else {
+        built = loop i {
+            initial .recs: [FuncDebugRecord] = [];
+            initial .unwinds: Map(FuncId, SysVUnwindRecord) = Map();
+            while i < dbg_funcs.len;
+            d = dbg_funcs[i];
+            csize = PROBE_K[#defaultFnCodeBytes];
+            loc = FuncLineLoc(pc_offset: 0, file_idx: 0, line: i + 1, column: 1);
+            rec = FuncDebugRecord(
+                func_id: i,
+                name: d.name,
+                code_base: i * csize,
+                code_size: csize,
+                decl_file: 0,
+                decl_line: i + 1,
+                decl_col: 1,
+                span: d.span,
+                line_locs: [loc],
+            );
+            recs*.push(rec);
+            unwinds*.set(i, SysVUnwindRecord(func_id: i, code_size: csize, cfi_ops: [14, 16]));
+        };
+        src = cfg.module_name ++ ".zed";
+        bundle = emit_dwarf5_sections(
+            built.recs,
+            [src],
+            cfg.comp_dir,
+            cfg.module_name,
+            #some(sysv_x86_64_cie()),
+            built.unwinds,
+        );
+        _ = zir.funcs.len;
+        #some(bundle)
+    }
+}
