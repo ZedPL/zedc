@@ -5,6 +5,8 @@
 
 mod probes;
 mod runtime;
+mod workspace;
+mod workspace_render;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,9 +18,9 @@ use zed_intern::Interner;
 use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
 
 /// CLI arguments for `zedc cover`.
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub(crate) struct CoverArgs {
-    /// Path to the `.zed` entry source file.
+    /// Path to the `.zed` entry source file (or directory when `--workspace` is set).
     pub(crate) file: PathBuf,
     /// Emit deterministic JSON instead of concise plain text.
     #[arg(long)]
@@ -26,6 +28,21 @@ pub(crate) struct CoverArgs {
     /// Parse using `SyntaxMode::DotAssign`.
     #[arg(long)]
     pub(crate) dot_assign: bool,
+    /// Aggregate coverage across every test file under a workspace directory.
+    #[arg(long)]
+    pub(crate) workspace: bool,
+    /// Require every production file to meet this minimum function & branch percentage.
+    #[arg(long)]
+    pub(crate) min_pct: Option<f64>,
+    /// Parallel worker threads for `--workspace` coverage runs.
+    #[arg(long)]
+    pub(crate) jobs: Option<usize>,
+    /// Relative path prefix(es) to exclude in `--workspace` mode.
+    #[arg(long)]
+    pub(crate) exclude: Vec<String>,
+    /// Disable the Anti-Shadow Gate requiring every test to hit `> 0` production sites.
+    #[arg(long)]
+    pub(crate) allow_shadow: bool,
 }
 
 /// CLI arguments for `zedc ports`.
@@ -48,9 +65,13 @@ pub(crate) struct PortAuditEntry {
     shortest_path: Vec<String>,
 }
 
-/// Executes `zedc cover <file> [--json] [--dot-assign]`.
+/// Executes `zedc cover <file|dir> [--workspace] [--min-pct N] [--json] [--dot-assign]`.
 pub(crate) fn cmd_cover(args: CoverArgs) -> Result<String> {
-    runtime::run(args)
+    if args.workspace || args.file.is_dir() {
+        workspace::run(args)
+    } else {
+        runtime::run(args)
+    }
 }
 
 pub(crate) fn push_child_regions(module: &ZirModule, kind: &NodeKind, stack: &mut Vec<RegionId>) {

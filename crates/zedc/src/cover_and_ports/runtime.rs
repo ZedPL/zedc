@@ -5,10 +5,70 @@ use super::{
     probes::{Site, instrument},
 };
 use crate::info_and_test::harness;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
+use std::path::Path;
 use std::{collections::BTreeMap, fmt::Write};
 use zed_kernel::{MemoryPorts, Value};
+
+pub(super) fn measure_file(
+    file: &Path,
+    mode: zed_driver::SyntaxMode,
+    check_assertions: bool,
+) -> Result<Vec<Site>> {
+    let label = file.display().to_string();
+    let harness::Suite {
+        mut unit,
+        rows,
+        source_len,
+        origins,
+    } = harness::open(file, mode, true)?;
+    let port = unit.interner.intern("<coverage>");
+    let (arena, mut sites) = instrument(&unit, source_len, port)?;
+    remap(&mut sites, unit.file_id, origins, &label);
+    let arity = zed_driver::entry_arity(&unit, false);
+    let kernel = &mut unit
+        .staged
+        .elaborated
+        .as_mut()
+        .context("missing kernel oracle")?
+        .kernel;
+    kernel.arena = arena;
+    let mut ports = MemoryPorts::new();
+    ports.add_log(port);
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
+    if !rows.is_empty() {
+        for row in &rows {
+            let actual =
+                kernel.eval_call_with_ports(row.names[0], &[], &mut ports, &mut unit.interner)?;
+            let expected =
+                kernel.eval_call_with_ports(row.names[1], &[], &mut ports, &mut unit.interner)?;
+            if check_assertions && actual != expected {
+                bail!("test `{}` failed: actual != expected", row.label);
+            }
+        }
+    } else if arity.is_some()
+        && let Some(name) = unit.interner.get("main")
+    {
+        let args = if arity == Some(1) {
+            vec![zed_driver::build_kernel_main_args(
+                &mut unit.interner,
+                &[&label],
+            )]
+        } else {
+            vec![]
+        };
+        kernel.eval_call_with_ports(name, &args, &mut ports, &mut unit.interner)?;
+    }
+    for event in ports.output_entries(port) {
+        if let Value::Int(id) = &event.value
+            && let Some(idx) = id.to_i64()
+        {
+            sites[idx as usize].hits += 1;
+        }
+    }
+    Ok(sites)
+}
 
 pub(super) fn run(args: CoverArgs) -> Result<String> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
@@ -83,14 +143,31 @@ fn remap(
     origins: Option<harness::Origins>,
     label: &str,
 ) {
-    if let Some((sources, origins)) = origins {
+    if let Some((sources, origins, func_ranges)) = origins {
         for site in sites {
             let linked = zed_span::Span::new(
                 file_id,
                 zed_span::BytePos(site.start_byte),
                 zed_span::BytePos(site.end_byte),
             );
-            if let Some(span) = origins.get(&linked)
+            let mapped_span = origins.get(&linked).copied().or_else(|| {
+                // Fall back to the innermost enclosing function span so branch/arm
+                // sites inside imported modules attribute to their original `.zed` file.
+                let pos = func_ranges.partition_point(|(r, _)| r.start <= linked.start);
+                func_ranges[..pos]
+                    .iter()
+                    .rev()
+                    .find(|(r, _)| r.file == linked.file && linked.end <= r.end)
+                    .map(|(r, orig)| {
+                        let rel_s = linked.start.0.saturating_sub(r.start.0);
+                        let rel_e = linked.end.0.saturating_sub(r.start.0);
+                        let orig_len = orig.end.0.saturating_sub(orig.start.0);
+                        let s = orig.start.0.saturating_add(rel_s.min(orig_len));
+                        let e = orig.start.0.saturating_add(rel_e.min(orig_len)).max(s);
+                        zed_span::Span::new(orig.file, zed_span::BytePos(s), zed_span::BytePos(e))
+                    })
+            });
+            if let Some(span) = mapped_span
                 && let Some(file) = sources.get(span.file)
             {
                 site.file = file.name().to_owned();

@@ -277,6 +277,7 @@ fn cover_multi_unit_remap_method_tests_and_bench_helpers() {
         file: main_f.clone(),
         json: false,
         dot_assign: true,
+        ..CoverArgs::default()
     })
     .unwrap();
     assert!(cov.contains("cover"));
@@ -288,6 +289,7 @@ fn cover_multi_unit_remap_method_tests_and_bench_helpers() {
         file: m1,
         json: true,
         dot_assign: true,
+        ..CoverArgs::default()
     })
     .unwrap();
     assert!(cov1.contains("zedc.cover.v1"));

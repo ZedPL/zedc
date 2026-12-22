@@ -276,6 +276,7 @@ fn dispatch_core_tool(
                 file,
                 json: true,
                 dot_assign: false,
+                ..CoverArgs::default()
             })
         }),
         "patch_apply" => {

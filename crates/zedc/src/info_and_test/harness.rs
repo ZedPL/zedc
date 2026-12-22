@@ -20,6 +20,7 @@ pub(crate) struct Case {
 pub(crate) type Origins = (
     zed_span::SourceMap,
     zed_hash::FastHashMap<zed_span::Span, zed_span::Span>,
+    Vec<(zed_span::Span, zed_span::Span)>,
 );
 
 pub(crate) struct Suite {
@@ -55,14 +56,16 @@ pub(crate) fn open(path: &Path, mode: SyntaxMode, map_locations: bool) -> Result
             .iter()
             .copied()
             .zip(mapped.node_spans.iter().copied());
-        let functions = raw
+        let mut func_ranges: Vec<(zed_span::Span, zed_span::Span)> = raw
             .funcs
             .as_slice()
             .iter()
             .zip(mapped.funcs.as_slice())
-            .map(|(a, b)| (a.span, b.span));
-        let origins = nodes.chain(functions).collect();
-        (linked, Some((base.sources, origins)))
+            .map(|(a, b)| (a.span, b.span))
+            .collect();
+        let origins = nodes.chain(func_ranges.iter().copied()).collect();
+        func_ranges.sort_by_key(|(raw_s, _)| (raw_s.start, raw_s.end));
+        (linked, Some((base.sources, origins, func_ranges)))
     } else {
         (base, None)
     };

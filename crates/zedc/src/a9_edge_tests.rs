@@ -164,6 +164,7 @@ main() -> int = if par_check(true, true) { handle_all(1) + apply_lam(2) + __hidd
         file: cov_src.clone(),
         json: true,
         dot_assign: true,
+        ..CoverArgs::default()
     }))
     .unwrap();
     assert!(cov_dot.contains("\"schema\":\"zedc.cover.v1\"") && cov_dot.contains("\"err\""));
@@ -185,6 +186,7 @@ main() -> int = if par_check(true, true) { handle_all(1) + apply_lam(2) + __hidd
                 file: f.clone(),
                 json: false,
                 dot_assign: false,
+                ..CoverArgs::default()
             }))
             .is_err()
         );

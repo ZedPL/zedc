@@ -1,0 +1,388 @@
+//! Parallel workspace coverage aggregator for `zedc cover --workspace`.
+//!
+//! Runs every real test file under a workspace directory via [`super::runtime::measure_file`],
+//! merges per-site probe hits across all runs, enforces the Anti-Shadow Gate
+//! (`target_prod_sites_hit > 0` per test file unless `--allow-shadow`), includes
+//! unimported production files honestly at `0.00%` in the denominator, and fails
+//! closed whenever any test fails, violates the Anti-Shadow Gate, or any production
+//! file falls below `--min-pct`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context, Result, bail};
+
+use super::CoverArgs;
+use super::probes::Site;
+use super::runtime::measure_file;
+use super::workspace_render::{DirRollup, FileCovRow, pct, render_report};
+
+type CollectedFiles = (BTreeSet<PathBuf>, Vec<(PathBuf, String)>);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SiteKey {
+    func: String,
+    kind: String,
+    arm: usize,
+    start_byte: u32,
+    end_byte: u32,
+}
+
+#[derive(Clone, Debug)]
+struct MergedSite {
+    line: u32,
+    end_line: u32,
+    hits: usize,
+}
+
+struct TestRunOutcome {
+    test_rel: String,
+    err: Option<String>,
+    prod_sites_hit: usize,
+    prod_sites: Vec<(PathBuf, Site)>,
+}
+
+fn is_test_rel_path(rel: &Path) -> bool {
+    let fname = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if fname.ends_with("_test.zed")
+        || fname.ends_with("_tests.zed")
+        || fname.starts_with("test_")
+        || fname == "tests.zed"
+    {
+        return true;
+    }
+    rel.parent()
+        .into_iter()
+        .flat_map(Path::components)
+        .any(|c| {
+            let s = c.as_os_str().to_str().unwrap_or("");
+            s == "tests" || s == "test" || s.starts_with("tests_") || s.starts_with("test_")
+        })
+}
+
+fn is_excluded(rel_str: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|ex| {
+        let pat = ex.trim_matches('/');
+        !pat.is_empty() && (rel_str == pat || rel_str.starts_with(&format!("{pat}/")))
+    })
+}
+
+fn collect_zed_files(root: &Path, excludes: &[String]) -> Result<CollectedFiles> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut prod = BTreeSet::new();
+    let mut tests = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .with_context(|| format!("failed to read directory `{}`", dir.display()))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if is_excluded(&rel_str, excludes) {
+                        continue;
+                    }
+                }
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("zed") {
+                continue;
+            }
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let rel = canon.strip_prefix(root).unwrap_or(&canon).to_path_buf();
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if is_excluded(&rel_str, excludes) {
+                continue;
+            }
+            if is_test_rel_path(&rel) {
+                tests.push((canon, rel_str));
+            } else {
+                prod.insert(canon);
+            }
+        }
+    }
+    tests.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok((prod, tests))
+}
+
+fn resolve_jobs(requested: Option<usize>, total: usize) -> usize {
+    let default_jobs = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    requested.unwrap_or(default_jobs).max(1).min(total.max(1))
+}
+
+fn run_single_test(
+    test_path: &Path,
+    test_rel: &str,
+    mode: zed_driver::SyntaxMode,
+    prod_set: &BTreeSet<PathBuf>,
+) -> TestRunOutcome {
+    match measure_file(test_path, mode, true) {
+        Err(e) => TestRunOutcome {
+            test_rel: test_rel.to_owned(),
+            err: Some(format!("{e:#}")),
+            prod_sites_hit: 0,
+            prod_sites: Vec::new(),
+        },
+        Ok(sites) => {
+            let mut prod_sites = Vec::new();
+            let mut prod_sites_hit = 0usize;
+            for site in sites {
+                let spath = PathBuf::from(&site.file);
+                let canon = if prod_set.contains(&spath) {
+                    spath
+                } else {
+                    match fs::canonicalize(&spath) {
+                        Ok(c) if prod_set.contains(&c) => c,
+                        _ => continue,
+                    }
+                };
+                if site.hits > 0 {
+                    prod_sites_hit += 1;
+                }
+                prod_sites.push((canon, site));
+            }
+            TestRunOutcome {
+                test_rel: test_rel.to_owned(),
+                err: None,
+                prod_sites_hit,
+                prod_sites,
+            }
+        }
+    }
+}
+
+fn run_tests_parallel(
+    tests: &[(PathBuf, String)],
+    mode: zed_driver::SyntaxMode,
+    prod_set: &BTreeSet<PathBuf>,
+    jobs: usize,
+) -> Vec<TestRunOutcome> {
+    let n = tests.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if jobs <= 1 || n == 1 {
+        return tests
+            .iter()
+            .map(|(p, rel)| run_single_test(p, rel, mode, prod_set))
+            .collect();
+    }
+    let next = AtomicUsize::new(0);
+    let batches: Vec<Vec<(usize, TestRunOutcome)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..jobs)
+            .map(|_| {
+                let next_ref = &next;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n {
+                            break;
+                        }
+                        let (ref p, ref rel) = tests[idx];
+                        local.push((idx, run_single_test(p, rel, mode, prod_set)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut ordered: Vec<Option<TestRunOutcome>> = (0..n).map(|_| None).collect();
+    for batch in batches {
+        for (idx, out) in batch {
+            ordered[idx] = Some(out);
+        }
+    }
+    ordered.into_iter().flatten().collect()
+}
+
+fn build_rows(
+    root: &Path,
+    prod_set: &BTreeSet<PathBuf>,
+    merged: &BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>>,
+) -> Vec<FileCovRow> {
+    let mut rows = Vec::with_capacity(prod_set.len());
+    for p in prod_set {
+        let rel_path = p.strip_prefix(root).unwrap_or(p);
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        let subdir = rel
+            .split('/')
+            .next()
+            .filter(|_| rel.contains('/'))
+            .unwrap_or("<root>")
+            .to_owned();
+        if let Some(sites) = merged.get(p) {
+            let (mut fh, mut ft, mut bh, mut bt) = (0usize, 0usize, 0usize, 0usize);
+            let mut uncovered = Vec::new();
+            for (k, v) in sites {
+                if k.kind == "function" {
+                    ft += 1;
+                    fh += usize::from(v.hits > 0);
+                } else {
+                    bt += 1;
+                    bh += usize::from(v.hits > 0);
+                }
+                if v.hits == 0 && uncovered.len() < 40 {
+                    uncovered.push(format!(
+                        "{}({}[{}])@L{}-{}",
+                        k.func, k.kind, k.arm, v.line, v.end_line
+                    ));
+                }
+            }
+            rows.push(FileCovRow {
+                rel,
+                subdir,
+                imported: true,
+                funcs_hit: fh,
+                funcs_total: ft,
+                branches_hit: bh,
+                branches_total: bt,
+                func_pct: pct(fh, ft),
+                branch_pct: pct(bh, bt),
+                uncovered,
+            });
+        } else {
+            rows.push(FileCovRow {
+                rel,
+                subdir,
+                imported: false,
+                funcs_hit: 0,
+                funcs_total: 0,
+                branches_hit: 0,
+                branches_total: 0,
+                func_pct: 0.0,
+                branch_pct: 0.0,
+                uncovered: Vec::new(),
+            });
+        }
+    }
+    rows
+}
+
+/// Executes `zedc cover --workspace <DIR> [--min-pct N] [--jobs J] [--exclude P] [--json]`.
+pub(super) fn run(args: CoverArgs) -> Result<String> {
+    let root = fs::canonicalize(&args.file)
+        .with_context(|| format!("workspace root `{}` does not exist", args.file.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "`--workspace` requires a directory path, got `{}`",
+            root.display()
+        );
+    }
+    let mode = crate::syntax_mode_flag(args.dot_assign);
+    let (prod_set, tests) = collect_zed_files(&root, &args.exclude)?;
+    let jobs = resolve_jobs(args.jobs, tests.len());
+    let outcomes = run_tests_parallel(&tests, mode, &prod_set, jobs);
+
+    let mut failed_tests: Vec<(String, String)> = Vec::new();
+    let mut shadow_violations: Vec<String> = Vec::new();
+    let mut merged: BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>> = BTreeMap::new();
+
+    for out in outcomes {
+        if let Some(err) = out.err {
+            failed_tests.push((out.test_rel, err));
+            continue;
+        }
+        if out.prod_sites_hit == 0 {
+            shadow_violations.push(out.test_rel.clone());
+        }
+        for (p, s) in out.prod_sites {
+            let key = SiteKey {
+                func: s.func,
+                kind: s.kind.to_owned(),
+                arm: s.arm,
+                start_byte: s.start_byte,
+                end_byte: s.end_byte,
+            };
+            let entry = merged
+                .entry(p)
+                .or_default()
+                .entry(key)
+                .or_insert(MergedSite {
+                    line: s.line,
+                    end_line: s.end_line,
+                    hits: 0,
+                });
+            entry.hits = entry.hits.saturating_add(s.hits);
+        }
+    }
+
+    let rows = build_rows(&root, &prod_set, &merged);
+    let min_pct = args.min_pct.unwrap_or(0.0);
+    let mut dirs: BTreeMap<String, DirRollup> = BTreeMap::new();
+    let mut below_min: Vec<&FileCovRow> = Vec::new();
+    let (mut tot_fh, mut tot_ft, mut tot_bh, mut tot_bt, mut tot_imp) = (0, 0, 0, 0, 0);
+
+    for r in &rows {
+        let passes = r.imported && r.func_pct >= min_pct && r.branch_pct >= min_pct;
+        if args.min_pct.is_some() && !passes {
+            below_min.push(r);
+        }
+        tot_imp += usize::from(r.imported);
+        tot_fh += r.funcs_hit;
+        tot_ft += r.funcs_total;
+        tot_bh += r.branches_hit;
+        tot_bt += r.branches_total;
+        let d = dirs.entry(r.subdir.clone()).or_default();
+        d.prod_files += 1;
+        d.imported_files += usize::from(r.imported);
+        d.passing_files += usize::from(passes);
+        d.funcs_hit += r.funcs_hit;
+        d.funcs_total += r.funcs_total;
+        d.branches_hit += r.branches_hit;
+        d.branches_total += r.branches_total;
+    }
+
+    let rendered = render_report(
+        &root,
+        &tests,
+        &rows,
+        &dirs,
+        &failed_tests,
+        &shadow_violations,
+        &below_min,
+        (tot_imp, tot_fh, tot_ft, tot_bh, tot_bt),
+        args.min_pct,
+        args.json,
+    );
+
+    if !failed_tests.is_empty() {
+        bail!(
+            "{rendered}\nworkspace cover FAILED: {} test file(s) failed",
+            failed_tests.len()
+        );
+    }
+    if !args.allow_shadow && !shadow_violations.is_empty() {
+        bail!(
+            "{rendered}\nworkspace cover FAILED (Anti-Shadow Gate): {} test file(s) hit 0 production sites",
+            shadow_violations.len()
+        );
+    }
+    if args.min_pct.is_some() && !below_min.is_empty() {
+        bail!(
+            "{rendered}\nworkspace cover FAILED: {} of {} production file(s) below {:.2}%",
+            below_min.len(),
+            rows.len(),
+            min_pct
+        );
+    }
+    Ok(rendered)
+}
+
+#[cfg(test)]
+#[path = "workspace_tests.rs"]
+mod tests;

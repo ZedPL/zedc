@@ -513,6 +513,7 @@ main() -> int = 0;\n",
         file: src.clone(),
         json: false,
         dot_assign: false,
+        ..CoverArgs::default()
     }))
     .unwrap();
     assert!(cov_plain.contains("cover ") && cov_plain.contains("failure-exit"));
@@ -520,6 +521,7 @@ main() -> int = 0;\n",
         file: src.clone(),
         json: true,
         dot_assign: false,
+        ..CoverArgs::default()
     }))
     .unwrap();
     assert!(cov_json.contains("\"schema\":\"zedc.cover.v1\""));
