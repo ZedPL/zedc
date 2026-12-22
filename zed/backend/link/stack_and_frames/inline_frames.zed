@@ -1,0 +1,405 @@
+//! Decoupled post-hoc O3 inlined-frame attribution via Heckel unique-anchor sequence diffing
+//! (`PortCaps = []`).
+//!
+//! Reconstructs nested `DW_TAG_inlined_subroutine` PC ranges (`InlineSite`, `PcRange`, `InlinedFrameEntry`)
+//! purely from pre-inline and post-inline IR/PC snapshots without threading debug metadata through optimizer
+//! passes. Uses Paul Heckel's 5-pass linear-time unique-anchor diff (`heckel_diff`) and an iterative worklist
+//! to attribute multi-level inlined callees and coalesce non-contiguous O3 PC ranges.
+
+import stack_graph.{fill_i, gi, set_i};
+
+/// Named sentinel and depth-cap constants for post-hoc inlined-frame reconstruction.
+INLINE_CFG = { #none -> -1, #maxDepth -> 16 };
+
+/// One IR/PC snapshot record used for decoupled pre-inline vs. post-inline sequence diffing.
+///
+/// ## Fields
+/// - [opcode_hash]: Deterministic structural hash of the IR op (decoupled from debug metadata).
+/// - [func_id]: Owning function identifier in the snapshot.
+/// - [call_file_id]: Source file identifier associated with this IR op.
+/// - [call_line]: Source line number associated with this IR op.
+/// - [pc_start]: Lowered inclusive start PC (`0` in pre-inline snapshots).
+/// - [pc_end]: Lowered exclusive end PC (`>= pc_start`).
+struct IrOpSnapshot {
+    opcode_hash: int,
+    func_id: int[0..],
+    call_file_id: int[0..],
+    call_line: int[0..],
+    pc_start: int[0..],
+    pc_end: int[0..],
+}
+
+/// Attributed `DW_TAG_inlined_subroutine` call-site metadata.
+///
+/// ## Fields
+/// - [callee_func_id]: Inlined callee function identifier.
+/// - [callee_name]: Inlined callee symbol name.
+/// - [call_file_id]: Call-site source file identifier in the immediate caller.
+/// - [call_line]: Call-site source line number in the immediate caller.
+/// - [caller_func_id]: Immediate caller function identifier.
+/// - [depth]: Nesting depth (`1` = directly inlined into root, `2` = inlined into depth-1 callee, ...).
+struct InlineSite {
+    callee_func_id: int[0..],
+    callee_name: Utf8String,
+    call_file_id: int[0..],
+    call_line: int[0..],
+    caller_func_id: int[0..],
+    depth: int[1..],
+}
+
+/// Half-open machine PC range `[low_pc, high_pc)`.
+///
+/// ## Fields
+/// - [low_pc]: Inclusive low PC address.
+/// - [high_pc]: Exclusive high PC address (`>= low_pc`).
+struct PcRange { low_pc: int[0..], high_pc: int[0..] }
+
+/// Complete reconstructed `DW_TAG_inlined_subroutine` attribution entry with coalesced PC ranges.
+///
+/// ## Fields
+/// - [site]: Attributed inline call-site metadata.
+/// - [ranges]: Sorted, coalesced non-empty `[low_pc, high_pc)` ranges (supports O3 code motion).
+struct InlinedFrameEntry { site: InlineSite, ranges: [PcRange] }
+
+/// Pre-inline IR snapshot of a candidate callee function for post-hoc gap attribution.
+///
+/// ## Fields
+/// - [func_id]: Callee function identifier.
+/// - [name]: Callee symbol name.
+/// - [ops]: Pre-inline IR op sequence of this callee.
+struct CalleeSnapshot { func_id: int[0..], name: Utf8String, ops: [IrOpSnapshot] }
+
+/// Result of Heckel's 5-pass linear-time unique-anchor sequence diff.
+///
+/// ## Fields
+/// - [pre_to_post]: Matched post-sequence index for each pre-sequence element, or `-1`.
+/// - [post_to_pre]: Matched pre-sequence index for each post-sequence element, or `-1`.
+/// - [anchor_count]: Number of unique anchors linked in Pass 3.
+/// - [propagated_count]: Number of neighbor matches propagated in Passes 4 and 5.
+struct HeckelMatch {
+    pre_to_post: [int],
+    post_to_pre: [int],
+    anchor_count: int[0..],
+    propagated_count: int[0..],
+}
+
+/// Unmatched gap span `[start, end)` in `post_ops` queued for iterative callee attribution.
+local struct GapTask {
+    start: int[0..],
+    end: int[0..],
+    parent_func_id: int[0..],
+    depth: int[1..],
+    call_file_id: int[0..],
+    call_line: int[0..],
+}
+
+/// Extracts `opcode_hash` values from [ops] in slice `[start, end)`.
+local extract_hashes(ops: [IrOpSnapshot], start: int[0..], end: int[0..]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while start + i < end && start + i < ops.len;
+    out' = out.push(ops[start + i].opcode_hash);
+}.out;
+
+/// Safe map lookup returning `0` when key [k] is absent.
+local map_get_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> @sentinel 0;
+
+/// Frequency and last-index table built in Heckel Passes 1–2.
+local struct HashTable { cnt: int ->? int, idx: int ->? int }
+
+/// Runs Heckel Passes 1–2: counts occurrences and records last index per hash in [hashes].
+local count_hashes(hashes: [int]) -> HashTable {
+    r = loop i {
+        initial .cnt: int ->? int = Map();
+        initial .idx: int ->? int = Map();
+        while i < hashes.len;
+        h = hashes[i];
+        c = map_get_zero(cnt, h);
+        cnt' = cnt.set(h, c + 1);
+        idx' = idx.set(h, i);
+    };
+    HashTable(cnt: r.cnt, idx: r.idx)
+}
+
+/// Runs Heckel's 5-pass linear-time unique-anchor diff between [pre_hashes] and [post_hashes].
+///
+/// ## Params
+/// - [pre_hashes]: Pre-inline IR opcode hash sequence.
+/// - [post_hashes]: Post-inline IR opcode hash sequence.
+///
+/// ## Returns
+/// [HeckelMatch] linking matched pre/post positions with anchor and propagation counts.
+heckel_diff(pre_hashes: [int], post_hashes: [int]) -> HeckelMatch {
+    none = INLINE_CFG[#none];
+    pre_tbl = count_hashes(pre_hashes);
+    post_tbl = count_hashes(post_hashes);
+    // Pass 3: link hashes occurring exactly once in both sequences (unique anchors).
+    p3 = loop i {
+        initial .p2q: [int] = fill_i(pre_hashes.len, none);
+        initial .q2p: [int] = fill_i(post_hashes.len, none);
+        initial .anchors: int[0..] = 0;
+        while i < pre_hashes.len;
+        h = pre_hashes[i];
+        if map_get_zero(pre_tbl.cnt, h) == 1 && map_get_zero(post_tbl.cnt, h) == 1 {
+            j = map_get_zero(post_tbl.idx, h);
+            p2q' = set_i(p2q, i, j);
+            q2p' = set_i(q2p, j, i);
+            anchors' = anchors + 1;
+        };
+    };
+    // Pass 4: expand matches forward from linked anchors when adjacent hashes agree.
+    p4 = loop i {
+        initial .p2q: [int] = p3.p2q;
+        initial .q2p: [int] = p3.q2p;
+        initial .prop: int[0..] = 0;
+        while i + 1 < pre_hashes.len;
+        j = gi(p2q, i);
+        if j >= 0 && j + 1 < post_hashes.len {
+            if gi(p2q, i + 1) == none && gi(q2p, j + 1) == none {
+                if pre_hashes[i + 1] == post_hashes[j + 1] {
+                    p2q' = set_i(p2q, i + 1, j + 1);
+                    q2p' = set_i(q2p, j + 1, i + 1);
+                    prop' = prop + 1;
+                };
+            };
+        };
+    };
+    // Pass 5: expand matches backward from linked anchors when preceding hashes agree.
+    p5 = loop k {
+        initial .p2q: [int] = p4.p2q;
+        initial .q2p: [int] = p4.q2p;
+        initial .prop: int[0..] = p4.prop;
+        while k + 1 < pre_hashes.len;
+        i = pre_hashes.len - 1 - k;
+        j = gi(p2q, i);
+        if j > 0 {
+            if gi(p2q, i - 1) == none && gi(q2p, j - 1) == none {
+                if gi(pre_hashes, i - 1) == gi(post_hashes, j - 1) {
+                    p2q' = set_i(p2q, i - 1, j - 1);
+                    q2p' = set_i(q2p, j - 1, i - 1);
+                    prop' = prop + 1;
+                };
+            };
+        };
+    };
+    HeckelMatch(pre_to_post: p5.p2q, post_to_pre: p5.q2p, anchor_count: p3.anchors, propagated_count: p5.prop)
+}
+
+/// Filters empty ranges, sorts by `(low_pc, high_pc)`, and merges overlapping or adjacent intervals.
+///
+/// ## Params
+/// - [raw]: Unsorted candidate PC ranges.
+///
+/// ## Returns
+/// Canonically sorted, disjoint, coalesced `[PcRange]`.
+coalesce_pc_ranges(raw: [PcRange]) -> [PcRange] {
+    non_empty = raw.where(r -> r.high_pc > r.low_pc).orderedValues;
+    sorted = non_empty.sortBy(r -> r.high_pc, #asc).sortBy(r -> r.low_pc, #asc);
+    loop i {
+        initial .out: [PcRange] = [];
+        while i < sorted.len;
+        cur = sorted[i];
+        if out.len > 0 {
+            (rest, prev) = out.pop();
+            if cur.low_pc <= prev.high_pc {
+                hi = if cur.high_pc > prev.high_pc then cur.high_pc else prev.high_pc;
+                out' = rest.push(PcRange(low_pc: prev.low_pc, high_pc: hi));
+            } else {
+                out' = rest.push(prev).push(cur);
+            };
+        } else {
+            out' = out.push(cur);
+        };
+    }.out
+}
+
+/// Extracts coalesced PC ranges covering `post_ops[start ..< end)`.
+local ranges_for_span(post_ops: [IrOpSnapshot], start: int[0..], end: int[0..]) -> [PcRange] {
+    raw = loop i {
+        initial .rs: [PcRange] = [];
+        while start + i < end && start + i < post_ops.len;
+        op = post_ops[start + i];
+        rs' = rs.push(PcRange(low_pc: op.pc_start, high_pc: op.pc_end));
+    }.rs;
+    coalesce_pc_ranges(raw)
+}
+
+/// Finds unmatched contiguous runs in `post_to_pre[0..<len]` and queues each as a [GapTask].
+local collect_gap_tasks(
+    post_to_pre: [int],
+    base_offset: int[0..],
+    pre_ops: [IrOpSnapshot],
+    parent_func_id: int[0..],
+    depth: int[1..],
+    fallback_file: int[0..],
+    fallback_line: int[0..],
+) -> [GapTask] {
+    none = INLINE_CFG[#none];
+    r = loop i {
+        initial .tasks: [GapTask] = [];
+        initial .in_gap = false;
+        initial .g_start: int[0..] = 0;
+        initial .last_file: int[0..] = fallback_file;
+        initial .last_line: int[0..] = fallback_line;
+        while i < post_to_pre.len;
+        pi = post_to_pre[i];
+        if pi == none {
+            if !in_gap {
+                in_gap' = true;
+                g_start' = i;
+            };
+        } else {
+            if in_gap {
+                tasks' = tasks.push(
+                    GapTask(
+                        start: base_offset + g_start,
+                        end: base_offset + i,
+                        parent_func_id:,
+                        depth:,
+                        call_file_id: last_file,
+                        call_line: last_line,
+                    ),
+                );
+                in_gap' = false;
+            };
+            if pi >= 0 && pi < pre_ops.len {
+                last_file' = pre_ops[pi].call_file_id;
+                last_line' = pre_ops[pi].call_line;
+            };
+        };
+    };
+    if r.in_gap {
+        r.tasks.push(
+            GapTask(
+                start: base_offset + r.g_start,
+                end: base_offset + post_to_pre.len,
+                parent_func_id:,
+                depth:,
+                call_file_id: r.last_file,
+                call_line: r.last_line,
+            ),
+        )
+    } else { r.tasks }
+}
+
+/// Picks the best matching [CalleeSnapshot] for [gap_hashes] via `heckel_diff` (excluding [parent_id]).
+local match_best_callee(gap_hashes: [int], callees: [CalleeSnapshot], parent_id: int[0..]) = loop i {
+    initial .best_idx = INLINE_CFG[#none];
+    initial .best_score = 0;
+    initial .best_fid = INLINE_CFG[#none];
+    initial .best_file: int[0..] = 0;
+    initial .best_line: int[0..] = 0;
+    initial .best_match = HeckelMatch(pre_to_post: [], post_to_pre: [], anchor_count: 0, propagated_count: 0);
+    while i < callees.len;
+    c = callees[i];
+    if c.func_id != parent_id && c.ops.len > 0 {
+        c_hashes = extract_hashes(c.ops, 0, c.ops.len);
+        hm = heckel_diff(c_hashes, gap_hashes);
+        score = hm.anchor_count + hm.propagated_count;
+        better = score > 0 && (score > best_score || score == best_score && c.func_id < best_fid);
+        if better {
+            best_idx' = i;
+            best_score' = score;
+            best_fid' = c.func_id;
+            best_file' = c.ops[0].call_file_id;
+            best_line' = c.ops[0].call_line;
+            best_match' = hm;
+        };
+    };
+};
+
+/// Returns `true` when two [InlineSite] records represent the same attributed call site.
+local same_site(a: InlineSite, b: InlineSite) -> bool = a.callee_func_id == b.callee_func_id
+    && a.caller_func_id == b.caller_func_id
+    && a.call_file_id == b.call_file_id
+    && a.call_line == b.call_line
+    && a.depth == b.depth;
+
+/// Inserts [entry] into [entries], merging and coalescing PC ranges if an identical [InlineSite] exists.
+local merge_frame_entry(entries: [InlinedFrameEntry], entry: InlinedFrameEntry) -> [InlinedFrameEntry] {
+    found_idx = loop i {
+        initial .idx = INLINE_CFG[#none];
+        while i < entries.len && idx == INLINE_CFG[#none];
+        if same_site(entries[i].site, entry.site) {
+            idx' = i;
+        };
+    }.idx;
+    if found_idx >= 0 && found_idx < entries.len {
+        prev = entries[found_idx];
+        merged = coalesce_pc_ranges(prev.ranges.concat(entry.ranges));
+        entries.set(found_idx, InlinedFrameEntry(site: prev.site, ranges: merged))
+    } else { entries.push(entry) }
+}
+
+/// Reconstructs multi-level nested `DW_TAG_inlined_subroutine` entries from pre/post IR+PC snapshots.
+///
+/// Uses Heckel unique-anchor diffing between [pre_ops] and [post_ops] to isolate inlined gaps, then
+/// iteratively attributes each gap (and nested sub-gaps up to [max_depth]) to candidate [callees].
+///
+/// ## Params
+/// - [caller_func_id]: Root caller function identifier.
+/// - [pre_ops]: Pre-inline IR snapshot of the root caller.
+/// - [post_ops]: Post-inline / post-O3 IR+PC snapshot of the root caller.
+/// - [callees]: Candidate pre-inline callee snapshots.
+/// - [max_depth]: Maximum inline nesting depth (`1..=16`).
+///
+/// ## Returns
+/// Deterministically sorted `[InlinedFrameEntry]` list with coalesced PC ranges.
+reconstruct_inlined_frames(
+    caller_func_id: int[0..],
+    pre_ops: [IrOpSnapshot],
+    post_ops: [IrOpSnapshot],
+    callees: [CalleeSnapshot],
+    max_depth: int[1..=16],
+) -> [InlinedFrameEntry] {
+    pre_hashes = extract_hashes(pre_ops, 0, pre_ops.len);
+    post_hashes = extract_hashes(post_ops, 0, post_ops.len);
+    root_diff = heckel_diff(pre_hashes, post_hashes);
+    def_file = if pre_ops.len > 0 then pre_ops[0].call_file_id else 0;
+    def_line = if pre_ops.len > 0 then pre_ops[0].call_line else 0;
+    init_tasks = collect_gap_tasks(root_diff.post_to_pre, 0, pre_ops, caller_func_id, 1, def_file, def_line);
+    raw_entries = loop {
+        initial .work: [GapTask] = init_tasks;
+        initial .out: [InlinedFrameEntry] = [];
+        while work.len > 0;
+        (work_rest, task) = work.pop();
+        gap_hashes = extract_hashes(post_ops, task.start, task.end);
+        hit = match_best_callee(gap_hashes, callees, task.parent_func_id);
+        if hit.best_idx >= 0 && hit.best_idx < callees.len {
+            callee = callees[hit.best_idx];
+            rs = ranges_for_span(post_ops, task.start, task.end);
+            site = InlineSite(
+                callee_func_id: callee.func_id,
+                callee_name: callee.name,
+                call_file_id: task.call_file_id,
+                call_line: task.call_line,
+                caller_func_id: task.parent_func_id,
+                depth: task.depth,
+            );
+            out' = if rs.len > 0 { merge_frame_entry(out, InlinedFrameEntry(site:, ranges: rs)) } else {
+                out
+            };
+            if task.depth < max_depth {
+                c_file = hit.best_file;
+                c_line = hit.best_line;
+                sub_tasks = collect_gap_tasks(
+                    hit.best_match.post_to_pre,
+                    task.start,
+                    callee.ops,
+                    callee.func_id,
+                    task.depth + 1,
+                    c_file,
+                    c_line,
+                );
+                work' = work_rest.concat(sub_tasks);
+            } else {
+                work' = work_rest;
+            };
+        } else {
+            work' = work_rest;
+        };
+    }.out;
+    raw_entries
+        .sortBy(e -> e.site.callee_func_id, #asc)
+        .sortBy(e -> if e.ranges.len > 0 then e.ranges[0].low_pc else 0, #asc)
+        .sortBy(e -> e.site.depth, #asc)
+}

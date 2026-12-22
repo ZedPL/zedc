@@ -1,0 +1,496 @@
+//! Deterministic DWARF5 binary and text sidecar serializer, round-trip decoder, and PC-to-callstack lookup
+//! table for emitted `DW_TAG_inlined_subroutine` attribution records (`PortCaps = []`).
+//!
+//! Encodes `InlinedFrameEntry` tables into a compact versioned `"ZDW5"` binary format using ULEB128 fields
+//! and a deduplicated UTF-8 string table, verifies every tag and boundary fail-closed on decode
+//! (`#malformedDwarf`), and resolves any machine PC to its full innermost-to-outermost inline callstack.
+
+import inline_frames.{InlineSite, InlinedFrameEntry, PcRange, coalesce_pc_ranges};
+
+/// Named DWARF5 header magic (`"ZDW5"`).
+DWARF5_MAGIC = [90, 68, 87, 53];
+
+/// Named DWARF5 tag, ULEB128 bitfield, and radix formatting constants.
+DWARF5_CFG = {
+    #version -> 5,
+    #dwTagInlinedSubroutine -> 29,
+    #ulebMask -> 127,
+    #ulebCont -> 128,
+    #ulebShift -> 7,
+    #maxUlebBytes -> 10,
+    #decBase -> 10,
+    #hexBase -> 16,
+    #asciiZero -> 48,
+    #asciiHexOffset -> 87,
+    #headerBytes -> 5,
+};
+
+/// DWARF5 sidecar table header metadata.
+///
+/// ## Fields
+/// - [version]: DWARF format version (`5`).
+/// - [entry_count]: Total number of `DW_TAG_inlined_subroutine` records.
+/// - [string_count]: Number of deduplicated callee symbol strings in the string table.
+struct DwarfSidecarHeader { version: int[1..=16], entry_count: int[0..], string_count: int[0..] }
+
+/// Complete deterministic DWARF5 sidecar table holding sorted `DW_TAG_inlined_subroutine` entries.
+///
+/// ## Fields
+/// - [header]: Sidecar header counts and DWARF5 version.
+/// - [entries]: Canonically ordered `InlinedFrameEntry` attribution records.
+struct DwarfSidecarTable { header: DwarfSidecarHeader, entries: [InlinedFrameEntry] }
+
+/// One resolved inline activation frame returned by `lookup_pc_callstack`.
+///
+/// ## Fields
+/// - [callee_func_id]: Inlined callee function identifier.
+/// - [callee_name]: Inlined callee symbol name.
+/// - [caller_func_id]: Immediate caller function identifier.
+/// - [call_file_id]: Call-site source file identifier.
+/// - [call_line]: Call-site source line number.
+/// - [depth]: Inline nesting depth (`1` = outermost inlined frame).
+struct InlineCallFrame {
+    callee_func_id: int[0..],
+    callee_name: Utf8String,
+    caller_func_id: int[0..],
+    call_file_id: int[0..],
+    call_line: int[0..],
+    depth: int[1..],
+}
+
+/// Formats non-negative integer [n] in base [base] (`10` or `16`).
+local uint_to_radix(n: int[0..], base: int[10..=16]) -> Utf8String = if n == 0 { "0" } else {
+    digits = loop {
+        initial cur = n;
+        initial .rev: [int[0..=15]] = [];
+        while cur > 0;
+        rev' = rev.push(cur mod base);
+        cur' = cur div base;
+    }.rev;
+    loop {
+        initial stk = digits;
+        initial .out = "";
+        while stk.len > 0;
+        (stk', d) = stk.pop();
+        ch = if d < 10 then DWARF5_CFG[#asciiZero] + d else DWARF5_CFG[#asciiHexOffset] + d;
+        out' = out ++ from_codepoint(ch);
+    }.out
+};
+
+/// Appends ULEB128 encoding of non-negative [val] to [buf].
+local push_uleb128(buf: [int], val: int[0..]) -> [int] = if val == 0 { buf.push(0) } else {
+    loop {
+        initial .out: [int] = buf;
+        initial cur = val;
+        while cur > 0;
+        low = bitAnd(cur, DWARF5_CFG[#ulebMask]);
+        rem = shr(cur, DWARF5_CFG[#ulebShift]);
+        out' = out.push(if rem > 0 then bitOr(low, DWARF5_CFG[#ulebCont]) else low);
+        cur' = rem;
+    }.out
+};
+
+/// Decodes one ULEB128 non-negative integer starting at [pos] in [bytes], failing closed on truncation.
+local decode_uleb128(bytes: [int], pos: int[0..]) -> (int[0..], int[0..]) | #malformedDwarf {
+    r = loop step {
+        initial .acc = 0;
+        initial .shift: int[0..] = 0;
+        initial .p: int[0..] = pos;
+        initial .done = false;
+        initial .bad = false;
+        while !done && !bad;
+        if step >= DWARF5_CFG[#maxUlebBytes] || p >= bytes.len {
+            bad' = true;
+        } else {
+            b = bytes[p];
+            if b < 0 || b > 255 {
+                bad' = true;
+            } else {
+                acc' = acc + shl(bitAnd(b, DWARF5_CFG[#ulebMask]), shift);
+                p' = p + 1;
+                if bitAnd(b, DWARF5_CFG[#ulebCont]) == 0 {
+                    done' = true;
+                } else {
+                    shift' = shift + DWARF5_CFG[#ulebShift];
+                };
+            };
+        };
+    };
+    val = r.acc;
+    if r.bad || val < 0 { #malformedDwarf } else { (val, r.p) }
+}
+
+/// Decodes [count] consecutive ULEB128 integers starting at [pos] in [bytes].
+local decode_uleb_n(bytes: [int], pos: int[0..], count: int[0..]) -> ([int[0..]], int[0..])
+    | #malformedDwarf {
+    r = loop i {
+        initial .p: int[0..] = pos;
+        initial .vs: [int[0..]] = [];
+        initial .bad = false;
+        while i < count && !bad;
+        match decode_uleb128(bytes, p) {
+            #malformedDwarf -> {
+                bad' = true;
+            },
+            (v, np) -> {
+                vs' = vs.push(v);
+                p' = np;
+            },
+        };
+    };
+    if r.bad { #malformedDwarf } else { (r.vs, r.p) }
+}
+
+/// Collects deduplicated symbol strings from [entries] in deterministic first-seen order.
+local build_string_table(entries: [InlinedFrameEntry]) -> [Utf8String] = loop i {
+    initial .tbl: [Utf8String] = [];
+    while i < entries.len;
+    name = entries[i].site.callee_name;
+    exists = loop j {
+        initial .hit = false;
+        while j < tbl.len && !hit;
+        if tbl[j] == name {
+            hit' = true;
+        };
+    }.hit;
+    if !exists {
+        tbl' = tbl.push(name);
+    };
+}.tbl;
+
+/// Returns index of [name] in [tbl], or `0` if absent.
+local find_string_idx(tbl: [Utf8String], name: Utf8String) -> int[0..] = loop i {
+    initial .idx: int[0..] = 0;
+    initial .found = false;
+    while i < tbl.len && !found;
+    if tbl[i] == name {
+        idx' = i;
+        found' = true;
+    };
+}.idx;
+
+/// Builds a canonically sorted [DwarfSidecarTable] from reconstructed [entries].
+///
+/// ## Params
+/// - [entries]: Reconstructed `InlinedFrameEntry` attribution records.
+///
+/// ## Returns
+/// Normalized [DwarfSidecarTable] with DWARF5 header metadata.
+build_sidecar_table(entries: [InlinedFrameEntry]) -> DwarfSidecarTable {
+    norm = loop i {
+        initial .out: [InlinedFrameEntry] = [];
+        while i < entries.len;
+        e = entries[i];
+        out' = out.push(InlinedFrameEntry(site: e.site, ranges: coalesce_pc_ranges(e.ranges)));
+    }.out;
+    sorted = norm
+        .sortBy(e -> e.site.callee_func_id, #asc)
+        .sortBy(e -> if e.ranges.len > 0 then e.ranges[0].low_pc else 0, #asc)
+        .sortBy(e -> e.site.depth, #asc);
+    strs = build_string_table(sorted);
+    hdr = DwarfSidecarHeader(version: DWARF5_CFG[#version], entry_count: sorted.len, string_count: strs.len);
+    DwarfSidecarTable(header: hdr, entries: sorted)
+}
+
+/// Serializes [table] into the deterministic `"ZDW5"` binary sidecar byte stream.
+///
+/// ## Params
+/// - [table]: Normalized DWARF5 sidecar table.
+///
+/// ## Returns
+/// Byte array (`0..=255`) suitable for embedding in a sidecar section or round-trip decoding.
+serialize_sidecar_binary(table: DwarfSidecarTable) -> [int] {
+    strs = build_string_table(table.entries);
+    hdr_buf: [int] = DWARF5_MAGIC.push(table.header.version);
+    buf_strs = loop i {
+        initial .b: [int] = push_uleb128(hdr_buf, strs.len);
+        while i < strs.len;
+        s = strs[i];
+        b' = loop k {
+            initial .out: [int] = push_uleb128(b, s.byte_len);
+            while k < s.byte_len;
+            out' = out.push(s.byte_at(k));
+        }.out;
+    }.b;
+    loop i {
+        initial .b: [int] = push_uleb128(buf_strs, table.entries.len);
+        while i < table.entries.len;
+        e = table.entries[i];
+        sidx = find_string_idx(strs, e.site.callee_name);
+        b0 = b.push(DWARF5_CFG[#dwTagInlinedSubroutine]);
+        b1 = push_uleb128(push_uleb128(b0, e.site.callee_func_id), sidx);
+        b2 = push_uleb128(push_uleb128(b1, e.site.caller_func_id), e.site.call_file_id);
+        b3 = push_uleb128(push_uleb128(b2, e.site.call_line), e.site.depth);
+        b' = loop r {
+            initial .out: [int] = push_uleb128(b3, e.ranges.len);
+            while r < e.ranges.len;
+            rg = e.ranges[r];
+            diff = rg.high_pc - rg.low_pc;
+            rlen = if diff >= 0 then diff else 0;
+            out' = push_uleb128(push_uleb128(out, rg.low_pc), rlen);
+        }.out;
+    }.b
+}
+
+/// Decodes one length-prefixed ASCII symbol string at [pos] in [bytes].
+local decode_string(bytes: [int], pos: int[0..]) -> (Utf8String, int[0..])
+    | #malformedDwarf = match decode_uleb128(bytes, pos) {
+    #malformedDwarf -> #malformedDwarf,
+    (slen, start) -> if start + slen > bytes.len { #malformedDwarf } else {
+        r = loop i {
+            initial .s = "";
+            initial .bad = false;
+            while i < slen && !bad;
+            idx = start + i;
+            b = if idx < bytes.len then bytes[idx] else -1;
+            if b >= 0 && b <= 127 {
+                s' = s ++ from_codepoint(b);
+            } else {
+                bad' = true;
+            };
+        };
+        if r.bad { #malformedDwarf } else { (r.s, start + slen) }
+    },
+};
+
+/// Decodes the length-prefixed string table starting at [pos] in [bytes].
+local decode_string_table(bytes: [int], pos: int[0..]) -> ([Utf8String], int[0..])
+    | #malformedDwarf = match decode_uleb128(bytes, pos) {
+    #malformedDwarf -> #malformedDwarf,
+    (sc, p0) -> {
+        r = loop i {
+            initial .p: int[0..] = p0;
+            initial .strs: [Utf8String] = [];
+            initial .bad = false;
+            while i < sc && !bad;
+            match decode_string(bytes, p) {
+                #malformedDwarf -> {
+                    bad' = true;
+                },
+                (txt, np) -> {
+                    strs' = strs.push(txt);
+                    p' = np;
+                },
+            };
+        };
+        if r.bad { #malformedDwarf } else { (r.strs, r.p) }
+    },
+};
+
+/// Decodes [rcnt] `(low_pc, len)` ULEB128 pairs starting at [pos] in [bytes].
+local decode_ranges(bytes: [int], pos: int[0..], rcnt: int[0..]) -> ([PcRange], int[0..]) | #malformedDwarf {
+    r = loop i {
+        initial .p: int[0..] = pos;
+        initial .rs: [PcRange] = [];
+        initial .bad = false;
+        while i < rcnt && !bad;
+        match decode_uleb_n(bytes, p, 2) {
+            #malformedDwarf -> {
+                bad' = true;
+            },
+            (vs, np) -> if vs.len == 2 {
+                lo = vs[0];
+                rs' = rs.push(PcRange(low_pc: lo, high_pc: lo + vs[1]));
+                p' = np;
+            } else {
+                bad' = true;
+            },
+        };
+    };
+    if r.bad { #malformedDwarf } else { (r.rs, r.p) }
+}
+
+/// Decodes one `DW_TAG_inlined_subroutine` record at [pos] using string table [strs].
+local decode_entry(bytes: [int], pos: int[0..], strs: [Utf8String]) -> (InlinedFrameEntry, int[0..])
+    | #malformedDwarf {
+    if pos >= bytes.len || bytes[pos] != DWARF5_CFG[#dwTagInlinedSubroutine] { #malformedDwarf } else {
+        match decode_uleb_n(bytes, pos + 1, 7) {
+            #malformedDwarf -> #malformedDwarf,
+            (vs, np) -> if vs.len != 7 { #malformedDwarf } else {
+                sidx = vs[1];
+                depth = vs[5];
+                if sidx >= strs.len || depth < 1 { #malformedDwarf } else {
+                    match decode_ranges(bytes, np, vs[6]) {
+                        #malformedDwarf -> #malformedDwarf,
+                        (rs, p_end) -> {
+                            site = InlineSite(
+                                callee_func_id: vs[0],
+                                callee_name: strs[sidx],
+                                call_file_id: vs[3],
+                                call_line: vs[4],
+                                caller_func_id: vs[2],
+                                depth:,
+                            );
+                            (InlinedFrameEntry(site:, ranges: rs), p_end)
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Decodes a `"ZDW5"` binary sidecar byte stream back into a [DwarfSidecarTable].
+///
+/// Fails closed with `#malformedDwarf` on bad magic, wrong version, truncated ULEB128/strings, invalid
+/// `DW_TAG_inlined_subroutine` tag, out-of-range string indices, or trailing bytes.
+///
+/// ## Params
+/// - [bytes]: Binary sidecar byte stream.
+///
+/// ## Returns
+/// Decoded [DwarfSidecarTable] or `#malformedDwarf`.
+decode_sidecar_binary(bytes: [int]) -> DwarfSidecarTable | #malformedDwarf {
+    hdr_ok = bytes.len >= DWARF5_CFG[#headerBytes]
+        && bytes[0] == DWARF5_MAGIC[0]
+        && bytes[1] == DWARF5_MAGIC[1]
+        && bytes[2] == DWARF5_MAGIC[2]
+        && bytes[3] == DWARF5_MAGIC[3]
+        && bytes[4] == DWARF5_CFG[#version];
+    if !hdr_ok { #malformedDwarf } else {
+        match decode_string_table(bytes, DWARF5_CFG[#headerBytes]) {
+            #malformedDwarf -> #malformedDwarf,
+            (strs, p1) -> match decode_uleb128(bytes, p1) {
+                #malformedDwarf -> #malformedDwarf,
+                (ec, p2) -> {
+                    e_loop = loop i {
+                        initial .p: int[0..] = p2;
+                        initial .ents: [InlinedFrameEntry] = [];
+                        initial .bad = false;
+                        while i < ec && !bad;
+                        match decode_entry(bytes, p, strs) {
+                            #malformedDwarf -> {
+                                bad' = true;
+                            },
+                            (ent, np) -> {
+                                ents' = ents.push(ent);
+                                p' = np;
+                            },
+                        };
+                    };
+                    if e_loop.bad || e_loop.p != bytes.len { #malformedDwarf } else {
+                        hdr = DwarfSidecarHeader(
+                            version: DWARF5_CFG[#version],
+                            entry_count: e_loop.ents.len,
+                            string_count: strs.len,
+                        );
+                        DwarfSidecarTable(header: hdr, entries: e_loop.ents)
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Formats [table] as deterministic human-readable DWARF5 sidecar text.
+///
+/// ## Params
+/// - [table]: Sidecar table to format.
+///
+/// ## Returns
+/// Deterministic multi-line text representation of every `DW_TAG_inlined_subroutine` record.
+serialize_sidecar_text(table: DwarfSidecarTable) -> Utf8String {
+    dec = DWARF5_CFG[#decBase];
+    hex = DWARF5_CFG[#hexBase];
+    head = "ZDW5 version="
+        ++ uint_to_radix(table.header.version, dec)
+        ++ " entries="
+        ++ uint_to_radix(table.header.entry_count, dec)
+        ++ " strings="
+        ++ uint_to_radix(table.header.string_count, dec)
+        ++ "\n";
+    loop i {
+        initial .out = head;
+        while i < table.entries.len;
+        e = table.entries[i];
+        rs_txt = loop r {
+            initial .t = "";
+            while r < e.ranges.len;
+            rg = e.ranges[r];
+            sep = if r == 0 then "" else ",";
+            t' = t
+                ++ sep
+                ++ "0x"
+                ++ uint_to_radix(rg.low_pc, hex)
+                ++ "..0x"
+                ++ uint_to_radix(rg.high_pc, hex);
+        }.t;
+        line = "DW_TAG_inlined_subroutine depth="
+            ++ uint_to_radix(e.site.depth, dec)
+            ++ " callee="
+            ++ e.site.callee_name
+            ++ "#"
+            ++ uint_to_radix(e.site.callee_func_id, dec)
+            ++ " caller="
+            ++ uint_to_radix(e.site.caller_func_id, dec)
+            ++ " file="
+            ++ uint_to_radix(e.site.call_file_id, dec)
+            ++ " line="
+            ++ uint_to_radix(e.site.call_line, dec)
+            ++ " ranges=["
+            ++ rs_txt
+            ++ "]\n";
+        out' = out ++ line;
+    }.out
+}
+
+/// Returns `true` when [pc] falls inside any half-open range `[low_pc, high_pc)` of [ranges].
+local pc_in_ranges(ranges: [PcRange], pc: int[0..]) -> bool = loop i {
+    initial .hit = false;
+    while i < ranges.len && !hit;
+    rg = ranges[i];
+    if pc >= rg.low_pc && pc < rg.high_pc {
+        hit' = true;
+    };
+}.hit;
+
+/// Resolves machine [pc] to its full inline callstack ordered innermost-to-outermost.
+///
+/// ## Params
+/// - [table]: Decoded or built DWARF5 sidecar table.
+/// - [pc]: Machine program counter address to attribute.
+///
+/// ## Returns
+/// `[InlineCallFrame]` ordered from highest `depth` (innermost) down to `depth == 1` (outermost).
+lookup_pc_callstack(table: DwarfSidecarTable, pc: int[0..]) -> [InlineCallFrame] {
+    hits = loop i {
+        initial .out: [InlineCallFrame] = [];
+        while i < table.entries.len;
+        e = table.entries[i];
+        if pc_in_ranges(e.ranges, pc) {
+            out' = out.push(
+                InlineCallFrame(
+                    callee_func_id: e.site.callee_func_id,
+                    callee_name: e.site.callee_name,
+                    caller_func_id: e.site.caller_func_id,
+                    call_file_id: e.site.call_file_id,
+                    call_line: e.site.call_line,
+                    depth: e.site.depth,
+                ),
+            );
+        };
+    }.out;
+    hits.sortBy(f -> f.callee_func_id, #asc).sortBy(f -> f.depth, #desc)
+}
+
+/// Formats a resolved [frames] inline callstack as a single deterministic `callee@file:line` chain.
+///
+/// ## Params
+/// - [frames]: Innermost-to-outermost inline callstack returned by `lookup_pc_callstack`.
+///
+/// ## Returns
+/// Formatted callstack string (empty string when [frames] is empty).
+format_callstack(frames: [InlineCallFrame]) -> Utf8String = loop i {
+    initial .out = "";
+    while i < frames.len;
+    f = frames[i];
+    sep = if i == 0 then "" else " <- ";
+    dec = DWARF5_CFG[#decBase];
+    out' = out
+        ++ sep
+        ++ f.callee_name
+        ++ "@"
+        ++ uint_to_radix(f.call_file_id, dec)
+        ++ ":"
+        ++ uint_to_radix(f.call_line, dec);
+}.out;

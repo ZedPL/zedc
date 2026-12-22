@@ -1,0 +1,436 @@
+//! Concrete post-link whole-program stack-depth verifier (`PortCaps = []`).
+//!
+//! Combines per-function concrete machine frame depths (matching `mop_verify.frame_depth` plus ABI
+//! return-address and call-alignment padding), whole-program direct and indirect/closure call target sets,
+//! and verified `TerminationCert` bounded recursion depths to compute exact worst-case byte stack usage
+//! (`verify_stack_budget`). Rejects unbounded cycles, `@stack(bytes: N)` breaches, and `8 MiB` global budget
+//! overflows fail-closed with the exact worst-case call chain.
+
+import stack_graph.{
+    SccGraph,
+    build_cycle_witness,
+    compute_reachable,
+    compute_sccs,
+    contains_int,
+    fill_i,
+    g_row,
+    gb_flag,
+    gi,
+    set_i,
+};
+
+/// Named architectural limits and sentinel constants for stack-depth verification.
+STACK_CFG = { #defaultBudget -> 8388608, #defaultAlign -> 16, #defaultRetBytes -> 8, #none -> -1 };
+
+/// Concrete per-function machine stack frame metric matching `mop_verify.frame_depth` plus ABI padding.
+///
+/// ## Fields
+/// - [func_id]: Dense zero-based function identifier (`0..<n`).
+/// - [name]: Human-readable symbol name for exact call-chain diagnostics.
+/// - [mop_frame_depth]: Concrete machine frame depth in bytes from `mop_verify`.
+/// - [call_align]: Required ABI stack alignment in bytes (`1..=64`, e.g. `16` on x86-64/ARM64).
+/// - [ret_addr_bytes]: Return-address or link-register spill overhead per call edge (`0..=16`).
+/// - [has_attr_budget]: `true` when `@stack(bytes: N)` constrains this function.
+/// - [attr_budget_bytes]: Declared `@stack(bytes: N)` ceiling in bytes when [has_attr_budget] is `true`.
+struct FrameMetric {
+    func_id: int[0..],
+    name: Utf8String,
+    mop_frame_depth: int[0..],
+    call_align: int[1..=64],
+    ret_addr_bytes: int[0..=16],
+    has_attr_budget: bool,
+    attr_budget_bytes: int[0..],
+}
+
+/// Whole-program call-graph edge bundle representing either a direct call or an indirect/closure target set.
+///
+/// ## Fields
+/// - [caller]: Calling function identifier.
+/// - [is_indirect]: `true` for indirect or closure calls, `false` for direct calls.
+/// - [targets]: Resolved callee function identifiers (singleton for direct, target set for indirect).
+struct CallSite { caller: int[0..], is_indirect: bool, targets: [int] }
+
+/// Verified recursion-depth certificate authorizing bounded recursion over one strongly connected component.
+///
+/// ## Fields
+/// - [cert_id]: Certificate identifier.
+/// - [scc_members]: Function identifiers belonging to the certified recursive SCC.
+/// - [max_recursion_depth]: Proven upper bound on simultaneous live activation frames in this SCC (`>= 1`).
+/// - [verified]: `true` only when the termination verifier sealed this certificate; unverified certs fail
+///   closed.
+struct TerminationCert {
+    cert_id: int[0..],
+    scc_members: [int],
+    max_recursion_depth: int[1..],
+    verified: bool,
+}
+
+/// Whole-program stack-verification input bundle.
+///
+/// ## Fields
+/// - [entry_func]: Root entry function identifier (typically `main`).
+/// - [frames]: Concrete machine frame metrics indexed by `func_id` (`0..<n`).
+/// - [calls]: Direct and indirect/closure call sites across the linked image.
+/// - [certs]: Termination certificates bounding recursive SCCs.
+/// - [global_budget_bytes]: Program-wide stack byte cap (default `8 MiB` = `8388608`).
+struct StackProgram {
+    entry_func: int[0..],
+    frames: [FrameMetric],
+    calls: [CallSite],
+    certs: [TerminationCert],
+    global_budget_bytes: int[1..],
+}
+
+/// Outcome of `verify_stack_budget` with exact worst-case byte usage and witness call chain.
+///
+/// ## Fields
+/// - [ok]: `true` iff no unbounded cycle or stack budget overflow was detected.
+/// - [status]: Exact verification status atom.
+/// - [worst_case_bytes]: Computed worst-case stack usage in bytes (or `0` on invalid input / cycle).
+/// - [budget_bytes]: Active budget limit checked against [worst_case_bytes].
+/// - [offending_func]: Offending function ID on failure, or `-1` on `#ok`.
+/// - [call_chain]: Exact worst-case call chain (or cycle witness chain) as function IDs.
+/// - [call_chain_names]: Human-readable symbol names corresponding 1-to-1 to [call_chain].
+struct StackVerifyResult {
+    ok: bool,
+    status: #ok | #unboundedCycle | #budgetExceeded | #attrBudgetExceeded | #invalidProgram,
+    worst_case_bytes: int[0..],
+    budget_bytes: int[0..],
+    offending_func: int,
+    call_chain: [int],
+    call_chain_names: [Utf8String],
+}
+
+/// Internal per-node worst-case stack DP tables computed over the condensation DAG.
+local struct StackDp { worst_bytes: [int], next_hop: [int], scc_repeat: [int], scc_heavy: [int] }
+
+/// Computes aligned concrete frame bytes for [frame] (`mop_frame_depth + ret_addr_bytes`, padded to
+/// `call_align`).
+///
+/// ## Params
+/// - [frame]: Concrete machine frame metric for one function.
+///
+/// ## Returns
+/// Exact aligned stack bytes consumed by one activation of [frame].
+aligned_frame_bytes(frame: FrameMetric) -> int[0..] {
+    raw = frame.mop_frame_depth + frame.ret_addr_bytes;
+    align = frame.call_align;
+    if raw == 0 then 0 else (raw + align - 1) div align * align
+}
+
+/// Clamps [x] to non-negative `int[0..]`.
+local nonneg(x: int) -> int[0..] = if x < 0 then 0 else x;
+
+/// Validates program indices (`frames`, `entry_func`, and every `CallSite` caller and target).
+local validate_program(prog: StackProgram) -> bool {
+    n = prog.frames.len;
+    if n == 0 || prog.entry_func >= n { false } else {
+        loop i {
+            initial .valid = true;
+            while i < prog.calls.len && valid;
+            cs = prog.calls[i];
+            if cs.caller >= n {
+                valid' = false;
+            } else {
+                targets_ok = loop j {
+                    initial .ok = true;
+                    while j < cs.targets.len && ok;
+                    t = cs.targets[j];
+                    if t < 0 || t >= n {
+                        ok' = false;
+                    };
+                }.ok;
+                if !targets_ok {
+                    valid' = false;
+                };
+            };
+        }.valid
+    }
+}
+
+/// Builds deduplicated adjacency lists merging direct and indirect/closure call target sets.
+local build_adjacency(n: int[0..], calls: [CallSite]) -> [[int]] {
+    empty_adj: [[int]] = loop i {
+        initial .rows: [[int]] = [];
+        while i < n;
+        rows' = rows.push([]);
+    }.rows;
+    loop i {
+        initial .adj: [[int]] = empty_adj;
+        while i < calls.len;
+        cs = calls[i];
+        u = cs.caller;
+        cur = g_row(adj, u);
+        merged = loop j {
+            initial .row: [int] = cur;
+            while j < cs.targets.len;
+            t = cs.targets[j];
+            if !contains_int(row, t) {
+                row' = row.push(t);
+            };
+        }.row;
+        adj' = if u < adj.len { adj.set(u, merged) } else { adj };
+    }.adj
+}
+
+/// Finds a verified `TerminationCert` covering every member of [members], returning its depth or `-1`.
+local find_scc_cert_depth(members: [int], certs: [TerminationCert]) -> int {
+    none = STACK_CFG[#none];
+    loop i {
+        initial .best = none;
+        while i < certs.len && best == none;
+        c = certs[i];
+        if c.verified {
+            covers_all = loop j {
+                initial .ok = true;
+                while j < members.len && ok;
+                if !contains_int(c.scc_members, members[j]) {
+                    ok' = false;
+                };
+            }.ok;
+            if covers_all {
+                best' = c.max_recursion_depth;
+            };
+        };
+    }.best
+}
+
+/// Computes worst-case stack contribution for one cyclic SCC [cid] with certified depth [k].
+local eval_cyclic_scc(
+    cid: int,
+    members: [int],
+    k: int,
+    frame_bytes: [int],
+    adj: [[int]],
+    scc_of: [int],
+    wb: [int],
+) = loop m {
+    initial .heavy = gi(members, 0);
+    initial .heavy_b = gi(frame_bytes, gi(members, 0));
+    initial .exit_b = 0;
+    initial .exit_v = STACK_CFG[#none];
+    while m < members.len;
+    u = members[m];
+    fb_u = gi(frame_bytes, u);
+    if fb_u > heavy_b {
+        heavy' = u;
+        heavy_b' = fb_u;
+    };
+    nbrs = g_row(adj, u);
+    ex = loop j {
+        initial .eb = exit_b;
+        initial .ev = exit_v;
+        while j < nbrs.len;
+        v = nbrs[j];
+        vb = gi(wb, v);
+        if gi(scc_of, v) != cid && (ev == STACK_CFG[#none] || vb > eb) {
+            eb' = vb;
+            ev' = v;
+        };
+    };
+    exit_b' = ex.eb;
+    exit_v' = ex.ev;
+};
+
+/// Evaluates worst-case byte stack usage per node in reverse topological SCC order.
+local compute_stack_dp(
+    frames: [FrameMetric],
+    adj: [[int]],
+    sccs: SccGraph,
+    certs: [TerminationCert],
+) -> StackDp {
+    n = frames.len;
+    none = STACK_CFG[#none];
+    frame_bytes = loop i {
+        initial .fb: [int] = [];
+        while i < n;
+        fb' = fb.push(aligned_frame_bytes(frames[i]));
+    }.fb;
+    r = loop cid {
+        initial .wb: [int] = fill_i(n, 0);
+        initial .nh: [int] = fill_i(n, none);
+        initial .sr: [int] = fill_i(n, 1);
+        initial .sh: [int] = loop k {
+            initial .ids: [int] = [];
+            while k < n;
+            ids' = ids.push(k);
+        }.ids;
+        while cid < sccs.scc_nodes.len;
+        members = sccs.scc_nodes[cid];
+        if !gb_flag(sccs.scc_cyclic, cid) {
+            u = gi(members, 0);
+            nbrs = g_row(adj, u);
+            best = loop j {
+                initial .mx = 0;
+                initial .best_v = none;
+                while j < nbrs.len;
+                v = nbrs[j];
+                vb = gi(wb, v);
+                if best_v == none || vb > mx {
+                    mx' = vb;
+                    best_v' = v;
+                };
+            };
+            wb' = set_i(wb, u, gi(frame_bytes, u) + best.mx);
+            nh' = set_i(nh, u, best.best_v);
+        } else {
+            k_raw = find_scc_cert_depth(members, certs);
+            k = if k_raw > 0 then k_raw else 1;
+            info = eval_cyclic_scc(cid, members, k, frame_bytes, adj, sccs.scc_of, wb);
+            total = k * info.heavy_b + info.exit_b;
+            upd = loop m {
+                initial .wb2: [int] = wb;
+                initial .nh2: [int] = nh;
+                initial .sr2: [int] = sr;
+                initial .sh2: [int] = sh;
+                while m < members.len;
+                u = members[m];
+                wb2' = set_i(wb2, u, total);
+                nh2' = set_i(nh2, u, info.exit_v);
+                sr2' = set_i(sr2, u, k);
+                sh2' = set_i(sh2, u, info.heavy);
+            };
+            wb' = upd.wb2;
+            nh' = upd.nh2;
+            sr' = upd.sr2;
+            sh' = upd.sh2;
+        };
+    };
+    StackDp(worst_bytes: r.wb, next_hop: r.nh, scc_repeat: r.sr, scc_heavy: r.sh)
+}
+
+/// Reconstructs the exact worst-case call chain starting from [root] using computed [dp] hops.
+local build_worst_chain(root: int, dp: StackDp) -> [int] {
+    none = STACK_CFG[#none];
+    loop {
+        initial .cur = root;
+        initial .chain: [int] = [];
+        while cur != none;
+        rep = gi(dp.scc_repeat, cur);
+        heavy = gi(dp.scc_heavy, cur);
+        chain' = if rep > 1 {
+            loop r {
+                initial .c: [int] = chain;
+                while r < rep;
+                c' = c.push(if r == 0 then cur else heavy);
+            }.c
+        } else { chain.push(cur) };
+        cur' = gi(dp.next_hop, cur);
+    }.chain
+}
+
+/// Maps a call chain of function IDs to human-readable symbol names from [frames].
+local chain_names(frames: [FrameMetric], chain: [int]) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < chain.len;
+    fid = chain[i];
+    nm = if fid >= 0 && fid < frames.len { frames[fid].name } else { "" };
+    out' = out.push(nm);
+}.out;
+
+/// Builds a [StackVerifyResult] from its explicit outcome fields and maps [chain] to symbol names.
+local mk_result(
+    frames: [FrameMetric],
+    ok: bool,
+    status: #ok | #unboundedCycle | #budgetExceeded | #attrBudgetExceeded | #invalidProgram,
+    worst_case_bytes: int[0..],
+    budget_bytes: int[0..],
+    offending_func: int,
+    chain: [int],
+) -> StackVerifyResult = StackVerifyResult(
+    ok:,
+    status:,
+    worst_case_bytes:,
+    budget_bytes:,
+    offending_func:,
+    call_chain: chain,
+    call_chain_names: chain_names(frames, chain),
+);
+
+/// Evaluates `@stack(bytes: N)` and global budget checks once all reachable cycles are certified.
+local check_budgets(prog: StackProgram, dp: StackDp) -> StackVerifyResult {
+    n = prog.frames.len;
+    none = STACK_CFG[#none];
+    attr = loop i {
+        initial .bad = none;
+        initial .cap: int[0..] = 0;
+        while i < n && bad == none;
+        f = prog.frames[i];
+        if f.has_attr_budget && gi(dp.worst_bytes, i) > f.attr_budget_bytes {
+            bad' = i;
+            cap' = f.attr_budget_bytes;
+        };
+    };
+    if attr.bad != none {
+        ch = build_worst_chain(attr.bad, dp);
+        mk_result(
+            prog.frames,
+            false,
+            #attrBudgetExceeded,
+            nonneg(gi(dp.worst_bytes, attr.bad)),
+            attr.cap,
+            attr.bad,
+            ch,
+        )
+    } else {
+        eb = nonneg(gi(dp.worst_bytes, prog.entry_func));
+        ch = build_worst_chain(prog.entry_func, dp);
+        if eb > prog.global_budget_bytes {
+            mk_result(prog.frames, false, #budgetExceeded, eb, prog.global_budget_bytes, prog.entry_func, ch)
+        } else { mk_result(prog.frames, true, #ok, eb, prog.global_budget_bytes, none, ch) }
+    }
+}
+
+/// Verifies whole-program stack depth against `@stack(bytes: N)` and global byte budgets.
+///
+/// Rejects invalid programs, uncertified recursive cycles, per-function `@stack(bytes: N)` breaches, and
+/// global `8 MiB` budget overflows fail-closed with the exact worst-case call chain.
+///
+/// ## Params
+/// - [prog]: Whole-program concrete frame metrics, call graph, and `TerminationCert`s.
+///
+/// ## Returns
+/// [StackVerifyResult] containing exact worst-case bytes and witness call chain.
+verify_stack_budget(prog: StackProgram) -> StackVerifyResult {
+    none = STACK_CFG[#none];
+    if !validate_program(prog) {
+        mk_result(prog.frames, false, #invalidProgram, 0, prog.global_budget_bytes, none, [])
+    } else {
+        n = prog.frames.len;
+        adj = build_adjacency(n, prog.calls);
+        sccs = compute_sccs(n, adj);
+        roots = loop i {
+            initial .rs: [int] = [prog.entry_func];
+            while i < n;
+            if prog.frames[i].has_attr_budget && !contains_int(rs, i) {
+                rs' = rs.push(i);
+            };
+        }.rs;
+        reach = compute_reachable(n, adj, roots);
+        bad_scc = loop cid {
+            initial .found = none;
+            while cid < sccs.scc_nodes.len && found == none;
+            if gb_flag(sccs.scc_cyclic, cid) {
+                members = sccs.scc_nodes[cid];
+                if gb_flag(reach, gi(members, 0)) && find_scc_cert_depth(members, prog.certs) == none {
+                    found' = cid;
+                };
+            };
+        }.found;
+        if bad_scc != none {
+            rep_node = gi(g_row(sccs.scc_nodes, bad_scc), 0);
+            witness_root = loop r {
+                initial .wr = prog.entry_func;
+                initial .found = false;
+                while r < roots.len && !found;
+                rr = compute_reachable(n, adj, [roots[r]]);
+                if gb_flag(rr, rep_node) {
+                    wr' = roots[r];
+                    found' = true;
+                };
+            }.wr;
+            cyc = build_cycle_witness(witness_root, bad_scc, adj, sccs.scc_of);
+            mk_result(prog.frames, false, #unboundedCycle, 0, prog.global_budget_bytes, rep_node, cyc)
+        } else { check_budgets(prog, compute_stack_dp(prog.frames, adj, sccs, prog.certs)) }
+    }
+}
