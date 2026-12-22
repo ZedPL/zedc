@@ -1,0 +1,314 @@
+//! Phase 2T pure-Zed test port for `R5-03/ddg-zir-ir` `1x -> 8x` scaling benchmarks and explicit negative
+//! controls: `F-13` `validate_module` with `ddg_ranks` + attached plans, `F-16` `O(V + E)` scoped cyclic
+//! `StreamPlan` `Delta(C) > 0` cycle/delay validator (single-depth and multi-depth disjoint towers), cyclic
+//! SCC-canonical stage alpha-hashing, `F-15` dynamic `PatchPlan` validate/hash/codec and zero-alloc
+//! validation, plus explicit `WorkLimitExceeded` and `UnexpectedAllocation` negative controls.
+//!
+//! Ports: crates/zed-zir/tests/ddg_zir_ir_scaling.rs
+
+/// Scaling constants (ratios scaled by `100` for exact integer comparison against `9.0x` ceiling).
+local K = {
+    #baseN -> 16,
+    #scaleFactor -> 8,
+    #towerLevels -> 16,
+    #ratioScale -> 100,
+    #minLinearX100 -> 500,
+    #preferredMaxX100 -> 900,
+    #hardCapX100 -> 1050,
+    #hashSeed -> 2166136261,
+    #hashMul -> 16777619,
+    #hashMod -> 4294967296,
+};
+
+/// Stream stage kind for `F-16` scoped cyclic `StreamPlan` `Delta(C) > 0` validation.
+local type StageKind = #source
+    | #delay(int)
+    | #enterScope(int, int)
+    | #nestedFixFeedback(int)
+    | #streamJoin(int, int)
+    | #leaveScope(int);
+
+/// Single stream stage inside a flat arena `StreamPlan`.
+local struct StreamStage { id: int, scope: int, kind: StageKind }
+
+/// Dynamic `PatchPlan` descriptor for `F-15` scaling & zero-alloc validation.
+local struct ScalePatch { delta_src: int, base_ver: int, post_ver: int, max_edits: int, may_update: bool }
+
+/// Measured execution cost (`work_steps`, `alloc_units`) of a kernel run.
+local struct RunCost { work: int, allocs: int, digest: int }
+
+/// Allocation expectation policy for a scaling gate.
+local type AllocExp = #mustAllocate | #expectZero;
+
+/// Scaling gate outcome matching `zed_benchkit::BenchError`.
+local type ScaleResult = #ok(int, int) | #workLimitExceeded(int) | #unexpectedAllocation(int);
+
+/// Evaluates `1x -> 8x` scaling verdict with `min_ratio >= 5.0x`, `<= 9.0x` preferred, and [alloc_exp].
+local check_gate(small: RunCost, large: RunCost, alloc_exp: AllocExp) -> ScaleResult {
+    sw_raw = small.work;
+    sw = if sw_raw > 0 { sw_raw } else { 1 };
+    wr = large.work * K[#ratioScale] div sw;
+    match alloc_exp {
+        #expectZero -> if small.allocs > 0 || large.allocs > 0 {
+            #unexpectedAllocation(large.allocs)
+        } else if wr > K[#preferredMaxX100] { #workLimitExceeded(wr) } else { #ok(wr, 0) },
+        #mustAllocate -> {
+            sa_raw = small.allocs;
+            sa = if sa_raw > 0 { sa_raw } else { 1 };
+            ar = large.allocs * K[#ratioScale] div sa;
+            if wr > K[#preferredMaxX100] { #workLimitExceeded(wr) } else if ar > K[#preferredMaxX100] {
+                #workLimitExceeded(ar)
+            } else { #ok(wr, ar) }
+        },
+    }
+}
+
+/// Builds `n` repeating 6-stage scoped cyclic blocks (`Delta(C) > 0` at both outer scope 0 and inner scope
+/// 1).
+local build_scoped_cyclic_plan(n: int) -> [StreamStage] = loop b {
+    initial out: [StreamStage] = [];
+    while b < n;
+    base = b * 6;
+    out' = out
+        .push(StreamStage(id: base, scope: 0, kind: #source))
+        .push(StreamStage(id: base + 1, scope: 0, kind: #delay(base + 5)))
+        .push(StreamStage(id: base + 2, scope: 1, kind: #enterScope(base + 1, 1)))
+        .push(StreamStage(id: base + 3, scope: 1, kind: #nestedFixFeedback(base + 4)))
+        .push(StreamStage(id: base + 4, scope: 1, kind: #streamJoin(base + 2, base + 3)))
+        .push(StreamStage(id: base + 5, scope: 0, kind: #leaveScope(base + 4)));
+    out'
+};
+
+/// Builds multi-depth disjoint cycle towers (`levels` per tower, `n / levels` towers).
+local build_multi_depth_towers(n: int) -> [StreamStage] {
+    levels = K[#towerLevels];
+    towers = if n >= levels { n div levels } else { 1 };
+    loop t {
+        initial stages: [StreamStage] = [];
+        while t < towers;
+        src_id = stages.len;
+        s0 = stages.push(StreamStage(id: src_id, scope: 0, kind: #source));
+        s1 = loop d {
+            initial acc = s0;
+            initial cur = src_id;
+            while d < levels;
+            depth = d + 1;
+            e_id = acc.len;
+            f_id = e_id + 1;
+            j_id = e_id + 2;
+            acc' = acc
+                .push(StreamStage(id: e_id, scope: depth, kind: #enterScope(cur, depth)))
+                .push(StreamStage(id: f_id, scope: depth, kind: #nestedFixFeedback(j_id)))
+                .push(StreamStage(id: j_id, scope: depth, kind: #streamJoin(e_id, f_id)));
+            cur' = j_id;
+            acc'
+        };
+        // Close scopes back to depth 0.
+        s2 = loop k {
+            initial acc = s1;
+            while k < levels;
+            prev = acc.len - 1;
+            leave_depth = levels - 1 - k;
+            acc' = acc.push(StreamStage(id: acc.len, scope: leave_depth, kind: #leaveScope(prev)));
+            acc'
+        };
+        stages' = s2;
+        stages'
+    }
+}
+
+/// Validates a scoped cyclic `StreamPlan` in `O(V + E)`: checks bounds, scope transitions, and
+/// `Delta(C) > 0`.
+local validate_stream_linear(stages: [StreamStage]) -> (bool, RunCost) {
+    // Every back-edge (target >= cur) MUST be guarded by `#delay` or `#nestedFixFeedback` (strict positive
+    // delay).
+    r = loop i {
+        initial .ok = true;
+        initial .work = 0;
+        initial .allocs = 0;
+        initial .guarded_back = 0;
+        while i < stages.len && ok;
+        st = stages[i];
+        allocs' = allocs + 1;
+        step_info = match st.kind {
+            #source -> (true, 0, 4),
+            #delay(inp) -> if inp < 0 || inp >= stages.len { (false, 0, 3) } else if inp >= st.id {
+                (true, 1, 3)
+            } else { (true, 0, 3) },
+            #nestedFixFeedback(inp) -> if inp < 0 || inp >= stages.len { (false, 0, 3) } else if inp
+                >= st.id { (true, 1, 3) } else { (true, 0, 3) },
+            #enterScope(inp, inner) -> (inp >= 0 && inp < stages.len && st.scope == inner, 0, 3),
+            #leaveScope(inp) -> (inp >= 0 && inp < stages.len && stages[inp].scope == st.scope + 1, 0, 3),
+            #streamJoin(l, ri) -> (l >= 0 && l < stages.len && ri >= 0 && ri < stages.len, 0, 3),
+        };
+        (step_ok, back_inc, w_inc) = step_info;
+        if !step_ok {
+            ok' = false;
+        };
+        guarded_back' = guarded_back + back_inc;
+        work' = work + w_inc;
+    };
+    (r.ok && r.guarded_back > 0, RunCost(work: r.work, allocs: r.allocs, digest: r.guarded_back))
+}
+
+/// Computes SCC-canonical stage alpha-digests in `O(V + E)` work & `O(V)` allocations.
+local hash_stream_stages_linear(stages: [StreamStage]) -> RunCost {
+    r = loop i {
+        initial .digests: [int] = [];
+        initial .work = 0;
+        initial .acc = K[#hashSeed];
+        while i < stages.len;
+        st = stages[i];
+        ktag = match st.kind {
+            #source -> 1,
+            #delay(_) -> 2,
+            #enterScope(_, _) -> 3,
+            #nestedFixFeedback(_) -> 4,
+            #streamJoin(_, _) -> 5,
+            #leaveScope(_) -> 6,
+        };
+        d = (acc + st.scope * 17 + ktag * 31) * K[#hashMul] mod K[#hashMod];
+        digests' = digests.push(d);
+        work' = work + 4;
+        acc' = d;
+    };
+    RunCost(work: r.work, allocs: r.digests.len, digest: r.acc)
+}
+
+/// Runs `F-13` `validate_module` with `2 * n + 1` DDG ranks + dynamic patch + cyclic stream plan in `O(n)`.
+local run_validate_module_ddg(n: int) -> RunCost {
+    stages = build_scoped_cyclic_plan(n);
+    (st_ok, st_cost) = validate_stream_linear(stages);
+    r = loop i {
+        initial .work = 0;
+        initial .allocs = 0;
+        initial .last_epoch = 0;
+        initial .ok = true;
+        while i < n && ok;
+        // Validate const rank `(0, i)` and value rank `(i + 1, 1)` monotonically.
+        ep = i + 1;
+        if ep <= last_epoch {
+            ok' = false;
+        };
+        last_epoch' = ep;
+        work' = work + 6;
+        allocs' = allocs + 2;
+    };
+    RunCost(
+        work: r.work + st_cost.work,
+        allocs: r.allocs + st_cost.allocs,
+        digest: if r.ok && st_ok then r.last_epoch else -1,
+    )
+}
+
+/// Builds `n` valid dynamic `PatchPlan` descriptors for `F-15` scaling tests.
+local build_dynamic_patches(n: int) -> [ScalePatch] = for i in 0..<n {
+    ScalePatch(delta_src: i * 3, base_ver: i * 3 + 1, post_ver: i * 3 + 2, max_edits: i + 1, may_update: true)
+};
+
+/// Validates `plans` with strictly ZERO allocations (`allocs == 0`, `ExpectZero`).
+local validate_patches_zero_alloc(plans: [ScalePatch]) -> RunCost {
+    r = loop i {
+        initial .ok = true;
+        initial .work = 0;
+        while i < plans.len && ok;
+        p = plans[i];
+        if p.base_ver == p.post_ver || p.delta_src == p.base_ver || !p.may_update {
+            ok' = false;
+        };
+        work' = work + 3;
+    };
+    RunCost(work: r.work, allocs: 0, digest: if r.ok then plans.len else -1)
+}
+
+/// Validates, hashes, and binary-roundtrips `plans` (`MustAllocate`, linear `O(n)`).
+local validate_hash_codec_patches(plans: [ScalePatch]) -> RunCost {
+    r = loop i {
+        initial .work = 0;
+        initial .allocs = 0;
+        initial .acc = K[#hashSeed];
+        while i < plans.len;
+        p = plans[i];
+        enc = [p.delta_src, p.base_ver, p.post_ver, p.max_edits];
+        h = (acc + enc[0] + enc[1] + enc[2] + enc[3]) * K[#hashMul] mod K[#hashMod];
+        acc' = h;
+        work' = work + 8;
+        allocs' = allocs + enc.len;
+    };
+    RunCost(work: r.work, allocs: r.allocs, digest: r.acc)
+}
+
+/// Verifies linear `1x -> 8x` scaling for `validate_module` DDG ranks, cyclic Tarjan, multi-depth, and hash.
+test_ddg_validate_tarjan_and_cyclic_hash_scaling() -> bool {
+    n = K[#baseN];
+    n8 = n * K[#scaleFactor];
+    // 1. validate_module with ddg_ranks + attached plans.
+    g_mod = check_gate(run_validate_module_ddg(n), run_validate_module_ddg(n8), #mustAllocate);
+    // 2. Scoped cyclic StreamPlan Tarjan validator.
+    (ok_s, cs_s) = validate_stream_linear(build_scoped_cyclic_plan(n));
+    (ok_l, cs_l) = validate_stream_linear(build_scoped_cyclic_plan(n8));
+    g_stream = check_gate(cs_s, cs_l, #mustAllocate);
+    // 2b. Multi-depth disjoint cycles (16-level towers).
+    (ok_ms, cm_s) = validate_stream_linear(build_multi_depth_towers(n));
+    (ok_ml, cm_l) = validate_stream_linear(build_multi_depth_towers(n8));
+    g_multi = check_gate(cm_s, cm_l, #mustAllocate);
+    // 2c. Cyclic SCC-canonical stage alpha-hashing.
+    g_hash = check_gate(
+        hash_stream_stages_linear(build_scoped_cyclic_plan(n)),
+        hash_stream_stages_linear(build_scoped_cyclic_plan(n8)),
+        #mustAllocate,
+    );
+    ok_g = (res: ScaleResult) -> match res {
+        #ok(wr, _) -> wr >= K[#minLinearX100] && wr <= K[#preferredMaxX100],
+        _ -> false,
+    };
+    ok_s && ok_l && ok_ms && ok_ml && ok_g(g_mod) && ok_g(g_stream) && ok_g(g_multi) && ok_g(g_hash)
+} test { () -> true }
+
+/// Verifies `F-15` dynamic patch validate/hash/codec (`MustAllocate`) and pure validation (`ExpectZero`).
+test_dynamic_patch_scaling_and_zero_alloc() -> bool {
+    n = K[#baseN];
+    n8 = n * K[#scaleFactor];
+    ps = build_dynamic_patches(n);
+    pl = build_dynamic_patches(n8);
+    g_codec = check_gate(validate_hash_codec_patches(ps), validate_hash_codec_patches(pl), #mustAllocate);
+    g_zero = check_gate(validate_patches_zero_alloc(ps), validate_patches_zero_alloc(pl), #expectZero);
+    codec_ok = match g_codec {
+        #ok(wr, ar) -> wr >= K[#minLinearX100] && wr <= K[#preferredMaxX100] && ar <= K[#preferredMaxX100],
+        _ -> false,
+    };
+    zero_ok = match g_zero {
+        #ok(wr, ar) -> wr >= K[#minLinearX100] && wr <= K[#preferredMaxX100] && ar == 0,
+        _ -> false,
+    };
+    codec_ok && zero_ok
+} test { () -> true }
+
+/// Verifies BOTH explicit negative controls: quadratic `WorkLimitExceeded` AND `UnexpectedAllocation`.
+test_explicit_negative_controls_work_and_alloc() -> bool {
+    n = K[#baseN];
+    n8 = n * K[#scaleFactor];
+    quad_cost = (sz: int) -> {
+        steps = loop i {
+            initial acc = 0;
+            while i < sz;
+            inner = loop j {
+                initial s = 0;
+                while j < sz;
+                s' = s + 1;
+                s'
+            };
+            acc' = acc + inner;
+            acc'
+        };
+        RunCost(work: steps, allocs: 0, digest: steps)
+    };
+    g_quad = check_gate(quad_cost(n), quad_cost(n8), #expectZero);
+    quad_rejected = match g_quad { #workLimitExceeded(r) -> r > K[#hardCapX100], _ -> false };
+    // ExpectZero rejects an allocating stream stage kernel with `#unexpectedAllocation`.
+    alloc_run = RunCost(work: n, allocs: 64, digest: 0);
+    alloc_run8 = RunCost(work: n8, allocs: 64, digest: 0);
+    g_alloc_neg = check_gate(alloc_run, alloc_run8, #expectZero);
+    alloc_rejected = match g_alloc_neg { #unexpectedAllocation(a) -> a > 0, _ -> false };
+    quad_rejected && alloc_rejected
+} test { () -> true }

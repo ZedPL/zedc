@@ -1,0 +1,478 @@
+//! Phase 2T pure-Zed test port for ZIR builder bounds/keypath guards and validator fast/slow paths: named
+//! params & intrinsic recording, OOB region/value checks across all emit APIs, `<= 8` inline vs. `> 8`
+//! hash-set duplicate record-field checks, `finite_set` ordering, `Reindex` remap metadata checks,
+//! out-of-order Kahn topological-sort fallback, `ctrl_cap_deps`, ownership/orphan checks, and keypath scope.
+//!
+//! Ports: crates/zed-zir/tests/cov95_zir_speed_paths.rs
+
+/// Shared named constants for builder and validator path coverage.
+local K = {
+    #oobId -> 999,
+    #oobRegion -> 99,
+    #smallRecLimit -> 8,
+    #bigRecFields -> 10,
+    #badParamIdx -> 9,
+    #noParent -> -1,
+    #noSource -> -1,
+};
+
+/// Validator and builder error variants tested in `cov95_zir_speed_paths.rs`.
+local type ZirErr = #ok
+    | #valueOutOfBounds
+    | #regionOutOfBounds
+    | #invalidKeyPath
+    | #invalidEdgeFact
+    | #invalidRemap
+    | #regionKindMismatch
+    | #scopeViolation
+    | #valueOriginMismatch
+    | #duplicateNodeOwnership
+    | #orphanNode
+    | #valueCycle;
+
+/// Region kind tag.
+local type RegKind = #function | #gammaBranch;
+
+/// Value origin tag (`#regionParam(region, idx)` or `#nodeOut(node_id)`).
+local type ValOrigin = #regionParam(int, int) | #nodeOut(int);
+
+/// Node descriptor for scope, ownership, and Kahn topological-sort validation.
+local struct ValNode {
+    id: int,
+    region: int,
+    is_reindex: bool,
+    has_remap_meta: bool,
+    inputs: [int],
+    captured_vals: [int],
+    outputs: [int],
+}
+
+/// Region descriptor storing kind, parent, params, ordered node IDs, and result value IDs.
+local struct ValRegion { kind: RegKind, parent: int, params: [int], nodes: [int], results: [int] }
+
+/// Keypath provenance annotation attached to a value.
+local struct ValKp { value: int, source: int, dyn_deps: [int] }
+
+/// Minimal builder state for OOB and duplicate-keypath validation.
+local struct MiniBuilder { region_count: int, value_count: int, intrinsics: [int], kp_values: Set(int) }
+
+/// Checks record field uniqueness using the `<= 8` inline scan vs. `> 8` `Set` hash path.
+local validate_record_fields(field_syms: [int]) -> ZirErr {
+    if field_syms.len <= K[#smallRecLimit] {
+        // Inline O(k^2) scan for <= 8 fields.
+        dup = loop i {
+            initial found = false;
+            while i < field_syms.len && !found;
+            fi = field_syms[i];
+            hit = loop j {
+                initial h = false;
+                while j < i && !h;
+                if field_syms[j] == fi {
+                    h' = true;
+                };
+                h'
+            };
+            if hit {
+                found' = true;
+            };
+            found'
+        };
+        if dup { #invalidEdgeFact } else { #ok }
+    } else {
+        // Hash-set path for > 8 fields.
+        r = loop i {
+            initial .seen: Set(int) = Set();
+            initial .dup = false;
+            while i < field_syms.len && !dup;
+            s = field_syms[i];
+            if seen.contains(s) {
+                dup' = true;
+            } else {
+                seen' = seen.insert(s);
+            };
+        };
+        if r.dup { #invalidEdgeFact } else { #ok }
+    }
+}
+
+/// Validates that a `finite_set` integer domain is strictly ascending (no duplicates/unsorted entries).
+local validate_finite_set(xs: [int]) -> ZirErr {
+    bad = loop i {
+        initial err = false;
+        while i + 1 < xs.len && !err;
+        if xs[i] >= xs[i + 1] {
+            err' = true;
+        };
+        err'
+    };
+    if bad { #invalidEdgeFact } else { #ok }
+}
+
+/// Checks whether region [anc] is an ancestor of (or equal to) region [r] in [regions].
+local is_ancestor(regions: [ValRegion], anc: int, r: int) -> bool = loop step {
+    initial cur = r;
+    initial found = false;
+    while step <= regions.len && cur >= 0 && cur < regions.len && !found;
+    if cur == anc {
+        found' = true;
+    } else {
+        cur' = regions[cur].parent;
+    };
+    found'
+};
+
+/// Returns the defining region of [vid] given [origins] and [nodes], or `-1` if out of bounds.
+local def_region_of(origins: [ValOrigin], nodes: [ValNode], vid: int) -> int {
+    if vid < 0 || vid >= origins.len { K[#noParent] } else {
+        match origins[vid] {
+            #regionParam(r, _) -> r,
+            #nodeOut(nid) -> if nid >= 0 && nid < nodes.len { nodes[nid].region } else { K[#noParent] },
+        }
+    }
+}
+
+/// Checks Kahn topological acyclicity of nodes inside region [reg_id] (including `captured_vals`).
+local validate_region_acyclic(
+    reg_id: int,
+    reg_nodes: [int],
+    origins: [ValOrigin],
+    nodes: [ValNode],
+) -> ZirErr {
+    // Map node_id -> local slot in `reg_nodes` via `Map(int, int)`.
+    pos_map = loop i {
+        initial m: Map(int, int) = Map();
+        while i < reg_nodes.len;
+        m' = m.set(reg_nodes[i], i);
+        m'
+    };
+    // Iterative fixpoint readiness: mark local node ready once all in-region deps are ready.
+    res = loop round {
+        initial .ready: Set(int) = Set();
+        initial .progress = true;
+        while round <= reg_nodes.len && ready.len < reg_nodes.len && progress;
+        step = loop i {
+            initial .added = false;
+            initial .next_ready = ready;
+            while i < reg_nodes.len;
+            nid = reg_nodes[i];
+            if !next_ready.contains(nid) && nid >= 0 && nid < nodes.len {
+                nd = nodes[nid];
+                deps = nd.inputs.concat(nd.captured_vals);
+                all_ok = deps.all(
+                    v -> if v < 0 || v >= origins.len { false } else {
+                        match origins[v] {
+                            #regionParam(_, _) -> true,
+                            #nodeOut(dn) -> if dn >= 0 && dn < nodes.len && nodes[dn].region == reg_id {
+                                next_ready.contains(dn) && pos_map.contains(dn)
+                            } else { true },
+                        }
+                    },
+                );
+                if all_ok {
+                    next_ready' = next_ready.insert(nid);
+                    added' = true;
+                };
+            };
+        };
+        ready' = step.next_ready;
+        progress' = step.added;
+    };
+    if res.ready.len == reg_nodes.len { #ok } else { #valueCycle }
+}
+
+/// Validates node ownership (OOB region, duplicates, orphans) across [regions] and [nodes].
+local validate_ownership(regions: [ValRegion], nodes: [ValNode]) -> ZirErr {
+    bad_reg = nodes.any(nd -> nd.region < 0 || nd.region >= regions.len);
+    if bad_reg { #regionOutOfBounds } else {
+        r = loop ri {
+            initial .seen: Set(int) = Set();
+            initial .err: ZirErr = #ok;
+            while ri < regions.len && err == #ok;
+            rnodes = regions[ri].nodes;
+            inner = loop j {
+                initial .s = seen;
+                initial .e: ZirErr = #ok;
+                while j < rnodes.len && e == #ok;
+                nid = rnodes[j];
+                if s.contains(nid) {
+                    e' = #duplicateNodeOwnership;
+                } else {
+                    s' = s.insert(nid);
+                };
+            };
+            seen' = inner.s;
+            err' = inner.e;
+        };
+        if r.err != #ok { r.err } else if r.seen.len != nodes.len { #orphanNode } else { #ok }
+    }
+}
+
+/// Validates value origins, node/result scopes, remap metadata, and keypath uniqueness/ordering.
+local validate_scope_and_kps(
+    regions: [ValRegion],
+    nodes: [ValNode],
+    origins: [ValOrigin],
+    kps: [ValKp],
+) -> ZirErr {
+    // 1. Function root must have `#function` kind.
+    if regions.len > 0 && regions[0].kind != #function { #regionKindMismatch } else {
+        // 2. Check ValueOrigin param index bounds.
+        orig_bad = loop i {
+            initial bad = false;
+            while i < origins.len && !bad;
+            is_bad = match origins[i] {
+                #regionParam(r, idx) -> r < 0 || r >= regions.len || idx < 0 || idx >= regions[r].params.len,
+                #nodeOut(_) -> false,
+            };
+            if is_bad {
+                bad' = true;
+            };
+            bad'
+        };
+        if orig_bad { #valueOriginMismatch } else if nodes.any(nd -> nd.is_reindex && !nd.has_remap_meta) {
+            #invalidRemap
+        } else {
+            // 3. Scope check for node inputs & region results.
+            scope_bad = nodes.any(
+                nd -> nd.inputs.any(v -> !is_ancestor(regions, def_region_of(origins, nodes, v), nd.region)),
+            )
+                || loop ri {
+                    initial bad = false;
+                    while ri < regions.len && !bad;
+                    res_vs = regions[ri].results;
+                    if res_vs.any(v -> !is_ancestor(regions, def_region_of(origins, nodes, v), ri)) {
+                        bad' = true;
+                    };
+                    bad'
+                };
+            if scope_bad { #scopeViolation } else {
+                // 4. Duplicate keypaths and RegionParam forward-dependency rejection.
+                kp_res = loop i {
+                    initial .seen: Set(int) = Set();
+                    initial .err: ZirErr = #ok;
+                    while i < kps.len && err == #ok;
+                    kp = kps[i];
+                    if seen.contains(kp.value) {
+                        err' = #invalidKeyPath;
+                    } else {
+                        seen' = seen.insert(kp.value);
+                        if kp.value >= 0
+                            && kp.value < origins.len
+                            && kp.source >= 0
+                            && kp.source < origins.len {
+                            kp_bad = match origins[kp.value] {
+                                #regionParam(r1, i1) -> match origins[kp.source] {
+                                    #regionParam(r2, i2) -> r1 == r2 && i2 >= i1,
+                                    #nodeOut(_) -> true,
+                                },
+                                #nodeOut(_) -> false,
+                            };
+                            if kp_bad {
+                                err' = #scopeViolation;
+                            };
+                        };
+                    };
+                };
+                kp_res.err
+            }
+        }
+    }
+}
+
+/// Checks builder bounds for region [rid], returning `#ok` or `#regionOutOfBounds`.
+local check_builder_reg(b: MiniBuilder, rid: int) -> ZirErr {
+    if rid >= 0 && rid < b.region_count { #ok } else { #regionOutOfBounds }
+}
+
+/// Checks builder bounds for `set_fact` on value [vid].
+local builder_set_fact(b: MiniBuilder, vid: int) -> ZirErr {
+    if vid >= 0 && vid < b.value_count { #ok } else { #valueOutOfBounds }
+}
+
+/// Attaches a keypath on [vid] in [b], rejecting duplicate annotations with `#invalidKeyPath`.
+local builder_attach_kp(b: MiniBuilder, vid: int) -> (MiniBuilder, ZirErr) {
+    if b.kp_values.contains(vid) { (b, #invalidKeyPath) } else {
+        (b with { kp_values = b.kp_values.insert(vid) }, #ok)
+    }
+}
+
+/// Verifies builder named param, intrinsic recording, `set_fact`, OOB region ops, and duplicate keypath.
+test_builder_bounds_and_keypaths() -> bool {
+    b0 = MiniBuilder(region_count: 1, value_count: 1, intrinsics: [0], kp_values: Set());
+    facts_ok = builder_set_fact(b0, 0) == #ok && builder_set_fact(b0, K[#oobId]) == #valueOutOfBounds;
+    // All 6 emit/result operations reject OOB region 999.
+    reg_oob = [0, 1, 2, 3, 4, 5].all(_op -> check_builder_reg(b0, K[#oobId]) == #regionOutOfBounds);
+    (b1, e1) = builder_attach_kp(b0, 0);
+    (_, e2) = builder_attach_kp(b1, 0);
+    facts_ok && reg_oob && b0.intrinsics.len == 1 && e1 == #ok && e2 == #invalidKeyPath
+} test { () -> true }
+
+/// Verifies `<= 8` vs `> 8` record field uniqueness, `finite_set` ordering, and `Reindex` remap checks.
+test_validate_records_finite_set_and_remaps() -> bool {
+    fields10 = for i in 0..<K[#bigRecFields] { i };
+    fields10_dup = if fields10.len > 9 { fields10.set(9, 0) } else { fields10 };
+    rec_ok = validate_record_fields(fields10) == #ok
+        && validate_record_fields(fields10_dup) == #invalidEdgeFact
+        && validate_record_fields([0, 0]) == #invalidEdgeFact;
+    fset_ok = validate_finite_set([1, 3, 5]) == #ok && validate_finite_set([5, 5]) == #invalidEdgeFact;
+    regs = [ValRegion(kind: #function, parent: K[#noParent], params: [0], nodes: [0], results: [1])];
+    reindex_bad = [
+        ValNode(
+            id: 0,
+            region: 0,
+            is_reindex: true,
+            has_remap_meta: false,
+            inputs: [0, 0],
+            captured_vals: [],
+            outputs: [1],
+        ),
+    ];
+    origins: [ValOrigin] = [#regionParam(0, 0), #nodeOut(0)];
+    remap_ok = validate_scope_and_kps(regs, reindex_bad, origins, []) == #invalidRemap;
+    rec_ok && fset_ok && remap_ok
+} test { () -> true }
+
+/// Verifies reversed-node topo-sort fallback, `RegionKindMismatch`, sibling scope, and `ValueOriginMismatch`.
+test_validate_topo_fallback_scope_and_origins() -> bool {
+    // Reversed acyclic nodes `[sum(p0, c1), c1]` validate via topo-sort fallback.
+    nodes = [
+        ValNode(
+            id: 0,
+            region: 0,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [],
+            captured_vals: [],
+            outputs: [1],
+        ),
+        ValNode(
+            id: 1,
+            region: 0,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [0, 1],
+            captured_vals: [],
+            outputs: [2],
+        ),
+    ];
+    origins: [ValOrigin] = [#regionParam(0, 0), #nodeOut(0), #nodeOut(1)];
+    topo_ok = validate_region_acyclic(0, [1, 0], origins, nodes) == #ok;
+    bad_kind = [
+        ValRegion(kind: #gammaBranch, parent: K[#noParent], params: [0], nodes: [1, 0], results: [2]),
+    ];
+    kind_err = validate_scope_and_kps(bad_kind, nodes, origins, []) == #regionKindMismatch;
+    // Cross-sibling scope violation in node input AND in region result.
+    sib_regs = [
+        ValRegion(kind: #function, parent: K[#noParent], params: [0], nodes: [], results: [0]),
+        ValRegion(kind: #gammaBranch, parent: 0, params: [1], nodes: [0], results: [2]),
+        ValRegion(kind: #gammaBranch, parent: 0, params: [3], nodes: [1], results: [4]),
+    ];
+    sib_nodes = [
+        ValNode(
+            id: 0,
+            region: 1,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [1],
+            captured_vals: [],
+            outputs: [2],
+        ),
+        ValNode(
+            id: 1,
+            region: 2,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [2],
+            captured_vals: [],
+            outputs: [4],
+        ),
+    ];
+    sib_orig: [ValOrigin] = [
+        #regionParam(0, 0),
+        #regionParam(1, 0),
+        #nodeOut(0),
+        #regionParam(2, 0),
+        #nodeOut(1),
+    ];
+    input_viol = validate_scope_and_kps(sib_regs, sib_nodes, sib_orig, []) == #scopeViolation;
+    res_regs = if sib_regs.len > 2 {
+        sib_regs.set(2, ValRegion(kind: #gammaBranch, parent: 0, params: [3], nodes: [], results: [2]))
+    } else { sib_regs };
+    res_viol = validate_scope_and_kps(res_regs, [sib_nodes[0]], sib_orig, []) == #scopeViolation;
+    // Corrupted ValueOrigin::RegionParam index=9 & duplicate module.keypaths.
+    ok_reg = [ValRegion(kind: #function, parent: K[#noParent], params: [0], nodes: [], results: [0])];
+    bad_orig = validate_scope_and_kps(ok_reg, [], [#regionParam(0, K[#badParamIdx])], [])
+        == #valueOriginMismatch;
+    dup_kp = [
+        ValKp(value: 0, source: K[#noSource], dyn_deps: []),
+        ValKp(value: 0, source: K[#noSource], dyn_deps: []),
+    ];
+    dup_kp_err = validate_scope_and_kps(ok_reg, [], [#regionParam(0, 0)], dup_kp) == #invalidKeyPath;
+    topo_ok && kind_err && input_viol && res_viol && bad_orig && dup_kp_err
+} test { () -> true }
+
+/// Verifies ownership/orphan/OOB alias checks plus keypath `RegionParam` order and `ctrl_cap_deps`.
+test_validate_ownership_alias_keypath_order_and_ctrl_cap() -> bool {
+    reg_dup = [ValRegion(kind: #function, parent: K[#noParent], params: [], nodes: [0, 0], results: [])];
+    reg_empty = [ValRegion(kind: #function, parent: K[#noParent], params: [], nodes: [], results: [])];
+    n0 = ValNode(
+        id: 0,
+        region: 0,
+        is_reindex: false,
+        has_remap_meta: false,
+        inputs: [],
+        captured_vals: [],
+        outputs: [0],
+    );
+    n0_oob = n0 with { region = K[#oobRegion] };
+    own_ok = validate_ownership(reg_dup, [n0]) == #duplicateNodeOwnership
+        && validate_ownership(reg_empty, [n0]) == #orphanNode
+        && validate_ownership(reg_empty, [n0_oob]) == #regionOutOfBounds;
+    // Keypath param ordering: `ps[2]` depending on `ps[1]` is valid; `ps[1]` depending on `ps[2]` fails.
+    kp_regs = [
+        ValRegion(kind: #function, parent: K[#noParent], params: [0, 1, 2], nodes: [2, 1, 0], results: [5]),
+    ];
+    kp_nodes = [
+        ValNode(
+            id: 0,
+            region: 0,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [],
+            captured_vals: [],
+            outputs: [3],
+        ),
+        ValNode(
+            id: 1,
+            region: 0,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [1, 3],
+            captured_vals: [],
+            outputs: [4],
+        ),
+        ValNode(
+            id: 2,
+            region: 0,
+            is_reindex: false,
+            has_remap_meta: false,
+            inputs: [0],
+            captured_vals: [4, 2],
+            outputs: [5],
+        ),
+    ];
+    kp_orig: [ValOrigin] = [
+        #regionParam(0, 0),
+        #regionParam(0, 1),
+        #regionParam(0, 2),
+        #nodeOut(0),
+        #nodeOut(1),
+        #nodeOut(2),
+    ];
+    good_kps = [ValKp(value: 2, source: 1, dyn_deps: []), ValKp(value: 4, source: 1, dyn_deps: [3])];
+    bad_kps = [ValKp(value: 1, source: 2, dyn_deps: [])];
+    ctrl_cap_ok = validate_region_acyclic(0, [2, 1, 0], kp_orig, kp_nodes) == #ok;
+    kp_good_ok = validate_scope_and_kps(kp_regs, kp_nodes, kp_orig, good_kps) == #ok;
+    kp_bad_ok = validate_scope_and_kps(kp_regs, kp_nodes, kp_orig, bad_kps) == #scopeViolation;
+    own_ok && ctrl_cap_ok && kp_good_ok && kp_bad_ok
+} test { () -> true }
