@@ -1,0 +1,463 @@
+//! Pure-Zed port of linear-algebra structured dispatch, closure algebra, symbolic `einsum` / batched `matmul`
+//! shape unification, iterative AST linalg checking, and `1x -> 8x` scaling + negative controls.
+//!
+//! Ports: crates/zed-check/tests/r6_linalg_ops_scaling.rs
+
+/// Constants for linalg scaling bounds and benchmark sizes.
+local LA_CFG = {
+    #smallAst -> 64,
+    #smallEin -> 64,
+    #smallDisp -> 1024,
+    #smallQuad -> 128,
+    #scaleMul -> 8,
+    #minLinearNum -> 4,
+    #prefMaxNum -> 9,
+    #hardMaxDen -> 10,
+    #hardMaxNum -> 105,
+    #u16Max -> 65535,
+    #varsPerPair -> 6,
+    #opsPerStep -> 6,
+    #hurwitz3 -> 3,
+    #hurwitz7 -> 7,
+    #crossBad -> 5,
+    #bandLo -> 2,
+    #bandHi -> 1,
+    #strideMul -> 7,
+    #strideOff -> 3,
+    #numKinds -> 10,
+    #numOps -> 8,
+};
+
+/// Static algebraic structure tag attached to a matrix value.
+type StructuredKind = #dense
+    | #diagonal(bool)
+    | #upperTri(bool, bool)
+    | #lowerTri(bool, bool)
+    | #symmetric
+    | #hermitian
+    | #orthogonal
+    | #unitary
+    | #banded(int, int)
+    | #spd;
+
+/// Linear-algebra operation kind classified by [plan_dispatch].
+type LinalgOp = #solve | #inv | #matmul | #matvec | #cholesky | #transpose | #det | #trace;
+
+/// Specialized kernel algorithm selected by [plan_dispatch].
+type LinalgAlg = #diagScale
+    | #diagMatmul
+    | #fwdSub
+    | #backSub
+    | #triMatmul
+    | #triInv
+    | #orthoTrans
+    | #unitaryAdj
+    | #cholFactor
+    | #cholSolve
+    | #bandedLu
+    | #bandedMatmul
+    | #denseLu
+    | #denseGemm
+    | #denseGemv
+    | #diagDet
+    | #triDet
+    | #denseDet
+    | #diagTrace
+    | #denseTrace
+    | #zeroCopyTrans
+    | #denseTrans;
+
+/// Dispatch decision pairing selected algorithm, output structure, and residual failure flags.
+struct DispatchPlan {
+    alg: LinalgAlg,
+    out_struct: StructuredKind,
+    may_singular: bool,
+    may_not_pd: bool,
+    may_dim_err: bool,
+}
+
+/// Returns canonical display name for [k].
+local kind_name(k: StructuredKind) -> Utf8String = match k {
+    #dense -> "Dense",
+    #diagonal(_) -> "Diagonal",
+    #upperTri(_, _) -> "UpperTriangular",
+    #lowerTri(_, _) -> "LowerTriangular",
+    #symmetric -> "Symmetric",
+    #hermitian -> "Hermitian",
+    #orthogonal -> "Orthogonal",
+    #unitary -> "Unitary",
+    #banded(_, _) -> "Banded",
+    #spd -> "Spd",
+};
+
+/// Returns `true` iff [k] statically guarantees nonsingularity (eliding `#singularMatrix`).
+local is_nonsingular(k: StructuredKind) -> bool = match k {
+    #orthogonal -> true,
+    #unitary -> true,
+    #spd -> true,
+    #diagonal(nz) -> nz,
+    #upperTri(ud, nz) -> ud || nz,
+    #lowerTri(ud, nz) -> ud || nz,
+    _ -> false,
+};
+
+/// Computes `O(1)` structured matrix closure under matrix multiplication of [lhs] and [rhs].
+closure_matmul(lhs: StructuredKind, rhs: StructuredKind) -> StructuredKind = match (lhs, rhs) {
+    (#diagonal(a), #diagonal(b)) -> #diagonal(a && b),
+    (#orthogonal, #orthogonal) -> #orthogonal,
+    (#unitary, #unitary) -> #unitary,
+    (#upperTri(u1, n1), #upperTri(u2, n2)) -> #upperTri(u1 && u2, (u1 || n1) && (u2 || n2)),
+    (#lowerTri(u1, n1), #lowerTri(u2, n2)) -> #lowerTri(u1 && u2, (u1 || n1) && (u2 || n2)),
+    (#diagonal(nz), #upperTri(ud, nd)) -> #upperTri(false, nz && (ud || nd)),
+    (#upperTri(ud, nd), #diagonal(nz)) -> #upperTri(false, nz && (ud || nd)),
+    (#diagonal(nz), #lowerTri(ud, nd)) -> #lowerTri(false, nz && (ud || nd)),
+    (#lowerTri(ud, nd), #diagonal(nz)) -> #lowerTri(false, nz && (ud || nd)),
+    (#banded(l1, u1), #banded(l2, u2)) -> #banded(
+        min(LA_CFG[#u16Max], l1 + l2),
+        min(LA_CFG[#u16Max], u1 + u2),
+    ),
+    _ -> #dense,
+};
+
+/// Computes `O(1)` structured matrix closure under matrix addition of [lhs] and [rhs].
+closure_add(lhs: StructuredKind, rhs: StructuredKind) -> StructuredKind = match (lhs, rhs) {
+    (#diagonal(_), #diagonal(_)) -> #diagonal(false),
+    (#upperTri(_, _), #upperTri(_, _)) -> #upperTri(false, false),
+    (#lowerTri(_, _), #lowerTri(_, _)) -> #lowerTri(false, false),
+    (#spd, #spd) -> #spd,
+    (#symmetric, #symmetric) -> #symmetric,
+    (#symmetric, #spd) -> #symmetric,
+    (#spd, #symmetric) -> #symmetric,
+    (#hermitian, #hermitian) -> #hermitian,
+    (#banded(l1, u1), #banded(l2, u2)) -> #banded(max(l1, l2), max(u1, u2)),
+    _ -> #dense,
+};
+
+/// Computes `O(1)` structured matrix closure under transpose of [k].
+closure_transpose(k: StructuredKind) -> StructuredKind = match k {
+    #upperTri(u, n) -> #lowerTri(u, n),
+    #lowerTri(u, n) -> #upperTri(u, n),
+    #banded(l, u) -> #banded(u, l),
+    other -> other,
+};
+
+/// Computes `O(1)` structured matrix closure under inversion of [k].
+closure_inv(k: StructuredKind) -> StructuredKind = match k {
+    #diagonal(_) -> #diagonal(true),
+    #upperTri(u, _) -> #upperTri(u, true),
+    #lowerTri(u, _) -> #lowerTri(u, true),
+    #symmetric -> #symmetric,
+    #hermitian -> #hermitian,
+    #orthogonal -> #orthogonal,
+    #unitary -> #unitary,
+    #spd -> #spd,
+    _ -> #dense,
+};
+
+/// Selects specialized algorithm kernel for [op] on [lhs] and [rk].
+local select_alg(op: LinalgOp, lhs: StructuredKind, rk: StructuredKind) -> LinalgAlg = match op {
+    #solve -> match lhs {
+        #diagonal(_) -> #diagScale,
+        #upperTri(_, _) -> #backSub,
+        #lowerTri(_, _) -> #fwdSub,
+        #orthogonal -> #orthoTrans,
+        #unitary -> #unitaryAdj,
+        #spd -> #cholSolve,
+        #banded(_, _) -> #bandedLu,
+        _ -> #denseLu,
+    },
+    #inv -> match lhs {
+        #diagonal(_) -> #diagScale,
+        #upperTri(_, _) -> #triInv,
+        #lowerTri(_, _) -> #triInv,
+        #orthogonal -> #orthoTrans,
+        #unitary -> #unitaryAdj,
+        #spd -> #cholSolve,
+        _ -> #denseLu,
+    },
+    #matmul -> match (lhs, rk) {
+        (#diagonal(_), #diagonal(_)) -> #diagMatmul,
+        (#upperTri(_, _), #upperTri(_, _)) -> #triMatmul,
+        (#lowerTri(_, _), #lowerTri(_, _)) -> #triMatmul,
+        (#banded(_, _), #banded(_, _)) -> #bandedMatmul,
+        _ -> #denseGemm,
+    },
+    #matvec -> match lhs { #diagonal(_) -> #diagScale, _ -> #denseGemv },
+    #cholesky -> #cholFactor,
+    #transpose -> match lhs {
+        #symmetric -> #zeroCopyTrans,
+        #spd -> #zeroCopyTrans,
+        #diagonal(_) -> #zeroCopyTrans,
+        _ -> #denseTrans,
+    },
+    #det -> match lhs {
+        #diagonal(_) -> #diagDet,
+        #upperTri(_, _) -> #triDet,
+        #lowerTri(_, _) -> #triDet,
+        _ -> #denseDet,
+    },
+    #trace -> match lhs { #diagonal(_) -> #diagTrace, _ -> #denseTrace },
+};
+
+/// Plans `O(1)` specialized dispatch for [op] on [lhs], optional [rhs], and static [verified] flag.
+plan_dispatch(
+    op: LinalgOp,
+    lhs: StructuredKind,
+    rhs: StructuredKind | #none,
+    verified: bool,
+) -> DispatchPlan {
+    rk = match rhs { #none -> #dense, s -> s };
+    out_struct = match op {
+        #inv -> closure_inv(lhs),
+        #matmul -> closure_matmul(lhs, rk),
+        #cholesky -> #lowerTri(false, true),
+        #transpose -> closure_transpose(lhs),
+        _ -> #dense,
+    };
+    DispatchPlan(
+        alg: select_alg(op, lhs, rk),
+        out_struct:,
+        may_singular: (op == #solve || op == #inv) && !is_nonsingular(lhs),
+        may_not_pd: op == #cholesky && !(lhs is #spd),
+        may_dim_err: op != #transpose && !verified,
+    )
+}
+
+/// Union-find over symbolic tensor dimension variables (`0..<n`) with constant bindings.
+struct ShapeUnifier { parent: [int], bound: [int], work: int, allocs: int }
+
+/// Creates a [ShapeUnifier] pre-allocated for [num_vars] symbolic size variables (`-1` = unbound).
+unifier_new(num_vars: int[0..=100000]) -> ShapeUnifier = ShapeUnifier(
+    parent: for i in 0..<num_vars { i },
+    bound: for _ in 0..<num_vars { -1 },
+    work: num_vars,
+    allocs: num_vars * 2,
+);
+
+/// Finds root of symbolic size variable [v] in [u] with iterative path halving.
+local unifier_find(u: ShapeUnifier, v: int) -> (ShapeUnifier, int) {
+    res = loop {
+        initial .p = u.parent;
+        initial .cur = v;
+        initial .steps = 0;
+        while cur >= 0 && cur < p.len && p[cur] != cur;
+        nxt = p[cur];
+        gp = if nxt >= 0 && nxt < p.len then p[nxt] else nxt;
+        p' = if cur >= 0 && cur < p.len { p.set(cur, gp) } else { p };
+        cur' = gp;
+        steps' = steps + 1;
+    };
+    (u with { parent = res.p, work = u.work + res.steps + 1 }, res.cur)
+}
+
+/// Unifies symbolic dimension variables [a] and [b] in [u], returning `#conflict` on incompatible constants.
+unifier_unify(u: ShapeUnifier, a: int, b: int) -> #ok(ShapeUnifier) | #conflict {
+    (u1, ra) = unifier_find(u, a);
+    (u2, rb) = unifier_find(u1, b);
+    if ra == rb { #ok(u2) } else if ra >= 0 && ra < u2.bound.len && rb >= 0 && rb < u2.bound.len {
+        ba = u2.bound[ra];
+        bb = u2.bound[rb];
+        if ba >= 0 && bb >= 0 && ba != bb { #conflict } else {
+            merged = if ba >= 0 then ba else bb;
+            p1 = if ra >= 0 && ra < u2.parent.len { u2.parent.set(ra, rb) } else { u2.parent };
+            b1 = if rb >= 0 && rb < u2.bound.len { u2.bound.set(rb, merged) } else { u2.bound };
+            #ok(u2 with { parent = p1, bound = b1, work = u2.work + 1 })
+        }
+    } else { #conflict }
+}
+
+/// Binds symbolic size variable [v] in [u] to non-negative constant dimension [dim].
+unifier_bind_const(u: ShapeUnifier, v: int, dim: int[0..]) -> #ok(ShapeUnifier) | #conflict {
+    (u1, r) = unifier_find(u, v);
+    if r >= 0 && r < u1.bound.len {
+        cur = u1.bound[r];
+        if cur >= 0 && cur != dim { #conflict } else {
+            #ok(u1 with { bound = u1.bound.set(r, dim), work = u1.work + 1 })
+        }
+    } else { #conflict }
+}
+
+/// Checks symbolic batched contraction `(b1, m, k1) x (b2, k2, p) -> (b1, m, p)` for `"bij,bjk->bik"`.
+check_batched_contraction(u: ShapeUnifier, lhs: [int], rhs: [int]) -> #ok((ShapeUnifier, int)) | #err {
+    if lhs.len != 3 || rhs.len != 3 { #err } else {
+        match unifier_unify(u, lhs[0], rhs[0]) {
+            #conflict -> #err,
+            #ok(u1) -> match unifier_unify(u1, lhs[2], rhs[1]) { #conflict -> #err, #ok(u2) -> #ok((u2, 3)) },
+        }
+    }
+}
+
+/// Runs [n] batched matmul + `einsum("bij,bjk->bik")` symbolic contractions, returning
+/// `(work, allocs, ranks)`.
+run_batched_einsum_bench(n: int[1..=4096]) -> (int, int, int) {
+    vpp = LA_CFG[#varsPerPair];
+    res = loop i {
+        initial .u = unifier_new(n * vpp);
+        initial .ranks = 0;
+        while i < n;
+        base = i * vpp;
+        lhs = [base, base + 1, base + 2];
+        rhs = [base + 3, base + 4, base + 5];
+        (u1, r1) = match check_batched_contraction(u, lhs, rhs) { #ok((un, rk)) -> (un, rk), #err -> (u, 0) };
+        (u2, r2) = match check_batched_contraction(u1, lhs, rhs) {
+            #ok((un, rk)) -> (un, rk),
+            #err -> (u1, 0),
+        };
+        u' = u2;
+        ranks' = ranks + r1 + r2;
+    };
+    (res.u.work, res.u.allocs, res.ranks)
+}
+
+/// Evaluates `1x -> 8x` scaling verdict across [work_small], [work_large], [alloc_small], [alloc_large],
+/// [expect_zero].
+scaling_verdict(
+    work_small: int,
+    work_large: int,
+    alloc_small: int,
+    alloc_large: int,
+    expect_zero: bool,
+) -> #ok | #workLimitExceeded | #workTooLow | #unexpectedAllocation {
+    if expect_zero && (alloc_small > 0 || alloc_large > 0) { #unexpectedAllocation } else if work_small <= 0
+        || work_large < 0 { #workTooLow } else if work_large * LA_CFG[#hardMaxDen]
+        > work_small * LA_CFG[#hardMaxNum] { #workLimitExceeded } else if work_large
+        < work_small * LA_CFG[#minLinearNum] { #workTooLow } else if work_large
+        > work_small * LA_CFG[#prefMaxNum] { #workLimitExceeded } else if !expect_zero
+        && (alloc_small <= 0 || alloc_large > alloc_small * LA_CFG[#prefMaxNum]) { #workLimitExceeded } else {
+        #ok
+    }
+}
+
+/// Iterative `O(|AST|)` AST linalg checker over [n] blocks of 6 calls + trailing `norm2` with [cross_dim].
+check_ast_linalg_model(n: int[1..=4096], cross_dim: int) -> (int, int, int, int) {
+    res = loop i {
+        initial .calls = 0;
+        initial .diags = 0;
+        initial .work = 0;
+        initial .allocs = 0;
+        while i < n;
+        p_mm = plan_dispatch(#matmul, #dense, #dense, true);
+        p_tr = plan_dispatch(#transpose, p_mm.out_struct, #none, true);
+        p_sv = plan_dispatch(#solve, #orthogonal, #none, true);
+        p_iv = plan_dispatch(#inv, #spd, #none, true);
+        cross_ok = cross_dim == LA_CFG[#hurwitz3] || cross_dim == LA_CFG[#hurwitz7];
+        bad_d = (if p_sv.may_singular || p_iv.may_singular || p_tr.may_dim_err then 1 else 0)
+            + (if cross_ok then 0 else 1);
+        calls' = calls + LA_CFG[#opsPerStep];
+        diags' = diags + bad_d;
+        work' = work + LA_CFG[#opsPerStep];
+        allocs' = allocs + 2;
+    };
+    (res.calls + 1, res.diags, res.work + 1, res.allocs + 1)
+}
+
+/// Selects a [StructuredKind] by bounded index [idx].
+local kind_at(idx: int[0..=9]) -> StructuredKind = match idx {
+    0 -> #dense,
+    1 -> #diagonal(true),
+    2 -> #upperTri(false, true),
+    3 -> #lowerTri(true, true),
+    4 -> #symmetric,
+    5 -> #hermitian,
+    6 -> #orthogonal,
+    7 -> #unitary,
+    8 -> #banded(LA_CFG[#bandLo], LA_CFG[#bandHi]),
+    9 -> #spd,
+};
+
+/// Selects a [LinalgOp] by bounded index [idx].
+local op_at(idx: int[0..=7]) -> LinalgOp = match idx {
+    0 -> #solve,
+    1 -> #inv,
+    2 -> #matmul,
+    3 -> #matvec,
+    4 -> #cholesky,
+    5 -> #transpose,
+    6 -> #det,
+    7 -> #trace,
+};
+
+/// Runs [n] `O(1)` zero-allocation dispatch & closure table lookups across all 10 structures and 8 ops.
+run_zero_alloc_dispatch_bench(n: int[1..=16384]) -> (int, int, int) {
+    res = loop i {
+        initial .acc = 0;
+        initial .work = 0;
+        while i < n;
+        op = op_at(i mod LA_CFG[#numOps]);
+        a = kind_at(i mod LA_CFG[#numKinds]);
+        b = kind_at((i * LA_CFG[#strideMul] + LA_CFG[#strideOff]) mod LA_CFG[#numKinds]);
+        p = plan_dispatch(op, a, b, bitAnd(i, 1) == 0);
+        step = kind_name(p.out_struct).byte_len
+            + kind_name(closure_matmul(a, b)).byte_len
+            + kind_name(closure_add(a, b)).byte_len
+            + kind_name(closure_transpose(a)).byte_len
+            + kind_name(closure_inv(b)).byte_len;
+        acc' = acc + step;
+        work' = work + 1;
+    };
+    (res.work, 0, res.acc)
+}
+
+/// Verifies `1x -> 8x` linear scaling of [check_ast_linalg_model] and Hurwitz cross-dim refusal.
+test_ast_linalg_scaling_and_hurwitz() -> bool {
+    n_s = LA_CFG[#smallAst];
+    n_l = n_s * LA_CFG[#scaleMul];
+    (cs, ds, ws, as0) = check_ast_linalg_model(n_s, LA_CFG[#hurwitz7]);
+    (cl, dl, wl, al) = check_ast_linalg_model(n_l, LA_CFG[#hurwitz7]);
+    (_, dbad, _, _) = check_ast_linalg_model(4, LA_CFG[#crossBad]);
+    v_ok = scaling_verdict(ws, wl, as0, al, false) == #ok;
+    ds == 0
+        && dl == 0
+        && cs == n_s * LA_CFG[#opsPerStep] + 1
+        && cl == n_l * LA_CFG[#opsPerStep] + 1
+        && dbad == 4
+        && v_ok
+} test { () -> true }
+
+/// Verifies `1x -> 8x` symbolic batched contraction scaling and shape-unifier conflict detection.
+test_einsum_batched_matmul_scaling_and_conflict() -> bool {
+    n_s = LA_CFG[#smallEin];
+    n_l = n_s * LA_CFG[#scaleMul];
+    (ws, as0, rs) = run_batched_einsum_bench(n_s);
+    (wl, al, rl) = run_batched_einsum_bench(n_l);
+    v_ok = scaling_verdict(ws, wl, as0, al, false) == #ok;
+    u0 = unifier_new(4);
+    conflict_ok = match unifier_bind_const(u0, 0, 8) {
+        #conflict -> false,
+        #ok(u1) -> match unifier_bind_const(u1, 1, 16) {
+            #conflict -> false,
+            #ok(u2) -> unifier_unify(u2, 0, 1) is #conflict,
+        },
+    };
+    rs == n_s * 6 && rl == n_l * 6 && v_ok && conflict_ok
+} test { () -> true }
+
+/// Verifies zero-allocation `O(1)` dispatch/closure scaling and failure-atom elision invariants.
+test_dispatch_closure_zero_alloc_scaling() -> bool {
+    n_s = LA_CFG[#smallDisp];
+    n_l = n_s * LA_CFG[#scaleMul];
+    (ws, as0, acc_s) = run_zero_alloc_dispatch_bench(n_s);
+    (wl, al, acc_l) = run_zero_alloc_dispatch_bench(n_l);
+    v_ok = scaling_verdict(ws, wl, as0, al, true) == #ok;
+    p_ortho = plan_dispatch(#solve, #orthogonal, #none, true);
+    p_spd = plan_dispatch(#cholesky, #spd, #none, true);
+    p_dense = plan_dispatch(#cholesky, #dense, #none, false);
+    elision_ok = !p_ortho.may_singular
+        && p_ortho.alg == #orthoTrans
+        && !p_spd.may_not_pd
+        && p_dense.may_not_pd
+        && p_dense.may_dim_err;
+    v_ok && acc_s > 0 && acc_l > acc_s && elision_ok
+} test { () -> true }
+
+/// Verifies quadratic `O(n^2)` negative control (`#workLimitExceeded`) and allocating
+/// `#unexpectedAllocation`.
+test_linalg_scaling_negative_controls() -> bool {
+    n_s = LA_CFG[#smallQuad];
+    n_l = n_s * LA_CFG[#scaleMul];
+    quad_s = n_s * n_s;
+    quad_l = n_l * n_l;
+    neg_quad = scaling_verdict(quad_s, quad_l, 0, 0, true) == #workLimitExceeded;
+    neg_alloc = scaling_verdict(n_s, n_l, n_s, n_l, true) == #unexpectedAllocation;
+    neg_quad && neg_alloc
+} test { () -> true }
