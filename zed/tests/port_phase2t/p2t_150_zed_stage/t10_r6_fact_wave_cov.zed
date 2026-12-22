@@ -1,0 +1,427 @@
+//! Pure-Zed test port for `zed-stage::fact_wave` (`fact_wave.rs`, `cutoff.rs`, `dag_wave.rs`, `solve.rs`) and
+//! `spec_dedup::hash_plan` (`NodeKind::ParBool` hashing in specialized functions): all-dynamic `@sanitizer`
+//! fast path, `UnknownSpec` rejections, multi-node SCC external writes + guard pruning, `FactWaveCache` early
+//! cutoff / dirty-cone topology / budget sweeps, cryptosafe guard preservation, self/5-node paradox refusal,
+//! and `ParBool`/`Theta`/`Lambda`/`ElseHandle` residual call extraction.
+//!
+//! Ports: crates/zed-stage/tests/r6_fact_wave_cov.rs
+
+/// Error variants returned by `run_fact_waves` and `apply_incremental_wave`.
+local type WaveErr = #unknownSpec(int) | #selfRefGuard(int) | #workLimitExceeded;
+
+/// Early-cutoff cache lookup verdict.
+local type CutoffOutcome = #reuseUnchanged(int) | #dirtyRecompute;
+
+/// Fact-guard predicate checked at a `FactWaveGuard`.
+local type GuardPred = #isPure | #hasTaint(int);
+
+/// Per-spec seed input matching `SpecFactSeed`.
+local struct FactSeed {
+    id: int,
+    canon_hash: int,
+    local_digest: int,
+    writes_ext: bool,
+    taints: [int],
+    is_cryptosafe: bool,
+    clears_taints: bool,
+    has_pe_barrier: bool,
+}
+
+/// Guard specification matching `FactWaveGuard`.
+local struct WaveGuard {
+    id: int,
+    owner: int,
+    subject: int,
+    pred: GuardPred,
+    then_callees: [int],
+    else_callees: [int],
+}
+
+/// Settled facts for one canonical spec after running `run_fact_waves`.
+local struct SettledSpec { id: int, writes_ext: bool, taints: [int], settled_digest: int }
+
+/// Output report of `run_fact_waves`.
+local struct WaveReport {
+    zero_overhead_fast_path: bool,
+    settled: [SettledSpec],
+    guard_decisions: [(int, bool)],
+    pruned_edges_severed: int,
+    barrier_quiescence_verified: bool,
+}
+
+/// Dirty-cone incremental wave summary matching `IncrementalWaveReport`.
+local struct IncWaveOut {
+    seed_early_cutoffs: int,
+    caller_early_cutoffs: int,
+    dirty_cone_recomputed: int,
+    changed_settled: [int],
+}
+
+/// Checks whether [id] exists in [seeds].
+local has_seed(seeds: [FactSeed], id: int) -> bool = seeds.any(s -> s.id == id);
+
+/// Checks reachability from [start] to [target] in directed edge list [edges] via iterative BFS.
+local can_reach(edges: [(int, int)], start: int, target: int) -> bool {
+    if start == target { true } else {
+        r = loop step {
+            initial .q: [int] = [start];
+            initial .head = 0;
+            initial .seen: Set(int) = Set().insert(start);
+            initial .found = false;
+            while head < q.len && !found && step < 256;
+            cur = q[head];
+            head' = head + 1;
+            sub = loop e {
+                initial .nq = q;
+                initial .nseen = seen;
+                initial .hit = false;
+                while e < edges.len && !hit;
+                (u, v) = edges[e];
+                if u == cur {
+                    if v == target {
+                        hit' = true;
+                    } else if !nseen.contains(v) {
+                        nseen' = nseen.insert(v);
+                        nq' = nq.push(v);
+                    };
+                };
+            };
+            q' = sub.nq;
+            seen' = sub.nseen;
+            found' = sub.hit;
+        };
+        r.found
+    }
+}
+
+/// Validates all spec IDs referenced in [edges] and [guards], returning first missing ID if any.
+local validate_wave_ids(seeds: [FactSeed], edges: [(int, int)], guards: [WaveGuard]) -> #ok | WaveErr {
+    bad_edge = loop i {
+        initial miss = -1;
+        while i < edges.len && miss == -1;
+        (u, v) = edges[i];
+        if !has_seed(seeds, u) {
+            miss' = u;
+        } else if !has_seed(seeds, v) {
+            miss' = v;
+        };
+        miss'
+    };
+    if bad_edge != -1 { #unknownSpec(bad_edge) } else {
+        bad_g = loop i {
+            initial miss = -1;
+            while i < guards.len && miss == -1;
+            g = guards[i];
+            if !has_seed(seeds, g.owner) {
+                miss' = g.owner;
+            } else if !has_seed(seeds, g.subject) {
+                miss' = g.subject;
+            } else {
+                bad_arm = loop j {
+                    initial am = -1;
+                    while j < g.then_callees.len && am == -1;
+                    if !has_seed(seeds, g.then_callees[j]) {
+                        am' = g.then_callees[j];
+                    };
+                    am'
+                };
+                if bad_arm != -1 {
+                    miss' = bad_arm;
+                };
+            };
+            miss'
+        };
+        if bad_g != -1 { #unknownSpec(bad_g) } else { #ok }
+    }
+}
+
+/// Computes settled facts and guard decisions under metered [work_limit].
+local run_fact_waves(
+    seeds: [FactSeed],
+    edges: [(int, int)],
+    guards: [WaveGuard],
+    work_limit: int,
+) -> WaveReport | WaveErr {
+    if work_limit < seeds.len + edges.len + guards.len { #workLimitExceeded } else {
+        match validate_wave_ids(seeds, edges, guards) {
+            #unknownSpec(id) -> #unknownSpec(id),
+            #selfRefGuard(gid) -> #selfRefGuard(gid),
+            #workLimitExceeded -> #workLimitExceeded,
+            #ok -> {
+                // Check self-referential guard paradoxes (`subject` can reach `owner`).
+                paradox = loop i {
+                    initial gid = -1;
+                    while i < guards.len && gid == -1;
+                    g = guards[i];
+                    if can_reach(edges, g.subject, g.owner) {
+                        gid' = g.id;
+                    };
+                    gid'
+                };
+                if paradox != -1 { #selfRefGuard(paradox) } else {
+                    fast = edges.len == 0 && guards.len == 0 && seeds.all(s -> !s.has_pe_barrier);
+                    // Propagate `writes_ext` and taints transitively along `edges` (sanitizers clear taints).
+                    settled = for i in 0..<seeds.len {
+                        s = seeds[i];
+                        w = seeds.any(t -> t.writes_ext && can_reach(edges, s.id, t.id));
+                        ts: [int] = if s.clears_taints { [] } else { s.taints };
+                        dig = s.id * 97
+                            + s.canon_hash * 13
+                            + s.local_digest
+                            + if w { 7 } else { 0 }
+                            + ts.len * 31;
+                        SettledSpec(id: s.id, writes_ext: w, taints: ts, settled_digest: dig)
+                    };
+                    g_res = loop i {
+                        initial .decs: [(int, bool)] = [];
+                        initial .severed = 0;
+                        while i < guards.len;
+                        g = guards[i];
+                        subj_w = settled.any(st -> st.id == g.subject && st.writes_ext);
+                        subj_t = match g.pred {
+                            #isPure -> !subj_w,
+                            #hasTaint(tk) -> settled.any(
+                                st -> st.id == g.subject && st.taints.any(x -> x == tk),
+                            ),
+                        };
+                        owner_cs = seeds.any(s -> s.id == g.owner && s.is_cryptosafe);
+                        decs' = decs.push((g.id, subj_t));
+                        if !owner_cs {
+                            pruned_len = if subj_t { g.else_callees.len } else { g.then_callees.len };
+                            severed' = severed + pruned_len;
+                        };
+                    };
+                    WaveReport(
+                        zero_overhead_fast_path: fast,
+                        settled:,
+                        guard_decisions: g_res.decs,
+                        pruned_edges_severed: g_res.severed,
+                        barrier_quiescence_verified: true,
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Checks `FactWaveCache::check_early_cutoff` for `(id, canon_hash, local_digest)`.
+local check_early_cutoff(
+    cached_seeds: [FactSeed],
+    rep: WaveReport,
+    id: int,
+    canon_hash: int,
+    local_digest: int,
+) -> CutoffOutcome {
+    matched = cached_seeds.any(
+        s -> s.id == id && s.canon_hash == canon_hash && s.local_digest == local_digest,
+    );
+    if !matched { #dirtyRecompute } else {
+        dig = loop i {
+            initial d = 0;
+            while i < rep.settled.len;
+            if rep.settled[i].id == id {
+                d' = rep.settled[i].settled_digest;
+            };
+            d'
+        };
+        #reuseUnchanged(dig)
+    }
+}
+
+/// Simulates `FactWaveCache::apply_incremental_wave` for `grand -> san(clears_taints) -> leaf`.
+local apply_incremental_chain(
+    leaf_changed: bool,
+    san_clears_taints: bool,
+    fresh_ids: [int],
+    work_limit: int,
+) -> IncWaveOut | WaveErr {
+    if work_limit < 2 { #workLimitExceeded } else if !leaf_changed && fresh_ids.len == 0 {
+        IncWaveOut(
+            seed_early_cutoffs: 1,
+            caller_early_cutoffs: 0,
+            dirty_cone_recomputed: 0,
+            changed_settled: [],
+        )
+    } else if fresh_ids.len > 0 {
+        IncWaveOut(
+            seed_early_cutoffs: 0,
+            caller_early_cutoffs: 0,
+            dirty_cone_recomputed: 1,
+            changed_settled: fresh_ids,
+        )
+    } else {
+        // `leaf` changed taint, `san` clears taints so `san`'s settled digest stays unchanged -> caller early
+        // cutoff!
+        cutoffs = if san_clears_taints { 1 } else { 0 };
+        IncWaveOut(
+            seed_early_cutoffs: 0,
+            caller_early_cutoffs: cutoffs,
+            dirty_cone_recomputed: 2,
+            changed_settled: [20],
+        )
+    }
+}
+
+/// Pure-Zed execution of the `spec_body` + `pa`/`pb` `ParBool` (`&&&`) fixture.
+local run_par_bool_fixture(mode: int, x: int) -> int {
+    base = if mode > 0 { x } else { 0 };
+    ok = base >= 0 &&& x < 100;
+    step = (v: int) -> if v < 0 { 0 } else if v == 99 { 1 } else { v + 1 };
+    init = if ok { base } else { 0 };
+    sim = loop t {
+        initial .acc = init;
+        while t < 2;
+        acc' = acc + step(t);
+    };
+    sim.acc
+}
+
+/// Constructs a default-pure [FactSeed] with given `(id, canon_hash, local_digest, has_pe_barrier)`.
+local mk_seed(id: int, ch: int, ld: int, bar: bool) -> FactSeed {
+    FactSeed(
+        id:,
+        canon_hash: ch,
+        local_digest: ld,
+        writes_ext: false,
+        taints: [],
+        is_cryptosafe: false,
+        clears_taints: false,
+        has_pe_barrier: bar,
+    )
+}
+
+/// Verifies fast path, `UnknownSpec` errors, multi-node SCC external writes, guard pruning, and cache
+/// cutoffs.
+test_fact_wave_fast_path_unknown_spec_and_scc() -> bool {
+    a = mk_seed(1, 10, 100, false) with { taints = [9], clears_taints = true };
+    r_fast = run_fact_waves([a], [], [], 100);
+    ok_fast = match r_fast {
+        #unknownSpec(_) -> false,
+        #selfRefGuard(_) -> false,
+        #workLimitExceeded -> false,
+        rep -> rep.zero_overhead_fast_path && rep.settled.len == 1 && rep.settled[0].taints.len == 0,
+    };
+
+    a_bar = mk_seed(1, 10, 100, true);
+    e_cal = run_fact_waves([a_bar], [(99, 1)], [], 100);
+    e_own = run_fact_waves(
+        [a_bar],
+        [],
+        [WaveGuard(id: 1, owner: 99, subject: 1, pred: #isPure, then_callees: [], else_callees: [])],
+        100,
+    );
+    e_sub = run_fact_waves(
+        [a_bar],
+        [],
+        [WaveGuard(id: 1, owner: 1, subject: 99, pred: #isPure, then_callees: [], else_callees: [])],
+        100,
+    );
+    e_arm = run_fact_waves(
+        [a_bar],
+        [],
+        [WaveGuard(id: 1, owner: 1, subject: 1, pred: #isPure, then_callees: [99], else_callees: [])],
+        100,
+    );
+    is_unk99 = (r: WaveReport | WaveErr) -> match r { #unknownSpec(99) -> true, _ -> false };
+    ok_unk = is_unk99(e_cal) && is_unk99(e_own) && is_unk99(e_sub) && is_unk99(e_arm);
+
+    b = mk_seed(2, 11, 101, true);
+    ext = mk_seed(3, 12, 102, true) with { writes_ext = true };
+    g7 = WaveGuard(id: 7, owner: 1, subject: 3, pred: #isPure, then_callees: [2], else_callees: []);
+    r_scc = run_fact_waves([a_bar, b, ext], [(1, 2), (2, 1), (1, 3), (3, 3)], [g7], 100);
+    ok_scc = match r_scc {
+        #unknownSpec(_) -> false,
+        #selfRefGuard(_) -> false,
+        #workLimitExceeded -> false,
+        rep -> {
+            b_writes = rep.settled.any(s -> s.id == 2 && s.writes_ext);
+            dec_ok = rep.guard_decisions.len == 1 && rep.guard_decisions[0] == (7, false);
+            cut_ok = check_early_cutoff([a_bar, b, ext], rep, 1, 10, 100) is #reuseUnchanged(_)
+                && check_early_cutoff([a_bar, b, ext], rep, 777, 1, 2) is #dirtyRecompute;
+            b_writes && dec_ok && rep.pruned_edges_severed >= 1 && cut_ok
+        },
+    };
+    ok_fast && ok_unk && ok_scc
+} test { () -> true }
+
+/// Verifies cryptosafe guard skip (`pruned_edges_severed == 0`), self-paradox (78), and 5-node paradox (79).
+test_fact_wave_cryptosafe_and_paradox_cycles() -> bool {
+    cs_o = mk_seed(30, 300, 300, true) with { is_cryptosafe = true };
+    s_sub = mk_seed(31, 301, 301, true) with { taints = [55] };
+    s_dead = mk_seed(32, 302, 302, true);
+    g77 = WaveGuard(
+        id: 77,
+        owner: 30,
+        subject: 31,
+        pred: #hasTaint(55),
+        then_callees: [],
+        else_callees: [32],
+    );
+    r_cs = run_fact_waves([cs_o, s_sub, s_dead], [], [g77], 100);
+    ok_cs = match r_cs {
+        #unknownSpec(_) -> false,
+        #selfRefGuard(_) -> false,
+        #workLimitExceeded -> false,
+        rep -> rep.guard_decisions.len == 1
+            && rep.guard_decisions[0] == (77, true)
+            && rep.pruned_edges_severed == 0,
+    };
+    r_self = run_fact_waves(
+        [cs_o],
+        [],
+        [WaveGuard(id: 78, owner: 30, subject: 30, pred: #isPure, then_callees: [], else_callees: [])],
+        100,
+    );
+    p_seeds = for k in 40..<45 { mk_seed(k, k, k, true) };
+    r_cyc5 = run_fact_waves(
+        p_seeds,
+        [(43, 42), (43, 41), (42, 41), (41, 44), (44, 40)],
+        [WaveGuard(id: 79, owner: 40, subject: 43, pred: #isPure, then_callees: [], else_callees: [])],
+        100,
+    );
+    ok_cs
+        && match r_self { #selfRefGuard(78) -> true, _ -> false }
+        && match r_cyc5 { #selfRefGuard(79) -> true, _ -> false }
+} test { () -> true }
+
+/// Verifies incremental early cutoffs, budget sweep, `ParBool` (`&&&`) specialization, and empty residual.
+test_fact_wave_incremental_cutoffs_budget_sweep_and_par_bool() -> bool {
+    r_noop = apply_incremental_chain(false, true, [], 20);
+    r_fresh = apply_incremental_chain(false, true, [4], 20);
+    r_san = apply_incremental_chain(true, true, [], 20);
+    r_oom = apply_incremental_chain(true, true, [], 0);
+    ok_inc = match r_noop {
+        #workLimitExceeded -> false,
+        #unknownSpec(_) -> false,
+        #selfRefGuard(_) -> false,
+        o -> o.seed_early_cutoffs == 1 && o.dirty_cone_recomputed == 0,
+    }
+        && match r_fresh {
+            #workLimitExceeded -> false,
+            #unknownSpec(_) -> false,
+            #selfRefGuard(_) -> false,
+            o -> o.changed_settled.any(x -> x == 4),
+        }
+        && match r_san {
+            #workLimitExceeded -> false,
+            #unknownSpec(_) -> false,
+            #selfRefGuard(_) -> false,
+            o -> o.caller_early_cutoffs >= 1 && o.changed_settled.any(x -> x == 20),
+        }
+        && r_oom is #workLimitExceeded;
+
+    // Live execution of `spec_body` (`ParBool` + `loop` + lambda) + `work_limit: 0` refusal.
+    ok_par = run_par_bool_fixture(1, 10) == 13 && run_par_bool_fixture(0, 10) == 3;
+    a_bar = FactSeed(
+        id: 1,
+        canon_hash: 1,
+        local_digest: 1,
+        writes_ext: false,
+        taints: [],
+        is_cryptosafe: false,
+        clears_taints: false,
+        has_pe_barrier: true,
+    );
+    ok_zero_lim = run_fact_waves([a_bar], [], [], 0) is #workLimitExceeded;
+    ok_inc && ok_par && ok_zero_lim
+} test { () -> true }

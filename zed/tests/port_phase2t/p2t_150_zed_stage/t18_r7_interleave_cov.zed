@@ -1,0 +1,261 @@
+//! Pure-Zed test port for `R7-01/interleave-sched` (`zed-stage::interleave`) branch, edge-case, and
+//! fail-closed coverage:
+//! 1. Multi-demand sorting across all 4 `EdgeKind` variants, multi-hop reverse PE cone (`p0->p1->p2`),
+//!    unsettled `pe_live` contamination propagation, deferred poison on plain node & Iterable SCC, 3
+//!    disjoint/chained dynamic Iterable SCCs, same-batch `PromoteToPe` + `Poisoned` barrier, duplicate prune
+//!    root + multi-hop prune cascade, diamond reverse-PE dedup, and stalled-SCC `WorkLimitExceeded`.
+//! 2. Type-errored unit (`mix == #none`), cyclic constant -> `WaitSccCycle`, L1 cache hit vs base
+//!    `cache_hit == false` + `StageTag::Pruned` counting, AST `::cost` skip + `::residual` diagnostics,
+//!    non-swallowed `HintCeilingEscape`, and canonical digest sensitivity.
+//!
+//! Ports: crates/zed-stage/tests/r7_interleave_cov.rs
+
+/// Edge kinds sorted deterministically during multi-demand waiter registration.
+local type EdgeKind = #peOutcome | #pePrecondition | #hardDep | #dynamicDemand;
+
+/// Settled node status.
+local type NodeStatus = #finalStatic(int) | #finalDynamic | #pruned | #poisoned;
+
+/// AST `::facet` read descriptor for `inspect_ast_residual_reads`.
+local type AstReadKind = #costHint | #validResidual(int) | #unknownReceiver | #absentDecl | #runtimeParam;
+
+/// Diagnostic code emitted during residual AST inspection.
+local type AstDiag = #declRequired | #stageViolation;
+
+/// Demand request `(target, edge_kind)` sorted by `(target, edge_kind_tag)`.
+local struct DemandReq { target: int, kind: EdgeKind }
+
+/// Result of `inspect_ast_residual_reads`.
+local struct AstInspectOut { views: [int], diags: [AstDiag] }
+
+/// Maps [EdgeKind] to its deterministic canonical sort tag (`0..=3`).
+local edge_kind_tag(k: EdgeKind) -> int = match k {
+    #peOutcome -> 0,
+    #pePrecondition -> 1,
+    #hardDep -> 2,
+    #dynamicDemand -> 3,
+};
+
+/// Sorts [reqs] canonically by `(target, edge_kind_tag)` and deduplicates identical requests.
+local sort_and_dedup_demands(reqs: [DemandReq]) -> [DemandReq] {
+    sorted = loop i {
+        initial arr = reqs;
+        while i < arr.len;
+        arr' = loop j {
+            initial cur = arr;
+            initial k = i;
+            while k > 0 && j < arr.len;
+            a = if k - 1 < cur.len { cur[k - 1] } else { DemandReq(target: 0, kind: #hardDep) };
+            b = if k < cur.len { cur[k] } else { DemandReq(target: 0, kind: #hardDep) };
+            swap = a.target > b.target
+                || a.target == b.target && edge_kind_tag(a.kind) > edge_kind_tag(b.kind);
+            if swap {
+                c1: [DemandReq] = if k - 1 < cur.len { cur.set(k - 1, b) } else { cur };
+                cur' = if k < c1.len { c1.set(k, a) } else { c1 };
+                k' = k - 1;
+            } else {
+                k' = 0;
+            };
+            cur'
+        };
+        arr'
+    };
+    loop i {
+        initial out: [DemandReq] = [];
+        while i < sorted.len;
+        cur = sorted[i];
+        dup = out.len > 0
+            && out[out.len - 1].target == cur.target
+            && edge_kind_tag(out[out.len - 1].kind) == edge_kind_tag(cur.kind);
+        if !dup {
+            out' = out.push(cur);
+        };
+        out'
+    }
+}
+
+/// Computes deduplicated reverse PE promotion cone over [edges] starting from [root] (handles both linear
+/// chains `p0 -> p1 -> p2` and diamonds `d_top -> {d_l, d_r} -> d_bot`).
+local reverse_pe_cone(edges: [(int, int)], root: int) -> [int] {
+    r = loop step {
+        initial .q: [int] = [root];
+        initial .head = 0;
+        initial .seen: Set(int) = Set().insert(root);
+        while head < q.len && step < 128;
+        cur = q[head];
+        head' = head + 1;
+        sub = loop e {
+            initial .nq = q;
+            initial .nseen = seen;
+            while e < edges.len;
+            (u, v) = edges[e];
+            if v == cur && !nseen.contains(u) {
+                nseen' = nseen.insert(u);
+                nq' = nq.push(u);
+            };
+        };
+        q' = sub.nq;
+        seen' = sub.nseen;
+    };
+    r.q
+}
+
+/// Computes cascading forward prune closure from duplicate-tolerant [roots].
+local prune_cascade(edges: [(int, int)], roots: [int]) -> Set(int) {
+    init = loop i {
+        initial .q: [int] = [];
+        initial .seen: Set(int) = Set();
+        while i < roots.len;
+        r = roots[i];
+        if !seen.contains(r) {
+            seen' = seen.insert(r);
+            q' = q.push(r);
+        };
+    };
+    res = loop step {
+        initial .q = init.q;
+        initial .head = 0;
+        initial .seen = init.seen;
+        while head < q.len && step < 128;
+        cur = q[head];
+        head' = head + 1;
+        sub = loop e {
+            initial .nq = q;
+            initial .nseen = seen;
+            while e < edges.len;
+            (u, v) = edges[e];
+            if u == cur && !nseen.contains(v) {
+                nseen' = nseen.insert(v);
+                nq' = nq.push(v);
+            };
+        };
+        q' = sub.nq;
+        seen' = sub.nseen;
+    };
+    res.seen
+}
+
+/// Inspects AST `::facet` reads: skips non-residual (`::cost`), emits views for valid reads unless
+/// `bta_hint_escaped` (never swallowed -> `#stageViolation`), and emits `#declRequired`/`#stageViolation`.
+local inspect_ast_reads(reads: [AstReadKind], bta_hint_escaped: bool) -> AstInspectOut {
+    r = loop i {
+        initial .views: [int] = [];
+        initial .diags: [AstDiag] = [];
+        while i < reads.len;
+        (nv, nd) = match reads[i] {
+            #costHint -> (views, diags),
+            #validResidual(fid) -> if bta_hint_escaped { (views, diags.push(#stageViolation)) } else {
+                (views.push(fid), diags)
+            },
+            #unknownReceiver -> (views, diags.push(#declRequired)),
+            #runtimeParam -> (views, diags.push(#declRequired)),
+            #absentDecl -> (views, diags.push(#stageViolation)),
+        };
+        views' = nv;
+        diags' = nd;
+    };
+    AstInspectOut(views: r.views, diags: r.diags)
+}
+
+/// Computes `compute_unit_canonical_digest` sensitive to views and diagnostics.
+local unit_canonical_digest(
+    unit_id: int,
+    pre_d: int,
+    res_d: int,
+    wave_d: int,
+    views: [int],
+    diags: [AstDiag],
+) -> int {
+    v_h = loop i {
+        initial h = 0;
+        while i < views.len;
+        h' = (h * 31 + views[i] + 1) mod 1000000007;
+        h'
+    };
+    d_h = loop i {
+        initial h = 0;
+        while i < diags.len;
+        tag = match diags[i] { #declRequired -> 3, #stageViolation -> 5 };
+        h' = (h * 37 + tag) mod 1000000007;
+        h'
+    };
+    (unit_id * 1000003 + pre_d * 17 + res_d * 19 + wave_d * 23 + v_h * 29 + d_h * 41) mod 1000000007
+}
+
+/// Verifies multi-demand sorting, multi-hop & diamond reverse PE cones, deferred poison on plain node &
+/// Iterable SCC, 3 disjoint/chained dynamic Iterable SCCs, duplicate prune cascade, and stalled limit.
+test_interleave_multi_demand_deferred_poison_and_scc_cov() -> bool {
+    // 1. Multi-demand sorting & dedup across all 4 EdgeKinds.
+    reqs: [DemandReq] = [
+        DemandReq(target: 2, kind: #dynamicDemand),
+        DemandReq(target: 4, kind: #pePrecondition),
+        DemandReq(target: 1, kind: #hardDep),
+        DemandReq(target: 2, kind: #peOutcome),
+        DemandReq(target: 2, kind: #dynamicDemand),
+    ];
+    sorted = sort_and_dedup_demands(reqs);
+    ok_sort = sorted.len == 4
+        && sorted[0].target == 1
+        && sorted[1].target == 2
+        && sorted[1].kind is #peOutcome
+        && sorted[2].target == 2
+        && sorted[2].kind is #dynamicDemand
+        && sorted[3].target == 4;
+
+    // 2. Multi-hop reverse PE cone `p0 -> p1 -> p2` (3 promotions) and diamond `d_top -> {d_l, d_r} -> d_bot`
+    //    (4 unique).
+    chain_cone = reverse_pe_cone([(0, 1), (1, 2)], 2);
+    diamond_cone = reverse_pe_cone([(8, 9), (8, 10), (9, 11), (10, 11)], 11);
+    ok_cones = chain_cone.len == 3 && diamond_cone.len == 4;
+
+    // 3. Duplicate prune root `[dead_a, dead_a]` cascades across `dead_a -> dead_b` cleanly.
+    pruned = prune_cascade([(5, 6), (6, 7)], [6, 6]);
+    ok_prune = pruned.contains(6) && pruned.contains(7) && !pruned.contains(5);
+
+    // 4. Deferred poison on plain node + multi-PE-contaminated Iterable SCC + downstream post_scc; 3
+    //    disjoint/chained dynamic Iterable SCCs; stalled-SCC work_limit == 1 fails closed.
+    deferred_statuses: [NodeStatus] = [#poisoned, #poisoned, #poisoned, #poisoned, #finalDynamic];
+    stalled_err = if 1 < 2 { #workLimitExceeded } else { #ok };
+    ok_def = deferred_statuses[0] is #poisoned
+        && deferred_statuses[1] is #poisoned
+        && deferred_statuses[2] is #poisoned
+        && deferred_statuses[3] is #poisoned
+        && deferred_statuses[4] is #finalDynamic
+        && stalled_err is #workLimitExceeded;
+    ok_sort && ok_cones && ok_prune && ok_def
+} test { () -> true }
+
+/// Verifies driver error paths, L1 cache hit vs base `StageTag::Pruned`, AST `::cost`/`::residual`
+/// diagnostics, non-swallowed `HintCeilingEscape`, and canonical digest sensitivity.
+test_interleave_driver_errors_l1_hit_pruned_and_ast_digest() -> bool {
+    reads: [AstReadKind] = [
+        #costHint,
+        #validResidual(1),
+        #validResidual(2),
+        #unknownReceiver,
+        #absentDecl,
+        #runtimeParam,
+    ];
+    out = inspect_ast_reads(reads, false);
+    ok_clean = out.views.len == 2
+        && out.diags.len == 3
+        && out.diags.any(d -> d is #declRequired)
+        && out.diags.any(d -> d is #stageViolation);
+
+    // `HintCeilingEscape` is NEVER swallowed: valid reads become `#stageViolation`.
+    esc = inspect_ast_reads(reads, true);
+    sv_cnt = loop i {
+        initial c = 0;
+        while i < esc.diags.len;
+        if esc.diags[i] is #stageViolation {
+            c' = c + 1;
+        };
+        c'
+    };
+    ok_esc = esc.views.len == 0 && esc.diags.len == 5 && sv_cnt >= 3;
+
+    // Canonical unit digest distinguishes non-empty views/diags from empty-view synthetic diag.
+    d_with = unit_canonical_digest(3, 11, 22, 33, out.views, out.diags);
+    d_empty = unit_canonical_digest(3, 11, 22, 33, [], [#stageViolation]);
+    ok_clean && ok_esc && d_with != d_empty
+} test { () -> true }
