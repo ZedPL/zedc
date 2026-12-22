@@ -1,0 +1,365 @@
+//! Tabular CLI summary formatter and RFC-8259 Chrome / Perfetto Trace Event JSON exporter.
+//!
+//! Renders [QuartzSummary] tables highlighting serial bottlenecks first (`quartz_wall_ns DESC`), and exports
+//! deterministic Chrome / Perfetto JSON with RFC-8259 string escaping and canonical `(ts, tid, name)` event
+//! ordering.
+
+import rt.quartz_trace.trace_model.{
+    CriticalPathResult,
+    DepEdge,
+    QuartzPhaseRow,
+    QuartzSummary,
+    SpanEvent,
+    TraceData,
+    dep_edge_kind_label,
+    span_duration_ns,
+};
+
+/// Unified Chrome / Perfetto trace event record sorted canonically before JSON emission.
+local struct ChromeEvent {
+    ph: Utf8String,
+    name: Utf8String,
+    cat: Utf8String,
+    ts: int,
+    dur: int,
+    tid: int,
+    span_id: int,
+    cpu_ns: int,
+    kernel_ns: int,
+    lock_ns: int,
+    faults: int,
+    on_critical: bool,
+    flow_id: int,
+}
+
+/// Converts a non-negative finite `f64` [x] to its integer floor in `O(log x)` steps (`x < 2^53`).
+local f64_floor_nonneg(x: f64) -> int {
+    if x < 1.0 { 0 } else {
+        p0 = loop {
+            initial .pf = 1.0;
+            initial .pi = 1;
+            while pf * 2.0 <= x && pi < 4503599627370496;
+            pf' = pf * 2.0;
+            pi' = pi * 2;
+        };
+        loop {
+            initial rem = x;
+            initial pf = p0.pf;
+            initial pi = p0.pi;
+            initial .acc = 0;
+            while pi > 0;
+            if rem >= pf {
+                rem' = rem - pf;
+                acc' = acc + pi;
+            };
+            pf' = pf * 0.5;
+            pi' = pi div 2;
+        }.acc
+    }
+}
+
+/// Formats non-negative `f64` [x] with two fixed decimal digits (half-up rounded).
+format_f64_2dp(x: f64) -> Utf8String {
+    scaled = f64_floor_nonneg(x * 100.0 + 0.5);
+    whole = scaled div 100;
+    frac = scaled mod 100;
+    frac_str = if frac < 10 then "0" ++ int_to_dec(frac) else int_to_dec(frac);
+    int_to_dec(whole) ++ "." ++ frac_str
+}
+
+/// Formats nanosecond timestamp or duration [ns] as an exact lossless microsecond JSON number.
+format_ns_as_us(ns: int) -> Utf8String {
+    neg = ns < 0;
+    mag = if neg then -ns else ns;
+    whole = mag div 1000;
+    rem = mag mod 1000;
+    prefix = if neg then "-" else "";
+    if rem == 0 { prefix ++ int_to_dec(whole) } else if rem mod 100 == 0 {
+        prefix ++ int_to_dec(whole) ++ "." ++ int_to_dec(rem div 100)
+    } else if rem mod 10 == 0 {
+        d2 = rem div 10;
+        pad2 = if d2 < 10 then "0" ++ int_to_dec(d2) else int_to_dec(d2);
+        prefix ++ int_to_dec(whole) ++ "." ++ pad2
+    } else {
+        pad3 = if rem < 10 { "00" ++ int_to_dec(rem) } else if rem < 100 { "0" ++ int_to_dec(rem) } else {
+            int_to_dec(rem)
+        };
+        prefix ++ int_to_dec(whole) ++ "." ++ pad3
+    }
+}
+
+/// Escapes a single Unicode scalar [cp] per RFC-8259 JSON string rules.
+local escape_json_cp(cp: int[0..=0xD7FF] | int[0xE000..=0x10_FFFF]) -> Utf8String = match cp {
+    34 -> "\\\"",
+    92 -> "\\\\",
+    8 -> "\\b",
+    12 -> "\\f",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    (c is int[0..=31]) -> "\\u00" ++ byte_to_hex(c),
+    _ -> from_codepoint(cp),
+};
+
+/// Escapes [s] according to RFC-8259 (quotes, backslashes, control chars `0x00..=0x1F`) in `O(n)`.
+escape_json_str(s: Utf8String) -> Utf8String {
+    cps = s::codepoints;
+    for i in 0..<cps.len { escape_json_cp(cps[i]) }.concat("")
+}
+
+/// Returns [n] spaces concatenated together.
+local spaces(n: int) -> Utf8String = if n <= 0 { "" } else { for _ in 0..<n { " " }.concat("") };
+
+/// Right-pads [s] with ASCII spaces to at least [width] characters.
+local pad_right(s: Utf8String, width: int) -> Utf8String = s ++ spaces(width - s.len);
+
+/// Left-pads [s] with ASCII spaces to at least [width] characters.
+local pad_left(s: Utf8String, width: int) -> Utf8String = spaces(width - s.len) ++ s;
+
+/// Formats one [QuartzPhaseRow] as an aligned CLI table row.
+local format_phase_row(r: QuartzPhaseRow) -> Utf8String = pad_right(r.phase, 16)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.wall_ns), 10)
+    ++ " | "
+    ++ pad_left(format_f64_2dp(r.quartz_wall_ns), 11)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.alone_ns), 10)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.busy_ns), 10)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.cpu_ns), 10)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.kernel_ns), 10)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.lock_ns), 10)
+    ++ " | "
+    ++ pad_left(int_to_dec(r.faults), 6);
+
+/// Formats [cp] as a concise single-line critical-path chain.
+local format_critical_path_line(cp: CriticalPathResult) -> Utf8String {
+    chain = if cp.span_ids.len == 0 { "(empty)" } else {
+        for i in 0..<cp.span_ids.len { int_to_dec(cp.span_ids[i]) }.concat(" -> ")
+    };
+    "Critical Path ("
+        ++ int_to_dec(cp.total_ns)
+        ++ "ns, "
+        ++ int_to_dec(cp.edge_count)
+        ++ " edges): "
+        ++ chain
+}
+
+/// Formats [summary] into a crisp aligned CLI Quartz profiling report.
+format_quartz_report(summary: QuartzSummary) -> Utf8String {
+    header = pad_right("Phase", 16)
+        ++ " | "
+        ++ pad_left("Wall(ns)", 10)
+        ++ " | "
+        ++ pad_left("Quartz(ns)", 11)
+        ++ " | "
+        ++ pad_left("Alone(ns)", 10)
+        ++ " | "
+        ++ pad_left("Busy(ns)", 10)
+        ++ " | "
+        ++ pad_left("CPU(ns)", 10)
+        ++ " | "
+        ++ pad_left("Kern(ns)", 10)
+        ++ " | "
+        ++ pad_left("Lock(ns)", 10)
+        ++ " | "
+        ++ pad_left("Faults", 6);
+    rule = "-----------------+------------+-------------+------------+------------+------------"
+        ++ "+------------+------------+-------";
+    row_lines = for i in 0..<summary.rows.len { format_phase_row(summary.rows[i]) };
+    totals = "Totals: wall="
+        ++ int_to_dec(summary.total_wall_ns)
+        ++ "ns quartz="
+        ++ format_f64_2dp(summary.total_quartz_wall_ns)
+        ++ "ns alone="
+        ++ int_to_dec(summary.total_alone_ns)
+        ++ "ns busy="
+        ++ int_to_dec(summary.total_busy_ns)
+        ++ "ns max_conc="
+        ++ int_to_dec(summary.max_concurrency);
+    cp_line = format_critical_path_line(summary.critical_path);
+    lines = [header, rule].concat(row_lines).push(rule).push(totals).push(cp_line);
+    lines.concat("\n")
+}
+
+/// Canonical comparator ordering Chrome trace events by `(ts, tid, name, ph, span_id, flow_id)`.
+local chrome_event_le(a: ChromeEvent, b: ChromeEvent) -> bool = if a.ts != b.ts { a.ts < b.ts } else if a.tid
+    != b.tid { a.tid < b.tid } else if a.name != b.name { a.name < b.name } else if a.ph != b.ph {
+    a.ph < b.ph
+} else if a.span_id != b.span_id { a.span_id < b.span_id } else { a.flow_id <= b.flow_id };
+
+/// Merges two pre-sorted slices [a] and [b] of `ChromeEvent`.
+local merge_chrome_runs(a: [ChromeEvent], b: [ChromeEvent]) -> [ChromeEvent] = loop {
+    initial i: int[0..] = 0;
+    initial j: int[0..] = 0;
+    initial .out: [ChromeEvent] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+        if chrome_event_le(a[i], b[j]) {
+            out' = out.push(a[i]);
+            i' = i + 1;
+        } else {
+            out' = out.push(b[j]);
+            j' = j + 1;
+        };
+    } else if i < a.len {
+        out' = out.push(a[i]);
+        i' = i + 1;
+    } else if j < b.len {
+        out' = out.push(b[j]);
+        j' = j + 1;
+    };
+}.out;
+
+/// Iteratively sorts [events] in `O(m log m)` into canonical `(ts, tid, name)` order.
+local sort_chrome_events(events: [ChromeEvent]) -> [ChromeEvent] {
+    n = events.len;
+    loop {
+        initial .arr = events;
+        initial width = 1;
+        while width < n;
+        arr' = loop {
+            initial left = 0;
+            initial .next: [ChromeEvent] = [];
+            while left < n;
+            mid = if left + width < n then left + width else n;
+            right = if left + 2 * width < n then left + 2 * width else n;
+            merged = merge_chrome_runs(arr.slice(left, mid), arr.slice(mid, right));
+            next' = next.concat(merged);
+            left' = left + 2 * width;
+        }.next;
+        width' = width * 2;
+    }.arr
+}
+
+/// Converts [td] spans and valid wait-edges into unsorted `ChromeEvent` entries.
+local build_chrome_events(td: TraceData, critical_ids: [int]) -> [ChromeEvent] {
+    cp_map = loop i {
+        initial .m: Map(int, bool) = Map();
+        while i < critical_ids.len;
+        m' = m.set(critical_ids[i], true);
+    }.m;
+    built = loop i {
+        initial .id_map: Map(int, int[0..]) = Map();
+        initial .out: [ChromeEvent] = [];
+        while i < td.spans.len;
+        s = td.spans[i];
+        id_map' = id_map.set(s.id, i);
+        out' = out.push(
+            ChromeEvent(
+                ph: "X",
+                name: s.phase,
+                cat: "quartz",
+                ts: s.start_ns,
+                dur: span_duration_ns(s),
+                tid: s.worker_id,
+                span_id: s.id,
+                cpu_ns: s.cpu_ns,
+                kernel_ns: s.kernel_ns,
+                lock_ns: s.lock_ns,
+                faults: s.faults,
+                on_critical: cp_map.contains(s.id),
+                flow_id: 0,
+            ),
+        );
+    };
+    loop j {
+        initial .out: [ChromeEvent] = built.out;
+        while j < td.edges.len;
+        e = td.edges[j];
+        u = built.id_map.get(e.from_span) else #notFound -> @sentinel td.spans.len;
+        v = built.id_map.get(e.to_span) else #notFound -> @sentinel td.spans.len;
+        if u < td.spans.len && v < td.spans.len {
+            sf = td.spans[u];
+            st = td.spans[v];
+            lbl = dep_edge_kind_label(e.kind);
+            fid = j + 1;
+            ev_s = ChromeEvent(
+                ph: "s",
+                name: lbl,
+                cat: "dep",
+                ts: sf.end_ns,
+                dur: 0,
+                tid: sf.worker_id,
+                span_id: sf.id,
+                cpu_ns: 0,
+                kernel_ns: 0,
+                lock_ns: 0,
+                faults: 0,
+                on_critical: false,
+                flow_id: fid,
+            );
+            ev_f = ChromeEvent(
+                ph: "f",
+                name: lbl,
+                cat: "dep",
+                ts: st.start_ns,
+                dur: 0,
+                tid: st.worker_id,
+                span_id: st.id,
+                cpu_ns: 0,
+                kernel_ns: 0,
+                lock_ns: 0,
+                faults: 0,
+                on_critical: false,
+                flow_id: fid,
+            );
+            out' = out.push(ev_s).push(ev_f);
+        };
+    }.out
+}
+
+/// Serializes one [ChromeEvent] into a compact RFC-8259 JSON object.
+local serialize_chrome_event(ev: ChromeEvent) -> Utf8String {
+    base = "{\"name\":\""
+        ++ escape_json_str(ev.name)
+        ++ "\",\"cat\":\""
+        ++ ev.cat
+        ++ "\",\"ph\":\""
+        ++ ev.ph
+        ++ "\",\"ts\":"
+        ++ format_ns_as_us(ev.ts);
+    if ev.ph == "X" {
+        crit = if ev.on_critical then "true" else "false";
+        base
+            ++ ",\"dur\":"
+            ++ format_ns_as_us(ev.dur)
+            ++ ",\"pid\":1,\"tid\":"
+            ++ int_to_dec(ev.tid)
+            ++ ",\"args\":{\"id\":"
+            ++ int_to_dec(ev.span_id)
+            ++ ",\"cpu_ns\":"
+            ++ int_to_dec(ev.cpu_ns)
+            ++ ",\"kernel_ns\":"
+            ++ int_to_dec(ev.kernel_ns)
+            ++ ",\"lock_ns\":"
+            ++ int_to_dec(ev.lock_ns)
+            ++ ",\"faults\":"
+            ++ int_to_dec(ev.faults)
+            ++ ",\"critical\":"
+            ++ crit
+            ++ "}}"
+    } else if ev.ph == "f" {
+        base
+            ++ ",\"pid\":1,\"tid\":"
+            ++ int_to_dec(ev.tid)
+            ++ ",\"id\":"
+            ++ int_to_dec(ev.flow_id)
+            ++ ",\"bp\":\"e\"}"
+    } else {
+        base ++ ",\"pid\":1,\"tid\":" ++ int_to_dec(ev.tid) ++ ",\"id\":" ++ int_to_dec(ev.flow_id) ++ "}"
+    }
+}
+
+/// Exports [td] as deterministic Chrome / Perfetto Trace Event JSON sorted by `(ts, tid, name)`.
+///
+/// Spans in [critical_ids] are tagged with `"critical":true` in their `"args"` payload, and dependency edges
+/// are emitted as paired `"s"` / `"f"` flow events.
+export_chrome_trace_json(td: TraceData, critical_ids: [int] = []) -> Utf8String {
+    sorted = sort_chrome_events(build_chrome_events(td, critical_ids));
+    items = for i in 0..<sorted.len { serialize_chrome_event(sorted[i]) };
+    "{\"displayTimeUnit\":\"ns\",\"traceEvents\":[" ++ items.concat(",") ++ "]}"
+}
