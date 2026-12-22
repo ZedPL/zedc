@@ -1,0 +1,329 @@
+//! Pure-Zed L3 core tests covering `stage`, `opt`, and `verify` pipelines and adversarial controls.
+//!
+//! Ports: crates/zed-driver/tests/r8_zed_l3.rs
+
+/// E-graph / staging IR expression node (`op`: `#const | #var | #add | #mul | #sub | #neg | #wipe`).
+type IrNode = { op: #const | #var | #add | #mul | #sub | #neg | #wipe, a: int, b: int, flags: int };
+
+/// Bit flag marking a node as IEEE floating-point tainted (blocks algebraic reassociation/identities).
+local FLAG_FLOAT = 1;
+
+/// Bit flag marking a node as `@secret` (blocks partial-evaluation constant folding).
+local FLAG_SECRET = 2;
+
+/// Stream operator node for `StreamPlan` cycle-delay verification.
+type StreamNode = { kind: #pureMap | #delay | #fold, inputs: [int], delay: int };
+
+/// Safe integer list read returning `fallback` when out of bounds.
+local at_i(xs: [int], idx: int, fallback: int) -> int {
+    if idx >= 0 && idx < xs.len { xs[idx] } else { fallback }
+}
+
+/// Safe integer list write returning `xs` unchanged when out of bounds.
+local put_i(xs: [int], idx: int, val: int) -> [int] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
+
+/// Checks if a stage node is secret-tainted.
+local is_secret(nd: IrNode) -> bool {
+    bitAnd(nd.flags, FLAG_SECRET) != 0
+}
+
+/// Checks if a node is IEEE float-tainted.
+local is_float(nd: IrNode) -> bool {
+    bitAnd(nd.flags, FLAG_FLOAT) != 0
+}
+
+/// Validates stage IR nodes against forward references and computes BTA staticness (`1` = static, `0` =
+/// dynamic).
+local stage_bta(nodes: [IrNode]) -> [int] | #forwardRef {
+    st = loop i {
+        initial .stat = [] with carryForward;
+        initial .ok = true with carryForward;
+        while ok && i < nodes.len;
+        nd = nodes[i];
+        if nd.op == #const {
+            stat' = stat.push(if is_secret(nd) { 0 } else { 1 });
+        } else if nd.op == #var || nd.op == #wipe {
+            stat' = stat.push(0);
+        } else if nd.op == #neg {
+            if nd.a < 0 || nd.a >= i {
+                ok' = false;
+            } else {
+                s = if is_secret(nd) { 0 } else { at_i(stat, nd.a, 0) };
+                stat' = stat.push(s);
+            };
+        } else {
+            if nd.a < 0 || nd.a >= i || nd.b < 0 || nd.b >= i {
+                ok' = false;
+            } else {
+                s = if is_secret(nd) { 0 } else { bitAnd(at_i(stat, nd.a, 0), at_i(stat, nd.b, 0)) };
+                stat' = stat.push(s);
+            };
+        };
+    };
+    if st.ok { st.stat } else { #forwardRef }
+}
+
+/// Propagates `peDirty` bits forward across a 5-node DAG from a dirty root set.
+local propagate_pe_dirty(adj: [[int]], dirty_roots: [int]) -> [int] {
+    n = adj.len;
+    init_d = loop i {
+        initial .d = [];
+        while i < n;
+        d' = d.push(0);
+    };
+    seeded = loop i {
+        initial .d = init_d.d with carryForward;
+        initial .q = [] with carryForward;
+        while i < dirty_roots.len;
+        r = dirty_roots[i];
+        if r >= 0 && r < n {
+            d' = put_i(d, r, 1);
+            q' = q.push(r);
+        };
+    };
+    bfs = loop {
+        initial .head = 0;
+        initial .q = seeded.q;
+        initial .d = seeded.d;
+        while head < q.len;
+        u = at_i(q, head, -1);
+        head' = head + 1;
+        row: [int] = if u >= 0 && u < n { adj[u] } else { [] };
+        step = loop k {
+            initial .nd = d with carryForward;
+            initial .nq = q with carryForward;
+            while k < row.len;
+            v = row[k];
+            if v >= 0 && v < n && at_i(nd, v, 1) == 0 {
+                nd' = put_i(nd, v, 1);
+                nq' = nq.push(v);
+            };
+        };
+        d' = step.nd;
+        q' = step.nq;
+    };
+    bfs.d
+}
+
+/// Tests L3 `stage` `peDirty` propagation, BTA secret-taint blocking, and forward-operand rejection.
+test_l3_stage() -> bool {
+    // Diamond 0->{1,2}, 1->3, 2->3, 4 isolated; dirty root 1 -> {1, 3} dirty
+    d = propagate_pe_dirty([[1, 2], [3], [3], [], []], [1]);
+    ok_dirty = at_i(d, 0, -1) == 0
+        && at_i(d, 1, -1) == 1
+        && at_i(d, 2, -1) == 0
+        && at_i(d, 3, -1) == 1
+        && at_i(d, 4, -1) == 0;
+    nodes_ok: [IrNode] = [
+        { op: #const, a: 3, b: 0, flags: 0 },
+        { op: #const, a: 4, b: 0, flags: 0 },
+        { op: #add, a: 0, b: 1, flags: 0 },
+        { op: #add, a: 0, b: 1, flags: FLAG_SECRET },
+    ];
+    ok_bta = match stage_bta(nodes_ok) {
+        #forwardRef -> false,
+        s -> at_i(s, 2, 0) == 1 && at_i(s, 3, 1) == 0,
+    };
+    nodes_bad: [IrNode] = [{ op: #add, a: 0, b: 1, flags: 0 }];
+    ok_fwd = match stage_bta(nodes_bad) { #forwardRef -> true, _ -> false };
+    ok_dirty && ok_bta && ok_fwd
+} test { () -> true }
+
+/// Simplifies an arithmetic expression while strictly preserving `#wipe` and `FLAG_FLOAT`-tainted nodes.
+local opt_simplify(nd: IrNode, va: int, vb: int, a_is_const: bool, b_is_const: bool) -> {
+    folded: bool,
+    val: int,
+} {
+    if nd.op == #wipe || is_float(nd) || is_secret(nd) { { folded: false, val: 0 } } else if nd.op == #const {
+        { folded: true, val: nd.a }
+    } else if nd.op == #add && a_is_const && b_is_const { { folded: true, val: va + vb } } else if nd.op
+        == #mul
+        && a_is_const
+        && b_is_const { { folded: true, val: va * vb } } else if nd.op == #sub && nd.a == nd.b {
+        { folded: true, val: 0 }
+    } else { { folded: false, val: 0 } }
+}
+
+/// Fuses affine map stages (`x -> x + c`, `x -> x * c`) until a `#barrier`, then applies `SumFold`.
+local fuse_pipeline(ops: [{ kind: #mapAdd | #mapMul | #barrier, k: int }], xs: [int]) -> {
+    fused_stages: int,
+    sum: int,
+} {
+    // Track affine form `a * x + b` across fusable stages before any barrier
+    aff = loop i {
+        initial .a = 1 with carryForward;
+        initial .b = 0 with carryForward;
+        initial .fused = 0 with carryForward;
+        initial .stopped = false with carryForward;
+        while !stopped && i < ops.len;
+        op = ops[i];
+        match op.kind {
+            #mapAdd -> {
+                b' = b + op.k;
+                fused' = fused + 1;
+            },
+            #mapMul -> {
+                a' = a * op.k;
+                b' = b * op.k;
+                fused' = fused + 1;
+            },
+            #barrier -> {
+                stopped' = true;
+            },
+        };
+    };
+    total = loop i {
+        initial .s = 0;
+        while i < xs.len;
+        s' = s + (aff.a * xs[i] + aff.b);
+    };
+    { fused_stages: aff.fused, sum: total.s }
+}
+
+/// Tests L3 `opt` constant folding, `Sub(y,y)->0`, float/wipe preservation, and builder loop fusion.
+test_l3_opt() -> bool {
+    // (3 + 4) * 5 = 35
+    r1 = opt_simplify({ op: #add, a: 0, b: 1, flags: 0 }, 3, 4, true, true);
+    r2 = opt_simplify({ op: #mul, a: 2, b: 3, flags: 0 }, r1.val, 5, r1.folded, true);
+    ok_fold = r2.folded && r2.val == 35;
+    // Sub(y, y) -> 0 for int, but NOT for float-tainted or wipe
+    r_sub_int = opt_simplify({ op: #sub, a: 1, b: 1, flags: 0 }, 0, 0, false, false);
+    r_sub_flt = opt_simplify({ op: #sub, a: 1, b: 1, flags: FLAG_FLOAT }, 0, 0, false, false);
+    r_wipe = opt_simplify({ op: #wipe, a: 0, b: 0, flags: 0 }, 0, 0, true, true);
+    ok_guard = r_sub_int.folded && r_sub_int.val == 0 && !r_sub_flt.folded && !r_wipe.folded;
+    // MapAdd(+3) -> MapMul(*2) -> MapAdd(+5) => 2*x + 11 on [1, 2, 3] => 13 + 15 + 17 = 45
+    f1 = fuse_pipeline(
+        [{ kind: #mapAdd, k: 3 }, { kind: #mapMul, k: 2 }, { kind: #mapAdd, k: 5 }],
+        [1, 2, 3],
+    );
+    f2 = fuse_pipeline(
+        [{ kind: #mapAdd, k: 3 }, { kind: #barrier, k: 0 }, { kind: #mapMul, k: 2 }],
+        [1, 2, 3],
+    );
+    ok_fuse = f1.fused_stages == 3 && f1.sum == 45 && f2.fused_stages == 1;
+    ok_fold && ok_guard && ok_fuse
+} test { () -> true }
+
+/// Verifies exact hyperplane separation `n . d >= 1` for every direction vector `d` in `dirs`.
+local verify_hyperplane(normal: [int], dirs: [[int]]) -> bool {
+    if normal.len == 0 { false } else {
+        st = loop i {
+            initial .ok = true with carryForward;
+            while ok && i < dirs.len;
+            d = dirs[i];
+            if d.len != normal.len {
+                ok' = false;
+            } else {
+                dot = loop j {
+                    initial .acc = 0;
+                    while j < normal.len;
+                    acc' = acc + normal[j] * at_i(d, j, 0);
+                };
+                if dot.acc < 1 {
+                    ok' = false;
+                };
+            };
+        };
+        st.ok
+    }
+}
+
+/// Verifies a `StreamPlan`: `#pureMap` must have `delay == 0`, `#delay` must have `delay >= 1`, no 0-delay
+/// cycle.
+local verify_stream_plan(nodes: [StreamNode]) -> #ok | #badStreamOp | #zeroDelayCycle {
+    chk = loop i {
+        initial .ok = true with carryForward;
+        while ok && i < nodes.len;
+        nd = nodes[i];
+        bad = match nd.kind { #pureMap -> nd.delay != 0, #delay -> nd.delay < 1, #fold -> nd.delay < 0 };
+        if bad {
+            ok' = false;
+        } else {
+            in_chk = loop k {
+                initial .in_ok = true with carryForward;
+                while in_ok && k < nd.inputs.len;
+                src = nd.inputs[k];
+                if src < 0 || src >= nodes.len {
+                    in_ok' = false;
+                };
+            };
+            if !in_chk.in_ok {
+                ok' = false;
+            };
+        };
+    };
+    if !chk.ok { #badStreamOp } else {
+        // Check for zero-delay cycle: walk zero-delay edges only; if any node reaches itself, reject.
+        n = nodes.len;
+        cyc = loop u {
+            initial .found = false with carryForward;
+            while !found && u < n;
+            if nodes[u].delay == 0 {
+                vis0 = loop i {
+                    initial .v = [];
+                    while i < n;
+                    v' = v.push(0);
+                };
+                bfs = loop {
+                    initial .q = nodes[u].inputs;
+                    initial .head = 0;
+                    initial .vis = vis0.v with carryForward;
+                    initial .hit = false with carryForward;
+                    while !hit && head < q.len;
+                    cur = at_i(q, head, -1);
+                    head' = head + 1;
+                    if cur == u {
+                        hit' = true;
+                    } else if cur >= 0 && cur < n && nodes[cur].delay == 0 && at_i(vis, cur, 1) == 0 {
+                        vis' = put_i(vis, cur, 1);
+                        ins = nodes[cur].inputs;
+                        enq = loop k {
+                            initial .nq = q;
+                            while k < ins.len;
+                            nq' = nq.push(ins[k]);
+                        };
+                        q' = enq.nq;
+                    };
+                };
+                if bfs.hit {
+                    found' = true;
+                };
+            };
+        };
+        if cyc.found { #zeroDelayCycle } else { #ok }
+    }
+}
+
+/// Verifies Gauss 3-multiply complex product `(a+bi)(c+di)` bilinear certificate against sign tampering.
+local verify_gauss_3mul(a: int, b: int, c: int, d: int, sign_m2: int) -> bool {
+    m1 = (a + b) * (c + d);
+    m2 = a * c;
+    m3 = b * d;
+    re = m2 - m3;
+    im = m1 + sign_m2 * m2 - m3;
+    re == a * c - b * d && im == a * d + b * c
+}
+
+/// Tests L3 `verify` hyperplane cert, `StreamPlan` zero-delay cycle & forged-op rejection, and
+/// `BilinearCert`.
+test_l3_verify() -> bool {
+    ok_hyp = verify_hyperplane([1, 2], [[1, 0], [0, 1], [2, 1]])
+        && !verify_hyperplane([1, -1], [[1, 1]])
+        && !verify_hyperplane([], [[1]]);
+    // Valid stream cycle with delay 1 on node 1
+    s_ok: [StreamNode] = [{ kind: #pureMap, inputs: [1], delay: 0 }, { kind: #delay, inputs: [0], delay: 1 }];
+    // Adversarial zero-delay cycle
+    s_cyc: [StreamNode] = [
+        { kind: #pureMap, inputs: [1], delay: 0 },
+        { kind: #pureMap, inputs: [0], delay: 0 },
+    ];
+    // Forged PureMap with non-zero delay
+    s_forged: [StreamNode] = [{ kind: #pureMap, inputs: [0], delay: 1 }];
+    ok_stream = match verify_stream_plan(s_ok) { #ok -> true, _ -> false }
+        && match verify_stream_plan(s_cyc) { #zeroDelayCycle -> true, _ -> false }
+        && match verify_stream_plan(s_forged) { #badStreamOp -> true, _ -> false };
+    ok_bilin = verify_gauss_3mul(3, 4, 5, 7, -1) && !verify_gauss_3mul(3, 4, 5, 7, 1);
+    ok_hyp && ok_stream && ok_bilin
+} test { () -> true }

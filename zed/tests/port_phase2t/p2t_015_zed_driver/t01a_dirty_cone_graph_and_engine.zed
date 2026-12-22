@@ -1,0 +1,387 @@
+//! Dirty-cone engine: diamond/N-shaped glitch-freedom, CALM barriers, early cutoff, and error paths. Ports:
+//! crates/zed-driver/tests/dirty_cone_tests.rs
+
+/// Node evaluation mode in a dirty-cone DAG (`#monotone` vs `#calmBarrier`).
+type NodeMode = #monotone | #calmBarrier;
+
+/// Lexicographic `(epoch, step)` version rank for glitch-free scheduling.
+struct VersionRank { epoch: int, step: int }
+
+/// Node specification in a dirty-cone graph.
+struct ConeNode { id: int, fact_addr: int, rank: VersionRank, mode: NodeMode, zir_id: int }
+
+/// Directed dependency edge `src -> dst` in a dirty-cone graph.
+struct ConeEdge { src: int, dst: int }
+
+/// Engine execution error atoms.
+type EngineErr = #outOfBoundsNode
+    | #deltaTargetsDerived
+    | #duplicateDelta
+    | #missingInput
+    | #nonMonotonicEpoch
+    | #entryLimitExceeded
+    | #budgetExceeded
+    | #evalFailed;
+
+/// Validated dirty-cone DAG storing nodes, edges, and a deterministic structural digest.
+struct ConeGraph { nodes: [ConeNode], edges: [ConeEdge], digest: int }
+
+/// Input delta pair `(id, val)` submitted in a wave.
+struct WaveDelta { id: int, val: int }
+
+/// Per-wave execution report recording evaluated nodes, calm barriers, cutoffs, and output digest.
+struct WaveReport {
+    epoch: int,
+    evaluated: [int],
+    calm_fired: [int],
+    cutoffs: [int],
+    out_digest: int,
+    dirty_count: int,
+}
+
+/// Incremental dirty-cone engine state across epochs.
+struct ConeEngine {
+    graph: ConeGraph,
+    values: [int],
+    present: [bool],
+    last_epoch: int,
+    wave_count: int,
+    total_calm: int,
+    total_cutoffs: int,
+    max_entries: int,
+    max_bytes: int,
+}
+
+/// Intermediate state after applying input deltas to a dirty-cone wave.
+struct StageState { vals: [int], pres: [bool], dirty: [bool], evals: [int], calms: [int], cutoffs: [int] }
+
+/// Safe bounded integer lookup returning `0` when out of range.
+local get_i(xs: [int], i: int) -> int {
+    if i >= 0 && i < xs.len { xs[i] } else { 0 }
+}
+
+/// Safe bounded boolean lookup returning `false` when out of range.
+local get_b(xs: [bool], i: int) -> bool {
+    if i >= 0 && i < xs.len { xs[i] } else { false }
+}
+
+/// Safe bounded integer update preserving uniqueness.
+local set_i(xs: [int], i: int, v: int) -> [int] {
+    if i >= 0 && i < xs.len { xs.set(i, v) } else { xs }
+}
+
+/// Safe bounded boolean update preserving uniqueness.
+local set_b(xs: [bool], i: int, v: bool) -> [bool] {
+    if i >= 0 && i < xs.len { xs.set(i, v) } else { xs }
+}
+
+/// Mixes two integers into a deterministic non-zero digest step.
+local mix_hash(h: int, x: int) -> int = (h * 1_000_003 + x + 9_973) mod 2_147_483_647;
+
+/// Returns `true` iff `node_id` has at least one incoming edge in `g`.
+is_derived_node(g: ConeGraph, node_id: int) -> bool {
+    loop i {
+        initial .der = false;
+        while i < g.edges.len && !der;
+        if g.edges[i].dst == node_id {
+            der' = true;
+        };
+    }.der
+}
+
+/// Creates a fresh [ConeEngine] with optional entry and byte limits (`-1` = unbounded).
+cone_engine_new(g: ConeGraph, max_entries: int, max_bytes: int) -> ConeEngine {
+    n = g.nodes.len;
+    ConeEngine(
+        graph: g,
+        values: for _ in 0..<n { 0 },
+        present: for _ in 0..<n { false },
+        last_epoch: 0,
+        wave_count: 0,
+        total_calm: 0,
+        total_cutoffs: 0,
+        max_entries:,
+        max_bytes:,
+    )
+}
+
+/// Evaluates the diamond + N-shaped DAG (`2: x0+1`, `3: x0*2`, `4: clamp(x1,0..10)`, `5: a+b+c`, `6: c*10`,
+/// `7: d+e`).
+local eval_diamond_node(id: int, vals: [int], pres: [bool], fault_id: int) -> int | EngineErr {
+    if id == fault_id { #evalFailed } else if id == 2 {
+        if get_b(pres, 0) { get_i(vals, 0) + 1 } else { #missingInput }
+    } else if id == 3 { if get_b(pres, 0) { get_i(vals, 0) * 2 } else { #missingInput } } else if id == 4 {
+        v1 = get_i(vals, 1);
+        if !get_b(pres, 1) { #missingInput } else if v1 > 10 { 10 } else if v1 < 0 { 0 } else { v1 }
+    } else if id == 5 {
+        if get_b(pres, 2) && get_b(pres, 3) && get_b(pres, 4) {
+            get_i(vals, 2) + get_i(vals, 3) + get_i(vals, 4)
+        } else { #missingInput }
+    } else if id == 6 { if get_b(pres, 4) { get_i(vals, 4) * 10 } else { #missingInput } } else if id == 7 {
+        if get_b(pres, 5) && get_b(pres, 6) { get_i(vals, 5) + get_i(vals, 6) } else { #missingInput }
+    } else { #evalFailed }
+}
+
+/// Marks direct successors of `src` in the `dirty` boolean vector.
+local mark_succs(g: ConeGraph, src: int, dirty: [bool]) -> [bool] {
+    loop i {
+        initial .d = dirty;
+        while i < g.edges.len;
+        e = g.edges[i];
+        if e.src == src {
+            d' = set_b(d, e.dst, true);
+        };
+    }.d
+}
+
+/// Applies input deltas for one wave, checking bounds, derived targets, duplicates, and input cutoffs.
+local apply_wave_deltas(eng: ConeEngine, deltas: [WaveDelta]) -> StageState | EngineErr {
+    n = eng.graph.nodes.len;
+    r = loop i {
+        initial .err: #ok | EngineErr = #ok;
+        initial .seen: Set(int) = Set();
+        initial .vals = eng.values;
+        initial .pres = eng.present;
+        initial .dirty = for _ in 0..<n { false };
+        initial .cutoffs: [int] = [];
+        while i < deltas.len && err is #ok;
+        dl = deltas[i];
+        if dl.id < 0 || dl.id >= n {
+            err' = #outOfBoundsNode;
+        } else if is_derived_node(eng.graph, dl.id) {
+            err' = #deltaTargetsDerived;
+        } else if seen.contains(dl.id) {
+            err' = #duplicateDelta;
+        } else {
+            seen' = seen.insert(dl.id);
+            unchanged = get_b(pres, dl.id) && get_i(vals, dl.id) == dl.val;
+            vals' = set_i(vals, dl.id, dl.val);
+            pres' = set_b(pres, dl.id, true);
+            if unchanged {
+                cutoffs' = cutoffs.push(dl.id);
+            } else {
+                dirty' = mark_succs(eng.graph, dl.id, dirty);
+            };
+        };
+    };
+    match r.err {
+        #ok -> StageState(
+            vals: r.vals,
+            pres: r.pres,
+            dirty: r.dirty,
+            evals: [],
+            calms: [],
+            cutoffs: r.cutoffs,
+        ),
+        e -> e,
+    }
+}
+
+/// Propagates dirty cone in rank order with CALM barrier tracking and early cutoff.
+local propagate_dirty_cone(eng: ConeEngine, st: StageState, fault_id: int) -> StageState | EngineErr {
+    n = eng.graph.nodes.len;
+    r = loop nid {
+        initial .err: #ok | EngineErr = #ok;
+        initial .vals = st.vals;
+        initial .pres = st.pres;
+        initial .dirty = st.dirty;
+        initial .evals = st.evals;
+        initial .calms = st.calms;
+        initial .cutoffs = st.cutoffs;
+        while nid < n && err is #ok;
+        if get_b(dirty, nid) {
+            if eng.graph.nodes[nid].mode is #calmBarrier {
+                calms' = calms.push(nid);
+            };
+            match eval_diamond_node(nid, vals, pres, fault_id) {
+                (v is int) -> {
+                    evals' = evals.push(nid);
+                    same = get_b(pres, nid) && get_i(vals, nid) == v;
+                    vals' = set_i(vals, nid, v);
+                    pres' = set_b(pres, nid, true);
+                    if same {
+                        cutoffs' = cutoffs.push(nid);
+                    } else {
+                        dirty' = mark_succs(eng.graph, nid, dirty);
+                    };
+                },
+                e -> {
+                    err' = e;
+                },
+            };
+        };
+    };
+    match r.err {
+        #ok -> StageState(
+            vals: r.vals,
+            pres: r.pres,
+            dirty: r.dirty,
+            evals: r.evals,
+            calms: r.calms,
+            cutoffs: r.cutoffs,
+        ),
+        e -> e,
+    }
+}
+
+/// Commits one wave of input deltas atomically (rolls back state on error).
+commit_diamond_wave(eng: ConeEngine, epoch: int, deltas: [WaveDelta], fault_id: int) -> (
+    ConeEngine,
+    WaveReport,
+)
+    | EngineErr {
+    if epoch <= eng.last_epoch { #nonMonotonicEpoch } else {
+        match apply_wave_deltas(eng, deltas) {
+            (st0 is StageState) -> match propagate_dirty_cone(eng, st0, fault_id) {
+                (st1 is StageState) -> {
+                    live = loop i {
+                        initial .c = 0;
+                        while i < st1.pres.len;
+                        if st1.pres[i] {
+                            c' = c + 1;
+                        };
+                    }.c;
+                    if eng.max_entries >= 0 && live > eng.max_entries {
+                        #entryLimitExceeded
+                    } else if eng.max_bytes >= 0 && live * 16 > eng.max_bytes { #budgetExceeded } else {
+                        out_dig = if st1.evals.len > 0 && get_b(st1.pres, 7) {
+                            mix_hash(epoch, get_i(st1.vals, 7))
+                        } else { 0 };
+                        ne = eng with {
+                            values = st1.vals,
+                            present = st1.pres,
+                            last_epoch = epoch,
+                            wave_count = eng.wave_count + 1,
+                            total_calm = eng.total_calm + st1.calms.len,
+                            total_cutoffs = eng.total_cutoffs + st1.cutoffs.len,
+                        };
+                        rep = WaveReport(
+                            epoch:,
+                            evaluated: st1.evals,
+                            calm_fired: st1.calms,
+                            cutoffs: st1.cutoffs,
+                            out_digest: out_dig,
+                            dirty_count: st1.evals.len,
+                        );
+                        (ne, rep)
+                    }
+                },
+                e -> e,
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Builds the canonical 8-node diamond + N-shaped test graph.
+local mk_diamond_graph() -> ConeGraph {
+    r0 = VersionRank(epoch: 0, step: 0);
+    r1 = VersionRank(epoch: 0, step: 1);
+    r2 = VersionRank(epoch: 0, step: 2);
+    r3 = VersionRank(epoch: 0, step: 3);
+    nodes = [
+        ConeNode(id: 0, fact_addr: 100, rank: r0, mode: #monotone, zir_id: 0),
+        ConeNode(id: 1, fact_addr: 101, rank: r0, mode: #monotone, zir_id: 1),
+        ConeNode(id: 2, fact_addr: 102, rank: r1, mode: #monotone, zir_id: 2),
+        ConeNode(id: 3, fact_addr: 103, rank: r1, mode: #monotone, zir_id: 3),
+        ConeNode(id: 4, fact_addr: 104, rank: r1, mode: #monotone, zir_id: 4),
+        ConeNode(id: 5, fact_addr: 105, rank: r2, mode: #calmBarrier, zir_id: 5),
+        ConeNode(id: 6, fact_addr: 106, rank: r2, mode: #monotone, zir_id: 6),
+        ConeNode(id: 7, fact_addr: 107, rank: r3, mode: #monotone, zir_id: 7),
+    ];
+    edges = [
+        ConeEdge(src: 0, dst: 2),
+        ConeEdge(src: 0, dst: 3),
+        ConeEdge(src: 1, dst: 4),
+        ConeEdge(src: 2, dst: 5),
+        ConeEdge(src: 3, dst: 5),
+        ConeEdge(src: 4, dst: 5),
+        ConeEdge(src: 4, dst: 6),
+        ConeEdge(src: 5, dst: 7),
+        ConeEdge(src: 6, dst: 7),
+    ];
+    ConeGraph(nodes:, edges:, digest: mix_hash(8, 9))
+}
+
+/// Verifies diamond/N-shaped glitch-freedom, CALM barrier, and early cutoff across 6 waves.
+test_diamond_glitch_freedom_and_cutoffs() -> bool {
+    g = mk_diamond_graph();
+    match commit_diamond_wave(
+        cone_engine_new(g, -1, -1),
+        1,
+        [WaveDelta(id: 1, val: 5), WaveDelta(id: 0, val: 3)],
+        -1,
+    ) {
+        (e1, w1) -> match commit_diamond_wave(e1, 2, [WaveDelta(id: 0, val: 3)], -1) {
+            (e2, w2) -> match commit_diamond_wave(e2, 3, [WaveDelta(id: 1, val: 15)], -1) {
+                (e3, w3) -> match commit_diamond_wave(e3, 4, [WaveDelta(id: 1, val: 25)], -1) {
+                    (e4, w4) -> match commit_diamond_wave(
+                        e4,
+                        5,
+                        [WaveDelta(id: 0, val: 4), WaveDelta(id: 1, val: 2)],
+                        -1,
+                    ) {
+                        (e5, w5) -> match commit_diamond_wave(e5, 6, [], -1) {
+                            (e6, w6) -> w1.evaluated == [2, 3, 4, 5, 6, 7]
+                                && w1.calm_fired == [5]
+                                && get_i(e1.values, 7) == 65
+                                && w2.evaluated.len == 0
+                                && w2.cutoffs == [0]
+                                && w3.evaluated == [4, 5, 6, 7]
+                                && w3.calm_fired == [5]
+                                && get_i(e3.values, 7) == 120
+                                && w4.evaluated == [4]
+                                && w4.cutoffs == [4]
+                                && w4.calm_fired.len == 0
+                                && w5.evaluated == [2, 3, 4, 5, 6, 7]
+                                && w5.calm_fired == [5]
+                                && get_i(e5.values, 7) == 35
+                                && w6.dirty_count == 0
+                                && e6.wave_count == 6
+                                && e6.total_calm == 3,
+                            _ -> false,
+                        },
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+} test { () -> true }
+
+/// Verifies atomic rollback, non-monotonic epoch rejection, eval fault rollback, and entry/byte budgets.
+test_engine_error_paths_and_budgets() -> bool {
+    g = mk_diamond_graph();
+    e0 = cone_engine_new(g, -1, -1);
+    e_ok = commit_diamond_wave(e0, 1, [WaveDelta(id: 99, val: 1)], -1) is #outOfBoundsNode
+        && commit_diamond_wave(e0, 1, [WaveDelta(id: 2, val: 1)], -1) is #deltaTargetsDerived
+        && commit_diamond_wave(
+            e0,
+            1,
+            [WaveDelta(id: 0, val: 1), WaveDelta(id: 0, val: 2)],
+            -1,
+        ) is #duplicateDelta
+        && commit_diamond_wave(e0, 1, [WaveDelta(id: 0, val: 1)], -1) is #missingInput
+        && commit_diamond_wave(
+            cone_engine_new(g, 2, -1),
+            1,
+            [WaveDelta(id: 0, val: 1), WaveDelta(id: 1, val: 2)],
+            -1,
+        ) is #entryLimitExceeded
+        && commit_diamond_wave(
+            cone_engine_new(g, -1, 16),
+            1,
+            [WaveDelta(id: 0, val: 1), WaveDelta(id: 1, val: 2)],
+            -1,
+        ) is #budgetExceeded;
+    f_ok = match commit_diamond_wave(e0, 1, [WaveDelta(id: 0, val: 3), WaveDelta(id: 1, val: 5)], -1) {
+        (e1, _) -> commit_diamond_wave(e1, 1, [WaveDelta(id: 0, val: 4)], -1) is #nonMonotonicEpoch
+            && commit_diamond_wave(e1, 2, [WaveDelta(id: 0, val: 10)], 5) is #evalFailed,
+        _ -> false,
+    };
+    e_ok && f_ok
+} test { () -> true }
