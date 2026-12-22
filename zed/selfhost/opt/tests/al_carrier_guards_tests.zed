@@ -1,0 +1,386 @@
+//! Pure-Zed coverage tests for `opt.carrier_fuse_guards`.
+//!
+//! Directly exercises config/stat defaults, safe arena accessors, constant extractors, `O(V + E)` use-count
+//! computation, region-tree traversal across all child-owning `NodeKind` variants, purity/fuel/error-boundary
+//! guards, escape sinks, and IR node emission/rewriting helpers.
+
+import intern.interner.{sym_id};
+import opt.carrier_fuse_guards.{
+    NO_IDX,
+    append_int_const_node,
+    append_prim_node,
+    carrier_fuse_default_config,
+    carrier_fuse_empty_stats,
+    collect_region_tree,
+    compute_value_use_counts,
+    default_node,
+    default_region,
+    default_value_def,
+    func_is_cryptosafe,
+    get_fact_safe,
+    get_node_safe,
+    get_region_safe,
+    get_value_safe,
+    int_const_of_value,
+    node_input_ids,
+    node_output_ids,
+    region_has_error_boundary,
+    region_has_fuel_or_impure,
+    rewrite_node_in_place,
+    str_const_of_value,
+    value_escapes_region,
+    value_producer_node,
+};
+import span.types.{span_synthetic};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{
+    EdgeFact,
+    ZirType,
+    edge_fact_typed,
+    edge_fact_with_alias,
+    edge_fact_with_cost,
+    edge_fact_with_purity,
+};
+import zir.ir.{FuncDef, Node, Region, RegionKind, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind, id_span_empty, id_span_new};
+
+/// Creates a single-function `ZirModule` whose root region `r0` takes `ptys`.
+local mk_mod(ptys: [ZirType]) -> (ZirModule, RegionId, [ValueId]) {
+    m0 = zir_module_new();
+    (m1, r0, ps) = add_region(m0, #function, ptys);
+    fd = FuncDef(name: sym_id(0), body: r0, exported: true, span: span_synthetic());
+    (m1 with { entry = #some(0), funcs = [fd] }, r0, ps)
+}
+
+/// Appends a region of `kind` with parameter types `ptys` to `m`.
+local add_region(m: ZirModule, kind: RegionKind, ptys: [ZirType]) -> (ZirModule, RegionId, [ValueId]) {
+    rid = m.regions.len;
+    p = loop i {
+        initial .vs = m.values;
+        initial .efs = m.edge_facts;
+        initial .pids: [ValueId] = [];
+        while i < ptys.len;
+        vid = vs.len;
+        vs' = vs.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none));
+        efs' = efs.push(edge_fact_typed(ptys[i]));
+        pids' = pids.push(vid);
+    };
+    empty_n: [NodeId] = [];
+    empty_v: [ValueId] = [];
+    reg = Region(kind:, params: p.pids, nodes: empty_n, results: empty_v);
+    (m with { regions = m.regions.push(reg), values = p.vs, edge_facts = p.efs }, rid, p.pids)
+}
+
+/// Appends a node of `kind` with `ins` and `out_facts` to region `rid`.
+local emit_nd(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_facts: [EdgeFact]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    nid = m.nodes.len;
+    in_start = m.value_pool.len;
+    p1 = m.value_pool.concat(ins);
+    out_start = p1.len;
+    ob = loop i {
+        initial .vs = m.values;
+        initial .efs = m.edge_facts;
+        initial .pool = p1;
+        initial .ovids: [ValueId] = [];
+        while i < out_facts.len;
+        vid = vs.len;
+        vs' = vs.push(ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none));
+        efs' = efs.push(out_facts[i]);
+        pool' = pool.push(vid);
+        ovids' = ovids.push(vid);
+    };
+    nd = Node(
+        region: rid,
+        kind:,
+        inputs: id_span_new(in_start, ins.len),
+        outputs: id_span_new(out_start, out_facts.len),
+    );
+    regs2 = if rid >= 0 && rid < m.regions.len {
+        reg = m.regions[rid];
+        m.regions.set(rid, reg with { nodes = reg.nodes.push(nid) })
+    } else { m.regions };
+    m2 = m with {
+        regions = regs2,
+        nodes = m.nodes.push(nd),
+        node_spans = m.node_spans.push(span_synthetic()),
+        values = ob.vs,
+        edge_facts = ob.efs,
+        value_pool = ob.pool,
+    };
+    (m2, nid, ob.ovids)
+}
+
+/// Appends a single-output `#constVal` node to `rid`.
+local emit_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    cid = m.consts.len;
+    m1 = m with { consts = m.consts.push(cv) };
+    (m2, nid, outs) = emit_nd(m1, rid, #constVal(cid), [], [edge_fact_typed(ty)]);
+    (m2, nid, get_int(outs, 0, NO_IDX))
+}
+
+/// Replaces `regions[rid].results` with `rs`.
+local set_res(m: ZirModule, rid: RegionId, rs: [ValueId]) -> ZirModule {
+    reg = get_region_safe(m, rid);
+    regs2 = if rid >= 0 && rid < m.regions.len { m.regions.set(rid, reg with { results = rs }) } else {
+        m.regions
+    };
+    m with { regions = regs2 }
+}
+
+/// Checks whether a single-use value fed to `sink_kind` (between two filler nodes) escapes `r0`.
+local check_sink_escapes(sink_kind: NodeKind) -> bool {
+    (m0, r0, ps) = mk_mod([#bytes, #int]);
+    b0 = get_int(ps, 0, NO_IDX);
+    i0 = get_int(ps, 1, NO_IDX);
+    (m1, _, _) = emit_nd(m0, r0, #prim(#add), [i0, i0], [edge_fact_typed(#int)]);
+    (m2, _, _) = emit_nd(m1, r0, sink_kind, [b0], [edge_fact_typed(#int)]);
+    (m3, _, _) = emit_nd(m2, r0, #prim(#sub), [i0, i0], [edge_fact_typed(#int)]);
+    uc = compute_value_use_counts(m3);
+    value_escapes_region(m3, b0, r0, uc)
+}
+
+/// Tests defaults, empty stats, fallback records, safe arena accessors, and `func_is_cryptosafe`.
+test_guards_defaults_and_safe_accessors() -> bool {
+    cfg = carrier_fuse_default_config();
+    st = carrier_fuse_empty_stats();
+    dn = default_node();
+    dr = default_region();
+    dv = default_value_def();
+    ok_cfg = cfg.max_rounds == 4 && cfg.allow_bytes && cfg.allow_str && cfg.allow_array && cfg.allow_seq;
+    ok_st = st.slice_slice_folded == 0
+        && st.len_concat_folded == 0
+        && st.get_slice_folded == 0
+        && st.loops_fused == 0
+        && st.intermediates_eliminated == 0
+        && st.rejected_cryptosafe == 0
+        && st.rejected_fuel == 0
+        && st.rejected_escape == 0
+        && st.rejected_error_boundary == 0;
+    ok_def = dn.region == NO_IDX
+        && match dn.kind { #returnNode -> true, _ -> false }
+        && dr.params.len == 0
+        && dr.nodes.len == 0
+        && dr.results.len == 0
+        && dv.region == NO_IDX
+        && match dv.origin { #regionParam(r, idx) -> r == NO_IDX && idx == 0, _ -> false };
+    (m0, r0, ps) = mk_mod([#int]);
+    p0 = get_int(ps, 0, NO_IDX);
+    (m1, n0, o0) = emit_nd(m0, r0, #prim(#add), [p0, p0], [edge_fact_typed(#int)]);
+    v1 = get_int(o0, 0, NO_IDX);
+    (m2, n1, _) = emit_nd(m1, r0, #returnNode, [], []);
+    m3 = m2 with { cryptosafe_funcs = [0] };
+    ok_safe = get_node_safe(m3, -1).region == NO_IDX
+        && get_node_safe(m3, 99).region == NO_IDX
+        && get_node_safe(m3, n0).region == r0
+        && get_region_safe(m3, -1).params.len == 0
+        && get_region_safe(m3, 99).params.len == 0
+        && get_region_safe(m3, r0).params.len == 1
+        && get_value_safe(m3, -1).region == NO_IDX
+        && get_value_safe(m3, 99).region == NO_IDX
+        && get_value_safe(m3, p0).region == r0
+        && match get_fact_safe(m3, -1).ty { #unknown -> true, _ -> false }
+        && match get_fact_safe(m3, 99).ty { #unknown -> true, _ -> false }
+        && match get_fact_safe(m3, p0).ty { #int -> true, _ -> false };
+    ok_io = node_input_ids(m3, n1).len == 0
+        && node_input_ids(m3, n0).len == 2
+        && node_output_ids(m3, n1).len == 0
+        && node_output_ids(m3, n0).len == 1
+        && value_producer_node(m3, p0) == NO_IDX
+        && value_producer_node(m3, v1) == n0
+        && func_is_cryptosafe(m3, 0)
+        && !func_is_cryptosafe(m3, 1);
+    ok_cfg && ok_st && ok_def && ok_safe && ok_io
+}
+
+/// Tests `int_const_of_value`, `str_const_of_value`, and `compute_value_use_counts` including OOB pools.
+test_guards_consts_and_use_counts() -> bool {
+    (m0, r0, ps) = mk_mod([#int]);
+    p0 = get_int(ps, 0, NO_IDX);
+    (m1, _, vi) = emit_const(m0, r0, #int(42), #int);
+    (m2, _, vs) = emit_const(m1, r0, #str("ok"), #str);
+    (m3, _, vb) = emit_const(m2, r0, #bool(true), #bool);
+    (m4, _, o_add) = emit_nd(m3, r0, #prim(#add), [p0, vi], [edge_fact_typed(#int)]);
+    v_add = get_int(o_add, 0, NO_IDX);
+    (m5, _, o_nc) = emit_nd(m4, r0, #constVal(-1), [], [edge_fact_typed(#int)]);
+    v_nc = get_int(o_nc, 0, NO_IDX);
+    (m6, _, o_oc) = emit_nd(m5, r0, #constVal(99), [], [edge_fact_typed(#int)]);
+    v_oc = get_int(o_oc, 0, NO_IDX);
+    ok_int = match int_const_of_value(m6, p0) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, v_add) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, v_nc) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, v_oc) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, vs) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, vb) { #none -> true, _ -> false }
+        && match int_const_of_value(m6, vi) { #some(k) -> k == 42, _ -> false };
+    ok_str = match str_const_of_value(m6, p0) { #none -> true, _ -> false }
+        && match str_const_of_value(m6, v_add) { #none -> true, _ -> false }
+        && match str_const_of_value(m6, v_nc) { #none -> true, _ -> false }
+        && match str_const_of_value(m6, v_oc) { #none -> true, _ -> false }
+        && match str_const_of_value(m6, vi) { #none -> true, _ -> false }
+        && match str_const_of_value(m6, vs) { #some(s) -> s == "ok", _ -> false };
+    uc_empty = compute_value_use_counts(zir_module_new());
+    (u0, ur0, ups) = mk_mod([#int, #int]);
+    up0 = get_int(ups, 0, NO_IDX);
+    up1 = get_int(ups, 1, NO_IDX);
+    (u1, _, _) = emit_nd(u0, ur0, #returnNode, [], []);
+    (u2, _, _) = emit_nd(u1, ur0, #prim(#add), [up0, -1, 999, up0], [edge_fact_typed(#int)]);
+    u3 = set_res(u2, ur0, [up1, -1, 999]);
+    (u4, _, _) = add_region(u3, #thetaBody, []);
+    uc = compute_value_use_counts(u4);
+    ok_uc = uc_empty.len == 0
+        && get_int(uc, up0, -1) == 2
+        && get_int(uc, up1, -1) == 1
+        && get_int(uc, 2, -1) == 0;
+    ok_int && ok_str && ok_uc
+}
+
+/// Tests `collect_region_tree`, `region_has_fuel_or_impure`, and `region_has_error_boundary`.
+test_guards_region_tree_purity_and_errors() -> bool {
+    (m0, r0, _) = mk_mod([]);
+    (m1, r_th, _) = add_region(m0, #thetaBody, []);
+    (m2, r_lam, _) = add_region(m1, #lambda, []);
+    (m3, r_g0, _) = add_region(m2, #gammaBranch, []);
+    (m4, r_g1, _) = add_region(m3, #gammaBranch, []);
+    (m5, r_pb0, _) = add_region(m4, #parBoolBranch, []);
+    (m6, r_pf0, _) = add_region(m5, #parForkBranch, []);
+    (m7, r_dag0, _) = add_region(m6, #dagChunk, []);
+    (m8, r_eb, _) = add_region(m7, #elseBody, []);
+    (m9, r_eh, _) = add_region(m8, #elseHandler, []);
+    (m10, r_edef, _) = add_region(m9, #elseHandler, []);
+    m11 = m10 with {
+        region_pool = [r_g0, r_g1, -1, 99, r_pb0, r_pf0, r_dag0],
+        else_arm_pool = [ElseArm(atom: sym_id(1), handler: r_eh)],
+    };
+    (m12, _, _) = emit_nd(m11, r0, #theta(r_th), [], []);
+    (m13, _, _) = emit_nd(m12, r0, #lambda(r_lam, 0, 0), [], []);
+    (m14, _, _) = emit_nd(m13, r0, #gamma(id_span_empty()), [], []);
+    (m15, _, _) = emit_nd(m14, r0, #gamma(id_span_new(0, 4)), [], []);
+    (m16, _, _) = emit_nd(m15, r0, #parBool(#and, false, id_span_empty()), [], []);
+    (m17, _, _) = emit_nd(m16, r0, #parBool(#or, true, id_span_new(4, 1)), [], []);
+    (m18, _, _) = emit_nd(m17, r0, #parFork(#all, #inline, 0, id_span_empty()), [], []);
+    (m19, _, _) = emit_nd(m18, r0, #parFork(#all, #inline, 0, id_span_new(5, 1)), [], []);
+    (m20, _, _) = emit_nd(m19, r0, #dagSchedule(#inline, id_span_empty(), 0), [], []);
+    (m21, _, _) = emit_nd(m20, r0, #dagSchedule(#inline, id_span_new(6, 1), 0), [], []);
+    (m22, _, _) = emit_nd(m21, r0, #elseHandle(r_eb, id_span_empty(), #none), [], []);
+    (m23, _, _) = emit_nd(m22, r0, #elseHandle(r_eb, id_span_new(0, 1), #some(r_edef)), [], []);
+    (m24, _, _) = emit_nd(m23, r0, #elseHandle(r_eb, id_span_new(-1, 1), #none), [], []);
+    (m25, _, _) = emit_nd(m24, r0, #elseHandle(r_eb, id_span_new(99, 1), #none), [], []);
+    (m26, _, _) = emit_nd(m25, r0, #returnNode, [], []);
+    tree = collect_region_tree(m26, r0);
+    ok_tree = collect_region_tree(m26, -1).len == 0
+        && collect_region_tree(m26, 999).len == 0
+        && contains_int(tree, r0)
+        && contains_int(tree, r_th)
+        && contains_int(tree, r_lam)
+        && contains_int(tree, r_g0)
+        && contains_int(tree, r_g1)
+        && contains_int(tree, r_pb0)
+        && contains_int(tree, r_pf0)
+        && contains_int(tree, r_dag0)
+        && contains_int(tree, r_eb)
+        && contains_int(tree, r_eh)
+        && contains_int(tree, r_edef)
+        && !contains_int(tree, -1)
+        && !contains_int(tree, 99);
+    // Clean module with `#readOnly` and 0-output node.
+    (c0, cr0, _) = mk_mod([]);
+    ro_f = edge_fact_with_cost(edge_fact_with_purity(edge_fact_typed(#int), #readOnly), #constant(1));
+    (c1, _, _) = emit_nd(c0, cr0, #prim(#bytesMake), [], [ro_f]);
+    (c2, _, _) = emit_nd(c1, cr0, #returnNode, [], []);
+    // PortCall followed by another node + child region (short-circuits `!b` and `!bad`).
+    (p0, pr0, _) = mk_mod([]);
+    (p1, pr_sub, _) = add_region(p0, #thetaBody, []);
+    (p2, _, _) = emit_nd(p1, pr0, #portCall(sym_id(1), #read), [], []);
+    (p3, _, _) = emit_nd(p2, pr0, #theta(pr_sub), [], []);
+    // Impure first output followed by pure second output (short-circuits `!imp`).
+    (i0, ir0, _) = mk_mod([]);
+    imp_f = edge_fact_with_purity(edge_fact_typed(#int), #impure);
+    (i1, _, _) = emit_nd(i0, ir0, #prim(#bytesMake), [], [imp_f, edge_fact_typed(#int)]);
+    // Bounded cost (`@fuel`).
+    (b0, br0, _) = mk_mod([]);
+    bnd_f = edge_fact_with_cost(edge_fact_typed(#int), #bounded(10, 0));
+    (b1, _, _) = emit_nd(b0, br0, #prim(#bytesMake), [], [bnd_f]);
+    // `#state` output type.
+    (s0, sr0, _) = mk_mod([]);
+    (s1, _, _) = emit_nd(s0, sr0, #prim(#bytesMake), [], [edge_fact_typed(#state(sym_id(2)))]);
+    // `#strFromBytes` inside a nested `#theta` region.
+    (e0, er0, eps) = mk_mod([#bytes]);
+    (e1, er_sub, _) = add_region(e0, #thetaBody, []);
+    (e2, _, _) = emit_nd(
+        e1,
+        er_sub,
+        #prim(#strFromBytes),
+        [get_int(eps, 0, NO_IDX)],
+        [edge_fact_typed(#str)],
+    );
+    (e3, _, _) = emit_nd(e2, er0, #theta(er_sub), [], []);
+    ok_guards = !region_has_fuel_or_impure(c2, -1)
+        && !region_has_fuel_or_impure(c2, cr0)
+        && region_has_fuel_or_impure(p3, pr0)
+        && region_has_fuel_or_impure(i1, ir0)
+        && region_has_fuel_or_impure(b1, br0)
+        && region_has_fuel_or_impure(s1, sr0)
+        && !region_has_error_boundary(c2, -1)
+        && !region_has_error_boundary(c2, cr0)
+        && region_has_error_boundary(m26, r0)
+        && region_has_error_boundary(e3, er0);
+    ok_tree && ok_guards
+}
+
+/// Tests `value_escapes_region` across every sink and guard, plus `append_*` and `rewrite_node_in_place`.
+test_guards_escape_and_ir_mutations() -> bool {
+    (m0, r0, ps) = mk_mod([#bytes, #bytes, #bytes, #bytes]);
+    b0 = get_int(ps, 0, NO_IDX);
+    b1 = get_int(ps, 1, NO_IDX);
+    b2 = get_int(ps, 2, NO_IDX);
+    b3 = get_int(ps, 3, NO_IDX);
+    // `b0`: 0 uses; `b1`: 2 uses; `b2`: 1 use + `#shared`; `b3`: 1 use via `results`.
+    efs1 = if b2 >= 0 && b2 < m0.edge_facts.len {
+        m0.edge_facts.set(b2, edge_fact_with_alias(edge_fact_typed(#bytes), #shared))
+    } else { m0.edge_facts };
+    m1 = m0 with { edge_facts = efs1 };
+    (m2, _, _) = emit_nd(m1, r0, #prim(#bytesConcat), [b1, b1], [edge_fact_typed(#bytes)]);
+    (m3, _, _) = emit_nd(m2, r0, #prim(#bytesLen), [b2], [edge_fact_typed(#int)]);
+    m4 = set_res(m3, r0, [b3]);
+    uc = compute_value_use_counts(m4);
+    ok_basic = value_escapes_region(m4, -1, r0, uc)
+        && value_escapes_region(m4, 999, r0, uc)
+        && value_escapes_region(m4, b0, r0, uc)
+        && value_escapes_region(m4, b1, r0, uc)
+        && value_escapes_region(m4, b2, r0, uc)
+        && value_escapes_region(m4, b3, r0, uc);
+    // Non-escaping single-use consumer (`#bytesLen`).
+    (ne0, ner0, neps) = mk_mod([#bytes]);
+    neb0 = get_int(neps, 0, NO_IDX);
+    (ne1, _, _) = emit_nd(ne0, ner0, #prim(#bytesLen), [neb0], [edge_fact_typed(#int)]);
+    ok_non_esc = !value_escapes_region(ne1, neb0, ner0, compute_value_use_counts(ne1));
+    // All 7 escaping sink kinds.
+    ok_sinks = check_sink_escapes(#returnNode)
+        && check_sink_escapes(#apply(#direct(0)))
+        && check_sink_escapes(#portCall(sym_id(1), #push))
+        && check_sink_escapes(#lambda(0, 0, 0))
+        && check_sink_escapes(#prim(#recordMake))
+        && check_sink_escapes(#prim(#tupleMake))
+        && check_sink_escapes(#prim(#arrayMake));
+    // IR append and in-place rewrite helpers.
+    (a0, ar0, aps) = mk_mod([#int]);
+    ap0 = get_int(aps, 0, NO_IDX);
+    (a1, np0, _) = append_prim_node(a0, ar0, #bytesMake, [], edge_fact_typed(#bytes));
+    (a2, np2, _) = append_prim_node(a1, ar0, #add, [ap0, ap0], edge_fact_typed(#int));
+    (a3, _, vc77) = append_int_const_node(a2, ar0, 77);
+    a4 = rewrite_node_in_place(a3, -1, #returnNode, []);
+    a5 = rewrite_node_in_place(a4, 999, #returnNode, []);
+    a6 = rewrite_node_in_place(a5, np0, #prim(#bytesMake), []);
+    a7 = rewrite_node_in_place(a6, np2, #prim(#sub), [ap0, vc77]);
+    ok_mut = node_input_ids(a7, np0).len == 0
+        && node_output_ids(a7, np0).len == 1
+        && node_input_ids(a7, np2).len == 2
+        && match get_node_safe(a7, np2).kind { #prim(#sub) -> true, _ -> false }
+        && match int_const_of_value(a7, vc77) { #some(k) -> k == 77, _ -> false };
+    ok_basic && ok_non_esc && ok_sinks && ok_mut
+}
