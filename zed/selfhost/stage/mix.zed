@@ -6,10 +6,17 @@
 import hash.digest.{Digest};
 import hash.hasher.{hasher_new};
 import intern.interner.{StringInterner};
-import stage.bta.{analyze_bta};
+import stage.bta.{analyze_bta_validated};
 import stage.bta.types.{BtaConfig, BtaSeeds, BtaSummary, stage_level_compile_time};
 import stage.core_arr.{ints_contain};
-import stage.core_types.{ResidualZir, SpecArg, SpecDedupTable, plan_and_verify_rc, spec_arg_is_dynamic};
+import stage.core_types.{
+    ResidualZir,
+    SpecArg,
+    SpecDedupTable,
+    StageError,
+    plan_and_verify_rc,
+    spec_arg_is_dynamic,
+};
 import stage.interval_set_pe.{fold_static_interval_sets};
 import stage.memo.{MixResidualCache, dom_mix_l1_key, mix_cache_absorb_spec_dedup, mix_cache_state_digest};
 import stage.mix.dce.{compact_dead_pure_nodes};
@@ -20,7 +27,8 @@ import zir.facts.{EdgeFact, edge_fact_with_alias};
 import zir.hash.{alpha_hash_module};
 import zir.ir.{ZirModule};
 import zir.ir_ids.{FuncId};
-import zir.tree_shake.types.{tree_shake_stats_remapped_func};
+import zir.rc_model.{ModuleRcPlan};
+import zir.tree_shake.types.{TreeShakeStats, tree_shake_stats_remapped_func};
 import zir.validate.{validate_module};
 
 /// Runs direct memoized partial evaluation (`mix`) over an entire `PreSpecZir` module, driven by
@@ -33,24 +41,21 @@ mix_module(
     cache: MixResidualCache,
 ) -> (StringInterner, MixResidualCache, #ok(MixOutput) | #err(MixError)) {
     synced = config with { bta = config.bta with { limits = config.limits } };
-    match validate_module(pre_spec) {
-        #err(ze) -> (interner, cache, #err(#stageErr(#invalidZir(ze)))),
-        #ok -> match prepare_mix_context(pre_spec, seeds, interner, synced.bta) {
+    match prepare_mix_context(pre_spec, seeds, interner, synced.bta, false) {
+        #err(e) -> (interner, cache, #err(e)),
+        #ok((pre_spec_hash, bta, l1_ctx)) -> match run_mix_pass(
+            pre_spec,
+            bta,
+            seeds,
+            l1_ctx,
+            #none,
+            [],
+            interner,
+            synced,
+            cache,
+        ) {
             #err(e) -> (interner, cache, #err(e)),
-            #ok((pre_spec_hash, bta, l1_ctx)) -> match run_mix_pass(
-                pre_spec,
-                bta,
-                seeds,
-                l1_ctx,
-                #none,
-                [],
-                interner,
-                synced,
-                cache,
-            ) {
-                #err(e) -> (interner, cache, #err(e)),
-                #ok(raw) -> finalize_mix_output(pre_spec_hash, bta, raw, #none),
-            },
+            #ok(raw) -> finalize_mix_output(pre_spec_hash, bta, raw, #none),
         },
     }
 }
@@ -89,7 +94,7 @@ mix_function(
             }.sp;
             aug_seeds = seeds_e with { static_params = aug_sp };
             synced = config with { bta = config.bta with { limits = config.limits } };
-            match prepare_mix_context(pre_spec, aug_seeds, interner, synced.bta) {
+            match prepare_mix_context(pre_spec, aug_seeds, interner, synced.bta, true) {
                 #err(e) -> (interner, cache, #err(e)),
                 #ok((pre_spec_hash, bta, l1_ctx)) -> match run_mix_pass(
                     pre_spec,
@@ -131,16 +136,30 @@ mix_classified(
     }
 }
 
+/// Computes α-invariant BLAKE3 module digest for [m], mapping `ZirError` into `StageError`.
+local hash_zir_module(m: ZirModule, interner: StringInterner) -> #ok(Digest) | #err(StageError) {
+    match alpha_hash_module(m, interner) { #err(ze) -> #err(#invalidZir(ze)), d -> #ok(d) }
+}
+
 /// Computes `(pre_spec_hash, BtaSummary, l1_context_digest)` before running `mix`.
-local prepare_mix_context(m: ZirModule, seeds: BtaSeeds, interner: StringInterner, bta_cfg: BtaConfig) -> #ok(
-    (Digest, BtaSummary, Digest),
-)
-    | #err(MixError) {
-    match alpha_hash_module(m, interner) {
-        #err(ze) -> #err(#stageErr(#invalidZir(ze))),
-        pre_hash -> match analyze_bta(m, seeds, interner, bta_cfg) {
-            #err(be) -> #err(#btaErr(be)),
-            #ok(bta) -> #ok((pre_hash, bta, compute_l1_context_digest(pre_hash, bta.digest))),
+local prepare_mix_context(
+    m: ZirModule,
+    seeds: BtaSeeds,
+    interner: StringInterner,
+    bta_cfg: BtaConfig,
+    already_validated: bool,
+) -> #ok((Digest, BtaSummary, Digest)) | #err(MixError) {
+    match hash_zir_module(m, interner) {
+        #err(se) -> #err(#stageErr(se)),
+        #ok(pre_hash) -> {
+            v_res = if already_validated then #ok else validate_module(m);
+            match v_res {
+                #err(ze) -> #err(#stageErr(#invalidZir(ze))),
+                #ok -> match analyze_bta_validated(m, seeds, interner, bta_cfg) {
+                    #err(be) -> #err(#btaErr(be)),
+                    #ok(bta) -> #ok((pre_hash, bta, compute_l1_context_digest(pre_hash, bta.digest))),
+                },
+            }
         },
     }
 }
@@ -151,6 +170,56 @@ local compute_l1_context_digest(pre_spec_hash: Digest, bta_digest: Digest) -> Di
     .write_digest(pre_spec_hash)
     .write_digest(bta_digest).finish;
 
+/// Runs interval-set PE, pure-leaf DCE, mandatory tree-shaking, validation, RC verification, and alpha hash
+/// over a raw `mix` candidate [raw_mod].
+finalize_mix_zir_pipeline(
+    raw_mod: ZirModule,
+    target_func: #none | #some(FuncId),
+    interner: StringInterner,
+) -> #ok((ZirModule, ModuleRcPlan, TreeShakeStats, Digest, int)) | #err(StageError) {
+    match fold_static_interval_sets(raw_mod) {
+        #err(ze) -> #err(#invalidZir(ze)),
+        #ok((iv_mod, iv_folded)) -> match compact_dead_pure_nodes(iv_mod) {
+            #err(ze) -> #err(#invalidZir(ze)),
+            #ok(compacted) -> match shake_mix_module(compacted, target_func) {
+                #err(se) -> #err(se),
+                #ok((shaken0, ts_stats)) -> {
+                    shaken1 = match target_func {
+                        #none -> shaken0,
+                        #some(orig_t) -> match tree_shake_stats_remapped_func(ts_stats, orig_t) {
+                            #none -> shaken0,
+                            #some(nt) -> shaken0 with {
+                                funcs = for i in 0..<shaken0.funcs.len {
+                                    fd = shaken0.funcs[i];
+                                    if i == nt then fd with { exported = true } else fd
+                                },
+                            },
+                        },
+                    };
+                    efs = loop i {
+                        initial .out: [EdgeFact] = [];
+                        while i < shaken1.edge_facts.len;
+                        out' = out.push(edge_fact_with_alias(shaken1.edge_facts[i], #unknown));
+                    }.out;
+                    shaken2 = shaken1 with { edge_facts = efs };
+                    match validate_module(shaken2) {
+                        #err(ze) -> #err(#invalidZir(ze)),
+                        #ok -> match plan_and_verify_rc(shaken2) {
+                            #err(rce) -> #err(#rcPlan(rce)),
+                            #ok((shaken3, rc_plan)) -> match hash_zir_module(shaken3, interner) {
+                                #err(se) -> #err(se),
+                                #ok(residual_hash) -> #ok(
+                                    (shaken3, rc_plan, ts_stats, residual_hash, iv_folded),
+                                ),
+                            },
+                        },
+                    }
+                },
+            },
+        },
+    }
+}
+
 /// Runs interval-set PE, pure-leaf DCE, mandatory tree-shaking, validation, RC verification, and alpha hash.
 local finalize_mix_output(
     pre_spec_hash: Digest,
@@ -158,82 +227,31 @@ local finalize_mix_output(
     raw: MixRunRaw,
     target_func: #none | #some(FuncId),
 ) -> (StringInterner, MixResidualCache, #ok(MixOutput) | #err(MixError)) {
-    match fold_static_interval_sets(raw.module) {
-        #err(ze) -> (raw.interner, raw.cache, #err(#stageErr(#invalidZir(ze)))),
-        #ok((iv_mod, iv_folded)) -> match compact_dead_pure_nodes(iv_mod) {
-            #err(ze) -> (raw.interner, raw.cache, #err(#stageErr(#invalidZir(ze)))),
-            #ok(compacted) -> match shake_mix_module(compacted, target_func) {
-                #err(se) -> (raw.interner, raw.cache, #err(#stageErr(se))),
-                #ok((shaken0, ts_stats)) -> {
-                    shaken1 = match target_func {
-                        #none -> shaken0,
-                        #some(orig_t) -> match tree_shake_stats_remapped_func(ts_stats, orig_t) {
-                            #none -> shaken0,
-                            #some(nt) -> if nt >= 0 && nt < shaken0.funcs.len {
-                                fs0 = shaken0.funcs;
-                                s_e = shaken0 with { funcs = [] };
-                                {
-                                    fd = fs0[nt];
-                                    fs2 = if nt >= 0 && nt < fs0.len {
-                                        fs0.set(nt, fd with { exported = true })
-                                    } else { fs0 };
-                                    s_e with { funcs = fs2 }
-                                }
-                            } else { shaken0 },
-                        },
-                    };
-                    efs = loop i {
-                        initial .out: [EdgeFact] = [];
-                        while i < shaken1.edge_facts.len;
-                        out' = {
-                            f = shaken1.edge_facts[i];
-                            out.push(edge_fact_with_alias(f, #unknown))
-                        };
-                    }.out;
-                    shaken2 = shaken1 with { edge_facts = efs };
-                    match validate_module(shaken2) {
-                        #err(ze) -> (raw.interner, raw.cache, #err(#stageErr(#invalidZir(ze)))),
-                        #ok -> match plan_and_verify_rc(shaken2) {
-                            #err(rce) -> (raw.interner, raw.cache, #err(#stageErr(#rcPlan(rce)))),
-                            #ok((shaken3, rc_plan)) -> match alpha_hash_module(shaken3, raw.interner) {
-                                #err(ze) -> (raw.interner, raw.cache, #err(#stageErr(#invalidZir(ze)))),
-                                residual_hash -> {
-                                    stats = raw.stats with {
-                                        folded_values = raw.stats.folded_values + iv_folded,
-                                        tree_shake_funcs_removed = ts_stats.funcs_removed,
-                                        tree_shake_regions_removed = ts_stats.regions_removed,
-                                        tree_shake_nodes_removed = ts_stats.nodes_removed,
-                                        cache_telemetry = raw.cache.telemetry,
-                                    };
-                                    cache_state_digest = mix_cache_state_digest(raw.cache);
-                                    residual = ResidualZir(
-                                        pre_spec_hash:,
-                                        residual_module: shaken3,
-                                        residual_rc_plan: rc_plan,
-                                        side_table: raw.side_table,
-                                        folded_values: stats.folded_values,
-                                        pruned_branches: stats.pruned_branches,
-                                        tree_shake_stats: ts_stats,
-                                    );
-                                    (
-                                        raw.interner,
-                                        raw.cache,
-                                        #ok(
-                                            MixOutput(
-                                                residual:,
-                                                bta:,
-                                                stats:,
-                                                residual_hash:,
-                                                cache_state_digest:,
-                                            ),
-                                        ),
-                                    )
-                                },
-                            },
-                        },
-                    }
-                },
-            },
+    match finalize_mix_zir_pipeline(raw.module, target_func, raw.interner) {
+        #err(se) -> (raw.interner, raw.cache, #err(#stageErr(se))),
+        #ok((shaken3, rc_plan, ts_stats, residual_hash, iv_folded)) -> {
+            stats = raw.stats with {
+                folded_values = raw.stats.folded_values + iv_folded,
+                tree_shake_funcs_removed = ts_stats.funcs_removed,
+                tree_shake_regions_removed = ts_stats.regions_removed,
+                tree_shake_nodes_removed = ts_stats.nodes_removed,
+                cache_telemetry = raw.cache.telemetry,
+            };
+            cache_state_digest = mix_cache_state_digest(raw.cache);
+            residual = ResidualZir(
+                pre_spec_hash:,
+                residual_module: shaken3,
+                residual_rc_plan: rc_plan,
+                side_table: raw.side_table,
+                folded_values: stats.folded_values,
+                pruned_branches: stats.pruned_branches,
+                tree_shake_stats: ts_stats,
+            );
+            (
+                raw.interner,
+                raw.cache,
+                #ok(MixOutput(residual:, bta:, stats:, residual_hash:, cache_state_digest:)),
+            )
         },
     }
 }
