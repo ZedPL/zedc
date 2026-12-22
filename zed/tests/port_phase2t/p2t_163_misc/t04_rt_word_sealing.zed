@@ -1,0 +1,469 @@
+//! Pure-Zed test port for `zed-rt` `Word` field sealing, `Word::from_raw_parts` canonicalization, safe
+//! unforgeable `OwnedWord`/`WordRef` lifecycle across all 13 container types, cross-heap isolation,
+//! non-destructive release error recovery (zero RC, corrupted non-atomic & atomic capacity), and OOM
+//! propagation.
+//!
+//! Ports: crates/zed-rt/tests/word_sealing_tests.rs
+
+/// Immediate tag codes matching `zed-rt::word::tag`.
+local TAG = { #unit -> 0, #bool -> 1, #int -> 2, #f64 -> 3, #atom -> 4, #heapPtr -> 5, #badTag -> 99 };
+
+/// Bit masks and canonical payloads for `Word::from_raw_parts` and atomic RC promotion.
+local BITS = {
+    #u32Mask -> 4294967295,
+    #negZeroBits -> -9223372036854775808,
+    #snanBits -> 9218868437227405313,
+    #canonQnan -> 9221120237041090560,
+    #expMask -> 9218868437227405312,
+    #mantMask -> 4503599627370495,
+    #rcAtomicBit -> 1073741824,
+    #deadPayload -> 57005,
+    #hiAtomPrefix -> 43981,
+};
+
+/// Heap object tags across all 13 runtime container kinds.
+type ObjTag = #ropeLeaf
+    | #bytes
+    | #bigInt
+    | #range
+    | #rangeOpen
+    | #tuple
+    | #array
+    | #pvec
+    | #pset
+    | #pmap
+    | #record
+    | #atomPayload
+    | #closure;
+
+/// Runtime error atoms mirroring `RtError`.
+type RtErr = #refCount | #notHeapPtr | #outOfMemory | #tagMismatch;
+
+/// Sealed raw runtime word carrying `(tag, payload_bits)`.
+struct Word { tag: int, payload: int }
+
+/// Unforgeable owned handle binding a [Word] to its owning heap ID (`0` for scalars).
+struct OwnedWord { word: Word, heap_id: int }
+
+/// Lifetime-bound borrowed view of a [Word] tied to a heap ID (`0` for scalars).
+struct WordRef { word: Word, heap_id: int }
+
+/// Modeled heap object header + payload metadata inside a [SealHeap].
+struct HeapObj {
+    obj_tag: ObjTag,
+    rc: int,
+    len: int,
+    cap: int,
+    text: Utf8String,
+    items: [int],
+    aux: int,
+    alive: bool,
+}
+
+/// Modeled `RtHeap` with unique `heap_id`, allocation budget, and exact `live_objects` tracking.
+struct SealHeap { heap_id: int, mem_limit: int, used_bytes: int, live_objects: int, objs: [HeapObj] }
+
+/// Non-destructive release error preserving the rejected [OwnedWord] for safe caller recovery.
+struct ReleaseErr { handle: OwnedWord, error: RtErr }
+
+/// Tagged result for `release_owned`.
+type ReleaseRes = #ok(SealHeap) | #releaseErr(ReleaseErr);
+
+/// Compares two [Word] values structurally.
+local word_eq(a: Word, b: Word) -> bool = a.tag == b.tag && a.payload == b.payload;
+
+/// Constructs a canonical unit [Word].
+local word_unit() -> Word = Word(tag: TAG[#unit], payload: 0);
+
+/// Constructs a canonical boolean [Word].
+local word_bool(b: bool) -> Word = Word(tag: TAG[#bool], payload: if b then 1 else 0);
+
+/// Constructs a canonical signed integer [Word].
+local word_int(n: int) -> Word = Word(tag: TAG[#int], payload: n);
+
+/// Constructs a canonical `f64` [Word] from raw IEEE-754 bits, canonicalizing any NaN.
+local word_f64_bits(bits: int) -> Word {
+    is_nan = bitAnd(bits, BITS[#expMask]) == BITS[#expMask] && bitAnd(bits, BITS[#mantMask]) != 0;
+    Word(tag: TAG[#f64], payload: if is_nan then BITS[#canonQnan] else bits)
+}
+
+/// Constructs a canonical atom [Word] (low 32 bits).
+local word_atom(id: int) -> Word = Word(tag: TAG[#atom], payload: bitAnd(id, BITS[#u32Mask]));
+
+/// Canonicalizes raw `(tag, payload)` parts mirroring `Word::from_raw_parts`.
+local word_from_raw_parts(tag: int, payload: int) -> Word {
+    if tag == TAG[#unit] { word_unit() } else if tag == TAG[#bool] { word_bool(payload != 0) } else if tag
+        == TAG[#f64] { word_f64_bits(payload) } else if tag == TAG[#atom] { word_atom(payload) } else {
+        Word(tag:, payload:)
+    }
+}
+
+/// Returns `true` iff [tag] is a valid immediate scalar tag.
+local is_scalar_tag(tag: int) -> bool {
+    tag == TAG[#unit] || tag == TAG[#bool] || tag == TAG[#int] || tag == TAG[#f64] || tag == TAG[#atom]
+}
+
+/// Wraps a raw scalar [Word] in an [OwnedWord], rejecting heap pointers and invalid tags.
+local owned_from_scalar(w: Word) -> #ok(OwnedWord) | #err(RtErr) {
+    if is_scalar_tag(w.tag) { #ok(OwnedWord(word: w, heap_id: 0)) } else { #err(#refCount) }
+}
+
+/// Wraps a raw scalar [Word] in a [WordRef], rejecting heap pointers and invalid tags.
+local ref_from_scalar(w: Word) -> #ok(WordRef) | #err(RtErr) {
+    if is_scalar_tag(w.tag) { #ok(WordRef(word: w, heap_id: 0)) } else { #err(#refCount) }
+}
+
+/// Validates and wraps a raw [Word] against [h] (`OwnedWord::from_raw_word`).
+local owned_from_raw_word(h: SealHeap, w: Word) -> #ok(OwnedWord) | #err(RtErr) {
+    if is_scalar_tag(w.tag) { #ok(OwnedWord(word: w, heap_id: 0)) } else if w.tag != TAG[#heapPtr] {
+        #err(#refCount)
+    } else if w.payload == 0 { #err(#notHeapPtr) } else {
+        idx = w.payload - 1;
+        if idx >= 0 && idx < h.objs.len && h.objs[idx].alive {
+            #ok(OwnedWord(word: w, heap_id: h.heap_id))
+        } else { #err(#refCount) }
+    }
+}
+
+/// Checks whether [h] owns handle [ow] (all heaps own scalars).
+local heap_owns(h: SealHeap, ow: OwnedWord) -> bool {
+    ow.word.tag != TAG[#heapPtr] || ow.heap_id == h.heap_id
+}
+
+/// Checks whether [h] owns borrowed [wr] (all heaps own scalars).
+local heap_owns_ref(h: SealHeap, wr: WordRef) -> bool {
+    wr.word.tag != TAG[#heapPtr] || wr.heap_id == h.heap_id
+}
+
+/// Borrows [ow] against [h], failing closed with `#err(#refCount)` on cross-heap mismatch.
+local owned_as_ref(h: SealHeap, ow: OwnedWord) -> #ok(WordRef) | #err(RtErr) {
+    if heap_owns(h, ow) { #ok(WordRef(word: ow.word, heap_id: ow.heap_id)) } else { #err(#refCount) }
+}
+
+/// Reads slot [idx] from [xs], returning a dead placeholder if out of bounds.
+local get_obj(xs: [HeapObj], idx: int) -> HeapObj {
+    if idx >= 0 && idx < xs.len { xs[idx] } else {
+        HeapObj(obj_tag: #tuple, rc: 0, len: 0, cap: 0, text: "", items: [], aux: 0, alive: false)
+    }
+}
+
+/// Updates slot [idx] in [xs] with Perceus `RC == 1` reuse.
+local set_obj(xs: [HeapObj], idx: int, obj: HeapObj) -> [HeapObj] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, obj) } else { xs }
+}
+
+/// Allocates a container object of [tag] in [h], validating child ownership and budget.
+local alloc_owned(h: SealHeap, tag: ObjTag, text: Utf8String, children: [OwnedWord], aux: int) -> #ok(
+    (SealHeap, OwnedWord),
+)
+    | #err(RtErr) {
+    children_ok = loop i {
+        initial ok = true;
+        while i < children.len;
+        ok' = ok && heap_owns(h, children[i]);
+        ok'
+    };
+    if !children_ok { #err(#refCount) } else if h.mem_limit >= 0 && h.used_bytes + 64 > h.mem_limit {
+        #err(#outOfMemory)
+    } else {
+        item_ids = for i in 0..<children.len { children[i].word.payload };
+        obj = HeapObj(
+            obj_tag: tag,
+            rc: 1,
+            len: item_ids.len,
+            cap: item_ids.len,
+            text:,
+            items: item_ids,
+            aux:,
+            alive: true,
+        );
+        ptr = h.objs.len + 1;
+        h2 = h with {
+            objs = h.objs.push(obj),
+            used_bytes = h.used_bytes + 64,
+            live_objects = h.live_objects + 1,
+        };
+        #ok((h2, OwnedWord(word: Word(tag: TAG[#heapPtr], payload: ptr), heap_id: h.heap_id)))
+    }
+}
+
+/// Retains [ow] on [h] (scalars are immediate; heap pointers increment RC).
+local retain_owned(h: SealHeap, ow: OwnedWord) -> #ok((SealHeap, OwnedWord)) | #err(RtErr) {
+    if !heap_owns(h, ow) { #err(#refCount) } else if ow.word.tag != TAG[#heapPtr] { #ok((h, ow)) } else {
+        idx = ow.word.payload - 1;
+        if idx < 0 || idx >= h.objs.len || !h.objs[idx].alive { #err(#refCount) } else {
+            obj = h.objs[idx];
+            h2 = h with { objs = set_obj(h.objs, idx, obj with { rc = obj.rc + 1 }) };
+            #ok((h2, ow))
+        }
+    }
+}
+
+/// Promotes heap object [ow] to atomic refcount (`RC_ATOMIC_BIT | rc`).
+local promote_rc_atomic(h: SealHeap, ow: OwnedWord) -> #ok(SealHeap) | #err(RtErr) {
+    idx = ow.word.payload - 1;
+    if !heap_owns(h, ow) || idx < 0 || idx >= h.objs.len || !h.objs[idx].alive { #err(#refCount) } else {
+        obj = h.objs[idx];
+        #ok(h with { objs = set_obj(h.objs, idx, obj with { rc = bitOr(obj.rc, BITS[#rcAtomicBit]) }) })
+    }
+}
+
+/// Non-destructively releases [ow] from [h]; on cross-heap, zero-RC, or `cap < len` corruption, preserves
+/// `live_objects` & refcount untouched and returns `#releaseErr` with the recovered handle!
+local release_owned(h: SealHeap, ow: OwnedWord) -> ReleaseRes {
+    if !heap_owns(h, ow) { #releaseErr(ReleaseErr(handle: ow, error: #refCount)) } else if ow.word.tag
+        != TAG[#heapPtr] { #ok(h) } else {
+        idx = ow.word.payload - 1;
+        if idx < 0 || idx >= h.objs.len || !h.objs[idx].alive {
+            #releaseErr(ReleaseErr(handle: ow, error: #refCount))
+        } else {
+            obj = h.objs[idx];
+            is_atomic = bitAnd(obj.rc, BITS[#rcAtomicBit]) != 0;
+            count = bitAnd(obj.rc, BITS[#rcAtomicBit] - 1);
+            if count == 0 { #releaseErr(ReleaseErr(handle: ow, error: #refCount)) } else if count == 1
+                && obj.cap < obj.len {
+                #releaseErr(ReleaseErr(handle: ow, error: #outOfMemory))
+            } else if count == 1 {
+                dead = obj with { rc = if is_atomic then BITS[#rcAtomicBit] else 0, alive = false };
+                #ok(h with { objs = set_obj(h.objs, idx, dead), live_objects = h.live_objects - 1 })
+            } else {
+                next_rc = if is_atomic then bitOr(BITS[#rcAtomicBit], count - 1) else count - 1;
+                #ok(h with { objs = set_obj(h.objs, idx, obj with { rc = next_rc }) })
+            }
+        }
+    }
+}
+
+/// Safely inspects the [ObjTag] of [wr] against [h], failing closed on cross-heap or non-heap words.
+local inspect_obj_tag(h: SealHeap, wr: WordRef) -> #ok(ObjTag) | #err(RtErr) {
+    if !heap_owns_ref(h, wr) { #err(#refCount) } else if wr.word.tag != TAG[#heapPtr] {
+        #err(#tagMismatch)
+    } else {
+        idx = wr.word.payload - 1;
+        if idx < 0 || idx >= h.objs.len || !h.objs[idx].alive { #err(#refCount) } else {
+            #ok(h.objs[idx].obj_tag)
+        }
+    }
+}
+
+/// Safely inspects the expected container payload of [wr] against [h].
+local inspect_expect(h: SealHeap, wr: WordRef, want: ObjTag) -> #ok(HeapObj) | #err(RtErr) {
+    if !heap_owns_ref(h, wr) { #err(#refCount) } else if wr.word.tag != TAG[#heapPtr] {
+        #err(#tagMismatch)
+    } else {
+        idx = wr.word.payload - 1;
+        if idx < 0 || idx >= h.objs.len || !h.objs[idx].alive { #err(#refCount) } else if h.objs[idx].obj_tag
+            != want { #err(#tagMismatch) } else { #ok(h.objs[idx]) }
+    }
+}
+
+/// Tests non-destructive error recovery for corrupted zero-RC, non-atomic `cap < len`, and atomic
+/// `cap < len`.
+local check_corrupt_release_recovery(ha0: SealHeap, i1: OwnedWord) -> bool {
+    match alloc_owned(ha0, #tuple, "", [i1], 0) {
+        #err(_) -> false,
+        #ok((ha1, probe)) -> {
+            p_idx = probe.word.payload - 1;
+            base_live = ha1.live_objects;
+            p_obj = get_obj(ha1.objs, p_idx);
+            ha_z = ha1 with { objs = set_obj(ha1.objs, p_idx, p_obj with { rc = 0 }) };
+            ok_a = match release_owned(ha_z, probe) {
+                #releaseErr(e) -> e.error == #refCount && ha_z.live_objects == base_live,
+                #ok(_) -> false,
+            };
+            ha_c = ha1 with { objs = set_obj(ha1.objs, p_idx, p_obj with { cap = 0 }) };
+            ok_b = match release_owned(ha_c, probe) {
+                #releaseErr(e) -> e.error == #outOfMemory
+                    && ha_c.live_objects == base_live
+                    && get_obj(ha_c.objs, p_idx).rc == 1,
+                #ok(_) -> false,
+            };
+            ok_c = match promote_rc_atomic(ha1, probe) {
+                #err(_) -> false,
+                #ok(ha_at) -> {
+                    a_obj = get_obj(ha_at.objs, p_idx);
+                    ha_ac = ha_at with { objs = set_obj(ha_at.objs, p_idx, a_obj with { cap = 0 }) };
+                    match release_owned(ha_ac, probe) {
+                        #releaseErr(e) -> e.error == #outOfMemory
+                            && ha_ac.live_objects == base_live
+                            && get_obj(ha_ac.objs, p_idx).rc == bitOr(BITS[#rcAtomicBit], 1),
+                        #ok(_) -> false,
+                    }
+                },
+            };
+            ok_a && ok_b && ok_c
+        },
+    }
+}
+
+/// Tests scalar getters, `from_raw_parts` canonicalization, and `OwnedWord`/`WordRef` scalar/raw guards.
+test_word_getters_canonicalization_and_scalar_guards() -> bool {
+    u = word_unit();
+    b = word_bool(true);
+    i = word_int(-77);
+    f = word_f64_bits(BITS[#negZeroBits]);
+    a = word_atom(123);
+    get_ok = u.tag == TAG[#unit]
+        && u.payload == 0
+        && b.tag == TAG[#bool]
+        && b.payload == 1
+        && i.tag == TAG[#int]
+        && i.payload == -77
+        && f.tag == TAG[#f64]
+        && f.payload == BITS[#negZeroBits]
+        && a.tag == TAG[#atom]
+        && a.payload == 123;
+
+    hi_atom = bitOr(shl(BITS[#hiAtomPrefix], 32), 42);
+    canon_ok = word_eq(word_from_raw_parts(TAG[#unit], BITS[#deadPayload]), word_unit())
+        && word_eq(word_from_raw_parts(TAG[#bool], 99), word_bool(true))
+        && word_eq(word_from_raw_parts(TAG[#bool], 0), word_bool(false))
+        && word_from_raw_parts(TAG[#f64], BITS[#snanBits]).payload == BITS[#canonQnan]
+        && word_eq(word_from_raw_parts(TAG[#atom], hi_atom), word_atom(42))
+        && word_eq(word_from_raw_parts(TAG[#heapPtr], 0), Word(tag: TAG[#heapPtr], payload: 0));
+
+    h_emp = SealHeap(heap_id: 1, mem_limit: -1, used_bytes: 0, live_objects: 0, objs: []);
+    h_src0 = SealHeap(heap_id: 2, mem_limit: -1, used_bytes: 0, live_objects: 0, objs: []);
+    guard_ok = match alloc_owned(h_src0, #ropeLeaf, "secret-heap-string-payload", [], 0) {
+        #err(_) -> false,
+        #ok((h_src1, live)) -> {
+            raw_live = live.word;
+            null_ptr = Word(tag: TAG[#heapPtr], payload: 0);
+            bad_tag = Word(tag: TAG[#badTag], payload: 0);
+            sc_ok = match owned_from_scalar(word_int(-5)) {
+                #ok(ow) -> ow.word.payload == -5,
+                #err(_) -> false,
+            }
+                && match ref_from_scalar(word_int(11)) { #ok(wr) -> wr.word.payload == 11, #err(_) -> false }
+                && owned_from_scalar(raw_live) is #err(#refCount)
+                && ref_from_scalar(raw_live) is #err(#refCount)
+                && owned_from_scalar(null_ptr) is #err(#refCount)
+                && owned_from_scalar(bad_tag) is #err(#refCount)
+                && ref_from_scalar(null_ptr) is #err(#refCount)
+                && ref_from_scalar(bad_tag) is #err(#refCount);
+            raw_ok = owned_from_raw_word(h_emp, raw_live) is #err(#refCount)
+                && owned_from_raw_word(h_emp, null_ptr) is #err(#notHeapPtr)
+                && owned_from_raw_word(h_emp, bad_tag) is #err(#refCount)
+                && match owned_from_raw_word(h_emp, word_int(3)) {
+                    #ok(ow) -> ow.word.payload == 3,
+                    #err(_) -> false,
+                };
+            round_ok = match retain_owned(h_src1, live) {
+                #err(_) -> false,
+                #ok((h_src2, _)) -> match owned_from_raw_word(h_src2, raw_live) {
+                    #err(_) -> false,
+                    #ok(wrapped) -> match release_owned(h_src2, wrapped) {
+                        #releaseErr(_) -> false,
+                        #ok(h_src3) -> match release_owned(h_src3, live) {
+                            #releaseErr(_) -> false,
+                            #ok(h_src4) -> h_src4.live_objects == 0,
+                        },
+                    },
+                },
+            };
+            sc_ok && raw_ok && round_ok
+        },
+    };
+    get_ok && canon_ok && guard_ok
+} test { () -> true }
+
+/// Tests all 13 container lifecycles, cross-heap isolation, non-destructive release recovery, and OOM.
+test_container_lifecycle_cross_heap_recovery_and_oom() -> bool {
+    ha0 = SealHeap(heap_id: 1, mem_limit: -1, used_bytes: 0, live_objects: 0, objs: []);
+    hb0 = SealHeap(heap_id: 2, mem_limit: -1, used_bytes: 0, live_objects: 0, objs: []);
+    i1 = OwnedWord(word: word_int(1), heap_id: 0);
+    tags: [ObjTag] = [
+        #ropeLeaf,
+        #bytes,
+        #bigInt,
+        #range,
+        #rangeOpen,
+        #tuple,
+        #array,
+        #pvec,
+        #pset,
+        #pmap,
+        #record,
+        #atomPayload,
+        #closure,
+    ];
+    built = loop i {
+        initial .ha = ha0;
+        initial .handles: [OwnedWord] = [];
+        initial .ok = true;
+        while i < tags.len;
+        t = tags[i];
+        match alloc_owned(ha, t, "hello-heap-rope-payload", [i1], 77) {
+            #ok((ha2, hw)) -> {
+                ok' = ok
+                    && heap_owns(ha2, hw)
+                    && !heap_owns(hb0, hw)
+                    && match owned_as_ref(ha2, hw) {
+                        #ok(w) -> inspect_obj_tag(ha2, w) == #ok(t)
+                            && inspect_expect(ha2, w, t) is #ok(..)
+                            && inspect_obj_tag(hb0, w) == #err(#refCount)
+                            && inspect_expect(hb0, w, t) is #err(#refCount),
+                        #err(_) -> false,
+                    }
+                    && owned_as_ref(hb0, hw) is #err(#refCount)
+                    && retain_owned(hb0, hw) is #err(#refCount)
+                    && alloc_owned(hb0, t, "", [hw], 0) is #err(#refCount);
+                ha' = ha2;
+                handles' = handles.push(hw);
+            },
+            #err(_) -> {
+                ok' = false;
+            },
+        };
+    };
+
+    cross_rel_ok = if built.handles.len > 0 {
+        first_h = built.handles[0];
+        match retain_owned(built.ha, first_h) {
+            #err(_) -> false,
+            #ok((ha_ret, dup_h)) -> match release_owned(hb0, dup_h) {
+                #ok(_) -> false,
+                #releaseErr(err) -> err.error == #refCount
+                    && match release_owned(ha_ret, err.handle) {
+                        #releaseErr(_) -> false,
+                        #ok(ha_back) -> ha_back.live_objects == built.ha.live_objects,
+                    },
+            },
+        }
+    } else { false };
+
+    rec_ok = check_corrupt_release_recovery(built.ha, i1);
+    drained = loop i {
+        initial .ha = built.ha;
+        initial .ok = true;
+        while i < built.handles.len;
+        match release_owned(ha, built.handles[i]) {
+            #releaseErr(_) -> {
+                ok' = false;
+            },
+            #ok(ha2) -> {
+                ha' = ha2;
+            },
+        };
+    };
+    sc_ref = WordRef(word: word_int(0), heap_id: 0);
+    tag_mismatch_ok = inspect_expect(drained.ha, sc_ref, #array) is #err(#tagMismatch)
+        && inspect_expect(drained.ha, sc_ref, #atomPayload) is #err(#tagMismatch)
+        && inspect_expect(drained.ha, sc_ref, #closure) is #err(#tagMismatch)
+        && inspect_expect(drained.ha, sc_ref, #bigInt) is #err(#tagMismatch);
+    oom_heap = SealHeap(heap_id: 9, mem_limit: 0, used_bytes: 0, live_objects: 0, objs: []);
+    oom_ok = loop i {
+        initial ok = true;
+        while i < tags.len;
+        ok' = ok && alloc_owned(oom_heap, tags[i], "oom-probe", [i1], 0) is #err(#outOfMemory);
+        ok'
+    };
+
+    built.ok
+        && cross_rel_ok
+        && rec_ok
+        && drained.ok
+        && drained.ha.live_objects == 0
+        && tag_mismatch_ok
+        && oom_ok
+} test { () -> true }
