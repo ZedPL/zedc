@@ -1,0 +1,262 @@
+//! Pure-Zed unit tests for `driver.incremental_session`.
+//!
+//! Covers `incremental_session_from_units` (including graph error and memo-limit commit error),
+//! `incremental_session_from_loaded_workspace` (error diagnostics, clean DAG, and graph error bridge),
+//! `incremental_session_apply_edits` (early cutoff under `#exportAddress` and `#interfaceOnly`, propagation,
+//! CALM barriers, syntax-error delta tracking, empty/multi edits, unknown unit, duplicate delta), rank
+//! consistency, stats, snapshot lookups, teardown (`close`), and `verify_certified_zir_cone`.
+
+import diag.bag.{diag_bag_new, diag_bag_push};
+import diag.model.{diag_error};
+import driver.incremental_session.{
+    incremental_session_apply_edits,
+    incremental_session_close,
+    incremental_session_from_loaded_workspace,
+    incremental_session_from_units,
+    incremental_session_live_heap_objects,
+    incremental_session_snapshot,
+    incremental_session_stats,
+    incremental_session_unit_count,
+    incremental_session_verify_rank_consistency,
+    verify_certified_zir_cone,
+};
+import driver.incremental_session_eval.{IncrementalUnitInput};
+import driver.incremental_session_graph.{incremental_session_config_default};
+import driver.pin_ops.{UnitImportPinSite};
+import driver.workspace_loader.{LoadedUnit, LoadedWorkspace};
+import hash.digest.{digest_zero};
+import intern.interner.{interner_new};
+import resolve.model.{UnitId};
+import rt.memo.{memo_limits_unbounded, memo_limits_with_max_entries};
+import span.source.{source_map_new};
+import span.types.{file_id_new, span_synthetic};
+import verify.trace_order.{trace_order_new_cert};
+import zir.hash.{alpha_hash_module};
+import zir.ir.{zir_module_new};
+
+/// Builds a synthetic `LoadedUnit` for `incremental_session_from_loaded_workspace` tests.
+local mk_unit(raw_id: int, dotted: Utf8String, source: Utf8String, dep: Utf8String | #none) -> LoadedUnit {
+    imps: [UnitImportPinSite] = match dep {
+        #none -> [],
+        d -> [UnitImportPinSite(dotted: d, span: span_synthetic(), pin_literal: #none)],
+    };
+    LoadedUnit(
+        id: UnitId(raw: raw_id),
+        path: [dotted],
+        dotted:,
+        file_id: file_id_new(raw_id),
+        disk_path: dotted ++ ".zed",
+        source:,
+        package_root: "/ws",
+        is_dependency: false,
+        is_prelude: false,
+        export_address: digest_zero(),
+        imports: imps,
+        top_decl_names: [],
+    )
+}
+
+/// Tests `incremental_session_from_units`, early cutoff vs propagation under `#exportAddress`, syntax error
+/// accounting across waves, snapshot lookups, stats, rank check, and `close`.
+test_incremental_session_waves_cutoff_and_close() -> bool {
+    u_a = IncrementalUnitInput(name: "a", source: "a(x: int) -> int = x + 1;\n", deps: []);
+    u_b = IncrementalUnitInput(
+        name: "b",
+        source: "import a.{a};\nb(x: int) -> int = a(x) + 1;\n",
+        deps: ["a"],
+    );
+    u_c = IncrementalUnitInput(
+        name: "c",
+        source: "import b.{b};\nc(x: int) -> int = b(x) + 1;\n",
+        deps: ["b"],
+    );
+    cfg = incremental_session_config_default();
+    // Graph error and memo-budget failure paths on from_units.
+    err_graph = match incremental_session_from_units([u_a, u_a], cfg) {
+        #err(#duplicateNode(_)) -> true,
+        _ -> false,
+    };
+    tight_cfg = cfg with { memo_limits = memo_limits_with_max_entries(memo_limits_unbounded(), 1) };
+    err_budget = match incremental_session_from_units([u_a, u_b], tight_cfg) {
+        #err(#memo(_)) -> true,
+        _ -> false,
+    };
+    // Wave 1: full initial evaluation of a -> b -> c.
+    chain_ok = match incremental_session_from_units([u_a, u_b, u_c], cfg) {
+        #err(_) -> false,
+        #ok((s1, w1)) -> {
+            w1_ok = w1.epoch == 1
+                && w1.evaluated_units.len == 3
+                && w1.calm_barriers_fired.len == 1
+                && w1.calm_barriers_fired[0] == "c"
+                && w1.total_syntax_errors == 0
+                && incremental_session_unit_count(s1) == 3
+                && incremental_session_verify_rank_consistency(s1)
+                && incremental_session_live_heap_objects(s1) > 0
+                && incremental_session_snapshot(s1, "missing") is #none
+                && incremental_session_snapshot(s1 with { snapshots = [] }, "a") is #none
+                && incremental_session_apply_edits(
+                    s1 with { snapshots = [] },
+                    [("a", "a(x: int) -> int = x + 7;\n")],
+                ) is #ok(_)
+                && match incremental_session_snapshot(s1, "a") {
+                    #none -> false,
+                    snap -> snap.eval_count == 1 && snap.last_epoch == 1 && snap.syntax_errors == 0,
+                };
+            // Wave 2: comment-only edit on "a" cuts off downstream "b" and "c".
+            w2_ok = match incremental_session_apply_edits(
+                s1,
+                [("a", "// comment\na(x: int) -> int = x + 1;\n")],
+            ) {
+                #err(_) -> false,
+                #ok((s2, w2)) -> {
+                    cut_ok = w2.epoch == 2 && w2.evaluated_units.len == 1 && w2.cutoff_units.len >= 1;
+                    // Wave 3: semantic edit on "a" propagates to "b" and "c" and fires CALM barrier "c".
+                    w3_ok = match incremental_session_apply_edits(
+                        s2,
+                        [("a", "a(x: int) -> int = x + 42;\n")],
+                    ) {
+                        #err(_) -> false,
+                        #ok((s3, w3)) -> {
+                            prop_ok = w3.epoch == 3
+                                && w3.evaluated_units.len == 3
+                                && w3.calm_barriers_fired.len == 1;
+                            // Wave 4: introduce syntax error in "b", then Wave 5: fix it (tests tot_err
+                            // delta).
+                            w4_ok = match incremental_session_apply_edits(
+                                s3,
+                                [("b", "b(x: int) -> int = ;\n")],
+                            ) {
+                                #err(_) -> false,
+                                #ok((s4, w4)) -> w4.total_syntax_errors > 0
+                                    && match incremental_session_apply_edits(
+                                        s4,
+                                        [("b", "import a.{a};\nb(x: int) -> int = a(x) + 2;\n")],
+                                    ) {
+                                        #err(_) -> false,
+                                        #ok((s5, w5)) -> {
+                                            st = incremental_session_stats(s5);
+                                            (closed, released) = incremental_session_close(s5);
+                                            w5.total_syntax_errors == 0
+                                                && st.wave_count == 5
+                                                && st.node_count == 6
+                                                && released > 0
+                                                && incremental_session_live_heap_objects(closed) == 0
+                                        },
+                                    },
+                            };
+                            prop_ok && w4_ok
+                        },
+                    };
+                    cut_ok && w3_ok
+                },
+            };
+            w1_ok && w2_ok
+        },
+    };
+    err_graph && err_budget && chain_ok
+}
+
+/// Tests `incremental_session_apply_edits` error paths (unknown unit, duplicate delta), empty/multi edits,
+/// and `#interfaceOnly` / `#perSymbolQuery` cutoff behaviors.
+test_incremental_session_edit_errors_and_interface_cutoff() -> bool {
+    u_a = IncrementalUnitInput(name: "a", source: "a(x: int) -> int = x + 1;\n", deps: []);
+    u_b = IncrementalUnitInput(name: "b", source: "import a.{a};\nb(x: int) -> int = a(x);\n", deps: ["a"]);
+    cfg_if = incremental_session_config_default() with { cutoff = #interfaceOnly };
+    if_ok = match incremental_session_from_units([u_a, u_b], cfg_if) {
+        #err(_) -> false,
+        #ok((s1, _)) -> {
+            err_unk = match incremental_session_apply_edits(s1, [("nope", "x() -> int = 0;\n")]) {
+                #err(#evalFailed(_)) -> true,
+                _ -> false,
+            };
+            err_dup = match incremental_session_apply_edits(
+                s1,
+                [("a", "a(x: int) -> int = x + 2;\n"), ("a", "a(x: int) -> int = x + 3;\n")],
+            ) {
+                #err(#duplicateDelta(_)) -> true,
+                _ -> false,
+            };
+            // Empty edit batch commits cleanly with 0 evaluated units.
+            empty_ok = match incremental_session_apply_edits(s1, []) {
+                #ok((s2, w2)) -> w2.epoch == 2
+                    && w2.evaluated_units.len == 0
+                    // Body-only edit under #interfaceOnly cuts off downstream "b"!
+                    && match incremental_session_apply_edits(s2, [("a", "a(x: int) -> int = x + 99;\n")]) {
+                        #err(_) -> false,
+                        #ok((s3, w3)) -> w3.evaluated_units.len == 1
+                            // Signature edit propagates to "b"; multi-unit atomic edit commits cleanly.
+                            && match incremental_session_apply_edits(
+                                s3,
+                                [
+                                    ("a", "a(x: int, y: int) -> int = x + y;\n"),
+                                    ("b", "import a.{a};\nb(x: int) -> int = a(x, 1);\n"),
+                                ],
+                            ) {
+                                #err(_) -> false,
+                                #ok((_, w4)) -> w4.evaluated_units.len == 2,
+                            },
+                    },
+                #err(_) -> false,
+            };
+            err_unk && err_dup && empty_ok
+        },
+    };
+    cfg_sym = incremental_session_config_default() with { cutoff = #perSymbolQuery };
+    sym_ok = match incremental_session_from_units([u_a], cfg_sym) {
+        #ok((s, w)) -> w.epoch == 1 && incremental_session_unit_count(s) == 1,
+        #err(_) -> false,
+    };
+    if_ok && sym_ok
+}
+
+/// Tests `incremental_session_from_loaded_workspace` (diagnostic errors, clean DAG, graph error bridge) and
+/// `verify_certified_zir_cone` (invalid cert rejection and valid empty ZIR module certification).
+test_session_from_loaded_workspace_and_zir_cert() -> bool {
+    cfg = incremental_session_config_default();
+    sm = source_map_new();
+    u0 = mk_unit(0, "a", "a() -> int = 1;\n", #none);
+    u1 = mk_unit(1, "b", "import a.{a};\nb() -> int = a() + 1;\n", "a");
+    ws_clean = LoadedWorkspace(
+        package_root: #none,
+        manifest: #none,
+        entry_unit: UnitId(raw: 1),
+        units: [u0, u1],
+        compile_order: [UnitId(raw: 0), UnitId(raw: 1)],
+        pin_mismatches: [],
+        syntax_mode: #syntaxDotAssign,
+        diagnostics: diag_bag_new(),
+    );
+    // 1. Clean LoadedWorkspace succeeds.
+    clean_ok = match incremental_session_from_loaded_workspace(ws_clean, sm, cfg) {
+        #ok((sess, w1)) -> w1.epoch == 1 && incremental_session_unit_count(sess) == 2,
+        #err(_) -> false,
+    };
+    // 2. LoadedWorkspace with diagnostic errors fails closed with #errCompileFailed.
+    bad_bag = diag_bag_push(diag_bag_new(), diag_error("E_TEST", span_synthetic(), "broken workspace"));
+    ws_err = ws_clean with { diagnostics = bad_bag };
+    diag_err_ok = match incremental_session_from_loaded_workspace(ws_err, sm, cfg) {
+        #err(#errCompileFailed(cnt, _)) -> cnt == 1,
+        _ -> false,
+    };
+    // 3. Clean LoadedWorkspace with duplicate units bridges DirtyConeError into #errRuntime.
+    ws_dup = ws_clean with { units = [u0, u0] };
+    runtime_err_ok = match incremental_session_from_loaded_workspace(ws_dup, sm, cfg) {
+        #err(#errRuntime(msg)) -> msg.byte_len > 0,
+        _ -> false,
+    };
+    // 4. verify_certified_zir_cone: bad cert fails with #traceOrder, valid cert succeeds.
+    zmod = zir_module_new();
+    it = interner_new();
+    bad_cert = trace_order_new_cert(digest_zero(), [], [], []);
+    good_cert = trace_order_new_cert(alpha_hash_module(zmod, it), [], [], []);
+    zir_bad_ok = match verify_certified_zir_cone(zmod, bad_cert, it) {
+        #err(#traceOrder(_)) -> true,
+        _ -> false,
+    };
+    zir_good_ok = match verify_certified_zir_cone(zmod, good_cert, it) {
+        #ok(g) -> g.nodes.len == 0,
+        #err(_) -> false,
+    };
+    clean_ok && diag_err_ok && runtime_err_ok && zir_bad_ok && zir_good_ok
+}
