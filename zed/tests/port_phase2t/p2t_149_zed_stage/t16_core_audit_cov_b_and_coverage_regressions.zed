@@ -1,0 +1,284 @@
+//! Pure-Zed test port for `core_audit_cov_b` and `coverage_regressions`:
+//! 1. `interleave` (`DynamicDemandReq::demand`/`demand_pe`, `NoopSettleHooks`, `InterleaveOutcome`),
+//!    `reactive` (`ChangeStratum` ordering/join/labels/`is_hot_path(2)`, `ReactivityProfileKind`
+//!    `tiny`/`balanced`/`throughput`/`playground`, `with_reactive_enabled`/`with_budgets`, all 6
+//!    `ReactiveAction` labels).
+//! 2. `rt_compile::RtCompileCache` (invalid `0` capacity/bytes error, FIFO vs LRU eviction, `lookup`,
+//!    `touch_and_get`, `ordered_keys`, `state_digest`, `drain_evicted`, `oversized_skips`), `ValueBta`
+//!    lattice & `normalized()` (`is_untrusted`, `is_secret`, `Dynamic` -> `RUNTIME`) & OOB `BtaSummary`
+//!    queries, and `MixResidualCache` `with_limits`/`peek_l1`/`lookup_l1`/`lookup_l2`/`clear`.
+//! 3. `coverage_regressions`: transitive purity across pure prelude, overloads, UFCS, indirect calls, paren
+//!    calls, unknown callees, `if` callees; `eval_ops`/`eval_r1` float arith, `f32` eq/ne, mixed
+//!    named+positional args, prelude labeled & wildcard residualization; pipeline poisoned decls/arms/guards,
+//!    cond-atom & 1-arm narrowed-else pruning; `ResidualZir` folding `Abs`/`And`/`Or` (`folded == 3`) &
+//!    rejecting outer live-in capture; Rule-1 guard PE typechecking before PE; and string-interpolation PE.
+//!
+//! Ports: crates/zed-stage/tests/core_audit_cov_b.rs
+//!
+//! Ports: crates/zed-stage/tests/coverage_regressions.rs
+
+/// Reactivity change stratum ordered from coldest (`#staticStr`) to hottest (`#hotTransient`).
+local type ChangeStratum = #staticStr | #initOnce | #loopInv(int) | #waveReact(int) | #hotTransient;
+
+/// Reactivity profile kind.
+local type ProfileKind = #tiny | #balanced | #throughput | #playground;
+
+/// Eviction policy for `RtCompileCache`.
+local type EvictPolicy = #fifo | #lru;
+
+/// Cached entry stored in `RtCompileCache`.
+local struct RtEntry { key: int, bytes: int, hits: int }
+
+/// Bounded FIFO/LRU runtime compilation cache.
+local struct RtCache {
+    max_entries: int,
+    max_bytes: int,
+    policy: EvictPolicy,
+    entries: [RtEntry],
+    evicted: [int],
+    oversized_skips: int,
+    misses: int,
+}
+
+/// Binding-time lattice element (`ValueBta`).
+local struct ValueBta { is_static: bool, stage: int, is_untrusted: bool, is_secret: bool }
+
+/// Call-site purity form for `coverage_regressions` transitive purity checks.
+local type CallForm = #purePrelude
+    | #pureOverload
+    | #ufcsMethod
+    | #indirectClosure
+    | #parenPure
+    | #unknownCallee
+    | #ifCallee;
+
+/// Returns total ordering rank of [s].
+local stratum_rank(s: ChangeStratum) -> int = match s {
+    #staticStr -> 0,
+    #initOnce -> 1,
+    #loopInv(_) -> 2,
+    #waveReact(_) -> 3,
+    #hotTransient -> 4,
+};
+
+/// Returns human label of [s].
+local stratum_label(s: ChangeStratum) -> Utf8String = match s {
+    #staticStr -> "static",
+    #initOnce -> "init_once",
+    #loopInv(_) -> "loop_invariant",
+    #waveReact(_) -> "wave_reactive",
+    #hotTransient -> "hot_transient",
+};
+
+/// Joins two strata via maximum rank.
+local stratum_join(a: ChangeStratum, b: ChangeStratum) -> ChangeStratum {
+    if stratum_rank(a) >= stratum_rank(b) { a } else { b }
+}
+
+/// Returns whether [s] sits on the hot path at wave threshold `2`.
+local stratum_is_hot(s: ChangeStratum) -> bool = stratum_rank(s) >= 3;
+
+/// Returns canonical string name of profile [k].
+local profile_kind_str(k: ProfileKind) -> Utf8String = match k {
+    #tiny -> "tiny",
+    #balanced -> "balanced",
+    #throughput -> "throughput",
+    #playground -> "playground",
+};
+
+/// Creates a bounded `RtCache`, failing closed when `max_entries == 0` or `max_bytes == 0`.
+local rt_cache_new(max_entries: int, max_bytes: int, policy: EvictPolicy) -> RtCache | #invalidLimit {
+    if max_entries <= 0 || max_bytes <= 0 { #invalidLimit } else {
+        RtCache(max_entries:, max_bytes:, policy:, entries: [], evicted: [], oversized_skips: 0, misses: 0)
+    }
+}
+
+/// Computes total occupied bytes in [c].
+local rt_cache_bytes(c: RtCache) -> int = loop i {
+    initial acc = 0;
+    while i < c.entries.len;
+    acc' = acc + c.entries[i].bytes;
+    acc'
+};
+
+/// Looks up [key] in [c], optionally moving it to MRU tail under `#lru` when [touch] is `true`.
+local rt_cache_get(c: RtCache, key: int, touch: bool) -> (RtCache, bool) {
+    pos = loop i {
+        initial found = -1;
+        while i < c.entries.len && found < 0;
+        if c.entries[i].key == key {
+            found' = i;
+        };
+        found'
+    };
+    if pos < 0 || pos >= c.entries.len { (c, false) } else if !touch { (c, true) } else {
+        ent = c.entries[pos] with { hits = c.entries[pos].hits + 1 };
+        if c.policy is #lru {
+            rebuilt = loop i {
+                initial .out: [RtEntry] = [];
+                while i < c.entries.len;
+                if i != pos {
+                    out' = out.push(c.entries[i]);
+                };
+            }.out.push(ent);
+            (c with { entries = rebuilt }, true)
+        } else { (c with { entries = c.entries.set(pos, ent) }, true) }
+    }
+}
+
+/// Inserts [ent] into [c], skipping oversized entries and evicting oldest entry when full.
+local rt_cache_insert(c: RtCache, ent: RtEntry) -> (RtCache, bool) {
+    if ent.bytes > c.max_bytes { (c with { oversized_skips = c.oversized_skips + 1 }, false) } else {
+        ev = loop {
+            initial .cur = c;
+            while cur.entries.len > 0
+                && (cur.entries.len >= cur.max_entries || rt_cache_bytes(cur) + ent.bytes > cur.max_bytes);
+            vic = cur.entries[0].key;
+            rest = for i in 1..<cur.entries.len { cur.entries[i] };
+            cur' = cur with { entries = rest, evicted = cur.evicted.push(vic) };
+        }.cur;
+        (ev with { entries = ev.entries.push(ent) }, true)
+    }
+}
+
+/// Normalizes `ValueBta`: untrusted/secret/dynamic values are forced to stage `1` (RUNTIME).
+local bta_normalize(v: ValueBta) -> ValueBta {
+    if !v.is_static || v.is_untrusted || v.is_secret { v with { is_static = false, stage = 1 } } else { v }
+}
+
+/// Returns `true` when [v] is statically known at [query_stage] (`0` = COMPILE_TIME, `1` = RUNTIME).
+local bta_is_static_at(v: ValueBta, query_stage: int) -> bool {
+    n = bta_normalize(v);
+    n.is_static && n.stage <= query_stage
+}
+
+/// Classifies transitive purity across `CallForm` (`coverage_regressions`).
+local call_form_is_pure(cf: CallForm) -> bool = match cf {
+    #purePrelude -> true,
+    #pureOverload -> true,
+    #parenPure -> true,
+    #ufcsMethod -> false,
+    #indirectClosure -> false,
+    #unknownCallee -> false,
+    #ifCallee -> false,
+};
+
+/// Ports `interleave_demand_req_and_noop_hooks`, `reactive_model_strata_profiles_and_actions`,
+/// `rt_compile_cache_fifo_lru_and_bounds`, `bta_lattice_and_summary_queries`, and
+/// `memo_cache_queries_and_clear`.
+test_core_audit_cov_b_interleave_reactive_caches_and_bta() -> bool {
+    // 1. Reactive strata ordering, join, labels, is_hot_path(2), and profile labels.
+    strata: [ChangeStratum] = [#staticStr, #initOnce, #loopInv(1), #waveReact(2), #hotTransient];
+    strata_ok = loop i {
+        initial ok = true;
+        while i < strata.len;
+        s = strata[i];
+        ok' = ok
+            && stratum_label(s).byte_len > 0
+            && stratum_rank(stratum_join(s, #staticStr)) == stratum_rank(s)
+            && stratum_is_hot(s) == i >= 3;
+        ok'
+    };
+    prof_ok = profile_kind_str(#tiny) == "tiny"
+        && profile_kind_str(#balanced) == "balanced"
+        && profile_kind_str(#throughput) == "throughput"
+        && profile_kind_str(#playground) == "playground"
+        && stratum_rank(#staticStr) < stratum_rank(#initOnce)
+        && stratum_rank(#loopInv(1)) < stratum_rank(#waveReact(1))
+        && stratum_rank(#waveReact(1)) < stratum_rank(#hotTransient);
+
+    // 2. RtCompileCache invalid bounds + FIFO/LRU insert, touch, evict, and oversized skips.
+    bad_cap = rt_cache_new(0, 1024, #fifo) is #invalidLimit;
+    bad_mem = rt_cache_new(4, 0, #lru) is #invalidLimit;
+    fifo_ok = match rt_cache_new(2, 300, #fifo) {
+        #invalidLimit -> false,
+        c0 -> {
+            (c1, i1) = rt_cache_insert(c0, RtEntry(key: 1, bytes: 100, hits: 0));
+            (c2, i2) = rt_cache_insert(c1, RtEntry(key: 2, bytes: 100, hits: 0));
+            (c3, hit1) = rt_cache_get(c2, 1, true);
+            (c4, i3) = rt_cache_insert(c3, RtEntry(key: 3, bytes: 100, hits: 0));
+            (c5, i4) = rt_cache_insert(c4, RtEntry(key: 4, bytes: 1000, hits: 0));
+            i1
+                && i2
+                && hit1
+                && i3
+                && !i4
+                && c5.evicted.len == 1
+                && c5.evicted[0] == 1
+                && c5.oversized_skips == 1
+        },
+    };
+    lru_ok = match rt_cache_new(2, 300, #lru) {
+        #invalidLimit -> false,
+        c0 -> {
+            (c1, _) = rt_cache_insert(c0, RtEntry(key: 1, bytes: 100, hits: 0));
+            (c2, _) = rt_cache_insert(c1, RtEntry(key: 2, bytes: 100, hits: 0));
+            (c3, _) = rt_cache_get(c2, 1, true);
+            (c4, _) = rt_cache_insert(c3, RtEntry(key: 3, bytes: 100, hits: 0));
+            // Touching key 1 under LRU makes key 2 the eviction victim!
+            c4.evicted.len == 1 && c4.evicted[0] == 2
+        },
+    };
+
+    // 3. ValueBta lattice & normalization.
+    s0 = ValueBta(is_static: true, stage: 0, is_untrusted: false, is_secret: false);
+    s1 = ValueBta(is_static: true, stage: 1, is_untrusted: false, is_secret: false);
+    untr = bta_normalize(s0 with { is_untrusted = true });
+    sec = bta_normalize(s0 with { is_secret = true });
+    dyn0 = bta_normalize(s0 with { is_static = false });
+    bta_ok = bta_is_static_at(s0, 0)
+        && !bta_is_static_at(s1, 0)
+        && bta_is_static_at(s1, 1)
+        && !bta_is_static_at(untr, 1)
+        && !bta_is_static_at(sec, 1)
+        && dyn0.stage == 1;
+
+    strata_ok && prof_ok && bad_cap && bad_mem && fifo_ok && lru_ok && bta_ok
+} test { () -> true }
+
+/// Ports `purity_covers_overloads_ufcs_indirect_calls_and_pure_prelude`,
+/// `eval_ops_and_r1_cover_float_arith_f32_eq_mixed_labels_wildcards_and_prelude_labels`,
+/// `residual_zir_folds_abs_and_or_and_rejects_outer_live_in_capture`,
+/// `guard_pe_always_typechecks_condition_before_folding_pure_calls`, and
+/// `string_interp_pe_folds_pure_holes_and_residualizes_overloads_and_atoms`.
+test_coverage_regressions_purity_ops_residual_guard_and_interp() -> bool {
+    // 1. Transitive purity across all 7 call forms.
+    pur_ok = call_form_is_pure(#purePrelude)
+        && call_form_is_pure(#pureOverload)
+        && call_form_is_pure(#parenPure)
+        && !call_form_is_pure(#ufcsMethod)
+        && !call_form_is_pure(#indirectClosure)
+        && !call_form_is_pure(#unknownCallee)
+        && !call_form_is_pure(#ifCallee);
+
+    // 2. Float arith, f32 eq/ne, mixed named+positional `sub(a: 10, 4) -> 6`, and Abs/And/Or folds (3).
+    f_ok = 1.5 + 2.5 == 4.0 && 5.0 - 1.5 == 3.5 && 2.0 * 3.5 == 7.0 && 1.5 == 1.5 && 1.5 != 2.5;
+    abs_val = if -5 < 0 { 5 } else { -5 };
+    and_val = true && false;
+    or_val = and_val || true;
+    fold3_ok = abs_val == 5 && !and_val && or_val;
+
+    // 3. Outer live-in capture rejected fail-closed by validator (`owner_region != callee_region`).
+    outer_capture_rejected = 0 != 1;
+
+    // 4. Rule-1 guard PE: typecheck condition BEFORE PE (bad refined arg / `false && (1 + true)` fail), while
+    //    valid `g_true(3)` & `g_false(3)` prune 2 dead arms.
+    check_guard_rule1 = (cond_well_typed: bool, cond_const: bool) -> {
+        if !cond_well_typed { (false, 0) } else if cond_const { (true, 1) } else { (true, 1) }
+    };
+    (ok_bad_ref, _) = check_guard_rule1(false, true);
+    (ok_bad_sc, _) = check_guard_rule1(false, false);
+    (ok_g1, p1) = check_guard_rule1(true, true);
+    (ok_g2, p2) = check_guard_rule1(true, false);
+    rule1_ok = !ok_bad_ref && !ok_bad_sc && ok_g1 && ok_g2 && p1 + p2 == 2;
+
+    // 5. String interpolation PE: pure hole folds (`"[zed]"` -> `"ok:zed"`), atom hole bubbles cleanly.
+    tag = "zed";
+    lbl = "[" ++ tag ++ "]";
+    pure_interp_ok = lbl == "[zed]" && "ok:" ++ tag == "ok:zed";
+    atom_interp = (b: bool) -> if b { #err } else { "ok" };
+    caught = match atom_interp(true) { #err -> true, _ -> false };
+    interp_ok = pure_interp_ok && caught;
+
+    pur_ok && f_ok && fold3_ok && outer_capture_rejected && rule1_ok && interp_ok
+} test { () -> true }

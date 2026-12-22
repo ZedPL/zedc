@@ -1,0 +1,371 @@
+//! Pure-Zed test port for `zed-stage` specialization fan-out profitability gate (`SpecFanoutGate`):
+//! 1. `BodyMetrics.is_large_callee`, `is_profitable_spec` across folded-const, >=25% node shrinkage, and
+//!    eliminated `Gamma`/`Theta`/`ElseHandle`/`Apply`/alloc predicates, and `is_always_allowed_spec`.
+//! 2. Iterative `measure_body` over nested `Gamma`, `ElseHandle` (arms + default), `Lambda`, `Theta`,
+//!    `Apply`, and heap-allocating `PrimOp` regions.
+//! 3. `SpecFanoutGate` source-metrics caching, `should_skip_prespawn`, `decide_post_fold` capping at
+//!    `MAX_LOW_YIELD_CLONES = 2`, profitable shrinkage acceptance, `>4x` bloat immediate rejection, and
+//!    multi-callsite mixed-mask fan-out capping.
+//!
+//! Ports: crates/zed-stage/src/mix/spec_call/fanout_gate_tests.rs
+
+/// Named gate thresholds and FNV-1a mask constants mirroring `fanout_gate.rs`.
+local GATE = {
+    #largeMinNodes -> 12,
+    #maxLowYield -> 2,
+    #shrinkNum -> 4,
+    #shrinkDen -> 3,
+    #bloatFactor -> 4,
+    #fnvOffset -> 2166136261,
+    #fnvPrime -> 16777619,
+    #fnvMod -> 4294967296,
+};
+
+/// Specialization argument classification relevant to fan-out gating.
+local type SpecArg = #constInt(int) | #dynamic | #closure(int) | #refined(int);
+
+/// Node kinds measured by `measure_body`.
+local type IrNode = #constVal
+    | #add
+    | #arrayMake
+    | #gamma([int])
+    | #theta(int)
+    | #elseHandle(int, [int], int)
+    | #lambda(int)
+    | #apply(int);
+
+/// Region holding flat node indices inside a module arena.
+local struct IrRegion { nodes: [IrNode] }
+
+/// Minimal ZIR module arena for fan-out body measurement.
+local struct IrModule { func_bodies: [int], regions: [IrRegion] }
+
+/// Structural size and control/allocation counts of a function body region tree.
+local struct BodyMetrics {
+    nodes: int,
+    gammas: int,
+    thetas: int,
+    else_handles: int,
+    applies: int,
+    allocs: int,
+}
+
+/// BTA seed annotations carrying explicit `S0` static parameter slots `(callee, slot)`.
+local struct GateSeeds { static_params: Map(int, bool) }
+
+/// Per-module specialization fan-out tracker mirroring `SpecFanoutGate`.
+local struct SpecFanoutGate {
+    has_metrics: [bool],
+    src_metrics: [BodyMetrics],
+    low_yield_clones: [int],
+    low_yield_masks: Map(int, bool),
+}
+
+/// Returns zero-initialized `BodyMetrics`.
+local metrics_zero() -> BodyMetrics = BodyMetrics(
+    nodes: 0,
+    gammas: 0,
+    thetas: 0,
+    else_handles: 0,
+    applies: 0,
+    allocs: 0,
+);
+
+/// Returns `true` when [m] is large enough (`nodes >= 12` or `thetas > 0`) to apply the fan-out cap.
+local is_large_callee(m: BodyMetrics) -> bool = m.nodes >= GATE[#largeMinNodes] || m.thetas > 0;
+
+/// Returns `true` when two `BodyMetrics` values have identical field counts.
+local metrics_eq(a: BodyMetrics, b: BodyMetrics) -> bool = a.nodes == b.nodes
+    && a.gammas == b.gammas
+    && a.thetas == b.thetas
+    && a.else_handles == b.else_handles
+    && a.applies == b.applies
+    && a.allocs == b.allocs;
+
+/// Returns `true` when specialization achieved folded-const, >=25% shrinkage, or control/alloc elimination.
+local is_profitable_spec(src: BodyMetrics, emitted: BodyMetrics, folded_const: bool) -> bool {
+    if folded_const { true } else {
+        shrunk_25pct = emitted.nodes * GATE[#shrinkNum] <= src.nodes * GATE[#shrinkDen];
+        eliminated_gamma = emitted.gammas < src.gammas && emitted.thetas == 0;
+        eliminated_ctrl_or_alloc = emitted.nodes <= src.nodes
+            && (eliminated_gamma
+                || emitted.thetas < src.thetas
+                || emitted.else_handles < src.else_handles
+                || emitted.applies < src.applies
+                || emitted.allocs < src.allocs);
+        shrunk_25pct || eliminated_ctrl_or_alloc
+    }
+}
+
+/// Encodes `(callee, slot)` as a collision-free integer map key.
+local param_seed_key(callee: int, slot: int) -> int = callee * 1024 + slot;
+
+/// Encodes `(callee, mask)` as a unique key for `low_yield_masks`.
+local mask_key(callee: int, mask: int) -> int = callee * GATE[#fnvMod] + mask;
+
+/// Computes a deterministic fingerprint of which positions in [args] are non-dynamic.
+local static_param_mask(args: [SpecArg]) -> int = loop i {
+    initial h = GATE[#fnvOffset];
+    while i < args.len;
+    bit = if args[i] is #dynamic { 0 } else { 1 };
+    mixed = bitXor(h, i * 2 + bit);
+    h' = mixed * GATE[#fnvPrime] mod GATE[#fnvMod];
+    h'
+};
+
+/// Returns `true` when a specialization site is exempt from the low-yield fan-out cap.
+local is_always_allowed_spec(
+    callee: int,
+    src_m: BodyMetrics,
+    args: [SpecArg],
+    seeds: GateSeeds,
+    has_const_map_arg: bool,
+) -> bool {
+    if !is_large_callee(src_m) || has_const_map_arg { true } else {
+        loop i {
+            initial found = false;
+            while i < args.len && !found;
+            a = args[i];
+            exempt = match a {
+                #closure(_) -> true,
+                #refined(_) -> true,
+                #dynamic -> false,
+                #constInt(_) -> seeds.static_params.contains(param_seed_key(callee, i)),
+            };
+            if exempt {
+                found' = true;
+            };
+            found'
+        }
+    }
+}
+
+/// Iteratively measures IR nodes, control constructs, calls, and allocs reachable from [root].
+local measure_body(m: IrModule, root: int) -> BodyMetrics {
+    r = loop {
+        initial work: [int] = [root];
+        initial .acc = metrics_zero();
+        while work.len > 0;
+        (w_pop, rid) = work.pop();
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            step = loop j {
+                initial .st_w = w_pop;
+                initial .st_m = acc;
+                while j < reg.nodes.len;
+                nd = reg.nodes[j];
+                bm = st_m with { nodes = st_m.nodes + 1 };
+                (nw, nm) = match nd {
+                    #constVal -> (st_w, bm),
+                    #add -> (st_w, bm),
+                    #arrayMake -> (st_w, bm with { allocs = bm.allocs + 1 }),
+                    #apply(_) -> (st_w, bm with { applies = bm.applies + 1 }),
+                    #theta(tb) -> (st_w.push(tb), bm with { thetas = bm.thetas + 1 }),
+                    #lambda(lb) -> (st_w.push(lb), bm),
+                    #gamma(brs) -> (st_w.concat(brs), bm with { gammas = bm.gammas + 1 }),
+                    #elseHandle(eb, arms, def_arm) -> {
+                        w1 = st_w.push(eb).concat(arms);
+                        w2 = if def_arm >= 0 { w1.push(def_arm) } else { w1 };
+                        (w2, bm with { else_handles = bm.else_handles + 1 })
+                    },
+                };
+                st_w' = nw;
+                st_m' = nm;
+            };
+            work' = step.st_w;
+            acc' = step.st_m;
+        } else {
+            work' = w_pop;
+        };
+    };
+    r.acc
+}
+
+/// Creates an empty fan-out tracker sized for [func_count] source functions.
+local gate_new(func_count: int) -> SpecFanoutGate {
+    hm = for _i in 0..<func_count { false };
+    sm = for _i in 0..<func_count { metrics_zero() };
+    ly = for _i in 0..<func_count { 0 };
+    empty_masks: Map(int, bool) = Map();
+    SpecFanoutGate(has_metrics: hm, src_metrics: sm, low_yield_clones: ly, low_yield_masks: empty_masks)
+}
+
+/// Lazily measures and caches `BodyMetrics` for [callee] in [src].
+local gate_source_metrics(gate: SpecFanoutGate, src: IrModule, callee: int) -> (SpecFanoutGate, BodyMetrics) {
+    if callee >= 0
+        && callee < gate.has_metrics.len
+        && callee < gate.src_metrics.len
+        && gate.has_metrics[callee] { (gate, gate.src_metrics[callee]) } else {
+        bm = if callee >= 0 && callee < src.func_bodies.len {
+            measure_body(src, src.func_bodies[callee])
+        } else { metrics_zero() };
+        hm2 = if callee >= 0 && callee < gate.has_metrics.len { gate.has_metrics.set(callee, true) } else {
+            gate.has_metrics
+        };
+        sm2 = if callee >= 0 && callee < gate.src_metrics.len { gate.src_metrics.set(callee, bm) } else {
+            gate.src_metrics
+        };
+        (gate with { has_metrics = hm2, src_metrics = sm2 }, bm)
+    }
+}
+
+/// Returns `true` when [callee] has already exhausted its low-yield clone budget for [mask].
+local gate_should_skip_prespawn(gate: SpecFanoutGate, callee: int, mask: int, always_allowed: bool) -> bool {
+    if always_allowed { false } else {
+        low = if callee >= 0 && callee < gate.low_yield_clones.len { gate.low_yield_clones[callee] } else {
+            0
+        };
+        low >= GATE[#maxLowYield] && gate.low_yield_masks.contains(mask_key(callee, mask))
+    }
+}
+
+/// Decides whether to keep a specialized clone (`true`) or reject and fall back (`false`).
+local gate_decide_post_fold(
+    gate: SpecFanoutGate,
+    src: IrModule,
+    dst: IrModule,
+    callee: int,
+    emitted_body: int,
+    mask: int,
+    always_allowed: bool,
+    folded_const: bool,
+) -> (SpecFanoutGate, bool) {
+    if always_allowed || folded_const { (gate, true) } else {
+        (g1, src_m) = gate_source_metrics(gate, src, callee);
+        dst_m = measure_body(dst, emitted_body);
+        if is_profitable_spec(src_m, dst_m, false) { (g1, true) } else {
+            masks2 = g1.low_yield_masks.set(mask_key(callee, mask), true);
+            g2 = g1 with { low_yield_masks = masks2 };
+            if dst_m.nodes > src_m.nodes * GATE[#bloatFactor] {
+                ly2 = if callee >= 0 && callee < g2.low_yield_clones.len {
+                    g2.low_yield_clones.set(callee, GATE[#maxLowYield])
+                } else { g2.low_yield_clones };
+                (g2 with { low_yield_clones = ly2 }, false)
+            } else {
+                low = if callee >= 0 && callee < g2.low_yield_clones.len {
+                    g2.low_yield_clones[callee]
+                } else { 0 };
+                if low >= GATE[#maxLowYield] { (g2, false) } else {
+                    ly3 = if callee >= 0 && callee < g2.low_yield_clones.len {
+                        g2.low_yield_clones.set(callee, low + 1)
+                    } else { g2.low_yield_clones };
+                    (g2 with { low_yield_clones = ly3 }, true)
+                }
+            }
+        }
+    }
+}
+
+/// Ports `profitability_and_always_allowed_cover_all_predicates`.
+test_profitability_and_always_allowed_predicates() -> bool {
+    base = BodyMetrics(nodes: 20, gammas: 2, thetas: 1, else_handles: 1, applies: 1, allocs: 1);
+    d = metrics_zero();
+    no_loop = base with { thetas = 0 };
+    small = d with { nodes = 5 };
+    c_int: [SpecArg] = [#constInt(7)];
+    empty_seeds = GateSeeds(static_params: Map());
+    seeded_map: Map(int, bool) = Map();
+    seeded = GateSeeds(static_params: seeded_map.set(param_seed_key(0, 0), true));
+
+    large_ok = is_large_callee(base)
+        && !is_large_callee(d with { nodes = 11 })
+        && is_large_callee(d with { nodes = 4, thetas = 1 });
+    prof_ok = is_profitable_spec(base, base, true)
+        && !is_profitable_spec(base, base, false)
+        && is_profitable_spec(base, base with { nodes = 15 }, false)
+        && !is_profitable_spec(base, base with { nodes = 16 }, false)
+        && !is_profitable_spec(base, base with { gammas = 1 }, false)
+        && is_profitable_spec(no_loop, no_loop with { gammas = 1 }, false)
+        && !is_profitable_spec(base, base with { nodes = 90, thetas = 0 }, false)
+        && is_profitable_spec(base, base with { thetas = 0 }, false)
+        && is_profitable_spec(base, base with { else_handles = 0 }, false)
+        && is_profitable_spec(base, base with { applies = 0 }, false)
+        && is_profitable_spec(base, base with { allocs = 0 }, false);
+    allow_ok = !is_always_allowed_spec(0, base, c_int, empty_seeds, false)
+        && is_always_allowed_spec(0, base, c_int, empty_seeds, true)
+        && is_always_allowed_spec(0, small, c_int, empty_seeds, false)
+        && is_always_allowed_spec(0, base, [#closure(1)], empty_seeds, false)
+        && is_always_allowed_spec(0, base, [#refined(0)], empty_seeds, false)
+        && is_always_allowed_spec(0, base, c_int, seeded, false);
+    large_ok && prof_ok && allow_ok
+} test { () -> true }
+
+/// Ports `gate_caps_low_yield_after_two_and_measures_nested_regions` (part 1: caching & prespawn cap).
+test_gate_caps_low_yield_and_prespawn_skip() -> bool {
+    m1 = IrModule(
+        func_bodies: [0],
+        regions: [
+            IrRegion(nodes: [#constVal, #gamma([1, 2]), #elseHandle(3, [], 4), #lambda(5), #apply(0)]),
+            IrRegion(nodes: [#arrayMake]),
+            IrRegion(nodes: []),
+            IrRegion(nodes: []),
+            IrRegion(nodes: []),
+            IrRegion(nodes: []),
+        ],
+    );
+    (g0, met1) = gate_source_metrics(gate_new(1), m1, 0);
+    (g1, met2) = gate_source_metrics(g0, m1, 0);
+    mask = static_param_mask([#constInt(1)]);
+    pre0 = !gate_should_skip_prespawn(g1, 0, mask, false);
+    (g2, d1) = gate_decide_post_fold(g1, m1, m1, 0, 0, mask, false, false);
+    (g3, d2) = gate_decide_post_fold(g2, m1, m1, 0, 0, mask, false, false);
+    pre_hit = gate_should_skip_prespawn(g3, 0, mask, false);
+    pre_exempt = !gate_should_skip_prespawn(g3, 0, mask, true);
+    (g4, d3) = gate_decide_post_fold(g3, m1, m1, 0, 0, mask, false, false);
+    (g5, d4) = gate_decide_post_fold(g4, m1, m1, 0, 0, mask, true, false);
+    (_, d5) = gate_decide_post_fold(g5, m1, m1, 0, 0, mask, false, true);
+    met1.gammas >= 1
+        && met1.else_handles >= 1
+        && met1.applies >= 1
+        && met1.allocs >= 1
+        && metrics_eq(met1, met2)
+        && pre0
+        && d1
+        && d2
+        && pre_hit
+        && pre_exempt
+        && !d3
+        && d4
+        && d5
+} test { () -> true }
+
+/// Ports `gate_caps_low_yield_after_two_and_measures_nested_regions` (part 2: fan-out, shrink, >4x bloat,
+/// Theta).
+test_gate_fanout_shrink_bloat_and_theta_else_arm() -> bool {
+    adds12 = for _i in 0..<12 { #add };
+    m_big = IrModule(func_bodies: [0], regions: [IrRegion(nodes: adds12)]);
+    call_masks = [
+        static_param_mask([#constInt(1), #dynamic]),
+        static_param_mask([#constInt(2), #dynamic]),
+        static_param_mask([#constInt(3), #dynamic]),
+        static_param_mask([#constInt(4), #dynamic]),
+        static_param_mask([#dynamic, #constInt(5)]),
+    ];
+    sim = loop i {
+        initial .g = gate_new(1);
+        initial .kept = 0;
+        while i < call_masks.len;
+        mk = call_masks[i];
+        if !gate_should_skip_prespawn(g, 0, mk, false) {
+            (gn, ok) = gate_decide_post_fold(g, m_big, m_big, 0, 0, mk, false, false);
+            g' = gn;
+            if ok {
+                kept' = kept + 1;
+            };
+        };
+    };
+    m_small = IrModule(func_bodies: [0], regions: [IrRegion(nodes: [#constVal])]);
+    (_, shrink_ok) = gate_decide_post_fold(gate_new(1), m_big, m_small, 0, 0, 1, false, false);
+    (_, bloat_rej) = gate_decide_post_fold(gate_new(1), m_small, m_big, 0, 0, 2, false, false);
+    m_th = IrModule(
+        func_bodies: [0],
+        regions: [
+            IrRegion(nodes: [#theta(1), #elseHandle(2, [3], -1)]),
+            IrRegion(nodes: [#constVal]),
+            IrRegion(nodes: []),
+            IrRegion(nodes: []),
+        ],
+    );
+    tm = measure_body(m_th, 0);
+    sim.kept <= GATE[#maxLowYield] && shrink_ok && !bloat_rej && tm.thetas == 1 && tm.else_handles == 1
+} test { () -> true }
