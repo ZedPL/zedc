@@ -1,0 +1,381 @@
+//! Hybrid SwissTable (16-slot control-byte tag window) + F14 (1-bit home-bucket overflow mark) open-addressed
+//! hash map with 87.5% (`7/8`) max load factor and zero tombstones.
+//!
+//! Each group holds 16 slots with 1-byte control tags (`0..=127` for occupied 7-bit H2 tags, `128` for
+//! `EMPTY` — no `DELETED` tombstone state exists). Per-group overflow counts drive a 1-bit `overflow_marks`
+//! array: deleting a key restores `EMPTY` directly and decrements the overflow count of every group skipped
+//! along its deterministic triangular-number probe chain, clearing `overflow_marks[g]` back to `false` once
+//! no live overflowed keys pass through `g`.
+
+import ds.id.{get_bool, get_int, set_bool, set_int};
+
+/// Constants for group geometry, control tags, load factor, and 48-bit hash mixing.
+local K = {
+    #group_width -> 16,
+    #min_cap -> 16,
+    #ctrl_empty -> 128,
+    #h2_mask -> 127,
+    #h1_div -> 128,
+    #load_num -> 7,
+    #load_den -> 8,
+    #hash_mask -> 281474976710655,
+    #hash_mul1 -> 2654435761,
+    #hash_mul2 -> 2246822519,
+    #hash_div1 -> 65536,
+    #hash_div2 -> 8192,
+    #hash_xor_bias -> 1099511628211,
+};
+
+/// Open-addressed hash map combining 16-slot SwissTable tag windows with F14 overflow marks.
+struct FastMap {
+    ctrl: [int],
+    keys: [int],
+    values: [int],
+    overflow_counts: [int],
+    overflow_marks: [bool],
+    count: int,
+    cap: int,
+}
+
+/// Computes a deterministic 48-bit avalanche hash of integer [key].
+///
+/// Splits cleanly into 7-bit H2 tag (`bitAnd(h, 127)`) and home-group H1 (`h div 128`).
+hash_key(key: int) -> int {
+    // Fold signed/negative keys into non-negative 48-bit space before avalanche mixing.
+    u0 = bitAnd(bitXor(key, K[#hash_xor_bias]), K[#hash_mask]);
+    u1 = bitAnd(bitXor(u0, u0 div K[#hash_div1]) * K[#hash_mul1], K[#hash_mask]);
+    u2 = bitAnd(bitXor(u1, u1 div K[#hash_div2]) * K[#hash_mul2], K[#hash_mask]);
+    bitAnd(bitXor(u2, u2 div K[#hash_div1]), K[#hash_mask])
+}
+
+/// Computes the 87.5% (`7/8`) maximum live-entry threshold for capacity [cap].
+local max_load(cap: int) -> int = cap * K[#load_num] div K[#load_den];
+
+/// Allocates a fresh zero-entry [FastMap] with power-of-two capacity [cap] (`>= 16`).
+local fast_map_alloc(cap: int) -> FastMap {
+    num_groups = cap div K[#group_width];
+    ctrl = for _ in 0..<cap { K[#ctrl_empty] };
+    keys = for _ in 0..<cap { 0 };
+    values = for _ in 0..<cap { 0 };
+    overflow_counts = for _ in 0..<num_groups { 0 };
+    overflow_marks = for _ in 0..<num_groups { false };
+    FastMap(ctrl:, keys:, values:, overflow_counts:, overflow_marks:, count: 0, cap:)
+}
+
+/// Creates a new empty [FastMap] with initial capacity 16 (1 group, 87.5% threshold = 14).
+fast_map_new() -> FastMap = fast_map_alloc(K[#min_cap]);
+
+/// Returns the number of live entries stored in this [FastMap].
+FastMap.len -> int = this.count;
+
+/// Returns the total slot capacity of this [FastMap] (always a power of two `>= 16`).
+FastMap.capacity -> int = this.cap;
+
+/// Returns the number of groups in this [FastMap] whose 1-bit F14 overflow mark is currently set.
+FastMap.overflow_mark_count -> int = loop i {
+    initial acc = 0;
+    while i < this.overflow_marks.len;
+    if get_bool(this.overflow_marks, i) {
+        acc' = acc + 1;
+    };
+    acc'
+};
+
+/// Scans the 16-slot control-byte tag window at [base] and returns the 16-bit bitmask of slots whose control
+/// byte equals [tag].
+local group_tag_mask(ctrl: [int], base: int, tag: int) -> int = loop j {
+    initial mask = 0;
+    initial bit = 1;
+    while j < K[#group_width];
+    if get_int(ctrl, base + j) == tag {
+        mask' = bitOr(mask, bit);
+    };
+    bit' = bit * 2;
+    mask'
+};
+
+/// Searches slots matching [tag_mask] inside group starting at [base] for [key].
+///
+/// Returns the matching slot offset in `0..16`, or `-1` if no matching tag holds [key].
+local group_find_key_in_mask(keys: [int], base: int, tag_mask: int, key: int) -> int {
+    r = loop j {
+        initial .found = -1;
+        initial rem = tag_mask;
+        while j < K[#group_width] && rem > 0 && found < 0;
+        if bitAnd(rem, 1) == 1 && get_int(keys, base + j) == key {
+            found' = j;
+        };
+        rem' = rem div 2;
+    };
+    r.found
+}
+
+/// Finds the first `EMPTY` slot offset (`0..16`) in group starting at [base], or `-1` if full.
+local group_find_empty(ctrl: [int], base: int) -> int {
+    r = loop j {
+        initial .slot = -1;
+        while j < K[#group_width] && slot < 0;
+        if get_int(ctrl, base + j) == K[#ctrl_empty] {
+            slot' = j;
+        };
+    };
+    r.slot
+}
+
+/// Probes [m] for [key] using full-period triangular-number group probing.
+///
+/// When [need_empty] is `false`, probing stops immediately upon reaching a group with
+/// `overflow_marks[g] == false`. When [need_empty] is `true`, probing also continues past a full group until
+/// an `EMPTY` slot is located for insertion.
+local probe_key(m: FastMap, key: int, h2: int, home: int, need_empty: bool) -> (int, int, int, int) {
+    num_groups = m.cap div K[#group_width];
+    group_mask = num_groups - 1;
+    r = loop step {
+        initial g = home;
+        initial .found_idx = -1;
+        initial .found_step = -1;
+        initial .empty_idx = -1;
+        initial .empty_step = -1;
+        initial done = false;
+        while step < num_groups && !done;
+        base = g * K[#group_width];
+        tmask = group_tag_mask(m.ctrl, base, h2);
+        hit = group_find_key_in_mask(m.keys, base, tmask, key);
+        if hit >= 0 {
+            found_idx' = base + hit;
+            found_step' = step;
+            done' = true;
+        } else {
+            es = if need_empty && empty_idx < 0 then group_find_empty(m.ctrl, base) else -1;
+            if es >= 0 {
+                empty_idx' = base + es;
+                empty_step' = step;
+            };
+            have_empty = empty_idx >= 0 || es >= 0;
+            // F14 1-bit overflow mark: stop when no key overflowed past `g` (and empty found if needed).
+            if !get_bool(m.overflow_marks, g) && (!need_empty || have_empty) {
+                done' = true;
+            } else {
+                g' = bitAnd(g + step + 1, group_mask);
+            }
+        };
+    };
+    (r.found_idx, r.found_step, r.empty_idx, r.empty_step)
+}
+
+/// Adjusts overflow counts and 1-bit overflow marks by [delta] (`+1` on insert, `-1` on remove) for every
+/// group skipped in steps `0..<stop_step` starting from [home].
+local adjust_overflow_chain(
+    counts: [int],
+    marks: [bool],
+    home: int,
+    group_mask: int,
+    stop_step: int,
+    delta: int,
+) -> ([int], [bool]) {
+    r = loop step {
+        initial g = home;
+        initial .cs = counts;
+        initial .ms = marks;
+        while step < stop_step;
+        next_c = get_int(cs, g) + delta;
+        cs' = set_int(cs, g, next_c);
+        ms' = set_bool(ms, g, next_c > 0);
+        g' = bitAnd(g + step + 1, group_mask);
+    };
+    (r.cs, r.ms)
+}
+
+/// Looks up [key] in this [FastMap], returning its associated value or `#none` if absent.
+FastMap.get(key: int) -> int | #none {
+    h = hash_key(key);
+    h2 = bitAnd(h, K[#h2_mask]);
+    num_groups = this.cap div K[#group_width];
+    home = bitAnd(h div K[#h1_div], num_groups - 1);
+    (found_idx, _, _, _) = probe_key(this, key, h2, home, false);
+    if found_idx >= 0 { get_int(this.values, found_idx) } else { #none }
+}
+
+/// Inserts `(key, value)` into [m] without triggering a resize (caller guarantees capacity).
+local insert_no_grow(m: FastMap, key: int, value: int) -> (FastMap, int | #none) {
+    h = hash_key(key);
+    h2 = bitAnd(h, K[#h2_mask]);
+    num_groups = m.cap div K[#group_width];
+    group_mask = num_groups - 1;
+    home = bitAnd(h div K[#h1_div], group_mask);
+    (found_idx, _, empty_idx, empty_step) = probe_key(m, key, h2, home, true);
+    // Extract fields before mutating arrays so `m` is dead and updates stay at RC=1.
+    ctrl0 = m.ctrl;
+    keys0 = m.keys;
+    vals0 = m.values;
+    oc0 = m.overflow_counts;
+    om0 = m.overflow_marks;
+    cnt0 = m.count;
+    cap0 = m.cap;
+    if found_idx >= 0 {
+        prev = get_int(vals0, found_idx);
+        vals1 = set_int(vals0, found_idx, value);
+        (
+            FastMap(
+                ctrl: ctrl0,
+                keys: keys0,
+                values: vals1,
+                overflow_counts: oc0,
+                overflow_marks: om0,
+                count: cnt0,
+                cap: cap0,
+            ),
+            prev,
+        )
+    } else {
+        ctrl1 = set_int(ctrl0, empty_idx, h2);
+        keys1 = set_int(keys0, empty_idx, key);
+        vals1 = set_int(vals0, empty_idx, value);
+        (oc1, om1) = adjust_overflow_chain(oc0, om0, home, group_mask, empty_step, 1);
+        (
+            FastMap(
+                ctrl: ctrl1,
+                keys: keys1,
+                values: vals1,
+                overflow_counts: oc1,
+                overflow_marks: om1,
+                count: cnt0 + 1,
+                cap: cap0,
+            ),
+            #none,
+        )
+    }
+}
+
+/// Doubles the capacity of [m] and rehashes all live entries with clean overflow marks.
+local rehash_double(m: FastMap) -> FastMap {
+    fresh = fast_map_alloc(m.cap * 2);
+    r = loop i {
+        initial .acc = fresh;
+        while i < m.cap;
+        if get_int(m.ctrl, i) != K[#ctrl_empty] {
+            k = get_int(m.keys, i);
+            v = get_int(m.values, i);
+            (acc', _) = insert_no_grow(acc, k, v);
+        };
+    };
+    r.acc
+}
+
+/// Inserts `(key, value)` into this [FastMap], automatically growing past 87.5% (`7/8`) load.
+///
+/// Returns `(next_map, prev_value)` where `prev_value` is the replaced value or `#none`.
+FastMap.insert(key: int, value: int) -> (FastMap, int | #none) {
+    // Only grow when inserting a brand-new key would exceed `7/8` load; updates keep capacity.
+    need_grow = this.count >= max_load(this.cap);
+    m1 = if need_grow {
+        h = hash_key(key);
+        h2 = bitAnd(h, K[#h2_mask]);
+        home = bitAnd(h div K[#h1_div], this.cap div K[#group_width] - 1);
+        (found_idx, _, _, _) = probe_key(this, key, h2, home, false);
+        if found_idx >= 0 then this else rehash_double(this)
+    } else { this };
+    insert_no_grow(m1, key, value)
+}
+
+/// Removes [key] from this [FastMap], restoring its slot directly to `EMPTY` (zero tombstones) and
+/// decrementing F14 overflow counts along its probe chain.
+///
+/// Returns `(next_map, removed_value)` where `removed_value` is `#none` if absent.
+FastMap.remove(key: int) -> (FastMap, int | #none) {
+    h = hash_key(key);
+    h2 = bitAnd(h, K[#h2_mask]);
+    num_groups = this.cap div K[#group_width];
+    group_mask = num_groups - 1;
+    home = bitAnd(h div K[#h1_div], group_mask);
+    (found_idx, found_step, _, _) = probe_key(this, key, h2, home, false);
+    if found_idx < 0 { (this, #none) } else {
+        ctrl0 = this.ctrl;
+        keys0 = this.keys;
+        vals0 = this.values;
+        oc0 = this.overflow_counts;
+        om0 = this.overflow_marks;
+        cnt0 = this.count;
+        cap0 = this.cap;
+        old_val = get_int(vals0, found_idx);
+        // Restore EMPTY directly (zero tombstones!) and clear/decrement skipped overflow marks.
+        ctrl1 = set_int(ctrl0, found_idx, K[#ctrl_empty]);
+        (oc1, om1) = adjust_overflow_chain(oc0, om0, home, group_mask, found_step, -1);
+        (
+            FastMap(
+                ctrl: ctrl1,
+                keys: keys0,
+                values: vals0,
+                overflow_counts: oc1,
+                overflow_marks: om1,
+                count: cnt0 - 1,
+                cap: cap0,
+            ),
+            old_val,
+        )
+    }
+}
+
+/// Merges two adjacent sorted runs `src[lo..<mid]` and `src[mid..<hi]`, appending into [out].
+local merge_run_push(src: [(int, int)], out: [(int, int)], lo: int, mid: int, hi: int) -> [(
+    int,
+    int,
+)] = loop {
+    initial i = lo;
+    initial j = mid;
+    initial acc = out;
+    while i < mid || j < hi;
+    take_left = if i >= mid { false } else if j >= hi { true } else {
+        (lk, _) = src[i] else #outOfBounds -> @sentinel ((0, 0));
+        (rk, _) = src[j] else #outOfBounds -> @sentinel ((0, 0));
+        lk <= rk
+    };
+    if take_left {
+        acc' = acc.push(src[i] else #outOfBounds -> @sentinel ((0, 0)));
+        i' = i + 1;
+    } else {
+        acc' = acc.push(src[j] else #outOfBounds -> @sentinel ((0, 0)));
+        j' = j + 1;
+    };
+    acc'
+};
+
+/// Performs one bottom-up merge pass of width [width] over [src].
+local merge_pass(src: [(int, int)], width: int) -> [(int, int)] {
+    n = src.len;
+    r = loop {
+        initial lo = 0;
+        initial .cur: [(int, int)] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        cur' = merge_run_push(src, cur, lo, mid, hi);
+        lo' = hi;
+    };
+    r.cur
+}
+
+/// Sorts `(key, value)` pairs by ascending key in `$O(n \log n)$` using iterative merge sort.
+local sort_entries(entries: [(int, int)]) -> [(int, int)] = if entries.len <= 1 { entries } else {
+    n = entries.len;
+    r = loop {
+        initial width = 1;
+        initial .src = entries;
+        while width < n;
+        src' = merge_pass(src, width);
+        width' = width * 2;
+    };
+    r.src
+};
+
+/// Returns all live `(key, value)` entries in this [FastMap] in canonical ascending key order.
+FastMap.sorted_entries -> [(int, int)] {
+    raw = loop i {
+        initial .out: [(int, int)] = [];
+        while i < this.cap;
+        if get_int(this.ctrl, i) != K[#ctrl_empty] {
+            out' = out.push((get_int(this.keys, i), get_int(this.values, i)));
+        };
+    }.out;
+    sort_entries(raw)
+}
