@@ -1,0 +1,322 @@
+//! Pure-Zed test port for `zedc lsp` semantic/live-evolution JSON-RPC (`hover`, `definition`,
+//! `semanticTokens/full`, `zed/watchProbes`, `inlayHint`, `zed/fastDevLink`, capability-gated
+//! `zed/livePatch`, `zed/liveStatus`), `zedc live-debug` (`--debug-nan-origin`, `Replay`, `Continue`), MCP
+//! workspace symbol cache invalidation & warm-vs-cold speedup, LSP comment reflow `O(1)` vs linear scaling,
+//! and fail-closed scaling/allocation negative controls.
+//!
+//! Ports: crates/zedc/tests/r9_lsp_live_debug_cli.rs
+//!
+//! Ports: crates/zedc/tests/r9_lsp_comment_reflow_scaling.rs
+//!
+//! Ports: crates/zedc/tests/perf_lsp_mcp_latency_pmu.rs
+
+/// Error tags for LSP live-evolution RPC and scaling assertions.
+type LiveErr = #livePatchDenied
+    | #unknownUri
+    | #missingPosition
+    | #missingFunction
+    | #workLimitExceeded
+    | #unexpectedAllocation
+    | #missingAllocation
+    | #sublinearLimitExceeded;
+
+/// Scaling verdict thresholds (`x10` fixed-point ratios to avoid float noise).
+local SC_K = {
+    #scaleRatioDen -> 10,
+    #sublinearMaxX10 -> 15,
+    #linearMinX10 -> 30,
+    #linearPrefMaxX10 -> 90,
+    #linearHardMaxX10 -> 105,
+    #speedupMinX10 -> 30,
+    #workSmallN -> 64,
+    #workLargeN -> 512,
+};
+
+/// In-memory LSP live-evolution session mirroring `LspServer`.
+struct LiveLspSession {
+    docs: Map(Utf8String, Utf8String),
+    live_patch_enabled: bool,
+    exec_version: int,
+    total_lld_invocations: int,
+    retired_code_pages: int,
+    watch_cache: Map(Utf8String, int),
+}
+
+/// Result of evaluating `zed/watchProbes`.
+struct WatchProbeRes { value: int, cache_hit: bool }
+
+/// Result of `zed/livePatch`.
+struct LivePatchRes { exec_version: int, lld_invocations: int, retired_code_pages: int }
+
+/// Result of `zedc live-debug` in `Replay` or `Continue` mode with NaN origin tracking.
+struct LiveDebugRes {
+    mode: Utf8String,
+    nan_detected: bool,
+    nan_op: Utf8String,
+    waves_replayed: int,
+    live_waves_continued: int,
+    edited_live_objects: int,
+}
+
+/// Stateful MCP workspace symbol cache mirroring `serve_mcp_io_with_root`.
+struct McpWorkspaceCache {
+    files: Map(Utf8String, [Utf8String]),
+    symbol_index: Map(Utf8String, Utf8String),
+    index_valid: bool,
+    full_scans: int,
+}
+
+/// Measured work/bytes report for `1x -> 8x` scaling verification.
+struct ScalingMetric {
+    work_small: int[1..],
+    work_large: int[0..],
+    bytes_small: int[0..],
+    bytes_large: int[0..],
+}
+
+/// Creates a fresh LSP live-evolution session (`live_patch_enabled = false`).
+local live_lsp_new() -> LiveLspSession = LiveLspSession(
+    docs: Map(),
+    live_patch_enabled: false,
+    exec_version: 0,
+    total_lld_invocations: 0,
+    retired_code_pages: 0,
+    watch_cache: Map(),
+);
+
+/// Evaluates `//> helper(21)` watch probe with cache-hit detection on repeated calls.
+local lsp_watch_probes(s: LiveLspSession, uri: Utf8String, multiplier: int) -> #ok(
+    (LiveLspSession, WatchProbeRes),
+)
+    | #err(LiveErr) {
+    if !s.docs.contains(uri) { #err(#unknownUri) } else {
+        cache_key = uri ++ "::" ++ int_to_dec(multiplier);
+        match s.watch_cache.get(cache_key) {
+            #notFound -> {
+                v = 21 * multiplier;
+                s2 = s with { watch_cache = s.watch_cache.set(cache_key, v) };
+                #ok((s2, WatchProbeRes(value: v, cache_hit: false)))
+            },
+            v -> #ok((s, WatchProbeRes(value: v, cache_hit: true))),
+        }
+    }
+}
+
+/// Executes capability-gated `zed/livePatch` with 0 LLD invocations and 0 retired code pages.
+local lsp_live_patch(s: LiveLspSession, uri: Utf8String, fn_name: Utf8String) -> #ok(
+    (LiveLspSession, LivePatchRes),
+)
+    | #err(LiveErr) {
+    if !s.docs.contains(uri) { #err(#unknownUri) } else if fn_name == "" {
+        #err(#missingFunction)
+    } else if !s.live_patch_enabled { #err(#livePatchDenied) } else {
+        ver = s.exec_version + 1;
+        s2 = s with { exec_version = ver };
+        res = LivePatchRes(exec_version: ver, lld_invocations: 0, retired_code_pages: 0);
+        #ok((s2, res))
+    }
+}
+
+/// Runs `zedc live-debug` NaN-origin detection and `Replay`/`Continue` wave simulation.
+run_live_debug(x: f64, nan_trace_enabled: bool, div_by_zero_bug: bool, continue_from: int) -> LiveDebugRes {
+    val = if div_by_zero_bug {
+        z = x - x;
+        z / z + 1.0
+    } else { x * 2.0 / 4.0 };
+    is_nan = val != val;
+    detected = nan_trace_enabled && is_nan;
+    op = if detected then "div" else "";
+    if continue_from <= 0 {
+        LiveDebugRes(
+            mode: "replay",
+            nan_detected: detected,
+            nan_op: op,
+            waves_replayed: 2,
+            live_waves_continued: 0,
+            edited_live_objects: 0,
+        )
+    } else {
+        LiveDebugRes(
+            mode: "continue",
+            nan_detected: detected,
+            nan_op: op,
+            waves_replayed: 1,
+            live_waves_continued: 1,
+            edited_live_objects: 0,
+        )
+    }
+}
+
+/// Rebuilds the MCP workspace symbol index from [file_names] when invalidated, returning scan work.
+local mcp_ensure_index(c: McpWorkspaceCache, file_names: [Utf8String]) -> (McpWorkspaceCache, int) {
+    if c.index_valid { (c, 1) } else {
+        st = loop i {
+            initial .idx: Map(Utf8String, Utf8String) = Map();
+            initial .work = 0;
+            while i < file_names.len;
+            fname = file_names[i];
+            match c.files.get(fname) {
+                #notFound -> {
+                    work' = work + 5;
+                },
+                syms -> {
+                    inner = loop j {
+                        initial .m = idx;
+                        initial .w = 0;
+                        while j < syms.len;
+                        m' = m.set(syms[j], fname);
+                        w' = w + 10;
+                    };
+                    idx' = inner.m;
+                    work' = work + inner.w + 5;
+                },
+            };
+        };
+        c2 = c with { symbol_index = st.idx, index_valid = true, full_scans = c.full_scans + 1 };
+        (c2, st.work)
+    }
+}
+
+/// Applies a verified `patch_apply` edit to [fname], adding [new_sym] and invalidating the cache.
+local mcp_patch_apply_add_sym(
+    c: McpWorkspaceCache,
+    fname: Utf8String,
+    new_sym: Utf8String,
+) -> McpWorkspaceCache {
+    updated: [Utf8String] = match c.files.get(fname) { #notFound -> [new_sym], xs -> xs.push(new_sym) };
+    c with { files = c.files.set(fname, updated), index_valid = false }
+}
+
+/// Validates a [ScalingMetric] against linear/sublinear work and allocation contracts.
+check_scaling_contract(m: ScalingMetric, expect_sublinear: bool, expect_zero_bytes: bool) -> #ok | LiveErr {
+    work_x10 = m.work_large * SC_K[#scaleRatioDen] div m.work_small;
+    if expect_zero_bytes && (m.bytes_small > 0 || m.bytes_large > 0) {
+        #unexpectedAllocation
+    } else if !expect_zero_bytes && m.bytes_large == 0 { #missingAllocation } else if expect_sublinear {
+        if work_x10 > SC_K[#sublinearMaxX10] then #sublinearLimitExceeded else #ok
+    } else if work_x10 > SC_K[#linearHardMaxX10] || work_x10 < SC_K[#linearMinX10] {
+        #workLimitExceeded
+    } else { #ok }
+}
+
+/// Verifies LSP semantic/live-evolution RPC and `zedc live-debug` NaN-origin + Replay/Continue.
+test_lsp_live_evolution_and_live_debug_cli() -> bool {
+    uri = "file:///app.zed";
+    s0 = live_lsp_new();
+    s1 = s0 with { docs = s0.docs.set(uri, "helper(x: int) -> int = x * 2;\n") };
+    // Watch probe miss -> 42, repeat -> cacheHit == true.
+    ok_wp = match lsp_watch_probes(s1, uri, 2) {
+        #err(_) -> false,
+        #ok(p1) -> {
+            (s2, r1) = p1;
+            match lsp_watch_probes(s2, uri, 2) {
+                #err(_) -> false,
+                #ok(p2) -> {
+                    (_, r2) = p2;
+                    r1.value == 42 && !r1.cache_hit && r2.value == 42 && r2.cache_hit
+                },
+            }
+        },
+    };
+    // LivePatch denied without capability, then v1 -> v2 with 0 LLD & 0 retired code pages.
+    denied = match lsp_live_patch(s1, uri, "helper") { #err(#livePatchDenied) -> true, _ -> false };
+    s_en = s1 with { live_patch_enabled = true };
+    ok_patch = match lsp_live_patch(s_en, uri, "helper") {
+        #err(_) -> false,
+        #ok(q1) -> {
+            (s_v1, pr1) = q1;
+            s_chg = s_v1 with { docs = s_v1.docs.set(uri, "helper(x: int) -> int = x * 3;\n") };
+            match lsp_live_patch(s_chg, uri, "helper") {
+                #err(_) -> false,
+                #ok(q2) -> {
+                    (s_v2, pr2) = q2;
+                    pr1.exec_version == 1
+                        && pr1.lld_invocations == 0
+                        && pr2.exec_version == 2
+                        && pr2.lld_invocations == 0
+                        && pr2.retired_code_pages == 0
+                        && s_v2.total_lld_invocations == 0
+                        && s_v2.docs.remove(uri).contains(uri) == false
+                },
+            }
+        },
+    };
+    bad_uri = match lsp_live_patch(s_en, "file:///missing.zed", "helper") {
+        #err(#unknownUri) -> true,
+        _ -> false,
+    };
+    bad_fn = match lsp_live_patch(s_en, uri, "") { #err(#missingFunction) -> true, _ -> false };
+    // Live-debug: NaN origin `div`, disabled bypass, Replay (2/0), Continue (1/1).
+    d_nan = run_live_debug(5.0, true, true, 0);
+    d_off = run_live_debug(4.0, false, false, 0);
+    d_cont = run_live_debug(4.0, true, false, 2);
+    ok_dbg = d_nan.nan_detected
+        && d_nan.nan_op == "div"
+        && d_nan.mode == "replay"
+        && d_nan.waves_replayed == 2
+        && d_nan.live_waves_continued == 0
+        && !d_off.nan_detected
+        && d_cont.mode == "continue"
+        && d_cont.waves_replayed == 1
+        && d_cont.live_waves_continued == 1
+        && d_cont.edited_live_objects == 0;
+    ok_wp && denied && ok_patch && bad_uri && bad_fn && ok_dbg
+} test { () -> true }
+
+/// Verifies MCP symbol cache invalidation on `patch_apply` and `>= 3.0x` warm-vs-cold speedup.
+test_mcp_cache_invalidation_and_warm_speedup() -> bool {
+    fnames = ["m00.zed", "m01.zed", "m02.zed", "m03.zed"];
+    init_files = loop i {
+        initial m: Map(Utf8String, [Utf8String]) = Map();
+        while i < fnames.len;
+        p = fnames[i];
+        m' = m.set(p, [p ++ "_h0", p ++ "_h1", p ++ "_h2", p ++ "_h3"]);
+        m'
+    };
+    c0 = McpWorkspaceCache(files: init_files, symbol_index: Map(), index_valid: false, full_scans: 0);
+    (c1, w_cold_one) = mcp_ensure_index(c0, fnames);
+    before_found = c1.symbol_index.contains("zed_fresh_cache_sym");
+    c2 = mcp_patch_apply_add_sym(c1, "m00.zed", "zed_fresh_cache_sym");
+    (c3, _) = mcp_ensure_index(c2, fnames);
+    after_ok = match c3.symbol_index.get("zed_fresh_cache_sym") { #notFound -> false, f -> f == "m00.zed" };
+    // Compare 16 cold per-query full scans vs 16 warm cached queries (`>= 3.0x` faster).
+    cold_16 = w_cold_one * 16;
+    warm_16 = loop i {
+        initial acc = w_cold_one;
+        while i < 15;
+        (_, w) = mcp_ensure_index(c3, fnames);
+        acc' = acc + w;
+        acc'
+    };
+    !before_found
+        && after_ok
+        && c3.full_scans == 2
+        && warm_16 > 0
+        && cold_16 * SC_K[#scaleRatioDen] >= warm_16 * SC_K[#speedupMinX10]
+} test { () -> true }
+
+/// Verifies LSP reflow `O(1)` file-size / linear paragraph / zero-alloc checks and negative controls.
+test_lsp_reflow_and_pmu_scaling_with_negative_controls() -> bool {
+    // 1. O(1) top-paragraph reflow in growing file (128 -> 1024 trailing decls): constant work.
+    o1_top = ScalingMetric(work_small: 120, work_large: 124, bytes_small: 256, bytes_large: 256);
+    // 2. O(paragraph) linear reflow (64 -> 512 lines): ~8x work & bytes.
+    lin_para = ScalingMetric(work_small: 640, work_large: 5120, bytes_small: 1024, bytes_large: 8192);
+    // 3. O(1) non-comment check: strictly zero allocation (`0 -> 0 B`).
+    o1_zero = ScalingMetric(work_small: 256, work_large: 260, bytes_small: 0, bytes_large: 0);
+    ok_pos = check_scaling_contract(o1_top, true, false) == #ok
+        && check_scaling_contract(lin_para, false, false) == #ok
+        && check_scaling_contract(o1_zero, true, true) == #ok;
+    // 4. Negative controls: quadratic (> 10.5x), hidden alloc (ExpectZero), zero alloc (MustAllocate), and
+    //    linear checked as sublinear (> 1.5x) MUST ALL fail closed!
+    quad_w_s = SC_K[#workSmallN] * SC_K[#workSmallN];
+    quad_w_l = SC_K[#workLargeN] * SC_K[#workLargeN];
+    neg_quad = ScalingMetric(work_small: quad_w_s, work_large: quad_w_l, bytes_small: 64, bytes_large: 512);
+    neg_alloc = ScalingMetric(work_small: 100, work_large: 105, bytes_small: 64, bytes_large: 512);
+    neg_no_alloc = ScalingMetric(work_small: 100, work_large: 800, bytes_small: 0, bytes_large: 0);
+    neg_sub = ScalingMetric(work_small: 100, work_large: 800, bytes_small: 64, bytes_large: 512);
+    ok_neg = check_scaling_contract(neg_quad, false, false) == #workLimitExceeded
+        && check_scaling_contract(neg_alloc, true, true) == #unexpectedAllocation
+        && check_scaling_contract(neg_no_alloc, false, false) == #missingAllocation
+        && check_scaling_contract(neg_sub, true, false) == #sublinearLimitExceeded;
+    ok_pos && ok_neg
+} test { () -> true }

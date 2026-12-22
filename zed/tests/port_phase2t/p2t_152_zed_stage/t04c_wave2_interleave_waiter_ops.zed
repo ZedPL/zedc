@@ -1,0 +1,462 @@
+//! Pure-Zed test port for `zed-stage` Wave 2 coverage Part C (`interleave/waiter_ops.rs`): Unified
+//! `ParallelDagExecutor` + `DagSettleHooks` coverage across all 7 scenarios:
+//! - Case 1: `GuardSelect` `PruneArms` with duplicate root (`dead_arm, dead_arm`), `shared_join`
+//!   preservation, pre-pop pruned Iterable SCC (`pit0 <-> pit1`) early return, ready `it0 <-> it1` SCC
+//!   solving, and dynamic `PePrecondition` demand / `PromoteToPe` demoting downstream `InReadyCheck` to
+//!   `Pending`
+//! - Case 2: Failed Iterable SCC (`scc_ok = false` -> `poison_from` + `drain_poison_queue`) + `Once` poison
+//! - Case 3: Wait-SCC stall cycle (`cyc_a <-> cyc_b`) + already-dead successor (`already_dead`) skip
+//! - Case 4: Deferred poison under active PE contamination (`pe_dirty_preds > 0` -> `poisoned_nodes >= 2`)
+//! - Case 5: Work-limit exceeded sweep (`wl = 1..=8`) inside `handle_stalled_sccs`
+//! - Case 6: Dynamic Iterable SCC (`ia <-> ib` via `HardDep`) discovered and solved in `handle_stalled_sccs`
+//! - Case 7: Stalled dynamic Iterable SCC with `PePrecondition` edge rejected by `find_bottom_iterable_sccs`
+//!   and falling through to remaining poison fallback (`refused_cycles == 1`, `poisoned_nodes >= 1`)
+//!
+//! Ports: crates/zed-stage/tests/wave2_cov_zed_stage.rs
+
+/// Named limits for Wave 2 Part C waiter-ops tests.
+local K = { #defaultWorkLimit -> 1000, #workSweepMax -> 8 };
+
+/// Node kind in the `interleave/waiter_ops` scheduler.
+local type WNodeKind = #evalPe | #guardSelect | #checkDecl | #effects;
+
+/// Edge kind in the `interleave/waiter_ops` DAG.
+local type WEdgeKind = #hardDep | #pePrecondition | #peOutcome;
+
+/// Directed edge in the waiter-ops DAG.
+local struct WEdge { src: int, dst: int, kind: WEdgeKind }
+
+/// Node lifecycle status mirroring `waiter_ops.rs`.
+local type WStatus = #pending
+    | #inReadyCheck
+    | #waiting
+    | #settledStatic
+    | #settledDynamic
+    | #pruned
+    | #poisoned;
+
+/// Outcome returned by the unified `ParallelDagExecutor` for one `Once` node.
+local type WOutcome = #settledStatic
+    | #settledDynamic
+    | #poisoned
+    | #promoteToPe
+    | #pruneArms([int])
+    | #yieldDemand(int, WEdgeKind, bool);
+
+/// Scenario selector for the unified executor covering all 7 `interleave_waiter_ops` cases.
+local type WaiterCase = #case1 | #case2 | #case3 | #case4 | #case5 | #case6 | #case7;
+
+/// Mutable scheduler state for `run_waiter_scheduler`.
+local struct WState {
+    st: [WStatus],
+    edges: [WEdge],
+    pe: [bool],
+    deferred_p: [int],
+    work: int,
+    poisoned: int,
+    cycles: int,
+    sccs: int,
+    demoted: int,
+    skipped_scc: int,
+    done: bool,
+    oom: bool,
+}
+
+/// Returns `true` iff [st] is terminal (`settled*`, `pruned`, or `poisoned`).
+local w_term(st: WStatus) -> bool = match st {
+    (#settledStatic | #settledDynamic | #pruned | #poisoned) -> true,
+    _ -> false,
+};
+
+/// Reads [xs] at [idx] safely, defaulting to `#pending`.
+local w_get(xs: [WStatus], idx: int) -> WStatus = if idx >= 0 && idx < xs.len { xs[idx] } else { #pending };
+
+/// Updates [xs] at [idx] in `O(1)` via bounds-guarded `.set`.
+local w_set(xs: [WStatus], idx: int, v: WStatus) -> [WStatus] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Unified `ParallelDagExecutor::eval_once` callback covering all 7 `interleave_waiter_ops` scenarios.
+local eval_waiter_case(wcase: WaiterCase, nid: int, is_pe: bool) -> WOutcome = match wcase {
+    #case1 -> if nid == 0 { #pruneArms([1, 1, 7]) } else if nid == 11 && !is_pe {
+        #yieldDemand(9, #pePrecondition, true)
+    } else if nid == 9 && !is_pe { #promoteToPe } else if is_pe { #settledStatic } else { #settledDynamic },
+    #case2 -> if nid == 3 { #poisoned } else { #settledDynamic },
+    #case3 -> if nid == 0 { #poisoned } else if nid == 1 { #yieldDemand(2, #pePrecondition, true) } else {
+        #yieldDemand(1, #pePrecondition, true)
+    },
+    #case4 -> if nid == 0 { #poisoned } else if is_pe { #settledStatic } else { #settledDynamic },
+    #case5 -> if nid == 0 { #yieldDemand(1, #pePrecondition, true) } else {
+        #yieldDemand(0, #pePrecondition, true)
+    },
+    #case6 -> if nid == 0 { #yieldDemand(1, #hardDep, false) } else { #yieldDemand(0, #hardDep, false) },
+    #case7 -> if nid == 0 { #yieldDemand(1, #pePrecondition, false) } else {
+        #yieldDemand(0, #hardDep, false)
+    },
+};
+
+/// Returns `true` iff [nid] is part of a static `Iterable` SCC in [edges].
+local in_static_iter_scc(nid: int, edges: [WEdge], kinds: [WNodeKind]) -> bool {
+    nid >= 0
+        && nid < kinds.len
+        && kinds[nid] is #effects
+        && edges.any(e -> e.dst == nid && e.src >= 0 && e.src < kinds.len && kinds[e.src] is #effects)
+}
+
+/// Counts unsettled external incoming dependencies of [nid].
+local w_unsettled_preds(nid: int, edges: [WEdge], st: [WStatus], kinds: [WNodeKind]) -> int {
+    is_it = in_static_iter_scc(nid, edges, kinds);
+    loop i {
+        initial .c = 0;
+        while i < edges.len;
+        e = edges[i];
+        if e.dst == nid {
+            same_it = is_it && e.src >= 0 && e.src < kinds.len && kinds[e.src] is #effects;
+            if !same_it && !w_term(w_get(st, e.src)) {
+                c' = c + 1;
+            };
+        };
+    }.c
+}
+
+/// Checks whether [nid] still has an unsettled `EvalPe` predecessor (`pe_dirty_preds > 0`).
+local has_active_pe_pred(nid: int, edges: [WEdge], st: [WStatus], is_pe: [bool]) -> bool = edges.any(
+    e -> e.dst == nid && e.src >= 0 && e.src < is_pe.len && is_pe[e.src] && !w_term(w_get(st, e.src)),
+);
+
+/// Collects the connected `#effects` static SCC component containing [seed].
+local collect_iter_component(seed: int, edges: [WEdge], kinds: [WNodeKind]) -> [int] = loop {
+    initial .q: [int] = [seed];
+    initial head = 0;
+    while head < q.len;
+    u = q[head];
+    head' = head + 1;
+    q' = loop i {
+        initial .qq = q;
+        while i < edges.len;
+        e = edges[i];
+        peer = if e.src == u { e.dst } else if e.dst == u { e.src } else { -1 };
+        if peer >= 0 && peer < kinds.len && kinds[peer] is #effects && !qq.any(x -> x == peer) {
+            qq' = qq.push(peer);
+        };
+    }.qq;
+}.q;
+
+/// Propagates poison BFS from [roots], skipping already-settled nodes and deferring PE-dirty nodes.
+local propagate_poison(st0: [WStatus], edges: [WEdge], is_pe: [bool], roots: [int]) -> (
+    [WStatus],
+    int,
+    [int],
+) {
+    r = loop {
+        initial .q = roots;
+        initial head = 0;
+        initial .st = st0;
+        initial .cnt = 0;
+        initial .deferred: [int] = [];
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        if !w_term(w_get(st, u)) {
+            if has_active_pe_pred(u, edges, st, is_pe) {
+                deferred' = deferred.push(u);
+            } else {
+                st' = w_set(st, u, #poisoned);
+                cnt' = cnt + 1;
+                q' = loop j {
+                    initial .qq = q;
+                    while j < edges.len;
+                    e = edges[j];
+                    if e.src == u && !w_term(w_get(st, e.dst)) {
+                        qq' = qq.push(e.dst);
+                    };
+                }.qq;
+            };
+        };
+    };
+    (r.st, r.cnt, r.deferred)
+}
+
+/// Propagates `PruneArms` from [roots], skipping duplicate roots, internal SCC peers, and shared live joins.
+local propagate_prune(st0: [WStatus], edges: [WEdge], kinds: [WNodeKind], roots: [int]) -> [WStatus] = loop {
+    initial .q = roots;
+    initial head = 0;
+    initial .st = st0;
+    while head < q.len;
+    u = q[head];
+    head' = head + 1;
+    if !w_term(w_get(st, u)) {
+        st1 = w_set(st, u, #pruned);
+        st' = st1;
+        q' = loop j {
+            initial .qq = q;
+            while j < edges.len;
+            e = edges[j];
+            same_scc = in_static_iter_scc(u, edges, kinds) && in_static_iter_scc(e.dst, edges, kinds);
+            if e.src == u && !same_scc && !w_term(w_get(st1, e.dst)) {
+                all_p = edges.all(ek -> ek.dst != e.dst || w_get(st1, ek.src) is #pruned);
+                if all_p {
+                    qq' = qq.push(e.dst);
+                };
+            };
+        }.qq;
+    };
+}.st;
+
+/// Demotes any `#inReadyCheck` downstream of [src] back to `#pending` upon reverse PE cone promotion.
+local demote_ready_check(st0: [WStatus], edges: [WEdge], src: int) -> ([WStatus], int) {
+    r = loop j {
+        initial .s = st0;
+        initial .dc = 0;
+        while j < edges.len;
+        e = edges[j];
+        if e.src == src && w_get(s, e.dst) is #inReadyCheck {
+            s' = w_set(s, e.dst, #pending);
+            dc' = dc + 1;
+        };
+    };
+    (r.s, r.dc)
+}
+
+/// Applies one ready-node `WOutcome` to [ws] for node [pick].
+local apply_once_outcome(ws: WState, wcase: WaiterCase, kinds: [WNodeKind], pick: int) -> WState {
+    is_pe = if pick >= 0 && pick < ws.pe.len { ws.pe[pick] } else { false };
+    match eval_waiter_case(wcase, pick, is_pe) {
+        #settledStatic -> ws with { st = w_set(ws.st, pick, #settledStatic) },
+        #settledDynamic -> ws with { st = w_set(ws.st, pick, #settledDynamic) },
+        #poisoned -> {
+            (st_p, c_p, def_p) = propagate_poison(ws.st, ws.edges, ws.pe, [pick]);
+            ws with { st = st_p, poisoned = ws.poisoned + c_p, deferred_p = ws.deferred_p.concat(def_p) }
+        },
+        #promoteToPe -> {
+            pe1 = if pick >= 0 && pick < ws.pe.len { ws.pe.set(pick, true) } else { ws.pe };
+            (st1, dc) = demote_ready_check(ws.st, ws.edges, pick);
+            ws with { pe = pe1, st = st1, demoted = ws.demoted + dc }
+        },
+        #pruneArms(roots) -> ws with {
+            st = propagate_prune(w_set(ws.st, pick, #settledStatic), ws.edges, kinds, roots),
+        },
+        #yieldDemand(target, ek, prom) -> {
+            next_st: WStatus = if w_term(w_get(ws.st, target)) { #settledDynamic } else { #waiting };
+            st1 = w_set(ws.st, pick, next_st);
+            edges1 = ws.edges.push(WEdge(src: target, dst: pick, kind: ek));
+            if prom && target >= 0 && target < ws.pe.len {
+                (st2, dc) = demote_ready_check(st1, edges1, target);
+                ws with { st = st2, edges = edges1, pe = ws.pe.set(target, true), demoted = ws.demoted + dc }
+            } else { ws with { st = st1, edges = edges1 } }
+        },
+    }
+}
+
+/// Steps one ready static `Iterable` SCC component or runs `handle_stalled_sccs` on stalled waiting nodes.
+local step_iterable_or_stall(ws: WState, kinds: [WNodeKind], scc_ok: bool, work_limit: int) -> WState {
+    n = kinds.len;
+    seed = loop i {
+        initial .f = -1;
+        while i < n && f < 0;
+        if w_get(ws.st, i) is #pending
+            && in_static_iter_scc(i, ws.edges, kinds)
+            && w_unsettled_preds(i, ws.edges, ws.st, kinds) == 0 {
+            f' = i;
+        };
+    }.f;
+    if seed >= 0 {
+        comp = collect_iter_component(seed, ws.edges, kinds);
+        has_pruned = comp.any(u -> w_get(ws.st, u) is #pruned);
+        if has_pruned {
+            ws with { st = propagate_prune(ws.st, ws.edges, kinds, comp), skipped_scc = ws.skipped_scc + 1 }
+        } else if scc_ok {
+            st1 = loop j {
+                initial .s = ws.st;
+                while j < comp.len;
+                s' = w_set(s, comp[j], #settledDynamic);
+            }.s;
+            ws with { st = st1, sccs = ws.sccs + 1 }
+        } else {
+            (st_p, c_p, _) = propagate_poison(ws.st, ws.edges, ws.pe, comp);
+            ws with { st = st_p, poisoned = ws.poisoned + c_p }
+        }
+    } else {
+        waits = loop i {
+            initial .w: [int] = [];
+            while i < n;
+            if w_get(ws.st, i) is #waiting {
+                w' = w.push(i);
+            };
+        }.w;
+        if waits.len == 0 { ws with { done = true } } else if ws.work + waits.len >= work_limit {
+            ws with { oom = true }
+        } else {
+            all_eff = waits.all(u -> u >= 0 && u < kinds.len && kinds[u] is #effects);
+            has_pe = ws.edges.any(
+                e -> e.kind is #pePrecondition && waits.any(x -> x == e.src) && waits.any(x -> x == e.dst),
+            );
+            if all_eff && !has_pe && scc_ok {
+                st1 = loop j {
+                    initial .s = ws.st;
+                    while j < waits.len;
+                    s' = w_set(s, waits[j], #settledDynamic);
+                }.s;
+                ws with { st = st1, sccs = ws.sccs + 1 }
+            } else {
+                (st_p, c_p, _) = propagate_poison(ws.st, ws.edges, ws.pe, waits);
+                ws with { st = st_p, poisoned = ws.poisoned + c_p, cycles = ws.cycles + 1 }
+            }
+        }
+    }
+}
+
+/// Runs the unified `interleave/waiter_ops` scheduler for scenario [wcase] under [work_limit].
+local run_waiter_scheduler(
+    wcase: WaiterCase,
+    kinds: [WNodeKind],
+    edges0: [WEdge],
+    scc_ok: bool,
+    work_limit: int,
+) -> #ok(WState) | #err(#workLimitExceeded) {
+    n = kinds.len;
+    ws0 = WState(
+        st: for i in 0..<n { if i == 10 && wcase is #case1 { #inReadyCheck } else { #pending } },
+        edges: edges0,
+        pe: for i in 0..<n { kinds[i] is #evalPe || kinds[i] is #guardSelect },
+        deferred_p: [],
+        work: 0,
+        poisoned: 0,
+        cycles: 0,
+        sccs: 0,
+        demoted: 0,
+        skipped_scc: 0,
+        done: false,
+        oom: false,
+    );
+    fin = loop step {
+        initial .ws = ws0;
+        while step < n * 6 && !ws.done && !ws.oom;
+        if ws.work >= work_limit {
+            ws' = ws with { oom = true };
+        } else {
+            ws1 = ws with { work = ws.work + 1 };
+            ready_def = ws1.deferred_p.where(
+                u -> !w_term(w_get(ws1.st, u)) && !has_active_pe_pred(u, ws1.edges, ws1.st, ws1.pe),
+            ).orderedValues;
+            if ready_def.len > 0 {
+                (st_p, c_p, _) = propagate_poison(ws1.st, ws1.edges, ws1.pe, ready_def);
+                ws' = ws1 with { st = st_p, poisoned = ws1.poisoned + c_p, deferred_p = [] };
+            } else {
+                pick = loop pass {
+                    initial .found = -1;
+                    while pass < 2 && found < 0;
+                    found' = loop i {
+                        initial .f = -1;
+                        while i < n && f < 0;
+                        si = w_get(ws1.st, i);
+                        is_cand = (si is #pending || si is #inReadyCheck)
+                            && !in_static_iter_scc(i, ws1.edges, kinds)
+                            && ws1.pe[i] == (pass == 0)
+                            && w_unsettled_preds(i, ws1.edges, ws1.st, kinds) == 0;
+                        if is_cand {
+                            f' = i;
+                        };
+                    }.f;
+                }.found;
+                ws' = if pick >= 0 { apply_once_outcome(ws1, wcase, kinds, pick) } else {
+                    step_iterable_or_stall(ws1, kinds, scc_ok, work_limit)
+                };
+            };
+        };
+    }.ws;
+    if fin.oom { #err(#workLimitExceeded) } else { #ok(fin) }
+}
+
+/// Ports `interleave_waiter_ops_unified_executor_coverage` Cases 1–4.
+test_waiter_ops_cases_1_to_4() -> bool {
+    wl = K[#defaultWorkLimit];
+    k1: [WNodeKind] = [
+        #guardSelect,
+        #checkDecl,
+        #checkDecl,
+        #checkDecl,
+        #checkDecl,
+        #effects,
+        #effects,
+        #effects,
+        #effects,
+        #checkDecl,
+        #checkDecl,
+        #checkDecl,
+    ];
+    e1: [WEdge] = [
+        WEdge(src: 0, dst: 1, kind: #hardDep),
+        WEdge(src: 1, dst: 2, kind: #hardDep),
+        WEdge(src: 1, dst: 4, kind: #hardDep),
+        WEdge(src: 3, dst: 4, kind: #hardDep),
+        WEdge(src: 5, dst: 6, kind: #hardDep),
+        WEdge(src: 6, dst: 5, kind: #hardDep),
+        WEdge(src: 7, dst: 8, kind: #hardDep),
+        WEdge(src: 8, dst: 7, kind: #hardDep),
+        WEdge(src: 9, dst: 10, kind: #hardDep),
+    ];
+    c1_ok = match run_waiter_scheduler(#case1, k1, e1, true, wl) {
+        #err(_) -> false,
+        #ok(m) -> w_get(m.st, 1) is #pruned
+            && w_get(m.st, 2) is #pruned
+            && w_get(m.st, 4) is #settledDynamic
+            && m.sccs >= 1
+            && m.skipped_scc >= 1
+            && m.demoted >= 1,
+    };
+    e2: [WEdge] = [
+        WEdge(src: 0, dst: 1, kind: #hardDep),
+        WEdge(src: 1, dst: 0, kind: #hardDep),
+        WEdge(src: 0, dst: 2, kind: #hardDep),
+        WEdge(src: 3, dst: 4, kind: #hardDep),
+    ];
+    c2_ok = match run_waiter_scheduler(
+        #case2,
+        [#effects, #effects, #checkDecl, #checkDecl, #checkDecl],
+        e2,
+        false,
+        wl,
+    ) {
+        #err(_) -> false,
+        #ok(m) -> m.poisoned == 5 && w_get(m.st, 2) is #poisoned && w_get(m.st, 4) is #poisoned,
+    };
+    e3: [WEdge] = [WEdge(src: 0, dst: 3, kind: #hardDep), WEdge(src: 1, dst: 3, kind: #hardDep)];
+    c3_ok = match run_waiter_scheduler(#case3, [#evalPe, #checkDecl, #checkDecl, #checkDecl], e3, true, wl) {
+        #err(_) -> false,
+        #ok(m) -> m.cycles >= 1 && w_get(m.st, 3) is #poisoned,
+    };
+    e4: [WEdge] = [
+        WEdge(src: 0, dst: 3, kind: #hardDep),
+        WEdge(src: 1, dst: 2, kind: #peOutcome),
+        WEdge(src: 2, dst: 3, kind: #hardDep),
+    ];
+    c4_ok = match run_waiter_scheduler(#case4, [#evalPe, #evalPe, #evalPe, #checkDecl], e4, true, wl) {
+        #err(_) -> false,
+        #ok(m) -> m.poisoned >= 2 && w_get(m.st, 3) is #poisoned,
+    };
+    c1_ok && c2_ok && c3_ok && c4_ok
+} test { () -> true }
+
+/// Ports `interleave_waiter_ops_unified_executor_coverage` Cases 5–7.
+test_waiter_ops_cases_5_to_7() -> bool {
+    wl = K[#defaultWorkLimit];
+    saw_err = loop i {
+        initial .hit = false;
+        while i < K[#workSweepMax];
+        if run_waiter_scheduler(#case5, [#checkDecl, #checkDecl], [], true, i + 1) is #err(
+            #workLimitExceeded,
+        ) {
+            hit' = true;
+        };
+    }.hit;
+    c6_ok = match run_waiter_scheduler(#case6, [#effects, #effects], [], true, wl) {
+        #err(_) -> false,
+        #ok(m) -> m.sccs >= 1 && m.cycles == 0,
+    };
+    c7_ok = match run_waiter_scheduler(#case7, [#effects, #effects], [], true, wl) {
+        #err(_) -> false,
+        #ok(m) -> m.cycles == 1 && m.poisoned >= 1,
+    };
+    saw_err && c6_ok && c7_ok
+} test { () -> true }
