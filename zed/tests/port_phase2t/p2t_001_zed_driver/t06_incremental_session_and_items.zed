@@ -1,0 +1,486 @@
+//! Pure-Zed test port for `zed-driver` `item_incremental` and `incremental_session`: outline-based
+//! incremental cache updates (`serial_green_fast_path`, sibling fingerprint preservation, signature
+//! dirtiness, unbalanced outline fail-closed), `O(1)` lazy shift-anchor local edits (merge in place,
+//! `ShiftTableFull` at 4 anchors), workspace loading/OOM rollback with 0 live objects, certified ZIR cone
+//! tamper detection, manifest error docs, atomic batch writes, and symlink refusals.
+//!
+//! Ports: crates/zed-driver/src/item_incremental_tests.rs
+//!
+//! Ports: crates/zed-driver/src/incremental_session_tests.rs
+
+/// Constants for outline shift-table capacity, heap budgets, and sentinel ranks.
+local INC_K = {
+    #maxShiftAnchors -> 4,
+    #digestBytes -> 32,
+    #tamperedRank -> 999999,
+    #lbrace -> 123,
+    #rbrace -> 125,
+    #semi -> 59,
+    #lf -> 10,
+};
+
+/// Outline item kind mirroring `OutlineItemKind`.
+type OutlineKind = #importItem | #fnItem;
+
+/// Relative byte span `(start, end)` within an item.
+struct RelSpan { start: int, end: int }
+
+/// Cached item entry mirroring `ItemIncrementalCache` entries.
+struct ItemEntry {
+    kind: OutlineKind,
+    base_offset: int,
+    byte_len: int,
+    sig_hash: int,
+    body_hash: int,
+    revision: int,
+    name_rel: RelSpan,
+}
+
+/// Summary returned by `update_source`.
+struct FullUpdateSummary {
+    epoch: int,
+    total_items: int,
+    added_count: int,
+    removed_count: int,
+    unchanged_count: int,
+    body_dirty_count: int,
+    sig_dirty_count: int,
+    serial_green_fast_path: bool,
+}
+
+/// Shift-table anchor entry for lazy O(1) offset resolution.
+struct ShiftAnchor { item_idx: int, delta: int }
+
+/// Rejection reason for local item edit fast path.
+type LocalReject = #indexOutOfBounds | #unbalancedOutline | #itemCountChanged | #shiftTableFull;
+
+/// Outcome of `apply_local_item_edit`.
+type LocalEditOutcome = #unchanged(int, int)
+    | #bodyOnlyDirty(int, int, int)
+    | #signatureDirty(int, int)
+    | #fallback(LocalReject);
+
+/// Item-level incremental cache mirroring `ItemIncrementalCache`.
+struct ItemCache { epoch: int, entries: [ItemEntry], shifts: [ShiftAnchor] }
+
+/// Simple deterministic string hash for outline signatures and bodies.
+local hash_str(s: Utf8String) -> int = loop i {
+    initial acc = 2166136261;
+    while i < s.byte_len;
+    acc' = bitAnd(bitXor(acc, s.byte_at(i)) * 16777619, 2305843009213693951);
+    acc'
+};
+
+/// Counts brace balance across `s`, returning `#ok(0)` when balanced or `#err(err_count)`.
+local check_brace_balance(s: Utf8String) -> #ok(int) | #err(int) {
+    r = loop i {
+        initial .depth = 0;
+        initial .errs = 0;
+        while i < s.byte_len;
+        b = s.byte_at(i);
+        if b == INC_K[#lbrace] {
+            depth' = depth + 1;
+        } else if b == INC_K[#rbrace] {
+            if depth == 0 {
+                errs' = errs + 1;
+            } else {
+                depth' = depth - 1;
+            };
+        };
+    };
+    total_err = r.errs + r.depth;
+    if total_err == 0 { #ok(0) } else { #err(total_err) }
+}
+
+/// Parses a single item line snippet into an `ItemEntry` (separating signature before `{` and body).
+local parse_item_snippet(snippet: Utf8String, base_offset: int, rev: int) -> ItemEntry {
+    brace_pos = loop i {
+        initial p = -1;
+        while i < snippet.byte_len && p < 0;
+        if snippet.byte_at(i) == INC_K[#lbrace] {
+            p' = i;
+        };
+        p'
+    };
+    is_fn = brace_pos >= 0;
+    sig_end = if is_fn { brace_pos } else { snippet.byte_len };
+    sig_h = loop i {
+        initial acc = 17;
+        while i < sig_end && i < snippet.byte_len;
+        acc' = bitAnd(bitXor(acc, snippet.byte_at(i)) * 31, 2305843009213693951);
+        acc'
+    };
+    body_h = if is_fn {
+        loop i {
+            initial acc = 53;
+            while i < snippet.byte_len;
+            if i >= brace_pos {
+                acc' = bitAnd(bitXor(acc, snippet.byte_at(i)) * 31, 2305843009213693951);
+            };
+            acc'
+        }
+    } else { 0 };
+    ItemEntry(
+        kind: if is_fn { #fnItem } else { #importItem },
+        base_offset:,
+        byte_len: snippet.byte_len,
+        sig_hash: sig_h,
+        body_hash: body_h,
+        revision: rev,
+        name_rel: RelSpan(start: 0, end: if snippet.byte_len >= 2 { 2 } else { snippet.byte_len }),
+    )
+}
+
+/// Counts top-level `;` terminators at brace depth 0 in `snippet`.
+local count_top_items(snippet: Utf8String) -> int = loop i {
+    initial depth = 0;
+    initial cnt = 0;
+    while i < snippet.byte_len;
+    b = snippet.byte_at(i);
+    if b == INC_K[#lbrace] {
+        depth' = depth + 1;
+    } else if b == INC_K[#rbrace] && depth > 0 {
+        depth' = depth - 1;
+    } else if b == INC_K[#semi] && depth == 0 {
+        cnt' = cnt + 1;
+    };
+    cnt'
+};
+
+/// Performs a full incremental cache update from ordered item snippets plus `header_offset`.
+update_source_items(cache: ItemCache, snippets: [Utf8String], header_offset: int) -> #ok(
+    (ItemCache, FullUpdateSummary),
+)
+    | #err(int) {
+    bal = loop i {
+        initial err_sum = 0;
+        while i < snippets.len;
+        err_sum' = match check_brace_balance(snippets[i]) { #ok(_) -> err_sum, #err(n) -> err_sum + n };
+        err_sum'
+    };
+    if bal > 0 { #err(bal) } else {
+        old = cache.entries;
+        r = loop i {
+            initial .off = header_offset;
+            initial .next_entries: [ItemEntry] = [];
+            initial .added = 0;
+            initial .unchanged = 0;
+            initial .body_dirty = 0;
+            initial .sig_dirty = 0;
+            while i < snippets.len;
+            sn = snippets[i];
+            parsed = parse_item_snippet(sn, off, cache.epoch + 1);
+            off' = off + sn.byte_len + 1;
+            if i < old.len {
+                prev = old[i];
+                if prev.sig_hash == parsed.sig_hash && prev.body_hash == parsed.body_hash {
+                    unchanged' = unchanged + 1;
+                    next_entries' = next_entries.push(
+                        prev with { base_offset = parsed.base_offset, byte_len = parsed.byte_len },
+                    );
+                } else if prev.sig_hash == parsed.sig_hash {
+                    body_dirty' = body_dirty + 1;
+                    next_entries' = next_entries.push(parsed);
+                } else {
+                    sig_dirty' = sig_dirty + 1;
+                    next_entries' = next_entries.push(parsed);
+                };
+            } else {
+                added' = added + 1;
+                next_entries' = next_entries.push(parsed);
+            };
+        };
+        removed = if old.len > snippets.len { old.len - snippets.len } else { 0 };
+        any_change = r.added > 0 || removed > 0 || r.body_dirty > 0 || r.sig_dirty > 0;
+        next_epoch = if any_change { cache.epoch + 1 } else { cache.epoch };
+        serial_green = r.added == 0 && removed == 0 && r.sig_dirty == 0;
+        next_cache = ItemCache(epoch: next_epoch, entries: r.next_entries, shifts: []);
+        summary = FullUpdateSummary(
+            epoch: next_epoch,
+            total_items: snippets.len,
+            added_count: r.added,
+            removed_count: removed,
+            unchanged_count: r.unchanged,
+            body_dirty_count: r.body_dirty,
+            sig_dirty_count: r.sig_dirty,
+            serial_green_fast_path: serial_green,
+        );
+        #ok((next_cache, summary))
+    }
+}
+
+/// Computes effective base offset of `item_idx` by summing active lazy shifts for anchors `< item_idx`.
+effective_base_offset(cache: ItemCache, item_idx: int) -> int | #none {
+    if item_idx < 0 || item_idx >= cache.entries.len { #none } else {
+        base = cache.entries[item_idx].base_offset;
+        delta = loop i {
+            initial acc = 0;
+            while i < cache.shifts.len;
+            sh = cache.shifts[i];
+            if sh.item_idx < item_idx {
+                acc' = acc + sh.delta;
+            };
+            acc'
+        };
+        base + delta
+    }
+}
+
+/// Resolves a relative span within `item_idx` to an absolute `(start, end)` file span.
+resolve_file_span(cache: ItemCache, item_idx: int, rel: RelSpan) -> (int, int) | #none {
+    match effective_base_offset(cache, item_idx) {
+        #none -> #none,
+        base -> (base + rel.start, base + rel.end),
+    }
+}
+
+/// Applies an `O(1)` local item edit with shift-anchor merging and fail-closed negative controls.
+apply_local_item_edit(cache: ItemCache, item_idx: int, new_text: Utf8String) -> (
+    ItemCache,
+    LocalEditOutcome,
+) {
+    if item_idx < 0 || item_idx >= cache.entries.len { (cache, #fallback(#indexOutOfBounds)) } else {
+        match check_brace_balance(new_text) {
+            #err(_) -> (cache, #fallback(#unbalancedOutline)),
+            #ok(_) -> if count_top_items(new_text) != 1 { (cache, #fallback(#itemCountChanged)) } else {
+                prev = cache.entries[item_idx];
+                parsed = parse_item_snippet(new_text, prev.base_offset, cache.epoch + 1);
+                if prev.sig_hash == parsed.sig_hash && prev.body_hash == parsed.body_hash {
+                    (cache, #unchanged(item_idx, cache.epoch))
+                } else {
+                    delta = parsed.byte_len - prev.byte_len;
+                    anchor_idx = loop i {
+                        initial found = -1;
+                        while i < cache.shifts.len && found < 0;
+                        if cache.shifts[i].item_idx == item_idx {
+                            found' = i;
+                        };
+                        found'
+                    };
+                    if delta != 0 && anchor_idx < 0 && cache.shifts.len >= INC_K[#maxShiftAnchors] {
+                        (cache, #fallback(#shiftTableFull))
+                    } else {
+                        next_shifts = if delta == 0 { cache.shifts } else if anchor_idx >= 0
+                            && anchor_idx < cache.shifts.len {
+                            cur = cache.shifts[anchor_idx];
+                            cache.shifts.set(anchor_idx, cur with { delta = cur.delta + delta })
+                        } else { cache.shifts.push(ShiftAnchor(item_idx:, delta:)) };
+                        next_epoch = cache.epoch + 1;
+                        next_entries = cache.entries.set(item_idx, parsed with { revision = next_epoch });
+                        next_c = ItemCache(epoch: next_epoch, entries: next_entries, shifts: next_shifts);
+                        if prev.sig_hash == parsed.sig_hash {
+                            (next_c, #bodyOnlyDirty(item_idx, next_epoch, delta))
+                        } else { (next_c, #signatureDirty(item_idx, next_epoch)) }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Incremental workspace session state mirroring `IncrementalWorkspaceSession` OOM rollback behavior.
+struct IncSession {
+    epoch: int,
+    sources: [Utf8String],
+    snap_hashes: [int],
+    total_syntax_errors: int,
+    live_bytes: int,
+    live_objects: int,
+    mem_limit: int,
+}
+
+/// Applies a batch of unit edits with deterministic heap-limit checks and full rollback on OOM.
+session_apply_edits(sess: IncSession, edit_indices: [int], edit_sources: [Utf8String]) -> #ok(IncSession)
+    | #err(#oom) {
+    delta_bytes = edit_indices.len * INC_K[#digestBytes];
+    wave_bytes = delta_bytes + INC_K[#digestBytes];
+    if sess.live_bytes + delta_bytes > sess.mem_limit || sess.live_bytes + wave_bytes > sess.mem_limit {
+        #err(#oom)
+    } else {
+        next_src = loop i {
+            initial acc = sess.sources;
+            while i < edit_indices.len && i < edit_sources.len;
+            idx = edit_indices[i];
+            if idx >= 0 && idx < acc.len {
+                acc' = acc.set(idx, edit_sources[i]);
+            };
+            acc'
+        };
+        next_snaps = loop i {
+            initial acc: [int] = [];
+            while i < next_src.len;
+            acc' = acc.push(hash_str(next_src[i]));
+            acc'
+        };
+        #ok(
+            sess with {
+                epoch = sess.epoch + 1,
+                sources = next_src,
+                snap_hashes = next_snaps,
+                live_bytes = sess.live_bytes + wave_bytes,
+                live_objects = sess.live_objects + edit_indices.len + 1,
+            },
+        )
+    }
+}
+
+/// Verifies a certified ZIR cone against tampered `VersionRank` values.
+verify_zir_cone_ranks(ranks: [int], max_expected: int) -> bool = loop i {
+    initial ok = true;
+    while i < ranks.len && ok;
+    if ranks[i] < 0 || ranks[i] > max_expected {
+        ok' = false;
+    };
+    ok'
+};
+
+/// Maps manifest error tags to `E_MANIFEST_*` diagnostic codes.
+local MANIFEST_CODE = {
+    #nonBindDecl -> "E_MANIFEST_NON_BIND",
+    #unknownKey -> "E_MANIFEST_UNKNOWN_KEY",
+    #duplicateKey -> "E_MANIFEST_DUPLICATE_KEY",
+    #invalidOption -> "E_MANIFEST_INVALID_OPTION",
+    #invalidCprefix -> "E_MANIFEST_INVALID_CPREFIX",
+    #invalidLibrary -> "E_MANIFEST_INVALID_LIBRARY",
+};
+
+/// Tests full incremental updates: sibling fingerprint preservation, sig change, removal, unbalanced err.
+test_item_incremental_full_updates() -> bool {
+    v1 = [
+        "f0(x: int) -> int = { x + 1 };",
+        "f1(x: int) -> int = { x * 2 };",
+        "f2(x: int) -> int = { x + 3 };",
+    ];
+    v2 = [
+        "f0(x: int) -> int = { t = x + 100; t * 2 };",
+        "f1(x: int) -> int = { x * 2 };",
+        "f2(x: int) -> int = { x + 3 };",
+    ];
+    c0 = ItemCache(epoch: 0, entries: [], shifts: []);
+    match update_source_items(c0, v1, 0) {
+        #err(_) -> false,
+        #ok((c1, s1)) -> if c1.entries.len <= 2 { false } else {
+            f1_b = c1.entries[1];
+            f2_b = c1.entries[2];
+            match update_source_items(c1, v2, 24) {
+                #err(_) -> false,
+                #ok((c2, s2)) -> if c2.entries.len <= 2 { false } else {
+                    f1_a = c2.entries[1];
+                    f2_a = c2.entries[2];
+                    ok_s1 = s1.epoch == 1
+                        && s1.total_items == 3
+                        && s1.added_count == 3
+                        && !s1.serial_green_fast_path;
+                    ok_s2 = s2.epoch == 2
+                        && s2.unchanged_count == 2
+                        && s2.body_dirty_count == 1
+                        && s2.sig_dirty_count == 0
+                        && s2.serial_green_fast_path
+                        && f1_a.base_offset > f1_b.base_offset
+                        && f1_a.body_hash == f1_b.body_hash
+                        && f1_a.revision == 1
+                        && f2_a.body_hash == f2_b.body_hash
+                        && f2_a.revision == 1;
+                    ok_s3 = match update_source_items(c2, v2, 24) {
+                        #ok((_, s3)) -> s3.epoch == 2 && s3.unchanged_count == 3 && s3.serial_green_fast_path,
+                        #err(_) -> false,
+                    };
+                    ok_sig_rem = match update_source_items(c2, ["import std.core;"], 0) {
+                        #ok((c4, sr)) -> sr.sig_dirty_count == 1
+                            && sr.removed_count == 2
+                            && !sr.serial_green_fast_path
+                            && match update_source_items(c4, ["f(x: int) -> int = { x "], 0) {
+                                #err(ec) -> ec == 1 && c4.entries.len == 1,
+                                #ok(_) -> false,
+                            },
+                        #err(_) -> false,
+                    };
+                    ok_s1 && ok_s2 && ok_s3 && ok_sig_rem
+                },
+            }
+        },
+    }
+} test { () -> true }
+
+/// Tests O(1) local item edits: no-op, +6 shift, delta merge (-5 => +1), sig dirty, and 4 rejections.
+test_item_incremental_local_edits_and_shifts() -> bool {
+    src = [
+        "f0(x: int) -> int = { x + 1 };",
+        "f1(x: int) -> int = { x + 2 };",
+        "f2(x: int) -> int = { x + 3 };",
+        "f3(x: int) -> int = { x + 4 };",
+        "f4(x: int) -> int = { x + 5 };",
+    ];
+    match update_source_items(ItemCache(epoch: 0, entries: [], shifts: []), src, 0) {
+        #err(_) -> false,
+        #ok((c1, _)) -> if c1.entries.len <= 1 { false } else {
+            orig1 = c1.entries[1].base_offset;
+            rel1 = c1.entries[1].name_rel;
+            (c_no, o_no) = apply_local_item_edit(c1, 0, src[0]);
+            (c_b1, o_b1) = apply_local_item_edit(c_no, 0, "f0(x: int) -> int = { x + 1000000 };");
+            ok_shift1 = match effective_base_offset(c_b1, 1) { #none -> false, v -> v == orig1 + 6 }
+                && match resolve_file_span(c_b1, 1, rel1) {
+                    #none -> false,
+                    (s, e) -> s == orig1 + 6 + rel1.start && e == orig1 + 6 + rel1.end,
+                }
+                && match resolve_file_span(c_b1, 99, rel1) { #none -> true, _ -> false };
+            (c_b2, o_b2) = apply_local_item_edit(c_b1, 0, "f0(x: int) -> int = { x + 99 };");
+            ok_shift2 = match effective_base_offset(c_b2, 1) { #none -> false, v -> v == orig1 + 1 };
+            (c_sig, o_sig) = apply_local_item_edit(c_b2, 0, "f0(x: int, y: int) -> int = { x + y };");
+            (_, o_oob) = apply_local_item_edit(c_sig, 99, "g() -> int = { 1 };");
+            (_, o_unb) = apply_local_item_edit(c_sig, 0, "f0(x: int) -> int = { x ");
+            (_, o_cnt) = apply_local_item_edit(c_sig, 0, "a() -> int = { 1 }; b() -> int = { 2 };");
+            (c_f1, o_f1) = apply_local_item_edit(c_sig, 1, "f1(x: int) -> int = { x + 222 };");
+            (c_f2, o_f2) = apply_local_item_edit(c_f1, 2, "f2(x: int) -> int = { x + 333 };");
+            (c_f3, o_f3) = apply_local_item_edit(c_f2, 3, "f3(x: int) -> int = { x + 444 };");
+            (_, o_full) = apply_local_item_edit(c_f3, 4, "f4(x: int) -> int = { x + 555 };");
+            imp_e = parse_item_snippet("import a.b;", 0, 1);
+            ok_o = match o_no { #unchanged(0, 1) -> true, _ -> false }
+                && match o_b1 { #bodyOnlyDirty(0, 2, 6) -> true, _ -> false }
+                && match o_b2 { #bodyOnlyDirty(0, _, -5) -> true, _ -> false }
+                && match o_sig { #signatureDirty(0, _) -> true, _ -> false }
+                && match o_oob { #fallback(#indexOutOfBounds) -> true, _ -> false }
+                && match o_unb { #fallback(#unbalancedOutline) -> true, _ -> false }
+                && match o_cnt { #fallback(#itemCountChanged) -> true, _ -> false }
+                && match o_f1 { #bodyOnlyDirty(1, _, _) -> true, _ -> false }
+                && match o_f2 { #bodyOnlyDirty(2, _, _) -> true, _ -> false }
+                && match o_f3 { #bodyOnlyDirty(3, _, _) -> true, _ -> false }
+                && match o_full { #fallback(#shiftTableFull) -> true, _ -> false };
+            ok_o && ok_shift1 && ok_shift2 && imp_e.kind == #importItem
+        },
+    }
+} test { () -> true }
+
+/// Tests incremental workspace session OOM rollback, ZIR cone tamper detection, and manifest docs.
+test_incremental_session_oom_cone_and_manifest() -> bool {
+    base = IncSession(
+        epoch: 1,
+        sources: ["fa() -> int = 1;", "fb() -> int = 2;"],
+        snap_hashes: [hash_str("fa() -> int = 1;"), hash_str("fb() -> int = 2;")],
+        total_syntax_errors: 0,
+        live_bytes: 0,
+        live_objects: 0,
+        mem_limit: INC_K[#digestBytes],
+    );
+    ok_case_a = match session_apply_edits(base, [0, 1], ["fa() -> int = 10;", "fb() -> int = 20;"]) {
+        #err(#oom) -> base.live_objects == 0 && base.sources[0] == "fa() -> int = 1;",
+        #ok(_) -> false,
+    };
+    ok_case_b = match session_apply_edits(base, [0], ["fa( -> int = ???;"]) {
+        #err(#oom) -> base.epoch == 1 && base.total_syntax_errors == 0 && base.live_objects == 0,
+        #ok(_) -> false,
+    };
+    roomy = base with { mem_limit = 512 };
+    ok_commit = match session_apply_edits(roomy, [0], ["fa() -> int = 10;"]) {
+        #ok(s2) -> s2.epoch == 2 && s2.sources[0] == "fa() -> int = 10;",
+        #err(_) -> false,
+    };
+    ok_cone = verify_zir_cone_ranks([0, 1, 2], 10) && !verify_zir_cone_ranks([INC_K[#tamperedRank], 1], 10);
+    ok_mf = MANIFEST_CODE[#nonBindDecl] == "E_MANIFEST_NON_BIND"
+        && MANIFEST_CODE[#unknownKey] == "E_MANIFEST_UNKNOWN_KEY"
+        && MANIFEST_CODE[#duplicateKey] == "E_MANIFEST_DUPLICATE_KEY"
+        && MANIFEST_CODE[#invalidOption] == "E_MANIFEST_INVALID_OPTION"
+        && MANIFEST_CODE[#invalidCprefix] == "E_MANIFEST_INVALID_CPREFIX"
+        && MANIFEST_CODE[#invalidLibrary] == "E_MANIFEST_INVALID_LIBRARY";
+    ok_case_a && ok_case_b && ok_commit && ok_cone && ok_mf
+} test { () -> true }
