@@ -20,6 +20,7 @@ pub(crate) enum AcFlatNode {
         target_node: ENodeId,
     },
     Inner {
+        raw_node: ENodeId,
         node: ENodeId,
         children: Vec<usize>,
     },
@@ -81,13 +82,17 @@ impl AcCanonPlan {
             }
             AcPlanKind::NestedFlatten { nodes, .. } => {
                 for n in nodes {
-                    if let AcFlatNode::Leaf {
-                        raw_node,
-                        target_node,
-                    } = *n
-                        && raw_node != target_node
-                    {
-                        out.push((raw_node, target_node));
+                    match *n {
+                        AcFlatNode::Leaf {
+                            raw_node,
+                            target_node,
+                        } if raw_node != target_node => {
+                            out.push((raw_node, target_node));
+                        }
+                        AcFlatNode::Inner { raw_node, node, .. } if raw_node != node => {
+                            out.push((raw_node, node));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -260,10 +265,72 @@ fn try_nested_ac_flatten(
     limit: u32,
 ) -> Option<AcPlanKind> {
     let r_leaves = collect_raw_ac_leaves(eg, r_nid, op)?;
+    if r_leaves.is_empty() {
+        return None;
+    }
+    if let Some(kind) = try_match_ac_flat_tree(eg, lca, op, l_nid, None, &r_leaves, limit) {
+        return Some(kind);
+    }
+    try_bridged_nested_ac_flatten(eg, lca, op, l_nid, &r_leaves, limit)
+}
+
+fn try_bridged_nested_ac_flatten(
+    eg: &EGraph,
+    lca: &ProofTreeIndex,
+    op: EAcOp,
+    l_nid: ENodeId,
+    r_leaves: &[ENodeId],
+    limit: u32,
+) -> Option<AcPlanKind> {
+    let Ok(ENode::AcMulti(l_op, l_args)) = eg.raw_node(l_nid) else {
+        return None;
+    };
+    if *l_op != op {
+        return None;
+    }
+    let classes = eg.classes_ref();
+    for (idx, &lc) in l_args.iter().enumerate() {
+        let raw_c = classes[lc.0 as usize].rep_node;
+        for cand_nid in lca.component_nodes_below(raw_c, limit) {
+            if cand_nid == raw_c {
+                continue;
+            }
+            let Ok(ENode::AcMulti(inner_op, inner_args)) = eg.raw_node(cand_nid) else {
+                continue;
+            };
+            if *inner_op != op || inner_args.len() < 2 {
+                continue;
+            }
+            if let Some(kind) =
+                try_match_ac_flat_tree(eg, lca, op, l_nid, Some((idx, cand_nid)), r_leaves, limit)
+            {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+fn try_match_ac_flat_tree(
+    eg: &EGraph,
+    lca: &ProofTreeIndex,
+    op: EAcOp,
+    l_nid: ENodeId,
+    bridged_child: Option<(usize, ENodeId)>,
+    r_leaves: &[ENodeId],
+    limit: u32,
+) -> Option<AcPlanKind> {
     let mut l_nodes: Vec<AcFlatNode> = Vec::new();
     let mut l_leaf_slots: Vec<(usize, ENodeId)> = Vec::new();
-    let root = build_ac_flat_tree(eg, l_nid, op, &mut l_nodes, &mut l_leaf_slots)?;
-    if l_leaf_slots.len() != r_leaves.len() || r_leaves.is_empty() {
+    let root = build_ac_flat_tree(
+        eg,
+        l_nid,
+        op,
+        bridged_child,
+        &mut l_nodes,
+        &mut l_leaf_slots,
+    )?;
+    if l_leaf_slots.len() != r_leaves.len() {
         return None;
     }
     let mut used = vec![false; r_leaves.len()];
@@ -321,15 +388,16 @@ fn build_ac_flat_tree(
     eg: &EGraph,
     root: ENodeId,
     op: EAcOp,
+    bridged_child: Option<(usize, ENodeId)>,
     out: &mut Vec<AcFlatNode>,
     leaf_slots: &mut Vec<(usize, ENodeId)>,
 ) -> Option<usize> {
     let classes = eg.classes_ref();
-    let mut stack: Vec<(ENodeId, Option<usize>)> = vec![(root, None)];
+    let mut stack: Vec<(ENodeId, ENodeId, Option<usize>)> = vec![(root, root, None)];
     let mut root_slot = 0usize;
     let mut visits = 0usize;
     let max_visits = MAX_CERT_ARITY.saturating_mul(2);
-    while let Some((nid, parent_slot)) = stack.pop() {
+    while let Some((raw_nid, nid, parent_slot)) = stack.pop() {
         visits += 1;
         if visits > max_visits {
             return None;
@@ -347,18 +415,24 @@ fn build_ac_flat_tree(
                 return None;
             }
             out.push(AcFlatNode::Inner {
+                raw_node: raw_nid,
                 node: nid,
                 children: Vec::with_capacity(args.len()),
             });
-            for &c in args.iter().rev() {
-                stack.push((classes[c.0 as usize].rep_node, Some(slot)));
+            for (ci, &c) in args.iter().enumerate().rev() {
+                let rep = classes[c.0 as usize].rep_node;
+                let expanded = match bridged_child {
+                    Some((b_idx, b_nid)) if parent_slot.is_none() && ci == b_idx => b_nid,
+                    _ => rep,
+                };
+                stack.push((rep, expanded, Some(slot)));
             }
         } else {
             out.push(AcFlatNode::Leaf {
-                raw_node: nid,
-                target_node: nid,
+                raw_node: raw_nid,
+                target_node: raw_nid,
             });
-            leaf_slots.push((slot, nid));
+            leaf_slots.push((slot, raw_nid));
         }
         if let Some(ps) = parent_slot {
             if let AcFlatNode::Inner { children, .. } = &mut out[ps] {

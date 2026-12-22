@@ -334,6 +334,10 @@ Normative Spec: [`design/06-tooling-and-architecture/05-zed-executor-zedsh-and-s
   3. `design/ZED_AUTHORING_PROMPT.md`, embedded compiler skills, and `zedc mcp` resource/prompt/tool payloads;
   4. All interactive lessons, live examples, `print*`/`show(...)` widgets, and `docs/site/` / `zedlanguage.github.io` documentation.
 - [ ] **Zero-drift verification gate:** Resolve every remaining mismatch in code, spec, docs, MCP, or playground; verify `zedc doc --test --strict-links`, `xtask check-mathjax` (pure-Zed mirror), playground verification suites, and full test/PMU/fixpoint parity pass with zero drift.
+- [ ] **Version Alignment (`0.0.1` pre-beta → `1.0.0` GA) & VS Code Marketplace Publishing (`Publish VS Code Extension`):**
+  - **Strict version alignment invariant:** Always keep the VS Code extension version (`zed/tooling/vscode_ext/package.json` & `editors/textmate/package.json`) strictly aligned with the Zed compiler/code version (`zedc_version()` in `zed/selfhost/zedc/commands.zed`, enforced automatically by `.github/workflows/publish-vscode-extension.yml`): **`0.0.1`** for the almost-complete pre-beta release (ahead of external beta testing), then advancing together to **`1.0.0`** once everything is verified working for external users.
+  - **Unpublish `0.1.0` first:** Ensure the legacy `0.1.0` listing of `zedpl.zed-language-server` is unpublished from Visual Studio Marketplace (required before `0.0.1` can be published cleanly).
+  - **Trigger `Publish VS Code Extension` once all LSP & MCP changes (§9.5.6 + §9.7) are complete:** Run `gh workflow run publish-vscode-extension.yml -R ZedPL/zedc` (or publish the `v0.0.1` GitHub release) to verify, package, and publish `zedpl.zed-language-server@0.0.1` aligned with `zedc 0.0.1`.
 
 ---
 

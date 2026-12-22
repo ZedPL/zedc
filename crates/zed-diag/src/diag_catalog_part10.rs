@@ -15,8 +15,9 @@ const API: RepairSafety = RepairSafety::ApiChanging;
 
 const SPEC_SENTINEL: &str =
     "design/04-type-system-and-verification/03-checking-and-narrowing.md §2.2";
-const SPEC_LEMMA: &str = "design/04-type-system-and-verification/07-contracts-and-refinement.md §4";
-const SPEC_PAT: &str = "design/06-tooling-and-ecosystem/04-agent-query-and-ast-match.md §2";
+const SPEC_LEMMA: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §4";
+const SPEC_PAT: &str =
+    "design/06-tooling-and-architecture/06-ast-pattern-and-type-signature-matching.md §6.2";
 
 pub(crate) const RULES_PART10: &[RuleExplain] = &[
     RuleExplain {

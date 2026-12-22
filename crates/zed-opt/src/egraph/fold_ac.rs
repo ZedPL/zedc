@@ -261,4 +261,49 @@ mod tests {
         );
         assert!(hit.is_some());
     }
+
+    #[test]
+    fn nested_bitand_via_bridged_non_ac_child_rep_emits_proved_cert() {
+        // Reproduces `bitAnd(0 * 31 + bitAnd(x, M), M)` where the child class's
+        // original `rep_node` is `Add(Mul(0, 31), bitAnd(x, M))`, NOT `BitAnd`.
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::Var(0)).unwrap();
+        let zero = eg.add(ENode::ConstInt(Int::zero())).unwrap();
+        let c31 = eg.add(ENode::ConstInt(Int::from(31_i64))).unwrap();
+        let mask = eg
+            .add(ENode::ConstInt(Int::from(72_057_594_037_927_935_i64)))
+            .unwrap();
+        let prod = eg.add(ENode::AcMulti(EAcOp::Mul, vec![zero, c31])).unwrap();
+        let inner = eg
+            .add(ENode::AcMulti(EAcOp::BitAnd, vec![x, mask]))
+            .unwrap();
+        let sum = eg
+            .add(ENode::AcMulti(EAcOp::Add, vec![prod, inner]))
+            .unwrap();
+        let outer = eg
+            .add(ENode::AcMulti(EAcOp::BitAnd, vec![sum, mask]))
+            .unwrap();
+        let _ = eg.rebuild().unwrap();
+
+        let rules = standard_algebraic_rules();
+        let sched = BackoffScheduler::new(SchedulerConfig::default()).unwrap();
+        let _ = sched.saturate(&mut eg, &rules).unwrap();
+        assert!(eg.equiv(outer, inner).unwrap());
+
+        let extracted = extract_acyclic(
+            &eg,
+            outer,
+            &DefaultCostModel::default(),
+            ExtractConfig::default(),
+        )
+        .unwrap();
+        let cert_cfg = CertEmitConfig {
+            var_sorts: vec![(0, CertSort::Int)],
+            ..CertEmitConfig::default()
+        };
+        let cert = emit_egraph_cert_for_extracted(&eg, outer, &extracted, &rules, &cert_cfg)
+            .expect("bridged nested AC witness must emit cleanly");
+        let vrep = verify_egraph_cert(&cert, &VerifyPolicy::strict_default()).expect("verify");
+        assert_eq!(vrep.grade, zed_verify::Grade::Proved);
+    }
 }

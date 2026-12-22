@@ -346,8 +346,12 @@ impl CertEmitter<'_> {
                     proofs[slot] = self.emit_node_path_memo(*raw_node, *target_node)?;
                     tids[slot] = self.cached_term(*target_node);
                 }
-                AcFlatNode::Inner { node, children } => {
-                    let raw_tid = self.cached_term(*node);
+                AcFlatNode::Inner {
+                    raw_node,
+                    node,
+                    children,
+                } => {
+                    let node_tid = self.cached_term(*node);
                     let c_tids: Vec<CertTermId> = children.iter().map(|&c| tids[c]).collect();
                     let c_proofs: Vec<u32> = children
                         .iter()
@@ -355,16 +359,28 @@ impl CertEmitter<'_> {
                         .collect();
                     let new_tid = self.intern(CertNode::AcMulti(op, c_tids))?;
                     tids[slot] = new_tid;
-                    proofs[slot] = if raw_tid == new_tid {
+                    let cong = if node_tid == new_tid {
                         None
                     } else {
                         Some(self.push_step(
-                            raw_tid,
+                            node_tid,
                             new_tid,
                             CertJustification::Congruence {
                                 child_proofs: c_proofs,
                             },
                         )?)
+                    };
+                    proofs[slot] = if *raw_node != *node {
+                        let mut chain = Vec::with_capacity(2);
+                        if let Some(b) = self.emit_node_path_memo(*raw_node, *node)? {
+                            chain.push(b);
+                        }
+                        if let Some(c) = cong {
+                            chain.push(c);
+                        }
+                        self.chain_steps(self.cached_term(*raw_node), new_tid, &chain)?
+                    } else {
+                        cong
                     };
                 }
             }
