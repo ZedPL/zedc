@@ -1,0 +1,474 @@
+//! Coverage and end-to-end parity tests for `zir.theta_interp`.
+//!
+//! Verifies lowered ZIR execution (`eval_lowered_theta_zir`) in lockstep with `eval_theta_plan_ref` across
+//! rich plans (mixed generation types, carry-forward, multi-level checkpoint breaks, `while`/`until` limits,
+//! zero-step exits, and key-only `fam` splits), plus direct tests for `build_driver_args`,
+//! `select_effective_break`, `eval_key_only_fam_rows`, `run_zir_func`, and `finish_frame` error paths.
+
+import intern.interner.{StringInterner, interner_intern, interner_new, sym_id};
+import num.int.{I64_MAX};
+import span.types.{span_synthetic};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{NodeKind, id_span_new};
+import zir.theta.{
+    ThetaCheckpointSlot,
+    ThetaGenVarSpec,
+    ThetaKeyOnlySplit,
+    ThetaLoopPlan,
+    ThetaStepLocalSpec,
+    ThetaStopSpec,
+    theta_key_only_split_default,
+};
+import zir.theta_eval.{eval_theta_plan_ref};
+import zir.theta_eval_frame.{theta_eval_input_for_plan};
+import zir.theta_eval_types.{ThetaBreakTrigger, ThetaEvalResult, ThetaVal};
+import zir.theta_hash.{theta_plan_new};
+import zir.theta_interp.{
+    build_driver_args,
+    eval_key_only_fam_rows,
+    eval_lowered_theta_zir,
+    finish_frame,
+    run_zir_func,
+    select_effective_break,
+};
+import zir.theta_interp_node.{Frame, OptRtVal, ThetaLoopState};
+import zir.theta_interp_ops.{RtVal};
+import zir.theta_lower_ir.{ThetaLoweredIr};
+import zir.theta_lower_plan.{lower_theta_plan_to_zir};
+import zir.theta_validate.{ThetaError};
+
+/// Builds a synthetic `Node` with single-output span `os..os+1`.
+local mk_syn_nd(region: int, kind: NodeKind, in_s: int, in_l: int, out_s: int) -> Node = Node(
+    region:,
+    kind:,
+    inputs: id_span_new(in_s, in_l),
+    outputs: id_span_new(out_s, 1),
+);
+
+/// Builds a `ThetaGenVarSpec` for parity tests.
+local mk_gv(slot: int, ty_kind: int, carry_forward: bool) -> ThetaGenVarSpec {
+    ty = match ty_kind { 0 -> #int, 1 -> #bool, 2 -> #array(#int), _ -> #unit };
+    ThetaGenVarSpec(
+        slot:,
+        ty:,
+        local_var: false,
+        carry_forward:,
+        max_lookback: 0,
+        retention: #inPlaceZero,
+        may_carry_skipped_sentinel: false,
+        debug_name: #none,
+    )
+}
+
+/// Builds a `ThetaStepLocalSpec` for parity tests.
+local mk_sl(
+    slot: int,
+    checkpoint_level: #none | #some(int),
+    skippable: bool,
+    key_only: bool,
+) -> ThetaStepLocalSpec {
+    ThetaStepLocalSpec(
+        slot:,
+        ty: #int,
+        local_var: false,
+        checkpoint_level:,
+        skippable:,
+        skipped_sentinel_atom: #none,
+        key_only:,
+        debug_name: #none,
+    )
+}
+
+/// Checks `ThetaVal` equality for parity verification.
+local theta_val_eq(a: ThetaVal, b: ThetaVal) -> bool = match (a, b) {
+    (#unit, #unit) -> true,
+    (#int(x), #int(y)) -> x == y,
+    (#bool(x), #bool(y)) -> x == y,
+    (#skippedByBreak, #skippedByBreak) -> true,
+    (#frameOutOfBounds, #frameOutOfBounds) -> true,
+    (#atom(x), #atom(y)) -> x == y,
+    (#intArray(xs), #intArray(ys)) -> xs.len == ys.len
+        && loop i {
+            initial .ok = true;
+            while i < xs.len && ok;
+            if xs[i] != ys[i] {
+                ok' = false;
+            };
+        }.ok,
+    _ -> false,
+};
+
+/// Checks elementwise equality of two `ThetaVal` arrays.
+local theta_vals_eq(xs: [ThetaVal], ys: [ThetaVal]) -> bool = xs.len == ys.len
+    && loop i {
+        initial .ok = true;
+        while i < xs.len && ok;
+        if !theta_val_eq(xs[i], ys[i]) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Checks observable parity between reference and lowered results.
+local results_match(a: ThetaEvalResult, b: ThetaEvalResult) -> bool {
+    ok_rows = match (a.key_only_fam_outputs, b.key_only_fam_outputs) {
+        (#none, #none) -> true,
+        (#some(ra), #some(rb)) -> ra.len == rb.len
+            && loop i {
+                initial .ok = true;
+                while i < ra.len && ok;
+                if !theta_vals_eq(ra[i], rb[i]) {
+                    ok' = false;
+                };
+            }.ok,
+        _ -> false,
+    };
+    a.steps_executed == b.steps_executed
+        && theta_vals_eq(a.final_gen_vars, b.final_gen_vars)
+        && theta_vals_eq(a.final_step_locals, b.final_step_locals)
+        && ok_rows
+}
+
+/// Lowers [plan] and returns `(module, lowered)` or propagates `#err(ThetaError)`.
+local lower_plan(plan: ThetaLoopPlan, it: StringInterner) -> (ZirModule, ThetaLoweredIr) | #err(ThetaError) {
+    match lower_theta_plan_to_zir(zir_module_new(), plan, it) { #err(e) -> #err(e), (m, _it2, ir) -> (m, ir) }
+}
+
+/// Tests full lockstep parity between `eval_theta_plan_ref` and `eval_lowered_theta_zir` across rich plans,
+/// checkpoint breaks, zero-step exits, `until` exits, and key-only `fam` rows.
+test_theta_interp_parity_end_to_end() -> bool {
+    sp = span_synthetic();
+    (it, _s) = interner_intern(interner_new(), "parity");
+
+    p_rich = theta_plan_new(
+        #genLoop,
+        [mk_gv(0, 0, false), mk_gv(1, 0, true), mk_gv(2, 1, false), mk_gv(3, 2, false), mk_gv(4, 3, false)],
+        [mk_sl(0, #some(1), false, true), mk_sl(1, #some(2), true, false), mk_sl(2, #none, true, false)],
+        [
+            ThetaStopSpec(
+                kind: #whileBefore,
+                is_presburger: false,
+                can_bubble_atom: false,
+                reads_primed: false,
+            ),
+            ThetaStopSpec(
+                kind: #untilAfter,
+                is_presburger: false,
+                can_bubble_atom: false,
+                reads_primed: true,
+            ),
+        ],
+        [
+            ThetaCheckpointSlot(
+                level: 1,
+                break_count: 1,
+                new_step_locals: [0],
+                depends_on_levels: [],
+                reads_primed: false,
+            ),
+            ThetaCheckpointSlot(
+                level: 2,
+                break_count: 1,
+                new_step_locals: [1],
+                depends_on_levels: [1],
+                reads_primed: false,
+            ),
+        ],
+        #runtimeTested(0),
+        #none,
+        theta_key_only_split_default(),
+        true,
+        #none,
+        sp,
+        it,
+    );
+
+    ok_rich = match lower_plan(p_rich, it) {
+        #err(_) -> false,
+        (m, ir) -> {
+            base = theta_eval_input_for_plan(p_rich, 4);
+            inputs = [
+                base with { bound = 0 },
+                base with { bound = 4, while_limit = #some(3) },
+                base with { bound = 4, until_limit = #some(2) },
+                base with { bound = 4, break_triggers = [ThetaBreakTrigger(step: 1, level: 2)] },
+                base with {
+                    bound = 4,
+                    break_triggers = [
+                        ThetaBreakTrigger(step: 2, level: 1),
+                        ThetaBreakTrigger(step: 1, level: 2),
+                        ThetaBreakTrigger(step: 1, level: 1),
+                    ],
+                },
+            ];
+            loop i {
+                initial .ok = true;
+                while i < inputs.len && ok;
+                inp = inputs[i];
+                eq = match eval_theta_plan_ref(p_rich, inp) {
+                    #err(_) -> false,
+                    #ok(r_ref) -> match eval_lowered_theta_zir(m, ir, inp) {
+                        #err(_) -> false,
+                        r_zir -> results_match(r_ref, r_zir),
+                    },
+                };
+                if !eq {
+                    ok' = false;
+                };
+            }.ok
+        },
+    };
+
+    // Key-only split parity.
+    p_ko = theta_plan_new(
+        #forParallelFam,
+        [mk_gv(0, 0, false)],
+        [mk_sl(0, #none, false, true), mk_sl(1, #none, false, true)],
+        [],
+        [],
+        #exactConst(3),
+        #none,
+        ThetaKeyOnlySplit(enabled: true, key_only_slots: [0, 1], cryptosafe_padded_bound: #none),
+        true,
+        #none,
+        sp,
+        it,
+    );
+    ok_ko = match lower_plan(p_ko, it) {
+        #err(_) -> false,
+        (m, ir) -> {
+            inp = theta_eval_input_for_plan(p_ko, 3);
+            match eval_theta_plan_ref(p_ko, inp) {
+                #err(_) -> false,
+                #ok(r_ref) -> match eval_lowered_theta_zir(m, ir, inp) {
+                    #err(_) -> false,
+                    r_zir -> results_match(r_ref, r_zir),
+                },
+            }
+        },
+    };
+
+    ok_rich && ok_ko
+} test { test_theta_interp_parity_end_to_end() -> true }
+
+/// Tests `build_driver_args`, `select_effective_break`, `run_zir_func`, `eval_key_only_fam_rows`,
+/// `eval_lowered_theta_zir` malformed-output errors, and `finish_frame` edge cases.
+test_theta_interp_helpers_and_errors() -> bool {
+    sp = span_synthetic();
+    it = interner_new();
+    p_one = theta_plan_new(
+        #forParallelFam,
+        [mk_gv(0, 0, false)],
+        [mk_sl(0, #none, false, true)],
+        [],
+        [],
+        #exactConst(2),
+        #none,
+        theta_key_only_split_default(),
+        true,
+        #none,
+        sp,
+        it,
+    );
+    match lower_plan(p_one, it) {
+        #err(_) -> false,
+        (m_ok, ir_ok) -> {
+            base = theta_eval_input_for_plan(p_one, 2);
+
+            // build_driver_args clamping above I64_MAX.
+            args_hi = build_driver_args(
+                ir_ok,
+                base with { while_limit = #some(I64_MAX + 10), until_limit = #some(I64_MAX + 20) },
+            );
+            ok_args = args_hi.len == 6
+                && match args_hi[1] { #int(v) -> v == I64_MAX, _ -> false }
+                && match args_hi[2] { #int(v) -> v == I64_MAX, _ -> false };
+
+            // select_effective_break: ignored level 0 / > max_level, tie-breaking, > I64_MAX clamp, empty.
+            (bs1, bl1) = select_effective_break(
+                base with {
+                    break_triggers = [
+                        ThetaBreakTrigger(step: 0, level: 0),
+                        ThetaBreakTrigger(step: 0, level: 5),
+                        ThetaBreakTrigger(step: 3, level: 2),
+                        ThetaBreakTrigger(step: 3, level: 1),
+                        ThetaBreakTrigger(step: 3, level: 2),
+                        ThetaBreakTrigger(step: 1, level: 2),
+                    ],
+                },
+                2,
+            );
+            (bs2, bl2) = select_effective_break(
+                base with { break_triggers = [ThetaBreakTrigger(step: I64_MAX + 7, level: 1)] },
+                2,
+            );
+            (bs3, bl3) = select_effective_break(base, 2);
+            ok_brk = bs1 == 1 && bl1 == 2 && bs2 == I64_MAX && bl2 == 1 && bs3 == -1 && bl3 == -1;
+
+            // Synthetic module with malformed driver/fam functions: f0: returns #int(1) (non-tuple driver /
+            // non-array fam); f1: returns #tuple([#int(1)]) (bad tuple arity); f2: returns
+            // #tuple([#unit, #unit, #unit]) (non-int steps); f3: returns #tuple([#int(-2), #unit, #unit])
+            // (negative steps + bad gen_state); f4: returns #tuple([#int(1), #array([#int(0)]), #unit]) (bad
+            // locals_buf); f5: returns #array([#tuple([])]) (fam array with bad element); f6: returns
+            // #tuple([#int(1), #array([#int(0)]), #array([#int(0)])]) (valid driver, bad fam).
+            vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+            r_int = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [0], results: [6]);
+            r_t1 = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [0, 1], results: [7]);
+            r_tu = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [2, 3], results: [8]);
+            r_neg = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [4, 2, 5], results: [9]);
+            r_loc = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [0, 6, 2, 7], results: [10]);
+            r_fam_int = Region(kind: #function, params: [0], nodes: [0], results: [6]);
+            r_fam_bad = Region(kind: #function, params: [0], nodes: [0, 1, 8], results: [11]);
+            r_good3 = Region(kind: #function, params: [0, 1, 2, 3, 4, 5], nodes: [0, 6, 9], results: [12]);
+            r_bad_node = Region(kind: #function, params: [0], nodes: [99], results: [0]);
+            r_bad_res = Region(kind: #function, params: [0], nodes: [], results: [15]);
+            m_syn = zir_module_new() with {
+                regions = [
+                    r_int,
+                    r_t1,
+                    r_tu,
+                    r_neg,
+                    r_loc,
+                    r_fam_int,
+                    r_fam_bad,
+                    r_good3,
+                    r_bad_node,
+                    r_bad_res,
+                ],
+                nodes = [
+                    mk_syn_nd(0, #constVal(0), 0, 0, 0),
+                    mk_syn_nd(1, #prim(#tupleMake), 0, 1, 1),
+                    mk_syn_nd(2, #constVal(1), 0, 0, 2),
+                    mk_syn_nd(2, #prim(#tupleMake), 3, 3, 6),
+                    mk_syn_nd(3, #constVal(2), 0, 0, 7),
+                    mk_syn_nd(3, #prim(#tupleMake), 8, 3, 11),
+                    mk_syn_nd(4, #prim(#arrayMake), 0, 1, 12),
+                    mk_syn_nd(4, #prim(#tupleMake), 13, 3, 16),
+                    mk_syn_nd(6, #prim(#arrayMake), 1, 1, 17),
+                    mk_syn_nd(7, #prim(#tupleMake), 18, 3, 21),
+                ],
+                node_spans = [sp, sp, sp, sp, sp, sp, sp, sp, sp, sp],
+                values = [vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd, vd],
+                consts = [#int(1), #unit, #int(-2)],
+                value_pool = [
+                    6,
+                    7,
+                    13,
+                    13,
+                    13,
+                    13,
+                    8,
+                    14,
+                    14,
+                    13,
+                    13,
+                    9,
+                    15,
+                    6,
+                    15,
+                    13,
+                    10,
+                    11,
+                    6,
+                    15,
+                    15,
+                    12,
+                ],
+                funcs = [
+                    FuncDef(name: sym_id(0), body: 0, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 1, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 2, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 3, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 4, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 5, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 6, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 7, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 8, exported: true, span: sp),
+                    FuncDef(name: sym_id(0), body: 9, exported: true, span: sp),
+                ],
+            };
+
+            ok_eval_errs = match eval_lowered_theta_zir(m_ok, ir_ok, base with { init_gen_vars = [] }) {
+                #err(_) -> true,
+                _ -> false,
+            }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 99 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 0 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 1 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 2 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 3 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(m_syn, ir_ok with { driver_fn = 4 }, base) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_lowered_theta_zir(
+                    m_syn,
+                    ir_ok with { driver_fn = 7, key_only_fam_fn = #some(5) },
+                    base,
+                ) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_key_only_fam_rows(m_syn, ir_ok with { key_only_fam_fn = #some(99) }, 1, 10) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match eval_key_only_fam_rows(m_syn, ir_ok with { key_only_fam_fn = #some(6) }, 1, 10) {
+                    #err(_) -> true,
+                    _ -> false,
+                };
+
+            ok_run_errs = match run_zir_func(m_syn, -1, [], 10) { #err(_) -> true, _ -> false }
+                && match run_zir_func(m_syn, 99, [], 10) { #err(_) -> true, _ -> false }
+                && match run_zir_func(m_syn, 5, [], 10) { #err(_) -> true, _ -> false }
+                && match run_zir_func(m_syn, 8, [#int(0)], 10) { #err(_) -> true, _ -> false }
+                && match run_zir_func(m_syn, 9, [#int(0)], 10) { #err(_) -> true, _ -> false }
+                && match eval_lowered_theta_zir(m_ok, ir_ok, base with { bound = 10, max_steps = 1 }) {
+                    #err(_) -> true,
+                    _ -> false,
+                };
+
+            // finish_frame direct edge cases.
+            vals0: [OptRtVal] = [#none, #none];
+            fr_th = Frame(
+                region: 5,
+                cursor: 0,
+                dest_node: #some(99),
+                theta_loop: #some(ThetaLoopState(body: 99, node: 99, iters: 0)),
+            );
+            fr_gam = Frame(region: 5, cursor: 0, dest_node: #some(99), theta_loop: #none);
+            fr_fn = Frame(region: 5, cursor: 0, dest_node: #none, theta_loop: #none);
+            ok_ff = match finish_frame(m_syn, fr_th, [#unit], 10, vals0, []) { #err(_) -> true, _ -> false }
+                && match finish_frame(m_syn, fr_th, [#bool(false)], 10, vals0, []) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match finish_frame(m_syn, fr_th, [#bool(true)], 0, vals0, []) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match finish_frame(m_syn, fr_th, [#bool(true)], 10, vals0, []) {
+                    #err(_) -> true,
+                    _ -> false,
+                }
+                && match finish_frame(m_syn, fr_gam, [#int(1)], 10, vals0, []) { #err(_) -> true, _ -> false }
+                && match finish_frame(m_syn, fr_fn, [], 10, vals0, []) { #err(_) -> true, _ -> false };
+
+            ok_args && ok_brk && ok_eval_errs && ok_run_errs && ok_ff
+        },
+    }
+} test { test_theta_interp_helpers_and_errors() -> true }
