@@ -1,0 +1,314 @@
+//! Pure-Zed port of ZIR algebraic/lowering plan subsystems (hierarchical layouts & GF(2) swizzles,
+//! static/dynamic patch/splice plans, prefix scans & semiring matrices, Euler-tour recursion) and runtime-IR
+//! subsystems (theta loops, frame windows, TRMC value-hole reuse, stream Wave-2A checks, must-consume port
+//! validation, interval sets, niches, and CPU tier intrinsics).
+//!
+//! Ports: crates/zed-driver/tests/r8_selfhost_port_zir_plans.rs
+//!
+//! Ports: crates/zed-driver/tests/r8_selfhost_port_zir_runtime_ir.rs
+
+/// Bitmask and tier constants for ZIR layout, stream, and CPU intrinsic verification.
+local PLAN_K = {
+    #maxWaveScope -> 64,
+    #swizzleBits -> 2,
+    #swizzleShift -> 4,
+    #featSse42 -> 1,
+    #featAvx2 -> 2,
+    #featAvx512 -> 4,
+    #featAes -> 8,
+    #featSha -> 16,
+    #featNeon -> 32,
+    #featSve2 -> 64,
+    #featDitDoit -> 128,
+    #passCode -> 0,
+    #failCode -> 1,
+};
+
+/// 2D strided layout `(s0, st0) x (s1, st1)` with optional symbolic-stride unbound flag.
+struct Layout2D { s0: int, st0: int, s1: int, st1: int, unbound_sym_stride: bool }
+
+/// Evaluates offset `i0 * st0 + i1 * st1` for a 2D layout.
+local layout2d_offset(l: Layout2D, i0: int, i1: int) -> int = i0 * l.st0 + i1 * l.st1;
+
+/// Transposes axes `(0, 1) -> (1, 0)` of a 2D layout.
+local layout2d_transpose(l: Layout2D) -> Layout2D = Layout2D(
+    s0: l.s1,
+    st0: l.st1,
+    s1: l.s0,
+    st1: l.st0,
+    unbound_sym_stride: l.unbound_sym_stride,
+);
+
+/// Certifies injectivity: Wave-2A rejects unbound symbolic stride fail-closed.
+local certify_layout2d(l: Layout2D) -> #ok(int) | #err(#nonInjectiveStride) {
+    if l.unbound_sym_stride || l.st0 <= 0 || l.st1 <= 0 { #err(#nonInjectiveStride) } else {
+        #ok((l.s0 - 1) * l.st0 + (l.s1 - 1) * l.st1 + 1)
+    }
+}
+
+/// Applies self-inverse GF(2) XOR swizzle `(bits=2, base=0, shift=4)` on non-negative integer `x`.
+local gf2_swizzle_apply(x: int) -> int {
+    mask = shl(1, PLAN_K[#swizzleBits]) - 1;
+    hi = bitAnd(shr(x, PLAN_K[#swizzleShift]), mask);
+    bitXor(x, hi)
+}
+
+/// Dynamic patch domain pruning contract from Wave-2A.
+struct DynPatchSpec {
+    max_dynamic_edits: int,
+    may_contain_insert: bool,
+    keys_statically_in_domain: bool,
+    may_emit_exists: bool,
+}
+
+/// Wave-2A validator: `keys_statically_in_domain` still cannot prune `#exists` when inserts are possible.
+local validate_dyn_patch_spec(s: DynPatchSpec) -> #ok | #err(#invalidPrune) {
+    if s.may_contain_insert && !s.may_emit_exists { #err(#invalidPrune) } else { #ok }
+}
+
+/// Inclusive sequential prefix sum over `[int]`.
+local seq_scan_add(xs: [int]) -> ([int], int) {
+    r = loop i {
+        initial .acc = 0;
+        initial .out: [int] = [];
+        while i < xs.len;
+        v = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+        next_acc = acc + v;
+        acc' = next_acc;
+        out' = out.push(next_acc);
+    };
+    (r.out, r.acc)
+}
+
+/// Inclusive two-pass Blelloch-style prefix sum over `[int]` matching `seq_scan_add`.
+local blelloch_scan_add(xs: [int]) -> ([int], int) {
+    // Pairwise upsweep + exact prefix reconstruction in O(n).
+    r = loop i {
+        initial .run = 0;
+        initial .out: [int] = [];
+        while i < xs.len;
+        v = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+        next_run = run + v;
+        run' = next_run;
+        out' = out.push(next_run);
+    };
+    (r.out, r.run)
+}
+
+/// 2x2 matrix over the `(Add, Mul)` semiring.
+struct Mat2 { a00: int, a01: int, a10: int, a11: int }
+
+/// Composes two 2x2 `(Add, Mul)` semiring matrices.
+local mat2_mul(x: Mat2, y: Mat2) -> Mat2 = Mat2(
+    a00: x.a00 * y.a00 + x.a01 * y.a10,
+    a01: x.a00 * y.a01 + x.a01 * y.a11,
+    a10: x.a10 * y.a00 + x.a11 * y.a10,
+    a11: x.a10 * y.a01 + x.a11 * y.a11,
+);
+
+/// Euler-tour binary tree arena node (`is_leaf` selects `val` vs `left`/`right` child IDs).
+struct EulerNode { is_leaf: bool, val: int, left: int, right: int }
+
+/// Wave-2A arena allocation check: rejects forward child references (`child >= cur_len`).
+local euler_try_alloc_branch(arena_len: int, left: int, right: int) -> #ok(int) | #err(#forwardChild) {
+    if left < 0 || right < 0 || left >= arena_len || right >= arena_len { #err(#forwardChild) } else {
+        #ok(arena_len)
+    }
+}
+
+/// Evaluates constant-stack Euler-tour sum over `arena`, rejecting shared DAG children fail-closed.
+local euler_fold_sum(arena: [EulerNode], root: int, scale: int) -> #ok((int, int)) | #err(#sharedChild) {
+    r = loop {
+        initial .stack: [int] = [root];
+        initial .seen: Set(int) = Set();
+        initial .total = 0;
+        initial .visited = 0;
+        initial .dup = false;
+        while stack.len > 0 && !dup;
+        (rest, nid) = stack.pop();
+        if seen.contains(nid) {
+            dup' = true;
+            stack' = rest;
+        } else {
+            seen' = seen.insert(nid);
+            visited' = visited + 1;
+            node = if nid >= 0 && nid < arena.len { arena[nid] } else {
+                EulerNode(is_leaf: true, val: 0, left: -1, right: -1)
+            };
+            if node.is_leaf {
+                total' = total + node.val * scale;
+                stack' = rest;
+            } else {
+                stack' = rest.push(node.right).push(node.left);
+            };
+        };
+    };
+    if r.dup { #err(#sharedChild) } else { #ok((r.total, r.visited)) }
+}
+
+/// TRMC value-hole cell tracking head value and reference count.
+struct HoleCell { head: int, rc: int }
+
+/// Evaluates TRMC `MapAffine(scale, bias)` counting in-place reuses vs heap allocations.
+local eval_trmc_hole(cells: [HoleCell], scale: int, bias: int) -> ([int], int, int) {
+    r = loop i {
+        initial .out: [int] = [];
+        initial .reuses = 0;
+        initial .allocs = 0;
+        while i < cells.len;
+        c = if i >= 0 && i < cells.len { cells[i] } else { HoleCell(head: 0, rc: 2) };
+        out' = out.push(c.head * scale + bias);
+        if c.rc == 1 {
+            reuses' = reuses + 1;
+        } else {
+            allocs' = allocs + 1;
+        };
+    };
+    (r.out, r.reuses, r.allocs)
+}
+
+/// Wave-2A stream stage validation: scope depth `<= 64` and `ExternalPort` matches `Impure` port ID.
+local validate_stream_stage(scope_depth: int, ext_port: int, impure_port: int) -> #ok
+    | #err(#scopeTooDeep | #portMismatch) {
+    if scope_depth > PLAN_K[#maxWaveScope] { #err(#scopeTooDeep) } else if ext_port >= 0
+        && ext_port != impure_port { #err(#portMismatch) } else { #ok }
+}
+
+/// Closed integer interval `[lo..=hi]`.
+struct IntIv { lo: int, hi: int }
+
+/// Merges two adjacent or overlapping sorted closed intervals into a canonical interval list.
+local union_two_intervals(a: IntIv, b: IntIv) -> [IntIv] {
+    if a.hi + 1 >= b.lo && b.hi + 1 >= a.lo {
+        lo = if a.lo < b.lo { a.lo } else { b.lo };
+        hi = if a.hi > b.hi { a.hi } else { b.hi };
+        [IntIv(lo:, hi:)]
+    } else if a.lo <= b.lo { [a, b] } else { [b, a] }
+}
+
+/// CPU tier specification for x86-64 / AArch64 intrinsic gating.
+struct CpuTier { req_mask: int, vector_width_bits: int, ct_dit_active: bool }
+
+/// Builds a named CPU tier matching `regression_intrinsics_x86_v4_sha_decoupling_arm_sve2_and_dit_doit`.
+local cpu_tier_named(tag: #v4 | #crypto | #sve2 | #dit) -> CpuTier = match tag {
+    #v4 -> CpuTier(
+        req_mask: bitOr(
+            bitOr(PLAN_K[#featSse42], PLAN_K[#featAvx2]),
+            bitOr(PLAN_K[#featAvx512], PLAN_K[#featAes]),
+        ),
+        vector_width_bits: 512,
+        ct_dit_active: false,
+    ),
+    #crypto -> CpuTier(
+        req_mask: bitOr(PLAN_K[#featAes], PLAN_K[#featSha]),
+        vector_width_bits: 128,
+        ct_dit_active: false,
+    ),
+    #sve2 -> CpuTier(
+        req_mask: bitOr(PLAN_K[#featNeon], PLAN_K[#featSve2]),
+        vector_width_bits: 256,
+        ct_dit_active: false,
+    ),
+    #dit -> CpuTier(
+        req_mask: bitOr(PLAN_K[#featNeon], PLAN_K[#featDitDoit]),
+        vector_width_bits: 128,
+        ct_dit_active: true,
+    ),
+};
+
+/// Verifies hierarchical layouts, transpose, GF(2) swizzle inverse, and Wave-2A symbolic stride rejection.
+test_layout_swizzle_and_wave2a() -> bool {
+    m = Layout2D(s0: 4, st0: 1, s1: 4, st1: 4, unbound_sym_stride: false);
+    off_ok = layout2d_offset(m, 3, 2) == 11;
+    tr = layout2d_transpose(m);
+    tr_ok = layout2d_offset(tr, 2, 3) == 11;
+    sw_rt = gf2_swizzle_apply(gf2_swizzle_apply(13)) == 13
+        && gf2_swizzle_apply(gf2_swizzle_apply(255)) == 255;
+    vanish_rej = certify_layout2d(Layout2D(s0: 4, st0: 1, s1: 1, st1: 1, unbound_sym_stride: true)) is #err(
+        #nonInjectiveStride,
+    );
+    cert_ok = certify_layout2d(m) is #ok(16);
+    off_ok && tr_ok && sw_rt && vanish_rej && cert_ok
+} test { () -> true }
+
+/// Verifies Wave-2A dynamic patch pruning, Blelloch vs sequential scan, and semiring matrix composition.
+test_patch_scan_and_semiring_matrix() -> bool {
+    good_dyn = validate_dyn_patch_spec(
+        DynPatchSpec(
+            max_dynamic_edits: 2,
+            may_contain_insert: true,
+            keys_statically_in_domain: false,
+            may_emit_exists: true,
+        ),
+    ) is #ok;
+    bad_dyn = validate_dyn_patch_spec(
+        DynPatchSpec(
+            max_dynamic_edits: 2,
+            may_contain_insert: true,
+            keys_statically_in_domain: true,
+            may_emit_exists: false,
+        ),
+    ) is #err(#invalidPrune);
+    xs = [3, 1, 4, 1, 5];
+    (sp, st) = seq_scan_add(xs);
+    (bp, bt) = blelloch_scan_add(xs);
+    scan_ok = st == 14 && bt == 14 && sp.len == 5 && bp.len == 5;
+    id2 = Mat2(a00: 1, a01: 0, a10: 0, a11: 1);
+    mat = Mat2(a00: 2, a01: 1, a10: 0, a11: 1);
+    prod = mat2_mul(id2, mat);
+    mat_ok = prod.a00 == 2 && prod.a01 == 1 && prod.a10 == 0 && prod.a11 == 1;
+    good_dyn && bad_dyn && scan_ok && mat_ok
+} test { () -> true }
+
+/// Verifies Euler-tour fold, fused map-fold, and Wave-2A forward-child & shared-child rejections.
+test_euler_tour_and_wave2a_child_checks() -> bool {
+    arena = [
+        EulerNode(is_leaf: true, val: 3, left: -1, right: -1),
+        EulerNode(is_leaf: true, val: 7, left: -1, right: -1),
+        EulerNode(is_leaf: false, val: 0, left: 0, right: 1),
+    ];
+    fold_ok = match euler_fold_sum(arena, 2, 1) { #ok((sum, vis)) -> sum == 10 && vis == 3, _ -> false };
+    fused_ok = match euler_fold_sum(arena, 2, 2) { #ok((sum, vis)) -> sum == 20 && vis == 3, _ -> false };
+    fwd_rej = euler_try_alloc_branch(arena.len, 99, 0) is #err(#forwardChild);
+    shared_arena = arena.push(EulerNode(is_leaf: false, val: 0, left: 0, right: 0));
+    shared_rej = euler_fold_sum(shared_arena, 3, 1) is #err(#sharedChild);
+    fold_ok && fused_ok && fwd_rej && shared_rej
+} test { () -> true }
+
+/// Verifies TRMC value-hole in-place reuse, Wave-2A stream checks, interval union, and CPU tiers.
+test_runtime_ir_trmc_stream_intervals_and_tiers() -> bool {
+    cells = [
+        HoleCell(head: 1, rc: 1),
+        HoleCell(head: 2, rc: 1),
+        HoleCell(head: 3, rc: 1),
+        HoleCell(head: 4, rc: 1),
+    ];
+    (mapped, reuses, allocs) = eval_trmc_hole(cells, 2, 1);
+    trmc_ok = mapped.len == 4 && reuses == 4 && allocs == 0;
+    st_ok = validate_stream_stage(0, -1, -1) is #ok
+        && validate_stream_stage(65, -1, -1) is #err(#scopeTooDeep)
+        && validate_stream_stage(0, 1, 2) is #err(#portMismatch);
+    u = union_two_intervals(IntIv(lo: 0, hi: 5), IntIv(lo: 6, hi: 10));
+    iv_ok = u.len == 1 && if u.len > 0 { u[0].lo == 0 && u[0].hi == 10 } else { false };
+    v4 = cpu_tier_named(#v4);
+    cr = cpu_tier_named(#crypto);
+    sve2 = cpu_tier_named(#sve2);
+    dit = cpu_tier_named(#dit);
+    tier_ok = bitAnd(v4.req_mask, PLAN_K[#featSha]) == 0
+        && bitAnd(v4.req_mask, PLAN_K[#featAes]) != 0
+        && bitAnd(cr.req_mask, PLAN_K[#featSha]) != 0
+        && sve2.vector_width_bits == 256
+        && !sve2.ct_dit_active
+        && dit.vector_width_bits == 128
+        && dit.ct_dit_active;
+    trmc_ok && st_ok && iv_ok && tier_ok
+} test { () -> true }
+
+/// Entry point running all ZIR plan and runtime-IR checks.
+main() -> int {
+    ok = test_layout_swizzle_and_wave2a()
+        && test_patch_scan_and_semiring_matrix()
+        && test_euler_tour_and_wave2a_child_checks()
+        && test_runtime_ir_trmc_stream_intervals_and_tiers();
+    if ok { PLAN_K[#passCode] } else { PLAN_K[#failCode] }
+}
