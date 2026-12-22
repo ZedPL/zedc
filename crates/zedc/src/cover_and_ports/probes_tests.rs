@@ -73,3 +73,35 @@ fn kernel_else_emits_only_when_its_handler_executes() {
         Value::Int((site_id as i64).into())
     );
 }
+
+#[test]
+fn else_handler_and_shift_prelude_emit_no_phantom_branches() {
+    let source = concat!(
+        "recover(x: int | #bad) -> int = x else #bad -> 7;\n",
+        "shift_bits(x: int) -> int = bitOr(shl(x, 1), shr(x, 2));\n",
+    );
+    let mut unit =
+        crate::repl::native::check("phantom.zed", source, zed_driver::SyntaxMode::DotAssign)
+            .unwrap();
+    let port = unit.interner.intern("<coverage>");
+    let (_traced, sites) = instrument(&unit, source.len(), port).unwrap();
+    let recover_branches: Vec<_> = sites
+        .iter()
+        .filter(|s| s.func == "recover" && s.kind == "branch")
+        .collect();
+    assert_eq!(
+        recover_branches.len(),
+        2,
+        "else #bad -> 7 must produce exactly 2 branches (handler + passthrough), got {}",
+        recover_branches.len()
+    );
+    let shift_branches: Vec<_> = sites
+        .iter()
+        .filter(|s| s.func == "shift_bits" && s.kind == "branch")
+        .collect();
+    assert!(
+        shift_branches.is_empty(),
+        "shl/shr prelude calls must not inject synthetic user branch sites, got {}",
+        shift_branches.len()
+    );
+}

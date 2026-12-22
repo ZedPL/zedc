@@ -84,8 +84,17 @@ impl Probes<'_> {
                 self.edge(else_br, name, "branch", 1, span);
             }
             Term::Match { arms, .. } => {
+                // Arms sharing the exact same lowered body TermId (e.g., `else #tag -> body`
+                // bare+payload pairs or OR-patterns) represent a single user branch target.
+                let mut seen: Vec<(TermId, TermId)> = Vec::new();
                 for (i, arm) in arms.iter_mut().enumerate() {
-                    self.edge(&mut arm.body, name, "branch", i, span);
+                    if let Some(&(_, wrapped)) = seen.iter().find(|&&(orig, _)| orig == arm.body) {
+                        arm.body = wrapped;
+                    } else {
+                        let orig = arm.body;
+                        self.edge(&mut arm.body, name, "branch", i, span);
+                        seen.push((orig, arm.body));
+                    }
                 }
             }
             Term::Else { fallback, .. } => self.edge(fallback, name, "branch", 0, span),

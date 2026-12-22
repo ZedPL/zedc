@@ -480,20 +480,21 @@ fn emit_kprelude_shift(
     let op = if is_shl { Prim::Mul } else { Prim::Div };
     let normal = kprim(ctx, op, vec![sa, pow2], span);
     let neg_b = kprim(ctx, Prim::Lt, vec![sb, zero], span);
+    let syn = Span::synthetic();
     let non_neg = if is_shl {
         let abs_a = kprim(ctx, Prim::Abs, vec![sa], span);
         let one = kint(ctx, zed_num::Int::one(), span);
         let a_zero = kprim(ctx, Prim::Lt, vec![abs_a, one], span);
-        kif(ctx, a_zero, zero, normal, span)
+        kif(ctx, a_zero, zero, normal, syn)
     } else {
         let cap = kint(ctx, zed_num::Int::from(zed_num::DEFAULT_POW_MAX_BITS), span);
         let huge_b = kprim(ctx, Prim::Ge, vec![sb, cap], span);
         let neg_a = kprim(ctx, Prim::Lt, vec![sa, zero], span);
         let neg_one = kint(ctx, zed_num::Int::from(-1), span);
-        let sat = kif(ctx, neg_a, neg_one, zero, span);
-        kif(ctx, huge_b, sat, normal, span)
+        let sat = kif(ctx, neg_a, neg_one, zero, syn);
+        kif(ctx, huge_b, sat, normal, syn)
     };
-    let body = kif(ctx, neg_b, normal, non_neg, span);
+    let body = kif(ctx, neg_b, normal, non_neg, syn);
     let let_b = crate::elab::kernel_bridge_flow::gen_loop::klet(sb_sym, b, body, span, ctx);
     crate::elab::kernel_bridge_flow::gen_loop::klet(sa_sym, a, let_b, span, ctx)
 }
