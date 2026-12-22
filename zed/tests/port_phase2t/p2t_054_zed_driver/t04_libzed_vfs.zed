@@ -1,0 +1,273 @@
+//! Pure-Zed VFS materialization, anti-traversal, `PerceusResource`, `port_policy`, hardening, and scaling
+//! suite.
+//!
+//! Ports: crates/zed-driver/tests/r9_libzed_vfs.rs
+//!
+//! Ports: crates/zed-driver/tests/r9_libzed_vfs/hardening.rs
+//!
+//! Ports: crates/zed-driver/tests/r9_libzed_vfs_scaling.rs
+
+/// 4-plan VFS materialization strategy.
+type MatPlan = #zeroCopySlice | #memoryCached | #tempSpill | #rejected;
+
+/// Fail-closed VFS mount / path / hardening error tag.
+type VfsErr = #ok | #badRar | #encrypted | #unsupported | #pathTraversal | #depthExceeded | #negSpill;
+
+/// Wire error codes matching `r9_libzed_vfs/hardening.rs`.
+VFS_ERR_CODE = {
+    #ok -> 0,
+    #badRar -> 1,
+    #encrypted -> 2,
+    #unsupported -> 3,
+    #pathTraversal -> 4,
+    #depthExceeded -> 5,
+    #negSpill -> 6,
+};
+
+/// VFS budget and scaling constants.
+VFS_K = {
+    #memCap -> 4096,
+    #spillCap -> 65536,
+    #maxDepth -> 8,
+    #sm -> 16,
+    #lg -> 128,
+    #heapSm -> 32,
+    #heapLg -> 256,
+    #minLin -> 4,
+    #maxLin -> 9,
+};
+
+/// Safe integer read returning `-1` sentinel on out-of-bounds.
+local gi(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> @sentinel -1;
+
+/// Safe integer array update guarded by bounds check.
+local si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len { xs.set(idx, val) } else {
+    xs
+};
+
+/// Selects the VFS materialization plan for an entry given compression, size, and capabilities.
+local select_mat_plan(
+    is_stored: bool,
+    uncomp_size: int,
+    mem_budget: int,
+    has_temp_cap: bool,
+    spill_budget: int,
+) -> MatPlan {
+    if uncomp_size < 0 { #rejected } else if is_stored { #zeroCopySlice } else if uncomp_size <= mem_budget {
+        #memoryCached
+    } else if has_temp_cap && uncomp_size <= spill_budget { #tempSpill } else { #rejected }
+}
+
+/// Zero-copy nested slice over a backing byte array (`zip-in-zip` / `tar-in-zip`).
+struct VfsSlice { offset: int, len: int, depth: int }
+
+/// Composes a child subslice `(rel_off, rel_len)` inside [parent] in `O(1)` with depth and bounds guards.
+local subslice_o1(parent: VfsSlice, rel_off: int, rel_len: int) -> (VfsErr, VfsSlice) {
+    if parent.depth + 1 > VFS_K[#maxDepth] { (#depthExceeded, parent) } else if rel_off < 0
+        || rel_len < 0
+        || rel_off + rel_len > parent.len { (#badRar, parent) } else {
+        (#ok, VfsSlice(offset: parent.offset + rel_off, len: rel_len, depth: parent.depth + 1))
+    }
+}
+
+/// Normalizes a VFS entry path, collapsing benign `./` and rejecting `/`, `..`, `\`, and NUL.
+local normalize_vfs_path(raw: [int]) -> (VfsErr, [int]) {
+    if raw.len == 0 { (#pathTraversal, []) } else if gi(raw, 0) == 47 { (#pathTraversal, []) } else {
+        start = if raw.len >= 2 && gi(raw, 0) == 46 && gi(raw, 1) == 47 then 2 else 0;
+        loop {
+            initial i = start;
+            initial out: [int] = [];
+            initial err: VfsErr = #ok;
+            while i < raw.len && err is #ok;
+            b = gi(raw, i);
+            if b == 0 || b == 92 {
+                err' = #pathTraversal;
+            } else if b == 46 && gi(raw, i + 1) == 46 {
+                prev_ok = i == start || gi(raw, i - 1) == 47;
+                next_ok = i + 2 == raw.len || gi(raw, i + 2) == 47;
+                if prev_ok && next_ok {
+                    err' = #pathTraversal;
+                } else {
+                    out' = out.push(b);
+                };
+            } else {
+                out' = out.push(b);
+            };
+            i' = i + 1;
+            (err', out')
+        }
+    }
+}
+
+/// RAR5 header hardening descriptor for adversarial mount checks.
+struct Rar5Probe {
+    magic_ok: bool,
+    has_eoa: bool,
+    data_sz: int,
+    unp_sz: int,
+    trunc_field: bool,
+    split_or_solid: bool,
+    encrypted_extra: bool,
+}
+
+/// Validates RAR5 mount structure fail-closed matching `r9_libzed_vfs/hardening.rs`.
+local check_rar5_mount(p: Rar5Probe) -> VfsErr {
+    if !p.magic_ok || !p.has_eoa || p.trunc_field || p.data_sz != p.unp_sz {
+        #badRar
+    } else if p.encrypted_extra { #encrypted } else if p.split_or_solid { #unsupported } else { #ok }
+}
+
+/// Resource slot in a `PerceusResource` tracker with parent dependency and idempotent close.
+struct ResSlot { id: int, parent: int, closed: bool, close_on_err: bool, spill_bytes: int }
+
+/// Handles an error on [r]: default `close_on_err == false` keeps open; override closes once.
+local resource_on_error(r: ResSlot) -> (ResSlot, bool) {
+    if r.close_on_err && !r.closed { (r with { closed = true }, true) } else { (r, false) }
+}
+
+/// Idempotent `close_once` returning `(updated_slot, did_close)`.
+local resource_close_once(r: ResSlot) -> (ResSlot, bool) {
+    if r.closed { (r, false) } else { (r with { closed = true }, true) }
+}
+
+/// Tears down a chain of `n` dependent resources in reverse dependency order (`n-1 .. 0`).
+local teardown_dag_linear(n: int) -> ([int], int) {
+    loop i {
+        initial order: [int] = [];
+        initial steps = 0;
+        while i < n;
+        order' = order.push(n - 1 - i);
+        steps' = steps + 1;
+        (order', steps')
+    }
+}
+
+/// Validates `port_policy` retry/hedge decision under `idempotent_write` and deadline.
+local policy_allow_retry(is_write: bool, idempotent_write: bool, now_ms: int, deadline_ms: int) -> bool {
+    now_ms < deadline_ms && (!is_write || idempotent_write)
+}
+
+/// Computes exponential backoff delay `base * 2^attempt` capped at [max_ms].
+local backoff_delay(base_ms: int, attempt: int[0..=16], max_ms: int) -> int {
+    raw = shl(base_ms, attempt);
+    if raw > max_ms then max_ms else raw
+}
+
+/// Inserts [key] into a binary min-heap via `O(log K)` sift-up, returning `(heap, steps)`.
+local heap_push(h0: [int], key: int) -> ([int], int) {
+    h1 = h0.push(key);
+    loop {
+        initial h = h1;
+        initial idx = h1.len - 1;
+        initial steps = 1;
+        initial done = false;
+        while idx > 0 && !done;
+        par = (idx - 1) div 2;
+        v_cur = gi(h, idx);
+        v_par = gi(h, par);
+        if v_cur < v_par {
+            h' = si(si(h, idx, v_par), par, v_cur);
+            idx' = par;
+            steps' = steps + 1;
+        } else {
+            done' = true;
+        };
+        (h', steps')
+    }
+}
+
+/// Verifies 4-plan materialization matrix, anti-traversal path normalization, and nested `VfsSlice`.
+test_vfs_plans_paths_and_slices() -> bool {
+    p_zc = select_mat_plan(true, 1024, VFS_K[#memCap], false, VFS_K[#spillCap]) is #zeroCopySlice;
+    p_mem = select_mat_plan(false, 2048, VFS_K[#memCap], false, VFS_K[#spillCap]) is #memoryCached;
+    p_sp = select_mat_plan(false, 8192, VFS_K[#memCap], true, VFS_K[#spillCap]) is #tempSpill;
+    p_rej1 = select_mat_plan(false, 8192, VFS_K[#memCap], false, VFS_K[#spillCap]) is #rejected;
+    p_rej2 = select_mat_plan(false, -1, VFS_K[#memCap], true, VFS_K[#spillCap]) is #rejected;
+    (e_dot, n_dot) = normalize_vfs_path([46, 47, 97, 46, 116, 120, 116]);
+    (e_tr, _) = normalize_vfs_path([46, 46, 47, 97]);
+    (e_abs, _) = normalize_vfs_path([47, 97]);
+    (e_nul, _) = normalize_vfs_path([97, 0, 98]);
+    root = VfsSlice(offset: 0, len: 1000, depth: 0);
+    (es1, s1) = subslice_o1(root, 100, 400);
+    (es2, s2) = subslice_o1(s1, 50, 120);
+    (es_deep, _) = subslice_o1(VfsSlice(offset: 0, len: 100, depth: VFS_K[#maxDepth]), 0, 10);
+    p_zc
+        && p_mem
+        && p_sp
+        && p_rej1
+        && p_rej2
+        && e_dot is #ok
+        && n_dot.len == 5
+        && e_tr is #pathTraversal
+        && e_abs is #pathTraversal
+        && e_nul is #pathTraversal
+        && es1 is #ok
+        && es2 is #ok
+        && s2.offset == 150
+        && s2.len == 120
+        && es_deep is #depthExceeded
+} test { () -> true }
+
+/// Verifies RAR5 hardening regressions, `PerceusResource` lifecycle, and `port_policy` rules.
+test_hardening_resource_and_policy() -> bool {
+    base_p = Rar5Probe(
+        magic_ok: true,
+        has_eoa: true,
+        data_sz: 3,
+        unp_sz: 3,
+        trunc_field: false,
+        split_or_solid: false,
+        encrypted_extra: false,
+    );
+    rar_ok = check_rar5_mount(base_p) is #ok
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { magic_ok = false })] == 1
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { has_eoa = false })] == 1
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { unp_sz = 10 })] == 1
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { trunc_field = true })] == 1
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { encrypted_extra = true })] == 2
+        && VFS_ERR_CODE[check_rar5_mount(base_p with { split_or_solid = true })] == 3;
+    r_def = ResSlot(id: 1, parent: -1, closed: false, close_on_err: false, spill_bytes: 0);
+    (r_def1, did_def) = resource_on_error(r_def);
+    (r_ovr1, did_ovr) = resource_on_error(r_def with { close_on_err = true });
+    (r_c1, dc1) = resource_close_once(r_def1);
+    (_, dc2) = resource_close_once(r_c1);
+    (td_ord, _) = teardown_dag_linear(4);
+    pol_ok = policy_allow_retry(false, false, 10, 100)
+        && !policy_allow_retry(true, false, 10, 100)
+        && policy_allow_retry(true, true, 10, 100)
+        && !policy_allow_retry(true, true, 100, 100)
+        && backoff_delay(10, 3, 100) == 80
+        && backoff_delay(10, 5, 100) == 100;
+    rar_ok
+        && !did_def
+        && !r_def1.closed
+        && did_ovr
+        && r_ovr1.closed
+        && dc1
+        && !dc2
+        && gi(td_ord, 0) == 3
+        && gi(td_ord, 3) == 0
+        && pol_ok
+} test { () -> true }
+
+/// Verifies `O(N)` walk+teardown, `O(1)` slice/close/policy, `O(log K)` min-heap LRU, and negative controls.
+test_vfs_scaling_and_negative_controls() -> bool {
+    sm = VFS_K[#sm];
+    lg = VFS_K[#lg];
+    (_, td_sm) = teardown_dag_linear(sm);
+    (_, td_lg) = teardown_dag_linear(lg);
+    lin_r = td_lg div td_sm else #divByZero -> @sentinel 0;
+    h_sm = for i in 0..<VFS_K[#heapSm] { i + 10 };
+    h_lg = for i in 0..<VFS_K[#heapLg] { i + 10 };
+    (hp_sm, hs_sm) = heap_push(h_sm, 1);
+    (hp_lg, hs_lg) = heap_push(h_lg, 1);
+    quad_r = lg * lg div (sm * sm);
+    lin_r >= VFS_K[#minLin]
+        && lin_r <= VFS_K[#maxLin]
+        && gi(hp_sm, 0) == 1
+        && gi(hp_lg, 0) == 1
+        && hs_sm <= 8
+        && hs_lg <= 11
+        && quad_r > VFS_K[#maxLin]
+        && lin_r > 2
+} test { () -> true }

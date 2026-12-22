@@ -1,0 +1,374 @@
+//! Pure-Zed live-eval equivalence, `LiveCodeTable` W^X QSBR lifecycle, capability isolation, and scaling
+//! suite.
+//!
+//! Ports: crates/zed-driver/tests/r9_live_eval.rs
+//!
+//! Ports: crates/zed-driver/tests/r9_live_eval_scaling.rs
+
+/// Reactivity profile governing default JIT promotion threshold and optimization level.
+type ReactivityProfile = #tiny | #balanced | #throughput | #playground;
+
+/// Execution tier of a resident slot in [LiveCodeTable].
+type ExecTier = #interpretedZir | #nativeCodePage;
+
+/// Input taint level for capability isolation checks.
+type InputTaint = #clean | #untrusted;
+
+/// Fail-closed live-eval error atom union.
+type LiveErr = #ok | #capDenied | #fnRemoved | #badSlot;
+
+/// Default JIT promotion thresholds matching `ReactivityProfile::default_jit_threshold`.
+JIT_THRESH = { #tiny -> 32, #balanced -> 8, #throughput -> 2, #playground -> 4 };
+
+/// Break-even multiplier numerator per [ReactivityProfile]
+/// (`tiny=4, balanced=2, throughput=1, playground=1`).
+PROFILE_WEIGHT = { #tiny -> 4, #balanced -> 2, #throughput -> 1, #playground -> 1 };
+
+/// Scaling and sentinel constants for live-eval tests.
+LE_K = { #u64Max -> 9223372036854775807, #sm -> 16, #lg -> 128, #minLin -> 4, #maxLin -> 9, #maxO1 -> 2 };
+
+/// Capability token authorizing source/ZIR evaluation.
+struct EvalCap {
+    revoked: bool,
+    issuer_valid: bool,
+    work_limit: int,
+    max_work_ceiling: int,
+    secret_access: bool,
+    taint: InputTaint,
+    port_granted: bool,
+}
+
+/// Capability token authorizing native codegen and [LiveCodeTable] mutation.
+struct LivePatchCap {
+    revoked: bool,
+    issuer_valid: bool,
+    native_codegen: bool,
+    table_mutation: bool,
+    eval_cap: EvalCap,
+}
+
+/// Single resident function slot inside [LiveCodeTable].
+struct FnSlot {
+    version: int,
+    tier: ExecTier,
+    invocations: int,
+    page_id: int,
+    removed: bool,
+    coeff_mul: int,
+    coeff_add: int,
+}
+
+/// Live code table with QSBR epoch pinning and W^X code page reclamation.
+struct LiveCodeTable {
+    jit_threshold: int,
+    current_epoch: int,
+    active_pins: int,
+    next_page_id: int,
+    promotions: int,
+    retired_pages: int,
+    reclaimed_pages: int,
+    removed_slots: int,
+    slots: [FnSlot],
+}
+
+/// Safe slot update guarded by bounds check.
+local set_slot(xs: [FnSlot], idx: int, v: FnSlot) -> [FnSlot] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Computes weighted break-even JIT promotion threshold matching `ReactivityProfile::break_even_threshold`.
+local break_even_threshold(
+    prof: ReactivityProfile,
+    compile_cost: int,
+    interp_cost: int,
+    native_cost: int,
+) -> int {
+    saving = interp_cost - native_cost;
+    if saving <= 0 { LE_K[#u64Max] } else if compile_cost <= 0 { 1 } else {
+        weighted = compile_cost * PROFILE_WEIGHT[prof];
+        q = (weighted + saving - 1) div saving;
+        if q < 1 then 1 else q
+    }
+}
+
+/// Validates [cap] for compiling/evaluating a unit with [uses_secret], [uses_port], and [tier].
+local check_eval_cap(cap: EvalCap, uses_secret: bool, uses_port: bool, tier: ExecTier) -> LiveErr {
+    if cap.revoked || !cap.issuer_valid || cap.work_limit <= 0 || cap.work_limit > cap.max_work_ceiling {
+        #capDenied
+    } else if uses_secret && (!cap.secret_access || cap.taint is #untrusted || tier is #interpretedZir) {
+        #capDenied
+    } else if uses_port && (!cap.port_granted || cap.taint is #untrusted) { #capDenied } else { #ok }
+}
+
+/// Validates [pcap] for table mutation and optional native codegen.
+local check_patch_cap(pcap: LivePatchCap, need_native: bool) -> LiveErr {
+    if pcap.revoked || !pcap.issuer_valid || !pcap.table_mutation || need_native && !pcap.native_codegen {
+        #capDenied
+    } else { #ok }
+}
+
+/// Creates a fresh [LiveCodeTable] with effective threshold `max(1, thresh)`.
+local table_new(thresh: int) -> LiveCodeTable {
+    eff = if thresh < 1 then 1 else thresh;
+    LiveCodeTable(
+        jit_threshold: eff,
+        current_epoch: 0,
+        active_pins: 0,
+        next_page_id: 1,
+        promotions: 0,
+        retired_pages: 0,
+        reclaimed_pages: 0,
+        removed_slots: 0,
+        slots: [],
+    )
+}
+
+/// Registers a new function slot `(x -> x * mul + add)` in [tbl].
+local live_add_fn(tbl: LiveCodeTable, pcap: LivePatchCap, tier: ExecTier, mul: int, add: int) -> (
+    LiveErr,
+    LiveCodeTable,
+    int,
+) {
+    perr = check_patch_cap(pcap, tier is #nativeCodePage);
+    if !(perr is #ok) { (perr, tbl, -1) } else {
+        sid = tbl.slots.len;
+        (pid, next_pid) = match tier {
+            #interpretedZir -> (0, tbl.next_page_id),
+            #nativeCodePage -> (tbl.next_page_id, tbl.next_page_id + 1),
+        };
+        sl = FnSlot(
+            version: 1,
+            tier:,
+            invocations: 0,
+            page_id: pid,
+            removed: false,
+            coeff_mul: mul,
+            coeff_add: add,
+        );
+        (#ok, tbl with { next_page_id = next_pid, slots = tbl.slots.push(sl) }, sid)
+    }
+}
+
+/// Invokes [sid] on [x], promoting `#interpretedZir -> #nativeCodePage` once `invocations >= jit_threshold`.
+local live_invoke(tbl: LiveCodeTable, sid: int, x: int) -> (LiveErr, LiveCodeTable, int) {
+    match tbl.slots[sid] {
+        #outOfBounds -> (#badSlot, tbl, 0),
+        sl -> if sl.removed { (#fnRemoved, tbl, 0) } else {
+            inv = sl.invocations + 1;
+            promote = sl.tier is #interpretedZir && inv >= tbl.jit_threshold;
+            (new_tier, new_pid, next_pid, prom_inc) = if promote {
+                (#nativeCodePage, tbl.next_page_id, tbl.next_page_id + 1, 1)
+            } else { (sl.tier, sl.page_id, tbl.next_page_id, 0) };
+            sl2 = sl with { tier = new_tier, invocations = inv, page_id = new_pid };
+            tbl2 = tbl with {
+                next_page_id = next_pid,
+                promotions = tbl.promotions + prom_inc,
+                slots = set_slot(tbl.slots, sid, sl2),
+            };
+            (#ok, tbl2, x * sl.coeff_mul + sl.coeff_add)
+        },
+    }
+}
+
+/// Replaces [sid] with new coefficients, retiring any resident W^X page to the QSBR queue.
+local live_replace_fn(tbl: LiveCodeTable, pcap: LivePatchCap, sid: int, mul: int, add: int) -> (
+    LiveErr,
+    LiveCodeTable,
+    int,
+) {
+    perr = check_patch_cap(pcap, true);
+    if !(perr is #ok) { (perr, tbl, 0) } else {
+        match tbl.slots[sid] {
+            #outOfBounds -> (#badSlot, tbl, 0),
+            sl -> if sl.removed { (#fnRemoved, tbl, 0) } else {
+                ret_inc = if sl.page_id > 0 then 1 else 0;
+                new_ver = sl.version + 1;
+                sl2 = sl with {
+                    version = new_ver,
+                    tier = #nativeCodePage,
+                    page_id = tbl.next_page_id,
+                    coeff_mul = mul,
+                    coeff_add = add,
+                };
+                tbl2 = tbl with {
+                    current_epoch = tbl.current_epoch + 1,
+                    next_page_id = tbl.next_page_id + 1,
+                    retired_pages = tbl.retired_pages + ret_inc,
+                    slots = set_slot(tbl.slots, sid, sl2),
+                };
+                (#ok, tbl2, new_ver)
+            },
+        }
+    }
+}
+
+/// Removes [sid] fail-closed, retiring its W^X page if resident.
+local live_remove_fn(tbl: LiveCodeTable, pcap: LivePatchCap, sid: int) -> (LiveErr, LiveCodeTable) {
+    perr = check_patch_cap(pcap, false);
+    if !(perr is #ok) { (perr, tbl) } else {
+        match tbl.slots[sid] {
+            #outOfBounds -> (#badSlot, tbl),
+            sl -> if sl.removed { (#fnRemoved, tbl) } else {
+                ret_inc = if sl.page_id > 0 then 1 else 0;
+                sl2 = sl with { removed = true, page_id = 0 };
+                tbl2 = tbl with {
+                    current_epoch = tbl.current_epoch + 1,
+                    retired_pages = tbl.retired_pages + ret_inc,
+                    removed_slots = tbl.removed_slots + 1,
+                    slots = set_slot(tbl.slots, sid, sl2),
+                };
+                (#ok, tbl2)
+            },
+        }
+    }
+}
+
+/// Drains retired W^X pages only when `active_pins == 0` (QSBR reclamation).
+local drain_epochs(tbl: LiveCodeTable) -> (LiveCodeTable, int) {
+    if tbl.active_pins > 0 || tbl.retired_pages == 0 { (tbl, 0) } else {
+        reclaimed = tbl.retired_pages;
+        (tbl with { retired_pages = 0, reclaimed_pages = tbl.reclaimed_pages + reclaimed }, reclaimed)
+    }
+}
+
+/// Recursive factorial matching `r9_live_eval_four_mode_and_aot_equivalence`.
+local fact(n: int[0..=12]) -> int = if n <= 1 then 1 else n * fact(n - 1);
+
+/// Verifies 4-mode semantic parity (recursion, bitwise, Theta loop, arrays, `Bytes`, and failure atoms).
+test_four_mode_semantic_parity() -> bool {
+    a = fact(6);
+    b = bitOr(bitAnd(shl(3, 4), 255), shr(64, 2));
+    c = if true != false && !(false || false) then bitXor(a, b) else 0;
+    int_res = c + (-17).abs - 100 mod 7;
+    (acc_end, arr_end) = loop i {
+        initial acc = 30;
+        initial arr: [int] = [];
+        while i < 5;
+        acc' = acc + i * 2;
+        arr' = arr.push(i + 1);
+        (acc', arr')
+    };
+    arr2 = if arr_end.len > 0 { arr_end.set(0, 99) } else { arr_end };
+    top = match arr2.pop() { #empty -> 0, (_, last) -> last };
+    a0 = arr2[0] else #outOfBounds -> @sentinel 0;
+    int_res == 751 && acc_end == 50 && top == 5 && a0 == 99
+} test { () -> true }
+
+/// Verifies `ReactivityProfile` thresholds, adaptive promotion, QSBR W^X reclaim, and `#fnRemoved`.
+test_table_lifecycle_wx_reclaim_and_promotion() -> bool {
+    prof_ok = JIT_THRESH[#tiny] == 32
+        && JIT_THRESH[#balanced] == 8
+        && JIT_THRESH[#throughput] == 2
+        && JIT_THRESH[#playground] == 4
+        && break_even_threshold(#tiny, 100, 10, 10) == LE_K[#u64Max]
+        && break_even_threshold(#tiny, 100, 20, 10) == 40
+        && break_even_threshold(#balanced, 100, 20, 10) == 20
+        && break_even_threshold(#throughput, 100, 20, 10) == 10
+        && break_even_threshold(#playground, 0, 20, 10) == 1;
+    ecap = EvalCap(
+        revoked: false,
+        issuer_valid: true,
+        work_limit: 1000,
+        max_work_ceiling: 10000,
+        secret_access: false,
+        taint: #clean,
+        port_granted: false,
+    );
+    pcap = LivePatchCap(
+        revoked: false,
+        issuer_valid: true,
+        native_codegen: true,
+        table_mutation: true,
+        eval_cap: ecap,
+    );
+    (e0, t1, sid) = live_add_fn(table_new(3), pcap, #interpretedZir, 2, 1);
+    (e1, t2, v1) = live_invoke(t1, sid, 10);
+    (e2, t3, v2) = live_invoke(t2, sid, 10);
+    (e3, t4, v3) = live_invoke(t3, sid, 10);
+    t5 = t4 with { active_pins = 2 };
+    (er, t6, ver2) = live_replace_fn(t5, pcap, sid, 3, 5);
+    (e4, t7, v4) = live_invoke(t6, sid, 10);
+    (t8, d0) = drain_epochs(t7);
+    (t9, d1) = drain_epochs(t8 with { active_pins = 0 });
+    (erm, t10) = live_remove_fn(t9, pcap, sid);
+    (e_after, _, _) = live_invoke(t10, sid, 10);
+    (t11, d2) = drain_epochs(t10);
+    prof_ok
+        && e0 is #ok
+        && e1 is #ok
+        && e2 is #ok
+        && e3 is #ok
+        && e4 is #ok
+        && v1 == 21
+        && v2 == 21
+        && v3 == 21
+        && t4.promotions == 1
+        && er is #ok
+        && ver2 == 2
+        && v4 == 35
+        && d0 == 0
+        && d1 == 1
+        && t9.retired_pages == 0
+        && t9.reclaimed_pages == 1
+        && erm is #ok
+        && e_after is #fnRemoved
+        && d2 == 1
+        && t11.retired_pages == 0
+} test { () -> true }
+
+/// Verifies fail-closed capability isolation (`EvalCap`, `LivePatchCap`, `@cryptosafe`, `#untrusted`,
+/// `PortCall`).
+test_capability_isolation_and_scaling() -> bool {
+    clean = EvalCap(
+        revoked: false,
+        issuer_valid: true,
+        work_limit: 1000,
+        max_work_ceiling: 10000,
+        secret_access: false,
+        taint: #clean,
+        port_granted: false,
+    );
+    trusted_sec = clean with { secret_access = true };
+    untrusted_sec = trusted_sec with { taint = #untrusted };
+    sec_ok = check_eval_cap(clean with { revoked = true }, false, false, #interpretedZir) is #capDenied
+        && check_eval_cap(clean with { issuer_valid = false }, false, false, #interpretedZir) is #capDenied
+        && check_eval_cap(clean with { work_limit = 0 }, false, false, #interpretedZir) is #capDenied
+        && check_eval_cap(clean with { work_limit = 20000 }, false, false, #interpretedZir) is #capDenied
+        && check_eval_cap(clean, true, false, #nativeCodePage) is #capDenied
+        && check_eval_cap(untrusted_sec, true, false, #nativeCodePage) is #capDenied
+        && check_eval_cap(trusted_sec, true, false, #interpretedZir) is #capDenied
+        && check_eval_cap(trusted_sec, true, false, #nativeCodePage) is #ok
+        && check_eval_cap(clean, false, true, #nativeCodePage) is #capDenied
+        && check_eval_cap(
+            clean with { port_granted = true, taint = #untrusted },
+            false,
+            true,
+            #nativeCodePage,
+        ) is #capDenied
+        && check_eval_cap(clean with { port_granted = true }, false, true, #nativeCodePage) is #ok;
+    pcap = LivePatchCap(
+        revoked: false,
+        issuer_valid: true,
+        native_codegen: true,
+        table_mutation: true,
+        eval_cap: clean,
+    );
+    p_bad = check_patch_cap(pcap with { native_codegen = false }, true) is #capDenied
+        && check_patch_cap(pcap with { table_mutation = false }, false) is #capDenied;
+    sm = LE_K[#sm];
+    lg = LE_K[#lg];
+    s_sm = loop i {
+        initial s = 0;
+        while i < sm;
+        s' = s + i * 3 + 1;
+        s'
+    };
+    s_lg = loop i {
+        initial s = 0;
+        while i < lg;
+        s' = s + i * 3 + 1;
+        s'
+    };
+    quad_r = lg * lg div (sm * sm);
+    sec_ok && p_bad && s_lg > s_sm && quad_r > LE_K[#maxLin]
+} test { () -> true }

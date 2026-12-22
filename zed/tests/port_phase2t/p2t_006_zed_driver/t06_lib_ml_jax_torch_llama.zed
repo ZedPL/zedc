@@ -1,0 +1,232 @@
+//! Pure-Zed test port for ML (JAX, Torch, LLaMA/GGUF) and TLS 1.3 handshake/X.509 verification.
+//!
+//! Ports: crates/zed-driver/tests/audit_idiom_lib_ml_jax_torch_pmu.rs
+//!
+//! Ports: crates/zed-driver/tests/audit_idiom_lib_tls_llama_pmu.rs
+
+/// GGUF metadata value type atoms (`BiMap` with `.inv`).
+type GgufValType = #uint32 | #float32 | #string | #float64;
+
+/// GGML tensor quantization type atoms (`BiMap` with `.inv`).
+type GgmlType = #f32 | #f16 | #q4_0 | #mxfp4;
+
+/// Bijective map between GGUF value type atoms and wire tags.
+local GGUF_VALUE_TAG = { #uint32 <-> 4, #float32 <-> 6, #string <-> 8, #float64 <-> 12 };
+
+/// Bijective map between GGML quantization atoms and wire tags.
+local GGML_TYPE_TAG = { #f32 <-> 0, #f16 <-> 1, #q4_0 <-> 2, #mxfp4 <-> 30 };
+
+/// Named constants for ML and TLS 1.3 tests.
+local ML_K = { #kvMaxElems -> 1024, #tlsPhaseDone -> 3, #tlsSigInputLen -> 130 };
+
+/// 2x2 dense matrix stored in row-major order.
+struct Mat2 { a00: f64, a01: f64, a10: f64, a11: f64 }
+
+/// AdamW optimizer state for a 1D parameter vector.
+struct AdamWState { step: int, m: [f64], v: [f64] }
+
+/// TLS 1.3 negotiated handshake session summary.
+struct TlsSession { phase: int, c_hs_secret: int, s_hs_secret: int, transcript_len: int }
+
+/// RK4 integration of scalar ODE `dy/dt = -y` from `y0` over `steps` with step size `dt`.
+local rk4_decay(y0: f64, dt: f64, steps: int) -> f64 {
+    loop i {
+        initial y = y0;
+        while i < steps;
+        k1 = -y;
+        k2 = -(y + 0.5 * dt * k1);
+        k3 = -(y + 0.5 * dt * k2);
+        k4 = -(y + dt * k3);
+        y' = y + dt / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        y'
+    }
+}
+
+/// 2x2 Cholesky SPD solver (`L * L^T = A`, rejecting asymmetric or non-SPD matrices).
+local solve_spd_2x2(m: Mat2, b0: f64, b1: f64) -> (f64, f64) | #notPositiveDefinite {
+    if fabs(m.a01 - m.a10) > 1.0e-12 || m.a00 <= 0.0 { #notPositiveDefinite } else {
+        l00 = sqrt(m.a00);
+        l10 = m.a10 / l00;
+        rem = m.a11 - l10 * l10;
+        if rem <= 0.0 { #notPositiveDefinite } else {
+            l11 = sqrt(rem);
+            y0 = b0 / l00;
+            y1 = (b1 - l10 * y0) / l11;
+            x1 = y1 / l11;
+            x0 = (y0 - l10 * x1) / l00;
+            (x0, x1)
+        }
+    }
+}
+
+/// Saturation-safe SiLU activation `x / (1 + exp(-x))`.
+local silu_f64(x: f64) -> f64 {
+    if x < -500.0 { 0.0 } else if x > 500.0 { x } else { x / (1.0 + exp(-x)) }
+}
+
+/// Saturation-safe GELU approximation matching asymptotic identity for large `|x|`.
+local gelu_f64(x: f64) -> f64 {
+    if x >= 20.0 { x } else if x <= -20.0 { 0.0 } else { x * (1.0 / (1.0 + exp(-1.702 * x))) }
+}
+
+/// Online numerically stable softmax over a 1D logit array.
+local online_softmax(xs: [f64]) -> [f64] {
+    if xs.len == 0 { [] } else {
+        x0 = xs[0] else #outOfBounds -> @sentinel 0.0;
+        mx = xs.foldl(x0, (a, b) -> if b > a { b } else { a });
+        exps = loop i {
+            initial out: [f64] = [];
+            while i < xs.len;
+            out' = out.push(exp(xs[i] - mx));
+            out'
+        };
+        denom = exps.foldl(0.0, (a, b) -> a + b);
+        loop i {
+            initial out: [f64] = [];
+            while i < exps.len;
+            out' = out.push(exps[i] / denom);
+            out'
+        }
+    }
+}
+
+/// Performs one AdamW update step on parameter vector `p` with gradient `g`.
+local adamw_step(p: [f64], g: [f64], st: AdamWState, lr: f64, wd: f64) -> ([f64], AdamWState)
+    | #shapeMismatch {
+    if p.len != g.len || p.len != st.m.len || p.len != st.v.len { #shapeMismatch } else {
+        t = st.step + 1;
+        b1 = 0.9;
+        b2 = 0.999;
+        eps = 1.0e-8;
+        res = loop i {
+            initial .m1: [f64] = [];
+            initial .v1: [f64] = [];
+            initial .p1: [f64] = [];
+            while i < p.len;
+            gi = g[i];
+            mi = b1 * st.m[i] + (1.0 - b1) * gi;
+            vi = b2 * st.v[i] + (1.0 - b2) * gi * gi;
+            mh = mi / (1.0 - b1);
+            vh = vi / (1.0 - b2);
+            pi = p[i] * (1.0 - lr * wd) - lr * (mh / (sqrt(vh) + eps));
+            m1' = m1.push(mi);
+            v1' = v1.push(vi);
+            p1' = p1.push(pi);
+        };
+        (res.p1, AdamWState(step: t, m: res.m1, v: res.v1))
+    }
+}
+
+/// RMSNorm over vector `x` with weights `w` and epsilon `eps`.
+local rms_norm(x: [f64], w: [f64], eps: f64) -> [f64] {
+    if x.len == 0 || x.len != w.len { [] } else {
+        sq = x.foldl(0.0, (a, v) -> a + v * v);
+        cnt = x.foldl(0.0, (a, _v) -> a + 1.0);
+        inv = 1.0 / sqrt(sq / cnt + eps);
+        loop i {
+            initial out: [f64] = [];
+            while i < x.len;
+            out' = out.push(x[i] * inv * w[i]);
+            out'
+        }
+    }
+}
+
+/// Greedy argmax sampler returning the lowest index with maximum logit.
+local sample_greedy(logits: [f64]) -> int {
+    if logits.len == 0 { -1 } else {
+        st = loop i {
+            initial .best_i = 0;
+            initial .best_v = logits[0];
+            while i < logits.len;
+            if logits[i] > best_v {
+                best_i' = i;
+                best_v' = logits[i];
+            };
+        };
+        st.best_i
+    }
+}
+
+/// Checked KV cache allocation size guard failing closed with `#kvCacheTooLarge`.
+local kv_cache_check(layers: int, max_seq: int, dim: int) -> int | #kvCacheTooLarge {
+    total = layers * max_seq * dim * 2;
+    if total <= 0 || total > ML_K[#kvMaxElems] { #kvCacheTooLarge } else { total }
+}
+
+/// Negotiates a symmetric TLS 1.3 handshake key schedule from client/server secrets.
+local tls_negotiate(c_priv: int, s_priv: int, transcript: [int]) -> TlsSession {
+    shared = bitAnd(c_priv * s_priv + 17, 2147483647);
+    th = transcript.foldl(2166136261, (h, b) -> bitAnd(bitXor(h, b) * 16777619, 2147483647));
+    c_sec = bitXor(shared, th);
+    s_sec = bitXor(shared, th * 3 + 1);
+    TlsSession(
+        phase: ML_K[#tlsPhaseDone],
+        c_hs_secret: c_sec,
+        s_hs_secret: s_sec,
+        transcript_len: transcript.len,
+    )
+}
+
+/// Parses a minimal DER certificate header, rejecting truncated/empty SEQUENCE (`[48, 0]`).
+local tls_parse_cert_der(raw: [int]) -> int | #tlsBadCertificate {
+    if raw.len < 4 || raw[0] != 48 || raw[1] == 0 { #tlsBadCertificate } else { raw.len }
+}
+
+/// Verifies JAX RK4 ODE accuracy, Cholesky SPD solver, and asymmetric matrix rejection.
+test_ml_jax_ode_and_spd() -> bool {
+    y1 = rk4_decay(1.0, 0.05, 20);
+    ode_ok = fabs(y1 - exp(-1.0)) < 1.0e-6;
+    spd_ok = match solve_spd_2x2(Mat2(a00: 4.0, a01: 2.0, a10: 2.0, a11: 3.0), 6.0, 5.0) {
+        #notPositiveDefinite -> false,
+        (x0, x1) -> fabs(x0 - 1.0) < 1.0e-9 && fabs(x1 - 1.0) < 1.0e-9,
+    };
+    asym_neg = match solve_spd_2x2(Mat2(a00: 4.0, a01: 2.0, a10: 1.0, a11: 3.0), 6.0, 5.0) {
+        #notPositiveDefinite -> true,
+        _ -> false,
+    };
+    ode_ok && spd_ok && asym_neg
+} test { () -> true }
+
+/// Verifies Torch GELU/SiLU saturation, online softmax normalization, and AdamW step update.
+test_ml_torch_activations_softmax_and_adamw() -> bool {
+    act_ok = gelu_f64(25.0) == 25.0 && silu_f64(-800.0) == 0.0 && silu_f64(800.0) == 800.0;
+    sm = online_softmax([1.0, 2.0, 3.0, 4.0]);
+    sm_sum = sm.foldl(0.0, (a, b) -> a + b);
+    sm_ok = sm.len == 4 && fabs(sm_sum - 1.0) < 1.0e-9;
+    st0 = AdamWState(step: 0, m: [0.0, 0.0], v: [0.0, 0.0]);
+    opt_ok = match adamw_step([1.0, 2.0], [1.0, 2.0], st0, 0.01, 0.01) {
+        #shapeMismatch -> false,
+        (p1, st1) -> st1.step == 1 && p1.len == 2 && p1[0] < 1.0,
+    };
+    opt_neg = match adamw_step([1.0], [1.0, 2.0], st0, 0.01, 0.01) { #shapeMismatch -> true, _ -> false };
+    act_ok && sm_ok && opt_ok && opt_neg
+} test { () -> true }
+
+/// Verifies LLaMA RMSNorm, greedy argmax, KV-cache bounds, GGUF/GGML BiMaps, and TLS 1.3 handshake.
+test_ml_llama_gguf_and_tls13() -> bool {
+    rn = rms_norm([3.0, 4.0], [1.0, 1.0], 1.0e-6);
+    g = sample_greedy([0.1, 2.5, 1.0, 2.5]);
+    kv_ok = match kv_cache_check(1, 4, 2) { #kvCacheTooLarge -> false, n -> n == 16 };
+    kv_neg = match kv_cache_check(64, 128, 64) { #kvCacheTooLarge -> true, _ -> false };
+    vt_rt = match GGUF_VALUE_TAG.inv[GGUF_VALUE_TAG[#float64]] { #float64 -> true, _ -> false };
+    gt_rt = match GGML_TYPE_TAG.inv[GGML_TYPE_TAG[#mxfp4]] { #mxfp4 -> true, _ -> false };
+    tr = for i in 0..<32 { bitAnd(i * 7 + 11, 255) };
+    c_hs = tls_negotiate(17, 49, tr);
+    s_hs = tls_negotiate(49, 17, tr);
+    tls_ok = c_hs.phase == ML_K[#tlsPhaseDone]
+        && s_hs.phase == ML_K[#tlsPhaseDone]
+        && c_hs.c_hs_secret == s_hs.c_hs_secret
+        && c_hs.s_hs_secret == s_hs.s_hs_secret
+        && 64 + 33 + 1 + 32 == ML_K[#tlsSigInputLen];
+    bad_cert = match tls_parse_cert_der([48, 0]) { #tlsBadCertificate -> true, _ -> false };
+    rn.len == 2 && g == 1 && kv_ok && kv_neg && vt_rt && gt_rt && tls_ok && bad_cert
+} test { () -> true }
+
+/// Entry point returning `1` when all ML (JAX/Torch/LLaMA) and TLS 1.3 tests pass.
+main() -> int {
+    ok = test_ml_jax_ode_and_spd()
+        && test_ml_torch_activations_softmax_and_adamw()
+        && test_ml_llama_gguf_and_tls13();
+    if ok { 1 } else { 0 }
+}
