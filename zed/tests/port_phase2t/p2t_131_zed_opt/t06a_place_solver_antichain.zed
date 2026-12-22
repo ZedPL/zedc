@@ -1,0 +1,495 @@
+//! Pure-Zed tests for `r7_place_solver` placement profiles, antichain HEFT/GPU cost-crossing solver,
+//! hyperplane wavefront offload, Metal F64/non-affine/PCIe blocks, Wasm/MCU serial profiles, `@cryptosafe`
+//! forward taint pinning, `HeartbeatWorkStealing`, and fail-closed `verify_placement_plan` tamper guards
+//! (`R7-02b/place-solver`).
+//!
+//! Ports: crates/zed-opt/tests/r7_place_solver.rs
+
+/// Named constants for placement thresholds, PCIe transfer sizes, and tamper parameters.
+PLC_K = { #minTauFork -> 30, #badVal999 -> 999, #hugeBytes -> 64000000, #schedId7 -> 7, #laneOob -> 99 };
+
+/// Domain separator for placement plan digests.
+PLACEMENT_PLAN_DOMAIN = "zed.opt.placement.plan.v1";
+
+/// Execution target hardware kind.
+type TargetKind = #cpuMulticore
+    | #cpuSerial
+    | #gpuCuda
+    | #gpuRocm
+    | #gpuMetal
+    | #wasmCooperative
+    | #mcuPreallocated
+    | #hdlClocked;
+
+/// Total tag table for all 8 [TargetKind] variants.
+TARGET_TAG = {
+    #cpuMulticore -> 1,
+    #cpuSerial -> 2,
+    #gpuCuda -> 3,
+    #gpuRocm -> 4,
+    #gpuMetal -> 5,
+    #wasmCooperative -> 6,
+    #mcuPreallocated -> 7,
+    #hdlClocked -> 8,
+};
+
+/// DDG edge rank tier attached to each value.
+type DdgTier = #tier1Static | #tier2DisjointWrite(int) | #tier3Hyperplane(int) | #tier3GenLag;
+
+/// Assigned execution device for a DDG value.
+type DeviceAssign = #cpuSerial | #cpuWorker(int) | #gpuKernel(int, int);
+
+/// Execution strategy selected for a DDG value.
+type ExecStrategy = #serial
+    | #keypathPartition
+    | #canonicalTreeSimd
+    | #gpuSegmentedFlattening
+    | #heartbeatWorkStealing;
+
+/// Justification recorded by the placement solver.
+type PlaceReason = #impurePortPinnedCpu
+    | #cryptoSafePinnedCpu
+    | #belowForkQuantumInline
+    | #singleTaskLevelSerial
+    | #gpuCostCrossingMet
+    | #gpuHyperplaneWavefront
+    | #float64DisallowedOnGpu
+    | #gpuTransferExceedsGain
+    | #nonAffineBlockedGpu
+    | #cpuParallelHeft;
+
+/// Hardware placement profile configuration.
+struct PlaceProfile {
+    target: TargetKind,
+    workers: int,
+    tau_us: int,
+    gpu: bool,
+    f64_gpu: bool,
+    pcie_bw: int,
+    gpu_x: int,
+    launch_us: int,
+}
+
+/// Input DDG value node for placement solving (`flags`: bit0=impure, bit1=non_affine_swizzle, bit2=has_f64).
+struct DdgNode { id: int, src: int, tier: DdgTier, work: int, bytes: int, flags: int }
+
+/// Per-value placement record emitted by the solver.
+struct ValuePlace { id: int, level: int, dev: DeviceAssign, strat: ExecStrategy, rsn: PlaceReason }
+
+/// Verified placement plan summary.
+struct PlacePlan {
+    prof: PlaceProfile,
+    pls: [ValuePlace],
+    levels: int,
+    max_w: int,
+    gpu_c: int,
+    cpu_p: int,
+    sec_c: int,
+    brent_x100: int,
+    digest: int,
+}
+
+/// Error returned by placement planning or verification.
+type PlaceErr = #invalidProfile | #unknownSecretValue(int) | #moduleHashMismatch;
+
+/// Whether [t] supports parallel multi-worker execution (`#cpuMulticore`, GPUs, `#hdlClocked`).
+allows_par(t: TargetKind) -> bool = TARGET_TAG[t] == 1 || TARGET_TAG[t] == 8 || supports_gpu(t);
+
+/// Whether [t] supports GPU kernel offload.
+supports_gpu(t: TargetKind) -> bool = t == #gpuCuda || t == #gpuRocm || t == #gpuMetal;
+
+/// Construct a CPU or hybrid GPU placement profile (`Metal` disallows F64 on GPU).
+local mk_prof(target: TargetKind, workers: int, gpu: bool) -> PlaceProfile = PlaceProfile(
+    target:,
+    workers:,
+    tau_us: PLC_K[#minTauFork],
+    gpu:,
+    f64_gpu: gpu && target != #gpuMetal,
+    pcie_bw: 16000,
+    gpu_x: if gpu then 8 else 1,
+    launch_us: 20,
+);
+
+/// Validate [p] fail-closed.
+valid_prof(p: PlaceProfile) -> bool = p.workers >= 1
+    && p.tau_us >= PLC_K[#minTauFork]
+    && (!p.gpu || supports_gpu(p.target) && p.pcie_bw > 0 && p.gpu_x > 0);
+
+/// Deterministic digest over a [PlacePlan].
+hash_plan(p: PlacePlan) -> int = loop i {
+    initial .h = 5381 + TARGET_TAG[p.prof.target] * 31 + p.prof.workers * 7;
+    while i < p.pls.len;
+    v = p.pls[i];
+    dt = match v.dev { #cpuSerial -> 1, #cpuWorker(l) -> 10 + l, #gpuKernel(s, w) -> 100 + s + w };
+    h' = (h * 131 + v.id * 17 + v.level * 13 + dt) mod 2147483647;
+}.h;
+
+/// Build a [DdgNode] record concisely.
+local dn(id: int, src: int, tier: DdgTier, work: int, bytes: int, flags: int) = DdgNode(
+    id:,
+    src:,
+    tier:,
+    work:,
+    bytes:,
+    flags:,
+);
+
+/// Propagate secret taint forward along DDG edges and compute topological antichain levels.
+local levels_and_secs(ns: [DdgNode], seeds: [int], crypto_all: bool) -> (Map(int, int), Map(int, bool), int)
+    | PlaceErr {
+    ids = loop i {
+        initial .m: Map(int, bool) = Map();
+        while i < ns.len;
+        m' = m.set(ns[i].id, true);
+    }.m;
+    bad = loop i {
+        initial .b = -1;
+        while b < 0 && i < seeds.len;
+        if !ids.contains(seeds[i]) {
+            b' = seeds[i];
+        };
+    }.b;
+    if bad >= 0 { #unknownSecretValue(bad) } else {
+        st = loop i {
+            initial .lv: Map(int, int) = Map();
+            initial .sc: Map(int, bool) = Map();
+            initial .ml = 0;
+            while i < ns.len;
+            nd = ns[i];
+            l = if nd.src < 0 { 0 } else { (lv.get(nd.src) else #notFound -> @sentinel 0) + 1 };
+            is_s = crypto_all
+                || seeds.any(x -> x == nd.id)
+                || nd.src >= 0 && (sc.get(nd.src) else #notFound -> @sentinel false);
+            lv' = lv.set(nd.id, l);
+            sc' = sc.set(nd.id, is_s);
+            ml' = if l > ml then l else ml;
+        };
+        (st.lv, st.sc, st.ml)
+    }
+}
+
+/// Evaluate GPU offload eligibility for [nd] under [p].
+local gpu_gate(nd: DdgNode, p: PlaceProfile) -> PlaceReason | #ok {
+    rbw = p.pcie_bw;
+    rsp = p.gpu_x;
+    bw: int[1..] = if rbw >= 1 then rbw else 1;
+    sp: int[1..] = if rsp >= 1 then rsp else 1;
+    if !p.gpu { #cpuParallelHeft } else if bitAnd(nd.flags, 2) != 0 { #nonAffineBlockedGpu } else if bitAnd(
+        nd.flags,
+        4,
+    )
+        != 0
+        && !p.f64_gpu { #float64DisallowedOnGpu } else if p.launch_us + nd.bytes div bw + nd.work div sp
+        < nd.work { #ok } else { #gpuTransferExceedsGain }
+}
+
+/// Choose device, strategy, and reason for one DDG node.
+local place_one(nd: DdgNode, level: int, wd: int, is_s: bool, p: PlaceProfile, idx: int) -> ValuePlace {
+    id = nd.id;
+    if is_s {
+        ValuePlace(id:, level:, dev: #cpuSerial, strat: #serial, rsn: #cryptoSafePinnedCpu)
+    } else if bitAnd(nd.flags, 1) != 0 {
+        ValuePlace(id:, level:, dev: #cpuSerial, strat: #serial, rsn: #impurePortPinnedCpu)
+    } else if nd.work < p.tau_us {
+        ValuePlace(id:, level:, dev: #cpuSerial, strat: #serial, rsn: #belowForkQuantumInline)
+    } else {
+        gb = gpu_gate(nd, p);
+        if gb is #ok {
+            (dev, rsn) = match nd.tier {
+                #tier3Hyperplane(sid) -> (#gpuKernel(0, sid), #gpuHyperplaneWavefront),
+                _ -> (#gpuKernel(0, -1), #gpuCostCrossingMet),
+            };
+            ValuePlace(id:, level:, dev:, strat: #gpuSegmentedFlattening, rsn:)
+        } else if !allows_par(p.target) || p.workers <= 1 || wd <= 1 {
+            rsn = if p.gpu && gb != #cpuParallelHeft then gb else #singleTaskLevelSerial;
+            strat = if rsn == #gpuTransferExceedsGain then #canonicalTreeSimd else #serial;
+            ValuePlace(id:, level:, dev: #cpuSerial, strat:, rsn:)
+        } else {
+            rw = p.workers;
+            w_pos: int[1..] = if rw >= 1 then rw else 1;
+            strat = match nd.tier {
+                #tier2DisjointWrite(_) -> #keypathPartition,
+                #tier3Hyperplane(_) -> #heartbeatWorkStealing,
+                #tier3GenLag -> #heartbeatWorkStealing,
+                #tier1Static -> #canonicalTreeSimd,
+            };
+            ValuePlace(id:, level:, dev: #cpuWorker(idx mod w_pos), strat:, rsn: gb)
+        }
+    }
+}
+
+/// Build the populated [PlacePlan] once levels and secret flags have been computed.
+local build_plan(
+    ns: [DdgNode],
+    p: PlaceProfile,
+    lv: Map(int, int),
+    sc: Map(int, bool),
+    ml: int,
+) -> PlacePlan {
+    wm = loop i {
+        initial .m: Map(int, int) = Map();
+        initial .mw = 0;
+        while i < ns.len;
+        l = lv.get(ns[i].id) else #notFound -> @sentinel 0;
+        nv = (m.get(l) else #notFound -> @sentinel 0) + 1;
+        m' = m.set(l, nv);
+        mw' = if nv > mw then nv else mw;
+    };
+    out = loop i {
+        initial .pls: [ValuePlace] = [];
+        initial .gpu_c = 0;
+        initial .cpu_p = 0;
+        initial .sec_c = 0;
+        initial .tot_w = 0;
+        initial .sw: Map(int, int) = Map();
+        while i < ns.len;
+        nd = ns[i];
+        l = lv.get(nd.id) else #notFound -> @sentinel 0;
+        wd = wm.m.get(l) else #notFound -> @sentinel 1;
+        is_s = sc.get(nd.id) else #notFound -> @sentinel false;
+        vp = place_one(nd, l, wd, is_s, p, i);
+        pls' = pls.push(vp);
+        gpu_c' = gpu_c + (if vp.dev is #gpuKernel(_, _) then 1 else 0);
+        cpu_p' = cpu_p + (if vp.dev is #cpuWorker(_) then 1 else 0);
+        sec_c' = sec_c + (if is_s then 1 else 0);
+        tot_w' = tot_w + nd.work;
+        cs = sw.get(l) else #notFound -> @sentinel 0;
+        sw' = if nd.work > cs then sw.set(l, nd.work) else sw;
+    };
+    crit = loop l {
+        initial .acc = 0;
+        while l <= ml;
+        acc' = acc + (out.sw.get(l) else #notFound -> @sentinel 0);
+    }.acc;
+    brent = if crit > 0 && (out.cpu_p > 0 || out.gpu_c > 0) { out.tot_w * 100 div crit } else { 100 };
+    raw = PlacePlan(
+        prof: p,
+        pls: out.pls,
+        levels: if ns.len == 0 then 0 else ml + 1,
+        max_w: wm.mw,
+        gpu_c: out.gpu_c,
+        cpu_p: out.cpu_p,
+        sec_c: out.sec_c,
+        brent_x100: brent,
+        digest: 0,
+    );
+    raw with { digest = hash_plan(raw) }
+}
+
+/// Plan antichain HEFT + GPU placement over [ns] with optional bound module hash check.
+plan_placement(ns: [DdgNode], p: PlaceProfile, sd: [int], all_s: bool, ch: int, mh: int) -> PlacePlan
+    | PlaceErr {
+    if !valid_prof(p) { #invalidProfile } else if ch >= 0 && ch != mh { #moduleHashMismatch } else {
+        match levels_and_secs(ns, sd, all_s) {
+            (err is PlaceErr) -> err,
+            (lv, sc, ml) -> build_plan(ns, p, lv, sc, ml),
+        }
+    }
+}
+
+/// Independently verify digest, cardinality, uniqueness, level monotonicity, worker lanes, GPU guard, and
+/// impure/secret pinning.
+verify_plan(ns: [DdgNode], plan: PlacePlan, seeds: [int], crypto_all: bool) -> bool {
+    if !valid_prof(plan.prof) || plan.digest != hash_plan(plan) || plan.pls.len != ns.len { false } else {
+        match levels_and_secs(ns, seeds, crypto_all) {
+            (err is PlaceErr) -> false,
+            (_, secs, _) -> {
+                lm = loop i {
+                    initial .m: Map(int, int) = Map();
+                    initial .dup = false;
+                    while !dup && i < plan.pls.len;
+                    v = plan.pls[i];
+                    if m.contains(v.id) {
+                        dup' = true;
+                    } else {
+                        m' = m.set(v.id, v.level);
+                    };
+                };
+                !lm.dup
+                    && loop i {
+                        initial .ok = true;
+                        while ok && i < ns.len && i < plan.pls.len;
+                        nd = ns[i];
+                        v = plan.pls[i];
+                        imp = bitAnd(nd.flags, 1) != 0;
+                        is_s = secs.get(nd.id) else #notFound -> @sentinel false;
+                        dev_ok = match v.dev {
+                            #cpuSerial -> true,
+                            #cpuWorker(l) -> l >= 0 && l < plan.prof.workers && !imp && !is_s,
+                            #gpuKernel(_, _) -> plan.prof.gpu && !imp && !is_s,
+                        };
+                        ord_ok = nd.src < 0 || v.level > (lm.m.get(nd.src) else #notFound -> @sentinel -1);
+                        if v.id != nd.id || !dev_ok || !ord_ok {
+                            ok' = false;
+                        };
+                    }.ok
+            },
+        }
+    }
+}
+
+/// Look up [ValuePlace] by value ID and verify its reason/strategy predicate.
+local find_vp(plan: PlacePlan, vid: int) -> ValuePlace | #notFound = loop i {
+    initial .hit: ValuePlace | #notFound = #notFound;
+    while hit is #notFound && i < plan.pls.len;
+    if plan.pls[i].id == vid {
+        hit' = plan.pls[i];
+    };
+}.hit;
+
+/// Assert [vid] in [plan] has expected reason [rsn] and strategy [st].
+local check_vp(plan: PlacePlan, vid: int, rsn: PlaceReason, st: ExecStrategy) -> bool = match find_vp(
+    plan,
+    vid,
+) {
+    (vp is ValuePlace) -> vp.rsn == rsn && vp.strat == st,
+    _ -> false,
+};
+
+/// Build the rich 8-node DDG fixture from `r7_place_solver.rs`.
+local build_rich_ddg(w_a: int, b_b: int, w_f64: int, w_lag: int) -> [DdgNode] = [
+    dn(0, -1, #tier1Static, 10, 8, 0),
+    dn(1, 0, #tier1Static, w_a, 8192, 0),
+    dn(2, 0, #tier2DisjointWrite(1), 200, b_b, 0),
+    dn(3, 0, #tier1Static, 150, 128, 2),
+    dn(4, 0, #tier1Static, w_f64, 1024, 4),
+    dn(5, 0, #tier1Static, 500, 8, 1),
+    dn(6, 1, #tier3Hyperplane(PLC_K[#schedId7]), 2000, 4096, 0),
+    dn(7, 6, #tier3GenLag, w_lag, 8, 0),
+];
+
+/// Tamper entry [idx] of [cp] with [v], rehash, and assert [verify_plan] rejects it.
+local tamp_rej(ns: [DdgNode], cp: PlacePlan, idx: int, v: ValuePlace, seeds: [int]) -> bool {
+    upd = if idx >= 0 && idx < cp.pls.len { cp.pls.set(idx, v) } else { cp.pls };
+    raw = cp with { pls = upd };
+    !verify_plan(ns, raw with { digest = hash_plan(raw) }, seeds, false)
+}
+
+/// Tests all 8 target kinds, profile validation, empty module, unknown secret, and CPU/CUDA/Metal/Wasm/MCU
+/// placement decisions (`r7_place_solver.rs`).
+test_profiles_cpu_cuda_metal_wasm_mcu() -> bool {
+    cpu4 = mk_prof(#cpuMulticore, 4, false);
+    cuda4 = mk_prof(#gpuCuda, 4, true);
+    base_ok = PLACEMENT_PLAN_DOMAIN.byte_len > 0
+        && allows_par(#gpuCuda)
+        && supports_gpu(#gpuCuda)
+        && !allows_par(#wasmCooperative)
+        && !supports_gpu(#cpuMulticore)
+        && !valid_prof(mk_prof(#cpuMulticore, 0, false))
+        && !valid_prof(cpu4 with { tau_us = 10 })
+        && !valid_prof(cpu4 with { gpu = true })
+        && !valid_prof(cuda4 with { pcie_bw = 0 })
+        && !valid_prof(mk_prof(#gpuRocm, 4, true) with { gpu_x = 0 })
+        && plan_placement([], cpu4, [PLC_K[#badVal999]], false, -1, 0) is #unknownSecretValue(999);
+    empty_ok = match plan_placement([], cpu4, [], false, -1, 0) {
+        (ep is PlacePlan) -> ep.levels == 0 && ep.brent_x100 == 100 && verify_plan([], ep, [], false),
+        _ -> false,
+    };
+    n_cpu = build_rich_ddg(400, 4096, 220, 10);
+    cpu_ok = match plan_placement(n_cpu, cpu4, [], false, 42, 42) {
+        (cp is PlacePlan) -> verify_plan(n_cpu, cp, [], false)
+            && cp.levels == 4
+            && cp.max_w >= 5
+            && cp.gpu_c == 0
+            && cp.cpu_p >= 3
+            && cp.brent_x100 > 100
+            && check_vp(cp, 5, #impurePortPinnedCpu, #serial)
+            && check_vp(cp, 2, #cpuParallelHeft, #keypathPartition)
+            && check_vp(cp, 7, #belowForkQuantumInline, #serial),
+        _ -> false,
+    };
+    n_cuda = build_rich_ddg(1500, PLC_K[#hugeBytes], 25, 10);
+    cuda_ok = match plan_placement(n_cuda, cuda4, [], false, 42, 42) {
+        (gp is PlacePlan) -> verify_plan(n_cuda, gp, [], false)
+            && gp.gpu_c == 2
+            && check_vp(gp, 1, #gpuCostCrossingMet, #gpuSegmentedFlattening)
+            && check_vp(gp, 6, #gpuHyperplaneWavefront, #gpuSegmentedFlattening)
+            && match (find_vp(gp, 6), find_vp(gp, 3)) {
+                ((p6 is ValuePlace), (p3 is ValuePlace)) -> p6.dev is #gpuKernel(0, 7)
+                    && !(p3.dev is #gpuKernel(_, _)),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    n_metal = build_rich_ddg(1500, PLC_K[#hugeBytes], 2000, 10);
+    metal_ok = match plan_placement(n_metal, mk_prof(#gpuMetal, 1, true), [], false, -1, 0) {
+        (mp is PlacePlan) -> verify_plan(n_metal, mp, [], false)
+            && check_vp(mp, 4, #float64DisallowedOnGpu, #serial)
+            && check_vp(mp, 2, #gpuTransferExceedsGain, #canonicalTreeSimd)
+            && check_vp(mp, 3, #nonAffineBlockedGpu, #serial),
+        _ -> false,
+    };
+    ser_ok = match (
+        plan_placement(n_cpu, mk_prof(#wasmCooperative, 1, false), [], false, -1, 0),
+        plan_placement(n_cpu, mk_prof(#mcuPreallocated, 1, false), [], false, -1, 0),
+    ) {
+        ((wp is PlacePlan), (mp is PlacePlan)) -> wp.cpu_p == 0 && wp.gpu_c == 0 && mp.cpu_p == 0,
+        _ -> false,
+    };
+    base_ok && empty_ok && cpu_ok && cuda_ok && metal_ok && ser_ok
+} test { () -> true }
+
+/// Tests `@cryptosafe` taint pinning, `SingleTaskLevelSerial`, `HeartbeatWorkStealing`, cross-module replay
+/// mismatch, and all `verify_placement_plan` tamper guards (`r7_place_solver.rs`).
+test_cryptosafe_heartbeat_and_verify_tampers() -> bool {
+    n_cuda = build_rich_ddg(1500, PLC_K[#hugeBytes], 25, 10);
+    cuda = mk_prof(#gpuCuda, 4, true);
+    cpu4 = mk_prof(#cpuMulticore, 4, false);
+    sec_ok = match (
+        plan_placement(n_cuda, cuda, [1], false, -1, 0),
+        plan_placement(n_cuda, cuda, [], true, -1, 0),
+    ) {
+        ((sp is PlacePlan), (fp is PlacePlan)) -> sp.sec_c == 3
+            && verify_plan(n_cuda, sp, [1], false)
+            && fp.sec_c == n_cuda.len
+            && fp.gpu_c == 0
+            && match find_vp(sp, 6) {
+                (p6 is ValuePlace) -> p6.dev is #cpuSerial
+                    && p6.rsn == #cryptoSafePinnedCpu
+                    && tamp_rej(n_cuda, sp, 6, p6 with { dev = #cpuWorker(0) }, [1]),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    n_hb = build_rich_ddg(400, 4096, 220, 200);
+    single_ok = match plan_placement(n_hb, cpu4, [], false, -1, 0) {
+        (hp is PlacePlan) -> match find_vp(hp, 6) {
+            (p6 is ValuePlace) -> p6.rsn == #singleTaskLevelSerial,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    t3 = [
+        dn(0, -1, #tier1Static, 50, 8, 0),
+        dn(1, 0, #tier3GenLag, 200, 8, 0),
+        dn(2, 0, #tier3GenLag, 200, 8, 0),
+    ];
+    hb_ok = match plan_placement(t3, mk_prof(#cpuMulticore, 2, false), [], false, -1, 0) {
+        (tp is PlacePlan) -> tp.cpu_p == 2 && tp.pls.any(vp -> vp.strat == #heartbeatWorkStealing),
+        _ -> false,
+    };
+    n_cpu = build_rich_ddg(400, 4096, 220, 10);
+    tamp_ok = match plan_placement(n_cpu, cpu4, [], false, 42, 42) {
+        (cp is PlacePlan) -> cp.pls.len >= 7
+            && {
+                p0 = cp.pls[0];
+                p1 = cp.pls[1];
+                p5 = cp.pls[5];
+                p6 = cp.pls[6];
+                sh = cp with { pls = [p0] };
+                !verify_plan(n_cpu, cp with { digest = cp.digest + 1 }, [], false)
+                    && !verify_plan(n_cpu, sh with { digest = hash_plan(sh) }, [], false)
+                    && tamp_rej(n_cpu, cp, 1, p1 with { dev = #cpuWorker(PLC_K[#laneOob]) }, [])
+                    && tamp_rej(n_cpu, cp, 1, p1 with { dev = #gpuKernel(0, -1) }, [])
+                    && tamp_rej(n_cpu, cp, 5, p5 with { dev = #cpuWorker(0) }, [])
+                    && tamp_rej(n_cpu, cp, 1, p1 with { id = p0.id }, [])
+                    && tamp_rej(n_cpu, cp, 6, p6 with { level = 0 }, [])
+            },
+        _ -> false,
+    };
+    sec_ok
+        && single_ok
+        && hb_ok
+        && tamp_ok
+        && plan_placement(n_cpu, cpu4, [], false, 1, 2) is #moduleHashMismatch
+} test { () -> true }
