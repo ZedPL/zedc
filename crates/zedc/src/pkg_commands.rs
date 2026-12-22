@@ -9,10 +9,10 @@ use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, NanOriginConfig,
     OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety, RuntimePolicy, SyntaxMode,
     build_aot, build_aot_consuming, compile_source_with_cpu_tiers_with_mode,
-    compile_workspace_file, compile_workspace_for_build, entry_arity, fix_plan_workspace,
-    format_word_surface, inspect_nan_origin_unit, kernel_to_word, parse_cpu_tiers_flag,
-    parse_max_safety, pin_workspace, render_target_blocker, render_unit_opt_remarks,
-    render_workspace_diagnostics_with_remarks, validate_target_request,
+    compile_workspace_file, compile_workspace_for_build, compile_workspace_for_check, entry_arity,
+    fix_plan_workspace, format_word_surface, inspect_nan_origin_unit, kernel_to_word,
+    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
+    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, validate_target_request,
     verify_unit_cli_differential, verify_unit_differential,
 };
 use zed_rt::RtContext;
@@ -93,7 +93,11 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
         middle_end: opts.middle_end,
         ..PackageConfig::default()
     };
-    let ws = compile_workspace_file(opts.file, cfg)?;
+    let ws = if !opts.fix_plan && !opts.incremental && !remark_filter.is_enabled() {
+        compile_workspace_for_check(opts.file, cfg)?
+    } else {
+        compile_workspace_file(opts.file, cfg)?
+    };
     let effective_fmt = if opts.json {
         DiagFormat::Json
     } else {

@@ -313,7 +313,8 @@ pub use test_runner::{
 pub use unit_link::{
     CompiledWorkspace, build_workspace_aot, compile_source_for_kernel_cover,
     compile_workspace_file, compile_workspace_file_mapped, compile_workspace_for_build,
-    compile_workspace_for_cover, link_workspace_to_source, run_workspace_jit,
+    compile_workspace_for_check, compile_workspace_for_cover, link_workspace_to_source,
+    run_workspace_jit,
 };
 pub use unit_link_map::LinkedSpanMap;
 pub use value_codec::{
