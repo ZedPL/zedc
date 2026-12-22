@@ -1,0 +1,327 @@
+//! Unit tests for `opt.stream_fuse_cert`, `opt.stream_fuse_cse`, and `opt.stream_fuse`.
+//!
+//! Exercises the rolling cryptographic certificate builder, $O(V + E)$ `Arrangement` CSE index and pass
+//! (including collision/mismatch guards and OOB fallbacks), and the four-phase `optimize_stream_plan` driver
+//! with all phase toggles, self-verification, and parity checks.
+
+import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
+import opt.stream_fuse.{
+    StreamFuseConfig,
+    StreamFuseResult,
+    optimize_stream_plan,
+    stream_fuse_config_all,
+    stream_fuse_stats_default,
+    verify_stream_fuse_result,
+};
+import opt.stream_fuse_cert.{cert_builder_finish, cert_builder_new, cert_builder_push};
+import opt.stream_fuse_cse.{
+    RegionArrangementIndex,
+    arrangement_index_is_empty,
+    arrangement_index_len,
+    arrangement_index_lookup_or_insert,
+    arrangement_index_new,
+    compact_redirected_plan,
+    run_arrangement_cse,
+    run_arrangement_cse_with_digests,
+};
+import opt.stream_fuse_eval.{verify_stream_fuse_parity};
+import opt.stream_fuse_eval_types.{StreamParityReport, StreamRow, stream_row_new};
+import verify.stream_fuse_check_codec.{compute_stream_fuse_cert_digest, compute_stream_fuse_step_digest};
+import verify.stream_fuse_check_types.{
+    ElideDistinctStep,
+    OneSidedJoinStep,
+    PushPullFuseStep,
+    ShareArrangementStep,
+};
+import zir.stream_ir.{
+    OrderTag,
+    StageArrangementInfo,
+    StageJoinInfo,
+    StageMapInfo,
+    StreamInjectivityWitness,
+    StreamPlan,
+    StreamStage,
+    StreamStageKind,
+};
+import zir.stream_ir_hash.{compute_arrangement_key, compute_stage_alpha_digests, compute_stream_plan_digest};
+import zir.stream_ir_ops.{KeyExtractorOp, StreamEffect};
+
+/// Builds a non-zero 32-byte digest seeded with [tag].
+local mk_digest(tag: int) -> Digest = digest_from_bytes([tag, tag + 1, tag + 2, tag + 3]);
+
+/// Builds a `StreamStage` with explicit metadata.
+local mk_stage(
+    id: int,
+    region_id: int,
+    scope: int,
+    order: OrderTag,
+    effect: StreamEffect,
+    kind: StreamStageKind,
+) -> StreamStage = StreamStage(id:, region_id:, scope:, order:, effect:, kind:);
+
+/// Builds a pure root-scope `#lex` `StreamStage`.
+local p_stage(id: int, kind: StreamStageKind) -> StreamStage = mk_stage(id, 0, 0, #lex, #pure, kind);
+
+/// Builds an `#arrangement` stage in region 0, scope 0, `#lex` order.
+local arr_stage(
+    id: int,
+    input: int,
+    key_extractor: KeyExtractorOp,
+    effect: StreamEffect,
+) -> StreamStage = mk_stage(
+    id,
+    0,
+    0,
+    #lex,
+    effect,
+    #arrangement(StageArrangementInfo(input:, key_extractor:, order: #lex, scope: 0)),
+);
+
+/// Builds a sound `StreamInjectivityWitness` suitable for static distinct elision.
+local sound_witness() -> StreamInjectivityWitness = StreamInjectivityWitness(
+    catalog_entry: #strictMonotone,
+    invertibility: #bijective,
+    grade: #proved,
+    requires_collision_atom: false,
+    cert_digest: mk_digest(42),
+);
+
+/// Exercises `cert_builder_new`, `cert_builder_push` across all 4 step kinds, and `cert_builder_finish`.
+test_cert_builder_chain_and_seal() -> bool {
+    d0 = mk_digest(1);
+    d_after = mk_digest(9);
+    b0 = cert_builder_new(d0);
+    c_empty = cert_builder_finish(b0, d0);
+    ok_empty = digest_eq(c_empty.before_digest, d0)
+        && digest_eq(c_empty.final_chain_digest, d0)
+        && c_empty.steps.len == 0
+        && digest_eq(c_empty.cert_digest, compute_stream_fuse_cert_digest(c_empty));
+    k1 = #shareArrangement(
+        ShareArrangementStep(
+            duplicate_stage: 2,
+            canonical_stage: 1,
+            arrangement_key: mk_digest(3),
+            region_id: 0,
+            scope: 0,
+            order: #lex,
+        ),
+    );
+    k2 = #oneSidedJoin(
+        OneSidedJoinStep(
+            join_stage: 3,
+            is_semijoin: false,
+            ephemeral_stream: 0,
+            indexed_arrangement: 1,
+            eliminated_arrangement: #none,
+        ),
+    );
+    k3 = #elideDistinct(
+        ElideDistinctStep(distinct_stage: 4, upstream_stage: 3, witness_stage: #none, witness: #none),
+    );
+    k4 = #pushPullFuse(PushPullFuseStep(stage_ids: [1, 2], has_terminal_fold: true));
+    b1 = cert_builder_push(b0, k1);
+    b2 = cert_builder_push(b1, k2);
+    b3 = cert_builder_push(b2, k3);
+    b4 = cert_builder_push(b3, k4);
+    cert = cert_builder_finish(b4, d_after);
+    exp1 = compute_stream_fuse_step_digest(d0, k1);
+    exp2 = compute_stream_fuse_step_digest(exp1, k2);
+    exp3 = compute_stream_fuse_step_digest(exp2, k3);
+    exp4 = compute_stream_fuse_step_digest(exp3, k4);
+    ok_steps = cert.steps.len == 4
+        && digest_eq(cert.final_chain_digest, exp4)
+        && digest_eq(cert.after_digest, d_after)
+        && digest_eq(cert.cert_digest, compute_stream_fuse_cert_digest(cert))
+        && digest_eq(cert.steps[0].before_chain_digest, d0)
+        && digest_eq(cert.steps[0].after_chain_digest, exp1);
+    ok_empty && ok_steps
+}
+
+/// Exercises `RegionArrangementIndex` lookup, exact hit, all 5 semantic-mismatch guards, and OOB slots.
+test_cse_arrangement_index_all_guards() -> bool {
+    idx0 = arrangement_index_new();
+    ok_init = arrangement_index_is_empty(idx0) && arrangement_index_len(idx0) == 0;
+    key = mk_digest(11);
+    s1 = arr_stage(1, 0, #identityKey, #pure);
+    r_ins = arrangement_index_lookup_or_insert(idx0, key, s1, #identityKey);
+    idx1 = r_ins.index;
+    ok_ins = r_ins.canonical is #none
+        && !arrangement_index_is_empty(idx1)
+        && arrangement_index_len(idx1) == 1;
+    // Exact hit returns `#some(1)`.
+    r_hit = arrangement_index_lookup_or_insert(idx1, key, arr_stage(2, 0, #identityKey, #pure), #identityKey);
+    ok_hit = match r_hit.canonical { #some(id) -> id == 1, #none -> false };
+    // Hash-collision defense: mismatching each of region_id, scope, order, effect, key_extractor returns
+    // `#none`.
+    s_reg = mk_stage(3, 9, 0, #lex, #pure, s1.kind);
+    s_scp = mk_stage(4, 0, 2, #lex, #pure, s1.kind);
+    s_ord = mk_stage(5, 0, 0, #wave, #pure, s1.kind);
+    s_eff = mk_stage(6, 0, 0, #lex, #mayFailPure(2), s1.kind);
+    ok_mis = arrangement_index_lookup_or_insert(idx1, key, s_reg, #identityKey).canonical is #none
+        && arrangement_index_lookup_or_insert(idx1, key, s_scp, #identityKey).canonical is #none
+        && arrangement_index_lookup_or_insert(idx1, key, s_ord, #identityKey).canonical is #none
+        && arrangement_index_lookup_or_insert(idx1, key, s_eff, #identityKey).canonical is #none
+        && arrangement_index_lookup_or_insert(idx1, key, s1, #valueAsKey).canonical is #none;
+    // Crafted OOB bucket indices (-1 and 99) hit `empty_indexed_arrangement()` fallback.
+    bad_hi = RegionArrangementIndex(buckets: Map().set(0, 99), items: []);
+    bad_lo = RegionArrangementIndex(buckets: Map().set(0, -1), items: []);
+    r_hi = arrangement_index_lookup_or_insert(bad_hi, digest_zero(), s1, #identityKey);
+    r_lo = arrangement_index_lookup_or_insert(bad_lo, digest_zero(), s1, #identityKey);
+    ok_oob = match r_hi.canonical { #some(id) -> id == -1, #none -> false }
+        && match r_lo.canonical { #some(id) -> id == -1, #none -> false };
+    ok_init && ok_ins && ok_hit && ok_mis && ok_oob
+}
+
+/// Exercises `run_arrangement_cse`, `run_arrangement_cse_with_digests`, and `compact_redirected_plan`.
+test_cse_phase_merges_and_barriers() -> bool {
+    // Empty plan & no-duplicate plan hit `pass.shared == 0`.
+    empty_plan = StreamPlan(stages: [], outputs: []);
+    cb0 = cert_builder_new(digest_zero());
+    o_empty = run_arrangement_cse(empty_plan, cb0);
+    no_dup_plan = StreamPlan(
+        stages: [
+            p_stage(0, #source(1, false)),
+            arr_stage(1, 0, #identityKey, #pure),
+            arr_stage(2, 0, #valueAsKey, #pure),
+            arr_stage(3, 0, #identityKey, #impure(7)),
+            arr_stage(4, 0, #identityKey, #impure(7)),
+        ],
+        outputs: [1, 2, 3, 4],
+    );
+    o_nodup = run_arrangement_cse(no_dup_plan, cb0);
+    ok_zero = o_empty.shared == 0 && o_nodup.shared == 0 && o_nodup.plan.stages.len == 5;
+    // Duplicate pure arrangements share canonical stage 1, while impure stage 4 is never shared.
+    dup_plan = StreamPlan(
+        stages: [
+            p_stage(0, #source(1, false)),
+            arr_stage(1, 0, #identityKey, #pure),
+            arr_stage(2, 0, #identityKey, #pure),
+            arr_stage(3, 0, #identityKey, #impure(5)),
+            p_stage(4, #streamJoin(StageJoinInfo(left: 1, right: 2, one_sided_left_ephemeral: false))),
+        ],
+        outputs: [4, 3],
+    );
+    o_dup = run_arrangement_cse(dup_plan, cb0);
+    ok_dup = o_dup.shared == 1
+        && o_dup.plan.stages.len == 4
+        && o_dup.cert.steps.len == 1
+        && o_dup.plan.outputs.len == 2;
+    // Direct `compact_redirected_plan` test.
+    comp = compact_redirected_plan(dup_plan, [-1, -1, 1, -1, -1]);
+    ok_comp = comp.stages.len == 4;
+    // Exercise `run_arrangement_cse_with_digests` with empty digests and OOB `a.input = -1`.
+    oob_plan = StreamPlan(
+        stages: [
+            p_stage(0, #source(1, false)),
+            arr_stage(1, -1, #identityKey, #pure),
+            arr_stage(2, 99, #identityKey, #pure),
+        ],
+        outputs: [1, 2],
+    );
+    o_oob = run_arrangement_cse_with_digests(oob_plan, cb0, []);
+    // Both stages fall back to `digest_zero()` and therefore share.
+    ok_oob = o_oob.shared == 1 && o_oob.plan.stages.len == 2;
+    // Explicit alpha digests matching normal call.
+    digs = compute_stage_alpha_digests(dup_plan);
+    o_exp = run_arrangement_cse_with_digests(dup_plan, cb0, digs);
+    ok_exp = o_exp.shared == 1
+        && digest_eq(compute_stream_plan_digest(o_exp.plan), compute_stream_plan_digest(o_dup.plan));
+    ok_zero && ok_dup && ok_comp && ok_oob && ok_exp
+}
+
+/// Builds a valid plan exercising all 4 phases (CSE, one-sided join, distinct elision, push-pull fusion).
+local build_all_four_phases_plan() -> StreamPlan {
+    wit = sound_witness();
+    StreamPlan(
+        stages: [
+            p_stage(0, #source(1, true)),
+            p_stage(1, #source(2, false)),
+            // Duplicate arrangements on source 2 -> Phase 1 CSE shares stage 3 into stage 2.
+            arr_stage(2, 1, #identityKey, #pure),
+            arr_stage(3, 1, #identityKey, #pure),
+            // Pair-injective map with sound witness + redundant Distinct -> Phase 3 elides stage 5.
+            p_stage(
+                4,
+                #map(
+                    StageMapInfo(input: 0, op: #addConst(5), invertibility: #bijective, witness: #some(wit)),
+                ),
+            ),
+            p_stage(5, #distinct(4)),
+            // Ephemeral left (stage 5 -> after elision stage 4) probing shared arrangement -> Phase 2.
+            p_stage(6, #streamJoin(StageJoinInfo(left: 5, right: 3, one_sided_left_ephemeral: false))),
+            // Push-pull chain Map -> Where -> Fold -> Phase 4 fuses stages 7, 8, 9.
+            p_stage(
+                7,
+                #map(StageMapInfo(input: 6, op: #mulConst(2), invertibility: #bijective, witness: #none)),
+            ),
+            p_stage(8, #whereFilter(7, #valueGt(0))),
+            p_stage(9, #fold(8, #sumWeighted)),
+        ],
+        outputs: [9, 2],
+    )
+}
+
+/// Exercises `optimize_stream_plan` with all phases enabled, disabled, invalid input, and parity checks.
+test_optimize_stream_plan_driver_and_parity() -> bool {
+    st0 = stream_fuse_stats_default();
+    ok_def = st0.arrangements_shared == 0
+        && st0.one_sided_joins_lowered == 0
+        && st0.distincts_elided == 0
+        && st0.chains_fused == 0
+        && st0.stages_eliminated == 0;
+    // Invalid plan rejected with `#invalidPlan`.
+    bad_plan = StreamPlan(stages: [], outputs: [5]);
+    cfg_all = stream_fuse_config_all();
+    ok_inv = match optimize_stream_plan(bad_plan, cfg_all) { #invalidPlan(_) -> true, _ -> false };
+    plan = build_all_four_phases_plan();
+    // All phases disabled + `self_verify_cert: false`.
+    cfg_none = StreamFuseConfig(
+        enable_arrangement_cse: false,
+        enable_one_sided_join: false,
+        enable_distinct_elision: false,
+        enable_push_pull_fuse: false,
+        self_verify_cert: false,
+    );
+    ok_none = match optimize_stream_plan(plan, cfg_none) {
+        StreamFuseResult(optimized:, cert:, stats:) -> optimized.stages.len == plan.stages.len
+            && cert.steps.len == 0
+            && stats.stages_eliminated == 0,
+        _ -> false,
+    };
+    // All 4 phases enabled + `self_verify_cert: true`, plus wave-by-wave parity verification.
+    ok_all = match optimize_stream_plan(plan, cfg_all) {
+        StreamFuseResult(optimized:, cert:, stats:) -> {
+            w1 = Map()
+                .set(1, [stream_row_new(1, 3, 1), stream_row_new(2, -10, 1)])
+                .set(2, [stream_row_new(1, 4, 2), stream_row_new(2, 1, 1)]);
+            w2 = Map().set(1, [stream_row_new(1, 7, 1)]).set(2, [stream_row_new(1, 2, 1)]);
+            par_ok = match verify_stream_fuse_parity(plan, optimized, [w1, w2]) {
+                StreamParityReport(
+                    waves_verified:,
+                    final_outputs:,
+                    before_stats: _,
+                    after_stats:,
+                ) -> waves_verified == 2 && final_outputs.len == 2 && after_stats.zero_alloc_fused_folds == 2,
+                _ -> false,
+            };
+            tampered = StreamFuseResult(optimized:, cert: cert with { cert_digest = digest_zero() }, stats:);
+            verify_fail = match verify_stream_fuse_result(plan, tampered) {
+                #certVerificationFailed(_) -> true,
+                _ -> false,
+            };
+            stats.arrangements_shared == 1
+                && stats.one_sided_joins_lowered == 1
+                && stats.distincts_elided == 1
+                && stats.chains_fused == 1
+                && stats.stages_eliminated == 4
+                && cert.steps.len == 4
+                && par_ok
+                && verify_fail
+        },
+        _ -> false,
+    };
+    // Exercise `compute_arrangement_key` parity helper sanity.
+    ak = compute_arrangement_key(0, 0, #lex, #pure, #identityKey, digest_zero());
+    ok_ak = !digest_eq(ak, digest_zero());
+    ok_def && ok_inv && ok_none && ok_all && ok_ak
+}

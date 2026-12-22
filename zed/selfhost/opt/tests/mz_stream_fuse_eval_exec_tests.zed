@@ -1,0 +1,204 @@
+//! Unit tests for `opt.stream_fuse_eval` (`StreamPlanExecutor` and `verify_stream_fuse_parity`).
+//!
+//! Exercises `stream_plan_executor_new`, `stream_plan_executor_step_wave` across stateful operators, deferred
+//! feedback loops (`#batchOk`, `#propagatedAtom`, and `#expectedBatchInput`), defensive short-state /
+//! OOB-output / OOB-feedback fallbacks, and every `verify_stream_fuse_parity` path.
+
+import opt.stream_fuse_eval.{
+    StreamPlanExecutor,
+    WaveOut,
+    stream_plan_executor_new,
+    stream_plan_executor_step_wave,
+    verify_stream_fuse_parity,
+};
+import opt.stream_fuse_eval_state.{delay_ring_new};
+import opt.stream_fuse_eval_types.{
+    StreamEvalOutcome,
+    StreamParityReport,
+    empty_batch_outcome,
+    eval_outcome_eq,
+    stream_eval_stats_default,
+    stream_row_new,
+};
+import zir.stream_ir.{StageMapInfo, StageWindowInfo, StreamPlan, StreamStage, StreamStageKind};
+import zir.stream_ir_ops.{StreamEffect};
+
+/// Builds a pure root-scope `#lex` stage with [id] and [kind].
+local stg(id: int, kind: StreamStageKind) -> StreamStage = StreamStage(
+    id:,
+    region_id: 0,
+    scope: 0,
+    order: #lex,
+    effect: #pure,
+    kind:,
+);
+
+/// Builds a stage with explicit [scope], [effect], and [kind].
+local stg_se(id: int, scope: int, effect: StreamEffect, kind: StreamStageKind) -> StreamStage = StreamStage(
+    id:,
+    region_id: 0,
+    scope:,
+    order: #lex,
+    effect:,
+    kind:,
+);
+
+/// Reads `xs[idx]` safely with an empty batch fallback.
+local get_out(xs: [StreamEvalOutcome], idx: int) -> StreamEvalOutcome = if idx >= 0 && idx < xs.len {
+    xs[idx]
+} else { empty_batch_outcome() };
+
+/// Exercises `stream_plan_executor_new` and `stream_plan_executor_step_wave` with stateful & feedback plans.
+test_eval_executor_stateful_and_feedback() -> bool {
+    // Plan covering all 7 `initial_stage_state` arms plus a `NestedFixFeedback` cycle inside scope 1.
+    full_plan = StreamPlan(
+        stages: [
+            stg(0, #source(1, false)),
+            stg(1, #distinct(0)),
+            stg(2, #integrate(1)),
+            stg(3, #differentiate(2)),
+            stg(4, #delay(3, 1)),
+            stg(5, #tumblingWindow(StageWindowInfo(input: 4, width: 10, allowed_lateness: 0))),
+            stg_se(6, 1, #pure, #enterScope(0, 1)),
+            stg_se(7, 1, #pure, #nestedFixFeedback(8, 1)),
+            stg_se(
+                8,
+                1,
+                #pure,
+                #map(StageMapInfo(input: 6, op: #addConst(1), invertibility: #bijective, witness: #none)),
+            ),
+            stg(9, #leaveScope(7)),
+        ],
+        outputs: [5, 9],
+    );
+    w1 = Map().set(1, [stream_row_new(2, 10, 1), stream_row_new(20, 1, 1)]);
+    w2 = Map().set(1, [stream_row_new(3, 5, 1)]);
+    ok_full = match stream_plan_executor_new(full_plan) {
+        #invalidPlan(_) -> false,
+        #expectedBatchInput(_) -> false,
+        #parityMismatch(_, _) -> false,
+        ex0 -> match stream_plan_executor_step_wave(ex0, w1) {
+            WaveOut(exec: ex1, outputs: o1) -> match stream_plan_executor_step_wave(ex1, w2) {
+                WaveOut(exec: _, outputs: o2) -> o1.len == 2
+                    && o2.len == 2
+                    && eval_outcome_eq(get_out(o1, 1), empty_batch_outcome())
+                    && eval_outcome_eq(
+                        get_out(o2, 1),
+                        #value(#batch([stream_row_new(2, 11, 1), stream_row_new(20, 2, 1)])),
+                    ),
+                _ -> false,
+            },
+            _ -> false,
+        },
+    };
+    // Feedback pushing a failure atom hits `#propagatedAtom` in `apply_feedback`.
+    fb_atom_plan = StreamPlan(
+        stages: [
+            stg(0, #source(1, false)),
+            stg(1, #delay(2, 1)),
+            stg_se(
+                2,
+                0,
+                #mayFailPure(66),
+                #map(
+                    StageMapInfo(
+                        input: 0,
+                        op: #checkedDivConst(0),
+                        invertibility: #injective,
+                        witness: #none,
+                    ),
+                ),
+            ),
+        ],
+        outputs: [1],
+    );
+    ok_fbatom = match stream_plan_executor_new(fb_atom_plan) {
+        #invalidPlan(_) -> false,
+        #expectedBatchInput(_) -> false,
+        #parityMismatch(_, _) -> false,
+        ex0 -> match stream_plan_executor_step_wave(ex0, w2) {
+            WaveOut(exec: ex1, outputs: _) -> match stream_plan_executor_step_wave(ex1, w2) {
+                WaveOut(exec: _, outputs: o2) -> eval_outcome_eq(get_out(o2, 0), #failureAtom(66)),
+                _ -> false,
+            },
+            _ -> false,
+        },
+    };
+    // Feedback from `#fold` (scalar) triggers error in `apply_feedback`.
+    fb_err_plan = StreamPlan(
+        stages: [stg(0, #source(1, false)), stg(1, #delay(2, 1)), stg(2, #fold(0, #sumWeighted))],
+        outputs: [1],
+    );
+    ok_fberr = match stream_plan_executor_new(fb_err_plan) {
+        #invalidPlan(_) -> false,
+        #expectedBatchInput(_) -> false,
+        #parityMismatch(_, _) -> false,
+        ex0 -> match stream_plan_executor_step_wave(ex0, Map()) {
+            #expectedBatchInput(s) -> s == 1,
+            _ -> false,
+        },
+    };
+    // Crafted `StreamPlanExecutor` with short `states`, OOB feedback input, and negative/high OOB outputs.
+    crafted_plan = StreamPlan(stages: [stg(0, #source(1, false)), stg(1, #delay(99, 1))], outputs: [-1, 99]);
+    ex_short = StreamPlanExecutor(plan: crafted_plan, states: [], stats: stream_eval_stats_default());
+    ex_oob_fb = StreamPlanExecutor(
+        plan: crafted_plan,
+        states: [#statelessState, #delayState(delay_ring_new(1))],
+        stats: stream_eval_stats_default(),
+    );
+    ok_craft = match stream_plan_executor_step_wave(ex_short, Map()) {
+        WaveOut(exec: _, outputs:) -> eval_outcome_eq(get_out(outputs, 0), empty_batch_outcome())
+            && eval_outcome_eq(get_out(outputs, 1), empty_batch_outcome()),
+        _ -> false,
+    }
+        && match stream_plan_executor_step_wave(ex_oob_fb, Map()) {
+            WaveOut(exec: _, outputs:) -> eval_outcome_eq(get_out(outputs, 0), empty_batch_outcome())
+                && eval_outcome_eq(get_out(outputs, 1), empty_batch_outcome()),
+            _ -> false,
+        };
+    ok_full && ok_fbatom && ok_fberr && ok_craft
+}
+
+/// Exercises `verify_stream_fuse_parity` across invalid plans, empty waves, errors, and mismatches.
+test_eval_verify_parity_all_branches() -> bool {
+    valid_1 = StreamPlan(stages: [stg(0, #source(1, false))], outputs: [0]);
+    valid_2 = StreamPlan(stages: [stg(0, #source(1, false))], outputs: [0, 0]);
+    valid_diff = StreamPlan(
+        stages: [
+            stg(0, #source(1, false)),
+            stg(1, #map(StageMapInfo(input: 0, op: #addConst(1), invertibility: #bijective, witness: #none))),
+        ],
+        outputs: [0, 1],
+    );
+    invalid = StreamPlan(stages: [], outputs: [9]);
+    err_plan = StreamPlan(
+        stages: [stg(0, #source(1, false)), stg(1, #fold(0, #sumWeighted)), stg(2, #distinct(1))],
+        outputs: [2],
+    );
+    w = [Map().set(1, [stream_row_new(1, 5, 1)])];
+    ok_inv = match verify_stream_fuse_parity(invalid, valid_1, []) { #invalidPlan(_) -> true, _ -> false }
+        && match verify_stream_fuse_parity(valid_1, invalid, []) { #invalidPlan(_) -> true, _ -> false };
+    ok_empty = match verify_stream_fuse_parity(valid_1, valid_1, []) {
+        StreamParityReport(waves_verified:, final_outputs:, before_stats: _, after_stats: _) -> waves_verified
+            == 0
+            && final_outputs.len == 0,
+        _ -> false,
+    };
+    ok_len_mis = match verify_stream_fuse_parity(valid_1, valid_2, w) {
+        #parityMismatch(wi, si) -> wi == 0 && si == 0,
+        _ -> false,
+    };
+    ok_slot_mis = match verify_stream_fuse_parity(valid_2, valid_diff, w) {
+        #parityMismatch(wi, si) -> wi == 0 && si == 1,
+        _ -> false,
+    };
+    ok_err_b = match verify_stream_fuse_parity(err_plan, valid_1, w) {
+        #expectedBatchInput(s) -> s == 2,
+        _ -> false,
+    };
+    ok_err_a = match verify_stream_fuse_parity(valid_1, err_plan, w) {
+        #expectedBatchInput(s) -> s == 2,
+        _ -> false,
+    };
+    ok_inv && ok_empty && ok_len_mis && ok_slot_mis && ok_err_b && ok_err_a
+}

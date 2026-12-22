@@ -1,0 +1,416 @@
+//! Pure-Zed unit tests for `opt.par_fork_plan` (root planner, condition-quantum estimator, `ParBool`,
+//! `SpeculativeSelect`, `ParFork` audit, and all exported `pf_*` wrappers).
+//!
+//! Exercises `plan_module_par_forks`, `plan_module_par_forks_with_costs`, and all 10 `pf_*` facade functions
+//! across valid/invalid targets and ZIR, cheap-first `#parBool` (`#and`/`#or`, `full_scan`,
+//! `hint_inline_nodes`, `cryptosafe_regions`), `#parFork` auditing, `estimate_cond_quantum` (`#regionParam`,
+//! `#constVal`, `#apply(#direct)`, `#apply(#indirect)`, `#theta`), `cond_work_overrides`, and all 6 arms of
+//! `plan_gamma_spec_site` (admitted + all 5 `SpecAdmitReject` reasons).
+
+import intern.interner.{sym_id};
+import opt.par_fork_plan.{
+    pf_admit_speculative_select,
+    pf_classify_fork_mode,
+    pf_coarsen_dag,
+    pf_default_config,
+    pf_default_spec_headroom_pct,
+    pf_estimate_region_quanta,
+    pf_filter_par_bool,
+    pf_max_spec_headroom_pct,
+    pf_multicore_target,
+    pf_serial_target,
+    plan_module_par_forks,
+    plan_module_par_forks_with_costs,
+};
+import opt.par_fork_plan.dag_coarsen_types.{DagTaskEdge, DagTaskGraph, DagTaskNode};
+import opt.par_fork_plan.types.{
+    ForkPlanConfig,
+    ForkPlanReport,
+    PlanWorkQuantum,
+    QuantumCostHint,
+    SpecAdmitDecision,
+    wq_constant,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{
+    builder_emit_apply,
+    builder_emit_const,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_par_bool,
+    builder_emit_par_fork,
+    builder_emit_prim,
+    builder_emit_theta,
+};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ParBoolOp};
+import zir.par_fork.{ParForkEmitSpec};
+
+/// Unwraps a function-creation builder result with fallback [fb].
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    FuncId,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, -1, []));
+
+/// Unwraps a region-creation builder result with fallback [fb].
+local unwrap_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps a single-output node-emission result with fallback [fb].
+local unwrap_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    ValueId,
+) = res else #err(_) -> @sentinel ((fb, -1, -1));
+
+/// Unwraps a multi-output node-emission result with fallback [fb].
+local unwrap_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps a `ModuleBuilder` result with fallback [fb].
+local unwrap_b(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
+    #err(_) -> @sentinel fb,
+    ok -> ok,
+};
+
+/// Creates a zero-param branch region of [kind] yielding one constant `bool` (`#parBoolBranch`) or `int`.
+local add_const_branch(
+    b0: ModuleBuilder,
+    kind: #gammaBranch | #parBoolBranch | #parForkBranch,
+    is_bool: bool,
+) -> (ModuleBuilder, RegionId, ValueId) {
+    sp = span_synthetic();
+    (b1, rid, _) = unwrap_reg(builder_create_region(b0, kind, []), b0);
+    (b2, _, vid) = if is_bool {
+        unwrap_nv(builder_emit_const(b1, rid, #bool(true), edge_fact_typed(#bool), sp), b1)
+    } else { unwrap_nv(builder_emit_const(b1, rid, #int(1), edge_fact_typed(#int), sp), b1) };
+    b3 = unwrap_b(builder_set_region_results(b2, rid, [vid]), b2);
+    (b3, rid, vid)
+}
+
+/// Emits a 2-arm `#gamma` with [pred] in [parent], returning `(builder, gamma_nid, arm0, arm1, out)`.
+local emit_gamma2(b0: ModuleBuilder, parent: RegionId, pred: ValueId) -> (
+    ModuleBuilder,
+    NodeId,
+    RegionId,
+    RegionId,
+    ValueId,
+) {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    (b1, r0, _) = add_const_branch(b0, #gammaBranch, false);
+    (b2, r1, _) = add_const_branch(b1, #gammaBranch, false);
+    (b3, nid, outs) = unwrap_nvs(builder_emit_gamma(b2, parent, pred, [], [r0, r1], [int_f], sp), b2);
+    (b3, nid, r0, r1, get_int(outs, 0, -1))
+}
+
+/// Covers all 10 `pf_*` exported wrappers plus invalid target, invalid ZIR, and empty module paths.
+test_par_fork_wrappers_and_errors() -> bool {
+    sp = span_synthetic();
+    q_c = wq_constant(2, 5, 0);
+    q_h = wq_constant(40, 60, 0);
+    mc = pf_multicore_target();
+    ser = pf_serial_target();
+    cfg = pf_default_config();
+    wrap_ok = pf_default_spec_headroom_pct() == 25
+        && pf_max_spec_headroom_pct() == 50
+        && mc.speculation_supported
+        && mc.worker_count == 4
+        && !ser.speculation_supported
+        && ser.worker_count == 1
+        && cfg.target.tau_fork_us == 30
+        && pf_estimate_region_quanta(zir_module_new(), Map()).len == 0
+        && pf_classify_fork_mode([q_h, q_h], 30, false) == #always
+        && pf_classify_fork_mode([q_c, q_c], 30, false) == #inline
+        && pf_filter_par_bool([q_c, q_h, q_h], 30, false, false).fork_mode == #always
+        && pf_admit_speculative_select(
+            zir_module_new(),
+            0,
+            q_c,
+            [0, 1],
+            [q_h, q_h],
+            cfg,
+            false,
+        ) is #conditionBelowQuantum;
+    g = DagTaskGraph(
+        tasks: [
+            DagTaskNode(id: 0, quantum: q_h, comm_cost_us: 1),
+            DagTaskNode(id: 1, quantum: q_h, comm_cost_us: 1),
+        ],
+        edges: [DagTaskEdge(src: 0, dst: 1)],
+    );
+    dag_ok = match pf_coarsen_dag(g, 30, 4, 16) {
+        #invalidTarget(_) -> false,
+        #invalidZir(_) -> false,
+        #invalidDagInput(_) -> false,
+        s -> s.chunks.len == 2,
+    };
+    bad_tgt = plan_module_par_forks(
+        zir_module_new(),
+        cfg with { target = mc with { tau_fork_us = 10 } },
+    ) is #invalidTarget(_);
+    bad_zir = plan_module_par_forks(zir_module_new() with { node_spans = [sp] }, cfg) is #invalidZir(_);
+    emp_ok = match plan_module_par_forks(zir_module_new(), cfg) {
+        #invalidTarget(_) -> false,
+        #invalidZir(_) -> false,
+        #invalidDagInput(_) -> false,
+        rep -> rep.decisions.len == 0 && rep.region_quanta.len == 0,
+    };
+    wrap_ok && dag_ok && bad_tgt && bad_zir && emp_ok
+}
+
+/// Covers `#parBool` (`#and`/`#or`, cheap-first inline prefix + parallel tail, `full_scan`,
+/// `hint_inline_nodes`, `cryptosafe_regions`), `#parFork` auditing (normal + hinted inline), and
+/// `plan_module_par_forks_with_costs` with `rich_costs`.
+test_par_fork_par_bool_and_par_fork_sites() -> bool {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    q_h = wq_constant(45, 60, 0);
+    b0 = builder_new();
+    // Function 0 (normal): 4 `#parBool` sites + 2 `#parFork` sites.
+    (b1, _, r0, _) = unwrap_fn(builder_begin_function(b0, sym_id(1), [], true, sp), b0);
+    // pb1: `#and`, `full_scan = false`, 1 cheap + 2 heavy (one heavy via `rich_costs`, one via
+    // `work_overrides`).
+    (b2, pb1_c, _) = add_const_branch(b1, #parBoolBranch, true);
+    (b3, pb1_h1, pb1_v1) = add_const_branch(b2, #parBoolBranch, true);
+    (b4, pb1_h2, _) = add_const_branch(b3, #parBoolBranch, true);
+    (b5, _, _) = unwrap_nv(
+        builder_emit_par_bool(b4, r0, #and, false, [], [pb1_c, pb1_h1, pb1_h2], bool_f, sp),
+        b4,
+    );
+    // pb2: `#or`, `full_scan = false`, 2 heavy -> `#cancelOnTrue`, parallel.
+    (b6, pb2_h1, _) = add_const_branch(b5, #parBoolBranch, true);
+    (b7, pb2_h2, _) = add_const_branch(b6, #parBoolBranch, true);
+    (b8, _, _) = unwrap_nv(builder_emit_par_bool(b7, r0, #or, false, [], [pb2_h1, pb2_h2], bool_f, sp), b7);
+    // pb3: `#and`, `full_scan = true` -> `#inline`.
+    (b9, pb3_h1, _) = add_const_branch(b8, #parBoolBranch, true);
+    (b10, pb3_h2, _) = add_const_branch(b9, #parBoolBranch, true);
+    (b11, _, _) = unwrap_nv(
+        builder_emit_par_bool(b10, r0, #and, true, [], [pb3_h1, pb3_h2], bool_f, sp),
+        b10,
+    );
+    // pb4: `#or`, `full_scan = false`, in `hint_inline_nodes` -> `#inline`.
+    (b12, pb4_h1, _) = add_const_branch(b11, #parBoolBranch, true);
+    (b13, pb4_h2, _) = add_const_branch(b12, #parBoolBranch, true);
+    (b14, n_pb4, _) = unwrap_nv(
+        builder_emit_par_bool(b13, r0, #or, false, [], [pb4_h1, pb4_h2], bool_f, sp),
+        b13,
+    );
+    // pf1: `#parFork` audited normally (`#always`), pf2: `#parFork` forced `#inline` by `hint_inline_nodes`.
+    (b15, pf1_a, _) = add_const_branch(b14, #parForkBranch, false);
+    (b16, pf1_b, _) = add_const_branch(b15, #parForkBranch, false);
+    spec1 = ParForkEmitSpec(
+        join_mode: #all,
+        fork_mode: #always,
+        spec_arm_mask: 0,
+        guard: #none,
+        forwarded_inputs: [],
+        branches: [pf1_a, pf1_b],
+        branch_quanta: [q_h, q_h],
+        out_facts: [int_f, int_f],
+        spec_mem_headroom_pct: 0,
+        cryptosafe: false,
+    );
+    (b17, _, pf1_outs) = unwrap_nvs(builder_emit_par_fork(b16, r0, spec1, sp), b16);
+    (b18, pf2_a, _) = add_const_branch(b17, #parForkBranch, false);
+    (b19, pf2_b, _) = add_const_branch(b18, #parForkBranch, false);
+    spec2 = spec1 with { branches = [pf2_a, pf2_b] };
+    (b20, n_pf2, _) = unwrap_nvs(builder_emit_par_fork(b19, r0, spec2, sp), b19);
+    b21 = unwrap_b(builder_set_region_results(b20, r0, [get_int(pf1_outs, 0, -1)]), b20);
+    // Function 1 (`cryptosafe_regions`): pb5 (`#and`, `full_scan = false`) -> forced `#inline`.
+    (b22, _, r_cs, _) = unwrap_fn(builder_begin_function(b21, sym_id(2), [], true, sp), b21);
+    (b23, pb5_a, _) = add_const_branch(b22, #parBoolBranch, true);
+    (b24, pb5_b, _) = add_const_branch(b23, #parBoolBranch, true);
+    (b25, _, pb5_v) = unwrap_nv(
+        builder_emit_par_bool(b24, r_cs, #and, false, [], [pb5_a, pb5_b], bool_f, sp),
+        b24,
+    );
+    m = builder_finish(unwrap_b(builder_set_region_results(b25, r_cs, [pb5_v]), b25));
+    ov: Map(int, PlanWorkQuantum) = Map()
+        .set(pb1_h2, q_h)
+        .set(pb2_h1, q_h)
+        .set(pb2_h2, q_h)
+        .set(pb3_h1, q_h)
+        .set(pb3_h2, q_h)
+        .set(pb4_h1, q_h)
+        .set(pb4_h2, q_h)
+        .set(pb5_a, q_h)
+        .set(pb5_b, q_h)
+        .set(pf1_a, q_h)
+        .set(pf1_b, q_h)
+        .set(pf2_a, q_h)
+        .set(pf2_b, q_h);
+    rc: Map(int, QuantumCostHint) = Map().set(pb1_v1, #workSpan(45, 60, 45, 0, false));
+    cfg = pf_default_config() with {
+        work_overrides = ov,
+        hint_inline_nodes = Map().set(n_pb4, true).set(n_pf2, true),
+        cryptosafe_regions = Map().set(r_cs, true),
+    };
+    match plan_module_par_forks_with_costs(m, cfg, rc) {
+        #invalidTarget(_) -> false,
+        #invalidZir(_) -> false,
+        #invalidDagInput(_) -> false,
+        rep -> {
+            saw_and = loop i {
+                initial .ok = false;
+                while i < rep.decisions.len && !ok;
+                d = rep.decisions[i];
+                ok' = d.has_par_bool_filter && d.join_mode == #cancelOnFalse && d.fork_mode == #always;
+            }.ok;
+            saw_or = loop i {
+                initial .ok = false;
+                while i < rep.decisions.len && !ok;
+                d = rep.decisions[i];
+                ok' = d.has_par_bool_filter && d.join_mode == #cancelOnTrue && d.fork_mode == #always;
+            }.ok;
+            saw_pf_alw = loop i {
+                initial .ok = false;
+                while i < rep.decisions.len && !ok;
+                d = rep.decisions[i];
+                ok' = !d.has_par_bool_filter && d.join_mode == #all && d.fork_mode == #always;
+            }.ok;
+            saw_pf_inl = loop i {
+                initial .ok = false;
+                while i < rep.decisions.len && !ok;
+                d = rep.decisions[i];
+                ok' = d.node == n_pf2 && d.fork_mode == #inline;
+            }.ok;
+            rep.par_bool_analyzed == 5
+                && rep.par_bool_parallel == 2
+                && rep.par_bool_inlined_operands >= 7
+                && rep.par_fork_audited == 2
+                && saw_and
+                && saw_or
+                && saw_pf_alw
+                && saw_pf_inl
+        },
+    }
+}
+
+/// Covers `estimate_cond_quantum` (`#regionParam`, `#constVal`, `#apply(#direct)`, `#apply(#indirect)`,
+/// `#theta`), `cond_work_overrides`, and all 6 arms of `plan_gamma_spec_site`.
+test_par_fork_gamma_spec_admit_and_all_rejects() -> bool {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    q_h = wq_constant(45, 60, 0);
+    b0 = builder_new();
+    // Helper function `f_cond` returning `bool` (overridden heavy so direct-call condition admits!).
+    (b1, f_cond, r_cond, _) = unwrap_fn(builder_begin_function(b0, sym_id(10), [], false, sp), b0);
+    (b2, _, bc_v) = unwrap_nv(builder_emit_const(b1, r_cond, #bool(true), bool_f, sp), b1);
+    b3 = unwrap_b(builder_set_region_results(b2, r_cond, [bc_v]), b2);
+    // Function 0: exercises every `estimate_cond_quantum` producer & gamma reject/admit arm.
+    (b4, _, r0, p0) = unwrap_fn(
+        builder_begin_function(b3, sym_id(11), [param_spec_new(bool_f)], true, sp),
+        b3,
+    );
+    p_bool = get_int(p0, 0, -1);
+    // 1. Predicate = `#regionParam` -> `wq_zero()` -> `#conditionBelowQuantum`.
+    (b5, _, g1_a, g1_b, _) = emit_gamma2(b4, r0, p_bool);
+    // 2. Predicate = `#constVal` -> `wq_constant(1, 2, 0)` -> `#conditionBelowQuantum`.
+    (b6, _, c_true) = unwrap_nv(builder_emit_const(b5, r0, #bool(true), bool_f, sp), b5);
+    (b7, _, g2_a, g2_b, _) = emit_gamma2(b6, r0, c_true);
+    // 3. Predicate = `#apply(#indirect)` -> `wq_constant(1, 2, 0)` -> `#conditionBelowQuantum`.
+    (b8, lbody, _) = unwrap_reg(builder_create_region(b7, #lambda, []), b7);
+    (b9, _, lret) = unwrap_nv(builder_emit_const(b8, lbody, #bool(true), bool_f, sp), b8);
+    b10 = unwrap_b(builder_set_region_results(b9, lbody, [lret]), b9);
+    (b11, _, lam_v) = unwrap_nv(
+        builder_emit_lambda(b10, r0, lbody, 0, 1, [], edge_fact_typed(#func([], [#bool])), sp),
+        b10,
+    );
+    (b12, _, ind_o) = unwrap_nvs(builder_emit_apply(b11, r0, #indirect, [lam_v], [bool_f], sp), b11);
+    (b13, _, g3_a, g3_b, _) = emit_gamma2(b12, r0, get_int(ind_o, 0, -1));
+    // 4. Predicate = `#apply(#direct(f_cond))` -> heavy `region_quanta[r_cond]` -> ADMITTED!
+    (b14, _, dir_o) = unwrap_nvs(builder_emit_apply(b13, r0, #direct(f_cond), [], [bool_f], sp), b13);
+    (b15, _, g4_a, g4_b, _) = emit_gamma2(b14, r0, get_int(dir_o, 0, -1));
+    // 5. Predicate = `#theta(tbody)` -> super-constant quantum >= 30 -> ADMITTED (`#guarded`)!
+    (b16, tb, tps) = unwrap_reg(builder_create_region(b15, #thetaBody, [param_spec_new(bool_f)]), b15);
+    (b17, _, tcf) = unwrap_nv(builder_emit_const(b16, tb, #bool(false), bool_f, sp), b16);
+    b18 = unwrap_b(builder_set_region_results(b17, tb, [tcf, get_int(tps, 0, -1)]), b17);
+    (b19, _, th_o) = unwrap_nvs(builder_emit_theta(b18, r0, tb, [c_true], [bool_f], sp), b18);
+    (b20, _, g5_a, g5_b, _) = emit_gamma2(b19, r0, get_int(th_o, 0, -1));
+    // 6. `cond_work_overrides` heavy + heavy arms -> ADMITTED!
+    (b21, n_g6, g6_a, g6_b, _) = emit_gamma2(b20, r0, c_true);
+    // 7. `cond_work_overrides` heavy + cheap arms -> `#noEligibleArm`!
+    (b22, n_g7, _, _, _) = emit_gamma2(b21, r0, c_true);
+    // 8. 3-arm gamma (`max_spec_arms == 2`) -> `#armCountOutOfRange`!
+    (b23, g8_a, _) = add_const_branch(b22, #gammaBranch, false);
+    (b24, g8_b, _) = add_const_branch(b23, #gammaBranch, false);
+    (b25, g8_c, _) = add_const_branch(b24, #gammaBranch, false);
+    (b26, _, _) = unwrap_nvs(builder_emit_gamma(b25, r0, c_true, [], [g8_a, g8_b, g8_c], [int_f], sp), b25);
+    // 9. `hint_inline_nodes` -> `#disabledOrUnsupported`!
+    (b27, n_g9, _, _, g9_out) = emit_gamma2(b26, r0, c_true);
+    b28 = unwrap_b(builder_set_region_results(b27, r0, [g9_out]), b27);
+    // 10. Function 1 inside `cryptosafe_regions` -> `#forbiddenUnderCryptosafe`!
+    (b29, _, r_cs, _) = unwrap_fn(builder_begin_function(b28, sym_id(12), [], true, sp), b28);
+    (b30, _, c_cs) = unwrap_nv(builder_emit_const(b29, r_cs, #bool(true), bool_f, sp), b29);
+    (b31, _, _, _, cs_out) = emit_gamma2(b30, r_cs, c_cs);
+    m = builder_finish(unwrap_b(builder_set_region_results(b31, r_cs, [cs_out]), b31));
+    ov: Map(int, PlanWorkQuantum) = Map()
+        .set(r_cond, q_h)
+        .set(g1_a, q_h)
+        .set(g1_b, q_h)
+        .set(g2_a, q_h)
+        .set(g2_b, q_h)
+        .set(g3_a, q_h)
+        .set(g3_b, q_h)
+        .set(g4_a, q_h)
+        .set(g4_b, q_h)
+        .set(g5_a, q_h)
+        .set(g5_b, q_h)
+        .set(g6_a, q_h)
+        .set(g6_b, q_h);
+    cfg = pf_default_config() with {
+        work_overrides = ov,
+        cond_work_overrides = Map().set(n_g6, q_h).set(n_g7, q_h),
+        hint_inline_nodes = Map().set(n_g9, true),
+        cryptosafe_regions = Map().set(r_cs, true),
+    };
+    match plan_module_par_forks(m, cfg) {
+        #invalidTarget(_) -> false,
+        #invalidZir(_) -> false,
+        #invalidDagInput(_) -> false,
+        rep -> {
+            has_rej = (
+                want: #disabledOrUnsupported
+                    | #forbiddenUnderCryptosafe
+                    | #armCountOutOfRange
+                    | #conditionBelowQuantum
+                    | #noEligibleArm,
+            ) -> loop i {
+                initial .hit = false;
+                while i < rep.decisions.len && !hit;
+                d = rep.decisions[i];
+                hit' = d.has_spec_reject && d.spec_reject == want;
+            }.hit;
+            rep.spec_select_admitted == 3
+                && rep.spec_select_rejected == 7
+                && has_rej(#disabledOrUnsupported)
+                && has_rej(#forbiddenUnderCryptosafe)
+                && has_rej(#armCountOutOfRange)
+                && has_rej(#conditionBelowQuantum)
+                && has_rej(#noEligibleArm)
+        },
+    }
+}
