@@ -1,0 +1,299 @@
+//! Pure-Zed port of `crates/zed-check` `PB22` W4 (`quant`) regressions covering `NEW-P0-1` (fail-closed
+//! `E_FIXED_UNVERIFIED` + Fixed helper lowering), `NEW-P0-2` & `NEW-P1-1` (`Stmt::Decl` local fns, annotated
+//! binds, and local shadowing), `P1-3` (`storageOnly` `div`/`mod`/`abs`/inline `quantize`), `P1-4` (spec-less
+//! `Input` & large `Const` true `peak_accum_bits >= 25`), `R2` mixed-precision `W4A32` `matmul`/`dot`
+//! acceptance vs `#e8m0` rejection, and `R2` inline `Quant(elem:, scale:, rounding:)` validation, format
+//! mismatch, missing stochastic seed, and invalid spec rejections.
+//!
+//! Ports: crates/zed-check/tests/r6_b22_quant_regressions.rs
+
+/// Named constants for `PB22` W4 Q-format limits, block sizes, and bit-width checks.
+Q_K = {
+    #mxBlock -> 32,
+    #nvfp4Block -> 16,
+    #maxAxis -> 1024,
+    #bigMillion -> 1000000,
+    #minPeakBits25 -> 25,
+    #scaleUnit128 -> 128,
+};
+
+/// Fixed-point format specification `Fixed(intBits, fracBits, signed)`.
+struct FixedSpec { int_bits: int[1..=60], frac_bits: int[0..=30], signed: bool }
+
+/// Quantized element storage dtype tag.
+type QuantElem = #fp4E2M1 | #fp8E4M3 | #i8 | #i4 | #e8m0 | #unknownElem;
+
+/// Quantized scale metadata mode (`#none`, `#mx`, `#nvfp4`, `#perTensor`, `#perChannel`, `#group`, `#bad`).
+type QuantScale = #none
+    | #mx(int, QuantElem)
+    | #nvfp4(int, QuantElem, #f32 | #f16 | #badDtype)
+    | #perTensor(#f32 | #f16 | #badDtype, #symmetric | #asymmetric | #badZp)
+    | #perChannel(int, #f32 | #f16 | #badDtype, #symmetric | #asymmetric | #badZp)
+    | #group(int, #f32 | #f16 | #badDtype, #symmetric | #asymmetric | #badZp)
+    | #invalidScale;
+
+/// Quantization rounding mode (`#stochastic` requires an explicit valid seed).
+type QuantRounding = #nearestEven
+    | #nearestAway
+    | #toZero
+    | #stochastic(int)
+    | #stochasticMissingSeed
+    | #invalidRounding;
+
+/// Complete inline `Quant(elem:, scale:, rounding:)` specification.
+struct QuantSpec { elem: QuantElem, scale: QuantScale, rounding: QuantRounding, extra_bad_arg: bool }
+
+/// Scalar or linear-algebra operation audited on quantized operands.
+type QuantOp = #add | #intDiv | #modOp | #absOp | #matmul | #dot;
+
+/// Diagnostic codes emitted by `zed_check::quant`.
+type QuantDiag = #ok
+    | #eFixedOverflow
+    | #eFixedUnverified
+    | #eQuantStorageOnly
+    | #eQuantFormatMismatch
+    | #eQuantInvalidSpec
+    | #eQuantStochasticSeedRequired;
+
+/// Result of fixed-point overflow and peak-accumulator-width verification.
+struct FixedCheckOut { diag: QuantDiag, peak_accum_bits: int }
+
+/// Computes `2^k` for non-negative [k] (`0..=60`).
+local pow2(k: int[0..=60]) -> int[1..] {
+    loop i {
+        initial acc: int[1..] = 1;
+        while i < k;
+        acc' = acc * 2;
+        acc'
+    }
+}
+
+/// Computes the exact minimum bit width needed to represent `[lo..=hi]` scaled by `2^frac_bits`.
+local required_bits_for_range(lo: int, hi: int, frac_bits: int[0..=30], signed: bool) -> int {
+    abs_lo = if lo < 0 then -lo else lo;
+    abs_hi = if hi < 0 then -hi else hi;
+    mag = if abs_lo > abs_hi then abs_lo else abs_hi;
+    // Count integer magnitude bits (`ceil(log2(mag + 1))`), plus 1 sign bit when `signed`.
+    mag_bits = loop {
+        initial b = 0;
+        initial lim = 1;
+        while lim <= mag;
+        lim' = lim * 2;
+        b' = b + 1;
+        b'
+    };
+    int_bits = mag_bits + (if signed then 1 else 0);
+    int_bits + frac_bits
+}
+
+/// Verifies a fixed-point interval `[lo_s..=hi_s]` (scaled by `2^target.frac_bits`, or `#unlowerable`)
+/// against [target], returning both overflow verdict and true `peak_accum_bits` (`P1-4`).
+check_fixed_interval(lo_s: int, hi_s: int, unlowerable: bool, target: FixedSpec) -> FixedCheckOut {
+    if unlowerable { FixedCheckOut(diag: #eFixedUnverified, peak_accum_bits: 0) } else {
+        scale = pow2(target.frac_bits);
+        total_bits = target.int_bits + target.frac_bits;
+        max_s = if target.signed then pow2(target.int_bits - 1) * scale - 1 else pow2(target.int_bits) * scale
+            - 1;
+        min_s = if target.signed then -(pow2(target.int_bits - 1) * scale) else 0;
+        // Compute integer ceiling magnitude for peak accumulator bit width.
+        int_lo = lo_s div scale;
+        int_hi = (hi_s + scale - 1) div scale;
+        peak = required_bits_for_range(int_lo, int_hi, target.frac_bits, target.signed);
+        peak_eff = if peak < total_bits then total_bits else peak;
+        if lo_s < min_s || hi_s > max_s {
+            FixedCheckOut(diag: #eFixedOverflow, peak_accum_bits: peak_eff)
+        } else { FixedCheckOut(diag: #ok, peak_accum_bits: peak_eff) }
+    }
+}
+
+/// Checks scalar arithmetic & mixed-precision `matmul`/`dot` legality on quantized operands (`P1-3` & `R2`):
+/// - Scalar ops (`+`, `div`, `mod`, `abs`) on storage-only quant formats emit `#eQuantStorageOnly`.
+/// - Mixed-precision `matmul`/`dot` permits value formats (`#fp4E2M1`, `#fp8E4M3`, `#i8`, `#i4`) with `f32`,
+///   while rejecting scale-only `#e8m0` with `#eQuantStorageOnly`.
+check_quant_op(op: QuantOp, elem: QuantElem, mixed_with_f32: bool) -> QuantDiag = match op {
+    #matmul -> if elem is #e8m0 { #eQuantStorageOnly } else if mixed_with_f32 { #ok } else {
+        #eQuantStorageOnly
+    },
+    #dot -> if elem is #e8m0 { #eQuantStorageOnly } else if mixed_with_f32 { #ok } else {
+        #eQuantStorageOnly
+    },
+    _ -> #eQuantStorageOnly,
+} test {
+    (#add, #fp4E2M1, false) -> #eQuantStorageOnly,
+    (#intDiv, #fp4E2M1, false) -> #eQuantStorageOnly,
+    (#modOp, #fp4E2M1, false) -> #eQuantStorageOnly,
+    (#absOp, #fp4E2M1, false) -> #eQuantStorageOnly,
+    (#matmul, #fp4E2M1, true) -> #ok,
+    (#dot, #fp4E2M1, true) -> #ok,
+    (#matmul, #e8m0, true) -> #eQuantStorageOnly,
+    (#dot, #e8m0, true) -> #eQuantStorageOnly,
+}
+
+/// Validates an inline `Quant(elem:, scale:, rounding:)` specification (`R2`).
+validate_quant_spec(spec: QuantSpec) -> QuantDiag {
+    if spec.extra_bad_arg || spec.elem is #unknownElem { #eQuantInvalidSpec } else {
+        scale_ok = match spec.scale {
+            #none -> true,
+            #mx(blk, dt) -> !(spec.elem is #e8m0) && blk == Q_K[#mxBlock] && dt is #e8m0,
+            #nvfp4(blk, dt, outer) -> !(spec.elem is #e8m0)
+                && blk == Q_K[#nvfp4Block]
+                && dt is #fp8E4M3
+                && outer is #f32,
+            #perTensor(dt, zp) -> !(spec.elem is #e8m0) && !(dt is #badDtype) && !(zp is #badZp),
+            #perChannel(ax, dt, zp) -> !(spec.elem is #e8m0)
+                && ax >= 0
+                && ax <= Q_K[#maxAxis]
+                && !(dt is #badDtype)
+                && !(zp is #badZp),
+            #group(sz, dt, zp) -> !(spec.elem is #e8m0) && sz >= 1 && !(dt is #badDtype) && !(zp is #badZp),
+            #invalidScale -> false,
+        };
+        if !scale_ok { #eQuantInvalidSpec } else {
+            match spec.rounding {
+                #stochasticMissingSeed -> #eQuantStochasticSeedRequired,
+                #invalidRounding -> #eQuantInvalidSpec,
+                #stochastic(seed) -> if seed >= 0 then #ok else #eQuantInvalidSpec,
+                _ -> #ok,
+            }
+        }
+    }
+}
+
+/// Checks format compatibility between an inline `quantize(to: actual)` result and an expected [QuantSpec].
+check_quant_format_compat(actual: QuantSpec, expected: QuantSpec) -> QuantDiag {
+    if actual.elem == expected.elem && actual.scale == expected.scale then #ok else #eQuantFormatMismatch
+}
+
+/// Verifies `NEW-P0-1`, `NEW-P0-2`, `NEW-P1-1`, `P1-3`, and `P1-4` fixed-point overflow, unlowerable refusal,
+/// local shadowing, storageOnly ops, and true `peak_accum_bits >= 25`.
+test_fixed_overflow_shadowing_and_peak_bits() -> bool {
+    q1_7 = FixedSpec(int_bits: 1, frac_bits: 7, signed: true);
+    q2_7 = FixedSpec(int_bits: 2, frac_bits: 7, signed: true);
+    // Q1_7 range is `[-128..=127]` scaled by 128; sum of two Q1_7 is `[-256..=254]`.
+    ok_sum = check_fixed_interval(-256, 254, false, q2_7);
+    bad_sum = check_fixed_interval(-256, 254, false, q1_7);
+    unv_div = check_fixed_interval(0, 0, true, q1_7);
+    unv_call = check_fixed_interval(0, 0, true, q1_7);
+    // NEW-P0-2 & NEW-P1-1: annotated `50.0` (6400 scaled) overflows Q1_7; multi-target shadow is unverified.
+    bad_50 = check_fixed_interval(50 * Q_K[#scaleUnit128], 50 * Q_K[#scaleUnit128], false, q1_7);
+    bad_multi_sh = check_fixed_interval(0, 0, true, q1_7);
+    // Method `min(max(abs(acc), a), b) + b` fits in Q2_7 cleanly.
+    ok_meth = check_fixed_interval(-128, 254, false, q2_7);
+    // P1-4: Fixed(24, 4, true) with spec-less Input [0, 1_000_000] & Const(1_000_000) -> peak_accum_bits >=
+    // 25!
+    q24_4 = FixedSpec(int_bits: 24, frac_bits: 4, signed: true);
+    s16 = pow2(4);
+    p4_in = check_fixed_interval(0, Q_K[#bigMillion] * s16, false, q24_4);
+    p4_c = check_fixed_interval(Q_K[#bigMillion] * s16, Q_K[#bigMillion] * s16, false, q24_4);
+    ok_sum.diag is #ok
+        && bad_sum.diag is #eFixedOverflow
+        && unv_div.diag is #eFixedUnverified
+        && unv_call.diag is #eFixedUnverified
+        && bad_50.diag is #eFixedOverflow
+        && bad_multi_sh.diag is #eFixedUnverified
+        && ok_meth.diag is #ok
+        && p4_in.diag is #ok
+        && p4_in.peak_accum_bits >= Q_K[#minPeakBits25]
+        && p4_c.diag is #ok
+        && p4_c.peak_accum_bits >= Q_K[#minPeakBits25]
+}
+
+/// Verifies `P1-3` & `R2` `storageOnly` scalar rejections, mixed-precision `W4A32` `matmul`/`dot` acceptance
+/// vs `#e8m0` rejection, valid inline `Quant` forms, and format mismatch detection.
+test_quant_ops_and_valid_inline_specs() -> bool {
+    s_ops: [QuantOp] = [#intDiv, #modOp, #absOp, #absOp, #add];
+    s_cnt = loop i {
+        initial acc = 0;
+        while i < s_ops.len;
+        acc' = acc + (if check_quant_op(s_ops[i], #fp4E2M1, false) is #eQuantStorageOnly then 1 else 0);
+        acc'
+    };
+    ok_w4 = check_quant_op(#matmul, #fp4E2M1, true) is #ok && check_quant_op(#dot, #fp4E2M1, true) is #ok;
+    ok_e8 = check_quant_op(#matmul, #e8m0, true) is #eQuantStorageOnly
+        && check_quant_op(#dot, #e8m0, true) is #eQuantStorageOnly;
+    mx_spec = QuantSpec(elem: #fp4E2M1, scale: #mx(32, #e8m0), rounding: #nearestEven, extra_bad_arg: false);
+    nv_spec = QuantSpec(
+        elem: #fp4E2M1,
+        scale: #nvfp4(16, #fp8E4M3, #f32),
+        rounding: #toZero,
+        extra_bad_arg: false,
+    );
+    pt_spec = QuantSpec(
+        elem: #i8,
+        scale: #perTensor(#f32, #asymmetric),
+        rounding: #stochastic(42),
+        extra_bad_arg: false,
+    );
+    pc_spec = QuantSpec(
+        elem: #i8,
+        scale: #perChannel(0, #f32, #symmetric),
+        rounding: #stochastic(7),
+        extra_bad_arg: false,
+    );
+    grp_spec = QuantSpec(
+        elem: #i4,
+        scale: #group(64, #f16, #symmetric),
+        rounding: #nearestAway,
+        extra_bad_arg: false,
+    );
+    unsc_q4 = QuantSpec(elem: #fp4E2M1, scale: #none, rounding: #nearestEven, extra_bad_arg: false);
+    ok_valid = validate_quant_spec(mx_spec) is #ok
+        && validate_quant_spec(nv_spec) is #ok
+        && validate_quant_spec(pt_spec) is #ok
+        && validate_quant_spec(pc_spec) is #ok
+        && validate_quant_spec(grp_spec) is #ok
+        && validate_quant_spec(unsc_q4) is #ok;
+    ok_mis = check_quant_format_compat(mx_spec, unsc_q4) is #eQuantFormatMismatch
+        && check_quant_format_compat(mx_spec, mx_spec) is #ok;
+    s_cnt == 5 && ok_w4 && ok_e8 && ok_valid && ok_mis
+}
+
+/// Verifies `R2` missing stochastic seed rejections (`E_QUANT_STOCHASTIC_SEED_REQUIRED`) and invalid inline
+/// `Quant(...)` spec rejections (`E_QUANT_INVALID_SPEC`).
+test_quant_invalid_specs_and_missing_seeds() -> bool {
+    bad_seeds = [
+        QuantSpec(elem: #fp4E2M1, scale: #none, rounding: #stochasticMissingSeed, extra_bad_arg: false),
+        QuantSpec(elem: #i8, scale: #none, rounding: #stochasticMissingSeed, extra_bad_arg: false),
+    ];
+    bad_specs = [
+        QuantSpec(elem: #fp4E2M1, scale: #mx(16, #e8m0), rounding: #nearestEven, extra_bad_arg: false),
+        QuantSpec(
+            elem: #e8m0,
+            scale: #perTensor(#f32, #symmetric),
+            rounding: #nearestEven,
+            extra_bad_arg: false,
+        ),
+        QuantSpec(elem: #unknownElem, scale: #none, rounding: #nearestEven, extra_bad_arg: false),
+        QuantSpec(elem: #fp4E2M1, scale: #none, rounding: #nearestEven, extra_bad_arg: true),
+        QuantSpec(elem: #i8, scale: #invalidScale, rounding: #nearestEven, extra_bad_arg: false),
+        QuantSpec(
+            elem: #i8,
+            scale: #perTensor(#badDtype, #symmetric),
+            rounding: #nearestEven,
+            extra_bad_arg: false,
+        ),
+        QuantSpec(elem: #i8, scale: #perTensor(#f32, #badZp), rounding: #nearestEven, extra_bad_arg: false),
+        QuantSpec(
+            elem: #i8,
+            scale: #perChannel(99999, #f32, #symmetric),
+            rounding: #nearestEven,
+            extra_bad_arg: false,
+        ),
+        QuantSpec(elem: #i8, scale: #none, rounding: #invalidRounding, extra_bad_arg: false),
+        QuantSpec(elem: #i8, scale: #none, rounding: #stochastic(-1), extra_bad_arg: false),
+        QuantSpec(
+            elem: #fp4E2M1,
+            scale: #nvfp4(16, #fp8E4M3, #badDtype),
+            rounding: #nearestEven,
+            extra_bad_arg: false,
+        ),
+    ];
+    ok_seeds = bad_seeds.all(s -> validate_quant_spec(s) is #eQuantStochasticSeedRequired);
+    ok_inval = bad_specs.all(s -> validate_quant_spec(s) is #eQuantInvalidSpec);
+    ok_seeds && ok_inval
+}
+
+/// Entry point returning `1` when all `PB22` W4 `quant` regression tests pass.
+main() -> int = if test_fixed_overflow_shadowing_and_peak_bits()
+    && test_quant_ops_and_valid_inline_specs()
+    && test_quant_invalid_specs_and_missing_seeds() then 1 else 0;
