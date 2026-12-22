@@ -1,14 +1,28 @@
 //! Collection constructor and method lowering helpers (`PortCaps = []`) for `lower_rt.zed`.
 
+import bytes_util.{gi};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.expr.{ExprIndex};
+import syntax.ast.ids.{ExprId};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import stage1_driver.const_map.{resolve_const_map_index_key};
 import stage1_driver.ir_build.{irb_const_i64, irb_load_i64, irb_store_i64};
-import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, s1_map_key_kind, val_type_of};
-import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_box.{
+    box_val_to_word,
+    coerce_and_box_word,
+    coerce_val_to_type,
+    emit_rt_call,
+    emit_rt_call_word,
+    s1_map_key_kind,
+    val_type_of,
+};
+import stage1_driver.lower_frames.{DisplayElemsFrame, Emit, LowerRo, LowerVal, Machine};
 import stage1_driver.lower_builtins_ext.{try_lower_any_field};
 import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_str_surface_prop};
-import stage1_driver.lower_util.{expect_int_vreg};
-import stage1_driver.s1_types.{S1Type};
-import stage1_driver.types.{CompileErr, err_check};
-import stage1_driver.rc_meta.{RC_LAYOUT};
+import stage1_driver.lower_util.{expect_int_vreg, pop_val};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+import stage1_driver.rc_meta.{RC_LAYOUT, s1_type_word_is_rc};
 
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.
 local refine_any_coll(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty {
@@ -126,6 +140,31 @@ lower_arr_slice_or_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
             (em2, #arr(rv, r_ety, -1))
         },
     }
+} else if (method == "any" || method == "all" || method == "find" || method == "flatMap") && avs.len == 1 {
+    match box_val_to_word(fn_cnt, em, avs[0]) {
+        #err(e) -> #err(e),
+        (em1, cw) -> if method == "any" || method == "all" {
+            rt_nm = if method == "any" then "s1_arr_any" else "s1_arr_all";
+            (em2, bv) = emit_rt_call(fn_cnt, em1, rt_nm, [ptr, cw]);
+            (em2, #val(bv, #bool))
+        } else if method == "flatMap" {
+            out_ety = match val_type_of(avs[0]) {
+                #fn(_, rt) -> match rt { #array(e) -> e, _ -> #any },
+                _ -> #any,
+            };
+            (em2, np) = emit_rt_call(fn_cnt, em1, "s1_arr_flat_map", [ptr, cw]);
+            (em2, #arr(np, out_ety, -1))
+        } else {
+            (b1, t_none) = irb_const_i64(em1.b, atom_tag_id("none"));
+            (em2, tv, pv) = emit_rt_call_word(
+                fn_cnt,
+                Emit(b: b1, exts: em1.exts),
+                "s1_arr_find",
+                [ptr, cw, t_none],
+            );
+            (em2, #tagged(tv, pv, s1_union_merge(ety, #atom("none"))))
+        },
+    }
 } else {
     match try_lower_arr_hof_method(fn_cnt, em, ptr, ety, method, avs) {
         #notHofMethod -> err_check("unknown array method `" ++ method ++ "`"),
@@ -135,6 +174,7 @@ lower_arr_slice_or_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
 
 /// Lowers `Map(K, V)` `contains` and `remove` single-key lookups.
 lower_map_contains_or_remove(
+    mod_env: ModuleEnv,
     fn_cnt: int,
     em: Emit,
     ptr: int,
@@ -147,7 +187,7 @@ lower_map_contains_or_remove(
 } else {
     kv = avs[0];
     kty2 = refine_any_coll(kty, val_type_of(kv));
-    match box_val_to_word(fn_cnt, em, kv) {
+    match coerce_and_box_word(mod_env, em, kv, kty2) {
         #err(e) -> #err(e),
         (em1, kw) -> {
             (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty2));
@@ -158,30 +198,228 @@ lower_map_contains_or_remove(
     }
 };
 
-/// Projects a builtin property [fnm] on a non-aggregate runtime value [ptr] of type [ty].
-finish_val_prop(fn_cnt: int, em: Emit, ptr: int, ty: S1Type, fnm: Utf8String) -> (Emit, LowerVal)
-    | CompileErr = match ty {
-    #str -> try_lower_str_surface_prop(fn_cnt, em, ptr, fnm),
-    #bytes -> if fnm == "len" {
-        (b1, len_v) = irb_load_i64(em.b, ptr, 0);
-        (Emit(b: b1, exts: em.exts), #val(len_v, #int))
-    } else { err_check("unknown bytes property `" ++ fnm ++ "`") },
-    #map(_, _) -> if fnm == "len" || fnm == "card" {
-        (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
-        (em1, #val(n, #int))
-    } else if fnm == "domain" { try_lower_any_field(fn_cnt, em, ptr, fnm) } else {
-        err_check("unknown Map property `" ++ fnm ++ "`")
+/// Returns the flattened constant-map lookup key for [ix] when unshadowed, else `""`.
+const_map_index_key(ro: LowerRo, env: Map(Utf8String, LowerVal), ix: ExprIndex) -> Utf8String {
+    rnm = match arena_expr(ro.arena, ix.receiver) {
+        #name(msym) -> interner_resolve_or_empty(ro.it, msym),
+        _ -> "",
+    };
+    resolve_const_map_index_key(
+        ro.arena,
+        ro.it,
+        ro.mod_env.consts,
+        ro.mod_env.str_consts,
+        ro.mod_env.f64_consts,
+        rnm == "" || env.contains(rnm),
+        ix.receiver,
+        ix.index,
+    )
+}
+
+/// Completes `#mutMethodDone(base)` by updating lexical `env` and active loop `primed` state.
+step_mut_method_done(ro: LowerRo, m: Machine, base: Utf8String) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> {
+        shape_idx = if m.st.in_loop {
+            loop k {
+                initial .found = -1;
+                while k < m.st.loop_vars.len && found < 0;
+                if m.st.loop_vars[k] == base {
+                    found' = k;
+                };
+            }.found
+        } else { -1 };
+        want_opt: S1Type | #none = if shape_idx >= 0 && shape_idx < m.st.loop_shapes.len {
+            val_type_of(m.st.loop_shapes[shape_idx])
+        } else if base != "" {
+            match m.st.env.get(base) {
+                #notFound -> #none,
+                prev -> {
+                    pt = val_type_of(prev);
+                    if match lv { #tagged(_, _, _) -> !s1_type_is_tagged(pt), _ -> false } then pt else #none
+                },
+            }
+        } else { #none };
+        coerced = match want_opt {
+            #none -> (Emit(b: m.st.b, exts: m.st.exts), lv),
+            wty -> coerce_val_to_type(ro.mod_env, Emit(b: m.st.b, exts: m.st.exts), lv, wty),
+        };
+        match coerced {
+            #err(e) -> #err(e),
+            (em1, cv) -> {
+                st0 = m.st with { b = em1.b, exts = em1.exts };
+                st1 = if base != "" { st0 with { env = st0.env.set(base, cv) } } else { st0 };
+                st2 = if shape_idx >= 0 {
+                    st1 with {
+                        primed = st1.primed.set(base, cv),
+                        primed_written = st1.primed_written.insert(base),
+                    }
+                } else { st1 };
+                m with { st = st2, vals = vs.push(#void) }
+            },
+        }
     },
-    #set(_) -> if fnm == "len" || fnm == "card" {
-        (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
-        (em1, #val(n, #int))
-    } else { err_check("unknown Set property `" ++ fnm ++ "`") },
-    #mainArgs -> if fnm == "args" || fnm == "stdin" {
-        (em1, ap) = emit_rt_call(fn_cnt, em, if fnm == "args" then "s1_argv_get" else "s1_stdin_lines", []);
-        (em1, #arr(ap, #str, -1))
-    } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
-    #any -> try_lower_any_field(fn_cnt, em, ptr, fnm),
-    _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" || fnm == "len" {
-        try_lower_any_field(fn_cnt, em, ptr, fnm)
-    } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
 };
+
+/// Advances one `#displayElems(df)` worklist frame.
+step_display_elems(ro: LowerRo, m: Machine, df: DisplayElemsFrame) -> Machine | CompileErr = if df.idx
+    >= df.keys.len {
+    match finish_display_lit(
+        ro.mod_env,
+        Emit(b: m.st.b, exts: m.st.exts),
+        df.is_map,
+        df.acc_keys,
+        df.acc_vals,
+    ) {
+        #err(e) -> #err(e),
+        (em2, dv) -> m with { st = m.st with { b = em2.b, exts = em2.exts }, vals = m.vals.push(dv) },
+    }
+} else {
+    eid = if df.eval_val then gi(df.vals, df.idx, -1) else gi(df.keys, df.idx, -1);
+    m with { frames = m.frames.push(#displayPush(df)).push(#eval(eid, false)) }
+};
+
+/// Consumes one evaluated key or value for `#displayPush(df)`.
+step_display_push(m: Machine, df: DisplayElemsFrame) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> {
+        df2 = if df.is_map && !df.eval_val {
+            df with { eval_val = true, acc_keys = df.acc_keys.push(lv) }
+        } else if df.is_map {
+            df with { idx = df.idx + 1, eval_val = false, acc_vals = df.acc_vals.push(lv) }
+        } else { df with { idx = df.idx + 1, acc_keys = df.acc_keys.push(lv) } };
+        m with { vals = vs, frames = m.frames.push(#displayElems(df2)) }
+    },
+};
+
+/// Builds a populated persistent `Map(K, V)` or `Set(T)` from evaluated display elements.
+finish_display_lit(
+    mod_env: ModuleEnv,
+    em: Emit,
+    is_map: bool,
+    acc_keys: [LowerVal],
+    acc_vals: [LowerVal],
+) -> (Emit, LowerVal) | CompileErr {
+    fn_cnt = mod_env.fns.len;
+    (em0, mp0) = emit_rt_call(fn_cnt, em, "s1_map_new", []);
+    if acc_keys.len > 0 {
+        kty = loop j {
+            initial .kt = val_type_of(acc_keys[0]);
+            while j < acc_keys.len;
+            kt' = s1_union_merge(kt, val_type_of(acc_keys[j]));
+        }.kt;
+        vty = if is_map && acc_vals.len > 0 {
+            loop j {
+                initial .vt = val_type_of(acc_vals[0]);
+                while j < acc_vals.len;
+                vt' = s1_union_merge(vt, val_type_of(acc_vals[j]));
+            }.vt
+        } else { #int };
+        kk_val = s1_map_key_kind(kty);
+        krc = if s1_type_word_is_rc(mod_env, kty) then 1 else 0;
+        vrc = if is_map && s1_type_word_is_rc(mod_env, vty) then 2 else 0;
+        kv_rc_val = krc + vrc;
+        st = loop i {
+            initial .cur = em0;
+            initial .mp = mp0;
+            initial .err: CompileErr | #none = #none;
+            while i < acc_keys.len && err is #none;
+            k_lv = acc_keys[i];
+            match coerce_and_box_word(mod_env, cur, k_lv, kty) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (em1, kw) -> if is_map {
+                    if i < acc_vals.len {
+                        v_lv = acc_vals[i];
+                        match coerce_and_box_word(mod_env, em1, v_lv, vty) {
+                            #err(e) -> {
+                                err' = #err(e);
+                            },
+                            (em2, vw) -> {
+                                (b1, kk) = irb_const_i64(em2.b, kk_val);
+                                (b2, kvr) = irb_const_i64(b1, kv_rc_val);
+                                (em3, np) = emit_rt_call(
+                                    fn_cnt,
+                                    Emit(b: b2, exts: em2.exts),
+                                    "s1_map_set_rc",
+                                    [mp, kw, vw, kk, kvr],
+                                );
+                                cur' = em3;
+                                mp' = np;
+                            },
+                        };
+                    };
+                } else {
+                    (b1, one) = irb_const_i64(em1.b, 1);
+                    (b2, kk) = irb_const_i64(b1, kk_val);
+                    (b3, kvr) = irb_const_i64(b2, krc);
+                    (em2, np) = emit_rt_call(
+                        fn_cnt,
+                        Emit(b: b3, exts: em1.exts),
+                        "s1_map_set_rc",
+                        [mp, kw, one, kk, kvr],
+                    );
+                    cur' = em2;
+                    mp' = np;
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> if is_map {
+                (bm, ik) = irb_const_i64(st.cur.b, match kty { #int -> 1, _ -> 0 });
+                (em_d, mp_d) = emit_rt_call(
+                    fn_cnt,
+                    Emit(b: bm, exts: st.cur.exts),
+                    "s1_map_mark_display",
+                    [st.mp, ik],
+                );
+                (em_d, #val(mp_d, #map(kty, vty)))
+            } else { (st.cur, #val(st.mp, #set(kty))) },
+        }
+    } else { (em0, #val(mp0, if is_map then #map(#any, #any) else #set(#any))) }
+}
+
+/// Projects a builtin property [fnm] on a non-aggregate runtime value [ptr] of type [ty].
+finish_val_prop(mod_env: ModuleEnv, em: Emit, ptr: int, ty: S1Type, fnm: Utf8String) -> (Emit, LowerVal)
+    | CompileErr {
+    fn_cnt = mod_env.fns.len;
+    match ty {
+        #str -> try_lower_str_surface_prop(fn_cnt, em, ptr, fnm),
+        #bytes -> if fnm == "len" {
+            (b1, len_v) = irb_load_i64(em.b, ptr, 0);
+            (Emit(b: b1, exts: em.exts), #val(len_v, #int))
+        } else { err_check("unknown bytes property `" ++ fnm ++ "`") },
+        #map(kty, vty) -> if fnm == "len" || fnm == "card" {
+            (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+            (em1, #val(n, #int))
+        } else if fnm == "inv" {
+            (b1, vk) = irb_const_i64(em.b, s1_map_key_kind(vty));
+            vrc = if s1_type_word_is_rc(mod_env, vty) then 1 else 0;
+            krc = if s1_type_word_is_rc(mod_env, kty) then 2 else 0;
+            (b2, vkrc) = irb_const_i64(b1, vrc + krc);
+            (em1, ip) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_map_invert", [ptr, vk, vkrc]);
+            (em1, #val(ip, #map(vty, kty)))
+        } else if fnm == "domain" { try_lower_any_field(fn_cnt, em, ptr, fnm) } else {
+            err_check("unknown Map property `" ++ fnm ++ "`")
+        },
+        #set(_) -> if fnm == "len" || fnm == "card" {
+            (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+            (em1, #val(n, #int))
+        } else { err_check("unknown Set property `" ++ fnm ++ "`") },
+        #mainArgs -> if fnm == "args" || fnm == "stdin" {
+            (em1, ap) = emit_rt_call(
+                fn_cnt,
+                em,
+                if fnm == "args" then "s1_argv_get" else "s1_stdin_lines",
+                [],
+            );
+            (em1, #arr(ap, #str, -1))
+        } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
+        #any -> try_lower_any_field(fn_cnt, em, ptr, fnm),
+        _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" || fnm == "len" {
+            try_lower_any_field(fn_cnt, em, ptr, fnm)
+        } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
+    }
+}
