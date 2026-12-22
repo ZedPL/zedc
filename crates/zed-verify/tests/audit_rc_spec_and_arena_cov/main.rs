@@ -88,15 +88,11 @@ fn build_rc_spec_pair(
                 .emit_apply(r_m, ApplyTarget::Direct(target_id), &[arr], &[arr_f()], sp)
                 .unwrap()
                 .1[0];
-            let l1 = mb
-                .emit_prim(r_m, PrimOp::ArrayLen, &[a1], int_f(), sp)
-                .unwrap()
-                .1;
-            let l2 = mb
-                .emit_prim(r_m, PrimOp::ArrayLen, &[arr], int_f(), sp)
-                .unwrap()
-                .1;
-            mb.emit_prim(r_m, PrimOp::Add, &[l1, l2], int_f(), sp)
+            let pair_f = EdgeFact::typed(ZirType::Tuple(vec![
+                ZirType::Array(Box::new(ZirType::Int)),
+                ZirType::Array(Box::new(ZirType::Int)),
+            ]));
+            mb.emit_prim(r_m, PrimOp::TupleMake, &[a1, arr], pair_f, sp)
                 .unwrap()
                 .1
         } else {

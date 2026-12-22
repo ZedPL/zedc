@@ -423,7 +423,7 @@ fallible_cb(flag: bool) -> ((int) -> int) | #err((int) -> int) = if flag {{ pure
         ),
         (
             "else_binder_cb_in_map",
-            "@diagnostic\nf(flag: bool) -> int | #notFound = ([1].map(fallible_cb(flag) else #err(q) -> q))[0];",
+            "@diagnostic\nf(flag: bool) -> int | #notFound = ([1].map(fallible_cb(flag) else #err(q) -> @sentinel q))[0];",
         ),
     ] {
         let src = format!("{hdr}\n{body}\n");

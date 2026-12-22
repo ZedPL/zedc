@@ -123,7 +123,7 @@ pass_wide(w: int .. int -> int) -> int = take_narrow(w);
 use_bounded(m: 0 .. int[0..<10] -> int) -> int = m[0];
 pass_exact(e: 0 .. 0 -> int) -> int = use_bounded(e);
 pass_wide_guar(e: int[0..<10] .. int[0..<10] -> int) -> int = use_bounded(e);
-use_partial(m: Never .. 0 -> int) -> int = m[0] else #notFound -> 0;
+use_partial(m: Never .. 0 -> int) -> int = m[0] else #notFound -> @sentinel 0;
 ok_map() -> int = use_partial({ 0 -> 42 });
 open_perm(m: 0 .. _ -> int) -> int = m[0];
 "#,

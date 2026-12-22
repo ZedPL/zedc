@@ -112,8 +112,8 @@ bad_range_rekey(n: int) -> int = (0..<n).rekey(k -> k + 1)[50];
 
     let ok_range = r#"
 ok_range_map_atom(n: int) -> int | #notFound = (0..<n).map(x -> x * 2)[50];
-ok_range_map_else(n: int) -> int = (0..<n).map(x -> x * 2)[50] else #notFound -> 0;
-ok_range_rekey_else(n: int) -> int = (0..<n).rekey(k -> k + 1)[50] else #notFound -> 0;
+ok_range_map_else(n: int) -> int = (0..<n).map(x -> x * 2)[50] else #notFound -> @sentinel 0;
+ok_range_rekey_else(n: int) -> int = (0..<n).rekey(k -> k + 1)[50] else #notFound -> @sentinel 0;
 "#;
     let ok_diags = check_diags(ok_range);
     assert!(
@@ -144,7 +144,7 @@ ok_scoped(m: Map(int, int), users: Map(User, int)) -> int = {
         local t = inj_b(k);
         t
     });
-    local r3 = users.rekey(u -> u.id) else #collision -> Map();
+    local r3 = users.rekey(u -> u.id) else #collision -> @sentinel Map();
     _ = (r1, r2, r3);
     0
 };

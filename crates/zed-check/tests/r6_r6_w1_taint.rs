@@ -417,7 +417,7 @@ get_pair() -> ((Utf8String) -> Utf8String, (Utf8String) -> Utf8String) = (mysink
         ),
         (
             "for_expr_sink",
-            "f(u: Utf8String with taint(#untrusted)) -> Utf8String = { local fs = for _ in [1] { mysink }; local g = fs[0] else #outOfBounds -> pure_id; g(u) };",
+            "f(u: Utf8String with taint(#untrusted)) -> Utf8String = { local fs = for _ in [1] { mysink }; local g = fs[0] else #outOfBounds -> @sentinel pure_id; g(u) };",
         ),
         (
             "loop_field_sink",
@@ -673,7 +673,7 @@ fn r6_r6_u5_callback_return_taint_g_b6() -> TestRes {
     let hdr = format!(
         "{TAINT_BASE}
 apply(f: (Utf8String) -> Utf8String, x: Utf8String) -> Utf8String = f(x);
-apply_map_first(f: (Utf8String) -> Utf8String, xs: [Utf8String]) -> Utf8String = (xs.map(f))[0] else #notFound -> \"\";
+apply_map_first(f: (Utf8String) -> Utf8String, xs: [Utf8String]) -> Utf8String = (xs.map(f))[0] else #notFound -> @sentinel \"\";
 "
     );
     let cfg = r6_sink_config();

@@ -219,15 +219,15 @@ unreach_wrong_tag(x: int, y: int) -> int | #divByZero = x / y else #other -> 0;
 #[test]
 fn wild_atom_and_multiarm_else_classification_and_diagnostics() {
     let valid = r#"
-catch_wild_atom(x: int | #a | #b) -> int = x else #_ -> 0;
+catch_wild_atom(x: int | #a | #b) -> int = x else #_ -> @sentinel 0;
 catch_multi_wild_atom(x: int | #a | #b | #err(int)) -> int =
-    x else #a -> 1, #err(n) -> n, #_ -> 2;
+    x else #a -> @sentinel 1, #err(n) -> @sentinel n, #_ -> @sentinel 2;
 catch_open_any_atom(x: int | #_) -> int =
-    x else #a -> 1, #b -> 2, #_ -> 3;
+    x else #a -> @sentinel 1, #b -> @sentinel 2, #_ -> @sentinel 3;
 catch_braced_in_match(x: int, v: int | #a | #b) -> int =
-    match x { 0 -> v else { #a -> 1, #b -> 2 }, _ -> 3 };
+    match x { 0 -> v else { #a -> @sentinel 1, #b -> @sentinel 2 }, _ -> 3 };
 catch_tuple_payload(v: int | #pair(int, int)) -> int =
-    v else #pair(a, b) -> a + b;
+    v else #pair(a, b) -> @sentinel a + b;
 "#;
     let (_i_ok, typed_ok) = check(valid);
     assert!(

@@ -97,9 +97,9 @@ fn r6_facet_order_validation_and_join_conflict() {
         assert_both_clean(&src);
     }
     assert_both_clean("main() -> [int] = [1, 2] with order();");
-    let conflict = "zc(a: [int] with order(#asc), b: [int] with order(#desc)) -> int = a.zip(b).len() else #assertEmpty -> 0;";
+    let conflict = "zc(a: [int] with order(#asc), b: [int] with order(#desc)) -> int = a.zip(b).len() else #assertEmpty -> @sentinel 0;";
     assert_both(conflict, "E_ORDER_JOIN_CONFLICT");
-    let matching = "zc(a: [int] with order(#asc), b: [int] with order(#asc)) -> int = a.zip(b).len() else #assertEmpty -> 0;";
+    let matching = "zc(a: [int] with order(#asc), b: [int] with order(#asc)) -> int = a.zip(b).len() else #assertEmpty -> @sentinel 0;";
     assert_both_clean(matching);
 }
 

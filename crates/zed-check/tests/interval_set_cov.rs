@@ -150,7 +150,7 @@ map_pair(p: (int, int)) -> Map(int, int) = Map(p);
 seq_ops(s: [int], b: bool) -> ([int], int, int) = {
     c = s.concat(Seq(3));
     r = c.rangeSummary(0, 2);
-    u = (if b { Seq(1, 2) } else { #err }).rangeSummary(0, 2) else #err -> 0;
+    u = (if b { Seq(1, 2) } else { #err }).rangeSummary(0, 2) else #err -> @sentinel 0;
     (c, r, u)
 };
 main() -> (bool, int, int, Map(int, int), ([int], int, int)) = (
