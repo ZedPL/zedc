@@ -128,6 +128,15 @@ impl RtHeap {
     /// Borrows or unpacks the exact byte slice `[offset..offset + len]` in `O(1)`.
     #[inline]
     pub(crate) fn bytes_as_slice_inner(&self, word: Word) -> Result<BytesView<'_>, RtError> {
+        self.bytes_view_inner(word, false)
+    }
+    /// Borrows `SmallBytes`, [`ObjTag::BytesSlice`], or stack/heap [`ObjTag::BytesBuf`] in `O(1)`.
+    #[inline]
+    pub(crate) fn bytes_view_inner(
+        &self,
+        word: Word,
+        allow_buf: bool,
+    ) -> Result<BytesView<'_>, RtError> {
         if word.is_small_bytes() {
             let (buf, len) = word.unpack_small_bytes();
             return Ok(BytesView::Inline {
@@ -135,7 +144,13 @@ impl RtHeap {
                 len: len as u8,
             });
         }
-        let (ptr, _) = self.bytes_slice_body(word)?;
+        let (ptr, hdr) = self.live_ptr_and_header(word)?;
+        if hdr.tag != ObjTag::BytesSlice && !(allow_buf && hdr.tag == ObjTag::BytesBuf) {
+            return Err(RtError::TagMismatch {
+                expected: ObjTag::BytesSlice,
+                actual: hdr.tag,
+            });
+        }
         Ok(BytesView::Borrowed(self.bytes_slice_from_ptr(ptr)))
     }
     /// Reads byte `idx` of a `SmallBytes` or [`ObjTag::BytesSlice`] in `O(1)`.

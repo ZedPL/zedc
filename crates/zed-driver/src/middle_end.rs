@@ -39,9 +39,9 @@ pub use strategy_driver::{
 use crate::oracle_opt::plan_and_verify_opt_rc;
 pub use guard::unsupported_table;
 use guard::{
-    optimize_and_check, reemit_ddg_and_replan_rc, run_ad_opt_pass, run_contify_scc_pass,
-    run_reactive_and_stream_passes, run_rec_dp_pass, run_unsupported_table_path,
-    run_wave_o8_fusion_and_loop_nests,
+    lower_const_maps_with_ddg, optimize_and_check, reemit_ddg_and_replan_rc, run_ad_opt_pass,
+    run_contify_scc_pass, run_reactive_and_stream_passes, run_rec_dp_pass,
+    run_unsupported_table_path, run_wave_o8_fusion_and_loop_nests,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -410,8 +410,8 @@ fn optimize_residual_owned(
             &mut report,
         )?
     } else {
+        let reemit_ddg = !opt.ddg_ranks.is_empty();
         if zed_opt::lower_const_maps_validated(&mut opt, interner).changed() {
-            let reemit_ddg = !opt.ddg_ranks.is_empty();
             reemit_ddg_and_replan_rc(&mut opt, &mut rc, interner, reemit_ddg)?;
         }
         Vec::new()
@@ -445,7 +445,7 @@ fn run_egraph_and_fusion_passes(
             middle_end_defunc::run_closure_defunc_and_inline_phase(opt, interner, allow, report)
                 .map(|d| c | d)
         })?;
-    needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
+    needs_rc |= lower_const_maps_with_ddg(opt, interner)?;
     let fp = run_rec_dp_pass(opt, rc, interner, allow, report)
         .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow, report))
         .and_then(|()| {
@@ -484,7 +484,7 @@ fn run_egraph_and_fusion_passes(
     }
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
     needs_rc |= allow && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
-    needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
+    needs_rc |= lower_const_maps_with_ddg(opt, interner)?;
     let had_ddg = !opt.ddg_ranks.is_empty();
     run_wave_o8_fusion_and_loop_nests(opt, rc, interner, allow, had_ddg, needs_rc, report)
         .and_then(|()| ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report))

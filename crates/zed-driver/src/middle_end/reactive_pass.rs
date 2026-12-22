@@ -230,7 +230,8 @@ pub fn run_reactive_middle_end_pass(
         }
     }
 
-    let (rewritten, hoist_report) = apply_reactive_hoists(module, &reactivity_plan, spec)?;
+    let (rewritten, hoist_report) =
+        apply_reactive_hoists(module, &reactivity_plan, spec, interner)?;
 
     let mut candidates = extract_port_site_candidates(module, &reactivity_plan, spec, interner);
     candidates.extend_from_slice(extra_port_candidates);
@@ -269,6 +270,7 @@ fn apply_reactive_hoists(
     module: &ZirModule,
     plan: &ReactivityPlan,
     spec: &WaveRootSpec,
+    interner: &Interner,
 ) -> Result<ReactiveHoistOutcome, DriverError> {
     let hoist_plan = build_hoist_plan(module, plan, spec);
     if hoist_plan.directives.is_empty() {
@@ -287,6 +289,11 @@ fn apply_reactive_hoists(
         None
     } else {
         let mut hoisted_mod = outcome.module;
+        let had_ddg = !hoisted_mod.ddg_ranks.is_empty();
+        hoisted_mod.ddg_ranks.clear();
+        if had_ddg {
+            crate::ddg_emit::emit_module_ddg_ranks(&mut hoisted_mod, interner)?;
+        }
         validate_module(&hoisted_mod).map_err(OptError::from)?;
         let hoisted_rc = plan_and_verify_opt_rc(&mut hoisted_mod)?;
         Some((hoisted_mod, hoisted_rc))

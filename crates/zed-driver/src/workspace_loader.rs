@@ -18,16 +18,16 @@ use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
 use zed_syntax::{ParseOutput, SyntaxMode};
 
-use self::resolve_grants::{populate_import_graphs, resolve_and_check_grants};
+use self::resolve_grants::{
+    canonicalize_unit_import_segs, populate_import_graphs, resolve_and_check_grants,
+};
 use crate::diag_bridge::syntax_errors_to_docs;
 use crate::pin_workflow::{
     PreloadedPins, precheck_dep_bytes_before_lex, preload_root_pins,
     verify_preloaded_workspace_pins,
 };
 use crate::workspace_diags::{import_cycle_to_doc, missing_manifest_doc, missing_unit_file_doc};
-use crate::workspace_ext::{
-    LIBZED_PKG_NAME, canonicalize_import_segs, expected_dep_display, resolve_dep_unit_file_for_pkg,
-};
+use crate::workspace_ext::{LIBZED_PKG_NAME, expected_dep_display, resolve_dep_unit_file_for_pkg};
 use crate::workspace_fs::{
     compute_dependency_package_key, compute_entry_unit_path, discover_all_zed_units,
     effective_workspace_mode, load_root_manifest, parse_unit_with_libzed_compat, read_unit_source,
@@ -349,6 +349,7 @@ fn discover_transitive_units(
         let Some(&cur_uid) = st.loaded_by_dotted.get(&cur_dotted) else {
             continue;
         };
+        let unit_pkg_root = st.units[cur_uid.index()].package_root.clone();
         let parsed = &st.units[cur_uid.index()].parsed;
         for spec in extract_all_imports_from_ast(&parsed.arena, &parsed.top_decls) {
             let raw_segs: Vec<String> = spec
@@ -356,7 +357,12 @@ fn discover_transitive_units(
                 .iter()
                 .map(|&s| st.interner.resolve_or_empty(s).to_owned())
                 .collect();
-            let dep_segs = canonicalize_import_segs(&cur_segs, &raw_segs);
+            let dep_segs = canonicalize_unit_import_segs(
+                st.package_root.as_deref(),
+                &unit_pkg_root,
+                &cur_segs,
+                &raw_segs,
+            );
             let dep_dotted = dep_segs.join(".");
             let Some(root) = st.package_root.clone() else {
                 st.diagnostics

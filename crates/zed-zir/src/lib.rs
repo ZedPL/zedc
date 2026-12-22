@@ -444,4 +444,4 @@ pub use type_test::{
     TYPE_TEST_SPEC_MAGIC, TypeTestCarrier, TypeTestNode, TypeTestSpec, decode_type_test_spec_value,
     is_type_test_spec_bytes, type_test_spec_bytes,
 };
-pub use validate::validate_module;
+pub use validate::{compute_region_node_orders, validate_module};

@@ -134,13 +134,16 @@ fn match_factory(
         return None;
     };
     let Some(NodeKind::Lambda {
+        body,
         param_count,
         result_count,
-        ..
     }) = module.nodes.get(lam_nid).map(|n| n.kind)
     else {
         return None;
     };
+    if region_contains_indirect_apply(module, body) {
+        return None;
+    }
     for &nid in &reg.nodes {
         if nid == lam_nid {
             continue;
@@ -464,4 +467,32 @@ fn record_indirect_apply(
         }
         _ => {}
     }
+}
+
+/// Returns `true` iff `root` or any nested child region contains an `ApplyTarget::Indirect`.
+fn region_contains_indirect_apply(module: &ZirModule, root: RegionId) -> bool {
+    let mut stack = vec![root];
+    let mut children = Vec::new();
+    while let Some(rid) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            let Some(node) = module.nodes.get(nid) else {
+                continue;
+            };
+            if matches!(
+                node.kind,
+                NodeKind::Apply {
+                    target: ApplyTarget::Indirect
+                }
+            ) {
+                return true;
+            }
+            children.clear();
+            push_child_regions(module, node.kind, &mut children);
+            stack.extend_from_slice(&children);
+        }
+    }
+    false
 }

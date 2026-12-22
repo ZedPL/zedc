@@ -34,8 +34,7 @@ enum EmitWork {
     },
 }
 
-/// Populates `module.ddg_ranks` in a single `O(V + E)` iterative topological sweep
-/// and builds a module-bound [`TraceOrderCert`] without attached recursion effects.
+/// Populates `module.ddg_ranks` in `O(V + E)` and builds a module-bound [`TraceOrderCert`].
 pub fn emit_module_ddg_ranks(
     module: &mut ZirModule,
     interner: &Interner,
@@ -43,9 +42,7 @@ pub fn emit_module_ddg_ranks(
     emit_module_ddg_ranks_with_effects(module, None, interner)
 }
 
-/// Populates `module.ddg_ranks` in `O(V + E)` and builds a module-bound
-/// [`TraceOrderCert`], attaching verified callee-first [`zed_verify::TerminationCert`]s
-/// from `rec_effects` for every recursive call-graph SCC present in `module`.
+/// Populates `module.ddg_ranks` in `O(V + E)` with verified callee-first recursion certs.
 pub fn emit_module_ddg_ranks_with_effects(
     module: &mut ZirModule,
     rec_effects: Option<&RecEffectsTable>,
@@ -148,6 +145,7 @@ struct EmitState {
 
 fn populate_topological_ddg_ranks(module: &mut ZirModule, rec_func_scc: &FastHashMap<FuncId, u32>) {
     let val_count = module.values.len();
+    let region_orders = zed_zir::compute_region_node_orders(module).unwrap_or_default();
     let mut state = EmitState {
         next_step: 0,
         rank_by_val: vec![None; val_count],
@@ -165,9 +163,14 @@ fn populate_topological_ddg_ranks(module: &mut ZirModule, rec_func_scc: &FastHas
         });
         while let Some(item) = stack.pop() {
             match item {
-                EmitWork::EnterRegion { rid, param_sources } => {
-                    emit_region_entry(module, rid, param_sources, &mut state, &mut stack);
-                }
+                EmitWork::EnterRegion { rid, param_sources } => emit_region_entry(
+                    module,
+                    rid,
+                    param_sources,
+                    &region_orders,
+                    &mut state,
+                    &mut stack,
+                ),
                 EmitWork::VisitNode { nid, reg_kind } => {
                     push_node_children(module, nid, reg_kind, &mut stack);
                 }
@@ -184,6 +187,7 @@ fn emit_region_entry(
     module: &ZirModule,
     rid: RegionId,
     param_sources: Option<(NodeId, usize, usize)>,
+    region_orders: &[Option<Vec<NodeId>>],
     state: &mut EmitState,
     stack: &mut Vec<EmitWork>,
 ) {
@@ -210,7 +214,10 @@ fn emit_region_entry(
                 .get(inp.0 as usize)
                 .copied()
                 .flatten()
-                .map(|_| inp)
+                .map(|r| {
+                    state.next_step = state.next_step.max(r.step + 1);
+                    inp
+                })
         });
         let vr = VersionRank::new(0, state.next_step);
         state.next_step += 1;
@@ -219,7 +226,11 @@ fn emit_region_entry(
             .ranks
             .push(ValueDdgRank::new(vid, source, param_edge, vr));
     }
-    for &nid in reg.nodes.iter().rev() {
+    let nodes = region_orders
+        .get(rid.0 as usize)
+        .and_then(Option::as_deref)
+        .unwrap_or(&reg.nodes);
+    for &nid in nodes.iter().rev() {
         stack.push(EmitWork::VisitNode { nid, reg_kind });
     }
 }
@@ -315,6 +326,9 @@ fn emit_node_outputs(
         rec_func_scc,
         &state.rank_by_val,
     );
+    if let Some((dep_r, _)) = max_dep {
+        state.next_step = state.next_step.max(dep_r.step + 1);
+    }
     for &out in outputs {
         let idx = out.0 as usize;
         if state.seen.get(idx).copied().unwrap_or(true) {
@@ -455,10 +469,7 @@ mod tests {
 
     #[test]
     fn attach_compiled_ddg_certs_propagates_pre_and_residual_errors() -> Result<(), DriverError> {
-        let src = "main() -> int = 1 + 2;\n";
-        let empty = DiagBag::default();
-
-        // 1. Corrupting `elaborated` module MUST propagate `Err(DriverError::Runtime(_))`.
+        let (src, empty) = ("main() -> int = 1 + 2;\n", DiagBag::default());
         let mut i1 = Interner::new();
         let mut bad_pre =
             compile_unit_interleaved(FileId(0), src, &mut i1, StageLimits::default())?;
@@ -471,8 +482,6 @@ mod tests {
             attach_compiled_ddg_certs(&mut bad_pre, &empty, &i1),
             Err(DriverError::Runtime(_))
         ));
-
-        // 2. Corrupting `residual` module MUST propagate `Err(DriverError::Runtime(_))`.
         let mut i2 = Interner::new();
         let mut bad_res =
             compile_unit_interleaved(FileId(0), src, &mut i2, StageLimits::default())?;

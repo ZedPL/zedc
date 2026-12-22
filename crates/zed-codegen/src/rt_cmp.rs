@@ -108,7 +108,10 @@ unsafe fn word_compound_eq_step(
                 true
             };
         }
-        if let (Ok(ba), Ok(bb)) = (ctx.heap.bytes_as_slice(a), ctx.heap.bytes_as_slice(b)) {
+        if let (Ok(ba), Ok(bb)) = (
+            ctx.heap.bytes_as_slice_or_buf(a),
+            ctx.heap.bytes_as_slice_or_buf(b),
+        ) {
             return ba == bb;
         }
         if let (Ok(ka), Ok(kb)) = (ctx.heap.pset_to_vec(a), ctx.heap.pset_to_vec(b)) {

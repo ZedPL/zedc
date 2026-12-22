@@ -3,8 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::Path;
+
 use zed_resolve::{
-    GrantPolicy, PackageManifest, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
+    GrantPolicy, ImportSpec, PackageManifest, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
     WorkspaceUnitInput, extract_all_imports_from_ast, extract_imports_from_ast,
     resolve_workspace_with_prelude,
 };
@@ -13,19 +15,85 @@ use zed_span::FileId;
 use super::LoaderState;
 use crate::diag_bridge::resolve_errors_to_docs;
 use crate::workspace_diags::{check_reserved_user_decls, grant_violation_to_doc};
-use crate::workspace_ext::{WorkspaceGrantCtx, check_workspace_all_grants, rewrite_import_spec};
+use crate::workspace_ext::{
+    LIBZED_PKG_NAME, WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants,
+    rewrite_import_spec,
+};
+use crate::workspace_fs::resolve_unit_file;
+
+/// Canonicalizes an import from a unit whose own `zed.manifest` root may be nested inside
+/// `root_pkg` (e.g. `zed/lib/ml/llama/num.zed` importing sibling `num_consts` under `zed/lib`).
+pub(super) fn canonicalize_unit_import_segs(
+    root_pkg: Option<&Path>,
+    unit_pkg_root: &Path,
+    cur_unit_path: &[String],
+    raw_segs: &[String],
+) -> Vec<String> {
+    let canon = canonicalize_import_segs(cur_unit_path, raw_segs);
+    if canon.first().map(String::as_str) == Some(LIBZED_PKG_NAME) {
+        return canon;
+    }
+    if let Some(root) = root_pkg
+        && unit_pkg_root != root
+        && let Ok(rel) = unit_pkg_root.strip_prefix(root)
+    {
+        let mut prefix: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        if !prefix.is_empty() && resolve_unit_file(unit_pkg_root, &canon).is_file() {
+            prefix.extend(canon);
+            return prefix;
+        }
+    }
+    canon
+}
+
+fn rewrite_unit_import_spec(
+    root_pkg: Option<&Path>,
+    unit_pkg_root: &Path,
+    cur_unit_path: &[String],
+    mut spec: ImportSpec,
+    interner: &mut zed_intern::Interner,
+) -> ImportSpec {
+    let raw_segs: Vec<String> = spec
+        .path
+        .iter()
+        .map(|&s| interner.resolve_or_empty(s).to_owned())
+        .collect();
+    let canon = canonicalize_unit_import_segs(root_pkg, unit_pkg_root, cur_unit_path, &raw_segs);
+    if canon != raw_segs {
+        spec.path = canon.iter().map(|s| interner.intern(s)).collect();
+        spec
+    } else {
+        rewrite_import_spec(cur_unit_path, spec, interner)
+    }
+}
 
 pub(super) fn populate_import_graphs(st: &mut LoaderState<'_>, entry_unit: UnitId) -> UnitGraph {
     let mut cycle_graph = UnitGraph::new();
+    let root_pkg = st.package_root.clone();
     for u in &st.units {
         let syms: Vec<_> = u.path.iter().map(|s| st.interner.intern(s)).collect();
         let cid = cycle_graph.add_unit(syms);
         for spec in extract_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
-            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
+            let spec = rewrite_unit_import_spec(
+                root_pkg.as_deref(),
+                &u.package_root,
+                &u.path,
+                spec,
+                &mut st.interner,
+            );
             st.graph.add_import(u.id, spec);
         }
         for spec in extract_all_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
-            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
+            let spec = rewrite_unit_import_spec(
+                root_pkg.as_deref(),
+                &u.package_root,
+                &u.path,
+                spec,
+                &mut st.interner,
+            );
             cycle_graph.add_import(cid, spec);
         }
         check_reserved_user_decls(

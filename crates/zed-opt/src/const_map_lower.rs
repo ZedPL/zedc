@@ -27,22 +27,20 @@ const MAX_HELPER_FIXPOINT_PASSES: usize = 4;
 /// Summary counters returned by [`lower_const_maps`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConstMapLowerReport {
-    /// `MapLen` and constant-key `MapGet` / `MapContains` ops folded to constants.
+    /// Constant-key `MapLen` / `MapGet` / `MapContains` ops folded.
     pub const_ops_folded: usize,
-    /// Dynamic-key `MapGet` / `MapContains` ops lowered to `O(1)` checks or `Gamma` chains.
+    /// Dynamic-key `MapGet` / `MapContains` ops lowered.
     pub dynamic_ops_lowered: usize,
-    /// Dead `MapMake`, `MapInverse`, `MapSet`, and 0-arg constant-map `Apply` nodes removed.
+    /// Dead map producer nodes removed.
     pub dead_maps_eliminated: usize,
 }
-
 impl ConstMapLowerReport {
-    /// Returns `true` when at least one map operation or dead map node was rewritten.
+    /// Returns `true` when at least one map op or dead map node was rewritten.
     #[must_use]
     pub const fn changed(&self) -> bool {
         self.const_ops_folded > 0 || self.dynamic_ops_lowered > 0 || self.dead_maps_eliminated > 0
     }
 }
-
 struct RegionLowerCtx<'a> {
     rid: RegionId,
     crypto: bool,
@@ -57,10 +55,9 @@ impl RegionLowerCtx<'_> {
     }
 }
 
-/// Validates `module`, lowers eligible constant-map ops, eliminates dead maps, and re-validates.
-///
+/// Validates `module`, lowers constant-map ops, eliminates dead maps, and re-validates.
 /// # Errors
-/// Returns [`ZirError`] if structural validation fails before or after lowering.
+/// Returns [`ZirError`] on invalid ZIR before or after lowering.
 pub fn lower_const_maps(
     module: &mut ZirModule,
     interner: &Interner,
@@ -134,6 +131,9 @@ pub fn lower_const_maps_validated(
                 *module = compacted;
             }
         }
+    }
+    if report.changed() {
+        module.ddg_ranks.clear();
     }
     report
 }

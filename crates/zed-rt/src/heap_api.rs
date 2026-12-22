@@ -18,24 +18,19 @@ use crate::word::Word;
 )]
 impl RtHeap {
     /// Reads the [`RcHeader`] of a live heap object.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
     pub unsafe fn header(&self, word: Word) -> Result<&RcHeader, RtError> {
         self.header_inner(word)
     }
-
     /// Returns `true` iff `word` is a live heap object whose exact reference count is 1.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
     #[must_use]
     pub unsafe fn is_unique(&self, word: Word) -> bool {
         self.is_unique_inner(word)
     }
-
     /// Returns the exact reference count of `word`, or `0` for immediate scalars.
-    ///
     /// # Safety
     /// If `word.is_heap_ptr()`, `word` must point to a live [`RcHeader`] allocated by `self`.
     pub unsafe fn refcount(&self, word: Word) -> Result<u64, RtError> {
@@ -396,11 +391,17 @@ impl RtHeap {
     pub unsafe fn bytes_len(&self, word: Word) -> Result<usize, RtError> {
         self.bytes_len_inner(word)
     }
-    /// Borrows the byte view of `word`.
+    /// Borrows the byte view of `word` (`SmallBytes` / `BytesSlice`).
     /// # Safety
     /// `word` must be scalar or live in `self`.
     pub unsafe fn bytes_as_slice(&self, word: Word) -> Result<BytesView<'_>, RtError> {
         self.bytes_as_slice_inner(word)
+    }
+    /// Borrows `SmallBytes`, `BytesSlice`, or Wolaz stack `BytesBuf`.
+    /// # Safety
+    /// `word` must be scalar or live in `self`.
+    pub unsafe fn bytes_as_slice_or_buf(&self, word: Word) -> Result<BytesView<'_>, RtError> {
+        self.bytes_view_inner(word, true)
     }
     /// Reads byte `idx` of `word`.
     /// # Safety
@@ -481,15 +482,12 @@ impl RtHeap {
     }
 
     /// Compares two arbitrary runtime [`Word`]s under Zed's canonical total key ordering.
-    ///
     /// # Safety
     /// `a` and `b` must be scalars or live objects allocated by `self`.
     pub unsafe fn cmp_words(&self, a: Word, b: Word) -> Result<Ordering, RtError> {
         self.cmp_words_inner(a, b)
     }
-
     /// Returns `true` iff two [`Word`]s are canonically key-equivalent (`cmp_words == Equal`).
-    ///
     /// # Safety
     /// `a` and `b` must be scalars or live objects allocated by `self`.
     pub unsafe fn words_eq(&self, a: Word, b: Word) -> Result<bool, RtError> {

@@ -263,22 +263,30 @@ pub(super) fn run_wave_o8_fusion_and_loop_nests(
     mut needs_rc: bool,
     report: &mut MiddleEndReport,
 ) -> Result<(), DriverError> {
+    let saved_ddg = std::mem::take(&mut opt.ddg_ranks);
+    let want_ddg = had_ddg || !saved_ddg.is_empty();
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
     let peeled = zed_opt::peel_loops_validated(opt, allow).loops_peeled;
     report.loops_peeled += peeled;
     needs_rc |= peeled > 0;
     needs_rc |= run_wave_o8_pre_fusion_passes(opt, report)?;
     if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
+        reemit_ddg_and_replan_rc(opt, rc, interner, want_ddg)?;
         needs_rc = false;
+    } else {
+        opt.ddg_ranks = saved_ddg;
     }
     let _ = super::ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)?;
+    let saved_ddg2 = std::mem::take(&mut opt.ddg_ranks);
+    let want_ddg2 = want_ddg || !saved_ddg2.is_empty();
     if allow {
         needs_rc |= run_loop_nest_passes(opt, report)?;
     }
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
+        reemit_ddg_and_replan_rc(opt, rc, interner, want_ddg2)?;
+    } else {
+        opt.ddg_ranks = saved_ddg2;
     }
     Ok(())
 }
@@ -450,4 +458,16 @@ pub(super) fn reemit_ddg_and_replan_rc(
     validate_module(opt).map_err(OptError::from)?;
     *rc = plan_and_verify_opt_rc(opt)?;
     Ok(())
+}
+
+pub(super) fn lower_const_maps_with_ddg(
+    opt: &mut ZirModule,
+    interner: &Interner,
+) -> Result<bool, DriverError> {
+    let had_ddg = !opt.ddg_ranks.is_empty();
+    let changed = zed_opt::lower_const_maps_validated(opt, interner).changed();
+    if changed && had_ddg {
+        crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+    }
+    Ok(changed)
 }

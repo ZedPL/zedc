@@ -37,6 +37,15 @@ pub fn validate_module(module: &ZirModule) -> Result<(), ZirError> {
     check_dominance_and_scoping(module, &dom, &root_regions, &region_orders)
 }
 
+/// Computes `O(V + E)` intra-region topological node orders respecting inputs, keypaths,
+/// and nested control-region lexical captures (`None` entries mean `region.nodes` is ordered).
+pub fn compute_region_node_orders(
+    module: &ZirModule,
+) -> Result<Vec<Option<Vec<NodeId>>>, ZirError> {
+    let (dom, _) = build_region_dominators(module)?;
+    check_intra_region_acyclicity(module, &dom)
+}
+
 fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
     if module.edge_facts.len() != module.values.len() {
         return Err(ZirError::EdgeFactTableMismatch {

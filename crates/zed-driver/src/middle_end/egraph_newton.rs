@@ -212,6 +212,7 @@ pub(super) fn verify_spliced_boundaries(
             return Err(egraph_err(&"spliced result BoundaryRepr drift"));
         }
     }
+    spliced.ddg_ranks.clear();
     validate_module(spliced).map_err(egraph_err_val)?;
     Ok(())
 }

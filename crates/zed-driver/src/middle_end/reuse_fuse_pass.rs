@@ -172,6 +172,10 @@ pub fn run_reuse_fuse_pass_with(
     }
     let final_rc = reused.rc_plan;
     downgrade_conflicting_unique_in_place(&mut final_mod);
+    if !module.ddg_ranks.is_empty() {
+        final_mod.ddg_ranks.clear();
+        crate::ddg_emit::emit_module_ddg_ranks(&mut final_mod, interner)?;
+    }
     validate_module(&final_mod).map_err(zed_opt::OptError::from)?;
     verify_rc_balance(&final_mod, &final_rc).map_err(CodegenError::InvalidRcPlan)?;
 
