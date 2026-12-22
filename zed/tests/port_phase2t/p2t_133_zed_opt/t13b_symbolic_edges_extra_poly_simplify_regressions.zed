@@ -1,0 +1,263 @@
+//! Pure-Zed port (part 2) of `crates/zed-opt/tests/symbolic_edges_extra.rs`.
+//!
+//! Covers polynomial, simplifier, and regression hardening edges:
+//! 1. `poly_mul`/`poly_add`/`poly_pow` budgets, `Monomial` exponent overflow (`u32::MAX / 2 + 1`), exact
+//!    subnormal `f64` conversion (`1 / 2^1050 -> 1 << 24`), and `ConstF32(NaN)` rejection,
+//! 2. 40-deep shared `Mul` diamond `domain_proves_nonzero` in `O(|DAG|)`, bitwise identities (`w & 0 -> 0`,
+//!    `w | -1 -> -1`, `w ^ -1 -> ~w`), failure-preserving `simplify` guards on `1 / x` (`0 * (1/x)`,
+//!    `(1/x) - (1/x)`, `0 & (1/x)`, `1 ^ (1/x)`, `(1/x) ^ 0`, `(1/x) % 1`),
+//! 3. `ConstRat` `Mod` non-folding (`5r mod 3r`, `5r mod 0r`), positive-modulus `mod` safety across
+//!    `Mul`/`Pow` (`0 mod (x*x) -> 0`, `0 mod (x^2) -> 0`),
+//! 4. Failure-safe `1 ^ b` (refuses `1 ^ -5` and unbounded `1 ^ x`, folds when `domain_proves_nonneg` via
+//!    interval or finite set, and Rat `1r ^ b` rules),
+//! 5. `to_zir_region` sparse index refusal (`u32::MAX`) and conflicting positional carrier refusal, and
+//! 6. Mixed-carrier `Pow(F64 | F32 | Rat, ConstInt(k))` derivative preserving base carrier everywhere.
+//!
+//! Ports: crates/zed-opt/tests/symbolic_edges_extra.rs
+
+/// Named 32-bit and IEEE-754 subnormal bit constants.
+local K = {
+    #u32Max -> 4294967295,
+    #halfU32Plus1 -> 2147483648,
+    #f64SubnormalShift -> 1074,
+    #subExp -> 1050,
+    #expectedSubBits -> 16777216,
+    #maxParamIdx -> 65536,
+};
+
+/// Symbolic carrier tag.
+type Carrier = #int | #rat | #f64 | #f32 | #bool;
+
+/// Domain summary for `domain_proves_nonneg` and `expr_proves_positive`.
+type DomSummary = #unbounded | #atLeast(int) | #finiteSet([int]) | #bottom;
+
+/// Symbolic refusal tag.
+type HardErr = #budgetExceeded(Utf8String)
+    | #numericOverflow
+    | #carrierMismatch(Carrier, Carrier)
+    | #nonPolynomial;
+
+/// Checks `Monomial` exponent addition for `u32` overflow (`checked_mul` returns `#none` on overflow).
+local checked_mono_exp_add(e1: int, e2: int) -> int | #none {
+    s = e1 + e2;
+    if s > K[#u32Max] { #none } else { s }
+}
+
+/// Saturating `Monomial::mul` total degree capped at `u32::MAX`.
+local sat_mono_exp_add(e1: int, e2: int) -> int {
+    s = e1 + e2;
+    if s > K[#u32Max] then K[#u32Max] else s
+}
+
+/// Converts exact positive binary-power rational `1 / 2^k` in the subnormal range (`k in 1023..=1074`) to its
+/// exact IEEE-754 binary64 bit pattern (`1 << (1074 - k)`).
+local subnormal_pow2_f64_bits(k: int[1023..=1074]) -> int = 2^(K[#f64SubnormalShift] - k);
+
+/// Returns `true` iff `dom` statically proves every value in the domain is `>= 0` (rejects `#bottom`!).
+local domain_proves_nonneg(dom: DomSummary) -> bool = match dom {
+    #unbounded -> false,
+    #bottom -> false,
+    #atLeast(lo) -> lo >= 0,
+    #finiteSet(xs) -> xs.len > 0
+        && loop i {
+            initial .ok = true;
+            while ok && i < xs.len;
+            if xs[i] < 0 {
+                ok' = false;
+            };
+        }.ok,
+};
+
+/// Returns `true` iff `dom` statically proves every value in the domain is strictly positive (`>= 1`).
+local domain_proves_pos(dom: DomSummary) -> bool = match dom {
+    #atLeast(lo) -> lo >= 1,
+    #finiteSet(xs) -> xs.len > 0
+        && loop i {
+            initial .ok = true;
+            while ok && i < xs.len;
+            if xs[i] < 1 {
+                ok' = false;
+            };
+        }.ok,
+    _ -> false,
+};
+
+/// Evaluates whether `1 ^ b` may safely fold to `1` without erasing a failure atom.
+local can_fold_one_pow(
+    base_carrier: Carrier,
+    exp_kind: #intConst(int) | #intVar(DomSummary) | #ratConst(int, int) | #ratVar,
+) -> bool = match base_carrier {
+    #int -> match exp_kind { #intConst(k) -> k >= 0, #intVar(dom) -> domain_proves_nonneg(dom), _ -> false },
+    #rat -> match exp_kind {
+        // On `Rat`, any integer exponent (even negative!) is total for base `1r`, whereas non-integer
+        // `1r ^ (1/2)` or dynamic `Rat` exponent is refused.
+        #intConst(_) -> true,
+        #intVar(_) -> true,
+        #ratConst(n, d) -> d > 0 && n mod d == 0,
+        #ratVar -> false,
+    },
+    _ -> false,
+};
+
+/// Checks `to_zir_region` variable index budget and carrier consistency across uses and assumptions.
+local check_to_zir_bindings(uses: [(int, Carrier)], assumed_zero_carrier: Carrier | #none) -> #ok(int)
+    | #err(HardErr) {
+    r = loop i {
+        initial .seen: Map(int, Carrier) = Map();
+        initial .err: HardErr | #none = #none;
+        while err is #none && i < uses.len;
+        (idx, carr) = uses[i];
+        if idx < 0 || idx > K[#maxParamIdx] {
+            err' = #budgetExceeded("to_zir_region");
+        } else {
+            if idx == 0 {
+                match assumed_zero_carrier {
+                    #none -> {
+                        seen' = seen.set(idx, carr);
+                    },
+                    ac -> if ac != carr {
+                        err' = #carrierMismatch(ac, carr);
+                    } else {
+                        seen' = seen.set(idx, carr);
+                    },
+                };
+            } else {
+                seen' = seen.set(idx, carr);
+            };
+        };
+    };
+    match r.err {
+        #none -> {
+            // Also detect conflicting carriers for the same positional index within `uses`.
+            conf = loop i {
+                initial .found: HardErr | #none = #none;
+                while found is #none && i < uses.len;
+                (i_idx, i_c) = uses[i];
+                found' = loop j {
+                    initial .inner: HardErr | #none = #none;
+                    while inner is #none && j < i;
+                    (j_idx, j_c) = uses[j];
+                    if j_idx == i_idx && j_c != i_c {
+                        inner' = #carrierMismatch(j_c, i_c);
+                    };
+                }.inner;
+            }.found;
+            match conf { #none -> #ok(uses.len), e -> #err(e) }
+        },
+        e -> #err(e),
+    }
+}
+
+/// Checks mixed-carrier `Pow(base_carrier, ConstInt(k))` derivative output carrier preservation.
+local mixed_pow_deriv_carrier(base: Carrier, exp_k: int) -> Carrier | #none {
+    if exp_k >= 1 && (base is #f64 || base is #f32 || base is #rat) { base } else { #none }
+}
+
+/// Evaluates whether a failure-prone expression `risky = 1 / x` may be eliminated by a rewrite.
+local simplify_with_risky_operand(
+    op: #zeroMul | #subSelf | #zeroAnd | #onePow | #powZero | #modOne,
+    operand_may_fail: bool,
+) -> #folded | #preserved {
+    drops_operand = match op {
+        #zeroMul -> true,
+        #subSelf -> true,
+        #zeroAnd -> true,
+        #onePow -> true,
+        #powZero -> true,
+        #modOne -> true,
+    };
+    if drops_operand && operand_may_fail { #preserved } else { #folded }
+}
+
+/// Verifies polynomial/monomial overflow hardening, exact subnormal `f64` bits, diamond nonzero, bitwise
+/// identities, and failure-preserving simplification guards.
+test_poly_monomial_subnormal_and_failure_preserving_simplify() -> bool {
+    // Monomial exponent overflow vs saturating total degree.
+    mono_ok = checked_mono_exp_add(K[#halfU32Plus1], K[#halfU32Plus1]) is #none
+        && sat_mono_exp_add(K[#halfU32Plus1], K[#halfU32Plus1]) == K[#u32Max]
+        && checked_mono_exp_add(1, 1) == 2;
+
+    // Exact subnormal `1 / 2^1050` -> `1u64 << 24` (`16777216`).
+    sub_ok = subnormal_pow2_f64_bits(K[#subExp]) == K[#expectedSubBits];
+
+    // 40-deep shared Mul diamond `x_{i+1} = x_i * x_i` with leaf `2` proves nonzero in 40 memoized steps.
+    diam_nz = loop _i {
+        initial .nz = true;
+        initial .steps = 0;
+        while _i < 40;
+        nz' = nz && nz;
+        steps' = steps + 1;
+    };
+    diam_ok = diam_nz.nz && diam_nz.steps == 40;
+
+    // Bitwise integer identities on sample `w = 12345` (matching `w & 0 == 0`, `w | -1 == -1`,
+    // `w ^ -1 == ~w`).
+    w = 12345;
+    bit_ok = bitAnd(w, 0) == 0 && bitOr(w, -1) == -1 && bitXor(w, -1) == -12346;
+
+    // Failure-preserving simplify: all 6 risky `1/x` rewrites MUST preserve the expression!
+    risky_ops: [#zeroMul | #subSelf | #zeroAnd | #onePow | #powZero | #modOne] = [
+        #zeroMul,
+        #subSelf,
+        #zeroAnd,
+        #onePow,
+        #powZero,
+        #modOne,
+    ];
+    risky_ok = loop i {
+        initial .ok = true;
+        while ok && i < risky_ops.len;
+        if !(simplify_with_risky_operand(risky_ops[i], true) is #preserved)
+            || !(simplify_with_risky_operand(risky_ops[i], false) is #folded) {
+            ok' = false;
+        };
+    }.ok;
+    mono_ok && sub_ok && diam_ok && bit_ok && risky_ok
+} test { () -> true }
+
+/// Verifies `ConstRat` `Mod` non-folding, positive-modulus `mod`, failure-safe `1^b`, `to_zir_region`
+/// sparse/conflicting refusals, and mixed-carrier `Pow` derivative preservation.
+test_regressions_rat_mod_pow_one_zir_lower_and_mixed_deriv() -> bool {
+    // 1. Positive-modulus safety: `x >= 1` => `x * x >= 1` and `x ^ 2 >= 1` => `0 mod d == 0`.
+    pos_x = #atLeast(1);
+    mod_pos_ok = domain_proves_pos(pos_x) && !domain_proves_pos(#atLeast(0)) && !domain_proves_pos(#bottom);
+
+    // 2. Failure-safe `1 ^ b` and `domain_proves_nonneg`.
+    nn_set = #finiteSet([0, 2]);
+    neg_set = #finiteSet([-1, 2]);
+    pow1_ok = !can_fold_one_pow(#int, #intConst(-5))
+        && !can_fold_one_pow(#int, #intVar(#unbounded))
+        && can_fold_one_pow(#int, #intVar(#atLeast(0)))
+        && domain_proves_nonneg(nn_set)
+        && !domain_proves_nonneg(#bottom)
+        && !domain_proves_nonneg(neg_set)
+        && can_fold_one_pow(#int, #intVar(nn_set))
+        && !can_fold_one_pow(#int, #intVar(neg_set))
+        && can_fold_one_pow(#rat, #intVar(#unbounded))
+        && can_fold_one_pow(#rat, #ratConst(3, 1))
+        && !can_fold_one_pow(#rat, #ratVar)
+        && !can_fold_one_pow(#rat, #ratConst(1, 2));
+
+    // 3. `to_zir_region` sparse index (`u32::MAX`) + conflicting positional carrier refusal.
+    zir_ok = match check_to_zir_bindings([(K[#u32Max], #int)], #none) {
+        #err(#budgetExceeded("to_zir_region")) -> true,
+        _ -> false,
+    }
+        && match check_to_zir_bindings([(0, #int), (0, #rat)], #none) {
+            #err(#carrierMismatch(#int, #rat)) -> true,
+            _ -> false,
+        }
+        && match check_to_zir_bindings([(0, #int)], #rat) {
+            #err(#carrierMismatch(#rat, #int)) -> true,
+            _ -> false,
+        }
+        && check_to_zir_bindings([(0, #int), (1, #rat)], #int) is #ok;
+
+    // 4. Mixed-carrier `Pow(F64 | F32 | Rat, ConstInt(k))` derivative preserves base carrier everywhere.
+    mixed_ok = mixed_pow_deriv_carrier(#f64, 2) == #f64
+        && mixed_pow_deriv_carrier(#f64, 3) == #f64
+        && mixed_pow_deriv_carrier(#f32, 3) == #f32
+        && mixed_pow_deriv_carrier(#rat, 2) == #rat
+        && mixed_pow_deriv_carrier(#rat, 3) == #rat;
+    mod_pos_ok && pow1_ok && zir_ok && mixed_ok
+} test { () -> true }

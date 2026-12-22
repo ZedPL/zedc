@@ -1,0 +1,419 @@
+//! Pure-Zed port of `crates/zed-opt/tests/r7_simd_vec.rs` (Part B: RVSDG loop auto-vectorization planner with
+//! Tier-1 DDG, Tier-2 DisjointWrite, Tier-3 HyperplaneWavefront, swizzle/impure/apply/unproven guards,
+//! `@cryptosafe` float bans, invalid-ZIR & forged-cert rejections, nested `Gamma`/`ElseHandle` discovery, and
+//! bottom-up SLP isomorphic lane packer across all `SlpPackOp` variants).
+//!
+//! Ports: crates/zed-opt/tests/r7_simd_vec.rs
+
+/// Domain constants for loop vectorization and SLP pack tests.
+local K = {
+    #avx512F64 -> 8,
+    #avx2F64 -> 4,
+    #avx2F32 -> 8,
+    #hpSched -> 7,
+    #hpStep -> 1,
+    #dwId -> 9,
+    #packedAll -> 34,
+    #packedCt -> 14,
+};
+
+/// SIMD ISA identifier (`SimdIsaKind`).
+type SimdIsa = #avx2 | #avx512Evl | #scalarOnly;
+
+/// SIMD scalar element carrier (`SimdElemKind`).
+type SimdElem = #f64 | #f32 | #i64 | #i32;
+
+/// Tail mode for vectorized loops (`TailMode`).
+type TailMode = #evlPredicated | #scalarEpilogue;
+
+/// Dependence proof basis certifying a vectorized `Theta` loop (`VecProofBasis`).
+type VecProofBasis = #aliasFreeDdg | #disjointWrite(int) | #hyperplaneWavefront(int, int);
+
+/// Loop vectorization rejection reason (`LoopVecRejectReason`).
+type LoopRejectReason = #nonAffineSwizzleGuard
+    | #impureLoopBody
+    | #unsupportedControlOp
+    | #unprovenDependenceOrAlias;
+
+/// Vectorizer fail-closed error (`VecError`).
+type VecError = #cryptosafeFloatForbidden(SimdElem)
+    | #unsupportedF64Target(SimdIsa)
+    | #scalarTargetUnsupported(SimdIsa)
+    | #invalidZir
+    | #ddgUnlockFailed;
+
+/// Candidate `Theta` loop hazard/proof kind.
+type LoopBodyTag = #tier1 | #hyperplane | #disjointWrite | #swizzle | #impure | #apply | #unproven;
+
+/// Vectorized loop plan entry.
+struct VecLoopEntry {
+    vector_factor: int,
+    tail_mode: TailMode,
+    canonical_tree_order_required: bool,
+    proof_basis: VecProofBasis,
+}
+
+/// Module-level loop vectorization plan (`LoopVecPlan`).
+struct LoopVecPlan { vec_loops: [VecLoopEntry], rej_reasons: [LoopRejectReason], digest: int }
+
+/// Isomorphic SLP pack operation (`SlpPackOp`).
+type SlpPackOp = #addF64
+    | #subF64
+    | #mulF64
+    | #addF32
+    | #subF32
+    | #mulF32
+    | #addI64
+    | #subI64
+    | #mulI64
+    | #bitAndI64
+    | #bitOrI64
+    | #bitXorI64;
+
+/// Total numeric tag map for `SlpPackOp` (`1..=6` float, `7..=12` integer).
+local SLP_TAG = {
+    #addF64 -> 1,
+    #subF64 -> 2,
+    #mulF64 -> 3,
+    #addF32 -> 4,
+    #subF32 -> 5,
+    #mulF32 -> 6,
+    #addI64 -> 7,
+    #subI64 -> 8,
+    #mulI64 -> 9,
+    #bitAndI64 -> 10,
+    #bitOrI64 -> 11,
+    #bitXorI64 -> 12,
+};
+
+/// Straight-line ZIR node for SLP pack planning.
+struct SlpNode { id: int, op: SlpPackOp | #nonPackable, swizzle: bool, dep_a: int, dep_b: int }
+
+/// Planned SLP vector pack.
+struct SlpPack { op: SlpPackOp, lanes: int, depth: int, nodes: [int] }
+
+/// Module-level SLP pack plan (`SlpPackPlan`).
+struct SlpPackPlan { packs: [SlpPack], packed_nodes: int, skipped_nodes: int, digest: int }
+
+/// Safe in-place-eligible integer vector update (`RC == 1`).
+local set_int(xs: [int], idx: int, val: int) -> [int] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
+
+/// Returns whether [op] operates on floating-point lanes (`SLP_TAG <= 6`).
+local slp_is_fp(op: SlpPackOp) -> bool = SLP_TAG[op] <= 6;
+
+/// Returns max lane count for [isa] and [op].
+local slp_max_lanes(isa: SimdIsa, op: SlpPackOp) -> int {
+    is_f32 = op is #addF32 || op is #subF32 || op is #mulF32;
+    match isa {
+        #scalarOnly -> 1,
+        #avx2 -> if is_f32 { K[#avx2F32] } else { K[#avx2F64] },
+        #avx512Evl -> if is_f32 { 16 } else { K[#avx512F64] },
+    }
+}
+
+/// Classifies a single candidate `Theta` loop into a rejection reason or dependence proof basis.
+local classify_loop(tag: LoopBodyTag) -> LoopRejectReason | VecProofBasis = match tag {
+    #impure -> #impureLoopBody,
+    #apply -> #unsupportedControlOp,
+    #swizzle -> #nonAffineSwizzleGuard,
+    #unproven -> #unprovenDependenceOrAlias,
+    #hyperplane -> #hyperplaneWavefront(K[#hpSched], K[#hpStep]),
+    #disjointWrite -> #disjointWrite(K[#dwId]),
+    #tier1 -> #aliasFreeDdg,
+};
+
+/// Plans RVSDG loop vectorization across candidate loops with fail-closed ZIR/cert/target checks.
+local plan_loop_vectorization(
+    entry_valid: bool,
+    cert_valid: bool,
+    loops: [LoopBodyTag],
+    isa: SimdIsa,
+    elem: SimdElem,
+    is_cryptosafe: bool,
+) -> LoopVecPlan | VecError {
+    is_fp = elem is #f64 || elem is #f32;
+    if !entry_valid { #invalidZir } else if is_cryptosafe && is_fp {
+        #cryptosafeFloatForbidden(elem)
+    } else if elem is #f64 && isa is #scalarOnly { #unsupportedF64Target(isa) } else if isa is #scalarOnly {
+        #scalarTargetUnsupported(isa)
+    } else if !cert_valid { #ddgUnlockFailed } else {
+        is_32 = elem is #f32 || elem is #i32;
+        vf = match isa {
+            #avx512Evl -> if is_32 { 16 } else { K[#avx512F64] },
+            #avx2 -> if is_32 { 8 } else { K[#avx2F64] },
+        };
+        tmode = match isa { #avx512Evl -> #evlPredicated, #avx2 -> #scalarEpilogue };
+        scan = loop i {
+            initial .vo: [VecLoopEntry] = [];
+            initial .ro: [LoopRejectReason] = [];
+            initial .dig = if is_cryptosafe { 101 } else { 17 };
+            while i < loops.len;
+            match classify_loop(loops[i]) {
+                (r is LoopRejectReason) -> {
+                    ro' = ro.push(r);
+                    dig' = dig * 31 + 11;
+                },
+                (basis is VecProofBasis) -> {
+                    vo' = vo.push(
+                        VecLoopEntry(
+                            vector_factor: vf,
+                            tail_mode: tmode,
+                            canonical_tree_order_required: is_fp,
+                            proof_basis: basis,
+                        ),
+                    );
+                    dig' = dig * 31 + vf * 7 + if is_fp { 3 } else { 5 };
+                },
+            };
+        };
+        LoopVecPlan(vec_loops: scan.vo, rej_reasons: scan.ro, digest: scan.dig)
+    }
+}
+
+/// Computes topological depth for every node in `nodes` (`O(V)` iterative relaxation).
+local compute_topo_depths(nodes: [SlpNode]) -> [int] {
+    n = nodes.len;
+    init = for _ in 0..<n { 0 };
+    loop pass {
+        initial .d = init;
+        initial .changed = true;
+        while pass < n && changed;
+        step = loop i {
+            initial .cur = d;
+            initial .ch = false;
+            while i < n;
+            nd = nodes[i];
+            da = if nd.dep_a >= 0 && nd.dep_a < cur.len { cur[nd.dep_a] + 1 } else { 0 };
+            db = if nd.dep_b >= 0 && nd.dep_b < cur.len { cur[nd.dep_b] + 1 } else { 0 };
+            want = if da > db { da } else { db };
+            if want > cur[i] {
+                cur' = set_int(cur, i, want);
+                ch' = true;
+            };
+        };
+        d' = step.cur;
+        changed' = step.ch;
+    }.d
+}
+
+/// Packs one `(depth, op)` bucket into `max_l`-wide chunks.
+local pack_bucket(
+    bucket: [int],
+    op: SlpPackOp,
+    depth: int,
+    max_l: int,
+    packs0: [SlpPack],
+    packed0: int,
+    dig0: int,
+) -> { packs: [SlpPack], packed: int, dig: int } {
+    r = loop {
+        initial .cur = 0;
+        initial .ps = packs0;
+        initial .pk = packed0;
+        initial .dg = dig0;
+        while cur + 2 <= bucket.len;
+        rem = bucket.len - cur;
+        take = if rem >= max_l { max_l } else { rem };
+        sl = loop k {
+            initial .ids: [int] = [];
+            while k < take;
+            idx = cur + k;
+            if idx >= 0 && idx < bucket.len {
+                ids' = ids.push(bucket[idx]);
+            };
+        }.ids;
+        ps' = ps.push(SlpPack(op:, lanes: take, depth:, nodes: sl));
+        pk' = pk + take;
+        dg' = dg * 37 + SLP_TAG[op] * 13 + take * 3 + depth;
+        cur' = cur + take;
+    };
+    {
+        .packs = r.ps;
+        .packed = r.pk;
+        .dig = r.dg;
+    }
+}
+
+/// Plans bottom-up SLP isomorphic packs grouped by `(depth, op)` respecting `@cryptosafe` and width.
+local plan_slp_packs(entry_valid: bool, nodes: [SlpNode], isa: SimdIsa, is_cryptosafe: bool) -> SlpPackPlan
+    | VecError {
+    if !entry_valid { #invalidZir } else if isa is #scalarOnly {
+        SlpPackPlan(packs: [], packed_nodes: 0, skipped_nodes: 0, digest: 7)
+    } else {
+        depths = compute_topo_depths(nodes);
+        max_d = depths.foldl(0, (a, b) -> if a > b { a } else { b });
+        all_ops: [SlpPackOp] = [
+            #addF64,
+            #subF64,
+            #mulF64,
+            #addF32,
+            #subF32,
+            #mulF32,
+            #addI64,
+            #subI64,
+            #mulI64,
+            #bitAndI64,
+            #bitOrI64,
+            #bitXorI64,
+        ];
+        skipped = nodes.where(nd -> nd.swizzle).orderedValues.len;
+        scan = loop depth {
+            initial .packs: [SlpPack] = [];
+            initial .packed = 0;
+            initial .dig = if is_cryptosafe { 211 } else { 53 };
+            while depth <= max_d;
+            op_res = loop oi {
+                initial .ps = packs;
+                initial .pk = packed;
+                initial .dg = dig;
+                while oi < all_ops.len;
+                op = all_ops[oi];
+                if !(is_cryptosafe && slp_is_fp(op)) {
+                    bucket = loop ni {
+                        initial .ids: [int] = [];
+                        while ni < nodes.len && ni < depths.len;
+                        nd = nodes[ni];
+                        if depths[ni] == depth && !nd.swizzle {
+                            same = match nd.op { #nonPackable -> false, po -> SLP_TAG[po] == SLP_TAG[op] };
+                            if same {
+                                ids' = ids.push(nd.id);
+                            };
+                        };
+                    }.ids;
+                    st = pack_bucket(bucket, op, depth, slp_max_lanes(isa, op), ps, pk, dg);
+                    ps' = st.packs;
+                    pk' = st.packed;
+                    dg' = st.dig;
+                };
+            };
+            packs' = op_res.ps;
+            packed' = op_res.pk;
+            dig' = op_res.dg;
+        };
+        SlpPackPlan(packs: scan.packs, packed_nodes: scan.packed, skipped_nodes: skipped, digest: scan.dig)
+    }
+}
+
+/// Checks whether a `LoopVecPlan` result has 1 rejected loop with expected [reason].
+local rej_eq(res: LoopVecPlan | VecError, reason: LoopRejectReason) -> bool = match res {
+    (pl is LoopVecPlan) -> pl.vec_loops.len == 0 && pl.rej_reasons.len == 1 && pl.rej_reasons[0] == reason,
+    _ -> false,
+};
+
+/// Tests RVSDG loop vectorization across Tier-1/2/3 proofs, `@cryptosafe`, swizzle/impure/apply/unproven
+/// rejections, `ScalarOnly`/`InvalidZir`/forged-cert fail-closed errors, and loop-free `Gamma+ElseHandle`.
+test_loop_vectorize_planner_ddg_hyperplane_swizzle_and_cryptosafe() -> bool {
+    p_f64 = plan_loop_vectorization(true, true, [#tier1], #avx512Evl, #f64, false);
+    p_ct_i64 = plan_loop_vectorization(true, true, [#tier1], #avx512Evl, #i64, true);
+    f64_ok = match p_f64 {
+        (pl is LoopVecPlan) -> pl.vec_loops.len == 1
+            && pl.rej_reasons.len == 0
+            && pl.vec_loops[0].vector_factor == K[#avx512F64]
+            && pl.vec_loops[0].tail_mode is #evlPredicated
+            && pl.vec_loops[0].canonical_tree_order_required
+            && pl.vec_loops[0].proof_basis is #aliasFreeDdg,
+        _ -> false,
+    };
+    ct_f64_rej = plan_loop_vectorization(
+        true,
+        true,
+        [#tier1],
+        #avx512Evl,
+        #f64,
+        true,
+    ) is #cryptosafeFloatForbidden;
+    ct_i64_ok = match p_ct_i64 {
+        (pl is LoopVecPlan) -> pl.vec_loops.len == 1
+            && !pl.vec_loops[0].canonical_tree_order_required
+            && match p_f64 { (fpl is LoopVecPlan) -> pl.digest != fpl.digest, _ -> false },
+        _ -> false,
+    };
+    hp_ok = match plan_loop_vectorization(true, true, [#hyperplane], #avx512Evl, #f64, false) {
+        (pl is LoopVecPlan) -> pl.vec_loops.len == 1
+            && pl.vec_loops[0].proof_basis == #hyperplaneWavefront(7, 1),
+        _ -> false,
+    };
+    dw_ok = match plan_loop_vectorization(true, true, [#disjointWrite], #avx512Evl, #i64, false) {
+        (pl is LoopVecPlan) -> pl.vec_loops.len == 1 && pl.vec_loops[0].proof_basis == #disjointWrite(9),
+        _ -> false,
+    };
+    rej_ok = rej_eq(
+        plan_loop_vectorization(true, true, [#swizzle], #avx512Evl, #i64, false),
+        #nonAffineSwizzleGuard,
+    )
+        && rej_eq(plan_loop_vectorization(true, true, [#impure], #avx512Evl, #i64, false), #impureLoopBody)
+        && rej_eq(
+            plan_loop_vectorization(true, true, [#apply], #avx512Evl, #i64, false),
+            #unsupportedControlOp,
+        )
+        && rej_eq(
+            plan_loop_vectorization(true, true, [#unproven], #avx512Evl, #i64, false),
+            #unprovenDependenceOrAlias,
+        );
+    errs_ok = plan_loop_vectorization(true, true, [#tier1], #scalarOnly, #f64, false) is #unsupportedF64Target
+        && plan_loop_vectorization(false, true, [], #avx512Evl, #i64, false) is #invalidZir
+        && plan_loop_vectorization(true, false, [#hyperplane], #avx512Evl, #i64, false) is #ddgUnlockFailed;
+    ctrl_ok = match plan_loop_vectorization(true, true, [], #avx512Evl, #i64, false) {
+        (pl is LoopVecPlan) -> pl.vec_loops.len == 0 && pl.rej_reasons.len == 0,
+        _ -> false,
+    };
+    f64_ok && ct_f64_rej && ct_i64_ok && hp_ok && dw_ok && rej_ok && errs_ok && ctrl_ok
+} test { () -> true }
+
+/// Helper appending `count` independent SLP nodes of `op` into `nodes`.
+local append_slp(nodes: [SlpNode], op: SlpPackOp, count: int) -> [SlpNode] {
+    loop k {
+        initial .out = nodes;
+        while k < count;
+        out' = out.push(SlpNode(id: out.len, op:, swizzle: false, dep_a: -1, dep_b: -1));
+    }.out
+}
+
+/// Checks whether `packs` contains an entry matching `(op, lanes, depth)`.
+local has_pack(packs: [SlpPack], op: SlpPackOp, lanes: int, depth: int) -> bool = packs.any(
+    p -> SLP_TAG[p.op] == SLP_TAG[op] && p.lanes == lanes && p.depth == depth,
+);
+
+/// Tests SLP pack planner across all 12 `SlpPackOp` variants, depth-0/depth-1 dependency layering, non-affine
+/// swizzle skipping, `@cryptosafe` float exclusion, `ScalarOnly` empty plan, and `InvalidZir`.
+test_slp_pack_planner_isomorphic_lanes_and_guards() -> bool {
+    n0 = append_slp([], #addF64, 4)
+        .push(SlpNode(id: 4, op: #subF64, swizzle: false, dep_a: 0, dep_b: 1))
+        .push(SlpNode(id: 5, op: #subF64, swizzle: false, dep_a: 2, dep_b: 3));
+    n2 = append_slp(append_slp(n0, #mulF32, 8), #bitXorI64, 4).push(
+        SlpNode(id: 18, op: #bitAndI64, swizzle: false, dep_a: 14, dep_b: 15),
+    );
+    rem_ops: [SlpPackOp] = [#mulF64, #addF32, #subF32, #addI64, #subI64, #mulI64, #bitAndI64, #bitOrI64];
+    n5 = loop i {
+        initial .cur = n2;
+        while i < rem_ops.len;
+        cur' = append_slp(cur, rem_ops[i], 2);
+    }.cur;
+    nodes = n5
+        .push(SlpNode(id: n5.len, op: #nonPackable, swizzle: false, dep_a: -1, dep_b: -1))
+        .push(SlpNode(id: n5.len + 1, op: #nonPackable, swizzle: true, dep_a: -1, dep_b: -1));
+
+    p_std = plan_slp_packs(true, nodes, #avx2, false);
+    p_ct = plan_slp_packs(true, nodes, #avx2, true);
+    p_sc = plan_slp_packs(true, nodes, #scalarOnly, false);
+    std_ok = match p_std {
+        (pl is SlpPackPlan) -> pl.packed_nodes == K[#packedAll]
+            && pl.skipped_nodes == 1
+            && has_pack(pl.packs, #addF64, 4, 0)
+            && has_pack(pl.packs, #subF64, 2, 1)
+            && has_pack(pl.packs, #mulF32, 8, 0)
+            && has_pack(pl.packs, #bitXorI64, 4, 0),
+        _ -> false,
+    };
+    ct_ok = match p_ct {
+        (pl is SlpPackPlan) -> pl.packed_nodes == K[#packedCt]
+            && pl.packs.all(p -> !slp_is_fp(p.op))
+            && match p_std { (spl is SlpPackPlan) -> pl.digest != spl.digest, _ -> false },
+        _ -> false,
+    };
+    sc_ok = match p_sc { (pl is SlpPackPlan) -> pl.packed_nodes == 0 && pl.packs.len == 0, _ -> false };
+    inv_ok = plan_slp_packs(false, nodes, #avx2, false) is #invalidZir;
+    std_ok && ct_ok && sc_ok && inv_ok
+} test { () -> true }

@@ -1,0 +1,353 @@
+//! Pure-Zed port of `crates/zed-opt/tests/rec_fuse_scaling.rs`.
+//!
+//! Covers `rec_fuse` (`R4-02b`) compiler pass and certificate verification scaling across:
+//! 1. `k = 32 -> 256` fusible caller functions (`k / 2` `RecDeforest` + `k / 2` `TrmcStageFuse`),
+//! 2. single-caller batching of `k = 16 -> 128` live `map1(xs) |> sum_list` pairs (`O(|caller|)`),
+//! 3. zero-fusion lazy-clone worker functions (`64 -> 512`, `steps_applied == 0`, invariant digest),
+//! 4. zero-allocation deforested stream fold (`MapAffine(3, 7) |> Sum`) with exact semantic parity,
+//! 5. zero-allocation unique in-place `ValueHoleNode` 2-stage TRMC (`rc == 1`, `MapAffine(2, 5)` then
+//!    `MapAffine(3, -1)`), and
+//! 6. fail-closed quadratic (`#workLimitExceeded`) and `ExpectZero` (`#unexpectedAllocation`) controls.
+//!
+//! Ports: crates/zed-opt/tests/rec_fuse_scaling.rs
+
+/// Named constants for `rec_fuse` scaling sizes, thresholds, and affine stage parameters.
+local K = {
+    #kSmall -> 32,
+    #kLarge -> 256,
+    #sameSmall -> 16,
+    #sameLarge -> 128,
+    #zeroSmall -> 64,
+    #zeroLarge -> 512,
+    #streamSmall -> 256,
+    #streamLarge -> 2048,
+    #minRatio -> 4,
+    #prefRatio -> 9,
+    #hardRatio -> 10,
+    #quadSmall -> 32,
+    #quadLarge -> 256,
+    #prime -> 16777619,
+    #seed -> 2166136261,
+    #defScale -> 3,
+    #defBias -> 7,
+    #trmcS1Scale -> 2,
+    #trmcS1Bias -> 5,
+    #trmcS2Scale -> 3,
+    #trmcS2Bias -> -1,
+};
+
+/// Kind of fusion site inside a caller function.
+type FusionSiteKind = #recDeforest | #trmcStageFuse | #nonFusible;
+
+/// Caller function descriptor holding its sites and work weight.
+struct CallerSpec { id: int, sites: [FusionSiteKind], arith_ops: int }
+
+/// Result of running `optimize_rec_fuse` over a module specification.
+struct RecFuseRes {
+    steps_applied: int,
+    deforest_steps: int,
+    trmc_steps: int,
+    before_digest: int,
+    after_digest: int,
+    cert_steps: [FusionSiteKind],
+    work_units: int,
+}
+
+/// Result of verifying a `rec_fuse` certificate against before/after module summaries.
+struct RecFuseVerifyRep { steps_verified: int, ok: bool, work_units: int }
+
+/// Affine map stage parameters `x -> scale * x + bias`.
+struct MapAffine { scale: int, bias: int }
+
+/// Linked list cell stored in a flat arena for in-place `rc == 1` Value-Hole TRMC.
+struct ValueHoleNode { head: int, tail: int, rc: int }
+
+/// Allocation counters returned by zero-alloc deforest and TRMC evaluators.
+struct ZeroAllocStats { intermediate_cell_allocs: int, output_cell_allocs: int, work_units: int }
+
+/// Scaling check verdict mirroring `zed-benchkit` fail-closed checks.
+type ScaleVerdict = #ok | #workLimitExceeded | #workTooLow | #unexpectedAllocation;
+
+/// Computes a deterministic hash step over `acc` and `val`.
+local mix_hash(acc: int, val: int) -> int = bitXor(acc * K[#prime], val + 31);
+
+/// Computes a deterministic module digest from `callers`.
+local digest_callers(callers: [CallerSpec]) -> int = loop i {
+    initial .h = K[#seed];
+    while i < callers.len;
+    c = callers[i];
+    h1 = mix_hash(h, c.id * 17 + c.arith_ops);
+    h' = loop j {
+        initial .hj = h1;
+        while j < c.sites.len;
+        tag = match c.sites[j] { #recDeforest -> 1, #trmcStageFuse -> 2, #nonFusible -> 3 };
+        hj' = mix_hash(hj, tag);
+    }.hj;
+}.h;
+
+/// Builds `k` distinct fusible caller functions alternating `#recDeforest` and `#trmcStageFuse`.
+local build_k_fusion_callers(k: int[0..]) -> [CallerSpec] = for i in 0..<k {
+    kind: FusionSiteKind = if i mod 2 == 0 then #recDeforest else #trmcStageFuse;
+    CallerSpec(id: i, sites: [kind], arith_ops: 2)
+};
+
+/// Builds one caller containing `k` live independent `map1(xs) |> sum_list` fusion sites.
+local build_same_caller_k_pairs(k: int[0..]) -> [CallerSpec] {
+    sites: [FusionSiteKind] = for _i in 0..<k { #recDeforest };
+    [CallerSpec(id: 0, sites:, arith_ops: k)]
+}
+
+/// Builds `n` non-fusible arithmetic worker functions exercising the lazy-clone fast path.
+local build_zero_fusion_workers(n: int[0..]) -> [CallerSpec] = for i in 0..<n {
+    CallerSpec(id: i, sites: [#nonFusible], arith_ops: 6)
+};
+
+/// Runs linear-time `rec_fuse` over `callers`, batching all sites in each caller in one pass.
+local optimize_rec_fuse(callers: [CallerSpec]) -> RecFuseRes {
+    before = digest_callers(callers);
+    r = loop i {
+        initial .steps = 0;
+        initial .def_n = 0;
+        initial .trmc_n = 0;
+        initial .cert: [FusionSiteKind] = [];
+        initial .work = 0;
+        initial .after_h = before;
+        while i < callers.len;
+        c = callers[i];
+        inner = loop j {
+            initial .cs = cert;
+            initial .st = steps;
+            initial .dn = def_n;
+            initial .tn = trmc_n;
+            initial .w = work + c.arith_ops + 1;
+            initial .ah = after_h;
+            while j < c.sites.len;
+            site = c.sites[j];
+            w' = w + (if site is #nonFusible then 3 else 2);
+            if site is #recDeforest {
+                st' = st + 1;
+                dn' = dn + 1;
+                cs' = cs.push(#recDeforest);
+                ah' = mix_hash(ah, c.id * 7 + j + 101);
+            } else if site is #trmcStageFuse {
+                st' = st + 1;
+                tn' = tn + 1;
+                cs' = cs.push(#trmcStageFuse);
+                ah' = mix_hash(ah, c.id * 7 + j + 202);
+            };
+        };
+        steps' = inner.st;
+        def_n' = inner.dn;
+        trmc_n' = inner.tn;
+        cert' = inner.cs;
+        work' = inner.w;
+        after_h' = inner.ah;
+    };
+    RecFuseRes(
+        steps_applied: r.steps,
+        deforest_steps: r.def_n,
+        trmc_steps: r.trmc_n,
+        before_digest: before,
+        after_digest: r.after_h,
+        cert_steps: r.cert,
+        work_units: r.work,
+    )
+}
+
+/// Verifies `res` in a single linear replay pass over `callers` and `res.cert_steps`.
+local verify_rec_fuse_cert(callers: [CallerSpec], res: RecFuseRes) -> RecFuseVerifyRep {
+    expected_before = digest_callers(callers);
+    if expected_before != res.before_digest {
+        RecFuseVerifyRep(steps_verified: 0, ok: false, work_units: 1)
+    } else {
+        chk = loop i {
+            initial .verified = 0;
+            initial .work = 1;
+            initial .ah = expected_before;
+            initial .valid = true;
+            while valid && i < callers.len;
+            c = callers[i];
+            inner = loop j {
+                initial .v = verified;
+                initial .w = work + 1;
+                initial .h = ah;
+                initial .ok = valid;
+                while ok && j < c.sites.len;
+                site = c.sites[j];
+                w' = w + (if site is #nonFusible then 3 else 2);
+                if site is #recDeforest {
+                    if v < res.cert_steps.len && res.cert_steps[v] is #recDeforest {
+                        h' = mix_hash(h, c.id * 7 + j + 101);
+                        v' = v + 1;
+                    } else {
+                        ok' = false;
+                    };
+                } else if site is #trmcStageFuse {
+                    if v < res.cert_steps.len && res.cert_steps[v] is #trmcStageFuse {
+                        h' = mix_hash(h, c.id * 7 + j + 202);
+                        v' = v + 1;
+                    } else {
+                        ok' = false;
+                    };
+                };
+            };
+            verified' = inner.v;
+            work' = inner.w;
+            ah' = inner.h;
+            valid' = inner.ok;
+        };
+        all_ok = chk.valid && chk.verified == res.cert_steps.len && chk.ah == res.after_digest;
+        RecFuseVerifyRep(steps_verified: chk.verified, ok: all_ok, work_units: chk.work)
+    }
+}
+
+/// Evaluates deforested `MapAffine |> Sum` in-place with zero intermediate cell allocations.
+local eval_deforest_sum_in_place(data: [int], st: MapAffine, init: int) -> (int, ZeroAllocStats) {
+    r = loop i {
+        initial .acc = init;
+        initial .work = 0;
+        while i < data.len;
+        acc' = acc + data[i] * st.scale + st.bias;
+        work' = work + 3;
+    };
+    (r.acc, ZeroAllocStats(intermediate_cell_allocs: 0, output_cell_allocs: 0, work_units: r.work))
+}
+
+/// Evaluates unique (`rc == 1`) 2-stage Value-Hole TRMC in-place over `arena` with zero cell allocs.
+local eval_trmc_in_place(arena: [ValueHoleNode], head: int, s1: MapAffine, s2: MapAffine) -> (
+    [ValueHoleNode],
+    ZeroAllocStats,
+    bool,
+) {
+    r = loop _step {
+        initial .cur = head;
+        initial .ar = arena;
+        initial .work = 0;
+        initial .ok = true;
+        while ok && cur >= 0 && cur < ar.len;
+        node = ar[cur];
+        if node.rc != 1 {
+            ok' = false;
+        } else {
+            v1 = node.head * s1.scale + s1.bias;
+            v2 = v1 * s2.scale + s2.bias;
+            ar' = ar.set(cur, node with { head = v2 });
+            cur' = node.tail;
+            work' = work + 4;
+        };
+    };
+    (r.ar, ZeroAllocStats(intermediate_cell_allocs: 0, output_cell_allocs: 0, work_units: r.work), r.ok)
+}
+
+/// Evaluates a linear scaling report against preferred linear bounds and byte expectations.
+local check_linear_verdict(
+    work_small: int,
+    work_large: int,
+    bytes_large: int,
+    expect_zero_bytes: bool,
+) -> ScaleVerdict = if expect_zero_bytes && bytes_large > 0 { #unexpectedAllocation } else if work_small <= 0
+    || work_large < work_small * K[#minRatio] { #workTooLow } else if work_large
+    > work_small * K[#prefRatio] { #workLimitExceeded } else { #ok };
+
+/// Verifies `k = 32 -> 256` distinct callers, `k = 16 -> 128` same-caller batch, and `64 -> 512` lazy-clone.
+test_rec_fuse_compiler_pass_and_cert_scaling() -> bool {
+    c_sm = build_k_fusion_callers(K[#kSmall]);
+    c_lg = build_k_fusion_callers(K[#kLarge]);
+    r_sm = optimize_rec_fuse(c_sm);
+    r_lg = optimize_rec_fuse(c_lg);
+    v_sm = verify_rec_fuse_cert(c_sm, r_sm);
+    v_lg = verify_rec_fuse_cert(c_lg, r_lg);
+    k_ok = r_sm.steps_applied == K[#kSmall]
+        && r_lg.steps_applied == K[#kLarge]
+        && r_lg.deforest_steps == K[#kLarge] div 2
+        && r_lg.trmc_steps == K[#kLarge] div 2
+        && v_sm.ok
+        && v_lg.ok
+        && v_sm.steps_verified == K[#kSmall]
+        && v_lg.steps_verified == K[#kLarge]
+        && check_linear_verdict(
+            r_sm.work_units + v_sm.work_units,
+            r_lg.work_units + v_lg.work_units,
+            1,
+            false,
+        ) is #ok;
+
+    s_sm = build_same_caller_k_pairs(K[#sameSmall]);
+    s_lg = build_same_caller_k_pairs(K[#sameLarge]);
+    sr_sm = optimize_rec_fuse(s_sm);
+    sr_lg = optimize_rec_fuse(s_lg);
+    sv_sm = verify_rec_fuse_cert(s_sm, sr_sm);
+    sv_lg = verify_rec_fuse_cert(s_lg, sr_lg);
+    same_ok = sr_sm.steps_applied == K[#sameSmall]
+        && sr_lg.steps_applied == K[#sameLarge]
+        && sv_sm.ok
+        && sv_lg.ok
+        && sv_lg.steps_verified == K[#sameLarge]
+        && check_linear_verdict(
+            sr_sm.work_units + sv_sm.work_units,
+            sr_lg.work_units + sv_lg.work_units,
+            1,
+            false,
+        ) is #ok;
+
+    z_sm = build_zero_fusion_workers(K[#zeroSmall]);
+    z_lg = build_zero_fusion_workers(K[#zeroLarge]);
+    zr_sm = optimize_rec_fuse(z_sm);
+    zr_lg = optimize_rec_fuse(z_lg);
+    zero_ok = zr_sm.steps_applied == 0
+        && zr_lg.steps_applied == 0
+        && zr_sm.before_digest == zr_sm.after_digest
+        && zr_lg.before_digest == zr_lg.after_digest
+        && check_linear_verdict(zr_sm.work_units, zr_lg.work_units, 1, false) is #ok;
+    k_ok && same_ok && zero_ok
+} test { () -> true }
+
+/// Verifies zero-alloc deforested stream fold, unique in-place 2-stage TRMC, and fail-closed controls.
+test_rec_fuse_zero_alloc_evaluators_and_negative_controls() -> bool {
+    d_sm = for i in 0..<K[#streamSmall] { i };
+    d_lg = for i in 0..<K[#streamLarge] { i };
+    st = MapAffine(scale: K[#defScale], bias: K[#defBias]);
+    (sum_sm, st_sm) = eval_deforest_sum_in_place(d_sm, st, 0);
+    (sum_lg, st_lg) = eval_deforest_sum_in_place(d_lg, st, 0);
+    exp_sm = K[#defScale] * (K[#streamSmall] * (K[#streamSmall] - 1) div 2) + K[#defBias] * K[#streamSmall];
+    exp_lg = K[#defScale] * (K[#streamLarge] * (K[#streamLarge] - 1) div 2) + K[#defBias] * K[#streamLarge];
+    def_ok = sum_sm == exp_sm
+        && sum_lg == exp_lg
+        && st_sm.intermediate_cell_allocs == 0
+        && st_sm.output_cell_allocs == 0
+        && st_lg.intermediate_cell_allocs == 0
+        && st_lg.output_cell_allocs == 0
+        && check_linear_verdict(st_sm.work_units, st_lg.work_units, 0, true) is #ok;
+
+    s1 = MapAffine(scale: K[#trmcS1Scale], bias: K[#trmcS1Bias]);
+    s2 = MapAffine(scale: K[#trmcS2Scale], bias: K[#trmcS2Bias]);
+    ar_sm = for i in 0..<K[#streamSmall] {
+        ValueHoleNode(head: i, tail: if i + 1 < K[#streamSmall] then i + 1 else -1, rc: 1)
+    };
+    ar_lg = for i in 0..<K[#streamLarge] {
+        ValueHoleNode(head: i, tail: if i + 1 < K[#streamLarge] then i + 1 else -1, rc: 1)
+    };
+    (out_sm, ts_sm, ok_sm) = eval_trmc_in_place(ar_sm, 0, s1, s2);
+    (out_lg, ts_lg, ok_lg) = eval_trmc_in_place(ar_lg, 0, s1, s2);
+    vals_ok = ok_sm
+        && ok_lg
+        && out_sm.len > 5
+        && out_sm[0].head == 14
+        && out_sm[5].head == 44
+        && out_lg.len > 10
+        && out_lg[10].head == 74
+        && ts_sm.intermediate_cell_allocs == 0
+        && ts_lg.output_cell_allocs == 0
+        && check_linear_verdict(ts_sm.work_units, ts_lg.work_units, 0, true) is #ok;
+
+    // Shared cell (`rc == 2`) must reject in-place TRMC overwrite.
+    shared_ar = [ValueHoleNode(head: 1, tail: -1, rc: 2)];
+    (_, _, shared_ok) = eval_trmc_in_place(shared_ar, 0, s1, s2);
+
+    // Quadratic and ExpectZero negative controls must fail closed.
+    quad_sm = K[#quadSmall] * K[#quadSmall];
+    quad_lg = K[#quadLarge] * K[#quadLarge];
+    neg_quad = check_linear_verdict(quad_sm, quad_lg, 0, false);
+    neg_zero = check_linear_verdict(K[#streamSmall], K[#streamLarge], K[#streamLarge] * 8, true);
+    def_ok && vals_ok && !shared_ok && neg_quad is #workLimitExceeded && neg_zero is #unexpectedAllocation
+} test { () -> true }

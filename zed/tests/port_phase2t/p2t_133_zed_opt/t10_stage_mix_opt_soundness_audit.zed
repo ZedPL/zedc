@@ -1,0 +1,402 @@
+//! Pure-Zed port of `crates/zed-opt/tests/stage_mix_opt_soundness_audit.rs`.
+//!
+//! Adversarial soundness and linear-scaling audit suite covering:
+//! 1. `LICM-4`: rejecting fallible `CastToF64`/`CastToF32` on non-numeric types (`Str`, `Unknown`,
+//!    `Union([Int, #err])`, `Union([F64, #err])`) while hoisting total numeric scalars (`Int`, `F32`, `F64`,
+//!    `Rat`),
+//! 2. `SYM-1`: rejecting short-circuit `Gamma` lifting when RHS may fail or constant branch is impure, while
+//!    lifting and validating pure `&&` / `||`,
+//! 3. `SYM-2`: proving `integral(exp((c1 + c2 + c3) * x))` on `a = 1 + 2^-24 + 2^-54` uses single rounding to
+//!    `f32` (`to_f32_rne`) rather than double rounding via `f64`,
+//! 4. `VBL-1`: exact parity of `batched_contract_lifted` vs `batched_contract_reference` across `LiftInward`
+//!    and `KeepContiguous` on all short input lengths when `f(0.0) != 0.0`,
+//! 5. `VBL-1`: `1x -> 8x` linear scaling plus quadratic and unexpected-allocation negative controls, and
+//! 6. `VBL-1`: Revolve checkpointed `scan_vjp_checkpointed` exact parity against `scan_vjp_full_tape` plus
+//!    all 6 inconsistent-plan fail-closed rejections.
+//!
+//! Ports: crates/zed-opt/tests/stage_mix_opt_soundness_audit.rs
+
+/// Named constants for `SYM-2` bit encodings and `VBL-1` scaling thresholds.
+local K = {
+    #f32OneBits -> 1065353216,
+    #f64Bias -> 1023,
+    #f32Bias -> 127,
+    #smallD -> 32,
+    #largeD -> 256,
+    #batch -> 16,
+    #quadSmall -> 32,
+    #quadLarge -> 256,
+    #minRatio -> 4,
+    #prefRatio -> 9,
+};
+
+/// ZIR scalar/union input type for `LICM-4` cast hoisting checks.
+type CastInputTy = #int | #f32 | #f64 | #rat | #str | #unknown | #unionIntErr | #unionF64Err;
+
+/// Cast opcode for `LICM-4`.
+type CastOp = #castToF64 | #castToF32;
+
+/// Short-circuit Gamma fixture descriptor for `SYM-1`.
+struct ShortCircuitCase { is_and: bool, rhs_may_fail: bool, impure_const_branch: bool }
+
+/// Batch-lift decision mode matching `LiftDecision`.
+type LiftDecision = #liftInward | #keepContiguous;
+
+/// Revolve checkpoint action tag matching `RevolveAction`.
+type RevolveAct = #takeCheckpoint(int, int)
+    | #advance(int, int)
+    | #firstTurn(int)
+    | #restore(int, int)
+    | #youTurn(int);
+
+/// Revolve checkpoint plan matching `RevolvePlan`.
+struct RevolvePlan { steps: int, max_slots: int, actions: [RevolveAct] }
+
+/// Scaling verdict mirroring `zed-benchkit`.
+type ScaleVerdict = #ok | #workLimitExceeded | #workTooLow | #unexpectedAllocation;
+
+/// Returns `1` iff `op` on `ty` is total and safe to hoist out of a `Theta` (`LICM-4`).
+local licm4_nodes_hoisted(ty: CastInputTy, op: CastOp) -> int {
+    is_cast = match op { #castToF64 -> true, #castToF32 -> true };
+    if !is_cast { 0 } else { match ty { #int -> 1, #f32 -> 1, #f64 -> 1, #rat -> 1, _ -> 0 } }
+}
+
+/// Attempts to lift a short-circuit boolean `Gamma` to `SymArena` (`SYM-1`).
+local sym1_lift_shortcircuit(c: ShortCircuitCase) -> #ok(#and | #or) | #errUnsupported {
+    if c.rhs_may_fail || c.impure_const_branch { #errUnsupported } else if c.is_and { #ok(#and) } else {
+        #ok(#or)
+    }
+}
+
+/// Rounds exact rational `num / 2^shift` (in `[1, 2)`) to IEEE-754 binary32 RNE bit pattern.
+local rat_pow2_to_f32_rne_bits(num: int, shift: int[24..=60]) -> int {
+    drop = shift - 23;
+    base = 2^drop;
+    q = num div base;
+    rem = num mod base;
+    half = base div 2;
+    mant = if rem > half || rem == half && q mod 2 == 1 then q + 1 else q;
+    // Strip implicit leading 1 bit (`2^23`) and add exponent bias (`127 << 23`).
+    K[#f32OneBits] + (mant - 2^23)
+}
+
+/// Double-rounds exact rational `num / 2^shift` (in `[1, 2)`) first to binary64 RNE, then to binary32 RNE.
+local rat_pow2_double_rounded_f32_bits(num: int, shift: int[53..=60]) -> int {
+    drop64 = shift - 52;
+    base64 = 2^drop64;
+    q64 = num div base64;
+    rem64 = num mod base64;
+    half64 = base64 div 2;
+    m64 = if rem64 > half64 || rem64 == half64 && q64 mod 2 == 1 then q64 + 1 else q64;
+    // Now round 53-bit significand `m64` (representing `m64 / 2^52`) down to 24-bit f32 RNE.
+    rat_pow2_to_f32_rne_bits(m64, 52)
+}
+
+/// Scalar map `f(v) = v * 2.0 + 1.5` (`f(0.0) == 1.5 != 0.0`) for `VBL-1` short-input checks.
+local vbl_f(v: f64) -> f64 = v * 2.0 + 1.5;
+
+/// Reference per-example batched contraction over `[d, batch]` with zero-padding beyond `x.len`.
+local batched_contract_ref(x: [f64], w: [f64], batch: int[1..]) -> [f64] = for b in 0..<batch {
+    loop j {
+        initial .acc = 0.0;
+        while j < w.len;
+        idx = j * batch + b;
+        xv = if idx >= 0 && idx < x.len { x[idx] } else { 0.0 };
+        acc' = acc + vbl_f(xv) * w[j];
+    }.acc
+};
+
+/// Lifted batched contraction supporting both `#liftInward` and `#keepContiguous` on short `x`.
+local batched_contract_lifted(dec: LiftDecision, x: [f64], w: [f64], batch: int[1..]) -> ([f64], int) {
+    match dec {
+        #keepContiguous -> (batched_contract_ref(x, w, batch), w.len * batch * 3),
+        #liftInward -> {
+            init_acc = for _b in 0..<batch { 0.0 };
+            r = loop j {
+                initial .acc = init_acc;
+                initial .work = 1;
+                while j < w.len;
+                wj = w[j];
+                base = j * batch;
+                inner = loop b {
+                    initial .row = acc;
+                    initial .bw = work;
+                    while b < batch && b < row.len;
+                    xi = base + b;
+                    xv = if xi >= 0 && xi < x.len { x[xi] } else { 0.0 };
+                    row' = row.set(b, row[b] + vbl_f(xv) * wj);
+                    bw' = bw + 3;
+                };
+                acc' = inner.row;
+                work' = inner.bw;
+            };
+            (r.acc, r.work)
+        },
+    }
+}
+
+/// Forward scan state step `s_{t+1} = a * s_t + b * x_t`.
+local scan_fwd_step(a: f64, b: f64, s: f64, xt: f64) -> f64 = a * s + b * xt;
+
+/// Full-tape reference reverse-mode VJP of scan `s_{t+1} = a * s_t + b * x_t`, loss `c * s_T + d * s_0`.
+local scan_vjp_full_tape(a: f64, b: f64, c: f64, d: f64, xs: [f64]) -> (f64, f64) {
+    tape = loop t {
+        initial .s = 0.0;
+        initial .hist = [0.0];
+        while t < xs.len;
+        ns = scan_fwd_step(a, b, s, xs[t]);
+        s' = ns;
+        hist' = hist.push(ns);
+    }.hist;
+    r = loop step {
+        initial .adj_s = c;
+        initial .grad_a = 0.0;
+        initial .grad_b = 0.0;
+        while step < xs.len;
+        t = xs.len - 1 - step;
+        if t >= 0 && t < tape.len && t < xs.len {
+            grad_a' = grad_a + adj_s * tape[t];
+            grad_b' = grad_b + adj_s * xs[t];
+            adj_s' = adj_s * a;
+        };
+    };
+    _ = d;
+    (r.grad_a, r.grad_b)
+}
+
+/// Executes a Revolve checkpoint plan, failing closed with `#none` on any inconsistent plan action.
+local scan_vjp_checkpointed(plan: RevolvePlan, a: f64, b: f64, c: f64, d: f64, xs: [f64]) -> (f64, f64)
+    | #none {
+    _ = d;
+    if plan.steps != xs.len || plan.max_slots < 0 { #none } else {
+        slots_init = for _i in 0..<plan.max_slots { 0.0 };
+        valid_init = for _i in 0..<plan.max_slots { false };
+        r = loop i {
+            initial .cur_step = 0;
+            initial .cur_s: f64 = 0.0;
+            initial .slots: [f64] = slots_init;
+            initial .slot_set: [bool] = valid_init;
+            initial .adj_s = c;
+            initial .grad_a: f64 = 0.0;
+            initial .grad_b: f64 = 0.0;
+            initial .expected_rev = plan.steps - 1;
+            initial .ok = true;
+            while ok && i < plan.actions.len;
+            match plan.actions[i] {
+                #takeCheckpoint(slot, step) -> if slot >= 0 && slot < slots.len && step == cur_step {
+                    slots' = slots.set(slot, cur_s);
+                    slot_set' = if slot < slot_set.len { slot_set.set(slot, true) } else { slot_set };
+                } else {
+                    ok' = false;
+                },
+                #advance(from_s, to_s) -> if from_s >= 0
+                    && from_s == cur_step
+                    && to_s >= from_s
+                    && to_s <= xs.len {
+                    adv = loop _k {
+                        initial .st: f64 = cur_s;
+                        initial .idx = from_s;
+                        while idx >= 0 && idx < to_s && idx < xs.len;
+                        st' = scan_fwd_step(a, b, st, xs[idx]);
+                        idx' = idx + 1;
+                    };
+                    cur_s' = adv.st;
+                    cur_step' = to_s;
+                } else {
+                    ok' = false;
+                },
+                #restore(slot, step) -> {
+                    s_idx = slot;
+                    if s_idx >= 0 && s_idx < slots.len && s_idx < slot_set.len && slot_set[s_idx] {
+                        cur_s' = slots[s_idx];
+                        cur_step' = step;
+                    } else {
+                        ok' = false;
+                    };
+                },
+                #firstTurn(step) -> if step >= 0
+                    && step < xs.len
+                    && step == cur_step
+                    && step == expected_rev {
+                    grad_a' = grad_a + adj_s * cur_s;
+                    grad_b' = grad_b + adj_s * xs[step];
+                    adj_s' = adj_s * a;
+                    expected_rev' = expected_rev - 1;
+                } else {
+                    ok' = false;
+                },
+                #youTurn(step) -> if step >= 0 && step < xs.len && step == cur_step && step == expected_rev {
+                    grad_a' = grad_a + adj_s * cur_s;
+                    grad_b' = grad_b + adj_s * xs[step];
+                    adj_s' = adj_s * a;
+                    expected_rev' = expected_rev - 1;
+                } else {
+                    ok' = false;
+                },
+            };
+        };
+        if r.ok && r.expected_rev == -1 { (r.grad_a, r.grad_b) } else { #none }
+    }
+}
+
+/// Evaluates linear scaling bounds and `ExpectZero` controls fail-closed.
+local check_scaling(
+    work_small: int,
+    work_large: int,
+    bytes_large: int,
+    expect_zero_bytes: bool,
+) -> ScaleVerdict = if expect_zero_bytes && bytes_large > 0 { #unexpectedAllocation } else if work_small <= 0
+    || work_large < work_small * K[#minRatio] { #workTooLow } else if work_large
+    > work_small * K[#prefRatio] { #workLimitExceeded } else { #ok };
+
+/// Verifies `LICM-4` cast hoisting guards, `SYM-1` short-circuit Gamma guards, and `SYM-2` single-RNE f32.
+test_licm4_sym1_and_sym2_single_rounding() -> bool {
+    bad_cases: [(CastInputTy, CastOp)] = [
+        (#str, #castToF64),
+        (#str, #castToF32),
+        (#unknown, #castToF64),
+        (#unknown, #castToF32),
+        (#unionIntErr, #castToF64),
+        (#unionF64Err, #castToF32),
+    ];
+    rej_ok = loop i {
+        initial .ok = true;
+        while ok && i < bad_cases.len;
+        (ty, op) = bad_cases[i];
+        if licm4_nodes_hoisted(ty, op) != 0 {
+            ok' = false;
+        };
+    }.ok;
+    good_tys: [CastInputTy] = [#int, #f32, #f64, #rat];
+    hoist_ok = loop i {
+        initial .ok = true;
+        while ok && i < good_tys.len;
+        ty = good_tys[i];
+        if licm4_nodes_hoisted(ty, #castToF64) != 1 || licm4_nodes_hoisted(ty, #castToF32) != 1 {
+            ok' = false;
+        };
+    }.ok;
+
+    // SYM-1: 3 refusal cases + 2 positive pure controls.
+    sym1_ok = sym1_lift_shortcircuit(
+        ShortCircuitCase(is_and: true, rhs_may_fail: true, impure_const_branch: false),
+    ) is #errUnsupported
+        && sym1_lift_shortcircuit(
+            ShortCircuitCase(is_and: false, rhs_may_fail: true, impure_const_branch: false),
+        ) is #errUnsupported
+        && sym1_lift_shortcircuit(
+            ShortCircuitCase(is_and: true, rhs_may_fail: false, impure_const_branch: true),
+        ) is #errUnsupported
+        && match sym1_lift_shortcircuit(
+            ShortCircuitCase(is_and: true, rhs_may_fail: false, impure_const_branch: false),
+        ) {
+            #ok(#and) -> true,
+            _ -> false,
+        }
+        && match sym1_lift_shortcircuit(
+            ShortCircuitCase(is_and: false, rhs_may_fail: false, impure_const_branch: false),
+        ) {
+            #ok(#or) -> true,
+            _ -> false,
+        };
+
+    // SYM-2: `a = 1 + 2^-24 + 2^-54 = (2^54 + 2^30 + 1) / 2^54`. Single RNE to f32 rounds UP
+    // (`f32OneBits + 1`), whereas double rounding via f64 first rounds down to `1 + 2^-24` (tie to even at
+    // bit 52), then tie-to-even to `1.0` (`f32OneBits`)!
+    num_a = 2^54 + 2^30 + 1;
+    single_f32 = rat_pow2_to_f32_rne_bits(num_a, 54);
+    double_f32 = rat_pow2_double_rounded_f32_bits(num_a, 54);
+    sym2_ok = single_f32 == K[#f32OneBits] + 1 && double_f32 == K[#f32OneBits] && single_f32 != double_f32;
+    rej_ok && hoist_ok && sym1_ok && sym2_ok
+} test { () -> true }
+
+/// Verifies `VBL-1` short-input batched contraction parity and linear `1x -> 8x` scaling + neg controls.
+test_vbl1_batched_contract_parity_and_scaling() -> bool {
+    w = [1.25, -0.75, 2.5, 0.5];
+    decs: [LiftDecision] = [#liftInward, #keepContiguous];
+    batches = [1, 3, 4];
+    short_ok = loop di {
+        initial .ok = true;
+        while ok && di < decs.len;
+        dec = decs[di];
+        ok' = loop bi {
+            initial .bok = true;
+            while bok && bi < batches.len;
+            batch = batches[bi];
+            lens = [0, 1, batch - 1, batch, batch + 1, w.len * batch - 1];
+            bok' = loop li {
+                initial .lok = true;
+                while lok && li < lens.len;
+                xl = lens[li];
+                x = if xl > 0 { for i in 0..<xl { f64(i + 1) * 0.25 } } else { [] };
+                if batch > 0 {
+                    rf = batched_contract_ref(x, w, batch);
+                    (lf, _) = batched_contract_lifted(dec, x, w, batch);
+                    lok' = loop k {
+                        initial .eq = rf.len == lf.len;
+                        while eq && k < rf.len && k < lf.len;
+                        if fabs(rf[k] - lf[k]) > 1.0e-12 {
+                            eq' = false;
+                        };
+                    }.eq;
+                };
+            }.lok;
+        }.bok;
+    }.ok;
+    x_sm = for i in 0..<K[#smallD] * K[#batch] { f64(i) * 0.001 };
+    w_sm = for j in 0..<K[#smallD] { f64(j + 1) * 0.01 };
+    x_lg = for i in 0..<K[#largeD] * K[#batch] { f64(i) * 0.001 };
+    w_lg = for j in 0..<K[#largeD] { f64(j + 1) * 0.01 };
+    (_, ws_sm) = batched_contract_lifted(#liftInward, x_sm, w_sm, K[#batch]);
+    (_, ws_lg) = batched_contract_lifted(#liftInward, x_lg, w_lg, K[#batch]);
+    scale_ok = check_scaling(ws_sm, ws_lg, 1, false) is #ok
+        && check_scaling(
+            K[#quadSmall] * K[#quadSmall],
+            K[#quadLarge] * K[#quadLarge],
+            0,
+            false,
+        ) is #workLimitExceeded
+        && check_scaling(ws_sm, ws_lg, K[#largeD] * 64, true) is #unexpectedAllocation;
+    short_ok && scale_ok
+} test { () -> true }
+
+/// Verifies `VBL-1` Revolve checkpointed VJP exact parity and all 6 inconsistent-plan rejections.
+test_vbl1_revolve_checkpointed_vjp_and_inconsistent_plans() -> bool {
+    xs = [0.25, -0.5, 1.0];
+    (fa, fb) = scan_vjp_full_tape(0.9, 0.4, 1.1, 0.2, xs);
+    good_plan = RevolvePlan(
+        steps: 3,
+        max_slots: 2,
+        actions: [
+            #takeCheckpoint(0, 0),
+            #advance(0, 2),
+            #firstTurn(2),
+            #restore(0, 0),
+            #advance(0, 1),
+            #youTurn(1),
+            #restore(0, 0),
+            #youTurn(0),
+        ],
+    );
+    ckpt_ok = match scan_vjp_checkpointed(good_plan, 0.9, 0.4, 1.1, 0.2, xs) {
+        #none -> false,
+        (ca, cb) -> fabs(ca - fa) <= 1.0e-12 && fabs(cb - fb) <= 1.0e-12,
+    };
+    bad_plans: [(RevolvePlan, [f64])] = [
+        (RevolvePlan(steps: 3, max_slots: 1, actions: []), [1.0, 2.0]),
+        (RevolvePlan(steps: 1, max_slots: 0, actions: [#takeCheckpoint(0, 0)]), [1.0]),
+        (RevolvePlan(steps: 1, max_slots: 1, actions: [#takeCheckpoint(0, 9)]), [1.0]),
+        (RevolvePlan(steps: 1, max_slots: 1, actions: [#advance(1, 2)]), [1.0]),
+        (RevolvePlan(steps: 1, max_slots: 1, actions: [#firstTurn(2)]), [1.0]),
+        (RevolvePlan(steps: 1, max_slots: 1, actions: [#restore(9, 0), #youTurn(0)]), [1.0]),
+    ];
+    bad_ok = loop i {
+        initial .ok = true;
+        while ok && i < bad_plans.len;
+        (bp, inp) = bad_plans[i];
+        if !(scan_vjp_checkpointed(bp, 0.5, 0.5, 1.0, 0.0, inp) is #none) {
+            ok' = false;
+        };
+    }.ok;
+    ckpt_ok && bad_ok
+} test { () -> true }

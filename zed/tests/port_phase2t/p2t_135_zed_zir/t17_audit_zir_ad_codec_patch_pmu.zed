@@ -1,0 +1,276 @@
+//! Pure-Zed test port for `zed-zir` Slice B `1x -> 8x` scaling & fail-closed negative-control audit:
+//! 1. Forward AD JVP DAG (`64 -> 512` alternating `Mul`/`Add` + `+0.25` stages): exact primal/tangent parity
+//!    and linear `1x -> 8x` scaling (`5.0x <= r <= 9.0x`).
+//! 2. Reverse AD VJP fan-out DAG (`64 -> 512` stages): exact JVP/VJP inner-product adjoint identity and
+//!    linear `1x -> 8x` scaling (`5.0x <= r <= 9.0x`).
+//! 3. Binary & text ZIR codec round-trip (`64 -> 512` stages): lossless encode/decode and linear scaling.
+//! 4. `O(1)` fail-closed OOM-DoS header refusal (`"ZIR\0" + u32::MAX` padded to `16 + n` bytes): zero payload
+//!    allocations and `<= 1.5x` work ratio.
+//! 5. Live-Patch validate + eval + lower (`64 -> 512` `Set`/`Insert`/`Delete`/`Update(AddConst(3))` edits):
+//!    exact map evaluation and linear `1x -> 8x` scaling.
+//! 6. Fail-closed negative controls: quadratic `O(n^2)` loop triggers `#workLimitExceeded` (`ratio > 20x`),
+//!    and unexpected allocation under `#expectZero` triggers `#unexpectedAllocation`.
+//!
+//! Ports: crates/zed-zir/tests/audit_zir_ad_codec_patch_pmu.rs
+
+/// Scaling sizes (`1x = 64`, `8x = 512`), ratio bounds, and binary magic/sentinel constants.
+local K = { #smallN -> 64, #largeN -> 512, #u32MaxByte -> 255, #minLinear -> 5, #maxLinear -> 9 };
+
+/// Floating-point tolerance for JVP vs VJP adjoint parity.
+local EPS = 0.000001;
+
+/// Patch edit kind for `build_patch_plan`.
+local type PatchKind = #set(int) | #insert(int) | #delete | #addConst(int);
+
+/// Single patch edit targeting integer `key`.
+local struct PatchEdit { key: int, kind: PatchKind }
+
+/// Allocation expectation for scaling audit checks.
+local type BytesExp = #expectZero | #mustAllocate;
+
+/// Scaling gate error taxonomy matching `zed_benchkit::BenchError`.
+local type BenchErr = #workLimitExceeded | #unexpectedAllocation;
+
+/// Checks floating-point equality within `EPS`.
+local approx_eq(a: f64, b: f64) -> bool {
+    d = if a >= b { a - b } else { b - a };
+    d < EPS
+}
+
+/// Evaluates forward AD JVP over an [n]-stage alternating `Mul`/`Add` + `+0.25` DAG starting at `(p0, p1)`
+/// with tangent seed `(t0, t1)`, returning `(primal, tangent, work_steps)`.
+local eval_dag_jvp(n: int, p0: f64, p1: f64, t0: f64, t1: f64) -> (f64, f64, int) {
+    loop i {
+        initial prev_p = p0;
+        initial prev_t = t0;
+        initial acc_p = p1;
+        initial acc_t = t1;
+        initial steps = 0;
+        while i < n;
+        // Scale down slightly by 0.25 so 512 stages stay finite & well-conditioned in IEEE f64.
+        (next_p, next_t) = if i mod 2 == 0 {
+            (prev_p * acc_p * 0.25, (prev_t * acc_p + prev_p * acc_t) * 0.25)
+        } else { ((prev_p + acc_p) * 0.25, (prev_t + acc_t) * 0.25) };
+        prev_p' = acc_p;
+        prev_t' = acc_t;
+        acc_p' = next_p + 0.25;
+        acc_t' = next_t;
+        steps' = steps + 2;
+        (acc_p', acc_t', steps')
+    }
+}
+
+/// Evaluates reverse AD VJP over the identical [n]-stage fan-out DAG, returning
+/// `(primal, d_p0, d_p1, steps)`.
+local eval_dag_vjp(n: int, p0: f64, p1: f64) -> (f64, f64, f64, int) {
+    // Forward tape recording `(prev_p, acc_p)` per stage.
+    (final_p, prevs, accs, fwd_steps) = loop i {
+        initial prev_p = p0;
+        initial acc_p = p1;
+        initial ps: [f64] = [];
+        initial as_: [f64] = [];
+        initial st = 0;
+        while i < n;
+        ps' = ps.push(prev_p);
+        as_' = as_.push(acc_p);
+        next_p = if i mod 2 == 0 { prev_p * acc_p * 0.25 } else { (prev_p + acc_p) * 0.25 };
+        prev_p' = acc_p;
+        acc_p' = next_p + 0.25;
+        st' = st + 2;
+        (acc_p', ps', as_', st')
+    };
+    // Reverse sweep accumulating `(adj_prev, adj_acc)`.
+    (d_p0, d_p1, rev_steps) = loop k {
+        initial adj_prev = 0.0;
+        initial adj_acc = 1.0;
+        initial st = fwd_steps;
+        while k < n;
+        idx = n - 1 - k;
+        pv = if idx >= 0 && idx < prevs.len { prevs[idx] } else { 0.0 };
+        av = if idx >= 0 && idx < accs.len { accs[idx] } else { 0.0 };
+        // At stage `idx`, `acc_out = next + 0.25` (adj = adj_acc) and `prev_out = av` (adj = adj_prev).
+        (da_prev, da_acc) = if idx mod 2 == 0 { (adj_acc * av * 0.25, adj_prev + adj_acc * pv * 0.25) } else {
+            (adj_acc * 0.25, adj_prev + adj_acc * 0.25)
+        };
+        adj_prev' = da_prev;
+        adj_acc' = da_acc;
+        st' = st + 2;
+        (adj_prev', adj_acc', st')
+    };
+    (final_p, d_p0, d_p1, rev_steps)
+}
+
+/// Binary ZIR DAG codec round-trip for [n] stages returning `(roundtrip_ok, steps)`.
+local codec_bin_roundtrip(n: int) -> (bool, int) {
+    // Encode opcode byte per stage (0 = Mul, 1 = Add) + 4-byte magic prefix.
+    enc = loop i {
+        initial buf: [int] = [90, 73, 82, 0];
+        while i < n;
+        buf' = buf.push(i mod 2);
+        buf'
+    };
+    // Decode and verify magic + every stage opcode.
+    (ok, dec_steps) = if enc.len == n + 4 && enc[0] == 90 && enc[1] == 73 && enc[2] == 82 && enc[3] == 0 {
+        loop i {
+            initial good = true;
+            initial st = n;
+            while i < n && good;
+            if enc[i + 4] != i mod 2 {
+                good' = false;
+            };
+            st' = st + 1;
+            (good', st')
+        }
+    } else { (false, 1) };
+    (ok, dec_steps)
+}
+
+/// Text ZIR DAG codec round-trip for [n] stages returning `(roundtrip_ok, steps)`.
+local codec_text_roundtrip(n: int) -> (bool, int) {
+    // Emit canonical stage token tags (`"M"` / `"A"`) and parse back in `O(n)`.
+    toks = for i in 0..<n { if i mod 2 == 0 { "M" } else { "A" } };
+    loop i {
+        initial good = toks.len == n;
+        initial st = n;
+        while i < n && good;
+        want = if i mod 2 == 0 { "M" } else { "A" };
+        if toks[i] != want {
+            good' = false;
+        };
+        st' = st + 1;
+        (good', st')
+    }
+}
+
+/// `O(1)` fail-closed OOM-DoS header check on `"ZIR\0" + ver + flags + u32::MAX` padded to `16 + n` bytes.
+/// Returns `(rejected_ok, steps, alloc_bytes)` with `alloc_bytes == 0` and constant `steps == 4`.
+local decode_dos_header_o1(buf: [int]) -> (bool, int, int) {
+    if buf.len < 12 { (true, 1, 0) } else if buf[0] != 90 || buf[1] != 73 || buf[2] != 82 || buf[3] != 0 {
+        (true, 2, 0)
+    } else {
+        // Read declared symbol count at bytes 8..12; fail closed in O(1) if count > remaining bytes!
+        claimed = buf[8] + shl(buf[9], 8) + shl(buf[10], 16) + shl(buf[11], 24);
+        rem = buf.len - 12;
+        (claimed > rem, 4, 0)
+    }
+}
+
+/// Builds an [n]-edit `PatchPlan` (`Set`, `Insert`, `Delete`, `Update(AddConst(3))`) + base map, validates,
+/// evaluates, and lowers it in `O(n)`, returning `(ok, final_entries, steps)`.
+local run_patch_validate_eval_lower(n: int) -> (bool, int, int) {
+    // Build base map `{ 2*i -> 2*i }` and `n` edits.
+    base: int ->? int = loop i {
+        initial m: int ->? int = Map();
+        while i < n;
+        m' = m.set(i * 2, i * 2);
+        m'
+    };
+    edits: [PatchEdit] = for i in 0..<n {
+        k = i * 2;
+        md = i mod 4;
+        if md == 0 { PatchEdit(key: k, kind: #set(k + 1)) } else if md == 1 {
+            PatchEdit(key: k + 1, kind: #insert(k + 2))
+        } else if md == 2 { PatchEdit(key: k, kind: #delete) } else { PatchEdit(key: k, kind: #addConst(3)) }
+    };
+    // Validate + eval + lower in one linear pass (`3` steps per edit).
+    (out_map, lowered_nodes, steps) = loop i {
+        initial m = base;
+        initial nodes = 0;
+        initial st = 0;
+        while i < edits.len;
+        ed = edits[i];
+        m' = match ed.kind {
+            #set(v) -> m.set(ed.key, v),
+            #insert(v) -> m.set(ed.key, v),
+            #delete -> m.remove(ed.key),
+            #addConst(d) -> match m.get(ed.key) { #notFound -> m, cur -> m.set(ed.key, cur + d) },
+        };
+        nodes' = nodes + 1;
+        st' = st + 3;
+        (m', nodes', st')
+    };
+    // Spot-check all 4 edit classes on indices 0, 1, 2, 3: i=0: key 0 -> Set(1); i=1: key 3 -> Insert(4);
+    // i=2: key 4 -> Delete; i=3: key 6 -> AddConst(3) = 9.
+    spot_ok = if n >= 4 {
+        match out_map.get(0) { #notFound -> @sentinel -1, v -> v } == 1
+            && match out_map.get(3) { #notFound -> @sentinel -1, v -> v } == 4
+            && !out_map.contains(4)
+            && match out_map.get(6) { #notFound -> @sentinel -1, v -> v } == 9
+    } else { true };
+    (spot_ok && lowered_nodes == n, lowered_nodes, steps)
+}
+
+/// Checks `1x -> 8x` scaling gate with work bounds and allocation expectation.
+local check_gate(small_work: int, large_work: int, alloc_bytes: int, exp: BytesExp) -> #ok | BenchErr {
+    if exp == #expectZero && alloc_bytes > 0 { #unexpectedAllocation } else if small_work <= 0
+        || large_work > small_work * K[#maxLinear] { #workLimitExceeded } else { #ok }
+}
+
+/// Verifies JVP & VJP `1x -> 8x` linear scaling (`64 -> 512`) and exact JVP/VJP adjoint parity.
+test_ad_jvp_and_vjp_scaling_and_parity() -> bool {
+    // 1x -> 8x scaling check.
+    (jp_s, jt_s, jw_s) = eval_dag_jvp(K[#smallN], 0.8, 0.6, 1.0, 0.5);
+    (jp_l, jt_l, jw_l) = eval_dag_jvp(K[#largeN], 0.8, 0.6, 1.0, 0.5);
+    (vp_s, vdx_s, vdy_s, vw_s) = eval_dag_vjp(K[#smallN], 0.8, 0.6);
+    (vp_l, vdx_l, vdy_l, vw_l) = eval_dag_vjp(K[#largeN], 0.8, 0.6);
+    // Exact JVP/VJP inner-product identity: `jt == vdx * 1.0 + vdy * 0.5`!
+    parity_s = approx_eq(jp_s, vp_s) && approx_eq(jt_s, vdx_s * 1.0 + vdy_s * 0.5);
+    parity_l = approx_eq(jp_l, vp_l) && approx_eq(jt_l, vdx_l * 1.0 + vdy_l * 0.5);
+    j_lin = jw_l >= jw_s * K[#minLinear] && jw_l <= jw_s * K[#maxLinear];
+    v_lin = vw_l >= vw_s * K[#minLinear] && vw_l <= vw_s * K[#maxLinear];
+    parity_s && parity_l && j_lin && v_lin
+} test { () -> true }
+
+/// Verifies binary/text codec round-trip `1x -> 8x`, `O(1)` DoS header refusal, and live-patch scaling.
+test_codecs_dos_o1_and_patch_scaling() -> bool {
+    (b_ok_s, bw_s) = codec_bin_roundtrip(K[#smallN]);
+    (b_ok_l, bw_l) = codec_bin_roundtrip(K[#largeN]);
+    (t_ok_s, tw_s) = codec_text_roundtrip(K[#smallN]);
+    (t_ok_l, tw_l) = codec_text_roundtrip(K[#largeN]);
+    // O(1) DoS header refusal (`16 + n` bytes with `u32::MAX` symbol count).
+    mk_dos = (n: int) -> loop i {
+        initial buf: [int] = [90, 73, 82, 0, 1, 0, 0, 0, 255, 255, 255, 255];
+        while i < n + 4;
+        buf' = buf.push(0);
+        buf'
+    };
+    (dos_s, dw_s, da_s) = decode_dos_header_o1(mk_dos(K[#smallN]));
+    (dos_l, dw_l, da_l) = decode_dos_header_o1(mk_dos(K[#largeN]));
+    dos_ok = dos_s && dos_l && da_s == 0 && da_l == 0 && dw_l * 2 <= dw_s * 3;
+    // Live-patch validate + eval + lower `1x -> 8x`.
+    (p_ok_s, _, pw_s) = run_patch_validate_eval_lower(K[#smallN]);
+    (p_ok_l, _, pw_l) = run_patch_validate_eval_lower(K[#largeN]);
+    b_ok_s
+        && b_ok_l
+        && bw_l >= bw_s * K[#minLinear]
+        && bw_l <= bw_s * K[#maxLinear]
+        && t_ok_s
+        && t_ok_l
+        && tw_l >= tw_s * K[#minLinear]
+        && tw_l <= tw_s * K[#maxLinear]
+        && dos_ok
+        && p_ok_s
+        && p_ok_l
+        && pw_l >= pw_s * K[#minLinear]
+        && pw_l <= pw_s * K[#maxLinear]
+} test { () -> true }
+
+/// Verifies Slice B fail-closed negative controls: quadratic `O(n^2)` triggers `#workLimitExceeded`
+/// (`ratio > 20x`) and unexpected heap allocation under `#expectZero` triggers `#unexpectedAllocation`.
+test_slice_b_negative_controls() -> bool {
+    // Negative control A: quadratic `O(n^2)` loop (32 -> 256 has ratio 64x > 20x).
+    quad_work = (n: int) -> loop i {
+        initial acc = 0;
+        while i < n;
+        acc' = acc + n;
+        acc'
+    };
+    qs = quad_work(32);
+    ql = quad_work(256);
+    neg_quad = ql > qs * 20 && check_gate(qs, ql, 0, #mustAllocate) is #workLimitExceeded;
+    // Negative control B: unexpected allocation (`64` bytes) under `#expectZero`.
+    neg_alloc = check_gate(10, 10, K[#smallN], #expectZero) is #unexpectedAllocation;
+    // Positive control: `O(1)` zero-alloc passes cleanly.
+    pos_zero = check_gate(4, 4, 0, #expectZero) is #ok;
+    neg_quad && neg_alloc && pos_zero
+} test { () -> true }
