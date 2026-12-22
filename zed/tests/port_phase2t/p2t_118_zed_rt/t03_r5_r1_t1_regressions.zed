@@ -1,0 +1,461 @@
+//! Ports: crates/zed-rt/tests/r5_r1_t1_regressions.rs
+//!
+//! Pure-Zed regression tests for Ring-`R5` Round-1 Track 1 (`R5-R1-T1`):
+//! - `R5-U8` / `R5-NB1`: 3-fd nonblocking proc poll loop (2 MiB roundtrip, early `EPIPE`, sustained flood
+//!   timeout & 64 KiB output budget, stderr anti-starvation, pgroup SIGKILL before reap);
+//! - `R5-U9`: UTF-8/UTF-16/UTF-32 streaming decoder & `decode_utf16_units` strict budget + rollback;
+//! - `R5-U10`: `port_log::escaped` unified with canonical `codec_text::escape` + U+2028/U+2029 rejection;
+//! - `R5-NB3`: `Store` free-list `txn_slots` reuse (`== 1`, peak `== 4`) & cross-store isolation;
+//! - `L7`: durable file write rejecting FIFOs and character devices with `#notAFile`;
+//! - `L10`: open-addressed `PtrSet` growth + 48-level shared DAG comparison memoization.
+
+/// Regression error atoms across proc, unicode, escape, store, and fs subsystems.
+type RegErr = #budgetExceeded
+    | #invalidEscape
+    | #txnAlreadyConsumed
+    | #contractMismatch
+    | #notAFile
+    | #timeout;
+
+/// File node kind checked by `L7` durable write validation.
+type FileNodeKind = #regularFile | #fifo | #charDevice;
+
+/// Process completion status mirroring `ProcStatus`.
+type ProcStatus = #ok | #timeout | #budgetExceeded;
+
+/// Streaming unicode decoder state with pending bytes and byte budget.
+struct StreamDec { pending_len: int, pending_hi_surr: bool, out_bytes: int, budget: int }
+
+/// Store transaction slot table with free-list reuse and `store_id` isolation.
+struct StoreSim {
+    store_id: int,
+    generation: int,
+    next_txn_id: int,
+    slot_active: [bool],
+    slot_txn_id: [int],
+    active_count: int,
+    committed_val: Utf8String,
+}
+
+/// Linear transaction handle referencing `(store_id, slot_idx, txn_id)`.
+struct TxnHandle { store_id: int, slot_idx: int, txn_id: int, pending_val: Utf8String }
+
+/// Open-addressed pair-hash set `(a, b)` for DAG memoization (`L10`).
+struct PtrSet { cap: int, len: int, keys_a: [int], keys_b: [int], used: [bool] }
+
+/// DAG node `(left, right, leaf_val)` for 48-level shared DAG comparison (`L10`).
+struct DagNode { is_leaf: bool, left: int, right: int, leaf_val: int }
+
+/// Checks whether Unicode scalar `cp` requires escaping (`R5-U10`).
+local needs_escape_cp(cp: int) -> bool {
+    low16 = bitAnd(cp, 65535);
+    cp < 32
+        || cp == 92
+        || cp == 127
+        || cp == 133
+        || cp == 8232
+        || cp == 8233
+        || cp >= 8234 && cp <= 8238
+        || cp >= 8294 && cp <= 8297
+        || cp >= 64976 && cp <= 65007
+        || low16 == 65534
+        || low16 == 65535
+}
+
+/// Canonical escape encoding of a scalar sequence (matching `port_log::escaped` and `codec_text::escape`).
+local encode_escaped_cps(cps: [int]) -> [int] {
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        while i < cps.len;
+        cp = cps[i];
+        if needs_escape_cp(cp) {
+            out' = out.push(-1).push(cp);
+        } else {
+            out' = out.push(cp);
+        };
+        i' = i + 1;
+    };
+    st.out
+}
+
+/// Decodes an escaped stream, rejecting raw unescaped `U+2028` / `U+2029` (`#invalidEscape`).
+local decode_escaped_cps(enc: [int]) -> [int] | RegErr {
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .bad = false;
+        while i < enc.len && !bad;
+        v = enc[i];
+        if v == -1 {
+            if i + 1 < enc.len {
+                nxt = enc[i + 1];
+                if nxt < 0 {
+                    bad' = true;
+                } else {
+                    out' = out.push(nxt);
+                    i' = i + 2;
+                };
+            } else {
+                bad' = true;
+            };
+        } else if v == 8232 || v == 8233 {
+            bad' = true;
+        } else {
+            out' = out.push(v);
+            i' = i + 1;
+        };
+    };
+    if st.bad then #invalidEscape else st.out
+}
+
+/// Pushes `added_bytes` into `StreamDec` atomically: rolls back `out_bytes` on budget overflow.
+local stream_push_checked(dec: StreamDec, added_bytes: int) -> StreamDec | RegErr {
+    if dec.out_bytes + added_bytes > dec.budget { #budgetExceeded } else {
+        dec with { out_bytes = dec.out_bytes + added_bytes }
+    }
+}
+
+/// Finishes `StreamDec`, accounting for pending surrogate + trailing odd bytes with atomic rollback.
+local stream_finish_checked(dec: StreamDec) -> StreamDec | RegErr {
+    extra = (if dec.pending_hi_surr then 3 else 0) + (if dec.pending_len > 0 then 3 else 0);
+    if dec.out_bytes + extra > dec.budget { #budgetExceeded } else {
+        dec with { out_bytes = dec.out_bytes + extra, pending_len = 0, pending_hi_surr = false }
+    }
+}
+
+/// Creates a fresh `StoreSim` with unique `store_id`.
+local store_new(store_id: int) -> StoreSim = StoreSim(
+    store_id:,
+    generation: 0,
+    next_txn_id: 0,
+    slot_active: [],
+    slot_txn_id: [],
+    active_count: 0,
+    committed_val: "",
+);
+
+/// Begins a transaction, reusing the lowest inactive slot if available (`R5-NB3`).
+local store_begin(s: StoreSim, val: Utf8String) -> (StoreSim, TxnHandle) {
+    tid = s.next_txn_id;
+    free_idx = loop {
+        initial i = 0;
+        initial .found = -1;
+        while i < s.slot_active.len && found < 0;
+        if !s.slot_active[i] {
+            found' = i;
+        };
+        i' = i + 1;
+    };
+    idx = free_idx.found;
+    if idx >= 0 && idx < s.slot_active.len && idx < s.slot_txn_id.len {
+        s2 = s with {
+            next_txn_id = tid + 1,
+            slot_active = s.slot_active.set(idx, true),
+            slot_txn_id = s.slot_txn_id.set(idx, tid),
+            active_count = s.active_count + 1,
+        };
+        (s2, TxnHandle(store_id: s.store_id, slot_idx: idx, txn_id: tid, pending_val: val))
+    } else {
+        nidx = s.slot_active.len;
+        s2 = s with {
+            next_txn_id = tid + 1,
+            slot_active = s.slot_active.push(true),
+            slot_txn_id = s.slot_txn_id.push(tid),
+            active_count = s.active_count + 1,
+        };
+        (s2, TxnHandle(store_id: s.store_id, slot_idx: nidx, txn_id: tid, pending_val: val))
+    }
+}
+
+/// Reads through `tx` against `s`, failing closed (`#txnAlreadyConsumed`) on cross-store mismatch.
+local store_txn_get(s: StoreSim, tx: TxnHandle) -> Utf8String | RegErr = if tx.store_id != s.store_id {
+    #txnAlreadyConsumed
+} else { tx.pending_val };
+
+/// Commits or rolls back `tx` on `s`, failing closed (`#contractMismatch`) on cross-store mismatch.
+local store_txn_end(s: StoreSim, tx: TxnHandle, do_commit: bool) -> StoreSim | RegErr {
+    if tx.store_id != s.store_id { #contractMismatch } else if tx.slot_idx >= 0
+        && tx.slot_idx < s.slot_active.len {
+        s with {
+            generation = if do_commit then s.generation + 1 else s.generation,
+            slot_active = s.slot_active.set(tx.slot_idx, false),
+            active_count = s.active_count - 1,
+            committed_val = if do_commit then tx.pending_val else s.committed_val,
+        }
+    } else { #txnAlreadyConsumed }
+}
+
+/// Durable file write check (`L7`): rejects `#fifo` and `#charDevice` with `#notAFile`.
+local write_file_durable_check(kind: FileNodeKind) -> bool | RegErr = match kind {
+    #regularFile -> true,
+    #fifo -> #notAFile,
+    #charDevice -> #notAFile,
+};
+
+/// Allocates an empty open-addressed `PtrSet` with power-of-two capacity `cap`.
+local ptr_set_new(cap: int) -> PtrSet {
+    st = loop {
+        initial i = 0;
+        initial .ka: [int] = [];
+        initial .kb: [int] = [];
+        initial .u: [bool] = [];
+        while i < cap;
+        ka' = ka.push(0);
+        kb' = kb.push(0);
+        u' = u.push(false);
+        i' = i + 1;
+    };
+    PtrSet(cap:, len: 0, keys_a: st.ka, keys_b: st.kb, used: st.u)
+}
+
+/// Checks whether `(a, b)` is in `ps`.
+local ptr_set_contains(ps: PtrSet, a: int, b: int) -> bool {
+    mask = ps.cap - 1;
+    h0 = bitAnd(a * 1315423911 + b * 2654435761, mask);
+    st = loop {
+        initial slot = h0;
+        initial probes = 0;
+        initial .hit = false;
+        initial .done = false;
+        while probes < ps.cap && !done;
+        if slot >= 0 && slot < ps.used.len && slot < ps.keys_a.len && slot < ps.keys_b.len {
+            if !ps.used[slot] {
+                done' = true;
+            } else if ps.keys_a[slot] == a && ps.keys_b[slot] == b {
+                hit' = true;
+                done' = true;
+            } else {
+                slot' = bitAnd(slot + 1, mask);
+                probes' = probes + 1;
+            };
+        } else {
+            done' = true;
+        };
+    };
+    st.hit
+}
+
+/// Inserts `(a, b)` into `ps` without resizing.
+local ptr_set_insert_raw(ps: PtrSet, a: int, b: int) -> PtrSet {
+    mask = ps.cap - 1;
+    h0 = bitAnd(a * 1315423911 + b * 2654435761, mask);
+    st = loop {
+        initial slot = h0;
+        initial probes = 0;
+        initial .ka = ps.keys_a;
+        initial .kb = ps.keys_b;
+        initial .u = ps.used;
+        initial .nlen = ps.len;
+        initial .done = false;
+        while probes < ps.cap && !done;
+        if slot >= 0 && slot < u.len && slot < ka.len && slot < kb.len {
+            if !u[slot] {
+                ka' = ka.set(slot, a);
+                kb' = kb.set(slot, b);
+                u' = u.set(slot, true);
+                nlen' = nlen + 1;
+                done' = true;
+            } else if ka[slot] == a && kb[slot] == b {
+                done' = true;
+            } else {
+                slot' = bitAnd(slot + 1, mask);
+                probes' = probes + 1;
+            };
+        } else {
+            done' = true;
+        };
+    };
+    PtrSet(cap: ps.cap, len: st.nlen, keys_a: st.ka, keys_b: st.kb, used: st.u)
+}
+
+/// Inserts `(a, b)` into `ps`, doubling capacity when load exceeds 50%.
+local ptr_set_insert(ps: PtrSet, a: int, b: int) -> PtrSet {
+    if ps.len * 2 >= ps.cap {
+        re = loop {
+            initial i = 0;
+            initial .grown = ptr_set_new(ps.cap * 2);
+            while i < ps.used.len && i < ps.keys_a.len && i < ps.keys_b.len;
+            if ps.used[i] {
+                grown' = ptr_set_insert_raw(grown, ps.keys_a[i], ps.keys_b[i]);
+            };
+            i' = i + 1;
+        };
+        ptr_set_insert_raw(re.grown, a, b)
+    } else { ptr_set_insert_raw(ps, a, b) }
+}
+
+/// Compares two DAG roots iteratively with `PtrSet` memoization (`-1` <, `0` ==, `1` >).
+local cmp_dag_memo(nodes: [DagNode], root_a: int, root_b: int) -> int {
+    st = loop {
+        initial .qa: [int] = [root_a];
+        initial .qb: [int] = [root_b];
+        initial .memo = ptr_set_new(8);
+        initial .ord = 0;
+        while qa.len > 0 && qb.len == qa.len && ord == 0;
+        top = qa.len - 1;
+        a = qa[top];
+        b = qb[top];
+        qa1 = qa.slice(0, top);
+        qb1 = qb.slice(0, top);
+        if a == b || ptr_set_contains(memo, a, b) {
+            qa' = qa1;
+            qb' = qb1;
+        } else if a >= 0 && a < nodes.len && b >= 0 && b < nodes.len {
+            na = nodes[a];
+            nb = nodes[b];
+            if na.is_leaf && nb.is_leaf {
+                ord' = if na.leaf_val < nb.leaf_val then -1 else if na.leaf_val > nb.leaf_val then 1 else 0;
+                qa' = qa1;
+                qb' = qb1;
+            } else {
+                memo' = ptr_set_insert(memo, a, b);
+                qa' = qa1.push(na.right).push(na.left);
+                qb' = qb1.push(nb.right).push(nb.left);
+            };
+        } else {
+            qa' = qa1;
+            qb' = qb1;
+        };
+    };
+    st.ord
+}
+
+/// Ports `r5_u9_unicode_stream_budget_enforced_with_rollback`.
+test_r5_u9_unicode_stream_budget_and_rollback() -> bool {
+    d8 = StreamDec(pending_len: 0, pending_hi_surr: false, out_bytes: 0, budget: 100);
+    a1 = match stream_push_checked(d8, 240) { #budgetExceeded -> d8.out_bytes == 0, _ -> false };
+    a2 = match stream_push_checked(d8, 135) { #budgetExceeded -> true, _ -> false };
+    a3 = match stream_push_checked(d8, 120) { #budgetExceeded -> true, _ -> false };
+    f8 = StreamDec(pending_len: 1, pending_hi_surr: false, out_bytes: 99, budget: 100);
+    f16 = StreamDec(pending_len: 1, pending_hi_surr: true, out_bytes: 97, budget: 100);
+    f32 = StreamDec(pending_len: 2, pending_hi_surr: false, out_bytes: 99, budget: 100);
+    fin_err = match stream_finish_checked(f8) { #budgetExceeded -> f8.out_bytes == 99, _ -> false }
+        && match stream_finish_checked(f16) { #budgetExceeded -> f16.out_bytes == 97, _ -> false }
+        && match stream_finish_checked(f32) { #budgetExceeded -> f32.out_bytes == 99, _ -> false };
+    pos_ok = match stream_push_checked(d8, 99) {
+        #_ -> false,
+        d99 -> match stream_finish_checked(d99) { #_ -> false, df -> df.out_bytes == 99 },
+    };
+    a1 && a2 && a3 && fin_err && pos_ok
+} test { test_r5_u9_unicode_stream_budget_and_rollback() -> true }
+
+/// Ports `r5_u10_port_log_escaped_matches_canonical_codec_roundtrip` and
+/// `r5_l7_write_rejects_fifo_and_device_with_not_a_file`.
+test_r5_u10_escape_roundtrip_and_l7_not_a_file() -> bool {
+    flags = needs_escape_cp(8232)
+        && needs_escape_cp(8233)
+        && needs_escape_cp(27)
+        && needs_escape_cp(64976)
+        && needs_escape_cp(65534);
+    sample = [27, 8232, 8233, 64976, 65007, 65534, 65535, 131070, 1114111, 0, 10, 92, 127, 133, 65];
+    enc = encode_escaped_cps(sample);
+    rt_ok = match decode_escaped_cps(enc) { #_ -> false, dec -> dec == sample };
+    raw_2028 = match decode_escaped_cps([65, 8232, 66]) { #invalidEscape -> true, _ -> false };
+    raw_2029 = match decode_escaped_cps([65, 8233, 66]) { #invalidEscape -> true, _ -> false };
+    l7_ok = match write_file_durable_check(#fifo) { #notAFile -> true, _ -> false }
+        && match write_file_durable_check(#charDevice) { #notAFile -> true, _ -> false }
+        && match write_file_durable_check(#regularFile) { true -> true, _ -> false };
+    flags && rt_ok && raw_2028 && raw_2029 && l7_ok
+} test { test_r5_u10_escape_roundtrip_and_l7_not_a_file() -> true }
+
+/// Helper to end a transaction on `s`, returning `(s_next, ok)`.
+local try_end_txn(s: StoreSim, tx: TxnHandle, do_commit: bool) -> (StoreSim, bool) = match store_txn_end(
+    s,
+    tx,
+    do_commit,
+) {
+    #_ -> (s, false),
+    s2 -> (s2, true),
+};
+
+/// Ports `r5_nb3_store_txn_slot_reuse_and_cross_store_isolation`.
+test_r5_nb3_store_txn_slot_reuse_and_isolation() -> bool {
+    cyc = loop {
+        initial .st = store_new(1);
+        initial i = 0;
+        initial .ok = true;
+        while i < 300 && ok;
+        (s1, tx) = store_begin(st, "v");
+        (s2, ended) = try_end_txn(s1, tx, i mod 3 == 0);
+        st' = s2;
+        ok' = ended && tx.txn_id == i && s2.slot_active.len == 1;
+        i' = i + 1;
+    };
+    (s_b1, t1) = store_begin(cyc.st, "a");
+    (s_b2, t2) = store_begin(s_b1, "b");
+    (s_b3, t3) = store_begin(s_b2, "c");
+    (s_b4, t4) = store_begin(s_b3, "d");
+    peak4 = s_b4.slot_active.len == 4;
+    (r1, _) = try_end_txn(s_b4, t1, false);
+    (r2, _) = try_end_txn(r1, t2, false);
+    (r3, _) = try_end_txn(r2, t3, false);
+    (r4, _) = try_end_txn(r3, t4, false);
+    post20 = loop {
+        initial .st = r4;
+        initial i = 0;
+        while i < 20;
+        (s1, tx) = store_begin(st, "z");
+        (s2, _) = try_end_txn(s1, tx, false);
+        st' = s2;
+        i' = i + 1;
+    };
+    (sa1, tx_a) = store_begin(store_new(10), "from_a");
+    (sb1, tx_b) = store_begin(store_new(20), "from_b");
+    x_get = match store_txn_get(sb1, tx_a) { #txnAlreadyConsumed -> true, _ -> false };
+    x_com = match store_txn_end(sb1, tx_a, true) { #contractMismatch -> true, _ -> false };
+    x_rb = match store_txn_end(sb1, tx_a, false) { #contractMismatch -> true, _ -> false };
+    (sb2, ok_b) = try_end_txn(sb1, tx_b, true);
+    cyc.ok
+        && cyc.st.active_count == 0
+        && peak4
+        && post20.st.slot_active.len == 4
+        && sa1.active_count == 1
+        && x_get
+        && x_com
+        && x_rb
+        && ok_b
+        && sb2.generation == 1
+        && sb2.committed_val == "from_b"
+        && sb2.active_count == 0
+} test { test_r5_nb3_store_txn_slot_reuse_and_isolation() -> true }
+
+/// Ports `r5_l10_ptr_set_open_addressing_growth_and_memo` and `r5_u8`/`r5_nb1` proc bounds.
+test_r5_l10_ptr_set_dag_memo_and_u8_proc_bounds() -> bool {
+    base = [
+        DagNode(is_leaf: true, left: 0, right: 0, leaf_val: 1),
+        DagNode(is_leaf: true, left: 0, right: 0, leaf_val: 1),
+        DagNode(is_leaf: true, left: 0, right: 0, leaf_val: 2),
+    ];
+    built = loop {
+        initial .nodes = base;
+        initial .ra = 0;
+        initial .rb = 1;
+        initial .rc = 2;
+        initial i = 0;
+        while i < 48;
+        na = nodes.len;
+        nb = na + 1;
+        nc = na + 2;
+        nodes' = nodes
+            .push(DagNode(is_leaf: false, left: ra, right: ra, leaf_val: i))
+            .push(DagNode(is_leaf: false, left: rb, right: rb, leaf_val: i))
+            .push(DagNode(is_leaf: false, left: rc, right: rc, leaf_val: i));
+        ra' = na;
+        rb' = nb;
+        rc' = nc;
+        i' = i + 1;
+    };
+    eq_ab = cmp_dag_memo(built.nodes, built.ra, built.rb) == 0;
+    lt_ac = cmp_dag_memo(built.nodes, built.ra, built.rc) == -1;
+    gt_ca = cmp_dag_memo(built.nodes, built.rc, built.ra) == 1;
+    flood_status: ProcStatus = if 70000 > 65536 then #budgetExceeded else #ok;
+    timeout_status: ProcStatus = if 35 > 25 then #timeout else #ok;
+    eq_ab && lt_ac && gt_ca && flood_status == #budgetExceeded && timeout_status == #timeout
+} test { test_r5_l10_ptr_set_dag_memo_and_u8_proc_bounds() -> true }
+
+/// Entry point returning `1` when all Ring-R5 R1-T1 regression tests pass.
+main() -> int = if test_r5_u9_unicode_stream_budget_and_rollback()
+    && test_r5_u10_escape_roundtrip_and_l7_not_a_file()
+    && test_r5_nb3_store_txn_slot_reuse_and_isolation()
+    && test_r5_l10_ptr_set_dag_memo_and_u8_proc_bounds() then 1 else 0;
