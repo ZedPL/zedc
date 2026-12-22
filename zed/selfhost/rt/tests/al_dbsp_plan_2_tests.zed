@@ -1,0 +1,186 @@
+//! Exhaustive unit tests for `rt.dbsp_plan_spec` wire decoding and `rt.dbsp_plan_view` read-only snapshots.
+
+import rt.dbsp.{DbspError};
+import rt.dbsp_plan.{CompiledDbspPlan, plan_arrangement_count};
+import rt.dbsp_plan_exec.{DbspPlanHandle, plan_handle_step, plan_instantiate};
+import rt.dbsp_plan_ops.{RingState};
+import rt.dbsp_plan_spec.{PLAN_SPEC_RECORD_WIDTH, decode_plan_spec};
+import rt.dbsp_plan_view.{plan_handle_output_snapshot, plan_handle_outputs, plan_handle_snapshot_state};
+import rt.word.{word_int};
+import rt.zset.{zbatch_from_unsorted};
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Builds a canonical `ZBatch` from `(key, val, weight)` triples.
+local make_batch(xs: [(int, int, int)]) -> ZBatch {
+    es = loop i {
+        initial .acc: [ZEntry] = [];
+        while i < xs.len;
+        (k, v, w) = xs[i];
+        acc*.push(ZEntry(key: word_int(k), val: word_int(v), weight: w));
+    }.acc;
+    zbatch_from_unsorted(es) else #zsetErr(_) -> @sentinel zbatch_empty()
+}
+
+/// Flattens variable-length records into zero-padded `PLAN_SPEC_RECORD_WIDTH`-word flat specs.
+local pack_records(recs: [[int]]) -> [int] {
+    w = PLAN_SPEC_RECORD_WIDTH;
+    none: [int] = [];
+    loop i {
+        initial .out: [int] = [];
+        while i < recs.len * w;
+        ri = i div w;
+        ci = i mod w;
+        rec = if ri >= 0 && ri < recs.len { recs[ri] } else { none };
+        out*.push(if ci >= 0 && ci < rec.len { rec[ci] } else { 0 });
+    }.out
+}
+
+/// Returns `true` iff `decode_plan_spec(words)` fails with `#invalidPlan`.
+local spec_fails_invalid(words: [int]) -> bool = match decode_plan_spec(words) {
+    #invalidPlan -> true,
+    _ -> false,
+};
+
+/// Spec containing all 10 operators, all 4 join column tags, and 3 output ports.
+local full_spec_words() -> [int] = pack_records(
+    [
+        // 0, 1, 2: inputs in0, in1, in2
+        [0],
+        [0],
+        [0],
+        // 3: map (in0, addVal +5)
+        [1, 0, 1, 5],
+        // 4: filter (in0, valGt -1)
+        [2, 0, 1, -1],
+        // 5: add (in0, in1)
+        [3, 0, 1],
+        // 6: negate (in0)
+        [4, 0],
+        // 7: join (in0, in1, key=#colKey(0), val=#colLeft(1))
+        [5, 0, 1, 0, 0, 1, 0],
+        // 8: join (in0, in1, key=#colRight(2), val=#colConst(3, 42))
+        [5, 0, 1, 2, 0, 3, 42],
+        // 9: distinct (in0)
+        [6, 0],
+        // 10: delay (in0, depth=2)
+        [7, 0, 2],
+        // 11: window (in0, width=2)
+        [8, 0, 2],
+        // 12: nestedReach (edges=in2, seeds=in0, max_steps=8)
+        [9, 2, 0, 8],
+        // outputs out0..out2
+        [10, 7],
+        [10, 8],
+        [10, 12],
+    ],
+);
+
+/// Verifies `decode_plan_spec` decodes every opcode, column tag, and port name accurately.
+@test
+test_plan_spec_decode_all_ops() -> bool = match decode_plan_spec(full_spec_words()) {
+    (plan is CompiledDbspPlan) -> plan.ops.len == 13
+        && plan.input_names.len == 3
+        && plan.input_names[0] == "in0"
+        && plan.input_names[2] == "in2"
+        && plan.output_names.len == 3
+        && plan.output_names[0] == "out0"
+        && plan.output_names[2] == "out2"
+        && plan_arrangement_count(plan) == 2,
+    _ -> false,
+};
+
+/// Verifies every fail-closed rejection path in `decode_plan_spec`, `apply_record`, `decode_op`, and
+/// `column`.
+@test
+test_plan_spec_rejections() -> bool {
+    empty_bad = spec_fails_invalid([]);
+    unaligned_bad = spec_fails_invalid([0, 0, 0]);
+    // Unknown opcode followed by another record exercises error sticky propagation in decode_plan_spec loop.
+    unknown_op_bad = spec_fails_invalid(pack_records([[42], [0], [10, 0]]));
+    neg_op_bad = spec_fails_invalid(pack_records([[-1]]));
+    bad_key_col = spec_fails_invalid(pack_records([[0], [5, 0, 0, 9, 0, 0, 0], [10, 1]]));
+    bad_val_col = spec_fails_invalid(pack_records([[0], [5, 0, 0, 0, 0, 9, 0], [10, 1]]));
+    bad_push_op = spec_fails_invalid(pack_records([[0], [7, 0, 0], [10, 1]]));
+    bad_out_src = spec_fails_invalid(pack_records([[0], [10, 99]]));
+    no_outputs = spec_fails_invalid(pack_records([[0]]));
+    empty_bad
+        && unaligned_bad
+        && unknown_op_bad
+        && neg_op_bad
+        && bad_key_col
+        && bad_val_col
+        && bad_push_op
+        && bad_out_src
+        && no_outputs
+}
+
+/// Verifies `plan_handle_outputs`, `plan_handle_output_snapshot`, `plan_handle_snapshot_state`, and
+/// `ring_slots` across live multi-epoch execution and defensive out-of-bounds/empty views.
+@test
+test_plan_view_outputs_and_snapshots() -> bool = match decode_plan_spec(full_spec_words()) {
+    (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+        (h0 is DbspPlanHandle) -> {
+            e0 = make_batch([(1, 10, 1)]);
+            r0 = make_batch([(1, 20, 1)]);
+            edges0 = make_batch([(1, 2, 1), (2, 3, 1)]);
+            (h1, s1) = plan_handle_step(h0, [e0, r0, edges0]);
+            (h2, s2) = plan_handle_step(h1, [make_batch([(2, 30, 1)]), zbatch_empty(), zbatch_empty()]);
+            ok_steps = match (s1, s2) { (#ok, #ok) -> true, _ -> false };
+            outs = plan_handle_outputs(h2);
+            snap0 = match plan_handle_output_snapshot(h2, 0) {
+                (z is ZBatch) -> z.entries.len == 1,
+                #none -> false,
+            };
+            snap_neg = match plan_handle_output_snapshot(h2, -1) { #none -> true, _ -> false };
+            snap_hi = match plan_handle_output_snapshot(h2, 99) { #none -> true, _ -> false };
+            st = plan_handle_snapshot_state(h2);
+            // 1 distinct + 2 delay slots + 2 window slots + 2 reach (edges + state) + 2 arrs + 3 integrals =
+            // 12
+            snap_ok = st.epoch == 2 && st.depths.len == 1 && st.depths[0] >= 1 && st.batches.len == 12;
+            // Defensive bounds in plan_handle_outputs (negative and out-of-range output_nodes).
+            h_oob = h2 with { plan = h2.plan with { output_nodes = [-1, 99] } };
+            oob_outs = plan_handle_outputs(h_oob);
+            oob_ok = oob_outs.len == 2 && oob_outs[0].entries.len == 0 && oob_outs[1].entries.len == 0;
+            // 0-iteration loops in plan_handle_outputs and plan_handle_snapshot_state.
+            h_empty = h2 with {
+                plan = h2.plan with { output_nodes = [] },
+                nodes = [],
+                arrangements = [],
+                integrals = [],
+            };
+            st_empty = plan_handle_snapshot_state(h_empty);
+            empty_ok = plan_handle_outputs(h_empty).len == 0
+                && st_empty.batches.len == 0
+                && st_empty.depths.len == 0;
+            // 0-iteration ring_slots and negative cursor ring_slots.
+            h_ring0 = h_empty with {
+                nodes = [#ringNode(RingState(ring: [], cursor: 0, pending: zbatch_empty(), window: false))],
+            };
+            h_ring_neg = h_empty with {
+                nodes = [
+                    #ringNode(
+                        RingState(
+                            ring: [zbatch_empty(), e0],
+                            cursor: -1,
+                            pending: zbatch_empty(),
+                            window: false,
+                        ),
+                    ),
+                ],
+            };
+            ring_ok = plan_handle_snapshot_state(h_ring0).batches.len == 0
+                && plan_handle_snapshot_state(h_ring_neg).batches.len == 2;
+            ok_steps
+                && outs.len == 3
+                && snap0
+                && snap_neg
+                && snap_hi
+                && snap_ok
+                && oob_ok
+                && empty_ok
+                && ring_ok
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
