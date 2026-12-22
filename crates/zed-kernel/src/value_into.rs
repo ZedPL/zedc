@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use zed_intern::SymId;
 use zed_num::{Int, Rat};
 
+use crate::closure_gc::{ClosurePool, ClosureSlot};
 use crate::value::{Closure, IntRange, Value};
 
 /// Compact `Copy` handle for an arena-allocated lexical closure inside `EvalSession`.
@@ -84,10 +85,10 @@ enum MatFrame {
     },
 }
 
-fn enter_mat(mut val: Value, closures: &[Closure], stack: &mut Vec<MatFrame>) -> Option<Value> {
+fn enter_mat(mut val: Value, closures: &ClosurePool, stack: &mut Vec<MatFrame>) -> Option<Value> {
     match &mut val {
         Value::ClosureRef(cid) => {
-            let cl = closures.get(cid.0 as usize)?;
+            let cl = closures.get(*cid)?;
             if cl.captures.is_empty() {
                 return Some(Value::Closure(Closure {
                     params: cl.params.clone(),
@@ -174,7 +175,7 @@ fn enter_mat(mut val: Value, closures: &[Closure], stack: &mut Vec<MatFrame>) ->
 
 /// Iteratively replaces any session-internal [`Value::ClosureRef`] in `root`
 /// with standalone owned [`Value::Closure`] values before returning from `eval`.
-pub(crate) fn materialize_value_closures(root: Value, closures: &[Closure]) -> Value {
+pub(crate) fn materialize_value_closures(root: Value, closures: &ClosurePool) -> Value {
     let mut stack = Vec::new();
     let mut cur = match enter_mat(root, closures, &mut stack) {
         Some(done) => return done,
@@ -346,7 +347,7 @@ impl Value {
 
 pub(crate) fn materialize_env_closures(
     mut env: BTreeMap<SymId, Value>,
-    closures: &[Closure],
+    closures: &ClosurePool,
 ) -> BTreeMap<SymId, Value> {
     if !closures.is_empty() && env.values().any(value_has_closure_ref) {
         for val in env.values_mut() {
@@ -361,27 +362,31 @@ pub(crate) fn materialize_env_closures(
 
 impl crate::eval::EvalSession<'_, '_> {
     pub(crate) fn alloc_closure(&mut self, cl: Closure) -> Value {
-        let id = ClosureId(u32::try_from(self.closures.len()).unwrap_or(u32::MAX));
-        self.closures.push(cl);
-        Value::ClosureRef(id)
+        self.closures.alloc(ClosureSlot {
+            closure: cl,
+            self_bind: None,
+        })
     }
 
     pub(crate) fn borrow_closure<'b>(&'b self, val: &'b Value) -> Option<&'b Closure> {
         match val {
             Value::Closure(c) => Some(c),
-            Value::ClosureRef(cid) => self.closures.get(cid.0 as usize),
+            Value::ClosureRef(cid) => self.closures.get(*cid),
             _ => None,
         }
     }
 
-    pub(crate) fn extract_closure(&self, val: Value) -> Result<Closure, Value> {
+    pub(crate) fn extract_closure_with_meta(
+        &self,
+        val: Value,
+    ) -> Result<(Closure, Option<ClosureId>, Option<SymId>), Value> {
         match val {
             Value::ClosureRef(cid) => self
                 .closures
-                .get(cid.0 as usize)
-                .cloned()
+                .get_slot(cid)
+                .map(|s| (s.closure.clone(), Some(cid), s.self_bind))
                 .ok_or(Value::ClosureRef(cid)),
-            other => other.into_closure(),
+            other => other.into_closure().map(|c| (c, None, None)),
         }
     }
 }

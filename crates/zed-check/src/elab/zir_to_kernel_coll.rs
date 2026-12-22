@@ -41,22 +41,22 @@ pub(crate) fn lower_coll_or_reduce_prim(
         PrimOp::ParFold => lower_par_fold(ctx, ins, span),
         PrimOp::AtomTag if args.len() == 1 => Ok(lower_atom_access(ctx, true, args[0], span)),
         PrimOp::AtomPayload if args.len() == 1 => Ok(lower_atom_access(ctx, false, args[0], span)),
-        PrimOp::RangeMake { inclusive } if args.len() == 2 => {
-            let t = Term::Range {
+        PrimOp::RangeMake { inclusive } if args.len() == 2 => Ok(ctx.alloc(
+            Term::Range {
                 start: args[0],
                 end: Some(args[1]),
                 inclusive,
-            };
-            Ok(ctx.alloc(t, span))
-        }
-        PrimOp::RangeMakeOpen if args.len() == 1 => {
-            let t = Term::Range {
+            },
+            span,
+        )),
+        PrimOp::RangeMakeOpen if args.len() == 1 => Ok(ctx.alloc(
+            Term::Range {
                 start: args[0],
                 end: None,
                 inclusive: false,
-            };
-            Ok(ctx.alloc(t, span))
-        }
+            },
+            span,
+        )),
         PrimOp::MapContains | PrimOp::SetContains if args.len() == 2 => {
             Ok(ctx.prim(Prim::ContainsKey, vec![args[1], args[0]], span))
         }
@@ -439,7 +439,7 @@ pub(crate) fn lower_par_bool(
     let brs = ctx.module.gamma_branches(branches).unwrap_or(&[]);
     let operands = brs
         .iter()
-        .filter_map(|br| reg_terms.get(br).copied())
+        .filter_map(|b| reg_terms.get(b).copied())
         .collect();
     let kop = if matches!(op, ZirParBoolOp::And) {
         KernelParBoolOp::And
@@ -463,6 +463,10 @@ pub(crate) fn wrap_z_combinator(
     arity: Option<usize>,
     span: Span,
 ) -> TermId {
+    if matches!(ctx.arena.get(inner_lam), Some(Term::Lambda { .. })) {
+        let gen_f = ctx.lam(vec![fn_sym], inner_lam, Span::synthetic());
+        return ctx.prim(Prim::RecFix, vec![gen_f], span);
+    }
     let gen_f = ctx.lam(vec![fn_sym], inner_lam, span);
     apply_z_fixed(ctx, gen_f, arity, span)
 }
@@ -473,28 +477,24 @@ pub(crate) fn apply_z_fixed(
     arity: Option<usize>,
     span: Span,
 ) -> TermId {
-    let f_sym = ctx.fresh_sym();
-    let (h1, h2) = (
-        z_half(ctx, f_sym, arity, span),
-        z_half(ctx, f_sym, arity, span),
-    );
+    let f = ctx.fresh_sym();
+    let (h1, h2) = (z_half(ctx, f, arity, span), z_half(ctx, f, arity, span));
     let app = ctx.app(h1, vec![h2], span);
-    ctx.wrap_lets(&[(f_sym, gen_term)], app, span)
+    ctx.wrap_lets(&[(f, gen_term)], app, span)
 }
-fn z_half(ctx: &mut ZirKernelCtx<'_>, f_sym: SymId, arity: Option<usize>, span: Span) -> TermId {
-    let x_sym = ctx.fresh_sym();
-    let (x1, x2) = (ctx.var(x_sym, span), ctx.var(x_sym, span));
+
+fn z_half(ctx: &mut ZirKernelCtx<'_>, f: SymId, arity: Option<usize>, span: Span) -> TermId {
+    let x = ctx.fresh_sym();
+    let (x1, x2) = (ctx.var(x, span), ctx.var(x, span));
     let xx = ctx.app(x1, vec![x2], span);
-    let wrapped = match arity {
-        Some(n) => {
-            let syms: Vec<SymId> = (0..n).map(|_| ctx.fresh_sym()).collect();
-            let fwd = syms.iter().map(|&s| ctx.var(s, span)).collect();
-            let eta = ctx.app(xx, fwd, span);
-            ctx.lam(syms, eta, span)
-        }
-        None => ctx.lam(Vec::new(), xx, span),
+    let syms: Vec<SymId> = (0..arity.unwrap_or(0)).map(|_| ctx.fresh_sym()).collect();
+    let body = if arity.is_some() {
+        let fwd = syms.iter().map(|&s| ctx.var(s, span)).collect();
+        ctx.app(xx, fwd, span)
+    } else {
+        xx
     };
-    let f_ref = ctx.var(f_sym, span);
-    let call_f = ctx.app(f_ref, vec![wrapped], span);
-    ctx.lam(vec![x_sym], call_f, span)
+    let (wrapped, fv) = (ctx.lam(syms, body, span), ctx.var(f, span));
+    let cf = ctx.app(fv, vec![wrapped], span);
+    ctx.lam(vec![x], cf, span)
 }

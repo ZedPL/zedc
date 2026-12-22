@@ -9,6 +9,7 @@ mod gen_loop_inline;
 pub(crate) mod gen_loop_step;
 pub(crate) mod gen_loop_step_ops;
 pub(crate) mod gen_loop_tree;
+mod gen_loop_tree_batch;
 mod rec_kernel;
 mod rec_kernel_enter;
 mod rec_kernel_ops;

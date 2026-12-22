@@ -36,6 +36,16 @@ impl<T, const CHUNK: usize> PSeqArena<T, CHUNK> {
         Self { nodes: Vec::new() }
     }
 
+    pub(crate) fn for_each_leaf_item<'a>(&'a self, mut f: impl FnMut(&'a T)) {
+        for n in &self.nodes {
+            if let PSeqNode::Leaf(xs) = n {
+                for x in xs {
+                    f(x);
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub(crate) fn len(&self, root: u32) -> usize {
         if root == EMPTY_SEQ {

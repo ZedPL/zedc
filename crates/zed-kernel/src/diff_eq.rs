@@ -124,7 +124,9 @@ impl EvalSession<'_, '_> {
             }
             (NormVal::Bytes(xa), NormVal::Bytes(xb)) => Ok(xa == xb),
             (NormVal::Map(ma), NormVal::Map(mb)) => Ok(self.push_map_pairs(ma, mb, stack)),
-            (NormVal::Other(va), NormVal::Other(vb)) => Ok(step_other_diff_eq(va, vb, stack)),
+            (NormVal::Other(va), NormVal::Other(vb)) => {
+                Ok(step_other_diff_eq(va, vb, &self.closures, stack))
+            }
             _ => Ok(false),
         }
     }
@@ -247,7 +249,15 @@ fn push_seq_pairs(xs: Vec<Value>, ys: Vec<Value>, stack: &mut Vec<(Value, Value)
     true
 }
 
-fn step_other_diff_eq(mut a: Value, mut b: Value, stack: &mut Vec<(Value, Value)>) -> bool {
+fn step_other_diff_eq(
+    mut a: Value,
+    mut b: Value,
+    closures: &crate::closure_gc::ClosurePool,
+    stack: &mut Vec<(Value, Value)>,
+) -> bool {
+    if let Some(eq) = closures.diff_eq_pair(&a, &b, stack) {
+        return eq;
+    }
     match (&mut a, &mut b) {
         (Value::Unit, Value::Unit) | (Value::UnboundKey, Value::UnboundKey) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
@@ -257,8 +267,6 @@ fn step_other_diff_eq(mut a: Value, mut b: Value, stack: &mut Vec<(Value, Value)
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Range(x), Value::Range(y)) => x == y,
         (Value::IntervalSet(x), Value::IntervalSet(y)) => x == y,
-        (Value::Closure(x), Value::Closure(y)) => x == y,
-        (Value::ClosureRef(x), Value::ClosureRef(y)) => x == y,
         (
             Value::Atom {
                 name: na,

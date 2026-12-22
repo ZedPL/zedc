@@ -207,6 +207,7 @@ impl EvalSession<'_, '_> {
             p if p.is_coll_prim() => self.eval_coll_prim(p, args),
             p if p.is_r3_prim() => self.eval_r3_prim(p, args),
             Prim::TupleGet => self.eval_tuple_get_prim(args),
+            Prim::RecFix => self.eval_rec_fix_prim(args),
             _ => eval_prim_scalar(prim, &args, self.atoms).map(EvalOutcome::Value),
         }
     }

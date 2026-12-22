@@ -11,6 +11,23 @@ use std::path::Path;
 use std::{collections::BTreeMap, fmt::Write};
 use zed_kernel::{MemoryPorts, Value};
 
+const DEFAULT_COVER_FUEL: u64 = 100_000_000;
+
+fn cover_eval_config() -> zed_kernel::EvalConfig {
+    let fuel = match std::env::var("ZED_COVER_FUEL")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => Some(DEFAULT_COVER_FUEL),
+    };
+    zed_kernel::EvalConfig {
+        fuel,
+        ..zed_kernel::EvalConfig::default()
+    }
+}
+
 pub(super) fn measure_file(
     file: &Path,
     mode: zed_driver::SyntaxMode,
@@ -40,22 +57,37 @@ pub(super) fn measure_file(
         remap_via_span_map(&mut sites, &orig_sources, smap, &label);
     }
     let arity = cover_main_arity(&unit);
-    let kernel = &mut unit
+    let mut interner = unit.interner;
+    let mut kernel = unit
         .staged
         .elaborated
-        .as_mut()
         .context("missing kernel oracle")?
         .kernel;
+    // Drop linked source, span map, orig_sources, parsed/resolved/typed ASTs, and ZIR
+    // module BEFORE evaluating tests so peak per-worker RSS stays minimal.
+    drop(linked_source);
+    drop(span_map);
+    drop(orig_sources);
+    drop(unit.staged.parsed);
+    drop(unit.staged.resolved);
+    drop(unit.staged.typed);
+    drop(unit.sources);
     kernel.arena = arena;
+    let cfg = cover_eval_config();
     let mut ports = MemoryPorts::new();
     ports.add_counter_log(port, sites.len());
-    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut unit.interner);
+    zed_check::elab::KernelOracle::register_stdio_outputs(&mut ports, &mut interner);
     if !rows.is_empty() {
         for row in &rows {
             match row {
                 harness::CoverCase::BoolFn { label, sym } => {
-                    let actual =
-                        kernel.eval_call_with_ports(*sym, &[], &mut ports, &mut unit.interner)?;
+                    let actual = kernel.eval_call_with_ports_config(
+                        *sym,
+                        &[],
+                        &mut ports,
+                        &mut interner,
+                        cfg,
+                    )?;
                     if check_assertions && actual != Value::Bool(true) {
                         bail!("test `{label}` failed: expected `true`, got `{actual:?}`");
                     }
@@ -65,17 +97,19 @@ pub(super) fn measure_file(
                     actual,
                     expected,
                 } => {
-                    let a = kernel.eval_call_with_ports(
+                    let a = kernel.eval_call_with_ports_config(
                         *actual,
                         &[],
                         &mut ports,
-                        &mut unit.interner,
+                        &mut interner,
+                        cfg,
                     )?;
-                    let e = kernel.eval_call_with_ports(
+                    let e = kernel.eval_call_with_ports_config(
                         *expected,
                         &[],
                         &mut ports,
-                        &mut unit.interner,
+                        &mut interner,
+                        cfg,
                     )?;
                     if check_assertions && a != e {
                         bail!("test `{label}` failed: actual != expected");
@@ -84,17 +118,14 @@ pub(super) fn measure_file(
             }
         }
     } else if arity.is_some()
-        && let Some(name) = unit.interner.get("main")
+        && let Some(name) = interner.get("main")
     {
         let args = if arity == Some(1) {
-            vec![zed_driver::build_kernel_main_args(
-                &mut unit.interner,
-                &[&label],
-            )]
+            vec![zed_driver::build_kernel_main_args(&mut interner, &[&label])]
         } else {
             vec![]
         };
-        kernel.eval_call_with_ports(name, &args, &mut ports, &mut unit.interner)?;
+        kernel.eval_call_with_ports_config(name, &args, &mut ports, &mut interner, cfg)?;
     }
     for (site, &hits) in sites.iter_mut().zip(ports.counter_hits(port)) {
         site.hits += hits;

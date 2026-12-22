@@ -30,6 +30,7 @@ mod kernel_bridge_with;
 mod kernel_call_args;
 mod kernel_coll_corpus;
 mod kernel_coll_quant;
+mod kernel_oracle;
 mod kernel_read_facet;
 mod kernel_unit_rw;
 mod lower_ad;
@@ -121,7 +122,6 @@ pub use lower_gen_plan::{
 pub use lower_remap::{ElaboratedAsInto, lower_as_into_to_zir_and_kernel, lower_cert_to_zir};
 pub use lower_ty::{lower_type_to_edge_fact, parse_rat_lit, unescape_string_lit};
 pub use reach::{ElabReachRoots, ElabReachSummary, compute_live_top_decls};
-use std::collections::BTreeMap;
 use thiserror::Error;
 pub use verify::{
     elaborate_checked, elaborate_module_source, elaborate_unit_checked,
@@ -129,11 +129,8 @@ pub use verify::{
 };
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_intern::{Interner, SymId};
-use zed_kernel::{
-    BuiltinAtoms, Commutes, EvalConfig, KernelError, MemoryPorts, Term, TermArena, TermId, Value,
-    eval_with_ports,
-};
+use zed_intern::SymId;
+use zed_kernel::{TermArena, TermId};
 use zed_resolve::{DefId, DefKind, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, CallArg, Decl, DeclId, ExprId, Param, Stmt};
@@ -219,112 +216,6 @@ pub struct KernelOracle {
     pub def_terms: DenseMap<DefId, TermId>,
     /// Loop step/local/primed [`DefId`] -> synthetic [`SymId`] trace bindings.
     pub def_trace_syms: FastHashMap<DefId, Vec<SymId>>,
-}
-
-impl KernelOracle {
-    /// Registers `"stdout"`, `"stderr"`, and `"log"` output ports on `ports`
-    /// so `Term::Port(PortOp::Push)` statements execute cleanly in `zed-kernel`.
-    pub fn register_stdio_outputs(ports: &mut MemoryPorts, interner: &mut Interner) {
-        let stdout = interner.intern("stdout");
-        let stderr = interner.intern("stderr");
-        let log = interner.intern("log");
-        ports.add_output(stdout, Commutes::None, None);
-        ports.add_output(stderr, Commutes::None, None);
-        ports.add_log(log);
-    }
-
-    /// Evaluates the module entry term (if present) using [`zed_kernel::eval_with_ports`].
-    pub fn eval_entry(&self, interner: &mut Interner) -> Result<Option<Value>, KernelError> {
-        let Some(entry) = self.entry else {
-            return Ok(None);
-        };
-        let atoms = BuiltinAtoms::from_interner(interner);
-        let mut env = BTreeMap::new();
-        let mut ports = MemoryPorts::new();
-        Self::register_stdio_outputs(&mut ports, interner);
-        let val = eval_with_ports(
-            &self.arena,
-            entry,
-            &mut env,
-            &mut ports,
-            atoms,
-            EvalConfig::default(),
-        )?;
-        Ok(Some(val))
-    }
-
-    /// Evaluates a named top-level function on concrete kernel argument values.
-    pub fn eval_call(
-        &self,
-        func_name: SymId,
-        args: &[Value],
-        interner: &mut Interner,
-    ) -> Result<Value, KernelError> {
-        let mut ports = MemoryPorts::new();
-        Self::register_stdio_outputs(&mut ports, interner);
-        self.eval_call_with_ports(func_name, args, &mut ports, interner)
-    }
-
-    /// Evaluates a named top-level function against caller-supplied [`zed_kernel::PortHost`]
-    /// so callers can inspect committed `stdout` / `stderr` entries or bridge runtime ports.
-    pub fn eval_call_with_ports<P: zed_kernel::PortHost>(
-        &self,
-        func_name: SymId,
-        args: &[Value],
-        ports: &mut P,
-        interner: &mut Interner,
-    ) -> Result<Value, KernelError> {
-        let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(n, _, _)| n == func_name) else {
-            return Err(KernelError::UnboundVar(func_name));
-        };
-        self.eval_call_sym_with_ports(fn_sym, args, ports, interner)
-    }
-
-    /// Evaluates a specific top-level callable [`DefId`] (disambiguating overloads)
-    /// on concrete kernel argument values.
-    pub fn eval_call_def(
-        &self,
-        def_id: DefId,
-        args: &[Value],
-        interner: &mut Interner,
-    ) -> Result<Value, KernelError> {
-        let Some(&(_, _, fn_sym)) = self.functions.iter().find(|&&(_, d, _)| d == def_id) else {
-            return Err(KernelError::UnboundVar(SymId(def_id.0)));
-        };
-        let mut ports = MemoryPorts::new();
-        Self::register_stdio_outputs(&mut ports, interner);
-        self.eval_call_sym_with_ports(fn_sym, args, &mut ports, interner)
-    }
-
-    fn eval_call_sym_with_ports<P: zed_kernel::PortHost>(
-        &self,
-        fn_sym: SymId,
-        args: &[Value],
-        ports: &mut P,
-        interner: &mut Interner,
-    ) -> Result<Value, KernelError> {
-        let mut arena = self.arena.clone();
-        let callee = arena.alloc(Term::Var(fn_sym));
-        let arg_terms: Vec<TermId> = args
-            .iter()
-            .cloned()
-            .map(|v| arena.alloc(Term::Lit(v)))
-            .collect();
-        let mut body = arena.alloc(Term::App {
-            callee,
-            args: arg_terms,
-        });
-        for &(sym, val_term) in self.preamble.iter().rev() {
-            body = arena.alloc(Term::Let {
-                name: sym,
-                value: val_term,
-                body,
-            });
-        }
-        let atoms = BuiltinAtoms::from_interner(interner);
-        let mut env = BTreeMap::new();
-        eval_with_ports(&arena, body, &mut env, ports, atoms, EvalConfig::default())
-    }
 }
 
 /// Verified end-to-end elaboration output produced by [`elaborate_checked`].

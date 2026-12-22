@@ -44,7 +44,7 @@ pub(crate) struct CursorPredState {
 }
 
 pub(crate) struct GroupStepState {
-    pub(crate) iter: std::collections::btree_map::IntoIter<Value, Value>,
+    pub(crate) iter: std::vec::IntoIter<(Value, Value)>,
     pub(crate) key_fn: Value,
     pub(crate) two_arg: bool,
     pub(crate) cur_k: Value,
@@ -340,7 +340,7 @@ impl EvalSession<'_, '_> {
         }
         let map = self.materialize_coll_entries(Prim::Group, "group", fam_val.clone())?;
         let two_arg = self.check_unary_or_binary_closure(key_fn)?;
-        let mut iter = map.into_iter();
+        let mut iter = map.into_iter().collect::<Vec<_>>().into_iter();
         let Some((cur_k, cur_v)) = iter.next() else {
             return Ok(FrameResult::Next(StepTarget::Apply(Value::Family(
                 BTreeMap::new(),

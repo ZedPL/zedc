@@ -205,9 +205,9 @@ fn step_ktree_block_stmt(
         {
             let (pmark, kparams) = enter_klocal_fn_scope(ctx, def_id, name, params, body, sspan);
             let bterm = ctx.lower_expr_iter(body)?;
-            ops.push(finish_klocal_fn(
-                ctx, def_id, name, pmark, kparams, bterm, sspan,
-            ));
+            let (bound, lam, lspan) =
+                finish_klocal_fn(ctx, def_id, name, pmark, kparams, bterm, sspan);
+            ops.push(BlockOp::BindTargets(bound, lam, lspan));
         }
     }
     Ok(false)
@@ -271,7 +271,7 @@ fn step_ktree_bind_stmt(
     Ok(())
 }
 
-fn enter_klocal_fn_scope(
+pub(super) fn enter_klocal_fn_scope(
     ctx: &mut KernelLowerer<'_>,
     def_id: zed_resolve::DefId,
     name: zed_intern::SymId,
@@ -299,7 +299,7 @@ fn enter_klocal_fn_scope(
     (pmark, kparams)
 }
 
-fn finish_klocal_fn(
+pub(super) fn finish_klocal_fn(
     ctx: &mut KernelLowerer<'_>,
     def_id: zed_resolve::DefId,
     name: zed_intern::SymId,
@@ -307,7 +307,7 @@ fn finish_klocal_fn(
     kparams: Vec<zed_intern::SymId>,
     bterm: TermId,
     sspan: Span,
-) -> BlockOp {
+) -> (Vec<Option<zed_intern::SymId>>, TermId, Span) {
     ctx.rollback_scope(pmark);
     let lam = ctx.arena.alloc_spanned(
         Term::Lambda {
@@ -318,7 +318,7 @@ fn finish_klocal_fn(
     );
     let fn_sym = def_sym(def_id);
     ctx.bind_scope(name, fn_sym);
-    BlockOp::BindTargets(vec![Some(fn_sym)], lam, sspan)
+    (vec![Some(fn_sym)], lam, sspan)
 }
 
 fn fold_ktree_block_ops(
@@ -358,7 +358,7 @@ enum BlockOp {
     BindTargets(Vec<Option<zed_intern::SymId>>, TermId, Span),
 }
 
-fn bind_local_targets(
+pub(super) fn bind_local_targets(
     ctx: &mut KernelLowerer<'_>,
     targets: &[BindTarget],
     span: Span,

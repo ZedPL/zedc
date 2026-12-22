@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 
+use crate::closure_gc::ClosurePool;
 use crate::error::{BuiltinAtoms, KernelError};
 pub(crate) use crate::eval_frames::{EvalBreak, break_to_frame_result, break_to_outcome};
 use crate::eval_frames::{
@@ -23,7 +24,7 @@ use crate::keypath::{KeyPath, OriginKind};
 use crate::lineage_hooks::ProvenanceTracker;
 use crate::port::{PortHost, PureRegionCtx};
 use crate::term::{Prim, Term, TermArena, TermId};
-use crate::value::{Closure, FamilyId, Value};
+use crate::value::{FamilyId, Value};
 
 /// Configuration for a kernel evaluation session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +59,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) interner: Option<&'a Interner>,
     pub(crate) env: BTreeMap<SymId, Value>,
     pub(crate) families: FamilyArena,
-    pub(crate) closures: Vec<Closure>,
+    pub(crate) closures: ClosurePool,
     pub(crate) ports: &'p mut dyn PortHost,
     pub(crate) atoms: BuiltinAtoms,
     pub(crate) config: EvalConfig,
@@ -79,6 +80,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) value_trace: Option<Box<EvalValueTrace>>,
     pub(crate) ext_store_state: Option<Box<dyn std::any::Any>>,
     pub(crate) scratch_frames: Vec<Frame>,
+    pub(crate) eval_depth: u32,
 }
 
 pub(crate) enum FoldOpEval {
@@ -111,7 +113,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             interner: None,
             env,
             families: FamilyArena::new(),
-            closures: Vec::new(),
+            closures: ClosurePool::new(),
             ports,
             atoms,
             config,
@@ -132,6 +134,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             value_trace: None,
             ext_store_state: None,
             scratch_frames: Vec::new(),
+            eval_depth: 0,
         }
     }
 
@@ -206,6 +209,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
 
     /// Core explicit iterative stack-machine loop (zero native recursion).
     pub(crate) fn eval_term_internal(&mut self, root: TermId) -> Result<EvalOutcome, KernelError> {
+        self.eval_depth += 1;
         let mut frames = std::mem::take(&mut self.scratch_frames);
         let mut target = StepTarget::Eval(root);
 
@@ -240,6 +244,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
         };
 
+        self.eval_depth -= 1;
         self.unwind_all_eval_frames(&mut frames);
         self.scratch_frames = frames;
         outcome
@@ -265,14 +270,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 });
                 Ok(StepTarget::Eval(*value))
             }
-            Term::Lambda { params, body } => {
-                let captures = self.capture_free_vars(*body, params);
-                Ok(StepTarget::Apply(self.alloc_closure(Closure {
-                    params: params.clone(),
-                    body: *body,
-                    captures,
-                })))
-            }
+            Term::Lambda { params, body } => Ok(self.eval_lambda_term(params, *body, frames)),
             Term::App { callee, .. } => {
                 frames.push(Frame::AppCallee { tid });
                 Ok(StepTarget::Eval(*callee))
@@ -329,7 +327,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
                 restore_env_binding(&mut self.env, name, prev);
                 Ok(FrameResult::Next(StepTarget::Apply(val)))
             }
-            Frame::RestoreEnv(saved) => {
+            Frame::RestoreEnv(saved, _) => {
                 self.env = saved;
                 self.active_cap_fids.pop();
                 Ok(FrameResult::Next(StepTarget::Apply(val)))

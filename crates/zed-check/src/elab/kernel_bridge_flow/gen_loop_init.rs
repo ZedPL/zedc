@@ -9,7 +9,6 @@ use zed_kernel::{Prim, Term, TermId, Value};
 use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, BindTarget, Decl, Expr, ExprId, Stmt, primed_base_name};
-use zed_zir::EdgeFact;
 
 use crate::cone_walk::walk_expr_preorder;
 use crate::elab::ElabError;
@@ -19,14 +18,11 @@ use crate::elab::block_elab::kloop::{
 };
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::lower_gen::finish_ops::BareEvalSite;
-use crate::elab::lower_gen_branch::TreeMode;
-use crate::elab::lower_gen_branch::deps::TreeDepCache;
 use crate::elab::lower_gen_parse::{
     InitTargetKind, ParsedLoopBody, PrimedUpdateKind, StepLocalKind,
 };
 use crate::elab::lower_gen_plan::StepItem;
 use crate::elab::lower_local_decl::eval_kernel_loop_indexed_def;
-use crate::elab::lower_mut_method::gen_wire::PrimedTreeTarget;
 use crate::elab::lower_mut_method::kernel::eval_kmut_primed_update;
 use crate::elab::unwrap_annotated;
 use crate::env::TypedUnit;
@@ -34,7 +30,6 @@ use crate::gen_check::GenLoopPlan;
 
 use super::gen_loop::{kint, klet, kprim, ktuple_get, kvar};
 use super::gen_loop_step_ops::LoopDefs;
-use super::gen_loop_tree::lower_ktree_expr;
 
 pub(super) fn eval_kloop_initials(
     ctx: &mut KernelLowerer<'_>,
@@ -175,8 +170,9 @@ pub(super) fn eval_kstep_items(
 ) -> Result<(), ElabError> {
     let (sl_syms, computed_sl, next_gv_syms, computed_primed) = state;
     let mut shared_rhs: FastHashMap<ExprId, SymId> = FastHashMap::default();
-    for &item in items {
-        match item {
+    let mut item_idx = 0usize;
+    while item_idx < items.len() {
+        match items[item_idx] {
             StepItem::Local(slot) => {
                 computed_sl[slot] = true;
                 let vt = eval_kstep_local_cached(ctx, parsed, slot, &mut shared_rhs, binds, span)?;
@@ -188,16 +184,32 @@ pub(super) fn eval_kstep_items(
             }
             StepItem::Primed(u_idx) => {
                 if let Some(upd) = parsed.primed_updates.get(u_idx) {
-                    eval_kprimed_item(
-                        ctx,
-                        (parsed, loop_defs, upd),
-                        (next_gv_syms, computed_primed),
-                        (&mut shared_rhs, binds),
-                        span,
-                    )?;
+                    if let PrimedUpdateKind::CondTree(root) = upd.kind {
+                        super::gen_loop_tree_batch::eval_kcond_tree_batch(
+                            ctx,
+                            parsed,
+                            loop_defs,
+                            items,
+                            &mut item_idx,
+                            u_idx,
+                            root,
+                            (next_gv_syms, computed_primed),
+                            binds,
+                            span,
+                        )?;
+                    } else {
+                        eval_kprimed_item(
+                            ctx,
+                            (parsed, loop_defs, upd),
+                            (next_gv_syms, computed_primed),
+                            (&mut shared_rhs, binds),
+                            span,
+                        )?;
+                    }
                 }
             }
         }
+        item_idx += 1;
     }
     Ok(())
 }
@@ -213,7 +225,7 @@ fn eval_kprimed_item(
     cache: (&mut FastHashMap<ExprId, SymId>, &mut Vec<(SymId, TermId)>),
     span: Span,
 ) -> Result<(), ElabError> {
-    let (parsed, loop_defs, upd) = meta;
+    let (_parsed, loop_defs, upd) = meta;
     let (next_gv_syms, computed_primed) = state;
     let (shared_rhs, binds) = cache;
     let carry = kvar(next_gv_syms[upd.gv_idx], span, ctx);
@@ -222,25 +234,7 @@ fn eval_kprimed_item(
             let raw = eval_shared_krhs(ctx, rhs, proj, shared_rhs, binds, upd.span)?;
             project_kernel_loop_val(ctx, raw, proj, upd.span)
         }
-        PrimedUpdateKind::CondTree(root) => {
-            let mode = TreeMode::Primed {
-                targets: vec![PrimedTreeTarget {
-                    base_sym: upd.base_sym,
-                    primed_sym: upd.primed_sym,
-                    fact: EdgeFact::unknown(),
-                }],
-            };
-            let mut primed_cache = TreeDepCache::default();
-            lower_ktree_expr(
-                ctx,
-                root,
-                &mode,
-                carry,
-                &parsed.break_stmt_levels,
-                &mut primed_cache,
-                upd.span,
-            )?
-        }
+        PrimedUpdateKind::CondTree(_) => unreachable!("handled by eval_kcond_tree_batch"),
         PrimedUpdateKind::MutCall { .. } | PrimedUpdateKind::MutFor { .. } => {
             let init_gv = next_gv_syms[upd.gv_idx];
             eval_kmut_primed_update(ctx, upd, loop_defs, init_gv, shared_rhs, binds)?

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{Interner, SymId};
 
+use crate::closure_gc::ClosurePool;
 use crate::eval::EvalSession;
 use crate::family::{FamilyArena, LazyFamilyNode};
 use crate::fix_tx::value_contains_fix_pending;
@@ -60,6 +61,14 @@ impl FuncMemoState {
             hits: 0,
             misses: 0,
         }
+    }
+
+    pub(crate) fn has_body(&self, body: TermId) -> bool {
+        self.table.fn_bodies.contains_key(&body)
+    }
+
+    pub(crate) fn cache_values(&self) -> impl Iterator<Item = &Value> {
+        self.cache.values()
     }
 }
 
@@ -313,7 +322,14 @@ fn hash_memo_args(
     families: &FamilyArena,
     interner: Option<&Interner>,
 ) -> Option<Digest> {
-    hash_memo_call_key(fn_id, &BTreeMap::new(), args, families, &[], interner)
+    hash_memo_call_key(
+        fn_id,
+        &BTreeMap::new(),
+        args,
+        families,
+        &ClosurePool::new(),
+        interner,
+    )
 }
 
 fn write_sym_for_memo(h: &mut Hasher, sym: SymId, interner: Option<&Interner>) {
@@ -343,7 +359,7 @@ fn hash_captures_for_memo(
     h: &mut Hasher,
     root_captures: &BTreeMap<SymId, Value>,
     families: &FamilyArena,
-    closures: &[crate::value::Closure],
+    closures: &ClosurePool,
     interner: Option<&Interner>,
 ) -> Option<()> {
     let mut stack: Vec<(SymId, &Value)> = Vec::new();
@@ -354,7 +370,7 @@ fn hash_captures_for_memo(
         write_sym_for_memo(h, sym, interner);
         let clo_opt = match val {
             Value::Closure(c) => Some(c),
-            Value::ClosureRef(cid) => closures.get(cid.0 as usize),
+            Value::ClosureRef(cid) => closures.get(*cid),
             _ => None,
         };
         if let Some(clo) = clo_opt {
@@ -380,7 +396,7 @@ fn hash_memo_call_key(
     captures: &BTreeMap<SymId, Value>,
     args: &[Value],
     families: &FamilyArena,
-    closures: &[crate::value::Closure],
+    closures: &ClosurePool,
     interner: Option<&Interner>,
 ) -> Option<Digest> {
     let mut h = Hasher::new(Domain::Value);

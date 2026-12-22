@@ -7,16 +7,18 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 
 use crate::analysis::collect_term_children;
+use crate::closure_gc::ClosurePool;
 use crate::port::PortHost;
 use crate::term::{FixKind, FoldOp, PortOp, Term, TermArena, TermId};
-use crate::value::{Closure, Value};
+use crate::value::Value;
 
 /// Returns `true` if `root` contains a non-`log` port push that may execute
 /// during entry evaluation (including through invoked lambdas, memoized `O(V + E)`).
 #[must_use]
 pub fn has_eager_port_push(arena: &TermArena, root: TermId, ports: &dyn PortHost) -> bool {
     let empty = BTreeMap::new();
-    has_eager_port_push_with_captures(arena, root, ports, &empty, &[])
+    let pool = ClosurePool::new();
+    has_eager_port_push_with_captures(arena, root, ports, &empty, &pool)
 }
 
 /// Memoized eager-port-push detector that also follows
@@ -28,7 +30,7 @@ pub(crate) fn has_eager_port_push_with_captures(
     root: TermId,
     ports: &dyn PortHost,
     captures: &BTreeMap<SymId, Value>,
-    closures: &[Closure],
+    closures: &ClosurePool,
 ) -> bool {
     let mut visited: FastHashSet<(TermId, bool, usize)> = FastHashSet::default();
     let mut local_defs: FastHashMap<SymId, Vec<TermId>> = FastHashMap::default();
@@ -70,7 +72,7 @@ fn step_eager_push_term<'a>(
     call_pos: bool,
     cap_idx: usize,
     ports: &dyn PortHost,
-    closures: &'a [Closure],
+    closures: &'a ClosurePool,
     local_defs: &mut FastHashMap<SymId, Vec<TermId>>,
     closure_caps: &mut Vec<&'a BTreeMap<SymId, Value>>,
     cap_intern: &mut FastHashMap<*const BTreeMap<SymId, Value>, usize>,
@@ -97,7 +99,7 @@ fn step_eager_push_term<'a>(
             }
             let cl_opt = match closure_caps[cap_idx].get(sym) {
                 Some(Value::Closure(cl)) => Some(cl),
-                Some(Value::ClosureRef(cid)) => closures.get(cid.0 as usize),
+                Some(Value::ClosureRef(cid)) => closures.get(*cid),
                 _ => None,
             };
             if let Some(cl) = cl_opt {

@@ -126,6 +126,8 @@ pub enum Prim {
     GrammarParseRecover,
     /// Dispatch a persistent WAL/snapshot store operation.
     StoreOp,
+    /// Native self-recursive closure fixpoint combinator `RecFix(λself. λparams. body)`.
+    RecFix,
 
     /// Numeric cast `int(x) -> int | #notFinite` (truncates finite floats/rats toward zero).
     CastToInt,

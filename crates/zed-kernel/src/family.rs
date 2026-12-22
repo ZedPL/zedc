@@ -202,7 +202,7 @@ pub(crate) struct SliceScanCache {
 /// Flat owning arena of lazy family nodes indexed by [`FamilyId`].
 #[derive(Clone, Debug, Default)]
 pub struct FamilyArena {
-    nodes: Vec<LazyFamilyNode>,
+    pub(crate) nodes: Vec<LazyFamilyNode>,
     unbounded_flags: Vec<bool>,
     pub(crate) pmaps: PMapArena,
     pub(crate) psets: BTreeSet<FamilyId>,

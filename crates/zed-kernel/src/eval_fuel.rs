@@ -147,7 +147,7 @@ fn is_loop_backedge(frames: &[Frame], step_body: TermId) -> bool {
     for frame in &mut iter {
         match frame {
             Frame::RestoreBind { .. } => continue,
-            Frame::RestoreEnv(_) => break,
+            Frame::RestoreEnv(_, _) => break,
             _ => return false,
         }
     }
@@ -169,13 +169,16 @@ impl EvalSession<'_, '_> {
     pub(crate) fn invoke_closure_with_fuel(
         &mut self,
         callee: Value,
-        args: Vec<Value>,
+        mut args: Vec<Value>,
         frames: &mut Vec<Frame>,
     ) -> Result<FrameResult, KernelError> {
         if callee.is_atom() {
             return Ok(FrameResult::Next(StepTarget::Apply(callee)));
         }
-        let Ok(closure) = self.extract_closure(callee) else {
+        if let Some(fast) = self.try_fast_tail_self_call(&callee, &mut args, frames)? {
+            return Ok(fast);
+        }
+        let Ok((closure, cid_opt, self_bind)) = self.extract_closure_with_meta(callee) else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {
@@ -201,6 +204,9 @@ impl EvalSession<'_, '_> {
             FuelCallAction::PushBoundary(frame) => Some(frame),
         };
         let mut callee_env = closure.captures;
+        if let (Some(cid), Some(sym)) = (cid_opt, self_bind) {
+            callee_env.insert(sym, Value::ClosureRef(cid));
+        }
         for (param, arg) in closure.params.into_iter().zip(args) {
             if self.value_trace.is_some() {
                 self.trace_var_bind(param, &arg);
@@ -210,6 +216,9 @@ impl EvalSession<'_, '_> {
         if boundary.is_none() && memo_store.is_none() && tail_reaches_restore_env(frames) {
             while matches!(frames.last(), Some(Frame::RestoreBind { .. })) {
                 frames.pop();
+            }
+            if let Some(Frame::RestoreEnv(_, active_cid)) = frames.last_mut() {
+                *active_cid = cid_opt;
             }
             self.env = callee_env;
         } else {
@@ -221,7 +230,7 @@ impl EvalSession<'_, '_> {
             }
             let saved = std::mem::replace(&mut self.env, callee_env);
             self.active_cap_fids.push(None);
-            frames.push(Frame::RestoreEnv(saved));
+            frames.push(Frame::RestoreEnv(saved, cid_opt));
         }
         Ok(FrameResult::Next(StepTarget::Eval(closure.body)))
     }
@@ -237,7 +246,7 @@ impl EvalSession<'_, '_> {
         if callee.is_atom() {
             return Ok(EvalOutcome::Value(callee));
         }
-        let Ok(closure) = self.extract_closure(callee) else {
+        let Ok((closure, cid_opt, self_bind)) = self.extract_closure_with_meta(callee) else {
             return Err(KernelError::NotCallable);
         };
         if closure.params.len() != args.len() {
@@ -263,6 +272,9 @@ impl EvalSession<'_, '_> {
             FuelCallAction::PushBoundary(frame) => Some(frame),
         };
         let mut callee_env = closure.captures;
+        if let (Some(cid), Some(sym)) = (cid_opt, self_bind) {
+            callee_env.insert(sym, Value::ClosureRef(cid));
+        }
         for (param, arg) in closure.params.into_iter().zip(args) {
             if self.value_trace.is_some() {
                 self.trace_var_bind(param, &arg);
@@ -284,7 +296,11 @@ impl EvalSession<'_, '_> {
         outcome
     }
 
-    fn check_func_fuel_on_call(&mut self, body: TermId, frames: &mut Vec<Frame>) -> FuelCallAction {
+    pub(crate) fn check_func_fuel_on_call(
+        &mut self,
+        body: TermId,
+        frames: &mut Vec<Frame>,
+    ) -> FuelCallAction {
         let Some(state) = self.func_fuel.as_mut() else {
             return FuelCallAction::Proceed;
         };
@@ -465,7 +481,7 @@ impl EvalSession<'_, '_> {
             Frame::RestoreBind { name, prev } => {
                 restore_env_binding(&mut self.env, name, prev);
             }
-            Frame::RestoreEnv(saved) => {
+            Frame::RestoreEnv(saved, _) => {
                 self.env = saved;
                 self.active_cap_fids.pop();
             }

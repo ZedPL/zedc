@@ -185,9 +185,12 @@ impl EvalSession<'_, '_> {
         if wl.to_i64().is_none_or(|v| v <= 0) || ml.to_i64().is_none_or(|v| v <= 0) {
             return Ok(Value::atom(invalid_lim));
         }
-        let Ok(mut clo) = self.extract_closure(target_v) else {
+        let Ok((mut clo, cid_opt, self_bind)) = self.extract_closure_with_meta(target_v) else {
             return Ok(Value::atom(self.atoms.invalid));
         };
+        if let (Some(cid), Some(sym)) = (cid_opt, self_bind) {
+            clo.captures.insert(sym, Value::ClosureRef(cid));
+        }
         let static_args: Vec<Value> = it.collect();
         if static_args.len() > clo.params.len() {
             return Ok(Value::atom(self.atoms.invalid));

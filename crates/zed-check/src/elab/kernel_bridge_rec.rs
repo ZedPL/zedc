@@ -266,6 +266,16 @@ pub(crate) fn wrap_z_combinator(
     arity: usize,
     span: Span,
 ) -> TermId {
+    if matches!(ctx.arena.get(inner_lam), Some(Term::Lambda { .. })) {
+        let gen_f = alloc_lam(ctx, vec![fn_sym], inner_lam, Span::synthetic());
+        return ctx.arena.alloc_spanned(
+            Term::Prim {
+                prim: Prim::RecFix,
+                args: vec![gen_f],
+            },
+            span,
+        );
+    }
     let gen_f = alloc_lam(ctx, vec![fn_sym], inner_lam, span);
     apply_z_fixed(ctx, gen_f, Some(arity), span)
 }

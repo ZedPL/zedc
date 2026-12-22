@@ -34,6 +34,13 @@ impl PMapArena {
         Self { nodes: Vec::new() }
     }
 
+    pub(crate) fn for_each_value<'a>(&'a self, mut f: impl FnMut(&'a Value)) {
+        for n in &self.nodes {
+            f(&n.key);
+            f(&n.val);
+        }
+    }
+
     #[must_use]
     fn height(&self, id: u32) -> i32 {
         if id == PMAP_EMPTY {

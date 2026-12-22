@@ -161,53 +161,109 @@ fn run_single_test(
     }
 }
 
-fn run_tests_parallel(
+struct StreamAcc {
+    failed: BTreeMap<usize, (String, String)>,
+    shadow: BTreeMap<usize, String>,
+    merged: BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>>,
+}
+
+fn merge_outcome(acc: &mut StreamAcc, idx: usize, out: TestRunOutcome) {
+    if let Some(err) = out.err {
+        acc.failed.insert(idx, (out.test_rel, err));
+        return;
+    }
+    if out.prod_sites_hit == 0 {
+        acc.shadow.insert(idx, out.test_rel);
+    }
+    for (p, s) in out.prod_sites {
+        let key = SiteKey {
+            func: canonicalize_site_func(&s.func),
+            kind: s.kind.to_owned(),
+            arm: s.arm,
+            start_byte: s.start_byte,
+            end_byte: s.end_byte,
+        };
+        let entry = acc
+            .merged
+            .entry(p)
+            .or_default()
+            .entry(key)
+            .or_insert(MergedSite {
+                line: s.line,
+                end_line: s.end_line,
+                hits: 0,
+            });
+        entry.hits = entry.hits.saturating_add(s.hits);
+    }
+}
+
+fn merge_stream_acc(dst: &mut StreamAcc, src: StreamAcc) {
+    dst.failed.extend(src.failed);
+    dst.shadow.extend(src.shadow);
+    for (path, sites) in src.merged {
+        let target = dst.merged.entry(path).or_default();
+        for (key, site) in sites {
+            let entry = target.entry(key).or_insert(MergedSite {
+                line: site.line,
+                end_line: site.end_line,
+                hits: 0,
+            });
+            entry.hits = entry.hits.saturating_add(site.hits);
+        }
+    }
+}
+
+fn new_stream_acc() -> StreamAcc {
+    StreamAcc {
+        failed: BTreeMap::new(),
+        shadow: BTreeMap::new(),
+        merged: BTreeMap::new(),
+    }
+}
+
+fn run_tests_streaming(
     tests: &[(PathBuf, String)],
     mode: zed_driver::SyntaxMode,
     prod_set: &BTreeSet<PathBuf>,
     jobs: usize,
-) -> Vec<TestRunOutcome> {
+) -> StreamAcc {
     let n = tests.len();
+    let mut acc = new_stream_acc();
     if n == 0 {
-        return Vec::new();
+        return acc;
     }
     if jobs <= 1 || n == 1 {
-        return tests
-            .iter()
-            .map(|(p, rel)| run_single_test(p, rel, mode, prod_set))
-            .collect();
+        for (idx, (p, rel)) in tests.iter().enumerate() {
+            let out = run_single_test(p, rel, mode, prod_set);
+            merge_outcome(&mut acc, idx, out);
+        }
+        return acc;
     }
     let next = AtomicUsize::new(0);
-    let batches: Vec<Vec<(usize, TestRunOutcome)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..jobs)
-            .map(|_| {
-                let next_ref = &next;
-                s.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= n {
-                            break;
-                        }
-                        let (ref p, ref rel) = tests[idx];
-                        local.push((idx, run_single_test(p, rel, mode, prod_set)));
+    let partials: Vec<StreamAcc> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(jobs);
+        for _ in 0..jobs {
+            let next_ref = &next;
+            handles.push(s.spawn(move || {
+                let mut local = new_stream_acc();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= n {
+                        break;
                     }
-                    local
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut ordered: Vec<Option<TestRunOutcome>> = (0..n).map(|_| None).collect();
-    for batch in batches {
-        for (idx, out) in batch {
-            ordered[idx] = Some(out);
+                    let (ref p, ref rel) = tests[idx];
+                    let out = run_single_test(p, rel, mode, prod_set);
+                    merge_outcome(&mut local, idx, out);
+                }
+                local
+            }));
         }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for part in partials {
+        merge_stream_acc(&mut acc, part);
     }
-    ordered.into_iter().flatten().collect()
+    acc
 }
 
 fn build_rows(
@@ -306,40 +362,10 @@ pub(super) fn run(args: CoverArgs) -> Result<String> {
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let (prod_set, tests) = collect_zed_files(&root, &args.exclude)?;
     let jobs = resolve_jobs(args.jobs, tests.len());
-    let outcomes = run_tests_parallel(&tests, mode, &prod_set, jobs);
-
-    let mut failed_tests: Vec<(String, String)> = Vec::new();
-    let mut shadow_violations: Vec<String> = Vec::new();
-    let mut merged: BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>> = BTreeMap::new();
-
-    for out in outcomes {
-        if let Some(err) = out.err {
-            failed_tests.push((out.test_rel, err));
-            continue;
-        }
-        if out.prod_sites_hit == 0 {
-            shadow_violations.push(out.test_rel.clone());
-        }
-        for (p, s) in out.prod_sites {
-            let key = SiteKey {
-                func: canonicalize_site_func(&s.func),
-                kind: s.kind.to_owned(),
-                arm: s.arm,
-                start_byte: s.start_byte,
-                end_byte: s.end_byte,
-            };
-            let entry = merged
-                .entry(p)
-                .or_default()
-                .entry(key)
-                .or_insert(MergedSite {
-                    line: s.line,
-                    end_line: s.end_line,
-                    hits: 0,
-                });
-            entry.hits = entry.hits.saturating_add(s.hits);
-        }
-    }
+    let stream = run_tests_streaming(&tests, mode, &prod_set, jobs);
+    let failed_tests: Vec<(String, String)> = stream.failed.into_values().collect();
+    let shadow_violations: Vec<String> = stream.shadow.into_values().collect();
+    let merged = stream.merged;
 
     let rows = build_rows(&root, &prod_set, &merged);
     let min_pct = args.min_pct.unwrap_or(0.0);

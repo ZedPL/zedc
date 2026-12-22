@@ -81,7 +81,7 @@ pub(crate) enum Frame {
         name: SymId,
         prev: Option<Value>,
     },
-    RestoreEnv(BTreeMap<SymId, Value>),
+    RestoreEnv(BTreeMap<SymId, Value>, Option<crate::value_into::ClosureId>),
     FuelBoundary(FuelBoundary),
     MemoStore {
         fn_id: u32,
@@ -296,7 +296,7 @@ pub(crate) fn tail_reaches_restore_env(frames: &[Frame]) -> bool {
     for frame in frames.iter().rev() {
         match frame {
             Frame::RestoreBind { .. } => continue,
-            Frame::RestoreEnv(_) => return true,
+            Frame::RestoreEnv(_, _) => return true,
             _ => return false,
         }
     }
