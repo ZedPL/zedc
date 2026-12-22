@@ -15,8 +15,8 @@ import par_copy.{emit1, load_gpr, store_gpr};
 /// Thresholds and sentinel constants for x86-64 CFG if-conversion.
 X64_IF_CONV_K = { #none -> -1, #max_arm_insns -> 4, #two_targets -> 2, #cc_max -> 15, #cc_inv_bit -> 1 };
 
-/// Local mismatch sentinel and minimum branch-block instruction count.
-local IF_SENT = { #mismatch -> -2, #min_br_blk -> 2 };
+/// Local mismatch sentinel, minimum branch-block instruction count, and spill-location encoding offset.
+local IF_SENT = { #mismatch -> -2, #min_br_blk -> 2, #spill_off -> 100 };
 
 /// Verified 1- or 2-target CFG if-conversion site rooted at a `br_if` terminator.
 struct X64IfConvSite {
@@ -334,6 +334,80 @@ x64_detect_if_conv_at(fn: IrFunc, preds: [int], uses: [int], vblk: [int], skip_b
     }
 }
 
+/// Encodes vreg [v]'s allocated physical register (`>= 0`), spill slot (`<= -100`), or unallocated (`-1`).
+local vloc(ra: RegAllocPlan, v: int) -> int {
+    r = gi(ra.vreg_reg, v, X64_IF_CONV_K[#none]);
+    if r >= 0 { r } else {
+        sp = gi(ra.vreg_spill, v, X64_IF_CONV_K[#none]);
+        if sp >= 0 then -(sp + IF_SENT[#spill_off]) else X64_IF_CONV_K[#none]
+    }
+}
+
+/// Returns `true` iff writing vreg [w] could clobber live read vreg [r] under [ra] (fail-closed on `-1`).
+local loc_clobbers(ra: RegAllocPlan, w: int, r: int) -> bool {
+    lw = vloc(ra, w);
+    lr = vloc(ra, r);
+    lw == X64_IF_CONV_K[#none] || lr == X64_IF_CONV_K[#none] || lw == lr
+}
+
+/// Returns `true` iff arm slice `[start .. start + len)` is empty or a single `const_i64` defining [val].
+local is_const_arm(fn: IrFunc, start: int, len: int, val: int) -> bool = len == 0
+    || len == 1 && val == start && gi(fn.ops, start, X64_IF_CONV_K[#none]) == IR[#const_i64];
+
+/// Returns `true` iff 1-target [site] can materialize both arms directly into `rax`/`rdx` with zero clobber.
+local is_direct_const_cmov(fn: IrFunc, site: X64IfConvSite) -> bool = site.num_targets == 1
+    && is_const_arm(fn, site.then_start, site.then_len, site.then_x)
+    && (!site.has_else || is_const_arm(fn, site.else_start, site.else_len, site.else_x));
+
+/// Returns `true` iff instruction [w] clobbers any operand read by pure arm slice `[start .. start + len)`.
+local write_clobbers_arm_reads(fn: IrFunc, ra: RegAllocPlan, w: int, start: int, len: int) -> bool = loop k {
+    initial .hit = false;
+    while k < len && !hit;
+    idx = start + k;
+    op = gi(fn.ops, idx, X64_IF_CONV_K[#none]);
+    c0 = ir_uses_a0(op) && loc_clobbers(ra, w, gi(fn.a0, idx, X64_IF_CONV_K[#none]));
+    c1 = ir_uses_a1(op) && loc_clobbers(ra, w, gi(fn.a1, idx, X64_IF_CONV_K[#none]));
+    c2 = ir_uses_a2(op) && loc_clobbers(ra, w, gi(fn.a2, idx, X64_IF_CONV_K[#none]));
+    if c0 || c1 || c2 {
+        hit' = true;
+    };
+}.hit;
+
+/// Verifies hoisting [site]'s pure arms before `cmp` cannot clobber `cmp`, opposite-arm, or `cmov` vregs.
+x64_if_conv_site_ra_safe(fn: IrFunc, ra: RegAllocPlan, site: X64IfConvSite) -> bool = if is_direct_const_cmov(
+    fn,
+    site,
+) { true } else {
+    two = site.num_targets == X64_IF_CONV_K[#two_targets];
+    then_ok = loop k {
+        initial .ok = true;
+        while k < site.then_len && ok;
+        w = site.then_start + k;
+        bad = loc_clobbers(ra, w, site.cmp_lhs)
+            || loc_clobbers(ra, w, site.cmp_rhs)
+            || loc_clobbers(ra, w, site.else_x)
+            || two && loc_clobbers(ra, w, site.else_y)
+            || site.has_else && write_clobbers_arm_reads(fn, ra, w, site.else_start, site.else_len);
+        if bad {
+            ok' = false;
+        };
+    }.ok;
+    then_ok
+        && (!site.has_else
+            || loop k {
+                initial .ok = true;
+                while k < site.else_len && ok;
+                w = site.else_start + k;
+                bad = loc_clobbers(ra, w, site.cmp_lhs)
+                    || loc_clobbers(ra, w, site.cmp_rhs)
+                    || loc_clobbers(ra, w, site.then_x)
+                    || two && loc_clobbers(ra, w, site.then_y);
+                if bad {
+                    ok' = false;
+                };
+            }.ok)
+};
+
 /// Lowers pure trap-free arm slice `[start .. start + len)` onto [buf] before `cmp`.
 local lower_pure_arm_slice(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int, len: int) -> [int] = loop k {
     initial .b = buf;
@@ -349,14 +423,32 @@ local lower_pure_arm_slice(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int,
 
 /// Lowers a verified 1- or 2-target [X64IfConvSite] into branchless `CMOVcc` onto [buf].
 ///
-/// Evaluates both pure arms BEFORE emitting `cmp r10, r11`, so `RFLAGS` never spills and no boolean `setcc`
-/// materializes. For 2-target (`x != y`), performs both `cmovcc` into scratch registers `rax` and `rcx`
-/// before storing either destination so parallel phi semantics hold without clobber.
+/// For 1-target empty/const arms, loads `cmp` operands into reserved `r10`/`r11` and materializes both arm
+/// values directly into reserved `rax`/`rdx` with zero GPR interference. For general pure arms (verified
+/// conflict-free by [x64_if_conv_site_ra_safe]), evaluates both arms before `cmp r10, r11` and selects via
+/// `cmovcc` into `rax` (and `rcx` for 2-target) before storing destinations.
 x64_lower_if_conv_site(buf: [int], fn: IrFunc, ra: RegAllocPlan, site: X64IfConvSite) -> [int]
     | #notConvertible {
     ok_arms = x64_if_arm_is_pure_trap_free(fn, site.then_start, site.then_len)
         && (!site.has_else || x64_if_arm_is_pure_trap_free(fn, site.else_start, site.else_len));
-    if !ok_arms || site.cc < 0 || site.cc > X64_IF_CONV_K[#cc_max] { #notConvertible } else {
+    if !ok_arms
+        || site.cc < 0
+        || site.cc > X64_IF_CONV_K[#cc_max]
+        || !x64_if_conv_site_ra_safe(fn, ra, site) { #notConvertible } else if is_direct_const_cmov(
+        fn,
+        site,
+    ) {
+        b1 = load_gpr(load_gpr(buf, ra, site.cmp_lhs, REG[#r10]), ra, site.cmp_rhs, REG[#r11]);
+        b2 = if site.has_else && site.else_len == 1 {
+            emit_const_gpr(b1, REG[#rax], gi(fn.imm, site.else_start, 0))
+        } else { load_gpr(b1, ra, site.else_x, REG[#rax]) };
+        b3 = if site.then_len == 1 { emit_const_gpr(b2, REG[#rdx], gi(fn.imm, site.then_start, 0)) } else {
+            load_gpr(b2, ra, site.then_x, REG[#rdx])
+        };
+        b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
+        b5 = emit1(b4, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, site.cc, 0, 0));
+        store_gpr(b5, ra, site.dst_x, REG[#rax])
+    } else {
         b1 = lower_pure_arm_slice(buf, fn, ra, site.then_start, site.then_len);
         b2 = if site.has_else then lower_pure_arm_slice(b1, fn, ra, site.else_start, site.else_len) else b1;
         b3 = load_gpr(load_gpr(b2, ra, site.cmp_lhs, REG[#r10]), ra, site.cmp_rhs, REG[#r11]);
