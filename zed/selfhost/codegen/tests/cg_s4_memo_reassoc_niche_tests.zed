@@ -1,0 +1,493 @@
+//! Pure-Zed coverage tests for `codegen.ssa_memo`, `codegen.ssa_min_reassoc`, and `codegen.ssa_niche_pair`.
+
+import codegen.s3_core.abi.{atom_table_default};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrSig,
+    func_val_map_insert,
+    func_val_map_new,
+    ir_append_entry_params,
+    ir_create_block,
+    ir_func_inst_count,
+    ir_func_new,
+    ir_module_new,
+    ir_switch_to_block,
+};
+import codegen.ssa_memo.{
+    FuncMemoState,
+    MEMO_STATUS_HIT,
+    MEMO_STATUS_MISS,
+    declare_memo_rt_symbols,
+    emit_memo_epilogue,
+    emit_memo_prologue,
+    emit_memo_scope_enter,
+    emit_memo_scope_exit,
+    memo_registered_symbol_names,
+    zir_is_memoized_func,
+};
+import codegen.ssa_min_reassoc.{
+    MAX_MIN_DEPTH,
+    MAX_MIN_TERMS,
+    MinReassocPlan,
+    can_reassociate_min_chain,
+    is_theta_carried_term,
+    match_min_gamma_parts,
+    no_i64_add_overflow,
+    plan_reassoc_min_gamma,
+    value_i64_bounds,
+};
+import codegen.ssa_niche_pair.{
+    NichedPtrLowerSpec,
+    NichedPtrOpKind,
+    RC_DEC_FAST_BOUND,
+    RC_INC_FAST_BOUND,
+    RC_NICHE_SATURATE_LIMIT,
+    eval_niched_atom_is,
+    eval_niched_dec_rc,
+    eval_niched_inc_rc,
+    niched_atom_const,
+    niched_decode_atom,
+    niched_is_any_atom,
+    niched_is_heap_ptr,
+    niched_pair_field_offset,
+    niched_pair_node_bytes,
+    niched_ptr_op_is_zero_rc,
+    niched_rc_fast_dec_eligible,
+    niched_rc_fast_inc_eligible,
+    niched_reuse_repr_compatible,
+};
+import codegen.ssa_share.{ShareLowerIndex};
+import hash.digest.{digest_zero};
+import span.types.{span_synthetic};
+import zir.facts.{
+    EdgeFact,
+    IntInterval,
+    domain_summary_default,
+    domain_summary_from_interval,
+    edge_fact_unknown,
+    edge_fact_with_domain,
+    int_interval_at_least,
+    int_interval_at_most,
+    int_interval_closed,
+    int_interval_unbounded,
+};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{NodeKind, PrimOp, id_span_empty, id_span_new};
+import zir.rc_model.{ModuleRcPlan, module_rc_plan_empty, region_rc_plan_empty};
+import zir.share.{SharePlan, share_plan_stats};
+
+/// Builds a seeded `IrFunc` with 4 `#i64` entry parameters (`0..3`) ready for SSA emission.
+local mk_ir_func4() -> IrFunc {
+    sig = IrSig(params: [#i64, #i64, #i64, #i64], returns: [#i64]);
+    f0 = ir_func_new("memo_test_fn", sig);
+    (f1, entry) = ir_create_block(f0);
+    f2 = ir_switch_to_block(f1, entry);
+    (f3, _ps) = ir_append_entry_params(f2, entry);
+    f3
+}
+
+/// Builds a minimal local-only `ShareLowerIndex` aligned with [zir].
+local mk_share_index(zir: ZirModule) -> ShareLowerIndex {
+    plan = SharePlan(
+        value_modes: [#local, #maybeShared, #local],
+        func_summaries: [],
+        region_parallel: [],
+        promote_to_atomic: [],
+        digest: digest_zero(),
+    );
+    ShareLowerIndex(
+        plan:,
+        stats: share_plan_stats(plan, zir),
+        promote_before_node: Map(),
+        port_payloads: Map(),
+        promote_at_region_exit: Map(),
+    )
+}
+
+/// Appends [r] to `z.regions` and returns `(updated_zir, region_id)`.
+local z_reg(z: ZirModule, r: Region) -> (ZirModule, int) = (
+    z with { regions = z.regions.push(r) },
+    z.regions.len,
+);
+
+/// Appends a `#regionParam(rid, idx)` value with [ef] inside [reg] to [z].
+local z_rp(z: ZirModule, reg: int, rid: int, idx: int, ef: EdgeFact) -> (ZirModule, int) {
+    vd = ValueDef(region: reg, origin: #regionParam(rid, idx), name: #none);
+    (z with { values = z.values.push(vd), edge_facts = z.edge_facts.push(ef) }, z.values.len)
+}
+
+/// Appends a single-output node of [kind] with [ins] to [z], returning `(updated_zir, out_vid)`.
+local z_nd(z: ZirModule, reg: int, kind: NodeKind, ins: [int], ef: EdgeFact) -> (ZirModule, int) {
+    in_start = z.value_pool.len;
+    vp1 = loop i {
+        initial .vp = z.value_pool;
+        while i < ins.len;
+        vp' = vp.push(ins[i]);
+    }.vp;
+    nid = z.nodes.len;
+    out_vid = z.values.len;
+    nd = Node(region: reg, kind:, inputs: id_span_new(in_start, ins.len), outputs: id_span_new(vp1.len, 1));
+    vd = ValueDef(region: reg, origin: #nodeOutput(nid, 0), name: #none);
+    z2 = z with {
+        nodes = z.nodes.push(nd),
+        node_spans = z.node_spans.push(span_synthetic()),
+        values = z.values.push(vd),
+        edge_facts = z.edge_facts.push(ef),
+        value_pool = vp1.push(out_vid),
+    };
+    (z2, out_vid)
+}
+
+/// Appends an `#int(k)` constant node to [z], returning `(updated_zir, vid)`.
+local z_i64(z: ZirModule, reg: int, k: int) -> (ZirModule, int) {
+    cid = z.consts.len;
+    z_nd(z with { consts = z.consts.push(#int(k)) }, reg, #constVal(cid), [], edge_fact_unknown())
+}
+
+/// Constructs a closed-interval `[lo, hi]` `EdgeFact`.
+local ef_closed(lo: int, hi: int) -> EdgeFact = edge_fact_with_domain(
+    edge_fact_unknown(),
+    domain_summary_from_interval(int_interval_closed(lo, hi)),
+);
+
+/// Appends a canonical 2-arm `#gamma` node computing `min` with comparison [op] on `(cl, cr)` and captured
+/// inputs `[cond_v, vt, vf]`.
+local z_min(z: ZirModule, reg: int, op: PrimOp, cl: int, cr: int, vt: int, vf: int, ef: EdgeFact) -> (
+    ZirModule,
+    int,
+) {
+    (z1, cond_v) = z_nd(z, reg, #prim(op), [cl, cr], edge_fact_unknown());
+    a0 = z1.regions.len;
+    a1 = a0 + 1;
+    (z2, p0) = z_rp(z1, a0, a0, 1, edge_fact_unknown());
+    (z3, p1) = z_rp(z2, a1, a1, 0, edge_fact_unknown());
+    (z4, r0) = z_reg(z3, Region(kind: #gammaBranch, params: [p0], nodes: [], results: [p0]));
+    (z5, r1) = z_reg(z4, Region(kind: #gammaBranch, params: [p1], nodes: [], results: [p1]));
+    rp_s = z5.region_pool.len;
+    z6 = z5 with { region_pool = z5.region_pool.push(r0).push(r1) };
+    z_nd(z6, reg, #gamma(id_span_new(rp_s, 2)), [cond_v, vt, vf], ef)
+}
+
+/// Returns `true` iff every value ID in [vids] produces `#none` from `match_min_gamma_parts`.
+local all_gamma_none(z: ZirModule, vids: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < vids.len && ok;
+    if !(match_min_gamma_parts(z, vids[i]) is #none) {
+        ok' = false;
+    };
+}.ok;
+
+/// Tests `ssa_memo` symbol registration, symbol declaration, scope hooks, and memoized-func predicate.
+test_ssa_memo_symbols_and_scopes() -> bool {
+    names = memo_registered_symbol_names();
+    (m1, syms) = declare_memo_rt_symbols(ir_module_new());
+    z_empty = zir_module_new();
+    z_memo = z_empty with { memoized_funcs = [2, 5] };
+    f0 = mk_ir_func4();
+    f_no_enter = emit_memo_scope_enter(f0, z_empty, 0);
+    f_no_exit = emit_memo_scope_exit(f0, z_empty, 0);
+    f_enter = emit_memo_scope_enter(f0, z_memo, 0);
+    f_exit = emit_memo_scope_exit(f_enter, z_memo, 0);
+    names.len == 14
+        && MEMO_STATUS_HIT == 1
+        && MEMO_STATUS_MISS == 0
+        && m1.decls.len == 4
+        && syms.scope_enter == 0
+        && syms.scope_exit == 1
+        && syms.ctx_lookup == 2
+        && syms.ctx_insert == 3
+        && !zir_is_memoized_func(z_empty, 2)
+        && zir_is_memoized_func(z_memo, 5)
+        && !zir_is_memoized_func(z_memo, 9)
+        && ir_func_inst_count(f_no_enter) == 0
+        && ir_func_inst_count(f_no_exit) == 0
+        && ir_func_inst_count(f_exit) == 2
+}
+
+/// Tests `ssa_memo` prologue/epilogue across zero/multi params, RC plans, missing vmap entries, and all 7
+/// `ValRepr` variants.
+test_ssa_memo_prologue_and_epilogue() -> bool {
+    z_base = zir_module_new() with { memoized_funcs = [0] };
+    share = mk_share_index(z_base);
+    at = atom_table_default();
+    f0 = mk_ir_func4();
+    vm0 = func_val_map_insert(func_val_map_new(), 0, #i64Reg(1));
+    vm1 = func_val_map_insert(vm0, 2, #wordReg(2, 3));
+    rc_empty = module_rc_plan_empty();
+    rp_short = region_rc_plan_empty(0) with { param_modes = [#owned, #borrowed] };
+    rp_full = region_rc_plan_empty(1) with { param_modes = [#owned, #owned, #borrowed] };
+    rc_full: ModuleRcPlan = rc_empty with { regions = [rp_short, rp_full], regions_present = [true, true] };
+    (_fs1, st_skip1) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 99, 0, [], [#unboxedI64]);
+    (_fs2, st_skip2) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [], []);
+    (f_zero, st_zero) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [], [#unboxedUnit]);
+    (f_p1, st_p1) = emit_memo_prologue(f0, z_base, rc_full, share, vm1, 0, 0, 0, [0, 1, 2], [#unboxedBool]);
+    (f_p2, _st_p2) = emit_memo_prologue(f0, z_base, rc_full, share, vm1, 0, 0, 1, [0, 1, 2], [#unboxedI64]);
+    (f_p3, _st_p3) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [], [#unboxedF32]);
+    (f_p4, _st_p4) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [], [#unboxedF64]);
+    (f_p5, _st_p5) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [], [#unboxedAtom]);
+    (f_p6, st_p6) = emit_memo_prologue(f0, z_base, rc_empty, share, vm1, 0, 0, 0, [0], [#boxedWord]);
+    f_ep_none = emit_memo_epilogue(f_zero, at, 0, #none, [#i64Reg(1)]);
+    f_ep_badlen = emit_memo_epilogue(f_zero, at, 0, st_zero, []);
+    f_ep_ok = emit_memo_epilogue(f_p6, at, 0, st_p6, [#i64Reg(1)]);
+    st_ok = match st_p1 {
+        #some(FuncMemoState(key_ptr:, lookup_status:)) -> key_ptr > 0 && lookup_status > 0,
+        #none -> false,
+    };
+    st_skip1 is #none
+        && st_skip2 is #none
+        && st_ok
+        && ir_func_inst_count(f_p1) > 10
+        && ir_func_inst_count(f_p2) > 10
+        && ir_func_inst_count(f_p3) > 5
+        && ir_func_inst_count(f_p4) > 5
+        && ir_func_inst_count(f_p5) > 5
+        && ir_func_inst_count(f_ep_none) == ir_func_inst_count(f_zero)
+        && ir_func_inst_count(f_ep_badlen) == ir_func_inst_count(f_zero)
+        && ir_func_inst_count(f_ep_ok) > ir_func_inst_count(f_p6)
+}
+
+/// Tests `ssa_min_reassoc` predicates, `value_i64_bounds`, `no_i64_add_overflow`, and
+/// `is_theta_carried_term`.
+test_min_reassoc_bounds_and_predicates() -> bool {
+    chk = (c: bool, i: bool, f: bool) -> can_reassociate_min_chain(
+        MinReassocPlan(lhs_is_loop_carried: c, rhs_operands_invariant: i, is_f64: f),
+    );
+    p_ok = chk(true, true, false)
+        && !chk(false, true, false)
+        && !chk(true, false, false)
+        && !chk(true, true, true);
+    big = 4611686018427387904;
+    ovf_ok = no_i64_add_overflow(-10, 10, -5, 5)
+        && !no_i64_add_overflow(-big - 1, 0, 0, 0)
+        && !no_i64_add_overflow(0, big, 0, 0)
+        && !no_i64_add_overflow(0, 0, -big - 1, 0)
+        && !no_i64_add_overflow(0, 0, 0, big)
+        && !no_i64_add_overflow(-4000000000000000000, 0, -4000000000000000000, 0)
+        && !no_i64_add_overflow(0, 4000000000000000000, 0, 4000000000000000000);
+    ef_iv = (iv: IntInterval) -> edge_fact_with_domain(edge_fact_unknown(), domain_summary_from_interval(iv));
+    ef_noiv = edge_fact_with_domain(edge_fact_unknown(), domain_summary_default());
+    (z1, v_const) = z_i64(zir_module_new(), 0, 42);
+    (z2, v_nodom) = z_rp(z1, 0, 0, 0, edge_fact_unknown());
+    (z3, v_noiv) = z_rp(z2, 0, 1, 0, ef_noiv);
+    (z4, v_h1) = z_rp(z3, 0, 0, 1, ef_iv(int_interval_at_least(0)));
+    (z5, v_h2) = z_rp(z4, 0, 0, 2, ef_iv(int_interval_at_most(9)));
+    (z6, v_unb) = z_rp(z5, 0, 0, 3, ef_iv(int_interval_unbounded()));
+    (z7, v_cl) = z_rp(z6, 0, 0, 4, ef_closed(-5, 7));
+    b_ok = match value_i64_bounds(z7, v_const) { #some((42, 42)) -> true, _ -> false }
+        && value_i64_bounds(z7, 999) is #none
+        && value_i64_bounds(z7, v_nodom) is #none
+        && value_i64_bounds(z7, v_noiv) is #none
+        && value_i64_bounds(z7, v_h1) is #none
+        && value_i64_bounds(z7, v_h2) is #none
+        && value_i64_bounds(z7, v_unb) is #none
+        && match value_i64_bounds(z7, v_cl) { #some((-5, 7)) -> true, _ -> false };
+    c_ok = !is_theta_carried_term(z7, 0, 999)
+        && is_theta_carried_term(z7, 0, v_nodom)
+        && !is_theta_carried_term(z7, 0, v_noiv)
+        && !is_theta_carried_term(z7, 0, v_const);
+    p_ok && ovf_ok && b_ok && c_ok && MAX_MIN_TERMS == 6 && MAX_MIN_DEPTH == 6
+}
+
+/// Tests `match_min_gamma_parts`, `pure_param_result`, and `match_min_cmp` across valid and malformed ZIR.
+test_min_reassoc_gamma_matching() -> bool {
+    ef0 = edge_fact_unknown();
+    (z1, body_r) = z_reg(zir_module_new(), Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (z2, va) = z_rp(z1, body_r, body_r, 0, ef_closed(0, 10));
+    (z3, vb) = z_rp(z2, body_r, body_r, 1, ef_closed(0, 10));
+    (z4, g_lt) = z_min(z3, body_r, #lt, va, vb, va, vb, ef0);
+    (z5, g_le) = z_min(z4, body_r, #le, va, vb, va, vb, ef0);
+    (z6, g_gt) = z_min(z5, body_r, #gt, vb, va, va, vb, ef0);
+    (z7, g_ge) = z_min(z6, body_r, #ge, vb, va, va, vb, ef0);
+    (z8, g_eq) = z_min(z7, body_r, #eq, va, vb, va, vb, ef0);
+    (z9, g_blt1) = z_min(z8, body_r, #lt, vb, va, va, vb, ef0);
+    (z10, g_blt2) = z_min(z9, body_r, #lt, va, va, va, vb, ef0);
+    (z11, g_bgt1) = z_min(z10, body_r, #gt, va, vb, va, vb, ef0);
+    (z12, g_bgt2) = z_min(z11, body_r, #gt, vb, vb, va, vb, ef0);
+    v_dang = z12.values.len;
+    z13 = z12 with {
+        values = z12.values.push(ValueDef(region: body_r, origin: #nodeOutput(999, 0), name: #none)),
+        edge_facts = z12.edge_facts.push(ef0),
+    };
+    (z14, v_add) = z_nd(z13, body_r, #prim(#add), [va, vb], ef0);
+    (z15, v_bad_rspan) = z_nd(z14, body_r, #gamma(id_span_new(999, 2)), [va, va, vb], ef0);
+    (z16, v_short_in) = z_nd(z15, body_r, #gamma(id_span_new(0, 2)), [va, vb], ef0);
+    (z17, v_1arm) = z_nd(z16, body_r, #gamma(id_span_new(0, 1)), [va, va, vb], ef0);
+    (z18, r_node) = z_reg(z17, Region(kind: #gammaBranch, params: [], nodes: [0], results: [va]));
+    (z19, r_nores) = z_reg(z18, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (z20, r_badv) = z_reg(z19, Region(kind: #gammaBranch, params: [], nodes: [], results: [999]));
+    (z21, r_nout) = z_reg(z20, Region(kind: #gammaBranch, params: [], nodes: [], results: [v_add]));
+    rn = z21.regions.len;
+    (z22, p_neg) = z_rp(z21, rn, rn, -2, ef0);
+    (z23, r_neg) = z_reg(z22, Region(kind: #gammaBranch, params: [p_neg], nodes: [], results: [p_neg]));
+    ro = z23.regions.len;
+    (z24, p_oob) = z_rp(z23, ro, ro, 9, ef0);
+    (z25, r_oob) = z_reg(z24, Region(kind: #gammaBranch, params: [p_oob], nodes: [], results: [p_oob]));
+    (z26, r_wrid) = z_reg(z25, Region(kind: #gammaBranch, params: [], nodes: [], results: [va]));
+    rp0 = z26.region_pool.len;
+    extra_rp = [999, r_node, r_nores, r_badv, r_nout, r_neg, r_oob, r_wrid, 1, r_node];
+    z27 = z26 with { region_pool = z26.region_pool ++ extra_rp };
+    arm_bad = loop i {
+        initial .cz = z27;
+        initial .gs: [int] = [];
+        while i < 9;
+        (nz, gv) = z_nd(cz, body_r, #gamma(id_span_new(rp0 + i, 2)), [va, va, vb], ef0);
+        cz' = nz;
+        gs' = gs.push(gv);
+    };
+    (z28, v_c0) = z_i64(arm_bad.cz, body_r, 0);
+    (z29, v_lt1) = z_nd(z28, body_r, #prim(#lt), [va], ef0);
+    bad_cs = [999, va, v_dang, v_c0, v_lt1];
+    cond_bad = loop i {
+        initial .cz = z29;
+        initial .gs = arm_bad.gs;
+        while i < bad_cs.len;
+        (nz, gv) = z_nd(cz, body_r, #gamma(id_span_new(0, 2)), [bad_cs[i], va, vb], ef0);
+        cz' = nz;
+        gs' = gs.push(gv);
+    };
+    z30 = cond_bad.cz;
+    bg_nid = z30.nodes.len;
+    bg_vid = z30.values.len;
+    z31 = z30 with {
+        nodes = z30.nodes.push(
+            Node(
+                region: body_r,
+                kind: #gamma(id_span_new(0, 2)),
+                inputs: id_span_new(999, 3),
+                outputs: id_span_empty(),
+            ),
+        ),
+        node_spans = z30.node_spans.push(span_synthetic()),
+        values = z30.values.push(ValueDef(region: body_r, origin: #nodeOutput(bg_nid, 0), name: #none)),
+        edge_facts = z30.edge_facts.push(ef0),
+    };
+    fixed_negs1 = [-1, va, v_dang, v_add, v_bad_rspan, v_short_in, v_1arm, bg_vid];
+    fixed_negs2 = [g_eq, g_blt1, g_blt2, g_bgt1, g_bgt2];
+    match_min_gamma_parts(z31, g_lt) is #some(_)
+        && match_min_gamma_parts(z31, g_le) is #some(_)
+        && match_min_gamma_parts(z31, g_gt) is #some(_)
+        && match_min_gamma_parts(z31, g_ge) is #some(_)
+        && all_gamma_none(z31, fixed_negs1)
+        && all_gamma_none(z31, fixed_negs2)
+        && all_gamma_none(z31, cond_bad.gs)
+}
+
+/// Tests `plan_reassoc_min_gamma`, `collect_min_terms`, and `match_add_const` across success, offset pushing,
+/// overflow, depth cap, term cap, and malformed add nodes.
+test_min_reassoc_planning() -> bool {
+    ef0 = edge_fact_unknown();
+    ef100 = ef_closed(0, 100);
+    (z1, theta_r) = z_reg(zir_module_new(), Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (z2, outer_r) = z_reg(z1, Region(kind: #function, params: [], nodes: [], results: []));
+    (z3, vc) = z_rp(z2, theta_r, theta_r, 0, ef100);
+    (z4, vi1) = z_rp(z3, outer_r, outer_r, 0, ef100);
+    (z5, vi2) = z_rp(z4, outer_r, outer_r, 1, ef100);
+    (z6, vi_unb) = z_rp(z5, outer_r, outer_r, 2, ef0);
+    (z7, vk5) = z_i64(z6, outer_r, 5);
+    (z8, vk_huge) = z_i64(z7, outer_r, 4611686018427387904);
+    (z9, v_i1_p5) = z_nd(z8, theta_r, #prim(#add), [vi1, vk5], ef_closed(5, 105));
+    (z10, v_p5_i2) = z_nd(z9, theta_r, #prim(#add), [vk5, vi2], ef_closed(5, 105));
+    (z11, m_in) = z_min(z10, theta_r, #lt, vc, v_i1_p5, vc, v_i1_p5, ef_closed(0, 105));
+    (z12, m_ok) = z_min(z11, theta_r, #lt, m_in, v_p5_i2, m_in, v_p5_i2, ef_closed(0, 105));
+    (z13, v_unb_p5) = z_nd(z12, theta_r, #prim(#add), [vi_unb, vk5], ef0);
+    (z14, v_unb_p5_p5) = z_nd(z13, theta_r, #prim(#add), [v_unb_p5, vk5], ef0);
+    (z15, m_unb_l) = z_min(z14, theta_r, #lt, vc, vi_unb, vc, vi_unb, ef100);
+    (z16, v_m_unb_p5) = z_nd(z15, theta_r, #prim(#add), [m_unb_l, vk5], ef0);
+    (z17, m_ovf_in) = z_min(z16, theta_r, #lt, m_in, v_unb_p5, m_in, v_unb_p5, ef0);
+    (z18, v_i1_huge) = z_nd(z17, theta_r, #prim(#add), [vi1, vk_huge], ef0);
+    (z19, m_huge) = z_min(z18, theta_r, #lt, m_in, v_i1_huge, m_in, v_i1_huge, ef0);
+    (z20, m_ind12) = z_min(z19, theta_r, #lt, vi1, vi2, vi1, vi2, ef100);
+    (z21, m_all_ind) = z_min(z20, theta_r, #lt, m_ind12, vi1, m_ind12, vi1, ef100);
+    (z22, m_l4) = z_min(z21, theta_r, #lt, m_in, m_ind12, m_in, m_ind12, ef100);
+    (z23, m_r3) = z_min(z22, theta_r, #lt, m_ind12, vi2, m_ind12, vi2, ef100);
+    (z24, m_7terms) = z_min(z23, theta_r, #lt, m_l4, m_r3, m_l4, m_r3, ef100);
+    deep = loop i {
+        initial .cz = z24;
+        initial .cv = vc;
+        while i < 7;
+        (nz, nv) = z_nd(cz, theta_r, #prim(#add), [cv, vk5], ef_closed(0, 500));
+        cz' = nz;
+        cv' = nv;
+    };
+    (z25, v_add1) = z_nd(deep.cz, theta_r, #prim(#add), [vi1], ef0);
+    (z26, v_add_nc) = z_nd(z25, theta_r, #prim(#add), [vi1, vi2], ef0);
+    (z27, v_sub) = z_nd(z26, theta_r, #prim(#sub), [vi1, vk5], ef0);
+    v_dang = z27.values.len;
+    z28 = z27 with {
+        values = z27.values.push(ValueDef(region: theta_r, origin: #nodeOutput(999, 0), name: #none)),
+        edge_facts = z27.edge_facts.push(ef0),
+    };
+    res_ok = match plan_reassoc_min_gamma(z28, theta_r, m_ok) {
+        #some(r) -> r.indep_terms.len == 2 && r.carried_terms.len == 1,
+        #none -> false,
+    };
+    negs = [m_ovf_in, v_unb_p5_p5, v_m_unb_p5, m_huge, m_all_ind, m_7terms]
+        ++ [deep.cv, v_add1, v_add_nc, v_sub, v_dang, 999];
+    all_neg = loop i {
+        initial .ok = true;
+        while i < negs.len && ok;
+        if !(plan_reassoc_min_gamma(z28, theta_r, negs[i]) is #none) {
+            ok' = false;
+        };
+    }.ok;
+    res_ok && all_neg
+}
+
+/// Tests every function and branch in `codegen.ssa_niche_pair`.
+test_ssa_niche_pair_all() -> bool {
+    zrc = (op: NichedPtrOpKind, borrowed: bool) -> niched_ptr_op_is_zero_rc(
+        NichedPtrLowerSpec(op:, sentinel_atom_id: 5, borrowed:),
+    );
+    op_ok = zrc(#atomIs, false)
+        && zrc(#tupleGet, true)
+        && !zrc(#tupleGet, false)
+        && !zrc(#tupleMake, true)
+        && !zrc(#boxWord, false)
+        && !zrc(#unboxWord, false);
+    elig_ok = !niched_rc_fast_inc_eligible(0)
+        && niched_rc_fast_inc_eligible(1)
+        && niched_rc_fast_inc_eligible(RC_INC_FAST_BOUND)
+        && !niched_rc_fast_inc_eligible(RC_NICHE_SATURATE_LIMIT)
+        && !niched_rc_fast_dec_eligible(1)
+        && niched_rc_fast_dec_eligible(2)
+        && niched_rc_fast_dec_eligible(RC_DEC_FAST_BOUND)
+        && !niched_rc_fast_dec_eligible(RC_NICHE_SATURATE_LIMIT);
+    reuse_ok = niched_reuse_repr_compatible(true, 5, true, 5)
+        && !niched_reuse_repr_compatible(true, 5, true, 6)
+        && !niched_reuse_repr_compatible(true, 5, false, 5)
+        && !niched_reuse_repr_compatible(false, 5, true, 5)
+        && niched_reuse_repr_compatible(false, 5, false, 9);
+    enc_sent = niched_atom_const(5, 5);
+    enc_other = niched_atom_const(7, 5);
+    heap_w = 16;
+    word_ok = enc_sent == 0
+        && enc_other == 15
+        && !niched_is_heap_ptr(enc_sent)
+        && !niched_is_heap_ptr(enc_other)
+        && niched_is_heap_ptr(heap_w)
+        && niched_is_any_atom(enc_sent)
+        && niched_is_any_atom(enc_other)
+        && !niched_is_any_atom(heap_w)
+        && match niched_decode_atom(enc_sent, 5) { #some(5) -> true, _ -> false }
+        && match niched_decode_atom(enc_other, 5) { #some(7) -> true, _ -> false }
+        && niched_decode_atom(heap_w, 5) is #none
+        && eval_niched_atom_is(enc_sent, 5, 5)
+        && eval_niched_atom_is(enc_other, 7, 5)
+        && !eval_niched_atom_is(heap_w, 5, 5);
+    off_ok = match niched_pair_field_offset(0) { #some(8) -> true, _ -> false }
+        && match niched_pair_field_offset(1) { #some(16) -> true, _ -> false }
+        && niched_pair_field_offset(-1) is #none
+        && niched_pair_field_offset(2) is #none
+        && niched_pair_node_bytes() == 24;
+    rc_ok = eval_niched_inc_rc(0, 1) is #nop
+        && eval_niched_inc_rc(15, 1) is #nop
+        && match eval_niched_inc_rc(heap_w, 1) { #inlineUpdate(2) -> true, _ -> false }
+        && eval_niched_inc_rc(heap_w, 0) is #slowCall
+        && eval_niched_inc_rc(heap_w, RC_NICHE_SATURATE_LIMIT) is #slowCall
+        && eval_niched_dec_rc(0, 2) is #nop
+        && eval_niched_dec_rc(15, 2) is #nop
+        && match eval_niched_dec_rc(heap_w, 2) { #inlineUpdate(1) -> true, _ -> false }
+        && eval_niched_dec_rc(heap_w, 1) is #slowCall
+        && eval_niched_dec_rc(heap_w, RC_NICHE_SATURATE_LIMIT) is #slowCall;
+    op_ok && elig_ok && reuse_ok && word_ok && off_ok && rc_ok
+}
