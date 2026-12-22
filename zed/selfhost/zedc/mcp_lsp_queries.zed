@@ -4,11 +4,22 @@
 
 import diag.model.{DiagDoc};
 import diag.text_util.{diag_int_dec, str_trim};
-import driver.agent_edit.{EditOptions, edit_source_standalone};
+import driver.agent_edit.{EditOptions, edit_source_with_ctx};
+import driver.agent_edit_param.{EditPlanCtx};
 import driver.agent_edit_ws.{RenameOp};
-import driver.agent_query.{query_source_parsed};
+import driver.agent_handles.{extract_decl_entries};
+import driver.agent_query.{query_source_with_env};
+import driver.agent_query_scan.{QueryEnv};
 import driver.ast_match.types.{pat_error_display};
+import driver.s1_core.text.{str_split_lines};
+import intern.interner.{interner_new};
+import resolve.model.{DefId, DefInfo, Resolution, ScopeId, UnitId};
+import span.line_index.{line_index_from_bytes};
+import span.source_file.{SourceFile};
+import span.types.{file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_count};
 import syntax.format.text_util.{str_ends_with};
+import syntax.parser.{parse_module_with_mode};
 import zedc.core.json_writer.{
     jw_begin_field_arr,
     jw_begin_obj,
@@ -34,6 +45,7 @@ import zedc.mcp_lsp_bridge.{
     req_pos,
 };
 import zedc.mcp_lsp_bridge_rpc.{
+    bridge_cached_doc_meta,
     mcp_lsp_bridge_tool_doc_lsp,
     mcp_lsp_bridge_tool_format,
     mcp_lsp_bridge_tool_inlay_hints,
@@ -126,17 +138,26 @@ ensure_workspace_symbols(bridge: McpLspBridge) -> McpLspBridge {
     }
 }
 
+/// Extracts an optional JSON value `(doc, val_id)` for [key] from object [args_id].
+local opt_val_id(doc: JsonDoc | #none, args_id: int | #none, key: Utf8String) -> (JsonDoc, int)
+    | #none = match doc {
+    #none -> #none,
+    d -> match args_id {
+        #none -> #none,
+        aid -> match json_get(d, aid, key) { #none -> #none, vid -> (d, vid) },
+    },
+};
+
+/// Extracts an optional string argument [key] from JSON object [args_id] in [doc].
+local opt_str_arg(doc: JsonDoc | #none, args_id: int | #none, key: Utf8String) -> Utf8String
+    | #none = match opt_val_id(doc, args_id, key) { #none -> #none, (d, vid) -> json_as_str(d, vid) };
+
 /// Implements `lsp_workspace_symbols` returning `{query, symbols: [...]}` (`tool_workspace_symbols`).
 tool_workspace_symbols(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
     (McpLspBridge, Utf8String),
 )
     | #err(Utf8String) {
-    q_opt: Utf8String | #none = match (doc, args_id) {
-        (#none, _) -> #none,
-        (_, #none) -> #none,
-        (d, aid) -> match json_get(d, aid, "query") { #none -> #none, vid -> json_as_str(d, vid) },
-    };
-    match q_opt {
+    match opt_str_arg(doc, args_id, "query") {
         #none -> #err("missing `query` argument"),
         query -> {
             needle = str_to_ascii_lower(str_trim(query));
@@ -163,14 +184,101 @@ local opt_bool_arg(
     args_id: int | #none,
     key: Utf8String,
     default_val: bool,
-) -> bool = match (doc, args_id) {
-    (#none, _) -> default_val,
-    (_, #none) -> default_val,
-    (d, aid) -> match json_get(d, aid, key) {
-        #none -> default_val,
-        vid -> match json_node(d, vid) { #jBool(b) -> b, _ -> default_val },
-    },
+) -> bool = match opt_val_id(doc, args_id, key) {
+    #none -> default_val,
+    (d, vid) -> match json_node(d, vid) { #jBool(b) -> b, _ -> default_val },
 };
+
+/// Builds unit-level definitions and `#name` expression resolutions from parsed [arena] and [top_decls].
+local build_unit_defs_and_refs(arena: AstArena, top_decls: [int]) -> (
+    [DefInfo],
+    int ->? int,
+    int ->? Resolution,
+) {
+    u0 = UnitId(raw: 0);
+    s0 = ScopeId(raw: 0);
+    st = loop i {
+        initial .defs: [DefInfo] = [];
+        initial .decl_defs: int ->? int = Map();
+        initial .by_sym: int ->? int = Map();
+        while i < top_decls.len;
+        did = top_decls[i];
+        d_opt = arena_decl(arena, did);
+        sp = arena_decl_span(arena, did) else #none -> @sentinel span_synthetic();
+        (defs', decl_defs', by_sym') = match d_opt {
+            #function(f) -> {
+                idx = defs.len;
+                info = DefInfo(
+                    name: f.name,
+                    kind: #dkFunc,
+                    visibility: if f.is_local then #visLocal else #visPublic,
+                    unit: u0,
+                    scope: s0,
+                    span: sp,
+                    is_top: true,
+                );
+                (defs.push(info), decl_defs.set(did, idx), by_sym.set(f.name.raw, idx))
+            },
+            _ -> (defs, decl_defs, by_sym),
+        };
+    };
+    ec = arena_expr_count(arena);
+    expr_res = loop eid {
+        initial .er: int ->? Resolution = Map();
+        while eid < ec;
+        er' = match arena_expr(arena, eid) {
+            #name(sym) -> match st.by_sym.get(sym.raw) {
+                #notFound -> er,
+                idx -> er.set(eid, #resSingle(DefId(raw: idx))),
+            },
+            _ -> er,
+        };
+    }.er;
+    (st.defs, st.decl_defs, expr_res)
+}
+
+/// Parses and resolves [text] for [uri] into a `QueryEnv` for `#refs` lookup.
+local build_resolved_query_env(uri: Utf8String, text: Utf8String) -> QueryEnv {
+    fid = file_id_new(0);
+    raw_bytes = text.bytes();
+    sf = SourceFile(id: fid, name: uri, text:, raw_bytes:, lines: line_index_from_bytes(raw_bytes));
+    (interner, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
+    (defs, decl_defs, expr_res) = build_unit_defs_and_refs(parsed.arena, parsed.top_decls);
+    decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, text.byte_len);
+    QueryEnv(
+        arena: parsed.arena,
+        decls:,
+        defs:,
+        overloads: [],
+        decl_defs:,
+        expr_res:,
+        type_res: Map(),
+        pat_res: Map(),
+        selected_calls: Map(),
+        expr_is_concrete: Map(),
+        interner:,
+        sf:,
+        raw_lines: str_split_lines(text),
+        user_len: text.byte_len,
+    )
+}
+
+/// Builds an `EditPlanCtx` from a resolved `QueryEnv` for `#rename` preview.
+local edit_ctx_from_query_env(text: Utf8String, q: QueryEnv) -> EditPlanCtx = EditPlanCtx(
+    source: text,
+    arena: q.arena,
+    decls: q.decls,
+    defs: q.defs,
+    overloads: [],
+    decl_defs: q.decl_defs,
+    expr_res: q.expr_res,
+    type_res: Map(),
+    pat_res: Map(),
+    selected_calls: Map(),
+    ws_selected: Map(),
+    callee_call_spans: Map(),
+    interner: q.interner,
+);
 
 /// Implements `lsp_references` returning `{symbol, uri, references: [...]}` (`tool_references`).
 tool_references(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
@@ -182,37 +290,44 @@ tool_references(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none
         #err(e) -> #err(e),
         #ok((line, ch)) -> {
             include_decl = opt_bool_arg(doc, args_id, "include_declaration", true);
-            text = match b0.docs.get(uri) { #notFound -> "", c -> c.text };
+            (_h, text) = bridge_cached_doc_meta(b0, uri);
             match ident_at_lsp_pos(text, line, ch) {
                 #none -> #err("no identifier at " ++ diag_int_dec(line) ++ ":" ++ diag_int_dec(ch)),
-                ident -> match query_source_parsed(uri, text, #refs(ident)) {
-                    #err(_) -> #err("query failed for `" ++ ident ++ "`"),
-                    #ok(out) -> {
-                        w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "symbol", ident), "uri", uri);
-                        w1 = loop i {
-                            initial .acc = jw_begin_field_arr(w0, "references");
-                            while i < out.hits.len;
-                            hit = out.hits[i];
-                            if include_decl || hit.kind != "def" {
-                                r0 = jw_field_str(
-                                    jw_field_str(jw_begin_obj(acc), "uri", uri),
-                                    "kind",
-                                    hit.kind,
-                                );
-                                ln = max(hit.line - 1, 0);
-                                co = max(hit.col - 1, 0);
-                                r1 = jw_field_int(jw_field_int(r0, "line", ln), "character", co);
-                                acc' = jw_end_obj(
-                                    jw_field_int(
-                                        jw_field_int(r1, "span_start", hit.span_start),
-                                        "span_end",
-                                        hit.span_end,
-                                    ),
-                                );
-                            };
-                        }.acc;
-                        #ok((b0, jw_finish(jw_end_obj(jw_end_arr(w1)))))
-                    },
+                ident -> {
+                    env = build_resolved_query_env(uri, text);
+                    match query_source_with_env(uri, text, env, #refs(ident)) {
+                        #err(_) -> #err("query failed for `" ++ ident ++ "`"),
+                        #ok(out) -> {
+                            w0 = jw_field_str(
+                                jw_field_str(jw_begin_obj(jw_new()), "symbol", ident),
+                                "uri",
+                                uri,
+                            );
+                            w1 = loop i {
+                                initial .acc = jw_begin_field_arr(w0, "references");
+                                while i < out.hits.len;
+                                hit = out.hits[i];
+                                if include_decl || hit.kind != "def" {
+                                    r0 = jw_field_str(
+                                        jw_field_str(jw_begin_obj(acc), "uri", uri),
+                                        "kind",
+                                        hit.kind,
+                                    );
+                                    ln = max(hit.line - 1, 0);
+                                    co = max(hit.col - 1, 0);
+                                    r1 = jw_field_int(jw_field_int(r0, "line", ln), "character", co);
+                                    acc' = jw_end_obj(
+                                        jw_field_int(
+                                            jw_field_int(r1, "span_start", hit.span_start),
+                                            "span_end",
+                                            hit.span_end,
+                                        ),
+                                    );
+                                };
+                            }.acc;
+                            #ok((b0, jw_finish(jw_end_obj(jw_end_arr(w1)))))
+                        },
+                    }
                 },
             }
         },
@@ -236,7 +351,7 @@ tool_code_actions_with_diags(
         #ok((line, ch)) -> {
             end_line = opt_usize(doc, args_id, "end_line") else #none -> @sentinel line;
             end_char = opt_usize(doc, args_id, "end_character") else #none -> @sentinel ch;
-            text = match b0.docs.get(uri) { #notFound -> "", c -> c.text };
+            (_h, text) = bridge_cached_doc_meta(b0, uri);
             start_b = lsp_pos_to_byte_offset(text, line, ch);
             end_raw = lsp_pos_to_byte_offset(text, end_line, end_char);
             end_b = max(end_raw, start_b);
@@ -254,34 +369,34 @@ tool_rename_preview(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #
     #ok((b0, uri, _)) -> match req_pos(doc, args_id) {
         #err(e) -> #err(e),
         #ok((line, ch)) -> {
-            new_opt: Utf8String | #none = match (doc, args_id) {
-                (#none, _) -> #none,
-                (_, #none) -> #none,
-                (d, aid) -> match json_get(d, aid, "new_name") {
-                    #none -> #none,
-                    vid -> match json_as_str(d, vid) {
-                        #none -> #none,
-                        s -> {
-                            t = str_trim(s);
-                            if t.byte_len == 0 then #none else t
-                        },
-                    },
+            new_opt: Utf8String | #none = match opt_str_arg(doc, args_id, "new_name") {
+                #none -> #none,
+                s -> {
+                    t = str_trim(s);
+                    if t.byte_len == 0 then #none else t
                 },
             };
             match new_opt {
                 #none -> #err("missing `new_name` argument"),
-                new_name -> match b0.docs.get(uri) {
-                    #notFound -> #err("document `" ++ uri ++ "` not loaded"),
-                    cached -> match ident_at_lsp_pos(cached.text, line, ch) {
+                new_name -> {
+                    (doc_hash, doc_text) = bridge_cached_doc_meta(b0, uri);
+                    match ident_at_lsp_pos(doc_text, line, ch) {
                         #none -> #err("no identifier at " ++ diag_int_dec(line) ++ ":" ++ diag_int_dec(ch)),
                         old_name -> {
                             opts = EditOptions(
-                                expect_hash: cached.hash,
+                                expect_hash: doc_hash,
                                 op: #rename(RenameOp(old: old_name, new_name:)),
                                 dry_run: true,
                                 force: false,
                             );
-                            match edit_source_standalone(uri, cached.text, opts, #dotAssign) {
+                            qenv = build_resolved_query_env(uri, doc_text);
+                            match edit_source_with_ctx(
+                                uri,
+                                doc_text,
+                                edit_ctx_from_query_env(doc_text, qenv),
+                                opts,
+                                #dotAssign,
+                            ) {
                                 #err(_) -> #err("rename preview failed for `" ++ old_name ++ "`"),
                                 #ok(out) -> {
                                     w0 = jw_field_str(
@@ -315,7 +430,7 @@ tool_rename_preview(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #
                                 },
                             }
                         },
-                    },
+                    }
                 },
             }
         },
