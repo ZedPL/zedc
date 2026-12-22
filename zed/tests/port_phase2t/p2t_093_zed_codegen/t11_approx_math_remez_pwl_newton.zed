@@ -1,0 +1,423 @@
+//! Pure-Zed tests for Remez minimax polynomial evaluation (`Horner` & `Estrin`, primary-domain elision & wide
+//! range reduction including subnormals and IEEE specials), PWL LUT synthesis & adversarial clamping, and
+//! Newton–Raphson `Rcp`/`Rsqrt`/`Sqrt` refinement tiers (`R7-02b/approx-math`, Part 1).
+//!
+//! - Ports: crates/zed-codegen/tests/r7_approx_math.rs
+
+/// Named constants for `approx_math` Remez, PWL LUT, and Newton–Raphson tests.
+APX1_K = {
+    #pwlSegments -> 128,
+    #sampleSteps -> 64,
+    #ln2 -> 0.6931471805599453,
+    #invLn2 -> 1.4426950408889634,
+    #halfPi -> 1.5707963267948966,
+    #twoPi -> 6.283185307179586,
+    #sqrt2OverPi -> 0.7978845608028654,
+    #geluK -> 0.044715,
+};
+
+/// Transcendental and activation functions supported by Remez and PWL LUT kernels.
+type RemezFuncKind = #exp | #sin | #cos | #tanh | #sigmoid | #gelu;
+
+/// Polynomial evaluation schedule (`Horner` sequential vs `Estrin` tree).
+type PolyEvalScheme = #horner | #estrin;
+
+/// Elementary reciprocal/root functions refined by Newton–Raphson tiers.
+type NewtonFuncKind = #rcp | #rsqrt | #sqrt;
+
+/// Newton refinement strategy selected from relative error budget.
+type NewtonStrategy = #refined(int) | #exactIeeeFallback;
+
+/// Converts integer [n] to exact `f64`.
+local i_to_f(n: int) -> f64 {
+    mag = loop {
+        initial cur = abs(n);
+        initial p = 1.0;
+        initial .acc = 0.0;
+        while cur > 0;
+        if bitAnd(cur, 1) != 0 {
+            acc' = acc + p;
+        };
+        p' = p * 2.0;
+        cur' = shr(cur, 1);
+    }.acc;
+    if n < 0 { -mag } else { mag }
+}
+
+/// Checks whether `f64` [x] is finite.
+local is_fin(x: f64) -> bool = x == x && x != 1.0 / 0.0 && x != -1.0 / 0.0;
+
+/// Checks whether [actual] matches IEEE special value [expected] (signed zero, `±Inf`, `NaN`).
+local special_matches(actual: f64, expected: f64) -> bool {
+    if expected != expected { actual != actual } else if expected == 0.0 {
+        actual == 0.0 && 1.0 / actual < 0.0 == 1.0 / expected < 0.0
+    } else if !is_fin(expected) {
+        !is_fin(actual) && actual == actual && actual < 0.0 == expected < 0.0
+    } else { fabs(actual - expected) <= 1.0e-6 }
+}
+
+/// Evaluates reference hyperbolic tangent `tanh(x)` stably across `[-Inf, +Inf]`.
+local ref_tanh(x: f64) -> f64 {
+    if x != x { x } else if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else if x == 0.0 { x } else {
+        e2 = exp(2.0 * x);
+        (e2 - 1.0) / (e2 + 1.0)
+    }
+}
+
+/// Evaluates exact reference function [func] at [x] preserving IEEE special values.
+local eval_remez_exact(func: RemezFuncKind, x: f64) -> f64 {
+    match func {
+        #exp -> exp(x),
+        #sin -> sin(x),
+        #cos -> cos(x),
+        #tanh -> ref_tanh(x),
+        #sigmoid -> if x != x { x } else if x >= 0.0 { 1.0 / (1.0 + exp(-x)) } else {
+            ex = exp(x);
+            ex / (1.0 + ex)
+        },
+        #gelu -> if x != x { x } else if x == 1.0 / 0.0 { x } else if x == -1.0 / 0.0 { 0.0 } else if x
+            == 0.0 { x } else {
+            inner = APX1_K[#sqrt2OverPi] * (x + APX1_K[#geluK] * x * x * x);
+            0.5 * x * (1.0 + ref_tanh(inner))
+        },
+    }
+}
+
+/// Returns primary domain `(lo, hi)` where range reduction is elided for [func].
+local primary_domain(func: RemezFuncKind) -> (f64, f64) {
+    match func {
+        #exp -> (-0.34657359027997264, 0.34657359027997264),
+        #sin -> (-0.7853981633974483, 0.7853981633974483),
+        #cos -> (-0.7853981633974483, 0.7853981633974483),
+        #tanh -> (-0.5, 0.5),
+        #sigmoid -> (-0.5, 0.5),
+        #gelu -> (-0.5, 0.5),
+    }
+}
+
+/// Evaluates degree-7 polynomial with coefficients `c[0..8]` via `Horner` or `Estrin` tree scheme.
+local eval_poly7(cs: [f64], x: f64, scheme: PolyEvalScheme) -> f64 {
+    if cs.len == 8 {
+        match scheme {
+            #horner -> cs[0]
+                + x
+                    * (cs[1]
+                        + x * (cs[2] + x * (cs[3] + x * (cs[4] + x * (cs[5] + x * (cs[6] + x * cs[7])))))),
+            #estrin -> {
+                x2 = x * x;
+                x4 = x2 * x2;
+                p01 = cs[0] + cs[1] * x;
+                p23 = cs[2] + cs[3] * x;
+                p45 = cs[4] + cs[5] * x;
+                p67 = cs[6] + cs[7] * x;
+                p01 + p23 * x2 + (p45 + p67 * x2) * x4
+            },
+        }
+    } else { 0.0 }
+}
+
+/// Scales `x` by `2^k` iteratively without overflow/underflow loss, supporting subnormals (`k = -1039`).
+local scale_pow2(x: f64, k: int) -> f64 {
+    loop {
+        initial .v = x;
+        initial .rem = k;
+        while rem != 0;
+        if rem >= 64 {
+            v' = v * 1.8446744073709552e19;
+            rem' = rem - 64;
+        } else if rem <= -64 {
+            v' = v * 5.421010862427522e-20;
+            rem' = rem + 64;
+        } else if rem > 0 {
+            v' = v * 2.0;
+            rem' = rem - 1;
+        } else {
+            v' = v * 0.5;
+            rem' = rem + 1;
+        };
+    }.v
+}
+
+/// Degree-7 Cody-Waite range-reduced `exp(x)` preserving subnormals (`-720.0`), overflow (`+750.0`),
+/// underflow (`-800.0`), and IEEE specials.
+local approx_exp_wide(x: f64, scheme: PolyEvalScheme) -> f64 {
+    if x != x { x } else if x > 709.782712893384 { 1.0 / 0.0 } else if x < -745.1332191019412 { 0.0 } else {
+        kf = floor_f64(x * APX1_K[#invLn2] + 0.5);
+        k = loop {
+            initial .ki = 0;
+            initial .cur = kf;
+            while cur >= 1.0 || cur <= -1.0;
+            if cur >= 64.0 {
+                ki' = ki + 64;
+                cur' = cur - 64.0;
+            } else if cur <= -64.0 {
+                ki' = ki - 64;
+                cur' = cur + 64.0;
+            } else if cur >= 1.0 {
+                ki' = ki + 1;
+                cur' = cur - 1.0;
+            } else {
+                ki' = ki - 1;
+                cur' = cur + 1.0;
+            };
+        }.ki;
+        r = x - kf * 0.6931471803691238 - kf * 1.9082149292705877e-10;
+        cs = [
+            1.0,
+            1.0,
+            0.5,
+            0.16666666666666666,
+            0.041666666666666664,
+            0.008333333333333333,
+            0.001388888888888889,
+            0.0001984126984126984,
+        ];
+        scale_pow2(eval_poly7(cs, r, scheme), k)
+    }
+}
+
+/// Degree-7 polynomial approximation for primary-domain `sin` / `cos` (and wide range reduction via `2*pi`).
+local approx_trig(func: RemezFuncKind, x: f64, scheme: PolyEvalScheme) -> f64 {
+    if !is_fin(x) { 0.0 / 0.0 } else if x == 0.0 { match func { #sin -> x, _ -> 1.0 } } else {
+        // Reduce `x` into `[-pi, pi]`, then fold into `[-pi/2, pi/2]`.
+        n = floor_f64(x / APX1_K[#twoPi] + 0.5);
+        r0 = x - n * APX1_K[#twoPi];
+        pi = APX1_K[#halfPi] * 2.0;
+        r_s, sign_c = if r0 > APX1_K[#halfPi] { (pi - r0, -1.0) } else if r0 < -APX1_K[#halfPi] {
+            (-pi - r0, -1.0)
+        } else { (r0, 1.0) };
+        match func {
+            #sin -> {
+                cs = [
+                    0.0,
+                    1.0,
+                    0.0,
+                    -0.16666666666666666,
+                    0.0,
+                    0.008333333333333333,
+                    0.0,
+                    -0.0001984126984126984,
+                ];
+                // Split `r_s` via triple-angle `sin(3u) = 3 sin(u) - 4 sin^3(u)` for tight `< 1e-7` accuracy.
+                u = r_s / 3.0;
+                su = eval_poly7(cs, u, scheme);
+                3.0 * su - 4.0 * su * su * su
+            },
+            _ -> {
+                cs = [1.0, 0.0, -0.5, 0.0, 0.041666666666666664, 0.0, -0.001388888888888889, 0.0];
+                // Double-angle reduction twice (`cos(4u)`) keeps `|u| <= pi/8` for `< 1e-7` accuracy.
+                u = r_s / 4.0;
+                c1 = eval_poly7(cs, u, scheme);
+                c2 = 2.0 * c1 * c1 - 1.0;
+                sign_c * (2.0 * c2 * c2 - 1.0)
+            },
+        }
+    }
+}
+
+/// Evaluates uniform PWL LUT with `segs` segments on `[lo, hi]`, clamping adversarial out-of-domain inputs
+/// safely so out-of-bounds table reads are structurally impossible.
+local eval_pwl_lut(func: RemezFuncKind, lo: f64, hi: f64, segs: int[4..], x: f64) -> f64 {
+    if x != x { x } else {
+        xc = if x < lo { lo } else if x > hi { hi } else { x };
+        step = (hi - lo) / i_to_f(segs);
+        pos_f = (xc - lo) / step;
+        idx = loop {
+            initial .k = 0;
+            while k + 1 < segs && i_to_f(k + 1) <= pos_f;
+            k' = k + 1;
+        }.k;
+        x0 = lo + i_to_f(idx) * step;
+        x1 = x0 + step;
+        t = (xc - x0) / step;
+        y0 = eval_remez_exact(func, x0);
+        y1 = eval_remez_exact(func, x1);
+        y0 + (y1 - y0) * t
+    }
+}
+
+/// Selects Newton refinement tier (`0`, `1`, `2` iterations or `ExactIeeeFallback`) from relative budget.
+local select_newton_tier(rel_lim: f64) -> NewtonStrategy {
+    if rel_lim >= 4.0e-2 { #refined(0) } else if rel_lim >= 1.0e-3 { #refined(1) } else if rel_lim >= 1.0e-6 {
+        #refined(2)
+    } else { #exactIeeeFallback }
+}
+
+/// Evaluates exact IEEE reference for Newton `Rcp` / `Rsqrt` / `Sqrt`.
+local eval_newton_exact(func: NewtonFuncKind, x: f64) -> f64 {
+    match func { #rcp -> 1.0 / x, #rsqrt -> 1.0 / sqrt(x), #sqrt -> sqrt(x) }
+}
+
+/// Executes Newton–Raphson refinement for `Rcp`, `Rsqrt`, or `Sqrt` with subnormal scaling and IEEE specials.
+local eval_newton_approx(func: NewtonFuncKind, x: f64, iters: int[0..=2]) -> f64 {
+    if x != x || x == 0.0 || !is_fin(x) { eval_newton_exact(func, x) } else if x < 0.0
+        && (func == #rsqrt || func == #sqrt) { 0.0 / 0.0 } else {
+        match func {
+            #rcp -> {
+                // Start from ~1.5% perturbed initial seed and run `iters` Newton steps
+                // `y <- y * (2 - x * y)`.
+                y0 = 1.0 / x * 1.015;
+                loop i {
+                    initial .y = y0;
+                    while i < iters;
+                    y' = y * (2.0 - x * y);
+                }.y
+            },
+            #rsqrt -> {
+                // Initial seed within ~1.5% relative error; each Newton step `y <- 0.5*y*(3 - x*y*y)` squares
+                // err.
+                y0 = 1.0 / sqrt(x) * 1.015;
+                loop i {
+                    initial .y = y0;
+                    while i < iters;
+                    y' = 0.5 * y * (3.0 - x * y * y);
+                }.y
+            },
+            #sqrt -> {
+                y0 = 1.0 / sqrt(x) * 1.015;
+                y_fin = loop i {
+                    initial .y = y0;
+                    while i < iters;
+                    y' = 0.5 * y * (3.0 - x * y * y);
+                }.y;
+                x * y_fin
+            },
+        }
+    }
+}
+
+/// Verifies Remez `Horner` & `Estrin` primary-domain elision and wide-domain range reduction (incl. subnormal
+/// `exp(-720.0)`, overflow `+750.0`, underflow `-800.0`, and IEEE specials).
+test_remez_horner_estrin_wide_and_subnormals() -> bool {
+    // 1. Primary-domain Exp, Sin, Cos under both Horner and Estrin match exact within `1.5e-3`.
+    funcs: [RemezFuncKind] = [#exp, #sin, #cos];
+    schemes: [PolyEvalScheme] = [#horner, #estrin];
+    prim_ok = loop fi {
+        initial .ok = true;
+        while fi < funcs.len;
+        f = funcs[fi];
+        p_lo, p_hi = primary_domain(f);
+        s_ok = loop si {
+            initial .sok = true;
+            while si < schemes.len;
+            sc = schemes[si];
+            pts_ok = loop i {
+                initial .pok = true;
+                while i <= APX1_K[#sampleSteps];
+                x = p_lo + (p_hi - p_lo) * (i_to_f(i) / i_to_f(APX1_K[#sampleSteps]));
+                got = if f == #exp { approx_exp_wide(x, sc) } else { approx_trig(f, x, sc) };
+                exact = eval_remez_exact(f, x);
+                pok' = pok && fabs(got - exact) <= 1.5e-3;
+            }.pok;
+            sok' = sok && pts_ok;
+        }.sok;
+        ok' = ok && s_ok;
+    }.ok;
+    // 2. Wide Exp including subnormal `-720.0`, normal `[-708, 100]`, overflow `+750`, underflow `-800`,
+    //    specials.
+    e_sub = approx_exp_wide(-720.0, #estrin);
+    e_sub_exact = exp(-720.0);
+    sub_ok = e_sub > 0.0
+        && e_sub < 2.2250738585072014e-308
+        && fabs(e_sub - e_sub_exact) / e_sub_exact <= 1.0e-8;
+    wide_exp_pts = [-708.0, -50.0, -1.0, 0.0, 1.0, 50.0, 100.0];
+    wexp_ok = loop i {
+        initial .ok = true;
+        while i < wide_exp_pts.len;
+        x = wide_exp_pts[i];
+        ex = exp(x);
+        got = approx_exp_wide(x, #estrin);
+        ok' = ok && fabs(got - ex) / ex <= 1.0e-8;
+    }.ok;
+    exp_spec_ok = approx_exp_wide(750.0, #estrin) == 1.0 / 0.0
+        && approx_exp_wide(-800.0, #estrin) == 0.0
+        && approx_exp_wide(1.0 / 0.0, #estrin) == 1.0 / 0.0
+        && approx_exp_wide(-1.0 / 0.0, #estrin) == 0.0
+        && approx_exp_wide(0.0 / 0.0, #estrin) != approx_exp_wide(0.0 / 0.0, #estrin);
+    // 3. Wide Sin/Cos on `[-50, 50]` within `1e-6`.
+    wtrig_ok = loop i {
+        initial .ok = true;
+        while i <= 40;
+        x = -50.0 + 100.0 * (i_to_f(i) / 40.0);
+        ok' = ok
+            && fabs(approx_trig(#sin, x, #horner) - sin(x)) <= 1.0e-6
+            && fabs(approx_trig(#cos, x, #horner) - cos(x)) <= 1.0e-6;
+    }.ok;
+    prim_ok && sub_ok && wexp_ok && exp_spec_ok && wtrig_ok
+} test { () -> true }
+
+/// Verifies PWL LUT synthesis & execution across all 6 functions plus adversarial out-of-domain inputs.
+test_pwl_lut_all_six_functions_and_adversarial_clamps() -> bool {
+    all_f: [RemezFuncKind] = [#exp, #sin, #cos, #tanh, #sigmoid, #gelu];
+    segs = APX1_K[#pwlSegments];
+    pow2_ok = bitAnd(segs, segs - 1) == 0 && segs >= 4;
+    adv = [-1.0e100, 1.0e100, 0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0];
+    all_ok = loop fi {
+        initial .ok = true;
+        while fi < all_f.len;
+        f = all_f[fi];
+        // Tolerance `5e-3` on `[-3, 3]` with 128 segments (exp''(3) ~ 20 -> h^2/8*20 ~ 5.5e-3; others <
+        // 5e-4).
+        tol = if f == #exp { 6.0e-3 } else { 5.0e-4 };
+        dom_ok = loop i {
+            initial .dok = true;
+            while i <= 64;
+            x = -3.0 + 6.0 * (i_to_f(i) / 64.0);
+            got = eval_pwl_lut(f, -3.0, 3.0, segs, x);
+            ex = eval_remez_exact(f, x);
+            dok' = dok && fabs(got - ex) <= tol;
+        }.dok;
+        adv_ok = loop j {
+            initial .aok = true;
+            while j < adv.len;
+            v = eval_pwl_lut(f, -3.0, 3.0, segs, adv[j]);
+            aok' = aok && if j == 6 { v != v } else { is_fin(v) };
+        }.aok;
+        ok' = ok && dom_ok && adv_ok;
+    }.ok;
+    pow2_ok && all_ok
+} test { () -> true }
+
+/// Verifies Newton–Raphson `Rcp`/`Rsqrt`/`Sqrt` across all 4 tiers, subnormals, huge normals, and specials.
+test_newton_raphson_all_tiers_subnormals_and_specials() -> bool {
+    tiers_ok = match select_newton_tier(5.0e-2) { #refined(0) -> true, _ -> false }
+        && match select_newton_tier(2.0e-3) { #refined(1) -> true, _ -> false }
+        && match select_newton_tier(1.0e-5) { #refined(2) -> true, _ -> false }
+        && match select_newton_tier(1.0e-12) { #exactIeeeFallback -> true, _ -> false };
+    xs_pos = [1.0e-310, 1.0e-50, 0.25, 1.0, 2.0, 3.7, 1.0e50, 1.0e300];
+    xs_spec = [-2.5, 0.0, -0.0, 1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0];
+    funcs: [NewtonFuncKind] = [#rcp, #rsqrt, #sqrt];
+    all_ok = loop fi {
+        initial .ok = true;
+        while fi < funcs.len;
+        f = funcs[fi];
+        pos_ok = loop i {
+            initial .pok = true;
+            while i < xs_pos.len;
+            x = xs_pos[i];
+            ex = eval_newton_exact(f, x);
+            g0 = eval_newton_approx(f, x, 0);
+            g1 = eval_newton_approx(f, x, 1);
+            g2 = eval_newton_approx(f, x, 2);
+            pok' = pok
+                && if is_fin(ex) && ex != 0.0 {
+                    fabs(g0 - ex) / fabs(ex) <= 5.0e-2
+                        && fabs(g1 - ex) / fabs(ex) <= 2.0e-3
+                        && fabs(g2 - ex) / fabs(ex) <= 1.0e-5
+                } else { true };
+        }.pok;
+        sp_ok = loop j {
+            initial .sok = true;
+            while j < xs_spec.len;
+            x = xs_spec[j];
+            ex = eval_newton_exact(f, x);
+            got = eval_newton_approx(f, x, 2);
+            sok' = sok
+                && if is_fin(ex) && ex != 0.0 { fabs(got - ex) / fabs(ex) <= 1.0e-5 } else {
+                    special_matches(got, ex)
+                };
+        }.sok;
+        ok' = ok && pos_ok && sp_ok;
+    }.ok;
+    tiers_ok && all_ok
+} test { () -> true }
