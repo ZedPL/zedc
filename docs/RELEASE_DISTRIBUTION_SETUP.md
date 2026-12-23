@@ -31,11 +31,11 @@ Dry-run dispatches (`workflow_dispatch` with `dry_run: true`) run without signin
    - `APPLE_APP_SPECIFIC_PASSWORD` — password from step 3
 
 ### B. Windows Authenticode Code Signing
-Choose ONE of:
-- **Option 1 (Recommended for OSS — Free):** Apply for **SignPath.io Foundation** (<https://signpath.org/>) or use **Azure Trusted Signing** (~$10/mo, zero hardware token).
-- **Option 2 (PFX Certificate — already wired in workflow):** Export your Authenticode `.pfx` as base64 and add these 2 GitHub Secrets in `ZedPL/zedc`:
-  - `WINDOWS_CERT_PFX` — base64-encoded `.pfx` certificate
-  - `WINDOWS_CERT_PASSWORD` — `.pfx` password
+Windows binaries are signed with **Azure Artifact Signing** (already set up). GitHub signs in with OIDC, so there is no certificate file or password to store.
+- **Azure:** signing account `zedpl` (East US, resource group `zedpl-signing`), certificate profile `zedpl-public`, app registration `zedpl-github-release`. The app can only sign with that profile, and only from this repo's `windows-signing` environment.
+- **GitHub:** repository variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID` (identifiers, not secrets), and the `windows-signing` environment, limited to `main`, `release-test/*` and `v*` tags.
+- **Renewal:** the identity validation expires on 2027-12-23. Renew it in the Azure portal before then, or signing stops.
+- Azure's signing action does not support Windows ARM runners, so both Windows targets are signed on x64 and then verified on their own architecture.
 
 ---
 
