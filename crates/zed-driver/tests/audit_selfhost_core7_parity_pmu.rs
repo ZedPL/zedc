@@ -134,23 +134,34 @@ fn assert_scaling(rep: &ScalingReport, bytes: BytesExpectation, max_work: f64, m
     }
 }
 
+fn load_packed_int_codecs_source() -> Result<String, Box<dyn Error>> {
+    let consts_src = fs::read_to_string(repo_root().join("zed/selfhost/num/consts.zed"))?;
+    let codecs_raw =
+        fs::read_to_string(repo_root().join("zed/selfhost/num/packed_int_codecs.zed"))?;
+    let codecs_src: String = codecs_raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("import num.consts."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!("{consts_src}\n{codecs_src}"))
+}
+
 #[test]
 fn core7_packed_int_codecs_4way_parity_and_stripped_elf() -> TestRes {
-    let codecs_src =
-        fs::read_to_string(repo_root().join("zed/selfhost/num/packed_int_codecs.zed"))?;
+    let codecs_src = load_packed_int_codecs_source()?;
     let driver = r#"
 main() -> int {
   wa = [1, -1, 1, 1, -1, -1, 1, -1, 1, 1];
   wb = [1, 1, 1, -1, -1, 1, 1, -1, -1, 1];
-  pa = match pack_i1_bipolar(wa) { (b is [int]) -> b, _ -> [] };
-  pb = match pack_i1_bipolar(wb) { (b is [int]) -> b, _ -> [] };
-  d1 = match xnor_popcount_dot_i1(pa, pb, wa.len) { (v is int) -> v, _ -> -999 };
+  pa = match pack_i1_bipolar(wa) { (b is [int]) -> b, _ -> @sentinel [] };
+  pb = match pack_i1_bipolar(wb) { (b is [int]) -> b, _ -> @sentinel [] };
+  d1 = match xnor_popcount_dot_i1(pa, pb, wa.len) { (v is int) -> v, _ -> @sentinel -999 };
   trits = [-1, 0, 1, -1, 1, 0, -1, 1, 1];
   acts = [10, 20, 30, 40, 50, 60, 70, 80, 90];
-  pt2 = match pack_t1_58_2bit(trits) { (b is [int]) -> b, _ -> [] };
-  dt2 = match dot_t1_58_2bit(pt2, acts) { (v is int) -> v, _ -> -999 };
-  pt3 = match pack_t1_58_base3(trits) { (b is [int]) -> b, _ -> [] };
-  ut3 = match unpack_t1_58_base3(pt3, trits.len) { (v is [int]) -> v, _ -> [] };
+  pt2 = match pack_t1_58_2bit(trits) { (b is [int]) -> b, _ -> @sentinel [] };
+  dt2 = match dot_t1_58_2bit(pt2, acts) { (v is int) -> v, _ -> @sentinel -999 };
+  pt3 = match pack_t1_58_base3(trits) { (b is [int]) -> b, _ -> @sentinel [] };
+  ut3 = match unpack_t1_58_base3(pt3, trits.len) { (v is [int]) -> v, _ -> @sentinel [] };
   d1 + dt2 + ut3.len
 }
 "#;
@@ -166,8 +177,7 @@ main() -> int {
 
 #[test]
 fn pmu_core7_selfhost_packed_int_jit_linear_1x_to_8x() -> TestRes {
-    let codecs_src =
-        fs::read_to_string(repo_root().join("zed/selfhost/num/packed_int_codecs.zed"))?;
+    let codecs_src = load_packed_int_codecs_source()?;
     let bench_src = format!(
         "{codecs_src}\n\
 bench_t158(n: int) -> int {{\n\
@@ -181,8 +191,8 @@ bench_t158(n: int) -> int {{\n\
     while i < n;\n\
     out' = out.push((i mod 7) + 1);\n\
   }}.out;\n\
-  pt = match pack_t1_58_2bit(trits) {{ (b is [int]) -> b, _ -> [] }};\n\
-  match dot_t1_58_2bit(pt, acts) {{ (v is int) -> v, _ -> -999 }}\n\
+  pt = match pack_t1_58_2bit(trits) {{ (b is [int]) -> b, _ -> @sentinel [] }};\n\
+  match dot_t1_58_2bit(pt, acts) {{ (v is int) -> v, _ -> @sentinel -999 }}\n\
 }}\n\
 main() -> int = bench_t158(16);\n"
     );
