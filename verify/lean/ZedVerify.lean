@@ -23,6 +23,8 @@
     - Left-recursive PEG memo `ACTIVE_GEN` & `IMMORTAL_GEN` invariance (`LrMemoGen`).
     - 15-float format `OverflowMode::Saturate` vs `IEEE` clamping bounds (`Float15Overflow`).
     - Anti-diagonal tiled wavefront schedule soundness & parallel/serial equivalence (`TiledWavefront`).
+    - Explicit `@sentinel` failure-handling lint & `OutcomeDisjointRestitution` erasure bridge (`SentinelRestitutionSound`).
+    - Bounded `Utf8String.byte_at` / `char_at` relational & constant-literal totality (`StrByteCharTotalitySound`).
 
   All proofs use Lean 4 core only and introduce zero custom axioms.
 -/
@@ -35045,7 +35047,7 @@ def eraseAll (u : Nat) : List Nat → List Nat
   | [] => []
   | x :: xs => if x = u then eraseAll u xs else x :: eraseAll u xs
 
-private theorem mem_eraseAll_iff (u x : Nat) (xs : List Nat) :
+theorem mem_eraseAll_iff (u x : Nat) (xs : List Nat) :
     x ∈ eraseAll u xs ↔ x ∈ xs ∧ x ≠ u := by
   induction xs with
   | nil => simp [eraseAll]
@@ -35062,7 +35064,7 @@ def elemNat (u : Nat) : List Nat → Bool
   | [] => false
   | x :: xs => if x = u then true else elemNat u xs
 
-private theorem elemNat_eq_true_iff (u : Nat) (xs : List Nat) :
+theorem elemNat_eq_true_iff (u : Nat) (xs : List Nat) :
     elemNat u xs = true ↔ u ∈ xs := by
   induction xs with
   | nil => simp [elemNat]
@@ -35076,7 +35078,7 @@ private theorem elemNat_eq_true_iff (u : Nat) (xs : List Nat) :
 def addUnique (u : Nat) (xs : List Nat) : List Nat :=
   if elemNat u xs then xs else u :: xs
 
-private theorem mem_addUnique_iff (u x : Nat) (xs : List Nat) :
+theorem mem_addUnique_iff (u x : Nat) (xs : List Nat) :
     x ∈ addUnique u xs ↔ x = u ∨ x ∈ xs := by
   unfold addUnique
   cases hu : elemNat u xs
@@ -35089,7 +35091,7 @@ private theorem mem_addUnique_iff (u x : Nat) (xs : List Nat) :
 def syncBacklink (u c : Nat) (newTargets : List Nat) (bls : List Nat) : List Nat :=
   if elemNat c newTargets then addUnique u bls else eraseAll u bls
 
-private theorem mem_syncBacklink_iff (u c x : Nat) (newTargets bls : List Nat) :
+theorem mem_syncBacklink_iff (u c x : Nat) (newTargets bls : List Nat) :
     x ∈ syncBacklink u c newTargets bls ↔
       (x = u ∧ c ∈ newTargets) ∨ (x ≠ u ∧ x ∈ bls) := by
   unfold syncBacklink
@@ -35130,7 +35132,7 @@ def swapRemove (xs : List Nat) (idx : Nat) : List Nat :=
     else (xs.set idx (xs[xs.length - 1]'(by omega))).dropLast
   else xs
 
-private theorem inDom_updateNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
+theorem inDom_updateNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
     (hc : inDom g c) : inDom (updateNode g u v ts) c := by
   rcases hc with ⟨ec, hec⟩
   by_cases hcu : c = u
@@ -35138,13 +35140,13 @@ private theorem inDom_updateNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int}
     exact ⟨⟨v, ts, syncBacklink c c ts ec.backlinks⟩, by simp [updateNode, hec]⟩
   · exact ⟨⟨ec.val, ec.targets, syncBacklink u c ts ec.backlinks⟩, by simp [updateNode, hec, hcu]⟩
 
-private theorem inDom_insertNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
+theorem inDom_insertNode_of_inDom {g : KeyedGraph} {u c : Nat} {v : Int} {ts : List Nat}
     (hFresh : ¬ inDom g u) (hc : inDom g c) : inDom (insertNode g u v ts) c := by
   rcases hc with ⟨ec, hec⟩
   have hcu : c ≠ u := fun hEq => hFresh (hEq ▸ ⟨ec, hec⟩)
   exact ⟨⟨ec.val, ec.targets, syncBacklink u c ts ec.backlinks⟩, by simp [insertNode, hcu, hec]⟩
 
-private theorem nodup_getElem_inj {xs : List Nat} (hNd : xs.Nodup) {i j : Nat}
+theorem nodup_getElem_inj {xs : List Nat} (hNd : xs.Nodup) {i j : Nat}
     (hi : i < xs.length) (hj : j < xs.length) (hEq : xs[i] = xs[j]) : i = j := by
   induction xs generalizing i j with
   | nil => simp at hi
@@ -35498,6 +35500,43 @@ info: 'ZedVerify.KeyedGraphBacklinksSound.swap_remove_mem_iff' depends on axioms
 #guard_msgs in
 #print axioms ZedVerify.KeyedGraphBacklinksSound.swap_remove_mem_iff
 
+
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.mem_eraseAll_iff' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.mem_eraseAll_iff
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.elemNat_eq_true_iff' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.elemNat_eq_true_iff
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.mem_addUnique_iff' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.mem_addUnique_iff
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.mem_syncBacklink_iff' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.mem_syncBacklink_iff
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.inDom_updateNode_of_inDom' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.inDom_updateNode_of_inDom
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.inDom_insertNode_of_inDom' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.inDom_insertNode_of_inDom
+/--
+info: 'ZedVerify.KeyedGraphBacklinksSound.nodup_getElem_inj' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.KeyedGraphBacklinksSound.nodup_getElem_inj
+
 end ZedVerify.KeyedGraphBacklinksSound
 
 /- === Wave 18 module: QsbrEpochGraceSound.lean === -/
@@ -35573,7 +35612,7 @@ def reclaimStep (s : QsbrState) : List RetiredBlock × QsbrState :=
   let res := partitionReclaim s s.retired
   (res.1, { s with retired := res.2 })
 
-private theorem mem_partitionReclaim_fst (s : QsbrState) (bs : List RetiredBlock)
+theorem mem_partitionReclaim_fst (s : QsbrState) (bs : List RetiredBlock)
     (b : RetiredBlock) :
     b ∈ (partitionReclaim s bs).1 ↔ b ∈ bs ∧ canReclaim s b = true := by
   induction bs with
@@ -35596,7 +35635,7 @@ private theorem mem_partitionReclaim_fst (s : QsbrState) (bs : List RetiredBlock
         · exact Or.inl rfl
         · exact Or.inr ⟨hmem, hcan⟩
 
-private theorem mem_partitionReclaim_snd (s : QsbrState) (bs : List RetiredBlock)
+theorem mem_partitionReclaim_snd (s : QsbrState) (bs : List RetiredBlock)
     (b : RetiredBlock) :
     b ∈ (partitionReclaim s bs).2 → b ∈ bs := by
   induction bs with
@@ -35611,7 +35650,7 @@ private theorem mem_partitionReclaim_snd (s : QsbrState) (bs : List RetiredBlock
     · simp only [ite_true]
       intro hb; exact List.mem_cons_of_mem x (ih hb)
 
-private theorem mem_set_cases {α : Type} {xs : List α} {idx : Nat} {v x : α}
+theorem mem_set_cases {α : Type} {xs : List α} {idx : Nat} {v x : α}
     (h : x ∈ xs.set idx v) : x ∈ xs ∨ x = v := by
   induction xs generalizing idx with
   | nil => simp at h
@@ -35770,7 +35809,7 @@ info: 'ZedVerify.QsbrEpochGraceSound.inactive_prepend_preserves_frontier' does n
 #guard_msgs in
 #print axioms ZedVerify.QsbrEpochGraceSound.inactive_prepend_preserves_frontier
 
-private theorem minActiveEpoch_all_inactive (d : Nat) (ts : List ThreadState)
+theorem minActiveEpoch_all_inactive (d : Nat) (ts : List ThreadState)
     (hAll : ∀ t ∈ ts, t = ThreadState.inactive) :
     minActiveEpoch d ts = d := by
   induction ts with
@@ -35807,7 +35846,7 @@ info: 'ZedVerify.QsbrEpochGraceSound.all_inactive_reclaims_prior_epochs' does no
 #guard_msgs in
 #print axioms ZedVerify.QsbrEpochGraceSound.all_inactive_reclaims_prior_epochs
 
-private theorem minActiveEpoch_set_inactive_ge (d : Nat) (ts : List ThreadState) (idx : Nat) :
+theorem minActiveEpoch_set_inactive_ge (d : Nat) (ts : List ThreadState) (idx : Nat) :
     minActiveEpoch d ts ≤ minActiveEpoch d (ts.set idx ThreadState.inactive) := by
   induction ts generalizing idx with
   | nil => simp [minActiveEpoch]
@@ -35908,6 +35947,33 @@ info: 'ZedVerify.QsbrEpochGraceSound.wave_quiescence_reclaims' depends on axioms
 -/
 #guard_msgs in
 #print axioms ZedVerify.QsbrEpochGraceSound.wave_quiescence_reclaims
+
+
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.mem_partitionReclaim_fst' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.QsbrEpochGraceSound.mem_partitionReclaim_fst
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.mem_partitionReclaim_snd' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.QsbrEpochGraceSound.mem_partitionReclaim_snd
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.mem_set_cases' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.QsbrEpochGraceSound.mem_set_cases
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.minActiveEpoch_all_inactive' does not depend on any axioms
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.QsbrEpochGraceSound.minActiveEpoch_all_inactive
+/--
+info: 'ZedVerify.QsbrEpochGraceSound.minActiveEpoch_set_inactive_ge' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.QsbrEpochGraceSound.minActiveEpoch_set_inactive_ge
 
 end ZedVerify.QsbrEpochGraceSound
 
@@ -36050,7 +36116,7 @@ def invertLoop : IntMap → List Int → IntMap → Option IntMap
 
 def invertConstEntries (m : IntMap) : Option IntMap := invertLoop m [] []
 
-private theorem invertLoop_some_iff (m : IntMap) (seen : List Int) (acc : IntMap) :
+theorem invertLoop_some_iff (m : IntMap) (seen : List Int) (acc : IntMap) :
     invertLoop m seen acc = some (acc.reverse ++ m.map (fun p => (p.2, p.1))) ↔
       (valsNodup m ∧ ∀ v, v ∈ m.map Prod.snd → v ∉ seen) := by
   induction m generalizing seen acc with
@@ -36087,7 +36153,7 @@ private theorem invertLoop_some_iff (m : IntMap) (seen : List Int) (acc : IntMap
         · exact hvnot hw
         · exact hdisj w (List.mem_cons_of_mem v hw) hws'
 
-private theorem invertLoop_valsNodup_of_some (m : IntMap) (seen : List Int) (acc res : IntMap)
+theorem invertLoop_valsNodup_of_some (m : IntMap) (seen : List Int) (acc res : IntMap)
     (h : invertLoop m seen acc = some res) :
     valsNodup m ∧ ∀ w, w ∈ m.map Prod.snd → w ∉ seen := by
   induction m generalizing seen acc with
@@ -36120,7 +36186,7 @@ info: 'ZedVerify.W18Gamma.invert_iff_vals_nodup' depends on axioms: [propext, Cl
 #guard_msgs in
 #print axioms ZedVerify.W18Gamma.invert_iff_vals_nodup
 
-private theorem mapGet_some_mem (m : IntMap) (k v : Int) (h : mapGet m k = some v) :
+theorem mapGet_some_mem (m : IntMap) (k v : Int) (h : mapGet m k = some v) :
     (k, v) ∈ m := by
   induction m with
   | nil => simp [mapGet] at h
@@ -36135,7 +36201,7 @@ private theorem mapGet_some_mem (m : IntMap) (k v : Int) (h : mapGet m k = some 
     · simp only [hk, Bool.false_eq_true, ↓reduceIte] at h
       exact List.mem_cons_of_mem (k', v') (ih h)
 
-private theorem mapGet_mem_of_keysNodup (m : IntMap) (k v : Int)
+theorem mapGet_mem_of_keysNodup (m : IntMap) (k v : Int)
     (hn : keysNodup m) (hmem : (k, v) ∈ m) :
     mapGet m k = some v := by
   induction m with
@@ -36174,7 +36240,7 @@ info: 'ZedVerify.W18Gamma.invert_roundtrip_sound' depends on axioms: [propext, C
 #guard_msgs in
 #print axioms ZedVerify.W18Gamma.invert_roundtrip_sound
 
-private theorem mapContains_iff_mem_keys (m : IntMap) (q : Int) :
+theorem mapContains_iff_mem_keys (m : IntMap) (q : Int) :
     mapContains m q = true ↔ q ∈ m.map Prod.fst := by
   induction m with
   | nil => simp [mapContains, mapGet]
@@ -36192,7 +36258,7 @@ private theorem mapContains_iff_mem_keys (m : IntMap) (q : Int) :
         · exact absurd rfl hne
         · exact ih.mpr hr
 
-private theorem ne_of_mem_erase_nodup (xs : List Nat) (a b : Nat)
+theorem ne_of_mem_erase_nodup (xs : List Nat) (a b : Nat)
     (hnd : xs.Nodup) (hm : a ∈ xs.erase b) : a ≠ b := by
   induction xs with
   | nil => simp at hm
@@ -36211,7 +36277,7 @@ private theorem ne_of_mem_erase_nodup (xs : List Nat) (a b : Nat)
         exact hxb (beq_iff_eq.mpr rfl)
       · exact ih hnd.2 hrest
 
-private theorem nat_nodup_len_le (n : Nat) (ys : List Nat)
+theorem nat_nodup_len_le (n : Nat) (ys : List Nat)
     (hnd : ys.Nodup) (hlt : ∀ z, z ∈ ys → z < n) : ys.length ≤ n := by
   induction n generalizing ys with
   | zero =>
@@ -36237,7 +36303,7 @@ private theorem nat_nodup_len_le (n : Nat) (ys : List Nat)
       have := ih ys hnd hlt_j
       omega
 
-private theorem nat_nodup_subset_len_eq (n : Nat) (xs : List Nat)
+theorem nat_nodup_subset_len_eq (n : Nat) (xs : List Nat)
     (hnd : xs.Nodup) (hb : ∀ x, x ∈ xs → x < n) (hlen : xs.length = n) :
     ∀ y, y < n → y ∈ xs := by
   induction n generalizing xs with
@@ -36264,7 +36330,7 @@ private theorem nat_nodup_subset_len_eq (n : Nat) (xs : List Nat)
       have := nat_nodup_len_le m xs hnd hb'
       omega
 
-private theorem nodup_map_inj_on {α β : Type} (f : α → β) (xs : List α)
+theorem nodup_map_inj_on {α β : Type} (f : α → β) (xs : List α)
     (hnd : xs.Nodup) (hinj : ∀ a b, a ∈ xs → b ∈ xs → f a = f b → a = b) :
     (xs.map f).Nodup := by
   induction xs with
@@ -36398,6 +36464,53 @@ info: 'ZedVerify.W18Gamma.neg_non_affine_map_rejected' depends on axioms: [prope
 #guard_msgs in
 #print axioms ZedVerify.W18Gamma.neg_non_affine_map_rejected
 
+
+/--
+info: 'ZedVerify.W18Gamma.invertLoop_some_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.invertLoop_some_iff
+/--
+info: 'ZedVerify.W18Gamma.invertLoop_valsNodup_of_some' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.invertLoop_valsNodup_of_some
+/--
+info: 'ZedVerify.W18Gamma.mapGet_some_mem' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.mapGet_some_mem
+/--
+info: 'ZedVerify.W18Gamma.mapGet_mem_of_keysNodup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.mapGet_mem_of_keysNodup
+/--
+info: 'ZedVerify.W18Gamma.mapContains_iff_mem_keys' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.mapContains_iff_mem_keys
+/--
+info: 'ZedVerify.W18Gamma.ne_of_mem_erase_nodup' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.ne_of_mem_erase_nodup
+/--
+info: 'ZedVerify.W18Gamma.nat_nodup_len_le' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.nat_nodup_len_le
+/--
+info: 'ZedVerify.W18Gamma.nat_nodup_subset_len_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.nat_nodup_subset_len_eq
+/--
+info: 'ZedVerify.W18Gamma.nodup_map_inj_on' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Gamma.nodup_map_inj_on
+
 end ZedVerify.W18Gamma
 
 /- === Wave 18 module: HoistCertAndAffineIvSound.lean === -/
@@ -36496,7 +36609,7 @@ def runLoopLazyHoisted {Env State Val : Type}
   | 0 => some st
   | k + 1 => runLoopHoisted (k + 1) st step expr inv
 
-private theorem runLoopOrig_some {Env State Val : Type}
+theorem runLoopOrig_some {Env State Val : Type}
     (n : Nat) (st : State) (step : State -> Val -> State)
     (expr : Env -> Option Val) (inv : Env) (v : Val)
     (he : expr inv = some v) :
@@ -36518,7 +36631,8 @@ theorem hoist_pure_infallible_equiv {Env State Val : Type}
   simp only [runLoopHoisted, he]
 
 /-- info: 'ZedVerify.W18Hoist.hoist_pure_infallible_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms hoist_pure_infallible_equiv
+#guard_msgs in
+#print axioms hoist_pure_infallible_equiv
 
 /-- Theorem 2: On guaranteed non-zero-trip loops (`n ≥ 1`), eager hoisting is
 exact even when `expr` is fallible (preserves traps). -/
@@ -36536,7 +36650,8 @@ theorem hoist_nonzero_trip_equiv {Env State Val : Type}
       exact hoist_pure_infallible_equiv (k + 1) st step expr inv v he
 
 /-- info: 'ZedVerify.W18Hoist.hoist_nonzero_trip_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms hoist_nonzero_trip_equiv
+#guard_msgs in
+#print axioms hoist_nonzero_trip_equiv
 
 /-- Theorem 3: Lazy-guarded hoisting (`lazy_guarded = true`) is exact for ALL
 trip counts `n` (including `n = 0`) and ALL expressions (even fallible). -/
@@ -36551,7 +36666,8 @@ theorem hoist_lazy_guarded_equiv {Env State Val : Type}
     exact hoist_nonzero_trip_equiv (k + 1) (Nat.succ_pos k) st step expr inv
 
 /-- info: 'ZedVerify.W18Hoist.hoist_lazy_guarded_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms hoist_lazy_guarded_equiv
+#guard_msgs in
+#print axioms hoist_lazy_guarded_equiv
 
 /-- Theorem 4: Every valid `HoistCert` strictly decreases nesting depth,
 guaranteeing termination of iterative hoisting. -/
@@ -36560,7 +36676,8 @@ theorem hoist_depth_strictly_dec (c : HoistCert) (h : hoistCertValid c) :
   h.2.2.2.1
 
 /-- info: 'ZedVerify.W18Hoist.hoist_depth_strictly_dec' does not depend on any axioms -/
-#guard_msgs in #print axioms hoist_depth_strictly_dec
+#guard_msgs in
+#print axioms hoist_depth_strictly_dec
 
 /-- Theorem 5: Composing two valid hoist certificates across nested loops
 yields a strictly decreasing depth and preserves purity and non-`@cryptosafe`. -/
@@ -36577,7 +36694,8 @@ theorem hoist_chain_comp_sound (c1 c2 : HoistCert)
   exact Nat.lt_trans hd2 hd1
 
 /-- info: 'ZedVerify.W18Hoist.hoist_chain_comp_sound' does not depend on any axioms -/
-#guard_msgs in #print axioms hoist_chain_comp_sound
+#guard_msgs in
+#print axioms hoist_chain_comp_sound
 
 /-! ## Part B: `iv_mod_sr::affine` Strength Reduction & Closed `i64` Intervals -/
 
@@ -36628,7 +36746,8 @@ theorem affine_iv_sr_exact (k0 stride base : Int) (n : Nat) :
     rw [hring]
 
 /-- info: 'ZedVerify.W18Hoist.affine_iv_sr_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms affine_iv_sr_exact
+#guard_msgs in
+#print axioms affine_iv_sr_exact
 
 /-- Theorem 7: Zero-start fast path (`k0 = 0`, `aff_0 = base`) computes
 `n * stride + base` exactly. -/
@@ -36639,7 +36758,8 @@ theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
   exact h
 
 /-- info: 'ZedVerify.W18Hoist.affine_zero_init_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms affine_zero_init_sound
+#guard_msgs in
+#print axioms affine_zero_init_sound
 
 /-- Mirrors `affine_slot_facts` in `iv_mod_sr/affine.rs`: adds closed intervals
 `[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
@@ -36672,7 +36792,8 @@ theorem affine_next_interval_sound (target stride nextIv : I64Interval)
   · cases hres
 
 /-- info: 'ZedVerify.W18Hoist.affine_next_interval_sound' depends on axioms: [propext] -/
-#guard_msgs in #print axioms affine_next_interval_sound
+#guard_msgs in
+#print axioms affine_next_interval_sound
 
 /-- Theorem 9: Every value inside a closed `I64Interval` (in particular
 `x + s` from `affineNextBounds`) fits strictly within `[I64_MIN, I64_MAX]`. -/
@@ -36685,22 +36806,23 @@ theorem affine_next_i64_no_overflow (target stride nextIv : I64Interval)
   exact ⟨Int.le_trans nextIv.lo_ok.1 hin.1, Int.le_trans hin.2 nextIv.hi_ok.2⟩
 
 /-- info: 'ZedVerify.W18Hoist.affine_next_i64_no_overflow' depends on axioms: [propext] -/
-#guard_msgs in #print axioms affine_next_i64_no_overflow
+#guard_msgs in
+#print axioms affine_next_i64_no_overflow
 
 def min4 (a b c d : Int) : Int := min (min a b) (min c d)
 def max4 (a b c d : Int) : Int := max (max a b) (max c d)
 
-private theorem min4_le_max4 (a b c d : Int) : min4 a b c d ≤ max4 a b c d := by
+theorem min4_le_max4 (a b c d : Int) : min4 a b c d ≤ max4 a b c d := by
   unfold min4 max4
   omega
 
-private theorem mul_le_of_nonpos_left {a b c : Int} (ha : a ≤ 0) (hbc : b ≤ c) :
+theorem mul_le_of_nonpos_left {a b c : Int} (ha : a ≤ 0) (hbc : b ≤ c) :
     a * c ≤ a * b := by
   have h := Int.mul_le_mul_of_nonneg_left hbc (by omega : 0 ≤ -a)
   rw [Int.neg_mul, Int.neg_mul] at h
   omega
 
-private theorem mul_in_corners (al ah bl bh x y : Int)
+theorem mul_in_corners (al ah bl bh x y : Int)
     (hx1 : al ≤ x) (hx2 : x ≤ ah) (hy1 : bl ≤ y) (hy2 : y ≤ bh) :
     min4 (al * bl) (al * bh) (ah * bl) (ah * bh) ≤ x * y ∧
     x * y ≤ max4 (al * bl) (al * bh) (ah * bl) (ah * bh) := by
@@ -36771,7 +36893,8 @@ theorem affine_mul_hull (a b prodIv : I64Interval) (x y : Int)
   · cases hres
 
 /-- info: 'ZedVerify.W18Hoist.affine_mul_hull' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms affine_mul_hull
+#guard_msgs in
+#print axioms affine_mul_hull
 
 /-! ## Part C: Fail-Closed Negative Controls -/
 
@@ -36786,7 +36909,8 @@ theorem neg_hoist_cryptosafe_rej (c : HoistCert)
   cases hf
 
 /-- info: 'ZedVerify.W18Hoist.neg_hoist_cryptosafe_rej' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_hoist_cryptosafe_rej
+#guard_msgs in
+#print axioms neg_hoist_cryptosafe_rej
 
 /-- Theorem 12 (Negative Control): A fallible node in a potentially zero-trip
 loop without `lazyGuarded = true` is rejected by `hoistCertValid`, and eager
@@ -36808,7 +36932,8 @@ theorem neg_hoist_unguarded_fallible_rej (c : HoistCert)
     cases heq
 
 /-- info: 'ZedVerify.W18Hoist.neg_hoist_unguarded_fallible_rej' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_hoist_unguarded_fallible_rej
+#guard_msgs in
+#print axioms neg_hoist_unguarded_fallible_rej
 
 /-- Theorem 13 (Negative Control): When `lo + slo` or `hi + shi` overflows
 `i64`, `affineNextBounds` fails closed and returns `none`. -/
@@ -36831,7 +36956,8 @@ theorem neg_affine_i64_overflow_rej :
   decide
 
 /-- info: 'ZedVerify.W18Hoist.neg_affine_i64_overflow_rej' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_affine_i64_overflow_rej
+#guard_msgs in
+#print axioms neg_affine_i64_overflow_rej
 
 /-- Theorem 14 (Negative Control): When the 4-corner product hull overflows
 `i64`, `mulHullBounds` fails closed and returns `none`. -/
@@ -36854,7 +36980,30 @@ theorem neg_affine_mul_overflow_rej :
   decide
 
 /-- info: 'ZedVerify.W18Hoist.neg_affine_mul_overflow_rej' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms neg_affine_mul_overflow_rej
+#guard_msgs in
+#print axioms neg_affine_mul_overflow_rej
+
+
+/--
+info: 'ZedVerify.W18Hoist.runLoopOrig_some' does not depend on any axioms
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Hoist.runLoopOrig_some
+/--
+info: 'ZedVerify.W18Hoist.min4_le_max4' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Hoist.min4_le_max4
+/--
+info: 'ZedVerify.W18Hoist.mul_le_of_nonpos_left' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Hoist.mul_le_of_nonpos_left
+/--
+info: 'ZedVerify.W18Hoist.mul_in_corners' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W18Hoist.mul_in_corners
 
 end ZedVerify.W18Hoist
 
@@ -38544,71 +38693,103 @@ theorem neg_loop_variant_hoist_unsound :
 /-! ### 1:1 Zero-Trust Axiom Guards (32 Theorems) -/
 
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp2_bin_lane_exact' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_bin_lane_exact
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp2_bin_lane_exact
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp4_bin_lane_exact' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp4_bin_lane_exact
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp4_bin_lane_exact
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp2_mul_add_no_fma' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_mul_add_no_fma
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp2_mul_add_no_fma
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp4_mul_add_no_fma' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp4_mul_add_no_fma
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp4_mul_add_no_fma
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp2_tree_compose_order' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp2_tree_compose_order
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp2_tree_compose_order
 /-- info: 'ZedVerify.Wave2A3FusionSound.slp_gate_forbids_secret_cryptosafe' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.slp_gate_forbids_secret_cryptosafe
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.slp_gate_forbids_secret_cryptosafe
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_fma_breaks_strict_ieee' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_fma_breaks_strict_ieee
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_fma_breaks_strict_ieee
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_reassoc_breaks_strict_ieee' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_reassoc_breaks_strict_ieee
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_reassoc_breaks_strict_ieee
 /-- info: 'ZedVerify.Wave2A3FusionSound.map_lookup_insert_same' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_same
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_same
 /-- info: 'ZedVerify.Wave2A3FusionSound.map_lookup_insert_other' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_other
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.map_lookup_insert_other
 /-- info: 'ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_query_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_query_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_query_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_zero_alloc' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_zero_alloc
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.ump_m1_overwrite_exact_zero_alloc
 /-- info: 'ZedVerify.Wave2A3FusionSound.ump_m3_homomorphic_fold_append' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m3_homomorphic_fold_append
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.ump_m3_homomorphic_fold_append
 /-- info: 'ZedVerify.Wave2A3FusionSound.ump_m4_map_filter_fold_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.ump_m4_map_filter_fold_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.ump_m4_map_filter_fold_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_first_write_breaks_overwrite' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_first_write_breaks_overwrite
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_first_write_breaks_overwrite
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_non_assoc_breaks_hom_fold' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_non_assoc_breaks_hom_fold
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_non_assoc_breaks_hom_fold
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_step_done' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_done
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_done
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_step_tail' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_tail
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_sm_step_tail
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_sm_done_stable' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_sm_done_stable
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_sm_done_stable
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_scc_bisim_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_scc_bisim_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_scc_bisim_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_scc_stack_o1' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_scc_stack_o1
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_scc_stack_o1
 /-- info: 'ZedVerify.Wave2A3FusionSound.contify_chain2_fastpath_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.contify_chain2_fastpath_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.contify_chain2_fastpath_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_non_tail_call_breaks_sm_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_non_tail_call_breaks_sm_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_non_tail_call_breaks_sm_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_wrong_state_tag_breaks_dispatch' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_wrong_state_tag_breaks_dispatch
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_wrong_state_tag_breaks_dispatch
 /-- info: 'ZedVerify.Wave2A3FusionSound.stratum_le_refl' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.stratum_le_refl
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.stratum_le_refl
 /--
 info: 'ZedVerify.Wave2A3FusionSound.stratum_trans' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.stratum_trans
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.stratum_trans
 /-- info: 'ZedVerify.Wave2A3FusionSound.non_reactive_seeds_loop_inv_zero' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.non_reactive_seeds_loop_inv_zero
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.non_reactive_seeds_loop_inv_zero
 /-- info: 'ZedVerify.Wave2A3FusionSound.loop_inv_zero_hoist_value_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.loop_inv_zero_hoist_value_equiv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.loop_inv_zero_hoist_value_equiv
 /-- info: 'ZedVerify.Wave2A3FusionSound.init_once_demote_mono' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.init_once_demote_mono
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.init_once_demote_mono
 /-- info: 'ZedVerify.Wave2A3FusionSound.hoist_gate_rejects_fallible_zero_trip' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.hoist_gate_rejects_fallible_zero_trip
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.hoist_gate_rejects_fallible_zero_trip
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_reactive_param_not_loop_inv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_reactive_param_not_loop_inv
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_reactive_param_not_loop_inv
 /-- info: 'ZedVerify.Wave2A3FusionSound.neg_loop_variant_hoist_unsound' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.Wave2A3FusionSound.neg_loop_variant_hoist_unsound
+#guard_msgs in
+#print axioms ZedVerify.Wave2A3FusionSound.neg_loop_variant_hoist_unsound
 
 end ZedVerify.Wave2A3FusionSound
 
@@ -39811,7 +39992,7 @@ def sumLen : List (List Nat) → Nat
 def fuseChunks (maxLen : Nat) (chunks : List (List Nat)) : Option (List Nat) :=
   if sumLen chunks ≤ maxLen then some chunks.flatten else none
 
-private theorem foldl_append_eq (acc : List Nat) (chunks : List (List Nat)) :
+theorem foldl_append_eq (acc : List Nat) (chunks : List (List Nat)) :
     chunks.foldl (· ++ ·) acc = acc ++ chunks.flatten := by
   induction chunks generalizing acc with
   | nil => simp
@@ -40043,6 +40224,13 @@ info: 'ZedVerify.W2B.neg_fast_div_overbound_breaks_gm' does not depend on any ax
 -/
 #guard_msgs in
 #print axioms ZedVerify.W2B.neg_fast_div_overbound_breaks_gm
+
+
+/--
+info: 'ZedVerify.W2B.foldl_append_eq' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.W2B.foldl_append_eq
 
 end ZedVerify.W2B
 
@@ -40449,77 +40637,113 @@ theorem neg_desugar_shift_oob_fails_closed :
 /-! ## 5. Zero-Trust Axiom Guards (1:1 for all 36 Theorems) -/
 
 /-- info: 'ZedVerify.Wave2B.iterN_add' depends on axioms: [propext] -/
-#guard_msgs in #print axioms iterN_add
+#guard_msgs in
+#print axioms iterN_add
 /-- info: 'ZedVerify.Wave2B.iterN_mul_two' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms iterN_mul_two
+#guard_msgs in
+#print axioms iterN_mul_two
 /-- info: 'ZedVerify.Wave2B.iterN_mul_four' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms iterN_mul_four
+#guard_msgs in
+#print axioms iterN_mul_four
 /-- info: 'ZedVerify.Wave2B.unroll2_preserves_state' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms unroll2_preserves_state
+#guard_msgs in
+#print axioms unroll2_preserves_state
 /-- info: 'ZedVerify.Wave2B.unroll4_preserves_state' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms unroll4_preserves_state
+#guard_msgs in
+#print axioms unroll4_preserves_state
 /-- info: 'ZedVerify.Wave2B.unroll2_exact_iter_count' depends on axioms: [propext] -/
-#guard_msgs in #print axioms unroll2_exact_iter_count
+#guard_msgs in
+#print axioms unroll2_exact_iter_count
 /-- info: 'ZedVerify.Wave2B.unroll4_exact_iter_count' depends on axioms: [propext] -/
-#guard_msgs in #print axioms unroll4_exact_iter_count
+#guard_msgs in
+#print axioms unroll4_exact_iter_count
 /-- info: 'ZedVerify.Wave2B.neg_unroll_nonpos_step_fails_closed' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_unroll_nonpos_step_fails_closed
+#guard_msgs in
+#print axioms neg_unroll_nonpos_step_fails_closed
 /-- info: 'ZedVerify.Wave2B.neg_unroll_trip_overflow_fails_closed' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms neg_unroll_trip_overflow_fails_closed
+#guard_msgs in
+#print axioms neg_unroll_trip_overflow_fails_closed
 /-- info: 'ZedVerify.Wave2B.vec_detect_implies_no_raw_war_waw' depends on axioms: [propext] -/
-#guard_msgs in #print axioms vec_detect_implies_no_raw_war_waw
+#guard_msgs in
+#print axioms vec_detect_implies_no_raw_war_waw
 /-- info: 'ZedVerify.Wave2B.vec_detect_implies_no_secret_leak' depends on axioms: [propext] -/
-#guard_msgs in #print axioms vec_detect_implies_no_secret_leak
+#guard_msgs in
+#print axioms vec_detect_implies_no_secret_leak
 /-- info: 'ZedVerify.Wave2B.vec_detect_strict_ieee_no_reassoc' depends on axioms: [propext] -/
-#guard_msgs in #print axioms vec_detect_strict_ieee_no_reassoc
+#guard_msgs in
+#print axioms vec_detect_strict_ieee_no_reassoc
 /-- info: 'ZedVerify.Wave2B.lane_disjoint_write_commutes' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms lane_disjoint_write_commutes
+#guard_msgs in
+#print axioms lane_disjoint_write_commutes
 /-- info: 'ZedVerify.Wave2B.lane_independent_read_invariant' depends on axioms: [propext] -/
-#guard_msgs in #print axioms lane_independent_read_invariant
+#guard_msgs in
+#print axioms lane_independent_read_invariant
 /-- info: 'ZedVerify.Wave2B.simd4_lane_order_invariant' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms simd4_lane_order_invariant
+#guard_msgs in
+#print axioms simd4_lane_order_invariant
 /-- info: 'ZedVerify.Wave2B.neg_vec_raw_dep_fails_closed' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_vec_raw_dep_fails_closed
+#guard_msgs in
+#print axioms neg_vec_raw_dep_fails_closed
 /-- info: 'ZedVerify.Wave2B.neg_vec_waw_dep_fails_closed' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_vec_waw_dep_fails_closed
+#guard_msgs in
+#print axioms neg_vec_waw_dep_fails_closed
 /-- info: 'ZedVerify.Wave2B.neg_vec_secret_or_ieee_reassoc_fails_closed' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_vec_secret_or_ieee_reassoc_fails_closed
+#guard_msgs in
+#print axioms neg_vec_secret_or_ieee_reassoc_fails_closed
 /-- info: 'ZedVerify.Wave2B.defunc_addK_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms defunc_addK_equiv
+#guard_msgs in
+#print axioms defunc_addK_equiv
 /-- info: 'ZedVerify.Wave2B.defunc_mulK_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms defunc_mulK_equiv
+#guard_msgs in
+#print axioms defunc_mulK_equiv
 /-- info: 'ZedVerify.Wave2B.defunc_affineK_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms defunc_affineK_equiv
+#guard_msgs in
+#print axioms defunc_affineK_equiv
 /-- info: 'ZedVerify.Wave2B.defunc_sound_all' depends on axioms: [propext] -/
-#guard_msgs in #print axioms defunc_sound_all
+#guard_msgs in
+#print axioms defunc_sound_all
 /-- info: 'ZedVerify.Wave2B.contify_chain_equiv' does not depend on any axioms -/
-#guard_msgs in #print axioms contify_chain_equiv
+#guard_msgs in
+#print axioms contify_chain_equiv
 /-- info: 'ZedVerify.Wave2B.contify_call_return_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms contify_call_return_equiv
+#guard_msgs in
+#print axioms contify_call_return_equiv
 /-- info: 'ZedVerify.Wave2B.neg_defunc_escaping_open_closure_fails_closed' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_defunc_escaping_open_closure_fails_closed
+#guard_msgs in
+#print axioms neg_defunc_escaping_open_closure_fails_closed
 /-- info: 'ZedVerify.Wave2B.neg_defunc_unknown_tag_fails_closed' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_defunc_unknown_tag_fails_closed
+#guard_msgs in
+#print axioms neg_defunc_unknown_tag_fails_closed
 /-- info: 'ZedVerify.Wave2B.neg_contify_non_tail_escape_fails_closed' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_contify_non_tail_escape_fails_closed
+#guard_msgs in
+#print axioms neg_contify_non_tail_escape_fails_closed
 /-- info: 'ZedVerify.Wave2B.canonS0_sound' depends on axioms: [propext] -/
-#guard_msgs in #print axioms canonS0_sound
+#guard_msgs in
+#print axioms canonS0_sound
 /-- info: 'ZedVerify.Wave2B.canon_add_zero_right' depends on axioms: [propext] -/
-#guard_msgs in #print axioms canon_add_zero_right
+#guard_msgs in
+#print axioms canon_add_zero_right
 /-- info: 'ZedVerify.Wave2B.canon_mul_one_and_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms canon_mul_one_and_zero
+#guard_msgs in
+#print axioms canon_mul_one_and_zero
 /-- info: 'ZedVerify.Wave2B.canon_sub_self_and_double_neg' depends on axioms: [propext] -/
-#guard_msgs in #print axioms canon_sub_self_and_double_neg
+#guard_msgs in
+#print axioms canon_sub_self_and_double_neg
 /-- info: 'ZedVerify.Wave2B.desugarP2_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms desugarP2_sound
+#guard_msgs in
+#print axioms desugarP2_sound
 /-- info: 'ZedVerify.Wave2B.desugarP2_sub_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms desugarP2_sub_sound
+#guard_msgs in
+#print axioms desugarP2_sub_sound
 /-- info: 'ZedVerify.Wave2B.desugarP2_inc_dec_double_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms desugarP2_inc_dec_double_sound
+#guard_msgs in
+#print axioms desugarP2_inc_dec_double_sound
 /-- info: 'ZedVerify.Wave2B.neg_canon_div_self_zero_unsound' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_canon_div_self_zero_unsound
+#guard_msgs in
+#print axioms neg_canon_div_self_zero_unsound
 /-- info: 'ZedVerify.Wave2B.neg_desugar_shift_oob_fails_closed' does not depend on any axioms -/
-#guard_msgs in #print axioms neg_desugar_shift_oob_fails_closed
+#guard_msgs in
+#print axioms neg_desugar_shift_oob_fails_closed
 
 end ZedVerify.Wave2B
 
@@ -40641,7 +40865,8 @@ theorem eval_strip (xs : List Nat) : evalLimbs (stripTrailingZeros xs) = evalLim
     | nil => rw [h] at ih; simp only [evalLimbs] at ih; by_cases hx : x = 0 <;> simp [hx, evalLimbs, ← ih]
     | cons r rs => rw [h] at ih; simp only [evalLimbs]; rw [← ih]; rfl
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_strip' depends on axioms: [propext] -/
-#guard_msgs in #print axioms eval_strip
+#guard_msgs in
+#print axioms eval_strip
 
 theorem strip_canonical (xs : List Nat) : isCanonicalLimbs (stripTrailingZeros xs) := by
   induction xs with
@@ -40652,7 +40877,8 @@ theorem strip_canonical (xs : List Nat) : isCanonicalLimbs (stripTrailingZeros x
     | nil => by_cases hx : x = 0 <;> simp [hx, isCanonicalLimbs]
     | cons r rs => rw [h] at ih; simpa [isCanonicalLimbs] using ih
 /-- info: 'ZedVerify.BigintDirectLimbSound.strip_canonical' depends on axioms: [propext] -/
-#guard_msgs in #print axioms strip_canonical
+#guard_msgs in
+#print axioms strip_canonical
 
 theorem strip_valid (xs : List Nat) (hv : ValidLimbs xs) : ValidLimbs (stripTrailingZeros xs) := by
   induction xs with
@@ -40663,7 +40889,8 @@ theorem strip_valid (xs : List Nat) (hv : ValidLimbs xs) : ValidLimbs (stripTrai
     | nil => by_cases h0 : x = 0 <;> simp [h0, ValidLimbs, hx]
     | cons r rs => rw [h] at ihr; exact ⟨hx, ihr⟩
 /-- info: 'ZedVerify.BigintDirectLimbSound.strip_valid' depends on axioms: [propext] -/
-#guard_msgs in #print axioms strip_valid
+#guard_msgs in
+#print axioms strip_valid
 
 theorem norm_canonical (b : BigIntVal) : isCanonical (normalize b) := by
   simp only [normalize, isCanonical]; have hc := strip_canonical b.limbs
@@ -40671,7 +40898,8 @@ theorem norm_canonical (b : BigIntVal) : isCanonical (normalize b) := by
   | nil => simp [isCanonicalLimbs]
   | cons r rs => rw [h] at hc; exact ⟨hc, fun hne => by cases hne⟩
 /-- info: 'ZedVerify.BigintDirectLimbSound.norm_canonical' depends on axioms: [propext] -/
-#guard_msgs in #print axioms norm_canonical
+#guard_msgs in
+#print axioms norm_canonical
 
 theorem norm_eval (b : BigIntVal) : evalSigned (normalize b) = evalSigned b := by
   rcases b with ⟨neg, limbs⟩; have hev := eval_strip limbs; unfold normalize; split
@@ -40679,7 +40907,8 @@ theorem norm_eval (b : BigIntVal) : evalSigned (normalize b) = evalSigned b := b
     cases neg <;> simp [evalSigned, evalLimbs, ← hev]
   · cases neg <;> simp [evalSigned, hev]
 /-- info: 'ZedVerify.BigintDirectLimbSound.norm_eval' depends on axioms: [propext] -/
-#guard_msgs in #print axioms norm_eval
+#guard_msgs in
+#print axioms norm_eval
 
 theorem canon_zero_iff (xs : List Nat) (hc : isCanonicalLimbs xs) : evalLimbs xs = 0 ↔ xs = [] := by
   induction xs with
@@ -40699,7 +40928,8 @@ theorem canon_zero_iff (xs : List Nat) (hc : isCanonicalLimbs xs) : evalLimbs xs
         · exact absurd h2 hne
       · intro hnil; cases hnil
 /-- info: 'ZedVerify.BigintDirectLimbSound.canon_zero_iff' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms canon_zero_iff
+#guard_msgs in
+#print axioms canon_zero_iff
 
 theorem zero_sign (b : BigIntVal) (hc : isCanonical b) (hz : evalSigned b = 0) :
     b = ⟨false, []⟩ := by
@@ -40711,15 +40941,18 @@ theorem zero_sign (b : BigIntVal) (hc : isCanonical b) (hz : evalSigned b = 0) :
 /--
 info: 'ZedVerify.BigintDirectLimbSound.zero_sign' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
-#guard_msgs in #print axioms zero_sign
+#guard_msgs in
+#print axioms zero_sign
 
 theorem neg_trailing_zero : ¬ isCanonicalLimbs [1, 0] := by simp [isCanonicalLimbs]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_trailing_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_trailing_zero
+#guard_msgs in
+#print axioms neg_trailing_zero
 
 theorem neg_signed_zero : ¬ isCanonical ⟨true, []⟩ := by simp [isCanonical]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_signed_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_signed_zero
+#guard_msgs in
+#print axioms neg_signed_zero
 
 /-! ### 2. Base-`2^64` Ripple-Carry Addition & Borrow Subtraction -/
 
@@ -40741,12 +40974,14 @@ theorem eval_add_carry (a b : List Nat) (c : Nat) :
       simp only [addLimbsCarry, evalLimbs]; rw [iha]
       have hdm := Nat.mod_add_div (x + y + c) BASE; simp only [Nat.mul_add]; omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_add_carry' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_add_carry
+#guard_msgs in
+#print axioms eval_add_carry
 
 theorem eval_add (a b : List Nat) : evalLimbs (addLimbs a b) = evalLimbs a + evalLimbs b := by
   simp [addLimbs, eval_add_carry]
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_add' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_add
+#guard_msgs in
+#print axioms eval_add
 
 theorem add_valid (a b : List Nat) (c : Nat)
     (ha : ValidLimbs a) (hb : ValidLimbs b) (hc : c < BASE) : ValidLimbs (addLimbsCarry a b c) := by
@@ -40773,7 +41008,8 @@ theorem add_valid (a b : List Nat) (c : Nat)
 /--
 info: 'ZedVerify.BigintDirectLimbSound.add_valid' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
-#guard_msgs in #print axioms add_valid
+#guard_msgs in
+#print axioms add_valid
 
 theorem eval_sub_borrow (a b : List Nat) (bor : Nat)
     (ha : ValidLimbs a) (hb : ValidLimbs b) (hbor : bor ≤ 1)
@@ -40819,28 +41055,33 @@ theorem eval_sub_borrow (a b : List Nat) (bor : Nat)
             BASE * evalLimbs xs := by rw [ih]
         simp only [Nat.mul_add, Nat.mul_one] at hmul; omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_sub_borrow' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_sub_borrow
+#guard_msgs in
+#print axioms eval_sub_borrow
 
 theorem eval_sub (a b : List Nat) (ha : ValidLimbs a) (hb : ValidLimbs b)
     (hle : evalLimbs b ≤ evalLimbs a) : evalLimbs (subLimbs a b) + evalLimbs b = evalLimbs a := by
   simp only [subLimbs, eval_strip]
   have h := eval_sub_borrow a b 0 ha hb (by omega) (by omega); omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_sub' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_sub
+#guard_msgs in
+#print axioms eval_sub
 
 theorem sub_canonical (a b : List Nat) : isCanonicalLimbs (subLimbs a b) := strip_canonical _
 /-- info: 'ZedVerify.BigintDirectLimbSound.sub_canonical' depends on axioms: [propext] -/
-#guard_msgs in #print axioms sub_canonical
+#guard_msgs in
+#print axioms sub_canonical
 
 theorem neg_add_trunc_carry : evalLimbs [0] ≠ evalLimbs [BASE - 1] + evalLimbs [1] := by
   simp [evalLimbs, BASE]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_add_trunc_carry' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_add_trunc_carry
+#guard_msgs in
+#print axioms neg_add_trunc_carry
 
 theorem neg_sub_underflow : evalLimbs (subLimbs [0] [1]) + evalLimbs [1] ≠ evalLimbs [0] := by
   simp [subLimbs, subLimbsBorrow, stripTrailingZeros, evalLimbs, BASE]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_sub_underflow' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_sub_underflow
+#guard_msgs in
+#print axioms neg_sub_underflow
 
 /-! ### 3. Schoolbook `u128` Limb Multiplication & `mulSign` Soundness -/
 
@@ -40854,7 +41095,8 @@ theorem eval_mul1 (a : List Nat) (d c : Nat) : evalLimbs (mulLimb1 a d c) = eval
       rw [Nat.add_mul, Nat.mul_assoc]
     simp only [Nat.mul_add]; omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_mul1' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_mul1
+#guard_msgs in
+#print axioms eval_mul1
 
 theorem eval_mul (a b : List Nat) : evalLimbs (mulLimbs a b) = evalLimbs a * evalLimbs b := by
   induction a with
@@ -40866,7 +41108,8 @@ theorem eval_mul (a b : List Nat) : evalLimbs (mulLimbs a b) = evalLimbs a * eva
         x * evalLimbs b + BASE * (evalLimbs xs * evalLimbs b) := by rw [Nat.add_mul, Nat.mul_assoc]
     omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.eval_mul' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms eval_mul
+#guard_msgs in
+#print axioms eval_mul
 
 theorem mul1_u128_bound (x d c : Nat) (hx : x < BASE) (hd : d < BASE) (hc : c < BASE) :
     x * d + c < BASE * BASE := by
@@ -40880,11 +41123,13 @@ theorem mul1_u128_bound (x d c : Nat) (hx : x < BASE) (hd : d < BASE) (hc : c < 
     Nat.mul_lt_mul_of_pos_right (by simp [BASE]) (by simp [BASE])
   omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.mul1_u128_bound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms mul1_u128_bound
+#guard_msgs in
+#print axioms mul1_u128_bound
 
 theorem mulSign_zero (na nb : Bool) : mulSign na nb [] = false := rfl
 /-- info: 'ZedVerify.BigintDirectLimbSound.mulSign_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms mulSign_zero
+#guard_msgs in
+#print axioms mulSign_zero
 
 theorem mul_bigint_eval (a b : BigIntVal) :
     evalSigned (mulBigInt a b) = evalSigned a * evalSigned b := by
@@ -40899,7 +41144,8 @@ theorem mul_bigint_eval (a b : BigIntVal) :
         (evalLimbs la : Int) * (evalLimbs lb : Int) := by exact_mod_cast hev
     cases na <;> cases nb <;> simp [evalSigned, Int.mul_neg, Int.neg_mul, Int.neg_neg, hcast]
 /-- info: 'ZedVerify.BigintDirectLimbSound.mul_bigint_eval' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms mul_bigint_eval
+#guard_msgs in
+#print axioms mul_bigint_eval
 
 theorem mul_bigint_canon (a b : BigIntVal) : isCanonical (mulBigInt a b) := by
   simp only [mulBigInt, isCanonical, mulSign]
@@ -40908,17 +41154,20 @@ theorem mul_bigint_canon (a b : BigIntVal) : isCanonical (mulBigInt a b) := by
   | nil => simp [isCanonicalLimbs]
   | cons r rs => rw [h] at hc; exact ⟨hc, fun hne => by cases hne⟩
 /-- info: 'ZedVerify.BigintDirectLimbSound.mul_bigint_canon' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms mul_bigint_canon
+#guard_msgs in
+#print axioms mul_bigint_canon
 
 theorem neg_mulSign_raw_xor : ¬ isCanonical ⟨xor true false, []⟩ := by simp [isCanonical]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_mulSign_raw_xor' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_mulSign_raw_xor
+#guard_msgs in
+#print axioms neg_mulSign_raw_xor
 
 /-! ### 4. Single-Limb Division/Remainder (`divRem1`) Euclidean Invariant -/
 
 theorem divRem1_zero (a : List Nat) : divRem1 a 0 = none := by simp [divRem1]
 /-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms divRem1_zero
+#guard_msgs in
+#print axioms divRem1_zero
 
 theorem divRem1Aux_euclid (a : List Nat) (d : Nat) (hd : d > 0) :
     let res := divRem1Aux a d; evalLimbs res.1 * d + res.2 = evalLimbs a ∧ res.2 < d := by
@@ -40942,7 +41191,8 @@ theorem divRem1Aux_euclid (a : List Nat) (d : Nat) (hd : d > 0) :
     change (cur / d + BASE * evalLimbs qRest) * d + cur % d = x + BASE * evalLimbs xs
     omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.divRem1Aux_euclid' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms divRem1Aux_euclid
+#guard_msgs in
+#print axioms divRem1Aux_euclid
 
 theorem divRem1_exact (a : List Nat) (d : Nat) (hd : d > 0) :
     ∃ q r, divRem1 a d = some (q, r) ∧ evalLimbs q * d + r = evalLimbs a ∧
@@ -40953,7 +41203,8 @@ theorem divRem1_exact (a : List Nat) (d : Nat) (hd : d > 0) :
     simp [divRem1, hne]
   · rw [eval_strip]; exact hs.1
 /-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms divRem1_exact
+#guard_msgs in
+#print axioms divRem1_exact
 
 theorem divRem1_rem_lt (a : List Nat) (d : Nat) (q : List Nat) (r : Nat)
     (h : divRem1 a d = some (q, r)) : r < d := by
@@ -40962,11 +41213,13 @@ theorem divRem1_rem_lt (a : List Nat) (d : Nat) (q : List Nat) (r : Nat)
   · have hs := divRem1Aux_euclid a d (by omega)
     simp [divRem1, hd] at h; rcases h with ⟨_, rfl⟩; exact hs.2
 /-- info: 'ZedVerify.BigintDirectLimbSound.divRem1_rem_lt' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms divRem1_rem_lt
+#guard_msgs in
+#print axioms divRem1_rem_lt
 
 theorem neg_divRem1_zero (a q : List Nat) (r : Nat) : divRem1 a 0 ≠ some (q, r) := by simp [divRem1]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_divRem1_zero' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_divRem1_zero
+#guard_msgs in
+#print axioms neg_divRem1_zero
 
 /-! ### 5. Tagged `i61` Round-Trip & Canonical Demotion Soundness -/
 
@@ -40975,17 +41228,20 @@ theorem encode_decode_i61 (v : Int) : decodeSmall (encodeSmall v) = some v := by
   have hmod : (v * 8 + 1) % 8 = 1 := by omega
   simp [hmod]
 /-- info: 'ZedVerify.BigintDirectLimbSound.encode_decode_i61' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms encode_decode_i61
+#guard_msgs in
+#print axioms encode_decode_i61
 
 theorem encode_i61_inj (v1 v2 : Int) (h : encodeSmall v1 = encodeSmall v2) : v1 = v2 := by
   simp only [encodeSmall, TAG_MOD, TAG_INT] at h; omega
 /-- info: 'ZedVerify.BigintDirectLimbSound.encode_i61_inj' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms encode_i61_inj
+#guard_msgs in
+#print axioms encode_i61_inj
 
 theorem demote_eval (b : BigIntVal) : evalWord (demoteCanonical b) = evalSigned b := by
   simp only [demoteCanonical]; split <;> simp [evalWord, norm_eval]
 /-- info: 'ZedVerify.BigintDirectLimbSound.demote_eval' depends on axioms: [propext] -/
-#guard_msgs in #print axioms demote_eval
+#guard_msgs in
+#print axioms demote_eval
 
 theorem demote_big_canon (b nb : BigIntVal) (h : demoteCanonical b = .big nb) :
     isCanonical nb ∧ ¬ inSmallIntRange (evalSigned nb) := by
@@ -40996,30 +41252,35 @@ theorem demote_big_canon (b nb : BigIntVal) (h : demoteCanonical b = .big nb) :
     rcases hin with ⟨hlo, hhi⟩
     exact hnot (by simp [inSmallIntRangeB, hlo, hhi])
 /-- info: 'ZedVerify.BigintDirectLimbSound.demote_big_canon' depends on axioms: [propext] -/
-#guard_msgs in #print axioms demote_big_canon
+#guard_msgs in
+#print axioms demote_big_canon
 
 theorem demote_zero_small (neg : Bool) : demoteCanonical ⟨neg, []⟩ = .small 0 := by
   simp [demoteCanonical, normalize, stripTrailingZeros, evalSigned, evalLimbs,
     inSmallIntRangeB, SMALL_MIN, SMALL_MAX]
 /-- info: 'ZedVerify.BigintDirectLimbSound.demote_zero_small' depends on axioms: [propext] -/
-#guard_msgs in #print axioms demote_zero_small
+#guard_msgs in
+#print axioms demote_zero_small
 
 theorem neg_i61_hi_overflow : ¬ inSmallIntRange (SMALL_MAX + 1) := by
   simp [inSmallIntRange, SMALL_MIN, SMALL_MAX]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_i61_hi_overflow' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_i61_hi_overflow
+#guard_msgs in
+#print axioms neg_i61_hi_overflow
 
 theorem neg_i61_lo_underflow : ¬ inSmallIntRange (SMALL_MIN - 1) := by
   simp [inSmallIntRange, SMALL_MIN, SMALL_MAX]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_i61_lo_underflow' depends on axioms: [propext] -/
-#guard_msgs in #print axioms neg_i61_lo_underflow
+#guard_msgs in
+#print axioms neg_i61_lo_underflow
 
 theorem neg_non_int_tag (v : Int) : decodeSmall (v * TAG_MOD) = none := by
   simp only [decodeSmall, TAG_MOD, TAG_INT]
   have hmod : (v * 8) % 8 = 0 := by omega
   simp [hmod]
 /-- info: 'ZedVerify.BigintDirectLimbSound.neg_non_int_tag' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms neg_non_int_tag
+#guard_msgs in
+#print axioms neg_non_int_tag
 
 end ZedVerify.BigintDirectLimbSound
 
@@ -41920,7 +42181,7 @@ def drainBuckets (f : Nat → List Nat) : Nat → List Nat
 def FlatSlabState.drainAll (s : FlatSlabState) : List Nat × FlatSlabState :=
   (drainBuckets s.buckets bucketCount, emptySlab)
 
-private theorem sumBucketLens_congr (f g : Nat → List Nat) (n : Nat)
+theorem sumBucketLens_congr (f g : Nat → List Nat) (n : Nat)
     (h : ∀ i, i < n → f i = g i) :
     sumBucketLens f n = sumBucketLens g n := by
   induction n with
@@ -41929,13 +42190,13 @@ private theorem sumBucketLens_congr (f g : Nat → List Nat) (n : Nat)
       simp only [sumBucketLens]
       rw [ih (fun i hi => h i (by omega)), h k (by omega)]
 
-private theorem sumBucketLens_zero_fn (n : Nat) :
+theorem sumBucketLens_zero_fn (n : Nat) :
     sumBucketLens (fun _ => []) n = 0 := by
   induction n with
   | zero => rfl
   | succ k ih => simp [sumBucketLens, ih]
 
-private theorem sumBucketLens_le_mul (f : Nat → List Nat) (n cap : Nat)
+theorem sumBucketLens_le_mul (f : Nat → List Nat) (n cap : Nat)
     (h : ∀ i, i < n → (f i).length ≤ cap) :
     sumBucketLens f n ≤ n * cap := by
   induction n with
@@ -41947,7 +42208,7 @@ private theorem sumBucketLens_le_mul (f : Nat → List Nat) (n cap : Nat)
       have hmul : (k + 1) * cap = k * cap + cap := Nat.succ_mul k cap
       omega
 
-private theorem sumBucketLens_setBucket_push (f : Nat → List Nat) (b ptr n : Nat) (hb : b < n) :
+theorem sumBucketLens_setBucket_push (f : Nat → List Nat) (b ptr n : Nat) (hb : b < n) :
     sumBucketLens (fun i => if i = b then ptr :: f b else f i) n = sumBucketLens f n + 1 := by
   induction n with
   | zero => omega
@@ -41965,7 +42226,7 @@ private theorem sumBucketLens_setBucket_push (f : Nat → List Nat) (b ptr n : N
         simp [hkb]
         omega
 
-private theorem sumBucketLens_setBucket_pop (f : Nat → List Nat) (b ptr : Nat) (rest : List Nat)
+theorem sumBucketLens_setBucket_pop (f : Nat → List Nat) (b ptr : Nat) (rest : List Nat)
     (n : Nat) (hb : b < n) (hhead : f b = ptr :: rest) :
     sumBucketLens (fun i => if i = b then rest else f i) n + 1 = sumBucketLens f n := by
   induction n with
@@ -41984,7 +42245,7 @@ private theorem sumBucketLens_setBucket_pop (f : Nat → List Nat) (b ptr : Nat)
         simp only [hkb, ↓reduceIte]
         omega
 
-private theorem drainBuckets_length (f : Nat → List Nat) (n : Nat) :
+theorem drainBuckets_length (f : Nat → List Nat) (n : Nat) :
     (drainBuckets f n).length = sumBucketLens f n := by
   induction n with
   | zero => rfl
@@ -42489,6 +42750,38 @@ info: 'ZedVerify.FlatSlabBucketReuseSound.neg_bucket64_rejects_underflow' depend
 /-- info: 'ZedVerify.FlatSlabBucketReuseSound.neg_oom_rejects_even_with_pooled_node' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms ZedVerify.FlatSlabBucketReuseSound.neg_oom_rejects_even_with_pooled_node
+
+
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_congr' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_congr
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_zero_fn' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_zero_fn
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_le_mul' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_le_mul
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_setBucket_push' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_setBucket_push
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_setBucket_pop' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.sumBucketLens_setBucket_pop
+/--
+info: 'ZedVerify.FlatSlabBucketReuseSound.drainBuckets_length' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FlatSlabBucketReuseSound.drainBuckets_length
 
 end ZedVerify.FlatSlabBucketReuseSound
 
@@ -44310,22 +44603,22 @@ def evalFallibleRestitute (env : Env) (fuel : Nat) (fc : FallibleCallee) (p : Lo
 
 /-! ## Section 3: Algebraic Heap & Framing Lemmas -/
 
-private theorem valMentions_evalExpr (p : Loc) (acc : Int) (e : ValExpr) :
+theorem valMentions_evalExpr (p : Loc) (acc : Int) (e : ValExpr) :
     valMentions p (evalExpr p acc e) = exprMentions p e := by
   induction e with
   | const _ | acc | locPtr _ => rfl
   | pair a b iha ihb =>
     simp [evalExpr, valMentions, exprMentions, iha, ihb]
 
-private theorem dropRc_bumpRc (p : Loc) (h : Heap) : dropRc p (bumpRc p h) = h := by
+theorem dropRc_bumpRc (p : Loc) (h : Heap) : dropRc p (bumpRc p h) = h := by
   cases h; simp only [dropRc, bumpRc, Heap.mk.injEq, and_true]; funext x
   by_cases hx : x = p <;> simp [hx]
 
-private theorem decRc_bumpRc (p : Loc) (h : Heap) : decRc (bumpRc p h) p = some h := by
+theorem decRc_bumpRc (p : Loc) (h : Heap) : decRc (bumpRc p h) p = some h := by
   have hPos : (bumpRc p h).rc p ≥ 1 := by simp [bumpRc]
   simp [decRc, hPos, dropRc_bumpRc]
 
-private theorem incRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
+theorem incRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
     incRc (bumpRc p h) q = (incRc h q).map (bumpRc p) := by
   have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
   simp only [incRc, hRc]; split
@@ -44333,7 +44626,7 @@ private theorem incRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
     funext x; by_cases hxp : x = p <;> by_cases hxq : x = q <;> simp_all
   · rfl
 
-private theorem decRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
+theorem decRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
     decRc (bumpRc p h) q = (decRc h q).map (bumpRc p) := by
   have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
   simp only [decRc, hRc]; split
@@ -44341,22 +44634,22 @@ private theorem decRc_bumpRc_ne (p q : Loc) (h : Heap) (hNe : q ≠ p) :
     funext x; by_cases hxp : x = p <;> by_cases hxq : x = q <;> simp_all
   · rfl
 
-private theorem readLoc_bumpRc (p l : Loc) (h : Heap) (hLive : h.rc p ≥ 1) :
+theorem readLoc_bumpRc (p l : Loc) (h : Heap) (hLive : h.rc p ≥ 1) :
     readLoc (bumpRc p h) l = readLoc h l := by
   by_cases hEq : l = p <;> simp [readLoc, bumpRc, hEq, hLive]
 
-private theorem storeLoc_bumpRc_ne (p q : Loc) (h : Heap) (v : Val) (hNe : q ≠ p) :
+theorem storeLoc_bumpRc_ne (p q : Loc) (h : Heap) (v : Val) (hNe : q ≠ p) :
     storeLoc (bumpRc p h) q v = (storeLoc h q v).map (bumpRc p) := by
   have hRc : (bumpRc p h).rc q = h.rc q := by simp [bumpRc, hNe]
   simp only [storeLoc, hRc]; split <;> rfl
 
-private theorem noHeapRefs_bump (p q : Loc) (h : Heap) (hLq : h.rc q ≥ 1) (hNo : NoHeapRefs p h) :
+theorem noHeapRefs_bump (p q : Loc) (h : Heap) (hLq : h.rc q ≥ 1) (hNo : NoHeapRefs p h) :
     NoHeapRefs p (bumpRc q h) := fun l hl => by
   by_cases hEq : l = q
   · subst hEq; exact hNo l hLq
   · simp only [bumpRc, hEq, ↓reduceIte] at hl; exact hNo l hl
 
-private theorem noHeapRefs_drop (p q : Loc) (h : Heap) (hNo : NoHeapRefs p h) :
+theorem noHeapRefs_drop (p q : Loc) (h : Heap) (hNo : NoHeapRefs p h) :
     NoHeapRefs p (dropRc q h) := fun l hl => by
   by_cases hEq : l = q
   · subst hEq; simp only [dropRc, ↓reduceIte] at hl; exact hNo l (by omega)
@@ -44364,7 +44657,7 @@ private theorem noHeapRefs_drop (p q : Loc) (h : Heap) (hNo : NoHeapRefs p h) :
 
 /-! ## Section 4: Spec (a) — Reference-Count Conservation, Framing & Non-Escape -/
 
-private theorem evalStep_borrow_inv {p : Loc}
+theorem evalStep_borrow_inv {p : Loc}
     {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
     (hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) →
       h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1))
@@ -44394,7 +44687,7 @@ private theorem evalStep_borrow_inv {p : Loc}
     simp only [evalStep, Option.map_eq_some_iff] at hSt
     rcases hSt with ⟨⟨hr, vr⟩, hCall, hEq⟩; cases hEq; exact hC c m h hr vr hLive hSi hCall
 
-private theorem evalInsts_borrow_inv {p : Loc}
+theorem evalInsts_borrow_inv {p : Loc}
     {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
     (hC : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) →
       h1.rc p = h0.rc p ∧ h1.data p = h0.data p ∧ (NoHeapRefs p h0 → NoHeapRefs p h1))
@@ -44412,7 +44705,7 @@ private theorem evalInsts_borrow_inv {p : Loc}
     have h2 := ih st.2 st.1 (by omega) (fun j hj => hSafe j (List.mem_cons_of_mem _ hj)) hRest
     exact ⟨h2.1.trans h1.1, h2.2.1.trans h1.2.1, fun hNo => h2.2.2 (h1.2.2 hNo)⟩
 
-private theorem evalInsts_bump_commutes {p : Loc}
+theorem evalInsts_bump_commutes {p : Loc}
     {evalC : FuncId → Loc → CallMode → Heap → Option (Heap × Val)} {safeC : FuncId → Prop}
     (hInv : ∀ f m h0 h1 r, h0.rc p ≥ 1 → safeC f → evalC f p m h0 = some (h1, r) → h1.rc p = h0.rc p)
     (hBump : ∀ f m h0, h0.rc p ≥ 1 → safeC f →
@@ -44459,7 +44752,7 @@ private theorem evalInsts_bump_commutes {p : Loc}
         have hP := hInv c m h res.1 res.2 hLive hSi hCall
         exact ih (acc + valToInt res.2) res.1 (by omega) hSr
 
-private theorem borrow_master (env : Env) (fuel : Nat) (p : Loc) :
+theorem borrow_master (env : Env) (fuel : Nat) (p : Loc) :
     (∀ fid mode h h' ret, h.rc p ≥ 1 → BorrowSafe env fuel p fid →
       evalCall env fuel fid p mode h = some (h', ret) →
       h'.rc p = h.rc p ∧ h'.data p = h.data p ∧ valMentions p ret = false ∧
@@ -44647,7 +44940,7 @@ theorem callLive_of_borrowSafe
             have hRc : res.1.rc p = h.rc p + 1 := by simpa [bumpRc] using hI.1
             simp [dropRc, hRc, hLive]
 
-private theorem borrowSafe_elideEnv (borrowing : FuncId → Bool)
+theorem borrowSafe_elideEnv (borrowing : FuncId → Bool)
     (env : Env) (fuel : Nat) (p : Loc) (fid : FuncId) :
     BorrowSafe (elideEnv borrowing env) fuel p fid ↔ BorrowSafe env fuel p fid := by
   induction fuel generalizing fid with
@@ -44873,37 +45166,123 @@ theorem neg_ctrl_restitute_after_drop_uaf (v : Int) :
 /-! ## Section 7: Zero-Trust Axiom Audit Guards -/
 
 /-- info: 'ZedVerify.CrossProcBorrowSound.borrow_invariants_preserved' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_invariants_preserved
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.borrow_invariants_preserved
 /-- info: 'ZedVerify.CrossProcBorrowSound.borrow_bump_commutes' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_bump_commutes
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.borrow_bump_commutes
 /-- info: 'ZedVerify.CrossProcBorrowSound.evalBorrowed_eq_evalOwned' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.evalBorrowed_eq_evalOwned
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.evalBorrowed_eq_evalOwned
 /-- info: 'ZedVerify.CrossProcBorrowSound.borrow_post_drop_no_dangling' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrow_post_drop_no_dangling
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.borrow_post_drop_no_dangling
 /-- info: 'ZedVerify.CrossProcBorrowSound.borrowSafe_fuel_mono' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.borrowSafe_fuel_mono
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.borrowSafe_fuel_mono
 /-- info: 'ZedVerify.CrossProcBorrowSound.callLive_of_borrowSafe' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.callLive_of_borrowSafe
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.callLive_of_borrowSafe
 /-- info: 'ZedVerify.CrossProcBorrowSound.evalCall_elideEnv_eq' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.evalCall_elideEnv_eq
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.evalCall_elideEnv_eq
 /-- info: 'ZedVerify.CrossProcBorrowSound.cross_proc_elision_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.cross_proc_elision_sound
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.cross_proc_elision_sound
 /--
 info: 'ZedVerify.CrossProcBorrowSound.chain_fg_transitive_borrow_sound' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.chain_fg_transitive_borrow_sound
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.chain_fg_transitive_borrow_sound
 /-- info: 'ZedVerify.CrossProcBorrowSound.callee_restitution_err_sound' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.callee_restitution_err_sound
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.callee_restitution_err_sound
 /-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_escape_return_uaf' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_escape_return_uaf
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_escape_return_uaf
 /-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_callee_drop_breaks_elision' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_callee_drop_breaks_elision
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_callee_drop_breaks_elision
 /-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_heap_store_escape_dangling' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_heap_store_escape_dangling
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_heap_store_escape_dangling
 /-- info: 'ZedVerify.CrossProcBorrowSound.neg_ctrl_restitute_after_drop_uaf' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_restitute_after_drop_uaf
+#guard_msgs in
+#print axioms ZedVerify.CrossProcBorrowSound.neg_ctrl_restitute_after_drop_uaf
+
+
+/--
+info: 'ZedVerify.CrossProcBorrowSound.valMentions_evalExpr' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.valMentions_evalExpr
+/--
+info: 'ZedVerify.CrossProcBorrowSound.dropRc_bumpRc' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.dropRc_bumpRc
+/--
+info: 'ZedVerify.CrossProcBorrowSound.decRc_bumpRc' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.decRc_bumpRc
+/--
+info: 'ZedVerify.CrossProcBorrowSound.incRc_bumpRc_ne' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.incRc_bumpRc_ne
+/--
+info: 'ZedVerify.CrossProcBorrowSound.decRc_bumpRc_ne' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.decRc_bumpRc_ne
+/--
+info: 'ZedVerify.CrossProcBorrowSound.readLoc_bumpRc' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.readLoc_bumpRc
+/--
+info: 'ZedVerify.CrossProcBorrowSound.storeLoc_bumpRc_ne' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.storeLoc_bumpRc_ne
+/--
+info: 'ZedVerify.CrossProcBorrowSound.noHeapRefs_bump' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.noHeapRefs_bump
+/--
+info: 'ZedVerify.CrossProcBorrowSound.noHeapRefs_drop' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.noHeapRefs_drop
+/--
+info: 'ZedVerify.CrossProcBorrowSound.evalStep_borrow_inv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.evalStep_borrow_inv
+/--
+info: 'ZedVerify.CrossProcBorrowSound.evalInsts_borrow_inv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.evalInsts_borrow_inv
+/--
+info: 'ZedVerify.CrossProcBorrowSound.evalInsts_bump_commutes' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.evalInsts_bump_commutes
+/--
+info: 'ZedVerify.CrossProcBorrowSound.borrow_master' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.borrow_master
+/--
+info: 'ZedVerify.CrossProcBorrowSound.borrowSafe_elideEnv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.CrossProcBorrowSound.borrowSafe_elideEnv
 
 end ZedVerify.CrossProcBorrowSound
 
@@ -45337,36 +45716,160 @@ theorem neg_drop_remap_pruning :
 
 /-! ### 8. Zero-Trust Axiom Audit Guards (Every Theorem) -/
 
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapSet_get_same' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapSet_get_same
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapSet_get_other' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapSet_get_other
+/--
+info: 'ZedVerify.ConstMapTupleKey.mem_keys_mapSet' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mem_keys_mapSet
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapSet_preserves_nodup' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapSet_preserves_nodup
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapSet_overwrite_last_wins' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapSet_overwrite_last_wins
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapMake_snoc_last_wins' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapMake_snoc_last_wins
+/--
+info: 'ZedVerify.ConstMapTupleKey.mapMake_preserves_nodup' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.mapMake_preserves_nodup
+/--
+info: 'ZedVerify.ConstMapTupleKey.elseHandle_pure_invert_unwrap' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.elseHandle_pure_invert_unwrap
+/--
+info: 'ZedVerify.ConstMapTupleKey.invPairs_involution' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.invPairs_involution
+/--
+info: 'ZedVerify.ConstMapTupleKey.invPairs_get_of_mem' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.invPairs_get_of_mem
+/--
+info: 'ZedVerify.ConstMapTupleKey.intMapGet_mem' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.intMapGet_mem
+/--
+info: 'ZedVerify.ConstMapTupleKey.invPairs_roundtrip_fwd_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.invPairs_roundtrip_fwd_inv
+/--
+info: 'ZedVerify.ConstMapTupleKey.invPairs_roundtrip_inv_fwd' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.invPairs_roundtrip_inv_fwd
+/--
+info: 'ZedVerify.ConstMapTupleKey.gammaChain_sound_scalar' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.gammaChain_sound_scalar
+/--
+info: 'ZedVerify.ConstMapTupleKey.execLoweredGet_fail_closed_sound' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.execLoweredGet_fail_closed_sound
+/--
+info: 'ZedVerify.ConstMapTupleKey.tuple_key_forces_bailout' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.tuple_key_forces_bailout
+/--
+info: 'ZedVerify.ConstMapTupleKey.cryptosafe_forces_bailout' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.cryptosafe_forces_bailout
+/--
+info: 'ZedVerify.ConstMapTupleKey.affine_int_get_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.affine_int_get_sound
+/--
+info: 'ZedVerify.ConstMapTupleKey.contiguous_range_contains_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.contiguous_range_contains_sound
+/--
+info: 'ZedVerify.ConstMapTupleKey.bv64_mul_pow2_eq_shl' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.bv64_mul_pow2_eq_shl
+/--
+info: 'ZedVerify.ConstMapTupleKey.uint64_mul_pow2_eq_shl' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.uint64_mul_pow2_eq_shl
+/--
+info: 'ZedVerify.ConstMapTupleKey.int64_mul_pow2_eq_shl' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.int64_mul_pow2_eq_shl
+/--
+info: 'ZedVerify.ConstMapTupleKey.prune_remaps_sound' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.prune_remaps_sound
+/--
+info: 'ZedVerify.ConstMapTupleKey.prune_remaps_complete' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.prune_remaps_complete
+/--
+info: 'ZedVerify.ConstMapTupleKey.prune_remaps_evicts_folded' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.prune_remaps_evicts_folded
+/--
+info: 'ZedVerify.ConstMapTupleKey.prune_remaps_idempotent' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.prune_remaps_idempotent
+/--
+info: 'ZedVerify.ConstMapTupleKey.neg_drop_dup_key_precedence' does not depend on any axioms
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.neg_drop_dup_key_precedence
+/--
+info: 'ZedVerify.ConstMapTupleKey.neg_drop_tuple_key_bailout' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.neg_drop_tuple_key_bailout
+/--
+info: 'ZedVerify.ConstMapTupleKey.neg_drop_collision_guard_elsehandle' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.neg_drop_collision_guard_elsehandle
+/--
+info: 'ZedVerify.ConstMapTupleKey.neg_drop_shl_width_bound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.neg_drop_shl_width_bound
+/--
+info: 'ZedVerify.ConstMapTupleKey.neg_drop_remap_pruning' does not depend on any axioms
+-/
+#guard_msgs (whitespace := lax) in
 #print axioms ZedVerify.ConstMapTupleKey.neg_drop_remap_pruning
 
 end ZedVerify.ConstMapTupleKey
@@ -45941,13 +46444,13 @@ structure ShiftDefUse where
 def backedgeOperandValid (du : ShiftDefUse) : Prop :=
   StrictlyDominates du.defBlock du.useBlock
 
-private theorem validPath_start_mem {a b : LoopBlock} {p : List LoopBlock}
+theorem validPath_start_mem {a b : LoopBlock} {p : List LoopBlock}
     (hp : ValidPath a b p) : a ∈ p := by
   cases hp with
   | single _ => exact List.Mem.head _
   | cons _ _ => exact List.Mem.head _
 
-private theorem header_mem_of_entry_path {u : LoopBlock} {p : List LoopBlock}
+theorem header_mem_of_entry_path {u : LoopBlock} {p : List LoopBlock}
     (hu : u ≠ .entry) (hp : ValidPath .entry u p) : .header ∈ p := by
   cases hp with
   | single _ => exact False.elim (hu rfl)
@@ -46159,7 +46662,7 @@ def eval2dSkewed {σ : Type} (F : Int → Int → Int → Int → σ → Int × 
   let (v2End, c2End) := F st.mid0 st.mid1 st.bjPrev a1 st.c2
   (updateArr st.outArr n v2End, c2End)
 
-private theorem evalRowUnskewed_prefix_stable {σ : Type}
+theorem evalRowUnskewed_prefix_stable {σ : Type}
     (F : Int → Int → Int → Int → σ → Int × σ)
     (prevRow b : Nat → Int) (aRow seed : Int) (c0 : σ) (k idx : Nat)
     (h : idx ≤ k) :
@@ -46168,7 +46671,7 @@ private theorem evalRowUnskewed_prefix_stable {σ : Type}
   have hne : idx ≠ k + 1 := by omega
   simp [evalRowUnskewed, updateArr, hne]
 
-private theorem evalRowUnskewed_mono_prefix {σ : Type}
+theorem evalRowUnskewed_mono_prefix {σ : Type}
     (F : Int → Int → Int → Int → σ → Int × σ)
     (prevRow b : Nat → Int) (aRow seed : Int) (c0 : σ) (m n idx : Nat)
     (hmn : m ≤ n) (hidx : idx ≤ m) :
@@ -46180,7 +46683,7 @@ private theorem evalRowUnskewed_mono_prefix {σ : Type}
     rw [evalRowUnskewed_prefix_stable F prevRow b aRow seed c0 k idx (Nat.le_trans hidx hmk)]
     exact ih
 
-private theorem skew_loop_invariant {σ : Type} (F : Int → Int → Int → Int → σ → Int × σ)
+theorem skew_loop_invariant {σ : Type} (F : Int → Int → Int → Int → σ → Int × σ)
     (row b : Nat → Int) (a0 a1 seed0 seed1 : Int) (c1_0 c2_0 : σ) (n m : Nat)
     (hmn : m + 1 ≤ n) :
     let midArr := (evalRowUnskewed F row b a0 seed0 c1_0 n).1
@@ -46359,6 +46862,33 @@ info: 'ZedVerify.FastLoop2dHeaderShift.neg_bounds_inner_excl_lt_2' does not depe
 #guard_msgs in
 #print axioms ZedVerify.FastLoop2dHeaderShift.neg_bounds_inner_excl_lt_2
 
+
+/--
+info: 'ZedVerify.FastLoop2dHeaderShift.validPath_start_mem' does not depend on any axioms
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FastLoop2dHeaderShift.validPath_start_mem
+/--
+info: 'ZedVerify.FastLoop2dHeaderShift.header_mem_of_entry_path' depends on axioms: [propext]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FastLoop2dHeaderShift.header_mem_of_entry_path
+/--
+info: 'ZedVerify.FastLoop2dHeaderShift.evalRowUnskewed_prefix_stable' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FastLoop2dHeaderShift.evalRowUnskewed_prefix_stable
+/--
+info: 'ZedVerify.FastLoop2dHeaderShift.evalRowUnskewed_mono_prefix' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FastLoop2dHeaderShift.evalRowUnskewed_mono_prefix
+/--
+info: 'ZedVerify.FastLoop2dHeaderShift.skew_loop_invariant' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.FastLoop2dHeaderShift.skew_loop_invariant
+
 end ZedVerify.FastLoop2dHeaderShift
 
 /- ============================================================================
@@ -46517,13 +47047,17 @@ theorem envAgree_extend_fresh {srcScope dstScope : Scope} {vm : ValMap}
     have hne : vm x ≠ fresh := Nat.ne_of_lt (hBelow (vm x) (hMap x hs))
     simp [updateMap, updateEnv, hxk, hne, hAgree x hs]
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.scopeBelow_mono' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.scopeBelow_mono
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.scopeBelow_mono
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.scopeBelow_add' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.scopeBelow_add
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.scopeBelow_add
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.mapInScope_extend' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.mapInScope_extend
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.mapInScope_extend
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.envAgree_extend_fresh' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.envAgree_extend_fresh
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.envAgree_extend_fresh
 mutual
   /-- Theorem 1a: `cloneNode` strictly advances the fresh `ValId` counter. -/
   theorem clone_next_gt_node (n : RvsdgNode) (vm : ValMap) (next : Nat) :
@@ -46554,9 +47088,11 @@ mutual
       omega
 end
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_next_gt_node' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_next_gt_node
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_next_gt_node
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_next_ge_block' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_next_ge_block
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_next_ge_block
 /-- Theorem 2: Arm-isolated `val_map` never leaks `Gamma` arm or `Theta` body bindings into outer `val_map`. -/
 theorem clone_node_outer_valmap_isolated (n : RvsdgNode) (vm : ValMap) (next x : Nat)
     (hx : x ≠ nodeOut n) : (cloneNode n vm next).2.1 x = vm x := by
@@ -46564,7 +47100,8 @@ theorem clone_node_outer_valmap_isolated (n : RvsdgNode) (vm : ValMap) (next x :
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_node_outer_valmap_isolated' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_node_outer_valmap_isolated
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_node_outer_valmap_isolated
 /-- Theorem 3: Cloned `Gamma` arms allocate strictly disjoint fresh `ValId` ranges (`[next, n1)` vs `[n1, n2)`). -/
 theorem clone_gamma_arms_disjoint_fresh (tp ep : Nat) (tBody eBody : RvsdgBlock) (vm : ValMap) (next : Nat) :
     let r1 := cloneBlock tBody (updateMap vm tp next) (next + 1)
@@ -46575,7 +47112,8 @@ theorem clone_gamma_arms_disjoint_fresh (tp ep : Nat) (tBody eBody : RvsdgBlock)
     ((cloneBlock tBody (updateMap vm tp next) (next + 1)).2.2 + 1)
   exact ⟨by omega, by omega⟩
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_gamma_arms_disjoint_fresh' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_gamma_arms_disjoint_fresh
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_gamma_arms_disjoint_fresh
 mutual
   /-- Theorem 4a: `cloneNode` preserves exact SSA dominance (`WellScopedNode`) across nested `Gamma`/`Theta`. -/
   theorem clone_preserves_wellscoped_node (n : RvsdgNode) (srcScope dstScope : Scope)
@@ -46633,11 +47171,13 @@ end
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_node' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_node
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_node
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_block' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_block
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_wellscoped_block
 mutual
   /-- Theorem 5a: `cloneNode` preserves every `@approx` / strict-IEEE tag in exact order. -/
   theorem clone_preserves_float_tags_node (n : RvsdgNode) (vm : ValMap) (next : Nat) :
@@ -46660,9 +47200,11 @@ mutual
       rw [clone_preserves_float_tags_node hd, clone_preserves_float_tags_block tl]
 end
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_node' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_node
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_node
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_block' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_block
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_float_tags_block
 mutual
   /-- Theorem 6a: Exact semantic preservation for `cloneNode` across nested `Gamma`, `Theta`, and fast-math ops. -/
   theorem clone_preserves_semantics_node (fuel : Nat) (n : RvsdgNode)
@@ -46751,15 +47293,18 @@ end
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_node' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_node
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_node
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_block' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_block
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_block
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_theta' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_theta
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_theta
 
 /-! ### 5. Prelude Fast-Math Wrapper & Eligibility Gate Preservation (`inline_small.rs`) -/
 inductive CalleeEligibility where | eligible (nodes : Nat) | recursive | impureOrSpecial | tooLarge deriving DecidableEq, Repr
@@ -46791,18 +47336,21 @@ theorem prelude_fast_math_wrapper_never_inlined
   rw [hWrap]; cases isRec <;> cases isBaseSpecial <;> cases callerCs <;> cases calleeCs <;>
     simp [classifyCallee, canInlineCall]
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.prelude_fast_math_wrapper_never_inlined' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.prelude_fast_math_wrapper_never_inlined
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.prelude_fast_math_wrapper_never_inlined
 /-- Theorem 8: Mismatched `@cryptosafe` boundaries are strictly rejected by `canInlineCall`. -/
 theorem cryptosafe_mismatch_never_inlined (callerCs calleeCs : Bool) (elig : CalleeEligibility)
     (hne : callerCs ≠ calleeCs) : canInlineCall callerCs calleeCs elig = false := by
   cases callerCs <;> cases calleeCs <;> simp_all [canInlineCall]
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined
 /-- Theorem 9: Nested `Theta` loops (`thetaDepth ≥ 1`) are rejected (`inline_small_theta.rs:48`). -/
 theorem nested_theta_rejected (d : Nat) (hd : d ≥ 1) : thetaNestingAllowed d = false := by
   simp only [thetaNestingAllowed, decide_eq_false_iff_not]; omega
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.nested_theta_rejected' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.nested_theta_rejected
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.nested_theta_rejected
 
 /-! ### 6. Negative Controls (Counterexamples Proving Soundness Fails if Preconditions Are Dropped) -/
 def cloneGammaSharedBug (cond tp tRes ep eRes : Nat) (tBody eBody : RvsdgBlock) (vm : ValMap) (next : Nat) : RvsdgNode :=
@@ -46829,25 +47377,29 @@ theorem neg_ctrl_shared_valmap_corrupts_gamma_ssa :
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.neg_ctrl_shared_valmap_corrupts_gamma_ssa' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_shared_valmap_corrupts_gamma_ssa
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_shared_valmap_corrupts_gamma_ssa
 /-- Theorem 11 (Negative Control 2): Dropping/downgrading `.strictIEEE` to `.approxFastMath` breaks semantics. -/
 theorem neg_ctrl_dropped_float_mode_breaks_ieee_semantics :
     evalFastMath .strictIEEE 7 ≠ evalFastMath .approxFastMath 7 ∧
     evalOp (.fma .strictIEEE) 3 4 ≠ evalOp (.fma .approxFastMath) 3 4 := by decide
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_float_mode_breaks_ieee_semantics' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_float_mode_breaks_ieee_semantics
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_float_mode_breaks_ieee_semantics
 /-- Theorem 12 (Negative Control 3): Omitting `isPreludeFastMathWrapper` from `special` allows inlining a math wrapper. -/
 theorem neg_ctrl_dropped_prelude_wrapper_guard_inlines_math :
     isPreludeFastMathWrapper true false true 0x3 = true ∧
     canInlineCall false false (classifyCallee false false false 4 0 0 48 4 1) = true ∧
     canInlineCall false false (classifyCallee false false true 4 0 0 48 4 1) = false := by decide
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_prelude_wrapper_guard_inlines_math' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_prelude_wrapper_guard_inlines_math
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_prelude_wrapper_guard_inlines_math
 /-- Theorem 13 (Negative Control 4): Dropping the `@cryptosafe` parity check allows cross-boundary inlining. -/
 theorem neg_ctrl_dropped_cryptosafe_guard_allows_mismatch :
     canInlineCall true false (.eligible 4) = false ∧ canInlineCall true true (.eligible 4) = true := by decide
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_cryptosafe_guard_allows_mismatch' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_cryptosafe_guard_allows_mismatch
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_dropped_cryptosafe_guard_allows_mismatch
 /-- Theorem 14 (Negative Control 5): Dropping `ScopeBelow dstScope next` (non-fresh allocator) clobbers live SSA bindings. -/
 theorem neg_ctrl_non_fresh_allocator_clobbers_live_ssa :
     let srcBlock := RvsdgBlock.cons (.const 99 5) (.cons (.binOp .add 0 5 6) .nil)
@@ -46857,7 +47409,8 @@ theorem neg_ctrl_non_fresh_allocator_clobbers_live_ssa :
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.neg_ctrl_non_fresh_allocator_clobbers_live_ssa' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_non_fresh_allocator_clobbers_live_ssa
+#guard_msgs in
+#print axioms ZedVerify.InlineSmallGammaFastmath.neg_ctrl_non_fresh_allocator_clobbers_live_ssa
 
 end ZedVerify.InlineSmallGammaFastmath
 
@@ -47053,14 +47606,16 @@ theorem pack_unpack_roundtrip (xs : List Int) (hlen : xs.length ≤ 4) :
   | _ :: _ :: _ :: _ :: _ :: _ => simp at hlen
 
 /-- info: 'ZedVerify.SmallArraySroaSound.pack_unpack_roundtrip' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.pack_unpack_roundtrip
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.pack_unpack_roundtrip
 
 /-- Theorem 2: `ArrayLen` fold on SROA lanes equals `heapArrayLen` exactly. -/
 theorem sroa_len_equiv (xs : List Int) :
     sroaLen (packLanes xs) = heapArrayLen (heapArrayMake xs) := rfl
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_len_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_len_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_len_equiv
 
 /-- Theorem 3: Constant-index `ArrayGet` on SROA lanes equals `heapArrayGet` for all `c : Nat`. -/
 theorem sroa_get_const_equiv (xs : List Int) (hlen : xs.length ≤ 4) (c : Nat) :
@@ -47079,7 +47634,8 @@ theorem sroa_get_const_equiv (xs : List Int) (hlen : xs.length ≤ 4) (c : Nat) 
   | _ :: _ :: _ :: _ :: _ :: _ => simp at hlen
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_get_const_equiv' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_get_const_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_get_const_equiv
 
 /-- Theorem 4: Dynamic-index `ArrayGet` on SROA lanes equals `heapArrayGet` for all `idx : Int`. -/
 theorem sroa_get_dyn_equiv (xs : List Int) (hlen : xs.length ≤ 4) (idx : Int) :
@@ -47093,7 +47649,8 @@ theorem sroa_get_dyn_equiv (xs : List Int) (hlen : xs.length ≤ 4) (idx : Int) 
     exact sroa_get_const_equiv xs hlen idx.toNat
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_get_dyn_equiv' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_get_dyn_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_get_dyn_equiv
 
 /-- Theorem 5: `ArraySet` preserves `LanesBisim` and agrees on `#outOfBounds` vs `ok` with `0` allocs. -/
 theorem sroa_set_bisim (r : SroaLanes) (h : HeapArray) (hb : LanesBisim r h) (idx v : Int) :
@@ -47127,7 +47684,8 @@ theorem sroa_set_bisim (r : SroaLanes) (h : HeapArray) (hb : LanesBisim r h) (id
     · left; simp [sroaSet, heapArraySet, packLanes, hneg, hlt]
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_set_bisim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_set_bisim
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_set_bisim
 
 /-- Theorem 6: `ElseHandle { ArrayGet(arr, idx) }` on SROA lanes matches heap semantics for all `idx`. -/
 theorem sroa_else_handle_get_equiv (xs : List Int) (hlen : xs.length ≤ 4) (idx fb : Int) :
@@ -47136,7 +47694,8 @@ theorem sroa_else_handle_get_equiv (xs : List Int) (hlen : xs.length ≤ 4) (idx
   rw [sroa_get_dyn_equiv xs hlen idx]
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_else_handle_get_equiv' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_else_handle_get_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_else_handle_get_equiv
 
 /-- Theorem 7: When `idx` is out of bounds (`idx < 0 ∨ len ≤ idx`), `ElseHandle` returns `fb`. -/
 theorem sroa_else_handle_oob_propagates (xs : List Int) (hlen : xs.length ≤ 4) (idx fb : Int)
@@ -47151,7 +47710,8 @@ theorem sroa_else_handle_oob_propagates (xs : List Int) (hlen : xs.length ≤ 4)
       simp [heapArrayGet, heapArrayMake, elseHandle, hneg, hnone]
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_else_handle_oob_propagates' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_else_handle_oob_propagates
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_else_handle_oob_propagates
 
 /-- Theorem 8: Single-step simulation for every `ArrayOp`, preserving `LanesBisim` and `allocs = 0`. -/
 theorem sroa_step_bisim (r : SroaLanes) (h : HeapArray) (hb : LanesBisim r h) (op : ArrayOp) :
@@ -47186,7 +47746,8 @@ theorem sroa_step_bisim (r : SroaLanes) (h : HeapArray) (hb : LanesBisim r h) (o
       exact ⟨rfl, ⟨hlen', rfl⟩, ha'⟩
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_step_bisim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_step_bisim
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_step_bisim
 
 /-- Theorem 9: Full trace observational equivalence across arbitrary `ArrayOp` programs with `0` allocs. -/
 theorem sroa_trace_observational_equiv (xs : List Int) (hlen : xs.length ≤ 4) (ops : List ArrayOp) :
@@ -47213,7 +47774,8 @@ info: 'ZedVerify.SmallArraySroaSound.sroa_trace_observational_equiv' depends on 
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_trace_observational_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_trace_observational_equiv
 
 /-- Theorem 10: Counted `0..k` `Theta` loop unrolling (`k ≤ 4`) over `ElseHandle { ArrayGet }` is exact. -/
 theorem sroa_counted_theta_unroll_equiv (f : Int → Int → Int) (init fb : Int)
@@ -47224,7 +47786,8 @@ theorem sroa_counted_theta_unroll_equiv (f : Int → Int → Int) (init fb : Int
   | _ :: _ :: _ :: _ :: _ :: _ => simp at hlen
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_counted_theta_unroll_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_counted_theta_unroll_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_counted_theta_unroll_equiv
 
 /-- Theorem 11: Unrolling `ArrayConcat(acc, ArrayMake(e_0..e_{k-1}))` into chained `ArrayPush` is exact. -/
 theorem sroa_concat_push_equiv (acc xs : List Int) (hlen : xs.length ≤ 4) :
@@ -47237,7 +47800,8 @@ theorem sroa_concat_push_equiv (acc xs : List Int) (hlen : xs.length ≤ 4) :
   | _ :: _ :: _ :: _ :: _ :: _ => simp at hlen
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_concat_push_equiv' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_concat_push_equiv
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_concat_push_equiv
 
 /-- Theorem 12: Escape fence, `@cryptosafe`, uniqueness, length cap (`≤ 4`), and repr gate reject unsound SROA. -/
 theorem sroa_escape_fence_rejects (g : SroaFence)
@@ -47252,7 +47816,8 @@ theorem sroa_escape_fence_rejects (g : SroaFence)
   · simp [hrepr]
 
 /-- info: 'ZedVerify.SmallArraySroaSound.sroa_escape_fence_rejects' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.sroa_escape_fence_rejects
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.sroa_escape_fence_rejects
 
 -- ============================================================================
 -- Negative Controls (Counterexamples when key preconditions are dropped)
@@ -47268,7 +47833,8 @@ theorem neg_escape_mutation_diverges :
   simp [sroaSet, packLanes, unpackLanes, heapArrayMake]
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_escape_mutation_diverges' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_escape_mutation_diverges
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_escape_mutation_diverges
 
 /-- Theorem 14 (Negative Control 2 — Dropped `#outOfBounds` on `ArrayGet`): Breaks `ElseHandle` fallback. -/
 theorem neg_dropped_oob_get_diverges :
@@ -47278,7 +47844,8 @@ theorem neg_dropped_oob_get_diverges :
   decide
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_dropped_oob_get_diverges' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_dropped_oob_get_diverges
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_dropped_oob_get_diverges
 
 /-- Theorem 15 (Negative Control 3 — Dropped `#outOfBounds` on `ArraySet`): Silently ignoring OOB diverges. -/
 theorem neg_dropped_oob_set_diverges :
@@ -47287,7 +47854,8 @@ theorem neg_dropped_oob_set_diverges :
   decide
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_dropped_oob_set_diverges' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_dropped_oob_set_diverges
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_dropped_oob_set_diverges
 
 /-- Theorem 16 (Negative Control 4 — Dropped uniqueness `rc = 1`): In-place mutation corrupts shared alias. -/
 theorem neg_shared_alias_inplace_corrupts :
@@ -47297,7 +47865,8 @@ theorem neg_shared_alias_inplace_corrupts :
   decide
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_shared_alias_inplace_corrupts' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_shared_alias_inplace_corrupts
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_shared_alias_inplace_corrupts
 
 /-- Theorem 17 (Negative Control 5 — Dropped `@cryptosafe` guard): Permits SROA inside `@cryptosafe`. -/
 theorem neg_cryptosafe_guard_dropped_unsound :
@@ -47307,7 +47876,8 @@ theorem neg_cryptosafe_guard_dropped_unsound :
   decide
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_cryptosafe_guard_dropped_unsound' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_cryptosafe_guard_dropped_unsound
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_cryptosafe_guard_dropped_unsound
 
 /-- Theorem 18 (Negative Control 6 — Dropped `len ≤ 4` cap): Packing 5 elements into 4 lanes truncates. -/
 theorem neg_len_over_cap_truncates :
@@ -47315,7 +47885,8 @@ theorem neg_len_over_cap_truncates :
   decide
 
 /-- info: 'ZedVerify.SmallArraySroaSound.neg_len_over_cap_truncates' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SmallArraySroaSound.neg_len_over_cap_truncates
+#guard_msgs in
+#print axioms ZedVerify.SmallArraySroaSound.neg_len_over_cap_truncates
 
 end ZedVerify.SmallArraySroaSound
 
@@ -47397,7 +47968,8 @@ theorem slp_f64x2_binop_bit_exact (ops : IeeeF64Ops) (op : StrictArithOp) (a b :
     (evalVec2Op ops op a b).l0 = evalScalarOp ops op a.l0 b.l0 ∧
     (evalVec2Op ops op a b).l1 = evalScalarOp ops op a.l1 b.l1 := ⟨rfl, rfl⟩
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.slp_f64x2_binop_bit_exact' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_f64x2_binop_bit_exact
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_f64x2_binop_bit_exact
 
 /-- Theorem 2: 4-wide `f64x4` `fadd`/`fsub`/`fmul` is bit-exact with four scalar IEEE-754 ops. -/
 theorem slp_f64x4_binop_bit_exact (ops : IeeeF64Ops) (op : StrictArithOp) (a b : Vec4) :
@@ -47406,14 +47978,16 @@ theorem slp_f64x4_binop_bit_exact (ops : IeeeF64Ops) (op : StrictArithOp) (a b :
     (evalVec4Op ops op a b).l2 = evalScalarOp ops op a.l2 b.l2 ∧
     (evalVec4Op ops op a b).l3 = evalScalarOp ops op a.l3 b.l3 := ⟨rfl, rfl, rfl, rfl⟩
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.slp_f64x4_binop_bit_exact' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_f64x4_binop_bit_exact
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_f64x4_binop_bit_exact
 
 /-- Theorem 3: Without `@approx`, 2-wide `f64x2` `a * b + c` prohibits FMA contraction. -/
 theorem slp_strict_mul_add_no_fma_f64x2 (ops : IeeeF64Ops) (a b c : Vec2) :
     evalMulAddVec2 ops false a b c =
       { l0 := evalMulAddScalar ops a.l0 b.l0 c.l0, l1 := evalMulAddScalar ops a.l1 b.l1 c.l1 } := rfl
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x2' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x2
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x2
 
 /-- Theorem 4: Without `@approx`, 4-wide `f64x4` `a * b + c` prohibits FMA contraction. -/
 theorem slp_strict_mul_add_no_fma_f64x4 (ops : IeeeF64Ops) (a b c : Vec4) :
@@ -47421,7 +47995,8 @@ theorem slp_strict_mul_add_no_fma_f64x4 (ops : IeeeF64Ops) (a b c : Vec4) :
       { l0 := evalMulAddScalar ops a.l0 b.l0 c.l0, l1 := evalMulAddScalar ops a.l1 b.l1 c.l1
         l2 := evalMulAddScalar ops a.l2 b.l2 c.l2, l3 := evalMulAddScalar ops a.l3 b.l3 c.l3 } := rfl
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x4' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x4
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.slp_strict_mul_add_no_fma_f64x4
 
 -- Section 2: Contiguous FlatF64 VecLoad & ElseHandle Bounds-Check Hoisting
 
@@ -47475,10 +48050,10 @@ def vecLoad4Guarded (arr : FlatF64Array) (idx0 : Int)
     let (v3, r3) := scalarElseGet arr (idx0 + 3) fb3
     ({ l0 := v0, l1 := v1, l2 := v2, l3 := v3 }, r0 ++ r1 ++ r2 ++ r3)
 
-private theorem toNat_add_of_nonneg (idx0 : Int) (k : Nat) (h : 0 ≤ idx0) :
+theorem toNat_add_of_nonneg (idx0 : Int) (k : Nat) (h : 0 ≤ idx0) :
     (idx0 + (k : Int)).toNat = idx0.toNat + k := by omega
 
-private theorem scalarElseGet_reads_in_bounds (arr : FlatF64Array) (idx : Int) (fb : F64Bits) :
+theorem scalarElseGet_reads_in_bounds (arr : FlatF64Array) (idx : Int) (fb : F64Bits) :
     ∀ r ∈ (scalarElseGet arr idx fb).2, r < arr.data.length := by
   unfold scalarElseGet; split
   · rename_i h
@@ -47496,7 +48071,8 @@ theorem hoisted_guard_implies_all_lanes_in_bounds (arr : FlatF64Array) (idx0 : I
   refine ⟨htag, hnn, ?_⟩
   intro k hk; rw [toNat_add_of_nonneg idx0 k hnn]; omega
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.hoisted_guard_implies_all_lanes_in_bounds' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.hoisted_guard_implies_all_lanes_in_bounds
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.hoisted_guard_implies_all_lanes_in_bounds
 
 /-- Theorem 6: Guarded 2-wide `VecLoad` never reads past `arr.data.length` on any path. -/
 theorem vec_load2_guarded_never_reads_oob (arr : FlatF64Array) (idx0 : Int) (fb0 fb1 : F64Bits) :
@@ -47511,7 +48087,8 @@ theorem vec_load2_guarded_never_reads_oob (arr : FlatF64Array) (idx0 : Int) (fb0
     · exact scalarElseGet_reads_in_bounds arr idx0 fb0 r h0
     · exact scalarElseGet_reads_in_bounds arr (idx0 + 1) fb1 r h1
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_never_reads_oob' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_never_reads_oob
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_never_reads_oob
 
 /-- Theorem 7: Guarded 4-wide `VecLoad` never reads past `arr.data.length` on any path. -/
 theorem vec_load4_guarded_never_reads_oob (arr : FlatF64Array) (idx0 : Int)
@@ -47529,7 +48106,8 @@ theorem vec_load4_guarded_never_reads_oob (arr : FlatF64Array) (idx0 : Int)
     · exact scalarElseGet_reads_in_bounds arr (idx0 + 2) fb2 r h2
     · exact scalarElseGet_reads_in_bounds arr (idx0 + 3) fb3 r h3
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_never_reads_oob' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_never_reads_oob
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_never_reads_oob
 
 /-- Theorem 8: Guarded 2-wide `VecLoad` preserves exact `#outOfBounds` / `ElseHandle` semantics. -/
 theorem vec_load2_guarded_else_handle_exact (arr : FlatF64Array) (idx0 : Int) (fb0 fb1 : F64Bits) :
@@ -47546,7 +48124,8 @@ theorem vec_load2_guarded_else_handle_exact (arr : FlatF64Array) (idx0 : Int) (f
     simp [scalarElseGet, htag, hnn, h0, h1nn, h1to, h1]
   · rfl
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_else_handle_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_else_handle_exact
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load2_guarded_else_handle_exact
 
 /-- Theorem 9: Guarded 4-wide `VecLoad` preserves exact `#outOfBounds` / `ElseHandle` semantics. -/
 theorem vec_load4_guarded_else_handle_exact (arr : FlatF64Array) (idx0 : Int)
@@ -47571,7 +48150,8 @@ theorem vec_load4_guarded_else_handle_exact (arr : FlatF64Array) (idx0 : Int)
     simp [scalarElseGet, htag, hnn, h0, h1nn, h2nn, h3nn, h1to, h2to, h3to, h1, h2, h3]
   · rfl
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_else_handle_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_else_handle_exact
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_load4_guarded_else_handle_exact
 
 /-- Theorem 10: Cranelift's unsigned `u64BoundsGuard2` implies `idx0 + 2 <= len` without wraparound. -/
 theorem u64_bounds_guard2_implies_nat_bounds (idx0 len : UInt64)
@@ -47587,7 +48167,8 @@ theorem u64_bounds_guard2_implies_nat_bounds (idx0 len : UInt64)
   have hno_wrap : idx0.toNat + 1 < UInt64.size := by omega
   rw [Nat.mod_eq_of_lt hno_wrap] at hadd; omega
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.u64_bounds_guard2_implies_nat_bounds' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.u64_bounds_guard2_implies_nat_bounds
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.u64_bounds_guard2_implies_nat_bounds
 
 -- Section 3: VecLoad-Seeded Chain & Unique (rc == 1) VecStore Soundness
 
@@ -47626,7 +48207,8 @@ theorem seeded_vecload_mul_add_f64x2_bit_exact (ops : IeeeF64Ops)
   rw [vec_load2_guarded_else_handle_exact cArr idx0 fbC0 fbC1]
   rfl
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.seeded_vecload_mul_add_f64x2_bit_exact' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.seeded_vecload_mul_add_f64x2_bit_exact
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.seeded_vecload_mul_add_f64x2_bit_exact
 
 /-- Theorem 12: When `rc == 1` and bounds pass, `vecStore2Guarded` equals two sequential `List.set` updates. -/
 theorem vec_store2_unique_matches_scalar_sets (arr : FlatF64Array) (idx0 : Int) (v : Vec2)
@@ -47639,7 +48221,8 @@ info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_store2_unique_matches_scalar_sets' depe
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_store2_unique_matches_scalar_sets
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.vec_store2_unique_matches_scalar_sets
 
 -- Section 4: @cryptosafe Non-Interference Guard Soundness
 
@@ -47677,7 +48260,8 @@ theorem cryptosafe_blocks_float_and_mem_slp (k : SlpNodeKind) :
     slpAdmit true k = true → k = .i64BitXor := by
   cases k <;> simp [slpAdmit]
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_blocks_float_and_mem_slp' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_blocks_float_and_mem_slp
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_blocks_float_and_mem_slp
 
 /-- Theorem 14: Under `@cryptosafe`, the lowered trace is strictly independent of secret conditions. -/
 theorem cryptosafe_trace_noninterference (k : SlpNodeKind) (s1 s2 : Bool) (pubSlots : List Nat) :
@@ -47686,7 +48270,8 @@ theorem cryptosafe_trace_noninterference (k : SlpNodeKind) (s1 s2 : Bool) (pubSl
     (lowerRegionTrace true k s1 pubSlots).floatSimdOps = 0 := by
   cases k <;> simp [lowerRegionTrace, slpAdmit]
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_trace_noninterference' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_trace_noninterference
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.cryptosafe_trace_noninterference
 
 -- Section 5: Negative Controls (Dropping Any Precondition Breaks Soundness)
 
@@ -47704,7 +48289,8 @@ theorem neg_ctrl_fma_contraction_diverges_ieee64 :
     let fmaRes := a * b + c
     strictRes = 0 ∧ fmaRes = -1 ∧ strictRes ≠ fmaRes := by decide
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_fma_contraction_diverges_ieee64' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_fma_contraction_diverges_ieee64
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_fma_contraction_diverges_ieee64
 
 /-- Negative Control 1b: Enabling `@approx` FMA contraction on `Vec2` violates strict IEEE-754 equivalence. -/
 theorem neg_ctrl_approx_fma_violates_strict_vec2 :
@@ -47716,7 +48302,8 @@ theorem neg_ctrl_approx_fma_violates_strict_vec2 :
   let v : Vec2 := { l0 := 0, l1 := 0 }
   refine ⟨ops, v, v, v, ?_⟩; decide
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_approx_fma_violates_strict_vec2' does not depend on any axioms -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_approx_fma_violates_strict_vec2
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_approx_fma_violates_strict_vec2
 
 /-- Unguarded speculative 2-wide load that omits the contiguous bounds check. -/
 def unguardedSpeculativeVecLoad2 (idx0 : Nat) : List Nat := [idx0, idx0 + 1]
@@ -47735,13 +48322,15 @@ info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_unguarded_vecload_reads_oob' depen
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_unguarded_vecload_reads_oob
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_unguarded_vecload_reads_oob
 
 /-- Negative Control 3: Dropping `@cryptosafe` leaks distinct branch traces on a secret condition. -/
 theorem neg_ctrl_dropped_cryptosafe_leaks_trace :
     lowerRegionTrace false .vecLoad true [0] ≠ lowerRegionTrace false .vecLoad false [0] := by decide
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_cryptosafe_leaks_trace' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_cryptosafe_leaks_trace
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_cryptosafe_leaks_trace
 
 /-- Negative Control 4: Dropping `rc == 1` uniqueness on `VecStore` mutates a shared alias (`rc = 2`). -/
 theorem neg_ctrl_dropped_unique_corrupts_alias :
@@ -47749,7 +48338,8 @@ theorem neg_ctrl_dropped_unique_corrupts_alias :
     let unguardedInPlace := (shared.data.set 0 9).set 1 8
     unguardedInPlace.getD 0 0 ≠ shared.data.getD 0 0 := by decide
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_unique_corrupts_alias' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_unique_corrupts_alias
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_dropped_unique_corrupts_alias
 
 /-- Negative Control 5: Dropping `has_intervening_mem_write = false` reads stale value `20` instead of `99`. -/
 theorem neg_ctrl_intervening_store_breaks_hoisted_load :
@@ -47760,7 +48350,20 @@ theorem neg_ctrl_intervening_store_breaks_hoisted_load :
     let hoistedVec : Vec2 := { l0 := arr0.getD 0 0, l1 := arr0.getD 1 0 }
     hoistedVec ≠ { l0 := scalarLane0, l1 := scalarLane1 } := by decide
 /-- info: 'ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_intervening_store_breaks_hoisted_load' depends on axioms: [propext] -/
-#guard_msgs in #print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_intervening_store_breaks_hoisted_load
+#guard_msgs in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.neg_ctrl_intervening_store_breaks_hoisted_load
+
+
+/--
+info: 'ZedVerify.SsaSlpStrictIeeeF64.toNat_add_of_nonneg' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.toNat_add_of_nonneg
+/--
+info: 'ZedVerify.SsaSlpStrictIeeeF64.scalarElseGet_reads_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SsaSlpStrictIeeeF64.scalarElseGet_reads_in_bounds
 
 end ZedVerify.SsaSlpStrictIeeeF64
 
@@ -47793,7 +48396,8 @@ theorem carrier_kind_tag_injective (a b : CarrierKind) (h : a.tag = b.tag) : a =
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.carrier_kind_tag_injective' depends on axioms: [propext]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.carrier_kind_tag_injective
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.carrier_kind_tag_injective
 def sliceList {α : Type} (xs : List α) (lo hi : Nat) : List α := (xs.drop lo).take (hi - lo)
 /-- Theorem 2 (Law M5a — Nested Slice Collapse): `Slice(Slice(xs,a,b),c,d) = Slice(xs,a+c,min(a+d)b)`. -/
 theorem law_m5_nested_slice_collapse {α : Type} (xs : List α) (a b c d : Nat) :
@@ -47804,14 +48408,16 @@ theorem law_m5_nested_slice_collapse {α : Type} (xs : List α) (a b c d : Nat) 
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m5_nested_slice_collapse' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_nested_slice_collapse
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_nested_slice_collapse
 /-- Theorem 3 (Law M5b — Concat Length Folding): `Len(Concat(a, b)) = Len(a) + Len(b)`. -/
 theorem law_m5_concat_len_fold {α : Type} (a b : List α) :
     (a ++ b).length = a.length + b.length := List.length_append
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m5_concat_len_fold' depends on axioms: [propext]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_concat_len_fold
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_concat_len_fold
 def guardedSliceGet {α : Type} (xs : List α) (lo hi i : Nat) : Option α :=
   if i < hi - lo then xs[lo + i]? else none
 
@@ -47822,7 +48428,8 @@ theorem law_m5_indexed_slice_project {α : Type} (xs : List α) (lo hi i : Nat) 
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m5_indexed_slice_project' depends on axioms: [propext]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_indexed_slice_project
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_indexed_slice_project
 def fusedCarrierFold {α β γ : Type} (step : γ → β → γ) (init : γ) (f : α → Option β) : List α → γ
   | [] => init
   | x :: xs => match f x with
@@ -47843,7 +48450,8 @@ theorem law_m5_carrier_deforest_sound {α β γ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m5_carrier_deforest_sound' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_carrier_deforest_sound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m5_carrier_deforest_sound
 
 /-! ## 2. Push-Automaton Codec Composition (Law M6) with `#err` / `#eof` & `0 B` Buffer -/
 
@@ -47884,7 +48492,8 @@ theorem runAuto_append {S α β : Type} (A : PushAuto S α β) (s : S) (xs ys : 
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.runAuto_append' depends on axioms: [propext]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.runAuto_append
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.runAuto_append
 /-- Theorem 7: An infallible push-automaton never produces an early-exit atom. -/
 theorem runAuto_infallible_no_exit {S α β : Type} (A : PushAuto S α β)
     (hInf : A.Infallible) (s : S) (xs : List α) : (runAuto A s xs).2.2 = none := by
@@ -47894,7 +48503,8 @@ theorem runAuto_infallible_no_exit {S α β : Type} (A : PushAuto S α β)
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.runAuto_infallible_no_exit' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.runAuto_infallible_no_exit
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.runAuto_infallible_no_exit
 def fuseProduct {S1 S2 α β γ : Type}
     (A : PushAuto S1 α β) (B : PushAuto S2 β γ) : PushAuto (S1 × S2) α γ where
   step st x := match A.step st.1 x with
@@ -47937,7 +48547,8 @@ theorem law_m6_zero_intermediate_buffer {S1 S2 α β γ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m6_zero_intermediate_buffer' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_zero_intermediate_buffer
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_zero_intermediate_buffer
 /-- Theorem 9 (Law M6 — Infallible Upstream Semantics Preservation):
     Fused product matches materialized execution on downstream state, output, and `#err`/`#eof`. -/
 theorem law_m6_infallible_upstream_exact {S1 S2 α β γ : Type}
@@ -47965,7 +48576,8 @@ theorem law_m6_infallible_upstream_exact {S1 S2 α β γ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_upstream_exact' depends on axioms: [propext, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_upstream_exact
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_upstream_exact
 /-- Theorem 10 (Law M6 — Infallible Downstream Semantics Preservation):
     When upstream `A` may exit with `#err`/`#eof` and downstream `B` is infallible,
     `runFused A B` preserves exact observable output and exit atom. -/
@@ -48011,7 +48623,8 @@ theorem law_m6_infallible_downstream_exact {S1 S2 α β γ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_downstream_exact' depends on axioms: [propext, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_downstream_exact
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_infallible_downstream_exact
 /-- Theorem 11 (Law M6 — 3-Stage Encode/Transform/Decode Fusion):
     Fusing `(A ▷ B) ▷ C` matches two materialized buffers with `0 B` intermediate allocation. -/
 theorem law_m6_three_stage_pipeline_exact {S1 S2 S3 α β γ δ : Type}
@@ -48043,7 +48656,8 @@ theorem law_m6_three_stage_pipeline_exact {S1 S2 S3 α β γ δ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.law_m6_three_stage_pipeline_exact' depends on axioms: [propext, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_three_stage_pipeline_exact
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.law_m6_three_stage_pipeline_exact
 
 /-! ## 3. Fail-Closed Soundness of `verify_carrier_codec_cert` -/
 
@@ -48102,7 +48716,8 @@ theorem guardErr_ok {ε α : Type} {cond : Bool} {e : ε} {k : Outcome ε α} {v
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.guardErr_ok' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.guardErr_ok
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.guardErr_ok
 def verifyCarrierCodecCert (ctx : VerifyCtx) (c : CarrierCodecCert) :
     Outcome CertError ProofArtifact :=
   guardErr (!ctx.preZirValid || !ctx.postZirValid) .invalidZir <|
@@ -48153,7 +48768,8 @@ info: 'ZedVerify.Ump8CarrierCodecFuse.verify_carrier_codec_cert_sound' depends o
  Classical.choice,
  Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.verify_carrier_codec_cert_sound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.verify_carrier_codec_cert_sound
 /-- Theorem 13 (Certified Pipeline Equivalence):
     Acceptance implies exact `#err`/`#eof` order preservation and `0 B` push-automaton equivalence. -/
 theorem verify_cert_implies_equiv {S1 S2 α β γ : Type}
@@ -48171,7 +48787,8 @@ theorem verify_cert_implies_equiv {S1 S2 α β γ : Type}
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.verify_cert_implies_equiv' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.verify_cert_implies_equiv
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.verify_cert_implies_equiv
 
 /-! ## 4. Negative Controls (Counterexamples When Preconditions Are Dropped) -/
 
@@ -48188,7 +48805,8 @@ theorem neg_impure_side_effect_unsound :
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_impure_side_effect_unsound' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_impure_side_effect_unsound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_impure_side_effect_unsound
 /-- Theorem 15 (Negative Control 2 — Non-Linear / Escaping Consumer Unsoundness): `0 ≠ 3` buffer len. -/
 theorem neg_nonlinear_escaping_consumer_unsound :
     (runFused effectAuto effectAuto 0 0 [10, 20, 30]).interBufBytes ≠
@@ -48196,7 +48814,8 @@ theorem neg_nonlinear_escaping_consumer_unsound :
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_nonlinear_escaping_consumer_unsound' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_nonlinear_escaping_consumer_unsound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_nonlinear_escaping_consumer_unsound
 /-- Theorem 16 (Negative Control 3 — Error-Reordering Stages Unsoundness): `#err 2 ≠ #err 1`. -/
 theorem neg_error_reordering_unsound :
     (runFused failOnOneAuto failOnZeroAuto () () [0, 1]).observable ≠
@@ -48204,14 +48823,16 @@ theorem neg_error_reordering_unsound :
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_error_reordering_unsound' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_error_reordering_unsound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_error_reordering_unsound
 /-- Theorem 17 (Negative Control 4 — Dropping Bounds Guard on Slice Projection): `none ≠ some 30`. -/
 theorem neg_bounds_drop_unsound :
     (sliceList [10, 20, 30] 1 2)[1]? ≠ ([10, 20, 30] : List Nat)[1 + 1]? := by decide
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_bounds_drop_unsound' depends on axioms: [propext]
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_bounds_drop_unsound
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_bounds_drop_unsound
 def validCtx : VerifyCtx := {
   preZirValid := true, postZirValid := true, actualPreHash := 101, actualPostHash := 202,
   hasCryptosafeFunc := false, linearNonEscaping := true, pureStages := true, acyclicDag := true,
@@ -48234,7 +48855,8 @@ theorem neg_cert_rejects_cryptosafe_and_error_reorder :
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_cryptosafe_and_error_reorder' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_cryptosafe_and_error_reorder
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_cryptosafe_and_error_reorder
 /-- Theorem 19 (Negative Control 6 — Verifier Rejects Linearity, Purity, Cycle & `@fuel` Violations). -/
 theorem neg_cert_rejects_structural_violations :
     verifyCarrierCodecCert { validCtx with linearNonEscaping := false } validCert =
@@ -48248,6 +48870,1403 @@ theorem neg_cert_rejects_structural_violations :
 /--
 info: 'ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_structural_violations' does not depend on any axioms
 -/
-#guard_msgs in #print axioms ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_structural_violations
+#guard_msgs in
+#print axioms ZedVerify.Ump8CarrierCodecFuse.neg_cert_rejects_structural_violations
 
 end ZedVerify.Ump8CarrierCodecFuse
+
+/-
+  ZedVerify.SentinelRestitutionSound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
+  for Zed's explicit `@sentinel` failure-handling discipline (`crates/zed-check/src/sentinel_lint.rs`,
+  `design/04-type-system-and-verification/03-checking-and-narrowing.md` §4) and its
+  erasure-transparent integration with `OutcomeDisjointRestitution` (`crates/zed-zir/src/rc_restitute_else.rs`):
+  1. Carrier & refined-domain partition: `isDisjointFailureAtom` vs `leafOverlapsOk` are
+     mutually exclusive; same-carrier refined domains (e.g. `int[10..=30]` vs `-1`) still
+     register as overlapping.
+  2. Return-leaf spine lint (`lintArmBody`):
+     - Disjoint domain-atom rewrites emit 0 warnings unannotated and `W_REDUNDANT_SENTINEL`
+       when annotated with `@sentinel`.
+     - Covered in-domain `@sentinel` leaves (per-leaf or enclosing conditional/block) emit 0 warnings.
+     - Any live uncovered leaf overlapping `T_ok` is guaranteed to emit `W_SILENT_SENTINEL`
+       (no silent in-domain swallowing).
+  3. Degenerate identity-unwrap `match` anti-bypass (`checkMatchSentinel`) catches unannotated
+     overlapping leaves while excluding non-degenerate transforming `match`es.
+  4. Fail-closed placement tracker (`SentinelTracker`): every `@sentinel` outside a legal
+     failure-handler return position emits hard error `E_MISPLACED_SENTINEL`.
+  5. Zero-cost `@sentinel` erasure parity and `OutcomeDisjointRestitution` bridge:
+     - `@sentinel` erases identically at runtime with 0 behavioral delta and preserves `rc = 1`
+       in-place reuse / untouched-tag restitution (`SlotState.live v 1`, net RC delta = 0).
+     - Disjoint domain-atom rewrites cleanly separate failure values from `T_ok` while
+       preserving balanced ownership (`rc = 0` after error-arm drop, `rc = 1` on `Ok`).
+  6. Fail-closed negative controls for all lint rules and non-untouched restitution UAF.
+
+  All proofs use Lean 4 core only (`lean --trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.SentinelRestitutionSound
+
+/-! ## Section 1: Type Carrier / Atom Model (`is_disjoint_failure_atom` & `leaf_overlaps_ok`) -/
+
+/-- Semantic type summary tracking non-atom runtime carrier bitmask, atom tag set,
+    and refined non-atom value set (optional finite `[lo, hi]` interval for `int` subdomains). -/
+structure Ty where
+  /-- Non-atom carrier bitmask (bit 0 = int, bit 1 = bool, bit 2 = str, bit 3 = arr, ...). -/
+  nonAtomCarriers : Nat
+  /-- Failure/domain atom tag IDs present in this type. -/
+  atoms           : List Nat
+  /-- Optional closed integer subdomain `[lo, hi]` when narrowed (e.g. `[10..=30]` or `[-1..=-1]`). -/
+  intInterval     : Option (Int × Int) := none
+  deriving DecidableEq, Repr
+
+/-- Empty bottom type `Never`. -/
+def Ty.never : Ty := { nonAtomCarriers := 0, atoms := [], intInterval := none }
+
+/-- Non-empty pure failure-atom type `#tag`. -/
+def Ty.atom (tag : Nat) : Ty := { nonAtomCarriers := 0, atoms := [tag], intInterval := none }
+
+/-- Unrefined `int` type (carrier bit 0 = `1`). -/
+def Ty.intTy : Ty := { nonAtomCarriers := 1, atoms := [], intInterval := none }
+
+/-- Refined integer interval type `int[lo..=hi]` (still carries `int` carrier bit 0 = `1`). -/
+def Ty.intRange (lo hi : Int) : Ty :=
+  { nonAtomCarriers := 1, atoms := [], intInterval := some (lo, hi) }
+
+/-- Boolean type `bool` (carrier bit 1 = `2`). -/
+def Ty.boolTy : Ty := { nonAtomCarriers := 2, atoms := [], intInterval := none }
+
+/-- Array type `[T]` (carrier bit 3 = `8`). -/
+def Ty.arrTy : Ty := { nonAtomCarriers := 8, atoms := [], intInterval := none }
+
+/-- Type union combining carrier masks and atom tag lists. -/
+def Ty.union (a b : Ty) : Ty :=
+  { nonAtomCarriers := a.nonAtomCarriers ||| b.nonAtomCarriers
+    atoms := a.atoms ++ b.atoms
+    intInterval := none }
+
+/-- Strips all atom tags from a type, yielding the non-atom success domain `T_ok`. -/
+def Ty.withoutAtoms (t : Ty) : Ty :=
+  { nonAtomCarriers := t.nonAtomCarriers, atoms := [], intInterval := t.intInterval }
+
+/-- Extracts only the atom portion of a type. -/
+def Ty.extractAtoms (t : Ty) : Ty :=
+  { nonAtomCarriers := 0, atoms := t.atoms, intInterval := none }
+
+/-- Tests whether `t` is the bottom type `Never`. -/
+def Ty.isNever (t : Ty) : Bool :=
+  t.nonAtomCarriers == 0 && t.atoms.isEmpty
+
+/-- Tests whether `t` is a non-empty pure atom (or union of atoms). -/
+def Ty.isPureAtom (t : Ty) : Bool :=
+  !t.isNever && t.nonAtomCarriers == 0
+
+/-- Atom-tag set disjointness predicate. -/
+def atomsDisjoint (xs ys : List Nat) : Bool :=
+  xs.all (fun a => !ys.contains a)
+
+/-- Non-atom carrier overlap test (`(a.nonAtomCarriers & b.nonAtomCarriers) != 0`). -/
+def shareNonAtomCarrier (a b : Ty) : Bool :=
+  (a.nonAtomCarriers &&& b.nonAtomCarriers) != 0
+
+/-- Set-theoretic disjointness of two types (including narrowed `int` intervals). -/
+def tySetDisjoint (a b : Ty) : Bool :=
+  let atomsOk := atomsDisjoint a.atoms b.atoms
+  let nonAtomOk :=
+    if !shareNonAtomCarrier a b then true
+    else if a.nonAtomCarriers == 1 && b.nonAtomCarriers == 1 then
+      match a.intInterval, b.intInterval with
+      | some (lo1, hi1), some (lo2, hi2) => decide (hi1 < lo2 ∨ hi2 < lo1)
+      | _, _ => false
+    else false
+  atomsOk && nonAtomOk
+
+/-- Mirrors `sentinel_lint::is_disjoint_failure_atom`: `true` iff `leaf` is a non-empty
+    pure atom (or union of atoms) whose tags are disjoint from `okTy`. -/
+def isDisjointFailureAtom (leaf okTy : Ty) : Bool :=
+  leaf.isPureAtom && atomsDisjoint leaf.atoms okTy.atoms
+
+/-- Mirrors `sentinel_lint::leaf_overlaps_ok`: `true` iff `leaf` is non-`Never`,
+    `okTy` is non-`Never`, `leaf` is NOT a disjoint failure atom, and `leaf` overlaps
+    `okTy` either set-theoretically OR by sharing a non-atom runtime carrier. -/
+def leafOverlapsOk (leaf okTy : Ty) : Bool :=
+  if leaf.isNever || okTy.isNever || isDisjointFailureAtom leaf okTy then
+    false
+  else
+    !tySetDisjoint leaf okTy || shareNonAtomCarrier leaf okTy
+
+/-- Theorem 1 (Mutual Exclusion): No return leaf can be both a disjoint failure atom
+    and an overlapping in-domain leaf. -/
+theorem disjoint_atom_and_overlap_mutex (leaf okTy : Ty) :
+    ¬ (isDisjointFailureAtom leaf okTy = true ∧ leafOverlapsOk leaf okTy = true) := by
+  intro ⟨hdisj, hov⟩
+  unfold leafOverlapsOk at hov
+  simp [hdisj] at hov
+/--
+info: 'ZedVerify.SentinelRestitutionSound.disjoint_atom_and_overlap_mutex' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.disjoint_atom_and_overlap_mutex
+
+/-- Theorem 2 (Disjoint Atom Separation): If `isDisjointFailureAtom leaf okTy = true`,
+    then `leaf` shares zero non-atom carriers with `okTy`, is set-disjoint from `okTy`,
+    and shares zero atom tags with `okTy`. -/
+theorem disjoint_failure_atom_separates_domain (leaf okTy : Ty)
+    (h : isDisjointFailureAtom leaf okTy = true) :
+    leaf.nonAtomCarriers = 0 ∧
+    shareNonAtomCarrier leaf okTy = false ∧
+    tySetDisjoint leaf okTy = true ∧
+    ∀ tag ∈ leaf.atoms, okTy.atoms.contains tag = false := by
+  unfold isDisjointFailureAtom Ty.isPureAtom atomsDisjoint at h
+  simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, Bool.not_eq_true'] at h
+  rcases h with ⟨⟨_, hna⟩, hat⟩
+  have hsh : shareNonAtomCarrier leaf okTy = false := by
+    simp [shareNonAtomCarrier, hna]
+  refine ⟨hna, hsh, ?_, hat⟩
+  unfold tySetDisjoint atomsDisjoint
+  simp only [hsh, Bool.not_false, ↓reduceIte, Bool.and_true]
+  exact List.all_eq_true.mpr (fun a ha => by rw [hat a ha]; rfl)
+/--
+info: 'ZedVerify.SentinelRestitutionSound.disjoint_failure_atom_separates_domain' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.disjoint_failure_atom_separates_domain
+
+/-- Theorem 3 (Same-Carrier Refined Domain Catch): Any two non-`Never` types that share a
+    non-atom carrier (even if set-theoretically disjoint, e.g. `int[10..=30]` vs `-1`)
+    satisfy `leafOverlapsOk = true`. -/
+theorem shared_non_atom_carrier_overlaps (leaf okTy : Ty)
+    (hL : leaf.isNever = false) (hO : okTy.isNever = false)
+    (hShare : shareNonAtomCarrier leaf okTy = true) :
+    leafOverlapsOk leaf okTy = true := by
+  have hNotPure : isDisjointFailureAtom leaf okTy = false := by
+    unfold isDisjointFailureAtom Ty.isPureAtom
+    have hnz : leaf.nonAtomCarriers ≠ 0 := by
+      intro hz
+      simp [shareNonAtomCarrier, hz] at hShare
+    simp [beq_false_of_ne hnz]
+  unfold leafOverlapsOk
+  simp [hL, hO, hNotPure, hShare]
+/--
+info: 'ZedVerify.SentinelRestitutionSound.shared_non_atom_carrier_overlaps' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.shared_non_atom_carrier_overlaps
+
+/-! ## Section 2: Return-Leaf Spine Linter & Runtime Erasure Parity -/
+
+/-- Diagnostics emitted by Zed's `@sentinel` lint pass. -/
+inductive SentinelDiag where
+  | silentSentinel
+  | redundantSentinel
+  | misplacedSentinel
+  deriving DecidableEq, Repr
+
+/-- Runtime values for `@sentinel` erasure parity proofs. -/
+inductive Val where
+  | int (n : Int)
+  | atom (tag : Nat)
+  | handle (addr : Nat)
+  deriving DecidableEq, Repr
+
+/-- Structured failure-handler arm body mirroring `walk_arm_body` AST nodes. -/
+inductive ArmExpr where
+  | leaf (ty : Ty) (dead : Bool) (val : Val)
+  | sentinel (siteId : Nat) (ty : Ty) (dead : Bool) (inner : ArmExpr)
+  | otherAnnot (dead : Bool) (inner : ArmExpr)
+  | ifBranch (cond : Bool) (dead : Bool) (thenE elseE : ArmExpr)
+  | blockTail (dead : Bool) (tail : ArmExpr)
+  deriving DecidableEq, Repr
+
+/-- Erased expression produced by elaboration/lowering (all `@sentinel` annotations stripped). -/
+inductive ErasedArmExpr where
+  | leaf (val : Val)
+  | ifBranch (cond : Bool) (thenE elseE : ErasedArmExpr)
+  deriving DecidableEq, Repr
+
+/-- Elaboration erasure of `@sentinel` and block/annotation wrappers. -/
+def eraseSentinel : ArmExpr → ErasedArmExpr
+  | .leaf _ _ v => .leaf v
+  | .sentinel _ _ _ inner => eraseSentinel inner
+  | .otherAnnot _ inner => eraseSentinel inner
+  | .ifBranch c _ t e => .ifBranch c (eraseSentinel t) (eraseSentinel e)
+  | .blockTail _ tail => eraseSentinel tail
+
+/-- Direct evaluation of a source `ArmExpr`. -/
+def evalArm : ArmExpr → Val
+  | .leaf _ _ v => v
+  | .sentinel _ _ _ inner => evalArm inner
+  | .otherAnnot _ inner => evalArm inner
+  | .ifBranch c _ t e => if c then evalArm t else evalArm e
+  | .blockTail _ tail => evalArm tail
+
+/-- Evaluation of the elaborated/erased expression. -/
+def evalErased : ErasedArmExpr → Val
+  | .leaf v => v
+  | .ifBranch c t e => if c then evalErased t else evalErased e
+
+/-- Theorem 4 (Zero-Cost Erasure Parity): Stripping `@sentinel` preserves exact runtime
+    semantics for every failure-handler expression tree. -/
+theorem sentinel_erasure_exact (e : ArmExpr) :
+    evalErased (eraseSentinel e) = evalArm e := by
+  induction e with
+  | leaf _ _ _ => rfl
+  | sentinel _ _ _ inner ih => exact ih
+  | otherAnnot _ inner ih => exact ih
+  | ifBranch c _ t e iht ihe =>
+      simp only [eraseSentinel, evalErased, evalArm, iht, ihe]
+  | blockTail _ tail ih => exact ih
+/--
+info: 'ZedVerify.SentinelRestitutionSound.sentinel_erasure_exact' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.sentinel_erasure_exact
+
+/-- Mirrors `sentinel_lint::walk_arm_body`: walks every return leaf along the control-flow
+    spine, collecting diagnostics (`W_SILENT_SENTINEL` and `W_REDUNDANT_SENTINEL`) and
+    recording legal `@sentinel` site IDs. -/
+def walkArmBody (okTy : Ty) (covered markOnly : Bool) : ArmExpr → List SentinelDiag × List Nat
+  | .leaf ty dead _ =>
+      if !(covered || dead) && leafOverlapsOk ty okTy then ([.silentSentinel], [])
+      else ([], [])
+  | .sentinel sid ty dead inner =>
+      let res := walkArmBody okTy true markOnly inner
+      let head := if !markOnly && !dead && isDisjointFailureAtom ty okTy
+                  then [.redundantSentinel] else []
+      (head ++ res.1, sid :: res.2)
+  | .otherAnnot dead inner =>
+      walkArmBody okTy (covered || dead) markOnly inner
+  | .ifBranch _ dead t e =>
+      let rt := walkArmBody okTy (covered || dead) markOnly t
+      let re := walkArmBody okTy (covered || dead) markOnly e
+      (rt.1 ++ re.1, rt.2 ++ re.2)
+  | .blockTail dead tail =>
+      walkArmBody okTy (covered || dead) markOnly tail
+
+/-- Predicate: `e` contains a live, uncovered return leaf whose type overlaps `okTy`. -/
+def hasLiveUncoveredOverlap (okTy : Ty) (covered : Bool) : ArmExpr → Prop
+  | .leaf ty dead _ => covered = false ∧ dead = false ∧ leafOverlapsOk ty okTy = true
+  | .sentinel _ _ _ inner => hasLiveUncoveredOverlap okTy true inner
+  | .otherAnnot dead inner => hasLiveUncoveredOverlap okTy (covered || dead) inner
+  | .ifBranch _ dead t e =>
+      hasLiveUncoveredOverlap okTy (covered || dead) t ∨
+      hasLiveUncoveredOverlap okTy (covered || dead) e
+  | .blockTail dead tail => hasLiveUncoveredOverlap okTy (covered || dead) tail
+
+/-- Predicate: `e` has no live `@sentinel` wrapping a disjoint failure atom. -/
+def noRedundantSentinel (okTy : Ty) : ArmExpr → Prop
+  | .leaf _ _ _ => True
+  | .sentinel _ ty dead inner =>
+      (dead = false → isDisjointFailureAtom ty okTy = false) ∧ noRedundantSentinel okTy inner
+  | .otherAnnot _ inner => noRedundantSentinel okTy inner
+  | .ifBranch _ _ t e => noRedundantSentinel okTy t ∧ noRedundantSentinel okTy e
+  | .blockTail _ tail => noRedundantSentinel okTy tail
+
+/-- Predicate: every return leaf in `e` is an unannotated disjoint failure atom
+    (no `@sentinel` nodes anywhere on the return spine). -/
+def allDisjointAtomRewrites (okTy : Ty) : ArmExpr → Prop
+  | .leaf ty _ _ => isDisjointFailureAtom ty okTy = true
+  | .sentinel _ _ _ _ => False
+  | .otherAnnot _ inner => allDisjointAtomRewrites okTy inner
+  | .ifBranch _ _ t e => allDisjointAtomRewrites okTy t ∧ allDisjointAtomRewrites okTy e
+  | .blockTail _ tail => allDisjointAtomRewrites okTy tail
+
+/-- Theorem 5 (No Silent Swallowing — Soundness & Completeness of `W_SILENT_SENTINEL`):
+    `W_SILENT_SENTINEL` is emitted by `walkArmBody` (with `markOnly = false`) if and only if
+    there exists a live, uncovered return leaf whose type overlaps `okTy`. -/
+theorem walkArmBody_silent_iff (okTy : Ty) (covered : Bool) (e : ArmExpr) :
+    SentinelDiag.silentSentinel ∈ (walkArmBody okTy covered false e).1 ↔
+      hasLiveUncoveredOverlap okTy covered e := by
+  induction e generalizing covered with
+  | leaf ty dead _ =>
+      unfold walkArmBody hasLiveUncoveredOverlap
+      cases covered <;> cases dead <;> cases hov : leafOverlapsOk ty okTy <;> simp
+  | sentinel sid ty dead inner ih =>
+      unfold walkArmBody hasLiveUncoveredOverlap
+      simp only [List.mem_append, ih true]
+      cases dead <;> cases isDisjointFailureAtom ty okTy <;> simp
+  | otherAnnot dead inner ih =>
+      exact ih (covered || dead)
+  | ifBranch _ dead t e iht ihe =>
+      unfold walkArmBody hasLiveUncoveredOverlap
+      simp only [List.mem_append, iht (covered || dead), ihe (covered || dead)]
+  | blockTail dead tail ih =>
+      exact ih (covered || dead)
+/--
+info: 'ZedVerify.SentinelRestitutionSound.walkArmBody_silent_iff' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.walkArmBody_silent_iff
+
+/-- Theorem 6 (Disjoint Domain-Atom Rewrites Emit Zero Warnings): Any failure arm whose
+    return spine consists solely of unannotated disjoint domain-atom rewrites emits `[]`. -/
+theorem disjoint_atom_rewrites_zero_diags (okTy : Ty) (covered : Bool) (e : ArmExpr)
+    (hall : allDisjointAtomRewrites okTy e) :
+    (walkArmBody okTy covered false e).1 = [] := by
+  induction e generalizing covered with
+  | leaf ty dead _ =>
+      unfold allDisjointAtomRewrites at hall
+      have hnot : leafOverlapsOk ty okTy = false := by
+        unfold leafOverlapsOk; simp [hall]
+      simp [walkArmBody, hnot]
+  | sentinel _ _ _ _ => exact False.elim hall
+  | otherAnnot dead inner ih => exact ih (covered || dead) hall
+  | ifBranch _ dead t e iht ihe =>
+      dsimp only [walkArmBody]
+      rw [iht (covered || dead) hall.1, ihe (covered || dead) hall.2]; rfl
+  | blockTail dead tail ih => exact ih (covered || dead) hall
+/--
+info: 'ZedVerify.SentinelRestitutionSound.disjoint_atom_rewrites_zero_diags' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.disjoint_atom_rewrites_zero_diags
+
+/-- Theorem 7 (Covered `@sentinel` Arm Emits Zero Warnings): Wrapping a failure-arm body in
+    `@sentinel` (or covering every live overlapping leaf) with no redundant `@sentinel` on
+    disjoint failure atoms emits zero warnings (`[]`). -/
+theorem covered_arm_zero_diags (okTy : Ty) (covered : Bool) (e : ArmExpr)
+    (hNoUncov : ¬ hasLiveUncoveredOverlap okTy covered e)
+    (hNoRedund : noRedundantSentinel okTy e) :
+    (walkArmBody okTy covered false e).1 = [] := by
+  induction e generalizing covered with
+  | leaf ty dead _ =>
+      unfold hasLiveUncoveredOverlap at hNoUncov
+      unfold walkArmBody
+      cases covered <;> cases dead <;> cases hov : leafOverlapsOk ty okTy <;> simp_all
+  | sentinel sid ty dead inner ih =>
+      unfold noRedundantSentinel at hNoRedund
+      unfold hasLiveUncoveredOverlap at hNoUncov
+      dsimp only [walkArmBody]
+      have hInner := ih true hNoUncov hNoRedund.2
+      rw [hInner]
+      cases dead with
+      | true => simp
+      | false => simp [hNoRedund.1 rfl]
+  | otherAnnot dead inner ih =>
+      exact ih (covered || dead) hNoUncov hNoRedund
+  | ifBranch _ dead t e iht ihe =>
+      unfold hasLiveUncoveredOverlap at hNoUncov
+      unfold noRedundantSentinel at hNoRedund
+      dsimp only [walkArmBody]
+      have ht := iht (covered || dead) (fun h => hNoUncov (Or.inl h)) hNoRedund.1
+      have he := ihe (covered || dead) (fun h => hNoUncov (Or.inr h)) hNoRedund.2
+      rw [ht, he]; rfl
+  | blockTail dead tail ih =>
+      exact ih (covered || dead) hNoUncov hNoRedund
+/--
+info: 'ZedVerify.SentinelRestitutionSound.covered_arm_zero_diags' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.covered_arm_zero_diags
+
+/-- Theorem 8 (Redundant `@sentinel` Detection): Wrapping any live disjoint failure-atom
+    expression in `@sentinel` always emits `W_REDUNDANT_SENTINEL`. -/
+theorem redundant_sentinel_emitted (okTy ty : Ty) (sid : Nat) (inner : ArmExpr)
+    (hdisj : isDisjointFailureAtom ty okTy = true) :
+    SentinelDiag.redundantSentinel ∈
+      (walkArmBody okTy false false (.sentinel sid ty false inner)).1 := by
+  simp [walkArmBody, hdisj]
+/--
+info: 'ZedVerify.SentinelRestitutionSound.redundant_sentinel_emitted' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.redundant_sentinel_emitted
+
+/-- Theorem 9 (Whole-Conditional `@sentinel` Coverage): Wrapping any conditional/block arm
+    in `@sentinel` covers all nested overlapping leaves (zero `W_SILENT_SENTINEL`). -/
+theorem whole_sentinel_covers_all_leaves (okTy ty : Ty) (sid : Nat) (dead : Bool) (inner : ArmExpr) :
+    SentinelDiag.silentSentinel ∉
+      (walkArmBody okTy false false (.sentinel sid ty dead inner)).1 := by
+  rw [walkArmBody_silent_iff]
+  have hcov : ∀ (e : ArmExpr), ¬ hasLiveUncoveredOverlap okTy true e := by
+    intro e
+    induction e with
+    | leaf _ _ _ => simp [hasLiveUncoveredOverlap]
+    | sentinel _ _ _ _ ih => exact ih
+    | otherAnnot _ _ ih => simpa [hasLiveUncoveredOverlap] using ih
+    | ifBranch _ _ _ _ iht ihe =>
+        simp only [hasLiveUncoveredOverlap, Bool.true_or, not_or]; exact ⟨iht, ihe⟩
+    | blockTail _ _ ih => simpa [hasLiveUncoveredOverlap] using ih
+  exact hcov inner
+/--
+info: 'ZedVerify.SentinelRestitutionSound.whole_sentinel_covers_all_leaves' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.whole_sentinel_covers_all_leaves
+
+/-! ## Section 3: Degenerate Identity-Unwrap `match` Anti-Bypass & Placement Tracker -/
+
+/-- Kind of a reachable `match` arm for `check_match_sentinel`. -/
+inductive MatchArmKind where
+  | identityPassthrough
+  | failureAtom (body : ArmExpr)
+  | transforming
+  deriving DecidableEq, Repr
+
+/-- Classifies whether a `match` over `scrutTy` is a degenerate identity-unwrap `match`
+    (non-empty `okTy`, non-empty failure atoms, exactly 1 unguarded `x -> x` arm, and
+    >=1 failure-atom arm, with no transforming arms). -/
+def isDegenerateMatch (scrutTy : Ty) (arms : List MatchArmKind) : Bool :=
+  let okTy := scrutTy.withoutAtoms
+  let failAtoms := scrutTy.extractAtoms
+  if okTy.isNever || failAtoms.isNever then false
+  else
+    let idCount := arms.count .identityPassthrough
+    let hasTransform := arms.any (fun a => a == .transforming)
+    let hasFail := arms.any (fun a => match a with | .failureAtom _ => true | _ => false)
+    idCount == 1 && !hasTransform && hasFail
+
+/-- Runs `walkArmBody` over all failure arms of a degenerate identity-unwrap `match`. -/
+def checkMatchSentinel (scrutTy : Ty) (arms : List MatchArmKind) : List SentinelDiag × List Nat :=
+  if isDegenerateMatch scrutTy arms then
+    let okTy := scrutTy.withoutAtoms
+    arms.foldl (fun (accD, accL) arm =>
+      match arm with
+      | .failureAtom body =>
+          let (d, l) := walkArmBody okTy false false body
+          (accD ++ d, accL ++ l)
+      | _ => (accD, accL)) ([], [])
+  else ([], [])
+
+/-- Mirrors `SentinelTracker::emit_misplaced`: every seen `@sentinel` site ID not in
+    `legalSites` emits hard error `E_MISPLACED_SENTINEL`. -/
+def emitMisplaced (seen legalSites : List Nat) : List (Nat × SentinelDiag) :=
+  seen.filterMap (fun sid => if legalSites.contains sid then none else some (sid, .misplacedSentinel))
+
+/-- Theorem 10 (Degenerate `match` Anti-Bypass Soundness): On a 2-arm degenerate unwrap
+    `match scrut { #err -> body, x -> x }` (in either arm order), `checkMatchSentinel` emits
+    the exact same diagnostics as `else #err -> body`. -/
+theorem degenerate_match_equiv_else (scrutTy : Ty) (body : ArmExpr)
+    (hOk : scrutTy.withoutAtoms.isNever = false)
+    (hFail : scrutTy.extractAtoms.isNever = false) :
+    checkMatchSentinel scrutTy [.failureAtom body, .identityPassthrough] =
+      walkArmBody scrutTy.withoutAtoms false false body ∧
+    checkMatchSentinel scrutTy [.identityPassthrough, .failureAtom body] =
+      walkArmBody scrutTy.withoutAtoms false false body := by
+  have hdeg1 : isDegenerateMatch scrutTy [.failureAtom body, .identityPassthrough] = true := by
+    simp [isDegenerateMatch, hOk, hFail]
+  have hdeg2 : isDegenerateMatch scrutTy [.identityPassthrough, .failureAtom body] = true := by
+    simp [isDegenerateMatch, hOk, hFail]
+  simp [checkMatchSentinel, hdeg1, hdeg2]
+/--
+info: 'ZedVerify.SentinelRestitutionSound.degenerate_match_equiv_else' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.degenerate_match_equiv_else
+
+/-- Theorem 11 (Non-Degenerate `match` Exclusion): Any `match` with a transforming arm
+    (`v -> v + 1`) is never classified as degenerate and emits zero sentinel warnings. -/
+theorem transforming_match_not_degenerate (scrutTy : Ty) (arms : List MatchArmKind)
+    (ht : MatchArmKind.transforming ∈ arms) :
+    isDegenerateMatch scrutTy arms = false ∧ checkMatchSentinel scrutTy arms = ([], []) := by
+  have hany : arms.any (fun a => a == .transforming) = true :=
+    List.any_eq_true.mpr ⟨.transforming, ht, by decide⟩
+  have hdeg : isDegenerateMatch scrutTy arms = false := by
+    dsimp only [isDegenerateMatch]
+    split
+    · rfl
+    · simp [hany]
+  exact ⟨hdeg, by simp [checkMatchSentinel, hdeg]⟩
+/--
+info: 'ZedVerify.SentinelRestitutionSound.transforming_match_not_degenerate' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.transforming_match_not_degenerate
+
+/-- Theorem 12 (Fail-Closed Placement Soundness): A `@sentinel` site `sid ∈ seen` emits
+    `E_MISPLACED_SENTINEL` if and only if `sid` is NOT in `legalSites`. -/
+theorem misplaced_sentinel_iff_not_legal (seen legalSites : List Nat) (sid : Nat) :
+    (sid, SentinelDiag.misplacedSentinel) ∈ emitMisplaced seen legalSites ↔
+      sid ∈ seen ∧ legalSites.contains sid = false := by
+  unfold emitMisplaced
+  simp only [List.mem_filterMap, List.contains_iff_mem]
+  constructor
+  · rintro ⟨x, hx, hres⟩
+    by_cases hmem : x ∈ legalSites
+    · simp [hmem] at hres
+    · simp only [hmem, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hres
+      exact ⟨hres.1 ▸ hx, hres.1 ▸ decide_eq_false hmem⟩
+  · rintro ⟨hmem, hnot⟩
+    have hnotm : sid ∉ legalSites := fun h => by
+      have hc : legalSites.contains sid = true := List.contains_iff_mem.mpr h
+      rw [hnot] at hc; cases hc
+    exact ⟨sid, hmem, by simp [hnotm]⟩
+/--
+info: 'ZedVerify.SentinelRestitutionSound.misplaced_sentinel_iff_not_legal' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.misplaced_sentinel_iff_not_legal
+
+/-! ## Section 4: Integration with `OutcomeDisjointRestitution` (RC=1 Reuse + Ownership) -/
+
+/-- Heap slot ownership state mirroring `ZedVerify.OutcomeDisjointRestitution.SlotState`. -/
+inductive RcSlot where
+  | live (val : Nat) (rc : Nat)
+  | freed
+  | corrupted
+  deriving DecidableEq, Repr
+
+/-- Runtime result of a fallible collection mutator (`Ok(v')` or `Err(tag)`). -/
+inductive MutOutcome where
+  | ok (newVal : Nat)
+  | err (tag : Nat)
+  deriving DecidableEq, Repr
+
+/-- Static outcome summary mirroring `ZedVerify.OutcomeDisjointRestitution.OutcomeSummary`. -/
+structure MutSummary where
+  possibleAtoms    : List Nat
+  mayReturnUnknown : Bool
+  deriving DecidableEq, Repr
+
+/-- Outcome-disjoint restitution gate for default arms. -/
+def canRestitute (s : MutSummary) (covered untouched : List Nat) : Bool :=
+  !s.mayReturnUnknown &&
+  s.possibleAtoms.all (fun t => covered.contains t || untouched.contains t)
+
+/-- Executes a uniquely-owned (`rc = 1`) fallible mutator (`xs.set(i, v)`). -/
+def execMut (untouched : List Nat) (slot : RcSlot) (out : MutOutcome) : RcSlot :=
+  match slot, out with
+  | .live _ 1, .ok v' => .live v' 1
+  | .live v 1, .err tag => if untouched.contains tag then .live v 1 else .freed
+  | _, _ => .corrupted
+
+/-- Ownership restitution on error arm (`rc >= 1` required; restituting `freed` = UAF). -/
+def restitute (slot : RcSlot) : RcSlot :=
+  match slot with
+  | .live v rc => if rc ≥ 1 then .live v rc else .corrupted
+  | .freed => .corrupted
+  | .corrupted => .corrupted
+
+/-- Error-arm handling strategy: either `@sentinel` in-domain fallback returning restituted
+    `xs`, or disjoint domain-atom rewrite (`#invalidIndex`) dropping `xs` cleanly. -/
+inductive ElseFallbackMode where
+  | sentinelRestituteXs (siteId : Nat) (okTy : Ty)
+  | disjointAtomRewrite (atomTag : Nat) (okTy : Ty)
+  deriving DecidableEq, Repr
+
+/-- Combined execution returning `(resultingSlot, returnedVal, emittedLintDiags)`. -/
+def execElseWithDiscipline
+    (untouched : List Nat) (v : Nat) (out : MutOutcome) (mode : ElseFallbackMode) :
+    RcSlot × Val × List SentinelDiag :=
+  let post := execMut untouched (.live v 1) out
+  match out, mode with
+  | .ok v', _ => (post, .handle v', [])
+  | .err _, .sentinelRestituteXs sid okTy =>
+      let arm := ArmExpr.sentinel sid okTy false (.leaf okTy false (.handle v))
+      let (diags, _) := walkArmBody okTy false false arm
+      (restitute post, evalErased (eraseSentinel arm), diags)
+  | .err _, .disjointAtomRewrite tag okTy =>
+      let arm := ArmExpr.leaf (Ty.atom tag) false (.atom tag)
+      let (diags, _) := walkArmBody okTy false false arm
+      -- Disjoint domain-atom rewrite does not return `xs`, so a live untouched slot is dropped once.
+      let finalSlot := match post with
+        | .live _ 1 => RcSlot.freed
+        | other => other
+      (finalSlot, evalErased (eraseSentinel arm), diags)
+
+/-- Theorem 13 (`@sentinel xs` Restitution Soundness): For `xs.set(i, v) else #outOfBounds -> @sentinel xs`
+    with non-atom collection type `okTy` (`okTy.nonAtomCarriers ≠ 0`) and untouched error tag:
+    1. On `Ok(v')`: in-place reuse keeps `live v' 1` with 0 copies and 0 lint warnings.
+    2. On `Err(tag)` (`tag ∈ untouched`): `@sentinel` erases with zero runtime cost, restitutes
+       exact `live v 1` (no UAF, no leak), returns `.handle v`, and emits 0 lint warnings. -/
+theorem sentinel_restitute_xs_sound
+    (untouched : List Nat) (v v' tag sid : Nat) (okTy : Ty)
+    (hNonAtom : okTy.nonAtomCarriers ≠ 0)
+    (hunt : untouched.contains tag = true) :
+    execElseWithDiscipline untouched v (.ok v') (.sentinelRestituteXs sid okTy) =
+      (.live v' 1, .handle v', []) ∧
+    execElseWithDiscipline untouched v (.err tag) (.sentinelRestituteXs sid okTy) =
+      (.live v 1, .handle v, []) := by
+  have hNotAtom : isDisjointFailureAtom okTy okTy = false := by
+    simp [isDisjointFailureAtom, Ty.isPureAtom, beq_false_of_ne hNonAtom]
+  have hmem : tag ∈ untouched := List.contains_iff_mem.mp hunt
+  refine ⟨rfl, ?_⟩
+  simp [execElseWithDiscipline, execMut, hmem, restitute, eraseSentinel, evalErased,
+    walkArmBody, hNotAtom]
+/--
+info: 'ZedVerify.SentinelRestitutionSound.sentinel_restitute_xs_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.sentinel_restitute_xs_sound
+
+/-- Theorem 14 (Disjoint Domain-Atom Rewrite Ownership & Lint Soundness): For
+    `xs.set(i, v) else #outOfBounds -> #invalidIndex` where `tag` is disjoint from `okTy`:
+    1. On `Ok(v')`: in-place reuse keeps `live v' 1` with 0 warnings.
+    2. On `Err(errTag)`: `xs` is cleanly freed (`RcSlot.freed`, 0 leaks, no UAF), `.atom atomTag`
+       is returned outside `okTy`, and 0 lint warnings are emitted without needing `@sentinel`. -/
+theorem disjoint_atom_rewrite_ownership_sound
+    (untouched : List Nat) (v v' errTag atomTag : Nat) (okTy : Ty)
+    (hFresh : okTy.atoms.contains atomTag = false) :
+    execElseWithDiscipline untouched v (.ok v') (.disjointAtomRewrite atomTag okTy) =
+      (.live v' 1, .handle v', []) ∧
+    execElseWithDiscipline untouched v (.err errTag) (.disjointAtomRewrite atomTag okTy) =
+      (.freed, .atom atomTag, []) := by
+  have hNotMem : atomTag ∉ okTy.atoms := by
+    intro hm
+    have hc : okTy.atoms.contains atomTag = true := List.contains_iff_mem.mpr hm
+    rw [hFresh] at hc; cases hc
+  have hDisj : isDisjointFailureAtom (Ty.atom atomTag) okTy = true := by
+    simp [isDisjointFailureAtom, Ty.isPureAtom, Ty.isNever, Ty.atom, atomsDisjoint, hNotMem]
+  have hNoOv : leafOverlapsOk (Ty.atom atomTag) okTy = false := by
+    simp [leafOverlapsOk, hDisj]
+  refine ⟨rfl, ?_⟩
+  by_cases hmem : errTag ∈ untouched <;>
+    simp [execElseWithDiscipline, execMut, hmem, eraseSentinel, evalErased, walkArmBody, hNoOv]
+/--
+info: 'ZedVerify.SentinelRestitutionSound.disjoint_atom_rewrite_ownership_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.SentinelRestitutionSound.disjoint_atom_rewrite_ownership_sound
+
+/-! ## Section 5: Fail-Closed Negative Controls -/
+
+/-- Negative Control 1: Refined in-domain literal `[10..=30]` with unannotated `-1`
+    is set-disjoint (`tySetDisjoint = true`) yet shares the `int` carrier, so
+    `walkArmBody` fails closed with `W_SILENT_SENTINEL`. -/
+theorem neg_refined_same_carrier_silent_sentinel :
+    let okTy := Ty.intRange 10 30
+    let leafTy := Ty.intRange (-1) (-1)
+    tySetDisjoint leafTy okTy = true ∧
+    shareNonAtomCarrier leafTy okTy = true ∧
+    leafOverlapsOk leafTy okTy = true ∧
+    (walkArmBody okTy false false (.leaf leafTy false (.int (-1)))).1 = [.silentSentinel] := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_refined_same_carrier_silent_sentinel' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_refined_same_carrier_silent_sentinel
+
+/-- Negative Control 2: Half-annotated conditional `if c then @sentinel -1 else 999`
+    catches the single uncovered overlapping branch with `W_SILENT_SENTINEL`. -/
+theorem neg_half_annotated_if_catches_uncovered_branch :
+    let arm := ArmExpr.ifBranch false false
+      (.sentinel 1 Ty.intTy false (.leaf Ty.intTy false (.int (-1))))
+      (.leaf Ty.intTy false (.int 999))
+    (walkArmBody Ty.intTy false false arm).1 = [.silentSentinel] := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_half_annotated_if_catches_uncovered_branch' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_half_annotated_if_catches_uncovered_branch
+
+/-- Negative Control 3: Applying `@sentinel` to a disjoint domain failure atom `#userNotFound`
+    triggers `W_REDUNDANT_SENTINEL`. -/
+theorem neg_redundant_sentinel_on_disjoint_atom :
+    let arm := ArmExpr.sentinel 7 (Ty.atom 42) false (.leaf (Ty.atom 42) false (.atom 42))
+    (walkArmBody Ty.intTy false false arm).1 = [.redundantSentinel] := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_redundant_sentinel_on_disjoint_atom' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_redundant_sentinel_on_disjoint_atom
+
+/-- Negative Control 4: Placing `@sentinel` outside any legal failure-handler position
+    triggers hard error `E_MISPLACED_SENTINEL`. -/
+theorem neg_misplaced_sentinel_hard_error :
+    emitMisplaced [10, 20] [10] = [(20, .misplacedSentinel)] := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_misplaced_sentinel_hard_error' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_misplaced_sentinel_hard_error
+
+/-- Negative Control 5: Degenerate identity-unwrap `match xs[i] { #outOfBounds -> -1, x -> x }`
+    cannot bypass `W_SILENT_SENTINEL`, whereas transforming `match` emits `[]`. -/
+theorem neg_degenerate_match_catches_bypass :
+    let scrut := Ty.union Ty.intTy (Ty.atom 1)
+    let badBody := ArmExpr.leaf Ty.intTy false (.int (-1))
+    (checkMatchSentinel scrut [.failureAtom badBody, .identityPassthrough]).1 = [.silentSentinel] ∧
+    (checkMatchSentinel scrut [.failureAtom badBody, .transforming]).1 = [] := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_degenerate_match_catches_bypass' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_degenerate_match_catches_bypass
+
+/-- Negative Control 6: Attempting `@sentinel` restitution on a consuming (non-untouched)
+    error tag corrupts the freed slot (UAF); `canRestitute` rejects it fail-closed. -/
+theorem neg_sentinel_restitute_consuming_tag_uaf :
+    let s : MutSummary := { possibleAtoms := [1, 2], mayReturnUnknown := false }
+    let untouched : List Nat := [1]
+    canRestitute s [1] untouched = false ∧
+    (execElseWithDiscipline untouched 77 (.err 2) (.sentinelRestituteXs 3 Ty.arrTy)).1 =
+      .corrupted := by
+  decide
+/--
+info: 'ZedVerify.SentinelRestitutionSound.neg_sentinel_restitute_consuming_tag_uaf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SentinelRestitutionSound.neg_sentinel_restitute_consuming_tag_uaf
+
+end ZedVerify.SentinelRestitutionSound
+
+/-
+  ZedVerify.StrByteCharTotalitySound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
+  for bounded `Utf8String.byte_at` and `Utf8String.char_at` static totality discharge
+  (`crates/zed-check/src/coll_str.rs`, `crates/zed-check/src/rel_bounds/queries.rs`,
+  `crates/zed-check/src/rel_bounds/tests.rs`):
+  1. First-principles UTF-8 codepoint model (`1 ≤ cp.bytes.length ≤ 4`, every byte in `0..=255`):
+     - `s.charLen ≤ s.byteLen ≤ 4 * s.charLen`,
+     - `s.charLen = 0 ↔ s.byteLen = 0` (`!s.isEmpty ↔ 0 < s.charLen ↔ 0 < s.byteLen`),
+     - every raw byte is bounded in `0..=255` (`int[0..=255]`).
+  2. Direct totality discharge:
+     - `0 ≤ i < s.byteLen` => `s.byte_at(i)` is total (`int[0..=255]`, never `#outOfBounds`),
+     - `0 ≤ i < s.charLen` => `s.char_at(i)` is total (valid 1-codepoint `Utf8Char`, never `#outOfBounds`),
+     - Cross-metric bridge: `0 ≤ i < s.charLen` ALSO proves `s.byte_at(i)` total via `charLen ≤ byteLen`,
+     - Non-empty & edge offsets (`0`, `byteLen - 1`, `byteLen - 2`, `charLen - 1`),
+     - Sum-offset guards (`start ≥ 0 ∧ i ≥ 0 ∧ start + i < s.byteLen` and `+ 1`),
+     - Constant string literal interval guard (`coll_str::idx_proved_in_bounds`).
+  3. Unified relational bounds query `provesStrCallInBounds` (mirroring `rel_bounds/queries.rs`)
+     proved sound against concrete checked `byte_at`/`char_at` runtime semantics, plus
+     `for i in 0..<bound` loop totality induction.
+  4. Six fail-closed negative controls:
+     - CRITICAL UTF-8 asymmetry: `0 ≤ i < s.byteLen` does NOT prove `s.char_at(i)` total (`"é"`),
+     - off-by-one `i = s.byteLen` / `i = s.charLen`,
+     - negative index `i = -1`,
+     - potentially negative `start` in `start + i < s.byteLen`,
+     - asymmetric strings `s1` vs `s2`,
+     - empty string `""` constant literal.
+
+  All proofs use Lean 4 core only (`lean --trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.StrByteCharTotalitySound
+
+/-! ## Section 1: First-Principles Valid UTF-8 String Model & Checked Accessors -/
+
+/-- A single valid RFC 3629 UTF-8 encoded Unicode scalar value (`1..=4` bytes, each `≤ 255`). -/
+structure Utf8Char where
+  bytes    : List Nat
+  len_pos  : 1 ≤ bytes.length
+  len_le_4 : bytes.length ≤ 4
+  bytes_u8 : ∀ b ∈ bytes, b ≤ 255
+
+/-- A valid UTF-8 string represented as a sequence of valid UTF-8 codepoints. -/
+abbrev Utf8Str := List Utf8Char
+
+/-- Number of Unicode scalar values (`s.len` / `s.count`). -/
+def Utf8Str.charLen (s : Utf8Str) : Nat := s.length
+
+/-- Flattened UTF-8 byte sequence (`s.bytes`). -/
+def Utf8Str.rawBytes (s : Utf8Str) : List Nat := s.flatMap (fun c => c.bytes)
+
+/-- UTF-8 byte length (`s.byte_len`). -/
+def Utf8Str.byteLen (s : Utf8Str) : Nat := s.rawBytes.length
+
+/-- Emptiness test (`s.isEmpty`). -/
+def Utf8Str.isEmptyStr (s : Utf8Str) : Bool := s.isEmpty
+
+/-- Checked outcome of `byte_at` or `char_at`. -/
+inductive StrRes (α : Type) where
+  | ok (v : α)
+  | outOfBounds
+  deriving DecidableEq, Repr
+
+/-- Checked `s.byte_at(i)` matching Zed `#outOfBounds` semantics. -/
+def checkedByteAt (s : Utf8Str) (i : Int) : StrRes Nat :=
+  if h : 0 ≤ i ∧ i.toNat < s.byteLen then
+    .ok (s.rawBytes[i.toNat]'h.2)
+  else
+    .outOfBounds
+
+/-- Checked `s.char_at(i)` matching Zed `#outOfBounds` semantics. -/
+def checkedCharAt (s : Utf8Str) (i : Int) : StrRes Utf8Char :=
+  if h : 0 ≤ i ∧ i.toNat < s.charLen then
+    .ok (s[i.toNat]'h.2)
+  else
+    .outOfBounds
+
+/-- Theorem 1 (Fundamental UTF-8 Length Inequality): For every valid UTF-8 string `s`,
+    `s.charLen ≤ s.byteLen` and `s.byteLen ≤ 4 * s.charLen`. -/
+theorem utf8_charLen_le_byteLen (s : Utf8Str) :
+    s.charLen ≤ s.byteLen ∧ s.byteLen ≤ 4 * s.charLen := by
+  induction s with
+  | nil => simp [Utf8Str.charLen, Utf8Str.byteLen, Utf8Str.rawBytes]
+  | cons c rest ih =>
+      simp only [Utf8Str.charLen, Utf8Str.byteLen, Utf8Str.rawBytes,
+        List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
+      have h1 := c.len_pos
+      have h4 := c.len_le_4
+      omega
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.utf8_charLen_le_byteLen' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.utf8_charLen_le_byteLen
+
+/-- Theorem 2 (UTF-8 Emptiness Equivalence): `s` has 0 characters iff it has 0 bytes,
+    and `!s.isEmptyStr` iff `0 < s.charLen` iff `0 < s.byteLen`. -/
+theorem utf8_empty_iff (s : Utf8Str) :
+    (s.charLen = 0 ↔ s.byteLen = 0) ∧
+    (0 < s.charLen ↔ 0 < s.byteLen) ∧
+    (s.isEmptyStr = false ↔ 0 < s.charLen) := by
+  have ⟨hle, h4⟩ := utf8_charLen_le_byteLen s
+  refine ⟨⟨fun h => by omega, fun h => by omega⟩, ⟨fun h => by omega, fun h => by omega⟩, ?_⟩
+  cases s with
+  | nil => simp [Utf8Str.isEmptyStr, Utf8Str.charLen]
+  | cons _ _ => simp [Utf8Str.isEmptyStr, Utf8Str.charLen]
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.utf8_empty_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.utf8_empty_iff
+
+/-- Theorem 3 (UTF-8 Byte Domain `int[0..=255]`): Every raw byte in `s.rawBytes` is `≤ 255`. -/
+theorem utf8_rawBytes_u8 (s : Utf8Str) (b : Nat) (hb : b ∈ s.rawBytes) : b ≤ 255 := by
+  unfold Utf8Str.rawBytes at hb
+  obtain ⟨c, _, hcb⟩ := List.mem_flatMap.mp hb
+  exact c.bytes_u8 b hcb
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.utf8_rawBytes_u8' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.utf8_rawBytes_u8
+
+/-! ## Section 2: Direct Bounded Totality Theorems for `byte_at` & `char_at` -/
+
+/-- Theorem 4 (`s.byte_at(i)` Totality from `byte_len`): `0 ≤ i < s.byteLen` proves
+    `checkedByteAt s i = .ok b` with `b ≤ 255` (never `#outOfBounds`). -/
+theorem byteAt_in_byteLen_total (s : Utf8Str) (i : Int)
+    (h0 : 0 ≤ i) (hlt : i < (s.byteLen : Int)) :
+    ∃ b, checkedByteAt s i = .ok b ∧ b ≤ 255 ∧ checkedByteAt s i ≠ .outOfBounds := by
+  have hn : i.toNat < s.byteLen := by omega
+  let b := s.rawBytes[i.toNat]'hn
+  have hb : b ≤ 255 := utf8_rawBytes_u8 s b (List.getElem_mem hn)
+  refine ⟨b, ?_, hb, ?_⟩
+  · simp [checkedByteAt, h0, hn, b]
+  · simp [checkedByteAt, h0, hn]
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.byteAt_in_byteLen_total' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.byteAt_in_byteLen_total
+
+/-- Theorem 5 (`s.char_at(i)` Totality from `len`): `0 ≤ i < s.charLen` proves
+    `checkedCharAt s i = .ok c` with valid UTF-8 codepoint width `1..=4`. -/
+theorem charAt_in_charLen_total (s : Utf8Str) (i : Int)
+    (h0 : 0 ≤ i) (hlt : i < (s.charLen : Int)) :
+    ∃ c, checkedCharAt s i = .ok c ∧ 1 ≤ c.bytes.length ∧ c.bytes.length ≤ 4 ∧
+      checkedCharAt s i ≠ .outOfBounds := by
+  have hn : i.toNat < s.charLen := by omega
+  let c := s[i.toNat]'hn
+  refine ⟨c, ?_, c.len_pos, c.len_le_4, ?_⟩
+  · simp [checkedCharAt, h0, hn, c]
+  · simp [checkedCharAt, h0, hn]
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.charAt_in_charLen_total' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.charAt_in_charLen_total
+
+/-- Theorem 6 (Cross-Metric Bridge — `char_len` Proves `byte_at` Total):
+    `0 ≤ i < s.charLen` soundly discharges `s.byte_at(i)` because `s.charLen ≤ s.byteLen`. -/
+theorem byteAt_in_charLen_total (s : Utf8Str) (i : Int)
+    (h0 : 0 ≤ i) (hlt : i < (s.charLen : Int)) :
+    ∃ b, checkedByteAt s i = .ok b ∧ b ≤ 255 ∧ checkedByteAt s i ≠ .outOfBounds := by
+  have hle := (utf8_charLen_le_byteLen s).1
+  exact byteAt_in_byteLen_total s i h0 (by omega)
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.byteAt_in_charLen_total' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.byteAt_in_charLen_total
+
+/-- Theorem 7 (Non-Empty & Edge-Index Totality): `!s.isEmptyStr` makes `byte_at(0)`,
+    `byte_at(byteLen - 1)`, `char_at(0)`, and `char_at(charLen - 1)` total; `2 ≤ s.byteLen`
+    additionally makes `byte_at(byteLen - 2)` total. -/
+theorem nonempty_edge_indices_total (s : Utf8Str) :
+    (s.isEmptyStr = false →
+      checkedByteAt s 0 ≠ .outOfBounds ∧
+      checkedByteAt s ((s.byteLen : Int) - 1) ≠ .outOfBounds ∧
+      checkedCharAt s 0 ≠ .outOfBounds ∧
+      checkedCharAt s ((s.charLen : Int) - 1) ≠ .outOfBounds) ∧
+    (2 ≤ s.byteLen →
+      checkedByteAt s ((s.byteLen : Int) - 1) ≠ .outOfBounds ∧
+      checkedByteAt s ((s.byteLen : Int) - 2) ≠ .outOfBounds) := by
+  refine ⟨fun hne => ?_, fun h2 => ?_⟩
+  · have hcp : 0 < s.charLen := (utf8_empty_iff s).2.2.mp hne
+    have hbp : 0 < s.byteLen := (utf8_empty_iff s).2.1.mp hcp
+    obtain ⟨_, _, _, hb0⟩ := byteAt_in_byteLen_total s 0 (by omega) (by omega)
+    obtain ⟨_, _, _, hbl⟩ := byteAt_in_byteLen_total s ((s.byteLen : Int) - 1) (by omega) (by omega)
+    obtain ⟨_, _, _, _, hc0⟩ := charAt_in_charLen_total s 0 (by omega) (by omega)
+    obtain ⟨_, _, _, _, hcl⟩ := charAt_in_charLen_total s ((s.charLen : Int) - 1) (by omega) (by omega)
+    exact ⟨hb0, hbl, hc0, hcl⟩
+  · obtain ⟨_, _, _, hb1⟩ := byteAt_in_byteLen_total s ((s.byteLen : Int) - 1) (by omega) (by omega)
+    obtain ⟨_, _, _, hb2⟩ := byteAt_in_byteLen_total s ((s.byteLen : Int) - 2) (by omega) (by omega)
+    exact ⟨hb1, hb2⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.nonempty_edge_indices_total' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.nonempty_edge_indices_total
+
+/-- Theorem 8 (Sum-Offset & Adjacent-Byte Totality):
+    - `0 ≤ start ∧ 0 ≤ i ∧ start + i < s.byteLen` makes `byte_at(start + i)` and `byte_at(i + start)` total.
+    - `0 ≤ start ∧ 0 ≤ i ∧ start + i + 1 < s.byteLen` makes both `byte_at(start + i)` and `byte_at(start + i + 1)` total. -/
+theorem sum_offset_byteAt_total (s : Utf8Str) (start i : Int)
+    (hs : 0 ≤ start) (hi : 0 ≤ i) :
+    (start + i < (s.byteLen : Int) →
+      checkedByteAt s (start + i) ≠ .outOfBounds ∧
+      checkedByteAt s (i + start) ≠ .outOfBounds) ∧
+    (start + i + 1 < (s.byteLen : Int) →
+      checkedByteAt s (start + i) ≠ .outOfBounds ∧
+      checkedByteAt s (start + i + 1) ≠ .outOfBounds) := by
+  refine ⟨fun h => ?_, fun h => ?_⟩
+  · obtain ⟨_, _, _, h1⟩ := byteAt_in_byteLen_total s (start + i) (by omega) h
+    obtain ⟨_, _, _, h2⟩ := byteAt_in_byteLen_total s (i + start) (by omega) (by omega)
+    exact ⟨h1, h2⟩
+  · obtain ⟨_, _, _, h1⟩ := byteAt_in_byteLen_total s (start + i) (by omega) (by omega)
+    obtain ⟨_, _, _, h2⟩ := byteAt_in_byteLen_total s (start + i + 1) (by omega) h
+    exact ⟨h1, h2⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.sum_offset_byteAt_total' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.sum_offset_byteAt_total
+
+/-- Mirrors `coll_str::idx_proved_in_bounds`: finite integer interval `[lo, hi]` lies in `0..<len`. -/
+def idxProvedInBounds (lo hi : Int) (len : Nat) : Bool :=
+  decide (len > 0 ∧ 0 ≤ lo ∧ hi ≤ (len : Int) - 1)
+
+/-- Theorem 9 (Constant String Literal Interval Soundness): Whenever `idxProvedInBounds lo hi len = true`,
+    every `i ∈ [lo, hi]` discharges `byte_at` (for `len = s.byteLen`) and `char_at` (for `len = s.charLen`). -/
+theorem const_literal_interval_sound (s : Utf8Str) (lo hi i : Int) (hmem : lo ≤ i ∧ i ≤ hi) :
+    (idxProvedInBounds lo hi s.byteLen = true →
+      ∃ b, checkedByteAt s i = .ok b ∧ b ≤ 255) ∧
+    (idxProvedInBounds lo hi s.charLen = true →
+      ∃ c, checkedCharAt s i = .ok c ∧ 1 ≤ c.bytes.length ∧ c.bytes.length ≤ 4) := by
+  refine ⟨fun hg => ?_, fun hg => ?_⟩
+  · unfold idxProvedInBounds at hg
+    simp only [decide_eq_true_eq] at hg
+    obtain ⟨b, hok, hu8, _⟩ := byteAt_in_byteLen_total s i (by omega) (by omega)
+    exact ⟨b, hok, hu8⟩
+  · unfold idxProvedInBounds at hg
+    simp only [decide_eq_true_eq] at hg
+    obtain ⟨c, hok, h1, h4, _⟩ := charAt_in_charLen_total s i (by omega) (by omega)
+    exact ⟨c, hok, h1, h4⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.const_literal_interval_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.const_literal_interval_sound
+
+/-! ## Section 3: Relational Bounds Discharge (`proves_str_call_in_bounds`) & Loop Induction -/
+
+/-- Variable IDs for integer and string locals. -/
+abbrev VarId := Nat
+
+/-- Symbolic index expression mirroring `rel_bounds::SymTerm` (`c`, `x + off`, `x + y + off`). -/
+inductive SymIdx where
+  | const (c : Int)
+  | varOff (x : VarId) (off : Int)
+  | sumOff (x y : VarId) (off : Int)
+  deriving DecidableEq, Repr
+
+/-- Symbolic length metric of a string receiver (`s.len` vs `s.byte_len`). -/
+inductive StrMetric where
+  | charLen (s : VarId)
+  | byteLen (s : VarId)
+  deriving DecidableEq, Repr
+
+/-- Symbolic relational fact in `StrBoundsEnv`. -/
+inductive StrRelFact where
+  | varLo (x : VarId) (lo : Int)
+  | varHi (x : VarId) (hi : Int)
+  | metricLo (m : StrMetric) (lo : Int)
+  | diffLe (lhs : SymIdx) (m : StrMetric) (d : Int)
+  deriving DecidableEq, Repr
+
+/-- Concrete runtime store mapping integer and string variable IDs. -/
+structure StrStore where
+  ints : VarId → Int
+  strs : VarId → Utf8Str
+
+/-- Evaluates a `SymIdx` in `st`. -/
+def evalSymIdx (st : StrStore) : SymIdx → Int
+  | .const c => c
+  | .varOff x off => st.ints x + off
+  | .sumOff x y off => st.ints x + st.ints y + off
+
+/-- Evaluates a `StrMetric` in `st`. -/
+def evalStrMetric (st : StrStore) : StrMetric → Int
+  | .charLen s => ((st.strs s).charLen : Int)
+  | .byteLen s => ((st.strs s).byteLen : Int)
+
+/-- Semantic soundness of a single relational fact against `st`. -/
+def StrFactHolds (st : StrStore) : StrRelFact → Prop
+  | .varLo x lo => lo ≤ st.ints x
+  | .varHi x hi => st.ints x ≤ hi
+  | .metricLo m lo => lo ≤ evalStrMetric st m
+  | .diffLe lhs m d => evalSymIdx st lhs - evalStrMetric st m ≤ d
+
+/-- Semantic soundness of a relational bounds environment. -/
+def StrEnvSound (env : List StrRelFact) (st : StrStore) : Prop :=
+  ∀ f ∈ env, StrFactHolds st f
+
+/-- Queries whether `env` proves `lo ≤ x`. -/
+def provesVarLo (env : List StrRelFact) (x : VarId) (need : Int) : Bool :=
+  env.any (fun f => match f with | .varLo y lo => y == x && decide (need ≤ lo) | _ => false)
+
+/-- Queries whether `env` proves `x ≤ hi` for some `hi` and returns a proved upper bound. -/
+def provesVarHi (env : List StrRelFact) (x : VarId) (bound : Int) : Bool :=
+  env.any (fun f => match f with | .varHi y hi => y == x && decide (hi ≤ bound) | _ => false)
+
+/-- Queries whether `env` proves `need ≤ evalStrMetric m`. -/
+def provesMetricLo (env : List StrRelFact) (m : StrMetric) (need : Int) : Bool :=
+  env.any (fun f => match f with | .metricLo m' lo => m' == m && decide (need ≤ lo) | _ => false)
+
+/-- Queries whether `env` proves `0 ≤ evalSymIdx idx`. -/
+def provesIdxNonNeg (env : List StrRelFact) : SymIdx → Bool
+  | .const c => decide (0 ≤ c)
+  | .varOff x off => provesVarLo env x (-off)
+  | .sumOff x y off =>
+      -- Sound decomposition: `0 ≤ x ∧ 0 ≤ y ∧ 0 ≤ off` (or `x ≥ -off ∧ y ≥ 0`).
+      (provesVarLo env x 0 && provesVarLo env y 0 && decide (0 ≤ off)) ||
+      (provesVarLo env x (-off) && provesVarLo env y 0)
+
+/-- Queries whether `env` proves `evalSymIdx idx < evalStrMetric m` (mirroring `proves_term_index_in_bounds`). -/
+def provesTermInBounds (env : List StrRelFact) (m : StrMetric) (idx : SymIdx) : Bool :=
+  if !provesIdxNonNeg env idx then false
+  else
+    match idx with
+    | .const c => provesMetricLo env m (c + 1)
+    | _ =>
+        env.any (fun f => match f with
+          | .diffLe lhs m' d => lhs == idx && m' == m && decide (d ≤ -1)
+          | _ => false) ||
+        (match idx with
+         | .varOff x off =>
+             env.any (fun f => match f with
+               | .metricLo m' lo => m' == m && provesVarHi env x (lo - 1 - off)
+               | _ => false)
+         | _ => false)
+
+/-- Mirrors `crates/zed-check/src/rel_bounds/queries.rs::proves_str_call_in_bounds`:
+    - `byChar = true` (`s.char_at`): requires bounds against `charLen s` ONLY.
+    - `byChar = false` (`s.byte_at`): succeeds against `byteLen s` OR `charLen s`
+      (since valid UTF-8 guarantees `s.charLen ≤ s.byteLen`). -/
+def provesStrCallInBounds (env : List StrRelFact) (s : VarId) (idx : SymIdx) (byChar : Bool) : Bool :=
+  if byChar then
+    provesTermInBounds env (.charLen s) idx
+  else
+    provesTermInBounds env (.byteLen s) idx || provesTermInBounds env (.charLen s) idx
+
+/-- Helper lemma: `provesVarLo` is sound against `StrEnvSound`. -/
+theorem provesVarLo_sound (env : List StrRelFact) (st : StrStore) (x : VarId) (need : Int)
+    (hs : StrEnvSound env st) (hp : provesVarLo env x need = true) :
+    need ≤ st.ints x := by
+  obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hp
+  cases f with
+  | varLo y lo =>
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hm
+      have hhold := hs (.varLo y lo) hf
+      simp only [StrFactHolds] at hhold
+      rw [hm.1] at hhold; omega
+  | _ => cases hm
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesVarLo_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesVarLo_sound
+
+/-- Helper lemma: `provesVarHi` is sound against `StrEnvSound`. -/
+theorem provesVarHi_sound (env : List StrRelFact) (st : StrStore) (x : VarId) (bound : Int)
+    (hs : StrEnvSound env st) (hp : provesVarHi env x bound = true) :
+    st.ints x ≤ bound := by
+  obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hp
+  cases f with
+  | varHi y hi =>
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hm
+      have hhold := hs (.varHi y hi) hf
+      simp only [StrFactHolds] at hhold
+      rw [hm.1] at hhold; omega
+  | _ => cases hm
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesVarHi_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesVarHi_sound
+
+/-- Helper lemma: `provesMetricLo` is sound against `StrEnvSound`. -/
+theorem provesMetricLo_sound (env : List StrRelFact) (st : StrStore) (m : StrMetric) (need : Int)
+    (hs : StrEnvSound env st) (hp : provesMetricLo env m need = true) :
+    need ≤ evalStrMetric st m := by
+  obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hp
+  cases f with
+  | metricLo m' lo =>
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hm
+      have hhold := hs (.metricLo m' lo) hf
+      simp only [StrFactHolds] at hhold
+      rw [hm.1] at hhold; omega
+  | _ => cases hm
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesMetricLo_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesMetricLo_sound
+
+/-- Helper lemma: `provesIdxNonNeg` is sound against `StrEnvSound`. -/
+theorem provesIdxNonNeg_sound (env : List StrRelFact) (st : StrStore) (idx : SymIdx)
+    (hs : StrEnvSound env st) (hp : provesIdxNonNeg env idx = true) :
+    0 ≤ evalSymIdx st idx := by
+  cases idx with
+  | const c =>
+      simp only [provesIdxNonNeg, decide_eq_true_eq] at hp
+      exact hp
+  | varOff x off =>
+      have h := provesVarLo_sound env st x (-off) hs hp
+      simp only [evalSymIdx]; omega
+  | sumOff x y off =>
+      simp only [provesIdxNonNeg, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hp
+      simp only [evalSymIdx]
+      rcases hp with ⟨⟨hx, hy⟩, hoff⟩ | ⟨hx, hy⟩
+      · have h1 := provesVarLo_sound env st x 0 hs hx
+        have h2 := provesVarLo_sound env st y 0 hs hy
+        omega
+      · have h1 := provesVarLo_sound env st x (-off) hs hx
+        have h2 := provesVarLo_sound env st y 0 hs hy
+        omega
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesIdxNonNeg_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesIdxNonNeg_sound
+
+/-- Helper lemma: `provesTermInBounds` implies `0 ≤ evalSymIdx st idx < evalStrMetric st m`. -/
+theorem provesTermInBounds_sound (env : List StrRelFact) (st : StrStore)
+    (m : StrMetric) (idx : SymIdx)
+    (hs : StrEnvSound env st) (hp : provesTermInBounds env m idx = true) :
+    0 ≤ evalSymIdx st idx ∧ evalSymIdx st idx < evalStrMetric st m := by
+  unfold provesTermInBounds at hp
+  cases hnn : provesIdxNonNeg env idx with
+  | false => simp [hnn] at hp
+  | true =>
+      have hge0 := provesIdxNonNeg_sound env st idx hs hnn
+      simp only [hnn, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hp
+      refine ⟨hge0, ?_⟩
+      cases idx with
+      | const c =>
+          have hlo := provesMetricLo_sound env st m (c + 1) hs hp
+          simp only [evalSymIdx]; omega
+      | varOff x off =>
+          rcases Bool.or_eq_true_iff.mp hp with hdiff | hhi
+          · obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hdiff
+            cases f with
+            | diffLe lhs m' d =>
+                simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hm
+                have hhold := hs (.diffLe lhs m' d) hf
+                simp only [StrFactHolds] at hhold
+                rw [hm.1.1, hm.1.2] at hhold; omega
+            | _ => cases hm
+          · obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hhi
+            cases f with
+            | metricLo m' lo =>
+                simp only [Bool.and_eq_true, beq_iff_eq] at hm
+                have hhold := hs (.metricLo m' lo) hf
+                simp only [StrFactHolds] at hhold
+                rw [hm.1] at hhold
+                have hxhi := provesVarHi_sound env st x (lo - 1 - off) hs hm.2
+                simp only [evalSymIdx]; omega
+            | _ => cases hm
+      | sumOff x y off =>
+          simp only [Bool.or_false] at hp
+          obtain ⟨f, hf, hm⟩ := List.any_eq_true.mp hp
+          cases f with
+          | diffLe lhs m' d =>
+              simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hm
+              have hhold := hs (.diffLe lhs m' d) hf
+              simp only [StrFactHolds] at hhold
+              rw [hm.1.1, hm.1.2] at hhold; omega
+          | _ => cases hm
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesTermInBounds_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesTermInBounds_sound
+
+/-- Theorem 10 (Master Soundness of `provesStrCallInBounds`): Every string call discharged
+    by `provesStrCallInBounds` evaluates without `#outOfBounds` (`char_at` produces a valid
+    UTF-8 codepoint; `byte_at` produces a byte `≤ 255`). -/
+theorem provesStrCallInBounds_sound (env : List StrRelFact) (st : StrStore)
+    (s : VarId) (idx : SymIdx) (byChar : Bool)
+    (hs : StrEnvSound env st) (hp : provesStrCallInBounds env s idx byChar = true) :
+    match byChar with
+    | true =>
+        ∃ c, checkedCharAt (st.strs s) (evalSymIdx st idx) = .ok c ∧
+          1 ≤ c.bytes.length ∧ c.bytes.length ≤ 4
+    | false =>
+        ∃ b, checkedByteAt (st.strs s) (evalSymIdx st idx) = .ok b ∧ b ≤ 255 := by
+  cases byChar with
+  | true =>
+      unfold provesStrCallInBounds at hp
+      simp only [↓reduceIte] at hp
+      obtain ⟨h0, hlt⟩ := provesTermInBounds_sound env st (.charLen s) idx hs hp
+      obtain ⟨c, hok, h1, h4, _⟩ := charAt_in_charLen_total (st.strs s) (evalSymIdx st idx) h0 hlt
+      exact ⟨c, hok, h1, h4⟩
+  | false =>
+      unfold provesStrCallInBounds at hp
+      simp only [Bool.false_eq_true, ↓reduceIte, Bool.or_eq_true] at hp
+      rcases hp with hb | hc
+      · obtain ⟨h0, hlt⟩ := provesTermInBounds_sound env st (.byteLen s) idx hs hb
+        obtain ⟨b, hok, hu8, _⟩ := byteAt_in_byteLen_total (st.strs s) (evalSymIdx st idx) h0 hlt
+        exact ⟨b, hok, hu8⟩
+      · obtain ⟨h0, hlt⟩ := provesTermInBounds_sound env st (.charLen s) idx hs hc
+        obtain ⟨b, hok, hu8, _⟩ := byteAt_in_charLen_total (st.strs s) (evalSymIdx st idx) h0 hlt
+        exact ⟨b, hok, hu8⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.provesStrCallInBounds_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.provesStrCallInBounds_sound
+
+/-- Executable byte-sum loop over `0..<n` (`for i in 0..<s.byte_len { s.byte_at(i) }`). -/
+def sumBytesRange (s : Utf8Str) : Nat → StrRes Nat
+  | 0 => .ok 0
+  | k + 1 =>
+      match sumBytesRange s k, checkedByteAt s (k : Int) with
+      | .ok acc, .ok b => .ok (acc + b)
+      | _, _ => .outOfBounds
+
+/-- Theorem 11 (Loop Range Totality): `for i in 0..<s.byte_len { s.byte_at(i) }` never
+    faults `#outOfBounds` for any prefix `n ≤ s.byteLen`, and `0..<s.charLen` never faults
+    either `char_at` or `byte_at`. -/
+theorem range_loop_str_total (s : Utf8Str) :
+    (∀ n, n ≤ s.byteLen → ∃ acc, sumBytesRange s n = .ok acc) ∧
+    (∀ k : Nat, k < s.charLen →
+      checkedCharAt s (k : Int) ≠ .outOfBounds ∧
+      checkedByteAt s (k : Int) ≠ .outOfBounds) := by
+  refine ⟨fun n hn => ?_, fun k hk => ?_⟩
+  · induction n with
+    | zero => exact ⟨0, rfl⟩
+    | succ m ih =>
+        obtain ⟨acc, hacc⟩ := ih (by omega)
+        obtain ⟨b, hb, _, _⟩ := byteAt_in_byteLen_total s (m : Int) (by omega) (by omega)
+        exact ⟨acc + b, by simp [sumBytesRange, hacc, hb]⟩
+  · obtain ⟨_, _, _, _, hc⟩ := charAt_in_charLen_total s (k : Int) (by omega) (by omega)
+    obtain ⟨_, _, _, hb⟩ := byteAt_in_charLen_total s (k : Int) (by omega) (by omega)
+    exact ⟨hc, hb⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.range_loop_str_total' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms ZedVerify.StrByteCharTotalitySound.range_loop_str_total
+
+/-! ## Section 4: Fail-Closed Negative Controls (UTF-8 Asymmetry & Boundary Violations) -/
+
+/-- Valid 2-byte UTF-8 character `'é'` (`U+00E9` = `[0xC3, 0xA9]`). -/
+def utf8EAcute : Utf8Char :=
+  { bytes := [0xC3, 0xA9]
+    len_pos := by decide
+    len_le_4 := by decide
+    bytes_u8 := by decide }
+
+/-- Single-character, 2-byte UTF-8 string `"é"` (`charLen = 1`, `byteLen = 2`). -/
+def strEAcute : Utf8Str := [utf8EAcute]
+
+/-- Single ASCII character `'a'` (`[0x61]`, `charLen = 1`, `byteLen = 1`). -/
+def utf8AsciiA : Utf8Char :=
+  { bytes := [0x61]
+    len_pos := by decide
+    len_le_4 := by decide
+    bytes_u8 := by decide }
+
+/-- Negative Control 1 (CRITICAL UTF-8 Asymmetry): `0 ≤ i < s.byte_len` MUST NEVER prove
+    `s.char_at(i)` total! On `"é"` (`charLen = 1`, `byteLen = 2`) at `i = 1`:
+    `byte_at(1) = .ok 0xA9` succeeds, `char_at(1) = .outOfBounds` faults, and
+    `provesStrCallInBounds` accepts `byChar = false` while rejecting `byChar = true`. -/
+theorem neg_byteLen_never_proves_charAt_total :
+    let env : List StrRelFact := [.varLo 1 0, .diffLe (.varOff 1 0) (.byteLen 0) (-1)]
+    strEAcute.charLen = 1 ∧
+    strEAcute.byteLen = 2 ∧
+    checkedByteAt strEAcute 1 = .ok 0xA9 ∧
+    checkedCharAt strEAcute 1 = .outOfBounds ∧
+    provesStrCallInBounds env 0 (.varOff 1 0) false = true ∧
+    provesStrCallInBounds env 0 (.varOff 1 0) true = false := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_byteLen_never_proves_charAt_total' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_byteLen_never_proves_charAt_total
+
+/-- Negative Control 2 (Off-by-one `i ≤ s.byte_len` / `i = s.char_len`): Both fault
+    `#outOfBounds` and are rejected by `provesStrCallInBounds`. -/
+theorem neg_off_by_one_str_bounds :
+    let envByte : List StrRelFact := [.varLo 1 0, .diffLe (.varOff 1 0) (.byteLen 0) 0]
+    let envChar : List StrRelFact := [.varLo 1 0, .diffLe (.varOff 1 0) (.charLen 0) 0]
+    checkedByteAt strEAcute 2 = .outOfBounds ∧
+    checkedCharAt strEAcute 1 = .outOfBounds ∧
+    provesStrCallInBounds envByte 0 (.varOff 1 0) false = false ∧
+    provesStrCallInBounds envChar 0 (.varOff 1 0) true = false := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_off_by_one_str_bounds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_off_by_one_str_bounds
+
+/-- Negative Control 3 (Potentially negative `i` with only `i < s.byte_len`): Faults
+    `#outOfBounds` at `i = -1` and is rejected by `provesStrCallInBounds`. -/
+theorem neg_negative_idx_str_bounds :
+    let env : List StrRelFact := [.diffLe (.varOff 1 0) (.byteLen 0) (-1)]
+    checkedByteAt strEAcute (-1) = .outOfBounds ∧
+    checkedCharAt strEAcute (-1) = .outOfBounds ∧
+    provesStrCallInBounds env 0 (.varOff 1 0) false = false ∧
+    provesStrCallInBounds env 0 (.varOff 1 0) true = false := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_negative_idx_str_bounds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_negative_idx_str_bounds
+
+/-- Negative Control 4 (Potentially negative `start` in `start + i < s.byte_len`):
+    `start = -5, i = 2` satisfies `i ≥ 0 ∧ start + i < 2`, yet `byte_at(-3) = .outOfBounds`
+    and `provesStrCallInBounds` rejects fail-closed. -/
+theorem neg_negative_start_sum_offset :
+    let env : List StrRelFact := [.varLo 2 0, .diffLe (.sumOff 1 2 0) (.byteLen 0) (-1)]
+    checkedByteAt strEAcute ((-5 : Int) + 2) = .outOfBounds ∧
+    provesStrCallInBounds env 0 (.sumOff 1 2 0) false = false := by
+  decide
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_negative_start_sum_offset' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_negative_start_sum_offset
+
+/-- Negative Control 5 (Asymmetric strings `s1` vs `s2`): `0 ≤ i < s1.byte_len` never
+    proves `s2.byte_at(i)` total when `s1 ≠ s2`. -/
+theorem neg_asymmetric_strings_no_bleed :
+    let s1 : Utf8Str := [utf8AsciiA, utf8AsciiA, utf8AsciiA]
+    let s2 : Utf8Str := [utf8AsciiA]
+    let env : List StrRelFact := [.varLo 2 0, .diffLe (.varOff 2 0) (.byteLen 0) (-1)]
+    checkedByteAt s1 2 = .ok 0x61 ∧
+    checkedByteAt s2 2 = .outOfBounds ∧
+    provesStrCallInBounds env 0 (.varOff 2 0) false = true ∧
+    provesStrCallInBounds env 1 (.varOff 2 0) false = false := by
+  decide
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_asymmetric_strings_no_bleed' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_asymmetric_strings_no_bleed
+
+/-- Negative Control 6 (Empty string `""` constant literal): `idxProvedInBounds 0 0 0 = false`
+    and both `byte_at(0)` and `char_at(0)` fault `#outOfBounds`. -/
+theorem neg_empty_string_faults :
+    let emptyStr : Utf8Str := []
+    idxProvedInBounds 0 0 emptyStr.byteLen = false ∧
+    idxProvedInBounds 0 0 emptyStr.charLen = false ∧
+    checkedByteAt emptyStr 0 = .outOfBounds ∧
+    checkedCharAt emptyStr 0 = .outOfBounds := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+/--
+info: 'ZedVerify.StrByteCharTotalitySound.neg_empty_string_faults' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrByteCharTotalitySound.neg_empty_string_faults
+
+end ZedVerify.StrByteCharTotalitySound
