@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, DefKind};
@@ -283,7 +283,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -406,7 +406,7 @@ impl TaintBuilder<'_> {
         call_eid: ExprId,
         args: &[CallArg],
         locals: &FastHashMap<DefId, TaintVal>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> Vec<TaintVal> {
         let mut out = Vec::with_capacity(args.len());
         for (idx, a) in args.iter().enumerate() {

@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::{DenseMap, DiGraphBuilder, NodeId as DsNodeId};
+use super::slot_forward::ExprValsMap;
+use zed_ds::{DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -206,7 +207,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -279,7 +280,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {

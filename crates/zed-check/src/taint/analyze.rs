@@ -22,6 +22,7 @@ use super::outer_calls::OuterParamFnCall;
 use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_flow::SinkFlowState;
 use super::sinks::{SanitizerAuditEntry, TaintConfig, TaintViolation, make_return_violation};
+use super::slot_forward::ExprValsMap;
 use super::transfer::{TaintVal, extract_secret_subset};
 use super::{TaintSummary, TaintTable, compute_taint_summary_digest};
 
@@ -109,6 +110,7 @@ pub(super) struct TaintBuilder<'a> {
     pub(super) env_arena: ClosureEnvArena,
     pub(super) node_ret_closure_env: Vec<EnvId>,
     pub(super) ret_env_changed: bool,
+    pub(super) param_call_changed: bool,
 }
 
 /// Runs dead-branch-excluded `O(|AST| + V + E)` taint analysis over a unit using
@@ -130,6 +132,7 @@ pub fn analyze_unit_taint(
         effects,
         interner,
         &TaintConfig::standard(),
+        true,
     )
 }
 
@@ -138,6 +141,10 @@ pub(crate) type TypedCallMaps<'a> = (
     Option<&'a FastHashMap<ExprId, Vec<usize>>>,
 );
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal taint entrypoint threads AST, resolution, typed call maps, effects, interner, config, and expr-summary flag"
+)]
 pub(crate) fn analyze_unit_taint_full(
     ast: &AstArena,
     top_decls: &[DeclId],
@@ -146,6 +153,7 @@ pub(crate) fn analyze_unit_taint_full(
     effects: &EffectTable,
     interner: &Interner,
     config: &TaintConfig,
+    populate_expr_summaries: bool,
 ) -> TaintTable {
     let mut b = TaintBuilder::new(ast, resolved, typed_maps, effects, interner, config);
     b.collect_unit(top_decls);
@@ -161,12 +169,16 @@ pub(crate) fn analyze_unit_taint_full(
     for s in &mut summaries {
         s.digest = compute_taint_summary_digest(s, &b.lattice);
     }
-    let mut expr_vals: DenseMap<u32, TaintVal> = DenseMap::new();
+    let mut expr_summaries: DenseMap<u32, TaintSummary> = DenseMap::new();
     let mut violations = Vec::new();
     let mut diags = DiagBag::new();
 
     b.record_flows = false;
-    b.check_all_callables(&summaries, &mut expr_vals, &mut violations);
+    b.check_all_callables(
+        &summaries,
+        populate_expr_summaries.then_some(&mut expr_summaries),
+        &mut violations,
+    );
     if b.lattice.overflowed() {
         let span = b.nodes.first().map_or_else(Span::synthetic, |n| n.span);
         violations.push(make_invalid_facet_violation(span));
@@ -176,7 +188,7 @@ pub(crate) fn analyze_unit_taint_full(
     for v in &violations {
         diags.push(v.diag.clone());
     }
-    b.finish_table(summaries, expr_vals, violations, diags)
+    b.finish_table(summaries, expr_summaries, violations, diags)
 }
 
 impl<'a> TaintBuilder<'a> {
@@ -243,6 +255,7 @@ impl<'a> TaintBuilder<'a> {
             env_arena: ClosureEnvArena::new(),
             node_ret_closure_env: Vec::new(),
             ret_env_changed: false,
+            param_call_changed: false,
         }
     }
 
@@ -271,7 +284,7 @@ impl<'a> TaintBuilder<'a> {
         let sccs = tarjan_scc(&graph);
         let mut summaries: Vec<TaintSummary> =
             self.nodes.iter().map(|m| self.seed_summary(m)).collect();
-        let mut scratch_exprs = DenseMap::new();
+        let mut scratch_exprs = ExprValsMap::new();
         self.record_flows = true;
         for comp in &sccs.components {
             let cyclic =
@@ -290,7 +303,7 @@ impl<'a> TaintBuilder<'a> {
         &mut self,
         nid: usize,
         summaries: &[TaintSummary],
-        expr_vals: &mut DenseMap<u32, TaintVal>,
+        expr_vals: &mut ExprValsMap,
     ) -> TaintSummary {
         let Some(body) = self.nodes[nid].body else {
             return summaries[nid];
@@ -306,11 +319,13 @@ impl<'a> TaintBuilder<'a> {
         self.cur_eval_nid = Some(nid as u32);
         let prev_sink = std::mem::replace(&mut self.cur_sink_pmask, ParamMask::EMPTY);
         let mut locals = self.seed_param_locals(nid);
+        expr_vals.clear();
         let mut body_val =
             self.eval_expr_tree(body, in_cs, summaries, &mut locals, expr_vals, None);
         if is_val_bind && !self.nodes[nid].extra_exprs.is_empty() {
             let extras = self.nodes[nid].extra_exprs.clone();
             for ex in extras {
+                expr_vals.clear();
                 let ev = self.eval_expr_tree(ex, in_cs, summaries, &mut locals, expr_vals, None);
                 body_val.join_in_place(&ev);
             }
@@ -403,9 +418,10 @@ impl<'a> TaintBuilder<'a> {
     fn check_all_callables(
         &mut self,
         summaries: &[TaintSummary],
-        expr_vals: &mut DenseMap<u32, TaintVal>,
+        mut expr_summaries: Option<&mut DenseMap<u32, TaintSummary>>,
         violations: &mut Vec<TaintViolation>,
     ) {
+        let mut expr_vals = ExprValsMap::new();
         for nid in 0..self.nodes.len() {
             if let TaintNodeKey::Lambda(e) | TaintNodeKey::ParamDefault(e) = self.nodes[nid].key
                 && self.effects.is_branch_dead(e)
@@ -422,26 +438,31 @@ impl<'a> TaintBuilder<'a> {
             self.cur_eval_nid = Some(nid as u32);
             let mut locals = self.seed_param_locals(nid);
             let body_val = if let Some(b) = body {
-                self.eval_expr_tree(
+                expr_vals.clear();
+                let v = self.eval_expr_tree(
                     b,
                     in_cs,
                     summaries,
                     &mut locals,
-                    expr_vals,
+                    &mut expr_vals,
                     Some(violations),
-                )
+                );
+                expr_vals.flush_into_summaries(expr_summaries.as_deref_mut(), &self.lattice);
+                v
             } else {
                 TaintVal::CLEAN
             };
             for extra in extras {
+                expr_vals.clear();
                 let _ = self.eval_expr_tree(
                     extra,
                     in_cs,
                     summaries,
                     &mut locals,
-                    expr_vals,
+                    &mut expr_vals,
                     Some(violations),
                 );
+                expr_vals.flush_into_summaries(expr_summaries.as_deref_mut(), &self.lattice);
             }
             self.cur_eval_nid = prev_nid;
             let meta = &self.nodes[nid];
@@ -470,13 +491,5 @@ impl<'a> TaintBuilder<'a> {
                 }
             }
         }
-    }
-
-    /// Returns the owning callable whose parameter `DefId`s are visible inside
-    /// `nid` in `O(1)` (`R6-R9-U4`).
-    pub(super) fn param_owner_for_node(&self, nid: u32) -> u32 {
-        self.param_default_owner
-            .get(&nid)
-            .map_or(nid, |&(owner, _)| owner)
     }
 }

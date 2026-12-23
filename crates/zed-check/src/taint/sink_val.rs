@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -19,6 +19,7 @@ use super::outer_calls::CallChainMap;
 use super::param_flow::ParamPathBind;
 use super::param_mask::{OuterCaptures, ParamMask};
 use super::sinks::TaintViolation;
+use super::slot_forward::{merge_param_call_taint, same_param_call_shape};
 use super::transfer::{TaintVal, extract_secret_subset};
 
 impl TaintBuilder<'_> {
@@ -106,18 +107,25 @@ impl TaintBuilder<'_> {
     }
 
     /// Returns `true` iff `call_eid` is a UFCS method call (not bound to a
-    /// `Decl::Method`) whose method name matches an enclosing parameter in `O(1)`.
+    /// `Method` or `Prelude` definition) whose method name matches a
+    /// non-pure-data enclosing parameter in `O(1)`.
     pub(super) fn is_param_ufcs_call(&self, call_eid: ExprId, method: SymId) -> bool {
-        let selected_is_method = self
+        let selected_is_non_param = self
             .selected_calls
             .and_then(|s| s.get(call_eid.0))
             .and_then(|d| self.resolved.def(*d))
-            .is_some_and(|info| matches!(info.kind, zed_resolve::DefKind::Method { .. }));
-        !selected_is_method
+            .is_some_and(|info| {
+                matches!(
+                    info.kind,
+                    zed_resolve::DefKind::Method { .. } | zed_resolve::DefKind::Prelude { .. }
+                )
+            });
+        !selected_is_non_param
             && self.cur_eval_nid.is_some_and(|nid| {
                 self.nodes[nid as usize]
                     .param_name_to_idx
-                    .contains_key(&method)
+                    .get(&method)
+                    .is_some_and(|&pidx| !self.is_node_param_pure_data(nid as usize, pidx))
             })
     }
 
@@ -166,12 +174,23 @@ impl TaintBuilder<'_> {
         );
     }
 
-    pub(super) fn push_param_fn_call(&mut self, nid: usize, call: ParamFnCall) {
+    pub(super) fn push_param_fn_call(&mut self, nid: usize, mut call: ParamFnCall) {
+        if self.is_node_param_pure_data(nid, call.fn_param) {
+            return;
+        }
+        if call.field_path.len() > super::MAX_FLOW_PATH_DEPTH {
+            call.field_path.truncate(super::MAX_FLOW_PATH_DEPTH);
+        }
         if let Some(seen) = self.node_param_fn_seen.get_mut(nid)
             && seen.insert(call.clone())
             && let Some(list) = self.node_param_fn_calls.get_mut(nid)
         {
-            list.push(call);
+            if let Some(existing) = list.iter_mut().find(|c| same_param_call_shape(c, &call)) {
+                self.param_call_changed |= merge_param_call_taint(existing, &call);
+            } else {
+                list.push(call);
+                self.param_call_changed = true;
+            }
         }
     }
 
@@ -196,7 +215,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -276,7 +295,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -389,7 +408,7 @@ impl TaintBuilder<'_> {
         positional: bool,
         call_span: Span,
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let mut sink_names = Vec::new();
@@ -426,7 +445,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let call_span = self.ast.expr_span(call_eid).unwrap_or_else(Span::synthetic);

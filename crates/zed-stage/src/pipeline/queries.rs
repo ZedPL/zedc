@@ -72,7 +72,12 @@ pub(crate) fn compile_parsed_unit_with_intrinsics(
         parsed,
         resolved,
         source,
-        (intrinsic_cfg, limits, settle_production, false),
+        (
+            intrinsic_cfg,
+            limits,
+            settle_production,
+            super::StagePostCheckMode::Full,
+        ),
         interner,
         post_check_hook,
         taint_cfg,

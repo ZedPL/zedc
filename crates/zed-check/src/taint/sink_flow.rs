@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -432,7 +432,7 @@ impl TaintBuilder<'_> {
         call_sp: Span,
         in_cs: bool,
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> Option<TaintVal> {
         let name = self.interner.resolve(op)?;

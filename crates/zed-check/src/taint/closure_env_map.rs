@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -445,7 +445,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &mut CallChainMap,
         violations: Option<&mut Vec<TaintViolation>>,

@@ -130,6 +130,18 @@ pub fn elaborate_unit_checked_with_roots(
     })
 }
 
+/// Returns `true` iff `top_decls` contains any `with mustConsume(...)` resource
+/// declarations that require ZIR linear consumption verification.
+#[must_use]
+pub fn unit_has_must_consume_decls(
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    interner: &Interner,
+) -> bool {
+    interner.get("mustConsume").is_some()
+        && !collect_unit_must_consume_decls(ast, top_decls, interner).is_empty()
+}
+
 /// Returns `true` when `typed` contains surface AD/symbolic call sites that require
 /// ZIR AD lowering rather than direct AST-to-kernel lowering.
 #[must_use]

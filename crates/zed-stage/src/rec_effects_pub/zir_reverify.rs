@@ -1,6 +1,8 @@
 //! Fail-closed ZIR-bound re-verification of published SCCs and `O(V + E)`
 //! uncertified-caller parameter-bound violation downgrading (`R4-R4-U4`).
 
+#![forbid(unsafe_code)]
+
 use zed_ds::DenseMap;
 use zed_hash::FastHashSet;
 use zed_intern::Interner;
@@ -21,6 +23,11 @@ pub(crate) fn reverify_sccs_against_zir_module(
     func_ids: &DenseMap<DefId, FuncId>,
     interner: &Interner,
 ) -> (usize, Vec<DefId>) {
+    if !effects.sccs.iter().any(|scc| {
+        scc.encoded_cert.is_some() && scc.members.iter().any(|&d| func_ids.get(d).is_some())
+    }) {
+        return (0, Vec::new());
+    }
     let (mut down_sccs, mut down_defs) = (0usize, Vec::new());
     let ctx_res = ZirTerminationContext::new(module, interner);
     let user_fids: FastHashSet<FuncId> = func_ids.iter().map(|(_, &fid)| fid).collect();

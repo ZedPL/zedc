@@ -403,7 +403,7 @@ impl TaintBuilder<'_> {
         self.flow_for_def_deps_in(def_id, self.cur_eval_nid, deps)
     }
 
-    fn flow_for_def_deps_in(
+    pub(super) fn flow_for_def_deps_in(
         &self,
         def_id: DefId,
         cur_owner: Option<u32>,

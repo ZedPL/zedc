@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -74,7 +74,7 @@ pub(super) struct DispatchCtx<'a> {
     pub(super) summaries: &'a [TaintSummary],
     pub(super) param_paths: &'a FastHashMap<DefId, ParamPathBind>,
     pub(super) call_chains: &'a CallChainMap,
-    pub(super) expr_vals: &'a DenseMap<u32, TaintVal>,
+    pub(super) expr_vals: &'a ExprValsMap,
     pub(super) closure_envs: &'a ClosureEnvMap,
 }
 
@@ -92,7 +92,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -127,7 +127,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {

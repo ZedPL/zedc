@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -75,7 +75,7 @@ impl TaintBuilder<'_> {
         args: &[CallArg],
         arg_vals: &[TaintVal],
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let operands = self.collect_unresolved_operands(call_eid, receiver, args, arg_vals);
@@ -144,7 +144,7 @@ impl TaintBuilder<'_> {
         sink_name: &str,
         sink_idx: usize,
         operands: &[MappedArgSlot],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let Some(rule) = self.config.find_sink(sink_name, false).cloned() else {

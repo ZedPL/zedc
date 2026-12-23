@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -21,7 +21,6 @@ use super::path_map::{project_entries_by_path, project_flow_by_path, project_par
 use super::sink_demand::map_call_arg_param_indices;
 use super::sink_nested::{ExprFlowVal, FlowWork};
 use super::sink_unresolved::resolve_pun_def;
-use super::transfer::TaintVal;
 use super::{merge_strings, merge_u32s, merge_unique};
 
 impl TaintBuilder<'_> {
@@ -73,7 +72,7 @@ impl TaintBuilder<'_> {
         &self,
         expr_id: ExprId,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> Option<ParamPathBind> {
         let (base, suffix, mut overwritten) = self.peel_field_chain_full(expr_id);
         if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(base)
@@ -95,14 +94,15 @@ impl TaintBuilder<'_> {
                 overwritten,
             });
         }
+        if !self.is_direct_param_base(base) {
+            return None;
+        }
         let bv = self.live_val(base, expr_vals);
-        (!bv.param_mask.is_empty() && (!suffix.is_empty() || !overwritten.is_empty())).then_some(
-            ParamPathBind {
-                pmask: bv.param_mask,
-                prefix: suffix,
-                overwritten,
-            },
-        )
+        (!bv.param_mask.is_empty()).then_some(ParamPathBind {
+            pmask: bv.param_mask,
+            prefix: suffix,
+            overwritten,
+        })
     }
 
     /// Extracts `(param_mask, field_path)` when `expr_id` reads a callable or
@@ -111,7 +111,7 @@ impl TaintBuilder<'_> {
         &self,
         expr_id: ExprId,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> Option<(ParamMask, Vec<SymId>)> {
         let (base, suffix, _) = self.peel_field_chain_full(expr_id);
         if let Some(Resolution::Single(d)) = self.resolved.expr_resolution(base)
@@ -124,6 +124,9 @@ impl TaintBuilder<'_> {
             combined.extend(suffix);
             return Some((prev.pmask.clone(), combined));
         }
+        if !self.is_direct_param_base(base) {
+            return None;
+        }
         let bv = self.live_val(base, expr_vals);
         (!bv.param_mask.is_empty()).then_some((bv.param_mask, suffix))
     }
@@ -135,7 +138,7 @@ impl TaintBuilder<'_> {
         pat: PatId,
         src: ExprId,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) {
         let Some((pmask, base_path)) = self.extract_param_field_access(src, param_paths, expr_vals)
         else {

@@ -32,7 +32,7 @@ use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Type, TypeId};
 use crate::effects::EffectTable;
 use crate::env::TypedUnit;
 use crate::taint::{
-    TaintConfig, analyze_unit_taint_full, check_typed_unit_taint, direct_external_source_taint,
+    TaintConfig, analyze_unit_taint_full, direct_external_source_taint,
     publish_taint_summaries_into_effects,
 };
 use crate::tensor::check_ast_tensor_shapes;
@@ -228,21 +228,28 @@ pub fn check_typed_unit_facets_with_taint(
         || !typed.r7.rt_compile_sites.is_empty()
         || unit_may_carry_taint(ast, resolved, &typed.effects, interner)
     {
-        let table = match taint_cfg {
-            Some(cfg) => analyze_unit_taint_full(
-                ast,
-                top_decls,
-                resolved,
-                (
-                    Some(&typed.selected_calls),
-                    Some(&typed.indirect_call_arg_order),
-                ),
-                &typed.effects,
-                interner,
-                cfg,
-            ),
-            None => check_typed_unit_taint(ast, top_decls, resolved, typed, interner),
+        let need_expr_summaries = !typed.r7.rt_compile_sites.is_empty();
+        let default_cfg;
+        let cfg = match taint_cfg {
+            Some(c) => c,
+            None => {
+                default_cfg = TaintConfig::standard();
+                &default_cfg
+            }
         };
+        let table = analyze_unit_taint_full(
+            ast,
+            top_decls,
+            resolved,
+            (
+                Some(&typed.selected_calls),
+                Some(&typed.indirect_call_arg_order),
+            ),
+            &typed.effects,
+            interner,
+            cfg,
+            need_expr_summaries,
+        );
         extend_new(typed, table.diags.as_slice().iter().cloned());
         publish_taint_summaries_into_effects(&table, &mut typed.effects, interner);
         crate::rt_compile_wire::check_unit_rt_compile_security(

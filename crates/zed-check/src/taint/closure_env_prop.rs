@@ -22,6 +22,7 @@ use super::hof_carry::push_indexed_extra_exprs;
 use super::outer_calls::CallChainMap;
 use super::param_flow::collect_block_exposed_and_returns;
 use super::sinks::TaintViolation;
+use super::slot_forward::ExprValsMap;
 use super::transfer::{DeclTaintAnnots, TaintVal};
 use super::{TaintSummary, TaintTable, compute_taint_summary_digest, tv_to_summary};
 
@@ -339,7 +340,7 @@ impl<'a> TaintBuilder<'a> {
         keys: &[IndexKey],
         value: ExprId,
         boundaries: &[BoundaryItem],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let mut tv = self.live_val(value, expr_vals);
         let mut extras = Vec::new();
@@ -446,7 +447,7 @@ impl<'a> TaintBuilder<'a> {
     pub(super) fn finish_table(
         self,
         summaries: Vec<TaintSummary>,
-        expr_vals: DenseMap<u32, TaintVal>,
+        expr_summaries: DenseMap<u32, TaintSummary>,
         violations: Vec<TaintViolation>,
         diags: DiagBag,
     ) -> TaintTable {
@@ -471,10 +472,6 @@ impl<'a> TaintBuilder<'a> {
             if !def_summaries.contains_key(def_id) {
                 let _ = def_summaries.insert(def_id, tv_to_summary(tv, &self.lattice));
             }
-        }
-        let mut expr_summaries = DenseMap::new();
-        for (raw_eid, tv) in expr_vals.iter() {
-            let _ = expr_summaries.insert(raw_eid, tv_to_summary(tv, &self.lattice));
         }
         TaintTable {
             lattice: self.lattice,

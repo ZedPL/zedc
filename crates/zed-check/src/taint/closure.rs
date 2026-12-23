@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
+use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -17,6 +17,7 @@ use super::TaintSummary;
 use super::analyze::{TaintBuilder, TaintNodeKey};
 use super::flow_worklist::{join_summary, summary_changed};
 use super::lattice::TaintSet;
+use super::slot_forward::ExprValsMap;
 use super::transfer::TaintVal;
 
 type ClosureWorklist = (Vec<Vec<usize>>, Vec<bool>, VecDeque<usize>);
@@ -34,7 +35,7 @@ impl<'a> TaintBuilder<'a> {
         comp: &[DsNodeId],
         graph: &DiGraph,
         summaries: &mut [TaintSummary],
-        scratch_exprs: &mut DenseMap<u32, TaintVal>,
+        scratch_exprs: &mut ExprValsMap,
     ) {
         let mut comp_pos: FastHashMap<usize, usize> = FastHashMap::default();
         for (i, &u) in comp.iter().enumerate() {
@@ -55,16 +56,14 @@ impl<'a> TaintBuilder<'a> {
             let nid = comp[pos].index();
             let prev_ret_pm = self.node_ret_pmask[nid].clone();
             let prev_sink_pm = self.node_sink_pmask[nid].clone();
-            let prev_pfc_len = self.node_param_fn_calls[nid].len();
-            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
             self.ret_env_changed = false;
+            self.param_call_changed = false;
             let raw = self.compute_node_summary(nid, summaries, scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             if summary_changed(&summaries[nid], &joined)
                 || self.node_ret_pmask[nid] != prev_ret_pm
                 || self.node_sink_pmask[nid] != prev_sink_pm
-                || self.node_param_fn_calls[nid].len() != prev_pfc_len
-                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
+                || self.param_call_changed
                 || self.ret_env_changed
             {
                 summaries[nid] = joined;
@@ -89,22 +88,20 @@ impl<'a> TaintBuilder<'a> {
             return summaries;
         };
         let n = self.nodes.len();
-        let mut scratch_exprs = DenseMap::new();
+        let mut scratch_exprs = ExprValsMap::new();
         while let Some(nid) = queue.pop_front() {
             in_q[nid] = false;
             let prev_cap = self.node_captured_pmask[nid].clone();
             let prev_ret_pm = self.node_ret_pmask[nid].clone();
             let prev_sink_pm = self.node_sink_pmask[nid].clone();
-            let prev_pfc_len = self.node_param_fn_calls[nid].len();
-            let prev_opfc_len = self.node_outer_param_fn_calls[nid].len();
             self.ret_env_changed = false;
+            self.param_call_changed = false;
             let raw = self.compute_node_summary(nid, &summaries, &mut scratch_exprs);
             let joined = join_summary(&summaries[nid], &raw);
             let cap_changed = self.node_captured_pmask[nid] != prev_cap
                 || self.node_ret_pmask[nid] != prev_ret_pm
                 || self.node_sink_pmask[nid] != prev_sink_pm
-                || self.node_param_fn_calls[nid].len() != prev_pfc_len
-                || self.node_outer_param_fn_calls[nid].len() != prev_opfc_len
+                || self.param_call_changed
                 || self.ret_env_changed;
             if summary_changed(&summaries[nid], &joined) || cap_changed {
                 summaries[nid] = joined;
@@ -429,7 +426,7 @@ impl<'a> TaintBuilder<'a> {
         &self,
         sid: StmtId,
         no_tail: bool,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let get = |id: ExprId| self.live_val(id, expr_vals);
         match self.ast.stmt(sid) {
@@ -484,7 +481,7 @@ impl<'a> TaintBuilder<'a> {
         no_tail: bool,
         targets: &[BindTarget],
         value: ExprId,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         if (!local && no_tail) || self.targets_have_prime(targets) {
             self.live_val(value, expr_vals)

@@ -1,6 +1,8 @@
 //! Memory-lean AOT build and check-only workspace compilation that drops multi-unit
 //! AST/resolution arenas immediately after linking.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -10,7 +12,7 @@ use zed_codegen::AtomTable;
 use zed_intern::Interner;
 use zed_kernel::BuiltinAtoms;
 use zed_span::{FileId, SourceMap};
-use zed_stage::{compile_unit_for_kernel_cover, compile_unit_interleaved_with_taint_and_hook};
+use zed_stage::{compile_unit_for_check, compile_unit_for_kernel_cover};
 use zed_syntax::SyntaxMode;
 
 use super::{
@@ -166,7 +168,7 @@ fn compile_source_for_check(
         trusted_prelude_start,
     };
     let mut proof_discharge = crate::proof_discharge::ProofDischargeReport::default();
-    let mut staged = compile_unit_interleaved_with_taint_and_hook(
+    let mut staged = compile_unit_for_check(
         file_id,
         &effective,
         icfg,

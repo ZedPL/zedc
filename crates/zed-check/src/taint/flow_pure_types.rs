@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
@@ -375,7 +375,7 @@ impl<'a> TaintBuilder<'a> {
         sid: StmtId,
         sp: Span,
         cur_pc: &TaintVal,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         closure_envs: &mut ClosureEnvMap,

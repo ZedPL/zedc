@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -36,7 +36,7 @@ struct CalleeApplyCtx<'a> {
     summaries: &'a [TaintSummary],
     param_paths: &'a FastHashMap<DefId, ParamPathBind>,
     call_chains: &'a CallChainMap,
-    expr_vals: &'a DenseMap<u32, TaintVal>,
+    expr_vals: &'a ExprValsMap,
 }
 
 impl TaintBuilder<'_> {
@@ -79,7 +79,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &mut CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -167,7 +167,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -223,7 +223,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &CallChainMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
@@ -311,7 +311,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {

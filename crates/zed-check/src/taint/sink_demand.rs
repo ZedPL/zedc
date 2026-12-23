@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{CallArg, Expr, ExprId};
@@ -43,7 +43,7 @@ impl TaintBuilder<'_> {
         positional: bool,
         call_span: Span,
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let labels: Vec<Option<SymId>> = if positional {
@@ -112,7 +112,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         call_span: Span,
         summaries: &[TaintSummary],
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) {
         let is_decl_method = decl_nid
@@ -180,7 +180,7 @@ impl TaintBuilder<'_> {
         val_expr: Option<ExprId>,
         fallback: &TaintVal,
         default_span: Span,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> (TaintVal, Span) {
         if rule.check_first_array_elem
             && let Some(val_eid) = val_expr

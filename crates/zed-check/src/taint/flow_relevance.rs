@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -255,7 +255,7 @@ impl<'a> TaintBuilder<'a> {
         target: &PushTarget,
         value: ExprId,
         cur_pc: &TaintVal,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
     ) {
@@ -271,7 +271,7 @@ impl<'a> TaintBuilder<'a> {
         &self,
         target: &PushTarget,
         value: ExprId,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let mut tv = self.live_val(value, expr_vals);
         for &k in &target.keys {
@@ -357,7 +357,7 @@ impl<'a> TaintBuilder<'a> {
     pub(super) fn eval_expr_stmt_block_taint(
         &self,
         e: ExprId,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let (mutates_or_returns, breaks_loop) = self.expr_block_stmt_effect(e);
         if breaks_loop {

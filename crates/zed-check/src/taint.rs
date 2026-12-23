@@ -44,6 +44,7 @@ mod sink_nested;
 mod sink_unresolved;
 mod sink_val;
 mod sinks;
+mod slot_forward;
 mod struct_defaults;
 mod transfer;
 
@@ -337,6 +338,7 @@ pub fn analyze_unit_taint_with_config(
         effects,
         interner,
         config,
+        true,
     )
 }
 
@@ -361,6 +363,7 @@ pub fn check_typed_unit_taint(
         &typed.effects,
         interner,
         &TaintConfig::standard(),
+        true,
     )
 }
 

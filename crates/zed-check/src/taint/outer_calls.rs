@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
@@ -22,6 +22,7 @@ use super::lattice::TaintSet;
 use super::param_flow::ParamPathBind;
 use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_unresolved::{MappedArgSlot, ResolvedCallArg};
+use super::slot_forward::merge_outer_call_taint;
 use super::transfer::TaintVal;
 
 impl TaintBuilder<'_> {
@@ -42,7 +43,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &mut CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> ParamMask {
         if let Some(prev_chain) = call_chains.expr_chain.get(&callee.0).cloned() {
             return self.extend_and_record_call_chain(
@@ -153,10 +154,13 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &mut CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> ParamMask {
-        if let Some((pmask, fpath)) =
-            self.extract_param_field_access(callee, param_paths, expr_vals)
+        if let Some((pmask, fpath)) = self
+            .extract_param_field_access(callee, param_paths, expr_vals)
+            .or_else(|| {
+                (!callee_val.param_mask.is_empty()).then(|| (callee_val.param_mask.clone(), vec![]))
+            })
         {
             self.record_param_fn_call(&pmask, fpath.clone(), args, arg_vals);
             self.seed_call_chain(
@@ -298,22 +302,22 @@ impl TaintBuilder<'_> {
         )
     }
 
-    pub(super) fn push_outer_param_fn_call(&mut self, nid: usize, call: OuterParamFnCall) {
+    pub(super) fn push_outer_param_fn_call(&mut self, nid: usize, mut call: OuterParamFnCall) {
+        if self.is_node_param_pure_data(call.owner_nid as usize, call.fn_param) {
+            return;
+        }
+        if call.field_path.len() > super::MAX_FLOW_PATH_DEPTH {
+            call.field_path.truncate(super::MAX_FLOW_PATH_DEPTH);
+        }
         if let Some(seen) = self.node_outer_param_fn_seen.get_mut(nid)
             && seen.insert(call.clone())
             && let Some(list) = self.node_outer_param_fn_calls.get_mut(nid)
         {
             if let Some(existing) = list.iter_mut().find(|c| same_outer_call_shape(c, &call)) {
-                for (ea, na) in existing.args.iter_mut().zip(&call.args) {
-                    ea.taint = ea.taint.join(na.taint);
-                }
-                for (es, ns) in existing.chained_args.iter_mut().zip(&call.chained_args) {
-                    for (ea, na) in es.iter_mut().zip(ns) {
-                        ea.taint = ea.taint.join(na.taint);
-                    }
-                }
+                self.param_call_changed |= merge_outer_call_taint(existing, &call);
             } else {
                 list.push(call);
+                self.param_call_changed = true;
             }
         }
     }

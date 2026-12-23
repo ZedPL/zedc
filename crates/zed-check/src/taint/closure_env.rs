@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -18,7 +18,6 @@ pub(super) use super::closure_env_map::{
 use super::closure_env_ret::collect_owner_slots;
 pub(super) use super::hof_carry::synth_hof_slots;
 use super::lattice::TaintSet;
-use super::outer_calls::CallChainMap;
 use super::param_flow::{ParamPathBind, collection_hof_synth_args, is_collection_cb_pos};
 use super::param_mask::{OuterCaptures, ParamMask};
 use super::sink_unresolved::{MappedArgSlot, ResolvedCallArg};
@@ -190,7 +189,7 @@ impl TaintBuilder<'_> {
         arg_vals: &[TaintVal],
         concrete_cb_indices: &[usize],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> (Vec<usize>, ParamMask) {
         let last_idx = args.len().saturating_sub(1);
         let mut param_cb_indices = Vec::new();
@@ -295,7 +294,7 @@ impl TaintBuilder<'_> {
         av: &TaintVal,
         is_concrete: bool,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> (LocalParamAccessList, OuterParamAccessList) {
         let mut local_out = Vec::new();
         let mut outer_out = Vec::new();
@@ -324,15 +323,30 @@ impl TaintBuilder<'_> {
                 local_out.push((pmask, path));
             }
         } else if let Some(d) = resolve_pun_def(self.resolved, call_eid, idx, arg) {
-            if let Some(b) = param_paths.get(&d) {
-                if !b.pmask.is_empty() {
-                    local_out.push((b.pmask.clone(), b.prefix.clone()));
+            if let Some(cur_nid) = self.cur_eval_nid {
+                let effective_owner = self.param_owner_for_node(cur_nid);
+                let flow = self.flow_for_def_deps_in(d, Some(effective_owner), None);
+                for r in flow.param_refs {
+                    if r.owner_nid == effective_owner {
+                        local_out.push((ParamMask::single(r.param_idx), r.src_path));
+                    } else {
+                        outer_out.push((r.owner_nid, r.param_idx, r.src_path));
+                    }
                 }
-            } else if !av.param_mask.is_empty() {
-                local_out.push((av.param_mask.clone(), Vec::new()));
             }
-            for (owner, mask) in av.outer.entries() {
-                mask.for_each_bit(|p| outer_out.push((*owner, p, Vec::new())));
+            if local_out.is_empty() && outer_out.is_empty() && !is_concrete {
+                if let Some(b) = param_paths.get(&d) {
+                    if !b.pmask.is_empty() {
+                        local_out.push((b.pmask.clone(), b.prefix.clone()));
+                    }
+                } else if self.is_direct_param_def(d) {
+                    if !av.param_mask.is_empty() {
+                        local_out.push((av.param_mask.clone(), Vec::new()));
+                    }
+                    for (owner, mask) in av.outer.entries() {
+                        mask.for_each_bit(|p| outer_out.push((*owner, p, Vec::new())));
+                    }
+                }
             }
         }
         (local_out, outer_out)
@@ -394,94 +408,5 @@ impl TaintBuilder<'_> {
             }
         }
         false
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards slot parameter, outer-parameter, or chained-call invocations to cur_eval_nid"
-    )]
-    pub(super) fn maybe_forward_slot_call(
-        &mut self,
-        fn_slot: &MappedArgSlot,
-        callee_path: &[SymId],
-        resolved_args: &[ResolvedCallArg],
-        remaining_chain: &[Vec<ResolvedCallArg>],
-        param_paths: &FastHashMap<DefId, ParamPathBind>,
-        call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) {
-        if callee_path.is_empty()
-            && fn_slot.src_path.is_empty()
-            && let Some(chain) = call_chains.get_expr_or_def(fn_slot.expr, fn_slot.pun_def)
-        {
-            self.forward_call_chain_slot(chain, resolved_args, remaining_chain);
-            return;
-        }
-        let access = if let Some(e) = fn_slot.expr {
-            self.extract_param_field_access(e, param_paths, expr_vals)
-        } else if let Some(d) = fn_slot.pun_def {
-            param_paths
-                .get(&d)
-                .map(|b| (b.pmask.clone(), b.prefix.clone()))
-                .or_else(|| {
-                    (!fn_slot.val.param_mask.is_empty())
-                        .then(|| (fn_slot.val.param_mask.clone(), Vec::new()))
-                })
-        } else {
-            (!fn_slot.val.param_mask.is_empty())
-                .then(|| (fn_slot.val.param_mask.clone(), Vec::new()))
-        };
-        if let Some((pmask, mut prefix)) = access
-            && !pmask.is_empty()
-        {
-            prefix.extend_from_slice(&fn_slot.src_path);
-            prefix.extend_from_slice(callee_path);
-            self.forward_param_fn_call(&pmask, prefix, resolved_args, remaining_chain);
-        }
-        if !fn_slot.val.outer.is_empty() {
-            let mut prefix = fn_slot.src_path.clone();
-            prefix.extend_from_slice(callee_path);
-            self.forward_outer_slot_call(
-                &fn_slot.val.outer,
-                &prefix,
-                resolved_args,
-                remaining_chain,
-            );
-        }
-    }
-
-    fn forward_param_fn_call(
-        &mut self,
-        fn_pmask: &ParamMask,
-        field_path: Vec<SymId>,
-        resolved_args: &[ResolvedCallArg],
-        remaining_chain: &[Vec<ResolvedCallArg>],
-    ) {
-        let Some(cur_nid) = self.cur_eval_nid else {
-            return;
-        };
-        let to_arg = |r: &ResolvedCallArg| ParamFnCallArg {
-            label: None,
-            param_mask: r.slot.val.param_mask.clone(),
-            taint: r.slot.val.effective(),
-        };
-        let fwd_args: Vec<ParamFnCallArg> = resolved_args.iter().map(to_arg).collect();
-        let fwd_chain: Vec<Vec<ParamFnCallArg>> = remaining_chain
-            .iter()
-            .map(|step| step.iter().map(to_arg).collect())
-            .collect();
-        let mut params = Vec::new();
-        fn_pmask.for_each_bit(|p| params.push(p));
-        for caller_fn_param in params {
-            self.push_param_fn_call(
-                cur_nid as usize,
-                ParamFnCall {
-                    fn_param: caller_fn_param,
-                    field_path: field_path.clone(),
-                    args: fwd_args.clone(),
-                    chained_args: fwd_chain.clone(),
-                },
-            );
-        }
     }
 }

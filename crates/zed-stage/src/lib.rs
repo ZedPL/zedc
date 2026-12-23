@@ -111,6 +111,7 @@ pub use mix::{
 };
 pub use pe_barrier::walk_wto_scc_members;
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
+pub use pipeline::check_only::compile_unit_for_check;
 pub use pipeline::{PostCheckHook, compile_unit_interleaved};
 
 /// [`compile_unit_interleaved_with_mode`] invoking `post_check_hook`
@@ -204,7 +205,12 @@ pub fn compile_unit_for_kernel_cover(
         parsed,
         resolved,
         Some(source),
-        (intrinsic_cfg, limits, false, true),
+        (
+            intrinsic_cfg,
+            limits,
+            false,
+            pipeline::StagePostCheckMode::KernelCover,
+        ),
         interner,
         Some(post_check_hook),
         None,

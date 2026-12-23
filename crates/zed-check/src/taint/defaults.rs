@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::{DenseMap, DiGraphBuilder, NodeId as DsNodeId};
+use super::slot_forward::ExprValsMap;
+use zed_ds::{DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::DefId;
@@ -73,7 +74,7 @@ impl TaintBuilder<'_> {
         eid: ExprId,
         fs: &[RecordField],
         locals: &FastHashMap<DefId, TaintVal>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let mut acc = TaintVal::CLEAN;
         for (idx, f) in fs.iter().enumerate() {
@@ -88,11 +89,7 @@ impl TaintBuilder<'_> {
         acc
     }
 
-    pub(super) fn eval_control_taint(
-        &self,
-        expr: &Expr,
-        expr_vals: &DenseMap<u32, TaintVal>,
-    ) -> TaintVal {
+    pub(super) fn eval_control_taint(&self, expr: &Expr, expr_vals: &ExprValsMap) -> TaintVal {
         let get = |id: ExprId| self.live_val(id, expr_vals);
         match expr {
             Expr::If {
@@ -331,7 +328,7 @@ impl TaintBuilder<'_> {
         summaries: &[TaintSummary],
         param_paths: &FastHashMap<DefId, ParamPathBind>,
         call_chains: &CallChainMap,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
@@ -430,7 +427,7 @@ impl<'a> TaintBuilder<'a> {
         &mut self,
         pat: PatId,
         src: ExprId,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
@@ -465,7 +462,7 @@ impl<'a> TaintBuilder<'a> {
         binders: &[BindTarget],
         iter: ExprId,
         span: Span,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         closure_envs: &mut ClosureEnvMap,

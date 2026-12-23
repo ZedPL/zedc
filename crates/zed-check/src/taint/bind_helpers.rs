@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::FastHashMap;
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
@@ -286,7 +286,7 @@ impl<'a> TaintBuilder<'a> {
         &mut self,
         sid: StmtId,
         cur_pc: &TaintVal,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
@@ -350,7 +350,7 @@ impl<'a> TaintBuilder<'a> {
         mut did: DeclId,
         sp: Span,
         cur_pc: &TaintVal,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,
@@ -427,7 +427,7 @@ impl<'a> TaintBuilder<'a> {
         sp: Span,
         decl_defs: &[DefId],
         cur_pc: &TaintVal,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
         param_paths: &mut FastHashMap<DefId, ParamPathBind>,

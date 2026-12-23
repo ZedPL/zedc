@@ -4,13 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod check_only;
 pub(crate) mod queries;
 pub(crate) mod settle;
 
 use zed_check::cone::{KnownFacts, PendingPeBarrier, check_expr_frontier};
 use zed_check::{
     CheckInputs, CheckMode, FnContext, IntrinsicCheckConfig, TypeEnv, TypedUnit,
-    check_struct_defaults, run_unit_post_checks,
+    check_struct_defaults,
 };
 use zed_diag::Severity;
 use zed_hash::{FastHashMap, FastHashSet};
@@ -38,15 +39,16 @@ use crate::{StageError, StageLimits};
 pub type PostCheckHook<'a> =
     &'a mut dyn FnMut(&ParseOutput, &ResolvedUnit, &mut TypedUnit, &Interner);
 
+pub(crate) use check_only::StagePostCheckMode;
 pub(crate) use queries::compile_parsed_unit_with_intrinsics;
 
-type CoreStageOpts = (IntrinsicCheckConfig, StageLimits, bool, bool);
+type CoreStageOpts = (IntrinsicCheckConfig, StageLimits, bool, StagePostCheckMode);
 
 pub(crate) fn compile_parsed_unit_core(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
-    (intrinsic_cfg, limits, settle_production, kernel_cover): CoreStageOpts,
+    (intrinsic_cfg, limits, settle_production, post_mode): CoreStageOpts,
     interner: &mut Interner,
     post_check_hook: Option<PostCheckHook<'_>>,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
@@ -90,21 +92,32 @@ pub(crate) fn compile_parsed_unit_core(
     if let Some(hook) = post_check_hook {
         hook(&parsed, &resolved, &mut typed, interner);
     }
-    let (folded, spec, spec_dedup) =
-        if kernel_cover && !zed_check::elab::verify::typed_unit_has_ad_calls(&typed) {
-            let f = queries::kernel_cover_only(&parsed, &resolved, &typed, interner)?;
-            (f, Default::default(), Default::default())
-        } else {
-            settle::specialize(
-                (&parsed, &resolved, &mut typed),
-                &dag_out,
-                &active_pure_fns,
-                &mut built,
-                &mut rec_effects,
-                interner,
-                limits,
-            )?
-        };
+    let skip_post_check = check_only::should_skip_post_check(
+        post_mode,
+        &parsed,
+        &resolved,
+        &typed,
+        &dag_out.metrics.refused_cycles,
+        interner,
+    );
+    let (folded, spec, spec_dedup) = if skip_post_check {
+        (Default::default(), Default::default(), Default::default())
+    } else if post_mode == StagePostCheckMode::KernelCover
+        && !zed_check::elab::verify::typed_unit_has_ad_calls(&typed)
+    {
+        let f = queries::kernel_cover_only(&parsed, &resolved, &typed, interner)?;
+        (f, Default::default(), Default::default())
+    } else {
+        settle::specialize(
+            (&parsed, &resolved, &mut typed),
+            &dag_out,
+            &active_pure_fns,
+            &mut built,
+            &mut rec_effects,
+            interner,
+            limits,
+        )?
+    };
     let unit = StagedUnit {
         staging: Default::default(),
         parsed,
@@ -121,20 +134,20 @@ pub(crate) fn compile_parsed_unit_core(
         spec,
         spec_dedup,
     };
-    if settle_production {
+    if settle_production && !skip_post_check {
         settle::finish(unit, interner, limits)
     } else {
         Ok(unit)
     }
 }
 
-struct InterleavedDagOut {
-    metrics: crate::ScheduleMetrics,
-    known: KnownFacts,
-    pruned_if_arms: FastHashMap<ExprId, bool>,
-    pruned_dead_exprs: Vec<ExprId>,
-    pe_cache_hits: usize,
-    pe_cache_misses: usize,
+pub(super) struct InterleavedDagOut {
+    pub(super) metrics: crate::ScheduleMetrics,
+    pub(super) known: KnownFacts,
+    pub(super) pruned_if_arms: FastHashMap<ExprId, bool>,
+    pub(super) pruned_dead_exprs: Vec<ExprId>,
+    pub(super) pe_cache_hits: usize,
+    pub(super) pe_cache_misses: usize,
 }
 
 #[expect(
@@ -199,7 +212,8 @@ fn run_interleaved_dag(
         std::mem::take(&mut exec.deferred_limit_errors),
         &exec.errored_nodes,
     )?;
-    let out = finalize_interleaved_post_checks(&mut exec, parsed, fuel_exhaust_sym, metrics);
+    let out =
+        check_only::finalize_interleaved_post_checks(&mut exec, parsed, fuel_exhaust_sym, metrics);
     zed_check::codec::check_staged_port_views(
         &mut env,
         &parsed.arena,
@@ -208,33 +222,6 @@ fn run_interleaved_dag(
         interner,
     );
     Ok((env.into_typed_unit(), out))
-}
-
-fn finalize_interleaved_post_checks(
-    exec: &mut InterleavedExecutor<'_>,
-    parsed: &ParseOutput,
-    fuel_exhaust_sym: zed_intern::SymId,
-    metrics: crate::pe_barrier::ScheduleMetrics,
-) -> InterleavedDagOut {
-    zed_check::typed_holes::finalize_unrecorded_type_holes(
-        exec.env,
-        &exec.inputs,
-        &parsed.top_decls,
-    );
-    run_unit_post_checks(exec.env, &exec.inputs, &parsed.top_decls, fuel_exhaust_sym);
-    zed_check::block_check::finalize_staged_unit_uniform_blocks(
-        exec.env,
-        &exec.inputs,
-        &parsed.top_decls,
-    );
-    InterleavedDagOut {
-        metrics,
-        known: std::mem::take(&mut exec.known),
-        pruned_if_arms: std::mem::take(&mut exec.pruned_if_arms),
-        pruned_dead_exprs: std::mem::take(&mut exec.pruned_dead_exprs),
-        pe_cache_hits: exec.pe_cache.hits,
-        pe_cache_misses: exec.pe_cache.misses,
-    }
 }
 
 pub(crate) struct InterleavedExecutor<'a> {

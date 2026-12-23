@@ -1,0 +1,206 @@
+//! Sparse per-callable expression taint map helpers, direct-parameter guards, path depth clamping, and
+//! shape-deduplicated taint merging for higher-order `ParamFnCall` / `OuterParamFnCall` propagation
+//! (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/slot_forward.rs
+
+import check.shared_s1.arr.{s1_int_to_str};
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+import check.taint.closure_env_map.{OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
+import check.taint.lattice_a.{TaintLattice, taint_set_eq, taint_set_is_clean, taint_set_join};
+import check.taint.param_flow.{ParamFnCallArg};
+import check.taint.param_mask.{param_mask_eq, param_mask_is_empty};
+import check.taint.path_map_a.{sym_path_eq};
+import check.taint.sink_flow.{TaintBuilder};
+import check.taint.sink_flow_a.{TaintSummary, tv_to_summary};
+import check.taint.transfer_a.{TaintVal};
+import intern.interner.{SymId};
+import resolve.model.{DefId};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+
+/// Maximum field path depth retained on recorded higher-order parameter calls (`k`-limiting bound).
+local MAX_FLOW_PATH_DEPTH = 4;
+
+/// Clamps [path] to at most `MAX_FLOW_PATH_DEPTH` segments.
+clamp_flow_path(path: [SymId]) -> [SymId] = if path.len > MAX_FLOW_PATH_DEPTH {
+    path.slice(0, MAX_FLOW_PATH_DEPTH)
+} else { path };
+
+/// Returns `true` iff [tv] carries zero value/domain/secret taint, zero local param bits, and zero outer
+/// captures (so sparse `expr_vals` maps need not store it).
+taint_val_is_trivial_clean(tv: TaintVal) -> bool = taint_set_is_clean(tv.val)
+    && taint_set_is_clean(tv.domain)
+    && taint_set_is_clean(tv.secret)
+    && param_mask_is_empty(tv.param_mask)
+    && tv.outer.entries.len == 0;
+
+/// Inserts [tv] into sparse per-callable `(ev, ek)` only when non-clean, keeping `expr_vals` bounded by
+/// non-clean expressions in the active callable (`O(|fn_body|)`).
+expr_vals_insert_sparse(ev: Map(int, TaintVal), ek: [ExprId], eid: ExprId, tv: TaintVal) -> (
+    Map(int, TaintVal),
+    [ExprId],
+) = if taint_val_is_trivial_clean(tv) { (ev, ek) } else {
+    ek2 = if ev.contains(eid) then ek else ek.push(eid);
+    (ev.set(eid, tv), ek2)
+};
+
+/// Flushes all non-clean entries of a per-callable sparse `(ev, ek)` cache into [dst] expression summaries.
+flush_expr_vals_into_summaries(
+    ev: Map(int, TaintVal),
+    ek: [ExprId],
+    dst: Map(int, TaintSummary),
+    lattice: TaintLattice,
+) -> Map(int, TaintSummary) = loop i {
+    initial .m = dst;
+    while i < ek.len;
+    eid = ek[i];
+    m' = match ev.get(eid) { #notFound -> m, tv -> m.set(eid, tv_to_summary(tv, lattice)) };
+}.m;
+
+/// Returns `true` iff [def_id] is a formal parameter (or preceding struct field inside a
+/// `StructFieldDefault`).
+///
+/// Mirrors `crates/zed-check/src/taint/slot_forward.rs::is_direct_param_def`.
+is_direct_param_def(b: TaintBuilder, def_id: DefId) -> bool {
+    is_param = match b.resolved.def_kinds.get(def_id.raw) { #dkParam -> true, _ -> false };
+    if is_param { true } else {
+        match b.cur_eval_nid {
+            #none -> false,
+            cur -> match b.struct_default_owner.get(cur) {
+                #notFound -> false,
+                sp -> {
+                    sfk = s1_int_to_str(sp[0]) ++ ":" ++ s1_int_to_str(def_id.raw);
+                    b.struct_field_def_idx.contains(sfk)
+                },
+            },
+        }
+    }
+}
+
+/// Returns `true` iff peeled [base] directly references `this` or a formal parameter (never a lambda, call,
+/// conditional, or local bound to a non-parameter expression).
+///
+/// Mirrors `crates/zed-check/src/taint/slot_forward.rs::is_direct_param_base`.
+is_direct_param_base(b: TaintBuilder, base: ExprId) -> bool = match arena_expr(b.ast, base) {
+    #this -> true,
+    #name(_) -> match resolved_expr_lookup(b.resolved, base) {
+        #resSingle(d) -> is_direct_param_def(b, d),
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Compares two `ParamFnCallArg` slices for identical `(label, param_mask)` shape (ignoring `taint`).
+local same_param_arg_shapes(a: [ParamFnCallArg], b: [ParamFnCallArg]) -> bool = if a.len != b.len {
+    false
+} else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        x = a[i];
+        y = if i < b.len { b[i] } else { x };
+        same_l = match (x.label, y.label) {
+            (#none, #none) -> true,
+            (l1, l2) -> l1.raw == l2.raw,
+            _ -> false,
+        };
+        if !same_l || !param_mask_eq(x.param_mask, y.param_mask) {
+            ok' = false;
+        };
+    }.ok
+};
+
+/// Returns `true` iff [a] and [b] share the exact same call shape (allowing taint join in place).
+///
+/// Mirrors `crates/zed-check/src/taint/slot_forward.rs::same_param_call_shape`.
+same_param_call_shape(a: ParamFnCall, b: ParamFnCall) -> bool = a.fn_param == b.fn_param
+    && sym_path_eq(a.field_path, b.field_path)
+    && same_param_arg_shapes(a.args, b.args)
+    && a.chained_args.len == b.chained_args.len
+    && loop i {
+        initial .ok = true;
+        while i < a.chained_args.len && ok;
+        sa = a.chained_args[i];
+        sb = b.chained_args[i];
+        if !same_param_arg_shapes(sa, sb) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Joins argument taints of [src] into [dst] pairwise, returning `(merged_args, changed)`.
+local join_param_arg_taints(dst: [ParamFnCallArg], src: [ParamFnCallArg]) -> ([ParamFnCallArg], bool) {
+    res = loop i {
+        initial .out: [ParamFnCallArg] = [];
+        initial .chg = false;
+        while i < dst.len;
+        ea = dst[i];
+        na = if i < src.len { src[i] } else { ea };
+        joined = taint_set_join(ea.taint, na.taint);
+        if !taint_set_eq(joined, ea.taint) {
+            chg' = true;
+        };
+        out' = out.push(ea with { taint = joined });
+    };
+    (res.out, res.chg)
+}
+
+/// Merges taint sets from [src] into shape-identical [dst], returning `(merged, changed)`.
+///
+/// Mirrors `crates/zed-check/src/taint/slot_forward.rs::merge_param_call_taint`.
+merge_param_call_taint(dst: ParamFnCall, src: ParamFnCall) -> (ParamFnCall, bool) {
+    (m_args, c0) = join_param_arg_taints(dst.args, src.args);
+    ch = loop j {
+        initial .out: [[ParamFnCallArg]] = [];
+        initial .chg = c0;
+        while j < dst.chained_args.len;
+        es = dst.chained_args[j];
+        ns = if j < src.chained_args.len { src.chained_args[j] } else { [] };
+        (ms, c1) = join_param_arg_taints(es, ns);
+        if c1 {
+            chg' = true;
+        };
+        out' = out.push(ms);
+    };
+    (dst with { args = m_args, chained_args = ch.out }, ch.chg)
+}
+
+/// Joins outer argument taints of [src] into [dst] pairwise, returning `(merged_args, changed)`.
+local join_outer_arg_taints_chg(dst: [OuterParamFnCallArg], src: [OuterParamFnCallArg]) -> (
+    [OuterParamFnCallArg],
+    bool,
+) {
+    res = loop i {
+        initial .out: [OuterParamFnCallArg] = [];
+        initial .chg = false;
+        while i < dst.len;
+        ea = dst[i];
+        na = if i < src.len { src[i] } else { ea };
+        joined = taint_set_join(ea.taint, na.taint);
+        if !taint_set_eq(joined, ea.taint) {
+            chg' = true;
+        };
+        out' = out.push(ea with { taint = joined });
+    };
+    (res.out, res.chg)
+}
+
+/// Merges taint sets from [src] into shape-identical outer call [dst], returning `(merged, changed)`.
+///
+/// Mirrors `crates/zed-check/src/taint/slot_forward.rs::merge_outer_call_taint`.
+merge_outer_call_taint(dst: OuterParamFnCall, src: OuterParamFnCall) -> (OuterParamFnCall, bool) {
+    (m_args, c0) = join_outer_arg_taints_chg(dst.args, src.args);
+    ch = loop j {
+        initial .out: [[OuterParamFnCallArg]] = [];
+        initial .chg = c0;
+        while j < dst.chained_args.len;
+        es = dst.chained_args[j];
+        ns = if j < src.chained_args.len { src.chained_args[j] } else { [] };
+        (ms, c1) = join_outer_arg_taints_chg(es, ns);
+        if c1 {
+            chg' = true;
+        };
+        out' = out.push(ms);
+    };
+    (dst with { args = m_args, chained_args = ch.out }, ch.chg)
+}

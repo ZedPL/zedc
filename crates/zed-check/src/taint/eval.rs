@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_ds::DenseMap;
+use super::slot_forward::ExprValsMap;
 use zed_hash::FastHashMap;
 use zed_resolve::DefId;
 use zed_span::Span;
@@ -47,7 +47,7 @@ impl<'a> TaintBuilder<'a> {
         in_cs: bool,
         summaries: &[TaintSummary],
         locals: &mut FastHashMap<DefId, TaintVal>,
-        expr_vals: &mut DenseMap<u32, TaintVal>,
+        expr_vals: &mut ExprValsMap,
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let mut stack = vec![EvalWork::Enter(root)];
@@ -114,7 +114,7 @@ impl<'a> TaintBuilder<'a> {
                         violations.as_deref_mut(),
                     );
                     self.join_mut_recv_taint(eid, &tv, locals);
-                    let _ = expr_vals.insert(eid.0, tv);
+                    expr_vals.insert(eid.0, tv);
                 }
             }
         }
@@ -122,12 +122,7 @@ impl<'a> TaintBuilder<'a> {
         expr_vals.get(root.0).cloned().unwrap_or(TaintVal::CLEAN)
     }
 
-    fn push_pc_val(
-        &self,
-        ceid: ExprId,
-        expr_vals: &DenseMap<u32, TaintVal>,
-        pc_stack: &mut Vec<TaintVal>,
-    ) {
+    fn push_pc_val(&self, ceid: ExprId, expr_vals: &ExprValsMap, pc_stack: &mut Vec<TaintVal>) {
         let next_pc = self.live_val(ceid, expr_vals);
         let joined = pc_stack
             .last()
@@ -155,10 +150,10 @@ impl<'a> TaintBuilder<'a> {
         eid: ExprId,
         stack: &mut Vec<EvalWork>,
         kids: &mut Vec<ExprId>,
-        expr_vals: &mut DenseMap<u32, TaintVal>,
+        expr_vals: &mut ExprValsMap,
     ) {
         if self.effects.is_branch_dead(eid) {
-            let _ = expr_vals.insert(eid.0, TaintVal::CLEAN);
+            expr_vals.insert(eid.0, TaintVal::CLEAN);
             return;
         }
         let Some(expr) = self.ast.expr(eid) else {
@@ -169,7 +164,7 @@ impl<'a> TaintBuilder<'a> {
             if let Some(&lnid) = self.node_idx.get(&TaintNodeKey::Lambda(eid)) {
                 self.apply_captured_outer(lnid as usize, &mut tv);
             }
-            let _ = expr_vals.insert(eid.0, tv);
+            expr_vals.insert(eid.0, tv);
             return;
         }
         stack.push(EvalWork::Finish(eid));
@@ -218,7 +213,7 @@ impl<'a> TaintBuilder<'a> {
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &mut CallChainMap,
         violations: Option<&mut Vec<TaintViolation>>,
@@ -296,7 +291,7 @@ impl<'a> TaintBuilder<'a> {
         eid: ExprId,
         base: ExprId,
         args: &Option<Vec<zed_syntax::ast::CallArg>>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &mut CallChainMap,
     ) -> TaintVal {
@@ -323,7 +318,7 @@ impl<'a> TaintBuilder<'a> {
         summaries: &[TaintSummary],
         locals: &FastHashMap<DefId, TaintVal>,
         param_paths: &FastHashMap<DefId, ParamPathBind>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
         closure_envs: &mut ClosureEnvMap,
         call_chains: &mut CallChainMap,
         violations: Option<&mut Vec<TaintViolation>>,
@@ -386,7 +381,7 @@ impl<'a> TaintBuilder<'a> {
         &mut self,
         eid: ExprId,
         locals: &FastHashMap<DefId, TaintVal>,
-        expr_vals: &DenseMap<u32, TaintVal>,
+        expr_vals: &ExprValsMap,
     ) -> TaintVal {
         let Some(expr) = self.ast.expr(eid) else {
             return TaintVal::CLEAN;
@@ -444,7 +439,7 @@ impl<'a> TaintBuilder<'a> {
         }
     }
 
-    fn eval_container_taint(&self, expr: &Expr, expr_vals: &DenseMap<u32, TaintVal>) -> TaintVal {
+    fn eval_container_taint(&self, expr: &Expr, expr_vals: &ExprValsMap) -> TaintVal {
         let mut acc = TaintVal::CLEAN;
         match expr {
             Expr::Tuple(xs)
@@ -486,7 +481,7 @@ impl<'a> TaintBuilder<'a> {
         acc
     }
 
-    pub(super) fn live_val(&self, id: ExprId, expr_vals: &DenseMap<u32, TaintVal>) -> TaintVal {
+    pub(super) fn live_val(&self, id: ExprId, expr_vals: &ExprValsMap) -> TaintVal {
         if self.effects.is_branch_dead(id) {
             TaintVal::CLEAN
         } else {
