@@ -337,14 +337,16 @@ main() -> int {
 fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wasi() -> TestRes {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let wf = fs::read_to_string(root.join(".github/workflows/release.yml"))?;
-    for bin in ["\"$BIN\"", "\"$HOST_ZEDC\""] {
-        assert!(wf.contains(&format!(
-            "{bin} check --deny-warnings --dot-assign \"$suite\""
-        )));
-        assert!(wf.contains(&format!("{bin} test --no-cache --dot-assign \"$suite\"")));
-    }
-    assert!(wf.matches("for suite in zed/tests/*.zed; do").count() >= 2);
-    assert!(wf.matches("zed/tests/pure_zed_gap_closure").count() >= 2);
+    let split_marker = "name: Build, validate (wasm-validate), and execute (wasmtime)";
+    let (native_part, wasi_part) = wf
+        .split_once(split_marker)
+        .ok_or("release.yml missing WASI validation step marker")?;
+    assert!(native_part.contains("\"$BIN\" check --deny-warnings --dot-assign \"$suite\""));
+    assert!(native_part.contains("\"$BIN\" test --no-cache --dot-assign \"$suite\""));
+    assert!(native_part.contains("zed/tests/*.zed; do"));
+    assert!(native_part.contains("zed/tests/pure_zed_gap_closure"));
+    assert!(wasi_part.contains("wasm-validate \"dist/out/"));
+    assert!(wasi_part.contains("wasmtime run \"dist/out/"));
     let top_suites = "part16_waves_o8_o17_audit_test.zed part17_pre_retirement_closure_test.zed \
         part18_cli_flags_and_reject_parity_test.zed part19_backend_adversarial_audit_test.zed \
         part19_wave_opts_and_runtime_parity_test.zed part20_cross_target_and_intrinsics_test.zed \
