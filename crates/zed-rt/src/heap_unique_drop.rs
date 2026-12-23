@@ -136,6 +136,7 @@ impl RtHeap {
     }
 }
 
+crate::zed_abi_fn! {
 /// C-ABI fast-path drop for a statically proven `Unique` (`rc == 1`) value.
 ///
 /// # Safety
@@ -213,4 +214,5 @@ pub unsafe extern "C" fn zed_rt_set_assert_unique(ctx: *mut RtContext, enabled: 
 pub unsafe extern "C" fn zed_rt_unique_poison_trips(ctx: *const RtContext) -> u64 {
     // SAFETY: Forwarded to `ctx_ref` with caller's shared context precondition.
     unsafe { ctx_ref(ctx) }.map_or(0, |c| c.heap.unique_poison_trips())
+}
 }

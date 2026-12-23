@@ -15,7 +15,9 @@ use crate::rt_compile_hook::RtCompileHookResult;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
-type RtCompileTrampolineFn = unsafe extern "C" fn(*mut RtContext, Word, *const Word, usize) -> Word;
+crate::zed_abi_fn_type! {
+    type RtCompileTrampolineFn = unsafe extern "C" fn(*mut RtContext, Word, *const Word, usize) -> Word;
+}
 
 /// 8-byte-aligned `[tail_fn = 0, c_fn]` closure dispatch descriptor matching
 /// `zed-codegen`'s tagged closure ABI (`(desc_addr | 1)`) even under `-Oz`
@@ -57,6 +59,7 @@ impl RtCompileAtoms {
     }
 }
 
+crate::zed_abi_fn! {
 /// Binds an in-language `compile(target, static_args...)` expression into an
 /// executable closure handle (either host JIT-compiled or partial-application
 /// fallback), validating `StageLimits(W, M)` and closure arity fail-closed.
@@ -128,6 +131,7 @@ pub unsafe extern "C" fn zed_rt_compile_bind(
         .alloc_closure_inner(fn_ptr, remaining_arity, &caps)
         .unwrap_or_else(|_| Word::atom(atoms.alloc_failed))
 }
+}
 
 fn try_compile_via_host(
     c: &mut RtContext,
@@ -188,6 +192,7 @@ fn release_owned_slice(ctx: &mut RtContext, args: &[Word]) {
     }
 }
 
+crate::zed_abi_fn! {
 /// Closure trampoline dispatching directly into a host-compiled [`crate::RtCompileHost`]
 /// native handle while obeying Zed's closure ABI (consumes `args[0..args_len]` owned).
 ///
@@ -335,8 +340,8 @@ unsafe extern "C" fn zed_rt_compile_partial_trampoline(
     // exact closure trampoline ABI `unsafe extern "C" fn(*mut RtContext, Word, *const Word, usize) -> Word`,
     // consuming all owned elements in `combined` and returning one owned `Word`.
     unsafe {
-        let callee: unsafe extern "C" fn(*mut RtContext, Word, *const Word, usize) -> Word =
-            std::mem::transmute(target_fn_ptr);
+        let callee: RtCompileTrampolineFn = std::mem::transmute(target_fn_ptr);
         callee(ctx, target_clo, combined.as_ptr(), combined.len())
     }
+}
 }

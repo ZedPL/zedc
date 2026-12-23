@@ -19,6 +19,7 @@ use crate::user_grammar_rt::{
 };
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Parses UTF-8 text or raw bytes `args[2]` under rule `args[1]` of `ZUG1` table
 /// `args[0]`. All inputs are borrowed; returns one owned [`Word`] (parsed value or
 /// `#syntaxError(pos:, expected:)`).
@@ -160,6 +161,7 @@ pub unsafe extern "C" fn zed_rt_user_grammar_serialize(
         RtGrammarMode::Binary => serialize_bytes(&prog, ri, &gval),
     };
     write_outcome(&mut c.heap, &prog, outcome, invalid_atom, alloc_failed)
+}
 }
 
 fn decode_blob(heap: &RtHeap, blob: Word) -> Option<RtGrammarProgram> {

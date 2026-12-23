@@ -63,6 +63,7 @@ impl StoreAtoms {
     }
 }
 
+crate::zed_abi_fn! {
 /// Dispatches one persistent store operation (`PersistOpCode`) against `ctx`'s
 /// explicit [`crate::PersistStoreRegistry`] while enforcing [`crate::PortCaps`]
 /// filesystem write grants on file-backed store opens.
@@ -130,6 +131,7 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
         c.persist_stores_mut().execute(op, &syms, &decoded_args)
     };
     write_store_val(&mut c.heap, atoms, &out).unwrap_or_else(|_| Word::atom(atoms.alloc_failed))
+}
 }
 
 fn read_store_word(heap: &RtHeap, atoms: StoreAtoms, word: Word) -> Option<RtStoreVal> {

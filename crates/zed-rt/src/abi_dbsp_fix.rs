@@ -7,6 +7,7 @@ use crate::abi_dbsp_ops::DbspSlot;
 use crate::abi_dbsp_state::{NestedReachHandle, WaveScopeState, validate_scoped_graph_edges};
 use crate::stack::RtContext;
 
+crate::zed_abi_fn! {
 /// Creates a scoped wave handle initialized at root `(epoch)` (`0` on null `ctx`).
 ///
 /// # Safety
@@ -200,4 +201,5 @@ pub unsafe extern "C" fn zed_rt_dbsp_fix_step_reach(
         }
     }
     reg.insert(DbspSlot::ZSet(delta_out))
+}
 }

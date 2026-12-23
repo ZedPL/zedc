@@ -256,6 +256,7 @@ fn validate_decoded_frame(
     Ok(())
 }
 
+crate::zed_abi_fn! {
 /// Encodes a canonical `ZRPC` v2 wire frame into an owned `BytesBuf` [`Word`].
 ///
 /// # Safety
@@ -420,4 +421,5 @@ pub unsafe extern "C" fn zed_rt_rpc_call(
         return err.to_atom_word();
     }
     alloc_payload_word(&mut c.heap, &resp.payload, as_utf8)
+}
 }

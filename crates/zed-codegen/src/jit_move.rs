@@ -158,8 +158,7 @@ impl JitModule {
         // SAFETY: `code_ptr` is a finalized entry wrapper matching
         // `(*mut RtContext, *const Word, usize) -> Word`.
         let result = unsafe {
-            let entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word =
-                std::mem::transmute(code_ptr);
+            let entry: zed_rt::ZedEntryFn = std::mem::transmute(code_ptr);
             entry(ctx_ptr, args_ptr, args_len)
         };
         let _ = &self.jit;

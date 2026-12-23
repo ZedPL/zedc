@@ -28,23 +28,27 @@ pub const WF_FAM_UNBOXED_PROVEN: u64 = 1 << 7;
 const MAX_UNPROVEN_DIM: usize = 1_000_000;
 const MAX_UNPROVEN_ABS_VAL: i64 = 1_000_000_000_000;
 
-/// C-ABI callback computing left-column boundary `D[i][0]` for `i in 1..=m`.
-pub type WavefrontCol0Cb = unsafe extern "C" fn(i: i64, extras_ptr: *const i64) -> i64;
+crate::zed_abi_fn_type! {
+    /// C-ABI callback computing left-column boundary `D[i][0]` for `i in 1..=m`.
+    pub type WavefrontCol0Cb = unsafe extern "C" fn(i: i64, extras_ptr: *const i64) -> i64;
+}
 
-/// C-ABI callback signature of a compiled `{symbol}_dispatch` wavefront wrapper.
-pub type WavefrontTiledDispCb = unsafe extern "C" fn(
-    m: usize,
-    n: usize,
-    top_row: *const i64,
-    left_col: *const i64,
-    last_row_out: *mut i64,
-    last_col_out: *mut i64,
-    workers: usize,
-    env_ptr: *const u8,
-    result_out: *mut i64,
-    fail_wave_out: *mut usize,
-    fail_cell_out: *mut usize,
-) -> i64;
+crate::zed_abi_fn_type! {
+    /// C-ABI callback signature of a compiled `{symbol}_dispatch` wavefront wrapper.
+    pub type WavefrontTiledDispCb = unsafe extern "C" fn(
+        m: usize,
+        n: usize,
+        top_row: *const i64,
+        left_col: *const i64,
+        last_row_out: *mut i64,
+        last_col_out: *mut i64,
+        workers: usize,
+        env_ptr: *const u8,
+        result_out: *mut i64,
+        fail_wave_out: *mut usize,
+        fail_cell_out: *mut usize,
+    ) -> i64;
+}
 
 /// C-ABI environment header passed via `env_ptr` to compiled 2D family tile kernels.
 ///
@@ -358,6 +362,7 @@ unsafe fn commit_family_outputs(
     0
 }
 
+crate::zed_abi_fn! {
 /// Executes a declarative 2D `Ring2` hyperplane family via `W7` `256x256` tiled
 /// wavefront dispatch (`zed_rt_wavefront_tiled_2d_run` or serial ring-2 fallback).
 ///
@@ -404,4 +409,5 @@ pub unsafe extern "C" fn zed_rt_wavefront_tiled_2d_family_run(
     };
     // SAFETY: `out_final_row` and optional `out_last_col` were validated above.
     unsafe { commit_family_outputs(&mut c.heap, a, needs_lc, &last_row, &last_col) }
+}
 }

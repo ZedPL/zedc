@@ -10,22 +10,24 @@ use crate::wavefront::{
     CellOutcome,
 };
 
-/// C-ABI `W`-wide SIMD-strip callback for [`zed_rt_wf_affine_nd_run`]: evaluates lanes
-/// `base + j * step` (`j < lanes`, flat `base_flat + j * lane_stride`) reading earlier
-/// waves from the row-major `grid_ptr`, writing `out_ptr[j]` and `fail_ptr[j]`
-/// (`-1` = success, `>= 0` = failure atom). `step_ptr` may be null when `lanes == 1`.
-pub type WavefrontAffineStripCb = unsafe extern "C" fn(
-    base_ptr: *const usize,
-    step_ptr: *const i64,
-    dims: usize,
-    base_flat: usize,
-    lane_stride: i64,
-    lanes: usize,
-    grid_ptr: *const i64,
-    env_ptr: *const u8,
-    out_ptr: *mut i64,
-    fail_ptr: *mut i64,
-) -> i64;
+crate::zed_abi_fn_type! {
+    /// C-ABI `W`-wide SIMD-strip callback for [`zed_rt_wf_affine_nd_run`]: evaluates lanes
+    /// `base + j * step` (`j < lanes`, flat `base_flat + j * lane_stride`) reading earlier
+    /// waves from the row-major `grid_ptr`, writing `out_ptr[j]` and `fail_ptr[j]`
+    /// (`-1` = success, `>= 0` = failure atom). `step_ptr` may be null when `lanes == 1`.
+    pub type WavefrontAffineStripCb = unsafe extern "C" fn(
+        base_ptr: *const usize,
+        step_ptr: *const i64,
+        dims: usize,
+        base_flat: usize,
+        lane_stride: i64,
+        lanes: usize,
+        grid_ptr: *const i64,
+        env_ptr: *const u8,
+        out_ptr: *mut i64,
+        fail_ptr: *mut i64,
+    ) -> i64;
+}
 
 /// `zed_rt_wf_affine_nd_run` flag bit selecting `W`-wide SIMD-strip batches.
 pub const WF_AFFINE_FLAG_SIMD: u64 = 1;
@@ -128,6 +130,7 @@ fn affine_policy_from_flags(workers: usize, flags: u64) -> AffineTilePolicy {
     policy
 }
 
+crate::zed_abi_fn! {
 /// Executes a general `d`-D tiled integer-affine hyperplane wavefront (unimodular-skewed
 /// tiles in parallel over the heartbeat scheduler, `W`-wide SIMD strips across every
 /// hyperplane) and copies the row-major grid into `grid_ptr[0..grid_len]`, returning
@@ -205,4 +208,5 @@ pub unsafe extern "C" fn zed_rt_wf_affine_nd_run(
         Ok(Err(e)) => map_wavefront_result(Err(e), fail_wave_out, fail_cell_out),
         Err(code) => code,
     }
+}
 }

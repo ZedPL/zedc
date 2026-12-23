@@ -25,6 +25,7 @@ pub(crate) const CLASSES_MODE_LINK_MAP: u8 = 2;
 /// Mode code for `ZirClassesMode::AdjMap` (`Map(T, Set(T) | [T])`).
 pub(crate) const CLASSES_MODE_ADJ_MAP: u8 = 3;
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::Reindex` with 2 inputs `[source, key_fn]` or 3 inputs
 /// `[source, key_fn, val_fn]`, returning a canonical `PMap` or `#collision`.
 #[expect(
@@ -155,6 +156,7 @@ pub(crate) unsafe extern "C" fn zed_jit_group_owned(
         out
     }
 }
+}
 
 #[expect(
     unsafe_code,
@@ -195,6 +197,7 @@ unsafe fn build_group_pmap(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::MapInverse` (`source -> PMap<V, K> | #collision`).
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for PrimOp::MapInverse")]
 pub(crate) unsafe extern "C" fn zed_jit_map_inverse_owned(
@@ -289,6 +292,7 @@ pub(crate) unsafe extern "C" fn zed_jit_classes_owned(
         nodes.dedup_by(|a, b| cmp_words_canon(c, *a, *b) == Ordering::Equal);
         build_min_key_classes_pmap(c, at, &nodes, &edges)
     }
+}
 }
 
 #[expect(

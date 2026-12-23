@@ -187,19 +187,21 @@ pub fn lower_wavefront_tiled_2d_into_module<M: Module>(
     )
 }
 
-type TiledDispatchFn = unsafe extern "C" fn(
-    m: usize,
-    n: usize,
-    top_row: *const i64,
-    left_col: *const i64,
-    last_row_out: *mut i64,
-    last_col_out: *mut i64,
-    workers: usize,
-    env_ptr: *const u8,
-    result_out: *mut i64,
-    fail_wave_out: *mut usize,
-    fail_cell_out: *mut usize,
-) -> i64;
+zed_rt::zed_abi_fn_type! {
+    type TiledDispatchFn = unsafe extern "C" fn(
+        m: usize,
+        n: usize,
+        top_row: *const i64,
+        left_col: *const i64,
+        last_row_out: *mut i64,
+        last_col_out: *mut i64,
+        workers: usize,
+        env_ptr: *const u8,
+        result_out: *mut i64,
+        fail_wave_out: *mut usize,
+        fail_cell_out: *mut usize,
+    ) -> i64;
+}
 
 /// Finalized native Cranelift JIT kernel for automatic tiled/serial 2D wavefront dispatch.
 pub struct CompiledWavefrontTiled2DKernel {

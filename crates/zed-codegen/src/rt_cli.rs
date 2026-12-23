@@ -387,7 +387,7 @@ fn next_grant_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
     reason = "C-ABI AOT entrypoint invocation and argv marshaling"
 )]
 pub unsafe fn run_aot_entry(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     caps_bits: i32,
     output_mode: i32,
@@ -450,7 +450,7 @@ pub unsafe fn run_aot_entry(
 /// non-null `argv` must identify `argc` valid C strings when `argc > 0`.
 #[expect(unsafe_code, reason = "invocation of a compiled AOT entry with C argv")]
 pub(crate) unsafe fn run_aot_with_host(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     host: Box<dyn zed_rt::RtPortHost>,
     limits: MainLimits,
     output_mode: i32,

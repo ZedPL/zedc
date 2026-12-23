@@ -190,6 +190,7 @@ pub(crate) unsafe fn ensure_pvec_owned(ctx: &mut RtContext, w: Word) -> Result<W
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Persistent vector append `(arr, elem) -> arr`, consuming owned `arr` and `elem`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PVec push")]
 pub(crate) unsafe extern "C" fn zed_jit_pvec_push_owned(
@@ -213,6 +214,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_push_owned(
         }
         push_seq_owned(c, tbl, arr, val)
     }
+}
 }
 
 #[expect(unsafe_code, reason = "querying sequence length on raw Word in RtHeap")]
@@ -265,6 +267,7 @@ pub(crate) unsafe fn preflight_seq_set_index(c: &RtContext, len: u64, idx_w: Wor
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Persistent vector pop `(arr) -> (new_arr, last) | #empty`, consuming owned `arr`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PVec pop")]
 pub(crate) unsafe extern "C" fn zed_jit_pvec_pop_owned(
@@ -396,6 +399,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         let _ = c.heap.dec_rc(rhs);
         out
     }
+}
 }
 
 #[expect(

@@ -6,6 +6,7 @@ use crate::record::RecordField;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Allocates an immutable tuple from `(ptr, len)`.
 ///
 /// # Safety
@@ -492,4 +493,5 @@ pub unsafe extern "C" fn zed_rt_array_with_capacity(
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
+}
 }

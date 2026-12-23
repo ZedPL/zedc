@@ -78,6 +78,7 @@ impl Join3Cfg {
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::Join3` (`(lhs, rhs, flags [, onL, onB, onR]) -> PMap | #assertEmpty`).
 #[expect(
     unsafe_code,
@@ -151,6 +152,7 @@ pub(crate) unsafe extern "C" fn zed_jit_join3_owned(
         };
         materialize_join3_entries(c, at, cfg, handlers, &joined_entries)
     }
+}
 }
 
 #[expect(
@@ -338,6 +340,7 @@ const fn abs_word(abs_tag: i64, at: &AtomTable) -> Word {
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::JoinDiff` using `RtHeap::pmap_struct_diff` with `O(1)`
 /// physical pointer-identity shared-subtree skipping.
 #[expect(
@@ -399,6 +402,7 @@ pub(crate) unsafe extern "C" fn zed_jit_join_diff_owned(
         }
         out
     }
+}
 }
 
 #[expect(

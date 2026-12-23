@@ -23,6 +23,7 @@ const SORT_FLAG_REVERSE_ONLY: i64 = 2;
 const SORT_FLAG_HAS_KEY_FN: i64 = 4;
 const SORT_FLAG_ELIDE_NOOP: i64 = 8;
 
+zed_rt::zed_abi_fn! {
 /// Order-aware stable sort or reverse `(coll, flags [, key_fn])`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for stable sort and reverse")]
 pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
@@ -69,6 +70,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_sort_owned(
         };
         sort_elems_stable(c, at, &entries, kf_opt, (flags & SORT_FLAG_DESC) != 0)
     }
+}
 }
 
 #[expect(
@@ -164,6 +166,7 @@ unsafe fn eval_reverse_only(c: &mut RtContext, at: &AtomTable, coll: Word) -> Wo
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Contiguous run grouping `seq.chunkBy(key_fn)` returning `PamSeq` of `PamSeq` chunks.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for contiguous chunkBy")]
 pub(crate) unsafe extern "C" fn zed_jit_seq_chunk_by_owned(
@@ -224,6 +227,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_chunk_by_owned(
         release_items(c, &chunk_words);
         out
     }
+}
 }
 
 #[expect(

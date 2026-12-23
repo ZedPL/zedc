@@ -13,6 +13,7 @@ use crate::par_fold_rt::{
 use crate::stack::RtContext;
 use crate::word::{CANON_NAN_BITS, Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Sets or clears (`workers == 0`) the per-context worker override for parallel
 /// reductions, returning the previous override (`0` if unset or `ctx` is null).
 ///
@@ -297,4 +298,5 @@ pub unsafe extern "C" fn zed_rt_par_fold_pam_cached(
         type_err_atom,
         empty_returns_atom != 0,
     )
+}
 }

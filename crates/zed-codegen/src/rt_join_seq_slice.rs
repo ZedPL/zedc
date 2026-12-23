@@ -31,6 +31,7 @@ struct SliceSpec {
     inc_hi: bool,
 }
 
+zed_rt::zed_abi_fn! {
 /// Key-ordered range slice `(coll, flags, lo_or_range [, hi] [, key_fn])` with
 /// `O(log n)` AVL split on `PMap`/`PSet`, single-pass `O(log n)` descent on
 /// `PamSeq`, `O(log n)` binary search on `PVecRoot`, and `O(1)` endpoint
@@ -98,6 +99,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_slice_by_key_owned(
             _ => scan_entries_by_key(c, at, coll, ObjTag::PamSeq, spec),
         }
     }
+}
 }
 
 #[expect(

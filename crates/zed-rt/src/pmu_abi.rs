@@ -25,6 +25,7 @@ fn u64_to_int_word(val: u64) -> Word {
     i64::try_from(val).map_or_else(|_| Word::atom(builtin_atom::INT_OVERFLOW), Word::int)
 }
 
+crate::zed_abi_fn! {
 /// Opens a Linux `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS` counter
 /// (`exclude_kernel = 1`, `TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING`) on `ctx`.
 ///
@@ -168,6 +169,7 @@ pub unsafe extern "C" fn zed_rt_heap_live_objects(ctx: *const RtContext) -> Word
         Ok(()) => u64_to_int_word(c.heap.live_objects()),
         Err(atom) => atom,
     }
+}
 }
 
 /// Maps any [`PmuError`] into its canonical runtime failure atom (re-exported helper).

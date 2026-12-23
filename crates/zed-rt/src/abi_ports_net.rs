@@ -9,6 +9,7 @@ use crate::abi_ports_ext::{
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Binds a capability-checked TCP listener at `addr`, returning its handle ID or failure atom.
 ///
 /// # Safety
@@ -384,4 +385,5 @@ pub unsafe extern "C" fn zed_rt_port_net_close(ctx: *mut RtContext, handle: Word
         Err(atom) => return atom,
     };
     call_host(c, |h| h.net_close(id)).map_or_else(|atom| atom, |()| Word::atom(builtin_atom::OK))
+}
 }

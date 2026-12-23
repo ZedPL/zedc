@@ -15,10 +15,13 @@ use crate::word::{Word, builtin_atom, tag};
 /// lane while unwinding cleanly through Perceus RC drops.
 pub const PAR_BOOL_CANCELLED_ATOM: u32 = u32::MAX - 7;
 
-/// C-ABI signature of one compiled Cranelift `ParBool` branch thunk:
-/// `(ctx, env_ptr, cancel_flag_ptr) -> Word`.
-pub type ParBoolLaneFn = unsafe extern "C" fn(*mut RtContext, *const Word, *const u8) -> Word;
+crate::zed_abi_fn_type! {
+    /// C-ABI signature of one compiled Cranelift `ParBool` branch thunk:
+    /// `(ctx, env_ptr, cancel_flag_ptr) -> Word`.
+    pub type ParBoolLaneFn = unsafe extern "C" fn(*mut RtContext, *const Word, *const u8) -> Word;
+}
 
+crate::zed_abi_fn! {
 /// Returns `1` iff `ctx` is currently running inside a cancelled `ParBool` lane.
 ///
 /// Purely read-only and lock-free (`O(1)` atomic load on [`RtContext`]).
@@ -98,6 +101,7 @@ pub unsafe extern "C" fn zed_rt_par_bool_run(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     run_par_bool_multi(parent, op, lanes, env)
+}
 }
 
 #[expect(
@@ -232,6 +236,7 @@ fn classify_lane_word(
     ParBoolLaneResult::Failure(cloned)
 }
 
+crate::zed_abi_fn! {
 /// Combines all `len` eagerly evaluated `@cryptosafe` `full_scan` `ParBool`
 /// branch results without early exit, propagating the first failure atom (if
 /// any) using branchless selection and releasing every losing heap-allocated
@@ -289,11 +294,13 @@ pub unsafe extern "C" fn zed_rt_par_bool_combine_full_scan(
     }
     out
 }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    crate::zed_abi_fn! {
     #[expect(unsafe_code, reason = "test thunk inspecting env counter word")]
     unsafe extern "C" fn trip_fuel_and_return_true(
         _ctx: *mut RtContext,
@@ -331,6 +338,7 @@ mod tests {
             *calls += 1;
         }
         Word::bool(true)
+    }
     }
 
     #[test]

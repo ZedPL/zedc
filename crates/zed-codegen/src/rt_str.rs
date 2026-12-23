@@ -13,6 +13,7 @@ use crate::rt_arith::word_to_int;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms, rt_err_atom};
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
+zed_rt::zed_abi_fn! {
 /// Allocates a single-codepoint `Utf8String` rope from a borrowed scalar int word.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for StrFromCodepoint")]
 pub(crate) unsafe extern "C" fn zed_jit_str_from_codepoint_owned(
@@ -78,6 +79,7 @@ pub(crate) unsafe extern "C" fn zed_jit_str_char_at_owned(
         }
     }
 }
+}
 
 #[expect(unsafe_code, reason = "decoding clamped u64 slice bounds from Words")]
 unsafe fn clamp_char_slice_words(
@@ -102,6 +104,7 @@ unsafe fn clamp_char_slice_words(
     Some((lo, hi))
 }
 
+zed_rt::zed_abi_fn! {
 /// Clamped `O(log N)` codepoint-indexed rope slice `(s, start, end) -> Utf8String`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for StrSlice")]
 pub(crate) unsafe extern "C" fn zed_jit_str_slice_owned(
@@ -264,6 +267,7 @@ pub(crate) unsafe extern "C" fn zed_jit_str_from_bytes_owned(
             Err(ref err) => rt_err_atom(tbl, err),
         }
     }
+}
 }
 
 #[cfg(test)]

@@ -68,6 +68,7 @@ unsafe fn decode_str_list(c: &RtContext, arr: Word) -> Result<Vec<String>, Word>
     Ok(out)
 }
 
+crate::zed_abi_fn! {
 /// Reads up to `max_bytes` raw bytes from `stdin`, returning a `Bytes` heap word or failure atom.
 ///
 /// # Safety
@@ -239,4 +240,5 @@ pub unsafe extern "C" fn zed_rt_port_proc_run(ctx: *mut RtContext, exe: Word, ar
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
+}
 }

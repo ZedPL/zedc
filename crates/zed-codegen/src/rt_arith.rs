@@ -144,6 +144,7 @@ pub unsafe fn word_to_rat(ctx: &RtContext, word: Word) -> Option<Rat> {
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Materializes a `BigInt` constant from `(sign, limbs_ptr, byte_len)`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for BigInt constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_bigint(
@@ -255,6 +256,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_unary(
         }
     }
 }
+}
 
 #[expect(unsafe_code, reason = "unary neg/abs decoding raw Word on RtHeap")]
 unsafe fn eval_unary_num(
@@ -291,6 +293,7 @@ unsafe fn eval_unary_num(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates binary primitive opcode `op` on borrowed `(a, b)`, returning an owned [`Word`].
 #[expect(unsafe_code, reason = "C-ABI JIT shim for boxed binary primitives")]
 pub(crate) unsafe extern "C" fn zed_jit_prim_binary(
@@ -348,6 +351,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_binary(
             _ => Word::atom(at.type_mismatch),
         }
     }
+}
 }
 
 #[expect(unsafe_code, reason = "binary arithmetic on raw Words in RtHeap")]

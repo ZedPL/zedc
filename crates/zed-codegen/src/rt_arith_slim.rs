@@ -52,30 +52,32 @@ fn apply_ord(base_op: u32, ord: std::cmp::Ordering, at: &AtomTable) -> Word {
 
 macro_rules! merge_bin_shim {
     ($doc:literal, $name:ident, |$c:ident, $op:ident, $at:ident, $a:ident, $b:ident| $body:expr) => {
-        #[doc = $doc]
-        #[expect(unsafe_code, reason = "C-ABI slim binary primitive shim")]
-        pub(crate) unsafe extern "C" fn $name(
-            ctx: *mut RtContext,
-            $op: u32,
-            atoms: *const AtomTable,
-            a_tag: u64,
-            a_payload: u64,
-            b_tag: u64,
-            b_payload: u64,
-        ) -> Word {
-            // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
-            unsafe {
-                let ($a, $b) = (
-                    Word::from_raw_parts(a_tag, a_payload),
-                    Word::from_raw_parts(b_tag, b_payload),
-                );
-                let (Some($c), $at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
-                    return Word::atom(builtin_atom::TYPE_MISMATCH);
-                };
-                if let Some(fail) = propagate_failure_pair($c, $at, $a, $b) {
-                    return fail;
+        zed_rt::zed_abi_fn! {
+            #[doc = $doc]
+            #[expect(unsafe_code, reason = "C-ABI slim binary primitive shim")]
+            pub(crate) unsafe extern "C" fn $name(
+                ctx: *mut RtContext,
+                $op: u32,
+                atoms: *const AtomTable,
+                a_tag: u64,
+                a_payload: u64,
+                b_tag: u64,
+                b_payload: u64,
+            ) -> Word {
+                // SAFETY: Caller provides valid `ctx`, `atoms`, and live words `a`, `b`.
+                unsafe {
+                    let ($a, $b) = (
+                        Word::from_raw_parts(a_tag, a_payload),
+                        Word::from_raw_parts(b_tag, b_payload),
+                    );
+                    let (Some($c), $at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
+                        return Word::atom(builtin_atom::TYPE_MISMATCH);
+                    };
+                    if let Some(fail) = propagate_failure_pair($c, $at, $a, $b) {
+                        return fail;
+                    }
+                    $body
                 }
-                $body
             }
         }
     };

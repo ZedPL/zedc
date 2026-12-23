@@ -195,16 +195,31 @@ fn clock_monotonicity_and_loopback_tcp_udp_syscalls() {
 
 #[test]
 fn process_spawn_perceus_heap_and_parallel_work_syscalls() {
-    // Direct child process spawn (shell-free) using host's own current_exe or OS tool
-    let exe_unix = host_path_to_unix(&std::env::current_exe().expect("current_exe"));
+    // Direct child process spawn (shell-free). On Unix (including QEMU user-mode
+    // emulation where `env_clear()` strips `QEMU_LD_PREFIX`), spawn `/usr/bin/true`
+    // or `/bin/true`; on Windows, spawn the test executable with `--list`.
+    #[cfg(unix)]
+    let (exe_unix, args) = {
+        let bin = if std::path::Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        (bin.to_owned(), Vec::<String>::new())
+    };
+    #[cfg(windows)]
+    let (exe_unix, args) = (
+        host_path_to_unix(&std::env::current_exe().expect("current_exe")),
+        vec![
+            "--list".to_owned(),
+            "--exact".to_owned(),
+            "nonexistent_test_xyz".to_owned(),
+        ],
+    );
     let caps = PortCaps::deny_all().allow_proc_spawn(ProcGrant::new(&exe_unix).expect("grant"));
     let proc_host = ProcHost::new(caps);
     let mut spec = SpawnSpec::new(&exe_unix);
-    spec.args = vec![
-        "--list".to_owned(),
-        "--exact".to_owned(),
-        "nonexistent_test_xyz".to_owned(),
-    ];
+    spec.args = args;
     spec.max_output_bytes = Some(65536);
     let out = proc_host.run(&spec, None, None).expect("proc run");
     assert!(

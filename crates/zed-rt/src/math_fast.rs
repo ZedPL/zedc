@@ -114,6 +114,7 @@ fn eval_trig_exact(x: f64, q_off: u64) -> f64 {
     canon(signed.to_f64())
 }
 
+crate::zed_abi_fn! {
 /// Certified `<= 0.5 ULP` `exp(x)` with Ziv two-path double-double rounding (`0 B` alloc).
 #[expect(unsafe_code, reason = "exporting unmangled C-ABI fast math exp")]
 #[unsafe(no_mangle)]
@@ -224,6 +225,7 @@ pub extern "C" fn zed_rt_math_ln_f64(x: f64) -> f64 {
         return v;
     }
     canon(ln_dd(x))
+}
 }
 
 #[cfg(test)]

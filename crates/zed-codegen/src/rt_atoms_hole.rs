@@ -16,6 +16,7 @@ enum HoleErr {
     OutOfBounds,
 }
 
+zed_rt::zed_abi_fn! {
 /// Write-once Value-Hole TRMC slot fill (`WriteHoleSlot(cell, idx, child) -> ()`):
 /// borrows non-atomic `cell` (`Tuple`/`Array`/`PVecRoot`/`AtomPayload`) whose
 /// target slot currently holds `Word::unit()`, transferring one owned reference
@@ -67,6 +68,7 @@ pub(crate) unsafe extern "C" fn zed_jit_write_hole_slot_owned(
             Word::atom(at.out_of_bounds)
         }
     }
+}
 }
 
 fn write_hole_slot_inner(
@@ -228,6 +230,7 @@ fn check_unique_pvec_node(c: &RtContext, node: Word, slot: usize) -> Result<(), 
     Ok(())
 }
 
+zed_rt::zed_abi_fn! {
 /// Translates `zed_rt::builtin_atom::*` IDs returned by `zed_rt_port_*` into `atoms`.
 #[expect(unsafe_code, reason = "C-ABI port builtin-atom translator")]
 pub(crate) unsafe extern "C" fn zed_jit_translate_port_word(
@@ -315,6 +318,7 @@ pub(crate) unsafe extern "C" fn zed_jit_len(
             None => Word::atom(at.type_mismatch),
         }
     }
+}
 }
 
 #[cfg(test)]

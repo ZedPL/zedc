@@ -13,6 +13,7 @@ use crate::keypath_shard::{collect_keypath_entries, compute_keypath_shard};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Formats the canonical runtime keypath string (`"[c1, c2, ...]"`) from
 /// `[target_val, step_kind_0, step_val_0, ...]`.
 ///
@@ -231,4 +232,5 @@ pub unsafe extern "C" fn zed_rt_keypath_entries(
         let _ = c.heap.dec_rc_inner(w);
     }
     out.unwrap_or_else(|e| error_atom(&e))
+}
 }

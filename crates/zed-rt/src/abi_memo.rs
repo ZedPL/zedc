@@ -156,6 +156,7 @@ fn arena_insert_key(
     }
 }
 
+crate::zed_abi_fn! {
 /// Opens a `@memoizationArena` scope on `ctx` (no-op if `ctx` is null).
 ///
 /// # Safety
@@ -461,4 +462,5 @@ pub unsafe extern "C" fn zed_rt_memo_arena_stats(
         unsafe { out_misses.write(st.misses) };
     }
     1
+}
 }

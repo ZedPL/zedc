@@ -33,6 +33,7 @@ pub use crate::abi_dbsp_wave::{
 /// Lowest reserved internal `ObjTag::AtomPayload` tag (`INTERNAL_RESOURCE_TAG`).
 const RESERVED_INTERNAL_ATOM_MIN: u32 = u32::MAX - 5;
 
+crate::zed_abi_fn! {
 /// Universal compiled-Zed C-ABI entrypoint applying one pure DBSP operation to
 /// borrowed `(op, a, b, c)` register-half `Word`s (`atoms_lo = invalid | (overflow << 32)`,
 /// `atoms_hi = fuel_exhausted | (alloc_failed << 32)`).
@@ -99,6 +100,7 @@ pub unsafe extern "C" fn zed_rt_dbsp_apply(
         Err(DbspFail::FuelExhausted) => Word::atom(fuel),
     }
 }
+}
 
 fn is_user_atom(heap: &crate::RtHeap, w: Word) -> bool {
     w.as_atom().is_some()
@@ -107,6 +109,7 @@ fn is_user_atom(heap: &crate::RtHeap, w: Word) -> bool {
             .is_ok_and(|h| h.tag == ObjTag::AtomPayload && h.len < RESERVED_INTERNAL_ATOM_MIN)
 }
 
+crate::zed_abi_fn! {
 /// Returns the number of live DBSP handles registered on `ctx` (`0` if `ctx` is null).
 ///
 /// # Safety
@@ -437,4 +440,5 @@ pub unsafe extern "C" fn zed_rt_zset_weight_of(
         .and_then(|c| c.dbsp_ref())
         .and_then(|r| r.zset(handle))
         .map_or(0, |b| b.weight_of(&key, &val))
+}
 }

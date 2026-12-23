@@ -21,7 +21,9 @@ use crate::rt_join_seq::{
 };
 use crate::rt_shims::{atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of};
 
-type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+zed_rt::zed_abi_fn_type! {
+    type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+}
 
 struct FlatEntry {
     path: Vec<Word>,
@@ -43,6 +45,7 @@ enum OutEntryRes {
     Abort(Word),
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates multi-level `PrimOp::Reindex` with `(in_depth, out_depth)` levels,
 /// preserving empty inner maps via short-tuple prefixes and returning a
 /// canonical nested `PMap` or `#collision`.
@@ -105,6 +108,7 @@ pub(crate) unsafe extern "C" fn zed_jit_reindex_nested_owned(
         release_items(c, &owned_temps);
         out
     }
+}
 }
 
 unsafe fn invoke_closure_many(c: &mut RtContext, at: &AtomTable, clo: Word, args: &[Word]) -> Word {

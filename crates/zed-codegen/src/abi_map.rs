@@ -423,7 +423,7 @@ pub fn entry_wrapper_sig<M: Module>(module: &M) -> Signature {
 /// `zed_aot_run(entry: I64, stack_limit: I32, caps_bits: I32, output_mode: I32, cli_spec: I64, argc: I32, argv: I64) -> I32`.
 #[must_use]
 pub(crate) fn aot_run_sig<M: Module>(module: &M) -> Signature {
-    make_sig(
+    make_host_c_sig(
         module,
         &[
             types::I64,
@@ -438,8 +438,29 @@ pub(crate) fn aot_run_sig<M: Module>(module: &M) -> Signature {
     )
 }
 
-pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) -> Signature {
+/// Builds a host C-ABI signature (e.g., `main` and `zed_aot_run`, which take no `Word` by value).
+pub(crate) fn make_host_c_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) -> Signature {
     let mut sig = module.make_signature();
+    for &p in params {
+        sig.params.push(AbiParam::new(p));
+    }
+    for &r in rets {
+        sig.returns.push(AbiParam::new(r));
+    }
+    sig
+}
+
+/// Builds a Zed runtime-ABI signature for `zed_rt_*`, `zed_jit_*`, `entry_wrapper`, and
+/// `closure_trampoline` helpers. Uses `CallConv::SystemV` on `x86_64-windows` so 16-byte
+/// [`Word`] values pass and return in two 64-bit registers without Win64 `sret` spills.
+pub(crate) fn make_sig<M: Module>(module: &M, params: &[Type], rets: &[Type]) -> Signature {
+    let mut sig = if matches!(module.isa().name(), "x64" | "x86_64")
+        && module.isa().default_call_conv() == CallConv::WindowsFastcall
+    {
+        Signature::new(CallConv::SystemV)
+    } else {
+        module.make_signature()
+    };
     for &p in params {
         sig.params.push(AbiParam::new(p));
     }

@@ -31,9 +31,9 @@ pub(super) const ENOSYS: i32 = 38;
 const SYS_CLOSE_RANGE: c_long = 436;
 const CLOSE_RANGE_CLOEXEC: c_uint = 4;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SYS_GETDENTS64: c_long = 61;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 const SYS_GETDENTS64: c_long = 217;
 
 /// Minimum `struct linux_dirent64` header size (`d_ino + d_off + d_reclen + d_type`).

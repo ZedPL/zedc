@@ -68,6 +68,7 @@ pub unsafe fn decode_atom_payload(ctx: &RtContext, word: Word) -> Option<(u32, V
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Allocates a payload-bearing atom consuming owned `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move atom wrapping")]
 pub(crate) unsafe extern "C" fn zed_jit_atom_wrap_owned(
@@ -301,6 +302,7 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bytes(
         or_atom(c.heap.alloc_bytes(bytes), at.alloc_failed)
     }
 }
+}
 
 const INLINE_PAIR_CAP: usize = 16;
 
@@ -341,6 +343,7 @@ fn unpack_record_pairs(items: &[Word]) -> Option<SmallPairsBuf> {
     Some(SmallPairsBuf::Heap(pairs))
 }
 
+zed_rt::zed_abi_fn! {
 /// Allocates a sorted-field immutable record consuming owned `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI owned-move record allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_record_make_owned(
@@ -486,4 +489,5 @@ pub(crate) unsafe extern "C" fn zed_jit_record_with_owned(
             }
         }
     }
+}
 }

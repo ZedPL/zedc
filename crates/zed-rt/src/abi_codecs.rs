@@ -18,6 +18,7 @@ const RESERVED_INTERNAL_ATOM_MIN: u32 = u32::MAX - 5;
 /// Reserved multi-argument atom payload marker (`INTERNAL_MULTI_PAYLOAD_TAG`).
 const INTERNAL_MULTI_PAYLOAD_TAG: u32 = u32::MAX - 3;
 
+crate::zed_abi_fn! {
 /// Applies a signed codec instruction. All input words are borrowed. The
 /// result owns one reference, including on error-atom propagation.
 ///
@@ -64,6 +65,7 @@ pub unsafe extern "C" fn zed_rt_codec_apply(
         Err(e) => write_error(heap, bad_encoding, e),
     }
     .unwrap_or_else(|_| Word::atom(alloc_failed))
+}
 }
 
 fn read_seq<'a>(heap: &'a RtHeap, words: &[Word], depth: u8) -> Option<Vec<CodecValue<'a>>> {

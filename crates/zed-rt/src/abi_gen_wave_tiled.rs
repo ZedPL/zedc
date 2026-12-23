@@ -8,26 +8,28 @@ use crate::wavefront::{
     resolve_wavefront_workers, wavefront_tiled_2d_run,
 };
 
-/// C-ABI tile-level callback for `R x C` anti-diagonal tiled 2D wavefront execution.
-///
-/// Computes interior cells `r0 + 1 ..= r1` x `c0 + 1 ..= c1`:
-/// - `row_buf[0..=(c1 - c0)]` is pre-seeded with `D[r0][c0..=c1]` and receives `D[r1][c0+1..=c1]`
-///   in `row_buf[1..=(c1 - c0)]`,
-/// - `left_in[0..(r1 - r0)]` holds `D[r0+1..=r1][c0]`,
-/// - `right_out[0..(r1 - r0)]` receives `D[r0+1..=r1][c1]`,
-/// - returns `-1` on success, or bare failure `atom_id >= 0` (optionally writing exact
-///   failing `cell_idx = r * (n + 1) + c` to `fail_cell_out`).
-pub type WavefrontTile2DCb = unsafe extern "C" fn(
-    r0: usize,
-    r1: usize,
-    c0: usize,
-    c1: usize,
-    row_buf: *mut i64,
-    left_in: *const i64,
-    right_out: *mut i64,
-    env_ptr: *const u8,
-    fail_cell_out: *mut usize,
-) -> i64;
+crate::zed_abi_fn_type! {
+    /// C-ABI tile-level callback for `R x C` anti-diagonal tiled 2D wavefront execution.
+    ///
+    /// Computes interior cells `r0 + 1 ..= r1` x `c0 + 1 ..= c1`:
+    /// - `row_buf[0..=(c1 - c0)]` is pre-seeded with `D[r0][c0..=c1]` and receives `D[r1][c0+1..=c1]`
+    ///   in `row_buf[1..=(c1 - c0)]`,
+    /// - `left_in[0..(r1 - r0)]` holds `D[r0+1..=r1][c0]`,
+    /// - `right_out[0..(r1 - r0)]` receives `D[r0+1..=r1][c1]`,
+    /// - returns `-1` on success, or bare failure `atom_id >= 0` (optionally writing exact
+    ///   failing `cell_idx = r * (n + 1) + c` to `fail_cell_out`).
+    pub type WavefrontTile2DCb = unsafe extern "C" fn(
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        row_buf: *mut i64,
+        left_in: *const i64,
+        right_out: *mut i64,
+        env_ptr: *const u8,
+        fail_cell_out: *mut usize,
+    ) -> i64;
+}
 
 fn invoke_tile_cb(
     tile_fn: WavefrontTile2DCb,
@@ -65,6 +67,7 @@ fn invoke_tile_cb(
     }
 }
 
+crate::zed_abi_fn! {
 /// Executes an `m x n` 2D `(1, 1)` hyperplane wavefront DP via `R x C` anti-diagonal
 /// parallel tiling with `O(m + n)` active-frontier boundary storage (`<= O((m/R)n + (n/C)m)`).
 ///
@@ -157,6 +160,7 @@ pub unsafe extern "C" fn zed_rt_wavefront_tiled_2d_run(
         Err(err) => map_wavefront_result(Err(err), fail_wave_out, fail_cell_out),
     }
 }
+}
 
 #[expect(
     unsafe_code,
@@ -171,6 +175,7 @@ unsafe fn opt_slice_mut<'a>(ptr: *mut i64, len: usize) -> Option<Option<&'a mut 
     }
 }
 
+crate::zed_abi_fn! {
 /// Computes exact Levenshtein edit distance (`u8`) via `R x C` anti-diagonal tiled parallel
 /// wavefronts (`O(m + n)` frontier storage; zero-scheduler `O(min(m, n))` serial path
 /// below `65_536` cells or when `workers <= 1`).
@@ -237,11 +242,13 @@ pub unsafe extern "C" fn zed_rt_wavefront_tiled_edit_distance_i64(
     let tile = TileSpec::or_default(tile_r, tile_c);
     edit_distance_tiled_i64(a, b, tile, workers).unwrap_or(-2)
 }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    crate::zed_abi_fn! {
     #[expect(unsafe_code, reason = "test tile callback for C-ABI coverage")]
     unsafe extern "C" fn ok_tile_cb(
         r0: usize,
@@ -290,6 +297,7 @@ mod tests {
             unsafe { *fail_cell_out = 42 };
         }
         5
+    }
     }
 
     #[test]

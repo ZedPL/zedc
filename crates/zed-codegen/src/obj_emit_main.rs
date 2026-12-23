@@ -14,7 +14,7 @@ use zed_zir::{
 };
 
 use crate::CodegenError;
-use crate::abi_map::{AtomTable, ValRepr, aot_run_sig, make_sig};
+use crate::abi_map::{AtomTable, ValRepr, aot_run_sig, make_host_c_sig};
 use crate::obj_emit::{AotConfig, AotOutputMode, decode_port_caps, encode_port_caps};
 use crate::proof_opts::ModuleOptPlan;
 use crate::rt_cli::{AotCliSpec, encode_output_mode_and_reclaim};
@@ -294,7 +294,7 @@ fn emit_main_shim_inner<M: Module>(
     let runner = select_aot_runner(config, flags, cli_spec.is_some(), !grants.is_empty());
     let run_id = obj_mod.declare_function(runner, Linkage::Import, &run_sig)?;
 
-    let main_sig = make_sig(obj_mod, &[types::I32, types::I64], &[types::I32]);
+    let main_sig = make_host_c_sig(obj_mod, &[types::I32, types::I64], &[types::I32]);
     let main_id = obj_mod.declare_function("main", Linkage::Export, &main_sig)?;
 
     let mut ctx = obj_mod.make_context();

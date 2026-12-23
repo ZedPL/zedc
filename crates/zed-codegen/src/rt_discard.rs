@@ -26,6 +26,7 @@ struct DiscardFrame {
     parent_key: Option<Word>,
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates shallow `PrimOp::Discard` (`filter` / `where`) on `PSet`, `PMap`,
 /// `PamSeq`, `Array`, `PVec`, and finite `Range`, retaining predicate failure
 /// atoms per key/slot rather than aborting the whole collection.
@@ -89,6 +90,7 @@ pub(crate) unsafe extern "C" fn zed_jit_discard_owned(
         };
         discard_map_iterative(c, at, entries, pred, two_arg, top_down, drop_empty)
     }
+}
 }
 
 enum DiscardFrameStep {

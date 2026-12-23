@@ -104,6 +104,7 @@ fn propagate_borrowed(c: &mut RtContext, args: &[Word]) -> Option<Word> {
     None
 }
 
+crate::zed_abi_fn! {
 /// Pre-allocates empty `Bytes` with capacity `cap` (`0 B` heap when `cap <= 14`).
 ///
 /// # Safety
@@ -477,6 +478,7 @@ pub unsafe extern "C" fn zed_rt_bytes_get_u64_le_w(
         },
         Err(ref e) => map_rt_err(e, atoms),
     }
+}
 }
 
 #[cfg(test)]

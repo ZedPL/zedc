@@ -40,7 +40,7 @@ const ESRCH: i32 = 3;
 
 #[cfg(target_arch = "x86_64")]
 const SYS_MEMFD_CREATE: c_long = 319;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const SYS_MEMFD_CREATE: c_long = 279;
 
 #[repr(C)]

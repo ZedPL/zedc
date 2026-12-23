@@ -167,6 +167,7 @@ pub(crate) unsafe fn pop_seq_owned(c: &mut RtContext, tbl: &AtomTable, arr: Word
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Restituting persistent vector update `(restitute_mask, arr, idx, val) -> arr | #outOfBounds`.
 ///
 /// When returning `#outOfBounds`, leaves `arr` (bit 0) and/or `val` (bit 2)
@@ -407,4 +408,5 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_refill_owned(
         }
         let _ = c.heap.dec_rc(val);
     }
+}
 }

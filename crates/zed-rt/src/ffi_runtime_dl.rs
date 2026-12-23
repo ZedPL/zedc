@@ -249,6 +249,7 @@ unsafe fn dispatch_ffi_call(
     exec(rt, desc_bytes, args)
 }
 
+crate::zed_abi_fn! {
 /// C-ABI entrypoint invoked by Cranelift codegen for direct `@foreign` calls.
 ///
 /// # Safety
@@ -333,6 +334,7 @@ pub unsafe extern "C" fn zed_rt_ffi_handle_release(
         payload: handle_payload,
     }))
 }
+}
 
 /// Marshaling argument record passed by `--c-library` C bridge wrappers to
 /// [`zed_rt_export_invoke`].
@@ -367,7 +369,7 @@ pub struct ExportInvokeArg {
 )]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_export_invoke(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: crate::ZedEntryFn,
     args_ptr: *const ExportInvokeArg,
     args_len: usize,
     owned_mask: u64,

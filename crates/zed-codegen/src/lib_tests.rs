@@ -1049,3 +1049,52 @@ fn is_single_boxed_word_return_accepts_boxed_or_niched_with_trailing_unit_tokens
         ValRepr::UnboxedI64,
     ]));
 }
+
+#[test]
+fn win64_sysv_word_abi_compiles_cleanly() {
+    use cranelift_codegen::ir::{InstBuilder, types};
+    use cranelift_codegen::isa::{self, CallConv};
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+
+    let mut fb = settings::builder();
+    fb.set("opt_level", "speed").unwrap();
+    let flags = settings::Flags::new(fb);
+    let isa = isa::lookup_by_name("x86_64-pc-windows-msvc")
+        .unwrap()
+        .finish(flags)
+        .unwrap();
+    let builder = ObjectBuilder::new(isa, "win64_abi_test", default_libcall_names()).unwrap();
+    let mut obj = ObjectModule::new(builder);
+
+    let entry_sig = crate::abi_map::entry_wrapper_sig(&obj);
+    assert_eq!(entry_sig.call_conv, CallConv::SystemV);
+    assert_eq!(entry_sig.returns.len(), 2);
+
+    let host_sig = crate::abi_map::make_host_c_sig(&obj, &[types::I32, types::I64], &[types::I32]);
+    assert_eq!(host_sig.call_conv, CallConv::WindowsFastcall);
+
+    let fid = obj
+        .declare_function("zed_entry_win64_test", Linkage::Export, &entry_sig)
+        .unwrap();
+    let mut ctx = obj.make_context();
+    ctx.func.signature = entry_sig;
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let target_cfg = obj.target_config();
+    {
+        let mut f = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let blk = f.create_block();
+        f.append_block_params_for_function_params(blk);
+        f.switch_to_block(blk);
+        f.seal_block(blk);
+        let tag = f.ins().iconst(types::I64, 2);
+        let pay = f.ins().iconst(types::I64, 42);
+        f.ins().return_(&[tag, pay]);
+        f.finalize(target_cfg);
+    }
+    obj.define_function(fid, &mut ctx).unwrap();
+    let bytes = obj.finish().emit().unwrap();
+    assert!(!bytes.is_empty());
+}

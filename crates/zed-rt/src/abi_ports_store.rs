@@ -15,6 +15,7 @@ pub(crate) fn u64_to_word(v: u64) -> Word {
     i64::try_from(v).map_or(Word::atom(builtin_atom::INT_OVERFLOW), Word::int)
 }
 
+crate::zed_abi_fn! {
 /// Opens a transactional KV [`crate::store::Store`] starting at `init_gen` (`-1` selects `u64::MAX`
 /// to exercise fail-closed `checked_add` generation overflow).
 ///
@@ -289,4 +290,5 @@ pub unsafe extern "C" fn zed_rt_port_store_gen(ctx: *mut RtContext, store_id: Wo
         Ok(gen_val) => u64_to_word(gen_val),
         Err(ref err) => err.to_atom_word(),
     }
+}
 }

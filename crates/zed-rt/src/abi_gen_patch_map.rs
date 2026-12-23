@@ -36,6 +36,7 @@ enum MapFoldSlot {
     Failed(u32),
 }
 
+crate::zed_abi_fn! {
 /// Applies `O(|Delta| log(n/|Delta| + 1))` persistent keyed `m.patch(delta)`
 /// backed by [`patch_pmap_owned`]. Borrows `map` and `delta`; returns owned `Word`.
 ///
@@ -71,6 +72,7 @@ pub unsafe extern "C" fn zed_rt_pmap_patch(
     let out = run_pmap_patch_inner(c, &base, delta, flags, atoms);
     let _ = c.heap.release(base);
     out
+}
 }
 
 fn run_pmap_patch_inner(
@@ -260,6 +262,7 @@ fn step_map_fold_slot(
     })
 }
 
+crate::zed_abi_fn! {
 /// Applies `O(k + q log(n / q + 1))` persistent atomic-wave `xs.splice(delta)`
 /// backed by [`splice_pvec_owned`]'s `WB(3, 2)` chunk tree.
 /// Borrows `arr` and `delta`; returns an owned `Word` or `#outOfBounds`.
@@ -293,6 +296,7 @@ pub unsafe extern "C" fn zed_rt_pvec_splice(
     let out = run_pvec_splice_inner(c, &base, delta, flags, atoms);
     let _ = c.heap.release(base);
     out
+}
 }
 
 fn run_pvec_splice_inner(

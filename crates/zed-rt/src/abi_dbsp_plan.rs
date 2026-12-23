@@ -30,6 +30,7 @@ fn plan_mut(reg: &mut DbspRegistry, handle: u64) -> Option<&mut DbspPlanHandle> 
     }
 }
 
+crate::zed_abi_fn! {
 /// Steps `fix_handle` at outer wave `epoch` applying seed delta `seed_delta_handle` and
 /// edge delta `edge_delta_handle` simultaneously (handle `0` = empty delta), returning a
 /// fresh `ZSet` handle with the consolidated reachable-set delta (`0` on any error, in
@@ -220,4 +221,5 @@ pub unsafe extern "C" fn zed_rt_dbsp_plan_epoch(ctx: *const RtContext, plan_hand
             _ => None,
         })
         .unwrap_or(-1)
+}
 }

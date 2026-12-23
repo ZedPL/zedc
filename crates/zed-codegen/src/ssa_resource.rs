@@ -163,8 +163,8 @@ pub fn emit_resource_stats<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, which: V
     fl.builder.inst_results(call)[0]
 }
 
-type EarlyReturnKernelFn = unsafe extern "C" fn(*mut RtContext, i64, u8) -> Word;
-type BatchKernelFn = unsafe extern "C" fn(*mut RtContext, i64) -> i64;
+zed_rt::zed_abi_fn_type! { type EarlyReturnKernelFn = unsafe extern "C" fn(*mut RtContext, i64, u8) -> Word; }
+zed_rt::zed_abi_fn_type! { type BatchKernelFn = unsafe extern "C" fn(*mut RtContext, i64) -> i64; }
 
 /// Native Cranelift JIT module lowering real Perceus resource lifecycle sequences
 /// (acquire, RC share, non-closing `on_error`, idempotent early `close`, early

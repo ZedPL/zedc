@@ -30,6 +30,7 @@ const NWAY_RANGE_UNION: i64 = 4;
 const NWAY_RANGE_INTERSECT: i64 = 5;
 const NWAY_RANGE_DIFF: i64 = 6;
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::JoinNWay` (`joinN`, `zipN`, `intervalJoin`, `rangeUnion/Intersect/Diff`).
 #[expect(
     unsafe_code,
@@ -66,6 +67,7 @@ pub(crate) unsafe extern "C" fn zed_jit_join_nway_owned(
             _ => Word::atom(at.type_mismatch),
         }
     }
+}
 }
 
 #[expect(unsafe_code, reason = "n-way Veldhuizen Leapfrog join over PamTrees")]

@@ -12,6 +12,7 @@ use crate::rt_arith::{word_to_int, word_to_rat};
 use crate::rt_coll::propagate_borrowed_atoms;
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
+zed_rt::zed_abi_fn! {
 /// Converts a borrowed `int | f64 | f32 | rat` [`Word`] into any of the 15 GPU/CPU
 /// floating-point formats identified by packed `fmt_w` tag (`0..=14` | optional `0x80`).
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for CastFloatFormat")]
@@ -49,6 +50,7 @@ pub(crate) unsafe extern "C" fn zed_jit_cast_float_format(
         };
         rounded.map_or_else(|| Word::atom(tbl.invalid), Word::f64)
     }
+}
 }
 
 #[cfg(test)]

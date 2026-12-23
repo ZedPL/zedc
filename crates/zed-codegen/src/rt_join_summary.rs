@@ -21,6 +21,7 @@ enum NumCarrier {
     Rat,
 }
 
+zed_rt::zed_abi_fn! {
 /// Computes `O(log n)` augmented monoid range sum on `PamSeq` (`i64` zero-alloc fast path)
 /// with exact `Int`, `Rat`, and canonical-tree `f64` carrier parity.
 #[cfg(test)]
@@ -94,6 +95,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_range_summary_hinted_owned(
         }
         sum_slice_words(c, at, &xs[lo..hi])
     }
+}
 }
 
 #[expect(unsafe_code, reason = "classifying numeric carrier Word in RtHeap")]

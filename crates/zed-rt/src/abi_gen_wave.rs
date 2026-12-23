@@ -26,15 +26,17 @@ pub use crate::abi_gen_wave_tiled::{
     zed_rt_wavefront_tiled_edit_distance_i64,
 };
 
-/// C-ABI cell evaluation callback for wavefront hyperplane / 2D grid execution.
-pub type WavefrontCellCb = unsafe extern "C" fn(
-    coords_ptr: *const usize,
-    dims: usize,
-    flat_idx: usize,
-    grid_ptr: *const i64,
-    env_ptr: *const u8,
-    fail_atom_out: *mut i64,
-) -> i64;
+crate::zed_abi_fn_type! {
+    /// C-ABI cell evaluation callback for wavefront hyperplane / 2D grid execution.
+    pub type WavefrontCellCb = unsafe extern "C" fn(
+        coords_ptr: *const usize,
+        dims: usize,
+        flat_idx: usize,
+        grid_ptr: *const i64,
+        env_ptr: *const u8,
+        fail_atom_out: *mut i64,
+    ) -> i64;
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct SyncEnvPtr(pub(crate) *const u8);
@@ -132,6 +134,7 @@ fn invoke_wave_cb(
     }
 }
 
+crate::zed_abi_fn! {
 /// Executes a general `d`-D hyperplane wavefront (`n · d_k >= 1`) over `grid_ptr[0..grid_len]`,
 /// returning `-1` on success, `atom_id >= 0` on deterministic cell failure, or `-2` on error.
 ///
@@ -257,6 +260,7 @@ pub unsafe extern "C" fn zed_rt_wavefront_grid_2d_run(
         Err(code) => code,
     }
 }
+}
 
 fn stencil_sum_div_clamp(weights: [i64; 3], vals: [i64; 3], divisor: i64) -> i64 {
     let mut terms = [
@@ -305,6 +309,7 @@ fn run_stencil_1d_steps(
     Ok(())
 }
 
+crate::zed_abi_fn! {
 /// Runs `steps` generations of a 3-point boundary-unswitched 1D stencil in place
 /// over `buf_ptr[0..width]` using [`StencilRing1D`] and optional multi-worker
 /// [`HeartbeatScheduler`], returning `0` on success or `-2` on invalid input.
@@ -404,4 +409,5 @@ pub unsafe extern "C" fn zed_rt_wavefront_edit_distance(
         Ok(Ok(d)) => d,
         _ => -2,
     }
+}
 }

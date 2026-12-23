@@ -26,6 +26,7 @@ type IntCombine = fn(&Int, &Int) -> Int;
 /// `None` only when a required scheduler cannot be created.
 type BigReduce = fn(Option<u32>, &[Int], IntCombine) -> Option<Int>;
 
+zed_rt::zed_abi_fn! {
 /// Slow-path arbitrary-precision integer canonical-tree reduction invoked only
 /// when `zed_rt_par_fold_seq_canonical` signals `INT_OVERFLOW` (either a
 /// collection element is already a `BigInt`, or `i64`/`i128` overflowed).
@@ -87,6 +88,7 @@ pub(crate) unsafe extern "C" fn zed_jit_fold_bigint_fallback_serial(
             reduce_bigints_serial,
         )
     }
+}
 }
 
 #[expect(unsafe_code, reason = "shared body of the BigInt fallback C-ABI shims")]

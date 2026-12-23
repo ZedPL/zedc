@@ -19,13 +19,15 @@ use crate::heap::budget::{BudgetHold, SharedMemBudget};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
-/// C-ABI signature of one compiled Cranelift `DagSchedule` chunk thunk:
-/// `(ctx, chunk_inputs_ptr, cancel_flag_ptr, chunk_outputs_ptr) -> Word`.
-///
-/// Writes `result_count` owned [`Word`]s into `chunk_outputs_ptr` and returns
-/// `Word::unit()` on success, or returns a failure atom on error.
-pub type DagChunkFn =
-    unsafe extern "C" fn(*mut RtContext, *const Word, *const u8, *mut Word) -> Word;
+crate::zed_abi_fn_type! {
+    /// C-ABI signature of one compiled Cranelift `DagSchedule` chunk thunk:
+    /// `(ctx, chunk_inputs_ptr, cancel_flag_ptr, chunk_outputs_ptr) -> Word`.
+    ///
+    /// Writes `result_count` owned [`Word`]s into `chunk_outputs_ptr` and returns
+    /// `Word::unit()` on success, or returns a failure atom on error.
+    pub type DagChunkFn =
+        unsafe extern "C" fn(*mut RtContext, *const Word, *const u8, *mut Word) -> Word;
+}
 
 /// C-ABI descriptor passed to [`zed_rt_dag_schedule_run`].
 #[repr(C)]
@@ -62,6 +64,7 @@ pub struct RtDagScheduleDesc {
     pub out_count: usize,
 }
 
+crate::zed_abi_fn! {
 /// Executes a compiled `NodeKind::DagSchedule` partial-order chunk graph over
 /// [`crate::heartbeat::HeartbeatScheduler`] using atomic readiness counters and exact DAG-postorder
 /// output reclamation, writing `out_len` final [`Word`]s into `out_ptr`.
@@ -106,6 +109,7 @@ pub unsafe extern "C" fn zed_rt_dag_schedule_run(
     }
     // SAFETY: `desc` sub-arrays are validated for bounds inside `run_dag_desc`.
     unsafe { run_dag_desc(parent, desc, env, out_slice) }
+}
 }
 
 struct DagDescSlices<'a> {

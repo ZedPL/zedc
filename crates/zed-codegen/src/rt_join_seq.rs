@@ -41,7 +41,9 @@ pub(crate) fn conv_err_word(at: &AtomTable, err: ConvErr) -> Word {
     }
 }
 
-type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+zed_rt::zed_abi_fn_type! {
+    type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+}
 
 /// Invokes a borrowed Zed closure `clo` on borrowed `args`, returning an owned `Word`.
 #[expect(
@@ -263,6 +265,7 @@ unsafe fn expand_finite_range_words(c: &RtContext, rng: Word) -> Result<Vec<Word
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Constructs a persistent `WB(3, 2)` `PamSeq` from borrowed `(ptr, len)` words.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for PamSeq construction")]
 pub(crate) unsafe extern "C" fn zed_jit_seq_make_owned(
@@ -326,6 +329,7 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_concat_owned(
         out
     }
 }
+}
 
 #[expect(unsafe_code, reason = "borrow/convert sequence Word to PamSeq")]
 unsafe fn ensure_pam_seq(c: &mut RtContext, w: Word) -> Result<(Word, bool), ConvErr> {
@@ -378,6 +382,7 @@ pub(crate) unsafe fn resolve_pos_bounds(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Slices a `PamSeq`/sequence/bytes/range in `O(log n)` on `PamSeq`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for O(log n) PamSeq slice")]
 pub(crate) unsafe extern "C" fn zed_jit_seq_slice_owned(
@@ -496,4 +501,5 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_ordered_values_owned(
         };
         or_rt_err(at, c.heap.alloc_pam_seq(&xs))
     }
+}
 }

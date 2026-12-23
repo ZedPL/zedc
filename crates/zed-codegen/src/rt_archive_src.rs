@@ -201,11 +201,13 @@ use abi_map::AtomTable;
 
 macro_rules! export_shim {
     ($name:ident => $target:path : ($($arg:ident : $ty:ty),*) -> $ret:ty) => {
-        #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT runtime shim")]
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
-            // SAFETY: Forwarding AOT-compiled C-ABI call to validated runtime helper.
-            unsafe { $target($($arg),*) }
+        zed_rt::zed_abi_fn! {
+            #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT runtime shim")]
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+                // SAFETY: Forwarding AOT-compiled C-ABI call to validated runtime helper.
+                unsafe { $target($($arg),*) }
+            }
         }
     };
 }
@@ -357,22 +359,24 @@ export_shim!(zed_jit_type_test => rt_type_test::zed_jit_type_test : (c: *const R
 export_shim!(zed_jit_linalg_dyn_f64 => rt_linalg::zed_jit_linalg_dyn_f64 : (c: *mut RtContext, a: *const AtomTable, kf: usize, op: u32, da: u32, sa: u32, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 export_shim!(zed_jit_linalg_tiled_gemm_f64 => rt_linalg::zed_jit_linalg_tiled_gemm_f64 : (c: *mut RtContext, a: *const AtomTable, kf: usize, sf: usize, m: i64, k: i64, n: i64, da: u32, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 
-#[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
-#[unsafe(no_mangle)]
-pub extern "C" fn zed_jit_i64_div_euclid(a: i64, b: i64) -> i64 {
-    rt_arith::zed_jit_i64_div_euclid(a, b)
-}
+zed_rt::zed_abi_fn! {
+    #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zed_jit_i64_div_euclid(a: i64, b: i64) -> i64 {
+        rt_arith::zed_jit_i64_div_euclid(a, b)
+    }
 
-#[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
-#[unsafe(no_mangle)]
-pub extern "C" fn zed_jit_i64_rem_pos(a: i64, b: i64) -> i64 {
-    rt_arith::zed_jit_i64_rem_pos(a, b)
+    #[expect(unsafe_code, reason = "exporting unmangled C-ABI AOT arithmetic helper")]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zed_jit_i64_rem_pos(a: i64, b: i64) -> i64 {
+        rt_arith::zed_jit_i64_rem_pos(a, b)
+    }
 }
 
 #[expect(unsafe_code, reason = "exporting C-ABI AOT entrypoint driver invoked by generated main")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_aot_run(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     caps_bits: i32,
     output_mode: i32,
@@ -387,7 +391,7 @@ pub unsafe extern "C" fn zed_aot_run(
 #[expect(unsafe_code, reason = "exporting C-ABI entrypoint for scalar-grant AOT programs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_aot_run_scalar(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     caps_bits: i32,
     output_mode: i32,
@@ -412,7 +416,7 @@ pub unsafe extern "C" fn zed_aot_run_scalar(
 #[expect(unsafe_code, reason = "exporting C-ABI entrypoint for pure 0-arg AOT programs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_aot_run_pure(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     _caps_bits: i32,
     output_mode: i32,
@@ -427,7 +431,7 @@ pub unsafe extern "C" fn zed_aot_run_pure(
 #[expect(unsafe_code, reason = "exporting C-ABI entrypoint for stdout/CLI scalar-return AOT programs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_aot_run_stdout_imm(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     caps_bits: i32,
     output_mode: i32,
@@ -442,7 +446,7 @@ pub unsafe extern "C" fn zed_aot_run_stdout_imm(
 #[expect(unsafe_code, reason = "exporting C-ABI entrypoint for pure scalar-return AOT programs")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_aot_run_pure_imm(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     _caps_bits: i32,
     output_mode: i32,

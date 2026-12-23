@@ -7,6 +7,7 @@ use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Allocates an [`RtContext`] configured with [`MainLimits`] (`0` means unbounded for
 /// `max_wall_ns`/`max_steps`/`max_heap_bytes`, and default depth for `max_stack_depth`).
 #[expect(
@@ -245,6 +246,7 @@ pub unsafe extern "C" fn zed_rt_port_file_write_bytes(
     call_host(c, |host| host.file_write(&path_str, &body_bytes))
         .map_or_else(|atom| atom, |()| Word::unit())
 }
+}
 
 pub(crate) fn call_host<T>(
     ctx: &mut RtContext,
@@ -356,6 +358,7 @@ fn file_write_bytes_args(c: &RtContext, path: Word, data: Word) -> Result<(Strin
     Ok((path_str, raw.to_vec()))
 }
 
+crate::zed_abi_fn! {
 /// Queries the attached `clock` port and returns a 2-tuple `(wall_ns, monotonic_ns)`.
 ///
 /// Consumes a single atomic `ClockNow` event in [`crate::ReplayLog`]. Returns a
@@ -424,4 +427,5 @@ pub unsafe extern "C" fn zed_rt_port_clock_monotonic_ns(ctx: *mut RtContext) -> 
         }
         Err(atom) => atom,
     }
+}
 }

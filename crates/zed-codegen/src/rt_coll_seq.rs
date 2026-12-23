@@ -14,6 +14,7 @@ use crate::rt_arith::{int_to_word_with_atom, word_to_int};
 use crate::rt_coll::{clamp_slice_words, or_rt_err, propagate_borrowed_atoms, rt_err_atom};
 use crate::rt_shims::{atoms_ref, ctx_mut, slice_from_raw, user_atom_id_of};
 
+zed_rt::zed_abi_fn! {
 /// Allocates a `Bytes` slice from borrowed byte-integer words `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for Bytes constructor")]
 pub(crate) unsafe extern "C" fn zed_jit_bytes_make_owned(
@@ -56,6 +57,7 @@ pub(crate) unsafe extern "C" fn zed_jit_bytes_make_owned(
         or_rt_err(tbl, c.heap.alloc_bytes(&buf))
     }
 }
+}
 
 #[expect(unsafe_code, reason = "delegates to word_to_int over live RtContext")]
 unsafe fn word_to_byte(c: &RtContext, w: Word) -> Option<u8> {
@@ -66,6 +68,7 @@ unsafe fn word_to_byte(c: &RtContext, w: Word) -> Option<u8> {
     u8::try_from(k).ok()
 }
 
+zed_rt::zed_abi_fn! {
 /// Indexes a borrowed `Bytes` value, returning `Word::int(0..=255)` or `#outOfBounds`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for Bytes indexing")]
 pub(crate) unsafe extern "C" fn zed_jit_bytes_get(
@@ -428,6 +431,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_with_capacity_owned(
         let k = u8::try_from(kind).unwrap_or(zed_rt::ARRAY_PREALLOC_BOXED);
         or_rt_err(tbl, c.heap.alloc_array_with_capacity(k, req))
     }
+}
 }
 
 #[cfg(test)]

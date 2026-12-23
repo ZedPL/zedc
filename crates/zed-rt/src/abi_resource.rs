@@ -253,6 +253,7 @@ impl RtContext {
     }
 }
 
+crate::zed_abi_fn! {
 /// Acquires a Perceus-counted resource `Word` (`rc == 1`, retaining `parent`).
 ///
 /// # Safety
@@ -381,4 +382,5 @@ pub unsafe extern "C" fn zed_rt_resource_stats(ctx: *const RtContext, which: u32
         4 => s.on_error_count,
         _ => 0,
     }
+}
 }

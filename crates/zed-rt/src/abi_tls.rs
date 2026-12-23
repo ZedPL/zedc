@@ -74,6 +74,7 @@ const fn chain_error_atom(err: &TlsChainError) -> Word {
     Word::atom(id)
 }
 
+crate::zed_abi_fn! {
 /// Evaluates zero-allocation RFC 6125 DNS/wildcard hostname matching over two borrowed
 /// UTF-8 rope [`Word`]s, returning `Word::bool(matched)` or a built-in failure atom.
 ///
@@ -207,6 +208,7 @@ pub unsafe extern "C" fn zed_rt_tls_seal_record(
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
+}
 }
 
 fn seal_at_seq(key: &[u8; 32], iv: &[u8; 12], seq: u64, pt: &[u8]) -> Result<Vec<u8>, Word> {

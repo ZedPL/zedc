@@ -17,6 +17,7 @@ use crate::heartbeat::resolve_executor_workers;
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom, tag};
 
+crate::zed_abi_fn! {
 /// Executes `lane_count` compiled `ParFork` (`JoinMode::All`) branch thunks
 /// concurrently, writing all `lane_count` owned [`Word`]s into `out_ptr` and
 /// returning `Word::unit()` on success or the lowest-index failure atom on error
@@ -132,6 +133,7 @@ pub unsafe extern "C" fn zed_rt_par_fork_spec_select(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     run_spec_select_parallel(parent, lanes, spec_arm_mask, headroom_pct, env)
+}
 }
 
 #[expect(unsafe_code, reason = "serial C-ABI ParFork::All invocation")]

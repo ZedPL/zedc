@@ -49,6 +49,7 @@ pub(crate) struct ScanCfg {
     pub(crate) allow_atom_acc: bool,
 }
 
+zed_rt::zed_abi_fn! {
 /// Evaluates `PrimOp::PrefixScan` with operands `(coll, flags, step_fn [, init])`.
 #[expect(
     unsafe_code,
@@ -115,6 +116,7 @@ pub(crate) unsafe extern "C" fn zed_jit_prefix_scan_owned(
         }
         eval_linear_scan(c, at, &elems, step_fn, init_opt, cfg)
     }
+}
 }
 
 #[expect(

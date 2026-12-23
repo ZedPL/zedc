@@ -32,6 +32,7 @@ unsafe fn norm_owned(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Normalizes borrowed UTF-8 rope `s` to Unicode UAX #15 NFC.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for StrNfc")]
 pub(crate) unsafe extern "C" fn zed_jit_str_nfc_owned(
@@ -78,6 +79,7 @@ pub(crate) unsafe extern "C" fn zed_jit_str_nfkd_owned(
 ) -> Word {
     // SAFETY: Forwarded to `norm_owned` with identical pointer contract.
     unsafe { norm_owned(ctx, atoms, st, sp, NormForm::Nfkd) }
+}
 }
 
 #[cfg(test)]

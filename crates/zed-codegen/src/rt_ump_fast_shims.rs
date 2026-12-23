@@ -103,6 +103,7 @@ fn unpack_pairs_vec(items: &[Word]) -> Option<Vec<(u32, Word)>> {
     Some(out)
 }
 
+zed_rt::zed_abi_fn! {
 /// Unconditional statically-unique (`rc == 1`) Perceus tuple reuse.
 ///
 /// Overwrites `old`'s slots in place when `old` is a `Tuple` of matching capacity,
@@ -476,4 +477,5 @@ pub unsafe extern "C" fn zed_jit_drop_residual_unique_owned(
         }
         let _ = c.heap.drop_unique_inner(agg);
     }
+}
 }

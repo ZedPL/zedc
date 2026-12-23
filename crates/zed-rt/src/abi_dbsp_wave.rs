@@ -34,6 +34,7 @@ unsafe fn with_reg<R>(
         .unwrap_or(default)
 }
 
+crate::zed_abi_fn! {
 /// Creates a bounded `Z^{-depth}` delay handle (`depth >= 1`; returns `0` if `depth == 0`).
 ///
 /// # Safety
@@ -212,6 +213,7 @@ pub unsafe extern "C" fn zed_rt_dbsp_window_new(
         })
     }
 }
+}
 
 #[expect(
     unsafe_code,
@@ -226,6 +228,7 @@ unsafe fn write_usize(out: *mut usize, val: usize) {
     }
 }
 
+crate::zed_abi_fn! {
 /// Pushes `(event_time, key, val, weight)` into a tumbling window (`0` = ok, `-1` = invalid, `-2` = err).
 ///
 /// # Safety
@@ -326,4 +329,5 @@ pub unsafe extern "C" fn zed_rt_dbsp_sliding_window_push(
         }
         Err(_) => -2,
     }
+}
 }

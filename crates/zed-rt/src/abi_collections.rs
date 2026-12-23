@@ -36,6 +36,7 @@ unsafe fn with_mut_word(
     word_or_err(f(c))
 }
 
+crate::zed_abi_fn! {
 /// Allocates an empty persistent vector (`ObjTag::PVecRoot`).
 ///
 /// # Safety
@@ -486,4 +487,5 @@ pub unsafe extern "C" fn zed_rt_word_cmp(ctx: *const RtContext, a: Word, b: Word
         return i32::MIN;
     };
     c.heap.cmp_words_inner(a, b).map_or(i32::MIN, ord_to_i32)
+}
 }

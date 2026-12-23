@@ -70,6 +70,7 @@ fn retain_or_return_word(ctx: *mut RtContext, word: Word) -> Word {
     }
 }
 
+crate::zed_abi_fn! {
 /// Allocates a [`FrameRing`] for `retention_tag` (`0=InPlaceZero`, `1=FixedRing`,
 /// `2=BoundedHistory`, `3=FullHistory`), `cap`, and `slot_count` words per frame.
 /// Returns null on invalid parameters or capacity overflow.
@@ -392,4 +393,5 @@ pub unsafe extern "C" fn zed_rt_frame_bank_free(ctx: *mut RtContext, bank: *mut 
     if let Some(c) = unsafe { ctx_mut(ctx) } {
         let _ = boxed.clear(&mut c.heap);
     }
+}
 }

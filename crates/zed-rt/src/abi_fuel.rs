@@ -4,6 +4,7 @@
 use crate::abi::ctx_mut;
 use crate::stack::RtContext;
 
+crate::zed_abi_fn! {
 /// Enters a fueled SCC trampoline with its 16-byte stack counter `stack_slot_ptr`.
 ///
 /// Returns the existing active counter pointer (without pushing) when the top
@@ -52,6 +53,7 @@ pub unsafe extern "C" fn zed_rt_fuel_exit(ctx: *mut RtContext, scc_id: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn zed_rt_cpu_features_mask() -> u64 {
     crate::cpu_features::active_cpu_feature_mask()
+}
 }
 
 #[cfg(test)]

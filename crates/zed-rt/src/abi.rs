@@ -212,6 +212,7 @@ pub(crate) unsafe fn slice_from_raw_mut<'a, T>(ptr: *mut T, len: usize) -> Optio
     Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
 }
 
+crate::zed_abi_fn! {
 /// Allocates a new [`RtContext`] with the given recursion depth limit
 /// (`0` selects [`DEFAULT_STACK_LIMIT`], matching [`zed_rt_ctx_new_with_limits`]).
 #[expect(
@@ -492,6 +493,7 @@ pub unsafe extern "C" fn zed_rt_str_concat(ctx: *mut RtContext, left: Word, righ
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
+}
 }
 
 pub use crate::abi_str::{

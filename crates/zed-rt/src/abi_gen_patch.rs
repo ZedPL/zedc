@@ -217,7 +217,9 @@ pub(crate) fn release_pool(heap: &mut RtHeap, pool: Vec<OwnedWord>) {
     }
 }
 
-type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+crate::zed_abi_fn_type! {
+    type ClosureTrampoline = unsafe extern "C" fn(*mut RtContext, u64, u64, *const Word, usize) -> Word;
+}
 
 pub(crate) fn invoke_update_closure(c: &mut RtContext, clo: Word, old_val: Word) -> Word {
     let Ok((raw_fn_ptr, _arity, _)) = c.heap.closure_info_inner(clo) else {
@@ -268,6 +270,7 @@ pub(crate) fn patch_err_atom(err: &PatchError, oob: u32) -> Word {
     }
 }
 
+crate::zed_abi_fn! {
 /// Applies `O(|Delta| log n)` persistent rank-level `xs.patch(delta)` backed by
 /// [`patch_pvec_owned`]. Borrows `arr` and `delta`; returns an owned `Word`.
 ///
@@ -297,6 +300,7 @@ pub unsafe extern "C" fn zed_rt_pvec_patch(
     let out = run_pvec_patch_inner(c, &base, delta, flags, atoms);
     let _ = c.heap.release(base);
     out
+}
 }
 
 fn run_pvec_patch_inner(

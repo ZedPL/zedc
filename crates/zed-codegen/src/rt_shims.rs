@@ -141,6 +141,7 @@ pub(crate) unsafe fn release_items(ctx: &mut RtContext, items: &[Word]) {
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Allocates a tuple consuming owned references in `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move tuple allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_tuple_new_owned(
@@ -193,6 +194,7 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_reuse_owned(
         out
     }
 }
+}
 
 #[expect(unsafe_code, reason = "Perceus in-place slot update on raw Words")]
 unsafe fn reuse_slots_inplace(
@@ -222,6 +224,7 @@ unsafe fn reuse_slots_inplace(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Projects tuple element `idx` and retains the returned word as an owned reference.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for retained tuple projection")]
 pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
@@ -250,6 +253,7 @@ pub(crate) unsafe extern "C" fn zed_jit_tuple_get_owned(
         }
     }
 }
+}
 
 #[expect(unsafe_code, reason = "fresh seq allocation replacing dying old Word")]
 unsafe fn alloc_seq_replacing(c: &mut RtContext, old: Word, items: &[Word], oom: u32) -> Word {
@@ -261,6 +265,7 @@ unsafe fn alloc_seq_replacing(c: &mut RtContext, old: Word, items: &[Word], oom:
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Allocates a flat unboxed array (`FlatI64`/`FlatF64` when homogeneous non-empty
 /// inline `int`/`f64`) or persistent vector, consuming owned references in `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT shim for owned-move array allocation")]
@@ -323,6 +328,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_reuse_owned(
         out
     }
 }
+}
 
 #[expect(unsafe_code, reason = "Perceus in-place PVec slot update on raw Words")]
 unsafe fn reuse_pvec_slots_inplace(
@@ -375,6 +381,7 @@ unsafe fn array_get_elem_raw(heap: &zed_rt::RtHeap, coll: Word, idx: usize) -> O
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Indexes a persistent vector, flat array, tuple, or bytes by a [`Word`] integer index
 /// and retains the result.
 #[expect(unsafe_code, reason = "C-ABI retained array/tuple indexing")]
@@ -493,6 +500,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
         };
         or_rt_err(at, res)
     }
+}
 }
 
 pub(crate) use crate::rt_atoms_hole::zed_jit_len;

@@ -13,6 +13,7 @@ use crate::rt_shims::{
     atoms_ref, ctx_mut, release_items, slice_from_raw, user_atom_id_of, zed_jit_len,
 };
 
+zed_rt::zed_abi_fn! {
 /// Allocates a canonical `PMap` from interleaved owned `(k0, v0, ...)` words.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PMap make")]
 pub(crate) unsafe extern "C" fn zed_jit_pmap_make_owned(
@@ -133,6 +134,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_set_owned(
         }
     }
 }
+}
 
 #[expect(
     unsafe_code,
@@ -153,6 +155,7 @@ unsafe fn promote_pset_to_pmap(c: &mut RtContext, map: Word) -> Result<Word, zed
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Removes `key` from `map` with Perceus in-place reuse, consuming owned `map`
 /// and borrowing `key`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PMap remove")]
@@ -288,6 +291,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pmap_extract_owned(
         or_rt_err(tbl, c.heap.alloc_pvec(&items))
     }
 }
+}
 
 #[expect(
     unsafe_code,
@@ -323,6 +327,7 @@ unsafe fn propagate_interval_set_atoms(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Allocates a canonical `PSet` from owned elements `items[0..len]`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for owned-move PSet make")]
 pub(crate) unsafe extern "C" fn zed_jit_pset_make_owned(
@@ -458,6 +463,7 @@ pub(crate) unsafe extern "C" fn zed_jit_pset_binary_owned(
         };
         or_rt_err(tbl, res)
     }
+}
 }
 
 pub(crate) fn fmt_interval_set_canonical(ivs: &[zed_rt::RtInterval], out: &mut String) {

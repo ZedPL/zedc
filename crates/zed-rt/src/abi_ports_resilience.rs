@@ -23,6 +23,7 @@ fn policy_err_word(err: &PolicyError) -> Word {
     }
 }
 
+crate::zed_abi_fn! {
 /// Checks `@timeout(budget_ns)` against `elapsed_ns`, returning `#ok`, `#timeout`, or `#invalidLimit`.
 ///
 /// # Safety
@@ -386,4 +387,5 @@ pub unsafe extern "C" fn zed_rt_port_policy_bound_pop(ctx: *mut RtContext, handl
         Ok(None) => Word::atom(builtin_atom::EMPTY),
         Err(ref err) => policy_err_word(err),
     }
+}
 }

@@ -247,6 +247,8 @@ mod wavefront_stencil;
 mod wavefront_tile;
 pub mod win_path;
 pub mod word;
+pub mod zed_abi;
+pub use zed_abi::ZedEntryFn;
 pub mod word_cmp;
 mod word_cmp_key;
 mod word_cmp_leaf;

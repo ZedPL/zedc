@@ -10,6 +10,7 @@ use crate::memo::{ConcurrentMemoArena, FactHasher, MemoError, PromotedWord};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// Allocates a thread-safe CAS-growing [`ConcurrentMemoArena`] (`0` limit = unbounded;
 /// `crypto_wipe != 0` enables [`crate::ArenaPolicy::CryptoWipeOnDrop`]).
 #[expect(
@@ -166,6 +167,7 @@ pub unsafe extern "C" fn zed_rt_concurrent_memo_insert(
             0
         }
     }
+}
 }
 
 #[cfg(test)]

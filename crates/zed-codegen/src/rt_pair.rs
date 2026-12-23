@@ -7,6 +7,7 @@ use zed_rt::{RtContext, Word};
 use crate::abi_map::AtomTable;
 use crate::rt_shims::{atoms_ref, ctx_mut, or_atom};
 
+zed_rt::zed_abi_fn! {
 /// Allocates a slab-backed 2-element `ObjTag::Tuple` taking ownership of `(w0, w1)` directly.
 #[expect(
     unsafe_code,
@@ -162,6 +163,7 @@ pub(crate) unsafe extern "C" fn zed_jit_word_to_niched_pair(
             .word_to_niched_pair(word, sentinel_atom_id)
             .unwrap_or(0)
     }
+}
 }
 
 #[cfg(test)]

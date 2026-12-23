@@ -275,7 +275,7 @@ unsafe fn pure_exit_code(ctx: &RtContext, ret: Word, output_mode: i32) -> i32 {
 /// `entry` must be a valid 0-arg `zed_entry_*` C-ABI wrapper returning an owned `Word`.
 #[expect(unsafe_code, reason = "C-ABI pure slim AOT entrypoint driver")]
 pub unsafe fn run_aot_pure_imm(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     raw_output_mode: i32,
 ) -> i32 {
@@ -308,7 +308,7 @@ pub unsafe fn run_aot_pure_imm(
 /// `entry` must be a valid 0-arg `zed_entry_*` C-ABI wrapper returning an owned `Word`.
 #[expect(unsafe_code, reason = "C-ABI pure general AOT entrypoint driver")]
 pub unsafe fn run_aot_pure(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     raw_output_mode: i32,
 ) -> i32 {
@@ -385,7 +385,7 @@ unsafe fn finish_stdout_imm(
 /// `argv` must contain `argc` valid NUL-terminated C strings when `argc > 0`.
 #[expect(unsafe_code, reason = "C-ABI slim stdout/CLI AOT entrypoint driver")]
 pub unsafe fn run_aot_stdout_imm(
-    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    entry: zed_rt::ZedEntryFn,
     stack_limit: u32,
     caps_bits: i32,
     raw_output_mode: i32,

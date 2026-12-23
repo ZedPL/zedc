@@ -4,6 +4,7 @@ use crate::abi::{ctx_mut, ctx_ref, error_atom, slice_from_raw};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+crate::zed_abi_fn! {
 /// C-ABI entrypoint entering a scoped `RegionArena` frame (`0` if `ctx` is null).
 ///
 /// # Safety
@@ -92,6 +93,7 @@ pub unsafe extern "C" fn zed_rt_arena_live_bytes(ctx: *const RtContext) -> u64 {
 pub unsafe extern "C" fn zed_rt_arena_reset_count(ctx: *const RtContext) -> u64 {
     // SAFETY: Forwarded to `ctx_ref` with caller's shared context precondition.
     unsafe { ctx_ref(ctx) }.map_or(0, |c| c.heap.arena_reset_count())
+}
 }
 
 impl crate::heap::RtHeap {

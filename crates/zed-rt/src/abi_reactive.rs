@@ -192,6 +192,7 @@ impl RtReactiveMemo {
     }
 }
 
+crate::zed_abi_fn! {
 /// Bounds-checked `O(1)` static LUT indexing for Rule-2 `EmitStaticLut`.
 ///
 /// `table_bytes` points to `table_len * 8` little-endian `i64` bytes (no alignment requirement).
@@ -368,4 +369,5 @@ pub unsafe extern "C" fn zed_rt_reactive_memo_store(
         m.trusted_fifo.push_back((node_id, addr, stamp));
     }
     0
+}
 }

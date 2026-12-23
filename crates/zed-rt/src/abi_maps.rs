@@ -7,6 +7,7 @@ use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 use crate::{RtError, RtHeap, RtInterval};
 
+crate::zed_abi_fn! {
 /// Allocates an empty canonical persistent `Map(K, V)`.
 ///
 /// # Safety
@@ -305,6 +306,7 @@ pub unsafe extern "C" fn zed_rt_pset_diff(ctx: *mut RtContext, a: Word, b: Word)
         Ok(w) => w,
         Err(ref err) => error_atom(err),
     }
+}
 }
 
 #[expect(

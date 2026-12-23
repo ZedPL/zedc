@@ -65,6 +65,7 @@ pub(crate) enum RtCollKind {
     Bytes,
 }
 
+zed_rt::zed_abi_fn! {
 /// C-ABI entry point for `PrimOp::CollPartWin` (`args = [mode, recv, rest...]`).
 #[expect(
     unsafe_code,
@@ -134,6 +135,7 @@ pub(crate) unsafe extern "C" fn zed_jit_coll_part_win_owned(
             _ => Word::atom(at.type_mismatch),
         }
     }
+}
 }
 
 #[expect(unsafe_code, reason = "inspecting RtHeap collection tag")]

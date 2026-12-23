@@ -48,6 +48,7 @@ pub(crate) mod op_tag {
     pub(crate) const ML_MHA_ATTN: u32 = 28;
 }
 
+zed_rt::zed_abi_fn! {
 /// Dispatches a dynamic-dimension native Cranelift linalg kernel.
 ///
 /// Borrows `a` and `b` without altering their refcounts and returns one owned `Word`.
@@ -91,6 +92,7 @@ pub(crate) unsafe extern "C" fn zed_jit_linalg_dyn_f64(
         }
         dispatch_dyn_op(c, at, kfn, op, (dim_atom, sing_atom), (wa, wb))
     }
+}
 }
 
 #[expect(
@@ -400,6 +402,7 @@ unsafe fn run_cross(
     }
 }
 
+zed_rt::zed_abi_fn! {
 /// Dispatches a static-shape 3-level cache-blocked Cranelift `TiledGemm` kernel
 /// (`(a_ptr, b_ptr, c_ptr) -> 0`), optionally scattering `A` through a compiled
 /// GF(2) `SwizzleAddrEval(r, c) -> phys_off` kernel when `swizzle_fn != 0`.
@@ -458,6 +461,7 @@ pub(crate) unsafe extern "C" fn zed_jit_linalg_tiled_gemm_f64(
         let _ = kfn(a_buf.as_ptr(), b.as_ptr(), out.as_mut_ptr());
         write_mat_f64(c, at, mu, nu, &out)
     }
+}
 }
 
 fn scatter_swizzled_a(

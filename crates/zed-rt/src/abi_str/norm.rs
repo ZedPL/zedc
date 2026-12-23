@@ -59,6 +59,7 @@ fn normalize_rope_word(ctx: *mut RtContext, word: Word, form: NormForm) -> Word 
     }
 }
 
+crate::zed_abi_fn! {
 /// Returns the Unicode UAX #15 NFC normalization of UTF-8 rope `word`.
 ///
 /// # Safety
@@ -93,6 +94,7 @@ pub unsafe extern "C" fn zed_rt_str_nfkc(ctx: *mut RtContext, word: Word) -> Wor
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zed_rt_str_nfkd(ctx: *mut RtContext, word: Word) -> Word {
     normalize_rope_word(ctx, word, NormForm::Nfkd)
+}
 }
 
 #[cfg(test)]

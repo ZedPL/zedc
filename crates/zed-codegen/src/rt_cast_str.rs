@@ -19,6 +19,7 @@ use crate::rt_cmp::is_rope;
 use crate::rt_coll::{or_rt_err, propagate_borrowed_atoms};
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
+zed_rt::zed_abi_fn! {
 /// Converts a borrowed `int | f64 | f32 | rat` [`Word`] to `int | #notFinite`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for CastToInt")]
 pub(crate) unsafe extern "C" fn zed_jit_cast_to_int_owned(
@@ -302,6 +303,7 @@ pub(crate) unsafe extern "C" fn zed_jit_str_trim_owned(
         }
         or_rt_err(tbl, c.heap.rope_trim(s))
     }
+}
 }
 
 #[cfg(test)]

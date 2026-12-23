@@ -67,6 +67,7 @@ impl RtHeap {
     }
 }
 
+crate::zed_abi_fn! {
 /// Allocates a single-codepoint `Utf8String` rope from Unicode scalar `cp` in `O(1)`.
 ///
 /// # Safety
@@ -341,6 +342,7 @@ pub unsafe extern "C" fn zed_rt_str_split(
         }
         Err(ref err) => error_atom(err),
     }
+}
 }
 
 #[cfg(test)]

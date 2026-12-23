@@ -162,12 +162,9 @@ pub fn emit_rpc_call<M: Module>(
     unbox_from_word(&mut fl.builder, ValRepr::BoxedWord, tag, pay)
 }
 
-type NativeRpcCallFn =
-    unsafe extern "C" fn(*mut RtContext, u64, u64, u64, u64, u64, u64, u8) -> Word;
-type NativeRpcEncodeFn =
-    unsafe extern "C" fn(*mut RtContext, u8, u64, u64, u64, u64, u64, u64, u64) -> Word;
-type NativeRpcDecodeFn =
-    unsafe extern "C" fn(*mut RtContext, u8, u64, u64, u64, u64, u64, u64, u64, u8) -> Word;
+zed_rt::zed_abi_fn_type! { type NativeRpcCallFn = unsafe extern "C" fn(*mut RtContext, u64, u64, u64, u64, u64, u64, u8) -> Word; }
+zed_rt::zed_abi_fn_type! { type NativeRpcEncodeFn = unsafe extern "C" fn(*mut RtContext, u8, u64, u64, u64, u64, u64, u64, u64) -> Word; }
+zed_rt::zed_abi_fn_type! { type NativeRpcDecodeFn = unsafe extern "C" fn(*mut RtContext, u8, u64, u64, u64, u64, u64, u64, u64, u8) -> Word; }
 
 /// Compiled native Cranelift x86-64/ARM64 JIT client stub invoking `zed_rt_rpc_*`
 /// C-ABI entrypoints directly from generated machine code.

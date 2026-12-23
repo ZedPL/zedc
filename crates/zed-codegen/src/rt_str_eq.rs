@@ -9,6 +9,7 @@ use zed_rt::{ObjTag, RcHeader, RtContext, Word};
 use crate::abi_map::AtomTable;
 use crate::rt_shims::ctx_mut;
 
+zed_rt::zed_abi_fn! {
 /// Compares a borrowed runtime [`Word`] against a static UTF-8 byte slice
 /// `(ptr, len)` with zero heap allocations.
 ///
@@ -86,6 +87,7 @@ pub(crate) unsafe extern "C" fn zed_jit_str_eq_static(
             _ => Word::bool(false),
         }
     }
+}
 }
 
 #[cfg(test)]

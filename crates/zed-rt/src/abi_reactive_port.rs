@@ -174,6 +174,7 @@ impl RtRetainedPortPool {
     }
 }
 
+crate::zed_abi_fn! {
 /// Allocates a bounded cross-port [`RtRetainedPortPool`] for `port_id`.
 #[expect(
     unsafe_code,
@@ -382,4 +383,5 @@ pub unsafe extern "C" fn zed_rt_retained_port_free(pool: *mut RtRetainedPortPool
     let mut boxed = unsafe { Box::from_raw(pool) };
     boxed.by_handle.clear();
     boxed.pool.release_all().unwrap_or(0)
+}
 }
