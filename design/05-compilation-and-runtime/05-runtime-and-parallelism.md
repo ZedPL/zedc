@@ -6,7 +6,7 @@ This chapter specifies the **minimal standalone Zed runtime** (`zed-rt`), its **
 
 ## 1. Standalone Minimal Runtime ABI (`zed-rt`) and Target-Specialized Pure-Zed Runtime
 
-**Normative:** In the Rust bootstrap toolchain, `zed-rt` is a standalone execution crate isolated in Layer 4 with **zero workspace dependencies** on any compiler, type-checker, solver, kernel, or codegen crate. In the self-hosted architecture, Zed eliminates the traditional monolithic runtime archive entirely through **Universal Partial Evaluation over `TargetSpec`** (§1.4).
+**Normative:** The runtime package (`zed/selfhost/rt/`, mirrored in the legacy Rust bootstrap toolchain by standalone crate `zed-rt`) is isolated in Layer 4 with **zero workspace dependencies** on any compiler, type-checker, solver, kernel, or codegen package. In the self-hosted architecture, Zed eliminates the traditional monolithic runtime archive entirely through **Universal Partial Evaluation over `TargetSpec`** (§1.4).
 
 ### 1.1 The 16-Byte Tagged `Word` ABI
 
@@ -27,8 +27,10 @@ Values crossing between generated native machine code (`zed-codegen`) and unmang
 | `tag::F64` | `3` | IEEE 754 `f64` bits; all NaNs canonicalized to `0x7ff8_0000_0000_0000` (`CANON_NAN_BITS`) | None (`UnboxedScalar`) |
 | `tag::HEAP_PTR` | `4` | Non-null pointer to single-allocation `[RcHeader \| payload]` on `RtHeap` | Exact Perceus RC |
 | `tag::ATOM` | `5` | Inline bare atom ID (`u32`) for status/failure sentinels (`#divByZero`, `#ok`, …) | None (`UnboxedScalar`) |
+| `tag::SMALL_STR` | `6` | **14B inline SSO UTF-8 string** (`0..=14` bytes): `tag` byte 0 = `6`, byte 1 low nibble = length `0..=14`, `tag` bytes `2..8` = data bytes `0..6`, `payload` bytes `0..8` = data bytes `6..14` (zero-padded) | None (`UnboxedScalar`) |
+| `tag::SMALL_BYTES` | `7` | **14B inline SSO immutable bytes** (`0..=14` bytes): identical bit layout to `SMALL_STR` with `tag` byte 0 = `7`; sequences `>= 15` bytes return `#heapFallback` cleanly | None (`UnboxedScalar`) |
 
-Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64-bit registers (`i64`/`f64`/`i8`) inside compiled code and only pack into `Word` when crossing polymorphic or `Mixed` union boundaries.
+**14B inline SSO & boundary-only NaN canonicalization (`zed/selfhost/codegen/nan_and_sso/{sso_word,nan_boundary}.zed`):** Unused trailing SSO bytes are always zero-padded so `sso_eq` is an exact `O(1)` 2-word compare with zero heap allocation and zero Perceus RC traffic. Unboxed scalar ZIR edges (`ValueRepr::UnboxedScalar`) stay directly in native 64-bit registers (`i64`/`f64`/`i8`) inside compiled code — pure float arithmetic (`#fadd`..`#fma`) executes branch-free in hot loops, canonicalizing NaNs to `0x7ff8_0000_0000_0000` only at the 11 observation/boxing boundaries (`#boxWord`, `#toBits`, `#fromBits`, `#signbit`, `#copySign`, `#totalOrder`, `#hash`, `#minMax`, `#wireEncode`, `#ffiExport`, `#format`; `--debug-nan-origin` enables per-op checks).
 
 ### 1.2 Built-In Runtime Atoms (`builtin_atom`)
 
@@ -201,6 +203,13 @@ Every emitted `ParFork` and `DagSchedule` MUST satisfy five static invariants ve
 4. **RC & share soundness:** Every value crossing an admitted `ParFork` or `DagSchedule` boundary is marked `Shareable` (`verify_share_plan` PASS) with exact Perceus balance (`verify_rc_balance` PASS, `live_objects() == 0` including on immediate cancellation).
 5. **`@cryptosafe` safety:** Secret-dependent runtime values may never enter a `ForkGuard` predicate or trigger speculative branch execution (preventing secret-dependent fork/timing leakage).
 
+### 3.6 Multi-Core Quartz Critical-Path Tracer (`quartz_trace`)
+
+**Normative:** To attribute parallel bottlenecks accurately across work-stealing workers without wall-clock distortion, `zed/selfhost/rt/quartz_trace/{trace_model,quartz_calc,trace_export}.zed` (paired with `zed/selfhost/driver/quartz_prof.zed`) implements:
+
+1. **`O(n log n)` lazy-prefix sweep-line attribution:** Partitions worker `SpanEvent` intervals (`start_ns`, `end_ns`, `cpu_ns`, `kernel_ns`, `lock_ns`, `faults`) into exact Quartz-normalized wall time (`dt / active_workers`), serial `alone` time (`active_workers == 1`), and concurrent `busy` time (`active_workers > 1`) per phase (`QuartzProfile`).
+2. **`O((V + E) log V)` Hollingsworth critical-path DAG extraction:** Validates structured inter-span `DepEdge` graphs (`#fork | #join | #lock | #wait | #data`, rejecting `#invalidSpanRange`, `#duplicateSpanId`, `#unknownSpan`, `#cyclicDag` fail-closed) and extracts the exact longest weighted critical path via topological DP.
+
 ---
 
 ## 4. Memoization, `@memoized`, and Unified Arena Taxonomy
@@ -330,3 +339,10 @@ When a developer or operator deploys an edited version of a running reactive pro
 |---|---|---|
 | **Semantic Facets** | `@timeout`, `retry`, `breaker`, `recovery`, `#secret`, `@cryptosafe`, `@approx`, units, taint, ownership (`keeps`, `consumes`, `release`) | Part of the program's formal type and observable contract; preserved across all optimization levels and targets. |
 | **Hint Facets** | `@fused`, `@memoized` (on pure total code), placement hints, `::cost`, `::plan` | Govern performance/layout only; **must never** change observable non-hint return values and obey the compile-time hint ceiling ([02-interleaved-check-pe-dag.md](./02-interleaved-check-pe-dag.md)). |
+
+### 6.5 Deterministic VOPR Fault Simulator and WAL VFS (`vopr_sim`)
+
+**Normative:** Resilience combinators, storage persistence, and port-failure recovery are verified deterministically in pure Zed by `zed/selfhost/rt/vopr_sim/{rng_and_mask,sim_driver,wal_vfs}.zed`:
+
+1. **Multi-seed VOPR chaos runner & strict zero-leak oracle (`sim_driver.zed`):** Executes multi-seed fault-injection campaigns (`sim_run_seeds`) against a strict zero-leak teardown oracle (`live_objects == 0 && open_resources == 0`), capturing the exact `FaultMask` of fired fault sites and shrinking any failing trace to a **1-minimal** reproducer via delta debugging (`shrink_fault_mask`).
+2. **Simulated WAL VFS with torn-write crash recovery (`wal_vfs.zed`):** Models every `WalFile` with separate `vfs_fsync`-committed `durable` and unflushed `pending` byte buffers; abrupt crash recovery deterministically drops unflushed buffers and injects seeded mid-append torn writes (`CrashRecoveryResult { vfs, rng, torn_files, torn_bytes, dropped_bytes }`) to prove storage invariants hold across arbitrary power-loss points.

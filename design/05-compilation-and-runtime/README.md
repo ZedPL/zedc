@@ -2,7 +2,7 @@
 
 This part specifies how verified Zed programs are represented in intermediate form, staged and partially evaluated, optimized with independently checkable certificates, lowered to native and heterogeneous targets, executed by the runtime and memory system, and integrated with foreign code and libraries.
 
-Part V is normative for compiler and runtime implementations across core and optional language strata and follows the crate layering and engineering invariants in [RUST_STANDARDS.md](../../RUST_STANDARDS.md).
+Part V is normative for compiler and runtime implementations across core and optional language strata and follows the package layering and engineering invariants in [RUST_STANDARDS.md](../../RUST_STANDARDS.md).
 
 ## Reading Guide
 
@@ -60,7 +60,7 @@ Part V is normative for compiler and runtime implementations across core and opt
 ## Normative Conventions
 
 1. **Normative vs. Rationale:** Requirement statements written with **must**, **must not**, **shall**, or inside numbered specification rules are normative. Blocks marked `> **Note (Rationale):**` or subsections titled **Design Rationale** explain motivation, trade-offs, and implementation guidance without adding extra language obligations.
-2. **Strict Layering:** Every runtime artifact (`zed-rt`) has zero dependencies on compiler, solver, or code-generator crates. Every verification pass (`zed-verify`) depends exclusively on foundation and IR crates (`zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`)—never on `zed-kernel`, `zed-domains`, `zed-opt`, `zed-stage`, or `zed-check`—so a defect in an optimizer, solver, or checker cannot mask itself during verification.
+2. **Strict Layering:** Every runtime artifact (`zed/selfhost/rt/`, mirrored by legacy Rust bootstrap crate `zed-rt`) has zero dependencies on compiler, solver, or code-generator packages. Every verification pass (`zed-verify`) depends exclusively on foundation and IR crates (`zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`)—never on `zed-kernel`, `zed-domains`, `zed-opt`, `zed-stage`, or `zed-check`—so a defect in an optimizer, solver, or checker cannot mask itself during verification.
 3. **Numeric and Failure Defaults:** Strict IEEE 754 semantics with canonical quiet NaN and `totalOrder` apply everywhere by default across Zed's 15-format floating-point spectrum (`f128`, `f64`, `f32`, `tf32`, `f16`, `bf16`, `f8e4m3`, `f8e4m3fn`, `f8e4m3fnuz`, `f8e5m2`, `f8e5m2fnuz`, `f6e2m3`, `f6e3m2`, `f4e2m1`, `e8m0`), alongside exact arbitrary-precision `int`/`rat` and fixed-width/sub-byte integers (`i1..=i128`, `u1..=u128`, `t1_58`); relaxed precision is strictly opt-in via `@approx(...)`, `Fixed(m, n)`, or `Quant(...)` (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)). Every failure-handling branch in Zed code uses explicit single-`else` multi-arm failure-atom matching (`expr else #atom -> fallback` or `expr else #a -> x, #b -> y, #_ -> z`; never chained `else ... else ...`).
 4. **Complexity and Refusal Contract:** All compiler analyses and solvers operate within `O((V + E) log V)` or documented polynomial bounds with deterministic structural refusal on inputs outside their tractable fragment (see [02-domains-and-solvers.md](../04-type-system-and-verification/02-domains-and-solvers.md)).
 

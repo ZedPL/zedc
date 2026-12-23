@@ -167,6 +167,7 @@ A stop is triggered by:
 - Only POSIX async-signal-safe operations (`write`, `send`, `sigaction`, `pthread_sigmask`, `timer_settime`, `pause`, `raise`, `_exit`, lock-free sequentially consistent atomics) ever run inside signal handlers.
 - The stop state transitions at most once via atomic CAS (`clear -> cause` or `clear -> ending`), arming the pre-created `CLOCK_MONOTONIC` deadline timer.
 - **Cut-short guarantee:** If the deadline timer expires, a second `SIGINT`/`SIGTERM`/`SIGHUP` arrives, or a foreign fault / stack overflow occurs during Step 2, an atomic-exchange winner reads the latest published double-buffered diagnostic message (listing unreleased values and active calls), writes whatever fits non-blockingly to stderr without altering shared file-status flags, and ends the process immediately with the original stop status.
+- **Deterministic `SignalPort` & `EINTR`-safe monotonic `Deadline` (`zed/selfhost/verify/ffi_ctor_and_sig/signal_deadline.zed`):** Process signals (`Signal = #sigInt | #sigTerm | #sigHup | #sigUsr1 | #sigUsr2`) are modeled as a pure, value-scoped FIFO delivery queue (`SignalPort`) with bitmask filtering and zero global state leakage across concurrent test scopes. Every blocking wait pairs with an immutable absolute monotonic `Deadline` (`deadline_ns = start_ns + timeout_ns`) whose expiry is anchored once at creation and **never stretched** across repeated `SIGHUP` or `EINTR` retry loops (`deadline_retry_after_eintr` -> `#retry | #expired | #clockSkew`).
 
 ---
 
@@ -296,7 +297,7 @@ variants = "x86_64-linux = linux, aarch64-linux = linux, aarch64-macos = macos, 
 - **Mach-O 64:** Rejects non-empty `__DATA,__mod_init_func`, `__DATA_CONST,__mod_init_func`, `__DATA,__mod_term_func`, and `LC_ROUTINES_64`.
 - **PE/COFF:** Rejects `.CRT$XC*`, `.CRT$XI*`, and TLS callback tables.
 
-Any violation fails linking closed unless the foreign library runs inside a sandboxed `isolate: true` process boundary (§7.1) or carries an explicit audited waiver in `zed.manifest`.
+Implemented in pure Zed by `zed/selfhost/verify/ffi_ctor_and_sig/ffi_ctor_scan.zed` (`scan_ffi_binary`, `BinaryFormat = #elf64 | #machO64 | #arArchive`, also checking Mach-O `S_MOD_INIT_FUNC_POINTERS` / `S_MOD_TERM_FUNC_POINTERS` section flags and Unix `ar` archive members). Any non-empty violation (`CtorViolation`) fails linking closed unless `policy.isolate == true` (§7.1) or the section name is explicitly waived in `zed.manifest` (`CtorScanPolicy`).
 
 ### 10.4 Cross-Language `@foreign` FFI Scope Graphs
 

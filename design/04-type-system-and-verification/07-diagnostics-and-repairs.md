@@ -31,13 +31,13 @@ Because Zed rejects ambiguous or unsound programs rather than silently coercing 
 The boundary between rejections, warnings, and remarks is strictly principled (preserving `P13(2)` context- and optimization-invariance of errors and warnings):
 - **Rejection (`Severity::Error`):** Anything whose violation could change runtime meaning or violate soundness.
 - **Advisory Warning (`Severity::Warning`):** Strictly optimization-independent and advisory so suppressing it is always sound; emitted identically across `OptLevel::Fast` and `OptLevel::Speed` (reported only for a unit with zero rejections). Includes **`@deprecated(use: replacement)`** (`W_DEPRECATED`), which attaches a verified `RepairSafety::BehaviorPreserving` mechanical migration edit replacing calls to the deprecated declaration.
-- **Optimization Remark (`Severity::Remark`):** Strictly opt-in (`--remarks=<none|all|opt|reuse|tailcall>`, default `none` with zero runtime/compile overhead and zero remark allocations) and **legitimately optimization-dependent**, surfacing structured outcomes tagged by category (`opt.reuse`, `opt.fusion`, `opt.tailcall`, `opt.simd`, `opt.layout`). **Normative:** `Severity::Remark` is **never** counted as an error or warning, is **never** promoted to an error by `--deny-warnings` or `--strict`, and MUST NEVER alter emitted `PreSpecZir`, `ResidualZir`, or native code bytes.
+- **Optimization Remark (`Severity::Remark`) & `OptFallback` Zero-Silent-Degradation Ledger:** Strictly opt-in (`--remarks=<none|all|opt|reuse|tailcall>`, default `none` with zero runtime/compile overhead and zero remark allocations) and **legitimately optimization-dependent**, surfacing structured outcomes tagged by category (`opt.reuse`, `opt.fusion`, `opt.tailcall`, `opt.simd`, `opt.layout`). Backed by the pure-Zed `zed/selfhost/opt/fallback_ledger/` package (`OptFallback`, `FallbackCause`, bounded `FallbackLedger`, and 11 typed `FallbackLoss` classes: `#onePass`, `#unsimplified`, `#partlySimplified`, `#plainFrame`, `#unspecialized`, `#sharedRc`, `#outgrown`, `#calledExternal`, `#boundsDynamic`, `#simdDeclined`, `#fusionDeclined`) with canonical total ordering (`fallback_cmp`) so parallel worker merges are 100% deterministic and zero fast-path declines degrade silently. **Normative:** `Severity::Remark` and `OptFallback` telemetry are **never** counted as errors or warnings, are **never** promoted to errors by `--deny-warnings` or `--strict`, and MUST NEVER alter emitted `PreSpecZir`, `ResidualZir`, or native code bytes.
 
 ---
 
 ## 2. Live Workspace Model (`zed-diag`)
 
-Diagnostics are structured first-class artifacts implemented in Layer 0 crate [`zed-diag`](../../crates/zed-diag/src/model.rs) and shared across CLI, LSP, and Agent JSON consumers:
+Diagnostics are structured first-class artifacts implemented in Layer 0 package `zed/selfhost/diag/` (mirrored by legacy Rust bootstrap crate [`zed-diag`](../../crates/zed-diag/src/model.rs)) and shared across CLI, LSP, and Agent JSON consumers:
 
 | Type / Function | Module | Role |
 |---|---|---|

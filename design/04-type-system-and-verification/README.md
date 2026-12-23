@@ -26,7 +26,7 @@ Core checking never invokes unconstrained SMT search, wall-clock timeouts, or em
 
 ## Chapters
 
-| # | Document | Scope | Primary Crates | Stratum |
+| # | Document | Scope | Primary Packages | Stratum |
 |---|---|---|---|---|
 | 01 | [Set-Theoretic Types](01-set-theoretic-types.md) | Type grammar, kinded carriers, DNF and coinductive emptiness, two-bound morphisms, open/closed records, `Set(T)`, level names, `.fold`/`.map`, algebraic property tracking, theories and models | `zed-types`, `zed-check` | Core → Opt-In Staging |
 | 02 | [Domains and Solvers](02-domains-and-solvers.md) | Constraint store, transparent vs. opaque refinements, exact kept powers, `floatMod`, Granger reduced product, `O(n log n)` relational solvers (`DiffGraph`, UTVPI, acyclic linear), structural refusal, Bourdoncle WTO fixpoints, backward preimages, pluggable domains, `::constraints`, cost domain | `zed-domains`, `zed-num`, `zed-types` | Core → Opt-In Rigor |

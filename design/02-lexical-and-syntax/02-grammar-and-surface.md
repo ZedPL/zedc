@@ -32,6 +32,17 @@ Two parser state wrappers enforce Zed's brace-in-head rule cleanly:
 
 ---
 
+### 1.2 Outline Incremental Parser and Item-Relative Spans (`outline_inc`)
+
+**Normative.** For sub-100ms incremental recompilation and LSP editing, the pure-Zed syntax package (`zed/selfhost/syntax/outline_inc/{scanner,rel_span,batcher}.zed`) provides a single-pass, body-skipping outline scanner paired with item-relative spans:
+
+1. **Body-skipping outline scan (`scanner.zed`):** Scans top-level declarations (`import`, `struct`, `enum`, `type`, `trait`, `const`, `fn`, and Zed-style `name(...)` functions) without constructing a full token stream or AST. Item bodies `{ ... }` are skipped linearly while respecting `//` line comments, nested `/* ... */` block comments, escaped `"..."` string literals, and nested braces.
+2. **Dual hashes per `OutlineItem`:** Every scanned item records a normalized `sig_hash` over its header/signature only (immune to comments, whitespace formatting, and body edits) and a raw `body_hash` over its body byte range.
+3. **Item-relative spans (`RelSpan`, `rel_span.zed`):** AST and diagnostic spans are stored as `RelSpan { item_id, rel_start, rel_end }` relative to the enclosing `OutlineItem`'s `header_start`. Inserting or deleting lines above an untouched item shifts its absolute byte offset without perturbing its `RelSpan` or downstream hashes.
+4. **Green early cutoff vs. red wave (`diff_outlines`):** Diffing two outline revisions classifies every item as `ItemChangeKind = #unchanged | #bodyOnlyChanged | #sigChanged | #added | #removed`. `#bodyOnlyChanged` triggers a green early cutoff (re-parsing and re-checking only that item's body without invalidating downstream importers), whereas `#sigChanged`, `#added`, or `#removed` propagates a red invalidation wave.
+
+---
+
 ## 2. Top-Level Units, Declarations, and Scoping
 
 ### 2.1 Compilation Unit (`Unit`)

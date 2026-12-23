@@ -255,3 +255,12 @@ Zed has no `null`; absence and exceptional outcomes are typed **atoms** in a uni
   [Section 4.5](./04-generations-and-recursion.md#45-batch-mutation-patch-and-positional-edits-splice)
 - Ports, byte streams, and stored collection formats:
   [Chapter 6: Ports, Capabilities & Units](./06-ports-capabilities-and-units.md)
+
+---
+
+### 3.9 Pure-Zed High-Performance Collection Engines (`fast_tables`)
+
+**Normative.** The self-hosted data-structures package (`zed/selfhost/ds/fast_tables/`) provides two zero-GC, Perceus `RC=1` in-place collection engines backing compiler tables and runtime containers:
+
+1. **Hybrid SwissTable + F14 Hash Map (`swiss_f14_map.zed`, `FastMap`):** Open-addressed hash table combining 16-slot SwissTable control-byte tag windows (`0..=127` for occupied 7-bit `H2` tags, `128` for `EMPTY`) with F14 1-bit per-group `overflow_marks` driven by per-group `overflow_counts`. Enforces an `87.5%` (`7/8`) maximum load factor with **zero tombstones** (no `DELETED` state): deleting a key restores `EMPTY` directly and decrements `overflow_counts` along its deterministic triangular-number probe chain, clearing `overflow_marks[g]` back to `false` once no live overflowed keys traverse group `g`.
+2. **Cache-Line-Packed k-ary Persistent B-Tree (`kary_btree.zed`, `kary_btree_node.zed`, `kary_btree_del.zed`, `BTreeMap`):** Persistent ordered map with branching factor `B = 8` (`16` keys per node) stored in a flat `[BNode]` arena with Perceus `RC=1` in-place updates. Supports iterative binary/k-ary search, PostgreSQL-style asymmetric right-edge splitting for monotonic/append-heavy workloads, full iterative delete/rebalance, ordered range scans, and Graefe right-edge bulk loading (`btree_from_sorted`).

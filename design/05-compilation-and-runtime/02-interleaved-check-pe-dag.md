@@ -93,14 +93,14 @@ When a compile-time conditional, `match`, `else #atom -> d` handler, short-circu
 
 ### 2.7 `PreSpecZir` (`::zir`) vs. `ResidualZir` (`::residual`)
 
-| Artifact | Crate Type | Inspection Surface | Contents |
+| Artifact | Package / IR Type | Inspection Surface | Contents |
 |---|---|---|---|
 | **`PreSpecZir`** | `zed_zir::ZirModule` (pre-PE) | `f::zir` (compile-time only) | Fully type-checked, α-invariant RVSDG before partial evaluation and dead-arm specialization. Preserves generic/polymorphic structure and explicit `EdgeFact`s. |
 | **`ResidualZir`** | `zed_stage::ResidualZir` + `StageSideTable` | `f::residual` (compile-time only) | Specialized RVSDG after `mix` constant folding, `GuardSelect` pruning, finite-domain specialization, and constant `EdgeFact` tightening (`const_to_edge_fact`). Handed to `zed-opt`, `zed-zir::rc_insert`, and `zed-codegen`. |
 
 ### 2.8 Six-Layer Workspace Placement
 
-The interleaved pipeline obeys Zed's strict acyclic 6-layer crate DAG ([RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
+The interleaved pipeline obeys Zed's strict acyclic 6-layer package DAG (mirrored 1-to-1 in legacy Rust bootstrap crates under `crates/`, [RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
 
 - **Layer 2 (`zed-check`):** Exposes barrier-aware per-node check entry points (`CheckOutcome`) and elaborates checked expressions into `PreSpecZir`. Does **not** depend on `zed-stage`.
 - **Layer 3 (`zed-stage`):** Owns `CompileDag`, `PeBarrierScheduler`, metered compile-time evaluation (`mix`), `StageLimits`, and `ResidualZir` builder. Calls into `zed-check` through the `DagExecutor` trait.
@@ -111,7 +111,7 @@ The interleaved pipeline obeys Zed's strict acyclic 6-layer crate DAG ([RUST_STA
 **Normative:** Because `CompileDag` fact nodes are pure and content-addressed, disjoint ready `Once` cones (independent `CheckType`, `PeEval`, `PeSpecialize`, `ElabBody`, and `Residualize` nodes whose upstream dependencies are finalized and `pe_dirty_preds == 0` where applicable) MAY execute concurrently across Zed's heartbeat work-stealing workers:
 
 1. **Deterministic waiter lists and cycle-waiter deadlock freedom:** Whenever a worker discovers a `DynamicDemand` edge to an in-flight `Once` node, it registers on that node's deterministic waiter list and yields back to the scheduler rather than blocking an OS thread. Any cycle across `Once` / `PePrecondition` / `PeOutcome` edges is detected cleanly without thread deadlock and reported via the exact Tarjan `CycleWitness` of §2.6.
-2. **Strict `1`-thread == `N`-thread bit-identity:** Worker results merge back into `CompileDag` in canonical topological `(unit_id, def_id, node_id)` order rather than worker completion order. Compiling with `1` worker thread and with `N` worker threads MUST yield **bit-for-bit identical** `PreSpecZir`, `ResidualZir`, BLAKE3 digests, and sorted `DiagBag` output.
+2. **Strict `jobs=1 == jobs=N` SHA-256 / BLAKE3 bit-identity (`ZED_COMPILE_JOBS` / `ZED_PROFILE_PHASES=1`):** Both the legacy Rust bootstrap oracle (`crates/zed-ds/src/{par,phase_prof}.rs`, `crates/zed-driver/src/middle_end/release_passes.rs`) and the pure-Zed self-hosted compiler (`zed/selfhost/ds/par_exec/{config,phase_prof}.zed`, `zed/selfhost/driver/par_pipeline/{rc_par_plan,release_schedule}.zed`) govern worker parallelism via `ZED_COMPILE_JOBS` (falling back to legacy `ZED_CODEGEN_THREADS`, then `available_parallelism`, clamped to `[1, 256]`) and opt-in zero-overhead phase timing/RSS profiling via `ZED_PROFILE_PHASES=1` (`[zed-prof]` on `stderr`). Contiguous and greedy Longest-Processing-Time (LPT) shards reassemble strictly in `0..n` input index order and propagate the lowest-index error deterministically, guaranteeing `jobs=1 == jobs=N` bit-for-bit identical `PreSpecZir`, `ResidualZir`, `ReleaseRunArtifact.combined_digest`, emitted object SHA-256 digests, and sorted `DiagBag` output.
 
 ### 2.10 Call-Site Polyvariant Specialization, Canonical Post-Fold Deduplication, and Quiescent Fact-Wave Propagation
 
@@ -312,4 +312,5 @@ For every definition checked under `@total` (or queried via `::cost` / `::depth`
 Every `CompileNode` in `CompileDag` is a pure derived artifact keyed by the BLAKE3 `ContentAddress` of its inputs (source AST slice + upstream `EdgeFact`s + `StageLimits`). When a user edits a file:
 
 1. Only definitions whose α-invariant AST or upstream `EdgeFact` hashes actually changed are marked dirty.
-2. Unchanged `PeEval`, `CheckType`, `ResidualZir`, and compiled object artifacts are reused directly from the content-addressed cache in `O(dirty_cone)` time, keeping interactive edit-check-run loops sub-second even on large multi-unit workspaces.
+2. **Single global content-addressed LRU cache (`global_cache`) & `.zedi` interface-hash cutoff:** Both `zed/selfhost/driver/global_cache/{cache_key,lru_index,cache_verify}.zed` and `zed/selfhost/driver/zedi_cache.zed` store versioned `.zedi` unit interface summaries under `$ZED_CACHE_DIR/zedi_v1/` (default cap `256 MiB` / `4096` entries) indexed by `ZED_LRU_INDEX_V1` with deterministic `(last_used_tick, key)` eviction and dual-lane 128-bit FNV-1a + SplitMix64 cache keys. Whenever an edited unit's public `.zedi` export-signature hash (`zed.global_cache.zedi_export_sig.v1`) matches its cached hash (`interface_cutoff_unchanged`), downstream dependents cut off immediately and reuse cached `PeEval`, `CheckType`, `ResidualZir`, and object artifacts in `O(dirty_cone)` time.
+3. **RP-DAG incremental LSP watcher & dirty-cone AST splicing (`zed/selfhost/zedc/lsp_rp_watcher/`):** Separates workspace-wide `StaticInputs` (`prelude_hash`, `syntax_mode`, `strict_warnings`, `config_hash` — folded via S0 PE and invariant across keystrokes) from `DynamicInputs` (watched `#disk` bytes and higher-precedence `#overlay` editor buffers). Unchanged dynamic units incur zero recomputation; changed dirty roots seed `compute_dirty_cone` in cycle-safe topological order, and `ast_splicer.zed` recompiles only surviving dirty units with export-signature early cutoff (`dirty_cone_propagate_signature`), splicing updated per-unit AST/symbol slices into the live `LspModel`.

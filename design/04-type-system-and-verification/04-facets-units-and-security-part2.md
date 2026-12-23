@@ -407,9 +407,9 @@ To prevent downstream compiler passes from reintroducing secret-dependent branch
 
 ---
 
-## 8. Conceptual Stratum and Crate Mapping
+## 8. Conceptual Stratum and Package Mapping
 
-| Feature Area | Conceptual Stratum | Primary Workspace Crates |
+| Feature Area | Conceptual Stratum | Primary Workspace Packages |
 |---|---|---|
 | Core `Facet`/`Lattice` structs, `::` dispatch, `order`, `units` algebra, `taint` lattice | Core (`order`) / Opt-In Facets & Units | `zed-types`, `zed-domains`, `zed-check` |
 | `assumedUnits`, `.to(...)`, affine point units, log units, $O(d \log d)$ treap printer, `inexact` | Opt-In Facets & Units | `zed-types`, `zed-num`, `zed-ds`, `zed-diag` |

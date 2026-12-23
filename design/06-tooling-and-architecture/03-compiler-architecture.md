@@ -44,9 +44,10 @@ The self-hosted compiler workspace under `zed/selfhost/` (mirrored 1-to-1 with t
 
 1. **Strict downward flow:** Dependencies flow strictly downward (`Layer 5 -> Layer 4 -> Layer 3 -> Layer 2 -> Layer 1 -> Layer 0`). Cycles and upward imports are forbidden and statically rejected by `cargo run -p xtask -- check-dag`.
 2. **Runtime isolation:** `zed-rt` has **zero** compiler dependencies and links into standalone stripped AOT binaries under `< 1 MB`.
-3. **Proof-kernel isolation:** `zed-verify` depends strictly downward on canonical IR (`zed-zir`) and foundation crates; it MUST NEVER depend on `zed-opt`, `zed-check`, `zed-domains`, or `zed-stage`.
-4. **Zero `dylib` hacks:** All workspace library crates compile as standard static libraries linked with `ld.lld` (fast incremental dev builds with `opt-level = 0`, modular crate boundaries, and shared content-addressed build caching).
-5. **Strict `unsafe` confinement:** `#![forbid(unsafe_code)]` is the workspace default across **19 of 22 crates**. Only the three low-level runtime, JIT/ABI, and hardware-counter crates (`zed-rt`, `zed-codegen`, `zed-benchkit`) may use `unsafe_code = "deny"` with explicit `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments on every `unsafe` block.
+3. **Proof-kernel isolation:** `zed/selfhost/verify/` (mirrored by legacy Rust bootstrap crate `zed-verify`) depends strictly downward on canonical IR (`zed-zir`) and foundation packages; it MUST NEVER depend on `zed-opt`, `zed-check`, `zed-domains`, or `zed-stage`.
+4. **Zero `dylib` hacks & single global LRU cache:** All workspace library packages compile as standard static units with a single global content-addressed LRU cache (`zed/selfhost/driver/global_cache/`, `zed/selfhost/driver/zedi_cache.zed`, `$ZED_CACHE_DIR/zedi_v1/*.zedi`, `ZED_LRU_INDEX_V1`, default `256 MiB` / `4096` entries) and `.zedi` interface-hash early cutoff.
+5. **Deterministic parallel compilation (`ZED_COMPILE_JOBS` / `ZED_PROFILE_PHASES=1`):** Both legacy Rust bootstrap (`crates/zed-ds/src/{par,phase_prof}.rs`) and pure-Zed (`zed/selfhost/ds/par_exec/`, `zed/selfhost/driver/par_pipeline/`) guarantee `jobs=1 == jobs=N` SHA-256 identical compilation.
+6. **Strict `unsafe` confinement (legacy Rust bootstrap):** `#![forbid(unsafe_code)]` is the default across **19 of 22 legacy Rust bootstrap crates** (`crates/`). Only the three low-level runtime, JIT/ABI, and hardware-counter bootstrap crates (`zed-rt`, `zed-codegen`, `zed-benchkit`) may use `unsafe_code = "deny"` with explicit `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments on every `unsafe` block.
 
 ```mermaid
 flowchart TB
@@ -114,9 +115,9 @@ flowchart TB
     zir --> L0
 ```
 
-### Crate Responsibility Matrix
+### Package Responsibility Matrix (Self-Hosted `zed/selfhost/` & Legacy Rust Bootstrap `crates/`)
 
-| Layer | Crate | Core Responsibilities | `unsafe` Policy |
+| Layer | Package | Core Responsibilities | Legacy Rust `unsafe` Policy |
 | --- | --- | --- | --- |
 | **Layer 0** | `zed-span` | Compact `Copy` byte spans, source file IDs, and line/column offset tables. | `forbid` |
 | **Layer 0** | `zed-intern` | Deterministic symbol interner (`SymId`: 4-byte `Copy` handle) for identifiers and atoms. | `forbid` |
@@ -139,7 +140,7 @@ flowchart TB
 | **Layer 4** | `zed-driver` | End-to-end compilation pipeline, caching, multi-unit orchestration, and 4-way differential oracle harness. | `forbid` |
 | **Layer 4** | `zedc` | Command-line interface binary exposing all `zedc` subcommands. | `forbid` |
 | **Layer 5 (Tooling)** | `zed-benchkit` | Hardware `perf_event` retired-instruction and heap-allocation `1x` vs. `8x` scaling harness. | `deny` (audited) |
-| **Layer 5 (Tooling)** | `xtask` | Automated workspace verification: 6-layer crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
+| **Layer 5 (Tooling)** | `xtask` | Automated workspace verification: 6-layer package / legacy Rust bootstrap crate DAG check, lint hygiene, format/clippy/test/doc orchestration. | `forbid` |
 
 ### Repository & Companion Ecosystem Layout
 
@@ -256,8 +257,8 @@ The compiler codebase enforces eight binding standards codified in [RUST_STANDAR
 2. **Bottom-up DRY & modular size discipline across the DAG:** Before implementing any algorithm or data structure, reuse it from a lower layer (generalizing cleanly there if needed). Any reusable primitive needed by two or more crates lives **once** in `zed-ds` or the appropriate lower layer. Production `.rs` and `.zed` files stay `<= 500` LOC and production functions `<= 80` LOC, with canonical 110-column formatting (`cargo fmt` / non-configurable `zedc fmt`).
 3. **Zero hidden global state:** No `thread_local!`, `OnceLock`, `RefCell`, `Cell`, or global `static Mutex<...>`/`RwLock` caches or ambient flags in compiler crates, zero interior mutability in map/set keys (`0` Clippy `ignore-interior-mutability` exemptions), and one mathematical `Eq`/`Ord`/`Hash`.
 4. **Strict determinism:** Never iterate unordered hash maps in order-sensitive paths without sorting by a canonical key; intern identifiers and atoms as 4-byte `SymId` handles.
-5. **Typed errors and zero production panics:** Every library crate exposes a typed error enum; workspace-wide `unwrap_used = "deny"`, `expect_used = "warn"`, `panic = "warn"`, `allow_attributes = "deny"`, and zero `#[ignore]` tests.
-6. **Strict `unsafe` boundaries:** `#![forbid(unsafe_code)]` on all 19 compiler, solver, kernel, and tooling crates; narrow `#[expect(unsafe_code, reason = "...")]` blocks with explicit `// SAFETY:` proofs only in `zed-rt`, `zed-codegen`, and `zed-benchkit`.
+5. **Typed errors and zero production panics:** Every library package (and legacy Rust bootstrap crate) exposes a typed error union/enum; workspace-wide `unwrap_used = "deny"`, `expect_used = "warn"`, `panic = "warn"`, `allow_attributes = "deny"`, and zero `#[ignore]` tests.
+6. **Strict `unsafe` boundaries:** `#![forbid(unsafe_code)]` on all 19 compiler, solver, kernel, and tooling legacy Rust bootstrap crates; narrow `#[expect(unsafe_code, reason = "...")]` blocks with explicit `// SAFETY:` proofs only in `zed-rt`, `zed-codegen`, and `zed-benchkit`.
 7. **Zed-esque Rust (bootstrap-ready style):** Write every compiler pass as a pure value-to-value transformation taking immutable references to upstream arenas and returning deterministic outputs plus structured `DiagBag` diagnostics over flat indexed tables and algebraic enums — avoiding lifetime-soup borrow webs, proc-macro magic, `Rc`/`Arc`, or interior mutability — so each module translates mechanically 1-to-1 into pure self-hosted Zed.
 8. **Compositional `O(n log n)` scaling, tractable fragments, and zero behavior-changing thresholds:**
 

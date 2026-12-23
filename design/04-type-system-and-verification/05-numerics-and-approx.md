@@ -15,6 +15,14 @@
    - `inexact(false)` and `precision(#ieee)` on parameters statically refuse rounded or approximate inputs (§3).
    - Opt-in approximations (`@approx(...)`), fixed-point integerization (`Fixed(intBits:, fracBits:)`), storage quantization (`Quant(...)`), and GPU `fp64` emulation (`#ozaki2`) are strictly lexical, explicitly written at the expression or type, and tracked by the precision flow lattice.
 
+### 1.1 Correctly-Rounded Elementary Math (`elem_cr` + Payne–Hanek) and Boundary-Only NaN Canonicalization
+
+**Normative.** Strict IEEE 754 bit-identity extends to elementary transcendental functions and unboxed float loops without sacrificing native speed:
+
+1. **Correctly-rounded elementary math (`zed/selfhost/num/elem_cr/`):** Pure-Zed `cr_exp`, `cr_ln`, `cr_sin`, `cr_cos`, `cr_tan`, `cr_atan`, and `cr_cbrt` (`elementary.zed`, `comp_horner.zed`, `elem_dd.zed`, `f64_bits.zed`) guarantee `<= 0.5 ULP` correct rounding across the full `f64` domain (including `±0`, `±Inf`, `NaN`, subnormals, and overflow/underflow). Each function evaluates a fast compensated Horner polynomial guarded by Ziv's rounding test (`ziv_round_ok`), falling back only on rare hard-to-round inputs to a ~106-bit double-double (`Dd`) slow path.
+2. **Exact Payne–Hanek trigonometric range reduction (`payne_hanek.zed`):** For `|x| >= 2^20` (`PAYNE_HANEK_THRESHOLD = 1048576.0`), `sin`, `cos`, and `tan` switch from double-double Cody–Waite reduction to exact multi-word fixed-point Payne–Hanek reduction using a certified **1344-bit** binary expansion of `2/pi` (`21` `u64` words) covering the entire `f64` exponent range up to `f64::MAX` (`~1.7976931348623157e308`) with `> 260` guard bits.
+3. **Boundary-only NaN canonicalization (`zed/selfhost/codegen/nan_and_sso/nan_boundary.zed`):** Pure unboxed IEEE 754 arithmetic (`#fadd`, `#fsub`, `#fmul`, `#fdiv`, `#fsqrt`, `#fma`) stays branch-free with zero post-op canonicalization stalls inside hot loops. Any quiet or signaling NaN payload is canonicalized bit-identically to `CANON_QNAN_BITS` (`0x7ff8_0000_0000_0000`) exclusively at the 11 bit-observable and boxing boundaries (`#boxWord`, `#toBits`, `#fromBits`, `#signbit`, `#copySign`, `#totalOrder`, `#hash`, `#minMax`, `#wireEncode`, `#ffiExport`, `#format`). Passing `--debug-nan-origin` overrides the pass to retain NaN canonicalization and origin checks on all float ops.
+
 ---
 
 ## 2. Exact Rounding, Decimal Places, and Allocation
@@ -425,7 +433,7 @@ Derived callables preserve lossless input rescaling (e.g., calling `vel(3000.0 w
 | **WebGPU & Wasm SIMD128** | Wasm `i32x4.dot`/`i8x16.swizzle`; WebGPU `f32`/`f16`/`i32` | **WebGPU has zero `f64`** | Wasm `swizzle` LUTs (`i4`/`t1_58`), browser `Fixed` & `f16` |
 | **Microcontrollers & FPGAs (`#mcu`, `#hdl`)** | Integer ALU/DSP (`SMLAD`/`QADD`), rarely `f64` FPU | Soft-float `f64` exceeds cycle/flash budgets; silent fixed overflow unsafe | `zed-domains`-verified `Fixed(m, n)` auto-integerization, CORDIC, PWL LUTs |
 
-| Conceptual Stratum | Numerical Capabilities Delivered | Primary Workspace Crates |
+| Conceptual Stratum | Numerical Capabilities Delivered | Primary Workspace Packages |
 |---|---|---|
 | **Core Numerics & Arithmetic** | Exact `Int`, `Rat`, `CanonF64`/`F32`/`F16`/`Bf16`, IEEE ties-to-even rounding, `places:`, `allocate` | `zed-num`, `zed-domains`, `zed-kernel` |
 | **Opt-In Precision, Algebras & AD** | Precision lattice (`inexact` / `#exact`..`#quantized`), generalized `@approx`, `Fixed(m, n)`, `Quant(...)`, seeded `#stochastic`, division algebras & tensors, symbolic CAS & `jvp`/`vjp`/`hvp`, `FPTaylor` verification in `zed-verify` | `zed-types`, `zed-check`, `zed-zir`, `zed-verify` |

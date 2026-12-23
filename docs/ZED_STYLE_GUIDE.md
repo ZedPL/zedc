@@ -227,6 +227,9 @@ safe_div(a: int, b: int) -> int | #zeroDivisor = a div b else #divByZero -> #zer
 
 find_or_sentinel(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
 
+clamp_sentinel(xs: [int], i: int) -> int = xs[i]
+    else #outOfBounds -> if i < 0 then @sentinel -1 else @sentinel 999;
+
 lookup_user(m: int ->? int, uid: int) -> int | #userNotFound {
     m.get(uid) else #notFound -> #userNotFound
 }
@@ -255,7 +258,7 @@ main() -> int | #zeroDivisor | #userNotFound {
    - Guard `.pop()` with `while stk.len > 0` or `if stk.len > 0 { (stk', top) = stk.pop(); }`
      (statically total, `RC == 1`; hoist struct-field stacks to a local `stk = st.stk;` first
      and never wrap `.pop()` in a 1-line helper across a `while stk.len > 0` loop).
-   - Guard `s.byte_at(i)` with `i >= 0 && i < s.byte_len`, `m.get(k)` with `if m.contains(k)`,
+   - Guard `s.byte_at(i)` / `s.char_at(i)` with `while i < s.len;` (or `i >= 0 && i < s.byte_len`) so `s.byte_at(i)` and `s.char_at(i)` are **statically total** (`int[0..=255]` / `char`, zero `#outOfBounds` and zero `else`/`@sentinel` needed); guard `m.get(k)` with `if m.contains(k)`,
      `a div d` / `a mod d` with `d: int[1..]` or `if d > 0` (preserving `int[0..<d]` intervals!),
      and `shl`/`shr` shift counts with `int[0..]` (bind differences like `rem = a - b;` BEFORE
      `if rem > 0` so narrowing tracks `rem` directly).
@@ -381,8 +384,8 @@ Place extracted `local` helpers *above* the parent function's `///` docblock, wr
 
 ## 10. Standard Whole-Codebase Structural Audits (`zedc query --ast-match`)
 
-Run these verified Ch. VI.6 structural queries (or MCP `lsp_ast_match`) to sweep an entire
-workspace for legacy anti-patterns in seconds:
+Run these verified Ch. VI.6 structural queries (or LSP `zed/astSearch` / MCP `lsp_ast_match`) to sweep an entire
+workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced `${var:kind}` slots (zero conflict with shell pipe `with prop: val`, strict unique `$` symbols `E_PAT_DUPLICATE_SYMBOL`) and emit deterministic JSON mapping `$match` and each `$var` to `{ file, uri, line, col, end_line, end_col, start_byte, end_byte, span, lsp_range, ast_kind }`:
 
 | Audit Target | `zedc query --root <DIR> --dot-assign --json --ast-match ...` |
 |---|---|
@@ -393,3 +396,6 @@ workspace for legacy anti-patterns in seconds:
 | Map membership `@sentinel false` | `'${m}.get(${k}) else #notFound -> @sentinel false'` *(check `false` is never stored!)* |
 | Guardable `.pop()` / `.first` | `'${xs}.pop() else #empty -> @sentinel ${d}'` / `'${xs}.first else #none -> @sentinel ${d}'` |
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
+| Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
+
+> **Parallel Verification & Profiling:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`) and `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`.

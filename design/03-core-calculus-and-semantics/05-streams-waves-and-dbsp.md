@@ -368,12 +368,12 @@ excluded structurally in Zed:
 
 ---
 
-## 5.6 Incremental Engine Crate Architecture
+## 5.6 Incremental Engine Package Architecture
 
 **Note.** In the compiler architecture, incremental reactive execution spans
-five crates cleanly:
+five packages cleanly (mirrored 1-to-1 in legacy Rust bootstrap crates under `crates/`):
 
-| Crate | Incremental Engine Responsibility |
+| Package | Incremental Engine Responsibility |
 |---|---|
 | `zed-zir` | First-class `Arrangement`, `Diff`, `Integrate`, `Delay(k)`, `EnterScope`, `LeaveScope`, `StreamJoin`, `StreamSemijoin`, and `AltNeu` multi-way delta join nodes with scope-alignment and positive-delay cycle validation |
 | `zed-opt` | Static `distinct` elision via injectivity witnesses, `Arrangement` CSE sharing, `Q -> Q^Δ` incremental circuit lifting, and builder fusion |

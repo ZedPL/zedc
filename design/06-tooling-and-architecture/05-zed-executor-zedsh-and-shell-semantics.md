@@ -100,7 +100,7 @@ lines = fs["notes.txt"] | `wc`["-l"] with stderr: #drop else #_ -> "0";
 report = `cargo`["test"] with stderr: #merge | parse_test_summary;
 ```
 
-- **Additional standard `with` options on commands:** `with cwd: path`, `with env: { ...m.env, "RUST_LOG" -> "info" }`, `with timeout: 30s`, `with stdin: s`, `with exit: #capture`, `with bytes: true`. Multiple clauses combine cleanly in one `with`: `` `cmd`[args] with cwd: dir, stderr: #merge, timeout: 10s ``.
+- **Additional standard `with` options on commands (`with prop: val`):** `with cwd: path`, `with env: { ...m.env, "RUST_LOG" -> "info" }`, `with timeout: 30s`, `with stdin: s`, `with exit: #capture`, `with bytes: true`. Multiple clauses combine cleanly in one `with`: `` `cmd`[args] with cwd: dir, stderr: #merge, timeout: 10s ``. Because structural AST search ([`06-06 §6.1.2`](./06-ast-pattern-and-type-signature-matching.md#612-complete-inventory-of-conflicts-eliminated-by-self-delimited-)) uses braced `${var:kind}` slots (`with ${prop:with_opt}: $val`), `with prop: val` has **zero grammatical conflict** with `zedc query --ast-match`.
 
 ### 5.3.3 Rightward Sink & Pattern-Binding Sugar (`=>`)
 
