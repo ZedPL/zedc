@@ -1,0 +1,442 @@
+//! Real pure-Zed multi-function RVSDG ZIR -> SysV AMD64 machine-code lowerer (`zed/selfhost/zedc_full/`,
+//! `PortCaps = []`, zero recursion).
+//!
+//! Lowers multi-function & multi-module `ZirModule`s containing direct helper calls (`#apply(#direct(fid))`
+//! -> RIP-relative `call rel32` with 6-register SysV AMD64 argument passing), structured multi-way `#gamma`
+//! branches (`if`/`else` and `match` -> `cmp`/`jne`/`jmp`), integer/boolean ALU & comparison primitives, and
+//! 16-byte aligned stack frames into flat position-independent `.text` bytes for `native_elf_x64`.
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ops.{PrimOp};
+import zedc_full.native_elf_x64.{NativeReturnKind, NativeX64Unit};
+import zedc_full.target_emit.{append_all, push_u32_le, push_u64_le, str_to_byte_ints};
+
+/// Structural x86-64 machine-code constants for multi-function lowering.
+local NZ_K = {
+    #maxArgs -> 6,
+    #slotBytes -> 8,
+    #align16 -> 16,
+    #nop -> 144,
+    #prologueImmOff -> 7,
+    #callInstLen -> 5,
+    #jmpInstLen -> 5,
+    #jneInstLen -> 6,
+};
+
+/// Explicit iterative workstack item for lowering nested RVSDG regions and `#gamma` branches.
+local type LowerTask = #emitRegion(int, int, bool, [int])
+    | #finishRegion(int, int, bool)
+    | #emitNode(int)
+    | #gammaBranch(int, int, int, int, bool, [int], bool)
+    | #gammaAfterBranch(int)
+    | #gammaJoin;
+
+/// Mutable-by-copy accumulator threaded through one function's x86-64 lowering pass.
+local struct FnEmitAcc {
+    buf: [int],
+    inst_count: int,
+    next_slot: int,
+    slot_map: Map(int, int),
+    work: [LowerTask],
+    end_jmps: [[int]],
+    call_fixups: [(int, int)],
+    err: Utf8String,
+}
+
+/// Pushes one [LowerTask] onto [w], widening refined integer payloads cleanly into [LowerTask].
+local push_task(w: [LowerTask], t: LowerTask) -> [LowerTask] = w.push(t);
+
+/// Rounds non-negative [v] up to the next multiple of 16 bytes for SysV AMD64 stack/code alignment.
+local align_up_16(v: int) -> int = (v + 15) div 16 * 16;
+
+/// Overwrites 4 little-endian bytes starting at byte offset [pos] inside [buf] with [val].
+local patch_u32_le(buf: [int], pos: int, val: int) -> [int] {
+    b0 = bitAnd(val, 255);
+    b1 = bitAnd(shr(val, 8), 255);
+    b2 = bitAnd(shr(val, 16), 255);
+    b3 = bitAnd(shr(val, 24), 255);
+    buf.slice(0, pos).concat([b0, b1, b2, b3]).concat(buf.slice(pos + 4, buf.len))
+}
+
+/// Appends a REX-prefixed 64-bit `[rbp + disp32]` memory move onto [buf].
+local emit_rbp_mem(buf: [int], rex: int, opcode: int, modrm: int, slot_idx: int) -> [int] {
+    disp = -(slot_idx + 1) * NZ_K[#slotBytes];
+    push_u32_le(buf.push(rex).push(opcode).push(modrm), disp)
+}
+
+/// Emits a SysV AMD64 argument-register (`rdi`..`r9`) load from (`is_load = true`) or store into
+/// (`is_load = false`) stack slot [slot_idx].
+local emit_arg_reg_mem(buf: [int], is_load: bool, arg_idx: int, slot_idx: int) -> [int] {
+    op = if is_load then 139 else 137;
+    if arg_idx == 0 { emit_rbp_mem(buf, 72, op, 189, slot_idx) } else if arg_idx == 1 {
+        emit_rbp_mem(buf, 72, op, 181, slot_idx)
+    } else if arg_idx == 2 { emit_rbp_mem(buf, 72, op, 149, slot_idx) } else if arg_idx == 3 {
+        emit_rbp_mem(buf, 72, op, 141, slot_idx)
+    } else if arg_idx == 4 { emit_rbp_mem(buf, 76, op, 133, slot_idx) } else {
+        emit_rbp_mem(buf, 76, op, 141, slot_idx)
+    }
+}
+
+/// Maps relational comparison `PrimOp` [op] to its x86-64 `0F <cc> C0` `setcc al` opcode (`-1` otherwise).
+local cmp_setcc_opcode(op: PrimOp) -> int = match op {
+    #eq -> 148,
+    #ne -> 149,
+    #lt -> 156,
+    #ge -> 157,
+    #le -> 158,
+    #gt -> 159,
+    _ -> -1,
+};
+
+/// Emits one unary or binary scalar `PrimOp` reading slots `(s0, s1)` and storing its result into [dst].
+local emit_prim_op(buf: [int], op: PrimOp, s0: int, s1: int, dst: int) -> #ok(([int], int))
+    | #err(Utf8String) {
+    cc = cmp_setcc_opcode(op);
+    if cc >= 0 {
+        // `mov rax, [s0]; mov rcx, [s1]; cmp rax, rcx; setcc al; movzx rax, al; mov [dst], rax`
+        b1 = emit_rbp_mem(emit_rbp_mem(buf, 72, 139, 133, s0), 72, 139, 141, s1);
+        b2 = append_all(b1, [72, 57, 200, 15, cc, 192, 72, 15, 182, 192]);
+        #ok((emit_rbp_mem(b2, 72, 137, 133, dst), 6))
+    } else {
+        match op {
+            #neg -> {
+                b1 = append_all(emit_rbp_mem(buf, 72, 139, 133, s0), [72, 247, 216]);
+                #ok((emit_rbp_mem(b1, 72, 137, 133, dst), 3))
+            },
+            #not -> {
+                b1 = append_all(
+                    emit_rbp_mem(buf, 72, 139, 133, s0),
+                    [72, 133, 192, 15, 148, 192, 72, 15, 182, 192],
+                );
+                #ok((emit_rbp_mem(b1, 72, 137, 133, dst), 5))
+            },
+            (#add | #sub | #mul | #bitAnd | #and | #bitOr | #or | #bitXor | #xor) -> {
+                b1 = emit_rbp_mem(emit_rbp_mem(buf, 72, 139, 133, s0), 72, 139, 141, s1);
+                b2 = match op {
+                    #add -> append_all(b1, [72, 1, 200]),
+                    #sub -> append_all(b1, [72, 41, 200]),
+                    #mul -> append_all(b1, [72, 15, 175, 193]),
+                    (#bitAnd | #and) -> append_all(b1, [72, 33, 200]),
+                    (#bitOr | #or) -> append_all(b1, [72, 9, 200]),
+                    _ -> append_all(b1, [72, 49, 200]),
+                };
+                #ok((emit_rbp_mem(b2, 72, 137, 133, dst), 4))
+            },
+            _ -> #err("unsupported primitive op for multi-function x86-64 lowering"),
+        }
+    }
+}
+
+/// Looks up SSA `ValueId` slot at `ins[idx]` in [smap], returning `0` on sentinel out-of-range lookup.
+local slot_of(smap: Map(int, int), ins: [int], idx: int) -> int {
+    vid = if idx >= 0 && idx < ins.len then ins[idx] else -1;
+    smap.get(vid) else #notFound -> @sentinel 0
+}
+
+/// Allocates a fresh local stack slot for `outs[0]` when present, updating `(slot_map, next_slot)`.
+local alloc_out_slot(acc: FnEmitAcc, outs: [int]) -> (FnEmitAcc, int, bool) = if outs.len > 0 {
+    sl = acc.next_slot;
+    (acc with { next_slot = sl + 1, slot_map = acc.slot_map.set(outs[0], sl) }, sl, true)
+} else { (acc, 0, false) };
+
+/// Lowers one `#gamma` multi-way branch node by pushing its join marker and branch tasks onto `acc.work`.
+local emit_gamma_node(
+    zir: ZirModule,
+    acc: FnEmitAcc,
+    start: int,
+    len: int,
+    ins: [int],
+    outs: [int],
+) -> FnEmitAcc {
+    if len < 2 || ins.len < 1 || start < 0 || start + len > zir.region_pool.len {
+        acc with { err = "invalid gamma node for multi-function x86-64 lowering" }
+    } else {
+        (a1, out_sl, has_out) = alloc_out_slot(acc, outs);
+        pred_sl = slot_of(a1.slot_map, ins, 0);
+        arg_sls = loop k {
+            initial .xs: [int] = [];
+            while k + 1 < ins.len;
+            xs*.push(slot_of(a1.slot_map, ins, k + 1));
+        }.xs;
+        // Push join first, then branches in reverse index order so branch 0 executes first.
+        w1 = loop j {
+            initial .w = push_task(a1.work, #gammaJoin);
+            while j < len;
+            bi = len - 1 - j;
+            br_rid = zir.region_pool[start + bi] else #outOfBounds -> @sentinel 0;
+            w' = push_task(w, #gammaBranch(bi, br_rid, pred_sl, out_sl, has_out, arg_sls, bi == len - 1));
+        }.w;
+        empty_sites: [int] = [];
+        a1 with { work = w1, end_jmps = a1.end_jmps.push(empty_sites) }
+    }
+}
+
+/// Lowers one RVSDG node [nid] onto [acc].
+local emit_one_node(zir: ZirModule, acc: FnEmitAcc, nid: int) -> FnEmitAcc {
+    nd = s3_node_at(zir, nid);
+    ins = s3_node_ins(zir, nid);
+    outs = s3_node_outs(zir, nid);
+    match nd.kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) {
+            #some(#int(k)) -> {
+                (a1, dst, _) = alloc_out_slot(acc, outs);
+                b1 = emit_rbp_mem(push_u64_le(a1.buf.push(72).push(184), k), 72, 137, 133, dst);
+                a1 with { buf = b1, inst_count = a1.inst_count + 2 }
+            },
+            #some(#bool(bv)) -> {
+                (a1, dst, _) = alloc_out_slot(acc, outs);
+                b1 = emit_rbp_mem(
+                    push_u64_le(a1.buf.push(72).push(184), if bv then 1 else 0),
+                    72,
+                    137,
+                    133,
+                    dst,
+                );
+                a1 with { buf = b1, inst_count = a1.inst_count + 2 }
+            },
+            #some(#unit) -> {
+                (a1, dst, _) = alloc_out_slot(acc, outs);
+                b1 = emit_rbp_mem(append_all(a1.buf, [49, 192]), 72, 137, 133, dst);
+                a1 with { buf = b1, inst_count = a1.inst_count + 2 }
+            },
+            _ -> acc with { err = "unsupported constant for multi-function x86-64 lowering" },
+        },
+        #prim(op) -> {
+            (a1, dst, _) = alloc_out_slot(acc, outs);
+            s0 = slot_of(a1.slot_map, ins, 0);
+            s1 = slot_of(a1.slot_map, ins, 1);
+            match emit_prim_op(a1.buf, op, s0, s1, dst) {
+                #err(m) -> a1 with { err = m },
+                #ok((b1, ic)) -> a1 with { buf = b1, inst_count = a1.inst_count + ic },
+            }
+        },
+        #apply(#direct(callee_fid)) -> if ins.len > NZ_K[#maxArgs] {
+            acc with { err = "direct call exceeds 6 SysV AMD64 register arguments" }
+        } else {
+            (a1, dst, has_out) = alloc_out_slot(acc, outs);
+            b_args = loop k {
+                initial .b = a1.buf;
+                while k < ins.len;
+                b' = emit_arg_reg_mem(b, true, k, slot_of(a1.slot_map, ins, k));
+            }.b;
+            call_off = b_args.len;
+            b_call = append_all(b_args, [232, 0, 0, 0, 0]);
+            b_fin = if has_out then emit_rbp_mem(b_call, 72, 137, 133, dst) else b_call;
+            a1 with {
+                buf = b_fin,
+                inst_count = a1.inst_count + ins.len + 2,
+                call_fixups = a1.call_fixups.push((call_off, callee_fid)),
+            }
+        },
+        #gamma(sp) -> emit_gamma_node(zir, acc, sp.start, sp.len, ins, outs),
+        #loadParam(pidx) -> {
+            (a1, dst, _) = alloc_out_slot(acc, outs);
+            b1 = emit_rbp_mem(emit_rbp_mem(a1.buf, 72, 139, 133, pidx), 72, 137, 133, dst);
+            a1 with { buf = b1, inst_count = a1.inst_count + 2 }
+        },
+        #returnNode -> {
+            b1 = if ins.len > 0 { emit_rbp_mem(acc.buf, 72, 139, 133, slot_of(acc.slot_map, ins, 0)) } else {
+                append_all(acc.buf, [49, 192])
+            };
+            acc with { buf = append_all(b1, [201, 195]), inst_count = acc.inst_count + 3 }
+        },
+        _ -> acc with { err = "unsupported ZIR node kind for multi-function x86-64 lowering" },
+    }
+}
+
+/// Executes one popped [LowerTask] step over [acc].
+local step_lower_task(zir: ZirModule, acc: FnEmitAcc, task: LowerTask) -> FnEmitAcc = match task {
+    #emitRegion(rid, out_sl, has_out, bind_params) -> {
+        reg = s3_region_at(zir, rid);
+        smap = loop k {
+            initial .m = acc.slot_map;
+            while k < bind_params.len && k < reg.params.len;
+            m' = m.set(reg.params[k], bind_params[k]);
+        }.m;
+        w1 = loop j {
+            initial .w = push_task(acc.work, #finishRegion(rid, out_sl, has_out));
+            while j < reg.nodes.len;
+            nid = reg.nodes[reg.nodes.len - 1 - j] else #outOfBounds -> @sentinel 0;
+            w' = push_task(w, #emitNode(nid));
+        }.w;
+        acc with { slot_map = smap, work = w1 }
+    },
+    #finishRegion(rid, out_sl, has_out) -> {
+        reg = s3_region_at(zir, rid);
+        if has_out && reg.results.len > 0 {
+            rsl = slot_of(acc.slot_map, reg.results, 0);
+            b1 = emit_rbp_mem(emit_rbp_mem(acc.buf, 72, 139, 133, rsl), 72, 137, 133, out_sl);
+            acc with { buf = b1, inst_count = acc.inst_count + 2 }
+        } else { acc }
+    },
+    #emitNode(nid) -> emit_one_node(zir, acc, nid),
+    #gammaBranch(bi, br_rid, pred_sl, out_sl, has_out, arg_sls, is_last) -> if is_last {
+        acc with { work = push_task(acc.work, #emitRegion(br_rid, out_sl, has_out, arg_sls)) }
+    } else {
+        // `mov rax, [pred_sl]; cmp rax, bi; jne next_branch`
+        b1 = push_u32_le(emit_rbp_mem(acc.buf, 72, 139, 133, pred_sl).push(72).push(61), bi);
+        jne_off = b1.len;
+        b2 = append_all(b1, [15, 133, 0, 0, 0, 0]);
+        w1 = push_task(
+            push_task(acc.work, #gammaAfterBranch(jne_off)),
+            #emitRegion(br_rid, out_sl, has_out, arg_sls),
+        );
+        acc with { buf = b2, inst_count = acc.inst_count + 3, work = w1 }
+    },
+    #gammaAfterBranch(jne_off) -> {
+        jmp_off = acc.buf.len;
+        b1 = append_all(acc.buf, [233, 0, 0, 0, 0]);
+        rel_jne = b1.len - (jne_off + NZ_K[#jneInstLen]);
+        b2 = patch_u32_le(b1, jne_off + 2, rel_jne);
+        empty_s: [int] = [];
+        (ej_rest, top) = acc.end_jmps.pop() else #empty -> @sentinel ((acc.end_jmps, empty_s));
+        acc with { buf = b2, inst_count = acc.inst_count + 1, end_jmps = ej_rest.push(top.push(jmp_off)) }
+    },
+    #gammaJoin -> {
+        empty_s: [int] = [];
+        (ej_rest, sites) = acc.end_jmps.pop() else #empty -> @sentinel ((acc.end_jmps, empty_s));
+        join_off = acc.buf.len;
+        b_patched = loop i {
+            initial .b = acc.buf;
+            while i < sites.len;
+            joff = sites[i];
+            b' = patch_u32_le(b, joff + 1, join_off - (joff + NZ_K[#jmpInstLen]));
+        }.b;
+        acc with { buf = b_patched, end_jmps = ej_rest }
+    },
+};
+
+/// Lowers one top-level ZIR function [fid] onto flat `.text` buffer [buf0], returning updated code bytes,
+/// instruction count, and appended `(call_off, callee_fid)` fixups.
+local lower_one_zir_func(zir: ZirModule, fid: int, buf0: [int], inst0: int, fixups0: [(int, int)]) -> #ok(
+    ([int], int, [(int, int)]),
+)
+    | #err(Utf8String) {
+    reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+    if reg.params.len > NZ_K[#maxArgs] {
+        #err("function parameter count exceeds 6 SysV AMD64 argument registers")
+    } else {
+        fn_start = buf0.len;
+        // Prologue with 4-byte placeholder frame size at `fn_start + 7`.
+        pro = append_all(buf0, [85, 72, 137, 229, 72, 129, 236, 0, 0, 0, 0]);
+        p_init = loop k {
+            initial .b = pro;
+            initial .smap: Map(int, int) = Map();
+            while k < reg.params.len;
+            b' = emit_arg_reg_mem(b, false, k, k);
+            smap' = smap.set(reg.params[k], k);
+        };
+        init_acc = FnEmitAcc(
+            buf: p_init.b,
+            inst_count: inst0 + 3 + reg.params.len,
+            next_slot: reg.params.len,
+            slot_map: p_init.smap,
+            work: [#emitRegion(s3_func_at(zir, fid).body, 0, false, [])],
+            end_jmps: [],
+            call_fixups: fixups0,
+            err: "",
+        );
+        fin = loop {
+            initial .a = init_acc;
+            while a.work.len > 0 && a.err == "";
+            (w_rest, task) = match a.work.pop() { (r, t) -> (r, t) };
+            a' = step_lower_task(zir, a with { work = w_rest }, task);
+        }.a;
+        if fin.err != "" { #err(fin.err) } else {
+            b_ret = if reg.results.len > 0 {
+                emit_rbp_mem(fin.buf, 72, 139, 133, slot_of(fin.slot_map, reg.results, 0))
+            } else { append_all(fin.buf, [49, 192]) };
+            b_epi = append_all(b_ret, [201, 195]);
+            frame_sz = align_up_16(max(1, fin.next_slot) * NZ_K[#slotBytes]);
+            b_final = patch_u32_le(b_epi, fn_start + NZ_K[#prologueImmOff], frame_sz);
+            #ok((b_final, fin.inst_count + 3, fin.call_fixups))
+        }
+    }
+}
+
+/// Resolves `(NativeReturnKind, rodata)` for entry function [entry_fid] from `zir.edge_facts`.
+local resolve_entry_ret_kind(zir: ZirModule, entry_fid: int) -> #ok((NativeReturnKind, [int]))
+    | #err(Utf8String) {
+    reg = s3_region_at(zir, s3_func_at(zir, entry_fid).body);
+    if reg.results.len == 0 { #ok((#retUnit, str_to_byte_ints("()\n"))) } else {
+        rvid = reg.results[0];
+        ty = if rvid >= 0 && rvid < zir.edge_facts.len then zir.edge_facts[rvid].ty else #unknown;
+        match ty {
+            (#int | #unknown) -> #ok((#retInt, [])),
+            #bool -> #ok((#retBool, str_to_byte_ints("true\nfalse\n"))),
+            #unit -> #ok((#retUnit, str_to_byte_ints("()\n"))),
+            _ -> #err("non-scalar main return type requires S0 lowering"),
+        }
+    }
+}
+
+/// Lowers an entire multi-function [ZirModule] rooted at [entry_fid] into a real executable SysV AMD64
+/// [NativeX64Unit] with `zed_main` at offset `0` and all helper calls patched via RIP-relative `call rel32`.
+lower_zir_module_to_x64(zir: ZirModule, entry_fid: int) -> #ok(NativeX64Unit) | #err(Utf8String) {
+    if entry_fid < 0 || entry_fid >= zir.funcs.len { #err("invalid entry FuncId") } else {
+        match resolve_entry_ret_kind(zir, entry_fid) {
+            #err(m) -> #err(m),
+            #ok((ret_kind, rodata)) -> {
+                // Place `entry_fid` first at `.text+0` (`zed_main`), then all remaining functions.
+                order = loop f {
+                    initial .ord: [int] = [entry_fid];
+                    while f < zir.funcs.len;
+                    if f != entry_fid {
+                        ord*.push(f);
+                    };
+                }.ord;
+                emitted = loop i {
+                    initial .code: [int] = [];
+                    initial .insts = 0;
+                    initial .offs: Map(int, int) = Map();
+                    initial .fixups: [(int, int)] = [];
+                    initial .err = "";
+                    while i < order.len && err == "";
+                    fid = order[i];
+                    aligned_len = align_up_16(code.len);
+                    padded = loop p {
+                        initial .b = code;
+                        while p < aligned_len - code.len;
+                        b*.push(NZ_K[#nop]);
+                    }.b;
+                    offs' = offs.set(fid, padded.len);
+                    match lower_one_zir_func(zir, fid, padded, insts, fixups) {
+                        #err(m) -> {
+                            err' = m;
+                        },
+                        #ok((next_c, next_i, next_fx)) -> {
+                            code' = next_c;
+                            insts' = next_i;
+                            fixups' = next_fx;
+                        },
+                    };
+                };
+                if emitted.err != "" { #err(emitted.err) } else {
+                    // Patch every recorded `#apply(#direct(callee_fid))` `call rel32` displacement.
+                    patched = loop i {
+                        initial .c = emitted.code;
+                        initial .err = "";
+                        while i < emitted.fixups.len && err == "";
+                        (call_off, callee_fid) = emitted.fixups[i];
+                        match emitted.offs.get(callee_fid) {
+                            #notFound -> {
+                                err' = "unresolved direct callee FuncId in x86-64 module linker";
+                            },
+                            target_off -> {
+                                c' = patch_u32_le(
+                                    c,
+                                    call_off + 1,
+                                    target_off - (call_off + NZ_K[#callInstLen]),
+                                );
+                            },
+                        };
+                    };
+                    if patched.err != "" { #err(patched.err) } else {
+                        #ok(NativeX64Unit(code: patched.c, rodata:, ret_kind:, inst_count: emitted.insts))
+                    }
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,351 @@
+//! Pure-Zed CLI subcommand dispatchers for `sim` (VOPR fault simulation + 1-minimal shrinking), `profile`
+//! (Quartz critical-path profiler + Chrome/Perfetto trace export), and `opt-audit` (`opt.fallback_ledger` +
+//! `opt.pipeline_full` middle-end audit summary) inside `zed/selfhost/zedc_full/` (`PortCaps = []`).
+
+import intern.interner.{StringInterner};
+import opt.fallback_ledger.collector.{ledger_empty, ledger_record};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLedger, FallbackLoss, OptFallback};
+import opt.pipeline_full.config.{OptTier, PassRunStat, config_for_tier, opt_tier_name};
+import opt.pipeline_full.driver.{
+    format_middle_end_summary,
+    run_middle_end_with_interner,
+    verify_all_pass_certs,
+};
+import zedc.cli_tools_wire.profile_dispatch.{dispatch_profile_stateful};
+import zedc.cli_tools_wire.router.{render_tool_output};
+import zedc.cli_tools_wire.sim_dispatch.{dispatch_sim};
+import zedc.cli_tools_wire.sim_profile_types.{
+    ProfilePayload,
+    SimPayload,
+    parse_profile_cli_args,
+    parse_sim_cli_args,
+};
+import zedc.cli_tools_wire.subcmd_types.{OptLedgerPayload, ToolFlags};
+import zedc.cli_tools_wire.trust_and_cache_dispatch.{dispatch_opt_ledger};
+import zedc.core.json_writer.{
+    jw_begin_obj,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zir.ir.{ZirModule};
+import zedc_full.cli_parse.{FullCliOutcome, cli_fail, parse_uint_arg, slice_args_from};
+import zedc_full.full_pipeline.{check_and_elaborate_workspace, format_pipeline_error};
+import zedc_full.target_emit.{str_to_byte_ints};
+import zedc_full.workspace_loader.{
+    FsBridge,
+    emit_binary_artifact,
+    format_workspace_load_error,
+    full_package_config_default,
+    load_full_workspace,
+};
+import zedc_full.workspace_types.{fs_read};
+
+/// Exit codes, ASCII dash prefix, and default fallback-ledger capacity for `sim`/`profile`/`opt-audit`.
+local SIM_OPT_K = { #errCode -> 1, #usageCode -> 2, #dash -> 45, #ledgerCap -> 64, #defaultHotLimit -> 5 };
+
+/// Parsed CLI options for `zedc_full opt-audit`.
+struct OptAuditCliOpts {
+    file_path: Utf8String,
+    tier: OptTier,
+    json: bool,
+    strict: bool,
+    dot_assign: bool,
+    pass_filter: Utf8String,
+    func_filter: Utf8String,
+    max_fallbacks: int,
+    hot_limit: int,
+}
+
+/// Parses `--opt` / `--opt-level` tier token [raw] into `opt.pipeline_full.config.OptTier`.
+parse_audit_opt_tier(raw: Utf8String) -> #ok(OptTier) | #err(Utf8String) = if raw == "off" || raw == "0" {
+    #ok(#off)
+} else if raw == "quick" || raw == "debug" || raw == "fast" || raw == "1" { #ok(#quick) } else if raw
+    == "release"
+    || raw == "speed"
+    || raw == "2"
+    || raw == "3" { #ok(#release) } else {
+    #err("unknown `opt-audit` tier `" ++ raw ++ "` (expected off|quick|debug|release|speed)")
+};
+
+/// Dispatches `zedc_full sim --jobs N --seeds M --shrink [--faults <spec>] [--trace <hex>] [--json] <file>`
+/// by delegating directly to `zedc.cli_tools_wire.sim_dispatch` (`rt.vopr_sim`).
+run_sim_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_sim_cli_args(
+    slice_args_from(args, 2),
+) {
+    #err(msg) -> cli_fail(SIM_OPT_K[#usageCode], "error: " ++ msg ++ "\n"),
+    #ok(sa) -> match fs_read(fs, sa.file) {
+        #err(msg) -> cli_fail(SIM_OPT_K[#errCode], "error: " ++ msg ++ "\n"),
+        #ok(src) -> {
+            fl = ToolFlags(
+                target: sa.file,
+                json_output: sa.json,
+                dot_assign: sa.dot_assign,
+                jobs: sa.jobs,
+                seeds: sa.seeds,
+                seed: sa.seed,
+                shrink: sa.shrink,
+                faults: sa.faults,
+                trace_hex: sa.trace_hex,
+            );
+            rep = dispatch_sim(fl, SimPayload(source: src));
+            out_txt = render_tool_output(rep, sa.json) ++ "\n";
+            FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+        },
+    },
+};
+
+/// Dispatches `zedc_full profile [--chrome-trace <out>] [--json] <file>` by delegating directly to
+/// `zedc.cli_tools_wire.profile_dispatch` (`rt.quartz_trace`) and persisting Chrome Trace JSON via [fs].
+run_profile_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_profile_cli_args(
+    slice_args_from(args, 2),
+) {
+    #err(msg) -> cli_fail(SIM_OPT_K[#usageCode], "error: " ++ msg ++ "\n"),
+    #ok(pa) -> match fs_read(fs, pa.file) {
+        #err(msg) -> cli_fail(SIM_OPT_K[#errCode], "error: " ++ msg ++ "\n"),
+        #ok(src) -> {
+            fl = ToolFlags(
+                target: pa.file,
+                json_output: pa.json,
+                dot_assign: pa.dot_assign,
+                chrome_trace: pa.chrome_trace,
+            );
+            (chrome_json, rep) = dispatch_profile_stateful(fl, ProfilePayload(source: src));
+            out_txt = render_tool_output(rep, pa.json) ++ "\n";
+            if pa.chrome_trace != "" && rep.exit_code == 0 {
+                // Persist exported Chrome/Perfetto JSON trace to the requested `--chrome-trace` output path.
+                trace_bytes = str_to_byte_ints(chrome_json);
+                match emit_binary_artifact(pa.chrome_trace, trace_bytes, fs) {
+                    #err(we) -> cli_fail(
+                        SIM_OPT_K[#errCode],
+                        "error: " ++ format_workspace_load_error(we) ++ "\n",
+                    ),
+                    #ok(_) -> FullCliOutcome(
+                        exit_code: rep.exit_code,
+                        stdout: out_txt,
+                        stderr: "",
+                        artifact_bytes: trace_bytes,
+                    ),
+                }
+            } else {
+                FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+            }
+        },
+    },
+};
+
+/// Maps a skipped middle-end pass name to its canonical `opt.fallback_ledger.types.FallbackLoss` class.
+local classify_skip_loss(pass_name: Utf8String) -> FallbackLoss = if pass_name == "vectorize" {
+    #simdDeclined
+} else if pass_name == "rc_specialize" { #sharedRc } else if pass_name == "weld_fuse"
+    || pass_name == "carrier_fuse"
+    || pass_name == "codec_fuse" { #fusionDeclined } else { #unsimplified };
+
+/// Builds a [FallbackLedger] populated from any skipped passes reported in [stats] for [file_name].
+local ledger_from_pass_stats(file_name: Utf8String, stats: [PassRunStat]) -> FallbackLedger = loop i {
+    initial .ldg = ledger_empty(SIM_OPT_K[#ledgerCap]);
+    while i < stats.len;
+    ps = stats[i];
+    ldg' = match ps.skipped_reason {
+        #none -> ldg,
+        #some(reason) -> ledger_record(
+            ldg,
+            OptFallback(
+                func: file_name,
+                span_start: 0,
+                span_end: 0,
+                loss: classify_skip_loss(ps.pass_name),
+                cause: FallbackCause(pass: ps.pass_name, reason:),
+            ),
+        ),
+    };
+}.ldg;
+
+/// Renders combined `opt-audit` output (`opt.fallback_ledger` + `opt.pipeline_full`) in JSON or plain text.
+local render_opt_audit_output(
+    file_name: Utf8String,
+    tier: OptTier,
+    valid_zir: bool,
+    certs_ok: bool,
+    rounds_run: int,
+    me_summary: Utf8String,
+    ldg_summary: Utf8String,
+    ldg_json: Utf8String,
+    as_json: bool,
+) -> Utf8String = if as_json {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc_full.opt_audit.v1");
+    w1 = jw_field_str(jw_field_str(w0, "file", file_name), "tier", opt_tier_name(tier));
+    w2 = jw_field_bool(jw_field_bool(w1, "valid_zir", valid_zir), "certs_verified", certs_ok);
+    w3 = jw_field_str(jw_field_int(w2, "rounds_run", rounds_run), "pipeline_summary", me_summary);
+    jw_finish(jw_end_obj(jw_field_raw(w3, "opt_ledger", ldg_json))) ++ "\n"
+} else { ldg_summary ++ "\n" ++ me_summary ++ "\n" };
+
+/// Audits optional elaborated [zir_opt] through `opt.pipeline_full` and `opt.fallback_ledger`
+/// (`dispatch_opt_ledger`), failing closed on invalid ZIR, broken stage certificates, or budget breaches.
+audit_zir_module_opt(
+    file_name: Utf8String,
+    zir_opt: ZirModule | #none,
+    it: StringInterner,
+    opts: OptAuditCliOpts,
+) -> FullCliOutcome {
+    fl = ToolFlags(
+        target: file_name,
+        json_output: opts.json,
+        dot_assign: opts.dot_assign,
+        strict: opts.strict,
+        max_fallbacks: opts.max_fallbacks,
+        hot_limit: opts.hot_limit,
+        pass_filter: opts.pass_filter,
+        func_filter: opts.func_filter,
+    );
+    match zir_opt {
+        #none -> {
+            // Generation `loop`/`for` units lower via S0 fallback; record an explicit fallback ledger entry.
+            fb = OptFallback(
+                func: file_name,
+                span_start: 0,
+                span_end: 0,
+                loss: #unsimplified,
+                cause: FallbackCause(pass: "elab_zir", reason: "s0_generation_fallback"),
+            );
+            ldg = ledger_record(ledger_empty(SIM_OPT_K[#ledgerCap]), fb);
+            rep = dispatch_opt_ledger(fl, OptLedgerPayload(ledgers: [ldg], cap: SIM_OPT_K[#ledgerCap]));
+            me_sum = "middle_end[tier=" ++ opt_tier_name(opts.tier) ++ ", status=s0_fallback]";
+            out_txt = render_opt_audit_output(
+                file_name,
+                opts.tier,
+                true,
+                true,
+                0,
+                me_sum,
+                rep.summary_line,
+                rep.json_payload,
+                opts.json,
+            );
+            FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+        },
+        zm -> {
+            me_out = run_middle_end_with_interner(zm, it, config_for_tier(opts.tier));
+            certs_ok = verify_all_pass_certs(me_out);
+            ldg = ledger_from_pass_stats(file_name, me_out.pass_stats);
+            rep = dispatch_opt_ledger(fl, OptLedgerPayload(ledgers: [ldg], cap: SIM_OPT_K[#ledgerCap]));
+            me_sum = format_middle_end_summary(me_out);
+            out_txt = render_opt_audit_output(
+                file_name,
+                opts.tier,
+                me_out.valid_zir,
+                certs_ok,
+                me_out.rounds_run,
+                me_sum,
+                rep.summary_line,
+                rep.json_payload,
+                opts.json,
+            );
+            code: int[0..=255] = if !me_out.valid_zir || !certs_ok { SIM_OPT_K[#errCode] } else {
+                rep.exit_code
+            };
+            FullCliOutcome(exit_code: code, stdout: out_txt, stderr: "", artifact_bytes: [])
+        },
+    }
+}
+
+/// Applies one value-taking flag for `opt-audit` (`--opt`, `--opt-level`, `--pass`, `--func`, `--file`,
+/// `--max-fallbacks`, `--hot-limit`).
+local apply_opt_audit_val(opts: OptAuditCliOpts, tok: Utf8String, val: Utf8String) -> #ok(OptAuditCliOpts)
+    | #err(Utf8String) = if tok == "--opt" || tok == "--opt-level" {
+    match parse_audit_opt_tier(val) { #err(e) -> #err(e), #ok(t) -> #ok(opts with { tier = t }) }
+} else if tok == "--pass" { #ok(opts with { pass_filter = val }) } else if tok == "--func" {
+    #ok(opts with { func_filter = val })
+} else if tok == "--file" { #ok(opts with { file_path = val }) } else {
+    match parse_uint_arg(val) {
+        #none -> #err("invalid non-negative integer `" ++ val ++ "` for `" ++ tok ++ "`"),
+        n -> if tok == "--max-fallbacks" { #ok(opts with { max_fallbacks = n }) } else {
+            #ok(opts with { hot_limit = n })
+        },
+    }
+};
+
+/// Parses CLI flags for `zedc_full opt-audit [flags...] <file>`.
+parse_opt_audit_cli_args(args: [Utf8String]) -> #ok(OptAuditCliOpts) | #err(Utf8String) {
+    init = OptAuditCliOpts(
+        file_path: "",
+        tier: #release,
+        json: false,
+        strict: false,
+        dot_assign: true,
+        pass_filter: "",
+        func_filter: "",
+        max_fallbacks: -1,
+        hot_limit: SIM_OPT_K[#defaultHotLimit],
+    );
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .o = init;
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--json" {
+            o' = o with { json = true };
+            i' = i + 1;
+        } else if tok == "--strict" {
+            o' = o with { strict = true };
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            o' = o with { dot_assign = true };
+            i' = i + 1;
+        } else if tok == "--legacy" {
+            o' = o with { dot_assign = false };
+            i' = i + 1;
+        } else if tok == "--opt"
+            || tok == "--opt-level"
+            || tok == "--pass"
+            || tok == "--func"
+            || tok == "--file"
+            || tok == "--max-fallbacks"
+            || tok == "--hot-limit" {
+            if i + 1 >= args.len {
+                err' = "missing value after `" ++ tok ++ "`";
+            } else {
+                match apply_opt_audit_val(o, tok, args[i + 1]) {
+                    #err(m) -> {
+                        err' = m;
+                    },
+                    #ok(nxt) -> {
+                        o' = nxt;
+                        i' = i + 2;
+                    },
+                };
+            };
+        } else if tok.byte_len > 0 && tok.byte_at(0) == SIM_OPT_K[#dash] {
+            err' = "unknown `opt-audit` flag `" ++ tok ++ "`";
+        } else if o.file_path != "" {
+            err' = "unexpected extra `opt-audit` argument `" ++ tok ++ "`";
+        } else {
+            o' = o with { file_path = tok };
+            i' = i + 1;
+        };
+    };
+    if st.err != "" { #err(st.err) } else if st.o.file_path == "" {
+        #err("usage: zedc_full opt-audit [--opt <tier>] [--json] [--strict] <file>")
+    } else { #ok(st.o) }
+}
+
+/// Dispatches `zedc_full opt-audit <file>` via `load_full_workspace`, `check_and_elaborate_workspace`,
+/// `opt.pipeline_full.driver`, and `opt.fallback_ledger` (`dispatch_opt_ledger`).
+run_opt_audit_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome = match parse_opt_audit_cli_args(args) {
+    #err(msg) -> cli_fail(SIM_OPT_K[#usageCode], "error: " ++ msg ++ "\n"),
+    #ok(opts) -> match load_full_workspace(opts.file_path, fs, full_package_config_default()) {
+        #err(we) -> cli_fail(SIM_OPT_K[#errCode], "error: " ++ format_workspace_load_error(we) ++ "\n"),
+        #ok(ws) -> match check_and_elaborate_workspace(ws) {
+            #err(pe) -> cli_fail(SIM_OPT_K[#errCode], "error: " ++ format_pipeline_error(pe) ++ "\n"),
+            #ok((rep, eu_opt, it)) -> {
+                zm_opt: ZirModule | #none = match eu_opt { #none -> #none, eu -> eu.module };
+                audit_zir_module_opt(rep.file_name, zm_opt, it, opts)
+            },
+        },
+    },
+};
