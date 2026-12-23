@@ -1,0 +1,368 @@
+//! Mirrors: crates/zed-rt/src/random.rs (ChaCha20 DRBG + fast-key-erasure + entropy-budget enforcement)
+//!
+//! Pure, immutable, value-threaded ChaCha20 CSPRNG implementing DJB fast-key-erasure backtracking resistance
+//! over `rt.random_chacha`, guarded by continuous NIST SP 800-90B entropy health monitoring
+//! (`rt.random_health`) and strict entropy-bit / reseed-budget fail-closed enforcement.
+
+import rt.random_chacha.{
+    ChaChaKey,
+    ChaChaNonce,
+    chacha20_block_bytes,
+    chacha20_block_mat,
+    chacha_bump_nonce,
+    chacha_key_from_bytes,
+    chacha_mat_to_key,
+    chacha_push_row_le,
+    chacha_xor_keys,
+};
+import rt.random_health.{
+    EntropyHealth,
+    EntropyHealthMonitor,
+    entropy_monitor_feed,
+    entropy_monitor_is_usable,
+    entropy_monitor_new,
+};
+import rt.random_prng.{xoshiro_u53_to_unit_f64};
+
+/// Unsigned 64-bit modulus (`2^64`).
+local U64_MOD = 18_446_744_073_709_551_616;
+
+/// Bits per byte (`8`).
+local BITS_PER_BYTE = 8;
+
+/// ChaCha20 key size and minimum OS entropy seed size in bytes (`32` = 256 bits).
+local CHACHA_KEY_BYTES = 32;
+
+/// ChaCha20 output block size in bytes (`64`).
+local CHACHA_BLOCK_BYTES = 64;
+
+/// Minimum required active entropy bits for cryptographic generation (`256`).
+local MIN_ENTROPY_BITS = 256;
+
+/// Default maximum bytes generated before requiring a fresh OS entropy reseed (`1 MiB`).
+local DEFAULT_RESEED_BUDGET_BYTES = 1_048_576;
+
+/// Right shift extracting the top 53 bits from a 64-bit unsigned draw (`64 - 53 = 11`).
+local F64_TOP53_SHIFT = 11;
+
+/// Failure atoms returned by cryptographic CSPRNG operations.
+///
+/// ## Variants
+/// - [#insufficientEntropy]: Seed shorter than 32 bytes, unseeded CSPRNG, or reseed budget exhausted.
+/// - [#entropyHealthFailed]: Continuous NIST SP 800-90B RCT or APT health check latched `#failed`.
+/// - [#invalidRange]: Requested `[lo, hi)` range had `hi <= lo` or `hi - lo > 2^64`.
+/// - [#invalidLength]: Requested byte length was negative (`< 0`).
+/// - [#invalidBudget]: Requested reseed byte budget was non-positive (`<= 0`).
+type CsprngError = #insufficientEntropy
+    | #entropyHealthFailed
+    | #invalidRange
+    | #invalidLength
+    | #invalidBudget;
+
+/// Immutable value-threaded state of the ChaCha20 DRBG guarded by NIST SP 800-90B health monitoring.
+///
+/// ## Fields
+/// - [seeded]: `true` after valid seeding/reseeding with `>= 32` healthy entropy bytes.
+/// - [key]: Current 256-bit ChaCha20 key (overwritten on every draw via fast-key-erasure).
+/// - [nonce]: Current 96-bit ChaCha20 nonce (incremented on every draw).
+/// - [entropy_bits]: Active estimated entropy bits (`256` when seeded with remaining budget, `0` otherwise).
+/// - [bytes_until_reseed]: Remaining output bytes permitted before a fresh OS reseed is required.
+/// - [reseed_budget_bytes]: Configured per-reseed byte budget (`> 0`).
+/// - [total_bytes_drawn]: Cumulative output bytes generated across the CSPRNG's lifetime.
+/// - [reseed_count]: Number of successful seeds/reseeds performed.
+/// - [monitor]: Continuous NIST SP 800-90B [EntropyHealthMonitor].
+struct CryptoCsprng {
+    seeded: bool,
+    key: ChaChaKey,
+    nonce: ChaChaNonce,
+    entropy_bits: int,
+    bytes_until_reseed: int,
+    reseed_budget_bytes: int,
+    total_bytes_drawn: int,
+    reseed_count: int,
+    monitor: EntropyHealthMonitor,
+}
+
+/// Absorbs all bytes of [seed_bytes] in 32-byte chunks into `(key, nonce)` via ChaCha20 compression.
+local absorb_seed_material(base_key: ChaChaKey, base_nonce: ChaChaNonce, seed_bytes: [int]) -> (
+    ChaChaKey,
+    ChaChaNonce,
+) {
+    st = loop {
+        initial off: int[0..] = 0;
+        initial .k = base_key;
+        initial .n = base_nonce;
+        while off < seed_bytes.len;
+        chunk = chacha_key_from_bytes(seed_bytes, off);
+        mixed = chacha20_block_mat(chacha_xor_keys(k, chunk), 0, n);
+        k' = chacha_mat_to_key(mixed);
+        n' = ChaChaNonce(n0: mixed.r2.a, n1: mixed.r2.b, n2: mixed.r2.c);
+        off' = off + CHACHA_KEY_BYTES;
+    };
+    (st.k, st.n)
+}
+
+/// Constructs an unseeded [CryptoCsprng] whose draws fail closed with `#insufficientEntropy` until
+/// `csprng_reseed` supplies `>= 32` healthy OS entropy bytes.
+///
+/// ## Returns
+/// Unseeded [CryptoCsprng].
+csprng_unseeded() -> CryptoCsprng = CryptoCsprng(
+    seeded: false,
+    key: ChaChaKey(k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, k7: 0),
+    nonce: ChaChaNonce(n0: 0, n1: 0, n2: 0),
+    entropy_bits: 0,
+    bytes_until_reseed: 0,
+    reseed_budget_bytes: DEFAULT_RESEED_BUDGET_BYTES,
+    total_bytes_drawn: 0,
+    reseed_count: 0,
+    monitor: entropy_monitor_new(),
+);
+
+/// Initializes a [CryptoCsprng] from OS entropy [seed_bytes] (`>= 32` bytes), enforcing NIST SP 800-90B RCT
+/// and APT continuous health tests before accepting the seed.
+///
+/// ## Params
+/// - [seed_bytes]: Raw OS entropy bytes (`len >= 32`).
+///
+/// ## Returns
+/// Seeded [CryptoCsprng], `#insufficientEntropy` (short seed), or `#entropyHealthFailed` (RCT/APT fail).
+csprng_from_os(seed_bytes: [int]) -> CryptoCsprng | CsprngError {
+    if seed_bytes.len < CHACHA_KEY_BYTES { #insufficientEntropy } else {
+        mon = entropy_monitor_feed(entropy_monitor_new(), seed_bytes);
+        if !entropy_monitor_is_usable(mon) { #entropyHealthFailed } else {
+            zero_k = ChaChaKey(k0: 0, k1: 0, k2: 0, k3: 0, k4: 0, k5: 0, k6: 0, k7: 0);
+            zero_n = ChaChaNonce(n0: 0, n1: 0, n2: 0);
+            (k, n) = absorb_seed_material(zero_k, zero_n, seed_bytes);
+            CryptoCsprng(
+                seeded: true,
+                key: k,
+                nonce: n,
+                entropy_bits: MIN_ENTROPY_BITS,
+                bytes_until_reseed: DEFAULT_RESEED_BUDGET_BYTES,
+                reseed_budget_bytes: DEFAULT_RESEED_BUDGET_BYTES,
+                total_bytes_drawn: 0,
+                reseed_count: 1,
+                monitor: mon,
+            )
+        }
+    }
+}
+
+/// Reseeds [st] with fresh OS entropy [fresh_bytes] (`>= 32` bytes), running continuous NIST SP 800-90B RCT
+/// and APT monitoring and replenishing the entropy bits and reseed budget.
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+/// - [fresh_bytes]: Fresh OS entropy bytes (`len >= 32`).
+///
+/// ## Returns
+/// Reseeded [CryptoCsprng], `#insufficientEntropy`, or `#entropyHealthFailed`.
+csprng_reseed(st: CryptoCsprng, fresh_bytes: [int]) -> CryptoCsprng | CsprngError {
+    if !entropy_monitor_is_usable(st.monitor) { #entropyHealthFailed } else if fresh_bytes.len
+        < CHACHA_KEY_BYTES { #insufficientEntropy } else {
+        mon1 = entropy_monitor_feed(st.monitor, fresh_bytes);
+        if !entropy_monitor_is_usable(mon1) { #entropyHealthFailed } else {
+            (k1, n1) = absorb_seed_material(st.key, st.nonce, fresh_bytes);
+            st with {
+                seeded = true,
+                key = k1,
+                nonce = n1,
+                entropy_bits = MIN_ENTROPY_BITS,
+                bytes_until_reseed = st.reseed_budget_bytes,
+                reseed_count = st.reseed_count + 1,
+                monitor = mon1,
+            }
+        }
+    }
+}
+
+/// Configures the reseed byte budget on [st], capping `bytes_until_reseed` to [max_bytes].
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+/// - [max_bytes]: Maximum bytes allowed per reseed (`> 0`).
+///
+/// ## Returns
+/// Updated [CryptoCsprng] or `#invalidBudget`.
+csprng_with_reseed_budget(st: CryptoCsprng, max_bytes: int) -> CryptoCsprng | CsprngError {
+    if max_bytes <= 0 { #invalidBudget } else {
+        rem = if st.bytes_until_reseed > max_bytes then max_bytes else st.bytes_until_reseed;
+        st with { reseed_budget_bytes = max_bytes, bytes_until_reseed = rem }
+    }
+}
+
+/// Feeds additional OS entropy health-check samples into [st]'s continuous 800-90B monitor without discarding
+/// state, enabling observation of `#healthy -> #degraded -> #failed` transitions.
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+/// - [sample_bytes]: Entropy samples to test.
+///
+/// ## Returns
+/// Updated [CryptoCsprng] with updated `monitor`.
+csprng_feed_health_samples(st: CryptoCsprng, sample_bytes: [int]) -> CryptoCsprng = st with {
+    monitor = entropy_monitor_feed(st.monitor, sample_bytes),
+};
+
+/// Returns the active NIST SP 800-90B [EntropyHealth] state of [st].
+///
+/// ## Params
+/// - [st]: Active [CryptoCsprng].
+///
+/// ## Returns
+/// Current [EntropyHealth] (`#healthy | #degraded | #failed`).
+csprng_health(st: CryptoCsprng) -> EntropyHealth = st.monitor.health;
+
+/// Generates [len] cryptographically strong bytes using DJB fast-key-erasure ChaCha20.
+///
+/// Block 0 yields a fresh 32-byte replacement key (bytes `0..32`, immediately erasing the old key) plus up to
+/// 32 output bytes (bytes `32..64`); additional blocks (`counter = 1, 2, ...`) supply remaining bytes. Fails
+/// closed on `#entropyHealthFailed`, `#insufficientEntropy`, or `#invalidLength`.
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+/// - [len]: Non-negative number of bytes to generate.
+///
+/// ## Returns
+/// Pair `(bytes, next_csprng)` or [CsprngError].
+csprng_next_bytes(st: CryptoCsprng, len: int) -> ([int], CryptoCsprng) | CsprngError {
+    if len < 0 { #invalidLength } else if !entropy_monitor_is_usable(st.monitor) {
+        #entropyHealthFailed
+    } else if !st.seeded || st.entropy_bits < MIN_ENTROPY_BITS || len > st.bytes_until_reseed {
+        #insufficientEntropy
+    } else if len == 0 { ([], st) } else {
+        // Block 0: bytes 0..32 become next key (fast-key-erasure), bytes 32..64 supply initial output.
+        m0 = chacha20_block_mat(st.key, 0, st.nonce);
+        next_key = chacha_mat_to_key(m0);
+        tail0 = chacha_push_row_le(chacha_push_row_le([], m0.r2), m0.r3);
+        take0 = if len < CHACHA_KEY_BYTES then len else CHACHA_KEY_BYTES;
+        out0 = tail0.slice(0, take0);
+        out_all = loop {
+            initial .acc = out0;
+            initial ctr = 1;
+            while acc.len < len;
+            blk = chacha20_block_bytes(st.key, ctr, st.nonce);
+            rem = len - acc.len;
+            take = if rem < CHACHA_BLOCK_BYTES then rem else CHACHA_BLOCK_BYTES;
+            acc' = acc.concat(blk.slice(0, take));
+            ctr' = ctr + 1;
+        }.acc;
+        rem_budget = st.bytes_until_reseed - len;
+        rem_bits = if rem_budget == 0 then 0 else st.entropy_bits;
+        next_st = st with {
+            key = next_key,
+            nonce = chacha_bump_nonce(st.nonce),
+            entropy_bits = rem_bits,
+            bytes_until_reseed = rem_budget,
+            total_bytes_drawn = st.total_bytes_drawn + len,
+        };
+        (out_all, next_st)
+    }
+}
+
+/// Draws one cryptographically strong unsigned 64-bit integer from [st] (little-endian).
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+///
+/// ## Returns
+/// Pair `(val_u64, next_csprng)` or [CsprngError].
+csprng_next_u64(st: CryptoCsprng) -> (int, CryptoCsprng) | CsprngError = match csprng_next_bytes(st, 8) {
+    (e is CsprngError) -> e,
+    ok -> {
+        (bs, st1) = ok;
+        val = loop i {
+            initial .acc = 0;
+            while i < bs.len;
+            acc' = bitOr(acc, shl(bs[i], i * BITS_PER_BYTE));
+        }.acc;
+        (val, st1)
+    },
+};
+
+/// Draws a cryptographically strong uniform IEEE-754 `f64` in `[0.0, 1.0)` (53-bit significand).
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+///
+/// ## Returns
+/// Pair `(val_f64, next_csprng)` or [CsprngError].
+csprng_next_f64(st: CryptoCsprng) -> (f64, CryptoCsprng) | CsprngError = match csprng_next_u64(st) {
+    (e is CsprngError) -> e,
+    ok -> {
+        (u, st1) = ok;
+        (xoshiro_u53_to_unit_f64(shr(u, F64_TOP53_SHIFT)), st1)
+    },
+};
+
+/// Draws an unbiased cryptographically strong integer in half-open `[lo, hi)` via rejection sampling.
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Exclusive upper bound (`lo < hi <= lo + 2^64`).
+///
+/// ## Returns
+/// Pair `(val, next_csprng)` or [CsprngError].
+csprng_next_int_range(st: CryptoCsprng, lo: int, hi: int) -> (int, CryptoCsprng) | CsprngError {
+    span = hi - lo;
+    if span <= 0 || span > U64_MOD { #invalidRange } else {
+        limit = U64_MOD - U64_MOD mod span;
+        res = loop {
+            initial .cur = st;
+            initial .chosen = 0;
+            initial .done = false;
+            initial .err: CsprngError | #none = #none;
+            while !done && err is #none;
+            match csprng_next_u64(cur) {
+                (e is CsprngError) -> {
+                    err' = e;
+                },
+                ok -> {
+                    (x, nxt) = ok;
+                    cur' = nxt;
+                    if x < limit {
+                        chosen' = lo + x mod span;
+                        done' = true;
+                    };
+                },
+            };
+        };
+        match res.err { #none -> (res.chosen, res.cur), e -> e }
+    }
+}
+
+/// Derives an independent child [CryptoCsprng] from [st] by drawing 32 key bytes under full health and budget
+/// enforcement and splitting the remaining reseed budget cleanly.
+///
+/// ## Params
+/// - [st]: Current [CryptoCsprng].
+///
+/// ## Returns
+/// Pair `(child_csprng, next_parent_csprng)` or [CsprngError].
+csprng_split(st: CryptoCsprng) -> (CryptoCsprng, CryptoCsprng) | CsprngError = match csprng_next_bytes(
+    st,
+    CHACHA_KEY_BYTES,
+) {
+    (e is CsprngError) -> e,
+    ok -> {
+        (child_key_bytes, parent_next) = ok;
+        half_rem = parent_next.bytes_until_reseed div 2;
+        parent_rem = parent_next.bytes_until_reseed - half_rem;
+        parent_bits = if parent_rem == 0 then 0 else parent_next.entropy_bits;
+        child_bits = if half_rem == 0 then 0 else parent_next.entropy_bits;
+        child = CryptoCsprng(
+            seeded: true,
+            key: chacha_key_from_bytes(child_key_bytes, 0),
+            nonce: ChaChaNonce(n0: 1, n1: 0, n2: 0),
+            entropy_bits: child_bits,
+            bytes_until_reseed: half_rem,
+            reseed_budget_bytes: parent_next.reseed_budget_bytes,
+            total_bytes_drawn: 0,
+            reseed_count: parent_next.reseed_count,
+            monitor: parent_next.monitor,
+        );
+        (child, parent_next with { bytes_until_reseed = parent_rem, entropy_bits = parent_bits })
+    },
+};
