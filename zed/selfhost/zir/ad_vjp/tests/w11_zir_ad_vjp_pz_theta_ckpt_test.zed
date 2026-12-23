@@ -1,0 +1,298 @@
+//! Unit tests for checkpointed `Theta` modules: `theta_ckpt`, `theta_ckpt_branch`, `theta_ckpt_online`,
+//! `theta_ckpt_rev`, and `theta_ckpt_rev_adv`.
+//!
+//! Exercises forward checkpointed emission across `max_slots == 1` (minimal budget), `max_slots >= 2` with
+//! `step_hint = #none` (online binomial eviction), `#some(1)` (clamped small hint), and `#some(10)` (hinted
+//! Revolve schedule), plus reverse checkpoint unwinding (`lazy` vs `binomial` split) and direct
+//! `apply_step_vjp` / `emit_ckpt_advance_branch` paths.
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.ad_vjp.builder.{vb_begin_function, vb_new};
+import zir.ad_vjp.cotan.{cotan_map_add_contrib, cotan_map_get, cotan_map_new};
+import zir.ad_vjp.maps.{iimap_new};
+import zir.ad_vjp.state.{
+    RevCtx,
+    rev_ctx_pullback,
+    VjpState,
+    fwd_record_primal,
+    fwd_state_new,
+    theta_info_map_new,
+};
+import zir.ad_vjp.theta_ckpt.{fwd_theta_checkpointed};
+import zir.ad_vjp.theta_ckpt_branch.{build_hint_step_branch};
+import zir.ad_vjp.theta_ckpt_online.{emit_online_binomial_update};
+import zir.ad_vjp.theta_ckpt_rev.{rev_theta_checkpointed};
+import zir.ad_vjp.theta_ckpt_rev_adv.{CkptRevTypes, emit_ckpt_advance_branch};
+import zir.ad_vjp.theta_revolve.{CkptTypes, ensure_revolve_helpers};
+import zir.ad_vjp.types.{vjp_config_strict_ieee, vjp_stats_default};
+import zir.builder.{
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_theta};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{ZirModule};
+
+/// Bounds-checked integer element lookup.
+local at0(xs: [int], i: int) -> int = if i >= 0 && i < xs.len then xs[i] else 0;
+
+/// Minimal differentiable `Theta` source fixture for checkpointed forward and reverse passes.
+struct CkptFixture { src: ZirModule, orig_body: int, v_x: int, v_out: int, nid: int }
+
+/// Builds a 1-parameter differentiable `Theta` loop source module.
+local make_ckpt_fixture() -> CkptFixture {
+    sp = span_synthetic();
+    b0 = builder_new();
+    (b1, _fid, rid, ps) = match builder_begin_function(
+        b0,
+        sym_id(1),
+        [param_spec_typed(#none, #f64)],
+        false,
+        sp,
+    ) {
+        #err(_) -> @sentinel ((b0, 0, 0, [])),
+        ok -> ok,
+    };
+    v_x = at0(ps, 0);
+    (b2, body, bps) = match builder_create_region(b1, #thetaBody, [param_spec_typed(#none, #f64)]) {
+        #err(_) -> @sentinel ((b1, 0, [])),
+        ok -> ok,
+    };
+    (b3, _, kf) = match builder_emit_const(b2, body, #bool(false), edge_fact_typed(#bool), sp) {
+        #err(_) -> @sentinel ((b2, 0, 0)),
+        ok -> ok,
+    };
+    (b4, _, addv) = match builder_emit_prim(
+        b3,
+        body,
+        #add,
+        [at0(bps, 0), at0(bps, 0)],
+        edge_fact_typed(#f64),
+        sp,
+    ) {
+        #err(_) -> @sentinel ((b3, 0, 0)),
+        ok -> ok,
+    };
+    b5 = match builder_set_region_results(b4, body, [kf, addv]) { #err(_) -> @sentinel b4, ok -> ok };
+    (b6, nid, outs) = match builder_emit_theta(b5, rid, body, [v_x], [edge_fact_typed(#f64)], sp) {
+        #err(_) -> @sentinel ((b5, 0, [])),
+        ok -> ok,
+    };
+    b7 = match builder_set_region_results(b6, rid, [at0(outs, 0)]) { #err(_) -> @sentinel b6, ok -> ok };
+    CkptFixture(src: builder_finish(b7), orig_body: body, v_x:, v_out: at0(outs, 0), nid:)
+}
+
+/// Builds a clean `VjpState` with one destination function taking `(float)`.
+local make_ckpt_state(src: ZirModule) -> (VjpState, int, int) {
+    sp = span_synthetic();
+    fo = vb_begin_function(vb_new(), sym_id(2), [param_spec_typed(#none, #f64)], false, sp);
+    st = VjpState(
+        src:,
+        config: vjp_config_strict_ieee(sym_id(99)),
+        builder: fo.b,
+        func_map: [#none],
+        fwd_pb_func_map: [#none],
+        primal_func_map: iimap_new(),
+        math_primal_clones: [],
+        primal_values: [],
+        cotangent_types: [],
+        theta_infos: theta_info_map_new(),
+        revolve_helpers: #none,
+        slice_has_kinks: false,
+        worklist: [],
+        stats: vjp_stats_default(),
+        next_helper_sym: 600,
+    );
+    (st, fo.body, at0(fo.params, 0))
+}
+
+/// Tests `fwd_theta_checkpointed` and `rev_theta_checkpointed` with `max_slots = 1` (lazy path).
+test_ckpt_single_slot_fwd_and_rev() -> bool {
+    sp = span_synthetic();
+    fx = make_ckpt_fixture();
+    (st0, rid, p_x) = make_ckpt_state(fx.src);
+    (st1, fwd1) = fwd_record_primal(st0, fwd_state_new(rid), fx.v_x, p_x);
+    (st2, fwd2) = fwd_theta_checkpointed(st1, fwd1, fx.nid, fx.orig_body, [fx.v_x], [fx.v_out], 1, #none, sp);
+    ok_fwd = st2.worklist.len == 2 && match st2.builder.first_err { #none -> true, _ -> false };
+
+    rcx = RevCtx(rev_rid: rid, primal_map: fwd2.local_primals, pb_map: fwd2.node_pullbacks);
+    bundle = rev_ctx_pullback(rcx, fx.nid);
+    (st3, c_seed) = cotan_map_add_contrib(cotan_map_new(), st2, rid, fx.v_out, #val(p_x), #f64, sp);
+    (st4, c_out) = rev_theta_checkpointed(
+        st3,
+        rcx,
+        fx.nid,
+        [fx.v_x],
+        [fx.v_out],
+        bundle,
+        1,
+        #f64,
+        1,
+        2,
+        c_seed,
+        sp,
+    );
+    ok_rev = match cotan_map_get(c_out, fx.v_x)[0] { #val(_) -> true, _ -> false }
+        && match st4.builder.first_err { #none -> true, _ -> false };
+
+    ok_fwd && ok_rev
+}
+
+/// Tests `fwd_theta_checkpointed` and `rev_theta_checkpointed` with `max_slots = 4` across online (`#none`),
+/// tiny hint (`#some(1)`), and multi-step hint (`#some(12)`).
+test_ckpt_multi_slot_online_and_hinted() -> bool {
+    sp = span_synthetic();
+    fx = make_ckpt_fixture();
+
+    // Online binomial eviction (`step_hint = #none`, `max_slots = 4`).
+    (so0, rid_o, px_o) = make_ckpt_state(fx.src);
+    (so1, fwdo1) = fwd_record_primal(so0, fwd_state_new(rid_o), fx.v_x, px_o);
+    (so2, fwdo2) = fwd_theta_checkpointed(
+        so1,
+        fwdo1,
+        fx.nid,
+        fx.orig_body,
+        [fx.v_x],
+        [fx.v_out],
+        4,
+        #none,
+        sp,
+    );
+    rcx_o = RevCtx(rev_rid: rid_o, primal_map: fwdo2.local_primals, pb_map: fwdo2.node_pullbacks);
+    bundle_o = rev_ctx_pullback(rcx_o, fx.nid);
+    (so3, co_seed) = cotan_map_add_contrib(cotan_map_new(), so2, rid_o, fx.v_out, #val(px_o), #f64, sp);
+    (so4, co_out) = rev_theta_checkpointed(
+        so3,
+        rcx_o,
+        fx.nid,
+        [fx.v_x],
+        [fx.v_out],
+        bundle_o,
+        4,
+        #f64,
+        1,
+        2,
+        co_seed,
+        sp,
+    );
+    ok_online = match cotan_map_get(co_out, fx.v_x)[0] { #val(_) -> true, _ -> false }
+        && match so4.builder.first_err { #none -> true, _ -> false };
+
+    // Hinted Revolve schedule with `step_hint = #some(1)` (clamps split <= 1) and `#some(12)`.
+    (sh0, rid_h, px_h) = make_ckpt_state(fx.src);
+    (sh1, fwdh1) = fwd_record_primal(sh0, fwd_state_new(rid_h), fx.v_x, px_h);
+    (sh2, _fwdh2) = fwd_theta_checkpointed(
+        sh1,
+        fwdh1,
+        fx.nid,
+        fx.orig_body,
+        [fx.v_x],
+        [fx.v_out],
+        4,
+        #some(1),
+        sp,
+    );
+    (sh3, _fwdh3) = fwd_theta_checkpointed(
+        sh2,
+        fwdh1,
+        fx.nid,
+        fx.orig_body,
+        [fx.v_x],
+        [fx.v_out],
+        4,
+        #some(12),
+        sp,
+    );
+    ok_hinted = match sh3.builder.first_err { #none -> true, _ -> false } && sh3.worklist.len == 4;
+
+    ok_online && ok_hinted
+}
+
+/// Tests single-slot hint fallback and fail-closed out-of-bounds guards across checkpoint helpers.
+test_ckpt_oob_and_single_slot_hint() -> bool {
+    sp = span_synthetic();
+    fx = make_ckpt_fixture();
+
+    // Single-slot hint (`max_slots = 1`, `step_hint = #some(4)`) hits the `else` fallback in
+    // `emit_ckpt_fwd_theta`.
+    (s0, rid, px) = make_ckpt_state(fx.src);
+    (s1, fwd1) = fwd_record_primal(s0, fwd_state_new(rid), fx.v_x, px);
+    (s2, _fwd2) = fwd_theta_checkpointed(
+        s1,
+        fwd1,
+        fx.nid,
+        fx.orig_body,
+        [fx.v_x],
+        [fx.v_out],
+        1,
+        #some(4),
+        sp,
+    );
+    ok_single = match s2.builder.first_err { #none -> true, _ -> false };
+
+    // Invalid destination region exercises `at_or` `#outOfBounds` in `theta_ckpt` and `theta_ckpt_rev`.
+    (sb0, fwdb0) = fwd_record_primal(s0, fwd_state_new(9999), fx.v_x, px);
+    (sb1, fwdb1) = fwd_theta_checkpointed(
+        sb0,
+        fwdb0,
+        fx.nid,
+        fx.orig_body,
+        [fx.v_x],
+        [fx.v_out],
+        2,
+        #some(4),
+        sp,
+    );
+    rcx_b = RevCtx(rev_rid: 9999, primal_map: fwdb1.local_primals, pb_map: fwdb1.node_pullbacks);
+    (sb2, c_seed) = cotan_map_add_contrib(cotan_map_new(), sb1, rid, fx.v_out, #val(px), #f64, sp);
+    (sb3, _c_out) = rev_theta_checkpointed(
+        sb2,
+        rcx_b,
+        fx.nid,
+        [fx.v_x],
+        [fx.v_out],
+        0,
+        2,
+        #f64,
+        1,
+        2,
+        c_seed,
+        sp,
+    );
+
+    // Direct fail-closed calls for `theta_ckpt_branch`, `theta_ckpt_online`, and `theta_ckpt_rev_adv`.
+    (sr0, rev_h) = ensure_revolve_helpers(s0, sp);
+    ckpt_ty: ZirType = #tuple([#int, #f64]);
+    ckpts_ty: ZirType = #array(ckpt_ty);
+    cty = CkptTypes(state_ty: #f64, ckpt_ty:, ckpts_ty:, max_slots: 2, step_hint: #some(4), revolve: rev_h);
+    (sr1, _br_rid) = build_hint_step_branch(
+        sr0,
+        [],
+        [edge_fact_typed(#int), edge_fact_typed(ckpts_ty)],
+        4,
+        cty,
+        sp,
+    );
+    (sr2, _on_v) = emit_online_binomial_update(sr1, 9999, px, px, px, cty, sp);
+    rctx = CkptRevTypes(
+        nid: fx.nid,
+        max_slots: 2,
+        state_ty: #f64,
+        bar_ty: #f64,
+        ckpt_ty:,
+        ckpts_ty:,
+        step_primal_fid: 1,
+        step_vjp_fid: 2,
+        delta_fn: rev_h.delta_fn,
+    );
+    (sr3, _adv_vs) = emit_ckpt_advance_branch(sr2, rid, rctx, [], sp);
+
+    ok_single
+        && match sb3.builder.first_err { #some(_) -> true, _ -> false }
+        && match sr3.builder.first_err { #some(_) -> true, _ -> false }
+}
