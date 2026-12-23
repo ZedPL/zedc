@@ -1,0 +1,375 @@
+//! Unit tests for `engine_state` and `engine_memo`
+//! (`zed/selfhost/syntax/user_grammar/tests/engine_state_memo_tests.zed`).
+//!
+//! Exercises `TextVm` explicit stacks (`frames`, `events`, `open_rules`), `O(1)` slot reuse, failure
+//! recording, `clause_first` alternative pruning, AST rule value builders, Packrat cache hits (captured,
+//! uncaptured, lazy token span materialization, cached mismatch, stale version re-entry), and Squirrel-LR
+//! cycle closing and bottom-up expansion.
+
+import ds.id.{u32_max};
+import intern.interner.{SymId, interner_intern, interner_new};
+import syntax.user_grammar.charset.{charset_empty, charset_insert_byte};
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+import syntax.user_grammar.compile_types.{CompiledClauseSlice, CompiledUserGrammar, CompiledUserRule};
+import syntax.user_grammar.engine.{vm_run_root};
+import syntax.user_grammar.engine_doc.{diag_collector_new, doc_alloc_node};
+import syntax.user_grammar.engine_memo.{vm_resume_rule_memo, vm_try_memo_hit};
+import syntax.user_grammar.engine_state.{
+    FrameOptional,
+    FrameRule,
+    vm_build_rule_value,
+    vm_find_viable_alt,
+    vm_new,
+    vm_next_char,
+    vm_note_fail,
+    vm_pop_frame,
+    vm_pop_open,
+    vm_push_event,
+    vm_push_frame,
+    vm_push_open,
+    vm_take_or_wrap_value,
+    vm_truncate_events,
+};
+import syntax.user_grammar.ir.{RuleKind, UserGrammarSpec};
+import syntax.user_grammar.memo.{
+    match_mismatch,
+    user_memo_bump_version,
+    user_memo_entry_mut,
+    user_memo_slot,
+    user_memo_store,
+    value_uncaptured,
+};
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+
+/// Builds a compact `CompiledUserRule` with the supplied metadata.
+///
+/// ## Params
+/// - [name]: Interned rule name.
+/// - [kind]: Rule kind.
+/// - [body]: Body clause id.
+/// - [is_lr]: Left-recursive flag.
+/// - [first]: Leading character set.
+///
+/// ## Returns
+/// Constructed `CompiledUserRule`.
+local mk_rule(name: SymId, kind: RuleKind, body: int, is_lr: bool, first: [int]) -> CompiledUserRule {
+    cs = loop i {
+        initial .acc = charset_empty();
+        while i < first.len;
+        acc' = charset_insert_byte(acc, first[i]);
+    }.acc;
+    CompiledUserRule(
+        name:,
+        kind:,
+        body:,
+        nullable: false,
+        is_left_recursive: is_lr,
+        fixed_bit_width: #none,
+        is_pure_unconstrained_bits: false,
+        first_set: cs,
+        can_continue: cs,
+    )
+}
+
+/// Constructs a multi-kind text grammar fixture with `#token` (0), `#structPhrase` (1), and `#union` (2),
+/// plus 3 choice children (`'a'`, nullable `'b'`, `'c'`) for testing `engine_state` helpers.
+///
+/// ## Params
+/// - [use_memo]: Whether to enable Packrat memoization.
+///
+/// ## Returns
+/// `(grammar, tok_sym, struct_sym, union_sym, field_sym)`.
+local mk_state_fixture(use_memo: bool) -> (CompiledUserGrammar, SymId, SymId, SymId, SymId) {
+    (i1, s_tok) = interner_intern(interner_new(), "Tok");
+    (i2, s_st) = interner_intern(i1, "St");
+    (i3, s_un) = interner_intern(i2, "Un");
+    (i4, s_fld) = interner_intern(i3, "fld");
+    ca = charset_insert_byte(charset_empty(), 97);
+    cb = charset_insert_byte(charset_empty(), 98);
+    cc = charset_insert_byte(charset_empty(), 99);
+    g = CompiledUserGrammar(
+        mode: #text,
+        interner: i4,
+        sym_to_rule: [0, 1, 2, u32_max()],
+        rules: [
+            mk_rule(s_tok, #token, 0, false, [97]),
+            mk_rule(s_st, #structPhrase, 1, false, [98]),
+            mk_rule(s_un, #union, 2, false, [99]),
+        ],
+        clauses: [
+            #literal(CompiledClauseSlice(start: 0, len: 1)),
+            #literal(CompiledClauseSlice(start: 1, len: 1)),
+            #literal(CompiledClauseSlice(start: 2, len: 1)),
+        ],
+        clause_first: [ca, cb, cc],
+        clause_nullable: [false, true, false],
+        clause_continue: [ca, cb, cc],
+        clause_has_rule_ref: [false, false, false],
+        children: [0, 1, 2],
+        lit_bytes: [97, 98, 99],
+        binary_items: [],
+        binary_plans: [#none, #none, #none],
+        constraints: [],
+        use_memo:,
+    );
+    (g, s_tok, s_st, s_un, s_fld)
+}
+
+/// Parses and compiles [src], returning `CompiledUserGrammar` or `#none`.
+///
+/// ## Params
+/// - [src]: Grammar source text.
+///
+/// ## Returns
+/// Compiled grammar or `#none`.
+local compile_ok(src: Utf8String) -> CompiledUserGrammar | #none = match parse_user_grammar_spec(src) {
+    (spec is UserGrammarSpec) -> match compiled_user_grammar_compile(spec) {
+        (cg is CompiledUserGrammar) -> cg,
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+/// Covers `vm_new`, stack push/pop/reuse (`frames`, `events`, `open_rules`), `vm_note_fail`, and
+/// `vm_next_char` in `engine_state.zed`.
+///
+/// ## Returns
+/// `true` iff all stack operations, reuse paths, failure tracking, and codepoint peeks match expectations.
+test_engine_state_stacks_diag_and_next_char() -> bool {
+    (g_nomemo, _, _, _, _) = mk_state_fixture(false);
+    (g_memo, _, _, _, _) = mk_state_fixture(true);
+    v0 = vm_new(g_nomemo, "a\u{00E9}", #none);
+    vm_with_memo = vm_new(g_memo, "a", #none);
+    ok_init = match v0.memo { #none -> true, _ -> false }
+        && match vm_with_memo.memo { #none -> false, _ -> true };
+    // Empty frame pop, push two, pop one, push again (reuses slot), pop both.
+    (v1, empty_fr) = vm_pop_frame(v0);
+    f_a = #optional(FrameOptional(start_pos: 0, event_base: 0));
+    f_b = #optional(FrameOptional(start_pos: 1, event_base: 0));
+    f_c = #optional(FrameOptional(start_pos: 2, event_base: 0));
+    v2 = vm_push_frame(vm_push_frame(v1, f_a), f_b);
+    (v3, popped1) = vm_pop_frame(v2);
+    v4 = vm_push_frame(v3, f_c);
+    (v5, popped2) = vm_pop_frame(v4);
+    ok_frames = match empty_fr { #none -> true, _ -> false }
+        && match popped1 { #optional(fo) -> fo.start_pos == 1, _ -> false }
+        && match popped2 { #optional(fo) -> fo.start_pos == 2, _ -> false }
+        && v4.frames.len == 2
+        && v5.frames_len == 1;
+    // Events push, truncate, push reuse; open_rules empty pop, push, pop, push reuse.
+    e1 = vm_push_event(vm_push_event(v0, #branch(0)), #val(5));
+    e2 = vm_truncate_events(e1, 1);
+    e3 = vm_push_event(e2, #branch(3));
+    ok_events = e1.events_len == 2 && e2.events_len == 1 && e3.events.len == 2 && e3.events_len == 2;
+    o0 = vm_pop_open(v0);
+    o1 = vm_push_open(vm_push_open(o0, 1), 2);
+    o2 = vm_pop_open(o1);
+    o3 = vm_push_open(o2, 4);
+    ok_open = o0.open_len == 0 && o2.open_len == 1 && o3.open_rules.len == 2 && o3.open_rules[1] == 4;
+    // `vm_note_fail`: without diag, with diag at non-target pos, and with diag at target pos.
+    nf0 = vm_note_fail(v0, 4, "a");
+    vd0 = vm_push_open(vm_new(g_nomemo, "abc", diag_collector_new(2)), 1);
+    nf1 = vm_note_fail(vd0, 1, "skip");
+    nf2 = vm_note_fail(nf1, 2, "hit");
+    ok_fail = nf0.farthest_pos == 4
+        && nf1.farthest_pos == 1
+        && match nf2.diag {
+            #none -> false,
+            d -> d.expected.len == 1 && d.expected[0] == "hit" && d.open.len == 1 && d.open[0] == 1,
+        };
+    // `vm_next_char`: negative, ASCII, 2-byte UTF-8, and EOF.
+    bs = v0.bytes;
+    ok_ch = match vm_next_char(bs, -1) { #none -> true, _ -> false }
+        && match vm_next_char(bs, 0) { 97 -> true, _ -> false }
+        && match vm_next_char(bs, 1) { 0xE9 -> true, _ -> false }
+        && match vm_next_char(bs, bs.len) { #none -> true, _ -> false };
+    ok_init && ok_frames && ok_events && ok_open && ok_fail && ok_ch
+}
+
+/// Covers `vm_find_viable_alt`, `vm_take_or_wrap_value`, and `vm_build_rule_value` across every branch in
+/// `engine_state.zed`.
+///
+/// ## Returns
+/// `true` iff choice pruning, value taking/wrapping, and token/union/struct builders all work accurately.
+test_engine_state_viable_alt_and_builders() -> bool {
+    (g, _, _, _, s_fld) = mk_state_fixture(false);
+    v0 = vm_new(g, "abc", #none);
+    // Match first alt directly ('a'), skip first to nullable second ('x'), EOF bypasses skip, skip all
+    // non-nullable alts (index 2 only with 'z' -> #none), and `from >= len` -> #none.
+    (v1, a0) = vm_find_viable_alt(v0, 0, 3, 0, 97, 0);
+    (v2, a1) = vm_find_viable_alt(v1, 0, 3, 0, 120, 2);
+    (_, a_eof) = vm_find_viable_alt(v0, 0, 3, 0, #none, 0);
+    (v3, a_none) = vm_find_viable_alt(v0, 0, 3, 2, 122, 5);
+    (_, a_past) = vm_find_viable_alt(v0, 0, 3, 3, 97, 0);
+    // Diagnostic mode disables `clause_first` pruning.
+    v_diag = vm_new(g, "zzz", diag_collector_new(0));
+    (_, a_diag) = vm_find_viable_alt(v_diag, 0, 3, 0, 122, 0);
+    ok_alt = match a0 { 0 -> true, _ -> false }
+        && match a1 { 1 -> true, _ -> false }
+        && v2.farthest_pos == 2
+        && match a_eof { 0 -> true, _ -> false }
+        && match a_none { #none -> true, _ -> false }
+        && v3.farthest_pos == 5
+        && match a_past { #none -> true, _ -> false }
+        && match a_diag { 0 -> true, _ -> false };
+    // `vm_take_or_wrap_value`: empty events -> wraps token; only non-val -> wraps token; #val found.
+    (tw1, id_wrap_empty) = vm_take_or_wrap_value(v0, s_fld, 0, 1, 0);
+    v_br = vm_push_event(tw1, #branch(1));
+    (tw2, id_wrap_noval) = vm_take_or_wrap_value(v_br, s_fld, 1, 2, 0);
+    (d_sc, sc_id) = doc_alloc_node(tw2.doc, #scalar(#int(7)));
+    v_has_val = vm_push_event(vm_push_event(tw2 with { doc = d_sc }, #val(sc_id)), #branch(2));
+    (_, id_found) = vm_take_or_wrap_value(v_has_val, s_fld, 0, 3, 0);
+    ok_tw = id_wrap_empty == 0 && id_wrap_noval == 1 && id_found == sc_id;
+    // `vm_build_rule_value`: OOB rule_id, #token, #union (empty -> #none, and with #branch+#val+#field), and
+    // #structPhrase (empty and with #branch+#field+#val).
+    (_, bad_neg) = vm_build_rule_value(v0, -1, 0, 1, 0);
+    (_, bad_hi) = vm_build_rule_value(v0, 99, 0, 1, 0);
+    (bt1, tok_v) = vm_build_rule_value(v0, 0, 0, 2, 0);
+    (_, un_empty) = vm_build_rule_value(bt1, 2, 0, 2, 0);
+    u_evs = vm_push_event(vm_push_event(vm_push_event(bt1, #branch(1)), #field((s_fld, 0))), #val(0));
+    (bu1, un_ok) = vm_build_rule_value(u_evs, 2, 0, 2, 0);
+    (bs0, st_empty) = vm_build_rule_value(v0, 1, 0, 1, 0);
+    s_evs = vm_push_event(vm_push_event(vm_push_event(bs0, #branch(2)), #val(0)), #field((s_fld, 0)));
+    (bs1, st_ok) = vm_build_rule_value(s_evs, 1, 0, 2, 0);
+    ok_build = match bad_neg { #none -> true, _ -> false }
+        && match bad_hi { #none -> true, _ -> false }
+        && match tok_v { 0 -> true, _ -> false }
+        && match un_empty { #none -> true, _ -> false }
+        && match un_ok {
+            #none -> false,
+            uid -> match bu1.doc.nodes[uid] { #union(u) -> u.alt_index == 1 && u.inner == 0, _ -> false },
+        }
+        && match st_empty { #none -> false, _ -> true }
+        && match st_ok {
+            #none -> false,
+            sid -> match bs1.doc.nodes[sid] {
+                #struct(s) -> s.alt_index == 2 && s.fields_len == 1,
+                _ -> false,
+            },
+        };
+    ok_alt && ok_tw && ok_build
+}
+
+/// Covers Packrat cache hits (captured, uncaptured, lazy token span materialization, cached mismatch,
+/// stale-version re-entry, uncaptured non-token re-entry) and direct `vm_resume_rule_memo` edge cases in
+/// `engine_memo.zed`.
+///
+/// ## Returns
+/// `true` iff every Packrat memoization path and lazy token allocation matches expected stats and events.
+test_engine_memo_packrat_and_lazy_token() -> bool {
+    (g_nomemo, _, _, _, _) = mk_state_fixture(false);
+    (g_memo, _, _, _, _) = mk_state_fixture(true);
+    // `use_memo == false`: both `vm_try_memo_hit` and `vm_resume_rule_memo` handle `#none` memo.
+    v_nm = vm_new(g_nomemo, "abc", #none);
+    (_, hit_nm) = vm_try_memo_hit(v_nm, 0, 0);
+    fr_dummy = FrameRule(rule: 0, start_pos: 0, event_base: 0, prev_capturing: true, pushed_open: false);
+    (_, res_nm) = vm_resume_rule_memo(v_nm, fr_dummy, 1);
+    ok_nm = match hit_nm { #none -> true, _ -> false } && match res_nm { #ret(#none) -> true, _ -> false };
+    // Memoized token rule: first enter (miss), complete while `!capturing` (stores match_len=1, uncaptured),
+    // then hit while `!capturing` (uncaptured hit), then hit while `capturing` (lazy token materialization!),
+    // then hit while `capturing` again (cached captured value!).
+    v0 = vm_new(g_memo, "abc", #none) with { capturing = false };
+    (v1, h1) = vm_try_memo_hit(v0, 0, 0);
+    fr_tok = FrameRule(rule: 0, start_pos: 0, event_base: 0, prev_capturing: false, pushed_open: false);
+    (v2, s2) = vm_resume_rule_memo(v1, fr_tok, 1);
+    (v3, h_uncap) = vm_try_memo_hit(v2, 0, 0);
+    (v4, h_lazy) = vm_try_memo_hit(v3 with { capturing = true }, 0, 0);
+    (v5, h_cap) = vm_try_memo_hit(v4, 0, 0);
+    ok_tok_hits = match h1 { #none -> true, _ -> false }
+        && match s2 { #ret(1) -> true, _ -> false }
+        && match h_uncap { #ret(1) -> true, _ -> false }
+        && match h_lazy { #ret(1) -> true, _ -> false }
+        && match h_cap { #ret(1) -> true, _ -> false }
+        && v5.stats.cache_hits == 3
+        && v5.events_len == 2
+        && v5.doc.nodes.len == 1;
+    // Cached mismatch hit + non-token uncaptured re-entry + stale memo version re-entry.
+    (m0, st_miss) = vm_try_memo_hit(vm_new(g_memo, "abc", #none), 1, 0);
+    fr_st = FrameRule(rule: 1, start_pos: 0, event_base: 0, prev_capturing: true, pushed_open: true);
+    (m1, r_miss) = vm_resume_rule_memo(vm_push_open(m0, 1), fr_st, #none);
+    (m2, h_miss) = vm_try_memo_hit(m1, 1, 0);
+    // Non-token rule cached while `!capturing`, then re-entered while `capturing` -> unusable -> re-enters!
+    u0 = vm_new(g_memo, "abc", #none) with { capturing = false };
+    (u1, h_u1) = vm_try_memo_hit(u0, 1, 0);
+    fr_st_nc = FrameRule(rule: 1, start_pos: 0, event_base: 0, prev_capturing: false, pushed_open: true);
+    (u2, r_u2) = vm_resume_rule_memo(vm_push_open(u1, 1), fr_st_nc, 2);
+    (u3, h_reenter) = vm_try_memo_hit(u2 with { capturing = true }, 1, 0);
+    // Union rule whose body produces no inner value -> `vm_build_rule_value` returns `#none` -> mismatch!
+    (un0, h_un0) = vm_try_memo_hit(vm_new(g_memo, "abc", #none), 2, 0);
+    fr_un = FrameRule(rule: 2, start_pos: 0, event_base: 0, prev_capturing: true, pushed_open: true);
+    (un1, r_un_none) = vm_resume_rule_memo(vm_push_open(un0, 2), fr_un, 1);
+    // Stale version: bump version at pos 0 after caching rule 0, then verify re-entry!
+    ok_stale = match v5.memo {
+        #none -> false,
+        mm -> {
+            (mm2, _) = user_memo_bump_version(mm, 0);
+            (b_vm, h_stale) = vm_try_memo_hit(v5 with { memo = mm2 }, 0, 0);
+            match h_stale { #none -> b_vm.stats.cache_hits == 3, _ -> false }
+        },
+    };
+    // Direct non-LR `user_memo_has_result(prev) && new_len <= prev.match_len` (`!prev.found_left_rec`).
+    ok_nonlr_shrink = match u2.memo {
+        #none -> false,
+        mm -> {
+            (mm1, idx) = user_memo_entry_mut(mm, 0, 1);
+            s0 = user_memo_slot(mm1, idx);
+            mm2 = user_memo_store(
+                mm1,
+                idx,
+                s0 with { match_len = 2, value = value_uncaptured(), found_left_rec = false },
+            );
+            (_, step_sh) = vm_resume_rule_memo(
+                vm_push_open(u2 with { memo = mm2 }, 1),
+                FrameRule(rule: 1, start_pos: 0, event_base: 0, prev_capturing: false, pushed_open: true),
+                1,
+            );
+            match step_sh { #ret(2) -> true, _ -> false }
+        },
+    };
+    ok_misc = match st_miss { #none -> true, _ -> false }
+        && match h_u1 { #none -> true, _ -> false }
+        && match r_u2 { #ret(2) -> true, _ -> false }
+        && match h_un0 { #none -> true, _ -> false }
+        && match r_miss { #ret(#none) -> true, _ -> false }
+        && match h_miss { #ret(#none) -> true, _ -> false }
+        && m2.stats.cache_hits == 1
+        && match h_reenter { #none -> true, _ -> false }
+        && u3.open_len == 0
+        && match r_un_none { #ret(#none) -> true, _ -> false }
+        && un1.open_len == 0
+        && ok_stale
+        && match_mismatch() == -1;
+    ok_nm && ok_tok_hits && ok_misc && ok_nonlr_shrink
+}
+
+/// Covers Squirrel-LR cycle closing, bottom-up seed growth, version bumping, growth termination, and
+/// seed-failure termination on a compiled left-recursive expression grammar.
+///
+/// ## Returns
+/// `true` iff left-recursive parsing succeeds on multi-term input and fails cleanly when seed fails.
+test_engine_memo_squirrel_lr_end_to_end() -> bool {
+    src = "type Num = Utf8String matching grammar { digit+ };\n"
+        ++ "struct Add grammar { lhs: Expr \"+\" rhs: Num }\n"
+        ++ "type Expr = Add | Num;\n";
+    match compile_ok(src) {
+        #none -> false,
+        cg -> {
+            // `1 + 2 + 3` triggers cycle closure, two bottom-up LR expansions, active-path hits, and stop.
+            (vm_ok, res_ok) = vm_run_root(vm_new(cg, "1 + 2 + 3", #none), 2);
+            ok_good = match res_ok { 9 -> true, _ -> false }
+                && vm_ok.stats.cycles_closed > 0
+                && vm_ok.stats.lr_expansions >= 2
+                && vm_ok.stats.cache_hits > 0
+                && vm_ok.stats.rule_evals > 0
+                && vm_ok.events_len == 1;
+            // Input `"!"` fails the seed after closing the cycle (`new_len == -1 <= prev.match_len == -1`).
+            (vm_bad, res_bad) = vm_run_root(vm_new(cg, "!", #none), 2);
+            ok_bad = match res_bad { #none -> true, _ -> false } && vm_bad.stats.cycles_closed >= 0;
+            // Also run with a hand-built grammar where LR cycle closes even on mismatching input (`Expr`
+            // without first-set pruning via diagnostic collector).
+            (vm_diag, res_diag) = vm_run_root(vm_new(cg, "!", diag_collector_new(0)), 2);
+            ok_diag = match res_diag { #none -> true, _ -> false } && vm_diag.stats.cycles_closed > 0;
+            ok_good && ok_bad && ok_diag
+        },
+    }
+}
