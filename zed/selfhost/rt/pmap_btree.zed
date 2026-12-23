@@ -1,0 +1,440 @@
+//! Cache-line-friendly radix-16 persistent B-Tree ordered map (`PMapBTree`, `B = 8`, up to `16` keys/node)
+//! (`zed/selfhost/rt/pmap_btree.zed`, Rattle §1.6).
+//!
+//! Pure self-contained module (`PortCaps = []`). Stores radix-16 nodes in a flat append-only `[BTreeNode]`
+//! arena using path-copying on every `insert` and `remove` so historical snapshots remain 100% intact and
+//! untouched subtrees are structurally shared by identical node ID. Supports PostgreSQL-style asymmetric
+//! right-edge splitting (`14/2` on monotonic inserts), Graefe `$O(N)` right-edge bulk loading
+//! (`pmap_btree_from_sorted`), `$O(\log_{16} N)` lookup/insert/remove with full underflow rebalancing,
+//! iterative ordered range scans, and `$O(|A| + |B|)` sorted merge.
+
+/// Radix-16 B-Tree geometry constants (`B = 8`, `16` keys/node, symmetric `8/8` and asymmetric `14/2` split).
+local BT_K = { #b -> 8, #maxK -> 16, #minK -> 7, #symSplit -> 8, #asymSplit -> 14, #none -> -1 };
+
+/// Ordered `(key, value)` entry stored contiguously inside a cache-line-packed [BTreeNode].
+local type KV = (int, int);
+
+/// Arena array alias for compact node-table helper signatures.
+local type Nodes = [BTreeNode];
+
+/// Single cache-line-packed radix-16 node (`kv.len <= 16`; internal nodes have `ch.len == kv.len + 1`).
+struct BTreeNode { is_leaf: bool, kv: [KV], ch: [int] }
+
+/// Persistent radix-16 B-Tree ordered map backed by a structurally shared `[BTreeNode]` arena.
+struct PMapBTree { nodes: Nodes, root: int, len: int, height: int }
+
+/// Root-to-target descent result (`path` holds `(ancestor_nid, child_slot)` pairs) shared by insert/remove.
+local struct WalkRes { cur: int, found: bool, slot: int, path: [KV], re: bool }
+
+/// Constructs a leaf [BTreeNode] holding [kv].
+local lf(kv: [KV]) -> BTreeNode = BTreeNode(is_leaf: true, kv:, ch: []);
+
+/// Constructs an internal [BTreeNode] holding [kv] and child links [ch].
+local ind(kv: [KV], ch: [int]) -> BTreeNode = BTreeNode(is_leaf: false, kv:, ch:);
+
+/// Bounds-safe read of integer array [xs] at [i], returning `0` on OOB.
+local gi(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+/// Bounds-safe `RC == 1` in-place update of integer array [xs] at [i].
+local si(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel [];
+
+/// Bounds-safe read of entry array [xs] at [i], returning `(0, 0)` on OOB.
+local gp(xs: [KV], i: int) -> KV = xs[i] else #outOfBounds -> @sentinel ((0, 0));
+
+/// Bounds-safe `RC == 1` in-place update of entry array [xs] at [i].
+local set_p(xs: [KV], i: int, v: KV) -> [KV] = xs.set(i, v) else #outOfBounds -> @sentinel [];
+
+/// Bounds-safe read of arena [ns] at node ID [nid], returning an empty leaf on OOB.
+local gn(ns: Nodes, nid: int) -> BTreeNode = ns[nid] else #outOfBounds -> @sentinel lf([]);
+
+/// Bounds-safe `RC == 1` in-place update of arena [ns] at node ID [nid].
+local sn(ns: Nodes, nid: int, n: BTreeNode) -> Nodes = ns.set(nid, n) else #outOfBounds -> @sentinel [];
+
+/// Tail-recursively appends `xs[i..<hi]` onto [out].
+local sli_go(xs: [int], i: int, hi: int, out: [int]) -> [int] = if i >= hi { out } else {
+    sli_go(xs, i + 1, hi, out.push(gi(xs, i)))
+};
+
+/// Slices integer array `xs[lo..<hi]`.
+local sli(xs: [int], lo: int, hi: int) -> [int] = sli_go(xs, lo, hi, []);
+
+/// Tail-recursively appends entry slice `xs[i..<hi]` onto [out].
+local slp_go(xs: [KV], i: int, hi: int, out: [KV]) -> [KV] = if i >= hi { out } else {
+    slp_go(xs, i + 1, hi, out.push(gp(xs, i)))
+};
+
+/// Slices entry array `xs[lo..<hi]`.
+local slp(xs: [KV], lo: int, hi: int) -> [KV] = slp_go(xs, lo, hi, []);
+
+/// Inserts [v] at [idx] in small (`<= 17`-element) child-link array [xs].
+local ins_i(xs: [int], idx: int, v: int) -> [int] = sli(xs, 0, idx).push(v) ++ sli(xs, idx, xs.len);
+
+/// Removes element at [idx] from small child-link array [xs].
+local rem_i(xs: [int], idx: int) -> [int] = sli(xs, 0, idx) ++ sli(xs, idx + 1, xs.len);
+
+/// Inserts [v] at [idx] in small (`<= 16`-element) entry array [xs].
+local ins_p(xs: [KV], idx: int, v: KV) -> [KV] = slp(xs, 0, idx).push(v) ++ slp(xs, idx, xs.len);
+
+/// Removes element at [idx] from small entry array [xs].
+local rem_p(xs: [KV], idx: int) -> [KV] = slp(xs, 0, idx) ++ slp(xs, idx + 1, xs.len);
+
+/// Binary-searches sorted `kv[lo..<hi]` for [key], returning `(true, idx)` on hit or `(false, slot)` on miss.
+local node_search_go(kv: [KV], key: int, lo: int, hi: int) -> (bool, int) = if lo >= hi { (false, lo) } else {
+    mid = (lo + hi) div 2;
+    (mk, _) = gp(kv, mid);
+    if mk == key { (true, mid) } else if mk < key { node_search_go(kv, key, mid + 1, hi) } else {
+        node_search_go(kv, key, lo, mid)
+    }
+};
+
+/// Descends from [cur] toward [key], threading ancestor `(nid, child_slot)` [path] and right-edge flag [re].
+local descend_go(ns: Nodes, cur: int, key: int, path: [KV], re: bool) -> WalkRes {
+    nd = gn(ns, cur);
+    (hit, idx) = node_search_go(nd.kv, key, 0, nd.kv.len);
+    next_re = re && !hit && idx == nd.kv.len;
+    if hit || nd.is_leaf { WalkRes(cur:, found: hit, slot: idx, path:, re: next_re) } else {
+        descend_go(ns, gi(nd.ch, idx), key, path.push((cur, idx)), next_re)
+    }
+}
+
+// --- 1. Constructors, Accessors, Lookup & Structural-Sharing Diagnostics ---
+
+/// Creates a new empty radix-16 [PMapBTree].
+pmap_btree_new() -> PMapBTree = PMapBTree(nodes: [], root: BT_K[#none], len: 0, height: 0);
+
+/// Returns the number of live `(key, value)` entries in [t].
+pmap_btree_len(t: PMapBTree) -> int = t.len;
+
+/// Returns `true` iff [t] contains zero entries.
+pmap_btree_is_empty(t: PMapBTree) -> bool = t.len == 0;
+
+/// Returns the current height of [t] (`0` when empty, `1` for a single leaf root).
+pmap_btree_height(t: PMapBTree) -> int = t.height;
+
+/// Searches subtree rooted at [cur] for [key], returning its value or `#none`.
+local get_go(ns: Nodes, cur: int, key: int) -> int | #none {
+    nd = gn(ns, cur);
+    (hit, idx) = node_search_go(nd.kv, key, 0, nd.kv.len);
+    if hit {
+        (_, v) = gp(nd.kv, idx);
+        v
+    } else if nd.is_leaf { #none } else { get_go(ns, gi(nd.ch, idx), key) }
+}
+
+/// Looks up [key] in [t] via radix-16 binary search, returning its value or `#none`.
+pmap_btree_get(t: PMapBTree, key: int) -> int | #none = if t.root < 0 { #none } else {
+    get_go(t.nodes, t.root, key)
+};
+
+/// Returns `true` iff [key] is present in [t].
+pmap_btree_contains(t: PMapBTree, key: int) -> bool = !(pmap_btree_get(t, key) is #none);
+
+/// Traverses arena stack [stk] recording every reachable node ID in [m].
+local reach_go(ns: Nodes, stk: [int], m: Map(int, int)) -> Map(int, int) = if stk.len <= 0 { m } else {
+    top_i = stk.len - 1;
+    top = gi(stk, top_i);
+    stk0 = sli(stk, 0, top_i);
+    nd = gn(ns, top);
+    reach_go(ns, if nd.is_leaf then stk0 else stk0 ++ nd.ch, m.set(top, 1))
+};
+
+/// Collects all arena node IDs reachable from `t.root` into a presence map (`nid -> 1`).
+local reachable_map(t: PMapBTree) -> Map(int, int) = if t.root < 0 { Map() } else {
+    reach_go(t.nodes, [t.root], Map())
+};
+
+/// Counts live reachable nodes in [t] (diagnostic for asymmetric-split and bulk-load packing density).
+pmap_btree_node_count(t: PMapBTree) -> int = reachable_map(t).len;
+
+/// Counts node IDs reachable from [stk] in [ns] that also appear in [ra].
+local shared_go(ns: Nodes, ra: Map(int, int), stk: [int], sh: int) -> int = if stk.len <= 0 { sh } else {
+    top_i = stk.len - 1;
+    top = gi(stk, top_i);
+    stk0 = sli(stk, 0, top_i);
+    sh1 = if ra.contains(top) then sh + 1 else sh;
+    nd = gn(ns, top);
+    shared_go(ns, ra, if nd.is_leaf then stk0 else stk0 ++ nd.ch, sh1)
+};
+
+/// Counts exact arena node IDs structurally shared between two persistent versions [a] and [b].
+pmap_btree_shared_nodes(a: PMapBTree, b: PMapBTree) -> int = if a.root < 0 || b.root < 0 { 0 } else {
+    shared_go(b.nodes, reachable_map(a), [b.root], 0)
+};
+
+// --- 2. Persistent Path-Copying Insert with Asymmetric Right-Edge Split ---
+
+/// Splits an overfull 17-entry [nd] at [s_idx], returning `(left, separator_kv, right)`.
+local split_node(nd: BTreeNode, s_idx: int) -> (BTreeNode, KV, BTreeNode) {
+    lk = slp(nd.kv, 0, s_idx);
+    rk = slp(nd.kv, s_idx + 1, nd.kv.len);
+    sep = gp(nd.kv, s_idx);
+    if nd.is_leaf { (lf(lk), sep, lf(rk)) } else {
+        (ind(lk, sli(nd.ch, 0, s_idx + 1)), sep, ind(rk, sli(nd.ch, s_idx + 1, nd.ch.len)))
+    }
+}
+
+/// Path-copies bottom-up along `path[0..=d]`, splitting overfull 17-entry nodes at [s_idx].
+local rebuild_go(ns: Nodes, cur: BTreeNode, path: [KV], d: int, h: int, s_idx: int) -> (
+    Nodes,
+    int,
+    int,
+) = if cur.kv.len <= BT_K[#maxK] {
+    cid = ns.len;
+    ns1 = ns.push(cur);
+    if d < 0 { (ns1, cid, h) } else {
+        (pnid, sl) = gp(path, d);
+        p = gn(ns1, pnid);
+        rebuild_go(ns1, ind(p.kv, si(p.ch, sl, cid)), path, d - 1, h, s_idx)
+    }
+} else {
+    (ln, sep, rn) = split_node(cur, s_idx);
+    lid = ns.len;
+    if d < 0 { (ns.push(ln).push(rn).push(ind([sep], [lid, lid + 1])), lid + 2, h + 1) } else {
+        (pnid, sl) = gp(path, d);
+        p = gn(ns, pnid);
+        p1 = ind(ins_p(p.kv, sl, sep), ins_i(si(p.ch, sl, lid), sl + 1, lid + 1));
+        rebuild_go(ns.push(ln).push(rn), p1, path, d - 1, h, s_idx)
+    }
+};
+
+/// Rebuilds the modified spine bottom-up via append-only path-copying (`14/2` asymmetric split when [re] is
+/// `true`, else `8/8` symmetric split).
+local rebuild_up(ns0: Nodes, st: BTreeNode, path: [KV], h: int, re: bool) -> (Nodes, int, int) {
+    s_idx = if re then BT_K[#asymSplit] else BT_K[#symSplit];
+    rebuild_go(ns0, st, path, path.len - 1, h, s_idx)
+}
+
+/// Inserts `(key, value)` persistently into [t], returning `(next_tree, prev_value)`.
+///
+/// Copies only the `O(log_16 N)` spine nodes so [t] stays intact and shares all untouched subtrees.
+pmap_btree_insert(t: PMapBTree, key: int, value: int) -> (PMapBTree, int | #none) = if t.root < 0 {
+    (PMapBTree(nodes: [lf([(key, value)])], root: 0, len: 1, height: 1), #none)
+} else {
+    w = descend_go(t.nodes, t.root, key, [], true);
+    tgt = gn(t.nodes, w.cur);
+    if w.found {
+        (_, prev) = gp(tgt.kv, w.slot);
+        upd = tgt with { kv = set_p(tgt.kv, w.slot, (key, value)) };
+        (ns2, r2, h2) = rebuild_up(t.nodes, upd, w.path, t.height, false);
+        (PMapBTree(nodes: ns2, root: r2, len: t.len, height: h2), prev)
+    } else {
+        nl = lf(ins_p(tgt.kv, w.slot, (key, value)));
+        (ns2, r2, h2) = rebuild_up(t.nodes, nl, w.path, t.height, w.re);
+        (PMapBTree(nodes: ns2, root: r2, len: t.len + 1, height: h2), #none)
+    }
+};
+
+// --- 3. Persistent Path-Copying Remove with Full Underflow Rebalancing ---
+
+/// Rotates one entry from [left] through [sep] into underflowed [cur].
+local borrow_left(left: BTreeNode, cur: BTreeNode, sep: KV) -> (BTreeNode, BTreeNode, KV) {
+    last = left.kv.len - 1;
+    lk = slp(left.kv, 0, last);
+    ck = ins_p(cur.kv, 0, sep);
+    up = gp(left.kv, last);
+    if cur.is_leaf { (lf(lk), lf(ck), up) } else {
+        lc = left.ch.len - 1;
+        (ind(lk, sli(left.ch, 0, lc)), ind(ck, ins_i(cur.ch, 0, gi(left.ch, lc))), up)
+    }
+}
+
+/// Rotates one entry from [right] through [sep] into underflowed [cur].
+local borrow_right(cur: BTreeNode, right: BTreeNode, sep: KV) -> (BTreeNode, BTreeNode, KV) {
+    ck = cur.kv.push(sep);
+    rk = rem_p(right.kv, 0);
+    up = gp(right.kv, 0);
+    if cur.is_leaf { (lf(ck), lf(rk), up) } else {
+        (ind(ck, cur.ch.push(gi(right.ch, 0))), ind(rk, rem_i(right.ch, 0)), up)
+    }
+}
+
+/// Merges [left], [sep], and [right] into one radix-16 node (`<= 14 <= 16` entries).
+local merge_nodes(left: BTreeNode, sep: KV, right: BTreeNode) -> BTreeNode {
+    mkv = left.kv.push(sep) ++ right.kv;
+    if left.is_leaf then lf(mkv) else ind(mkv, left.ch ++ right.ch)
+}
+
+/// Rebalances and path-copies bottom-up along `path[0..=d]`, applying successor patch `pt = (hd, hsl, skv)`.
+local rebalance_go(ns: Nodes, cur: BTreeNode, path: [KV], d: int, pt: (int, int, KV)) -> (
+    Nodes,
+    BTreeNode,
+) = if d < 0 { (ns, cur) } else {
+    (hd, hsl, skv) = pt;
+    (pnid, sl) = gp(path, d);
+    p0 = gn(ns, pnid);
+    p = if d == hd then ind(set_p(p0.kv, hsl, skv), p0.ch) else p0;
+    if cur.kv.len >= BT_K[#minK] {
+        cid = ns.len;
+        rebalance_go(ns.push(cur), ind(p.kv, si(p.ch, sl, cid)), path, d - 1, pt)
+    } else {
+        can_l = sl > 0 && gn(ns, gi(p.ch, sl - 1)).kv.len > BT_K[#minK];
+        can_r = sl < p.kv.len && gn(ns, gi(p.ch, sl + 1)).kv.len > BT_K[#minK];
+        if can_l {
+            (nl, nc, up) = borrow_left(gn(ns, gi(p.ch, sl - 1)), cur, gp(p.kv, sl - 1));
+            lid = ns.len;
+            p1 = ind(set_p(p.kv, sl - 1, up), si(si(p.ch, sl - 1, lid), sl, lid + 1));
+            rebalance_go(ns.push(nl).push(nc), p1, path, d - 1, pt)
+        } else if can_r {
+            (nc, nr, up) = borrow_right(cur, gn(ns, gi(p.ch, sl + 1)), gp(p.kv, sl));
+            cid = ns.len;
+            p1 = ind(set_p(p.kv, sl, up), si(si(p.ch, sl, cid), sl + 1, cid + 1));
+            rebalance_go(ns.push(nc).push(nr), p1, path, d - 1, pt)
+        } else {
+            ls = if sl > 0 then sl - 1 else 0;
+            mg = if sl > 0 { merge_nodes(gn(ns, gi(p.ch, ls)), gp(p.kv, ls), cur) } else {
+                merge_nodes(cur, gp(p.kv, 0), gn(ns, gi(p.ch, 1)))
+            };
+            mid = ns.len;
+            p1 = ind(rem_p(p.kv, ls), si(rem_i(p.ch, ls + 1), ls, mid));
+            rebalance_go(ns.push(mg), p1, path, d - 1, pt)
+        }
+    }
+};
+
+/// Descends leftmost links from [cid] to the in-order successor leaf, extending ancestor path [fp].
+local find_succ_leaf(ns: Nodes, cid: int, fp: [KV]) -> (int, [KV]) {
+    nd = gn(ns, cid);
+    if nd.is_leaf { (cid, fp) } else { find_succ_leaf(ns, gi(nd.ch, 0), fp.push((cid, 0))) }
+}
+
+/// Removes [key] persistently from [t] with full underflow rebalancing and root collapse.
+pmap_btree_remove(t: PMapBTree, key: int) -> (PMapBTree, int | #none) = if t.root < 0 { (t, #none) } else {
+    w = descend_go(t.nodes, t.root, key, [], true);
+    if !w.found { (t, #none) } else {
+        hit_n = gn(t.nodes, w.cur);
+        (_, rem_v) = gp(hit_n.kv, w.slot);
+        (start_n, fpath, hit_d, succ_kv) = if hit_n.is_leaf {
+            (lf(rem_p(hit_n.kv, w.slot)), w.path, BT_K[#none], (0, 0))
+        } else {
+            (sid, fp) = find_succ_leaf(t.nodes, gi(hit_n.ch, w.slot + 1), w.path.push((w.cur, w.slot + 1)));
+            sn0 = gn(t.nodes, sid);
+            (lf(rem_p(sn0.kv, 0)), fp, w.path.len, gp(sn0.kv, 0))
+        };
+        (ns2, rn) = rebalance_go(t.nodes, start_n, fpath, fpath.len - 1, (hit_d, w.slot, succ_kv));
+        next_t = if rn.kv.len == 0 {
+            if rn.is_leaf { pmap_btree_new() } else {
+                PMapBTree(nodes: ns2, root: gi(rn.ch, 0), len: t.len - 1, height: t.height - 1)
+            }
+        } else {
+            rid = ns2.len;
+            PMapBTree(nodes: ns2.push(rn), root: rid, len: t.len - 1, height: t.height)
+        };
+        (next_t, rem_v)
+    }
+};
+
+// --- 4. Iterative Range Scan, Canonical Entries, Right-Edge Bulk Load & Merge ---
+
+/// Pushes the left spine `(nid, 0)` from [cur] onto cursor stack [stk].
+local push_left(nodes: Nodes, cur: int, stk: [KV]) -> [KV] {
+    nd = gn(nodes, cur);
+    stk1 = stk.push((cur, 0));
+    if nd.is_leaf { stk1 } else { push_left(nodes, gi(nd.ch, 0), stk1) }
+}
+
+/// Drains in-order entries from cursor stack [stk] into [out], stopping when `bounded && key > hi`.
+local drain_stack(nodes: Nodes, stk: [KV], hi: int, bounded: bool, out: [KV]) -> [KV] = if stk.len <= 0 {
+    out
+} else {
+    top = stk.len - 1;
+    (nid, idx) = gp(stk, top);
+    s1 = slp(stk, 0, top);
+    nd = gn(nodes, nid);
+    pair = gp(nd.kv, idx);
+    (k, _) = pair;
+    if bounded && k > hi { out } else {
+        s2 = if idx + 1 < nd.kv.len then s1.push((nid, idx + 1)) else s1;
+        next_stk = if nd.is_leaf then s2 else push_left(nodes, gi(nd.ch, idx + 1), s2);
+        drain_stack(nodes, next_stk, hi, bounded, out.push(pair))
+    }
+};
+
+/// Builds the initial range-scan cursor stack positioned at the first key `>= lo` in subtree [cur].
+local range_seek(nodes: Nodes, cur: int, lo: int, s: [KV]) -> [KV] {
+    nd = gn(nodes, cur);
+    (hit, idx) = node_search_go(nd.kv, lo, 0, nd.kv.len);
+    s1 = if hit || idx < nd.kv.len then s.push((cur, idx)) else s;
+    if hit || nd.is_leaf { s1 } else { range_seek(nodes, gi(nd.ch, idx), lo, s1) }
+}
+
+/// Returns all `(key, value)` pairs in [t] satisfying `lo <= key <= hi` in ascending key order.
+pmap_btree_range(t: PMapBTree, lo: int, hi: int) -> [KV] = if t.root < 0 || lo > hi { [] } else {
+    drain_stack(t.nodes, range_seek(t.nodes, t.root, lo, []), hi, true, [])
+};
+
+/// Returns all `(key, value)` pairs in [t] in canonical ascending key order.
+pmap_btree_entries(t: PMapBTree) -> [KV] = if t.root < 0 { [] } else {
+    drain_stack(t.nodes, push_left(t.nodes, t.root, []), 0, false, [])
+};
+
+/// Promotes separator [sep] with children `([lc], [rc])` upward along Graefe right-edge [sp] from [lvl],
+/// peeling full 16-entry internal nodes to keep non-rightmost nodes at 93.75% fill.
+local bulk_promote(ns: Nodes, sp: [int], lvl: int[0..], sep: KV, lc: int, rc: int) -> (Nodes, [int]) = if lvl
+    >= sp.len {
+    nr = ns.len;
+    (ns.push(ind([sep], [lc, rc])), sp.push(nr))
+} else {
+    pnid = sp[lvl];
+    p = gn(ns, pnid);
+    if p.kv.len < BT_K[#maxK] { (sn(ns, pnid, ind(p.kv.push(sep), p.ch.push(rc))), sp) } else {
+        last = p.kv.len - 1;
+        sib = ns.len;
+        tr = ind(slp(p.kv, 0, last), sli(p.ch, 0, p.ch.len - 1));
+        ns1 = sn(ns, pnid, tr).push(ind([sep], [gi(p.ch, p.ch.len - 1), rc]));
+        bulk_promote(ns1, sp.set(lvl, sib), lvl + 1, gp(p.kv, last), pnid, sib)
+    }
+};
+
+/// Appends sorted `entries[i..]` along Graefe right-edge spine [sp] (last value wins on duplicates).
+local bulk_step(entries: [KV], i: int[0..], ns: Nodes, sp: [int], cnt: int, last_k: int) -> PMapBTree = if i
+    >= entries.len { PMapBTree(nodes: ns, root: gi(sp, sp.len - 1), len: cnt, height: sp.len) } else {
+    e = entries[i];
+    (k, _) = e;
+    lnid = gi(sp, 0);
+    leaf = gn(ns, lnid);
+    if k == last_k {
+        ns1 = sn(ns, lnid, lf(set_p(leaf.kv, leaf.kv.len - 1, e)));
+        bulk_step(entries, i + 1, ns1, sp, cnt, k)
+    } else if leaf.kv.len < BT_K[#maxK] {
+        ns1 = sn(ns, lnid, lf(leaf.kv.push(e)));
+        bulk_step(entries, i + 1, ns1, sp, cnt + 1, k)
+    } else {
+        last = leaf.kv.len - 1;
+        nlid = ns.len;
+        ns1 = sn(ns, lnid, lf(slp(leaf.kv, 0, last))).push(lf([e]));
+        (ns2, sp2) = bulk_promote(ns1, si(sp, 0, nlid), 1, gp(leaf.kv, last), lnid, nlid);
+        bulk_step(entries, i + 1, ns2, sp2, cnt + 1, k)
+    }
+};
+
+/// Bulk-loads a radix-16 [PMapBTree] in `$O(N)` from ascending sorted `(key, value)` [entries] via Graefe
+/// right-edge construction (last value wins on consecutive duplicate keys).
+pmap_btree_from_sorted(entries: [KV]) -> PMapBTree = if entries.len <= 0 { pmap_btree_new() } else {
+    e0 = entries[0];
+    (k0, _) = e0;
+    bulk_step(entries, 1, [lf([e0])], [0], 1, k0)
+};
+
+/// Appends remaining `(key, value)` tail `xs[i..]` onto [out] using statically total indexing.
+local push_kv_tail(xs: [KV], i: int[0..], out: [KV]) -> [KV] = if i >= xs.len { out } else {
+    push_kv_tail(xs, i + 1, out.push(xs[i]))
+};
+
+/// Right-biased linear merge of ascending `ea[i..]` and `eb[j..]` into [out].
+local merge_entries(ea: [KV], i: int[0..], eb: [KV], j: int[0..], out: [KV]) -> [KV] = if i >= ea.len {
+    push_kv_tail(eb, j, out)
+} else if j >= eb.len { push_kv_tail(ea, i, out) } else {
+    pa = ea[i];
+    pb = eb[j];
+    (ka, _) = pa;
+    (kb, _) = pb;
+    if ka < kb { merge_entries(ea, i + 1, eb, j, out.push(pa)) } else if ka == kb {
+        merge_entries(ea, i + 1, eb, j + 1, out.push(pb))
+    } else { merge_entries(ea, i, eb, j + 1, out.push(pb)) }
+};
+
+/// Merges two persistent ordered maps [a] and [b] in `$O(|a| + |b|)` (right-biased: [b] wins on equal keys),
+/// returning the non-empty side directly with `$O(1)` structural sharing when either input is empty.
+pmap_btree_merge(a: PMapBTree, b: PMapBTree) -> PMapBTree = if a.len == 0 { b } else if b.len == 0 {
+    a
+} else { pmap_btree_from_sorted(merge_entries(pmap_btree_entries(a), 0, pmap_btree_entries(b), 0, [])) };
