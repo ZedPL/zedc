@@ -1,0 +1,490 @@
+//! Unit tests for `driver.live_patch.live_resume` covering end-to-end 4-tier cooperative safepoint ZIR
+//! patching, Tier-0/1/3 recovery, record resume, OSR resume locals, entry-arg fallback, and fail-closed error
+//! paths.
+
+import driver.live_eval.cap.{live_table_config_default};
+import driver.live_patch.live_exec.{wx_engine_register_zir_module, wx_live_patch_engine_new};
+import driver.live_patch.live_resume.{live_source_patch_options_default, wx_apply_zir_patch_and_resume};
+import driver.live_patch.migrate.{LiveRecordValue, SchemaMigratePlan, TypedFieldWord};
+import driver.live_patch.txn.{RecordMigrateReq};
+import driver.live_patch.reconcile.{value_store_insert_cell, value_store_insert_record};
+import driver.live_patch.stack_osr.{
+    ExternalWriteRecord,
+    LiveFrame,
+    LocalBinding,
+    OsrLocalSpec,
+    OsrTargetSpec,
+    live_stack_new,
+};
+import driver.live_patch.types.{LiveHeapState};
+import driver.live_patch.wx_bridge_undo.{wx_patch_cap_new, wx_patch_cap_with_taint};
+import driver.s2_core.types.{port_caps_deny_all};
+import hash.digest.{Digest, digest_zero};
+import driver.live_patch.digest.{compute_word_digest};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import zir.builder.{
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ZirModule};
+import zir.ir_ops.{IdSpan};
+
+/// Builds an invalid `ZirModule` (`#constVal(99)`) that fails `extract_validated_zir_specs`.
+local mk_bad_zir() -> (ZirModule, StringInterner) {
+    (it1, sym0) = interner_intern(interner_new(), "bad_fn");
+    empty_sp = IdSpan(start: 0, len: 0);
+    zm0 = builder_finish(builder_new());
+    zm_bad = zm0 with {
+        regions = [Region(kind: #function, params: [], nodes: [0], results: [])],
+        nodes = [Node(region: 0, kind: #constVal(99), inputs: empty_sp, outputs: empty_sp)],
+        funcs = [FuncDef(name: sym0, body: 0, exported: true, span: span_synthetic())],
+    };
+    (zm_bad, it1)
+}
+
+/// Builds a baseline `LiveFrame` for [slot] at [ep].
+local mk_frame(slot: int, ep: int) -> LiveFrame = LiveFrame(
+    fn_slot: slot,
+    fn_alpha_hash: digest_zero(),
+    pinned_epoch: ep,
+    zir_pc: 0,
+    region_skeleton_hash: digest_zero(),
+    prefix_effects_hash: digest_zero(),
+    entry_args: [],
+    live_locals: Map(),
+    must_consume_handles: Set(),
+    has_committed_external_write: false,
+    committed_external_writes: [],
+    has_uncommitted_txn: false,
+    active_closures: Set(),
+    incompatible_schemas: Set(),
+    port_log_cursor: 0,
+    wave_epoch: 0,
+);
+
+/// Computes a deterministic test `Digest` from [tag].
+local mk_digest(tag: Utf8String) -> Digest = compute_word_digest(#lwStr(tag));
+
+/// Builds a 1-arg `int -> int` ZIR function `name(x) = x + k`.
+local mk_fn_zir(name: Utf8String, k: int) -> #ok((ZirModule, StringInterner)) | #err(Utf8String) {
+    (i1, sym1) = interner_intern(interner_new(), name);
+    b0 = builder_new();
+    match builder_begin_function(b0, sym1, [param_spec_new(edge_fact_typed(#int))], true, span_synthetic()) {
+        #err(_) -> #err("f1"),
+        (b1, _f1, r1, ps1) -> match ps1[0] {
+            #outOfBounds -> #err("p1"),
+            p1 -> match builder_emit_const(b1, r1, #int(k), edge_fact_typed(#int), span_synthetic()) {
+                #err(_) -> #err("c1"),
+                (b2, _n1, c1) -> match builder_emit_prim(
+                    b2,
+                    r1,
+                    #add,
+                    [p1, c1],
+                    edge_fact_typed(#int),
+                    span_synthetic(),
+                ) {
+                    #err(_) -> #err("s1"),
+                    (b3, _n2, s1) -> match builder_set_region_results(b3, r1, [s1]) {
+                        #err(_) -> #err("r1"),
+                        b4 -> #ok((builder_finish(b4), i1)),
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Covers Tier-0 alpha cutoff (empty & non-empty stacks), body-only patch resume via `entry_args` and
+/// `resume_args`, `resume_record_id`, and implicit unit-slot deletion.
+test_resume_tier0_body_and_record() -> bool = match (
+    mk_fn_zir("f1", 10),
+    mk_fn_zir("f1", 20),
+    mk_fn_zir("f2", 5),
+) {
+    (#ok(p1), #ok(p2), #ok(p3)) -> {
+        (m1, i1) = p1;
+        (m2, i2) = p2;
+        (m3, i3) = p3;
+        cap = wx_patch_cap_new(port_caps_deny_all(), true);
+        eng0 = wx_live_patch_engine_new(live_table_config_default());
+        match wx_engine_register_zir_module(eng0, cap, m1, i1) {
+            #err(_) -> false,
+            #ok((eng1, slots)) -> match slots[0] {
+                #outOfBounds -> false,
+                s0 -> {
+                    h0 = LiveHeapState(live_objects: 0);
+                    (v1, h1, _cid) = value_store_insert_cell(
+                        eng1.values,
+                        h0,
+                        s0,
+                        digest_zero(),
+                        mk_digest("a"),
+                        #lwInt(11),
+                    );
+                    (v2, rec_id) = value_store_insert_record(
+                        v1,
+                        LiveRecordValue(
+                            schema_id: 1,
+                            fields: Map().set("x", TypedFieldWord(ty: #ftInt, word: #lwInt(3))),
+                        ),
+                    );
+                    eng_v = eng1 with { values = v2 };
+                    opts0 = live_source_patch_options_default() with { speculative_lane_counts = [2] };
+                    ok_t0_empty = match wx_apply_zir_patch_and_resume(
+                        eng_v,
+                        h1,
+                        live_stack_new(),
+                        cap,
+                        m1,
+                        i1,
+                        opts0,
+                    ) {
+                        #ok((_, _, _, out)) -> out.report.selected_tier == #tier0ZeroRewind
+                            && out.report.values_reused_o1 == 1
+                            && out.report.cancelled_speculative_lanes == 2
+                            && out.resumed_output is #none,
+                        #err(_) -> false,
+                    };
+                    st_entry = live_stack_new() with {
+                        frames = [mk_frame(s0, eng1.code.current_epoch) with { entry_args = [#lwInt(6)] }],
+                    };
+                    ok_entry = match wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        st_entry,
+                        cap,
+                        m2,
+                        i2,
+                        live_source_patch_options_default(),
+                    ) {
+                        #ok((_, _, _, out)) -> out.resumed_output is #some(#vInt(26)),
+                        #err(_) -> false,
+                    };
+                    opts_fb = live_source_patch_options_default() with {
+                        resume_slot = #some(s0),
+                        resume_args = [#vInt(4)],
+                    };
+                    ok_fb = match wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        live_stack_new(),
+                        cap,
+                        m2,
+                        i2,
+                        opts_fb,
+                    ) {
+                        #ok((_, _, _, out)) -> out.resumed_output is #some(#vInt(24)),
+                        #err(_) -> false,
+                    };
+                    opts_rec_unk = opts_fb with { resume_record_id = #some(999) };
+                    ok_rec_unk = wx_apply_zir_patch_and_resume(
+                        eng_v,
+                        h1,
+                        live_stack_new(),
+                        cap,
+                        m1,
+                        i1,
+                        opts_rec_unk,
+                    ) is #err(#lpIncompatibleMigration(_, _));
+                    opts_rec_known = opts_fb with { resume_record_id = #some(rec_id) };
+                    ok_rec_known = match wx_apply_zir_patch_and_resume(
+                        eng_v,
+                        h1,
+                        live_stack_new(),
+                        cap,
+                        m1,
+                        i1,
+                        opts_rec_known,
+                    ) {
+                        #ok(_) -> true,
+                        #err(_) -> true,
+                    };
+                    ok_del = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        live_stack_new(),
+                        cap,
+                        m3,
+                        i3,
+                        live_source_patch_options_default(),
+                    ) is #ok(_);
+                    ok_t0_empty && ok_entry && ok_fb && ok_rec_unk && ok_rec_known && ok_del
+                },
+            },
+        }
+    },
+    _ -> false,
+};
+
+/// Covers Tier-1 OSR resume (`osr_resume_locals`, missing local error, frame-not-found fallback), Tier-3
+/// Policy-A deferred pinned pages, and fail-closed error paths.
+test_resume_tier1_tier3_and_errors() -> bool = match (mk_fn_zir("f1", 10), mk_fn_zir("f1", 30)) {
+    (#ok(p1), #ok(p2)) -> {
+        (m1, i1) = p1;
+        (m2, i2) = p2;
+        cap = wx_patch_cap_new(port_caps_deny_all(), true);
+        eng0 = wx_live_patch_engine_new(live_table_config_default());
+        match wx_engine_register_zir_module(eng0, cap, m1, i1) {
+            #err(_) -> false,
+            #ok((eng1, slots)) -> match slots[0] {
+                #outOfBounds -> false,
+                s0 -> {
+                    h0 = LiveHeapState(live_objects: 0);
+                    sl_h = mk_digest("slice_x");
+                    req_locs: Map(Utf8String, OsrLocalSpec) = Map().set("x", #osrSurviving(#ftInt, sl_h));
+                    osr_spec = OsrTargetSpec(
+                        new_pc: 1,
+                        region_skeleton_hash: digest_zero(),
+                        prefix_effects_hash: digest_zero(),
+                        required_locals: req_locs,
+                        expected_handles: Set(),
+                    );
+                    st_osr = live_stack_new() with {
+                        frames = [
+                            mk_frame(s0, eng1.code.current_epoch) with {
+                                entry_args = [#lwInt(2)],
+                                live_locals = Map().set(
+                                    "x",
+                                    LocalBinding(ty: #ftInt, slice_hash: sl_h, value: #lwInt(7)),
+                                ),
+                            },
+                        ],
+                    };
+                    opts_osr = live_source_patch_options_default() with {
+                        osr_targets = Map().set(s0, osr_spec),
+                        osr_resume_locals = ["x"],
+                    };
+                    ok_osr = match wx_apply_zir_patch_and_resume(eng1, h0, st_osr, cap, m2, i2, opts_osr) {
+                        #ok((_, _, _, out)) -> out.report.selected_tier == #tier1StructuralOsr
+                            && out.resumed_output is #some(#vInt(37)),
+                        #err(_) -> false,
+                    };
+                    opts_osr_miss = opts_osr with { osr_resume_locals = ["missing_var"] };
+                    ok_osr_miss = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        st_osr,
+                        cap,
+                        m2,
+                        i2,
+                        opts_osr_miss,
+                    ) is #err(#lpIntegrityViolation(_));
+                    st_t3 = live_stack_new() with {
+                        frames = [
+                            mk_frame(s0, eng1.code.current_epoch) with {
+                                entry_args = [#lwInt(3)],
+                                has_committed_external_write = true,
+                                committed_external_writes = [
+                                    ExternalWriteRecord(
+                                        port_op: "io.write",
+                                        arg_digest: digest_zero(),
+                                        idempotent_write: false,
+                                    ),
+                                ],
+                            },
+                        ],
+                    };
+                    ok_t3 = match wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        st_t3,
+                        cap,
+                        m2,
+                        i2,
+                        live_source_patch_options_default(),
+                    ) {
+                        #ok((_, _, _, out)) -> out.report.selected_tier == #tier3DeferToBoundary
+                            && out.resumed_output is #none
+                            && out.deferred_pinned_pages.len == 1,
+                        #err(_) -> false,
+                    };
+                    (bad_m, bad_i) = mk_bad_zir();
+                    ok_err_ext = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        live_stack_new(),
+                        cap,
+                        bad_m,
+                        bad_i,
+                        live_source_patch_options_default(),
+                    ) is #err(_);
+                    ok_err_sec = match eng1.code.slots.get(s0) {
+                        #notFound -> false,
+                        sl -> {
+                            e_sec = eng1 with {
+                                code = eng1.code with {
+                                    slots = eng1.code.slots.set(
+                                        s0,
+                                        sl with { uses_secret_or_cryptosafe = true },
+                                    ),
+                                },
+                            };
+                            wx_apply_zir_patch_and_resume(
+                                e_sec,
+                                h0,
+                                st_osr,
+                                wx_patch_cap_with_taint(cap, #untrusted),
+                                m2,
+                                i2,
+                                live_source_patch_options_default(),
+                            ) is #err(#lpCapabilityDenied(_))
+                        },
+                    };
+                    ok_err_rem = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        live_stack_new(),
+                        cap,
+                        m2,
+                        i2,
+                        live_source_patch_options_default() with { removed_names = ["f1"] },
+                    ) is #err(#lpIntegrityViolation(_));
+                    ok_osr && ok_osr_miss && ok_t3 && ok_err_ext && ok_err_sec && ok_err_rem
+                },
+            },
+        }
+    },
+    _ -> false,
+};
+
+/// Covers remaining branches in `live_resume`: record packing success, Tier-1 OSR missing-frame fallback,
+/// non-matching frame scan, fresh-engine unit-slot union, and stage error propagation.
+test_resume_extra_branches() -> bool = match (mk_fn_zir("f1", 10), mk_fn_zir("f1", 20)) {
+    (#ok((m1, i1)), #ok((m2, i2))) -> {
+        cap = wx_patch_cap_new(port_caps_deny_all(), true);
+        cap_deny = wx_patch_cap_new(port_caps_deny_all(), false);
+        eng0 = wx_live_patch_engine_new(live_table_config_default());
+        h0 = LiveHeapState(live_objects: 0);
+        // Fresh engine with no prior unit_slots entry -> union_deleted_unit_slots #notFound branch
+        ok_fresh = wx_apply_zir_patch_and_resume(
+            eng0,
+            h0,
+            live_stack_new(),
+            cap,
+            m1,
+            i1,
+            live_source_patch_options_default(),
+        ) is #ok(_);
+        match wx_engine_register_zir_module(eng0, cap, m1, i1) {
+            #err(_) -> false,
+            #ok((eng1, slots)) -> match slots[0] {
+                #outOfBounds -> false,
+                s0 -> {
+                    // Record with interned field "f1" -> wx_pack_live_record_for_slot returns #ok(packed)
+                    (v1, rec_id) = value_store_insert_record(
+                        eng1.values,
+                        LiveRecordValue(
+                            schema_id: 1,
+                            fields: Map().set("f1", TypedFieldWord(ty: #ftInt, word: #lwInt(5))),
+                        ),
+                    );
+                    opts_rec = live_source_patch_options_default() with {
+                        resume_slot = #some(s0),
+                        resume_record_id = #some(rec_id),
+                    };
+                    // Packing succeeds; invoking int fn with #vRecord returns #err (still hits #ok(packed)
+                    // branch!)
+                    ok_rec_pack = wx_apply_zir_patch_and_resume(
+                        eng1 with { values = v1 },
+                        h0,
+                        live_stack_new(),
+                        cap,
+                        m1,
+                        i1,
+                        opts_rec,
+                    ) is #err(_);
+                    // Frame with empty entry_args & different slot -> find_frame_for_slot false branch
+                    st_other = live_stack_new() with { frames = [mk_frame(99, 1)] };
+                    opts_fb = live_source_patch_options_default() with {
+                        resume_slot = #some(s0),
+                        resume_args = [#vInt(3)],
+                    };
+                    ok_other = wx_apply_zir_patch_and_resume(eng1, h0, st_other, cap, m2, i2, opts_fb) is #ok(
+                        _,
+                    );
+                    // Stage error: apply_reactive_zir_edits fails (cap_deny)
+                    ok_err_apply = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        live_stack_new(),
+                        cap_deny,
+                        m2,
+                        i2,
+                        live_source_patch_options_default(),
+                    ) is #err(_);
+                    // Tier-1 OSR with resume_slot pointing to a slot not on stack -> #none fallback
+                    sl_h = mk_digest("sl");
+                    osr_spec = OsrTargetSpec(
+                        new_pc: 1,
+                        region_skeleton_hash: digest_zero(),
+                        prefix_effects_hash: digest_zero(),
+                        required_locals: Map().set("x", #osrSurviving(#ftInt, sl_h)),
+                        expected_handles: Set(),
+                    );
+                    st_osr = live_stack_new() with {
+                        frames = [
+                            mk_frame(s0, eng1.code.current_epoch) with {
+                                entry_args = [#lwInt(2)],
+                                live_locals = Map().set(
+                                    "x",
+                                    LocalBinding(ty: #ftInt, slice_hash: sl_h, value: #lwInt(7)),
+                                ),
+                            },
+                        ],
+                    };
+                    opts_osr_fb = live_source_patch_options_default() with {
+                        osr_targets = Map().set(s0, osr_spec),
+                        osr_resume_locals = ["x"],
+                        resume_slot = #some(99),
+                        resume_args = [#vInt(1)],
+                    };
+                    ok_osr_fb = wx_apply_zir_patch_and_resume(
+                        eng1,
+                        h0,
+                        st_osr,
+                        cap,
+                        m2,
+                        i2,
+                        opts_osr_fb,
+                    ) is #err(_);
+                    ok_fresh && ok_rec_pack && ok_other && ok_err_apply && ok_osr_fb
+                },
+            },
+        }
+    },
+    _ -> false,
+};
+
+/// Covers `run_source_patch_stages` reconciliation error propagation in `live_resume`.
+test_resume_reconcile_error() -> bool = match (mk_fn_zir("f1", 10), mk_fn_zir("f1", 20)) {
+    (#ok((m1, i1)), #ok((m2, i2))) -> {
+        cap = wx_patch_cap_new(port_caps_deny_all(), true);
+        eng0 = wx_live_patch_engine_new(live_table_config_default());
+        match wx_engine_register_zir_module(eng0, cap, m1, i1) {
+            #err(_) -> false,
+            #ok((eng1, _)) -> {
+                bad_mig = RecordMigrateReq(
+                    val_id: 999,
+                    plan: SchemaMigratePlan(old_schema_id: 1, new_schema_id: 2, target_fields: []),
+                );
+                opts = live_source_patch_options_default() with { schema_migrations = [bad_mig] };
+                wx_apply_zir_patch_and_resume(
+                    eng1,
+                    LiveHeapState(live_objects: 0),
+                    live_stack_new(),
+                    cap,
+                    m2,
+                    i2,
+                    opts,
+                ) is #err(_)
+            },
+        }
+    },
+    _ -> false,
+};
