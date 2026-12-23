@@ -1,0 +1,405 @@
+//! Unit tests for `opt.codec_fuse.inline_stage` and `opt.codec_fuse.inline_stage_util`.
+//!
+//! Exercises `build_leaf_stage_summary`, `is_leaf_loop`, `find_single_direct_consumer`,
+//! `inline_callee_before_apply` (with backward-liveness slicing), `demote_dead_else_to_gamma`, and
+//! `try_fuse_direct_callee_producer` (success, rollback, `#elseHandle` demotion, and guards).
+
+import intern.interner.{sym_id};
+import opt.carrier_fuse.fanout_emit_util.{
+    emit_const,
+    emit_gamma_multi,
+    emit_prim,
+    emit_region,
+    emit_set_results,
+    emit_theta,
+};
+import opt.codec_fuse.inline_stage.{build_leaf_stage_summary, is_leaf_loop, try_fuse_direct_callee_producer};
+import opt.codec_fuse.inline_stage_util.{
+    demote_dead_else_to_gamma,
+    find_single_direct_consumer,
+    inline_callee_before_apply,
+};
+import opt.codec_fuse.types.{CodecCarrier, ConsumerPlan, NO_IDX, ProducerPlan, push_val_pool};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ffi_meta.{ZirForeignImport};
+import zir.ir.{FuncDef, Node, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, NodeKind, id_span_new};
+
+/// Bounds-checked integer element lookup returning `NO_IDX` when out of bounds.
+local at(xs: [int], i: int) -> int = get_int(xs, i, NO_IDX);
+
+/// Appends an arbitrary node of [kind] into [rid] with [out_n] outputs of [out_fact].
+local add_node_typed(
+    m: ZirModule,
+    rid: RegionId,
+    kind: NodeKind,
+    ins: [ValueId],
+    out_n: int,
+    ty: ZirType,
+) -> (ZirModule, NodeId, [ValueId]) {
+    (m1, in_sp) = push_val_pool(m, ins);
+    nid = m1.nodes.len;
+    st = loop i {
+        initial .mc = m1;
+        initial .outs: [ValueId] = [];
+        while i < out_n;
+        vid = mc.values.len;
+        mc' = mc with {
+            values = mc.values.push(ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none)),
+            edge_facts = mc.edge_facts.push(edge_fact_typed(ty)),
+        };
+        outs*.push(vid);
+    };
+    (m2, out_sp) = push_val_pool(st.mc, st.outs);
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    m4 = if rid >= 0 && rid < m3.regions.len {
+        reg = m3.regions[rid];
+        m3 with { regions = m3.regions.set(rid, reg with { nodes = reg.nodes.push(nid) }) }
+    } else { m3 };
+    (m4, nid, st.outs)
+}
+
+/// Registers [body] as a function in [m].
+local add_func(m: ZirModule, body: RegionId, sym: int) -> (ZirModule, int) {
+    fid = m.funcs.len;
+    fd = FuncDef(name: sym_id(sym), body:, exported: true, span: span_synthetic());
+    (m with { funcs = m.funcs.push(fd) }, fid)
+}
+
+/// Builds a dummy `ConsumerPlan` referencing [outer_n], [elem_n], and [guard_n].
+local mk_cons(
+    outer_n: NodeId,
+    len_n: NodeId,
+    elem_n: NodeId,
+    guard_n: #none | #some(NodeId),
+) -> ConsumerPlan = ConsumerPlan(
+    outer_node: outer_n,
+    guard_cond_node: guard_n,
+    cons_t_br: 0,
+    theta_body: 0,
+    len_node: len_n,
+    inner_len_node: #none,
+    elem_get_node: elem_n,
+    elem_val: 0,
+    next_idx_node: 0,
+    bound_cmp_node: 0,
+    cont_and_node: #none,
+    early_stop_pred: #none,
+    keep_idx_state: false,
+    state_slots: [0],
+    state_inits: [0],
+    outer_out_to_state: [#some(0)],
+    role: #consumerNTo1,
+    fail_atoms: [],
+);
+
+/// Verifies `build_leaf_stage_summary` and `is_leaf_loop` across pure, theta, port, call, crypto, and
+/// foreign.
+test_inline_stage_leaf_summary() -> bool {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+
+    m0 = zir_module_new();
+    // f0: pure leaf with theta.
+    (m1, r0, p0) = emit_region(m0, #function, [int_f]);
+    (m2, tb0, tbp) = emit_region(m1, #thetaBody, [int_f]);
+    (m3, _, fls) = emit_const(m2, tb0, #bool(false), bool_f, sp);
+    m4 = emit_set_results(m3, tb0, [fls, at(tbp, 0)]);
+    (m5, _, t0_o) = emit_theta(m4, r0, tb0, [at(p0, 0)], [int_f], sp);
+    m6 = emit_set_results(m5, r0, [at(t0_o, 0)]);
+    (m7, f0) = add_func(m6, r0, 1);
+
+    // f1: pure leaf without theta.
+    (m8, r1, p1) = emit_region(m7, #function, [int_f]);
+    m9 = emit_set_results(m8, r1, [at(p1, 0)]);
+    (m10, f1) = add_func(m9, r1, 2);
+
+    // f2: contains #portCall (impure).
+    (m11, r2, _) = emit_region(m10, #function, []);
+    (m12, _, pc_o) = add_node_typed(m11, r2, #portCall(sym_id(9), #read), [], 1, #int);
+    m13 = emit_set_results(m12, r2, [at(pc_o, 0)]);
+    (m14, f2) = add_func(m13, r2, 3);
+
+    // f3: contains #apply (not leaf).
+    (m15, r3, p3) = emit_region(m14, #function, [int_f]);
+    (m16, _, ap_o) = add_node_typed(m15, r3, #apply(#direct(f0)), [at(p3, 0)], 1, #int);
+    m17 = emit_set_results(m16, r3, [at(ap_o, 0)]);
+    (m18, f3) = add_func(m17, r3, 4);
+
+    // f4: cryptosafe; f5: foreign import.
+    (m19, f4) = add_func(m18, r0, 5);
+    (m20, f5) = add_func(m19, r0, 6);
+    fi = ZirForeignImport(
+        func: f5,
+        library: "lib",
+        symbol: "sym",
+        params: [],
+        param_consumes: [],
+        ret: #void,
+        ret_must_consume: false,
+        release_symbol: #none,
+        commutes_all: false,
+        isolated: false,
+        none_atom: 0,
+        exit_atom: 0,
+        signal_atom: 0,
+        lost_atom: 0,
+        ret_refinement: #none,
+    );
+    m21 = m20 with { cryptosafe_funcs = [f4], foreign_imports = [fi] };
+    sum = build_leaf_stage_summary(m21);
+
+    is_leaf_loop(sum, f3, f0)
+        && !is_leaf_loop(sum, f0, f0)
+        && !is_leaf_loop(sum, f3, f1)
+        && !is_leaf_loop(sum, f3, f2)
+        && !is_leaf_loop(sum, f3, f3)
+        && !is_leaf_loop(sum, f3, f4)
+        && !is_leaf_loop(sum, f3, f5)
+        && !is_leaf_loop(sum, f3, -1)
+        && !is_leaf_loop(sum, f3, 99)
+}
+
+/// Verifies `find_single_direct_consumer`, `inline_callee_before_apply`, and `demote_dead_else_to_gamma`.
+test_inline_stage_util_ops() -> bool {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+
+    m0 = zir_module_new();
+    // Callee with a dead constant node and a nested theta to exercise backward_live_nodes.
+    (m1, cbody, cps) = emit_region(m0, #function, [int_f]);
+    cp0 = at(cps, 0);
+    (m2, _, _) = emit_const(m1, cbody, #int(999), int_f, sp);
+    (m3, tb, tbp) = emit_region(m2, #thetaBody, [int_f]);
+    (m4, _, fls) = emit_const(m3, tb, #bool(false), bool_f, sp);
+    m5 = emit_set_results(m4, tb, [fls, at(tbp, 0)]);
+    (m6, _, t_outs) = emit_theta(m5, cbody, tb, [cp0], [int_f], sp);
+    m7 = emit_set_results(m6, cbody, [at(t_outs, 0)]);
+    (m8, callee_f) = add_func(m7, cbody, 1);
+
+    // Caller with a single direct call to callee_f.
+    (m9, caller, rps) = emit_region(m8, #function, [int_f, bool_f]);
+    rp0 = at(rps, 0);
+    (m10, ap_n, ap_outs) = add_node_typed(m9, caller, #apply(#direct(callee_f)), [rp0], 1, #int);
+    ap_out = at(ap_outs, 0);
+    m11 = emit_set_results(m10, caller, [ap_out]);
+
+    fc_ok = match find_single_direct_consumer(m11, caller, rp0) {
+        #some((n, c, o)) -> n == ap_n && c == callee_f && o == ap_out,
+        _ -> false,
+    }
+        && match find_single_direct_consumer(m11, caller, 999) { #none -> true, _ -> false };
+
+    (m_dup, _, _) = add_node_typed(m11, caller, #apply(#direct(callee_f)), [rp0], 1, #int);
+    (m_prim, _, _) = emit_prim(m11, caller, #add, [rp0, rp0], int_f, sp);
+    (m_zout, _, _) = add_node_typed(m10, caller, #apply(#direct(callee_f)), [ap_out], 0, #int);
+    fc_neg = match find_single_direct_consumer(m_dup, caller, rp0) { #none -> true, _ -> false }
+        && match find_single_direct_consumer(m_prim, caller, rp0) { #none -> true, _ -> false }
+        && match find_single_direct_consumer(m_zout, caller, ap_out) { #none -> true, _ -> false };
+
+    in_ok = match inline_callee_before_apply(m11, caller, ap_n, callee_f, ap_out) {
+        #some((mi, _)) -> match get_node_at(mi, ap_n).kind { #constVal(_) -> true, _ -> false },
+        #none -> false,
+    }
+        && match inline_callee_before_apply(m11, caller, ap_n, -1, ap_out) { #none -> true, _ -> false }
+        && match inline_callee_before_apply(m11, caller, ap_n, callee_f, ap_out) {
+            #some(_) -> true,
+            #none -> false,
+        };
+
+    // Arity mismatch callee.
+    (m12, bad_r, _) = emit_region(m11, #function, []);
+    (m13, bad_f) = add_func(m12, bad_r, 2);
+    in_bad = match inline_callee_before_apply(m13, caller, ap_n, bad_f, ap_out) { #none -> true, _ -> false };
+
+    // `demote_dead_else_to_gamma`: 0-param, 1-param, and negative controls.
+    (m14, g_n, _) = emit_const(m13, caller, #bool(true), bool_f, sp);
+    (m15, eb0, _) = emit_region(m14, #elseBody, []);
+    (m16, eh0, _) = emit_region(m15, #elseHandler, []);
+    (m17, eb1, _) = emit_region(m16, #elseBody, []);
+    (m18, eh1, _) = emit_region(m17, #elseHandler, [int_f]);
+    (m19, eh2, _) = emit_region(m18, #elseHandler, [int_f, int_f]);
+    a0 = m19.else_arm_pool.len;
+    m20 = m19 with {
+        else_arm_pool = m19.else_arm_pool
+            .push(ElseArm(atom: sym_id(1), handler: eh0))
+            .push(ElseArm(atom: sym_id(2), handler: eh1))
+            .push(ElseArm(atom: sym_id(3), handler: eh2)),
+    };
+    (m21, e0_n, _) = add_node_typed(m20, caller, #elseHandle(eb0, id_span_new(a0, 1), #none), [], 1, #int);
+    (m22, e1_n, _) = add_node_typed(
+        m21,
+        caller,
+        #elseHandle(eb1, id_span_new(a0 + 1, 1), #none),
+        [],
+        1,
+        #int,
+    );
+    (m23, e2_n, _) = add_node_typed(m22, caller, #elseHandle(eb0, id_span_new(a0, 2), #none), [], 1, #int);
+    (m24, e2p_n, _) = add_node_typed(
+        m23,
+        caller,
+        #elseHandle(eb0, id_span_new(a0 + 2, 1), #none),
+        [],
+        1,
+        #int,
+    );
+    (m25, edef_n, _) = add_node_typed(
+        m24,
+        caller,
+        #elseHandle(eb0, id_span_new(a0, 1), #some(eh0)),
+        [],
+        1,
+        #int,
+    );
+
+    md0 = demote_dead_else_to_gamma(m25, e0_n, #some(g_n));
+    md1 = demote_dead_else_to_gamma(md0, e1_n, #some(g_n));
+    md2 = demote_dead_else_to_gamma(md1, e2_n, #some(g_n));
+    md3 = demote_dead_else_to_gamma(md2, e2p_n, #some(g_n));
+    md4 = demote_dead_else_to_gamma(md3, edef_n, #some(g_n));
+    md5 = demote_dead_else_to_gamma(md4, e0_n, #none);
+    md6 = demote_dead_else_to_gamma(md5, g_n, #some(g_n));
+
+    dem_ok = match get_node_at(md6, e0_n).kind { #gamma(_) -> true, _ -> false }
+        && match get_node_at(md6, e1_n).kind { #gamma(_) -> true, _ -> false }
+        && match get_node_at(md6, e2_n).kind { #elseHandle(_, _, _) -> true, _ -> false }
+        && match get_node_at(md6, e2p_n).kind { #elseHandle(_, _, _) -> true, _ -> false }
+        && match get_node_at(md6, edef_n).kind { #elseHandle(_, _, _) -> true, _ -> false };
+
+    fc_ok && fc_neg && in_ok && in_bad && dem_ok
+}
+
+/// Verifies end-to-end `try_fuse_direct_callee_producer` including cross-fn inlining, rollback, and inline
+/// consumers.
+test_inline_stage_try_fuse_end_to_end() -> bool {
+    sp = span_synthetic();
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    b_f = edge_fact_typed(#bytes);
+
+    m0 = zir_module_new();
+    // f0: producer leaf-loop returning #bytes via #bytesConcat.
+    (m1, prod_r, pps) = emit_region(m0, #function, [int_f, int_f]);
+    pn = at(pps, 0);
+    pbyte = at(pps, 1);
+    (m2, _, pc0) = emit_const(m1, prod_r, #int(0), int_f, sp);
+    (m3, _, pb0) = emit_prim(m2, prod_r, #bytesMake, [], b_f, sp);
+    (m4, pbody, pbps) = emit_region(m3, #thetaBody, [int_f, b_f]);
+    piv = at(pbps, 0);
+    pbp = at(pbps, 1);
+    (m5, _, pc1) = emit_const(m4, pbody, #int(1), int_f, sp);
+    (m6, _, piv1) = emit_prim(m5, pbody, #add, [piv, pc1], int_f, sp);
+    (m6b, _, b1_mk) = emit_prim(m6, pbody, #bytesMake, [pbyte], b_f, sp);
+    (m7, _, pb1) = emit_prim(m6b, pbody, #bytesConcat, [pbp, b1_mk], b_f, sp);
+    (m8, _, pcond) = emit_prim(m7, pbody, #lt, [piv1, pn], bool_f, sp);
+    m9 = emit_set_results(m8, pbody, [pcond, piv1, pb1]);
+    (m10, _, pt_outs) = emit_theta(m9, prod_r, pbody, [pc0, pb0], [int_f, b_f], sp);
+    m11 = emit_set_results(m10, prod_r, [at(pt_outs, 1)]);
+    (m12, f_prod) = add_func(m11, prod_r, 10);
+
+    // f1: consumer leaf-loop taking #bytes and returning int.
+    (m13, cons_r, cps) = emit_region(m12, #function, [b_f]);
+    cbuf = at(cps, 0);
+    (m14, _, cc0) = emit_const(m13, cons_r, #int(0), int_f, sp);
+    (m15, _, clen) = emit_prim(m14, cons_r, #bytesLen, [cbuf], int_f, sp);
+    (m16, cbody, cbps) = emit_region(m15, #thetaBody, [int_f]);
+    civ = at(cbps, 0);
+    (m17, _, cc1) = emit_const(m16, cbody, #int(1), int_f, sp);
+    (m17b, _, _) = emit_prim(m17, cbody, #bytesGet, [cbuf, civ], int_f, sp);
+    (m18, _, civ1) = emit_prim(m17b, cbody, #add, [civ, cc1], int_f, sp);
+    (m19, _, ccond) = emit_prim(m18, cbody, #lt, [civ1, clen], bool_f, sp);
+    m20 = emit_set_results(m19, cbody, [ccond, civ1]);
+    (m21, _, ct_outs) = emit_theta(m20, cons_r, cbody, [cc0], [int_f], sp);
+    m22 = emit_set_results(m21, cons_r, [at(ct_outs, 0)]);
+    (m23, f_cons) = add_func(m22, cons_r, 11);
+
+    // f2: caller calling f_prod then f_cons.
+    (m24, caller_r, rps) = emit_region(m23, #function, [int_f, int_f]);
+    (m25, _, p_call_outs) = add_node_typed(
+        m24,
+        caller_r,
+        #apply(#direct(f_prod)),
+        [at(rps, 0), at(rps, 1)],
+        1,
+        #bytes,
+    );
+    (m26, _, c_call_outs) = add_node_typed(
+        m25,
+        caller_r,
+        #apply(#direct(f_cons)),
+        [at(p_call_outs, 0)],
+        1,
+        #int,
+    );
+    m27 = emit_set_results(m26, caller_r, [at(c_call_outs, 0)]);
+    (m28, f_caller) = add_func(m27, caller_r, 12);
+    sum = build_leaf_stage_summary(m28);
+
+    ok_rec = (
+        _m: ZirModule,
+        _r: RegionId,
+        _bv: ValueId,
+        _car: CodecCarrier,
+        po: NodeId,
+        _pv: ValueId,
+        co: NodeId,
+    ) -> #some(mk_cons(co, po, co, #none));
+    no_dep = (_m: ZirModule, _r: RegionId, _po: NodeId, _cp: ConsumerPlan) -> false;
+    id_fuse = (mx: ZirModule, _r: RegionId, _pp: ProducerPlan, _cp: ConsumerPlan) -> #some(mx);
+    none_fuse = (_mx: ZirModule, _r: RegionId, _pp: ProducerPlan, _cp: ConsumerPlan) -> #none;
+
+    (_, r_cry) = try_fuse_direct_callee_producer(m28, caller_r, f_caller, true, sum, ok_rec, no_dep, id_fuse);
+    (_, r_oob) = try_fuse_direct_callee_producer(m28, caller_r, 99, false, sum, ok_rec, no_dep, id_fuse);
+    (_, r_ok) = try_fuse_direct_callee_producer(m28, caller_r, f_caller, false, sum, ok_rec, no_dep, id_fuse);
+    (_, r_rb) = try_fuse_direct_callee_producer(
+        m28,
+        caller_r,
+        f_caller,
+        false,
+        sum,
+        ok_rec,
+        no_dep,
+        none_fuse,
+    );
+
+    // Inline #gamma consumer (containing a #theta) to exercise `has_potential_loop_consumer` +
+    // `node_tree_has_theta`.
+    (m29, c2_r, rps2) = emit_region(m28, #function, [bool_f, int_f, int_f]);
+    (m30, _, p2_outs) = add_node_typed(
+        m29,
+        c2_r,
+        #apply(#direct(f_prod)),
+        [at(rps2, 1), at(rps2, 2)],
+        1,
+        #bytes,
+    );
+    (m31, g_fb, _) = emit_region(m30, #gammaBranch, []);
+    (m32, g_tb, _) = emit_region(m31, #gammaBranch, []);
+    (m33, _, g_zero) = emit_const(m32, g_fb, #int(0), int_f, sp);
+    (m34, _, g_len) = emit_prim(m33, c2_r, #bytesLen, [at(p2_outs, 0)], int_f, sp);
+    (m35, g_body, gbps) = emit_region(m34, #thetaBody, [int_f]);
+    (m35b, _, _) = emit_prim(m35, g_body, #bytesGet, [at(p2_outs, 0), at(gbps, 0)], int_f, sp);
+    (m36, _, g_fls) = emit_const(m35b, g_body, #bool(false), bool_f, sp);
+    m37 = emit_set_results(m36, g_body, [g_fls, at(gbps, 0)]);
+    (m38, _, gt_o) = emit_theta(m37, g_tb, g_body, [g_len], [int_f], sp);
+    m39 = emit_set_results(emit_set_results(m38, g_fb, [g_zero]), g_tb, [at(gt_o, 0)]);
+    (m40, _, gg_o) = emit_gamma_multi(m39, c2_r, [g_fb, g_tb], [at(rps2, 0)], [int_f], sp);
+    m41 = emit_set_results(m40, c2_r, [at(gg_o, 0)]);
+    (m42, f_c2) = add_func(m41, c2_r, 13);
+    sum2 = build_leaf_stage_summary(m42);
+    (_, r_gam) = try_fuse_direct_callee_producer(m42, c2_r, f_c2, false, sum2, ok_rec, no_dep, id_fuse);
+
+    match r_cry { #none -> true, _ -> false }
+        && match r_oob { #none -> true, _ -> false }
+        && match r_ok { #some(s) -> s.func == f_caller, _ -> false }
+        && match r_rb { #none -> true, _ -> false }
+        && match r_gam { #some(s) -> s.func == f_c2, _ -> false }
+}
