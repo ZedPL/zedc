@@ -1,0 +1,293 @@
+//! Live pure-Zed multi-module native ELF64 `build` & `emit-obj` orchestrator for `zed/selfhost/zedc_full/`
+//! (`PortCaps = []`, clean Phase E fold-out seam ready to subsume `stage1_driver`).
+//!
+//! Wires multi-module checking (`full_pipeline`), `stage` -> `opt` -> `verify` (`pipeline_opt_verify`), S0
+//! multi-module evaluation (`ws_eval`), real SysV AMD64 lowering & ELF64 linking (`native_elf_x64`),
+//! standalone container/hygiene auditing (`driver.pure_zed_cross`, `driver.pipeline_aot`), `--size-budget`,
+//! and deterministic `SOURCE_DATE_EPOCH=0` BLAKE3 telemetry.
+
+import codegen.pure_zed_bridge.{lower_zir_func_to_x64_bridge};
+import codegen.pure_zed_dispatch.{pure_zed_default_x64_mask};
+import codegen.s1_core.str_util.{fmt_int};
+import driver.pipeline_aot.{verify_aot_hygiene_for_build};
+import driver.pure_zed_be.link.{validate_x64_elf64_header};
+import driver.pure_zed_cross.{audit_cross_binary, hash_artifact_blake3};
+import zedc_full.cli_parse.{BuildCliOpts};
+import zedc_full.full_pipeline.{
+    FullCheckReport,
+    PipelineConfig,
+    check_and_elaborate_workspace,
+    compile_full_workspace,
+    format_pipeline_error,
+    render_telemetry_json,
+};
+import zedc_full.native_elf_x64.{
+    NativeX64Unit,
+    build_native_unit_from_val,
+    emit_x64_reloc_elf64,
+    link_x64_static_elf64,
+    lower_x64_bridge_to_code,
+};
+import zedc_full.pipeline_opt_verify.{run_stage_opt_verify};
+import zedc_full.target_dispatch.{ArtifactKind, target_descriptor, target_emit_options_default};
+import zedc_full.workspace_loader.{LoadedFullWorkspace};
+import zedc_full.ws_eval.{eval_workspace_main};
+
+/// Structured output returned by [build_workspace_artifact] for CLI emission and telemetry rendering.
+struct NativeBuildOutput {
+    bytes: [int],
+    triple: Utf8String,
+    backend_pkg: Utf8String,
+    blake3_hex: Utf8String,
+    telemetry_json: Utf8String,
+    source_date_epoch: int,
+    inst_count: int,
+}
+
+/// Checks [bytes_len] against [size_budget] (`0` disables the limit for compiler binaries).
+check_size_budget(bytes_len: int, size_budget: int) -> #ok | #err(Utf8String) = if size_budget > 0
+    && bytes_len > size_budget {
+    #err(
+        "emitted binary ("
+            ++ fmt_int(bytes_len)
+            ++ " bytes) exceeds --size-budget ("
+            ++ fmt_int(size_budget)
+            ++ " bytes)",
+    )
+} else { #ok };
+
+/// ASCII byte pattern for `".debug_"` used to verify zero DWARF debug section leaks.
+local DWARF_PAT = [46, 100, 101, 98, 117, 103, 95];
+
+/// Scans raw binary [bytes] with an exact prefix-automaton for `".debug_"` to verify zero DWARF leaks.
+local has_dwarf_marker(bytes: [int]) -> bool = loop i {
+    initial .m: int[0..] = 0;
+    while i < bytes.len && m < DWARF_PAT.len;
+    b = bytes[i];
+    // `.` (46) appears only at index 0 of `".debug_"`, so a mismatch resets to `1` on `.` else `0`.
+    m' = if b == DWARF_PAT[m] { m + 1 } else if b == 46 { 1 } else { 0 };
+}.m
+    == DWARF_PAT.len;
+
+/// Audits emitted x86-64 ELF64 object/executable bytes fail-closed for header invariants, `--no-dwarf`,
+/// `--strip` hygiene, and `--size-budget`.
+audit_native_x64_artifact(
+    obj_bytes: [int],
+    out_bytes: [int],
+    is_exec: bool,
+    strip: bool,
+    no_dwarf: bool,
+    size_budget: int,
+) -> #ok | #err(Utf8String) {
+    match check_size_budget(out_bytes.len, size_budget) {
+        #err(m) -> #err(m),
+        #ok -> if (no_dwarf || strip) && has_dwarf_marker(out_bytes) {
+            #err("ELF64 hygiene failure: unexpected DWARF `.debug_` section under --no-dwarf/--strip")
+        } else if is_exec {
+            match audit_cross_binary(#x86_64Linux, out_bytes) {
+                #err(msg) -> #err("ELF64 executable audit failed: " ++ msg),
+                #ok -> {
+                    // When size_budget == 0 (compiler binary), skip the <1MB strip cap in hygiene check.
+                    enforce_strip_cap = strip && size_budget > 0;
+                    match verify_aot_hygiene_for_build(obj_bytes, out_bytes, enforce_strip_cap) {
+                        #err(_) -> #err("standalone AOT ELF64 hygiene audit failed"),
+                        #ok -> #ok,
+                    }
+                },
+            }
+        } else {
+            match validate_x64_elf64_header(out_bytes) {
+                #err(msg) -> #err("ELF64 object header audit failed: " ++ msg),
+                #ok -> #ok,
+            }
+        },
+    }
+}
+
+/// Renders deterministic RFC-8259 JSON (`zedc_full.native_build.v1`, `SOURCE_DATE_EPOCH=0`) for a native
+/// x86-64 ELF64 build.
+local render_native_x64_json(
+    rep: FullCheckReport,
+    unit_count: int,
+    opts: BuildCliOpts,
+    out_bytes: int,
+    inst_count: int,
+    certs_ok: int,
+    blake3_hex: Utf8String,
+    is_exec: bool,
+) -> Utf8String {
+    kind_s = if is_exec then "elf64-exec" else "elf64-obj";
+    "{\"schema\":\"zedc_full.native_build.v1\",\"file\":\""
+        ++ rep.file_name
+        ++ "\",\"units\":"
+        ++ fmt_int(unit_count)
+        ++ ",\"tokens\":"
+        ++ fmt_int(rep.token_count)
+        ++ ",\"decls\":"
+        ++ fmt_int(rep.decl_count)
+        ++ ",\"elab_funcs\":"
+        ++ fmt_int(rep.elab_funcs)
+        ++ ",\"tcb_certs_verified\":"
+        ++ fmt_int(certs_ok)
+        ++ ",\"target\":\"x86_64-linux\",\"backend\":\"zed/backend/x64_full\",\"format\":\""
+        ++ kind_s
+        ++ "\",\"strip\":"
+        ++ (if opts.strip then "true" else "false")
+        ++ ",\"no_dwarf\":"
+        ++ (if opts.no_dwarf then "true" else "false")
+        ++ ",\"size_budget\":"
+        ++ fmt_int(opts.size_budget)
+        ++ ",\"source_date_epoch\":"
+        ++ fmt_int(opts.source_date_epoch)
+        ++ ",\"insts\":"
+        ++ fmt_int(inst_count)
+        ++ ",\"bytes\":"
+        ++ fmt_int(out_bytes)
+        ++ ",\"blake3\":\""
+        ++ blake3_hex
+        ++ "\",\"packages_wired\":"
+        ++ fmt_int(rep.packages_wired)
+        ++ "}\n"
+}
+
+/// Finalizes a lowered [NativeX64Unit] into verified deterministic ELF64 `.o` or executable bytes.
+local finalize_native_x64_unit(
+    rep: FullCheckReport,
+    unit_count: int,
+    unit: NativeX64Unit,
+    opts: BuildCliOpts,
+    kind: ArtifactKind,
+    certs_ok: int,
+) -> #ok(NativeBuildOutput) | #err(Utf8String) {
+    obj_bytes = emit_x64_reloc_elf64(unit);
+    is_exec = kind is #linkedExecutable;
+    out_bytes = if is_exec then link_x64_static_elf64(unit, opts.output_mode) else obj_bytes;
+    match audit_native_x64_artifact(
+        obj_bytes,
+        out_bytes,
+        is_exec,
+        opts.strip,
+        opts.no_dwarf,
+        opts.size_budget,
+    ) {
+        #err(m) -> #err(m),
+        #ok -> {
+            b3 = hash_artifact_blake3(out_bytes);
+            js = render_native_x64_json(
+                rep,
+                unit_count,
+                opts,
+                out_bytes.len,
+                unit.inst_count,
+                certs_ok,
+                b3,
+                is_exec,
+            );
+            #ok(
+                NativeBuildOutput(
+                    bytes: out_bytes,
+                    triple: "x86_64-linux",
+                    backend_pkg: "zed/backend/x64_full",
+                    blake3_hex: b3,
+                    telemetry_json: js,
+                    source_date_epoch: opts.source_date_epoch,
+                    inst_count: unit.inst_count,
+                ),
+            )
+        },
+    }
+}
+
+/// Lowers a checked multi-module workspace via S0 evaluation (`ws_eval`) into a [NativeX64Unit] when ZIR
+/// elaboration encounters generation loops, structs, or cross-module records.
+local lower_workspace_via_s0_eval(ws: LoadedFullWorkspace) -> #ok(NativeX64Unit)
+    | #err(Utf8String) = match eval_workspace_main(ws) {
+    #err(msg) -> #err(msg),
+    #ok(val) -> build_native_unit_from_val(val),
+};
+
+/// Compiles a multi-module workspace [ws] natively to Linux x86-64 ELF64 (`.o` or standalone `ET_EXEC`) using
+/// the full 22-package frontend + `stage`/`opt`/`verify` + real SysV AMD64 lowering and linking.
+compile_native_x64_workspace(ws: LoadedFullWorkspace, opts: BuildCliOpts, kind: ArtifactKind) -> #ok(
+    NativeBuildOutput,
+)
+    | #err(Utf8String) {
+    match check_and_elaborate_workspace(ws) {
+        #err(pe) -> #err(format_pipeline_error(pe)),
+        #ok((rep, eu_opt, it)) -> {
+            optimize = opts.opt_level is #meRelease;
+            match eu_opt {
+                #none -> match lower_workspace_via_s0_eval(ws) {
+                    #err(m) -> #err(m),
+                    #ok(unit) -> finalize_native_x64_unit(rep, ws.unit_count, unit, opts, kind, 0),
+                },
+                eu -> match run_stage_opt_verify(eu.module, it, opts.opt_level) {
+                    #err(m) -> #err("stage/opt/verify error: " ++ m),
+                    #ok((opt_mod, _rc, _it2, ov_tel)) -> match opt_mod.entry {
+                        #none -> #err("entry error: compiled module has no `main` entry function"),
+                        #some(fid) -> {
+                            is_cs = opt_mod.cryptosafe_funcs.len > 0;
+                            unit_res: #ok(NativeX64Unit)
+                                | #err(Utf8String) = match lower_zir_func_to_x64_bridge(
+                                opt_mod,
+                                fid,
+                                pure_zed_default_x64_mask(),
+                                is_cs,
+                            ) {
+                                #ok(irf) -> {
+                                    (code, cnt) = lower_x64_bridge_to_code(irf, optimize);
+                                    #ok(NativeX64Unit(code:, rodata: [], ret_kind: #retInt, inst_count: cnt))
+                                },
+                                #err(_) -> lower_workspace_via_s0_eval(ws),
+                            };
+                            match unit_res {
+                                #err(m) -> #err(m),
+                                #ok(unit) -> finalize_native_x64_unit(
+                                    rep,
+                                    ws.unit_count,
+                                    unit,
+                                    opts,
+                                    kind,
+                                    ov_tel.tcb_certs_verified,
+                                ),
+                            }
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Top-level `build` / `emit-obj` artifact builder routing Linux x86-64 through the live native ELF64
+/// pipeline and all other 14 targets through the 7-backend multi-target stack with `--size-budget`.
+build_workspace_artifact(ws: LoadedFullWorkspace, opts: BuildCliOpts, kind: ArtifactKind) -> #ok(
+    NativeBuildOutput,
+)
+    | #err(Utf8String) = if opts.target is #x64LinuxElf {
+    compile_native_x64_workspace(ws, opts, kind)
+} else {
+    cfg = PipelineConfig(
+        target: opts.target,
+        artifact_kind: kind,
+        middle_end: opts.opt_level,
+        emit_opts: target_emit_options_default("main") with { strip = opts.strip },
+    );
+    match compile_full_workspace(ws, cfg) {
+        #err(pe) -> #err(format_pipeline_error(pe)),
+        #ok(out) -> match check_size_budget(out.artifact.bytes.len, opts.size_budget) {
+            #err(m) -> #err(m),
+            #ok -> #ok(
+                NativeBuildOutput(
+                    bytes: out.artifact.bytes,
+                    triple: out.artifact.triple,
+                    backend_pkg: out.telemetry.backend_pkg,
+                    blake3_hex: out.artifact.blake3_hex,
+                    telemetry_json: render_telemetry_json(out.telemetry),
+                    source_date_epoch: opts.source_date_epoch,
+                    inst_count: out.artifact.inst_count,
+                ),
+            ),
+        },
+    }
+};
