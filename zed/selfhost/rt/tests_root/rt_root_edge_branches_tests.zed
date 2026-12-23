@@ -1,0 +1,225 @@
+//! Targeted unit tests sealing edge branches across top-level `zed/selfhost/rt/*.zed` modules.
+
+import rt.abi_resource_table.{
+    rt_resource_acquire,
+    rt_resource_close_once,
+    rt_resource_is_closed,
+    rt_resource_notify_error,
+    rt_resource_reclaim_on_drop,
+    rt_resource_table_new,
+};
+import rt.flat_vec.{heap_alloc_flat_from_words, heap_flat_get, heap_flat_set};
+import rt.heap.{heap_alloc_raw, heap_current_live_bytes, heap_new, heap_retain_live};
+import rt.heap_coll.{RopeConcatBody, heap_write_concat, slot_read_concat};
+import rt.heap_raw.{heap_empty_slot, heap_slot_set, rc_header_new};
+import rt.heap_tags.{obj_tag_pam_seq, obj_tag_rope_concat};
+import rt.persist_store.{DecodedWalFrame, replay_wal_to_live_rows};
+import rt.pmu_port.{
+    pack_pmu_handle,
+    pmu_registry_close,
+    pmu_registry_open,
+    pmu_registry_scripted,
+    pmu_registry_start,
+    pmu_registry_stop_read,
+};
+import rt.pvec.{heap_alloc_pvec, heap_pvec_set};
+import rt.replay_merkle.{replay_merkle_decode, replay_merkle_magic_v3};
+import rt.rope_utf8.{utf8_bytes_to_string};
+import rt.word.{Word, word_int, word_raw_eq, word_unit};
+import rt.word_atoms.{tag_f64};
+import rt.word_cmp_key.{ptr_set_contains, ptr_set_insert, ptr_set_new};
+import rt.word_cmp_leaf.{cmp_exact_ints, seq_len_ptr};
+
+/// Verifies stale-token rejection in `abi_resource_table` after drop reclamation and slot reuse.
+@test
+test_abi_resource_table_stale_slot_updates() -> bool {
+    t0 = rt_resource_table_new();
+    (t1, tok0) = rt_resource_acquire(t0, 7, 100, true) else #slotExhausted -> @sentinel ((t0, -1));
+    // Reclaiming sets `RECLAIMED_BIT` on slot 0 so `tok0` becomes stale even before reuse.
+    t2 = rt_resource_reclaim_on_drop(t1, tok0);
+    // Re-acquiring reuses slot 0 with bumped generation, keeping `tok0` stale.
+    (t3, tok1) = rt_resource_acquire(t2, 7, 200, false) else #slotExhausted -> @sentinel ((t2, -1));
+    // Stale token rejected on close, notify_error, is_closed, and reclaim_on_drop.
+    ok_stale_close = match rt_resource_close_once(t3, tok0) { #staleSlot -> true, _ -> false };
+    ok_stale_err = match rt_resource_notify_error(t3, tok0, 9) { #staleSlot -> true, _ -> false };
+    ok_stale_chk = match rt_resource_is_closed(t3, tok0) { #staleSlot -> true, _ -> false };
+    t4 = rt_resource_reclaim_on_drop(t3, tok0);
+    // Live re-acquired token `tok1` remains valid and closes cleanly once.
+    ok_live = match rt_resource_close_once(t4, tok1) { #staleSlot -> false, (_, did_close) -> did_close };
+    tok0 != tok1 && ok_stale_close && ok_stale_err && ok_stale_chk && ok_live
+}
+
+/// Verifies `heap_coll.slot_read_concat` sentinel defaults on empty slots and normal round-trips.
+@test
+test_heap_coll_concat_sentinel_and_roundtrip() -> bool {
+    // Reading an empty `HeapSlot` exercises both `gi` and `gw` out-of-bounds sentinel paths.
+    empty_body = slot_read_concat(heap_empty_slot());
+    ok_empty = word_raw_eq(empty_body.left, word_unit())
+        && word_raw_eq(empty_body.right, word_unit())
+        && empty_body.left_bytes == 0
+        && empty_body.total_bytes == 0
+        && empty_body.left_chars == 0
+        && empty_body.total_chars == 0;
+    // Normal write + read round-trip preserves all 6 fields.
+    h0 = heap_new();
+    hdr = rc_header_new(obj_tag_rope_concat(), 0, 0, 2, 2, 0);
+    (h1, addr) = heap_alloc_raw(h0, hdr, [], [], []) else #rtErr(_) -> @sentinel ((h0, 0));
+    want = RopeConcatBody(
+        left: word_int(11),
+        right: word_int(22),
+        left_bytes: 3,
+        total_bytes: 7,
+        left_chars: 3,
+        total_chars: 6,
+    );
+    h2 = heap_write_concat(h1, addr, want);
+    got = slot_read_concat(h2.slots[addr - 1] else #outOfBounds -> @sentinel heap_empty_slot());
+    ok_empty
+        && word_raw_eq(got.left, want.left)
+        && word_raw_eq(got.right, want.right)
+        && got.left_bytes == want.left_bytes
+        && got.total_bytes == want.total_bytes
+        && got.left_chars == want.left_chars
+        && got.total_chars == want.total_chars
+}
+
+/// Verifies `word_cmp_leaf` zero-equal exact ints and empty-word `PamSeq` length fallback.
+@test
+test_word_cmp_leaf_zero_and_pam_seq_empty_words() -> bool {
+    h0 = heap_new();
+    // Exact zero vs zero exercises `so == #eq && sa == 0` in `cmp_signed_limbs`.
+    ok_zero = cmp_exact_ints(h0, word_int(0), 0, word_int(0), 0) == #eq
+        && cmp_exact_ints(h0, word_int(-5), 0, word_int(5), 0) == #lt;
+    // A `PamSeq` slot with empty `words` returns length `0` via the fallback branch in `seq_len_ptr`.
+    hdr = rc_header_new(obj_tag_pam_seq(), 0, 0, 0, 0, 0);
+    (h1, addr) = heap_alloc_raw(h0, hdr, [], [], []) else #rtErr(_) -> @sentinel ((h0, 0));
+    h2 = heap_slot_set(
+        h1,
+        addr,
+        (h1.slots[addr - 1] else #outOfBounds -> @sentinel heap_empty_slot()) with { words = [] },
+    );
+    ok_zero && addr > 0 && seq_len_ptr(h2, addr) == 0
+}
+
+/// Verifies `PtrSet` linear-probing collision traversal in `word_cmp_key.ptr_set_contains`.
+@test
+test_word_cmp_key_ptr_set_collision_probe() -> bool {
+    // Insert 28 distinct keys so open-addressed buckets collide and wrap on lookup.
+    s_filled = loop i {
+        initial .s = ptr_set_new();
+        while i < 28;
+        (s1, _) = ptr_set_insert(s, i * 17 + 3);
+        s' = s1;
+    }.s;
+    all_hit = loop i {
+        initial .ok = true;
+        while i < 28 && ok;
+        ok' = ptr_set_contains(s_filled, i * 17 + 3);
+    }.ok;
+    // Query 64 absent keys so non-matching occupied slots force linear probe steps.
+    all_miss = loop i {
+        initial .ok = true;
+        while i < 64 && ok;
+        ok' = !ptr_set_contains(s_filled, i * 17 + 4);
+    }.ok;
+    s_filled.len == 28 && all_hit && all_miss
+}
+
+/// Verifies `flat_vec` heterogeneous rejection and shared COW `heap_flat_set`.
+@test
+test_flat_vec_heterogeneous_and_cow_set() -> bool {
+    h0 = heap_new();
+    // Heterogeneous arrays starting with int or f64 must return `#none`.
+    ok_het_i = match heap_alloc_flat_from_words(h0, [word_int(1), word_unit()]) { #none -> true, _ -> false };
+    ok_het_f = match heap_alloc_flat_from_words(h0, [Word(tag: tag_f64(), payload: 0), word_int(2)]) {
+        #none -> true,
+        _ -> false,
+    };
+    // Shared (`RC == 2`) flat array set copies on write and preserves the original.
+    (h1, fw) = match heap_alloc_flat_from_words(h0, [word_int(10), word_int(20), word_int(30)]) {
+        #some(p) -> p,
+        _ -> (h0, word_unit()),
+    };
+    h2 = heap_retain_live(h1, fw);
+    (h3, fw2) = match heap_flat_set(h2, fw, 1, word_int(99)) {
+        #rtErr(_) -> @sentinel ((h2, word_unit())),
+        p -> p,
+    };
+    v_old = heap_flat_get(h3, fw, 1) else #rtErr(_) -> @sentinel word_unit();
+    v_new = heap_flat_get(h3, fw2, 1) else #rtErr(_) -> @sentinel word_unit();
+    ok_het_i && ok_het_f && word_raw_eq(v_old, word_int(20)) && word_raw_eq(v_new, word_int(99))
+}
+
+/// Verifies `replay_merkle_decode` rejects corrupt counts and `utf8_bytes_to_string` stops on bad UTF-8.
+@test
+test_replay_merkle_corrupt_count_and_utf8_invalid() -> bool {
+    // Valid 104-byte header with `ZEDRLOG3` magic and `event_count = 1` but 0 trailing entry bytes.
+    hdr = loop i {
+        initial .bs = replay_merkle_magic_v3().push(1);
+        while i < 95;
+        bs' = bs.push(0);
+    }.bs;
+    ok_corrupt = match replay_merkle_decode(hdr) { #wireCorrupt(104) -> true, _ -> false };
+    // Invalid leading byte `0xFF` after ASCII "hi" terminates decoding cleanly without garbage.
+    ok_utf8 = utf8_bytes_to_string([104, 105, 255]) == "hi" && utf8_bytes_to_string([255]) == "";
+    ok_corrupt && ok_utf8
+}
+
+/// Verifies `pmu_port` OOB handle rejection across start/stop_read/close and empty-steps start.
+@test
+test_pmu_port_oob_handles_and_empty_steps() -> bool {
+    reg0 = pmu_registry_scripted(false, []);
+    bad_h = pack_pmu_handle(5, 1);
+    ok_oob_start = match pmu_registry_start(reg0, bad_h) { #pmuUnavailable -> true, _ -> false };
+    ok_oob_stop = match pmu_registry_stop_read(reg0, bad_h) { #pmuUnavailable -> true, _ -> false };
+    ok_oob_close = match pmu_registry_close(reg0, bad_h) { #pmuUnavailable -> true, _ -> false };
+    // Opening and starting a handle when `steps` is empty exercises the `sh >= steps.len` branch.
+    (reg1, h1) = match pmu_registry_open(reg0) {
+        (#pmuUnavailable | #pmuMultiplexed) -> @sentinel ((reg0, 0)),
+        p -> p,
+    };
+    ok_empty_start = match pmu_registry_start(reg1, h1) {
+        (#pmuUnavailable | #pmuMultiplexed) -> false,
+        r2 -> r2.slots.len == 1 && r2.slots[0].started,
+    };
+    ok_oob_start && ok_oob_stop && ok_oob_close && ok_empty_start
+}
+
+/// Verifies `persist_store.replay_wal_to_live_rows` overwrites, deletes, missing deletes, and reinserts.
+@test
+test_persist_store_wal_replay_edges() -> bool {
+    f1 = DecodedWalFrame(
+        generation: 1,
+        schema_version: 1,
+        ops: [
+            #walPut([1], [10]),
+            #walPut([2], [20]),
+            #walPut([1], [11]),
+            #walDelete([9]),
+            #walDelete([2]),
+            #walPut([2], [22]),
+        ],
+        frame_hash: [],
+    );
+    rows = replay_wal_to_live_rows([f1]);
+    rows.len == 2 && rows[0] == ([1], [11]) && rows[1] == ([2], [22])
+}
+
+/// Verifies `pvec_set` OOM error propagation when cloning parent trie nodes on a shared deep `PVec`.
+@test
+test_pvec_set_shared_trie_parent_oom() -> bool {
+    // Build a 65-element `PVec` (2-level radix-32 trie: inner root -> 2 leaves + 1-item tail).
+    items: [Word] = loop i {
+        initial .xs: [Word] = [];
+        while i < 65;
+        xs' = xs.push(word_int(i));
+    }.xs;
+    h0 = heap_new();
+    (h1, pv) = match heap_alloc_pvec(h0, items) { #rtErr(_) -> @sentinel ((h0, word_unit())), p -> p };
+    // Retain `pv` (`RC == 2`) so updating index 0 must clone leaf AND parent node.
+    h2 = heap_retain_live(h1, pv);
+    // Allow space for one 32-word `PVecNode` clone (~536B) so the second parent clone hits OOM.
+    live_now = heap_current_live_bytes(h2);
+    h_tight = h2 with { has_max_live_bytes = true, max_live_bytes = live_now + 600 };
+    match heap_pvec_set(h_tight, pv, 0, word_int(777)) { #rtErr(_) -> true, _ -> false }
+}
