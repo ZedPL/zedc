@@ -1,0 +1,416 @@
+//! Unit tests for `codegen.dwarf5` and `codegen.dwarf5_read` covering DWARF5 section encoding, line-program
+//! decoding, header form parsing, error diagnostics, and relocation patching.
+
+import codegen.dwarf5.{
+    FuncDebugRecord,
+    FuncLineLoc,
+    emit_dwarf5_sections,
+    encode_func_line_seq,
+    encode_line_header,
+    resolve_reloc_symbol,
+    sanitize_dwarf_str,
+    slice_locs,
+};
+import codegen.dwarf5.frame.{SysVUnwindRecord, sysv_x86_64_cie};
+import codegen.dwarf5_read.{
+    apply_debug_reloc_patch,
+    inspect_dwarf5_line_section,
+    read_cstr,
+    resolve_line_file,
+};
+import codegen.s1_core.bytes_util.{
+    patch_u32_le,
+    push_bytes,
+    push_cstr,
+    push_sleb128,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+    push_u8,
+    push_uleb128,
+    read_u32_le,
+    read_u64_le,
+};
+import span.types.{span_synthetic};
+
+/// Builds a synthetic DWARF5 `.debug_line` section from custom header parameters, raw dir/file tables, and
+/// raw line-program bytecode.
+local mk_line_section(
+    ver: int,
+    line_base: int,
+    line_range: int,
+    op_base: int,
+    tables: [int],
+    prog: [int],
+) -> [int] {
+    b0 = push_u8(push_u8(push_u16_le(push_u32_le([], 0), ver), 8), 0);
+    hdr_len_pos = b0.len;
+    b1 = push_u32_le(b0, 0);
+    hdr_start = b1.len;
+    // min_inst_len=1, max_ops=1, default_is_stmt=1, line_base, line_range, op_base.
+    b2 = push_bytes(b1, [1, 1, 1, line_base, line_range, op_base]);
+    std_cnt = if op_base > 0 then op_base - 1 else 0;
+    b3 = loop i {
+        initial .acc = b2;
+        while i < std_cnt;
+        acc*.push(0);
+    }.acc;
+    b4 = push_bytes(b3, tables);
+    b5 = patch_u32_le(b4, hdr_len_pos, b4.len - hdr_start);
+    b6 = push_bytes(b5, prog);
+    patch_u32_le(b6, 0, b6.len - 4)
+}
+
+/// Builds a valid minimal directory+file name table containing one dir and [files] path entries.
+local mk_simple_tables(files: [Utf8String]) -> [int] {
+    // Dir table: 1 format (LNCT_path=1, FORM_string=8), 1 dir (".").
+    d = push_cstr(push_bytes([], [1, 1, 8, 1]), ".");
+    // File table: 1 format (LNCT_path=1, FORM_string=8), files.len entries.
+    f0 = push_uleb128(push_bytes(d, [1, 1, 8]), files.len);
+    loop i {
+        initial .acc = f0;
+        while i < files.len;
+        acc' = push_cstr(acc, files[i]);
+    }.acc
+}
+
+/// Verifies `sanitize_dwarf_str` strips NUL and non-ASCII bytes and returns fallback when empty.
+test_sanitize_dwarf_str() -> bool {
+    nul = from_codepoint(0);
+    non_ascii = from_codepoint(200);
+    s1 = sanitize_dwarf_str("hello.zed", "<fb>");
+    s2 = sanitize_dwarf_str("a" ++ nul ++ "b" ++ non_ascii ++ "c", "<fb>");
+    s3 = sanitize_dwarf_str("", "<fb>");
+    s4 = sanitize_dwarf_str(nul ++ non_ascii, "<fb>");
+    s1 == "hello.zed" && s2 == "abc" && s3 == "<fb>" && s4 == "<fb>"
+} test { test_sanitize_dwarf_str() -> true }
+
+/// Verifies `resolve_reloc_symbol` on valid/invalid `#sym` indices and present/missing `#section` names.
+test_resolve_reloc_symbol() -> bool {
+    syms = [10, 20, 30];
+    secs = Map().set(".debug_info", 77).set(".debug_line", 88);
+    ok_sym = match resolve_reloc_symbol(#sym(1), syms, secs) { #ok(v) -> v == 20, #err(_) -> false };
+    bad_neg = match resolve_reloc_symbol(#sym(-1), syms, secs) { #err(#dwarf(_)) -> true, _ -> false };
+    bad_oob = match resolve_reloc_symbol(#sym(3), syms, secs) { #err(#dwarf(_)) -> true, _ -> false };
+    ok_sec = match resolve_reloc_symbol(#section(".debug_info"), syms, secs) {
+        #ok(v) -> v == 77,
+        #err(_) -> false,
+    };
+    bad_sec = match resolve_reloc_symbol(#section(".missing"), syms, secs) {
+        #err(#dwarf(_)) -> true,
+        _ -> false,
+    };
+    ok_sym && bad_neg && bad_oob && ok_sec && bad_sec
+} test { test_resolve_reloc_symbol() -> true }
+
+/// Verifies `emit_dwarf5_sections` sorting, filtering, deduplication, `.debug_frame`, and decode roundtrip.
+test_emit_and_decode_roundtrip() -> bool {
+    sp = span_synthetic();
+    // Unsorted 5-element line_locs with out-of-range offsets, duplicates, same/diff file/line/col.
+    locs_unsorted = [
+        FuncLineLoc(pc_offset: -4, file_idx: 0, line: 99, column: 1),
+        FuncLineLoc(pc_offset: 24, file_idx: 1, line: 15, column: 4),
+        FuncLineLoc(pc_offset: 8, file_idx: 0, line: 10, column: 2),
+        FuncLineLoc(pc_offset: 8, file_idx: 0, line: 10, column: 2),
+        FuncLineLoc(pc_offset: 16, file_idx: 0, line: 10, column: 6),
+        FuncLineLoc(pc_offset: 4, file_idx: 1, line: 1, column: 0),
+        FuncLineLoc(pc_offset: 12, file_idx: 0, line: 12, column: 6),
+        FuncLineLoc(pc_offset: 64, file_idx: 0, line: 88, column: 1),
+    ];
+    f0 = FuncDebugRecord(
+        func_id: 0,
+        name: "f_unsorted",
+        code_base: 4096,
+        code_size: 32,
+        decl_file: 1,
+        decl_line: 1,
+        decl_col: 0,
+        span: sp,
+        line_locs: locs_unsorted,
+    );
+    // Already-sorted multi-loc starting at pc_offset == 0 (needs_entry == false).
+    f1 = FuncDebugRecord(
+        func_id: 1,
+        name: "f_sorted",
+        code_base: 8192,
+        code_size: 20,
+        decl_file: 0,
+        decl_line: 5,
+        decl_col: 3,
+        span: sp,
+        line_locs: [
+            FuncLineLoc(pc_offset: 0, file_idx: 0, line: 5, column: 3),
+            FuncLineLoc(pc_offset: 10, file_idx: 0, line: 6, column: 3),
+        ],
+    );
+    // Empty line_locs with decl_line/decl_col == 0 (fallback to 1,1).
+    f2 = FuncDebugRecord(
+        func_id: 2,
+        name: "",
+        code_base: 12288,
+        code_size: 16,
+        decl_file: 0,
+        decl_line: 0,
+        decl_col: 0,
+        span: sp,
+        line_locs: [],
+    );
+    // Zero code_size function must be skipped.
+    f_skip = FuncDebugRecord(
+        func_id: 3,
+        name: "f_empty",
+        code_base: 0,
+        code_size: 0,
+        decl_file: 0,
+        decl_line: 1,
+        decl_col: 1,
+        span: sp,
+        line_locs: [],
+    );
+    u0: Map(int, SysVUnwindRecord) = Map();
+    unwinds = u0.set(0, SysVUnwindRecord(func_id: 0, code_size: 32, cfi_ops: [14, 16]));
+    b1 = emit_dwarf5_sections(
+        [f0, f1, f2, f_skip],
+        ["main.zed", "helper.zed"],
+        "/work/proj",
+        "mod",
+        #some(sysv_x86_64_cie()),
+        unwinds,
+    );
+    // Second emit: empty source_files, comp_dir == ".", cie_opt == #none, single-element line_locs.
+    f_one = FuncDebugRecord(
+        func_id: 4,
+        name: "f_one",
+        code_base: 512,
+        code_size: 12,
+        decl_file: 0,
+        decl_line: 3,
+        decl_col: 2,
+        span: sp,
+        line_locs: [FuncLineLoc(pc_offset: 0, file_idx: 0, line: 3, column: 2)],
+    );
+    b2 = emit_dwarf5_sections([f_one], [], ".", "solo.zed", #none, u0);
+    dec1 = inspect_dwarf5_line_section(b1.debug_line);
+    dec2 = inspect_dwarf5_line_section(b2.debug_line);
+    ok1 = match dec1 {
+        #err(_) -> false,
+        #ok(rows) -> rows.len == b1.summary.line_rows
+            && rows.len == 9
+            && rows[0].address == 4096
+            && rows[0].file == "helper.zed"
+            && rows[0].line == 1
+            && rows[6].address == 8192
+            && rows[6].file == "main.zed"
+            && rows[6].line == 5
+            && rows[8].address == 12288
+            && rows[8].line == 1
+            && rows[8].column == 1,
+    };
+    ok2 = match dec2 {
+        #err(_) -> false,
+        #ok(rows) -> rows.len == 1
+            && rows[0].file == "solo.zed"
+            && rows[0].address == 512
+            && rows[0].line == 3,
+    };
+    b1.summary.functions == 3
+        && b1.summary.line_rows == 9
+        && b1.summary.files == 2
+        && b1.relocs.len == 3
+        && b1.debug_frame.len > 0
+        && b1.debug_frame.len mod 8 == 0
+        && b1.debug_info.len > 12
+        && b1.debug_abbrev.len == 6
+        && b2.summary.functions == 1
+        && b2.summary.line_rows == 1
+        && b2.summary.files == 1
+        && b2.debug_frame.len == 0
+        && ok1
+        && ok2
+} test { test_emit_and_decode_roundtrip() -> true }
+
+/// Verifies `inspect_dwarf5_line_section` header validation and all `DW_FORM_*` table parsing paths.
+test_dwarf5_read_headers_and_forms() -> bool {
+    is_err = (r: #ok([_]) | #err(_)) -> match r { #err(#dwarf(_)) -> true, _ -> false };
+    // 1. Truncated header (< 12 bytes) and wrong DWARF version (4).
+    e_trunc = is_err(inspect_dwarf5_line_section([1, 2, 3, 4]));
+    e_ver = is_err(inspect_dwarf5_line_section(mk_line_section(4, 251, 14, 13, mk_simple_tables([]), [])));
+    // 2. prog_start > bs.len and unit_end > bs.len.
+    bad_hdr = push_u32_le(push_u8(push_u8(push_u16_le(push_u32_le([], 20), 5), 8), 0), 999);
+    e_prog_oob = is_err(inspect_dwarf5_line_section(bad_hdr));
+    bad_unit = push_u32_le(push_u8(push_u8(push_u16_le(push_u32_le([], 999), 5), 8), 0), 0);
+    e_unit_oob = is_err(inspect_dwarf5_line_section(bad_unit));
+    // 3. Valid section exercising FORM_string(8), FORM_udata(15), FORM_data1(11), FORM_data2(5),
+    //    FORM_data4(6), FORM_line_strp(31), FORM_data8(7), positive line_base=2, op_base=0.
+    dir_all = push_bytes(
+        push_cstr(push_bytes([], [7, 1, 8, 2, 15, 3, 11, 4, 5, 5, 6, 6, 31, 7, 7, 1]), "/dir"),
+        [42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    );
+    // File table with 0 files (tests resolve_line_file empty-files branch).
+    tbl_all = push_bytes(dir_all, [1, 1, 8, 0]);
+    sec_all = mk_line_section(5, 2, 14, 0, tbl_all, [1]);
+    ok_all = match inspect_dwarf5_line_section(sec_all) {
+        #ok(rows) -> rows.len == 1 && rows[0].file == "" && rows[0].line == 1,
+        #err(_) -> false,
+    };
+    // 4. Truncated / invalid forms & name table errors (dir table & file table).
+    mk_t = (t: [int]) -> mk_line_section(5, 251, 14, 13, t, []);
+    // Truncated dir format count (empty tables).
+    e_dir_cnt = is_err(inspect_dwarf5_line_section(mk_t([])));
+    // Truncated content-type uleb (0x80 continuation with EOF).
+    e_ct_uleb = is_err(inspect_dwarf5_line_section(mk_t([1, 128])));
+    // Truncated form uleb.
+    e_fm_uleb = is_err(inspect_dwarf5_line_section(mk_t([1, 1, 128])));
+    // Truncated entry count uleb.
+    e_ec_uleb = is_err(inspect_dwarf5_line_section(mk_t([1, 1, 8, 128])));
+    // Unterminated FORM_string (no NUL byte).
+    e_cstr = is_err(inspect_dwarf5_line_section(mk_t([1, 1, 8, 1, 65, 66])));
+    // Truncated FORM_udata, FORM_data1, FORM_data2, FORM_data4, FORM_line_strp, FORM_data8, unknown form.
+    e_udata = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 15, 1, 128])));
+    e_d1 = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 11, 1])));
+    e_d2 = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 5, 1, 0])));
+    e_d4 = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 6, 1, 0, 0])));
+    e_ls = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 31, 1, 0, 0, 0])));
+    e_d8 = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 7, 1, 0, 0, 0, 0])));
+    e_unk = is_err(inspect_dwarf5_line_section(mk_t([1, 2, 99, 1, 0])));
+    // Valid dir table followed by invalid file table (triggers second parse_dwarf5_name_table #err).
+    valid_dir = push_cstr(push_bytes([], [1, 1, 8, 1]), ".");
+    e_file_tbl = is_err(inspect_dwarf5_line_section(mk_t(valid_dir)));
+    e_trunc
+        && e_ver
+        && e_prog_oob
+        && e_unit_oob
+        && ok_all
+        && e_dir_cnt
+        && e_ct_uleb
+        && e_fm_uleb
+        && e_ec_uleb
+        && e_cstr
+        && e_udata
+        && e_d1
+        && e_d2
+        && e_d4
+        && e_ls
+        && e_d8
+        && e_unk
+        && e_file_tbl
+} test { test_dwarf5_read_headers_and_forms() -> true }
+
+/// Verifies every line-program VM opcode, special opcodes, out-of-bounds file fallback, and error paths.
+test_dwarf5_line_vm_opcodes_and_errors() -> bool {
+    tbl = mk_simple_tables(["first.zed", "second.zed"]);
+    // Build a program exercising: set_address, advance_pc, advance_line (+/-), set_file (valid + OOB),
+    // set_column, copy, unknown ext_op (99), special opcode (op=20), unhandled std op (6), end_sequence, and
+    // zero-length ext_op right at end of buffer.
+    p0 = push_u64_le([0, 9, 2], 4096);
+    p1 = push_uleb128(push_u8(p0, 2), 4);
+    p2 = push_sleb128(push_u8(p1, 3), 9);
+    p3 = push_uleb128(push_u8(p2, 4), 1);
+    p4 = push_uleb128(push_u8(p3, 5), 7);
+    p5 = push_u8(p4, 1);
+    // Out-of-bounds file index (99) -> falls back to files[0] ("first.zed").
+    p6 = push_uleb128(push_u8(p5, 4), 99);
+    // Special opcode 20 with op_base=13, line_base=-5, line_range=14: adj=7, addr += 7/14=0, line += -5 +
+    // 7%14 = +2 (10 -> 12).
+    p7 = push_u8(p6, 20);
+    // Unknown extended opcode (len=2, ext_op=99, payload=0) + unhandled std op (6) + end_sequence.
+    p8 = push_bytes(p7, [0, 2, 99, 0, 6, 0, 1, 1, 0, 0]);
+    sec = mk_line_section(5, 251, 14, 13, tbl, p8);
+    ok_vm = match inspect_dwarf5_line_section(sec) {
+        #err(_) -> false,
+        #ok(rows) -> rows.len == 2
+            && rows[0].file == "second.zed"
+            && rows[0].address == 4100
+            && rows[0].line == 10
+            && rows[0].column == 7
+            && rows[1].file == "first.zed"
+            && rows[1].address == 4100
+            && rows[1].line == 12
+            && rows[1].column == 7,
+    };
+    // Special opcode with line_range == 0 falls through to else branch (ignored).
+    sec_lr0 = mk_line_section(5, 251, 0, 13, tbl, [20]);
+    ok_lr0 = match inspect_dwarf5_line_section(sec_lr0) { #ok(rows) -> rows.len == 0, #err(_) -> false };
+    // Truncated operand error paths for ext(0), advance_pc(2), advance_line(3), set_file(4), set_column(5).
+    is_err = (prog: [int]) -> match inspect_dwarf5_line_section(mk_line_section(5, 251, 14, 13, tbl, prog)) {
+        #err(#dwarf(_)) -> true,
+        _ -> false,
+    };
+    ok_errs = is_err([0, 128])
+        && is_err([2, 128])
+        && is_err([3, 128])
+        && is_err([4, 128])
+        && is_err([5, 128]);
+    // Truncated DW_LNE_set_address at EOF (len=3, ext_op=2, only 2 bytes) falls back to address 0.
+    sec_taddr = mk_line_section(5, 251, 14, 13, tbl, [0, 3, 2, 1, 2, 1]);
+    ok_taddr = match inspect_dwarf5_line_section(sec_taddr) {
+        #ok(rows) -> rows.len == 1 && rows[0].address == 0,
+        #err(_) -> false,
+    };
+    // Invalid UTF-8 bytes in DW_FORM_string fall back to "" via byte_list_to_str sentinel.
+    bad_utf8_tbl = push_bytes(push_cstr(push_bytes([], [1, 1, 8, 1]), "."), [1, 1, 8, 1, 255, 254, 0]);
+    sec_utf8 = mk_line_section(5, 251, 14, 13, bad_utf8_tbl, [4, 0, 1]);
+    ok_utf8 = match inspect_dwarf5_line_section(sec_utf8) {
+        #ok(rows) -> rows.len == 1 && rows[0].file == "",
+        #err(_) -> false,
+    };
+    ok_vm && ok_lr0 && ok_errs && ok_taddr && ok_utf8
+} test { test_dwarf5_line_vm_opcodes_and_errors() -> true }
+
+/// Verifies internal `dwarf5` and `dwarf5_read` helper edge cases (`slice_locs`, `encode_line_header`,
+/// `encode_func_line_seq`, `read_cstr`, and `resolve_line_file`).
+test_dwarf5_helpers_edge_cases() -> bool {
+    sp = span_synthetic();
+    l0 = FuncLineLoc(pc_offset: 0, file_idx: 0, line: 1, column: 1);
+    l1 = FuncLineLoc(pc_offset: 4, file_idx: 0, line: 2, column: 1);
+    // slice_locs: negative start, past-end, inverted range, normal slice.
+    sl_neg = slice_locs([l0, l1], -1, 1);
+    sl_oob = slice_locs([l0, l1], 1, 4);
+    sl_inv = slice_locs([l0, l1], 2, 1);
+    ok_sl = sl_neg.len == 1 && sl_neg[0].pc_offset == 0 && sl_oob.len == 1 && sl_inv.len == 0;
+    // encode_line_header with empty files list populates fallback entry 0 + entry 1 and decodes cleanly.
+    hdr_empty = encode_line_header(".", "empty.zed", []);
+    sec_empty = patch_u32_le(push_bytes(hdr_empty, [1]), 0, hdr_empty.len + 1 - 4);
+    ok_hdr = match inspect_dwarf5_line_section(sec_empty) {
+        #ok(rows) -> rows.len == 1 && rows[0].file == "empty.zed",
+        #err(_) -> false,
+    };
+    // encode_func_line_seq with code_size == 0 covers tail_adv == 0 (no trailing DW_LNS_advance_pc).
+    f_zero = FuncDebugRecord(
+        func_id: 9,
+        name: "zero",
+        code_base: 0,
+        code_size: 0,
+        decl_file: 1,
+        decl_line: 1,
+        decl_col: 0,
+        span: sp,
+        line_locs: [],
+    );
+    buf_z, rel_z, rows_z = encode_func_line_seq([], [], f_zero, 0);
+    ok_seq = rows_z == 1 && rel_z.len == 1 && buf_z.len > 10;
+    // read_cstr negative offset, EOF, valid string, and invalid UTF-8; resolve_line_file negative index.
+    ok_cstr = match read_cstr([65, 0], -1) { #err(#dwarf(_)) -> true, _ -> false }
+        && match read_cstr([65, 66, 0], 0) { #ok((s, nxt)) -> s == "AB" && nxt == 3, #err(_) -> false }
+        && match read_cstr([255, 0], 0) { #ok((s, nxt)) -> s == "" && nxt == 2, #err(_) -> false };
+    ok_rf = resolve_line_file(["a.zed", "b.zed"], -1) == "a.zed"
+        && resolve_line_file(["a.zed", "b.zed"], 1) == "b.zed"
+        && resolve_line_file(["a.zed"], 5) == "a.zed"
+        && resolve_line_file([], 0) == "";
+    ok_sl && ok_hdr && ok_seq && ok_cstr && ok_rf
+} test { test_dwarf5_helpers_edge_cases() -> true }
+
+/// Verifies `apply_debug_reloc_patch` for 32-bit and 64-bit patches and out-of-bounds guards.
+test_apply_debug_reloc_patch() -> bool {
+    buf = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    p4 = apply_debug_reloc_patch(buf, 2, 4, 305419896);
+    p8 = apply_debug_reloc_patch(buf, 1, 8, 72623859790382856);
+    neg = apply_debug_reloc_patch(buf, -1, 4, 123);
+    oob = apply_debug_reloc_patch(buf, 8, 4, 123);
+    ok4 = match read_u32_le(p4, 2) { #outOfBounds -> false, v -> v == 305419896 } && p4[0] == 0 && p4[6] == 0;
+    ok8 = match read_u64_le(p8, 1) { #outOfBounds -> false, v -> v == 72623859790382856 }
+        && p8[0] == 0
+        && p8[9] == 0;
+    ok_noop = neg == buf && oob == buf;
+    ok4 && ok8 && ok_noop
+} test { test_apply_debug_reloc_patch() -> true }

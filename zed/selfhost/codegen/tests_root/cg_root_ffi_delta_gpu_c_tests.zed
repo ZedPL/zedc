@@ -1,0 +1,331 @@
+//! Comprehensive unit tests for `ffi_ctor_audit.zed` and `mlir.zed`.
+//!
+//! Exercises `-MMD` depfile parsing, continuation unfolding, GNU Make escaping, merge sort/dedup, BLAKE3
+//! header pinning, mismatch detection, combined binary + header security auditing, and MLIR lowering.
+
+import codegen.ffi_ctor_audit.{
+    HeaderPinManifest,
+    audit_ffi_binary_and_headers_bytes,
+    byte_or,
+    compute_header_pin_aggregate,
+    ffi_ctor_audit_default_policy,
+    find_first_digest_mismatch,
+    find_target_colon,
+    parse_mmd_depfile,
+    pin_headers_from_depfile_map,
+    tokenize_prereqs_scan,
+    unfold_continuations,
+    verify_header_pins_map,
+};
+import codegen.mlir.{lower_mlir, plan_compile_mlir};
+import codegen.s2_core.abi.{atom_table_default};
+import codegen.s2_core.bits.{str_contains};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_region_results};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule, zir_module_new};
+
+/// Writes one unsigned byte into [buf] at [off].
+local put_u8(buf: [int], off: int, v: int) -> [int] = if off >= 0 && off < buf.len {
+    buf.set(off, v mod 256)
+} else { buf };
+
+/// Writes a little-endian `u16` into [buf] at [off].
+local put_u16(buf: [int], off: int, v: int) -> [int] = put_u8(put_u8(buf, off, v), off + 1, v div 256);
+
+/// Writes a little-endian `u32` into [buf] at [off].
+local put_u32(buf: [int], off: int, v: int) -> [int] = put_u16(
+    put_u16(buf, off, v mod 65536),
+    off + 2,
+    v div 65536,
+);
+
+/// Builds a minimal clean 64-byte little-endian ELF64 image with zero section/program headers.
+local build_clean_elf64() -> [int] {
+    z = loop i {
+        initial .a: [int] = [];
+        while i < 64;
+        a' = a.push(0);
+    }.a;
+    // ELF magic `\x7fELF`, class=2 (ELF64), data=1 (little-endian).
+    put_u8(put_u8(put_u8(put_u8(put_u8(put_u8(z, 0, 127), 1, 69), 2, 76), 3, 70), 4, 2), 5, 1)
+}
+
+/// Builds a minimal ELF64 image containing a `.init_array` section that fails static ctor auditing.
+local build_ctor_violation_elf64() -> [int] {
+    z = loop i {
+        initial .a: [int] = [];
+        while i < 208;
+        a' = a.push(0);
+    }.a;
+    b0 = put_u8(put_u8(put_u8(put_u8(put_u8(put_u8(z, 0, 127), 1, 69), 2, 76), 3, 70), 4, 2), 5, 1);
+    // e_shoff=64, e_shentsize=64, e_shnum=2, e_shstrndx=1
+    b1 = put_u16(put_u16(put_u16(put_u32(b0, 40, 64), 58, 64), 60, 2), 62, 1);
+    // shdr[1]: sh_name=1, sh_type=14 (SHT_INIT_ARRAY), sh_offset=192, sh_size=16
+    b2 = put_u32(put_u32(put_u32(put_u32(b1, 128, 1), 132, 14), 152, 192), 160, 16);
+    nm = [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+    loop i {
+        initial .acc = b2;
+        while i < nm.len;
+        acc' = put_u8(acc, 193 + i, nm[i]);
+    }.acc
+}
+
+/// Verifies `byte_or`, `unfold_continuations`, and `find_target_colon` across edge cases.
+test_mmd_low_level_scanners() -> bool {
+    // Cover `< 0`, `>= byte_len`, and valid in-bounds reads in `byte_or`.
+    ok_bo = byte_or("ab", -1, 77) == 77
+        && byte_or("ab", 2, 77) == 77
+        && byte_or("ab", 0, 77) == 97
+        && byte_or("ab", 1, 77) == 98;
+
+    // Cover empty, plain, LF/CRLF continuations (with empty/non-empty chunks & tails), and stray backslashes.
+    ok_unfold = unfold_continuations("") == ""
+        && unfold_continuations("a.o: b.h") == "a.o: b.h"
+        && unfold_continuations("a\\\nb") == "a b"
+        && unfold_continuations("\\\nb") == " b"
+        && unfold_continuations("a\\\n") == "a "
+        && unfold_continuations("a\\\r\nb") == "a b"
+        && unfold_continuations("\\\r\nb") == " b"
+        && unfold_continuations("a\\") == "a\\"
+        && unfold_continuations("a\\\r") == "a\\\r"
+        && unfold_continuations("a\\\rx") == "a\\\rx"
+        && unfold_continuations("a\\bc") == "a\\bc";
+
+    // Cover empty, missing colon, trailing backslash, escaped colon before real colon, and terminal colon.
+    ok_colon = match find_target_colon("") { #none -> true, _ -> false }
+        && match find_target_colon("no_colon") { #none -> true, _ -> false }
+        && match find_target_colon("trailing\\") { #none -> true, _ -> false }
+        && match find_target_colon("foo\\:bar: baz") { #some(8) -> true, _ -> false }
+        && match find_target_colon("foo:") { #some(3) -> true, _ -> false };
+    ok_bo && ok_unfold && ok_colon
+} test { test_mmd_low_level_scanners() -> true }
+
+/// Verifies `tokenize_prereqs_scan` across all Make escapes, `$$`, whitespace kinds, and dangling `\`.
+test_mmd_tokenize_prereqs() -> bool {
+    ok_empty = match tokenize_prereqs_scan("") { #ok(ts) -> ts.len == 0, #err(_) -> false };
+    ok_dangling = match tokenize_prereqs_scan("a.h\\") { #err(#malformedDepfile(_)) -> true, _ -> false };
+
+    // Cover all 5 escapable chars (` `, `\t`, `#`, `:`, `\`), non-escapable `\x`, and start-of-token escape.
+    ok_esc = match tokenize_prereqs_scan("\\ a\\ b\\\tc\\#d\\:e\\\\f\\xg  ") {
+        #ok(ts) -> ts.len == 1 && ts[0] == " a b\tc#d:e\\f\\xg",
+        #err(_) -> false,
+    };
+    // Cover `$$` with empty/non-empty prefix, `$x` (non-dollar), trailing `$`, and all 5 ASCII ws bytes.
+    ok_dollar_ws = match tokenize_prereqs_scan("$$lead\tmid$$end\n$x\r\u{0c}tail$ ") {
+        #ok(ts) -> ts.len == 4 && ts[0] == "$lead" && ts[1] == "mid$end" && ts[2] == "$x" && ts[3] == "tail$",
+        #err(_) -> false,
+    };
+    // Cover leading whitespace and multiple spaces flushing empty segments.
+    ok_ws_flush = match tokenize_prereqs_scan("   one   two  ") {
+        #ok(ts) -> ts.len == 2 && ts[0] == "one" && ts[1] == "two",
+        #err(_) -> false,
+    };
+    ok_empty && ok_dangling && ok_esc && ok_dollar_ws && ok_ws_flush
+} test { test_mmd_tokenize_prereqs() -> true }
+
+/// Verifies `parse_mmd_depfile` validation errors, deterministic merge sorting, and deduplication.
+test_mmd_parse_depfile() -> bool {
+    ok_nul = match parse_mmd_depfile("a.o:\u{00} b.h") { #err(#malformedDepfile(_)) -> true, _ -> false };
+    ok_empty = match parse_mmd_depfile("  \t\r\n\u{0c} ") { #err(#malformedDepfile(_)) -> true, _ -> false };
+    ok_no_colon = match parse_mmd_depfile("just_tokens") { #err(#malformedDepfile(_)) -> true, _ -> false };
+    ok_empty_tgt = match parse_mmd_depfile("   : a.h") { #err(#malformedDepfile(_)) -> true, _ -> false };
+    ok_bad_rhs = match parse_mmd_depfile("t.o: a.h\\") { #err(#malformedDepfile(_)) -> true, _ -> false };
+    ok_zero_deps = match parse_mmd_depfile("t.o:   ") { #err(#malformedDepfile(_)) -> true, _ -> false };
+
+    // Unsorted + duplicated headers exercise both merge-drain tails and sorted deduplication.
+    raw = "  obj/mod.o: \\\n  d.h b.h \\\r\n  e.h a.h c.h b.h a.h  ";
+    ok_sorted = match parse_mmd_depfile(raw) {
+        #err(_) -> false,
+        #ok((tgt, deps)) -> tgt == "obj/mod.o"
+            && deps.len == 5
+            && deps[0] == "a.h"
+            && deps[1] == "b.h"
+            && deps[2] == "c.h"
+            && deps[3] == "d.h"
+            && deps[4] == "e.h",
+    };
+    ok_nul && ok_empty && ok_no_colon && ok_empty_tgt && ok_bad_rhs && ok_zero_deps && ok_sorted
+} test { test_mmd_parse_depfile() -> true }
+
+/// Verifies `pin_headers_from_depfile_map`, `find_first_digest_mismatch`, and `verify_header_pins_map`.
+test_mmd_pin_and_verify() -> bool {
+    hdrs = Map().set("a.h", "#define A 1\n").set("b.h", "").set("c.h", "#define C 3\n");
+
+    // Depfile error and missing-header error (with 2 deps so loop terminates early on error).
+    ok_pin_bad_dep = match pin_headers_from_depfile_map("bad", hdrs) {
+        #err(#malformedDepfile(_)) -> true,
+        _ -> false,
+    };
+    ok_pin_missing = match pin_headers_from_depfile_map("t.o: missing.h a.h", hdrs) {
+        #err(#ioRead("missing.h", _)) -> true,
+        _ -> false,
+    };
+
+    // Valid manifest pinning both non-empty (`a.h`) and empty (`b.h`) headers.
+    ok_pin_verify = match pin_headers_from_depfile_map("t.o: b.h a.h", hdrs) {
+        #err(_) -> false,
+        #ok(m) -> {
+            // Exact match succeeds.
+            ok_match = match verify_header_pins_map(m, "t.o: a.h b.h", hdrs) { #ok -> true, _ -> false };
+            // Tampered aggregate hex fails closed with `#aggregateMismatch`.
+            bad_agg = m with { aggregate_blake3_hex = "0000" };
+            ok_agg = match verify_header_pins_map(bad_agg, "t.o: a.h b.h", hdrs) {
+                #err(#aggregateMismatch(_, "0000")) -> true,
+                _ -> false,
+            };
+            // Malformed depfile propagates through `verify_header_pins_map`.
+            ok_v_dep = match verify_header_pins_map(m, "no_colon", hdrs) {
+                #err(#malformedDepfile(_)) -> true,
+                _ -> false,
+            };
+            // Missing header in fresh depfile triggers `#headerSetMismatch` (`missing.len > 0`).
+            ok_miss = match verify_header_pins_map(m, "t.o: a.h", hdrs) {
+                #err(#headerSetMismatch(ms, ux)) -> ms.len == 1 && ms[0] == "b.h" && ux.len == 0,
+                _ -> false,
+            };
+            // Unexpected extra header in fresh depfile triggers `#headerSetMismatch` (`unexpected.len > 0`).
+            ok_unexp = match verify_header_pins_map(m, "t.o: a.h b.h c.h", hdrs) {
+                #err(#headerSetMismatch(ms, ux)) -> ms.len == 0 && ux.len == 1 && ux[0] == "c.h",
+                _ -> false,
+            };
+            // Empty pinned manifest exercises zero-entry aggregate & `entries_to_map([])`.
+            empty_agg = compute_header_pin_aggregate("t.o", []);
+            empty_m = HeaderPinManifest(target: "t.o", entries: [], aggregate_blake3_hex: empty_agg);
+            ok_empty_pin = match verify_header_pins_map(empty_m, "t.o: a.h", hdrs) {
+                #err(#headerSetMismatch(ms, ux)) -> ms.len == 0 && ux.len == 1,
+                _ -> false,
+            };
+            // Modified header content triggers `#digestMismatch` on first entry (early loop exit).
+            hdrs_mod = hdrs.set("a.h", "#define A 2\n");
+            ok_dig = match verify_header_pins_map(m, "t.o: a.h b.h", hdrs_mod) {
+                #err(#digestMismatch("a.h", _, _)) -> true,
+                _ -> false,
+            };
+            // Direct `find_first_digest_mismatch` checks `#notFound` and empty slice arms.
+            ok_not_found = match find_first_digest_mismatch(m.entries, Map()) {
+                #some(#digestMismatch("a.h", _, "")) -> true,
+                _ -> false,
+            };
+            ok_empty_scan = match find_first_digest_mismatch([], Map()) { #none -> true, _ -> false };
+            m.entries.len == 2
+                && ok_match
+                && ok_agg
+                && ok_v_dep
+                && ok_miss
+                && ok_unexp
+                && ok_empty_pin
+                && ok_dig
+                && ok_not_found
+                && ok_empty_scan
+        },
+    };
+    ok_pin_bad_dep && ok_pin_missing && ok_pin_verify
+} test { test_mmd_pin_and_verify() -> true }
+
+/// Verifies `audit_ffi_binary_and_headers_bytes` and `ffi_ctor_audit_default_policy` end-to-end.
+test_ffi_security_audit_combined() -> bool {
+    pol = ffi_ctor_audit_default_policy();
+    ok_pol = !pol.allow_static_ctors && pol.max_archive_members == 4096;
+    clean_elf = build_clean_elf64();
+    bad_elf = build_ctor_violation_elf64();
+    hdrs = Map().set("api.h", "int foo(void);\n");
+    dep = "libfoo.o: api.h";
+
+    // Binary ctor ban rejection wraps error in `#ctorBan`.
+    ok_ctor_err = match audit_ffi_binary_and_headers_bytes("bad.so", bad_elf, pol, dep, hdrs, #none) {
+        #err(#ctorBan(#ctorViolation("bad.so", _))) -> true,
+        _ -> false,
+    };
+    // Clean binary + invalid depfile wraps error in `#headerPin`.
+    ok_dep_err = match audit_ffi_binary_and_headers_bytes("ok.so", clean_elf, pol, "bad_dep", hdrs, #none) {
+        #err(#headerPin(#malformedDepfile(_))) -> true,
+        _ -> false,
+    };
+    // Clean binary + valid depfile + `#none` expected pins succeeds and yields manifest.
+    ok_none_and_some = match audit_ffi_binary_and_headers_bytes("ok.so", clean_elf, pol, dep, hdrs, #none) {
+        #err(_) -> false,
+        #ok(rep) -> {
+            // Re-auditing with exact expected pins succeeds.
+            ok_some_pass = match audit_ffi_binary_and_headers_bytes(
+                "ok.so",
+                clean_elf,
+                pol,
+                dep,
+                hdrs,
+                #some(rep.headers),
+            ) {
+                #ok(r2) -> r2.binary.format == #elf64 && r2.headers.entries.len == 1,
+                #err(_) -> false,
+            };
+            // Re-auditing with mismatched expected pins fails closed with `#headerPin`.
+            bad_pin = rep.headers with { aggregate_blake3_hex = "ffff" };
+            ok_some_err = match audit_ffi_binary_and_headers_bytes(
+                "ok.so",
+                clean_elf,
+                pol,
+                dep,
+                hdrs,
+                #some(bad_pin),
+            ) {
+                #err(#headerPin(#aggregateMismatch(_, "ffff"))) -> true,
+                _ -> false,
+            };
+            rep.binary.format == #elf64 && ok_some_pass && ok_some_err
+        },
+    };
+    ok_pol && ok_ctor_err && ok_dep_err && ok_none_and_some
+} test { test_ffi_security_audit_combined() -> true }
+
+/// Builds a minimal valid `ZirModule` (`main() = 40 + 2`) paired with its interner for MLIR lowering tests.
+local build_valid_mlir_module() -> (ZirModule, StringInterner) {
+    (it1, main_sym) = interner_intern(interner_new(), "main");
+    sp = span_synthetic();
+    f_int = edge_fact_typed(#int);
+    mb0 = builder_new();
+    (mb1, fid, body, _) = match builder_begin_function(mb0, main_sym, [], true, sp) {
+        #err(_) -> @sentinel ((mb0, 0, 0, [])),
+        r -> r,
+    };
+    (mb2, _, c40) = builder_emit_const(mb1, body, #int(40), f_int, sp)
+        else #err(_) -> @sentinel ((mb1, 0, 0));
+    (mb3, _, c2) = builder_emit_const(mb2, body, #int(2), f_int, sp) else #err(_) -> @sentinel ((mb2, 0, 0));
+    (mb4, _, sum) = match builder_emit_prim(mb3, body, #add, [c40, c2], f_int, sp) {
+        #err(_) -> @sentinel ((mb3, 0, 0)),
+        r -> r,
+    };
+    mb5 = builder_set_region_results(mb4, body, [sum]) else #err(_) -> @sentinel mb4;
+    (builder_finish(mb5) with { entry = #some(fid) }, it1)
+}
+
+/// Verifies `mlir.zed` `lower_mlir` and `plan_compile_mlir` across both error and success paths.
+test_mlir_driver() -> bool {
+    empty_z = zir_module_new();
+    atoms = atom_table_default();
+    // Missing entry function fails closed in both `lower_mlir` and `plan_compile_mlir`.
+    ok_low_err = match lower_mlir(empty_z, false) {
+        #err(#invalid(m)) -> str_contains(m, "missing entry"),
+        _ -> false,
+    };
+    ok_plan_err = match plan_compile_mlir(empty_z, interner_new(), atoms, true, "out_err") {
+        #err(#invalid(m)) -> str_contains(m, "missing entry"),
+        _ -> false,
+    };
+    // Valid ZIR module lowers to MLIR text and complete compile plan with runtime + steps.
+    (valid_z, names) = build_valid_mlir_module();
+    ok_low_ok = match lower_mlir(valid_z, false) {
+        #ok(txt) -> str_contains(txt, "module {") && str_contains(txt, "func.func @zir0"),
+        #err(_) -> false,
+    };
+    ok_plan_ok = match plan_compile_mlir(valid_z, names, atoms, true, "out_bin") {
+        #ok(plan) -> str_contains(plan.mlir_text, "func.func @zir0")
+            && str_contains(plan.runtime_cpp, "z_trace")
+            && str_contains(plan.runtime_cpp, "int main()")
+            && plan.steps.len >= 3
+            && plan.output_path == "out_bin",
+        #err(_) -> false,
+    };
+    ok_low_err && ok_plan_err && ok_low_ok && ok_plan_ok
+} test { test_mlir_driver() -> true }
