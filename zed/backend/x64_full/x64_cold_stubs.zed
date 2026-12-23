@@ -1,0 +1,405 @@
+//! Out-of-line cold slow-path stub emission, inline Perceus RC fast paths, guarded BigInt RC fast paths, and
+//! fused `cmp + br_if` / checked-int fast-path lowering helpers for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Keeps hot basic blocks compact by deferring rare BigInt/RC slow calls to
+//! trailing [ColdStub]s while maintaining strictly monotonic `lbl_offs` and ascending `fix_offs`.
+
+import bytes_util.{EXT_OP, gi, si};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import lower_abi.{marshal_call_args};
+import lower_bigint.{
+    BI_RELOC,
+    BiEmitOut,
+    lower_checked_alu_fast,
+    lower_checked_cmp_fast,
+    lower_checked_int_op,
+};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan, x64_sw_cmov_emit_if_term};
+import par_copy.{emit1, emit_par_copy_pair, load_gpr, store_gpr, store_xmm, vreg_loc_id};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+import x64_fast_lower.{FAST_K, fast_emit_cmp_flags, fast_emit_jcc_pair, reg_or_load};
+
+/// Relocation kinds and XMM return-register index shared with `lower.zed`.
+local STUB_K = { #none -> -1, #xmm0 -> 0, #pc32 -> 2, #plt32 -> 4 };
+
+/// Deferred out-of-line cold slow-path stub appended after all hot basic blocks.
+struct ColdStub {
+    kind: int,
+    resume_lbl: int,
+    dst_v: int,
+    u0: int,
+    u1: int,
+    arity: int,
+    cc: int,
+    sym: int,
+    true_blk: int,
+    false_blk: int,
+}
+
+/// Mutable relocation, monotonic-label, branch-fixup, and cold-stub accumulator threaded alongside `buf`.
+struct LowerSt {
+    rel_offs: [int],
+    rel_kinds: [int],
+    rel_syms: [int],
+    rel_adds: [int],
+    fix_offs: [int],
+    fix_blks: [int],
+    lbl_offs: [int],
+    blk_lbl: [int],
+    cold: [ColdStub],
+}
+
+/// Appends one external or `.rodata` relocation entry onto `this`.
+LowerSt.add_reloc(off: int, kind: int, sym: int, addend: int) -> LowerSt = this with {
+    rel_offs = this.rel_offs.push(off),
+    rel_kinds = this.rel_kinds.push(kind),
+    rel_syms = this.rel_syms.push(sym),
+    rel_adds = this.rel_adds.push(addend),
+};
+
+/// Appends one intra-function 32-bit branch fixup `(patch_off -> encoded_target)` onto `this`.
+LowerSt.add_fixup(patch_off: int, target: int) -> LowerSt = this with {
+    fix_offs = this.fix_offs.push(patch_off),
+    fix_blks = this.fix_blks.push(target),
+};
+
+/// Appends one monotonic label offset onto `this`.
+LowerSt.add_lbl(off: int) -> LowerSt = this with { lbl_offs = this.lbl_offs.push(off) };
+
+/// Appends one deferred out-of-line [ColdStub] onto `this`.
+LowerSt.add_cold(stub: ColdStub) -> LowerSt = this with { cold = this.cold.push(stub) };
+
+/// Appends up to two optional `(fix_off, fix_tgt)` branch fixups when offsets are non-negative.
+add_opt_fixups(st: LowerSt, fa: int, ta: int, fb: int, tb: int) -> LowerSt {
+    st1 = if fa >= 0 then st.add_fixup(fa, ta) else st;
+    if fb >= 0 then st1.add_fixup(fb, tb) else st1
+}
+
+/// Emits call-free inline `s1_rc_dup(p)` (`p == 0 || rc == -1 ? nop : rc += 1`), returning `(buf, j1, j2)`.
+fast_emit_rc_dup_inline(buf: [int], ra: RegAllocPlan, arg_v: int) -> ([int], int, int) {
+    (b0, rp) = reg_or_load(buf, ra, arg_v, REG[#r11]);
+    b2 = emit1(emit1(b0, inst_rr(OP[#test_rr], rp, rp)), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+    j1 = b2.len - WIDTH[#imm32_bytes];
+    b3 = emit1(b2, inst_mem(OP[#load_mem], REG[#r10], rp, FAST_K[#rc_hdr_disp]));
+    b5 = emit1(
+        emit1(b3, inst_ri(OP[#cmp_ri], REG[#r10], FAST_K[#rc_immortal])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
+    );
+    j2 = b5.len - WIDTH[#imm32_bytes];
+    b7 = emit1(
+        emit1(b5, inst_ri(OP[#add_ri], REG[#r10], FAST_K[#rc_step])),
+        inst_mem(OP[#store_mem], rp, REG[#r10], FAST_K[#rc_hdr_disp]),
+    );
+    (b7, j1, j2)
+}
+
+/// Emits inline `s1_rc_drop(p)` fast path (`rc >= 2` decrements inline; `rc <= 1` branches to cold stub).
+fast_emit_rc_drop_inline(buf: [int], ra: RegAllocPlan, arg_v: int) -> ([int], int, int, int) {
+    (b0, rp) = reg_or_load(buf, ra, arg_v, REG[#r11]);
+    b2 = emit1(emit1(b0, inst_rr(OP[#test_rr], rp, rp)), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+    j1 = b2.len - WIDTH[#imm32_bytes];
+    b3 = emit1(b2, inst_mem(OP[#load_mem], REG[#r10], rp, FAST_K[#rc_hdr_disp]));
+    b5 = emit1(
+        emit1(b3, inst_ri(OP[#cmp_ri], REG[#r10], FAST_K[#rc_unique])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#be], 0, 0),
+    );
+    j_cold = b5.len - WIDTH[#imm32_bytes];
+    b7 = emit1(
+        emit1(b5, inst_ri(OP[#cmp_ri], REG[#r10], FAST_K[#rc_immortal])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
+    );
+    j2 = b7.len - WIDTH[#imm32_bytes];
+    b9 = emit1(
+        emit1(b7, inst_ri(OP[#sub_ri], REG[#r10], FAST_K[#rc_step])),
+        inst_mem(OP[#store_mem], rp, REG[#r10], FAST_K[#rc_hdr_disp]),
+    );
+    (b9, j1, j_cold, j2)
+}
+
+/// Emits single-load `mov r11, [rip + g_s1_bigint_active]; test r11, r11; jne rel32`.
+fast_emit_bi_active_guard(buf: [int]) -> ([int], int, int) {
+    b1 = emit1(buf, inst_mem(EXT_OP[#load_rip], REG[#r11], 0, 0));
+    r_off = b1.len - WIDTH[#imm32_bytes];
+    b3 = emit1(
+        emit1(b1, inst_rr(OP[#test_rr], REG[#r11], REG[#r11])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+    );
+    (b3, r_off, b3.len - WIDTH[#imm32_bytes])
+}
+
+/// Builds a deferred 1-argument void `ColdStub` resuming at label [done_idx].
+local mk_call1_stub(done_idx: int, arg_v: int, sym: int) -> ColdStub = ColdStub(
+    kind: FAST_K[#stub_call1],
+    resume_lbl: done_idx,
+    dst_v: STUB_K[#none],
+    u0: arg_v,
+    u1: 0,
+    arity: 1,
+    cc: 0,
+    sym:,
+    true_blk: 0,
+    false_blk: 0,
+);
+
+/// Lowers `IR_CALL`, `IR_CALL_WORD`, `IR_CALL_INDIRECT`, and inline Perceus/BigInt RC call hints.
+lower_call_fast(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cplan: X64ShrinkCmovPlan,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+    im: int,
+) -> ([int], LowerSt) {
+    inl_dup_ok = !fn.cryptosafe
+        && op == IR[#call]
+        && u2 == 1
+        && (!cplan.enable_opt || gi(cplan.uses, i, 1) == 0);
+    void_inl = cplan.enable_opt && inl_dup_ok;
+    if inl_dup_ok && im == BI_RELOC[#ir_rc_dup_inline] {
+        (b1, j1, j2) = fast_emit_rc_dup_inline(buf, ra, gi(fn.call_args, u1, 0));
+        done_enc = -(st.lbl_offs.len + 1);
+        (b1, st.add_lbl(b1.len).add_fixup(j1, done_enc).add_fixup(j2, done_enc))
+    } else if void_inl && im == BI_RELOC[#ir_rc_drop_inline] {
+        arg_v = gi(fn.call_args, u1, 0);
+        (b1, j1, jc, j2) = fast_emit_rc_drop_inline(buf, ra, arg_v);
+        done_idx = st.lbl_offs.len;
+        done_enc = -(done_idx + 1);
+        stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+        st1 = st
+            .add_lbl(b1.len)
+            .add_fixup(j1, done_enc)
+            .add_fixup(jc, stub_enc)
+            .add_fixup(j2, done_enc)
+            .add_cold(mk_call1_stub(done_idx, arg_v, u0));
+        (b1, st1)
+    } else if void_inl && im == BI_RELOC[#ir_int_rc_guard] {
+        arg_v = gi(fn.call_args, u1, 0);
+        (b1, r_off, j_bi) = fast_emit_bi_active_guard(buf);
+        done_idx = st.lbl_offs.len;
+        stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+        st1 = st
+            .add_reloc(r_off, STUB_K[#pc32], BI_RELOC[#sym_active], ABI[#reloc_pc32_addend])
+            .add_lbl(b1.len)
+            .add_fixup(j_bi, stub_enc)
+            .add_cold(mk_call1_stub(done_idx, arg_v, u0));
+        (b1, st1)
+    } else {
+        is_ind = op == IR[#call_indirect];
+        b0 = marshal_call_args(buf, fn, ra, u1, u2, if is_ind then u0 else STUB_K[#none]);
+        b1 = emit1(
+            b0,
+            if is_ind then mk_inst(OP[#call_reg], 0, REG[#r11], 0, 0, 0, 0, 0) else mk_inst(
+                OP[#call_rel32],
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ),
+        );
+        st1 = if is_ind { st } else {
+            st.add_reloc(b1.len - WIDTH[#imm32_bytes], STUB_K[#plt32], u0, ABI[#reloc_pc32_addend])
+        };
+        if cplan.enable_opt && gi(cplan.uses, i, 1) == 0 { (b1, st1) } else {
+            is_f = gi(fn.types, i, 0) == TY[#f64];
+            (if is_f then store_xmm(b1, ra, i, STUB_K[#xmm0]) else store_gpr(b1, ra, i, REG[#rax]), st1)
+        }
+    }
+}
+
+/// Lowers `IR_BR_IF` via `if_convert`, fused `cmp + br_if` (unchecked or checked), or inverted fallthrough.
+lower_br_if_fast(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cplan: X64ShrinkCmovPlan,
+    u0: int,
+    u1: int,
+    u2: int,
+    cur_blk: int,
+    nxt: int,
+) -> ([int], LowerSt) = match x64_sw_cmov_emit_if_term(buf, fn, ra, cplan, cur_blk) {
+    #notConvertible -> {
+        cv = gi(cplan.fused_cmp, cur_blk, STUB_K[#none]);
+        if cplan.enable_opt && cv >= 0 {
+            cu0 = gi(fn.a0, cv, 0);
+            cu1 = gi(fn.a1, cv, 0);
+            ccc = gi(fn.a2, cv, 0);
+            is_chk = !fn.cryptosafe && gi(fn.imm, cv, 0) == BI_RELOC[#ir_int_checked];
+            (b_g, st_g) = if is_chk {
+                (bg, r_off, j_bi) = fast_emit_bi_active_guard(buf);
+                stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+                stub = ColdStub(
+                    kind: FAST_K[#stub_checked_cmp_br],
+                    resume_lbl: 0,
+                    dst_v: STUB_K[#none],
+                    u0: cu0,
+                    u1: cu1,
+                    arity: BI_RELOC[#arity_ternary],
+                    cc: ccc,
+                    sym: BI_RELOC[#sym_cmp],
+                    true_blk: u1,
+                    false_blk: u2,
+                );
+                st_c = st
+                    .add_reloc(r_off, STUB_K[#pc32], BI_RELOC[#sym_active], ABI[#reloc_pc32_addend])
+                    .add_fixup(j_bi, stub_enc)
+                    .add_cold(stub);
+                (bg, st_c)
+            } else { (buf, st) };
+            (b_c, ecc) = fast_emit_cmp_flags(b_g, ra, ana, cu0, cu1, ccc);
+            (b_j, fa, ta, fb, tb) = fast_emit_jcc_pair(b_c, ecc, u1, u2, nxt);
+            (b_j, add_opt_fixups(st_g, fa, ta, fb, tb))
+        } else if cplan.enable_opt {
+            (b0, r0) = reg_or_load(buf, ra, u0, REG[#r10]);
+            b1 = emit1(b0, inst_rr(OP[#test_rr], r0, r0));
+            (b_j, fa, ta, fb, tb) = fast_emit_jcc_pair(b1, CC[#ne], u1, u2, nxt);
+            (b_j, add_opt_fixups(st, fa, ta, fb, tb))
+        } else {
+            b1 = emit1(load_gpr(buf, ra, u0, REG[#r10]), inst_rr(OP[#test_rr], REG[#r10], REG[#r10]));
+            b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+            st1 = st.add_fixup(b2.len - WIDTH[#imm32_bytes], u1);
+            if u2 == nxt { (b2, st1) } else {
+                b3 = emit1(b2, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+                (b3, st1.add_fixup(b3.len - WIDTH[#imm32_bytes], u2))
+            }
+        }
+    },
+    (b_ic, need_jmp, joff, jblk) -> (b_ic, if need_jmp then st.add_fixup(joff, jblk) else st),
+};
+
+/// Lowers one checked-int instruction using out-of-line cold stubs when `enable_opt` is active.
+lower_checked_fast(
+    buf: [int],
+    st: LowerSt,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    enable_opt: bool,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> ([int], LowerSt) {
+    o0 = BiEmitOut(
+        buf:,
+        rel_offs: st.rel_offs,
+        rel_kinds: st.rel_kinds,
+        rel_syms: st.rel_syms,
+        rel_adds: st.rel_adds,
+    );
+    if enable_opt && op != IR[#div] && op != IR[#mod] {
+        bf = if op == IR[#cmp] {
+            lower_checked_cmp_fast(o0, ra, ana.const_ok, ana.const_val, i, u0, u1, u2)
+        } else { lower_checked_alu_fast(o0, ra, ana.const_ok, ana.const_val, i, op, u0, u1) };
+        done_idx = st.lbl_offs.len;
+        stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+        stub = ColdStub(
+            kind: if op == IR[#cmp] then FAST_K[#stub_checked_cmp] else FAST_K[#stub_checked_alu],
+            resume_lbl: done_idx,
+            dst_v: i,
+            u0:,
+            u1:,
+            arity: bf.arity,
+            cc: if op == IR[#cmp] then u2 else 0,
+            sym: bf.sym,
+            true_blk: 0,
+            false_blk: 0,
+        );
+        st1 = st with {
+            rel_offs = bf.out.rel_offs,
+            rel_kinds = bf.out.rel_kinds,
+            rel_syms = bf.out.rel_syms,
+            rel_adds = bf.out.rel_adds,
+        };
+        (
+            bf.out.buf,
+            add_opt_fixups(st1.add_lbl(bf.out.buf.len), bf.fix_a, stub_enc, bf.fix_b, stub_enc).add_cold(
+                stub,
+            ),
+        )
+    } else {
+        o1 = lower_checked_int_op(o0, ra, i, op, u0, u1, u2);
+        (
+            o1.buf,
+            st with {
+                rel_offs = o1.rel_offs,
+                rel_kinds = o1.rel_kinds,
+                rel_syms = o1.rel_syms,
+                rel_adds = o1.rel_adds,
+            },
+        )
+    }
+}
+
+/// Emits one deferred out-of-line [ColdStub] body, returning `(buf, call_reloc, fa, ta, fb, tb)`.
+emit_one_cold_stub(buf: [int], ra: RegAllocPlan, blk_lbl: [int], s: ColdStub) -> (
+    [int],
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    none = STUB_K[#none];
+    gd = if s.arity >= 2 then [REG[#rdi], REG[#rsi]] else [REG[#rdi]];
+    gs = if s.arity >= 2 then [vreg_loc_id(ra, s.u0), vreg_loc_id(ra, s.u1)] else [vreg_loc_id(ra, s.u0)];
+    b0 = emit_par_copy_pair(buf, ra, gd, gs, [], []);
+    b1 = if s.arity >= 3 then emit1(b0, inst_ri(OP[#mov_ri32], REG[#rdx], s.cc)) else b0;
+    b2 = emit1(b1, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+    c_rel = b2.len - WIDTH[#imm32_bytes];
+    if s.kind == FAST_K[#stub_checked_cmp_br] {
+        b4 = emit1(
+            emit1(b2, inst_rr(OP[#test_rr], REG[#rax], REG[#rax])),
+            mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+        );
+        fa = b4.len - WIDTH[#imm32_bytes];
+        b5 = emit1(b4, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b5, c_rel, fa, gi(blk_lbl, s.true_blk, 0), b5.len - WIDTH[#imm32_bytes], gi(blk_lbl, s.false_blk, 0))
+    } else {
+        b3 = if s.dst_v >= 0 then store_gpr(b2, ra, s.dst_v, REG[#rax]) else b2;
+        b4 = emit1(b3, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b4, c_rel, b4.len - WIDTH[#imm32_bytes], s.resume_lbl, none, none)
+    }
+}
+
+/// Appends all deferred out-of-line [ColdStub]s and resolves Pass-1 branch targets to `lbl_offs` indices.
+append_cold_and_resolve(buf_in: [int], st_in: LowerSt, ra: RegAllocPlan) -> ([int], LowerSt) {
+    hot_fix_n = st_in.fix_blks.len;
+    emitted = loop s {
+        initial .buf = buf_in;
+        initial .st = st_in;
+        initial .stub_lbl: [int] = [];
+        while s < st_in.cold.len;
+        stub_lbl*.push(st.lbl_offs.len);
+        st0 = st.add_lbl(buf.len);
+        stub = st_in.cold[s];
+        (b1, c_rel, fa, ta, fb, tb) = emit_one_cold_stub(buf, ra, st_in.blk_lbl, stub);
+        st1 = st0.add_reloc(c_rel, STUB_K[#plt32], stub.sym, ABI[#reloc_pc32_addend]);
+        buf' = b1;
+        st' = add_opt_fixups(st1, fa, ta, fb, tb);
+    };
+    base = FAST_K[#stub_tgt_base];
+    resolved = loop k {
+        initial .out = emitted.st.fix_blks;
+        while k < hot_fix_n;
+        t = gi(out, k, STUB_K[#none]);
+        lbl = if t >= 0 { gi(st_in.blk_lbl, t, STUB_K[#none]) } else if t <= -base {
+            gi(emitted.stub_lbl, -(t + base), STUB_K[#none])
+        } else { -(t + 1) };
+        out' = si(out, k, lbl);
+    }.out;
+    (emitted.buf, emitted.st with { fix_blks = resolved })
+}
