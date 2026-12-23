@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Deterministic template renderer for Homebrew, Scoop, AUR, Fedora COPR, and Chocolatey manifests.
+// Deterministic template renderer for Homebrew, Scoop, Omarchy, AUR, Fedora COPR, and Chocolatey manifests.
 // Reads SHA256SUMS.txt + version and renders all packaging/*.tmpl files into an output directory.
 import fs from "node:fs";
 import path from "node:path";
@@ -47,6 +47,9 @@ function render(srcRel, dstRel) {
 
 render("packaging/homebrew/zedpl.rb.tmpl", "homebrew/Formula/zedpl.rb");
 render("packaging/scoop/zedpl.json.tmpl", "scoop/bucket/zedpl.json");
+render("packaging/omarchy/PKGBUILD.tmpl", "omarchy/PKGBUILD");
+render("packaging/omarchy/.omarchy/package.json.tmpl", "omarchy/.omarchy/package.json");
+fs.copyFileSync("packaging/omarchy/zedpl-bin.install", path.join(outDir, "omarchy/zedpl-bin.install"));
 render("packaging/aur/PKGBUILD.tmpl", "aur/PKGBUILD");
 fs.copyFileSync("packaging/aur/zedpl-bin.install", path.join(outDir, "aur/zedpl-bin.install"));
 render("packaging/copr/zedpl.spec.tmpl", "copr/zedpl.spec");
