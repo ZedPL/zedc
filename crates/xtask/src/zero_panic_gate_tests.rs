@@ -100,3 +100,58 @@ bad(xs: [int], i: int) -> int {
         1
     );
 }
+
+#[test]
+fn block_if_sentinel_disjoint_atoms_dangling_sentinel_and_zedpl_branding() {
+    let ok_blocks = r#"
+f(xs: [int], i: int) -> int | #badIdx {
+  a = xs[i] else #outOfBounds -> { k = i + 1; @sentinel k };
+  b = xs[i] else #outOfBounds -> if i < 0 { @sentinel -1 } else { @sentinel 99 };
+  c = xs[i] else #outOfBounds -> if i < 0 { @sentinel -1 } else if i == 0 { #badIdx } else { @sentinel 99 };
+  d = xs[i] else #outOfBounds -> if match i { 0 -> true, _ -> false } { @sentinel 0 } else { #badIdx };
+  // Canonical zedpl.org and zedlanguage.github.io references stay clean.
+  a + b + c + d
+}
+"#;
+    let ok_c = scan_zed_source(ok_blocks).counts;
+    assert_eq!((ok_c.sw, ok_c.stub, ok_c.rc2, ok_c.brand), (0, 0, 0, 0));
+
+    let legacy = concat!("zed", "lang");
+    let bad_blocks = format!(
+        concat!(
+            "// legacy {legacy}.org mention\n",
+            "bad(xs: [int], i: int) -> int {{\n",
+            "  a = xs[i] else #outOfBounds -> {{ k = i + 1; k }};\n",
+            "  b = xs[i] else #outOfBounds -> if i < 0 {{ @sentinel -1 }} else {{ 99 }};\n",
+            "  c = xs[i] else #outOfBounds -> if i < 0 {{ -1 }} else {{ @sentinel 99 }};\n",
+            "  d = xs[i] else #outOfBounds -> if i < 0 then @sentinel -1 else if i == 0 {{ @sentinel 0 }};\n",
+            "  e = xs[i] else #outOfBounds -> @sentinel #panic;\n",
+            "  g = xs[i] else #outOfBounds -> @sentinel;\n",
+            "  h = xs[i] else #outOfBounds -> {{ unclosed\n",
+            "  // trailing {legacy}\n",
+            "}}\n",
+        ),
+        legacy = legacy
+    );
+    let bc = scan_zed_source(&bad_blocks).counts;
+    assert_eq!(bc.sw, 7, "expected 7 silent swallowers, got {}", bc.sw);
+    assert_eq!(bc.stub, 1, "expected 1 #panic stub, got {}", bc.stub);
+    assert_eq!(
+        bc.brand, 2,
+        "expected 2 legacy brand hits, got {}",
+        bc.brand
+    );
+    assert_eq!(
+        scan_zed_source("x = a[0] else #outOfBounds -> if i < 0 { @sentinel 1")
+            .counts
+            .sw,
+        1
+    );
+    // Guard deep brace recursion cleanly.
+    let deep = format!(
+        "x = a[0] else #outOfBounds -> {}@sentinel 1{}",
+        "{ ".repeat(20),
+        " }".repeat(20)
+    );
+    assert_eq!(scan_zed_source(&deep).counts.sw, 1);
+}

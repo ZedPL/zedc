@@ -25,15 +25,15 @@ type CollectedFiles = (BTreeSet<PathBuf>, Vec<(PathBuf, String)>);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SiteKey {
-    func: String,
     kind: String,
-    arm: usize,
     start_byte: u32,
     end_byte: u32,
+    arm: usize,
 }
 
 #[derive(Clone, Debug)]
 struct MergedSite {
+    func: String,
     line: u32,
     end_line: u32,
     hits: usize,
@@ -167,6 +167,33 @@ struct StreamAcc {
     merged: BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>>,
 }
 
+fn merge_site_entry(
+    target: &mut BTreeMap<SiteKey, MergedSite>,
+    key: SiteKey,
+    func: String,
+    line: u32,
+    end_line: u32,
+    hits: usize,
+) {
+    match target.entry(key) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(MergedSite {
+                func,
+                line,
+                end_line,
+                hits,
+            });
+        }
+        std::collections::btree_map::Entry::Occupied(mut o) => {
+            let entry = o.get_mut();
+            entry.hits = entry.hits.saturating_add(hits);
+            if (func.len(), func.as_str()) < (entry.func.len(), entry.func.as_str()) {
+                entry.func = func;
+            }
+        }
+    }
+}
+
 fn merge_outcome(acc: &mut StreamAcc, idx: usize, out: TestRunOutcome) {
     if let Some(err) = out.err {
         acc.failed.insert(idx, (out.test_rel, err));
@@ -177,23 +204,14 @@ fn merge_outcome(acc: &mut StreamAcc, idx: usize, out: TestRunOutcome) {
     }
     for (p, s) in out.prod_sites {
         let key = SiteKey {
-            func: canonicalize_site_func(&s.func),
             kind: s.kind.to_owned(),
-            arm: s.arm,
             start_byte: s.start_byte,
             end_byte: s.end_byte,
+            arm: s.arm,
         };
-        let entry = acc
-            .merged
-            .entry(p)
-            .or_default()
-            .entry(key)
-            .or_insert(MergedSite {
-                line: s.line,
-                end_line: s.end_line,
-                hits: 0,
-            });
-        entry.hits = entry.hits.saturating_add(s.hits);
+        let func = canonicalize_site_func(&s.func);
+        let target = acc.merged.entry(p).or_default();
+        merge_site_entry(target, key, func, s.line, s.end_line, s.hits);
     }
 }
 
@@ -203,12 +221,7 @@ fn merge_stream_acc(dst: &mut StreamAcc, src: StreamAcc) {
     for (path, sites) in src.merged {
         let target = dst.merged.entry(path).or_default();
         for (key, site) in sites {
-            let entry = target.entry(key).or_insert(MergedSite {
-                line: site.line,
-                end_line: site.end_line,
-                hits: 0,
-            });
-            entry.hits = entry.hits.saturating_add(site.hits);
+            merge_site_entry(target, key, site.func, site.line, site.end_line, site.hits);
         }
     }
 }
@@ -295,7 +308,7 @@ fn build_rows(
                 if v.hits == 0 && uncovered.len() < 40 {
                     uncovered.push(format!(
                         "{}({}[{}])@L{}-{}",
-                        k.func, k.kind, k.arm, v.line, v.end_line
+                        v.func, k.kind, k.arm, v.line, v.end_line
                     ));
                 }
             }
@@ -329,11 +342,17 @@ fn build_rows(
     rows
 }
 
-/// Strips the per-link unit-index prefix (`__zed_u<digits>_(pub_|loc_)?`) so that
-/// multiple test files importing the same production module under different unit
-/// IDs union their hit counts onto a single canonical [`SiteKey`].
-pub(super) fn canonicalize_site_func(func: &str) -> String {
-    if let Some(rest) = func.strip_prefix("__zed_u") {
+fn canonicalize_ident_segment(seg: &str) -> &str {
+    if let Some(rest) = seg.strip_prefix("__zed_prel_") {
+        return rest;
+    }
+    if let Some(rest) = seg.strip_prefix("__zed_ov") {
+        let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'_') {
+            return &rest[digits_len + 1..];
+        }
+    }
+    if let Some(rest) = seg.strip_prefix("__zed_u") {
         let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
         if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b'_') {
             let after_u = &rest[digits_len + 1..];
@@ -341,12 +360,27 @@ pub(super) fn canonicalize_site_func(func: &str) -> String {
                 .strip_prefix("pub_")
                 .or_else(|| after_u.strip_prefix("loc_"))
             {
-                return name.to_owned();
+                return name;
             }
-            return after_u.to_owned();
+            return after_u;
         }
     }
-    func.to_owned()
+    seg
+}
+
+/// Strips per-link prefixes (`__zed_u<digits>_(pub_|loc_)?`, `__zed_prel_`,
+/// `__zed_ov<digits>_`) from both standalone functions and `Receiver.method`
+/// segments so display names stay canonical across test runs.
+pub(super) fn canonicalize_site_func(func: &str) -> String {
+    if let Some((recv, meth)) = func.split_once('.') {
+        format!(
+            "{}.{}",
+            canonicalize_ident_segment(recv),
+            canonicalize_ident_segment(meth)
+        )
+    } else {
+        canonicalize_ident_segment(func).to_owned()
+    }
 }
 
 /// Executes `zedc cover --workspace <DIR> [--min-pct N] [--jobs J] [--exclude P] [--json]`.

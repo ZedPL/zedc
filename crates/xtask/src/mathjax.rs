@@ -412,8 +412,13 @@ fn scan_line_math(
                 let is_double = bytes.get(i + 1) == Some(&b'$');
                 let delim_len = if is_double { 2 } else { 1 };
                 let start = i + delim_len;
-                let end = find_closing_dollar(line, start, is_double)
-                    .ok_or_else(|| format!("{label}:{ln}: unclosed math delimiter"))?;
+                let Some(end) = find_closing_dollar(line, start, is_double) else {
+                    if !is_double && bytes.get(start).is_some_and(u8::is_ascii_digit) {
+                        i = start;
+                        continue;
+                    }
+                    return Err(format!("{label}:{ln}: unclosed math delimiter"));
+                };
                 let expr = &line[start..end];
                 if is_double {
                     check_gfm_dollar_display(label, ln, expr)?;

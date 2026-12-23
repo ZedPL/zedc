@@ -260,3 +260,54 @@ fn bug10_catches_comment_and_char_inside_test_attribute_bypass() {
     let src4 = "#[cfg_attr(all(), doc = \"ok\")]\n#[doc = ']']\nfn clean() {}\n";
     assert_eq!(find_banned_prose(src4), None);
 }
+
+#[test]
+fn enforces_zedpl_branding_in_src_while_allowing_zedlanguage_and_zedpl() {
+    let legacy = concat!("zed", "lang");
+    for bad in [
+        format!("// see https://{legacy}.org\nfn f() {{}}\n"),
+        format!("const URL: &str = \"github.com/{legacy}/zedc\";\n"),
+        format!("const EXT: &str = \"{legacy}.zed-language-server\";\n"),
+    ] {
+        assert_eq!(
+            find_banned_prose(&bad),
+            Some((1, "legacy brand (use zedpl)")),
+            "expected legacy brand rejection in:\n{bad}"
+        );
+    }
+    assert_eq!(
+        find_banned_prose(
+            "// official zedpl.org + github.com/ZedPL/zedc + zedlanguage.github.io\nfn f() {}\n"
+        ),
+        None
+    );
+
+    let root = std::env::temp_dir().join(format!("xtask_brand_prose_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |rel: &str, body: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    write(
+        "src/lib.rs",
+        "pub const SITE: &str = \"https://zedpl.org\";\n",
+    );
+    write(
+        "tests/audit.rs",
+        &format!("#[test]\nfn asserts_no_legacy() {{ let _ = \"{legacy}\"; }}\n"),
+    );
+    let members = vec![("zed-demo".to_owned(), root.clone())];
+    assert!(crate::hygiene_prose::check_banned_prose(&members).is_ok());
+
+    write(
+        "src/lib.rs",
+        &format!("pub const SITE: &str = \"https://{legacy}.org\";\n"),
+    );
+    let err = crate::hygiene_prose::check_banned_prose(&members).unwrap_err();
+    assert!(
+        err.to_string().contains("legacy brand (use zedpl)"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

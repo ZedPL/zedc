@@ -125,6 +125,19 @@ fn rejects_unclosed_delimiters_fences_and_backticks() {
         validate_markdown_mathjax("h.md", "wrapped `span\ncloses` ok $x=1$\n").unwrap(),
         1
     );
+    assert_eq!(
+        validate_markdown_mathjax("currency.md", "Costs $99/year.\nOr ~$10/mo.\n").unwrap(),
+        0
+    );
+    assert_eq!(
+        validate_markdown_mathjax("num_math.md", "Check $1 + 2 = 3$ ok.\n").unwrap(),
+        1
+    );
+    assert!(
+        validate_markdown_mathjax("bad_dbl_num.md", "broken $$99\n")
+            .unwrap_err()
+            .contains("unclosed math")
+    );
 }
 
 #[test]

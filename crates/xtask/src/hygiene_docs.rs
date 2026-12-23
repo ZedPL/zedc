@@ -1,7 +1,8 @@
 //! Markdown documentation hygiene scanner for `xtask check-dag` (`RUST_STANDARDS.md`).
 //!
 //! Scans tracked Markdown documentation under `docs/` and `design/` for AI vendor/model names
-//! (including numbered worker labels) while leaving technical prose intact.
+//! (including numbered worker labels) and retired legacy branding (`zedpl` is canonical)
+//! while leaving technical prose intact.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,12 @@ pub(crate) fn is_banned_model_token(word: &str) -> bool {
     })
 }
 
-/// Scans Markdown files under `docs/` and `design/` for AI vendor/model names.
+/// Returns `true` when lowercase `word` is the retired legacy brand name (`zedpl` is canonical).
+pub(crate) fn is_banned_brand_token(word: &str) -> bool {
+    word == concat!("zed", "lang")
+}
+
+/// Scans Markdown files under `docs/` and `design/` for AI vendor/model names and legacy branding.
 pub(crate) fn check_docs_model_names(root: &Path) -> Result<()> {
     for sub in ["docs", "design"] {
         let base = root.join(sub);
@@ -33,6 +39,12 @@ pub(crate) fn check_docs_model_names(root: &Path) -> Result<()> {
             if let Some((line, tok)) = find_banned_model_in_markdown(&text) {
                 bail!(
                     "banned AI vendor/model name `{tok}` in {}:{line}",
+                    path.display(),
+                );
+            }
+            if let Some((line, tok)) = find_banned_brand_in_markdown(&text) {
+                bail!(
+                    "retired legacy brand `{tok}` (use `zedpl`) in {}:{line}",
                     path.display(),
                 );
             }
@@ -69,25 +81,34 @@ fn collect_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Scans plain Markdown text and returns `Some((1_based_line, token))` on the first AI model token.
-pub(crate) fn find_banned_model_in_markdown(src: &str) -> Option<(usize, String)> {
+fn scan_markdown_words(src: &str, pred: fn(&str) -> bool) -> Option<(usize, String)> {
     for (idx, line) in src.lines().enumerate() {
         let mut cur = String::new();
         for ch in line.chars() {
             if ch.is_ascii_alphanumeric() {
                 cur.push(ch.to_ascii_lowercase());
             } else if !cur.is_empty() {
-                if is_banned_model_token(&cur) {
+                if pred(&cur) {
                     return Some((idx + 1, cur));
                 }
                 cur.clear();
             }
         }
-        if !cur.is_empty() && is_banned_model_token(&cur) {
+        if !cur.is_empty() && pred(&cur) {
             return Some((idx + 1, cur));
         }
     }
     None
+}
+
+/// Scans plain Markdown text and returns `Some((1_based_line, token))` on the first AI model token.
+pub(crate) fn find_banned_model_in_markdown(src: &str) -> Option<(usize, String)> {
+    scan_markdown_words(src, is_banned_model_token)
+}
+
+/// Scans plain Markdown text and returns `Some((1_based_line, token))` on the first legacy brand token.
+pub(crate) fn find_banned_brand_in_markdown(src: &str) -> Option<(usize, String)> {
+    scan_markdown_words(src, is_banned_brand_token)
 }
 
 #[cfg(test)]
@@ -96,9 +117,13 @@ mod tests {
 
     #[test]
     fn docs_model_scanner_catches_exact_and_numbered_variants() {
+        let legacy = concat!("zed", "lang");
         assert!(is_banned_model_token("gemini"));
         assert!(is_banned_model_token("gemini1"));
         assert!(!is_banned_model_token("carbonated"));
+        assert!(is_banned_brand_token(legacy));
+        assert!(!is_banned_brand_token("zedpl"));
+        assert!(!is_banned_brand_token("zedlanguage"));
         assert_eq!(find_banned_model_in_markdown("ok line\nclean"), None);
         assert_eq!(
             find_banned_model_in_markdown("clean\nagent gemini2 ran"),
@@ -108,14 +133,24 @@ mod tests {
             find_banned_model_in_markdown("tail claude"),
             Some((1, "claude".to_owned()))
         );
+        assert_eq!(
+            find_banned_brand_in_markdown("https://zedpl.org and zedlanguage.github.io"),
+            None
+        );
+        assert_eq!(
+            find_banned_brand_in_markdown(&format!("see https://{legacy}.org\n")),
+            Some((1, legacy.to_owned()))
+        );
         let tmp = std::env::temp_dir().join(format!("xtask_docs_hyg_{}", std::process::id()));
         let sub = tmp.join("docs/sub");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(sub.join("ok.md"), "clean doc\n").unwrap();
+        std::fs::write(sub.join("ok.md"), "clean zedpl doc\n").unwrap();
         std::fs::write(sub.join("skip.txt"), "gemini1\n").unwrap();
         assert!(check_docs_model_names(&tmp).is_ok());
         std::fs::write(sub.join("bad.md"), "via opus\n").unwrap();
+        assert!(check_docs_model_names(&tmp).is_err());
+        std::fs::write(sub.join("bad.md"), format!("legacy {legacy} link\n")).unwrap();
         assert!(check_docs_model_names(&tmp).is_err());
         let _ = std::fs::remove_file(sub.join("bad.md"));
         assert!(collect_md_files(&tmp.join("does_not_exist")).is_err());

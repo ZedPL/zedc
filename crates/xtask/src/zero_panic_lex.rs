@@ -108,3 +108,39 @@ pub(super) fn lex_zed(src: &str) -> Vec<Tok> {
     }
     toks
 }
+
+/// Finds the matching closing `}` for an opening `{` token at `open`.
+pub(super) fn matching_brace(toks: &[Tok], open: usize) -> Option<usize> {
+    let (mut depth, mut i) = (1usize, open + 1);
+    while i < toks.len() {
+        depth = match toks[i].0 {
+            b'{' => depth + 1,
+            b'}' => depth - 1,
+            _ => depth,
+        };
+        if depth == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns all 1-based line numbers containing a retired legacy brand token (`zedpl` is canonical).
+pub(super) fn find_legacy_brand_lines(src: &str) -> Vec<usize> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    for (idx, line) in src.lines().enumerate() {
+        cur.clear();
+        for ch in line.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_alphanumeric() {
+                cur.push(ch.to_ascii_lowercase());
+            } else if !cur.is_empty() {
+                if crate::hygiene_docs::is_banned_brand_token(&cur) {
+                    out.push(idx + 1);
+                }
+                cur.clear();
+            }
+        }
+    }
+    out
+}

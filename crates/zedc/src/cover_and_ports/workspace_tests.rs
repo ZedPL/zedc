@@ -140,3 +140,185 @@ fn workspace_cover_unions_sites_across_test_files_with_distinct_unit_ids() {
     assert!(out.contains("\"imported_branch_pct\":100.0"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_cover_dedups_local_methods_and_preserves_subdir_vs_whole_package_invariance() {
+    use super::{
+        SiteKey, TestRunOutcome, canonicalize_site_func, merge_outcome, merge_stream_acc,
+        new_stream_acc,
+    };
+    use crate::cover_and_ports::probes::Site;
+
+    // Canonicalize Receiver.method segments, prelude prefixes, and overload shims cleanly.
+    assert_eq!(
+        canonicalize_site_func("__zed_u1_pub_Boxed.__zed_u1_loc_classify"),
+        "Boxed.classify"
+    );
+    assert_eq!(
+        canonicalize_site_func("Utf8String.__zed_u7_loc_trim_ascii"),
+        "Utf8String.trim_ascii"
+    );
+    assert_eq!(
+        canonicalize_site_func("__zed_prel_Point.__zed_u3_loc_norm"),
+        "Point.norm"
+    );
+    assert_eq!(canonicalize_site_func("__zed_ov2_format"), "format");
+
+    // Commutative/associative merge invariance even if two runs differ in salted/mangled `func`.
+    let prod = PathBuf::from("/virtual/mod_a.zed");
+    let mk = |func: &str, hits: usize| TestRunOutcome {
+        test_rel: "t.zed".to_owned(),
+        err: None,
+        prod_sites_hit: usize::from(hits > 0),
+        prod_sites: vec![(
+            prod.clone(),
+            Site {
+                func: func.to_owned(),
+                file: "/virtual/mod_a.zed".to_owned(),
+                kind: "branch",
+                arm: 0,
+                line: 6,
+                end_line: 6,
+                start_byte: 120,
+                end_byte: 145,
+                hits,
+            },
+        )],
+    };
+    let mut a_then_b = new_stream_acc();
+    merge_outcome(&mut a_then_b, 0, mk("__zed_u1_pub_s1_classify", 2));
+    let mut part_b = new_stream_acc();
+    merge_outcome(&mut part_b, 1, mk("__zed_u9_loc_classify", 3));
+    merge_stream_acc(&mut a_then_b, part_b);
+
+    let mut b_then_a = new_stream_acc();
+    merge_outcome(&mut b_then_a, 1, mk("__zed_u9_loc_classify", 3));
+    let mut part_a = new_stream_acc();
+    merge_outcome(&mut part_a, 0, mk("__zed_u1_pub_s1_classify", 2));
+    merge_stream_acc(&mut b_then_a, part_a);
+
+    let key = SiteKey {
+        kind: "branch".to_owned(),
+        start_byte: 120,
+        end_byte: 145,
+        arm: 0,
+    };
+    let sa = &a_then_b.merged[&prod];
+    let sb = &b_then_a.merged[&prod];
+    assert_eq!(sa.len(), 1);
+    assert_eq!(sb.len(), 1);
+    assert_eq!(sa[&key].hits, 5);
+    assert_eq!(sb[&key].hits, 5);
+    assert_eq!(sa[&key].func, "classify");
+    assert_eq!(sb[&key].func, "classify");
+
+    // End-to-end invariance: subdir run vs whole-package run with local struct methods,
+    // public methods, and transitive imports under distinct unit IDs.
+    let dir = tmp_dir("subdir_vs_pkg_invariance");
+    fs::create_dir_all(dir.join("sub/tests")).unwrap();
+    fs::write(
+        dir.join("zed.manifest"),
+        "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("sub/mod_a.zed"),
+        concat!(
+            "struct Boxed { val: int }\n",
+            "local Boxed.classify() -> int {\n",
+            "    b = this;\n",
+            "    if b.val < 0 then -1 else if b.val == 0 then 0 else 1\n",
+            "}\n",
+            "Boxed.eval() -> int {\n",
+            "    b = this;\n",
+            "    b.classify()\n",
+            "}\n",
+            "run_a(x: int) -> int = Boxed(val: x).eval();\n",
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("helper.zed"), "bump(x: int) -> int = x + 1;\n").unwrap();
+    fs::write(
+        dir.join("sub/tests/a_test.zed"),
+        concat!(
+            "import sub.mod_a.{run_a};\n",
+            "test_all_arms() -> bool = run_a(-5) == -1 && run_a(0) == 0 && run_a(5) == 1;\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("parent_test.zed"),
+        concat!(
+            "import helper.{bump};\n",
+            "import sub.mod_a.{run_a};\n",
+            "test_partial() -> bool = run_a(bump(1)) == 1;\n",
+        ),
+    )
+    .unwrap();
+
+    let sub_json = run(CoverArgs {
+        file: dir.join("sub"),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(1),
+        ..CoverArgs::default()
+    })
+    .expect("subdir run must hit 100%");
+    let pkg_json_1 = run(CoverArgs {
+        file: dir.clone(),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(1),
+        ..CoverArgs::default()
+    })
+    .expect("whole-package jobs=1 must preserve 100% with zero denominator inflation");
+    let pkg_json_4 = run(CoverArgs {
+        file: dir.clone(),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(4),
+        ..CoverArgs::default()
+    })
+    .expect("whole-package jobs=4 must match jobs=1 identically");
+
+    let sub_v: serde_json::Value = serde_json::from_str(&sub_json).unwrap();
+    let pkg1_v: serde_json::Value = serde_json::from_str(&pkg_json_1).unwrap();
+    let pkg4_v: serde_json::Value = serde_json::from_str(&pkg_json_4).unwrap();
+    assert_eq!(pkg1_v, pkg4_v, "jobs=1 and jobs=4 must be identical");
+
+    let sub_row = sub_v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["file"].as_str() == Some("mod_a.zed"))
+        .expect("sub mod_a row");
+    let pkg_row = pkg1_v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["file"].as_str() == Some("sub/mod_a.zed"))
+        .expect("pkg sub/mod_a row");
+
+    for field in [
+        "funcs_hit",
+        "funcs_total",
+        "branches_hit",
+        "branches_total",
+        "func_pct",
+        "branch_pct",
+    ] {
+        assert_eq!(
+            sub_row[field], pkg_row[field],
+            "whole-package `{field}` drifted from subdir run: sub={sub_row}, pkg={pkg_row}"
+        );
+    }
+    assert_eq!(pkg_row["funcs_total"].as_u64(), Some(3));
+    assert_eq!(pkg_row["branches_total"].as_u64(), Some(4));
+    let _ = fs::remove_dir_all(&dir);
+}

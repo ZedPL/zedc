@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::hygiene::skip_char_or_lifetime;
-use crate::hygiene_docs::is_banned_model_token;
+use crate::hygiene_docs::{is_banned_brand_token, is_banned_model_token};
 
 /// Scans all workspace crates' Rust source files and rejects banned prose terms
 /// in comments, doc comments, diagnostics, string literals, and test titles.
@@ -23,7 +23,10 @@ pub(crate) fn check_banned_prose(members: &[(String, PathBuf)]) -> Result<()> {
             }
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            if let Some((line, term)) = find_banned_prose(&text) {
+            let check_brand = path
+                .strip_prefix(crate_dir)
+                .is_ok_and(|rel| rel.starts_with("src"));
+            if let Some((line, term)) = find_banned_prose_opts(&text, check_brand) {
                 bail!(
                     "banned prose term `{term}` in crate `{pkg}` at {}:{line}",
                     path.display(),
@@ -79,15 +82,19 @@ fn collect_crate_rs_files(crate_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Scans Rust source text and returns `Some((1_based_line, term))` on the first
-/// banned prose term found inside comments, string literals, or `#[test]` titles.
+#[cfg(test)]
 pub(crate) fn find_banned_prose(src: &str) -> Option<(usize, &'static str)> {
+    find_banned_prose_opts(src, true)
+}
+
+fn find_banned_prose_opts(src: &str, check_brand: bool) -> Option<(usize, &'static str)> {
     let mut state = ScanState {
         src,
         bytes: src.as_bytes(),
         i: 0,
         line: 1,
         saw_test_attr: false,
+        check_brand,
         comment_tokens: Vec::new(),
     };
     while state.i < state.bytes.len() {
@@ -104,6 +111,7 @@ struct ScanState<'a> {
     i: usize,
     line: usize,
     saw_test_attr: bool,
+    check_brand: bool,
     comment_tokens: Vec<(String, usize)>,
 }
 
@@ -120,7 +128,7 @@ impl ScanState<'_> {
             b'/' if self.bytes.get(i + 1) == Some(&b'*') => {
                 self.comment_tokens.clear();
                 let (end, added, inner) = scan_block_comment(self.src, i + 2);
-                let hit = scan_prose_str(inner, self.line);
+                let hit = scan_prose_str(inner, self.line, self.check_brand);
                 (self.i, self.line) = (end, self.line + added);
                 return hit;
             }
@@ -139,7 +147,7 @@ impl ScanState<'_> {
             b'#' if let Some((b_idx, ws_nl)) = skip_hash_to_bracket(self.bytes, i + 1) => {
                 self.comment_tokens.clear();
                 let (end, added, attr_hit, is_test) =
-                    scan_attribute(self.src, b_idx + 1, self.line + ws_nl);
+                    scan_attribute(self.src, b_idx + 1, self.line + ws_nl, self.check_brand);
                 (self.i, self.line) = (end, self.line + ws_nl + added);
                 self.saw_test_attr |= is_test;
                 return attr_hit;
@@ -154,21 +162,20 @@ impl ScanState<'_> {
         let end = scan_line_end(self.bytes, start);
         tokenize_prose(&self.src[start..end], self.line, &mut self.comment_tokens);
         self.i = end;
-        check_prose_tokens(&self.comment_tokens)
+        check_prose_tokens(&self.comment_tokens, self.check_brand)
     }
 
     fn scan_quoted(&mut self, start: usize) -> Option<(usize, &'static str)> {
         self.comment_tokens.clear();
         let (end, added, inner) = scan_quoted_string(self.src, start);
-        let hit = scan_prose_str(inner, self.line);
+        let hit = scan_prose_str(inner, self.line, self.check_brand);
         (self.i, self.line) = (end, self.line + added);
         hit
     }
-
     fn scan_raw(&mut self, start: usize) -> Option<(usize, &'static str)> {
         self.comment_tokens.clear();
         let (end, added, inner) = scan_raw_string(self.src, start);
-        let hit = scan_prose_str(inner, self.line);
+        let hit = scan_prose_str(inner, self.line, self.check_brand);
         (self.i, self.line) = (end, self.line + added);
         hit
     }
@@ -189,7 +196,7 @@ impl ScanState<'_> {
             self.saw_test_attr = false;
             if let Some((name, name_line, after)) = read_next_ident(self.src, end, self.line) {
                 (self.i, self.line) = (after, name_line);
-                return scan_prose_str(name, name_line);
+                return scan_prose_str(name, name_line, self.check_brand);
             }
         } else if self.saw_test_attr && !is_fn_prefix_kw(ident) {
             self.saw_test_attr = false;
@@ -235,44 +242,36 @@ fn scan_attribute(
     src: &str,
     mut i: usize,
     start_line: usize,
+    cb: bool,
 ) -> (usize, usize, Option<(usize, &'static str)>, bool) {
     let bytes = src.as_bytes();
     let (mut depth, mut added, mut code_body, mut hit) = (1usize, 0usize, String::new(), None);
     while i < bytes.len() && depth > 0 {
         match bytes[i] {
-            b'\n' => {
-                added += 1;
-                i += 1;
-            }
+            b'\n' => (added, i) = (added + 1, i + 1),
             b'/' if bytes.get(i + 1) == Some(&b'/') => {
                 let end = scan_line_end(bytes, i + 2);
-                hit = hit.or_else(|| scan_prose_str(&src[i + 2..end], start_line + added));
+                hit = hit.or_else(|| scan_prose_str(&src[i + 2..end], start_line + added, cb));
                 i = end;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 let (end, lines, inner) = scan_block_comment(src, i + 2);
-                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added, cb));
                 (i, added) = (end, added + lines);
             }
             b'\'' => i = skip_char_or_lifetime(src, i),
             b'"' => {
                 let (end, lines, inner) = scan_quoted_string(src, i + 1);
-                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added, cb));
                 (i, added) = (end, added + lines);
             }
             b'r' if starts_raw_string(bytes, i) => {
                 let (end, lines, inner) = scan_raw_string(src, i);
-                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added, cb));
                 (i, added) = (end, added + lines);
             }
-            b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' => {
-                depth -= 1;
-                i += 1;
-            }
+            b'[' => (depth, i) = (depth + 1, i + 1),
+            b']' => (depth, i) = (depth - 1, i + 1),
             b => {
                 if depth == 1 && !b.is_ascii_whitespace() {
                     code_body.push(char::from(b));
@@ -288,10 +287,10 @@ fn scan_attribute(
     (i, added, hit, is_test)
 }
 
-fn scan_prose_str(text: &str, start_line: usize) -> Option<(usize, &'static str)> {
+fn scan_prose_str(text: &str, start_line: usize, cb: bool) -> Option<(usize, &'static str)> {
     let mut tokens = Vec::new();
     tokenize_prose(text, start_line, &mut tokens);
-    check_prose_tokens(&tokens)
+    check_prose_tokens(&tokens, cb)
 }
 
 fn tokenize_prose(text: &str, start_line: usize, out: &mut Vec<(String, usize)>) {
@@ -363,28 +362,26 @@ fn is_numbered_gate_token(tok: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn check_prose_tokens(tokens: &[(String, usize)]) -> Option<(usize, &'static str)> {
+fn check_prose_tokens(tokens: &[(String, usize)], cb: bool) -> Option<(usize, &'static str)> {
     for idx in 0..tokens.len() {
         let (word, line) = (&tokens[idx].0, tokens[idx].1);
-        for &(pat, label) in BANNED_SINGLE_WORDS {
-            if word == pat {
-                return Some((line, label));
-            }
+        if let Some((_, label)) = BANNED_SINGLE_WORDS.iter().find(|&&(p, _)| word == p) {
+            return Some((line, label));
         }
         if is_banned_model_token(word) {
             return Some((line, "AI model name"));
         }
-        if word == "russian"
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|(w, _)| w == "doll" || w == "dolls")
-        {
+        if cb && word.split('.').any(is_banned_brand_token) {
+            return Some((line, "legacy brand (use zedpl)"));
+        }
+        let next = |off: usize| tokens.get(idx + off).map(|(w, _)| w.as_str());
+        if word == "russian" && matches!(next(1), Some("doll" | "dolls")) {
             return Some((line, "Russian doll"));
         }
         if word == "single"
-            && tokens.get(idx + 1).is_some_and(|(w, _)| w == "source")
-            && tokens.get(idx + 2).is_some_and(|(w, _)| w == "of")
-            && tokens.get(idx + 3).is_some_and(|(w, _)| w == "truth")
+            && next(1) == Some("source")
+            && next(2) == Some("of")
+            && next(3) == Some("truth")
         {
             return Some((line, "single source of truth"));
         }
@@ -395,9 +392,9 @@ fn check_prose_tokens(tokens: &[(String, usize)]) -> Option<(usize, &'static str
             let prev_hit = idx > 0
                 && (is_gate_prefix(&tokens[idx - 1].0)
                     || is_ratio_or_percent_token(&tokens[idx - 1].0));
-            let next_hit = tokens.get(idx + 1).is_some_and(|(w, _)| {
+            let next_hit = next(1).is_some_and(|w| {
                 w.bytes().next().is_some_and(|b| b.is_ascii_digit())
-                    || GATE_SUFFIX_QUALIFIERS.contains(&w.as_str())
+                    || GATE_SUFFIX_QUALIFIERS.contains(&w)
             });
             if prev_hit || next_hit {
                 return Some((line, "milestone gate"));
