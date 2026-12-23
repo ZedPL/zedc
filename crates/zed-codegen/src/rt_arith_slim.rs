@@ -170,30 +170,32 @@ merge_bin_shim!(
     }
 );
 
-/// Evaluates surface equality (`op == 9`) or inequality (`op == 10`) without
-/// pulling `num_bigint` arithmetic, `rope_concat`, or `Rat`.
-#[expect(unsafe_code, reason = "C-ABI slim shim for surface equality")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_eq(
-    ctx: *mut RtContext,
-    op: u32,
-    _atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let Some(c) = ctx_mut(ctx) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        let eq = word_surface_eq(c, a, b);
-        match op & !F32_OP_FLAG {
-            9 => Word::bool(eq),
-            10 => Word::bool(!eq),
-            _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+zed_rt::zed_abi_fn! {
+    /// Evaluates surface equality (`op == 9`) or inequality (`op == 10`) without
+    /// pulling `num_bigint` arithmetic, `rope_concat`, or `Rat`.
+    #[expect(unsafe_code, reason = "C-ABI slim shim for surface equality")]
+    pub(crate) unsafe extern "C" fn zed_jit_prim_eq(
+        ctx: *mut RtContext,
+        op: u32,
+        _atoms: *const AtomTable,
+        a_tag: u64,
+        a_payload: u64,
+        b_tag: u64,
+        b_payload: u64,
+    ) -> Word {
+        // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
+        unsafe {
+            let a = Word::from_raw_parts(a_tag, a_payload);
+            let b = Word::from_raw_parts(b_tag, b_payload);
+            let Some(c) = ctx_mut(ctx) else {
+                return Word::atom(builtin_atom::TYPE_MISMATCH);
+            };
+            let eq = word_surface_eq(c, a, b);
+            match op & !F32_OP_FLAG {
+                9 => Word::bool(eq),
+                10 => Word::bool(!eq),
+                _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+            }
         }
     }
 }

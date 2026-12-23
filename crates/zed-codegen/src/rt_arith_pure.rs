@@ -325,100 +325,102 @@ pure_bin_shim!(
     |_c, op, at, a, b| { eval_bool_bin_core(op, at, a, b) }
 );
 
-/// Pure `Int`/`Bool` surface equality (`9`/`10`) without `word_surface_eq`.
-#[expect(unsafe_code, reason = "C-ABI pure slim shim for Int/Bool equality")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_int_eq_pure(
-    ctx: *mut RtContext,
-    op: u32,
-    _atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
-    unsafe {
-        let a = Word::from_raw_parts(a_tag, a_payload);
-        let b = Word::from_raw_parts(b_tag, b_payload);
-        let Some(c) = ctx_mut(ctx) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        let eq = if a.is_scalar() && b.is_scalar() {
-            a == b
-        } else if let (Ok(pa), Ok(pb)) = (c.heap.bigint_parts(a), c.heap.bigint_parts(b)) {
-            pa == pb
-        } else {
-            false
-        };
-        match op & !F32_OP_FLAG {
-            9 => Word::bool(eq),
-            10 => Word::bool(!eq),
-            _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+zed_rt::zed_abi_fn! {
+    /// Pure `Int`/`Bool` surface equality (`9`/`10`) without `word_surface_eq`.
+    #[expect(unsafe_code, reason = "C-ABI pure slim shim for Int/Bool equality")]
+    pub(crate) unsafe extern "C" fn zed_jit_prim_int_eq_pure(
+        ctx: *mut RtContext,
+        op: u32,
+        _atoms: *const AtomTable,
+        a_tag: u64,
+        a_payload: u64,
+        b_tag: u64,
+        b_payload: u64,
+    ) -> Word {
+        // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
+        unsafe {
+            let a = Word::from_raw_parts(a_tag, a_payload);
+            let b = Word::from_raw_parts(b_tag, b_payload);
+            let Some(c) = ctx_mut(ctx) else {
+                return Word::atom(builtin_atom::TYPE_MISMATCH);
+            };
+            let eq = if a.is_scalar() && b.is_scalar() {
+                a == b
+            } else if let (Ok(pa), Ok(pb)) = (c.heap.bigint_parts(a), c.heap.bigint_parts(b)) {
+                pa == pb
+            } else {
+                false
+            };
+            match op & !F32_OP_FLAG {
+                9 => Word::bool(eq),
+                10 => Word::bool(!eq),
+                _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+            }
         }
     }
-}
 
-/// Pure `f64`/`f32` IEEE-754 equality (`9`/`10`) without `word_surface_eq`.
-#[expect(unsafe_code, reason = "C-ABI pure slim shim for float equality")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_f64_eq_pure(
-    ctx: *mut RtContext,
-    op: u32,
-    _atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
-    unsafe {
-        let Some(_c) = ctx_mut(ctx) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        let eq = if a_tag == tag::F64 && b_tag == tag::F64 {
-            f64::from_bits(a_payload) == f64::from_bits(b_payload)
-        } else {
-            false
-        };
-        match op & !F32_OP_FLAG {
-            9 => Word::bool(eq),
-            10 => Word::bool(!eq),
-            _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+    /// Pure `f64`/`f32` IEEE-754 equality (`9`/`10`) without `word_surface_eq`.
+    #[expect(unsafe_code, reason = "C-ABI pure slim shim for float equality")]
+    pub(crate) unsafe extern "C" fn zed_jit_prim_f64_eq_pure(
+        ctx: *mut RtContext,
+        op: u32,
+        _atoms: *const AtomTable,
+        a_tag: u64,
+        a_payload: u64,
+        b_tag: u64,
+        b_payload: u64,
+    ) -> Word {
+        // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
+        unsafe {
+            let Some(_c) = ctx_mut(ctx) else {
+                return Word::atom(builtin_atom::TYPE_MISMATCH);
+            };
+            let eq = if a_tag == tag::F64 && b_tag == tag::F64 {
+                f64::from_bits(a_payload) == f64::from_bits(b_payload)
+            } else {
+                false
+            };
+            match op & !F32_OP_FLAG {
+                9 => Word::bool(eq),
+                10 => Word::bool(!eq),
+                _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+            }
         }
     }
-}
 
-/// Single-failure pure C-ABI shim for `Eq` (`9`) and `Ne` (`10`) on statically
-/// known `Utf8String` operands (zero `word_surface_eq` / `BigInt` / `Rat` closure).
-#[expect(unsafe_code, reason = "C-ABI pure slim shim for string equality")]
-pub(crate) unsafe extern "C" fn zed_jit_prim_str_eq_pure(
-    ctx: *mut RtContext,
-    op: u32,
-    _atoms: *const AtomTable,
-    a_tag: u64,
-    a_payload: u64,
-    b_tag: u64,
-    b_payload: u64,
-) -> Word {
-    // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
-    unsafe {
-        let Some(c) = ctx_mut(ctx) else {
-            return Word::atom(builtin_atom::TYPE_MISMATCH);
-        };
-        let (a, b) = (
-            Word::from_raw_parts(a_tag, a_payload),
-            Word::from_raw_parts(b_tag, b_payload),
-        );
-        let eq = if a == b {
-            true
-        } else if is_rope(c, a) && is_rope(c, b) {
-            c.heap.rope_to_string(a).ok() == c.heap.rope_to_string(b).ok()
-        } else {
-            false
-        };
-        match op & !F32_OP_FLAG {
-            9 => Word::bool(eq),
-            10 => Word::bool(!eq),
-            _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+    /// Single-failure pure C-ABI shim for `Eq` (`9`) and `Ne` (`10`) on statically
+    /// known `Utf8String` operands (zero `word_surface_eq` / `BigInt` / `Rat` closure).
+    #[expect(unsafe_code, reason = "C-ABI pure slim shim for string equality")]
+    pub(crate) unsafe extern "C" fn zed_jit_prim_str_eq_pure(
+        ctx: *mut RtContext,
+        op: u32,
+        _atoms: *const AtomTable,
+        a_tag: u64,
+        a_payload: u64,
+        b_tag: u64,
+        b_payload: u64,
+    ) -> Word {
+        // SAFETY: Caller provides valid `ctx` and live words `a`, `b`.
+        unsafe {
+            let Some(c) = ctx_mut(ctx) else {
+                return Word::atom(builtin_atom::TYPE_MISMATCH);
+            };
+            let (a, b) = (
+                Word::from_raw_parts(a_tag, a_payload),
+                Word::from_raw_parts(b_tag, b_payload),
+            );
+            let eq = if a == b {
+                true
+            } else if is_rope(c, a) && is_rope(c, b) {
+                c.heap.rope_to_string(a).ok() == c.heap.rope_to_string(b).ok()
+            } else {
+                false
+            };
+            match op & !F32_OP_FLAG {
+                9 => Word::bool(eq),
+                10 => Word::bool(!eq),
+                _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+            }
         }
     }
 }
