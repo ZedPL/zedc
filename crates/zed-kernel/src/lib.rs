@@ -73,6 +73,7 @@ mod prim_cast;
 mod prim_str;
 mod prim_str_ext;
 mod pseq;
+mod pseq_ops;
 pub mod reduce;
 mod reduce_exact;
 mod remap_prims;

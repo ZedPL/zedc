@@ -35,6 +35,84 @@ fn entry_id(entry: &(u32, String)) -> u32 {
     entry.0
 }
 
+#[derive(Clone, Copy)]
+enum TargetLookup<'a> {
+    Table(&'a [(u32, String)]),
+    Map(&'a zed_hash::FastHashMap<u32, &'a str>),
+}
+
+impl<'a> TargetLookup<'a> {
+    fn resolve(self, target_id: u32) -> Option<&'a str> {
+        match self {
+            Self::Table(entries) => entries
+                .binary_search_by_key(&target_id, entry_id)
+                .ok()
+                .map(|idx| entries[idx].1.as_str()),
+            Self::Map(map) => map.get(&target_id).copied(),
+        }
+    }
+}
+
+/// Visits `witness` and all descendants in exact pre-order DFS using an
+/// `O(depth)` slice-cursor stack (tail-popping finished frames so flat wide
+/// products and unary chains use `O(1)` stack space).
+fn visit_witness_preorder<'a>(
+    witness: &'a InjectivityWitness,
+    mut visit: impl FnMut(&'a InjectivityWitness),
+) {
+    visit(witness);
+    if witness.sub_witnesses.is_empty() {
+        return;
+    }
+    let mut stack: Vec<(&'a [InjectivityWitness], usize)> =
+        vec![(witness.sub_witnesses.as_slice(), 0)];
+    while let Some(top) = stack.last_mut() {
+        let w = &top.0[top.1];
+        top.1 += 1;
+        if top.1 == top.0.len() {
+            stack.pop();
+        }
+        visit(w);
+        if !w.sub_witnesses.is_empty() {
+            stack.push((w.sub_witnesses.as_slice(), 0));
+        }
+    }
+}
+
+fn sort_dedup_table(entries: &mut Vec<(u32, String)>) {
+    if entries.len() > 1 {
+        entries.sort_unstable_by_key(entry_id);
+        entries.dedup_by_key(|e| e.0);
+    }
+}
+
+fn record_canonical_detail(
+    detail: &WitnessDetail,
+    interner: &Interner,
+    targets_in: TargetLookup<'_>,
+    syms: &mut Vec<(u32, String)>,
+    targets: &mut Vec<(u32, String)>,
+) {
+    match detail {
+        WitnessDetail::Tagged { tag_id } => {
+            if let Some(name) = interner.resolve(SymId(*tag_id)) {
+                syms.push((*tag_id, name.to_string()));
+            }
+        }
+        WitnessDetail::UniqueField { field_id, .. } => {
+            if let Some(name) = interner.resolve(SymId(*field_id)) {
+                syms.push((*field_id, name.to_string()));
+            }
+        }
+        WitnessDetail::VerifiedCall { target_id, .. } => {
+            if let Some(key) = targets_in.resolve(*target_id) {
+                targets.push((*target_id, key.to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Computes the canonical framed BLAKE3-256 certificate digest of `witness`
 /// under `Domain::Cert`.
 #[must_use]
@@ -92,48 +170,38 @@ pub(crate) fn stable_verified_call_id(info: &InjectiveFnInfo, interner: &Interne
 /// Sorted `(id, canonical_text)` table stored on certificates.
 pub(crate) type CanonicalIdTable = Vec<(u32, String)>;
 
-/// Iteratively collects sorted canonical `(id, spelling)` tables for every symbol
-/// and verified-call target referenced anywhere in `witness`.
-pub(crate) fn collect_canonical_tables(
+/// Collects sorted canonical `(id, spelling)` tables and computes the framed
+/// BLAKE3-256 digest in a single `O(depth)`-stack pre-order pass.
+pub(crate) fn collect_and_hash_witness(
     witness: &InjectivityWitness,
     interner: &Interner,
     extracted_targets: &[(u32, String)],
-) -> (CanonicalIdTable, CanonicalIdTable) {
-    let target_map: zed_hash::FastHashMap<u32, &str> = extracted_targets
-        .iter()
-        .map(|(id, k)| (*id, k.as_str()))
-        .collect();
+) -> (CanonicalIdTable, CanonicalIdTable, ContentAddress) {
+    let target_map: zed_hash::FastHashMap<u32, &str> = if extracted_targets.is_empty() {
+        zed_hash::FastHashMap::default()
+    } else {
+        extracted_targets
+            .iter()
+            .map(|(id, k)| (*id, k.as_str()))
+            .collect()
+    };
+    let target_lookup = if target_map.is_empty() {
+        TargetLookup::Table(&[])
+    } else {
+        TargetLookup::Map(&target_map)
+    };
+    let sym_lookup = SymLookup::Interner(interner);
     let mut syms: Vec<(u32, String)> = Vec::new();
     let mut targets: Vec<(u32, String)> = Vec::new();
-    let mut stack = vec![witness];
-    while let Some(w) = stack.pop() {
-        match &w.detail {
-            WitnessDetail::Tagged { tag_id } => {
-                if let Some(name) = interner.resolve(SymId(*tag_id)) {
-                    syms.push((*tag_id, name.to_string()));
-                }
-            }
-            WitnessDetail::UniqueField { field_id, .. } => {
-                if let Some(name) = interner.resolve(SymId(*field_id)) {
-                    syms.push((*field_id, name.to_string()));
-                }
-            }
-            WitnessDetail::VerifiedCall { target_id, .. } => {
-                if let Some(&key) = target_map.get(target_id) {
-                    targets.push((*target_id, key.to_string()));
-                }
-            }
-            _ => {}
-        }
-        for sub in &w.sub_witnesses {
-            stack.push(sub);
-        }
-    }
-    syms.sort_unstable_by_key(entry_id);
-    syms.dedup_by_key(|e| e.0);
-    targets.sort_unstable_by_key(entry_id);
-    targets.dedup_by_key(|e| e.0);
-    (syms, targets)
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zed.witness.injectivity.v1");
+    visit_witness_preorder(witness, |w| {
+        record_canonical_detail(&w.detail, interner, target_lookup, &mut syms, &mut targets);
+        hash_witness_node(&mut h, w, sym_lookup, target_lookup);
+    });
+    sort_dedup_table(&mut syms);
+    sort_dedup_table(&mut targets);
+    (syms, targets, h.finish())
 }
 
 fn hash_witness_canonical(
@@ -143,28 +211,33 @@ fn hash_witness_canonical(
 ) -> ContentAddress {
     let mut h = Hasher::new(Domain::Cert);
     h.write_str("zed.witness.injectivity.v1");
-    hash_witness_into(&mut h, witness, syms, targets);
+    hash_witness_into(&mut h, witness, syms, TargetLookup::Table(targets));
     h.finish()
+}
+
+fn hash_witness_node(
+    h: &mut Hasher,
+    w: &InjectivityWitness,
+    syms: SymLookup<'_>,
+    targets: TargetLookup<'_>,
+) {
+    h.write_u32(w.catalog_version);
+    h.write_tag(w.entry.number());
+    h.write_tag(invertibility_tag(w.invertibility));
+    h.write_bool(w.requires_collision_atom);
+    hash_detail(h, &w.detail, syms, targets);
+    h.write_u64(w.sub_witnesses.len() as u64);
 }
 
 fn hash_witness_into(
     h: &mut Hasher,
     witness: &InjectivityWitness,
     syms: SymLookup<'_>,
-    targets: &[(u32, String)],
+    targets: TargetLookup<'_>,
 ) {
-    let mut stack = vec![witness];
-    while let Some(w) = stack.pop() {
-        h.write_u32(w.catalog_version);
-        h.write_tag(w.entry.number());
-        h.write_tag(invertibility_tag(w.invertibility));
-        h.write_bool(w.requires_collision_atom);
-        hash_detail(h, &w.detail, syms, targets);
-        h.write_u64(w.sub_witnesses.len() as u64);
-        for sub in w.sub_witnesses.iter().rev() {
-            stack.push(sub);
-        }
-    }
+    visit_witness_preorder(witness, |w| {
+        hash_witness_node(h, w, syms, targets);
+    });
 }
 
 fn invertibility_tag(inv: EdgeInvertibility) -> u8 {
@@ -226,7 +299,7 @@ fn hash_detail(
     h: &mut Hasher,
     detail: &WitnessDetail,
     syms: SymLookup<'_>,
-    targets: &[(u32, String)],
+    targets: TargetLookup<'_>,
 ) {
     match detail {
         WitnessDetail::Identity => h.write_tag(1),
@@ -347,12 +420,12 @@ fn hash_verified_call(
     h: &mut Hasher,
     target_id: u32,
     grade: FacetProofGrade,
-    targets: &[(u32, String)],
+    targets: TargetLookup<'_>,
 ) {
     h.write_tag(14);
-    if let Ok(idx) = targets.binary_search_by_key(&target_id, entry_id) {
+    if let Some(key) = targets.resolve(target_id) {
         h.write_tag(1);
-        h.write_str(&targets[idx].1);
+        h.write_str(key);
     } else {
         h.write_tag(0);
         h.write_u32(target_id);

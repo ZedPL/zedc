@@ -31,7 +31,7 @@ pub(crate) use body_verify::{
 };
 
 pub(crate) use cert::{
-    canonical_verified_call_key, collect_canonical_tables, hash_witness_with_interner_and_targets,
+    canonical_verified_call_key, collect_and_hash_witness, hash_witness_with_interner_and_targets,
     hash_witness_with_tables, stable_verified_call_id,
 };
 pub use cert::{hash_witness_certificate, hash_witness_certificate_with_interner};
@@ -152,9 +152,8 @@ impl InjectivityCertificate {
         interner: &Interner,
         extracted_targets: &[(u32, String)],
     ) -> Self {
-        let (canonical_syms, canonical_targets) =
-            collect_canonical_tables(&witness, interner, extracted_targets);
-        let digest = hash_witness_with_tables(&witness, &canonical_syms, &canonical_targets);
+        let (canonical_syms, canonical_targets, digest) =
+            collect_and_hash_witness(&witness, interner, extracted_targets);
         Self {
             catalog_version: witness.catalog_version,
             witness,
@@ -425,7 +424,11 @@ fn evaluate_extracted(
                 let refusal = InjectivityRefusal {
                     nearest_entry: counterexample.nearest_entry,
                     domain_refusal: None,
-                    reason: "over-approximated key type could not prove injectivity and candidate collision fell outside exact type".to_string(),
+                    reason: concat!(
+                        "over-approximated key type could not prove injectivity ",
+                        "and candidate collision fell outside exact type",
+                    )
+                    .to_string(),
                     repair_hint: "narrow the key type, widen with `.group(...)`, or reduce with `><`",
                 };
                 let diag =

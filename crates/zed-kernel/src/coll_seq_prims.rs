@@ -116,7 +116,7 @@ pub(crate) fn eval_array_prim(
         Prim::ArraySet => eval_array_set(families, args, atoms),
         Prim::ArraySlice => eval_array_slice(families, args, atoms),
         _ => {
-            let [lhs, rhs] = take_n::<2>(args, prim)?;
+            let [mut lhs, mut rhs] = take_n::<2>(args, prim)?;
             if lhs.is_atom() || rhs.is_atom() {
                 return propagate_args(
                     prim,
@@ -127,9 +127,24 @@ pub(crate) fn eval_array_prim(
                     atoms,
                 );
             }
-            let lr = ensure_pvec_root(families, lhs, prim)?;
-            let rr = ensure_pvec_root(families, rhs, prim)?;
-            let joined = families.pvecs.concat(lr, rr);
+            let joined = match (&mut lhs, &mut rhs) {
+                (Value::Lazy(fid), Value::Tuple(xs)) => {
+                    let lr = families
+                        .pvec_root(*fid)
+                        .ok_or(KernelError::TypeMismatch { prim })?;
+                    families.pvecs.push_vec(lr, std::mem::take(xs))
+                }
+                (Value::Tuple(a), Value::Tuple(b)) if a.len().saturating_add(b.len()) <= 32 => {
+                    let mut merged = std::mem::take(a);
+                    merged.extend(std::mem::take(b));
+                    families.pvecs.build_from_vec(merged)
+                }
+                _ => {
+                    let lr = ensure_pvec_root(families, lhs, prim)?;
+                    let rr = ensure_pvec_root(families, rhs, prim)?;
+                    families.pvecs.concat(lr, rr)
+                }
+            };
             Ok(Value::Lazy(families.alloc_pvec(joined)))
         }
     }
@@ -251,7 +266,7 @@ pub(crate) fn eval_bytes_prim(
         }
         Prim::BytesSlice => eval_bytes_slice(families, args, atoms),
         _ => {
-            let [lhs, rhs] = take_n::<2>(args, prim)?;
+            let [mut lhs, mut rhs] = take_n::<2>(args, prim)?;
             if lhs.is_atom() || rhs.is_atom() {
                 return propagate_args(
                     prim,
@@ -262,9 +277,24 @@ pub(crate) fn eval_bytes_prim(
                     atoms,
                 );
             }
-            let lr = ensure_pbytes_root(families, lhs, prim)?;
-            let rr = ensure_pbytes_root(families, rhs, prim)?;
-            let joined = families.pbytes.concat(lr, rr);
+            let joined = match (&mut lhs, &mut rhs) {
+                (Value::Lazy(fid), Value::Bytes(raw)) => {
+                    let lr = families
+                        .pbytes_root(*fid)
+                        .ok_or(KernelError::TypeMismatch { prim })?;
+                    families.pbytes.push_vec(lr, std::mem::take(raw))
+                }
+                (Value::Bytes(a), Value::Bytes(b)) if a.len().saturating_add(b.len()) <= 256 => {
+                    let mut merged = std::mem::take(a);
+                    merged.extend_from_slice(b);
+                    families.pbytes.build_from_vec(merged)
+                }
+                _ => {
+                    let lr = ensure_pbytes_root(families, lhs, prim)?;
+                    let rr = ensure_pbytes_root(families, rhs, prim)?;
+                    families.pbytes.concat(lr, rr)
+                }
+            };
             Ok(Value::Lazy(families.alloc_pbytes(joined)))
         }
     }

@@ -8,7 +8,9 @@
     reason = "tests"
 )]
 
-use std::{error::Error, fmt::Write as _};
+use std::error::Error;
+use std::fmt::Write as _;
+use std::sync::{Mutex, PoisonError};
 
 use zed_benchkit::{
     BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
@@ -47,7 +49,7 @@ use zed_types::{
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
-
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 type TestRes = Result<(), Box<dyn Error>>;
 
 fn run_full_check(src: &str) -> TypedUnit {
@@ -88,6 +90,7 @@ fn assert_code(typed: &TypedUnit, code: &str) {
 
 #[test]
 fn d3_bimap_soundness_cryptosafe_taint_and_effects() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let u1 = run_full_check(
         "@cryptosafe\nf(k: int with taint(#secret)) -> int { m = { k <-> 1 }; 0 }\n",
     );
@@ -106,6 +109,7 @@ fn d3_bimap_soundness_cryptosafe_taint_and_effects() {
 
 #[test]
 fn d3_ad_surface_rules_units_shapes_and_morphism_tangent() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     for (k, nm) in [
         (AdSurfaceKind::Jvp, "jvp"),
         (AdSurfaceKind::Vjp, "vjp"),
@@ -212,6 +216,7 @@ fn clean_stage(name: &str) -> CheckerStageProfile {
 
 #[test]
 fn d3_user_facet_reductions_taint_remap_and_descent_edges() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let lat = FiniteLattice::chain(vec!["bot".into(), "top".into()]).expect("chain");
     let mk_def = |name: &str, removable: bool| {
         FacetDef::new(FacetDefInput {
@@ -415,6 +420,7 @@ fn build_witness_input(n: usize) -> (InjectivityWitness, Interner) {
 
 #[test]
 fn d3_hardware_pmu_1x_to_8x_scaling_and_negative_controls() -> TestRes {
+    let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let rep_wit = check_scaling(
         "d3_witness_cert_construct",
         128,
