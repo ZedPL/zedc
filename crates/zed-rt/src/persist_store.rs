@@ -9,7 +9,7 @@
 mod accessors;
 mod backend;
 mod backend_sandbox;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod backend_sandbox_tests;
 mod error;
 mod format;
