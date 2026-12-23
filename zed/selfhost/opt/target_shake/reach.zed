@@ -1,0 +1,498 @@
+//! Interprocedural demand-driven call-graph reachability and constant-pool literal byte auditing for
+//! post-`S0` OS/ISA target tree-shaking (`zed/selfhost/opt/target_shake/reach.zed`).
+//!
+//! Runs in strictly iterative `O(V + E)` time (zero native recursion, zero `@sentinel` traps). Unlike coarse
+//! function-only reachability, defers both zero-effect constructors (`#constVal`, `#lambda`, `#loadParam`)
+//! AND total pure primitives (`#recordMake`, `#recordWith`, `#recordGet`, `#tupleMake`, `#tupleGet`,
+//! `#atomIs`, `#eq`, `#ne`, `#not`, `#and`, `#or`, `#xor`, and total integer/bitwise ops) until actually
+//! demanded by a live result, call, or effectful node—erasing leftover folded `TargetSpec` records and dead
+//! predicate constants to `0` bytes.
+
+import ds.id.{fill_bools, set_bool};
+import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
+import zir.arr.{get_bool, get_int};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, PrimOp, id_span_in_bounds};
+import zir.tree_shake.demand_meta.{
+    DemandWalker,
+    demand_walker_into_reachability,
+    demand_walker_new,
+    dw_demand_live_metadata_refs,
+    empty_demand_walker,
+};
+import zir.tree_shake.reach_callees.{build_extra_callees, build_region_patch_callees, check_table_invariants};
+import zir.tree_shake.types.{Reachability, TreeShakeRoots};
+
+/// Returns `true` for total, pure, zero-effect `PrimOp`s whose liveness is strictly demand-driven.
+///
+/// Covers `TargetSpec` record construction/projection, atom tests, boolean/relational predicates, tuples, and
+/// total arithmetic/bitwise ops so dead `S0` guard artifacts vanish completely.
+///
+/// ## Params
+/// - [op]: Candidate `PrimOp`.
+///
+/// ## Returns
+/// `true` when [op] cannot fail or perform external effects and may be dropped if unused.
+is_pure_deferrable_prim(op: PrimOp) -> bool = match op {
+    (#eq
+    | #ne
+    | #lt
+    | #le
+    | #gt
+    | #ge
+    | #and
+    | #or
+    | #not
+    | #xor
+    | #add
+    | #sub
+    | #mul
+    | #neg
+    | #abs
+    | #bitAnd
+    | #bitOr
+    | #bitXor
+    | #bitNot
+    | #shl
+    | #shr
+    | #tupleMake
+    | #tupleGet(_)
+    | #atomWrap(_)
+    | #atomTag
+    | #atomPayload
+    | #atomIs(_)
+    | #isAnyAtom
+    | #recordMake
+    | #recordGet(_)
+    | #recordWith(_)) -> true,
+    _ -> false,
+};
+
+/// Returns `true` when node [kind] is strictly demand-driven (deferred until an output is demanded).
+///
+/// ## Params
+/// - [kind]: Candidate `NodeKind`.
+///
+/// ## Returns
+/// `true` for `#constVal`, `#lambda`, `#loadParam`, and [is_pure_deferrable_prim].
+is_target_deferrable_pure_node(kind: NodeKind) -> bool = match kind {
+    (#constVal(_) | #lambda(_, _, _) | #loadParam(_)) -> true,
+    #prim(op) -> is_pure_deferrable_prim(op),
+    _ -> false,
+};
+
+/// Marks [fid] reachable and pushes it onto `w.func_queue` if unseen.
+local tw_enqueue_func(fid: FuncId, f_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if fid < 0 || fid >= w.funcs.len { #err(#funcOutOfBounds(fid, f_count)) } else if w.funcs[fid] {
+        #ok(w)
+    } else {
+        fs = w.funcs;
+        fq = w.func_queue;
+        w0 = w with { funcs = [], func_queue = [] };
+        #ok(
+            w0 with {
+                funcs = set_bool(fs, fid, true),
+                live_funcs = w0.live_funcs + 1,
+                func_queue = fq.push(fid),
+            },
+        )
+    }
+}
+
+/// Enqueues every `FuncId` in [fids] onto `w.func_queue`.
+local tw_enqueue_funcs(fids: [FuncId], f_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    st = loop i {
+        initial .cur = w;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while i < fids.len && !failed;
+        (cur', failed', err') = match tw_enqueue_func(fids[i], f_count, cur) {
+            #err(e) -> (empty_demand_walker(), true, e),
+            #ok(nw) -> (nw, false, err),
+        };
+    };
+    if st.failed then #err(st.err) else #ok(st.cur)
+}
+
+/// Marks [vid] demanded and pushes it onto `w.value_stack` if unseen.
+local tw_enqueue_value(vid: ValueId, v_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if vid < 0 || vid >= w.demanded_values.len {
+        #err(#valueOutOfBounds(vid, v_count))
+    } else if w.demanded_values[vid] { #ok(w) } else {
+        dv = w.demanded_values;
+        vs = w.value_stack;
+        w0 = w with { demanded_values = [], value_stack = [] };
+        #ok(w0 with { demanded_values = set_bool(dv, vid, true), value_stack = vs.push(vid) })
+    }
+}
+
+/// Appends direct child regions owned by [kind] onto [region_stack].
+local tw_push_child_regions(m: ZirModule, kind: NodeKind, region_stack: [RegionId]) -> #ok([RegionId])
+    | #err(ZirError) = match kind {
+    (#lambda(body, _, _) | #theta(body)) -> #ok(region_stack.push(body)),
+    (#gamma(branches)
+    | #parBool(_, _, branches)
+    | #parFork(_, _, _, branches)
+    | #dagSchedule(_, branches, _)) -> match zir_region_pool_slice(m, branches) {
+        #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+        #some(slice) -> #ok(region_stack.concat(slice)),
+    },
+    #elseHandle(body, arms, default_arm) -> match zir_else_arms(m, arms) {
+        #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+        #some(arm_slice) -> {
+            with_arms = loop i {
+                initial .stk = region_stack.push(body);
+                while i < arm_slice.len;
+                stk' = stk.push(arm_slice[i].handler);
+            }.stk;
+            match default_arm { #none -> #ok(with_arms), #some(def_reg) -> #ok(with_arms.push(def_reg)) }
+        },
+    },
+    _ -> #ok(region_stack),
+};
+
+/// Marks node [nid] live, demands all inputs, enqueues direct callees, and pushes child regions.
+local tw_activate_node(m: ZirModule, nid: NodeId, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if get_bool(w.nodes, nid, false) { #ok(w) } else {
+        match m.nodes[nid] {
+            #outOfBounds -> #err(#nodeOutOfBounds(nid, m.nodes.len)),
+            node -> {
+                ns = w.nodes;
+                w0 = w with { nodes = [] };
+                w1 = w0 with { nodes = set_bool(ns, nid, true), live_nodes = w0.live_nodes + 1 };
+                if !id_span_in_bounds(node.inputs, m.value_pool.len) {
+                    #err(
+                        #poolRangeOutOfBounds(
+                            "value_pool",
+                            node.inputs.start,
+                            node.inputs.len,
+                            m.value_pool.len,
+                        ),
+                    )
+                } else {
+                    in_res = loop offset {
+                        initial .cur = w1;
+                        initial .failed = false;
+                        initial .err: ZirError = #emptyGraph;
+                        while offset < node.inputs.len && !failed;
+                        inp = get_int(m.value_pool, node.inputs.start + offset, -1);
+                        (cur', failed', err') = match tw_enqueue_value(inp, m.values.len, cur) {
+                            #err(e) -> (empty_demand_walker(), true, e),
+                            #ok(nw) -> (nw, false, err),
+                        };
+                    };
+                    if in_res.failed { #err(in_res.err) } else {
+                        call_res = match node.kind {
+                            #apply(#direct(callee)) -> tw_enqueue_func(callee, m.funcs.len, in_res.cur),
+                            _ -> #ok(in_res.cur),
+                        };
+                        match call_res {
+                            #err(e) -> #err(e),
+                            #ok(w2) -> {
+                                rs0 = w2.region_stack;
+                                w2c = w2 with { region_stack = [] };
+                                match tw_push_child_regions(m, node.kind, rs0) {
+                                    #err(e) -> #err(e),
+                                    #ok(rs1) -> #ok(w2c with { region_stack = rs1 }),
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Activates a deferred pure producer node when one of its outputs [vid] is demanded.
+local tw_visit_demanded_value(m: ZirModule, vid: ValueId, w: DemandWalker) -> #ok(DemandWalker)
+    | #err(ZirError) = match m.values[vid] {
+    #outOfBounds -> #ok(w),
+    vd -> match vd.origin {
+        #regionParam(_, _) -> #ok(w),
+        #nodeOutput(def_nid, _) -> if def_nid < 0 || def_nid >= m.nodes.len {
+            #err(#nodeOutOfBounds(def_nid, m.nodes.len))
+        } else {
+            def_node = m.nodes[def_nid];
+            already_live = get_bool(w.nodes, def_nid, false);
+            is_listed = get_bool(w.listed_nodes, def_nid, false);
+            if !already_live && is_listed && is_target_deferrable_pure_node(def_node.kind) {
+                if get_bool(w.regions, def_node.region, false) { tw_activate_node(m, def_nid, w) } else {
+                    #ok(w)
+                }
+            } else { #ok(w) }
+        },
+    },
+};
+
+/// Visits region [rid], activating eager nodes, deferring pure nodes, and demanding region results.
+local tw_visit_region(m: ZirModule, patch_callees: [[FuncId]], rid: RegionId, w: DemandWalker) -> #ok(
+    DemandWalker,
+)
+    | #err(ZirError) {
+    if rid < 0 || rid >= m.regions.len { #err(#regionOutOfBounds(rid, m.regions.len)) } else if get_bool(
+        w.regions,
+        rid,
+        false,
+    ) { #ok(w) } else {
+        reg = m.regions[rid];
+        regs = w.regions;
+        w0 = w with { regions = [] };
+        w1 = w0 with { regions = set_bool(regs, rid, true), live_regions = w0.live_regions + 1 };
+        callees: [FuncId] = if rid < patch_callees.len { patch_callees[rid] } else { [] };
+        match tw_enqueue_funcs(callees, m.funcs.len, w1) {
+            #err(e) -> #err(e),
+            #ok(w2) -> {
+                n_st = loop i {
+                    initial .cur = w2;
+                    initial .failed = false;
+                    initial .err: ZirError = #emptyGraph;
+                    while i < reg.nodes.len && !failed;
+                    nid = reg.nodes[i];
+                    if nid < 0 || nid >= m.nodes.len {
+                        cur' = empty_demand_walker();
+                        failed' = true;
+                        err' = #nodeOutOfBounds(nid, m.nodes.len);
+                    } else {
+                        node = m.nodes[nid];
+                        ln = cur.listed_nodes;
+                        c0 = cur with { listed_nodes = [] };
+                        c1 = c0 with { listed_nodes = set_bool(ln, nid, true) };
+                        (cur', failed', err') = if !is_target_deferrable_pure_node(node.kind) {
+                            match tw_activate_node(m, nid, c1) {
+                                #err(e) -> (empty_demand_walker(), true, e),
+                                #ok(nw) -> (nw, false, err),
+                            }
+                        } else { (c1, false, err) };
+                    };
+                };
+                if n_st.failed { #err(n_st.err) } else {
+                    r_st = loop i {
+                        initial .cur = n_st.cur;
+                        initial .failed = false;
+                        initial .err: ZirError = #emptyGraph;
+                        while i < reg.results.len && !failed;
+                        (cur', failed', err') = match tw_enqueue_value(reg.results[i], m.values.len, cur) {
+                            #err(e) -> (empty_demand_walker(), true, e),
+                            #ok(nw) -> (nw, false, err),
+                        };
+                    };
+                    if r_st.failed then #err(r_st.err) else #ok(r_st.cur)
+                }
+            },
+        }
+    }
+}
+
+/// Drains `region_stack` and `value_stack` to a local fixpoint.
+local tw_drain_stacks(m: ZirModule, patch_callees: [[FuncId]], w: DemandWalker) -> #ok(DemandWalker)
+    | #err(ZirError) {
+    st = loop {
+        initial .cur = w;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while (cur.region_stack.len > 0 || cur.value_stack.len > 0) && !failed;
+        rs = cur.region_stack;
+        if rs.len > 0 {
+            c0 = cur with { region_stack = [] };
+            (rest, rid) = rs.pop();
+            (cur', failed', err') = match tw_visit_region(
+                m,
+                patch_callees,
+                rid,
+                c0 with { region_stack = rest },
+            ) {
+                #err(e) -> (empty_demand_walker(), true, e),
+                #ok(nw) -> (nw, false, err),
+            };
+        } else {
+            vs = cur.value_stack;
+            c0 = cur with { value_stack = [] };
+            if vs.len > 0 {
+                (rest, vid) = vs.pop();
+                (cur', failed', err') = match tw_visit_demanded_value(
+                    m,
+                    vid,
+                    c0 with { value_stack = rest },
+                ) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(nw) -> (nw, false, err),
+                };
+            };
+        };
+    };
+    if st.failed then #err(st.err) else #ok(st.cur)
+}
+
+/// Collects initial root `FuncId`s selected by [roots] from [m].
+local collect_root_fids(m: ZirModule, roots: TreeShakeRoots) -> [FuncId] = match roots {
+    #explicit(rs) -> rs,
+    #entryAndExported -> {
+        f0 = loop fid {
+            initial .out: [FuncId] = match m.entry { #none -> [], #some(e) -> [e] };
+            while fid < m.funcs.len;
+            if m.funcs[fid].exported {
+                out' = out.push(fid);
+            };
+        }.out;
+        loop i {
+            initial .out = f0;
+            while i < m.c_exports.len;
+            out' = out.push(m.c_exports[i].func);
+        }.out
+    },
+};
+
+/// Executes the interprocedural function/region/value worklist to completion in `O(V + E)` time.
+local tw_run_worklist(
+    m: ZirModule,
+    patch_callees: [[FuncId]],
+    extra_callees: [[FuncId]],
+    w_seeded: DemandWalker,
+) -> #ok(Reachability) | #err(ZirError) {
+    st = loop {
+        initial .cur = w_seeded;
+        initial .done = false;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while !done && !failed;
+        fq = cur.func_queue;
+        if fq.len > 0 {
+            c0 = cur with { func_queue = [] };
+            (rest, fid) = fq.pop();
+            c1 = c0 with { func_queue = rest };
+            match m.funcs[fid] {
+                #outOfBounds -> {
+                    cur' = empty_demand_walker();
+                    failed' = true;
+                    err' = #funcOutOfBounds(fid, m.funcs.len);
+                },
+                fdef -> {
+                    callees: [FuncId] = if fid >= 0 && fid < extra_callees.len { extra_callees[fid] } else {
+                        []
+                    };
+                    (cur', failed', err') = match tw_enqueue_funcs(callees, m.funcs.len, c1) {
+                        #err(e) -> (empty_demand_walker(), true, e),
+                        #ok(c2) -> {
+                            rs = c2.region_stack;
+                            c3 = c2 with { region_stack = [] } with { region_stack = rs.push(fdef.body) };
+                            match tw_drain_stacks(m, patch_callees, c3) {
+                                #err(e) -> (empty_demand_walker(), true, e),
+                                #ok(c4) -> (c4, false, err),
+                            }
+                        },
+                    };
+                },
+            };
+        } else {
+            (c_meta, changed) = dw_demand_live_metadata_refs(m, cur);
+            if !changed {
+                cur' = c_meta;
+                done' = true;
+            } else {
+                (cur', failed', err') = match tw_drain_stacks(m, patch_callees, c_meta) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(c_next) -> (c_next, false, err),
+                };
+            };
+        };
+    };
+    if st.failed then #err(st.err) else #ok(demand_walker_into_reachability(st.cur))
+}
+
+/// Computes exact interprocedural demand-driven reachability of [m] from [roots] in `O(V + E)` time.
+///
+/// ## Params
+/// - [m]: Source `ZirModule` (typically right after `stage.target_fold`).
+/// - [roots]: Entrypoint root selection policy (`#entryAndExported` or `#explicit(fids)`).
+///
+/// ## Returns
+/// `#ok(Reachability)` or fail-closed `#err(ZirError)`.
+compute_target_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
+    | #err(ZirError) = match check_table_invariants(m) {
+    #err(e) -> #err(e),
+    #ok -> {
+        init_r = Reachability(
+            funcs: fill_bools(m.funcs.len, false),
+            regions: fill_bools(m.regions.len, false),
+            nodes: fill_bools(m.nodes.len, false),
+            live_funcs: 0,
+            live_regions: 0,
+            live_nodes: 0,
+        );
+        w0 = demand_walker_new(m, init_r, []);
+        match tw_enqueue_funcs(collect_root_fids(m, roots), m.funcs.len, w0) {
+            #err(e) -> #err(e),
+            #ok(w_seeded) -> match build_region_patch_callees(m) {
+                #err(e) -> #err(e),
+                #ok(patch_callees) -> match build_extra_callees(m) {
+                    #err(e) -> #err(e),
+                    #ok(extra_callees) -> tw_run_worklist(m, patch_callees, extra_callees, w_seeded),
+                },
+            },
+        }
+    },
+};
+
+/// Returns the total byte footprint of all `#str` and `#bytes` literal entries in `m.consts`.
+const_pool_literal_bytes(m: ZirModule) -> int = loop i {
+    initial .tot = 0;
+    while i < m.consts.len;
+    tot' = tot + match m.consts[i] { #str(s) -> s.byte_len, #bytes(bs) -> bs.len, _ -> 0 };
+}.tot;
+
+/// Returns `true` iff [haystack] contains [needle] as a contiguous UTF-8 byte sequence.
+str_contains_bytes(haystack: Utf8String, needle: Utf8String) -> bool {
+    hl = haystack.byte_len;
+    nl = needle.byte_len;
+    if nl == 0 { true } else if nl > hl { false } else {
+        loop i {
+            initial .found = false;
+            while i + nl <= hl && !found;
+            found' = loop j {
+                initial .ok = true;
+                while j < nl && ok;
+                ok' = haystack.byte_at(i + j) == needle.byte_at(j);
+            }.ok;
+        }.found
+    }
+}
+
+/// Returns `true` iff two raw byte slices [a] and [b] are element-wise equal.
+bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = a[i] == b[i];
+    }.eq
+};
+
+/// Returns `true` iff any `#str` constant in `m.consts` contains [needle].
+const_pool_contains_str(m: ZirModule, needle: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < m.consts.len && !hit;
+    hit' = match m.consts[i] { #str(s) -> str_contains_bytes(s, needle), _ -> false };
+}.hit;
+
+/// Returns `true` iff any `#bytes` constant in `m.consts` equals [needle].
+const_pool_contains_bytes(m: ZirModule, needle: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < m.consts.len && !hit;
+    hit' = match m.consts[i] { #bytes(bs) -> bytes_eq(bs, needle), _ -> false };
+}.hit;
+
+/// Returns resolved function names for every surviving `FuncDef` in [m].
+module_func_names(m: ZirModule, interner: StringInterner) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < m.funcs.len;
+    out' = out.push(interner_resolve_or_empty(interner, m.funcs[i].name));
+}.out;
+
+/// Returns `true` iff any surviving function in [m] resolves to [name] in [interner].
+module_has_func_named(m: ZirModule, interner: StringInterner, name: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < m.funcs.len && !hit;
+    hit' = match interner_resolve(interner, m.funcs[i].name) { #none -> false, s -> s == name };
+}.hit;
