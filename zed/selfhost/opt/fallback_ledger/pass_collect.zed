@@ -1,0 +1,395 @@
+//! Pass-level structured fallback collectors mapping optimizer declines into [FallbackLedger]
+//! (`zed/selfhost/opt/fallback_ledger/pass_collect.zed`).
+//!
+//! Covers the four Rattle §1.2 zero-silent-degradation telemetry domains directly over production ZIR and
+//! optimizer types (zero shadow types):
+//! - Declined fusion (`#fusionDeclined`, including `opt.carrier_fuse` [SkipReason] reports),
+//! - UMP `Unique -> Dynamic` / `KnownShared` ownership downgrades (`#sharedRc`, including [StaticCard]
+//!   transitions and `opt.rc_specialize` [RcSpecStats]),
+//! - SLP / loop-vectorization skips (`#simdDeclined`, including `opt.vectorize` [LoopVecPlan] rejections),
+//! - SROA scalarization skips (`#plainFrame`, including inter-procedural and loop-record SROA).
+
+import diag.text_util.{diag_int_dec};
+import intern.interner.{StringInterner, interner_resolve};
+import opt.carrier_fuse.fanout_types.{CarrierFuseReport, SkipReason};
+import opt.cross_fn_fuse_ir.ir_util.{collect_subtree_regions};
+import opt.fallback_ledger.collector.{ledger_record};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLedger, FallbackLoss, OptFallback};
+import opt.rc_specialize.pass.{RcSpecStats};
+import opt.vectorize.types.{LoopVecPlan, LoopVecRejectReason};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+import zir.memory_plan.{StaticCard};
+
+/// Resolved function name and source byte-span anchor `(func_name, span_start, span_end)`.
+///
+/// ## Fields
+/// - [func]: Canonical function name (or `"fn#<id>"` when out-of-bounds or uninterned).
+/// - [span_start]: Inclusive UTF-8 byte start offset.
+/// - [span_end]: Exclusive UTF-8 byte end offset.
+struct FuncSpanAnchor { func: Utf8String, span_start: int, span_end: int }
+
+/// Resolves [func_id] in [m] against [interner] into a deterministic [FuncSpanAnchor].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Target function index in `m.funcs`.
+///
+/// ## Returns
+/// Deterministic [FuncSpanAnchor] using the function's resolved name and span, or safe `"fn#<id>"` / `0..0`.
+resolve_func_anchor(m: ZirModule, interner: StringInterner, func_id: FuncId) -> FuncSpanAnchor {
+    if func_id >= 0 && func_id < m.funcs.len {
+        f = m.funcs[func_id];
+        fname = interner_resolve(interner, f.name) else #none -> @sentinel "fn#" ++ diag_int_dec(func_id);
+        FuncSpanAnchor(func: fname, span_start: f.span.start.raw, span_end: f.span.end.raw)
+    } else { FuncSpanAnchor(func: "fn#" ++ diag_int_dec(func_id), span_start: 0, span_end: 0) }
+}
+
+/// Resolves the byte span `(start, end)` of [nid] in [m], falling back to [fallback] when unavailable.
+local resolve_node_span(m: ZirModule, nid: NodeId, fallback: FuncSpanAnchor) -> (int, int) {
+    if nid >= 0 && nid < m.node_spans.len {
+        sp = m.node_spans[nid];
+        (sp.start.raw, sp.end.raw)
+    } else { (fallback.span_start, fallback.span_end) }
+}
+
+/// Builds an $O(|V| + |E|)$ `RegionId -> FuncId` ownership map over every function body subtree in [m].
+///
+/// ## Params
+/// - [m]: Active `ZirModule`.
+///
+/// ## Returns
+/// `Map(RegionId, FuncId)` assigning every reachable region to its enclosing function.
+build_region_owner_map(m: ZirModule) -> Map(RegionId, FuncId) = loop fi {
+    initial .owners: Map(RegionId, FuncId) = Map();
+    while fi < m.funcs.len;
+    regs = collect_subtree_regions(m, m.funcs[fi].body);
+    owners' = loop j {
+        initial .acc = owners;
+        while j < regs.len;
+        acc*.set(regs[j], fi);
+    }.acc;
+}.owners;
+
+/// Records a structured [OptFallback] entry anchored at [func_id] in [m] with optional [node_id] span.
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Enclosing function index (`FuncId`).
+/// - [node_id]: Optional node index (`>= 0`) whose `m.node_spans` overrides the function span.
+/// - [loss]: Typed [FallbackLoss] decline class.
+/// - [pass_name]: Canonical pass identifier.
+/// - [reason]: Concise human-readable decline reason.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+record_func_fallback(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    node_id: NodeId,
+    loss: FallbackLoss,
+    pass_name: Utf8String,
+    reason: Utf8String,
+) -> FallbackLedger {
+    anchor = resolve_func_anchor(m, interner, func_id);
+    (span_start, span_end) = resolve_node_span(m, node_id, anchor);
+    entry = OptFallback(
+        func: anchor.func,
+        span_start:,
+        span_end:,
+        loss:,
+        cause: FallbackCause(pass: pass_name, reason:),
+    );
+    ledger_record(l, entry)
+}
+
+/// Records a declined producer-consumer fusion site (`#fusionDeclined`).
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Enclosing function index.
+/// - [pass_name]: Fusion pass name (e.g. `"carrier_fuse"`, `"sm_fuse"`, `"weld_fuse"`).
+/// - [reason]: Blocking fusion condition.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+record_fusion_declined(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    pass_name: Utf8String,
+    reason: Utf8String,
+) -> FallbackLedger = record_func_fallback(l, m, interner, func_id, -1, #fusionDeclined, pass_name, reason);
+
+/// Maps a carrier fan-out [SkipReason] to a stable machine-readable reason tag.
+local carrier_skip_reason_tag(reason: SkipReason) -> Utf8String = match reason {
+    #escapesRegion -> "carrier_escapes_region",
+    #escapesUse -> "carrier_escapes_use",
+    #utf8BoundaryUnsafe -> "utf8_boundary_unsafe",
+    #impureBody -> "impure_carrier_body",
+};
+
+/// Collects every skipped fusion site in [report] into [l] as `#fusionDeclined` entries.
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [report]: Completed `CarrierFuseReport` from `opt.carrier_fuse`.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+collect_carrier_fuse_fallbacks(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    report: CarrierFuseReport,
+) -> FallbackLedger = loop i {
+    initial .acc = l;
+    while i < report.skipped.len;
+    (fid, reason) = report.skipped[i];
+    acc' = record_fusion_declined(acc, m, interner, fid, "carrier_fuse", carrier_skip_reason_tag(reason));
+}.acc;
+
+/// Records a UMP ownership downgrade (`Unique -> Dynamic` or `Unique -> KnownShared`) as `#sharedRc`.
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Enclosing function index.
+/// - [pass_name]: Ownership/RC pass name (e.g. `"rc_specialize"`, `"reuse"`).
+/// - [reason]: Concise reason for the ownership downgrade.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+record_ump_unique_downgrade(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    pass_name: Utf8String,
+    reason: Utf8String,
+) -> FallbackLedger = record_func_fallback(l, m, interner, func_id, -1, #sharedRc, pass_name, reason);
+
+/// Classifies a UMP ownership card transition from [before] to [after] when `#unique` was lost.
+local ump_downgrade_reason(before: StaticCard, after: StaticCard) -> Utf8String | #none = match before {
+    #unique -> match after {
+        #dynamic -> "ump_unique_to_dynamic",
+        #knownShared -> "ump_unique_to_known_shared",
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+/// Scans parallel per-value `StaticCard` arrays [before_cards] and [after_cards], recording every UMP
+/// `Unique -> Dynamic` or `Unique -> KnownShared` downgrade into [l] anchored to its owning function.
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [before_cards]: Pre-pass `StaticCard` per `ValueId`.
+/// - [after_cards]: Post-pass `StaticCard` per `ValueId`.
+/// - [pass_name]: Originating UMP/RC pass name.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+collect_ump_card_downgrades(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    before_cards: [StaticCard],
+    after_cards: [StaticCard],
+    pass_name: Utf8String,
+) -> FallbackLedger {
+    owners = build_region_owner_map(m);
+    loop vid {
+        initial .acc = l;
+        while vid < before_cards.len && vid < after_cards.len && vid < m.values.len;
+        acc' = match ump_downgrade_reason(before_cards[vid], after_cards[vid]) {
+            #none -> acc,
+            why -> {
+                rid = m.values[vid].region;
+                fid = owners.get(rid) else #notFound -> @sentinel -1;
+                detail = why ++ " (val=" ++ diag_int_dec(vid) ++ ")";
+                record_ump_unique_downgrade(acc, m, interner, fid, pass_name, detail)
+            },
+        };
+    }.acc
+}
+
+/// Records non-zero decline counters from an `opt.rc_specialize` [RcSpecStats] run into [l].
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Representative function index (or `-1` for module-wide summary).
+/// - [stats]: Completed [RcSpecStats].
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+collect_rc_spec_fallbacks(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    stats: RcSpecStats,
+) -> FallbackLedger {
+    l1 = if stats.rollbacks > 0 {
+        record_ump_unique_downgrade(
+            l,
+            m,
+            interner,
+            func_id,
+            "rc_specialize",
+            "ump_unique_to_dynamic_rollback=" ++ diag_int_dec(stats.rollbacks),
+        )
+    } else { l };
+    l2 = if stats.skipped_budget > 0 {
+        record_func_fallback(
+            l1,
+            m,
+            interner,
+            func_id,
+            -1,
+            #outgrown,
+            "rc_specialize",
+            "rc_spec_budget_exceeded=" ++ diag_int_dec(stats.skipped_budget),
+        )
+    } else { l1 };
+    l3 = if stats.skipped_cryptosafe > 0 {
+        record_func_fallback(
+            l2,
+            m,
+            interner,
+            func_id,
+            -1,
+            #unspecialized,
+            "rc_specialize",
+            "rc_spec_cryptosafe_skipped=" ++ diag_int_dec(stats.skipped_cryptosafe),
+        )
+    } else { l2 };
+    l4 = if stats.skipped_memoized > 0 {
+        record_func_fallback(
+            l3,
+            m,
+            interner,
+            func_id,
+            -1,
+            #unspecialized,
+            "rc_specialize",
+            "rc_spec_memoized_skipped=" ++ diag_int_dec(stats.skipped_memoized),
+        )
+    } else { l3 };
+    if stats.skipped_unprofitable > 0 {
+        record_func_fallback(
+            l4,
+            m,
+            interner,
+            func_id,
+            -1,
+            #unspecialized,
+            "rc_specialize",
+            "rc_spec_unprofitable=" ++ diag_int_dec(stats.skipped_unprofitable),
+        )
+    } else { l4 }
+}
+
+/// Records an SLP or loop-vectorization skip (`#simdDeclined`) anchored at [func_id] and optional [node_id].
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Enclosing function index.
+/// - [node_id]: Optional `Theta`/op node index (`-1` if function-level).
+/// - [pass_name]: Vectorization pass name (e.g. `"vectorize"`, `"slp_vec"`).
+/// - [reason]: Concise reason vectorization was skipped.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+record_vec_skip(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    node_id: NodeId,
+    pass_name: Utf8String,
+    reason: Utf8String,
+) -> FallbackLedger = record_func_fallback(
+    l,
+    m,
+    interner,
+    func_id,
+    node_id,
+    #simdDeclined,
+    pass_name,
+    reason,
+);
+
+/// Maps a [LoopVecRejectReason] to a stable machine-readable snake_case decline tag.
+local loop_vec_reject_reason_str(reason: LoopVecRejectReason) -> Utf8String = match reason {
+    #nonAffineSwizzleGuard -> "non_affine_swizzle_guard",
+    #impureLoopBody -> "impure_loop_body",
+    #unprovenDependenceOrAlias -> "unproven_dependence_or_alias",
+    #unsupportedControlOp -> "unsupported_control_op",
+};
+
+/// Collects every rejected `Theta` loop from [plan] into [l] as `#simdDeclined` entries anchored to each
+/// loop's enclosing function and node span.
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [plan]: Completed [LoopVecPlan] from `opt.vectorize.loop_plan`.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+collect_loop_vec_fallbacks(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    plan: LoopVecPlan,
+) -> FallbackLedger {
+    owners = build_region_owner_map(m);
+    loop i {
+        initial .acc = l;
+        while i < plan.rejected_loops.len;
+        rej = plan.rejected_loops[i];
+        fid = owners.get(rej.body_region) else #notFound -> @sentinel -1;
+        reason = loop_vec_reject_reason_str(rej.reason);
+        acc' = record_vec_skip(acc, m, interner, fid, rej.theta_node, "loop_vectorize", reason);
+    }.acc
+}
+
+/// Records an SROA scalarization skip (`#plainFrame`) anchored at [func_id].
+///
+/// ## Params
+/// - [l]: Running [FallbackLedger].
+/// - [m]: Active `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [func_id]: Enclosing function index.
+/// - [pass_name]: SROA pass name (e.g. `"interproc_sroa"`, `"loop_record_sroa"`).
+/// - [reason]: Concise reason aggregate scalarization was skipped.
+///
+/// ## Returns
+/// Updated [FallbackLedger].
+record_sroa_skip(
+    l: FallbackLedger,
+    m: ZirModule,
+    interner: StringInterner,
+    func_id: FuncId,
+    pass_name: Utf8String,
+    reason: Utf8String,
+) -> FallbackLedger = record_func_fallback(l, m, interner, func_id, -1, #plainFrame, pass_name, reason);

@@ -1,0 +1,241 @@
+//! End-to-end unit tests for `opt.fallback_ledger.pass_collect` covering declined fusion, UMP
+//! `Unique -> Dynamic`/`KnownShared` downgrades, `RcSpecStats`, `LoopVecPlan` SIMD skips, SROA skips,
+//! deterministic parallel worker merges, and `--opt-notes` formatting.
+
+import diag.text_util.{str_cmp_bytes};
+import hash.digest.{digest_zero};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import opt.ad_opt.builder.{
+    ad_builder_begin_function,
+    ad_builder_emit_const,
+    ad_builder_emit_prim,
+    ad_builder_new,
+    ad_builder_set_region_results,
+};
+import opt.carrier_fuse.fanout_types.{CarrierFuseReport};
+import opt.fallback_ledger.collector.{ledger_by_loss, ledger_empty, ledger_merge, ledger_merge_many};
+import opt.fallback_ledger.format.{format_inlay_hints, format_opt_notes_json, format_opt_notes_text};
+import opt.fallback_ledger.pass_collect.{
+    build_region_owner_map,
+    collect_carrier_fuse_fallbacks,
+    collect_loop_vec_fallbacks,
+    collect_rc_spec_fallbacks,
+    collect_ump_card_downgrades,
+    record_func_fallback,
+    record_fusion_declined,
+    record_sroa_skip,
+    record_ump_unique_downgrade,
+    record_vec_skip,
+    resolve_func_anchor,
+};
+import opt.rc_specialize.pass.{RcSpecStats};
+import opt.vectorize.types.{LoopVecPlan, RejectedLoopEntry, simd_target_avx2};
+import span.types.{byte_pos_new, file_id_new, span_new};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec, builder_finish};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.memory_plan.{StaticCard};
+
+/// Builds a pure typed `ParamSpec`.
+local ps(ty: ZirType) -> ParamSpec = ParamSpec(name: #none, fact: edge_fact_typed(ty));
+
+/// Returns `true` iff [haystack] contains [needle] as a contiguous byte substring.
+local str_contains(haystack: Utf8String, needle: Utf8String) -> bool {
+    hl = haystack.byte_len;
+    nl = needle.byte_len;
+    if nl == 0 { true } else if nl > hl { false } else {
+        loop i {
+            initial .found = false;
+            while i + nl <= hl && !found;
+            matched = loop j {
+                initial .ok = true;
+                while j < nl && ok;
+                idx = i + j;
+                ok' = if idx < hl { haystack.byte_at(idx) == needle.byte_at(j) } else { false };
+            }.ok;
+            found' = matched;
+        }.found
+    }
+}
+
+/// Builds a 2-function `ZirModule` (`hot_loop` at `10..80`, `helper` at `90..150`) with real nodes/values.
+local mk_two_fn_mod() -> (ZirModule, StringInterner) {
+    (it1, s_hot) = interner_intern(interner_new(), "hot_loop");
+    (it2, s_hlp) = interner_intern(it1, "helper");
+    sp1 = span_new(file_id_new(0), byte_pos_new(10), byte_pos_new(80));
+    sp2 = span_new(file_id_new(0), byte_pos_new(90), byte_pos_new(150));
+    fi = edge_fact_typed(#int);
+    f0 = ad_builder_begin_function(ad_builder_new(), s_hot, [ps(#int)], true, sp1);
+    px0 = get_int(f0.params, 0, 0);
+    c0 = ad_builder_emit_const(f0.builder, f0.body_region, #int(1), fi, sp1);
+    add0 = ad_builder_emit_prim(c0.builder, f0.body_region, #add, [px0, c0.val], fi, sp1);
+    b1 = ad_builder_set_region_results(add0.builder, f0.body_region, [add0.val]);
+    f1 = ad_builder_begin_function(b1, s_hlp, [ps(#int)], false, sp2);
+    px1 = get_int(f1.params, 0, 0);
+    b2 = ad_builder_set_region_results(f1.builder, f1.body_region, [px1]);
+    (builder_finish(b2.inner), it2)
+}
+
+/// Tests `resolve_func_anchor`, `build_region_owner_map`, node-span override vs fallback, and direct fusion /
+/// UMP / vectorize / SROA recorders.
+test_pass_collect_anchors_and_direct_recorders() -> bool {
+    (m, it) = mk_two_fn_mod();
+    a0 = resolve_func_anchor(m, it, 0);
+    a1 = resolve_func_anchor(m, it, 1);
+    a_oob = resolve_func_anchor(m, it, 99);
+    a_neg = resolve_func_anchor(m, it, -1);
+    // Uninterned symbol falls back to "fn#<id>".
+    a_unint = resolve_func_anchor(m, interner_new(), 0);
+    owners = build_region_owner_map(m);
+    if m.funcs.len < 2 { false } else {
+        r0_owner = owners.get(m.funcs[0].body) else #notFound -> @sentinel -1;
+        r1_owner = owners.get(m.funcs[1].body) else #notFound -> @sentinel -1;
+
+        l0 = ledger_empty(16);
+        l1 = record_fusion_declined(l0, m, it, 0, "sm_fuse", "multi_exit_state");
+        l2 = record_ump_unique_downgrade(l1, m, it, 0, "reuse", "aliased_loop_carrier");
+        l3 = record_vec_skip(l2, m, it, 0, 0, "slp_vec", "non_contiguous_stride");
+        l4 = record_sroa_skip(l3, m, it, 1, "interproc_sroa", "aggregate_escapes_call");
+        l5 = record_func_fallback(l4, m, it, 1, 999, #boundsDynamic, "bounds_elim", "non_affine_index");
+
+        txt = format_opt_notes_text(l5);
+        js = format_opt_notes_json(l5);
+        hints0 = format_inlay_hints(l5, "hot_loop");
+        a0.func == "hot_loop"
+            && a0.span_start == 10
+            && a0.span_end == 80
+            && a1.func == "helper"
+            && a1.span_start == 90
+            && a_oob.func == "fn#99"
+            && a_neg.func == "fn#-1"
+            && a_unint.func == "fn#0"
+            && r0_owner == 0
+            && r1_owner == 1
+            && l5.entries.len == 5
+            && ledger_by_loss(l5, #fusionDeclined).len == 1
+            && ledger_by_loss(l5, #sharedRc).len == 1
+            && ledger_by_loss(l5, #simdDeclined).len == 1
+            && ledger_by_loss(l5, #plainFrame).len == 1
+            && ledger_by_loss(l5, #boundsDynamic).len == 1
+            && str_contains(txt, "fn hot_loop:")
+            && str_contains(txt, "fn helper:")
+            && str_contains(txt, "fusion_declined (sm_fuse): multi_exit_state")
+            && str_contains(txt, "shared_rc (reuse): aliased_loop_carrier")
+            && str_contains(txt, "simd_declined (slp_vec): non_contiguous_stride")
+            && str_contains(txt, "plain_frame (interproc_sroa): aggregate_escapes_call")
+            && str_contains(js, "\"total_recorded\":5")
+            && hints0.len == 3
+    }
+}
+
+/// Tests `collect_carrier_fuse_fallbacks`, `collect_ump_card_downgrades`, `collect_rc_spec_fallbacks`,
+/// `collect_loop_vec_fallbacks`, and permutation-invariant worker merging across all 4 decline domains.
+test_pass_collect_structured_pass_reports() -> bool {
+    (m, it) = mk_two_fn_mod();
+    if m.funcs.len < 2 || m.values.len < 1 { false } else {
+        b0 = m.funcs[0].body;
+        b1 = m.funcs[1].body;
+        // 1. Declined fusion: all 4 CarrierFuseReport SkipReason variants.
+        c_rep = CarrierFuseReport(
+            fused_streams: 0,
+            algebraic_rewrites: 0,
+            hoisted_allocations: 0,
+            certs: [],
+            skipped: [(0, #escapesRegion), (0, #escapesUse), (1, #utf8BoundaryUnsafe), (1, #impureBody)],
+        );
+        l_fuse = collect_carrier_fuse_fallbacks(ledger_empty(16), m, it, c_rep);
+
+        // 2. UMP StaticCard downgrades: Unique->Dynamic, Unique->KnownShared, plus non-downgrade transitions.
+        before_a: [StaticCard] = [#unique, #unique, #unique, #scalar];
+        after_a: [StaticCard] = [#dynamic, #knownShared, #unique, #dynamic, #scalar];
+        l_ump1 = collect_ump_card_downgrades(ledger_empty(16), m, it, before_a, after_a, "mem_plan");
+        // Exercise before.len > after.len truncation and unknown region owner fallback (-1).
+        l_ump2 = collect_ump_card_downgrades(
+            ledger_empty(16),
+            m,
+            it,
+            [#unique, #unique],
+            [#dynamic],
+            "mem_plan",
+        );
+        v0_orphan = m.values[0] with { region = 999 };
+        m_orphan = m with { values = [v0_orphan] };
+        l_orphan = collect_ump_card_downgrades(
+            ledger_empty(8),
+            m_orphan,
+            it,
+            [#unique],
+            [#dynamic],
+            "mem_plan",
+        );
+
+        // 3. RcSpecStats: both all-zero and all-nonzero decline counters.
+        rc_zero = RcSpecStats(
+            functions_specialized: 1,
+            call_sites_rewritten: 1,
+            self_recursive_rewritten: 0,
+            elisions_gained: 1,
+            rollbacks: 0,
+            skipped_cryptosafe: 0,
+            skipped_memoized: 0,
+            skipped_budget: 0,
+            skipped_unprofitable: 0,
+        );
+        rc_all = RcSpecStats(
+            functions_specialized: 0,
+            call_sites_rewritten: 0,
+            self_recursive_rewritten: 0,
+            elisions_gained: 0,
+            rollbacks: 2,
+            skipped_cryptosafe: 1,
+            skipped_memoized: 1,
+            skipped_budget: 3,
+            skipped_unprofitable: 4,
+        );
+        l_rc_zero = collect_rc_spec_fallbacks(ledger_empty(16), m, it, 0, rc_zero);
+        l_rc_all = collect_rc_spec_fallbacks(ledger_empty(16), m, it, 0, rc_all);
+
+        // 4. LoopVecPlan rejected loops across all 4 LoopVecRejectReason variants.
+        vec_plan = LoopVecPlan(
+            target: simd_target_avx2(),
+            elem: #f64,
+            is_cryptosafe: false,
+            ddg_report_digest: digest_zero(),
+            vectorized_loops: [],
+            rejected_loops: [
+                RejectedLoopEntry(theta_node: 0, body_region: b0, reason: #nonAffineSwizzleGuard),
+                RejectedLoopEntry(theta_node: 1, body_region: b1, reason: #impureLoopBody),
+                RejectedLoopEntry(theta_node: 2, body_region: b0, reason: #unprovenDependenceOrAlias),
+                RejectedLoopEntry(theta_node: 99, body_region: 999, reason: #unsupportedControlOp),
+            ],
+            non_affine_swizzle_guards: 1,
+            plan_digest: digest_zero(),
+        );
+        l_vec = collect_loop_vec_fallbacks(ledger_empty(16), m, it, vec_plan);
+
+        // Deterministic parallel merge across all 4 pass shards in opposite orders.
+        l_sroa = record_sroa_skip(ledger_empty(16), m, it, 1, "interproc_sroa", "field_budget_exceeded");
+        m_fwd = ledger_merge_many([l_fuse, l_ump1, l_rc_all, l_vec, l_sroa], 64);
+        m_rev = ledger_merge_many([l_sroa, l_vec, l_rc_all, l_ump1, l_fuse], 64);
+        m_pair = ledger_merge(l_fuse, l_vec);
+
+        txt_fwd = format_opt_notes_text(m_fwd);
+        l_fuse.entries.len == 4
+            && l_ump1.entries.len == 2
+            && l_ump2.entries.len == 1
+            && l_orphan.entries.len == 1
+            && l_orphan.entries[0].func == "fn#-1"
+            && l_rc_zero.entries.len == 0
+            && l_rc_all.entries.len == 5
+            && l_vec.entries.len == 4
+            && m_pair.entries.len == 8
+            && str_cmp_bytes(txt_fwd, format_opt_notes_text(m_rev)) == 0
+            && format_opt_notes_json(m_fwd) == format_opt_notes_json(m_rev)
+            && str_contains(txt_fwd, "carrier_escapes_region")
+            && str_contains(txt_fwd, "ump_unique_to_dynamic")
+            && str_contains(txt_fwd, "ump_unique_to_known_shared")
+            && str_contains(txt_fwd, "non_affine_swizzle_guard")
+            && str_contains(txt_fwd, "field_budget_exceeded")
+    }
+}
