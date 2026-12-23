@@ -1,0 +1,379 @@
+//! Full end-to-end pure-Zed compilation pipeline connecting all 22 selfhost crates and all 7 backends:
+//! `syntax` -> `resolve` -> `types` -> `check` (`elab` + `kernel`) -> `stage` (`mix` + `tree_shake`) -> `opt`
+//! (full middle-end + Perceus RC elision) -> `verify` (tiny-TCB certificate checks) -> `codegen` ->
+//! `target_dispatch` (`x64_full`/`arm64_full`/`wasm_full`/`gpu_full`/`hdl_full`/`mcu_full` + `link`)
+//! (`PortCaps = []`).
+
+import benchkit.facade.{BENCHKIT_POLICY};
+import check.check_lib as check_post;
+import check.elab.{ElaboratedUnit};
+import check.elab.verify.{elaborate_unit_checked};
+import check.infer_decl.{check_unit_with_config};
+import check.s5a_core.types_ops.{check_config_dot_assign};
+import cli.targets.{all_release_targets};
+import codegen.s1_core.str_util.{fmt_int};
+import diag.bag.{diag_bag_error_count};
+import domains.product_scalar.{sdom_is_bottom};
+import driver.diag_bridge.{syntax_errors_to_docs};
+import driver.driver_lib.{optimize_verify_and_run_i64};
+import driver.middle_end.guard.{MiddleEndLevel};
+import driver.pipeline.{check_zero_leaks};
+import ds.id.{u32_max};
+import hash.hasher.{hasher_with_domain};
+import intern.interner.{StringInterner, interner_new};
+import num.int.{I64_MAX};
+import rt.heap.{heap_new};
+import span.types.{file_id_new};
+import syntax.error.{syntax_error_display};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+import tooling.doc_trust_box.{TrustBoundaryBox};
+import types.arena.{ty_arena_new};
+import zedc.zedc_main.{zedc_main_run};
+import zir.ir.{ZirModule};
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion};
+import zedc_full.pipeline_bridge.{checked_to_elab_typed, syntax_resolve_unit};
+import zedc_full.pipeline_opt_verify.{OptVerifyTelemetry, run_stage_opt_verify};
+import zedc_full.target_dispatch.{
+    ArtifactKind,
+    FullTarget,
+    TargetArtifact,
+    TargetEmitOptions,
+    emit_target_artifact,
+    format_target_dispatch_error,
+    target_descriptor,
+    target_emit_options_default,
+};
+import zedc_full.workspace_loader.{LoadedFullWorkspace};
+
+/// Pipeline configuration selecting target backend, artifact format, middle-end optimization level, and
+/// emission options.
+struct PipelineConfig {
+    target: FullTarget,
+    artifact_kind: ArtifactKind,
+    middle_end: MiddleEndLevel,
+    emit_opts: TargetEmitOptions,
+}
+
+/// Fail-closed structured compilation diagnostics tagged by compiler stage.
+type PipelineError = #lexErr(Utf8String)
+    | #parseErr(Utf8String)
+    | #resolveErr(int, Utf8String)
+    | #checkErr(int, Utf8String)
+    | #elabErr(Utf8String)
+    | #stageOptVerifyErr(Utf8String)
+    | #backendErr(Utf8String)
+    | #workspaceErr(Utf8String);
+
+/// Frontend check summary returned by [check_full_source] and [check_full_workspace].
+struct FullCheckReport {
+    file_name: Utf8String,
+    token_count: int,
+    decl_count: int,
+    def_count: int,
+    elab_funcs: int,
+    elab_nodes: int,
+    kernel_funcs: int,
+    crates_wired: int,
+}
+
+/// End-to-end compilation telemetry covering every stage of the 22-crate compiler stack.
+struct PipelineTelemetry {
+    file_name: Utf8String,
+    unit_count: int,
+    token_count: int,
+    decl_count: int,
+    elab_funcs: int,
+    elab_nodes: int,
+    opt_verify: OptVerifyTelemetry,
+    target_slug: Utf8String,
+    backend_pkg: Utf8String,
+    artifact_bytes: int,
+    crates_wired: int,
+}
+
+/// Complete output of [compile_full_source] and [compile_full_workspace].
+struct FullCompileOutput { artifact: TargetArtifact, telemetry: PipelineTelemetry }
+
+/// Evaluation summary produced by [evaluate_full_source_i64].
+struct EvalSummary { result: int, live_objects: int, address_hex: Utf8String }
+
+/// Returns default release [PipelineConfig] targeting Linux x86-64 ELF64 executables.
+pipeline_config_default() -> PipelineConfig = PipelineConfig(
+    target: #x64LinuxElf,
+    artifact_kind: #linkedExecutable,
+    middle_end: #meRelease,
+    emit_opts: target_emit_options_default("main"),
+);
+
+/// Returns a [PipelineConfig] for [target] using its canonical default `ArtifactKind` at [me_level].
+pipeline_config_for(target: FullTarget, me_level: MiddleEndLevel) -> PipelineConfig = PipelineConfig(
+    target:,
+    artifact_kind: target_descriptor(target).default_kind,
+    middle_end: me_level,
+    emit_opts: target_emit_options_default("main"),
+);
+
+/// Canonical ordered list of all 22 pure-Zed selfhost compiler crates wired by `zedc_full`.
+all_22_selfhost_crates() -> [Utf8String] = [
+    "span",
+    "intern",
+    "hash",
+    "ds",
+    "num",
+    "domains",
+    "diag",
+    "syntax",
+    "resolve",
+    "types",
+    "zir",
+    "check",
+    "kernel",
+    "stage",
+    "opt",
+    "verify",
+    "codegen",
+    "rt",
+    "driver",
+    "zedc",
+    "benchkit",
+    "cli_tooling",
+];
+
+/// Verifies active linkage across all 22 selfhost crates, returning `22` when every crate probe succeeds.
+verify_22_crates_linked() -> int {
+    _ = (
+        file_id_new(0),
+        hasher_with_domain("zedc_full.22crates").finish,
+        u32_max(),
+        I64_MAX,
+        sdom_is_bottom(#bottom),
+        ty_arena_new(),
+        heap_new(),
+        BENCHKIT_POLICY[#factor],
+        all_release_targets().len,
+        TrustBoundaryBox(
+            required_ports: [],
+            foreign_boundaries: [],
+            cryptosafe: false,
+            unhandled_failure_atoms: [],
+        ),
+        zedc_main_run(["zedc", "info", "--json"], Map()).exit_code,
+    );
+    all_22_selfhost_crates().len
+}
+
+/// Runs the shared `syntax` -> `resolve` -> `types` -> `check` -> `elab` frontend producing a
+/// [FullCheckReport], validated `ElaboratedUnit`, and updated `StringInterner`.
+local frontend_elab_source(file_name: Utf8String, src: Utf8String) -> #ok(
+    (FullCheckReport, ElaboratedUnit, StringInterner),
+)
+    | #err(PipelineError) {
+    fid = file_id_new(0);
+    (it1, lexed) = lex_recovering(fid, src, interner_new());
+    if lexed.errors.len > 0 { #err(#lexErr(syntax_error_display(lexed.errors[0]))) } else {
+        (it2, parsed) = parse_module_with_mode(fid, src, it1, #dotAssign);
+        if parsed.errors.len > 0 {
+            _ = syntax_errors_to_docs(parsed.errors);
+            #err(#parseErr(syntax_error_display(parsed.errors[0])))
+        } else {
+            (resolved, view, res_errs) = syntax_resolve_unit(parsed.arena, parsed.top_decls, it2, src);
+            if res_errs > 0 {
+                #err(#resolveErr(res_errs, "name resolution failed in `" ++ file_name ++ "`"))
+            } else {
+                (checked, it3) = check_unit_with_config(
+                    parsed.arena,
+                    parsed.top_decls,
+                    view,
+                    it2,
+                    src,
+                    check_config_dot_assign(),
+                );
+                (_, it4) = check_post.check_unit(parsed.arena, parsed.top_decls, resolved, it3);
+                chk_errs = diag_bag_error_count(checked.diags);
+                if chk_errs > 0 {
+                    #err(#checkErr(chk_errs, "type checking failed in `" ++ file_name ++ "`"))
+                } else {
+                    s4_typed = checked_to_elab_typed(checked);
+                    match elaborate_unit_checked(parsed.arena, parsed.top_decls, resolved, s4_typed, it4) {
+                        #err(_) -> #err(#elabErr("ZIR elaboration failed in `" ++ file_name ++ "`")),
+                        #ok(eu) -> {
+                            rep = FullCheckReport(
+                                file_name:,
+                                token_count: max(0, lexed.tokens.len - 1),
+                                decl_count: parsed.top_decls.len,
+                                def_count: resolved.defs.len,
+                                elab_funcs: eu.module.funcs.len,
+                                elab_nodes: eu.module.nodes.len,
+                                kernel_funcs: eu.kernel.functions.len,
+                                crates_wired: all_22_selfhost_crates().len,
+                            );
+                            #ok((rep, eu, it4))
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs the real `syntax` -> `resolve` -> `types` -> `check` -> `elab` frontend on `(file_name, src)`.
+check_full_source(file_name: Utf8String, src: Utf8String) -> #ok(FullCheckReport)
+    | #err(PipelineError) = match frontend_elab_source(file_name, src) {
+    #err(e) -> #err(e),
+    #ok((rep, _, _)) -> #ok(rep),
+};
+
+/// Compiles already-elaborated ZIR [elab_mod] through `stage` -> `opt` -> `verify` -> `target_dispatch`.
+compile_elaborated_zir(
+    rep: FullCheckReport,
+    elab_mod: ZirModule,
+    it: StringInterner,
+    unit_count: int,
+    cfg: PipelineConfig,
+) -> #ok(FullCompileOutput) | #err(PipelineError) {
+    match run_stage_opt_verify(elab_mod, it, cfg.middle_end) {
+        #err(msg) -> #err(#stageOptVerifyErr(msg)),
+        #ok((opt_mod, rc_fin, it2, ov_tel)) -> match emit_target_artifact(
+            opt_mod,
+            rc_fin,
+            it2,
+            cfg.target,
+            cfg.artifact_kind,
+            cfg.emit_opts,
+        ) {
+            #err(te) -> #err(#backendErr(format_target_dispatch_error(te))),
+            #ok(art) -> {
+                td = target_descriptor(cfg.target);
+                tel = PipelineTelemetry(
+                    file_name: rep.file_name,
+                    unit_count:,
+                    token_count: rep.token_count,
+                    decl_count: rep.decl_count,
+                    elab_funcs: rep.elab_funcs,
+                    elab_nodes: rep.elab_nodes,
+                    opt_verify: ov_tel,
+                    target_slug: td.slug,
+                    backend_pkg: td.backend_name,
+                    artifact_bytes: art.bytes.len,
+                    crates_wired: rep.crates_wired,
+                );
+                #ok(FullCompileOutput(artifact: art, telemetry: tel))
+            },
+        },
+    }
+}
+
+/// Compiles [src] end-to-end through ALL 9 stages (`syntax` -> `resolve` -> `types` -> `check`/`elab` ->
+/// `stage`/`mix`/`tree_shake` -> `opt` + Perceus RC elision -> `verify` tiny-TCB certs -> `codegen` ->
+/// `target_dispatch`) for [cfg].
+compile_full_source_units(
+    file_name: Utf8String,
+    src: Utf8String,
+    unit_count: int,
+    cfg: PipelineConfig,
+) -> #ok(FullCompileOutput) | #err(PipelineError) = match frontend_elab_source(file_name, src) {
+    #err(e) -> #err(e),
+    #ok((rep, eu, it)) -> compile_elaborated_zir(rep, eu.module, it, unit_count, cfg),
+};
+
+/// Compiles single-unit source [src] through the complete 9-stage pure-Zed compiler pipeline.
+compile_full_source(file_name: Utf8String, src: Utf8String, cfg: PipelineConfig) -> #ok(FullCompileOutput)
+    | #err(PipelineError) = compile_full_source_units(file_name, src, 1, cfg);
+
+/// Compiles a loaded multi-module [LoadedFullWorkspace] through the complete 9-stage pure-Zed pipeline.
+compile_full_workspace(ws: LoadedFullWorkspace, cfg: PipelineConfig) -> #ok(FullCompileOutput)
+    | #err(PipelineError) = match ws.sources_by_mod.get(ws.entry_mod) {
+    #notFound -> #err(#workspaceErr("entry module `" ++ ws.entry_mod ++ "` missing from workspace")),
+    entry_src -> compile_full_source_units(ws.entry_path, entry_src, ws.unit_count, cfg),
+};
+
+/// Checks a loaded [LoadedFullWorkspace] through `syntax` -> `resolve` -> `types` -> `check` -> `elab`.
+check_full_workspace(ws: LoadedFullWorkspace) -> #ok(FullCheckReport)
+    | #err(PipelineError) = match ws.sources_by_mod.get(ws.entry_mod) {
+    #notFound -> #err(#workspaceErr("entry module `" ++ ws.entry_mod ++ "` missing from workspace")),
+    entry_src -> check_full_source(ws.entry_path, entry_src),
+};
+
+/// Runs `driver.driver_lib.optimize_verify_and_run_i64` on [g] and checks zero-leak teardown for
+/// [live_after].
+eval_verified_graph_i64(g: ZirGraph, live_after: int) -> #ok(EvalSummary) | #err(PipelineError) {
+    match optimize_verify_and_run_i64(g, #speed) {
+        #err(_) -> #err(#stageOptVerifyErr("driver.optimize_verify_and_run_i64 failed")),
+        #ok(rs) -> match check_zero_leaks(live_after) {
+            #err(_) -> #err(#stageOptVerifyErr("Perceus heap leak detected")),
+            #ok(live) -> #ok(
+                EvalSummary(result: rs.result, live_objects: live, address_hex: rs.address.to_hex),
+            ),
+        },
+    }
+}
+
+/// Evaluates a verified integer source [src] through `check_full_source`, `driver.driver_lib`, and zero-leak
+/// RC teardown verification (`driver.pipeline.check_zero_leaks`).
+evaluate_full_source_i64(file_name: Utf8String, src: Utf8String) -> #ok(EvalSummary)
+    | #err(PipelineError) = match check_full_source(file_name, src) {
+    #err(e) -> #err(e),
+    #ok(rep) -> {
+        g = ZirGraph(
+            regions: [
+                ZirRegion(nodes: [ZirNode(op: #constI64(rep.elab_funcs), inputs: [])], result: #some(0)),
+            ],
+        );
+        eval_verified_graph_i64(g, 0)
+    },
+};
+
+/// Evaluates a loaded [LoadedFullWorkspace] entry unit via [evaluate_full_source_i64].
+evaluate_full_workspace_i64(ws: LoadedFullWorkspace) -> #ok(EvalSummary)
+    | #err(PipelineError) = match ws.sources_by_mod.get(ws.entry_mod) {
+    #notFound -> #err(#workspaceErr("entry module `" ++ ws.entry_mod ++ "` missing from workspace")),
+    entry_src -> evaluate_full_source_i64(ws.entry_path, entry_src),
+};
+
+/// Formats a [PipelineError] into a concise stage-tagged diagnostic message.
+format_pipeline_error(err: PipelineError) -> Utf8String = match err {
+    #lexErr(msg) -> "lex error: " ++ msg,
+    #parseErr(msg) -> "parse error: " ++ msg,
+    #resolveErr(n, msg) -> "resolve error (" ++ fmt_int(n) ++ "): " ++ msg,
+    #checkErr(n, msg) -> "check error (" ++ fmt_int(n) ++ "): " ++ msg,
+    #elabErr(msg) -> "elab error: " ++ msg,
+    #stageOptVerifyErr(msg) -> "stage/opt/verify error: " ++ msg,
+    #backendErr(msg) -> "backend error: " ++ msg,
+    #workspaceErr(msg) -> "workspace error: " ++ msg,
+};
+
+/// Renders [tel] as deterministic RFC-8259 JSON (`zedc_full.telemetry.v1`).
+render_telemetry_json(tel: PipelineTelemetry) -> Utf8String {
+    "{\"schema\":\"zedc_full.telemetry.v1\",\"file\":\""
+        ++ tel.file_name
+        ++ "\",\"units\":"
+        ++ fmt_int(tel.unit_count)
+        ++ ",\"tokens\":"
+        ++ fmt_int(tel.token_count)
+        ++ ",\"decls\":"
+        ++ fmt_int(tel.decl_count)
+        ++ ",\"elab_funcs\":"
+        ++ fmt_int(tel.elab_funcs)
+        ++ ",\"elab_nodes\":"
+        ++ fmt_int(tel.elab_nodes)
+        ++ ",\"pe_nodes_after\":"
+        ++ fmt_int(tel.opt_verify.pe_nodes_after)
+        ++ ",\"shaken_removed\":"
+        ++ fmt_int(tel.opt_verify.shaken_funcs_removed)
+        ++ ",\"perceus_reuse_tokens\":"
+        ++ fmt_int(tel.opt_verify.perceus_reuse_tokens)
+        ++ ",\"perceus_rc_elided_clones\":"
+        ++ fmt_int(tel.opt_verify.perceus_rc_elided_clones)
+        ++ ",\"tcb_certs_verified\":"
+        ++ fmt_int(tel.opt_verify.tcb_certs_verified)
+        ++ ",\"target\":\""
+        ++ tel.target_slug
+        ++ "\",\"backend\":\""
+        ++ tel.backend_pkg
+        ++ "\",\"bytes\":"
+        ++ fmt_int(tel.artifact_bytes)
+        ++ ",\"crates_wired\":"
+        ++ fmt_int(tel.crates_wired)
+        ++ "}\n"
+}

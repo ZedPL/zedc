@@ -1,0 +1,334 @@
+//! Frontend AST-to-Resolve-to-Check-to-Elab bridge backing `zedc_full.full_pipeline` (`PortCaps = []`).
+//!
+//! Aligns `syntax.ast.AstArena` declaration/expression handles with `resolve.lookup.ResolvedUnit` and
+//! `check.s5a_core.types.ResolvedUnitView`, and projects `check.s5a_core.types.TypedUnit` cleanly into
+//! `check.s4_core.typed_unit.TypedUnit` for `check.elab.verify.elaborate_unit_checked`.
+
+import check.s4_core.typed_unit as s4_tu;
+import check.s5a_core.types as s5a;
+import diag.bag.{diag_bag_error_count};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import resolve.deps.intern as res_intern;
+import resolve.deps.mini_parse.{parse_top_header_module};
+import resolve.lookup.{ResolvedUnit, resolve_unit};
+import resolve.model.{DefId, DefInfo, DefKind, OverloadSet, Resolution, ScopeId, UnitId};
+import resolve.model_err.{ResolveError};
+import resolve.overload_arena.{OverloadArena};
+import resolve.prelude.{prelude_config_standard};
+import resolve.unit_exports.{unit_exports_new};
+import resolve.walk_tables.{ResolutionTables};
+import span.types.{Span, file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Builtin value/type names accepted without local declaration during syntax name resolution.
+local BUILTIN_NAMES = {
+    "int" -> true,
+    "bool" -> true,
+    "f64" -> true,
+    "f32" -> true,
+    "Utf8String" -> true,
+    "Bytes" -> true,
+    "Map" -> true,
+    "Set" -> true,
+    "abs" -> true,
+    "min" -> true,
+    "max" -> true,
+    "bitAnd" -> true,
+    "bitOr" -> true,
+    "bitXor" -> true,
+    "shl" -> true,
+    "shr" -> true,
+    "true" -> true,
+    "false" -> true,
+};
+
+/// Unwraps `#annotated` wrappers on [raw_did] inside [ast].
+local unwrap_decl(ast: AstArena, raw_did: DeclId) -> DeclId = loop {
+    initial .cur = raw_did;
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+        #annotated(a) -> {
+            cur' = a.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Resolves the declaration span for [did] in [ast], defaulting to synthetic span if absent.
+local decl_sp(ast: AstArena, did: DeclId) -> Span = match arena_decl_span(ast, did) {
+    #none -> @sentinel span_synthetic(),
+    s -> s,
+};
+
+/// Resolves the statement span for [sid] in [ast], defaulting to synthetic span if absent.
+local stmt_sp(ast: AstArena, sid: int) -> Span = match arena_stmt_span(ast, sid) {
+    #none -> @sentinel span_synthetic(),
+    s -> s,
+};
+
+/// Accumulator state for building aligned `DefInfo` / `decl_defs` / `expr_res` tables over `syntax.ast`.
+local struct ResAcc {
+    defs: [DefInfo],
+    decl_defs: Map(int, DefId),
+    expr_res: Map(int, Resolution),
+    top_scope: Map(int, DefId),
+    errors: [ResolveError],
+}
+
+/// Appends one `DefInfo` to [acc] and returns `(updated_acc, new_def_id)`.
+local push_def(acc: ResAcc, name: SymId, kind: DefKind, is_local: bool, sp: Span, is_top: bool) -> (
+    ResAcc,
+    DefId,
+) {
+    did = DefId(raw: acc.defs.len);
+    info = DefInfo(
+        name:,
+        kind:,
+        visibility: if is_local then #visLocal else #visPublic,
+        unit: UnitId(raw: 0),
+        scope: ScopeId(raw: 0),
+        span: sp,
+        is_top:,
+    );
+    (acc with { defs = acc.defs.push(info) }, did)
+}
+
+/// Registers all top-level declarations (`#function`, `#bind`, `#struct`, `#typeAlias`) from [top_decls].
+local register_top_decls(ast: AstArena, top_decls: [DeclId], acc0: ResAcc) -> ResAcc = loop i {
+    initial .acc = acc0;
+    while i < top_decls.len;
+    raw_did = top_decls[i];
+    did = unwrap_decl(ast, raw_did);
+    sp = decl_sp(ast, did);
+    acc' = match arena_decl(ast, did) {
+        #function(df) -> {
+            (a1, def_id) = push_def(acc, df.name, #dkFunc, df.is_local, sp, true);
+            errs = if a1.top_scope.contains(df.name.raw) {
+                a1.errors.push(#errDuplicateBinding(df.name))
+            } else { a1.errors };
+            a1 with {
+                decl_defs = a1.decl_defs.set(did, def_id).set(raw_did, def_id),
+                top_scope = a1.top_scope.set(df.name.raw, def_id),
+                errors = errs,
+            }
+        },
+        #bind(db) -> loop t {
+            initial .a = acc;
+            while t < db.targets.len;
+            a' = match db.targets[t] {
+                #name(sym) -> {
+                    (a1, def_id) = push_def(a, sym, #dkValue, db.is_local, sp, true);
+                    a1 with {
+                        decl_defs = a1.decl_defs.set(did, def_id).set(raw_did, def_id),
+                        top_scope = a1.top_scope.set(sym.raw, def_id),
+                    }
+                },
+                #wild -> a,
+            };
+        }.a,
+        #struct(ds) -> {
+            (a1, def_id) = push_def(acc, ds.name, #dkStruct, ds.is_local, sp, true);
+            a1 with {
+                decl_defs = a1.decl_defs.set(did, def_id).set(raw_did, def_id),
+                top_scope = a1.top_scope.set(ds.name.raw, def_id),
+            }
+        },
+        #typeAlias(dt) -> {
+            (a1, def_id) = push_def(acc, dt.name, #dkType, dt.is_local, sp, true);
+            a1 with {
+                decl_defs = a1.decl_defs.set(did, def_id).set(raw_did, def_id),
+                top_scope = a1.top_scope.set(dt.name.raw, def_id),
+            }
+        },
+        _ -> acc,
+    };
+}.acc;
+
+/// Resolves statement bindings and expression statements inside a block, extending [sc0] and [w0].
+local resolve_block_stmts(ast: AstArena, stmts: [int], w0: [int], sc0: Map(int, DefId), acc0: ResAcc) -> (
+    [int],
+    Map(int, DefId),
+    ResAcc,
+) {
+    // Walk statements in source order so each binding enters lexical scope for subsequent statements.
+    bw = loop j {
+        initial .w = w0;
+        initial .sc = sc0;
+        initial .a = acc0;
+        while j < stmts.len;
+        sid = stmts[j];
+        (w', sc', a') = match arena_stmt(ast, sid) {
+            #bind(sb) -> {
+                st = loop t {
+                    initial .sc1 = sc;
+                    initial .a1 = a;
+                    while t < sb.targets.len;
+                    (sc1', a1') = match sb.targets[t] {
+                        #name(sym) -> {
+                            (a2, def_id) = push_def(a1, sym, #dkLocal, true, stmt_sp(ast, sid), false);
+                            (sc1.set(sym.raw, def_id), a2)
+                        },
+                        #wild -> (sc1, a1),
+                    };
+                };
+                (w.push(sb.value), st.sc1, st.a1)
+            },
+            #expr(ex) -> (w.push(ex), sc, a),
+            _ -> (w, sc, a),
+        };
+    };
+    (bw.w, bw.sc, bw.a)
+}
+
+/// Resolves names inside an expression tree [root_eid] iteratively under lexical scope [scope0].
+local resolve_expr_tree(
+    ast: AstArena,
+    it: StringInterner,
+    root_eid: ExprId,
+    scope0: Map(int, DefId),
+    acc0: ResAcc,
+) -> ResAcc {
+    // Iterative worklist walk avoids recursion depth issues on nested expression trees.
+    loop {
+        initial .work: [int] = [root_eid];
+        initial .scope = scope0;
+        initial .acc = acc0;
+        while work.len > 0;
+        (w_rest, eid) = match work.pop() { (r, e) -> (r, e) };
+        step = match arena_expr(ast, eid) {
+            #name(sym) -> if scope.contains(sym.raw) {
+                d = scope.get(sym.raw);
+                (w_rest, scope, acc with { expr_res = acc.expr_res.set(eid, #resSingle(d)) })
+            } else if BUILTIN_NAMES.contains(interner_resolve_or_empty(it, sym)) {
+                (w_rest, scope, acc)
+            } else { (w_rest, scope, acc with { errors = acc.errors.push(#errUnboundName(sym)) }) },
+            #unary(u) -> (w_rest.push(u.operand), scope, acc),
+            #binary(b) -> (w_rest.push(b.rhs).push(b.lhs), scope, acc),
+            #call(c) -> {
+                w1 = loop j {
+                    initial .w = w_rest.push(c.callee);
+                    while j < c.args.len;
+                    w' = match c.args[j].value { #none -> w, v -> w.push(v) };
+                }.w;
+                (w1, scope, acc)
+            },
+            #if(fi) -> {
+                w1 = w_rest.push(fi.then_branch).push(fi.cond);
+                w2 = match fi.else_branch { #none -> w1, eb -> w1.push(eb) };
+                (w2, scope, acc)
+            },
+            #tuple(xs) -> (
+                loop j {
+                    initial .w = w_rest;
+                    while j < xs.len;
+                    w*.push(xs[j]);
+                }.w,
+                scope,
+                acc,
+            ),
+            #array(xs) -> (
+                loop j {
+                    initial .w = w_rest;
+                    while j < xs.len;
+                    w*.push(xs[j]);
+                }.w,
+                scope,
+                acc,
+            ),
+            #annotated(an) -> (w_rest.push(an.expr), scope, acc),
+            #block(blk) -> {
+                w_tail = match blk.tail { #none -> w_rest, t -> w_rest.push(t) };
+                resolve_block_stmts(ast, blk.stmts, w_tail, scope, acc)
+            },
+            _ -> (w_rest, scope, acc),
+        };
+        (work', scope', acc') = step;
+    }.acc
+}
+
+/// Resolves [ast] using both `resolve.lookup.resolve_unit` (header/prelude verification) and aligned
+/// `syntax.ast` declaration/expression resolution, returning `(ResolvedUnit, ResolvedUnitView, err_count)`.
+syntax_resolve_unit(ast: AstArena, top_decls: [DeclId], it: StringInterner, src: Utf8String) -> (
+    ResolvedUnit,
+    s5a.ResolvedUnitView,
+    int,
+) {
+    (rit1, pre_cfg) = prelude_config_standard(res_intern.interner_new());
+    (rit2, hdr_out) = parse_top_header_module(file_id_new(0), src, rit1);
+    hdr_res = resolve_unit(hdr_out.arena, hdr_out.top_decls, rit2, pre_cfg);
+    acc0 = ResAcc(defs: [], decl_defs: Map(), expr_res: Map(), top_scope: Map(), errors: []);
+    acc1 = register_top_decls(ast, top_decls, acc0);
+    acc2 = loop i {
+        initial .acc = acc1;
+        while i < top_decls.len;
+        did = unwrap_decl(ast, top_decls[i]);
+        acc' = match arena_decl(ast, did) {
+            #function(df) -> {
+                ps = loop p {
+                    initial .a = acc;
+                    initial .sc = acc.top_scope;
+                    while p < df.params.len;
+                    pm = df.params[p];
+                    (a1, def_id) = push_def(a, pm.name, #dkParam, true, pm.span, false);
+                    a' = a1;
+                    sc' = sc.set(pm.name.raw, def_id);
+                };
+                resolve_expr_tree(ast, it, df.body, ps.sc, ps.a)
+            },
+            #bind(db) -> resolve_expr_tree(ast, it, db.value, acc.top_scope, acc),
+            _ -> acc,
+        };
+    }.acc;
+    tables = ResolutionTables(
+        expr_res: acc2.expr_res,
+        type_res: Map(),
+        pat_res: Map(),
+        decl_defs: acc2.decl_defs,
+        decl_all_defs: Map(),
+        call_arg_pun_res: Map(),
+        record_field_pun_res: Map(),
+        struct_import_res: Map(),
+    );
+    resolved = ResolvedUnit(
+        unit: UnitId(raw: 0),
+        root_scope: ScopeId(raw: 0),
+        defs: acc2.defs,
+        scopes: [],
+        overloads: OverloadArena(chains: [], entries: []),
+        exports: unit_exports_new(),
+        tables:,
+        errors: acc2.errors,
+    );
+    empty_ov: [OverloadSet] = [];
+    view = s5a.ResolvedUnitView(
+        defs: acc2.defs,
+        overloads: empty_ov,
+        expr_res: acc2.expr_res,
+        type_res: Map(),
+        pat_res: Map(),
+        decl_defs: acc2.decl_defs,
+        call_arg_puns: Map(),
+        rec_field_puns: Map(),
+    );
+    (resolved, view, acc2.errors.len + hdr_res.errors.len)
+}
+
+/// Projects a checked `check.s5a_core.types.TypedUnit` into `check.s4_core.typed_unit.TypedUnit` for
+/// `check.elab.verify.elaborate_unit_checked`.
+checked_to_elab_typed(checked: s5a.TypedUnit) -> s4_tu.TypedUnit {
+    base = s4_tu.typed_unit_new(checked.arena);
+    base with {
+        expr_types = checked.expr_types,
+        def_types = checked.def_types,
+        selected_calls = checked.selected_calls,
+        indirect_call_arg_order = checked.indirect_call_arg_order,
+        is_test_types = checked.is_test_types,
+        user_facets = checked.user_facets,
+        resolved_builtin_spans = checked.resolved_builtin_spans,
+        error_count = diag_bag_error_count(checked.diags),
+    }
+}
