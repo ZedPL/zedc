@@ -21,8 +21,8 @@ value read from an input port carries the prelude taint `#untrusted`.
 
 **Normative.** The type checker automatically infers two transitive external-effect facts on every expression, block, function, method, and closure — requiring zero user annotations and exposed as compiler-inferred implicit facts (`::readsExternal` and `::writesExternal`):
 
-- **`readsExternal`:** `true` iff the expression/callable directly reads from an external push or pull port (`m.stdin`, `main::files[p]`, `fs::dir[p]`, `m.env`, `main::args`, `now()`, `wallTime()`, `systemZone()`, `randomBytes(n)`, `clock(...)`, `listen(...)`, `connect(...)`, store reads, foreign calls) OR transitively calls code carrying `readsExternal`.
-- **`readsOrderDependentExternal` (refining `readsExternal` for concurrent evaluation and `&&&` / `|||`):** `readsExternal` is refined into **order-independent external reads** (`orderIndependentRead`: `#all` read-only ports such as process-immutable `main::args` and snapshot `m.env`, stateless OS entropy `randomBytes(n)`, and read-only ports/foreign functions explicitly declared `with orderIndependent()` / `commutes(#interchangeable)` **excluding** clocks) versus **order-dependent external reads** (`readsOrderDependentExternal`: stateful streams `m.stdin`, sockets, child `stdout`/`stderr`, clocks `now()`/`wallTime()`/`systemZone()`/`clock(...)`, mutable `main::files`/`fs::dir`/`store` reads, and unannotated `@foreign` reads).
+- **`readsExternal`:** `true` iff the expression/callable directly reads from an external push or pull port (`m.stdin`, `main::files[p]`, `fs::dir[p]`, `m.env`, `main::args`, `now()`, `monotonic_ns_fast()`, `wallTime()`, `systemZone()`, `randomBytes(n)`, `Random.system()`, `clock(...)`, `listen(...)`, `connect(...)`, store reads, foreign calls) OR transitively calls code carrying `readsExternal`.
+- **`readsOrderDependentExternal` (refining `readsExternal` for concurrent evaluation and `&&&` / `|||`):** `readsExternal` is refined into **order-independent external reads** (`orderIndependentRead`: `#all` read-only ports such as process-immutable `main::args` and snapshot `m.env`, stateless OS entropy `randomBytes(n)` / `Random.system()` seeding, and read-only ports/foreign functions explicitly declared `with orderIndependent()` / `commutes(#interchangeable)` **excluding** clocks) versus **order-dependent external reads** (`readsOrderDependentExternal`: stateful streams `m.stdin`, sockets, child `stdout`/`stderr`, clocks `now()`/`monotonic_ns_fast()`/`wallTime()`/`systemZone()`/`clock(...)`, mutable `main::files`/`fs::dir`/`store` reads, and unannotated `@foreign` reads).
 - **Unified Concurrent External-Effect Ordering Discipline (Normative — ALL Operators, Calls, Constructors & Blocks):** Because Zed evaluates expressions and statements in **data-dependency (lazy/pull) order** and is free to evaluate unordered sibling operands in parallel — across **any** multi-operand operator (`x + y`, `a * b`, `a == b`, `a ++ b`), call (`f(x, y)`), constructor (`(x, y)`, `{ a: x, b: y }`, `[x, y]`), or independent block bindings (`x = readPort(); y = readPort(); z = x + y;`) — the checker traces the full **unforced backward demand cone** $`\text{DemandCone}(P_i)`$ of every sibling path (`O(V + E)` memoized over the region's data-dependency + `@after` DAG):
   1. **General concurrent paths (`E_CONCURRENT_EXTERNAL_EFFECT`):** Two unordered sibling paths $`P_i, P_j`$ (no transitive data dependency or `@after(...)` edge ordering one before the other) **MUST NOT** both reach `writesExternal`, **MUST NOT** both reach `readsOrderDependentExternal`, and **MUST NOT** pair `writesExternal` against `readsOrderDependentExternal` (unless every pair of accesses is statically proved to commute under §6.6, e.g. `#all`, `#keypath` stream pushes in a block, or `#distinctKeys` with proved-distinct keys). In particular, `x = readPort(); y = readPort(); z = x + y;` is **statically rejected** even though the reads were hoisted to earlier lines, because lazy/pull evaluation leaves `x` and `y` unordered across `+`; sequencing `y = @after(x) readPort();` establishes a strict order `x ≺ y` and makes `z = x + y;` valid (since `+` never cancels an operand). The diagnostic **MUST** explain that concurrent operands may execute in race-dependent order causing unpredictable side effects or indeterminate downstream behavior, render both demand traces, and offer `@after(...)` sequencing.
   2. **Parallel temporal short-circuit (`&&&` / `|||`: `E_PAR_BOOL_WRITES_EXTERNAL`, `E_PAR_BOOL_ORDER_DEPENDENT_READ`):** Because `&&&` and `|||` additionally **cancel** sibling tasks in time when another branch short-circuits, **no** unforced node in $`\text{DemandCone}(e_i)`$ of **any** single operand `e_i` may carry `writesExternal` or `readsOrderDependentExternal` — stopping backward demand tracing only at strict pre-evaluation boundaries (strict function/wave inputs or an explicit `@after(...)` barrier on the `&&&`/`|||` expression itself, e.g., `@after(y) (f(x) &&& f(y))`). Diagnostics explain both the race hazard and the mid-flight cancellation hazard, render the demand trace chain, and offer sequential `&&`/`||` or explicit `@after(...)` pre-forcing.
@@ -126,10 +126,13 @@ ownership rule as foreign `with release(f)` handles):
 | Constructor | Result | Last-Use Action | Grant Kind |
 |---|---|---|---|
 | `now()` | `Instant` (`CLOCK_BOOTTIME` vDSO) | None | `port(Clock)` |
+| `monotonic_ns_fast()` | `int[0..]` (low-overhead monotonic ns; `Timer` / `#monoTimerFast`, distinct from wall clock) | None | `port(Clock)` |
 | `wallTime()` | Calendar `Timestamp` (`CLOCK_REALTIME`) | None | `port(Clock)` |
 | `systemZone()` | `Zone \| #notFound` | None | `port(Clock)` |
 | `clock(period: d)` | `Stream(Instant)` | Stops timer | `port(Clock)` |
 | `randomBytes(n)` (`n` in `B`) | `Bytes \| #ioError` (OS entropy) | None | `port(Random)` |
+| `Random.system()` | `CryptoRandom \| #insufficientEntropy \| #entropyHealthFailed` (ChaCha20 CSPRNG + NIST SP 800-90B monitor) | None | `port(Random)` |
+| `Random.from_seed(seed)` | Immutable value-threaded Xoshiro256++ `Random` (`#seededPrng`, with `split()`) | None | None needed |
 | `seededRandom(seed: s)` | Keypath-keyed PRNG (`r.bytes`, `r.below`) | None | None needed |
 | `spawn(argv)` / `run(argv)` | `Process` / `{ stdout, stderr, status }` | Stops & reaps child | `port(Process)` |
 | `connect(address)` | `{ input: Stream(u8), output: Stream(u8) }` | Closes socket | `port(Socket)` |
@@ -351,6 +354,33 @@ completion returning `{ stdout, stderr, status }`.
   `CommandLineToArgvW` quoting, 32,767-char limit checks, and safe `cmd.exe`
   quoting for batch files after stripping trailing dots/spaces.
 
+### Compile-Time `S0` OS/ISA Tree-Shaking (`target_os()`, `target_isa()`, and `TargetSpec`)
+
+**Normative.** Zed has **zero** preprocessor directives (`#ifdef`) or
+conditional-compilation attributes (`#[cfg(...)]`). Cross-platform OS and ISA
+dispatch is written as ordinary Zed `if` / `match` guards over stratum-`S0`
+target queries (`target_os()`, `target_isa()`) or an immutable, host-independent
+`TargetSpec` record (`libzed.sys.arch`: `OsKind = #linux | #macos | #windows | #wasi`,
+`IsaKind = #x86_64 | #aarch64 | #wasm32`, `AbiKind`, `BinFormat`, `SimdTier`,
+`single_core`, `no_threads`, `freestanding`, `cryptosafe_hw`, `page_size_bytes`):
+
+1. **Unconditional whole-program type checking:** Every OS and ISA adapter
+   (`linux`, `macos`, `windows`, `wasi`; `x86_64`, `aarch64`, `wasm32`) is
+   imported and type-checked on every build, eliminating latent cross-platform
+   bit-rot in unselected targets.
+2. **Exact `0 B` erasure of unselected targets:** Once `target_os()`,
+   `target_isa()`, or `TargetSpec` is fixed at compile time (`S0`), partial
+   evaluation folds every target `if` / `match` guard to its single selected
+   arm, and interprocedural ZIR tree-shaking prunes every unselected OS/ISA
+   branch, helper function, constant string literal (such as foreign OS
+   syscalls, DLL names, or `libSystem` symbols), and runtime adapter to **zero
+   bytes (`0 B`)** in the emitted binary.
+3. **Runtime substrate collapse:** Selecting `single_core`, `no_threads`,
+   `freestanding`, or `wasm32-wasi` similarly collapses OS thread pools onto
+   `SerialScheduler` and erases atomic reference counting to plain increments
+   at `S0`, while keeping compilation hermetic (`BuildEnv` carries no host
+   paths, host clocks, or host CPU features).
+
 ---
 
 ## 6.6 Ordered Output, Port Commutation, Seeded PRNG, and Pure Regions
@@ -395,15 +425,57 @@ in-flight operations without changing program acceptance (rejecting only
 re-entrant self-deadlock where a `concurrency(1)` callback re-enters the same
 port).
 
-### Seeded Random Numbers (`seededRandom`)
+### Seeded Random Numbers (`seededRandom`), Immutable Value-Threaded `Random`, and CSPRNG Entropy Monitoring
 
-`seededRandom(seed: s)` produces a deterministic counter-based generator
-(`r.bytes(n)`, `r.below(n)` with rejection sampling) keyed solely by `s` and
-the draw's **keypath**: length-prefixed LEB128 keypath hashed via chained full
-72-round Threefish-256 into a per-draw key `k`, followed by counter blocks
-`Threefish256_k(0, 1, ...)`. Draws run concurrently in `map`/`for` with
-bit-identical results across any parallelism and may be speculated/replayed
-(secret keys must use `randomBytes(n)`, never a seed).
+- **Keypath-keyed `seededRandom(seed: s)`:** Produces a deterministic
+  counter-based generator (`r.bytes(n)`, `r.below(n)` with rejection sampling)
+  keyed solely by `s` and the draw's **keypath**: length-prefixed LEB128
+  keypath hashed via chained full 72-round Threefish-256 into a per-draw key
+  `k`, followed by counter blocks `Threefish256_k(0, 1, ...)`. Draws run
+  concurrently in `map`/`for` with bit-identical results across any parallelism
+  and may be speculated/replayed.
+- **Immutable value-threaded deterministic `Random` (`Random.from_seed`, `libzed.random.prng`):**
+  For sequential and explicitly fork-join algorithms, `Random.from_seed(seed)`
+  (and 4-word `random_from_seed4`, with zero-state fallback) provides an
+  immutable value-threaded `Random` object tagged `mode: #seededPrng`
+  combining **SplitMix64** seed expansion with Blackman & Vigna
+  **Xoshiro256++** (`PortCaps = []`, zero `port(Random)` grant required).
+  Every draw returns `(value, next_rng)` — `next_u64`, unbiased Lemire/multi-word
+  rejection `next_int_range` (`| #invalidRange`), exact 53-bit `next_f64`,
+  `next_bool`, `next_bytes`, and Fisher-Yates `shuffle` — so Perceus `RC == 1`
+  updates state in-place with zero mutable places and zero heap allocations per
+  draw. Deterministic parallel stream splitting **`split()`** advances `left`
+  by the official `2^128`-step jump polynomial while deriving `right` through
+  nonlinear SplitMix64 avalanche, preventing binary-tree jump commutativity
+  collisions.
+- **Cryptographic CSPRNG (`Random.system` / `CryptoRandom`) & Continuous NIST SP 800-90B Entropy Health Monitoring (`libzed.random.{csprng, entropy_monitor}`):**
+  Secret keys, nonces, and tokens **MUST** use OS-seeded cryptographic entropy
+  (`randomBytes(n)` or `Random.system()`, requiring `port(Random)` — backed via
+  `S0` OS dispatch by Linux `getrandom`, macOS `getentropy`, Windows
+  `BCryptGenRandom(BCRYPT_USE_SYSTEM_PREFERRED_RNG)`, and WASI `random_get`).
+  `Random.system()` constructs an immutable value-threaded **RFC 8439 ChaCha20
+  DRBG** (`CryptoRandom`, tagged `mode: #cryptoCsprng`) with fast-key-erasure
+  ratcheting after every non-empty output call for backtracking resistance,
+  paired with a continuous **NIST SP 800-90B `EntropyMonitor`** enforcing three
+  fail-closed invariants over every seed, reseed, and draw:
+  1. **Repetition Count Test (RCT, §4.4.1):** Tracks consecutive identical raw
+     byte samples and immediately fails closed with **`#entropyHealthFailed`**
+     when `run_len >= rct_cutoff` (default `6`).
+  2. **Adaptive Proportion Test (APT, §4.4.2):** Counts occurrences of each
+     window's anchor byte (`apt_window = 64` / cutoff `13` default, or canonical
+     NIST 512-sample byte window / cutoff `41`) and fails closed with
+     **`#entropyHealthFailed`** when `apt_count >= apt_cutoff`.
+  3. **Entropy-bit floor & reseed budget (`EntropyHealth = #healthy | #degraded | #failed`):**
+     Requires `>= 256` bits of healthy entropy (`min_entropy_bits`) on seed and
+     reseed and enforces a bounded output limit (`reseed_limit`, default
+     `64 KiB`, reporting `#degraded` at `>= 75%` consumed), failing closed with
+     **`#insufficientEntropy`** when unseeded, under-seeded, or budget-exhausted,
+     and permanently latching `#failed` once a health test trips.
+  4. **Fail-closed misuse separation (`#nonCryptoRng`):** Passing a seeded
+     non-cryptographic `Random` (`mode: #seededPrng`) to any cryptographic API
+     (`crypto_next_bytes`, `crypto_next_u64`, `reseed`, `crypto_health`,
+     `crypto_bytes_remaining`) fails closed with **`#nonCryptoRng`**, ensuring
+     deterministic PRNGs can never silently substitute for CSPRNG material.
 
 ### Port Operations Inside `map`, `where`, and `for`
 
@@ -429,9 +501,27 @@ bit-identical results across any parallelism and may be speculated/replayed
   `@nonblocking`). Inherited transitively across calls (`f::blocking`); checked
   statically on Zed functions (including implicit last-use foreign releases)
   and graded `Assumed(site)` on FFI declarations.
-- **Time:** `type Duration = rat with units("s");` and `struct Instant { s: Duration }`
+- **Time & Low-Overhead Nanosecond Monotonic Timer (`monotonic_ns_fast` / `Timer`):**
+  `type Duration = rat with units("s");` and `struct Instant { s: Duration }`
   measure elapsed monotone SI seconds (`CLOCK_BOOTTIME`, counting suspends).
-  Calendar `Timestamp` (`wallTime()`) never implicitly converts to `Instant`.
+  Calendar `Timestamp` (`wallTime()`, `CLOCK_REALTIME`) never implicitly
+  converts to `Instant`. For low-overhead elapsed-time measurement and
+  profiling distinct from wall-clock `CLOCK_REALTIME` (immune to NTP/DST jumps
+  and wall-clock syscall overhead), **`monotonic_ns_fast()`** and the
+  value-threaded **`Timer`** (`libzed.sys.timer`: `InstantNs`, `DurationNs`,
+  `timer_start`, `timer_sample`, `timer_lap`, `timer_reset`, `elapsed_ns`,
+  `checked_sub` -> `| #nonMonotonic`, `clamp_monotonic`, returning
+  `(delta, next_timer)` for zero-alloc `RC == 1` in-place reuse) dispatch at
+  stratum `S0` via `#monoTimerFast` / `TimerPlan` (`avoids_wall_clock: true`):
+  - **Linux:** vDSO `clock_gettime(CLOCK_MONOTONIC)` (with `CLOCK_MONOTONIC_RAW`
+    fallback) — zero-syscall userspace read;
+  - **macOS:** `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` (with
+    `mach_continuous_time` + overflow-safe `mach_ticks_to_ns` fallback);
+  - **Windows:** 128-bit overflow-safe split-scaled `QueryPerformanceCounter`
+    (`(ticks div freq) * 1e9 + ((ticks mod freq) * 1e9) div freq`,
+    `qpc_scale_ns` / `qpc_scale_checked` -> `#invalidFrequency | #negativeTicks`),
+    bypassing `GetSystemTimePreciseAsFileTime`;
+  - **WASI:** `clock_time_get(MONOTONIC, 1)` (bypassing `CLOCKID_REALTIME`).
 - **Event classes & input devices:** Push ports accept `with priority(n)`,
   `with coalesce(f | #latest)`, and `with cancel(triggerPort, pred)` (all
   recorded as arrival order for replay). Standard input device kinds (`Pointer`,

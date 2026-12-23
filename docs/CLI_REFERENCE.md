@@ -44,7 +44,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | Category | Subcommands |
 | --- | --- |
 | **Core build, run & check** | [`run`](#31-zedc-run), [`build`](#32-zedc-build), [`check`](#33-zedc-check), [`fmt`](#34-zedc-fmt), [`pin`](#35-zedc-pin) |
-| **Testing, benchmarking & replay** | [`test`](#41-zedc-test), [`bench`](#42-zedc-bench), [`trace`](#43-zedc-trace), [`replay`](#44-zedc-replay), [`cover`](#45-zedc-cover), [`live-debug`](#46-zedc-live-debug) |
+| **Testing, benchmarking & replay** | [`test`](#41-zedc-test), [`bench`](#42-zedc-bench), [`trace`](#43-zedc-trace), [`replay`](#44-zedc-replay), [`cover`](#45-zedc-cover), [`live-debug`](#46-zedc-live-debug), [`sim`](#47-zedc-sim), [`profile`](#48-zedc-profile) |
 | **Inspection, proofs & auditing** | [`mem`](#51-zedc-mem), [`size`](#52-zedc-size), [`inspect`](#53-zedc-inspect), [`targets`](#54-zedc-targets), [`ports`](#55-zedc-ports), [`proof`](#56-zedc-proof), [`kernel-gate`](#510-zedc-kernel-gate-cache-and-opt-audit), [`cache`](#510-zedc-kernel-gate-cache-and-opt-audit), [`opt-audit`](#510-zedc-kernel-gate-cache-and-opt-audit), [`abi`](#57-zedc-abi), [`check-exe`](#58-zedc-check-exe), [`info`](#59-zedc-info) |
 | **Agent, semantic & refactoring** | [`dev`](#61-zedc-dev), [`view`](#62-zedc-view), [`query`](#63-zedc-query), [`edit`](#64-zedc-edit), [`rewrite`](#65-zedc-rewrite), [`diff`](#66-zedc-diff), [`merge-driver`](#67-zedc-merge-driver), [`explain`](#68-zedc-explain), [`spec`](#69-zedc-spec), [`context`](#610-zedc-context), [`skill`](#611-zedc-skill), [`skills`](#612-zedc-skills) |
 | **Docs, protocols & interactive** | [`doc`](#71-zedc-doc), [`mcp`](#72-zedc-mcp), [`lsp`](#73-zedc-lsp), [`kernel`](#74-zedc-kernel), [`repl`](#75-zedc-repl) |
@@ -293,6 +293,41 @@ zedc live-debug <FILE> [OPTIONS]
 | `--json` | flag | Emit deterministic RFC-8259 JSON report. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
+### 4.7 `zedc sim`
+
+VOPR deterministic fault-injection simulator (`zed/selfhost/rt/vopr_sim/`, `zed/selfhost/zedc/cli_tools_wire/sim_dispatch.zed`) running multi-seed chaos campaigns over unreliable-I/O `MockPortHost` / `WalVfs` with zero-leak checking (`live_objects == 0 && open_resources == 0`) and 1-minimal delta-debugging trace shrinking.
+
+```text
+zedc sim <FILE> [OPTIONS]
+```
+
+| Switch | Values / Default | Description |
+| --- | --- | --- |
+| `<FILE>` (or `--file <PATH>`) | path (required) | Target `.zed` program or simulation suite path. |
+| `--jobs <N>` | `1` (default, `>= 1`) | Deterministic worker shards (`--jobs 1` and `--jobs N` always report the same lowest failing seed). |
+| `--seeds <M>` | `16` (default, `>= 1`) | Total number of consecutive seeds executed starting from `--seed`. |
+| `--seed <S>` | `1` (default, `>= 0`) | Starting simulation seed. |
+| `--shrink` | flag | Delta-debug any failing fault mask to a 1-minimal `ZED_SIM_TRACE` reproducer command. |
+| `--faults <SPEC>` | `"all"` (default, `250_000` ppm) | `"all"`, `"none"`, or comma-separated tokens from `io`/`eintr`, `torn`/`torn-write`, `crash`/`wal`, `clock`/`clock-skew`, `leak`, and `ppm=<0..=1000000>`. |
+| `--trace <HEX>` | optional hex mask | Pin a hexadecimal `ZED_SIM_TRACE` 4,096-event fault mask for deterministic single-command reproduction (`ZED_SIM_TRACE=<hex> zedc sim --seed <S>`). |
+| `--json` | flag | Emit deterministic RFC-8259 JSON report (including `failing_seed`, `trace_hex`, `live_objects`, `open_resources`, `is_one_minimal`, and `repro_cmd`). |
+| `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
+
+### 4.8 `zedc profile`
+
+Quartz critical-path profiler (`zed/selfhost/rt/quartz_trace/`, `zed/selfhost/zedc/cli_tools_wire/profile_dispatch.zed`) computing normalized `quartz_wall_ns`, `alone_ns`, `busy_ns`, `max_concurrency`, and causal critical-path spans with optional Chrome / Perfetto JSON trace export. Fails closed (non-zero exit) on malformed span ranges, duplicate/unknown span IDs, or cyclic dependency DAGs.
+
+```text
+zedc profile <FILE> [OPTIONS]
+```
+
+| Switch | Values / Default | Description |
+| --- | --- | --- |
+| `<FILE>` (or `--file <PATH>`) | path (required) | Target `.zed` source file or trace subject path. |
+| `--chrome-trace <OUT>` | optional path | Export a Chrome / Perfetto JSON trace (`export_chrome_trace_json`) highlighting critical-path spans. |
+| `--json` | flag | Emit deterministic RFC-8259 JSON summary (`total_wall_ns`, `total_quartz_wall_ns`, `total_alone_ns`, `total_busy_ns`, `max_concurrency`, `critical_path_ns`, `critical_path_spans`, per-phase `QuartzPhaseRow` metrics, and `chrome_trace`). |
+| `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
+
 ---
 
 ## 5. Inspection, Proofs, ABI & Binary Auditing Commands
@@ -452,14 +487,14 @@ Rattle/Rain-inspired verification, caching, and optimizer telemetry commands wir
 zedc kernel-gate [--self-test] [--json]
 zedc cache [status] [--strict] [--json]
 zedc cache gc --max-bytes <N> [--json]
-zedc opt-audit [--pass <P>] [--fn <F>] [--max-fallbacks <N>] [--strict] [--json]
+zedc opt-audit [--pass <P>] [--func <FN>] [--hot-limit <N>] [--max-fallbacks <N>] [--strict] [--json] [--dot-assign]
 ```
 
 | Command / Switch | Purpose |
 | --- | --- |
 | `zedc kernel-gate [--self-test] [--json]` | Verify Lean 4 `--trust=0` baseline manifest lock (`verify/lean/baseline.lock`), scan 28 forbidden bypass patterns, audit `#print axioms`, and run tamper self-tests (`zed/selfhost/verify/kernel_gate/`). |
 | `zedc cache [status]` / `zedc cache gc --max-bytes <N>` | Inspect or deterministically evict the single global content-addressed bounded-LRU build cache (`$ZED_CACHE_DIR`, `zed/selfhost/driver/global_cache/`) with `.zedi` export-signature early cutoff and fail-closed corruption quarantine. |
-| `zedc opt-audit` (alias `opt-ledger`) | Inspect the structured optimizer fallback ledger (`zed/selfhost/opt/fallback_ledger/`), pass/loss counts, hot fallback functions, `--max-fallbacks` / `--strict` CI gates, and LSP inlay hints. |
+| `zedc opt-audit` (alias `opt-ledger`) | Inspect the structured `OptFallback` optimizer fallback ledger (`zed/selfhost/opt/fallback_ledger/`), reporting per-pass and per-loss counts (`--pass`, `--func`), top hot fallback functions (`--hot-limit`), LSP inlay hints, and fail-closed CI budget enforcement (`--max-fallbacks <N>`, `--strict` rejecting any recorded fallback or truncation). |
 
 ---
 
@@ -747,6 +782,7 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 | --- | --- | --- |
 | `ZED_COMPILE_JOBS` | `zed-driver`, `zed-ds`, `zed/selfhost/ds/par_exec` | Worker parallelism for deterministic `jobs=1 == jobs=N` SHA-256 identical compilation (clamped to `[1, 256]`; falls back to `ZED_CODEGEN_THREADS`, then host core count). |
 | `ZED_PROFILE_PHASES` | `zed-ds`, `zed/selfhost/ds/par_exec` | Set to `1` for zero-overhead opt-in `[zed-prof]` per-phase wall-time and current/peak RSS telemetry on `stderr`. |
+| `ZED_SIM_TRACE` | `zedc sim`, `zed/selfhost/rt/vopr_sim` | Compact hexadecimal 4,096-event `FaultMask` printed by `zedc sim --shrink` for exact 1-minimal failure replay (`ZED_SIM_TRACE=<hex> zedc sim --seed <S>`). |
 | `ZED_BENCH_REQUIRE_PMU` | `zedc bench`, `zed-benchkit` | Set to `1` to fail closed if Linux hardware PMU retired-instruction counters are unavailable or multiplexed. |
 | `ZED_RT_ASSERT_UNIQUE` | `zed-codegen`, `zed-rt` | Set to `1` to enable poisoned-heap runtime assertions verifying `rc == 1` at every UMP `Unique`-certified operation. |
 | `ZED_THREADS` / `ZED_RT_WORKERS` | `zed-rt` | Override worker thread count (`1` skips pool spawn and runs serial fast path). |
@@ -793,4 +829,18 @@ zedc doc app.zed --test --document-private --strict-links --dot-assign
 zedc query app.zed --holes --dot-assign --json
 zedc spec app.zed --dot-assign --json
 zedc mcp --root .
+
+# Run VOPR fault-injection simulation, Quartz critical-path profiling, and OptFallback audit
+zedc sim app.zed --jobs 4 --seeds 64 --shrink --faults all --json
+zedc profile app.zed --chrome-trace trace.json --json
+zedc opt-audit --max-fallbacks 0 --strict --json
 ```
+
+---
+
+## 10. Package Distribution Channels (Omarchy & Arch Linux Channel 9)
+
+The 3-binary **`zedpl`** suite (`zedc`, `zedi`, `zedsh`) ships across 7 release targets and automated multi-channel publishers (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
+
+- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin`):** CI publishes prebuilt `.pkg.tar.zst` packages (`x86_64` and `aarch64`) and a direct `pacman` repository (`zedpl.db.tar.gz` at `https://zedpl.org/arch/$arch`) plus an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe (providing `zedpl`, `zedc`, `zedi`, and `zedsh`).
+- **Channel 9b — Arch Linux AUR (`zedpl-bin`, deferred):** AUR publication is **deferred** while AUR new-account sign-ups remain closed (the release job auto-skips until `AUR_SSH_PRIVATE_KEY` is configured). Omarchy and Arch Linux users install directly from the Channel 9 `zedpl` `pacman` repository or the release `PKGBUILD` in the meantime.
