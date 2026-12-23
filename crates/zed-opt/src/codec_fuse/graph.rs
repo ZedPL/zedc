@@ -17,6 +17,7 @@ use crate::codec_fuse::scan::{
     region_tree_uses_any,
 };
 use crate::codec_fuse::scan_real::{gamma_buf_input_idx, resolve_gamma_arg};
+use crate::wave_o8_util::push_child_regions;
 
 /// Reason a candidate stage pair was rejected (fail-closed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -282,7 +283,7 @@ fn recognize_theta_producer(
 }
 
 /// Verifies that `buf_param` in `region` is strictly append-only across straight-line
-/// code, `Gamma` branches, and nested inner `Theta` emit loops.
+/// code, `Gamma` branches, and nested inner `Theta` emit loops in a single `O(|region|)` pass.
 pub(super) fn verify_append_only_buf(
     module: &ZirModule,
     region: RegionId,
@@ -292,14 +293,16 @@ pub(super) fn verify_append_only_buf(
 ) -> Option<u32> {
     let mut tracked = FastHashSet::default();
     tracked.insert(buf_param);
-    verify_append_only_with_set(module, region, &mut tracked, buf_result, carrier)
+    let emit_count = verify_append_only_nodes_once(module, region, &mut tracked, carrier)?;
+    tracked.contains(&buf_result).then_some(emit_count)
 }
 
-fn verify_append_only_with_set(
+/// Walks every node in `region` at most once (`O(|region|)`), updating `tracked` with
+/// append-only carrier versions and rejecting any non-append use or child-region escape.
+fn verify_append_only_nodes_once(
     module: &ZirModule,
     region: RegionId,
     tracked: &mut FastHashSet<ValueId>,
-    buf_result: ValueId,
     carrier: CarrierKind,
 ) -> Option<u32> {
     let mut emit_count = 0_u32;
@@ -312,7 +315,9 @@ fn verify_append_only_with_set(
         let outs = module.node_outputs(nid).unwrap_or(&[]);
         let uses_tracked = ins.iter().any(|v| tracked.contains(v));
         if recognize_emit_op(module, nid, carrier, tracked).is_some() {
-            tracked.insert(outs[0]);
+            for &ov in outs.first().as_slice() {
+                tracked.insert(*ov);
+            }
             emit_count = emit_count.saturating_add(1);
             continue;
         }
@@ -366,10 +371,20 @@ fn verify_append_only_with_set(
                 }
             }
             _ if uses_tracked => return None,
-            _ => {}
+            Some(kind) => {
+                let mut child_regions = Vec::new();
+                push_child_regions(module, kind, false, &mut child_regions);
+                if child_regions
+                    .into_iter()
+                    .any(|(cr, _)| region_tree_uses_any(module, cr, tracked))
+                {
+                    return None;
+                }
+            }
+            None => {}
         }
     }
-    tracked.contains(&buf_result).then_some(emit_count)
+    Some(emit_count)
 }
 
 fn verify_append_only_branches(
@@ -380,35 +395,30 @@ fn verify_append_only_branches(
 ) -> Option<(u32, Option<usize>)> {
     let mut emit_count = 0_u32;
     let mut produced_out: Option<usize> = None;
-    for &br in brs {
+    for (idx, &br) in brs.iter().enumerate() {
+        let mut local = outer_tracked.clone();
+        let c = verify_append_only_nodes_once(module, br, &mut local, carrier)?;
         let bres = module
             .regions
             .get(br)
             .map_or(&[][..], |r| r.results.as_slice());
         let mut br_hit: Option<usize> = None;
         for (ri, &rv) in bres.iter().enumerate() {
-            if outer_tracked.contains(&rv) {
-                br_hit = Some(ri);
-                break;
-            }
-            let mut local = outer_tracked.clone();
-            if let Some(c) = verify_append_only_with_set(module, br, &mut local, rv, carrier)
-                && c > 0
-            {
-                emit_count = emit_count.saturating_add(c);
-                br_hit = Some(ri);
-                break;
-            }
-        }
-        match (br_hit, produced_out) {
-            (Some(ri), None) => produced_out = Some(ri),
-            (Some(ri), Some(prev)) if ri == prev => {}
-            (None, None) => {
-                if region_tree_uses_any(module, br, outer_tracked) {
+            if local.contains(&rv) {
+                if br_hit.is_some() {
                     return None;
                 }
+                br_hit = Some(ri);
             }
-            _ => return None,
+        }
+        if br_hit.is_none() && c > 0 {
+            return None;
+        }
+        emit_count = emit_count.saturating_add(c);
+        if idx == 0 {
+            produced_out = br_hit;
+        } else if br_hit != produced_out {
+            return None;
         }
     }
     Some((emit_count, produced_out))
