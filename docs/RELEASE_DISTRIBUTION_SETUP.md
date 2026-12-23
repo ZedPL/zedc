@@ -47,7 +47,7 @@ Create these empty public GitHub repos under `https://github.com/ZedPL/`:
 3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@v0.0.1`)
 4. *(Optional)* `ZedPL/asdf-zedpl` (copy `packaging/mise-asdf/` → `mise use asdf:ZedPL/asdf-zedpl`)
 
-Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedlanguage.github.io`, and save it as secret:
+Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedpl.github.io`, and save it as secret:
 - `CHANNEL_BOT_PAT`
 
 *(GitHub Releases, GHCR `ghcr.io/zedpl/zedpl`, SLSA provenance, and `flake.nix` require **zero** extra secrets — they use `GITHUB_TOKEN` automatically!)*
