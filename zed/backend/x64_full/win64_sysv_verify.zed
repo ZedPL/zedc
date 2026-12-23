@@ -1,0 +1,213 @@
+//! Independent post-decode machine-code verifier for Win64 <-> SysV64 16-byte `Word` ABI trampolines emitted
+//! by `win64_sysv_bridge.zed` (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Decodes every byte via `decode.decode_stream` and certifies frame setup,
+//! 16-byte stack alignment before `CALL`, mandatory 32-byte Win64 shadow space, symmetric `RDI`/`RSI`/`RBX`
+//! push/pop preservation, full 10x `XMM6..XMM15` 128-bit `movaps` save/restore coverage, and 16-byte `Word`
+//! `sret` pack/unpack invariants fail-closed.
+
+import bytes_util.{EXT_OP};
+import decode.{decode_stream};
+import inst.{OP, REG, X64Inst};
+import win64_sysv_bridge.{BridgeDirection, WIN64_ABI, Win64BridgeImage};
+import x64_abi_consts.{ABI};
+
+/// Post-decode machine-code verification report for an emitted `Win64BridgeImage`.
+///
+/// ## Fields
+/// - [inst_count]: Total canonical decoded instructions in the trampoline.
+/// - [code_bytes]: Total encoded byte length of the trampoline.
+/// - [saved_xmm_count]: Count of verified 128-bit callee-saved `XMM6..XMM15` pairs (`0` or `10`).
+/// - [shadow_space_bytes]: Allocated Win64 shadow space (`32` on `#sysvToWin64`, `0` on `#win64ToSysv`).
+/// - [call_stack_aligned]: `true` iff `RSP` is strictly 16-byte aligned at the `CALL` boundary.
+/// - [sret_verified]: `true` iff 16-byte `Word` `sret` pack/unpack invariants hold (or no `Word` return).
+struct Win64BridgeVerifyReport {
+    inst_count: int,
+    code_bytes: int,
+    saved_xmm_count: int,
+    shadow_space_bytes: int,
+    call_stack_aligned: bool,
+    sret_verified: bool,
+}
+
+/// Mutable verifier state stepped over decoded canonical `[X64Inst]` instructions.
+local struct BridgeVerSt {
+    rsp_delta: int,
+    calls: int,
+    call_aligned: bool,
+    shadow_ok: bool,
+    push_mask: int,
+    pop_mask: int,
+    xmm_save_mask: int,
+    xmm_rest_mask: int,
+    sret_init: bool,
+    sret_lo: bool,
+    sret_hi: bool,
+    sret_ret: bool,
+}
+
+/// Returns `1 << (r & 15)` for a canonical decoded architectural register [r] (`0..=15`).
+local reg_bit(r: int) -> int = shl(1, bitAnd(r, ABI[#reg_max]));
+
+/// Returns `1 << (xmm - 6)` for a canonical `XMM6..XMM15` save/restore at `[rsp + (xmm - 6) * 16]`, else `0`.
+local xmm_callee_bit(base: int, xmm: int, disp: int) -> int {
+    idx = xmm - WIN64_ABI[#xmm_first_callee];
+    if base == REG[#rsp]
+        && idx >= 0
+        && idx < WIN64_ABI[#xmm_callee_count]
+        && disp == idx * WIN64_ABI[#xmm_slot_bytes] { shl(1, idx) } else { 0 }
+}
+
+/// Steps `sret` pack/unpack detection flags for one non-stack/non-call decoded instruction [ins].
+local step_sret_flags(
+    st: BridgeVerSt,
+    ins: X64Inst,
+    dir: BridgeDirection,
+    sret_off: int,
+    sc: bool,
+) -> BridgeVerSt {
+    op = ins.op;
+    if dir == #win64ToSysv {
+        st with {
+            sret_init = st.sret_init
+                || !sc && op == OP[#mov_rr] && ins.dst == REG[#rbx] && ins.src == REG[#rcx],
+            sret_lo = st.sret_lo
+                || sc
+                    && op == OP[#store_mem]
+                    && ins.dst == REG[#rbx]
+                    && ins.src == REG[#rax]
+                    && ins.disp == 0,
+            sret_hi = st.sret_hi
+                || sc
+                    && op == OP[#store_mem]
+                    && ins.dst == REG[#rbx]
+                    && ins.src == REG[#rdx]
+                    && ins.disp == WIN64_ABI[#word_hi_off],
+            sret_ret = st.sret_ret || sc && op == OP[#mov_rr] && ins.dst == REG[#rax] && ins.src == REG[#rbx],
+        }
+    } else {
+        st with {
+            sret_init = st.sret_init
+                || !sc
+                    && op == OP[#lea_mem]
+                    && ins.dst == REG[#rcx]
+                    && ins.src == REG[#rsp]
+                    && ins.disp == sret_off,
+            sret_lo = st.sret_lo
+                || sc
+                    && op == OP[#load_mem]
+                    && ins.dst == REG[#rax]
+                    && ins.src == REG[#rsp]
+                    && ins.disp == sret_off,
+            sret_hi = st.sret_hi
+                || sc
+                    && op == OP[#load_mem]
+                    && ins.dst == REG[#rdx]
+                    && ins.src == REG[#rsp]
+                    && ins.disp == sret_off + WIN64_ABI[#word_hi_off],
+            sret_ret = true,
+        }
+    }
+}
+
+/// Steps [st] across one decoded `X64Inst` [ins] checking stack balance, XMM saves, and `Word` `sret` moves.
+local step_bridge_verify(st: BridgeVerSt, ins: X64Inst, dir: BridgeDirection, sret_off: int) -> BridgeVerSt {
+    op = ins.op;
+    sc = st.calls > 0;
+    if op == OP[#push_r] {
+        st with {
+            rsp_delta = st.rsp_delta - WIN64_ABI[#slot_bytes],
+            push_mask = bitOr(st.push_mask, reg_bit(ins.src)),
+        }
+    } else if op == OP[#pop_r] {
+        st with {
+            rsp_delta = st.rsp_delta + WIN64_ABI[#slot_bytes],
+            pop_mask = bitOr(st.pop_mask, reg_bit(ins.dst)),
+        }
+    } else if op == OP[#sub_ri] && ins.dst == REG[#rsp] {
+        st with { rsp_delta = st.rsp_delta - ins.imm }
+    } else if op == OP[#add_ri] && ins.dst == REG[#rsp] {
+        st with { rsp_delta = st.rsp_delta + ins.imm }
+    } else if op == EXT_OP[#movaps_store] && !sc {
+        st with { xmm_save_mask = bitOr(st.xmm_save_mask, xmm_callee_bit(ins.dst, ins.src, ins.disp)) }
+    } else if op == EXT_OP[#movaps_load] && sc {
+        st with { xmm_rest_mask = bitOr(st.xmm_rest_mask, xmm_callee_bit(ins.src, ins.dst, ins.disp)) }
+    } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+        // Entry RSP is `8 mod 16`, so `rsp_delta + 8` must be `0 mod 16` before `CALL`.
+        al = bitAnd(st.rsp_delta + WIN64_ABI[#slot_bytes], WIN64_ABI[#align_mask]) == 0;
+        sh = dir != #sysvToWin64 || -st.rsp_delta - WIN64_ABI[#slot_bytes] >= WIN64_ABI[#shadow_bytes];
+        st with { calls = st.calls + 1, call_aligned = st.call_aligned && al, shadow_ok = st.shadow_ok && sh }
+    } else { step_sret_flags(st, ins, dir, sret_off, sc) }
+}
+
+/// Decodes [img.code] via `decode_stream` and certifies all Win64 <-> SysV64 ABI invariants fail-closed.
+///
+/// ## Params
+/// - [img]: Emitted `Win64BridgeImage` from `win64_sysv_bridge.emit_win64_sysv_bridge`.
+///
+/// ## Returns
+/// [Win64BridgeVerifyReport] on full certification, or `#decodeError` / `#bridgeAbiViolation`.
+verify_win64_bridge(img: Win64BridgeImage) -> Win64BridgeVerifyReport
+    | #decodeError
+    | #bridgeAbiViolation = match decode_stream(img.code) {
+    #decodeError -> #decodeError,
+    insts -> {
+        n = insts.len;
+        if n < 4 { #bridgeAbiViolation } else {
+            pro_ok = insts[0].op == OP[#push_r]
+                && insts[0].src == REG[#rbp]
+                && insts[1].op == OP[#mov_rr]
+                && insts[1].dst == REG[#rbp]
+                && insts[1].src == REG[#rsp];
+            epi_ok = insts[n - 2].op == OP[#pop_r]
+                && insts[n - 2].dst == REG[#rbp]
+                && insts[n - 1].op == OP[#ret];
+            st0 = BridgeVerSt(
+                rsp_delta: 0,
+                calls: 0,
+                call_aligned: true,
+                shadow_ok: true,
+                push_mask: 0,
+                pop_mask: 0,
+                xmm_save_mask: 0,
+                xmm_rest_mask: 0,
+                sret_init: false,
+                sret_lo: false,
+                sret_hi: false,
+                sret_ret: img.spec.direction == #sysvToWin64,
+            );
+            fin = loop k {
+                initial .st = st0;
+                while k < n;
+                st' = step_bridge_verify(st, insts[k], img.spec.direction, img.layout.sret_off);
+            }.st;
+            exp_xmm = if img.layout.xmm_save_count > 0 then WIN64_ABI[#xmm_all_mask] else 0;
+            req_gpr = if img.spec.direction == #win64ToSysv {
+                base_g = bitOr(reg_bit(REG[#rbp]), bitOr(reg_bit(REG[#rdi]), reg_bit(REG[#rsi])));
+                if img.spec.returns_word then bitOr(base_g, reg_bit(REG[#rbx])) else base_g
+            } else { reg_bit(REG[#rbp]) };
+            sret_ok = !img.spec.returns_word || fin.sret_init && fin.sret_lo && fin.sret_hi && fin.sret_ret;
+            all_ok = pro_ok
+                && epi_ok
+                && fin.rsp_delta == 0
+                && fin.calls == 1
+                && fin.call_aligned
+                && fin.shadow_ok
+                && fin.push_mask == fin.pop_mask
+                && bitAnd(fin.push_mask, req_gpr) == req_gpr
+                && fin.xmm_save_mask == exp_xmm
+                && fin.xmm_rest_mask == exp_xmm
+                && sret_ok;
+            if !all_ok { #bridgeAbiViolation } else {
+                Win64BridgeVerifyReport(
+                    inst_count: n,
+                    code_bytes: img.code.len,
+                    saved_xmm_count: img.layout.xmm_save_count,
+                    shadow_space_bytes: img.layout.shadow_bytes,
+                    call_stack_aligned: fin.call_aligned,
+                    sret_verified: sret_ok,
+                )
+            }
+        }
+    },
+};
