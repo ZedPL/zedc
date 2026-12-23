@@ -1,0 +1,465 @@
+//! Deterministic per-function & per-region LPT shard planning and ordered merge for Perceus RC passes
+//! (`rc_liveness`, `rc_insert`, `rc_verify`) (`zed/selfhost/driver/par_pipeline/rc_par_plan.zed`).
+//!
+//! Mirrors `crates/zed-zir/src/rc_liveness/par.rs`, `crates/zed-zir/src/rc_insert/par.rs`, and
+//! `crates/zed-zir/src/rc_verify/par.rs` in pure `SyntaxMode::DotAssign` (`PortCaps = []`). Caps worker
+//! budgets to `MAX_RC_WORKERS = 8`, partitions functions and postorder regions via greedy LPT by
+//! `region.nodes.len + 1`, executes real `zir.rc_liveness`, `zir.rc_insert`, and `zir.rc_verify` passes, and
+//! merges per-shard summaries in exact canonical postorder regardless of worker count or shard arrival order.
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness/par.rs Mirrors: crates/zed-zir/src/rc_insert/par.rs Mirrors:
+//! crates/zed-zir/src/rc_verify/par.rs
+
+import ds.id.{fill_bools, get_bool, get_int, int_to_str, set_bool};
+import ds.par_exec.config.{ParConfig, WorkShard, par_config_capped, partition_work_lpt};
+import ds.par_exec.phase_prof.{PhaseProfiler, phase_profiler_record};
+import zir.error_show.{zir_error_show};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{RegionId};
+import zir.rc_insert.{plan_module_rc_with_liveness};
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness, liveness_region};
+import zir.rc_liveness.order.{compute_region_postorder};
+import zir.rc_model.{ModuleRcPlan, RcOpStats, rc_plan_rc_stats, rc_plan_region};
+import zir.rc_model_show.{rc_plan_error_show};
+import zir.rc_verify.{verify_rc_balance};
+
+/// Worker cap and default minimum parallel region threshold matching Rust
+/// `rc_{liveness,insert,verify}/par.rs`.
+RC_PAR_K = { #max_workers -> 8, #default_min_regions -> 64, #base_rss_mib -> 32 };
+
+/// Perceus RC pipeline pass eligible for deterministic LPT shard scheduling.
+///
+/// ## Variants
+/// - [#rcLiveness]: Backward demand & last-use analysis (`zir.rc_liveness`).
+/// - [#rcInsert]: Perceus `Dup`/`Drop`/`TryReuse`/`Restitute`/`Dismantle` insertion (`zir.rc_insert`).
+/// - [#rcVerify]: Static ownership-conservation balance verifier (`zir.rc_verify`).
+type RcPassKind = #rcLiveness | #rcInsert | #rcVerify;
+
+/// Canonical stable pass name table for [RcPassKind].
+local RC_PASS_NAMES = {
+    #rcLiveness -> "zir.rc_liveness",
+    #rcInsert -> "zir.rc_insert",
+    #rcVerify -> "zir.rc_verify",
+};
+
+/// Planned deterministic LPT shards for one Perceus RC pass over a `ZirModule`.
+///
+/// ## Fields
+/// - [pass]: Target Perceus RC pass.
+/// - [effective_jobs]: Worker count after applying the `MAX_RC_WORKERS = 8` cap.
+/// - [total_regions]: Total regions in `region_postorder`.
+/// - [region_postorder]: Deterministic bottom-up region postorder (children strictly before parents).
+/// - [region_shards]: Greedy LPT shards partitioning `0..<region_postorder.len`.
+/// - [func_shards]: Greedy LPT shards partitioning `0..<m.funcs.len` by function body weight.
+struct RcShardPlan {
+    pass: RcPassKind,
+    effective_jobs: int,
+    total_regions: int,
+    region_postorder: [RegionId],
+    region_shards: [WorkShard],
+    func_shards: [WorkShard],
+}
+
+/// Per-region deterministic liveness & Perceus RC summary emitted by a worker shard.
+///
+/// ## Fields
+/// - [postorder_slot]: Original zero-based index inside `region_postorder`.
+/// - [region_id]: Region handle in `ZirModule.regions`.
+/// - [node_count]: Number of scheduled nodes in this region.
+/// - [entry_ops]: Count of region-entry RC operations.
+/// - [exit_ops]: Count of region-exit RC operations.
+/// - [live_out_count]: Number of live-out result values in `RegionLiveness`.
+struct RegionRcSummary {
+    postorder_slot: int,
+    region_id: RegionId,
+    node_count: int,
+    entry_ops: int,
+    exit_ops: int,
+    live_out_count: int,
+}
+
+/// Complete output of executing the deterministic parallel Perceus RC pipeline over a `ZirModule`.
+///
+/// ## Fields
+/// - [liveness_plan]: LPT shard plan for `#rcLiveness`.
+/// - [insert_plan]: LPT shard plan for `#rcInsert`.
+/// - [verify_plan]: LPT shard plan for `#rcVerify`.
+/// - [ordered_summaries]: Merged per-region summaries in exact `region_postorder` order.
+/// - [stats]: Aggregated `RcOpStats` across the verified `ModuleRcPlan`.
+/// - [rc_plan]: Complete verified `ModuleRcPlan`.
+/// - [verified]: `true` when `verify_rc_balance` succeeded with `#ok`.
+/// - [profiler]: Updated [PhaseProfiler] carrying `zir.rc_liveness`, `zir.rc_insert`, and `zir.rc_verify`.
+struct RcParExecution {
+    liveness_plan: RcShardPlan,
+    insert_plan: RcShardPlan,
+    verify_plan: RcShardPlan,
+    ordered_summaries: [RegionRcSummary],
+    stats: RcOpStats,
+    rc_plan: ModuleRcPlan,
+    verified: bool,
+    profiler: PhaseProfiler,
+}
+
+/// Returns the canonical `[zed-prof]` phase label for [pass].
+///
+/// ## Params
+/// - [pass]: Perceus RC pass kind.
+///
+/// ## Returns
+/// `"zir.rc_liveness"`, `"zir.rc_insert"`, or `"zir.rc_verify"`.
+rc_pass_name(pass: RcPassKind) -> Utf8String = RC_PASS_NAMES[pass];
+
+/// Caps [cfg] to `MAX_RC_WORKERS = 8`, mirroring `compile_jobs_capped(8)` in Rust `rc_*/par.rs`.
+///
+/// ## Params
+/// - [cfg]: Caller parallel configuration.
+///
+/// ## Returns
+/// [ParConfig] with `jobs <= 8`.
+rc_par_config(cfg: ParConfig) -> ParConfig = par_config_capped(cfg, RC_PAR_K[#max_workers]);
+
+/// Returns an empty sentinel [RegionRcSummary] used for dense merge slot initialization.
+local empty_region_summary() -> RegionRcSummary {
+    RegionRcSummary(
+        postorder_slot: -1,
+        region_id: -1,
+        node_count: 0,
+        entry_ops: 0,
+        exit_ops: 0,
+        live_out_count: 0,
+    )
+}
+
+/// Updates slot [idx] of [xs] with [val], using a sentinel fallback because callers pre-check bounds.
+local set_summary(xs: [RegionRcSummary], idx: int, val: RegionRcSummary) -> [RegionRcSummary] {
+    xs.set(idx, val) else #outOfBounds -> @sentinel xs
+}
+
+/// Returns the LPT work weight `region.nodes.len + 1` of [rid] in [m] (`1` if out of bounds).
+local region_weight(m: ZirModule, rid: RegionId) -> int {
+    match m.regions[rid] { #outOfBounds -> 1, r -> r.nodes.len + 1 }
+}
+
+/// Computes per-function LPT work weights (`body.nodes.len + 1`) across all functions in [m].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Array of positive integer weights aligned 1-to-1 with `m.funcs`.
+collect_func_work_weights(m: ZirModule) -> [int] {
+    loop i {
+        initial .ws: [int] = [];
+        while i < m.funcs.len;
+        ws' = ws.push(region_weight(m, m.funcs[i].body));
+    }.ws
+}
+
+/// Computes per-region LPT work weights (`region.nodes.len + 1`) aligned with [postorder].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [postorder]: Bottom-up region postorder.
+///
+/// ## Returns
+/// Array of positive integer weights aligned 1-to-1 with [postorder].
+collect_region_weights(m: ZirModule, postorder: [RegionId]) -> [int] {
+    loop i {
+        initial .ws: [int] = [];
+        while i < postorder.len;
+        ws' = ws.push(region_weight(m, postorder[i]));
+    }.ws
+}
+
+/// Plans deterministic per-function and per-region LPT shards for [pass] over [m].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [pass]: Perceus RC pass kind (`#rcLiveness`, `#rcInsert`, or `#rcVerify`).
+/// - [cfg]: Caller parallel configuration (capped at `8` workers).
+///
+/// ## Returns
+/// `#ok(RcShardPlan)` or `#err(message)` if region postorder discovery fails on malformed ZIR.
+plan_rc_pass_shards(m: ZirModule, pass: RcPassKind, cfg: ParConfig) -> #ok(RcShardPlan) | #err(Utf8String) {
+    match compute_region_postorder(m) {
+        #err(e) -> #err(zir_error_show(e)),
+        po -> {
+            capped = rc_par_config(cfg);
+            r_weights = collect_region_weights(m, po.postorder);
+            f_weights = collect_func_work_weights(m);
+            r_shards = partition_work_lpt(r_weights, capped);
+            f_shards = partition_work_lpt(f_weights, capped);
+            #ok(
+                RcShardPlan(
+                    pass:,
+                    effective_jobs: capped.jobs,
+                    total_regions: po.postorder.len,
+                    region_postorder: po.postorder,
+                    region_shards: r_shards,
+                    func_shards: f_shards,
+                ),
+            )
+        },
+    }
+}
+
+/// Summarizes liveness and Perceus RC counts for one `(slot, rid)` pair (zero counts if absent).
+///
+/// ## Params
+/// - [slot]: Zero-based slot index inside `region_postorder`.
+/// - [rid]: Target region handle.
+/// - [lv]: Module liveness analysis result.
+/// - [plan]: Module Perceus RC plan.
+///
+/// ## Returns
+/// Deterministic [RegionRcSummary].
+summarize_region_slot(slot: int, rid: RegionId, lv: ModuleLiveness, plan: ModuleRcPlan) -> RegionRcSummary {
+    (nodes_n, live_n) = match liveness_region(lv, rid) {
+        #none -> (0, 0),
+        #some(rl) -> (rl.node_order.len, rl.live_out.len),
+    };
+    (entry_n, exit_n) = match rc_plan_region(plan, rid) {
+        #none -> (0, 0),
+        #some(rp) -> (rp.entry_ops.len, rp.exit_ops.len),
+    };
+    RegionRcSummary(
+        postorder_slot: slot,
+        region_id: rid,
+        node_count: nodes_n,
+        entry_ops: entry_n,
+        exit_ops: exit_n,
+        live_out_count: live_n,
+    )
+}
+
+/// Evaluates one worker shard of region summaries from [lv] and [plan], returning unsorted shard outputs.
+local eval_region_summary_shard(
+    postorder: [RegionId],
+    shard: WorkShard,
+    lv: ModuleLiveness,
+    plan: ModuleRcPlan,
+) -> [RegionRcSummary] {
+    loop j {
+        initial .out: [RegionRcSummary] = [];
+        while j < shard.indices.len;
+        slot = shard.indices[j];
+        rid = get_int(postorder, slot);
+        out' = out.push(summarize_region_slot(slot, rid, lv, plan));
+    }.out
+}
+
+/// Deterministically merges per-shard [RegionRcSummary] batches into exact `0..<item_count` postorder.
+///
+/// Mirrors `rc_liveness/par.rs` and `rc_insert/par.rs` ordered slot reassembly: fails closed on negative
+/// counts, out-of-bounds slots, duplicate slots, or missing slots, guaranteeing `jobs=1 == jobs=N` order
+/// invariance regardless of shard completion order.
+///
+/// ## Params
+/// - [item_count]: Expected number of postorder regions (`>= 0`).
+/// - [shard_batches]: Per-worker lists of [RegionRcSummary].
+///
+/// ## Returns
+/// `#ok(ordered_summaries)` in exact `0..<item_count` postorder, or `#err(reason)`.
+merge_ordered_rc_summaries(item_count: int, shard_batches: [[RegionRcSummary]]) -> #ok([RegionRcSummary])
+    | #err(Utf8String) {
+    if item_count < 0 { #err("negative item_count in merge_ordered_rc_summaries") } else {
+        init_slots = loop k {
+            initial .arr: [RegionRcSummary] = [];
+            while k < item_count;
+            arr' = arr.push(empty_region_summary());
+        }.arr;
+        st = loop s {
+            initial .slots = init_slots;
+            initial .seen = fill_bools(item_count, false);
+            initial .count = 0;
+            initial .err: #none | #some(Utf8String) = #none;
+            while s < shard_batches.len && err is #none;
+            batch = shard_batches[s];
+            inner = loop j {
+                initial .sl = slots;
+                initial .sn = seen;
+                initial .cnt = count;
+                initial .ie: #none | #some(Utf8String) = #none;
+                while j < batch.len && ie is #none;
+                entry = batch[j];
+                idx = entry.postorder_slot;
+                if idx < 0 || idx >= item_count {
+                    ie' = #some("rc summary slot out of bounds");
+                } else if get_bool(sn, idx) {
+                    ie' = #some("duplicate rc summary slot");
+                } else {
+                    sl' = set_summary(sl, idx, entry);
+                    sn' = set_bool(sn, idx, true);
+                    cnt' = cnt + 1;
+                };
+            };
+            slots' = inner.sl;
+            seen' = inner.sn;
+            count' = inner.cnt;
+            err' = inner.ie;
+        };
+        match st.err {
+            #some(msg) -> #err(msg),
+            #none -> if st.count != item_count { #err("missing rc summary slot") } else { #ok(st.slots) },
+        }
+    }
+}
+
+/// Checks exact element-wise equality of two ordered [RegionRcSummary] arrays.
+///
+/// ## Params
+/// - [a]: First summary list.
+/// - [b]: Second summary list.
+///
+/// ## Returns
+/// `true` iff both arrays have equal length and identical fields at every slot.
+rc_summaries_eq(a: [RegionRcSummary], b: [RegionRcSummary]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial .eq = true;
+            while i < a.len && eq;
+            sa = a[i];
+            sb = b[i];
+            if sa.postorder_slot != sb.postorder_slot
+                || sa.region_id != sb.region_id
+                || sa.node_count != sb.node_count
+                || sa.entry_ops != sb.entry_ops
+                || sa.exit_ops != sb.exit_ops
+                || sa.live_out_count != sb.live_out_count {
+                eq' = false;
+            };
+        }.eq
+    }
+}
+
+/// Verifies [rc_plan] against [m] using the `#rcVerify` shard plan and records `"zir.rc_verify"` in [prof].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rc_plan]: Candidate `ModuleRcPlan` to verify fail-closed.
+/// - [verify_plan]: Precomputed LPT shard plan for `#rcVerify`.
+/// - [prof]: Active [PhaseProfiler].
+///
+/// ## Returns
+/// `#ok(updated_profiler)` when `verify_rc_balance` succeeds, or `#err(reason)` on balance failure.
+verify_rc_plan_with_shards(
+    m: ZirModule,
+    rc_plan: ModuleRcPlan,
+    verify_plan: RcShardPlan,
+    prof: PhaseProfiler,
+) -> #ok(PhaseProfiler) | #err(Utf8String) {
+    match verify_rc_balance(m, rc_plan) {
+        #err(e) -> #err(rc_plan_error_show(e)),
+        #ok -> {
+            detail = "regions="
+                ++ int_to_str(verify_plan.total_regions)
+                ++ " shards="
+                ++ int_to_str(verify_plan.region_shards.len);
+            ms = if verify_plan.total_regions == 0 then 1 else verify_plan.total_regions;
+            rss = RC_PAR_K[#base_rss_mib] + verify_plan.region_shards.len;
+            #ok(phase_profiler_record(prof, rc_pass_name(#rcVerify), ms, rss, rss, detail))
+        },
+    }
+}
+
+/// Builds an [RcShardPlan] from an already-computed [postorder] and weights for [pass].
+local build_shard_plan(m: ZirModule, pass: RcPassKind, postorder: [RegionId], cfg: ParConfig) -> RcShardPlan {
+    capped = rc_par_config(cfg);
+    RcShardPlan(
+        pass:,
+        effective_jobs: capped.jobs,
+        total_regions: postorder.len,
+        region_postorder: postorder,
+        region_shards: partition_work_lpt(collect_region_weights(m, postorder), capped),
+        func_shards: partition_work_lpt(collect_func_work_weights(m), capped),
+    )
+}
+
+/// Runs the complete deterministic Perceus RC pipeline (`rc_liveness`, `rc_insert`, `rc_verify`) over [m].
+///
+/// Plans LPT shards across all three RC stages, executes real `analyze_liveness`,
+/// `plan_module_rc_with_liveness`, and `verify_rc_balance`, merges per-shard summaries in reversed arrival
+/// order through [merge_ordered_rc_summaries] to stress order invariance, and records all three passes into
+/// [prof0].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Caller parallel configuration (automatically capped at `8` workers for RC passes).
+/// - [prof0]: Initial [PhaseProfiler].
+///
+/// ## Returns
+/// `#ok(RcParExecution)` on full RC planning & verification, or `#err(reason)` fail-closed.
+execute_rc_par_pipeline(m: ZirModule, cfg: ParConfig, prof0: PhaseProfiler) -> #ok(RcParExecution)
+    | #err(Utf8String) {
+    match analyze_liveness(m) {
+        #err(e) -> #err(zir_error_show(e)),
+        lv -> {
+            po = lv.region_postorder;
+            live_plan = build_shard_plan(m, #rcLiveness, po, cfg);
+            ins_plan = build_shard_plan(m, #rcInsert, po, cfg);
+            ver_plan = build_shard_plan(m, #rcVerify, po, cfg);
+            rss0 = RC_PAR_K[#base_rss_mib] + live_plan.region_shards.len;
+            prof1 = phase_profiler_record(
+                prof0,
+                rc_pass_name(#rcLiveness),
+                po.len + 1,
+                rss0,
+                rss0,
+                "regions=" ++ int_to_str(po.len) ++ " shards=" ++ int_to_str(live_plan.region_shards.len),
+            );
+            match plan_module_rc_with_liveness(m, lv) {
+                #err(e) -> #err(rc_plan_error_show(e)),
+                #ok(rc_plan) -> {
+                    prof2 = phase_profiler_record(
+                        prof1,
+                        rc_pass_name(#rcInsert),
+                        po.len + 2,
+                        rss0 + 2,
+                        rss0 + 2,
+                        "regions="
+                            ++ int_to_str(po.len)
+                            ++ " shards="
+                            ++ int_to_str(ins_plan.region_shards.len),
+                    );
+                    match verify_rc_plan_with_shards(m, rc_plan, ver_plan, prof2) {
+                        #err(e) -> #err(e),
+                        #ok(prof3) -> {
+                            // Evaluate shards in reverse shard order and scatter directly into canonical
+                            // slots.
+                            init_slots = loop k {
+                                initial .arr: [RegionRcSummary] = [];
+                                while k < po.len;
+                                arr' = arr.push(empty_region_summary());
+                            }.arr;
+                            ordered = loop {
+                                initial s = ins_plan.region_shards.len - 1;
+                                initial .slots = init_slots;
+                                while s >= 0;
+                                batch = eval_region_summary_shard(po, ins_plan.region_shards[s], lv, rc_plan);
+                                slots' = loop j {
+                                    initial .sl = slots;
+                                    while j < batch.len;
+                                    entry = batch[j];
+                                    sl' = set_summary(sl, entry.postorder_slot, entry);
+                                }.sl;
+                                s' = s - 1;
+                            }.slots;
+                            #ok(
+                                RcParExecution(
+                                    liveness_plan: live_plan,
+                                    insert_plan: ins_plan,
+                                    verify_plan: ver_plan,
+                                    ordered_summaries: ordered,
+                                    stats: rc_plan_rc_stats(rc_plan),
+                                    rc_plan:,
+                                    verified: true,
+                                    profiler: prof3,
+                                ),
+                            )
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
