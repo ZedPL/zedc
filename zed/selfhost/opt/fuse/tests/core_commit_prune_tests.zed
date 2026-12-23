@@ -1,0 +1,385 @@
+//! Real coverage tests for `opt.fuse.{types, ir_util, emit_stages_types, commit, prune, prune_uses}`.
+//!
+//! Directly exercises fusion config/stats/builder helpers, RVSDG flat-arena accessors, stage-cursor
+//! utilities, commit sweep validation/alpha-hashing/plan remapping, and O(V + E) orphan pruning.
+
+import ds.id.{fill_bools, set_bool};
+import hash.digest.{digest_zero};
+import intern.interner.{interner_intern, interner_new, sym_id};
+import opt.fuse.commit.{
+    FuseRunState,
+    commit_fusion_sweep,
+    commit_validated,
+    empty_pending,
+    plan_from_pending,
+};
+import opt.fuse.emit_stages_types.{lookup_mapped, open_filter_branches};
+import opt.fuse.ir_util.{
+    collect_child_regions,
+    const_val_at,
+    else_arms_slice,
+    gamma_brs,
+    has_edge_fact,
+    node_ins,
+    node_outs,
+    node_span,
+    read_edge_fact,
+    resolve_param_alias_direct,
+    set_region_results,
+    value_def_region,
+    value_producer_direct,
+};
+import opt.fuse.prune.{
+    downgrade_shared_container_aliases,
+    prune_collect_child_regions,
+    prune_orphaned_pure_defs,
+};
+import opt.fuse.prune_uses.{
+    compute_live_use_counts,
+    decrement_node_uses,
+    index_insertions_by_region,
+    seed_dead_node_inputs,
+};
+import opt.fuse.types.{
+    builder_order,
+    builder_slot,
+    fuse_config_debug_fast,
+    fuse_config_default,
+    fuse_config_is_builder_enabled,
+    fuse_config_release,
+    fuse_stats_default,
+    pipeline_opt_config_debug_fast,
+    pipeline_opt_config_default,
+    pipeline_opt_config_release,
+};
+import opt.laws.index_batch.{InsertBefore, RewriteBatch, batch_is_dead, batch_mark_dead, batch_new};
+import opt.laws.index_emit.{
+    batch_create_region,
+    batch_emit_const,
+    batch_emit_lambda,
+    batch_emit_node,
+    batch_emit_prim,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown, edge_fact_with_purity};
+import zir.ir.{FuncDef, ZirModule, zir_module_new};
+import zir.ir_ops.{id_span_empty};
+import zir.keypath.{keypath_from_steps, origin_synthetic, value_keypath_derived, value_keypath_root};
+
+/// Pure integer `EdgeFact` helper for synthetic ZIR nodes.
+local ef_pure_int() -> EdgeFact = edge_fact_with_purity(edge_fact_typed(#int), #pure);
+
+/// Impure integer `EdgeFact` helper for testing orphan-pruning purity guards.
+local ef_impure_int() -> EdgeFact = edge_fact_with_purity(edge_fact_typed(#int), #impure);
+
+/// Builds a minimal single-function `ZirModule` with one `int` parameter and an active `RewriteBatch`.
+local mk_simple_func_mod() -> (ZirModule, RewriteBatch, int, int) {
+    sp = span_synthetic();
+    m0 = zir_module_new();
+    b0 = batch_new(m0, 16);
+    (m1, b1, rid, ps) = batch_create_region(m0, b0, #function, [ef_pure_int()]);
+    fn_def = FuncDef(name: sym_id(0), body: rid, exported: true, span: sp);
+    m2 = m1 with { funcs = m1.funcs.push(fn_def) };
+    (m2, b1, rid, get_int(ps, 0, -1))
+}
+
+/// Covers `opt.fuse.types` configs, builder order/slots, and pipeline option presets.
+test_fuse_types_and_configs() -> bool {
+    d = fuse_config_default();
+    r = fuse_config_release();
+    f = fuse_config_debug_fast();
+    en_all = fuse_config_is_builder_enabled(d, #appender)
+        && fuse_config_is_builder_enabled(d, #merger)
+        && fuse_config_is_builder_enabled(d, #dictMerger)
+        && fuse_config_is_builder_enabled(d, #groupMerger)
+        && fuse_config_is_builder_enabled(d, #vecMerger);
+    st = fuse_stats_default();
+    pd = pipeline_opt_config_default();
+    pr = pipeline_opt_config_release();
+    pf = pipeline_opt_config_debug_fast();
+    ord = builder_order();
+    slots_ok = builder_slot(#appender) == 0
+        && builder_slot(#merger) == 1
+        && builder_slot(#dictMerger) == 2
+        && builder_slot(#groupMerger) == 3
+        && builder_slot(#vecMerger) == 4;
+    d.max_passes == 4
+        && r.max_fusions == 4096
+        && f.opt_level is #fast
+        && en_all
+        && st.per_builder.len == 5
+        && pd.fuse.enable_horizontal
+        && pr.fuse.max_passes == 4
+        && pf.fuse.opt_level is #fast
+        && ord.len == 5
+        && slots_ok
+}
+
+/// Covers `opt.fuse.ir_util` accessors, bounds guards, and `resolve_param_alias_direct` paths.
+test_ir_util_accessors_and_aliases() -> bool {
+    sp = span_synthetic();
+    (m0, b0, rid, p0) = mk_simple_func_mod();
+    (m1, b1, n_const, v_const) = batch_emit_const(m0, b0, rid, -1, #int(42), ef_pure_int(), sp);
+    (m2, b2, _, lp_ok_outs) = batch_emit_node(m1, b1, rid, -1, #loadParam(0), [], [ef_pure_int()], sp);
+    v_lp_ok = get_int(lp_ok_outs, 0, -1);
+    (m3a, b3a, n_lp_oob, lp_oob_outs) = batch_emit_node(
+        m2,
+        b2,
+        rid,
+        -1,
+        #loadParam(9),
+        [],
+        [ef_pure_int()],
+        sp,
+    );
+    (m3, b3, _, lp_neg_outs) = batch_emit_node(m3a, b3a, rid, -1, #loadParam(-1), [], [ef_pure_int()], sp);
+    v_lp_neg = get_int(lp_neg_outs, 0, -1);
+    v_lp_oob = get_int(lp_oob_outs, 0, -1);
+    (m4, _, n_add, v_add) = batch_emit_prim(m3, b3, rid, -1, #add, [v_const, v_lp_ok], ef_pure_int(), sp);
+    m5 = set_region_results(m4, rid, [v_add]);
+    reg = m5.regions[rid];
+    ok_ins = node_ins(m5, n_add).len == 2 && node_outs(m5, n_add).len == 1;
+    ok_pools = gamma_brs(m5, id_span_empty()).len == 0 && else_arms_slice(m5, id_span_empty()).len == 0;
+    ok_span = node_span(m5, n_const).start.raw == sp.start.raw;
+    ok_reg = value_def_region(m5, v_const) == rid && value_def_region(m5, -1) == -1;
+    ok_prod = value_producer_direct(m5, v_const) == n_const
+        && value_producer_direct(m5, p0) == -1
+        && value_producer_direct(m5, 999) == -1
+        && value_producer_direct(m5, -1) == -1;
+    ok_kids = collect_child_regions(m5, n_add, []).len == 0
+        && prune_collect_child_regions(m5, n_lp_oob, []).len == 0;
+    ok_const = const_val_at(m5, 0) is #int(42)
+        && const_val_at(m5, 99) is #unit
+        && const_val_at(m5, -1) is #unit;
+    ok_alias = resolve_param_alias_direct(m5, reg, v_lp_ok) == p0
+        && resolve_param_alias_direct(m5, reg, v_lp_oob) == v_lp_oob
+        && resolve_param_alias_direct(m5, reg, v_lp_neg) == v_lp_neg
+        && resolve_param_alias_direct(m5, reg, v_const) == v_const
+        && resolve_param_alias_direct(m5, reg, p0) == p0;
+    ok_ef = has_edge_fact(m5, v_const)
+        && !has_edge_fact(m5, -1)
+        && read_edge_fact(m5, v_const).purity is #pure;
+    ok_ins && ok_pools && ok_span && ok_reg && ok_prod && ok_kids && ok_const && ok_alias && ok_ef
+}
+
+/// Covers `opt.fuse.emit_stages_types` `lookup_mapped` and `open_filter_branches`.
+test_emit_stages_types_helpers() -> bool {
+    (m0, b0, _, p0) = mk_simple_func_mod();
+    vm = Map().set(p0, 77);
+    hit = lookup_mapped(vm, b0, p0) == 77;
+    miss = lookup_mapped(Map(), b0, p0) == p0;
+    br = open_filter_branches(m0, b0, [p0]);
+    skip_res = br.module.regions[br.skip_br].results;
+    keep_res = br.module.regions[br.keep_br].results;
+    hit && miss && skip_res.len == 1 && skip_res[0] == p0 && keep_res.len == 0
+}
+
+/// Covers `opt.fuse.commit` success (vertical + horizontal + prior plan remapping), invalid ZIR, and
+/// alpha-hashing error paths.
+test_commit_fusion_sweep_all_paths() -> bool {
+    sp = span_synthetic();
+    (it1, _) = interner_intern(interner_new(), "f");
+    (m0, b0, rid, p0) = mk_simple_func_mod();
+    (m1, b1, n0, v0) = batch_emit_const(m0, b0, rid, -1, #int(1), ef_pure_int(), sp);
+    (m2, b2, n1, v1) = batch_emit_prim(m1, b1, rid, -1, #add, [p0, v0], ef_pure_int(), sp);
+    m3 = set_region_results(m2, rid, [v1]);
+    ep = empty_pending();
+    prior_keep = plan_from_pending(ep, 0, [0], [1], [], n0);
+    prior_drop = plan_from_pending(ep, 0, [0], [1], [], 99);
+    prior_none = prior_keep with { has_final_fused = false, final_fused = -1 };
+    p_vert = ep with {
+        builder = #merger,
+        direction = #vertical,
+        producers = [n0, n0],
+        consumers = [n1],
+        pre_compact_theta = n1,
+        deforested_intermediates = [n0],
+    };
+    p_horiz = ep with {
+        builder = #appender,
+        direction = #horizontal,
+        producers = [n0],
+        consumers = [n1],
+        pre_compact_theta = 999,
+    };
+    st0 = FuseRunState(
+        module: m3,
+        remaining: 4,
+        cursor: digest_zero(),
+        steps: [],
+        plans: [prior_keep, prior_drop, prior_none],
+        stats: fuse_stats_default(),
+        err: "",
+    );
+    r_ok = commit_fusion_sweep(st0, it1, b2, [p_vert, p_horiz]);
+    ok_ok = r_ok.err == ""
+        && r_ok.steps.len == 1
+        && r_ok.plans.len == 5
+        && r_ok.plans[0].has_final_fused
+        && !r_ok.plans[1].has_final_fused
+        && !r_ok.plans[2].has_final_fused
+        && r_ok.stats.fusions_applied == 2
+        && r_ok.stats.horizontal_fusions == 1
+        && r_ok.stats.deforested_intermediates == 1;
+    // Trigger `primary_fused < 0` fallback when first pending has pre_compact_theta = -1.
+    r_neg = commit_fusion_sweep(st0 with { plans = [] }, it1, b2, [ep]);
+    ok_neg = r_neg.err == "" && r_neg.steps.len == 1;
+    // Trigger `validate_module` error: broken func body region id.
+    bad_fn = FuncDef(name: sym_id(0), body: 99, exported: true, span: sp);
+    bad_mod = m3 with { funcs = [bad_fn] };
+    r_val_err = commit_fusion_sweep(st0 with { module = bad_mod }, it1, b2, [p_vert]);
+    r_hash_err = commit_validated(st0, it1, bad_mod, [], [p_vert]);
+    ok_val = r_val_err.err != "" && r_hash_err.err != "";
+    ok_ok && ok_neg && ok_val
+}
+
+/// Covers `opt.fuse.prune` across every `is_orphan_prunable` branch, purity/protection/live-out guards,
+/// cascading child-region cleanup, and `downgrade_shared_container_aliases`.
+test_prune_orphaned_pure_defs_and_aliases() -> bool {
+    sp = span_synthetic();
+    (m0, b0, rid, p0) = mk_simple_func_mod();
+    // Prunable pure defs feeding a dead consumer: const, loadParam, lambda, and all 4 prim groups.
+    (m1, b1, n_c, v_c) = batch_emit_const(m0, b0, rid, -1, #int(10), ef_pure_int(), sp);
+    (m2, b2, n_lp, lp_outs) = batch_emit_node(m1, b1, rid, -1, #loadParam(0), [], [ef_pure_int()], sp);
+    v_lp = get_int(lp_outs, 0, -1);
+    (m3, b3, lam_reg, lam_ps) = batch_create_region(m2, b2, #lambda, [ef_pure_int()]);
+    (m4, b4, _, v_lam_c) = batch_emit_const(m3, b3, lam_reg, -1, #int(2), ef_pure_int(), sp);
+    m5 = set_region_results(m4, lam_reg, [v_lam_c]);
+    (m6, b6, n_lam, v_lam) = batch_emit_lambda(m5, b4, rid, -1, lam_reg, [], [#int], [#int], sp);
+    (m7, b7, n_p1, v_p1) = batch_emit_prim(m6, b6, rid, -1, #arrayLen, [v_c], ef_pure_int(), sp);
+    (m8, b8, n_p2, v_p2) = batch_emit_prim(m7, b7, rid, -1, #add, [v_p1, v_lp], ef_pure_int(), sp);
+    (m9, b9, n_p3, v_p3) = batch_emit_prim(m8, b8, rid, -1, #arrayMake, [v_p2], ef_pure_int(), sp);
+    (m10, b10, n_p4, v_p4) = batch_emit_prim(
+        m9,
+        b9,
+        rid,
+        -1,
+        #rangeMake(false),
+        [v_p3, v_lam],
+        ef_pure_int(),
+        sp,
+    );
+    // Non-prunable / guarded defs feeding the dead consumer:
+    (m11, b11, n_np_prim, v_np_prim) = batch_emit_prim(
+        m10,
+        b10,
+        rid,
+        -1,
+        #arrayGet,
+        [v_c, p0],
+        ef_pure_int(),
+        sp,
+    );
+    (m12, b12, n_np_kind, npk_outs) = batch_emit_node(
+        m11,
+        b11,
+        rid,
+        -1,
+        #apply(#indirect),
+        [p0],
+        [ef_pure_int()],
+        sp,
+    );
+    v_np_kind = get_int(npk_outs, 0, -1);
+    (m13, b13, n_impure, v_impure) = batch_emit_const(m12, b12, rid, -1, #int(7), ef_impure_int(), sp);
+    (m14, b14, n_prot, v_prot) = batch_emit_const(m13, b13, rid, -1, #int(8), ef_pure_int(), sp);
+    (m15, b15, n_live, v_live) = batch_emit_const(m14, b14, rid, -1, #int(9), ef_pure_int(), sp);
+    (m16, b16, n_dead_in, v_dead_in) = batch_emit_const(m15, b15, rid, -1, #int(11), ef_pure_int(), sp);
+    (m17, b17, n_dead_cons, _) = batch_emit_prim(
+        m16,
+        b16,
+        rid,
+        -1,
+        #add,
+        [v_p4, v_np_prim, v_np_kind, v_impure, v_prot, v_live, v_dead_in, p0],
+        ef_pure_int(),
+        sp,
+    );
+    m18 = set_region_results(m17, rid, [v_live]);
+    b18 = batch_mark_dead(batch_mark_dead(b17, n_dead_cons), n_dead_in);
+    b19 = b18 with { protected_nodes = set_bool(fill_bools(n_prot + 1, false), n_prot, true) };
+    pruned = prune_orphaned_pure_defs(m18, b19);
+    dg = downgrade_shared_container_aliases(m18);
+    m_no_ef = m18 with { edge_facts = [] };
+    _ = prune_orphaned_pure_defs(m_no_ef, b19);
+    _ = lam_ps;
+    batch_is_dead(pruned, n_p4)
+        && batch_is_dead(pruned, n_p3)
+        && batch_is_dead(pruned, n_p2)
+        && batch_is_dead(pruned, n_p1)
+        && batch_is_dead(pruned, n_lp)
+        && batch_is_dead(pruned, n_lam)
+        && !batch_is_dead(pruned, n_np_prim)
+        && !batch_is_dead(pruned, n_np_kind)
+        && !batch_is_dead(pruned, n_impure)
+        && !batch_is_dead(pruned, n_prot)
+        && !batch_is_dead(pruned, n_live)
+        && !batch_is_dead(pruned, n_c)
+        && dg.regions.len == m18.regions.len
+}
+
+/// Covers `opt.fuse.prune_uses` direct helpers: `index_insertions_by_region`, `compute_live_use_counts` (with
+/// keypaths + `insert_before` + dead nodes), `seed_dead_node_inputs` (with valid + OOB child regions), and
+/// `decrement_node_uses` (with nested live/dead/OOB child regions).
+test_prune_uses_edge_cases() -> bool {
+    sp = span_synthetic();
+    (m0, b0, rid, p0) = mk_simple_func_mod();
+    (m1, b1, n_c0, v_c0) = batch_emit_const(m0, b0, rid, -1, #int(1), ef_pure_int(), sp);
+    (m2, b2, n_c1, v_c1) = batch_emit_const(m1, b1, rid, -1, #int(2), ef_pure_int(), sp);
+    // Child region for a live lambda containing a live node, a dead node, and an insert_before node.
+    (m3, b3, kid_reg, _) = batch_create_region(m2, b2, #lambda, [ef_pure_int()]);
+    (m4, b4, n_klive, v_klive) = batch_emit_prim(m3, b3, kid_reg, -1, #add, [v_c0, v_c1], ef_pure_int(), sp);
+    (m5, b5, n_kdead, _) = batch_emit_prim(m4, b4, kid_reg, -1, #add, [v_c0, p0], ef_pure_int(), sp);
+    (m6, b6, n_kins, _) = batch_emit_prim(m5, b5, kid_reg, n_klive, #add, [v_c1, p0], ef_pure_int(), sp);
+    m7 = set_region_results(m6, kid_reg, [v_klive]);
+    (m8, b8, n_lam, v_lam) = batch_emit_lambda(m7, b6, rid, -1, kid_reg, [v_c0, v_c1], [#int], [#int], sp);
+    // Dead subtree with a valid child region AND a dead theta with an OOB child region (99).
+    (m9, b9, dead_reg, _) = batch_create_region(m8, b8, #thetaBody, [ef_pure_int()]);
+    (m10, b10, _, v_dr) = batch_emit_prim(m9, b9, dead_reg, -1, #add, [v_c0, p0], ef_pure_int(), sp);
+    m11 = set_region_results(m10, dead_reg, [v_dr]);
+    (m12, b12, n_dth1, _) = batch_emit_node(m11, b10, rid, -1, #theta(dead_reg), [v_c1], [ef_pure_int()], sp);
+    (m13a, b13a, n_dth2, _) = batch_emit_node(
+        m12,
+        b12,
+        rid,
+        -1,
+        #theta(99),
+        [v_c1, -1, 999],
+        [ef_pure_int()],
+        sp,
+    );
+    (m13, b13, n_dth3, _) = batch_emit_node(m13a, b13a, rid, -1, #theta(-1), [v_c1], [ef_pure_int()], sp);
+    // Attach keypaths covering #none source, #some source, #dynamicKey, and static #rank.
+    kp1 = value_keypath_root(v_c0, keypath_from_steps([#dynamicKey(v_c1), #rank(0)]), origin_synthetic());
+    kp2 = value_keypath_derived(v_lam, v_c0, #preserve, keypath_from_steps([#rank(1)]), origin_synthetic());
+    bad_fn = FuncDef(name: sym_id(0), body: -1, exported: false, span: sp);
+    dup_fn = FuncDef(name: sym_id(0), body: rid, exported: false, span: sp);
+    m14 = set_region_results(
+        m13 with { keypaths = [kp1, kp2], funcs = m13.funcs.push(bad_fn).push(dup_fn) },
+        rid,
+        [v_lam, v_c0, -1, 999],
+    );
+    b14 = batch_mark_dead(
+        batch_mark_dead(batch_mark_dead(batch_mark_dead(b13, n_kdead), n_dth1), n_dth2),
+        n_dth3,
+    );
+    ins_list = [
+        InsertBefore(region: kid_reg, anchor: n_klive, new_nid: n_kins),
+        InsertBefore(region: kid_reg, anchor: n_klive, new_nid: n_kdead),
+        InsertBefore(region: -1, anchor: 0, new_nid: 0),
+        InsertBefore(region: 99, anchor: 0, new_nid: 0),
+    ];
+    by_reg = index_insertions_by_region(m14, ins_list);
+    live = compute_live_use_counts(m14, b14, by_reg);
+    wl = seed_dead_node_inputs(m14, b14);
+    dec1 = decrement_node_uses(m14, b14, n_lam, by_reg, live.live_regions, live.live_uses, []);
+    // Calling decrement_node_uses on n_dth2 hits the OOB/not-live child region branch.
+    dec2a = decrement_node_uses(m14, b14, n_dth2, by_reg, dec1.live_regions, dec1.live_uses, dec1.worklist);
+    dec2 = decrement_node_uses(m14, b14, n_dth3, by_reg, dec2a.live_regions, dec2a.live_uses, dec2a.worklist);
+    _ = (n_c0, n_c1, edge_fact_unknown());
+    by_reg.len == 1
+        && get_int(live.live_uses, v_c0, 0) >= 2
+        && wl.len >= 3
+        && !get_bool(dec2.live_regions, kid_reg, true)
+}
