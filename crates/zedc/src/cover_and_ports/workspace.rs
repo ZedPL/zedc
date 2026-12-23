@@ -42,6 +42,7 @@ struct MergedSite {
 struct TestRunOutcome {
     test_rel: String,
     err: Option<String>,
+    is_zir_lowered: bool,
     prod_sites_hit: usize,
     prod_sites: Vec<(PathBuf, Site)>,
 }
@@ -130,13 +131,14 @@ fn run_single_test(
         Err(e) => TestRunOutcome {
             test_rel: test_rel.to_owned(),
             err: Some(format!("{e:#}")),
+            is_zir_lowered: false,
             prod_sites_hit: 0,
             prod_sites: Vec::new(),
         },
-        Ok(sites) => {
+        Ok(measured) => {
             let mut prod_sites = Vec::new();
             let mut prod_sites_hit = 0usize;
-            for site in sites {
+            for site in measured.sites {
                 let spath = PathBuf::from(&site.file);
                 let canon = if prod_set.contains(&spath) {
                     spath
@@ -154,6 +156,7 @@ fn run_single_test(
             TestRunOutcome {
                 test_rel: test_rel.to_owned(),
                 err: None,
+                is_zir_lowered: measured.is_zir_lowered,
                 prod_sites_hit,
                 prod_sites,
             }
@@ -161,10 +164,22 @@ fn run_single_test(
     }
 }
 
+/// Per-file merged coverage sites keeping function entries unified across all runs
+/// (identical decl spans) while partitioning branch sites by kernel lowering schema
+/// (`DirectAst` vs `ZirAd`) so incompatible branch spans never inflate denominators.
+#[derive(Default)]
+struct FileSites {
+    funcs: BTreeMap<SiteKey, MergedSite>,
+    direct_seen_funcs: BTreeSet<String>,
+    zir_seen_funcs: BTreeSet<String>,
+    direct_branches: BTreeMap<SiteKey, MergedSite>,
+    zir_branches: BTreeMap<SiteKey, MergedSite>,
+}
+
 struct StreamAcc {
     failed: BTreeMap<usize, (String, String)>,
     shadow: BTreeMap<usize, String>,
-    merged: BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>>,
+    merged: BTreeMap<PathBuf, FileSites>,
 }
 
 fn merge_site_entry(
@@ -210,8 +225,26 @@ fn merge_outcome(acc: &mut StreamAcc, idx: usize, out: TestRunOutcome) {
             arm: s.arm,
         };
         let func = canonicalize_site_func(&s.func);
-        let target = acc.merged.entry(p).or_default();
+        let entry = acc.merged.entry(p).or_default();
+        if out.is_zir_lowered {
+            entry.zir_seen_funcs.insert(func.clone());
+        } else {
+            entry.direct_seen_funcs.insert(func.clone());
+        }
+        let target = if s.kind == "function" {
+            &mut entry.funcs
+        } else if out.is_zir_lowered {
+            &mut entry.zir_branches
+        } else {
+            &mut entry.direct_branches
+        };
         merge_site_entry(target, key, func, s.line, s.end_line, s.hits);
+    }
+}
+
+fn merge_site_map(dst: &mut BTreeMap<SiteKey, MergedSite>, src: BTreeMap<SiteKey, MergedSite>) {
+    for (key, site) in src {
+        merge_site_entry(dst, key, site.func, site.line, site.end_line, site.hits);
     }
 }
 
@@ -220,9 +253,11 @@ fn merge_stream_acc(dst: &mut StreamAcc, src: StreamAcc) {
     dst.shadow.extend(src.shadow);
     for (path, sites) in src.merged {
         let target = dst.merged.entry(path).or_default();
-        for (key, site) in sites {
-            merge_site_entry(target, key, site.func, site.line, site.end_line, site.hits);
-        }
+        target.direct_seen_funcs.extend(sites.direct_seen_funcs);
+        target.zir_seen_funcs.extend(sites.zir_seen_funcs);
+        merge_site_map(&mut target.funcs, sites.funcs);
+        merge_site_map(&mut target.direct_branches, sites.direct_branches);
+        merge_site_map(&mut target.zir_branches, sites.zir_branches);
     }
 }
 
@@ -279,10 +314,84 @@ fn run_tests_streaming(
     acc
 }
 
+fn tally_branch_slice<'a>(
+    items: &[(&'a SiteKey, &'a MergedSite)],
+    bh: &mut usize,
+    bt: &mut usize,
+    uncovered: &mut Vec<String>,
+) {
+    for &(k, v) in items {
+        *bt += 1;
+        *bh += usize::from(v.hits > 0);
+        if v.hits == 0 && uncovered.len() < 40 {
+            uncovered.push(format!(
+                "{}({}[{}])@L{}-{}",
+                v.func, k.kind, k.arm, v.line, v.end_line
+            ));
+        }
+    }
+}
+
+fn tally_file_branches(
+    sites: &FileSites,
+    bh: &mut usize,
+    bt: &mut usize,
+    uncovered: &mut Vec<String>,
+) {
+    if sites.zir_branches.is_empty() {
+        let items: Vec<_> = sites.direct_branches.iter().collect();
+        tally_branch_slice(&items, bh, bt, uncovered);
+        return;
+    }
+    if sites.direct_branches.is_empty() {
+        let items: Vec<_> = sites.zir_branches.iter().collect();
+        tally_branch_slice(&items, bh, bt, uncovered);
+        return;
+    }
+    // Both DirectAst and ZirAd lowering schemas observed branches for this file.
+    // Reconcile per function without ever mixing incompatible branch SiteKey schemas.
+    let mut by_direct: BTreeMap<&str, Vec<(&SiteKey, &MergedSite)>> = BTreeMap::new();
+    let mut by_zir: BTreeMap<&str, Vec<(&SiteKey, &MergedSite)>> = BTreeMap::new();
+    let mut all_funcs: BTreeSet<&str> = BTreeSet::new();
+    for (k, v) in &sites.direct_branches {
+        all_funcs.insert(v.func.as_str());
+        by_direct.entry(v.func.as_str()).or_default().push((k, v));
+    }
+    for (k, v) in &sites.zir_branches {
+        all_funcs.insert(v.func.as_str());
+        by_zir.entry(v.func.as_str()).or_default().push((k, v));
+    }
+    for fname in all_funcs {
+        let in_direct = sites.direct_seen_funcs.contains(fname);
+        let in_zir = sites.zir_seen_funcs.contains(fname);
+        let d_list = by_direct.get(fname).map_or(&[][..], Vec::as_slice);
+        let z_list = by_zir.get(fname).map_or(&[][..], Vec::as_slice);
+        if !in_zir || (in_direct && z_list.is_empty()) {
+            tally_branch_slice(d_list, bh, bt, uncovered);
+        } else if !in_direct {
+            tally_branch_slice(z_list, bh, bt, uncovered);
+        } else if d_list.is_empty() {
+            // DirectAst observed `fname` with 0 user branches (e.g., `min`/`max` lowered to
+            // `Term::Prim`), whereas ZirAd expanded those primitives into synthetic `Gamma`s.
+        } else {
+            let d_hit = d_list.iter().filter(|(_, v)| v.hits > 0).count() as u128;
+            let d_tot = d_list.len() as u128;
+            let z_hit = z_list.iter().filter(|(_, v)| v.hits > 0).count() as u128;
+            let z_tot = z_list.len() as u128;
+            // Exact rational comparison (`z_hit / z_tot > d_hit / d_tot`), preferring DirectAst on ties.
+            if z_hit * d_tot > d_hit * z_tot {
+                tally_branch_slice(z_list, bh, bt, uncovered);
+            } else {
+                tally_branch_slice(d_list, bh, bt, uncovered);
+            }
+        }
+    }
+}
+
 fn build_rows(
     root: &Path,
     prod_set: &BTreeSet<PathBuf>,
-    merged: &BTreeMap<PathBuf, BTreeMap<SiteKey, MergedSite>>,
+    merged: &BTreeMap<PathBuf, FileSites>,
 ) -> Vec<FileCovRow> {
     let mut rows = Vec::with_capacity(prod_set.len());
     for p in prod_set {
@@ -297,14 +406,9 @@ fn build_rows(
         if let Some(sites) = merged.get(p) {
             let (mut fh, mut ft, mut bh, mut bt) = (0usize, 0usize, 0usize, 0usize);
             let mut uncovered = Vec::new();
-            for (k, v) in sites {
-                if k.kind == "function" {
-                    ft += 1;
-                    fh += usize::from(v.hits > 0);
-                } else {
-                    bt += 1;
-                    bh += usize::from(v.hits > 0);
-                }
+            for (k, v) in &sites.funcs {
+                ft += 1;
+                fh += usize::from(v.hits > 0);
                 if v.hits == 0 && uncovered.len() < 40 {
                     uncovered.push(format!(
                         "{}({}[{}])@L{}-{}",
@@ -312,6 +416,7 @@ fn build_rows(
                     ));
                 }
             }
+            tally_file_branches(sites, &mut bh, &mut bt, &mut uncovered);
             rows.push(FileCovRow {
                 rel,
                 subdir,

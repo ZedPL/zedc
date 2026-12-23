@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use zed_driver::CompiledUnit;
 use zed_intern::SymId;
-use zed_kernel::{PortOp, Term, TermArena, TermId, Value};
+use zed_kernel::{MatchArm, Pattern, PortOp, Term, TermArena, TermId, Value};
 use zed_span::Span;
 use zed_syntax::ast::Decl;
 
@@ -30,19 +30,14 @@ struct Probes<'a> {
 }
 
 impl Probes<'_> {
-    fn edge(
+    fn record_site(
         &mut self,
         body: &mut TermId,
         name: &str,
         kind: &'static str,
         arm: usize,
-        fallback: Span,
+        span: Span,
     ) {
-        let span = self
-            .arena
-            .span(*body)
-            .filter(|s| s.file == self.file.id())
-            .unwrap_or(fallback);
         let line = self.file.line_col(span.start).line;
         let end_line = self.file.line_col(span.end).line;
         // These forward references stay private until the final arena length is validated.
@@ -74,16 +69,38 @@ impl Probes<'_> {
         ]);
         *body = TermId((first + 2) as u32);
     }
+
+    fn edge(
+        &mut self,
+        body: &mut TermId,
+        name: &str,
+        kind: &'static str,
+        arm: usize,
+        fallback: Span,
+    ) {
+        let span = self
+            .arena
+            .span(*body)
+            .filter(|s| s.file == self.file.id())
+            .unwrap_or(fallback);
+        self.record_site(body, name, kind, arm, span);
+    }
+
     fn instrument(&mut self, term: &mut Term, name: &str, span: Span, entry: bool) {
         match term {
-            Term::Lambda { body, .. } if entry => self.edge(body, name, "function", 0, span),
+            // Always attribute function-entry sites to the declaration span so direct
+            // AST-to-kernel and ZIR-to-kernel lowering emit identical `SiteKey`s.
+            Term::Lambda { body, .. } if entry => self.record_site(body, name, "function", 0, span),
             Term::If {
                 then_br, else_br, ..
             } => {
                 self.edge(then_br, name, "branch", 0, span);
                 self.edge(else_br, name, "branch", 1, span);
             }
-            Term::Match { arms, .. } => {
+            Term::Match { scrutinee, arms } => {
+                if is_synthetic_zir_match(self.arena, *scrutinee, arms) {
+                    return;
+                }
                 // Arms sharing the exact same lowered body TermId (e.g., `else #tag -> body`
                 // bare+payload pairs or OR-patterns) represent a single user branch target.
                 let mut seen: Vec<(TermId, TermId)> = Vec::new();
@@ -101,6 +118,64 @@ impl Probes<'_> {
             _ => {}
         }
     }
+}
+
+/// Detects compiler-synthesized `Term::Match` wrappers emitted by `zir_to_kernel`
+/// (`AtomTag` / `AtomPayload` enumeration across all workspace atoms in
+/// `lower_atom_access`, and `Discard` error-propagation guards in `lower_discard_prim`)
+/// so they never inflate user branch denominators.
+pub(super) fn is_synthetic_zir_match(
+    arena: &TermArena,
+    scrutinee: TermId,
+    arms: &[MatchArm],
+) -> bool {
+    let Some((last, init)) = arms.split_last() else {
+        return false;
+    };
+    if init.is_empty() || !matches!(last.pattern, Pattern::Wildcard) {
+        return false;
+    }
+    // 1. `AtomTag`: `[Atom(tag, [_]) -> Lit(Atom(tag, [])), ..., _ -> scrutinee]`
+    if last.body == scrutinee
+        && init.iter().all(|a| {
+            matches!(
+                (&a.pattern, arena.get(a.body)),
+                (
+                    Pattern::Atom { name, payload },
+                    Some(Term::Lit(Value::Atom {
+                        name: bname,
+                        payload: bp,
+                    }))
+                ) if matches!(payload.as_slice(), [Pattern::Wildcard])
+                    && bname == name
+                    && bp.is_empty()
+            )
+        })
+    {
+        return true;
+    }
+    // 2. `AtomPayload`: `[Atom(tag, [Bind(p)]) -> Var(p), ..., _ -> Lit(Unit)]`
+    if matches!(arena.get(last.body), Some(Term::Lit(Value::Unit)))
+        && init.iter().all(|a| {
+            matches!(
+                (&a.pattern, arena.get(a.body)),
+                (Pattern::Atom { payload, .. }, Some(Term::Var(v)))
+                    if matches!(payload.as_slice(), [Pattern::Bind(p)] if p == v)
+            )
+        })
+    {
+        return true;
+    }
+    // 3. `Discard` failure guard: `[AnyAtom(Some(s)) -> Var(s), _ -> Discard { .. }]`
+    init.len() == 1
+        && matches!(
+            (&init[0].pattern, arena.get(init[0].body), arena.get(last.body)),
+            (
+                Pattern::AnyAtom(Some(s)),
+                Some(Term::Var(v)),
+                Some(Term::Discard { .. })
+            ) if v == s
+        )
 }
 
 /// Each 64-byte block points to the first declaration that can overlap it.

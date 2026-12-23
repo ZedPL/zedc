@@ -169,6 +169,7 @@ fn workspace_cover_dedups_local_methods_and_preserves_subdir_vs_whole_package_in
     let mk = |func: &str, hits: usize| TestRunOutcome {
         test_rel: "t.zed".to_owned(),
         err: None,
+        is_zir_lowered: false,
         prod_sites_hit: usize::from(hits > 0),
         prod_sites: vec![(
             prod.clone(),
@@ -203,8 +204,8 @@ fn workspace_cover_dedups_local_methods_and_preserves_subdir_vs_whole_package_in
         end_byte: 145,
         arm: 0,
     };
-    let sa = &a_then_b.merged[&prod];
-    let sb = &b_then_a.merged[&prod];
+    let sa = &a_then_b.merged[&prod].direct_branches;
+    let sb = &b_then_a.merged[&prod].direct_branches;
     assert_eq!(sa.len(), 1);
     assert_eq!(sb.len(), 1);
     assert_eq!(sa[&key].hits, 5);
@@ -321,4 +322,223 @@ fn workspace_cover_dedups_local_methods_and_preserves_subdir_vs_whole_package_in
     assert_eq!(pkg_row["funcs_total"].as_u64(), Some(3));
     assert_eq!(pkg_row["branches_total"].as_u64(), Some(4));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_cover_unifies_non_ad_sites_across_ad_and_non_ad_tests() {
+    // Regression test for BOTH whole-tree divergence symptoms:
+    // 1. Doubled function/branch denominators when one test uses direct AST->kernel and an
+    //    `e2e_*` test triggers ZIR-AD fallback via a sibling AD import (`grad(...)`).
+    // 2. Exploded `AtomTag`/`AtomPayload` synthetic `Term::Match` arms on tagged-atom `match`
+    //    when linked with extra atoms in an AD-containing test.
+    let dir = tmp_dir("ad_vs_non_ad_invariance");
+    fs::create_dir_all(dir.join("pure/tests")).unwrap();
+    fs::create_dir_all(dir.join("ad")).unwrap();
+    fs::write(
+        dir.join("zed.manifest"),
+        "version = \"0.1.0\";\ncompiler = \"0.1.0\";\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pure/scene.zed"),
+        concat!(
+            "type Shape = #rect(w: int, h: int) | #circle(r: int) | #dot;\n",
+            "clamp_pos(xs: [int], idx: int) -> int = if idx >= 0 && idx < xs.len { xs[idx] } else { 0 };\n",
+            "shape_score(s: Shape) -> int = match s {\n",
+            "    #rect(w:, h:) -> w * h,\n",
+            "    #circle(r:) -> r * r,\n",
+            "    _ -> 1,\n",
+            "};\n",
+            "sum_to(n: int) -> int {\n",
+            "    loop i {\n",
+            "        initial .acc = 0;\n",
+            "        while i < n;\n",
+            "        acc' = acc + i;\n",
+            "    }.acc\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ad/grad_mod.zed"),
+        concat!(
+            "type ExtraTags = #t0 | #t1 | #t2 | #t3 | #t4 | #t5 | #t6 | #t7;\n",
+            "sq_loss(x: f64) -> f64 = 0.5 * x * x;\n",
+            "sq_grad(x: f64) -> f64 = grad(sq_loss, x);\n",
+            "tag_num(t: ExtraTags) -> int = match t {\n",
+            "    #t0 -> 0, #t1 -> 1, #t2 -> 2, #t3 -> 3,\n",
+            "    #t4 -> 4, #t5 -> 5, #t6 -> 6, #t7 -> 7,\n",
+            "};\n",
+        ),
+    )
+    .unwrap();
+    // Test 1: pure non-AD test covering 100% of `pure/scene.zed`.
+    fs::write(
+        dir.join("pure/tests/scene_tests.zed"),
+        concat!(
+            "import pure.scene.{clamp_pos, shape_score, sum_to};\n",
+            "test_scene_full() -> bool {\n",
+            "    c = clamp_pos([7, 8], 1) == 8 && clamp_pos([7], -1) == 0 && clamp_pos([7], 5) == 0;\n",
+            "    m = shape_score(#rect(w: 2, h: 3)) == 6 && shape_score(#circle(r: 4)) == 16 && shape_score(#dot) == 1;\n",
+            "    l = sum_to(0) == 0 && sum_to(4) == 6;\n",
+            "    c && m && l\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    // Test 2: cross-package e2e test importing BOTH `pure/scene.zed` (partially exercised) and
+    // `ad/grad_mod.zed` (triggering ZIR-AD lowering, including primal `sq_loss` called only via `grad`).
+    fs::write(
+        dir.join("e2e_ad_test.zed"),
+        concat!(
+            "import pure.scene.{shape_score};\n",
+            "import ad.grad_mod.{sq_grad, sq_loss, tag_num};\n",
+            "test_e2e_ad() -> bool {\n",
+            "    v = sq_loss(3.0);\n",
+            "    g = sq_grad(3.0);\n",
+            "    t = tag_num(#t0) + tag_num(#t1) + tag_num(#t2) + tag_num(#t3)\n",
+            "        + tag_num(#t4) + tag_num(#t5) + tag_num(#t6) + tag_num(#t7);\n",
+            "    shape_score(#dot) == 1 && v > 4.49 && v < 4.51 && g > 2.99 && g < 3.01 && t == 28\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    let sub_json = run(CoverArgs {
+        file: dir.join("pure"),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(1),
+        ..CoverArgs::default()
+    })
+    .expect("pure subdir run must hit 100%");
+
+    let whole_json = run(CoverArgs {
+        file: dir.clone(),
+        workspace: true,
+        dot_assign: true,
+        json: true,
+        min_pct: Some(100.0),
+        jobs: Some(2),
+        ..CoverArgs::default()
+    })
+    .expect("whole-tree run mixing AD and non-AD tests must stay at 100%");
+
+    let sub_v: serde_json::Value = serde_json::from_str(&sub_json).unwrap();
+    let whole_v: serde_json::Value = serde_json::from_str(&whole_json).unwrap();
+    let sub_scene = sub_v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["file"].as_str() == Some("scene.zed"))
+        .expect("sub scene.zed row");
+    let whole_scene = whole_v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["file"].as_str() == Some("pure/scene.zed"))
+        .expect("whole pure/scene.zed row");
+
+    for field in [
+        "funcs_hit",
+        "funcs_total",
+        "branches_hit",
+        "branches_total",
+        "func_pct",
+        "branch_pct",
+    ] {
+        assert_eq!(
+            sub_scene[field], whole_scene[field],
+            "whole-tree `{field}` drifted under AD sibling import: sub={sub_scene}, whole={whole_scene}"
+        );
+    }
+    assert_eq!(whole_scene["funcs_total"].as_u64(), Some(3));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_cover_reconciles_mixed_lowering_schemas_per_function_and_fails_closed() {
+    use super::{TestRunOutcome, build_rows, merge_outcome, merge_stream_acc, new_stream_acc};
+    use crate::cover_and_ports::probes::Site;
+
+    let root = PathBuf::from("/virtual");
+    let prod = PathBuf::from("/virtual/lib.zed");
+    let prod_set = std::collections::BTreeSet::from([prod.clone()]);
+    let mk_site = |func: &str, kind: &'static str, s: u32, e: u32, arm: usize, hits: usize| {
+        (
+            prod.clone(),
+            Site {
+                func: func.to_owned(),
+                file: "/virtual/lib.zed".to_owned(),
+                kind,
+                arm,
+                line: 1,
+                end_line: 2,
+                start_byte: s,
+                end_byte: e,
+                hits,
+            },
+        )
+    };
+
+    // DirectAst covers `f_a` (2/2), misses `f_b` (0/2), partially hits `f_c` (1/2),
+    // and sees branchless `f_prim` (0 branches, e.g. `max(0, n)`).
+    let direct_out = TestRunOutcome {
+        test_rel: "direct_test.zed".to_owned(),
+        err: None,
+        is_zir_lowered: false,
+        prod_sites_hit: 5,
+        prod_sites: vec![
+            mk_site("__zed_u1_pub_f_a", "function", 0, 40, 0, 2),
+            mk_site("__zed_u1_pub_f_a", "branch", 10, 20, 0, 1),
+            mk_site("__zed_u1_pub_f_a", "branch", 25, 35, 1, 1),
+            mk_site("__zed_u1_pub_f_b", "function", 50, 90, 0, 0),
+            mk_site("__zed_u1_pub_f_b", "branch", 60, 70, 0, 0),
+            mk_site("__zed_u1_pub_f_b", "branch", 75, 85, 1, 0),
+            mk_site("__zed_u1_pub_f_c", "function", 100, 140, 0, 1),
+            mk_site("__zed_u1_pub_f_c", "branch", 110, 120, 0, 1),
+            mk_site("__zed_u1_pub_f_c", "branch", 125, 135, 1, 0),
+            mk_site("__zed_u1_pub_f_prim", "function", 150, 180, 0, 1),
+        ],
+    };
+    // ZirAd misses `f_a` (0/2 on enclosing if span), covers `f_b` (2/2 on enclosing if span),
+    // misses `f_c` (0/2 on enclosing if span), and expands `f_prim`'s `max(0, n)` into 2 synthetic Gammas.
+    let zir_out = TestRunOutcome {
+        test_rel: "zir_ad_test.zed".to_owned(),
+        err: None,
+        is_zir_lowered: true,
+        prod_sites_hit: 3,
+        prod_sites: vec![
+            mk_site("__zed_u9_pub_f_a", "function", 0, 40, 0, 0),
+            mk_site("__zed_u9_pub_f_a", "branch", 5, 39, 0, 0),
+            mk_site("__zed_u9_pub_f_a", "branch", 5, 39, 1, 0),
+            mk_site("__zed_u9_pub_f_b", "function", 50, 90, 0, 2),
+            mk_site("__zed_u9_pub_f_b", "branch", 55, 89, 0, 1),
+            mk_site("__zed_u9_pub_f_b", "branch", 55, 89, 1, 1),
+            mk_site("__zed_u9_pub_f_c", "function", 100, 140, 0, 0),
+            mk_site("__zed_u9_pub_f_c", "branch", 105, 139, 0, 0),
+            mk_site("__zed_u9_pub_f_c", "branch", 105, 139, 1, 0),
+            mk_site("__zed_u9_pub_f_prim", "function", 150, 180, 0, 0),
+            mk_site("__zed_u9_pub_f_prim", "branch", 160, 175, 0, 0),
+            mk_site("__zed_u9_pub_f_prim", "branch", 160, 175, 1, 0),
+        ],
+    };
+
+    let mut acc = new_stream_acc();
+    merge_outcome(&mut acc, 0, direct_out);
+    let mut part = new_stream_acc();
+    merge_outcome(&mut part, 1, zir_out);
+    merge_stream_acc(&mut acc, part);
+
+    let rows = build_rows(&root, &prod_set, &acc.merged);
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    // Functions: 4/4 (decl spans unified across both schemas, zero doubling).
+    assert_eq!((r.funcs_hit, r.funcs_total), (4, 4));
+    // Branches: f_a=2/2 (direct) + f_b=2/2 (zir) + f_c=1/2 (direct, fails closed!) + f_prim=0/0 (direct).
+    assert_eq!((r.branches_hit, r.branches_total), (5, 6));
+    assert_eq!(r.uncovered.len(), 1);
+    assert!(r.uncovered[0].starts_with("f_c(branch[1])"));
 }

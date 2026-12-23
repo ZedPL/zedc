@@ -28,11 +28,18 @@ fn cover_eval_config() -> zed_kernel::EvalConfig {
     }
 }
 
+/// Measured coverage sites from one test file plus whether the unit fell back to
+/// ZIR-AD kernel lowering (`!module.ad_sites.is_empty()`).
+pub(super) struct MeasuredFile {
+    pub(super) sites: Vec<Site>,
+    pub(super) is_zir_lowered: bool,
+}
+
 pub(super) fn measure_file(
     file: &Path,
     mode: zed_driver::SyntaxMode,
     check_assertions: bool,
-) -> Result<Vec<Site>> {
+) -> Result<MeasuredFile> {
     let label = file.display().to_string();
     let harness::CoverSuite {
         mut unit,
@@ -42,6 +49,9 @@ pub(super) fn measure_file(
         span_map,
         orig_sources,
     } = harness::open_for_cover(file, mode)?;
+    let is_zir_lowered = unit
+        .elaborated()
+        .is_some_and(|e| !e.module.ad_sites.is_empty());
     let port = unit.interner.intern("<coverage>");
     let (arena, mut sites) = if span_map.is_some() {
         let mut linked_sm = zed_span::SourceMap::new();
@@ -130,7 +140,10 @@ pub(super) fn measure_file(
     for (site, &hits) in sites.iter_mut().zip(ports.counter_hits(port)) {
         site.hits += hits;
     }
-    Ok(sites)
+    Ok(MeasuredFile {
+        sites,
+        is_zir_lowered,
+    })
 }
 
 fn cover_main_arity(unit: &zed_driver::CompiledUnit) -> Option<usize> {

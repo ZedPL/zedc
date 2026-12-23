@@ -105,3 +105,108 @@ fn else_handler_and_shift_prelude_emit_no_phantom_branches() {
         shift_branches.len()
     );
 }
+
+#[test]
+fn function_entry_uses_decl_span_and_skips_synthetic_zir_matches() {
+    use zed_kernel::{DiscardMode, MatchArm, Pattern};
+
+    let source = "add_one(x: int) -> int {\n    y = x + 1;\n    y\n}\n";
+    let mut unit =
+        crate::repl::native::check("fn_span.zed", source, zed_driver::SyntaxMode::DotAssign)
+            .unwrap();
+    let port = unit.interner.intern("<coverage>");
+    let (_traced, sites) = instrument(&unit, source.len(), port).unwrap();
+    let fn_site = sites
+        .iter()
+        .find(|s| s.func == "add_one" && s.kind == "function")
+        .expect("add_one function site");
+    assert_eq!(fn_site.start_byte, 0, "function site must start at decl");
+    assert_eq!(fn_site.line, 1);
+    assert_eq!(fn_site.end_line, 4);
+
+    // Build synthetic `AtomTag`, `AtomPayload`, and `Discard` guard `Term::Match` nodes
+    // matching `zir_to_kernel_coll::{lower_atom_access, lower_discard_prim}` and confirm
+    // `is_synthetic_zir_match` rejects them while preserving ordinary user `match` nodes.
+    let mut arena = TermArena::new();
+    let tag_a = SymId(1);
+    let tag_b = SymId(2);
+    let bind_p = SymId(100);
+    let scrut = arena.alloc(Term::Var(SymId(50)));
+    let lit_a = arena.alloc(Term::Lit(Value::atom(tag_a)));
+    let lit_b = arena.alloc(Term::Lit(Value::atom(tag_b)));
+    let var_p = arena.alloc(Term::Var(bind_p));
+    let lit_unit = arena.alloc(Term::Lit(Value::Unit));
+    let lit_int = arena.alloc(Term::Lit(Value::Int(9.into())));
+    let disc = arena.alloc(Term::Discard {
+        source: scrut,
+        key_var: SymId(101),
+        val_var: SymId(102),
+        pred: lit_int,
+        mode: DiscardMode::Shallow,
+    });
+
+    let atom_tag_arms = vec![
+        MatchArm {
+            pattern: Pattern::Atom {
+                name: tag_a,
+                payload: vec![Pattern::Wildcard],
+            },
+            body: lit_a,
+        },
+        MatchArm {
+            pattern: Pattern::Atom {
+                name: tag_b,
+                payload: vec![Pattern::Wildcard],
+            },
+            body: lit_b,
+        },
+        MatchArm {
+            pattern: Pattern::Wildcard,
+            body: scrut,
+        },
+    ];
+    assert!(is_synthetic_zir_match(&arena, scrut, &atom_tag_arms));
+
+    let atom_payload_arms = vec![
+        MatchArm {
+            pattern: Pattern::Atom {
+                name: tag_a,
+                payload: vec![Pattern::Bind(bind_p)],
+            },
+            body: var_p,
+        },
+        MatchArm {
+            pattern: Pattern::Wildcard,
+            body: lit_unit,
+        },
+    ];
+    assert!(is_synthetic_zir_match(&arena, scrut, &atom_payload_arms));
+
+    let discard_guard_arms = vec![
+        MatchArm {
+            pattern: Pattern::AnyAtom(Some(bind_p)),
+            body: var_p,
+        },
+        MatchArm {
+            pattern: Pattern::Wildcard,
+            body: disc,
+        },
+    ];
+    assert!(is_synthetic_zir_match(&arena, scrut, &discard_guard_arms));
+
+    // A genuine user match returning a constant integer must NOT be filtered out.
+    let user_arms = vec![
+        MatchArm {
+            pattern: Pattern::Atom {
+                name: tag_a,
+                payload: vec![Pattern::Wildcard],
+            },
+            body: lit_int,
+        },
+        MatchArm {
+            pattern: Pattern::Wildcard,
+            body: scrut,
+        },
+    ];
+    assert!(!is_synthetic_zir_match(&arena, scrut, &user_arms));
+}
