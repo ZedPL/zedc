@@ -6,19 +6,26 @@
 //! descriptor-relative `openat(..., O_NOFOLLOW | O_DIRECTORY)` so symlink-swap
 //! escapes fail closed with [`FsError::PermissionDenied`].
 
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+mod portable;
 mod types;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_at;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_dir;
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::ffi::{CStr, CString};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use std::path::Path;
+use std::path::PathBuf;
 
-use crate::port_cap::{
-    PortCaps, grants_contain_canonical, normalize_port_path, pre_canonicalize_grants,
-};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use crate::port_cap::grants_contain_canonical;
+use crate::port_cap::{PortCaps, normalize_port_path, pre_canonicalize_grants};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use crate::port_types::IoReason;
 
 pub use types::{
@@ -78,8 +85,16 @@ impl SandboxedFs {
         max_entries: Option<usize>,
     ) -> Result<Vec<DirEntry>, FsError> {
         let (norm, root, rel) = self.resolve_grant(path, false, "fs.dir")?;
-        let dir_fd = walk_dirs(&root, &rel, &self.canon_read, "fs.dir", &norm)?;
-        unix_dir::list_dir_fd(dir_fd, &norm, max_entries)
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let c_rel = to_cstrings(&rel);
+            let dir_fd = walk_dirs(&root, &c_rel, &self.canon_read, "fs.dir", &norm)?;
+            unix_dir::list_dir_fd(dir_fd, &norm, max_entries)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            portable::list_dir_bounded(&root, &rel, &self.canon_read, &norm, max_entries)
+        }
     }
 
     /// Applies a [`DirEdit`] (`#create`, `#createParents`, `#remove`, `#removeTree`)
@@ -92,35 +107,43 @@ impl SandboxedFs {
             DirEdit::RemoveTree => "fs.dir.removeTree",
         };
         let (norm, root, rel) = self.resolve_grant(path, true, op)?;
-        let (leaf, parents) = split_leaf(&rel, op, &norm)?;
-        match edit {
-            DirEdit::CreateParents => {
-                let mut cur_fd = open_verified_root(&root, &self.canon_write, op, &norm)?;
-                for comp in &rel {
-                    match unix_at::open_dir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm) {
-                        Ok(next) => cur_fd = next,
-                        Err(err) if err.is_not_found() => {
-                            unix_at::mkdir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm)?;
-                            cur_fd =
-                                unix_at::open_dir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm)?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let c_rel = to_cstrings(&rel);
+            let (leaf, parents) = split_leaf(&c_rel, op, &norm)?;
+            match edit {
+                DirEdit::CreateParents => {
+                    let mut cur_fd = open_verified_root(&root, &self.canon_write, op, &norm)?;
+                    for comp in &c_rel {
+                        match unix_at::open_dir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm) {
+                            Ok(next) => cur_fd = next,
+                            Err(err) if err.is_not_found() => {
+                                unix_at::mkdir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm)?;
+                                cur_fd =
+                                    unix_at::open_dir_at_cstr(cur_fd.as_raw_fd(), comp, op, &norm)?;
+                            }
+                            Err(err) => return Err(err),
                         }
-                        Err(err) => return Err(err),
                     }
+                    Ok(())
                 }
-                Ok(())
+                DirEdit::Create => {
+                    let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
+                    unix_at::mkdir_at_cstr(parent_fd.as_raw_fd(), leaf, op, &norm)
+                }
+                DirEdit::Remove => {
+                    let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
+                    remove_empty_dir_at(parent_fd.as_raw_fd(), leaf, op, &norm)
+                }
+                DirEdit::RemoveTree => {
+                    let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
+                    unix_dir::remove_tree_at_cstr(parent_fd.as_raw_fd(), leaf, &norm)
+                }
             }
-            DirEdit::Create => {
-                let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
-                unix_at::mkdir_at_cstr(parent_fd.as_raw_fd(), leaf, op, &norm)
-            }
-            DirEdit::Remove => {
-                let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
-                remove_empty_dir_at(parent_fd.as_raw_fd(), leaf, op, &norm)
-            }
-            DirEdit::RemoveTree => {
-                let parent_fd = walk_dirs(&root, parents, &self.canon_write, op, &norm)?;
-                unix_dir::remove_tree_at_cstr(parent_fd.as_raw_fd(), leaf, &norm)
-            }
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            portable::apply_dir_edit(&root, &rel, &self.canon_write, &norm, edit)
         }
     }
 
@@ -132,11 +155,19 @@ impl SandboxedFs {
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>, FsError> {
         let (norm, root, rel) = self.resolve_grant(path, false, "fs.read")?;
-        let (leaf, parents) = split_leaf(&rel, "fs.read", &norm)?;
-        let dir_fd = walk_dirs(&root, parents, &self.canon_read, "fs.read", &norm)?;
-        let file_fd =
-            unix_at::open_file_at_cstr(dir_fd.as_raw_fd(), leaf, false, "fs.read", &norm)?;
-        unix_at::read_bounded_fd(file_fd, max_bytes, &norm)
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let c_rel = to_cstrings(&rel);
+            let (leaf, parents) = split_leaf(&c_rel, "fs.read", &norm)?;
+            let dir_fd = walk_dirs(&root, parents, &self.canon_read, "fs.read", &norm)?;
+            let file_fd =
+                unix_at::open_file_at_cstr(dir_fd.as_raw_fd(), leaf, false, "fs.read", &norm)?;
+            unix_at::read_bounded_fd(file_fd, max_bytes, &norm)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            portable::read_file_bounded(&root, &rel, &self.canon_read, &norm, max_bytes)
+        }
     }
 
     /// Writes `bytes` durably without following symlinks (`openat(O_NOFOLLOW)` + `flush`
@@ -148,33 +179,49 @@ impl SandboxedFs {
         sync_parent: bool,
     ) -> Result<(), FsError> {
         let (norm, root, rel) = self.resolve_grant(path, true, "fs.write")?;
-        let (leaf, parents) = split_leaf(&rel, "fs.write", &norm)?;
-        let dir_fd = walk_dirs(&root, parents, &self.canon_write, "fs.write", &norm)?;
-        let file_fd =
-            unix_at::open_file_at_cstr(dir_fd.as_raw_fd(), leaf, true, "fs.write", &norm)?;
-        unix_at::write_sync_close_fd(file_fd, bytes, &norm)?;
-        if sync_parent {
-            unix_at::fsync_checked(dir_fd.as_raw_fd(), "fs.write.syncParent", &norm)?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let c_rel = to_cstrings(&rel);
+            let (leaf, parents) = split_leaf(&c_rel, "fs.write", &norm)?;
+            let dir_fd = walk_dirs(&root, parents, &self.canon_write, "fs.write", &norm)?;
+            let file_fd =
+                unix_at::open_file_at_cstr(dir_fd.as_raw_fd(), leaf, true, "fs.write", &norm)?;
+            unix_at::write_sync_close_fd(file_fd, bytes, &norm)?;
+            if sync_parent {
+                unix_at::fsync_checked(dir_fd.as_raw_fd(), "fs.write.syncParent", &norm)?;
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            portable::write_file_durable(&root, &rel, &self.canon_write, &norm, bytes, sync_parent)
+        }
     }
 
     /// Removes a regular file or symlink (`fs[path] <- #delete`) without following its target,
     /// returning `#notFound` if missing and `#notAFile` on a directory (`design/03-06 §6.3`).
     pub fn delete_file(&self, path: &str) -> Result<(), FsError> {
         let (norm, root, rel) = self.resolve_grant(path, true, "fs.delete")?;
-        let (leaf, parents) = split_leaf(&rel, "fs.delete", &norm)?;
-        let dir_fd = walk_dirs(&root, parents, &self.canon_write, "fs.delete", &norm)?;
-        let st = unix_at::stat_no_follow_cstr(dir_fd.as_raw_fd(), leaf, "fs.delete", &norm)?;
-        if st.kind == FileKind::Dir {
-            return Err(FsError::Io {
-                op: "fs.delete",
-                path: norm,
-                reason: IoReason::NotAFile,
-                text: "cannot delete directory with file #delete".to_owned(),
-            });
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let c_rel = to_cstrings(&rel);
+            let (leaf, parents) = split_leaf(&c_rel, "fs.delete", &norm)?;
+            let dir_fd = walk_dirs(&root, parents, &self.canon_write, "fs.delete", &norm)?;
+            let st = unix_at::stat_no_follow_cstr(dir_fd.as_raw_fd(), leaf, "fs.delete", &norm)?;
+            if st.kind == FileKind::Dir {
+                return Err(FsError::Io {
+                    op: "fs.delete",
+                    path: norm,
+                    reason: IoReason::NotAFile,
+                    text: "cannot delete directory with file #delete".to_owned(),
+                });
+            }
+            unix_at::unlink_at_cstr(dir_fd.as_raw_fd(), leaf, false, "fs.delete", &norm)
         }
-        unix_at::unlink_at_cstr(dir_fd.as_raw_fd(), leaf, false, "fs.delete", &norm)
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            portable::delete_file(&root, &rel, &self.canon_write, &norm)
+        }
     }
 
     fn resolve_grant(
@@ -182,7 +229,7 @@ impl SandboxedFs {
         raw: &str,
         write: bool,
         op: &'static str,
-    ) -> Result<(String, PathBuf, Vec<CString>), FsError> {
+    ) -> Result<(String, PathBuf, Vec<String>), FsError> {
         if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
             return Err(FsError::bad_name(
                 op,
@@ -215,17 +262,21 @@ impl SandboxedFs {
                 target: norm,
             });
         };
-        let mut c_rel = Vec::with_capacity(rel.len());
         for comp in &rel {
             validate_entry_name(comp)?;
-            if let Ok(cstr) = CString::new(comp.as_str()) {
-                c_rel.push(cstr);
-            }
         }
-        Ok((norm, root, c_rel))
+        Ok((norm, root, rel))
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn to_cstrings(rel: &[String]) -> Vec<CString> {
+    rel.iter()
+        .filter_map(|comp| CString::new(comp.as_str()).ok())
+        .collect()
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn remove_empty_dir_at(
     parent_fd: std::os::fd::RawFd,
     leaf: &CStr,
@@ -250,6 +301,7 @@ fn remove_empty_dir_at(
     unix_at::unlink_at_cstr(parent_fd, leaf, true, op, norm)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn split_leaf<'a>(
     rel: &'a [CString],
     op: &'static str,
@@ -267,7 +319,9 @@ fn split_leaf<'a>(
 fn build_pinned_grants(raw_grants: &std::collections::BTreeSet<String>) -> Vec<PinnedGrant> {
     let mut out = Vec::new();
     for g in raw_grants {
-        if let Ok(canon) = std::fs::canonicalize(g) {
+        if let Ok(host) = crate::win_path::unix_to_host_path(g)
+            && let Ok(canon) = std::fs::canonicalize(&host)
+        {
             out.push(PinnedGrant {
                 lexical: g.clone(),
                 canonical: canon,
@@ -309,6 +363,7 @@ fn strip_grant_prefix(norm: &str, grant: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn open_verified_root(
     root: &Path,
     all_canons: &[PathBuf],
@@ -327,6 +382,7 @@ fn open_verified_root(
     Ok(fd)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn walk_dirs(
     root: &Path,
     comps: &[CString],

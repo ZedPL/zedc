@@ -2,6 +2,8 @@
 //! stop protocol (`SIGTERM` + `SIGCONT` -> `CLOCK_MONOTONIC` grace -> `SIGKILL` + `waitpid`),
 //! and [`crate::ResourceFinalizerRegistry`] integration (`R5-01a/net-proc`, `design/03-06 §§6.4–6.5`).
 
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+mod portable;
 mod registry;
 mod types;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -9,17 +11,27 @@ mod unix_pipes;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod unix_proc;
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::io::Write;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::path::PathBuf;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use crate::heap::RtHeap;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use crate::iter_drop::{ResourceFinalizerRegistry, ResourceId};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use crate::port_cap::{PortCaps, PortError, grants_contain_canonical, pre_canonicalize_grants};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use crate::port_types::retry_on_eintr;
 
 pub use crate::port_cap::ProcGrant;
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub use portable::{ChildHandle, ProcHost};
 pub use registry::{ProcResourceTable, RegisteredProcHandle};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use types::map_proc_res;
 pub use types::{
     DEFAULT_STOP_GRACE_NS, DEFAULT_WARN_AFTER_NS, ExitCode, KillPolicy, OomCause, ProcError,
@@ -30,6 +42,7 @@ pub use types::{
 ///
 /// Dropping a live [`ChildHandle`] automatically runs the deterministic stop protocol
 /// and reaps the child via `waitpid` so zombies and pipe FDs never leak.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[derive(Debug)]
 pub struct ChildHandle {
     pid: i32,
@@ -41,6 +54,7 @@ pub struct ChildHandle {
     status: Option<ProcStatus>,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl ChildHandle {
     /// Returns the child's OS process ID (which also equals its isolated process group ID).
     #[must_use]
@@ -112,6 +126,7 @@ impl ChildHandle {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl Drop for ChildHandle {
     fn drop(&mut self) {
         if !self.reaped {
@@ -121,12 +136,14 @@ impl Drop for ChildHandle {
 }
 
 /// Capability-checked sandboxed process host enforcing [`PortCaps::proc_spawn`].
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[derive(Clone, Debug)]
 pub struct ProcHost {
     caps: PortCaps,
     canon_read_grants: Vec<PathBuf>,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl ProcHost {
     /// Creates a process host enforcing `caps` and pinning canonical read grants for `cwd`.
     #[must_use]
@@ -288,6 +305,7 @@ impl ProcHost {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn map_spawn_cap_err(executable: &str, err: PortError) -> ProcError {
     match err {
         PortError::PermissionDenied { capability, target } => {

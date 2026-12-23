@@ -2,33 +2,47 @@
 //! FP rounding/MXCSR isolation, SysV/AAPCS64 register-bank foreign dispatcher,
 //! and C-ABI export invocation helpers (`R7-03a/foreign-call`, `R7-03a/dag-export`).
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::c_void;
+#[cfg(unix)]
+use std::ffi::{CString, c_char, c_int};
 use std::marker::PhantomData;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::ptr::{self, NonNull};
 
 use crate::abi::{ctx_mut, slice_from_raw};
 use crate::ffi_arena::{FfiArenaLimits, encode_dag_arena};
+#[cfg(unix)]
 use crate::ffi_runtime_audit::open_and_audit_library;
+#[cfg(unix)]
 use crate::ffi_runtime_desc::candidate_library_paths;
 use crate::owned::OwnedWord;
 use crate::stack::{DEFAULT_STACK_LIMIT, RtContext};
 use crate::word::{Word, builtin_atom, tag};
 
+#[cfg(unix)]
 const RTLD_NOW: c_int = 2;
+#[cfg(unix)]
 const RTLD_LOCAL: c_int = 0;
+#[cfg(unix)]
 const FE_TONEAREST: c_int = 0;
 
-#[expect(unsafe_code, reason = "POSIX dynamic loader and C allocator symbols")]
+#[expect(unsafe_code, reason = "C allocator symbol for export arena returns")]
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut c_void;
+}
+
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "POSIX dynamic loader symbols")]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
-    fn malloc(size: usize) -> *mut c_void;
 }
 
-#[expect(unsafe_code, reason = "C99 fenv rounding mode save/restore from libm")]
-#[link(name = "m")]
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "C99 fenv rounding mode save/restore")]
+#[cfg_attr(target_os = "linux", link(name = "m"))]
 unsafe extern "C" {
     fn fegetround() -> c_int;
     fn fesetround(round: c_int) -> c_int;
@@ -50,14 +64,18 @@ pub(crate) struct DynLibHandle {
 }
 
 impl DynLibHandle {
+    #[cfg(unix)]
     pub(crate) fn open_checked(library: &str, enforce_ctor_ban: bool) -> Option<Self> {
         for cand in candidate_library_paths(library) {
             let (_guarded_file, target) = if cand.contains('/') {
                 let Some(file) = open_and_audit_library(&cand, enforce_ctor_ban) else {
                     continue;
                 };
-                let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-                (Some(file), fd_path)
+                #[cfg(target_os = "linux")]
+                let path_str = format!("/proc/self/fd/{}", file.as_raw_fd());
+                #[cfg(not(target_os = "linux"))]
+                let path_str = cand.clone();
+                (Some(file), path_str)
             } else {
                 (None, cand)
             };
@@ -65,8 +83,7 @@ impl DynLibHandle {
                 continue;
             };
             #[expect(unsafe_code, reason = "loading audited shared library via dlopen")]
-            // SAFETY: `cstr` is a valid NUL-terminated audited fd path (kept alive by
-            // `_guarded_file` across `dlopen`) or a system soname.
+            // SAFETY: `cstr` is a valid NUL-terminated audited path or system soname.
             let raw = unsafe { dlopen(cstr.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             if !raw.is_null() {
                 return Some(Self { raw });
@@ -75,6 +92,12 @@ impl DynLibHandle {
         None
     }
 
+    #[cfg(not(unix))]
+    pub(crate) fn open_checked(_library: &str, _enforce_ctor_ban: bool) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
     pub(crate) fn symbol(&self, sym: &str) -> Option<DynSym<'_>> {
         let cstr = CString::new(sym).ok()?;
         #[expect(unsafe_code, reason = "resolving C symbol via POSIX dlsym")]
@@ -85,10 +108,17 @@ impl DynLibHandle {
             _lib: PhantomData,
         })
     }
+
+    #[cfg(not(unix))]
+    pub(crate) fn symbol(&self, _sym: &str) -> Option<DynSym<'_>> {
+        let _ = self.raw;
+        None
+    }
 }
 
 impl Drop for DynLibHandle {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if !self.raw.is_null() {
             #[expect(unsafe_code, reason = "closing loaded shared library via dlclose")]
             // SAFETY: `self.raw` is uniquely owned by this handle and opened via `dlopen`.
@@ -140,6 +170,7 @@ fn call_c_fn_with_fp_guard(sym: DynSym<'_>, g: [u64; 6], f: [f64; 4], ret_prim: 
     // the calling thread's FP control state; `sym` is non-null and lifetime-bound to a live
     // `DynLibHandle` resolved via `dlsym` for a statically verified `@foreign` C signature.
     unsafe {
+        #[cfg(unix)]
         let saved_round = fegetround();
         #[cfg(target_arch = "x86_64")]
         let saved_csr = {
@@ -147,6 +178,7 @@ fn call_c_fn_with_fp_guard(sym: DynSym<'_>, g: [u64; 6], f: [f64; 4], ret_prim: 
             std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack, preserves_flags));
             csr
         };
+        #[cfg(unix)]
         let _ = fesetround(FE_TONEAREST);
         #[cfg(target_arch = "x86_64")]
         {
@@ -172,6 +204,7 @@ fn call_c_fn_with_fp_guard(sym: DynSym<'_>, g: [u64; 6], f: [f64; 4], ret_prim: 
             ),
         };
 
+        #[cfg(unix)]
         let _ = fesetround(saved_round);
         #[cfg(target_arch = "x86_64")]
         std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const saved_csr, options(nostack, preserves_flags));

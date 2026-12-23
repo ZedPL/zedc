@@ -6,11 +6,15 @@ use std::io::{Read, Write};
 
 use crate::ffi_handle::HandleId;
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use super::config::LauncherMode;
 use super::error::IsolateFailure;
 use super::ipc::{IsolateFrame, IsolateFrameKind, read_frame, write_frame};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use super::sandbox::decode_sandbox_policy_bytes;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use super::sys_linux::open_child_ipc_files;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use super::sys_sandbox::apply_child_sandbox;
 
 /// Result produced by a worker handler for one [`IsolateFrameKind::Request`].
@@ -92,6 +96,7 @@ fn serve_worker_io_dyn(
 /// Child-process entrypoint: reads `Init` policy from fd `3`, enforces kernel sandbox
 /// (`PR_SET_DUMPABLE=0`, `setrlimit`, `NO_NEW_PRIVS`, Landlock, seccomp-bpf), replies
 /// with `Handshake` [`super::SandboxReport`] on fd `4`, and runs [`serve_worker_io`].
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub fn run_child_worker_ipc_fds<F>(
     max_payload_bytes: usize,
     mut handler: F,
@@ -103,6 +108,7 @@ where
     run_child_worker_over(&mut rx, &mut tx, max_payload_bytes, &mut handler)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) fn run_child_worker_over(
     rx: &mut dyn Read,
     tx: &mut dyn Write,
@@ -112,6 +118,7 @@ pub(super) fn run_child_worker_over(
     run_child_worker_over_with(rx, tx, max_payload_bytes, handler, apply_child_sandbox)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) fn run_child_worker_over_with(
     mut rx: &mut dyn Read,
     mut tx: &mut dyn Write,

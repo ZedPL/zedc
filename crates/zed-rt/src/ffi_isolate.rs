@@ -43,7 +43,12 @@ mod sys_sandbox;
 #[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
 mod whitebox_tests;
 /// Isolated child-process host controller and worker RPC server loop.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub mod worker;
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+#[path = "ffi_isolate/worker_fallback.rs"]
+pub mod worker;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod worker_launch;
 
 pub use config::{

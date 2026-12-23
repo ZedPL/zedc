@@ -177,7 +177,8 @@ pub(crate) fn std_file_exists(
     path: &str,
 ) -> Result<bool, PortError> {
     let norm = caps.check_read_path(path)?;
-    match std::fs::canonicalize(&norm) {
+    let host_path = crate::win_path::unix_to_host_path(&norm)?;
+    match std::fs::canonicalize(&host_path) {
         Ok(canon) => Ok(crate::port_cap::grants_contain_canonical(
             canon_read_grants,
             &canon,
@@ -193,7 +194,8 @@ pub(crate) fn std_file_list(
     path: &str,
 ) -> Result<Vec<String>, PortError> {
     let norm = caps.check_read_path(path)?;
-    let canon = std::fs::canonicalize(&norm).map_err(|err| {
+    let host_path = crate::win_path::unix_to_host_path(&norm)?;
+    let canon = std::fs::canonicalize(&host_path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             PortError::NotFound { path: norm.clone() }
         } else {

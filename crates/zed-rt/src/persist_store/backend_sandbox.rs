@@ -136,9 +136,11 @@ impl SandboxedStoreDir {
         if has_symlinked_store_artifact(&entries) {
             return Err(StoreOpenCapError::PermissionDenied);
         }
-        let canon_dir = match fs::canonicalize(&norm) {
+        let host_norm = crate::win_path::unix_to_host_path(&norm)
+            .map_err(|_| StoreOpenCapError::PermissionDenied)?;
+        let canon_dir = match fs::canonicalize(&host_norm) {
             Ok(p) => p,
-            Err(e) => return Err(io_cap_err("canonicalize_store_dir", Path::new(&norm), &e)),
+            Err(e) => return Err(io_cap_err("canonicalize_store_dir", &host_norm, &e)),
         };
         if !grants_contain_canonical(&effective_roots, &canon_dir) {
             return Err(StoreOpenCapError::PermissionDenied);
@@ -243,7 +245,9 @@ fn ensure_grant_root_dir(
     grant: &str,
     pinned_write_roots: &[PathBuf],
 ) -> Result<(), StoreOpenCapError> {
-    match fs::symlink_metadata(grant) {
+    let host_grant = crate::win_path::unix_to_host_path(grant)
+        .map_err(|_| StoreOpenCapError::PermissionDenied)?;
+    match fs::symlink_metadata(&host_grant) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(StoreOpenCapError::PermissionDenied);
@@ -262,7 +266,7 @@ fn ensure_grant_root_dir(
                 .map_err(|_| StoreOpenCapError::PermissionDenied)?;
             fs::create_dir(&target).map_err(|err| io_cap_err("create_grant_root", &target, &err))
         }
-        Err(e) => Err(io_cap_err("stat_grant_root", Path::new(grant), &e)),
+        Err(e) => Err(io_cap_err("stat_grant_root", &host_grant, &e)),
     }
 }
 

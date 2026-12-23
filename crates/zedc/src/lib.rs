@@ -417,7 +417,17 @@ pub(crate) const fn syntax_mode_flag(_dot_assign: bool) -> SyntaxMode {
 
 /// Runs the `zedc` CLI entrypoint against `std::env::args_os()`.
 pub fn run_cli() -> ExitCode {
-    let (result, wants_json) = repl::cli::dispatch();
+    run_cli_from_args(std::env::args_os())
+}
+
+/// Runs the `zedc` CLI entrypoint against an explicit argument vector
+/// (shared by the `zedc`, `zedi`, and `zedsh` binaries).
+pub fn run_cli_from_args<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let (result, wants_json) = repl::cli::dispatch_from(args);
     match result {
         Ok(out) => {
             if !out.is_empty() {

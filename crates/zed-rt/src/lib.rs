@@ -245,6 +245,7 @@ mod wavefront_affine;
 mod wavefront_grid;
 mod wavefront_stencil;
 mod wavefront_tile;
+pub mod win_path;
 pub mod word;
 pub mod word_cmp;
 mod word_cmp_key;
@@ -483,6 +484,10 @@ pub use user_grammar_rt::{
     serialize_bytes as rt_grammar_serialize_bytes, serialize_text as rt_grammar_serialize_text,
 };
 pub use wavefront::*;
+pub use win_path::{
+    host_path_to_unix, is_valid_win32_component, is_win32_reserved_device_name, unix_to_host_path,
+    unix_to_win32_path, win32_to_unix_path,
+};
 pub use word::{CANON_NAN_BITS, SMALL_INLINE_CAP, Word, builtin_atom, tag};
 pub use zset::{
     AltNeu, AltNeuInput, CanonF64, FloatFoldPolicy, ZArrangement, ZBatch, ZEntry, ZFloatTree,

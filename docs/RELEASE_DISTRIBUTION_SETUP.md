@@ -1,0 +1,86 @@
+# ZedPL Multi-Channel Release, Code Signing & Distribution Setup Guide
+
+This document enumerates every external account, repository, signing certificate, and GitHub Actions secret required to run the single-action unified release pipeline ([`.github/workflows/release-v0.0.1.yml`](../.github/workflows/release-v0.0.1.yml)), which ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (interpreter/JIT/REPL), and **`zedsh`** (shell) under package **`zedpl`** across all 15 channels strictly after all Cross-OS × Cross-ISA (native + QEMU + WASI) tests pass.
+
+---
+
+## 1. Code Signing & Notarization Secrets (Fail-Closed on Real Releases)
+
+Dry-run dispatches (`workflow_dispatch` with `dry_run: true`) run without signing secrets. Real `v*` tag releases **require** macOS and Windows signing secrets so users never hit Gatekeeper or SmartScreen blocks.
+
+### A. macOS Developer ID Signing & Apple Notarization (`org.zedpl.*`)
+*(Requires an Apple Developer Program membership, $99/year, and your Mac for the one-time `.p12` export.)*
+
+1. **Create a "Developer ID Application" certificate:**
+   - Sign in at <https://developer.apple.com/account/resources/certificates/add> → choose **Developer ID Application** → upload a CSR generated in **Keychain Access → Certificate Assistant → Request a Certificate from a Certificate Authority** on your Mac.
+   - Download the `.cer`, double-click to install it into your Mac's `login` Keychain.
+2. **Export the `.p12` bundle on your Mac:**
+   - Open **Keychain Access → My Certificates**, right-click `Developer ID Application: <Your Name / Org> (<TEAM_ID>)` → **Export…** → save as `zedpl_dev_id.p12` with a strong export password.
+   - Base64-encode on your Mac:
+     ```bash
+     base64 -i zedpl_dev_id.p12 | pbcopy
+     ```
+3. **Create an App-Specific Password for `notarytool`:**
+   - Go to <https://account.apple.com/> → **Sign-In and Security → App-Specific Passwords** → generate one labeled `ZedPL GitHub Notarization`.
+4. **Add these 6 GitHub Secrets** in `ZedPL/zedc` → **Settings → Secrets and variables → Actions**:
+   - `APPLE_DEVELOPER_CERT_P12` — base64 string from step 2
+   - `APPLE_DEVELOPER_CERT_PASSWORD` — `.p12` export password
+   - `APPLE_DEVELOPER_IDENTITY` — exact string, e.g. `Developer ID Application: Luke Hutchison (ABCDE12345)`
+   - `APPLE_ID` — your Apple ID email
+   - `APPLE_TEAM_ID` — 10-character Apple Developer Team ID
+   - `APPLE_APP_SPECIFIC_PASSWORD` — password from step 3
+
+### B. Windows Authenticode Code Signing
+Choose ONE of:
+- **Option 1 (Recommended for OSS — Free):** Apply for **SignPath.io Foundation** (<https://signpath.org/>) or use **Azure Trusted Signing** (~$10/mo, zero hardware token).
+- **Option 2 (PFX Certificate — already wired in workflow):** Export your Authenticode `.pfx` as base64 and add these 2 GitHub Secrets in `ZedPL/zedc`:
+  - `WINDOWS_CERT_PFX` — base64-encoded `.pfx` certificate
+  - `WINDOWS_CERT_PASSWORD` — `.pfx` password
+
+---
+
+## 2. Companion GitHub Repositories (under `ZedPL` org) + `CHANNEL_BOT_PAT`
+
+Create these empty public GitHub repos under `https://github.com/ZedPL/`:
+1. `ZedPL/homebrew-tap` (receives `Formula/zedpl.rb` → `brew install zedpl/tap/zedpl`)
+2. `ZedPL/scoop-bucket` (receives `bucket/zedpl.json` → `scoop bucket add zedpl https://github.com/ZedPL/scoop-bucket && scoop install zedpl`)
+3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@v0.0.1`)
+4. *(Optional)* `ZedPL/asdf-zedpl` (copy `packaging/mise-asdf/` → `mise use asdf:ZedPL/asdf-zedpl`)
+
+Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedlanguage.github.io`, and save it as secret:
+- `CHANNEL_BOT_PAT`
+
+*(GitHub Releases, GHCR `ghcr.io/zedpl/zedpl`, SLSA provenance, and `flake.nix` require **zero** extra secrets — they use `GITHUB_TOKEN` automatically!)*
+
+---
+
+## 3. External Package Registry Accounts & Secrets
+
+Every external publisher below skips cleanly if its secret is unset, so you can enable them incrementally or all at once:
+
+| Channel | Account / Setup Steps | GitHub Secret(s) in `ZedPL/zedc` |
+| --- | --- | --- |
+| **WinGet (`ZedPL.Zed`)** | Fork `microsoft/winget-pkgs` under your GitHub account; create a PAT with `public_repo` scope. | `WINGET_TOKEN` |
+| **Arch AUR (`zedpl-bin`)** | Create account at <https://aur.archlinux.org/>, generate a dedicated Ed25519 SSH key (`ssh-keygen -t ed25519 -f aur_key -N ""`), paste `aur_key.pub` into AUR account settings, and create the initial empty `zedpl-bin` repo (`git clone ssh://aur@aur.archlinux.org/zedpl-bin.git`). | `AUR_SSH_PRIVATE_KEY` (contents of `aur_key`) |
+| **Fedora COPR (`zedpl/zedpl`)** | Create a Fedora Account at <https://accounts.fedoraproject.org/>, sign in at <https://copr.fedorainfracloud.org/>, create project `zedpl` (enable Fedora + EPEL x86_64/aarch64 chroots), and copy your API token block from <https://copr.fedorainfracloud.org/api/>. | `COPR_CONFIG` (full `~/.config/copr` block), optional `COPR_PROJECT` (defaults to `zedpl/zedpl`) |
+| **npm (`@zedpl/cli`)** | Create npm account + `@zedpl` organization at <https://www.npmjs.com/>; create a Granular Access Token with publish rights for `@zedpl/*` (or enable OIDC Trusted Publishing on npm). | `NPM_TOKEN` |
+| **PyPI (`zedpl`)** | Create PyPI account at <https://pypi.org/>; under **Your Account → Publishing → Add a new pending publisher**, add GitHub owner `ZedPL`, repo `zedc`, workflow `release-v0.0.1.yml` (passwordless OIDC!), then set secret `PYPI_ENABLED=true` (or provide `PYPI_API_TOKEN`). | `PYPI_ENABLED` (`true`) or `PYPI_API_TOKEN` |
+| **Chocolatey (`zedpl`)** | Create account at <https://community.chocolatey.org/> and copy your API key. | `CHOCO_API_KEY` |
+| **VS Code Marketplace** | Sign in to Azure DevOps / Visual Studio Marketplace under publisher `zedpl`. To unpublish old `0.1` first: `npx @vscode/vsce unpublish zedpl.zed-language-server@0.1.0`. Enable OIDC Trusted Publishing or create a Marketplace PAT. | `VSCE_PAT` (optional if OIDC configured) |
+| **Open VSX Registry** | Sign in at <https://open-vsx.org/>, claim namespace `zedpl`, and generate an access token. | `OVSX_PAT` |
+
+---
+
+## 4. Dry-Run Testing & Cutting Your First Release (`v0.0.1`)
+
+1. **Test everything safely with zero external publishing:**
+   Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = v0.0.1`. This verifies all 6 native OS×ISA runners, QEMU `aarch64` + `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end.
+2. **Unpublish old VS Code `0.1` (one-time before cutting `v0.0.1`):**
+   ```bash
+   npx --yes @vscode/vsce@latest unpublish zedpl.zed-language-server@0.1.0 --pat "$VSCE_PAT"
+   ```
+3. **Cut the real release (single action pushes ALL 15 channels after every test passes):**
+   ```bash
+   git tag -a v0.0.1 -m "Zed v0.0.1"
+   git push origin v0.0.1
+   ```

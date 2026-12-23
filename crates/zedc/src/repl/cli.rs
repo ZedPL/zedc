@@ -9,13 +9,21 @@ use crate::{Cli, Command, ToolingCommand, command_wants_json, normalize_top_leve
 use anyhow::Result;
 use clap::{Args, CommandFactory, FromArgMatches};
 
-pub(crate) fn dispatch() -> (Result<String>, bool) {
+pub(crate) fn dispatch_from<I, T>(args: I) -> (Result<String>, bool)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let mut json = false;
-    let result = execute(&mut json);
+    let result = execute_from(args, &mut json);
     (result, json)
 }
 
-fn execute(json: &mut bool) -> Result<String> {
+fn execute_from<I, T>(args: I, json: &mut bool) -> Result<String>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let command = Cli::command()
         .subcommand(super::ReplArgs::augment_args(
             clap::Command::new("repl").about("Evaluate an incremental JIT session"),
@@ -38,7 +46,9 @@ fn execute(json: &mut bool) -> Result<String> {
         .mut_subcommand("query", |c| {
             AstMatchQueryOptions::augment_args(c).mut_arg("file", |a| a.required(false))
         });
-    let matches = command.get_matches_from(normalize_top_level_format_args(std::env::args_os()));
+    let matches = command.get_matches_from(normalize_top_level_format_args(
+        args.into_iter().map(Into::into),
+    ));
     if let Some(args) = matches.subcommand_matches("repl") {
         let opts: super::ReplArgs = parsed(args);
         *json = opts.json;

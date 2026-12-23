@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+// Zero-dependency PEP 427 native binary wheel builder for PyPI (`uv tool install zedpl` / `pipx install zedpl`).
+// Produces 6 platform wheels shipping zedc, zedi, and zedsh native executables directly in zedpl.data/scripts/.
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+
+const [versionArg, binariesRoot, outDir] = process.argv.slice(2);
+if (!versionArg || !binariesRoot || !outDir) {
+  console.error("Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR>");
+  process.exit(2);
+}
+
+const version = versionArg.replace(/^v/, "");
+const WHEELS = [
+  { dir: "x86_64-linux", tag: "manylinux_2_17_x86_64.manylinux2014_x86_64", ext: "" },
+  { dir: "aarch64-linux", tag: "manylinux_2_17_aarch64.manylinux2014_aarch64", ext: "" },
+  { dir: "x86_64-macos", tag: "macosx_11_0_x86_64", ext: "" },
+  { dir: "aarch64-macos", tag: "macosx_11_0_arm64", ext: "" },
+  { dir: "x86_64-windows", tag: "win_amd64", ext: ".exe" },
+  { dir: "aarch64-windows", tag: "win_arm64", ext: ".exe" },
+];
+
+const CRC_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  CRC_TABLE[i] = c >>> 0;
+}
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function sha256B64Url(buf) {
+  return crypto.createHash("sha256").update(buf).digest("base64url");
+}
+
+function makeZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data, mode } of entries) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const crc = crc32(data);
+    const deflated = zlib.deflateRawSync(data, { level: 9 });
+    const useDeflate = deflated.length < data.length;
+    const method = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflated : data;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0x5421, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(data.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+    localParts.push(lfh, nameBuf, payload);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE((3 << 8) | 20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(method, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0x5421, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(payload.length, 20);
+    cdh.writeUInt32LE(data.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE((mode << 16) >>> 0, 38);
+    cdh.writeUInt32LE(offset, 42);
+    centralParts.push(cdh, nameBuf);
+
+    offset += lfh.length + nameBuf.length + payload.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+fs.mkdirSync(outDir, { recursive: true });
+const distInfo = `zedpl-${version}.dist-info`;
+const dataScripts = `zedpl-${version}.data/scripts`;
+
+const metadata = Buffer.from(
+  [
+    "Metadata-Version: 2.1",
+    "Name: zedpl",
+    `Version: ${version}`,
+    "Summary: Zed programming language toolchain (zedc compiler, zedi interpreter/JIT, zedsh shell)",
+    "Home-page: https://zedpl.org/",
+    "License: MIT",
+    "Project-URL: Source, https://github.com/ZedPL/zedc",
+    "Requires-Python: >=3.8",
+    "",
+    "Official native binary distribution of the Zed programming language toolchain (`zedc`, `zedi`, `zedsh`).",
+    "",
+  ].join("\n"),
+  "utf8",
+);
+
+const initPy = Buffer.from(
+  `"""ZedPL toolchain package (ships native zedc, zedi, and zedsh binaries)."""\n__version__ = "${version}"\n`,
+  "utf8",
+);
+
+for (const w of WHEELS) {
+  const tags = w.tag.split(".").map((t) => `Tag: py3-none-${t}`);
+  const wheelMeta = Buffer.from(
+    ["Wheel-Version: 1.0", "Generator: zedpl-build-wheels", "Root-Is-Purelib: false", ...tags, ""].join("\n"),
+    "utf8",
+  );
+  const entries = [
+    { name: "zedpl/__init__.py", data: initPy, mode: 0o100644 },
+    { name: `${distInfo}/METADATA`, data: metadata, mode: 0o100644 },
+    { name: `${distInfo}/WHEEL`, data: wheelMeta, mode: 0o100644 },
+  ];
+  for (const bin of ["zedc", "zedi", "zedsh"]) {
+    const src = path.join(binariesRoot, w.dir, "bin", `${bin}${w.ext}`);
+    entries.push({
+      name: `${dataScripts}/${bin}${w.ext}`,
+      data: fs.readFileSync(src),
+      mode: 0o100755,
+    });
+  }
+  const recordLines = entries.map((e) => `${e.name},sha256=${sha256B64Url(e.data)},${e.data.length}`);
+  const recordPath = `${distInfo}/RECORD`;
+  recordLines.push(`${recordPath},,`);
+  entries.push({
+    name: recordPath,
+    data: Buffer.from(recordLines.join("\n") + "\n", "utf8"),
+    mode: 0o100644,
+  });
+
+  const whlName = `zedpl-${version}-py3-none-${w.tag}.whl`;
+  fs.writeFileSync(path.join(outDir, whlName), makeZip(entries));
+  console.log(`Built ${whlName}`);
+}

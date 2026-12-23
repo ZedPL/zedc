@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -304,9 +304,10 @@ pub(crate) fn resolve_write_target(
         capability: "fs.write",
         target: norm.to_owned(),
     };
-    match std::fs::symlink_metadata(norm) {
+    let host_path = crate::win_path::unix_to_host_path(norm)?;
+    match std::fs::symlink_metadata(&host_path) {
         Ok(meta) => {
-            let canon = std::fs::canonicalize(norm).map_err(|err| {
+            let canon = std::fs::canonicalize(&host_path).map_err(|err| {
                 if meta.file_type().is_symlink() {
                     denied()
                 } else {
@@ -319,9 +320,8 @@ pub(crate) fn resolve_write_target(
             Ok(canon)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let path = Path::new(norm);
-            let name = path.file_name().ok_or_else(denied)?;
-            let canon_parent = std::fs::canonicalize(narrow::parent_or_dot(path))
+            let name = host_path.file_name().ok_or_else(denied)?;
+            let canon_parent = std::fs::canonicalize(narrow::parent_or_dot(&host_path))
                 .map_err(|e| map_os_io("fs.write", norm, &e))?;
             let candidate = canon_parent.join(name);
             if !narrow::grants_allow_write_target(cached_grants, &candidate) {
@@ -471,6 +471,13 @@ pub(crate) fn read_linux_boottime_ns() -> Option<u64> {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) fn read_linux_monotonic_ns() -> Option<u64> {
     read_linux_clock_ns(CLOCK_MONOTONIC)
+}
+
+/// Non-Linux fallback returning `None` (callers use `std::time::Instant`).
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+#[allow(dead_code, reason = "cross-platform API parity with 64-bit Linux")]
+pub(crate) fn read_linux_monotonic_ns() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

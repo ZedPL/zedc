@@ -165,8 +165,9 @@ impl RtPortHost for StdPortHost {
         max_bytes: Option<usize>,
     ) -> Result<Vec<u8>, PortError> {
         let norm = self.caps.check_read_path(path)?;
+        let host_path = crate::win_path::unix_to_host_path(&norm)?;
         let canon =
-            std::fs::canonicalize(&norm).map_err(|err| map_os_io("fs.read", &norm, &err))?;
+            std::fs::canonicalize(&host_path).map_err(|err| map_os_io("fs.read", &norm, &err))?;
         if !grants_contain_canonical(&self.canon_read_grants, &canon) {
             return Err(PortError::PermissionDenied {
                 capability: "fs.read",

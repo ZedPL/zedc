@@ -33,12 +33,12 @@ pub(super) fn parent_or_dot(p: &Path) -> &Path {
 }
 
 fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(grant) {
+    let host = crate::win_path::unix_to_host_path(grant).ok()?;
+    if let Ok(canon) = std::fs::canonicalize(&host) {
         return Some(canon);
     }
-    let p = Path::new(grant);
-    let name = p.file_name()?;
-    Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
+    let name = host.file_name()?;
+    Some(std::fs::canonicalize(parent_or_dot(&host)).ok()?.join(name))
 }
 
 /// Checks `resolved` exclusively against startup-pinned canonical grant roots.

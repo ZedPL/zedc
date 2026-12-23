@@ -5,6 +5,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -12,11 +13,16 @@ use crate::ffi_isolate::SandboxEnforcement;
 use crate::ffi_isolate::{IsolateConfig, LauncherMode};
 use crate::ffi_runtime_desc::{candidate_library_paths, logical_library_token};
 
+#[cfg(target_os = "linux")]
 const O_CLOEXEC: i32 = 0x8_0000;
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_NOFOLLOW: i32 = 0x8000;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0x2_0000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_CLOEXEC: i32 = 0x100_0000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0x0100;
 
 const SHT_INIT_ARRAY: u32 = 14;
 const SHT_PREINIT_ARRAY: u32 = 16;
@@ -27,11 +33,19 @@ const DT_PREINIT_ARRAYSZ: i64 = 33;
 /// Opens `path` as a regular file without following symlinks (`O_NOFOLLOW | O_CLOEXEC`),
 /// returning `None` for symlinks, directories, or unreadable paths.
 pub(crate) fn open_regular_nofollow(path: &str) -> Option<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
-        .open(path)
-        .ok()?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NOFOLLOW | O_CLOEXEC);
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let file = opts.open(path).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
 }
 

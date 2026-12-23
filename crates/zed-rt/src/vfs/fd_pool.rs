@@ -6,8 +6,12 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufWriter, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as WindowsFileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -18,7 +22,7 @@ use super::error::VfsError;
 const SPILL_BUF_CAPACITY: usize = 16 * 1024;
 #[cfg(target_os = "linux")]
 const O_NONBLOCK_FLAG: i32 = 0o4000;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const O_NONBLOCK_FLAG: i32 = 0x0004;
 type SpillSink<'a> = &'a mut (dyn FnMut(&[u8]) -> Result<(), VfsError> + 'a);
 type SpillProducer<'a> = dyn FnMut(SpillSink<'_>) -> Result<(), VfsError> + 'a;
@@ -73,11 +77,11 @@ impl TrackedFd {
         max_open_fds: u64,
     ) -> Result<Arc<Self>, VfsError> {
         tracker.try_reserve_fd(max_open_fds)?;
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK_FLAG)
-            .open(path)
-        {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(O_NONBLOCK_FLAG);
+        let file = match opts.open(path) {
             Ok(f) => f,
             Err(err) => {
                 tracker.rollback_fd_reservation();
@@ -106,10 +110,20 @@ impl TrackedFd {
         h.update(b"zed.vfs.fd.v1");
         h.update(path.to_string_lossy().as_bytes());
         h.update(&len.to_le_bytes());
-        h.update(&meta.dev().to_le_bytes());
-        h.update(&meta.ino().to_le_bytes());
-        h.update(&meta.mtime().to_le_bytes());
-        h.update(&meta.mtime_nsec().to_le_bytes());
+        #[cfg(unix)]
+        {
+            h.update(&meta.dev().to_le_bytes());
+            h.update(&meta.ino().to_le_bytes());
+            h.update(&meta.mtime().to_le_bytes());
+            h.update(&meta.mtime_nsec().to_le_bytes());
+        }
+        #[cfg(not(unix))]
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            h.update(&dur.as_secs().to_le_bytes());
+            h.update(&dur.subsec_nanos().to_le_bytes());
+        }
         Arc::new(Self {
             file: RwLock::new(Some(file)),
             closed: AtomicBool::new(false),
@@ -185,7 +199,7 @@ impl TrackedFd {
         };
         let mut total = 0usize;
         while !dst.is_empty() {
-            let n = file.read_at(dst, pos).map_err(VfsError::from_io)?;
+            let n = file_read_at(file, dst, pos).map_err(VfsError::from_io)?;
             if n == 0 {
                 break;
             }
@@ -375,7 +389,7 @@ impl TrackedSpillFd {
         };
         let mut total = 0usize;
         while !dst.is_empty() {
-            let n = file.read_at(dst, pos).map_err(VfsError::from_io)?;
+            let n = file_read_at(file, dst, pos).map_err(VfsError::from_io)?;
             if n == 0 {
                 break;
             }
@@ -393,6 +407,17 @@ impl Drop for TrackedSpillFd {
     }
 }
 
+fn file_read_at(file: &File, dst: &mut [u8], pos: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        file.read_at(dst, pos)
+    }
+    #[cfg(windows)]
+    {
+        file.seek_read(dst, pos)
+    }
+}
+
 fn verify_confined_file(file: &File, root_canon: &Path, path: &Path) -> Result<Metadata, VfsError> {
     let meta = file.metadata().map_err(VfsError::from_io)?;
     if !meta.file_type().is_file() {
@@ -401,8 +426,13 @@ fn verify_confined_file(file: &File, root_canon: &Path, path: &Path) -> Result<M
             reason: "not a regular file".to_owned(),
         });
     }
-    let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let resolved = std::fs::read_link(&fd_link).map_err(VfsError::from_io)?;
+    #[cfg(target_os = "linux")]
+    let resolved = {
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        std::fs::read_link(&fd_link).map_err(VfsError::from_io)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let resolved = std::fs::canonicalize(path).map_err(VfsError::from_io)?;
     if !resolved.starts_with(root_canon) {
         return Err(VfsError::UnsafePath {
             path: path.display().to_string(),
@@ -415,13 +445,11 @@ fn verify_confined_file(file: &File, root_canon: &Path, path: &Path) -> Result<M
 fn create_spill_file(cap: &TempDirCap) -> Result<(File, PathBuf), VfsError> {
     for attempt in 0..8 {
         let spill_path = cap.next_spill_path();
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&spill_path)
-        {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&spill_path) {
             Ok(f) => return Ok((f, spill_path)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {}
             Err(err) => return Err(VfsError::from_io(err)),
