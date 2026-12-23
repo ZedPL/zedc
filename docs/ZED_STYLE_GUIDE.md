@@ -1,12 +1,14 @@
-# Zed Canonical Style Guide
+# Zed Canonical Style Guide (`zedpl`)
 
 > **Purpose:** Authoritative guidelines for writing clean, elegant, idiomatic **Zed** code
-> (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`, `<= 500` LOC/file,
-> `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and prompt
-> `zed-style-guide` by `zedc mcp`.
+> across Zed **packages** (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`,
+> `<= 500` LOC/file, `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and
+> prompt `zed-style-guide` by `zedc mcp` (3-binary `zedpl` suite: `zedc`, `zedi` "Jedi",
+> `zedsh`).
 > **Companion References:** Normative PEG grammar (`zed://grammar/full`,
 > [`zed/grammar/`](../zed/grammar/)), full CLI switches (`zed://docs/cli-reference`,
-> [`docs/CLI_REFERENCE.md`](./CLI_REFERENCE.md)), ZedDoc standard
+> [`docs/CLI_REFERENCE.md`](./CLI_REFERENCE.md)), tooling sync (`zed://docs/tooling-sync`),
+> ZedDoc standard
 > ([`06-01 §1.2`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)),
 > and language chapters ([`design/`](../design/README.md)).
 
@@ -201,11 +203,13 @@ main() -> int | #badFrame {
    only `true`, use `m.contains(k)` or `Set(K)` instead of `m.get(k) else #notFound ->
    @sentinel false` *(note: if a `Map(K, bool)` stores both `true` and `false`, `.contains(k)`
    is NOT equivalent)*. When an API boundary genuinely needs an in-band sentinel — including
+   parenthesized `@sentinel (-1)` / `@sentinel (a + b)`, double-ended conditionals (`if i < 0
+   then @sentinel -1 else @sentinel MAX` or `@sentinel if i < 0 then -1 else MAX`), or
    same-domain fallback chains (`try_a() else #err -> @sentinel try_b()`) — mark it explicitly
-   with `@sentinel`. When rewriting a failure atom to a disjoint domain atom (`else #notFound
-   -> #userNotFound`), omit `@sentinel` (`W_REDUNDANT_SENTINEL`). Using `@sentinel` outside an
-   `else` failure arm or degenerate identity-unwrap `match` failure arm is an error
-   (`E_MISPLACED_SENTINEL`).
+   with `@sentinel` (`OutcomeDisjointRestitution` preserves `RC == 1` reuse on disjoint arms).
+   When rewriting a failure atom to a disjoint domain atom (`else #notFound -> #userNotFound`),
+   omit `@sentinel` (`W_REDUNDANT_SENTINEL`). Using `@sentinel` outside an `else` failure arm
+   or degenerate identity-unwrap `match` failure arm is an error (`E_MISPLACED_SENTINEL`).
 3. **Single explicit `else` clause:** Handle failures with `else #atom -> val`,
    `else #a -> v1, #b -> v2`, or `else { #a -> v1, #b -> v2 }`. Never write bare `e else v`
    (`E_SYN_BARE_ELSE`), never chain `else ... else ...` (`E_SYNTAX_CHAINED_ELSE`), and never
@@ -258,10 +262,13 @@ main() -> int | #zeroDivisor | #userNotFound {
    - Guard `.pop()` with `while stk.len > 0` or `if stk.len > 0 { (stk', top) = stk.pop(); }`
      (statically total, `RC == 1`; hoist struct-field stacks to a local `stk = st.stk;` first
      and never wrap `.pop()` in a 1-line helper across a `while stk.len > 0` loop).
-   - Guard `s.byte_at(i)` / `s.char_at(i)` with `while i < s.len;` (or `i >= 0 && i < s.byte_len`) so `s.byte_at(i)` and `s.char_at(i)` are **statically total** (`int[0..=255]` / `char`, zero `#outOfBounds` and zero `else`/`@sentinel` needed); guard `m.get(k)` with `if m.contains(k)`,
-     `a div d` / `a mod d` with `d: int[1..]` or `if d > 0` (preserving `int[0..<d]` intervals!),
-     and `shl`/`shr` shift counts with `int[0..]` (bind differences like `rem = a - b;` BEFORE
-     `if rem > 0` so narrowing tracks `rem` directly).
+   - Guard `s.byte_at(i)` / `s.char_at(i)` with `while i < s.len;` (or `i >= 0 && i < s.byte_len`)
+     or index constant literals with bounded domains (`"0123456789abcdef".char_at(n)` for
+     `n: int[0..=15]`) so `s.byte_at(i) : int[0..=255]` and `s.char_at(i) : Utf8String` are
+     **statically total** (zero `#outOfBounds`, zero `else`/`@sentinel`); guard `m.get(k)` with
+     `if m.contains(k)`, `a div d` / `a mod d` with `d: int[1..]` or `if d > 0` (preserving
+     `int[0..<d]` intervals!), and `shl`/`shr` shift counts with `int[0..]` (bind differences
+     like `rem = a - b;` BEFORE `if rem > 0` so narrowing tracks `rem` directly).
    - Never mask real indexing bugs behind silent `else #outOfBounds -> 0` swallowers; use
      cursor-indexed loops (`initial head = 0; while head < q.len;`) for total `O(n)` BFS queues.
 3. **Use prelude bounded helpers:** Use `from_codepoint`, constant `.char_at(n)`, and
@@ -369,8 +376,8 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 | **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded R/F/L coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover`, `llvm-cov` |
 | **`<= O(n log n)` PMU** | `1x -> 8x` hardware-PMU scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
 | **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[sym]` links; backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
-| **Capabilities & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, `with taint(...)` + `@sanitizer` on untrusted input, `@cryptosafe(#secret)` on secret crypto. | `zedc ports`, `zedc diff` |
-| **Structural AST Audits** | Run whole-codebase typed AST & signature audits (e.g. `RC == 2` `.set`, silent sentinels) via `zedc query --ast-match` / `--sig-match` or MCP `lsp_ast_match` (`zed/astSearch`). | `zedc query --ast-match`, `lsp_ast_match` |
+| **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, strictly Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), `with taint(...)` + `@sanitizer` on untrusted input, `@cryptosafe(#secret)` on secret crypto. | `zedc ports`, `zedc diff` |
+| **Structural AST & Trust Audits** | Run whole-package typed AST & signature audits via `zedc query --ast-match` / MCP `lsp_ast_match`, plus `zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, and `zedc opt-audit`. | `zedc query --ast-match`, `zedc proof --audit`, `zedc opt-audit` |
 
 See the normative docstring specification in
 [`design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)
@@ -398,4 +405,4 @@ workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
 | Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
 
-> **Parallel Verification & Profiling:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`) and `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`.
+> **Parallel Verification, RP-DAG LSP & Profiling:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`) and `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher (static inputs, unchanged dynamic inputs reused in `O(1)`, changed dynamic inputs seeding minimal dirty-cone recomputation with `.zedi` early cutoff).

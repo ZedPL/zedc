@@ -1,11 +1,20 @@
-# `zedc` Command-Line Reference
+# `zedc`, `zedi`, & `zedsh` Command-Line Reference (`zedpl`)
 
-Authoritative reference for every global switch, subcommand, subcommand flag, shorthand, and environment variable supported by the Zed compiler CLI (`zedc`).
+Authoritative reference for the 3-binary **`zedpl`** suite — **`zedc`** (compiler/LSP/MCP), **`zedi`** (*"Jedi"* — standalone interpreter/JIT script runner/REPL), and **`zedsh`** (interactive & scripting shell) — covering every global switch, subcommand, flag, shorthand, portable path rule, and environment variable.
 
-- **Related specifications:** [`design/06-01 §1.1`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes) · [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) · [`docs/README.md`](./README.md)
+- **Related specifications:** [`design/06-01 §1.1`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes) · [`design/06-05`](../design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md) · [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) · [`docs/README.md`](./README.md)
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
+- **Portable Unix-structured paths on Windows:** All Zed path arguments and runtime port paths use Unix `/` separators (`/c/work/app.zed` ↔ `\\?\C:\work\app.zed`, `//server/share/a.zed` ↔ `\\?\UNC\server\share\a.zed`, relative `a/b` ↔ `a\b`; `zed/selfhost/rt/win_path.zed`). Raw `\`, `..` traversal, forbidden Win32 characters, trailing `.`/space, and DOS device names (`CON`, `NUL`, `COM0..9`, `LPT0..9`) fail closed with `#invalidPath`.
 - **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
 - **Internal FFI isolation worker flag:** `zedc --zed-isolate-worker` (`crates/zedc/src/main.rs`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls and is not intended for direct user invocation.
+
+### The 3-Binary `zedpl` Suite
+
+| Binary | Role | Typical Invocations |
+| --- | --- | --- |
+| **`zedc`** | Full compiler, verifier, formatter, test/PMU runner, LSP server, and MCP `2024-11-05` server | `zedc build`, `zedc check`, `zedc run`, `zedc test`, `zedc cover`, `zedc lsp`, `zedc mcp` |
+| **`zedi`** (*"Jedi"*) | Standalone interpreter, JIT script runner, and interactive REPL (`crates/zedc/src/bin/zedi.rs`) | `zedi` (REPL), `zedi -e '<expr>'`, `zedi [--interp] <script.zed> [args...]`, `zedi -` (stdin); flags: `-e`/`--eval`, `--interp`, `--batch`, `--json`, `-h`, `-V` |
+| **`zedsh`** | Interactive and scripting shell (`crates/zedc/src/bin/zedsh.rs`) | `zedsh` (interactive), `zedsh -c '<code...>'`, `zedsh <script.zed> [args...]`; flags: `-c`, `-i`, `-l`/`--login`, `--interp`, `--json`, `-h`, `-V` |
 
 ---
 
@@ -36,7 +45,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | --- | --- |
 | **Core build, run & check** | [`run`](#31-zedc-run), [`build`](#32-zedc-build), [`check`](#33-zedc-check), [`fmt`](#34-zedc-fmt), [`pin`](#35-zedc-pin) |
 | **Testing, benchmarking & replay** | [`test`](#41-zedc-test), [`bench`](#42-zedc-bench), [`trace`](#43-zedc-trace), [`replay`](#44-zedc-replay), [`cover`](#45-zedc-cover), [`live-debug`](#46-zedc-live-debug) |
-| **Inspection, proofs & auditing** | [`mem`](#51-zedc-mem), [`size`](#52-zedc-size), [`inspect`](#53-zedc-inspect), [`targets`](#54-zedc-targets), [`ports`](#55-zedc-ports), [`proof`](#56-zedc-proof), [`abi`](#57-zedc-abi), [`check-exe`](#58-zedc-check-exe), [`info`](#59-zedc-info) |
+| **Inspection, proofs & auditing** | [`mem`](#51-zedc-mem), [`size`](#52-zedc-size), [`inspect`](#53-zedc-inspect), [`targets`](#54-zedc-targets), [`ports`](#55-zedc-ports), [`proof`](#56-zedc-proof), [`kernel-gate`](#510-zedc-kernel-gate-cache-and-opt-audit), [`cache`](#510-zedc-kernel-gate-cache-and-opt-audit), [`opt-audit`](#510-zedc-kernel-gate-cache-and-opt-audit), [`abi`](#57-zedc-abi), [`check-exe`](#58-zedc-check-exe), [`info`](#59-zedc-info) |
 | **Agent, semantic & refactoring** | [`dev`](#61-zedc-dev), [`view`](#62-zedc-view), [`query`](#63-zedc-query), [`edit`](#64-zedc-edit), [`rewrite`](#65-zedc-rewrite), [`diff`](#66-zedc-diff), [`merge-driver`](#67-zedc-merge-driver), [`explain`](#68-zedc-explain), [`spec`](#69-zedc-spec), [`context`](#610-zedc-context), [`skill`](#611-zedc-skill), [`skills`](#612-zedc-skills) |
 | **Docs, protocols & interactive** | [`doc`](#71-zedc-doc), [`mcp`](#72-zedc-mcp), [`lsp`](#73-zedc-lsp), [`kernel`](#74-zedc-kernel), [`repl`](#75-zedc-repl) |
 
@@ -252,15 +261,18 @@ zedc replay <FILE> [<LOG>] [--check <TRACE_FILE>] [OPTIONS]
 
 ### 4.5 `zedc cover`
 
-Execute static branch and function reachability probes and audit failure-atom exit sites.
+Execute static branch and function reachability probes, workspace-wide branch/function coverage verification, and failure-atom exit-site auditing.
 
 ```text
-zedc cover <FILE> [--json] [--dot-assign]
+zedc cover <FILE_OR_DIR> [--workspace] [--min-pct <PCT>] [--jobs <N>] [--json] [--dot-assign]
 ```
 
 | Switch | Values / Default | Description |
 | --- | --- | --- |
-| `<FILE>` | path (required) | Entry `.zed` source file. |
+| `<FILE_OR_DIR>` | path (required) | Entry `.zed` source file or package directory (with `--workspace`). |
+| `--workspace` | flag | Execute all pure-Zed package tests and enforce per-directory function/branch coverage and `shadow_violations=0`. |
+| `--min-pct <PCT>` | float (e.g. `95.0`) | Minimum required unrounded branch/function coverage percentage. |
+| `--jobs <N>` | positive integer | Worker parallelism for workspace test coverage runs. |
 | `--json` | flag | Emit deterministic JSON report. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -360,12 +372,13 @@ zedc ports <FILE> [--json] [--dot-assign]
 
 ### 5.6 `zedc proof`
 
-Manage canonical `zed.proof` witness artifacts.
+Manage canonical `zed.proof` witness artifacts and run cache-bypassing transitive trust-closure audits.
 
 ```text
 zedc proof update <FILE> [--proof-file <PATH>] [--json] [--dot-assign]
 zedc proof check  <FILE> [--proof-file <PATH>] [--replay-only] [--json] [--dot-assign]
 zedc proof inspect <FILE> [--proof-file <PATH>] [--json] [--dot-assign]
+zedc proof --audit <SYMBOL> --no-cache [--strict] [--json]
 ```
 
 | Subcommand / Switch | Values / Default | Description |
@@ -373,8 +386,10 @@ zedc proof inspect <FILE> [--proof-file <PATH>] [--json] [--dot-assign]
 | `update <FILE>` | — | Compile and write `zed.proof` with live proof witnesses. |
 | `check <FILE>` | — | Verify `zed.proof` against the live unit via cold-cache replay. |
 | `inspect <FILE>` | — | Print per-certificate obligation and trace-order summaries. |
+| `--audit <SYMBOL> --no-cache` | symbol name | Run cache-bypassing transitive trust-closure audit & soundness mutation ledger (`zed/selfhost/verify/proof_audit/`, `#pureProved` / `#assumed` / `#unverifiedWaiver`). |
 | `--proof-file <PATH>` | sibling `zed.proof` (default) | Custom path for the proof artifact. |
 | `--replay-only` | flag (`check` only) | Enforce strict cold-cache replay-only verification with proof search disabled. |
+| `--strict` | flag (`--audit` only) | Fail closed unless the audited closure reaches `#pureProved` with zero waivers. |
 | `--json` | flag | Emit structured JSON output. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -429,6 +444,23 @@ zedc info [--path <DIR_OR_FILE>] [--json]
 | `--path <PATH>` | CWD (default) | Workspace directory or `.zed` file to inspect. |
 | `--json` | flag | Emit deterministic JSON (`zedc.info.v1`). |
 
+### 5.10 `zedc kernel-gate`, `cache`, and `opt-audit`
+
+Rattle/Rain-inspired verification, caching, and optimizer telemetry commands wired in `zed/selfhost/zedc/cli_tools_wire/`:
+
+```text
+zedc kernel-gate [--self-test] [--json]
+zedc cache [status] [--strict] [--json]
+zedc cache gc --max-bytes <N> [--json]
+zedc opt-audit [--pass <P>] [--fn <F>] [--max-fallbacks <N>] [--strict] [--json]
+```
+
+| Command / Switch | Purpose |
+| --- | --- |
+| `zedc kernel-gate [--self-test] [--json]` | Verify Lean 4 `--trust=0` baseline manifest lock (`verify/lean/baseline.lock`), scan 28 forbidden bypass patterns, audit `#print axioms`, and run tamper self-tests (`zed/selfhost/verify/kernel_gate/`). |
+| `zedc cache [status]` / `zedc cache gc --max-bytes <N>` | Inspect or deterministically evict the single global content-addressed bounded-LRU build cache (`$ZED_CACHE_DIR`, `zed/selfhost/driver/global_cache/`) with `.zedi` export-signature early cutoff and fail-closed corruption quarantine. |
+| `zedc opt-audit` (alias `opt-ledger`) | Inspect the structured optimizer fallback ledger (`zed/selfhost/opt/fallback_ledger/`), pass/loss counts, hot fallback functions, `--max-fallbacks` / `--strict` CI gates, and LSP inlay hints. |
+
 ---
 
 ## 6. Agent, Semantic Query & Refactoring Commands
@@ -461,15 +493,20 @@ zedc view <FILE> [--outline | --decl <NAME_OR_HANDLE> | --around <LINE_OR_TEXT>]
 
 ### 6.3 `zedc query`
 
-Exact resolved structural, type-directed, α-hash, hole, and law queries over a `.zed` file.
+Exact resolved structural, AST-pattern, type-signature, α-hash, hole, and law queries over a `.zed` file or package workspace.
 
 ```text
-zedc query <FILE> <MODE_FLAG> [OPTIONS]
+zedc query [<FILE>] <MODE_FLAG> [OPTIONS]
 ```
 
 | Switch | Values / Default | Description |
 | --- | --- | --- |
-| `<FILE>` | path (required) | Canonical `.zed` file. |
+| `<FILE>` | path (optional for `--ast-match` / `--sig-match` with `--root`) | Canonical `.zed` file. |
+| `--ast-match <PAT>` | pattern string (mutually exclusive mode) | Whole-package Ch. VI.6 structural AST search using conflict-free `${var:kind}` slots (bare `$var:` is always plain `$var` + `:`, zero conflict with `with prop: val`), strict unique `$` names (`E_PAT_DUPLICATE_SYMBOL`), emitting `$match`/`$sym` JSON span maps. |
+| `--sig-match <SIG>` | signature pattern (mutually exclusive mode) | Whole-package type-signature search (`--type-mode structural\|subtype\|union_contains`). |
+| `--kind <K>` | `auto`..`signature` (for `--ast-match`) | Explicit pattern entry root (`auto`, `expr`, `stmt`, `stmts`, `decl`, `type`, `pat`, `arm`, `else_arm`, `annot`, `unit`, `signature`). |
+| `--slots-json <JSON>` / `--where-json <JSON>` | JSON strings (for `--ast-match`) | Per-slot constraints (`slots`) and cross-slot relations (`where`: `same_symbol`, `same_ast`, `same_def`, `same_type`, `subtype`, `disjoint_type`, `overlaps_type`, `in_scope_of`). |
+| `--root <DIR>` / `--include-types` / `--include-defs` / `--exported-only` | options (for `--ast-match` / `--sig-match`) | Confine workspace scan root, attach inferred types/definitions, or restrict to exported declarations. |
 | `--refs <NAME>` | symbol name (mutually exclusive mode) | Find all definition and resolved reference sites for `<NAME>`. |
 | `--calls <NAME>` | fn/method name (mutually exclusive mode) | Find all incoming callers and outgoing callees for `<NAME>`. |
 | `--uses-port <PORT>` | port name (mutually exclusive mode) | Find all push/reference sites interacting with `<PORT>`. |
@@ -647,7 +684,7 @@ zedc doc <FILE> [OPTIONS]
 
 ### 7.2 `zedc mcp`
 
-Run the stdio Model Context Protocol (`2024-11-05`) server exposing 19 compiler/LSP tools, MCP resources (`zed://prompt/authoring`, `zed://docs/cli-reference`, `zed://grammar/full`, `zed://grammar/{syntax,lexical,notation}`, `zed://skills/index`, `zed://skills/<topic>`), and MCP prompts (`zed-authoring`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`).
+Run the stdio Model Context Protocol (`2024-11-05`) server exposing **20** compiler/LSP tools (including `lsp_ast_match`), MCP resources (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://grammar/{syntax,lexical,notation}`, `zed://skills/index`, `zed://skills/<topic>`), and MCP prompts (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`).
 
 ```text
 zedc mcp [--once] [--root <DIR>]
@@ -660,7 +697,7 @@ zedc mcp [--once] [--root <DIR>]
 
 ### 7.3 `zedc lsp`
 
-Run the stdio Language Server Protocol server with diagnostics, hover, goto-definition, references, symbols, completions, inlay hints, code actions, rename, formatting, semantic tokens, and live comment reflow.
+Run the stdio Language Server Protocol server with RP-DAG incremental file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
 
 ```text
 zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
@@ -708,6 +745,8 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 
 | Environment Variable | Component | Effect |
 | --- | --- | --- |
+| `ZED_COMPILE_JOBS` | `zed-driver`, `zed-ds`, `zed/selfhost/ds/par_exec` | Worker parallelism for deterministic `jobs=1 == jobs=N` SHA-256 identical compilation (clamped to `[1, 256]`; falls back to `ZED_CODEGEN_THREADS`, then host core count). |
+| `ZED_PROFILE_PHASES` | `zed-ds`, `zed/selfhost/ds/par_exec` | Set to `1` for zero-overhead opt-in `[zed-prof]` per-phase wall-time and current/peak RSS telemetry on `stderr`. |
 | `ZED_BENCH_REQUIRE_PMU` | `zedc bench`, `zed-benchkit` | Set to `1` to fail closed if Linux hardware PMU retired-instruction counters are unavailable or multiplexed. |
 | `ZED_RT_ASSERT_UNIQUE` | `zed-codegen`, `zed-rt` | Set to `1` to enable poisoned-heap runtime assertions verifying `rc == 1` at every UMP `Unique`-certified operation. |
 | `ZED_THREADS` / `ZED_RT_WORKERS` | `zed-rt` | Override worker thread count (`1` skips pool spawn and runs serial fast path). |

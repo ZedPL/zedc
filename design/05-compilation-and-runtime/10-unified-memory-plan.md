@@ -125,7 +125,7 @@ Every heap-typed SSA value $`v`$ is assigned a static cardinality in the bounded
 Join rules (monotone, finite height 2, guaranteed $`O(V + E)`$ convergence):
 - Fresh allocation (`ArrayMake`, `MapMake`, `SetMake`, `RecordMake`, `TupleMake`, `ClosureMake`, `RopeConcat`, unique-producing prims) starts at **`Unique`**.
 - `RcOp::Dup(v)` transitions both the original alias and duplicate to **`KnownShared`** (or `Dynamic` across joins) — **except** when a subsequent `Drop` kills all other aliases before a point that is proven single-owner.
-- Consuming an owned `Unique` value through a linear in-place mutator (`ArrayPush`, `ArraySet`, `MapSet`, `RecordWith`, `TryReuse`) produces a **`Unique`** output with zero runtime check.
+- Consuming an owned `Unique` value through a linear in-place mutator (`ArrayPush`, `ArraySet`, `MapSet`, `RecordWith`, `TryReuse`) produces a **`Unique`** output with zero runtime check. Across fallible mutators (`xs.set(i, v) else #outOfBounds -> ...`), generalized **`OutcomeDisjointRestitution`** ([01-zir-and-memory.md §2.4.1](./01-zir-and-memory.md#241-outcome-conditioned-argument-restitution), `zed/selfhost/zir/rc/outcome_disjoint.zed`, `verify/lean/ZedVerify/OutcomeDisjointRestitution.lean`) certifies that outcome-disjoint failure arms restitute untouched ownership without inserting a speculative `Dup`.
 - `Gamma` joins take the lattice join (`Unique ⊔ Unique = Unique`; `Unique ⊔ KnownShared = Dynamic`).
 - `Theta` loop-carried values iterate to fixed point (at most 2 iterations per slot): a loop-carried accumulator initialized from a `Unique` allocation and linearly threaded through the body with zero `Dup` remains **`Unique`** across every iteration!
 

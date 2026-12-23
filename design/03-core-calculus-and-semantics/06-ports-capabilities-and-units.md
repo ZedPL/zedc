@@ -223,6 +223,25 @@ Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: 
   attribute on Windows); returns `#notFound` if absent and `#notAFile` on a
   directory.
 
+### Portable Unix-Structured Paths and Win32 Boundary Translation
+
+**Normative.** Every path value inside Zed source code, port calls (`readFile`,
+`writeFile`, `readBytes`, `writeBytes`, `main::files`), manifest entries, and
+compiler diagnostics is **strictly Unix-structured** (`/` separators, never raw
+`\`, never NUL). On Windows hosts, the runtime OS boundary (`zed/selfhost/rt/win_path.zed`,
+mirrored in `crates/zed-rt/src/win_path.rs`) performs deterministic, fail-closed
+bidirectional translation between canonical Zed Unix paths and Win32 host paths
+(`unix_to_win32_path`, `win32_to_unix_path`, `unix_to_host_path`, `host_path_to_unix`):
+
+| Zed Unix-Structured Path | Win32 Boundary Path | Notes |
+|---|---|---|
+| `/c/work/proj/app.zed` | `\\?\C:\work\proj\app.zed` | ASCII drive-letter root (`/<drive>` ↔ `\\?\<DRIVE>:\`), extended-length prefix bypasses 260-char `MAX_PATH`; Win32→Unix normalizes drive letter to lowercase (`C:\` → `/c`). |
+| `//server/share/dir/a.zed` | `\\?\UNC\server\share\dir\a.zed` | UNC network share (`//<server>/<share>[/...]`, requires `>= 2` valid components; rejects `///...` and bare `//server`). |
+| `src/main.zed` / `.` | `src\main.zed` / `.` | Relative paths convert `/` ↔ `\` while normalizing redundant `.` and empty segments. |
+
+- **Fail-closed Win32 component validation (`#invalidPath(path)`):** Translation rejects empty paths, NUL bytes, raw `\` separators, `..` traversal components, rootless Unix absolute paths lacking a single ASCII drive letter (`/`, `/etc/passwd`, `/1/foo`), Win32-forbidden bytes (`< > : " / \ | ? *`, C0 bytes `< 0x20`, DEL `0x7F`), trailing `.` or ASCII space (preventing CVE-2024-43402 silent truncation), and case-insensitive reserved DOS device names checked before the first `.` after stripping trailing spaces (`CON`, `PRN`, `AUX`, `NUL`, `COM0..9`, `LPT0..9`, UTF-8 superscript `COM¹²³` / `LPT¹²³`, `CONIN$`, `CONOUT$`).
+- **POSIX / macOS / WASI parity:** On Unix and WASI hosts, paths pass through `normalize_port_path` directly without separator translation, so portable Zed packages use identical `/`-delimited relative and `/<drive>/...` / `//server/share/...` path literals across all 7 targets.
+
 ---
 
 ## 6.4 `main` Entry Point, Resource Limits, and Signals

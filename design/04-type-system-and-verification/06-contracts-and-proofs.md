@@ -177,7 +177,7 @@ Tactics are ordinary compile-time Zed functions returning `Proof` (subject to th
 
 To guarantee that no bug in type inference, domain propagation, or optimization can validate its own unsoundness, the independent proof verifier lives in Layer 3 package `zed/selfhost/verify/` (mirrored by legacy Rust bootstrap crate [`zed-verify`](../../crates/zed-verify/src/lib.rs)):
 
-1. **Strict Cargo isolation (normative):** `zed-verify` sits at Layer 3 and depends **solely** on Layer 0/1 workspace primitives (`zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`, plus `num-bigint` and `thiserror`) — **never** on `zed-kernel`, `zed-domains`, `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`.
+1. **Strict package isolation (normative):** `zed/selfhost/verify/` (mirrored by legacy Rust bootstrap crate `zed-verify`) sits at Layer 3 and depends **solely** on Layer 0/1 workspace packages (`zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`) — **never** on `zed-kernel`, `zed-domains`, `zed-check`, `zed-opt`, `zed-stage`, or `zed-codegen`.
 2. **Core certificate verification:** `zed-verify` exposes `Grade` (`Assumed < Checked < Proved < Axiom`), `VerifyError` (`InvalidZir`, `InitialHashMismatch`, `FinalHashMismatch`, `BrokenChain`), and `verify_hash_chain(before, after, steps)`, validating structural integrity of both ZIR graphs and verifying every step in a contiguous BLAKE3 content-address certificate chain.
 3. **Full verification responsibilities:**
    - **3-opcode Farkas / Gomory–Chvátal linear replay:** Independently replays `LinearCert` contradiction witnesses (`Premise`, `NegatedGoal`, `Combine` with positive exact weights + GCD-divide-and-floor tightening) in `O(|cert|)` with zero dependency on `zed-domains`.
@@ -222,6 +222,11 @@ Shared normative verification rules for both forms:
 - For size-threshold switches, if the discharge ladder reaches proof grade, `inputs:` is unnecessary and the optimizer may retune `t` per target via a **measured pin** (the sole place measured crossover timing is permitted, because equivalence is proved).
 - Below proof grade, the compiler leaves `t` untouched, emits a warning in `zedc build` if `inputs:` is omitted, and rejects missing `inputs:` under `--strict` or `@cost(#required);`.
 - `zedc test` runs all arms on all explicit `cases:` and on `gen(n)` (for size switches: $n \in 0..=2t$ plus $4t$ and $8t$; for active-intrinsic switches: across every compiled CPU tier via `CpuFeatureOverride` against `zed-kernel`), blaming the switch with the first disagreeing input and both outputs. Timed `zedc test` benchmarks $t/8$ through $8t$ (doubling) and warns if a size-threshold switch's measured crossover falls outside $[t/2, 2t]$.
+
+### 6.3 Inline `S0`-Erased `lemma(p)` Checkpoints & Relational `@refines(spec_fn, by: eps)`
+
+1. **`lemma(cond)` (`zed/selfhost/check/lemma_refines.zed`, `crates/zed-check/src/lemma_refines.rs`):** An inline `S0`-erased proof checkpoint typechecked as `(bool) -> ()` that must discharge statically via the surface domain/refinement checker (pure condition required; never emits a runtime check like `.refine(p)`), seeding local `EdgeFact` constraints for downstream bounds elimination and refinement proofs with zero runtime cost.
+2. **`@refines(spec_fn, by: eps[, rel: rel_eps])`:** Relational/epsilon-tolerance refinement contract on functions or methods verifying that an optimized or `@approx` kernel stays within non-negative finite absolute (`by:`) / relative (`rel:`) tolerance of a strict-IEEE pure reference function `spec_fn` with matching parameter arity and numeric types (forbidden inside `@cryptosafe` scopes; self-reference and non-strict `@approx` specs fail closed).
 
 ---
 

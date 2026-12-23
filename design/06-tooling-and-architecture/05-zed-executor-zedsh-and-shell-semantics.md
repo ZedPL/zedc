@@ -1,38 +1,39 @@
-[Zed Language Specification](../README.md) › [Part VI](README.md) › **Chapter 5 — `zed` Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`**
+[Zed Language Specification](../README.md) › [Part VI](README.md) › **Chapter 5 — `zedi` ("Jedi") Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`**
 
-# 5. `zed` Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`
+# 5. `zedi` ("Jedi") Executor, `zedsh` Shell, Shell Semantics, Stdio & Playground `show`
 
-> **Status:** Normative specification for post-Rust-retirement implementation (`docs/TODO.md` §§9.3 & 9.5.5, strictly before §9.6 full re-fuzzing and §9.7 final spec-vs-implementation sweep).
+> **Status:** Normative specification for Zed's **3-binary `zedpl` suite** (**`zedc`** compiler/LSP/MCP, **`zedi`** "Jedi" interpreter/JIT/REPL, and **`zedsh`** interactive & scripting shell — `crates/zedc/src/bin/zedi.rs` and `crates/zedc/src/bin/zedsh.rs` already ship the standalone binaries; full backtick/pipe/`=>` shell language extensions follow in `docs/TODO.md` §9.5.5).
 
 This chapter specifies:
-1. The standalone **`zed`** interpreter/JIT executor binary (`.zir` and shebang `.zed`, zero AOT/compiler surface).
-2. The **`zedsh`** interactive shell and multi-line command-line editor over `zed`.
-3. **Zed-as-a-Shell** language constructs — backtick system commands, single-stream pipe `|`, explicit `stderr` routing via `with stderr:`, rightward sink/binding `=>`, and command execution/concurrency annotations.
+1. The standalone **`zedi`** ("Jedi") interpreter, JIT script runner, and interactive REPL binary (`.zir` and shebang `.zed`, zero AOT/compiler surface).
+2. The **`zedsh`** interactive shell and multi-line command-line editor over `zedi` / `zedc`.
+3. **Zed-as-a-Shell** language constructs — backtick system commands, single-stream pipe `|`, explicit `stderr` routing via `with stderr:`, `with prop: val` command options, rightward sink/binding `=>`, and command execution/concurrency annotations.
 4. Standard `print`/`println`/`printErr`/`printlnErr` stdio routines and structured **`show(...)`** output rendering for the browser playground (`docs/site/`) and `zedsh`.
 
 ---
 
-## 5.1 The `zed` Standalone Executor Binary
+## 5.1 The `zedi` ("Jedi") Standalone Interpreter, JIT & REPL Binary
 
-**Normative.** `zed` is a lightweight runtime binary containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, and fast native JIT engine — **NOT** the AOT object/linker emitter, LSP, MCP, doc generator, or audit commands of `zedc`.
+**Normative.** `zedi` (pronounced *"Jedi"*) is the lightweight runtime binary in the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`) containing **only** the parser/checker/ZIR loader, `zed-kernel` interpreter, fast native JIT engine, and interactive REPL — **NOT** the AOT object/linker emitter, LSP, MCP, doc generator, or audit commands of `zedc`.
 
-- **Accepted inputs:**
+- **Accepted inputs (`crates/zedc/src/bin/zedi.rs`):**
+  - Interactive REPL when invoked with no script (`zedi`, with optional `--batch` and `--json`).
+  - Inline expressions or snippets via `zedi -e '<expr>'` / `zedi --eval '<expr>'`, and piped stdin via `zedi -`.
   - Precompiled ZIR artifacts (`.zir` text or binary) — executed immediately without parsing/checking Zed source.
-  - Zed source scripts (`.zed`, including shebang-topped scripts starting with `#!/usr/bin/env zed` or `#!/usr/bin/env zedsh` on line 1; the Zed lexer **MUST** ignore a leading `#!...` line on line 1, byte offset `0`).
-  - Inline expressions via `zed -e '<expr>'` (and stdin when invoked with `-`).
+  - Zed source scripts (`.zed`, including shebang-topped scripts starting with `#!/usr/bin/env zedi` or `#!/usr/bin/env zedsh` on line 1; the Zed lexer **MUST** ignore a leading `#!...` line on line 1, byte offset `0`).
 - **Execution tiers:**
-  - Default: fast JIT (`zed script.zed [args...]`).
-  - `--interp`: pure `zed-kernel` / ZIR interpreter (`zed --interp script.zed [args...]`).
+  - Default: fast native JIT (`zedi script.zed [args...]`).
+  - `--interp`: pure `zed-kernel` / ZIR interpreter (`zedi --interp script.zed [args...]`).
   - Bit-identical semantics across `--interp`, JIT, and `zedc`-compiled AOT binaries.
-- **Script argument passing:** Everything after `<file>` (or `--`) populates `m.args[1..]` with `m.args[0] = <file>`.
+- **Script argument passing:** Everything after `<script>` (or `--`) populates `m.args[1..]` with `m.args[0] = <script>`.
 
 ---
 
 ## 5.2 The `zedsh` Interactive Shell & Non-Interactive Proxy
 
-**Normative.** `zedsh` is a full-featured interactive command-line shell and multi-line editor written in pure Zed directly over `zed`:
+**Normative.** `zedsh` (`crates/zedc/src/bin/zedsh.rs`) is the interactive and scripting shell binary of the 3-binary `zedpl` suite built directly over `zedi` / `zedc`:
 
-- **Non-interactive proxy invariant:** When invoked non-interactively (`zedsh script.zed [args...]`, `#!/usr/bin/env zedsh`, `zedsh -c '<code...>'`, or non-TTY piped stdin), `zedsh` **SHALL** proxy directly to `zed` with identical parsing, typing, capabilities, and execution semantics.
+- **Non-interactive proxy invariant:** When invoked non-interactively (`zedsh script.zed [args...]`, `#!/usr/bin/env zedsh`, `zedsh -c '<code...>'`, or non-TTY piped stdin; accepting `-l`/`--login`, `-i`, `--interp`, and `--json`), `zedsh` **SHALL** execute with identical parsing, typing, capabilities, and execution semantics as `zedi` / `zedc run --dot-assign`.
 - **Interactive mode:**
   - Uses standard Zed syntax (no separate "shell dialect" with different quoting or word-splitting rules).
   - Multi-line terminal editor with syntax highlighting, live type/port/effect hover hints, persistent history, tab completion over both in-scope Zed bindings/methods and `$PATH` executables/filesystem paths, and automatic continuation on unclosed `{...}`, `[...]`, `(...)`, trailing `|`, or trailing `else`.
@@ -42,7 +43,7 @@ This chapter specifies:
 
 ## 5.3 Zed-as-a-Shell Language Constructs
 
-Zed extends the core language (both `zedc` and `zed`/`zedsh`) with **four orthogonal, minimal mechanisms** that compose cleanly with Zed's existing `with`, `else`, `#atom`, `<-`, and capability-port calculus — avoiding Bash's word-splitting hazards, silent `stderr` swallowing, silent non-zero exits, and ad-hoc `2>&1` / `&>>` punctuation soup.
+Zed extends the core language (across all three binaries: `zedc`, `zedi`, and `zedsh`) with **four orthogonal, minimal mechanisms** that compose cleanly with Zed's existing `with`, `else`, `#atom`, `<-`, and capability-port calculus — avoiding Bash's word-splitting hazards, silent `stderr` swallowing, silent non-zero exits, and ad-hoc `2>&1` / `&>>` punctuation soup.
 
 ### 5.3.1 Backtick System Commands (`` `cmd` `` and `` `cmd`[args] ``)
 
@@ -97,7 +98,7 @@ lines = fs["notes.txt"] | `wc`["-l"] with stderr: #drop else #_ -> "0";
   => summary;
 
 // Merge stderr into stdout in line arrival order and feed into a Zed function:
-report = `cargo`["test"] with stderr: #merge | parse_test_summary;
+report = `zedc`["test", "app.zed"] with stderr: #merge | parse_test_summary;
 ```
 
 - **Additional standard `with` options on commands (`with prop: val`):** `with cwd: path`, `with env: { ...m.env, "RUST_LOG" -> "info" }`, `with timeout: 30s`, `with stdin: s`, `with exit: #capture`, `with bytes: true`. Multiple clauses combine cleanly in one `with`: `` `cmd`[args] with cwd: dir, stderr: #merge, timeout: 10s ``. Because structural AST search ([`06-06 §6.1.2`](./06-ast-pattern-and-type-signature-matching.md#612-complete-inventory-of-conflicts-eliminated-by-self-delimited-)) uses braced `${var:kind}` slots (`with ${prop:with_opt}: $val`), `with prop: val` has **zero grammatical conflict** with `zedc query --ast-match`.
@@ -138,7 +139,7 @@ Prefixing a backtick command with Zed's existing `@annotation` syntax refines it
 | `@readOnly(orderIndependent)` | Same as `@readOnly` plus `orderIndependentRead = true` | Safe inside `&&&`/`\|\|\|` short-circuit speculation |
 | `@idempotent` | `writesExternal` with `idempotentWrite = true` ($`f; f \equiv f`$, see [Ch. V.9](../05-compilation-and-runtime/09-perceus-resources-and-idempotency.md)) | Statically safe `retry(...)`, `hedge(...)`, Tier-2 live rewind |
 | `@concurrent` / `@reentrant` | Safe to overlap with other `@concurrent` commands (no shared global mutable state) | Parallel execution across `&&&` and parallel `for` |
-| `@serial(lock: "name")` | Mutually exclusive with all commands sharing lock `"name"`, concurrent with others | Fine-grained named resource queues (e.g., `@serial(lock: "gpu0")`, `@serial(lock: "cargo")`) |
+| `@serial(lock: "name")` | Mutually exclusive with all commands sharing lock `"name"`, concurrent with others | Fine-grained named resource queues (e.g., `@serial(lock: "gpu0")`, `@serial(lock: "build")`) |
 | `@exclusive` | Explicit global execution barrier (runs strictly alone, zero sibling processes) | Explicit documentation of global-state mutators (e.g., `git rebase`) |
 | `@stateful` | Depends on or mutates ambient session state (`cwd`, `env`, TTY raw mode) | Forbids reordering or parallel execution across state boundary |
 
@@ -157,7 +158,7 @@ Prefixing a backtick command with Zed's existing `@annotation` syntax refines it
 
 ### 5.4.1 Prelude Stdio Helpers (`print*` / `printErr*`)
 
-**Normative.** While general library code receives explicit capability ports through `main` (`m.stdout <- s; m.stderr <- s;`), Zed provides four ergonomic stdio routines backed directly by the active `main` stdio port capability (and automatically bound in `zed`, `zedsh` REPL, and the browser playground `docs/site/`):
+**Normative.** While general library code receives explicit capability ports through `main` (`m.stdout <- s; m.stderr <- s;`), Zed provides four ergonomic stdio routines backed directly by the active `main` stdio port capability (and automatically bound in `zedi`, `zedsh` REPL, and the browser playground `docs/site/`):
 
 - `print(s: Utf8String)` — writes `s` to `stdout` without a trailing newline (`m.stdout <- s;`).
 - `println(s: Utf8String)` — writes `s ++ "\n"` to `stdout` (`m.stdout <- s ++ "\n";`).

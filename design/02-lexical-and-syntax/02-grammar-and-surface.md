@@ -157,10 +157,11 @@ Zed permits **no user-defined operators** and **no custom precedence** (`P13(1)`
 
 ### 3.2 Expression Annotations (`AnnotExpr`)
 
-An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, `@memoizationArena x - y`) attaches as a facet to the evaluation or value of its `Or` operand and **MUST** terminate at `AnnotEnd` (`)`, `]`, `}`, `,`, `;`, `then`, `else`, `{`, or `END`). Thus:
+An expression annotation (`@timeout(d) fetch(u)`, `@approx(relErr: 1e-4) f(x)`, `@memoizationArena x - y`, `@sentinel -1`) attaches as a facet to the evaluation or value of its `Or` operand and **MUST** terminate at `AnnotEnd` (`)`, `]`, `}`, `,`, `;`, `then`, `else`, `->`, `{`, or `END`). Thus:
 - `@timeout(d) fetch(u) else #timeout -> 0` parses as `(@timeout(d) fetch(u)) else #timeout -> 0`.
 - An annotation cannot cover only the left half of a binary operator (`into(@f a && ?b)` is rejected; write `into((@f a) && ?b)`).
 - Parentheses immediately following `@name` parse as annotation arguments only when another operand (not starting with `-`) follows; to pass a negated operand after arguments, parenthesize it (`@approx(relErr: 1e-4) (-f(x))`).
+- **`@sentinel` argument-free rule (`!'@sentinel'` in `syntax.peg`):** `@sentinel` takes zero annotation arguments, so parentheses immediately following `@sentinel` (`@sentinel (-1)`, `@sentinel (a + b)`) **ALWAYS** parse as a parenthesized operand rather than annotation arguments (and `@sentinel(1) 2` is rejected fail-closed). Both single-ended (`else #outOfBounds -> @sentinel -1`) and double-ended forms (`else #outOfBounds -> if i < 0 then @sentinel -1 else @sentinel MAX` or `@sentinel if i < 0 then -1 else MAX`) parse directly via `AnnotExpr` inside `ElseArm` / `IfExprArm`.
 
 ---
 
