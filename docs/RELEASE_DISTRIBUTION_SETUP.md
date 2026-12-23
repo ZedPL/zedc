@@ -1,6 +1,6 @@
 # ZedPL Multi-Channel Release, Code Signing & Distribution Setup Guide
 
-This document enumerates every external account, repository, signing certificate, and GitHub Actions secret required to run the single-action unified release pipeline ([`.github/workflows/release-v0.0.1.yml`](../.github/workflows/release-v0.0.1.yml)), which ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (interpreter/JIT/REPL), and **`zedsh`** (shell) under package **`zedpl`** across all 15 channels strictly after all Cross-OS × Cross-ISA (native + QEMU + WASI) tests pass.
+This document enumerates every external account, repository, signing certificate, and GitHub Actions secret required to run the single-action unified release pipeline ([`.github/workflows/release.yml`](../.github/workflows/release.yml)), which ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (interpreter/JIT/REPL), and **`zedsh`** (shell) under package **`zedpl`** across all 15 channels strictly after all Cross-OS × Cross-ISA (native + QEMU + WASI) tests pass.
 
 ---
 
@@ -60,14 +60,14 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 
 | Channel | Account / Setup Steps | GitHub Secret(s) in `ZedPL/zedc` |
 | --- | --- | --- |
-| **WinGet (`ZedPL.Zed`)** | Fork `microsoft/winget-pkgs` under your GitHub account; create a PAT with `public_repo` scope. | `WINGET_TOKEN` |
-| **Omarchy & Arch Linux (`zedpl-bin`, direct `pacman` repo + `omarchy-pkgs` recipe)** | **Zero external account required!** CI automatically builds `.pkg.tar.zst` packages (`x86_64` & `aarch64`) + `zedpl.db.tar.gz` pacman repo and publishes them to GitHub Releases and `https://zedpl.org/arch/$arch` (using `CHANNEL_BOT_PAT`), plus generates the `omacom/omarchy-pkgs`-compatible `PKGBUILD` + `.omarchy/package.json` recipe (`omarchy pkg add zedpl-bin` once upstreamed to `omacom/omarchy-pkgs`). | Uses `CHANNEL_BOT_PAT` (no extra secret) |
+| **WinGet (`ZedPL.Zed`)** | Fork `microsoft/winget-pkgs` (the workflow uses the `lukehutch` fork) and create a **classic** PAT with `public_repo` scope. Submit the first version to `microsoft/winget-pkgs` by hand; the action can only update a package that already exists there. | `WINGET_TOKEN` |
+| **Omarchy & Arch Linux (`zedpl-bin` packages + `omarchy-pkgs` recipe)** | **Zero external account required!** CI automatically builds `.pkg.tar.zst` packages (`x86_64` & `aarch64`) and publishes them to GitHub Releases. It also commits a `pacman` repo to `ZedPL/zedpl.github.io` (using `CHANNEL_BOT_PAT`), but `zedpl.org` is served by Firebase, so that repo has no public `zedpl.org` URL yet. CI also generates the `omacom/omarchy-pkgs`-compatible `PKGBUILD` + `.omarchy/package.json` recipe (`omarchy pkg add zedpl-bin` once upstreamed to `omacom/omarchy-pkgs`). | Uses `CHANNEL_BOT_PAT` (no extra secret) |
 | **Arch AUR (`zedpl-bin`) *(Deferred — AUR sign-ups closed)*** | **Currently skipped automatically** because AUR is not accepting new account sign-ups. Omarchy and Arch Linux users are served directly via the Channel 9 `zedpl` pacman repo and `PKGBUILD`. When AUR reopens sign-ups, create an account at <https://aur.archlinux.org/>, upload an Ed25519 SSH key, and add `AUR_SSH_PRIVATE_KEY` to activate automatically. | `AUR_SSH_PRIVATE_KEY` *(optional / deferred)* |
 | **Fedora COPR (`zedpl/zedpl`)** | Create a Fedora Account at <https://accounts.fedoraproject.org/>, sign in at <https://copr.fedorainfracloud.org/>, create project `zedpl` (enable Fedora + EPEL x86_64/aarch64 chroots), and copy your API token block from <https://copr.fedorainfracloud.org/api/>. | `COPR_CONFIG` (full `~/.config/copr` block), optional `COPR_PROJECT` (defaults to `zedpl/zedpl`) |
-| **npm (`@zedpl/cli`)** | Create npm account + `@zedpl` organization at <https://www.npmjs.com/>; create a Granular Access Token with publish rights for `@zedpl/*` (or enable OIDC Trusted Publishing on npm). | `NPM_TOKEN` |
-| **PyPI (`zedpl`)** | Create PyPI account at <https://pypi.org/>; under **Your Account → Publishing → Add a new pending publisher**, add GitHub owner `ZedPL`, repo `zedc`, workflow `release-v0.0.1.yml` (passwordless OIDC!), then set secret `PYPI_ENABLED=true` (or provide `PYPI_API_TOKEN`). | `PYPI_ENABLED` (`true`) or `PYPI_API_TOKEN` |
+| **npm (`@zedpl/cli`)** | The npm user `zedpl` owns the `@zedpl` scope, so no organization is needed. Shortly before the release, create a granular access token limited to staged publishing for `@zedpl/*`. The workflow stages all 7 packages; approve the 6 platform packages and then `@zedpl/cli` on npmjs.com. After that, switch to Trusted Publishing (a new configuration expires if unused for 2 days). | `NPM_TOKEN` |
+| **PyPI (`zedpl`)** | Create PyPI account at <https://pypi.org/>; under **Your Account → Publishing → Add a new pending publisher**, add GitHub owner `ZedPL`, repo `zedc`, workflow `release.yml` (passwordless OIDC!), then set secret `PYPI_ENABLED=true` (or provide `PYPI_API_TOKEN`). | `PYPI_ENABLED` (`true`) or `PYPI_API_TOKEN` |
 | **Chocolatey (`zedpl`)** | Create account at <https://community.chocolatey.org/> and copy your API key. | `CHOCO_API_KEY` |
-| **VS Code Marketplace** | Sign in to Azure DevOps / Visual Studio Marketplace under publisher `zedpl`. To unpublish old `0.1` first: `npx @vscode/vsce unpublish zedpl.zed-language-server@0.1.0`. Enable OIDC Trusted Publishing or create a Marketplace PAT. | `VSCE_PAT` (optional if OIDC configured) |
+| **VS Code Marketplace** | Sign in to Azure DevOps / Visual Studio Marketplace under publisher `zedpl`. Do not run `vsce unpublish`: it deletes the whole extension, not one version (see section 4). Enable OIDC Trusted Publishing or create a Marketplace PAT. | `VSCE_PAT` (optional if OIDC configured) |
 | **Open VSX Registry** | Sign in at <https://open-vsx.org/>, claim namespace `zedpl`, and generate an access token. | `OVSX_PAT` |
 
 ---
@@ -76,10 +76,7 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 
 1. **Test everything safely with zero external publishing:**
    Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = v0.0.1`. This verifies all 6 native OS×ISA runners, QEMU `aarch64` + `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end.
-2. **Unpublish old VS Code `0.1` (one-time before cutting `v0.0.1`):**
-   ```bash
-   npx --yes @vscode/vsce@latest unpublish zedpl.zed-language-server@0.1.0 --pat "$VSCE_PAT"
-   ```
+2. **Old VS Code `0.1.0` pre-release:** `vsce unpublish` cannot remove a single version; it deletes the entire extension. Decide how to handle `0.1.0` (which sorts above `0.0.1`) from the [Marketplace publisher page](https://marketplace.visualstudio.com/manage/publishers/zedpl) before releasing.
 3. **Cut the real release (single action pushes ALL 15 channels after every test passes):**
    ```bash
    git tag -a v0.0.1 -m "Zed v0.0.1"

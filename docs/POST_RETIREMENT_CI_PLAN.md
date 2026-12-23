@@ -16,11 +16,11 @@ A full scan of `.github/workflows/*.yml` identified exactly two workflows with `
 | `.github/workflows/ci.yml` | 34 | `cargo run -p xtask -- check` | Pure-Zed checks: `zedc fmt --check`, `zedc check --deny-warnings --dot-assign`, `zedc doc --strict-links`, plus `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` |
 | `.github/workflows/ci.yml` | 35 | `cargo test --workspace --all-features --profile bench-test -- --test-threads=1` | Self-compile `stage1 -> stage2 == stage3` and execute all pure-Zed suites (`zed/tests/selfhost_suite`, `selfhost_suite_part2..15`, `selfhost_bench_suite`, `pure_zed_gap_closure`, `pure_zed_pre_retire_parity`, `zed/lib/arch/arch_test.zed`, `zed/tests/part16_*.zed`..`part23_*.zed`, and `libzed/tests/*_test.zed`) with `stage3` |
 | `.github/workflows/ci.yml` | 71 | `cargo run -p xtask -- cov` | Pure-Zed coverage & differential parity runner via `stage3` `zedc test --no-cache --dot-assign` + `zedc bench --dot-assign --size 64` |
-| `.github/workflows/release-v0.0.1.yml` | 116–134 | `dtolnay/rust-toolchain@master` + `actions/cache@v4` for `~/.cargo/` & `zed/build/cargo/` | Cache pinned `stage0` seed binary keyed by `rust-bootstrap-v0.1` SHA-256 |
-| `.github/workflows/release-v0.0.1.yml` | 141–147 | `cargo build --release --locked -p zedc` | `stage0` builds `stage1`, `stage1` builds `stage2`, `stage2` builds `stage3`, verify `sha256(stage2) == sha256(stage3)`, cross-compile target with `stage3` |
-| `.github/workflows/release-v0.0.1.yml` | 273–274 | `cargo test ... --test r8_stage2_3_fixpoint` | Direct shell fixpoint check: `stage1 -> stage2 -> stage3` with `cmp -s stage2 stage3` and `sha256sum` + `b3sum` equality under `PATH=/nonexistent` execution test |
-| `.github/workflows/release-v0.0.1.yml` | 282–283 | `cargo build --release --locked -p zedc` (WASI job host compiler) | Use the verified `stage3` Linux host binary downloaded from the `bootstrap` job |
-| `.github/workflows/release-v0.0.1.yml` | 381–386 | `cargo test ... --test r10_wasi_compiler_parity`, `--test r10_wasi_vs_native_compile_bench`, & `--test r10_wasi_full_compiler_e2e` | Direct `wasm-validate` + `wasmtime run` parity check against `stage3` native output on `zed/tests/selfhost_suite`, `selfhost_suite_part{2..15}`, `pure_zed_gap_closure`, `pure_zed_pre_retire_parity`, `part16_*.zed`..`part23_*.zed`, and `zed/tests/selfhost_bench_suite` (plus `scripts/bench_wasi_vs_native.sh`) |
+| `.github/workflows/release.yml` | 116–134 | `dtolnay/rust-toolchain@master` + `actions/cache@v4` for `~/.cargo/` & `zed/build/cargo/` | Cache pinned `stage0` seed binary keyed by `rust-bootstrap-v0.1` SHA-256 |
+| `.github/workflows/release.yml` | 141–147 | `cargo build --release --locked -p zedc` | `stage0` builds `stage1`, `stage1` builds `stage2`, `stage2` builds `stage3`, verify `sha256(stage2) == sha256(stage3)`, cross-compile target with `stage3` |
+| `.github/workflows/release.yml` | 273–274 | `cargo test ... --test r8_stage2_3_fixpoint` | Direct shell fixpoint check: `stage1 -> stage2 -> stage3` with `cmp -s stage2 stage3` and `sha256sum` + `b3sum` equality under `PATH=/nonexistent` execution test |
+| `.github/workflows/release.yml` | 282–283 | `cargo build --release --locked -p zedc` (WASI job host compiler) | Use the verified `stage3` Linux host binary downloaded from the `bootstrap` job |
+| `.github/workflows/release.yml` | 381–386 | `cargo test ... --test r10_wasi_compiler_parity`, `--test r10_wasi_vs_native_compile_bench`, & `--test r10_wasi_full_compiler_e2e` | Direct `wasm-validate` + `wasmtime run` parity check against `stage3` native output on `zed/tests/selfhost_suite`, `selfhost_suite_part{2..15}`, `pure_zed_gap_closure`, `pure_zed_pre_retire_parity`, `part16_*.zed`..`part23_*.zed`, and `zed/tests/selfhost_bench_suite` (plus `scripts/bench_wasi_vs_native.sh`) |
 
 ## 2. Post-Retirement 3-Stage Pipeline Architecture
 
@@ -56,9 +56,9 @@ Job 3: release (ubuntu-latest, needs: [cross-build-and-verify])
   └── Publish GitHub Release on `refs/tags/v*` (when `inputs.dry_run != true`)
 ```
 
-## 3. Validated Post-Retirement Workflow Diff Plan (`.github/workflows/release-v0.0.1.yml`)
+## 3. Validated Post-Retirement Workflow Diff Plan (`.github/workflows/release.yml`)
 
-When `crates/` is retired, apply the following minimal structural replacement to `.github/workflows/release-v0.0.1.yml`:
+When `crates/` is retired, apply the following minimal structural replacement to `.github/workflows/release.yml`:
 
 ```yaml
 jobs:

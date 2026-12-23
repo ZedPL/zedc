@@ -36,7 +36,7 @@ wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm versio
 
 ### Package Distribution Channels (Omarchy & Arch Linux Channel 9)
 
-- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin` direct `pacman` repo + `omarchy-pkgs` recipe):** Every tagged release builds `x86_64` and `aarch64` `.pkg.tar.zst` packages and a `zedpl.db.tar.gz` `pacman` repository (published to GitHub Releases and `https://zedpl.org/arch/$arch`), alongside an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe providing `zedpl`, `zedc`, `zedi`, and `zedsh`.
+- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin` packages + `omarchy-pkgs` recipe):** Every tagged release builds `x86_64` and `aarch64` `.pkg.tar.zst` packages (published to GitHub Releases; install a downloaded package with `sudo pacman -U`), alongside an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe providing `zedpl`, `zedc`, `zedi`, and `zedsh`.
 - **Channel 9b — Arch Linux AUR (`zedpl-bin`, deferred):** Direct AUR publication is **deferred** while AUR new-account sign-ups remain closed (the CI publisher auto-skips until AUR sign-ups reopen and `AUR_SSH_PRIVATE_KEY` is added). Arch Linux and Omarchy users are served directly by the Channel 9 `pacman` repository and `PKGBUILD`.
 - See [`docs/RELEASE_DISTRIBUTION_SETUP.md`](RELEASE_DISTRIBUTION_SETUP.md) for all 15 release channels, code signing, and notarization details.
 
