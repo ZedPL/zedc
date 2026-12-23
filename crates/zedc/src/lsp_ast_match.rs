@@ -169,7 +169,7 @@ fn parse_scope_and_limits(
     if let Some(raw_root) = obj.get("root").and_then(JsonVal::as_str) {
         req.root = Some(resolve_checked_path(raw_root, confine_root)?);
     } else if let Some(def) = default_root {
-        req.root = Some(def.to_path_buf());
+        req.root = Some(std::fs::canonicalize(def).unwrap_or_else(|_| def.to_path_buf()));
     }
     if let Some(arr) = obj.get("globs").and_then(JsonVal::as_arr) {
         req.globs = collect_str_arr(arr);
@@ -231,7 +231,7 @@ fn resolve_checked_path(raw: &str, confine_root: Option<&Path>) -> Result<PathBu
         PathBuf::from(raw)
     };
     let Some(root) = confine_root else {
-        return Ok(pb);
+        return Ok(std::fs::canonicalize(&pb).unwrap_or(pb));
     };
     resolve_confined_mcp_path(root, &pb)
         .map_err(|e| PatError::new("E_PAT_SYNTAX", format!("path escapes MCP root: {e}")))

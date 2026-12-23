@@ -13,7 +13,7 @@ use zed_driver::{EMBEDDED_SKILLS, hash_source_hex};
 
 use crate::mcp_access_notice::{CLAUDE_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
-    AUTHORING_PROMPT, URI_AUTHORING_PROMPT, URI_SKILLS_INDEX, extract_markdown_section,
+    URI_AUTHORING_PROMPT, URI_SKILLS_INDEX, extract_markdown_section, full_authoring_prompt,
 };
 use crate::protocol_commands::{serve_mcp_io, serve_mcp_io_with_root};
 use serde_json::Value;
@@ -139,12 +139,12 @@ fn mcp_resources_prompts_and_skill_prompt_tool() {
     let resps = run_mcp(&reqs, None);
     assert_eq!(resps.len(), reqs.len());
 
-    // resources/list has authoring + CLI reference + 4 grammar resources + index + every EMBEDDED_SKILLS topic
+    // resources/list has authoring + style guide + CLI reference + tooling sync + 4 grammar resources + index + every EMBEDDED_SKILLS topic
     let resources = resps[0]["result"]["resources"].as_array().unwrap();
-    assert_eq!(resources.len(), 8 + EMBEDDED_SKILLS.len());
+    assert_eq!(resources.len(), 9 + EMBEDDED_SKILLS.len());
 
     let prompt_txt = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
-    let expected_prompt = prepend_access_notice(AUTHORING_PROMPT);
+    let expected_prompt = prepend_access_notice(full_authoring_prompt());
     assert_eq!(prompt_txt, expected_prompt);
     assert!(prompt_txt.starts_with(CLAUDE_ACCESS_NOTICE.trim_end()));
     let r_txt = |idx: usize| {

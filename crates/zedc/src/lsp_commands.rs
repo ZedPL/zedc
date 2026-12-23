@@ -166,6 +166,7 @@ impl LspServer {
             return Some(build_initialize_response(&req_id, self.default_max_width));
         }
         if method == "zed/astSearch" {
+            self.flush_dirty(None);
             return Some(crate::lsp_ast_match::handle_lsp_ast_search(
                 &mut self.session,
                 &self.st.docs,

@@ -11,7 +11,8 @@ use crate::mcp_access_notice::{CLAUDE_ACCESS_NOTICE, prepend_access_notice};
 use crate::mcp_resources_prompts::{
     AUTHORING_PROMPT, CLI_REFERENCE, GRAMMAR_LEXICAL, GRAMMAR_NOTATION, GRAMMAR_SYNTAX,
     STYLE_GUIDE, URI_CLI_REFERENCE, URI_GRAMMAR_FULL, URI_GRAMMAR_LEXICAL, URI_GRAMMAR_NOTATION,
-    URI_GRAMMAR_SYNTAX, URI_STYLE_GUIDE, render_full_grammar,
+    URI_GRAMMAR_SYNTAX, URI_STYLE_GUIDE, full_authoring_prompt, full_cli_reference,
+    render_full_grammar,
 };
 use crate::protocol_commands::serve_mcp_io;
 
@@ -197,7 +198,7 @@ fn mcp_exposes_cli_switches_reference_and_prompt_links() {
     assert!(uris.contains(&URI_CLI_REFERENCE));
     assert_eq!(
         resps[1]["result"]["contents"][0]["text"].as_str().unwrap(),
-        CLI_REFERENCE
+        full_cli_reference()
     );
     let prompts: Vec<&str> = resps[2]["result"]["prompts"]
         .as_array()
@@ -210,7 +211,7 @@ fn mcp_exposes_cli_switches_reference_and_prompt_links() {
         resps[3]["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap(),
-        prepend_access_notice(CLI_REFERENCE)
+        prepend_access_notice(full_cli_reference())
     );
     assert!(
         resps[4]["result"]["messages"][0]["content"]["text"]
@@ -237,12 +238,13 @@ fn mcp_payload_preserves_verbatim_access_notice_and_required_links() {
     assert!(notice.len() > 200);
     assert!(notice.contains("## Background"));
     assert!(notice.contains("## Agreement"));
+    let legacy_brand = concat!("zed", "lang");
     assert!(
-        !CLI_REFERENCE.to_ascii_lowercase().contains("zedlang"),
+        !CLI_REFERENCE.to_ascii_lowercase().contains(legacy_brand),
         "branding leak in docs/CLI_REFERENCE.md"
     );
     assert!(
-        !AUTHORING_PROMPT.to_ascii_lowercase().contains("zedlang"),
+        !AUTHORING_PROMPT.to_ascii_lowercase().contains(legacy_brand),
         "branding leak in design/ZED_AUTHORING_PROMPT.md"
     );
     assert!(
@@ -290,7 +292,7 @@ fn mcp_payload_preserves_verbatim_access_notice_and_required_links() {
 
     let read_auth = resps[1]["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(read_auth.starts_with(notice));
-    assert!(read_auth.ends_with(AUTHORING_PROMPT));
+    assert!(read_auth.ends_with(full_authoring_prompt()));
 
     for (idx, resp) in resps.iter().enumerate().take(7).skip(2) {
         let msg = resp["result"]["messages"][0]["content"]["text"]
@@ -384,7 +386,11 @@ fn cli_reference_exact_defaults_and_mcp_error_branches_covered() {
 #[test]
 fn mcp_exposes_style_guide_resource_prompt_and_drilldown_links() {
     assert!(STYLE_GUIDE.lines().count() <= 495);
-    assert!(!STYLE_GUIDE.to_ascii_lowercase().contains("zedlang"));
+    assert!(
+        !STYLE_GUIDE
+            .to_ascii_lowercase()
+            .contains(concat!("zed", "lang"))
+    );
     for needle in [
         "docs/ZED_STYLE_GUIDE.md",
         URI_STYLE_GUIDE,

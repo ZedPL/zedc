@@ -10,13 +10,17 @@ use zedc::LspServer;
 fn zedc_lsp_initialize_and_completion_rpc_roundtrip() {
     let mut srv = LspServer::new(110, SyntaxMode::DotAssign);
 
-    // 1. `initialize` advertises `completionProvider` with trigger characters `.` and `?`.
+    // 1. `initialize` advertises `completionProvider` with trigger characters `.`, `?`, `:`, `@`, `#`.
     let init_resp = srv
         .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         .expect("init response");
     assert!(init_resp.contains("\"completionProvider\""), "{init_resp}");
     assert!(
-        init_resp.contains("\"triggerCharacters\":[\".\",\"?\"]"),
+        init_resp.contains("\"triggerCharacters\":[\".\",\"?\",\":\",\"@\",\"#\"]"),
+        "{init_resp}"
+    );
+    assert!(
+        init_resp.contains("\"codeActionProvider\":true"),
         "{init_resp}"
     );
 

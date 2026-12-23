@@ -6,12 +6,17 @@
 
 use std::path::PathBuf;
 
-use zed_driver::{JsonWriter, LspWorkspaceSession, SEMANTIC_TOKEN_TYPES, WatchProbeStatus};
+use zed_driver::{JsonWriter, LspWorkspaceSession, WatchProbeStatus};
 
 use crate::lsp_json::{
     JsonVal, RpcId, line_span_at, scalar_col_to_utf16_col, utf16_col_to_scalar_col,
 };
 use crate::lsp_workspace as ws;
+
+#[path = "lsp_ext_rpc.rs"]
+mod ext_rpc;
+
+pub(crate) use ext_rpc::write_semantic_capabilities;
 
 pub(crate) fn extract_position(val: Option<&JsonVal>) -> Option<(usize, usize)> {
     let pos = val?;
@@ -66,35 +71,6 @@ pub(crate) fn json_rpc_error(id: &RpcId, code: i32, msg: &str) -> String {
     w.finish()
 }
 
-/// Writes semantic LSP capabilities (`hoverProvider`, `definitionProvider`,
-/// `semanticTokensProvider`, `inlayHintProvider`, and `zedLiveEvolve`) inside
-/// `initialize.result.capabilities`.
-pub(crate) fn write_semantic_capabilities(w: &mut JsonWriter) {
-    w.field_bool("hoverProvider", true);
-    w.field_bool("definitionProvider", true);
-    w.field_bool("inlayHintProvider", true);
-    w.begin_field_obj("completionProvider");
-    w.begin_field_arr("triggerCharacters");
-    w.str_val(".");
-    w.str_val("?");
-    w.end_arr();
-    w.field_bool("resolveProvider", false);
-    w.end_obj();
-    w.begin_field_obj("semanticTokensProvider");
-    w.begin_field_obj("legend");
-    w.begin_field_arr("tokenTypes");
-    for &tt in SEMANTIC_TOKEN_TYPES {
-        w.str_val(tt);
-    }
-    w.end_arr();
-    w.begin_field_arr("tokenModifiers");
-    w.str_val("declaration");
-    w.end_arr();
-    w.end_obj();
-    w.field_bool("full", true);
-    w.end_obj();
-}
-
 /// Writes `zedLiveEvolve` experimental capability metadata inside `initialize`.
 pub(crate) fn write_live_evolve_experimental(w: &mut JsonWriter) {
     w.begin_field_obj("zedLiveEvolve");
@@ -126,6 +102,7 @@ pub(crate) fn dispatch_session_request(
             params,
         )),
         "textDocument/completion" => Some(handle_completion(session, docs, id, params)),
+        "textDocument/codeAction" => Some(ext_rpc::handle_code_action(session, docs, id, params)),
         "textDocument/semanticTokens/full" => {
             Some(handle_semantic_tokens(session, docs, id, params))
         }
@@ -137,7 +114,7 @@ pub(crate) fn dispatch_session_request(
         _ => None,
     }
 }
-fn sync_doc_from_params(
+pub(crate) fn sync_doc_from_params(
     session: &mut LspWorkspaceSession,
     docs: &zed_hash::FastHashMap<String, String>,
     id: &RpcId,
@@ -182,7 +159,7 @@ fn scalar_col_on_line_to_utf16(src: &str, line: usize, scalar_col: usize) -> usi
     })
 }
 
-fn byte_offset_to_utf16_pos(src: &str, byte_offset: usize) -> (usize, usize) {
+pub(crate) fn byte_offset_to_utf16_pos(src: &str, byte_offset: usize) -> (usize, usize) {
     let mut clamped = byte_offset.min(src.len());
     while clamped > 0 && !src.is_char_boundary(clamped) {
         clamped -= 1;
@@ -299,12 +276,32 @@ fn handle_completion(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let trigger_items = ext_rpc::collect_trigger_completions(&src, line, col);
     let items = session.complete(&uri, line, col);
-    let mut w = begin_rpc_response(128 + items.len() * 128, id);
+    let mut seen = zed_hash::FastHashSet::default();
+    let mut w = begin_rpc_response(128 + (trigger_items.len() + items.len()) * 128, id);
     w.begin_field_obj("result");
     w.field_bool("isIncomplete", false);
     w.begin_field_arr("items");
-    for (rank, it) in items.iter().enumerate() {
+    let mut rank = 0usize;
+    for t in &trigger_items {
+        if !seen.insert(t.label) {
+            continue;
+        }
+        w.begin_obj();
+        w.field_str("label", t.label);
+        w.field_usize("kind", t.kind_code);
+        w.field_str("detail", t.detail);
+        w.field_str("insertText", t.label);
+        w.field_str("sortText", &format!("{rank:05}"));
+        w.field_bool("subtypeCompatible", true);
+        w.end_obj();
+        rank += 1;
+    }
+    for it in &items {
+        if !seen.insert(it.label.as_str()) {
+            continue;
+        }
         w.begin_obj();
         w.field_str("label", &it.label);
         w.field_usize("kind", it.kind.lsp_code() as usize);
@@ -313,6 +310,7 @@ fn handle_completion(
         w.field_str("sortText", &format!("{rank:05}"));
         w.field_bool("subtypeCompatible", it.subtype_compatible);
         w.end_obj();
+        rank += 1;
     }
     w.end_arr();
     w.end_obj();

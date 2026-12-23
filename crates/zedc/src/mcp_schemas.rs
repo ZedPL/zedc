@@ -150,7 +150,7 @@ fn write_core_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "skill_prompt",
-        "Return version-pinned Zed authoring summary & index (linking `zed://docs/style-guide`, `zed://grammar/full`, `zed://docs/cli-reference`, DAG architecture, <=500 LOC, DRY, coverage, 1x->8x O(n log n) PMU scaling, and Markdown docstrings) or a specific embedded skill topic/section.",
+        "Return version-pinned zedpl authoring prompt for Zed packages (covering @sentinel single/double-ended forms, disjoint domain-atom rewrites, bounded byte_at/char_at, `with prop: val` pipe syntax, AST match `${var:kind}`/JSON span map, RP-DAG LSP watcher, Rattle/Rain `proof --audit`/`cache`/`opt-audit`, and `zed://docs/{style-guide,cli-reference,tooling-sync}`, `zed://grammar/full`) or a specific embedded skill topic/section.",
         &[
             ("topic", "string", "Optional embedded skill topic id."),
             ("section", "string", "Optional `##` section heading filter."),
@@ -168,7 +168,7 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "lsp_diagnostics",
-        "Return live parse, resolve, type, effect, and lint diagnostics for a .zed file.",
+        "Return live RP-DAG incremental parse, resolve, type, effect, and `@sentinel`/`W_SILENT_SENTINEL` lint diagnostics for a .zed file.",
         FILE_OPT_CONTENT,
         &["file"],
     );
@@ -232,17 +232,17 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "lsp_ast_match",
-        "Typed structural AST pattern & type-signature search across the workspace (`zed/astSearch`, Ch. VI.6).",
+        "Typed structural AST pattern & type-signature search across Zed packages (`zed/astSearch`, Ch. VI.6), returning `$match`/`$sym -> CaptureRecord` JSON span maps with zero `with prop: val` conflict.",
         &[
             (
                 "pattern",
                 "string",
-                "Zed AST pattern with self-delimited `${...}` metavariables (unique `$sym` names).",
+                "Zed AST pattern with self-delimited `${var:kind}` metavariables (unique `$sym` names; bare `$prop:` is plain `$prop` + Zed `:`).",
             ),
             (
                 "signature",
                 "string",
-                "Zed type-signature pattern (e.g. `($T, int) -> $R`).",
+                "Zed type-signature pattern (e.g. `($T, int) -> $R | #outOfBounds`).",
             ),
             (
                 "kind",
@@ -250,14 +250,29 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
                 "Root: auto|expr|stmt|stmts|decl|type|pat|arm|else_arm|annot|unit|signature.",
             ),
             (
+                "decl_kinds",
+                "array",
+                "Optional declaration kind filters for signature matching.",
+            ),
+            (
                 "slots",
                 "object",
-                "Per-slot constraints keyed by `$sym` (kind, in, not_in, regex, type, type_mode, has_annot, lacks_annot, pure, primed, has_payload, dot_exposed, if_style).",
+                "Per-slot constraints keyed by `$sym` (kind, min, max, in, not_in, regex, type, type_mode, has_annot, lacks_annot, pure, primed, has_payload, dot_exposed, if_style).",
             ),
             (
                 "where",
                 "array",
                 "Cross-slot relations (`same_symbol`, `same_ast`, `same_def`, `same_type`, `subtype`, `disjoint_type`, `overlaps_type`, `in_scope_of`, and `not_*`).",
+            ),
+            (
+                "ordered",
+                "boolean",
+                "Optional override for ordered vs unordered container matching.",
+            ),
+            (
+                "type_mode",
+                "string",
+                "Signature matching mode: structural|subtype|union_contains.",
             ),
             (
                 "root",
@@ -271,10 +286,26 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
                 "Optional explicit file paths or file:// URIs.",
             ),
             (
+                "file",
+                "string",
+                "Optional single file path or file:// URI to sync and match.",
+            ),
+            (
+                "content",
+                "string",
+                "Optional unsaved source text override paired with `file`.",
+            ),
+            (
+                "max_files",
+                "integer",
+                "Maximum .zed files scanned (default 10000).",
+            ),
+            (
                 "max_matches",
                 "integer",
                 "Maximum matches returned (default 1000).",
             ),
+            ("offset", "integer", "Pagination offset into matches."),
             (
                 "include_types",
                 "boolean",
@@ -285,6 +316,21 @@ fn write_lsp_nav_tools(w: &mut JsonWriter) {
                 "boolean",
                 "Attach resolved `def_location` on symbol captures.",
             ),
+            (
+                "pure_only",
+                "boolean",
+                "Restrict matches to pure callables.",
+            ),
+            (
+                "no_writes",
+                "boolean",
+                "Restrict matches to non-writing callables.",
+            ),
+            (
+                "exported_only",
+                "boolean",
+                "Restrict matches to exported (non-local) declarations.",
+            ),
         ],
         &[],
     );
@@ -294,7 +340,7 @@ fn write_lsp_edit_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "lsp_completions",
-        "Return semantic completions with kinds and signatures at a position.",
+        "Return semantic and trigger-aware (`.`, `?`, `::`, `@`, `*.`, `#`) completions with kinds and signatures at a position.",
         FILE_POS_OPT_CONTENT,
         &["file", "line", "character"],
     );
@@ -329,7 +375,7 @@ fn write_lsp_edit_tools(w: &mut JsonWriter) {
     write_tool_schema(
         w,
         "lsp_code_actions",
-        "Return quick-fixes and mechanical repair actions overlapping a position/range.",
+        "Return quick-fixes (`@sentinel`, disjoint domain-atom rewrite, `.where(`, and compiler repairs) overlapping a position/range.",
         &[
             (
                 "file",

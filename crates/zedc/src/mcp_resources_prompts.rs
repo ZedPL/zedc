@@ -19,6 +19,14 @@ pub(crate) const GRAMMAR_SYNTAX: &str = include_str!("../../../zed/grammar/synta
 use crate::lsp_json::JsonVal;
 use crate::mcp_access_notice::prepend_access_notice;
 
+#[path = "mcp_sync_addendum.rs"]
+mod sync_addendum;
+
+pub(crate) use sync_addendum::{
+    AUTHORING_SYNC_ADDENDUM, PROMPT_SPECS, STATIC_GRAMMAR_AND_INDEX_RESOURCES, URI_TOOLING_SYNC,
+    engineering_sync_prompt, full_authoring_prompt, full_cli_reference,
+};
+
 pub(crate) const URI_AUTHORING_PROMPT: &str = "zed://prompt/authoring";
 pub(crate) const URI_STYLE_GUIDE: &str = "zed://docs/style-guide";
 pub(crate) const URI_CLI_REFERENCE: &str = "zed://docs/cli-reference";
@@ -90,13 +98,14 @@ pub(crate) fn handle_skill_prompt_tool(
         return Ok(render_skill_slice(&slice, true));
     }
     let version = env!("CARGO_PKG_VERSION");
-    let full_prompt = prepend_access_notice(AUTHORING_PROMPT);
+    let authored = full_authoring_prompt();
+    let full_prompt = prepend_access_notice(authored);
     let digest = hash_source_hex(&full_prompt);
-    let sections = markdown_sections(AUTHORING_PROMPT);
+    let sections = markdown_sections(authored);
     let want_full = full.unwrap_or(true);
     let sec_filter = section.map(str::trim).filter(|s| !s.is_empty());
     let content = match sec_filter {
-        Some(q) => match extract_markdown_section(AUTHORING_PROMPT, q) {
+        Some(q) => match extract_markdown_section(authored, q) {
             Some(found) => prepend_access_notice(&found),
             None => bail!(
                 "no section matching `{q}` in authoring prompt; available sections: {}",
@@ -105,7 +114,7 @@ pub(crate) fn handle_skill_prompt_tool(
         },
         None if want_full => full_prompt.clone(),
         None => prepend_access_notice(&format!(
-            "zedc {version} authoring prompt (blake3={digest}, sections={})",
+            "zedc {version} authoring prompt (zedpl, blake3={digest}, sections={})",
             sections.len()
         )),
     };
@@ -117,6 +126,7 @@ pub(crate) fn handle_skill_prompt_tool(
     w.field_str("style_guide_uri", URI_STYLE_GUIDE);
     w.field_str("grammar_uri", URI_GRAMMAR_FULL);
     w.field_str("cli_reference_uri", URI_CLI_REFERENCE);
+    w.field_str("tooling_sync_uri", URI_TOOLING_SYNC);
     w.field_bool("full", want_full && sec_filter.is_none());
     w.field_usize("bytes", full_prompt.len());
     w.field_usize("approx_tokens", full_prompt.len().div_ceil(4));
@@ -138,47 +148,22 @@ fn short_blake3(text: &str) -> String {
     h[..12.min(h.len())].to_owned()
 }
 
-const STATIC_GRAMMAR_AND_INDEX_RESOURCES: [(&str, &str, &str, &str); 4] = [
-    (
-        URI_GRAMMAR_SYNTAX,
-        "Zed Syntax Grammar (zed/grammar/syntax.peg)",
-        "Normative Zed PEG syntax productions (`zed/grammar/syntax.peg`).",
-        "text/plain",
-    ),
-    (
-        URI_GRAMMAR_LEXICAL,
-        "Zed Lexical Grammar (zed/grammar/lexical.peg)",
-        "Normative Zed PEG lexical tokens and literals (`zed/grammar/lexical.peg`).",
-        "text/plain",
-    ),
-    (
-        URI_GRAMMAR_NOTATION,
-        "Zed Grammar Notation (zed/grammar/notation.peg)",
-        "PEG operator notation conventions (`zed/grammar/notation.peg`).",
-        "text/plain",
-    ),
-    (
-        URI_SKILLS_INDEX,
-        "Zed Skills Index",
-        "Deterministic JSON index of all embedded Zed compiler skill topics and prelude digest.",
-        "application/json",
-    ),
-];
-
 /// Writes the MCP 2024-11-05 `resources/list` `result` object.
 pub(crate) fn write_mcp_resources_list_result(w: &mut JsonWriter) {
+    let authored = full_authoring_prompt();
+    let cli_ref = full_cli_reference();
     let prompt_desc = format!(
-        "Version-pinned Zed authoring & durable software engineering prompt (zedc {}, blake3:{}; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, idiomatic Zed, canonical style guide docs/ZED_STYLE_GUIDE.md at {URI_STYLE_GUIDE}; ZedDoc Markdown docstrings at design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard; full PEG grammar zed/grammar/{{notation,lexical,syntax}}.peg at {URI_GRAMMAR_FULL}; all CLI switches docs/CLI_REFERENCE.md at {URI_CLI_REFERENCE}).",
+        "Version-pinned zedpl authoring & durable software engineering prompt for Zed packages (zedc {}, blake3:{}; DAG architecture, <=500 LOC, DRY, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, idiomatic Zed, @sentinel & disjoint domain-atom rewrites, bounded byte_at/char_at, `with prop: val` pipe syntax, AST match `${{var:kind}}`/JSON span map, RP-DAG LSP watcher, Rattle/Rain `proof --audit`/`cache`/`opt-audit`; style guide docs/ZED_STYLE_GUIDE.md at {URI_STYLE_GUIDE}; ZedDoc Markdown docstrings at design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard; full PEG grammar zed/grammar/{{notation,lexical,syntax}}.peg at {URI_GRAMMAR_FULL}; all CLI switches docs/CLI_REFERENCE.md at {URI_CLI_REFERENCE}; sync digest at {URI_TOOLING_SYNC}).",
         env!("CARGO_PKG_VERSION"),
-        short_blake3(AUTHORING_PROMPT)
+        short_blake3(authored)
     );
     let style_desc = format!(
-        "Canonical Zed idiomatic style guide & durability standards with verified before/after examples (docs/ZED_STYLE_GUIDE.md, blake3:{}).",
+        "Canonical zedpl idiomatic style guide & package durability standards with @sentinel, disjoint atom rewrites, bounded byte_at/char_at, and verified before/after examples (docs/ZED_STYLE_GUIDE.md, blake3:{}).",
         short_blake3(STYLE_GUIDE)
     );
     let cli_desc = format!(
-        "Complete zedc compiler CLI reference covering all global switches, subcommands, flags, and environment variables (docs/CLI_REFERENCE.md, blake3:{}).",
-        short_blake3(CLI_REFERENCE)
+        "Complete zedpl `zedc` compiler CLI reference covering all global switches, subcommands, Rattle/Rain tooling (`proof --audit`, `cache`, `opt-audit`), flags, and environment variables (docs/CLI_REFERENCE.md, blake3:{}).",
+        short_blake3(cli_ref)
     );
     let gram_desc = format!(
         "Complete normative Zed PEG grammar (notation.peg + lexical.peg + syntax.peg, blake3:{}).",
@@ -246,10 +231,14 @@ pub(crate) fn read_mcp_resource(
 ) -> std::result::Result<(&'static str, String), (i64, String)> {
     match uri {
         URI_AUTHORING_PROMPT => {
-            return Ok(("text/markdown", prepend_access_notice(AUTHORING_PROMPT)));
+            return Ok((
+                "text/markdown",
+                prepend_access_notice(full_authoring_prompt()),
+            ));
         }
         URI_STYLE_GUIDE => return Ok(("text/markdown", STYLE_GUIDE.to_owned())),
-        URI_CLI_REFERENCE => return Ok(("text/markdown", CLI_REFERENCE.to_owned())),
+        URI_CLI_REFERENCE => return Ok(("text/markdown", full_cli_reference().to_owned())),
+        URI_TOOLING_SYNC => return Ok(("text/markdown", AUTHORING_SYNC_ADDENDUM.to_owned())),
         URI_GRAMMAR_FULL => return Ok(("text/plain", render_full_grammar())),
         URI_GRAMMAR_SYNTAX => return Ok(("text/plain", GRAMMAR_SYNTAX.to_owned())),
         URI_GRAMMAR_LEXICAL => return Ok(("text/plain", GRAMMAR_LEXICAL.to_owned())),
@@ -285,55 +274,6 @@ pub(crate) fn write_mcp_resource_read_result(
     w.end_arr();
     w.end_obj();
 }
-
-type PromptArg = (&'static str, &'static str, bool);
-type PromptSpec = (&'static str, &'static str, &'static [PromptArg]);
-
-const A_SEC: PromptArg = ("section", "Optional `##` section heading filter.", false);
-const A_FOC: PromptArg = ("focus", "Alias for `section`.", false);
-const A_PART: PromptArg = (
-    "part",
-    "Optional: `full` (default), `syntax`, `lexical`, `notation`.",
-    false,
-);
-const A_TOP: PromptArg = (
-    "topic",
-    "Embedded skill topic id (see `zed://skills/index`).",
-    true,
-);
-
-const PROMPT_SPECS: &[PromptSpec] = &[
-    (
-        "zed-authoring",
-        "Version-pinned Zed language authoring summary & index (or a targeted section such as `Durable`); drill down into `zed://docs/style-guide`, `zed://grammar/full`, and `zed://docs/cli-reference` for specifics.",
-        &[A_SEC, A_FOC],
-    ),
-    (
-        "zed-style-guide",
-        "Canonical Zed idiomatic style guide & durability standards (`docs/ZED_STYLE_GUIDE.md`, `zed://docs/style-guide`).",
-        &[A_SEC],
-    ),
-    (
-        "zed-engineering",
-        "Durable software engineering standards for moderate-to-large Zed codebases (nested-ring DAG architecture, <=500 LOC, DRY/layer promotion, >=95% coverage, 1x->8x O(n log n) PMU benchmarks, Markdown docstrings, idiomatic Zed).",
-        &[],
-    ),
-    (
-        "zed-cli",
-        "Complete `zedc` compiler command-line reference (all global switches, subcommands, flags, shorthands, and environment variables from `docs/CLI_REFERENCE.md`).",
-        &[A_SEC],
-    ),
-    (
-        "zed-grammar",
-        "Complete normative Zed PEG grammar (`notation.peg` + `lexical.peg` + `syntax.peg`) or a single grammar file.",
-        &[A_PART],
-    ),
-    (
-        "zed-skill",
-        "Retrieve a specific embedded Zed compiler skill topic as an authoring prompt.",
-        &[A_TOP, A_SEC],
-    ),
-];
 
 /// Writes the MCP 2024-11-05 `prompts/list` `result` object.
 pub(crate) fn write_mcp_prompts_list_result(w: &mut JsonWriter) {
@@ -401,33 +341,29 @@ pub(crate) fn get_mcp_prompt(
     };
     let (desc, body) = match name {
         "zed-authoring" => resolve_section_prompt(
-            AUTHORING_PROMPT,
+            full_authoring_prompt(),
             "authoring prompt",
             arg_str("section").or_else(|| arg_str("focus")),
-            "Version-pinned Zed authoring prompt",
+            "Version-pinned zedpl authoring prompt",
         )?,
         "zed-style-guide" => resolve_section_prompt(
             STYLE_GUIDE,
             "style guide",
             arg_str("section"),
-            "Canonical Zed idiomatic style guide",
+            "Canonical zedpl idiomatic style guide",
         )?,
-        "zed-engineering" => {
-            let text = extract_markdown_section(AUTHORING_PROMPT, "10. Durable")
-                .unwrap_or_else(|| AUTHORING_PROMPT.to_owned());
-            (
-                format!(
-                    "Durable software engineering standards for moderate-to-large Zed codebases (zedc {})",
-                    env!("CARGO_PKG_VERSION")
-                ),
-                text,
-            )
-        }
+        "zed-engineering" => (
+            format!(
+                "Durable software engineering standards for moderate-to-large zedpl packages (zedc {})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            engineering_sync_prompt().to_owned(),
+        ),
         "zed-cli" => resolve_section_prompt(
-            CLI_REFERENCE,
+            full_cli_reference(),
             "CLI reference",
             arg_str("section"),
-            "Complete zedc CLI reference",
+            "Complete zedpl zedc CLI reference",
         )?,
         "zed-grammar" => resolve_grammar_prompt(arg_str("part").unwrap_or("full"))?,
         "zed-skill" => {
