@@ -1,0 +1,347 @@
+//! Rain §3 PLDI 2025 offset-labeled union-find (`x = y + c`) $O(\alpha(n))$ fast-path over
+//! `domains.labeled_uf`.
+//!
+//! Provides an ergonomic integer-variable interface (`union_offset`, path-compressed `find_offset`,
+//! `query_diff`, contradiction detection for `x = x + c` with `c != 0` and inconsistent offset cycles)
+//! together with a `DiffConstraint` equality-pair fast-path solver (`luf_solve_diff_fast_path`) that solves
+//! pure offset-equality + unary-bound systems in $O(m\,\alpha(n))$ and falls back cleanly to `DiffGraph`
+//! whenever asymmetric inequalities require general difference solving.
+
+import domains.constraint.{DiffConstraint, var_id};
+import domains.labeled_uf.{
+    LabeledUf,
+    OptI128,
+    RootBounds,
+    UfContradiction,
+    UnionOutcome,
+    labeled_uf_contradiction,
+    labeled_uf_find_root,
+    labeled_uf_is_bottom,
+    labeled_uf_new,
+    labeled_uf_var_count,
+};
+import domains.labeled_uf_lattice.{labeled_uf_join, labeled_uf_meet};
+import domains.labeled_uf_ops.{
+    labeled_uf_bounds_of,
+    labeled_uf_constrain_bounds,
+    labeled_uf_diff,
+    labeled_uf_prove_in_bounds,
+    labeled_uf_union_offset,
+};
+
+/// Canonical offset representation `val(x) == val(root) + offset` returned by [find_offset].
+///
+/// ## Fields
+/// - [root]: Canonical representative variable index.
+/// - [offset]: Exact additive offset from [root].
+struct LufOffset { root: int, offset: int }
+
+/// Outcome classification for an offset-equality or bound assertion on [LufState].
+///
+/// ## Variants
+/// - [#merged]: Distinct classes merged or root bounds strictly tightened.
+/// - [#redundant]: Assertion was already entailed by existing equalities/bounds.
+/// - [#contradiction]: Assertion contradicted existing facts (e.g. `x = x + c` for `c != 0`).
+/// - [#overflow]: Intermediate `i128` arithmetic overflowed; state remained sound and unchanged.
+type LufUnionStatus = #merged | #redundant | #contradiction(witness: UfContradiction) | #overflow;
+
+/// Offset-labeled union-find fast-path state wrapping `LabeledUf` with merge/contradiction counters.
+///
+/// ## Fields
+/// - [uf]: Underlying path-compressing `LabeledUf` forest.
+/// - [merges]: Count of non-redundant merges or bound tightenings performed.
+/// - [contradictions]: Count of contradictions detected.
+struct LufState { uf: LabeledUf, merges: int, contradictions: int }
+
+/// Outcome of attempting the $O(m\,\alpha(n))$ LUF fast-path over a `DiffConstraint` system.
+///
+/// ## Variants
+/// - [#sat]: Every binary constraint paired into exact `x = y + c` equalities and the system is satisfiable.
+/// - [#unsat]: Contradictory offset cycle or empty bound interval detected immediately with [witness].
+/// - [#fallbackToDiffGraph]: System contains asymmetric inequalities, out-of-range vars, or `i128` overflow
+///   requiring the general `DiffGraph` solver.
+type LufFastPathResult = #sat(state: LufState) | #unsat(witness: UfContradiction) | #fallbackToDiffGraph;
+
+/// Directed bound pair accumulated for canonical unordered variable pair `(lo, hi)` (`lo < hi`).
+///
+/// `fwd_ub` bounds `val(hi) - val(lo) <= fwd_ub`; `rev_ub` bounds `val(lo) - val(hi) <= rev_ub`.
+local struct EdgeBounds { fwd_ub: OptI128, rev_ub: OptI128 }
+
+/// Accumulated unary scalar constraint (`lo <= var <= hi`) deferred during fast-path classification.
+local struct UnaryBoundItem { var_idx: int, lo: OptI128, hi: OptI128 }
+
+/// Creates a fresh unconstrained [LufState] for `0..<var_count`.
+///
+/// ## Params
+/// - [var_count]: Initial number of variables (`>= 0`).
+///
+/// ## Returns
+/// Unconstrained [LufState].
+luf_new(var_count: int) -> LufState = LufState(uf: labeled_uf_new(var_count), merges: 0, contradictions: 0);
+
+/// Returns the number of tracked variables in [st].
+luf_var_count(st: LufState) -> int = labeled_uf_var_count(st.uf);
+
+/// Returns `true` iff a contradiction has been detected in [st].
+luf_is_contradictory(st: LufState) -> bool = labeled_uf_is_bottom(st.uf);
+
+/// Returns the contradiction witness recorded in [st], or `#none` when satisfiable.
+luf_contradiction(st: LufState) -> UfContradiction | #none = match labeled_uf_contradiction(st.uf) {
+    #none -> #none,
+    #some(w) -> w,
+};
+
+/// Result of an offset-equality or bound-constraining step on [LufState].
+///
+/// ## Fields
+/// - [state]: Updated [LufState].
+/// - [status]: Classification of the assertion (`#merged`, `#redundant`, `#contradiction`, or `#overflow`).
+struct LufStep { state: LufState, status: LufUnionStatus }
+
+/// Maps a `LabeledUf` `UnionOutcome` onto [LufState] telemetry and [LufStep].
+local apply_outcome(st: LufState, next_uf: LabeledUf, outcome: UnionOutcome) -> LufStep {
+    match outcome {
+        #merged -> LufStep(state: st with { uf = next_uf, merges = st.merges + 1 }, status: #merged),
+        #redundant -> LufStep(state: st with { uf = next_uf }, status: #redundant),
+        #contradiction(w) -> LufStep(
+            state: st with { uf = next_uf, contradictions = st.contradictions + 1 },
+            status: #contradiction(witness: w),
+        ),
+        #overflow -> LufStep(state: st with { uf = next_uf }, status: #overflow),
+    }
+}
+
+/// Path-compressed $O(\alpha(n))$ `find` returning `(updated_state, LufOffset | #outOfBounds)`.
+///
+/// The returned `LufOffset(root:, offset:)` satisfies `val(x) == val(root) + offset`.
+///
+/// ## Params
+/// - [st]: Current [LufState].
+/// - [x]: Variable index.
+///
+/// ## Returns
+/// Updated [LufState] with compressed parent chain paired with [LufOffset] or `#outOfBounds`.
+find_offset(st: LufState, x: int) -> (LufState, LufOffset | #outOfBounds) {
+    (uf1, res) = labeled_uf_find_root(st.uf, x);
+    st1 = st with { uf = uf1 };
+    match res { #none -> (st1, #outOfBounds), #some(root, off) -> (st1, LufOffset(root:, offset: off)) }
+}
+
+/// Asserts exact offset equality `x = y + c` (`val(x) - val(y) == c`) in $O(\alpha(n))$.
+///
+/// Immediately detects self-contradictions `x = x + c` (`c != 0`) and multi-hop cycle contradictions,
+/// transitioning [st] to bottom with a concrete `UfContradiction` witness.
+///
+/// ## Params
+/// - [st]: Current [LufState].
+/// - [x]: Left-hand variable index.
+/// - [y]: Right-hand variable index.
+/// - [c]: Exact integer offset (`i128` range).
+///
+/// ## Returns
+/// [LufStep] carrying updated [LufState] and [LufUnionStatus].
+union_offset(st: LufState, x: int, y: int, c: int) -> LufStep {
+    step = labeled_uf_union_offset(st.uf, var_id(x), var_id(y), c);
+    apply_outcome(st, step.uf, step.outcome)
+}
+
+/// Queries the exact implied difference `x - y` (`c` such that `x = y + c`) in $O(\alpha(n))$.
+///
+/// ## Params
+/// - [st]: Current [LufState].
+/// - [x]: Left-hand variable index.
+/// - [y]: Right-hand variable index.
+///
+/// ## Returns
+/// Pair `(compressed_state, c | #unknown)`.
+query_diff(st: LufState, x: int, y: int) -> (LufState, int | #unknown) {
+    (uf1, res) = labeled_uf_diff(st.uf, var_id(x), var_id(y));
+    st1 = st with { uf = uf1 };
+    match res { #none -> (st1, #unknown), #some(v) -> (st1, v) }
+}
+
+/// Constrains scalar bounds `lo <= x <= hi` on variable [x]'s equivalence class in $O(\alpha(n))$.
+///
+/// ## Params
+/// - [st]: Current [LufState].
+/// - [x]: Target variable index.
+/// - [lo]: Optional inclusive lower bound.
+/// - [hi]: Optional inclusive upper bound.
+///
+/// ## Returns
+/// [LufStep] carrying updated [LufState] and [LufUnionStatus].
+luf_constrain_bounds(st: LufState, x: int, lo: OptI128, hi: OptI128) -> LufStep {
+    step = labeled_uf_constrain_bounds(st.uf, var_id(x), lo, hi);
+    apply_outcome(st, step.uf, step.outcome)
+}
+
+/// Queries the tightest implied closed bounds `[lo, hi]` for variable [x] in $O(\alpha(n))$.
+luf_bounds_of(st: LufState, x: int) -> (LufState, RootBounds | #unknown) {
+    (uf1, res) = labeled_uf_bounds_of(st.uf, var_id(x));
+    st1 = st with { uf = uf1 };
+    match res { #none -> (st1, #unknown), #some(b) -> (st1, b) }
+}
+
+/// Proves array bounds-check safety `0 <= idx < len` in $O(\alpha(n))$.
+luf_prove_in_bounds(st: LufState, idx: int, len: int) -> (LufState, bool) {
+    (uf1, ok) = labeled_uf_prove_in_bounds(st.uf, var_id(idx), var_id(len));
+    (st with { uf = uf1 }, ok)
+}
+
+/// Conjunction (meet) of two [LufState] domains in $O(n\,\alpha(n))$.
+luf_meet(a: LufState, b: LufState) -> LufState {
+    m = labeled_uf_meet(a.uf, b.uf);
+    LufState(uf: m, merges: a.merges + b.merges, contradictions: if labeled_uf_is_bottom(m) then 1 else 0)
+}
+
+/// Disjunction (abstract join) of two [LufState] domains in $O(n\,\alpha(n))$.
+luf_join(a: LufState, b: LufState) -> LufState {
+    j = labeled_uf_join(a.uf, b.uf);
+    LufState(uf: j, merges: 0, contradictions: if labeled_uf_is_bottom(j) then 1 else 0)
+}
+
+/// Tightens an optional upper bound with `min(old, b)`.
+local tighten_ub(cur: OptI128, b: int) -> OptI128 = match cur {
+    #none -> #some(v: b),
+    #some(old) -> #some(v: if b < old then b else old),
+};
+
+/// Records one binary difference constraint `to - from <= bound` into canonical `(lo, hi)` edge pairs.
+local record_diff_edge(
+    edges: Map((int, int), EdgeBounds),
+    keys: [(int, int)],
+    to_id: int,
+    from_id: int,
+    bound: int,
+) -> (Map((int, int), EdgeBounds), [(int, int)]) {
+    is_fwd = to_id > from_id;
+    key = if is_fwd then (from_id, to_id) else (to_id, from_id);
+    (eb0, next_keys) = match edges.get(key) {
+        #notFound -> (EdgeBounds(fwd_ub: #none, rev_ub: #none), keys.push(key)),
+        existing -> (existing, keys),
+    };
+    eb1 = if is_fwd { eb0 with { fwd_ub = tighten_ub(eb0.fwd_ub, bound) } } else {
+        eb0 with { rev_ub = tighten_ub(eb0.rev_ub, bound) }
+    };
+    (edges.set(key, eb1), next_keys)
+}
+
+/// Applies all collected unary bounds onto [st0], returning `#sat`, `#unsat`, or `#fallbackToDiffGraph`.
+local apply_fast_path_unaries(st0: LufState, unaries: [UnaryBoundItem]) -> LufFastPathResult {
+    res = loop i {
+        initial .st = st0;
+        initial .outcome: LufFastPathResult | #none = #none;
+        while i < unaries.len && outcome is #none;
+        u = unaries[i];
+        step = luf_constrain_bounds(st, u.var_idx, u.lo, u.hi);
+        st' = step.state;
+        outcome' = match step.status {
+            #contradiction(w) -> #unsat(witness: w),
+            #overflow -> #fallbackToDiffGraph,
+            (#merged | #redundant) -> #none,
+        };
+    };
+    match res.outcome { #none -> #sat(state: res.st), done -> done }
+}
+
+/// Intermediate result of scanning `DiffConstraint` entries into canonical edge pairs and unary bounds.
+local struct DiffScan {
+    edges: Map((int, int), EdgeBounds),
+    keys: [(int, int)],
+    unaries: [UnaryBoundItem],
+    early: LufFastPathResult | #none,
+}
+
+/// Scans [constraints] in `O(m log m)` into canonical binary edge pairs and unary bounds.
+local scan_diff_constraints(n: int, constraints: [DiffConstraint]) -> DiffScan {
+    st = loop i {
+        initial .edges: Map((int, int), EdgeBounds) = Map();
+        initial .keys: [(int, int)] = [];
+        initial .unaries: [UnaryBoundItem] = [];
+        initial .early: LufFastPathResult | #none = #none;
+        while i < constraints.len && early is #none;
+        match constraints[i] {
+            #diff(to, from, b) -> if to.id < 0 || to.id >= n || from.id < 0 || from.id >= n {
+                early' = #fallbackToDiffGraph;
+            } else if to.id == from.id {
+                if b < 0 {
+                    early' = #unsat(
+                        witness: #offsetMismatch(lhs: to, rhs: from, existing_offset: 0, new_offset: b),
+                    );
+                };
+            } else {
+                (e2, k2) = record_diff_edge(edges, keys, to.id, from.id, b);
+                edges' = e2;
+                keys' = k2;
+            },
+            #upper(v, b) -> if v.id < 0 || v.id >= n {
+                early' = #fallbackToDiffGraph;
+            } else {
+                unaries' = unaries.push(UnaryBoundItem(var_idx: v.id, lo: #none, hi: #some(v: b)));
+            },
+            #lower(v, b) -> if v.id < 0 || v.id >= n {
+                early' = #fallbackToDiffGraph;
+            } else {
+                unaries' = unaries.push(UnaryBoundItem(var_idx: v.id, lo: #some(v: b), hi: #none));
+            },
+        };
+    };
+    DiffScan(edges: st.edges, keys: st.keys, unaries: st.unaries, early: st.early)
+}
+
+/// Pairs canonical `(lo, hi)` bounds into exact `hi = lo + c` union-find equalities, then applies unaries.
+local solve_paired_equalities(n: int, scan: DiffScan) -> LufFastPathResult {
+    eq_res = loop i {
+        initial .st = luf_new(n);
+        initial .outcome: LufFastPathResult | #none = #none;
+        while i < scan.keys.len && outcome is #none;
+        (lo_id, hi_id) = scan.keys[i];
+        eb = scan.edges.get((lo_id, hi_id))
+            else #notFound -> @sentinel EdgeBounds(fwd_ub: #none, rev_ub: #none);
+        match (eb.fwd_ub, eb.rev_ub) {
+            (#some(fu), #some(ru)) -> if fu + ru < 0 {
+                outcome' = #unsat(
+                    witness: #offsetMismatch(
+                        lhs: var_id(hi_id),
+                        rhs: var_id(lo_id),
+                        existing_offset: -ru,
+                        new_offset: fu,
+                    ),
+                );
+            } else if fu + ru > 0 {
+                outcome' = #fallbackToDiffGraph;
+            } else {
+                step = union_offset(st, hi_id, lo_id, fu);
+                st' = step.state;
+                outcome' = match step.status {
+                    #contradiction(w) -> #unsat(witness: w),
+                    #overflow -> #fallbackToDiffGraph,
+                    (#merged | #redundant) -> #none,
+                };
+            },
+            _ -> {
+                outcome' = #fallbackToDiffGraph;
+            },
+        };
+    };
+    match eq_res.outcome { #none -> apply_fast_path_unaries(eq_res.st, scan.unaries), done -> done }
+}
+
+/// Solves a `DiffConstraint` system via the $O(m\,\alpha(n))$ Labeled Union-Find fast-path whenever every
+/// binary difference constraint pairs into an exact offset equality (`x - y <= c` and `y - x <= -c`).
+///
+/// Detects self-contradictions (`x - x <= -1`), opposite-edge negative cycles (`c1 + c2 < 0`), transitive
+/// offset contradictions, and empty scalar bounds immediately with concrete witnesses, and falls back
+/// fail-closed with `#fallbackToDiffGraph` when strict/asymmetric inequalities or overflows occur.
+///
+/// ## Params
+/// - [var_count]: Number of declared variables `0..<var_count`.
+/// - [constraints]: Accumulated `DiffConstraint` list.
+///
+/// ## Returns
+/// [LufFastPathResult] (`#sat`, `#unsat`, or `#fallbackToDiffGraph`).
+luf_solve_diff_fast_path(var_count: int, constraints: [DiffConstraint]) -> LufFastPathResult {
+    n = if var_count < 0 then 0 else var_count;
+    scan = scan_diff_constraints(n, constraints);
+    match scan.early { #none -> solve_paired_equalities(n, scan), done -> done }
+}
