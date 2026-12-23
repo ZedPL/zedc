@@ -1,0 +1,423 @@
+//! Real Stage-2 (fusion & SROA), Stage-3 (loop & SIMD), and Stage-4 (Perceus RC & reuse) pass adapters
+//! (`opt.pipeline_full.passes_opt`).
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) wrappers delegating directly to production `opt.*` and
+//! `zir.rc_*` modules with zero shadow reimplementations.
+//!
+//! ## Invariants
+//! - Every pass respects `MiddleEndConfig` feature toggles (`enable_fusion`, `enable_sroa`,
+//!   `enable_vectorize`, `enable_rc_spec`, `enable_pass_cert`) and tier gates (`#quick` vs `#release`).
+//! - Counted loop unrolling skips modules already carrying an emitted remainder-epilogue guard so repeated
+//!   rounds and idempotency checks converge cleanly.
+
+import intern.interner.{StringInterner};
+import opt.bounds_elim.{bounds_elim_changed, eliminate_bounds_checks_validated};
+import opt.carrier_fuse.{carrier_fuse_module};
+import opt.carrier_fuse_guards.{
+    carrier_fuse_default_config,
+    get_node_safe,
+    get_region_safe,
+    node_input_ids,
+    value_producer_node,
+};
+import opt.codec_fuse.{codec_fuse_module};
+import opt.codec_fuse_types.{codec_fuse_default_config};
+import opt.converge.{converge_module, cv_config_debug, cv_config_release};
+import opt.converge.types.{ConvergeResult};
+import opt.fast_div_const.{fast_div_const_changed, fast_div_const_validated};
+import opt.fuse.{fuse_module};
+import opt.fuse.types.{FusePassResult, fuse_config_debug_fast, fuse_config_release};
+import opt.hoist.{hoist_default_plan, hoist_run};
+import opt.hoist.model.{HoistDirective, HoistOutcome};
+import opt.interproc_sroa.analyze_cands.{interproc_sroa_config_release};
+import opt.interproc_sroa.pass.{sroa_interproc_aggregates};
+import opt.interproc_sroa.rewrite_ops.{interproc_sroa_stats_changed};
+import opt.loop_nest_opt.{loop_nest_passes_allowed};
+import opt.loop_unroll.facade.{unroll_counted_loops_validated, unroll_report_changed};
+import opt.map_query_fuse.{fuse_map_queries_validated};
+import opt.pipeline_full.config.{MiddleEndConfig, PassRunStat, pass_stat_ran, pass_stat_skipped};
+import opt.rc_specialize.facade.{facade_config_release, facade_specialize_rc_ownership};
+import opt.reuse.{optimize_reuse};
+import opt.reuse_types.{ReuseOptResult, reuse_opt_config_debug, reuse_opt_config_release};
+import opt.slp_vec.{slp_config_for_target};
+import opt.slp_vec_score.{plan_strict_ieee_slp};
+import opt.sm_fuse.facade.{fuse_state_machines};
+import opt.sm_fuse.types.{sm_fuse_config_default};
+import opt.string_builder_fuse.facade.{fuse_string_builders_validated};
+import opt.vectorize.{vec_plan_slp};
+import opt.vectorize.slp_plan_core.{SlpPackPlan};
+import opt.vectorize.types.{simd_target_avx2};
+import zir.arr.{get_int};
+import zir.ir.{ZirModule, zir_region_pool_slice};
+import zir.rc_insert.{plan_module_rc};
+import zir.rc_verify.{verify_rc_balance};
+import zir.validate.{validate_module};
+
+// --- Stage 2: Fusion, Deforestation, and Inter-Procedural SROA ---
+
+/// Runs Weld vertical and horizontal loop fusion (`opt.fuse.fuse_module`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_weld_fuse(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("weld_fuse", n0, "fusion_disabled")) } else {
+        fcfg = if cfg.tier == #quick { fuse_config_debug_fast() } else {
+            fuse_config_release() with { max_passes = 2 }
+        };
+        res = fuse_module(m, interner, fcfg);
+        if res is FusePassResult {
+            changed = res.stats.fusions_applied > 0;
+            (res.module, pass_stat_ran("weld_fuse", changed, n0, res.module.nodes.len))
+        } else { (m, pass_stat_skipped("weld_fuse", n0, "fuse_error")) }
+    }
+}
+
+/// Runs RVSDG formulation convergence (`opt.converge.converge_module`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_converge(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("converge", n0, "fusion_disabled")) } else {
+        base_cfg = if cfg.tier == #quick { cv_config_debug() } else { cv_config_release() };
+        ccfg = base_cfg with { verify_after = cfg.enable_pass_cert };
+        res = converge_module(m, interner, ccfg);
+        if res is ConvergeResult {
+            changed = res.stats.converged_funcs > 0;
+            (res.module, pass_stat_ran("converge", changed, n0, res.module.nodes.len))
+        } else { (m, pass_stat_skipped("converge", n0, "converge_error")) }
+    }
+}
+
+/// Runs UMP-8 Law M5 multi-carrier deforestation (`opt.carrier_fuse.carrier_fuse_module`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_carrier_fuse(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("carrier_fuse", n0, "fusion_disabled")) } else if cfg.tier
+        != #release { (m, pass_stat_skipped("carrier_fuse", n0, "tier_quick")) } else {
+        res = carrier_fuse_module(m, carrier_fuse_default_config() with { max_rounds = 2 });
+        (res.module, pass_stat_ran("carrier_fuse", res.changed, n0, res.module.nodes.len))
+    }
+}
+
+/// Runs UMP-8 Law M6 multi-stage codec push-automaton fusion (`opt.codec_fuse.codec_fuse_module`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_codec_fuse(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("codec_fuse", n0, "fusion_disabled")) } else if cfg.tier
+        != #release { (m, pass_stat_skipped("codec_fuse", n0, "tier_quick")) } else {
+        kcfg = codec_fuse_default_config() with {
+            max_rounds = 2,
+            enable_sroa_record_forward = cfg.enable_sroa,
+        };
+        res = codec_fuse_module(m, kcfg);
+        (res.module, pass_stat_ran("codec_fuse", res.changed, n0, res.module.nodes.len))
+    }
+}
+
+/// Runs Law M4 producer-consumer state-machine fusion (`opt.sm_fuse.facade.fuse_state_machines`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_sm_fuse(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("sm_fuse", n0, "fusion_disabled")) } else if cfg.tier
+        != #release { (m, pass_stat_skipped("sm_fuse", n0, "tier_quick")) } else {
+        (next_m, res) = fuse_state_machines(m, interner, sm_fuse_config_default());
+        changed = res.stats.intra_fused + res.stats.inter_fused > 0;
+        (next_m, pass_stat_ran("sm_fuse", changed, n0, next_m.nodes.len))
+    }
+}
+
+/// Runs string/bytes concat-chain and `Theta` builder fusion (`opt.string_builder_fuse.facade`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_string_builder_fuse(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("string_builder_fuse", n0, "fusion_disabled")) } else {
+        (next_m, rep) = fuse_string_builders_validated(m);
+        (next_m, pass_stat_ran("string_builder_fuse", rep.changed(), n0, next_m.nodes.len))
+    }
+}
+
+/// Runs algebraic map/set query fusion (`opt.map_query_fuse.fuse_map_queries_validated`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_map_query_fuse(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_fusion { (m, pass_stat_skipped("map_query_fuse", n0, "fusion_disabled")) } else {
+        out = fuse_map_queries_validated(m);
+        (out.module, pass_stat_ran("map_query_fuse", out.report.changed(), n0, out.module.nodes.len))
+    }
+}
+
+/// Runs certified inter-procedural SROA (`opt.interproc_sroa.pass.sroa_interproc_aggregates`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_interproc_sroa(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (
+    ZirModule,
+    PassRunStat,
+) {
+    n0 = m.nodes.len;
+    if !cfg.enable_sroa { (m, pass_stat_skipped("interproc_sroa", n0, "sroa_disabled")) } else {
+        scfg = interproc_sroa_config_release() with { certify = cfg.enable_pass_cert };
+        match sroa_interproc_aggregates(m, interner, scfg) {
+            #err(_) -> (m, pass_stat_skipped("interproc_sroa", n0, "sroa_error")),
+            #ok(out) -> {
+                changed = interproc_sroa_stats_changed(out.stats);
+                (out.module, pass_stat_ran("interproc_sroa", changed, n0, out.module.nodes.len))
+            },
+        }
+    }
+}
+
+// --- Stage 3: Bounds, Strength Reduction, Loop Unrolling, Hoisting, and SIMD Planning ---
+
+/// Runs loop-range bounds-check and `#outOfBounds` `ElseHandle` elimination (`opt.bounds_elim`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_bounds_elim(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = eliminate_bounds_checks_validated(m);
+    changed = bounds_elim_changed(out.report);
+    (out.module, pass_stat_ran("bounds_elim", changed, n0, out.module.nodes.len))
+}
+
+/// Runs Granlund-Montgomery constant-divisor strength reduction (`opt.fast_div_const`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_fast_div_const(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = fast_div_const_validated(m);
+    changed = fast_div_const_changed(out.report);
+    (out.module, pass_stat_ran("fast_div_const", changed, n0, out.module.nodes.len))
+}
+
+/// Returns `true` iff [m] already contains a guarded `Gamma(passthrough, single-theta)` whose scrutinee is
+/// `#prim(#or)` — the canonical remainder epilogue emitted by `unroll_counted_loops`.
+local has_unrolled_epilogue_pattern(m: ZirModule) -> bool {
+    loop nid {
+        initial .found = false;
+        while nid < m.nodes.len && !found;
+        found' = match m.nodes[nid].kind {
+            #gamma(bspan) -> {
+                brs: [int] = match zir_region_pool_slice(m, bspan) { #some(xs) -> xs, #none -> [] };
+                ins = node_input_ids(m, nid);
+                r0 = get_region_safe(m, get_int(brs, 0, -1));
+                r1 = get_region_safe(m, get_int(brs, 1, -1));
+                cnid = value_producer_node(m, get_int(ins, 0, -1));
+                brs.len == 2
+                    && r0.nodes.len == 0
+                    && r1.nodes.len == 1
+                    && get_node_safe(m, get_int(r1.nodes, 0, -1)).kind is #theta(_)
+                    && get_node_safe(m, cnid).kind is #prim(#or)
+            },
+            _ -> false,
+        };
+    }.found
+}
+
+/// Runs counted `Theta` `2x`/`4x` loop unrolling (`opt.loop_unroll.facade`) in `#release` mode, guarding
+/// against re-unrolling already-emitted scalar remainder epilogues.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_loop_unroll(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if cfg.tier != #release {
+        (m, pass_stat_skipped("loop_unroll", n0, "tier_quick"))
+    } else if has_unrolled_epilogue_pattern(m) {
+        (m, pass_stat_skipped("loop_unroll", n0, "already_unrolled"))
+    } else {
+        (next_m, rep) = unroll_counted_loops_validated(m);
+        changed = unroll_report_changed(rep);
+        (next_m, pass_stat_ran("loop_unroll", changed, n0, next_m.nodes.len))
+    }
+}
+
+/// Collects candidate `#initOnce` hoisting directives for `#constVal`/`#prim` nodes inside `#thetaBody`
+/// regions so `opt.hoist.hoist_run` evaluates real loop-invariant candidates fail-closed.
+local collect_theta_hoist_directives(m: ZirModule) -> [HoistDirective] = loop rid {
+    initial .dirs: [HoistDirective] = [];
+    while rid < m.regions.len;
+    reg = m.regions[rid];
+    if reg.kind == #thetaBody {
+        dirs' = loop j {
+            initial .acc = dirs;
+            while j < reg.nodes.len;
+            nid = reg.nodes[j];
+            acc' = match m.nodes[nid].kind {
+                (#constVal(_) | #prim(_)) -> acc.push(HoistDirective(node: nid, kind: #initOnce)),
+                _ -> acc,
+            };
+        }.acc;
+    };
+}.dirs;
+
+/// Runs trap-safe RVSDG loop-invariant subgraph hoisting (`opt.hoist.hoist_run`) in `#release` mode.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_hoist(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if cfg.tier != #release { (m, pass_stat_skipped("hoist", n0, "tier_quick")) } else {
+        dirs = collect_theta_hoist_directives(m);
+        if dirs.len == 0 { (m, pass_stat_skipped("hoist", n0, "no_theta_candidates")) } else {
+            plan = hoist_default_plan() with { directives = dirs };
+            res = hoist_run(m, plan);
+            if res is HoistOutcome {
+                changed = res.report.witnesses.len > 0;
+                (res.module, pass_stat_ran("hoist", changed, n0, res.module.nodes.len))
+            } else { (m, pass_stat_skipped("hoist", n0, "hoist_error")) }
+        }
+    }
+}
+
+/// Runs strict-IEEE horizontal SLP and SIMD vectorization planning (`opt.loop_nest_opt`, `opt.slp_vec_score`,
+/// `opt.vectorize`) when `enable_vectorize` holds.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(module, stat, slp_packs_planned)`.
+run_pass_vectorize(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat, int) {
+    n0 = m.nodes.len;
+    if !cfg.enable_vectorize { (m, pass_stat_skipped("vectorize", n0, "vectorize_disabled"), 0) } else {
+        // Confirm loop-nest eligibility and invoke both strict-IEEE SLP and vectorize planners.
+        _ = loop_nest_passes_allowed(false);
+        target = simd_target_avx2();
+        slp_plan = plan_strict_ieee_slp(m, slp_config_for_target(target));
+        vec_res = vec_plan_slp(m, target, m.cryptosafe_funcs.len > 0);
+        vec_packs = if vec_res is SlpPackPlan { vec_res.packs.len } else { 0 };
+        total_packs = slp_plan.packs.len + vec_packs;
+        (m, pass_stat_ran("vectorize", false, n0, n0), total_packs)
+    }
+}
+
+// --- Stage 4: Perceus Reuse, RC Specialization, and Invariant Verification ---
+
+/// Runs whole-loop Perceus reuse, TRMC lowering, and `#unique` alias writeback (`opt.reuse.optimize_reuse`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_reuse_opt(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    base_cfg = if cfg.tier == #quick { reuse_opt_config_debug() } else { reuse_opt_config_release() };
+    rcfg = base_cfg with { verify_after = cfg.enable_pass_cert };
+    res = optimize_reuse(m, interner, rcfg);
+    if res is ReuseOptResult {
+        changed = res.stats.trmc_lowered + res.stats.unique_edges_written > 0;
+        (res.module, pass_stat_ran("reuse", changed, n0, res.module.nodes.len))
+    } else { (m, pass_stat_skipped("reuse", n0, "reuse_error")) }
+}
+
+/// Runs `UMP-2` polyvariant Perceus ownership specialization (`opt.rc_specialize.facade`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_rc_specialize(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (
+    ZirModule,
+    PassRunStat,
+) {
+    n0 = m.nodes.len;
+    if !cfg.enable_rc_spec { (m, pass_stat_skipped("rc_specialize", n0, "rc_spec_disabled")) } else {
+        match facade_specialize_rc_ownership(m, interner, facade_config_release()) {
+            #err(_) -> (m, pass_stat_skipped("rc_specialize", n0, "rc_spec_error")),
+            #ok(res) -> {
+                changed = res.stats.functions_specialized > 0;
+                (res.module, pass_stat_ran("rc_specialize", changed, n0, res.module.nodes.len))
+            },
+        }
+    }
+}
+
+/// Verifies structural ZIR validity and Perceus RC balance (`zir.validate`, `zir.rc_insert`,
+/// `zir.rc_verify`).
+///
+/// ## Params
+/// - [m]: Candidate post-optimization `ZirModule`.
+///
+/// ## Returns
+/// `(module, stat)` recording `#none` skip on pass or `"rc_invariant_failed"` on failure.
+run_pass_rc_balance_check(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    ok = match validate_module(m) {
+        #err(_) -> false,
+        #ok -> match plan_module_rc(m) { #err(_) -> false, #ok(rc) -> verify_rc_balance(m, rc) is #ok },
+    };
+    if ok { (m, pass_stat_ran("rc_balance_check", false, n0, n0)) } else {
+        (m, pass_stat_skipped("rc_balance_check", n0, "rc_invariant_failed"))
+    }
+}

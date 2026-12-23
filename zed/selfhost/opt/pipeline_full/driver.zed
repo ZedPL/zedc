@@ -1,0 +1,409 @@
+//! Top-level deterministic pure-Zed middle-end optimization driver (`opt.pipeline_full.driver`).
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) orchestrator wiring the four real middle-end stages
+//! (`canonicalize`, `fusion`, `loop_and_simd`, `perceus_rc`) under bounded fixpoint convergence, global
+//! e-graph fuel accounting, structural ZIR invariant checks, BLAKE3 pass-certificate verification,
+//! idempotency and deterministic-repeatability checks, and structured summary formatting.
+//!
+//! ## Invariants
+//! - Invalid input `ZirModule`s fail closed immediately (`valid_zir = false`) without mutating the module.
+//! - The fixpoint loop executes at most `effective_max_rounds(cfg)` rounds and stops early on the first quiet
+//!   round (`converged = true`).
+//! - Total e-graph fuel spent across all rounds never exceeds `effective_egraph_fuel(cfg)`.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+import intern.interner.{StringInterner, interner_new};
+import num.error.{int_dec_str};
+import opt.pipeline_full.config.{
+    MiddleEndConfig,
+    OptTier,
+    PassCertEntry,
+    PassRunStat,
+    effective_egraph_fuel,
+    effective_max_rounds,
+    opt_tier_name,
+    pass_stat_is_skipped,
+    pass_stat_skipped,
+    safe_module_digest,
+    verify_pass_cert_entry,
+};
+import opt.pipeline_full.stages.{run_pipeline_round};
+import zir.error_show.{zir_error_show};
+import zir.ir.{ZirModule};
+import zir.validate.{validate_module};
+
+/// Complete output bundle returned by [run_middle_end] and [run_middle_end_with_interner].
+///
+/// ## Fields
+/// - [module]: Final optimized (or unchanged on skip/invalid) `ZirModule`.
+/// - [tier]: Active `OptTier` executed.
+/// - [valid_zir]: `true` iff both input and final `ZirModule` passed `validate_module`.
+/// - [error_message]: `#none` on valid execution, or `#some(msg)` describing a ZIR validation failure.
+/// - [rounds_run]: Number of full four-stage rounds executed.
+/// - [converged]: `true` iff optimization reached a quiet fixpoint (or was cleanly skipped at `0` rounds).
+/// - [total_changed_passes]: Total number of pass invocations reporting `changed == true`.
+/// - [egraph_fuel_used]: Total e-graph saturation fuel consumed across all rounds.
+/// - [slp_packs_planned]: Strict-IEEE SLP packs planned during the final vectorization pass.
+/// - [nodes_before]: Initial `ZirModule.nodes.len` prior to optimization.
+/// - [nodes_after]: Final `ZirModule.nodes.len` after optimization.
+/// - [initial_digest]: Alpha-invariant BLAKE3 digest of the input module (`digest_zero()` if invalid).
+/// - [final_digest]: Alpha-invariant BLAKE3 digest of the final module (`digest_zero()` if invalid).
+/// - [pass_stats]: Ordered per-pass `PassRunStat` telemetry across all executed rounds.
+/// - [pass_certs]: Ordered stage-level BLAKE3 `PassCertEntry` certificates across all rounds.
+struct MiddleEndOutput {
+    module: ZirModule,
+    tier: OptTier,
+    valid_zir: bool,
+    error_message: #none | #some(Utf8String),
+    rounds_run: int,
+    converged: bool,
+    total_changed_passes: int,
+    egraph_fuel_used: int,
+    slp_packs_planned: int,
+    nodes_before: int,
+    nodes_after: int,
+    initial_digest: Digest,
+    final_digest: Digest,
+    pass_stats: [PassRunStat],
+    pass_certs: [PassCertEntry],
+}
+
+/// Appends every `PassRunStat` in [src] onto [dst], also counting how many reported `changed == true`.
+local append_stats_and_count(dst: [PassRunStat], src: [PassRunStat]) -> ([PassRunStat], int) {
+    res = loop i {
+        initial .acc = dst;
+        initial .chg = 0;
+        while i < src.len;
+        st = src[i];
+        acc*.push(st);
+        if st.changed {
+            chg' = chg + 1;
+        };
+    };
+    (res.acc, res.chg)
+}
+
+/// Appends every `PassCertEntry` in [src] onto [dst].
+local append_certs(dst: [PassCertEntry], src: [PassCertEntry]) -> [PassCertEntry] = loop i {
+    initial .acc = dst;
+    while i < src.len;
+    acc*.push(src[i]);
+}.acc;
+
+/// Verifies structural ZIR invariants of [m] and computes its alpha-invariant digest fail-closed.
+///
+/// ## Params
+/// - [m]: Candidate post-optimization `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// `(valid, error_message, digest)`.
+check_output_zir(m: ZirModule, interner: StringInterner) -> (
+    bool,
+    #none | #some(Utf8String),
+    Digest,
+) = match validate_module(m) {
+    #ok -> (true, #none, safe_module_digest(m, interner)),
+    #err(e) -> (false, #some(zir_error_show(e)), digest_zero()),
+};
+
+/// Executes the bounded multi-round fixpoint loop over a pre-validated module [m].
+local run_fixpoint_rounds(
+    m: ZirModule,
+    interner: StringInterner,
+    cfg: MiddleEndConfig,
+    init_d: Digest,
+    max_r: int,
+) -> MiddleEndOutput {
+    n0 = m.nodes.len;
+    fuel_cap = effective_egraph_fuel(cfg);
+    st = loop round {
+        initial .cur = m;
+        initial .rounds_done = 0;
+        initial .done = false;
+        initial .chg_total = 0;
+        initial .fuel_used = 0;
+        initial .slp_packs = 0;
+        initial .all_stats: [PassRunStat] = [];
+        initial .all_certs: [PassCertEntry] = [];
+        while round < max_r && !done;
+        rem_fuel = if fuel_cap > fuel_used { fuel_cap - fuel_used } else { 0 };
+        rcfg = cfg with { egraph_fuel = rem_fuel };
+        ro = run_pipeline_round(cur, interner, rcfg);
+        (next_stats, round_chg) = append_stats_and_count(all_stats, ro.stats);
+        cur' = ro.module;
+        rounds_done' = rounds_done + 1;
+        done' = !ro.changed;
+        chg_total' = chg_total + round_chg;
+        fuel_used' = fuel_used + ro.egraph_fuel_used;
+        slp_packs' = ro.slp_packs_planned;
+        all_stats' = next_stats;
+        all_certs' = append_certs(all_certs, ro.certs);
+    };
+    (valid_out, err_opt, fin_d) = check_output_zir(st.cur, interner);
+    MiddleEndOutput(
+        module: st.cur,
+        tier: cfg.tier,
+        valid_zir: valid_out,
+        error_message: err_opt,
+        rounds_run: st.rounds_done,
+        converged: st.done,
+        total_changed_passes: st.chg_total,
+        egraph_fuel_used: st.fuel_used,
+        slp_packs_planned: st.slp_packs,
+        nodes_before: n0,
+        nodes_after: st.cur.nodes.len,
+        initial_digest: init_d,
+        final_digest: fin_d,
+        pass_stats: st.all_stats,
+        pass_certs: st.all_certs,
+    )
+}
+
+/// Runs the full tier-appropriate middle-end optimization pipeline over [m] with caller [interner].
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Active `StringInterner` for symbol-aware passes and alpha-hashing.
+/// - [cfg]: Deterministic `MiddleEndConfig` (`#off`, `#quick`, `#release`).
+///
+/// ## Returns
+/// Populated [MiddleEndOutput] with final module, convergence telemetry, digests, stats, and certs.
+run_middle_end_with_interner(
+    m: ZirModule,
+    interner: StringInterner,
+    cfg: MiddleEndConfig,
+) -> MiddleEndOutput {
+    n0 = m.nodes.len;
+    match validate_module(m) {
+        #err(e) -> MiddleEndOutput(
+            module: m,
+            tier: cfg.tier,
+            valid_zir: false,
+            error_message: #some(zir_error_show(e)),
+            rounds_run: 0,
+            converged: false,
+            total_changed_passes: 0,
+            egraph_fuel_used: 0,
+            slp_packs_planned: 0,
+            nodes_before: n0,
+            nodes_after: n0,
+            initial_digest: digest_zero(),
+            final_digest: digest_zero(),
+            pass_stats: [pass_stat_skipped("middle_end", n0, "invalid_zir")],
+            pass_certs: [],
+        ),
+        #ok -> {
+            init_d = safe_module_digest(m, interner);
+            max_r = effective_max_rounds(cfg);
+            if max_r == 0 {
+                reason = if cfg.tier == #off { "tier_off" } else { "max_rounds_zero" };
+                MiddleEndOutput(
+                    module: m,
+                    tier: cfg.tier,
+                    valid_zir: true,
+                    error_message: #none,
+                    rounds_run: 0,
+                    converged: true,
+                    total_changed_passes: 0,
+                    egraph_fuel_used: 0,
+                    slp_packs_planned: 0,
+                    nodes_before: n0,
+                    nodes_after: n0,
+                    initial_digest: init_d,
+                    final_digest: init_d,
+                    pass_stats: [pass_stat_skipped("middle_end", n0, reason)],
+                    pass_certs: [],
+                )
+            } else { run_fixpoint_rounds(m, interner, cfg, init_d, max_r) }
+        },
+    }
+}
+
+/// Top-level middle-end optimization driver executing the full tier-appropriate pass schedule over [m] with a
+/// fresh `StringInterner`.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [cfg]: Deterministic `MiddleEndConfig`.
+///
+/// ## Returns
+/// Populated [MiddleEndOutput].
+run_middle_end(m: ZirModule, cfg: MiddleEndConfig) -> MiddleEndOutput = run_middle_end_with_interner(
+    m,
+    interner_new(),
+    cfg,
+);
+
+/// Verifies every stage `PassCertEntry` in [out] and checks contiguous digest chaining across all stages.
+///
+/// ## Params
+/// - [out]: Completed [MiddleEndOutput].
+///
+/// ## Returns
+/// `true` iff every emitted certificate verifies and chains contiguously from initial to final digest.
+verify_all_pass_certs(out: MiddleEndOutput) -> bool {
+    certs = out.pass_certs;
+    if certs.len == 0 { true } else {
+        st = loop i {
+            initial .ok = true;
+            initial .expected_before = out.initial_digest;
+            while ok && i < certs.len;
+            cur = certs[i];
+            ok' = verify_pass_cert_entry(cur) && digest_eq(expected_before, cur.before_digest);
+            expected_before' = cur.after_digest;
+        };
+        st.ok && digest_eq(st.expected_before, out.final_digest)
+    }
+}
+
+/// Returns `true` iff [out2] satisfies strict post-fixpoint idempotency relative to [out1]: valid ZIR,
+/// identical final alpha-invariant digest, and zero further pass changes.
+///
+/// ## Params
+/// - [out1]: First-pass [MiddleEndOutput].
+/// - [out2]: Second-pass [MiddleEndOutput] produced by re-running on `out1.module`.
+///
+/// ## Returns
+/// `true` iff [out2] is valid, digest-identical to [out1], and performed zero pass modifications.
+middle_end_idempotent_outputs_ok(out1: MiddleEndOutput, out2: MiddleEndOutput) -> bool = out2.valid_zir
+    && digest_eq(out1.final_digest, out2.final_digest)
+    && out2.total_changed_passes == 0;
+
+/// Verifies idempotency (`run(run(m))` preserves the final digest with zero further pass changes) using
+/// caller [interner].
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `true` iff both runs produce valid ZIR with identical final digests and zero second-run changes.
+verify_middle_end_idempotent_with_interner(
+    m: ZirModule,
+    interner: StringInterner,
+    cfg: MiddleEndConfig,
+) -> bool {
+    out1 = run_middle_end_with_interner(m, interner, cfg);
+    if !out1.valid_zir { false } else {
+        out2 = run_middle_end_with_interner(out1.module, interner, cfg);
+        middle_end_idempotent_outputs_ok(out1, out2)
+    }
+}
+
+/// Convenience idempotency verifier using a fresh `StringInterner`.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `true` iff [run_middle_end] is idempotent on [m] under [cfg].
+verify_middle_end_idempotent(
+    m: ZirModule,
+    cfg: MiddleEndConfig,
+) -> bool = verify_middle_end_idempotent_with_interner(m, interner_new(), cfg);
+
+/// Returns `true` iff two [MiddleEndOutput] bundles agree identically across validity, final digest, node
+/// count, round count, changed-pass count, telemetry length, certificate length, and formatted summary.
+///
+/// ## Params
+/// - [r1]: First [MiddleEndOutput].
+/// - [r2]: Second [MiddleEndOutput].
+///
+/// ## Returns
+/// `true` iff [r1] and [r2] match bit-for-bit on all deterministic telemetry fields.
+middle_end_outputs_match(r1: MiddleEndOutput, r2: MiddleEndOutput) -> bool = r1.valid_zir == r2.valid_zir
+    && digest_eq(r1.final_digest, r2.final_digest)
+    && r1.nodes_after == r2.nodes_after
+    && r1.rounds_run == r2.rounds_run
+    && r1.total_changed_passes == r2.total_changed_passes
+    && r1.pass_stats.len == r2.pass_stats.len
+    && r1.pass_certs.len == r2.pass_certs.len
+    && format_middle_end_summary(r1) == format_middle_end_summary(r2);
+
+/// Verifies deterministic repeatability (`run 1 == run 2`) across digest, node count, round count, pass
+/// counts, certificate count, and formatted summary using caller [interner].
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `true` iff two independent runs produce bit-identical telemetry and output digests.
+verify_middle_end_deterministic_with_interner(
+    m: ZirModule,
+    interner: StringInterner,
+    cfg: MiddleEndConfig,
+) -> bool {
+    r1 = run_middle_end_with_interner(m, interner, cfg);
+    r2 = run_middle_end_with_interner(m, interner, cfg);
+    middle_end_outputs_match(r1, r2)
+}
+
+/// Convenience deterministic repeatability verifier (`run 1 == run 2`) using a fresh `StringInterner`.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `true` iff two independent runs of [run_middle_end] match identically.
+verify_middle_end_deterministic(
+    m: ZirModule,
+    cfg: MiddleEndConfig,
+) -> bool = verify_middle_end_deterministic_with_interner(m, interner_new(), cfg);
+
+/// Formats a crisp, deterministic structured summary report for [out].
+///
+/// ## Params
+/// - [out]: Completed [MiddleEndOutput].
+///
+/// ## Returns
+/// Structured summary string with tier, validity, rounds, convergence, nodes, pass counts, fuel, SLP packs,
+/// certificate count, and short hex digest transition.
+format_middle_end_summary(out: MiddleEndOutput) -> Utf8String {
+    counts = loop i {
+        initial .ran = 0;
+        initial .skipped = 0;
+        while i < out.pass_stats.len;
+        if pass_stat_is_skipped(out.pass_stats[i]) {
+            skipped' = skipped + 1;
+        } else {
+            ran' = ran + 1;
+        };
+    };
+    status = if out.valid_zir { "ok" } else { "invalid" };
+    conv = if out.converged { "true" } else { "false" };
+    base = "middle_end[tier="
+        ++ opt_tier_name(out.tier)
+        ++ ", status="
+        ++ status
+        ++ ", rounds="
+        ++ int_dec_str(out.rounds_run)
+        ++ ", converged="
+        ++ conv
+        ++ ", nodes="
+        ++ int_dec_str(out.nodes_before)
+        ++ "->"
+        ++ int_dec_str(out.nodes_after)
+        ++ ", passes(ran="
+        ++ int_dec_str(counts.ran)
+        ++ ", changed="
+        ++ int_dec_str(out.total_changed_passes)
+        ++ ", skipped="
+        ++ int_dec_str(counts.skipped)
+        ++ "), egraph_fuel="
+        ++ int_dec_str(out.egraph_fuel_used)
+        ++ ", slp_packs="
+        ++ int_dec_str(out.slp_packs_planned)
+        ++ ", certs="
+        ++ int_dec_str(out.pass_certs.len)
+        ++ ", digest="
+        ++ out.initial_digest.to_short_hex
+        ++ "->"
+        ++ out.final_digest.to_short_hex;
+    match out.error_message { #none -> base ++ "]", #some(msg) -> base ++ ", error=" ++ msg ++ "]" }
+}
