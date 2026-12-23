@@ -1,0 +1,451 @@
+//! Continuation frames, expression stepping, block/loop stepping, pattern dispatch, and cross-module call
+//! resolution backing `zedc_full.ws_eval` (`PortCaps = []`, zero recursion).
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{arena_expr, arena_stmt};
+import syntax.ast.decl.{StmtInitial};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.decl_item.{DeclFunction, DeclStruct};
+import syntax.ast.expr.{ExprCall, ExprFor, ExprLoop};
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, FieldUpdate, MatchArm, RangeKind, RecordField, UnaryOp};
+import syntax.ast.ids.{ExprId, StmtId};
+import zedc_full.ws_eval_mod.{EvalModule, EvalProgram};
+import zedc_full.ws_eval_ops.{WsVal, decode_ws_string_lit, eval_ws_builtin, parse_ws_int_lit};
+
+/// Call-depth ceiling enforcing bounded evaluation.
+local STEP_K = { #maxDepth -> 64 };
+
+/// Named or positional evaluated call argument.
+struct EvalArgVal { label: Utf8String, val: WsVal }
+
+/// Explicit continuation frame for `O(1)` native stack iterative multi-module evaluation.
+type Cont = #evalExpr(ExprId)
+    | #applyUnary(UnaryOp)
+    | #evalBinRhs(BinOp, ExprId)
+    | #applyBin(BinOp, WsVal)
+    | #branchIf(ExprId, ExprId | #none)
+    | #runBlock([StmtId], int[0..], ExprId | #none)
+    | #bindBlock([BindTarget])
+    | #dropStmt
+    | #evalField(Utf8String)
+    | #evalIdxKey(ExprId)
+    | #applyIdx(WsVal)
+    | #evalSeq(bool, [ExprId], int[0..], [WsVal])
+    | #evalRec([RecordField], int[0..], Utf8String, Map(Utf8String, WsVal))
+    | #evalWithBase([FieldUpdate])
+    | #evalWithField(Map(Utf8String, WsVal), [FieldUpdate], int[0..], Utf8String)
+    | #evalRangeHi(RangeKind, ExprId)
+    | #applyRange(RangeKind, WsVal)
+    | #handleElse([ElseArm], Map(Utf8String, WsVal))
+    | #evalMatch([MatchArm], Map(Utf8String, WsVal))
+    | #evalCallArgs(Utf8String, Utf8String, [CallArg], int[0..], Utf8String, [EvalArgVal])
+    | #evalMethodArgs(Utf8String, [CallArg], int, WsVal, [WsVal])
+    | #evalForBody(Utf8String, ExprId | #none, ExprId)
+    | #forIter(Utf8String, [WsVal], int[0..], ExprId | #none, ExprId, [WsVal], Map(Utf8String, WsVal))
+    | #forGuard(Utf8String, [WsVal], int[0..], ExprId | #none, ExprId, [WsVal], Map(Utf8String, WsVal))
+    | #forPush(Utf8String, [WsVal], int[0..], ExprId | #none, ExprId, [WsVal], Map(Utf8String, WsVal))
+    | #loopInit(Utf8String, [StmtInitial], int[0..], [StmtId], Map(Utf8String, WsVal), Map(Utf8String, WsVal))
+    | #loopStep(
+        Utf8String,
+        int,
+        [StmtId],
+        int[0..],
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+    )
+    | #loopWhile(
+        Utf8String,
+        int,
+        [StmtId],
+        int[0..],
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+    )
+    | #loopUntil(
+        Utf8String,
+        int,
+        [StmtId],
+        int[0..],
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+    )
+    | #loopBind(
+        [BindTarget],
+        Utf8String,
+        int,
+        [StmtId],
+        int[0..],
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+        Map(Utf8String, WsVal),
+    )
+    | #popFrame(Utf8String, Map(Utf8String, WsVal))
+    | #unwindReturn;
+
+/// State record threaded through the iterative continuation machine.
+struct EvState {
+    stack: [Cont],
+    val: WsVal,
+    cur_mod: Utf8String,
+    env: Map(Utf8String, WsVal),
+    depth: int,
+    err: Utf8String,
+}
+
+/// Pushes one [Cont] onto [stk].
+pc(stk: [Cont], c: Cont) -> [Cont] = stk.push(c);
+
+/// Fetches the active [EvalModule] for [mod_name] from [prog].
+cur_module(prog: EvalProgram, mod_name: Utf8String) -> #ok(EvalModule)
+    | #err(Utf8String) = match prog.modules.get(mod_name) {
+    #notFound -> #err("unknown module `" ++ mod_name ++ "`"),
+    em -> #ok(em),
+};
+
+/// Evaluates one `CallArg` expression (handling shorthand punned `label:` via `s.env`).
+start_call_arg(
+    it: StringInterner,
+    s: EvState,
+    cont: Cont,
+    arg: CallArg,
+    rest: [Cont],
+) -> EvState = match arg.value {
+    #none -> match arg.label {
+        #none -> s with { err = "unsupported rest argument in evaluator" },
+        lsym -> {
+            lnm = interner_resolve_or_empty(it, lsym);
+            match s.env.get(lnm) {
+                #notFound -> s with { err = "unbound punned argument `" ++ lnm ++ "`" },
+                lv -> s with { val = lv, stack = pc(rest, cont) },
+            }
+        },
+    },
+    veid -> s with { stack = pc(pc(rest, cont), #evalExpr(veid)) },
+};
+
+/// Initiates evaluation of call arguments [args] for `(qual, fn_nm)`.
+local start_call_args_list(
+    em: EvalModule,
+    qual: Utf8String,
+    fn_nm: Utf8String,
+    args: [CallArg],
+    s: EvState,
+    rest: [Cont],
+) -> EvState = if args.len > 0 {
+    lbl0 = match args[0].label { #none -> "", ls -> interner_resolve_or_empty(em.interner, ls) };
+    start_call_arg(em.interner, s, #evalCallArgs(qual, fn_nm, args, 1, lbl0, []), args[0], rest)
+} else { s with { stack = pc(rest, #evalCallArgs(qual, fn_nm, args, 0, "", [])) } };
+
+/// Initiates evaluation of a `#call` expression (unqualified function or struct call).
+local start_call_expr(em: EvalModule, c: ExprCall, s: EvState, rest: [Cont]) -> EvState = match arena_expr(
+    em.arena,
+    c.callee,
+) {
+    #name(sym) -> start_call_args_list(em, "", interner_resolve_or_empty(em.interner, sym), c.args, s, rest),
+    _ -> s with { err = "unsupported indirect callee in evaluator" },
+};
+
+/// Initiates evaluation of a generation `#loop` expression by separating `initial` from step statements.
+local start_loop_expr(em: EvalModule, lp: ExprLoop, s: EvState, rest: [Cont]) -> EvState = match arena_expr(
+    em.arena,
+    lp.body,
+) {
+    #block(blk) -> {
+        sv = match lp.step_var { #none -> "", sym -> interner_resolve_or_empty(em.interner, sym) };
+        sp = loop i {
+            initial .inits: [StmtInitial] = [];
+            initial .body: [StmtId] = [];
+            while i < blk.stmts.len;
+            sid = blk.stmts[i];
+            match arena_stmt(em.arena, sid) {
+                #initial(si) -> {
+                    inits*.push(si);
+                },
+                _ -> {
+                    body*.push(sid);
+                },
+            };
+        };
+        if sp.inits.len > 0 {
+            s with {
+                stack = pc(
+                    pc(rest, #loopInit(sv, sp.inits, 0, sp.body, Map(), s.env)),
+                    #evalExpr(sp.inits[0].value),
+                ),
+            }
+        } else { s with { stack = pc(rest, #loopStep(sv, 0, sp.body, 0, Map(), Map(), s.env)) } }
+    },
+    _ -> s with { err = "loop body must be a block" },
+};
+
+/// Initiates evaluation of a `#for` comprehension.
+local start_for_expr(em: EvalModule, ef: ExprFor, s: EvState, rest: [Cont]) -> EvState = if ef.gens.len > 0 {
+    g0 = ef.gens[0];
+    bname = if g0.binders.len > 0 {
+        match g0.binders[0] { #name(sym) -> interner_resolve_or_empty(em.interner, sym), #wild -> "" }
+    } else { "" };
+    s with { stack = pc(pc(rest, #evalForBody(bname, ef.guard, ef.body)), #evalExpr(g0.iter)) }
+} else { s with { err = "empty `for` comprehension" } };
+
+/// Looks up identifier [nm] in local `s.env`, active module constants, or imported module constants.
+local lookup_ws_name(prog: EvalProgram, em: EvalModule, s: EvState, rest: [Cont], nm: Utf8String) -> EvState {
+    match s.env.get(nm) {
+        #notFound -> {
+            mc = prog.mod_consts.get(em.mod_name) else #notFound -> @sentinel Map();
+            match mc.get(nm) {
+                #notFound -> match em.imports.get(nm) {
+                    #notFound -> s with { err = "unbound identifier `" ++ nm ++ "`" },
+                    (tmod, tsym) -> {
+                        tmc = prog.mod_consts.get(tmod) else #notFound -> @sentinel Map();
+                        match tmc.get(tsym) {
+                            #notFound -> s with { err = "unbound imported identifier `" ++ nm ++ "`" },
+                            tv -> s with { val = tv, stack = rest },
+                        }
+                    },
+                },
+                cv -> s with { val = cv, stack = rest },
+            }
+        },
+        lv -> s with { val = lv, stack = rest },
+    }
+}
+
+/// Steps `#evalExpr` for expression handle [eid] in active module [em].
+step_eval_expr(prog: EvalProgram, em: EvalModule, s: EvState, rest: [Cont], eid: ExprId) -> EvState {
+    it = em.interner;
+    match arena_expr(em.arena, eid) {
+        #int(sym) -> match parse_ws_int_lit(interner_resolve_or_empty(it, sym)) {
+            #err(e) -> s with { err = e },
+            #ok(n) -> s with { val = #vInt(n), stack = rest },
+        },
+        #bool(b) -> s with { val = #vBool(b), stack = rest },
+        #string(sym) -> s with {
+            val = #vStr(decode_ws_string_lit(interner_resolve_or_empty(it, sym))),
+            stack = rest,
+        },
+        #atom(sym) -> s with { val = #vAtom(interner_resolve_or_empty(it, sym)), stack = rest },
+        #name(sym) -> lookup_ws_name(prog, em, s, rest, interner_resolve_or_empty(it, sym)),
+        #unary(u) -> s with { stack = pc(pc(rest, #applyUnary(u.op)), #evalExpr(u.operand)) },
+        #binary(b) -> s with { stack = pc(pc(rest, #evalBinRhs(b.op, b.rhs)), #evalExpr(b.lhs)) },
+        #if(fi) -> s with {
+            stack = pc(pc(rest, #branchIf(fi.then_branch, fi.else_branch)), #evalExpr(fi.cond)),
+        },
+        #block(blk) -> s with { stack = pc(rest, #runBlock(blk.stmts, 0, blk.tail)) },
+        #field(ef) -> s with {
+            stack = pc(pc(rest, #evalField(interner_resolve_or_empty(it, ef.field))), #evalExpr(ef.receiver)),
+        },
+        #index(ix) -> s with { stack = pc(pc(rest, #evalIdxKey(ix.index)), #evalExpr(ix.receiver)) },
+        #tuple(xs) -> if xs.len > 0 {
+            s with { stack = pc(pc(rest, #evalSeq(true, xs, 1, [])), #evalExpr(xs[0])) }
+        } else { s with { val = #vUnit, stack = rest } },
+        #array(xs) -> if xs.len > 0 {
+            s with { stack = pc(pc(rest, #evalSeq(false, xs, 1, [])), #evalExpr(xs[0])) }
+        } else { s with { val = #vArray([]), stack = rest } },
+        #record(fs) -> if fs.len > 0 {
+            f0 = fs[0];
+            fnm0 = interner_resolve_or_empty(it, f0.name);
+            match f0.value {
+                #none -> match s.env.get(fnm0) {
+                    #notFound -> s with { err = "unbound punned field `" ++ fnm0 ++ "`" },
+                    fv -> s with { val = fv, stack = pc(rest, #evalRec(fs, 1, fnm0, Map())) },
+                },
+                ve -> s with { stack = pc(pc(rest, #evalRec(fs, 1, fnm0, Map())), #evalExpr(ve)) },
+            }
+        } else { s with { val = #vRecord(Map()), stack = rest } },
+        #display(d) -> match d {
+            #empty -> s with { val = #vRecord(Map()), stack = rest },
+            _ -> s with { err = "unsupported collection display in evaluator" },
+        },
+        #with(w) -> s with { stack = pc(pc(rest, #evalWithBase(w.updates)), #evalExpr(w.base)) },
+        #range(rg) -> match rg.end {
+            #none -> s with { err = "open range `a..` unsupported in evaluator" },
+            end_e -> s with { stack = pc(pc(rest, #evalRangeHi(rg.kind, end_e)), #evalExpr(rg.start)) },
+        },
+        #else(el) -> s with { stack = pc(pc(rest, #handleElse(el.arms, s.env)), #evalExpr(el.expr)) },
+        #match(mt) -> s with { stack = pc(pc(rest, #evalMatch(mt.arms, s.env)), #evalExpr(mt.scrutinee)) },
+        #call(c) -> start_call_expr(em, c, s, rest),
+        #methodCall(mc) -> {
+            meth = interner_resolve_or_empty(it, mc.method);
+            alias_qual = match arena_expr(em.arena, mc.receiver) {
+                #name(asym) -> {
+                    anm = interner_resolve_or_empty(it, asym);
+                    if em.aliases.contains(anm) then anm else ""
+                },
+                _ -> "",
+            };
+            if alias_qual != "" { start_call_args_list(em, alias_qual, meth, mc.args, s, rest) } else {
+                s with {
+                    stack = pc(
+                        pc(rest, #evalMethodArgs(meth, mc.args, -1, #vUnit, [])),
+                        #evalExpr(mc.receiver),
+                    ),
+                }
+            }
+        },
+        #loop(lp) -> start_loop_expr(em, lp, s, rest),
+        #for(ef) -> start_for_expr(em, ef, s, rest),
+        #annotated(an) -> s with { stack = pc(rest, #evalExpr(an.expr)) },
+        _ -> s with { err = "unsupported expression kind in pure multi-module evaluator" },
+    }
+}
+
+/// Resolves a struct constructor [ds] against evaluated [args], producing `#vRecord(fields)`.
+local construct_ws_struct(it: StringInterner, ds: DeclStruct, args: [EvalArgVal]) -> #ok(WsVal)
+    | #err(Utf8String) {
+    fnames = loop i {
+        initial .out: [Utf8String] = [];
+        while i < ds.fields.len;
+        out' = match ds.fields[i] {
+            #typed(tf) -> out.push(interner_resolve_or_empty(it, tf.name)),
+            _ -> out,
+        };
+    }.out;
+    st = loop i {
+        initial .rec: Map(Utf8String, WsVal) = Map();
+        initial .pos: int[0..] = 0;
+        initial .err = "";
+        while i < args.len && err == "";
+        a = args[i];
+        if a.label != "" {
+            rec' = rec.set(a.label, a.val);
+        } else if pos < fnames.len {
+            rec' = rec.set(fnames[pos], a.val);
+            pos' = pos + 1;
+        } else {
+            err' = "too many positional struct arguments";
+        };
+    };
+    if st.err != "" { #err(st.err) } else { #ok(#vRecord(st.rec)) }
+}
+
+/// Enters [callee] in module [tm] by binding [args] onto parameters and pushing `#popFrame`.
+invoke_func_decl(
+    tm: EvalModule,
+    callee: DeclFunction,
+    args: [EvalArgVal],
+    s: EvState,
+    rest: [Cont],
+) -> EvState = if s.depth >= STEP_K[#maxDepth] {
+    s with { err = "call depth limit exceeded" }
+} else if args.len != callee.params.len {
+    s with {
+        err = "wrong argument count calling `" ++ interner_resolve_or_empty(tm.interner, callee.name) ++ "`",
+    }
+} else {
+    cenv = loop i {
+        initial .m: Map(Utf8String, WsVal) = Map();
+        while i < args.len && i < callee.params.len;
+        a = args[i];
+        pnm = if a.label != "" then a.label else interner_resolve_or_empty(
+            tm.interner,
+            callee.params[i].name,
+        );
+        m' = m.set(pnm, a.val);
+    }.m;
+    s with {
+        cur_mod = tm.mod_name,
+        env = cenv,
+        depth = s.depth + 1,
+        stack = pc(pc(rest, #popFrame(s.cur_mod, s.env)), #evalExpr(callee.body)),
+    }
+};
+
+/// Invokes a user-defined function or struct constructor in `(target_mod, target_sym)`.
+local invoke_user_call(
+    prog: EvalProgram,
+    em: EvalModule,
+    qual: Utf8String,
+    fn_nm: Utf8String,
+    args: [EvalArgVal],
+    s: EvState,
+    rest: [Cont],
+) -> EvState {
+    (tmod, tsym) = if qual != "" {
+        (em.aliases.get(qual) else #notFound -> @sentinel qual, fn_nm)
+    } else if em.funcs.contains(fn_nm) || em.structs.contains(fn_nm) { (em.mod_name, fn_nm) } else {
+        em.imports.get(fn_nm) else #notFound -> @sentinel ((em.mod_name, fn_nm))
+    };
+    match cur_module(prog, tmod) {
+        #err(e) -> s with { err = e },
+        #ok(tm) -> match tm.structs.get(tsym) {
+            #notFound -> match tm.funcs.get(tsym) {
+                #notFound -> s with {
+                    err = "unknown function or struct `" ++ tsym ++ "` in `" ++ tmod ++ "`",
+                },
+                callee -> invoke_func_decl(tm, callee, args, s, rest),
+            },
+            ds -> match construct_ws_struct(tm.interner, ds, args) {
+                #err(e) -> s with { err = e },
+                #ok(rv) -> s with { val = rv, stack = rest },
+            },
+        },
+    }
+}
+
+/// Resolves target `(mod_name, fn_or_struct)` across builtins, local defs, selective imports, and aliases.
+invoke_resolved_call(
+    prog: EvalProgram,
+    em: EvalModule,
+    qual: Utf8String,
+    fn_nm: Utf8String,
+    args: [EvalArgVal],
+    s: EvState,
+    rest: [Cont],
+) -> EvState {
+    raw_vals = loop i {
+        initial .out: [WsVal] = [];
+        while i < args.len;
+        out*.push(args[i].val);
+    }.out;
+    if qual == "" {
+        match eval_ws_builtin(fn_nm, raw_vals) {
+            #ok(v) -> s with { val = v, stack = rest },
+            #err(e) -> s with { err = e },
+            #notBuiltin -> invoke_user_call(prog, em, "", fn_nm, args, s, rest),
+        }
+    } else { invoke_user_call(prog, em, qual, fn_nm, args, s, rest) }
+}
+
+/// Steps `#runBlock` over block statements and trailing result expression.
+step_run_block(
+    em: EvalModule,
+    s: EvState,
+    rest: [Cont],
+    stmts: [StmtId],
+    idx: int[0..],
+    tail: ExprId | #none,
+) -> EvState = if idx < stmts.len {
+    s_next = pc(rest, #runBlock(stmts, idx + 1, tail));
+    match arena_stmt(em.arena, stmts[idx]) {
+        #bind(sb) -> s with { stack = pc(pc(s_next, #bindBlock(sb.targets)), #evalExpr(sb.value)) },
+        #expr(eid) -> s with { stack = pc(pc(s_next, #dropStmt), #evalExpr(eid)) },
+        #return(es) -> if es.len > 0 {
+            s with { stack = pc(pc(rest, #unwindReturn), #evalExpr(es[0])) }
+        } else { s with { val = #vUnit, stack = pc(rest, #unwindReturn) } },
+        _ -> s with { err = "unsupported statement in block evaluator" },
+    }
+} else {
+    match tail {
+        #none -> s with { val = #vUnit, stack = rest },
+        teid -> s with { stack = pc(rest, #evalExpr(teid)) },
+    }
+};
+
+/// Steps field projection `val.field` on records, arrays, and strings.
+step_field_access(s: EvState, rest: [Cont], field: Utf8String) -> EvState = match s.val {
+    #vRecord(m) -> match m.get(field) {
+        #notFound -> s with { err = "unknown record field `" ++ field ++ "`" },
+        fv -> s with { val = fv, stack = rest },
+    },
+    #vArray(xs) -> if field == "len" then s with { val = #vInt(xs.len), stack = rest } else s with {
+        err = "unknown array field `" ++ field ++ "`",
+    },
+    #vStr(txt) -> if field == "byte_len" then s with { val = #vInt(txt.byte_len), stack = rest } else if field
+        == "len" then s with { val = #vInt(txt.len), stack = rest } else s with {
+        err = "unknown string field `" ++ field ++ "`",
+    },
+    _ -> s with { err = "field access `" ++ field ++ "` on non-record value" },
+};

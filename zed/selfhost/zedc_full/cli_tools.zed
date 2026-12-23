@@ -1,0 +1,305 @@
+//! Pure-Zed CLI tooling subcommand dispatchers (`lsp`, `mcp`, `query --ast-match`, `query --idioms`)
+//! providing full `r11` parity inside `zed/selfhost/zedc_full/` (`PortCaps = []`).
+
+import diag.text_util.{str_trim};
+import driver.ast_match.json_render.{render_ast_match_json, render_ast_match_text};
+import driver.ast_match.model.{ast_match_request_default};
+import driver.ast_match.types.{PatError};
+import driver.ast_match.workspace_scan.{ast_match_source};
+import span.source_file.{utf8_byte_slice};
+import syntax.ast.dot_assign.{SyntaxMode};
+import zedc.cli_tools_wire.lsp_and_query_dispatch.{dispatch_ast_audit};
+import zedc.cli_tools_wire.router.{render_tool_output};
+import zedc.cli_tools_wire.subcmd_types.{AstAuditPayload, SourceFileInput, ToolFlags};
+import zedc.lsp_commands.{lsp_serve_transcript_with_live_patch};
+import zedc.lsp_framing.{write_lsp_frame_bytes};
+import zedc.protocol_commands.{handle_mcp_request, handle_mcp_request_with_root};
+import zedc_full.cli_parse.{FullCliOutcome, cli_fail, cli_ok, parse_uint_arg};
+import zedc_full.workspace_loader.{FsBridge};
+import zedc_full.workspace_types.{fs_read};
+
+/// Protocol defaults and ASCII byte constants for AST-match pattern normalization.
+local TOOLS_K = {
+    #errCode -> 1,
+    #usageCode -> 2,
+    #lspWidth -> 110,
+    #dash -> 45,
+    #dollar -> 36,
+    #colon -> 58,
+    #underscore -> 95,
+    #lowerA -> 97,
+    #lowerZ -> 122,
+    #upperA -> 65,
+    #upperZ -> 90,
+    #digit0 -> 48,
+    #digit9 -> 57,
+};
+
+/// Default JSON-RPC 2.0 `initialize` body used when `lsp`/`mcp` receives empty stdin.
+local DEFAULT_INIT_RPC = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+
+/// Supported AST-match slot kind suffixes accepted in `$name:kind` shorthand syntax.
+local SLOT_KINDS = {
+    "expr" -> true,
+    "ident" -> true,
+    "lit" -> true,
+    "type" -> true,
+    "pat" -> true,
+    "stmt" -> true,
+    "decl" -> true,
+    "arg" -> true,
+    "field" -> true,
+    "arm" -> true,
+};
+
+/// Returns `true` iff ASCII byte [b] is an identifier continuation byte (`A-Z`, `a-z`, `0-9`, `_`).
+local is_ident_byte(b: int) -> bool = b >= TOOLS_K[#lowerA] && b <= TOOLS_K[#lowerZ]
+    || b >= TOOLS_K[#upperA] && b <= TOOLS_K[#upperZ]
+    || b >= TOOLS_K[#digit0] && b <= TOOLS_K[#digit9]
+    || b == TOOLS_K[#underscore];
+
+/// Returns the UTF-8 byte slice `[lo..hi)` of [s], falling back to `""` on an out-of-range boundary.
+local byte_slice_or_empty(s: Utf8String, lo: int, hi: int) -> Utf8String = utf8_byte_slice(s, lo, hi)
+    else #none -> @sentinel "";
+
+/// Normalizes shorthand `$name:kind` slots (e.g. `$x:expr + 1`) into canonical `${name:kind}` while leaving
+/// already-braced `${...}` and bare `$name` slots verbatim.
+normalize_ast_match_pattern(pat: Utf8String) -> Utf8String {
+    n = pat.byte_len;
+    loop {
+        initial .i: int[0..] = 0;
+        initial .out = "";
+        while i < n;
+        if pat.byte_at(i) == TOOLS_K[#dollar] && i + 1 < n && is_ident_byte(pat.byte_at(i + 1)) {
+            name_end = loop {
+                initial .j: int[0..] = i + 1;
+                while j < n && is_ident_byte(pat.byte_at(j));
+                j' = j + 1;
+            }.j;
+            if name_end < n && pat.byte_at(name_end) == TOOLS_K[#colon] {
+                kind_end = loop {
+                    initial .k: int[0..] = name_end + 1;
+                    while k < n && is_ident_byte(pat.byte_at(k));
+                    k' = k + 1;
+                }.k;
+                kind_s = byte_slice_or_empty(pat, name_end + 1, kind_end);
+                if SLOT_KINDS.contains(kind_s) {
+                    nm = byte_slice_or_empty(pat, i + 1, name_end);
+                    out' = out ++ "\${" ++ nm ++ ":" ++ kind_s ++ "}";
+                    i' = kind_end;
+                } else {
+                    out' = out ++ byte_slice_or_empty(pat, i, name_end);
+                    i' = name_end;
+                };
+            } else {
+                out' = out ++ byte_slice_or_empty(pat, i, name_end);
+                i' = name_end;
+            };
+        } else {
+            out' = out ++ byte_slice_or_empty(pat, i, i + 1);
+            i' = i + 1;
+        };
+    }.out
+}
+
+/// Dispatches `zedc_full lsp [--once] [--dot-assign] [--legacy] [--live-patch] [--max-width <N>]` over
+/// Content-Length framed JSON-RPC [stdin_text] (defaulting to `initialize` when empty).
+run_lsp_cli(args: [Utf8String], stdin_text: Utf8String) -> FullCliOutcome {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .once = false;
+        initial .dot = true;
+        initial .live = false;
+        initial .width = TOOLS_K[#lspWidth];
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--once" {
+            once' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            dot' = true;
+            i' = i + 1;
+        } else if tok == "--legacy" {
+            dot' = false;
+            i' = i + 1;
+        } else if tok == "--live-patch" {
+            live' = true;
+            i' = i + 1;
+        } else if tok == "--max-width" {
+            if i + 1 >= args.len {
+                err' = "missing integer after `--max-width`";
+            } else {
+                match parse_uint_arg(args[i + 1]) {
+                    #none -> {
+                        err' = "invalid `--max-width`: `" ++ args[i + 1] ++ "`";
+                    },
+                    w -> {
+                        width' = w;
+                        i' = i + 2;
+                    },
+                };
+            };
+        } else {
+            err' = "unknown `lsp` flag `" ++ tok ++ "`";
+        };
+    };
+    if st.err != "" { cli_fail(TOOLS_K[#usageCode], st.err ++ "\n") } else {
+        mode: SyntaxMode = if st.dot then #dotAssign else #legacy;
+        has_in = str_trim(stdin_text).byte_len > 0;
+        stream = if has_in then stdin_text else write_lsp_frame_bytes(DEFAULT_INIT_RPC);
+        once_eff = if has_in then st.once else true;
+        (frames, clean) = lsp_serve_transcript_with_live_patch(stream, st.width, mode, once_eff, st.live);
+        if clean { cli_ok(frames) } else {
+            FullCliOutcome(
+                exit_code: TOOLS_K[#errCode],
+                stdout: frames,
+                stderr: "error: malformed LSP JSON-RPC frame\n",
+                artifact_bytes: [],
+            )
+        }
+    }
+}
+
+/// Dispatches `zedc_full mcp [--once] [--root <dir>] [--dot-assign]` over newline-delimited JSON-RPC
+/// [stdin_text] (defaulting to `initialize` when empty).
+run_mcp_cli(args: [Utf8String], stdin_text: Utf8String) -> FullCliOutcome {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .once = false;
+        initial .root = "";
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--once" {
+            once' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            i' = i + 1;
+        } else if tok == "--root" {
+            if i + 1 >= args.len {
+                err' = "missing directory after `--root`";
+            } else {
+                root' = args[i + 1];
+                i' = i + 2;
+            };
+        } else {
+            err' = "unknown `mcp` flag `" ++ tok ++ "`";
+        };
+    };
+    if st.err != "" { cli_fail(TOOLS_K[#usageCode], st.err ++ "\n") } else {
+        raw_lines = stdin_text.split("\n");
+        reqs = loop j {
+            initial .acc: [Utf8String] = [];
+            while j < raw_lines.len;
+            t = str_trim(raw_lines[j]);
+            if t.byte_len > 0 {
+                acc*.push(t);
+            };
+        }.acc;
+        eff_reqs: [Utf8String] = if reqs.len > 0 { if st.once { [reqs[0]] } else { reqs } } else {
+            [DEFAULT_INIT_RPC]
+        };
+        out_str = loop k {
+            initial .out = "";
+            while k < eff_reqs.len;
+            resp = if st.root != "" { handle_mcp_request_with_root(eff_reqs[k], st.root, Map()) } else {
+                handle_mcp_request(eff_reqs[k], Map())
+            };
+            if resp.byte_len > 0 {
+                out' = out ++ resp ++ "\n";
+            };
+        }.out;
+        cli_ok(out_str)
+    }
+}
+
+/// Executes `--idioms` or `--ast-match` query logic over loaded source text [src].
+local exec_query_src(
+    file_p: Utf8String,
+    pat: Utf8String,
+    idioms: bool,
+    dot: bool,
+    json: bool,
+    exp_only: bool,
+    src: Utf8String,
+) -> FullCliOutcome = if idioms {
+    fl = ToolFlags(target: file_p, json_output: json, dot_assign: dot);
+    rep = dispatch_ast_audit(fl, AstAuditPayload(files: [SourceFileInput(path: file_p, source: src)]));
+    out_txt = render_tool_output(rep, json) ++ "\n";
+    FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+} else {
+    norm_pat = normalize_ast_match_pattern(pat);
+    mode: SyntaxMode = if dot then #dotAssign else #legacy;
+    req = ast_match_request_default() with {
+        pattern = norm_pat,
+        exported_only = exp_only,
+        syntax_mode = mode,
+    };
+    res = ast_match_source("file://" ++ file_p, file_p, src, req, #none);
+    if res is PatError {
+        cli_fail(TOOLS_K[#errCode], "error: [" ++ res.code ++ "] " ++ res.message ++ "\n")
+    } else {
+        out_txt = if json then render_ast_match_json(res) ++ "\n" else render_ast_match_text(res);
+        cli_ok(out_txt)
+    }
+};
+
+/// Dispatches `zedc_full query --ast-match <pat> [--dot-assign] [--json] [--exported-only] <file>` and
+/// `zedc_full query --idioms [--json] <file>`.
+run_query_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .pat = "";
+        initial .idioms = false;
+        initial .dot = true;
+        initial .json = false;
+        initial .exp_only = false;
+        initial .file_p = "";
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--ast-match" {
+            if i + 1 >= args.len {
+                err' = "missing pattern after `--ast-match`";
+            } else {
+                pat' = args[i + 1];
+                i' = i + 2;
+            };
+        } else if tok == "--idioms" {
+            idioms' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            dot' = true;
+            i' = i + 1;
+        } else if tok == "--legacy" {
+            dot' = false;
+            i' = i + 1;
+        } else if tok == "--json" {
+            json' = true;
+            i' = i + 1;
+        } else if tok == "--exported-only" {
+            exp_only' = true;
+            i' = i + 1;
+        } else if tok.byte_len > 0 && tok.byte_at(0) == TOOLS_K[#dash] {
+            err' = "unknown `query` flag `" ++ tok ++ "`";
+        } else if file_p != "" {
+            err' = "unexpected extra query argument `" ++ tok ++ "`";
+        } else {
+            file_p' = tok;
+            i' = i + 1;
+        };
+    };
+    if st.err != "" { cli_fail(TOOLS_K[#usageCode], st.err ++ "\n") } else if st.file_p == ""
+        || !st.idioms && st.pat == "" {
+        cli_fail(
+            TOOLS_K[#usageCode],
+            "usage: zedc_full query (--ast-match <pat> | --idioms) [--dot-assign] [--json] <file>\n",
+        )
+    } else {
+        match fs_read(fs, st.file_p) {
+            #err(msg) -> cli_fail(TOOLS_K[#errCode], "error: " ++ msg ++ "\n"),
+            #ok(src) -> exec_query_src(st.file_p, st.pat, st.idioms, st.dot, st.json, st.exp_only, src),
+        }
+    }
+}

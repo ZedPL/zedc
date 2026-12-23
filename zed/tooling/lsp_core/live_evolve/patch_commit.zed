@@ -1,6 +1,56 @@
-//! O(|cone|) dirty-cone synchronization, patch finalization, and commit pipeline for LSP Live-Evolution
-//! (`zed/tooling/lsp_core/live_evolve/patch_commit.zed`, `PortCaps = []`). Composed with
-//! `lsp_core/live_evolve.zed`.
+//! O(|cone|) dirty-cone synchronization, patch finalization, commit pipeline, and `zed/livePatch` dispatch
+//! ([le_commit_patch], [le_handle_live_patch], `zed/tooling/lsp_core/live_evolve/patch_commit.zed`,
+//! `PortCaps = []`). Composed on top of `lsp_core/live_evolve.zed`.
+
+import lsp_core.{
+    jsonrpc_invalid_params,
+    jsonrpc_ok,
+    lsp_cap_eval,
+    lsp_cap_sandbox_replay,
+    lsp_check_live_dispatch,
+    lsp_err_fn_removed,
+    lsp_err_invalid_zir,
+    lsp_err_migrate_incompat,
+    lsp_m_live_patch,
+};
+import lsp_core.dag.{DagEditResult, LspDag, dag_apply_edit, dag_get, dag_lookup_dirty_flag, dom_all};
+import lsp_core.live_evolve.{
+    LiveEpochState,
+    LiveEvolveResult,
+    LiveEvolveSession,
+    LivePatchReport,
+    LivePatchReq,
+    le_cp_alpha_cutoff,
+    le_cp_body_cutoff,
+    le_cp_iface_cone,
+    le_detach_cone_slots,
+    le_detach_img_dag,
+    le_detach_vals,
+    le_empty_report,
+    le_err_result,
+    le_tier_interp,
+    le_tier_native,
+    le_validate_session,
+    le_verify_zir_req,
+};
+import lsp_core.live_evolve.reconcile.{ReconcileResult, ler_reconcile_cone};
+import lsp_core.live_evolve.root_index.{
+    MigratePlanResult,
+    ler_get,
+    ler_ok,
+    ler_plan_record_migration,
+    ler_set,
+};
+import lsp_core.live_evolve.stack_patch.{
+    LiveStackSnapshot,
+    StackPatchResult,
+    ler_patch_stack,
+    ler_tier0_zero_rewind,
+    ler_tier1_osr,
+    ler_tier2_rewind_replay,
+    ler_tier3_checkpoint,
+};
+import lsp_core.unit_image.{PatchResult, uimg_set, unit_image_hot_patch};
 
 local LE_PC_CFG = { #bpsMax -> 10000, #jitThresh -> 4 };
 
@@ -272,79 +322,6 @@ local le_finalize_patch(sess: LiveEvolveSession, inp: LeFinIn) -> LiveEvolveResu
     }
 }
 
-/// Detaches mutable arrays from `sess.img` and `sess.dag` so hot-patch and DAG edit run at `RC=1`.
-local le_detach_img_dag(sess: LiveEvolveSession) -> (LiveEvolveSession, UnitImage, LspDag, [int]) {
-    emp: [int] = [];
-    img0 = sess.img;
-    dag0 = sess.dag;
-    old_ih = dag0.iface_hash;
-    s1 = sess with {
-        img = img0 with { atom_size = emp, atom_hash = emp, atom_epoch = emp },
-        dag = dag0 with {
-            body_hash = emp,
-            val_hash = emp,
-            dirty_stamp = emp,
-            queued_stamp = emp,
-            pending_stamp = emp,
-            pending_xor = emp,
-            eval_count = emp,
-            memo_refcount = emp,
-            memo_live = emp,
-        },
-    };
-    (s1, img0, dag0, old_ih)
-}
-
-/// Extracts the cone-synced slot arrays from [s1], detaching them when [detach] holds so updates run at
-/// `RC=1`.
-local le_detach_cone_slots(s1: LiveEvolveSession, detach: bool) -> (
-    LiveEvolveSession,
-    [int],
-    [int],
-    [int],
-    [int],
-    [int],
-    [int],
-) {
-    emp: [int] = [];
-    sl = s1.slots;
-    dep0 = sl.dirty_epoch;
-    sc0 = sl.sig_changed;
-    ns0 = sl.sig_hash;
-    ver0 = sl.version;
-    cep0 = sl.code_epoch;
-    pep0 = sl.pe_spec_epoch;
-    s2 = if detach {
-        s1 with {
-            slots = sl with {
-                dirty_epoch = emp,
-                sig_changed = emp,
-                sig_hash = emp,
-                version = emp,
-                code_epoch = emp,
-                pe_spec_epoch = emp,
-            },
-        }
-    } else { s1 };
-    (s2, dep0, sc0, ns0, ver0, cep0, pep0)
-}
-
-/// Detaches mutable arrays from `s2.vals` so value reconciliation runs at `RC=1`.
-local le_detach_vals(s2: LiveEvolveSession) -> (LiveEvolveSession, LiveValueTable) {
-    emp: [int] = [];
-    vals0 = s2.vals;
-    sess0 = s2 with {
-        vals = vals0 with {
-            val_content_hash = emp,
-            schema_compat = emp,
-            rc_live = emp,
-            state_tag = emp,
-            reconciled_epoch = emp,
-        },
-    };
-    (sess0, vals0)
-}
-
 /// Copies [reused] memo-hit count onto [st0] for rewind/checkpoint recovery tiers.
 local le_attach_memo_hits(st0: StackPatchResult, reused: int) -> StackPatchResult = if st0.recovery_tier
     == ler_tier2_rewind_replay()
@@ -420,6 +397,65 @@ le_commit_patch(
                     sess0,
                     LeFinIn(req:, p_res: p_res0, d_res:, cs:, r_res:, st_res:, bo:, incompat:, ep:, pin_ep:),
                 )
+            }
+        }
+    }
+}
+
+/// Executes `zed/livePatch` with alpha/body/interface cutoffs, migration, and stack patching.
+le_handle_live_patch(
+    sess: LiveEvolveSession,
+    req: LivePatchReq,
+    snap: LiveStackSnapshot,
+) -> LiveEvolveResult {
+    d_err = lsp_check_live_dispatch(sess.srv, lsp_m_live_patch(), sess.cap_mask, true);
+    if d_err != jsonrpc_ok() { le_err_result(sess, d_err, req.slot_id) } else if !le_validate_session(sess)
+        || req.slot_id < 0
+        || req.slot_id >= sess.slots.count {
+        le_err_result(sess, jsonrpc_invalid_params(), req.slot_id)
+    } else if ler_get(sess.slots.tombstoned, req.slot_id, 0) != 0 {
+        le_err_result(sess, lsp_err_fn_removed(), req.slot_id)
+    } else {
+        z_err = le_verify_zir_req(sess.cap_mask, req.zir, req.is_untrusted, req.reads_secret);
+        if z_err != jsonrpc_ok() { le_err_result(sess, z_err, req.slot_id) } else {
+            old_a = ler_get(sess.slots.alpha_hash, req.slot_id, 0);
+            old_s = ler_get(sess.slots.sig_hash, req.slot_id, 0);
+            if !req.has_schema_change && req.new_alpha_hash == old_a && req.new_sig_hash == old_s {
+                rep = le_empty_report(true, jsonrpc_ok(), le_cp_alpha_cutoff(), req.slot_id) with {
+                    slot_version = ler_get(sess.slots.version, req.slot_id, 1),
+                    tier = ler_get(sess.slots.tier, req.slot_id, le_tier_native()),
+                    alpha_cutoff_count = 1,
+                    values_reused_o1 = sess.vals.live_root_count,
+                    retired_code_pages = sess.ep.retired_code_pages,
+                };
+                LiveEvolveResult(ok: true, err_code: jsonrpc_ok(), sess:, report: rep)
+            } else {
+                mp = if req.has_schema_change {
+                    ler_plan_record_migration(req.old_schema, req.new_schema)
+                } else {
+                    MigratePlanResult(
+                        ok: true,
+                        err: ler_ok(),
+                        moved_fields: 0,
+                        reordered_fields: 0,
+                        added_default_fields: 0,
+                        dropped_fields: 0,
+                    )
+                };
+                if req.has_schema_change && !mp.ok && !req.allow_rewind_on_incompat {
+                    le_err_result(sess, lsp_err_migrate_incompat(), req.slot_id)
+                } else {
+                    bo = !req.has_schema_change && req.new_sig_hash == old_s;
+                    le_commit_patch(
+                        sess,
+                        req,
+                        snap,
+                        bo,
+                        mp.added_default_fields,
+                        mp.dropped_fields,
+                        req.has_schema_change && !mp.ok,
+                    )
+                }
             }
         }
     }
