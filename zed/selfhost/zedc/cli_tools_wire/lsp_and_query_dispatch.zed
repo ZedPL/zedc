@@ -1,0 +1,441 @@
+//! Real CLI dispatchers wiring `zedc.lsp_rp_watcher.*` and `zedc.ast_idiom_audit.*`.
+//!
+//! Routes `#lspWatch` (incremental RP-DAG dirty-cone wave updates & AST splicing), `#mcpQuery` (live
+//! workspace symbol/unit/dependency/dirty-cone queries), and `#astAudit` (10-rule AST idiom audit + safe
+//! non-overlapping auto-fix dry-run/apply) with deterministic JSON, SARIF, and text reporting.
+//! `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+import syntax.ast.dot_assign.{SyntaxMode};
+import zedc.ast_idiom_audit.autofix.{
+    AutofixResult,
+    apply_safe_fixes,
+    edits_from_findings,
+    render_audit_cli,
+    render_audit_json,
+    render_audit_sarif,
+};
+import zedc.ast_idiom_audit.detectors.{audit_source};
+import zedc.ast_idiom_audit.rules.{AuditFinding, sort_findings};
+import zedc.cli_tools_wire.subcmd_types.{
+    AstAuditPayload,
+    LspWatchPayload,
+    SourceFileInput,
+    ToolExitReport,
+    ToolFlags,
+    exit_code_for,
+    jw_write_str_array,
+    make_tool_report,
+};
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zedc.core.text.{str_join};
+import zedc.lsp_rp_watcher.ast_splicer.{
+    LspModel,
+    SpliceTelemetry,
+    SymbolEntry,
+    lsp_model_apply_wave,
+    lsp_model_get_slice,
+    lsp_model_lookup_symbol_units,
+    lsp_model_new,
+};
+import zedc.lsp_rp_watcher.dirty_cone.{compute_dirty_cone, dep_graph_dependencies, dep_graph_dependents};
+import zedc.lsp_rp_watcher.input_partition.{WaveEvent, static_inputs_new};
+
+/// Accumulated telemetry and final `LspModel` returned after replaying one or more RP-DAG waves.
+///
+/// ## Fields
+/// - [model]: Updated live `LspModel` after all waves are spliced.
+/// - [waves_applied]: Count of `WaveEvent`s applied during this invocation.
+/// - [total_recompiled]: Sum of `dirty_recompiled` across all applied waves.
+/// - [total_cutoffs]: Sum of `early_cutoffs` across all applied waves.
+/// - [total_spliced]: Sum of `spliced_units` across all applied waves.
+/// - [syntax_errors]: Total syntax errors across all live slices in [model].
+struct LspWatchRunResult {
+    model: LspModel,
+    waves_applied: int,
+    total_recompiled: int,
+    total_cutoffs: int,
+    total_spliced: int,
+    syntax_errors: int,
+}
+
+/// Rewritten source file snapshot produced by `#astAudit --fix` or `--dry-run`.
+///
+/// ## Fields
+/// - [path]: File path.
+/// - [rewritten_source]: Source text after applying safe non-overlapping edits.
+/// - [applied_count]: Number of safe edits applied.
+/// - [skipped_overlap_count]: Number of overlapping or invalid edits skipped fail-closed.
+struct AuditedFileFix {
+    path: Utf8String,
+    rewritten_source: Utf8String,
+    applied_count: int,
+    skipped_overlap_count: int,
+}
+
+/// Maps `ToolFlags.dot_assign` to the surface `SyntaxMode`.
+local resolve_syntax_mode(dot_assign: bool) -> SyntaxMode = if dot_assign then #dotAssign else #legacy;
+
+/// Counts total syntax errors across all live `UnitAstSlice`s in [model].
+local count_model_syntax_errors(model: LspModel) -> int {
+    order = model.partition.dynamic_in.unit_order;
+    loop i {
+        initial .errs = 0;
+        while i < order.len;
+        u = order[i];
+        if model.slices.contains(u) {
+            errs' = errs + model.slices[u].syntax_error_count;
+        };
+    }.errs
+}
+
+/// Initializes or resumes `LspModel` from [payload] and replays all `payload.waves` incrementally.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags (`prelude_hash`, `dot_assign`, `strict`).
+/// - [payload]: Initial model and ordered `WaveEvent` stream.
+///
+/// ## Returns
+/// [LspWatchRunResult] containing the updated model and exact cumulative splicing telemetry.
+run_lsp_watch_waves(flags: ToolFlags, payload: LspWatchPayload) -> LspWatchRunResult {
+    init_m = payload.initial_model;
+    base_model = if init_m is #none {
+        lsp_model_new(
+            static_inputs_new(flags.prelude_hash, resolve_syntax_mode(flags.dot_assign), flags.strict),
+        )
+    } else { init_m };
+    st = loop i {
+        initial .cur = base_model;
+        initial .recomp = 0;
+        initial .cuts = 0;
+        initial .spliced = 0;
+        while i < payload.waves.len;
+        (next_m, tel) = lsp_model_apply_wave(cur, payload.waves[i]);
+        cur' = next_m;
+        recomp' = recomp + tel.dirty_recompiled;
+        cuts' = cuts + tel.early_cutoffs;
+        spliced' = spliced + tel.spliced_units;
+    };
+    LspWatchRunResult(
+        model: st.cur,
+        waves_applied: payload.waves.len,
+        total_recompiled: st.recomp,
+        total_cutoffs: st.cuts,
+        total_spliced: st.spliced,
+        syntax_errors: count_model_syntax_errors(st.cur),
+    )
+}
+
+/// Encodes `#lspWatch` wave telemetry and live workspace state as an RFC-8259 JSON object fragment.
+local encode_lsp_watch_json(run: LspWatchRunResult) -> Utf8String {
+    tel: SpliceTelemetry = run.model.last_telemetry;
+    w0 = jw_field_int(jw_begin_obj(jw_new()), "wave_epoch", tel.wave_epoch);
+    w1 = jw_field_int(w0, "waves_applied", run.waves_applied);
+    w2 = jw_field_int(w1, "live_units", run.model.partition.dynamic_in.unit_order.len);
+    w3 = jw_field_int(w2, "unchanged_reused", tel.unchanged_reused);
+    w4 = jw_field_int(w3, "dirty_recompiled", tel.dirty_recompiled);
+    w5 = jw_field_int(w4, "early_cutoffs", tel.early_cutoffs);
+    w6 = jw_field_int(w5, "spliced_units", tel.spliced_units);
+    w7 = jw_field_int(w6, "removed_units", tel.removed_units);
+    w8 = jw_field_int(w7, "total_recompiled", run.total_recompiled);
+    w9 = jw_field_int(w8, "total_cutoffs", run.total_cutoffs);
+    w10 = jw_field_int(w9, "syntax_errors", run.syntax_errors);
+    w11 = jw_field_bool(w10, "has_cycle", run.model.graph.has_cycle);
+    w12 = jw_write_str_array(w11, "topo_order", run.model.graph.topo_order);
+    jw_finish(jw_end_obj(w12))
+}
+
+/// Dispatches `#lspWatch` (`zedc lsp`) against `zedc.lsp_rp_watcher.*`, returning `(model, report)`.
+///
+/// Fails closed with exit code `1` when `flags.strict` is enabled and any live unit contains syntax errors or
+/// the dependency graph contains a cycle.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags.
+/// - [payload]: Initial model and ordered `WaveEvent` updates.
+///
+/// ## Returns
+/// Updated `LspModel` paired with its deterministic `ToolExitReport`.
+dispatch_lsp_watch_stateful(flags: ToolFlags, payload: LspWatchPayload) -> (LspModel, ToolExitReport) {
+    run = run_lsp_watch_waves(flags, payload);
+    tel = run.model.last_telemetry;
+    strict_fail = flags.strict && (run.syntax_errors > 0 || run.model.graph.has_cycle);
+    code = exit_code_for(if strict_fail then #auditFail else #ok);
+    summary = "lsp-watch: epoch="
+        ++ diag_int_dec(tel.wave_epoch)
+        ++ " recompiled="
+        ++ diag_int_dec(tel.dirty_recompiled)
+        ++ " reused="
+        ++ diag_int_dec(tel.unchanged_reused)
+        ++ " cutoffs="
+        ++ diag_int_dec(tel.early_cutoffs)
+        ++ " errors="
+        ++ diag_int_dec(run.syntax_errors);
+    rep = make_tool_report(#lspWatch, code, summary, encode_lsp_watch_json(run));
+    (run.model, rep)
+}
+
+/// Dispatches `#lspWatch` (`zedc lsp`) and returns its `ToolExitReport`.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags.
+/// - [payload]: Initial model and `WaveEvent` stream.
+///
+/// ## Returns
+/// Deterministic `ToolExitReport`.
+dispatch_lsp_watch(flags: ToolFlags, payload: LspWatchPayload) -> ToolExitReport {
+    (_, rep) = dispatch_lsp_watch_stateful(flags, payload);
+    rep
+}
+
+/// Writes an array of `SymbolEntry` signatures into [w] under `"symbols"`.
+local jw_write_symbols(w: JsonWriter, syms: [SymbolEntry]) -> JsonWriter {
+    w0 = jw_begin_field_arr(w, "symbols");
+    w1 = loop i {
+        initial .cur = w0;
+        while i < syms.len;
+        s = syms[i];
+        s0 = jw_field_str(jw_begin_obj(cur), "name", s.name);
+        s1 = jw_field_bool(s0, "is_public", s.is_public);
+        s2 = jw_field_str(s1, "signature", s.signature);
+        s3 = jw_field_int(jw_field_int(s2, "start_byte", s.start_byte), "end_byte", s.end_byte);
+        cur' = jw_end_obj(s3);
+    }.cur;
+    jw_end_arr(w1)
+}
+
+/// Collects all `SymbolEntry` records matching [sym_name] across [units] in [model].
+local collect_matching_symbols(model: LspModel, units: [Utf8String], sym_name: Utf8String) -> [SymbolEntry] {
+    loop i {
+        initial .out: [SymbolEntry] = [];
+        while i < units.len;
+        u = units[i];
+        if model.slices.contains(u) {
+            sl = model.slices[u];
+            out' = loop j {
+                initial .acc = out;
+                while j < sl.symbols.len;
+                s = sl.symbols[j];
+                if s.name == sym_name {
+                    acc' = acc.push(s);
+                };
+            }.acc;
+        };
+    }.out
+}
+
+/// Dispatches `#mcpQuery` (`zedc mcp` / `zedc query`) over the live incremental RP-DAG workspace model.
+///
+/// Resolves `flags.target` first as a workspace unit slice (returning imports, dependents, dirty cone, and
+/// symbols) or else as a workspace symbol via `lsp_model_lookup_symbol_units`. Fails closed (`exit_code = 1`)
+/// when the target matches neither a live unit nor any indexed symbol.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags (`target` required).
+/// - [payload]: Initial model and optional pending `WaveEvent`s.
+///
+/// ## Returns
+/// Deterministic `ToolExitReport` with unit/symbol lookup and reverse-dependency dirty cone.
+dispatch_mcp_query(flags: ToolFlags, payload: LspWatchPayload) -> ToolExitReport {
+    run = run_lsp_watch_waves(flags, payload);
+    model = run.model;
+    target = flags.target;
+    match lsp_model_get_slice(model, target) {
+        #notFound -> {
+            defining = lsp_model_lookup_symbol_units(model, target);
+            cone = compute_dirty_cone(model.graph, defining);
+            syms = collect_matching_symbols(model, defining, target);
+            found = defining.len > 0;
+            w0 = jw_field_str(jw_begin_obj(jw_new()), "query_kind", "symbol");
+            w1 = jw_field_str(w0, "target", target);
+            w2 = jw_field_bool(w1, "found", found);
+            w3 = jw_write_str_array(w2, "defining_units", defining);
+            w4 = jw_write_str_array(w3, "dirty_cone", cone.ordered_nodes);
+            w5 = jw_end_obj(jw_write_symbols(w4, syms));
+            code = exit_code_for(if found then #ok else #auditFail);
+            summary = if found {
+                "mcp-query: symbol `"
+                    ++ target
+                    ++ "` found in "
+                    ++ diag_int_dec(defining.len)
+                    ++ " unit(s) (impact="
+                    ++ diag_int_dec(cone.ordered_nodes.len)
+                    ++ ")"
+            } else { "mcp-query: target `" ++ target ++ "` not found in workspace" };
+            make_tool_report(#mcpQuery, code, summary, jw_finish(w5))
+        },
+        sl -> {
+            deps = dep_graph_dependencies(model.graph, target);
+            dependents = dep_graph_dependents(model.graph, target);
+            cone = compute_dirty_cone(model.graph, [target]);
+            w0 = jw_field_str(jw_begin_obj(jw_new()), "query_kind", "unit");
+            w1 = jw_field_str(w0, "target", target);
+            w2 = jw_field_bool(w1, "found", true);
+            w3 = jw_field_int(w2, "compile_epoch", sl.compile_epoch);
+            w4 = jw_field_int(w3, "export_sig_hash", sl.export_sig_hash);
+            w5 = jw_field_int(w4, "syntax_error_count", sl.syntax_error_count);
+            w6 = jw_write_str_array(w5, "imports", deps);
+            w7 = jw_write_str_array(w6, "dependents", dependents);
+            w8 = jw_write_str_array(w7, "dirty_cone", cone.ordered_nodes);
+            w9 = jw_end_obj(jw_write_symbols(w8, sl.symbols));
+            summary = "mcp-query: unit `"
+                ++ target
+                ++ "` symbols="
+                ++ diag_int_dec(sl.symbols.len)
+                ++ " dependents="
+                ++ diag_int_dec(dependents.len)
+                ++ " dirty_cone="
+                ++ diag_int_dec(cone.ordered_nodes.len);
+            make_tool_report(#mcpQuery, exit_code_for(#ok), summary, jw_finish(w9))
+        },
+    }
+}
+
+/// Selects candidate source files matching optional `target` filter (empty selects all files).
+local select_audit_files(files: [SourceFileInput], target: Utf8String) -> [SourceFileInput] {
+    if target == "" { files } else {
+        loop i {
+            initial .out: [SourceFileInput] = [];
+            while i < files.len;
+            if files[i].path == target {
+                out' = out.push(files[i]);
+            };
+        }.out
+    }
+}
+
+/// Counts `#error` findings in [findings].
+local count_audit_errors(findings: [AuditFinding]) -> int {
+    loop i {
+        initial .errs = 0;
+        while i < findings.len;
+        if findings[i].severity is #error {
+            errs' = errs + 1;
+        };
+    }.errs
+}
+
+/// Intermediate batch result returned by [run_audit_and_fixes].
+local struct AuditBatchResult {
+    all_findings: [AuditFinding],
+    fixes: [AuditedFileFix],
+    applied_total: int,
+    skipped_total: int,
+}
+
+/// Audits [selected] files and optionally computes/applies verified safe auto-fixes.
+local run_audit_and_fixes(selected: [SourceFileInput], want_fix: bool, apply_mode: bool) -> AuditBatchResult {
+    st = loop i {
+        initial .all_findings: [AuditFinding] = [];
+        initial .fixes: [AuditedFileFix] = [];
+        initial .applied_total = 0;
+        initial .skipped_total = 0;
+        while i < selected.len;
+        f = selected[i];
+        raw_find = audit_source(f.path, f.source);
+        if want_fix {
+            edits = edits_from_findings(f.source, raw_find);
+            fx: AutofixResult = apply_safe_fixes(f.source, edits);
+            applied_total' = applied_total + fx.applied_count;
+            skipped_total' = skipped_total + fx.skipped_overlap_count;
+            fixes' = fixes.push(
+                AuditedFileFix(
+                    path: f.path,
+                    rewritten_source: fx.source,
+                    applied_count: fx.applied_count,
+                    skipped_overlap_count: fx.skipped_overlap_count,
+                ),
+            );
+            // In `--fix` apply mode, re-audit the rewritten source to report remaining diagnostics.
+            eff_find = if apply_mode then audit_source(f.path, fx.source) else raw_find;
+            all_findings' = all_findings.concat(eff_find);
+        } else {
+            all_findings' = all_findings.concat(raw_find);
+        };
+    };
+    AuditBatchResult(
+        all_findings: st.all_findings,
+        fixes: st.fixes,
+        applied_total: st.applied_total,
+        skipped_total: st.skipped_total,
+    )
+}
+
+/// Dispatches `#astAudit` (`zedc query --idioms` / `zedc audit`) with optional `--dry-run` or `--fix`.
+///
+/// Returns both any rewritten [AuditedFileFix] snapshots and the deterministic `ToolExitReport`. Fails closed
+/// (`exit_code = 1`) when no files match, when `#error` findings remain, or when `flags.strict` is set and
+/// any finding remains.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags (`target`, `apply_fix`, `dry_run`, `sarif_output`, `strict`).
+/// - [payload]: Candidate `.zed` source files.
+///
+/// ## Returns
+/// Tuple `(fixes, report)`.
+dispatch_ast_audit_stateful(flags: ToolFlags, payload: AstAuditPayload) -> (
+    [AuditedFileFix],
+    ToolExitReport,
+) {
+    selected = select_audit_files(payload.files, flags.target);
+    if selected.len == 0 {
+        msg = "ast-audit: no source files matched target `" ++ flags.target ++ "`";
+        ([], make_tool_report(#astAudit, exit_code_for(#usageErr), msg, "{\"files_audited\":0}"))
+    } else {
+        want_fix = flags.apply_fix || flags.dry_run;
+        apply_mode = flags.apply_fix && !flags.dry_run;
+        st = run_audit_and_fixes(selected, want_fix, apply_mode);
+        ordered = sort_findings(st.all_findings);
+        err_cnt = count_audit_errors(ordered);
+        failed = err_cnt > 0 || flags.strict && ordered.len > 0;
+        fix_mode = if apply_mode { "apply" } else if flags.dry_run { "dry_run" } else { "none" };
+        report_json = if flags.sarif_output then render_audit_sarif(ordered) else render_audit_json(ordered);
+        cli_preview = render_audit_cli(ordered);
+        w0 = jw_field_int(jw_begin_obj(jw_new()), "files_audited", selected.len);
+        w1 = jw_field_str(w0, "fix_mode", fix_mode);
+        w2 = jw_field_int(w1, "applied_fixes", st.applied_total);
+        w3 = jw_field_int(w2, "skipped_overlaps", st.skipped_total);
+        w4 = jw_field_int(w3, "finding_count", ordered.len);
+        w5 = jw_field_int(w4, "error_count", err_cnt);
+        w6 = jw_field_str(w5, "format", if flags.sarif_output then "sarif" else "json");
+        w7 = jw_field_str(w6, "cli_text", cli_preview);
+        w8 = jw_end_obj(jw_field_raw(w7, "audit", report_json));
+        code = exit_code_for(if failed then #auditFail else #ok);
+        summary = "ast-audit: "
+            ++ str_join(
+                [
+                    "files=" ++ diag_int_dec(selected.len),
+                    "findings=" ++ diag_int_dec(ordered.len),
+                    "errors=" ++ diag_int_dec(err_cnt),
+                    "fixes=" ++ diag_int_dec(st.applied_total),
+                ],
+                " ",
+            );
+        (st.fixes, make_tool_report(#astAudit, code, summary, jw_finish(w8)))
+    }
+}
+
+/// Dispatches `#astAudit` (`zedc query --idioms` / `zedc audit`) and returns its `ToolExitReport`.
+///
+/// ## Params
+/// - [flags]: Parsed CLI flags.
+/// - [payload]: Candidate `.zed` source files.
+///
+/// ## Returns
+/// Deterministic `ToolExitReport`.
+dispatch_ast_audit(flags: ToolFlags, payload: AstAuditPayload) -> ToolExitReport {
+    (_, rep) = dispatch_ast_audit_stateful(flags, payload);
+    rep
+}

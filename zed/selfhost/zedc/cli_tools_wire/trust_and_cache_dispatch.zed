@@ -1,0 +1,444 @@
+//! Real CLI dispatchers wiring `driver.global_cache.*`, `verify.proof_audit.*`, `verify.kernel_gate.*`,
+//! `opt.fallback_ledger.*`, and `zedc.diff_harness.*`.
+//!
+//! Routes `#cacheStatus`, `#cacheGc`, `#proofAudit`, `#kernelGate`, `#optLedger`, and `#diffFixpoint` with
+//! deterministic RFC-8259 JSON payloads and strict fail-closed non-zero exit codes on tampered proofs,
+//! poisoned cache entries, kernel-gate violations, optimizer fallback budget breaches, or Phase D drift.
+//! `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+import driver.global_cache.cache_key.{build_cache_key, export_sig_unchanged, zedi_export_sig_hash};
+import driver.global_cache.cache_verify.{StoredArtifact, verify_cache_hit, verify_failure_code};
+import driver.global_cache.lru_index.{
+    LruIndex,
+    LruStats,
+    lru_index_new,
+    lru_insert,
+    lru_parse_index,
+    lru_serialize_index,
+    lru_stats,
+};
+import opt.fallback_ledger.collector.{
+    ledger_by_func,
+    ledger_by_pass,
+    ledger_hot_functions,
+    ledger_loss_counts,
+    ledger_merge_many,
+    ledger_pass_counts,
+};
+import opt.fallback_ledger.format.{format_inlay_hints, format_opt_notes_json, format_opt_notes_text};
+import opt.fallback_ledger.types.{loss_tag};
+import verify.kernel_gate.baseline_lock.{
+    BaselineManifest,
+    GateViolation,
+    build_baseline_manifest,
+    parse_print_axioms_output,
+    verify_baseline_manifest,
+};
+import verify.kernel_gate.bypass_scanner.{FORBIDDEN_PATTERN_COUNT};
+import verify.kernel_gate.tamper_suite.{run_tamper_self_tests};
+import verify.proof_audit.audit_report.{
+    classify_trust_tier,
+    encode_audit_json,
+    format_audit_cli_report,
+    format_audit_error,
+    trust_tier_label,
+};
+import verify.proof_audit.mutation_ledger.{run_soundness_mutation_suite};
+import verify.proof_audit.trust_closure.{audit_symbol_no_cache};
+import zedc.cli_tools_wire.subcmd_types.{
+    CachePayload,
+    DiffFixpointPayload,
+    KernelGatePayload,
+    OptLedgerPayload,
+    ProofAuditPayload,
+    ToolExitReport,
+    ToolFlags,
+    exit_code_for,
+    jw_close_obj,
+    jw_open_obj,
+    jw_write_str_array,
+    make_error_report,
+    make_tool_report,
+};
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+};
+import zedc.diff_harness.fixpoint.{verify_ddc, verify_three_stage_fixpoint};
+import zedc.diff_harness.four_way.{FourWayVerdict, verify_four_way_parity, verify_rust_vs_zed_oracle};
+import zedc.diff_harness.report.{
+    PhaseDAudit,
+    format_phase_d_json,
+    format_phase_d_markdown,
+    phase_d_all_passed,
+};
+
+/// Auto-total map from kernel-gate `ViolationKind` to its stable snake_case tag.
+local VIOLATION_TAGS = {
+    #bypass -> "bypass",
+    #lexError -> "lex_error",
+    #noTheorems -> "no_theorems",
+    #missingTheorem -> "missing_theorem",
+    #weakenedSignature -> "weakened_signature",
+    #missingDef -> "missing_def",
+    #driftedDef -> "drifted_def",
+    #unexpectedAxiom -> "unexpected_axiom",
+    #missingAxiomGuard -> "missing_axiom_guard",
+    #manifestHashMismatch -> "manifest_hash_mismatch",
+};
+
+/// Formats an integer as base-10 text.
+local dec(n: int) -> Utf8String = diag_int_dec(n);
+
+/// Writes a `LruStats` snapshot object into [w] under field `"stats"`.
+local jw_lru_stats(w: JsonWriter, st: LruStats) -> JsonWriter {
+    w0 = w.jw_begin_field_obj("stats").jw_field_int("entry_count", st.entry_count);
+    w1 = w0.jw_field_int("total_bytes", st.total_bytes).jw_field_int("max_bytes", st.max_bytes);
+    w2 = w1.jw_field_int("hits", st.hits).jw_field_int("misses", st.misses);
+    w3 = w2.jw_field_int("evictions", st.evictions).jw_field_int("evicted_bytes", st.evicted_bytes);
+    w3.jw_field_int("corrupt_invalidations", st.corrupt_invalidations).jw_end_obj()
+}
+
+/// Applies optional cache store and verified lookup operations onto [payload].
+local apply_cache_ops(flags: ToolFlags, payload: CachePayload, cache_key: Utf8String) {
+    se = payload.store_entry;
+    (idx1, arts1, .store_err, .evicted_on_store) = if se is #none {
+        (payload.index, payload.artifacts, "", [])
+    } else {
+        (ins_idx, ins_res) = lru_insert(payload.index, se);
+        match ins_res {
+            #err(#invalidSize) -> (payload.index, payload.artifacts, "invalid_size", []),
+            #err(#oversizedEntry) -> (payload.index, payload.artifacts, "oversized_entry", []),
+            #ok(ev) -> {
+                sa = payload.store_artifact;
+                next_arts: Map(Utf8String, StoredArtifact) = if sa is #none { payload.artifacts } else {
+                    payload.artifacts.set(se.key, sa)
+                };
+                (ins_idx, next_arts, "", ev)
+            },
+        }
+    };
+    ve = payload.verify_expect;
+    (.idx, .lookup_status, .lookup_err, .lookup_fail) = if ve is #none || cache_key == "" {
+        (idx1, "skipped", "", false)
+    } else {
+        (ni, chk) = verify_cache_hit(idx1, cache_key, arts1, ve);
+        match chk {
+            #hitVerified(_) -> (ni, "hit_verified", "", false),
+            #missNotFound -> (ni, "miss_not_found", "", flags.strict),
+            #missQuarantined(q) -> (ni, "miss_quarantined", verify_failure_code(q.reason), true),
+        }
+    };
+}
+
+/// Dispatches `#cacheStatus` (`zedc cache [status]`) with optional store, verified lookup, and `.zedi`
+/// cutoff.
+dispatch_cache_status_stateful(flags: ToolFlags, payload: CachePayload) -> (LruIndex, ToolExitReport) {
+    ki = payload.key_input;
+    cache_key = if ki is #none then flags.target else build_cache_key(ki);
+    ops = apply_cache_ops(flags, payload, cache_key);
+    pz = payload.prev_zedi;
+    nz = payload.next_zedi;
+    (zedi_checked, zedi_hit, next_sig) = if pz is #none || nz is #none { (false, false, "") } else {
+        (true, export_sig_unchanged(pz, nz), zedi_export_sig_hash(nz))
+    };
+    st = lru_stats(ops.idx);
+    failed = ops.store_err != "" || ops.lookup_fail;
+    w0 = jw_open_obj().jw_field_str("cache_key", cache_key).jw_field_str("store_error", ops.store_err);
+    w1 = w0.jw_field_str("lookup_status", ops.lookup_status).jw_field_str("quarantine_code", ops.lookup_err);
+    w2 = w1.jw_field_bool("zedi_cutoff_checked", zedi_checked).jw_field_bool("zedi_cutoff_hit", zedi_hit);
+    w3 = w2.jw_field_str("zedi_export_sig_hash", next_sig);
+    res_json = jw_close_obj(w3.jw_write_str_array("evicted_on_store", ops.evicted_on_store).jw_lru_stats(st));
+    err_sfx = if ops.store_err != "" then " store_err=" ++ ops.store_err else "";
+    summary = "cache-status: entries="
+        ++ dec(st.entry_count)
+        ++ " bytes="
+        ++ dec(st.total_bytes)
+        ++ "/"
+        ++ dec(st.max_bytes)
+        ++ " lookup="
+        ++ ops.lookup_status
+        ++ err_sfx;
+    code = exit_code_for(if failed then #auditFail else #ok);
+    (ops.idx, make_tool_report(#cacheStatus, code, summary, res_json))
+}
+
+/// Dispatches `#cacheStatus` (`zedc cache [status]`) and returns its `ToolExitReport`.
+dispatch_cache_status(flags: ToolFlags, payload: CachePayload) -> ToolExitReport {
+    (_, rep) = dispatch_cache_status_stateful(flags, payload);
+    rep
+}
+
+/// Extracts keys in exact `(last_used_tick asc, key asc)` order from a serialized `LruIndex` snapshot.
+local ordered_keys_from_snapshot(idx: LruIndex) -> [Utf8String] {
+    lines = lru_serialize_index(idx).split("\n");
+    loop i {
+        initial .keys: [Utf8String] = [];
+        while i + 1 < lines.len;
+        parts = lines[i + 1].split("|");
+        if parts.len >= 2 {
+            keys' = keys.push(parts[1]);
+        };
+    }.keys
+}
+
+/// Dispatches `#cacheGc` (`zedc cache gc --max-bytes <N>`) with deterministic LRU eviction and round-trip
+/// check.
+dispatch_cache_gc_stateful(flags: ToolFlags, payload: CachePayload) -> (LruIndex, ToolExitReport) {
+    before = lru_stats(payload.index);
+    target_cap = if flags.max_bytes >= 0 then flags.max_bytes else payload.index.max_bytes;
+    keys = ordered_keys_from_snapshot(payload.index);
+    st = loop i {
+        initial .cur = lru_index_new(target_cap);
+        initial .evicted: [Utf8String] = [];
+        while i < keys.len;
+        k = keys[i];
+        if payload.index.entries.contains(k) {
+            ent = payload.index.entries[k];
+            (ni, res) = lru_insert(cur, ent);
+            match res {
+                #ok(ev) -> {
+                    cur' = ni;
+                    evicted' = evicted.concat(ev);
+                },
+                #err(_) -> {
+                    // Oversized entry cannot fit under `target_cap`; evict it explicitly.
+                    evicted' = evicted.push(ent.key);
+                },
+            };
+        };
+    };
+    after = lru_stats(st.cur);
+    roundtrip_ok = !(lru_parse_index(lru_serialize_index(st.cur)) is #err(_));
+    reclaimed = max(0, before.total_bytes - after.total_bytes);
+    w0 = jw_open_obj().jw_field_int("before_entries", before.entry_count);
+    w1 = w0.jw_field_int("after_entries", after.entry_count).jw_field_int("before_bytes", before.total_bytes);
+    w2 = w1.jw_field_int("after_bytes", after.total_bytes).jw_field_int("max_bytes", target_cap);
+    w3 = w2.jw_field_int("reclaimed_bytes", reclaimed).jw_field_bool("roundtrip_ok", roundtrip_ok);
+    res_json = jw_close_obj(
+        w3.jw_field_int("evicted_count", st.evicted.len).jw_write_str_array("evicted_keys", st.evicted),
+    );
+    summary = "cache-gc: evicted="
+        ++ dec(st.evicted.len)
+        ++ " reclaimed="
+        ++ dec(reclaimed)
+        ++ "B remaining="
+        ++ dec(after.total_bytes)
+        ++ "/"
+        ++ dec(target_cap)
+        ++ "B";
+    (st.cur, make_tool_report(#cacheGc, exit_code_for(#ok), summary, res_json))
+}
+
+/// Dispatches `#cacheGc` (`zedc cache gc`) and returns its `ToolExitReport`.
+dispatch_cache_gc(flags: ToolFlags, payload: CachePayload) -> ToolExitReport {
+    (_, rep) = dispatch_cache_gc_stateful(flags, payload);
+    rep
+}
+
+/// Dispatches `#proofAudit` (`zedc proof --audit <SYMBOL> --no-cache`) against `verify.proof_audit.*`.
+dispatch_proof_audit(flags: ToolFlags, payload: ProofAuditPayload) -> ToolExitReport {
+    match audit_symbol_no_cache(payload.graph, flags.target) {
+        #err(ae) -> make_error_report("proof-audit", #auditFail, format_audit_error(ae)),
+        #ok(closure) -> {
+            tier = classify_trust_tier(closure);
+            tier_lbl = trust_tier_label(tier);
+            untrusted = tier is #unverifiedWaiver || flags.strict && !(tier is #pureProved);
+            (mut_ok, mut_bps, mut_killed, mut_total, mut_err) = if !flags.run_mutations {
+                (true, -1, 0, 0, "")
+            } else {
+                match run_soundness_mutation_suite(payload.graph, flags.target) {
+                    #err(_) -> (false, 0, 0, 0, "soundness mutation gate failed (<9800 bps)"),
+                    #ok(led) -> (true, led.kill_rate_bps, led.killed_mutants, led.total_mutants, ""),
+                }
+            };
+            failed = untrusted || !mut_ok;
+            w0 = jw_open_obj()
+                .jw_field_str("trust_tier", tier_lbl)
+                .jw_field_bool("strict_pure", flags.strict);
+            w1 = w0
+                .jw_field_bool("mutations_ran", flags.run_mutations)
+                .jw_field_int("kill_rate_bps", mut_bps);
+            w2 = w1.jw_field_int("killed_mutants", mut_killed).jw_field_int("total_mutants", mut_total);
+            w3 = w2.jw_field_str("mutation_error", mut_err);
+            w4 = w3.jw_field_str("cli_report", format_audit_cli_report(closure));
+            res_json = jw_close_obj(w4.jw_field_raw("audit", encode_audit_json(closure)));
+            mut_sfx = if mut_err != "" then " " ++ mut_err else "";
+            summary = "proof-audit: "
+                ++ closure.root_symbol
+                ++ " tier="
+                ++ tier_lbl
+                ++ " visited="
+                ++ dec(closure.visited_symbols.len)
+                ++ " bypassed="
+                ++ dec(closure.dirty_cone_bypassed)
+                ++ mut_sfx;
+            code = exit_code_for(if failed then #auditFail else #ok);
+            make_tool_report(#proofAudit, code, summary, res_json)
+        },
+    }
+}
+
+/// Writes an array of `GateViolation` records into [w] under `"violations"`.
+local jw_gate_violations(w: JsonWriter, vs: [GateViolation]) -> JsonWriter {
+    w0 = jw_begin_field_arr(w, "violations");
+    w1 = loop i {
+        initial .cur = w0;
+        while i < vs.len;
+        v = vs[i];
+        v0 = cur.jw_begin_obj().jw_field_str("kind", VIOLATION_TAGS[v.kind]);
+        cur' = v0.jw_field_str("subject", v.subject).jw_field_str("detail", v.detail).jw_end_obj();
+    }.cur;
+    jw_end_arr(w1)
+}
+
+/// Resolves the expected `BaselineManifest` from [payload] or fails closed on invalid baseline source.
+local resolve_expected_manifest(payload: KernelGatePayload) -> #ok(BaselineManifest) | #err(Utf8String) {
+    em = payload.expected_manifest;
+    if !(em is #none) { #ok(em) } else {
+        match build_baseline_manifest(payload.file, payload.baseline_source) {
+            (#unterminatedComment | #unterminatedString | #noTheorems) -> #err(
+                "kernel-gate baseline error: invalid or theorem-less baseline",
+            ),
+            m -> #ok(m),
+        }
+    }
+}
+
+/// Dispatches `#kernelGate` (`zedc kernel-gate` / `zedc proof --kernel-gate`) against `verify.kernel_gate.*`.
+dispatch_kernel_gate(flags: ToolFlags, payload: KernelGatePayload | #none) -> ToolExitReport {
+    if flags.self_test {
+        rep = run_tamper_self_tests();
+        w0 = jw_open_obj().jw_field_str("mode", "self_test");
+        w1 = w0
+            .jw_field_int("forbidden_patterns", FORBIDDEN_PATTERN_COUNT)
+            .jw_field_int("total_cases", rep.total);
+        res_json = jw_close_obj(
+            w1.jw_field_int("killed_cases", rep.killed).jw_field_bool("all_killed", rep.all_killed),
+        );
+        summary = "kernel-gate self-test: killed=" ++ dec(rep.killed) ++ "/" ++ dec(rep.total);
+        code = exit_code_for(if rep.all_killed then #ok else #auditFail);
+        make_tool_report(#kernelGate, code, summary, res_json)
+    } else if payload is #none {
+        make_error_report("kernel-gate", #usageErr, "kernel-gate requires KernelGatePayload or `--self-test`")
+    } else {
+        kp = payload;
+        match resolve_expected_manifest(kp) {
+            #err(e) -> make_error_report("kernel-gate", #auditFail, e),
+            #ok(manifest) -> {
+                axioms = parse_print_axioms_output(kp.axioms_output);
+                out = verify_baseline_manifest(kp.file, kp.candidate_source, manifest, axioms);
+                w0 = jw_open_obj().jw_field_str("mode", "verify").jw_field_bool("passed", out.passed);
+                w1 = w0
+                    .jw_field_str("file", kp.file)
+                    .jw_field_int("forbidden_patterns", FORBIDDEN_PATTERN_COUNT);
+                w2 = w1.jw_field_int("theorem_count", out.manifest.theorems.len);
+                w3 = w2.jw_field_int("def_count", out.manifest.defs.len);
+                w4 = w3.jw_field_str("combined_sha256", out.manifest.combined_sha256);
+                res_json = jw_close_obj(w4.jw_gate_violations(out.violations));
+                summary = "kernel-gate: "
+                    ++ kp.file
+                    ++ " passed="
+                    ++ (if out.passed then "true" else "false")
+                    ++ " violations="
+                    ++ dec(out.violations.len);
+                code = exit_code_for(if out.passed then #ok else #auditFail);
+                make_tool_report(#kernelGate, code, summary, res_json)
+            },
+        }
+    }
+}
+
+/// Dispatches `#optLedger` (`zedc opt-audit`) against `opt.fallback_ledger.*`.
+dispatch_opt_ledger(flags: ToolFlags, payload: OptLedgerPayload) -> ToolExitReport {
+    merged = ledger_merge_many(payload.ledgers, payload.cap);
+    losses = ledger_loss_counts(merged);
+    passes = ledger_pass_counts(merged);
+    hot = ledger_hot_functions(merged, flags.hot_limit);
+    pass_hits = if flags.pass_filter != "" then ledger_by_pass(
+        merged,
+        flags.pass_filter,
+    ).len else merged.entries.len;
+    func_hits = if flags.func_filter != "" then ledger_by_func(
+        merged,
+        flags.func_filter,
+    ).len else merged.entries.len;
+    hints = if flags.func_filter != "" then format_inlay_hints(merged, flags.func_filter) else [];
+    failed = flags.max_fallbacks >= 0 && merged.total_recorded > flags.max_fallbacks
+        || flags.strict && (merged.total_recorded > 0 || merged.truncated);
+    loss_tags = for i in 0..<losses.len { loss_tag(losses[i].loss) ++ ":" ++ dec(losses[i].count) };
+    hot_names = for i in 0..<hot.len { hot[i].func ++ ":" ++ dec(hot[i].count) };
+    w0 = jw_open_obj().jw_field_int("total_recorded", merged.total_recorded);
+    w1 = w0.jw_field_bool("truncated", merged.truncated).jw_field_int("distinct_passes", passes.len);
+    w2 = w1.jw_field_int("pass_matches", pass_hits).jw_field_int("func_matches", func_hits);
+    w3 = w2.jw_write_str_array("loss_counts", loss_tags).jw_write_str_array("hot_functions", hot_names);
+    w4 = w3
+        .jw_write_str_array("inlay_hints", hints)
+        .jw_field_str("text_report", format_opt_notes_text(merged));
+    res_json = jw_close_obj(w4.jw_field_raw("ledger", format_opt_notes_json(merged)));
+    summary = "opt-ledger: recorded="
+        ++ dec(merged.total_recorded)
+        ++ " retained="
+        ++ dec(merged.entries.len)
+        ++ " losses="
+        ++ dec(losses.len)
+        ++ (if failed then " FAILED" else " PASS");
+    make_tool_report(#optLedger, exit_code_for(if failed then #auditFail else #ok), summary, res_json)
+}
+
+/// Dispatches `#diffFixpoint` (`zedc verify-fixpoint`) against `zedc.diff_harness.*`.
+dispatch_diff_fixpoint(flags: ToolFlags, payload: DiffFixpointPayload) -> ToolExitReport {
+    three_stage = verify_three_stage_fixpoint(
+        payload.hermetic,
+        payload.stage1,
+        payload.stage2,
+        payload.stage3,
+    );
+    ddc = verify_ddc(payload.ddc_off, payload.ddc_rel);
+    four_way: [FourWayVerdict] = for i in 0..<payload.four_way_inputs.len {
+        item = payload.four_way_inputs[i];
+        verify_four_way_parity(item.program, item.lanes, item.elf)
+    };
+    oracle = verify_rust_vs_zed_oracle(payload.rust_cases, payload.zed_cases);
+    audit = PhaseDAudit(
+        title: payload.title,
+        hermetic: payload.hermetic,
+        stage1: payload.stage1,
+        stage2: payload.stage2,
+        stage3: payload.stage3,
+        fixpoint: three_stage.fixpoint,
+        ddc_off: payload.ddc_off,
+        ddc_rel: payload.ddc_rel,
+        ddc:,
+        four_way:,
+        oracle:,
+    );
+    passed = three_stage.passed && phase_d_all_passed(audit);
+    md_text = if flags.markdown_output then format_phase_d_markdown(audit) else "";
+    w0 = jw_open_obj()
+        .jw_field_bool("passed", passed)
+        .jw_field_bool("three_stage_passed", three_stage.passed);
+    w1 = w0.jw_field_bool("ddc_passed", ddc.passed).jw_field_bool("oracle_passed", oracle.passed);
+    w2 = w1.jw_field_int("three_stage_failures", three_stage.failures.len).jw_field_str("markdown", md_text);
+    res_json = jw_close_obj(w2.jw_field_raw("phase_d", format_phase_d_json(audit)));
+    summary = "diff-fixpoint: "
+        ++ (if passed then "PASS" else "FAIL")
+        ++ " 3stage="
+        ++ (if three_stage.passed then "ok" else "fail")
+        ++ " ddc="
+        ++ (if ddc.passed then "ok" else "fail")
+        ++ " oracle="
+        ++ dec(oracle.matched_cases)
+        ++ "/"
+        ++ dec(oracle.total_cases);
+    make_tool_report(#diffFixpoint, exit_code_for(if passed then #ok else #auditFail), summary, res_json)
+}
