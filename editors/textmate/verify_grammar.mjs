@@ -354,6 +354,10 @@ function verifyCoreConstructs() {
   assertNotScope(tokens, "// Four-slash comment", "comment.line.documentation.zed", "four-slash-not-doc");
   assertNotScope(tokens, "positional", "keyword", "retired-positional-not-kw");
   assertNotScope(tokens, "positional", "storage.modifier", "retired-positional-not-storage");
+  const pubToks = tokenize("pub = 1;").tokens;
+  assertScope(pubToks, "pub", "variable.other.zed", "pub-is-plain-ident");
+  assertNotScope(pubToks, "pub", "keyword", "pub-not-keyword");
+  assertNotScope(pubToks, "pub", "storage.modifier", "pub-not-storage-modifier");
   const badNums = tokenize("bad = (0755, 1f64);").tokens;
   assertNotScope(badNums, "0755", "constant.numeric", "bad-octal");
   assertNotScope(badNums, "1f64", "constant.numeric", "bad-int-f64");
@@ -510,17 +514,166 @@ function verifyRealGrammarScaling() {
 
 function verifyManifestAndBranding() {
   const pkg = JSON.parse(fs.readFileSync(path.join(here, "package.json"), "utf8"));
+  if (pkg.version !== "0.0.1") {
+    throw new Error(`expected version "0.0.1", got ${JSON.stringify(pkg.version)}`);
+  }
   if (pkg.publisher !== "zedpl") {
     throw new Error(`expected publisher "zedpl", got ${JSON.stringify(pkg.publisher)}`);
   }
-  const exts = pkg.contributes?.languages?.[0]?.extensions ?? [];
+  if (pkg.homepage !== "https://zedpl.org/") {
+    throw new Error(`expected homepage "https://zedpl.org/", got ${JSON.stringify(pkg.homepage)}`);
+  }
+  if (pkg.repository?.url !== "https://github.com/ZedPL/zedc.git") {
+    throw new Error(`expected repository.url "https://github.com/ZedPL/zedc.git", got ${JSON.stringify(pkg.repository)}`);
+  }
+  if (pkg.bugs?.url !== "https://github.com/ZedPL/zedc/issues") {
+    throw new Error(`expected bugs.url "https://github.com/ZedPL/zedc/issues", got ${JSON.stringify(pkg.bugs)}`);
+  }
+  const lang = pkg.contributes?.languages?.[0];
+  const exts = lang?.extensions ?? [];
   for (const ext of [".zed", ".znb", ".zmd"]) {
     if (!exts.includes(ext)) throw new Error(`package.json missing extension ${ext}`);
   }
-  for (const name of ["zed.tmLanguage.json", "language-configuration.json", "package.json", "README.md"]) {
-    const raw = fs.readFileSync(path.join(here, name), "utf8");
-    if (new RegExp("zed" + "lang", "i").test(raw)) throw new Error(`deprecated branding in editors/textmate/${name}`);
+  const firstLineRe = new RegExp(lang?.firstLine ?? "");
+  for (const shebang of ["#!/usr/bin/env zedc", "#!/usr/bin/env zedi", "#!/usr/bin/env zedsh"]) {
+    if (!firstLineRe.test(shebang)) {
+      throw new Error(`package.json firstLine must match ${shebang}`);
+    }
   }
+  const langCfg = JSON.parse(fs.readFileSync(path.join(here, "language-configuration.json"), "utf8"));
+  if (!langCfg.autoClosingPairs?.some((p) => p.open === "`" && p.close === "`")) {
+    throw new Error("language-configuration.json missing backtick autoClosingPair");
+  }
+  if (!langCfg.surroundingPairs?.some((p) => Array.isArray(p) && p[0] === "`" && p[1] === "`")) {
+    throw new Error("language-configuration.json missing backtick surroundingPair");
+  }
+  if (!String(langCfg.wordPattern || "").includes("\\$")) {
+    throw new Error("language-configuration.json wordPattern missing AST match slot $var support");
+  }
+  const snipRel = pkg.contributes?.snippets?.[0]?.path;
+  if (!snipRel) throw new Error("package.json missing snippets contribution");
+  const snippets = JSON.parse(fs.readFileSync(path.join(here, snipRel), "utf8"));
+  if (Object.keys(snippets).length < 8) {
+    throw new Error(`expected >= 8 snippets in ${snipRel}, got ${Object.keys(snippets).length}`);
+  }
+  for (const [label, spec] of Object.entries(snippets)) {
+    if (typeof spec.prefix !== "string" || !Array.isArray(spec.body) || typeof spec.description !== "string") {
+      throw new Error(`malformed snippet ${label}`);
+    }
+  }
+  for (const name of [
+    "zed.tmLanguage.json",
+    "language-configuration.json",
+    "package.json",
+    "README.md",
+    "CHANGELOG.md",
+    "snippets/zed.json",
+  ]) {
+    const raw = fs.readFileSync(path.join(here, name), "utf8");
+    if (new RegExp("zed" + "lang", "i").test(raw)) {
+      throw new Error(`deprecated branding in editors/textmate/${name}`);
+    }
+  }
+}
+
+function verifyStaticGrammarSafety() {
+  // Mirror r9_textmate_grammar.rs static checks: reachability, .zed scopes, Oniguruma safety, exact 36 keywords.
+  const visited = new Set();
+  const regexes = [];
+  const work = grammar.patterns.map((node, idx) => [`patterns[${idx}]`, node]);
+  while (work.length > 0) {
+    const [ctx, node] = work.pop();
+    if (node.include) {
+      if (node.include.startsWith("#")) {
+        const name = node.include.slice(1);
+        const def = grammar.repository[name];
+        if (!def) throw new Error(`${ctx}: unresolved include ${node.include}`);
+        if (!visited.has(name)) {
+          visited.add(name);
+          work.push([`repository.${name}`, def]);
+        }
+      } else if (node.include !== "$self") {
+        throw new Error(`${ctx}: unsupported include ${node.include}`);
+      }
+    }
+    for (const sk of ["name", "contentName"]) {
+      if (node[sk]) {
+        const s = node[sk];
+        if (!(s.endsWith(".zed") || s.endsWith(".zed.embedded"))) {
+          throw new Error(`${ctx}.${sk}: invalid scope ${s}`);
+        }
+      }
+    }
+    for (const rk of ["match", "begin", "end"]) {
+      if (node[rk]) regexes.push([`${ctx}.${rk}`, node[rk]]);
+    }
+    if (Array.isArray(node.patterns)) {
+      node.patterns.forEach((sub, idx) => work.push([`${ctx}.patterns[${idx}]`, sub]));
+    }
+    for (const ck of ["captures", "beginCaptures", "endCaptures"]) {
+      if (node[ck]) {
+        for (const [grp, sub] of Object.entries(node[ck])) {
+          work.push([`${ctx}.${ck}.${grp}`, sub]);
+        }
+      }
+    }
+  }
+  const unused = Object.keys(grammar.repository).filter((k) => !visited.has(k));
+  if (unused.length > 0) throw new Error(`unused repository entries: ${unused.join(", ")}`);
+  for (const [ctx, pat] of regexes) {
+    for (const bad of ["(?P<", "(?P=", "(?(", "\\K"]) {
+      if (pat.includes(bad)) throw new Error(`${ctx}: non-Oniguruma sequence ${bad}`);
+    }
+    let inClass = false;
+    const stack = [];
+    for (let i = 0; i < pat.length; i++) {
+      const ch = pat[i];
+      if (ch === "\\") {
+        if (i + 1 >= pat.length) throw new Error(`${ctx}: trailing backslash`);
+        i += 1;
+        continue;
+      }
+      if (inClass) {
+        if (ch === "]") inClass = false;
+        continue;
+      }
+      if (ch === "[") {
+        inClass = true;
+      } else if (ch === "(") {
+        const isLb = pat.startsWith("(?<=", i) || pat.startsWith("(?<!", i);
+        stack.push([isLb, false]);
+        if (isLb) i += 3;
+      } else if (ch === ")") {
+        const top = stack.pop();
+        if (!top) throw new Error(`${ctx}: unmatched )`);
+        const nextCh = pat[i + 1];
+        const nextIsRepeat = nextCh === "*" || nextCh === "+" || nextCh === "{";
+        if (top[1] && nextIsRepeat) throw new Error(`${ctx}: nested quantifier risk near ${i} in ${pat}`);
+        if ((top[1] || nextIsRepeat) && stack.length > 0) stack[stack.length - 1][1] = true;
+      } else if ("*+?{".includes(ch)) {
+        if (ch === "?" && i > 0 && pat[i - 1] === "(") continue;
+        if (stack.some(([lb]) => lb)) throw new Error(`${ctx}: variable-length quantifier in lookbehind: ${pat}`);
+        if ((ch === "*" || ch === "+") && stack.length > 0) stack[stack.length - 1][1] = true;
+      }
+    }
+    if (inClass || stack.length > 0) throw new Error(`${ctx}: unclosed class/group in ${pat}`);
+  }
+  const reserved36 = new Set([
+    "as", "asc", "break", "desc", "div", "else", "emit", "false", "for",
+    "grammar", "if", "import", "in", "initial", "interface", "into", "is",
+    "law", "local", "loop", "match", "matching", "mod", "not",
+    "proof", "return", "struct", "test", "this", "true", "type", "unordered",
+    "until", "while", "with", "without",
+  ]);
+  const kwFound = new Set();
+  for (const rule of grammar.repository.keywords.patterns) {
+    const cleaned = rule.match.replace(/\\./g, " ");
+    for (const w of cleaned.match(/[A-Za-z]+/g) ?? []) {
+      if (!reserved36.has(w)) throw new Error(`non-reserved word ${w} placed in #keywords`);
+      kwFound.add(w);
+    }
+  }
+  if (kwFound.size !== 36) throw new Error(`expected 36 keywords in #keywords, got ${kwFound.size}`);
 }
 
 
@@ -541,6 +694,14 @@ function verifyPostStage0SyncConstructs() {
     "s1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;",
     "s2(xs: [int], i: int, c: bool) -> int = xs[i] else #outOfBounds -> @sentinel if c then -1 else -2;",
     "s3(xs: [int], i: int, c: bool) -> int = xs[i] else #outOfBounds -> if c then @sentinel -1 else @sentinel -2;",
+    "s4(xs: [int], i: int) -> int | #invalidIndex = xs[i] else #outOfBounds -> #invalidIndex;",
+    "chk(v: int | #ok(int)) -> bool = v is #ok(n);",
+    "sh = `grep`[\"-n\", \"foo\"] with cwd: \"/tmp\", stderr: #drop | `wc`[\"-l\"] |> trim;",
+    "lp(n: int) -> int = loop i { initial .acc = 0; while i < n; .acc' = acc + 1; acc' };",
+    "inc(x: int) -> int = x + 1 test { 1 -> 2, 41 -> 42, };",
+    "pat1 = ${tag:atom} -> @sentinel $val:expr;",
+    "pat2 = with ${opt:with_opt}: $val;",
+    "pat3 = f($...args, $x');",
     "par = (xs >< (&&&), ys >< (|||), xs >< (&&&) tree, ys >< (|||) unordered);",
     "struct FrameHdr grammar { bytes(0x5A, 0x45) kind: u8 seq: u16 with endian(#big) }",
     "wm1 = for x in xs where match { #ok(v) -> v };",
@@ -570,8 +731,28 @@ function verifyPostStage0SyncConstructs() {
     ["frames", "support.variable.property.meta.zed", "frame-boundary-meta"],
     ["push", "entity.name.function.method.zed", "mut-method-push"],
     ["*.", "keyword.operator.accessor.zed", "mut-method-op"],
+    ["sentinel", "storage.modifier.annotation.sentinel.zed", "sentinel-dedicated-scope"],
+    ["invalidIndex", "constant.other.symbol.atom.zed", "disjoint-domain-atom"],
+    ["is", "keyword.operator.word.zed", "is-atom-keyword"],
+    ["grep", "string.interpolated.shell.zed", "shell-cmd-grep"],
+    ["cwd", "variable.parameter.property.zed", "with-prop-cwd"],
+    ["|>", "keyword.operator.pipe.zed", "pipe-operator"],
+    ["while", "keyword.control.zed", "loop-while-kw"],
+    ["test", "keyword.declaration.zed", "inline-test-kw"],
+    ["tag", "variable.other.metavariable.zed", "ast-braced-var"],
+    ["atom", "support.type.ast-slot-kind.zed", "ast-braced-kind"],
+    ["with_opt", "support.type.ast-slot-kind.zed", "ast-with-opt-kind"],
+    ["val", "variable.other.metavariable.zed", "ast-bare-var"],
+    ["expr", "support.type.ast-slot-kind.zed", "ast-bare-kind"],
+    ["args", "variable.other.metavariable.zed", "ast-variadic-var"],
   ]) {
     assertScope(tokens, txt, sc, lbl);
+  }
+  const sentinelHits = tokens.filter(
+    (t) => t.text === "sentinel" && hasScope(t.scopeNode, "storage.modifier.annotation.sentinel.zed")
+  );
+  if (sentinelHits.length < 5) {
+    throw new Error(`expected >= 5 @sentinel tokens (single, double-ended, pattern, list), got ${sentinelHits.length}`);
   }
   for (const a of allAnnots) {
     assertScope(tokens, a, "entity.name.tag.annotation.zed", `annot-${a}`);
@@ -583,6 +764,7 @@ function verifyPostStage0SyncConstructs() {
 }
 
 verifyManifestAndBranding();
+verifyStaticGrammarSafety();
 verifyPostStage0SyncConstructs();
 verifyCoreConstructs();
 verifyMemberAndRangeAccess();

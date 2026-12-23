@@ -1,38 +1,71 @@
-# Zed TextMate Grammar & Editor Package
+# Zed TextMate Grammar & Editor Package (`v0.0.1`)
 
-This directory contains the GitHub-Linguist-compliant TextMate grammar and
-editor configuration package for the Zed programming language (`*.zed`, `*.znb`,
+Official GitHub-Linguist-compliant TextMate grammar, language configuration,
+and snippet package (`zedpl.zed-language`, `v0.0.1`) for the
+[Zed programming language](https://github.com/ZedPL/zedc) (`*.zed`, `*.znb`,
 `*.zmd`, `scopeName: "source.zed"`).
+
+- **Website & Interactive Playground:** <https://zedpl.org/>
+- **Compiler Repository & Spec:** <https://github.com/ZedPL/zedc>
 
 ## Files
 
 - `zed.tmLanguage.json` — Oniguruma-compatible TextMate grammar synchronized
   with `zed/grammar/lexical.peg`, `zed/grammar/syntax.peg`,
   `design/02-lexical-and-syntax/01-lexical-structure.md`,
-  `design/02-lexical-and-syntax/02-grammar-and-surface.md`, and
-  `design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md`.
+  `design/02-lexical-and-syntax/02-grammar-and-surface.md`,
+  `design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md`,
+  `design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md`,
+  and `design/06-tooling-and-architecture/06-ast-pattern-and-type-signature-matching.md`.
 - `language-configuration.json` — Comment delimiters, bracket matching,
-  auto-closing/surrounding pairs, folding markers, indentation rules, and a
-  `wordPattern` supporting trailing generation primes (`x'`) and atoms (`#ok`).
-- `package.json` — Minimal VS Code grammar contribution manifest (also required
-  for GitHub Linguist grammar validation).
-- `verify_grammar.mjs` — Zero-dependency Node.js TextMate state-stack tokenizer
-  verifying every lexical and canonical `DotAssign` syntactic construct and the
-  entire `zed/corpus/` suite.
+  auto-closing/surrounding pairs (including backtick shell commands `` `...` ``),
+  folding markers, indentation rules, and a `wordPattern` supporting trailing
+  generation primes (`x'`), atoms (`#ok`), annotations (`@sentinel`), and
+  AST structural search metavariables (`$var`).
+- `snippets/zed.json` — Editor snippets for single/double-ended `@sentinel`,
+  disjoint `else #atom -> #domainAtom`, `is #atom(...)`, generational `loop` /
+  `initial` / `while`, inline `test { ... }`, `with prop: val` shell pipelines,
+  `//!` / `///` ZedDoc comments, and `${var:kind}` / `$var:kind` AST search slots.
+- `package.json` — VS Code grammar/snippet contribution manifest (`version: "0.0.1"`,
+  `publisher: "zedpl"`, `firstLine` shebang detection for `zedc`, `zedi`, and
+  `zedsh`; also required for GitHub Linguist grammar validation).
+- `verify_grammar.mjs` — Zero-dependency Node.js TextMate state-stack tokenizer,
+  Oniguruma safety checker, and `zed/corpus/` verification suite (`npm test`).
 
-## Editor & Highlighter Integration
+## ZedPL Toolchain & Editor Integration
+
+The official `zedpl` toolchain ships three tightly integrated binaries:
+
+- **`zedc`** — Self-hosted compiler, 110-column canonical formatter (`zedc fmt`),
+  LSP server (`zedc lsp`, including RP-DAG incremental file watching with `.zedi`
+  interface-hash early cutoff, `zed/astSearch`, `zed/reflowComment`,
+  `zed/watchProbes`, `zed/livePatch`, and `zed/fastDevLink`), MCP `2024-11-05`
+  server (`zedc mcp`, 20 tools including 13 `lsp_*` semantic tools plus
+  `resources/*` & `prompts/*`), typed AST structural search
+  (`zedc query --ast-match` / `--sig-match`), transitive proof witness auditing
+  (`zedc proof --audit` & `zedc kernel-gate`), global bounded-LRU build cache
+  inspection (`zedc cache`), and optimizer fallback auditing
+  (`zedc opt-audit` / `opt-ledger`).
+- **`zedi` ("Jedi")** — Standalone interpreter, JIT script runner, and
+  interactive REPL (`zedi`, `zedi -e '<expr>'`, `zedi [--interp] script.zed`).
+- **`zedsh`** — Interactive and scripting Zed-syntax shell (`zedsh`,
+  `zedsh -c '<code...>'`, `#!/usr/bin/env zedsh`, `/etc/shells`-compatible)
+  featuring backtick commands, `with prop: val` options, and single-stream `|`
+  pipelines.
 
 ### VS Code
 
 Copy or symlink `editors/textmate` into your VS Code extensions directory
-(`~/.vscode/extensions/zed-language-0.1.0`) and reload the window, or package
+(`~/.vscode/extensions/zed-language-0.0.1`) and reload the window, or package
 it directly with `vsce package`.
 
-For full semantic tokens, diagnostics, hover, and live-evolution support, pair
-this grammar with the Zed Language Server (`zed/tooling/lsp_core/`). The offline
-VS Code extension at `zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json` keeps
-identical `fileTypes`, `patterns`, and `repository` rules while omitting the
-external `$schema` URL to preserve its zero-network offline contract.
+For full `zedc lsp` diagnostics, hover, go-to-definition, completion,
+formatting, AST structural search (`zedc query --ast-match`), RP-DAG file
+watching, `zedc proof --audit` / `zedc cache` / `zedc opt-audit` tooling,
+pure watch probes (`//>`), visual DAG margin, and reactive `.znb` sketchbook
+notebooks, install the full official VS Code extension
+`zedpl.zed-language-server` (`zed/tooling/vscode_ext/`), which shares this
+exact `zed.tmLanguage.json` grammar and `language-configuration.json`.
 
 ### Shiki (Web / Docs)
 
@@ -71,26 +104,28 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | Construct | Example | Scope |
 |---|---|---|
 | Doc / watch / line / nested block comments | `///`, `//!`, `//>`, `//`, `/* /* */ */` | `comment.line.documentation.zed`, `comment.line.watch-probe.zed`, `comment.line.double-slash.zed`, `comment.block.zed` |
-| Single / triple strings & escapes | `"a\n\u{202E}"`, `"""..."""`, `${e}` | `string.quoted.{double,triple}.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
+| Single / triple strings, backtick shell commands & escapes | `"a\n\u{202E}"`, `"""..."""`, `` `grep`["-n", "${p}"] `` | `string.quoted.{double,triple}.zed`, `string.interpolated.shell.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
 | Numbers | `0xFF`, `0o75`, `0b10`, `0.1r`, `1.0f64`, `1_000` | `constant.numeric.{integer.*,rational,float}.zed` |
-| Atoms & annotations | `#ok`, `#_`, `@sentinel`, `@intrinsic`, `@idempotentWrite`, `@decides` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.zed` / `entity.name.tag.annotation.zed` |
-| Reserved keywords (36) | `if`, `else`, `match`, `loop`, `struct`, `initial`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
-| Position-sensitive words (7) | `if c then a else b`, `where`, `with carryForward`, `>< (+) tree`, `grammar { bytes(0x5A) a sep "," }` | Context-scoped keywords & binary grammar `bytes(...)` without clobbering `outer.then(inner)` or `xs.where(p)` |
+| Atoms, `@sentinel` & annotations | `#ok`, `#_`, `else #outOfBounds -> @sentinel -1`, `is #ok(v)`, `@intrinsic`, `@cryptosafe` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.sentinel.zed`, `storage.modifier.annotation.zed`, `entity.name.tag.annotation.zed` |
+| AST structural search slots | `${tag:atom}`, `${opt:with_opt}`, `$lhs:expr`, `$...xs` | `variable.other.ast-slot.zed`, `variable.other.metavariable.zed`, `support.type.ast-slot-kind.zed` |
+| Reserved keywords (36) | `if`, `else`, `match`, `loop`, `initial`, `while`, `test`, `is`, `struct`, `local`, `div`, `mod`, `true` | `keyword.control.*`, `keyword.declaration.*`, `keyword.operator.word.zed`, `keyword.other.zed`, `storage.modifier.zed`, `constant.language.boolean.zed`, `variable.language.this.zed` |
+| Position-sensitive words & `with prop: val` | `if c then a else b`, `where`, `with carryForward`, `with cwd: "/tmp"`, `>< (+) tree`, `grammar { bytes(0x5A) a sep "," }` | Context-scoped keywords, `variable.parameter.property.zed`, and binary grammar `bytes(...)` without clobbering `outer.then(inner)` or `xs.where(p)` |
 | Dot-exposed bindings | `.x = e;`, `.x: T = e;`, `.(a, b) = e;`, `.{ a } = e;`, `initial .x = 0;` | `punctuation.accessor.expose.zed`, `variable.other.exposed.zed` |
 | Primed state variables | `x'`, `pos'.x` | `variable.other.primed.zed`, `punctuation.accessor.prime.zed` |
 | Infix calls & meta-reads | `a ~plus~ b`, `xs::len`, `main::files` | `entity.name.function.infix.zed`, `support.variable.property.meta.zed` |
-| Operators | `<->`, `<-`, `><`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
+| Operators | `<->`, `<-`, `><`, `\|>`, `*.`, `?.`, `&&&`, `\|\|\|`, `..<`, `..=`, `..`, `->`, `->?`, `\`, `?`, `_` | `keyword.operator.*.zed`, `constant.language.{hole,wildcard}.zed` |
 | Types & type variables | `int`, `f64`, `Utf8String`, `Point`, `T`, `T1` | `support.type.{primitive,builtin}.zed`, `entity.name.type.zed`, `entity.name.type.parameter.zed` |
-| Declarations, calls & labels | `struct Point`, `law assoc`, `proof lemma`, `Point.origin`, `f(x)`, `label:`, `pl:` | `entity.name.type.*`, `entity.name.function.*`, `variable.parameter.label.zed` |
+| Declarations, calls & labels | `struct Point`, `law assoc`, `proof lemma`, `test { 1 -> 2 }`, `Point.origin`, `f(x)`, `label:`, `pl:` | `entity.name.type.*`, `entity.name.function.*`, `variable.parameter.label.zed` |
 
 ## Verification
 
-Run the automated Rust + Node.js validation, corpus tokenization, and
-hardware-PMU scaling suites from the workspace root:
+Run the automated Node.js grammar test suite and Rust + hardware-PMU scaling
+suites:
 
 ```bash
+npm --prefix editors/textmate test
+node editors/textmate/verify_grammar.mjs
 cargo test -p zed-driver --test r9_textmate_grammar
 ZED_BENCH_REQUIRE_PMU=1 cargo test --profile bench-test -p zed-driver \
   --test r9_textmate_grammar_scaling -- --test-threads=1
-node editors/textmate/verify_grammar.mjs
 ```

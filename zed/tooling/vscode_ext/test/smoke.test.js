@@ -17,6 +17,11 @@ assert.ok(fs.existsSync(grammarPath), `Missing TextMate grammar: ${grammarPath}`
 const grammar = JSON.parse(fs.readFileSync(grammarPath, "utf8"));
 assert.strictEqual(grammar.scopeName, "source.zed");
 
+const snippetsPath = path.resolve(extRoot, pkg.contributes.snippets[0].path);
+assert.ok(fs.existsSync(snippetsPath), `Missing snippets file: ${snippetsPath}`);
+const snippets = JSON.parse(fs.readFileSync(snippetsPath, "utf8"));
+assert.ok(Object.keys(snippets).length >= 8, "Expected >= 8 Zed snippets");
+
 const rendererEntry = pkg.contributes.notebookRenderer[0].entrypoint;
 const rendererPath = path.resolve(extRoot, rendererEntry);
 assert.ok(fs.existsSync(rendererPath), `Missing notebook renderer: ${rendererEntry}`);
@@ -24,7 +29,7 @@ assert.ok(fs.existsSync(rendererPath), `Missing notebook renderer: ${rendererEnt
 const ext = require(mainPath);
 const renderer = require(rendererPath);
 
-// 2. Verify all 9 contributed commands + activation hooks via a headless mock VS Code host.
+// 2. Verify all 10 contributed commands + activation hooks via a headless mock VS Code host.
 function createMockVscode(initialText) {
   const registeredCommands = new Map();
   const registeredSerializers = new Map();
@@ -148,7 +153,9 @@ for (const cmd of pkg.contributes.commands) {
   );
 }
 assert.strictEqual(mockVs.registeredCommands.size, pkg.contributes.commands.length);
-assert.strictEqual(pkg.contributes.commands.length, 9);
+assert.strictEqual(pkg.contributes.commands.length, 10);
+assert.ok(mockVs.registeredCommands.has("zed.opt.audit"));
+assert.ok(ext.COMMAND_IDS.includes("zed.opt.audit"));
 assert.ok(mockVs.registeredSerializers.has("zed-sketchbook-notebook"));
 assert.strictEqual(mockVs.registeredFormatters.length, 1);
 
@@ -321,11 +328,29 @@ assert.strictEqual(el3.textContent, "hello");
   assert.ok(fs.existsSync(path.join(extRoot, pkg.icon)), "extension icon missing");
 
   const forbiddenBrand = new RegExp("zed" + "lang", "i");
-  for (const rel of ["package.json", "README.md", "CHANGELOG.md", "language-configuration.json", "syntaxes/zed.tmLanguage.json"]) {
+  for (const rel of [
+    "package.json",
+    "README.md",
+    "CHANGELOG.md",
+    "language-configuration.json",
+    "syntaxes/zed.tmLanguage.json",
+    "snippets/zed.json",
+  ]) {
     const raw = fs.readFileSync(path.join(extRoot, rel), "utf8");
     assert.strictEqual(forbiddenBrand.test(raw), false, `deprecated branding in ${rel}`);
     assert.strictEqual(/\bcrates?\b/i.test(raw), false, `use 'packages' instead of 'crates' in ${rel}`);
   }
+
+  const firstLineRe = new RegExp(pkg.contributes.languages[0].firstLine);
+  for (const shebang of [
+    "#!/usr/bin/env zedc",
+    "#!/usr/bin/env zedi",
+    "#!/usr/bin/env zedsh",
+    "#!/usr/bin/env zed",
+  ]) {
+    assert.ok(firstLineRe.test(shebang), `firstLine must match ${shebang}`);
+  }
+  assert.strictEqual(firstLineRe.test("#!/usr/bin/env python3"), false, "firstLine must reject python3");
 
   const docRe = new RegExp(grammar.repository["doc-comment"].match);
   assert.ok(docRe.test("/// item doc"), "/// must match doc-comment");
@@ -333,25 +358,77 @@ assert.strictEqual(el3.textContent, "hello");
   assert.strictEqual(docRe.test("//// not doc"), false, "//// must not match doc-comment");
 
   const sentinelRule = grammar.repository.annotations.patterns[0];
-  assert.ok(new RegExp(sentinelRule.match).test("@sentinel"), "@sentinel must match dedicated rule");
+  const sentinelRe = new RegExp(sentinelRule.match);
+  assert.ok(sentinelRe.test("@sentinel"), "@sentinel must match dedicated rule");
+  assert.ok(sentinelRe.test("xs[i] else #outOfBounds -> @sentinel -1"), "single-ended @sentinel must match");
+  assert.ok(
+    sentinelRe.test("xs[i] else #outOfBounds -> if i < 0 then @sentinel -1 else @sentinel MAX"),
+    "double-ended @sentinel must match"
+  );
   assert.strictEqual(sentinelRule.name, "storage.modifier.annotation.sentinel.zed");
 
   const slotRules = grammar.repository["ast-match-slots"].patterns;
   assert.ok(new RegExp(slotRules[0].match).test("${tag:atom}"), "${tag:atom} must match braced AST slot");
+  assert.ok(new RegExp(slotRules[0].match).test("${opt:with_opt}"), "${opt:with_opt} must match braced AST slot");
   assert.ok(new RegExp(slotRules[1].match).test("$var:expr"), "$var:expr must match typed AST slot");
   assert.ok(new RegExp(slotRules[2].match).test("$...xs"), "$...xs must match variadic AST slot");
 
   const withPropRule = grammar.repository["position-sensitive-keywords"].patterns[1];
-  assert.ok(new RegExp(withPropRule.match).test('with cwd: "/tmp"'), "with prop: val must match");
+  const withPropRe = new RegExp(withPropRule.match);
+  const withCwdMatch = withPropRe.exec('`grep`["-n", "pat"] with cwd: "/tmp", stderr: #drop');
+  assert.ok(withCwdMatch && withCwdMatch[1] === "with" && withCwdMatch[2] === "cwd", "with prop: val must match");
+  const withStderrMatch = withPropRe.exec("with stderr: #drop");
+  assert.ok(withStderrMatch && withStderrMatch[2] === "stderr", "with stderr: #drop must match");
 
   const storageRule = grammar.repository.keywords.patterns.find((p) => p.name === "storage.modifier.zed");
   assert.ok(new RegExp(storageRule.match).test("local"), "local must match storage.modifier.zed");
-  assert.ok(new RegExp(storageRule.match).test("pub"), "pub must match storage.modifier.zed");
+  assert.strictEqual(new RegExp(storageRule.match).test("pub"), false, "pub is not a Zed keyword");
+  for (const kwRule of grammar.repository.keywords.patterns) {
+    assert.strictEqual(new RegExp(kwRule.match).test("pub"), false, "pub must not match any #keywords rule");
+  }
 
+  const controlRule = grammar.repository.keywords.patterns.find((p) => p.name === "keyword.control.zed");
   const atomRe = new RegExp(grammar.repository.atoms.patterns[2].match);
+  const arrowRule = grammar.repository.operators.patterns.find((p) => p.name === "keyword.operator.arrow.zed");
+  const elseAtomRewrite = "user = users[uid] else #notFound -> #userNotFound;";
+  assert.ok(new RegExp(controlRule.match).test(elseAtomRewrite), "else in else #atom -> ... must match");
   assert.ok(atomRe.test("#outOfBounds") && atomRe.test("#domainAtom"), "#atom must match");
+  assert.deepStrictEqual(
+    elseAtomRewrite.match(new RegExp(atomRe.source, "g")),
+    ["#notFound", "#userNotFound"],
+    "else #atom -> #domainAtom must capture both atoms"
+  );
+  assert.ok(new RegExp(arrowRule.match).test(elseAtomRewrite), "-> in else #atom -> ... must match");
   const metaRe = new RegExp(grammar.repository["meta-reads"].match);
   assert.ok(metaRe.test("::len") && metaRe.test("::Module"), ":: module/meta path must match");
+
+  const optArgs = ext.buildOptAuditArgs("pkg/main.zed", {
+    pass: "simd_vec",
+    func: "hot_loop",
+    maxFallbacks: 4,
+    hotLimit: 5,
+    strict: true,
+  });
+  assert.deepStrictEqual(optArgs, [
+    "opt-audit",
+    "--pass",
+    "simd_vec",
+    "--func",
+    "hot_loop",
+    "--max-fallbacks",
+    "4",
+    "--hot-limit",
+    "5",
+    "--strict",
+    "--json",
+    "pkg/main.zed",
+  ]);
+  const optRes = await ext.runOptAuditCommand(mockVs, "/nonexistent/zedc-missing-bin", {
+    pass: "simd_vec",
+    strict: true,
+  });
+  assert.strictEqual(optRes.ok, false);
+  assert.deepStrictEqual(optRes.args, ["opt-audit", "--pass", "simd_vec", "--strict", "--json"]);
 
   const opNames = grammar.repository.operators.patterns.map((p) => p.match);
   assert.ok(opNames.indexOf("<->") !== -1 && opNames.indexOf("<->") < opNames.indexOf("<-"));
@@ -395,6 +472,12 @@ assert.strictEqual(el3.textContent, "hello");
   await new Promise((r) => setTimeout(r, 120));
   assert.strictEqual(warnings.length, 1, "ENOENT must surface one-time warning");
   assert.ok(warnings[0].includes("zedc-missing-bin"));
+  const optCmdRes = await missingVs.registeredCommands.get("zed.opt.audit")({
+    pass: "simd_vec",
+    strict: true,
+  });
+  assert.strictEqual(optCmdRes.ok, false);
+  assert.deepStrictEqual(optCmdRes.args, ["opt-audit", "--pass", "simd_vec", "--strict", "--json"]);
   await ext.deactivate();
 
   const wireClient = new ext.ZedLspClient("zedc", { rootUri: "file:///ws/root" });

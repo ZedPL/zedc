@@ -185,7 +185,7 @@ function createFakeProc() {
   assert.deepStrictEqual(await searchP, { matches: [] });
 
   sentBufs.length = 0;
-  client3.didSave("file:///ws-a/mod.zed", "pub f() -> int = 1;\n");
+  client3.didSave("file:///ws-a/mod.zed", "f() -> int = 1;\n");
   let onChangeCb = null;
   const watchMockVs = {
     workspace: {
@@ -210,6 +210,29 @@ function createFakeProc() {
   assert.strictEqual(watchMsgs[2].method, "zed/rpDagChanged");
   assert.strictEqual(watchMsgs[2].params.uri, "file:///ws-a/zed.manifest");
   watcher.dispose();
+
+  // 6. Verify zedc opt-audit CLI command helper builds flags and picks up active editor target.
+  const optArgsWithEditor = await ext.runOptAuditCommand(
+    {
+      window: {
+        activeTextEditor: {
+          document: { uri: { fsPath: "/ws/pkg/hot.zed" } },
+        },
+      },
+    },
+    "/nonexistent/zedc-opt-audit-bin",
+    { func: "hot_loop", maxFallbacks: 2 }
+  );
+  assert.strictEqual(optArgsWithEditor.ok, false);
+  assert.deepStrictEqual(optArgsWithEditor.args, [
+    "opt-audit",
+    "--func",
+    "hot_loop",
+    "--max-fallbacks",
+    "2",
+    "--json",
+    "/ws/pkg/hot.zed",
+  ]);
 
   console.log("audit_regressions.test.js: PASS");
 })().catch((err) => {

@@ -17,9 +17,10 @@ const {
 const { applyPublishedDiagnostics, registerLspLanguageProviders } = require("./lspProviders");
 const {
   FILE_CHANGE_CHANGED, FILE_CHANGE_CREATED, FILE_CHANGE_DELETED, WATCH_GLOB,
-  auditProofWithZedc, buildRpDagWatchNotification, buildWatchedFilesNotification,
-  inspectCacheWithZedc, queryAstMatchWithZedc, registerRpDagFileWatcher,
-  runAstSearchCommand, runCacheInspectCommand, runProofAuditCommand, runZedcCli,
+  auditOptWithZedc, auditProofWithZedc, buildOptAuditArgs, buildRpDagWatchNotification,
+  buildWatchedFilesNotification, inspectCacheWithZedc, queryAstMatchWithZedc,
+  registerRpDagFileWatcher, runAstSearchCommand, runCacheInspectCommand,
+  runOptAuditCommand, runProofAuditCommand, runZedcCli,
 } = require("./cliCommands");
 
 let vscode = null;
@@ -40,6 +41,7 @@ const COMMAND_IDS = Object.freeze([
   "zed.astSearch.run",
   "zed.proof.audit",
   "zed.cache.inspect",
+  "zed.opt.audit",
 ]);
 
 function isCommentLineText(lineText) {
@@ -354,6 +356,9 @@ function activate(context, vscodeOverride) {
     ),
     vs.commands.registerCommand("zed.cache.inspect", (action) =>
       runCacheInspectCommand(readConfig(vs).lspPath, action)
+    ),
+    vs.commands.registerCommand("zed.opt.audit", (targetOrOpts) =>
+      runOptAuditCommand(vs, readConfig(vs).lspPath, targetOrOpts)
     )
   );
 
@@ -401,11 +406,12 @@ module.exports = {
   FILE_CHANGE_CREATED, FILE_CHANGE_DELETED, KNOWN_ZED_NOTIFICATIONS, NOTEBOOK_TYPE,
   RENDERER_MIME_DAG_MARGIN, RENDERER_MIME_SKETCHBOOK, SketchbookNotebookController, WATCH_GLOB,
   ZedKernelClient, ZedLspClient, ZedMcpClient, ZnbSerializer, activate, applyLspEdit,
-  auditProofWithZedc, buildDagMarginNotification, buildRpDagWatchNotification,
-  buildWatchedFilesNotification, canDragLine, computeDagMarginLayout, deactivate,
-  extractLineDependencyGraph, extractWatchProbeExpr, formatFileWithZedc, formatWatchProbeInlay,
-  frameMessage, inspectCacheWithZedc, isCommentLineText, lspPosToIndex, parseFrames,
-  parseJsonLines, parseWatchProbes, promoteWatchProbeToTest, queryAstMatchWithZedc,
-  registerRpDagFileWatcher, runAstSearchCommand, runCacheInspectCommand, runProofAuditCommand,
+  auditOptWithZedc, auditProofWithZedc, buildDagMarginNotification, buildOptAuditArgs,
+  buildRpDagWatchNotification, buildWatchedFilesNotification, canDragLine,
+  computeDagMarginLayout, deactivate, extractLineDependencyGraph, extractWatchProbeExpr,
+  formatFileWithZedc, formatWatchProbeInlay, frameMessage, inspectCacheWithZedc,
+  isCommentLineText, lspPosToIndex, parseFrames, parseJsonLines, parseWatchProbes,
+  promoteWatchProbeToTest, queryAstMatchWithZedc, registerRpDagFileWatcher,
+  runAstSearchCommand, runCacheInspectCommand, runOptAuditCommand, runProofAuditCommand,
   runZedcCli, selectDependencyCone, shouldTriggerReflow, syncLiveDocument, topoSortCells,
 };

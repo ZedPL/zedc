@@ -59,6 +59,29 @@ async function inspectCacheWithZedc(binaryPath, options) {
   return res;
 }
 
+function buildOptAuditArgs(targetPath, options) {
+  const opts = options || {};
+  const args = ["opt-audit"];
+  if (opts.pass) { args.push("--pass", String(opts.pass)); }
+  if (opts.func) { args.push("--func", String(opts.func)); }
+  if (typeof opts.maxFallbacks === "number" && opts.maxFallbacks >= 0) {
+    args.push("--max-fallbacks", String(opts.maxFallbacks));
+  }
+  if (typeof opts.hotLimit === "number" && opts.hotLimit >= 0) {
+    args.push("--hot-limit", String(opts.hotLimit));
+  }
+  if (opts.strict) { args.push("--strict"); }
+  if (opts.json !== false) { args.push("--json"); }
+  if (targetPath) { args.push(String(targetPath)); }
+  return args;
+}
+
+function auditOptWithZedc(binaryPath, targetPath, options) {
+  const opts = options || {};
+  const args = buildOptAuditArgs(targetPath, opts);
+  return runZedcCli(binaryPath, args, opts);
+}
+
 function buildRpDagWatchNotification(uri, changeType, affectedPackages) {
   return {
     jsonrpc: "2.0",
@@ -148,12 +171,26 @@ async function runCacheInspectCommand(lspPath, actionArg) {
   return inspectCacheWithZedc(lspPath, actionArg ? { action: String(actionArg) } : {});
 }
 
+async function runOptAuditCommand(vs, lspPath, targetOrOpts) {
+  const opts = targetOrOpts && typeof targetOrOpts === "object" ? targetOrOpts : {};
+  const editor = vs && vs.window && vs.window.activeTextEditor;
+  const target =
+    typeof targetOrOpts === "string"
+      ? targetOrOpts
+      : typeof opts.target === "string"
+        ? opts.target
+        : editor && editor.document && editor.document.uri && editor.document.uri.fsPath;
+  return auditOptWithZedc(lspPath, target || undefined, opts);
+}
+
 module.exports = {
   FILE_CHANGE_CHANGED,
   FILE_CHANGE_CREATED,
   FILE_CHANGE_DELETED,
   WATCH_GLOB,
+  auditOptWithZedc,
   auditProofWithZedc,
+  buildOptAuditArgs,
   buildRpDagWatchNotification,
   buildWatchedFilesNotification,
   inspectCacheWithZedc,
@@ -161,6 +198,7 @@ module.exports = {
   registerRpDagFileWatcher,
   runAstSearchCommand,
   runCacheInspectCommand,
+  runOptAuditCommand,
   runProofAuditCommand,
   runZedcCli,
 };
