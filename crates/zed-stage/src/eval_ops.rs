@@ -347,6 +347,36 @@ pub(crate) fn eval_zir_prim_const<'a>(
         (PrimOp::Neg, &[a]) => apply_unary(UnaryOp::Neg, lookup(a)?.clone()).ok(),
         (PrimOp::Not, &[a]) => apply_unary(UnaryOp::Not, lookup(a)?.clone()).ok(),
         (PrimOp::Abs, &[a]) => eval_prelude_const("abs", std::slice::from_ref(lookup(a)?)).ok(),
+        (PrimOp::AtomIs(tag), &[a]) => Some(ConstVal::Bool(
+            matches!(lookup(a)?, ConstVal::Atom(sym) if *sym == tag),
+        )),
+        (PrimOp::IsAnyAtom, &[a]) => Some(ConstVal::Bool(matches!(lookup(a)?, ConstVal::Atom(_)))),
+        (PrimOp::AtomTag, &[a]) => match lookup(a)? {
+            ConstVal::Atom(sym) => Some(ConstVal::Atom(*sym)),
+            _ => None,
+        },
+        (PrimOp::Eq, &[a, b])
+            if matches!(
+                (lookup(a), lookup(b)),
+                (Some(ConstVal::Atom(_)), Some(ConstVal::Atom(_)))
+            ) =>
+        {
+            match (lookup(a)?, lookup(b)?) {
+                (ConstVal::Atom(x), ConstVal::Atom(y)) => Some(ConstVal::Bool(*x == *y)),
+                _ => None,
+            }
+        }
+        (PrimOp::Ne, &[a, b])
+            if matches!(
+                (lookup(a), lookup(b)),
+                (Some(ConstVal::Atom(_)), Some(ConstVal::Atom(_)))
+            ) =>
+        {
+            match (lookup(a)?, lookup(b)?) {
+                (ConstVal::Atom(x), ConstVal::Atom(y)) => Some(ConstVal::Bool(*x != *y)),
+                _ => None,
+            }
+        }
         (PrimOp::And, &[a, b]) => match (lookup(a)?, lookup(b)?) {
             (ConstVal::Bool(x), ConstVal::Bool(y)) => Some(ConstVal::Bool(*x && *y)),
             _ => None,

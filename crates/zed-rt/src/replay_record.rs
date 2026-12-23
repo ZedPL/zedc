@@ -272,6 +272,10 @@ impl<H: RtPortHost> RtPortHost for RecordingHost<H> {
         record_clock_result(&mut self.log, res)
     }
 
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.clock_now().map(|r| r.monotonic_ns)
+    }
+
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.inner.monotonic_ns_unchecked()
     }

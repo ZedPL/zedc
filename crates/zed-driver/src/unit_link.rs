@@ -10,6 +10,7 @@ pub use self::build::{
 };
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,12 +26,10 @@ use self::interp::{collect_import_erasure_edits, collect_unit_string_interp_edit
 use crate::DriverError;
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
-    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput,
-    build_aot_consuming, run_jit,
+    BuildConfig, BuildOutput, CompiledUnit, RunConfig, RunOutput, build_aot_consuming, run_jit,
 };
 use crate::unit_link_map::{
     LinkedSpanMap, collect_field_link_edit, collect_pun_edits, collect_type_and_pat_edits,
-    remap_compiled_unit_spans,
 };
 use crate::unit_link_shims::{
     MethodRecvCache, collect_bind_rename_edits, collect_method_header_edit_cached,
@@ -46,12 +45,9 @@ use crate::workspace_ext::{
     span_in_erased,
 };
 use crate::workspace_fs::{
-    collect_legacy_block_local_strip_edits, find_ident_offset, push_valid_edit, source_has_imports,
+    collect_legacy_block_local_strip_edits, find_ident_offset, push_valid_edit,
 };
-use crate::workspace_loader::{
-    LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root,
-    load_workspace_with_overlays_opts,
-};
+use crate::workspace_loader::{LoadedUnit, LoadedWorkspace, PackageConfig};
 
 /// Complete multi-unit compilation output produced by [`compile_workspace_file`].
 #[derive(Debug)]
@@ -134,7 +130,7 @@ pub(crate) fn compile_workspace_with_overlays(
     compile_workspace_with_overlays_opts(entry_file, config, overlays, false)
 }
 
-fn ok_ws(
+pub(crate) fn ok_ws(
     workspace: Option<LoadedWorkspace>,
     linked_source: Option<String>,
     compiled: Option<CompiledUnit>,
@@ -150,37 +146,11 @@ fn ok_ws(
     Ok((cw, span_map))
 }
 
-pub(super) fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
+pub(crate) fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
     ws.manifest
         .as_ref()
         .and_then(|m| m.prelude.as_ref())
         .is_none()
-}
-
-pub(super) fn try_single_file_fast_path(
-    entry_file: &Path,
-    config: &PackageConfig,
-    overlays: &BTreeMap<PathBuf, String>,
-    cfg: CompileConfig,
-    keep_source: bool,
-) -> Result<Option<CompiledWorkspace>, DriverError> {
-    let canon = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let source = crate::workspace_fs::read_unit_source(overlays, &canon, entry_file)?;
-    if discover_package_root(entry_file).is_some()
-        || config.verify_pins
-        || source_has_imports(&source)
-    {
-        return Ok(None);
-    }
-    let name = entry_file.display().to_string();
-    let unit = crate::compile_source_with_mode(&name, &source, cfg, config.syntax_mode)?;
-    let diagnostics = unit.diagnostics.clone();
-    Ok(Some(CompiledWorkspace {
-        workspace: None,
-        linked_source: keep_source.then_some(source),
-        compiled: Some(unit),
-        diagnostics,
-    }))
 }
 
 pub(crate) fn compile_workspace_with_overlays_opts(
@@ -189,33 +159,13 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     overlays: &BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
-    let mut cfg = CompileConfig {
-        stage_limits: config.stage_limits,
-        use_prelude: true,
-        middle_end: config.middle_end,
-    };
-    if let Some(cw) = try_single_file_fast_path(entry_file, &config, overlays, cfg, true)? {
-        return Ok((cw, None));
-    }
-    let ws = load_workspace_with_overlays_opts(entry_file, &config, overlays, allow_test_harness)?;
-    if ws.has_errors() {
-        let diags = ws.diagnostics.clone();
-        return ok_ws(Some(ws), None, None, diags, None);
-    }
-    let mut parallel_units = 0;
-    let (linked, mut span_map) = link_workspace_to_source_mapped(
-        &ws,
-        config.link_workers,
-        ws.syntax_mode,
-        &mut parallel_units,
-    );
-    cfg.use_prelude = ws_uses_prelude(&ws);
-    let name = entry_file.display().to_string();
-    let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, ws.syntax_mode)?;
-    unit.staged.staging.parallel_link_units = parallel_units;
-    remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
-    let diags = unit.diagnostics.clone();
-    ok_ws(Some(ws), Some(linked), Some(unit), diags, Some(span_map))
+    crate::target_pipeline::compile_workspace_with_overlays_for_target(
+        entry_file,
+        config,
+        overlays,
+        allow_test_harness,
+        zed_zir::TargetPlatform::host(),
+    )
 }
 
 /// Compiles and executes a multi-unit Zed entry file via Cranelift JIT.
@@ -247,7 +197,7 @@ pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
     link_workspace_to_source_mapped(ws, 1, ws.syntax_mode, &mut 0).0
 }
 
-pub(super) fn link_workspace_to_source_mapped(
+pub(crate) fn link_workspace_to_source_mapped(
     ws: &LoadedWorkspace,
     workers: usize,
     syntax_mode: SyntaxMode,

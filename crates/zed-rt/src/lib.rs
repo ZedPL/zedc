@@ -200,6 +200,8 @@ pub mod pset;
 pub mod pvec;
 mod pvec_pop;
 mod pvec_push;
+pub mod random;
+mod random_os_entropy;
 pub mod range;
 mod rc_fast;
 pub mod reactive_dag;
@@ -235,6 +237,7 @@ pub mod store;
 mod store_handshake;
 mod store_schema;
 mod store_txn;
+pub mod timer_fast;
 pub mod tls_chain;
 pub mod tls_tcp;
 pub mod unicode_norm;
@@ -442,6 +445,7 @@ pub use ports::{
     ClockReading, DurableWrite, MemoryPortHost, PortCaps, PortError, RtPortHost, ScalarStdPortHost,
     StdPortHost, normalize_port_path,
 };
+pub use random::*;
 pub use range::RangeIter;
 pub use record::RecordField;
 pub use replay::{RecordingHost, ReplayEvent, ReplayHost, ReplayLog};
@@ -460,6 +464,7 @@ pub use store::{
     StoreKind, StoreRow, StoreSchema, StoreTxn, StoreValue, TxnLifecycleState, TxnWrite,
     UnconsumedTxnViolation, verify_catalog_handshake,
 };
+pub use timer_fast::{Timer, monotonic_now_ns};
 pub use tls_chain::{
     BasicConstraints, ExtKeyUsage, KeyUsage, MAX_CERT_DER_BYTES, MAX_CHAIN_LEN,
     MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BYTES, OID_ANY_EXT_KEY_USAGE, OID_KP_CLIENT_AUTH,

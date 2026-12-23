@@ -145,6 +145,7 @@ g() -> int = if true { k + 4 } else { 0 };
         pruned_if_arms: FastHashMap::default(),
         pruned_dead_exprs: Vec::new(),
         limits: StageLimits::default(),
+        target_platform: zed_zir::TargetPlatform::host(),
         pe_cache: PeCache::new(),
         limit_error: None,
         deferred_limit_errors: Vec::new(),

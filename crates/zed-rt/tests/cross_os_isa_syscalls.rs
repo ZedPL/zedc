@@ -3,18 +3,24 @@
 //! clock, parallel work-stealing, and Perceus zero-leak integration test suite.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    reason = "integration test assertions use expect() for explicit failure messages"
+)]
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use zed_rt::abi::{zed_rt_random_entropy_health, zed_rt_timer_elapsed_ns, zed_rt_timer_now_ns};
 use zed_rt::port_fs::{DirEdit, FileKind, SandboxedFs};
 use zed_rt::port_net::{HostPattern, NetGrant, PortRange};
 use zed_rt::port_proc::{ProcGrant, ProcHost, SpawnSpec};
 use zed_rt::{
-    PortCaps, PortError, RtContext, RtPortHost, StdPortHost, host_path_to_unix,
-    is_valid_win32_component, is_win32_reserved_device_name, unix_to_host_path, unix_to_win32_path,
-    win32_to_unix_path,
+    EntropyError, EntropyHealth, EntropyHealthMonitor, HealthMonitorConfig, PortCaps, PortError,
+    Random, RandomMode, RtContext, RtPortHost, ScriptedEntropySource, StdPortHost, Timer,
+    host_path_to_unix, is_valid_win32_component, is_win32_reserved_device_name, monotonic_now_ns,
+    os_entropy_fill, unix_to_host_path, unix_to_win32_path, win32_to_unix_path,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -247,4 +253,114 @@ fn process_spawn_perceus_heap_and_parallel_work_syscalls() {
         ctx.heap.release(w).expect("release");
     }
     assert_eq!(ctx.heap.live_objects(), 0);
+}
+
+#[test]
+fn low_overhead_nanosecond_monotonic_timer_fast_path_across_os_and_isa() {
+    // Deny-by-default capability check on StdPortHost::monotonic_ns_fast().
+    let mut denied_host = StdPortHost::new(PortCaps::deny_all());
+    assert!(matches!(
+        denied_host.monotonic_ns_fast(),
+        Err(PortError::PermissionDenied {
+            capability: "clock",
+            ..
+        })
+    ));
+
+    // Fast path via StdPortHost::monotonic_ns_fast() (zero wall-clock read).
+    let mut host = StdPortHost::new(PortCaps::deny_all().with_clock(true));
+    let mut prev_host = host.monotonic_ns_fast().expect("monotonic_ns_fast 0");
+    for _ in 0..1_024 {
+        let cur = host.monotonic_ns_fast().expect("monotonic_ns_fast loop");
+        assert!(
+            cur >= prev_host,
+            "StdPortHost::monotonic_ns_fast regressed: {cur} < {prev_host}"
+        );
+        prev_host = cur;
+    }
+
+    // Direct unboxed timer_fast API + C-ABI entrypoints.
+    let t_start = Timer::start();
+    let abi_t0 = zed_rt_timer_now_ns();
+    assert!(abi_t0 >= 0);
+    let mut prev = monotonic_now_ns();
+    for _ in 0..2_048 {
+        let cur = monotonic_now_ns();
+        assert!(cur >= prev, "monotonic_now_ns regressed: {cur} < {prev}");
+        prev = cur;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let elapsed_ns = t_start.elapsed_ns();
+    assert!(
+        elapsed_ns >= 500_000,
+        "expected >= 0.5 ms elapsed after 2 ms sleep, got {elapsed_ns} ns"
+    );
+    let abi_t1 = zed_rt_timer_now_ns();
+    assert!(abi_t1 >= abi_t0);
+    assert!(zed_rt_timer_elapsed_ns(abi_t0) >= 500_000);
+}
+
+#[test]
+fn random_seeded_prng_os_csprng_and_entropy_health_monitoring_across_os_and_isa() {
+    // 1. Live OS cryptographic entropy syscall (getrandom / getentropy / BCryptGenRandom / WASI).
+    let mut raw_a = [0u8; 64];
+    let mut raw_b = [0u8; 64];
+    os_entropy_fill(&mut raw_a).expect("os_entropy_fill A");
+    os_entropy_fill(&mut raw_b).expect("os_entropy_fill B");
+    assert_ne!(raw_a, raw_b, "OS CSPRNG returned identical 64-byte draws");
+    assert!(
+        raw_a.iter().any(|&b| b != 0),
+        "OS CSPRNG returned all zeros"
+    );
+
+    // 2. Deterministic seeded PRNG (Xoshiro256++) + fail-closed crypto_bytes rejection.
+    let mut p1 = Random::from_seed(0x0123_4567_89ab_cdef);
+    let mut p2 = Random::from_seed(0x0123_4567_89ab_cdef);
+    assert_eq!(p1.mode(), RandomMode::SeededPrng);
+    assert!(!p1.is_crypto_safe());
+    for _ in 0..16 {
+        assert_eq!(p1.next_u64(), p2.next_u64());
+    }
+    let child = p1.split().expect("seeded split");
+    assert_eq!(child.mode(), RandomMode::SeededPrng);
+    assert_eq!(p1.require_crypto_safe(), Err(EntropyError::NonCryptoRng));
+    assert_eq!(p1.crypto_bytes(32), Err(EntropyError::NonCryptoRng));
+
+    // 3. Health-monitored OS CSPRNG (ChaCha20 DRBG + NIST SP 800-90B RCT/APT).
+    let mut sys = Random::system().expect("Random::system");
+    assert_eq!(sys.mode(), RandomMode::CryptoCsprng);
+    assert!(sys.is_crypto_safe());
+    assert_eq!(sys.health(), EntropyHealth::Healthy);
+    assert_eq!(zed_rt_random_entropy_health(), 0);
+    let k1 = sys.crypto_bytes(32).expect("sys crypto_bytes 1");
+    let k2 = sys.crypto_bytes(32).expect("sys crypto_bytes 2");
+    assert_ne!(k1, k2);
+    sys.reseed().expect("sys reseed");
+    assert_eq!(sys.status().reseed_count, 2);
+
+    // 4. Negative controls: stuck zeros trips RCT; biased stream trips APT.
+    let rct_err = Random::crypto_with_source(Box::new(ScriptedEntropySource::repeating_byte(0)))
+        .expect_err("stuck zeros must fail RCT");
+    assert!(matches!(
+        rct_err,
+        EntropyError::HealthCheckFailed { test: "RCT", .. }
+    ));
+
+    let apt_err =
+        Random::crypto_with_source(Box::new(ScriptedEntropySource::cyclic_pattern(vec![1, 2])))
+            .expect_err("biased alternating pattern must fail APT");
+    assert!(matches!(
+        apt_err,
+        EntropyError::HealthCheckFailed { test: "APT", .. }
+    ));
+
+    let mut mon = EntropyHealthMonitor::new(HealthMonitorConfig::default());
+    let biased_512: Vec<u8> = (0..512).map(|i| (i % 8) as u8).collect();
+    let mon_err = mon
+        .ingest_entropy_samples(&biased_512)
+        .expect_err("512-byte low-entropy window must fail APT");
+    assert!(matches!(
+        mon_err,
+        EntropyError::HealthCheckFailed { test: "APT", .. }
+    ));
 }

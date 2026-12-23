@@ -95,6 +95,7 @@ pub fn eval_r1_expr(
         known_consts,
         pure_fns,
         limits,
+        zed_zir::TargetPlatform::host(),
         None,
     )
 }
@@ -116,6 +117,34 @@ pub fn eval_r1_expr_with_cache(
     limits: StageLimits,
     pe_cache: &mut PeCache,
 ) -> PeEvalOutcome {
+    eval_r1_expr_with_cache_for_target(
+        ast,
+        resolved,
+        interner,
+        root,
+        known_consts,
+        pure_fns,
+        limits,
+        zed_zir::TargetPlatform::host(),
+        pe_cache,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "target-aware cached evaluation threads AST, resolution, interner, root expr, known consts, pure table, limits, target platform, and cache"
+)]
+pub(crate) fn eval_r1_expr_with_cache_for_target(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    root: ExprId,
+    known_consts: &FastHashMap<DefId, ConstVal>,
+    pure_fns: &PureFnTable,
+    limits: StageLimits,
+    target_platform: zed_zir::TargetPlatform,
+    pe_cache: &mut PeCache,
+) -> PeEvalOutcome {
     let mut memo = CallMemo::new(pe_cache, limits);
     eval_r1_expr_inner(
         ast,
@@ -125,6 +154,7 @@ pub fn eval_r1_expr_with_cache(
         known_consts,
         pure_fns,
         limits,
+        target_platform,
         Some(&mut memo),
     )
 }
@@ -199,12 +229,13 @@ fn compute_callee_env_digest(
 }
 
 /// Evaluates `expr` via `pe_cache` using direct and transitive settled `known`
-/// constants, `active_pure_fns` state, and configured `limits`.
+/// constants, `active_pure_fns` state, configured `limits`, and `target_platform`.
 pub(crate) fn eval_cached_expr(
     inputs: &CheckInputs<'_>,
     known: &KnownFacts,
     active_pure_fns: &PureFnTable,
     limits: StageLimits,
+    target_platform: zed_zir::TargetPlatform,
     pe_cache: &mut PeCache,
     expr: ExprId,
 ) -> PeEvalOutcome {
@@ -238,7 +269,7 @@ pub(crate) fn eval_cached_expr(
     if let Some(cached) = pe_cache.get(&key) {
         return cached;
     }
-    let outcome = eval_r1_expr_with_cache(
+    let outcome = eval_r1_expr_with_cache_for_target(
         inputs.ast,
         inputs.resolved,
         inputs.interner,
@@ -246,6 +277,7 @@ pub(crate) fn eval_cached_expr(
         &known.const_defs,
         active_pure_fns,
         limits,
+        target_platform,
         pe_cache,
     );
     pe_cache.insert(key, outcome.clone());

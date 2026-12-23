@@ -42,13 +42,19 @@ pub type PostCheckHook<'a> =
 pub(crate) use check_only::StagePostCheckMode;
 pub(crate) use queries::compile_parsed_unit_with_intrinsics;
 
-type CoreStageOpts = (IntrinsicCheckConfig, StageLimits, bool, StagePostCheckMode);
+pub(crate) type CoreStageOpts = (IntrinsicCheckConfig, StageLimits, bool, StagePostCheckMode);
+pub(crate) use crate::target_compile::compile_parsed_unit_core;
 
-pub(crate) fn compile_parsed_unit_core(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "target-aware core stage driver threads parsed/resolved units, options, target platform, interner, hook, and taint config"
+)]
+pub(crate) fn compile_parsed_unit_core_for_target(
     parsed: ParseOutput,
     mut resolved: ResolvedUnit,
     source: Option<&str>,
     (intrinsic_cfg, limits, settle_production, post_mode): CoreStageOpts,
+    target_platform: zed_zir::TargetPlatform,
     interner: &mut Interner,
     post_check_hook: Option<PostCheckHook<'_>>,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
@@ -68,6 +74,7 @@ pub(crate) fn compile_parsed_unit_core(
         &resolved,
         source,
         intrinsic_cfg,
+        target_platform,
         interner,
         &mut active_pure_fns,
         limits,
@@ -160,12 +167,14 @@ fn run_interleaved_dag(
     resolved: &ResolvedUnit,
     source: Option<&str>,
     intrinsic_cfg: IntrinsicCheckConfig,
+    target_platform: zed_zir::TargetPlatform,
     interner: &mut Interner,
     active_pure_fns: &mut PureFnTable,
     limits: StageLimits,
 ) -> Result<(TypedUnit, InterleavedDagOut), StageError> {
     let mut env = TypeEnv::new(resolved, interner);
     env.intrinsic_config = intrinsic_cfg;
+    env.target_platform = target_platform;
     let fuel_exhaust_sym = interner.intern("fuelExhausted");
     let inputs = CheckInputs {
         ast: &parsed.arena,
@@ -198,6 +207,7 @@ fn run_interleaved_dag(
         pruned_if_arms: FastHashMap::default(),
         pruned_dead_exprs: Vec::new(),
         limits,
+        target_platform,
         pe_cache: PeCache::new(),
         limit_error: None,
         deferred_limit_errors: Vec::new(),
@@ -241,6 +251,7 @@ pub(crate) struct InterleavedExecutor<'a> {
     pub(crate) pruned_if_arms: FastHashMap<ExprId, bool>,
     pub(crate) pruned_dead_exprs: Vec<ExprId>,
     pub(crate) limits: StageLimits,
+    pub(crate) target_platform: zed_zir::TargetPlatform,
     pub(crate) pe_cache: PeCache,
     pub(crate) limit_error: Option<StageError>,
     pub(crate) deferred_limit_errors: Vec<(CompileNodeId, StageError)>,

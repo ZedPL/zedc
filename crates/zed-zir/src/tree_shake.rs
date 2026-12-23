@@ -110,6 +110,19 @@ pub fn compute_reachable_funcs(
     Ok(reach.funcs)
 }
 
+/// Returns `true` iff `module` contains any unreachable function, region, node,
+/// or unreferenced/duplicate constant relative to `roots` (`O(V + E)`, zero clone).
+pub fn module_needs_tree_shake(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<bool, ZirError> {
+    let reach = compute_reachability(module, roots)?;
+    Ok(reach.live_funcs < module.funcs.len()
+        || reach.live_regions < module.regions.len()
+        || reach.live_nodes < module.nodes.len()
+        || consts_need_compaction(module, &reach)?)
+}
+
 /// Eliminates unreachable functions, regions, nodes, values, constants, and
 /// dead metadata from `module`, recomputing dynamic patch/splice digests with `interner`.
 pub fn tree_shake_module_with_interner(

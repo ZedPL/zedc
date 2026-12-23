@@ -14,15 +14,15 @@ use zed_rt::{
 };
 use zed_span::{FileId, SourceMap};
 use zed_stage::{
-    ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_taint_and_hook,
+    ResidualZir, ScheduleMetrics, StagedUnit, compile_unit_interleaved_with_taint_target_and_hook,
 };
 use zed_syntax::SyntaxMode;
 use zed_verify::TraceOrderCert;
-use zed_zir::{ModuleRcPlan, ZirModule};
+use zed_zir::{ModuleRcPlan, TargetPlatform, ZirModule};
 
 use crate::diag_bridge::{DiagFormat, collect_unit_diagnostics, render_diagnostics};
 use crate::oracle::fuel_bridge::compile_jit_for_unit;
-use crate::prelude::{PreparedPreludeSource, prepare_source_with_mode};
+use crate::prelude::PreparedPreludeSource;
 use crate::replay_host::{DroppingRecorder, DroppingReplayer, finish_replay};
 use crate::value_codec::{format_word_canonical, format_word_surface, word_to_kernel};
 use crate::{DriverError, check_zero_leaks, io_err, rt_err};
@@ -120,9 +120,19 @@ pub fn compile_source_with_mode_and_taint(
     mode: SyntaxMode,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
 ) -> Result<CompiledUnit, DriverError> {
-    let prepared = prepare_source_with_mode(source, config.use_prelude, mode);
-    compile_prepared_source(file_name, prepared, config, mode, taint_cfg)
+    compile_source_with_mode_taint_and_target(
+        file_name,
+        source,
+        config,
+        mode,
+        taint_cfg,
+        TargetPlatform::host(),
+    )
 }
+
+pub use crate::target_pipeline::{
+    compile_source_for_target, compile_source_for_triple, compile_source_with_mode_taint_and_target,
+};
 
 pub(crate) fn compile_prepared_source(
     file_name: &str,
@@ -130,6 +140,24 @@ pub(crate) fn compile_prepared_source(
     config: CompileConfig,
     mode: SyntaxMode,
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
+) -> Result<CompiledUnit, DriverError> {
+    compile_prepared_source_for_target(
+        file_name,
+        prepared,
+        config,
+        mode,
+        taint_cfg,
+        TargetPlatform::host(),
+    )
+}
+
+pub(crate) fn compile_prepared_source_for_target(
+    file_name: &str,
+    prepared: PreparedPreludeSource<'_>,
+    config: CompileConfig,
+    mode: SyntaxMode,
+    taint_cfg: Option<&zed_check::taint::TaintConfig>,
+    target_platform: TargetPlatform,
 ) -> Result<CompiledUnit, DriverError> {
     let prof = zed_ds::PhaseProfiler::from_env();
     let effective = prepared.source.as_ref();
@@ -145,7 +173,7 @@ pub(crate) fn compile_prepared_source(
     let mut proof_discharge = crate::proof_discharge::ProofDischargeReport::default();
     let mut staged = {
         let _g = prof.phase("driver.stage_interleaved");
-        compile_unit_interleaved_with_taint_and_hook(
+        compile_unit_interleaved_with_taint_target_and_hook(
             file_id,
             effective,
             icfg,
@@ -153,11 +181,12 @@ pub(crate) fn compile_prepared_source(
             config.stage_limits,
             mode,
             taint_cfg,
-            &mut |p, r, t, s| {
+            target_platform,
+            Some(&mut |p, r, t, s| {
                 let _pg = prof.phase("driver.proof_discharge");
                 proof_discharge =
                     crate::proof_discharge::discharge_residual_obligations(p, r, t, s);
-            },
+            }),
         )?
     };
     let diagnostics = collect_unit_diagnostics(&staged, &interner);

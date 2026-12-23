@@ -14,16 +14,14 @@ use zed_span::Span;
 use zed_syntax::ast::{DeclId, ExprId, PatId, TypeId as AstTypeId};
 use zed_types::{TypeArena, TypeId};
 
-use crate::atom_fields::AtomFieldTable;
 use crate::block_check::{BlockTable, CheckConfig};
-use crate::effects::EffectTable;
-use crate::intrinsics::IntrinsicCheckConfig;
 use crate::tx::{TrialTx, UndoEntry};
 use crate::ufcs_buckets::{BucketCacheKey, OverloadBuckets};
 pub use crate::{atom_bubble::AtomBubblePolicy, ops_num::type_to_scalar_domain};
 use crate::{
-    coll_ops::CollectionOp, descent::TerminationTable, diag_constraints::is_refined_domain_type,
-    gen_check::GenTable, infer_step::PunSite, interp::InterpHolePlan, join::JoinTable,
+    atom_fields::AtomFieldTable, coll_ops::CollectionOp, descent::TerminationTable,
+    diag_constraints::is_refined_domain_type, effects::EffectTable, gen_check::GenTable,
+    infer_step::PunSite, interp::InterpHolePlan, intrinsics::IntrinsicCheckConfig, join::JoinTable,
     match_sound::PatGuardPlan, order::OrderTable, rec::RecUnitSummary, rec_fold::RecFoldTable,
     record::StructInfo, remap::RemapPlan, remap::RemapTable, repairs::DivZeroOrigin,
     scan::ScanTable, struct_import::StructImportCache,
@@ -118,6 +116,8 @@ pub struct TypedUnit {
     pub typed_holes: Vec<crate::typed_holes::TypedHoleRecord>,
     /// Unified post-check field and method/UFCS member resolution table.
     pub member_resolutions: crate::member_res::MemberResTable,
+    /// Active stratum-`S0` compilation target platform (`target_os()` / `target_isa()`).
+    pub target_platform: zed_zir::TargetPlatform,
     /// Structured diagnostics and verified repair options.
     pub diags: DiagBag,
 }
@@ -261,7 +261,7 @@ pub struct TypeEnv {
     pub(crate) member_origins: crate::member_res::MemberOriginState,
     /// `O(1)` lookup for division-by-zero origin spans (feeds verified repairs).
     pub div_origins: FastHashMap<u32, DivZeroOrigin>,
-    /// Pre-interned `#divByZero` symbol.
+    /// Pre-interned `#divByZero` symbol & atom type.
     pub div_by_zero_sym: SymId,
     /// Pre-interned `#divByZero` atom type.
     pub div_by_zero_ty: TypeId,
@@ -285,6 +285,8 @@ pub struct TypeEnv {
     pub not_finite_sym: SymId,
     /// Pre-interned `#notFinite` atom type.
     pub not_finite_ty: TypeId,
+    /// Active stratum-`S0` compilation target platform (`target_os()` / `target_isa()`).
+    pub target_platform: zed_zir::TargetPlatform,
     /// Pre-interned `#errs` multi-failure atom symbol.
     pub errs_sym: SymId,
     /// Pre-interned canonical branded `IntervalSet` structural type.
@@ -355,6 +357,7 @@ impl TypeEnv {
             blocks: BlockTable::default(),
             config: CheckConfig::default(),
             intrinsic_config: IntrinsicCheckConfig::default(),
+            target_platform: zed_zir::TargetPlatform::host(),
             active_structs: FastHashSet::default(),
             type_aliases: FastHashMap::default(),
             type_alias_by_name: FastHashMap::default(),
@@ -490,6 +493,7 @@ impl TypeEnv {
             blocks: self.blocks,
             typed_holes: self.holes.records,
             member_resolutions: self.member_origins.table,
+            target_platform: self.target_platform,
             diags,
         }
     }

@@ -18,7 +18,7 @@ use zed_codegen::{
 use zed_hash::FastHashSet;
 use zed_stage::{TreeShakeStats, executable_entry_roots, shake_residual_module};
 use zed_syntax::ast::{AstArena, Decl, DeclId};
-use zed_zir::{FuncId, ModuleRcPlan, ZirModule, compute_reachable_funcs};
+use zed_zir::{FuncId, ModuleRcPlan, ZirModule, module_needs_tree_shake};
 
 use crate::DriverError;
 use crate::oracle::fuel_bridge::extract_codegen_fuel_limits;
@@ -94,8 +94,7 @@ pub(crate) fn shake_for_executable_lowering(
         _ => Vec::new(),
     };
     let roots = executable_entry_roots(module, &extra);
-    let reach = compute_reachable_funcs(module, &roots).map_err(zed_stage::StageError::from)?;
-    if reach.iter().all(|&live| live) {
+    if !module_needs_tree_shake(module, &roots).map_err(zed_stage::StageError::from)? {
         return Ok(None);
     }
     let (shaken, rc_plan, stats) = shake_residual_module(module.clone(), &roots)?;
@@ -290,9 +289,9 @@ pub(crate) fn emit_aot_shaken_consuming(
     let (eff_mod, eff_rc, exec_remap) = if has_exec {
         let mut _g = prof.phase("aot.tree_shake_residual");
         let roots = executable_entry_roots(&residual_module, &extra);
-        let reach = compute_reachable_funcs(&residual_module, &roots)
+        let needs_shake = module_needs_tree_shake(&residual_module, &roots)
             .map_err(zed_stage::StageError::from)?;
-        if reach.iter().all(|&live| live) {
+        if !needs_shake {
             _g.set_detail(|| format!("funcs={} shaken=0", residual_module.funcs.len()));
             (residual_module, residual_rc_plan, None)
         } else {

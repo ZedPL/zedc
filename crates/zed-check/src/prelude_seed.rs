@@ -137,6 +137,8 @@ pub fn standard_prelude_with_collections(interner: &mut Interner) -> PreludeConf
         "char32",
         "mix",
         "lemma",
+        "target_os",
+        "target_isa",
     ]
     .into_iter()
     .chain(crate::stream_ops::STREAM_PRELUDE_FUNCS.iter().copied())
@@ -295,6 +297,24 @@ pub(crate) fn seed_prelude_func(
             let coll = a.union([ar, st, mp, rn]);
             (vec![coll], a.array(str_ty))
         }
+        "target_os" => {
+            let os_atoms = [
+                pmu_atom(a, "linux"),
+                pmu_atom(a, "macos"),
+                pmu_atom(a, "windows"),
+                pmu_atom(a, "wasi"),
+            ];
+            (vec![], a.union(os_atoms))
+        }
+        "target_isa" => {
+            let isa_atoms = [
+                pmu_atom(a, "x86_64"),
+                pmu_atom(a, "aarch64"),
+                pmu_atom(a, "riscv64"),
+                pmu_atom(a, "wasm32"),
+            ];
+            (vec![], a.union(isa_atoms))
+        }
         _ => {
             if let Some(sig) = crate::numeric_family::seed_extended_float_cast_sig(env, name) {
                 sig
@@ -374,6 +394,14 @@ pub(crate) fn init_env_builtins(interner: &mut Interner) -> EnvBuiltins {
         "strictIeee",
         "zero",
         "atom",
+        "linux",
+        "macos",
+        "windows",
+        "wasi",
+        "x86_64",
+        "aarch64",
+        "riscv64",
+        "wasm32",
     ] {
         let _ = interner.intern(tag);
     }

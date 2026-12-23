@@ -7,6 +7,8 @@ use crate::ports::{ClockReading, PortCaps, PortError, RtPortHost};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+pub use crate::timer_fast::{zed_rt_timer_elapsed_ns, zed_rt_timer_now_ns};
+
 crate::zed_abi_fn! {
 /// Allocates an [`RtContext`] configured with [`MainLimits`] (`0` means unbounded for
 /// `max_wall_ns`/`max_steps`/`max_heap_bytes`, and default depth for `max_stack_depth`).
@@ -274,6 +276,11 @@ fn read_clock(ctx: &mut RtContext) -> Result<ClockReading, Word> {
     call_host(ctx, |host| host.clock_now())
 }
 
+fn read_monotonic_fast(ctx: &mut RtContext) -> Result<u64, Word> {
+    admit_port(ctx, &[], |caps| caps.clock)?;
+    call_host(ctx, |host| host.monotonic_ns_fast())
+}
+
 // Charge one step and check the current limits before host I/O or rope materialization.
 // A missing grant takes precedence over exhausted limits for well-typed operands.
 pub(crate) fn admit_port(
@@ -410,7 +417,8 @@ pub unsafe extern "C" fn zed_rt_port_clock_wall_ns(ctx: *mut RtContext) -> Word 
     }
 }
 
-/// Queries the attached `clock` port and returns `monotonic_ns` as an inline `i64` [`Word`].
+/// Queries the attached `clock` port via [`RtPortHost::monotonic_ns_fast`] and
+/// returns `monotonic_ns` as an inline `i64` [`Word`] without reading wall-clock time.
 ///
 /// # Safety
 /// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
@@ -421,11 +429,55 @@ pub unsafe extern "C" fn zed_rt_port_clock_monotonic_ns(ctx: *mut RtContext) -> 
     let Some(c) = (unsafe { ctx_mut(ctx) }) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
-    match read_clock(c) {
-        Ok(r) => {
-            i64::try_from(r.monotonic_ns).map_or(Word::atom(builtin_atom::INT_OVERFLOW), Word::int)
-        }
+    match read_monotonic_fast(c) {
+        Ok(ns) => i64::try_from(ns).map_or(Word::atom(builtin_atom::INT_OVERFLOW), Word::int),
         Err(atom) => atom,
+    }
+}
+
+/// Generates `len` cryptographically secure OS random bytes through [`crate::random::Random::system`]
+/// (with continuous NIST SP 800-90B entropy health monitoring) and returns a `Bytes` [`Word`].
+///
+/// # Safety
+/// `ctx` must be null or an exclusively borrowed live [`RtContext`] pointer.
+#[expect(unsafe_code, reason = "C-ABI OS cryptographic random bytes entrypoint")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_random_os_bytes(ctx: *mut RtContext, len: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let Some(n_i64) = len.as_int() else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    let Ok(n) = usize::try_from(n_i64) else {
+        return Word::atom(builtin_atom::INVALID_LIMIT);
+    };
+    if let Err(ref err) = c.heap.check_budget(n) {
+        return error_atom(err);
+    }
+    let mut rng = match crate::random::Random::system() {
+        Ok(r) => r,
+        Err(ref err) => return err.to_atom(),
+    };
+    match rng.crypto_bytes(n) {
+        Ok(bytes) => c.heap.alloc_bytes(&bytes).unwrap_or_else(|e| error_atom(&e)),
+        Err(ref err) => err.to_atom(),
+    }
+}
+
+/// Probes OS cryptographic entropy health via [`crate::random::Random::system`].
+/// Returns `0` (`Healthy`), `1` (`Degraded`), or `2` (`Failed`).
+#[expect(unsafe_code, reason = "C-ABI entropy health probe entrypoint")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zed_rt_random_entropy_health() -> i64 {
+    match crate::random::Random::system() {
+        Ok(rng) => match rng.health() {
+            crate::random::EntropyHealth::Healthy => 0,
+            crate::random::EntropyHealth::Degraded => 1,
+            crate::random::EntropyHealth::Failed => 2,
+        },
+        Err(_) => 2,
     }
 }
 }

@@ -201,10 +201,11 @@ impl ResidualRewriter<'_> {
             let (new_nid, new_out) = self.latch(res, (NodeId(0), ValueId(0)));
             self.record_node_outs(nid, new_nid, old_outs, &[new_out]);
         }
-        if let Some(pvid) = src_pvid
-            && let Some(&cref) = self.val_consts.get(&pvid)
-        {
-            self.val_consts.insert(old_outs[0], cref);
+        if let Some(pvid) = src_pvid {
+            if let Some(&cref) = self.val_consts.get(&pvid) {
+                self.val_consts.insert(old_outs[0], cref);
+            }
+            self.const_agg.propagate_param(old_outs[0], pvid);
         }
     }
 
@@ -223,6 +224,14 @@ impl ResidualRewriter<'_> {
         span: Span,
     ) {
         if !old_outs.is_empty()
+            && let Some(cval) = self.const_agg.try_fold_proj(op, old_ins)
+            && self.budget.tick()
+            && self.budget.charge_val(&cval)
+        {
+            self.emit_folded_const(dst_region, nid, old_outs, cval, span);
+            return;
+        }
+        if !old_outs.is_empty()
             && old_ins.iter().all(|v| self.val_consts.contains_key(v))
             && self.budget.tick()
             && let Some(cval) = eval_zir_prim_const(
@@ -235,6 +244,17 @@ impl ResidualRewriter<'_> {
         {
             self.emit_folded_const(dst_region, nid, old_outs, cval, span);
             return;
+        }
+        if !old_outs.is_empty() && matches!(op, PrimOp::RecordMake | PrimOp::TupleMake) {
+            let src = self.src;
+            let val_consts = &self.val_consts;
+            let side_table = &self.side_table;
+            self.const_agg.record_prim(op, old_ins, old_outs, |v| {
+                val_consts
+                    .get(&v)
+                    .copied()
+                    .and_then(|cref| lookup_const_ref(src, side_table, cref))
+            });
         }
         let new_ins = self.map_vals(old_ins);
         let res = self
@@ -310,6 +330,11 @@ impl ResidualRewriter<'_> {
             .emit_apply(dst_region, new_target, &new_ins, out_facts, span);
         let (new_nid, outs) = self.latch(res, (NodeId(0), Vec::new()));
         self.record_node_outs(nid, new_nid, old_outs, &outs);
+        if let ApplyTarget::Direct(old_fid) = target
+            && old_ins.is_empty()
+        {
+            self.const_agg.record_zero_arg_apply(old_fid, old_outs);
+        }
     }
 
     fn emit_folded_const(

@@ -46,7 +46,8 @@ fn emit_zir_select_int(
     ctx.emit_gamma(r, cond, &[], &[br_f, br_t], ret_fact, span)
 }
 
-/// Lowers prelude `trunc`/`floor`/`ceil` (`f64 -> int`) into scalar ZIR.
+/// Lowers prelude `trunc`/`floor`/`ceil` (`f64 -> int`) and `S0` target
+/// platform queries (`target_os()` / `target_isa()`) into scalar ZIR.
 pub(crate) fn try_emit_zir_math_round(
     ctx: &mut ZirLowerer<'_>,
     name: &str,
@@ -54,6 +55,15 @@ pub(crate) fn try_emit_zir_math_round(
     ret_fact: &EdgeFact,
     span: Span,
 ) -> Option<ValueId> {
+    if args.is_empty() && matches!(name, "target_os" | "target_isa") {
+        let atom_name = if name == "target_os" {
+            ctx.typed.target_platform.os_atom_name()
+        } else {
+            ctx.typed.target_platform.isa_atom_name()
+        };
+        let sym = ctx.interner.get(atom_name)?;
+        return Some(ctx.emit_const(ctx.cur_region, ConstVal::Atom(sym), ret_fact.clone(), span));
+    }
     let op = classify_math_round(name)?;
     let &[x] = args else {
         return None;
@@ -103,13 +113,23 @@ fn kif(
     )
 }
 
-/// Lowers prelude `trunc`/`floor`/`ceil` (`f64 -> int`) into `zed-kernel`.
+/// Lowers prelude `trunc`/`floor`/`ceil` (`f64 -> int`) and `S0` target
+/// platform queries (`target_os()` / `target_isa()`) into `zed-kernel`.
 pub(crate) fn try_emit_kernel_math_round(
     ctx: &mut KernelLowerer<'_>,
     name: &str,
     args: &[TermId],
     span: Span,
 ) -> Option<TermId> {
+    if args.is_empty() && matches!(name, "target_os" | "target_isa") {
+        let atom_name = if name == "target_os" {
+            ctx.typed.target_platform.os_atom_name()
+        } else {
+            ctx.typed.target_platform.isa_atom_name()
+        };
+        let sym = ctx.interner.get(atom_name)?;
+        return Some(ctx.arena.alloc_spanned(Term::Lit(Value::atom(sym)), span));
+    }
     let op = classify_math_round(name)?;
     let &[x_arg] = args else {
         return None;

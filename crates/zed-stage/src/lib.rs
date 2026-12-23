@@ -39,6 +39,7 @@ mod rec_effects_cert;
 mod rec_effects_proof;
 mod rec_effects_pub;
 pub mod residual;
+mod residual_const_agg;
 mod residual_fold;
 mod residual_nodes;
 mod residual_regions;
@@ -48,6 +49,7 @@ pub mod rt_compile;
 pub mod spec;
 pub mod spec_dedup;
 mod stage_guard;
+mod target_compile;
 pub mod target_spec;
 pub mod tree_shake;
 mod unit_env;
@@ -113,6 +115,9 @@ pub use pe_barrier::walk_wto_scc_members;
 pub use pe_barrier::{CheckOutcome, DagExecutor, PeBarrierScheduler, PeOutcome, ScheduleMetrics};
 pub use pipeline::check_only::compile_unit_for_check;
 pub use pipeline::{PostCheckHook, compile_unit_interleaved};
+pub use target_compile::{
+    compile_unit_interleaved_for_target, compile_unit_interleaved_with_taint_target_and_hook,
+};
 
 /// [`compile_unit_interleaved_with_mode`] invoking `post_check_hook`
 /// immediately after frontend contract checks and before ZIR elaboration.
@@ -125,25 +130,16 @@ pub fn compile_unit_interleaved_with_mode_and_hook(
     mode: zed_syntax::SyntaxMode,
     post_check_hook: PostCheckHook<'_>,
 ) -> Result<StagedUnit, StageError> {
-    let prof = zed_ds::PhaseProfiler::from_env();
-    let start = intrinsic_cfg.trusted_prelude_start;
-    let parsed = {
-        let _g = prof.phase("stage.parse_linked");
-        zed_syntax::parse_module_with_prelude(file, source, interner, mode, start)
-    };
-    let resolved = {
-        let _g = prof.phase("stage.resolve_linked");
-        let prelude = zed_check::standard_prelude_with_collections(interner);
-        zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude)
-    };
-    pipeline::compile_parsed_unit_with_intrinsics(
-        parsed,
-        resolved,
-        Some(source),
-        (intrinsic_cfg, limits, true),
+    compile_unit_interleaved_with_taint_target_and_hook(
+        file,
+        source,
+        intrinsic_cfg,
         interner,
-        Some(post_check_hook),
+        limits,
+        mode,
         None,
+        zed_zir::TargetPlatform::host(),
+        Some(post_check_hook),
     )
 }
 
@@ -163,25 +159,16 @@ pub fn compile_unit_interleaved_with_taint_and_hook(
     taint_cfg: Option<&zed_check::taint::TaintConfig>,
     post_check_hook: PostCheckHook<'_>,
 ) -> Result<StagedUnit, StageError> {
-    let prof = zed_ds::PhaseProfiler::from_env();
-    let start = intrinsic_cfg.trusted_prelude_start;
-    let parsed = {
-        let _g = prof.phase("stage.parse_linked");
-        zed_syntax::parse_module_with_prelude(file, source, interner, mode, start)
-    };
-    let resolved = {
-        let _g = prof.phase("stage.resolve_linked");
-        let prelude = zed_check::standard_prelude_with_collections(interner);
-        zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, interner, &prelude)
-    };
-    pipeline::compile_parsed_unit_with_intrinsics(
-        parsed,
-        resolved,
-        Some(source),
-        (intrinsic_cfg, limits, true),
+    compile_unit_interleaved_with_taint_target_and_hook(
+        file,
+        source,
+        intrinsic_cfg,
         interner,
-        Some(post_check_hook),
+        limits,
+        mode,
         taint_cfg,
+        zed_zir::TargetPlatform::host(),
+        Some(post_check_hook),
     )
 }
 

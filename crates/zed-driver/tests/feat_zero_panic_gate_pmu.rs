@@ -6,13 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
-use std::error::Error;
-use std::fs;
-use std::hint::black_box;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{cell::RefCell, error::Error, fs, hint::black_box, process::Command};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
@@ -29,6 +25,11 @@ use zed_driver::{
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext};
 
+mod hygiene_docs {
+    pub(crate) fn is_banned_brand_token(w: &str) -> bool {
+        w == concat!("zed", "lang")
+    }
+}
 #[path = "../../xtask/src/zero_panic_gate.rs"]
 mod rust_gate;
 

@@ -15,6 +15,7 @@ use zed_zir::{
 };
 
 use crate::residual::{StageTag, folded_const_edge_fact};
+use crate::residual_const_agg::{ResidualConstAgg, prune_dead_const_agg_producers};
 use crate::residual_fold::{FoldCache, ResidualBudget, compute_pure_funcs};
 use crate::residual_regions::StructuredFinish;
 use crate::residual_topo::{find_region_return_span, param_specs_for};
@@ -63,22 +64,13 @@ pub(crate) struct ResidualRewriter<'a> {
     pub(crate) node_map: Vec<Option<NodeId>>,
     pub(crate) branch_truth: FastHashMap<ValueId, bool>,
     pub(crate) val_consts: FastHashMap<ValueId, ConstRef>,
+    pub(crate) const_agg: ResidualConstAgg,
     pub(crate) side_table: DenseMap<ValueId, StageTag>,
     pub(crate) folded_values: usize,
     pub(crate) pruned_branches: usize,
     pub(crate) cur_func_cryptosafe: bool,
     pub(crate) stack: Vec<WorkItem>,
     pub(crate) first_err: Option<ZirError>,
-}
-
-#[cfg(test)]
-pub(crate) fn rewrite_residual_module(
-    pre_spec: &ZirModule,
-    settled_fn_consts: &FastHashMap<FuncId, ConstVal>,
-    interner: &Interner,
-    budget: ResidualBudget,
-) -> Result<RewriteOutput, ZirError> {
-    rewrite_residual_module_with_impure(pre_spec, settled_fn_consts, &[], interner, budget)
 }
 
 pub(crate) fn rewrite_residual_module_with_impure(
@@ -92,11 +84,13 @@ pub(crate) fn rewrite_residual_module_with_impure(
     for (vid, _) in pre_spec.values.iter_enumerated() {
         let _ = side_table.insert(vid, StageTag::Dynamic);
     }
+    let func_is_pure = compute_pure_funcs(pre_spec, interner, extra_impure);
+    let const_agg = ResidualConstAgg::pre_scan_zero_arg_funcs(pre_spec, &func_is_pure);
     let mut rw = ResidualRewriter {
         src: pre_spec,
         settled_fn_consts,
         interner,
-        func_is_pure: compute_pure_funcs(pre_spec, interner, extra_impure),
+        func_is_pure,
         fold_cache: FoldCache::new(pre_spec),
         budget,
         builder: ModuleBuilder::new(),
@@ -106,6 +100,7 @@ pub(crate) fn rewrite_residual_module_with_impure(
         node_map: vec![None; pre_spec.nodes.len()],
         branch_truth: FastHashMap::default(),
         val_consts: FastHashMap::default(),
+        const_agg,
         side_table,
         folded_values: 0,
         pruned_branches: 0,
@@ -125,6 +120,13 @@ pub(crate) fn rewrite_residual_module_with_impure(
     }
     let mut module = rw.builder.finish();
     module.stream_plans = pre_spec.stream_plans.clone();
+    let const_agg_fids: zed_hash::FastHashSet<FuncId> = pre_spec
+        .funcs
+        .iter_enumerated()
+        .filter(|&(old_f, _)| rw.const_agg.is_const_agg_func(old_f))
+        .map(|(old_f, _)| rw.func_map[old_f.index()])
+        .collect();
+    prune_dead_const_agg_producers(&mut module, &const_agg_fids);
     Ok(RewriteOutput {
         module,
         side_table: rw.side_table,
@@ -482,13 +484,13 @@ mod tests {
             f.body = RegionId(99);
         }
         let budget = ResidualBudget::new(StageLimits::default());
-        let r1 = rewrite_residual_module(&bad_reg, &empty, &interner, budget);
+        let r1 = rewrite_residual_module_with_impure(&bad_reg, &empty, &[], &interner, budget);
         assert!(matches!(r1, Err(ZirError::RegionOutOfBounds { .. })));
         let mut bad_node = base;
         if let Some(reg) = bad_node.regions.get_mut(body) {
             reg.nodes.push(NodeId(99));
         }
-        let r2 = rewrite_residual_module(&bad_node, &empty, &interner, budget);
+        let r2 = rewrite_residual_module_with_impure(&bad_node, &empty, &[], &interner, budget);
         assert!(matches!(r2, Err(ZirError::NodeOutOfBounds { .. })));
     }
 }

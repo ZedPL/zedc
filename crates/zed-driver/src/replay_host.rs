@@ -102,6 +102,10 @@ macro_rules! forward_rt_port_methods {
             let r = self.inner.clock_now();
             self.$wrap(r)
         }
+        fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+            let r = self.inner.monotonic_ns_fast();
+            self.$wrap(r)
+        }
         fn monotonic_ns_unchecked(&self) -> u64 {
             self.inner.monotonic_ns_unchecked()
         }
@@ -333,6 +337,9 @@ impl RtPortHost for CapturingPortHost {
     }
     fn clock_now(&mut self) -> Result<ClockReading, PortError> {
         self.inner.clock_now()
+    }
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.inner.monotonic_ns_fast()
     }
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.inner.monotonic_ns_unchecked()

@@ -448,12 +448,8 @@ main(x: int) -> int = choose(true, x);
             &zed_resolve::PreludeConfig::default(),
         );
         let mut env = zed_check::TypeEnv::new(&resolved, &mut interner);
-        let empty_pure = PureFnTable::default();
-        let mut active_pure = PureFnTable::default();
-        let def_to_decl = zed_hash::FastHashMap::default();
-        let arm_parent_if = zed_hash::FastHashMap::default();
-        let if_join_nodes = zed_hash::FastHashMap::default();
-        let guard_prune = zed_hash::FastHashMap::default();
+        let (empty_pure, mut active_pure) = (PureFnTable::default(), PureFnTable::default());
+        let (def_to_decl, arm_parent_if, if_join_nodes, guard_prune) = Default::default();
         let mut exec = InterleavedExecutor {
             inputs: zed_check::CheckInputs {
                 ast: &parsed.arena,
@@ -476,6 +472,7 @@ main(x: int) -> int = choose(true, x);
             pruned_if_arms: zed_hash::FastHashMap::default(),
             pruned_dead_exprs: Vec::new(),
             limits: StageLimits::default(),
+            target_platform: zed_zir::TargetPlatform::host(),
             pe_cache: crate::eval_r1::PeCache::default(),
             limit_error: None,
             deferred_limit_errors: Vec::new(),

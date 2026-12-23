@@ -443,6 +443,7 @@ impl InterleavedExecutor<'_> {
             &self.known,
             self.active_pure_fns,
             self.limits,
+            self.target_platform,
             &mut self.pe_cache,
             expr,
         )

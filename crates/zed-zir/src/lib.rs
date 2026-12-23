@@ -215,6 +215,8 @@ mod stream_ir_hash;
 mod stream_ir_hash_scc;
 mod stream_ir_ops;
 mod stream_ir_validate;
+/// Compile-time target platform descriptors (`TargetPlatform`, `PlatformOs`, `PlatformIsa`).
+pub mod target_platform;
 /// Canonical RVSDG `Theta`-loop plans, validation, α-invariant hashing, binary codec, lowering, and parity evaluation (`R4-01a/gen-zir`).
 pub mod theta;
 mod theta_codec;
@@ -427,6 +429,7 @@ pub use stream_ir::{
     preserves_key_uniqueness, remap_stage_inputs, stage_inputs, stage_use_counts,
     validate_stream_plan,
 };
+pub use target_platform::{PlatformIsa, PlatformOs, TargetPlatform};
 pub use theta::{
     THETA_CODEC_MAGIC, THETA_CODEC_VERSION, THETA_LOWER_HASH_TAG, THETA_PLAN_HASH_TAG,
     ThetaBreakTrigger, ThetaCheckpointSlot, ThetaError, ThetaEvalInput, ThetaEvalResult,
@@ -437,8 +440,8 @@ pub use theta::{
     eval_theta_plan_ref, lower_theta_plan_to_zir, validate_theta_plan,
 };
 pub use tree_shake::{
-    TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, tree_shake_module,
-    tree_shake_module_with_interner, tree_shake_with_rc,
+    TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, module_needs_tree_shake,
+    tree_shake_module, tree_shake_module_with_interner, tree_shake_with_rc,
 };
 pub use type_test::{
     TYPE_TEST_SPEC_MAGIC, TypeTestCarrier, TypeTestNode, TypeTestSpec, decode_type_test_spec_value,

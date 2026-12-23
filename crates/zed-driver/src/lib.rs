@@ -85,6 +85,7 @@ pub mod rpc_split;
 pub mod rpc_split_wire;
 pub mod rt_compile_jit;
 pub mod skills;
+mod target_pipeline;
 pub mod test_runner;
 pub mod unit_link;
 mod unit_link_map;
@@ -239,9 +240,11 @@ pub use pin_ops::{
 pub use pin_workflow::pin_workspace;
 pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
-    RunOutput, build_aot, build_aot_consuming, compile_source_with_mode_and_taint, emit_aot_object,
-    emit_aot_object_consuming, format_source, format_source_with_mode, link_aot_object, replay_jit,
-    replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
+    RunOutput, build_aot, build_aot_consuming, compile_source_for_target,
+    compile_source_for_triple, compile_source_with_mode_and_taint,
+    compile_source_with_mode_taint_and_target, emit_aot_object, emit_aot_object_consuming,
+    format_source, format_source_with_mode, link_aot_object, replay_jit, replay_zir, run_jit,
+    run_jit_recorded, run_zir_jit, run_zir_recorded,
 };
 pub use zed_codegen::mlir::{
     MlirCompileConfig, MlirLlvmToolPlan, MlirPgoMode, compile_mlir_with_config, mlir_llvm_tool_plan,
@@ -306,6 +309,7 @@ pub use skills::{
     ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
     extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,
 };
+pub use target_pipeline::compile_workspace_file_for_target;
 pub use test_runner::{
     TestCaseOutcome, TestSuiteReport, run_tests_file, run_tests_file_with_mode, run_tests_source,
     run_tests_source_with_mode,

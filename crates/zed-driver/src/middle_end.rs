@@ -420,6 +420,7 @@ fn optimize_residual_owned(
         }
         Vec::new()
     };
+    let _ = zed_stage::tree_shake::prune_unreachable_consts(&mut opt);
     let prof = zed_ds::PhaseProfiler::from_env();
     let unlocks = {
         let _g = prof.phase("me.compute_proof_unlocks");

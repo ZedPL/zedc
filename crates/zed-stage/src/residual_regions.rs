@@ -261,6 +261,7 @@ impl ResidualRewriter<'_> {
                 if let Some(&cref) = self.val_consts.get(&of) {
                     self.val_consts.insert(tp, cref);
                 }
+                self.const_agg.propagate_param(tp, of);
             }
         }
         let parent = std::mem::replace(rw, empty_region_work());
@@ -474,11 +475,11 @@ impl ResidualRewriter<'_> {
         let (new_rid, new_params) = self.latch(res, (RegionId(0), Vec::new()));
         for (idx, (&old_p, &new_p)) in old_reg.params.iter().zip(new_params.iter()).enumerate() {
             self.val_map[old_p.index()] = Some(new_p);
-            if propagate_fwd_consts
-                && let Some(&of) = fwd_consts.get(idx)
-                && let Some(&cref) = self.val_consts.get(&of)
-            {
-                self.val_consts.insert(old_p, cref);
+            if propagate_fwd_consts && let Some(&of) = fwd_consts.get(idx) {
+                if let Some(&cref) = self.val_consts.get(&of) {
+                    self.val_consts.insert(old_p, cref);
+                }
+                self.const_agg.propagate_param(old_p, of);
             }
         }
         new_rid

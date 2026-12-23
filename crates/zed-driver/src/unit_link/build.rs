@@ -15,9 +15,7 @@ use zed_span::{FileId, SourceMap};
 use zed_stage::{compile_unit_for_check, compile_unit_for_kernel_cover};
 use zed_syntax::SyntaxMode;
 
-use super::{
-    CompiledWorkspace, link_workspace_to_source_mapped, try_single_file_fast_path, ws_uses_prelude,
-};
+use super::{CompiledWorkspace, link_workspace_to_source_mapped, ws_uses_prelude};
 use crate::DriverError;
 use crate::diag_bridge::collect_unit_diagnostics;
 use crate::middle_end::{MiddleEndLevel, MiddleEndReport};
@@ -59,7 +57,14 @@ pub fn compile_workspace_for_build(
     let prof = zed_ds::PhaseProfiler::from_env();
     let _t_total = prof.phase("build.compile_workspace_for_build");
     let empty = BTreeMap::new();
-    if let Some(cw) = try_single_file_fast_path(entry_file, &config, &empty, cfg, false)? {
+    if let Some(cw) = crate::target_pipeline::try_single_file_fast_path_for_target(
+        entry_file,
+        &config,
+        &empty,
+        cfg,
+        false,
+        zed_zir::TargetPlatform::host(),
+    )? {
         let policy = crate::derive_workspace_runtime_policy(&cw);
         return Ok((cw, policy));
     }

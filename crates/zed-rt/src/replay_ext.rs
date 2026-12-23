@@ -267,6 +267,10 @@ impl RtPortHost for ReplayHost {
         Err(self.latch_mismatch(idx, detail))
     }
 
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.clock_now().map(|r| r.monotonic_ns)
+    }
+
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.monotonic_ns_snapshot()
     }

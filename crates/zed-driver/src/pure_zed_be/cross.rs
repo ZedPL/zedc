@@ -320,7 +320,9 @@ pub(crate) fn compile_cross_workspace(
         .map(|aug| stage_s0_workspace(entry_file, &aug))
         .transpose()?;
     let target_file = staged.as_ref().map_or(entry_file, |(_, p)| p.as_path());
-    let ws = compile_workspace_file(target_file, cfg)?;
+    let platform = zed_zir::TargetPlatform::from_triple(config.triple.as_str())
+        .unwrap_or_else(zed_zir::TargetPlatform::host);
+    let ws = crate::target_pipeline::compile_workspace_file_for_target(target_file, cfg, platform)?;
     let bad_n = if ws.has_errors() {
         ws.diagnostics.error_count()
     } else if config.deny_warnings {

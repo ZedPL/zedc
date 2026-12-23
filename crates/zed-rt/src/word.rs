@@ -123,6 +123,12 @@ pub mod builtin_atom {
     /// Hardware PMU counter was kernel-multiplexed
     /// (`time_running == 0 || time_running != time_enabled`, `#pmuMultiplexed`).
     pub const PMU_MULTIPLEXED: u32 = 40;
+    /// Cryptographic randomness requested from a non-cryptographic seeded PRNG (`#nonCryptoRng`).
+    pub const NON_CRYPTO_RNG: u32 = 41;
+    /// Insufficient cryptographic entropy or exhausted reseed budget (`#insufficientEntropy`).
+    pub const INSUFFICIENT_ENTROPY: u32 = 42;
+    /// Continuous NIST SP 800-90B entropy health test (`RCT`/`APT`) failed (`#entropyHealthFailed`).
+    pub const ENTROPY_HEALTH_FAILED: u32 = 43;
 }
 
 /// C-ABI 16-byte tagged value word passed between generated native code and `zed-rt`.

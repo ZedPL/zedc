@@ -132,7 +132,7 @@ fn decl_has_pe_barrier_annot(ast: &AstArena, interner: &Interner, mut decl_id: D
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal evaluation entry threads AST, resolution, interner, root expr, known consts, pure table, limits, and optional call memo"
+    reason = "internal evaluation entry threads AST, resolution, interner, root expr, known consts, pure table, limits, target platform, and optional call memo"
 )]
 pub(crate) fn eval_r1_expr_inner(
     ast: &AstArena,
@@ -142,6 +142,7 @@ pub(crate) fn eval_r1_expr_inner(
     known_consts: &FastHashMap<DefId, ConstVal>,
     pure_fns: &PureFnTable,
     limits: StageLimits,
+    target_platform: zed_zir::TargetPlatform,
     mut memo: Option<&mut CallMemo<'_>>,
 ) -> PeEvalOutcome {
     let mut budget = EvalBudget::new(limits);
@@ -153,6 +154,7 @@ pub(crate) fn eval_r1_expr_inner(
         atoms: builtin_atoms_from_ref(interner),
         known_consts,
         pure_fns,
+        target_platform,
     };
     match eval_expr_iter(&ctx, root, &mut scopes, &mut budget, &mut memo) {
         Ok(val) => PeEvalOutcome::Evaluated(val),
@@ -167,6 +169,7 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) atoms: BuiltinAtoms,
     pub(crate) known_consts: &'a FastHashMap<DefId, ConstVal>,
     pub(crate) pure_fns: &'a PureFnTable,
+    pub(crate) target_platform: zed_zir::TargetPlatform,
 }
 
 pub(crate) enum EvalStep {
@@ -323,6 +326,19 @@ pub(crate) fn try_eval_prelude_call(
     let name = ctx.interner.resolve(info.name)?;
     if ast_args.iter().any(|a| a.label.is_some()) {
         return Some(Err(ResidualReason::NonStaticOperand));
+    }
+    if args.is_empty() && matches!(name, "target_os" | "target_isa") {
+        let atom_name = if name == "target_os" {
+            ctx.target_platform.os_atom_name()
+        } else {
+            ctx.target_platform.isa_atom_name()
+        };
+        let res = ctx
+            .interner
+            .get(atom_name)
+            .ok_or(ResidualReason::RuntimeFailure)
+            .and_then(|sym| push_val(ConstVal::Atom(sym), vals, budget));
+        return Some(res);
     }
     let lim = budget.remaining_kernel_limits();
     let out = match crate::eval_r1_kernel::eval_prelude_metered(

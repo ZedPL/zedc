@@ -75,6 +75,15 @@ pub trait RtPortHost {
     /// Reads wall-clock and monotonic timestamps.
     fn clock_now(&mut self) -> Result<ClockReading, PortError>;
 
+    /// Low-overhead nanosecond monotonic timer fast path.
+    ///
+    /// Checks `caps().clock` and reads ONLY the monotonic clock without paying
+    /// a `SystemTime::now()` wall-clock read or heap allocation on OS hosts.
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.caps().check_clock()?;
+        Ok(self.monotonic_ns_unchecked())
+    }
+
     /// Returns monotonic elapsed nanoseconds for internal [`crate::MainLimits`]
     /// wall-clock enforcement without exposing user-visible clock reads.
     fn monotonic_ns_unchecked(&self) -> u64;
@@ -395,6 +404,16 @@ impl RtPortHost for MemoryPortHost {
             wall_ns: self.wall_ns,
             monotonic_ns: self.monotonic_ns,
         })
+    }
+
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.caps.check_clock()?;
+        if self.clock_ticked {
+            self.advance_clock(self.clock_step_ns);
+        } else {
+            self.clock_ticked = true;
+        }
+        Ok(self.monotonic_ns)
     }
 
     fn monotonic_ns_unchecked(&self) -> u64 {

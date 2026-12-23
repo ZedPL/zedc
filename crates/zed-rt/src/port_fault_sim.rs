@@ -410,6 +410,9 @@ impl RtPortHost for FaultSimPortHost {
             monotonic_ns: self.monotonic_ns,
         })
     }
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.clock_now().map(|r| r.monotonic_ns)
+    }
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.monotonic_ns
     }
@@ -472,10 +475,9 @@ where
                 }
             }
         }
-        if !reduced {
-            if n >= cur.len() {
-                break;
-            }
+        if !reduced && n >= cur.len() {
+            break;
+        } else if !reduced {
             gran = (n * 2).min(cur.len());
         }
     }

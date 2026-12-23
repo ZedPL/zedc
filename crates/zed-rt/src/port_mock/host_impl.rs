@@ -128,6 +128,10 @@ impl RtPortHost for MockPortHost {
         Ok(self.clock.reading())
     }
 
+    fn monotonic_ns_fast(&mut self) -> Result<u64, PortError> {
+        self.clock_now().map(|r| r.monotonic_ns)
+    }
+
     fn monotonic_ns_unchecked(&self) -> u64 {
         self.clock.now_monotonic_ns()
     }

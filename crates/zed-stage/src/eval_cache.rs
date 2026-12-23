@@ -242,10 +242,19 @@ use_g = g();
         let mut known = KnownFacts::new();
         let mut active = PureFnTable::default();
         let default_lim = StageLimits::default();
+        let host_plat = zed_zir::TargetPlatform::host();
 
         // 1. Before `g` is active: Impure
         assert_eq!(
-            eval_cached_expr(&inputs, &known, &active, default_lim, &mut cache, use_expr),
+            eval_cached_expr(
+                &inputs,
+                &known,
+                &active,
+                default_lim,
+                host_plat,
+                &mut cache,
+                use_expr
+            ),
             PeEvalOutcome::Residualized {
                 reason: ResidualReason::Impure
             }
@@ -254,7 +263,15 @@ use_g = g();
         // 2. Activate `g` while transitive `k` is still unsettled: NonStaticOperand (no stale hit)
         active.register_decl(&parsed.arena, &resolved, parsed.top_decls[1]);
         assert_eq!(
-            eval_cached_expr(&inputs, &known, &active, default_lim, &mut cache, use_expr),
+            eval_cached_expr(
+                &inputs,
+                &known,
+                &active,
+                default_lim,
+                host_plat,
+                &mut cache,
+                use_expr
+            ),
             PeEvalOutcome::Residualized {
                 reason: ResidualReason::NonStaticOperand
             }
@@ -267,7 +284,9 @@ use_g = g();
             ..default_lim
         };
         assert_eq!(
-            eval_cached_expr(&inputs, &known, &active, tight, &mut cache, use_expr),
+            eval_cached_expr(
+                &inputs, &known, &active, tight, host_plat, &mut cache, use_expr
+            ),
             PeEvalOutcome::Residualized {
                 reason: ResidualReason::WorkLimitExceeded
             }
@@ -275,13 +294,29 @@ use_g = g();
 
         // 4. Same expr with relaxed limits -> Evaluated(42) (tight failure must not poison!)
         assert_eq!(
-            eval_cached_expr(&inputs, &known, &active, default_lim, &mut cache, use_expr),
+            eval_cached_expr(
+                &inputs,
+                &known,
+                &active,
+                default_lim,
+                host_plat,
+                &mut cache,
+                use_expr
+            ),
             PeEvalOutcome::Evaluated(ConstVal::Int(Int::from(42)))
         );
         // 5. Repeat identical query -> genuine cache hit
         let hits_before = cache.hits;
         assert_eq!(
-            eval_cached_expr(&inputs, &known, &active, default_lim, &mut cache, use_expr),
+            eval_cached_expr(
+                &inputs,
+                &known,
+                &active,
+                default_lim,
+                host_plat,
+                &mut cache,
+                use_expr
+            ),
             PeEvalOutcome::Evaluated(ConstVal::Int(Int::from(42)))
         );
         assert_eq!(cache.hits, hits_before + 1);

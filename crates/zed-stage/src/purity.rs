@@ -172,7 +172,7 @@ fn is_pure_prelude_def(resolved: &ResolvedUnit, interner: &Interner, def_id: Def
         matches!(info.kind, DefKind::Prelude { is_func: true })
             && matches!(
                 interner.resolve(info.name),
-                Some("abs" | "min" | "max" | "len" | "Utf8String")
+                Some("abs" | "min" | "max" | "len" | "Utf8String" | "target_os" | "target_isa")
             )
     })
 }
