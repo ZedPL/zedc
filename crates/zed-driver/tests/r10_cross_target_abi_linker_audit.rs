@@ -336,7 +336,7 @@ main() -> int {
 #[test]
 fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wasi() -> TestRes {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wf = fs::read_to_string(root.join(".github/workflows/release-v0.0.1.yml"))?;
+    let wf = fs::read_to_string(root.join(".github/workflows/release.yml"))?;
     for bin in ["\"$BIN\"", "\"$HOST_ZEDC\""] {
         assert!(wf.contains(&format!(
             "{bin} check --deny-warnings --dot-assign \"$suite\""

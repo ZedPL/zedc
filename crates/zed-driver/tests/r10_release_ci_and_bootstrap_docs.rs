@@ -1,4 +1,4 @@
-//! Static CI & documentation integrity tests for `.github/workflows/release-v0.0.1.yml`,
+//! Static CI & documentation integrity tests for `.github/workflows/release.yml`,
 //! `docs/BOOTSTRAPPING.md`, and `docs/RELEASE_NOTES_v0.0.1.md`, plus fail-closed
 //! negative controls.
 
@@ -64,7 +64,7 @@ fn check_external_yaml_parser_if_installed(workflow_path: &Path) -> CheckRes {
 #[test]
 fn t01_release_workflow_yaml_and_seven_target_contract() -> CheckRes {
     let channel = pinned_rust_channel()?;
-    let rel = ".github/workflows/release-v0.0.1.yml";
+    let rel = ".github/workflows/release.yml";
     let yaml = read_repo_file(rel)?;
     validate_release_workflow(&yaml, &channel)?;
     check_external_yaml_parser_if_installed(&repo_root()?.join(rel))?;
@@ -174,7 +174,10 @@ fn t04_docs_readme_links_canonical_github_wiki_and_no_duplicate_docs_wiki() -> C
 #[test]
 fn t03_workflow_and_doc_validators_reject_defects_fail_closed() -> CheckRes {
     let channel = pinned_rust_channel()?;
-    let good_yaml = read_repo_file(".github/workflows/release-v0.0.1.yml")?;
+    let good_yaml = read_repo_file(".github/workflows/release.yml")?;
+
+    // The unmodified workflow must pass, or the negative controls below prove nothing.
+    validate_release_workflow(&good_yaml, &channel)?;
 
     // Workflow negative controls: every defect MUST fail closed.
     assert!(validate_workflow_yaml_structure("name: x\n\tbad: 1\n").is_err());
@@ -197,12 +200,12 @@ fn t03_workflow_and_doc_validators_reject_defects_fail_closed() -> CheckRes {
     let missing_part10 =
         good_yaml.replacen("zed/tests/selfhost_suite_part10", "zed/tests/removed", 1);
     assert!(validate_release_workflow(&missing_part10, &channel).is_err());
-    let missing_wasi_part9 =
-        good_yaml.replace("zed/tests/selfhost_suite_part9", "zed/tests/removed");
-    assert!(validate_release_workflow(&missing_wasi_part9, &channel).is_err());
-    let missing_bench =
-        good_yaml.replace("zed/tests/selfhost_bench_suite/b0[1-8]_*.zed", "removed");
+    let missing_bench = good_yaml.replace("zed/tests/selfhost_bench_suite", "removed");
     assert!(validate_release_workflow(&missing_bench, &channel).is_err());
+    let missing_arch = good_yaml.replace("zed/lib/arch/arch_test.zed", "removed");
+    assert!(validate_release_workflow(&missing_arch, &channel).is_err());
+    let missing_wasi_run = good_yaml.replace("wasmtime run \"dist/out/", "echo \"dist/out/");
+    assert!(validate_release_workflow(&missing_wasi_run, &channel).is_err());
 
     // Doc hygiene negative controls: every hygiene violation MUST fail closed.
     let too_long = "clean line\n".repeat(MAX_DOC_LINES + 1);

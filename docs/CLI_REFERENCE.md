@@ -842,5 +842,5 @@ zedc opt-audit --max-fallbacks 0 --strict --json
 
 The 3-binary **`zedpl`** suite (`zedc`, `zedi`, `zedsh`) ships across 7 release targets and automated multi-channel publishers (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
 
-- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin`):** CI publishes prebuilt `.pkg.tar.zst` packages (`x86_64` and `aarch64`) and a direct `pacman` repository (`zedpl.db.tar.gz` at `https://zedpl.org/arch/$arch`) plus an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe (providing `zedpl`, `zedc`, `zedi`, and `zedsh`).
+- **Channel 9 — Omarchy & Arch Linux (`zedpl-bin`):** CI publishes prebuilt `.pkg.tar.zst` packages (`x86_64` and `aarch64`) to GitHub Releases (install a downloaded package with `sudo pacman -U`) plus an `omacom/omarchy-pkgs`-compatible `PKGBUILD`, `zedpl-bin.install`, and `.omarchy/package.json` recipe (providing `zedpl`, `zedc`, `zedi`, and `zedsh`).
 - **Channel 9b — Arch Linux AUR (`zedpl-bin`, deferred):** AUR publication is **deferred** while AUR new-account sign-ups remain closed (the release job auto-skips until `AUR_SSH_PRIVATE_KEY` is configured). Omarchy and Arch Linux users install directly from the Channel 9 `zedpl` `pacman` repository or the release `PKGBUILD` in the meantime.

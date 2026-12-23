@@ -956,7 +956,17 @@ function verifyInspectorUi() {
   assert.ok(!unfoldedHost.innerHTML.includes('class="line-values-box"'), 'setSource must clear stale line value drawers');
 }
 
+// zedpl.org/install.{sh,ps1} are served from docs/site and must match the packaging/ originals.
+function verifyInstallers() {
+  for (const name of ['install.sh', 'install.ps1']) {
+    const served = fs.readFileSync(path.join(siteDir, name), 'utf8');
+    const original = fs.readFileSync(path.resolve(siteDir, '../../packaging', name), 'utf8');
+    assert.equal(served, original, `docs/site/${name} differs from packaging/${name}; copy it across`);
+  }
+}
+
 async function main() {
+  verifyInstallers();
   const siteInfo = verifyTocPagesAndAnchors();
   const dirInfo = verifyDocDirectives(siteInfo);
   const vizInfo = verifyAllVisualizersAndMapTables(siteInfo.pageRecords);

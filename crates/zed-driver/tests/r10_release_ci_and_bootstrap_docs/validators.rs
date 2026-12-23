@@ -1,5 +1,5 @@
 //! Structural YAML workflow validator and Markdown documentation hygiene
-//! checkers for `.github/workflows/release-v0.0.1.yml`, `docs/BOOTSTRAPPING.md`,
+//! checkers for `.github/workflows/release.yml`, `docs/BOOTSTRAPPING.md`,
 //! and `docs/RELEASE_NOTES_v0.0.1.md`.
 
 #![forbid(unsafe_code)]
@@ -343,10 +343,10 @@ fn parse_matrix_entries(yaml: &str) -> Vec<MatrixEntry> {
     entries
 }
 
-/// Validates every release-engineering requirement on `.github/workflows/release-v0.0.1.yml`.
+/// Validates every release-engineering requirement on `.github/workflows/release.yml`.
 pub fn validate_release_workflow(yaml: &str, expected_toolchain: &str) -> CheckRes {
     validate_workflow_yaml_structure(yaml)?;
-    check_common_hygiene("release-v0.0.1.yml", yaml)?;
+    check_common_hygiene("release.yml", yaml)?;
     if yaml.contains("macos-13") {
         return Err("workflow references retired `macos-13` runner; use `macos-15-intel`".into());
     }
@@ -368,11 +368,10 @@ pub fn validate_release_workflow(yaml: &str, expected_toolchain: &str) -> CheckR
         "wasmtime run",
         "SHA256SUMS.txt",
         "sha256sum -c SHA256SUMS.txt",
-        "docs/RELEASE_NOTES_v0.0.1.md",
+        "docs/RELEASE_NOTES_${TAG_NAME}.md",
         "gh release create",
         "--repo ZedPL/zedc",
         "inputs.dry_run != true",
-        "https://github.com/ZedPL/zedc",
         "https://zedpl.org/",
     ] {
         if !yaml.contains(req) {
@@ -409,7 +408,7 @@ pub fn validate_release_workflow(yaml: &str, expected_toolchain: &str) -> CheckR
         .ok_or("missing test --no-cache")?;
     let wasi_pos = yaml.find("wasm-validate").ok_or("missing wasm-validate")?;
     let upload_pos = yaml
-        .find("name: Upload verified release artifact")
+        .find("name: Upload verified target artifacts")
         .ok_or("missing upload artifact step")?;
     if test_pos >= upload_pos || wasi_pos >= upload_pos {
         return Err("self-test and wasm-validate MUST run before uploading artifacts".into());
@@ -426,37 +425,31 @@ fn validate_selfhost_suites_in_jobs(yaml: &str) -> CheckRes {
     let Some((native_part, wasi_part)) = yaml.split_once(split_marker) else {
         return Err("workflow missing WASI validation step marker".into());
     };
+    // The suites run on each native target's own binary. The WASI job's host compiler is the
+    // same x86_64 Linux build, so it validates and executes the wasm artifact instead.
     for &suite in EXPECTED_SELFHOST_SUITES {
-        let needle = format!("{suite} ");
-        let needle_nl = format!(
-            "{suite}
-"
-        );
-        let needle_semi = format!("{suite};");
-        let has_native = native_part.contains(&needle)
-            || native_part.contains(&needle_nl)
-            || native_part.contains(&needle_semi);
-        let has_wasi = wasi_part.contains(&needle)
-            || wasi_part.contains(&needle_nl)
-            || wasi_part.contains(&needle_semi);
-        if !has_native {
+        let listed = [" ", "\n", ";"]
+            .iter()
+            .any(|end| native_part.contains(&format!("{suite}{end}")));
+        if !listed {
             return Err(format!(
                 "native release job missing required suite `{suite}`"
             ));
         }
-        if !has_wasi {
-            return Err(format!("WASI release job missing required suite `{suite}`"));
+    }
+    for req in [
+        "for suite in \"$selfhost_dir\"/*.zed; do",
+        "\"$BIN\" test --no-cache --dot-assign \"$suite\"",
+        "\"$BIN\" test --no-cache --dot-assign zed/lib/arch/arch_test.zed",
+    ] {
+        if !native_part.contains(req) {
+            return Err(format!("native release job missing required step `{req}`"));
         }
     }
-    let bench_glob = "zed/tests/selfhost_bench_suite/b0[1-8]_*.zed";
-    if !native_part.contains(bench_glob) || !wasi_part.contains(bench_glob) {
-        return Err(
-            "both native and WASI jobs must run `selfhost_bench_suite` bench modules".into(),
-        );
-    }
-    let arch_test = "zed/lib/arch/arch_test.zed";
-    if !native_part.contains(arch_test) || !wasi_part.contains(arch_test) {
-        return Err("both native and WASI jobs must run `zed/lib/arch/arch_test.zed`".into());
+    for req in ["wasm-validate \"dist/out/", "wasmtime run \"dist/out/"] {
+        if !wasi_part.contains(req) {
+            return Err(format!("WASI release job missing required step `{req}`"));
+        }
     }
     Ok(())
 }
