@@ -3,21 +3,12 @@
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
 
-import bytes_util.{gi, si};
+import bytes_util.{gi};
 import intern.interner.{interner_resolve_or_empty};
-import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
-import stage1_driver.ir_build_ext.{irb_mark_rc};
-import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
 import stage1_driver.lower_agg.{finish_array_lit, finish_index_access, finish_tuple_lit_em};
-import stage1_driver.lower_rt_coll.{step_display_elems, step_display_push, step_mut_method_done};
-import stage1_driver.lower_box.{
-    box_val_to_word_env,
-    coerce_and_box_word,
-    emit_alloc_words,
-    emit_rt_call,
-    lookup_struct_layout,
-    val_type_of,
-};
+import stage1_driver.lower_display.{step_display_elems, step_display_push};
+import stage1_driver.lower_rt_coll.{step_mut_method_done};
+import stage1_driver.lower_box.{box_val_to_word_env, val_type_of};
 import stage1_driver.lower_builtins_rt.{emit_dyn_call_any};
 import stage1_driver.lower_call.{
     call_fn_sig_pub,
@@ -25,6 +16,7 @@ import stage1_driver.lower_call.{
     finish_field_access_full,
     finish_method_call_full,
 };
+import stage1_driver.lower_clo_infer.{refine_call_closures, refine_method_closures};
 import stage1_driver.lower_closure.{lower_fnref_val};
 import stage1_driver.lower_frames.{
     AggVal,
@@ -32,14 +24,13 @@ import stage1_driver.lower_frames.{
     Emit,
     LowerFrame,
     LowerRo,
-    LowerVal,
     Machine,
     MethodArgsFrame,
     RecFieldsFrame,
-    WithUpdsFrame,
+    TupleElemsFrame,
 };
 import stage1_driver.lower_util.{pop_val};
-import stage1_driver.s1_types.{S1Type, s1_union_members_env};
+import stage1_driver.lower_with.{step_with_base, step_with_push};
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
 /// Invokes synthesized zero-arg constant getter [cfidx] and pushes its result onto [m].
@@ -51,9 +42,8 @@ call_const_fn_getter(ro: LowerRo, m: Machine, cfidx: int) -> Machine | CompileEr
     }
 } else { err_lower("invalid constant getter symbol index") };
 
-/// Advances one call-argument evaluation step for `#callArgs`.
-local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine | CompileErr = if cf.idx
-    >= cf.args.len {
+/// Completes `#callArgs` once all call arguments have been evaluated.
+local step_call_args_done(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine | CompileErr {
     callee_any = if !cf.is_atom_ctor {
         match m.st.env.get(cf.callee_name) { #val(cv, #any) -> cv, _ -> -1 }
     } else { -1 };
@@ -78,13 +68,35 @@ local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine
             cf.in_tail,
         ) {
             #err(e) -> #err(e),
-            cr -> m with {
-                st = m.st with { b = cr.em.b, exts = cr.em.exts, terminated = m.st.terminated || cr.termed },
-                vals = m.vals.push(cr.val),
+            cr -> {
+                // Propagate callee parameter types into any pending closures passed as arguments.
+                pcs2 = refine_call_closures(
+                    ro.arena,
+                    ro.it,
+                    ro.mod_env,
+                    m.st.pending_closures,
+                    cf.callee_name,
+                    cf.is_atom_ctor,
+                    cf.args,
+                    cf.acc_vals,
+                );
+                m with {
+                    st = m.st with {
+                        b = cr.em.b,
+                        exts = cr.em.exts,
+                        pending_closures = pcs2,
+                        terminated = m.st.terminated || cr.termed,
+                    },
+                    vals = m.vals.push(cr.val),
+                }
             },
         }
     }
-} else {
+}
+
+/// Advances one call-argument evaluation step for `#callArgs`.
+local step_call_args_next(ro: LowerRo, m: Machine, cf: CallArgsFrame) -> Machine | CompileErr = if cf.idx
+    >= cf.args.len { step_call_args_done(ro, m, cf) } else {
     match cf.args[cf.idx] {
         #outOfBounds -> err_lower("call arg out of bounds"),
         arg -> match arg.value {
@@ -131,7 +143,22 @@ local step_mcall_args_next(ro: LowerRo, m: Machine, mf: MethodArgsFrame) -> Mach
         mf.acc_vals,
     ) {
         #err(e) -> #err(e),
-        er -> m with { st = m.st with { b = er.em.b, exts = er.em.exts }, vals = m.vals.push(er.val) },
+        er -> {
+            pcs2 = refine_method_closures(
+                ro.arena,
+                ro.it,
+                ro.mod_env,
+                m.st.pending_closures,
+                mf.recv,
+                mf.method,
+                mf.args,
+                mf.acc_vals,
+            );
+            m with {
+                st = m.st with { b = er.em.b, exts = er.em.exts, pending_closures = pcs2 },
+                vals = m.vals.push(er.val),
+            }
+        },
     }
 } else {
     match mf.args[mf.idx] {
@@ -206,164 +233,9 @@ local step_rec_fields_next(ro: LowerRo, m: Machine, rf: RecFieldsFrame) -> Machi
     }
 };
 
-/// Result of applying a `with` update keeping [Emit] and updated [LowerVal] separated.
-local struct WithRes { em: Emit, val: LowerVal }
-
-/// Applies one single-segment `with` update on a scalarized [AggVal].
-local apply_with_agg(ro: LowerRo, em: Emit, ag: AggVal, fnm: Utf8String, lv: LowerVal) -> WithRes
-    | CompileErr {
-    if !ag.fields.contains(fnm) { err_check("unknown field `" ++ fnm ++ "` in `with` update") } else {
-        want_ty = if ag.field_types.contains(fnm) { ag.field_types.get(fnm) } else { #any };
-        match coerce_and_box_word(ro.mod_env, em, lv, want_ty) {
-            #err(e) -> #err(e),
-            (em2, wv) -> {
-                spos = loop k {
-                    initial .found = -1;
-                    while k < ag.slot_names.len && found < 0;
-                    if ag.slot_names[k] == fnm {
-                        found' = k;
-                    };
-                }.found;
-                sl2 = if spos >= 0 then si(ag.slots, spos, wv) else ag.slots;
-                WithRes(em: em2, val: #agg(ag with { fields = ag.fields.set(fnm, wv), slots = sl2 }))
-            },
-        }
-    }
-}
-
-/// Applies a single or nested dotted `with` field update (`a.b... = lv`) on a heap-boxed struct pointer.
-local apply_with_boxed(
-    ro: LowerRo,
-    em: Emit,
-    root_ptr: int,
-    root_sname: Utf8String,
-    path: [Utf8String],
-    lv: LowerVal,
-) -> WithRes | CompileErr {
-    walk = loop k {
-        initial .cur = em;
-        initial .ptrs: [int] = [root_ptr];
-        initial .lens: [int] = [];
-        initial .idxs: [int] = [];
-        initial .cur_sn = root_sname;
-        initial .leaf_ty: S1Type = #any;
-        initial .err: CompileErr | #none = #none;
-        while k < path.len && match err { #none -> true, _ -> false };
-        fnm = path[k];
-        sl = lookup_struct_layout(ro.mod_env, cur_sn);
-        match sl.field_index.get(fnm) {
-            #notFound -> {
-                err' = err_check("unknown field `" ++ fnm ++ "` on struct `" ++ cur_sn ++ "` in `with`");
-            },
-            fpos -> {
-                ft = if fpos >= 0 && fpos < sl.field_types.len { sl.field_types[fpos] } else { #any };
-                lens' = lens.push(sl.fields.len);
-                idxs' = idxs.push(fpos);
-                if k + 1 < path.len {
-                    match ft {
-                        #struct(sub_sn) -> {
-                            p_cur = gi(ptrs, k, 0);
-                            (b1a, child_p) = irb_load_i64(cur.b, p_cur, fpos * RC_LAYOUT[#wordBytes]);
-                            b1 = irb_mark_rc(b1a, child_p, RC_KIND[#ptr]);
-                            cur' = Emit(b: b1, exts: cur.exts);
-                            ptrs' = ptrs.push(child_p);
-                            cur_sn' = sub_sn;
-                        },
-                        _ -> {
-                            err' = err_check("nested `with` segment `" ++ fnm ++ "` is not a struct");
-                        },
-                    };
-                } else {
-                    leaf_ty' = ft;
-                };
-            },
-        };
-    };
-    match walk.err {
-        #err(e) -> #err(e),
-        #none -> match coerce_and_box_word(ro.mod_env, walk.cur, lv, walk.leaf_ty) {
-            #err(e) -> #err(e),
-            (em2, leaf_w) -> {
-                reb = loop step {
-                    initial .cur = em2;
-                    initial .val_w = leaf_w;
-                    while step < path.len;
-                    k = path.len - 1 - step;
-                    orig_p = gi(walk.ptrs, k, 0);
-                    nwords = gi(walk.lens, k, 1);
-                    fpos = gi(walk.idxs, k, 0);
-                    (b0, nw_v) = irb_const_i64(cur.b, nwords);
-                    (b0b, fp_v) = irb_const_i64(b0, fpos);
-                    (em_c, new_p) = emit_rt_call(
-                        ro.mod_env.fns.len,
-                        Emit(b: b0b, exts: cur.exts),
-                        "s1_box_set",
-                        [orig_p, nw_v, fp_v, val_w],
-                    );
-                    cur' = em_c;
-                    val_w' = new_p;
-                };
-                WithRes(em: reb.cur, val: #boxed(reb.val_w, #struct(root_sname)))
-            },
-        },
-    }
-}
-
-/// Completes `#withPush(wf, path)` updating either scalarized `#agg` or heap-boxed struct.
-local step_with_push(ro: LowerRo, m: Machine, wf: WithUpdsFrame, path: [Utf8String]) -> Machine
-    | CompileErr = match pop_val(m) {
-    #err(e) -> #err(e),
-    (vs, lv) -> {
-        em0 = Emit(b: m.st.b, exts: m.st.exts);
-        upd_res = match wf.base_val {
-            #agg(ag) -> if path.len != 1 {
-                err_lower("nested `with` on scalarized aggregate not supported")
-            } else { apply_with_agg(ro, em0, ag, path[0], lv) },
-            #boxed(ptr, #struct(sname)) -> apply_with_boxed(ro, em0, ptr, sname, path, lv),
-            #val(v, #any) -> WithRes(em: em0, val: #val(v, #any)),
-            _ -> err_check("`with` update requires struct or record receiver"),
-        };
-        match upd_res {
-            #err(e) -> #err(e),
-            wr -> m with {
-                st = m.st with { b = wr.em.b, exts = wr.em.exts },
-                vals = vs,
-                frames = m.frames.push(#withUpds(wf with { base_val = wr.val })),
-            },
-        }
-    },
-};
-
 /// Steps `with` updates, field access, and tuple/array/bytes index frames.
 local step_with_and_proj(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-    #withBase(upds) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, bv) -> {
-            base_opt: LowerVal | #none = match bv {
-                #agg(_) -> bv,
-                #boxed(_, #struct(_)) -> bv,
-                #val(_, #any) -> bv,
-                #tagged(_, pv, bty) -> {
-                    ms = s1_union_members_env(ro.mod_env.aliases, bty);
-                    loop k {
-                        initial .found: LowerVal | #none = #none;
-                        while k < ms.len && match found { #none -> true, _ -> false };
-                        if match ms[k] { #struct(_) -> true, _ -> false } {
-                            found' = #boxed(pv, ms[k]);
-                        };
-                    }.found
-                },
-                _ -> #none,
-            };
-            match base_opt {
-                #none -> err_check("`with` update requires struct or record receiver"),
-                base_val -> m with {
-                    vals = vs,
-                    frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_val:))),
-                },
-            }
-        },
-    },
+    #withBase(upds) -> step_with_base(ro, m, upds),
     #withUpds(wf) -> if wf.idx >= wf.updates.len { m with { vals = m.vals.push(wf.base_val) } } else {
         match wf.updates[wf.idx] {
             #outOfBounds -> err_lower("with update out of bounds"),
@@ -413,6 +285,28 @@ local step_with_and_proj(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine 
     _ -> err_lower("internal with/proj dispatch error"),
 };
 
+/// Advances one tuple/array literal element evaluation frame `#tupElems`.
+local step_tup_elems(ro: LowerRo, m: Machine, tf: TupleElemsFrame) -> Machine | CompileErr = if tf.idx
+    >= tf.elems.len {
+    if tf.is_array {
+        match finish_array_lit(ro, Emit(b: m.st.b, exts: m.st.exts), tf.acc_vals) {
+            #err(e) -> #err(e),
+            (em2, arr_v) -> m with {
+                st = m.st with { b = em2.b, exts = em2.exts },
+                vals = m.vals.push(arr_v),
+            },
+        }
+    } else {
+        match finish_tuple_lit_em(ro, Emit(b: m.st.b, exts: m.st.exts), tf.acc_vals) {
+            #err(e) -> #err(e),
+            (em2, tv) -> m with { st = m.st with { b = em2.b, exts = em2.exts }, vals = m.vals.push(tv) },
+        }
+    }
+} else {
+    eid = gi(tf.elems, tf.idx, -1);
+    m with { frames = m.frames.push(#tupPush(tf with { idx = tf.idx + 1 })).push(#eval(eid, false)) }
+};
+
 /// Steps call, method-call, tuple, array, record, `with`, field, and index frames.
 step_agg_call_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
     #callArgs(cf) -> step_call_args_next(ro, m, cf),
@@ -441,25 +335,7 @@ step_agg_call_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Co
         },
     },
     #mutMethodDone(base) -> step_mut_method_done(ro, m, base),
-    #tupElems(tf) -> if tf.idx >= tf.elems.len {
-        if tf.is_array {
-            match finish_array_lit(ro, Emit(b: m.st.b, exts: m.st.exts), tf.acc_vals) {
-                #err(e) -> #err(e),
-                (em2, arr_v) -> m with {
-                    st = m.st with { b = em2.b, exts = em2.exts },
-                    vals = m.vals.push(arr_v),
-                },
-            }
-        } else {
-            match finish_tuple_lit_em(ro, Emit(b: m.st.b, exts: m.st.exts), tf.acc_vals) {
-                #err(e) -> #err(e),
-                (em2, tv) -> m with { st = m.st with { b = em2.b, exts = em2.exts }, vals = m.vals.push(tv) },
-            }
-        }
-    } else {
-        eid = gi(tf.elems, tf.idx, -1);
-        m with { frames = m.frames.push(#tupPush(tf with { idx = tf.idx + 1 })).push(#eval(eid, false)) }
-    },
+    #tupElems(tf) -> step_tup_elems(ro, m, tf),
     #tupPush(tf) -> match pop_val(m) {
         #err(e) -> #err(e),
         (vs, lv) -> m with {

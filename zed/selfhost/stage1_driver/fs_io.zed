@@ -5,9 +5,16 @@
 //! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer, `FILE*`, and file
 //! descriptor is deterministically released on both success and failure paths.
 
-import stage1_driver.manifest_roots.{parse_manifest_dep_roots, split_mod_pkg_prefix};
-import stage1_driver.mod_topo.{extract_imports_for, join_dir_rel, split_path_dir_stem};
-import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.import_scan.{balance_bytes_chunks, scan_import_mods_fast};
+import stage1_driver.manifest_roots.{
+    fallback_import_candidates,
+    mod_name_to_rel_path,
+    parse_manifest_dep_roots,
+    path_is_c_safe,
+    reverse_join_mod_segs,
+    split_mod_pkg_prefix,
+};
+import stage1_driver.mod_topo.{join_dir_rel, split_path_dir_stem};
 import stage1_driver.types.{CompileErr};
 
 /// Allocates [n] raw bytes via ISO C11 `malloc`.
@@ -80,14 +87,6 @@ read_source_file(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match re
 /// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
 /// - [entry_name]: Dotted module name of the requested entry file.
 struct DiskWorkspace { sources: Map(Utf8String, Utf8String), entry_name: Utf8String }
-
-/// Returns `true` iff [path] is non-empty and contains no interior NUL byte (`0`).
-local path_is_c_safe(path: Utf8String) -> bool = path.byte_len > 0
-    && loop i {
-        initial .ok = true;
-        while i < path.byte_len && ok;
-        ok' = path.byte_at(i) != 0;
-    }.ok;
 
 /// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
 local clamp_i64(x: int) -> i64 = if x >= I64_NEG_MAX && x <= I64_MAX then x else 0;
@@ -169,12 +168,24 @@ local fopen_rb_c(path: Utf8String) -> i64 = if !path_is_c_safe(path) { 0 } else 
     }
 };
 
-/// Returns `true` iff file [path] exists via C11 `fopen("rb")` probe.
+/// Returns `true` iff file [path] exists (using fast `fileExists` port first, with C11 `fopen` fallback).
 local file_exists_c(path: Utf8String) -> bool {
-    fp = fopen_rb_c(path);
-    if fp == 0 { false } else {
-        _ = c_fclose(fp) else #lost -> @sentinel -1;
-        true
+    probe: #yes | #no | #useC = match fileExists(path) {
+        #permissionDenied -> #useC,
+        #ioError -> #no,
+        #timeout -> #no,
+        yes -> if yes then #yes else #no,
+    };
+    match probe {
+        #yes -> true,
+        #no -> false,
+        #useC -> {
+            fp = fopen_rb_c(path);
+            if fp == 0 { false } else {
+                _ = c_fclose(fp) else #lost -> @sentinel -1;
+                true
+            }
+        },
     }
 }
 
@@ -188,12 +199,16 @@ local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (U
         initial done = false;
         while !done && !found;
         manifest = join_dir_rel(cur_dir, "zed.manifest");
-        if file_exists_c(manifest) {
+        (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
+        parent_selfhost = leaf_dir != ""
+            && par_dir != cur_dir
+            && file_exists_c(join_dir_rel(par_dir, "zed.manifest"))
+            && file_exists_c(join_dir_rel(par_dir, "span/types.zed"));
+        if file_exists_c(manifest) && !parent_selfhost {
             found' = true;
         } else if cur_dir == "" || cur_dir == "/" {
             done' = true;
         } else {
-            (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
             if leaf_dir == "" || par_dir == cur_dir {
                 done' = true;
             } else {
@@ -202,20 +217,11 @@ local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (U
             };
         };
     };
-    if !st.found { (start_dir, stem) } else {
-        n = st.rev_segs.len;
-        fwd = loop i {
-            initial .ps: [Utf8String] = [];
-            while i < n;
-            ri = n - 1 - i;
-            ps' = ps.push(if ri >= 0 && ri < st.rev_segs.len { st.rev_segs[ri] } else { "" });
-        }.ps;
-        (st.cur_dir, fwd.concat("."))
-    }
+    if !st.found then (start_dir, stem) else (st.cur_dir, reverse_join_mod_segs(st.rev_segs))
 }
 
-/// Reads a UTF-8 `.zed` file at [path] in linear `O(N)` time via balanced chunked `Bytes` accumulation.
-local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
+/// Reads a UTF-8 `.zed` file via C11 `fopen`/`fgetc` fallback when `port(Fs)` returns `#permissionDenied`.
+local read_file_c_stdio_fallback(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
     fp = fopen_rb_c(path);
     if fp == 0 { #ioErr("file not found: " ++ path) } else {
         // Accumulate into small 128-byte chunks then balance-join in O(N log N) (never O(N^2)!).
@@ -241,30 +247,22 @@ local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
             };
         }.out;
         _ = c_fclose(fp) else #lost -> @sentinel -1;
-        raw = if chunks.len == 0 { Bytes() } else {
-            fin = loop {
-                initial .cs = chunks;
-                while cs.len > 1;
-                nxt = loop {
-                    initial i = 0;
-                    initial .acc: [Bytes] = [];
-                    while i < cs.len;
-                    a = cs[i];
-                    if i + 1 < cs.len {
-                        b = cs[i + 1];
-                        acc' = acc.push(a ++ b);
-                        i' = i + 2;
-                    } else {
-                        acc' = acc.push(a);
-                        i' = i + 1;
-                    };
-                }.acc;
-                cs' = nxt;
-            }.cs;
-            if fin.len > 0 { fin[0] } else { Bytes() }
-        };
+        raw = balance_bytes_chunks(chunks);
         match str_from_bytes(raw) { #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path), s -> s }
     }
+}
+
+/// Reads a UTF-8 `.zed` file at [path] using bulk `readFile` first (falling back to C stdio if ungranted).
+local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
+    res: #ok(Utf8String) | #ioErr(Utf8String) | #useC = match readFile(path) {
+        #notFound -> #ioErr("file not found: " ++ path),
+        #invalidUtf8 -> #ioErr("invalid UTF-8 in source file: " ++ path),
+        #ioError -> #ioErr("I/O error reading: " ++ path),
+        #timeout -> #ioErr("timed out reading: " ++ path),
+        #permissionDenied -> #useC,
+        text -> #ok(text),
+    };
+    match res { #ok(t) -> t, #ioErr(m) -> #ioErr(m), #useC -> read_file_c_stdio_fallback(path) }
 }
 
 /// Walks ancestor directories of [start_dir] locating a sibling `libzed/zed.manifest` root (`""` if absent).
@@ -306,15 +304,19 @@ local resolve_import_disk_path(
             if file_exists_c(p2) then p2 else p1
         }
     } else if pkg == "libzed" && libzed_root != "" { join_dir_rel(libzed_root, pkg_rel) } else {
-        p0 = join_dir_rel(base_dir, rel_path);
-        if file_exists_c(p0) { p0 } else {
-            p_lib = join_dir_rel(join_dir_rel(base_dir, mod_name), "lib.zed");
-            if file_exists_c(p_lib) then p_lib else p0
-        }
+        cands = fallback_import_candidates(base_dir, mod_name, rel_path);
+        hit = loop k {
+            initial .found = "";
+            while k < cands.len && found == "";
+            if file_exists_c(cands[k]) {
+                found' = cands[k];
+            };
+        }.found;
+        if hit != "" then hit else join_dir_rel(base_dir, rel_path)
     }
 }
 
-/// Enqueues unvisited imported modules from parsed [text] onto `(q_mods, q_paths)` resolving package roots.
+/// Enqueues unvisited imported modules scanned in `O(N)` from [text] onto `(q_mods, q_paths)`.
 local enqueue_parsed_imports(
     mname: Utf8String,
     text: Utf8String,
@@ -324,31 +326,27 @@ local enqueue_parsed_imports(
     srcs: Map(Utf8String, Utf8String),
     q_mods: [Utf8String],
     q_paths: [Utf8String],
-) -> ([Utf8String], [Utf8String], CompileErr | #none) = match parse_stage1_module(text) {
-    #err(e) -> (q_mods, q_paths, #err(e with { msg = "[" ++ mname ++ "] " ++ e.msg })),
-    (it, arena, decls) -> {
-        imps = extract_imports_for(mname, arena, it, decls);
-        enq = loop k {
-            initial .qm = q_mods;
-            initial .qp = q_paths;
-            while k < imps.len;
-            step = match imps[k] {
-                sp -> if !srcs.contains(sp.mod_name) {
-                    resolved = resolve_import_disk_path(
-                        base_dir,
-                        dep_roots,
-                        libzed_root,
-                        sp.mod_name,
-                        sp.rel_path,
-                    );
-                    (qm.push(sp.mod_name), qp.push(resolved))
-                } else { (qm, qp) },
-            };
-            (qm', qp') = step;
+) -> ([Utf8String], [Utf8String], CompileErr | #none) {
+    deps = scan_import_mods_fast(mname, text);
+    enq = loop k {
+        initial .qm = q_mods;
+        initial .qp = q_paths;
+        while k < deps.len;
+        dep = deps[k];
+        if !srcs.contains(dep) {
+            resolved = resolve_import_disk_path(
+                base_dir,
+                dep_roots,
+                libzed_root,
+                dep,
+                mod_name_to_rel_path(dep),
+            );
+            qm' = qm.push(dep);
+            qp' = qp.push(resolved);
         };
-        (enq.qm, enq.qp, #none)
-    },
-};
+    };
+    (enq.qm, enq.qp, #none)
+}
 
 /// Reads [entry_path] and iteratively loads all transitively imported `.zed` files across the workspace root,
 /// `zed.manifest` `[dependencies]` roots, and sibling `libzed/zed.manifest` in `O(V + E)` hermetically.
