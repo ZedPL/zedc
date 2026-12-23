@@ -1,49 +1,29 @@
 "use strict";
 
 const {
-  DEFAULT_MAX_WIDTH,
-  KNOWN_ZED_NOTIFICATIONS,
-  ZedLspClient,
-  ZedMcpClient,
-  formatFileWithZedc,
-  frameMessage,
-  parseFrames,
-  parseJsonLines,
+  DEFAULT_MAX_WIDTH, KNOWN_ZED_NOTIFICATIONS, ZedLspClient, ZedMcpClient,
+  formatFileWithZedc, frameMessage, parseFrames, parseJsonLines,
 } = require("./lspClient");
 const {
-  DagMarginManager,
-  buildDagMarginNotification,
-  canDragLine,
-  computeDagMarginLayout,
-  extractLineDependencyGraph,
-  extractWatchProbeExpr,
-  formatWatchProbeInlay,
-  parseWatchProbes,
-  promoteWatchProbeToTest,
-  selectDependencyCone,
+  DagMarginManager, buildDagMarginNotification, canDragLine, computeDagMarginLayout,
+  extractLineDependencyGraph, extractWatchProbeExpr, formatWatchProbeInlay,
+  parseWatchProbes, promoteWatchProbeToTest, selectDependencyCone,
 } = require("./dagMargin");
 const {
-  NOTEBOOK_TYPE,
-  RENDERER_MIME_DAG_MARGIN,
-  RENDERER_MIME_SKETCHBOOK,
-  SketchbookNotebookController,
-  ZedKernelClient,
-  ZnbSerializer,
-  syncLiveDocument,
-  topoSortCells,
+  NOTEBOOK_TYPE, RENDERER_MIME_DAG_MARGIN, RENDERER_MIME_SKETCHBOOK,
+  SketchbookNotebookController, ZedKernelClient, ZnbSerializer,
+  syncLiveDocument, topoSortCells,
 } = require("./notebookController");
-
+const { applyPublishedDiagnostics, registerLspLanguageProviders } = require("./lspProviders");
 const {
-  applyPublishedDiagnostics,
-  registerLspLanguageProviders,
-} = require("./lspProviders");
+  FILE_CHANGE_CHANGED, FILE_CHANGE_CREATED, FILE_CHANGE_DELETED, WATCH_GLOB,
+  auditProofWithZedc, buildRpDagWatchNotification, buildWatchedFilesNotification,
+  inspectCacheWithZedc, queryAstMatchWithZedc, registerRpDagFileWatcher,
+  runAstSearchCommand, runCacheInspectCommand, runProofAuditCommand, runZedcCli,
+} = require("./cliCommands");
 
 let vscode = null;
-try {
-  vscode = require("vscode");
-} catch (_) {
-  vscode = null;
-}
+try { vscode = require("vscode"); } catch (_) { vscode = null; }
 
 const DEBOUNCE_MS = 60;
 const CHANGE_REASON_UNDO = 1;
@@ -57,94 +37,48 @@ const COMMAND_IDS = Object.freeze([
   "zed.liveDoc.sync",
   "zed.watchProbe.promoteToTest",
   "zed.commentReflow.reflowParagraph",
+  "zed.astSearch.run",
+  "zed.proof.audit",
+  "zed.cache.inspect",
 ]);
 
-/**
- * Returns true if `lineText` is a standalone reflowable Zed line comment
- * (`//`, `///`, or `//!`), excluding `////` section banners, `//>` watch probes,
- * and code lines.
- * @param {string} lineText
- * @returns {boolean}
- */
 function isCommentLineText(lineText) {
-  if (typeof lineText !== "string") {
-    return false;
-  }
+  if (typeof lineText !== "string") { return false; }
   const trimmed = lineText.trimStart();
-  if (!trimmed.startsWith("//")) {
-    return false;
-  }
+  if (!trimmed.startsWith("//")) { return false; }
   return !trimmed.startsWith("////") && !trimmed.startsWith("//>");
 }
 
-/**
- * Determines whether a document change event should trigger live comment reflow
- * (supporting both typing and Backspace/Delete while suppressing undo/redo,
- * multi-cursor edits, self-applied edits, and non-comment lines).
- * @param {object} ctx
- * @returns {boolean}
- */
 function shouldTriggerReflow(ctx) {
-  if (!ctx || ctx.enabled === false || ctx.applyingReflow) {
-    return false;
-  }
-  if (ctx.languageId !== "zed") {
-    return false;
-  }
-  if (ctx.reason === CHANGE_REASON_UNDO || ctx.reason === CHANGE_REASON_REDO) {
-    return false;
-  }
-  if (ctx.selectionCount !== 1 || !ctx.isEmptySelection) {
-    return false;
-  }
+  if (!ctx || ctx.enabled === false || ctx.applyingReflow) { return false; }
+  if (ctx.languageId !== "zed") { return false; }
+  if (ctx.reason === CHANGE_REASON_UNDO || ctx.reason === CHANGE_REASON_REDO) { return false; }
+  if (ctx.selectionCount !== 1 || !ctx.isEmptySelection) { return false; }
   const changes = ctx.contentChanges;
-  if (!Array.isArray(changes) || changes.length !== 1) {
-    return false;
-  }
+  if (!Array.isArray(changes) || changes.length !== 1) { return false; }
   const change = changes[0];
   const hasInsert = typeof change.text === "string" && change.text.length > 0;
   const hasDelete = typeof change.rangeLength === "number" && change.rangeLength > 0;
-  if (!hasInsert && !hasDelete) {
-    return false;
-  }
-  if (hasInsert && ENTER_INSERT_RE.test(change.text)) {
-    return false;
-  }
+  if (!hasInsert && !hasDelete) { return false; }
+  if (hasInsert && ENTER_INSERT_RE.test(change.text)) { return false; }
   return isCommentLineText(ctx.cursorLineText);
 }
 
-/**
- * Converts an LSP UTF-16 `(line, character)` position to a JS string index.
- * @param {string} text
- * @param {number} line
- * @param {number} character
- * @returns {number}
- */
 function lspPosToIndex(text, line, character) {
   let curLine = 0;
   let lineStart = 0;
   while (curLine < line) {
     const nl = text.indexOf("\n", lineStart);
-    if (nl === -1) {
-      return text.length;
-    }
+    if (nl === -1) { return text.length; }
     lineStart = nl + 1;
     curLine += 1;
   }
   const nextNl = text.indexOf("\n", lineStart);
   let lineEnd = nextNl === -1 ? text.length : nextNl;
-  if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) {
-    lineEnd -= 1;
-  }
+  if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) { lineEnd -= 1; }
   return Math.min(lineStart + character, lineEnd);
 }
 
-/**
- * Applies a single LSP TextEdit `{ range: { start, end }, newText }` to `text`.
- * @param {string} text
- * @param {object} edit
- * @returns {string}
- */
 function applyLspEdit(text, edit) {
   const startIdx = lspPosToIndex(text, edit.range.start.line, edit.range.start.character);
   const endIdx = lspPosToIndex(text, edit.range.end.line, edit.range.end.character);
@@ -156,17 +90,26 @@ let activeMcp = null;
 let activeDagMargin = null;
 let activeNotebook = null;
 let activeDiagnostics = null;
+let activeWatcher = null;
 const timersByUri = new Map();
 
 function readConfig(vs) {
   if (!vs || !vs.workspace || !vs.workspace.getConfiguration) {
-    return { enable: true, maxWidth: DEFAULT_MAX_WIDTH, lspPath: "zedc" };
+    return {
+      enable: true,
+      maxWidth: DEFAULT_MAX_WIDTH,
+      lspPath: "zedc",
+      livePatch: false,
+      watchRpDag: true,
+    };
   }
   const cfg = vs.workspace.getConfiguration("zed");
   return {
     enable: cfg.get("commentReflow.enable", true),
     maxWidth: cfg.get("commentReflow.maxWidth", DEFAULT_MAX_WIDTH),
     lspPath: cfg.get("lsp.path", "zedc"),
+    livePatch: cfg.get("lsp.livePatch", false),
+    watchRpDag: cfg.get("rpDag.watchFiles", true),
   };
 }
 
@@ -186,6 +129,7 @@ function getClient(vs) {
     const rootUri = workspaceFolders.length > 0 ? workspaceFolders[0].uri : null;
     activeClient = new ZedLspClient(cfg.lspPath, {
       maxWidth: cfg.maxWidth,
+      livePatch: cfg.livePatch,
       rootUri,
       workspaceFolders,
       onSpawnError: (_err, bin) => {
@@ -213,34 +157,22 @@ function getClient(vs) {
 
 function getMcpClient(vs) {
   const cfg = readConfig(vs);
-  if (!activeMcp) {
-    activeMcp = new ZedMcpClient(cfg.lspPath);
-  }
+  if (!activeMcp) { activeMcp = new ZedMcpClient(cfg.lspPath); }
   return activeMcp;
 }
 
 async function runReflowForEditor(vs, editor, state) {
-  if (!vs || !editor || editor.document.languageId !== "zed") {
-    return;
-  }
+  if (!vs || !editor || editor.document.languageId !== "zed") { return; }
   const doc = editor.document;
   const pos = editor.selection.active;
   const cfg = readConfig(vs);
   const reqVersion = doc.version;
   const client = getClient(vs);
   const result = await client.reflowComment(
-    doc.uri.toString(),
-    pos.line,
-    pos.character,
-    cfg.maxWidth,
-    doc.getText()
+    doc.uri.toString(), pos.line, pos.character, cfg.maxWidth, doc.getText()
   );
-  if (!result || !Array.isArray(result.edits) || result.edits.length === 0) {
-    return;
-  }
-  if (editor.document.version !== reqVersion) {
-    return;
-  }
+  if (!result || !Array.isArray(result.edits) || result.edits.length === 0) { return; }
+  if (editor.document.version !== reqVersion) { return; }
   state.applyingReflow = true;
   try {
     const applied = await editor.edit(
@@ -267,14 +199,12 @@ async function runReflowForEditor(vs, editor, state) {
 async function openSketchbookCommand(vs) {
   if (vs.workspace && typeof vs.workspace.openNotebookDocument === "function") {
     const doc = await vs.workspace.openNotebookDocument(NOTEBOOK_TYPE, {
-      cells: [
-        {
-          kind: 2,
-          languageId: "zed",
-          value: "main() -> int = 42;\n",
-          metadata: { cellId: 0, deps: [], stratum: "WaveReactive" },
-        },
-      ],
+      cells: [{
+        kind: 2,
+        languageId: "zed",
+        value: "main() -> int = 42;\n",
+        metadata: { cellId: 0, deps: [], stratum: "WaveReactive" },
+      }],
     });
     if (vs.window && typeof vs.window.showNotebookDocument === "function") {
       await vs.window.showNotebookDocument(doc);
@@ -285,9 +215,7 @@ async function openSketchbookCommand(vs) {
 }
 
 async function promoteWatchProbeCommand(vs, editor, dagMargin) {
-  if (!editor || !editor.document) {
-    return null;
-  }
+  if (!editor || !editor.document) { return null; }
   const doc = editor.document;
   const lineIdx = editor.selection && editor.selection.active ? editor.selection.active.line : 0;
   const uri = doc.uri.toString();
@@ -306,9 +234,7 @@ async function promoteWatchProbeCommand(vs, editor, dagMargin) {
 
 function activate(context, vscodeOverride) {
   const vs = vscodeOverride || vscode;
-  if (!vs || !context || !Array.isArray(context.subscriptions)) {
-    return null;
-  }
+  if (!vs || !context || !Array.isArray(context.subscriptions)) { return null; }
   const cfg = readConfig(vs);
   const state = { applyingReflow: false };
   activeDagMargin = new DagMarginManager(vs);
@@ -316,12 +242,14 @@ function activate(context, vscodeOverride) {
   const serializer = new ZnbSerializer();
 
   if (vs.workspace && typeof vs.workspace.registerNotebookSerializer === "function") {
-    context.subscriptions.push(
-      vs.workspace.registerNotebookSerializer(NOTEBOOK_TYPE, serializer)
-    );
+    context.subscriptions.push(vs.workspace.registerNotebookSerializer(NOTEBOOK_TYPE, serializer));
   }
   context.subscriptions.push(activeDagMargin, activeNotebook);
   activeDiagnostics = registerLspLanguageProviders(vs, context, getClient);
+  if (cfg.watchRpDag) {
+    activeWatcher = registerRpDagFileWatcher(vs, () => activeClient);
+    if (activeWatcher) { context.subscriptions.push(activeWatcher); }
+  }
 
   if (vs.languages && typeof vs.languages.registerDocumentFormattingEditProvider === "function") {
     context.subscriptions.push(
@@ -329,20 +257,27 @@ function activate(context, vscodeOverride) {
         async provideDocumentFormattingEdits(doc) {
           const client = getClient(vs);
           const edits = await client.formatDocument(doc.uri.toString(), doc.getText());
-          if (!Array.isArray(edits)) {
-            return [];
-          }
+          if (!Array.isArray(edits)) { return []; }
           return edits.map(
-            (e) =>
-              new vs.TextEdit(
-                new vs.Range(
-                  new vs.Position(e.range.start.line, e.range.start.character),
-                  new vs.Position(e.range.end.line, e.range.end.character)
-                ),
-                e.newText
-              )
+            (e) => new vs.TextEdit(
+              new vs.Range(
+                new vs.Position(e.range.start.line, e.range.start.character),
+                new vs.Position(e.range.end.line, e.range.end.character)
+              ),
+              e.newText
+            )
           );
         },
+      })
+    );
+  }
+
+  if (vs.workspace && typeof vs.workspace.onDidSaveTextDocument === "function") {
+    context.subscriptions.push(
+      vs.workspace.onDidSaveTextDocument((doc) => {
+        if (doc && doc.languageId === "zed" && activeClient) {
+          activeClient.didSave(doc.uri.toString(), doc.getText());
+        }
       })
     );
   }
@@ -354,32 +289,23 @@ function activate(context, vscodeOverride) {
         client.initialize().catch(() => {});
         client.didOpen(doc.uri.toString(), doc.getText());
         const editor = vs.window.activeTextEditor;
-        if (editor && editor.document === doc) {
-          activeDagMargin.refreshEditor(editor);
-        }
+        if (editor && editor.document === doc) { activeDagMargin.refreshEditor(editor); }
       }
     }),
     vs.workspace.onDidCloseTextDocument((doc) => {
       const uri = doc.uri.toString();
-      if (timersByUri.has(uri)) {
-        clearTimeout(timersByUri.get(uri));
-        timersByUri.delete(uri);
+      if (timersByUri.has(uri)) { clearTimeout(timersByUri.get(uri)); timersByUri.delete(uri); }
+      if (activeDiagnostics && doc.uri && typeof activeDiagnostics.delete === "function") {
+        activeDiagnostics.delete(doc.uri);
       }
-      if (activeDiagnostics && doc.uri && typeof activeDiagnostics.delete === "function") { activeDiagnostics.delete(doc.uri); }
       if (doc.languageId === "zed" && activeClient) { activeClient.didClose(uri); }
     }),
     vs.workspace.onDidChangeTextDocument((event) => {
       const doc = event.document;
-      if (doc.languageId !== "zed") {
-        return;
-      }
-      if (activeClient) {
-        activeClient.didChange(doc.uri.toString(), doc.version, doc.getText());
-      }
+      if (doc.languageId !== "zed") { return; }
+      if (activeClient) { activeClient.didChange(doc.uri.toString(), doc.version, doc.getText()); }
       const editor = vs.window.activeTextEditor;
-      if (!editor || editor.document !== doc) {
-        return;
-      }
+      if (!editor || editor.document !== doc) { return; }
       activeDagMargin.refreshEditor(editor);
       const liveCfg = readConfig(vs);
       const sel = editor.selection;
@@ -394,20 +320,13 @@ function activate(context, vscodeOverride) {
         contentChanges: event.contentChanges,
         cursorLineText: doc.lineAt(lineIdx).text,
       };
-      if (!shouldTriggerReflow(ctx)) {
-        return;
-      }
+      if (!shouldTriggerReflow(ctx)) { return; }
       const uri = doc.uri.toString();
-      if (timersByUri.has(uri)) {
-        clearTimeout(timersByUri.get(uri));
-      }
-      timersByUri.set(
-        uri,
-        setTimeout(() => {
-          timersByUri.delete(uri);
-          runReflowForEditor(vs, editor, state).catch(() => {});
-        }, DEBOUNCE_MS)
-      );
+      if (timersByUri.has(uri)) { clearTimeout(timersByUri.get(uri)); }
+      timersByUri.set(uri, setTimeout(() => {
+        timersByUri.delete(uri);
+        runReflowForEditor(vs, editor, state).catch(() => {});
+      }, DEBOUNCE_MS));
     }),
     vs.commands.registerCommand("zed.sketchbook.open", () => openSketchbookCommand(vs)),
     vs.commands.registerCommand("zed.dagMargin.toggle", () =>
@@ -418,21 +337,24 @@ function activate(context, vscodeOverride) {
     ),
     vs.commands.registerCommand("zed.liveDoc.sync", () => {
       const editor = vs.window.activeTextEditor;
-      if (!editor || !editor.document) {
-        return null;
-      }
-      return syncLiveDocument(editor.document.getText());
+      return editor && editor.document ? syncLiveDocument(editor.document.getText()) : null;
     }),
     vs.commands.registerCommand("zed.watchProbe.promoteToTest", () =>
       promoteWatchProbeCommand(vs, vs.window.activeTextEditor, activeDagMargin)
     ),
     vs.commands.registerCommand("zed.commentReflow.reflowParagraph", () => {
       const editor = vs.window.activeTextEditor;
-      if (editor) {
-        return runReflowForEditor(vs, editor, state);
-      }
-      return undefined;
-    })
+      return editor ? runReflowForEditor(vs, editor, state) : undefined;
+    }),
+    vs.commands.registerCommand("zed.astSearch.run", (pattern) =>
+      runAstSearchCommand(vs, () => activeClient, readConfig(vs).lspPath, pattern)
+    ),
+    vs.commands.registerCommand("zed.proof.audit", (target) =>
+      runProofAuditCommand(vs, readConfig(vs).lspPath, target)
+    ),
+    vs.commands.registerCommand("zed.cache.inspect", (action) =>
+      runCacheInspectCommand(readConfig(vs).lspPath, action)
+    )
   );
 
   if (vs.workspace && Array.isArray(vs.workspace.textDocuments)) {
@@ -442,9 +364,7 @@ function activate(context, vscodeOverride) {
         client.initialize().catch(() => {});
         client.didOpen(doc.uri.toString(), doc.getText());
         const editor = vs.window && vs.window.activeTextEditor;
-        if (editor && editor.document === doc) {
-          activeDagMargin.refreshEditor(editor);
-        }
+        if (editor && editor.document === doc) { activeDagMargin.refreshEditor(editor); }
       }
     }
   }
@@ -458,23 +378,15 @@ function activate(context, vscodeOverride) {
 }
 
 function deactivate() {
-  for (const timer of timersByUri.values()) {
-    clearTimeout(timer);
-  }
+  for (const timer of timersByUri.values()) { clearTimeout(timer); }
   timersByUri.clear();
-  if (activeDagMargin) {
-    activeDagMargin.dispose();
-    activeDagMargin = null;
+  if (activeWatcher) { activeWatcher.dispose(); activeWatcher = null; }
+  if (activeDagMargin) { activeDagMargin.dispose(); activeDagMargin = null; }
+  if (activeNotebook) { activeNotebook.dispose(); activeNotebook = null; }
+  if (activeMcp) { activeMcp.close(); activeMcp = null; }
+  if (activeDiagnostics && typeof activeDiagnostics.clear === "function") {
+    activeDiagnostics.clear();
   }
-  if (activeNotebook) {
-    activeNotebook.dispose();
-    activeNotebook = null;
-  }
-  if (activeMcp) {
-    activeMcp.close();
-    activeMcp = null;
-  }
-  if (activeDiagnostics && typeof activeDiagnostics.clear === "function") { activeDiagnostics.clear(); }
   activeDiagnostics = null;
   if (activeClient) {
     const client = activeClient;
@@ -485,11 +397,15 @@ function deactivate() {
 }
 
 module.exports = {
-  COMMAND_IDS, DEFAULT_MAX_WIDTH, DEBOUNCE_MS, DagMarginManager, KNOWN_ZED_NOTIFICATIONS,
-  NOTEBOOK_TYPE, RENDERER_MIME_DAG_MARGIN, RENDERER_MIME_SKETCHBOOK, SketchbookNotebookController,
+  COMMAND_IDS, DEFAULT_MAX_WIDTH, DEBOUNCE_MS, DagMarginManager, FILE_CHANGE_CHANGED,
+  FILE_CHANGE_CREATED, FILE_CHANGE_DELETED, KNOWN_ZED_NOTIFICATIONS, NOTEBOOK_TYPE,
+  RENDERER_MIME_DAG_MARGIN, RENDERER_MIME_SKETCHBOOK, SketchbookNotebookController, WATCH_GLOB,
   ZedKernelClient, ZedLspClient, ZedMcpClient, ZnbSerializer, activate, applyLspEdit,
-  buildDagMarginNotification, canDragLine, computeDagMarginLayout, deactivate,
+  auditProofWithZedc, buildDagMarginNotification, buildRpDagWatchNotification,
+  buildWatchedFilesNotification, canDragLine, computeDagMarginLayout, deactivate,
   extractLineDependencyGraph, extractWatchProbeExpr, formatFileWithZedc, formatWatchProbeInlay,
-  frameMessage, isCommentLineText, lspPosToIndex, parseFrames, parseJsonLines, parseWatchProbes,
-  promoteWatchProbeToTest, selectDependencyCone, shouldTriggerReflow, syncLiveDocument, topoSortCells,
+  frameMessage, inspectCacheWithZedc, isCommentLineText, lspPosToIndex, parseFrames,
+  parseJsonLines, parseWatchProbes, promoteWatchProbeToTest, queryAstMatchWithZedc,
+  registerRpDagFileWatcher, runAstSearchCommand, runCacheInspectCommand, runProofAuditCommand,
+  runZedcCli, selectDependencyCone, shouldTriggerReflow, syncLiveDocument, topoSortCells,
 };

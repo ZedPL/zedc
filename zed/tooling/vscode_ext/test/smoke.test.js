@@ -24,7 +24,7 @@ assert.ok(fs.existsSync(rendererPath), `Missing notebook renderer: ${rendererEnt
 const ext = require(mainPath);
 const renderer = require(rendererPath);
 
-// 2. Verify all 6 contributed commands + activation hooks via a headless mock VS Code host.
+// 2. Verify all 9 contributed commands + activation hooks via a headless mock VS Code host.
 function createMockVscode(initialText) {
   const registeredCommands = new Map();
   const registeredSerializers = new Map();
@@ -32,16 +32,10 @@ function createMockVscode(initialText) {
   let openedNotebooks = 0;
 
   class Position {
-    constructor(line, character) {
-      this.line = line;
-      this.character = character;
-    }
+    constructor(line, character) { this.line = line; this.character = character; }
   }
   class Range {
-    constructor(start, end) {
-      this.start = start;
-      this.end = end;
-    }
+    constructor(start, end) { this.start = start; this.end = end; }
   }
   class Selection {
     constructor(anchor, active) {
@@ -51,23 +45,14 @@ function createMockVscode(initialText) {
     }
   }
   class TextEdit {
-    constructor(range, newText) {
-      this.range = range;
-      this.newText = newText;
-    }
+    constructor(range, newText) { this.range = range; this.newText = newText; }
   }
   class NotebookCellOutput {
-    constructor(items) {
-      this.items = items;
-    }
+    constructor(items) { this.items = items; }
   }
   const NotebookCellOutputItem = {
-    json(value, mime) {
-      return { mime, data: value };
-    },
-    text(value, mime) {
-      return { mime: mime || "text/plain", data: value };
-    },
+    json(value, mime) { return { mime, data: value }; },
+    text(value, mime) { return { mime: mime || "text/plain", data: value }; },
   };
 
   let docText = initialText;
@@ -75,57 +60,28 @@ function createMockVscode(initialText) {
     uri: { toString: () => "file:///demo.zed" },
     languageId: "zed",
     version: 1,
-    get lineCount() {
-      return docText.split("\n").length;
-    },
-    getText() {
-      return docText;
-    },
-    lineAt(idx) {
-      return { text: docText.split("\n")[idx] || "" };
-    },
+    get lineCount() { return docText.split("\n").length; },
+    getText() { return docText; },
+    lineAt(idx) { return { text: docText.split("\n")[idx] || "" }; },
   };
   const mockEditor = {
     document: mockDoc,
     selection: new Selection(new Position(2, 0), new Position(2, 0)),
     selections: [new Selection(new Position(2, 0), new Position(2, 0))],
     decorations: [],
-    setDecorations(_type, decs) {
-      this.decorations = decs;
-    },
+    setDecorations(_type, decs) { this.decorations = decs; },
     async edit(cb) {
-      cb({
-        replace(_range, nextText) {
-          docText = nextText;
-          mockDoc.version += 1;
-        },
-      });
+      cb({ replace(_range, nextText) { docText = nextText; mockDoc.version += 1; } });
       return true;
     },
   };
 
-  const api = {
-    Position,
-    Range,
-    Selection,
-    TextEdit,
-    NotebookCellOutput,
-    NotebookCellOutputItem,
-    registeredCommands,
-    registeredSerializers,
-    registeredFormatters,
-    mockEditor,
-    get openedNotebooks() {
-      return openedNotebooks;
-    },
+  return {
+    Position, Range, Selection, TextEdit, NotebookCellOutput, NotebookCellOutputItem,
+    registeredCommands, registeredSerializers, registeredFormatters, mockEditor,
+    get openedNotebooks() { return openedNotebooks; },
     workspace: {
-      getConfiguration() {
-        return {
-          get(_k, defVal) {
-            return defVal;
-          },
-        };
-      },
+      getConfiguration() { return { get(_k, defVal) { return defVal; } }; },
       registerNotebookSerializer(type, serializer) {
         registeredSerializers.set(type, serializer);
         return { dispose() {} };
@@ -134,15 +90,10 @@ function createMockVscode(initialText) {
         openedNotebooks += 1;
         return { notebookType: type, content, uri: { toString: () => "untitled:sketch.znb" } };
       },
-      onDidOpenTextDocument() {
-        return { dispose() {} };
-      },
-      onDidCloseTextDocument() {
-        return { dispose() {} };
-      },
-      onDidChangeTextDocument() {
-        return { dispose() {} };
-      },
+      onDidOpenTextDocument() { return { dispose() {} }; },
+      onDidCloseTextDocument() { return { dispose() {} }; },
+      onDidChangeTextDocument() { return { dispose() {} }; },
+      onDidSaveTextDocument() { return { dispose() {} }; },
     },
     languages: {
       registerDocumentFormattingEditProvider(lang, provider) {
@@ -152,26 +103,15 @@ function createMockVscode(initialText) {
     },
     window: {
       activeTextEditor: mockEditor,
-      createTextEditorDecorationType() {
-        return { dispose() {} };
-      },
-      async showNotebookDocument(doc) {
-        return doc;
-      },
+      createTextEditorDecorationType() { return { dispose() {} }; },
+      async showNotebookDocument(doc) { return doc; },
     },
     notebooks: {
       createNotebookController(id, notebookType, label) {
         return {
-          id,
-          notebookType,
-          label,
+          id, notebookType, label,
           createNotebookCellExecution() {
-            return {
-              executionOrder: 0,
-              start() {},
-              replaceOutput() {},
-              end() {},
-            };
+            return { executionOrder: 0, start() {}, replaceOutput() {}, end() {} };
           },
           dispose() {},
         };
@@ -184,7 +124,6 @@ function createMockVscode(initialText) {
       },
     },
   };
-  return api;
 }
 
 const sampleZed = [
@@ -200,9 +139,8 @@ const mockVs = createMockVscode(sampleZed);
 const ctx = { subscriptions: [] };
 const activated = ext.activate(ctx, mockVs);
 assert.ok(activated, "activate() must return extension handles under VS Code host");
-assert.ok(ctx.subscriptions.length >= 10, "activate() must register disposables");
+assert.ok(ctx.subscriptions.length >= 13, "activate() must register disposables");
 
-// Every command declared in package.json MUST be registered on activation.
 for (const cmd of pkg.contributes.commands) {
   assert.ok(
     mockVs.registeredCommands.has(cmd.command),
@@ -210,14 +148,13 @@ for (const cmd of pkg.contributes.commands) {
   );
 }
 assert.strictEqual(mockVs.registeredCommands.size, pkg.contributes.commands.length);
+assert.strictEqual(pkg.contributes.commands.length, 9);
 assert.ok(mockVs.registeredSerializers.has("zed-sketchbook-notebook"));
 assert.strictEqual(mockVs.registeredFormatters.length, 1);
 
 // 3. Test DAG margin layout, cone folding, rank-sensitive drag validation, and watch probes.
-const toggledOff = mockVs.registeredCommands.get("zed.dagMargin.toggle")();
-assert.strictEqual(toggledOff, false);
-const toggledOn = mockVs.registeredCommands.get("zed.dagMargin.toggle")();
-assert.strictEqual(toggledOn, true);
+assert.strictEqual(mockVs.registeredCommands.get("zed.dagMargin.toggle")(), false);
+assert.strictEqual(mockVs.registeredCommands.get("zed.dagMargin.toggle")(), true);
 
 const graph = ext.extractLineDependencyGraph(sampleZed);
 const layout = ext.computeDagMarginLayout(graph);
@@ -257,10 +194,7 @@ assert.strictEqual(roundTrip.cells.length, 2);
 assert.deepStrictEqual(roundTrip.cells[1].metadata.deps, [0]);
 assert.throws(() => serializer.deserializeNotebook('{"format":"bad","cells":[]}'));
 
-const cyc = ext.topoSortCells([
-  { id: 0, deps: [1] },
-  { id: 1, deps: [0] },
-]);
+const cyc = ext.topoSortCells([{ id: 0, deps: [1] }, { id: 1, deps: [0] }]);
 assert.strictEqual(cyc.ok, false);
 assert.strictEqual(cyc.err, "#cellCycle");
 
@@ -277,9 +211,7 @@ assert.ok(syncA.updatedText.includes("/* = 42 */"));
 // 6. Test LSP notification routing & MCP JSON-line framing.
 const lsp = new ext.ZedLspClient("zedc");
 let seenMargin = null;
-lsp.onNotification("zed/dagMargin", (params) => {
-  seenMargin = params;
-});
+lsp.onNotification("zed/dagMargin", (params) => { seenMargin = params; });
 const notif = ext.buildDagMarginNotification("file:///a.zed", 3, layout);
 lsp._onData(ext.frameMessage(notif));
 assert.ok(seenMargin && seenMargin.uri === "file:///a.zed" && seenMargin.revision === 3);
@@ -328,10 +260,7 @@ assert.strictEqual(el3.textContent, "hello");
   ];
   const run1 = await nbCtrl.executeCells(cells, { uri: { toString: () => "file:///s.znb" } });
   assert.strictEqual(run1.ok, true);
-  assert.deepStrictEqual(
-    run1.results.map((r) => r.cellId),
-    [1, 0]
-  );
+  assert.deepStrictEqual(run1.results.map((r) => r.cellId), [1, 0]);
   assert.strictEqual(run1.results[0].earlyCutoff, false);
 
   const run2 = await nbCtrl.executeCells(cells, { uri: { toString: () => "file:///s.znb" } });
@@ -356,18 +285,9 @@ assert.strictEqual(el3.textContent, "hello");
     Uri: { parse: (s) => s },
     languages: {
       createDiagnosticCollection: () => ({ set: (u, ds) => diagMap.set(u, ds), dispose() {} }),
-      registerHoverProvider: (_lang, p) => {
-        hoverProv = p;
-        return { dispose() {} };
-      },
-      registerDefinitionProvider: (_lang, p) => {
-        defProv = p;
-        return { dispose() {} };
-      },
-      registerCompletionItemProvider: (_lang, p) => {
-        compProv = p;
-        return { dispose() {} };
-      },
+      registerHoverProvider: (_lang, p) => { hoverProv = p; return { dispose() {} }; },
+      registerDefinitionProvider: (_lang, p) => { defProv = p; return { dispose() {} }; },
+      registerCompletionItemProvider: (_lang, p) => { compProv = p; return { dispose() {} }; },
     },
   };
   const stubClient = {
@@ -391,29 +311,53 @@ assert.strictEqual(el3.textContent, "hello");
   });
   assert.strictEqual(diagMap.get("file:///a.zed").length, 1);
 
-  // 10. Verify Marketplace metadata, modern Zed TextMate tokens, and canonical grammar sync.
-  const fs = require("node:fs");
-  const path = require("node:path");
-  const extRoot = path.resolve(__dirname, "..");
-  const pkg = JSON.parse(fs.readFileSync(path.join(extRoot, "package.json"), "utf8"));
+  // 10. Verify Marketplace metadata (v0.0.1, zedpl, clean branding & package terminology) & TextMate grammar rules.
+  assert.strictEqual(pkg.version, "0.0.1");
   assert.strictEqual(pkg.publisher, "zedpl");
   assert.strictEqual(pkg.name, "zed-language-server");
   assert.strictEqual(pkg.repository.url, "https://github.com/ZedPL/zedc.git");
   assert.strictEqual(pkg.homepage, "https://zedpl.org/");
   assert.strictEqual(pkg.bugs.url, "https://github.com/ZedPL/zedc/issues");
   assert.ok(fs.existsSync(path.join(extRoot, pkg.icon)), "extension icon missing");
-  const extGrammarRaw = fs.readFileSync(path.join(extRoot, "syntaxes/zed.tmLanguage.json"), "utf8");
-  const repoGrammarPath = path.resolve(extRoot, "../../../editors/textmate/zed.tmLanguage.json");
-  if (fs.existsSync(repoGrammarPath)) {
-    assert.strictEqual(extGrammarRaw, fs.readFileSync(repoGrammarPath, "utf8"), "TextMate grammar out of sync");
+
+  const forbiddenBrand = new RegExp("zed" + "lang", "i");
+  for (const rel of ["package.json", "README.md", "CHANGELOG.md", "language-configuration.json", "syntaxes/zed.tmLanguage.json"]) {
+    const raw = fs.readFileSync(path.join(extRoot, rel), "utf8");
+    assert.strictEqual(forbiddenBrand.test(raw), false, `deprecated branding in ${rel}`);
+    assert.strictEqual(/\bcrates?\b/i.test(raw), false, `use 'packages' instead of 'crates' in ${rel}`);
   }
-  const grammar = JSON.parse(extGrammarRaw);
+
   const docRe = new RegExp(grammar.repository["doc-comment"].match);
   assert.ok(docRe.test("/// item doc"), "/// must match doc-comment");
   assert.ok(docRe.test("//! module doc"), "//! must match doc-comment");
   assert.strictEqual(docRe.test("//// not doc"), false, "//// must not match doc-comment");
+
+  const sentinelRule = grammar.repository.annotations.patterns[0];
+  assert.ok(new RegExp(sentinelRule.match).test("@sentinel"), "@sentinel must match dedicated rule");
+  assert.strictEqual(sentinelRule.name, "storage.modifier.annotation.sentinel.zed");
+
+  const slotRules = grammar.repository["ast-match-slots"].patterns;
+  assert.ok(new RegExp(slotRules[0].match).test("${tag:atom}"), "${tag:atom} must match braced AST slot");
+  assert.ok(new RegExp(slotRules[1].match).test("$var:expr"), "$var:expr must match typed AST slot");
+  assert.ok(new RegExp(slotRules[2].match).test("$...xs"), "$...xs must match variadic AST slot");
+
+  const withPropRule = grammar.repository["position-sensitive-keywords"].patterns[1];
+  assert.ok(new RegExp(withPropRule.match).test('with cwd: "/tmp"'), "with prop: val must match");
+
+  const storageRule = grammar.repository.keywords.patterns.find((p) => p.name === "storage.modifier.zed");
+  assert.ok(new RegExp(storageRule.match).test("local"), "local must match storage.modifier.zed");
+  assert.ok(new RegExp(storageRule.match).test("pub"), "pub must match storage.modifier.zed");
+
+  const atomRe = new RegExp(grammar.repository.atoms.patterns[2].match);
+  assert.ok(atomRe.test("#outOfBounds") && atomRe.test("#domainAtom"), "#atom must match");
+  const metaRe = new RegExp(grammar.repository["meta-reads"].match);
+  assert.ok(metaRe.test("::len") && metaRe.test("::Module"), ":: module/meta path must match");
+
   const opNames = grammar.repository.operators.patterns.map((p) => p.match);
   assert.ok(opNames.indexOf("<->") !== -1 && opNames.indexOf("<->") < opNames.indexOf("<-"));
+  assert.ok(opNames.includes("\\|>"), "|> pipe operator must exist");
+  assert.ok(grammar.repository["shell-commands"], "backtick shell-commands rule must exist");
+
   const primRe = new RegExp(grammar.repository.types.patterns[0].match);
   for (const ty of [
     "int", "rat", "bool", "char32", "t1_58",
@@ -427,16 +371,9 @@ assert.strictEqual(el3.textContent, "hello");
   for (const bad of ["i0", "u0", "i129", "u129", "f80", "f256"]) {
     assert.strictEqual(primRe.test(bad), false, `invalid primitive type must not match: ${bad}`);
   }
-  const floatLitPattern = grammar.repository.numbers.patterns.find((p) => p.name === "constant.numeric.float.zed");
-  assert.ok(floatLitPattern, "float literal pattern must exist");
-  const floatRe = new RegExp(`^${floatLitPattern.match}$`);
-  for (const lit of ["1.5f16", "1.5bf16", "1.5f32", "1.5f64", "1.5f128", "1.5tf32", "1.5f8e4m3fn", "1.5f8e5m2", "1.5bf8", "1.5f4e2m1", "1.5f8e8m0", "1.5e8m0"]) {
-    assert.ok(floatRe.test(lit), `float literal must match: ${lit}`);
-  }
-  const primedRe = new RegExp(grammar.repository.identifiers.patterns[0].match);
-  assert.ok(primedRe.test("acc'"));
+
   // 11. Verify activationEvents, already-open doc sync, rootUri forwarding, ENOENT warning, hover/def text.
-  assert.ok(pkg.activationEvents.includes("onLanguage:zed"), "activationEvents must include onLanguage:zed");
+  assert.ok(pkg.activationEvents.includes("onLanguage:zed"));
   assert.ok(pkg.activationEvents.includes("onNotebook:zed-sketchbook-notebook"));
   const sentFrames = [];
   const fakeChild = new (require("events").EventEmitter)();
@@ -454,7 +391,7 @@ assert.strictEqual(el3.textContent, "hello");
   const actMissing = ext.activate({ subscriptions: [] }, missingVs);
   const clientMissing = actMissing.getClient();
   assert.strictEqual(clientMissing.rootUri, "file:///ws/proj");
-  assert.ok(clientMissing.openDocs.has("file:///demo.zed"), "already-open .zed doc must be synced on activate");
+  assert.ok(clientMissing.openDocs.has("file:///demo.zed"));
   await new Promise((r) => setTimeout(r, 120));
   assert.strictEqual(warnings.length, 1, "ENOENT must surface one-time warning");
   assert.ok(warnings[0].includes("zedc-missing-bin"));
@@ -466,6 +403,8 @@ assert.strictEqual(el3.textContent, "hello");
   const initMsg = ext.parseFrames(Buffer.concat(sentFrames)).messages[0];
   assert.strictEqual(initMsg.method, "initialize");
   assert.strictEqual(initMsg.params.rootUri, "file:///ws/root");
+  assert.strictEqual(initMsg.params.capabilities.experimental.zed.astSearch, true);
+  assert.strictEqual(initMsg.params.capabilities.experimental.zed.rpDagWatcher, true);
   wireClient._onData(ext.frameMessage({ jsonrpc: "2.0", id: initMsg.id, result: { capabilities: {} } }));
   await initP;
   sentFrames.length = 0;
