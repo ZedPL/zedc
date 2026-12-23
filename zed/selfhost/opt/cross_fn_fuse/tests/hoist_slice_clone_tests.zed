@@ -1,0 +1,417 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_slice_clone`.
+//!
+//! Exercises `clone_consumer_step_slice`, `clone_projected_gamma`, branch cloning, output allocation, and
+//! every structural error path (non-gamma, empty inputs, OOB forwarded/output indices, non-flat live nodes).
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_region_at,
+};
+import opt.cross_fn_fuse.hoist_slice.{build_region_slice_plan};
+import opt.cross_fn_fuse.hoist_slice_clone.{clone_consumer_step_slice, clone_projected_gamma};
+import opt.cross_fn_fuse.types.{ProjectedGammaPlan, RegionSlicePlan, SliceCtx, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+};
+import opt.cross_fn_fuse_ir.types.{ConsumerAccSlot, CountedStreamConsumer, NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends a single `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` into `rid` and returns `(m1, nid, outs)`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Emits a `#constVal` node attached to `rid`.
+local add_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    (m1, nid, vid) = emit_const_in(m, rid, cv, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a binary `#prim` node attached to `rid`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, lhs, rhs, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a 2-way `#gamma` node attached to `rid`.
+local add_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    pred: ValueId,
+    fwds: [ValueId],
+    br_f: RegionId,
+    br_t: RegionId,
+    out_tys: [ZirType],
+) -> (ZirModule, NodeId, [ValueId]) {
+    facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < out_tys.len;
+        fs*.push(edge_fact_typed(out_tys[i]));
+    }.fs;
+    (m1, nid, outs) = emit_gamma_2way(m, rid, pred, fwds, br_f, br_t, facts);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, outs)
+}
+
+/// Tests `clone_consumer_step_slice` end-to-end on a consumer body containing a dead node, flat arithmetic,
+/// loop invariants, stream index binding (`#some` and `#none`), and a projected `#gamma`.
+test_clone_consumer_step_slice_end_to_end() -> bool {
+    (m0, r_dst) = push_reg(zir_module_new(), Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m1, r_cons) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, r_bf) = push_reg(m1, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m3, r_bt) = push_reg(m2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+
+    (m4, dst_elem) = push_param(m3, r_dst, #int);
+    (m5, dst_acc) = push_param(m4, r_dst, #int);
+    (m6, dst_idx) = push_param(m5, r_dst, #int);
+    (m7, dst_inv) = push_param(m6, r_dst, #int);
+
+    // Consumer params: [p_j, p_acc, p_inv, p_unused].
+    (m8, p_j) = push_param(m7, r_cons, #int);
+    (m9, p_acc) = push_param(m8, r_cons, #int);
+    (m10, p_inv) = push_param(m9, r_cons, #int);
+    (m11, p_unused) = push_param(m10, r_cons, #int);
+    // Element read (mapped via elem_vals), dead node, predicate, and projected 2-way gamma.
+    (m12, _, v_elem_arr) = push_node(m11, r_cons, #prim(#arrayGet), [p_unused, p_j], [#int]);
+    v_elem = get_int(v_elem_arr, 0, NO_IDX);
+    (m13, _, _) = add_binop(m12, r_cons, #mul, p_unused, p_unused, #int);
+    (m14, _, v_zero) = add_const(m13, r_cons, #int(0), #int);
+    (m15, _, v_pred) = add_binop(m14, r_cons, #gt, v_elem, v_zero, #bool);
+
+    // Branch false keeps p_acc unchanged; branch true computes acc + elem + inv + j.
+    (m16, _) = push_param(m15, r_bf, #int);
+    (m17, bf_acc) = push_param(m16, r_bf, #int);
+    m18 = set_region_at(m17, r_bf, get_region_at(m17, r_bf) with { results = [v_zero, bf_acc] });
+
+    (m19, _) = push_param(m18, r_bt, #int);
+    (m20, bt_acc) = push_param(m19, r_bt, #int);
+    (m21, _, bt_s1) = add_binop(m20, r_bt, #add, bt_acc, v_elem, #int);
+    (m22, _, bt_s2) = add_binop(m21, r_bt, #add, bt_s1, p_inv, #int);
+    (m23, _, bt_s3) = add_binop(m22, r_bt, #add, bt_s2, p_j, #int);
+    m24 = set_region_at(m23, r_bt, get_region_at(m23, r_bt) with { results = [v_zero, bt_s3] });
+
+    (m25, _, g_outs) = add_gamma(m24, r_cons, v_pred, [p_unused, p_acc], r_bf, r_bt, [#int, #int]);
+    acc_next = get_int(g_outs, 1, NO_IDX);
+
+    sub: int ->? bool = Map().set(r_cons, true).set(r_bf, true).set(r_bt, true);
+    ctx = SliceCtx(
+        elem_vals: [v_elem],
+        j_param: p_j,
+        disallowed: Map(),
+        cons_subtree: sub,
+        dead_guard_r0: NO_IDX,
+        dead_guard_r1: NO_IDX,
+    );
+    plan_opt = build_region_slice_plan(m25, r_cons, [acc_next], ctx, 0, false, [], []);
+    slot = ConsumerAccSlot(
+        init_val: dst_acc,
+        body_param: p_acc,
+        body_next: acc_next,
+        caller_out: NO_IDX,
+        fact: edge_fact_typed(#int),
+    );
+    cons = CountedStreamConsumer(
+        outer_node: NO_IDX,
+        has_guard: false,
+        guard_gamma: NO_IDX,
+        pre_len_node: NO_IDX,
+        pre_cmp_node: NO_IDX,
+        cons_theta: NO_IDX,
+        cons_body: r_cons,
+        j_param: p_j,
+        uses_idx: true,
+        elem_vals: [v_elem],
+        inv_params: [p_inv],
+        inv_inits: [dst_inv],
+        acc_slots: [slot],
+        skip_nodes: [],
+    );
+
+    match plan_opt {
+        #none -> false,
+        #some((plan, _, _, _)) -> {
+            // Clone with cur_stream_idx = #some(dst_idx): expect const(0), gt, projected gamma (3 nodes).
+            some_ok = match clone_consumer_step_slice(
+                m25,
+                r_dst,
+                cons,
+                plan,
+                dst_elem,
+                [dst_acc],
+                #some(dst_idx),
+            ) {
+                #some((m_cl, created, nexts)) -> {
+                    g_new = get_int(created, 2, NO_IDX);
+                    g_ins_new = node_ins(m_cl, g_new);
+                    g_outs_new = node_outs(m_cl, g_new);
+                    brs_ok = match get_node_at(m_cl, g_new).kind {
+                        #gamma(sp) -> {
+                            brs = region_pool_list(m_cl, sp);
+                            brs.len == 2
+                                && get_region_at(m_cl, get_int(brs, 0, NO_IDX)).params.len == 1
+                                && get_region_at(m_cl, get_int(brs, 1, NO_IDX)).params.len == 1
+                        },
+                        _ -> false,
+                    };
+                    created.len == 3
+                        && nexts.len == 1
+                        && g_ins_new.len == 2
+                        && get_int(g_ins_new, 1, NO_IDX) == dst_acc
+                        && g_outs_new.len == 1
+                        && get_int(nexts, 0, NO_IDX) == get_int(g_outs_new, 0, NO_IDX)
+                        && brs_ok
+                },
+                #none -> false,
+            };
+            // Clone with cur_stream_idx = #none also succeeds (leaving j_param unmapped).
+            none_ok = clone_consumer_step_slice(m25, r_dst, cons, plan, dst_elem, [dst_acc], #none) is #some(
+                _,
+            );
+            some_ok && none_ok
+        },
+    }
+}
+
+/// Tests all error/rejection branches in `clone_consumer_step_slice`, `clone_sliced_region_nodes`,
+/// `clone_projected_gamma`, `clone_projected_gamma_branch`, and `alloc_cloned_gamma_outputs`.
+test_clone_projected_gamma_and_error_paths() -> bool {
+    (m0, r_dst) = push_reg(zir_module_new(), Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m1, r_src) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, r_sub) = push_reg(m1, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m3, r_b0) = push_reg(m2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m4, r_b1) = push_reg(m3, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+
+    (m5, p_cond) = push_param(m4, r_src, #bool);
+    (m6, p_val) = push_param(m5, r_src, #int);
+    // Non-flat theta node inside r_src (clone_flat_node fails -> #none).
+    (m7, n_th, th_outs) = push_node(m6, r_src, #theta(r_sub), [p_val], [#int]);
+    v_th = get_int(th_outs, 0, NO_IDX);
+    // Gamma with 0 inputs (src_ins.len == 0 -> #none).
+    (m8, n_gam_empty, _) = push_node(m7, r_src, #gamma(id_span_empty()), [], [#int]);
+
+    // Normal 2-way gamma where b0 has 1 param, 1 result, and a live non-flat theta node for error testing.
+    (m9, b0_p0) = push_param(m8, r_b0, #int);
+    (m10, n_b0_th, _) = push_node(m9, r_b0, #theta(r_sub), [b0_p0], [#int]);
+    m11 = set_region_at(m10, r_b0, get_region_at(m10, r_b0) with { results = [b0_p0] });
+    (m12, b1_p0) = push_param(m11, r_b1, #int);
+    m13 = set_region_at(m12, r_b1, get_region_at(m12, r_b1) with { results = [b1_p0] });
+    // Gamma has 2 outputs while branches have 1 result so keep_outputs=[1] tests oi < sreg.results.len false.
+    (m14, n_gam, g_outs) = add_gamma(m13, r_src, p_cond, [p_val], r_b0, r_b1, [#int, #int]);
+
+    empty_bp = RegionSlicePlan(live_nodes: Map(), gammas: Map(), used_param_indices: []);
+    vm0: int ->? ValueId = Map();
+
+    // 1. clone_projected_gamma on non-gamma node -> #none.
+    non_gam_ok = clone_projected_gamma(
+        m14,
+        n_th,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [], branch_plans: []),
+        vm0,
+    ) is #none;
+
+    // 2. clone_projected_gamma on 0-input gamma -> #none.
+    no_ins_ok = clone_projected_gamma(
+        m14,
+        n_gam_empty,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [], branch_plans: []),
+        vm0,
+    ) is #none;
+
+    // 3. OOB keep_fwds against src_ins (slot >= src_ins.len and slot < 0).
+    bad_fwd_hi = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [5], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+    bad_fwd_neg = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [-2], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+
+    // 4. Branch param OOB: keep_fwds=[0] valid for src_ins, but b0 has 0 params (and fi=-1 when slot=0).
+    m_b0_nop = set_region_at(m14, r_b0, get_region_at(m14, r_b0) with { params = [] });
+    bad_br_p_hi = clone_projected_gamma(
+        m_b0_nop,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [0], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+    bad_br_p_neg = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [-1], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+
+    // 5. Branch clone_sliced_region_nodes fails due to live non-flat theta node in b0.
+    bad_bp = RegionSlicePlan(live_nodes: Map().set(n_b0_th, true), gammas: Map(), used_param_indices: []);
+    bad_br_body = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [0], keep_fwds: [0], branch_plans: [bad_bp, empty_bp]),
+        vm0,
+    ) is #none;
+
+    // 6. keep_outputs=[1]: sreg.results.len == 1 (hits oi < sreg.results.len false), src_outs.len == 2 (ok).
+    short_res_ok = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [1], keep_fwds: [0], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #some(_);
+
+    // 7. alloc_cloned_gamma_outputs OOB: keep_outputs=[5] and keep_outputs=[-1] -> #none.
+    bad_out_hi = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [5], keep_fwds: [0], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+    bad_out_neg = clone_projected_gamma(
+        m14,
+        n_gam,
+        r_dst,
+        ProjectedGammaPlan(keep_outputs: [-1], keep_fwds: [0], branch_plans: [empty_bp, empty_bp]),
+        vm0,
+    ) is #none;
+
+    // 8. clone_consumer_step_slice error propagation: live non-flat node AND failing projected gamma.
+    slot = ConsumerAccSlot(
+        init_val: p_val,
+        body_param: p_val,
+        body_next: v_th,
+        caller_out: NO_IDX,
+        fact: edge_fact_typed(#int),
+    );
+    cons = CountedStreamConsumer(
+        outer_node: NO_IDX,
+        has_guard: false,
+        guard_gamma: NO_IDX,
+        pre_len_node: NO_IDX,
+        pre_cmp_node: NO_IDX,
+        cons_theta: NO_IDX,
+        cons_body: r_src,
+        j_param: p_val,
+        uses_idx: false,
+        elem_vals: [],
+        inv_params: [],
+        inv_inits: [],
+        acc_slots: [slot],
+        skip_nodes: [],
+    );
+    plan_flat_fail = RegionSlicePlan(
+        live_nodes: Map().set(n_th, true),
+        gammas: Map(),
+        used_param_indices: [],
+    );
+    bad_gplan = ProjectedGammaPlan(keep_outputs: [9], keep_fwds: [], branch_plans: [empty_bp, empty_bp]);
+    plan_gam_fail = RegionSlicePlan(
+        live_nodes: Map().set(n_gam, true),
+        gammas: Map().set(n_gam, bad_gplan),
+        used_param_indices: [],
+    );
+    step_flat_fail = clone_consumer_step_slice(
+        m14,
+        r_dst,
+        cons,
+        plan_flat_fail,
+        p_val,
+        [p_val],
+        #none,
+    ) is #none;
+    step_gam_fail = clone_consumer_step_slice(
+        m14,
+        r_dst,
+        cons,
+        plan_gam_fail,
+        p_val,
+        [p_val],
+        #none,
+    ) is #none;
+
+    non_gam_ok
+        && no_ins_ok
+        && bad_fwd_hi
+        && bad_fwd_neg
+        && bad_br_p_hi
+        && bad_br_p_neg
+        && bad_br_body
+        && short_res_ok
+        && bad_out_hi
+        && bad_out_neg
+        && step_flat_fail
+        && step_gam_fail
+        && g_outs.len == 2
+}

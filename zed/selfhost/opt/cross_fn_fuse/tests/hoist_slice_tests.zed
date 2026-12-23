@@ -1,0 +1,421 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_slice`.
+//!
+//! Exercises `build_region_slice_plan`, `slice_with_internal_state_closure`, projected `#gamma` slicing,
+//! nested non-`#gamma` capture validation, parameter sorting, deduplication, and fail-closed rejections.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_region_at,
+};
+import opt.cross_fn_fuse.hoist_slice.{
+    MAX_SLICE_DEPTH,
+    build_region_slice_plan,
+    slice_with_internal_state_closure,
+};
+import opt.cross_fn_fuse.types.{SliceCtx, contains_int, get_int, has_key};
+import opt.cross_fn_fuse_ir.ir_util.{append_value_pool, get_region_at};
+import opt.cross_fn_fuse_ir.types.{ConsumerAccSlot, NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends a single `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` into `rid` and returns `(m1, nid, outs)`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Emits a `#constVal` node attached to `rid`.
+local add_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    (m1, nid, vid) = emit_const_in(m, rid, cv, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a binary `#prim` node attached to `rid`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, lhs, rhs, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a 2-way `#gamma` node attached to `rid`.
+local add_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    pred: ValueId,
+    fwds: [ValueId],
+    br_f: RegionId,
+    br_t: RegionId,
+    out_tys: [ZirType],
+) -> (ZirModule, NodeId, [ValueId]) {
+    facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < out_tys.len;
+        fs*.push(edge_fact_typed(out_tys[i]));
+    }.fs;
+    (m1, nid, outs) = emit_gamma_2way(m, rid, pred, fwds, br_f, br_t, facts);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, outs)
+}
+
+/// Tests flat backward slicing, dead-node pruning, parameter sorting, outer/parent capture classification,
+/// and depth/bounds/disallowed/dead-guard rejections in `build_region_slice_plan`.
+test_hoist_slice_flat_and_classification() -> bool {
+    (m0, r_outer) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_body) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, r_guard0) = push_reg(m1, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m3, r_guard1) = push_reg(m2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m4, r_parent) = push_reg(m3, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+
+    (m5, v_outer) = push_param(m4, r_outer, #int);
+    (m6, v_bad) = push_param(m5, r_outer, #int);
+    (m7, v_g0) = push_param(m6, r_guard0, #int);
+    (m8, v_g1) = push_param(m7, r_guard1, #int);
+    (m9, v_par) = push_param(m8, r_parent, #int);
+
+    // Region params: [p_j, p_a, p_b]; reference p_b before p_a to test sort_ints_asc on unsorted indices.
+    (m10, p_j) = push_param(m9, r_body, #int);
+    (m11, p_a) = push_param(m10, r_body, #int);
+    (m12, p_b) = push_param(m11, r_body, #int);
+    // Element read node (in elem_vals) should NOT be marked live even when referenced.
+    (m13, n_elem, v_elem_arr) = push_node(m12, r_body, #prim(#arrayGet), [v_outer, p_j], [#int]);
+    v_elem = get_int(v_elem_arr, 0, NO_IDX);
+    // Dead node should be omitted from plan.live_nodes.
+    (m14, n_dead, _) = add_binop(m13, r_body, #mul, p_a, p_b, #int);
+    // Live chain using p_b, p_a, p_j, v_elem, v_outer (outer capture), and v_par (parent capture).
+    (m15, n_s1, v_s1) = add_binop(m14, r_body, #add, p_b, v_elem, #int);
+    (m16, n_s2, v_s2) = add_binop(m15, r_body, #add, v_s1, p_a, #int);
+    (m17, n_s3, v_s3) = add_binop(m16, r_body, #add, v_s2, p_j, #int);
+    (m18, n_s4, v_s4) = add_binop(m17, r_body, #add, v_s3, v_outer, #int);
+    (m19, n_s5, v_s5) = add_binop(m18, r_body, #add, v_s4, v_par, #int);
+    // Reject-target nodes reading disallowed / dead_guard_r0 / dead_guard_r1.
+    (m20, _, v_use_bad) = add_binop(m19, r_body, #add, p_a, v_bad, #int);
+    (m21, _, v_use_g0) = add_binop(m20, r_body, #add, p_a, v_g0, #int);
+    (m22, _, v_use_g1) = add_binop(m21, r_body, #add, p_a, v_g1, #int);
+
+    sub: int ->? bool = Map().set(r_body, true).set(r_parent, true);
+    dis: int ->? bool = Map().set(v_bad, true);
+    ctx = SliceCtx(
+        elem_vals: [v_elem],
+        j_param: p_j,
+        disallowed: dis,
+        cons_subtree: sub,
+        dead_guard_r0: r_guard0,
+        dead_guard_r1: r_guard1,
+    );
+
+    // Depth and region bounds rejections.
+    bounds_ok = build_region_slice_plan(m22, r_body, [v_s5], ctx, MAX_SLICE_DEPTH + 1, false, [], []) is #none
+        && build_region_slice_plan(m22, -1, [v_s5], ctx, 0, false, [], []) is #none
+        && build_region_slice_plan(m22, 99, [v_s5], ctx, 0, false, [], []) is #none;
+
+    // Positive slice: verify live/dead nodes, sorted used_param_indices, uses_idx, outer & parent captures.
+    pos_ok = match build_region_slice_plan(m22, r_body, [v_s5], ctx, 0, false, [], []) {
+        #some((plan, uses_idx, caps, pcaps)) -> !has_key(plan.live_nodes, n_dead)
+            && !has_key(plan.live_nodes, n_elem)
+            && has_key(plan.live_nodes, n_s1)
+            && has_key(plan.live_nodes, n_s2)
+            && has_key(plan.live_nodes, n_s3)
+            && has_key(plan.live_nodes, n_s4)
+            && has_key(plan.live_nodes, n_s5)
+            && uses_idx
+            && plan.used_param_indices.len == 3
+            && get_int(plan.used_param_indices, 0, -1) == 0
+            && get_int(plan.used_param_indices, 1, -1) == 1
+            && get_int(plan.used_param_indices, 2, -1) == 2
+            && caps.len == 1
+            && get_int(caps, 0, -1) == v_outer
+            && pcaps.len == 1
+            && get_int(pcaps, 0, -1) == v_par,
+        #none -> false,
+    };
+
+    // Passing v_outer already in captured_outer0 tests outer-capture deduplication (!contains_int false).
+    dedup_ok = match build_region_slice_plan(m22, r_body, [v_s5], ctx, 0, false, [v_outer], []) {
+        #some((_, _, caps, _)) -> caps.len == 1 && get_int(caps, 0, -1) == v_outer,
+        #none -> false,
+    };
+
+    // Rejections for disallowed value, dead_guard_r0, and dead_guard_r1.
+    rej_ok = build_region_slice_plan(m22, r_body, [v_use_bad], ctx, 0, false, [], []) is #none
+        && build_region_slice_plan(m22, r_body, [v_use_g0], ctx, 0, false, [], []) is #none
+        && build_region_slice_plan(m22, r_body, [v_use_g1], ctx, 0, false, [], []) is #none;
+
+    bounds_ok && pos_ok && dedup_ok && rej_ok
+}
+
+/// Tests projected `#gamma` slicing (`build_projected_gamma_plan` and `finalize_projected_gamma_plan`):
+/// partial output projection, forwarded parameter pruning, parent captures from branches, and rejections.
+test_hoist_slice_projected_gamma() -> bool {
+    (m0, r_outer) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_body) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, r_bf) = push_reg(m1, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m3, r_bt) = push_reg(m2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+
+    (m4, v_bad) = push_param(m3, r_outer, #int);
+    (m5, p_cond) = push_param(m4, r_body, #bool);
+    (m6, p_unused) = push_param(m5, r_body, #int);
+    (m7, p_acc) = push_param(m6, r_body, #int);
+    (m8, n_cap_def, v_cap) = add_const(m7, r_body, #int(7), #int);
+
+    // Branch params: [unused_fwd (slot 0), acc_fwd (slot 1)]; branches only use slot 1 + capture v_cap.
+    (m9, _) = push_param(m8, r_bf, #int);
+    (m10, bf_acc) = push_param(m9, r_bf, #int);
+    (m11, n_bf_add, v_bf_res) = add_binop(m10, r_bf, #add, bf_acc, v_cap, #int);
+    (m12, _, v_bf_dead) = add_const(m11, r_bf, #int(99), #int);
+    m13 = set_region_at(m12, r_bf, get_region_at(m12, r_bf) with { results = [v_bf_dead, v_bf_res] });
+
+    (m14, _) = push_param(m13, r_bt, #int);
+    (m15, bt_acc) = push_param(m14, r_bt, #int);
+    (m16, _, v_bt_dead) = add_const(m15, r_bt, #int(88), #int);
+    m17 = set_region_at(m16, r_bt, get_region_at(m16, r_bt) with { results = [v_bt_dead, bt_acc] });
+
+    // Gamma has 2 forwarded inputs ([p_unused, p_acc]) and 2 outputs ([dead_out, live_out]).
+    (m18, n_gam, g_outs) = add_gamma(m17, r_body, p_cond, [p_unused, p_acc], r_bf, r_bt, [#int, #int]);
+    g_live = get_int(g_outs, 1, NO_IDX);
+
+    sub: int ->? bool = Map().set(r_body, true).set(r_bf, true).set(r_bt, true);
+    dis: int ->? bool = Map().set(v_bad, true);
+    ctx = SliceCtx(
+        elem_vals: [],
+        j_param: NO_IDX,
+        disallowed: dis,
+        cons_subtree: sub,
+        dead_guard_r0: NO_IDX,
+        dead_guard_r1: NO_IDX,
+    );
+
+    // Positive projected gamma: keeps only output 1, fwd slot 1 (p_acc), marks n_cap_def live via child_caps!
+    proj_ok = match build_region_slice_plan(m18, r_body, [g_live], ctx, 0, false, [], []) {
+        #some((plan, _, _, _)) -> has_key(plan.live_nodes, n_gam)
+            && has_key(plan.live_nodes, n_cap_def)
+            && match plan.gammas.get(n_gam) {
+                #notFound -> false,
+                gp -> gp.keep_outputs.len == 1
+                    && get_int(gp.keep_outputs, 0, -1) == 1
+                    && gp.keep_fwds.len == 1
+                    && get_int(gp.keep_fwds, 0, -1) == 1
+                    && gp.branch_plans.len == 2
+                    && has_key(gp.branch_plans[0].live_nodes, n_bf_add),
+            },
+        #none -> false,
+    };
+
+    // Rejection 1: depth == MAX_SLICE_DEPTH makes child branch exceed MAX_SLICE_DEPTH.
+    depth_fail = build_region_slice_plan(m18, r_body, [g_live], ctx, MAX_SLICE_DEPTH, false, [], []) is #none;
+
+    // Rejection 2: gamma with 0 inputs (gins.len == 0).
+    (m19, _, g0_outs) = push_node(m18, r_body, #gamma(id_span_empty()), [], [#int]);
+    no_ins_fail = build_region_slice_plan(
+        m19,
+        r_body,
+        [get_int(g0_outs, 0, NO_IDX)],
+        ctx,
+        0,
+        false,
+        [],
+        [],
+    ) is #none;
+
+    // Rejection 3: gamma branch missing output index 1 (results.len == 1 < 2).
+    m_short_br = set_region_at(m18, r_bt, get_region_at(m18, r_bt) with { results = [v_bt_dead] });
+    short_br_fail = build_region_slice_plan(m_short_br, r_body, [g_live], ctx, 0, false, [], []) is #none;
+
+    // Rejection 4: gamma branch references disallowed value.
+    m_bad_br = set_region_at(m18, r_bt, get_region_at(m18, r_bt) with { results = [v_bt_dead, v_bad] });
+    bad_br_fail = build_region_slice_plan(m_bad_br, r_body, [g_live], ctx, 0, false, [], []) is #none;
+
+    proj_ok && depth_fail && no_ins_fail && short_br_fail && bad_br_fail
+}
+
+/// Tests `inspect_nested_node_captures` for live non-`#gamma` nested regions (`#theta` inside consumer):
+/// elem_vals, j_param, internal nested value, cons_subtree parent value, outer capture + dedup, and errors.
+test_hoist_slice_nested_non_gamma_captures() -> bool {
+    (m0, r_outer) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_body) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, r_inner) = push_reg(m1, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m3, r_g0) = push_reg(m2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m4, r_g1) = push_reg(m3, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+
+    (m5, v_out) = push_param(m4, r_outer, #int);
+    (m6, v_dis) = push_param(m5, r_outer, #int);
+    (m7, v_g0) = push_param(m6, r_g0, #int);
+    (m8, v_g1) = push_param(m7, r_g1, #int);
+
+    (m9, p_j) = push_param(m8, r_body, #int);
+    (m10, _, v_elem_arr) = push_node(m9, r_body, #prim(#arrayGet), [v_out, p_j], [#int]);
+    v_elem = get_int(v_elem_arr, 0, NO_IDX);
+    (m11, n_body_c, v_body_c) = add_const(m10, r_body, #int(5), #int);
+
+    // Inside nested theta r_inner: read v_elem, p_j, v_body_c (cons_subtree), v_out (outer, twice), and
+    // local.
+    (m12, p_in) = push_param(m11, r_inner, #int);
+    (m13, _, v_t1) = add_binop(m12, r_inner, #add, p_in, v_elem, #int);
+    (m14, _, v_t2) = add_binop(m13, r_inner, #add, v_t1, p_j, #int);
+    (m15, _, v_t3) = add_binop(m14, r_inner, #add, v_t2, v_body_c, #int);
+    (m16, _, v_t4) = add_binop(m15, r_inner, #add, v_t3, v_out, #int);
+    (m17, _, v_t5) = add_binop(m16, r_inner, #add, v_t4, v_out, #int);
+    m18 = set_region_at(m17, r_inner, get_region_at(m17, r_inner) with { results = [v_t5] });
+    (m19, n_th, th_outs) = push_node(m18, r_body, #theta(r_inner), [p_j], [#int]);
+    v_th = get_int(th_outs, 0, NO_IDX);
+
+    sub: int ->? bool = Map().set(r_body, true).set(r_inner, true);
+    dis: int ->? bool = Map().set(v_dis, true);
+    ctx = SliceCtx(
+        elem_vals: [v_elem],
+        j_param: p_j,
+        disallowed: dis,
+        cons_subtree: sub,
+        dead_guard_r0: r_g0,
+        dead_guard_r1: r_g1,
+    );
+
+    ok_nested = match build_region_slice_plan(m19, r_body, [v_th], ctx, 0, false, [], []) {
+        #some((plan, uses_idx, caps, _)) -> has_key(plan.live_nodes, n_th)
+            && has_key(plan.live_nodes, n_body_c)
+            && uses_idx
+            && caps.len == 1
+            && contains_int(caps, v_out),
+        #none -> false,
+    };
+
+    // Rejections inside nested theta: disallowed value, dead_guard_r0, dead_guard_r1.
+    m_dis = set_region_at(m19, r_inner, get_region_at(m19, r_inner) with { results = [v_dis] });
+    m_g0 = set_region_at(m19, r_inner, get_region_at(m19, r_inner) with { results = [v_g0] });
+    m_g1 = set_region_at(m19, r_inner, get_region_at(m19, r_inner) with { results = [v_g1] });
+    rej_nested = build_region_slice_plan(m_dis, r_body, [v_th], ctx, 0, false, [], []) is #none
+        && build_region_slice_plan(m_g0, r_body, [v_th], ctx, 0, false, [], []) is #none
+        && build_region_slice_plan(m_g1, r_body, [v_th], ctx, 0, false, [], []) is #none;
+
+    ok_nested && rej_nested
+}
+
+/// Tests `slice_with_internal_state_closure` fixed-point transitive promotion, already-promoted skip,
+/// unmutated param skip, short-results guard, and slice-failure propagation.
+test_hoist_slice_internal_state_closure() -> bool {
+    (m0, r_outer) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_body) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+
+    (m2, v_init_acc) = push_param(m1, r_outer, #int);
+    (m3, v_init_s1) = push_param(m2, r_outer, #int);
+    (m4, v_init_s2) = push_param(m3, r_outer, #int);
+    (m5, v_dis) = push_param(m4, r_outer, #int);
+
+    // Body params: [p_j (0), p_acc (1), p_s1 (2), p_s2 (3), p_inv (4)].
+    (m6, p_j) = push_param(m5, r_body, #int);
+    (m7, p_acc) = push_param(m6, r_body, #int);
+    (m8, p_s1) = push_param(m7, r_body, #int);
+    (m9, p_s2) = push_param(m8, r_body, #int);
+    (m10, p_inv) = push_param(m9, r_body, #int);
+
+    // acc_next = p_acc + p_s1 + p_inv; s1_next = p_s1 + p_s2; s2_next = p_s2 + p_j.
+    (m11, _, v_acc1) = add_binop(m10, r_body, #add, p_acc, p_s1, #int);
+    (m12, _, v_acc_next) = add_binop(m11, r_body, #add, v_acc1, p_inv, #int);
+    (m13, _, v_s1_next) = add_binop(m12, r_body, #add, p_s1, p_s2, #int);
+    (m14, _, v_s2_next) = add_binop(m13, r_body, #add, p_s2, p_j, #int);
+    (m15, _, v_cond) = add_const(m14, r_body, #bool(true), #bool);
+    m16 = set_region_at(
+        m15,
+        r_body,
+        get_region_at(m15, r_body) with { results = [v_cond, p_j, v_acc_next, v_s1_next, v_s2_next, p_inv] },
+    );
+
+    mut: int ->? ValueId = Map().set(2, v_init_s1).set(3, v_init_s2);
+    sub: int ->? bool = Map().set(r_body, true);
+    ctx = SliceCtx(
+        elem_vals: [],
+        j_param: p_j,
+        disallowed: Map().set(v_dis, true),
+        cons_subtree: sub,
+        dead_guard_r0: NO_IDX,
+        dead_guard_r1: NO_IDX,
+    );
+    acc0 = ConsumerAccSlot(
+        init_val: v_init_acc,
+        body_param: p_acc,
+        body_next: v_acc_next,
+        caller_out: NO_IDX,
+        fact: edge_fact_typed(#int),
+    );
+
+    // Transitive closure should promote slot 2 (p_s1) on pass 1 and slot 3 (p_s2) on pass 2, then converge.
+    closure_ok = match slice_with_internal_state_closure(m16, r_body, mut, ctx, [acc0]) {
+        #some((_, uses_idx, _, slots)) -> uses_idx
+            && slots.len == 3
+            && slots[0].body_param == p_acc
+            && slots[1].body_param == p_s1
+            && slots[1].init_val == v_init_s1
+            && slots[2].body_param == p_s2
+            && slots[2].init_val == v_init_s2,
+        #none -> false,
+    };
+
+    // Short results array (missing result for slot 4) still converges safely without promoting OOB slot.
+    m_short = set_region_at(
+        m16,
+        r_body,
+        get_region_at(m16, r_body) with { results = [v_cond, p_j, v_acc_next] },
+    );
+    short_ok = match slice_with_internal_state_closure(m_short, r_body, mut, ctx, [acc0]) {
+        #some((_, _, _, slots)) -> slots.len == 1,
+        #none -> false,
+    };
+
+    // Failure case when slice target references a disallowed value.
+    (m17, _, v_bad_next) = add_binop(m16, r_body, #add, p_acc, v_dis, #int);
+    acc_bad = acc0 with { body_next = v_bad_next };
+    fail_ok = slice_with_internal_state_closure(m17, r_body, mut, ctx, [acc_bad]) is #none;
+
+    closure_ok && short_ok && fail_ok
+}

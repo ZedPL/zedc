@@ -1,0 +1,369 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_map_pipe_emit` (Law M2c Map-to-Map pipeline ZIR emission).
+//!
+//! Exercises unguarded and `#gamma`-guarded pipeline rewrites, multi-`MapSet` chains, forwarded and captured
+//! `#gamma` trees inside producer bodies, `ArrayLen` dead-node cleanup, and defensive failure/fallback paths.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_node_at,
+    set_region_at,
+};
+import opt.cross_fn_fuse.hoist_map_pipe_emit.{emit_map_pipeline_fusion};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, MapTransformPlan, contains_int, edge_fact_of, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{append_value_pool, get_node_at, get_region_at, node_outs};
+import opt.cross_fn_fuse_ir.types.{GuardedOuter, NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, id_span_empty};
+
+/// Minimal producer + `MapTransformPlan` fixture for direct `emit_map_pipeline_fusion` testing.
+local struct EmitPipeFixture {
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    plan: MapTransformPlan,
+    p_iv: ValueId,
+    p_map: ValueId,
+    v_pv: ValueId,
+    v_cond: ValueId,
+    n_mset1: NodeId,
+    n_mset2: NodeId,
+    n_extra_len: NodeId,
+    n_flat_add: NodeId,
+    n_nonflat: NodeId,
+}
+
+/// Appends one `Region` to [m] and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends one raw `Node` with [ins] and [out_tys] to [m] and attaches it to [rid].
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Appends a typed `#regionParam` value to [rid].
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, reg.params.len), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Attaches [nid] onto `m.regions[rid].nodes`.
+local attach(m: ZirModule, rid: RegionId, nid: NodeId) -> ZirModule {
+    reg = get_region_at(m, rid);
+    set_region_at(m, rid, reg with { nodes = reg.nodes.push(nid) })
+}
+
+/// Replaces `m.regions[rid].results` with [res].
+local set_res(m: ZirModule, rid: RegionId, res: [ValueId]) -> ZirModule {
+    set_region_at(m, rid, get_region_at(m, rid) with { results = res })
+}
+
+/// Builds a producer with 2 chained `MapSet`s, an extra `ArrayLen(keys)` use, and a `MapTransformPlan`.
+local build_pipe_emit_fixture(guarded: bool) -> EmitPipeFixture {
+    m1_ty = #map(#int, #int);
+    m2_ty = #map(#int, #bool);
+    (m0, root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, v_n) = push_param(m0, root, #int);
+    (m2, n_c0, v_c0) = emit_const_in(m1, root, #int(0), #int);
+    (m3, n_c1, v_c1) = emit_const_in(m2, root, #int(1), #int);
+    m4 = set_region_at(m3, root, get_region_at(m3, root) with { nodes = [n_c0, n_c1] });
+    (m5, n_make1, mk1_vs) = push_node(m4, root, #prim(#mapMake), [], [m1_ty]);
+    v_m0 = get_int(mk1_vs, 0, NO_IDX);
+    (m6, _, mk2_vs) = push_node(m5, root, #prim(#mapMake), [], [m2_ty]);
+    v_m2_init = get_int(mk2_vs, 0, NO_IDX);
+
+    // Producer body with 2 chained MapSets.
+    (m7, p_body) = push_reg(m6, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m8, p_iv) = push_param(m7, p_body, #int);
+    (m9, p_map) = push_param(m8, p_body, m1_ty);
+    (m10, n_pv, v_pv) = emit_const_in(m9, p_body, #int(4), #int);
+    (m11, n_mset1, ms1_vs) = push_node(
+        attach(m10, p_body, n_pv),
+        p_body,
+        #prim(#mapSet),
+        [p_map, p_iv, v_pv],
+        [m1_ty],
+    );
+    v_m1 = get_int(ms1_vs, 0, NO_IDX);
+    (m12, n_mset2, ms2_vs) = push_node(m11, p_body, #prim(#mapSet), [v_m1, p_iv, v_pv], [m1_ty]);
+    v_m2 = get_int(ms2_vs, 0, NO_IDX);
+    (m13, n_ivn, v_ivn) = emit_binop_in(m12, p_body, #add, p_iv, v_c1, #int);
+    (m14, n_cond, v_cond) = emit_binop_in(attach(m13, p_body, n_ivn), p_body, #lt, v_ivn, v_n, #bool);
+    m15 = set_res(attach(m14, p_body, n_cond), p_body, [v_cond, v_ivn, v_m2]);
+
+    // Outer producer: bare or #gamma-guarded.
+    (m16, outer_nid, p_theta, v_mid, g_opt) = if guarded {
+        (mg0, br_z) = push_reg(m15, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+        (mg1, pz) = push_param(mg0, br_z, m1_ty);
+        mg2 = set_res(mg1, br_z, [pz]);
+        (mg3, br_r) = push_reg(mg2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+        (mg4, pr) = push_param(mg3, br_r, m1_ty);
+        (mg5, nth, th_outs) = push_node(mg4, br_r, #theta(p_body), [v_c0, pr], [#int, m1_ty]);
+        mg6 = set_res(mg5, br_r, [get_int(th_outs, 1, NO_IDX)]);
+        (mg7, ng, g_outs) = emit_gamma_2way(mg6, root, v_n, [v_m0], br_z, br_r, [edge_fact_typed(m1_ty)]);
+        (
+            attach(mg7, root, ng),
+            ng,
+            nth,
+            get_int(g_outs, 0, NO_IDX),
+            #some(
+                GuardedOuter(gamma_nid: ng, br_zero: br_z, br_run: br_r, gamma_out_slot: 0, fwd_arr_idx: 0),
+            ),
+        )
+    } else {
+        (mu0, nth, th_outs) = push_node(m15, root, #theta(p_body), [v_c0, v_m0], [#int, m1_ty]);
+        (mu0, nth, nth, get_int(th_outs, 1, NO_IDX), #none)
+    };
+
+    // Dead consumer shell nodes including an extra ArrayLen(v_keys) cleaned up by mark_array_len_dead.
+    (m17, n_keys, k_outs) = push_node(m16, root, #prim(#mapKeys), [v_mid], [#array(#int)]);
+    v_keys = get_int(k_outs, 0, NO_IDX);
+    (m18, n_len, _) = push_node(m17, root, #prim(#arrayLen), [v_keys], [#int]);
+    (m19, n_extra_len, _) = push_node(m18, root, #prim(#arrayLen), [v_keys], [#int]);
+    (m20, n_cmp, _) = push_node(m19, root, #prim(#lt), [v_c0, v_c1], [#bool]);
+    (m21, n_cg, cg_outs) = push_node(m20, root, #prim(#mapMake), [], [m2_ty]);
+    v_out_val = get_int(cg_outs, 0, NO_IDX);
+    m22 = set_res(m21, root, [v_out_val]);
+
+    (m23, tpl_r) = push_reg(m22, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m24, k_tpl) = push_param(m23, tpl_r, #int);
+    (m25, v_tpl) = push_param(m24, tpl_r, #int);
+    (m26, n_flat_add, v_sum) = emit_binop_in(m25, tpl_r, #add, k_tpl, v_tpl, #int);
+    (m27, n_gt, v_gt) = emit_binop_in(m26, tpl_r, #gt, v_sum, v_c0, #bool);
+    (m28, n_nonflat, _) = push_node(m27, tpl_r, #theta(tpl_r), [], []);
+
+    prod = CollBuilderProducer(
+        region: root,
+        outer_node: outer_nid,
+        init_make_node: n_make1,
+        guarded: g_opt,
+        prod_theta: p_theta,
+        prod_body: p_body,
+        theta_coll_slot: 1,
+        mid_val: v_mid,
+        has_remove: false,
+        max_inserts_per_iter: 1,
+        insert_keys: [p_iv],
+    );
+    plan = MapTransformPlan(
+        keys_nid: n_keys,
+        pre_len_nid: n_len,
+        pre_cmp_nid: n_cmp,
+        gamma_nid: n_cg,
+        out_val: v_out_val,
+        out_init_val: v_m2_init,
+        out_fact: edge_fact_typed(m2_ty),
+        k_vals: [k_tpl],
+        v_vals: [v_tpl],
+        val_expr_nodes: [n_flat_add, n_gt],
+        transformed_val: v_gt,
+        invariant_map: Map(),
+    );
+    EmitPipeFixture(
+        m: m28,
+        root:,
+        prod:,
+        plan:,
+        p_iv:,
+        p_map:,
+        v_pv:,
+        v_cond:,
+        n_mset1:,
+        n_mset2:,
+        n_extra_len:,
+        n_flat_add:,
+        n_nonflat:,
+    )
+}
+
+/// Tests unguarded 2-`MapSet` pipeline emission, `ArrayLen` dead cleanup, guarded outer emission, and bounds
+/// guards.
+test_map_pipe_emit_linear_and_guarded() -> bool {
+    fx = build_pipe_emit_fixture(false);
+    (m_u, ok_u) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod, fx.plan);
+    pb_u = get_region_at(m_u, fx.prod.prod_body).nodes;
+    rt_u = get_region_at(m_u, fx.root);
+    out_u = get_int(node_outs(m_u, fx.prod.prod_theta), 1, NO_IDX);
+    unguarded_ok = ok_u
+        && !contains_int(pb_u, fx.n_mset1)
+        && !contains_int(pb_u, fx.n_mset2)
+        && !contains_int(rt_u.nodes, fx.prod.init_make_node)
+        && !contains_int(rt_u.nodes, fx.plan.keys_nid)
+        && !contains_int(rt_u.nodes, fx.n_extra_len)
+        && !contains_int(rt_u.nodes, fx.plan.gamma_nid)
+        && get_int(rt_u.results, 0, NO_IDX) == out_u
+        && match edge_fact_of(m_u, out_u).ty { #map(#int, #bool) -> true, _ -> false };
+
+    fxg = build_pipe_emit_fixture(true);
+    (m_g, ok_g) = emit_map_pipeline_fusion(fxg.m, fxg.root, fxg.prod, fxg.plan);
+    g_out = get_int(node_outs(m_g, fxg.prod.outer_node), 0, NO_IDX);
+    bad_g = match fxg.prod.guarded { #some(g) -> #some(g with { fwd_arr_idx = 99 }), #none -> #none };
+    (_, ok_bg) = emit_map_pipeline_fusion(fxg.m, fxg.root, fxg.prod with { guarded = bad_g }, fxg.plan);
+    guarded_ok = ok_g && get_int(get_region_at(m_g, fxg.root).results, 0, NO_IDX) == g_out && !ok_bg;
+
+    (_, ok_bneg) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod with { prod_body = -1 }, fx.plan);
+    (_, ok_bhi) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod with { prod_body = 99 }, fx.plan);
+    (_, ok_sneg) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod with { theta_coll_slot = -1 }, fx.plan);
+    (_, ok_shi) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod with { theta_coll_slot = 99 }, fx.plan);
+    (_, ok_sr) = emit_map_pipeline_fusion(
+        set_res(fx.m, fx.prod.prod_body, [fx.v_cond, fx.p_iv]),
+        fx.root,
+        fx.prod,
+        fx.plan,
+    );
+    m_0o = set_node_at(
+        fx.m,
+        fx.prod.prod_theta,
+        get_node_at(fx.m, fx.prod.prod_theta) with { outputs = id_span_empty() },
+    );
+    (_, ok_0o) = emit_map_pipeline_fusion(m_0o, fx.root, fx.prod, fx.plan);
+
+    unguarded_ok && guarded_ok && !ok_bneg && !ok_bhi && !ok_sneg && !ok_shi && !ok_sr && !ok_0o
+}
+
+/// Tests forwarded and captured `#gamma` rewrites, `rewrite_pipeline_tree` `#none` fallbacks, non-flat
+/// `val_expr_nodes`, and `finalize_map_pipeline_dead` edge paths.
+test_map_pipe_emit_gamma_and_edge_cases() -> bool {
+    m1_ty = #map(#int, #int);
+
+    // 1. Forwarded 2-branch #gamma: b0 has MapSet(bp0, ...), b1 passes bp1 through (old_in == old_out).
+    fx1 = build_pipe_emit_fixture(false);
+    pb1 = fx1.prod.prod_body;
+    (m1, b0) = push_reg(fx1.m, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m2, bp0) = push_param(m1, b0, m1_ty);
+    (m3, n_bs, bs_vs) = push_node(m2, b0, #prim(#mapSet), [bp0, fx1.p_iv, fx1.v_pv], [m1_ty]);
+    m4 = set_res(m3, b0, [get_int(bs_vs, 0, NO_IDX)]);
+    (m5, b1) = push_reg(m4, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m6, bp1) = push_param(m5, b1, m1_ty);
+    m7 = set_res(m6, b1, [bp1]);
+    (m8, n_g1, g1_vs) = emit_gamma_2way(m7, pb1, fx1.v_cond, [fx1.p_map], b0, b1, [edge_fact_typed(m1_ty)]);
+    m9 = set_res(attach(m8, pb1, n_g1), pb1, [fx1.v_cond, fx1.p_iv, get_int(g1_vs, 0, NO_IDX)]);
+    (mf1, ok_fwd) = emit_map_pipeline_fusion(m9, fx1.root, fx1.prod, fx1.plan);
+    fwd_ok = ok_fwd
+        && !contains_int(get_region_at(mf1, b0).nodes, n_bs)
+        && match edge_fact_of(mf1, get_int(node_outs(mf1, n_g1), 0, NO_IDX)).ty {
+            #map(#int, #bool) -> true,
+            _ -> false,
+        };
+
+    // 2. Captured 2-branch #gamma (fwd < 0): b0 has MapSet(p_map, ...), b1 returns p_map.
+    fx2 = build_pipe_emit_fixture(false);
+    pb2 = fx2.prod.prod_body;
+    (c0, cb0) = push_reg(fx2.m, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (c1, n_cbs, cbs_vs) = push_node(c0, cb0, #prim(#mapSet), [fx2.p_map, fx2.p_iv, fx2.v_pv], [m1_ty]);
+    c2 = set_res(c1, cb0, [get_int(cbs_vs, 0, NO_IDX)]);
+    (c3, cb1) = push_reg(c2, Region(kind: #gammaBranch, params: [], nodes: [], results: [fx2.p_map]));
+    (c4, n_cg, cg_vs) = emit_gamma_2way(c3, pb2, fx2.v_cond, [], cb0, cb1, [edge_fact_typed(m1_ty)]);
+    c5 = set_res(attach(c4, pb2, n_cg), pb2, [fx2.v_cond, fx2.p_iv, get_int(cg_vs, 0, NO_IDX)]);
+    (mc1, ok_cap) = emit_map_pipeline_fusion(c5, fx2.root, fx2.prod, fx2.plan);
+    cap_ok = ok_cap && !contains_int(get_region_at(mc1, cb0).nodes, n_cbs);
+
+    // 3. Gamma failure paths inside rewrite_pipeline_gamma: empty branch, neg idx, failing branch, 0 outs.
+    (_, ok_eb) = emit_map_pipeline_fusion(set_res(c5, cb0, []), fx2.root, fx2.prod, fx2.plan);
+    (cn0, v_neg) = alloc_value(
+        c5,
+        ValueDef(region: pb2, origin: #nodeOutput(n_cg, -1), name: #none),
+        edge_fact_typed(m1_ty),
+    );
+    (_, ok_gn) = emit_map_pipeline_fusion(
+        set_res(cn0, pb2, [fx2.v_cond, fx2.p_iv, v_neg]),
+        fx2.root,
+        fx2.prod,
+        fx2.plan,
+    );
+    (_, ok_fb) = emit_map_pipeline_fusion(set_res(c5, cb0, [fx2.v_pv]), fx2.root, fx2.prod, fx2.plan);
+    c_0o = set_node_at(c5, n_cg, get_node_at(c5, n_cg) with { outputs = id_span_empty() });
+    (_, ok_g0o) = emit_map_pipeline_fusion(c_0o, fx2.root, fx2.prod, fx2.plan);
+
+    // 4. rewrite_pipeline_tree #none fallbacks: regionParam, non-MapSet, MapSet arity 2, failing base map.
+    fx = build_pipe_emit_fixture(false);
+    pb = fx.prod.prod_body;
+    (_, ok_rp) = emit_map_pipeline_fusion(
+        set_res(fx.m, pb, [fx.v_cond, fx.p_iv, fx.p_iv]),
+        fx.root,
+        fx.prod,
+        fx.plan,
+    );
+    (_, ok_np) = emit_map_pipeline_fusion(
+        set_res(fx.m, pb, [fx.v_cond, fx.p_iv, fx.v_pv]),
+        fx.root,
+        fx.prod,
+        fx.plan,
+    );
+    (m_a2, _, a2_vs) = push_node(fx.m, pb, #prim(#mapSet), [fx.p_map, fx.p_iv], [m1_ty]);
+    (_, ok_a2) = emit_map_pipeline_fusion(
+        set_res(m_a2, pb, [fx.v_cond, fx.p_iv, get_int(a2_vs, 0, NO_IDX)]),
+        fx.root,
+        fx.prod,
+        fx.plan,
+    );
+    (m_rec, _, rec_vs) = push_node(fx.m, pb, #prim(#mapSet), [fx.v_pv, fx.p_iv, fx.v_pv], [m1_ty]);
+    (_, ok_rec) = emit_map_pipeline_fusion(
+        set_res(m_rec, pb, [fx.v_cond, fx.p_iv, get_int(rec_vs, 0, NO_IDX)]),
+        fx.root,
+        fx.prod,
+        fx.plan,
+    );
+
+    // 5. splice_pipeline_set non-flat val_expr_nodes + finalize_map_pipeline_dead 0-out keys & OOB region.
+    plan_nf = fx.plan with { val_expr_nodes = [fx.n_nonflat, fx.n_flat_add] };
+    (_, ok_nf) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod, plan_nf);
+    m_k0 = set_node_at(
+        fx.m,
+        fx.plan.keys_nid,
+        get_node_at(fx.m, fx.plan.keys_nid) with { outputs = id_span_empty() },
+    );
+    (_, ok_k0) = emit_map_pipeline_fusion(m_k0, fx.root, fx.prod, fx.plan);
+    (_, ok_oob) = emit_map_pipeline_fusion(fx.m, fx.root, fx.prod with { region = -1 }, fx.plan);
+
+    fwd_ok
+        && cap_ok
+        && ok_eb
+        && ok_gn
+        && ok_fb
+        && ok_g0o
+        && ok_rp
+        && ok_np
+        && ok_a2
+        && ok_rec
+        && ok_nf
+        && ok_k0
+        && ok_oob
+}

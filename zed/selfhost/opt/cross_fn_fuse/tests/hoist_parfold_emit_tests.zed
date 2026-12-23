@@ -1,0 +1,391 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_parfold_emit`.
+//!
+//! Exercises `rewrite_producer_with_parfold` directly across unguarded and `#gamma`-guarded producers, nested
+//! `#gamma` push trees (both forwarded and captured array accumulators), `#map` and `#filter` stages
+//! (constant `true`, constant `false`, dynamic predicate), all `#parFold` combiner ops (7 binary + `min` +
+//! `max`), `needs_seen` tracking, and every structural failure/rejection path.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_const_in,
+    emit_gamma_2way,
+    set_node_at,
+    set_region_at,
+    set_value_at,
+};
+import opt.cross_fn_fuse.hoist_parfold_emit.{rewrite_producer_with_parfold};
+import opt.cross_fn_fuse.types.{ChainStage, ParFoldChain, contains_int, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{append_value_pool, get_node_at, get_region_at, get_value_at, node_outs};
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, GuardedOuter, NO_IDX, default_guarded_outer};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, id_span_empty};
+import zir.par_fold_flags.{
+    par_fold_op_add,
+    par_fold_op_and,
+    par_fold_op_bit_and,
+    par_fold_op_bit_or,
+    par_fold_op_bit_xor,
+    par_fold_op_max,
+    par_fold_op_min,
+    par_fold_op_mul,
+    par_fold_op_or,
+    par_fold_op_par_and,
+};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends one `Node` with `ins` and `out_tys` to `m` and attaches it to `rid`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Appends one `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Fixture for an unguarded or `#gamma`-guarded producer with a nested `#gamma` push tree.
+struct EmitFixture {
+    m: ZirModule,
+    r_root: RegionId,
+    r_body: RegionId,
+    r_b0: RegionId,
+    r_b1: RegionId,
+    prod: ArrayPushProducer,
+    n_push: NodeId,
+    n_inner_g: NodeId,
+    n_term: NodeId,
+    v_term_out: ValueId,
+    v_elem: ValueId,
+}
+
+/// Builds a producer whose loop body has a `#gamma` push tree (forwarded when `fwd_arr` is true, else
+/// captured), wrapped in an outer `#gamma` guard when `guarded` is true.
+local build_emit_fixture(guarded: bool, fwd_arr: bool, elem_ty: ZirType) -> EmitFixture {
+    (m0, r_root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, v_elem) = push_param(m0, r_root, elem_ty);
+    (m2, v_cond) = push_param(m1, r_root, #bool);
+    (m3, n_arr, v_arr_a) = push_node(m2, r_root, #prim(#arrayMake), [], [#array(elem_ty)]);
+    v_arr0 = get_int(v_arr_a, 0, NO_IDX);
+
+    // Build theta body with nested #gamma: branch 0 passes array through, branch 1 pushes v_elem.
+    (m4, r_body) = push_reg(m3, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m5, v_ap) = push_param(m4, r_body, #array(elem_ty));
+    (m6, r_b0) = push_reg(m5, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m7, r_b1) = push_reg(m6, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m8, b0_arr, b1_arr, g_fwds) = if fwd_arr {
+        (ma, p0) = push_param(m7, r_b0, #array(elem_ty));
+        (mb, p1) = push_param(ma, r_b1, #array(elem_ty));
+        (mb, p0, p1, [v_ap])
+    } else { (m7, v_ap, v_ap, []) };
+    m9 = set_region_at(m8, r_b0, get_region_at(m8, r_b0) with { results = [b0_arr] });
+    // Sibling non-push node in r_b1 exercises `nid != node` preservation in `rewrite_parfold_push_node`.
+    (m10, _, _) = push_node(m9, r_b1, #prim(#not), [v_cond], [#bool]);
+    (m11, n_push, v_p_a) = push_node(m10, r_b1, #prim(#arrayPush), [b1_arr, v_elem], [#array(elem_ty)]);
+    m12 = set_region_at(m11, r_b1, get_region_at(m11, r_b1) with { results = v_p_a });
+    (m13, n_inner_g, ig_outs) = emit_gamma_2way(
+        m12,
+        r_body,
+        v_cond,
+        g_fwds,
+        r_b0,
+        r_b1,
+        [edge_fact_typed(#array(elem_ty))],
+    );
+    m14 = set_region_at(
+        m13,
+        r_body,
+        get_region_at(m13, r_body) with {
+            nodes = [n_inner_g],
+            results = [v_cond, get_int(ig_outs, 0, NO_IDX)],
+        },
+    );
+
+    // Wrap in either a guarded outer #gamma or a bare #theta.
+    (m15, n_outer, n_theta, v_mid, guard_info) = if guarded {
+        (mg0, r_z) = push_reg(m14, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+        (mg1, pz) = push_param(mg0, r_z, #array(elem_ty));
+        mg2 = set_region_at(mg1, r_z, get_region_at(mg1, r_z) with { results = [pz] });
+        (mg3, r_r) = push_reg(mg2, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+        (mg4, pr) = push_param(mg3, r_r, #array(elem_ty));
+        (mg5, nth, to) = push_node(mg4, r_r, #theta(r_body), [pr], [#array(elem_ty)]);
+        mg6 = set_region_at(mg5, r_r, get_region_at(mg5, r_r) with { results = to });
+        (mg7, ng, go) = emit_gamma_2way(
+            mg6,
+            r_root,
+            v_cond,
+            [v_arr0],
+            r_z,
+            r_r,
+            [edge_fact_typed(#array(elem_ty))],
+        );
+        mg8 = set_region_at(
+            mg7,
+            r_root,
+            get_region_at(mg7, r_root) with { nodes = get_region_at(mg7, r_root).nodes.push(ng) },
+        );
+        g = GuardedOuter(gamma_nid: ng, gamma_out_slot: 0, br_zero: r_z, br_run: r_r, fwd_arr_idx: 0);
+        (mg8, ng, nth, get_int(go, 0, NO_IDX), g)
+    } else {
+        (mt, nth, to) = push_node(m14, r_root, #theta(r_body), [v_arr0], [#array(elem_ty)]);
+        (mt, nth, nth, get_int(to, 0, NO_IDX), default_guarded_outer())
+    };
+
+    // Terminal consumer node to be removed and substituted.
+    (m16, n_term, v_t_a) = push_node(m15, r_root, #prim(#parFold), [v_mid], [elem_ty]);
+    v_term_out = get_int(v_t_a, 0, NO_IDX);
+    m17 = set_region_at(m16, r_root, get_region_at(m16, r_root) with { results = [v_term_out] });
+
+    prod = ArrayPushProducer(
+        region: r_root,
+        outer_node: n_outer,
+        init_arr_node: n_arr,
+        has_guard: guarded,
+        guard: guard_info,
+        prod_theta: n_theta,
+        prod_body: r_body,
+        theta_arr_slot: 0,
+        mid_val: v_mid,
+        is_source_free_or_range: true,
+        is_filtered: false,
+        filter_gamma: NO_IDX,
+        filter_true_br: NO_IDX,
+        filter_false_br: NO_IDX,
+        push_node: n_push,
+        push_elem: v_elem,
+    );
+    EmitFixture(
+        m: m17,
+        r_root:,
+        r_body:,
+        r_b0:,
+        r_b1:,
+        prod:,
+        n_push:,
+        n_inner_g:,
+        n_term:,
+        v_term_out:,
+        v_elem:,
+    )
+}
+
+/// Tests all 9 supported `#parFold` combiner ops (7 binary + `min` + `max`), guarded/unguarded, and
+/// `needs_seen`.
+test_rewrite_parfold_all_ops_and_trees() -> bool {
+    // 1) Guarded + forwarded inner gamma across all int binary ops and min/max with needs_seen = true.
+    fx_i = build_emit_fixture(true, true, #int);
+    dead_i: int ->? bool = Map().set(fx_i.n_term, true);
+    int_ops: [(int, ConstVal, bool)] = [
+        (par_fold_op_add(), #int(0), false),
+        (par_fold_op_mul(), #int(1), false),
+        (par_fold_op_bit_and(), #int(-1), false),
+        (par_fold_op_bit_or(), #int(0), false),
+        (par_fold_op_bit_xor(), #int(0), false),
+        (par_fold_op_min(), #int(0), true),
+        (par_fold_op_max(), #int(0), true),
+    ];
+    int_ok = loop i {
+        initial .ok = true;
+        while i < int_ops.len && ok;
+        (op, cv, seen) = int_ops[i];
+        chain = ParFoldChain(
+            stages: [],
+            op:,
+            elem_ty: #int,
+            empty_const: cv,
+            needs_seen: seen,
+            terminal_out: fx_i.v_term_out,
+            dead_nodes: dead_i,
+        );
+        ok' = match rewrite_producer_with_parfold(fx_i.m, fx_i.r_root, fx_i.prod, chain) {
+            #none -> false,
+            #some(m_new) -> {
+                exp_outs = if seen { 2 } else { 1 };
+                r_nodes = get_region_at(m_new, fx_i.r_root).nodes;
+                !contains_int(r_nodes, fx_i.n_term)
+                    && !contains_int(r_nodes, fx_i.prod.init_arr_node)
+                    && node_outs(m_new, fx_i.prod.outer_node).len == exp_outs
+                    && get_int(get_region_at(m_new, fx_i.r_root).results, 0, NO_IDX) != fx_i.v_term_out
+            },
+        };
+    }.ok;
+
+    // 2) Unguarded + captured (non-forwarded) inner gamma across bool ops (#and, #or).
+    fx_b = build_emit_fixture(false, false, #bool);
+    dead_b: int ->? bool = Map().set(fx_b.n_term, true);
+    c_and = ParFoldChain(
+        stages: [],
+        op: par_fold_op_and(),
+        elem_ty: #bool,
+        empty_const: #bool(true),
+        needs_seen: false,
+        terminal_out: fx_b.v_term_out,
+        dead_nodes: dead_b,
+    );
+    c_or = c_and with { op = par_fold_op_or(), empty_const = #bool(false) };
+    bool_ok = rewrite_producer_with_parfold(fx_b.m, fx_b.r_root, fx_b.prod, c_and) is #some(_)
+        && rewrite_producer_with_parfold(fx_b.m, fx_b.r_root, fx_b.prod, c_or) is #some(_);
+
+    int_ok && bool_ok
+}
+
+/// Tests `#map` + `#filter` stage emission (`const true`, `const false`, dynamic pred) and failure paths.
+test_rewrite_parfold_stages_and_failures() -> bool {
+    fx = build_emit_fixture(false, true, #int);
+    dead: int ->? bool = Map().set(fx.n_term, true);
+
+    // Build lambda bodies: #map (x -> x + 1), #filter(const true), #filter(const false), #filter(dynamic),
+    // and malformed empty lambda (0 params).
+    (m1, r_map) = push_reg(fx.m, Region(kind: #lambda, params: [], nodes: [], results: []));
+    (m2, vm_x) = push_param(m1, r_map, #int);
+    (m3, n_c1, v_c1) = emit_const_in(m2, r_map, #int(1), #int);
+    m4 = set_region_at(m3, r_map, get_region_at(m3, r_map) with { nodes = [n_c1] });
+    (m5, _, v_m_a) = push_node(m4, r_map, #prim(#add), [vm_x, v_c1], [#int]);
+    m6 = set_region_at(m5, r_map, get_region_at(m5, r_map) with { results = v_m_a });
+
+    (m7, r_ft) = push_reg(m6, Region(kind: #lambda, params: [], nodes: [], results: []));
+    (m8, _) = push_param(m7, r_ft, #int);
+    (m9, n_ct, v_ct) = emit_const_in(m8, r_ft, #bool(true), #bool);
+    m10 = set_region_at(m9, r_ft, get_region_at(m9, r_ft) with { nodes = [n_ct], results = [v_ct] });
+
+    (m11, r_ff) = push_reg(m10, Region(kind: #lambda, params: [], nodes: [], results: []));
+    (m12, _) = push_param(m11, r_ff, #int);
+    (m13, n_cf, v_cf) = emit_const_in(m12, r_ff, #bool(false), #bool);
+    m14 = set_region_at(m13, r_ff, get_region_at(m13, r_ff) with { nodes = [n_cf], results = [v_cf] });
+
+    (m15, r_fd) = push_reg(m14, Region(kind: #lambda, params: [], nodes: [], results: []));
+    (m16, vf_x) = push_param(m15, r_fd, #int);
+    (m17, n_c0, v_c0) = emit_const_in(m16, r_fd, #int(0), #int);
+    m18 = set_region_at(m17, r_fd, get_region_at(m17, r_fd) with { nodes = [n_c0] });
+    (m19, _, v_gt_a) = push_node(m18, r_fd, #prim(#gt), [vf_x, v_c0], [#bool]);
+    m20 = set_region_at(m19, r_fd, get_region_at(m19, r_fd) with { results = v_gt_a });
+
+    (m21, r_empty) = push_reg(m20, Region(kind: #lambda, params: [], nodes: [], results: []));
+
+    base_c = ParFoldChain(
+        stages: [],
+        op: par_fold_op_add(),
+        elem_ty: #int,
+        empty_const: #int(0),
+        needs_seen: false,
+        terminal_out: fx.v_term_out,
+        dead_nodes: dead,
+    );
+
+    // Positive stage chains: [map, const-true filter, dynamic filter] and [const-false filter].
+    st_mix: [ChainStage] = [#map(r_map), #filter(r_ft), #filter(r_fd)];
+    st_false: [ChainStage] = [#filter(r_ff)];
+    stages_ok = rewrite_producer_with_parfold(
+        m21,
+        fx.r_root,
+        fx.prod,
+        base_c with { stages = st_mix },
+    ) is #some(_)
+        && rewrite_producer_with_parfold(m21, fx.r_root, fx.prod, base_c with { stages = st_false }) is #some(
+            _,
+        );
+
+    // Failure paths in emit_combine_step / emit_stage_chain_step / push_node / push_tree / gamma / outer.
+    c_bad_op = base_c with { op = par_fold_op_par_and() };
+    c_bad_dyn = base_c with { stages = [#filter(r_fd)], op = par_fold_op_par_and() };
+    c_bad_lam = base_c with { stages = [#map(r_empty)] };
+
+    // Push node with < 2 inputs, push node absent from r_b1.nodes, non-push origin, regionParam origin.
+    (mb1, sp_1) = append_value_pool(m21, [fx.v_elem]);
+    m_push1 = set_node_at(mb1, fx.n_push, get_node_at(mb1, fx.n_push) with { inputs = sp_1 });
+    m_push_miss = set_region_at(m21, fx.r_b1, get_region_at(m21, fx.r_b1) with { nodes = [] });
+    m_non_push = set_node_at(m21, fx.n_push, get_node_at(m21, fx.n_push) with { kind = #prim(#add) });
+    m_res_param = set_region_at(m21, fx.r_b1, get_region_at(m21, fx.r_b1) with { results = [fx.v_elem] });
+
+    // Gamma failures: branch missing params (fwd_idx >= params.len), g_out_idx OOB (empty results & idx < 0).
+    m_g_noparam = set_region_at(m21, fx.r_b0, get_region_at(m21, fx.r_b0) with { params = [] });
+    m_g_nores = set_region_at(m21, fx.r_b0, get_region_at(m21, fx.r_b0) with { results = [] });
+    v_ig_out = get_int(get_region_at(m21, fx.r_body).results, 1, NO_IDX);
+    m_g_neg_idx = set_value_at(
+        m21,
+        v_ig_out,
+        get_value_at(m21, v_ig_out) with { origin = #nodeOutput(fx.n_inner_g, -1) },
+    );
+
+    // Outer failures: slot < 0, slot >= results, params empty (splice_region_params #none), guarded outer
+    // failure, unguarded theta zero outputs.
+    m_body_noparam = set_region_at(m21, fx.r_body, get_region_at(m21, fx.r_body) with { params = [] });
+    fx_g = build_emit_fixture(true, true, #int);
+    c_g = base_c with { terminal_out = fx_g.v_term_out, dead_nodes = Map().set(fx_g.n_term, true) };
+    m_th_noout = set_node_at(
+        m21,
+        fx.prod.prod_theta,
+        get_node_at(m21, fx.prod.prod_theta) with { outputs = id_span_empty() },
+    );
+
+    fail_ok = rewrite_producer_with_parfold(m21, fx.r_root, fx.prod, c_bad_op) is #none
+        && rewrite_producer_with_parfold(m21, fx.r_root, fx.prod, c_bad_dyn) is #none
+        && rewrite_producer_with_parfold(m21, fx.r_root, fx.prod, c_bad_lam) is #none
+        && rewrite_producer_with_parfold(m_push1, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_push_miss, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_non_push, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_res_param, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_g_noparam, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_g_nores, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_g_neg_idx, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(m_body_noparam, fx.r_root, fx.prod, base_c) is #none
+        && rewrite_producer_with_parfold(
+            m21,
+            fx.r_root,
+            fx.prod with { theta_arr_slot = -1 },
+            base_c,
+        ) is #none
+        && rewrite_producer_with_parfold(
+            m21,
+            fx.r_root,
+            fx.prod with { theta_arr_slot = 99 },
+            base_c,
+        ) is #none
+        && rewrite_producer_with_parfold(
+            fx_g.m,
+            fx_g.r_root,
+            fx_g.prod with { guard = fx_g.prod.guard with { fwd_arr_idx = 99 } },
+            c_g,
+        ) is #none
+        && rewrite_producer_with_parfold(m_th_noout, fx.r_root, fx.prod, base_c) is #none;
+
+    stages_ok && fail_ok
+}

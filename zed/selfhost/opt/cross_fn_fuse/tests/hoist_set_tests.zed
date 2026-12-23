@@ -1,0 +1,363 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_set` (producer dispatch and single-use projected streams).
+//!
+//! Exercises `try_hoist_set_producer` (`SetContains`, `SetLen`, `SeqOrderedValues`, `MapKeys`,
+//! `#elseHandle`-wrapped `ParFold`, and rejections) plus single-use bare and `#elseHandle`-wrapped `ParFold`
+//! and `match_else_parfold_on` error paths.
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.emit_util.{alloc_value, emit_binop_in, emit_const_in, set_node_at, set_region_at};
+import opt.cross_fn_fuse.hoist_map_common.{MapFuseOutcome};
+import opt.cross_fn_fuse.hoist_set.{try_hoist_set_producer};
+import opt.cross_fn_fuse.types.{get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    compute_subtree_uses,
+    get_node_at,
+    get_region_at,
+};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, PrimOp, id_span_empty, id_span_new};
+import zir.par_fold_flags.{par_fold_op_add, par_fold_op_min};
+
+/// Base Set producer module handle returned by `build_set_prod`.
+local struct SetProdBase {
+    m: ZirModule,
+    r_root: RegionId,
+    r_pbody: RegionId,
+    n_make: NodeId,
+    n_pth: NodeId,
+    v_mid: ValueId,
+    v_c0: ValueId,
+    v_c1: ValueId,
+    v_q: ValueId,
+}
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends a single `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` into `rid` and returns `(m1, nid, outs)`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Emits a `#constVal` node attached to `rid`.
+local add_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    (m1, nid, vid) = emit_const_in(m, rid, cv, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a binary `#prim` node attached to `rid`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, lhs, rhs, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Appends [arms] into `m.else_arm_pool` and returns `(m1, span)`.
+local push_else_arms(m: ZirModule, arms: [ElseArm]) -> (ZirModule, IdSpan) {
+    start = m.else_arm_pool.len;
+    pool = loop i {
+        initial .p = m.else_arm_pool;
+        while i < arms.len;
+        p*.push(arms[i]);
+    }.p;
+    (m with { else_arm_pool = pool }, id_span_new(start, arms.len))
+}
+
+/// Builds a bare Set `#theta` producer (`injective` selects IV key vs const key; `with_remove` adds remove).
+local build_set_prod(injective: bool, with_remove: bool) -> SetProdBase {
+    (m0, r_root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_pbody) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, p_n) = push_param(m1, r_root, #int);
+    (m3, v_q) = push_param(m2, r_root, #int);
+    (m4, _, v_c0) = add_const(m3, r_root, #int(0), #int);
+    (m5, _, v_c1) = add_const(m4, r_root, #int(1), #int);
+    (m6, n_make, v_make_arr) = push_node(m5, r_root, #prim(#setMake), [], [#set(#int)]);
+    v_make = get_int(v_make_arr, 0, NO_IDX);
+
+    (m7, v_iv) = push_param(m6, r_pbody, #int);
+    (m8, p_s) = push_param(m7, r_pbody, #set(#int));
+    (m9, _, iv_n) = add_binop(m8, r_pbody, #add, v_iv, v_c1, #int);
+    (m10, _, cond) = add_binop(m9, r_pbody, #lt, iv_n, p_n, #bool);
+    key_v = if injective { v_iv } else { v_c1 };
+    (m11, _, s1_arr) = push_node(m10, r_pbody, #prim(#setInsert), [p_s, key_v], [#set(#int)]);
+    s1 = get_int(s1_arr, 0, NO_IDX);
+    (m12, s_out) = if with_remove {
+        (mr, _, sr_arr) = push_node(m11, r_pbody, #prim(#setRemove), [s1, v_iv], [#set(#int)]);
+        (mr, get_int(sr_arr, 0, NO_IDX))
+    } else { (m11, s1) };
+    m13 = set_region_at(m12, r_pbody, get_region_at(m12, r_pbody) with { results = [cond, iv_n, s_out] });
+    (m14, n_pth, pth_outs) = push_node(m13, r_root, #theta(r_pbody), [v_c0, v_make], [#int, #set(#int)]);
+    SetProdBase(
+        m: m14,
+        r_root:,
+        r_pbody:,
+        n_make:,
+        n_pth:,
+        v_mid: get_int(pth_outs, 1, NO_IDX),
+        v_c0:,
+        v_c1:,
+        v_q:,
+    )
+}
+
+/// Runs `try_hoist_set_producer` and returns only the outcome tag.
+local hoist_set_out(b: SetProdBase, m: ZirModule, nid: NodeId, esym: #none | #some(SymId)) -> #none
+    | #some(MapFuseOutcome) {
+    regs = collect_subtree_regions(m, b.r_root);
+    uses = compute_subtree_uses(m, regs);
+    (_, out) = try_hoist_set_producer(m, b.r_root, regs, uses, b.r_root, nid, [], esym);
+    out
+}
+
+/// Tests `try_hoist_set_producer` across `SetContains`, `SetLen`, `SeqOrderedValues`, `MapKeys`,
+/// `#elseHandle`-wrapped `ParFold`, and producer/consumer rejections.
+test_hoist_set_producer_all_consumers() -> bool {
+    esym = #some(SymId(raw: 9));
+
+    // 1. Non-producer node, escaping Set, 0 consumers, 2 consumers, and unsupported consumer (#add).
+    b0 = build_set_prod(true, false);
+    m_esc = set_region_at(b0.m, b0.r_root, get_region_at(b0.m, b0.r_root) with { results = [b0.v_mid] });
+    (m_2u0, _, _) = push_node(b0.m, b0.r_root, #prim(#setLen), [b0.v_mid], [#int]);
+    (m_2u, _, u2_o) = push_node(m_2u0, b0.r_root, #prim(#setLen), [b0.v_mid], [#int]);
+    m_2u_r = set_region_at(m_2u, b0.r_root, get_region_at(m_2u, b0.r_root) with { results = u2_o });
+    (m_badc, _, bad_o) = push_node(b0.m, b0.r_root, #prim(#add), [b0.v_mid, b0.v_c1], [#int]);
+    m_badc_r = set_region_at(m_badc, b0.r_root, get_region_at(m_badc, b0.r_root) with { results = bad_o });
+    rej_ok = hoist_set_out(b0, b0.m, b0.n_make, esym) is #none
+        && hoist_set_out(b0, m_esc, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, b0.m, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_2u_r, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_badc_r, b0.n_pth, esym) is #none;
+
+    // 2. SetContains: success (#pointQuery) + failure (query defined after producer).
+    (m_sc, _, sc_o) = push_node(b0.m, b0.r_root, #prim(#setContains), [b0.v_mid, b0.v_q], [#bool]);
+    m_sc_r = set_region_at(m_sc, b0.r_root, get_region_at(m_sc, b0.r_root) with { results = sc_o });
+    (m_sc_late0, _, v_late_q) = add_const(b0.m, b0.r_root, #int(42), #int);
+    (m_sc_late, _, scl_o) = push_node(
+        m_sc_late0,
+        b0.r_root,
+        #prim(#setContains),
+        [b0.v_mid, v_late_q],
+        [#bool],
+    );
+    m_sc_late_r = set_region_at(
+        m_sc_late,
+        b0.r_root,
+        get_region_at(m_sc_late, b0.r_root) with { results = scl_o },
+    );
+    contains_ok = hoist_set_out(b0, m_sc_r, b0.n_pth, esym) is #some(#pointQuery)
+        && hoist_set_out(b0, m_sc_late_r, b0.n_pth, esym) is #none;
+
+    // 3. SetLen: injective success (#injectiveStream) + non-injective rejection.
+    (m_sl, _, sl_o) = push_node(b0.m, b0.r_root, #prim(#setLen), [b0.v_mid], [#int]);
+    m_sl_r = set_region_at(m_sl, b0.r_root, get_region_at(m_sl, b0.r_root) with { results = sl_o });
+    b_ni = build_set_prod(false, false);
+    (m_sl_ni, _, sl_ni_o) = push_node(b_ni.m, b_ni.r_root, #prim(#setLen), [b_ni.v_mid], [#int]);
+    m_sl_ni_r = set_region_at(
+        m_sl_ni,
+        b_ni.r_root,
+        get_region_at(m_sl_ni, b_ni.r_root) with { results = sl_ni_o },
+    );
+    len_ok = hoist_set_out(b0, m_sl_r, b0.n_pth, esym) is #some(#injectiveStream)
+        && hoist_set_out(b_ni, m_sl_ni_r, b_ni.n_pth, esym) is #none;
+
+    // 4. SeqOrderedValues + bare ParFold (op_add -> #injectiveStream) AND MapKeys + bare ParFold (op_min).
+    (m_sq0, _, sq_o) = push_node(b0.m, b0.r_root, #prim(#seqOrderedValues), [b0.v_mid], [#array(#int)]);
+    (m_sq1, _, f_add) = add_const(m_sq0, b0.r_root, #int(par_fold_op_add()), #int);
+    (m_sq2, _, pf1_o) = push_node(
+        m_sq1,
+        b0.r_root,
+        #prim(#parFold),
+        [get_int(sq_o, 0, NO_IDX), f_add],
+        [#int],
+    );
+    m_sq_r = set_region_at(m_sq2, b0.r_root, get_region_at(m_sq2, b0.r_root) with { results = pf1_o });
+
+    (m_mk0, _, mk_o) = push_node(b_ni.m, b_ni.r_root, #prim(#mapKeys), [b_ni.v_mid], [#array(#int)]);
+    (m_mk1, _, f_min) = add_const(m_mk0, b_ni.r_root, #int(par_fold_op_min()), #int);
+    (m_mk2, _, pf2_o) = push_node(
+        m_mk1,
+        b_ni.r_root,
+        #prim(#parFold),
+        [get_int(mk_o, 0, NO_IDX), f_min],
+        [#int],
+    );
+    m_mk_r = set_region_at(m_mk2, b_ni.r_root, get_region_at(m_mk2, b_ni.r_root) with { results = pf2_o });
+    proj_pf_ok = hoist_set_out(b0, m_sq_r, b0.n_pth, esym) is #some(#injectiveStream)
+        && hoist_set_out(b_ni, m_mk_r, b_ni.n_pth, esym) is #some(#idempotentFold);
+
+    // 5. #elseHandle wrapping SeqOrderedValues + ParFold directly on Set producer.
+    (m_e0, r_eb) = push_reg(b0.m, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (m_e1, r_eh) = push_reg(m_e0, Region(kind: #elseHandler, params: [], nodes: [], results: [b0.v_c0]));
+    (m_e2, _, eb_sq) = push_node(m_e1, r_eb, #prim(#seqOrderedValues), [b0.v_mid], [#array(#int)]);
+    (m_e3, _, eb_op) = add_const(m_e2, r_eb, #int(par_fold_op_add()), #int);
+    (m_e4, _, eb_pf) = push_node(m_e3, r_eb, #prim(#parFold), [get_int(eb_sq, 0, NO_IDX), eb_op], [#int]);
+    m_e5 = set_region_at(m_e4, r_eb, get_region_at(m_e4, r_eb) with { results = eb_pf });
+    (m_e6, arm_sp) = push_else_arms(m_e5, [ElseArm(atom: SymId(raw: 9), handler: r_eh)]);
+    (m_e7, _, eh_o) = push_node(m_e6, b0.r_root, #elseHandle(r_eb, arm_sp, #none), [], [#int]);
+    m_e_r = set_region_at(m_e7, b0.r_root, get_region_at(m_e7, b0.r_root) with { results = eh_o });
+    else_ok = hoist_set_out(b0, m_e_r, b0.n_pth, esym) is #some(#injectiveStream);
+
+    rej_ok && contains_ok && len_ok && proj_pf_ok && else_ok
+}
+
+/// Tests `try_fuse_projected_stream` single-use `#elseHandle(ParFold)` & bare `#parFold` edge cases,
+/// `match_else_parfold_on` rejection arms, `has_remove`, empty outputs, and escaping projection.
+test_hoist_set_projected_single_use_and_else_parfold() -> bool {
+    esym = #some(SymId(raw: 9));
+
+    // 1. prod.has_remove == true -> #none; proj_nid with 0 outputs -> #none; escaping proj_v -> #none.
+    b_rem = build_set_prod(true, true);
+    (m_rem, _, sq_rem) = push_node(
+        b_rem.m,
+        b_rem.r_root,
+        #prim(#seqOrderedValues),
+        [b_rem.v_mid],
+        [#array(#int)],
+    );
+    (m_rem2, _, f_r) = add_const(m_rem, b_rem.r_root, #int(par_fold_op_min()), #int);
+    (m_rem3, _, pf_r) = push_node(
+        m_rem2,
+        b_rem.r_root,
+        #prim(#parFold),
+        [get_int(sq_rem, 0, NO_IDX), f_r],
+        [#int],
+    );
+    m_rem4 = set_region_at(m_rem3, b_rem.r_root, get_region_at(m_rem3, b_rem.r_root) with { results = pf_r });
+    rem_rej = hoist_set_out(b_rem, m_rem4, b_rem.n_pth, esym) is #none;
+
+    b0 = build_set_prod(true, false);
+    (m_0o, _, _) = push_node(b0.m, b0.r_root, #prim(#seqOrderedValues), [b0.v_mid], []);
+    zero_out_rej = hoist_set_out(b0, m_0o, b0.n_pth, esym) is #none;
+
+    (m_pe, _, pe_o) = push_node(b0.m, b0.r_root, #prim(#seqOrderedValues), [b0.v_mid], [#array(#int)]);
+    m_pe_r = set_region_at(m_pe, b0.r_root, get_region_at(m_pe, b0.r_root) with { results = pe_o });
+    esc_proj_rej = hoist_set_out(b0, m_pe_r, b0.n_pth, esym) is #none;
+
+    // 2. Single-use bare ParFold failures: empty_sym=#none, bad op (non-const), wrong arity, 0 outs.
+    (m_bp0, _, bp_sq) = push_node(b0.m, b0.r_root, #prim(#seqOrderedValues), [b0.v_mid], [#array(#int)]);
+    v_bp = get_int(bp_sq, 0, NO_IDX);
+    (m_bp1, _, f_add) = add_const(m_bp0, b0.r_root, #int(par_fold_op_add()), #int);
+    (m_bp_ok, _, bpo) = push_node(m_bp1, b0.r_root, #prim(#parFold), [v_bp, f_add], [#int]);
+    m_bp_ok_r = set_region_at(m_bp_ok, b0.r_root, get_region_at(m_bp_ok, b0.r_root) with { results = bpo });
+    (m_bp_badop, _, bbo) = push_node(m_bp1, b0.r_root, #prim(#parFold), [v_bp, b0.v_q], [#int]);
+    m_bp_badop_r = set_region_at(
+        m_bp_badop,
+        b0.r_root,
+        get_region_at(m_bp_badop, b0.r_root) with { results = bbo },
+    );
+    (m_bp_1in, _, b1o) = push_node(m_bp1, b0.r_root, #prim(#parFold), [v_bp], [#int]);
+    m_bp_1in_r = set_region_at(
+        m_bp_1in,
+        b0.r_root,
+        get_region_at(m_bp_1in, b0.r_root) with { results = b1o },
+    );
+    (m_bp_0o, _, _) = push_node(m_bp1, b0.r_root, #prim(#parFold), [v_bp, f_add], []);
+    bare_pf_rej = hoist_set_out(b0, m_bp_ok_r, b0.n_pth, #none) is #none
+        && hoist_set_out(b0, m_bp_badop_r, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_bp_1in_r, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_bp_0o, b0.n_pth, esym) is #none;
+
+    // 3. Single-use #elseHandle(ParFold(proj_v, op_min)) positive + all match_else_parfold_on rejections.
+    (m_ep0, r_eb) = push_reg(m_bp1, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (m_ep1, r_eh) = push_reg(m_ep0, Region(kind: #elseHandler, params: [], nodes: [], results: [b0.v_c0]));
+    (m_ep2, _, f_min) = add_const(m_ep1, r_eb, #int(par_fold_op_min()), #int);
+    (m_ep3, n_ep_pf, ep_pf_o) = push_node(m_ep2, r_eb, #prim(#parFold), [v_bp, f_min], [#int]);
+    m_ep4 = set_region_at(m_ep3, r_eb, get_region_at(m_ep3, r_eb) with { results = ep_pf_o });
+    (m_ep5, arm1) = push_else_arms(m_ep4, [ElseArm(atom: SymId(raw: 9), handler: r_eh)]);
+    (m_ep6, _, ep_o) = push_node(m_ep5, b0.r_root, #elseHandle(r_eb, arm1, #none), [], [#int]);
+    m_ep_ok = set_region_at(m_ep6, b0.r_root, get_region_at(m_ep6, b0.r_root) with { results = ep_o });
+    else_pf_ok = hoist_set_out(b0, m_ep_ok, b0.n_pth, esym) is #some(#idempotentFold);
+
+    // Rejections inside match_else_parfold_on + single non-else/non-parfold use.
+    (m_eb_neg, _, _) = push_node(m_ep5, b0.r_root, #elseHandle(-1, arm1, #none), [v_bp], [#int]);
+    (m_eb_hi, _, _) = push_node(m_ep5, b0.r_root, #elseHandle(99, arm1, #none), [v_bp], [#int]);
+    (m_bad_arm, _, _) = push_node(
+        m_ep5,
+        b0.r_root,
+        #elseHandle(r_eb, id_span_new(99, 1), #none),
+        [v_bp],
+        [#int],
+    );
+    (m_0arm, _, _) = push_node(m_ep5, b0.r_root, #elseHandle(r_eb, id_span_empty(), #none), [v_bp], [#int]);
+    m_0res0 = set_region_at(m_ep5, r_eb, get_region_at(m_ep5, r_eb) with { results = [] });
+    (m_0res, _, _) = push_node(m_0res0, b0.r_root, #elseHandle(r_eb, arm1, #none), [v_bp], [#int]);
+    (m_0eout, _, _) = push_node(m_ep5, b0.r_root, #elseHandle(r_eb, arm1, #none), [v_bp], []);
+    (m_rpar0, r_eb_p) = push_reg(m_ep5, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (m_rpar1, eb_p0) = push_param(m_rpar0, r_eb_p, #int);
+    m_rpar2 = set_region_at(m_rpar1, r_eb_p, get_region_at(m_rpar1, r_eb_p) with { results = [eb_p0] });
+    (m_rpar, _, _) = push_node(m_rpar2, b0.r_root, #elseHandle(r_eb_p, arm1, #none), [v_bp], [#int]);
+    (m_nonpf0, _, v_add_eb) = add_binop(m_ep5, r_eb, #add, b0.v_c0, b0.v_c1, #int);
+    m_nonpf1 = set_region_at(m_nonpf0, r_eb, get_region_at(m_nonpf0, r_eb) with { results = [v_add_eb] });
+    (m_nonpf, _, _) = push_node(m_nonpf1, b0.r_root, #elseHandle(r_eb, arm1, #none), [v_bp], [#int]);
+    (m_warg0, w_sp) = append_value_pool(m_ep5, [b0.v_c0, f_min]);
+    m_warg1 = set_node_at(m_warg0, n_ep_pf, get_node_at(m_warg0, n_ep_pf) with { inputs = w_sp });
+    (m_warg, _, _) = push_node(m_warg1, b0.r_root, #elseHandle(r_eb, arm1, #none), [v_bp], [#int]);
+    (m_bop0, b_sp) = append_value_pool(m_ep5, [v_bp, b0.v_q]);
+    m_bop1 = set_node_at(m_bop0, n_ep_pf, get_node_at(m_bop0, n_ep_pf) with { inputs = b_sp });
+    (m_bop, _, _) = push_node(m_bop1, b0.r_root, #elseHandle(r_eb, arm1, #none), [v_bp], [#int]);
+    (m_1other, _, _) = push_node(m_bp1, b0.r_root, #prim(#arrayLen), [v_bp], [#int]);
+
+    else_pf_rej = hoist_set_out(b0, m_eb_neg, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_eb_hi, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_bad_arm, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_0arm, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_0res, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_0eout, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_rpar, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_nonpf, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_warg, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_bop, b0.n_pth, esym) is #none
+        && hoist_set_out(b0, m_1other, b0.n_pth, esym) is #none;
+
+    rem_rej && zero_out_rej && esc_proj_rej && bare_pf_rej && else_pf_ok && else_pf_rej
+}
