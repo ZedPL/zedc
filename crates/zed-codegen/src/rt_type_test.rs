@@ -17,24 +17,26 @@ use crate::rt_type_test_ops::{
 const TYPE_TEST_MAGIC: &[u8; 8] = b"ZEDTY\x01\x00\x00";
 const MAX_TYPE_TEST_STEPS: usize = 1 << 20;
 
-/// Evaluates a pinned `.rodata` `ZEDTY\x01\x00\x00` descriptor against borrowed
-/// `Word(wt, wp)`, returning `1` on match and `0` otherwise with zero heap
-/// allocations on scalar and shallow compound checks.
-#[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for dynamic type tests")]
-pub(crate) unsafe extern "C" fn zed_jit_type_test(
-    ctx: *const RtContext,
-    spec_ptr: *const u8,
-    spec_len: usize,
-    wt: u64,
-    wp: u64,
-) -> u8 {
-    // SAFETY: Caller passes valid `ctx`, pinned `.rodata` descriptor slice, and live `Word`.
-    unsafe {
-        let (Some(c), Some(bytes)) = (ctx_ref(ctx), slice_from_raw(spec_ptr, spec_len)) else {
-            return 0;
-        };
-        let w = Word::from_raw_parts(wt, wp);
-        u8::from(eval_type_test_word(c, bytes, w))
+zed_rt::zed_abi_fn! {
+    /// Evaluates a pinned `.rodata` `ZEDTY\x01\x00\x00` descriptor against borrowed
+    /// `Word(wt, wp)`, returning `1` on match and `0` otherwise with zero heap
+    /// allocations on scalar and shallow compound checks.
+    #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for dynamic type tests")]
+    pub(crate) unsafe extern "C" fn zed_jit_type_test(
+        ctx: *const RtContext,
+        spec_ptr: *const u8,
+        spec_len: usize,
+        wt: u64,
+        wp: u64,
+    ) -> u8 {
+        // SAFETY: Caller passes valid `ctx`, pinned `.rodata` descriptor slice, and live `Word`.
+        unsafe {
+            let (Some(c), Some(bytes)) = (ctx_ref(ctx), slice_from_raw(spec_ptr, spec_len)) else {
+                return 0;
+            };
+            let w = Word::from_raw_parts(wt, wp);
+            u8::from(eval_type_test_word(c, bytes, w))
+        }
     }
 }
 
