@@ -1,0 +1,217 @@
+//! Compile-time `S0` target-guard constant folding (`target_os()`, `target_isa()`, `target_spec()`, constant
+//! `TargetSpec` field reads `spec.os`/`spec.isa`, and dead `if`/`match`/`Gamma` branch pruning) in pure
+//! `SyntaxMode::DotAssign` (`zed/selfhost/stage/target_fold.zed`).
+//!
+//! Runs BEFORE optimization and codegen (`O(V + E)` strictly iterative, zero native recursion, zero
+//! `@sentinel` traps). Unselected OS/ISA `Gamma` arms are never emitted into the rewritten `ZirModule`,
+//! exposing all dead non-target helper functions and string/bytes literals for immediate erasure by
+//! `opt.target_shake`.
+
+import intern.interner.{StringInterner};
+import stage.target_fold_eval.{TargetFact, build_query_func_map, resolve_target_atoms};
+import stage.target_fold_rw.{run_target_fold_rewrite};
+import stage.target_fold_state.{TargetFoldRw};
+import zir.builder.{builder_finish};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{ValueId};
+import zir.validate.{compute_region_node_orders, validate_module};
+
+/// Active compilation target operating system for `S0` partial evaluation.
+///
+/// ## Variants
+/// - [#linux]: Linux kernel / ELF64 target.
+/// - [#macos]: macOS Darwin / Mach-O target.
+/// - [#windows]: Windows Win32 / PE-COFF target.
+/// - [#wasi]: WebAssembly System Interface (WASI) target.
+type TargetOs = #linux | #macos | #windows | #wasi;
+
+/// Active compilation target instruction-set architecture for `S0` partial evaluation.
+///
+/// ## Variants
+/// - [#x86_64]: 64-bit x86-64 / AMD64 ISA.
+/// - [#aarch64]: 64-bit ARM64 / AArch64 ISA.
+/// - [#riscv64]: 64-bit RISC-V (`RV64GC`) ISA.
+/// - [#wasm32]: 32-bit WebAssembly ISA.
+type TargetIsa = #x86_64 | #aarch64 | #riscv64 | #wasm32;
+
+/// Immutable compile-time target specification (`TargetSpec`) fixed at stratum `S0`.
+///
+/// ## Fields
+/// - [os]: Active operating system (`TargetOs`).
+/// - [isa]: Active instruction-set architecture (`TargetIsa`).
+struct TargetSpec { os: TargetOs, isa: TargetIsa }
+
+/// Deterministic metrics summarizing `S0` target-guard folding and dead-branch pruning.
+///
+/// ## Fields
+/// - [folded_os_queries]: Number of `target_os()` calls folded to literal target atoms.
+/// - [folded_isa_queries]: Number of `target_isa()` calls folded to literal target atoms.
+/// - [folded_spec_queries]: Number of `target_spec()` calls materialized as constant records.
+/// - [folded_spec_reads]: Number of `spec.os` / `spec.isa` record field reads folded to atoms.
+/// - [folded_preds]: Number of constant OS/ISA predicate ops folded to `#bool`.
+/// - [pruned_gammas]: Number of `Gamma` / `if` / `match` branches collapsed to a single live arm.
+/// - [pruned_arms]: Total unselected `Gamma` branch arms eliminated before optimization/codegen.
+struct TargetFoldReport {
+    folded_os_queries: int,
+    folded_isa_queries: int,
+    folded_spec_queries: int,
+    folded_spec_reads: int,
+    folded_preds: int,
+    pruned_gammas: int,
+    pruned_arms: int,
+}
+
+/// Output of `S0` target-guard folding pairing the pruned `ZirModule`, updated interner, and report.
+///
+/// ## Fields
+/// - [module]: Rewritten and validated `ZirModule` with unselected OS/ISA arms pruned.
+/// - [interner]: Updated `StringInterner` containing active target atoms.
+/// - [report]: Deterministic [TargetFoldReport] counters.
+struct TargetFoldOut { module: ZirModule, interner: StringInterner, report: TargetFoldReport }
+
+/// Result of `S0` target-guard folding (`#ok(TargetFoldOut)` or fail-closed `#err(ZirError)`).
+type TargetFoldRes = #ok(TargetFoldOut) | #err(ZirError);
+
+/// Constructs a [TargetSpec] from `(os, isa)`.
+target_spec_new(os: TargetOs, isa: TargetIsa) -> TargetSpec = TargetSpec(os:, isa:);
+
+/// Returns the canonical atom name of [os] (`"linux"`, `"macos"`, `"windows"`, `"wasi"`).
+target_os_name(os: TargetOs) -> Utf8String = match os {
+    #linux -> "linux",
+    #macos -> "macos",
+    #windows -> "windows",
+    #wasi -> "wasi",
+};
+
+/// Returns the canonical atom name of [isa] (`"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32"`).
+target_isa_name(isa: TargetIsa) -> Utf8String = match isa {
+    #x86_64 -> "x86_64",
+    #aarch64 -> "aarch64",
+    #riscv64 -> "riscv64",
+    #wasm32 -> "wasm32",
+};
+
+/// Returns all 4 supported target OS variants in canonical deterministic order.
+all_target_oses() -> [TargetOs] = [#linux, #macos, #windows, #wasi];
+
+/// Returns all 4 supported target ISA variants in canonical deterministic order.
+all_target_isas() -> [TargetIsa] = [#x86_64, #aarch64, #riscv64, #wasm32];
+
+/// Creates a zero-initialized [TargetFoldReport].
+target_fold_report_empty() -> TargetFoldReport = TargetFoldReport(
+    folded_os_queries: 0,
+    folded_isa_queries: 0,
+    folded_spec_queries: 0,
+    folded_spec_reads: 0,
+    folded_preds: 0,
+    pruned_gammas: 0,
+    pruned_arms: 0,
+);
+
+/// Returns `true` iff at least one target query, field read, predicate, or `Gamma` was folded.
+target_fold_changed(r: TargetFoldReport) -> bool = r.folded_os_queries > 0
+    || r.folded_isa_queries > 0
+    || r.folded_spec_queries > 0
+    || r.folded_spec_reads > 0
+    || r.folded_preds > 0
+    || r.pruned_gammas > 0;
+
+/// Finalizes a completed [TargetFoldRw] by preserving function-level metadata and re-validating.
+///
+/// ## Params
+/// - [src]: Original input `ZirModule` supplying preserved function-level metadata.
+/// - [rw_fin]: Completed rewriter state.
+/// - [interner1]: Updated `StringInterner`.
+///
+/// ## Returns
+/// `#ok(TargetFoldOut)` or fail-closed `#err(ZirError)`.
+finalize_target_fold(
+    src: ZirModule,
+    rw_fin: TargetFoldRw,
+    interner1: StringInterner,
+) -> TargetFoldRes = match rw_fin.first_err {
+    #none -> {
+        out_mod = builder_finish(rw_fin.builder) with {
+            intrinsics = src.intrinsics,
+            cryptosafe_funcs = src.cryptosafe_funcs,
+            memoized_funcs = src.memoized_funcs,
+            cpu_tiers = src.cpu_tiers,
+            tier_variants = src.tier_variants,
+            foreign_imports = src.foreign_imports,
+            c_exports = src.c_exports,
+            linalg_tags = src.linalg_tags,
+            ad_sites = src.ad_sites,
+        };
+        c = rw_fin.counters;
+        rep = TargetFoldReport(
+            folded_os_queries: c.os_queries,
+            folded_isa_queries: c.isa_queries,
+            folded_spec_queries: c.spec_queries,
+            folded_spec_reads: c.spec_reads,
+            folded_preds: c.preds,
+            pruned_gammas: c.pruned_gammas,
+            pruned_arms: c.pruned_arms,
+        );
+        match validate_module(out_mod) {
+            #err(e) -> #err(e),
+            #ok -> #ok(TargetFoldOut(module: out_mod, interner: interner1, report: rep)),
+        }
+    },
+    err -> #err(err),
+};
+
+/// Folds `target_os()`, `target_isa()`, `target_spec()`, constant `TargetSpec` `.os`/`.isa` reads (including
+/// explicitly seeded `TargetSpec` parameter handles [spec_param_vids]), and prunes all unselected OS/ISA
+/// `if`/`match`/`Gamma` branches in `O(V + E)` iterative time.
+///
+/// ## Params
+/// - [m]: Input `ZirModule` (validated before and after folding).
+/// - [interner0]: Active `StringInterner`.
+/// - [spec]: Active compile-time [TargetSpec] `(os, isa)`.
+/// - [spec_param_vids]: Optional `ValueId`s of `TargetSpec` function parameters bound at `S0`.
+///
+/// ## Returns
+/// `#ok(TargetFoldOut)` or fail-closed `#err(ZirError)`.
+fold_target_guards_with_specs(
+    m: ZirModule,
+    interner0: StringInterner,
+    spec: TargetSpec,
+    spec_param_vids: [ValueId],
+) -> TargetFoldRes = match compute_region_node_orders(m) {
+    #err(e) -> #err(e),
+    #ok(orders) -> match validate_module(m) {
+        #err(e) -> #err(e),
+        #ok -> {
+            (interner1, atoms) = resolve_target_atoms(
+                interner0,
+                target_os_name(spec.os),
+                target_isa_name(spec.isa),
+            );
+            qmap = build_query_func_map(m, interner1);
+            seed_facts = loop i {
+                initial .fs: Map(int, TargetFact) = Map();
+                while i < spec_param_vids.len;
+                fs' = fs.set(spec_param_vids[i], #specVal(atoms.os_sym.raw, atoms.isa_sym.raw));
+            }.fs;
+            rw_fin = run_target_fold_rewrite(m, orders, atoms, qmap, seed_facts);
+            finalize_target_fold(m, rw_fin, interner1)
+        },
+    },
+};
+
+/// Folds `target_os()`, `target_isa()`, `target_spec()`, and constant `TargetSpec` field reads for [spec],
+/// pruning all unselected OS/ISA `if`/`match`/`Gamma` arms BEFORE optimization and codegen.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [interner0]: Active `StringInterner`.
+/// - [spec]: Active compile-time [TargetSpec] `(os, isa)`.
+///
+/// ## Returns
+/// `#ok(TargetFoldOut)` or fail-closed `#err(ZirError)`.
+fold_target_guards(
+    m: ZirModule,
+    interner0: StringInterner,
+    spec: TargetSpec,
+) -> TargetFoldRes = fold_target_guards_with_specs(m, interner0, spec, []);

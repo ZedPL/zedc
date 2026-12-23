@@ -1,0 +1,385 @@
+//! Iterative rewriter state, value/fact map helpers, and `ModuleBuilder` commit utilities for `S0`
+//! target-guard folding (`zed/selfhost/stage/target_fold_state.zed`).
+//!
+//! Backs `stage.target_fold_rw` and `stage.target_fold`. Keeps all array accesses statically bounds-guarded
+//! with zero `@sentinel` traps and `RC == 1` field updates.
+
+import ds.id.{fill_ints, set_int};
+import span.types.{Span};
+import stage.core_const.{folded_const_edge_fact};
+import stage.target_fold_eval.{
+    TargetAtoms,
+    TargetFact,
+    TargetQueryKind,
+    TfCounters,
+    const_val_to_target_fact,
+    sanitize_target_edge_fact,
+    tf_counters_empty,
+};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    ParamSpec,
+    builder_begin_function,
+    builder_create_region,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+};
+import zir.builder_emit.{
+    builder_emit_const,
+    builder_emit_else_handle,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_par_bool,
+    builder_emit_prim,
+    builder_emit_return,
+    builder_emit_theta,
+};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{RegionKind, ZirModule, zir_edge_fact};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, ParBoolOp};
+
+/// Active region work frame on the iterative `S0` target-folding worklist stack.
+struct TfRegionWork {
+    src_region: RegionId,
+    dst_region: RegionId,
+    nodes: [NodeId],
+    cursor: int[0..],
+    spliced: bool,
+    spliced_params: [ValueId],
+    splice_outputs: [ValueId],
+    return_span: Span | #none,
+}
+
+/// Deferred completion payload for a structured RVSDG node whose child regions were rewritten.
+type TfFinish = #gammaFin(RegionId, ValueId, [ValueId], [RegionId], [ValueId], [EdgeFact], Span)
+    | #lambdaFin(RegionId, RegionId, int, int, [ValueId], ValueId, EdgeFact, Span)
+    | #thetaFin(RegionId, RegionId, [ValueId], [ValueId], [EdgeFact], Span)
+    | #elseFin(RegionId, RegionId, [ElseArm], #none | #some(RegionId), [ValueId], [ValueId], [EdgeFact], Span)
+    | #parBoolFin(RegionId, ParBoolOp, bool, [ValueId], [RegionId], ValueId, EdgeFact, Span);
+
+/// Explicit iterative worklist item (`O(V + E)`, zero native recursion).
+type TfWorkItem = #region(TfRegionWork) | #finish(TfFinish);
+
+/// Iterative `S0` target-guard rewriter state threaded linearly through region traversal.
+struct TargetFoldRw {
+    src: ZirModule,
+    orders: [[NodeId]],
+    atoms: TargetAtoms,
+    query_funcs: Map(int, TargetQueryKind),
+    builder: ModuleBuilder,
+    func_new_bodies: [RegionId],
+    val_map: [int],
+    facts: Map(int, TargetFact),
+    counters: TfCounters,
+    stack: [TfWorkItem],
+    first_err: ZirError | #none,
+}
+
+/// Constructs an initialized [TargetFoldRw] ready for function pre-registration and region traversal.
+tf_rw_new(
+    src: ZirModule,
+    orders: [[NodeId]],
+    atoms: TargetAtoms,
+    query_funcs: Map(int, TargetQueryKind),
+    seed_facts: Map(int, TargetFact),
+) -> TargetFoldRw = TargetFoldRw(
+    src:,
+    orders:,
+    atoms:,
+    query_funcs:,
+    builder: builder_new(),
+    func_new_bodies: [],
+    val_map: fill_ints(src.values.len, -1),
+    facts: seed_facts,
+    counters: tf_counters_empty(),
+    stack: [],
+    first_err: #none,
+);
+
+/// Latches the first `ZirError` encountered on [rw] without overwriting prior errors.
+tf_latch_err(rw: TargetFoldRw, err: ZirError) -> TargetFoldRw = match rw.first_err {
+    #none -> rw with { first_err = err },
+    _ -> rw,
+};
+
+/// Records `old_outs[k] -> new_outs[k]` in `rw.val_map` with `RC == 1` ownership.
+tf_record_outs(rw: TargetFoldRw, old_outs: [ValueId], new_outs: [ValueId]) -> TargetFoldRw {
+    vm0 = rw.val_map;
+    rw_e = rw with { val_map = [] };
+    vm1 = loop i {
+        initial .vm = vm0;
+        while i < old_outs.len && i < new_outs.len;
+        vm' = set_int(vm, old_outs[i], new_outs[i]);
+    }.vm;
+    rw_e with { val_map = vm1 }
+}
+
+/// Commits a single-output `ModuleBuilder` emission onto [rw], latching any error.
+tf_commit_one(
+    rw: TargetFoldRw,
+    old_outs: [ValueId],
+    res: (ModuleBuilder, NodeId, ValueId) | #err(ZirError),
+) -> TargetFoldRw = match res {
+    #err(e) -> tf_latch_err(rw, e),
+    (b1, _, nv) -> tf_record_outs(rw with { builder = b1 }, old_outs, [nv]),
+};
+
+/// Commits a multi-output `ModuleBuilder` emission onto [rw], latching any error.
+tf_commit_many(
+    rw: TargetFoldRw,
+    old_outs: [ValueId],
+    res: (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError),
+) -> TargetFoldRw = match res {
+    #err(e) -> tf_latch_err(rw, e),
+    (b1, _, outs) -> tf_record_outs(rw with { builder = b1 }, old_outs, outs),
+};
+
+/// Emits a raw constant into [dst_rid] and returns `(updated_rw, new_val_id)`.
+tf_emit_raw_const(rw: TargetFoldRw, dst_rid: RegionId, cv: ConstVal, ef: EdgeFact, span: Span) -> (
+    TargetFoldRw,
+    ValueId,
+) = match builder_emit_const(rw.builder, dst_rid, cv, ef, span) {
+    #err(e) -> (tf_latch_err(rw, e), 0),
+    (b1, _, nv) -> (rw with { builder = b1 }, nv),
+};
+
+/// Records a known [TargetFact] for `old_outs[0]` when present.
+tf_set_fact(rw: TargetFoldRw, old_outs: [ValueId], fact: TargetFact | #none) -> TargetFoldRw = match fact {
+    #none -> rw,
+    f -> if old_outs.len > 0 then rw with { facts = rw.facts.set(old_outs[0], f) } else rw,
+};
+
+/// Maps source `ValueId` [old] into the rewritten module.
+tf_map_val(rw: TargetFoldRw, old: ValueId) -> ValueId = get_int(rw.val_map, old, 0);
+
+/// Maps a list of source `ValueId`s [olds] into the rewritten module.
+tf_map_vals(rw: TargetFoldRw, olds: [ValueId]) -> [ValueId] = for v in olds { tf_map_val(rw, v) };
+
+/// Builds sanitized `ParamSpec` entries for [params] in [src].
+tf_param_specs(src: ZirModule, params: [ValueId]) -> [ParamSpec] = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < params.len;
+    pv = params[i];
+    nm = if pv >= 0 && pv < src.values.len { src.values[pv].name } else { #none };
+    ef = match zir_edge_fact(src, pv) {
+        #none -> edge_fact_unknown(),
+        #some(f) -> sanitize_target_edge_fact(f),
+    };
+    out' = out.push(ParamSpec(name: nm, fact: ef));
+}.out;
+
+/// Emits a folded constant [cv] into [dst_rid] preserving boundary-repr compatibility with `old_outs[0]`.
+tf_emit_folded_const(
+    rw: TargetFoldRw,
+    dst_rid: RegionId,
+    old_outs: [ValueId],
+    cv: ConstVal,
+    span: Span,
+) -> TargetFoldRw {
+    out0 = get_int(old_outs, 0, -1);
+    orig = match zir_edge_fact(rw.src, out0) {
+        #none -> #none,
+        #some(f) -> #some(sanitize_target_edge_fact(f)),
+    };
+    ef = folded_const_edge_fact(cv, orig);
+    rw1 = tf_commit_one(rw, old_outs, builder_emit_const(rw.builder, dst_rid, cv, ef, span));
+    tf_set_fact(rw1, old_outs, const_val_to_target_fact(cv))
+}
+
+/// Materializes a constant `TargetSpec` record replacing a zero-arg `target_spec()` call.
+tf_emit_target_spec_record(
+    rw0: TargetFoldRw,
+    dst_rid: RegionId,
+    old_outs: [ValueId],
+    out_fact: EdgeFact,
+    span: Span,
+) -> TargetFoldRw {
+    a = rw0.atoms;
+    ef_kos = edge_fact_typed(#atomSym(a.os_field_sym));
+    ef_vos = edge_fact_typed(#atomSym(a.os_sym));
+    ef_kisa = edge_fact_typed(#atomSym(a.isa_field_sym));
+    ef_visa = edge_fact_typed(#atomSym(a.isa_sym));
+    (rw1, k_os) = tf_emit_raw_const(rw0, dst_rid, #atom(a.os_field_sym), ef_kos, span);
+    (rw2, v_os) = tf_emit_raw_const(rw1, dst_rid, #atom(a.os_sym), ef_vos, span);
+    (rw3, k_isa) = tf_emit_raw_const(rw2, dst_rid, #atom(a.isa_field_sym), ef_kisa, span);
+    (rw4, v_isa) = tf_emit_raw_const(rw3, dst_rid, #atom(a.isa_sym), ef_visa, span);
+    rw5 = tf_commit_one(
+        rw4,
+        old_outs,
+        builder_emit_prim(rw4.builder, dst_rid, #recordMake, [k_os, v_os, k_isa, v_isa], out_fact, span),
+    );
+    rw6 = rw5 with { counters = rw5.counters with { spec_queries = rw5.counters.spec_queries + 1 } };
+    tf_set_fact(rw6, old_outs, #specVal(a.os_sym.raw, a.isa_sym.raw))
+}
+
+/// Creates a mapped child region in `rw.builder` mirroring [src_rid] and propagates forwarded facts.
+tf_create_mapped_region(
+    rw: TargetFoldRw,
+    kind: RegionKind,
+    src_rid: RegionId,
+    old_fwd: [ValueId],
+    prop_facts: bool,
+) -> (TargetFoldRw, RegionId) {
+    if src_rid < 0 || src_rid >= rw.src.regions.len {
+        (tf_latch_err(rw, #regionOutOfBounds(src_rid, rw.src.regions.len)), 0)
+    } else {
+        old_reg = rw.src.regions[src_rid];
+        match builder_create_region(rw.builder, kind, tf_param_specs(rw.src, old_reg.params)) {
+            #err(e) -> (tf_latch_err(rw, e), 0),
+            (b1, new_rid, new_params) -> {
+                vm0 = rw.val_map;
+                fs0 = rw.facts;
+                rw_e = rw with { builder = b1, val_map = [], facts = Map() };
+                res = loop i {
+                    initial .vm = vm0;
+                    initial .fs = fs0;
+                    while i < old_reg.params.len && i < new_params.len;
+                    op = old_reg.params[i];
+                    vm' = set_int(vm, op, new_params[i]);
+                    fs' = if prop_facts && i < old_fwd.len {
+                        match fs.get(old_fwd[i]) { #notFound -> fs, fv -> fs.set(op, fv) }
+                    } else { fs };
+                };
+                (rw_e with { val_map = res.vm, facts = res.fs }, new_rid)
+            },
+        }
+    }
+}
+
+/// Constructs a normal (non-spliced) [TfRegionWork] frame for `(src_rid, dst_rid)`.
+tf_region_frame(rw: TargetFoldRw, src_rid: RegionId, dst_rid: RegionId) -> TfRegionWork {
+    nodes: [NodeId] = if src_rid >= 0 && src_rid < rw.orders.len { rw.orders[src_rid] } else { [] };
+    TfRegionWork(
+        src_region: src_rid,
+        dst_region: dst_rid,
+        nodes:,
+        cursor: 0,
+        spliced: false,
+        spliced_params: [],
+        splice_outputs: [],
+        return_span: #none,
+    )
+}
+
+/// Pushes [parent], [fin], and reversed child [frames] onto `rw.stack` with `RC == 1` ownership.
+tf_push_structured(
+    rw: TargetFoldRw,
+    parent: TfRegionWork,
+    fin: TfFinish,
+    frames: [TfRegionWork],
+) -> TargetFoldRw {
+    stk0 = rw.stack;
+    rw_e = rw with { stack = [] };
+    stk1 = loop {
+        initial i = frames.len - 1;
+        initial .st = stk0.push(#region(parent)).push(#finish(fin));
+        while i >= 0;
+        st' = st.push(#region(frames[i]));
+        i' = i - 1;
+    }.st;
+    rw_e with { stack = stk1 }
+}
+
+/// Pre-registers every function from `rw.src` in `rw.builder` and copies `m.entry`.
+tf_preregister_funcs(rw0: TargetFoldRw) -> TargetFoldRw {
+    rw1 = loop fid {
+        initial .rw = rw0;
+        while fid < rw.src.funcs.len && rw.first_err is #none;
+        f = rw.src.funcs[fid];
+        rw' = if f.body < 0 || f.body >= rw.src.regions.len {
+            tf_latch_err(rw, #regionOutOfBounds(f.body, rw.src.regions.len))
+        } else {
+            body = rw.src.regions[f.body];
+            match builder_begin_function(
+                rw.builder,
+                f.name,
+                tf_param_specs(rw.src, body.params),
+                f.exported,
+                f.span,
+            ) {
+                #err(e) -> tf_latch_err(rw, e),
+                (b1, _, nb, nps) -> {
+                    vm0 = rw.val_map;
+                    rw_e = rw with { builder = b1, val_map = [] };
+                    vm1 = loop k {
+                        initial .vm = vm0;
+                        while k < body.params.len && k < nps.len;
+                        vm' = set_int(vm, body.params[k], nps[k]);
+                    }.vm;
+                    rw_e with { val_map = vm1, func_new_bodies = rw_e.func_new_bodies.push(nb) }
+                },
+            }
+        };
+    }.rw;
+    match rw1.src.entry {
+        #none -> rw1,
+        #some(ef) -> rw1 with { builder = builder_set_entry(rw1.builder, ef) },
+    }
+}
+
+/// Completes a deferred structured RVSDG node [fin] after its child regions have been rewritten.
+tf_finish_structured(rw: TargetFoldRw, fin: TfFinish) -> TargetFoldRw = match fin {
+    #gammaFin(dst, pred, fwd, brs, oouts, facts, sp) -> tf_commit_many(
+        rw,
+        oouts,
+        builder_emit_gamma(rw.builder, dst, pred, fwd, brs, facts, sp),
+    ),
+    #lambdaFin(dst, body, pc, rc, caps, oout, fact, sp) -> tf_commit_one(
+        rw,
+        [oout],
+        builder_emit_lambda(rw.builder, dst, body, pc, rc, caps, fact, sp),
+    ),
+    #thetaFin(dst, body, carried, oouts, facts, sp) -> tf_commit_many(
+        rw,
+        oouts,
+        builder_emit_theta(rw.builder, dst, body, carried, facts, sp),
+    ),
+    #elseFin(dst, body, arms, def_a, fwd, oouts, facts, sp) -> tf_commit_many(
+        rw,
+        oouts,
+        builder_emit_else_handle(rw.builder, dst, body, arms, def_a, fwd, facts, sp),
+    ),
+    #parBoolFin(dst, op, fs, fwd, brs, oout, fact, sp) -> tf_commit_one(
+        rw,
+        [oout],
+        builder_emit_par_bool(rw.builder, dst, op, fs, fwd, brs, fact, sp),
+    ),
+};
+
+/// Finalizes a finished region frame (splicing outputs into parent or committing region results + return).
+tf_finish_region(rw: TargetFoldRw, fr: TfRegionWork) -> TargetFoldRw {
+    if fr.src_region < 0 || fr.src_region >= rw.src.regions.len { rw } else {
+        old_reg = rw.src.regions[fr.src_region];
+        if fr.spliced {
+            vm0 = rw.val_map;
+            fs0 = rw.facts;
+            rw_e = rw with { val_map = [], facts = Map() };
+            res = loop i {
+                initial .vm = vm0;
+                initial .fs = fs0;
+                while i < fr.splice_outputs.len && i < old_reg.results.len;
+                oo = fr.splice_outputs[i];
+                tr = old_reg.results[i];
+                vm' = set_int(vm, oo, get_int(vm, tr, 0));
+                fs' = match fs.get(tr) { #notFound -> fs, fv -> fs.set(oo, fv) };
+            };
+            rw_e with { val_map = res.vm, facts = res.fs }
+        } else {
+            mapped = tf_map_vals(rw, old_reg.results);
+            match builder_set_region_results(rw.builder, fr.dst_region, mapped) {
+                #err(e) -> tf_latch_err(rw, e),
+                b1 -> match fr.return_span {
+                    #none -> rw with { builder = b1 },
+                    sp -> match builder_emit_return(b1, fr.dst_region, mapped, sp) {
+                        #err(e) -> tf_latch_err(rw with { builder = b1 }, e),
+                        (b2, _) -> rw with { builder = b2 },
+                    },
+                },
+            }
+        }
+    }
+}
