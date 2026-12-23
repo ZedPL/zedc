@@ -1,0 +1,378 @@
+//! Unit tests for `zir.validate_ports.types` and `zir.validate_ports.types_lin`.
+//!
+//! Covers diagnostic messages, port call type validation, polymorphic violation tables, union-find path
+//! compression, linearity consumption, and child-region token projection.
+
+import ds.id.{fill_bools, fill_ints, set_int};
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_port_call, builder_emit_prim};
+import zir.error.{ZirError};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.validate_ports.solver.{solver_new};
+import zir.validate_ports.state_graph.{callable_index_build};
+import zir.validate_ports.tokens.{TokenSet, TokenSummary, token_set_empty, token_set_insert};
+import zir.validate_ports.types.{
+    PortMsg,
+    PortViolation,
+    check_port_call_types,
+    empty_callable_summary,
+    is_root_unit_const,
+    is_valid_port_state_input,
+    poly_viol_table_empty,
+    poly_viol_table_push,
+    poly_viol_table_set_if_absent,
+    port_err,
+    port_msg,
+    port_violation_into_err,
+    solver_find,
+};
+import zir.validate_ports.types_lin.{
+    LinCtx,
+    child_used_owned,
+    child_used_poly_owned,
+    lin_ctx_consume,
+    lin_ctx_consume_all,
+    lin_ctx_consume_poly,
+    lin_ctx_consume_poly_all,
+    lin_ctx_err,
+    lin_ctx_record_poly_viol,
+    region_accum_empty,
+};
+
+local is_err_res(r: #ok | #err(ZirError)) -> bool = match r { #ok -> false, #err(_) -> true };
+
+local is_tok_err(r: #ok(TokenSet) | #err(ZirError)) -> bool = match r { #ok(_) -> false, #err(_) -> true };
+
+local mk_lin_ctx(m: ZirModule, val_poly: [int]) -> LinCtx = LinCtx(
+    m:,
+    idx: callable_index_build(m),
+    summaries: Map(),
+    state: fill_bools(m.values.len, false),
+    val_poly:,
+    rid: 0,
+    nid: 0,
+);
+
+/// Covers every `PortMsg` variant, `port_err`, `port_violation_into_err`, and `empty_callable_summary`.
+test_port_msg_and_violation_helpers() -> bool {
+    msgs: [PortMsg] = [
+        #badIn,
+        #gammaPred,
+        #opaqueFnState,
+        #escLamSig,
+        #badOut,
+        #stateOrigin,
+        #fork,
+        #rootDup,
+        #rootMulti,
+        #aliasChild,
+        #retUsed,
+        #retDup,
+        #primPack,
+        #thetaOuter,
+        #thetaDup,
+        #lamOuter,
+        #lamCap,
+        #elseBoth,
+    ];
+    non_empty = loop i {
+        initial cnt = 0;
+        while i < msgs.len;
+        if port_msg(msgs[i]).len > 0 {
+            cnt' = cnt + 1;
+        };
+        cnt'
+    };
+    v = PortViolation(region: 1, node: 2, value: 3, reason: port_msg(#fork));
+    e1 = port_violation_into_err(v);
+    e2 = port_err(1, 2, 3, port_msg(#fork));
+    same = match e1 {
+        #portStateViolation(r1, n1, v1, _) -> match e2 {
+            #portStateViolation(r2, n2, v2, _) -> r1 == r2 && n1 == n2 && v1 == v2,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    es = empty_callable_summary();
+    non_empty == 18
+        && same
+        && es.param_slots.len == 0
+        && es.result_slots.len == 0
+        && es.root_minted_ports.len == 0
+}
+
+/// Covers `poly_viol_table_empty`, `poly_viol_table_push`, and `poly_viol_table_set_if_absent`.
+test_poly_viol_table_ops() -> bool {
+    t0 = poly_viol_table_empty();
+    v0 = PortViolation(region: 0, node: 1, value: 2, reason: port_msg(#fork));
+    v1 = PortViolation(region: 0, node: 3, value: 4, reason: port_msg(#retDup));
+    (t1, k0) = poly_viol_table_push(t0, #none);
+    (t2, k1) = poly_viol_table_push(t1, #some(v0));
+    t3 = poly_viol_table_set_if_absent(t2, -1, v1);
+    t4 = poly_viol_table_set_if_absent(t3, 5, v1);
+    t5 = poly_viol_table_set_if_absent(t4, 1, v1);
+    t6 = poly_viol_table_set_if_absent(t5, 0, v1);
+    kept = match t6.map.get(1) { #notFound -> -1, pv -> pv.node };
+    t0.len == 0 && k0 == 0 && k1 == 1 && t2.len == 2 && t6.map.contains(0) && t6.map.contains(1) && kept == 1
+}
+
+/// Builds a small module with unit const, non-unit const, prim, and `#read`/`#push`/`#sync` port calls.
+local mk_port_call_mod() -> (
+    ZirModule,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    [int],
+    [int],
+    [int],
+) {
+    sp = span_synthetic();
+    m0 = zir_module_new();
+    p_io = sym_id(10);
+    p_other = sym_id(11);
+    st_io: ZirType = #state(p_io);
+    st_oth: ZirType = #state(p_other);
+    fail = (m0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, [], [], []);
+    match builder_begin_function(
+        builder_new(),
+        sym_id(1),
+        [param_spec_typed(#none, #unit), param_spec_typed(#none, st_io), param_spec_typed(#none, #int)],
+        true,
+        sp,
+    ) {
+        #err(_) -> fail,
+        (b1, fid, rid, ps) -> {
+            p_unit = get_int(ps, 0, -1);
+            p_st = get_int(ps, 1, -1);
+            p_int = get_int(ps, 2, -1);
+            match builder_emit_const(b1, rid, #unit, edge_fact_typed(#unit), sp) {
+                #err(_) -> fail,
+                (b2, _ncu, v_cu) -> match builder_emit_const(b2, rid, #int(7), edge_fact_typed(#unit), sp) {
+                    #err(_) -> fail,
+                    (b3, _nci, v_ci) -> match builder_emit_prim(
+                        b3,
+                        rid,
+                        #add,
+                        [p_int, p_int],
+                        edge_fact_typed(#unit),
+                        sp,
+                    ) {
+                        #err(_) -> fail,
+                        (b4, _npr, v_pr) -> match builder_emit_port_call(
+                            b4,
+                            rid,
+                            p_io,
+                            #read,
+                            [v_cu],
+                            [edge_fact_typed(#int), edge_fact_typed(st_io)],
+                            sp,
+                        ) {
+                            #err(_) -> fail,
+                            (b5, n_rd, rd_outs) -> match builder_emit_port_call(
+                                b5,
+                                rid,
+                                p_io,
+                                #push,
+                                [p_st, p_int],
+                                [edge_fact_typed(st_io)],
+                                sp,
+                            ) {
+                                #err(_) -> fail,
+                                (b6, n_pu, pu_outs) -> match builder_emit_port_call(
+                                    b6,
+                                    rid,
+                                    p_io,
+                                    #sync,
+                                    [p_st],
+                                    [edge_fact_typed(st_oth)],
+                                    sp,
+                                ) {
+                                    #err(_) -> fail,
+                                    (b7, n_sy, sy_outs) -> match builder_set_region_results(b7, rid, [p_st]) {
+                                        #err(_) -> fail,
+                                        b8 -> (
+                                            builder_finish(builder_set_entry(b8, fid)),
+                                            rid,
+                                            p_unit,
+                                            p_st,
+                                            p_int,
+                                            v_cu,
+                                            v_ci,
+                                            v_pr,
+                                            n_rd,
+                                            n_pu,
+                                            n_sy,
+                                            rd_outs,
+                                            pu_outs,
+                                            sy_outs,
+                                        ),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Covers `is_root_unit_const`, `is_valid_port_state_input`, and `check_port_call_types`.
+test_port_call_types_and_root_unit() -> bool {
+    p_io = sym_id(10);
+    p_other = sym_id(11);
+    (m, rid, pu, ps, pi, cu, ci, pr, nr, np, ns, ro, po, so) = mk_port_call_mod();
+    ok_root = is_root_unit_const(m, cu)
+        && !is_root_unit_const(m, ci)
+        && !is_root_unit_const(m, pr)
+        && !is_root_unit_const(m, pu)
+        && !is_root_unit_const(m, pi)
+        && !is_root_unit_const(m, 999);
+    ok_in = is_valid_port_state_input(m, p_io, ps)
+        && is_valid_port_state_input(m, p_io, cu)
+        && !is_valid_port_state_input(m, p_other, ps)
+        && !is_valid_port_state_input(m, p_io, pi)
+        && !is_valid_port_state_input(m, p_io, 999);
+    ok_chk = !is_err_res(check_port_call_types(m, rid, nr, p_io, #read, [cu], ro))
+        && !is_err_res(check_port_call_types(m, rid, np, p_io, #push, [ps, pi], po))
+        && is_err_res(check_port_call_types(m, rid, ns, p_io, #sync, [ps], so))
+        && is_err_res(check_port_call_types(m, rid, np, p_io, #push, [pi], po))
+        && is_err_res(check_port_call_types(m, rid, np, p_io, #push, [ps], [pi]))
+        && is_err_res(check_port_call_types(m, rid, np, p_io, #push, [ps], [999]));
+    ok_root && ok_in && ok_chk
+}
+
+/// Builds a 4-parameter single-function module for union-find and linearity tests.
+local mk_four_param_mod() -> (ZirModule, [int]) {
+    sp = span_synthetic();
+    m0 = zir_module_new();
+    match builder_begin_function(
+        builder_new(),
+        sym_id(1),
+        [
+            param_spec_typed(#none, #int),
+            param_spec_typed(#none, #int),
+            param_spec_typed(#none, #int),
+            param_spec_typed(#none, #int),
+        ],
+        true,
+        sp,
+    ) {
+        #err(_) -> (m0, []),
+        (b1, fid, rid, ps) -> match builder_set_region_results(b1, rid, [get_int(ps, 0, -1)]) {
+            #err(_) -> (m0, []),
+            b2 -> (builder_finish(builder_set_entry(b2, fid)), ps),
+        },
+    }
+}
+
+/// Covers `solver_find` across self-root, 1-hop, and multi-hop path compression.
+test_solver_find_path_compression() -> bool {
+    (m, _ps) = mk_four_param_mod();
+    s0 = solver_new(m);
+    p1 = set_int(set_int(set_int(s0.uf_parent, 3, 2), 2, 1), 1, 0);
+    s1 = s0 with { uf_parent = p1 };
+    (s2, r0) = solver_find(s1, 0);
+    (s3, r3) = solver_find(s2, 3);
+    r0 == 0
+        && r3 == 0
+        && get_int(s3.uf_parent, 3, -1) == 0
+        && get_int(s3.uf_parent, 2, -1) == 0
+        && get_int(s3.uf_parent, 1, -1) == 0
+}
+
+/// Covers `types_lin.zed`: accumulators, fixed/poly consume & merge (including early loop abort), and child
+/// projection.
+test_types_lin_consume_and_child_projection() -> bool {
+    (m, ps) = mk_four_param_mod();
+    p0 = get_int(ps, 0, -1);
+    p1 = get_int(ps, 1, -1);
+    p2 = get_int(ps, 2, -1);
+    p3 = get_int(ps, 3, -1);
+    ra = region_accum_empty();
+    vp = set_int(set_int(fill_ints(m.values.len, -1), p0, 0), p1, 0);
+    c = mk_lin_ctx(m, vp);
+    _e = lin_ctx_err(c, p0, port_msg(#fork));
+
+    s_empty = token_set_empty();
+    (s_a, _) = token_set_insert(s_empty, #val(p0));
+    (s_a2, _) = token_set_insert(s_a, #val(p1));
+    (s_b0, _) = token_set_insert(s_empty, #val(p1));
+    (s_b, _) = token_set_insert(s_b0, #val(p2));
+    ok_fixed = ra.consumed_fixed.len() == 0
+        && ra.returned_poly.len() == 0
+        && !is_tok_err(lin_ctx_consume(c, s_empty, #val(p0), p0, port_msg(#fork)))
+        && is_tok_err(lin_ctx_consume(c, s_a, #val(p0), p0, port_msg(#fork)))
+        && !is_tok_err(lin_ctx_consume_all(c, s_empty, s_a, port_msg(#fork)))
+        && !is_tok_err(lin_ctx_consume_all(c, s_a, s_empty, port_msg(#fork)))
+        && !is_tok_err(lin_ctx_consume_all(c, s_a, s_b, port_msg(#fork)))
+        && !is_tok_err(lin_ctx_consume_all(c, s_b, s_a, port_msg(#fork)))
+        // 2-element overlapping set triggers early loop exit while i < ks.len is still true.
+        && is_tok_err(lin_ctx_consume_all(c, s_a2, s_a2, port_msg(#fork)));
+
+    (pv0, _) = poly_viol_table_push(poly_viol_table_empty(), #none);
+    pv_noop = lin_ctx_record_poly_viol(c, pv0, p2, port_msg(#fork));
+    (pc1, pv1) = lin_ctx_consume_poly(c, s_empty, pv0, p0, port_msg(#fork));
+    (_pc2, pv2) = lin_ctx_consume_poly(c, pc1, pv1, p0, port_msg(#fork));
+
+    (s_rp, _) = token_set_insert(s_empty, #rootPort(sym_id(5)));
+    (s_rp_v, _) = token_set_insert(s_rp, #val(p0));
+    (_m0, pv_e0) = lin_ctx_consume_poly_all(c, s_empty, s_a, pv0, port_msg(#fork));
+    (_m1, pv_e1) = lin_ctx_consume_poly_all(c, s_a, s_empty, pv_e0, port_msg(#fork));
+    (_m2, pv_dup_rp) = lin_ctx_consume_poly_all(c, s_rp, s_rp_v, pv0, port_msg(#fork));
+    (_m3, pv_dup_val) = lin_ctx_consume_poly_all(c, s_rp_v, s_a, pv0, port_msg(#fork));
+    ok_poly = !pv_noop.map.contains(0)
+        && !pv1.map.contains(0)
+        && pv2.map.contains(0)
+        && !pv_e1.map.contains(0)
+        && !pv_dup_rp.map.contains(0)
+        && pv_dup_val.map.contains(0);
+
+    ts_ok = TokenSummary(
+        consumed_outer: s_a,
+        returned_outer: s_b0,
+        consumed_param_indices: [0, 1, 9],
+        returned_param_indices: [2],
+    );
+    ts_outer_dup = TokenSummary(
+        consumed_outer: s_a,
+        returned_outer: s_a,
+        consumed_param_indices: [],
+        returned_param_indices: [],
+    );
+    // 2 param indices where index 0 fails -> early loop abort while i < pidxs.len is still true.
+    ts_param_dup = TokenSummary(
+        consumed_outer: s_a,
+        returned_outer: s_empty,
+        consumed_param_indices: [0, 1],
+        returned_param_indices: [],
+    );
+    (_pu1, pv_c1) = child_used_poly_owned(c, ts_ok, false, [p2, p3], 1, pv0);
+    (_pu2, pv_c2) = child_used_poly_owned(c, ts_param_dup, true, [p0, p1], 0, pv0);
+    ok_child = !is_tok_err(child_used_owned(c, ts_ok, false, [p2, p3], 1))
+        && !is_tok_err(child_used_owned(c, ts_ok, true, [p2, p3], 1))
+        && is_tok_err(child_used_owned(c, ts_outer_dup, true, [p2], 0))
+        && is_tok_err(child_used_owned(c, ts_param_dup, false, [p0, p1], 0))
+        && !pv_c1.map.contains(0)
+        && pv_c2.map.contains(0);
+
+    ok_fixed && ok_poly && ok_child
+}
