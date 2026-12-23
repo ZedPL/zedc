@@ -93,7 +93,7 @@ pub fn compute_reuse_opt_cert_digest(
 /// from Layer-0/1 primitives alone, including:
 /// 1. Structural validation and α-invariant BLAKE3 digest checks on `before` and `after`,
 /// 2. Framed certificate commitment and optional binary `plan_bytes` round-trip equality,
-/// 3. Full fail-closed [`verify_reuse_loop_plan`] check on `after`, and
+/// 3. Full fail-closed `zed_zir::verify_reuse_loop_plan` check on `after`, and
 /// 4. Independent deterministic `(before -> after)` replay of TRMC lowering and
 ///    Perceus `AliasClass` writeback proving `after` cannot diverge from `before`.
 ///

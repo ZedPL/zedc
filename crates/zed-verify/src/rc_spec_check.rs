@@ -12,7 +12,7 @@
 //!    isolation, and is structurally isomorphic to `before.funcs[base_func]` (modulo optional
 //!    self-recursive `ApplyTarget::Direct(base_func) -> ApplyTarget::Direct(spec_func)` remapping),
 //! 4. Every claimed `StaticCard::Unique` parameter slot on `spec_func` is independently proved
-//!    inductively sound across 100% of `after`'s direct call sites via [`verify_memory_plan_cert`].
+//!    inductively sound across 100% of `after`'s direct call sites via [`verify_param_seeds_inductive`].
 
 #![forbid(unsafe_code)]
 
