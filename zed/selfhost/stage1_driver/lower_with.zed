@@ -1,12 +1,26 @@
 //! Single and nested dotted `with` field-update lowering (`a with { x = v }`, `a with { b.c = v }`)
 //! (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_steps.zed`.
 //!
-//! Pure module (`PortCaps = []`). Supports scalarized `#agg` updates, heap-boxed copy-on-write structs
-//! (`s1_box_set`), and tagged single-struct unions with zero recursion.
+//! Pure module (`PortCaps = []`). Supports scalarized `#agg` updates, inline `rc == 1` in-place scalar field
+//! stores (and branchless stores on chained multi-field updates) with Perceus-exact ownership transfer and
+//! `s1_box_set` COW fallback, and tagged single-struct unions with zero recursion.
 
 import bytes_util.{gi, si};
+import inst.{CC};
+import ir.{IR_CMP, TY_I64};
 import syntax.ast.expr_ops.{FieldUpdate};
-import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
 import stage1_driver.ir_build_ext.{irb_mark_rc};
 import stage1_driver.lower_box.{
     box_val_to_word_env,
@@ -18,14 +32,95 @@ import stage1_driver.lower_box.{
 import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerVal, Machine, WithUpdsFrame};
 import stage1_driver.lower_util.{pop_val};
 import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
-import stage1_driver.s1_types.{S1Type, s1_union_members_env};
-import stage1_driver.types.{CompileErr, err_check, err_lower};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_union_members_env};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
+
+/// Header reference count offset (`[box_ptr - 16]`) and exclusive-owner refcount (`1`) for heap boxes.
+local BOX_RC_OFF = -16;
+
+local BOX_UNIQUE_RC = 1;
 
 /// Result of applying a `with` update keeping [Emit] and updated [LowerVal] separated.
 local struct WithRes { em: Emit, val: LowerVal }
 
 /// Intermediate walk state for nested dotted `with` paths on heap-boxed structs.
 local struct BoxedPathWalk { cur: Emit, ptrs: [int], lens: [int], idxs: [int], leaf_ty: S1Type }
+
+/// Returns `true` iff [ty] is a strictly non-RC 64-bit scalar (`#int`, `#f64`, or `#bool`) whose slot in a
+/// heap-boxed struct/record carries no child RC pointer bit in `S1RcHdr`.
+local field_ty_is_pure_scalar(mod_env: ModuleEnv, ty: S1Type) -> bool = match s1_expand_alias(
+    mod_env.aliases,
+    ty,
+) {
+    #int -> true,
+    #f64 -> true,
+    #bool -> true,
+    _ -> false,
+};
+
+/// Emits an inline `rc == 1` in-place store for a pure non-RC scalar field on a heap-boxed struct/record,
+/// falling back to `s1_box_set` when null, shared (`rc > 1`), or inside `@cryptosafe`.
+///
+/// When [known_unique] is `true` (chained update `wf.idx >= 2` on a freshly owned unaliased box from an
+/// earlier update in the same `with` block), emits a single branchless `IR_STORE_I64` with zero C calls.
+/// Otherwise transfers [orig_p] through an owned `IR_BLOCK_PARAM` phi before reading `[own_p - 16]` so the
+/// Perceus RC pass inserts `s1_rc_dup(orig_p)` whenever [orig_p] remains live after the `with` update.
+local emit_box_set_fast_scalar(
+    fn_cnt: int,
+    em0: Emit,
+    orig_p: int,
+    nwords: int,
+    fpos: int,
+    val_w: int,
+    known_unique: bool,
+) -> (Emit, int) {
+    if em0.b.cryptosafe {
+        (b0, nw_v) = irb_const_i64(em0.b, nwords);
+        (b1, fp_v) = irb_const_i64(b0, fpos);
+        emit_rt_call(fn_cnt, Emit(b: b1, exts: em0.exts), "s1_box_set", [orig_p, nw_v, fp_v, val_w])
+    } else if known_unique {
+        b1 = irb_store_i64(em0.b, orig_p, val_w, fpos * RC_LAYOUT[#wordBytes]);
+        (Emit(b: b1, exts: em0.exts), orig_p)
+    } else {
+        (b1, z0) = irb_const_i64(em0.b, 0);
+        (b2, j_own) = irb_emit_jmp_placeholder(b1);
+        (b3, own_blk) = irb_open_block(b2);
+        (b4, own_p) = irb_block_param(b3);
+        b5 = irb_mark_rc(b4, own_p, RC_KIND[#ptr]);
+        b6 = irb_patch_jmp_phi(b5, j_own, own_blk, [own_p], [orig_p]);
+        (b7, ptr_nz) = irb_emit(b6, IR_CMP, TY_I64, own_p, z0, CC[#ne], 0, 0);
+        rc_blk = b7.block_start.len;
+        (b8, br_nz) = irb_emit_br_placeholder(b7, ptr_nz, rc_blk);
+        (b9, _rb) = irb_open_block(b8);
+        (b10, rc_v) = irb_load_i64(b9, own_p, BOX_RC_OFF);
+        (b11, one_v) = irb_const_i64(b10, BOX_UNIQUE_RC);
+        (b12, is_uniq) = irb_emit(b11, IR_CMP, TY_I64, rc_v, one_v, CC[#e], 0, 0);
+        fast_blk = b12.block_start.len;
+        (b13, br_uniq) = irb_emit_br_placeholder(b12, is_uniq, fast_blk);
+        (b14, _fb) = irb_open_block(b13);
+        b15 = irb_store_i64(b14, own_p, val_w, fpos * RC_LAYOUT[#wordBytes]);
+        (b16, j_fast) = irb_emit_jmp_placeholder(b15);
+        slow_blk = b16.block_start.len;
+        b17 = irb_patch_br_else(b16, br_nz, slow_blk);
+        b18 = irb_patch_br_else(b17, br_uniq, slow_blk);
+        (b19, _sb) = irb_open_block(b18);
+        (b20, nw_v) = irb_const_i64(b19, nwords);
+        (b21, fp_v) = irb_const_i64(b20, fpos);
+        (em_s, new_p) = emit_rt_call(
+            fn_cnt,
+            Emit(b: b21, exts: em0.exts),
+            "s1_box_set",
+            [own_p, nw_v, fp_v, val_w],
+        );
+        (b22, j_slow) = irb_emit_jmp_placeholder(em_s.b);
+        (b23, merge_blk) = irb_open_block(b22);
+        (b24, out_p) = irb_block_param(b23);
+        b25 = irb_mark_rc(b24, out_p, RC_KIND[#ptr]);
+        b26 = irb_patch_jmp_phi(b25, j_fast, merge_blk, [out_p], [own_p]);
+        b27 = irb_patch_jmp_phi(b26, j_slow, merge_blk, [out_p], [new_p]);
+        (Emit(b: b27, exts: em_s.exts), out_p)
+    }
+}
 
 /// Applies one single-segment `with` update on a scalarized [AggVal].
 local apply_with_agg(ro: LowerRo, em: Emit, ag: AggVal, fnm: Utf8String, lv: LowerVal) -> WithRes
@@ -116,6 +211,7 @@ local apply_with_boxed(
     root_sname: Utf8String,
     path: [Utf8String],
     lv: LowerVal,
+    known_unique: bool,
 ) -> WithRes | CompileErr = match walk_with_boxed_path(ro, em, root_ptr, root_sname, path) {
     #err(e) -> #err(e),
     walk -> {
@@ -127,7 +223,23 @@ local apply_with_boxed(
         };
         match coerced {
             #err(e) -> #err(e),
-            (em2, leaf_w) -> {
+            (em2, leaf_w) -> if path.len == 1
+                && !is_detach
+                && field_ty_is_pure_scalar(ro.mod_env, walk.leaf_ty) {
+                orig_p = gi(walk.ptrs, 0, 0);
+                nwords = gi(walk.lens, 0, 1);
+                fpos = gi(walk.idxs, 0, 0);
+                (em_f, new_p) = emit_box_set_fast_scalar(
+                    ro.mod_env.fns.len,
+                    em2,
+                    orig_p,
+                    nwords,
+                    fpos,
+                    leaf_w,
+                    known_unique,
+                );
+                WithRes(em: em_f, val: #boxed(new_p, #struct(root_sname)))
+            } else {
                 reb = loop step {
                     initial .cur = em2;
                     initial .val_w = leaf_w;
@@ -207,11 +319,12 @@ step_with_push(ro: LowerRo, m: Machine, wf: WithUpdsFrame, path: [Utf8String]) -
     #err(e) -> #err(e),
     (vs, lv) -> {
         em0 = Emit(b: m.st.b, exts: m.st.exts);
+        known_unique = wf.idx >= 2;
         upd_res = match wf.base_val {
             #agg(ag) -> if path.len != 1 {
                 err_lower("nested `with` on scalarized aggregate not supported")
             } else { apply_with_agg(ro, em0, ag, path[0], lv) },
-            #boxed(ptr, #struct(sname)) -> apply_with_boxed(ro, em0, ptr, sname, path, lv),
+            #boxed(ptr, #struct(sname)) -> apply_with_boxed(ro, em0, ptr, sname, path, lv, known_unique),
             #boxed(ptr, #record(fns, ftys)) -> if path.len != 1 {
                 err_lower("nested `with` on boxed record not supported")
             } else {
@@ -226,7 +339,18 @@ step_with_push(ro: LowerRo, m: Machine, wf: WithUpdsFrame, path: [Utf8String]) -
                     ft = if fpos < ftys.len then ftys[fpos] else #any;
                     match coerce_and_box_word(ro.mod_env, em0, lv, ft) {
                         #err(e) -> #err(e),
-                        (em1, vw) -> {
+                        (em1, vw) -> if field_ty_is_pure_scalar(ro.mod_env, ft) {
+                            (em2, np) = emit_box_set_fast_scalar(
+                                ro.mod_env.fns.len,
+                                em1,
+                                ptr,
+                                fns.len,
+                                fpos,
+                                vw,
+                                known_unique,
+                            );
+                            WithRes(em: em2, val: #boxed(np, #record(fns, ftys)))
+                        } else {
                             (b1, nw_v) = irb_const_i64(em1.b, fns.len);
                             (b2, fp_v) = irb_const_i64(b1, fpos);
                             (em2, np) = emit_rt_call(

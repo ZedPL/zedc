@@ -1,19 +1,21 @@
 //! Direct fast unboxed scalar array load/store Low-ZIR emission for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Emits direct `[arr_ptr + 24 + idx * 8]` loads for proved in-bounds
-//! `#array(#int)` and `#array(#f64)` indexing, inline unsigned bounds checks for dynamic scalar reads, and
-//! 1-instruction `cmp qword [arr_ptr + 0], 1` uniqueness fast-path stores with COW `s1_arr_set` fallback.
-//! Strictly gated off inside `@cryptosafe` functions.
+//! `#array(#int)` and `#array(#f64)` indexing, inline unsigned bounds checks for dynamic scalar reads,
+//! 1-instruction `cmp qword [arr_ptr + 0], 1` uniqueness fast-path stores with COW `s1_arr_set` fallback, and
+//! runtime-verified flat contiguous `S1Arr` (`meta & 16384`) inline fast-path reads/stores that remain 100%
+//! backward-compatible with legacy 8-way trie arrays. Strictly gated off inside `@cryptosafe` functions.
 
 import bytes_util.{gi};
 import inst.{CC};
-import ir.{IR_ADD, IR_CALL, IR_CMP, IR_SHL, TY_F64, TY_I64};
+import ir.{IR_ADD, IR_AND, IR_CALL, IR_CMP, IR_SHL, TY_F64, TY_I64};
 import stage1_driver.ir_build.{
     IrBuilder,
     irb_block_param,
     irb_const_i64,
     irb_emit,
     irb_emit_br_placeholder,
+    irb_emit_call_word,
     irb_emit_jmp_placeholder,
     irb_load_i64,
     irb_open_block,
@@ -22,9 +24,9 @@ import stage1_driver.ir_build.{
     irb_push_call_args,
     irb_store_i64,
 };
-import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.ir_build_ext.{irb_mark_rc, irb_mark_rc_tagged};
 import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
-import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_meta.{RC_KIND, TaggedRcInfo};
 import stage1_driver.s1_types.{S1Type};
 
 /// Flat unboxed scalar array layout offsets and uniqueness constants.
@@ -36,6 +38,33 @@ import stage1_driver.s1_types.{S1Type};
 /// - `#elemShift`: Shift amount for 8-byte scalar elements (`idx << 3 == idx * 8`).
 /// - `#uniqueRc`: Reference count value indicating exclusive ownership (`rc == 1`).
 FAST_ARR_ABI = { #rcOff -> 0, #lenOff -> 8, #dataOff -> 24, #elemShift -> 3, #uniqueRc -> 1 };
+
+/// Runtime-verified flat contiguous `S1Arr` ABI offsets and metadata flags (backward-compatible with legacy
+/// 8-way trie `S1Arr`, which never sets `#flatMetaBit`).
+///
+/// ## Keys
+/// - `#rcOff`: Header reference count word offset (`[arr_ptr - 16]`).
+/// - `#metaOff`: Header metadata word offset (`[arr_ptr - 8]`).
+/// - `#lenOff`: Element length word offset (`[arr_ptr + 0]`).
+/// - `#capOff`: Capacity word offset (`[arr_ptr + 8]`).
+/// - `#dataPtrOff`: Contiguous `int64_t *data` pointer offset (`[arr_ptr + 16]`).
+/// - `#flatMetaBit`: Bit `14` (`16384 = 1 << 14`), set iff `S1Arr` uses flat contiguous storage.
+/// - `#elemRcMetaBit`: Bit `3` (`8 = 1 << 3`), set iff elements are RC-managed pointers.
+/// - `#flatNonRcMask`: Combined mask (`16392 = 16384 | 8`) testing flat storage and non-RC elements together.
+/// - `#elemShift`: Shift amount for 8-byte elements (`idx << 3`).
+/// - `#uniqueRc`: Exclusive ownership reference count (`1`).
+FLAT_ARR_ABI = {
+    #rcOff -> -16,
+    #metaOff -> -8,
+    #lenOff -> 0,
+    #capOff -> 8,
+    #dataPtrOff -> 16,
+    #flatMetaBit -> 16384,
+    #elemRcMetaBit -> 8,
+    #flatNonRcMask -> 16392,
+    #elemShift -> 3,
+    #uniqueRc -> 1,
+};
 
 /// Static pf witness that [idx_vreg] satisfies `0 <= idx < len` for [arr_vreg].
 ///
@@ -103,11 +132,18 @@ local emit_rt_call_ty(fn_cnt: int, em: Emit, ret_ty: int, cname: Utf8String, arg
     (Emit(b: b2, exts: ex2), res)
 }
 
-/// Computes `arr_ptr + (idx << 3)` so a subsequent displacement of `24` accesses `[arr_ptr + 24 + idx * 8]`.
-local emit_elem_base(b: IrBuilder, arr_ptr: int, idx_vreg: int) -> (IrBuilder, int) {
+/// Emits a SysV 16-byte `S1Word` (`rax`, `rdx`) runtime call to external symbol [cname].
+local emit_rt_call_word_arr(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+    (b1, lo, hi) = irb_emit_call_word(em.b, sym, args);
+    (Emit(b: b1, exts: ex2), lo, hi)
+}
+
+/// Computes `base_ptr + (idx << 3)` for 8-byte element addressing.
+local emit_elem_base(b: IrBuilder, base_ptr: int, idx_vreg: int) -> (IrBuilder, int) {
     (b1, sh) = irb_const_i64(b, FAST_ARR_ABI[#elemShift]);
     (b2, byte_off) = irb_emit(b1, IR_SHL, TY_I64, idx_vreg, sh, 0, 0, 0);
-    irb_emit(b2, IR_ADD, TY_I64, arr_ptr, byte_off, 0, 0, 0)
+    irb_emit(b2, IR_ADD, TY_I64, base_ptr, byte_off, 0, 0, 0)
 }
 
 /// Unboxes a loaded raw 64-bit word [raw_v] into a typed scalar [LowerVal] for element type [ety].
@@ -272,5 +308,163 @@ emit_fast_arr_set_unique_scalar(
         b15 = irb_patch_jmp_phi(b14, j_fast, merge_blk, [out_ptr], [arr_ptr]);
         b16 = irb_patch_jmp_phi(b15, j_cow, merge_blk, [out_ptr], [cow_ptr]);
         (Emit(b: b16, exts: em_cow.exts), #arr(out_ptr, ety, -1))
+    }
+}
+
+/// Emits an inline runtime-verified flat-array checked load for unboxed `#int` and `#f64` arrays outside
+/// `@cryptosafe`: verifies `arr_ptr != 0`, `([arr_ptr - 8] & 16384) != 0`, and `idx <u [arr_ptr + 0]`,
+/// loading directly from `[[arr_ptr + 16] + idx * 8]` with tag `0` on the fast path and falling back to
+/// `s1_arr_get_checked(arr_ptr, idx, t_oob)` for legacy 8-way trie arrays, null pointers, or OOB indices.
+///
+/// ## Params
+/// - [fn_cnt]: Number of defined module functions.
+/// - [em0]: Active emission state.
+/// - [arr_ptr]: Array handle SSA vreg.
+/// - [ety]: Element `S1Type` (`#int` or `#f64` for fast path).
+/// - [idx_vreg]: Index SSA vreg (`TY_I64`).
+/// - [t_oob]: Pre-materialized `#outOfBounds` atom tag constant vreg.
+///
+/// ## Returns
+/// Triple `(updated_emit, out_tag_vreg, out_val_vreg)` matching `s1_arr_get_checked` `S1Word` ABI.
+emit_fast_flat_arr_get_checked(
+    fn_cnt: int,
+    em0: Emit,
+    arr_ptr: int,
+    ety: S1Type,
+    idx_vreg: int,
+    t_oob: int,
+) -> (Emit, int, int) {
+    if em0.b.cryptosafe || !arr_elem_is_fast_scalar(ety) {
+        emit_rt_call_word_arr(fn_cnt, em0, "s1_arr_get_checked", [arr_ptr, idx_vreg, t_oob])
+    } else {
+        (b1, z0) = irb_const_i64(em0.b, 0);
+        (b2, ptr_nz) = irb_emit(b1, IR_CMP, TY_I64, arr_ptr, z0, CC[#ne], 0, 0);
+        chk_blk = b2.block_start.len;
+        (b3, br_nz) = irb_emit_br_placeholder(b2, ptr_nz, chk_blk);
+        (b4, _cb) = irb_open_block(b3);
+        (b5, meta_v) = irb_load_i64(b4, arr_ptr, FLAT_ARR_ABI[#metaOff]);
+        (b6, flat_bit) = irb_const_i64(b5, FLAT_ARR_ABI[#flatMetaBit]);
+        (b7, masked) = irb_emit(b6, IR_AND, TY_I64, meta_v, flat_bit, 0, 0, 0);
+        (b8, is_flat) = irb_emit(b7, IR_CMP, TY_I64, masked, z0, CC[#ne], 0, 0);
+        (b9, len_v) = irb_load_i64(b8, arr_ptr, FLAT_ARR_ABI[#lenOff]);
+        (b10, in_bnd) = irb_emit(b9, IR_CMP, TY_I64, idx_vreg, len_v, CC[#b], 0, 0);
+        (b11, fast_ok) = irb_emit(b10, IR_AND, TY_I64, is_flat, in_bnd, 0, 0, 0);
+        fast_blk = b11.block_start.len;
+        (b12, br_ok) = irb_emit_br_placeholder(b11, fast_ok, fast_blk);
+        (b13, _fb) = irb_open_block(b12);
+        (b14, data_p) = irb_load_i64(b13, arr_ptr, FLAT_ARR_ABI[#dataPtrOff]);
+        (b15, elem_addr) = emit_elem_base(b14, data_p, idx_vreg);
+        (b16, fast_val) = irb_load_i64(b15, elem_addr, 0);
+        // Keep `arr_ptr` live strictly past the `data_p` load so Perceus RC cannot free `data_p` early.
+        (b16k, fast_tag) = irb_emit(b16, IR_AND, TY_I64, arr_ptr, z0, 0, 0, 0);
+        (b17, j_fast) = irb_emit_jmp_placeholder(b16k);
+        slow_blk = b17.block_start.len;
+        b18 = irb_patch_br_else(b17, br_nz, slow_blk);
+        b19 = irb_patch_br_else(b18, br_ok, slow_blk);
+        (b20, _sb) = irb_open_block(b19);
+        (em_s, slow_tag, slow_val) = emit_rt_call_word_arr(
+            fn_cnt,
+            Emit(b: b20, exts: em0.exts),
+            "s1_arr_get_checked",
+            [arr_ptr, idx_vreg, t_oob],
+        );
+        (b21, j_slow) = irb_emit_jmp_placeholder(em_s.b);
+        (b22, merge_blk) = irb_open_block(b21);
+        (b23, out_tag) = irb_block_param(b22);
+        (b24, out_val) = irb_block_param(b23);
+        b25 = irb_patch_jmp_phi(b24, j_fast, merge_blk, [out_tag, out_val], [fast_tag, fast_val]);
+        b26 = irb_patch_jmp_phi(b25, j_slow, merge_blk, [out_tag, out_val], [slow_tag, slow_val]);
+        (Emit(b: b26, exts: em_s.exts), out_tag, out_val)
+    }
+}
+
+/// Emits an inline runtime-verified flat-array `rc == 1` unique-owner store for unboxed `#int` and `#f64`
+/// arrays outside `@cryptosafe`: transfers ownership through a block-param phi so Perceus RC inserts a dup
+/// before the uniqueness check whenever [arr_ptr] remains live, then verifies `own_p != 0`,
+/// `([own_p - 8] & 16392) == 16384` (flat && !elem_rc), `[own_p - 16] == 1`, and `idx <u [own_p + 0]`. Stores
+/// `[[own_p + 16] + idx * 8] = val_w` with zero C calls on the fast path, falling back to
+/// `s1_arr_set_checked_rc(own_p, idx, val_w, t_oob, 0)` otherwise.
+///
+/// ## Params
+/// - [fn_cnt]: Number of defined module functions.
+/// - [em0]: Active emission state.
+/// - [arr_ptr]: Array handle SSA vreg.
+/// - [ety]: Element `S1Type` (`#int` or `#f64` for fast path).
+/// - [idx_vreg]: Index SSA vreg (`TY_I64`).
+/// - [val_w]: Boxed 64-bit word SSA vreg (`TY_I64`).
+/// - [t_oob]: Pre-materialized `#outOfBounds` atom tag constant vreg.
+///
+/// ## Returns
+/// Triple `(updated_emit, out_tag_vreg, out_val_vreg)` matching `s1_arr_set_checked_rc` `S1Word` ABI.
+emit_fast_flat_arr_set(
+    fn_cnt: int,
+    em0: Emit,
+    arr_ptr: int,
+    ety: S1Type,
+    idx_vreg: int,
+    val_w: int,
+    t_oob: int,
+) -> (Emit, int, int) {
+    if em0.b.cryptosafe || !arr_elem_is_fast_scalar(ety) {
+        (b0, erc0) = irb_const_i64(em0.b, 0);
+        emit_rt_call_word_arr(
+            fn_cnt,
+            Emit(b: b0, exts: em0.exts),
+            "s1_arr_set_checked_rc",
+            [arr_ptr, idx_vreg, val_w, t_oob, erc0],
+        )
+    } else {
+        (b1, z0) = irb_const_i64(em0.b, 0);
+        (b2, j_own) = irb_emit_jmp_placeholder(b1);
+        (b3, own_blk) = irb_open_block(b2);
+        (b4, own_p) = irb_block_param(b3);
+        b5 = irb_mark_rc(b4, own_p, RC_KIND[#ptr]);
+        b6 = irb_patch_jmp_phi(b5, j_own, own_blk, [own_p], [arr_ptr]);
+        (b7, ptr_nz) = irb_emit(b6, IR_CMP, TY_I64, own_p, z0, CC[#ne], 0, 0);
+        chk_blk = b7.block_start.len;
+        (b8, br_nz) = irb_emit_br_placeholder(b7, ptr_nz, chk_blk);
+        (b9, _cb) = irb_open_block(b8);
+        (b10, meta_v) = irb_load_i64(b9, own_p, FLAT_ARR_ABI[#metaOff]);
+        (b11, mask_v) = irb_const_i64(b10, FLAT_ARR_ABI[#flatNonRcMask]);
+        (b12, flat_bit) = irb_const_i64(b11, FLAT_ARR_ABI[#flatMetaBit]);
+        (b13, masked) = irb_emit(b12, IR_AND, TY_I64, meta_v, mask_v, 0, 0, 0);
+        (b14, is_flat) = irb_emit(b13, IR_CMP, TY_I64, masked, flat_bit, CC[#e], 0, 0);
+        (b15, rc_v) = irb_load_i64(b14, own_p, FLAT_ARR_ABI[#rcOff]);
+        (b16, one_v) = irb_const_i64(b15, FLAT_ARR_ABI[#uniqueRc]);
+        (b17, is_uniq) = irb_emit(b16, IR_CMP, TY_I64, rc_v, one_v, CC[#e], 0, 0);
+        (b18, len_v) = irb_load_i64(b17, own_p, FLAT_ARR_ABI[#lenOff]);
+        (b19, in_bnd) = irb_emit(b18, IR_CMP, TY_I64, idx_vreg, len_v, CC[#b], 0, 0);
+        (b20, ok1) = irb_emit(b19, IR_AND, TY_I64, is_flat, is_uniq, 0, 0, 0);
+        (b21, ok2) = irb_emit(b20, IR_AND, TY_I64, ok1, in_bnd, 0, 0, 0);
+        fast_blk = b21.block_start.len;
+        (b22, br_ok) = irb_emit_br_placeholder(b21, ok2, fast_blk);
+        (b23, _fb) = irb_open_block(b22);
+        (b24, data_p) = irb_load_i64(b23, own_p, FLAT_ARR_ABI[#dataPtrOff]);
+        (b25, elem_addr) = emit_elem_base(b24, data_p, idx_vreg);
+        b26 = irb_store_i64(b25, elem_addr, val_w, 0);
+        (b27, j_fast) = irb_emit_jmp_placeholder(b26);
+        slow_blk = b27.block_start.len;
+        b28 = irb_patch_br_else(b27, br_nz, slow_blk);
+        b29 = irb_patch_br_else(b28, br_ok, slow_blk);
+        (b30, _sb) = irb_open_block(b29);
+        (em_s, slow_tag, slow_val) = emit_rt_call_word_arr(
+            fn_cnt,
+            Emit(b: b30, exts: em0.exts),
+            "s1_arr_set_checked_rc",
+            [own_p, idx_vreg, val_w, t_oob, z0],
+        );
+        (b31, j_slow) = irb_emit_jmp_placeholder(em_s.b);
+        (b32, merge_blk) = irb_open_block(b31);
+        (b33, out_tag) = irb_block_param(b32);
+        (b34, out_val) = irb_block_param(b33);
+        b35 = irb_mark_rc_tagged(
+            b34,
+            out_val,
+            out_tag,
+            TaggedRcInfo(kind: RC_KIND[#tagZero], aux_tag: 0, tag_list: []),
+        );
+        b36 = irb_patch_jmp_phi(b35, j_fast, merge_blk, [out_tag, out_val], [z0, own_p]);
+        b37 = irb_patch_jmp_phi(b36, j_slow, merge_blk, [out_tag, out_val], [slow_tag, slow_val]);
+        (Emit(b: b37, exts: em_s.exts), out_tag, out_val)
     }
 }
