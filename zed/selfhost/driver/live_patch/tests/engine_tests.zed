@@ -1,0 +1,405 @@
+//! Coverage tests for `driver.live_patch.engine`.
+
+import driver.live_patch.code_table.{FnPatchSpec, code_table_live_add_fn};
+import driver.live_patch.diff.{SlotEdit};
+import driver.live_patch.engine.{
+    PatchRequest,
+    engine_apply_patch_transaction,
+    engine_complete_deferred_frames,
+    engine_shutdown_and_verify_zero_leaks,
+    live_patch_engine_new,
+};
+import driver.live_patch.migrate.{LiveRecordValue, SchemaFieldSpec, SchemaMigratePlan, TypedFieldWord};
+import driver.live_patch.reconcile.{
+    RetainedHandleEntry,
+    value_store_insert_cell,
+    value_store_insert_closure,
+    value_store_insert_handle,
+    value_store_insert_record,
+};
+import driver.live_patch.stack_osr.{LiveFrame, live_stack_new};
+import driver.live_patch.txn.{RecordMigrateReq};
+import driver.live_patch.types.{
+    LivePatchCap,
+    live_heap_new,
+    live_heap_retain,
+    live_patch_cap_new,
+    sandbox_from_memory_host,
+};
+import driver.s2_core.types.{port_caps_deny_all};
+import hash.digest.{Digest, digest_zero};
+import hash.hasher.{hasher_with_domain};
+
+/// Helper building a deterministic `Digest`.
+local mk_d(n: int) -> Digest = hasher_with_domain("test.engine").write_u64(n).finish;
+
+/// Helper building a baseline `PatchRequest`.
+local base_req(cap: LivePatchCap) -> PatchRequest = PatchRequest(
+    cap:,
+    edits: [],
+    removed_slots: [],
+    schema_migrations: [],
+    new_capture_layouts: Map(),
+    new_handle_descriptors: Map(),
+    osr_targets: Map(),
+    preserved_idempotent_writes: Map(),
+    effect_policy: #deferToSafepointBoundary,
+    wave_checkpoint: #none,
+    replay_log: [],
+    speculative_lane_counts: [],
+    policy_b_sandbox: #none,
+    downstream_alphas: Map(),
+    reeval_words: Map(),
+    has_wind_forward: false,
+    has_osr_init: false,
+);
+
+/// Covers fast alpha cutoff, auth failure, rollback on preflight/reconcile/recovery errors, and full patch.
+test_engine_transactions_and_recovery() -> bool {
+    deny = port_caps_deny_all();
+    cap = live_patch_cap_new(deny, true);
+    d1 = mk_d(1);
+    d2 = mk_d(2);
+    sp0 = FnPatchSpec(
+        name: "f0",
+        sig_hash: d1,
+        alpha_hash: d1,
+        verified_zir_digest: d1,
+        tier: #nativeCodePage,
+        required_caps: deny,
+        reads_external: false,
+        writes_external: false,
+        code_bytes: 32,
+        callees: [],
+    );
+
+    e0 = live_patch_engine_new();
+    (c1, s0) = match code_table_live_add_fn(e0.code, cap, sp0) { #ok(p) -> p, #err(_) -> (e0.code, -1) };
+    (c2, s1) = match code_table_live_add_fn(c1, cap, sp0 with { name = "f1" }) {
+        #ok(p) -> p,
+        #err(_) -> (c1, -1),
+    };
+    (c3, s2) = match code_table_live_add_fn(c2, cap, sp0 with { name = "f2" }) {
+        #ok(p) -> p,
+        #err(_) -> (c2, -1),
+    };
+
+    h0 = live_heap_new();
+    (v1, h1, cid0) = value_store_insert_cell(e0.values, h0, s0, d1, d1, #lwStr("cell0"));
+    (v2, h2, _) = value_store_insert_closure(v1, h1, s0, d1, d1, [#lwStr("env0")]);
+    (v3, r0) = value_store_insert_record(
+        v2,
+        LiveRecordValue(schema_id: 1, fields: Map().set("a", TypedFieldWord(ty: #ftInt, word: #lwInt(1)))),
+    );
+    (v4, r1) = value_store_insert_record(
+        v3,
+        LiveRecordValue(schema_id: 9, fields: Map().set("a", TypedFieldWord(ty: #ftInt, word: #lwInt(2)))),
+    );
+    v5 = value_store_insert_handle(
+        v4,
+        RetainedHandleEntry(
+            handle_id: 1,
+            owner_slot: s2,
+            descriptor_digest: d1,
+            diffable: false,
+            active: true,
+        ),
+    );
+    eng = e0 with { code = c3, values = v5 };
+    st0 = live_stack_new();
+
+    req_bad_auth = base_req(cap) with {
+        edits = [SlotEdit(slot: s0, spec: sp0 with { verified_zir_digest = digest_zero() })],
+    };
+    ok_auth_err = engine_apply_patch_transaction(eng, h2, st0, req_bad_auth) is #err(#lpInvalidZir(_, _));
+
+    req_fast = base_req(cap) with {
+        edits = [SlotEdit(slot: s0, spec: sp0), SlotEdit(slot: s1, spec: sp0 with { name = "f1" })],
+    };
+    ok_fast = match engine_apply_patch_transaction(eng, h2, st0, req_fast) {
+        #ok((_, _, _, rep)) -> rep.checkpoint is #alphaCutoff && rep.alpha_cutoff_count == 2,
+        #err(_) -> false,
+    };
+
+    req_pf_err = base_req(cap) with { removed_slots = [999] };
+    ok_pf_err = engine_apply_patch_transaction(eng, h2, st0, req_pf_err) is #err(#lpUnknownSlot(999));
+
+    mig_ok = RecordMigrateReq(
+        val_id: r0,
+        plan: SchemaMigratePlan(
+            old_schema_id: 1,
+            new_schema_id: 2,
+            target_fields: [SchemaFieldSpec(name: "a", ty: #ftInt, default_int: #none)],
+        ),
+    );
+    mig_inc = RecordMigrateReq(
+        val_id: r1,
+        plan: SchemaMigratePlan(
+            old_schema_id: 1,
+            new_schema_id: 2,
+            target_fields: [SchemaFieldSpec(name: "a", ty: #ftInt, default_int: #none)],
+        ),
+    );
+    req_full = base_req(cap) with {
+        edits = [SlotEdit(slot: s0, spec: sp0 with { alpha_hash = d2, sig_hash = d2 })],
+        removed_slots = [s2],
+        new_capture_layouts = Map().set(s0, d2),
+        schema_migrations = [mig_ok, mig_inc],
+        speculative_lane_counts = [2, 1],
+        reeval_words = Map().set(cid0, #lwStr("cell0_new")),
+    };
+
+    (eng_after, h_after, st_after, ok_full) = match engine_apply_patch_transaction(eng, h2, st0, req_full) {
+        #ok((ea, ha, sa, rep)) -> (
+            ea,
+            ha,
+            sa,
+            rep.cancelled_speculative_lanes == 3 && rep.closures_stale_dropped == 1,
+        ),
+        #err(_) -> (eng, h2, st0, false),
+    };
+
+    ok_cell_err = engine_apply_patch_transaction(
+        eng,
+        live_heap_new(),
+        st0,
+        req_full with { removed_slots = [], schema_migrations = [] },
+    ) is #err(#lpHeapError(_));
+
+    f_irr = LiveFrame(
+        fn_slot: s0,
+        fn_alpha_hash: d1,
+        pinned_epoch: 1,
+        zir_pc: 1,
+        region_skeleton_hash: d1,
+        prefix_effects_hash: d1,
+        entry_args: [],
+        live_locals: Map(),
+        must_consume_handles: Set(),
+        has_committed_external_write: true,
+        committed_external_writes: [],
+        has_uncommitted_txn: false,
+        port_log_cursor: 0,
+        wave_epoch: 0,
+        active_closures: Set(),
+        incompatible_schemas: Set(),
+    );
+    st_irr = st0 with { frames = [f_irr] };
+    ok_rec_err = engine_apply_patch_transaction(
+        eng,
+        h2,
+        st_irr,
+        base_req(cap) with {
+            edits = [SlotEdit(slot: s0, spec: sp0 with { alpha_hash = d2 })],
+            effect_policy = #replayFromWaveCheckpoint,
+            policy_b_sandbox = sandbox_from_memory_host(),
+        },
+    ) is #err(_);
+
+    (eng_def, h_def, st_def, ok_def) = match engine_apply_patch_transaction(
+        eng,
+        h2,
+        st_irr,
+        base_req(cap) with {
+            edits = [SlotEdit(slot: s0, spec: sp0 with { alpha_hash = d2 })],
+            effect_policy = #deferToSafepointBoundary,
+        },
+    ) {
+        #ok((ed, hd, sd, rd)) -> (ed, hd, sd, sd.deferred_epochs.len == 1 && rd.leaked_code_pages == 0),
+        #err(_) -> (eng, h2, st_irr, false),
+    };
+
+    (eng_fin, st_fin, rec_cnt) = engine_complete_deferred_frames(eng_def, st_def);
+    ok_drain = st_fin.deferred_epochs.len == 0 && rec_cnt >= 0;
+
+    ok_sd_ok = engine_shutdown_and_verify_zero_leaks(eng_after, h_after, st_after) is #ok(_);
+    ok_sd_def = engine_shutdown_and_verify_zero_leaks(eng_fin, h_def, st_fin) is #ok(_);
+
+    h_leak = live_heap_retain(h_after, #lwStr("leaked"));
+    ok_sd_leak = engine_shutdown_and_verify_zero_leaks(eng_after, h_leak, st_after) is #err(
+        #lpIntegrityViolation(_),
+    );
+
+    st_bad = live_stack_new() with { frames = [f_irr with { entry_args = [#lwStr("unretained")] }] };
+    ok_sd_st_err = engine_shutdown_and_verify_zero_leaks(eng_after, h_after, st_bad) is #err(#lpHeapError(_));
+    ok_sd_val_err = engine_shutdown_and_verify_zero_leaks(eng, live_heap_new(), st0) is #err(#lpHeapError(_));
+
+    ok_auth_err
+        && ok_fast
+        && ok_pf_err
+        && ok_full
+        && ok_cell_err
+        && ok_rec_err
+        && ok_def
+        && ok_drain
+        && ok_sd_ok
+        && ok_sd_def
+        && ok_sd_leak
+        && ok_sd_st_err
+        && ok_sd_val_err
+}
+
+/// Covers error propagation in `tombstone_removed_slots`, `apply_schema_migrations`, `run_reconcile_phase`,
+/// `run_paused_body`, and `engine_shutdown_and_verify_zero_leaks`.
+test_engine_error_branches() -> bool {
+    cap = live_patch_cap_new(port_caps_deny_all(), true);
+    cap_deny = live_patch_cap_new(port_caps_deny_all(), false);
+    sp0 = FnPatchSpec(
+        name: "f0",
+        sig_hash: mk_d(1),
+        alpha_hash: mk_d(10),
+        verified_zir_digest: mk_d(10),
+        tier: #nativeCodePage,
+        required_caps: port_caps_deny_all(),
+        reads_external: false,
+        writes_external: false,
+        code_bytes: 16,
+        callees: [],
+    );
+    eng0 = live_patch_engine_new();
+    match code_table_live_add_fn(eng0.code, cap, sp0) {
+        #err(_) -> false,
+        #ok((c1, s0)) -> {
+            h0 = live_heap_new();
+            (v1, _h_cell, cid) = value_store_insert_cell(
+                eng0.values,
+                h0,
+                s0,
+                mk_d(10),
+                mk_d(50),
+                #lwStr("heap_cell"),
+            );
+            (v2, _rec_id) = value_store_insert_record(
+                v1,
+                LiveRecordValue(
+                    schema_id: 1,
+                    fields: Map().set("drop_me", TypedFieldWord(ty: #ftStr, word: #lwStr("drop"))),
+                ),
+            );
+            eng1 = eng0 with { code = c1, values = v2 };
+            st0 = live_stack_new();
+            // 1. tombstone_removed_slots error (cap_deny)
+            ok_tomb_err = engine_apply_patch_transaction(
+                eng1,
+                h0,
+                st0,
+                base_req(cap_deny) with { removed_slots = [s0] },
+            ) is #err(_);
+            // 2. run_reconcile_phase cell release underflow error (h0 has live_objects=0)
+            sp0_v2 = sp0 with { alpha_hash = mk_d(20), verified_zir_digest = mk_d(20) };
+            ok_cell_err = engine_apply_patch_transaction(
+                eng1,
+                h0,
+                st0,
+                base_req(cap) with {
+                    edits = [SlotEdit(slot: s0, spec: sp0_v2)],
+                    reeval_words = Map().set(cid, #lwInt(1)),
+                },
+            ) is #err(_);
+            // 3. apply_schema_migrations drop release underflow error (h0 has live_objects=0)
+            (v_rec_only, rec_id2) = value_store_insert_record(
+                eng0.values,
+                LiveRecordValue(
+                    schema_id: 1,
+                    fields: Map().set("drop_me", TypedFieldWord(ty: #ftStr, word: #lwStr("drop"))),
+                ),
+            );
+            eng_rec = eng0 with { code = c1, values = v_rec_only };
+            mig_drop = RecordMigrateReq(
+                val_id: rec_id2,
+                plan: SchemaMigratePlan(old_schema_id: 1, new_schema_id: 2, target_fields: []),
+            );
+            ok_mig_err = engine_apply_patch_transaction(
+                eng_rec,
+                h0,
+                st0,
+                base_req(cap) with {
+                    edits = [SlotEdit(slot: s0, spec: sp0_v2)],
+                    schema_migrations = [mig_drop],
+                },
+            ) is #err(_);
+            // 4. engine_shutdown_and_verify_zero_leaks stack release underflow error
+            f_bad = LiveFrame(
+                fn_slot: s0,
+                fn_alpha_hash: mk_d(10),
+                pinned_epoch: 1,
+                zir_pc: 0,
+                region_skeleton_hash: digest_zero(),
+                prefix_effects_hash: digest_zero(),
+                entry_args: [#lwStr("bad")],
+                live_locals: Map(),
+                must_consume_handles: Set(),
+                has_committed_external_write: false,
+                committed_external_writes: [],
+                has_uncommitted_txn: false,
+                active_closures: Set(),
+                incompatible_schemas: Set(),
+                port_log_cursor: 0,
+                wave_epoch: 0,
+            );
+            ok_shut_err = engine_shutdown_and_verify_zero_leaks(
+                eng1,
+                h0,
+                live_stack_new() with { frames = [f_bad] },
+            ) is #err(_);
+            ok_tomb_err && ok_cell_err && ok_mig_err && ok_shut_err
+        },
+    }
+}
+
+/// Covers valid `tombstone_removed_slots` and downstream caller capability failure in `run_paused_body`.
+test_engine_tombstone_and_downstream_cap_err() -> bool {
+    cap_all = live_patch_cap_new(port_caps_deny_all() with { stdout = true }, true);
+    cap_deny_ports = live_patch_cap_new(port_caps_deny_all(), true);
+    sp_callee = FnPatchSpec(
+        name: "callee",
+        sig_hash: mk_d(100),
+        alpha_hash: mk_d(100),
+        verified_zir_digest: mk_d(100),
+        tier: #nativeCodePage,
+        required_caps: port_caps_deny_all(),
+        reads_external: false,
+        writes_external: false,
+        code_bytes: 16,
+        callees: [],
+    );
+    eng0 = live_patch_engine_new();
+    match code_table_live_add_fn(eng0.code, cap_all, sp_callee) {
+        #err(_) -> false,
+        #ok((c1, s_callee)) -> {
+            sp_caller = sp_callee with {
+                name = "caller",
+                required_caps = port_caps_deny_all() with { stdout = true },
+                callees = [s_callee],
+            };
+            match code_table_live_add_fn(c1, cap_all, sp_caller) {
+                #err(_) -> false,
+                #ok((c2, s_caller)) -> {
+                    sp_rem = sp_callee with { name = "rem_fn" };
+                    match code_table_live_add_fn(c2, cap_all, sp_rem) {
+                        #err(_) -> false,
+                        #ok((c3, s_rem)) -> {
+                            eng1 = eng0 with { code = c3 };
+                            sp_callee_v2 = sp_callee with {
+                                sig_hash = mk_d(200),
+                                alpha_hash = mk_d(200),
+                                verified_zir_digest = mk_d(200),
+                            };
+                            req = base_req(cap_deny_ports) with {
+                                edits = [SlotEdit(slot: s_callee, spec: sp_callee_v2)],
+                                removed_slots = [s_rem],
+                                downstream_alphas = Map().set(s_caller, mk_d(300)),
+                            };
+                            engine_apply_patch_transaction(
+                                eng1,
+                                live_heap_new(),
+                                live_stack_new(),
+                                req,
+                            ) is #err(_)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}

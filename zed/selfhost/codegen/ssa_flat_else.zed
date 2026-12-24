@@ -1,0 +1,196 @@
+//! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering planner, plus Wave 3 P0
+//! `Gamma` short-circuit `inc_word`-before-`drop_gamma_aborted_inputs` ordering check.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_else.rs, crates/zed-codegen/src/ssa_ctrl_branch.rs
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+
+/// Kind of fused flat-array `ElseHandle` operation eligible for inline lowering.
+type FusedFlatElseKind = #get | #set;
+
+/// Pure scalar prefix operation class checked for `FusedElse` vs branchless `select`.
+type FusedPrefixOp = #totalUnboxed | #guardedAddSub | #guardedShift | #unsupported;
+
+/// Summary of an `ElseHandle` region tested for fused flat-array lowering.
+struct FusedFlatElsePlan { kind: FusedFlatElseKind, is_guaranteed_heap_array: bool, prefix_nodes: int }
+
+/// Matched tail `ArrayGet`/`ArraySet` inside an `ElseHandle` body region.
+struct FusedTailMatch {
+    tail_nid: NodeId,
+    kind: FusedFlatElseKind,
+    prefix_nodes: int,
+    arr_vid: ValueId,
+    idx_vid: ValueId,
+}
+
+/// Ordered emission step in `jump_gamma_short_circuit` (Wave 3 P0 Fix #2).
+type GammaShortCircuitStep = #incWord(int) | #dropAbortedInputs | #jumpMerge;
+
+/// Maximum valid bit-shift width (`0..64`) for inline `i64` `Shr`/`Shl` prefix fast paths.
+FUSED_SHIFT_BITS_LIMIT = 64;
+
+/// Maximum number of pure scalar prefix nodes permitted inside a fused `ElseHandle` body (`8`).
+FUSED_ELSE_MAX_PREFIX_NODES = 8;
+
+/// Returns `true` when [op] is eligible inside a `FusedElse` prefix (allowing guarded `Shr`/`Shl` and
+/// overflow-checked `Add`/`Sub` that jump to the cold fallback on overflow or out-of-range shift).
+can_fuse_prefix_op(op: FusedPrefixOp) -> bool = match op {
+    #totalUnboxed -> true,
+    #guardedAddSub -> true,
+    #guardedShift -> true,
+    #unsupported -> false,
+};
+
+/// Returns `true` when [op] is strictly total and eligible inside a branchless `select` arm.
+can_select_prefix_op(op: FusedPrefixOp) -> bool = match op { #totalUnboxed -> true, _ -> false };
+
+/// Returns `true` when [shift_bits] is a statically in-range constant shift count (`0..64`).
+is_const_shift_in_range(shift_bits: int) -> bool = shift_bits >= 0 && shift_bits < FUSED_SHIFT_BITS_LIMIT;
+
+/// Returns `true` when an `ElseHandle` flat-array operation can be fused without allocating an intermediate
+/// `#outOfBounds` error branch.
+can_fuse_flat_else(plan: FusedFlatElsePlan) -> bool = plan.is_guaranteed_heap_array
+    && plan.prefix_nodes <= FUSED_ELSE_MAX_PREFIX_NODES;
+
+/// Returns `true` when a two-arm `Gamma` with [arm_a_nodes] and [arm_b_nodes] trivial pure nodes is eligible
+/// for branchless `select`/`cmov` lowering.
+can_lower_select_gamma(arm_a_nodes: int, arm_b_nodes: int) -> bool = arm_a_nodes <= 1 && arm_b_nodes <= 1;
+
+/// Classifies a ZIR [PrimOp] into its [FusedPrefixOp] eligibility tier.
+classify_fused_prefix_prim(op: PrimOp) -> FusedPrefixOp = match op {
+    (#bitAnd
+    | #bitOr
+    | #bitXor
+    | #bitNot
+    | #eq
+    | #ne
+    | #lt
+    | #le
+    | #gt
+    | #ge
+    | #and
+    | #or
+    | #not) -> #totalUnboxed,
+    (#add | #sub) -> #guardedAddSub,
+    (#shl | #shr) -> #guardedShift,
+    _ -> #unsupported,
+};
+
+/// Returns `true` iff node [nid] in [zir] is an eligible pure scalar prefix node for fused `ElseHandle`.
+is_fused_prefix_node_zir(zir: ZirModule, nid: NodeId) -> bool {
+    if nid < 0 || nid >= zir.nodes.len { false } else {
+        match zir.nodes[nid].kind {
+            #constVal(_) -> true,
+            #prim(op) -> can_fuse_prefix_op(classify_fused_prefix_prim(op)),
+            _ -> false,
+        }
+    }
+}
+
+/// Returns `true` iff node [nid] in [zir] is strictly total and eligible inside a branchless `select` arm.
+is_select_prefix_node_zir(zir: ZirModule, nid: NodeId) -> bool {
+    if nid < 0 || nid >= zir.nodes.len { false } else {
+        match zir.nodes[nid].kind {
+            #constVal(_) -> true,
+            #prim(op) -> can_select_prefix_op(classify_fused_prefix_prim(op)),
+            _ -> false,
+        }
+    }
+}
+
+/// Analyzes an `ElseHandle` body [rid] in [zir] for a fusible tail `ArrayGet`/`ArraySet` preceded by at most
+/// `FUSED_ELSE_MAX_PREFIX_NODES` pure prefix nodes (`find_flat_body_tail_node`).
+find_flat_body_tail_node(zir: ZirModule, rid: RegionId) -> #none | #some(FusedTailMatch) {
+    if rid < 0 || rid >= zir.regions.len { #none } else {
+        reg = zir.regions[rid];
+        n = reg.nodes.len;
+        if n == 0 || n - 1 > FUSED_ELSE_MAX_PREFIX_NODES || reg.results.len != 1 { #none } else {
+            tail_nid = reg.nodes[n - 1];
+            prefix_ok = loop i {
+                initial .ok = true;
+                while i < n - 1 && ok;
+                if !is_fused_prefix_node_zir(zir, reg.nodes[i]) {
+                    ok' = false;
+                };
+            }.ok;
+            if !prefix_ok || tail_nid < 0 || tail_nid >= zir.nodes.len { #none } else {
+                tail_kind: #none | #some(FusedFlatElseKind) = match zir.nodes[tail_nid].kind {
+                    #prim(#arrayGet) -> #some(#get),
+                    #prim(#arraySet) -> #some(#set),
+                    _ -> #none,
+                };
+                match tail_kind {
+                    #none -> #none,
+                    #some(kind) -> {
+                        ins: [ValueId] = match zir_node_inputs(zir, tail_nid) {
+                            #none -> [],
+                            #some(xs) -> xs,
+                        };
+                        outs: [ValueId] = match zir_node_outputs(zir, tail_nid) {
+                            #none -> [],
+                            #some(xs) -> xs,
+                        };
+                        if ins.len >= 2 && outs.len == 1 && outs[0] == reg.results[0] {
+                            #some(
+                                FusedTailMatch(
+                                    tail_nid:,
+                                    kind:,
+                                    prefix_nodes: n - 1,
+                                    arr_vid: ins[0],
+                                    idx_vid: ins[1],
+                                ),
+                            )
+                        } else { #none }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Returns the single result [ValueId] of a trivial 0-or-1-node pure `Gamma` branch [rid] eligible for
+/// branchless `select`/`cmov` lowering (`trivial_select_branch_result`).
+trivial_select_branch_result(zir: ZirModule, rid: RegionId) -> #none | #some(ValueId) {
+    if rid < 0 || rid >= zir.regions.len { #none } else {
+        reg = zir.regions[rid];
+        if reg.results.len == 1 && reg.nodes.len == 0 { #some(reg.results[0]) } else if reg.results.len == 1
+            && reg.nodes.len == 1
+            && is_select_prefix_node_zir(zir, reg.nodes[0]) { #some(reg.results[0]) } else { #none }
+    }
+}
+
+/// Emits the Wave 3 P0 Fix #2 `jump_gamma_short_circuit` sequence: all `#incWord` retains for boxed outputs
+/// MUST precede `#dropAbortedInputs` so a short-circuited payloaded atom shared with an aborted input is
+/// never freed before being retained.
+plan_gamma_short_circuit_steps(boxed_out_slots: [int], retain_per_out: bool) -> [GammaShortCircuitStep] {
+    with_incs: [GammaShortCircuitStep] = if retain_per_out {
+        loop i {
+            initial .acc: [GammaShortCircuitStep] = [];
+            while i < boxed_out_slots.len;
+            slot = boxed_out_slots[i];
+            acc*.push(#incWord(slot));
+        }.acc
+    } else { [] };
+    with_incs.push(#dropAbortedInputs).push(#jumpMerge)
+}
+
+/// Verifies that every `#incWord` in [steps] strictly precedes `#dropAbortedInputs` (fail-closed soundness
+/// check mirroring `ssa_ctrl_branch.rs`).
+gamma_short_circuit_order_sound(steps: [GammaShortCircuitStep]) -> bool {
+    res = loop i {
+        initial .seen_drop = false;
+        initial .ok = true;
+        while i < steps.len && ok;
+        st = steps[i];
+        (sd, o2) = match st {
+            #incWord(_) -> (seen_drop, !seen_drop),
+            #dropAbortedInputs -> (true, ok),
+            #jumpMerge -> (seen_drop, ok),
+        };
+        seen_drop' = sd;
+        ok' = o2;
+    };
+    res.ok && res.seen_drop
+}

@@ -1,0 +1,309 @@
+//! Straight-line hardware scalar `@intrinsic` taint exemption with `O(1)` `tier_by_func` index (`Phase C`).
+//!
+//! Mirrors: crates/zed-codegen/src/proof_taint_refine.rs
+
+import codegen.intrinsics.{effective_intrinsic_lowering};
+import codegen.s3_core.zir_nav.{
+    s3_func_at,
+    s3_node_at,
+    s3_node_ins,
+    s3_node_outs,
+    s3_push_child_regions,
+    s3_region_at,
+};
+import codegen.tree_shake_cg_scc.{tarjan_scc_stack_guards};
+import ds.id.{fill_bools, set_bool, set_int};
+import zir.facts.{EdgeFact};
+import zir.facts_repr.{edge_fact_needs_rc};
+import zir.ffi_meta_mod.{zir_is_foreign_import};
+import zir.intrinsics.{IntrinsicId, cpu_feat_x86_v3};
+import zir.intrinsics_tiers.{cpu_tier_from_host_mask, target_arch_host};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{RegionId};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Constant map from straight-line scalar hardware `@intrinsic` IDs to `(arity, is_math)`.
+local SCALAR_INTRINSIC_SPECS = {
+    #bitPopcount -> (1, false),
+    #bitClz -> (1, false),
+    #bitCtz -> (1, false),
+    #bitBswap -> (1, false),
+    #bitBitreverse -> (1, false),
+    #bitRotl -> (2, false),
+    #bitRotr -> (2, false),
+    #mathSqrt -> (1, true),
+    #mathAbs -> (1, true),
+    #mathFloor -> (1, true),
+    #mathCeil -> (1, true),
+    #mathTrunc -> (1, true),
+    #mathRoundEven -> (1, true),
+    #mathCopysign -> (2, true),
+    #mathMinIeee -> (2, true),
+    #mathMaxIeee -> (2, true),
+    #mathFma -> (3, true),
+};
+
+/// Returns `(arity, is_math)` for straight-line scalar hardware `@intrinsic` IDs, or `#none`.
+scalar_intrinsic_spec(id: IntrinsicId) -> #none | #some((int, bool)) = match SCALAR_INTRINSIC_SPECS[id] {
+    #notFound -> #none,
+    spec -> #some(spec),
+};
+
+/// Returns `true` iff [id] is a pure scalar IEEE-754 math intrinsic (`min_ieee`, `max_ieee`, `fabs`,
+/// `floor_f64`, `sqrt`, `ceil`, `trunc`, `round_even`, `copysign`, `fma`).
+is_pure_math_intrinsic_id(id: IntrinsicId) -> bool = match scalar_intrinsic_spec(id) {
+    #some((_, is_math)) -> is_math,
+    #none -> false,
+};
+
+/// Returns the default x86-64 `v3` host capability mask for native scalar intrinsic classification.
+default_intrinsic_host_mask() -> int = cpu_feat_x86_v3();
+
+/// Returns per-`NodeId` flags identifying direct calls to pure scalar math intrinsics whose taint must
+/// propagate strictly per-callsite (`out_taint = union of arg taints`) rather than via shared summaries.
+compute_pure_math_intrinsic_calls(zir: ZirModule) -> [bool] {
+    init = for _i in 0..<zir.nodes.len { false };
+    if zir.intrinsics.len == 0 { init } else {
+        intr_map = loop i {
+            initial .m: Map(int, IntrinsicId) = Map();
+            while i < zir.intrinsics.len;
+            tag = zir.intrinsics[i];
+            m*.set(tag.func, tag.id);
+        }.m;
+        loop nid {
+            initial .ex = init;
+            while nid < zir.nodes.len;
+            nd = s3_node_at(zir, nid);
+            hit = match nd.kind {
+                #apply(#direct(callee_fid)) -> if zir_is_foreign_import(zir, callee_fid) { false } else {
+                    match intr_map.get(callee_fid) {
+                        #notFound -> false,
+                        id -> match scalar_intrinsic_spec(id) {
+                            #some((arity, is_math)) -> if !is_math { false } else {
+                                ins = s3_node_ins(zir, nid);
+                                outs = s3_node_outs(zir, nid);
+                                ins.len == arity && outs.len == 1
+                            },
+                            #none -> false,
+                        },
+                    }
+                },
+                _ -> false,
+            };
+            if hit {
+                ex' = set_bool(ex, nid, true);
+            };
+        }.ex
+    }
+}
+
+/// Maps every `RegionId` to its directly owning top-level `FuncId` (`-1` if none) in `O(V + E)`.
+local compute_region_direct_func_owner(zir: ZirModule) -> [int] {
+    init = for _i in 0..<zir.regions.len { -1 };
+    loop fid {
+        initial .owners = init;
+        while fid < zir.funcs.len;
+        fdef = s3_func_at(zir, fid);
+        owners' = loop {
+            initial .cur = owners;
+            initial .stk: [RegionId] = [fdef.body];
+            while stk.len > 0;
+            rest, rid = stk.pop();
+            if rid < 0 || rid >= cur.len || cur[rid] >= 0 {
+                stk' = rest;
+            } else {
+                cur' = set_int(cur, rid, fid);
+                reg = s3_region_at(zir, rid);
+                stk' = loop j {
+                    initial .s = rest;
+                    while j < reg.nodes.len;
+                    s' = s3_push_child_regions(zir, s3_node_at(zir, reg.nodes[j]).kind, s);
+                }.s;
+            };
+        }.cur;
+    }.owners
+}
+
+/// Checks whether [fact] matches an unboxed scalar operand for [is_math] (`f64` vs `i64`).
+local fact_matches_scalar_intrinsic(fact: #none | #some(EdgeFact), is_math: bool) -> bool = match fact {
+    #none -> false,
+    #some(f) -> if edge_fact_needs_rc(f) { false } else if is_math {
+        match f.ty { #f64 -> true, _ -> false }
+    } else { match f.ty { #int -> true, _ -> false } },
+};
+
+/// Collects direct call edges and unknown/indirect-call flag for one function body [body].
+local scan_func_calls_for_guard(zir: ZirModule, body: RegionId) -> ([int], bool) {
+    n_f = zir.funcs.len;
+    if body < 0 || body >= zir.regions.len { ([], true) } else {
+        st = loop {
+            initial .stk: [RegionId] = [body];
+            initial .vis: Map(int, bool) = Map();
+            initial .adj: [int] = [];
+            initial .unk = false;
+            while stk.len > 0;
+            (rest, rid) = stk.pop();
+            if rid < 0 || rid >= zir.regions.len {
+                stk' = rest;
+                unk' = true;
+            } else if vis.contains(rid) {
+                stk' = rest;
+            } else {
+                vis' = vis.set(rid, true);
+                reg = zir.regions[rid];
+                inner = loop j {
+                    initial .s = rest;
+                    initial .a = adj;
+                    initial .u = unk;
+                    while j < reg.nodes.len;
+                    nid = reg.nodes[j];
+                    if nid < 0 || nid >= zir.nodes.len {
+                        u' = true;
+                    } else {
+                        nd = zir.nodes[nid];
+                        (a2, u2) = match nd.kind {
+                            #apply(#direct(callee)) -> if callee >= 0 && callee < n_f {
+                                (a.push(callee), u)
+                            } else { (a, true) },
+                            #apply(#indirect) -> (a, true),
+                            _ -> (a, u),
+                        };
+                        a' = a2;
+                        u' = u2;
+                        s' = s3_push_child_regions(zir, nd.kind, s);
+                    };
+                };
+                stk' = inner.s;
+                adj' = inner.a;
+                unk' = inner.u;
+            };
+        };
+        (st.adj, st.unk)
+    }
+}
+
+/// Computes per-function stack-guard necessity via iterative Tarjan SCC + bounded acyclic depth (`<= 32`).
+compute_func_stack_guards_scc(zir: ZirModule, rc: ModuleRcPlan, region_calls: [bool]) -> [bool] {
+    n = zir.funcs.len;
+    rest_unk = loop i {
+        initial .u = fill_bools(n, false);
+        while i < rc.restituted_calls.len;
+        nid = rc.restituted_calls[i].node;
+        if nid >= 0 && nid < zir.nodes.len {
+            u' = match zir.nodes[nid].kind { #apply(#direct(fid)) -> set_bool(u, fid, true), _ -> u };
+        };
+    }.u;
+    built = loop fid {
+        initial .cg: [[int]] = [];
+        initial .unk = rest_unk;
+        while fid < n;
+        body = zir.funcs[fid].body;
+        skip_leaf = !unk[fid] && body >= 0 && body < region_calls.len && !region_calls[body];
+        if skip_leaf {
+            cg' = cg.push([]);
+        } else {
+            (adj, has_unk) = scan_func_calls_for_guard(zir, body);
+            cg' = cg.push(adj);
+            if has_unk {
+                unk' = set_bool(unk, fid, true);
+            };
+        };
+    };
+    (guarded, _) = tarjan_scc_stack_guards(built.cg, built.unk);
+    guarded
+}
+
+/// Checks whether direct call node [nid] lowers to a native straight-line scalar intrinsic instruction.
+local native_intrinsic_site_ok(
+    zir: ZirModule,
+    nid: int,
+    caller_fid: int,
+    id: IntrinsicId,
+    arity: int,
+    is_math: bool,
+    tier_by_func: [int],
+    cs_by_func: [bool],
+    host_mask: int,
+) -> bool {
+    tidx = if caller_fid >= 0 && caller_fid < tier_by_func.len { tier_by_func[caller_fid] } else { 0 };
+    tier = if tidx >= 0 && tidx < zir.cpu_tiers.len { zir.cpu_tiers[tidx] } else if zir.cpu_tiers.len > 0 {
+        zir.cpu_tiers[0]
+    } else { cpu_tier_from_host_mask(target_arch_host(), host_mask) };
+    in_cs = if caller_fid >= 0 && caller_fid < cs_by_func.len { cs_by_func[caller_fid] } else { false };
+    native_ok = match effective_intrinsic_lowering(tier.arch, tier, id, in_cs) {
+        #fallbackToZedBody -> false,
+        #nativeInst(info) -> tidx > 0 || bitAnd(host_mask, info.req_mask) == info.req_mask,
+    };
+    if !native_ok { false } else {
+        ins = s3_node_ins(zir, nid);
+        outs = s3_node_outs(zir, nid);
+        if ins.len != arity || outs.len != 1 { false } else {
+            ins_ok = loop k {
+                initial .ok = true;
+                while k < ins.len && ok;
+                ok' = fact_matches_scalar_intrinsic(zir_edge_fact(zir, ins[k]), is_math);
+            }.ok;
+            ins_ok && fact_matches_scalar_intrinsic(zir_edge_fact(zir, outs[0]), is_math)
+        }
+    }
+}
+
+/// Returns per-`NodeId` exemption flags for straight-line native scalar `@intrinsic` calls (`O(N + F + T)`).
+compute_native_intrinsic_calls(zir: ZirModule, host_mask: int) -> [bool] {
+    init = for _i in 0..<zir.nodes.len { false };
+    if zir.intrinsics.len == 0 { init } else {
+        // Phase-C O(1) indexed tables (zero nested linear scans).
+        tier_by_func = loop i {
+            initial .t = for _k in 0..<zir.funcs.len { 0 };
+            while i < zir.tier_variants.len;
+            tv = zir.tier_variants[i];
+            t' = set_int(t, tv.variant_func, tv.tier_idx);
+        }.t;
+        cs_by_func = loop i {
+            initial .c = for _k in 0..<zir.funcs.len { false };
+            while i < zir.cryptosafe_funcs.len;
+            c' = set_bool(c, zir.cryptosafe_funcs[i], true);
+        }.c;
+        intr_map = loop i {
+            initial .m: Map(int, IntrinsicId) = Map();
+            while i < zir.intrinsics.len;
+            tag = zir.intrinsics[i];
+            m*.set(tag.func, tag.id);
+        }.m;
+        owners = compute_region_direct_func_owner(zir);
+        loop nid {
+            initial .ex = init;
+            while nid < zir.nodes.len;
+            nd = s3_node_at(zir, nid);
+            hit = match nd.kind {
+                #apply(#direct(callee_fid)) -> match intr_map.get(callee_fid) {
+                    #notFound -> false,
+                    id -> match scalar_intrinsic_spec(id) {
+                        #none -> false,
+                        #some((arity, is_math)) -> {
+                            caller_fid = if nd.region >= 0 && nd.region < owners.len {
+                                owners[nd.region]
+                            } else { -1 };
+                            caller_fid >= 0
+                                && native_intrinsic_site_ok(
+                                    zir,
+                                    nid,
+                                    caller_fid,
+                                    id,
+                                    arity,
+                                    is_math,
+                                    tier_by_func,
+                                    cs_by_func,
+                                    host_mask,
+                                )
+                        },
+                    },
+                },
+                _ -> false,
+            };
+            if hit {
+                ex' = set_bool(ex, nid, true);
+            };
+        }.ex
+    }
+}

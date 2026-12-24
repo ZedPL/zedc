@@ -1,0 +1,419 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_map_pipe` (Law M2c Map-to-Map pipeline fusion matching).
+//!
+//! Exercises end-to-end key-preserving `Map -> Map` value-transform fusion (with both bare and `#elseHandle`
+//! `MapGet`, non-map output skipping, and both consumer orderings), verifies rewritten producer ZIR
+//! structure, and covers every guard, shell, slot, `MapSet`, and pure-slice rejection path.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_node_at,
+    set_region_at,
+    splice_one_for_many,
+};
+import opt.cross_fn_fuse.hoist_map_pipe.{try_fuse_map_pipeline};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, contains_int, edge_fact_of, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, id_span_empty};
+
+/// Complete producer + Law M2c Map-to-Map transform consumer fixture for `try_fuse_map_pipeline`.
+local struct PipeFixture {
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    keys_nid: NodeId,
+    gamma_nid: NodeId,
+    len_nid: NodeId,
+    cmp_nid: NodeId,
+    br_z: RegionId,
+    br_r: RegionId,
+    c_theta: NodeId,
+    c_body: RegionId,
+    n_ag: NodeId,
+    n_p_mset: NodeId,
+    v_out_val: ValueId,
+    v_m2_init: ValueId,
+    v_c0: ValueId,
+    v_c1: ValueId,
+    v_keys: ValueId,
+    v_mid: ValueId,
+    v_inv: ValueId,
+    v_k: ValueId,
+    v_v: ValueId,
+    c_j: ValueId,
+    c_out: ValueId,
+    c_mid: ValueId,
+    r_p_keys: ValueId,
+    r_p_mid: ValueId,
+    r_p_inv: ValueId,
+}
+
+/// Appends one `Region` to [m] and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends one raw `Node` with [ins] and [out_tys] to [m] and attaches it to [rid].
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Appends a typed `#regionParam` value to [rid].
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, reg.params.len), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Attaches [nid] onto `m.regions[rid].nodes`.
+local attach(m: ZirModule, rid: RegionId, nid: NodeId) -> ZirModule {
+    reg = get_region_at(m, rid);
+    set_region_at(m, rid, reg with { nodes = reg.nodes.push(nid) })
+}
+
+/// Replaces `m.regions[rid].results` with [res].
+local set_res(m: ZirModule, rid: RegionId, res: [ValueId]) -> ZirModule {
+    set_region_at(m, rid, get_region_at(m, rid) with { results = res })
+}
+
+/// Replaces `m.regions[rid].results[slot]` with [val].
+local set_res_at(m: ZirModule, rid: RegionId, slot: int, val: ValueId) -> ZirModule {
+    reg = get_region_at(m, rid);
+    set_region_at(m, rid, reg with { results = splice_one_for_many(reg.results, slot, [val]) })
+}
+
+/// Replaces `node_ins(m, nid)` with [ins].
+local set_ins(m: ZirModule, nid: NodeId, ins: [ValueId]) -> ZirModule {
+    (m1, sp) = append_value_pool(m, ins);
+    set_node_at(m1, nid, get_node_at(m1, nid) with { inputs = sp })
+}
+
+/// Builds a canonical Law M2c fixture; when [prefix_non_map] is true, gamma output slot 0 is `#int` and slot
+/// 1 is the transformed `#map(#int, #int)`.
+local build_pipe_fixture(prefix_non_map: bool, else_wrapped_get: bool) -> PipeFixture {
+    map_ty = #map(#int, #int);
+    keys_ty = #array(#int);
+    (m0, root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, v_n) = push_param(m0, root, #int);
+    (m2, v_inv) = push_param(m1, root, #int);
+    (m3, n_c0, v_c0) = emit_const_in(m2, root, #int(0), #int);
+    (m4, n_c1, v_c1) = emit_const_in(m3, root, #int(1), #int);
+    m5 = set_region_at(m4, root, get_region_at(m4, root) with { nodes = [n_c0, n_c1] });
+
+    // Producer: m1 = MapMake + injective #theta inserting (p_iv, v_pv).
+    (m6, n_make1, mk1_vs) = push_node(m5, root, #prim(#mapMake), [], [map_ty]);
+    v_m1_init = get_int(mk1_vs, 0, NO_IDX);
+    (m7, p_body) = push_reg(m6, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m8, p_iv) = push_param(m7, p_body, #int);
+    (m9, p_map) = push_param(m8, p_body, map_ty);
+    (m10, n_pv, v_pv) = emit_const_in(m9, p_body, #int(3), #int);
+    (m11, n_p_mset, pms_vs) = push_node(
+        attach(m10, p_body, n_pv),
+        p_body,
+        #prim(#mapSet),
+        [p_map, p_iv, v_pv],
+        [map_ty],
+    );
+    v_mnext = get_int(pms_vs, 0, NO_IDX);
+    (m12, n_ivn, v_ivn) = emit_binop_in(m11, p_body, #add, p_iv, v_c1, #int);
+    (m13, n_pc, v_pc) = emit_binop_in(attach(m12, p_body, n_ivn), p_body, #lt, v_ivn, v_n, #bool);
+    m14 = set_res(attach(m13, p_body, n_pc), p_body, [v_pc, v_ivn, v_mnext]);
+    (m15, n_pth, pth_outs) = push_node(m14, root, #theta(p_body), [v_c0, v_m1_init], [#int, map_ty]);
+    v_mid = get_int(pth_outs, 1, NO_IDX);
+
+    // Consumer initial map m2 + MapKeys + ArrayLen + pre-guard.
+    (m16, _, mk2_vs) = push_node(m15, root, #prim(#mapMake), [], [map_ty]);
+    v_m2_init = get_int(mk2_vs, 0, NO_IDX);
+    (m17, keys_nid, k_outs) = push_node(m16, root, #prim(#mapKeys), [v_mid], [keys_ty]);
+    v_keys = get_int(k_outs, 0, NO_IDX);
+    (m18, len_nid, l_outs) = push_node(m17, root, #prim(#arrayLen), [v_keys], [#int]);
+    v_len = get_int(l_outs, 0, NO_IDX);
+    (m19, cmp_nid, cmp_outs) = push_node(m18, root, #prim(#lt), [v_c0, v_len], [#bool]);
+    v_cmp = get_int(cmp_outs, 0, NO_IDX);
+
+    z_res = if prefix_non_map { [v_c0, v_m2_init, v_c1] } else { [v_m2_init] };
+    (m20, br_z) = push_reg(m19, Region(kind: #gammaBranch, params: [], nodes: [], results: z_res));
+    (m21, br_r) = push_reg(m20, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m22, r_p_keys) = push_param(m21, br_r, keys_ty);
+    (m23, r_p_mid) = push_param(m22, br_r, map_ty);
+    (m24, r_p_inv) = push_param(m23, br_r, #int);
+
+    // Consumer #theta body: k = keys[j], v = MapGet(mid, k), m2' = MapSet(m2, k, v * 2 + k + inv).
+    (m25, c_body) = push_reg(m24, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m26, c_j) = push_param(m25, c_body, #int);
+    (m27, c_out) = push_param(m26, c_body, map_ty);
+    (m28, c_keys) = push_param(m27, c_body, keys_ty);
+    (m29, c_mid) = push_param(m28, c_body, map_ty);
+    (m30, c_inv) = push_param(m29, c_body, #int);
+    (m31, n_ag, ag_outs) = push_node(m30, c_body, #prim(#arrayGet), [c_keys, c_j], [#int]);
+    v_k = get_int(ag_outs, 0, NO_IDX);
+
+    (m32, v_v) = if else_wrapped_get {
+        (me0, eb) = push_reg(m31, Region(kind: #elseBody, params: [], nodes: [], results: []));
+        (me1, _, mg_vs) = push_node(me0, eb, #prim(#mapGet), [c_mid, v_k], [#int]);
+        me2 = set_res(me1, eb, [get_int(mg_vs, 0, NO_IDX)]);
+        (me3, _, eh_vs) = push_node(me2, c_body, #elseHandle(eb, id_span_empty(), #none), [], [#int]);
+        (me3, get_int(eh_vs, 0, NO_IDX))
+    } else {
+        (mg0, _, mg_vs) = push_node(m31, c_body, #prim(#mapGet), [c_mid, v_k], [#int]);
+        (mg0, get_int(mg_vs, 0, NO_IDX))
+    };
+
+    (m33, n_c2, v_c2) = emit_const_in(m32, c_body, #int(2), #int);
+    (m34, n_mul, v_mul) = emit_binop_in(attach(m33, c_body, n_c2), c_body, #mul, v_v, v_c2, #int);
+    (m35, n_vk, v_vk) = emit_binop_in(attach(m34, c_body, n_mul), c_body, #add, v_mul, v_k, #int);
+    (m36, n_tf, v_tf) = emit_binop_in(attach(m35, c_body, n_vk), c_body, #add, v_vk, c_inv, #int);
+    (m37, _, cms_vs) = push_node(
+        attach(m36, c_body, n_tf),
+        c_body,
+        #prim(#mapSet),
+        [c_out, v_k, v_tf],
+        [map_ty],
+    );
+    v_out_next = get_int(cms_vs, 0, NO_IDX);
+    (m38, n_jn, v_jn) = emit_binop_in(m37, c_body, #add, c_j, v_c1, #int);
+    (m39, n_cc, v_cc) = emit_binop_in(attach(m38, c_body, n_jn), c_body, #lt, v_jn, v_len, #bool);
+    m40 = set_res(attach(m39, c_body, n_cc), c_body, [v_cc, v_jn, v_out_next, c_keys, c_mid, c_inv]);
+    (m41, c_theta, ct_outs) = push_node(
+        m40,
+        br_r,
+        #theta(c_body),
+        [v_c0, v_m2_init, r_p_keys, r_p_mid, r_p_inv],
+        [#int, map_ty, keys_ty, map_ty, #int],
+    );
+    ct_j = get_int(ct_outs, 0, NO_IDX);
+    ct_out = get_int(ct_outs, 1, NO_IDX);
+    m42 = set_res(m41, br_r, if prefix_non_map { [ct_j, ct_out, ct_j] } else { [ct_out] });
+    g_facts = if prefix_non_map {
+        [edge_fact_typed(#int), edge_fact_typed(map_ty), edge_fact_typed(#int)]
+    } else { [edge_fact_typed(map_ty)] };
+    (m43, gamma_nid, g_outs) = emit_gamma_2way(m42, root, v_cmp, [v_keys, v_mid, v_inv], br_z, br_r, g_facts);
+    v_out_val = get_int(g_outs, if prefix_non_map { 1 } else { 0 }, NO_IDX);
+    m44 = set_res(attach(m43, root, gamma_nid), root, [v_out_val]);
+    prod = CollBuilderProducer(
+        region: root,
+        outer_node: n_pth,
+        init_make_node: n_make1,
+        guarded: #none,
+        prod_theta: n_pth,
+        prod_body: p_body,
+        theta_coll_slot: 1,
+        mid_val: v_mid,
+        has_remove: false,
+        max_inserts_per_iter: 1,
+        insert_keys: [p_iv],
+    );
+    PipeFixture(
+        m: m44,
+        root:,
+        prod:,
+        keys_nid:,
+        gamma_nid:,
+        len_nid:,
+        cmp_nid:,
+        br_z:,
+        br_r:,
+        c_theta:,
+        c_body:,
+        n_ag:,
+        n_p_mset:,
+        v_out_val:,
+        v_m2_init:,
+        v_c0:,
+        v_c1:,
+        v_keys:,
+        v_mid:,
+        v_inv:,
+        v_k:,
+        v_v:,
+        c_j:,
+        c_out:,
+        c_mid:,
+        r_p_keys:,
+        r_p_mid:,
+        r_p_inv:,
+    )
+}
+
+/// Runs `try_fuse_map_pipeline` on [fx] with [consumers].
+local run_pipe(fx: PipeFixture, m: ZirModule, prod: CollBuilderProducer, consumers: [NodeId]) -> (
+    ZirModule,
+    bool,
+) {
+    regs = collect_subtree_regions(m, fx.root);
+    try_fuse_map_pipeline(m, fx.root, regs, prod, consumers, [])
+}
+
+/// Tests end-to-end Law M2c fusion (bare & `#elseHandle` `MapGet`, non-map output skip, reversed consumers)
+/// and verifies rewritten producer ZIR structure.
+test_map_pipe_fuse_end_to_end() -> bool {
+    fx1 = build_pipe_fixture(true, false);
+    (m1, ok1) = run_pipe(fx1, fx1.m, fx1.prod, [fx1.keys_nid, fx1.gamma_nid]);
+    r_nodes = get_region_at(m1, fx1.root).nodes;
+    pb_nodes = get_region_at(m1, fx1.prod.prod_body).nodes;
+    pt_ins = node_ins(m1, fx1.prod.prod_theta);
+    fused_map = get_int(node_outs(m1, fx1.prod.prod_theta), 1, NO_IDX);
+    ir_ok = ok1
+        && !contains_int(r_nodes, fx1.prod.init_make_node)
+        && !contains_int(r_nodes, fx1.keys_nid)
+        && !contains_int(r_nodes, fx1.len_nid)
+        && !contains_int(r_nodes, fx1.cmp_nid)
+        && !contains_int(r_nodes, fx1.gamma_nid)
+        && !contains_int(pb_nodes, fx1.n_p_mset)
+        && get_int(pt_ins, 1, NO_IDX) == fx1.v_m2_init
+        && get_int(get_region_at(m1, fx1.root).results, 0, NO_IDX) == fused_map
+        && fused_map != fx1.v_out_val
+        && match edge_fact_of(m1, fused_map).ty { #map(_, _) -> true, _ -> false };
+
+    fx2 = build_pipe_fixture(false, true);
+    (_, ok2) = run_pipe(fx2, fx2.m, fx2.prod, [fx2.gamma_nid, fx2.keys_nid]);
+    ir_ok && ok2
+}
+
+/// Tests every guard, shell, gamma-out, slot, `MapSet`, and value-slice rejection path in `hoist_map_pipe`.
+test_map_pipe_all_rejections() -> bool {
+    fx = build_pipe_fixture(false, false);
+    cs = [fx.keys_nid, fx.gamma_nid];
+
+    // Top-level rejections: has_remove, consumers.len != 2, non-injective keys, wrong consumer pair.
+    (_, r_rem) = run_pipe(fx, fx.m, fx.prod with { has_remove = true }, cs);
+    (_, r_len) = run_pipe(fx, fx.m, fx.prod, [fx.keys_nid]);
+    (_, r_inj) = run_pipe(fx, fx.m, fx.prod with { insert_keys = [] }, cs);
+    (_, r_pair) = run_pipe(fx, fx.m, fx.prod, [fx.keys_nid, fx.len_nid]);
+
+    // Shell failure, iv_zero failures, 0 body params, no #map gamma output.
+    (_, r_sh) = run_pipe(
+        fx,
+        set_ins(fx.m, fx.gamma_nid, [fx.v_c0, fx.v_keys, fx.v_mid, fx.v_inv]),
+        fx.prod,
+        cs,
+    );
+    (_, r_t1) = run_pipe(fx, set_ins(fx.m, fx.c_theta, [fx.v_c0]), fx.prod, cs);
+    m_nz = set_ins(fx.m, fx.c_theta, [fx.v_c1, fx.v_m2_init, fx.r_p_keys, fx.r_p_mid, fx.r_p_inv]);
+    (_, r_nz) = run_pipe(fx, m_nz, fx.prod, cs);
+    m_0p = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { params = [] });
+    (_, r_0p) = run_pipe(fx, m_0p, fx.prod, cs);
+
+    ef_int = fx.m.edge_facts.set(fx.v_out_val, edge_fact_typed(#int))
+        else #outOfBounds -> @sentinel fx.m.edge_facts;
+    (_, r_nom) = run_pipe(fx, fx.m with { edge_facts = ef_int }, fx.prod, cs);
+
+    // g_slot OOB for zreg/rreg results, out_t_slot < 0 / OOB for breg params & results, classify & 0 keys.
+    (_, r_ez) = run_pipe(fx, set_res(fx.m, fx.br_z, []), fx.prod, cs);
+    (_, r_er) = run_pipe(fx, set_res(fx.m, fx.br_r, []), fx.prod, cs);
+    (_, r_nt) = run_pipe(fx, set_res(fx.m, fx.br_r, [fx.v_c0]), fx.prod, cs);
+    m_bp = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { params = [fx.c_j] });
+    (_, r_bp) = run_pipe(fx, m_bp, fx.prod, cs);
+    (_, r_br) = run_pipe(fx, set_res(fx.m, fx.c_body, [fx.v_c0, fx.v_c0]), fx.prod, cs);
+    (_, r_cls) = run_pipe(fx, set_res_at(fx.m, fx.c_body, 5, fx.v_c0), fx.prod, cs);
+
+    cn0 = get_region_at(fx.m, fx.c_body).nodes;
+    cn_no_ag = loop i {
+        initial .out: [NodeId] = [];
+        while i < cn0.len;
+        if cn0[i] != fx.n_ag {
+            out*.push(cn0[i]);
+        };
+    }.out;
+    m_nok = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { nodes = cn_no_ag });
+    (_, r_nok) = run_pipe(fx, m_nok, fx.prod, cs);
+
+    // build_map_transform_plan rejections: regionParam, non-MapSet, arity 2, wrong map, wrong key, impure
+    // val.
+    (_, r_rp) = run_pipe(fx, set_res_at(fx.m, fx.c_body, 2, fx.c_out), fx.prod, cs);
+    (m_na0, n_na, v_na) = emit_binop_in(fx.m, fx.c_body, #add, fx.v_k, fx.v_v, #int);
+    (_, r_na) = run_pipe(fx, set_res_at(attach(m_na0, fx.c_body, n_na), fx.c_body, 2, v_na), fx.prod, cs);
+    (m_a2, _, a2_vs) = push_node(fx.m, fx.c_body, #prim(#mapSet), [fx.c_out, fx.v_k], [#map(#int, #int)]);
+    (_, r_a2) = run_pipe(fx, set_res_at(m_a2, fx.c_body, 2, get_int(a2_vs, 0, NO_IDX)), fx.prod, cs);
+    (m_wm, _, wm_vs) = push_node(
+        fx.m,
+        fx.c_body,
+        #prim(#mapSet),
+        [fx.c_mid, fx.v_k, fx.v_v],
+        [#map(#int, #int)],
+    );
+    (_, r_wm) = run_pipe(fx, set_res_at(m_wm, fx.c_body, 2, get_int(wm_vs, 0, NO_IDX)), fx.prod, cs);
+    (m_wk, _, wk_vs) = push_node(
+        fx.m,
+        fx.c_body,
+        #prim(#mapSet),
+        [fx.c_out, fx.c_j, fx.v_v],
+        [#map(#int, #int)],
+    );
+    (_, r_wk) = run_pipe(fx, set_res_at(m_wk, fx.c_body, 2, get_int(wk_vs, 0, NO_IDX)), fx.prod, cs);
+    (m_iv0, n_iv, v_iv) = emit_binop_in(fx.m, fx.c_body, #add, fx.v_v, fx.c_j, #int);
+    (m_iv1, _, iv_vs) = push_node(
+        attach(m_iv0, fx.c_body, n_iv),
+        fx.c_body,
+        #prim(#mapSet),
+        [fx.c_out, fx.v_k, v_iv],
+        [#map(#int, #int)],
+    );
+    (_, r_iv) = run_pipe(fx, set_res_at(m_iv1, fx.c_body, 2, get_int(iv_vs, 0, NO_IDX)), fx.prod, cs);
+
+    !r_rem
+        && !r_len
+        && !r_inj
+        && !r_pair
+        && !r_sh
+        && !r_t1
+        && !r_nz
+        && !r_0p
+        && !r_nom
+        && !r_ez
+        && !r_er
+        && !r_nt
+        && !r_bp
+        && !r_br
+        && !r_cls
+        && !r_nok
+        && !r_rp
+        && !r_na
+        && !r_a2
+        && !r_wm
+        && !r_wk
+        && !r_iv
+}

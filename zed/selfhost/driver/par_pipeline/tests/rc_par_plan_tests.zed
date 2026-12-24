@@ -1,0 +1,366 @@
+//! End-to-end tests for `driver.par_pipeline.rc_par_plan`
+//! (`zed/selfhost/driver/par_pipeline/tests/rc_par_plan_tests.zed`).
+//!
+//! Builds real multi-function, multi-region `ZirModule`s with `zir.builder` / `zir.builder_emit`, runs real
+//! Perceus `rc_liveness`, `rc_insert`, and `rc_verify` passes across `jobs=1`, `jobs=4`, and `jobs=16`,
+//! verifies exact ordered summary equality, `MAX_RC_WORKERS = 8` capping, phase profiler recording, and
+//! fail-closed rejection of invalid ZIR, corrupted RC plans, and malformed summary shards.
+
+import driver.par_pipeline.rc_par_plan.{
+    RC_PAR_K,
+    RegionRcSummary,
+    collect_func_work_weights,
+    collect_region_weights,
+    execute_rc_par_pipeline,
+    merge_ordered_rc_summaries,
+    plan_rc_pass_shards,
+    rc_par_config,
+    rc_pass_name,
+    rc_summaries_eq,
+    summarize_region_slot,
+    verify_rc_plan_with_shards,
+};
+import ds.id.{int_to_str, ints_eq};
+import ds.par_exec.config.{par_config_new};
+import ds.par_exec.phase_prof.{phase_profiler_new, total_elapsed_ms};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_lambda, builder_emit_prim};
+import zir.error.{ZirError};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Region, ZirModule, zir_module_new};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.rc_liveness.{analyze_liveness};
+import zir.rc_model.{module_rc_plan_empty};
+
+/// Emits a 2-arm gamma branch with nested child regions so postorder places child regions before parents.
+local emit_branch_tail(b2: ModuleBuilder, body: RegionId, v_fin: ValueId) -> ModuleBuilder | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_b = edge_fact_typed(#bool);
+    ef_s = edge_fact_typed(#str);
+    match builder_emit_const(b2, body, #bool(true), ef_b, sp) {
+        #err(e) -> #err(e),
+        (b3, _, cond_v) -> match builder_create_region(b3, #gammaBranch, [param_spec_typed(#none, #int)]) {
+            #err(e) -> #err(e),
+            (b4, r_then, pt) -> match builder_create_region(
+                b4,
+                #gammaBranch,
+                [param_spec_typed(#none, #int)],
+            ) {
+                #err(e) -> #err(e),
+                (b5, r_else, pe) -> {
+                    t0 = pt[0] else #outOfBounds -> @sentinel 0;
+                    e0 = pe[0] else #outOfBounds -> @sentinel 0;
+                    match builder_emit_const(b5, r_then, #str("hi"), ef_s, sp) {
+                        #err(e) -> #err(e),
+                        (b6, _, _) -> match builder_set_region_results(b6, r_then, [t0]) {
+                            #err(e) -> #err(e),
+                            b7 -> match builder_set_region_results(b7, r_else, [e0]) {
+                                #err(e) -> #err(e),
+                                b8 -> match builder_emit_gamma(
+                                    b8,
+                                    body,
+                                    cond_v,
+                                    [v_fin],
+                                    [r_then, r_else],
+                                    [ef_i],
+                                    sp,
+                                ) {
+                                    #err(e) -> #err(e),
+                                    (b9, _, gouts) -> {
+                                        g0 = gouts[0] else #outOfBounds -> @sentinel v_fin;
+                                        builder_set_region_results(b9, body, [g0])
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Emits one multi-step arithmetic + heap-string function with [extra_adds] nodes to vary LPT region weights.
+local add_worker_func(
+    b0: ModuleBuilder,
+    it0: StringInterner,
+    idx: int,
+    extra_adds: int,
+    with_branch: bool,
+) -> (ModuleBuilder, StringInterner) | #err(ZirError) {
+    sp = span_synthetic();
+    (it1, fname) = interner_intern(it0, "rc_worker_" ++ int_to_str(idx));
+    ef_i = edge_fact_typed(#int);
+    params = [param_spec_typed(#none, #int), param_spec_typed(#none, #str)];
+    match builder_begin_function(b0, fname, params, true, sp) {
+        #err(e) -> #err(e),
+        (b1, fid, body, pvals) -> {
+            x0 = pvals[0] else #outOfBounds -> @sentinel 0;
+            chained = loop step {
+                initial .cb = b1;
+                initial .acc = x0;
+                initial .err: #none | #some(ZirError) = #none;
+                while step < extra_adds && err is #none;
+                match builder_emit_const(cb, body, #int(step + 1), ef_i, sp) {
+                    #err(e) -> {
+                        err' = #some(e);
+                    },
+                    (cb1, _, cv) -> match builder_emit_prim(cb1, body, #add, [acc, cv], ef_i, sp) {
+                        #err(e) -> {
+                            err' = #some(e);
+                        },
+                        (cb2, _, nv) -> {
+                            cb' = cb2;
+                            acc' = nv;
+                        },
+                    },
+                };
+            };
+            match chained.err {
+                #some(e) -> #err(e),
+                #none -> {
+                    tail = if !with_branch {
+                        builder_set_region_results(chained.cb, body, [chained.acc])
+                    } else { emit_branch_tail(chained.cb, body, chained.acc) };
+                    match tail {
+                        #err(e) -> #err(e),
+                        b_fin -> (if idx == 0 then builder_set_entry(b_fin, fid) else b_fin, it1),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Builds a realistic 10-function, 14-region validated `ZirModule` with varied weights and heap values.
+local build_multi_region_module() -> ZirModule | #err(ZirError) {
+    res = loop i {
+        initial .b = builder_new();
+        initial .it = interner_new();
+        initial .err: #none | #some(ZirError) = #none;
+        while i < 10 && err is #none;
+        match add_worker_func(b, it, i, i mod 4 + 1, i < 2) {
+            #err(e) -> {
+                err' = #some(e);
+            },
+            (nb, nit) -> {
+                b' = nb;
+                it' = nit;
+            },
+        };
+    };
+    match res.err { #some(e) -> #err(e), #none -> builder_finish(res.b) }
+}
+
+/// Builds a malformed `ZirModule` containing an out-of-bounds node handle so error paths are tested.
+local build_invalid_module() -> ZirModule {
+    bad_reg = Region(kind: #function, params: [], nodes: [99], results: []);
+    zir_module_new() with { regions = [bad_reg] }
+}
+
+/// Builds a `ZirModule` with an uncaptured outer reference inside a `#lambda` (passes liveness, fails RC).
+local build_uncaptured_lambda_module() -> ZirModule | #err(ZirError) {
+    sp = span_synthetic();
+    (_, fname) = interner_intern(interner_new(), "bad_lam");
+    ef_fn = edge_fact_typed(#func([], [#int]));
+    match builder_begin_function(builder_new(), fname, [param_spec_typed(#none, #int)], true, sp) {
+        #err(e) -> #err(e),
+        (b1, _, body, pvals) -> {
+            p0 = pvals[0] else #outOfBounds -> @sentinel 0;
+            match builder_create_region(b1, #lambda, []) {
+                #err(e) -> #err(e),
+                (b2, lam_body, _) -> match builder_set_region_results(b2, lam_body, [p0]) {
+                    #err(e) -> #err(e),
+                    b3 -> match builder_emit_lambda(b3, body, lam_body, 0, 1, [], ef_fn, sp) {
+                        #err(e) -> #err(e),
+                        (b4, _, lv) -> match builder_set_region_results(b4, body, [lv]) {
+                            #err(e) -> #err(e),
+                            b5 -> builder_finish(b5),
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Tests RC pass names, `MAX_RC_WORKERS = 8` capping, weight collection, and LPT shard planning across
+/// passes.
+@test
+test_rc_shard_planning_and_worker_capping() -> bool {
+    match build_multi_region_module() {
+        #err(_) -> false,
+        m -> {
+            names_ok = rc_pass_name(#rcLiveness) == "zir.rc_liveness"
+                && rc_pass_name(#rcInsert) == "zir.rc_insert"
+                && rc_pass_name(#rcVerify) == "zir.rc_verify"
+                && RC_PAR_K[#max_workers] == 8;
+            cap16 = rc_par_config(par_config_new(16, 1, true));
+            cap4 = rc_par_config(par_config_new(4, 1, true));
+            cap_ok = cap16.jobs == 8 && cap4.jobs == 4;
+            f_ws = collect_func_work_weights(m);
+            r_ws_oob = collect_region_weights(m, [0, 999]);
+            weights_ok = f_ws.len == 10 && r_ws_oob.len == 2 && r_ws_oob[1] == 1;
+            p_live1 = plan_rc_pass_shards(m, #rcLiveness, par_config_new(1, 1, true));
+            p_ins4 = plan_rc_pass_shards(m, #rcInsert, par_config_new(4, 1, true));
+            p_ver16 = plan_rc_pass_shards(m, #rcVerify, par_config_new(16, 1, true));
+            plans_ok = match (p_live1, p_ins4, p_ver16) {
+                (#ok(pl1), #ok(pi4), #ok(pv16)) -> pl1.effective_jobs == 1
+                    && pi4.effective_jobs == 4
+                    && pv16.effective_jobs == 8
+                    && pl1.region_shards.len == 1
+                    && pi4.region_shards.len == 4
+                    && pv16.region_shards.len == 8
+                    && pl1.func_shards.len == 1
+                    && pv16.func_shards.len == 8
+                    && ints_eq(pl1.region_postorder, pi4.region_postorder)
+                    && ints_eq(pl1.region_postorder, pv16.region_postorder),
+                _ -> false,
+            };
+            bad_plan_ok = match plan_rc_pass_shards(
+                build_invalid_module(),
+                #rcLiveness,
+                par_config_new(4, 1, true),
+            ) {
+                #err(_) -> true,
+                #ok(_) -> false,
+            };
+            names_ok && cap_ok && weights_ok && plans_ok && bad_plan_ok
+        },
+    }
+}
+
+/// Tests `execute_rc_par_pipeline` across `jobs=1`, `jobs=4`, and `jobs=16` on a real multi-region
+/// `ZirModule`.
+@test
+test_rc_par_pipeline_jobs_1_4_16_determinism() -> bool {
+    match build_multi_region_module() {
+        #err(_) -> false,
+        m -> {
+            r1 = execute_rc_par_pipeline(m, par_config_new(1, 1, true), phase_profiler_new(true));
+            r4 = execute_rc_par_pipeline(m, par_config_new(4, 1, true), phase_profiler_new(true));
+            r16 = execute_rc_par_pipeline(m, par_config_new(16, 1, true), phase_profiler_new(true));
+            par_ok = match (r1, r4, r16) {
+                (#ok(e1), #ok(e4), #ok(e16)) -> e1.verified
+                    && e4.verified
+                    && e16.verified
+                    && e1.ordered_summaries.len == 14
+                    && rc_summaries_eq(e1.ordered_summaries, e4.ordered_summaries)
+                    && rc_summaries_eq(e1.ordered_summaries, e16.ordered_summaries)
+                    && e1.stats.dups == e4.stats.dups
+                    && e1.stats.drops == e16.stats.drops
+                    && e1.profiler.samples.len == 3
+                    && e4.profiler.samples.len == 3
+                    && e16.profiler.samples.len == 3
+                    && total_elapsed_ms(e16.profiler) > 0,
+                _ -> false,
+            };
+            empty_ok = match execute_rc_par_pipeline(
+                zir_module_new(),
+                par_config_new(4, 1, true),
+                phase_profiler_new(true),
+            ) {
+                #ok(ee) -> ee.verified && ee.ordered_summaries.len == 0 && ee.profiler.samples.len == 3,
+                #err(_) -> false,
+            };
+            bad_mod_ok = match execute_rc_par_pipeline(
+                build_invalid_module(),
+                par_config_new(4, 1, true),
+                phase_profiler_new(false),
+            ) {
+                #err(_) -> true,
+                #ok(_) -> false,
+            };
+            bad_lam_ok = match build_uncaptured_lambda_module() {
+                #err(_) -> false,
+                bm -> match execute_rc_par_pipeline(
+                    bm,
+                    par_config_new(4, 1, true),
+                    phase_profiler_new(true),
+                ) {
+                    #err(_) -> true,
+                    #ok(_) -> false,
+                },
+            };
+            missing_slot_ok = match analyze_liveness(m) {
+                #err(_) -> false,
+                lv -> {
+                    s_miss = summarize_region_slot(0, 999, lv, module_rc_plan_empty());
+                    s_miss.node_count == 0
+                        && s_miss.entry_ops == 0
+                        && s_miss.exit_ops == 0
+                        && s_miss.live_out_count == 0
+                },
+            };
+            bad_verify_ok = match plan_rc_pass_shards(m, #rcVerify, par_config_new(4, 1, true)) {
+                #err(_) -> false,
+                #ok(vp) -> match verify_rc_plan_with_shards(
+                    m,
+                    module_rc_plan_empty(),
+                    vp,
+                    phase_profiler_new(true),
+                ) {
+                    #err(_) -> true,
+                    #ok(_) -> false,
+                },
+            };
+            par_ok && empty_ok && bad_mod_ok && bad_lam_ok && missing_slot_ok && bad_verify_ok
+        },
+    }
+}
+
+/// Tests `merge_ordered_rc_summaries` fail-closed guards and `rc_summaries_eq` field sensitivity.
+@test
+test_rc_summary_merge_fail_closed_and_equality() -> bool {
+    s0 = RegionRcSummary(
+        postorder_slot: 0,
+        region_id: 2,
+        node_count: 3,
+        entry_ops: 1,
+        exit_ops: 1,
+        live_out_count: 1,
+    );
+    s1 = RegionRcSummary(
+        postorder_slot: 1,
+        region_id: 0,
+        node_count: 5,
+        entry_ops: 0,
+        exit_ops: 2,
+        live_out_count: 1,
+    );
+    ok_merge = match merge_ordered_rc_summaries(2, [[s1], [s0]]) {
+        #err(_) -> false,
+        #ok(xs) -> rc_summaries_eq(xs, [s0, s1]),
+    };
+    neg_err = match merge_ordered_rc_summaries(-1, []) { #err(_) -> true, #ok(_) -> false };
+    oob_lo = match merge_ordered_rc_summaries(2, [[s0 with { postorder_slot = -1 }]]) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    oob_hi = match merge_ordered_rc_summaries(2, [[s0 with { postorder_slot = 2 }]]) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    dup_err = match merge_ordered_rc_summaries(2, [[s0], [s0]]) { #err(_) -> true, #ok(_) -> false };
+    miss_err = match merge_ordered_rc_summaries(2, [[s0]]) { #err(_) -> true, #ok(_) -> false };
+    eq_neg_ok = !rc_summaries_eq([s0], [s0, s1])
+        && !rc_summaries_eq([s0], [s0 with { postorder_slot = 9 }])
+        && !rc_summaries_eq([s0], [s0 with { region_id = 9 }])
+        && !rc_summaries_eq([s0], [s0 with { node_count = 9 }])
+        && !rc_summaries_eq([s0], [s0 with { entry_ops = 9 }])
+        && !rc_summaries_eq([s0], [s0 with { exit_ops = 9 }])
+        && !rc_summaries_eq([s0], [s0 with { live_out_count = 9 }]);
+    ok_merge && neg_err && oob_lo && oob_hi && dup_err && miss_err && eq_neg_ok
+}

@@ -1,0 +1,384 @@
+//! Wave-local atomic staging buffers, min-heap `(VersionRank, ConeNodeId)` wave priority queue, delta/digest
+//! sorters, and exact `MemoArena` byte/entry budget pre-checks for `DirtyConeEngine`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/stage.rs
+
+import driver.dirty_cone.{
+    ConeEpochErr,
+    ConeNodeId,
+    ConeOobErr,
+    DirtyConeError,
+    DirtyConeStats,
+    WaveReport,
+    cone_node_id,
+};
+import driver.dirty_cone.graph.{DirtyConeGraph, fh_write_u64, graph_preds};
+import ds.id.{get_int, set_int};
+import rt.memo.{FactAddr, MemoLimits, fact_addr_zero};
+import rt.memo.arena_core.{arena_min_table_cap, arena_slot_empty, memo_entry_byte_size};
+import rt.memo.hasher.{fact_domain_value, fact_hasher_finish, fact_hasher_new};
+import zir.ddg_rank.{VersionRank, version_rank_new};
+
+/// Total constant map for `MemoArena` load-factor and slot-width budget pre-checks.
+local ARENA_BUDGET_K = { #loadNum -> 10, #loadDen -> 7, #slotBytes -> 4 };
+
+/// One queued wave priority-heap item ordered ascending by `(rank.epoch, rank.step, id.raw)`.
+struct QueueItem { rank: VersionRank, id: ConeNodeId }
+
+/// One staged wave value awaiting atomic commit into the cache.
+///
+/// Mirrors `dirty_cone::stage::StageEntry`.
+struct StageEntry { id: ConeNodeId, value: int, digest: FactAddr, is_fresh: bool }
+
+/// Wave-local mutable scratch state threaded through one wave commit.
+///
+/// Mirrors `dirty_cone::stage::WaveCtx`.
+struct WaveCtx {
+    stamp: int,
+    heap_q: [QueueItem],
+    pending: [ConeNodeId],
+    evict_scan: [ConeNodeId],
+    updated_inputs: [ConeNodeId],
+    entries: [StageEntry],
+    touched_nodes: [ConeNodeId],
+    new_inserts: int,
+    dirty_cone_size: int,
+    evaluated_nodes: [ConeNodeId],
+    cutoff_nodes: [ConeNodeId],
+    calm_barriers_fired: [ConeNodeId],
+    input_digests: [(ConeNodeId, FactAddr)],
+    output_digests: [(ConeNodeId, FactAddr)],
+}
+
+/// Initializes a fresh [WaveCtx] for wave stamp [stamp].
+wave_ctx_new(stamp: int) -> WaveCtx = WaveCtx(
+    stamp:,
+    heap_q: [],
+    pending: [],
+    evict_scan: [],
+    updated_inputs: [],
+    entries: [],
+    touched_nodes: [],
+    new_inserts: 0,
+    dirty_cone_size: 0,
+    evaluated_nodes: [],
+    cutoff_nodes: [],
+    calm_barriers_fired: [],
+    input_digests: [],
+    output_digests: [],
+);
+
+/// Strict lexicographic `<` comparator for [QueueItem].
+local qitem_lt(a: QueueItem, b: QueueItem) -> bool = a.rank.epoch < b.rank.epoch
+    || a.rank.epoch == b.rank.epoch && a.rank.step < b.rank.step
+    || a.rank.epoch == b.rank.epoch && a.rank.step == b.rank.step && a.id.raw < b.id.raw;
+
+/// Reads `xs[idx]` or a sentinel [QueueItem].
+local qitem_at(xs: [QueueItem], idx: int) -> QueueItem = xs[idx]
+    else #outOfBounds -> @sentinel QueueItem(rank: version_rank_new(0, 0), id: cone_node_id(0));
+
+/// Reads `xs[idx]` or a sentinel `(ConeNodeId, int)`.
+local delta_at(xs: [(ConeNodeId, int)], idx: int) -> (ConeNodeId, int) = xs[idx]
+    else #outOfBounds -> @sentinel ((cone_node_id(0), 0));
+
+/// Reads `xs[idx]` or a sentinel `(ConeNodeId, FactAddr)`.
+local digest_pair_at(xs: [(ConeNodeId, FactAddr)], idx: int) -> (ConeNodeId, FactAddr) = xs[idx]
+    else #outOfBounds -> @sentinel ((cone_node_id(0), fact_addr_zero()));
+
+/// Updates `xs[idx] = v` in place keeping `RC=1`.
+local set_qitem(xs: [QueueItem], idx: int, v: QueueItem) -> [QueueItem] = xs.set(idx, v)
+    else #outOfBounds -> @sentinel xs;
+
+/// Pushes [item] into binary min-heap [heap] in `O(log n)` time.
+wave_queue_push(heap: [QueueItem], item: QueueItem) -> [QueueItem] {
+    h0 = heap.push(item);
+    loop {
+        initial h = h0;
+        initial idx = h0.len - 1;
+        while idx > 0;
+        par = (idx - 1) div 2;
+        pv = qitem_at(h, par);
+        cv = qitem_at(h, idx);
+        if qitem_lt(cv, pv) {
+            h1 = set_qitem(h, idx, pv);
+            h' = set_qitem(h1, par, cv);
+            idx' = par;
+        } else {
+            idx' = 0;
+        };
+        h'
+    }
+}
+
+/// Pops the minimum-rank [QueueItem] from [heap] in `O(log n)` time.
+wave_queue_pop(heap: [QueueItem]) -> ([QueueItem], QueueItem | #none) {
+    match heap.pop() {
+        #empty -> ([], #none),
+        (rest, last) -> if rest.len > 0 {
+            root = rest[0];
+            h0 = set_qitem(rest, 0, last);
+            n = h0.len;
+            h_fin = loop {
+                initial h = h0;
+                initial idx = 0;
+                initial done = false;
+                while !done;
+                left = idx * 2 + 1;
+                if left >= n {
+                    done' = true;
+                } else {
+                    right = left + 1;
+                    lv = qitem_at(h, left);
+                    rv = if right < n then qitem_at(h, right) else lv;
+                    small = if right < n && qitem_lt(rv, lv) then right else left;
+                    sv = qitem_at(h, small);
+                    cv = qitem_at(h, idx);
+                    if qitem_lt(sv, cv) {
+                        h1 = set_qitem(h, idx, sv);
+                        h' = set_qitem(h1, small, cv);
+                        idx' = small;
+                    } else {
+                        done' = true;
+                    };
+                };
+                h'
+            };
+            (h_fin, root)
+        } else { ([], last) },
+    }
+}
+
+/// Exact `O(1)` pre-check verifying that committing [new_inserts] fresh entries satisfies [limits].
+///
+/// Mirrors `dirty_cone::stage::precheck_arena_budget`.
+precheck_arena_budget(cur_len: int, cur_cap: int, limits: MemoLimits, new_inserts: int) -> #ok
+    | #err(DirtyConeError) {
+    target = cur_len + new_inserts;
+    if limits.has_max_entries && target > limits.max_entries {
+        #err(#memo("memo entry limit exceeded"))
+    } else if target >= arena_slot_empty() {
+        #err(#memo("memo capacity overflow"))
+    } else if limits.has_max_bytes {
+        cap0 = if cur_cap <= 0 then arena_min_table_cap() else cur_cap;
+        cap = loop {
+            initial c = cap0;
+            while target * ARENA_BUDGET_K[#loadNum] > c * ARENA_BUDGET_K[#loadDen] && c < arena_slot_empty();
+            c' = c * 2;
+            c'
+        };
+        requested = cap * ARENA_BUDGET_K[#slotBytes] + target * memo_entry_byte_size();
+        if requested > limits.max_bytes then #err(#memo("memo byte budget exceeded")) else #ok
+    } else { #ok }
+}
+
+/// Bottom-up merge sort of `(ConeNodeId, int)` delta pairs by `id.raw`.
+sort_deltas_by_node(xs: [(ConeNodeId, int)]) -> [(ConeNodeId, int)] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial cur = xs;
+            initial width = 1;
+            while width < n;
+            next = loop {
+                initial lo = 0;
+                initial .acc: [(ConeNodeId, int)] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                acc' = loop {
+                    initial i = lo;
+                    initial j = mid;
+                    initial out = acc;
+                    while i < mid || j < hi;
+                    if i >= mid {
+                        out*.push(delta_at(cur, j));
+                        j' = j + 1;
+                    } else if j >= hi {
+                        out*.push(delta_at(cur, i));
+                        i' = i + 1;
+                    } else {
+                        ap = delta_at(cur, i);
+                        bp = delta_at(cur, j);
+                        (aid, _) = ap;
+                        (bid, _) = bp;
+                        if aid.raw <= bid.raw {
+                            out*.push(ap);
+                            i' = i + 1;
+                        } else {
+                            out*.push(bp);
+                            j' = j + 1;
+                        };
+                    };
+                    out'
+                };
+                lo' = hi;
+            }.acc;
+            cur' = next;
+            width' = width * 2;
+            cur'
+        }
+    }
+}
+
+/// Computes canonical BLAKE3 `FactAddr` digest for an integer value.
+stage_hash_int_val(v: int) -> FactAddr = fact_hasher_finish(
+    fh_write_u64(fact_hasher_new(fact_domain_value()), v),
+);
+
+/// Validates monotonic epoch, input-root targeting, bounds, and delta uniqueness, returning updated
+/// `delta_stamp` array.
+validate_wave_deltas_raw(
+    graph: DirtyConeGraph,
+    last_epoch: #none | #some(int),
+    delta_stamp: [int],
+    epoch: int,
+    stamp: int,
+    deltas: [(ConeNodeId, int)],
+) -> #ok([int]) | #err(DirtyConeError) {
+    ep_err: DirtyConeError | #none = match last_epoch {
+        #none -> #none,
+        #some(last) -> if epoch <= last {
+            #nonMonotonicEpoch(ConeEpochErr(last_epoch: last, given_epoch: epoch))
+        } else { #none },
+    };
+    match ep_err {
+        #none -> {
+            n = graph.nodes.len;
+            st = loop i {
+                initial .ds = delta_stamp;
+                initial .err: DirtyConeError | #none = #none;
+                while i < deltas.len && err is #none;
+                (id, _) = deltas[i];
+                ir = id.raw;
+                if ir < 0 || ir >= n {
+                    err' = #outOfBoundsNode(ConeOobErr(id:, node_count: n));
+                } else if graph_preds(graph, id).len > 0 {
+                    err' = #deltaTargetsDerivedNode(id);
+                } else if get_int(ds, ir) == stamp {
+                    err' = #duplicateDelta(id);
+                } else {
+                    ds' = set_int(ds, id.raw, stamp);
+                };
+            };
+            match st.err { #none -> #ok(st.ds), e -> #err(e) }
+        },
+        e -> #err(e),
+    }
+}
+
+/// Finalizes updated `DirtyConeStats` and canonical `WaveReport` from completed [ctx].
+finalize_wave_report(stats: DirtyConeStats, epoch: int, ctx: WaveCtx) -> (DirtyConeStats, WaveReport) {
+    sorted_outs = sort_digest_pairs(ctx.output_digests);
+    ns = stats with {
+        last_epoch = #some(epoch),
+        wave_count = stats.wave_count + 1,
+        total_evaluated = stats.total_evaluated + ctx.evaluated_nodes.len,
+        total_cutoffs = stats.total_cutoffs + ctx.cutoff_nodes.len,
+        total_calm_barriers = stats.total_calm_barriers + ctx.calm_barriers_fired.len,
+    };
+    rep = WaveReport(
+        epoch:,
+        dirty_cone_size: ctx.dirty_cone_size,
+        evaluated_nodes: ctx.evaluated_nodes,
+        cutoff_nodes: ctx.cutoff_nodes,
+        calm_barriers_fired: ctx.calm_barriers_fired,
+        input_digests: ctx.input_digests,
+        output_digests: sorted_outs,
+    );
+    (ns, rep)
+}
+
+/// Initializes default `DirtyConeStats` for [graph].
+init_engine_stats(graph: DirtyConeGraph) -> DirtyConeStats {
+    (grade, cdig) = match graph.certified_report {
+        #none -> (#none, #none),
+        #some(r) -> (#some(r.grade), #some(r.cert_digest)),
+    };
+    DirtyConeStats(
+        node_count: graph.nodes.len,
+        edge_count: graph.succ_targets.len,
+        wave_count: 0,
+        total_evaluated: 0,
+        total_cutoffs: 0,
+        total_calm_barriers: 0,
+        last_epoch: #none,
+        certified_grade: grade,
+        cert_digest: cdig,
+    )
+}
+
+/// Initializes an array of [n] zero `FactAddr` digests.
+init_zero_digests(n: int) -> [FactAddr] = loop i {
+    initial .acc: [FactAddr] = [];
+    while i < n;
+    acc*.push(fact_addr_zero());
+}.acc;
+
+/// Bottom-up merge sort of `(ConeNodeId, FactAddr)` pairs by `id.raw`.
+sort_digest_pairs(xs: [(ConeNodeId, FactAddr)]) -> [(ConeNodeId, FactAddr)] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial cur = xs;
+            initial width = 1;
+            while width < n;
+            next = loop {
+                initial lo = 0;
+                initial .acc: [(ConeNodeId, FactAddr)] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                acc' = loop {
+                    initial i = lo;
+                    initial j = mid;
+                    initial out = acc;
+                    while i < mid || j < hi;
+                    if i >= mid {
+                        out*.push(digest_pair_at(cur, j));
+                        j' = j + 1;
+                    } else if j >= hi {
+                        out*.push(digest_pair_at(cur, i));
+                        i' = i + 1;
+                    } else {
+                        ap = digest_pair_at(cur, i);
+                        bp = digest_pair_at(cur, j);
+                        (aid, _) = ap;
+                        (bid, _) = bp;
+                        if aid.raw <= bid.raw {
+                            out*.push(ap);
+                            i' = i + 1;
+                        } else {
+                            out*.push(bp);
+                            j' = j + 1;
+                        };
+                    };
+                    out'
+                };
+                lo' = hi;
+            }.acc;
+            cur' = next;
+            width' = width * 2;
+            cur'
+        }
+    }
+}
+
+/// Touches `cached_last_epoch[id.raw] = epoch` for every live cached node in [touched].
+apply_touched_epochs(
+    cached_present: [bool],
+    cached_last_epoch: [int],
+    touched: [ConeNodeId],
+    epoch: int,
+) -> [int] = loop i {
+    initial .eps = cached_last_epoch;
+    while i < touched.len;
+    idx = touched[i].raw;
+    if idx >= 0 && idx < cached_present.len && cached_present[idx] {
+        eps' = set_int(eps, idx, epoch);
+    };
+}.eps;
+
+/// Updates `digests[idx] = val` with `RC=1` in-place reuse.
+set_fact_addr(digests: [FactAddr], idx: int, val: FactAddr) -> [FactAddr] = if idx >= 0 && idx < digests.len {
+    digests.set(idx, val)
+} else { digests };

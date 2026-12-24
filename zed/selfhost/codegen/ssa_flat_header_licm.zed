@@ -1,0 +1,388 @@
+//! Loop-invariant `FlatI64`/`FlatF64` header hoisting (`LICM`) out of `Theta` loops (`Wave O2-B`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_header_licm.rs
+
+import zir.facts.{ZirType};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Maximum alias-chain dereference steps to prevent cycles in [resolve_alias].
+local MAX_ALIAS_STEPS = 16;
+
+/// Metadata describing a single `FlatI64`/`FlatF64` array whose `(obj_tag, len)` header is hoisted into the
+/// `Theta` preheader.
+struct HoistedFlatHeaderSpec {
+    arr_vid: int,
+    is_captured: bool,
+    is_invariant_param: bool,
+    has_mutating_op: bool,
+}
+
+/// Discovered `Theta` preheader hoisting candidate with carried parameter indices and length-load flag.
+struct HoistCandidate { preheader_vid: ValueId, carried_indices: [int], needs_len: bool }
+
+/// Aggregated array and string read/mutation scan over a `Theta` body and its nested regions.
+struct BodyArrayScan {
+    local_defs: Set(int),
+    aliases: Map(int, int),
+    read_arrs: [ValueId],
+    len_arrs: Set(int),
+    mut_arrs: Set(int),
+    read_strs: [ValueId],
+}
+
+/// Returns an empty [BodyArrayScan].
+body_array_scan_empty() -> BodyArrayScan = BodyArrayScan(
+    local_defs: Set(),
+    aliases: Map(),
+    read_arrs: [],
+    len_arrs: Set(),
+    mut_arrs: Set(),
+    read_strs: [],
+);
+
+/// Returns `true` when a `FlatI64`/`FlatF64` array header can be hoisted safely into the `Theta` preheader
+/// without aliasing a mutation inside the loop body.
+can_hoist_flat_header(spec: HoistedFlatHeaderSpec) -> bool = !spec.has_mutating_op
+    && (spec.is_captured || spec.is_invariant_param);
+
+/// Counts how many candidates in [specs] qualify for `Theta` preheader `(obj_tag, len)` hoisting.
+count_hoistable_flat_headers(specs: [HoistedFlatHeaderSpec]) -> int = loop i {
+    initial .n = 0;
+    while i < specs.len;
+    if can_hoist_flat_header(specs[i]) {
+        n' = n + 1;
+    };
+}.n;
+
+/// Resolves [v] through [aliases] up to `16` hops, stopping at fixed points or unaliased roots.
+resolve_alias(aliases: Map(int, int), v: ValueId) -> ValueId = loop step {
+    initial .cur = v;
+    initial .done = false;
+    while step < MAX_ALIAS_STEPS && !done;
+    if cur in aliases {
+        nxt = aliases[cur];
+        if nxt != cur {
+            cur' = nxt;
+        } else {
+            done' = true;
+        };
+    } else {
+        done' = true;
+    };
+}.cur;
+
+/// Binds each parameter of [rid] to its resolved alias in [fwd].
+local alias_params(zir: ZirModule, rid: RegionId, fwd: [ValueId], aliases: Map(int, int)) -> Map(int, int) {
+    if rid < 0 || rid >= zir.regions.len { aliases } else {
+        ps = zir.regions[rid].params;
+        loop i {
+            initial .m = aliases;
+            while i < ps.len && i < fwd.len;
+            m*.set(ps[i], resolve_alias(m, fwd[i]));
+        }.m
+    }
+}
+
+/// Scans one node inside a `Theta` body, recording array reads/lengths/mutations, string reads, and child
+/// region parameter aliases.
+local scan_theta_body_node(
+    zir: ZirModule,
+    reg_params: [ValueId],
+    nid: int,
+    scan: BodyArrayScan,
+    stack: [RegionId],
+) -> (BodyArrayScan, [RegionId]) {
+    if nid < 0 || nid >= zir.nodes.len { (scan, stack) } else {
+        kind = zir.nodes[nid].kind;
+        nins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        nouts: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+        defs1 = loop i {
+            initial .s = scan.local_defs;
+            while i < nouts.len;
+            s*.insert(nouts[i]);
+        }.s;
+        sc0 = scan with { local_defs = defs1 };
+        match kind {
+            #loadParam(idx) -> if idx >= 0 && idx < reg_params.len && nouts.len >= 1 {
+                al1 = sc0.aliases.set(nouts[0], resolve_alias(sc0.aliases, reg_params[idx]));
+                (sc0 with { aliases = al1 }, stack)
+            } else { (sc0, stack) },
+            #prim(#arrayGet) -> if nins.len >= 1 {
+                (sc0 with { read_arrs = sc0.read_arrs.push(nins[0]) }, stack)
+            } else { (sc0, stack) },
+            #prim(#arrayLen) -> if nins.len >= 1 {
+                arr = nins[0];
+                la1 = sc0.len_arrs.insert(arr).insert(resolve_alias(sc0.aliases, arr));
+                (sc0 with { read_arrs = sc0.read_arrs.push(arr), len_arrs = la1 }, stack)
+            } else { (sc0, stack) },
+            #prim(#strByteAt) -> if nins.len >= 1 {
+                (sc0 with { read_strs = sc0.read_strs.push(nins[0]) }, stack)
+            } else { (sc0, stack) },
+            (#prim(#arraySet) | #prim(#arrayPush) | #prim(#arrayPop)) -> if nins.len >= 1 {
+                arr = nins[0];
+                ma1 = sc0.mut_arrs.insert(arr).insert(resolve_alias(sc0.aliases, arr));
+                (sc0 with { mut_arrs = ma1 }, stack)
+            } else { (sc0, stack) },
+            #gamma(branches) -> {
+                fwd = if nins.len > 1 then nins.slice(1, nins.len) else [];
+                brs: [RegionId] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
+                res = loop i {
+                    initial .al = sc0.aliases;
+                    initial .st = stack;
+                    while i < brs.len;
+                    al' = alias_params(zir, brs[i], fwd, al);
+                    st*.push(brs[i]);
+                };
+                (sc0 with { aliases = res.al }, res.st)
+            },
+            #elseHandle(eb, arms_sp, def_arm) -> {
+                al1 = alias_params(zir, eb, nins, sc0.aliases);
+                st1 = stack.push(eb);
+                st2 = match zir_else_arms(zir, arms_sp) {
+                    #none -> st1,
+                    #some(arms) -> loop i {
+                        initial .st = st1;
+                        while i < arms.len;
+                        st*.push(arms[i].handler);
+                    }.st,
+                };
+                st3 = match def_arm { #none -> st2, #some(dr) -> st2.push(dr) };
+                (sc0 with { aliases = al1 }, st3)
+            },
+            #theta(tb) -> {
+                al1 = alias_inner_theta(zir, tb, nins, sc0.aliases);
+                (sc0 with { aliases = al1 }, stack.push(tb))
+            },
+            _ -> (sc0, stack),
+        }
+    }
+}
+
+/// Aliases loop-invariant parameters of nested `Theta` [tb] to their outer inputs.
+local alias_inner_theta(zir: ZirModule, tb: RegionId, nins: [ValueId], aliases: Map(int, int)) -> Map(
+    int,
+    int,
+) {
+    if tb < 0 || tb >= zir.regions.len { aliases } else {
+        treg = zir.regions[tb];
+        tnext: [ValueId] = if treg.results.len > 1 then treg.results.slice(1, treg.results.len) else [];
+        loop i {
+            initial .al = aliases;
+            while i < treg.params.len && i < nins.len && i < tnext.len;
+            if tnext[i] == treg.params[i] {
+                al*.set(treg.params[i], resolve_alias(al, nins[i]));
+            };
+        }.al
+    }
+}
+
+/// Scans [body] and every nested region for array/string reads, mutations, local defs, and aliases.
+scan_theta_body_array_uses(zir: ZirModule, body: RegionId) -> BodyArrayScan = loop {
+    initial stk: [RegionId] = [body];
+    initial .scan = body_array_scan_empty();
+    while stk.len > 0;
+    (rest, rid) = stk.pop();
+    if rid >= 0 && rid < zir.regions.len {
+        reg = zir.regions[rid];
+        d1 = loop p {
+            initial .s = scan.local_defs;
+            while p < reg.params.len;
+            s*.insert(reg.params[p]);
+        }.s;
+        step = loop i {
+            initial .sc = scan with { local_defs = d1 };
+            initial .st = rest;
+            while i < reg.nodes.len;
+            (sc2, st2) = scan_theta_body_node(zir, reg.params, reg.nodes[i], sc, st);
+            sc' = sc2;
+            st' = st2;
+        };
+        scan' = step.sc;
+        stk' = step.st;
+    } else {
+        stk' = rest;
+    };
+}.scan;
+
+/// Returns `true` iff [start] always evaluates back to [pvid] along every `Gamma` branch.
+is_gamma_invariant_carried(zir: ZirModule, pvid: ValueId, start: ValueId) -> bool = loop {
+    initial stk: [ValueId] = [start];
+    initial .vis: Set(int) = Set();
+    initial .ok = true;
+    while stk.len > 0 && ok;
+    (rest, v) = stk.pop();
+    if v == pvid || v in vis {
+        stk' = rest;
+    } else if v < 0 || v >= zir.values.len {
+        ok' = false;
+        stk' = rest;
+    } else {
+        vis*.insert(v);
+        match zir.values[v].origin {
+            #nodeOutput(nid, slot) -> if nid >= 0 && nid < zir.nodes.len {
+                match zir.nodes[nid].kind {
+                    #gamma(branches) -> {
+                        brs: [RegionId] = match zir_region_pool_slice(zir, branches) {
+                            #none -> [],
+                            #some(xs) -> xs,
+                        };
+                        if brs.len == 0 {
+                            ok' = false;
+                            stk' = rest;
+                        } else {
+                            pushed = loop j {
+                                initial .s = rest;
+                                initial .good = true;
+                                while j < brs.len && good;
+                                br = brs[j];
+                                if br >= 0 && br < zir.regions.len {
+                                    res_br = zir.regions[br].results;
+                                    if slot >= 0 && slot < res_br.len {
+                                        s*.push(res_br[slot]);
+                                    } else {
+                                        good' = false;
+                                    };
+                                } else {
+                                    good' = false;
+                                };
+                            };
+                            ok' = pushed.good;
+                            stk' = pushed.s;
+                        };
+                    },
+                    _ -> {
+                        ok' = false;
+                        stk' = rest;
+                    },
+                };
+            } else {
+                ok' = false;
+                stk' = rest;
+            },
+            _ -> {
+                ok' = false;
+                stk' = rest;
+            },
+        };
+    };
+}.ok;
+
+/// Returns `true` iff [ty] is an `#array(_)` or a `#union` containing at least one `#array(_)`.
+local is_array_or_array_union(ty: ZirType) -> bool = match ty {
+    #array(_) -> true,
+    #union(arms) -> loop i {
+        initial .hit = false;
+        while i < arms.len && !hit;
+        if arms[i] is #array(_) {
+            hit' = true;
+        };
+    }.hit,
+    _ -> false,
+};
+
+/// Collects all hoistable read-only array candidates in `Theta` [body] alongside the full [BodyArrayScan].
+collect_theta_hoist_candidates_with_scan(
+    zir: ZirModule,
+    body: RegionId,
+    body_params: [ValueId],
+    inputs: [ValueId],
+) -> ([HoistCandidate], BodyArrayScan) {
+    if body < 0 || body >= zir.regions.len { ([], body_array_scan_empty()) } else {
+        reg = zir.regions[body];
+        next_carried: [ValueId] = if reg.results.len > 1 then reg.results.slice(1, reg.results.len) else [];
+        inv = loop k {
+            initial .m_init: Map(int, int) = Map();
+            initial .m_slot: Map(int, int) = Map();
+            while k < body_params.len && k < inputs.len && k < next_carried.len;
+            if is_gamma_invariant_carried(zir, body_params[k], next_carried[k]) {
+                m_init*.set(body_params[k], inputs[k]);
+                m_slot*.set(body_params[k], k);
+            };
+        };
+        scan = scan_theta_body_array_uses(zir, body);
+        cands = build_hoist_candidates(zir, scan, inv.m_init, inv.m_slot);
+        (cands, scan)
+    }
+}
+
+/// Deduplicates and filters scanned read arrays into [HoistCandidate] entries.
+local build_hoist_candidates(
+    zir: ZirModule,
+    scan: BodyArrayScan,
+    inv_init: Map(int, int),
+    inv_slot: Map(int, int),
+) -> [HoistCandidate] = loop i {
+    initial .by_pre: Map(int, int) = Map();
+    initial .out: [HoistCandidate] = [];
+    while i < scan.read_arrs.len;
+    raw = scan.read_arrs[i];
+    root = resolve_alias(scan.aliases, raw);
+    if !(raw in scan.mut_arrs) && !(root in scan.mut_arrs) {
+        resolved: #none | #some((ValueId, int)) = if root in inv_init && root in inv_slot {
+            init_v = inv_init[root];
+            if init_v in scan.mut_arrs then #none else #some((init_v, inv_slot[root]))
+        } else if !(root in scan.local_defs) { #some((root, -1)) } else { #none };
+        (bp2, out2) = match resolved {
+            #none -> (by_pre, out),
+            #some((pre_vid, cidx)) -> {
+                is_arr = match zir_edge_fact(zir, pre_vid) {
+                    #none -> false,
+                    #some(ef) -> is_array_or_array_union(ef.ty),
+                };
+                if !is_arr { (by_pre, out) } else {
+                    needs_len = raw in scan.len_arrs || root in scan.len_arrs || pre_vid in scan.len_arrs;
+                    if pre_vid in by_pre {
+                        slot = by_pre[pre_vid];
+                        if slot >= 0 && slot < out.len {
+                            cur = out[slot];
+                            idxs = if cidx >= 0 && !has_int(cur.carried_indices, cidx) {
+                                cur.carried_indices.push(cidx)
+                            } else { cur.carried_indices };
+                            upd = cur with { carried_indices = idxs, needs_len = cur.needs_len || needs_len };
+                            (by_pre, out.set(slot, upd))
+                        } else { (by_pre, out) }
+                    } else {
+                        bp_next = by_pre.set(pre_vid, out.len);
+                        idxs = if cidx >= 0 then [cidx] else [];
+                        (
+                            bp_next,
+                            out.push(
+                                HoistCandidate(preheader_vid: pre_vid, carried_indices: idxs, needs_len:),
+                            ),
+                        )
+                    }
+                }
+            },
+        };
+        by_pre' = bp2;
+        out' = out2;
+    };
+}.out;
+
+/// Returns `true` iff [xs] contains [target].
+local has_int(xs: [int], target: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    if xs[i] == target {
+        hit' = true;
+    };
+}.hit;
+
+/// Collects all hoistable read-only array candidates in `Theta` [body].
+collect_theta_hoist_candidates(
+    zir: ZirModule,
+    body: RegionId,
+    body_params: [ValueId],
+    inputs: [ValueId],
+) -> [HoistCandidate] {
+    (cands, _) = collect_theta_hoist_candidates_with_scan(zir, body, body_params, inputs);
+    cands
+}

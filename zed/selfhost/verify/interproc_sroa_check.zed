@@ -1,0 +1,404 @@
+//! Independent tiny-TCB Layer-0/1 certificate verifier for UMP-3A Inter-Procedural SROA
+//! (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §3.3).
+//!
+//! Mirrors: crates/zed-verify/src/interproc_sroa_check.rs Mirrors:
+//! crates/zed-verify/src/interproc_sroa_replay.rs
+//!
+//! Strictly TCB-isolated: depends only on `hash`, `intern`, `verify.grade`, and `zir`.
+
+import ds.id.{set_int};
+import hash.digest.{Digest, digest_eq};
+import hash.hasher.{Hasher, hasher_new};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import verify.grade.{Grade};
+import zir.arr.{get_int};
+import zir.error.{ZirError};
+import zir.hash.{alpha_hash_module};
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_is_memoized_func};
+import zir.ir_ids.{FuncId};
+import zir.validate.{validate_module};
+
+/// Domain-separation version tag for [InterprocSroaCert] BLAKE3 commitments.
+local INTERPROC_SROA_CERT_HASH_TAG = "zed.verify.interproc_sroa_cert.v1";
+
+/// Module-local constant map.
+local CONSTS = {
+    #maxInterprocSroaFields -> 16,
+    #maxInterprocSroaMapKeys -> 8,
+    #minAggSlots -> 1,
+    #kindParam -> 1,
+    #kindReturn -> 2,
+    #dirParam -> 0,
+    #dirReturn -> 1,
+    #shapeRecord -> 1,
+    #shapeTuple -> 2,
+    #shapeMap -> 3,
+    #keyInt -> 1,
+    #keyBool -> 2,
+    #keyAtom -> 3,
+    #keyStr -> 4,
+    #boolFalse -> 0,
+    #boolTrue -> 1,
+    #invalidIdx -> -1,
+};
+
+/// Constant scalar key for a fixed-key small `MapMake` / `MapGet`.
+type SroaMapKey = #intKey(int) | #boolKey(bool) | #atomKey(SymId) | #strKey(Utf8String);
+
+/// Static aggregate shape scalarized across a direct call boundary.
+type SroaAggShape = #recordShape([SymId]) | #tupleShape(int) | #mapShape([SroaMapKey]);
+
+/// Direction and slot index of one inter-procedural SROA rewrite on a function.
+type InterprocSroaEntryKind = #paramSroa(int, SroaAggShape) | #returnSroa(int, SroaAggShape);
+
+/// Single certified function-boundary SROA entry.
+struct InterprocSroaEntry { func: FuncId, kind: InterprocSroaEntryKind }
+
+/// Cryptographically framed certificate binding `before` and `after` ZIR modules.
+struct InterprocSroaCert {
+    before_digest: Digest,
+    after_digest: Digest,
+    entries: [InterprocSroaEntry],
+    cert_digest: Digest,
+}
+
+/// Verified audit report returned by [verify_interproc_sroa_cert].
+struct InterprocSroaAuditReport { param_entries_verified: int, return_entries_verified: int, grade: Grade }
+
+/// Fail-closed error taxonomy for independent [InterprocSroaCert] verification.
+type InterprocSroaCertError = #invalidZir(ZirError)
+    | #certMismatch(Utf8String)
+    | #isolationViolation(FuncId, Utf8String)
+    | #invalidEntry(FuncId, Utf8String)
+    | #arityMismatch(FuncId, int, int, Utf8String);
+
+/// Returns the number of scalarized slots for [shape].
+sroa_shape_field_count(shape: SroaAggShape) -> int = match shape {
+    #recordShape(fields) -> fields.len,
+    #tupleShape(arity) -> arity,
+    #mapShape(keys) -> keys.len,
+};
+
+/// Returns `true` iff [fields] are strictly ascending by raw `SymId`.
+local sym_ids_strictly_sorted(fields: [SymId]) -> bool = loop i {
+    // Execute `sym_ids_strictly_sorted` while preserving deterministic bounds and invariants.
+    initial .ok = true;
+    while i + 1 < fields.len && ok;
+    ok' = fields[i + 1].raw > fields[i].raw;
+}.ok;
+
+/// Returns `true` iff [shape] satisfies bounds and uniqueness invariants.
+sroa_shape_is_valid(shape: SroaAggShape, is_return: bool) -> bool = match shape {
+    #recordShape(fields) -> fields.len >= CONSTS[#minAggSlots]
+        && fields.len <= CONSTS[#maxInterprocSroaFields]
+        && sym_ids_strictly_sorted(fields),
+    #tupleShape(arity) -> arity >= CONSTS[#minAggSlots] && arity <= CONSTS[#maxInterprocSroaFields],
+    #mapShape(keys) -> !is_return
+        && keys.len >= CONSTS[#minAggSlots]
+        && keys.len <= CONSTS[#maxInterprocSroaMapKeys],
+};
+
+/// Hashes one [SroaAggShape] into [h] matching `hash_shape` in Rust.
+local hash_shape(h: Hasher, shape: SroaAggShape, interner: StringInterner) -> Hasher = match shape {
+    #recordShape(fields) -> loop i {
+        initial .acc = h.write_tag(CONSTS[#shapeRecord]).write_u32(fields.len);
+        while i < fields.len;
+        acc*.write_str(interner_resolve_or_empty(interner, fields[i]));
+    }.acc,
+    #tupleShape(arity) -> h.write_tag(CONSTS[#shapeTuple]).write_u32(arity),
+    #mapShape(keys) -> loop i {
+        initial .acc = h.write_tag(CONSTS[#shapeMap]).write_u32(keys.len);
+        while i < keys.len;
+        acc' = hash_map_key(acc, keys[i], interner);
+    }.acc,
+};
+
+/// Hashes one [SroaMapKey] into [h].
+local hash_map_key(h: Hasher, key: SroaMapKey, interner: StringInterner) -> Hasher = match key {
+    #intKey(v) -> h.write_tag(CONSTS[#keyInt]).write_u64(v),
+    #boolKey(b) -> h
+        .write_tag(CONSTS[#keyBool])
+        .write_tag(if b { CONSTS[#boolTrue] } else { CONSTS[#boolFalse] }),
+    #atomKey(sym) -> h.write_tag(CONSTS[#keyAtom]).write_str(interner_resolve_or_empty(interner, sym)),
+    #strKey(s) -> h.write_tag(CONSTS[#keyStr]).write_str(s),
+};
+
+/// Computes the framed `Domain::Zir` BLAKE3 commitment over `(before_digest, after_digest, entries)`.
+compute_interproc_sroa_cert_digest(
+    before_digest: Digest,
+    after_digest: Digest,
+    entries: [InterprocSroaEntry],
+    interner: StringInterner,
+) -> Digest {
+    h0 = hasher_new(#zir)
+        .write_str(INTERPROC_SROA_CERT_HASH_TAG)
+        .write_bytes(before_digest.as_bytes)
+        .write_bytes(after_digest.as_bytes)
+        .write_u64(entries.len);
+    h1 = loop i {
+        initial .acc = h0;
+        while i < entries.len;
+        entry = entries[i];
+        base = acc.write_u32(entry.func);
+        acc' = match entry.kind {
+            #paramSroa(slot, shape) -> hash_shape(
+                base.write_tag(CONSTS[#kindParam]).write_u32(slot),
+                shape,
+                interner,
+            ),
+            #returnSroa(slot, shape) -> hash_shape(
+                base.write_tag(CONSTS[#kindReturn]).write_u32(slot),
+                shape,
+                interner,
+            ),
+        };
+    }.acc;
+    h1.finish
+}
+
+/// Builds a cryptographically framed [InterprocSroaCert] for `(before, after, entries)`.
+build_interproc_sroa_cert(
+    before: ZirModule,
+    after: ZirModule,
+    interner: StringInterner,
+    entries: [InterprocSroaEntry],
+) -> #ok(InterprocSroaCert) | #err(InterprocSroaCertError) = match alpha_hash_module(before, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    before_d -> match alpha_hash_module(after, interner) {
+        #err(e) -> #err(#invalidZir(e)),
+        after_d -> {
+            cert_d = compute_interproc_sroa_cert_digest(before_d, after_d, entries, interner);
+            #ok(
+                InterprocSroaCert(
+                    before_digest: before_d,
+                    after_digest: after_d,
+                    entries:,
+                    cert_digest: cert_d,
+                ),
+            )
+        },
+    },
+};
+
+/// Returns `true` iff [fid] is isolated under [closed_world] (exported when open-world, entry, `@cryptosafe`,
+/// `@memoized`, tier, intrinsic, C export, foreign import, linalg tag, or AD site).
+is_isolated_func(m: ZirModule, fid: FuncId, closed_world: bool) -> bool = if fid < 0 || fid >= m.funcs.len {
+    true
+} else {
+    cw = closed_world && m.entry is not #none;
+    is_exported = !cw && m.funcs[fid].exported;
+    is_entry = match m.entry { #some(ef) -> ef == fid, #none -> false };
+    if is_exported || is_entry || zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) {
+        true
+    } else { is_in_abi_side_tables(m, fid) || is_in_ffi_linalg_ad_tables(m, fid) }
+};
+
+/// Checks tier-variant, intrinsic, and C-export side tables for [fid].
+local is_in_abi_side_tables(m: ZirModule, fid: FuncId) -> bool = m.tier_variants.any(
+    tv -> tv.base_func == fid || tv.variant_func == fid,
+)
+    || m.intrinsics.any(tag -> tag.func == fid)
+    || m.c_exports.any(ce -> ce.func == fid);
+
+/// Checks foreign-import, linalg-tag, and AD-site side tables for [fid].
+local is_in_ffi_linalg_ad_tables(m: ZirModule, fid: FuncId) -> bool = m.foreign_imports.any(
+    fi -> fi.func == fid,
+)
+    || m.linalg_tags.any(lt -> lt.func == fid)
+    || m.ad_sites.any(ad -> ad.func == fid || ad.primal_func == fid);
+
+/// Checks entry table equality of `before.entry` and `after.entry`.
+local entries_match_module_entry(before: ZirModule, after: ZirModule) -> bool = match (
+    before.entry,
+    after.entry,
+) {
+    (#none, #none) -> true,
+    (#some(a), #some(b)) -> a == b,
+    _ -> false,
+};
+
+/// Independently verifies [cert] against `(before, after)` using default open-world (`closed_world: false`)
+/// isolation.
+verify_interproc_sroa_cert(
+    before: ZirModule,
+    after: ZirModule,
+    interner: StringInterner,
+    cert: InterprocSroaCert,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = verify_interproc_sroa_cert_with_mode(
+    before,
+    after,
+    interner,
+    cert,
+    false,
+);
+
+/// Independently verifies [cert] against `(before, after)` under explicit [closed_world] isolation mode.
+verify_interproc_sroa_cert_with_mode(
+    before: ZirModule,
+    after: ZirModule,
+    interner: StringInterner,
+    cert: InterprocSroaCert,
+    closed_world: bool,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = match validate_module(before) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match validate_module(after) {
+        #err(e) -> #err(#invalidZir(e)),
+        #ok -> verify_commitments_and_entries(before, after, interner, cert, closed_world),
+    },
+};
+
+/// Verifies framed BLAKE3 digests, isolation invariants, and parameter/return arity deltas.
+local verify_commitments_and_entries(
+    before: ZirModule,
+    after: ZirModule,
+    interner: StringInterner,
+    cert: InterprocSroaCert,
+    closed_world: bool,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) = match alpha_hash_module(
+    before,
+    interner,
+) {
+    #err(e) -> #err(#invalidZir(e)),
+    exp_before -> if !digest_eq(cert.before_digest, exp_before) {
+        #err(#certMismatch("before_digest disagrees with alpha_hash_module(before)"))
+    } else {
+        match alpha_hash_module(after, interner) {
+            #err(e) -> #err(#invalidZir(e)),
+            exp_after -> if !digest_eq(cert.after_digest, exp_after) {
+                #err(#certMismatch("after_digest disagrees with alpha_hash_module(after)"))
+            } else {
+                exp_cert = compute_interproc_sroa_cert_digest(exp_before, exp_after, cert.entries, interner);
+                if !digest_eq(cert.cert_digest, exp_cert) {
+                    #err(#certMismatch("cert_digest disagrees with framed commitment"))
+                } else {
+                    if before.funcs.len != after.funcs.len || !entries_match_module_entry(before, after) {
+                        #err(
+                            #certMismatch(
+                                "function table count or entry changed across inter-procedural SROA",
+                            ),
+                        )
+                    } else { verify_entries_and_arities(before, after, cert.entries, closed_world) }
+                }
+            },
+        }
+    },
+};
+
+/// Validates entry sort order, isolation, shape bounds, and per-function arity deltas.
+local verify_entries_and_arities(
+    before: ZirModule,
+    after: ZirModule,
+    entries: [InterprocSroaEntry],
+    closed_world: bool,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) {
+    nf = before.funcs.len;
+    st = loop i {
+        initial .param_delta = fill_zeros(nf);
+        initial .ret_delta = fill_zeros(nf);
+        initial .prev_f = CONSTS[#invalidIdx];
+        initial .prev_dir = CONSTS[#invalidIdx];
+        initial .prev_slot = CONSTS[#invalidIdx];
+        initial .p_cnt = 0;
+        initial .r_cnt = 0;
+        initial .err: #none | #some(InterprocSroaCertError) = #none;
+        while i < entries.len && err is #none;
+        entry = entries[i];
+        fid = entry.func;
+        (dir, slot, shape, is_ret) = match entry.kind {
+            #paramSroa(s, sh) -> (CONSTS[#dirParam], s, sh, false),
+            #returnSroa(s, sh) -> (CONSTS[#dirReturn], s, sh, true),
+        };
+        not_gt = fid < prev_f
+            || fid == prev_f && dir < prev_dir
+            || fid == prev_f && dir == prev_dir && slot <= prev_slot;
+        step_err: #none | #some(InterprocSroaCertError) = if fid < 0 || fid >= nf {
+            #some(#invalidEntry(fid, "function id out of bounds"))
+        } else if is_isolated_func(before, fid, closed_world) || is_isolated_func(after, fid, closed_world) {
+            #some(#isolationViolation(fid, "isolated function cannot be scalarized"))
+        } else if i > 0 && not_gt {
+            #some(#invalidEntry(fid, "entries must be strictly sorted and duplicate-free"))
+        } else if !sroa_shape_is_valid(shape, is_ret) {
+            #some(#invalidEntry(fid, "invalid aggregate shape bounds, sort order, or map return"))
+        } else { #none };
+        is_ok = step_err is #none;
+        delta = sroa_shape_field_count(shape) - CONSTS[#minAggSlots];
+        err' = step_err;
+        if is_ok {
+            prev_f' = fid;
+            prev_dir' = dir;
+            prev_slot' = slot;
+            if is_ret {
+                ret_delta' = set_int(ret_delta, fid, get_int(ret_delta, fid, 0) + delta);
+                r_cnt' = r_cnt + 1;
+            } else {
+                param_delta' = set_int(param_delta, fid, get_int(param_delta, fid, 0) + delta);
+                p_cnt' = p_cnt + 1;
+            };
+        };
+    };
+    match st.err {
+        #some(e) -> #err(e),
+        #none -> check_func_arities(before, after, st.param_delta, st.ret_delta, st.p_cnt, st.r_cnt),
+    }
+}
+
+/// Checks every function's parameter and result arity in [after] against [before] + deltas.
+local check_func_arities(
+    before: ZirModule,
+    after: ZirModule,
+    param_delta: [int],
+    ret_delta: [int],
+    p_cnt: int,
+    r_cnt: int,
+) -> #ok(InterprocSroaAuditReport) | #err(InterprocSroaCertError) {
+    err = loop fid {
+        initial .cur: #none | #some(InterprocSroaCertError) = #none;
+        while fid < before.funcs.len && cur is #none;
+        pd = get_int(param_delta, fid, 0);
+        rd = get_int(ret_delta, fid, 0);
+        cur' = check_single_func_arity(before, after, fid, pd, rd);
+    }.cur;
+    match err {
+        #some(e) -> #err(e),
+        #none -> #ok(
+            InterprocSroaAuditReport(
+                param_entries_verified: p_cnt,
+                return_entries_verified: r_cnt,
+                grade: #proved,
+            ),
+        ),
+    }
+}
+
+/// Checks parameter and result arity for a single function [fid].
+check_single_func_arity(before: ZirModule, after: ZirModule, fid: FuncId, pd: int, rd: int) -> #none
+    | #some(InterprocSroaCertError) = match before.funcs[fid] {
+    #outOfBounds -> #some(#invalidEntry(fid, "before func out of bounds")),
+    bf -> match after.funcs[fid] {
+        #outOfBounds -> #some(#invalidEntry(fid, "after func out of bounds")),
+        af -> match before.regions[bf.body] {
+            #outOfBounds -> #some(#invalidEntry(fid, "before body region out of bounds")),
+            breg -> match after.regions[af.body] {
+                #outOfBounds -> #some(#invalidEntry(fid, "after body region out of bounds")),
+                areg -> {
+                    exp_p = breg.params.len + pd;
+                    if areg.params.len != exp_p {
+                        #some(#arityMismatch(fid, exp_p, areg.params.len, "params"))
+                    } else {
+                        exp_r = breg.results.len + rd;
+                        if areg.results.len != exp_r {
+                            #some(#arityMismatch(fid, exp_r, areg.results.len, "results"))
+                        } else { #none }
+                    }
+                },
+            },
+        },
+    },
+};
+
+/// Allocates a zero-initialized `[int]` array of length [n].
+local fill_zeros(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(0);
+}.out;

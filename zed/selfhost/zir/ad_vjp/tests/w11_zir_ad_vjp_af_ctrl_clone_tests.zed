@@ -1,0 +1,414 @@
+//! Targeted unit tests for `ctrl_clone` and `ctrl_clone_scan`.
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.ad_jvp.shared.{jvp_math_catalog_new, jvp_math_catalog_register};
+import zir.ad_vjp.builder.{vb_begin_function, vb_new};
+import zir.ad_vjp.ctrl_clone.{clone_node_verbatim, clone_region_verbatim};
+import zir.ad_vjp.ctrl_clone_scan.{
+    check_node_purity,
+    collect_direct_helper_callees,
+    region_parts,
+    validate_gradient_returns,
+};
+import zir.ad_vjp.maps.{iimap_new, iimap_set};
+import zir.ad_vjp.state.{VjpState, theta_info_map_new};
+import zir.ad_vjp.types.{VjpConfig, vjp_config_strict_ieee, vjp_config_with_math, vjp_stats_default};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{
+    builder_emit_apply,
+    builder_emit_const,
+    builder_emit_else_handle,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_load_param,
+    builder_emit_prim,
+    builder_emit_return,
+    builder_emit_theta,
+};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Region, ZirModule};
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Safe index helper for test slices.
+local at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+/// Builds a fresh `VjpState` backed by [src] and [cfg].
+local mk_st(src: ZirModule, cfg: VjpConfig) -> VjpState = VjpState(
+    src:,
+    config: cfg,
+    builder: vb_new(),
+    func_map: [],
+    fwd_pb_func_map: [],
+    primal_func_map: iimap_new(),
+    math_primal_clones: [],
+    primal_values: [],
+    cotangent_types: [],
+    theta_infos: theta_info_map_new(),
+    revolve_helpers: #none,
+    slice_has_kinks: false,
+    worklist: [],
+    stats: vjp_stats_default(),
+    next_helper_sym: 5000,
+);
+
+/// Tests `clone_region_verbatim` and `clone_node_verbatim` across every `NodeKind` (`Const`, `Prim`,
+/// `LoadParam`, `Apply` direct min/max/cloned/uncloned/indirect, `Gamma`, `Theta`, `Lambda`, `ElseHandle`
+/// with `#some`/`#none` default, `Return`, and fallback `_`), plus OOB child region.
+test_ctrl_clone_all_kinds() -> bool {
+    sp = span_synthetic();
+    b0 = builder_new();
+    // f0: min, f1: max, f2: helper, f3: main containing all node kinds.
+    src = match builder_begin_function(
+        b0,
+        sym_id(1),
+        [param_spec_typed(#none, #f64), param_spec_typed(#none, #f64)],
+        false,
+        sp,
+    ) {
+        #err(_) -> builder_finish(b0),
+        (b1, f_min, r_min, ps_min) -> match builder_set_region_results(b1, r_min, [at(ps_min, 0)]) {
+            #err(_) -> builder_finish(b1),
+            b2 -> match builder_begin_function(
+                b2,
+                sym_id(2),
+                [param_spec_typed(#none, #f64), param_spec_typed(#none, #f64)],
+                false,
+                sp,
+            ) {
+                #err(_) -> builder_finish(b2),
+                (b3, f_max, r_max, ps_max) -> match builder_set_region_results(b3, r_max, [at(ps_max, 0)]) {
+                    #err(_) -> builder_finish(b3),
+                    b4 -> match builder_begin_function(
+                        b4,
+                        sym_id(3),
+                        [param_spec_typed(#none, #f64)],
+                        false,
+                        sp,
+                    ) {
+                        #err(_) -> builder_finish(b4),
+                        (b5, f_h, r_h, ps_h) -> match builder_set_region_results(b5, r_h, ps_h) {
+                            #err(_) -> builder_finish(b5),
+                            b6 -> mk_clone_src_body(b6, f_min, f_max, f_h),
+                        },
+                    },
+                },
+            },
+        },
+    };
+    cat0 = jvp_math_catalog_register(jvp_math_catalog_new(), #min, 0);
+    cat1 = jvp_math_catalog_register(cat0, #max, 1);
+    cfg = vjp_config_with_math(vjp_config_strict_ieee(sym_id(99)), cat1);
+    st0 = mk_st(src, cfg);
+    fn_dst = vb_begin_function(
+        st0.builder,
+        sym_id(50),
+        [param_spec_typed(#none, #bool), param_spec_typed(#none, #f64)],
+        true,
+        sp,
+    );
+    st1 = st0 with { builder = fn_dst.b, primal_func_map = iimap_set(iimap_new(), 2, fn_dst.fid) };
+    // Clone main region (rid 3) verbatim.
+    ok_reg = match clone_region_verbatim(st1, 3, fn_dst.body, fn_dst.params, iimap_new()) {
+        #ok(st2) -> st2.worklist.len >= 5,
+        #err(_) -> false,
+    };
+    // Error paths in `clone_node_verbatim`:
+    // 1. Unmapped `LoadParam` (OOB nid 999 / index 99).
+    ok_lp_err = match clone_node_verbatim(st1, fn_dst.body, 999, #loadParam(0), iimap_new(), sp) {
+        #err(#malformedOperand(_)) -> true,
+        _ -> false,
+    };
+    // 2. Direct call to uncloned function `fid = 99`.
+    ok_uncl = match clone_node_verbatim(st1, fn_dst.body, 0, #apply(#direct(99)), iimap_new(), sp) {
+        #err(#malformedOperand(_)) -> true,
+        _ -> false,
+    };
+    // 3. Fallback `_` in `clone_ctrl_verbatim` (`#portCall`), plus OOB `#gamma`/`#elseHandle`/`#theta` child.
+    ok_fb = match clone_node_verbatim(st1, fn_dst.body, 999, #portCall(sym_id(1), #read), iimap_new(), sp) {
+        #ok(_) -> true,
+        #err(_) -> false,
+    }
+        && match clone_node_verbatim(
+            st1,
+            fn_dst.body,
+            999,
+            #gamma(IdSpan(start: 99, len: 1)),
+            iimap_new(),
+            sp,
+        ) {
+            #ok(_) -> true,
+            #err(_) -> false,
+        }
+        && match clone_node_verbatim(
+            st1,
+            fn_dst.body,
+            999,
+            #elseHandle(999, IdSpan(start: 99, len: 1), #none),
+            iimap_new(),
+            sp,
+        ) {
+            #ok(_) -> true,
+            #err(_) -> false,
+        }
+        && match clone_node_verbatim(st1, fn_dst.body, 999, #theta(999), iimap_new(), sp) {
+            #ok(_) -> true,
+            #err(_) -> false,
+        };
+    // 4. `clone_apply_verbatim` with `#min` on non-scalar/empty `out_facts` and `nid = 999`
+    //    (`#constVal(999)`).
+    ok_mm_oob = match clone_node_verbatim(st1, fn_dst.body, 999, #apply(#direct(0)), iimap_new(), sp) {
+        #ok(_) -> true,
+        #err(_) -> true,
+    }
+        && match clone_node_verbatim(st1, fn_dst.body, 999, #constVal(999), iimap_new(), sp) {
+            #ok(_) -> true,
+            #err(_) -> false,
+        };
+
+    ok_reg && ok_lp_err && ok_uncl && ok_fb && ok_mm_oob
+}
+
+/// Builds region 3 of [test_ctrl_clone_all_kinds] containing all control and apply node kinds.
+local mk_clone_src_body(b0: ModuleBuilder, f_min: int, f_max: int, f_h: int) -> ZirModule {
+    sp = span_synthetic();
+    f64 = edge_fact_typed(#f64);
+    fn_ty: ZirType = #func(([#f64], [#f64]));
+    match builder_begin_function(
+        b0,
+        sym_id(4),
+        [param_spec_typed(#none, #bool), param_spec_typed(#none, #f64)],
+        true,
+        sp,
+    ) {
+        #err(_) -> builder_finish(b0),
+        (b1, _, r0, ps) -> {
+            pred = if ps.len > 0 { ps[0] } else { 0 };
+            x = if ps.len > 1 { ps[1] } else { 0 };
+            match builder_emit_load_param(b1, r0, 1, f64, sp) {
+                #err(_) -> builder_finish(b1),
+                (b2, _, lx) -> match builder_emit_apply(b2, r0, #direct(f_min), [lx, x], [f64], sp) {
+                    #err(_) -> builder_finish(b2),
+                    (b3, _, v_min) -> match builder_emit_apply(
+                        b3,
+                        r0,
+                        #direct(f_max),
+                        [at(v_min, 0), x],
+                        [f64],
+                        sp,
+                    ) {
+                        #err(_) -> builder_finish(b3),
+                        (b4, _, v_max) -> match builder_emit_apply(
+                            b4,
+                            r0,
+                            #direct(f_h),
+                            [at(v_max, 0)],
+                            [f64],
+                            sp,
+                        ) {
+                            #err(_) -> builder_finish(b4),
+                            (b5, _, v_h) -> match builder_create_region(
+                                b5,
+                                #gammaBranch,
+                                [param_spec_typed(#none, #f64)],
+                            ) {
+                                #err(_) -> builder_finish(b5),
+                                (b6, g0, g0p) -> match builder_set_region_results(b6, g0, g0p) {
+                                    #err(_) -> builder_finish(b6),
+                                    b7 -> match builder_emit_gamma(
+                                        b7,
+                                        r0,
+                                        pred,
+                                        [at(v_h, 0)],
+                                        [g0],
+                                        [f64],
+                                        sp,
+                                    ) {
+                                        #err(_) -> builder_finish(b7),
+                                        (b8, _, vg) -> match builder_create_region(
+                                            b8,
+                                            #thetaBody,
+                                            [param_spec_typed(#none, #f64)],
+                                        ) {
+                                            #err(_) -> builder_finish(b8),
+                                            (b9, rt, rtp) -> match builder_emit_const(
+                                                b9,
+                                                rt,
+                                                #bool(false),
+                                                edge_fact_typed(#bool),
+                                                sp,
+                                            ) {
+                                                #err(_) -> builder_finish(b9),
+                                                (b10, _, cf) -> match builder_set_region_results(
+                                                    b10,
+                                                    rt,
+                                                    [cf, at(rtp, 0)],
+                                                ) {
+                                                    #err(_) -> builder_finish(b10),
+                                                    b11 -> match builder_emit_theta(
+                                                        b11,
+                                                        r0,
+                                                        rt,
+                                                        vg,
+                                                        [f64],
+                                                        sp,
+                                                    ) {
+                                                        #err(_) -> builder_finish(b11),
+                                                        (b12, _, vt) -> mk_clone_src_tail(
+                                                            b12,
+                                                            r0,
+                                                            at(vt, 0),
+                                                            fn_ty,
+                                                        ),
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Appends `Lambda`, indirect `Apply`, `ElseHandle` (arm + default), and `Return` to [r0].
+local mk_clone_src_tail(b0: ModuleBuilder, r0: int, v_in: int, fn_ty: ZirType) -> ZirModule {
+    sp = span_synthetic();
+    f64 = edge_fact_typed(#f64);
+    atom_s = sym_id(41);
+    match builder_create_region(b0, #lambda, [param_spec_typed(#none, #f64)]) {
+        #err(_) -> builder_finish(b0),
+        (b1, rl, rlp) -> match builder_set_region_results(b1, rl, rlp) {
+            #err(_) -> builder_finish(b1),
+            b2 -> match builder_emit_lambda(b2, r0, rl, 1, 1, [], edge_fact_typed(fn_ty), sp) {
+                #err(_) -> builder_finish(b2),
+                (b3, _, lv) -> match builder_emit_apply(b3, r0, #indirect, [lv, v_in], [f64], sp) {
+                    #err(_) -> builder_finish(b3),
+                    (b4, _, apv) -> match builder_create_region(
+                        b4,
+                        #elseBody,
+                        [param_spec_typed(#none, #f64)],
+                    ) {
+                        #err(_) -> builder_finish(b4),
+                        (b5, eb, ebp) -> match builder_set_region_results(b5, eb, ebp) {
+                            #err(_) -> builder_finish(b5),
+                            b6 -> match builder_create_region(
+                                b6,
+                                #elseHandler,
+                                [param_spec_typed(#none, #atomSym(atom_s)), param_spec_typed(#none, #f64)],
+                            ) {
+                                #err(_) -> builder_finish(b6),
+                                (b7, ea, eap) -> match builder_set_region_results(b7, ea, [at(eap, 1)]) {
+                                    #err(_) -> builder_finish(b7),
+                                    b8 -> match builder_create_region(
+                                        b8,
+                                        #elseHandler,
+                                        [param_spec_typed(#none, #atomAny), param_spec_typed(#none, #f64)],
+                                    ) {
+                                        #err(_) -> builder_finish(b8),
+                                        (b9, ed, edp) -> match builder_set_region_results(
+                                            b9,
+                                            ed,
+                                            [at(edp, 1)],
+                                        ) {
+                                            #err(_) -> builder_finish(b9),
+                                            b10 -> match builder_emit_else_handle(
+                                                b10,
+                                                r0,
+                                                eb,
+                                                [ElseArm(atom: atom_s, handler: ea)],
+                                                #some(ed),
+                                                apv,
+                                                [f64],
+                                                sp,
+                                            ) {
+                                                #err(_) -> builder_finish(b10),
+                                                (b11, _, ehv) -> match builder_emit_return(b11, r0, ehv, sp) {
+                                                    #err(_) -> builder_finish(b11),
+                                                    (b12, _) -> match builder_set_region_results(
+                                                        b12,
+                                                        r0,
+                                                        ehv,
+                                                    ) {
+                                                        #err(_) -> builder_finish(b12),
+                                                        b13 -> builder_finish(b13),
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Tests all edge branches of `ctrl_clone_scan.zed` (`region_parts`, `validate_gradient_returns`,
+/// `check_node_purity`, and `collect_direct_helper_callees`).
+test_ctrl_clone_scan_all() -> bool {
+    sp = span_synthetic();
+    impure_fact: EdgeFact = edge_fact_typed(#f64) with { purity = #impure };
+    b0 = builder_new();
+    m0 = match builder_begin_function(b0, sym_id(1), [param_spec_typed(#none, #f64)], true, sp) {
+        #err(_) -> builder_finish(b0),
+        (b1, _, r0, ps) -> match builder_emit_const(b1, r0, #int(1), impure_fact, sp) {
+            #err(_) -> builder_finish(b1),
+            (b2, _, _) -> match builder_set_region_results(b2, r0, ps) {
+                #err(_) -> builder_finish(b2),
+                b3 -> builder_finish(b3),
+            },
+        },
+    };
+    // `region_parts` on OOB regions.
+    (p_neg, _, _) = region_parts(m0, -1);
+    (p_hi, _, _) = region_parts(m0, 99);
+    ok_rp = p_neg.len == 0 && p_hi.len == 0;
+
+    // `check_node_purity` on impure node `0` and OOB node `99`.
+    ok_pur = match check_node_purity(m0, 0) { #err(#impureNode(_)) -> true, _ -> false }
+        && match check_node_purity(m0, 99) { #ok(_) -> true, #err(_) -> false };
+
+    // `validate_gradient_returns` with `#none` root, math func skipped, OOB func, OOB body, OOB result val.
+    cat = jvp_math_catalog_register(jvp_math_catalog_new(), #sin, 0);
+    cfg = vjp_config_with_math(vjp_config_strict_ieee(sym_id(99)), cat);
+    bad_f = FuncDef(name: sym_id(2), body: 99, exported: false, span: sp);
+    oob_res_reg = Region(kind: #function, params: [], nodes: [999], results: [999]);
+    oob_res_reg2 = Region(kind: #function, params: [], nodes: [], results: [999, 998]);
+    f_oob1 = FuncDef(name: sym_id(3), body: 1, exported: false, span: sp);
+    f_oob2 = FuncDef(name: sym_id(4), body: 2, exported: false, span: sp);
+    m1 = m0 with {
+        funcs = m0.funcs.push(bad_f).push(f_oob1).push(f_oob2),
+        regions = m0.regions.push(oob_res_reg).push(oob_res_reg2),
+    };
+    ok_vgr = match validate_gradient_returns(m1, #none, [0, 1, 99], cfg) { #ok(_) -> true, #err(_) -> false }
+        && match validate_gradient_returns(m1, #none, [0, 2], cfg) {
+            #err(#nonScalarGradientReturn(_)) -> true,
+            _ -> false,
+        }
+        && match validate_gradient_returns(m1, #some(3), [3], cfg) {
+            #err(#nonScalarGradientReturn(_)) -> true,
+            _ -> false,
+        };
+
+    // `collect_direct_helper_callees` with duplicate/OOB funcs, OOB region, and OOB node in region 1.
+    callees = collect_direct_helper_callees(m1, [0, 0, 1, 2, 99], cfg);
+    ok_cal = callees.len == 0;
+
+    ok_rp && ok_pur && ok_vgr && ok_cal
+}

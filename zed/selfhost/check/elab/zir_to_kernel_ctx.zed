@@ -1,0 +1,318 @@
+//! Shared kernel-oracle translation context, synthetic symbol allocation, call-by-value Z-combinator helpers,
+//! and RVSDG region/call-graph traversal backing `check.elab.zir_to_kernel` (`R6-02b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/zir_to_kernel.rs (context & call graph) and
+//! crates/zed-check/src/elab/zir_to_kernel_coll.rs (Z-combinator helpers).
+
+import ds.graph.{
+    DiGraph,
+    digraph_builder_add_edge,
+    digraph_builder_build,
+    digraph_builder_with_nodes,
+    digraph_successors,
+};
+import ds.id.{NodeId};
+import intern.interner.{SymId};
+import kernel.term.{Term, TermArena, term_alloc_spanned, term_arena_new, term_get};
+import kernel.value_types.{
+    TermId,
+    ValArena,
+    val_arena_new,
+    val_atom,
+    val_bool,
+    val_bytes,
+    val_f64,
+    val_int,
+    val_rat,
+    val_str,
+    val_unit,
+};
+import num.float.{canon_f64_new, f32_bits_to_f64};
+import num.int.{int_from_zed};
+import span.types.{Span, span_synthetic};
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind};
+
+/// Auto-total constant map of synthetic kernel symbol tag bits.
+local C = { #funcSymTagBit -> 0x8000_0000, #valSymTagBits -> 0xA000_0000, #freshSymBase -> 0xC000_0000 };
+
+/// Deterministic synthetic kernel symbol for top-level ZIR function [fid] (`0x8000_0000 | fid`).
+func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(C[#funcSymTagBit], fid));
+
+/// Deterministic synthetic kernel symbol for ZIR SSA value [vid] (`0xA000_0000 | vid`).
+val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(C[#valSymTagBits], vid));
+
+/// Translation context translating a validated `ZirModule` into `zed-kernel` terms.
+///
+/// ## Fields
+/// - [module]: Validated input `ZirModule`.
+/// - [arena]: Kernel `TermArena` under construction.
+/// - [vals]: Kernel `ValArena` backing literal terms.
+/// - [atom_syms]: Pre-collected distinct atom symbols referenced by [module].
+/// - [next_fresh]: Monotonic counter for synthetic kernel variable symbols.
+struct ZirKernelCtx {
+    module: ZirModule,
+    arena: TermArena,
+    vals: ValArena,
+    atom_syms: [SymId],
+    next_fresh: int,
+}
+
+/// Creates a fresh [ZirKernelCtx] for [module] with pre-collected [atom_syms].
+zir_kernel_ctx_new(module: ZirModule, atom_syms: [SymId]) -> ZirKernelCtx = ZirKernelCtx(
+    module:,
+    arena: term_arena_new(),
+    vals: val_arena_new(),
+    atom_syms:,
+    next_fresh: C[#freshSymBase],
+);
+
+/// Allocates a fresh synthetic kernel variable symbol on [ctx].
+zk_fresh_sym(ctx: ZirKernelCtx) -> (ZirKernelCtx, SymId) = (
+    ctx with { next_fresh = ctx.next_fresh + 1 },
+    SymId(raw: ctx.next_fresh),
+);
+
+/// Allocates a spanned kernel [term] on [ctx].
+zk_alloc(ctx: ZirKernelCtx, term: Term, span: Span) -> (ZirKernelCtx, TermId) {
+    (ar1, tid) = term_alloc_spanned(ctx.arena, term, span);
+    (ctx with { arena = ar1 }, tid)
+}
+
+/// Allocates a kernel `#var` term for [sym] on [ctx].
+zk_var(ctx: ZirKernelCtx, sym: SymId, span: Span) -> (ZirKernelCtx, TermId) = zk_alloc(ctx, #var(sym), span);
+
+/// Allocates a kernel `#var` term for ZIR SSA value [vid] on [ctx].
+zk_val_var(ctx: ZirKernelCtx, vid: ValueId, span: Span) -> (ZirKernelCtx, TermId) = zk_var(
+    ctx,
+    val_sym(vid),
+    span,
+);
+
+/// Allocates a `#prim(#tupleGet, [tup, slot])` projection term on [ctx].
+zk_tuple_get(ctx: ZirKernelCtx, tup: TermId, slot: int, span: Span) -> (ZirKernelCtx, TermId) {
+    (va1, iv) = val_int(ctx.vals, int_from_zed(slot));
+    (c1, it) = zk_alloc(ctx with { vals = va1 }, #lit(iv), span);
+    zk_alloc(c1, #prim(#tupleGet, [tup, it]), span)
+}
+
+/// Lowers one ZIR [cval] into a `Term::Lit` on [ctx].
+lower_const(ctx: ZirKernelCtx, cval: ConstVal | #none, span: Span) -> (ZirKernelCtx, TermId) {
+    (va1, vid) = match cval {
+        (#none | #unit) -> val_unit(ctx.vals),
+        #bool(b) -> val_bool(ctx.vals, b),
+        #int(i) -> val_int(ctx.vals, int_from_zed(i)),
+        #rat(r) -> val_rat(ctx.vals, r),
+        #f64(cf) -> val_f64(ctx.vals, cf),
+        #f32(cf) -> val_f64(ctx.vals, canon_f64_new(f32_bits_to_f64(cf.bits))),
+        #str(s) -> val_str(ctx.vals, s),
+        #bytes(bs) -> val_bytes(ctx.vals, bs),
+        #atom(nm) -> val_atom(ctx.vals, nm),
+    };
+    zk_alloc(ctx with { vals = va1 }, #lit(vid), span)
+}
+
+/// Looks up pre-lowered region [rid] in [reg_terms], allocating `#lit(#unit)` if absent.
+zk_reg_term(ctx: ZirKernelCtx, reg_terms: Map(RegionId, TermId), rid: RegionId, span: Span) -> (
+    ZirKernelCtx,
+    TermId,
+) = match reg_terms.get(rid) { #notFound -> lower_const(ctx, #unit, span), t -> (ctx, t) };
+
+/// Wraps [body] in nested `#letBind` bindings from [pairs] in reverse order.
+zk_wrap_lets(ctx: ZirKernelCtx, pairs: [(SymId, TermId)], body: TermId, span: Span) -> (
+    ZirKernelCtx,
+    TermId,
+) {
+    res = loop {
+        initial i = pairs.len;
+        initial .c = ctx;
+        initial .cur = body;
+        while i > 0;
+        ni = i - 1;
+        (nm, vl) = if ni >= 0 && ni < pairs.len { pairs[ni] } else { (SymId(raw: 0), cur) };
+        (c1, lt) = zk_alloc(c, #letBind(nm, vl, cur), span);
+        c' = c1;
+        cur' = lt;
+        i' = ni;
+    };
+    (res.c, res.cur)
+}
+
+/// Builds one half of the call-by-value Z combinator (`x -> f_sym(eta(x x))`) for [arity].
+local z_half(ctx: ZirKernelCtx, f_sym: SymId, arity: int | #none, span: Span) -> (ZirKernelCtx, TermId) {
+    (c1, x_sym) = zk_fresh_sym(ctx);
+    (c2, xv1) = zk_var(c1, x_sym, span);
+    (c3, xv2) = zk_var(c2, x_sym, span);
+    (c4, xx) = zk_alloc(c3, #app(xv1, [xv2]), span);
+    (c5, wrapped) = match arity {
+        #none -> zk_alloc(c4, #lambda([], xx), span),
+        n -> {
+            built = loop i {
+                initial .c = c4;
+                initial .ps: [SymId] = [];
+                initial .vs: [TermId] = [];
+                while i < n;
+                (ca, psym) = zk_fresh_sym(c);
+                (cb, vt) = zk_var(ca, psym, span);
+                c' = cb;
+                ps*.push(psym);
+                vs*.push(vt);
+            };
+            (ca, eta_body) = zk_alloc(built.c, #app(xx, built.vs), span);
+            zk_alloc(ca, #lambda(built.ps, eta_body), span)
+        },
+    };
+    (c6, f_ref) = zk_var(c5, f_sym, span);
+    (c7, call_f) = zk_alloc(c6, #app(f_ref, [wrapped]), span);
+    zk_alloc(c7, #lambda([x_sym], call_f), span)
+}
+
+/// Applies the call-by-value Z fixed-point combinator to generator [gen_term] (`apply_z_fixed`).
+apply_z_fixed(ctx: ZirKernelCtx, gen_term: TermId, arity: int | #none, span: Span) -> (ZirKernelCtx, TermId) {
+    (c1, f_sym) = zk_fresh_sym(ctx);
+    (c2, h1) = z_half(c1, f_sym, arity, span);
+    (c3, h2) = z_half(c2, f_sym, arity, span);
+    (c4, app_t) = zk_alloc(c3, #app(h1, [h2]), span);
+    zk_wrap_lets(c4, [(f_sym, gen_term)], app_t, span)
+}
+
+/// Wraps recursive lambda [lam] in native `Prim::RecFix` (`#prim(#recFix, [\self. lam])`) when [lam] is a
+/// `#lambda`, falling back to the call-by-value Z combinator otherwise.
+wrap_z_combinator(ctx: ZirKernelCtx, self_sym: SymId, lam: TermId, arity: int, span: Span) -> (
+    ZirKernelCtx,
+    TermId,
+) {
+    if match term_get(ctx.arena, lam) { #lambda(_, _) -> true, _ -> false } {
+        (c1, gen_f) = zk_alloc(ctx, #lambda([self_sym], lam), span_synthetic());
+        return zk_alloc(c1, #prim(#recFix, [gen_f]), span);
+    };
+    (c1, gen_f) = zk_alloc(ctx, #lambda([self_sym], lam), span);
+    apply_z_fixed(c1, gen_f, arity, span)
+}
+
+/// Appends region pool slice [brs] in [m] onto [out0].
+local push_pool_regions(
+    m: ZirModule,
+    brs: IdSpan,
+    out0: [RegionId],
+) -> [RegionId] = match zir_region_pool_slice(m, brs) {
+    #none -> out0,
+    #some(xs) -> loop i {
+        initial .acc = out0;
+        while i < xs.len;
+        acc*.push(xs[i]);
+    }.acc,
+};
+
+/// Pushes child `RegionId`s owned by [kind] onto [out0].
+push_child_regions(m: ZirModule, kind: NodeKind, out0: [RegionId]) -> [RegionId] = match kind {
+    #lambda(body, _, _) -> out0.push(body),
+    #theta(body) -> out0.push(body),
+    (#gamma(brs)
+    | #parBool(_, _, brs)
+    | #parFork(_, _, _, brs)
+    | #dagSchedule(_, brs, _)) -> push_pool_regions(m, brs, out0),
+    #elseHandle(body, arms, dflt) -> {
+        o1 = out0.push(body);
+        o2 = match zir_else_arms(m, arms) {
+            #none -> o1,
+            #some(xs) -> loop i {
+                initial .acc = o1;
+                while i < xs.len;
+                acc*.push(xs[i].handler);
+            }.acc,
+        };
+        match dflt { #none -> o2, #some(dr) -> o2.push(dr) }
+    },
+    _ -> out0,
+};
+
+/// Collects direct `#apply(#direct(callee))` targets reachable from [root_body] iteratively.
+local collect_func_direct_callees(m: ZirModule, root_body: RegionId) -> [FuncId] = loop {
+    initial stack: [RegionId] = [root_body];
+    initial .out: [FuncId] = [];
+    while stack.len > 0;
+    (rest, rid) = stack.pop();
+    (stack', out') = match m.regions[rid] {
+        #outOfBounds -> (rest, out),
+        reg -> {
+            st = loop i {
+                initial .sk = rest;
+                initial .acc = out;
+                while i < reg.nodes.len;
+                (sk', acc') = match m.nodes[reg.nodes[i]] {
+                    #outOfBounds -> (sk, acc),
+                    nd -> (
+                        push_child_regions(m, nd.kind, sk),
+                        match nd.kind { #apply(#direct(fid)) -> acc.push(fid), _ -> acc },
+                    ),
+                };
+            };
+            (st.sk, st.acc)
+        },
+    };
+}.out;
+
+/// Builds the direct-call `DiGraph` over top-level functions in [module].
+build_func_call_graph(module: ZirModule) -> DiGraph {
+    fc = module.funcs.len;
+    gb = loop fid {
+        initial .b = digraph_builder_with_nodes(fc);
+        while fid < module.funcs.len;
+        callees = collect_func_direct_callees(module, module.funcs[fid].body);
+        u = NodeId(raw: fid);
+        b' = loop j {
+            initial .bb = b;
+            while j < callees.len;
+            cal = callees[j];
+            bb' = if cal >= 0 && cal < fc then digraph_builder_add_edge(bb, u, NodeId(raw: cal)) else bb;
+        }.bb;
+    }.b;
+    digraph_builder_build(gb)
+}
+
+/// Computes transitive direct-call reachability from `module.entry`, `module.ad_sites`, and exported
+/// functions, falling back to all functions when both `entry` and `ad_sites` are empty.
+reachable_funcs(module: ZirModule, graph: DiGraph) -> Set(int) {
+    fc = module.funcs.len;
+    roots0: [int] = match module.entry { #none -> [], #some(e) -> [e] };
+    roots = loop i {
+        initial .sk = roots0;
+        while i < module.ad_sites.len;
+        s = module.ad_sites[i];
+        sk' = sk.push(s.func).push(s.primal_func);
+    }.sk;
+    if roots.len == 0 {
+        loop i {
+            initial .s: Set(int) = Set();
+            while i < fc;
+            s*.insert(i);
+        }.s
+    } else {
+        seeded = loop fid {
+            initial .sk = roots;
+            while fid < module.funcs.len;
+            if module.funcs[fid].exported {
+                sk*.push(fid);
+            };
+        }.sk;
+        loop {
+            initial stack = seeded;
+            initial .seen: Set(int) = Set();
+            while stack.len > 0;
+            (rest, uid) = stack.pop();
+            if uid < 0 || uid >= fc || uid in seen {
+                stack' = rest;
+            } else {
+                succs = digraph_successors(graph, NodeId(raw: uid));
+                stack' = loop k {
+                    initial .sk = rest;
+                    while k < succs.len;
+                    sk*.push(succs[k].raw);
+                }.sk;
+                seen*.insert(uid);
+            };
+        }.seen
+    }
+}

@@ -1,0 +1,256 @@
+//! Pure, zero-ZIR-dependency algebraic, lattice, and policy kernels for Part A (`a*..l*`) passes.
+//!
+//! Factored from `fast_div_const`, `demanded_bits`, `dead_arg_elim`, `cse_record_len`, `gamma_hoist_sink`,
+//! `gamma_const_fold`, `loop_unroll`, `bounds_elim`, and `certify_inline_sroa` so both the full RVSDG passes
+//! and the 4-way/PMU verification harness execute the exact same pure-Zed algorithms without pulling in the
+//! 105k-LOC compactor/validator graph. Mirrors: crates/zed-opt/src/lib.rs (pure-Zed deep-optimization kernel
+//! helpers)
+
+local I64_MAX: int = 9223372036854775807;
+
+local ALL_BITS_MASK: int = -1;
+
+local GROWTH_CAP_NUM: int = 135;
+
+local GROWTH_CAP_DEN: int = 100;
+
+/// Division/modulo strength-reduction plan for a positive constant divisor.
+type FastDivConstPlan = #trivialSmall | #pow2(int, int) | #mulShift(int, int);
+
+/// Optional [FastDivConstPlan].
+type OptFastDivPlan = #none | #some(FastDivConstPlan);
+
+/// Two-bit lattice tracking definitely-zero and definitely-one bits (`zeros & ones == 0`).
+struct KnownBits { zeros: int, ones: int }
+
+/// Optional exact `i64` constant recovered from [KnownBits].
+type OptExactI64 = #none | #some(int);
+
+/// Pure bitwise operator tag for [kb_transfer_bitop].
+type BitOp = #bitAnd | #bitOr | #bitXor | #shl | #shr;
+
+/// Pure projection operator tag for [proj_key_pack].
+type ProjOp = #recordGet(int) | #arrayLen | #strLen | #bytesLen | #tupleGet(int);
+
+/// Known constant fact for static `Gamma` arm selection.
+type KnownFact = #none | #boolVal(bool) | #intVal(int) | #atomVal(int);
+
+/// Closed integer interval `[lo, hi]` for bounds-check proofs.
+struct IdxInterval { ok: bool, lo: int, hi: int }
+
+/// Configuration for counted-loop unrolling.
+struct LoopUnrollConfig {
+    enabled: bool,
+    max_body_nodes: int,
+    max_unroll4_nodes: int,
+    max_module_growth_nodes: int,
+}
+
+/// Summary counters returned by `eliminate_bounds_checks`.
+struct BoundsElimReport {
+    elided_else_handles: int,
+    proved_array_gets: int,
+    proved_array_sets: int,
+    skipped_unproved: int,
+}
+
+/// Safe right shift clamping negative shifts to 0.
+local safe_shr(x: int, sh: int) -> int = if sh >= 0 { shr(x, sh) } else { 0 };
+
+/// Safe left shift clamping negative shifts to 0.
+local safe_shl(x: int, sh: int) -> int = if sh >= 0 { shl(x, sh) } else { 0 };
+
+/// Safe positive integer division returning 0 when `d <= 0`.
+local safe_div(a: int, d: int) -> int = if d > 0 { a div d } else { 0 };
+
+/// Bitwise NOT over 64-bit two's-complement integers.
+local bit_not64(v: int) -> int = bitXor(v, ALL_BITS_MASK);
+
+/// Returns `k` if `d == 1 << k` (`1 <= k <= 62`), else `-1`.
+local pow2_shift(d: int) -> int = if d <= 0 || bitAnd(d, d - 1) != 0 { -1 } else {
+    loop {
+        initial .v = d;
+        initial .k = 0;
+        while v > 1;
+        v' = shr(v, 1);
+        k' = k + 1;
+    }.k
+};
+
+/// Evaluates `x div d` using [plan] for `0 <= x <= max_x`.
+fast_div_eval_div(plan: FastDivConstPlan, x: int) -> int = match plan {
+    #trivialSmall -> 0,
+    #pow2(sh, _mask) -> safe_shr(x, sh),
+    #mulShift(m, sh) -> safe_shr(x * m, sh),
+};
+
+/// Evaluates `x mod d` using [plan] for `0 <= x <= max_x`.
+fast_div_eval_mod(plan: FastDivConstPlan, x: int, d: int) -> int = match plan {
+    #trivialSmall -> x,
+    #pow2(_sh, mask) -> bitAnd(x, mask),
+    #mulShift(m, sh) -> x - safe_shr(x * m, sh) * d,
+};
+
+/// Computes an exact, `i64`-overflow-free [FastDivConstPlan] for `0 <= x <= max_x` and `d >= 2`.
+compute_fast_div_const_plan(max_x: int, d: int) -> OptFastDivPlan = if d < 2
+    || d > I64_MAX
+    || max_x < 0
+    || max_x > I64_MAX { #none } else if max_x < d { #some(#trivialSmall) } else {
+    sh = pow2_shift(d);
+    if sh >= 1 { #some(#pow2(sh, d - 1)) } else {
+        loop {
+            initial .shift = 1;
+            initial .found: OptFastDivPlan = #none;
+            initial .done = false;
+            while !done && shift <= 62;
+            two_s = safe_shl(1, shift);
+            m = safe_div(two_s + d - 1, d);
+            next_done = m > I64_MAX || max_x > 0 && m > safe_div(I64_MAX, max_x);
+            err = m * d - two_s;
+            hit = !next_done && (max_x == 0 || err == 0 || max_x * err < two_s);
+            found' = if hit { #some(#mulShift(m, shift)) } else { found };
+            done' = next_done || hit;
+            shift' = shift + 1;
+        }.found
+    }
+};
+
+/// Top element of [KnownBits] (no bits known).
+kb_unknown() -> KnownBits = KnownBits(zeros: 0, ones: 0);
+
+/// Exact constant [KnownBits] for `v`.
+kb_const(v: int) -> KnownBits = KnownBits(zeros: bit_not64(v), ones: v);
+
+/// Recovers an exact constant when all 64 bits are known.
+kb_exact(kb: KnownBits) -> OptExactI64 = if bitOr(kb.zeros, kb.ones) == ALL_BITS_MASK {
+    #some(kb.ones)
+} else { #none };
+
+/// Recovers a valid shift amount `0 <= k < 64` when [kb] is an exact constant.
+kb_shift_k(kb: KnownBits) -> OptExactI64 = match kb_exact(kb) {
+    #some(k) -> if k >= 0 && k < 64 { #some(k) } else { #none },
+    #none -> #none,
+};
+
+/// Monotone meet of two [KnownBits] facts; preserves [a] on conflict.
+kb_meet(a: KnownBits, b: KnownBits) -> KnownBits {
+    z = bitOr(a.zeros, b.zeros);
+    o = bitOr(a.ones, b.ones);
+    if bitAnd(z, o) != 0 { a } else { KnownBits(zeros: z, ones: o) }
+}
+
+/// Computes leading common prefix bits for non-negative or same-sign `[lo, hi]`.
+kb_from_bounds(lo: int, hi: int) -> KnownBits = if lo == hi { kb_const(lo) } else if lo >= 0 == hi >= 0 {
+    diff = bitXor(lo, hi);
+    top = loop {
+        initial .bit = 63;
+        initial .found = -1;
+        while bit >= 0 && found < 0;
+        is_set = bitAnd(safe_shr(diff, bit), 1) != 0;
+        found' = if is_set { bit } else { found };
+        bit' = bit - 1;
+    }.found;
+    pfx = if top >= 63 { 0 } else { safe_shl(ALL_BITS_MASK, top + 1) };
+    KnownBits(zeros: bitAnd(bit_not64(lo), pfx), ones: bitAnd(lo, pfx))
+} else { kb_unknown() };
+
+/// Forward [KnownBits] transfer for a pure bitwise [op].
+kb_transfer_bitop(op: BitOp, ka: KnownBits, kb: KnownBits) -> KnownBits = match op {
+    #bitAnd -> KnownBits(zeros: bitOr(ka.zeros, kb.zeros), ones: bitAnd(ka.ones, kb.ones)),
+    #bitOr -> KnownBits(zeros: bitAnd(ka.zeros, kb.zeros), ones: bitOr(ka.ones, kb.ones)),
+    #bitXor -> KnownBits(
+        zeros: bitOr(bitAnd(ka.zeros, kb.zeros), bitAnd(ka.ones, kb.ones)),
+        ones: bitOr(bitAnd(ka.zeros, kb.ones), bitAnd(ka.ones, kb.zeros)),
+    ),
+    #shl -> match kb_shift_k(kb) {
+        #none -> kb_unknown(),
+        #some(k) -> {
+            low_z = if k <= 0 { 0 } else { safe_shl(1, k) - 1 };
+            KnownBits(zeros: bitOr(safe_shl(ka.zeros, k), low_z), ones: safe_shl(ka.ones, k))
+        },
+    },
+    #shr -> match kb_shift_k(kb) {
+        #none -> kb_unknown(),
+        #some(k) -> KnownBits(zeros: safe_shr(ka.zeros, k), ones: safe_shr(ka.ones, k)),
+    },
+};
+
+/// Packs a `(ProjOp, base_vid)` pair into a deterministic integer key.
+proj_key_pack(op: ProjOp, base: int) -> int {
+    (tag, arg) = match op {
+        #recordGet(f) -> (1, f),
+        #arrayLen -> (2, 0),
+        #strLen -> (3, 0),
+        #bytesLen -> (4, 0),
+        #tupleGet(i) -> (5, i),
+    };
+    base * 131072 + arg * 8 + tag
+}
+
+/// Resolves static `Gamma` arm index for a known scrutinee fact (`-1` if dynamic).
+static_gamma_arm(scrut: KnownFact, num_arms: int) -> int = if num_arms <= 0 { -1 } else if num_arms == 1 {
+    0
+} else {
+    match scrut {
+        #boolVal(b) -> if num_arms == 2 { if b { 1 } else { 0 } } else { -1 },
+        #intVal(v) -> if v >= 0 && v < num_arms { v } else { -1 },
+        #atomVal(a) -> if a >= 0 && a < num_arms { a } else { -1 },
+        #none -> -1,
+    }
+};
+
+/// Returns `true` iff `iv` is proven within `0 <= idx < arr_len`.
+bounds_interval_in_range(iv: IdxInterval, arr_len: int) -> bool = iv.ok
+    && arr_len > 0
+    && iv.lo >= 0
+    && iv.hi < arr_len;
+
+/// Empty [BoundsElimReport].
+bounds_elim_report_empty() -> BoundsElimReport = BoundsElimReport(
+    elided_else_handles: 0,
+    proved_array_gets: 0,
+    proved_array_sets: 0,
+    skipped_unproved: 0,
+);
+
+/// Returns `true` iff [r] records at least one elided bounds check.
+bounds_elim_changed(r: BoundsElimReport) -> bool = r.elided_else_handles > 0;
+
+/// Default [LoopUnrollConfig] matching Rust `LoopUnrollConfig::default()`.
+loop_unroll_default_config() -> LoopUnrollConfig = LoopUnrollConfig(
+    enabled: true,
+    max_body_nodes: 24,
+    max_unroll4_nodes: 12,
+    max_module_growth_nodes: 256,
+);
+
+/// Checks whether a candidate inline respects the 135/100 growth cap.
+certify_within_growth_cap(before_nodes: int, cur_nodes: int, extra_nodes: int) -> bool = if before_nodes
+    <= 0 { true } else { (cur_nodes + extra_nodes) * GROWTH_CAP_DEN <= before_nodes * GROWTH_CAP_NUM };
+
+/// Counts live parameters in a bitmask `used_mask` over `nparams` slots (`0 <= nparams <= 62`).
+dead_arg_live_count(used_mask: int, nparams: int) -> int = loop i {
+    initial .live = 0;
+    while i < nparams;
+    bit = bitAnd(safe_shr(used_mask, i), 1);
+    live' = live + bit;
+}.live;
+
+/// Returns `true` iff integer opcode tag is a total, pure, non-trapping primitive (0=add..5=bitXor).
+gamma_prim_tag_is_total_pure(tag: int) -> bool = tag >= 0 && tag <= 11;
+
+/// Returns `true` iff monoid tag is one of the 5 exact associative TRE ops (`0=+`, `1=*`, `2=&`, `3=|`,
+/// `4=^`).
+assoc_tre_monoid_tag_eligible(tag: int) -> bool = tag >= 0 && tag <= 4;
+
+/// Evaluates 1-level base-specialized associative sum accumulator (`base + sum_{k=1..=n} k`).
+assoc_tre_eval_1level_sum(n: int, base: int) -> int = if n <= 0 { base } else {
+    loop {
+        initial .k = n;
+        initial .acc = 0;
+        while k > 0;
+        acc' = acc + k;
+        k' = k - 1;
+    }.acc
+        + base
+};

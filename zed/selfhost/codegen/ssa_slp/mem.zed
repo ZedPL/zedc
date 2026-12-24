@@ -1,0 +1,337 @@
+//! Contiguous `FlatF64`/`FlatI64` 128-bit SIMD vector load/store matching, `PVecRoot`/`eff_len != 0` safety
+//! contracts, and pure-Zed CLIF IR emission.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/mem.rs (`flat_carrier_of`, `has_intervening_mem_write`,
+//! `emit_vec_load_pack`, `emit_vec_store_pack`).
+//!
+//! ## Safety Invariants (REPORT.md P0 #1)
+//! - Only 2-lane 64-bit carriers (`#f64x2` / `#i64x2`) are eligible for contiguous 128-bit flat loads/stores.
+//! - `@cryptosafe` regions fail closed (`slp_mem_op_legal` returns `false`).
+//! - Any intervening `#arraySet` between two candidate loads blocks load-pair fusion fail-closed.
+//! - `elide_bounds == true` proves ONLY `0 <= idx0 && idx0 + 1 < logical_len`, NEVER flat `ObjTag`.
+//! - When `proven_flat_tag == false`, `elide_bounds == true` MUST STILL guard `eff_len != 0` (when hoisted
+//!   via `ssa_flat_licm`, where `ObjTag::PVecRoot` encodes as `eff_len = 0`) or `obj_tag == Flat*` (when
+//!   unhoisted) before emitting a 128-bit vector load.
+
+import codegen.abi_map.{ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrType,
+    ir_append_block_param,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_seal_block,
+    ir_switch_to_block,
+};
+import codegen.s3_core.zir_nav.{s3_node_at};
+import codegen.ssa_slp.{SlpCarrier};
+import codegen.ssa_slp.plan_deps.{
+    SLP_MEM_COST,
+    SlpIndexBase,
+    SlpMemOp,
+    slp_indices_consecutive,
+    slp_mem_op_legal,
+};
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
+import rt.word_atoms.{tag_heap_ptr};
+import zir.arr.{get_int};
+import zir.ir.{ZirModule};
+
+/// Layout offsets for contiguous 128-bit flat-array memory ops.
+local SLP_MEM_CFG = { #tagOff -> 8, #lenOff -> 12, #dataOff -> 24, #elemShift -> 3 };
+
+/// Safety & hoisting descriptor for emitting a 128-bit flat-array vector load (`VecLoad`).
+struct SlpVecLoadSpec {
+    carrier: SlpCarrier,
+    is_cryptosafe: bool,
+    has_hoisted_licm: bool,
+    has_hoisted_header: bool,
+    has_fast_idx: bool,
+    elide_bounds: bool,
+    proven_flat_tag: bool,
+}
+
+/// Resolved guard plan for a 128-bit vector load enforcing `ObjTag::PVecRoot` / `eff_len != 0` protection.
+struct SlpVecLoadGuardPlan {
+    legal: bool,
+    allow_unchecked_direct: bool,
+    need_heap_guard: bool,
+    need_flat_tag_guard: bool,
+    need_eff_len_nonzero_guard: bool,
+    need_bounds_guard: bool,
+}
+
+/// Resolved guard plan for a 128-bit vector store (`VecStore`).
+struct SlpVecStoreGuardPlan {
+    legal: bool,
+    need_heap_guard: bool,
+    need_rc_unique_guard: bool,
+    need_flat_tag_guard: bool,
+    need_bounds_guard: bool,
+}
+
+/// Maps an unboxed scalar [ValRepr] to its 128-bit flat-array SLP carrier (`flat_carrier_of`).
+slp_flat_carrier_of(repr: ValRepr) -> #none | #some(SlpCarrier) = match repr {
+    #unboxedF64 -> #some(#f64x2),
+    #unboxedI64 -> #some(#i64x2),
+    _ -> #none,
+};
+
+/// Maps a 2-lane flat SLP [carrier] to its expected runtime `ObjTag` (`FlatF64 = 21`, `FlatI64 = 20`).
+slp_carrier_flat_tag(carrier: SlpCarrier) -> #none | #some(int) = match carrier {
+    #f64x2 -> #some(obj_tag_flat_f64()),
+    #i64x2 -> #some(obj_tag_flat_i64()),
+    #f32x4 -> #none,
+};
+
+/// Maps a 2-lane flat SLP [carrier] to its 128-bit CLIF [IrType].
+slp_carrier_vec_ir_type(carrier: SlpCarrier) -> #none | #some(IrType) = match carrier {
+    #f64x2 -> #some(#f64x2),
+    #i64x2 -> #some(#i64x2),
+    #f32x4 -> #none,
+};
+
+/// Returns `true` iff any node in `node_order[lo..=hi]` is a `PrimOp::ArraySet` memory write.
+///
+/// Mirrors `crates/zed-codegen/src/ssa_slp/mem.rs::has_intervening_mem_write`.
+slp_has_intervening_mem_write(zir: ZirModule, node_order: [int], lo: int, hi: int) -> bool {
+    a = if lo < hi then lo else hi;
+    b = if lo < hi then hi else lo;
+    start = if a < 0 then 0 else a;
+    end = if b >= node_order.len then node_order.len - 1 else b;
+    loop i {
+        initial pos = start;
+        initial .hit = false;
+        while pos <= end && !hit;
+        nid = get_int(node_order, pos, -1);
+        if nid >= 0 && nid < zir.nodes.len {
+            hit' = match s3_node_at(zir, nid).kind { #prim(#arraySet) -> true, _ -> false };
+        };
+        pos' = pos + 1;
+    }.hit
+}
+
+/// Returns `true` iff fusing two contiguous `FlatF64`/`FlatI64` loads is structurally legal.
+slp_can_fuse_load_pair(
+    carrier: SlpCarrier,
+    is_cryptosafe: bool,
+    same_arr: bool,
+    b0: SlpIndexBase,
+    o0: int,
+    b1: SlpIndexBase,
+    o1: int,
+    intervening_write: bool,
+) -> bool = same_arr
+    && !intervening_write
+    && slp_mem_op_legal(carrier, is_cryptosafe)
+    && slp_indices_consecutive(b0, o0, b1, o1);
+
+/// Returns `true` iff fusing two chained `ArraySet` stores `(s0 -> s1)` is legal and profitable.
+slp_can_fuse_store_pair(
+    carrier: SlpCarrier,
+    is_cryptosafe: bool,
+    chained_arr: bool,
+    b0: SlpIndexBase,
+    o0: int,
+    b1: SlpIndexBase,
+    o1: int,
+) -> bool = chained_arr
+    && slp_mem_op_legal(carrier, is_cryptosafe)
+    && slp_indices_consecutive(b0, o0, b1, o1);
+
+/// Returns the scalar-vs-vector savings proxy (`2 * cost - cost`) for a 2-lane memory pack [op].
+slp_mem_pack_savings(op: SlpMemOp) -> int = SLP_MEM_COST[op];
+
+/// Computes the mandatory [SlpVecLoadGuardPlan] for [spec], guaranteeing `elide_bounds == true` NEVER skips
+/// both `ObjTag` and `eff_len != 0` unless `proven_flat_tag == true`.
+slp_plan_vec_load_guards(spec: SlpVecLoadSpec) -> SlpVecLoadGuardPlan {
+    if !slp_mem_op_legal(spec.carrier, spec.is_cryptosafe) {
+        SlpVecLoadGuardPlan(
+            legal: false,
+            allow_unchecked_direct: false,
+            need_heap_guard: false,
+            need_flat_tag_guard: false,
+            need_eff_len_nonzero_guard: false,
+            need_bounds_guard: false,
+        )
+    } else if spec.has_hoisted_licm {
+        SlpVecLoadGuardPlan(
+            legal: true,
+            allow_unchecked_direct: spec.elide_bounds && spec.proven_flat_tag && spec.has_fast_idx,
+            need_heap_guard: false,
+            need_flat_tag_guard: false,
+            need_eff_len_nonzero_guard: spec.elide_bounds && !spec.proven_flat_tag,
+            need_bounds_guard: !spec.elide_bounds,
+        )
+    } else {
+        SlpVecLoadGuardPlan(
+            legal: true,
+            allow_unchecked_direct: false,
+            need_heap_guard: !spec.has_hoisted_header,
+            need_flat_tag_guard: !spec.proven_flat_tag,
+            need_eff_len_nonzero_guard: false,
+            need_bounds_guard: !spec.elide_bounds,
+        )
+    }
+}
+
+/// Verifies the P0 #1 soundness invariant on [plan] for [spec]: when `proven_flat_tag` is `false`,
+/// `elide_bounds == true` MUST NEVER allow unchecked direct loads or omit both tag and `eff_len != 0` checks.
+slp_vec_load_guard_plan_sound(spec: SlpVecLoadSpec, plan: SlpVecLoadGuardPlan) -> bool {
+    if !plan.legal { !plan.allow_unchecked_direct } else if spec.proven_flat_tag { true } else {
+        !plan.allow_unchecked_direct
+            && (plan.need_flat_tag_guard
+                || plan.need_eff_len_nonzero_guard
+                || spec.has_hoisted_licm && plan.need_bounds_guard)
+    }
+}
+
+/// Evaluates whether a runtime candidate passes all guards required by `slp_plan_vec_load_guards(spec)`. A
+/// `PVecRoot`-promoted array (`actual_tag == 9`, `eff_len == 0`) fails closed even when `elide_bounds` is
+/// `true` and `0 <= idx0 && idx0 + 1 < raw_len`.
+slp_vec_load_admits_runtime(
+    spec: SlpVecLoadSpec,
+    is_heap: bool,
+    actual_tag: int,
+    eff_len: int,
+    raw_len: int,
+    idx0: int,
+) -> bool {
+    plan = slp_plan_vec_load_guards(spec);
+    if !plan.legal { false } else if plan.allow_unchecked_direct { true } else {
+        heap_ok = !plan.need_heap_guard || is_heap;
+        tag_ok = !plan.need_flat_tag_guard
+            || match slp_carrier_flat_tag(spec.carrier) { #some(want) -> actual_tag == want, #none -> false };
+        eff_ok = !plan.need_eff_len_nonzero_guard || eff_len != 0;
+        len_val = if spec.has_hoisted_licm then eff_len else raw_len;
+        bounds_ok = !plan.need_bounds_guard || idx0 >= 0 && idx0 < len_val && idx0 + 1 < len_val;
+        heap_ok && tag_ok && eff_ok && bounds_ok
+    }
+}
+
+/// Computes the mandatory [SlpVecStoreGuardPlan] ensuring `elide_bounds` never skips `heap`, `rc == 1`, or
+/// `obj_tag` checks when `!proven_flat_tag`.
+slp_plan_vec_store_guards(
+    carrier: SlpCarrier,
+    is_cryptosafe: bool,
+    elide_bounds: bool,
+    proven_flat_tag: bool,
+) -> SlpVecStoreGuardPlan {
+    if !slp_mem_op_legal(carrier, is_cryptosafe) {
+        SlpVecStoreGuardPlan(
+            legal: false,
+            need_heap_guard: false,
+            need_rc_unique_guard: false,
+            need_flat_tag_guard: false,
+            need_bounds_guard: false,
+        )
+    } else {
+        SlpVecStoreGuardPlan(
+            legal: true,
+            need_heap_guard: true,
+            need_rc_unique_guard: true,
+            need_flat_tag_guard: !proven_flat_tag,
+            need_bounds_guard: !elide_bounds,
+        )
+    }
+}
+
+/// Emits a sequential short-circuit guard `if cond { next_blk } else { slow_blk }`.
+local emit_slp_guard_step(f: IrFunc, cond_reg: int) -> IrFunc {
+    (f1, next_blk) = ir_create_block(f);
+    f2 = ir_emit0(f1, "brif", #i8, [cond_reg], next_blk, "slow");
+    ir_seal_block(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Emits all required guards from [plan] before the fast 128-bit vector load.
+local emit_slp_vec_load_guards(
+    f: IrFunc,
+    spec: SlpVecLoadSpec,
+    plan: SlpVecLoadGuardPlan,
+    want_tag: int,
+    arr_tag_reg: int,
+    arr_ptr_reg: int,
+    eff_len_reg: int,
+    idx0_reg: int,
+) -> IrFunc {
+    f1 = if plan.need_heap_guard {
+        (fa, is_hp) = ir_emit1(f, "icmp_imm", #i8, [arr_tag_reg], tag_heap_ptr(), "eq");
+        emit_slp_guard_step(fa, is_hp)
+    } else { f };
+    f2 = if plan.need_flat_tag_guard {
+        (fa, otag) = ir_emit1(f1, "uload8", #i64, [arr_ptr_reg], SLP_MEM_CFG[#tagOff], "");
+        (fb, tok) = ir_emit1(fa, "icmp_imm", #i8, [otag], want_tag, "eq");
+        emit_slp_guard_step(fb, tok)
+    } else { f1 };
+    f3 = if plan.need_eff_len_nonzero_guard {
+        (fa, nz) = ir_emit1(f2, "icmp_imm", #i8, [eff_len_reg], 0, "ne");
+        emit_slp_guard_step(fa, nz)
+    } else { f2 };
+    if plan.need_bounds_guard {
+        (fa, len_r) = if spec.has_hoisted_licm { (f3, eff_len_reg) } else {
+            ir_emit1(f3, "uload32", #i64, [arr_ptr_reg], SLP_MEM_CFG[#lenOff], "")
+        };
+        (fb, in0) = ir_emit1(fa, "icmp", #i8, [idx0_reg, len_r], 0, "ult");
+        (fc, idx1) = ir_emit1(fb, "iadd_imm", #i64, [idx0_reg], 1, "");
+        (fd, in1) = ir_emit1(fc, "icmp", #i8, [idx1, len_r], 0, "ult");
+        (fe, both) = ir_emit1(fd, "band", #i8, [in0, in1], 0, "");
+        emit_slp_guard_step(fe, both)
+    } else { f3 }
+}
+
+/// Emits a 128-bit `FlatF64`/`FlatI64` vector load into [f] enforcing [SlpVecLoadGuardPlan].
+///
+/// Emits a single zero-guard load ONLY when `plan.allow_unchecked_direct`
+/// (`elide_bounds && proven_flat_tag && has_hoisted_licm && has_fast_idx`); otherwise emits every required
+/// `HEAP_PTR`, `obj_tag == Flat*`, `eff_len != 0`, and/or 2-lane bounds guard before the 128-bit vector
+/// `load`.
+emit_slp_vec_load_ir(
+    f: IrFunc,
+    spec: SlpVecLoadSpec,
+    arr_tag_reg: int,
+    arr_ptr_reg: int,
+    eff_len_reg: int,
+    idx0_reg: int,
+) -> #none | #some((IrFunc, int)) {
+    plan = slp_plan_vec_load_guards(spec);
+    match (plan.legal, slp_carrier_vec_ir_type(spec.carrier), slp_carrier_flat_tag(spec.carrier)) {
+        (true, #some(v_ty), #some(want_tag)) -> if plan.allow_unchecked_direct {
+            (f1, off) = ir_emit1(f, "ishl_imm", #i64, [idx0_reg], SLP_MEM_CFG[#elemShift], "");
+            (f2, ptr) = ir_emit1(f1, "iadd", #i64, [arr_ptr_reg, off], 0, "");
+            (f3, vec_r) = ir_emit1(f2, "load", v_ty, [ptr], SLP_MEM_CFG[#dataOff], "");
+            #some((f3, vec_r))
+        } else {
+            (f1, slow_blk) = ir_create_block(f);
+            (f2, merge_blk) = ir_create_block(f1);
+            (f3, merged_vec) = ir_append_block_param(f2, merge_blk, v_ty);
+            f4 = emit_slp_vec_load_guards(
+                f3,
+                spec,
+                plan,
+                want_tag,
+                arr_tag_reg,
+                arr_ptr_reg,
+                eff_len_reg,
+                idx0_reg,
+            );
+            (f5, off) = ir_emit1(f4, "ishl_imm", #i64, [idx0_reg], SLP_MEM_CFG[#elemShift], "");
+            (f6, ptr) = ir_emit1(f5, "iadd", #i64, [arr_ptr_reg, off], 0, "");
+            (f7, fast_v) = ir_emit1(f6, "load", v_ty, [ptr], SLP_MEM_CFG[#dataOff], "");
+            f8 = ir_emit0(f7, "jump", #i64, [fast_v], merge_blk, "");
+            f9 = ir_seal_block(ir_switch_to_block(f8, slow_blk), slow_blk);
+            (f10, slow_v) = ir_emit1(
+                f9,
+                "call",
+                v_ty,
+                [arr_tag_reg, arr_ptr_reg, idx0_reg],
+                0,
+                "zed_jit_vec_load_slow",
+            );
+            f11 = ir_emit0(f10, "jump", #i64, [slow_v], merge_blk, "");
+            f12 = ir_seal_block(ir_switch_to_block(f11, merge_blk), merge_blk);
+            #some((f12, merged_vec))
+        },
+        _ -> #none,
+    }
+}

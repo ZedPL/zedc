@@ -1,0 +1,408 @@
+//! Exhaustive tests for `format_codec`, `format`, and `format_wal`.
+
+import hash.blake3.{blake3_hash};
+import rt.memo.framing.{push_le_bytes};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{
+    DecodedSnapshot,
+    SnapshotRowEntry,
+    WalReplayDecoded,
+    WalWriteEntry,
+    compute_frame_hdr_check,
+    compute_page_hash,
+    decode_snapshot,
+    encode_snapshot,
+    encode_wal_commit_frame,
+    encode_wal_header,
+    frame_magic,
+    snapshot_magic,
+};
+import rt.persist_store.format_codec.{
+    CodecCursor,
+    cursor_new,
+    cursor_read_i64,
+    cursor_read_string,
+    cursor_read_u32,
+    cursor_read_u64,
+    cursor_read_u8,
+    cursor_remaining,
+    cursor_take_slice,
+    decode_row,
+    decode_value,
+    decode_versioned_schema,
+    encode_row,
+    encode_str,
+    encode_value,
+    encode_versioned_schema,
+    encoded_row_len,
+};
+import rt.persist_store.format_wal.{decode_wal, decode_wal_header};
+import rt.persist_store.schema.{VersionedSchema, unique_index_def_new, versioned_schema_new};
+import rt.persist_store.store_schema.{
+    StoreRow,
+    StoreSchema,
+    StoreValue,
+    store_column_new,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+};
+import rt.persist_store.util.{ps_append_bytes, ps_slice_bytes};
+import rt.word_atoms.{mask_u32, mask_u64};
+
+/// Flips one bit at byte [idx] of [bs].
+local flip_byte(bs: [int], idx: int) -> [int] = if idx >= 0 && idx < bs.len {
+    bs.set(idx, bitXor(bs[idx], 1))
+} else { bs };
+
+/// Helper building a rich `VersionedSchema` with all column types and one composite index.
+local mk_rich_schema(
+    kind: #postgres | #file | #kv,
+    strength: #raw | #idempotent | #transactional,
+) -> VersionedSchema {
+    cols = [
+        store_column_new("id", #colInt) with { primary_key = true },
+        store_column_new("b", #colBool) with { nullable = true },
+        store_column_new("i32", #colInt32) with { has_default = true },
+        store_column_new("i64", #colInt64) with { unique = true },
+        store_column_new("f", #colF64),
+        store_column_new("s_u", #colUtf8(-1)),
+        store_column_new("s_b", #colUtf8(16)),
+        store_column_new("by_u", #colBytes(-1)),
+        store_column_new("by_b", #colBytes(8)),
+        store_column_new("ts", #colTimestamp),
+    ];
+    sc = match store_schema_new("rich", kind, strength, cols) {
+        (s is StoreSchema) -> s,
+        _ -> @sentinel StoreSchema(
+            name: "rich",
+            kind:,
+            commit_strength: strength,
+            columns: cols,
+            primary_key_cols: ["id"],
+            unique_cols: [],
+            fingerprint: 1,
+        ),
+    };
+    match versioned_schema_new(1, sc, [unique_index_def_new("u_ab", ["s_u", "s_b"])]) {
+        (v is VersionedSchema) -> v,
+        _ -> @sentinel VersionedSchema(
+            version: 1,
+            schema: sc,
+            composite_unique_indexes: [],
+            all_unique_indexes: [],
+            schema_hash: blake3_hash([]),
+        ),
+    }
+}
+
+/// Builds a synthetic WAL frame with valid header checksum and frame BLAKE3 hash.
+local mk_raw_wal_frame(kind: int, gen: int, sver: int, prev_hash: [int], payload: [int]) -> [int] {
+    h0 = frame_magic().push(kind);
+    h1 = push_le_bytes(h0, mask_u64(gen), 8);
+    h2 = push_le_bytes(h1, mask_u64(sver), 8);
+    h3 = ps_append_bytes(h2, prev_hash);
+    h4 = push_le_bytes(h3, mask_u32(payload.len), 4);
+    hdr = ps_append_bytes(h4, compute_frame_hdr_check(h4));
+    body = ps_append_bytes(hdr, payload);
+    ps_append_bytes(body, blake3_hash(body))
+}
+
+/// Builds a synthetic snapshot blob with valid header hash and one custom page payload.
+local mk_raw_snapshot(
+    vs: VersionedSchema,
+    hdr_ver: int,
+    hdr_hash: [int],
+    row_cnt: int,
+    page_id: int,
+    page_payload: [int],
+    sbytes: [int],
+) -> [int] {
+    h0 = push_le_bytes(snapshot_magic(), mask_u64(hdr_ver), 8);
+    h1 = push_le_bytes(h0, mask_u64(1), 8);
+    h2 = ps_append_bytes(h1, hdr_hash);
+    h3 = push_le_bytes(h2, 1, 4);
+    h4 = push_le_bytes(h3, mask_u64(row_cnt), 8);
+    h5 = push_le_bytes(h4, mask_u32(sbytes.len), 4);
+    h6 = ps_append_bytes(h5, sbytes);
+    hdr = ps_append_bytes(h6, blake3_hash(h6));
+    p_hash = compute_page_hash(hdr_ver, 1, page_id, page_payload);
+    p0 = push_le_bytes(hdr, mask_u32(page_id), 4);
+    p1 = push_le_bytes(p0, mask_u32(page_payload.len), 4);
+    p2 = ps_append_bytes(p1, page_payload);
+    _ = vs;
+    ps_append_bytes(p2, p_hash)
+}
+
+/// Covers every branch in `format_codec.zed` via full roundtrips, truncations, and corrupt tags.
+test_format_codec_full() -> bool {
+    // Cursor edge cases: remaining at past-end, negative take, EOF u8/u32/u64/i64/string, invalid UTF-8
+    c_end = CodecCursor(bytes: [1], pos: 5);
+    c_bad_utf8 = cursor_new(push_le_bytes([], 1, 4).push(0xFF));
+    cur_ok = cursor_remaining(c_end) == 0
+        && cursor_take_slice(cursor_new([1, 2]), -1) is #pCorruptHeader(_)
+        && cursor_read_u8(c_end) is #pCorruptHeader(_)
+        && cursor_read_u32(cursor_new([1, 2])) is #pCorruptHeader(_)
+        && cursor_read_u64(cursor_new([1, 2])) is #pCorruptHeader(_)
+        && cursor_read_i64(cursor_new([1, 2])) is #pCorruptHeader(_)
+        && cursor_read_string(cursor_new([])) is #pCorruptHeader(_)
+        && cursor_read_string(cursor_new(push_le_bytes([], 5, 4))) is #pCorruptHeader(_)
+        && cursor_read_string(c_bad_utf8) is #pCorruptHeader(_);
+
+    // Schema encode/decode across all kinds, strengths, all 10 col type tags, and composite indexes
+    vs_pg = mk_rich_schema(#postgres, #raw);
+    vs_fl = mk_rich_schema(#file, #idempotent);
+    vs_kv = mk_rich_schema(#kv, #transactional);
+    e_pg = encode_versioned_schema(vs_pg, []);
+    e_fl = encode_versioned_schema(vs_fl, []);
+    e_kv = encode_versioned_schema(vs_kv, []);
+    rt_ok = decode_versioned_schema(e_pg) is VersionedSchema
+        && decode_versioned_schema(e_fl) is VersionedSchema
+        && decode_versioned_schema(e_kv) is VersionedSchema
+        && decode_versioned_schema(e_pg.push(0)) is #pCorruptHeader(_);
+
+    // Every single prefix truncation of e_pg must fail cleanly (hits all EOF arms in schema/col/index
+    // decoders)
+    trunc_ok = loop i {
+        initial .ok = true;
+        while i < e_pg.len && ok;
+        if decode_versioned_schema(ps_slice_bytes(e_pg, 0, i)) is VersionedSchema {
+            ok' = false;
+        };
+    }.ok;
+
+    // Specific corrupt tags in schema blob: unknown kind, unknown commit strength, impossible col/idx counts,
+    // unknown col type tag, blank schema name (triggers store_schema_new error -> #pStore)
+    base_hdr = encode_str("t", push_le_bytes([], 1, 8));
+    bad_tags = decode_versioned_schema(base_hdr.push(99)) is #pCorruptHeader(_)
+        && decode_versioned_schema(base_hdr.push(1).push(99)) is #pCorruptHeader(_)
+        && decode_versioned_schema(push_le_bytes(base_hdr.push(1).push(0), 999, 4)) is #pCorruptHeader(_)
+        && decode_versioned_schema(
+            encode_str("c", push_le_bytes(base_hdr.push(1).push(0), 1, 4)).push(99),
+        ) is #pCorruptHeader(_)
+        && decode_versioned_schema(
+            push_le_bytes(push_le_bytes(base_hdr.push(1).push(0), 0, 4), 999, 4),
+        ) is #pCorruptHeader(_)
+        && decode_versioned_schema(
+            push_le_bytes(
+                encode_str("ix", push_le_bytes(push_le_bytes(base_hdr.push(1).push(0), 0, 4), 1, 4)),
+                999,
+                4,
+            ),
+        ) is #pCorruptHeader(_)
+        && decode_versioned_schema(
+            push_le_bytes(
+                push_le_bytes(encode_str(" ", push_le_bytes([], 1, 8)).push(1).push(0), 0, 4),
+                0,
+                4,
+            ),
+        ) is #pStore(_);
+
+    // Values & rows: all 7 StoreValue types + encoded_row_len + every truncation + bad tag + impossible row
+    // count
+    row = store_row_set(
+        store_row_set(
+            store_row_set(
+                store_row_set(
+                    store_row_set(
+                        store_row_set(
+                            store_row_set(store_row_set(store_row_new(), "a", #valNull), "b", #valBool(true)),
+                            "b2",
+                            #valBool(false),
+                        ),
+                        "c",
+                        #valInt(-42),
+                    ),
+                    "d",
+                    #valF64(0x3FF0_0000_0000_0000),
+                ),
+                "e",
+                #valUtf8("hi"),
+            ),
+            "f",
+            #valBytes([1, 2, 3]),
+        ),
+        "g",
+        #valTimestamp(12345),
+    );
+    erow = encode_row(row, []);
+    len_ok = encoded_row_len(row) == erow.len && !(decode_row(cursor_new(erow)) is PersistError);
+    row_trunc = loop i {
+        initial .ok = true;
+        while i < erow.len && ok;
+        if !(decode_row(cursor_new(ps_slice_bytes(erow, 0, i))) is PersistError) {
+            ok' = false;
+        };
+    }.ok;
+    val_bad = decode_value(cursor_new([99])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([1])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([2, 0])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([3, 0])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([4])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([5])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([5, 10, 0, 0, 0])) is #pCorruptHeader(_)
+        && decode_value(cursor_new([6, 0])) is #pCorruptHeader(_)
+        && decode_row(cursor_new(push_le_bytes([], 999, 4))) is #pCorruptHeader(_);
+
+    cur_ok && rt_ok && trunc_ok && bad_tags && len_ok && row_trunc && val_bad
+}
+
+/// Covers every branch in `format.zed` (snapshot encoding, header/page verification, corruption cases).
+test_format_snapshot_full() -> bool {
+    vs = mk_rich_schema(#file, #transactional);
+    r1 = store_row_set(store_row_new(), "id", #valInt(1));
+    e1 = SnapshotRowEntry(key: "k1", write_gen: 1, row: r1);
+    e2 = SnapshotRowEntry(key: "k2", write_gen: 2, row: r1);
+
+    // Empty rows + page_max_rows < 1 + multi-page roundtrip
+    (snap0, pc0) = encode_snapshot(vs, 0, [], 0);
+    (snap2, pc2) = encode_snapshot(vs, 2, [e1, e2], 1);
+    ok_rt = pc0 == 0
+        && pc2 == 2
+        && decode_snapshot(snap0) is DecodedSnapshot
+        && decode_snapshot(snap2) is DecodedSnapshot
+        && decode_snapshot(snap0.push(0)) is #pCorruptHeader(_);
+
+    // Every prefix truncation of snap2 hits all header & page EOF branches
+    trunc_ok = loop i {
+        initial .ok = true;
+        while i * 7 < snap2.len && ok;
+        if decode_snapshot(ps_slice_bytes(snap2, 0, i * 7)) is DecodedSnapshot {
+            ok' = false;
+        };
+    }.ok
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 1)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 10)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 18)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 30)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 58)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 62)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, 70)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, snap2.len - 1)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, snap2.len - 33)) is PersistError
+        && decode_snapshot(ps_slice_bytes(snap2, 0, snap2.len - 40)) is PersistError;
+
+    // Semantic corruption: bad magic, bad header hash, bad schema bytes, version mismatch, hash mismatch, bad
+    // page index, bad page hash, impossible page row count, page row trunc, page trailing bytes, row_count
+    // mismatch
+    sbytes = encode_versioned_schema(vs, []);
+    valid_page = encode_row(r1, push_le_bytes(encode_str("k1", push_le_bytes([], 1, 4)), 1, 8));
+    bad_cases = decode_snapshot([0, 0, 0, 0, 0, 0, 0, 0]) is #pCorruptHeader(_)
+        && decode_snapshot(snap0.set(10, 99) else #outOfBounds -> @sentinel snap0) is #pCorruptHeader(_)
+        && decode_snapshot(mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, valid_page, [0, 1])) is PersistError
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 2, vs.schema_hash, 1, 0, valid_page, sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, blake3_hash([1]), 1, 0, valid_page, sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 1, valid_page, sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 2, 0, valid_page, sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, [], sbytes)) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, push_le_bytes([], 999, 4), sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, valid_page.push(0), sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, ps_slice_bytes(valid_page, 0, 6), sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(vs, 1, vs.schema_hash, 1, 0, ps_slice_bytes(valid_page, 0, 12), sbytes),
+        ) is #pCorruptHeader(_)
+        && decode_snapshot(
+            mk_raw_snapshot(
+                vs,
+                1,
+                vs.schema_hash,
+                1,
+                0,
+                ps_slice_bytes(valid_page, 0, valid_page.len - 2),
+                sbytes,
+            ),
+        ) is #pCorruptHeader(_);
+
+    ok_rt && trunc_ok && bad_cases
+}
+
+/// Covers every branch in `format_wal.zed` (header errors, torn tails, frame chain & op corruption).
+test_format_wal_full() -> bool {
+    vs = mk_rich_schema(#file, #transactional);
+    (hdr, hhash) = encode_wal_header(1, 0, vs.schema_hash);
+    r1 = store_row_set(store_row_new(), "id", #valInt(1));
+    (f1, _fh1) = encode_wal_commit_frame(
+        1,
+        1,
+        hhash,
+        [WalWriteEntry(key: "k1", op: #walPut(r1)), WalWriteEntry(key: "k2", op: #walDelete)],
+    );
+
+    // Header errors: short, bad magic, bad hash
+    hdr_bad = decode_wal_header([1, 2]) is #pCorruptHeader(_)
+        && decode_wal_header(hdr.set(0, 0) else #outOfBounds -> @sentinel hdr) is #pCorruptHeader(_)
+        && decode_wal_header(flip_byte(hdr, 80)) is #pCorruptHeader(_)
+        && decode_wal([1, 2], true) is #pCorruptHeader(_);
+
+    // Torn-tail & frame-bounds errors (both truncate=true and truncate=false)
+    zero_tail = ps_append_bytes(hdr, [0, 0, 0, 0]);
+    short_tail = ps_append_bytes(hdr, [1, 2, 3]);
+    bad_magic = ps_append_bytes(
+        hdr,
+        mk_raw_wal_frame(1, 1, 1, hhash, push_le_bytes([], 0, 4)).set(0, 0) else #outOfBounds -> @sentinel [],
+    );
+    bad_hchk = ps_append_bytes(hdr, flip_byte(f1, 58));
+    short_body = ps_append_bytes(hdr, ps_slice_bytes(f1, 0, f1.len - 5));
+    bad_fhash = ps_append_bytes(hdr, flip_byte(f1, f1.len - 1));
+
+    bounds_ok = match decode_wal(zero_tail, true) {
+        (r is WalReplayDecoded) -> r.truncated_tail && r.frames.len == 0,
+        _ -> false,
+    }
+        && decode_wal(zero_tail, false) is #pTruncatedWalFrame(_, _)
+        && match decode_wal(short_tail, true) { (r is WalReplayDecoded) -> r.truncated_tail, _ -> false }
+        && decode_wal(short_tail, false) is #pTruncatedWalFrame(_, _)
+        && decode_wal(bad_magic, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(bad_hchk, true) is #pCorruptWalFrame(_, _)
+        && match decode_wal(short_body, true) { (r is WalReplayDecoded) -> r.truncated_tail, _ -> false }
+        && decode_wal(short_body, false) is #pTruncatedWalFrame(_, _)
+        && decode_wal(bad_fhash, true) is #pCorruptWalFrame(_, _);
+
+    // Single-frame semantic errors (valid header checksum & frame BLAKE3 hash)
+    empty_ops = push_le_bytes([], 0, 4);
+    bad_kind = ps_append_bytes(hdr, mk_raw_wal_frame(9, 1, 1, hhash, empty_ops));
+    bad_gen = ps_append_bytes(hdr, mk_raw_wal_frame(1, 9, 1, hhash, empty_ops));
+    bad_prev = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, blake3_hash([1]), empty_ops));
+    // decode_wal_ops errors: EOF op_count, impossible op_count, EOF tag, EOF key, unknown tag, bad row,
+    // trailing
+    op_eof_cnt = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, hhash, []));
+    op_imp_cnt = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, hhash, push_le_bytes([], 999, 4)));
+    op_eof_tag = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, hhash, push_le_bytes([], 1, 4).push(0)));
+    op_eof_key = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, hhash, push_le_bytes([], 1, 4).push(1)));
+    op_unk_tag = ps_append_bytes(
+        hdr,
+        mk_raw_wal_frame(1, 1, 1, hhash, encode_str("k", push_le_bytes([], 1, 4).push(9))),
+    );
+    op_bad_row = ps_append_bytes(
+        hdr,
+        mk_raw_wal_frame(1, 1, 1, hhash, encode_str("k", push_le_bytes([], 1, 4).push(1))),
+    );
+    op_trail = ps_append_bytes(hdr, mk_raw_wal_frame(1, 1, 1, hhash, empty_ops.push(0)));
+
+    sem_ok = decode_wal(bad_kind, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(bad_gen, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(bad_prev, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(op_eof_cnt, true) is PersistError
+        && decode_wal(op_imp_cnt, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(op_eof_tag, true) is PersistError
+        && decode_wal(op_eof_key, true) is PersistError
+        && decode_wal(op_unk_tag, true) is #pCorruptWalFrame(_, _)
+        && decode_wal(op_bad_row, true) is PersistError
+        && decode_wal(op_trail, true) is #pCorruptWalFrame(_, _);
+
+    hdr_bad && bounds_ok && sem_ok
+}

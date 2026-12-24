@@ -1,0 +1,413 @@
+//! End-to-end tests for Rattle #10 three-tier unified-ABI pure-Zed x86-64 codegen (`tier_config`,
+//! `scratch_arena`, and `tier_dispatch`).
+//!
+//! Pure module (`PortCaps = []`). Verifies all 3 tiers (`#baseline`, `#quick`, `#o3`) emit valid
+//! ABI-compatible certified machine code, automatic `#o3`/`#quick` -> `#baseline` fallback on fuel
+//! exhaustion, `check_alloc` failure, lowering overflow, and `mop_verify` failure, generation-indexed scratch
+//! reuse across 120 resets + wraparound, and fail-closed negative controls.
+
+import encode.{encode_inst};
+import inst.{OP, REG, X64Inst, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK};
+import lower.{UnitImage};
+import pipeline.{build_scaling_cfg};
+import regalloc.{regalloc_fn};
+import tier_codegen.scratch_arena.{
+    WorkerScratch,
+    scratch_get,
+    scratch_new,
+    scratch_new_with_max_gen,
+    scratch_reset_gen,
+    scratch_set,
+    scratch_touched_count,
+};
+import tier_codegen.tier_config.{
+    CodegenTier,
+    FallbackReason,
+    mk_telemetry,
+    tier_abi_compatible,
+    tier_exceeds_fuel,
+    tier_preset,
+    tier_preset_abi_valid,
+    tier_preset_with_fuel,
+};
+import tier_codegen.tier_dispatch.{
+    TierCompileError,
+    TierCompileResult,
+    compile_baseline_pipeline,
+    compile_function_preset,
+    compile_function_tier,
+    compile_with_candidate_plan,
+    verify_tier_unit_or_fallback,
+};
+import x64_abi_consts.{ABI};
+
+/// Test fixture constants for fuel caps, scratch stress runs, and invalid-frame/opcode triggers.
+local TC_K = {
+    #scale_blocks -> 6,
+    #tiny_fuel -> 2,
+    #scratch_cap -> 16,
+    #reset_iters -> 120,
+    #wrap_cap -> 4,
+    #wrap_max_gen -> 3,
+    #huge_sub_rsp -> 4294967296,
+    #bad_sub_rsp -> 7,
+    #bad_opcode -> 255,
+    #nop_opcode -> 144,
+    #rcx_secret_mask -> 2,
+};
+
+/// Encodes a sequence of canonical `X64Inst` instructions into raw machine-code bytes.
+local enc_seq(xs: [X64Inst]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < xs.len;
+    out' = match encode_inst(xs[i]) { #invalidInst -> out, bs -> out.concat(bs) };
+}.out;
+
+/// Builds a valid `@cryptosafe` branchless `select` + `wipe` function for cross-tier verification.
+local mk_ct_ok_fn() -> IrFunc = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [6],
+    ops: [IR[#param], IR[#param], IR[#param], IR[#select], IR[#wipe], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 0, 0, 3],
+    a1: [0, 0, 0, 1, 0, 0],
+    a2: [0, 0, 0, 2, 0, 0],
+    imm: [0, 1, 2, 0, 0, 0],
+    secret: [1, 1, 1, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a malformed `IrFunc` whose block table fails `ir_build_block_map`.
+local mk_bad_blocks_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 0,
+    block_start: [],
+    block_len: [],
+    ops: [],
+    types: [],
+    a0: [],
+    a1: [],
+    a2: [],
+    imm: [],
+    secret: [],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds an `IrFunc` with valid block layout but an out-of-range SSA operand failing `ir_validate`.
+local mk_bad_ssa_fn() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [2],
+    ops: [IR[#const_i64], IR[#ret]],
+    types: [TY[#i64], TY[#i64]],
+    a0: [0, 99],
+    a1: [0, 0],
+    a2: [0, 0],
+    imm: [7, 0],
+    secret: [0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a `@cryptosafe` `IrFunc` branching on a `#secret` param, failing `ir_validate` with
+/// `#cryptoViolation`.
+local mk_bad_ct_fn() -> IrFunc = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V4_PLUS_MASK,
+    num_blocks: 2,
+    block_start: [0, 2],
+    block_len: [2, 2],
+    ops: [IR[#param], IR[#br_if], IR[#const_i64], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 2],
+    a1: [0, 1, 0, 0],
+    a2: [0, 1, 0, 0],
+    imm: [0, 0, 42, 0],
+    secret: [1, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a synthetic `UnitImage` from raw machine bytes for `verify_tier_unit_or_fallback` tests.
+local mk_raw_unit(code: [int], host_features: int, cryptosafe: bool) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe:,
+    host_features:,
+);
+
+/// Verifies [res] succeeded with expected telemetry fields and non-empty certified machine code.
+local check_ok_result(
+    res: TierCompileResult | TierCompileError,
+    req: CodegenTier,
+    used: CodegenTier,
+    fell_back: bool,
+    reason: FallbackReason,
+    expect_alloc_chk: bool,
+) -> bool = match res {
+    (#invalidIr | #cryptoViolation | #decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+    r -> r.telemetry.tier_requested == req
+        && r.telemetry.tier_used == used
+        && r.telemetry.fell_back == fell_back
+        && r.telemetry.fallback_reason == reason
+        && r.telemetry.bytes_emitted > 0
+        && r.telemetry.bytes_emitted == r.certified.unit.code.len
+        && r.telemetry.frame_depth == r.certified.report.frame_depth
+        && r.alloc_checked == expect_alloc_chk
+        && (if expect_alloc_chk then r.checked_insts > 0 else r.checked_insts == 0),
+};
+
+/// Unwraps a successful `TierCompileResult` scratch or falls back to [fallback] on unexpected error.
+local take_scratch(
+    res: TierCompileResult | TierCompileError,
+    fallback: WorkerScratch,
+) -> WorkerScratch = match res {
+    (#invalidIr
+    | #cryptoViolation
+    | #decodeError
+    | #isaViolation
+    | #meetsViolation
+    | #ctViolation) -> fallback,
+    r -> r.scratch,
+};
+
+/// Tests `tier_config` presets, unified ABI compatibility checks, fuel caps, and telemetry construction.
+test_tier_config_presets_and_abi() -> bool {
+    pb = tier_preset(#baseline);
+    pq = tier_preset(#quick);
+    po = tier_preset(#o3);
+    valid_all = tier_preset_abi_valid(pb) && tier_preset_abi_valid(pq) && tier_preset_abi_valid(po);
+    compat_all = tier_abi_compatible(pb, pq) && tier_abi_compatible(pq, po) && tier_abi_compatible(pb, po);
+    bad_cal = !tier_preset_abi_valid(po with { max_callee_gprs = -1 })
+        && !tier_preset_abi_valid(po with { max_callee_gprs = ABI[#ra_max_callee_gprs] + 1 });
+    bad_clr = !tier_preset_abi_valid(po with { max_caller_gprs = -1 })
+        && !tier_preset_abi_valid(po with { max_caller_gprs = ABI[#ra_max_caller_gprs] + 1 });
+    bad_xmm = !tier_preset_abi_valid(po with { max_xmms = -1 })
+        && !tier_preset_abi_valid(po with { max_xmms = ABI[#ra_max_xmms] + 1 });
+    bad_abi = !tier_preset_abi_valid(po with { opt_fuel = -1 })
+        && !tier_preset_abi_valid(po with { stack_align_bytes = 8 })
+        && !tier_preset_abi_valid(po with { sysv_gpr_arg_max = 4 })
+        && !tier_preset_abi_valid(po with { sysv_xmm_arg_max = 4 })
+        && !tier_abi_compatible(pb, po with { stack_align_bytes = 8 });
+    pf_pos = tier_preset_with_fuel(#o3, 10);
+    pf_neg = tier_preset_with_fuel(#o3, -5);
+    fuel_ok = pf_pos.opt_fuel == 10
+        && pf_neg.opt_fuel == 0
+        && !tier_exceeds_fuel(pb, 9999)
+        && !tier_exceeds_fuel(pf_neg, 9999)
+        && !tier_exceeds_fuel(pf_pos, 10)
+        && tier_exceeds_fuel(pf_pos, 11);
+    t_ok = mk_telemetry(#o3, #o3, #none, 64, 16);
+    t_fb = mk_telemetry(#o3, #baseline, #fuelExhausted, 80, 16);
+    t_rsn = mk_telemetry(#baseline, #baseline, #checkAllocFailed, 32, 0);
+    tel_ok = !t_ok.fell_back && t_fb.fell_back && t_rsn.fell_back;
+    valid_all && compat_all && bad_cal && bad_clr && bad_xmm && bad_abi && fuel_ok && tel_ok
+}
+
+/// Tests `WorkerScratch` bounds, overwrite idempotence, 120 generation resets, and wraparound clearing.
+test_scratch_arena_resets_and_wraparound() -> bool {
+    s_min = scratch_new(0);
+    s0 = scratch_new(TC_K[#scratch_cap]);
+    oob_get = scratch_get(s0, -1) is #outOfBounds
+        && scratch_get(s0, TC_K[#scratch_cap]) is #outOfBounds
+        && scratch_get(s0, 0) is #unset;
+    oob_set = scratch_set(s0, -1, 1) is #outOfBounds
+        && scratch_set(s0, TC_K[#scratch_cap], 1) is #outOfBounds;
+    s1 = scratch_set(s0, 3, 42) else #outOfBounds -> @sentinel s0;
+    s2 = scratch_set(s1, 3, 99) else #outOfBounds -> @sentinel s1;
+    write_ok = s_min.vals.len == 1
+        && scratch_touched_count(s1) == 1
+        && scratch_touched_count(s2) == 1
+        && match scratch_get(s2, 3) { (#unset | #outOfBounds) -> false, v -> v == 99 };
+    stress = loop i {
+        initial .st = s2;
+        initial .ok = true;
+        while i < TC_K[#reset_iters] && ok;
+        st1 = scratch_reset_gen(st);
+        cleared = scratch_get(st1, 3) is #unset;
+        st2 = scratch_set(st1, 3, i * 7 + 1) else #outOfBounds -> @sentinel st1;
+        read_ok = match scratch_get(st2, 3) { (#unset | #outOfBounds) -> false, v -> v == i * 7 + 1 };
+        ok' = cleared && read_ok && scratch_touched_count(st2) == 1;
+        st' = st2;
+    };
+    stress_ok = stress.ok && stress.st.resets == TC_K[#reset_iters] && stress.st.wraps == 0;
+    w_clamp = scratch_new_with_max_gen(0, 0);
+    w0 = scratch_new_with_max_gen(TC_K[#wrap_cap], TC_K[#wrap_max_gen]);
+    w1 = scratch_set(w0, 1, 777) else #outOfBounds -> @sentinel w0;
+    w2 = scratch_reset_gen(w1);
+    w3 = scratch_reset_gen(w2);
+    w4 = scratch_reset_gen(w3);
+    wrap_ok = w_clamp.vals.len == 1
+        && w_clamp.max_gen == 1
+        && w4.cur_gen == 1
+        && w4.wraps == 1
+        && w4.resets == 3
+        && scratch_touched_count(w4) == 0
+        && scratch_get(w4, 1) is #unset;
+    oob_get && oob_set && write_ok && stress_ok && wrap_ok
+}
+
+/// Tests all 3 tiers (`#baseline`, `#quick`, `#o3`) emit valid ABI-compatible code and share scratch.
+test_three_tier_compilation_and_pipeline_parity() -> bool {
+    fn = build_scaling_cfg(TC_K[#scale_blocks]);
+    s0 = scratch_new(TC_K[#scratch_cap]);
+    r_base = compile_function_tier(fn, #baseline, 0, 0, s0);
+    s1 = take_scratch(r_base, s0);
+    r_quick = compile_function_tier(fn, #quick, 0, 0, s1);
+    s2 = take_scratch(r_quick, s1);
+    r_o3 = compile_function_tier(fn, #o3, 0, 0, s2);
+    s3 = take_scratch(r_o3, s2);
+    tiers_ok = check_ok_result(r_base, #baseline, #baseline, false, #none, false)
+        && check_ok_result(r_quick, #quick, #quick, false, #none, true)
+        && check_ok_result(r_o3, #o3, #o3, false, #none, true)
+        && s3.resets == 3
+        && scratch_touched_count(s3) == 2
+        && match scratch_get(s3, 0) { (#unset | #outOfBounds) -> false, v -> v == fn.ops.len };
+    ct_fn = mk_ct_ok_fn();
+    r_ct = compile_function_tier(ct_fn, #o3, ABI[#ct_secret_3arg_mask], 0, scratch_new(1));
+    ct_ok = check_ok_result(r_ct, #o3, #o3, false, #none, true);
+    pipe_ok = match compile_baseline_pipeline(fn, 0, 0) {
+        (#invalidIr
+        | #cryptoViolation
+        | #decodeError
+        | #isaViolation
+        | #meetsViolation
+        | #ctViolation) -> false,
+        cert -> cert.unit.code.len > 0 && cert.report.inst_count > 0,
+    };
+    tiers_ok && ct_ok && pipe_ok
+}
+
+/// Tests automatic `#o3`/`#quick` -> `#baseline` fallback on fuel exhaustion, `check_alloc` failure, lowering
+/// frame overflow, and `mop_verify` failure.
+test_certified_fallbacks_all_reasons() -> bool {
+    fn = build_scaling_cfg(TC_K[#scale_blocks]);
+    s0 = scratch_new(TC_K[#scratch_cap]);
+    r_fuel_o3 = compile_function_preset(fn, tier_preset_with_fuel(#o3, TC_K[#tiny_fuel]), 0, 0, s0);
+    fuel_o3_ok = check_ok_result(r_fuel_o3, #o3, #baseline, true, #fuelExhausted, false);
+    match ir_build_block_map(fn) {
+        #invalidIr -> false,
+        vblk -> {
+            po = tier_preset(#o3);
+            good_ra = regalloc_fn(fn, vblk, po.max_callee_gprs, po.max_caller_gprs, po.max_xmms);
+            r_fuel_cand = compile_with_candidate_plan(
+                fn,
+                tier_preset_with_fuel(#quick, TC_K[#tiny_fuel]),
+                good_ra,
+                0,
+                0,
+                s0,
+            );
+            fuel_cand_ok = check_ok_result(r_fuel_cand, #quick, #baseline, true, #fuelExhausted, false);
+            bad_ra = good_ra with { sub_rsp = TC_K[#bad_sub_rsp] };
+            r_chk = compile_with_candidate_plan(fn, po, bad_ra, 0, 0, s0);
+            chk_ok = check_ok_result(r_chk, #o3, #baseline, true, #checkAllocFailed, false);
+            huge_ra = good_ra with { sub_rsp = TC_K[#huge_sub_rsp] };
+            r_low_fb = compile_with_candidate_plan(fn, po, huge_ra, 0, 0, s0);
+            low_fb_ok = check_ok_result(r_low_fb, #o3, #baseline, true, #loweringFailed, false);
+            r_low_base = compile_with_candidate_plan(fn, tier_preset(#baseline), huge_ra, 0, 0, s0);
+            low_base_ok = r_low_base is #invalidIr;
+            bad_unit = mk_raw_unit([TC_K[#bad_opcode]], TIER_BASELINE_MASK, false);
+            r_mop_fb = verify_tier_unit_or_fallback(fn, vblk, po, bad_unit, true, fn.ops.len, 0, 0, s0);
+            mop_fb_ok = check_ok_result(r_mop_fb, #o3, #baseline, true, #mopVerifyFailed, false);
+            fuel_o3_ok && fuel_cand_ok && chk_ok && low_fb_ok && low_base_ok && mop_fb_ok
+        },
+    }
+}
+
+/// Tests fail-closed negative controls: malformed IR, invalid SSA, `@cryptosafe` violation, and non-fallback
+/// `#baseline` `mop_verify` errors (`#decodeError`, `#isaViolation`, `#meetsViolation`, `#ctViolation`).
+test_negative_controls_and_fail_closed_verify() -> bool {
+    s0 = scratch_new(TC_K[#scratch_cap]);
+    po = tier_preset(#o3);
+    pb = tier_preset(#baseline);
+    empty_ra = RegAllocPlan(
+        vreg_reg: [],
+        vreg_spill: [],
+        callee_regs: [],
+        callee_count: 0,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: 0,
+    );
+    bad_blk = mk_bad_blocks_fn();
+    bad_ssa = mk_bad_ssa_fn();
+    bad_ct = mk_bad_ct_fn();
+    ir_neg = compile_function_tier(bad_blk, #o3, 0, 0, s0) is #invalidIr
+        && compile_function_tier(bad_ssa, #o3, 0, 0, s0) is #invalidIr
+        && compile_function_tier(bad_ct, #o3, 0, 0, s0) is #cryptoViolation
+        && compile_with_candidate_plan(bad_blk, po, empty_ra, 0, 0, s0) is #invalidIr
+        && compile_with_candidate_plan(bad_ssa, po, empty_ra, 0, 0, s0) is #invalidIr
+        && compile_with_candidate_plan(bad_ct, po, empty_ra, 0, 0, s0) is #cryptoViolation;
+    fn = build_scaling_cfg(TC_K[#scale_blocks]);
+    match ir_build_block_map(fn) {
+        #invalidIr -> false,
+        vblk -> {
+            u_dec = mk_raw_unit([TC_K[#bad_opcode]], TIER_BASELINE_MASK, false);
+            u_isa = mk_raw_unit(
+                enc_seq([inst_rr(OP[#popcnt], REG[#rax], REG[#rax]), inst_zero(OP[#ret])]),
+                0,
+                false,
+            );
+            u_meets = mk_raw_unit([TC_K[#nop_opcode]], TIER_BASELINE_MASK, false);
+            u_ct = mk_raw_unit(
+                enc_seq([mk_inst(OP[#shl_cl], REG[#rax], 0, 0, 0, 0, 0, 0), inst_zero(OP[#ret])]),
+                TIER_V3_PLUS_MASK,
+                true,
+            );
+            v_dec = verify_tier_unit_or_fallback(fn, vblk, pb, u_dec, false, 0, 0, 0, s0) is #decodeError;
+            v_isa = verify_tier_unit_or_fallback(fn, vblk, pb, u_isa, false, 0, 0, 0, s0) is #isaViolation;
+            v_meets = verify_tier_unit_or_fallback(
+                fn,
+                vblk,
+                pb,
+                u_meets,
+                false,
+                0,
+                0,
+                0,
+                s0,
+            ) is #meetsViolation;
+            v_ct = verify_tier_unit_or_fallback(
+                fn,
+                vblk,
+                pb,
+                u_ct,
+                false,
+                0,
+                TC_K[#rcx_secret_mask],
+                0,
+                s0,
+            ) is #ctViolation;
+            ir_neg && v_dec && v_isa && v_meets && v_ct
+        },
+    }
+}
+
+/// Runs all Rattle #10 three-tier codegen end-to-end tests, returning `1` iff every check passes.
+main() -> int = if test_tier_config_presets_and_abi()
+    && test_scratch_arena_resets_and_wraparound()
+    && test_three_tier_compilation_and_pipeline_parity()
+    && test_certified_fallbacks_all_reasons()
+    && test_negative_controls_and_fail_closed_verify() then 1 else 0;

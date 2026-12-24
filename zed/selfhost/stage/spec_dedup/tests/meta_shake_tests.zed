@@ -1,0 +1,437 @@
+//! Unit tests for `stage.spec_dedup.meta` and `stage.spec_dedup.shake` (`>= 95%` branch coverage).
+
+import hash.digest.{digest_from_bytes, digest_zero};
+import intern.interner.{SymId, interner_intern, interner_new};
+import resolve.model.{DefId};
+import span.types.{BytePos, span_synthetic};
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
+import stage.p2_core.limits.{StageLimits};
+import stage.residual.{ResidualZir, plan_and_verify_rc};
+import stage.spec_dedup.{
+    CanonicalSpecHash,
+    DeduplicatedSpecUnit,
+    SpecDedupEntry,
+    deduplicated_spec_unit_empty,
+    spec_dedup_table_new,
+};
+import stage.spec_dedup.meta.{
+    callsite_index_key,
+    dedup_budget_charge_bytes,
+    dedup_budget_charge_step,
+    dedup_budget_new,
+    dedup_node_mem_bytes,
+    index_src_metadata,
+    remap_and_attach_keypath,
+    scan_decl_meta,
+};
+import stage.spec_dedup.shake.{
+    collect_canonical_to_func,
+    remap_dedup_unit_funcs_p2,
+    shake_deduplicated_residual_p2,
+};
+import stage.tree_shake.{identity_tree_shake_stats};
+import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_type, arena_new};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.decl_item.{DeclAnnotated, DeclFunction, DeclTypeAlias};
+import syntax.ast.expr.{ExprAnnotated, ExprWithFacet};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ty_pat.{TypeFacet};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    builder_attach_keypath,
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_push_remap_unchecked,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_return};
+import zir.error.{ZirError};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.keypath.{KeyPath, OriginDescriptor, ValueKeyPath};
+import zir.rc_model.{module_rc_plan_empty};
+import zir.remap.{NodeRemapInfo};
+
+/// Safe integer element lookup.
+local gi(xs: [int], i: int) -> int = get_int(xs, i, 0);
+
+/// Unwraps `builder_begin_function` result with sentinel fallback.
+local u_fn(b: ModuleBuilder, r: (ModuleBuilder, int, int, [int]) | #err(ZirError)) -> (
+    ModuleBuilder,
+    int,
+    int,
+    [int],
+) = r else #err(_) -> @sentinel ((b, 0, 0, []));
+
+/// Unwraps single-output emit result with sentinel fallback.
+local u_out(b: ModuleBuilder, r: (ModuleBuilder, int, int) | #err(ZirError)) -> (ModuleBuilder, int, int) = r
+    else #err(_) -> @sentinel ((b, 0, 0));
+
+/// Unwraps `builder_emit_return` result with sentinel fallback.
+local u_ret(b: ModuleBuilder, r: (ModuleBuilder, int) | #err(ZirError)) -> (ModuleBuilder, int) = r
+    else #err(_) -> @sentinel ((b, 0));
+
+/// Unwraps `ModuleBuilder` update result with sentinel fallback.
+local u_mod(b: ModuleBuilder, r: ModuleBuilder | #err(ZirError)) -> ModuleBuilder = r
+    else #err(_) -> @sentinel b;
+
+/// Tests `dedup_node_mem_bytes`, `dedup_budget_*`, and `callsite_index_key`.
+test_meta_budget_and_keys() -> bool {
+    b0 = dedup_budget_new(StageLimits(work_limit: 1, mem_limit_bytes: 64));
+    ok_step = match dedup_budget_charge_step(b0) {
+        #ok(b1) -> match dedup_budget_charge_step(b1) { #err(#workLimitExceeded(1)) -> true, _ -> false },
+        #err(_) -> false,
+    };
+    ok_mem = match dedup_budget_charge_bytes(b0, 48) {
+        #ok(b1) -> match dedup_budget_charge_bytes(b1, 32) {
+            #err(#memoryLimitExceeded(64)) -> true,
+            _ -> false,
+        },
+        #err(_) -> false,
+    };
+    sp = span_synthetic() with { start = BytePos(raw: 12) };
+    key = callsite_index_key(-1, sp, 3);
+    dedup_node_mem_bytes() == 48 && ok_step && ok_mem && key == "-1:12:3"
+}
+
+/// Tests `scan_decl_meta`, `unwrap_meta_annots`, and `expr_has_cryptosafe_facet` across all branches.
+test_meta_scan_decl_meta_all() -> bool {
+    sp = span_synthetic();
+    (it1, s_cs) = interner_intern(interner_new(), "cryptosafe");
+    (it2, s_san) = interner_intern(it1, "sanitizer");
+    (it3, s_other) = interner_intern(it2, "inline");
+    (it4, s_sec) = interner_intern(it3, "secret");
+    (it5, s_fn) = interner_intern(it4, "f");
+    s_bad = SymId(raw: 9999);
+
+    a0 = arena_new();
+    (a1, t_plain) = arena_alloc_type(a0, #infer, sp);
+    (a2, t_sec) = arena_alloc_type(a1, #infer, sp);
+    a3 = a2 with { type_facets = a2.type_facets.set(t_sec, [TypeFacet(facet: s_sec, args: [], span: sp)]) };
+    (a4, e_lit) = arena_alloc_expr(a3, #bool(true), sp);
+    // Expr with #withFacet: unknown sym, non-cs sym, and "cryptosafe" sym
+    (a5, e_wf_bad) = arena_alloc_expr(a4, #withFacet(ExprWithFacet(base: e_lit, facet: s_bad, args: [])), sp);
+    (a6, e_wf_oth) = arena_alloc_expr(
+        a5,
+        #withFacet(ExprWithFacet(base: e_wf_bad, facet: s_other, args: [])),
+        sp,
+    );
+    (a7, e_wf_cs) = arena_alloc_expr(
+        a6,
+        #withFacet(ExprWithFacet(base: e_wf_oth, facet: s_cs, args: [])),
+        sp,
+    );
+    // Expr with #annotated: unknown sym, non-cs sym, and "cryptosafe" sym
+    ann_bad = Annot(name: s_bad, args: [], has_parens: false, span: sp);
+    ann_oth = Annot(name: s_other, args: [], has_parens: false, span: sp);
+    ann_cs = Annot(name: s_cs, args: [], has_parens: false, span: sp);
+    ann_san = Annot(name: s_san, args: [], has_parens: false, span: sp);
+    (a8, e_an_no) = arena_alloc_expr(
+        a7,
+        #annotated(ExprAnnotated(annots: [ann_bad, ann_oth], expr: e_lit)),
+        sp,
+    );
+    (a9, e_an_cs) = arena_alloc_expr(
+        a8,
+        #annotated(ExprAnnotated(annots: [ann_oth, ann_cs], expr: e_lit)),
+        sp,
+    );
+
+    // Decl 1: @cryptosafe @sanitizer @inline fn(a, b: plain, c: secret)
+    p_none = Param(name: s_fn, ty: #none, default: #none, span: sp);
+    p_plain = Param(name: s_fn, ty: t_plain, default: #none, span: sp);
+    p_sec = Param(name: s_fn, ty: t_sec, default: #none, span: sp);
+    (a10, d_f1) = arena_alloc_decl(
+        a9,
+        #function(
+            DeclFunction(
+                is_local: false,
+                name: s_fn,
+                params: [p_none, p_plain, p_sec],
+                ret_ty: #none,
+                body: e_lit,
+                tests: [],
+            ),
+        ),
+        sp,
+    );
+    (a11, d_f1_a) = arena_alloc_decl(
+        a10,
+        #annotated(DeclAnnotated(annots: [ann_cs, ann_san, ann_oth], decl: d_f1)),
+        sp,
+    );
+    // Decl 2: plain fn with #withFacet("cryptosafe") in body
+    (a12, d_f2) = arena_alloc_decl(
+        a11,
+        #function(
+            DeclFunction(
+                is_local: false,
+                name: s_fn,
+                params: [p_plain],
+                ret_ty: #none,
+                body: e_wf_cs,
+                tests: [],
+            ),
+        ),
+        sp,
+    );
+    // Decl 3: plain fn with #annotated("cryptosafe") in body
+    (a13, d_f3) = arena_alloc_decl(
+        a12,
+        #function(
+            DeclFunction(is_local: false, name: s_fn, params: [], ret_ty: #none, body: e_an_cs, tests: []),
+        ),
+        sp,
+    );
+    // Decl 4: plain fn with non-cryptosafe #annotated body
+    (a14, d_f4) = arena_alloc_decl(
+        a13,
+        #function(
+            DeclFunction(is_local: false, name: s_fn, params: [], ret_ty: #none, body: e_an_no, tests: []),
+        ),
+        sp,
+    );
+    // Decl 5: non-function decl (type alias) + Decl 6: unresolved decl
+    (a15, d_ta) = arena_alloc_decl(
+        a14,
+        #typeAlias(DeclTypeAlias(is_local: false, name: s_fn, type_params: [], ty: t_plain)),
+        sp,
+    );
+    (a16, d_unres) = arena_alloc_decl(
+        a15,
+        #typeAlias(DeclTypeAlias(is_local: false, name: s_fn, type_params: [], ty: t_plain)),
+        sp,
+    );
+
+    res = stage_resolved_view_empty() with {
+        decl_defs = Map()
+            .set(d_f1, DefId(raw: 1))
+            .set(d_f2, DefId(raw: 2))
+            .set(d_f3, DefId(raw: 3))
+            .set(d_f4, DefId(raw: 4))
+            .set(d_ta, DefId(raw: 5)),
+    };
+    dm = scan_decl_meta(a16, [d_f1_a, d_f2, d_f3, d_f4, d_ta, d_unres], res, it5);
+    dm.cryptosafe_defs.contains(1)
+        && dm.sanitizer_defs.contains(1)
+        && dm.secret_params.contains(1)
+        && dm.cryptosafe_defs.contains(2)
+        && dm.cryptosafe_defs.contains(3)
+        && !dm.cryptosafe_defs.contains(4)
+        && !dm.cryptosafe_defs.contains(5)
+}
+
+/// Tests `index_src_metadata` and `remap_and_attach_keypath` across every branch.
+test_meta_index_and_remap_keypath() -> bool {
+    sp = span_synthetic();
+    (_it1, s_f) = interner_intern(interner_new(), "f");
+    fi = edge_fact_typed(#int);
+    b0 = builder_new();
+    (b1, _fid, rid, ps) = u_fn(
+        b0,
+        builder_begin_function(b0, s_f, [param_spec_new(fi), param_spec_new(fi)], true, sp),
+    );
+    (b2, nid, v1) = u_out(b1, builder_emit_prim(b1, rid, #add, [gi(ps, 0), gi(ps, 1)], fi, sp));
+    (b3, _) = u_ret(b2, builder_emit_return(b2, rid, [v1], sp));
+    b4 = u_mod(b3, builder_set_region_results(b3, rid, [v1]));
+    b5 = u_mod(
+        b4,
+        builder_push_remap_unchecked(
+            b4,
+            NodeRemapInfo(
+                node: nid,
+                op: #group,
+                lineage: #root,
+                empty_level_policy: #dropExplicit,
+                may_collide: false,
+                cert: #none,
+            ),
+        ),
+    );
+    kp_a = ValueKeyPath(
+        value: v1,
+        source: #some(gi(ps, 0)),
+        transform: #preserve,
+        keypath: KeyPath(steps: [#rank(0), #dynamicKey(gi(ps, 1))]),
+        origin: OriginDescriptor(span: sp, label: #none),
+    );
+    kp_b = ValueKeyPath(
+        value: gi(ps, 0),
+        source: #none,
+        transform: #root,
+        keypath: KeyPath(steps: []),
+        origin: OriginDescriptor(span: sp, label: #none),
+    );
+    b6 = u_mod(b5, builder_attach_keypath(b5, kp_a));
+    b7 = u_mod(b6, builder_attach_keypath(b6, kp_b));
+    m0 = builder_finish(b7);
+    // Add an OOB keypath entry directly onto m0 to exercise the `#outOfBounds` branch in `index_src_metadata`
+    kp_oob = kp_b with { value = 999 };
+    m1 = m0 with { keypaths = m0.keypaths.push(kp_oob) };
+    (rm, km) = index_src_metadata(m1);
+    ok_idx = rm.contains(nid) && km.contains(rid);
+
+    // Exercise all `remap_and_attach_keypath` branches on a fresh builder `b_dst`
+    bd0 = builder_new();
+    (bd1, _, rd, psd) = u_fn(
+        bd0,
+        builder_begin_function(bd0, s_f, [param_spec_new(fi), param_spec_new(fi)], true, sp),
+    );
+    (bd2, _, vd1) = u_out(bd1, builder_emit_prim(bd1, rd, #add, [gi(psd, 0), gi(psd, 1)], fi, sp));
+    // 1. new_vid < 0 -> skip
+    ok1 = match remap_and_attach_keypath(bd2, kp_a, Map(), _v -> -1) { #ok(_) -> true, #err(_) -> false };
+    // 2. seen.contains(new_vid) -> skip
+    ok2 = match remap_and_attach_keypath(bd2, kp_a, Map().set(vd1, true), _v -> vd1) {
+        #ok(_) -> true,
+        #err(_) -> false,
+    };
+    // 3. source = #some(sv) where ms < 0 -> !src_ok
+    ok3 = match remap_and_attach_keypath(bd2, kp_a, Map(), v -> if v == v1 then vd1 else -1) {
+        #ok((_, s)) -> s.contains(vd1),
+        #err(_) -> false,
+    };
+    // 4. source = #some(sv) where ms == new_vid -> #root, and dynamicKey mv == new_vid -> !st.ok
+    ok4 = match remap_and_attach_keypath(bd2, kp_a, Map(), _v -> vd1) {
+        #ok((_, s)) -> s.contains(vd1),
+        #err(_) -> false,
+    };
+    // 5. valid source + valid dynamicKey + non-dynamic #rank(0)
+    ok5 = match remap_and_attach_keypath(
+        bd2,
+        kp_a,
+        Map(),
+        v -> if v == v1 then vd1 else if v == gi(ps, 0) then gi(psd, 0) else gi(psd, 1),
+    ) {
+        #ok((bd3, _)) -> builder_finish(bd3).keypaths.len == 1,
+        #err(_) -> false,
+    };
+    // 6. source = #none + valid attach, and OOB value in builder -> #err
+    ok6 = match remap_and_attach_keypath(bd2, kp_b, Map(), _v -> gi(psd, 0)) {
+        #ok(_) -> true,
+        #err(_) -> false,
+    };
+    ok7 = match remap_and_attach_keypath(bd2, kp_b, Map(), _v -> 999) { #err(_) -> true, #ok(_) -> false };
+    ok_idx && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+}
+
+/// Tests `collect_canonical_to_func`, `remap_dedup_unit_funcs_p2`, and `shake_deduplicated_residual_p2`.
+test_shake_all_paths() -> bool {
+    sp = span_synthetic();
+    (it1, s_main) = interner_intern(interner_new(), "main");
+    (_it2, s_dead) = interner_intern(it1, "dead");
+    fi = edge_fact_typed(#int);
+
+    // Build module with entry `main` (fid 0) + unreachable `dead` (fid 1)
+    b0 = builder_new();
+    (b1, f_main, r_m, ps_m) = u_fn(b0, builder_begin_function(b0, s_main, [param_spec_new(fi)], true, sp));
+    (b2, _) = u_ret(b1, builder_emit_return(b1, r_m, [gi(ps_m, 0)], sp));
+    b3 = u_mod(b2, builder_set_region_results(b2, r_m, [gi(ps_m, 0)]));
+    (b4, _f_dead, r_d, _) = u_fn(b3, builder_begin_function(b3, s_dead, [], false, sp));
+    (b5, _, vd) = u_out(b4, builder_emit_const(b4, r_d, #int(9), fi, sp));
+    (b6, _) = u_ret(b5, builder_emit_return(b5, r_d, [vd], sp));
+    b7 = u_mod(b6, builder_set_region_results(b6, r_d, [vd]));
+    b8 = u_mod(b7, builder_set_entry(b7, f_main));
+    m_with_dead = builder_finish(b8);
+
+    // Module with no roots (no entry, no exported funcs)
+    b_nr0 = builder_new();
+    (b_nr1, _, r_nr, _) = u_fn(b_nr0, builder_begin_function(b_nr0, s_dead, [], false, sp));
+    (b_nr2, _, vnr) = u_out(b_nr1, builder_emit_const(b_nr1, r_nr, #int(1), fi, sp));
+    (b_nr3, _) = u_ret(b_nr2, builder_emit_return(b_nr2, r_nr, [vnr], sp));
+    m_no_roots = builder_finish(u_mod(b_nr3, builder_set_region_results(b_nr3, r_nr, [vnr])));
+
+    // Module with only reachable entry (0 funcs removed)
+    b_live0 = builder_new();
+    (b_live1, f_l, r_l, ps_l) = u_fn(
+        b_live0,
+        builder_begin_function(b_live0, s_main, [param_spec_new(fi)], true, sp),
+    );
+    (b_live2, _) = u_ret(b_live1, builder_emit_return(b_live1, r_l, [gi(ps_l, 0)], sp));
+    b_live3 = u_mod(b_live2, builder_set_region_results(b_live2, r_l, [gi(ps_l, 0)]));
+    m_all_live = builder_finish(u_mod(b_live3, builder_set_entry(b_live3, f_l)));
+
+    // Build table with surviving, removed, and `#none` entries
+    e_base_live = SpecDedupEntry(
+        id: #base(DefId(raw: 1)),
+        hash: CanonicalSpecHash(digest: digest_from_bytes([1])),
+        fact_digest: digest_zero(),
+        source_def: DefId(raw: 1),
+        zir_func: 0,
+        surviving_params: [0],
+        effects: external_effects_pure(),
+        facts: fact_summary_empty(),
+        is_cryptosafe: false,
+        is_sanitizer: false,
+        merged_keys: [],
+        merged_clones: [],
+    );
+    e_base_none = e_base_live with { id = #base(DefId(raw: 2)), zir_func = #none };
+    e_shared_dead = e_base_live with { id = #shared(0), zir_func = 1 };
+    e_shared_none = e_base_live with { id = #shared(1), zir_func = #none };
+    tbl = spec_dedup_table_new() with {
+        base_entries = Map().set(1, e_base_live).set(2, e_base_none),
+        shared_entries = [e_shared_dead, e_shared_none],
+    };
+    c2f = collect_canonical_to_func(tbl);
+    dedup = deduplicated_spec_unit_empty() with { table = tbl, canonical_to_func = c2f };
+
+    // 1. No roots -> identity ok
+    res_nr = ResidualZir(
+        pre_spec_hash: digest_zero(),
+        residual_module: m_no_roots,
+        residual_rc_plan: module_rc_plan_empty(),
+        side_table: Map(),
+        folded_values: 0,
+        pruned_branches: 0,
+        tree_shake_stats: identity_tree_shake_stats(m_no_roots),
+    );
+    ok_nr = match shake_deduplicated_residual_p2(res_nr, dedup) { #ok(_) -> true, #err(_) -> false };
+
+    // 2. All live -> 0 removed fast path
+    res_live = res_nr with {
+        residual_module = m_all_live,
+        tree_shake_stats = identity_tree_shake_stats(m_all_live),
+    };
+    ok_live = match shake_deduplicated_residual_p2(res_live, dedup) { #ok(_) -> true, #err(_) -> false };
+
+    // 3. Dead func removed -> full shake + validate + RC + remap
+    rc_d = match plan_and_verify_rc(m_with_dead) { #ok((_, p)) -> p, #err(_) -> module_rc_plan_empty() };
+    res_dead = res_nr with {
+        residual_module = m_with_dead,
+        residual_rc_plan = rc_d,
+        tree_shake_stats = identity_tree_shake_stats(m_with_dead),
+    };
+    ok_dead = match shake_deduplicated_residual_p2(res_dead, dedup) {
+        #ok((r2, d2)) -> r2.residual_module.funcs.len == 1 && d2.canonical_to_func.len == 1,
+        #err(_) -> false,
+    };
+
+    // 4. Invalid module (OOB entry) -> `#err(#invalidZir(_))`
+    m_bad = m_with_dead with { entry = #some(99) };
+    ok_bad = match shake_deduplicated_residual_p2(res_dead with { residual_module = m_bad }, dedup) {
+        #err(#invalidZir(_)) -> true,
+        _ -> false,
+    };
+
+    // 5. Direct remap check
+    st_rem = identity_tree_shake_stats(m_with_dead) with {
+        funcs_removed = 1,
+        func_remap = [#some(0), #none],
+    };
+    d_rem = remap_dedup_unit_funcs_p2(dedup, st_rem);
+    d_empty = remap_dedup_unit_funcs_p2(deduplicated_spec_unit_empty(), st_rem);
+    c2f_empty = collect_canonical_to_func(spec_dedup_table_new());
+    c2f.len == 2
+        && c2f_empty.len == 0
+        && d_empty.canonical_to_func.len == 0
+        && ok_nr
+        && ok_live
+        && ok_dead
+        && ok_bad
+        && d_rem.canonical_to_func.len == 1
+}

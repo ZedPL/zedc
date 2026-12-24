@@ -1,0 +1,461 @@
+//! Hardware-aligned 16-slot control-byte tag-window + 1-bit home-overflow-mark `FlatMap`
+//! (`zed/selfhost/rt/flat_map_simd.zed`, Rattle §1.6).
+//!
+//! Pure self-contained module (`PortCaps = []`). Combines SwissTable-style 16-slot control-byte tag windows
+//! (`0..=127` for occupied 7-bit `H2` fingerprints, `128` for `EMPTY` — zero `DELETED` tombstones) with
+//! F14-style 1-bit per-group `overflow_marks` backed by `overflow_counts` and full-period triangular-number
+//! quadratic group probing at `87.5%` (`7/8`) maximum load factor. Every mutation unpacks fields before
+//! writing so Perceus preserves unique ownership (`RC == 1`) for in-place array updates, while supporting
+//! `clear`, `reserve`, `rehash`, and canonical ascending `O(N log N)` sorted iteration.
+
+/// Group geometry, control-byte tags, load-factor ratio (`7/8`), and 48-bit avalanche hash constants.
+local FM_K = {
+    #groupWidth -> 16,
+    #minCap -> 16,
+    #ctrlEmpty -> 128,
+    #h2Mask -> 127,
+    #h1Div -> 128,
+    #loadNum -> 7,
+    #loadDen -> 8,
+    #hashMask -> 281474976710655,
+    #hashMul1 -> 2654435761,
+    #hashMul2 -> 2246822519,
+    #hashDiv1 -> 65536,
+    #hashDiv2 -> 8192,
+    #hashXorBias -> 1099511628211,
+};
+
+/// Hardware-aligned open-addressed hash map with 16-slot control tag windows and 1-bit overflow marks.
+///
+/// ## Fields
+/// - [ctrl]: Parallel control-byte array (`0..=127` = occupied 7-bit `H2` tag, `128` = `EMPTY`).
+/// - [keys]: Stored integer keys parallel to [ctrl].
+/// - [values]: Stored integer values parallel to [ctrl].
+/// - [overflow_counts]: Per-16-slot-group count of live keys whose probe chain overflowed past that group.
+/// - [overflow_marks]: Per-group 1-bit home-overflow mark (`overflow_marks[g] == (overflow_counts[g] > 0)`).
+/// - [count]: Number of live occupied entries (`count <= cap * 7 / 8`).
+/// - [cap]: Power-of-two slot capacity (`>= 16`, multiple of 16).
+struct FlatMap {
+    ctrl: [int],
+    keys: [int],
+    values: [int],
+    overflow_counts: [int],
+    overflow_marks: [bool],
+    count: int,
+    cap: int,
+}
+
+/// Reads element [idx] of [xs], returning `0` when out of bounds.
+local gi(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> @sentinel 0;
+
+/// Reads element [idx] of boolean array [xs], returning `false` when out of bounds.
+local gb(xs: [bool], idx: int) -> bool = xs[idx] else #outOfBounds -> @sentinel false;
+
+/// Updates element [idx] of uniquely owned [xs] to [val] in-place (`RC == 1`).
+local si(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> @sentinel [];
+
+/// Updates element [idx] of uniquely owned boolean array [xs] to [val] in-place (`RC == 1`).
+local sb(xs: [bool], idx: int, val: bool) -> [bool] = xs.set(idx, val) else #outOfBounds -> @sentinel [];
+
+/// Builds an integer array of length [n] filled with [val] via tail recursion.
+local fill_int(n: int, val: int, acc: [int]) -> [int] = if n <= 0 { acc } else {
+    fill_int(n - 1, val, acc.push(val))
+};
+
+/// Builds a boolean array of length [n] filled with [val] via tail recursion.
+local fill_bool(n: int, val: bool, acc: [bool]) -> [bool] = if n <= 0 { acc } else {
+    fill_bool(n - 1, val, acc.push(val))
+};
+
+// --- 1. Hash Mixing, Load-Factor Geometry & Constructors ---
+
+/// Computes a deterministic 48-bit avalanche hash of integer [key] split into 7-bit `H2` and `H1` group bits.
+flat_map_hash(key: int) -> int {
+    // Fold signed keys into non-negative 48-bit space before two-round multiplicative avalanche mixing.
+    u0 = bitAnd(bitXor(key, FM_K[#hashXorBias]), FM_K[#hashMask]);
+    u1 = bitAnd(bitXor(u0, u0 div FM_K[#hashDiv1]) * FM_K[#hashMul1], FM_K[#hashMask]);
+    u2 = bitAnd(bitXor(u1, u1 div FM_K[#hashDiv2]) * FM_K[#hashMul2], FM_K[#hashMask]);
+    bitAnd(bitXor(u2, u2 div FM_K[#hashDiv1]), FM_K[#hashMask])
+}
+
+/// Extracts the 7-bit `H2` control-byte fingerprint (`0..=127`) from [hash].
+flat_map_h2(hash: int) -> int = bitAnd(hash, FM_K[#h2Mask]);
+
+/// Returns the `87.5%` (`7/8`) maximum live-entry threshold for capacity [cap].
+flat_map_max_load(cap: int) -> int = cap * FM_K[#loadNum] div FM_K[#loadDen];
+
+/// Doubles power-of-two capacity [c] until `flat_map_max_load(c) >= min_entries`.
+local next_cap_go(c: int, min_entries: int) -> int = if flat_map_max_load(c) >= min_entries { c } else {
+    next_cap_go(c * 2, min_entries)
+};
+
+/// Returns the smallest power-of-two capacity (`>= 16`) fitting [min_entries] at `<= 87.5%` load.
+flat_map_next_cap(min_entries: int) -> int = if min_entries <= flat_map_max_load(FM_K[#minCap]) {
+    FM_K[#minCap]
+} else { next_cap_go(FM_K[#minCap] * 2, min_entries) };
+
+/// Allocates a zero-entry [FlatMap] with power-of-two capacity [cap] (`>= 16`).
+local flat_map_alloc(cap: int) -> FlatMap {
+    ng = cap div FM_K[#groupWidth];
+    FlatMap(
+        ctrl: fill_int(cap, FM_K[#ctrlEmpty], []),
+        keys: fill_int(cap, 0, []),
+        values: fill_int(cap, 0, []),
+        overflow_counts: fill_int(ng, 0, []),
+        overflow_marks: fill_bool(ng, false, []),
+        count: 0,
+        cap:,
+    )
+}
+
+/// Creates a new empty [FlatMap] with initial capacity 16 (`1` tag window, `7/8` load threshold = 14).
+flat_map_new() -> FlatMap = flat_map_alloc(FM_K[#minCap]);
+
+/// Creates a new empty [FlatMap] sized to hold at least [min_entries] without rehashing.
+flat_map_with_capacity(min_entries: int) -> FlatMap = flat_map_alloc(flat_map_next_cap(min_entries));
+
+/// Returns the number of live entries currently stored in this [FlatMap].
+FlatMap.len -> int = this.count;
+
+/// Returns the total slot capacity of this [FlatMap] (always a power of two `>= 16`).
+FlatMap.capacity -> int = this.cap;
+
+/// Returns `true` iff this [FlatMap] contains zero live entries.
+FlatMap.is_empty -> bool = this.count == 0;
+
+/// Returns the `87.5%` (`7/8`) live-entry capacity threshold before the next automatic resize.
+FlatMap.load_limit -> int = flat_map_max_load(this.cap);
+
+/// Counts `true` entries in `marks[i..]` using statically total indexing.
+local count_marks_go(marks: [bool], i: int[0..], acc: int) -> int = if i >= marks.len { acc } else {
+    next_acc = if marks[i] then acc + 1 else acc;
+    count_marks_go(marks, i + 1, next_acc)
+};
+
+/// Counts how many 16-slot groups currently have their 1-bit home-overflow mark set.
+FlatMap.overflow_mark_count -> int = count_marks_go(this.overflow_marks, 0, 0);
+
+// --- 2. 16-Slot Tag-Window Matching & Full-Period Quadratic Group Probing ---
+
+/// Scans lanes `j..<16` of the control-byte window at [base] and accumulates matching [tag] bits.
+local group_tag_mask_go(ctrl: [int], base: int, tag: int, j: int, bit: int, mask: int) -> int = if j
+    >= FM_K[#groupWidth] { mask } else {
+    nm = if gi(ctrl, base + j) == tag then bitOr(mask, bit) else mask;
+    group_tag_mask_go(ctrl, base, tag, j + 1, bit * 2, nm)
+};
+
+/// Scans the 16-slot control-byte tag window at [base] and returns a 16-bit bitmask of matching lanes.
+local group_tag_mask(ctrl: [int], base: int, tag: int) -> int = group_tag_mask_go(ctrl, base, tag, 0, 1, 0);
+
+/// Checks remaining tag-matched lanes in [rem] inside group [base] for [key], returning `0..15` or `-1`.
+local group_find_key_go(keys: [int], base: int, j: int, rem: int, key: int) -> int = if rem <= 0 { -1 } else {
+    if bitAnd(rem, 1) == 1 && gi(keys, base + j) == key { j } else {
+        group_find_key_go(keys, base, j + 1, rem div 2, key)
+    }
+};
+
+/// Finds the first `EMPTY` lane (`j..15`) in the 16-slot control window at [base], or `-1` if full.
+local group_find_empty_go(ctrl: [int], base: int, j: int) -> int = if j >= FM_K[#groupWidth] { -1 } else {
+    if gi(ctrl, base + j) == FM_K[#ctrlEmpty] { j } else { group_find_empty_go(ctrl, base, j + 1) }
+};
+
+/// Advances full-period triangular quadratic probing `g' = (g + step + 1) & gmask` across groups of [m].
+local probe_step(
+    m: FlatMap,
+    key: int,
+    h2: int,
+    ng: int,
+    gmask: int,
+    need_empty: bool,
+    step: int,
+    g: int,
+    e_idx: int,
+    e_step: int,
+) -> (int, int, int, int) = if step >= ng { (-1, -1, e_idx, e_step) } else {
+    base = g * FM_K[#groupWidth];
+    tmask = group_tag_mask(m.ctrl, base, h2);
+    hit = group_find_key_go(m.keys, base, 0, tmask, key);
+    if hit >= 0 { (base + hit, step, e_idx, e_step) } else {
+        es = if need_empty && e_idx < 0 then group_find_empty_go(m.ctrl, base, 0) else -1;
+        ne_idx = if es >= 0 then base + es else e_idx;
+        ne_step = if es >= 0 then step else e_step;
+        have_e = ne_idx >= 0;
+        // F14 1-bit overflow mark: stop when no live overflowed key crosses group `g`.
+        if !gb(m.overflow_marks, g) && (!need_empty || have_e) { (-1, -1, ne_idx, ne_step) } else {
+            ng_idx = bitAnd(g + step + 1, gmask);
+            probe_step(m, key, h2, ng, gmask, need_empty, step + 1, ng_idx, ne_idx, ne_step)
+        }
+    }
+};
+
+/// Probes [m] using full-period triangular-number quadratic probing `g' = (g + step + 1) & group_mask`.
+///
+/// Terminates immediately on lookup misses at the first group whose 1-bit `overflow_marks[g]` is `false`.
+local probe_key(m: FlatMap, key: int, h2: int, home: int, need_empty: bool) -> (int, int, int, int) {
+    ng = m.cap div FM_K[#groupWidth];
+    probe_step(m, key, h2, ng, ng - 1, need_empty, 0, home, -1, -1)
+}
+
+/// Tail-recursively adjusts per-group overflow counts and 1-bit marks by [delta] for `step..<stop_step`.
+local adjust_overflow_go(
+    cs: [int],
+    ms: [bool],
+    g: int,
+    gmask: int,
+    step: int,
+    stop_step: int,
+    delta: int,
+) -> ([int], [bool]) = if step >= stop_step { (cs, ms) } else {
+    nc = gi(cs, g) + delta;
+    cs1 = si(cs, g, nc);
+    ms1 = sb(ms, g, nc > 0);
+    adjust_overflow_go(cs1, ms1, bitAnd(g + step + 1, gmask), gmask, step + 1, stop_step, delta)
+};
+
+// --- 3. Lookup, `RC == 1` In-Place Insert/Remove, Clear, Reserve & Rehash ---
+
+/// Looks up [key] in this [FlatMap] in `O(1)` expected time, returning its value or `#none`.
+FlatMap.get(key: int) -> int | #none {
+    h = flat_map_hash(key);
+    h2 = flat_map_h2(h);
+    home = bitAnd(h div FM_K[#h1Div], this.cap div FM_K[#groupWidth] - 1);
+    (found_idx, _, _, _) = probe_key(this, key, h2, home, false);
+    if found_idx >= 0 then gi(this.values, found_idx) else #none
+}
+
+/// Returns `true` iff [key] is present in this [FlatMap].
+FlatMap.contains(key: int) -> bool = match this.get(key) { #none -> false, _ -> true };
+
+/// Inserts or overwrites `(key, value)` in [m] in-place (`RC == 1`) without resizing.
+local insert_no_grow(m: FlatMap, key: int, value: int) -> (FlatMap, int | #none) {
+    h = flat_map_hash(key);
+    h2 = flat_map_h2(h);
+    gmask = m.cap div FM_K[#groupWidth] - 1;
+    home = bitAnd(h div FM_K[#h1Div], gmask);
+    (found_idx, _, empty_idx, empty_step) = probe_key(m, key, h2, home, true);
+    // Unpack all fields before array updates so `m` is dead and Perceus keeps `RC == 1` in place.
+    ctrl0 = m.ctrl;
+    keys0 = m.keys;
+    vals0 = m.values;
+    oc0 = m.overflow_counts;
+    om0 = m.overflow_marks;
+    cnt0 = m.count;
+    cap0 = m.cap;
+    if found_idx >= 0 {
+        prev = gi(vals0, found_idx);
+        vals1 = si(vals0, found_idx, value);
+        (
+            FlatMap(
+                ctrl: ctrl0,
+                keys: keys0,
+                values: vals1,
+                overflow_counts: oc0,
+                overflow_marks: om0,
+                count: cnt0,
+                cap: cap0,
+            ),
+            prev,
+        )
+    } else {
+        ctrl1 = si(ctrl0, empty_idx, h2);
+        keys1 = si(keys0, empty_idx, key);
+        vals1 = si(vals0, empty_idx, value);
+        (oc1, om1) = adjust_overflow_go(oc0, om0, home, gmask, 0, empty_step, 1);
+        (
+            FlatMap(
+                ctrl: ctrl1,
+                keys: keys1,
+                values: vals1,
+                overflow_counts: oc1,
+                overflow_marks: om1,
+                count: cnt0 + 1,
+                cap: cap0,
+            ),
+            #none,
+        )
+    }
+}
+
+/// Copies live entries at slot indices `i..` from [m] into [acc] using statically total `ctrl` indexing.
+local rehash_step(m: FlatMap, i: int[0..], acc: FlatMap) -> FlatMap = if i >= m.ctrl.len { acc } else {
+    if m.ctrl[i] != FM_K[#ctrlEmpty] {
+        match insert_no_grow(acc, gi(m.keys, i), gi(m.values, i)) { (acc1, _) -> rehash_step(m, i + 1, acc1) }
+    } else { rehash_step(m, i + 1, acc) }
+};
+
+/// Rehashes all live entries of [m] into a freshly allocated [FlatMap] of power-of-two capacity [new_cap].
+local rehash_to_cap(m: FlatMap, new_cap: int) -> FlatMap = rehash_step(m, 0, flat_map_alloc(new_cap));
+
+/// Inserts `(key, value)` into this [FlatMap], growing 2x only when a new key would exceed `87.5%` load.
+///
+/// Returns `(next_map, prev_value)` where `prev_value` is `#none` for fresh keys.
+FlatMap.insert(key: int, value: int) -> (FlatMap, int | #none) {
+    m1 = if this.count >= flat_map_max_load(this.cap) {
+        h = flat_map_hash(key);
+        h2 = flat_map_h2(h);
+        home = bitAnd(h div FM_K[#h1Div], this.cap div FM_K[#groupWidth] - 1);
+        (found_idx, _, _, _) = probe_key(this, key, h2, home, false);
+        if found_idx >= 0 then this else rehash_to_cap(this, this.cap * 2)
+    } else { this };
+    insert_no_grow(m1, key, value)
+}
+
+/// Removes [key] in-place (`RC == 1`), restoring `EMPTY` directly (zero tombstones) and reclaiming F14
+/// overflow marks along its quadratic probe chain.
+FlatMap.remove(key: int) -> (FlatMap, int | #none) {
+    h = flat_map_hash(key);
+    h2 = flat_map_h2(h);
+    gmask = this.cap div FM_K[#groupWidth] - 1;
+    home = bitAnd(h div FM_K[#h1Div], gmask);
+    (found_idx, found_step, _, _) = probe_key(this, key, h2, home, false);
+    if found_idx < 0 { (this, #none) } else {
+        // Unpack fields before `.set` so unique ownership (`RC == 1`) updates in place.
+        ctrl0 = this.ctrl;
+        keys0 = this.keys;
+        vals0 = this.values;
+        oc0 = this.overflow_counts;
+        om0 = this.overflow_marks;
+        cnt0 = this.count;
+        cap0 = this.cap;
+        old_val = gi(vals0, found_idx);
+        ctrl1 = si(ctrl0, found_idx, FM_K[#ctrlEmpty]);
+        (oc1, om1) = adjust_overflow_go(oc0, om0, home, gmask, 0, found_step, -1);
+        (
+            FlatMap(
+                ctrl: ctrl1,
+                keys: keys0,
+                values: vals0,
+                overflow_counts: oc1,
+                overflow_marks: om1,
+                count: cnt0 - 1,
+                cap: cap0,
+            ),
+            old_val,
+        )
+    }
+}
+
+/// Resets `xs[i..]` to [val] in-place (`RC == 1`) with statically total `.set`.
+local reset_ints(xs: [int], i: int[0..], val: int) -> [int] = if i >= xs.len { xs } else {
+    reset_ints(xs.set(i, val), i + 1, val)
+};
+
+/// Resets boolean array `xs[i..]` to `false` in-place (`RC == 1`) with statically total `.set`.
+local reset_bools(xs: [bool], i: int[0..]) -> [bool] = if i >= xs.len { xs } else {
+    reset_bools(xs.set(i, false), i + 1)
+};
+
+/// Clears all entries in-place (`RC == 1`), restoring every control byte to `EMPTY` while preserving `cap`.
+FlatMap.clear -> FlatMap {
+    ctrl0 = this.ctrl;
+    keys0 = this.keys;
+    vals0 = this.values;
+    oc0 = this.overflow_counts;
+    om0 = this.overflow_marks;
+    cap0 = this.cap;
+    FlatMap(
+        ctrl: reset_ints(ctrl0, 0, FM_K[#ctrlEmpty]),
+        keys: keys0,
+        values: vals0,
+        overflow_counts: reset_ints(oc0, 0, 0),
+        overflow_marks: reset_bools(om0, 0),
+        count: 0,
+        cap: cap0,
+    )
+}
+
+/// Ensures capacity for at least `this.len + additional` entries at `<= 87.5%` load without later growth.
+FlatMap.reserve(additional: int) -> FlatMap {
+    need = if additional > 0 then this.count + additional else this.count;
+    target = flat_map_next_cap(need);
+    if target > this.cap then rehash_to_cap(this, target) else this
+}
+
+/// Rehashes this [FlatMap] to the smallest power-of-two capacity (`>= 16`) fitting `max(count, min_entries)`
+/// at `<= 87.5%` load, reclaiming any stale slack or sparse groups.
+FlatMap.rehash(min_entries: int) -> FlatMap {
+    need = if min_entries > this.count then min_entries else this.count;
+    rehash_to_cap(this, flat_map_next_cap(need))
+}
+
+// --- 4. Canonical `O(N log N)` Sorted Iteration & Invariant Audit ---
+
+/// Splits `xs[i..]` into two halves of sizes `ceil(N/2)` and `floor(N/2)` with statically total indexing.
+local split_pairs(xs: [(int, int)], i: int[0..], a: [(int, int)], b: [(int, int)]) -> (
+    [(int, int)],
+    [(int, int)],
+) = if i >= xs.len { (a, b) } else if i mod 2 == 0 { split_pairs(xs, i + 1, a.push(xs[i]), b) } else {
+    split_pairs(xs, i + 1, a, b.push(xs[i]))
+};
+
+/// Appends remaining tail `xs[i..]` onto [out] using statically total indexing.
+local push_pair_tail(xs: [(int, int)], i: int[0..], out: [(int, int)]) -> [(int, int)] = if i >= xs.len {
+    out
+} else { push_pair_tail(xs, i + 1, out.push(xs[i])) };
+
+/// Merges two ascending `(key, value)` arrays `a[i..]` and `b[j..]` into [out] in linear time.
+local merge_sorted(a: [(int, int)], i: int[0..], b: [(int, int)], j: int[0..], out: [(int, int)]) -> [(
+    int,
+    int,
+)] = if i >= a.len { push_pair_tail(b, j, out) } else if j >= b.len { push_pair_tail(a, i, out) } else {
+    pa = a[i];
+    pb = b[j];
+    (lk, _) = pa;
+    (rk, _) = pb;
+    if lk <= rk { merge_sorted(a, i + 1, b, j, out.push(pa)) } else {
+        merge_sorted(a, i, b, j + 1, out.push(pb))
+    }
+};
+
+/// Sorts `(key, value)` pairs by ascending key in `$O(N \log N)` via merge sort.
+local sort_pairs(entries: [(int, int)]) -> [(int, int)] = if entries.len <= 1 { entries } else {
+    (a, b) = split_pairs(entries, 0, [], []);
+    merge_sorted(sort_pairs(a), 0, sort_pairs(b), 0, [])
+};
+
+/// Collects live `(key, value)` pairs at slot indices `i..` into [out].
+local collect_entries(ctrl: [int], keys: [int], vals: [int], i: int[0..], out: [(int, int)]) -> [(
+    int,
+    int,
+)] = if i >= ctrl.len { out } else {
+    next_out = if ctrl[i] != FM_K[#ctrlEmpty] { out.push((gi(keys, i), gi(vals, i))) } else { out };
+    collect_entries(ctrl, keys, vals, i + 1, next_out)
+};
+
+/// Returns all live `(key, value)` entries in canonical ascending key order (`$O(N \log N)`).
+FlatMap.sorted_entries -> [(int, int)] = sort_pairs(
+    collect_entries(this.ctrl, this.keys, this.values, 0, []),
+);
+
+/// Scans `ctrl[i..]` verifying zero tombstones (`0..=127` or `128`) and counting live slots (`-1` on error).
+local verify_slots(ctrl: [int], i: int[0..], live: int) -> int = if i >= ctrl.len { live } else {
+    c = ctrl[i];
+    if c == FM_K[#ctrlEmpty] { verify_slots(ctrl, i + 1, live) } else if c >= 0 && c <= FM_K[#h2Mask] {
+        verify_slots(ctrl, i + 1, live + 1)
+    } else { -1 }
+};
+
+/// Scans group overflow metadata `oc[g..]` verifying `oc[g] >= 0` and exact parity with `om[g]`.
+local verify_overflow(oc: [int], om: [bool], g: int[0..]) -> bool = if g >= oc.len { true } else {
+    c = oc[g];
+    if c < 0 || gb(om, g) != c > 0 { false } else { verify_overflow(oc, om, g + 1) }
+};
+
+/// Verifies structural table invariants: power-of-two capacity, zero tombstones, exact live count, `<= 7/8`
+/// load factor, and exact 1-bit overflow-mark parity with `overflow_counts`.
+FlatMap.verify_invariants -> bool {
+    ng = this.cap div FM_K[#groupWidth];
+    geom_ok = this.cap >= FM_K[#minCap]
+        && bitAnd(this.cap, this.cap - 1) == 0
+        && this.ctrl.len == this.cap
+        && this.keys.len == this.cap
+        && this.values.len == this.cap
+        && this.overflow_counts.len == ng
+        && this.overflow_marks.len == ng
+        && this.count >= 0
+        && this.count <= flat_map_max_load(this.cap);
+    if !geom_ok { false } else {
+        live = verify_slots(this.ctrl, 0, 0);
+        if live != this.count { false } else { verify_overflow(this.overflow_counts, this.overflow_marks, 0) }
+    }
+}

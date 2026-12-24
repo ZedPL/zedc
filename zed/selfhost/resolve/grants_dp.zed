@@ -1,0 +1,426 @@
+//! Mirrors: crates/zed-resolve/src/grants_dp.rs
+//!
+//! Fallback unit-level capability grant checking (`check_fallback_caps`) and `GrantCheckCtx` orchestration
+//! backing `grants.zed`.
+//!
+//! Mirrors `GrantCheckCtx`, `dep_allows`, `check_fallback_caps`, `resolve_fallback_cap_entries`,
+//! `resolve_fallback_per_pkg`, and `push_fallback_violation` in
+//! `crates/zed-resolve/src/{grants,grants_dp}.rs` 1-to-1.
+
+import resolve.deps.arr.{get_int, set_int_at};
+import resolve.deps.sort.{sort_strs};
+import resolve.deps.text.{int_to_str, str_join};
+import resolve.grants_model.{
+    DeclNode,
+    DirectCapabilityUse,
+    GrantPolicy,
+    GrantViolation,
+    ManifestGrantIndex,
+    ReachedCallDag,
+    UnitDenierPair,
+    UnitGrantInput,
+    cap_grantors_allow_key,
+    cap_grantors_from_manifests,
+    dummy_unit_grant_input,
+    manifest_grant_index_allows,
+    unit_needs_grant,
+};
+import resolve.grants_reach.{cmp_unit_denier, propagate_deniers_unit};
+import resolve.manifest.{manifest_format_grant_addition};
+import resolve.manifest_model.{Capability, PackageManifest, capability_display};
+import resolve.model.{UnitId};
+import span.types.{Span};
+
+/// Shared read-only context threaded across reached-declaration and fallback grant checks.
+///
+/// ## Fields
+/// - [policy]: Active `GrantPolicy`.
+/// - [active_root]: Root `PackageManifest` (default empty manifest when omitted).
+/// - [root_idx]: Prefix index over [active_root].
+/// - [pkg_manifests]: Deduplicated dependency manifests indexed by package slot.
+/// - [pkg_indices]: Prefix index per dependency package slot.
+/// - [unit_pkg]: Per-input package slot (`-1` when none).
+/// - [all_manifest_units]: Per-input flag `unit_pkg[i] >= 0`.
+/// - [unit_paths]: Precomputed dotted path strings per input.
+/// - [reached_parents]: BFS parent map from entry roots.
+/// - [decl_nodes]: Map from `DefId.raw` to `DeclNode`.
+/// - [dag]: Condensed `ReachedCallDag`.
+/// - [unit_index]: Map from `UnitId.raw` to input index.
+/// - [inputs]: Per-unit grant inputs.
+struct GrantCheckCtx {
+    policy: GrantPolicy,
+    active_root: PackageManifest,
+    root_idx: ManifestGrantIndex,
+    pkg_manifests: [PackageManifest],
+    pkg_indices: [ManifestGrantIndex],
+    unit_pkg: [int],
+    all_manifest_units: [bool],
+    unit_paths: [Utf8String],
+    reached_parents: Map(int, int),
+    decl_nodes: Map(int, DeclNode),
+    dag: ReachedCallDag,
+    unit_index: Map(int, int),
+    inputs: [UnitGrantInput],
+}
+
+/// One fallback unit-level capability demand `(unit_idx, decl_name, span)`.
+///
+/// ## Fields
+/// - [unit_idx]: Input unit index.
+/// - [decl_name]: Enclosing declaration display name.
+/// - [span]: Source span of the capability use.
+struct FallbackEntry { unit_idx: int, decl_name: Utf8String, span: Span }
+
+/// Internal fallback entry paired with its resolved owning `UnitGrantInput`.
+local struct ResolvedFallback { entry: FallbackEntry, inp: UnitGrantInput }
+
+/// Pending fallback entries grouped under one capability key.
+local struct FallbackPending { cap: Capability, entries: [ResolvedFallback] }
+
+/// Non-empty fallback allow-bucket pairing its representative path with its entries.
+local struct FallbackBucket { rep_path: [Utf8String], items: [ResolvedFallback] }
+
+/// Returns `ctx.inputs[idx]` when in bounds, else `dummy_unit_grant_input()`.
+local input_at(ctx: GrantCheckCtx, idx: int) -> UnitGrantInput = ctx.inputs[idx]
+    else #outOfBounds -> @sentinel dummy_unit_grant_input();
+
+/// Returns `ctx.unit_paths[idx]` when in bounds, else `""`.
+local path_at(ctx: GrantCheckCtx, idx: int) -> Utf8String = ctx.unit_paths[idx]
+    else #outOfBounds -> @sentinel "";
+
+/// Returns `true` when dependency unit [dep_u_idx]'s manifest allows `(target_path, cap)`.
+///
+/// ## Params
+/// - [ctx]: Active [GrantCheckCtx].
+/// - [dep_u_idx]: Input index of dependency unit.
+/// - [target_path]: Target unit path segments.
+/// - [cap]: Demanded `Capability`.
+///
+/// ## Returns
+/// `true` iff allowed by the dependency's manifest.
+dep_allows(ctx: GrantCheckCtx, dep_u_idx: int, target_path: [Utf8String], cap: Capability) -> bool {
+    slot = get_int(ctx.unit_pkg, dep_u_idx, -1);
+    if slot < 0 || slot >= ctx.pkg_indices.len { false } else {
+        idx = ctx.pkg_indices[slot];
+        manifest_grant_index_allows(idx, target_path, cap)
+    }
+}
+
+/// Encodes an allow-key `[int]` slice as a deterministic canonical map key string.
+///
+/// ## Params
+/// - [slots]: Sorted unique package slot IDs.
+///
+/// ## Returns
+/// Comma-separated decimal string key.
+encode_slots_key(slots: [int]) -> Utf8String {
+    parts = loop i {
+        initial .out: [Utf8String] = [];
+        while i < slots.len;
+        s = int_to_str(get_int(slots, i, 0));
+        out' = out.push(s);
+    }.out;
+    str_join(parts, ",")
+}
+
+/// Picks the first distinct-package unit denier from `UnitDenierPair` for [target_pkg], or `-1`.
+///
+/// ## Params
+/// - [u_state]: Unit-level denier propagation vector.
+/// - [unit_raw]: Target `UnitId.raw`.
+/// - [target_pkg]: Target unit's `package_id`.
+/// - [inputs]: Per-unit grant inputs.
+///
+/// ## Returns
+/// Denying `unit_idx`, or `-1` when none.
+local pick_unit_denier(
+    u_state: [UnitDenierPair],
+    unit_raw: int,
+    target_pkg: int,
+    inputs: [UnitGrantInput],
+) -> int = if unit_raw < 0 || unit_raw >= u_state.len { -1 } else {
+    p = u_state[unit_raw];
+    pkg0 = if p.u0 >= 0 && p.u0 < inputs.len { inputs[p.u0].package_id } else { target_pkg };
+    if p.u0 >= 0 && pkg0 != target_pkg { p.u0 } else if p.u1 >= 0 {
+        pkg1 = if p.u1 < inputs.len { inputs[p.u1].package_id } else { target_pkg };
+        if pkg1 != target_pkg then p.u1 else -1
+    } else { -1 }
+};
+
+/// Appends one fallback `GrantViolation` with optional denying intermediate package [d_idx].
+///
+/// ## Params
+/// - [ctx]: Active [GrantCheckCtx].
+/// - [u_idx]: Offending input unit index.
+/// - [cap]: Unpermitted `Capability`.
+/// - [decl_name]: Enclosing declaration name.
+/// - [span]: Capability-use span.
+/// - [d_idx]: Denying intermediate unit index (`-1` for root manifest denial).
+/// - [violations]: Accumulated violation list.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local push_fallback_violation(
+    ctx: GrantCheckCtx,
+    u_idx: int,
+    cap: Capability,
+    decl_name: Utf8String,
+    span: Span,
+    d_idx: int,
+    violations: [GrantViolation],
+) -> [GrantViolation] {
+    inp = input_at(ctx, u_idx);
+    unit_path = path_at(ctx, u_idx);
+    denier = path_at(ctx, d_idx);
+    violations.push(
+        GrantViolation(
+            unit: inp.unit,
+            unit_path:,
+            capability: cap,
+            decl_name:,
+            call_chain: [unit_path ++ "." ++ decl_name],
+            span:,
+            has_denying_package: d_idx >= 0,
+            denying_package: denier,
+            suggested_grant_line: manifest_format_grant_addition(ctx.active_root, unit_path, cap),
+        ),
+    )
+}
+
+/// Resolves fallback capability entries per package slot when bucket count exceeds package count.
+///
+/// ## Params
+/// - [ctx]: Active [GrantCheckCtx].
+/// - [cap]: Capability being verified.
+/// - [entries]: Pending [ResolvedFallback] list.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local resolve_fallback_per_pkg(
+    ctx: GrantCheckCtx,
+    cap: Capability,
+    entries: [ResolvedFallback],
+    violations: [GrantViolation],
+) -> [GrantViolation] {
+    init_best = for _ in entries { -1 };
+    best_denier = loop p_slot {
+        initial .best = init_best;
+        while p_slot < ctx.pkg_indices.len;
+        idx = ctx.pkg_indices[p_slot];
+        any_denied = loop i {
+            initial .found = false;
+            while i < entries.len && !found;
+            rf = entries[i];
+            if !manifest_grant_index_allows(idx, rf.inp.path, cap) {
+                found' = true;
+            };
+        }.found;
+        if any_denied {
+            u_denies = loop k {
+                initial .out: [bool] = [];
+                while k < ctx.unit_pkg.len;
+                out' = out.push(get_int(ctx.unit_pkg, k, -1) == p_slot);
+            }.out;
+            u_state = propagate_deniers_unit(ctx.dag, u_denies, ctx.unit_index, ctx.inputs, ctx.unit_paths);
+            best' = loop i {
+                initial .cur = best;
+                while i < entries.len;
+                rf = entries[i];
+                if !manifest_grant_index_allows(idx, rf.inp.path, cap) {
+                    d_idx = pick_unit_denier(u_state, rf.inp.unit.raw, rf.inp.package_id, ctx.inputs);
+                    if d_idx >= 0 {
+                        old = get_int(cur, i, -1);
+                        if old < 0 || cmp_unit_denier(d_idx, old, ctx.inputs, ctx.unit_paths) < 0 {
+                            cur' = set_int_at(cur, i, d_idx);
+                        };
+                    };
+                };
+            }.cur;
+        };
+    }.best;
+    loop i {
+        initial .vs = violations;
+        while i < entries.len;
+        d_idx = get_int(best_denier, i, -1);
+        if d_idx >= 0 {
+            e = entries[i].entry;
+            vs' = push_fallback_violation(ctx, e.unit_idx, cap, e.decl_name, e.span, d_idx, vs);
+        };
+    }.vs
+}
+
+/// Propagates unit-level deniers for one non-empty fallback allow-bucket [bucket].
+local resolve_fallback_bucket(
+    ctx: GrantCheckCtx,
+    cap: Capability,
+    bucket: FallbackBucket,
+    violations: [GrantViolation],
+) -> [GrantViolation] {
+    pis = ctx.pkg_indices;
+    p_denies = loop s {
+        initial .out: [bool] = [];
+        initial .any_d = false;
+        while s < pis.len;
+        idx = pis[s];
+        d = !manifest_grant_index_allows(idx, bucket.rep_path, cap);
+        out' = out.push(d);
+        if d {
+            any_d' = true;
+        };
+    };
+    if !p_denies.any_d { violations } else {
+        u_denies = loop k {
+            initial .out: [bool] = [];
+            while k < ctx.unit_pkg.len;
+            slot = get_int(ctx.unit_pkg, k, -1);
+            d = p_denies.out[slot] else #outOfBounds -> @sentinel false;
+            out' = out.push(d);
+        }.out;
+        u_state = propagate_deniers_unit(ctx.dag, u_denies, ctx.unit_index, ctx.inputs, ctx.unit_paths);
+        items = bucket.items;
+        loop j {
+            initial .acc = violations;
+            while j < items.len;
+            rf = items[j];
+            d_idx = pick_unit_denier(u_state, rf.inp.unit.raw, rf.inp.package_id, ctx.inputs);
+            if d_idx >= 0 {
+                e = rf.entry;
+                acc' = push_fallback_violation(ctx, e.unit_idx, cap, e.decl_name, e.span, d_idx, acc);
+            };
+        }.acc
+    }
+}
+
+/// Groups fallback entries by authorizing-package bucket and runs unit-graph denier propagation.
+///
+/// ## Params
+/// - [ctx]: Active [GrantCheckCtx].
+/// - [cap]: Capability being verified.
+/// - [entries]: Pending [ResolvedFallback] list.
+/// - [violations]: Accumulated violations.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+local resolve_fallback_cap_entries(
+    ctx: GrantCheckCtx,
+    cap: Capability,
+    entries: [ResolvedFallback],
+    violations: [GrantViolation],
+) -> [GrantViolation] {
+    grantors = cap_grantors_from_manifests(ctx.pkg_manifests, cap);
+    empty_b = FallbackBucket(rep_path: [], items: []);
+    buckets = loop i {
+        initial .m: Map(Utf8String, FallbackBucket) = Map();
+        while i < entries.len;
+        rf = entries[i];
+        bk = encode_slots_key(cap_grantors_allow_key(grantors, rf.inp.path));
+        m' = match m.get(bk) {
+            #notFound -> m.set(bk, FallbackBucket(rep_path: rf.inp.path, items: [rf])),
+            cur -> {
+                m0 = m.set(bk, empty_b);
+                m0.set(bk, cur with { items = cur.items.push(rf) })
+            },
+        };
+    }.m;
+    b_keys = sort_strs(buckets.keys());
+    if b_keys.len > ctx.pkg_indices.len { resolve_fallback_per_pkg(ctx, cap, entries, violations) } else {
+        loop bi {
+            initial .vs = violations;
+            while bi < b_keys.len;
+            bk = b_keys[bi];
+            vs' = match buckets.get(bk) {
+                #notFound -> vs,
+                bucket -> resolve_fallback_bucket(ctx, cap, bucket, vs),
+            };
+        }.vs
+    }
+}
+
+/// Verifies unit-level fallback capability uses (e.g. unit annotations / expression decls).
+///
+/// ## Params
+/// - [entry_unit]: Entry compilation unit.
+/// - [ctx]: Active [GrantCheckCtx].
+/// - [unit_fallback_caps]: Per-input `(decl_name, DirectCapabilityUse)` fallback demands.
+/// - [unit_count]: Total number of units in `UnitGraph`.
+/// - [violations]: Accumulated violation list.
+///
+/// ## Returns
+/// Updated `[GrantViolation]`.
+check_fallback_caps(
+    entry_unit: UnitId,
+    ctx: GrantCheckCtx,
+    unit_fallback_caps: [[(Utf8String, DirectCapabilityUse)]],
+    unit_count: int,
+    violations: [GrantViolation],
+) -> [GrantViolation] {
+    any_fb = loop i {
+        initial .found = false;
+        while i < unit_fallback_caps.len && !found;
+        row: [(Utf8String, DirectCapabilityUse)] = unit_fallback_caps[i];
+        if row.len > 0 {
+            found' = true;
+        };
+    }.found;
+    if !any_fb { violations } else {
+        r0: Set(int) = if entry_unit.raw >= 0 && entry_unit.raw < unit_count {
+            Set().insert(entry_unit.raw)
+        } else { Set() };
+        reached = loop i {
+            initial .rs = r0;
+            while i < ctx.dag.defs.len;
+            d = ctx.dag.defs[i];
+            rs' = match ctx.decl_nodes.get(d.raw) {
+                #notFound -> rs,
+                dn -> if dn.unit.raw >= 0 && dn.unit.raw < unit_count then rs.insert(dn.unit.raw) else rs,
+            };
+        }.rs;
+        empty_fp = FallbackPending(cap: #capNamed(""), entries: []);
+        collected = loop u_idx {
+            initial .vs = violations;
+            initial .pending: Map(Utf8String, FallbackPending) = Map();
+            while u_idx < unit_fallback_caps.len;
+            inp = input_at(ctx, u_idx);
+            if reached.contains(inp.unit.raw) && unit_needs_grant(inp, ctx.policy) {
+                caps: [(Utf8String, DirectCapabilityUse)] = unit_fallback_caps[u_idx];
+                step = loop j {
+                    initial .cvs = vs;
+                    initial .cp = pending;
+                    while j < caps.len;
+                    item = caps[j];
+                    dname = item[0];
+                    cu = item[1];
+                    if !manifest_grant_index_allows(ctx.root_idx, inp.path, cu.capability) {
+                        cvs' = push_fallback_violation(ctx, u_idx, cu.capability, dname, cu.span, -1, cvs);
+                    } else if inp.is_dependency && ctx.dag.has_dep_manifest {
+                        key = capability_display(cu.capability);
+                        rf = ResolvedFallback(
+                            entry: FallbackEntry(unit_idx: u_idx, decl_name: dname, span: cu.span),
+                            inp:,
+                        );
+                        cp' = match cp.get(key) {
+                            #notFound -> cp.set(key, FallbackPending(cap: cu.capability, entries: [rf])),
+                            cur -> {
+                                cp0 = cp.set(key, empty_fp);
+                                cp0.set(key, cur with { entries = cur.entries.push(rf) })
+                            },
+                        };
+                    };
+                };
+                vs' = step.cvs;
+                pending' = step.cp;
+            };
+        };
+        pkeys = sort_strs(collected.pending.keys());
+        loop i {
+            initial .vs = collected.vs;
+            while i < pkeys.len;
+            k = pkeys[i];
+            vs' = match collected.pending.get(k) {
+                #notFound -> vs,
+                fp -> resolve_fallback_cap_entries(ctx, fp.cap, fp.entries, vs),
+            };
+        }.vs
+    }
+}

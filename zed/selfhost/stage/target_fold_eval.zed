@@ -1,0 +1,349 @@
+//! Pure compile-time `S0` target-guard symbol resolution, constant `TargetSpec` record tracking, predicate
+//! evaluation, and static `Gamma` arm selection (`zed/selfhost/stage/target_fold_eval.zed`).
+//!
+//! Acyclic leaf module backing `stage.target_fold_rw` and `stage.target_fold`. Kept strictly pure
+//! (`PortCaps = []`), iterative, and free of `@sentinel` traps so every branch is deterministic and
+//! statically total.
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve};
+import zir.arr.{get_int};
+import zir.facts.{EdgeFact};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{ValueId};
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Classification of a zero-argument `S0` target-query function in a `ZirModule`.
+///
+/// ## Variants
+/// - [#qNone]: Regular function, not an `S0` target query.
+/// - [#qOs]: Compile-time operating system query (`target_os()`).
+/// - [#qIsa]: Compile-time instruction-set architecture query (`target_isa()`).
+/// - [#qSpec]: Compile-time target specification record query (`target_spec()`).
+type TargetQueryKind = #qNone | #qOs | #qIsa | #qSpec;
+
+/// Interned symbols representing the active compilation target and `TargetSpec` record field names.
+///
+/// ## Fields
+/// - [os_sym]: Active OS atom symbol (`"linux"`, `"macos"`, `"windows"`, or `"wasi"`).
+/// - [isa_sym]: Active ISA atom symbol (`"x86_64"`, `"aarch64"`, `"riscv64"`, or `"wasm32"`).
+/// - [os_field_sym]: Interned `"os"` field symbol for `TargetSpec` record projections.
+/// - [isa_field_sym]: Interned `"isa"` field symbol for `TargetSpec` record projections.
+struct TargetAtoms { os_sym: SymId, isa_sym: SymId, os_field_sym: SymId, isa_field_sym: SymId }
+
+/// Internal folding counters accumulated by `stage.target_fold_rw` and projected into `TargetFoldReport`.
+///
+/// ## Fields
+/// - [os_queries]: Folded `target_os()` calls.
+/// - [isa_queries]: Folded `target_isa()` calls.
+/// - [spec_queries]: Folded `target_spec()` calls.
+/// - [spec_reads]: Folded `spec.os` / `spec.isa` field projections.
+/// - [preds]: Folded constant predicates (`#atomIs`, `#eq`, `#ne`, `#not`, `#and`, `#or`, `#xor`).
+/// - [pruned_gammas]: Collapsed `Gamma` / `if` / `match` nodes.
+/// - [pruned_arms]: Unselected `Gamma` branch arms eliminated.
+struct TfCounters {
+    os_queries: int,
+    isa_queries: int,
+    spec_queries: int,
+    spec_reads: int,
+    preds: int,
+    pruned_gammas: int,
+    pruned_arms: int,
+}
+
+/// Returns zero-initialized [TfCounters].
+tf_counters_empty() -> TfCounters = TfCounters(
+    os_queries: 0,
+    isa_queries: 0,
+    spec_queries: 0,
+    spec_reads: 0,
+    preds: 0,
+    pruned_gammas: 0,
+    pruned_arms: 0,
+);
+
+/// Compile-time `S0` fact attached to an SSA `ValueId` during target-guard folding.
+///
+/// ## Variants
+/// - [#atomVal]: Known atom literal symbol raw ID.
+/// - [#boolVal]: Known boolean constant.
+/// - [#intVal]: Known integer constant (for `N`-way `Gamma` discriminants and comparisons).
+/// - [#strVal]: Known UTF-8 string constant (for string-keyed `#recordMake` field keys).
+/// - [#specVal]: Known `TargetSpec` record fields `(os_sym_raw, isa_sym_raw)` (`-1` when absent).
+type TargetFact = #atomVal(int) | #boolVal(bool) | #intVal(int) | #strVal(Utf8String) | #specVal(int, int);
+
+/// Interns the canonical active target OS/ISA atoms and `"os"`/`"isa"` record field symbols.
+///
+/// ## Params
+/// - [interner0]: Active `StringInterner`.
+/// - [os_name]: Canonical OS atom name (`"linux"`, `"macos"`, `"windows"`, `"wasi"`).
+/// - [isa_name]: Canonical ISA atom name (`"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32"`).
+///
+/// ## Returns
+/// Tuple `(updated_interner, TargetAtoms)`.
+resolve_target_atoms(interner0: StringInterner, os_name: Utf8String, isa_name: Utf8String) -> (
+    StringInterner,
+    TargetAtoms,
+) {
+    (it1, os_sym) = interner_intern(interner0, os_name);
+    (it2, isa_sym) = interner_intern(it1, isa_name);
+    (it3, os_field_sym) = interner_intern(it2, "os");
+    (it4, isa_field_sym) = interner_intern(it3, "isa");
+    (it4, TargetAtoms(os_sym:, isa_sym:, os_field_sym:, isa_field_sym:))
+}
+
+/// Returns `true` iff [text] ends with byte suffix [suffix].
+local str_ends_with(text: Utf8String, suffix: Utf8String) -> bool {
+    tl = text.byte_len;
+    sl = suffix.byte_len;
+    if sl > tl { false } else {
+        base = tl - sl;
+        loop i {
+            initial .ok = true;
+            while i < sl && ok;
+            ok' = text.byte_at(base + i) == suffix.byte_at(i);
+        }.ok
+    }
+}
+
+/// Classifies a resolved function name as an `S0` target query (`target_os`, `target_isa`, `target_spec`).
+///
+/// Matches both bare names and module-qualified names ending in `.target_os`, `.target_isa`, or
+/// `.target_spec`.
+///
+/// ## Params
+/// - [name]: Resolved function symbol text.
+///
+/// ## Returns
+/// Matching [TargetQueryKind], or `#qNone` for ordinary functions.
+classify_target_query_name(name: Utf8String) -> TargetQueryKind {
+    if name == "target_os" || str_ends_with(name, ".target_os") { #qOs } else if name == "target_isa"
+        || str_ends_with(name, ".target_isa") { #qIsa } else if name == "target_spec"
+        || str_ends_with(name, ".target_spec") { #qSpec } else { #qNone }
+}
+
+/// Scans `m.funcs` once and maps each `S0` target-query `FuncId` to its [TargetQueryKind].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+///
+/// ## Returns
+/// Map from `FuncId` to non-trivial [TargetQueryKind].
+build_query_func_map(m: ZirModule, interner: StringInterner) -> Map(int, TargetQueryKind) {
+    loop fid {
+        initial .out: Map(int, TargetQueryKind) = Map();
+        while fid < m.funcs.len;
+        q = match interner_resolve(interner, m.funcs[fid].name) {
+            #none -> #qNone,
+            nm -> classify_target_query_name(nm),
+        };
+        if !(q is #qNone) {
+            out' = out.set(fid, q);
+        };
+    }.out
+}
+
+/// Converts a ZIR `ConstVal` into a [TargetFact], or `#none` when untracked.
+///
+/// ## Params
+/// - [cv]: Pooled `ConstVal`.
+///
+/// ## Returns
+/// Corresponding [TargetFact] or `#none`.
+const_val_to_target_fact(cv: ConstVal) -> TargetFact | #none = match cv {
+    #atom(sym) -> #atomVal(sym.raw),
+    #bool(b) -> #boolVal(b),
+    #int(k) -> #intVal(k),
+    #str(s) -> #strVal(s),
+    _ -> #none,
+};
+
+/// Clears any region-scoped `#region(_)` alias on [ef] so rebuilt modules never retain stale `RegionId`s.
+///
+/// ## Params
+/// - [ef]: Source `EdgeFact`.
+///
+/// ## Returns
+/// Region-alias-safe `EdgeFact`.
+sanitize_target_edge_fact(ef: EdgeFact) -> EdgeFact = match ef.alias {
+    #region(_) -> ef with { alias = #unknown },
+    _ -> ef,
+};
+
+/// Checks whether constant field key [kfact] identifies `"os"` (`1`), `"isa"` (`2`), or neither (`0`).
+local classify_spec_field_key(kfact: TargetFact, atoms: TargetAtoms) -> int = match kfact {
+    #atomVal(raw) -> if raw == atoms.os_field_sym.raw { 1 } else if raw == atoms.isa_field_sym.raw {
+        2
+    } else { 0 },
+    #strVal(s) -> if s == "os" { 1 } else if s == "isa" { 2 } else { 0 },
+    _ -> 0,
+};
+
+/// Extracts a `#specVal(os_raw, isa_raw)` fact from alternating `(key, val)` `#recordMake` inputs.
+///
+/// ## Params
+/// - [ins]: Original `#recordMake` input `ValueId`s.
+/// - [facts]: Current `ValueId -> TargetFact` environment.
+/// - [atoms]: Active [TargetAtoms].
+///
+/// ## Returns
+/// `#specVal(os_raw, isa_raw)` if either `os` or `isa` is a known constant atom, else `#none`.
+extract_spec_record_fact(ins: [ValueId], facts: Map(int, TargetFact), atoms: TargetAtoms) -> TargetFact
+    | #none {
+    st = loop i {
+        initial .os_raw = -1;
+        initial .isa_raw = -1;
+        while i * 2 + 1 < ins.len;
+        kv = ins[i * 2];
+        vv = ins[i * 2 + 1];
+        key_tag = match facts.get(kv) { #notFound -> 0, kf -> classify_spec_field_key(kf, atoms) };
+        val_atom = match facts.get(vv) { #atomVal(r) -> r, _ -> -1 };
+        os_raw' = if key_tag == 1 && val_atom >= 0 then val_atom else os_raw;
+        isa_raw' = if key_tag == 2 && val_atom >= 0 then val_atom else isa_raw;
+    };
+    if st.os_raw >= 0 || st.isa_raw >= 0 then #specVal(st.os_raw, st.isa_raw) else #none
+}
+
+/// Updates a `#specVal` record fact across `#recordWith(field)` inputs `[base, new_val]`.
+///
+/// ## Params
+/// - [field]: Updated record field symbol.
+/// - [ins]: Original `#recordWith` inputs `[base, new_val]`.
+/// - [facts]: Current `ValueId -> TargetFact` environment.
+/// - [atoms]: Active [TargetAtoms].
+///
+/// ## Returns
+/// Updated `#specVal` fact when at least one target field remains constant, else `#none`.
+update_spec_record_fact(
+    field: SymId,
+    ins: [ValueId],
+    facts: Map(int, TargetFact),
+    atoms: TargetAtoms,
+) -> TargetFact | #none {
+    if ins.len != 2 { #none } else {
+        (os0, isa0) = match facts.get(ins[0]) { #specVal(o, a) -> (o, a), _ -> (-1, -1) };
+        nv = match facts.get(ins[1]) { #atomVal(r) -> r, _ -> -1 };
+        (os1, isa1) = if field.raw == atoms.os_field_sym.raw { (nv, isa0) } else if field.raw
+            == atoms.isa_field_sym.raw { (os0, nv) } else { (os0, isa0) };
+        if os1 >= 0 || isa1 >= 0 then #specVal(os1, isa1) else #none
+    }
+}
+
+/// Resolves a constant `TargetSpec` field read `#recordGet(field)` on [rec_vid] to its literal atom `SymId`.
+///
+/// ## Params
+/// - [field]: Requested record field symbol (`os` or `isa`).
+/// - [rec_vid]: Record value handle.
+/// - [facts]: Current `ValueId -> TargetFact` environment.
+/// - [atoms]: Active [TargetAtoms].
+///
+/// ## Returns
+/// Target atom `SymId` when provably constant, else `#none`.
+lookup_spec_field_atom(
+    field: SymId,
+    rec_vid: ValueId,
+    facts: Map(int, TargetFact),
+    atoms: TargetAtoms,
+) -> SymId | #none {
+    match facts.get(rec_vid) {
+        #specVal(os_raw, isa_raw) -> if field.raw == atoms.os_field_sym.raw && os_raw >= 0 {
+            SymId(raw: os_raw)
+        } else if field.raw == atoms.isa_field_sym.raw && isa_raw >= 0 { SymId(raw: isa_raw) } else { #none },
+        _ -> #none,
+    }
+}
+
+/// Returns `true` when [vid] in [m] has static ZIR type `#bool`.
+local is_bool_typed(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(ef) -> ef.ty is #bool,
+};
+
+/// Evaluates constant equality (`want_eq = true`) or inequality (`want_eq = false`) on two [TargetFact]s.
+local eval_fact_eq(fa: TargetFact, fb: TargetFact, want_eq: bool) -> #none | #some(bool) {
+    eq_opt: #none | #some(bool) = match (fa, fb) {
+        (#atomVal(a), #atomVal(b)) -> #some(a == b),
+        (#boolVal(a), #boolVal(b)) -> #some(a == b),
+        (#intVal(a), #intVal(b)) -> #some(a == b),
+        (#strVal(a), #strVal(b)) -> #some(a == b),
+        _ -> #none,
+    };
+    match eq_opt { #none -> #none, #some(eq) -> #some(if want_eq then eq else !eq) }
+}
+
+/// Evaluates constant `#and` (`is_and = true`) or `#or` (`is_and = false`), including boolean absorbing laws.
+local eval_fact_logic(
+    m: ZirModule,
+    v0: ValueId,
+    v1: ValueId,
+    facts: Map(int, TargetFact),
+    is_and: bool,
+) -> #none | #some(bool) {
+    absorb = !is_and;
+    f0 = facts.get(v0);
+    f1 = facts.get(v1);
+    match f0 {
+        #boolVal(a) -> match f1 {
+            #boolVal(b) -> #some(if is_and then a && b else a || b),
+            _ -> if a == absorb && is_bool_typed(m, v1) then #some(absorb) else #none,
+        },
+        _ -> match f1 {
+            #boolVal(b) -> if b == absorb && is_bool_typed(m, v0) then #some(absorb) else #none,
+            _ -> #none,
+        },
+    }
+}
+
+/// Evaluates a pure predicate primitive (`#atomIs`, `#eq`, `#ne`, `#not`, `#and`, `#or`, `#xor`) under
+/// [facts].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [op]: Primitive operation.
+/// - [ins]: Original node input `ValueId`s.
+/// - [facts]: Current `ValueId -> TargetFact` environment.
+///
+/// ## Returns
+/// `#some(bool)` when statically decided at `S0`, else `#none`.
+eval_target_pred(m: ZirModule, op: PrimOp, ins: [ValueId], facts: Map(int, TargetFact)) -> #none
+    | #some(bool) {
+    v0 = get_int(ins, 0, -1);
+    v1 = get_int(ins, 1, -1);
+    match op {
+        #atomIs(sym) -> match facts.get(v0) { #atomVal(raw) -> #some(raw == sym.raw), _ -> #none },
+        #not -> match facts.get(v0) { #boolVal(b) -> #some(!b), _ -> #none },
+        #eq -> match facts.get(v0) {
+            #notFound -> #none,
+            fa -> match facts.get(v1) { #notFound -> #none, fb -> eval_fact_eq(fa, fb, true) },
+        },
+        #ne -> match facts.get(v0) {
+            #notFound -> #none,
+            fa -> match facts.get(v1) { #notFound -> #none, fb -> eval_fact_eq(fa, fb, false) },
+        },
+        #and -> eval_fact_logic(m, v0, v1, facts, true),
+        #or -> eval_fact_logic(m, v0, v1, facts, false),
+        #xor -> match facts.get(v0) {
+            #boolVal(a) -> match facts.get(v1) { #boolVal(b) -> #some(a != b), _ -> #none },
+            _ -> #none,
+        },
+        _ -> #none,
+    }
+}
+
+/// Resolves the compile-time taken arm index of a `#gamma` node, or `-1` when dynamic.
+///
+/// ## Params
+/// - [scrut]: Compile-time [TargetFact] for the `Gamma` predicate, or `#none`.
+/// - [num_arms]: Number of branch regions on the `Gamma` node.
+///
+/// ## Returns
+/// Taken arm index in `0..<num_arms`, or `-1` when the branch remains dynamic.
+static_target_gamma_arm(scrut: TargetFact | #none, num_arms: int) -> int {
+    if num_arms <= 0 { -1 } else if num_arms == 1 { 0 } else {
+        match scrut {
+            #boolVal(b) -> if num_arms == 2 { if b then 1 else 0 } else { -1 },
+            #intVal(k) -> if k >= 0 && k < num_arms then k else -1,
+            _ -> -1,
+        }
+    }
+}

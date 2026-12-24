@@ -1,0 +1,422 @@
+//! Typed value-returning `par [...]` and `par_map(xs, f)` planner, balanced deterministic chunk partitioner,
+//! Perceus RC ownership metadata builder, and `ParForkEmitSpec` materializer over `#parFork`.
+//!
+//! Enables multi-core typed value tasks returning `[Bytes]`, `[int]`, `[f64]`, tuples, and records/structs
+//! over `HeartbeatScheduler` (`zed_rt_par_fork_all`) with strict fail-closed purity and `@cryptosafe` guards.
+
+import opt.par_fork_plan.dag_coarsen_types.{get_wq};
+import opt.par_fork_plan.quantum.{classify_fork_mode, estimate_module_region_quanta};
+import opt.par_fork_plan.types.{
+    ForkPlanConfig,
+    PlanWorkQuantum,
+    min_tau_fork_us,
+    sat_mul_u32,
+    sat_mul_u64,
+    wq_zero,
+};
+import opt.par_fork_plan.value_purity.{
+    ValueForkReject,
+    audit_branches_value_fork_purity,
+    audit_region_value_fork_purity,
+    module_cryptosafe_region_set,
+};
+import zir.facts.{EdgeFact, ValueRepr, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.facts_repr.{edge_fact_needs_rc, edge_fact_value_repr};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ops.{ForkMode};
+import zir.par_bool.{collect_branch_outer_captures};
+import zir.par_fork.{ParForkEmitSpec, WorkQuantum};
+
+/// Result container kind produced by a value-returning `par [e0, e1, ...]` fork.
+type ValueForkContainer = #tupleResult | #arrayResult(ZirType);
+
+/// Planned metadata for one typed value-returning lane of `par [e0, e1, ...]`.
+struct ValueLanePlan {
+    lane_idx: int,
+    region: RegionId,
+    result_ty: ZirType,
+    result_repr: ValueRepr,
+    result_needs_rc: bool,
+    quantum: PlanWorkQuantum,
+}
+
+/// Complete static plan for a value-returning `par [e0, e1, ...]` `#parFork(#all)` site.
+struct ValueForkPlan {
+    container: ValueForkContainer,
+    fork_mode: ForkMode,
+    lanes: [ValueLanePlan],
+    env_promote_atomic_count: int,
+    result_rc_slots: int,
+    reject: #none | #some(ValueForkReject),
+}
+
+/// One deterministic contiguous chunk partition `[start, end)` for `par_map(xs, f)`.
+struct ParMapChunk { chunk_idx: int, start: int, end: int, len: int, quantum: PlanWorkQuantum }
+
+/// Complete static plan for typed `par_map(xs, f)` over `[InT] -> [OutT]`.
+struct ParMapPlan {
+    elem_in_ty: ZirType,
+    elem_out_ty: ZirType,
+    elem_in_needs_rc: bool,
+    elem_out_needs_rc: bool,
+    input_len: #none | #some(int),
+    min_par_elems: int,
+    chunk_count: int,
+    chunks: [ParMapChunk],
+    fork_mode: ForkMode,
+    mapper_region: RegionId,
+    env_promote_atomic_count: int,
+    reject: #none | #some(ValueForkReject),
+}
+
+/// Scales [q] linearly by non-negative element count [factor] using saturating arithmetic.
+scale_work_quantum(q: PlanWorkQuantum, factor: int) -> PlanWorkQuantum = if factor <= 0 { wq_zero() } else {
+    WorkQuantum(
+        work_lb_us: sat_mul_u32(q.work_lb_us, factor),
+        work_ub_us: sat_mul_u32(q.work_ub_us, factor),
+        depth_ub_us: sat_mul_u32(q.depth_ub_us, factor),
+        alloc_bytes_ub: sat_mul_u64(q.alloc_bytes_ub, factor),
+        super_constant: q.super_constant,
+    )
+};
+
+/// Partitions `[0..<n)` into balanced, contiguous, non-empty chunks in strictly ascending index order.
+partition_par_map_chunks(
+    n: int,
+    worker_count: int,
+    max_chunks: int,
+    elem_quantum: PlanWorkQuantum,
+) -> [ParMapChunk] {
+    if n <= 0 { [] } else {
+        k = min(n, min(max(worker_count, 1), max(max_chunks, 1)));
+        base = n div k;
+        rem = n mod k;
+        loop c {
+            initial cursor = 0;
+            initial .out: [ParMapChunk] = [];
+            while c < k;
+            sz = base + (if c < rem then 1 else 0);
+            nxt = cursor + sz;
+            out*.push(
+                ParMapChunk(
+                    chunk_idx: c,
+                    start: cursor,
+                    end: nxt,
+                    len: sz,
+                    quantum: scale_work_quantum(elem_quantum, sz),
+                ),
+            );
+            cursor' = nxt;
+        }.out
+    }
+}
+
+/// Counts unique RC-bearing values across [forwarded] inputs and outer captures of [regions].
+local count_atomic_env_promotes(module: ZirModule, forwarded: [ValueId], regions: [RegionId]) -> int {
+    acc_vals = (seen0: Map(int, bool), cnt0: int, xs: [ValueId]) -> {
+        st = loop i {
+            initial .s = seen0;
+            initial .c = cnt0;
+            while i < xs.len;
+            v = xs[i];
+            if !s.contains(v) {
+                s*.set(v, true);
+                need = match zir_edge_fact(module, v) { #some(ef) -> edge_fact_needs_rc(ef), #none -> true };
+                if need {
+                    c' = c + 1;
+                };
+            };
+        };
+        (st.s, st.c)
+    };
+    (seen1, cnt1) = acc_vals(Map(), 0, forwarded);
+    loop ri {
+        initial s = seen1;
+        initial .c = cnt1;
+        while ri < regions.len;
+        (s', c') = acc_vals(s, c, collect_branch_outer_captures(module, regions[ri]));
+    }.c
+}
+
+/// Builds per-lane typed metadata and RC output count for value-returning `par [e0, e1, ...]`.
+local build_value_lanes(
+    branch_regions: [RegionId],
+    out_facts: [EdgeFact],
+    region_quanta: [PlanWorkQuantum],
+) -> ([ValueLanePlan], int) {
+    built = loop i {
+        initial .lanes: [ValueLanePlan] = [];
+        initial .rc_cnt = 0;
+        while i < branch_regions.len;
+        rid = branch_regions[i];
+        ef = out_facts[i] else #outOfBounds -> @sentinel edge_fact_unknown();
+        need_rc = edge_fact_needs_rc(ef);
+        lanes*.push(
+            ValueLanePlan(
+                lane_idx: i,
+                region: rid,
+                result_ty: ef.ty,
+                result_repr: edge_fact_value_repr(ef),
+                result_needs_rc: need_rc,
+                quantum: get_wq(region_quanta, rid),
+            ),
+        );
+        if need_rc {
+            rc_cnt' = rc_cnt + 1;
+        };
+    };
+    (built.lanes, built.rc_cnt)
+}
+
+/// Constructs an inline declined [ValueForkPlan] carrying [reason].
+local decline_value_fork(
+    container: ValueForkContainer,
+    lanes: [ValueLanePlan],
+    rc_slots: int,
+    reason: ValueForkReject,
+) -> ValueForkPlan = ValueForkPlan(
+    container:,
+    fork_mode: #inline,
+    lanes:,
+    env_promote_atomic_count: 0,
+    result_rc_slots: rc_slots,
+    reject: #some(reason),
+);
+
+/// Plans a typed value-returning `par [e0, e1, ...]` site with fail-closed purity and `@cryptosafe` guards.
+plan_value_par_fork(
+    module: ZirModule,
+    branch_regions: [RegionId],
+    forwarded_inputs: [ValueId],
+    out_facts: [EdgeFact],
+    container: ValueForkContainer,
+    cfg: ForkPlanConfig,
+    in_cryptosafe: bool,
+    hint_inline: bool,
+) -> ValueForkPlan {
+    r_quanta = estimate_module_region_quanta(module, cfg.work_overrides);
+    (lanes, rc_slots) = build_value_lanes(branch_regions, out_facts, r_quanta);
+    if branch_regions.len < 2 {
+        decline_value_fork(container, lanes, rc_slots, #emptyOrTrivialInput)
+    } else if in_cryptosafe {
+        decline_value_fork(container, lanes, rc_slots, #forbiddenUnderCryptosafe)
+    } else if cfg.target.worker_count <= 1 || hint_inline {
+        decline_value_fork(container, lanes, rc_slots, #serialOrHintedInline)
+    } else {
+        cs_regs = module_cryptosafe_region_set(module, cfg.cryptosafe_regions);
+        match audit_branches_value_fork_purity(module, branch_regions, cs_regs) {
+            #ok -> {
+                br_q = for l in lanes { l.quantum };
+                fm = classify_fork_mode(br_q, cfg.target.tau_fork_us, false);
+                if fm == #inline { decline_value_fork(container, lanes, rc_slots, #belowWorkQuantum) } else {
+                    ValueForkPlan(
+                        container:,
+                        fork_mode: fm,
+                        lanes:,
+                        env_promote_atomic_count: count_atomic_env_promotes(
+                            module,
+                            forwarded_inputs,
+                            branch_regions,
+                        ),
+                        result_rc_slots: rc_slots,
+                        reject: #none,
+                    )
+                }
+            },
+            rej -> decline_value_fork(container, lanes, rc_slots, rej),
+        }
+    }
+}
+
+/// Constructs a [ParMapPlan] from common typed element metadata and scheduling verdict fields.
+local mk_par_map_plan(
+    elem_in_fact: EdgeFact,
+    elem_out_fact: EdgeFact,
+    input_len: #none | #some(int),
+    mapper_region: RegionId,
+    min_par_elems: int,
+    chunks: [ParMapChunk],
+    fork_mode: ForkMode,
+    env_promote_atomic_count: int,
+    reject: #none | #some(ValueForkReject),
+) -> ParMapPlan = ParMapPlan(
+    elem_in_ty: elem_in_fact.ty,
+    elem_out_ty: elem_out_fact.ty,
+    elem_in_needs_rc: edge_fact_needs_rc(elem_in_fact),
+    elem_out_needs_rc: edge_fact_needs_rc(elem_out_fact),
+    input_len:,
+    min_par_elems:,
+    chunk_count: chunks.len,
+    chunks:,
+    fork_mode:,
+    mapper_region:,
+    env_promote_atomic_count:,
+    reject:,
+);
+
+/// Builds [k] symbolic worker chunks for dynamic-length `#guarded` `par_map(xs, f)`.
+local build_dynamic_par_map_chunks(k: int, elem_q: PlanWorkQuantum, tau_us: int) -> [ParMapChunk] {
+    sym_q = WorkQuantum(
+        work_lb_us: elem_q.work_lb_us,
+        work_ub_us: max(elem_q.work_ub_us, tau_us),
+        depth_ub_us: max(elem_q.depth_ub_us, tau_us),
+        alloc_bytes_ub: elem_q.alloc_bytes_ub,
+        super_constant: true,
+    );
+    loop c {
+        initial .out: [ParMapChunk] = [];
+        while c < k;
+        out*.push(ParMapChunk(chunk_idx: c, start: -1, end: -1, len: 0, quantum: sym_q));
+    }.out
+}
+
+/// Computes the admitted parallel [ParMapPlan] after purity, `@cryptosafe`, and serial checks succeed.
+local plan_par_map_admitted(
+    module: ZirModule,
+    mapper_region: RegionId,
+    elem_in_fact: EdgeFact,
+    elem_out_fact: EdgeFact,
+    captured_vals: [ValueId],
+    known_len: #none | #some(int),
+    cfg: ForkPlanConfig,
+) -> ParMapPlan {
+    decl = (r: ValueForkReject) -> mk_par_map_plan(
+        elem_in_fact,
+        elem_out_fact,
+        known_len,
+        mapper_region,
+        2,
+        [],
+        #inline,
+        0,
+        #some(r),
+    );
+    r_quanta = estimate_module_region_quanta(module, cfg.work_overrides);
+    elem_q = get_wq(r_quanta, mapper_region);
+    tau = max(cfg.target.tau_fork_us, min_tau_fork_us());
+    env_prom = 1 + count_atomic_env_promotes(module, captured_vals, [mapper_region]);
+    match known_len {
+        #some(n) -> {
+            chunks = partition_par_map_chunks(n, cfg.target.worker_count, cfg.target.max_dag_chunks, elem_q);
+            fm = classify_fork_mode(for c in chunks { c.quantum }, tau, false);
+            if fm == #inline || chunks.len < 2 { decl(#belowWorkQuantum) } else {
+                mk_par_map_plan(
+                    elem_in_fact,
+                    elem_out_fact,
+                    known_len,
+                    mapper_region,
+                    2,
+                    chunks,
+                    fm,
+                    env_prom,
+                    #none,
+                )
+            }
+        },
+        #none -> {
+            per_el = max(elem_q.work_ub_us, 1);
+            min_el = max(2, (2 * tau + per_el - 1) div per_el);
+            k = min(cfg.target.worker_count, max(cfg.target.max_dag_chunks, 2));
+            if k < 2 { decl(#serialOrHintedInline) } else {
+                chunks = build_dynamic_par_map_chunks(k, elem_q, tau);
+                mk_par_map_plan(
+                    elem_in_fact,
+                    elem_out_fact,
+                    #none,
+                    mapper_region,
+                    min_el,
+                    chunks,
+                    #guarded,
+                    env_prom,
+                    #none,
+                )
+            }
+        },
+    }
+}
+
+/// Plans typed `par_map(xs, f)` partitioning `[InT]` across worker chunks with deterministic ordered gather.
+plan_par_map(
+    module: ZirModule,
+    mapper_region: RegionId,
+    elem_in_fact: EdgeFact,
+    elem_out_fact: EdgeFact,
+    captured_vals: [ValueId],
+    known_len: #none | #some(int),
+    cfg: ForkPlanConfig,
+    in_cryptosafe: bool,
+    hint_inline: bool,
+) -> ParMapPlan {
+    decl = (r: ValueForkReject) -> mk_par_map_plan(
+        elem_in_fact,
+        elem_out_fact,
+        known_len,
+        mapper_region,
+        2,
+        [],
+        #inline,
+        0,
+        #some(r),
+    );
+    cs_regs = module_cryptosafe_region_set(module, cfg.cryptosafe_regions);
+    is_trivial = match known_len { #some(n) -> n <= 1, #none -> false };
+    if in_cryptosafe || cs_regs.contains(mapper_region) { decl(#forbiddenUnderCryptosafe) } else {
+        match audit_region_value_fork_purity(module, mapper_region, cs_regs) {
+            #ok -> if is_trivial { decl(#emptyOrTrivialInput) } else if cfg.target.worker_count <= 1
+                || hint_inline { decl(#serialOrHintedInline) } else {
+                plan_par_map_admitted(
+                    module,
+                    mapper_region,
+                    elem_in_fact,
+                    elem_out_fact,
+                    captured_vals,
+                    known_len,
+                    cfg,
+                )
+            },
+            rej -> decl(rej),
+        }
+    }
+}
+
+/// Materializes a ZIR `ParForkEmitSpec` (`#all`) for [plan] over prepared [chunk_regions].
+par_map_plan_to_par_fork_spec(
+    plan: ParMapPlan,
+    chunk_regions: [RegionId],
+    guard: #none | #some(ValueId),
+    forwarded_inputs: [ValueId],
+) -> ParForkEmitSpec {
+    chunk_arr_fact = edge_fact_typed(#array(plan.elem_out_ty));
+    ParForkEmitSpec(
+        join_mode: #all,
+        fork_mode: plan.fork_mode,
+        spec_arm_mask: 0,
+        guard: if plan.fork_mode == #guarded then guard else #none,
+        forwarded_inputs:,
+        branches: chunk_regions,
+        branch_quanta: for c in plan.chunks { c.quantum },
+        out_facts: for _ in chunk_regions { chunk_arr_fact },
+        spec_mem_headroom_pct: 0,
+        cryptosafe: false,
+    )
+}
+
+/// Materializes a ZIR `ParForkEmitSpec` (`#all`) for a value-returning `par [...]` [plan].
+value_fork_plan_to_par_fork_spec(
+    plan: ValueForkPlan,
+    guard: #none | #some(ValueId),
+    forwarded_inputs: [ValueId],
+    out_facts: [EdgeFact],
+) -> ParForkEmitSpec = ParForkEmitSpec(
+    join_mode: #all,
+    fork_mode: plan.fork_mode,
+    spec_arm_mask: 0,
+    guard: if plan.fork_mode == #guarded then guard else #none,
+    forwarded_inputs:,
+    branches: for l in plan.lanes { l.region },
+    branch_quanta: for l in plan.lanes { l.quantum },
+    out_facts:,
+    spec_mem_headroom_pct: 0,
+    cryptosafe: false,
+);

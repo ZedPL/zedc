@@ -1,0 +1,498 @@
+//! Iterative semantic emptiness decision procedure (`EmptyEngine`) with
+//! explicit worklist stack (zero native recursion, zero `async` trampolines,
+//! zero global caches).
+
+#![forbid(unsafe_code)]
+
+use zed_num::Int;
+
+use crate::arena::{TypeArena, TypeId};
+use crate::dnf::Dnf;
+use crate::dnf_atom::PayloadExpr;
+use crate::dnf_compound::CompoundDnf;
+use crate::empty_coll::{ArrayPartitionState, schedule_array_clause, step_array_partition};
+use crate::empty_fast::{int_set_is_empty, int_sub_bound_dnf, step_payload_goal};
+use crate::empty_fn::{FnDisjState, FnWorkState, schedule_fn_clause, step_fn_disj, step_fn_work};
+use crate::empty_map::schedule_map_clause;
+use crate::empty_mu::{
+    CoindKey, CoindState, step_conj_diff_goal, step_empty_type_goal, step_subtype_goal,
+};
+use crate::empty_record::schedule_record_clause;
+use crate::empty_set::{schedule_range_clause, schedule_set_clause};
+use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
+use crate::error::TypeRefusal;
+use crate::subtype::{try_zero_alloc_empty, try_zero_alloc_subtype};
+
+/// Memoization key for completed emptiness and subtyping queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MemoKey {
+    Empty(TypeId),
+    Subtype(TypeId, TypeId),
+}
+
+/// Explicit iterative worklist goal evaluated by [`EmptyEngine`].
+#[derive(Clone, Debug)]
+pub(crate) enum EmptyGoal {
+    EmptyType(TypeId),
+    Subtype(TypeId, TypeId),
+    ConjDiff {
+        pos: Vec<TypeId>,
+        neg: Vec<TypeId>,
+    },
+    /// Decide `ty <: int[0..=hi]` (or `int[0..<k]` for finite `k` when `hi = None`).
+    IntSubBound {
+        ty: TypeId,
+        hi: Option<Int>,
+    },
+    Dnf(Box<Dnf>),
+    Payload(PayloadExpr),
+    TupleWork(Box<TupleWorkState>),
+    FnWork(Box<FnWorkState>),
+    /// Evaluate `FnDisjState` step (`O(N + M)` shared-negative arrow union check).
+    FnDisj(Box<FnDisjState>),
+    ArrayPartition(Box<ArrayPartitionState>),
+    All {
+        pending: Vec<Self>,
+        memo: Option<MemoKey>,
+    },
+    AllCont {
+        pending: Vec<Self>,
+        memo: Option<MemoKey>,
+    },
+    Any {
+        pending: Vec<Self>,
+        memo: Option<MemoKey>,
+    },
+    AnyCont {
+        pending: Vec<Self>,
+        memo: Option<MemoKey>,
+    },
+    /// Evaluate `inner` and logically negate its boolean result.
+    Negate(Box<Self>),
+    /// Post-step flipping the top result on the value stack.
+    FlipTop,
+    /// Conservative unproven-cover fallback (`Ok(false)` at `neg_depth == 0`, refusal under `Negate`).
+    ConservativeFalse(&'static str),
+    /// Record top result under `MemoKey` without consuming it.
+    RecordMemo(MemoKey),
+    /// Pop active coinductive recursive hypothesis and commit closed SCC verdicts.
+    PopCoind,
+    /// Leave a constructor-guarded subgoal scope (`guard_depth -= 1`).
+    LeaveGuard,
+    /// Enter a function-closure scope (`fn_depth += 1`) around `inner`.
+    FnGuard(Box<Self>),
+    /// Leave a function-closure scope (`fn_depth -= 1`).
+    LeaveFnGuard,
+}
+
+/// Reusable iterative semantic emptiness and subtyping engine over [`TypeArena`].
+///
+/// Holds explicit per-session memo tables (no `thread_local!`, no global state).
+#[derive(Debug)]
+pub struct EmptyEngine<'a> {
+    arena: &'a TypeArena,
+    coind: CoindState,
+    neg_depth: usize,
+    saw_conservative: bool,
+    scratch_stack: Vec<EmptyGoal>,
+    scratch_vals: Vec<bool>,
+}
+
+impl<'a> EmptyEngine<'a> {
+    /// Creates a fresh engine borrowing `arena`.
+    #[must_use]
+    pub fn new(arena: &'a TypeArena) -> Self {
+        Self {
+            arena,
+            coind: CoindState::new(),
+            neg_depth: 0,
+            saw_conservative: false,
+            scratch_stack: Vec::new(),
+            scratch_vals: Vec::new(),
+        }
+    }
+
+    /// Returns the borrowed [`TypeArena`].
+    #[must_use]
+    pub const fn arena(&self) -> &'a TypeArena {
+        self.arena
+    }
+
+    /// Decides whether `ty` denotes the empty set (`∅`).
+    pub fn is_empty(&mut self, ty: TypeId) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
+        if let Some(fast) = try_zero_alloc_empty(self.arena, ty) {
+            return Ok(fast);
+        }
+        self.run_goal(EmptyGoal::EmptyType(ty))
+    }
+
+    /// Decides whether `sub <: sup` (`sub \ sup == ∅`).
+    pub fn is_subtype(&mut self, sub: TypeId, sup: TypeId) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
+        if let Some(fast) = try_zero_alloc_subtype(self.arena, sub, sup) {
+            return Ok(fast);
+        }
+        self.run_goal(EmptyGoal::Subtype(sub, sup))
+    }
+
+    /// Decides whether `(⋂ pos) \ (⋃ neg)` is empty.
+    pub fn is_conj_diff_empty(
+        &mut self,
+        pos: Vec<TypeId>,
+        neg: Vec<TypeId>,
+    ) -> Result<bool, TypeRefusal> {
+        self.run_goal(EmptyGoal::ConjDiff { pos, neg })
+    }
+
+    /// Decides whether a pre-normalized [`Dnf`] denotes the empty set (`∅`).
+    pub fn is_dnf_empty(&mut self, dnf: Dnf) -> Result<bool, TypeRefusal> {
+        self.run_goal(EmptyGoal::Dnf(Box::new(dnf)))
+    }
+
+    pub(crate) fn run_goal(&mut self, root: EmptyGoal) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
+        self.coind.reset_query();
+        self.neg_depth = 0;
+        self.saw_conservative = false;
+        let mut stack = std::mem::take(&mut self.scratch_stack);
+        let mut vals = std::mem::take(&mut self.scratch_vals);
+        stack.push(root);
+        let mut res = Ok(());
+        while let Some(goal) = stack.pop() {
+            res = self.step_goal(goal, &mut stack, &mut vals);
+            if res.is_err() {
+                break;
+            }
+        }
+        let ans = res.and_then(|()| pop_answer(&mut vals));
+        stack.clear();
+        vals.clear();
+        (self.scratch_stack, self.scratch_vals) = (stack, vals);
+        ans
+    }
+
+    fn step_goal(
+        &mut self,
+        goal: EmptyGoal,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        let (arena, coind, neg_depth) = (self.arena, &mut self.coind, self.neg_depth);
+        match goal {
+            EmptyGoal::EmptyType(ty) => {
+                step_empty_type_goal(arena, coind, neg_depth, ty, stack, vals)
+            }
+            EmptyGoal::Subtype(sub, sup) => {
+                step_subtype_goal(arena, coind, neg_depth, sub, sup, stack, vals)
+            }
+            EmptyGoal::ConjDiff { pos, neg } => {
+                step_conj_diff_goal(arena, coind, neg_depth, pos, neg, stack, vals)
+            }
+            EmptyGoal::IntSubBound { ty, hi } => {
+                if let Some(dnf) = int_sub_bound_dnf(arena, ty, hi.as_ref())? {
+                    stack.push(EmptyGoal::Dnf(Box::new(dnf)));
+                } else {
+                    vals.push(false);
+                }
+                Ok(())
+            }
+            EmptyGoal::Dnf(dnf) => self.step_dnf(*dnf, stack, vals),
+            EmptyGoal::Payload(expr) => step_payload_goal(arena, &expr, stack, vals),
+            EmptyGoal::TupleWork(state) => step_tuple_work(arena, *state, stack, vals),
+            EmptyGoal::FnWork(state) => step_fn_work(arena, *state, stack, vals),
+            EmptyGoal::FnDisj(state) => step_fn_disj(arena, *state, stack, vals),
+            EmptyGoal::ArrayPartition(state) => step_array_partition(*state, stack, vals),
+            other => self.step_control_goal(other, stack, vals),
+        }
+    }
+
+    fn step_control_goal(
+        &mut self,
+        goal: EmptyGoal,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        match goal {
+            EmptyGoal::All { pending, memo } => {
+                self.step_combinator(true, pending, memo, stack, vals)
+            }
+            EmptyGoal::AllCont { pending, memo } => {
+                self.step_combinator_cont(true, pending, memo, stack, vals)
+            }
+            EmptyGoal::Any { pending, memo } => {
+                self.step_combinator(false, pending, memo, stack, vals)
+            }
+            EmptyGoal::AnyCont { pending, memo } => {
+                self.step_combinator_cont(false, pending, memo, stack, vals)
+            }
+            EmptyGoal::Negate(inner) => {
+                self.neg_depth += 1;
+                stack.push(EmptyGoal::FlipTop);
+                stack.push(*inner);
+                Ok(())
+            }
+            EmptyGoal::FlipTop => {
+                self.neg_depth = self.neg_depth.saturating_sub(1);
+                let v = pop_answer(vals)?;
+                vals.push(!v);
+                Ok(())
+            }
+            EmptyGoal::ConservativeFalse(reason) => self.conservative_false(reason, vals),
+            EmptyGoal::RecordMemo(key) => {
+                if let Some(&v) = vals.last() {
+                    self.record_memo(key, v);
+                }
+                Ok(())
+            }
+            EmptyGoal::PopCoind => {
+                if let Some(&v) = vals.last() {
+                    self.coind.pop(v, self.saw_conservative);
+                }
+                Ok(())
+            }
+            EmptyGoal::LeaveGuard => {
+                self.coind.guard_depth = self.coind.guard_depth.saturating_sub(1);
+                Ok(())
+            }
+            EmptyGoal::FnGuard(inner) => {
+                self.coind.fn_depth += 1;
+                stack.push(EmptyGoal::LeaveFnGuard);
+                stack.push(*inner);
+                Ok(())
+            }
+            EmptyGoal::LeaveFnGuard => {
+                self.coind.fn_depth = self.coind.fn_depth.saturating_sub(1);
+                Ok(())
+            }
+            _ => Err(TypeRefusal::compound_dnf_cross_product(
+                "data goal routed to control dispatcher",
+            )),
+        }
+    }
+
+    fn conservative_false(
+        &mut self,
+        reason: &str,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        if self.neg_depth > 0 {
+            return Err(TypeRefusal::compound_dnf_cross_product(format!(
+                "{reason} cannot be negated without complete disjunction splitting"
+            )));
+        }
+        self.saw_conservative = true;
+        vals.push(false);
+        Ok(())
+    }
+
+    fn step_combinator(
+        &mut self,
+        is_all: bool,
+        mut pending: Vec<EmptyGoal>,
+        memo: Option<MemoKey>,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        let Some(first) = pending.pop() else {
+            self.record_opt(memo, is_all);
+            vals.push(is_all);
+            return Ok(());
+        };
+        stack.push(if is_all {
+            EmptyGoal::AllCont { pending, memo }
+        } else {
+            EmptyGoal::AnyCont { pending, memo }
+        });
+        stack.push(first);
+        Ok(())
+    }
+
+    fn step_combinator_cont(
+        &mut self,
+        is_all: bool,
+        pending: Vec<EmptyGoal>,
+        memo: Option<MemoKey>,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        let res = pop_answer(vals)?;
+        if res != is_all {
+            self.record_opt(memo, res);
+            vals.push(res);
+            return Ok(());
+        }
+        self.step_combinator(is_all, pending, memo, stack, vals)
+    }
+
+    fn step_dnf(
+        &mut self,
+        dnf: Dnf,
+        stack: &mut Vec<EmptyGoal>,
+        vals: &mut Vec<bool>,
+    ) -> Result<(), TypeRefusal> {
+        // Immediate scalar emptiness checks (O(1) / O(n log n)).
+        if dnf.unit
+            || dnf.bool_bits != 0
+            || dnf.rat
+            || !dnf.f16.is_empty()
+            || !dnf.bf16.is_empty()
+            || !dnf.f32.is_empty()
+            || !dnf.f64.is_empty()
+            || dnf.str_ty
+            || dnf.bytes_ty
+        {
+            vals.push(false);
+            return Ok(());
+        }
+        if !int_set_is_empty(&dnf.int)? {
+            vals.push(false);
+            return Ok(());
+        }
+        if dnf.atoms.cofinite || !dnf.atoms.bare.is_empty() {
+            vals.push(false);
+            return Ok(());
+        }
+        let mut checks: Vec<EmptyGoal> = Vec::new();
+        for (_, payload_expr) in dnf.atoms.sorted_payloads() {
+            checks.push(EmptyGoal::Payload(payload_expr));
+        }
+        let mut fn_checks: Vec<EmptyGoal> = Vec::new();
+        if !collect_compound_checks(self.arena, &dnf.tuples, CompoundKind::Tuple, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.fns, CompoundKind::Fn, &mut fn_checks)?
+            || !collect_compound_checks(self.arena, &dnf.arrays, CompoundKind::Array, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.sets, CompoundKind::Set, &mut checks)?
+            || !collect_compound_checks(self.arena, &dnf.maps, CompoundKind::Map, &mut checks)?
+            || !collect_compound_checks(
+                self.arena,
+                &dnf.structs,
+                CompoundKind::Struct,
+                &mut checks,
+            )?
+            || !collect_compound_checks(self.arena, &dnf.ranges, CompoundKind::Range, &mut checks)?
+        {
+            vals.push(false);
+            return Ok(());
+        }
+        if !fn_checks.is_empty() {
+            fn_checks.reverse();
+            checks.push(EmptyGoal::FnGuard(Box::new(EmptyGoal::All {
+                pending: fn_checks,
+                memo: None,
+            })));
+        }
+        if checks.is_empty() {
+            vals.push(true);
+            return Ok(());
+        }
+        self.coind.guard_depth += 1;
+        stack.push(EmptyGoal::LeaveGuard);
+        checks.reverse();
+        stack.push(EmptyGoal::All {
+            pending: checks,
+            memo: None,
+        });
+        Ok(())
+    }
+
+    fn record_opt(&mut self, memo: Option<MemoKey>, val: bool) {
+        if let Some(key) = memo {
+            self.record_memo(key, val);
+        }
+    }
+
+    fn record_memo(&mut self, key: MemoKey, val: bool) {
+        let ckey = match key {
+            MemoKey::Empty(ty) => CoindKey::Empty(ty),
+            MemoKey::Subtype(sub, sup) => CoindKey::Subtype(sub, sup),
+        };
+        self.coind
+            .record_non_coind(ckey, val, self.saw_conservative);
+    }
+}
+
+pub(crate) fn pop_answer(vals: &mut Vec<bool>) -> Result<bool, TypeRefusal> {
+    vals.pop()
+        .ok_or_else(|| TypeRefusal::compound_dnf_cross_product("missing solver answer"))
+}
+
+/// One-shot emptiness check `is_empty(ty)`.
+pub fn is_empty(arena: &TypeArena, ty: TypeId) -> Result<bool, TypeRefusal> {
+    EmptyEngine::new(arena).is_empty(ty)
+}
+
+#[derive(Clone, Copy)]
+enum CompoundKind {
+    Tuple,
+    Fn,
+    Array,
+    Set,
+    Map,
+    Struct,
+    Range,
+}
+
+fn collect_compound_checks(
+    arena: &TypeArena,
+    cdnf: &CompoundDnf,
+    kind: CompoundKind,
+    out: &mut Vec<EmptyGoal>,
+) -> Result<bool, TypeRefusal> {
+    let run = |pc: &[TypeId], pd: &[TypeId], ng: &[TypeId], out: &mut Vec<EmptyGoal>| match kind {
+        CompoundKind::Tuple => Ok(schedule_tuple_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Fn => Ok(schedule_fn_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Array => schedule_array_clause(arena, pc, pd, ng, out),
+        CompoundKind::Set => Ok(schedule_set_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Map => Ok(schedule_map_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Struct => Ok(schedule_record_clause(arena, pc, pd, ng, out)),
+        CompoundKind::Range => Ok(schedule_range_clause(arena, pc, pd, ng, out)),
+    };
+    match cdnf {
+        CompoundDnf::Empty => Ok(true),
+        CompoundDnf::UniverseMinus(neg) => {
+            if matches!(kind, CompoundKind::Tuple | CompoundKind::Fn) {
+                Ok(false)
+            } else {
+                run(&[], &[], neg, out)
+            }
+        }
+        CompoundDnf::Clauses(clauses) => {
+            for c in clauses {
+                if !run(&c.pos_conj, &c.pos_disj, &c.neg, out)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod invariant_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_goals_refuse_without_supplying_an_answer() {
+        let arena = TypeArena::new();
+        let mut engine = EmptyEngine::new(&arena);
+        let bad = EmptyGoal::EmptyType(arena.any);
+        assert!(
+            engine
+                .step_control_goal(bad, &mut Vec::new(), &mut Vec::new())
+                .is_err()
+        );
+        for goal in [
+            EmptyGoal::FlipTop,
+            EmptyGoal::LeaveGuard,
+            EmptyGoal::AnyCont {
+                pending: Vec::new(),
+                memo: None,
+            },
+        ] {
+            assert_eq!(
+                engine.run_goal(goal).unwrap_err().reason,
+                "missing solver answer"
+            );
+        }
+    }
+}

@@ -1,0 +1,481 @@
+//! Caller-growth-bounded inlining policy and cold-branch no-inline guard.
+//!
+//! Mirrors: crates/zed-opt/src/inline_budget.rs
+//!
+//! Prevents repeated inlining into large callers or cold `ElseHandle` error arms from causing quadratic ZIR
+//! or machine-code blowup while preserving hot `Theta`-loop leaf and aggregate-SROA inlining. All graph
+//! traversals are strictly iterative `O(V + E)` with zero `@sentinel` sites.
+
+import zir.arr.{get_bool, get_int};
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, RegionId};
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Default per-caller net node-growth cap for `inline_small_helpers`.
+DEFAULT_MAX_CALLER_GROWTH = 384;
+
+/// Hard ceiling on total ZIR nodes in a single caller after `inline_small_helpers`.
+MAX_CALLER_TOTAL_NODES = 768;
+
+/// Hard ceiling on total ZIR nodes in a single caller across `inline_small_leaf_calls`.
+MAX_LEAF_CALLER_TOTAL_NODES = 640;
+
+/// Maximum callee node count allowed to inline inside a cold `ElseHandle` handler arm.
+MAX_COLD_ELSE_INLINE_NODES = 4;
+
+/// Maximum callee node count for multi-use non-loop (`depth == 0`) inlining unless single-use or
+/// SROA-eligible.
+MAX_COLD_MULTIUSE_NODES = 24;
+
+/// Small hot-loop leaf/SROA helper size that receives a modest total-node reserve.
+HOT_SMALL_RESERVE_NODES = 12;
+
+/// Extra total-node headroom reserved for single-use callees or tiny hot-loop helpers.
+HOT_OR_SINGLE_USE_RESERVE = 128;
+
+/// File-local numeric constants for module-budget defaults and fallbacks.
+local K = { #minModuleBudget -> 256, #hotReserveDiv -> 4, #minHotReserve -> 64, #defaultCallCount -> 2 };
+
+/// A region inside a function annotated with loop depth and cold error-arm status.
+struct RegionVisit {
+    /// Target region ID.
+    rid: RegionId,
+    /// Enclosing `Theta` loop nesting depth (`0` inside cold `ElseHandle` handlers).
+    loop_depth: int,
+    /// `true` when inside an `ElseHandle` error/fallback arm (`arm.handler` or `default_arm`).
+    is_cold_else: bool,
+}
+
+/// Inputs to [allow_site_inline] for evaluating a single direct-call site.
+struct SitePolicyInput {
+    /// Callee ZIR node count.
+    node_count: int,
+    /// Enclosing `Theta` loop depth at the call site.
+    loop_depth: int,
+    /// Whether the call site resides inside a cold `ElseHandle` handler arm.
+    is_cold_else: bool,
+    /// Total direct call sites targeting this callee across the module.
+    call_count: int,
+    /// Whether the callee returns a tuple or record (enabling downstream SROA).
+    returns_aggregate: bool,
+    /// Current total ZIR node count of the caller function.
+    caller_nodes: int,
+    /// Cumulative ZIR nodes already added to this caller by the inliner.
+    caller_growth: int,
+    /// Per-caller net growth cap.
+    caller_growth_cap: int,
+    /// Per-caller total node ceiling.
+    caller_total_cap: int,
+}
+
+/// Shared per-module and per-caller budget state for `inline_small` and `inline_leaf`.
+struct InlineBudgetState {
+    /// Per-function direct call-site counts indexed by `FuncId`.
+    call_counts: [int],
+    /// Per-function aggregate-return flags indexed by `FuncId`.
+    returns_aggregate: [bool],
+    /// Per-function current ZIR node counts indexed by `FuncId`.
+    caller_nodes: [int],
+    /// Module-wide node-growth budget for normal/cold call sites.
+    module_budget: int,
+    /// Extended module-wide budget reserved for hot `Theta`-loop call sites.
+    hot_module_budget: int,
+    /// Cumulative ZIR nodes added across the module so far.
+    module_growth: int,
+}
+
+/// Builds initial call-site counts, aggregate-return flags, caller sizes, and bounded module growth budgets
+/// in a single `O(V + E)` pass.
+inline_budget_state_new(m: ZirModule, max_module_growth: int) -> InlineBudgetState {
+    func_count = m.funcs.len;
+    call_counts = count_direct_call_sites(m);
+    returns_aggregate = for i in 0..<func_count { callee_returns_aggregate(m, i) };
+    caller_nodes = for i in 0..<func_count { count_func_nodes(m, m.funcs[i].body) };
+    module_budget = if max_module_growth == 0 {
+        if m.nodes.len > K[#minModuleBudget] { m.nodes.len } else { K[#minModuleBudget] }
+    } else { max_module_growth };
+    hot_reserve = if max_module_growth == 0 {
+        q = module_budget / K[#hotReserveDiv];
+        if q > K[#minHotReserve] { q } else { K[#minHotReserve] }
+    } else { 0 };
+    InlineBudgetState(
+        call_counts:,
+        returns_aggregate:,
+        caller_nodes:,
+        module_budget:,
+        hot_module_budget: module_budget + hot_reserve,
+        module_growth: 0,
+    )
+}
+
+/// Returns `true` while module budget remains for the requested phase (`hot_only`).
+InlineBudgetState.has_module_budget(hot_only: bool) -> bool = if hot_only {
+    this.module_growth < this.hot_module_budget
+} else { this.module_growth < this.module_budget };
+
+/// Evaluates module, per-caller, and cold-branch budget for `inline_small_helpers`.
+InlineBudgetState.can_inline_small(
+    caller_idx: int,
+    callee_idx: int,
+    node_count: int,
+    visit: RegionVisit,
+    caller_growth: int,
+    caller_growth_cap: int,
+) -> bool {
+    mod_cap = if visit.loop_depth > 0 && !visit.is_cold_else { this.hot_module_budget } else {
+        this.module_budget
+    };
+    if this.module_growth + node_count > mod_cap { false } else {
+        allow_site_inline(
+            SitePolicyInput(
+                node_count:,
+                loop_depth: visit.loop_depth,
+                is_cold_else: visit.is_cold_else,
+                call_count: get_int(this.call_counts, callee_idx, K[#defaultCallCount]),
+                returns_aggregate: get_bool(this.returns_aggregate, callee_idx, false),
+                caller_nodes: get_int(this.caller_nodes, caller_idx, 0),
+                caller_growth:,
+                caller_growth_cap:,
+                caller_total_cap: MAX_CALLER_TOTAL_NODES,
+            ),
+        )
+    }
+}
+
+/// Evaluates per-caller and cold-branch budget for `inline_small_leaf_calls`.
+InlineBudgetState.can_inline_leaf(
+    caller_idx: int,
+    callee_idx: int,
+    cost: int,
+    visit: RegionVisit,
+    cum_added: int,
+    cold_cap: int,
+    hot_cap: int,
+) -> bool {
+    growth_cap = if visit.loop_depth > 0 && !visit.is_cold_else { hot_cap } else { cold_cap };
+    allow_site_inline(
+        SitePolicyInput(
+            node_count: cost,
+            loop_depth: visit.loop_depth,
+            is_cold_else: visit.is_cold_else,
+            call_count: get_int(this.call_counts, callee_idx, K[#defaultCallCount]),
+            returns_aggregate: get_bool(this.returns_aggregate, callee_idx, false),
+            caller_nodes: get_int(this.caller_nodes, caller_idx, 0),
+            caller_growth: cum_added,
+            caller_growth_cap: growth_cap,
+            caller_total_cap: MAX_LEAF_CALLER_TOTAL_NODES,
+        ),
+    )
+}
+
+/// Records [node_count] cloned nodes added to [caller_idx], updating `caller_nodes` in place (`RC == 1`).
+InlineBudgetState.record_inline(caller_idx: int, node_count: int) -> InlineBudgetState {
+    cn = this.caller_nodes;
+    next_cn = if caller_idx >= 0 && caller_idx < cn.len {
+        cn.set(caller_idx, cn[caller_idx] + node_count)
+    } else { cn };
+    this with { module_growth = this.module_growth + node_count, caller_nodes = next_cn }
+}
+
+/// Appends all region IDs in pool span [brs] to [stack].
+local push_region_span(
+    m: ZirModule,
+    brs: IdSpan,
+    stack: [RegionId],
+) -> [RegionId] = match zir_region_pool_slice(m, brs) {
+    #none -> stack,
+    #some(rs) -> loop i {
+        initial .st = stack;
+        while i < rs.len;
+        st*.push(rs[i]);
+    }.st,
+};
+
+/// Appends every direct child region of [kind] to [stack] for plain iterative traversal.
+local push_plain_children(m: ZirModule, kind: NodeKind, stack: [RegionId]) -> [RegionId] = match kind {
+    #theta(body) -> stack.push(body),
+    #lambda(body, _, _) -> stack.push(body),
+    #gamma(brs) -> push_region_span(m, brs, stack),
+    #parBool(_, _, brs) -> push_region_span(m, brs, stack),
+    #parFork(_, _, _, brs) -> push_region_span(m, brs, stack),
+    #dagSchedule(_, brs, _) -> push_region_span(m, brs, stack),
+    #elseHandle(body, arms_sp, def_arm) -> {
+        st1 = stack.push(body);
+        st2 = match zir_else_arms(m, arms_sp) {
+            #none -> st1,
+            #some(arms) -> loop i {
+                initial .st = st1;
+                while i < arms.len;
+                st*.push(arms[i].handler);
+            }.st,
+        };
+        match def_arm { #some(d) -> st2.push(d), #none -> st2 }
+    },
+    _ -> stack,
+};
+
+/// Appends classified [RegionVisit] entries for every region ID in pool span [brs].
+local push_classified_span(
+    m: ZirModule,
+    brs: IdSpan,
+    base_depth: int,
+    is_cold_else: bool,
+    stack: [RegionVisit],
+) -> [RegionVisit] = match zir_region_pool_slice(m, brs) {
+    #none -> stack,
+    #some(rs) -> loop i {
+        initial .st = stack;
+        while i < rs.len;
+        st*.push(RegionVisit(rid: rs[i], loop_depth: base_depth, is_cold_else:));
+    }.st,
+};
+
+/// Appends classified child [RegionVisit] entries of [kind] to [stack], marking `ElseHandle` handler arms as
+/// cold (`is_cold_else: true, loop_depth: 0`).
+local push_classified_children(
+    m: ZirModule,
+    kind: NodeKind,
+    base_depth: int,
+    is_cold_else: bool,
+    stack: [RegionVisit],
+) -> [RegionVisit] = match kind {
+    #theta(body) -> stack.push(
+        RegionVisit(rid: body, loop_depth: if is_cold_else { 0 } else { base_depth + 1 }, is_cold_else:),
+    ),
+    #lambda(body, _, _) -> stack.push(RegionVisit(rid: body, loop_depth: base_depth, is_cold_else:)),
+    #gamma(brs) -> push_classified_span(m, brs, base_depth, is_cold_else, stack),
+    #parBool(_, _, brs) -> push_classified_span(m, brs, base_depth, is_cold_else, stack),
+    #parFork(_, _, _, brs) -> push_classified_span(m, brs, base_depth, is_cold_else, stack),
+    #dagSchedule(_, brs, _) -> push_classified_span(m, brs, base_depth, is_cold_else, stack),
+    #elseHandle(body, arms_sp, def_arm) -> {
+        st1 = stack.push(RegionVisit(rid: body, loop_depth: base_depth, is_cold_else:));
+        st2 = match zir_else_arms(m, arms_sp) {
+            #none -> st1,
+            #some(arms) -> loop i {
+                initial .st = st1;
+                while i < arms.len;
+                st*.push(RegionVisit(rid: arms[i].handler, loop_depth: 0, is_cold_else: true));
+            }.st,
+        };
+        match def_arm {
+            #some(d) -> st2.push(RegionVisit(rid: d, loop_depth: 0, is_cold_else: true)),
+            #none -> st2,
+        }
+    },
+    _ -> stack,
+};
+
+/// Returns `true` iff [a] should sort strictly before [b] (non-cold first, then highest `loop_depth`).
+local visit_before(a: RegionVisit, b: RegionVisit) -> bool = if a.is_cold_else != b.is_cold_else {
+    !a.is_cold_else
+} else { a.loop_depth > b.loop_depth };
+
+/// Merges two already-sorted [RegionVisit] slices stably using [visit_before].
+local merge_visits(left: [RegionVisit], right: [RegionVisit]) -> [RegionVisit] {
+    loop {
+        initial .li = 0;
+        initial .ri = 0;
+        initial .acc: [RegionVisit] = [];
+        while li < left.len || ri < right.len;
+        if li < left.len && ri < right.len {
+            if visit_before(right[ri], left[li]) {
+                acc*.push(right[ri]);
+                ri' = ri + 1;
+            } else {
+                acc*.push(left[li]);
+                li' = li + 1;
+            };
+        } else if li < left.len {
+            acc*.push(left[li]);
+            li' = li + 1;
+        } else {
+            acc*.push(right[ri]);
+            ri' = ri + 1;
+        };
+    }.acc
+}
+
+/// Iterative bottom-up `O(n log n)` stable merge sort for [RegionVisit] by `(is_cold_else, -loop_depth)`.
+local sort_visits(xs: [RegionVisit]) -> [RegionVisit] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial .cur = xs;
+            initial .width = 1;
+            while width < n;
+            cur' = loop {
+                initial .pos = 0;
+                initial .next: [RegionVisit] = [];
+                while pos < n;
+                mid = if pos + width < n { pos + width } else { n };
+                end = if pos + width + width < n { pos + width + width } else { n };
+                left = loop k {
+                    initial .ls: [RegionVisit] = [];
+                    while pos + k < mid;
+                    ls*.push(cur[pos + k]);
+                }.ls;
+                right = loop k {
+                    initial .rs: [RegionVisit] = [];
+                    while mid + k < end;
+                    rs*.push(cur[mid + k]);
+                }.rs;
+                merged = merge_visits(left, right);
+                next' = loop j {
+                    initial .acc = next;
+                    while j < merged.len;
+                    acc*.push(merged[j]);
+                }.acc;
+                pos' = end;
+            }.next;
+            width' = width + width;
+        }.cur
+    }
+}
+
+/// Collects all regions reachable from [root], classifying `ElseHandle` handler arms as cold
+/// (`is_cold_else: true`, `loop_depth: 0`) while keeping `ElseHandle.body` at its enclosing depth.
+///
+/// Ordered non-cold hottest-first, with cold `ElseHandle` arms last.
+collect_func_regions_classified(m: ZirModule, root: RegionId) -> [RegionVisit] {
+    raw = loop {
+        initial .stack = [RegionVisit(rid: root, loop_depth: 0, is_cold_else: false)];
+        initial .out: [RegionVisit] = [];
+        while stack.len > 0;
+        (rest, visit) = stack.pop();
+        out*.push(visit);
+        stack' = if visit.rid >= 0 && visit.rid < m.regions.len {
+            reg = m.regions[visit.rid];
+            base_depth = if visit.is_cold_else { 0 } else {
+                visit.loop_depth + match reg.kind { #thetaBody -> 1, _ -> 0 }
+            };
+            loop i {
+                initial .st = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                st' = if nid >= 0 && nid < m.nodes.len {
+                    push_classified_children(m, m.nodes[nid].kind, base_depth, visit.is_cold_else, st)
+                } else { st };
+            }.st
+        } else { rest };
+    }.out;
+    sort_visits(raw)
+}
+
+/// Counts total ZIR nodes across all regions reachable from [root] in iterative `O(V + E)` time.
+count_func_nodes(m: ZirModule, root: RegionId) -> int {
+    empty_seen: int ->? bool = Map();
+    loop {
+        initial .stack = [root];
+        initial .seen = empty_seen;
+        initial .total = 0;
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        if seen.contains(rid) || rid < 0 || rid >= m.regions.len {
+            stack' = rest;
+        } else {
+            seen*.set(rid, true);
+            reg = m.regions[rid];
+            total' = total + reg.nodes.len;
+            stack' = loop i {
+                initial .st = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                st' = if nid >= 0 && nid < m.nodes.len {
+                    push_plain_children(m, m.nodes[nid].kind, st)
+                } else { st };
+            }.st;
+        };
+    }.total
+}
+
+/// Counts direct `#apply(#direct(fid))` call sites per function across [m] in `O(V + E)` time.
+count_direct_call_sites(m: ZirModule) -> [int] {
+    init_counts = for _ in 0..<m.funcs.len { 0 };
+    empty_seen: int ->? bool = Map();
+    init_stack = for f in m.funcs { f.body };
+    loop {
+        initial .stack = init_stack;
+        initial .seen = empty_seen;
+        initial .counts = init_counts;
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        if seen.contains(rid) || rid < 0 || rid >= m.regions.len {
+            stack' = rest;
+        } else {
+            seen*.set(rid, true);
+            reg = m.regions[rid];
+            step = loop i {
+                initial .st = rest;
+                initial .cs = counts;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    kind = m.nodes[nid].kind;
+                    cs' = match kind {
+                        #apply(#direct(callee)) -> if callee >= 0 && callee < cs.len {
+                            cs.set(callee, cs[callee] + 1)
+                        } else { cs },
+                        _ -> cs,
+                    };
+                    st' = push_plain_children(m, kind, st);
+                };
+            };
+            stack' = step.st;
+            counts' = step.cs;
+        };
+    }.counts
+}
+
+/// Returns `true` when [fid] returns a `Tuple` or `Record` value (enabling downstream projection folding and
+/// loop-record SROA).
+callee_returns_aggregate(m: ZirModule, fid: FuncId) -> bool = if fid < 0 || fid >= m.funcs.len {
+    false
+} else {
+    body_rid = m.funcs[fid].body;
+    if body_rid < 0 || body_rid >= m.regions.len { false } else {
+        res_vs = m.regions[body_rid].results;
+        loop i {
+            initial .found = false;
+            while i < res_vs.len && !found;
+            rv = res_vs[i];
+            by_ty = match zir_edge_fact(m, rv) {
+                #some(f) -> match f.ty { #tuple(_) -> true, #record(_) -> true, _ -> false },
+                #none -> false,
+            };
+            by_def = if by_ty { true } else if rv >= 0 && rv < m.values.len {
+                match m.values[rv].origin {
+                    #nodeOutput(def_nid, _) -> if def_nid >= 0 && def_nid < m.nodes.len {
+                        match m.nodes[def_nid].kind {
+                            #prim(#tupleMake) -> true,
+                            #prim(#recordMake) -> true,
+                            #prim(#recordWith(_)) -> true,
+                            _ -> false,
+                        }
+                    } else { false },
+                    _ -> false,
+                }
+            } else { false };
+            found' = by_ty || by_def;
+        }.found
+    }
+};
+
+/// Evaluates whether a direct-call site passes the cold-branch no-inline guard and per-caller total
+/// node-growth cap.
+allow_site_inline(p: SitePolicyInput) -> bool {
+    if p.is_cold_else && p.node_count > MAX_COLD_ELSE_INLINE_NODES { false } else if p.loop_depth == 0
+        && !p.is_cold_else
+        && p.node_count > MAX_COLD_MULTIUSE_NODES
+        && p.call_count > 1
+        && !p.returns_aggregate { false } else if p.caller_growth + p.node_count > p.caller_growth_cap {
+        false
+    } else {
+        is_hot_small = p.loop_depth > 0
+            && !p.is_cold_else
+            && (p.node_count <= HOT_SMALL_RESERVE_NODES || p.returns_aggregate);
+        total_cap = if is_hot_small || p.call_count <= 1 {
+            p.caller_total_cap + HOT_OR_SINGLE_USE_RESERVE
+        } else { p.caller_total_cap };
+        p.caller_nodes + p.node_count <= total_cap
+    }
+}

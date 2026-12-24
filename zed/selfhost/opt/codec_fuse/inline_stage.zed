@@ -1,0 +1,339 @@
+//! Cross-function `local` stage inlining and speculative fusion for multi-stage codec pipelines
+//! (`zed/selfhost/opt/codec_fuse/inline_stage.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/inline_stage.rs.
+
+import intern.interner.{SymId};
+import opt.codec_fuse.fold_norm.{normalize_array_fold_concat};
+import opt.codec_fuse.graph.{scan_region_stage_graph};
+import opt.codec_fuse.inline_stage_util.{
+    demote_dead_else_to_gamma,
+    find_single_direct_consumer,
+    inline_callee_before_apply,
+};
+import opt.codec_fuse.scan_real.{collect_else_atom_sequence};
+import opt.codec_fuse.types.{CodecCarrier, CodecStageSummary, ConsumerPlan, ProducerPlan, node_tree_uses_val};
+import opt.codec_fuse.unroll_undo.{collapse_unrolled_thetas_in_func, reconcile_unrolled_else_atoms};
+import opt.cross_fn_fuse_ir.ir_util.{collect_child_regions, get_node_at, get_region_at, node_ins, node_outs};
+import zir.arr.{contains_int};
+import zir.ir.{ZirModule, zir_edge_fact, zir_is_cryptosafe_func};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.validate.{validate_module};
+
+/// Precomputed `O(N)` per-function purity and `#theta` summary eliminating quadratic speculative clones.
+struct LeafStageSummary {
+    /// `is_pure_leaf[fid]` is `true` iff `fid` is non-cryptosafe, non-foreign, and contains no calls/ports.
+    is_pure_leaf: [bool],
+    /// `has_theta[fid]` is `true` iff `fid` is a pure leaf containing at least one `#theta` loop.
+    has_theta: [bool],
+}
+
+/// Computes per-function purity and `#theta` presence in a single linear pass over `m.funcs`.
+build_leaf_stage_summary(m: ZirModule) -> LeafStageSummary {
+    foreign = loop i {
+        initial .f: int ->? bool = Map();
+        while i < m.foreign_imports.len;
+        f*.set(m.foreign_imports[i].func, true);
+    }.f;
+    st = loop fid {
+        initial .pure: [bool] = [];
+        initial .theta: [bool] = [];
+        while fid < m.funcs.len;
+        is_for = foreign.get(fid) else #notFound -> @sentinel false;
+        (ok_pure, ok_theta) = if zir_is_cryptosafe_func(m, fid) || is_for { (false, false) } else {
+            scan_func_leaf_purity(m, m.funcs[fid].body)
+        };
+        pure*.push(ok_pure);
+        theta*.push(ok_theta);
+    };
+    LeafStageSummary(is_pure_leaf: st.pure, has_theta: st.theta)
+}
+
+/// Walks [root] returning `(is_pure_leaf, has_theta)` with early exit on `#portCall` or `#apply`.
+local scan_func_leaf_purity(m: ZirModule, root: RegionId) -> (bool, bool) {
+    st = loop {
+        initial .stack: [RegionId] = [root];
+        initial .impure = false;
+        initial .has_t = false;
+        while stack.len > 0 && !impure;
+        (rest, rid) = stack.pop();
+        nodes = get_region_at(m, rid).nodes;
+        step = loop i {
+            initial .sk = rest;
+            initial .imp = false;
+            initial .ht = has_t;
+            while i < nodes.len && !imp;
+            kind = get_node_at(m, nodes[i]).kind;
+            (imp1, ht1) = match kind {
+                #portCall(_, _) -> (true, ht),
+                #apply(_) -> (true, ht),
+                #theta(_) -> (false, true),
+                _ -> (false, ht),
+            };
+            imp' = imp1;
+            ht' = ht1;
+            if !imp1 {
+                kids = collect_child_regions(m, kind);
+                sk' = loop k {
+                    initial .s = sk;
+                    while k < kids.len;
+                    s*.push(kids[k]);
+                }.s;
+            };
+        };
+        stack' = step.sk;
+        impure' = step.imp;
+        has_t' = step.ht;
+    };
+    (!st.impure, !st.impure && st.has_t)
+}
+
+/// Returns `true` when [callee] is a distinct pure leaf function containing a `#theta` loop.
+is_leaf_loop(summary: LeafStageSummary, caller: FuncId, callee: FuncId) -> bool = callee != caller
+    && callee >= 0
+    && callee < summary.is_pure_leaf.len
+    && callee < summary.has_theta.len
+    && summary.is_pure_leaf[callee]
+    && summary.has_theta[callee];
+
+/// Attempts cross-function `#direct(callee)` producer -> consumer fusion inside [enclosing] ([caller_func]),
+/// rolling back on any invariant or `#elseHandle` atom-order mismatch.
+try_fuse_direct_callee_producer(
+    m: ZirModule,
+    enclosing: RegionId,
+    caller_func: FuncId,
+    is_crypto: bool,
+    summary: LeafStageSummary,
+    recognize_cons: (ZirModule, RegionId, ValueId, CodecCarrier, NodeId, ValueId, NodeId) -> #none
+        | #some(ConsumerPlan),
+    depends_on_prod: (ZirModule, RegionId, NodeId, ConsumerPlan) -> bool,
+    fuse_pair: (ZirModule, RegionId, ProducerPlan, ConsumerPlan) -> #none | #some(ZirModule),
+) -> (ZirModule, #none | #some(CodecStageSummary)) {
+    if is_crypto || caller_func < 0 || caller_func >= m.funcs.len { (m, #none) } else {
+        caller_body = m.funcs[caller_func].body;
+        reg = get_region_at(m, enclosing);
+        nodes = reg.nodes;
+        reg_results = reg.results;
+        st = loop idx {
+            initial .cur_m = m;
+            initial .pre_else: #none | #some([SymId]) = #none;
+            initial .res: #none | #some(CodecStageSummary) = #none;
+            while idx < nodes.len && match res { #none -> true, #some(_) -> false };
+            apply_nid = nodes[idx];
+            callee_opt = match get_node_at(cur_m, apply_nid).kind {
+                #apply(#direct(c)) -> #some(c),
+                _ -> #none,
+            };
+            (next_m, next_pre, next_res) = match callee_opt {
+                #none -> (cur_m, pre_else, #none),
+                #some(callee) -> {
+                    outs = node_outs(cur_m, apply_nid);
+                    if outs.len == 1 {
+                        out0 = outs[0];
+                        cand_ok = is_leaf_loop(summary, caller_func, callee)
+                            && !contains_int(reg_results, out0)
+                            && is_carrier_val(cur_m, out0)
+                            && has_potential_loop_consumer(cur_m, nodes, idx + 1, out0, caller_func, summary);
+                        if !cand_ok { (cur_m, pre_else, #none) } else {
+                            pre = match pre_else {
+                                #some(xs) -> xs,
+                                #none -> collect_else_atom_sequence(cur_m, caller_body),
+                            };
+                            match try_inline_and_fuse_candidate(
+                                cur_m,
+                                enclosing,
+                                caller_func,
+                                caller_body,
+                                apply_nid,
+                                callee,
+                                out0,
+                                pre,
+                                summary,
+                                recognize_cons,
+                                depends_on_prod,
+                                fuse_pair,
+                            ) {
+                                #some((cand, sum)) -> (cand, #some(pre), #some(sum)),
+                                #none -> (cur_m, #some(pre), #none),
+                            }
+                        }
+                    } else { (cur_m, pre_else, #none) }
+                },
+            };
+            cur_m' = next_m;
+            pre_else' = next_pre;
+            res' = next_res;
+        };
+        (st.cur_m, st.res)
+    }
+}
+
+/// Returns `true` when [val] has `#bytes`, `#array`, or `#str` edge type.
+local is_carrier_val(m: ZirModule, val: ValueId) -> bool = match zir_edge_fact(m, val) {
+    #some(ef) -> match ef.ty { #bytes -> true, #array(_) -> true, #str -> true, _ -> false },
+    #none -> false,
+};
+
+/// Returns `true` when [root_nid] or any nested child region contains a `#theta` node.
+local node_tree_has_theta(m: ZirModule, root_nid: NodeId) -> bool {
+    kind0 = get_node_at(m, root_nid).kind;
+    if match kind0 { #theta(_) -> true, _ -> false } { true } else {
+        loop {
+            initial .stack = collect_child_regions(m, kind0);
+            initial .hit = false;
+            while stack.len > 0 && !hit;
+            (rest, rid) = stack.pop();
+            nodes = get_region_at(m, rid).nodes;
+            step = loop i {
+                initial .sk = rest;
+                initial .h = false;
+                while i < nodes.len && !h;
+                k = get_node_at(m, nodes[i]).kind;
+                if match k { #theta(_) -> true, _ -> false } {
+                    h' = true;
+                } else {
+                    kids = collect_child_regions(m, k);
+                    sk' = loop j {
+                        initial .s = sk;
+                        while j < kids.len;
+                        s*.push(kids[j]);
+                    }.s;
+                };
+            };
+            stack' = step.sk;
+            hit' = step.h;
+        }.hit
+    }
+}
+
+/// Returns `true` when any node in `nodes[start..]` is a leaf-loop call or loop tree consuming [buf_val].
+local has_potential_loop_consumer(
+    m: ZirModule,
+    nodes: [NodeId],
+    start: int,
+    buf_val: ValueId,
+    caller_func: FuncId,
+    summary: LeafStageSummary,
+) -> bool = loop i {
+    initial .hit = false;
+    while start + i < nodes.len && !hit;
+    pos = start + i;
+    hit' = if pos >= 0 && pos < nodes.len {
+        nid = nodes[pos];
+        match get_node_at(m, nid).kind {
+            #apply(#direct(c)) -> is_leaf_loop(summary, caller_func, c)
+                && contains_int(node_ins(m, nid), buf_val),
+            #theta(_) -> node_tree_uses_val(m, nid, buf_val) && node_tree_has_theta(m, nid),
+            #gamma(_) -> node_tree_uses_val(m, nid, buf_val) && node_tree_has_theta(m, nid),
+            #elseHandle(_, _, _) -> node_tree_uses_val(m, nid, buf_val) && node_tree_has_theta(m, nid),
+            _ -> false,
+        }
+    } else { false };
+}.hit;
+
+/// Speculatively inlines [callee] (and optional single direct leaf consumer), collapses 4x unrolled loops,
+/// normalizes array folds, fuses one pair, and verifies `#elseHandle` parity + `validate_module`.
+local try_inline_and_fuse_candidate(
+    m: ZirModule,
+    enclosing: RegionId,
+    caller_func: FuncId,
+    caller_body: RegionId,
+    apply_nid: NodeId,
+    callee: FuncId,
+    buf_val: ValueId,
+    pre_else: [SymId],
+    summary: LeafStageSummary,
+    recognize_cons: (ZirModule, RegionId, ValueId, CodecCarrier, NodeId, ValueId, NodeId) -> #none
+        | #some(ConsumerPlan),
+    depends_on_prod: (ZirModule, RegionId, NodeId, ConsumerPlan) -> bool,
+    fuse_pair: (ZirModule, RegionId, ProducerPlan, ConsumerPlan) -> #none | #some(ZirModule),
+) -> #none | #some((ZirModule, CodecStageSummary)) {
+    match inline_callee_before_apply(m, enclosing, apply_nid, callee, buf_val) {
+        #none -> #none,
+        #some((c1, prod_out)) -> {
+            c2_opt = match find_single_direct_consumer(c1, enclosing, prod_out) {
+                #some((ca, cc, co)) -> if is_leaf_loop(summary, caller_func, cc) {
+                    match inline_callee_before_apply(c1, enclosing, ca, cc, co) {
+                        #some((cx, _)) -> #some(cx),
+                        #none -> #none,
+                    }
+                } else { #some(c1) },
+                #none -> #some(c1),
+            };
+            match c2_opt {
+                #none -> #none,
+                #some(c2) -> {
+                    (c3, enc3, cbody3) = if enclosing == caller_body {
+                        (cu, cnt) = collapse_unrolled_thetas_in_func(c2, caller_func);
+                        if cnt > 0 && caller_func >= 0 && caller_func < cu.funcs.len {
+                            b = cu.funcs[caller_func].body;
+                            (cu, b, b)
+                        } else { (cu, enclosing, caller_body) }
+                    } else { (c2, enclosing, caller_body) };
+                    (c4, norm_opt) = normalize_array_fold_concat(c3, enc3, false);
+                    _ignored = match norm_opt { #some(_) -> 0, #none -> 0 };
+                    sg = scan_region_stage_graph(c4, enc3, false, recognize_cons, depends_on_prod);
+                    match sg.next_pair {
+                        #none -> #none,
+                        #some((prod, cons)) -> match fuse_pair(c4, enc3, prod, cons) {
+                            #none -> #none,
+                            #some(c5) -> finalize_inlined_fusion(
+                                c5,
+                                caller_func,
+                                cbody3,
+                                prod,
+                                cons,
+                                pre_else,
+                            ),
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Demotes dead consumer `#elseHandle` if needed, reconciles unrolled atoms, and validates the fused module.
+local finalize_inlined_fusion(
+    cand: ZirModule,
+    caller_func: FuncId,
+    caller_body: RegionId,
+    prod: ProducerPlan,
+    cons: ConsumerPlan,
+    pre_else: [SymId],
+) -> #none | #some((ZirModule, CodecStageSummary)) {
+    c1 = if !same_sym_seq(collect_else_atom_sequence(cand, caller_body), pre_else)
+        && match get_node_at(cand, cons.elem_get_node).kind { #elseHandle(_, _, _) -> true, _ -> false } {
+        demote_dead_else_to_gamma(cand, cons.elem_get_node, cons.guard_cond_node)
+    } else { cand };
+    (c2, rec_ok) = reconcile_unrolled_else_atoms(c1, caller_body, pre_else);
+    if !rec_ok { #none } else {
+        match validate_module(c2) {
+            #err(_) -> #none,
+            #ok -> #some(
+                (
+                    c2,
+                    CodecStageSummary(
+                        func: caller_func,
+                        producer_role: prod.role,
+                        consumer_role: cons.role,
+                        carrier: prod.carrier,
+                        emit_sites_rewritten: prod.emit_sites,
+                        carried_state_slots: cons.state_slots.len,
+                        has_early_stop: match cons.early_stop_pred { #some(_) -> true, #none -> false },
+                    ),
+                ),
+            ),
+        }
+    }
+}
+
+/// Compares two `SymId` lists elementwise.
+local same_sym_seq(a: [SymId], b: [SymId]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        if a[i].raw != b[i].raw {
+            eq' = false;
+        };
+    }.eq;

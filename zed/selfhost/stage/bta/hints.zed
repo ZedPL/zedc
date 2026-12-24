@@ -1,0 +1,474 @@
+//! Per-node `NodeBta` derivation, region subtree summaries, and compile-time Hint Ceiling / Proof Erasure
+//! enforcement (`zed/selfhost/stage/bta/hints.zed`, `design/05-02 §3.7`).
+//!
+//! Mirrors: crates/zed-stage/src/bta/hints.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{span_cmp, span_synthetic};
+import stage.bta.types.{
+    BtaConfig,
+    BtaError,
+    BtaSeeds,
+    FuncBtaSummary,
+    HintEscape,
+    NodeBta,
+    ValueBta,
+    value_bta_dynamic,
+    value_bta_join,
+    value_bta_normalized,
+    value_bta_static,
+};
+import stage.core_arr.{get_int_or, min_int, u32_sentinel};
+import zir.facts.{ZirType};
+import zir.ir.{
+    ZirModule,
+    zir_else_arms,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Bijective ordering rank map for [HintEscapeKind] matching Rust derived `Ord`.
+local HINT_ESCAPE_KIND_RANK = { #dynamicFlow <-> 0, #runtimePortEscape <-> 1, #exportedProofReturn <-> 2 };
+
+/// Purity and effect summary accumulated over an RVSDG region subtree.
+struct RegionSubtreeSummary { is_pure: bool, effects: ValueBta }
+
+/// Pure bottom [RegionSubtreeSummary].
+region_subtree_pure() -> RegionSubtreeSummary = RegionSubtreeSummary(
+    is_pure: true,
+    effects: value_bta_static(),
+);
+
+/// Impure dynamic ceiling [RegionSubtreeSummary].
+region_subtree_impure_dynamic() -> RegionSubtreeSummary = RegionSubtreeSummary(
+    is_pure: false,
+    effects: value_bta_dynamic(),
+);
+
+/// Monotone join of two [RegionSubtreeSummary] values.
+region_subtree_merge(a: RegionSubtreeSummary, b: RegionSubtreeSummary) -> RegionSubtreeSummary {
+    is_pure = a.is_pure && b.is_pure;
+    eff = value_bta_join(a.effects, b.effects);
+    effects = if is_pure then eff else value_bta_join(eff, value_bta_dynamic());
+    RegionSubtreeSummary(is_pure:, effects: value_bta_normalized(effects))
+}
+
+/// Optional [RegionSubtreeSummary] merge helper.
+merge_opt_csum(a: RegionSubtreeSummary | #none, b: RegionSubtreeSummary | #none) -> RegionSubtreeSummary
+    | #none {
+    match (a, b) {
+        (#none, #none) -> #none,
+        (#none, y) -> y,
+        (x, #none) -> x,
+        (x, y) -> region_subtree_merge(x, y),
+    }
+}
+
+/// Enclosing lambda binding `(lambda_body_region, lambda_output_value)` for a nested region.
+struct EnclosingLambda { body: RegionId, lam_val: ValueId }
+
+/// Precomputed region-tree Euler tour, ownership, enclosing lambdas, and subtree purity summaries.
+struct RegionTreeMeta {
+    owner_func: [FuncId],
+    tin: [int],
+    tout: [int],
+    enclosing_lambda: [EnclosingLambda | #none],
+    post_order: [(RegionId, RegionId)],
+    subtree_summary: [RegionSubtreeSummary],
+}
+
+/// Returns `true` iff [child] lies inside [ancestor] using $O(1)$ Euler-tour timestamps.
+rmeta_is_inside(rmeta: RegionTreeMeta, child: RegionId, ancestor: RegionId) -> bool {
+    child >= 0
+        && ancestor >= 0
+        && child < rmeta.tin.len
+        && ancestor < rmeta.tin.len
+        && get_int_or(rmeta.tin, child, 0) >= get_int_or(rmeta.tin, ancestor, 0)
+        && get_int_or(rmeta.tout, child, 0) <= get_int_or(rmeta.tout, ancestor, 0)
+}
+
+/// Returns settled [RegionSubtreeSummary] for [rid] in `O(1)`.
+rmeta_region_summary(rmeta: RegionTreeMeta, rid: RegionId) -> RegionSubtreeSummary = if rid >= 0
+    && rid < rmeta.subtree_summary.len { rmeta.subtree_summary[rid] } else {
+    region_subtree_impure_dynamic()
+};
+
+/// Returns `true` iff region [rid] subtree is pure.
+rmeta_region_is_pure(rmeta: RegionTreeMeta, rid: RegionId) -> bool = rmeta_region_summary(rmeta, rid).is_pure;
+
+/// Returns `true` when values of [root] (or any nested container/union member) could carry a closure.
+zir_type_may_contain_closure(root: ZirType) -> bool {
+    loop {
+        initial stack: [ZirType] = [root];
+        initial .found = false;
+        while stack.len > 0 && !found;
+        (rest, ty) = stack.pop();
+        match ty {
+            #func(_, _) -> {
+                found' = true;
+            },
+            #unknown -> {
+                found' = true;
+            },
+            #tuple(xs) -> {
+                stack' = loop i {
+                    initial .s = rest;
+                    while i < xs.len;
+                    s' = match xs[i] { x -> s.push(x) };
+                }.s;
+            },
+            #union(xs) -> {
+                stack' = loop i {
+                    initial .s = rest;
+                    while i < xs.len;
+                    s' = match xs[i] { x -> s.push(x) };
+                }.s;
+            },
+            #record(fs) -> {
+                stack' = loop i {
+                    initial .s = rest;
+                    while i < fs.len;
+                    s' = match fs[i] { f -> s.push(f.ty) };
+                }.s;
+            },
+            #array(e) -> {
+                stack' = rest.push(e);
+            },
+            #set(e) -> {
+                stack' = rest.push(e);
+            },
+            #map(k, v) -> {
+                stack' = rest.push(k).push(v);
+            },
+            _ -> {
+                stack' = rest;
+            },
+        };
+    }.found
+}
+
+/// Joins settled `ValueBta` entries for every valid `ValueId` in [vids] into [acc0].
+local join_value_bta_list(acc0: ValueBta, vids: [int], values: [ValueBta]) -> ValueBta {
+    loop i {
+        initial .a = acc0;
+        while i < vids.len;
+        a' = match vids[i] {
+            v -> if v >= 0 && v < values.len { match values[v] { vb -> value_bta_join(a, vb) } } else { a },
+        };
+    }.a
+}
+
+/// Derives per-node `NodeBta` classifications from settled [values], [closure_sums], and [funcs].
+derive_node_bta(
+    m: ZirModule,
+    rmeta: RegionTreeMeta,
+    values: [ValueBta],
+    closure_sums: [RegionSubtreeSummary | #none],
+    funcs: [FuncBtaSummary],
+    seeds: BtaSeeds,
+) -> [NodeBta] {
+    loop nid {
+        initial .out: [NodeBta] = [];
+        while nid < m.nodes.len;
+        out' = match m.nodes[nid] {
+            nd -> {
+                ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+                outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+                acc2 = join_value_bta_list(
+                    join_value_bta_list(value_bta_static(), ins, values),
+                    outs,
+                    values,
+                );
+                is_pure = node_is_pure(m, rmeta, nd.kind, ins, closure_sums, funcs, seeds);
+                acc = if !is_pure then value_bta_join(acc2, value_bta_dynamic()) else acc2;
+                out.push(
+                    NodeBta(
+                        bt: acc.bt,
+                        stage: acc.stage,
+                        is_pure:,
+                        is_untrusted: acc.is_untrusted,
+                        is_secret: acc.is_secret,
+                        is_hint: acc.is_hint,
+                        is_proof: acc.is_proof,
+                    ),
+                )
+            },
+        };
+    }.out
+}
+
+/// Checks whether RVSDG node [kind] is pure under [rmeta], [closure_sums], [funcs], and [seeds].
+local node_is_pure(
+    m: ZirModule,
+    rmeta: RegionTreeMeta,
+    kind: NodeKind,
+    ins: [ValueId],
+    closure_sums: [RegionSubtreeSummary | #none],
+    funcs: [FuncBtaSummary],
+    seeds: BtaSeeds,
+) -> bool {
+    all_brs_pure = (sp: IdSpan) -> match zir_region_pool_slice(m, sp) {
+        #none -> true,
+        #some(rs) -> loop i {
+            initial .ok = true;
+            while i < rs.len && ok;
+            ok' = match rs[i] { r -> rmeta_region_is_pure(rmeta, r) };
+        }.ok,
+    };
+    match kind {
+        #portCall(port, op) -> op == #read && seeds.pinned_ports.contains(port.raw),
+        #prim(#boxAllocZeroed) -> false,
+        #prim(#writeHoleSlot) -> false,
+        #apply(#direct(callee)) -> if callee >= 0 && callee < funcs.len {
+            match funcs[callee] { f -> f.is_pure_static_callable }
+        } else { false },
+        #apply(#indirect) -> match ins[0] {
+            #outOfBounds -> false,
+            c -> if c >= 0 && c < closure_sums.len {
+                match closure_sums[c] { #none -> false, s -> s.is_pure }
+            } else { false },
+        },
+        #gamma(brs) -> all_brs_pure(brs),
+        #parBool(_, _, brs) -> all_brs_pure(brs),
+        #parFork(_, _, _, brs) -> all_brs_pure(brs),
+        #dagSchedule(_, chunks, _) -> all_brs_pure(chunks),
+        #theta(body) -> rmeta_region_is_pure(rmeta, body),
+        #elseHandle(body, arms, def_arm) -> {
+            b_ok = rmeta_region_is_pure(rmeta, body);
+            a_ok = match zir_else_arms(m, arms) {
+                #none -> true,
+                #some(xs) -> loop i {
+                    initial .ok = true;
+                    while i < xs.len && ok;
+                    ok' = match xs[i] { arm -> rmeta_region_is_pure(rmeta, arm.handler) };
+                }.ok,
+            };
+            d_ok = match def_arm { #none -> true, #some(d) -> rmeta_region_is_pure(rmeta, d) };
+            b_ok && a_ok && d_ok
+        },
+        _ -> true,
+    }
+}
+
+/// Validates Hint Ceiling (`§3.7(1)`) and Proof Erasure (`§3.7(2)`).
+validate_hint_ceiling(
+    m: ZirModule,
+    rmeta: RegionTreeMeta,
+    values: [ValueBta],
+    seeds: BtaSeeds,
+    config: BtaConfig,
+) -> #ok | #err(BtaError) {
+    e1 = collect_dynamic_hint_escapes(m, rmeta, values, []);
+    e2 = collect_port_hint_escapes(m, rmeta, values, seeds, e1);
+    e3 = if config.reject_exported_proof_return { collect_exported_proof_escapes(m, values, e2) } else { e2 };
+    if e3.len == 0 { #ok } else { #err(#hintEscapesToDynamic(sort_dedup_escapes(e3))) }
+}
+
+/// Collects hint/proof values that escaped to `#dynamicBt`.
+local collect_dynamic_hint_escapes(
+    m: ZirModule,
+    rmeta: RegionTreeMeta,
+    values: [ValueBta],
+    acc0: [HintEscape],
+) -> [HintEscape] {
+    loop vid {
+        initial .acc = acc0;
+        while vid < m.values.len && vid < values.len;
+        acc' = match values[vid] {
+            vb -> if (vb.is_hint || vb.is_proof) && vb.bt == #dynamicBt {
+                match m.values[vid] {
+                    vdef -> {
+                        func = get_int_or(rmeta.owner_func, vdef.region, u32_sentinel());
+                        (node_opt, sp) = match vdef.origin {
+                            #nodeOutput(nid, _) -> (
+                                #some(nid),
+                                match zir_node_span(m, nid) { #none -> span_synthetic(), #some(s) -> s },
+                            ),
+                            #regionParam(_, _) -> (
+                                #none,
+                                if func >= 0 && func < m.funcs.len {
+                                    match m.funcs[func] { f -> f.span }
+                                } else { span_synthetic() },
+                            ),
+                        };
+                        acc.push(
+                            HintEscape(
+                                value: #some(vid),
+                                node: node_opt,
+                                func:,
+                                kind: #dynamicFlow,
+                                span: sp,
+                            ),
+                        )
+                    },
+                }
+            } else { acc },
+        };
+    }.acc
+}
+
+/// Collects unpinned runtime `PortCall`s consuming a hint or proof value.
+local collect_port_hint_escapes(
+    m: ZirModule,
+    rmeta: RegionTreeMeta,
+    values: [ValueBta],
+    seeds: BtaSeeds,
+    acc0: [HintEscape],
+) -> [HintEscape] {
+    loop nid {
+        initial .acc = acc0;
+        while nid < m.nodes.len;
+        acc' = match m.nodes[nid] {
+            nd -> {
+                unpinned_port = match nd.kind {
+                    #portCall(port, op) -> !(op == #read && seeds.pinned_ports.contains(port.raw)),
+                    _ -> false,
+                };
+                if !unpinned_port { acc } else {
+                    ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+                    func = get_int_or(rmeta.owner_func, nd.region, u32_sentinel());
+                    sp = match zir_node_span(m, nid) { #none -> span_synthetic(), #some(s) -> s };
+                    loop j {
+                        initial .a2 = acc;
+                        while j < ins.len;
+                        a2' = match ins[j] {
+                            iv -> if iv >= 0 && iv < values.len {
+                                match values[iv] {
+                                    vb -> if vb.is_hint || vb.is_proof {
+                                        a2.push(
+                                            HintEscape(
+                                                value: #some(iv),
+                                                node: #some(nid),
+                                                func:,
+                                                kind: #runtimePortEscape,
+                                                span: sp,
+                                            ),
+                                        )
+                                    } else { a2 },
+                                }
+                            } else { a2 },
+                        };
+                    }.a2
+                }
+            },
+        };
+    }.acc
+}
+
+/// Collects exported functions directly returning un-erased `#proof` witnesses.
+local collect_exported_proof_escapes(m: ZirModule, values: [ValueBta], acc0: [HintEscape]) -> [HintEscape] {
+    loop fid {
+        initial .acc = acc0;
+        while fid < m.funcs.len;
+        acc' = match m.funcs[fid] {
+            f -> if f.exported && f.body >= 0 && f.body < m.regions.len {
+                match m.regions[f.body] {
+                    reg -> loop j {
+                        initial .a2 = acc;
+                        while j < reg.results.len;
+                        a2' = match reg.results[j] {
+                            rv -> if rv >= 0 && rv < values.len {
+                                match values[rv] {
+                                    vb -> if vb.is_proof {
+                                        a2.push(
+                                            HintEscape(
+                                                value: #some(rv),
+                                                node: #none,
+                                                func: fid,
+                                                kind: #exportedProofReturn,
+                                                span: f.span,
+                                            ),
+                                        )
+                                    } else { a2 },
+                                }
+                            } else { a2 },
+                        };
+                    }.a2,
+                }
+            } else { acc },
+        };
+    }.acc
+}
+
+/// Ordering comparator on `HintEscape` matching Rust derived `Ord`.
+local hint_escape_cmp(a: HintEscape, b: HintEscape) -> int {
+    opt_cmp = (x: #none | #some(int), y: #none | #some(int)) -> match (x, y) {
+        (#none, #none) -> 0,
+        (#none, #some(_)) -> -1,
+        (#some(_), #none) -> 1,
+        (#some(p), #some(q)) -> if p < q then -1 else if p > q then 1 else 0,
+    };
+    ka = HINT_ESCAPE_KIND_RANK[a.kind];
+    kb = HINT_ESCAPE_KIND_RANK[b.kind];
+    c1 = opt_cmp(a.value, b.value);
+    if c1 != 0 { c1 } else {
+        c2 = opt_cmp(a.node, b.node);
+        if c2 != 0 { c2 } else if a.func != b.func { if a.func < b.func then -1 else 1 } else if ka != kb {
+            if ka < kb then -1 else 1
+        } else { span_cmp(a.span, b.span) }
+    }
+}
+
+/// Deterministically sorts and deduplicates `[HintEscape]` witnesses in $O(n \log n)$.
+local sort_dedup_escapes(xs: [HintEscape]) -> [HintEscape] {
+    n = xs.len;
+    def_e = HintEscape(value: #none, node: #none, func: 0, kind: #dynamicFlow, span: span_synthetic());
+    sorted = if n <= 1 { xs } else {
+        loop {
+            initial .cur = xs;
+            initial width = 1;
+            while width < n;
+            next = loop k {
+                initial .out: [HintEscape] = [];
+                initial ia = 0;
+                initial mid = min_int(width, n);
+                initial ib = min_int(width, n);
+                initial hi = min_int(width * 2, n);
+                while k < n;
+                adv = ia >= mid && ib >= hi;
+                ia0 = if adv then hi else ia;
+                mid0 = if adv then min_int(hi + width, n) else mid;
+                ib0 = if adv then mid0 else ib;
+                hi0 = if adv then min_int(hi + width * 2, n) else hi;
+                if adv {
+                    mid' = mid0;
+                    hi' = hi0;
+                };
+                if ia0 < mid0 && ib0 < hi0 {
+                    a = cur[ia0] else #outOfBounds -> @sentinel def_e;
+                    b = cur[ib0] else #outOfBounds -> @sentinel def_e;
+                    if hint_escape_cmp(a, b) <= 0 {
+                        out' = out.push(a);
+                        ia' = ia0 + 1;
+                        ib' = ib0;
+                    } else {
+                        out' = out.push(b);
+                        ia' = ia0;
+                        ib' = ib0 + 1;
+                    };
+                } else if ia0 < mid0 {
+                    out' = out.push(cur[ia0] else #outOfBounds -> @sentinel def_e);
+                    ia' = ia0 + 1;
+                    ib' = ib0;
+                } else {
+                    out' = out.push(cur[ib0] else #outOfBounds -> @sentinel def_e);
+                    ia' = ia0;
+                    ib' = ib0 + 1;
+                };
+            }.out;
+            cur' = next;
+            width' = width * 2;
+        }.cur
+    };
+    loop i {
+        initial .out: [HintEscape] = [];
+        while i < sorted.len;
+        e = sorted[i];
+        if out.len == 0 || hint_escape_cmp(out[out.len - 1], e) != 0 {
+            out' = out.push(e);
+        };
+    }.out
+}

@@ -1,0 +1,432 @@
+//! Unit tests for `driver.dirty_cone.engine` and `driver.dirty_cone.replay`.
+
+import driver.dirty_cone.{ConeEdgeSpec, ConeEvalErr, ConeNodeId, ConeNodeSpec, DirtyConeError, cone_node_id};
+import driver.dirty_cone.engine.{
+    cone_hash_int_val,
+    dirty_cone_engine_new,
+    dirty_cone_engine_with_limits,
+    engine_commit_wave,
+    engine_evict_older_than,
+    engine_get_value,
+    engine_release_all,
+    engine_snapshot_outputs,
+};
+import driver.dirty_cone.graph.{DirtyConeGraph, dirty_cone_graph_new};
+import driver.dirty_cone.replay.{
+    ReplayWaveInput,
+    replay_log_and_verify,
+    replay_log_new,
+    replay_log_record_eviction,
+    replay_log_record_wave,
+    replay_log_verify_chain,
+    replay_log_verify_wave_match,
+};
+import driver.dirty_cone.stage.{stage_hash_int_val};
+import rt.memo.{MemoLimits, fact_addr_eq, fact_addr_zero};
+import zir.ddg_rank.{version_rank_new};
+
+/// Helper constructing a node spec.
+local mk_spec(id: int, step: int, calm: bool) -> ConeNodeSpec = ConeNodeSpec(
+    id: cone_node_id(id),
+    fact_addr: stage_hash_int_val(id + 900),
+    rank: version_rank_new(0, step),
+    mode: if calm then #calmBarrier else #monotone,
+    zir_value: #none,
+);
+
+/// Builds a 5-node diamond + standalone sink graph: 0 (in) -> 2 (monotone, x mod 2), 3 (monotone, x + y); 1
+/// (in) -> 3; 2, 3 -> 4 (calmBarrier sink); 5 (in & sink).
+local mk_diamond_graph() -> DirtyConeGraph | #none {
+    nodes = [
+        mk_spec(0, 0, false),
+        mk_spec(1, 0, false),
+        mk_spec(2, 1, false),
+        mk_spec(3, 1, false),
+        mk_spec(4, 2, true),
+        mk_spec(5, 0, false),
+    ];
+    edges = [
+        ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(2)),
+        ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(3)),
+        ConeEdgeSpec(src: cone_node_id(1), dst: cone_node_id(3)),
+        ConeEdgeSpec(src: cone_node_id(2), dst: cone_node_id(4)),
+        ConeEdgeSpec(src: cone_node_id(3), dst: cone_node_id(4)),
+    ];
+    match dirty_cone_graph_new(nodes, edges) { #ok(g) -> g, #err(_) -> #none }
+}
+
+/// Deterministic evaluator for `mk_diamond_graph`.
+local eval_diamond(id: ConeNodeId, pvals: [int]) -> #ok(int) | #err(DirtyConeError) {
+    p0 = pvals[0] else #outOfBounds -> @sentinel 0;
+    p1 = pvals[1] else #outOfBounds -> @sentinel 0;
+    if id.raw == 2 { #ok(p0 mod 2) } else if id.raw == 3 { #ok(p0 + p1) } else { #ok(p0 * 10 + p1) }
+}
+
+/// Failing evaluator to test `#evalFailed` propagation.
+local eval_fail(id: ConeNodeId, _pvals: [int]) -> #ok(int) | #err(DirtyConeError) = #err(
+    #evalFailed(ConeEvalErr(id:, detail: "boom")),
+);
+
+/// Tests `engine.zed` waves, early cutoff, CALM barrier, eviction/restore, error paths, and release_all.
+test_engine_waves_cutoff_evict_and_errors() -> bool {
+    match mk_diamond_graph() {
+        #none -> false,
+        g -> {
+            e0 = dirty_cone_engine_new(g);
+            gv_oob = engine_get_value(e0, cone_node_id(99)) is #err(#outOfBoundsNode(_))
+                && engine_get_value(e0, cone_node_id(-1)) is #err(#outOfBoundsNode(_));
+            gv_none = engine_get_value(e0, cone_node_id(0)) is #ok(#none);
+            h_eq = fact_addr_eq(cone_hash_int_val(42), stage_hash_int_val(42));
+
+            // Missing input value error (delta for 0 without 1).
+            err_miss = engine_commit_wave(e0, 1, [(cone_node_id(0), 2)], eval_diamond) is #err(
+                #missingInputValue(_),
+            );
+            // Eval error.
+            err_eval = engine_commit_wave(
+                e0,
+                1,
+                [(cone_node_id(0), 2), (cone_node_id(1), 3)],
+                eval_fail,
+            ) is #err(#evalFailed(_));
+            // Budget error on input stage and on derived stage.
+            e_lim1 = dirty_cone_engine_with_limits(
+                g,
+                MemoLimits(has_max_entries: true, max_entries: 0, has_max_bytes: false, max_bytes: 0),
+            );
+            err_bud1 = engine_commit_wave(e_lim1, 1, [(cone_node_id(0), 2)], eval_diamond) is #err(#memo(_));
+            e_lim2 = dirty_cone_engine_with_limits(
+                g,
+                MemoLimits(has_max_entries: true, max_entries: 2, has_max_bytes: false, max_bytes: 0),
+            );
+            err_bud2 = engine_commit_wave(
+                e_lim2,
+                1,
+                [(cone_node_id(0), 2), (cone_node_id(1), 3)],
+                eval_diamond,
+            ) is #err(#memo(_));
+
+            // Wave 1: full initial commit including sink-input node 5.
+            w1_ok = match engine_commit_wave(
+                e0,
+                1,
+                [(cone_node_id(0), 2), (cone_node_id(1), 3), (cone_node_id(5), 7)],
+                eval_diamond,
+            ) {
+                #err(_) -> false,
+                #ok((e1, r1)) -> {
+                    gv4 = match engine_get_value(e1, cone_node_id(4)) {
+                        #ok(#some((v, _))) -> v == 5,
+                        _ -> false,
+                    };
+                    snaps = engine_snapshot_outputs(e1);
+                    gv_trunc = engine_get_value(e1 with { cached_digest = [] }, cone_node_id(0)) is #ok(_);
+                    // Wave 2: identical input 0 -> input cutoff; non-monotonic epoch err check.
+                    err_ep = engine_commit_wave(e1, 1, [(cone_node_id(0), 2)], eval_diamond) is #err(
+                        #nonMonotonicEpoch(_),
+                    );
+                    w2_ok = match engine_commit_wave(e1, 2, [(cone_node_id(0), 2)], eval_diamond) {
+                        #err(_) -> false,
+                        #ok((e2, r2)) -> {
+                            // Wave 3: input 0 changes 2 -> 4 (node 2 stays 0 -> derived cutoff! node 3
+                            // changes 5 -> 7).
+                            match engine_commit_wave(e2, 3, [(cone_node_id(0), 4)], eval_diamond) {
+                                #err(_) -> false,
+                                #ok((e3, r3)) -> {
+                                    // Evict nothing (min_epoch=1), then evict older than 3 (evicts 1 and 5).
+                                    (_, rem0) = engine_evict_older_than(e3, 1);
+                                    // 4-node graph: 0->3, 1->2->3 to hit eval_node missing initialized
+                                    // derived pred (pred 2).
+                                    err_der_miss = match dirty_cone_graph_new(
+                                        [
+                                            mk_spec(0, 0, false),
+                                            mk_spec(1, 0, false),
+                                            mk_spec(2, 1, false),
+                                            mk_spec(3, 2, false),
+                                        ],
+                                        [
+                                            ConeEdgeSpec(src: cone_node_id(0), dst: cone_node_id(3)),
+                                            ConeEdgeSpec(src: cone_node_id(1), dst: cone_node_id(2)),
+                                            ConeEdgeSpec(src: cone_node_id(2), dst: cone_node_id(3)),
+                                        ],
+                                    ) {
+                                        #err(_) -> false,
+                                        #ok(g4) -> match engine_commit_wave(
+                                            dirty_cone_engine_new(g4),
+                                            1,
+                                            [(cone_node_id(0), 1), (cone_node_id(1), 2)],
+                                            eval_diamond,
+                                        ) {
+                                            #err(_) -> false,
+                                            #ok((eg4, _)) -> {
+                                                // Evict 1 and 2, keep 0 and 3 cached; update 0 -> evaluates 3
+                                                // -> pred 2 missing & derived!
+                                                eg4_ev = eg4 with {
+                                                    cached_present = [true, false, false, true],
+                                                };
+                                                m1 = engine_commit_wave(
+                                                    eg4_ev,
+                                                    2,
+                                                    [(cone_node_id(0), 9)],
+                                                    eval_diamond,
+                                                ) is #err(#missingInputValue(_));
+                                                // Also test pred 2 evicted while root 1 IS cached
+                                                // (evict_find_missing_input_root returns #none -> @sentinel
+                                                // pred).
+                                                eg4_ev2 = eg4 with {
+                                                    cached_present = [true, true, false, true],
+                                                };
+                                                m2 = engine_commit_wave(
+                                                    eg4_ev2,
+                                                    2,
+                                                    [(cone_node_id(0), 9)],
+                                                    eval_diamond,
+                                                ) is #err(#missingInputValue(_));
+                                                (_, _) = engine_evict_older_than(
+                                                    eg4 with { cached_len = 0 },
+                                                    99,
+                                                );
+                                                m1 && m2
+                                            },
+                                        },
+                                    };
+                                    // Restore-without-propagate: evict 2 at epoch 1, keep 0,1,3,4 cached,
+                                    // update 1 -> 3->4 restores 2!
+                                    (e3_ev2, _) = engine_evict_older_than(
+                                        e3 with { cached_last_epoch = [3, 3, 1, 3, 3, 3] },
+                                        2,
+                                    );
+                                    rest_ok = engine_commit_wave(
+                                        e3_ev2,
+                                        4,
+                                        [(cone_node_id(1), 9)],
+                                        eval_diamond,
+                                    ) is #ok(_);
+                                    (e4, rem1) = engine_evict_older_than(e3, 3);
+                                    // Evict all older than 4, then restore via wave 4.
+                                    (e5, rem2) = engine_evict_older_than(e4, 4);
+                                    // Missing evicted input root error when only 0 is supplied after 1 was
+                                    // evicted.
+                                    err_ev_miss = engine_commit_wave(
+                                        e5,
+                                        4,
+                                        [(cone_node_id(0), 6)],
+                                        eval_diamond,
+                                    ) is #err(#missingInputValue(_));
+                                    w4_ok = match engine_commit_wave(
+                                        e5,
+                                        4,
+                                        [(cone_node_id(0), 6), (cone_node_id(1), 3)],
+                                        eval_diamond,
+                                    ) {
+                                        #err(_) -> false,
+                                        #ok((e6, _)) -> {
+                                            (e7, rel) = engine_release_all(e6);
+                                            rel > 0 && e7.cached_len == 0
+                                        },
+                                    };
+                                    r2.cutoff_nodes.len == 1
+                                        && r3.cutoff_nodes.len == 1
+                                        && rem0 == 0
+                                        && rem1 > 0
+                                        && rem2 > 0
+                                        && err_der_miss
+                                        && rest_ok
+                                        && err_ev_miss
+                                        && w4_ok
+                                },
+                            }
+                        },
+                    };
+                    r1.calm_barriers_fired.len == 1 && gv4 && snaps.len == 2 && gv_trunc && err_ep && w2_ok
+                },
+            };
+
+            gv_oob && gv_none && h_eq && err_miss && err_eval && err_bud1 && err_bud2 && w1_ok
+        },
+    }
+}
+
+/// Tests `replay.zed` recording, chain verification, tamper detection, wave matching, and full replay.
+test_replay_log_verify_and_tamper() -> bool {
+    match mk_diamond_graph() {
+        #none -> false,
+        g -> {
+            e0 = dirty_cone_engine_new(g);
+            l0 = replay_log_new(g);
+            // Record eviction at boundary 0 (0 evicted).
+            (l1, _) = replay_log_record_eviction(l0, 1, 0);
+            w1_in = ReplayWaveInput(epoch: 1, deltas: [(cone_node_id(0), 2), (cone_node_id(1), 3)]);
+            w2_in = ReplayWaveInput(epoch: 2, deltas: [(cone_node_id(0), 4)]);
+            match engine_commit_wave(e0, w1_in.epoch, w1_in.deltas, eval_diamond) {
+                #err(_) -> false,
+                #ok((e1, r1)) -> {
+                    (l2, _) = replay_log_record_wave(l1, r1);
+                    (e2, ev_cnt1) = engine_evict_older_than(e1, 1);
+                    (l3, _) = replay_log_record_eviction(l2, 1, ev_cnt1);
+                    match engine_commit_wave(e2, w2_in.epoch, w2_in.deltas, eval_diamond) {
+                        #err(_) -> false,
+                        #ok((e3, r2)) -> {
+                            (l4, _) = replay_log_record_wave(l3, r2);
+                            (_, ev_cnt2) = engine_evict_older_than(e3, 2);
+                            (l5, _) = replay_log_record_eviction(l4, 2, ev_cnt2);
+
+                            // Clean chain verify + full replay.
+                            ch_ok = replay_log_verify_chain(l5) is #ok(_);
+                            rep_ok = match replay_log_and_verify(
+                                l5,
+                                dirty_cone_engine_new(g),
+                                [w1_in, w2_in],
+                                eval_diamond,
+                            ) {
+                                #ok((_, vr)) -> vr.waves_replayed == 2 && vr.total_evaluated > 0,
+                                #err(_) -> false,
+                            };
+
+                            if l5.evictions.len >= 3 && l4.records.len >= 2 {
+                                // Tamper tests for verify_chain:
+                                // 1. Out-of-order eviction boundary.
+                                bad_ev_ord = l5 with { evictions = [l5.evictions[2], l5.evictions[0]] };
+                                err_ev_ord = replay_log_verify_chain(bad_ev_ord) is #err(
+                                    #replayDivergence(_),
+                                );
+                                // 2. Non-monotonic epoch in wave records.
+                                bad_mono = l4 with {
+                                    records = [l4.records[0], l4.records[1] with { epoch = 1 }],
+                                };
+                                err_mono = replay_log_verify_chain(bad_mono) is #err(#replayDivergence(_));
+                                // 3. Tampered wave digest.
+                                bad_w_dig = l4 with {
+                                    records = [
+                                        l4.records[0] with { record_digest = fact_addr_zero() },
+                                        l4.records[1],
+                                    ],
+                                };
+                                err_w_dig = replay_log_verify_chain(bad_w_dig) is #err(#replayDivergence(_));
+                                // 4. Tampered eviction digest at boundary 0 and at tail.
+                                bad_ev0 = l5 with {
+                                    evictions = [
+                                        l5.evictions[0] with { record_digest = fact_addr_zero() },
+                                        l5.evictions[1],
+                                        l5.evictions[2],
+                                    ],
+                                };
+                                err_ev0 = replay_log_verify_chain(bad_ev0) is #err(#replayDivergence(_));
+                                bad_ev_tail = l5 with {
+                                    evictions = [
+                                        l5.evictions[0],
+                                        l5.evictions[1],
+                                        l5.evictions[2] with { record_digest = fact_addr_zero() },
+                                    ],
+                                };
+                                err_ev_tail = replay_log_verify_chain(bad_ev_tail) is #err(
+                                    #replayDivergence(_),
+                                );
+
+                                // Wave match error paths.
+                                wm_oob = replay_log_verify_wave_match(l5, 9, r1) is #err(
+                                    #replayDivergence(_),
+                                );
+                                wm_ep = replay_log_verify_wave_match(l5, 0, r1 with { epoch = 99 }) is #err(
+                                    #replayDivergence(_),
+                                );
+                                wm_in = replay_log_verify_wave_match(
+                                    l5,
+                                    0,
+                                    r1 with { input_digests = [] },
+                                ) is #err(#replayDivergence(_));
+                                wm_ev = replay_log_verify_wave_match(
+                                    l5,
+                                    0,
+                                    r1 with { evaluated_nodes = [] },
+                                ) is #err(#replayDivergence(_));
+                                wm_out = replay_log_verify_wave_match(
+                                    l5,
+                                    0,
+                                    r1 with { output_digests = [] },
+                                ) is #err(#replayDivergence(_));
+
+                                // replay_log_and_verify error paths: bad chain, wrong graph, wrong wave
+                                // count, eval fail, wave divergence, eviction mismatch.
+                                rv_chain = replay_log_and_verify(
+                                    bad_w_dig,
+                                    dirty_cone_engine_new(g),
+                                    [w1_in, w2_in],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+                                g_other = match dirty_cone_graph_new([mk_spec(0, 0, false)], []) {
+                                    #ok(go) -> go,
+                                    #err(_) -> g,
+                                };
+                                rv_graph = replay_log_and_verify(
+                                    l5,
+                                    dirty_cone_engine_new(g_other),
+                                    [w1_in, w2_in],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+                                rv_cnt = replay_log_and_verify(
+                                    l5,
+                                    dirty_cone_engine_new(g),
+                                    [w1_in],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+                                rv_eval = replay_log_and_verify(
+                                    l5,
+                                    dirty_cone_engine_new(g),
+                                    [w1_in, w2_in],
+                                    eval_fail,
+                                ) is #err(#evalFailed(_));
+                                rv_div = replay_log_and_verify(
+                                    l5,
+                                    dirty_cone_engine_new(g),
+                                    [
+                                        ReplayWaveInput(
+                                            epoch: 1,
+                                            deltas: [(cone_node_id(0), 99), (cone_node_id(1), 3)],
+                                        ),
+                                        w2_in,
+                                    ],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+                                (l_bad_ev_mid, _) = replay_log_record_eviction(l0, 1, 99);
+                                rv_ev_mid = replay_log_and_verify(
+                                    l_bad_ev_mid,
+                                    dirty_cone_engine_new(g),
+                                    [],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+                                (l_bad_ev_pre, _) = replay_log_record_wave(l_bad_ev_mid, r1);
+                                rv_ev_pre = replay_log_and_verify(
+                                    l_bad_ev_pre,
+                                    dirty_cone_engine_new(g),
+                                    [w1_in],
+                                    eval_diamond,
+                                ) is #err(#replayDivergence(_));
+
+                                ch_ok
+                                    && rep_ok
+                                    && err_ev_ord
+                                    && err_mono
+                                    && err_w_dig
+                                    && err_ev0
+                                    && err_ev_tail
+                                    && wm_oob
+                                    && wm_ep
+                                    && wm_in
+                                    && wm_ev
+                                    && wm_out
+                                    && rv_chain
+                                    && rv_graph
+                                    && rv_cnt
+                                    && rv_eval
+                                    && rv_div
+                                    && rv_ev_mid
+                                    && rv_ev_pre
+                            } else { false }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}

@@ -1,0 +1,364 @@
+//! `ZST1` symbol-table decoder and bidirectional `kernel.value_types` <-> `RtStoreVal` codecs supporting
+//! `driver.r7_wire_eval_store` (`R7-03b/persist-store`).
+//!
+//! Mirrors: crates/zed-driver/src/r7_wire_eval.rs
+
+import intern.interner.{SymId, sym_id};
+import kernel.error.{BuiltinAtoms};
+import kernel.value_types.{
+    RecordEntry,
+    ValArena,
+    ValId,
+    val_atom,
+    val_bool,
+    val_bytes,
+    val_f64,
+    val_get,
+    val_i64,
+    val_record_raw,
+    val_str,
+};
+import num.float.{CanonF64};
+import num.int.{int_as_small};
+import zir.arr.{get_int, slice_ints};
+import zir.bytes.{byte_list_to_str};
+
+/// Built-in store atom symbol IDs.
+local STORE_SYM = { #permDenied <-> 11, #ok <-> 15, #contractMismatch <-> 18 };
+
+/// Little-endian integer decoding shifts and byte offsets.
+local LE_SHIFT = { #b1 <-> 8, #b2 <-> 16, #b3 <-> 24, #b3_off <-> 3 };
+
+/// Binary `ZST1` wire header magic bytes and layout offsets.
+local ZST_WIRE = {
+    #m0 -> 90,
+    #m1 -> 83,
+    #m2 -> 84,
+    #m3 -> 49,
+    #hdr_len -> 16,
+    #ok_off -> 4,
+    #cm_off -> 8,
+    #cnt_off -> 12,
+    #entry_hdr -> 6,
+    #slen_off -> 4,
+};
+
+/// Numeric opcode mirroring `zed_rt::PersistOpCode` (`1..=11`).
+///
+/// ## Variants
+/// - `#poOpen`..`#poClose`: Persistent store lifecycle and transaction opcodes.
+type PersistOpCode = #poOpen
+    | #poBegin
+    | #poPut
+    | #poDelete
+    | #poTxnGet
+    | #poCommit
+    | #poRollback
+    | #poGet
+    | #poCheckpoint
+    | #poMigrate
+    | #poClose;
+
+/// Canonical status/error atom kinds mirroring `zed_rt::StoreAtomKind`.
+type StoreAtomKind = #saOk
+    | #saNotFound
+    | #saCollision
+    | #saIoError
+    | #saPermissionDenied
+    | #saContractMismatch
+    | #saInvalid
+    | #saNoneAtom;
+
+/// Neutral runtime store value mirroring `zed_rt::RtStoreVal`.
+type RtStoreVal = #svInt(int)
+    | #svStr(Utf8String)
+    | #svBool(bool)
+    | #svF64(CanonF64)
+    | #svBytes([int])
+    | #svAtom(StoreAtomKind)
+    | #svRecord([(int, RtStoreVal)]);
+
+/// Decoded `ZST1` column symbol table (`ok_sym`, `contract_mismatch_sym`, sorted `(sym_id, name)`).
+///
+/// ## Fields
+/// - [ok_sym]: Interned `#ok` atom ID.
+/// - [contract_mismatch_sym]: Interned `#contractMismatch` atom ID.
+/// - [entries]: Column `(sym_id, name)` entries sorted ascending by `sym_id`.
+struct StoreSymTable { ok_sym: int, contract_mismatch_sym: int, entries: [(int, Utf8String)] }
+
+/// Iterative stack frame for [store_val_to_kernel].
+local type StoreToKFrame = #skEnter(RtStoreVal) | #skFinishRec([SymId]);
+
+/// Bijective wire opcode map (`1..=11 <-> PersistOpCode`).
+local PERSIST_OP_CODE = {
+    1 <-> #poOpen,
+    2 <-> #poBegin,
+    3 <-> #poPut,
+    4 <-> #poDelete,
+    5 <-> #poTxnGet,
+    6 <-> #poCommit,
+    7 <-> #poRollback,
+    8 <-> #poGet,
+    9 <-> #poCheckpoint,
+    10 <-> #poMigrate,
+    11 <-> #poClose,
+};
+
+/// Decodes raw opcode byte (`1..=11`) into [PersistOpCode], or `#none`.
+///
+/// ## Params
+/// - [raw]: Raw integer opcode.
+///
+/// ## Returns
+/// `#some(PersistOpCode)` or `#none`.
+persist_op_from_u8(raw: int) -> #some(PersistOpCode) | #none = match PERSIST_OP_CODE[raw] {
+    #outOfBounds -> #none,
+    op -> #some(op),
+};
+
+/// Returns default [StoreSymTable] (`ok_sym = 15`, `contract_mismatch_sym = 18`).
+///
+/// ## Returns
+/// Default [StoreSymTable].
+store_sym_table_default() -> StoreSymTable = StoreSymTable(
+    ok_sym: STORE_SYM[#ok],
+    contract_mismatch_sym: STORE_SYM[#contractMismatch],
+    entries: [],
+);
+
+/// Reads little-endian unsigned 16-bit integer from [bs] at [off].
+local le_u16(bs: [int], off: int) -> int = get_int(bs, off, 0) + shl(get_int(bs, off + 1, 0), LE_SHIFT[#b1]);
+
+/// Reads little-endian unsigned 32-bit integer from [bs] at [off].
+local le_u32(bs: [int], off: int) -> int = get_int(bs, off, 0)
+    + shl(get_int(bs, off + 1, 0), LE_SHIFT[#b1])
+    + shl(get_int(bs, off + 2, 0), LE_SHIFT[#b2])
+    + shl(get_int(bs, off + LE_SHIFT[#b3_off], 0), LE_SHIFT[#b3]);
+
+/// Sorts `(int, Utf8String)` symbol table entries ascending by `sym_id` (`O(n log n)`).
+local sort_sym_entries(xs: [(int, Utf8String)]) -> [(int, Utf8String)] = xs.sortBy(p -> p[0]);
+
+/// Decodes a `ZST1` symbol map blob into [StoreSymTable], matching `StoreSymTable::decode` byte-for-byte.
+///
+/// ## Params
+/// - [blob]: Raw `ZST1` byte vector (`0..=255`).
+///
+/// ## Returns
+/// `#some(StoreSymTable)` or `#none` on malformed header/payload.
+store_sym_table_decode(blob: [int]) -> #some(StoreSymTable) | #none = if blob.len == 0 {
+    #some(store_sym_table_default())
+} else if blob.len < ZST_WIRE[#hdr_len]
+    || get_int(blob, 0, 0) != ZST_WIRE[#m0]
+    || get_int(blob, 1, 0) != ZST_WIRE[#m1]
+    || get_int(blob, 2, 0) != ZST_WIRE[#m2]
+    || get_int(blob, LE_SHIFT[#b3_off], 0) != ZST_WIRE[#m3] { #none } else {
+    ok_sym = le_u32(blob, ZST_WIRE[#ok_off]);
+    cm_sym = le_u32(blob, ZST_WIRE[#cm_off]);
+    count = le_u32(blob, ZST_WIRE[#cnt_off]);
+    st = loop i {
+        initial .pos = ZST_WIRE[#hdr_len];
+        initial .entries: [(int, Utf8String)] = [];
+        initial .ok = true;
+        while i < count && ok;
+        if pos + ZST_WIRE[#entry_hdr] > blob.len {
+            ok' = false;
+        } else {
+            sid = le_u32(blob, pos);
+            slen = le_u16(blob, pos + ZST_WIRE[#slen_off]);
+            p1 = pos + ZST_WIRE[#entry_hdr];
+            if p1 + slen > blob.len {
+                ok' = false;
+            } else {
+                match byte_list_to_str(slice_ints(blob, p1, p1 + slen)) {
+                    #badEncoding -> {
+                        ok' = false;
+                    },
+                    nm -> {
+                        entries*.push((sid, nm));
+                        pos' = p1 + slen;
+                    },
+                };
+            };
+        };
+    };
+    if !st.ok || st.pos != blob.len { #none } else {
+        #some(StoreSymTable(ok_sym:, contract_mismatch_sym: cm_sym, entries: sort_sym_entries(st.entries)))
+    }
+};
+
+/// Converts a scalar kernel `ValId` into [RtStoreVal], or `#none`.
+///
+/// Mirrors `r7_wire_eval::kernel_to_store_scalar`.
+///
+/// ## Params
+/// - [va]: Source `ValArena`.
+/// - [vid]: Target `ValId`.
+/// - [none_sym]: Interned `#none` `SymId`.
+///
+/// ## Returns
+/// `#some(RtStoreVal)` or `#none`.
+kernel_to_store_scalar(va: ValArena, vid: ValId, none_sym: SymId) -> #some(RtStoreVal)
+    | #none = match val_get(va, vid) {
+    #int(n) -> match int_as_small(n) { #none -> #none, i -> #some(#svInt(i)) },
+    #bool(b) -> #some(#svBool(b)),
+    #f64(f) -> #some(#svF64(f)),
+    #str(s) -> #some(#svStr(s)),
+    #bytes(bs) -> #some(#svBytes(bs)),
+    #atom(nm, pay) -> if pay.len == 0 && nm.raw == none_sym.raw then #some(#svAtom(#saNoneAtom)) else #none,
+    _ -> #none,
+};
+
+/// Converts a kernel `ValId` (scalar or flat scalar-field record) into [RtStoreVal].
+///
+/// Mirrors `r7_wire_eval::kernel_to_store_val`.
+///
+/// ## Params
+/// - [va]: Source `ValArena`.
+/// - [vid]: Target `ValId`.
+/// - [none_sym]: Interned `#none` `SymId`.
+///
+/// ## Returns
+/// `#some(RtStoreVal)` or `#none`.
+kernel_to_store_val(va: ValArena, vid: ValId, none_sym: SymId) -> #some(RtStoreVal) | #none = match val_get(
+    va,
+    vid,
+) {
+    #record(fields) -> {
+        st = loop i {
+            initial .out: [(int, RtStoreVal)] = [];
+            initial .ok = true;
+            while i < fields.len && ok;
+            fe = fields[i];
+            match kernel_to_store_scalar(va, fe.val, none_sym) {
+                #none -> {
+                    ok' = false;
+                },
+                #some(sv) -> {
+                    out*.push((fe.key.raw, sv));
+                },
+            };
+        };
+        if st.ok then #some(#svRecord(st.out)) else #none
+    },
+    _ -> kernel_to_store_scalar(va, vid, none_sym),
+};
+
+/// Pops [count] `ValId`s from the top of [vals] in original order.
+local pop_store_vals(vals: [ValId], count: int) -> ([ValId], [ValId]) {
+    start = if vals.len > count then vals.len - count else 0;
+    st = loop i {
+        initial .rem: [ValId] = [];
+        initial .items: [ValId] = [];
+        while i < vals.len;
+        v = vals[i];
+        if i < start {
+            rem*.push(v);
+        } else {
+            items*.push(v);
+        };
+    };
+    (st.rem, st.items)
+}
+
+/// Maps [kind] to its corresponding `SymId` using [syms] and [atoms].
+local store_atom_sym(kind: StoreAtomKind, syms: StoreSymTable, atoms: BuiltinAtoms) -> SymId = match kind {
+    #saOk -> sym_id(syms.ok_sym),
+    #saNotFound -> atoms.not_found,
+    #saCollision -> atoms.collision,
+    #saIoError -> atoms.io_error,
+    #saPermissionDenied -> sym_id(STORE_SYM[#permDenied]),
+    #saContractMismatch -> sym_id(syms.contract_mismatch_sym),
+    #saInvalid -> atoms.invalid,
+    #saNoneAtom -> atoms.none,
+};
+
+/// Materializes one `#skEnter(val)` frame during [store_val_to_kernel].
+local step_store_enter(
+    arena: ValArena,
+    rest: [StoreToKFrame],
+    vals: [ValId],
+    last: ValId,
+    val: RtStoreVal,
+    syms: StoreSymTable,
+    atoms: BuiltinAtoms,
+) -> (ValArena, [StoreToKFrame], [ValId], ValId) = match val {
+    #svInt(n) -> {
+        (a1, id) = val_i64(arena, n);
+        (a1, rest, vals.push(id), id)
+    },
+    #svBool(b) -> {
+        (a1, id) = val_bool(arena, b);
+        (a1, rest, vals.push(id), id)
+    },
+    #svF64(f) -> {
+        (a1, id) = val_f64(arena, f);
+        (a1, rest, vals.push(id), id)
+    },
+    #svStr(s) -> {
+        (a1, id) = val_str(arena, s);
+        (a1, rest, vals.push(id), id)
+    },
+    #svBytes(bs) -> {
+        (a1, id) = val_bytes(arena, bs);
+        (a1, rest, vals.push(id), id)
+    },
+    #svAtom(kind) -> {
+        (a1, id) = val_atom(arena, store_atom_sym(kind, syms, atoms));
+        (a1, rest, vals.push(id), id)
+    },
+    #svRecord(fields) -> {
+        ks = loop i {
+            initial .out: [SymId] = [];
+            while i < fields.len;
+            out*.push(sym_id(fields[i][0]));
+        }.out;
+        s1 = rest.push(#skFinishRec(ks));
+        s2 = loop {
+            initial i = fields.len - 1;
+            initial .acc = s1;
+            while i >= 0;
+            acc*.push(#skEnter(fields[i][1]));
+            i' = i - 1;
+        }.acc;
+        (arena, s2, vals, last)
+    },
+};
+
+/// Converts [root] into a kernel `ValId` iteratively (`r7_wire_eval::store_val_to_kernel`).
+store_val_to_kernel(va: ValArena, root: RtStoreVal, syms: StoreSymTable, atoms: BuiltinAtoms) -> (
+    ValArena,
+    ValId,
+) {
+    st = loop {
+        initial .arena = va;
+        initial stk: [StoreToKFrame] = [#skEnter(root)];
+        initial .vals: [ValId] = [];
+        initial .last = ValId(raw: 0);
+        while stk.len > 0;
+        (rest, frame) = stk.pop();
+        match frame {
+            #skEnter(val) -> {
+                (a1, s1, v1, l1) = step_store_enter(arena, rest, vals, last, val, syms, atoms);
+                arena' = a1;
+                stk' = s1;
+                vals' = v1;
+                last' = l1;
+            },
+            #skFinishRec(ks) -> {
+                (rem, items) = pop_store_vals(vals, ks.len);
+                ents = loop i {
+                    initial .out: [RecordEntry] = [];
+                    while i < ks.len;
+                    v = if i < items.len { items[i] } else { ValId(raw: 0) };
+                    out*.push(RecordEntry(key: ks[i], val: v));
+                }.out;
+                (a1, rid) = val_record_raw(arena, ents);
+                arena' = a1;
+                vals' = rem.push(rid);
+                last' = rid;
+                stk' = rest;
+            },
+        };
+    };
+    (st.arena, st.last)
+}

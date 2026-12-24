@@ -1,0 +1,457 @@
+//! Per-function and intra-SCC `@fuel(n)` runtime budget enforcement, closure invocation, and frame unwinding
+//! (`zed/selfhost/kernel/eval_fuel.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/eval_fuel.rs` 1-to-1 with `O(1)` tail-call frame reuse and exact native
+//! JIT/AOT step parity (`design/03-04 §4.5`).
+//!
+//! Mirrors: crates/zed-kernel/src/eval_fuel.rs
+
+import intern.interner.{SymId};
+import kernel.closure_gc.{
+    FastFuelCheck,
+    build_callee_env_with_self,
+    session_extract_closure_with_meta,
+    session_try_fast_tail_self_call,
+    update_top_restore_env_cid,
+};
+import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, FrameStepRes, call_eval_term_internal};
+import kernel.eval_memo.{MemoLookup, session_lookup_memo_call_with_captures, session_store_memo_result};
+import kernel.eval_prov.{session_unwind_nested_prov};
+import kernel.eval_state.{EvalSession, session_alloc_val, session_pop_cap_fid, session_pop_pure_ctx};
+import kernel.eval_types.{ActiveFuelScope, Frame, FuelBoundary, FuncFuelEntry, FuncFuelState, OptFuncFuel};
+import kernel.family.{opt_family_id_none};
+import kernel.fix_tx.{restore_env_binding};
+import kernel.term.{TermArena, term_get};
+import kernel.value_types.{Closure, ClosureId, TermId, ValId, val_is_atom};
+
+/// Result of checking per-function/SCC `@fuel(n)` on closure entry (`eval_fuel.rs::FuelCallAction`).
+type FuelCallAction = #proceed(tag: int) | #pushBoundary(frame: Frame) | #exhausted(val: ValId);
+
+/// Monomorphic optional `current_scc` token for `swap_fuel_scc`.
+struct OptScc { valid: bool, scc_id: int }
+
+/// Dummy `ActiveFuelScope` for total array fallback paths.
+dummy_fuel_scope() -> ActiveFuelScope = ActiveFuelScope(
+    scc_id: -1,
+    rem: 0,
+    tripped: false,
+    exhaust_atom: SymId(raw: 0),
+);
+
+/// Returns `true` when [tid] is a self-application `v(v)` (`is_self_app`).
+local is_self_app(arena: TermArena, tid: TermId) -> bool = match term_get(arena, tid) {
+    #app(callee, args) -> if args.len != 1 { false } else {
+        a0 = args[0];
+        match (term_get(arena, callee), term_get(arena, a0)) {
+            (#var(a), #var(b)) -> a.raw == b.raw,
+            _ -> false,
+        }
+    },
+    _ -> false,
+};
+
+/// Returns `true` when [tid] is a Z-combinator eta wrapper (`is_z_eta_body`).
+local is_z_eta_body(arena: TermArena, tid: TermId) -> bool = if is_self_app(arena, tid) { true } else {
+    match term_get(arena, tid) { #app(callee, _) -> is_self_app(arena, callee), _ -> false }
+};
+
+/// Returns `true` when [body] is internal Z-combinator recursion plumbing (`is_z_plumbing_body`).
+local is_z_plumbing_body(arena: TermArena, body: TermId) -> bool = match term_get(arena, body) {
+    #lambda(_, _) -> true,
+    #tuple(es) -> loop i {
+        initial .ok = true;
+        while i < es.len && ok;
+        e = es[i];
+        ok' = match term_get(arena, e) { #lambda(_, _) -> true, _ -> false };
+    }.ok,
+    #app(callee, args) -> if is_z_eta_body(arena, body) { true } else if args.len == 1 {
+        is_var = match term_get(arena, callee) { #var(_) -> true, _ -> false };
+        a0 = args[0];
+        is_var && match term_get(arena, a0) { #lambda(_, b) -> is_z_eta_body(arena, b), _ -> false }
+    } else { false },
+    _ -> false,
+};
+
+/// Returns `true` when [frames] reaches [#restoreEnv] with only [#restoreBind] above it.
+tail_reaches_restore_env(frames: [Frame]) -> bool = loop i {
+    initial .done = false;
+    initial .hit = false;
+    while !done && i < frames.len;
+    idx = frames.len - 1 - i;
+    f = frames[idx] else #outOfBounds -> @sentinel #popPureCtx(0);
+    match f {
+        #restoreBind(_, _) -> {
+            done' = false;
+        },
+        #restoreEnv(_, _) -> {
+            done' = true;
+            hit' = true;
+        },
+        _ -> {
+            done' = true;
+            hit' = false;
+        },
+    };
+}.hit;
+
+/// Returns `true` when [frames] represents a back-edge of loop [step_body] (`is_loop_backedge`).
+local is_loop_backedge(frames: [Frame], step_body: TermId) -> bool {
+    st = loop {
+        initial .idx = frames.len - 1;
+        initial done = false;
+        initial .saw_env = false;
+        while !done && idx >= 0;
+        f = frames[idx];
+        match f {
+            #restoreBind(_, _) -> {
+                idx' = idx - 1;
+            },
+            #restoreEnv(_, _) -> {
+                done' = true;
+                saw_env' = true;
+                idx' = idx - 1;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    };
+    sidx = st.idx;
+    if !st.saw_env || sidx < 0 || sidx >= frames.len { false } else {
+        match frames[sidx] { #exitLoopScope(s) -> s.raw == step_body.raw, _ -> false }
+    }
+}
+
+/// Updates `scopes[idx] = sc` in place without an `RC=2` fallback alias.
+set_fuel_scope(scopes: [ActiveFuelScope], idx: int, sc: ActiveFuelScope) -> [ActiveFuelScope] = if idx >= 0
+    && idx < scopes.len { scopes.set(idx, sc) } else { scopes };
+
+/// Exits one `FuelBoundary` on [s] (`exit_fuel_boundary`).
+session_exit_fuel_boundary(s: EvalSession, boundary: FuelBoundary) -> EvalSession = if !s.func_fuel.active {
+    s
+} else {
+    st = s.func_fuel.state;
+    st1 = match boundary {
+        #exitScope(scc_id, has_prev, prev_scc) -> {
+            pop_ok = st.scopes.len > 0 && st.scopes[st.scopes.len - 1].scc_id == scc_id;
+            sc1 = if pop_ok { match st.scopes.pop() { #empty -> st.scopes, (rest, _) -> rest } } else {
+                st.scopes
+            };
+            idx1 = if pop_ok then st.scope_idx.remove(scc_id) else st.scope_idx;
+            FuncFuelState(
+                table: st.table,
+                scopes: sc1,
+                scope_idx: idx1,
+                has_current_scc: has_prev,
+                current_scc: prev_scc,
+            )
+        },
+        #exitReentry(_, has_prev, prev_scc) -> st with { has_current_scc = has_prev, current_scc = prev_scc },
+        #afterCall(caller_scc) -> st with { has_current_scc = true, current_scc = caller_scc },
+    };
+    s with { func_fuel = OptFuncFuel(active: true, state: st1) }
+};
+
+/// Unwinds one frame's session side effects (`unwind_single_frame`).
+local unwind_single_frame(s: EvalSession, frame: Frame) -> EvalSession = match frame {
+    #restoreBind(name, prev) -> s with { env = restore_env_binding(s.env, name, prev) },
+    #restoreEnv(saved, _) -> session_pop_cap_fid(s) with { env = saved },
+    #popPureCtx(_) -> session_pop_pure_ctx(s),
+    #foldNested(st) -> session_unwind_nested_prov(s, st.pushed_steps),
+    #fuelBoundary(b) -> session_exit_fuel_boundary(s, b),
+    _ -> s,
+};
+
+/// Unwinds all remaining frames on the stack when exiting `eval_term_internal` (`unwind_all_eval_frames`).
+session_unwind_all_eval_frames(s: EvalSession, frames: [Frame]) -> EvalSession {
+    loop {
+        initial .cur_s = s;
+        initial .fs = frames;
+        while fs.len > 0;
+        (rest, fr) = fs.pop();
+        cur_s' = unwind_single_frame(cur_s, fr);
+        fs' = rest;
+    }.cur_s
+}
+
+/// Unwinds [frames] back to the enclosing activation boundary for [target_scc].
+unwind_current_scc_activation(s: EvalSession, frames: [Frame], target_scc: int) -> (EvalSession, [Frame]) {
+    st = loop {
+        initial .cur_s = s;
+        initial .fs = frames;
+        initial done = false;
+        while !done && fs.len > 0;
+        (rest, fr) = fs.pop();
+        matched = match fr {
+            #fuelBoundary(#exitScope(sid, _, _)) -> sid == target_scc,
+            #fuelBoundary(#exitReentry(sid, _, _)) -> sid == target_scc,
+            _ -> false,
+        };
+        cur_s' = unwind_single_frame(cur_s, fr);
+        fs' = rest;
+        if matched {
+            done' = true;
+        };
+    };
+    (st.cur_s, st.fs)
+}
+
+/// Checks fueled function/loop entry on call to closure [body] (`check_func_fuel_on_call`).
+local check_func_fuel_on_call(s: EvalSession, body: TermId, frames: [Frame]) -> (
+    EvalSession,
+    [Frame],
+    FuelCallAction,
+) = if !s.func_fuel.active { (s, frames, #proceed(0)) } else {
+    st = s.func_fuel.state;
+    if body.raw in st.table.fn_bodies {
+        entry = st.table.fn_bodies.get(body.raw);
+        check_fn_body_fuel(s, st, entry, frames)
+    } else if body.raw in st.table.loop_step_bodies {
+        owner = st.table.loop_step_bodies.get(body.raw);
+        check_loop_step_fuel(s, st, body, owner, frames)
+    } else if st.has_current_scc && !is_z_plumbing_body(s.arena, body) {
+        st1 = st with { has_current_scc = false, current_scc = 0 };
+        s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
+        (s1, frames, #pushBoundary(#fuelBoundary(#afterCall(st.current_scc))))
+    } else { (s, frames, #proceed(0)) }
+};
+
+/// Handles `@fuel(n)` entry or re-entry for a fueled SCC function body.
+local check_fn_body_fuel(s: EvalSession, st: FuncFuelState, entry: FuncFuelEntry, frames: [Frame]) -> (
+    EvalSession,
+    [Frame],
+    FuelCallAction,
+) = if entry.scc_id in st.scope_idx {
+    idx = st.scope_idx.get(entry.scc_id);
+    scopes = st.scopes;
+    sc = scopes[idx] else #outOfBounds -> @sentinel dummy_fuel_scope();
+    if sc.tripped || sc.rem <= 0 {
+        sc1 = sc with { tripped = true };
+        st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
+        s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
+        (s2, av) = session_alloc_val(s1, #atom(sc.exhaust_atom, []));
+        (s3, fs3) = if st.has_current_scc && st.current_scc == sc.scc_id {
+            unwind_current_scc_activation(s2, frames, sc.scc_id)
+        } else { (s2, frames) };
+        (s3, fs3, #exhausted(av))
+    } else {
+        sc1 = sc with { rem = sc.rem - 1 };
+        scopes1 = set_fuel_scope(st.scopes, idx, sc1);
+        if st.has_current_scc && st.current_scc == entry.scc_id {
+            st1 = st with { scopes = scopes1 };
+            (s with { func_fuel = OptFuncFuel(active: true, state: st1) }, frames, #proceed(0))
+        } else {
+            st1 = st with { scopes = scopes1, has_current_scc = true, current_scc = entry.scc_id };
+            s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
+            b = #exitReentry(entry.scc_id, st.has_current_scc, st.current_scc);
+            (s1, frames, #pushBoundary(#fuelBoundary(b)))
+        }
+    }
+} else {
+    idx = st.scopes.len;
+    sc = ActiveFuelScope(
+        scc_id: entry.scc_id,
+        rem: entry.limit,
+        tripped: false,
+        exhaust_atom: entry.exhaust_atom,
+    );
+    st1 = FuncFuelState(
+        table: st.table,
+        scopes: st.scopes.push(sc),
+        scope_idx: st.scope_idx.set(entry.scc_id, idx),
+        has_current_scc: true,
+        current_scc: entry.scc_id,
+    );
+    s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
+    b = #exitScope(entry.scc_id, st.has_current_scc, st.current_scc);
+    (s1, frames, #pushBoundary(#fuelBoundary(b)))
+};
+
+/// Handles `@fuel(n)` charging on loop back-edges inside a fueled SCC.
+local check_loop_step_fuel(
+    s: EvalSession,
+    st: FuncFuelState,
+    body: TermId,
+    owner_scc: int,
+    frames: [Frame],
+) -> (EvalSession, [Frame], FuelCallAction) = if !(owner_scc in st.scope_idx) {
+    (s, frames, #proceed(0))
+} else if is_loop_backedge(frames, body) {
+    idx = st.scope_idx.get(owner_scc);
+    scopes = st.scopes;
+    sc = scopes[idx] else #outOfBounds -> @sentinel dummy_fuel_scope();
+    if sc.tripped || sc.rem <= 0 {
+        sc1 = sc with { tripped = true };
+        st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
+        s1 = s with { func_fuel = OptFuncFuel(active: true, state: st1) };
+        (s2, av) = session_alloc_val(s1, #atom(sc.exhaust_atom, []));
+        (s3, fs3) = unwind_current_scc_activation(s2, frames, owner_scc);
+        (s3, fs3, #exhausted(av))
+    } else {
+        sc1 = sc with { rem = sc.rem - 1 };
+        st1 = st with { scopes = set_fuel_scope(st.scopes, idx, sc1) };
+        (s with { func_fuel = OptFuncFuel(active: true, state: st1) }, frames, #proceed(0))
+    }
+} else { (s, frames, #pushBoundary(#exitLoopScope(body))) };
+
+/// Adapts `check_func_fuel_on_call` for `session_try_fast_tail_self_call`.
+local check_fuel_for_fast_tail(s: EvalSession, body: TermId, frames: [Frame]) -> (
+    EvalSession,
+    [Frame],
+    FastFuelCheck,
+) {
+    (s1, fs1, act) = check_func_fuel_on_call(s, body, frames);
+    fc: FastFuelCheck = match act {
+        #proceed(_) -> #fastProceed,
+        #pushBoundary(_) -> #fastPushBoundary,
+        #exhausted(av) -> #fastExhausted(av),
+    };
+    (s1, fs1, fc)
+}
+
+/// Pushes a non-tail closure call frame (with optional memo-store and fuel boundary).
+local push_closure_call_frame(
+    s: EvalSession,
+    body: TermId,
+    c_env: Map(int, ValId),
+    cid_opt: ClosureId | #none,
+    other_ml: MemoLookup,
+    fs_in: [Frame],
+) -> FrameStepRes {
+    fs_ms = match other_ml { #miss(fid, kd) -> fs_in.push(#memoStore(fid, kd)), _ -> fs_in };
+    s2 = s with { env = c_env, active_cap_fids = s.active_cap_fids.push(opt_family_id_none()) };
+    #ok(s2, #next(#eval(body)), fs_ms.push(#restoreEnv(s.env, cid_opt)))
+}
+
+/// Finishes entering [cl] on the trampoline after memo lookup returned a non-hit [other_ml].
+local enter_closure_after_memo(
+    s0: EvalSession,
+    cl: Closure,
+    cid_opt: ClosureId | #none,
+    self_bind: SymId | #none,
+    args: [ValId],
+    other_ml: MemoLookup,
+    frames: [Frame],
+) -> FrameStepRes {
+    has_ms = match other_ml { #miss(_, _) -> true, _ -> false };
+    (s1, fs1, act) = check_func_fuel_on_call(s0, cl.body, frames);
+    match act {
+        #exhausted(av) -> #ok(s1, #next(#apply(av)), fs1),
+        #proceed(_) -> {
+            (s1b, c_env) = build_callee_env_with_self(s1, cl.captures, cid_opt, self_bind, cl.params, args);
+            if !has_ms && tail_reaches_restore_env(fs1) {
+                fs2 = loop {
+                    initial .fs = fs1;
+                    while fs.len > 0 && match fs[fs.len - 1] { #restoreBind(_, _) -> true, _ -> false };
+                    (rest, _) = fs.pop();
+                    fs' = rest;
+                }.fs;
+                #ok(s1b with { env = c_env }, #next(#eval(cl.body)), update_top_restore_env_cid(fs2, cid_opt))
+            } else { push_closure_call_frame(s1b, cl.body, c_env, cid_opt, other_ml, fs1) }
+        },
+        #pushBoundary(bf) -> {
+            (s1b, c_env) = build_callee_env_with_self(s1, cl.captures, cid_opt, self_bind, cl.params, args);
+            push_closure_call_frame(s1b, cl.body, c_env, cid_opt, other_ml, fs1.push(bf))
+        },
+    }
+}
+
+/// Invokes [callee] on [args] directly on the trampoline with zero-clone tail self-calls, `@memoized`,
+/// `@fuel(n)`, and `O(1)` tail-call reuse (`invoke_closure_with_fuel`).
+invoke_closure_with_fuel(
+    s: EvalSession,
+    callee: ValId,
+    args: [ValId],
+    frames: [Frame],
+) -> FrameStepRes = if val_is_atom(s.store.vals, callee) { #ok(s, #next(#apply(callee)), frames) } else {
+    match session_try_fast_tail_self_call(s, callee, args, frames, check_fuel_for_fast_tail) {
+        #err(e) -> #err(e),
+        #hit(sf, rf, fsf) -> #ok(sf, rf, fsf),
+        #miss -> match session_extract_closure_with_meta(s, callee) {
+            #err -> #err(#notCallable),
+            #ok(cl, cid_opt, self_bind) -> if cl.params.len != args.len {
+                #err(#arityMismatch(cl.params.len, args.len))
+            } else {
+                (s0, ml) = session_lookup_memo_call_with_captures(s, cl.body, cl.captures, args);
+                match ml {
+                    #hit(cached) -> #ok(s0, #next(#apply(cached)), frames),
+                    other_ml -> enter_closure_after_memo(s0, cl, cid_opt, self_bind, args, other_ml, frames),
+                }
+            },
+        },
+    }
+};
+
+/// Swaps `func_fuel.current_scc` and returns `(updated_session, previous)`.
+local swap_fuel_scc(s: EvalSession, next: OptScc) -> (EvalSession, OptScc) = if !s.func_fuel.active {
+    (s, OptScc(valid: false, scc_id: 0))
+} else {
+    st = s.func_fuel.state;
+    prev = OptScc(valid: st.has_current_scc, scc_id: st.current_scc);
+    st1 = st with { has_current_scc = next.valid, current_scc = next.scc_id };
+    (s with { func_fuel = OptFuncFuel(active: true, state: st1) }, prev)
+};
+
+/// Evaluates [cl]'s body directly under isolated `@fuel(n)` tracking after a non-hit memo lookup.
+local run_closure_direct_body(
+    s0: EvalSession,
+    h: EvalHooks,
+    cl: Closure,
+    cid_opt: ClosureId | #none,
+    self_bind: SymId | #none,
+    args: [ValId],
+    other_ml: MemoLookup,
+) -> EvalOutcomeRes {
+    (s1, prev_scc) = swap_fuel_scc(s0, OptScc(valid: false, scc_id: 0));
+    empty_f: [Frame] = [];
+    (s2, _, act) = check_func_fuel_on_call(s1, cl.body, empty_f);
+    match act {
+        #exhausted(av) -> {
+            (s3, _) = swap_fuel_scc(s2, prev_scc);
+            #ok(s3, #value(av))
+        },
+        _ -> {
+            (s2b, c_env) = build_callee_env_with_self(s2, cl.captures, cid_opt, self_bind, cl.params, args);
+            saved = s2b.env;
+            s3 = s2b with { env = c_env, active_cap_fids = s2b.active_cap_fids.push(opt_family_id_none()) };
+            match call_eval_term_internal(s3, h, cl.body) {
+                #err(e) -> #err(e),
+                #ok(s4, out) -> {
+                    s5 = session_pop_cap_fid(s4) with { env = saved };
+                    s5m = match (other_ml, out) {
+                        (#miss(fid, kd), #value(v)) -> session_store_memo_result(s5, fid, kd, v),
+                        _ -> s5,
+                    };
+                    s6 = match act {
+                        #pushBoundary(#fuelBoundary(b)) -> session_exit_fuel_boundary(s5m, b),
+                        _ -> s5m,
+                    };
+                    (s7, _) = swap_fuel_scc(s6, prev_scc);
+                    #ok(s7, out)
+                },
+            }
+        },
+    }
+}
+
+/// Invokes [callee] directly from collection/family/fold helpers with full `@fuel(n)` isolation
+/// (`apply_closure_with_fuel`).
+apply_closure_with_fuel(
+    s: EvalSession,
+    h: EvalHooks,
+    callee: ValId,
+    args: [ValId],
+) -> EvalOutcomeRes = if val_is_atom(s.store.vals, callee) { #ok(s, #value(callee)) } else {
+    match session_extract_closure_with_meta(s, callee) {
+        #err -> #err(#notCallable),
+        #ok(cl, cid_opt, self_bind) -> if cl.params.len != args.len {
+            #err(#arityMismatch(cl.params.len, args.len))
+        } else {
+            (s0, ml) = session_lookup_memo_call_with_captures(s, cl.body, cl.captures, args);
+            match ml {
+                #hit(cached) -> #ok(s0, #value(cached)),
+                other_ml -> run_closure_direct_body(s0, h, cl, cid_opt, self_bind, args, other_ml),
+            }
+        },
+    }
+};

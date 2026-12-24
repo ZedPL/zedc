@@ -1,0 +1,453 @@
+//! `ParFold` (`><`) + `.where` (`Discard`) + `.map` (`Reindex`) stream-consumer matcher backing
+//! `cross_fn_fuse` hoisting (`Wave O24`).
+//!
+//! Matches non-escaping `Discard`/`Reindex` + exact associative `#parFold` consumer chains over an
+//! `ArrayPushProducer` and delegates IR rewriting to `hoist_parfold_emit.rewrite_producer_with_parfold`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold.rs
+
+import opt.cross_fn_fuse.fallibility.{subtree_may_fail};
+import opt.cross_fn_fuse.hoist_parfold_emit.{rewrite_producer_with_parfold};
+import opt.cross_fn_fuse.types.{
+    ChainStage,
+    ParFoldChain,
+    contains_int,
+    edge_fact_of,
+    subtree_is_pure_no_load_param,
+    value_in_keypaths,
+};
+import opt.cross_fn_fuse_ir.simplify.{const_int_of};
+import opt.cross_fn_fuse_ir.ir_util.{
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+    use_count_of,
+};
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, NO_IDX};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_else_arms};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind};
+import zir.par_fold_flags.{
+    ParFoldFlags,
+    par_fold_carrier_auto,
+    par_fold_carrier_bool,
+    par_fold_carrier_int,
+    par_fold_flags_decode,
+    par_fold_op_add,
+    par_fold_op_and,
+    par_fold_op_bit_and,
+    par_fold_op_bit_or,
+    par_fold_op_bit_xor,
+    par_fold_op_max,
+    par_fold_op_min,
+    par_fold_op_mul,
+    par_fold_op_or,
+};
+
+/// Attempts to hoist a non-escaping `Discard`/`Reindex` + exact associative `#parFold` consumer chain
+/// directly into [prod] under [root].
+try_hoist_parfold_chain(
+    m: ZirModule,
+    root: RegionId,
+    uses: int ->? int,
+    prod: ArrayPushProducer,
+    pure_funcs: [bool],
+) -> #none | #some(ZirModule) {
+    match match_parfold_chain(m, uses, prod, pure_funcs) {
+        #none -> #none,
+        #some(chain) -> rewrite_producer_with_parfold(m, root, prod, chain),
+    }
+}
+
+/// Returns `true` when an `#elseHandle` wraps a `#parFold` directly consuming [mid].
+is_else_parfold_use(m: ZirModule, body: RegionId, arms: IdSpan, mid: ValueId) -> bool {
+    arm_ok = match zir_else_arms(m, arms) { #none -> false, #some(arms_list) -> arms_list.len == 1 };
+    if !arm_ok || body < 0 || body >= m.regions.len { false } else {
+        nodes = get_region_at(m, body).nodes;
+        loop i {
+            initial .found = false;
+            while i < nodes.len && !found;
+            nid = nodes[i];
+            is_pf = match get_node_at(m, nid).kind { #prim(#parFold) -> true, _ -> false };
+            ins = node_ins(m, nid);
+            if is_pf && ins.len > 0 && ins[0] == mid {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Matches up to 8 chained `#discard`/`#reindex` stages ending in a bare or `#elseHandle` `#parFold`.
+local match_parfold_chain(
+    m: ZirModule,
+    uses: int ->? int,
+    prod: ArrayPushProducer,
+    pure_funcs: [bool],
+) -> #none | #some(ParFoldChain) {
+    if prod.region < 0 || prod.region >= m.regions.len { #none } else {
+        reg = get_region_at(m, prod.region);
+        st = loop step {
+            initial .cur = prod.mid_val;
+            initial .stages: [ChainStage] = [];
+            initial .dead: int ->? bool = {};
+            initial .res: #none | #some(ParFoldChain) = #none;
+            initial .stop = false;
+            while step < 8 && !stop;
+            if value_in_keypaths(m, cur) || contains_int(reg.results, cur) || use_count_of(uses, cur) != 1 {
+                stop' = true;
+            } else {
+                match find_sole_region_user(m, prod.region, cur) {
+                    #none -> {
+                        stop' = true;
+                    },
+                    #some(user) -> {
+                        kind = get_node_at(m, user).kind;
+                        ins = node_ins(m, user);
+                        outs = node_outs(m, user);
+                        (next_cur, next_stages, next_dead, next_res, next_stop) = step_parfold_chain(
+                            m,
+                            prod.prod_body,
+                            user,
+                            kind,
+                            ins,
+                            outs,
+                            cur,
+                            stages,
+                            dead,
+                            pure_funcs,
+                        );
+                        cur' = next_cur;
+                        stages' = next_stages;
+                        dead' = next_dead;
+                        res' = next_res;
+                        stop' = next_stop;
+                    },
+                };
+            };
+        };
+        st.res
+    }
+}
+
+/// Advances one step of `match_parfold_chain` for [user] of kind [kind].
+local step_parfold_chain(
+    m: ZirModule,
+    prod_body: RegionId,
+    user: NodeId,
+    kind: NodeKind,
+    ins: [ValueId],
+    outs: [ValueId],
+    cur: ValueId,
+    stages: [ChainStage],
+    dead: int ->? bool,
+    pure_funcs: [bool],
+) -> (ValueId, [ChainStage], int ->? bool, #none | #some(ParFoldChain), bool) {
+    match kind {
+        #prim(#discard) -> if ins.len == 2 && ins[0] == cur && outs.len > 0 {
+            match match_pure_unary_lambda(m, ins[1], pure_funcs) {
+                #none -> (cur, stages, dead, #none, true),
+                #some(pb) -> (outs[0], stages.push(#filter(pb)), dead.set(user, true), #none, false),
+            }
+        } else { (cur, stages, dead, #none, true) },
+        #prim(#reindex) -> if ins.len == 3
+            && ins[0] == cur
+            && outs.len > 0
+            && is_identity_unary_lambda(m, ins[1]) {
+            match match_pure_unary_lambda(m, ins[2], pure_funcs) {
+                #none -> (cur, stages, dead, #none, true),
+                #some(vb) -> (outs[0], stages.push(#map(vb)), dead.set(user, true), #none, false),
+            }
+        } else { (cur, stages, dead, #none, true) },
+        #elseHandle(body, arms, #none) -> if parfold_failure_order_safe(m, prod_body, stages) {
+            dead1 = dead.set(user, true);
+            (cur, stages, dead1, match_else_parfold(m, user, body, arms, cur, stages, dead1), true)
+        } else { (cur, stages, dead, #none, true) },
+        #prim(#parFold) -> if ins.len == 2
+            && ins[0] == cur
+            && parfold_failure_order_safe(m, prod_body, stages) {
+            dead1 = dead.set(user, true);
+            (cur, stages, dead1, match_bare_parfold(m, user, cur, ins[1], stages, dead1), true)
+        } else { (cur, stages, dead, #none, true) },
+        _ -> (cur, stages, dead, #none, true),
+    }
+}
+
+/// Finds the unique node in [rid] consuming [val] directly or inside an `#elseHandle` body.
+local find_sole_region_user(m: ZirModule, rid: RegionId, val: ValueId) -> #none | #some(NodeId) {
+    if rid < 0 || rid >= m.regions.len { #none } else {
+        nodes = get_region_at(m, rid).nodes;
+        st = loop i {
+            initial .found = NO_IDX;
+            initial .multi = false;
+            while i < nodes.len && !multi;
+            nid = nodes[i];
+            direct = contains_int(node_ins(m, nid), val);
+            in_else = match get_node_at(m, nid).kind {
+                #elseHandle(body, _, _) -> if body >= 0 && body < m.regions.len {
+                    bnodes = get_region_at(m, body).nodes;
+                    loop bi {
+                        initial .hit = false;
+                        while bi < bnodes.len && !hit;
+                        if contains_int(node_ins(m, bnodes[bi]), val) {
+                            hit' = true;
+                        };
+                    }.hit
+                } else { false },
+                _ -> false,
+            };
+            if direct || in_else {
+                if found >= 0 {
+                    multi' = true;
+                } else {
+                    found' = nid;
+                };
+            };
+        };
+        if !st.multi && st.found >= 0 { #some(st.found) } else { #none }
+    }
+}
+
+/// Matches a pure 1-arg, 1-result `#lambda` value [lam_val] without `#loadParam`, returning its body region.
+local match_pure_unary_lambda(m: ZirModule, lam_val: ValueId, pure_funcs: [bool]) -> #none | #some(RegionId) {
+    match get_value_at(m, lam_val).origin {
+        #nodeOutput(node, 0) -> match get_node_at(m, node).kind {
+            #lambda(body, 1, 1) -> if body >= 0 && body < m.regions.len {
+                reg = get_region_at(m, body);
+                if reg.params.len == 1
+                    && reg.results.len == 1
+                    && subtree_is_pure_no_load_param(m, body, pure_funcs) { #some(body) } else { #none }
+            } else { #none },
+            _ -> #none,
+        },
+        _ -> #none,
+    }
+}
+
+/// Returns `true` when [lam_val] is the trivial identity unary lambda `(x) -> x`.
+local is_identity_unary_lambda(m: ZirModule, lam_val: ValueId) -> bool {
+    match get_value_at(m, lam_val).origin {
+        #nodeOutput(node, 0) -> match get_node_at(m, node).kind {
+            #lambda(body, 1, 1) -> if body >= 0 && body < m.regions.len {
+                r = get_region_at(m, body);
+                r.params.len == 1 && r.results.len == 1 && r.results[0] == r.params[0] && r.nodes.len == 0
+            } else { false },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Matches an `#elseHandle` wrapping a single `#parFold` over [cur] with a constant-only fallback arm.
+local match_else_parfold(
+    m: ZirModule,
+    else_nid: NodeId,
+    body: RegionId,
+    arms: IdSpan,
+    cur: ValueId,
+    stages: [ChainStage],
+    dead_nodes: int ->? bool,
+) -> #none | #some(ParFoldChain) {
+    handler_opt = match zir_else_arms(m, arms) {
+        #some(arms_list) -> if arms_list.len == 1 { #some(arms_list[0].handler) } else { #none },
+        #none -> #none,
+    };
+    match handler_opt {
+        #none -> #none,
+        #some(handler) -> if body < 0 || body >= m.regions.len { #none } else {
+            breg = get_region_at(m, body);
+            st = loop i {
+                initial .ok = true;
+                initial .pf_flags = NO_IDX;
+                initial .pf_out = NO_IDX;
+                while i < breg.nodes.len && ok;
+                nid = breg.nodes[i];
+                (nok, nflags, nout) = match get_node_at(m, nid).kind {
+                    #constVal(_) -> (true, pf_flags, pf_out),
+                    #returnNode -> (true, pf_flags, pf_out),
+                    #prim(#parFold) -> {
+                        ins = node_ins(m, nid);
+                        outs = node_outs(m, nid);
+                        if pf_flags < 0 && ins.len == 2 && ins[0] == cur && outs.len > 0 {
+                            (true, ins[1], outs[0])
+                        } else { (false, pf_flags, pf_out) }
+                    },
+                    _ -> (false, pf_flags, pf_out),
+                };
+                ok' = nok;
+                pf_flags' = nflags;
+                pf_out' = nout;
+            };
+            eouts = node_outs(m, else_nid);
+            if st.ok
+                && st.pf_flags >= 0
+                && st.pf_out >= 0
+                && breg.results.len == 1
+                && breg.results[0] == st.pf_out
+                && eouts.len > 0 {
+                match decode_parfold_flags(m, st.pf_flags) {
+                    #none -> #none,
+                    #some(flags) -> match extract_const_only_region(m, handler) {
+                        #none -> #none,
+                        #some(empty_const) -> match infer_exact_elem_ty(m, cur, flags) {
+                            #none -> #none,
+                            #some(elem_ty) -> validate_and_build_chain(
+                                elem_ty,
+                                flags.op,
+                                empty_const,
+                                eouts[0],
+                                stages,
+                                dead_nodes,
+                            ),
+                        },
+                    },
+                }
+            } else { #none }
+        },
+    }
+}
+
+/// Matches a bare `#parFold` node [pf_nid] consuming [cur] whose flags do not emit `#empty`.
+local match_bare_parfold(
+    m: ZirModule,
+    pf_nid: NodeId,
+    cur: ValueId,
+    flags_val: ValueId,
+    stages: [ChainStage],
+    dead_nodes: int ->? bool,
+) -> #none | #some(ParFoldChain) {
+    outs = node_outs(m, pf_nid);
+    if outs.len > 0 {
+        match decode_parfold_flags(m, flags_val) {
+            #none -> #none,
+            #some(flags) -> if flags.empty_returns_atom { #none } else {
+                match infer_exact_elem_ty(m, cur, flags) {
+                    #none -> #none,
+                    #some(elem_ty) -> match bare_parfold_empty_const(elem_ty, flags.op) {
+                        #none -> #none,
+                        #some(empty_const) -> validate_and_build_chain(
+                            elem_ty,
+                            flags.op,
+                            empty_const,
+                            outs[0],
+                            stages,
+                            dead_nodes,
+                        ),
+                    },
+                }
+            },
+        }
+    } else { #none }
+}
+
+/// Decodes the integer flags constant [v] into `ParFoldFlags`.
+local decode_parfold_flags(m: ZirModule, v: ValueId) -> #none | #some(ParFoldFlags) = match const_int_of(
+    m,
+    v,
+) {
+    #none -> #none,
+    #some(raw) -> par_fold_flags_decode(raw),
+};
+
+/// Returns the algebraic identity constant for bare `#parFold` over [elem_ty] and [op].
+local bare_parfold_empty_const(elem_ty: ZirType, op: int) -> #none | #some(ConstVal) = match elem_ty {
+    #int -> if op == par_fold_op_add() || op == par_fold_op_bit_or() || op == par_fold_op_bit_xor() {
+        #some(#int(0))
+    } else if op == par_fold_op_mul() { #some(#int(1)) } else if op == par_fold_op_bit_and() {
+        #some(#int(-1))
+    } else { #none },
+    #bool -> if op == par_fold_op_and() { #some(#bool(true)) } else if op == par_fold_op_or() {
+        #some(#bool(false))
+    } else { #none },
+    _ -> #none,
+};
+
+/// Extracts the sole `#constVal` result from region [rid], or `#none`.
+local extract_const_only_region(m: ZirModule, rid: RegionId) -> #none | #some(ConstVal) {
+    if rid < 0 || rid >= m.regions.len { #none } else {
+        r = get_region_at(m, rid);
+        if r.results.len == 1 {
+            rv = r.results[0];
+            match get_value_at(m, rv).origin {
+                #nodeOutput(node, 0) -> match get_node_at(m, node).kind {
+                    #constVal(cid) -> if cid >= 0 && cid < m.consts.len { #some(m.consts[cid]) } else {
+                        #none
+                    },
+                    _ -> #none,
+                },
+                _ -> #none,
+            }
+        } else { #none }
+    }
+}
+
+/// Infers the exact scalar element type (`#int` or `#bool`) for `#parFold` over [coll].
+local infer_exact_elem_ty(m: ZirModule, coll: ValueId, flags: ParFoldFlags) -> #none | #some(ZirType) {
+    from_fact = match edge_fact_of(m, coll).ty {
+        #array(inner) -> #some(inner),
+        #map(_, inner) -> #some(inner),
+        _ -> #none,
+    };
+    if flags.carrier == par_fold_carrier_int() { #some(#int) } else if flags.carrier
+        == par_fold_carrier_bool() { #some(#bool) } else if flags.carrier == par_fold_carrier_auto() {
+        match from_fact { #some(#int) -> #some(#int), #some(#bool) -> #some(#bool), _ -> #none }
+    } else { #none }
+}
+
+/// Validates `(elem_ty, op, empty_const)` compatibility and builds a `ParFoldChain`.
+local validate_and_build_chain(
+    elem_ty: ZirType,
+    op: int,
+    empty_const: ConstVal,
+    terminal_out: ValueId,
+    stages: [ChainStage],
+    dead_nodes: int ->? bool,
+) -> #none | #some(ParFoldChain) {
+    (ok, is_strict_id) = match elem_ty {
+        #int -> match empty_const {
+            #int(v) -> if op == par_fold_op_add()
+                || op == par_fold_op_bit_or()
+                || op == par_fold_op_bit_xor() { (true, v == 0) } else if op == par_fold_op_mul() {
+                (true, v == 1)
+            } else if op == par_fold_op_bit_and() { (true, v == -1) } else if op == par_fold_op_min()
+                || op == par_fold_op_max() { (true, false) } else { (false, false) },
+            _ -> (false, false),
+        },
+        #bool -> match empty_const {
+            #bool(b) -> if op == par_fold_op_and() { (true, b) } else if op == par_fold_op_or() {
+                (true, !b)
+            } else { (false, false) },
+            _ -> (false, false),
+        },
+        _ -> (false, false),
+    };
+    if ok {
+        #some(
+            ParFoldChain(
+                stages:,
+                op:,
+                elem_ty:,
+                empty_const:,
+                needs_seen: !is_strict_id,
+                terminal_out:,
+                dead_nodes:,
+            ),
+        )
+    } else { #none }
+}
+
+/// Returns `true` when at most one of [prod_body] or any stage in [stages] may fail at runtime.
+local parfold_failure_order_safe(m: ZirModule, prod_body: RegionId, stages: [ChainStage]) -> bool {
+    c0 = if subtree_may_fail(m, prod_body, #none, #none) { 1 } else { 0 };
+    total = loop i {
+        initial .cnt = c0;
+        while i < stages.len && cnt <= 1;
+        r = match stages[i] { #filter(br) -> br, #map(br) -> br };
+        if subtree_may_fail(m, r, #none, #none) {
+            cnt' = cnt + 1;
+        };
+    }.cnt;
+    total <= 1
+}

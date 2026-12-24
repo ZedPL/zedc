@@ -1,0 +1,350 @@
+//! Compile-time fork admission for `ParFork` / `DagSchedule` under the active `ParLowering` policy (GitHub
+//! Issue #6 minimum parallel work quantum) with fail-closed `@cryptosafe` and purity/capability guards.
+//!
+//! A fork reaches the parallel scheduler only when:
+//! - its enclosing scope and attached plan are NOT `@cryptosafe`,
+//! - every reachable branch body is strictly pure (no `#portCall`, `#impure` edge, `#state(_)` capability
+//!   token, unproved indirect call, or hole-mutating primitive), and
+//! - its summed per-lane work upper bounds minus the heaviest lane reach `min_fork_us`.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/admit.rs
+
+import codegen.strategy.target_spec.{ParLowering, TargetSpec, target_spec_par_lowering};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+import zir.par_fork.{WorkQuantum};
+
+/// Returns `true` iff [ty] transitively contains a linear `#state(_)` port capability token.
+local ty_has_state(ty: ZirType) -> bool {
+    loop {
+        initial stk: [ZirType] = [ty];
+        initial .found = false;
+        while stk.len > 0 && !found;
+        (rest, cur) = stk.pop();
+        match cur {
+            #state(_) -> {
+                found' = true;
+                stk' = rest;
+            },
+            #array(el) -> {
+                stk' = rest.push(el);
+            },
+            #set(el) -> {
+                stk' = rest.push(el);
+            },
+            #range(el) -> {
+                stk' = rest.push(el);
+            },
+            #map(kt, vt) -> {
+                stk' = rest.push(kt).push(vt);
+            },
+            #tuple(es) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < es.len;
+                    s*.push(es[i]);
+                }.s;
+            },
+            #union(arms) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < arms.len;
+                    s*.push(arms[i]);
+                }.s;
+            },
+            #record(fs) -> {
+                stk' = loop i {
+                    initial .s = rest;
+                    while i < fs.len;
+                    s*.push(fs[i].ty);
+                }.s;
+            },
+            #func(ps, rs) -> {
+                s1 = loop i {
+                    initial .s = rest;
+                    while i < ps.len;
+                    s*.push(ps[i]);
+                }.s;
+                stk' = loop i {
+                    initial .s = s1;
+                    while i < rs.len;
+                    s*.push(rs[i]);
+                }.s;
+            },
+            _ -> {
+                stk' = rest;
+            },
+        };
+    }.found
+}
+
+/// Pushes child regions referenced by [kind] onto region stack [stk].
+local push_child_rids(zir: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionId] {
+    push_sp = (sp: IdSpan, s0: [RegionId]) -> match zir_region_pool_slice(zir, sp) {
+        #some(rs) -> loop i {
+            initial .s = s0;
+            while i < rs.len;
+            s*.push(rs[i]);
+        }.s,
+        #none -> s0,
+    };
+    match kind {
+        #lambda(body, _, _) -> stk.push(body),
+        #theta(body) -> stk.push(body),
+        #gamma(brs) -> push_sp(brs, stk),
+        #parBool(_, _, brs) -> push_sp(brs, stk),
+        #parFork(_, _, _, brs) -> push_sp(brs, stk),
+        #dagSchedule(_, chs, _) -> push_sp(chs, stk),
+        #elseHandle(body, arms_sp, def_arm) -> {
+            s1 = stk.push(body);
+            s2 = match zir_else_arms(zir, arms_sp) {
+                #some(arms) -> loop i {
+                    initial .s = s1;
+                    while i < arms.len;
+                    s*.push(arms[i].handler);
+                }.s,
+                #none -> s1,
+            };
+            match def_arm { #some(dr) -> s2.push(dr), #none -> s2 }
+        },
+        _ -> stk,
+    }
+}
+
+/// Collects every `RegionId` transitively inside `zir.cryptosafe_funcs` (`O(V + E)`).
+collect_codegen_cryptosafe_regions(zir: ZirModule) -> Map(int, bool) {
+    loop fi {
+        initial .cs: Map(int, bool) = Map();
+        while fi < zir.cryptosafe_funcs.len;
+        fid = zir.cryptosafe_funcs[fi];
+        if fid >= 0 && fid < zir.funcs.len {
+            fdef = zir.funcs[fid];
+            cs' = loop {
+                initial .vis = cs;
+                initial stk: [RegionId] = [fdef.body];
+                while stk.len > 0;
+                (rest, rid) = stk.pop();
+                if vis.contains(rid) || rid < 0 || rid >= zir.regions.len {
+                    stk' = rest;
+                } else {
+                    vis' = vis.set(rid, true);
+                    reg = zir.regions[rid];
+                    stk' = loop ni {
+                        initial .s = rest;
+                        while ni < reg.nodes.len;
+                        nid = reg.nodes[ni];
+                        if nid >= 0 && nid < zir.nodes.len {
+                            s' = push_child_rids(zir, zir.nodes[nid].kind, s);
+                        };
+                    }.s;
+                };
+            }.vis;
+        };
+    }.cs
+}
+
+/// Returns `true` iff any value in [vids] carries `#impure` purity or a `#state(_)` capability token.
+local vals_have_effect(zir: ZirModule, vids: [ValueId]) -> bool = loop i {
+    initial .bad = false;
+    while i < vids.len && !bad;
+    bad' = match zir_edge_fact(zir, vids[i]) {
+        #some(ef) -> ef.purity == #impure || ty_has_state(ef.ty),
+        #none -> false,
+    };
+}.bad;
+
+/// Returns `true` iff [op] mutates TRMC hole slots or performs unproved in-place mutation.
+local is_impure_prim(op: PrimOp) -> bool = match op {
+    #boxAllocZeroed -> true,
+    #writeHoleSlot -> true,
+    #collPatch -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff region [root_rid] and its reachable direct call cone are pure and non-`@cryptosafe`.
+region_is_value_fork_pure(zir: ZirModule, root_rid: RegionId, cs_regs: Map(int, bool)) -> bool {
+    cs_fns = loop i {
+        initial .m: Map(int, bool) = Map();
+        while i < zir.cryptosafe_funcs.len;
+        m*.set(zir.cryptosafe_funcs[i], true);
+    }.m;
+    loop {
+        initial stk: [RegionId] = [root_rid];
+        initial vis: Map(int, bool) = Map();
+        initial .ok = true;
+        while stk.len > 0 && ok;
+        (rest, rid) = stk.pop();
+        if cs_regs.contains(rid) {
+            ok' = false;
+            stk' = rest;
+        } else if vis.contains(rid) || rid < 0 || rid >= zir.regions.len {
+            stk' = rest;
+        } else {
+            vis*.set(rid, true);
+            reg = zir.regions[rid];
+            if vals_have_effect(zir, reg.params) || vals_have_effect(zir, reg.results) {
+                ok' = false;
+                stk' = rest;
+            } else {
+                step = loop ni {
+                    initial .s = rest;
+                    initial .clean = true;
+                    while ni < reg.nodes.len && clean;
+                    nid = reg.nodes[ni];
+                    if nid >= 0 && nid < zir.nodes.len {
+                        nd = zir.nodes[nid];
+                        outs = match zir_node_outputs(zir, nid) { #some(xs) -> xs, #none -> [] };
+                        if vals_have_effect(zir, outs) {
+                            clean' = false;
+                        } else {
+                            match nd.kind {
+                                #portCall(_, _) -> {
+                                    clean' = false;
+                                },
+                                #apply(tgt) -> match tgt {
+                                    #indirect -> {
+                                        clean' = false;
+                                    },
+                                    #direct(fid) -> if cs_fns.contains(fid)
+                                        || fid < 0
+                                        || fid >= zir.funcs.len {
+                                        clean' = false;
+                                    } else {
+                                        s*.push(zir.funcs[fid].body);
+                                    },
+                                },
+                                #prim(op) -> if is_impure_prim(op) {
+                                    clean' = false;
+                                },
+                                k -> {
+                                    s' = push_child_rids(zir, k, s);
+                                },
+                            };
+                        };
+                    };
+                };
+                stk' = step.s;
+                ok' = step.clean;
+            };
+        };
+    }.ok
+}
+
+/// Returns `true` iff every branch region in [branches] is pure and outside [cs_regs].
+local branches_are_pure(zir: ZirModule, branches: IdSpan, cs_regs: Map(int, bool)) -> bool {
+    match zir_region_pool_slice(zir, branches) {
+        #none -> true,
+        #some(brs) -> loop i {
+            initial .ok = true;
+            while i < brs.len && ok;
+            ok' = region_is_value_fork_pure(zir, brs[i], cs_regs);
+        }.ok,
+    }
+}
+
+/// Returns `true` iff a fork whose lanes carry [quanta] lowers onto the scheduler under [policy].
+admits_parallel(policy: ParLowering, quanta: [WorkQuantum]) -> bool = match policy {
+    #serialInline -> false,
+    #scheduled(min_fork_us) -> {
+        st = loop i {
+            initial .total = 0;
+            initial .heaviest = 0;
+            initial .grows = false;
+            while i < quanta.len;
+            q = quanta[i];
+            total' = total + q.work_ub_us;
+            heaviest' = if q.work_ub_us > heaviest then q.work_ub_us else heaviest;
+            grows' = grows || q.super_constant;
+        };
+        quanta.len == 0 || st.grows || st.total - st.heaviest >= min_fork_us
+    },
+};
+
+/// Builds the `node -> par_fork_plans index` lookup table for [zir].
+par_fork_plan_index(zir: ZirModule) -> Map(int, int) = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < zir.par_fork_plans.len;
+    m*.set(zir.par_fork_plans[i].node, i);
+}.m;
+
+/// Returns `true` iff the `ParFork`/`DagSchedule` [kind] at [nid] lowers onto the scheduler.
+admit_par_node(
+    zir: ZirModule,
+    nid: NodeId,
+    kind: NodeKind,
+    policy: ParLowering,
+    plan_idx: Map(int, int),
+) -> bool {
+    cs_regs = collect_codegen_cryptosafe_regions(zir);
+    node_in_cs = if nid >= 0 && nid < zir.nodes.len { cs_regs.contains(zir.nodes[nid].region) } else {
+        false
+    };
+    if node_in_cs { false } else {
+        match kind {
+            #parFork(_, fmode, _, branches) -> if fmode == #inline { false } else if !branches_are_pure(
+                zir,
+                branches,
+                cs_regs,
+            ) { false } else {
+                match plan_idx.get(nid) {
+                    #notFound -> admits_parallel(policy, []),
+                    pi -> match zir.par_fork_plans[pi] {
+                        #outOfBounds -> admits_parallel(policy, []),
+                        plan -> if plan.cryptosafe { false } else {
+                            admits_parallel(policy, plan.branch_quanta)
+                        },
+                    },
+                }
+            },
+            #dagSchedule(fmode, chunks, sidx) -> if fmode == #inline
+                || !branches_are_pure(zir, chunks, cs_regs) { false } else {
+                chunk_quanta: [WorkQuantum] = match zir.dag_schedules[sidx] {
+                    #outOfBounds -> [],
+                    plan -> for c in plan.chunks { c.quantum },
+                };
+                admits_parallel(policy, chunk_quanta)
+            },
+            _ -> false,
+        }
+    }
+}
+
+/// Strict fail-closed admission gate for typed value-returning `#parFork(#all)` (`par [...]` / `par_map`).
+admit_value_par_fork(
+    zir: ZirModule,
+    nid: NodeId,
+    branches: IdSpan,
+    policy: ParLowering,
+    plan_idx: Map(int, int),
+) -> bool {
+    match zir_region_pool_slice(zir, branches) {
+        #none -> false,
+        #some(brs) -> if brs.len < 2 { false } else if nid < 0 || nid >= zir.nodes.len { false } else {
+            admit_par_node(zir, nid, zir.nodes[nid].kind, policy, plan_idx)
+        },
+    }
+}
+
+/// Returns `(declared, admitted)` fork counts for [zir] under [spec].
+count_admitted_par_forks(zir: ZirModule, spec: TargetSpec) -> (int, int) {
+    policy = target_spec_par_lowering(spec);
+    plan_idx = par_fork_plan_index(zir);
+    st = loop nid {
+        initial .declared = 0;
+        initial .admitted = 0;
+        while nid < zir.nodes.len;
+        nd = zir.nodes[nid];
+        parallel = match nd.kind {
+            #parFork(_, fmode, _, _) -> fmode != #inline,
+            #dagSchedule(fmode, _, _) -> fmode != #inline,
+            _ -> false,
+        };
+        if parallel {
+            declared' = declared + 1;
+            admitted' = admitted + (if admit_par_node(zir, nid, nd.kind, policy, plan_idx) then 1 else 0);
+        };
+    };
+    (st.declared, st.admitted)
+}

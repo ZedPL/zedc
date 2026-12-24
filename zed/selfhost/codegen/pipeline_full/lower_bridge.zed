@@ -1,0 +1,407 @@
+//! End-to-end ZIR-to-target lowering and artifact-planning bridge for `zed/selfhost/codegen/pipeline_full/`.
+//!
+//! Connects real `zir.rc_insert`, `codegen.rt_symbols`, `codegen.rt_symbols_slim`, `codegen.ssa_lower`,
+//! `codegen.pipeline_full.{target_cfg, analysis_plan, artifact_plan}` behind a single pure-Zed multi-target
+//! entrypoint enforcing deterministic per-function lowering order (`jobs=1 == jobs=N` invariant) and
+//! fail-closed target/mode diagnostics.
+
+import codegen.dwarf5.{DwarfSectionsBundle};
+import codegen.pipeline_full.analysis_plan.{
+    FastSimdSummary,
+    FfiLayoutSummary,
+    analyze_fast_prim_tail_simd,
+    build_dwarf_bundle,
+    plan_ffi_and_layout,
+};
+import codegen.pipeline_full.artifact_plan.{
+    PlannedArtifact,
+    plan_executable_artifact,
+    plan_jit_artifact,
+    plan_mlir_artifact,
+    plan_object_artifact,
+    plan_wasm_artifact,
+    planned_artifact_byte_len,
+};
+import codegen.pipeline_full.target_cfg.{
+    CodegenConfig,
+    CodegenStats,
+    EmitMode,
+    EmitTarget,
+    PipelineError,
+    TargetDescriptor,
+    codegen_config_default,
+    codegen_config_digest,
+    emit_mode_tag,
+    emit_target_tag,
+    validate_codegen_config,
+};
+import codegen.rt_symbols.{declare_rt_symbols};
+import codegen.rt_symbols_slim.{declare_slim_prim_rt_symbols, slim_prim_symbol_names};
+import codegen.s3_core.abi.{atom_table_from_interner};
+import codegen.s3_core.clif_ir.{ir_func_inst_count, ir_module_new};
+import codegen.s3_core.error.{codegen_error_show};
+import codegen.s3_core.opt_plan.{module_opt_plan_default};
+import codegen.ssa_lower.{LoweredModule, lower_module_with_share};
+import codegen.ssa_share.{ShareLowerIndex, derive_share_roots};
+import hash.digest.{Digest};
+import hash.hasher.{hasher_with_domain};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import num.error.{int_dec_str};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId};
+import zir.rc_insert.{plan_module_rc};
+import zir.rc_model.{ModuleRcPlan};
+import zir.rc_model_show.{rc_plan_error_show};
+import zir.share.{share_plan_stats};
+import zir.share_analyze.{analyze_share};
+import zir.share_error.{format_share_error};
+
+/// Canonical BLAKE3 domain tag for per-function deterministic lowering-order digests.
+local ORDER_DIGEST_DOMAIN = "zed.codegen.pipeline_full.lowering_order.v1";
+
+/// Canonical BLAKE3 domain tag for unified emitted artifact digests.
+local ARTIFACT_DIGEST_DOMAIN = "zed.codegen.pipeline_full.artifact.v1";
+
+/// Per-function lowering telemetry record merged back into canonical ascending `FuncId` order.
+struct FuncLowerRecord { func_id: FuncId, name: Utf8String, inst_count: int, exported: bool }
+
+/// Complete output bundle returned by [lower_and_plan_zir].
+struct PipelineOutput {
+    target: EmitTarget,
+    mode: EmitMode,
+    descriptor: TargetDescriptor,
+    lowered: LoweredModule,
+    rt_symbols_count: int,
+    slim_prim_count: int,
+    func_records: [FuncLowerRecord],
+    ffi_layout: FfiLayoutSummary,
+    fast_simd: FastSimdSummary,
+    dwarf: #none | #some(DwarfSectionsBundle),
+    artifact: PlannedArtifact,
+    artifact_digest: Digest,
+    stats: CodegenStats,
+}
+
+/// Returns the canonical ascending `FuncId` sequence `[0, 1, ..., func_count - 1]`.
+canonical_func_order(func_count: int) -> [FuncId] = loop i {
+    initial .out: [FuncId] = [];
+    while i < func_count;
+    out*.push(i);
+}.out;
+
+/// Partitions [func_ids] deterministically round-robin across `1..=jobs` worker shards.
+partition_func_shards(func_ids: [FuncId], jobs: int) -> [[FuncId]] {
+    eff_jobs = if jobs <= 1 || func_ids.len <= 1 { 1 } else if jobs > func_ids.len { func_ids.len } else {
+        jobs
+    };
+    loop lane {
+        initial .shards: [[FuncId]] = [];
+        while lane < eff_jobs;
+        shard = loop i {
+            initial .acc: [FuncId] = [];
+            initial cur_lane = 0;
+            while i < func_ids.len;
+            if cur_lane == lane {
+                acc*.push(func_ids[i]);
+            };
+            cur_lane' = if cur_lane + 1 < eff_jobs then cur_lane + 1 else 0;
+        }.acc;
+        shards*.push(shard);
+    }.shards
+}
+
+/// Inserts [rec] into [sorted] maintaining strictly ascending `func_id` order.
+local insert_record_sorted(sorted: [FuncLowerRecord], rec: FuncLowerRecord) -> [FuncLowerRecord] {
+    st = loop i {
+        initial .out: [FuncLowerRecord] = [];
+        initial .placed = false;
+        while i < sorted.len;
+        cur = sorted[i];
+        if !placed && rec.func_id < cur.func_id {
+            placed' = true;
+            out' = out.push(rec).push(cur);
+        } else {
+            out*.push(cur);
+        };
+    };
+    if st.placed then st.out else st.out.push(rec)
+}
+
+/// Deterministically merges worker shard records back into canonical ascending `FuncId` order.
+merge_func_shards_canonical(shards: [[FuncLowerRecord]]) -> [FuncLowerRecord] {
+    loop s {
+        initial .merged: [FuncLowerRecord] = [];
+        while s < shards.len;
+        lane = shards[s];
+        merged' = loop j {
+            initial .acc = merged;
+            while j < lane.len;
+            acc' = insert_record_sorted(acc, lane[j]);
+        }.acc;
+    }.merged
+}
+
+/// Builds a `clif_id -> inst_count` map from all defined SSA functions in [lowered].
+local collect_defined_inst_counts(lowered: LoweredModule) -> Map(int, int) {
+    loop i {
+        initial .tbl: Map(int, int) = Map();
+        while i < lowered.ir_module.defined.len;
+        (cid, ir_fn) = lowered.ir_module.defined[i];
+        tbl*.set(cid, ir_func_inst_count(ir_fn));
+    }.tbl
+}
+
+/// Collects per-function lowering records across [jobs] worker shards and merges into canonical order.
+build_sharded_func_records(
+    zir: ZirModule,
+    lowered: LoweredModule,
+    names: StringInterner,
+    jobs: int,
+) -> [FuncLowerRecord] {
+    inst_map = collect_defined_inst_counts(lowered);
+    id_shards = partition_func_shards(canonical_func_order(zir.funcs.len), jobs);
+    rec_shards = loop s {
+        initial .out: [[FuncLowerRecord]] = [];
+        while s < id_shards.len;
+        ids = id_shards[s];
+        lane_recs = loop j {
+            initial .acc: [FuncLowerRecord] = [];
+            while j < ids.len;
+            fid = ids[j];
+            fdef = zir.funcs[fid];
+            resolved = interner_resolve_or_empty(names, fdef.name);
+            fname = if resolved != "" then resolved else "fn_" ++ int_dec_str(fid);
+            cid = if fid < lowered.funcs.len then lowered.funcs[fid].clif_id else -1;
+            icnt = match inst_map.get(cid) { #notFound -> @sentinel 0, n -> n };
+            acc*.push(FuncLowerRecord(func_id: fid, name: fname, inst_count: icnt, exported: fdef.exported));
+        }.acc;
+        out*.push(lane_recs);
+    }.out;
+    merge_func_shards_canonical(rec_shards)
+}
+
+/// Sums total SSA instructions across all canonical [records].
+local sum_record_insts(records: [FuncLowerRecord]) -> int = loop i {
+    initial .tot = 0;
+    while i < records.len;
+    tot' = tot + records[i].inst_count;
+}.tot;
+
+/// Computes the deterministic BLAKE3 digest of the canonical per-function lowering order (`jobs`-invariant).
+compute_lowering_order_digest(cfg: CodegenConfig, records: [FuncLowerRecord]) -> Digest {
+    h0 = hasher_with_domain(ORDER_DIGEST_DOMAIN)
+        .write_str(codegen_config_digest(cfg).to_hex)
+        .write_u32(records.len);
+    loop i {
+        initial .h = h0;
+        while i < records.len;
+        r = records[i];
+        h' = h.write_u32(r.func_id).write_str(r.name).write_u32(r.inst_count).write_bool(r.exported);
+    }.h.finish
+}
+
+/// Computes the deterministic BLAKE3 digest of the planned target artifact and metadata.
+compute_artifact_digest(
+    cfg: CodegenConfig,
+    order_dig: Digest,
+    ffi: FfiLayoutSummary,
+    dwarf: #none | #some(DwarfSectionsBundle),
+    art: PlannedArtifact,
+) -> Digest {
+    dw_rows = match dwarf { #none -> 0, #some(b) -> b.summary.line_rows };
+    h0 = hasher_with_domain(ARTIFACT_DIGEST_DOMAIN)
+        .write_u8(emit_target_tag(cfg.target))
+        .write_u8(emit_mode_tag(cfg.mode))
+        .write_str(order_dig.to_hex)
+        .write_str(ffi.word_abi_digest.to_hex)
+        .write_u32(ffi.zffi_desc_bytes)
+        .write_u32(dw_rows);
+    h1 = match art {
+        #objectPlan(p) -> h0
+            .write_u8(1)
+            .write_str(p.target_format)
+            .write_str(p.clif_text)
+            .write_bytes(p.binary_bytes)
+            .write_u32(p.verified_machine),
+        #executablePlan(p) -> h0
+            .write_u8(2)
+            .write_str(p.clif_text)
+            .write_str(p.archive.cache_key)
+            .write_bytes(p.static_elf_bytes)
+            .write_u32(p.elf_symbol_count),
+        #jitPlan(p) -> h0.write_u8(3).write_u32(p.func_count).write_u32(p.closure_flags.len),
+        #wasmPlan(p) -> h0.write_u8(4).write_str(p.wat_text),
+        #mlirPlan(p) -> h0
+            .write_u8(5)
+            .write_str(p.compile_plan.mlir_text)
+            .write_str(p.gpu_tool)
+            .write_u32(p.gpu_args.len),
+    };
+    h1.finish
+}
+
+/// Dispatches [cfg.mode] to the matching real backend artifact planner.
+local dispatch_artifact_plan(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    td: TargetDescriptor,
+) -> #ok(PlannedArtifact) | #err(PipelineError) = match cfg.mode {
+    #object -> plan_object_artifact(zir, rc, names, cfg, td),
+    #executable -> plan_executable_artifact(zir, rc, names, cfg, td),
+    #jit -> plan_jit_artifact(zir, rc, cfg),
+    #wasmModule -> plan_wasm_artifact(zir, names, cfg),
+    #mlirText -> plan_mlir_artifact(zir, names, cfg),
+};
+
+/// Finishes FFI/layout, fast/SIMD/tail, DWARF5, and backend artifact planning after SSA lowering succeeds.
+local finish_pipeline_output(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    td: TargetDescriptor,
+    lowered: LoweredModule,
+    rt_count: int,
+    slim_count: int,
+) -> #ok(PipelineOutput) | #err(PipelineError) {
+    opt = module_opt_plan_default(zir, cfg.enable_proof_opts);
+    match plan_ffi_and_layout(zir, td.c_abi_target) {
+        #err(e) -> #err(e),
+        #ok(ffi_layout) -> match analyze_fast_prim_tail_simd(zir, rc, opt, td, cfg) {
+            #err(e) -> #err(e),
+            #ok(fast_simd) -> {
+                records = build_sharded_func_records(zir, lowered, names, cfg.jobs);
+                order_dig = compute_lowering_order_digest(cfg, records);
+                dwarf = build_dwarf_bundle(zir, lowered.debug_funcs, cfg);
+                match dispatch_artifact_plan(zir, rc, names, cfg, td) {
+                    #err(e) -> #err(e),
+                    #ok(art) -> {
+                        art_dig = compute_artifact_digest(cfg, order_dig, ffi_layout, dwarf, art);
+                        dw_rows = match dwarf { #none -> 0, #some(b) -> b.summary.line_rows };
+                        stats = CodegenStats(
+                            functions_lowered: records.len,
+                            ssa_instructions: sum_record_insts(records),
+                            runtime_symbols_declared: rt_count,
+                            slim_prim_symbols_declared: slim_count,
+                            tail_calls_lowered: lowered.tail_calls_lowered + fast_simd.tail_calls_detected,
+                            fast_pow2_ops_checked: fast_simd.pow2_consts_detected
+                                + fast_simd.scalar_prims_encoded,
+                            ffi_imports_planned: ffi_layout.planned_imports.len,
+                            dwarf_line_rows: dw_rows,
+                            artifact_bytes: planned_artifact_byte_len(art),
+                            lowering_order_digest: order_dig,
+                        );
+                        #ok(
+                            PipelineOutput(
+                                target: cfg.target,
+                                mode: cfg.mode,
+                                descriptor: td,
+                                lowered:,
+                                rt_symbols_count: rt_count,
+                                slim_prim_count: slim_count,
+                                func_records: records,
+                                ffi_layout:,
+                                fast_simd:,
+                                dwarf:,
+                                artifact: art,
+                                artifact_digest: art_dig,
+                                stats:,
+                            ),
+                        )
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Builds a verified [ShareLowerIndex] for [zir] via `derive_share_roots` and `analyze_share`.
+build_module_share_index(zir: ZirModule) -> #ok(ShareLowerIndex) | #err(PipelineError) {
+    match analyze_share(zir, derive_share_roots(zir)) {
+        #err(se) -> #err(#zirOrRcFailed(format_share_error(se))),
+        #ok(plan) -> #ok(
+            ShareLowerIndex(
+                plan:,
+                stats: share_plan_stats(plan, zir),
+                promote_before_node: Map(),
+                port_payloads: Map(),
+                promote_at_region_exit: Map(),
+            ),
+        ),
+    }
+}
+
+/// End-to-end pure-Zed multi-target ZIR lowering and artifact-planning entrypoint.
+lower_and_plan_zir(zir: ZirModule, names: StringInterner, cfg: CodegenConfig) -> #ok(PipelineOutput)
+    | #err(PipelineError) {
+    match validate_codegen_config(cfg) {
+        #err(e) -> #err(e),
+        #ok(td) -> match build_module_share_index(zir) {
+            #err(e) -> #err(e),
+            #ok(share) -> match plan_module_rc(zir) {
+                #err(rce) -> #err(#zirOrRcFailed(rc_plan_error_show(rce))),
+                #ok(rc) -> {
+                    // Declare complete core + slim runtime C-ABI symbols via `codegen.rt_symbols*`.
+                    (m_rt, rt_syms) = declare_rt_symbols(ir_module_new());
+                    (_m_slim, _slim_syms) = declare_slim_prim_rt_symbols(m_rt);
+                    rt_count = rt_syms.total_declared;
+                    slim_count = slim_prim_symbol_names().len;
+                    // Lower full ZIR module to SSA IR via `codegen.ssa_lower`.
+                    (names1, atoms) = atom_table_from_interner(names);
+                    opt = module_opt_plan_default(zir, cfg.enable_proof_opts);
+                    match lower_module_with_share(zir, rc, opt, share, atoms, #some(names1), #none) {
+                        #err(ce) -> #err(#loweringFailed(codegen_error_show(ce))),
+                        #ok(lowered) -> finish_pipeline_output(
+                            zir,
+                            rc,
+                            names1,
+                            cfg,
+                            td,
+                            lowered,
+                            rt_count,
+                            slim_count,
+                        ),
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Convenience entrypoint lowering [zir] with default settings for `(target, mode)`.
+lower_and_plan_zir_default(zir: ZirModule, names: StringInterner, target: EmitTarget, mode: EmitMode) -> #ok(
+    PipelineOutput,
+)
+    | #err(PipelineError) = lower_and_plan_zir(zir, names, codegen_config_default(target, mode));
+
+/// Verifies that lowering-order and artifact digests match identically across two job counts.
+check_invariance_digests(order_a: Digest, order_b: Digest, art_a: Digest, art_b: Digest) -> #ok(Digest)
+    | #err(PipelineError) {
+    if order_a.to_hex != order_b.to_hex || art_a.to_hex != art_b.to_hex {
+        #err(#artifactValidationFailed("jobs=1 vs jobs=N determinism invariance violated"))
+    } else { #ok(art_a) }
+}
+
+/// Runs [lower_and_plan_zir] under [jobs_a] and [jobs_b] and proves exact bit-for-bit invariance.
+verify_jobs_invariance(
+    zir: ZirModule,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    jobs_a: int,
+    jobs_b: int,
+) -> #ok(Digest) | #err(PipelineError) {
+    match lower_and_plan_zir(zir, names, cfg with { jobs = jobs_a }) {
+        #err(e) -> #err(e),
+        #ok(out_a) -> match lower_and_plan_zir(zir, names, cfg with { jobs = jobs_b }) {
+            #err(e) -> #err(e),
+            #ok(out_b) -> check_invariance_digests(
+                out_a.stats.lowering_order_digest,
+                out_b.stats.lowering_order_digest,
+                out_a.artifact_digest,
+                out_b.artifact_digest,
+            ),
+        },
+    }
+}

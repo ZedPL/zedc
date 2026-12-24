@@ -1,0 +1,408 @@
+//! Strictly iterative $O(V + E)$ general `Theta` loop-invariant subgraph discovery for multi-node pure
+//! chains, invariant lengths, row offsets, and statically total `RecordGet`/`TupleGet` projections.
+//!
+//! Mirrors: crates/zed-opt/src/hoist/discover.rs (`discover_theta_invariant_plan`, `hoist_theta_invariants`,
+//! `theta_ancestor_chain`, `evaluate_candidate`, `trap_safe_step_limit`, `input_hoist_steps`,
+//! `prune_unused_const_candidates`, and `is_zero_alloc_hoistable_prim`).
+//!
+//! ## Invariants
+//! - Fails closed with `#invalidInputModule` if `module` fails ZIR validation.
+//! - Never hoists nodes inside `@cryptosafe` or conditional (`Gamma`) regions, impure/stateful outputs, or
+//!   undischarged fallible operations out of loops not proved non-zero-trip.
+//! - Prunes support `Const` candidates that do not transitively feed any kept non-`Const` hoisted node.
+
+import ds.id.{set_int};
+import opt.cross_fn_fuse_ir.ir_util.{get_node_at, node_ins, node_outs};
+import opt.hoist.model.{HoistDirective, HoistError, HoistOutcome, HoistPlan};
+import opt.hoist.pass.{hoist_invariant_subgraphs};
+import opt.hoist.region.{
+    RegionTree,
+    build_region_tree,
+    build_theta_invariant_param_map,
+    compute_region_topo_orders,
+    is_fallible_kind,
+    region_dominates,
+    region_order_at,
+};
+import opt.laws.guards.{type_admits_atom};
+import zir.arr.{get_bool, get_int};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ops.{NodeKind, PrimOp};
+import zir.validate.{validate_module};
+import zir.error_show.{zir_error_show};
+
+/// One enclosing `ThetaBody` ancestor step along the loop nesting chain.
+local struct ThetaStep { body: int, owner: int, parent: int, parent_depth: int }
+
+/// Discovered hoist candidate prior to unused-`Const` pruning.
+local struct Candidate { node: int, target_depth: int, is_const: bool }
+
+/// Shared read-only context for candidate discovery across a validated `ZirModule`.
+local struct DiscoveryCtx {
+    module: ZirModule,
+    tree: RegionTree,
+    inv_param_map: Map(int, int),
+    non_zero: Map(int, bool),
+    discharged: Map(int, bool),
+    secret: Map(int, bool),
+    impure: Map(int, bool),
+}
+
+/// Optional candidate evaluation result carrying `(target_depth, target_region, is_const)`.
+local type CandEval = #none | #some(int, int, bool);
+
+/// Combined output of [hoist_theta_invariants] carrying both `HoistOutcome` and `HoistPlan`.
+///
+/// ## Fields
+/// - [outcome]: Validated rewritten module and hoist report.
+/// - [plan]: Synthesized `HoistPlan` ready for certificate construction.
+struct HoistDiscoverOut { outcome: HoistOutcome, plan: HoistPlan }
+
+/// Returns `true` iff [op] is a zero-allocation hoistable primitive operation.
+local is_zero_alloc_hoistable_prim(op: PrimOp) -> bool = match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #mod -> true,
+    #neg -> true,
+    #abs -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #and -> true,
+    #or -> true,
+    #not -> true,
+    #xor -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    #bitXor -> true,
+    #bitNot -> true,
+    #tupleGet(_) -> true,
+    #recordGet(_) -> true,
+    #arrayLen -> true,
+    #bytesLen -> true,
+    #strLen -> true,
+    #strByteLen -> true,
+    #mapLen -> true,
+    #mapContains -> true,
+    #setLen -> true,
+    #setContains -> true,
+    #rangeLen -> true,
+    #rangeContains -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #castToF64 -> true,
+    #castToF32 -> true,
+    #targetHasIntrinsic(_) -> true,
+    _ -> false,
+};
+
+/// Collects the innermost-to-outermost chain of enclosing `ThetaBody` steps starting at [start].
+local theta_ancestor_chain(module: ZirModule, start: int, tree: RegionTree) -> [ThetaStep] = loop {
+    initial cur = start;
+    initial .chain: [ThetaStep] = [];
+    initial ok = true;
+    while ok && cur >= 0 && cur < module.regions.len;
+    r = module.regions[cur];
+    if r.kind == #thetaBody {
+        owner = get_int(tree.owner_node, cur, -1);
+        parent = get_int(tree.parent_region, cur, -1);
+        chain*.push(ThetaStep(body: cur, owner:, parent:, parent_depth: get_int(tree.loop_depth, parent, 0)));
+        cur' = parent;
+    } else {
+        ok' = false;
+    };
+}.chain;
+
+/// Returns `true` iff any output value in [outputs] is impure or carries a linear `#state(_)` token.
+local outputs_impure_or_state(module: ZirModule, outputs: [int]) -> bool = loop i {
+    initial .bad = false;
+    while i < outputs.len && !bad;
+    bad' = match zir_edge_fact(module, outputs[i]) {
+        #none -> false,
+        #some(f) -> f.purity != #pure || match f.ty { #state(_) -> true, _ -> false },
+    };
+}.bad;
+
+/// Computes the maximum number of enclosing `Theta` boundaries across which [nid] may be hoisted without
+/// introducing a new trap on a zero-trip loop.
+local trap_safe_step_limit(
+    ctx: DiscoveryCtx,
+    nid: int,
+    kind: NodeKind,
+    outputs: [int],
+    chain: [ThetaStep],
+) -> int {
+    out_admits_atom = loop i {
+        initial .hit = false;
+        while i < outputs.len && !hit;
+        hit' = match zir_edge_fact(ctx.module, outputs[i]) {
+            #none -> false,
+            #some(f) -> type_admits_atom(f.ty),
+        };
+    }.hit;
+    fallible = (is_fallible_kind(kind) || out_admits_atom) && !ctx.discharged.contains(nid);
+    if !fallible { chain.len } else {
+        loop i {
+            initial .cnt = 0;
+            initial ok = true;
+            while i < chain.len && ok;
+            if ctx.non_zero.contains(chain[i].owner) {
+                cnt' = cnt + 1;
+            } else {
+                ok' = false;
+            };
+        }.cnt
+    }
+}
+
+/// Computes how many enclosing `Theta` steps input value [inp] remains invariant across, up to [limit].
+local input_hoist_steps(
+    ctx: DiscoveryCtx,
+    inp: int,
+    chain: [ThetaStep],
+    limit: int,
+    effective_region: [int],
+) -> int = loop {
+    initial cur = inp;
+    initial .step: int[0..] = 0;
+    initial ok = true;
+    while ok && step < limit && step < chain.len;
+    def_reg = get_int(effective_region, cur, -1);
+    st = chain[step];
+    (next_cur, next_step, next_ok) = if def_reg != st.body {
+        if region_dominates(def_reg, st.parent, ctx.tree) { (cur, step + 1, true) } else {
+            (cur, step, false)
+        }
+    } else {
+        match ctx.inv_param_map.get(cur) { #notFound -> (cur, step, false), outer -> (outer, step + 1, true) }
+    };
+    cur' = next_cur;
+    step' = next_step;
+    ok' = next_ok;
+}.step;
+
+/// Evaluates whether node [nid] can be safely hoisted along [chain], returning its shallowest legal target.
+local evaluate_candidate(
+    ctx: DiscoveryCtx,
+    nid: int,
+    chain: [ThetaStep],
+    effective_region: [int],
+) -> CandEval = if ctx.secret.contains(nid) || ctx.impure.contains(nid) { #none } else {
+    outputs = node_outs(ctx.module, nid);
+    if outputs.len == 0 || outputs_impure_or_state(ctx.module, outputs) { #none } else {
+        node = get_node_at(ctx.module, nid);
+        kind_info = match node.kind {
+            #constVal(_) -> 1,
+            #prim(op) -> if is_zero_alloc_hoistable_prim(op) then 2 else 0,
+            _ -> 0,
+        };
+        if kind_info == 0 { #none } else {
+            is_const = kind_info == 1;
+            lim0 = trap_safe_step_limit(ctx, nid, node.kind, outputs, chain);
+            inputs = node_ins(ctx.module, nid);
+            max_steps = loop i {
+                initial .ms = lim0;
+                while i < inputs.len && ms > 0;
+                ms' = min(ms, input_hoist_steps(ctx, inputs[i], chain, ms, effective_region));
+            }.ms;
+            if max_steps <= 0 || max_steps > chain.len { #none } else {
+                target = chain[max_steps - 1];
+                #some(target.parent_depth, target.parent, is_const)
+            }
+        }
+    }
+};
+
+/// Marks support `Const` candidates reachable from [inp] via [inv_param_map] as kept in [keep0].
+local mark_const_chain(
+    inp: int,
+    val_to_const_idx: Map(int, int),
+    inv_param_map: Map(int, int),
+    keep0: Set(int),
+) -> Set(int) = loop {
+    initial cur = inp;
+    initial .keep = keep0;
+    initial ok = true;
+    while ok;
+    k1 = match val_to_const_idx.get(cur) { #notFound -> keep, ci -> keep.insert(ci) };
+    keep' = k1;
+    (next_cur, next_ok) = match inv_param_map.get(cur) { #notFound -> (cur, false), outer -> (outer, true) };
+    cur' = next_cur;
+    ok' = next_ok;
+}.keep;
+
+/// Prunes support `Const` candidates that do not feed any kept non-`Const` hoisted directive.
+local prune_unused_const_candidates(
+    module: ZirModule,
+    candidates: [Candidate],
+    inv_param_map: Map(int, int),
+) -> [HoistDirective] {
+    val_to_const_idx = loop idx {
+        initial .m: Map(int, int) = Map();
+        while idx < candidates.len;
+        cand = candidates[idx];
+        if cand.is_const {
+            outs = node_outs(module, cand.node);
+            m' = loop oi {
+                initial .cur = m;
+                while oi < outs.len;
+                cur*.set(outs[oi], idx);
+            }.cur;
+        };
+    }.m;
+    keep = loop {
+        initial idx = candidates.len - 1;
+        initial .kp: Set(int) = Set();
+        while idx >= 0 && idx < candidates.len;
+        cand = candidates[idx];
+        kp1 = if !cand.is_const then kp.insert(idx) else kp;
+        kp' = if kp1.contains(idx) {
+            ins = node_ins(module, cand.node);
+            loop ii {
+                initial .cur = kp1;
+                while ii < ins.len;
+                cur' = mark_const_chain(ins[ii], val_to_const_idx, inv_param_map, cur);
+            }.cur
+        } else { kp1 };
+        idx' = idx - 1;
+    }.kp;
+    loop idx {
+        initial .dirs: [HoistDirective] = [];
+        while idx < candidates.len;
+        if keep.contains(idx) {
+            c = candidates[idx];
+            dirs*.push(HoistDirective(node: c.node, kind: #loopInvariant(c.target_depth, false)));
+        };
+    }.dirs
+}
+
+/// Discovers all safe, zero-allocation loop-invariant pure subgraphs across every non-`@cryptosafe` `Theta`
+/// loop in [module] (`discover_theta_invariant_plan`).
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [known_non_zero_trip_loops]: `Theta` `NodeId`s proved to execute at least once.
+/// - [discharged_fallible_nodes]: Fallible `NodeId`s whose preconditions are already discharged.
+/// - [secret_nodes]: `NodeId`s tainted by `#secret` or inside `@cryptosafe`.
+/// - [impure_nodes]: `NodeId`s known to perform impure effects.
+///
+/// ## Returns
+/// Synthesized `HoistPlan` on success, or `#invalidInputModule` if [module] fails ZIR validation.
+discover_theta_invariant_plan(
+    module: ZirModule,
+    known_non_zero_trip_loops: Map(int, bool),
+    discharged_fallible_nodes: Map(int, bool),
+    secret_nodes: Map(int, bool),
+    impure_nodes: Map(int, bool),
+) -> HoistPlan | #invalidInputModule(Utf8String) {
+    match validate_module(module) {
+        #err(e) -> #invalidInputModule(zir_error_show(e)),
+        #ok -> {
+            tree = build_region_tree(module);
+            inv_param_map = build_theta_invariant_param_map(module);
+            region_orders = compute_region_topo_orders(module);
+            eff0 = loop vi {
+                initial .out: [int] = [];
+                while vi < module.values.len;
+                out*.push(module.values[vi].region);
+            }.out;
+            ctx = DiscoveryCtx(
+                module:,
+                tree:,
+                inv_param_map:,
+                non_zero: known_non_zero_trip_loops,
+                discharged: discharged_fallible_nodes,
+                secret: secret_nodes,
+                impure: impure_nodes,
+            );
+            cands = loop pi {
+                initial .eff = eff0;
+                initial .out: [Candidate] = [];
+                while pi < tree.preorder.len;
+                rid = tree.preorder[pi];
+                skip = get_int(tree.loop_depth, rid, 0) == 0
+                    || get_bool(tree.in_crypto, rid, false)
+                    || get_bool(tree.in_cond, rid, false);
+                if !skip {
+                    chain = theta_ancestor_chain(module, rid, tree);
+                    if chain.len > 0 {
+                        order = region_order_at(region_orders, rid);
+                        step = loop oi {
+                            initial .e = eff;
+                            initial .cs = out;
+                            while oi < order.len;
+                            nid = order[oi];
+                            ev = evaluate_candidate(ctx, nid, chain, e);
+                            upd = match ev {
+                                #none -> {
+                                    .e1 = e;
+                                    .cs1 = cs;
+                                },
+                                #some(td, tr, ic) -> {
+                                    outs = node_outs(module, nid);
+                                    .e1 = loop k {
+                                        initial .cur = e;
+                                        while k < outs.len;
+                                        cur' = set_int(cur, outs[k], tr);
+                                    }.cur;
+                                    .cs1 = cs.push(Candidate(node: nid, target_depth: td, is_const: ic));
+                                },
+                            };
+                            e' = upd.e1;
+                            cs' = upd.cs1;
+                        };
+                        eff' = step.e;
+                        out' = step.cs;
+                    };
+                };
+            }.out;
+            directives = prune_unused_const_candidates(module, cands, inv_param_map);
+            HoistPlan(
+                directives:,
+                known_non_zero_trip_loops:,
+                discharged_fallible_nodes:,
+                secret_nodes:,
+                impure_nodes:,
+            )
+        },
+    }
+}
+
+/// Discovers and hoists all safe, zero-allocation loop-invariant pure subgraphs out of `Theta` loops in
+/// [module] (`hoist_theta_invariants`).
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [known_non_zero_trip_loops]: `Theta` `NodeId`s proved to execute at least once.
+/// - [discharged_fallible_nodes]: Fallible `NodeId`s whose preconditions are already discharged.
+/// - [secret_nodes]: `NodeId`s tainted by `#secret` or inside `@cryptosafe`.
+/// - [impure_nodes]: `NodeId`s known to perform impure effects.
+///
+/// ## Returns
+/// [HoistDiscoverOut] carrying both `HoistOutcome` and `HoistPlan`, or `HoistError` on invalid input.
+hoist_theta_invariants(
+    module: ZirModule,
+    known_non_zero_trip_loops: Map(int, bool),
+    discharged_fallible_nodes: Map(int, bool),
+    secret_nodes: Map(int, bool),
+    impure_nodes: Map(int, bool),
+) -> HoistDiscoverOut | HoistError {
+    match discover_theta_invariant_plan(
+        module,
+        known_non_zero_trip_loops,
+        discharged_fallible_nodes,
+        secret_nodes,
+        impure_nodes,
+    ) {
+        #invalidInputModule(msg) -> #invalidInputModule(msg),
+        plan -> match hoist_invariant_subgraphs(module, plan) {
+            (err is HoistError) -> err,
+            outcome -> HoistDiscoverOut(outcome:, plan:),
+        },
+    }
+}

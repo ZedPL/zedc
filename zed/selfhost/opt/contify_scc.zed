@@ -1,0 +1,480 @@
+//! Mutual Tail-Call SCC Contification (`Wave O2-A`) in pure `DotAssign` Zed.
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_clone.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_lower.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_lower_sm.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_slots.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_analyze_tests.rs
+
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+import ds.id as ds_id;
+import ds.scc.{tarjan_scc};
+import intern.interner.{StringInterner};
+import verify.contify_scc_check.{
+    ContifySccCert,
+    ContifySccCheckError,
+    ContifySccKind,
+    compute_contify_scc_cert_digest,
+    verify_contify_scc_cert,
+};
+import zir.error.{ZirError};
+import zir.hash.{alpha_hash_module};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+import zir.ir.{
+    ZirModule,
+    zir_else_arms,
+    zir_has_par_fork_plans,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.validate.{validate_module};
+
+/// File-local numeric constants.
+local K = { #defaultMaxSccNodes -> 2048, #minSccSize -> 2, #unsetCount -> -1 };
+
+/// Default upper bound on combined ZIR nodes per contified SCC (`DEFAULT_MAX_SCC_NODES`).
+default_max_scc_nodes() -> int = K[#defaultMaxSccNodes];
+
+/// Configuration for [contify_scc_module] (`zed_opt::ContifySccConfig`).
+struct ContifySccConfig { max_scc_nodes: int, verify_after: bool }
+
+/// Default Release-mode configuration (`max_scc_nodes = 2048`, `verify_after = true`).
+contify_scc_config_release() -> ContifySccConfig = ContifySccConfig(
+    max_scc_nodes: K[#defaultMaxSccNodes],
+    verify_after: true,
+);
+
+/// Summary counters returned by [contify_scc_module] (`zed_opt::ContifySccStats`).
+struct ContifySccStats {
+    sccs_contified: int,
+    funcs_fused: int,
+    chain_cycles_fused: int,
+    state_machines_fused: int,
+}
+
+/// Zero-initialized [ContifySccStats].
+contify_scc_stats_default() -> ContifySccStats {
+    ContifySccStats(sccs_contified: 0, funcs_fused: 0, chain_cycles_fused: 0, state_machines_fused: 0)
+}
+
+/// Analyzed eligible mutual tail-call SCC candidate.
+struct SccCandidate {
+    kind: ContifySccKind,
+    members: [FuncId],
+    entry_func: FuncId,
+    result_count: int,
+    total_nodes: int,
+}
+
+/// Output bundle returned by [contify_scc_module] (`zed_opt::ContifySccResult`).
+struct ContifySccResult {
+    module: ZirModule,
+    stats: ContifySccStats,
+    cert: ContifySccCert,
+    candidates: [SccCandidate],
+}
+
+/// Errors returned by [contify_scc_module] (`zed_opt::ContifySccError`).
+type ContifySccError = #invalidZir(ZirError) | #certRejected(ContifySccCheckError);
+
+/// Per-function tail-call and eligibility summary.
+struct FuncTailInfo {
+    tail_callees: [FuncId],
+    all_direct_callees: [FuncId],
+    has_tail_gamma: bool,
+    has_base_return: bool,
+    has_unsupported_node: bool,
+    node_count: int,
+}
+
+/// Returns `true` iff `xs` contains `target`.
+local int_list_contains(xs: [int], target: int) -> bool = xs.any(x -> x == target);
+
+/// Returns `true` iff two `[ValueId]` slices are element-wise equal.
+local val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = a[i] == b[i];
+    }.eq
+};
+
+/// Returns `true` if `m` carries side tables that block structural contification.
+local has_blocking_tables(m: ZirModule) -> bool = m.patch_plans.len + m.splice_plans.len + m.stream_plans.len
+    > 0
+    || zir_has_par_fork_plans(m)
+    || m.ddg_ranks.len > 0
+    || m.keypaths.len > 0
+    || m.remaps.len > 0
+    || m.cpu_tiers.len > 0
+    || m.tier_variants.len > 0;
+
+/// Returns `true` iff `fid` is protected by `@cryptosafe`, memoization, FFI, or special tags.
+local is_protected_func(m: ZirModule, fid: FuncId) -> bool = if zir_is_cryptosafe_func(m, fid)
+    || zir_is_memoized_func(m, fid) { true } else {
+    lim = max(
+        max(m.intrinsics.len, m.c_exports.len),
+        max(m.foreign_imports.len, max(m.linalg_tags.len, m.ad_sites.len)),
+    );
+    loop i {
+        initial .f = false;
+        while i < lim && !f;
+        f' = i < m.intrinsics.len && m.intrinsics[i].func == fid
+            || i < m.c_exports.len && m.c_exports[i].func == fid
+            || i < m.foreign_imports.len && m.foreign_imports[i].func == fid
+            || i < m.linalg_tags.len && m.linalg_tags[i].func == fid
+            || i < m.ad_sites.len && m.ad_sites[i].func == fid;
+    }.f
+};
+
+/// Appends pooled branch regions [b] onto [s] via in-place push.
+local push_brs(m: ZirModule, b: IdSpan, s: [RegionId]) -> [RegionId] = match zir_region_pool_slice(m, b) {
+    #none -> s,
+    #some(bs) -> loop k {
+        initial .a = s;
+        while k < bs.len;
+        a*.push(bs[k]);
+    }.a,
+};
+
+/// Appends direct child regions of [nid] onto [st].
+local push_child_regs(m: ZirModule, nid: NodeId, st: [RegionId]) -> [RegionId] {
+    res = if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind {
+            (#theta(b) | #lambda(b, _, _)) -> st.push(b),
+            (#gamma(b) | #parBool(_, _, b) | #parFork(_, _, _, b) | #dagSchedule(_, b, _)) -> push_brs(
+                m,
+                b,
+                st,
+            ),
+            #elseHandle(b, arms, def_arm) -> {
+                s1 = match def_arm { #none -> st.push(b), #some(d) -> st.push(b).push(d) };
+                match zir_else_arms(m, arms) {
+                    #none -> s1,
+                    #some(al) -> loop k {
+                        initial .a = s1;
+                        while k < al.len;
+                        a*.push(al[k].handler);
+                    }.a,
+                }
+            },
+            _ -> st,
+        }
+    } else { st };
+    res
+}
+
+/// Collects all `FuncId`s directly called inside any `Lambda` region.
+local collect_lambda_called_funcs(m: ZirModule) -> [FuncId] {
+    init_stack = for f in m.funcs { (f.body, false) };
+    loop {
+        initial stack = init_stack;
+        initial .escaped: [FuncId] = [];
+        while stack.len > 0;
+        (rest, top) = stack.pop();
+        (rid, in_lam) = top;
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            inner = loop i {
+                initial .st = rest;
+                initial .esc = escaped;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (st', esc') = match m.nodes[nid].kind {
+                        #lambda(body, _, _) -> (st.push((body, true)), esc),
+                        #apply(#direct(c)) -> if in_lam && !int_list_contains(esc, c) {
+                            (st, esc.push(c))
+                        } else { (st, esc) },
+                        _ -> {
+                            cs = push_child_regs(m, nid, []);
+                            st2 = loop k {
+                                initial .a = st;
+                                while k < cs.len;
+                                a*.push((cs[k], in_lam));
+                            }.a;
+                            (st2, esc)
+                        },
+                    };
+                };
+            };
+            stack' = inner.st;
+            escaped' = inner.esc;
+        } else {
+            stack' = rest;
+        };
+    }.escaped
+}
+
+/// Returns `true` iff any value in [vs] appears in [targets].
+local any_in(vs: [ValueId], targets: [ValueId]) -> bool = vs.any(v -> int_list_contains(targets, v));
+
+/// Returns `true` iff [root] or any nested child region consumes a value in [targets].
+local node_or_children_use_any(m: ZirModule, root: NodeId, targets: [ValueId]) -> bool {
+    direct = match zir_node_inputs(m, root) { #none -> false, #some(ins) -> any_in(ins, targets) };
+    if direct { true } else {
+        loop {
+            initial st = push_child_regs(m, root, []);
+            initial .found = false;
+            while st.len > 0 && !found;
+            (rest, rid) = st.pop();
+            if rid >= 0 && rid < m.regions.len {
+                reg = m.regions[rid];
+                if any_in(reg.results, targets) {
+                    st' = rest;
+                    found' = true;
+                } else {
+                    inner = loop i {
+                        initial .s = rest;
+                        initial .hit = false;
+                        while i < reg.nodes.len && !hit;
+                        cn = reg.nodes[i];
+                        used = match zir_node_inputs(m, cn) {
+                            #none -> false,
+                            #some(ins) -> any_in(ins, targets),
+                        };
+                        if used {
+                            hit' = true;
+                        } else {
+                            s' = push_child_regs(m, cn, s);
+                        };
+                    };
+                    st' = inner.s;
+                    found' = inner.hit;
+                };
+            } else {
+                st' = rest;
+            };
+        }.found
+    }
+}
+
+/// Returns the strict tail `Apply(Direct)` or `Gamma` target of `rid.results`, if unique.
+local find_strict_tail_node(m: ZirModule, rid: RegionId) -> #none | #tailApply(FuncId) | #tailGamma(IdSpan) {
+    res = if rid >= 0 && rid < m.regions.len {
+        reg = m.regions[rid];
+        if reg.results.len > 0 {
+            first = reg.results[0];
+            if first >= 0 && first < m.values.len {
+                vdef = m.values[first];
+                if vdef.region != rid { #none } else {
+                    match vdef.origin {
+                        #regionParam(_, _) -> #none,
+                        #nodeOutput(nid, _) -> if nid >= 0 && nid < m.nodes.len {
+                            tgt: #none | #tailApply(FuncId) | #tailGamma(IdSpan) = match m.nodes[nid].kind {
+                                #apply(#direct(c)) -> #tailApply(c),
+                                #gamma(brs) -> #tailGamma(brs),
+                                _ -> #none,
+                            };
+                            match tgt {
+                                #none -> #none,
+                                _ -> match zir_node_outputs(m, nid) {
+                                    #none -> #none,
+                                    #some(outs) -> if !val_slices_eq(outs, reg.results) { #none } else {
+                                        used_elsewhere = loop i {
+                                            initial .used = false;
+                                            while i < reg.nodes.len && !used;
+                                            other = reg.nodes[i];
+                                            if other != nid && other >= 0 && other < m.nodes.len {
+                                                used' = match m.nodes[other].kind {
+                                                    #returnNode -> false,
+                                                    _ -> node_or_children_use_any(m, other, outs),
+                                                };
+                                            };
+                                        }.used;
+                                        if used_elsewhere then #none else tgt
+                                    },
+                                },
+                            }
+                        } else { #none },
+                    }
+                }
+            } else { #none }
+        } else { #none }
+    } else { #none };
+    res
+}
+
+/// Collects strict tail callees, tail-`Gamma` presence, and base-return flags from [root].
+local collect_func_tail_callees(m: ZirModule, root: RegionId) -> ([FuncId], bool, bool) {
+    r = loop {
+        initial stack: [RegionId] = [root];
+        initial .tcs: [FuncId] = [];
+        initial .has_g = false;
+        initial .has_base = false;
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        (stack', tcs', has_g', has_base') = match find_strict_tail_node(m, rid) {
+            #none -> (rest, tcs, has_g, true),
+            #tailApply(c) -> (rest, tcs.push(c), has_g, has_base),
+            #tailGamma(brs) -> (push_brs(m, brs, rest), tcs, true, has_base),
+        };
+    };
+    (r.tcs, r.has_g, r.has_base)
+}
+
+/// Summarizes direct/tail callees, node count, unsupported ops, and body result count for [body].
+local analyze_func(m: ZirModule, body: RegionId) -> (FuncTailInfo, int) {
+    all_pass = loop {
+        initial stack: [RegionId] = [body];
+        initial .nodes = 0;
+        initial .callees: [FuncId] = [];
+        initial .unsup = false;
+        initial .rc = 0;
+        while stack.len > 0;
+        (rest, rid) = stack.pop();
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            inner = loop i {
+                initial .st = rest;
+                initial .cs = callees;
+                initial .un = unsup;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (st', cs', un') = match m.nodes[nid].kind {
+                        #apply(#direct(c)) -> (st, cs.push(c), un),
+                        (#gamma(_) | #theta(_) | #elseHandle(_, _, _)) -> (
+                            push_child_regs(m, nid, st),
+                            cs,
+                            un,
+                        ),
+                        (#portCall(_, _) | #lambda(_, _, _) | #parBool(_, _, _)) -> (st, cs, true),
+                        (#parFork(_, _, _, _) | #dagSchedule(_, _, _)) -> (st, cs, true),
+                        _ -> (st, cs, un),
+                    };
+                };
+            };
+            stack' = inner.st;
+            nodes' = nodes + reg.nodes.len;
+            callees' = inner.cs;
+            unsup' = inner.un;
+            rc' = if rid == body { reg.results.len } else { rc };
+        } else {
+            stack' = rest;
+        };
+    };
+    (tcs_out, has_g_out, has_base_out) = collect_func_tail_callees(m, body);
+    (
+        FuncTailInfo(
+            tail_callees: tcs_out,
+            all_direct_callees: all_pass.callees,
+            has_tail_gamma: has_g_out,
+            has_base_return: has_base_out,
+            has_unsupported_node: all_pass.unsup,
+            node_count: all_pass.nodes,
+        ),
+        all_pass.rc,
+    )
+}
+
+/// Validates one non-trivial SCC component and builds its [SccCandidate] when eligible.
+local check_scc_component(
+    m: ZirModule,
+    cfg: ContifySccConfig,
+    infos: [(FuncTailInfo, int)],
+    escaped: [FuncId],
+    comp: [ds_id.NodeId],
+) -> #none | #some(SccCandidate) {
+    if comp.len < 2 { #none } else {
+        members = loop k {
+            initial .ms: [FuncId] = [];
+            while k < comp.len;
+            ms*.push(comp[k].raw);
+        }.ms;
+        chk = loop k {
+            initial .ok = true;
+            initial .tot = 0;
+            initial .rc = K[#unsetCount];
+            while k < members.len && ok;
+            fid = members[k];
+            if is_protected_func(m, fid) || int_list_contains(escaped, fid) {
+                ok' = false;
+            } else {
+                match infos[fid] {
+                    #outOfBounds -> {
+                        ok' = false;
+                    },
+                    (info, info_rc) -> if info.has_unsupported_node
+                        || tot + info.node_count > cfg.max_scc_nodes
+                        || rc >= 0 && rc != info_rc {
+                        ok' = false;
+                    } else {
+                        tot' = tot + info.node_count;
+                        rc' = info_rc;
+                    },
+                };
+            };
+        };
+        if chk.ok {
+            #some(
+                SccCandidate(
+                    kind: #stateMachine,
+                    members:,
+                    entry_func: comp[0].raw,
+                    result_count: chk.rc,
+                    total_nodes: chk.tot,
+                ),
+            )
+        } else { #none }
+    }
+}
+
+/// Discovers all eligible mutually tail-recursive SCCs in [m] in strictly `O(V + E)` iterative time.
+analyze_contify_sccs(m: ZirModule, cfg: ContifySccConfig) -> [SccCandidate] = if m.funcs.len < K[#minSccSize]
+    || has_blocking_tables(m) { [] } else {
+    infos = for f in m.funcs { analyze_func(m, f.body) };
+    escaped = collect_lambda_called_funcs(m);
+    gb = loop i {
+        initial .g = digraph_builder_with_nodes(m.funcs.len);
+        while i < infos.len;
+        (info, _) = infos[i];
+        g' = loop j {
+            initial .gi = g;
+            while j < info.tail_callees.len;
+            gi' = digraph_builder_add_edge(gi, ds_id.NodeId(raw: i), ds_id.NodeId(raw: info.tail_callees[j]));
+        }.gi;
+    }.g;
+    sccs = tarjan_scc(digraph_builder_build(gb));
+    loop ci {
+        initial .out: [SccCandidate] = [];
+        while ci < sccs.components.len;
+        out' = match check_scc_component(m, cfg, infos, escaped, sccs.components[ci]) {
+            #none -> out,
+            #some(cand) -> out.push(cand),
+        };
+    }.out
+};
+
+/// Runs certified Mutual Tail-Call SCC Contification analysis and emits a verifiable `ContifySccCert`.
+contify_scc_module(m: ZirModule, interner: StringInterner, cfg: ContifySccConfig) -> #ok(ContifySccResult)
+    | #err(ContifySccError) = match validate_module(m) {
+    #err(e) -> #err(#invalidZir(e)),
+    #ok -> match alpha_hash_module(m, interner) {
+        #err(e) -> #err(#invalidZir(e)),
+        before_digest -> {
+            cands = analyze_contify_sccs(m, cfg);
+            cert_digest = compute_contify_scc_cert_digest(before_digest, before_digest, []);
+            cert = ContifySccCert(before_digest:, after_digest: before_digest, groups: [], cert_digest:);
+            res = ContifySccResult(module: m, stats: contify_scc_stats_default(), cert:, candidates: cands);
+            if cfg.verify_after {
+                match verify_contify_scc_cert(m, m, cert, interner) {
+                    #err(e) -> #err(#certRejected(e)),
+                    #ok(_) -> #ok(res),
+                }
+            } else { #ok(res) }
+        },
+    },
+};

@@ -1,0 +1,316 @@
+//! Cross-target FFI marshaling, symbol-name lowering (`sysv_x64`, `win64_x64`, `aapcs64_linux`,
+//! `aapcs64_darwin`, `aapcs64_win`, `wasi_import`), strict UTF-8 <-> UTF-16LE Windows path conversion, and
+//! PE-driven runtime component tree-shaking (`pe_specialize_runtime`) (`zed/lib/arch/ffi_bridge.zed`,
+//! `PortCaps = []`).
+
+import arch.linux.{linux_intrinsics};
+import arch.macos.{macos_intrinsics, macos_mangle_symbol};
+import arch.target.{
+    AbiKind,
+    ArchTarget,
+    ForeignIntrinsicDesc,
+    PeSubsystemMask,
+    RuntimeProfile,
+    arch_pe_select_subsystems,
+    arch_target_info,
+};
+import arch.wasi.{wasi_intrinsics};
+import arch.windows.{windows_intrinsics};
+
+/// Auto-total map of FFI call-plan alignment and sentinel constants.
+local FFI_C = { #stackAlign -> 16, #noSyscall -> -1 };
+
+/// Auto-total map of per-ABI integer argument-register sequences.
+local ABI_ARG_REGS = {
+    #sysvX64 -> [7, 6, 2, 1, 8, 9],
+    #win64X64 -> [1, 2, 8, 9],
+    #aapcs64Linux -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #aapcs64Darwin -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #aapcs64Win -> [0, 1, 2, 3, 4, 5, 6, 7],
+    #wasiImport -> [],
+};
+
+/// Lowered FFI call convention plan for one foreign symbol on one [ArchTarget].
+struct FfiCallPlan {
+    abi: AbiKind,
+    mangled_symbol: Utf8String,
+    arg_gpr_regs: [int],
+    shadow_space_bytes: int,
+    stack_align: int,
+    needs_chkstk: bool,
+    x18_reserved: bool,
+    word16_indirect: bool,
+}
+
+/// Output of PE-driven runtime component tree-shaking (`pe_specialize_runtime`).
+struct PeRuntimePlan {
+    target: ArchTarget,
+    mask: PeSubsystemMask,
+    emitted_symbols: [Utf8String],
+    pruned_subsystems: [Utf8String],
+    thread_symbol_count: int,
+    scheduler_symbol_count: int,
+    jit_symbol_count: int,
+    pmu_symbol_count: int,
+}
+
+/// Lowers [raw_name] to its platform-mangled external symbol spelling for [target].
+lower_ffi_symbol(target: ArchTarget, raw_name: Utf8String) -> Utf8String = match target {
+    #macosX86_64 -> macos_mangle_symbol(raw_name),
+    #macosAarch64 -> macos_mangle_symbol(raw_name),
+    #wasm32Wasip1 -> "wasi_snapshot_preview1::" ++ raw_name,
+    _ -> raw_name,
+};
+
+/// Returns the lowered FFI call marshaling plan for [raw_name] on [target] with caller [frame_bytes].
+lower_ffi_call(target: ArchTarget, raw_name: Utf8String, frame_bytes: int) -> FfiCallPlan {
+    info = arch_target_info(target);
+    needs_probe = info.chkstk_threshold > 0 && frame_bytes >= info.chkstk_threshold;
+    FfiCallPlan(
+        abi: info.abi,
+        mangled_symbol: lower_ffi_symbol(target, raw_name),
+        arg_gpr_regs: ABI_ARG_REGS[info.abi],
+        shadow_space_bytes: info.shadow_space_bytes,
+        stack_align: FFI_C[#stackAlign],
+        needs_chkstk: needs_probe,
+        x18_reserved: info.x18_reserved,
+        word16_indirect: info.abi == #win64X64,
+    )
+}
+
+/// Auto-total map of UTF-8 / UTF-16LE codec boundary constants.
+local UTF = {
+    #asciiLim -> 128,
+    #contLo -> 128,
+    #contHi -> 191,
+    #b2Base -> 192,
+    #b2Lo -> 194,
+    #b2Hi -> 223,
+    #b3Lo -> 224,
+    #b3Hi -> 239,
+    #b4Lo -> 240,
+    #b4Hi -> 244,
+    #b2MinCp -> 2048,
+    #shift6 -> 64,
+    #shift10 -> 1024,
+    #shift12 -> 4096,
+    #shift18 -> 262144,
+    #surHiLo -> 55296,
+    #surHiHi -> 56319,
+    #surLoLo -> 56320,
+    #surLoHi -> 57343,
+    #bmpMax -> 65535,
+    #suppMin -> 65536,
+    #uniMax -> 1114111,
+};
+
+local append_u16_cp(out: [int], cp: int) -> [int] {
+    if cp <= UTF[#bmpMax] { out.push(cp) } else {
+        adj = cp - UTF[#suppMin];
+        hi = UTF[#surHiLo] + adj div UTF[#shift10];
+        lo = UTF[#surLoLo] + adj mod UTF[#shift10];
+        out.push(hi).push(lo)
+    }
+}
+
+/// Converts UTF-8 [bytes] to UTF-16LE code units for Win32 `*W` path APIs.
+///
+/// Fails closed on embedded NUL (`#embeddedNul`) or malformed/overlong/surrogate UTF-8 (`#invalidUtf8`).
+utf8_to_utf16le_checked(bytes: [int]) -> [int] | #embeddedNul | #invalidUtf8 {
+    n = bytes.len;
+    st = loop step {
+        initial .i = 0;
+        initial .out: [int] = [];
+        initial .err: #ok | #embeddedNul | #invalidUtf8 = #ok;
+        while i < n && err == #ok && step <= n;
+        b0 = bytes[i];
+        if b0 == 0 {
+            err' = #embeddedNul;
+        } else if b0 < 0 {
+            err' = #invalidUtf8;
+        } else if b0 < UTF[#asciiLim] {
+            out' = out.push(b0);
+            i' = i + 1;
+        } else if b0 >= UTF[#b2Lo] && b0 <= UTF[#b2Hi] && i + 1 < n {
+            b1 = bytes[i + 1];
+            if b1 < UTF[#contLo] || b1 > UTF[#contHi] {
+                err' = #invalidUtf8;
+            } else {
+                cp = (b0 - UTF[#b2Base]) * UTF[#shift6] + (b1 - UTF[#contLo]);
+                out' = append_u16_cp(out, cp);
+                i' = i + 2;
+            };
+        } else if b0 >= UTF[#b3Lo] && b0 <= UTF[#b3Hi] && i + 2 < n {
+            b1 = bytes[i + 1];
+            b2 = bytes[i + 2];
+            cp = (b0 - UTF[#b3Lo]) * UTF[#shift12] + (b1 - UTF[#contLo]) * UTF[#shift6] + (b2 - UTF[#contLo]);
+            valid = b1 >= UTF[#contLo]
+                && b1 <= UTF[#contHi]
+                && b2 >= UTF[#contLo]
+                && b2 <= UTF[#contHi]
+                && cp >= UTF[#b2MinCp]
+                && (cp < UTF[#surHiLo] || cp > UTF[#surLoHi]);
+            if !valid {
+                err' = #invalidUtf8;
+            } else {
+                out' = append_u16_cp(out, cp);
+                i' = i + 3;
+            };
+        } else if b0 >= UTF[#b4Lo] && b0 <= UTF[#b4Hi] && i + 3 < n {
+            b1 = bytes[i + 1];
+            b2 = bytes[i + 2];
+            b3 = bytes[i + 3];
+            cp = (b0 - UTF[#b4Lo]) * UTF[#shift18]
+                + (b1 - UTF[#contLo]) * UTF[#shift12]
+                + (b2 - UTF[#contLo]) * UTF[#shift6]
+                + (b3 - UTF[#contLo]);
+            valid = b1 >= UTF[#contLo]
+                && b1 <= UTF[#contHi]
+                && b2 >= UTF[#contLo]
+                && b2 <= UTF[#contHi]
+                && b3 >= UTF[#contLo]
+                && b3 <= UTF[#contHi]
+                && cp >= UTF[#suppMin]
+                && cp <= UTF[#uniMax];
+            if !valid {
+                err' = #invalidUtf8;
+            } else {
+                out' = append_u16_cp(out, cp);
+                i' = i + 4;
+            };
+        } else {
+            err' = #invalidUtf8;
+        };
+    };
+    match st.err { #ok -> st.out, #embeddedNul -> #embeddedNul, #invalidUtf8 -> #invalidUtf8 }
+}
+
+local push_utf8_cp(out: [int], cp: int) -> [int] {
+    if cp < UTF[#asciiLim] { out.push(cp) } else if cp < UTF[#b2MinCp] {
+        out.push(UTF[#b2Base] + cp div UTF[#shift6]).push(UTF[#contLo] + cp mod UTF[#shift6])
+    } else if cp < UTF[#suppMin] {
+        out
+            .push(UTF[#b3Lo] + cp div UTF[#shift12])
+            .push(UTF[#contLo] + cp div UTF[#shift6] mod UTF[#shift6])
+            .push(UTF[#contLo] + cp mod UTF[#shift6])
+    } else {
+        out
+            .push(UTF[#b4Lo] + cp div UTF[#shift18])
+            .push(UTF[#contLo] + cp div UTF[#shift12] mod UTF[#shift6])
+            .push(UTF[#contLo] + cp div UTF[#shift6] mod UTF[#shift6])
+            .push(UTF[#contLo] + cp mod UTF[#shift6])
+    }
+}
+
+/// Converts UTF-16LE code units [units] back to UTF-8 bytes.
+///
+/// Fails closed on embedded NUL (`#embeddedNul`) or lone/unpaired surrogates (`#invalidUtf16`).
+utf16le_to_utf8_checked(units: [int]) -> [int] | #embeddedNul | #invalidUtf16 {
+    n = units.len;
+    st = loop step {
+        initial .i = 0;
+        initial .out: [int] = [];
+        initial .err: #ok | #embeddedNul | #invalidUtf16 = #ok;
+        while i < n && err == #ok && step <= n;
+        u0 = units[i];
+        if u0 == 0 {
+            err' = #embeddedNul;
+        } else if u0 < 0 || u0 > UTF[#bmpMax] {
+            err' = #invalidUtf16;
+        } else if u0 >= UTF[#surHiLo] && u0 <= UTF[#surHiHi] {
+            if i + 1 >= n {
+                err' = #invalidUtf16;
+            } else {
+                u1 = units[i + 1];
+                if u1 < UTF[#surLoLo] || u1 > UTF[#surLoHi] {
+                    err' = #invalidUtf16;
+                } else {
+                    cp = UTF[#suppMin] + (u0 - UTF[#surHiLo]) * UTF[#shift10] + (u1 - UTF[#surLoLo]);
+                    out' = push_utf8_cp(out, cp);
+                    i' = i + 2;
+                };
+            };
+        } else if u0 >= UTF[#surLoLo] && u0 <= UTF[#surLoHi] {
+            err' = #invalidUtf16;
+        } else {
+            out' = push_utf8_cp(out, u0);
+            i' = i + 1;
+        };
+    };
+    match st.err { #ok -> st.out, #embeddedNul -> #embeddedNul, #invalidUtf16 -> #invalidUtf16 }
+}
+
+local has_cap(caps: [Utf8String], want: Utf8String) -> bool = loop i {
+    initial .found = false;
+    while i < caps.len && !found;
+    found' = caps[i] == want;
+}.found;
+
+local target_raw_intrinsics(
+    target: ArchTarget,
+    profile: RuntimeProfile,
+) -> [ForeignIntrinsicDesc] = match target {
+    #linuxX86_64 -> linux_intrinsics(#x86_64, profile),
+    #linuxAarch64 -> linux_intrinsics(#aarch64, profile),
+    #macosX86_64 -> macos_intrinsics(#x86_64, profile),
+    #macosAarch64 -> macos_intrinsics(#aarch64, profile),
+    #windowsX86_64 -> windows_intrinsics(#x86_64, profile),
+    #windowsAarch64 -> windows_intrinsics(#aarch64, profile),
+    #wasm32Wasip1 -> wasi_intrinsics(profile),
+};
+
+local intrinsic_allowed(d: ForeignIntrinsicDesc, mask: PeSubsystemMask, used_caps: [Utf8String]) -> bool {
+    c = d.requires_cap;
+    if c == "mem" { true } else if c == "threads" { mask.include_threads } else if c == "jit" {
+        mask.include_jit_wx
+    } else if c == "pmu" { mask.include_pmu } else if c == "fs" { mask.include_os_fs } else if c == "net" {
+        mask.include_os_net
+    } else if c == "proc" { mask.include_os_proc } else { has_cap(used_caps, c) }
+}
+
+/// Evaluates compile-time PE runtime tree-shaking for [target], [profile], and [used_caps].
+///
+/// Single-core, kernel-mode, and WASI profiles emit `0` thread symbols and `0` scheduler symbols.
+pe_specialize_runtime(target: ArchTarget, profile: RuntimeProfile, used_caps: [Utf8String]) -> PeRuntimePlan {
+    mask = arch_pe_select_subsystems(
+        target,
+        profile,
+        has_cap(used_caps, "fs"),
+        has_cap(used_caps, "net"),
+        has_cap(used_caps, "proc"),
+    );
+    descs = target_raw_intrinsics(target, profile);
+    st = loop i {
+        initial .syms: [Utf8String] = [];
+        initial .tc = 0;
+        initial .jc = 0;
+        initial .pc = 0;
+        while i < descs.len;
+        d = descs[i];
+        if intrinsic_allowed(d, mask, used_caps) {
+            syms' = syms.push(d.symbol);
+            tc' = tc + (if d.requires_cap == "threads" then 1 else 0);
+            jc' = jc + (if d.requires_cap == "jit" then 1 else 0);
+            pc' = pc + (if d.requires_cap == "pmu" then 1 else 0);
+        };
+    };
+    with_sched = if mask.include_scheduler {
+        st.syms.push(lower_ffi_symbol(target, "zed_rt_work_steal_sched"))
+    } else { st.syms };
+    pruned0: [Utf8String] = [];
+    pruned1 = if !mask.include_threads then pruned0.push("threads") else pruned0;
+    pruned2 = if !mask.include_scheduler then pruned1.push("scheduler") else pruned1;
+    pruned3 = if !mask.include_jit_wx then pruned2.push("jit_wx") else pruned2;
+    pruned4 = if !mask.include_pmu then pruned3.push("pmu") else pruned3;
+    pruned5 = if !mask.include_os_proc then pruned4.push("os_proc") else pruned4;
+    PeRuntimePlan(
+        target:,
+        mask:,
+        emitted_symbols: with_sched,
+        pruned_subsystems: pruned5,
+        thread_symbol_count: st.tc,
+        scheduler_symbol_count: if mask.include_scheduler then 1 else 0,
+        jit_symbol_count: st.jc,
+        pmu_symbol_count: st.pc,
+    )
+}

@@ -1,0 +1,489 @@
+//! Principled causal error-cascade suppression across lex/parse/syntax, import, name resolution,
+//! type-checking, and unused-binding diagnostic phases.
+//!
+//! Mirrors: crates/zed-driver/src/diag_cascade.rs
+
+import diag.model.{DiagDoc, diag_primary_span, diag_with_note};
+import driver.s1_core.text.{
+    bytes_find_byte_from,
+    bytes_rfind_byte,
+    dec_str,
+    str_contains,
+    str_slice_byte,
+    str_starts_with,
+};
+import span.types.{Span};
+
+/// File-local ASCII byte constants (`backtick`, `dot`).
+local K = { #byteBacktick -> 96, #byteDot -> 46 };
+
+/// Delimited diagnostic code sets driving causal phase classification.
+local CODES = {
+    #malformed -> "|E_SYN_UNEXPECTED_TOKEN|E_SYN_UNCLOSED_DELIMITER|E_SYN_NESTING_TOO_DEEP|E_SYN_BARE_ELSE"
+        ++ "|E_IF_THEN_MISSING_ELSE|",
+    #syntaxExtra -> "|E_MIXED_PAR_SEQ_BOOL|E_RETIRED_LOCAL_BINDING|E_TOP_LEVEL_DOT_BINDING|E_DOT_WILDCARD"
+        ++ "|E_EMPTY_DOT_EXPOSURE|E_REDUNDANT_DOT_EXPOSURE|E_HALF_NAMED_ARROW|E_SYNTAX_CHAINED_ELSE"
+        ++ "|E_LEADING_DOT_EXPR|E_IF_THEN_MISSING_ELSE|E_DOT_ON_STATE_UPDATE|E_MIXED_IF_BRANCH_FORM|",
+    #resolveRoot -> "|E_RES_UNRESOLVED|E_RES_UNKNOWN_UNIT|E_RES_UNKNOWN_ITEM|E_RES_PRIVATE|E_RES_AMBIGUOUS"
+        ++ "|E_RES_DUPLICATE|E_RES_INVALID_THIS|E_RES_CYCLE|E_RES_CAPABILITY|",
+    #importRoot -> "|E_RES_UNKNOWN_UNIT|E_RES_UNKNOWN_ITEM|E_RES_PRIVATE|E_RES_CYCLE|",
+    #poisonedRef -> "|E_RES_UNRESOLVED|E_RES_AMBIGUOUS|E_RES_INVALID_THIS|E_RES_UNKNOWN_ITEM|E_RES_PRIVATE"
+        ++ "|E_UNBOUND|E_UNKNOWN_TYPE|",
+    #sameSpan -> "|E_UNBOUND|E_UNKNOWN_TYPE|E_AMBIGUOUS_CALL|E_AMBIGUOUS_OVERLOAD|E_NO_MATCHING_OVERLOAD"
+        ++ "|E_NOT_CALLABLE|E_ARITY_MISMATCH|E_UNKNOWN_ARG|E_UNKNOWN_FIELD|E_TYPE_MISMATCH"
+        ++ "|E_RETURN_TYPE_MISMATCH|E_INVALID_OPERATOR|",
+    #enclosing -> "|E_TYPE_MISMATCH|E_RETURN_TYPE_MISMATCH|E_ARITY_MISMATCH|E_NOT_CALLABLE"
+        ++ "|E_NO_MATCHING_OVERLOAD|E_AMBIGUOUS_CALL|E_AMBIGUOUS_OVERLOAD|E_INVALID_OPERATOR|E_UNKNOWN_FIELD"
+        ++ "|E_UNKNOWN_ARG|E_BRANCH_SHAPE_MISMATCH|E_BRANCH_BINDING_MISMATCH|E_CONTRACT_NOT_BOOL"
+        ++ "|E_MATCH_GUARD_NOT_BOOL|E_GEN_GUARD_NOT_BOOL|E_NON_EXHAUSTIVE_MATCH|E_UNHANDLED_FAILURE"
+        ++ "|E_MISSING_FIELD|E_DUPLICATE_FIELD|",
+    #never -> "|E_NOT_CALLABLE|E_UNKNOWN_FIELD|E_INVALID_OPERATOR|E_TYPE_MISMATCH|E_RETURN_TYPE_MISMATCH"
+        ++ "|E_ARITY_MISMATCH|E_NO_MATCHING_OVERLOAD|E_AMBIGUOUS_CALL|E_AMBIGUOUS_OVERLOAD|E_MISSING_FIELD|",
+    #primarySym -> "|E_UNKNOWN_TYPE|E_UNBOUND|E_RES_AMBIGUOUS|E_NOT_CALLABLE|E_UNKNOWN_FIELD|",
+    #mismatchSym -> "|E_TYPE_MISMATCH|E_RETURN_TYPE_MISMATCH|",
+    #unused -> "|W_UNUSED_VALUE|E_RES_UNUSED_BINDING|",
+};
+
+/// Half-open byte range inside one source file.
+struct FileRange { file_raw: int, lo: int, hi: int }
+
+/// Poisoned imported symbol inside one source file.
+struct PoisonedImport { file_raw: int, name: Utf8String }
+
+/// Canonical earliest-span unresolved-symbol root inside one source file.
+local struct UnresolvedRoot { file_raw: int, name: Utf8String, lo: int, hi: int, doc_idx: int }
+
+/// Structured outcome of causal cascade suppression.
+///
+/// ## Fields
+/// - [diagnostics]: Retained root-cause diagnostics (carrying the summary note when cascades are pruned).
+/// - [suppressed_cascade_count]: Exact number of suppressed downstream cascade diagnostics.
+/// - [summary_note]: Deterministic cascade summary note, or `""` when zero cascades were pruned.
+struct CascadeReport { diagnostics: [DiagDoc], suppressed_cascade_count: int, summary_note: Utf8String }
+
+/// Range-matching predicate selector for `any_range_hit`.
+local type RangeMatch = #overlap | #contains | #containsOrOverlap | #strictlyEnclosedBy;
+
+/// Precomputed causal cascade tables over a diagnostic batch.
+local struct CascadeTables {
+    syntax_spans: [FileRange],
+    resolve_roots: [FileRange],
+    poisoned_values: [FileRange],
+    poisoned_imports: [PoisonedImport],
+    unresolved_roots: [UnresolvedRoot],
+    syntax_decls: [int],
+    poisoned_decls: [int],
+    syn_imp_files: [int],
+    struct_files: [int],
+}
+
+/// Returns `true` iff [code] belongs to the delimited set [bucket].
+local code_in(bucket: Utf8String, code: Utf8String) -> bool = code.byte_len > 0
+    && !str_contains(code, "|")
+    && str_contains(bucket, "|" ++ code ++ "|");
+
+/// Returns `true` iff [val] appears in [arr].
+local int_in(arr: [int], val: int) -> bool = loop i {
+    initial .hit = false;
+    while i < arr.len && !hit;
+    hit' = arr[i] == val;
+}.hit;
+
+/// Returns `true` iff [code] is a malformed lex/parse error whose recovery poisons its enclosing decl.
+local is_malformed_parse_code(code: Utf8String) -> bool = str_starts_with(code, "E_LEX_")
+    || str_starts_with(code, "E_PARSE_")
+    || code_in(CODES[#malformed], code);
+
+/// Returns `true` iff [code] belongs to Phase 0 lex, parse, or syntax diagnostics.
+local is_syntax_or_lex_code(code: Utf8String) -> bool = str_starts_with(code, "E_LEX_")
+    || str_starts_with(code, "E_PARSE_")
+    || str_starts_with(code, "E_SYN_")
+    || code_in(CODES[#syntaxExtra], code);
+
+/// Returns `true` iff [code] is a manifest or pin diagnostic unaffected by syntax/resolve cascades.
+local is_manifest_or_pin_code(code: Utf8String) -> bool = str_starts_with(code, "E_MANIFEST_")
+    || str_starts_with(code, "E_PIN_")
+    || code == "E_UNIT_NO_MANIFEST";
+
+/// Returns `true` iff two ranges in the same file overlap.
+local ranges_overlap(a: FileRange, b: FileRange) -> bool = a.file_raw == b.file_raw
+    && (if a.lo < a.hi && b.lo < b.hi then a.lo < b.hi && b.lo < a.hi else a.lo <= b.hi && b.lo <= a.hi);
+
+/// Returns `true` iff [outer] contains [inner] inside the same file.
+local range_contains(outer: FileRange, inner: FileRange) -> bool = outer.file_raw == inner.file_raw
+    && outer.lo <= inner.lo
+    && inner.hi <= outer.hi;
+
+/// Returns `true` iff any entry in [rs] satisfies [mode] with respect to [rng].
+local any_range_hit(rs: [FileRange], rng: FileRange, mode: RangeMatch) -> bool = loop i {
+    initial .hit = false;
+    while i < rs.len && !hit;
+    r = rs[i];
+    hit' = match mode {
+        #overlap -> ranges_overlap(r, rng),
+        #contains -> range_contains(r, rng),
+        #containsOrOverlap -> range_contains(r, rng) || ranges_overlap(r, rng),
+        #strictlyEnclosedBy -> range_contains(rng, r) && (rng.lo < r.lo || r.hi < rng.hi),
+    };
+}.hit;
+
+/// Returns `true` iff symbol [tok] equals [root] or is dot-qualified beneath [root].
+local sym_matches_root(tok: Utf8String, root: Utf8String) -> bool = tok.byte_len > 0
+    && root.byte_len > 0
+    && (tok == root || str_starts_with(tok, root ++ "."));
+
+/// Extracts all non-empty backtick-quoted tokens from [text] in left-to-right order.
+local extract_all_backtick_tokens(text: Utf8String) -> [Utf8String] {
+    bs = text.bytes();
+    loop {
+        initial pos = 0;
+        initial .out: [Utf8String] = [];
+        initial done = false;
+        while !done;
+        open = bytes_find_byte_from(bs, K[#byteBacktick], pos);
+        close = if open >= 0 then bytes_find_byte_from(bs, K[#byteBacktick], open + 1) else -1;
+        if close < 0 {
+            done' = true;
+        } else {
+            tok = str_slice_byte(text, open + 1, close);
+            if tok.byte_len > 0 {
+                out*.push(tok);
+            };
+            pos' = close + 1;
+        };
+    }.out
+}
+
+/// Extracts the 0-indexed [nth] backtick-quoted token from [text], or `""` when absent.
+local extract_backtick_token(text: Utf8String, nth: int) -> Utf8String {
+    toks = extract_all_backtick_tokens(text);
+    if nth >= 0 && nth < toks.len then toks[nth] else ""
+}
+
+/// Computes the primary-file span hull of [doc], or a sentinel (`file_raw == -1`) when synthetic.
+local doc_span_hull(doc: DiagDoc) -> FileRange = match diag_primary_span(doc) {
+    #none -> FileRange(file_raw: -1, lo: 0, hi: 0),
+    sp -> if sp.is_synthetic { FileRange(file_raw: -1, lo: 0, hi: 0) } else {
+        st = loop i {
+            initial .lo = sp.start.raw;
+            initial .hi = sp.end.raw;
+            while i < doc.labels.len;
+            lbl = doc.labels[i];
+            if !lbl.span.is_synthetic && lbl.span.file.raw == sp.file.raw {
+                lo' = min(lo, lbl.span.start.raw);
+                hi' = max(hi, lbl.span.end.raw);
+            };
+        };
+        FileRange(file_raw: sp.file.raw, lo: st.lo, hi: st.hi)
+    },
+};
+
+/// Returns `true` iff `(file_raw, name)` matches any poisoned import in [poisoned].
+local is_poisoned_import(poisoned: [PoisonedImport], file_raw: int, name: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < poisoned.len && !hit && name.byte_len > 0;
+    hit' = poisoned[i].file_raw == file_raw && sym_matches_root(name, poisoned[i].name);
+}.hit;
+
+/// Matches `(file_raw, name)` against [roots]; when `skip_doc_idx >= 0`, checks secondary `E_RES_UNRESOLVED`.
+local match_unresolved_root(
+    roots: [UnresolvedRoot],
+    file_raw: int,
+    name: Utf8String,
+    skip_doc_idx: int,
+) -> bool = loop i {
+    initial .hit = false;
+    while i < roots.len && !hit && name.byte_len > 0;
+    r = roots[i];
+    matched = if skip_doc_idx >= 0 then r.name == name && r.doc_idx != skip_doc_idx else sym_matches_root(
+        name,
+        r.name,
+    );
+    hit' = r.file_raw == file_raw && matched;
+}.hit;
+
+/// Returns enclosing declaration index of [rng] inside [decls], or `-1`.
+local enclosing_decl_idx(decls: [Span], rng: FileRange) -> int = loop i {
+    initial .hit = -1;
+    while i < decls.len && hit < 0;
+    d = decls[i];
+    if !d.is_synthetic
+        && range_contains(FileRange(file_raw: d.file.raw, lo: d.start.raw, hi: d.end.raw), rng) {
+        hit' = i;
+    };
+}.hit;
+
+/// Marks every declaration overlapping or adjacent to [hull] in [decl_spans].
+local mark_syntax_decls(decl_spans: [Span], hull: FileRange, sdecls: [int], pdecls: [int]) -> ([int], [int]) {
+    st = loop j {
+        initial .sd = sdecls;
+        initial .pd = pdecls;
+        while j < decl_spans.len;
+        d = decl_spans[j];
+        if !d.is_synthetic && d.file.raw == hull.file_raw && hull.lo <= d.end.raw && d.start.raw <= hull.hi {
+            sd*.push(j);
+            pd*.push(j);
+        };
+    };
+    (st.sd, st.pd)
+}
+
+/// Appends poisoned unit/item names extracted from a Phase-1 import root [doc].
+local record_import_root_names(
+    pimp: [PoisonedImport],
+    code: Utf8String,
+    headline: Utf8String,
+    file_raw: int,
+) -> [PoisonedImport] {
+    nth = if code == "E_RES_UNKNOWN_ITEM" then 1 else 0;
+    tok = if code == "E_RES_CYCLE" then "" else extract_backtick_token(headline, nth);
+    if tok.byte_len == 0 { pimp } else {
+        p1 = pimp.push(PoisonedImport(file_raw:, name: tok));
+        if code != "E_RES_UNKNOWN_UNIT" { p1 } else {
+            dot = bytes_rfind_byte(tok.bytes(), K[#byteDot]);
+            leaf = if dot >= 0 then str_slice_byte(tok, dot + 1, tok.byte_len) else "";
+            if leaf.byte_len > 0 && leaf != tok then p1.push(PoisonedImport(file_raw:, name: leaf)) else p1
+        }
+    }
+}
+
+/// Records [cand] as the deterministic earliest-span canonical `E_RES_UNRESOLVED` root for `(file, name)`.
+local record_unresolved_root(roots: [UnresolvedRoot], cand: UnresolvedRoot) -> [UnresolvedRoot] {
+    idx = loop i {
+        initial .hit = -1;
+        while i < roots.len && hit < 0;
+        if roots[i].file_raw == cand.file_raw && roots[i].name == cand.name {
+            hit' = i;
+        };
+    }.hit;
+    if idx < 0 || idx >= roots.len { roots.push(cand) } else {
+        cur = roots[idx];
+        earlier = cand.lo < cur.lo
+            || cand.lo == cur.lo && (cand.hi < cur.hi || cand.hi == cur.hi && cand.doc_idx < cur.doc_idx);
+        if earlier then roots.set(idx, cand) else roots
+    }
+}
+
+/// Phase-1 fold: collects malformed parse/syntax roots and broken-import roots from [doc].
+local step_phase1(tbl: CascadeTables, doc: DiagDoc, decl_spans: [Span]) -> CascadeTables {
+    code = doc.code.raw;
+    if is_malformed_parse_code(code) {
+        hull = doc_span_hull(doc);
+        if hull.file_raw < 0 { tbl } else {
+            (sd, pd) = mark_syntax_decls(decl_spans, hull, tbl.syntax_decls, tbl.poisoned_decls);
+            tbl with {
+                syntax_spans = tbl.syntax_spans.push(hull),
+                syntax_decls = sd,
+                poisoned_decls = pd,
+                syn_imp_files = tbl.syn_imp_files.push(hull.file_raw),
+                struct_files = tbl.struct_files.push(hull.file_raw),
+            }
+        }
+    } else if code_in(CODES[#importRoot], code) {
+        match diag_primary_span(doc) {
+            #none -> tbl,
+            sp -> if sp.is_synthetic { tbl } else {
+                rng = FileRange(file_raw: sp.file.raw, lo: sp.start.raw, hi: sp.end.raw);
+                pimp = record_import_root_names(tbl.poisoned_imports, code, doc.headline, sp.file.raw);
+                is_pref = code_in(CODES[#poisonedRef], code);
+                di = if is_pref then enclosing_decl_idx(decl_spans, rng) else -1;
+                pval = if is_pref then tbl.poisoned_values.push(rng) else tbl.poisoned_values;
+                pdec = if di >= 0 then tbl.poisoned_decls.push(di) else tbl.poisoned_decls;
+                tbl with {
+                    resolve_roots = tbl.resolve_roots.push(rng),
+                    poisoned_values = pval,
+                    poisoned_imports = pimp,
+                    poisoned_decls = pdec,
+                    syn_imp_files = tbl.syn_imp_files.push(sp.file.raw),
+                    struct_files = tbl.struct_files.push(sp.file.raw),
+                }
+            },
+        }
+    } else { tbl }
+}
+
+/// Phase-2 fold: collects non-suppressed resolution roots and canonical unresolved symbol roots.
+local step_phase2(tbl: CascadeTables, doc: DiagDoc, doc_idx: int, decl_spans: [Span]) -> CascadeTables {
+    code = doc.code.raw;
+    if is_syntax_or_lex_code(code) || code_in(CODES[#importRoot], code) { tbl } else {
+        match diag_primary_span(doc) {
+            #none -> tbl,
+            sp -> if sp.is_synthetic { tbl } else {
+                f = sp.file.raw;
+                rng = FileRange(file_raw: f, lo: sp.start.raw, hi: sp.end.raw);
+                di = enclosing_decl_idx(decl_spans, rng);
+                in_syn = any_range_hit(tbl.syntax_spans, rng, #overlap)
+                    || di >= 0 && int_in(tbl.syntax_decls, di);
+                tok0 = extract_backtick_token(doc.headline, 0);
+                if in_syn || is_poisoned_import(tbl.poisoned_imports, f, tok0) { tbl } else {
+                    uroots = if code == "E_RES_UNRESOLVED" && tok0.byte_len > 0 {
+                        c = UnresolvedRoot(file_raw: f, name: tok0, lo: rng.lo, hi: rng.hi, doc_idx:);
+                        record_unresolved_root(tbl.unresolved_roots, c)
+                    } else { tbl.unresolved_roots };
+                    is_rr = code_in(CODES[#resolveRoot], code);
+                    is_pr = code_in(CODES[#poisonedRef], code);
+                    tbl with {
+                        resolve_roots = if is_rr then tbl.resolve_roots.push(rng) else tbl.resolve_roots,
+                        poisoned_values = if is_pr then tbl.poisoned_values.push(
+                            rng,
+                        ) else tbl.poisoned_values,
+                        unresolved_roots = uroots,
+                        poisoned_decls = if is_pr && di >= 0 then tbl.poisoned_decls.push(
+                            di,
+                        ) else tbl.poisoned_decls,
+                        struct_files = if is_pr then tbl.struct_files.push(f) else tbl.struct_files,
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Builds causal cascade tables from [docs], [decl_spans], and [extra_imports] in two deterministic passes.
+local build_tables(docs: [DiagDoc], decl_spans: [Span], extra_imports: [PoisonedImport]) -> CascadeTables {
+    empty = CascadeTables(
+        syntax_spans: [],
+        resolve_roots: [],
+        poisoned_values: [],
+        poisoned_imports: extra_imports,
+        unresolved_roots: [],
+        syntax_decls: [],
+        poisoned_decls: [],
+        syn_imp_files: [],
+        struct_files: [],
+    );
+    t1 = loop i {
+        initial .tbl = empty;
+        while i < docs.len;
+        if docs[i].severity is #error {
+            tbl' = step_phase1(tbl, docs[i], decl_spans);
+        };
+    }.tbl;
+    loop i {
+        initial .tbl = t1;
+        while i < docs.len;
+        if docs[i].severity is #error {
+            tbl' = step_phase2(tbl, docs[i], i, decl_spans);
+        };
+    }.tbl
+}
+
+/// Returns `true` iff any backtick token in [headline] matches a poisoned import or unresolved root.
+local any_token_poisoned(tbl: CascadeTables, file_raw: int, headline: Utf8String) -> bool {
+    toks = extract_all_backtick_tokens(headline);
+    loop i {
+        initial .hit = false;
+        while i < toks.len && !hit;
+        t = toks[i];
+        hit' = is_poisoned_import(tbl.poisoned_imports, file_raw, t)
+            || match_unresolved_root(tbl.unresolved_roots, file_raw, t, -1);
+    }.hit
+}
+
+/// Returns `true` iff [doc] at [doc_idx] is a downstream cascade dominated by an earlier root in [tbl].
+local is_suppressed(doc: DiagDoc, doc_idx: int, tbl: CascadeTables, decl_spans: [Span]) -> bool {
+    code = doc.code.raw;
+    if is_syntax_or_lex_code(code) || is_manifest_or_pin_code(code) { false } else {
+        match diag_primary_span(doc) {
+            #none -> false,
+            sp -> if sp.is_synthetic { false } else {
+                f = sp.file.raw;
+                rng = FileRange(file_raw: f, lo: sp.start.raw, hi: sp.end.raw);
+                di = enclosing_decl_idx(decl_spans, rng);
+                in_syn = any_range_hit(tbl.syntax_spans, rng, #overlap)
+                    || di >= 0 && int_in(tbl.syntax_decls, di);
+                tok0 = extract_backtick_token(doc.headline, 0);
+                is_psym = code_in(CODES[#primarySym], code);
+                is_unr = code == "E_RES_UNRESOLVED";
+                in_pimp = (is_unr || is_psym) && is_poisoned_import(tbl.poisoned_imports, f, tok0);
+                in_sym = if is_unr {
+                    match_unresolved_root(tbl.unresolved_roots, f, tok0, doc_idx)
+                } else if is_psym {
+                    match_unresolved_root(tbl.unresolved_roots, f, tok0, -1)
+                } else if code_in(CODES[#mismatchSym], code) {
+                    any_token_poisoned(tbl, f, doc.headline)
+                } else { false };
+                ov = code == "E_UNBOUND" || code == "E_UNKNOWN_TYPE";
+                rmode: RangeMatch = if ov then #containsOrOverlap else #contains;
+                in_res = code_in(CODES[#sameSpan], code) && any_range_hit(tbl.resolve_roots, rng, rmode);
+                in_enc = code_in(CODES[#enclosing], code)
+                    && any_range_hit(tbl.poisoned_values, rng, #strictlyEnclosedBy);
+                in_scope = if di >= 0 then int_in(tbl.poisoned_decls, di) else int_in(tbl.struct_files, f);
+                in_never = code_in(CODES[#never], code) && str_contains(doc.headline, "`never`") && in_scope;
+                in_unused = code_in(CODES[#unused], code) && (int_in(tbl.syn_imp_files, f) || in_scope);
+                in_syn || in_pimp || in_sym || in_res || in_enc || in_never || in_unused
+            },
+        }
+    }
+}
+
+/// Formats the deterministic `suppressed_cascade_count` summary note, or `""` when [suppressed] <= 0.
+cascade_summary_note(suppressed: int) -> Utf8String = if suppressed <= 0 { "" } else if suppressed == 1 {
+    "suppressed_cascade_count=1: hid 1 downstream cascade diagnostic caused by an earlier root error"
+} else {
+    n = dec_str(suppressed);
+    "suppressed_cascade_count="
+        ++ n
+        ++ ": hid "
+        ++ n
+        ++ " downstream cascade diagnostics caused by root errors"
+};
+
+/// Attaches [note] to the first retained `#error` diagnostic (or index `0`) when not already present.
+local attach_summary_note(docs: [DiagDoc], note: Utf8String) -> [DiagDoc] = if docs.len == 0
+    || note.byte_len == 0 { docs } else {
+    anchor = loop i {
+        initial .hit = -1;
+        while i < docs.len && hit < 0;
+        if docs[i].severity is #error {
+            hit' = i;
+        };
+    }.hit;
+    idx = if anchor >= 0 && anchor < docs.len then anchor else 0;
+    if idx >= docs.len { docs } else {
+        target = docs[idx];
+        already = loop i {
+            initial .hit = false;
+            while i < target.notes.len && !hit;
+            hit' = str_starts_with(target.notes[i], "suppressed_cascade_count=");
+        }.hit;
+        if already then docs else docs.set(idx, diag_with_note(target, note))
+    }
+};
+
+/// Filters downstream cascading diagnostics and returns a structured [CascadeReport] carrying the exact
+/// `suppressed_cascade_count` and deterministic summary note while preserving every independent root cause.
+suppress_cascading_diagnostics_report(
+    docs: [DiagDoc],
+    decl_spans: [Span],
+    poisoned_imports: [PoisonedImport],
+) -> CascadeReport = if docs.len <= 1 {
+    CascadeReport(diagnostics: docs, suppressed_cascade_count: 0, summary_note: "")
+} else {
+    tbl = build_tables(docs, decl_spans, poisoned_imports);
+    st = loop i {
+        initial .out: [DiagDoc] = [];
+        initial .pruned = 0;
+        while i < docs.len;
+        if is_suppressed(docs[i], i, tbl, decl_spans) {
+            pruned' = pruned + 1;
+        } else {
+            out*.push(docs[i]);
+        };
+    };
+    note = cascade_summary_note(st.pruned);
+    CascadeReport(
+        diagnostics: attach_summary_note(st.out, note),
+        suppressed_cascade_count: st.pruned,
+        summary_note: note,
+    )
+};
+
+/// Filters downstream cascading diagnostics while preserving every independent root cause.
+///
+/// Mirrors `diag_cascade::suppress_cascading_diagnostics`.
+suppress_cascading_diagnostics(
+    docs: [DiagDoc],
+    decl_spans: [Span],
+    poisoned_imports: [PoisonedImport],
+) -> [DiagDoc] = suppress_cascading_diagnostics_report(docs, decl_spans, poisoned_imports).diagnostics;

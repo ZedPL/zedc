@@ -1,0 +1,493 @@
+//! Real pure-Zed x86-64 machine-code generator, deterministic relocatable ELF64 `.o` emitter (`ET_REL`), and
+//! standalone static Linux x86-64 ELF64 executable linker (`ET_EXEC`) for `zed/selfhost/zedc_full/`
+//! (`PortCaps = []`).
+//!
+//! Emits real executable SysV AMD64 machine code (`zed_main`) and zero-dependency Linux x86-64 `_start`
+//! syscall trampolines (`SYS_write` / `SYS_exit_group`), zero `PT_INTERP`, zero `DT_NEEDED`, zero DWARF debug
+//! sections, and 100% deterministic `SOURCE_DATE_EPOCH=0` output.
+
+import codegen.pure_zed_bridge.{X64BridgeIrFunc};
+import zedc_full.target_emit.{append_all, push_u16_le, push_u32_le, push_u64_le, str_to_byte_ints};
+import zedc_full.ws_eval_ops.{WsVal};
+
+/// Output protocol controlling how `_start` reports `zed_main`'s result on Linux x86-64.
+type NativeOutputMode = #outPrint | #outExit | #outSilent;
+
+/// Return value ABI class of a compiled `zed_main` entry function.
+type NativeReturnKind = #retInt | #retBool | #retStr | #retUnit;
+
+/// Compiled native x86-64 entry unit ready for ELF64 `.o` emission or static executable linking.
+struct NativeX64Unit { code: [int], rodata: [int], ret_kind: NativeReturnKind, inst_count: int }
+
+/// Low-ZIR x86-64 bridge opcodes mirrored from `codegen.pure_zed_bridge`.
+local XOP = {
+    #constI64 -> 0,
+    #param -> 2,
+    #add -> 4,
+    #sub -> 5,
+    #mul -> 6,
+    #bitAnd -> 9,
+    #bitOr -> 10,
+    #bitXor -> 11,
+    #ret -> 44,
+};
+
+/// ELF64 header, program header, section header, and SysV AMD64 ABI structural constants.
+local ELF_K = {
+    #baseVa -> 4194304,
+    #execTextOff -> 176,
+    #pageAlign -> 4096,
+    #ehdrSize -> 64,
+    #phdrSize -> 56,
+    #shdrSize -> 64,
+    #symSize -> 24,
+    #evCur -> 1,
+    #etRel -> 1,
+    #etExec -> 2,
+    #emX64 -> 62,
+    #ptLoad -> 1,
+    #ptGnuStack -> 1685382481,
+    #pfRx -> 5,
+    #pfRw -> 6,
+    #shtNull -> 0,
+    #shtProgbits -> 1,
+    #shtSymtab -> 2,
+    #shtStrtab -> 3,
+    #shfAlloc -> 2,
+    #shfAllocExec -> 6,
+    #stbGlobalFunc -> 18,
+    #nop -> 144,
+    #slotBytes -> 8,
+    #callInstLen -> 5,
+};
+
+/// Appends [words] as packed little-endian 32-bit unsigned integers onto [buf].
+local push_words_le(buf: [int], words: [int]) -> [int] = loop i {
+    initial .out = buf;
+    while i < words.len;
+    out' = push_u32_le(out, words[i]);
+}.out;
+
+/// Appends [n] copies of byte [b] onto [buf].
+local push_rep(buf: [int], b: int, n: int) -> [int] = loop i {
+    initial .out = buf;
+    while i < n;
+    out*.push(b);
+}.out;
+
+/// Rounds non-negative [v] up to the next multiple of positive alignment [align].
+local align_up(v: int, align: int[1..]) -> int = (v + align - 1) div align * align;
+
+/// Appends a 64-bit little-endian load/store of `rax` or `rcx` at `[rbp + disp32]`.
+local emit_rbp_mem(buf: [int], opcode: int, modrm: int, slot_idx: int) -> [int] {
+    disp = -(slot_idx + 1) * ELF_K[#slotBytes];
+    push_u32_le(buf.push(72).push(opcode).push(modrm), disp)
+}
+
+/// Emits minimal leaf x86-64 machine code returning signed 64-bit constant [val] in `rax`.
+encode_x64_leaf_const(val: int) -> ([int], int) = if val == 0 {
+    // `xor eax, eax; ret`
+    ([49, 192, 195], 2)
+} else {
+    // `movabs rax, imm64; ret`
+    (push_u64_le([72, 184], val).push(195), 2)
+};
+
+/// Constant-folding lattice value for one SSA slot (`#k(val)` when constant, `#u` when runtime-dependent).
+local type FoldVal = #k(int) | #u;
+
+/// Returns `xs[idx]` when `0 <= idx < xs.len`, else fallback [fb].
+local i64_at(xs: [int], idx: int, fb: int) -> int = if idx >= 0 && idx < xs.len then xs[idx] else fb;
+
+/// Returns `ks[idx]` when `0 <= idx < ks.len`, else `#u`.
+local known_at(ks: [FoldVal], idx: int) -> FoldVal = if idx >= 0 && idx < ks.len then ks[idx] else #u;
+
+/// Evaluates one constant-folded integer ALU opcode [op] on exact `int` operands [lv] and [rv].
+local apply_fold_alu(op: int, lv: int, rv: int) -> int = if op == XOP[#add] { lv + rv } else if op
+    == XOP[#sub] { lv - rv } else if op == XOP[#mul] { lv * rv } else if op == XOP[#bitAnd] {
+    bitAnd(lv, rv)
+} else if op == XOP[#bitOr] { bitOr(lv, rv) } else { bitXor(lv, rv) };
+
+/// Attempts compile-time constant folding over SSA [irf], returning `#some(val)` when `ret` is constant.
+fold_x64_bridge_const(irf: X64BridgeIrFunc) -> #some(int) | #none {
+    n = irf.ops.len;
+    st = loop i {
+        initial .ks: [FoldVal] = [];
+        initial .ret_v: #some(int) | #none = #none;
+        while i < n && ret_v is #none;
+        op = irf.ops[i];
+        imm = i64_at(irf.imm, i, 0);
+        a0 = i64_at(irf.a0, i, -1);
+        a1 = i64_at(irf.a1, i, -1);
+        if op == XOP[#constI64] {
+            ks*.push(#k(imm));
+        } else if op == XOP[#ret] {
+            // Only fold `#ret` when its source SSA slot is a known compile-time constant.
+            ret_v' = match known_at(ks, a0) { #k(v) -> #some(v), #u -> #none };
+            ks*.push(#u);
+        } else if op == XOP[#add]
+            || op == XOP[#sub]
+            || op == XOP[#mul]
+            || op == XOP[#bitAnd]
+            || op == XOP[#bitOr]
+            || op == XOP[#bitXor] {
+            fv: FoldVal = match (known_at(ks, a0), known_at(ks, a1)) {
+                (#k(lv), #k(rv)) -> #k(apply_fold_alu(op, lv, rv)),
+                _ -> #u,
+            };
+            ks*.push(fv);
+        } else {
+            ks*.push(#u);
+        };
+    };
+    st.ret_v
+}
+
+/// Emits SysV AMD64 parameter load for `#param` index [pidx] (`rdi`, `rsi`, `rdx`, `rcx`, else `0`).
+local emit_param_load(buf: [int], pidx: int) -> [int] = if pidx == 0 {
+    // `mov rax, rdi`
+    buf.push(72).push(137).push(248)
+} else if pidx == 1 {
+    // `mov rax, rsi`
+    buf.push(72).push(137).push(240)
+} else if pidx == 2 {
+    // `mov rax, rdx`
+    buf.push(72).push(137).push(208)
+} else if pidx == 3 {
+    // `mov rax, rcx`
+    buf.push(72).push(137).push(200)
+} else {
+    // `xor eax, eax`
+    buf.push(49).push(192)
+};
+
+/// Emits one binary ALU sequence (`rax = slot[a0] op slot[a1]`) onto [buf].
+local emit_alu_op(buf: [int], op: int, a0: int, a1: int) -> [int] {
+    b1 = emit_rbp_mem(buf, 139, 133, a0);
+    b2 = emit_rbp_mem(b1, 139, 141, a1);
+    if op == XOP[#add] { b2.push(72).push(1).push(200) } else if op == XOP[#sub] {
+        b2.push(72).push(41).push(200)
+    } else if op == XOP[#mul] { b2.push(72).push(15).push(175).push(193) } else if op == XOP[#bitAnd] {
+        b2.push(72).push(33).push(200)
+    } else if op == XOP[#bitOr] { b2.push(72).push(9).push(200) } else { b2.push(72).push(49).push(200) }
+}
+
+/// Lowers [irf] into real executable SysV AMD64 machine code, applying leaf constant folding when [optimize]
+/// is `true` (`--opt speed`) and emitting full stack-frame SSA instructions when [optimize] is `false`.
+lower_x64_bridge_to_code(irf: X64BridgeIrFunc, optimize: bool) -> ([int], int) {
+    folded: #some(int) | #none = if optimize then fold_x64_bridge_const(irf) else #none;
+    match folded {
+        #some(k) -> encode_x64_leaf_const(k),
+        #none -> {
+            n = irf.ops.len;
+            frame_sz = align_up(max(1, n) * ELF_K[#slotBytes], 16);
+            // Prologue: `push rbp; mov rbp, rsp; sub rsp, frame_sz`
+            pro = push_u32_le([85, 72, 137, 229, 72, 129, 236], frame_sz);
+            st = loop i {
+                initial .out = pro;
+                initial .cnt = 3;
+                initial .has_ret = false;
+                while i < n;
+                op = irf.ops[i];
+                imm = i64_at(irf.imm, i, 0);
+                a0 = max(0, i64_at(irf.a0, i, 0));
+                a1 = max(0, i64_at(irf.a1, i, 0));
+                if op == XOP[#constI64] {
+                    out' = emit_rbp_mem(push_u64_le(out.push(72).push(184), imm), 137, 133, i);
+                    cnt' = cnt + 2;
+                } else if op == XOP[#param] {
+                    out' = emit_rbp_mem(emit_param_load(out, imm), 137, 133, i);
+                    cnt' = cnt + 2;
+                } else if op == XOP[#add]
+                    || op == XOP[#sub]
+                    || op == XOP[#mul]
+                    || op == XOP[#bitAnd]
+                    || op == XOP[#bitOr]
+                    || op == XOP[#bitXor] {
+                    out' = emit_rbp_mem(emit_alu_op(out, op, a0, a1), 137, 133, i);
+                    cnt' = cnt + 4;
+                } else if op == XOP[#ret] {
+                    // `mov rax, [rbp - slot(a0)]; leave; ret`
+                    out' = emit_rbp_mem(out, 139, 133, a0).push(201).push(195);
+                    cnt' = cnt + 3;
+                    has_ret' = true;
+                } else {
+                    out*.push(ELF_K[#nop]);
+                    cnt' = cnt + 1;
+                };
+            };
+            if st.has_ret then (st.out, st.cnt) else (
+                st.out.push(49).push(192).push(201).push(195),
+                st.cnt + 3,
+            )
+        },
+    }
+}
+
+/// Lowers an S0-evaluated `WsVal` into a real executable [NativeX64Unit] (`#vInt`, `#vBool`, `#vStr`,
+/// `#vUnit`), failing closed on non-printable aggregate returns.
+build_native_unit_from_val(val: WsVal) -> #ok(NativeX64Unit) | #err(Utf8String) = match val {
+    #vInt(n) -> {
+        (code, cnt) = encode_x64_leaf_const(n);
+        #ok(NativeX64Unit(code:, rodata: [], ret_kind: #retInt, inst_count: cnt))
+    },
+    #vBool(b) -> {
+        (code, cnt) = encode_x64_leaf_const(if b then 1 else 0);
+        #ok(
+            NativeX64Unit(
+                code:,
+                rodata: str_to_byte_ints("true\nfalse\n"),
+                ret_kind: #retBool,
+                inst_count: cnt,
+            ),
+        )
+    },
+    #vStr(s) -> {
+        (code, cnt) = encode_x64_leaf_const(0);
+        #ok(NativeX64Unit(code:, rodata: str_to_byte_ints(s ++ "\n"), ret_kind: #retStr, inst_count: cnt))
+    },
+    #vUnit -> {
+        (code, cnt) = encode_x64_leaf_const(0);
+        #ok(NativeX64Unit(code:, rodata: str_to_byte_ints("()\n"), ret_kind: #retUnit, inst_count: cnt))
+    },
+    _ -> #err("native build requires `main` to produce int, bool, Utf8String, or ()"),
+};
+
+/// Appends one 64-byte `Elf64_Shdr` record onto [buf].
+local push_shdr(
+    buf: [int],
+    name: int,
+    ty: int,
+    flags: int,
+    addr: int,
+    off: int,
+    sz: int,
+    link: int,
+    info: int,
+    align: int,
+    entsz: int,
+) -> [int] {
+    b1 = push_u64_le(push_u32_le(push_u32_le(buf, name), ty), flags);
+    b2 = push_u64_le(push_u64_le(push_u64_le(b1, addr), off), sz);
+    push_u64_le(push_u64_le(push_u32_le(push_u32_le(b2, link), info), align), entsz)
+}
+
+/// Returns the canonical 16-byte ELF64 little-endian `e_ident` prefix (`\x7fELF`, class64, LSB, v1).
+local elf64_ident() -> [int] = push_rep([127, 69, 76, 70, 2, 1, 1], 0, 9);
+
+/// Emits a deterministic relocatable Linux x86-64 ELF64 `.o` (`ET_REL`, `EM_X86_64 = 62`) with `.text`,
+/// `.rodata`, `.symtab` exporting global `STT_FUNC` symbol `zed_main`, `.strtab`, `.shstrtab`, and
+/// `.note.GNU-stack`.
+emit_x64_reloc_elf64(unit: NativeX64Unit) -> [int] {
+    strtab = str_to_byte_ints("\u{0000}zed_main\u{0000}");
+    shstr = str_to_byte_ints(
+        "\u{0000}.text\u{0000}.rodata\u{0000}.symtab\u{0000}"
+            ++ ".strtab\u{0000}.shstrtab\u{0000}.note.GNU-stack\u{0000}",
+    );
+    text_off = ELF_K[#ehdrSize];
+    ro_off = align_up(text_off + unit.code.len, 8);
+    sym_off = align_up(ro_off + unit.rodata.len, 8);
+    sym_len = 2 * ELF_K[#symSize];
+    str_off = sym_off + sym_len;
+    shstr_off = str_off + strtab.len;
+    sh_off = align_up(shstr_off + shstr.len, 8);
+    // 16-byte ELF64 little-endian e_ident + header (`e_shnum = 7`, `e_shstrndx = 5`).
+    h1 = push_u32_le(push_u16_le(push_u16_le(elf64_ident(), ELF_K[#etRel]), ELF_K[#emX64]), ELF_K[#evCur]);
+    h2 = push_u32_le(push_u64_le(push_u64_le(push_u64_le(h1, 0), 0), sh_off), 0);
+    hdr = push_u16_le(
+        push_u16_le(
+            push_u16_le(push_u16_le(push_u16_le(push_u16_le(h2, ELF_K[#ehdrSize]), 0), 0), ELF_K[#shdrSize]),
+            7,
+        ),
+        5,
+    );
+    // Symtab: [0] STN_UNDEF (24 zero bytes), [1] global STT_FUNC `zed_main` at `.text+0`.
+    sym0 = push_rep([], 0, ELF_K[#symSize]);
+    sym1 = push_u64_le(
+        push_u64_le(push_u16_le(push_u32_le(sym0, 1).push(ELF_K[#stbGlobalFunc]).push(0), 1), 0),
+        unit.code.len,
+    );
+    b1 = append_all(hdr, unit.code);
+    b2 = append_all(push_rep(b1, 0, ro_off - b1.len), unit.rodata);
+    b3 = append_all(push_rep(b2, 0, sym_off - b2.len), sym1);
+    b4 = append_all(append_all(b3, strtab), shstr);
+    body = push_rep(b4, 0, sh_off - b4.len);
+    s0 = push_shdr(body, 0, ELF_K[#shtNull], 0, 0, 0, 0, 0, 0, 0, 0);
+    s1 = push_shdr(s0, 1, ELF_K[#shtProgbits], ELF_K[#shfAllocExec], 0, text_off, unit.code.len, 0, 0, 16, 0);
+    s2 = push_shdr(s1, 7, ELF_K[#shtProgbits], ELF_K[#shfAlloc], 0, ro_off, unit.rodata.len, 0, 0, 8, 0);
+    s3 = push_shdr(s2, 15, ELF_K[#shtSymtab], 0, 0, sym_off, sym_len, 4, 1, 8, ELF_K[#symSize]);
+    s4 = push_shdr(s3, 23, ELF_K[#shtStrtab], 0, 0, str_off, strtab.len, 0, 0, 1, 0);
+    s5 = push_shdr(s4, 31, ELF_K[#shtStrtab], 0, 0, shstr_off, shstr.len, 0, 0, 1, 0);
+    push_shdr(s5, 41, ELF_K[#shtProgbits], 0, 0, sh_off, 0, 0, 0, 1, 0)
+}
+
+/// Returns the compact x86-64 `print_i64_rax` + `SYS_write(1)` + `SYS_exit_group(0)` tail bytes (86 bytes).
+local x64_print_i64_and_exit_bytes() -> [int] = push_words_le(
+    [],
+    [
+        552371016,
+        611618120,
+        168216095,
+        1220577609,
+        58310789,
+        3118004040,
+        10,
+        4148744753,
+        818053361,
+        2295267144,
+        3229960214,
+        2236477045,
+        1208383936,
+        113692415,
+        1418545197,
+        692592676,
+        112882,
+        29294592,
+        251658240,
+        3103731973,
+        231,
+    ],
+)
+    .push(15)
+    .push(5);
+
+/// Returns the shared 21-byte x86-64 `SYS_write(1, rsi, rdx); SYS_exit_group(0)` epilogue.
+local x64_write_and_exit_bytes() -> [int] = push_words_le(
+    [],
+    [440, 114432, 84869120, 3887660849, 251658240],
+).push(5);
+
+/// Emits `_start` trampoline + 16-byte aligned `zed_main` `.text` bytes for `(unit, mode)`.
+local build_exec_text_and_rodata(unit: NativeX64Unit, mode: NativeOutputMode) -> ([int], [int]) {
+    if mode is #outExit || mode is #outSilent {
+        // `_start`: `call +11` (5B), `mov edi, eax` / `xor edi, edi` (2B), `mov eax, 231` (5B), `syscall`
+        // (2B)
+        // + 2 NOPs = 16 bytes -> `zed_main` at offset 16.
+        set_edi: [int] = if mode is #outExit then [137, 199] else [49, 255];
+        s0 = append_all(push_u32_le([232], 11), set_edi);
+        stub = append_all(s0, [184, 231, 0, 0, 0, 15, 5, ELF_K[#nop], ELF_K[#nop]]);
+        (append_all(stub, unit.code), [])
+    } else if unit.ret_kind is #retInt {
+        tail = x64_print_i64_and_exit_bytes();
+        raw_len = ELF_K[#callInstLen] + tail.len;
+        zm_off = align_up(raw_len, 16);
+        stub = push_rep(
+            append_all(push_u32_le([232], zm_off - ELF_K[#callInstLen]), tail),
+            ELF_K[#nop],
+            zm_off - raw_len,
+        );
+        (append_all(stub, unit.code), [])
+    } else if unit.ret_kind is #retBool {
+        // `_start` (48B aligned): `call zed_main` (5), `test rax,rax` (3), `jz +14` (2),
+        // `lea rsi,[rip+disp_t]` (7), `mov edx,5` (5), `jmp +12` (2), `lea rsi,[rip+disp_f]` (7), `mov edx,6`
+        // (5), `mov eax,1; mov edi,1; syscall; xor edi,edi; mov eax,231; syscall` (21) Total stub = 57B ->
+        // align to 64B (`zm_off = 64`), `.rodata` starts at `64 + unit.code.len`.
+        ro = if unit.rodata.len >= 11 then unit.rodata else str_to_byte_ints("true\nfalse\n");
+        zm_off = 64;
+        ro_rel = zm_off + unit.code.len;
+        disp_true = ro_rel - 17;
+        disp_false = ro_rel + 5 - 31;
+        p0 = append_all(push_u32_le([232], zm_off - ELF_K[#callInstLen]), [72, 133, 192, 116, 14]);
+        p1 = append_all(push_u32_le(append_all(p0, [72, 141, 53]), disp_true), [186, 5, 0, 0, 0, 235, 12]);
+        p2 = append_all(
+            push_u32_le(append_all(p1, [72, 141, 53]), disp_false),
+            append_all([186, 6, 0, 0, 0], x64_write_and_exit_bytes()),
+        );
+        stub = push_rep(p2, ELF_K[#nop], zm_off - p2.len);
+        (append_all(stub, unit.code), ro)
+    } else {
+        // `#retStr` or `#retUnit`: `call zed_main` (5), `lea rsi,[rip+disp]` (7), `mov edx,len` (5),
+        // + 21B write+exit epilogue = 38B -> align to 48B (`zm_off = 48`).
+        zm_off = 48;
+        ro_rel = zm_off + unit.code.len;
+        disp_ro = ro_rel - 12;
+        p0 = push_u32_le(
+            append_all(push_u32_le([232], zm_off - ELF_K[#callInstLen]), [72, 141, 53]),
+            disp_ro,
+        );
+        p1 = append_all(push_u32_le(p0.push(186), unit.rodata.len), x64_write_and_exit_bytes());
+        stub = push_rep(p1, ELF_K[#nop], zm_off - p1.len);
+        (append_all(stub, unit.code), unit.rodata)
+    }
+}
+
+/// Appends one 56-byte `Elf64_Phdr` record onto [buf].
+local push_phdr(
+    buf: [int],
+    ty: int,
+    flags: int,
+    off: int,
+    va: int,
+    filesz: int,
+    memsz: int,
+    align: int,
+) -> [int] {
+    b0 = push_u64_le(push_u64_le(push_u64_le(push_u32_le(push_u32_le(buf, ty), flags), off), va), va);
+    push_u64_le(push_u64_le(push_u64_le(b0, filesz), memsz), align)
+}
+
+/// Links compiled [unit] into a deterministic zero-dependency standalone Linux x86-64 ELF64 executable
+/// (`ET_EXEC`, `EM_X86_64 = 62`, `PT_LOAD` RX + `PT_GNU_STACK` RW, zero DWARF, `SOURCE_DATE_EPOCH=0`).
+link_x64_static_elf64(unit: NativeX64Unit, mode: NativeOutputMode) -> [int] {
+    (text, rodata) = build_exec_text_and_rodata(unit, mode);
+    shstr = str_to_byte_ints("\u{0000}.text\u{0000}.rodata\u{0000}.shstrtab\u{0000}");
+    text_off = ELF_K[#execTextOff];
+    ro_off = text_off + text.len;
+    load_end = ro_off + rodata.len;
+    shstr_off = load_end;
+    sh_off = align_up(shstr_off + shstr.len, 8);
+    entry_va = ELF_K[#baseVa] + text_off;
+    h1 = push_u32_le(push_u16_le(push_u16_le(elf64_ident(), ELF_K[#etExec]), ELF_K[#emX64]), ELF_K[#evCur]);
+    h2 = push_u32_le(push_u64_le(push_u64_le(push_u64_le(h1, entry_va), ELF_K[#ehdrSize]), sh_off), 0);
+    hdr = push_u16_le(
+        push_u16_le(
+            push_u16_le(
+                push_u16_le(push_u16_le(push_u16_le(h2, ELF_K[#ehdrSize]), ELF_K[#phdrSize]), 2),
+                ELF_K[#shdrSize],
+            ),
+            4,
+        ),
+        3,
+    );
+    ph1 = push_phdr(
+        hdr,
+        ELF_K[#ptLoad],
+        ELF_K[#pfRx],
+        0,
+        ELF_K[#baseVa],
+        load_end,
+        load_end,
+        ELF_K[#pageAlign],
+    );
+    ph2 = push_phdr(ph1, ELF_K[#ptGnuStack], ELF_K[#pfRw], 0, 0, 0, 0, 16);
+    b1 = append_all(append_all(append_all(ph2, text), rodata), shstr);
+    body = push_rep(b1, 0, sh_off - b1.len);
+    s0 = push_shdr(body, 0, ELF_K[#shtNull], 0, 0, 0, 0, 0, 0, 0, 0);
+    s1 = push_shdr(
+        s0,
+        1,
+        ELF_K[#shtProgbits],
+        ELF_K[#shfAllocExec],
+        entry_va,
+        text_off,
+        text.len,
+        0,
+        0,
+        16,
+        0,
+    );
+    s2 = push_shdr(
+        s1,
+        7,
+        ELF_K[#shtProgbits],
+        ELF_K[#shfAlloc],
+        ELF_K[#baseVa] + ro_off,
+        ro_off,
+        rodata.len,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(s2, 15, ELF_K[#shtStrtab], 0, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+}

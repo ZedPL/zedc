@@ -1,0 +1,370 @@
+//! Rattle §2(8) seeded unreliable-I/O execution engine over `MockPortHost`.
+//!
+//! Provides step-level `MockPortHost` operations injecting deterministic, seed-reproducible `EINTR`
+//! interruptions, short reads (`1..=n-1` bytes), short writes (`1..=n-1` bytes), and non-negative jittered
+//! monotonic timestamps, alongside compliant retry-to-completion helpers verifying exact byte-for-byte
+//! recovery under adversarial I/O.
+
+import rt.port_cap.{ClockReading, PortError};
+import rt.port_mock_cap.fault.{
+    FaultTarget,
+    UnreliableIoState,
+    fault_script_next_fault,
+    mock_fault_to_port_error,
+    unreliable_io_clock_jitter_ns,
+    unreliable_io_roll_eintr,
+    unreliable_io_short_read_len,
+    unreliable_io_short_write_len,
+};
+import rt.port_mock_cap.fs_double.{mock_fs_read_file, mock_fs_write_file};
+import rt.port_mock_cap.mock_host.{MockPortHost, mock_host_advance_ns};
+import rt.port_mock_cap.narrow.{
+    ext_caps_check_clock,
+    ext_caps_check_read_path,
+    ext_caps_check_stdout,
+    ext_caps_check_write_path,
+};
+import rt.port_policy.{ManualClock};
+
+/// Grouped constants for `unreliable_io.zed`.
+local UIO_STEP_K = { #zero -> 0, #one -> 1 };
+
+/// Single-step result of an unreliable-I/O read on [MockPortHost].
+///
+/// ## Variants
+/// - [#ok]: Advanced host and byte chunk read (`0` bytes indicates EOF; `1..=n-1` indicates a short read).
+/// - [#eintr]: Transient `EINTR` interruption carrying the advanced host for deterministic retry.
+/// - [#err]: Capability denial, missing path, scripted fault, or budget failure.
+type IoReadStep = #ok(MockPortHost, [int]) | #eintr(MockPortHost) | #err(PortError);
+
+/// Single-step result of an unreliable-I/O write on [MockPortHost].
+///
+/// ## Variants
+/// - [#ok]: Advanced host and exact byte count written (`1..=n-1` indicates a short write).
+/// - [#eintr]: Transient `EINTR` interruption carrying the advanced host for deterministic retry.
+/// - [#err]: Capability denial, scripted fault, or filesystem error.
+type IoWriteStep = #ok(MockPortHost, int) | #eintr(MockPortHost) | #err(PortError);
+
+/// Single-step result of an unreliable-I/O monotonic clock read on [MockPortHost].
+///
+/// ## Variants
+/// - [#ok]: Advanced host and strictly monotonic (possibly jittered) `ClockReading`.
+/// - [#eintr]: Transient `EINTR` interruption carrying the advanced host for deterministic retry.
+/// - [#err]: Capability denial or scripted clock fault.
+type IoClockStep = #ok(MockPortHost, ClockReading) | #eintr(MockPortHost) | #err(PortError);
+
+/// Rolls an optional `EINTR` on [h] for [target], advancing `h.unreliable_io` when active.
+local host_roll_eintr(h: MockPortHost, target: FaultTarget) -> (MockPortHost, bool) = match h.unreliable_io {
+    #none -> (h, false),
+    st -> {
+        (st2, hit) = unreliable_io_roll_eintr(st, target);
+        (h with { unreliable_io = st2 }, hit)
+    },
+};
+
+/// Returns the suffix `bs[start..]` using built-in `.slice` clamped safely to `[0, bs.len]`.
+local slice_bytes_from(bs: [int], start: int) -> [int] {
+    s0 = if start < UIO_STEP_K[#zero] { UIO_STEP_K[#zero] } else if start > bs.len { bs.len } else { start };
+    bs.slice(s0, bs.len)
+}
+
+/// Executes one unreliable-I/O file read step from [offset], injecting seeded `EINTR` and short reads.
+///
+/// ## Params
+/// - [h]: Current `MockPortHost`.
+/// - [path]: Logical file path.
+/// - [offset]: Zero-based byte offset into the file (`>= 0`).
+/// - [max_bytes]: Optional whole-file read budget.
+///
+/// ## Returns
+/// [IoReadStep] carrying either `#ok(host, chunk)`, `#eintr(host)`, or `#err(PortError)`.
+host_file_read_unreliable(
+    h: MockPortHost,
+    path: Utf8String,
+    offset: int,
+    max_bytes: int | #none,
+) -> IoReadStep = match ext_caps_check_read_path(h.caps, path) {
+    (e is PortError) -> #err(e),
+    norm -> {
+        (f2, fault) = fault_script_next_fault(h.faults, #fsRead);
+        match fault {
+            #none -> {
+                h1 = h with { faults = f2 };
+                (h2, interrupted) = host_roll_eintr(h1, #fsRead);
+                if interrupted { #eintr(h2) } else {
+                    match mock_fs_read_file(h2.fs, h2.caps, norm, max_bytes) {
+                        (e is PortError) -> #err(e),
+                        full_bytes -> {
+                            rem = slice_bytes_from(full_bytes, offset);
+                            match h2.unreliable_io {
+                                #none -> #ok(h2, rem),
+                                st -> {
+                                    (st2, cut) = unreliable_io_short_read_len(st, #fsRead, rem.len);
+                                    chunk = rem.slice(UIO_STEP_K[#zero], cut);
+                                    #ok(h2 with { unreliable_io = st2 }, chunk)
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+            mf -> #err(mock_fault_to_port_error(mf, "fs.read", norm)),
+        }
+    },
+};
+
+/// Executes one unreliable-I/O file write step, injecting seeded `EINTR` and short writes (`1..=n-1` bytes).
+///
+/// When [append] is `true`, appends the written prefix onto existing file bytes; otherwise replaces the file.
+///
+/// ## Params
+/// - [h]: Current `MockPortHost`.
+/// - [path]: Logical file path.
+/// - [bytes]: Remaining payload bytes to write.
+/// - [append]: `true` to append onto existing file contents, `false` to overwrite.
+///
+/// ## Returns
+/// [IoWriteStep] carrying `#ok(host, written_len)`, `#eintr(host)`, or `#err(PortError)`.
+host_file_write_unreliable(
+    h: MockPortHost,
+    path: Utf8String,
+    bytes: [int],
+    append: bool,
+) -> IoWriteStep = match ext_caps_check_write_path(h.caps, path) {
+    (e is PortError) -> #err(e),
+    norm -> {
+        (f2, fault) = fault_script_next_fault(h.faults, #fsWrite);
+        match fault {
+            #none -> {
+                h1 = h with { faults = f2 };
+                (h2, interrupted) = host_roll_eintr(h1, #fsWrite);
+                if interrupted { #eintr(h2) } else {
+                    (h3, cut) = match h2.unreliable_io {
+                        #none -> (h2, bytes.len),
+                        st -> {
+                            (st2, n_cut) = unreliable_io_short_write_len(st, #fsWrite, bytes.len);
+                            (h2 with { unreliable_io = st2 }, n_cut)
+                        },
+                    };
+                    chunk = bytes.slice(UIO_STEP_K[#zero], cut);
+                    payload = if append {
+                        prev: [int] = match mock_fs_read_file(h3.fs, h3.caps, norm, #none) {
+                            (_e is PortError) -> [],
+                            bs -> bs,
+                        };
+                        prev.concat(chunk)
+                    } else { chunk };
+                    match mock_fs_write_file(h3.fs, h3.caps, norm, payload) {
+                        (e is PortError) -> #err(e),
+                        fs2 -> #ok(h3 with { fs = fs2 }, chunk.len),
+                    }
+                }
+            },
+            mf -> #err(mock_fault_to_port_error(mf, "fs.write", norm)),
+        }
+    },
+};
+
+/// Executes one unreliable-I/O `stdout` write step, injecting seeded `EINTR` and short writes (`1..=n-1`).
+///
+/// ## Params
+/// - [h]: Current `MockPortHost`.
+/// - [bytes]: Payload bytes to write to `stdout`.
+///
+/// ## Returns
+/// [IoWriteStep] carrying `#ok(host, written_len)`, `#eintr(host)`, or `#err(PortError)`.
+host_stdout_write_unreliable(h: MockPortHost, bytes: [int]) -> IoWriteStep = match ext_caps_check_stdout(
+    h.caps,
+) {
+    (e is PortError) -> #err(e),
+    _ -> {
+        (f2, fault) = fault_script_next_fault(h.faults, #stdout);
+        match fault {
+            #none -> {
+                h1 = h with { faults = f2 };
+                (h2, interrupted) = host_roll_eintr(h1, #stdout);
+                if interrupted { #eintr(h2) } else {
+                    (h3, cut) = match h2.unreliable_io {
+                        #none -> (h2, bytes.len),
+                        st -> {
+                            (st2, n_cut) = unreliable_io_short_write_len(st, #stdout, bytes.len);
+                            (h2 with { unreliable_io = st2 }, n_cut)
+                        },
+                    };
+                    chunk = bytes.slice(UIO_STEP_K[#zero], cut);
+                    #ok(h3 with { stdout = h3.stdout.concat(chunk) }, chunk.len)
+                }
+            },
+            mf -> #err(mock_fault_to_port_error(mf, "stdout.write", "")),
+        }
+    },
+};
+
+/// Executes one unreliable-I/O clock read step, injecting seeded `EINTR` and non-negative monotonic jitter.
+///
+/// ## Params
+/// - [h]: Current `MockPortHost`.
+///
+/// ## Returns
+/// [IoClockStep] carrying `#ok(host, ClockReading)`, `#eintr(host)`, or `#err(PortError)`.
+host_clock_now_unreliable(h: MockPortHost) -> IoClockStep = match ext_caps_check_clock(h.caps) {
+    (e is PortError) -> #err(e),
+    _ -> {
+        (f2, fault) = fault_script_next_fault(h.faults, #clock);
+        match fault {
+            #none -> {
+                h1 = h with { faults = f2 };
+                (h2, interrupted) = host_roll_eintr(h1, #clock);
+                if interrupted { #eintr(h2) } else if h2.clock_q_head >= 0
+                    && h2.clock_q_head < h2.clock_queue.len {
+                    rd = h2.clock_queue[h2.clock_q_head];
+                    h3 = h2 with {
+                        clock = ManualClock(wall_ns: rd.wall_ns, monotonic_ns: rd.monotonic_ns),
+                        clock_q_head = h2.clock_q_head + UIO_STEP_K[#one],
+                    };
+                    #ok(h3, rd)
+                } else {
+                    (h3, jitter_ns) = match h2.unreliable_io {
+                        #none -> (h2, UIO_STEP_K[#zero]),
+                        st -> {
+                            (st2, j) = unreliable_io_clock_jitter_ns(st);
+                            (h2 with { unreliable_io = st2 }, j)
+                        },
+                    };
+                    base_step = if h3.clock_ticked then h3.clock_step_ns else UIO_STEP_K[#zero];
+                    h4 = mock_host_advance_ns(h3 with { clock_ticked = true }, base_step + jitter_ns);
+                    #ok(h4, ClockReading(wall_ns: h4.clock.wall_ns, monotonic_ns: h4.clock.monotonic_ns))
+                }
+            },
+            mf -> #err(mock_fault_to_port_error(mf, "clock.now", "")),
+        }
+    },
+};
+
+/// Reads an entire virtual file reliably across arbitrary seeded `EINTR` and short-read chunks.
+///
+/// ## Params
+/// - [h]: Starting `MockPortHost`.
+/// - [path]: Logical file path.
+/// - [max_bytes]: Optional whole-file read budget.
+/// - [max_steps]: Maximum retry/chunk steps before failing closed.
+///
+/// ## Returns
+/// `(updated_host, full_bytes)` or `PortError`.
+host_read_file_all_reliable(h: MockPortHost, path: Utf8String, max_bytes: int | #none, max_steps: int) -> (
+    MockPortHost,
+    [int],
+)
+    | PortError {
+    st = loop step {
+        initial .cur = h;
+        initial .acc: [int] = [];
+        initial .done = false;
+        initial .err: PortError | #none = #none;
+        while step < max_steps && !done && err is #none;
+        match host_file_read_unreliable(cur, path, acc.len, max_bytes) {
+            #err(e) -> {
+                err' = e;
+            },
+            #eintr(h2) -> {
+                cur' = h2;
+            },
+            #ok(h2, chunk) -> {
+                cur' = h2;
+                if chunk.len == UIO_STEP_K[#zero] {
+                    done' = true;
+                } else {
+                    acc' = acc.concat(chunk);
+                };
+            },
+        };
+    };
+    match st.err {
+        #none -> if st.done then (st.cur, st.acc) else #io("fs.read", "unreliable read step budget exceeded"),
+        e -> e,
+    }
+}
+
+/// Writes all [bytes] to virtual file [path] reliably across arbitrary seeded `EINTR` and short writes.
+///
+/// ## Params
+/// - [h]: Starting `MockPortHost`.
+/// - [path]: Logical file path.
+/// - [bytes]: Complete payload bytes to write.
+/// - [max_steps]: Maximum retry/chunk steps before failing closed.
+///
+/// ## Returns
+/// Updated `MockPortHost` or `PortError`.
+host_write_file_all_reliable(h: MockPortHost, path: Utf8String, bytes: [int], max_steps: int) -> MockPortHost
+    | PortError {
+    st = loop step {
+        initial .cur = h;
+        initial .written = UIO_STEP_K[#zero];
+        initial .started = false;
+        initial .done = false;
+        initial .err: PortError | #none = #none;
+        while step < max_steps && !done && err is #none;
+        rem = slice_bytes_from(bytes, written);
+        match host_file_write_unreliable(cur, path, rem, started) {
+            #err(e) -> {
+                err' = e;
+            },
+            #eintr(h2) -> {
+                cur' = h2;
+            },
+            #ok(h2, n) -> {
+                cur' = h2;
+                started' = true;
+                nw = written + n;
+                written' = nw;
+                if nw >= bytes.len {
+                    done' = true;
+                };
+            },
+        };
+    };
+    match st.err {
+        #none -> if st.done then st.cur else #io("fs.write", "unreliable write step budget exceeded"),
+        e -> e,
+    }
+}
+
+/// Flushes all [bytes] to `stdout` reliably across arbitrary seeded `EINTR` and short writes.
+///
+/// ## Params
+/// - [h]: Starting `MockPortHost`.
+/// - [bytes]: Complete payload bytes to flush.
+/// - [max_steps]: Maximum retry/chunk steps before failing closed.
+///
+/// ## Returns
+/// Updated `MockPortHost` or `PortError`.
+host_stdout_write_all_reliable(h: MockPortHost, bytes: [int], max_steps: int) -> MockPortHost | PortError {
+    st = loop step {
+        initial .cur = h;
+        initial .written = UIO_STEP_K[#zero];
+        initial .done = false;
+        initial .err: PortError | #none = #none;
+        while step < max_steps && !done && err is #none;
+        rem = slice_bytes_from(bytes, written);
+        match host_stdout_write_unreliable(cur, rem) {
+            #err(e) -> {
+                err' = e;
+            },
+            #eintr(h2) -> {
+                cur' = h2;
+            },
+            #ok(h2, n) -> {
+                cur' = h2;
+                nw = written + n;
+                written' = nw;
+                if nw >= bytes.len {
+                    done' = true;
+                };
+            },
+        };
+    };
+    match st.err {
+        #none -> if st.done then st.cur else #io("stdout.write", "unreliable stdout step budget exceeded"),
+        e -> e,
+    }
+}

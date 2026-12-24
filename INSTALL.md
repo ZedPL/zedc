@@ -1,0 +1,156 @@
+# Installing Zed (`zedpl`)
+
+All official **`zedpl`** releases publish signed binaries for **`zedc`** (compiler, verifier, formatter, test/PMU runner, LSP & MCP server), **`zedi`** (*"Jedi"* — standalone interpreter, JIT script runner & REPL), and **`zedsh`** (interactive & scripting shell) across **6 native targets** (`{linux, macos, windows} × {x86_64, aarch64}`) plus portable **`wasm32-wasip1`** (`zedc-wasm32-wasi.wasm`), backed by `SHA256SUMS.txt` and SLSA provenance.
+
+---
+
+## Quick One-Line Installers (SHA-256 Verified)
+
+- **macOS & Linux (`x86_64` & `aarch64`):**
+  ```bash
+  curl -fsSL https://zedpl.org/install.sh | sh
+  ```
+  Installs `zedc`, `zedi`, and `zedsh` into `~/.local/bin` (override with `ZED_INSTALL_DIR=/usr/local/bin` or pin a version with `ZED_VERSION=v0.9.0`).
+
+- **Windows (`x86_64` & `ARM64`, Authenticode-signed via Azure Artifact Signing):**
+  ```powershell
+  irm https://zedpl.org/install.ps1 | iex
+  ```
+  Installs `zedc.exe`, `zedi.exe`, and `zedsh.exe` into `%LOCALAPPDATA%\Programs\zedpl\bin` and adds it to your User `PATH`.
+
+---
+
+## macOS
+
+- **Homebrew** (Developer ID signed & notarized binaries):
+  ```bash
+  brew install zedpl/tap/zedpl
+  ```
+- **Universal installer, Nix Flakes, PyPI, Docker, or GitHub Releases:** see the sections below.
+
+---
+
+## Linux
+
+- **Homebrew on Linux:**
+  ```bash
+  brew install zedpl/tap/zedpl
+  ```
+- **Fedora / RHEL / EPEL (COPR):**
+  ```bash
+  sudo dnf copr enable zedpl/zedpl
+  sudo dnf install zedpl
+  ```
+- **Debian / Ubuntu (`.deb` from [GitHub Releases](https://github.com/ZedPL/zedc/releases)):**
+  ```bash
+  # Replace amd64 with arm64 on aarch64
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedpl_0.9.0_amd64.deb
+  sudo apt install ./zedpl_0.9.0_amd64.deb
+  ```
+- **Arch Linux & Omarchy (`.pkg.tar.zst` from [GitHub Releases](https://github.com/ZedPL/zedc/releases)):**
+  ```bash
+  # Replace x86_64 with aarch64 on ARM64
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedpl-bin-0.9.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./zedpl-bin-0.9.0-1-x86_64.pkg.tar.zst
+  ```
+  *(Omarchy upstream recipe `omarchy pkg add zedpl-bin` is submitted in [`omacom/omarchy-pkgs#6532`](https://github.com/omacom/omarchy-pkgs/pull/6532).)*
+- **Nix Flakes:**
+  ```bash
+  nix profile install github:ZedPL/zedc
+  # or run ephemerally:
+  nix run github:ZedPL/zedc -- --version
+  ```
+
+---
+
+## Windows
+
+- **Scoop:**
+  ```powershell
+  scoop bucket add zedpl https://github.com/ZedPL/scoop-bucket
+  scoop install zedpl
+  ```
+- **WinGet** *(initial submission pending review in [`microsoft/winget-pkgs#515765`](https://github.com/microsoft/winget-pkgs/pull/515765))*:
+  ```powershell
+  winget install ZedPL.Zed
+  ```
+- **Chocolatey** *(initial `0.9.0` community moderation in progress)*:
+  ```powershell
+  choco install zedpl
+  ```
+
+---
+
+## Cross-Platform, Containers, CI, & WebAssembly
+
+- **PyPI (`uv`, `pipx`, or `pip`):**
+  ```bash
+  uv tool install zedpl
+  # or: pip install zedpl
+  ```
+- **Docker / OCI (GitHub Container Registry):**
+  ```bash
+  docker run --rm -v "$PWD:/work" -w /work ghcr.io/zedpl/zedpl:latest zedc --version
+  ```
+- **GitHub Actions:**
+  ```yaml
+  - uses: ZedPL/setup-zed@v0.9.0
+  ```
+- **Portable WebAssembly (`wasm32-wasip1`, runs on any OS/ISA with `wasmtime`):**
+  ```bash
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedc-wasm32-wasi.wasm
+  wasmtime --dir=. zedc-wasm32-wasi.wasm --version
+  ```
+- **Direct Tarballs / Zips & Checksums:** Download platform archives (`zedpl-v0.9.0-<arch>-<os>.{tar.xz,zip}`) and verify against `SHA256SUMS.txt` on the [`ZedPL/zedc` Releases](https://github.com/ZedPL/zedc/releases) page.
+- **npm (`@zedpl/cli`):** Planned to go live starting with `v0.9.1+` (`npm i -g @zedpl/cli` / `npx @zedpl/cli`).
+
+---
+
+## Verify Your Installation
+
+```bash
+zedc --version && zedi --version && zedsh --version
+zedc targets
+```
+
+---
+
+## Editor Extensions & Syntax Highlighting
+
+- **VS Code, Cursor, Windsurf ([VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=zedpl.zed-language-server)):**
+  ```bash
+  code --install-extension zedpl.zed-language-server
+  ```
+- **VSCodium, Positron, Eclipse Theia ([Open VSX Registry](https://open-vsx.org/extension/zedpl/zed-language-server)):**
+  ```bash
+  codium --install-extension zedpl.zed-language-server
+  ```
+- **Standalone TextMate Grammar:** [`editors/textmate/`](editors/textmate/README.md) (`zed.tmLanguage.json`, `language-configuration.json`, and snippets) works in TextMate, Sublime Text, JetBrains IDEs, Shiki, and any TextMate-compatible editor.
+
+---
+
+## AI Agent MCP Server Setup
+
+The easiest way to configure the Zed MCP server (`zedc mcp`) for all installed AI coding agent harnesses on Linux, macOS, and Windows is:
+
+```bash
+zedc mcp install
+```
+
+`zedc mcp install` scans standard OS-specific config directories, safely adds or updates the `zed` MCP server entry without overwriting existing settings, prints every agent directory it updated, and reminds you to restart your agent harnesses. Pass `--dry-run` to preview changes first.
+
+### Manual MCP Server Configuration
+
+If you prefer to configure a harness manually (or check in a project-level config file), wire `zedc mcp --root .` over stdio:
+
+- **Claude Code:** `claude mcp add --transport stdio zed -- zedc mcp --root .` (or `.mcp.json` with `"mcpServers": { "zed": { "command": "zedc", "args": ["mcp", "--root", "."] } }`)
+- **OpenAI Codex CLI:** `codex mcp add zed -- zedc mcp --root .` (or `[mcp_servers.zed]` in `~/.codex/config.toml`)
+- **Gemini CLI / Google Antigravity / Cursor / Windsurf / Claude Desktop:** add `"zed": { "command": "zedc", "args": ["mcp", "--root", "."] }` under `"mcpServers"` (use an absolute project path for Claude Desktop)
+- **VS Code / GitHub Copilot (`.vscode/mcp.json`):** `"servers": { "zed": { "type": "stdio", "command": "zedc", "args": ["mcp", "--root", "${workspaceFolder}"] } }`
+- **OpenCode (`opencode.json`):** `"mcp": { "zed": { "type": "local", "command": ["zedc", "mcp", "--root", "."], "enabled": true } }`
+
+Smoke-test the stdio server from any terminal:
+
+```bash
+printf '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n' | zedc mcp --once
+```

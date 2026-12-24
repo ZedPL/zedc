@@ -1,0 +1,498 @@
+//! Canonical M3 live-interpreter value representation (`LiveVal`), builtin failure atom IDs, and `R9-04c`
+//! numeric/string casts (`A1`) + string views/methods (`A4`).
+//!
+//! Mirrors: crates/zed-driver/src/live_eval/interp_cast_str.rs
+
+import driver.live_eval.cap.{LiveEvalError};
+import driver.s1_core.text.{bytes_slice_str, dec_str, str_to_lower_ascii, str_trim};
+import intern.interner.{StringInterner, SymId, interner_intern};
+import num.float.{
+    CanonF64,
+    F64_FRAC_MASK,
+    F64_SIGN_MASK,
+    canon_f64_get,
+    canon_f64_is_finite,
+    canon_f64_new,
+    f64_to_bits,
+    int_to_f64_exact,
+};
+import num.float.display.{canon_f64_to_string};
+import num.int.{int_from_zed, int_to_string};
+import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
+import num.rat.{Rat, rat_cmp, rat_is_integer};
+import syntax.lexer.scanner.{utf8_char_at};
+import zir.ir_ids.{RegionId};
+import zir.ir_ops.{PrimOp};
+
+/// File-local numeric constants for IEEE-754 casts, allocation estimates, and ASCII case folding.
+local K = {
+    #f64ExpShift -> 52,
+    #f64ExpMask -> 2047,
+    #f64ExpBias -> 1023,
+    #bitsPerByte -> 8,
+    #baseEst -> 16,
+    #cpEst -> 24,
+    #strEst -> 32,
+    #tagMaxU8 -> 255,
+    #asciiUpperA -> 65,
+    #asciiUpperZ -> 90,
+    #asciiLowerA -> 97,
+    #asciiLowerZ -> 122,
+    #asciiCaseDelta -> 32,
+};
+
+/// Builtin failure atom symbols synchronized with the artifact's `StringInterner`.
+struct LiveAtoms {
+    div_by_zero: SymId,
+    out_of_bounds: SymId,
+    empty: SymId,
+    invalid: SymId,
+    not_finite: SymId,
+    bad_encoding: SymId,
+    stack_overflow: SymId,
+}
+
+/// Interns all canonical failure atoms into [it0] and returns `(updated_interner, LiveAtoms)`.
+live_atoms_from_interner(it0: StringInterner) -> (StringInterner, LiveAtoms) {
+    (it1, div_by_zero) = interner_intern(it0, "divByZero");
+    (it2, out_of_bounds) = interner_intern(it1, "outOfBounds");
+    (it3, empty) = interner_intern(it2, "empty");
+    (it4, invalid) = interner_intern(it3, "invalid");
+    (it5, not_finite) = interner_intern(it4, "notFinite");
+    (it6, bad_encoding) = interner_intern(it5, "badEncoding");
+    (it7, stack_overflow) = interner_intern(it6, "stackOverflow");
+    atoms = LiveAtoms(
+        div_by_zero:,
+        out_of_bounds:,
+        empty:,
+        invalid:,
+        not_finite:,
+        bad_encoding:,
+        stack_overflow:,
+    );
+    (it7, atoms)
+}
+
+/// Record field `(sym_raw, value)` pair inside `#vRecord`.
+struct LiveRecField { sym_raw: int, val: LiveVal }
+
+/// Atom value `(name, payload)` inside `#vAtom`.
+struct LiveAtomVal { name: SymId, payload: [LiveVal] }
+
+/// Closure value `(body_region, captured_env)` inside `#vClosure`.
+struct LiveClosureVal { body: RegionId, env: [LiveVal] }
+
+/// Concrete value carrier for the canonical M3 live ZIR interpreter.
+type LiveVal = #vUnit
+    | #vBool(bool)
+    | #vInt(int)
+    | #vRat(Rat)
+    | #vF64(CanonF64)
+    | #vStr(Utf8String)
+    | #vBytes([int])
+    | #vTuple([LiveVal])
+    | #vRecord([LiveRecField])
+    | #vAtom(LiveAtomVal)
+    | #vClosure(LiveClosureVal);
+
+/// Constructs a bare failure/tag `#vAtom` with empty payload.
+live_val_atom(name: SymId) -> LiveVal = #vAtom(LiveAtomVal(name:, payload: []));
+
+/// Returns `true` iff [v] is an `#vAtom`.
+live_val_is_atom(v: LiveVal) -> bool = match v { #vAtom(_) -> true, _ -> false };
+
+/// Checks allocation byte count [needed] against [remaining].
+local check_budget(needed: int, remaining: int) -> #ok | #err(LiveEvalError) = if needed > remaining {
+    #err(
+        #evalLimitExceeded(
+            "primitive allocation of "
+                ++ dec_str(needed)
+                ++ " bytes exceeds remaining memory limit "
+                ++ dec_str(remaining),
+        ),
+    )
+} else { #ok };
+
+/// Unary string transformation discriminant for [eval_str_unary].
+local type StrUnaryOp = #lower | #upper | #trim | #nfc | #nfd | #nfkc | #nfkd;
+
+/// Diagnostic primitive name table for [StrUnaryOp] (total map, zero `#notFound`).
+local STR_UNARY_NAME = {
+    #lower -> "StrLower",
+    #upper -> "StrUpper",
+    #trim -> "StrTrim",
+    #nfc -> "StrNorm",
+    #nfd -> "StrNorm",
+    #nfkc -> "StrNorm",
+    #nfkd -> "StrNorm",
+};
+
+/// Evaluates `A1` cast and `A4` extended string primitives in M3, returning `#none` for unrelated primitives.
+///
+/// Mirrors `live_eval::interp_cast_str::try_eval_cast_or_str_ext`.
+try_eval_cast_or_str_ext(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remaining_mem: int) -> #none
+    | #some(#ok(LiveVal) | #err(LiveEvalError)) = match op {
+    #castToInt -> #some(eval_cast_to_int(args, atoms, remaining_mem)),
+    (#castToF64 | #castToF32) -> #some(eval_cast_to_f64(args)),
+    #castFloatFormat -> #some(eval_cast_float_format(args, atoms)),
+    (#castToStr | #castF32ToStr) -> #some(eval_cast_to_str(args, remaining_mem)),
+    #strCodepoints -> #some(eval_str_codepoints(args, remaining_mem)),
+    #strSplit -> #some(eval_str_split(args, remaining_mem)),
+    #strJoin -> #some(eval_str_join(args, remaining_mem)),
+    #strLower -> #some(eval_str_unary(args, remaining_mem, #lower)),
+    #strUpper -> #some(eval_str_unary(args, remaining_mem, #upper)),
+    #strTrim -> #some(eval_str_unary(args, remaining_mem, #trim)),
+    #strNfc -> #some(eval_str_unary(args, remaining_mem, #nfc)),
+    #strNfd -> #some(eval_str_unary(args, remaining_mem, #nfd)),
+    #strNfkc -> #some(eval_str_unary(args, remaining_mem, #nfkc)),
+    #strNfkd -> #some(eval_str_unary(args, remaining_mem, #nfkd)),
+    _ -> #none,
+};
+
+/// Truncates a finite `CanonF64` toward zero into an exact integer (`#notFinite` on NaN/Inf).
+local trunc_canon_f64_to_int(f: CanonF64, atoms: LiveAtoms) -> LiveVal {
+    if !canon_f64_is_finite(f) { live_val_atom(atoms.not_finite) } else {
+        neg = bitAnd(f.bits, F64_SIGN_MASK) != 0;
+        exp_bits = bitAnd(shr(f.bits, K[#f64ExpShift]), K[#f64ExpMask]);
+        if exp_bits < K[#f64ExpBias] { #vInt(0) } else {
+            shift = exp_bits - K[#f64ExpBias];
+            sig = bitOr(shl(1, K[#f64ExpShift]), bitAnd(f.bits, F64_FRAC_MASK));
+            k = shift - K[#f64ExpShift];
+            mag = if k >= 0 then shl(sig, k) else shr(sig, 0 - k);
+            #vInt(if neg then 0 - mag else mag)
+        }
+    }
+}
+
+/// Evaluates `CastToInt` (`int(x)`).
+local eval_cast_to_int(args: [LiveVal], atoms: LiveAtoms, remaining_mem: int) -> #ok(LiveVal)
+    | #err(LiveEvalError) {
+    if args.len != 1 { #err(#runtimeError("CastToInt expects 1 argument")) } else {
+        v = args[0];
+        match v {
+            (#vAtom(_) | #vInt(_)) -> #ok(v),
+            #vBool(b) -> #ok(#vInt(if b then 1 else 0)),
+            #vF64(f) -> {
+                est = if canon_f64_is_finite(f) {
+                    eb = bitAnd(shr(f.bits, K[#f64ExpShift]), K[#f64ExpMask]);
+                    if eb > K[#f64ExpBias] { (eb - K[#f64ExpBias]) div K[#bitsPerByte] + K[#baseEst] } else {
+                        K[#baseEst]
+                    }
+                } else { K[#baseEst] };
+                match check_budget(est, remaining_mem) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(trunc_canon_f64_to_int(f, atoms)),
+                }
+            },
+            _ -> #err(#runtimeError("unsupported operand for CastToInt")),
+        }
+    }
+}
+
+/// Evaluates `CastToF64` / `CastToF32`.
+local eval_cast_to_f64(args: [LiveVal]) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 1 { #err(#runtimeError("CastToF64 expects 1 argument")) } else {
+        v = args[0];
+        match v {
+            (#vAtom(_) | #vF64(_)) -> #ok(v),
+            #vInt(n) -> #ok(#vF64(CanonF64(bits: f64_to_bits(int_to_f64_exact(n))))),
+            _ -> #err(#runtimeError("unsupported operand for CastToF64")),
+        }
+    }
+}
+
+/// Evaluates `CastFloatFormat(val, fmt_tag)` matching `zed_kernel::eval_prim_cast` (returns `#invalid` on bad
+/// format tag).
+local eval_cast_float_format(args: [LiveVal], atoms: LiveAtoms) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 2 { #err(#runtimeError("CastFloatFormat expects 2 arguments")) } else {
+        a = args[0];
+        b = args[1];
+        if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+            match b {
+                #vInt(tag) -> if tag < 0 || tag > K[#tagMaxU8] { #ok(live_val_atom(atoms.invalid)) } else {
+                    rounded: f64 | #none | #bad = match a {
+                        #vF64(cf) -> round_f64_by_format_tag(canon_f64_get(cf), tag),
+                        #vInt(n) -> round_int_by_format_tag(int_from_zed(n), tag),
+                        #vRat(r) -> round_rat_by_format_tag(r, tag),
+                        _ -> #bad,
+                    };
+                    match rounded {
+                        #bad -> #err(#runtimeError("unsupported operand for CastFloatFormat")),
+                        #none -> #ok(live_val_atom(atoms.invalid)),
+                        rv -> #ok(#vF64(canon_f64_new(rv))),
+                    }
+                },
+                _ -> #err(#runtimeError("CastFloatFormat format tag must be int")),
+            }
+        }
+    }
+}
+
+/// Evaluates `CastToStr` / `CastF32ToStr`.
+local eval_cast_to_str(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 1 { #err(#runtimeError("CastToStr expects 1 argument")) } else {
+        v = args[0];
+        match v {
+            #vAtom(_) -> #ok(v),
+            _ -> {
+                pair: (int, Utf8String) | #bad = match v {
+                    #vStr(s) -> (s.byte_len, s),
+                    #vInt(n) -> {
+                        txt = dec_str(n);
+                        (txt.byte_len + K[#baseEst], txt)
+                    },
+                    #vBool(b) -> (K[#baseEst], if b then "true" else "false"),
+                    #vF64(f) -> (K[#strEst], canon_f64_to_string(f)),
+                    #vRat(r) -> (
+                        K[#strEst],
+                        if rat_is_integer(r) { int_to_string(r.num) } else {
+                            int_to_string(r.num) ++ "/" ++ int_to_string(r.den)
+                        },
+                    ),
+                    _ -> #bad,
+                };
+                match pair {
+                    #bad -> #err(#runtimeError("unsupported operand for CastToStr")),
+                    (est, txt) -> match check_budget(est, remaining_mem) {
+                        #err(e) -> #err(e),
+                        #ok -> #ok(#vStr(txt)),
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Evaluates `StrCodepoints` (`s.codepoints`).
+local eval_str_codepoints(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 1 { #err(#runtimeError("StrCodepoints expects 1 argument")) } else {
+        v = args[0];
+        match v {
+            #vAtom(_) -> #ok(v),
+            #vStr(s) -> {
+                bs = s.bytes();
+                cps = loop {
+                    initial i = 0;
+                    initial .acc: [LiveVal] = [];
+                    while i < bs.len;
+                    (cp, clen) = utf8_char_at(bs, i);
+                    step = if clen > 0 then clen else 1;
+                    acc*.push(#vInt(cp));
+                    i' = i + step;
+                }.acc;
+                match check_budget(cps.len * K[#cpEst], remaining_mem) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(#vTuple(cps)),
+                }
+            },
+            _ -> #err(#runtimeError("StrCodepoints expects Utf8String")),
+        }
+    }
+}
+
+/// Evaluates `StrSplit` (`s.split(sep)`).
+local eval_str_split(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 2 { #err(#runtimeError("StrSplit expects 2 arguments")) } else {
+        a = args[0];
+        b = args[1];
+        if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+            match a {
+                #vStr(s) -> match b {
+                    #vStr(sep) -> {
+                        est = if sep.byte_len == 0 then s.byte_len * K[#strEst] else s.byte_len + K[#strEst];
+                        match check_budget(est, remaining_mem) {
+                            #err(e) -> #err(e),
+                            #ok -> if sep.byte_len == 0 {
+                                bs = s.bytes();
+                                parts = loop {
+                                    initial i = 0;
+                                    initial .acc: [LiveVal] = [];
+                                    while i < bs.len;
+                                    (_, clen) = utf8_char_at(bs, i);
+                                    step = if clen > 0 then clen else 1;
+                                    acc*.push(#vStr(bytes_slice_str(bs, i, i + step)));
+                                    i' = i + step;
+                                }.acc;
+                                #ok(#vTuple(parts))
+                            } else {
+                                raw = s.split(sep);
+                                #ok(#vTuple(for i in 0..<raw.len { #vStr(raw[i]) }))
+                            },
+                        }
+                    },
+                    _ -> #err(#runtimeError("StrSplit separator must be Utf8String")),
+                },
+                _ -> #err(#runtimeError("StrSplit receiver must be Utf8String")),
+            }
+        }
+    }
+}
+
+/// Evaluates `StrJoin(arr, sep)` in M3 live evaluation.
+local eval_str_join(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+    if args.len != 2 { #err(#runtimeError("StrJoin expects 2 arguments")) } else {
+        a = args[0];
+        b = args[1];
+        if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+            match a {
+                #vTuple(xs) -> match b {
+                    #vStr(sep) -> {
+                        st = loop i {
+                            initial .parts: [Utf8String] = [];
+                            initial .tot = 0;
+                            initial .bad = false;
+                            while i < xs.len && !bad;
+                            match xs[i] {
+                                #vStr(s) -> {
+                                    parts*.push(s);
+                                    tot' = tot + s.byte_len + (if i + 1 < xs.len then sep.byte_len else 0);
+                                },
+                                _ -> {
+                                    bad' = true;
+                                },
+                            };
+                        };
+                        if st.bad { #err(#runtimeError("StrJoin expects [Utf8String]")) } else {
+                            match check_budget(st.tot, remaining_mem) {
+                                #err(e) -> #err(e),
+                                #ok -> #ok(#vStr(st.parts.concat(sep))),
+                            }
+                        }
+                    },
+                    _ -> #err(#runtimeError("StrJoin expects Utf8String separator")),
+                },
+                _ -> #err(#runtimeError("StrJoin expects [Utf8String]")),
+            }
+        }
+    }
+}
+
+/// Converts ASCII lowercase letters to uppercase.
+local str_to_upper_ascii(s: Utf8String) -> Utf8String {
+    bs = s.bytes();
+    st = loop i {
+        initial .start = 0;
+        initial .acc: [Utf8String] = [];
+        while i < bs.len;
+        b = bs[i];
+        if b >= K[#asciiLowerA] && b <= K[#asciiLowerZ] {
+            up = b - K[#asciiCaseDelta];
+            // `b in 97..=122` implies `up in 65..=90`, proving `from_codepoint(up)` statically total.
+            ch = if up is int[65..=90] then from_codepoint(up) else "";
+            acc' = acc.push(bytes_slice_str(bs, start, i)).push(ch);
+            start' = i + 1;
+        };
+    };
+    st.acc.push(bytes_slice_str(bs, st.start, bs.len)).concat("")
+}
+
+/// Evaluates unary `A4` string primitives (`StrLower`, `StrUpper`, `StrTrim`, and Unicode normalization).
+local eval_str_unary(args: [LiveVal], remaining_mem: int, op: StrUnaryOp) -> #ok(LiveVal)
+    | #err(LiveEvalError) {
+    nm = STR_UNARY_NAME[op];
+    if args.len != 1 { #err(#runtimeError(nm ++ " expects 1 argument")) } else {
+        v = args[0];
+        match v {
+            #vAtom(_) -> #ok(v),
+            #vStr(s) -> match check_budget(s.byte_len, remaining_mem) {
+                #err(e) -> #err(e),
+                #ok -> #ok(
+                    #vStr(
+                        match op {
+                            #lower -> str_to_lower_ascii(s),
+                            #upper -> str_to_upper_ascii(s),
+                            #trim -> str_trim(s),
+                            #nfc -> s::nfc,
+                            #nfd -> s::nfd,
+                            #nfkc -> s::nfkc,
+                            #nfkd -> s::nfkd,
+                        },
+                    ),
+                ),
+            },
+            _ -> #err(#runtimeError(nm ++ " expects Utf8String")),
+        }
+    }
+}
+
+/// Checks deep structural equality of two [LiveVal]s iteratively in `O(n)` time.
+live_val_eq(a0: LiveVal, b0: LiveVal) -> bool = loop {
+    initial stk: [(LiveVal, LiveVal)] = [(a0, b0)];
+    initial .eq = true;
+    while stk.len > 0 && eq;
+    (rest, pair) = stk.pop();
+    (a, b) = pair;
+    match live_val_eq_step(a, b, rest) {
+        #none -> {
+            eq' = false;
+        },
+        next_stk -> {
+            stk' = next_stk;
+        },
+    };
+}.eq;
+
+/// Compares one `(a, b)` [LiveVal] pair, pushing child pairs onto [rest] or returning `#none` on mismatch.
+local live_val_eq_step(a: LiveVal, b: LiveVal, rest: [(LiveVal, LiveVal)]) -> [(LiveVal, LiveVal)]
+    | #none = match a {
+    #vUnit -> match b { #vUnit -> rest, _ -> #none },
+    #vBool(x) -> match b { #vBool(y) -> if x == y then rest else #none, _ -> #none },
+    #vInt(x) -> match b { #vInt(y) -> if x == y then rest else #none, _ -> #none },
+    #vRat(x) -> match b { #vRat(y) -> if rat_cmp(x, y) is #eq then rest else #none, _ -> #none },
+    #vF64(x) -> match b { #vF64(y) -> if x.bits == y.bits then rest else #none, _ -> #none },
+    #vStr(x) -> match b { #vStr(y) -> if x == y then rest else #none, _ -> #none },
+    #vBytes(xs) -> match b {
+        #vBytes(ys) -> if xs.len != ys.len { #none } else {
+            same = loop i {
+                initial .ok = true;
+                while i < xs.len && ok;
+                if xs[i] != ys[i] {
+                    ok' = false;
+                };
+            }.ok;
+            if same then rest else #none
+        },
+        _ -> #none,
+    },
+    #vTuple(xs) -> match b { #vTuple(ys) -> push_val_pairs(rest, xs, ys), _ -> #none },
+    #vAtom(xa) -> match b {
+        #vAtom(xb) -> if xa.name.raw != xb.name.raw then #none else push_val_pairs(
+            rest,
+            xa.payload,
+            xb.payload,
+        ),
+        _ -> #none,
+    },
+    #vClosure(ca) -> match b {
+        #vClosure(cb) -> if ca.body != cb.body then #none else push_val_pairs(rest, ca.env, cb.env),
+        _ -> #none,
+    },
+    #vRecord(fa) -> match b {
+        #vRecord(fb) -> if fa.len != fb.len { #none } else {
+            st = loop i {
+                initial .s = rest;
+                initial .ok = true;
+                while i < fa.len && ok;
+                ra = fa[i];
+                rb = fb[i];
+                if ra.sym_raw != rb.sym_raw {
+                    ok' = false;
+                } else {
+                    s*.push((ra.val, rb.val));
+                };
+            };
+            if st.ok then st.s else #none
+        },
+        _ -> #none,
+    },
+};
+
+/// Pushes elementwise `(xs[i], ys[i])` pairs onto [rest] when lengths match.
+local push_val_pairs(rest: [(LiveVal, LiveVal)], xs: [LiveVal], ys: [LiveVal]) -> [(LiveVal, LiveVal)]
+    | #none = if xs.len != ys.len { #none } else {
+    loop i {
+        initial .s = rest;
+        while i < xs.len && i < ys.len;
+        s*.push((xs[i], ys[i]));
+    }.s
+};

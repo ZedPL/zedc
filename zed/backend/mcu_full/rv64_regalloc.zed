@@ -1,0 +1,206 @@
+//! Pure-Zed RISC-V 64 LP64 ABI register allocation, spill/reload lowering, and 16-byte stack frame planner
+//! (`PortCaps = []`).
+//!
+//! Enforces strict RISC-V LP64 psABI invariants: 16-byte `sp` alignment on every prologue, epilogue, and call
+//! site; 8-byte aligned doubleword spill/reload slots (`sd`/`ld`); fail-closed rejection of invalid GPR
+//! indices (including reload into `x0`), misaligned stack deltas, and oversized frames.
+
+import rv64_isa.{RV64_REG, Rv64Inst, mk_rv64, ok_rv64_reg};
+
+/// Fail-closed RV64 register allocation and stack frame ABI error atoms.
+type Rv64AbiErr = #badReg | #misalignedStack | #badSpillSlot | #frameTooLarge | #badVregCount;
+
+/// Physical register or stack spill slot assignment for a virtual register.
+type Rv64Loc = #reg(int) | #spill(int);
+
+/// Planned 16-byte aligned RV64 stack frame layout for a function.
+struct Rv64FramePlan {
+    frame_bytes: int,
+    spill_base_off: int,
+    save_base_off: int,
+    saved_regs: int,
+    has_calls: bool,
+}
+
+/// Deterministic register allocation result mapping each vreg to a GPR or 8-byte stack spill slot.
+struct Rv64AllocPlan { locs: [Rv64Loc], spill_slots: int, used_callee_saved: int }
+
+/// RV64 LP64 stack alignment, slot width, register pool, and 12-bit frame-offset constants.
+local RA_K = {
+    #stackAlign -> 16,
+    #slotBytes -> 8,
+    #maxFrameBytes -> 2032,
+    #maxSpillOff -> 2040,
+    #maxSavedRegs -> 12,
+    #poolSize -> 26,
+    #callerPoolSize -> 15,
+};
+
+/// Returns the `idx`-th allocatable RV64 GPR (`0..=25`: `t0..t6`, `a0..a7`, `s1..s11`), or `-1`.
+rv64_alloc_pool_reg(idx: int) -> int = if idx == 0 { RV64_REG[#t0] } else if idx == 1 {
+    RV64_REG[#t1]
+} else if idx == 2 { RV64_REG[#t2] } else if idx == 3 { RV64_REG[#t3] } else if idx == 4 {
+    RV64_REG[#t4]
+} else if idx == 5 { RV64_REG[#t5] } else if idx == 6 { RV64_REG[#t6] } else if idx == 7 {
+    RV64_REG[#a0]
+} else if idx == 8 { RV64_REG[#a1] } else if idx == 9 { RV64_REG[#a2] } else if idx == 10 {
+    RV64_REG[#a3]
+} else if idx == 11 { RV64_REG[#a4] } else if idx == 12 { RV64_REG[#a5] } else if idx == 13 {
+    RV64_REG[#a6]
+} else if idx == 14 { RV64_REG[#a7] } else if idx == 15 { RV64_REG[#s1] } else if idx == 16 {
+    RV64_REG[#s2]
+} else if idx == 17 { RV64_REG[#s3] } else if idx == 18 { RV64_REG[#s4] } else if idx == 19 {
+    RV64_REG[#s5]
+} else if idx == 20 { RV64_REG[#s6] } else if idx == 21 { RV64_REG[#s7] } else if idx == 22 {
+    RV64_REG[#s8]
+} else if idx == 23 { RV64_REG[#s9] } else if idx == 24 { RV64_REG[#s10] } else if idx == 25 {
+    RV64_REG[#s11]
+} else { -1 };
+
+/// Returns the `idx`-th callee-saved RV64 GPR (`0..=11`: `s0..s11`), or `-1`.
+rv64_callee_saved_reg(idx: int) -> int = if idx == 0 { RV64_REG[#s0] } else if idx == 1 {
+    RV64_REG[#s1]
+} else if idx == 2 { RV64_REG[#s2] } else if idx == 3 { RV64_REG[#s3] } else if idx == 4 {
+    RV64_REG[#s4]
+} else if idx == 5 { RV64_REG[#s5] } else if idx == 6 { RV64_REG[#s6] } else if idx == 7 {
+    RV64_REG[#s7]
+} else if idx == 8 { RV64_REG[#s8] } else if idx == 9 { RV64_REG[#s9] } else if idx == 10 {
+    RV64_REG[#s10]
+} else if idx == 11 { RV64_REG[#s11] } else { -1 };
+
+/// Rounds non-negative [bytes] up to the nearest 16-byte LP64 stack boundary, rejecting `< 0`.
+rv64_align16(bytes: int) -> int | #misalignedStack = if bytes < 0 { #misalignedStack } else {
+    rem = bytes mod RA_K[#stackAlign];
+    if rem == 0 then bytes else bytes + (RA_K[#stackAlign] - rem)
+};
+
+/// Rounds non-negative [bytes] up to an 8-byte doubleword slot boundary.
+local align8(bytes: int) -> int {
+    rem = bytes mod RA_K[#slotBytes];
+    if rem == 0 then bytes else bytes + (RA_K[#slotBytes] - rem)
+}
+
+/// Validates that stack pointer adjustment [sp_delta] preserves 16-byte LP64 `sp` alignment.
+rv64_validate_sp_align(sp_delta: int) -> bool | #misalignedStack = if sp_delta mod RA_K[#stackAlign] != 0 {
+    #misalignedStack
+} else { true };
+
+/// Plans a 16-byte aligned RV64 stack frame for locals, spill slots, and callee-saved registers.
+rv64_plan_frame(local_bytes: int, spill_slots: int, saved_regs: int, has_calls: bool) -> Rv64FramePlan
+    | Rv64AbiErr = if local_bytes < 0 || spill_slots < 0 { #badSpillSlot } else if saved_regs < 0
+    || saved_regs > RA_K[#maxSavedRegs] { #badReg } else {
+    spill_base = align8(local_bytes);
+    spill_bytes = spill_slots * RA_K[#slotBytes];
+    ra_bytes = if has_calls then RA_K[#slotBytes] else 0;
+    save_bytes = ra_bytes + saved_regs * RA_K[#slotBytes];
+    raw_bytes = spill_base + spill_bytes + save_bytes;
+    match rv64_align16(raw_bytes) {
+        #misalignedStack -> #misalignedStack,
+        aligned -> if aligned > RA_K[#maxFrameBytes] { #frameTooLarge } else {
+            Rv64FramePlan(
+                frame_bytes: aligned,
+                spill_base_off: spill_base,
+                save_base_off: aligned - save_bytes,
+                saved_regs:,
+                has_calls:,
+            )
+        },
+    }
+};
+
+/// Deterministically allocates [vreg_count] virtual registers across [max_phys_regs] GPRs and spills.
+rv64_alloc_vregs(vreg_count: int, max_phys_regs: int) -> Rv64AllocPlan | Rv64AbiErr = if vreg_count < 0 {
+    #badVregCount
+} else if max_phys_regs <= 0 || max_phys_regs > RA_K[#poolSize] { #badReg } else {
+    st = loop i {
+        initial .locs: [Rv64Loc] = [];
+        initial .spills = 0;
+        initial .callee = 0;
+        while i < vreg_count;
+        if i < max_phys_regs {
+            phys = rv64_alloc_pool_reg(i);
+            locs*.push(#reg(phys));
+            if i >= RA_K[#callerPoolSize] {
+                callee' = callee + 1;
+            };
+        } else {
+            off = spills * RA_K[#slotBytes];
+            locs*.push(#spill(off));
+            spills' = spills + 1;
+        };
+    };
+    Rv64AllocPlan(locs: st.locs, spill_slots: st.spills, used_callee_saved: st.callee)
+};
+
+/// Emits a 64-bit stack spill (`sd src_reg, slot_off(sp)`) with strict register and 8-byte alignment checks.
+rv64_emit_spill(src_reg: int, slot_off: int) -> Rv64Inst | Rv64AbiErr = if !ok_rv64_reg(src_reg) {
+    #badReg
+} else if slot_off < 0 || slot_off mod RA_K[#slotBytes] != 0 || slot_off > RA_K[#maxSpillOff] {
+    #badSpillSlot
+} else { mk_rv64(#sd, 0, RV64_REG[#sp], src_reg, slot_off) };
+
+/// Emits a 64-bit stack reload (`ld dst_reg, slot_off(sp)`), rejecting `x0` and misaligned offsets.
+rv64_emit_reload(dst_reg: int, slot_off: int) -> Rv64Inst | Rv64AbiErr = if !ok_rv64_reg(dst_reg)
+    || dst_reg == RV64_REG[#zero] { #badReg } else if slot_off < 0
+    || slot_off mod RA_K[#slotBytes] != 0
+    || slot_off > RA_K[#maxSpillOff] { #badSpillSlot } else {
+    mk_rv64(#ld, dst_reg, RV64_REG[#sp], 0, slot_off)
+};
+
+/// Validates [frame] invariants prior to prologue/epilogue emission.
+local validate_frame(frame: Rv64FramePlan) -> bool | Rv64AbiErr = if frame.frame_bytes < 0
+    || frame.frame_bytes mod RA_K[#stackAlign] != 0 { #misalignedStack } else if frame.frame_bytes
+    > RA_K[#maxFrameBytes] { #frameTooLarge } else if frame.saved_regs < 0
+    || frame.saved_regs > RA_K[#maxSavedRegs] { #badReg } else if frame.save_base_off < 0
+    || frame.save_base_off mod RA_K[#slotBytes] != 0 { #badSpillSlot } else { true };
+
+/// Emits a 16-byte aligned RV64 function prologue (`addi sp`, `sd ra`, `sd s0..sK`).
+rv64_emit_prologue(frame: Rv64FramePlan) -> [Rv64Inst] | Rv64AbiErr = match validate_frame(frame) {
+    #misalignedStack -> #misalignedStack,
+    #frameTooLarge -> #frameTooLarge,
+    #badReg -> #badReg,
+    #badSpillSlot -> #badSpillSlot,
+    #badVregCount -> #badVregCount,
+    _ -> {
+        sp = RV64_REG[#sp];
+        head: [Rv64Inst] = if frame.frame_bytes > 0 { [mk_rv64(#addi, sp, sp, 0, -frame.frame_bytes)] } else {
+            []
+        };
+        with_ra = if frame.has_calls {
+            head.push(mk_rv64(#sd, 0, sp, RV64_REG[#ra], frame.save_base_off))
+        } else { head };
+        s_off0 = frame.save_base_off + (if frame.has_calls then RA_K[#slotBytes] else 0);
+        loop k {
+            initial .out = with_ra;
+            while k < frame.saved_regs;
+            reg = rv64_callee_saved_reg(k);
+            out*.push(mk_rv64(#sd, 0, sp, reg, s_off0 + k * RA_K[#slotBytes]));
+        }.out
+    },
+};
+
+/// Emits a 16-byte aligned RV64 function epilogue (`ld s0..sK`, `ld ra`, `addi sp`, `ret`).
+rv64_emit_epilogue(frame: Rv64FramePlan) -> [Rv64Inst] | Rv64AbiErr = match validate_frame(frame) {
+    #misalignedStack -> #misalignedStack,
+    #frameTooLarge -> #frameTooLarge,
+    #badReg -> #badReg,
+    #badSpillSlot -> #badSpillSlot,
+    #badVregCount -> #badVregCount,
+    _ -> {
+        sp = RV64_REG[#sp];
+        s_off0 = frame.save_base_off + (if frame.has_calls then RA_K[#slotBytes] else 0);
+        restored = loop k {
+            initial .out: [Rv64Inst] = [];
+            while k < frame.saved_regs;
+            reg = rv64_callee_saved_reg(k);
+            out*.push(mk_rv64(#ld, reg, sp, 0, s_off0 + k * RA_K[#slotBytes]));
+        }.out;
+        with_ra = if frame.has_calls {
+            restored.push(mk_rv64(#ld, RV64_REG[#ra], sp, 0, frame.save_base_off))
+        } else { restored };
+        with_sp = if frame.frame_bytes > 0 {
+            with_ra.push(mk_rv64(#addi, sp, sp, 0, frame.frame_bytes))
+        } else { with_ra };
+        with_sp.push(mk_rv64(#jalr, RV64_REG[#zero], RV64_REG[#ra], 0, 0))
+    },
+};

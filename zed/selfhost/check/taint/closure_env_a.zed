@@ -1,0 +1,434 @@
+//! Collection-HOF parameter-callback recording, transitive capturing-closure detection, slot call forwarding,
+//! and chained-return target collection (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/closure_env.rs
+
+import check.shared_s1.arr.{s1_contains_int, s1_push_unique_int};
+import check.taint.call_chains.{ParamCallChain};
+import check.taint.closure_env_map.{OuterParamFnCall, OuterParamFnCallArg, ParamFnCall};
+import check.taint.env_arena_a.{ResolvedCallArg, mapped_arg_slot_plain};
+import check.taint.field_flow.{flow_for_def_deps_in};
+import check.taint.field_flow_a.{extract_param_field_access};
+import check.taint.lattice_a.{taint_set_clean};
+import check.taint.outer_calls_a.{push_outer_param_fn_call};
+import check.taint.param_flow.{ParamFnCallArg, collection_hof_synth_args, is_collection_cb_pos};
+import check.taint.param_flow_a.{ParamFlowRef, ParamPathBind};
+import check.taint.param_mask.{
+    OuterCaptureEntry,
+    ParamMask,
+    outer_captures_empty,
+    outer_captures_join,
+    outer_captures_mask_for_owner,
+    param_mask_bits,
+    param_mask_empty,
+    param_mask_is_empty,
+    param_mask_single,
+    param_mask_union,
+};
+import check.taint.path_map_a.{PathIntEntry};
+import check.taint.sink_flow.{TaintBuilder, taint_builder_param_owner};
+import check.taint.sink_nested.{eval_expr_flow_in};
+import check.taint.sink_val.{push_param_fn_call, record_synthetic_param_fn_call, resolve_pun_def};
+import check.taint.slot_forward.{is_direct_param_def};
+import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_effective, taint_val_join};
+import intern.interner.{SymId};
+import span.types.{span_synthetic};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+
+/// Iteratively checks whether [root] or any closure returned by [root] captures [owner_nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [root]: Starting callable node index.
+/// - [owner_nid]: Captured owner node index.
+///
+/// ## Returns
+/// `true` iff [owner_nid] is captured directly or transitively.
+closure_captures_owner(b: TaintBuilder, root: int, owner_nid: int) -> bool = loop {
+    initial stack: [int] = [root];
+    initial seen: Set(int) = Set();
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, nid) = stack.pop();
+    if seen.contains(nid) {
+        stack' = rest;
+    } else {
+        seen' = seen.insert(nid);
+        ocalls: [OuterParamFnCall] = if nid >= 0 && nid < b.node_outer_param_fn_calls.len {
+            b.node_outer_param_fn_calls[nid]
+        } else { [] };
+        hit_oc = loop i {
+            initial .h = false;
+            while i < ocalls.len && !h;
+            oc = ocalls[i];
+            if oc.owner_nid == owner_nid {
+                h' = true;
+            };
+        }.h;
+        cap = if nid >= 0 && nid < b.node_captured_pmask.len { b.node_captured_pmask[nid] } else {
+            outer_captures_empty()
+        };
+        hit_cap = outer_captures_mask_for_owner(cap, owner_nid) is not #none;
+        if hit_oc || hit_cap {
+            found' = true;
+            stack' = rest;
+        } else {
+            s1 = match b.flows.fn_ret_fns.get(nid) { #notFound -> rest, fns -> push_cea_ints(rest, fns) };
+            s2 = match b.flows.fn_ret_field_fns.get(nid) {
+                #notFound -> s1,
+                ff -> loop j {
+                    initial .st = s1;
+                    while j < ff.entries.len;
+                    e = ff.entries[j];
+                    st' = push_cea_ints(st, e.vals);
+                }.st,
+            };
+            stack' = s2;
+        };
+    };
+}.found;
+
+/// Returns returned closures of [callee_nid] that directly or transitively capture [callee_nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [callee_nid]: Callee node index.
+///
+/// ## Returns
+/// Deduplicated array of capturing closure node indices.
+returns_capturing_closure(b: TaintBuilder, callee_nid: int) -> [int] {
+    fns0: [int] = b.flows.fn_ret_fns.get(callee_nid) else #notFound -> @sentinel [];
+    o1 = loop i {
+        initial .out: [int] = [];
+        while i < fns0.len;
+        r = fns0[i];
+        if closure_captures_owner(b, r, callee_nid) {
+            out' = s1_push_unique_int(out, r);
+        };
+    }.out;
+    match b.flows.fn_ret_field_fns.get(callee_nid) {
+        #notFound -> o1,
+        ff -> loop j {
+            initial .out = o1;
+            while j < ff.entries.len;
+            e = ff.entries[j];
+            out' = loop k {
+                initial .acc = out;
+                while k < e.vals.len;
+                r = e.vals[k];
+                if closure_captures_owner(b, r, callee_nid) {
+                    acc' = s1_push_unique_int(acc, r);
+                };
+            }.acc;
+        }.out,
+    }
+}
+
+/// Partitions [refs] into local accesses owned by [eff] and outer-owner accesses.
+local split_param_refs_by_owner(refs: [ParamFlowRef], eff: int) -> (
+    [(ParamMask, [SymId])],
+    [(int, int, [SymId])],
+) {
+    step = loop i {
+        initial .loc: [(ParamMask, [SymId])] = [];
+        initial .out: [(int, int, [SymId])] = [];
+        while i < refs.len;
+        r = refs[i];
+        if r.owner_nid == eff {
+            loc' = loc.push((param_mask_single(r.param_idx), r.src_path));
+        } else {
+            out' = out.push((r.owner_nid, r.param_idx, r.src_path));
+        };
+    };
+    (step.loc, step.out)
+}
+
+/// Resolves direct, mixed-branch, and outer-captured parameter callback references for one HOF arg.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [idx]: Positional index.
+/// - [arg]: Call AST argument.
+/// - [av]: Evaluated argument taint value.
+/// - [is_concrete]: `true` if concrete callbacks were already found at [idx].
+/// - [param_paths]: Local parameter-path map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(local_accesses, outer_accesses)` tuple.
+local resolve_arg_param_accesses(
+    b: TaintBuilder,
+    call_eid: ExprId,
+    idx: int,
+    arg: CallArg,
+    av: TaintVal,
+    is_concrete: bool,
+    param_paths: Map(int, ParamPathBind),
+    expr_vals: Map(int, TaintVal),
+) -> ([(ParamMask, [SymId])], [(int, int, [SymId])]) = if is_concrete
+    && param_mask_is_empty(av.param_mask)
+    && av.outer.entries.len == 0 { ([], []) } else {
+    match arg.value {
+        #none -> match resolve_pun_def(b.resolved, call_eid, idx, arg) {
+            #none -> ([], []),
+            d -> {
+                (loc0, out0) = match b.cur_eval_nid {
+                    #none -> ([], []),
+                    cur_nid -> {
+                        eff = taint_builder_param_owner(b, cur_nid);
+                        split_param_refs_by_owner(flow_for_def_deps_in(b, d, eff, #none)[0].param_refs, eff)
+                    },
+                };
+                if loc0.len > 0 || out0.len > 0 || is_concrete { (loc0, out0) } else {
+                    match param_paths.get(d.raw) {
+                        #notFound -> if !is_direct_param_def(b, d) { ([], []) } else {
+                            loc = if !param_mask_is_empty(av.param_mask) then [(av.param_mask, [])] else [];
+                            out = loop i {
+                                initial .acc: [(int, int, [SymId])] = [];
+                                while i < av.outer.entries.len;
+                                ent = av.outer.entries[i];
+                                bits = param_mask_bits(ent.mask);
+                                acc' = loop j {
+                                    initial .a = acc;
+                                    while j < bits.len;
+                                    a' = a.push((ent.owner, bits[j], []));
+                                }.a;
+                            }.acc;
+                            (loc, out)
+                        },
+                        pb -> if !param_mask_is_empty(pb.pmask) then ([(pb.pmask, pb.prefix)], []) else (
+                            [],
+                            [],
+                        ),
+                    }
+                }
+            },
+        },
+        e -> {
+            (loc0, out0) = match b.cur_eval_nid {
+                #none -> ([], []),
+                cur_nid -> {
+                    eff = taint_builder_param_owner(b, cur_nid);
+                    split_param_refs_by_owner(eval_expr_flow_in(b, e, eff).param_refs, eff)
+                },
+            };
+            if loc0.len == 0 && out0.len == 0 && !is_concrete {
+                match extract_param_field_access(b, e, param_paths, expr_vals) {
+                    #none -> ([], []),
+                    acc -> if !param_mask_is_empty(acc[0]) then ([(acc[0], acc[1])], []) else ([], []),
+                }
+            } else { (loc0, out0) }
+        },
+    }
+};
+
+/// Pushes synthetic outer-parameter callback calls discovered inside a collection HOF.
+///
+/// ## Params
+/// - [bx]: Taint builder.
+/// - [mname]: Collection method name.
+/// - [recv_val]: Receiver taint value.
+/// - [extra_val]: Extra non-callback argument taint value.
+/// - [synth]: Synthetic local call arguments.
+/// - [o_infos]: Discovered `(owner_nid, fn_param, field_path)` triples.
+///
+/// ## Returns
+/// Updated `TaintBuilder`.
+local record_collection_hof_outer_cbs(
+    bx: TaintBuilder,
+    mname: Utf8String,
+    recv_val: TaintVal,
+    extra_val: TaintVal,
+    synth: [ParamFnCallArg],
+    o_infos: [(int, int, [SymId])],
+) -> TaintBuilder = match bx.cur_eval_nid {
+    #none -> bx,
+    cur_nid -> if o_infos.len == 0 { bx } else {
+        outer_synth = loop i {
+            initial .os: [OuterParamFnCallArg] = [];
+            while i < synth.len;
+            a = synth[i];
+            ou = if (mname == "fold" || mname == "foldl" || mname == "scan") && i == 0
+                || mname == "foldr" && i == 1 { extra_val.outer } else if mname == "foldr" && i == 2 {
+                outer_captures_join(recv_val.outer, extra_val.outer)
+            } else { recv_val.outer };
+            os' = os.push(
+                OuterParamFnCallArg(label: a.label, param_mask: a.param_mask, outer: ou, taint: a.taint),
+            );
+        }.os;
+        loop j {
+            initial .cur = bx;
+            while j < o_infos.len;
+            oi = o_infos[j];
+            cur' = push_outer_param_fn_call(
+                cur,
+                cur_nid,
+                OuterParamFnCall(
+                    owner_nid: oi[0],
+                    fn_param: oi[1],
+                    field_path: oi[2],
+                    args: outer_synth,
+                    chained_args: [],
+                ),
+            );
+        }.cur
+    },
+};
+
+/// Records parameter-derived callbacks passed to collection HOFs (`map`, `fold`, `where`, ...).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [call_eid]: Call expression handle.
+/// - [mname]: Collection method name.
+/// - [recv_val]: Receiver taint value.
+/// - [args]: Method call arguments.
+/// - [arg_vals]: Evaluated argument taint values.
+/// - [concrete_cb_indices]: Indices of concrete callbacks.
+/// - [param_paths]: Local parameter-path map.
+/// - [expr_vals]: Evaluated expression taint map.
+///
+/// ## Returns
+/// `(next_b, param_cb_indices, cb_pmask)` triple.
+record_collection_hof_param_cbs(
+    b: TaintBuilder,
+    call_eid: ExprId,
+    mname: Utf8String,
+    recv_val: TaintVal,
+    args: [CallArg],
+    arg_vals: [TaintVal],
+    concrete_cb_indices: [int],
+    param_paths: Map(int, ParamPathBind),
+    expr_vals: Map(int, TaintVal),
+) -> (TaintBuilder, [int], ParamMask) {
+    last_idx = if args.len > 0 then args.len - 1 else 0;
+    scan = loop idx {
+        initial .p_idxs: [int] = [];
+        initial .p_infos: [(ParamMask, [SymId])] = [];
+        initial .o_infos: [(int, int, [SymId])] = [];
+        initial .cb_pm = param_mask_empty();
+        while idx < args.len;
+        arg = args[idx];
+        if is_collection_cb_pos(b.interner, mname, arg, idx, last_idx) {
+            av = if idx >= 0 && idx < arg_vals.len { arg_vals[idx] } else { taint_val_clean() };
+            is_conc = s1_contains_int(concrete_cb_indices, idx);
+            (la, oa) = resolve_arg_param_accesses(b, call_eid, idx, arg, av, is_conc, param_paths, expr_vals);
+            if la.len > 0 || oa.len > 0 {
+                p_idxs' = p_idxs.push(idx);
+                cb_pm' = loop i {
+                    initial .pm = cb_pm;
+                    while i < la.len;
+                    pm' = param_mask_union(pm, la[i][0]);
+                }.pm;
+                p_infos' = push_cea_pinfos(p_infos, la);
+                o_infos' = push_cea_oinfos(o_infos, oa);
+            };
+        };
+    };
+    b1 = if b.record_flows && (scan.p_infos.len > 0 || scan.o_infos.len > 0) {
+        extra_val = loop i {
+            initial .ev = taint_val_clean();
+            while i < arg_vals.len;
+            if !s1_contains_int(concrete_cb_indices, i) && !s1_contains_int(scan.p_idxs, i) {
+                ev' = taint_val_join(ev, arg_vals[i]);
+            };
+        }.ev;
+        synth = collection_hof_synth_args(mname, recv_val, extra_val);
+        bx = loop i {
+            initial .cur = b;
+            while i < scan.p_infos.len;
+            pair = scan.p_infos[i];
+            cur' = record_synthetic_param_fn_call(cur, pair[0], pair[1], synth);
+        }.cur;
+        record_collection_hof_outer_cbs(bx, mname, recv_val, extra_val, synth, scan.o_infos)
+    } else { b };
+    (b1, scan.p_idxs, scan.cb_pm)
+}
+
+/// Forwards a `ParamCallChain` slot invocation onto `b.cur_eval_nid`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [chain]: Recorded call chain on the slot.
+/// - [resolved_args]: First call step arguments.
+/// - [remaining_chain]: Chained follow-up steps.
+///
+/// ## Returns
+/// Updated `TaintBuilder`.
+forward_call_chain_slot(
+    b: TaintBuilder,
+    chain: ParamCallChain,
+    resolved_args: [ResolvedCallArg],
+    remaining_chain: [[ResolvedCallArg]],
+) -> TaintBuilder = match b.cur_eval_nid {
+    #none -> b,
+    cur_nid -> {
+        to_pa = (r: ResolvedCallArg) -> ParamFnCallArg(
+            label: #none,
+            param_mask: r.slot.val.param_mask,
+            taint: taint_val_effective(r.slot.val),
+        );
+        first: [ParamFnCallArg] = if chain.prior_steps.len > 0 then chain.prior_steps[0] else [];
+        c0: [[ParamFnCallArg]] = if chain.prior_steps.len > 1 then chain.prior_steps.slice(
+            1,
+            chain.prior_steps.len,
+        ) else [];
+        r0 = loop i {
+            initial .pa: [ParamFnCallArg] = [];
+            while i < resolved_args.len;
+            pa' = pa.push(to_pa(resolved_args[i]));
+        }.pa;
+        chained = loop j {
+            initial .ch = c0.push(r0);
+            while j < remaining_chain.len;
+            st: [ResolvedCallArg] = remaining_chain[j];
+            ps = loop k {
+                initial .pa: [ParamFnCallArg] = [];
+                while k < st.len;
+                pa' = pa.push(to_pa(st[k]));
+            }.pa;
+            ch' = ch.push(ps);
+        }.ch;
+        bits = param_mask_bits(chain.fn_param_mask);
+        loop i {
+            initial .cur = b;
+            while i < bits.len;
+            fn_param = bits[i];
+            cur' = push_param_fn_call(
+                cur,
+                cur_nid,
+                ParamFnCall(fn_param:, field_path: chain.field_path, args: first, chained_args: chained),
+            );
+        }.cur
+    },
+};
+
+/// Appends all integers in [items] onto [dst] in-place (`RC=1`).
+local push_cea_ints(dst: [int], items: [int]) -> [int] = loop i {
+    initial .acc = dst;
+    while i < items.len;
+    acc' = acc.push(items[i]);
+}.acc;
+
+/// Appends all parameter-access pairs in [items] onto [dst] in-place (`RC=1`).
+local push_cea_pinfos(dst: [(ParamMask, [SymId])], items: [(ParamMask, [SymId])]) -> [(
+    ParamMask,
+    [SymId],
+)] = loop i {
+    initial .acc = dst;
+    while i < items.len;
+    acc' = acc.push(items[i]);
+}.acc;
+
+/// Appends all outer-access triples in [items] onto [dst] in-place (`RC=1`).
+local push_cea_oinfos(dst: [(int, int, [SymId])], items: [(int, int, [SymId])]) -> [(
+    int,
+    int,
+    [SymId],
+)] = loop i {
+    initial .acc = dst;
+    while i < items.len;
+    acc' = acc.push(items[i]);
+}.acc;

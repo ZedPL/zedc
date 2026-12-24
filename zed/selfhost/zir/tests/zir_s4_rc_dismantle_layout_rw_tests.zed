@@ -1,0 +1,283 @@
+//! Unit tests for `zir.rc_dismantle_layout_rw`.
+//!
+//! Exercises `resolve_region_ownership_layouts` (cache hits, multi-hop `#recordWith` chains, ineligible
+//! 0-slot roots, dead ends, cycles, negative IDs), `rw_index_build` (region results, child captures, bad
+//! spans, duplicate/blocked bases, negative/empty inputs), and `rw_index_trace_refill_mask` (multi-hop
+//! chains, memo hits, invalid successor fields, cycles, non-records, `#none` field names, and `u32_max`
+//! layout-ID cap).
+
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{id_span_empty, id_span_new};
+import zir.rc_dismantle_layout.{
+    AggregateOwnershipLayout,
+    FieldSlotInfo,
+    aggregate_layout_empty,
+    compute_ownership_layout,
+};
+import zir.rc_dismantle_layout_rw.{
+    NextWithUse,
+    RecordWithRefillIndex,
+    resolve_region_ownership_layouts,
+    rw_index_build,
+    rw_index_trace_refill_mask,
+};
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+import zir.rc_liveness.tree.{region_tree_build};
+
+/// Builds a fallback empty `ModuleLiveness` when `analyze_liveness` fails on synthetic malformed modules.
+local fallback_liveness(m: ZirModule) -> ModuleLiveness = analyze_liveness(m)
+    else #err(_) -> @sentinel ModuleLiveness(
+        regions: [],
+        regions_present: [],
+        last_use: [],
+        region_postorder: [],
+        region_owner: [],
+        tree: region_tree_build(m, [], [], []),
+    );
+
+/// Verifies `resolve_region_ownership_layouts` with direct layouts, 0-slot rejection, `#recordWith` chains,
+/// memo cache hits, dead ends, cycles, and negative IDs.
+test_resolve_region_ownership_layouts() -> bool {
+    sp = span_synthetic();
+    s1 = sym_id(1);
+    rec_ty: ZirType = #record([ZirRecordField(field: s1, ty: #str)]);
+    zero_ty: ZirType = #record([ZirRecordField(field: s1, ty: #bool)]);
+    // Values: v0: eligible record param v1: 0-slot record param (ineligible) v2: unknown `#recordWith`
+    // base=v0 (n0) v3: unknown `#recordWith` base=v2 (n1) -> resolves via chain then populates cache for v2,
+    // v3 v4: unknown `#recordWith` base=v3 (n2) -> hits cache immediately on v3! v5: unknown param (dead end,
+    // base=-1) v6, v7: `#recordWith` cycle (`n3: base=v7`, `n4: base=v6`) -> hits `p1.len <= max_steps` bound
+    // v8: OOB value -> `zir_edge_fact` returns `#none`
+    vp = [0, 2, 3, 7, 6];
+    n0 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(0, 1), outputs: id_span_empty());
+    n1 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(1, 1), outputs: id_span_empty());
+    n2 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(2, 1), outputs: id_span_empty());
+    n3 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(3, 1), outputs: id_span_empty());
+    n4 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(4, 1), outputs: id_span_empty());
+    vals = [
+        ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+        ValueDef(region: 0, origin: #regionParam(0, 1), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+        ValueDef(region: 0, origin: #regionParam(0, 2), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(4, 0), name: #none),
+    ];
+    unk = edge_fact_typed(#unknown);
+    m = zir_module_new() with {
+        regions = [Region(kind: #function, params: [0, 1, 5], nodes: [0, 1, 2, 3, 4], results: [])],
+        nodes = [n0, n1, n2, n3, n4],
+        node_spans = [sp, sp, sp, sp, sp],
+        values = vals,
+        edge_facts = [edge_fact_typed(rec_ty), edge_fact_typed(zero_ty), unk, unk, unk, unk, unk, unk],
+        value_pool = vp,
+    };
+    res = resolve_region_ownership_layouts(m, [-1, 0, 1, 3, 4, 2, 5, 6, 99]);
+    // Eligible values: 0, 3, 4, 2 (in input order).
+    res.len == 4
+        && res[0].value == 0
+        && res[1].value == 3
+        && res[2].value == 4
+        && res[3].value == 2
+        && res[2].layout.ownership_slots == 1
+} test { test_resolve_region_ownership_layouts() -> true }
+
+/// Verifies `rw_index_build` across valid chains, child-region captures, duplicate uses, region results,
+/// non-`#recordWith` nodes, and malformed spans/OOB indices.
+test_rw_index_build_all_paths() -> bool {
+    sp = span_synthetic();
+    s1 = sym_id(1);
+    s2 = sym_id(2);
+    rec_ty: ZirType = #record([ZirRecordField(field: s1, ty: #str), ZirRecordField(field: s2, ty: #bytes)]);
+    // Build a valid 2-region module (r0 function + r1 gammaBranch capturing v0) to exercise liveness
+    // captures. v0: param (captured by gamma branch r1 -> blocked!) v1: param (base of single recordWith n1
+    // -> `#singleWith(1, s1)`) v2: param (rhs of n1 -> blocked; also base of n2 -> blocked!) v3: param (base
+    // of two recordWiths n3, n4 -> upgraded to blocked!) v4: param (returned twice in r0.results -> exercises
+    // `has == true` in `mark_blocked`) v5: output of n1 v6: bool predicate for gamma n0
+    vp = [6, 1, 2, 5, 2, 3, 3, 0];
+    // n0: gamma(br=[1]), in=[v6], out=[]
+    n0 = Node(
+        region: 0,
+        kind: #gamma(id_span_new(0, 1)),
+        inputs: id_span_new(0, 1),
+        outputs: id_span_empty(),
+    );
+    // n1: recordWith(s1), in=[v1, v2], out=[v5]
+    n1 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(1, 2), outputs: id_span_new(3, 1));
+    // n2: recordWith(s2), in=[v2], out=[]
+    n2 = Node(region: 0, kind: #prim(#recordWith(s2)), inputs: id_span_new(4, 1), outputs: id_span_empty());
+    // n3: recordWith(s1), in=[v3], out=[]
+    n3 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(5, 1), outputs: id_span_empty());
+    // n4: recordWith(s2), in=[v3], out=[]
+    n4 = Node(region: 0, kind: #prim(#recordWith(s2)), inputs: id_span_new(6, 1), outputs: id_span_empty());
+    // n5 in r1: prim(#recordGet(s1)), in=[v0] (captures outer v0)
+    n5 = Node(region: 1, kind: #prim(#recordGet(s1)), inputs: id_span_new(7, 1), outputs: id_span_empty());
+    r0 = Region(kind: #function, params: [0, 1, 2, 3, 4, 6], nodes: [0, 1, 2, 3, 4], results: [4, 4]);
+    r1 = Region(kind: #gammaBranch, params: [], nodes: [5], results: []);
+    rf = edge_fact_typed(rec_ty);
+    m = zir_module_new() with {
+        regions = [r0, r1],
+        nodes = [n0, n1, n2, n3, n4, n5],
+        node_spans = [sp, sp, sp, sp, sp, sp],
+        values = [
+            ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 1), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 2), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 3), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 4), name: #none),
+            ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+            ValueDef(region: 0, origin: #regionParam(0, 5), name: #none),
+        ],
+        edge_facts = [rf, rf, rf, rf, rf, rf, edge_fact_typed(#bool)],
+        funcs = [FuncDef(name: sym_id(9), body: 0, exported: true, span: sp)],
+        value_pool = vp,
+        region_pool = [1],
+    };
+    lv = fallback_liveness(m);
+    idx = rw_index_build(m, lv, 0, [0, 1, 2, 3, 4, -1, 99]);
+    // Verify classifications.
+    ok_v0 = match idx.uses.get(0) { #blocked -> true, _ -> false };
+    ok_v1 = match idx.uses.get(1) { #singleWith(1, _) -> true, _ -> false };
+    ok_v2 = match idx.uses.get(2) { #blocked -> true, _ -> false };
+    ok_v3 = match idx.uses.get(3) { #blocked -> true, _ -> false };
+    ok_v4 = match idx.uses.get(4) { #blocked -> true, _ -> false };
+    // Malformed module exercising OOB `rid`, negative result, empty `#recordWith` inputs, negative base, bad
+    // inputs span, and bad gamma child-region span (`collect_child_regions` `#err`).
+    n_bad_gamma = Node(
+        region: 0,
+        kind: #gamma(id_span_new(99, 2)),
+        inputs: id_span_new(99, 1),
+        outputs: id_span_empty(),
+    );
+    n_rw_empty = Node(
+        region: 0,
+        kind: #prim(#recordWith(s1)),
+        inputs: id_span_empty(),
+        outputs: id_span_empty(),
+    );
+    n_rw_neg = Node(
+        region: 0,
+        kind: #prim(#recordWith(s1)),
+        inputs: id_span_new(0, 1),
+        outputs: id_span_empty(),
+    );
+    m_mal = zir_module_new() with {
+        regions = [Region(kind: #function, params: [], nodes: [0, 1, 2], results: [-1])],
+        nodes = [n_bad_gamma, n_rw_empty, n_rw_neg],
+        node_spans = [sp, sp, sp],
+        value_pool = [-1],
+    };
+    idx_oob = rw_index_build(m_mal, lv, -1, []);
+    idx_oob2 = rw_index_build(m_mal, lv, 99, []);
+    idx_mal = rw_index_build(m_mal, lv, 0, [0, 1, 2]);
+    ok_v0
+        && ok_v1
+        && ok_v2
+        && ok_v3
+        && ok_v4
+        && idx_oob.use_count == 0
+        && idx_oob2.use_count == 0
+        && idx_mal.use_count == 0
+} test { test_rw_index_build_all_paths() -> true }
+
+/// Verifies `rw_index_trace_refill_mask` across multi-hop chains, memo cache hits, invalid successor field
+/// propagation, non-record / unknown first field, missing outputs, cycles, `#none` field names, and `u32`
+/// cap.
+test_rw_index_trace_refill_mask() -> bool {
+    sp = span_synthetic();
+    s1 = sym_id(1);
+    s2 = sym_id(2);
+    s3 = sym_id(3);
+    s_bad = sym_id(99);
+    rec_ty: ZirType = #record(
+        [
+            ZirRecordField(field: s1, ty: #str),
+            ZirRecordField(field: s2, ty: #bytes),
+            ZirRecordField(field: s3, ty: #array(#int)),
+        ],
+    );
+    lay = match compute_ownership_layout(rec_ty) { #some(l) -> l, #none -> aggregate_layout_empty() };
+    tup_lay = match compute_ownership_layout(#tuple([#str])) {
+        #some(l) -> l,
+        #none -> aggregate_layout_empty(),
+    };
+    // Chain 1 (valid 3 hops): v0 -> n0(s1)->v1 -> n1(s2)->v2 -> n2(s3)->v3 (v3 returned/blocked) Chain 2
+    // (invalid tail after 2 hops): v4 -> n3(s1)->v5 -> n4(s2)->v6 -> n5(s_bad)->v7 Chain 3 (0 outputs):
+    // n6(s1) with empty outputs Chain 4 (bad output span): n7(s1) with OOB output span Chain 5 (cycle):
+    // n8(s1)->v8 -> n9(s2)->v9 -> n8
+    vp = [0, 1, 1, 2, 2, 3, 4, 5, 5, 6, 6, 7, 9, 8, 8, 9];
+    n0 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(0, 1), outputs: id_span_new(1, 1));
+    n1 = Node(region: 0, kind: #prim(#recordWith(s2)), inputs: id_span_new(2, 1), outputs: id_span_new(3, 1));
+    n2 = Node(region: 0, kind: #prim(#recordWith(s3)), inputs: id_span_new(4, 1), outputs: id_span_new(5, 1));
+    n3 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_new(6, 1), outputs: id_span_new(7, 1));
+    n4 = Node(region: 0, kind: #prim(#recordWith(s2)), inputs: id_span_new(8, 1), outputs: id_span_new(9, 1));
+    n5 = Node(
+        region: 0,
+        kind: #prim(#recordWith(s_bad)),
+        inputs: id_span_new(10, 1),
+        outputs: id_span_new(11, 1),
+    );
+    n6 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_empty(), outputs: id_span_empty());
+    n7 = Node(region: 0, kind: #prim(#recordWith(s1)), inputs: id_span_empty(), outputs: id_span_new(99, 1));
+    n8 = Node(
+        region: 0,
+        kind: #prim(#recordWith(s1)),
+        inputs: id_span_new(12, 1),
+        outputs: id_span_new(13, 1),
+    );
+    n9 = Node(
+        region: 0,
+        kind: #prim(#recordWith(s2)),
+        inputs: id_span_new(14, 1),
+        outputs: id_span_new(15, 1),
+    );
+    r0 = Region(kind: #function, params: [0, 4], nodes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], results: [3]);
+    m = zir_module_new() with {
+        regions = [r0],
+        nodes = [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9],
+        node_spans = [sp, sp, sp, sp, sp, sp, sp, sp, sp, sp],
+        value_pool = vp,
+    };
+    lv = fallback_liveness(m);
+    idx0 = rw_index_build(m, lv, 0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    // 1. Non-record layout and unknown first field return `#none`.
+    (idx1, m_tup) = rw_index_trace_refill_mask(idx0, m, tup_lay, 0, s1);
+    (idx2, m_bad1) = rw_index_trace_refill_mask(idx1, m, lay, 0, s_bad);
+    // 2. Valid 3-hop chain from n0 (mask 1|2|4 = 7), then memoized hit from n1 (mask 2|4 = 6) and n0 again!
+    (idx3, m_c1) = rw_index_trace_refill_mask(idx2, m, lay, 0, s1);
+    (idx4, m_c1_mid) = rw_index_trace_refill_mask(idx3, m, lay, 1, s2);
+    (idx5, m_c1_again) = rw_index_trace_refill_mask(idx4, m, lay, 0, s1);
+    // 3. Invalid tail chain from n3 propagates `#none` along path `[n3, n4]`.
+    (idx6, m_c2) = rw_index_trace_refill_mask(idx5, m, lay, 3, s1);
+    // 4. 0-output n6 and bad-output-span n7 return `#some(1)` (only first hop).
+    (idx7, m_n6) = rw_index_trace_refill_mask(idx6, m, lay, 6, s1);
+    (idx8, m_n7) = rw_index_trace_refill_mask(idx7, m, lay, 7, s1);
+    // 5. Cycle n8 -> n9 -> n8 terminates via `path.len < max_hops` and returns `#some(3)`.
+    (idx9, m_cyc) = rw_index_trace_refill_mask(idx8, m, lay, 8, s1);
+    // 6. Custom layout with `#none` field_name and `next_layout_id > u32_max()` exercises both intern
+    //    branches.
+    weird_lay = AggregateOwnershipLayout(
+        ownership_slots: 1,
+        full_mask: 1,
+        is_record: true,
+        fields: [
+            FieldSlotInfo(field_index: 0, field_name: #none, slot_offset: 0, slot_count: 0, mask: 0),
+            FieldSlotInfo(field_index: 1, field_name: #some(s1), slot_offset: 0, slot_count: 1, mask: 1),
+        ],
+    );
+    idx_cap = idx9 with { next_layout_id = 4294967296 };
+    (_idx10, m_cap) = rw_index_trace_refill_mask(idx_cap, m, weird_lay, 6, s1);
+    m_tup is #none
+        && m_bad1 is #none
+        && match m_c1 { #some(7) -> true, _ -> false }
+        && match m_c1_mid { #some(6) -> true, _ -> false }
+        && match m_c1_again { #some(7) -> true, _ -> false }
+        && m_c2 is #none
+        && match m_n6 { #some(1) -> true, _ -> false }
+        && match m_n7 { #some(1) -> true, _ -> false }
+        && match m_cyc { #some(3) -> true, _ -> false }
+        && match m_cap { #some(1) -> true, _ -> false }
+} test { test_rw_index_trace_refill_mask() -> true }

@@ -1,0 +1,293 @@
+//! Shared data types, O(V + E) use-def index, purity, and escape checks for multi-consumer carrier fan-out
+//! fusion (`zed/selfhost/opt/carrier_fuse/fanout_types.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/fanout.rs (types and use-def/purity helpers).
+
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+};
+import zir.arr.{contains_int, get_int};
+import zir.attached_plans.{collect_metadata_value_deps};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+/// Sentinel index for absent node, region, value, or slot entries.
+NO_IDX = -1;
+
+/// Supported sequential carrier kinds eligible for multi-consumer fan-out deforestation.
+type CarrierKind = #bytes | #utf8String | #array | #seq;
+
+/// Reason a candidate carrier fan-out site was skipped without fusion.
+type SkipReason = #escapesRegion | #escapesUse | #utf8BoundaryUnsafe | #impureBody;
+
+/// Result of non-escaping carrier verification.
+type EscapeVerdict = #nonEscaping | #escapes(SkipReason);
+
+/// Witness certificate recorded for each fused producer-consumer carrier stream.
+struct FusedStreamCert {
+    func: FuncId,
+    carrier: CarrierKind,
+    producer_node: NodeId,
+    consumer_node: NodeId,
+    eliminated_bytes_est: int,
+}
+
+/// Summary report accumulated across carrier fan-out fusion passes.
+struct CarrierFuseReport {
+    fused_streams: int,
+    algebraic_rewrites: int,
+    hoisted_allocations: int,
+    certs: [FusedStreamCert],
+    skipped: [(FuncId, SkipReason)],
+}
+
+/// Single value use site recording the consuming node and its operand slot.
+struct ValueUse { node: NodeId, input_idx: int }
+
+/// Matched unguarded producer `#theta` loop emitting a sequential carrier.
+struct ProducerInfo {
+    theta_node: NodeId,
+    body: RegionId,
+    carrier: CarrierKind,
+    n_val: ValueId,
+    iv_slot: int,
+    iv_param: ValueId,
+    carrier_slot: int,
+    carrier_param: ValueId,
+    carrier_out: ValueId,
+    elem_val: ValueId,
+}
+
+/// Matched consumer `#theta` loop reading elements from the produced carrier.
+struct ConsumerInfo {
+    theta_node: NodeId,
+    body: RegionId,
+    iv_slot: int,
+    iv_param: ValueId,
+    carrier_slot: int,
+    carrier_param: ValueId,
+    get_node: NodeId,
+    get_op: PrimOp,
+    get_out: ValueId,
+    acc_slots: [int],
+}
+
+/// Function-scoped `O(|func|)` use-def index over a root region subtree (`051c050dc`).
+struct UseDefIndex {
+    uses: int ->? [ValueUse],
+    def_node: int ->? NodeId,
+    region_results: int ->? bool,
+    vlen: int,
+}
+
+/// Returns an empty [CarrierFuseReport] with zero fused streams and no skipped sites.
+empty_carrier_report() -> CarrierFuseReport {
+    CarrierFuseReport(fused_streams: 0, algebraic_rewrites: 0, hoisted_allocations: 0, certs: [], skipped: [])
+}
+
+/// Returns `true` iff dead carrier-node pruning is permitted (`7e06656d3`: never prune when zero rewrites
+/// fired so unchanged functions preserve their ZIR module digest).
+should_prune_dead_carrier_nodes(prev_certs: int, report: CarrierFuseReport) -> bool {
+    report.certs.len > prev_certs
+}
+
+/// Collects all module-level metadata `ValueId` references once per `fuse_carriers` pass (`051c050dc`).
+collect_module_meta_refs(m: ZirModule) -> int ->? bool {
+    deps = collect_metadata_value_deps(m);
+    m1 = loop i {
+        initial .acc: int ->? bool = Map();
+        while i < deps.len;
+        acc*.set(deps[i], true);
+    }.acc;
+    m2 = loop i {
+        initial .acc = m1;
+        while i < m.ddg_ranks.len;
+        acc' = match m.ddg_ranks[i].source { #none -> acc, #some(v) -> acc.set(v, true) };
+    }.acc;
+    loop i {
+        initial .acc = m2;
+        while i < m.par_fork_plans.len;
+        acc' = match m.par_fork_plans[i].guard { #none -> acc, #some(v) -> acc.set(v, true) };
+    }.acc
+}
+
+/// Builds an `O(|func|)` [UseDefIndex] over [root_region] reusing precomputed [meta_refs] (`051c050dc`).
+build_use_def_index_with_meta(m: ZirModule, root_region: RegionId, meta_refs: int ->? bool) -> UseDefIndex {
+    regs = collect_subtree_regions(m, root_region);
+    empty_uses: int ->? [ValueUse] = Map();
+    empty_defs: int ->? NodeId = Map();
+    empty_res: int ->? bool = Map();
+    st = loop r_i {
+        initial .uses = empty_uses;
+        initial .def_node = empty_defs;
+        initial .region_results = empty_res;
+        initial .def_keys: [ValueId] = [];
+        while r_i < regs.len;
+        rid = get_int(regs, r_i, NO_IDX);
+        reg = get_region_at(m, rid);
+        region_results' = loop res_i {
+            initial .rr = region_results;
+            while res_i < reg.results.len;
+            rr*.set(get_int(reg.results, res_i, NO_IDX), true);
+        }.rr;
+        node_st = loop n_i {
+            initial .u = uses;
+            initial .d = def_node;
+            initial .dk = def_keys;
+            while n_i < reg.nodes.len;
+            nid = get_int(reg.nodes, n_i, NO_IDX);
+            ins = node_ins(m, nid);
+            u' = loop in_i {
+                initial .u2 = u;
+                while in_i < ins.len;
+                v = get_int(ins, in_i, NO_IDX);
+                prev: [ValueUse] = u2.get(v) else #notFound -> @sentinel [];
+                u2*.set(v, prev.push(ValueUse(node: nid, input_idx: in_i)));
+            }.u2;
+            outs = node_outs(m, nid);
+            d_step = loop out_i {
+                initial .d2 = d;
+                initial .dk2 = dk;
+                while out_i < outs.len;
+                ov = get_int(outs, out_i, NO_IDX);
+                d2*.set(ov, nid);
+                dk2*.push(ov);
+            };
+            d' = d_step.d2;
+            dk' = d_step.dk2;
+        };
+        uses' = node_st.u;
+        def_node' = node_st.d;
+        def_keys' = node_st.dk;
+    };
+    rr_final = loop i {
+        initial .rr = st.region_results;
+        while i < st.def_keys.len;
+        v = st.def_keys[i];
+        if meta_refs.contains(v) {
+            rr*.set(v, true);
+        };
+    }.rr;
+    UseDefIndex(uses: st.uses, def_node: st.def_node, region_results: rr_final, vlen: m.values.len)
+}
+
+/// Builds a function-wide [UseDefIndex] covering all regions reachable from [root_region].
+build_use_def_index(m: ZirModule, root_region: RegionId) -> UseDefIndex {
+    build_use_def_index_with_meta(m, root_region, collect_module_meta_refs(m))
+}
+
+/// Returns all recorded [ValueUse] sites for [v] in [idx].
+uses_of(idx: UseDefIndex, v: ValueId) -> [ValueUse] {
+    idx.uses.get(v) else #notFound -> @sentinel []
+}
+
+/// Returns the defining `NodeId` of [v] in [idx], or `NO_IDX` if [v] is a region parameter.
+def_of(idx: UseDefIndex, v: ValueId) -> NodeId {
+    idx.def_node.get(v) else #notFound -> @sentinel NO_IDX
+}
+
+/// Returns `true` when [v] appears in any region's result list or metadata refs in [idx], or is OOB.
+is_region_result(idx: UseDefIndex, v: ValueId) -> bool {
+    v >= idx.vlen || (idx.region_results.get(v) else #notFound -> @sentinel false)
+}
+
+/// Returns `#some(kind)` when [nid] is within bounds of [m], else `#none`.
+node_kind_opt(m: ZirModule, nid: NodeId) -> #none | #some(NodeKind) {
+    if nid < 0 || nid >= m.nodes.len { #none } else { #some(m.nodes[nid].kind) }
+}
+
+/// Returns the first output `ValueId` of [nid] in [m], or `NO_IDX` when absent.
+node_out0(m: ZirModule, nid: NodeId) -> ValueId {
+    outs = node_outs(m, nid);
+    if outs.len > 0 { outs[0] } else { NO_IDX }
+}
+
+/// Extracts an integer constant from [v] when defined by `#constVal(#int(k))`.
+const_int_of(m: ZirModule, idx: UseDefIndex, v: ValueId) -> #none | #some(int) {
+    dn = def_of(idx, v);
+    if dn == NO_IDX { #none } else {
+        match node_kind_opt(m, dn) {
+            #some(#constVal(cid)) -> match zir_const_val(m, cid) { #some(#int(k)) -> #some(k), _ -> #none },
+            _ -> #none,
+        }
+    }
+}
+
+/// Returns `true` when [rid] and all nested regions up to depth 16 contain only pure nodes.
+is_pure_region(m: ZirModule, rid: RegionId) -> bool {
+    is_pure_region_fuel(m, rid, 16)
+}
+
+/// Fuel-bounded purity verifier for [rid] rejecting `#portCall`, `#elseHandle`, `#apply`, and impure
+/// primitives.
+local is_pure_region_fuel(m: ZirModule, rid: RegionId, fuel: int[0..=16]) -> bool {
+    if fuel == 0 || rid < 0 || rid >= m.regions.len { false } else {
+        reg = get_region_at(m, rid);
+        loop i {
+            initial .pure = true;
+            while i < reg.nodes.len && pure;
+            nid = get_int(reg.nodes, i, NO_IDX);
+            nd = get_node_at(m, nid);
+            pure' = match nd.kind {
+                #constVal(_) -> true,
+                #prim(op) -> is_pure_prim(op),
+                #theta(body) -> is_pure_region_fuel(m, body, fuel - 1),
+                #gamma(brs) -> are_branches_pure(m, brs, fuel - 1),
+                #lambda(_, _, _) -> true,
+                _ -> false,
+            };
+        }.pure
+    }
+}
+
+/// Checks purity across all branch regions stored in [brs].
+local are_branches_pure(m: ZirModule, brs: IdSpan, fuel: int[0..=16]) -> bool {
+    bs = region_pool_list(m, brs);
+    loop i {
+        initial .ok = true;
+        while i < bs.len && ok;
+        ok' = is_pure_region_fuel(m, get_int(bs, i, NO_IDX), fuel);
+    }.ok
+}
+
+/// Returns `true` when primitive [op] is side-effect free and trap-free under guarded execution.
+local is_pure_prim(op: PrimOp) -> bool {
+    match op { #div -> false, #mod -> false, _ -> true }
+}
+
+/// Verifies that [carrier_val] never escapes as a region result and is used only by nodes listed in
+/// [allowed_uses].
+check_non_escaping(idx: UseDefIndex, carrier_val: ValueId, allowed_uses: [NodeId]) -> EscapeVerdict {
+    if is_region_result(idx, carrier_val) { #escapes(#escapesRegion) } else {
+        us = uses_of(idx, carrier_val);
+        loop i {
+            initial .verdict: EscapeVerdict = #nonEscaping;
+            while i < us.len;
+            if !contains_int(allowed_uses, us[i].node) {
+                verdict' = #escapes(#escapesUse);
+            };
+        }.verdict
+    }
+}
+
+/// Appends a skipped-site record `(func, reason)` to [report].
+record_skip(report: CarrierFuseReport, func: FuncId, reason: SkipReason) -> CarrierFuseReport {
+    report with { skipped = report.skipped.push((func, reason)) }
+}
+
+/// Returns the first index of [target] in [xs], or `NO_IDX` when absent.
+find_val_index(xs: [int], target: int) -> int {
+    loop i {
+        initial .found = NO_IDX;
+        while i < xs.len && found == NO_IDX;
+        if xs[i] == target {
+            found' = i;
+        };
+    }.found
+}

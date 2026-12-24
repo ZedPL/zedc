@@ -1,0 +1,428 @@
+//! Zero-trip guarded multi-consumer carrier fan-out matcher and driver
+//! (`zed/selfhost/opt/carrier_fuse/fanout_guarded.zed`, `PortCaps = []`).
+//!
+//! Matches `gamma(n > 0, empty_carrier, theta_producer)` feeding `k >= 2` guarded consumer
+//! `gamma(cond, zero_acc, theta_consumer)` loops and delegates emission to
+//! `fanout_guarded_emit.emit_fused_guarded_fanout`.
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/fanout_guarded.rs.
+
+import opt.carrier_fuse.fanout_guarded_emit.{emit_fused_guarded_fanout};
+import opt.carrier_fuse.fanout_guarded_types.{
+    GuardedCons,
+    GuardedProd,
+    LiveAcc,
+    gamma_forwarded_inputs,
+    match_body_carrier_get,
+    resolve_branch_val,
+};
+import opt.carrier_fuse.fanout_match.{
+    is_empty_carrier,
+    is_valid_carrier_len,
+    match_carrier_append,
+    match_counted_iv,
+};
+import opt.carrier_fuse.fanout_types.{
+    CarrierFuseReport,
+    CarrierKind,
+    NO_IDX,
+    UseDefIndex,
+    check_non_escaping,
+    def_of,
+    find_val_index,
+    is_pure_region,
+    node_kind_opt,
+    record_skip,
+    uses_of,
+};
+import opt.cross_fn_fuse_ir.ir_util.{get_region_at, node_ins, node_outs, region_pool_list};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Matched guarded consumer group plus any carrier-length read nodes.
+struct GuardedConsGroup { consumers: [GuardedCons], len_nodes: [NodeId] }
+
+/// Attempts zero-trip guarded multi-consumer fan-out fusion on outer `#gamma` [outer_gamma] inside
+/// [root_region].
+///
+/// Returns `(m1, seen_thetas1, report1, fused)` with all fused producer/consumer `#theta` IDs added to
+/// [seen_thetas].
+try_fuse_guarded_fanout(
+    m: ZirModule,
+    idx: UseDefIndex,
+    func: FuncId,
+    root_region: RegionId,
+    outer_gamma: NodeId,
+    seen_thetas: [NodeId],
+    report: CarrierFuseReport,
+) -> (ZirModule, [NodeId], CarrierFuseReport, bool) {
+    match match_guarded_producer(m, idx, outer_gamma) {
+        #none -> (m, seen_thetas, report, false),
+        #some(prod) -> if contains_int(seen_thetas, prod.theta_node) {
+            (m, seen_thetas, report, false)
+        } else {
+            (matched, r1) = match_guarded_consumers(m, idx, func, root_region, prod, report);
+            match matched {
+                #none -> (m, seen_thetas, r1, false),
+                #some(grp) -> {
+                    seen1 = record_seen_thetas(seen_thetas, prod.theta_node, grp.consumers);
+                    (m1, r2) = emit_fused_guarded_fanout(
+                        m,
+                        root_region,
+                        func,
+                        prod,
+                        prod.carrier,
+                        grp.consumers,
+                        grp.len_nodes,
+                        r1,
+                    );
+                    (m1, seen1, r2, true)
+                },
+            }
+        },
+    }
+}
+
+/// Appends [prod_theta] and every consumer `#theta` ID to [seen_thetas].
+local record_seen_thetas(seen_thetas: [NodeId], prod_theta: NodeId, consumers: [GuardedCons]) -> [NodeId] {
+    s0 = seen_thetas.push(prod_theta);
+    loop i {
+        initial .s = s0;
+        while i < consumers.len;
+        s*.push(consumers[i].theta_node);
+    }.s
+}
+
+/// Matches a zero-trip guarded producer `#gamma(cond, zero_br, nonzero_br)` where `zero_br` returns an empty
+/// carrier and `nonzero_br` hosts a pure counted `#theta` appending to it.
+local match_guarded_producer(m: ZirModule, idx: UseDefIndex, outer_gamma: NodeId) -> #none
+    | #some(GuardedProd) {
+    match node_kind_opt(m, outer_gamma) {
+        #some(#gamma(brs)) -> {
+            bs = region_pool_list(m, brs);
+            g_ins = node_ins(m, outer_gamma);
+            g_outs = node_outs(m, outer_gamma);
+            if bs.len != 2 || g_ins.len < 1 || g_outs.len < 1 { #none } else {
+                z_br = get_int(bs, 0, NO_IDX);
+                nz_br = get_int(bs, 1, NO_IDX);
+                z_reg = get_region_at(m, z_br);
+                nz_reg = get_region_at(m, nz_br);
+                if z_reg.results.len != g_outs.len || nz_reg.results.len != g_outs.len { #none } else {
+                    g_fwd = gamma_forwarded_inputs(m, outer_gamma);
+                    z_v = resolve_branch_val(m, z_br, g_fwd, get_int(z_reg.results, 0, NO_IDX));
+                    match is_empty_carrier(m, idx, z_v) {
+                        #none -> #none,
+                        #some(carrier) -> match_guarded_prod_theta(
+                            m,
+                            idx,
+                            outer_gamma,
+                            get_int(g_ins, 0, NO_IDX),
+                            z_br,
+                            nz_br,
+                            g_fwd,
+                            get_int(nz_reg.results, 0, NO_IDX),
+                            get_int(g_outs, 0, NO_IDX),
+                            carrier,
+                        ),
+                    }
+                }
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Verifies the `#theta` inside a guarded producer's non-zero branch [nz_br].
+local match_guarded_prod_theta(
+    m: ZirModule,
+    idx: UseDefIndex,
+    outer_gamma: NodeId,
+    cond_val: ValueId,
+    z_br: RegionId,
+    nz_br: RegionId,
+    g_fwd: [ValueId],
+    nz_res0: ValueId,
+    carrier_out: ValueId,
+    carrier: CarrierKind,
+) -> #none | #some(GuardedProd) {
+    t_nid = def_of(idx, nz_res0);
+    match node_kind_opt(m, t_nid) {
+        #some(#theta(body)) -> if !is_pure_region(m, body) { #none } else {
+            match match_counted_iv(m, idx, t_nid, body) {
+                #none -> #none,
+                #some((iv_slot, raw_n)) -> {
+                    n_val = resolve_branch_val(m, nz_br, g_fwd, raw_n);
+                    t_outs = node_outs(m, t_nid);
+                    c_slot = find_val_index(t_outs, nz_res0);
+                    t_ins = node_ins(m, t_nid);
+                    if c_slot == NO_IDX || c_slot == iv_slot { #none } else {
+                        c_init = resolve_branch_val(m, nz_br, g_fwd, get_int(t_ins, c_slot, NO_IDX));
+                        match is_empty_carrier(m, idx, c_init) {
+                            #none -> #none,
+                            #some(_) -> {
+                                b_reg = get_region_at(m, body);
+                                c_param = get_int(b_reg.params, c_slot, NO_IDX);
+                                c_next = get_int(b_reg.results, c_slot + 1, NO_IDX);
+                                match match_carrier_append(m, idx, carrier, c_param, c_next) {
+                                    #none -> #none,
+                                    #some(elem_val) -> #some(
+                                        GuardedProd(
+                                            outer_gamma:,
+                                            cond_val:,
+                                            zero_branch: z_br,
+                                            nonzero_branch: nz_br,
+                                            theta_node: t_nid,
+                                            body:,
+                                            carrier:,
+                                            n_val:,
+                                            iv_slot:,
+                                            iv_param: get_int(b_reg.params, iv_slot, NO_IDX),
+                                            carrier_slot: c_slot,
+                                            carrier_param: c_param,
+                                            carrier_out:,
+                                            elem_val:,
+                                        ),
+                                    ),
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Collects `>= 2` guarded consumer `#gamma` loops and carrier `len` reads on `prod.carrier_out`.
+local match_guarded_consumers(
+    m: ZirModule,
+    idx: UseDefIndex,
+    func: FuncId,
+    root_region: RegionId,
+    prod: GuardedProd,
+    report: CarrierFuseReport,
+) -> (#none | #some(GuardedConsGroup), CarrierFuseReport) {
+    root_nodes = get_region_at(m, root_region).nodes;
+    us = uses_of(idx, prod.carrier_out);
+    st = loop i {
+        initial .consumers: [GuardedCons] = [];
+        initial .len_nodes: [NodeId] = [];
+        initial .allowed: [NodeId] = [];
+        initial .ok = true;
+        while i < us.len && ok;
+        u_nid = us[i].node;
+        if !contains_int(root_nodes, u_nid) {
+            ok' = false;
+        } else if is_valid_carrier_len(prod.carrier, node_kind_opt(m, u_nid)) {
+            if !contains_int(len_nodes, u_nid) {
+                len_nodes*.push(u_nid);
+                allowed*.push(u_nid);
+            };
+        } else {
+            match match_single_guarded_consumer(m, idx, prod, u_nid, len_nodes) {
+                #none -> {
+                    ok' = false;
+                },
+                #some(gc) -> {
+                    consumers*.push(gc);
+                    allowed*.push(u_nid);
+                },
+            };
+        };
+    };
+    if !st.ok || st.consumers.len < 2 { (#none, report) } else {
+        match check_non_escaping(idx, prod.carrier_out, st.allowed) {
+            #nonEscaping -> (
+                #some(GuardedConsGroup(consumers: st.consumers, len_nodes: st.len_nodes)),
+                report,
+            ),
+            #escapes(reason) -> (#none, record_skip(report, func, reason)),
+        }
+    }
+}
+
+/// Verifies a single guarded consumer `#gamma` [cons_gamma] sharing [prod]'s trip count.
+local match_single_guarded_consumer(
+    m: ZirModule,
+    idx: UseDefIndex,
+    prod: GuardedProd,
+    cons_gamma: NodeId,
+    len_nodes: [NodeId],
+) -> #none | #some(GuardedCons) {
+    match node_kind_opt(m, cons_gamma) {
+        #some(#gamma(brs)) -> {
+            bs = region_pool_list(m, brs);
+            g_outs = node_outs(m, cons_gamma);
+            if bs.len != 2 || g_outs.len == 0 { #none } else {
+                z_br = get_int(bs, 0, NO_IDX);
+                nz_br = get_int(bs, 1, NO_IDX);
+                nz_reg = get_region_at(m, nz_br);
+                g_fwd = gamma_forwarded_inputs(m, cons_gamma);
+                t_nid = find_unique_branch_theta(m, nz_reg.nodes);
+                if t_nid == NO_IDX { #none } else {
+                    match_guarded_cons_theta(m, idx, prod, cons_gamma, z_br, nz_br, g_fwd, t_nid, len_nodes)
+                }
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Finds the unique `#theta` node inside [nodes], or `NO_IDX` if zero or multiple exist.
+local find_unique_branch_theta(m: ZirModule, nodes: [NodeId]) -> NodeId {
+    st = loop i {
+        initial .found = NO_IDX;
+        initial .multi = false;
+        while i < nodes.len && !multi;
+        nid = get_int(nodes, i, NO_IDX);
+        is_t = match node_kind_opt(m, nid) { #some(#theta(_)) -> true, _ -> false };
+        if is_t {
+            if found == NO_IDX {
+                found' = nid;
+            } else {
+                multi' = true;
+            };
+        };
+    };
+    if st.multi { NO_IDX } else { st.found }
+}
+
+/// Verifies the `#theta` [t_nid] inside guarded consumer [cons_gamma] and extracts live accs.
+local match_guarded_cons_theta(
+    m: ZirModule,
+    idx: UseDefIndex,
+    prod: GuardedProd,
+    cons_gamma: NodeId,
+    z_br: RegionId,
+    nz_br: RegionId,
+    g_fwd: [ValueId],
+    t_nid: NodeId,
+    len_nodes: [NodeId],
+) -> #none | #some(GuardedCons) {
+    match node_kind_opt(m, t_nid) {
+        #some(#theta(body)) -> if !is_pure_region(m, body) { #none } else {
+            match match_counted_iv(m, idx, t_nid, body) {
+                #none -> #none,
+                #some((iv_slot, raw_n)) -> {
+                    cons_n = resolve_branch_val(m, nz_br, g_fwd, raw_n);
+                    n_ok = cons_n == prod.n_val || is_guarded_len_val(m, idx, prod, cons_n, len_nodes);
+                    t_ins = node_ins(m, t_nid);
+                    c_slot = find_carrier_slot_in_branch(m, nz_br, g_fwd, t_ins, prod.carrier_out);
+                    if !n_ok || c_slot == NO_IDX || c_slot == iv_slot { #none } else {
+                        b_reg = get_region_at(m, body);
+                        iv_p = get_int(b_reg.params, iv_slot, NO_IDX);
+                        c_p = get_int(b_reg.params, c_slot, NO_IDX);
+                        match match_body_carrier_get(m, prod.carrier, body, iv_p, c_p) {
+                            #none -> #none,
+                            #some((g_nid, g_op, g_out)) -> {
+                                accs = collect_live_accs(
+                                    m,
+                                    cons_gamma,
+                                    z_br,
+                                    nz_br,
+                                    g_fwd,
+                                    t_nid,
+                                    iv_slot,
+                                    c_slot,
+                                );
+                                if accs.len == 0 { #none } else {
+                                    #some(
+                                        GuardedCons(
+                                            outer_gamma: cons_gamma,
+                                            zero_branch: z_br,
+                                            nonzero_branch: nz_br,
+                                            theta_node: t_nid,
+                                            body:,
+                                            iv_slot:,
+                                            iv_param: iv_p,
+                                            carrier_slot: c_slot,
+                                            carrier_param: c_p,
+                                            get_node: g_nid,
+                                            get_op: g_op,
+                                            get_out: g_out,
+                                            live_accs: accs,
+                                        ),
+                                    )
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Checks whether [v] is a carrier-length read of `prod.carrier_out`.
+local is_guarded_len_val(
+    m: ZirModule,
+    idx: UseDefIndex,
+    prod: GuardedProd,
+    v: ValueId,
+    len_nodes: [NodeId],
+) -> bool {
+    dn = def_of(idx, v);
+    if dn == NO_IDX { false } else if contains_int(len_nodes, dn) { true } else {
+        ins = node_ins(m, dn);
+        ins.len == 1 && ins[0] == prod.carrier_out && is_valid_carrier_len(prod.carrier, node_kind_opt(m, dn))
+    }
+}
+
+/// Locates the `#theta` input slot carrying [carrier_out] after branch-parameter resolution.
+local find_carrier_slot_in_branch(
+    m: ZirModule,
+    nz_br: RegionId,
+    g_fwd: [ValueId],
+    t_ins: [ValueId],
+    carrier_out: ValueId,
+) -> int {
+    loop s {
+        initial .found = NO_IDX;
+        while s < t_ins.len && found == NO_IDX;
+        rv = resolve_branch_val(m, nz_br, g_fwd, get_int(t_ins, s, NO_IDX));
+        if rv == carrier_out {
+            found' = s;
+        };
+    }.found
+}
+
+/// Collects every live accumulator slot forwarded from [t_nid] out of [cons_gamma].
+local collect_live_accs(
+    m: ZirModule,
+    cons_gamma: NodeId,
+    z_br: RegionId,
+    nz_br: RegionId,
+    g_fwd: [ValueId],
+    t_nid: NodeId,
+    iv_slot: int,
+    c_slot: int,
+) -> [LiveAcc] {
+    z_res = get_region_at(m, z_br).results;
+    nz_res = get_region_at(m, nz_br).results;
+    g_outs = node_outs(m, cons_gamma);
+    t_ins = node_ins(m, t_nid);
+    t_outs = node_outs(m, t_nid);
+    loop k {
+        initial .out: [LiveAcc] = [];
+        while k < g_outs.len && k < z_res.len && k < nz_res.len;
+        nz_v = get_int(nz_res, k, NO_IDX);
+        sl = find_val_index(t_outs, nz_v);
+        if sl != NO_IDX && sl != iv_slot && sl != c_slot {
+            zv = resolve_branch_val(m, z_br, g_fwd, get_int(z_res, k, NO_IDX));
+            iv = resolve_branch_val(m, nz_br, g_fwd, get_int(t_ins, sl, NO_IDX));
+            out*.push(
+                LiveAcc(
+                    acc_slot: sl,
+                    zero_val: zv,
+                    init_val: iv,
+                    theta_out: nz_v,
+                    gamma_out_slot: k,
+                    gamma_out: get_int(g_outs, k, NO_IDX),
+                ),
+            );
+        };
+    }.out
+}

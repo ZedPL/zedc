@@ -1,0 +1,490 @@
+//! Single-file AST structural matcher and worklist driver for Ch. VI.6 queries.
+//!
+//! Mirrors: crates/zed-driver/src/ast_match/matcher.rs
+//!
+//! Drives Phase-1 pre-filtering, single-file parsing into a [MatchedUnit], iterative worklist traversal over
+//! all AST nodes (`Expr`, `Stmt`, `Decl`, `Type`, `Pat`, `MatchArm`, `ElseArm`, `Annot`, `Unit`,
+//! `ShellPipe`), `where` clause filtering, and deterministic source-order sorting.
+
+import driver.agent_json.{hash_source_hex};
+import driver.ast_match.line_index.{LineIndex, line_index_new};
+import driver.ast_match.matcher_core.{
+    match_annot,
+    match_decl,
+    match_decl_seq,
+    match_expr,
+    match_single_arm,
+    match_single_else_arm,
+    match_stmt,
+};
+import driver.ast_match.matcher_kinds.{
+    build_entry,
+    decl_display_name,
+    decl_kind,
+    expr_kind,
+    is_decl_local,
+    pat_kind,
+    stmt_kind,
+};
+import driver.ast_match.matcher_pat.{arm_span, else_arm_span};
+import driver.ast_match.matcher_shell.{match_shell_pipe_in_source};
+import driver.ast_match.matcher_type.{match_pat, match_type};
+import driver.ast_match.matcher_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
+import driver.ast_match.matcher_where.{BindEnv, MatchCtx, bind_env_new, check_where_clauses};
+import driver.ast_match.model.{AstMatchEntry, SlotConstraint, WherePred, ast_match_request_default};
+import driver.ast_match.pattern_parse.{CompiledPattern};
+import driver.ast_match.prefilter.{fingerprint_matches_source};
+import driver.ast_match.sig_match_types.{TypeCheckEnv};
+import intern.interner.{StringInterner, interner_new};
+import span.types.{BytePos, FileId, Span};
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+import syntax.ast.{
+    AstArena,
+    arena_decl,
+    arena_decl_span,
+    arena_expr,
+    arena_expr_span,
+    arena_new,
+    arena_pat_span,
+    arena_stmt_span,
+    arena_type_span,
+};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.ids.{DeclId, ExprId, PatId, TypeId};
+import syntax.parser.{parse_module_with_mode};
+
+/// Parsed target unit ready for AST structural and signature matching.
+///
+/// Mirrors `matcher::MatchedUnit`.
+struct MatchedUnit {
+    uri: Utf8String,
+    file: Utf8String,
+    source: Utf8String,
+    file_hash: Utf8String,
+    ast: AstArena,
+    interner: StringInterner,
+    decls: [DeclId],
+    type_env: TypeCheckEnv | #none,
+}
+
+/// Parses [source] into a [MatchedUnit] using canonical `DotAssign` syntax mode.
+matched_unit_from_source(
+    uri: Utf8String,
+    file: Utf8String,
+    source: Utf8String,
+    type_env: TypeCheckEnv | #none,
+) -> MatchedUnit {
+    (it, parsed) = parse_module_with_mode(FileId(raw: 0), source, interner_new(), #dotAssign);
+    MatchedUnit(
+        uri:,
+        file:,
+        source:,
+        file_hash: hash_source_hex(source),
+        ast: parsed.arena,
+        interner: it,
+        decls: parsed.top_decls,
+        type_env:,
+    )
+}
+
+/// Matches [compiled] against raw [source] text, returning all sorted `AstMatchEntry` results.
+///
+/// Mirrors `matcher::match_ast_in_source`.
+match_ast_in_source(
+    compiled: CompiledPattern,
+    constraints: Map(Utf8String, SlotConstraint),
+    where_clauses: [WherePred],
+    source: Utf8String,
+    uri: Utf8String,
+    file: Utf8String,
+    type_env: TypeCheckEnv | #none,
+    exported_only: bool,
+    enclosing_filter: Utf8String | #none,
+    max_matches: int,
+) -> [AstMatchEntry] {
+    if !fingerprint_matches_source(compiled.fingerprint, source) { [] } else {
+        unit = matched_unit_from_source(uri, file, source, type_env);
+        match_compiled_unit(
+            compiled,
+            constraints,
+            where_clauses,
+            unit,
+            exported_only,
+            enclosing_filter,
+            max_matches,
+        )
+    }
+}
+
+/// Matches [compiled] against an already-parsed [unit].
+///
+/// Mirrors `matcher::match_compiled_unit`.
+match_compiled_unit(
+    compiled: CompiledPattern,
+    constraints: Map(Utf8String, SlotConstraint),
+    where_clauses: [WherePred],
+    unit: MatchedUnit,
+    exported_only: bool,
+    enclosing_filter: Utf8String | #none,
+    max_matches: int,
+) -> [AstMatchEntry] {
+    idx = line_index_new(unit.source);
+    req = ast_match_request_default() with {
+        slots = constraints,
+        where_clauses = where_clauses,
+        exported_only = exported_only,
+        max_matches = max_matches,
+    };
+    ctx = MatchCtx(
+        pat: compiled,
+        tgt_arena: unit.ast,
+        tgt_interner: unit.interner,
+        source: unit.source,
+        req:,
+        type_env: unit.type_env,
+    );
+    raw = match compiled.root {
+        #shellPipe(sp) -> match_shell_pipe_in_source(ctx, sp, unit.uri, unit.file, idx, unit.file_hash),
+        #unit(p_decls) -> match_unit_root(ctx, p_decls, unit, idx),
+        _ -> walk_and_match(ctx, unit, idx, exported_only, enclosing_filter, max_matches),
+    };
+    sorted = sort_entries_by_span(raw);
+    if max_matches > 0 && sorted.len > max_matches { sorted.slice(0, max_matches) } else { sorted }
+}
+
+/// Evaluates a `#unit` whole-file pattern against [unit]'s top-level declarations.
+local match_unit_root(
+    ctx: MatchCtx,
+    p_decls: [DeclId],
+    unit: MatchedUnit,
+    idx: LineIndex,
+) -> [AstMatchEntry] {
+    sp = Span(file: FileId(raw: 0), start: BytePos(raw: 0), end: BytePos(raw: unit.source.byte_len));
+    env_res = match_decl_seq(ctx, p_decls, unit.decls, sp, bind_env_new());
+    if env_res is BindEnv && check_where_clauses(ctx, env_res) {
+        [build_entry(ctx, unit.uri, unit.file, idx, unit.file_hash, sp, "Unit", #none, #none, env_res)]
+    } else { [] }
+}
+
+/// Iteratively walks all AST nodes in [unit] and collects every match passing `where` clauses.
+local walk_and_match(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    exported_only: bool,
+    enclosing_filter: Utf8String | #none,
+    max_matches: int,
+) -> [AstMatchEntry] {
+    stack0 = loop {
+        initial .rem = unit.decls;
+        initial .s: [WalkItem] = [];
+        while rem.len > 0;
+        did = rem[rem.len - 1];
+        rem' = rem.slice(0, rem.len - 1);
+        if !exported_only || !is_decl_local(unit.ast, did) {
+            enc = decl_display_name(unit.ast, did, unit.interner);
+            s*.push(#decl(did, enc));
+        };
+    }.s;
+    loop {
+        initial .work = stack0;
+        initial .out: [AstMatchEntry] = [];
+        while work.len > 0 && (max_matches <= 0 || out.len < max_matches);
+        top = work[work.len - 1];
+        rest = work.slice(0, work.len - 1);
+        hits = try_match_item(ctx, unit, idx, top, enclosing_filter);
+        out' = append_entries(out, hits);
+        work' = match top {
+            #decl(did, enc) -> push_decl_children(unit.ast, did, enc, rest),
+            #stmt(sid, enc) -> push_stmt_children(unit.ast, sid, enc, rest),
+            #expr(eid, enc) -> push_expr_children(unit.ast, eid, enc, rest),
+            #pat(_, _) -> rest,
+            #ty(_, _) -> rest,
+        };
+    }.out
+}
+
+/// Tests a single worklist [item] against `ctx.pat.root` and returns 0 or more entries.
+local try_match_item(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    item: WalkItem,
+    enclosing_filter: Utf8String | #none,
+) -> [AstMatchEntry] {
+    enc_opt = walk_item_enc(item);
+    enc_ok = match enclosing_filter {
+        #none -> true,
+        want -> match enc_opt { #none -> false, got -> got == want },
+    };
+    if !enc_ok { [] } else {
+        match ctx.pat.root {
+            #expr(pe) -> match item {
+                #expr(te, enc) -> emit_if_ok(
+                    ctx,
+                    unit,
+                    idx,
+                    match_expr(ctx, pe, te, bind_env_new()),
+                    arena_expr_span(unit.ast, te),
+                    expr_kind(unit.ast, te),
+                    enc,
+                    te,
+                ),
+                _ -> [],
+            },
+            #stmt(ps) -> match item {
+                #stmt(ts, enc) -> emit_if_ok(
+                    ctx,
+                    unit,
+                    idx,
+                    match_stmt(ctx, ps, ts, bind_env_new()),
+                    arena_stmt_span(unit.ast, ts),
+                    stmt_kind(unit.ast, ts),
+                    enc,
+                    #none,
+                ),
+                _ -> [],
+            },
+            #decl(pd) -> match item {
+                #decl(td, enc) -> emit_if_ok(
+                    ctx,
+                    unit,
+                    idx,
+                    match_decl(ctx, pd, td, bind_env_new()),
+                    arena_decl_span(unit.ast, td),
+                    decl_kind(unit.ast, td),
+                    enc,
+                    #none,
+                ),
+                _ -> [],
+            },
+            #ty(pt) -> try_match_ty_item(ctx, unit, idx, pt, item),
+            #pat(pp) -> try_match_pat_item(ctx, unit, idx, pp, item),
+            #arm(pa) -> try_match_match_arms(ctx, unit, idx, pa, item),
+            #elseArm(pa) -> try_match_else_arms(ctx, unit, idx, pa, item),
+            #annot(pa) -> try_match_annot_item(ctx, unit, idx, pa, item),
+            _ -> [],
+        }
+    }
+}
+
+/// Matches a `#ty` pattern root against a `#ty` worklist item.
+local try_match_ty_item(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pt: TypeId,
+    item: WalkItem,
+) -> [AstMatchEntry] = match item {
+    #ty(tt, enc) -> emit_if_ok(
+        ctx,
+        unit,
+        idx,
+        match_type(ctx, pt, tt, bind_env_new()),
+        arena_type_span(unit.ast, tt),
+        "Type",
+        enc,
+        #none,
+    ),
+    _ -> [],
+};
+
+/// Matches a `#pat` pattern root against a `#pat` worklist item.
+local try_match_pat_item(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pp: PatId,
+    item: WalkItem,
+) -> [AstMatchEntry] = match item {
+    #pat(tp, enc) -> emit_if_ok(
+        ctx,
+        unit,
+        idx,
+        match_pat(ctx, pp, tp, bind_env_new()),
+        arena_pat_span(unit.ast, tp),
+        pat_kind(unit.ast, tp),
+        enc,
+        #none,
+    ),
+    _ -> [],
+};
+
+/// Matches a `#arm` pattern root against all arms of a `#match` expression worklist item.
+local try_match_match_arms(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pa: MatchArm,
+    item: WalkItem,
+) -> [AstMatchEntry] = match item {
+    #expr(te, enc) -> match arena_expr(unit.ast, te) {
+        #match(tm) -> loop i {
+            initial .res: [AstMatchEntry] = [];
+            while i < tm.arms.len;
+            ta = tm.arms[i];
+            h = emit_if_ok(
+                ctx,
+                unit,
+                idx,
+                match_single_arm(ctx, pa, ta, bind_env_new()),
+                arm_span(ta),
+                "MatchArm",
+                enc,
+                #none,
+            );
+            res' = append_entries(res, h);
+        }.res,
+        _ -> [],
+    },
+    _ -> [],
+};
+
+/// Matches an `#elseArm` pattern root against all arms of an `#else` expression worklist item.
+local try_match_else_arms(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pa: ElseArm,
+    item: WalkItem,
+) -> [AstMatchEntry] = match item {
+    #expr(te, enc) -> match arena_expr(unit.ast, te) {
+        #else(te_e) -> loop i {
+            initial .res: [AstMatchEntry] = [];
+            while i < te_e.arms.len;
+            ta = te_e.arms[i];
+            h = emit_if_ok(
+                ctx,
+                unit,
+                idx,
+                match_single_else_arm(ctx, pa, ta, bind_env_new()),
+                else_arm_span(ta),
+                "ElseArm",
+                enc,
+                #none,
+            );
+            res' = append_entries(res, h);
+        }.res,
+        _ -> [],
+    },
+    _ -> [],
+};
+
+/// Checks `#annot` patterns against annotated expressions, annotated declarations, and unit annotations.
+local match_annot_list(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pa: Annot,
+    annots: [Annot],
+    enc: Utf8String | #none,
+) -> [AstMatchEntry] = loop i {
+    initial .res: [AstMatchEntry] = [];
+    while i < annots.len;
+    a = annots[i];
+    h = emit_if_ok(ctx, unit, idx, match_annot(ctx, pa, a, bind_env_new()), a.span, "Annot", enc, #none);
+    res' = append_entries(res, h);
+}.res;
+
+/// Checks `#annot` patterns against annotated expressions, annotated declarations, and unit annotations.
+local try_match_annot_item(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    pa: Annot,
+    item: WalkItem,
+) -> [AstMatchEntry] = match item {
+    #expr(te, enc) -> match arena_expr(unit.ast, te) {
+        #annotated(ta) -> match_annot_list(ctx, unit, idx, pa, ta.annots, enc),
+        _ -> [],
+    },
+    #decl(td, enc) -> match arena_decl(unit.ast, td) {
+        #annotated(ta) -> match_annot_list(ctx, unit, idx, pa, ta.annots, enc),
+        #unitAnnot(ta) -> emit_if_ok(
+            ctx,
+            unit,
+            idx,
+            match_annot(ctx, pa, ta, bind_env_new()),
+            ta.span,
+            "Annot",
+            enc,
+            #none,
+        ),
+        _ -> [],
+    },
+    _ -> [],
+};
+
+/// Returns the enclosing symbol name attached to [item].
+local walk_item_enc(item: WalkItem) -> Utf8String | #none = match item {
+    #decl(_, e) -> e,
+    #stmt(_, e) -> e,
+    #expr(_, e) -> e,
+    #pat(_, e) -> e,
+    #ty(_, e) -> e,
+};
+
+/// Validates `where` clauses on [env_opt] and builds a single-element entry list on success.
+local emit_if_ok(
+    ctx: MatchCtx,
+    unit: MatchedUnit,
+    idx: LineIndex,
+    env_opt: BindEnv | #none,
+    sp_opt: Span | #none,
+    ast_kind: Utf8String,
+    enc: Utf8String | #none,
+    root_expr: ExprId | #none,
+) -> [AstMatchEntry] = if sp_opt is Span && env_opt is BindEnv && check_where_clauses(ctx, env_opt) {
+    [build_entry(ctx, unit.uri, unit.file, idx, unit.file_hash, sp_opt, ast_kind, enc, root_expr, env_opt)]
+} else { [] };
+
+/// Appends [more] onto [acc] in order.
+local append_entries(acc: [AstMatchEntry], more: [AstMatchEntry]) -> [AstMatchEntry] = loop i {
+    initial .out = acc;
+    while i < more.len;
+    out*.push(more[i]);
+}.out;
+
+/// Returns `(start_byte, end_byte)` of `$match` in [e], or `(0, 0)`.
+local entry_span_key(e: AstMatchEntry) -> (int, int) = match e.captures.get("$match") {
+    #notFound -> (0, 0),
+    rec -> (rec.start_byte, rec.end_byte),
+};
+
+/// Returns `true` if [a] precedes [b] in canonical `(start_byte, end_byte)` order.
+local entry_lt(a: AstMatchEntry, b: AstMatchEntry) -> bool {
+    (as0, ae0) = entry_span_key(a);
+    (bs0, be0) = entry_span_key(b);
+    as0 < bs0 || as0 == bs0 && ae0 < be0
+}
+
+/// Stable `O(n log n)` merge sort of [entries] by `(start_byte, end_byte)`.
+local sort_entries_by_span(entries: [AstMatchEntry]) -> [AstMatchEntry] {
+    n = entries.len;
+    if n <= 1 { entries } else {
+        mid = n / 2;
+        left = sort_entries_by_span(entries.slice(0, mid));
+        right = sort_entries_by_span(entries.slice(mid, n));
+        loop {
+            initial .i = 0;
+            initial .j = 0;
+            initial .out: [AstMatchEntry] = [];
+            while i < left.len || j < right.len;
+            if i < left.len && j < right.len {
+                if entry_lt(right[j], left[i]) {
+                    out*.push(right[j]);
+                    j' = j + 1;
+                } else {
+                    out*.push(left[i]);
+                    i' = i + 1;
+                };
+            } else if i < left.len {
+                out*.push(left[i]);
+                i' = i + 1;
+            } else if j < right.len {
+                out*.push(right[j]);
+                j' = j + 1;
+            };
+        }.out
+    }
+}

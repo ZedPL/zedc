@@ -1,0 +1,422 @@
+//! Unit tests for `zir.rc_dismantle_else`.
+//!
+//! Exercises `ensure_rw_index`, `try_apply_else_shell_dismantle` (body mismatch, read-after guard, every
+//! parent shell ending: `#recordWith`+drop, `w.pos <= eh_pos`, bad refill, partial refill, matching refill,
+//! drop ending, no ending, bad arms span), `collect_verified_handler_actions` (explicit unsafe/disallowed/
+//! ignored/no-get/with-get arms and every `default_arm` branch), `commit_else_shell_dismantle` (unhandled
+//! drops vs default arm, drop residual vs recordWith), `merge_else_restituted_call` (fresh, merge, dedup,
+//! negative slot), and `commit_single_handler_refill` (`#none`, `#some` with output, `#some` without output).
+
+import ds.bitset.{bitset_insert, bitset_with_capacity};
+import intern.interner.{SymId, sym_id};
+import span.types.{span_synthetic};
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_empty, id_span_new};
+import zir.rc_dismantle_else.{
+    HandlerAction,
+    collect_verified_handler_actions,
+    commit_else_shell_dismantle,
+    commit_single_handler_refill,
+    ensure_rw_index,
+    merge_else_restituted_call,
+    try_apply_else_shell_dismantle,
+};
+import zir.rc_dismantle_else_scan.{ElseBodyTake};
+import zir.rc_dismantle_layout.{
+    AggregateOwnershipLayout,
+    aggregate_layout_empty,
+    compute_ownership_layout,
+    field_slot_info_empty,
+};
+import zir.rc_dismantle_types.{
+    AggScan,
+    DismantleCtx,
+    DropLoc,
+    ElseNodeRef,
+    OptRwIndex,
+    WithNodeRef,
+    agg_scan_empty,
+};
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+import zir.rc_liveness.tree.{region_tree_build};
+import zir.rc_model.{RcOp, RegionRcPlan, region_rc_plan_empty};
+import zir.rc_outcomes_types.{
+    FuncOutcomeSummary,
+    ModuleOutcomes,
+    RestitutedCallSite,
+    ShellRefill,
+    UnhandledDropPair,
+    callee_restitute_empty,
+    module_outcomes_empty,
+};
+
+/// Safely fetches `rows[idx]`, returning `[]` if out of bounds.
+local ops_at(rows: [[RcOp]], idx: int) -> [RcOp] {
+    if idx >= 0 && idx < rows.len { rows[idx] } else { [] }
+}
+
+/// Safely fetches `regions[idx].entry_ops`, returning `[]` if out of bounds.
+local entry_ops_at(regions: [RegionRcPlan], idx: int) -> [RcOp] {
+    if idx >= 0 && idx < regions.len { regions[idx].entry_ops } else { [] }
+}
+
+/// Returns `true` when `ops` contains `#dropResidual(agg, mask)`.
+local has_residual(ops: [RcOp], agg: ValueId, mask: int) -> bool = ops.any(
+    op -> match op { #dropResidual(a, m) -> a == agg && m == mask, _ -> false },
+);
+
+/// Returns `true` when `ops` contains `#drop(agg)`.
+local has_drop(ops: [RcOp], agg: ValueId) -> bool = ops.any(
+    op -> match op { #drop(a) -> a == agg, _ -> false },
+);
+
+/// Runs `try_apply_else_shell_dismantle` and returns only the updated `DismantleCtx`.
+local apply_else_ctx(
+    ctx: DismantleCtx,
+    rid: RegionId,
+    agg: ValueId,
+    lay: AggregateOwnershipLayout,
+    sc: AggScan,
+    eh: ElseNodeRef,
+    order: [NodeId],
+    rw: OptRwIndex,
+) -> DismantleCtx {
+    (out, _rw) = try_apply_else_shell_dismantle(ctx, rid, agg, lay, sc, eh, order, rw);
+    out
+}
+
+/// Shorthand node constructor for `rc_dismantle_else` fixtures.
+local nd(region: RegionId, kind: NodeKind, inputs: IdSpan, outputs: IdSpan) -> Node {
+    Node(region:, kind:, inputs:, outputs:)
+}
+
+/// Runs `analyze_liveness` with an empty fallback for synthetic modules.
+local safe_liveness(m: ZirModule) -> ModuleLiveness = analyze_liveness(m)
+    else #err(_) -> @sentinel ModuleLiveness(
+        regions: [],
+        regions_present: [],
+        last_use: [],
+        region_postorder: [],
+        region_owner: [],
+        tree: region_tree_build(m, [], [], []),
+    );
+
+/// Builds a `DismantleCtx` for `rc_dismantle_else` unit tests.
+local mk_ctx(
+    m: ZirModule,
+    lv: ModuleLiveness,
+    regions: [RegionRcPlan],
+    regions_present: [bool],
+    pre_map: [[RcOp]],
+    post_map: [[RcOp]],
+) -> DismantleCtx {
+    moved: int ->? [ValueId] = Map();
+    rest_calls: int ->? RestitutedCallSite = Map();
+    refills: int ->? [ShellRefill] = Map();
+    DismantleCtx(
+        module: m,
+        liveness: lv,
+        outcomes: module_outcomes_empty(),
+        callee_restitute: callee_restitute_empty(),
+        aliases: [],
+        regions:,
+        regions_present:,
+        pre_map:,
+        post_map:,
+        moved_outer: moved,
+        restituted_calls: rest_calls,
+        restituted_call_keys: [],
+        refill_sites: refills,
+        refill_site_keys: [],
+    )
+}
+
+/// Builds a two-field record fixture `(s_a: [int], s_b: bytes)` with:
+/// - `r0`: func param `v0` (agg), `n0` = `elseHandle(body=r1, arms=[s_empty->r2])`, `n1` = `recordWith(s_a)`,
+///   `n2` = `recordWith(s_b)`, `n3` = `recordWith(s_bad)`.
+/// - `r1` (`#elseBody`): `n4` = `recordGet(s_a) [0] -> [1]`, `n5` = `arrayPop [1] -> [2]` (yields `#empty`
+///   untouched on slot 0, plus `#other` not untouched? Note `#arrayPop` has exact untouched tag `#empty`!).
+/// - `r2` (`#elseHandler`): `n6` = `recordGet(s_a) [0] -> [3]` returned in `r2.results` (live read!).
+/// - `r3` (`#elseHandler`): empty (no read of taken field!).
+/// - `r4` (`#elseHandler`): returns `v0` directly (`#unsafe`!).
+/// - `r5` (`#elseBody`): empty body (causes `find_else_body_dismantle_call` -> `#none`).
+local build_else_fixture() -> (ZirModule, AggregateOwnershipLayout, DismantleCtx) {
+    sp = span_synthetic();
+    s_a = sym_id(1);
+    s_b = sym_id(2);
+    s_bad = sym_id(9);
+    s_empty = sym_id(7);
+    s_other = sym_id(8);
+    rec_ty: ZirType = #record(
+        [ZirRecordField(field: s_a, ty: #array(#int)), ZirRecordField(field: s_b, ty: #bytes)],
+    );
+    lay = match compute_ownership_layout(rec_ty) { #some(l) -> l, #none -> aggregate_layout_empty() };
+    // Single-atom `#arrayPop` result union (`extract_sole_union_atom` requires exactly one atom).
+    pop_ty: ZirType = #union([#tuple([#int, #array(#int)]), #atomSym(s_empty)]);
+    vp = [0, 4, 0, 5, 0, 6, 0, 1, 1, 2, 0, 3, 1];
+    n0 = nd(0, #elseHandle(1, id_span_new(0, 1), #none), id_span_empty(), id_span_empty());
+    n1 = nd(0, #prim(#recordWith(s_a)), id_span_new(0, 1), id_span_new(1, 1));
+    n2 = nd(0, #prim(#recordWith(s_b)), id_span_new(2, 1), id_span_new(3, 1));
+    n3 = nd(0, #prim(#recordWith(s_bad)), id_span_new(4, 1), id_span_new(5, 1));
+    n4 = nd(1, #prim(#recordGet(s_a)), id_span_new(6, 1), id_span_new(7, 1));
+    n5 = nd(1, #prim(#arrayPop), id_span_new(8, 1), id_span_new(9, 1));
+    n6 = nd(2, #prim(#recordGet(s_a)), id_span_new(10, 1), id_span_new(11, 1));
+    // Hook r3, r4, r5 via a dummy gamma n7 so liveness visits every region cleanly.
+    n7 = nd(0, #gamma(id_span_new(0, 3)), id_span_empty(), id_span_empty());
+    // n8: direct call `#apply(0)` used in `test_handler_actions_and_commit_helpers` with multi-atom outcomes.
+    n8 = nd(1, #apply(#direct(0)), id_span_new(12, 1), id_span_empty());
+    r0 = Region(kind: #function, params: [0], nodes: [0, 1, 2, 3, 7], results: []);
+    r1 = Region(kind: #elseBody, params: [], nodes: [4, 5], results: [2]);
+    r2 = Region(kind: #elseHandler, params: [], nodes: [6], results: [3]);
+    r3 = Region(kind: #elseHandler, params: [], nodes: [], results: []);
+    r4 = Region(kind: #elseHandler, params: [], nodes: [], results: [0]);
+    r5 = Region(kind: #elseBody, params: [], nodes: [], results: []);
+    rf = edge_fact_typed(rec_ty);
+    af = edge_fact_typed(#array(#int));
+    vals = [
+        ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(4, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(5, 0), name: #none),
+        ValueDef(region: 2, origin: #nodeOutput(6, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none),
+    ];
+    m = zir_module_new() with {
+        regions = [r0, r1, r2, r3, r4, r5],
+        nodes = [n0, n1, n2, n3, n4, n5, n6, n7, n8],
+        node_spans = for _i in 0..<9 { sp },
+        values = vals,
+        edge_facts = [rf, af, edge_fact_typed(pop_ty), af, rf, rf, rf],
+        funcs = [FuncDef(name: sym_id(10), body: 0, exported: true, span: sp)],
+        value_pool = vp,
+        region_pool = [3, 4, 5],
+        else_arm_pool = [ElseArm(atom: s_empty, handler: 2), ElseArm(atom: s_other, handler: 3)],
+    };
+    lv = safe_liveness(m);
+    rp0 = region_rc_plan_empty(0) with { node_order = [0, 1, 2, 3, 7] };
+    rp1 = region_rc_plan_empty(1) with { node_order = [4, 5] };
+    rps = [
+        rp0,
+        rp1,
+        region_rc_plan_empty(2),
+        region_rc_plan_empty(3),
+        region_rc_plan_empty(4),
+        region_rc_plan_empty(5),
+    ];
+    pres = [true, true, true, true, true, true];
+    pre_map: [[RcOp]] = for _i in 0..<9 { [] };
+    post_map: [[RcOp]] = for i in 0..<9 { if i == 0 then [#drop(0)] else [] };
+    ctx = mk_ctx(m, lv, rps, pres, pre_map, post_map);
+    (m, lay, ctx)
+}
+
+/// Verifies `ensure_rw_index` (both `#none` build and `#some` reuse) and every guard/ending branch of
+/// `try_apply_else_shell_dismantle` (`#none` body, `last_slot_read` before/after, all 7
+/// `verify_parent_shell_ending` outcomes, bad arms span, unsafe handler rejection, and both `#recordWith` and
+/// `#drop` commits).
+test_try_apply_else_shell_dismantle_paths() -> bool {
+    (_m, lay, ctx) = build_else_fixture();
+    s_a = sym_id(1);
+    s_b = sym_id(2);
+    s_bad = sym_id(9);
+    order = [0, 1, 2, 3, 7];
+    // 1. `ensure_rw_index` builds on `#none` and reuses on `#some`.
+    idx0 = ensure_rw_index(ctx, 0, order, #none);
+    idx1 = ensure_rw_index(ctx, 0, order, #some(idx0));
+    ok_idx = idx0.use_count == idx1.use_count;
+    eh_bad_body = ElseNodeRef(pos: 1, body: 5, arms: id_span_new(0, 1), default_arm: #none);
+    eh_ok = ElseNodeRef(pos: 1, body: 1, arms: id_span_new(0, 2), default_arm: #none);
+    eh_bad_arms = ElseNodeRef(pos: 1, body: 1, arms: id_span_new(99, 1), default_arm: #none);
+    eh_unsafe_def = ElseNodeRef(pos: 1, body: 1, arms: id_span_new(0, 1), default_arm: #some(4));
+    sc_drop = agg_scan_empty() with { drop_site = #some(DropLoc(nid: 0, idx: 0)) };
+    // 2. Body mismatch (`r5` empty -> `#none`).
+    c_nb = apply_else_ctx(ctx, 0, 0, lay, sc_drop, eh_bad_body, order, #none);
+    // 3. `last_slot_read`: read after `eh.pos` (rejected) vs read before `eh.pos` (accepted!).
+    sc_after = sc_drop with { last_slot_read = Map().set(0, 1) };
+    sc_before = sc_drop with { last_slot_read = Map().set(0, 0) };
+    c_after = apply_else_ctx(ctx, 0, 0, lay, sc_after, eh_ok, order, #none);
+    c_before = apply_else_ctx(ctx, 0, 0, lay, sc_before, eh_ok, order, #none);
+    // 4. All `verify_parent_shell_ending` cases:
+    //    - both with_node and drop_site -> `#incompatible`
+    //    - with_node `w.pos <= eh_pos` -> `#incompatible`
+    //    - with_node `s_bad` (`refill == #none`) -> `#incompatible`
+    //    - with_node `s_b` (`bitAnd(rf, mask) != mask`) -> `#incompatible`
+    //    - with_node `s_a` (`w.pos > eh_pos`, covers mask) -> `#ending(#none)` (SUCCESS!)
+    //    - neither with_node nor drop_site -> `#incompatible`
+    sc_both = sc_drop with { with_node = #some(WithNodeRef(pos: 2, nid: 1, sym: s_a)) };
+    sc_early_w = agg_scan_empty() with { with_node = #some(WithNodeRef(pos: 1, nid: 1, sym: s_a)) };
+    sc_bad_w = agg_scan_empty() with { with_node = #some(WithNodeRef(pos: 3, nid: 3, sym: s_bad)) };
+    sc_wrong_w = agg_scan_empty() with { with_node = #some(WithNodeRef(pos: 2, nid: 2, sym: s_b)) };
+    sc_good_w = agg_scan_empty() with { with_node = #some(WithNodeRef(pos: 2, nid: 1, sym: s_a)) };
+    c_both = apply_else_ctx(ctx, 0, 0, lay, sc_both, eh_ok, order, #none);
+    c_early = apply_else_ctx(ctx, 0, 0, lay, sc_early_w, eh_ok, order, #none);
+    (c_badw, rw1) = try_apply_else_shell_dismantle(ctx, 0, 0, lay, sc_bad_w, eh_ok, order, #none);
+    (c_wrongw, rw2) = try_apply_else_shell_dismantle(ctx, 0, 0, lay, sc_wrong_w, eh_ok, order, rw1);
+    c_goodw = apply_else_ctx(ctx, 0, 0, lay, sc_good_w, eh_ok, order, rw2);
+    c_none = apply_else_ctx(ctx, 0, 0, lay, agg_scan_empty(), eh_ok, order, #none);
+    // 5. Bad arms span (`zir_else_arms == #none` -> empty arms list, records unhandled drops) and unsafe
+    //    default arm (`collect_verified_handler_actions == #none`).
+    c_badarms = apply_else_ctx(ctx, 0, 0, lay, sc_drop, eh_bad_arms, order, #none);
+    c_unsafe = apply_else_ctx(ctx, 0, 0, lay, sc_drop, eh_unsafe_def, order, #none);
+    ok_rej = ops_at(c_nb.pre_map, 4).len == 0
+        && ops_at(c_after.pre_map, 4).len == 0
+        && ops_at(c_both.pre_map, 4).len == 0
+        && ops_at(c_early.pre_map, 4).len == 0
+        && ops_at(c_badw.pre_map, 4).len == 0
+        && ops_at(c_wrongw.pre_map, 4).len == 0
+        && ops_at(c_none.pre_map, 4).len == 0
+        && ops_at(c_unsafe.pre_map, 4).len == 0;
+    ok_ok = ops_at(c_before.pre_map, 4).len == 1
+        && ops_at(c_before.pre_map, 6).len == 1
+        && entry_ops_at(c_before.regions, 2).len == 1
+        && entry_ops_at(c_before.regions, 3).len == 0
+        && has_residual(ops_at(c_before.post_map, 0), 0, 2)
+        && ops_at(c_goodw.pre_map, 4).len == 1
+        && has_drop(ops_at(c_goodw.post_map, 0), 0)
+        && ops_at(c_badarms.pre_map, 4).len == 1
+        && c_badarms.restituted_call_keys.len == 1;
+    ok_idx && ok_rej && ok_ok
+} test { test_try_apply_else_shell_dismantle_paths() -> true }
+
+/// Verifies every explicit-arm and `default_arm` branch of `collect_verified_handler_actions`, plus
+/// `commit_else_shell_dismantle`, `merge_else_restituted_call`, and `commit_single_handler_refill`.
+test_handler_actions_and_commit_helpers() -> bool {
+    (_m, lay, ctx) = build_else_fixture();
+    s_empty = sym_id(7);
+    s_other = sym_id(8);
+    s_unrel = sym_id(99);
+    info_a = if lay.fields.len > 0 { lay.fields[0] } else { field_slot_info_empty() };
+    // Populate `ctx_mo` with a 2-atom `FuncOutcomeSummary` for `func 0` (`n8 = #apply(0)`) so
+    // `module_outcomes_node_possible_atoms` returns `([s_empty, s_other], false)`.
+    (bs0, _ins) = bitset_insert(bitset_with_capacity(2), 0);
+    sum0 = FuncOutcomeSummary(
+        possible_atoms: [s_empty, s_other],
+        may_return_unknown_atom: false,
+        untouched_by_tag: Map().set(s_empty.raw, bs0).set(s_other.raw, bs0),
+    );
+    ctx_mo = ctx with { outcomes = ModuleOutcomes(funcs: [sum0], present: [true]) };
+    bt_one = ElseBodyTake(get_nid: 4, info: info_a, dst: 1, call_nid: 8, call_slot: 0, tags: [s_empty]);
+    bt_both = bt_one with { tags = [s_empty, s_other] };
+    // 1. Explicit arm `#unsafe` (r4) -> `#none`.
+    a_unsafe = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_one,
+        [ElseArm(atom: s_empty, handler: 4)],
+        #none,
+    );
+    // 2. Explicit arm reads taken field on non-untouched atom (`s_unrel`, handler r2) -> `#none`.
+    a_badget = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_one,
+        [ElseArm(atom: s_unrel, handler: 2)],
+        #none,
+    );
+    // 3. Explicit arm does NOT read taken field on non-untouched atom (`s_unrel`, handler r3) -> ignored.
+    a_ign = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_one,
+        [ElseArm(atom: s_unrel, handler: 3)],
+        #none,
+    );
+    // 4. `default_arm` with `all_untouched == true`: `bt_both` with `[s_empty->r2]` leaves `s_other`
+    //    uncaught.
+    a_def_get = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_both,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #some(2),
+    );
+    a_def_noget = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_both,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #some(3),
+    );
+    // 5. `default_arm` with `!all_untouched`: `bt_one` (`tags = [s_empty]`), `s_other` uncaught.
+    a_def_badget = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_one,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #some(2),
+    );
+    a_def_unexpl = collect_verified_handler_actions(ctx_mo, 0, lay, bt_one, [], #some(3));
+    a_def_expl = collect_verified_handler_actions(
+        ctx_mo,
+        0,
+        lay,
+        bt_one,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #some(3),
+    );
+    // 6. `commit_else_shell_dismantle` with `default_arm == #some(3)` vs `#none` with partial arms.
+    c_def_com = commit_else_shell_dismantle(
+        ctx_mo,
+        0,
+        lay,
+        bt_both,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #some(3),
+        [
+            HandlerAction(tag: s_empty, region: 2, get: #some(6)),
+            HandlerAction(tag: s_other, region: 3, get: #none),
+        ],
+        #none,
+    );
+    c_part_com = commit_else_shell_dismantle(
+        ctx_mo,
+        0,
+        lay,
+        bt_both,
+        [ElseArm(atom: s_empty, handler: 2)],
+        #none,
+        [HandlerAction(tag: s_empty, region: 2, get: #some(6))],
+        #some(DropLoc(nid: 0, idx: 0)),
+    );
+    // 7. `merge_else_restituted_call`: fresh insert, merge with dedup, negative slot clamping to 0.
+    d1 = UnhandledDropPair(value: 1, tag: s_empty);
+    d2 = UnhandledDropPair(value: 1, tag: s_other);
+    d3 = UnhandledDropPair(value: 2, tag: s_empty);
+    cm1 = merge_else_restituted_call(ctx_mo, bt_one, [d1]);
+    cm2 = merge_else_restituted_call(cm1, bt_both with { call_slot = 2 }, [d1, d2, d3]);
+    cm3 = merge_else_restituted_call(cm2, bt_one with { call_slot = -1 }, []);
+    site_ok = match cm3.restituted_calls.get(8) {
+        #notFound -> false,
+        s -> s.slot_mask == 5 && s.tags.len == 2 && s.unhandled_drops.len == 3,
+    };
+    // 8. `commit_single_handler_refill` with `#some(get_nid)` where `first_output(m, get_nid) == #none`.
+    cr_noout = commit_single_handler_refill(ctx_mo, 0, bt_one, s_empty, 3, #some(0));
+    ok_actions = a_unsafe is #none
+        && a_badget is #none
+        && match a_ign { #some(xs) -> xs.len == 0, #none -> false }
+        && match a_def_get { #some(xs) -> xs.len == 2, #none -> false }
+        && match a_def_noget { #some(xs) -> xs.len == 2, #none -> false }
+        && a_def_badget is #none
+        && a_def_unexpl is #none
+        && match a_def_expl { #some(xs) -> xs.len == 1, #none -> false };
+    ok_commit = match c_def_com.restituted_calls.get(8) {
+        #notFound -> false,
+        s -> s.unhandled_drops.len == 0,
+    }
+        && entry_ops_at(c_def_com.regions, 3).len == 2
+        && match c_part_com.restituted_calls.get(8) { #notFound -> false, s -> s.unhandled_drops.len == 1 }
+        && site_ok
+        && cm3.restituted_call_keys.len == 1
+        && ops_at(cr_noout.pre_map, 0).len == 1
+        && ops_at(cr_noout.pre_map, 0).any(op -> match op { #dismantleTake(0, 0, 1, 1) -> true, _ -> false });
+    ok_actions && ok_commit
+} test { test_handler_actions_and_commit_helpers() -> true }

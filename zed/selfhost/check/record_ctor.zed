@@ -1,0 +1,389 @@
+//! Struct constructor call checking (`Point(x: 1, y: 2)`), `with`-update prefix tree builder, and unified
+//! tag-level constructor failure-atom bubbling (`design/04-03 §2.3`).
+//!
+//! Mirrors: crates/zed-check/src/record_ctor.rs
+
+import check.record.{WithNode};
+import check.repairs.{suggest_field_typo_repairs, synthesize_named_ctor_repairs};
+import check.s5b_core.diag_helpers.{
+    e_duplicate_field,
+    e_missing_field,
+    e_unknown_field,
+    merge_operand_atoms,
+    split_arg_atoms,
+    type_mismatch_diag,
+};
+import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
+import check.s5b_core.env_tx.{env_set_selected_call};
+import check.s5b_core.types_base.{ResolvedCallArg, StructFieldInfo, StructInfo};
+import diag.model.{diag_error, diag_with_repair};
+import diag.repair.{repair_single};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import resolve.model.{DefId};
+import span.types.{Span, span_synthetic};
+import syntax.ast.expr_ops.{FieldUpdate};
+import syntax.ast.ids.{ExprId};
+import types.arena_node.{RecordField, TypeId, type_id_eq};
+import types.arena_ops.{ty_union};
+import types.atoms.{without_atoms};
+import types.record.{rec_closed};
+
+/// Diagnostic code for invoking a struct constructor with unlabeled arguments.
+e_unlabeled_ctor() -> Utf8String = "E_POS" ++ "ITIONAL_CTOR";
+
+/// Result of [build_with_tree]: grouped prefix tree or list of `(span, error_msg)`.
+type WithTreeResult = #ok([(SymId, WithNode)]) | #err([(Span, Utf8String)]);
+
+/// Formats a dotted field update path (`c.x.y`) for error messages.
+local format_update_path(path: [SymId], it: StringInterner) -> Utf8String = loop i {
+    initial .parts: [Utf8String] = [];
+    while i < path.len;
+    seg = interner_resolve_or_empty(it, path[i]);
+    parts' = parts.push(seg);
+}.parts.concat(".");
+
+/// Inserts a single dotted update path into the flat builder tables.
+local insert_with_path(
+    kids: Map(int, [(int, SymId, Span)]),
+    leaf_vals: Map(int, int),
+    child_idx: Map((int, int), int),
+    next_id: int,
+    path: [SymId],
+    val_idx: int,
+    span: Span,
+    it: StringInterner,
+) -> (Map(int, [(int, SymId, Span)]), Map(int, int), Map((int, int), int), int, Utf8String | #none) {
+    last_i = path.len - 1;
+    empty_kids: [(int, SymId, Span)] = [];
+    st = loop depth {
+        initial .ks = kids;
+        initial .lv = leaf_vals;
+        initial .ci = child_idx;
+        initial .nid = next_id;
+        initial .parent = -1;
+        initial .err: Utf8String | #none = #none;
+        while depth < path.len && err is #none;
+        seg = path[depth];
+        is_last = depth == last_i;
+        existing: int | #none = ci.get((parent, seg.raw)) else #notFound -> #none;
+        (ks', lv', ci', nid', parent', err') = if is_last {
+            match existing {
+                #none -> {
+                    prev_k = ks.get(parent) else #notFound -> @sentinel empty_kids;
+                    (
+                        ks.set(parent, prev_k.push((nid, seg, span))),
+                        lv.set(nid, val_idx),
+                        ci.set((parent, seg.raw), nid),
+                        nid + 1,
+                        parent,
+                        err,
+                    )
+                },
+                _ -> (
+                    ks,
+                    lv,
+                    ci,
+                    nid,
+                    parent,
+                    "duplicate or overlapping `with` field path `" ++ format_update_path(path, it) ++ "`",
+                ),
+            }
+        } else {
+            match existing {
+                #none -> {
+                    prev_k = ks.get(parent) else #notFound -> @sentinel empty_kids;
+                    (
+                        ks.set(parent, prev_k.push((nid, seg, span))),
+                        lv,
+                        ci.set((parent, seg.raw), nid),
+                        nid + 1,
+                        nid,
+                        err,
+                    )
+                },
+                ex_idx -> if lv.contains(ex_idx) {
+                    (
+                        ks,
+                        lv,
+                        ci,
+                        nid,
+                        parent,
+                        "overlapping `with` field path `" ++ format_update_path(path, it) ++ "`",
+                    )
+                } else { (ks, lv, ci, nid, ex_idx, err) },
+            }
+        };
+    };
+    (st.ks, st.lv, st.ci, st.nid, st.err)
+}
+
+/// Frame for iterative postorder materialization into `WithNode`.
+local struct MatFrame {
+    parent: (SymId, Span) | #none,
+    children: [(int, SymId, Span)],
+    next: int[0..],
+    built: [(SymId, WithNode)],
+}
+
+/// Materializes flat builder tables into a nested `WithNode` forest iteratively.
+local materialize_with_tree(kids: Map(int, [(int, SymId, Span)]), leaf_vals: Map(int, int)) -> [(
+    SymId,
+    WithNode,
+)] {
+    empty_kids: [(int, SymId, Span)] = [];
+    empty_built: [(SymId, WithNode)] = [];
+    roots = kids.get(-1) else #notFound -> @sentinel empty_kids;
+    init_frame: MatFrame = MatFrame(parent: #none, children: roots, next: 0, built: empty_built);
+
+    loop {
+        initial .stack: [MatFrame] = [init_frame];
+        initial .result: [(SymId, WithNode)] = [];
+        while stack.len > 0;
+        (s_rest, cur) = stack.pop();
+        cs = cur.children;
+        ci = cur.next;
+        (stack', result') = if ci < cs.len {
+            (cid, sym, sp) = cs[ci];
+            adv = cur with { next = cur.next + 1 };
+            ab: [(SymId, WithNode)] = adv.built;
+            ns = match leaf_vals.get(cid) {
+                #notFound -> {
+                    sub_cs = kids.get(cid) else #notFound -> @sentinel empty_kids;
+                    child_f: MatFrame = MatFrame(
+                        parent: (sym, sp),
+                        children: sub_cs,
+                        next: 0,
+                        built: empty_built,
+                    );
+                    s_rest.push(adv).push(child_f)
+                },
+                vidx -> s_rest.push(adv with { built = ab.push((sym, #wnLeaf(vidx, sp))) }),
+            };
+            (ns, result)
+        } else {
+            match cur.parent {
+                #none -> (s_rest, cur.built),
+                (psym, psp) -> if s_rest.len > 0 {
+                    (s_top_rest, par) = s_rest.pop();
+                    pb: [(SymId, WithNode)] = par.built;
+                    (s_top_rest.push(par with { built = pb.push((psym, #wnBranch(cur.built, psp))) }), result)
+                } else { (s_rest, result) },
+            }
+        };
+    }.result
+}
+
+/// Groups flat dotted `FieldUpdate` paths (`c.x = 0, c.y = 1`) into a prefix tree in `O(sum(|path|))`.
+build_with_tree(updates: [FieldUpdate], it: StringInterner) -> WithTreeResult {
+    st = loop i {
+        initial .ks: Map(int, [(int, SymId, Span)]) = Map();
+        initial .lv: Map(int, int) = Map();
+        initial .ci: Map((int, int), int) = Map();
+        initial .nid = 0;
+        initial .errs: [(Span, Utf8String)] = [];
+        while i < updates.len;
+        upd = updates[i];
+        if upd.path.len > 0 {
+            (ks1, lv1, ci1, nid1, err_opt) = insert_with_path(ks, lv, ci, nid, upd.path, i, upd.span, it);
+            ks' = ks1;
+            lv' = lv1;
+            ci' = ci1;
+            nid' = nid1;
+            if err_opt is not #none {
+                errs' = errs.push((upd.span, err_opt));
+            };
+        };
+    };
+    if st.errs.len > 0 { #err(st.errs) } else { #ok(materialize_with_tree(st.ks, st.lv)) }
+}
+
+/// Builds a field-name lookup map (`field_sym.raw -> StructFieldInfo`) for [info].
+local struct_field_map(info: StructInfo) -> Map(int, StructFieldInfo) = loop i {
+    initial .m: Map(int, StructFieldInfo) = Map();
+    while i < info.fields.len;
+    f = info.fields[i];
+    m' = m.set(f.name.raw, f);
+}.m;
+
+/// Checks one supplied field argument [arg] against expected field [sf] with tag-level atom bubbling.
+local check_one_ctor_field(
+    env: TypeEnv,
+    it: StringInterner,
+    call_id: ExprId,
+    lbl: SymId,
+    fname: Utf8String,
+    sf: StructFieldInfo,
+    arg: ResolvedCallArg,
+    sup: Map(int, TypeId),
+    bubs: [TypeId],
+) -> (TypeEnv, Map(int, TypeId), [TypeId]) {
+    if env_is_subtype(env, arg.ty, sf.ty) { (env, sup.set(lbl.raw, arg.ty), bubs) } else {
+        sp_out = split_arg_atoms(env.arena, arg.ty, sf.ty);
+        pa = without_atoms(sp_out.arena, arg.ty);
+        (a_after, field_in) = if type_id_eq(sp_out.kept, pa.arena.never) { (pa.arena, pa.id) } else {
+            u = ty_union(pa.arena, [pa.id, sp_out.kept]);
+            (u.arena, u.id)
+        };
+        e1 = env with { arena = a_after };
+        e2 = if !type_id_eq(pa.id, e1.arena.never) && !env_is_subtype(e1, field_in, sf.ty) {
+            d = type_mismatch_diag(e1.arena, it, arg.span, sf.ty, arg.ty, "struct field `" ++ fname ++ "`");
+            env_push_diag(e1, d)
+        } else { e1 };
+        has_bub = match sp_out.policy { #bubbleNone -> false, _ -> true };
+        e3 = if has_bub {
+            e2 with { ctor_arg_bubbles = e2.ctor_arg_bubbles.set((call_id, lbl.raw), sp_out.policy) }
+        } else { e2 };
+        b1 = if !type_id_eq(sp_out.bubbled, e3.arena.never) then bubs.push(sp_out.bubbled) else bubs;
+        final_ty = if type_id_eq(field_in, e3.arena.never) then sf.ty else field_in;
+        (e3, sup.set(lbl.raw, final_ty), b1)
+    }
+}
+
+/// Validates supplied named constructor arguments and records tag-level `ctor_arg_bubbles`.
+local collect_supplied_ctor_fields(
+    env: TypeEnv,
+    it: StringInterner,
+    source: Utf8String | #none,
+    call_id: ExprId,
+    info: StructInfo,
+    sname: Utf8String,
+    args: [(SymId, ResolvedCallArg)],
+) -> (TypeEnv, Map(int, TypeId), [TypeId]) {
+    fmap = struct_field_map(info);
+    all_names = loop i {
+        initial .ns: [SymId] = [];
+        while i < info.fields.len;
+        f = info.fields[i];
+        ns' = ns.push(f.name);
+    }.ns;
+    st = loop i {
+        initial .e = env;
+        initial .sup: Map(int, TypeId) = Map();
+        initial .bubs: [TypeId] = [];
+        while i < args.len;
+        (lbl, arg) = args[i];
+        fname = interner_resolve_or_empty(it, lbl);
+        (e', sup', bubs') = if sup.contains(lbl.raw) {
+            msg = "duplicate field `" ++ fname ++ "` in `" ++ sname ++ "`";
+            (env_push_diag(e, diag_error(e_duplicate_field(), arg.span, msg)), sup, bubs)
+        } else {
+            match fmap.get(lbl.raw) {
+                #notFound -> {
+                    reps = suggest_field_typo_repairs(it, source, lbl, arg.span, all_names);
+                    msg = "unknown field `" ++ fname ++ "` on struct `" ++ sname ++ "`";
+                    d0 = diag_error(e_unknown_field(), arg.span, msg);
+                    d1 = loop ri {
+                        initial .doc = d0;
+                        while ri < reps.len;
+                        r = reps[ri];
+                        doc' = diag_with_repair(doc, r);
+                    }.doc;
+                    (env_push_diag(e, d1), sup, bubs)
+                },
+                sf -> check_one_ctor_field(e, it, call_id, lbl, fname, sf, arg, sup, bubs),
+            }
+        };
+    };
+    (st.e, st.sup, st.bubs)
+}
+
+/// Emits unlabeled-constructor error with named-argument repairs when a struct constructor has bare args.
+local reject_unlabeled_ctor(
+    env: TypeEnv,
+    it: StringInterner,
+    source: Utf8String | #none,
+    call_id: ExprId,
+    struct_def: DefId,
+    info: StructInfo,
+    sname: Utf8String,
+    args: [ResolvedCallArg],
+    span: Span,
+) -> (TypeEnv, TypeId) {
+    fnames = loop i {
+        initial .ns: [SymId] = [];
+        while i < info.fields.len;
+        f = info.fields[i];
+        ns' = ns.push(f.name);
+    }.ns;
+    aspans = loop i {
+        initial .xs: [(SymId | #none, Span)] = [];
+        while i < args.len;
+        a = args[i];
+        xs' = xs.push((a.label, a.span));
+    }.xs;
+    reps = synthesize_named_ctor_repairs(it, source, sname, fnames, aspans, span);
+    msg = "struct constructor `" ++ sname ++ "` requires named field arguments";
+    d0 = diag_error(e_unlabeled_ctor(), span, msg);
+    d1 = loop ri {
+        initial .doc = d0;
+        while ri < reps.len;
+        r = reps[ri];
+        doc' = diag_with_repair(doc, r);
+    }.doc;
+    (env_set_selected_call(env_push_diag(env, d1), call_id, struct_def), info.record_ty)
+}
+
+/// Typechecks a struct constructor call `StructName(f1: e1, f2:)` with strict named-arg enforcement.
+check_struct_ctor_call(
+    env: TypeEnv,
+    it: StringInterner,
+    source: Utf8String | #none,
+    call_id: ExprId,
+    struct_def: DefId,
+    args: [ResolvedCallArg],
+    span: Span,
+) -> (TypeEnv, TypeId) = match env.struct_defs.get(struct_def.raw) {
+    #notFound -> (env, env.arena.never),
+    info -> {
+        sname = interner_resolve_or_empty(it, info.name);
+        scan = loop i {
+            initial .bad = false;
+            initial .labeled: [(SymId, ResolvedCallArg)] = [];
+            while i < args.len && !bad;
+            a = args[i];
+            (bad', labeled') = match a.label {
+                #none -> (true, labeled),
+                lbl -> (bad, labeled.push((lbl, a))),
+            };
+        };
+        if scan.bad {
+            reject_unlabeled_ctor(env, it, source, call_id, struct_def, info, sname, args, span)
+        } else {
+            (e1, supplied, bubs) = collect_supplied_ctor_fields(
+                env,
+                it,
+                source,
+                call_id,
+                info,
+                sname,
+                scan.labeled,
+            );
+            built = loop i {
+                initial .e = e1;
+                initial .rfs: [RecordField] = [];
+                while i < info.fields.len;
+                f = info.fields[i];
+                (e', rfs') = match supplied.get(f.name.raw) {
+                    #notFound -> if f.has_default {
+                        (e, rfs.push(RecordField(name: f.name.raw, ty: f.ty)))
+                    } else {
+                        fnm = interner_resolve_or_empty(it, f.name);
+                        msg = "missing required field `" ++ fnm ++ "` in `" ++ sname ++ "` constructor";
+                        (
+                            env_push_diag(e, diag_error(e_missing_field(), span, msg)),
+                            rfs.push(RecordField(name: f.name.raw, ty: f.ty)),
+                        )
+                    },
+                    ty -> (e, rfs.push(RecordField(name: f.name.raw, ty:))),
+                };
+            };
+            rc = rec_closed(built.e.arena, built.rfs);
+            e2 = env_set_selected_call(built.e with { arena = rc.arena }, call_id, struct_def);
+            if bubs.len == 0 { (e2, rc.id) } else {
+                mb = merge_operand_atoms(e2.arena, e2.errs_sym, bubs);
+                u = ty_union(mb.arena, [rc.id, mb.id]);
+                (e2 with { arena = u.arena }, u.id)
+            }
+        }
+    },
+};

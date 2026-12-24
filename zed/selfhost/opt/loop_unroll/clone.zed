@@ -1,0 +1,372 @@
+//! Region snapshotting and topological node cloning for pure-Zed selfhost `opt.loop_unroll`.
+//!
+//! Mirrors: crates/zed-opt/src/loop_unroll/clone.rs Snapshot and cloning helpers mirroring
+//! `crates/zed-opt/src/loop_unroll/clone.rs`:
+//! - Preserves `node_order` so enclosing `ThetaBody` values are remapped before nested `GammaBranch` uses.
+//! - Resolves `LoadParam(index)` against the active region's parameter vector (`cur_state` or `nparams`).
+//! - Preserves every `(old_out, new_out)` pair and `out_facts` for multi-output `Gamma` nodes.
+
+import opt.ad_opt.builder.{
+    AdBuilder,
+    ad_builder_create_region,
+    ad_builder_emit_const,
+    ad_builder_emit_gamma,
+    ad_builder_emit_prim,
+    ad_builder_set_region_results,
+};
+import span.types.{Span, span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{
+    ZirModule,
+    zir_const_val,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, id_span_checked_range};
+
+/// Snapshot of a single RVSDG region preserving topological `node_order`.
+///
+/// ## Fields
+/// - [params]: Parameter `(ValueId, EdgeFact)` pairs.
+/// - [node_order]: Original topological `reg.nodes` order.
+/// - [nodes]: Snapshot table keyed by `NodeId`.
+/// - [results]: Region exit `ValueId` list.
+struct RegionSnap {
+    params: [(ValueId, EdgeFact)],
+    node_order: [NodeId],
+    nodes: Map(int, NodeSnap),
+    results: [ValueId],
+}
+
+/// Snapshot of a single cloneable RVSDG node, supporting multi-output `Gamma`.
+///
+/// ## Fields
+/// - [kind]: Original `NodeKind`.
+/// - [const_val]: Constant literal when [kind] is `#constVal`.
+/// - [inputs]: Original input `ValueId` list.
+/// - [outputs]: Original output `ValueId` list (all outputs for multi-output `Gamma`).
+/// - [out_facts]: Parallel `EdgeFact` list matching [outputs].
+/// - [gamma_branches]: Recursive snapshots of each `GammaBranch`.
+/// - [span]: Original source span.
+struct NodeSnap {
+    kind: NodeKind,
+    const_val: #none | #some(ConstVal),
+    inputs: [ValueId],
+    outputs: [ValueId],
+    out_facts: [EdgeFact],
+    gamma_branches: [RegionSnap],
+    span: Span,
+}
+
+/// Fallback sentinel [RegionSnap] for total bounds-checked lookups.
+local empty_region_snap() -> RegionSnap = RegionSnap(params: [], node_order: [], nodes: Map(), results: []);
+
+/// Looks up `EdgeFact` for [v] with `edge_fact_unknown()` fallback.
+fact_or_unknown(m: ZirModule, v: ValueId) -> EdgeFact {
+    match zir_edge_fact(m, v) { #some(f) -> f, #none -> edge_fact_unknown() }
+}
+
+/// Collects parallel `EdgeFact`s for a slice of `ValueId`s.
+collect_facts(m: ZirModule, vals: [ValueId]) -> [EdgeFact] {
+    loop i {
+        initial .acc: [EdgeFact] = [];
+        while i < vals.len;
+        acc' = acc.push(fact_or_unknown(m, vals[i]));
+    }.acc
+}
+
+/// Maps [vals] through [vmap], leaving loop-invariant outer values unchanged.
+remap_vals(vals: [ValueId], vmap: Map(int, int)) -> [ValueId] {
+    loop i {
+        initial .acc: [ValueId] = [];
+        while i < vals.len;
+        v = vals[i];
+        acc' = acc.push(vmap.get(v) else #notFound -> @sentinel v);
+    }.acc
+}
+
+/// Inserts every `(old_p, new_p)` pair from [old_params] and [new_params] into [vmap].
+bind_param_pairs(vmap: Map(int, int), old_params: [(ValueId, EdgeFact)], new_params: [ValueId]) -> Map(
+    int,
+    int,
+) = loop i {
+    initial .acc = vmap;
+    while i < old_params.len && i < new_params.len;
+    (old_p, _) = old_params[i];
+    acc' = acc.set(old_p, new_params[i]);
+}.acc;
+
+/// Inserts every `(old_v, new_v)` pair from [olds] and [news] into [vmap].
+bind_value_pairs(vmap: Map(int, int), olds: [ValueId], news: [ValueId]) -> Map(int, int) = loop i {
+    initial .acc = vmap;
+    while i < olds.len && i < news.len;
+    acc' = acc.set(olds[i], news[i]);
+}.acc;
+
+/// Snapshots [rid] in topological `reg.nodes` order, including nested `Gamma` branches.
+snapshot_region(m: ZirModule, rid: RegionId) -> RegionSnap = match m.regions[rid] {
+    #outOfBounds -> empty_region_snap(),
+    reg -> {
+        params = loop i {
+            initial .acc: [(ValueId, EdgeFact)] = [];
+            while i < reg.params.len;
+            p = reg.params[i];
+            acc' = acc.push((p, fact_or_unknown(m, p)));
+        }.acc;
+        snap_nodes = loop i {
+            initial .order: [NodeId] = [];
+            initial .tbl: Map(int, NodeSnap) = Map();
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            (order', tbl') = snapshot_one_node(m, nid, order, tbl);
+        };
+        RegionSnap(params:, node_order: snap_nodes.order, nodes: snap_nodes.tbl, results: reg.results)
+    },
+};
+
+/// Snapshots one node [nid] into `(order, tbl)` when it has at least one output.
+local snapshot_one_node(m: ZirModule, nid: NodeId, order: [NodeId], tbl: Map(int, NodeSnap)) -> (
+    [NodeId],
+    Map(int, NodeSnap),
+) = match m.nodes[nid] {
+    #outOfBounds -> (order, tbl),
+    node -> {
+        outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        if outs.len == 0 { (order, tbl) } else {
+            ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+            out_facts = collect_facts(m, outs);
+            const_val = match node.kind { #constVal(cid) -> zir_const_val(m, cid), _ -> #none };
+            gamma_branches = match node.kind {
+                #gamma(bspan) -> match zir_region_pool_slice(m, bspan) {
+                    #some(brs) -> loop j {
+                        initial .acc: [RegionSnap] = [];
+                        while j < brs.len;
+                        acc' = acc.push(snapshot_region(m, brs[j]));
+                    }.acc,
+                    #none -> [],
+                },
+                _ -> [],
+            };
+            sp = match zir_node_span(m, nid) { #some(s) -> s, #none -> span_synthetic() };
+            snap = NodeSnap(
+                kind: node.kind,
+                const_val:,
+                inputs: ins,
+                outputs: outs,
+                out_facts:,
+                gamma_branches:,
+                span: sp,
+            );
+            (order.push(nid), tbl.set(nid, snap))
+        }
+    },
+};
+
+/// Clones every node in [rsnap] into [dst] in topological `node_order`, updating [vmap].
+clone_region_nodes(
+    b: AdBuilder,
+    rsnap: RegionSnap,
+    dst: RegionId,
+    vmap: Map(int, int),
+    region_params: [ValueId],
+) -> (AdBuilder, Map(int, int)) {
+    st = loop i {
+        initial .cb = b;
+        initial .cm = vmap;
+        while i < rsnap.node_order.len;
+        nid = rsnap.node_order[i];
+        (cb', cm') = match rsnap.nodes.get(nid) {
+            #notFound -> (cb, cm),
+            snap -> clone_node(cb, snap, dst, cm, region_params),
+        };
+    };
+    (st.cb, st.cm)
+}
+
+/// Clones one [NodeSnap] into [dst], using [region_params] for `LoadParam` and preserving multi-output
+/// `Gamma`.
+local clone_node(
+    b: AdBuilder,
+    snap: NodeSnap,
+    dst: RegionId,
+    vmap: Map(int, int),
+    region_params: [ValueId],
+) -> (AdBuilder, Map(int, int)) = match snap.kind {
+    #loadParam(idx) -> if snap.outputs.len > 0 && idx >= 0 && idx < region_params.len {
+        (b, vmap.set(snap.outputs[0], region_params[idx]))
+    } else { (b, vmap) },
+    #constVal(_) -> if snap.outputs.len > 0 && snap.out_facts.len > 0 {
+        cv = match snap.const_val { #some(c) -> c, #none -> #unit };
+        em = ad_builder_emit_const(b, dst, cv, snap.out_facts[0], snap.span);
+        (em.builder, vmap.set(snap.outputs[0], em.val))
+    } else { (b, vmap) },
+    #prim(op) -> if snap.outputs.len > 0 && snap.out_facts.len > 0 {
+        ins = remap_vals(snap.inputs, vmap);
+        em = ad_builder_emit_prim(b, dst, op, ins, snap.out_facts[0], snap.span);
+        (em.builder, vmap.set(snap.outputs[0], em.val))
+    } else { (b, vmap) },
+    #gamma(_) -> if snap.inputs.len > 0 && snap.gamma_branches.len > 0 {
+        clone_gamma_node(b, snap, dst, vmap)
+    } else { (b, vmap) },
+    _ -> (b, vmap),
+};
+
+/// Clones a `Gamma` node with all branches (passing each branch's own `nparams`) and all outputs.
+local clone_gamma_node(b: AdBuilder, snap: NodeSnap, dst: RegionId, vmap: Map(int, int)) -> (
+    AdBuilder,
+    Map(int, int),
+) {
+    ins = remap_vals(snap.inputs, vmap);
+    pred = get_int(ins, 0, -1);
+    fwd = ins.slice(1, ins.len);
+    br_res = loop j {
+        initial .cb = b;
+        initial .brs: [RegionId] = [];
+        while j < snap.gamma_branches.len;
+        (cb', brs') = clone_one_branch(cb, snap.gamma_branches[j], vmap, brs);
+    };
+    em = ad_builder_emit_gamma(br_res.cb, dst, pred, fwd, br_res.brs, snap.out_facts, snap.span);
+    (em.builder, bind_value_pairs(vmap, snap.outputs, em.outs))
+}
+
+/// Clones a single `GammaBranch` snapshot using its own parameter list `nparams`.
+local clone_one_branch(b: AdBuilder, br: RegionSnap, outer_map: Map(int, int), acc_brs: [RegionId]) -> (
+    AdBuilder,
+    [RegionId],
+) {
+    specs = loop i {
+        initial .acc: [ParamSpec] = [];
+        while i < br.params.len;
+        (_, fact) = br.params[i];
+        acc' = acc.push(param_spec_new(fact));
+    }.acc;
+    cr = ad_builder_create_region(b, #gammaBranch, specs);
+    bmap0 = bind_param_pairs(outer_map, br.params, cr.params);
+    (b2, bmap1) = clone_region_nodes(cr.builder, br, cr.region_id, bmap0, cr.params);
+    nres = remap_vals(br.results, bmap1);
+    b3 = ad_builder_set_region_results(b2, cr.region_id, nres);
+    (b3, acc_brs.push(cr.region_id))
+}
+
+/// Moves newly appended nodes `[prev_len..]` before `theta` and removes `theta` from `rid`.
+splice_region_nodes(
+    m: ZirModule,
+    rid: RegionId,
+    theta: NodeId,
+    prev_len: int,
+) -> ZirModule = match m.regions[rid] {
+    #outOfBounds -> m,
+    reg -> if prev_len >= reg.nodes.len { m } else {
+        new_nodes = loop i {
+            initial .acc: [NodeId] = [];
+            while i < prev_len;
+            nid = get_int(reg.nodes, i, -1);
+            acc' = if nid == theta {
+                loop {
+                    initial .j = prev_len;
+                    initial .a = acc;
+                    while j < reg.nodes.len;
+                    j' = j + 1;
+                    a' = a.push(get_int(reg.nodes, j, -1));
+                }.a
+            } else { acc.push(nid) };
+        }.acc;
+        nregs = m.regions.set(rid, reg with { nodes = new_nodes }) else #outOfBounds -> @sentinel m.regions;
+        m with { regions = nregs }
+    },
+};
+
+/// Rewrites every reference to [repl] keys across regions reachable from [func_root].
+replace_uses_in_func(m: ZirModule, func_root: RegionId, repl: Map(int, int)) -> ZirModule {
+    loop {
+        initial .cur = m;
+        initial .stack = [func_root];
+        while stack.len > 0;
+        (popped, rid) = stack.pop();
+        (cur', stack') = match cur.regions[rid] {
+            #outOfBounds -> (cur, popped),
+            reg -> {
+                nres = remap_vals(reg.results, repl);
+                nregs = cur.regions.set(rid, reg with { results = nres })
+                    else #outOfBounds -> @sentinel cur.regions;
+                rewrite_region_node_inputs(cur with { regions = nregs }, reg.nodes, repl, popped)
+            },
+        };
+    }.cur
+}
+
+/// Rewrites `value_pool` inputs for [nodes] and pushes child regions onto [stack0].
+local rewrite_region_node_inputs(m: ZirModule, nodes: [NodeId], repl: Map(int, int), stack0: [RegionId]) -> (
+    ZirModule,
+    [RegionId],
+) {
+    st = loop i {
+        initial .cur = m;
+        initial .stack = stack0;
+        while i < nodes.len;
+        nid = nodes[i];
+        (cur', stack') = match cur.nodes[nid] {
+            #outOfBounds -> (cur, stack),
+            node -> {
+                cur1 = match id_span_checked_range(node.inputs, cur.value_pool.len) {
+                    #none -> cur,
+                    #some((lo, hi)) -> cur with {
+                        value_pool = remap_pool_range(cur.value_pool, lo, hi, repl),
+                    },
+                };
+                (cur1, push_child_regions(cur1, node.kind, stack))
+            },
+        };
+    };
+    (st.cur, st.stack)
+}
+
+/// Replaces pool entries in `[lo..hi)` mapped by [repl].
+local remap_pool_range(pool: [ValueId], lo: int, hi: int, repl: Map(int, int)) -> [ValueId] {
+    loop {
+        initial .idx = lo;
+        initial .p = pool;
+        while idx < hi;
+        v = get_int(p, idx, -1);
+        nv = repl.get(v) else #notFound -> @sentinel v;
+        idx' = idx + 1;
+        p' = if nv != v && idx >= 0 && idx < p.len { p.set(idx, nv) } else { p };
+    }.p
+}
+
+/// Pushes child regions of [kind] onto [stack].
+local push_child_regions(m: ZirModule, kind: NodeKind, stack: [RegionId]) -> [RegionId] {
+    match kind {
+        #theta(body) -> stack.push(body),
+        #lambda(body, _, _) -> stack.push(body),
+        #gamma(bspan) -> match zir_region_pool_slice(m, bspan) {
+            #some(brs) -> loop j {
+                initial .s = stack;
+                while j < brs.len;
+                s' = s.push(get_int(brs, j, -1));
+            }.s,
+            #none -> stack,
+        },
+        #elseHandle(body, arms, def_arm) -> {
+            s1 = stack.push(body);
+            s2 = match zir_else_arms(m, arms) {
+                #some(xs) -> loop j {
+                    initial .s = s1;
+                    while j < xs.len;
+                    arm = xs[j];
+                    s' = s.push(arm.handler);
+                }.s,
+                #none -> s1,
+            };
+            match def_arm { #some(d) -> s2.push(d), #none -> s2 }
+        },
+        _ -> stack,
+    }
+}

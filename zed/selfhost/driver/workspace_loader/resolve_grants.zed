@@ -1,0 +1,317 @@
+//! Import-graph population, prelude selection, multi-unit resolution, and transitive capability grant
+//! checking helpers for `driver.workspace_loader`.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_loader/resolve_grants.rs in pure `DotAssign` Zed
+//! (`PortCaps = []`).
+
+import driver.s2_core.text.{str_starts_with_at};
+import driver.workspace_ext.{canonicalize_import_segs, libzed_pkg_name};
+import driver.workspace_fs.{join_unit_path, resolve_unit_file};
+import resolve.deps.text.{str_byte, str_slice_bytes};
+import resolve.manifest_model.{PackageManifest};
+import resolve.model.{UnitId};
+import zir.arr.{get_str};
+
+/// Policy governing transitive capability grants during workspace resolution.
+type GrantPolicyMode = #strict | #allowEntry | #permissive;
+
+/// Resolved prelude selection for a workspace compilation unit set.
+type WorkspacePreludeSelection = #manifestUnit(UnitId) | #embeddedStandard;
+
+/// Single directed import edge extracted from a workspace unit AST.
+///
+/// ## Fields
+/// - [from_unit]: Importing unit identifier.
+/// - [target_dotted]: Normalized dotted module path of the imported unit.
+/// - [is_type_only]: `true` when the import is type-only (tracked for cycle check only).
+struct UnitImportEdge { from_unit: UnitId, target_dotted: Utf8String, is_type_only: bool }
+
+/// Unit metadata needed for import-graph construction and reserved-declaration checks.
+///
+/// ## Fields
+/// - [unit_id]: Workspace unit identifier.
+/// - [dotted_path]: Normalized dotted unit path.
+/// - [raw_imports]: Raw relative or package-qualified import paths from AST.
+/// - [type_only_imports]: Type-only import paths included only in the cycle graph.
+/// - [declared_names]: Top-level declaration names in the unit.
+/// - [required_caps]: Capability names required by the unit body.
+struct LoaderUnitSummary {
+    unit_id: UnitId,
+    dotted_path: Utf8String,
+    raw_imports: [Utf8String],
+    type_only_imports: [Utf8String],
+    declared_names: [Utf8String],
+    required_caps: [Utf8String],
+}
+
+/// Result of populating the value-import graph and full cycle-detection graph.
+///
+/// ## Fields
+/// - [value_edges]: Edges added to the primary value resolution graph.
+/// - [cycle_edges]: All edges (value + type-only) checked for import cycles.
+/// - [reserved_violations]: Reserved user declaration names found outside entry test harness.
+struct ImportGraphPlan {
+    value_edges: [UnitImportEdge],
+    cycle_edges: [UnitImportEdge],
+    reserved_violations: [Utf8String],
+}
+
+/// Transitive capability grant violation recorded for a workspace unit.
+///
+/// ## Fields
+/// - [unit_id]: Unit requiring an ungranted capability.
+/// - [capability]: Missing capability name.
+/// - [reason]: Canonical diagnostic reason tag.
+struct GrantViolationRecord { unit_id: UnitId, capability: Utf8String, reason: Utf8String }
+
+/// Consolidated outcome of prelude selection, cycle checking, and capability grant verification.
+///
+/// ## Fields
+/// - [prelude]: Selected prelude mode (`#manifestUnit` or `#embeddedStandard`).
+/// - [prelude_units]: Explicit prelude unit list passed to resolver.
+/// - [checked_grants]: `true` iff a root package manifest triggered grant checking.
+/// - [violations]: All detected transitive capability grant violations.
+struct ResolveGrantsOutcome {
+    prelude: WorkspacePreludeSelection,
+    prelude_units: [UnitId],
+    checked_grants: bool,
+    violations: [GrantViolationRecord],
+}
+
+/// Splits a relative `/` path into non-empty path segments.
+local split_nonempty_slash_segs(s: Utf8String) -> [Utf8String] {
+    n = s.byte_len;
+    st = loop i {
+        initial .seg_start = 0;
+        initial .out: [Utf8String] = [];
+        while i < n;
+        if str_byte(s, i) == 47 {
+            if i > seg_start {
+                out' = out.push(str_slice_bytes(s, seg_start, i));
+            };
+            seg_start' = i + 1;
+        };
+    };
+    if n > st.seg_start { st.out.push(str_slice_bytes(s, st.seg_start, n)) } else { st.out }
+}
+
+/// Canonicalizes an import from a unit whose own `zed.manifest` root [unit_pkg_root] may be nested inside
+/// [root_pkg] (e.g. `zed/lib/ml/llama/num.zed` importing sibling `num_consts` under `zed/lib`).
+///
+/// Mirrors `crates/zed-driver/src/workspace_loader/resolve_grants.rs::canonicalize_unit_import_segs`.
+///
+/// ## Params
+/// - [root_pkg]: Discovered root workspace package directory, or `#none`.
+/// - [unit_pkg_root]: Owning package directory of the importing unit.
+/// - [cur_unit_path]: Current unit path segments.
+/// - [raw_segs]: Raw import path segments from the AST.
+/// - [known_files]: Set of normalized virtual `.zed` file paths present in the workspace.
+///
+/// ## Returns
+/// Canonicalized import segments prefixed with the nested relative path when present in [known_files].
+canonicalize_unit_import_segs(
+    root_pkg: Utf8String | #none,
+    unit_pkg_root: Utf8String,
+    cur_unit_path: [Utf8String],
+    raw_segs: [Utf8String],
+    known_files: Set(Utf8String),
+) -> [Utf8String] {
+    canon = canonicalize_import_segs(cur_unit_path, raw_segs);
+    if get_str(canon, 0, "") == libzed_pkg_name() { canon } else {
+        match root_pkg {
+            #none -> canon,
+            root -> if unit_pkg_root == root { canon } else {
+                pref = if root == "/" then "/" else root ++ "/";
+                if str_starts_with_at(unit_pkg_root, 0, pref) {
+                    rel_raw = str_slice_bytes(unit_pkg_root, pref.byte_len, unit_pkg_root.byte_len);
+                    parts = split_nonempty_slash_segs(rel_raw);
+                    cand_file = resolve_unit_file(unit_pkg_root, canon);
+                    if parts.len > 0 && known_files.contains(cand_file) { parts ++ canon } else { canon }
+                } else { canon }
+            },
+        }
+    }
+}
+
+/// Reserved top-level declaration names disallowed in user units outside an entry test harness.
+local RESERVED_USER_DECLS = ["__zed_test_harness", "__zed_internal_rt", "__zed_entry_stub"];
+
+/// Selects the explicit manifest-configured prelude `UnitId` list when [manifest] binds `prelude` and its
+/// dotted unit path is present in [loaded_by_dotted] (`select_workspace_prelude`).
+///
+/// Mirrors `crates/zed-driver/src/workspace_loader/resolve_grants.rs::select_workspace_prelude`.
+///
+/// ## Params
+/// - [manifest]: Optional parsed root `PackageManifest`.
+/// - [loaded_by_dotted]: Map from dotted unit path to loaded `UnitId`.
+///
+/// ## Returns
+/// Single-element `[pid]` when `manifest.prelude` resolves in [loaded_by_dotted], else `[]`.
+select_manifest_prelude_units(
+    manifest: PackageManifest | #none,
+    loaded_by_dotted: Map(Utf8String, UnitId),
+) -> [UnitId] = match manifest {
+    #none -> [],
+    m -> if !m.has_prelude { [] } else {
+        dotted = join_unit_path(m.prelude);
+        match loaded_by_dotted[dotted] { #notFound -> [], uid -> [uid] }
+    },
+};
+
+/// Selects either the manifest-configured prelude unit or the embedded standard prelude.
+///
+/// ## Params
+/// - [manifest]: Optional parsed root `PackageManifest`.
+/// - [loaded_by_dotted]: Map from dotted unit path to loaded `UnitId`.
+///
+/// ## Returns
+/// [WorkspacePreludeSelection] matching `select_workspace_prelude`.
+select_workspace_prelude_plan(
+    manifest: PackageManifest | #none,
+    loaded_by_dotted: Map(Utf8String, UnitId),
+) -> WorkspacePreludeSelection {
+    units = select_manifest_prelude_units(manifest, loaded_by_dotted);
+    if units.len > 0 { #manifestUnit(units[0]) } else { #embeddedStandard }
+}
+
+/// Returns `true` iff transitive capability grant verification applies to a workspace with [package_root].
+///
+/// Mirrors the `if let Some(root_pkg) = st.package_root.as_deref()` guard in `resolve_and_check_grants`.
+///
+/// ## Params
+/// - [package_root]: Discovered root package directory or `#none` for solo files.
+///
+/// ## Returns
+/// `true` when [package_root] is present (`!= #none`).
+should_check_workspace_grants(package_root: Utf8String | #none) -> bool = match package_root {
+    #none -> false,
+    _ -> true,
+};
+
+/// Returns `true` iff [needle] appears in [items].
+local str_in_list(items: [Utf8String], needle: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while !hit && i < items.len;
+    hit' = items[i] == needle;
+}.hit;
+
+/// Returns `true` iff [name] is a reserved compiler declaration disallowed in regular user units.
+is_reserved_user_decl(name: Utf8String) -> bool = str_in_list(RESERVED_USER_DECLS, name);
+
+/// Collects normalized import edges for [unit_id] from [imports], tagging [is_type_only].
+local collect_edges_for_unit(
+    unit_id: UnitId,
+    imports: [Utf8String],
+    is_type_only: bool,
+) -> [UnitImportEdge] = for i in 0..<imports.len {
+    UnitImportEdge(from_unit: unit_id, target_dotted: imports[i], is_type_only:)
+};
+
+/// Populates value-import and full cycle-check graphs plus reserved-decl diagnostics across [units].
+///
+/// Mirrors `crates/zed-driver/src/workspace_loader/resolve_grants.rs::populate_import_graphs`.
+///
+/// ## Params
+/// - [units]: Parsed workspace unit summaries.
+/// - [entry_unit]: Entry unit identifier.
+/// - [allow_test_harness]: `true` when test-harness declarations are permitted on [entry_unit].
+///
+/// ## Returns
+/// Populated [ImportGraphPlan].
+populate_import_graphs_plan(
+    units: [LoaderUnitSummary],
+    entry_unit: UnitId,
+    allow_test_harness: bool,
+) -> ImportGraphPlan {
+    r = loop i {
+        initial .v_edges: [UnitImportEdge] = [];
+        initial .c_edges: [UnitImportEdge] = [];
+        initial .reserved: [Utf8String] = [];
+        while i < units.len;
+        u = units[i];
+        ve = collect_edges_for_unit(u.unit_id, u.raw_imports, false);
+        te = collect_edges_for_unit(u.unit_id, u.type_only_imports, true);
+        v_edges' = v_edges ++ ve;
+        c_edges' = c_edges ++ ve ++ te;
+        exempt = allow_test_harness && u.unit_id.raw == entry_unit.raw;
+        bad = if exempt { [] } else { u.declared_names.where(n -> is_reserved_user_decl(n)).orderedValues };
+        reserved' = reserved ++ bad;
+    };
+    ImportGraphPlan(value_edges: r.v_edges, cycle_edges: r.c_edges, reserved_violations: r.reserved)
+}
+
+/// Evaluates transitive capability grants for [units] under [policy] against [granted_caps].
+///
+/// ## Params
+/// - [units]: Workspace unit summaries with required capability sets.
+/// - [entry_unit]: Root entry unit identifier.
+/// - [granted_caps]: Capabilities explicitly granted in the root manifest.
+/// - [policy]: Active [GrantPolicyMode].
+///
+/// ## Returns
+/// Deterministic list of [GrantViolationRecord] diagnostics.
+evaluate_workspace_grants(
+    units: [LoaderUnitSummary],
+    entry_unit: UnitId,
+    granted_caps: [Utf8String],
+    policy: GrantPolicyMode,
+) -> [GrantViolationRecord] = match policy {
+    #permissive -> [],
+    _ -> loop i {
+        initial .out: [GrantViolationRecord] = [];
+        while i < units.len;
+        u = units[i];
+        skip_entry = policy is #allowEntry && u.unit_id.raw == entry_unit.raw;
+        if !skip_entry {
+            unit_viols = loop j {
+                initial .acc: [GrantViolationRecord] = [];
+                while j < u.required_caps.len;
+                cap = u.required_caps[j];
+                if !str_in_list(granted_caps, cap) {
+                    // In-place `RC == 1` append avoids single-element array allocation.
+                    acc*.push(
+                        GrantViolationRecord(
+                            unit_id: u.unit_id,
+                            capability: cap,
+                            reason: "missing-manifest-capability-grant",
+                        ),
+                    );
+                };
+            }.acc;
+            out' = out ++ unit_viols;
+        };
+    }.out,
+};
+
+/// Orchestrates prelude selection and conditional grant verification for a workspace.
+///
+/// Mirrors `crates/zed-driver/src/workspace_loader/resolve_grants.rs::resolve_and_check_grants`.
+///
+/// ## Params
+/// - [entry_unit]: Entry unit identifier.
+/// - [package_root]: Discovered package root directory or `#none` for solo files.
+/// - [manifest]: Optional parsed root `PackageManifest`.
+/// - [loaded_by_dotted]: Map from dotted unit path to loaded `UnitId`.
+/// - [units]: Workspace unit summaries.
+/// - [granted_caps]: Granted capabilities from the root manifest.
+/// - [policy]: Active [GrantPolicyMode].
+///
+/// ## Returns
+/// Consolidated [ResolveGrantsOutcome].
+resolve_and_check_grants_plan(
+    entry_unit: UnitId,
+    package_root: Utf8String | #none,
+    manifest: PackageManifest | #none,
+    loaded_by_dotted: Map(Utf8String, UnitId),
+    units: [LoaderUnitSummary],
+    granted_caps: [Utf8String],
+    policy: GrantPolicyMode,
+) -> ResolveGrantsOutcome {
+    prelude = select_workspace_prelude_plan(manifest, loaded_by_dotted);
+    prelude_units = select_manifest_prelude_units(manifest, loaded_by_dotted);
+    checked_grants = should_check_workspace_grants(package_root);
+    violations = if checked_grants {
+        evaluate_workspace_grants(units, entry_unit, granted_caps, policy)
+    } else { [] };
+    ResolveGrantsOutcome(prelude:, prelude_units:, checked_grants:, violations:)
+}

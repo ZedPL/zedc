@@ -1,0 +1,387 @@
+//! Stage-2 fragment-entry pattern compiler implementing Ch. VI.6 §6.3.
+//!
+//! Mirrors: crates/zed-driver/src/ast_match/pattern_parse.rs
+//!
+//! Supports all 10 structural pattern entry roots (`expr`, `stmt`, `stmts`, `decl`, `type`, `pat`, `arm`,
+//! `else_arm`, `annot`, `unit`), Category-9 shell patterns, and deterministic `#auto` root resolution,
+//! lowering into a dedicated [PatternArena] strictly separate from production `AstArena`.
+
+import diag.text_util.{str_slice_bytes, str_trim};
+import driver.ast_match.model.{SlotConstraint, WherePred};
+import driver.ast_match.parse_shell.{
+    count_top_level_semicolons,
+    has_top_level_assign,
+    has_top_level_byte,
+    has_top_level_space_after_annot,
+    has_trailing_after_semi,
+    rewrite_tokens_to_zed,
+    starts_with_decl_kw,
+    starts_with_stmt_kw,
+    try_parse_shell_pipe,
+};
+import driver.ast_match.pattern_lex.{lex_pattern};
+import driver.ast_match.pattern_lex_slots.{LexedPattern, SlotSpec};
+import driver.ast_match.prefilter.{
+    PatternRoot,
+    StructuralFingerprint,
+    extract_fingerprint,
+    fingerprint_matches_source,
+};
+import driver.ast_match.types.{PatError, QueryKind, pat_error};
+import intern.interner.{SymId, StringInterner, interner_get, interner_new};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_new, arena_pat};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.ast.ids.{ExprId};
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
+
+/// Dedicated pattern AST arena (strictly separate from production compilation `AstArena`).
+///
+/// ## Fields
+/// - [ast]: Underlying flat syntax arena holding only pattern nodes.
+/// - [interner]: Interner scoped exclusively to this compiled pattern.
+struct PatternArena { ast: AstArena, interner: StringInterner }
+
+/// Compiled AST pattern ready for Phase-1 pre-filtering and iterative matching.
+///
+/// ## Fields
+/// - [resolved_kind]: Effective resolved `QueryKind` (`#expr`, `#stmt`, etc.).
+/// - [arena]: Dedicated [PatternArena].
+/// - [root]: Parsed `PatternRoot`.
+/// - [slots]: All `SlotSpec` entries in declaration order.
+/// - [slots_by_sym]: Fast `SymId.raw -> slot_id` lookup for synthetic sentinel identifiers.
+/// - [named_order]: Named slot declaration order (without `$`).
+/// - [fingerprint]: Phase-1 `O(bytes)` `StructuralFingerprint`.
+struct CompiledPattern {
+    resolved_kind: QueryKind,
+    arena: PatternArena,
+    root: PatternRoot,
+    slots: [SlotSpec],
+    slots_by_sym: Map(int, int),
+    named_order: [Utf8String],
+    fingerprint: StructuralFingerprint,
+}
+
+/// Looks up `SlotSpec` metadata for a synthetic identifier [sym] in [pat].
+///
+/// ## Params
+/// - [pat]: Compiled pattern.
+/// - [sym]: Synthetic identifier `SymId`.
+///
+/// ## Returns
+/// Matching `SlotSpec` or `#none`.
+compiled_pattern_slot_for_sym(pat: CompiledPattern, sym: SymId) -> SlotSpec
+    | #none = match pat.slots_by_sym.get(sym.raw) {
+    #notFound -> #none,
+    id -> {
+        s: SlotSpec | #none = pat.slots[id] else #outOfBounds -> #none;
+        s
+    },
+};
+
+/// Returns `true` if [source] passes the Stage-3 `O(bytes)` pre-filter of [pat].
+///
+/// ## Params
+/// - [pat]: Compiled pattern.
+/// - [source]: Complete UTF-8 file source.
+///
+/// ## Returns
+/// `true` iff [source] satisfies `pat.fingerprint`.
+compiled_pattern_prefilter_matches(
+    pat: CompiledPattern,
+    source: Utf8String,
+) -> bool = fingerprint_matches_source(pat.fingerprint, source);
+
+/// Compiles a surface AST pattern string under [kind] (`#auto` or explicit root).
+///
+/// ## Params
+/// - [raw]: Surface AST pattern text.
+/// - [kind]: Requested `QueryKind` (`#auto` or explicit root).
+/// - [constraints]: Normalized per-slot constraints map.
+/// - [where_clauses]: Cross-slot `WherePred` list for symbol validation.
+/// - [extra_sources]: Extra pattern fragments sharing `$` uniqueness scope.
+/// - [syntax_mode]: Syntax mode for parsing target fragments.
+///
+/// ## Returns
+/// [CompiledPattern] or a normative `PatError`.
+compile_pattern(
+    raw: Utf8String,
+    kind: QueryKind,
+    constraints: Map(Utf8String, SlotConstraint),
+    where_clauses: [WherePred],
+    extra_sources: [Utf8String],
+    syntax_mode: SyntaxMode,
+) -> CompiledPattern | PatError {
+    trimmed = str_trim(raw);
+    if trimmed.byte_len == 0 { pat_error("E_PAT_SYNTAX", "AST pattern cannot be empty") } else {
+        where_syms = loop i {
+            initial .out: [(Utf8String, Utf8String)] = [];
+            while i < where_clauses.len;
+            w = where_clauses[i];
+            out*.push((w.lhs, w.rhs));
+        }.out;
+        lexed = lex_pattern(trimmed, constraints, extra_sources, where_syms);
+        if lexed is PatError { lexed } else {
+            match try_parse_shell_pipe(lexed) {
+                #none -> {
+                    rewritten = rewrite_tokens_to_zed(lexed);
+                    frag = parse_fragment(rewritten, kind, syntax_mode);
+                    if frag is PatError { frag } else {
+                        (rk, ast, interner, root) = frag;
+                        finish_compiled(rk, ast, interner, root, lexed, constraints)
+                    }
+                },
+                shell_pat -> finish_compiled(
+                    #expr,
+                    arena_new(),
+                    interner_new(),
+                    #shellPipe(shell_pat),
+                    lexed,
+                    constraints,
+                ),
+            }
+        }
+    }
+}
+
+/// Finalizes a [CompiledPattern] by building `slots_by_sym`, `named_order`, and `fingerprint`.
+local finish_compiled(
+    resolved_kind: QueryKind,
+    ast: AstArena,
+    interner: StringInterner,
+    root: PatternRoot,
+    lexed: LexedPattern,
+    constraints: Map(Utf8String, SlotConstraint),
+) -> CompiledPattern {
+    r = loop i {
+        initial .by_sym: Map(int, int) = Map();
+        initial .named: [Utf8String] = [];
+        while i < lexed.slots.len;
+        s = lexed.slots[i];
+        sym_opt = interner_get(interner, s.synthetic_ident);
+        if sym_opt is SymId {
+            by_sym' = by_sym.set(sym_opt.raw, s.id);
+        };
+        if !s.anonymous {
+            named*.push(s.name);
+        };
+    };
+    fp = extract_fingerprint(ast, interner, root, r.by_sym, lexed.slots, constraints);
+    CompiledPattern(
+        resolved_kind:,
+        arena: PatternArena(ast:, interner:),
+        root:,
+        slots: lexed.slots,
+        slots_by_sym: r.by_sym,
+        named_order: r.named,
+        fingerprint: fp,
+    )
+}
+
+/// Dispatches [rewritten] to the appropriate fragment parser for [requested].
+local parse_fragment(rewritten: Utf8String, requested: QueryKind, mode: SyntaxMode) -> (
+    QueryKind,
+    AstArena,
+    StringInterner,
+    PatternRoot,
+)
+    | PatError {
+    kind = if requested is #auto then detect_auto_kind(rewritten) else requested;
+    match kind {
+        #expr -> parse_as_expr(rewritten, mode),
+        #stmt -> parse_as_stmt(rewritten, mode),
+        #stmts -> parse_as_stmts(rewritten, mode),
+        #decl -> parse_as_decl(rewritten, mode),
+        #unit -> parse_as_unit(rewritten, mode),
+        #type -> parse_as_type(rewritten),
+        #pat -> parse_as_pat(rewritten),
+        #arm -> parse_as_arm(rewritten, mode),
+        #elseArm -> parse_as_else_arm(rewritten, mode),
+        #annot -> parse_as_annot(rewritten, mode),
+        #auto -> parse_auto_fallback(rewritten, mode),
+        #signature -> pat_error(
+            "E_PAT_SYNTAX",
+            "`signature` root must be compiled with `compile_sig_pattern`",
+        ),
+    }
+}
+
+/// Deterministic `"auto"` root classifier implementing Ch. VI.6 §6.3.1 rules 1–6.
+local detect_auto_kind(src: Utf8String) -> QueryKind {
+    s = str_trim(src);
+    if has_prefix(s, "else ") || has_prefix(s, "else\t") || has_prefix(s, "else\n") {
+        #elseArm
+    } else if has_prefix(s, "@") && !has_top_level_space_after_annot(s) {
+        #annot
+    } else if starts_with_decl_kw(s) { #decl } else if starts_with_stmt_kw(s)
+        || has_top_level_byte(s, 59)
+        || has_top_level_assign(s) {
+        if count_top_level_semicolons(s) > 1 || has_trailing_after_semi(s) { #stmts } else { #stmt }
+    } else { #auto }
+}
+
+/// Tries `expr`, `arm`, `pat`, `type`, then `decl` in normative Ch. VI.6 `#auto` fallback order.
+local parse_auto_fallback(rewritten: Utf8String, mode: SyntaxMode) -> (
+    QueryKind,
+    AstArena,
+    StringInterner,
+    PatternRoot,
+)
+    | PatError {
+    r1 = parse_as_expr(rewritten, mode);
+    if !(r1 is PatError) { r1 } else {
+        r2 = parse_as_arm(rewritten, mode);
+        if !(r2 is PatError) { r2 } else {
+            r3 = parse_as_pat(rewritten);
+            if !(r3 is PatError) { r3 } else {
+                r4 = parse_as_type(rewritten);
+                if !(r4 is PatError) { r4 } else {
+                    r5 = parse_as_decl(rewritten, mode);
+                    if !(r5 is PatError) { r5 } else { r1 }
+                }
+            }
+        }
+    }
+}
+
+/// Parses [src] into raw `(AstArena, StringInterner, ExprId)` or `E_PAT_SYNTAX`.
+local parse_expr_raw(src: Utf8String, mode: SyntaxMode) -> (AstArena, StringInterner, ExprId) | PatError {
+    (it, arena, eid, errs) = parse_expr_with_mode(file_id_new(0), src, interner_new(), mode);
+    is_err_node = match arena_expr(arena, eid) { #error -> true, _ -> false };
+    if errs.len == 0 && !is_err_node { (arena, it, eid) } else {
+        pat_error("E_PAT_SYNTAX", "invalid AST expression pattern")
+    }
+}
+
+/// Parses [src] as a single `#expr` root.
+local parse_as_expr(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    r = parse_expr_raw(src, mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        (#expr, arena, it, #expr(eid))
+    }
+}
+
+/// Parses [src] as a single `#stmt` root wrapped in `{ ... }`.
+local parse_as_stmt(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    r = parse_expr_raw("{ " ++ src ++ " }", mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        match arena_expr(arena, eid) {
+            #block(bl) -> if bl.stmts.len == 1 && bl.tail is #none {
+                (#stmt, arena, it, #stmt(bl.stmts[0]))
+            } else { pat_error("E_PAT_SYNTAX", "expected a single statement pattern") },
+            _ -> pat_error("E_PAT_SYNTAX", "expected a single statement pattern"),
+        }
+    }
+}
+
+/// Parses [src] as a `#stmts` sequence wrapped in `{ ... }`.
+local parse_as_stmts(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    r = parse_expr_raw("{ " ++ src ++ " }", mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        match arena_expr(arena, eid) {
+            #block(bl) -> (#stmts, arena, it, #stmts(bl.stmts, bl.tail)),
+            _ -> pat_error("E_PAT_SYNTAX", "expected a statement sequence pattern"),
+        }
+    }
+}
+
+/// Parses [src] as a single top-level `#decl` root.
+local parse_as_decl(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    if parsed.errors.len == 0 && parsed.top_decls.len == 1 {
+        did = parsed.top_decls[0];
+        is_err = match arena_decl(parsed.arena, did) { #error -> true, _ -> false };
+        if !is_err { (#decl, parsed.arena, it, #decl(did)) } else {
+            pat_error("E_PAT_SYNTAX", "invalid declaration pattern")
+        }
+    } else { pat_error("E_PAT_SYNTAX", "invalid declaration pattern") }
+}
+
+/// Parses [src] as a whole-unit `#unit` root.
+local parse_as_unit(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    if parsed.errors.len == 0 { (#unit, parsed.arena, it, #unit(parsed.top_decls)) } else {
+        pat_error("E_PAT_SYNTAX", "invalid unit pattern")
+    }
+}
+
+/// Parses [src] as a `#type` root.
+local parse_as_type(src: Utf8String) -> (QueryKind, AstArena, StringInterner, PatternRoot) | PatError {
+    (it, arena, tid, errs) = parse_type(file_id_new(0), src, interner_new());
+    if errs.len == 0 { (#type, arena, it, #ty(tid)) } else {
+        pat_error("E_PAT_SYNTAX", "invalid type pattern")
+    }
+}
+
+/// Parses [src] as a `#pat` root.
+local parse_as_pat(src: Utf8String) -> (QueryKind, AstArena, StringInterner, PatternRoot) | PatError {
+    (it, arena, pid, errs) = parse_pat(file_id_new(0), src, interner_new());
+    is_err = match arena_pat(arena, pid) { #error -> true, _ -> false };
+    if errs.len == 0 && !is_err { (#pat, arena, it, #pat(pid)) } else {
+        pat_error("E_PAT_SYNTAX", "invalid pattern")
+    }
+}
+
+/// Parses [src] as a single `#arm` root wrapped in `match __zpat_scrut__ { ... }`.
+local parse_as_arm(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    r = parse_expr_raw("match __zpat_scrut__ { " ++ src ++ " }", mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        match arena_expr(arena, eid) {
+            #match(m) -> if m.arms.len == 1 { (#arm, arena, it, #arm(m.arms[0])) } else {
+                pat_error("E_PAT_SYNTAX", "invalid match arm pattern")
+            },
+            _ -> pat_error("E_PAT_SYNTAX", "invalid match arm pattern"),
+        }
+    }
+}
+
+/// Parses [src] as a single `#elseArm` root wrapped in `__zpat_base__ else ...`.
+local parse_as_else_arm(src: Utf8String, mode: SyntaxMode) -> (
+    QueryKind,
+    AstArena,
+    StringInterner,
+    PatternRoot,
+)
+    | PatError {
+    tr = str_trim(src);
+    body = if has_prefix(tr, "else") { str_trim(str_slice_bytes(tr, 4, tr.byte_len)) } else { src };
+    r = parse_expr_raw("__zpat_base__ else " ++ body, mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        match arena_expr(arena, eid) {
+            #else(el) -> if el.arms.len == 1 { (#elseArm, arena, it, #elseArm(el.arms[0])) } else {
+                pat_error("E_PAT_SYNTAX", "invalid else arm pattern")
+            },
+            _ -> pat_error("E_PAT_SYNTAX", "invalid else arm pattern"),
+        }
+    }
+}
+
+/// Parses [src] as a single `#annot` root wrapped in `<src> 0`.
+local parse_as_annot(src: Utf8String, mode: SyntaxMode) -> (QueryKind, AstArena, StringInterner, PatternRoot)
+    | PatError {
+    r = parse_expr_raw(src ++ " 0", mode);
+    if r is PatError { r } else {
+        (arena, it, eid) = r;
+        match arena_expr(arena, eid) {
+            #annotated(an) -> if an.annots.len == 1 { (#annot, arena, it, #annot(an.annots[0])) } else {
+                pat_error("E_PAT_SYNTAX", "invalid annotation pattern")
+            },
+            _ -> pat_error("E_PAT_SYNTAX", "invalid annotation pattern"),
+        }
+    }
+}
+
+/// Returns `true` if [s] starts with [prefix].
+local has_prefix(s: Utf8String, prefix: Utf8String) -> bool = s.byte_len >= prefix.byte_len
+    && str_slice_bytes(s, 0, prefix.byte_len) == prefix;

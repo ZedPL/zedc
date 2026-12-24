@@ -1,0 +1,326 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_set` (projected loop reductions and algebra classification).
+//!
+//! Exercises `try_fuse_projected_loop`, `classify_stream_consumer_algebra`, `find_gamma_use`,
+//! `all_uses_gamma_or_len`, and `rewrite_coll_producer` failure fallback across all eligible and rejected
+//! reduction algebras.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_region_at,
+};
+import opt.cross_fn_fuse.hoist_map_common.{MapFuseOutcome};
+import opt.cross_fn_fuse.hoist_set.{try_fuse_projected_stream, try_hoist_set_producer};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    compute_subtree_uses,
+    get_region_at,
+    node_outs,
+};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty};
+
+/// Base Set producer handle for projected loop tests.
+local struct LoopSetBase {
+    m: ZirModule,
+    r_root: RegionId,
+    n_make: NodeId,
+    n_pth: NodeId,
+    v_mid: ValueId,
+    v_c0: ValueId,
+    v_c1: ValueId,
+    v_true: ValueId,
+    v_f0: ValueId,
+}
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends a single `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` into `rid` and returns `(m1, nid, outs)`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Emits a `#constVal` node attached to `rid`.
+local add_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    (m1, nid, vid) = emit_const_in(m, rid, cv, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a binary `#prim` node attached to `rid`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, lhs, rhs, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a 2-way `#gamma` node attached to `rid`.
+local add_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    pred: ValueId,
+    fwds: [ValueId],
+    br_f: RegionId,
+    br_t: RegionId,
+    out_tys: [ZirType],
+) -> (ZirModule, NodeId, [ValueId]) {
+    facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < out_tys.len;
+        fs*.push(edge_fact_typed(out_tys[i]));
+    }.fs;
+    (m1, nid, outs) = emit_gamma_2way(m, rid, pred, fwds, br_f, br_t, facts);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, outs)
+}
+
+/// Builds a bare Set `#theta` producer (`injective` selects IV key vs constant key).
+local build_set_base(injective: bool) -> LoopSetBase {
+    (m0, r_root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_pbody) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, p_n) = push_param(m1, r_root, #int);
+    (m3, _, v_c0) = add_const(m2, r_root, #int(0), #int);
+    (m4, _, v_c1) = add_const(m3, r_root, #int(1), #int);
+    (m4b, _, v_true) = add_const(m4, r_root, #bool(true), #bool);
+    (m4c, _, v_f0) = add_const(m4b, r_root, #f64({ bits: 0 }), #f64);
+    (m5, n_make, v_make_arr) = push_node(m4c, r_root, #prim(#setMake), [], [#set(#int)]);
+    v_make = get_int(v_make_arr, 0, NO_IDX);
+
+    (m6, v_iv) = push_param(m5, r_pbody, #int);
+    (m7, p_s) = push_param(m6, r_pbody, #set(#int));
+    (m8, _, iv_n) = add_binop(m7, r_pbody, #add, v_iv, v_c1, #int);
+    (m9, _, cond) = add_binop(m8, r_pbody, #lt, iv_n, p_n, #bool);
+    key_v = if injective { v_iv } else { v_c1 };
+    (m10, _, s1_arr) = push_node(m9, r_pbody, #prim(#setInsert), [p_s, key_v], [#set(#int)]);
+    m11 = set_region_at(
+        m10,
+        r_pbody,
+        get_region_at(m10, r_pbody) with { results = [cond, iv_n, get_int(s1_arr, 0, NO_IDX)] },
+    );
+    (m12, n_pth, pth_outs) = push_node(m11, r_root, #theta(r_pbody), [v_c0, v_make], [#int, #set(#int)]);
+    LoopSetBase(
+        m: m12,
+        r_root:,
+        n_make:,
+        n_pth:,
+        v_mid: get_int(pth_outs, 1, NO_IDX),
+        v_c0:,
+        v_c1:,
+        v_true:,
+        v_f0:,
+    )
+}
+
+/// Runs `try_hoist_set_producer` and returns only the outcome tag.
+local hoist_out(b: LoopSetBase, m: ZirModule) -> #none | #some(MapFuseOutcome) {
+    regs = collect_subtree_regions(m, b.r_root);
+    uses = compute_subtree_uses(m, regs);
+    (_, out) = try_hoist_set_producer(m, b.r_root, regs, uses, b.r_root, b.n_pth, [], #none);
+    out
+}
+
+/// Builds a Set producer + `SeqOrderedValues` + counted loop consumer parameterized by `mode`: 0=`#add`
+/// (int), 1=`#and` (bool), 2=`#gamma` (bool), 3=`#gamma` (int), 4=`#gamma` (f64), 5=`#constVal` acc_next,
+/// 6=`#regionParam` acc_next, 7=uses_idx (`acc + elem + j`), 8=`#sub`.
+local build_loop_case(injective: bool, mode: int) -> (LoopSetBase, NodeId) {
+    b = build_set_base(injective);
+    acc_ty: ZirType = if mode == 1 || mode == 2 { #bool } else if mode == 4 { #f64 } else { #int };
+    v_init = if mode == 1 || mode == 2 { b.v_true } else if mode == 4 { b.v_f0 } else { b.v_c0 };
+    (m0, r_br_z) = push_reg(b.m, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m1, r_br_r) = push_reg(m0, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m2, r_cb) = push_reg(m1, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m4, n_proj, proj_o) = push_node(m2, b.r_root, #prim(#seqOrderedValues), [b.v_mid], [#array(acc_ty)]);
+    v_proj = get_int(proj_o, 0, NO_IDX);
+    (m5, _, len_o) = push_node(m4, b.r_root, #prim(#arrayLen), [v_proj], [#int]);
+    v_len = get_int(len_o, 0, NO_IDX);
+    (m6, _, v_cmp) = add_binop(m5, b.r_root, #lt, b.v_c0, v_len, #bool);
+
+    (m7, c_j) = push_param(m6, r_cb, #int);
+    (m8, c_acc) = push_param(m7, r_cb, acc_ty);
+    (m9, c_proj) = push_param(m8, r_cb, #array(acc_ty));
+    (m10, _, e_o) = push_node(m9, r_cb, #prim(#arrayGet), [c_proj, c_j], [acc_ty]);
+    v_e = get_int(e_o, 0, NO_IDX);
+
+    (m11, acc_next) = if mode == 0 {
+        (ma, _, va) = add_binop(m10, r_cb, #add, c_acc, v_e, #int);
+        (ma, va)
+    } else if mode == 1 {
+        (ma, _, va) = add_binop(m10, r_cb, #and, c_acc, v_e, #bool);
+        (ma, va)
+    } else if mode == 2 || mode == 3 || mode == 4 {
+        (mg0, _, p_b) = add_const(m10, r_cb, #bool(true), #bool);
+        (mg1, bf) = push_reg(mg0, Region(kind: #gammaBranch, params: [], nodes: [], results: [c_acc]));
+        (mg2, bt) = push_reg(mg1, Region(kind: #gammaBranch, params: [], nodes: [], results: [v_e]));
+        (mg3, _, go) = add_gamma(mg2, r_cb, p_b, [], bf, bt, [acc_ty]);
+        (mg3, get_int(go, 0, NO_IDX))
+    } else if mode == 5 {
+        (mc, _, vc) = add_const(m10, r_cb, #int(7), #int);
+        (mc, vc)
+    } else if mode == 6 { (m10, c_acc) } else if mode == 7 {
+        (mi0, _, s1) = add_binop(m10, r_cb, #add, c_acc, v_e, #int);
+        (mi1, _, s2) = add_binop(mi0, r_cb, #add, s1, c_j, #int);
+        (mi1, s2)
+    } else {
+        (ms, _, vs) = add_binop(m10, r_cb, #sub, c_acc, v_e, #int);
+        (ms, vs)
+    };
+    (m12, _, j_n) = add_binop(m11, r_cb, #add, c_j, b.v_c1, #int);
+    (m13, _, c_cond) = add_binop(m12, r_cb, #lt, j_n, v_len, #bool);
+    m14 = set_region_at(
+        m13,
+        r_cb,
+        get_region_at(m13, r_cb) with { results = [c_cond, j_n, acc_next, c_proj] },
+    );
+    m15 = set_region_at(m14, r_br_z, get_region_at(m14, r_br_z) with { results = [v_init] });
+    (m16, _, cth_o) = push_node(
+        m15,
+        r_br_r,
+        #theta(r_cb),
+        [b.v_c0, v_init, v_proj],
+        [#int, acc_ty, #array(acc_ty)],
+    );
+    m17 = set_region_at(
+        m16,
+        r_br_r,
+        get_region_at(m16, r_br_r) with { results = [get_int(cth_o, 1, NO_IDX)] },
+    );
+    (m18, _, gam_o) = add_gamma(m17, b.r_root, v_cmp, [], r_br_z, r_br_r, [acc_ty]);
+    m19 = set_region_at(m18, b.r_root, get_region_at(m18, b.r_root) with { results = gam_o });
+    (b with { m = m19 }, n_proj)
+}
+
+/// Tests `try_fuse_projected_loop`, `classify_stream_consumer_algebra`, `find_gamma_use`,
+/// `all_uses_gamma_or_len`, and `rewrite_coll_producer` failure fallback.
+test_hoist_set_projected_loop_and_algebra() -> bool {
+    // Positive cases across all eligible algebra classifications.
+    (b_add, n_proj_add) = build_loop_case(true, 0);
+    (b_and, n_proj_and) = build_loop_case(false, 1);
+    (b_gb, _) = build_loop_case(false, 2);
+    (b_gi, _) = build_loop_case(true, 3);
+    pos_ok = hoist_out(b_add, b_add.m) is #some(#injectiveStream)
+        && hoist_out(b_and, b_and.m) is #some(#idempotentFold)
+        && hoist_out(b_gb, b_gb.m) is #some(#idempotentFold)
+        && hoist_out(b_gi, b_gi.m) is #some(#injectiveStream);
+
+    // Disallowed algebra / non-injective / uses_idx rejections.
+    (b_gf, _) = build_loop_case(true, 4);
+    (b_cn, _) = build_loop_case(true, 5);
+    (b_rp, _) = build_loop_case(true, 6);
+    (b_idx, _) = build_loop_case(true, 7);
+    (b_sub, _) = build_loop_case(true, 8);
+    (b_add_ni, _) = build_loop_case(false, 0);
+    alg_rej = hoist_out(b_gf, b_gf.m) is #none
+        && hoist_out(b_cn, b_cn.m) is #none
+        && hoist_out(b_rp, b_rp.m) is #none
+        && hoist_out(b_idx, b_idx.m) is #none
+        && hoist_out(b_sub, b_sub.m) is #none
+        && hoist_out(b_add_ni, b_add_ni.m) is #none;
+
+    // Loop-use shape rejections: extra non-len use, 2 arrayLen uses (no gamma), bad consumer shell, and
+    // direct try_fuse_projected_stream with invalid prod.prod_body (-1) -> rewrite_coll_producer #none.
+    v_proj_add = get_int(node_outs(b_add.m, n_proj_add), 0, NO_IDX);
+    (m_extra, _, _) = push_node(b_add.m, b_add.r_root, #prim(#add), [v_proj_add, b_add.v_c1], [#int]);
+    b_2len = build_set_base(true);
+    (m_2l0, _, p2l) = push_node(
+        b_2len.m,
+        b_2len.r_root,
+        #prim(#seqOrderedValues),
+        [b_2len.v_mid],
+        [#array(#int)],
+    );
+    vp2l = get_int(p2l, 0, NO_IDX);
+    (m_2l1, _, _) = push_node(m_2l0, b_2len.r_root, #prim(#arrayLen), [vp2l], [#int]);
+    (m_2l2, _, l2o) = push_node(m_2l1, b_2len.r_root, #prim(#arrayLen), [vp2l], [#int]);
+    m_2l_r = set_region_at(m_2l2, b_2len.r_root, get_region_at(m_2l2, b_2len.r_root) with { results = l2o });
+    m_no_live = set_region_at(
+        b_add.m,
+        b_add.r_root,
+        get_region_at(b_add.m, b_add.r_root) with { results = [] },
+    );
+
+    regs_and = collect_subtree_regions(b_and.m, b_and.r_root);
+    uses_and = compute_subtree_uses(b_and.m, regs_and);
+    bad_prod = CollBuilderProducer(
+        region: b_and.r_root,
+        outer_node: b_and.n_pth,
+        init_make_node: b_and.n_make,
+        guarded: #none,
+        prod_theta: b_and.n_pth,
+        prod_body: -1,
+        theta_coll_slot: 1,
+        mid_val: b_and.v_mid,
+        has_remove: false,
+        max_inserts_per_iter: 1,
+        insert_keys: [],
+    );
+    (_, rw_out) = try_fuse_projected_stream(
+        b_and.m,
+        b_and.r_root,
+        regs_and,
+        uses_and,
+        bad_prod,
+        n_proj_and,
+        false,
+        [],
+        #none,
+    );
+
+    shape_rej = hoist_out(b_add, m_extra) is #none
+        && hoist_out(b_2len, m_2l_r) is #none
+        && hoist_out(b_add, m_no_live) is #none
+        && rw_out is #none;
+
+    pos_ok && alg_rej && shape_rej
+}

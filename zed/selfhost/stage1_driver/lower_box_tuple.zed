@@ -1,0 +1,496 @@
+//! Symmetric tuple, array, and tagged-atom payload coercion helpers (`PortCaps = []`) for `lower_box.zed`.
+//!
+//! Coerces bare tuples, `[T]` arrays, and `#atomVal` / `#union` payloads whenever nested element slots
+//! transition between 1-word unboxed scalars/pointers, 2-word boxed tagged-union pairs, or deeper containers.
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import ir.{IR_CALL, IR_CMP, TY_I64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_open_counted_loop};
+import stage1_driver.lower_box_pred.{
+    array_elems_need_coerce_d,
+    atom_payload_needs_coerce_d,
+    find_atom_payload_target,
+    find_atom_tuple_target,
+    find_union_arr_target,
+    find_union_tuple_target,
+    mixed_union_payload,
+    s1_map_key_kind_impl,
+    tagged_val_needs_payload_coerce_d,
+    tuple_needs_elem_promo_d,
+};
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
+import stage1_driver.lower_union.{s1_non_atom_tag_id, s1_union_multi_non_atom};
+import stage1_driver.rc_lower.{
+    emit_alloc_words_rc,
+    emit_box_pair_for_ty,
+    emit_load_tagged_pair,
+    emit_load_typed_word,
+    emit_mark_tagged_ty,
+    emit_mark_word_ty,
+};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_rc, s1_types_rc_flags};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, ModuleEnv};
+
+/// Maximum recursion depth for bounded IR coercion emission across nested containers / unions.
+local COERCE_IR_MAX_DEPTH = 16;
+
+/// Local helper emitting a 1-word runtime C call without importing `lower_box.zed`.
+local lbt_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+    (b1, astart, alen) = irb_push_call_args(em.b, args);
+    (b2, res) = irb_emit(b1, IR_CALL, TY_I64, sym, astart, alen, 0, 0);
+    (Emit(b: b2, exts: ex2), res)
+}
+
+/// Coerces one loaded word [sw] from [sgt] to [swt] within recursion bound [depth].
+local coerce_word_d(mod_env: ModuleEnv, em: Emit, sw: int, sgt: S1Type, swt: S1Type, depth: int) -> (
+    Emit,
+    int,
+)
+    | CompileErr = if depth <= 0 { (em, sw) } else if s1_type_is_tagged(swt) && !s1_type_is_tagged(sgt) {
+    step = match sgt {
+        #tuple(inner_gt) -> {
+            iwt = find_union_tuple_target(mod_env.aliases, swt, inner_gt.len);
+            if iwt.len > 0 && tuple_needs_elem_promo_d(mod_env.aliases, inner_gt, iwt, depth - 1) {
+                match coerce_tuple_elems_d(mod_env, em, #boxed(sw, sgt), iwt, depth - 1) {
+                    #err(e) -> #err(e),
+                    (em1, #boxed(np, _)) -> (em1, np),
+                    (em1, _) -> (em1, sw),
+                }
+            } else { (em, sw) }
+        },
+        #array(ge) -> match find_union_arr_target(mod_env.aliases, swt) {
+            #none -> (em, sw),
+            we -> if array_elems_need_coerce_d(mod_env.aliases, ge, we, depth - 1) {
+                match coerce_array_elems_d(mod_env, em, sw, ge, we, -1, depth - 1) {
+                    #err(e) -> #err(e),
+                    (em1, #arr(np, _, _)) -> (em1, np),
+                    (em1, _) -> (em1, sw),
+                }
+            } else { (em, sw) },
+        },
+        _ -> (em, sw),
+    };
+    match step {
+        #err(e) -> #err(e),
+        (em0, pay_w) -> {
+            tc = if s1_union_multi_non_atom(mod_env.aliases, swt) then s1_non_atom_tag_id(sgt) else 0;
+            (b2, tv) = irb_const_i64(em0.b, tc);
+            emit_box_pair_for_ty(mod_env, Emit(b: b2, exts: em0.exts), tv, pay_w, swt)
+        },
+    }
+} else if !s1_type_is_tagged(swt) && s1_type_is_tagged(sgt) {
+    (b2, pv) = emit_load_typed_word(mod_env, em.b, sw, RC_LAYOUT[#wordBytes], swt);
+    (Emit(b: b2, exts: em.exts), pv)
+} else if s1_type_is_tagged(swt) && s1_type_is_tagged(sgt) {
+    if !tagged_val_needs_payload_coerce_d(mod_env.aliases, sgt, swt, depth - 1) { (em, sw) } else {
+        (b1, tv, pv) = emit_load_tagged_pair(mod_env, em.b, sw, sgt);
+        match coerce_tuple_before_tag_d(
+            mod_env,
+            Emit(b: b1, exts: em.exts),
+            #tagged(tv, pv, sgt),
+            sgt,
+            swt,
+            depth - 1,
+        ) {
+            #err(e) -> #err(e),
+            (em1, #tagged(tv2, pv2, _)) -> emit_box_pair_for_ty(mod_env, em1, tv2, pv2, swt),
+            (em1, _) -> (em1, sw),
+        }
+    }
+} else {
+    match (sgt, swt) {
+        (#tuple(gt), #tuple(wt)) -> if tuple_needs_elem_promo_d(mod_env.aliases, gt, wt, depth - 1) {
+            match coerce_tuple_elems_d(mod_env, em, #boxed(sw, sgt), wt, depth - 1) {
+                #err(e) -> #err(e),
+                (em1, #boxed(np, _)) -> (em1, np),
+                (em1, _) -> (em1, sw),
+            }
+        } else { (em, sw) },
+        (#array(ge), #array(we)) -> if array_elems_need_coerce_d(mod_env.aliases, ge, we, depth - 1) {
+            match coerce_array_elems_d(mod_env, em, sw, ge, we, -1, depth - 1) {
+                #err(e) -> #err(e),
+                (em1, #arr(np, _, _)) -> (em1, np),
+                (em1, _) -> (em1, sw),
+            }
+        } else { (em, sw) },
+        _ -> (em, sw),
+    }
+};
+
+/// Coerces each element slot `k` of tuple [lv] to match `want_ts[k]` within recursion bound [depth].
+local coerce_tuple_elems_d(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ts: [S1Type], depth: int) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = if depth <= 0 { (em, lv) } else {
+    match lv {
+        #boxed(ptr, ty) -> {
+            got_ts: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
+            if !tuple_needs_elem_promo_d(mod_env.aliases, got_ts, want_ts, depth) {
+                (em, #boxed(ptr, #tuple(want_ts)))
+            } else {
+                reb = loop k {
+                    initial .cur = em;
+                    initial .ws: [int] = [];
+                    initial .err: CompileErr | #none = #none;
+                    while k < want_ts.len && err is #none;
+                    gt = if k >= 0 && k < got_ts.len { got_ts[k] } else { #any };
+                    (b1, wk) = emit_load_typed_word(mod_env, cur.b, ptr, k * RC_LAYOUT[#wordBytes], gt);
+                    (cur', ws', err') = match coerce_word_d(
+                        mod_env,
+                        Emit(b: b1, exts: cur.exts),
+                        wk,
+                        gt,
+                        want_ts[k],
+                        depth - 1,
+                    ) {
+                        #err(e) -> (cur, ws, #err(e)),
+                        (em1, nw) -> (em1, ws.push(nw), err),
+                    };
+                };
+                match reb.err {
+                    #err(e) -> #err(e),
+                    #none -> {
+                        (em2, np) = emit_alloc_words_rc(
+                            mod_env.fns.len,
+                            reb.cur,
+                            reb.ws,
+                            s1_types_rc_flags(mod_env, want_ts),
+                        );
+                        (em2, #boxed(np, #tuple(want_ts)))
+                    },
+                }
+            }
+        },
+        #agg(ag) -> if want_ts.len == 0 { (em, #val(0, #unit)) } else if ag.slots.len == want_ts.len
+            && !tuple_needs_elem_promo_d(mod_env.aliases, ag.slot_types, want_ts, depth) {
+            (em, #agg(ag with { slot_types = want_ts, ty = #tuple(want_ts) }))
+        } else {
+            reb = loop k {
+                initial .cur = em;
+                initial .ws: [int] = [];
+                initial .err: CompileErr | #none = #none;
+                while k < want_ts.len && err is #none;
+                wk = gi(ag.slots, k, 0);
+                gt = if k >= 0 && k < ag.slot_types.len { ag.slot_types[k] } else { #int };
+                (cur', ws', err') = match coerce_word_d(mod_env, cur, wk, gt, want_ts[k], depth - 1) {
+                    #err(e) -> (cur, ws, #err(e)),
+                    (em1, nw) -> (em1, ws.push(nw), err),
+                };
+            };
+            match reb.err {
+                #err(e) -> #err(e),
+                #none -> {
+                    (em2, np) = emit_alloc_words_rc(
+                        mod_env.fns.len,
+                        reb.cur,
+                        reb.ws,
+                        s1_types_rc_flags(mod_env, want_ts),
+                    );
+                    (em2, #boxed(np, #tuple(want_ts)))
+                },
+            }
+        },
+        _ -> (em, lv),
+    }
+};
+
+/// Promotes, unboxes, or recursively coerces element slots of tuple [lv] to match [want_ts].
+coerce_tuple_elems(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ts: [S1Type]) -> (Emit, LowerVal)
+    | CompileErr = coerce_tuple_elems_d(mod_env, em, lv, want_ts, COERCE_IR_MAX_DEPTH);
+
+/// Unboxes any mixed-union element slots of a 1-arg tuple atom payload whose bit in [tag_mask] is `0`.
+unwrap_atom_tuple_arg(mod_env: ModuleEnv, em: Emit, lv: LowerVal, tag_mask: int) -> (Emit, LowerVal)
+    | CompileErr {
+    got_ts: [S1Type] = match lv {
+        #boxed(_, #tuple(ts)) -> ts,
+        #agg(ag) -> match ag.ty { #tuple(ts) -> ts, _ -> [] },
+        _ -> [],
+    };
+    if got_ts.len == 0 { (em, lv) } else {
+        plan = loop k {
+            initial .wts: [S1Type] = [];
+            initial .changed = false;
+            while k < got_ts.len;
+            gt = got_ts[k];
+            inner = if bitAnd(tag_mask, shl(1, k)) == 0 then mixed_union_payload(gt) else #any;
+            changed' = changed || !(inner is #any);
+            wts' = wts.push(match inner { #any -> gt, t -> t });
+        };
+        if plan.changed then coerce_tuple_elems(mod_env, em, lv, plan.wts) else (em, lv)
+    }
+}
+
+/// Conditionally coerces payload [pv] of `#tagged(tv, pv, ...)` when `tv == match_tag`.
+local coerce_union_tagged_payload(
+    mod_env: ModuleEnv,
+    em: Emit,
+    tv: int,
+    pv: int,
+    match_tag: int,
+    got_pty: S1Type,
+    want_pty: S1Type,
+    out_ty: S1Type,
+    depth: int,
+) -> (Emit, int) | CompileErr {
+    (b0, tc) = irb_const_i64(em.b, match_tag);
+    (b1, is_hit) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+    (b2, br_i) = irb_emit_br_placeholder(b1, is_hit, b1.block_start.len);
+    (b3, _hit_blk) = irb_open_block(b2);
+    em_h = Emit(b: b3, exts: em.exts);
+    match coerce_word_d(mod_env, em_h, pv, got_pty, want_pty, depth) {
+        #err(e) -> #err(e),
+        (em_c, new_pv) -> {
+            (b4, j_hit) = irb_emit_jmp_placeholder(em_c.b);
+            b5 = irb_patch_br_else(b4, br_i, b4.block_start.len);
+            (b6, _eb) = irb_open_block(b5);
+            (b7, j_else) = irb_emit_jmp_placeholder(b6);
+            join_blk = b7.block_start.len;
+            (b8, _jb) = irb_open_block(b7);
+            (b9, out_pv) = irb_block_param(b8);
+            b9m = emit_mark_tagged_ty(mod_env, b9, tv, out_pv, out_ty);
+            b10 = irb_patch_jmp_phi(
+                irb_patch_jmp_phi(b9m, j_hit, join_blk, [out_pv], [new_pv]),
+                j_else,
+                join_blk,
+                [out_pv],
+                [pv],
+            );
+            (Emit(b: b10, exts: em_c.exts), out_pv)
+        },
+    }
+}
+
+/// Coerces `#tagged` / `#tuple` / `#array` payloads inside [lv] before tagging into [want_ty].
+local coerce_tuple_before_tag_d(
+    mod_env: ModuleEnv,
+    em: Emit,
+    lv: LowerVal,
+    got_ty: S1Type,
+    want_ty: S1Type,
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr = if depth <= 0 { (em, lv) } else {
+    match lv {
+        #tagged(tv, pv, #atomVal(nm, #tuple(gt))) -> {
+            wt = find_atom_tuple_target(mod_env.aliases, want_ty, nm, gt.len);
+            if wt.len > 0 && tuple_needs_elem_promo_d(mod_env.aliases, gt, wt, depth - 1) {
+                match coerce_tuple_elems_d(mod_env, em, #boxed(pv, #tuple(gt)), wt, depth - 1) {
+                    #err(e) -> #err(e),
+                    (em1, #boxed(np, _)) -> (em1, #tagged(tv, np, #atomVal(nm, #tuple(wt)))),
+                    (em1, _) -> (em1, lv),
+                }
+            } else { (em, lv) }
+        },
+        #tagged(tv, pv, #atomVal(nm, got_pty)) -> match find_atom_payload_target(
+            mod_env.aliases,
+            want_ty,
+            nm,
+        ) {
+            #none -> (em, lv),
+            want_pty -> if atom_payload_needs_coerce_d(mod_env.aliases, nm, got_pty, want_ty, depth) {
+                match coerce_word_d(mod_env, em, pv, got_pty, want_pty, depth - 1) {
+                    #err(e) -> #err(e),
+                    (em1, np) -> (em1, #tagged(tv, np, #atomVal(nm, want_pty))),
+                }
+            } else { (em, lv) },
+        },
+        #tagged(tv, pv, #union(gms)) -> if !tagged_val_needs_payload_coerce_d(
+            mod_env.aliases,
+            #union(gms),
+            want_ty,
+            depth,
+        ) { (em, lv) } else {
+            multi_na = s1_union_multi_non_atom(mod_env.aliases, #union(gms));
+            st = loop k {
+                initial .cur = em;
+                initial .cur_pv = pv;
+                initial .cur_ms = gms;
+                initial .err: CompileErr | #none = #none;
+                while k < gms.len && err is #none;
+                step: (int, S1Type, S1Type, S1Type) | #none = match gms[k] {
+                    #atomVal(nm, gp) -> match find_atom_payload_target(mod_env.aliases, want_ty, nm) {
+                        #none -> #none,
+                        wp -> if atom_payload_needs_coerce_d(mod_env.aliases, nm, gp, want_ty, depth) then (
+                            atom_tag_id(nm),
+                            gp,
+                            wp,
+                            #atomVal(nm, wp),
+                        ) else #none,
+                    },
+                    #tuple(gt) -> {
+                        wt = find_union_tuple_target(mod_env.aliases, want_ty, gt.len);
+                        if wt.len > 0 && tuple_needs_elem_promo_d(mod_env.aliases, gt, wt, depth - 1) then (
+                            if multi_na then s1_non_atom_tag_id(#tuple(gt)) else 0,
+                            #tuple(gt),
+                            #tuple(wt),
+                            #tuple(wt),
+                        ) else #none
+                    },
+                    #array(ge) -> match find_union_arr_target(mod_env.aliases, want_ty) {
+                        #none -> #none,
+                        we -> if array_elems_need_coerce_d(mod_env.aliases, ge, we, depth - 1) then (
+                            if multi_na then s1_non_atom_tag_id(#array(ge)) else 0,
+                            #array(ge),
+                            #array(we),
+                            #array(we),
+                        ) else #none,
+                    },
+                    _ -> #none,
+                };
+                (cur', cur_pv', cur_ms', err') = match step {
+                    #none -> (cur, cur_pv, cur_ms, err),
+                    (mt, gp, wp, nm_ty) -> {
+                        nms = cur_ms.set(k, nm_ty);
+                        match coerce_union_tagged_payload(
+                            mod_env,
+                            cur,
+                            tv,
+                            cur_pv,
+                            mt,
+                            gp,
+                            wp,
+                            #union(nms),
+                            depth - 1,
+                        ) {
+                            #err(e) -> (cur, cur_pv, cur_ms, #err(e)),
+                            (em1, npv) -> (em1, npv, nms, err),
+                        }
+                    },
+                };
+            };
+            match st.err { #err(e) -> #err(e), #none -> (st.cur, #tagged(tv, st.cur_pv, #union(st.cur_ms))) }
+        },
+        #arr(p, ge, sl) -> match find_union_arr_target(mod_env.aliases, want_ty) {
+            #none -> (em, lv),
+            we -> coerce_array_elems_d(mod_env, em, p, ge, we, sl, depth - 1),
+        },
+        _ -> match got_ty {
+            #tuple(gt) -> {
+                wt = find_union_tuple_target(mod_env.aliases, want_ty, gt.len);
+                if wt.len > 0 && tuple_needs_elem_promo_d(mod_env.aliases, gt, wt, depth - 1) {
+                    coerce_tuple_elems_d(mod_env, em, lv, wt, depth - 1)
+                } else { (em, lv) }
+            },
+            _ -> (em, lv),
+        },
+    }
+};
+
+/// Coerces tuple/array slots and `#atomVal` / `#tuple` payloads inside [lv] before tagging into [want_ty].
+coerce_tuple_before_tag(mod_env: ModuleEnv, em: Emit, lv: LowerVal, got_ty: S1Type, want_ty: S1Type) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = coerce_tuple_before_tag_d(mod_env, em, lv, got_ty, want_ty, COERCE_IR_MAX_DEPTH);
+
+/// Coerces array [p] from element type [ge] to [we] within recursion bound [depth].
+local coerce_array_elems_d(
+    mod_env: ModuleEnv,
+    em: Emit,
+    p: int,
+    ge: S1Type,
+    we: S1Type,
+    sl: int,
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr {
+    if sl == 0 || depth <= 0 || !array_elems_need_coerce_d(mod_env.aliases, ge, we, depth) {
+        (em, #arr(p, we, sl))
+    } else if !s1_type_is_tagged(we) && !(we is #any) && s1_type_is_tagged(ge) {
+        (b1, erc) = irb_const_i64(em.b, if s1_type_word_is_rc(mod_env, we) then 1 else 0);
+        (em1, np) = lbt_rt_call(
+            mod_env.fns.len,
+            Emit(b: b1, exts: em.exts),
+            "s1_arr_unbox_tagged_rc",
+            [p, erc],
+        );
+        (em1, #arr(np, we, sl))
+    } else {
+        fn_cnt = mod_env.fns.len;
+        (b0, len_v) = irb_load_i64(em.b, p, 0);
+        (em1, out0) = lbt_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "s1_arr_empty", []);
+        (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(em1.b, out0, len_v);
+        (em_g, w) = lbt_rt_call(fn_cnt, Emit(b: b_body, exts: em1.exts), "s1_arr_get_unchecked", [p, i_v]);
+        b_w = emit_mark_word_ty(mod_env, em_g.b, w, ge);
+        match coerce_word_d(mod_env, Emit(b: b_w, exts: em_g.exts), w, ge, we, depth - 1) {
+            #err(e) -> #err(e),
+            (em_c, nw) -> {
+                (b_erc, erc) = irb_const_i64(em_c.b, if s1_type_word_is_rc(mod_env, we) then 1 else 0);
+                (em_p, out1) = lbt_rt_call(
+                    fn_cnt,
+                    Emit(b: b_erc, exts: em_c.exts),
+                    "s1_arr_push_rc",
+                    [out_v, nw, erc],
+                );
+                b_ex = irb_close_counted_loop(em_p.b, hdr_blk, i_v, out_v, out1, br_i);
+                (Emit(b: b_ex, exts: em_p.exts), #arr(out_v, we, sl))
+            },
+        }
+    }
+}
+
+/// Coerces array [p] from element type [ge] to [we] when element word representations differ.
+coerce_array_elems_ir(mod_env: ModuleEnv, em: Emit, p: int, ge: S1Type, we: S1Type, sl: int) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = coerce_array_elems_d(mod_env, em, p, ge, we, sl, COERCE_IR_MAX_DEPTH);
+
+/// Re-boxes existing map [p] values from [gv] to [wv] when value word representations differ.
+coerce_map_vals_ir(mod_env: ModuleEnv, em: Emit, p: int, kty: S1Type, gv: S1Type, wv: S1Type) -> (Emit, int)
+    | CompileErr = if gv is #any || !array_elems_need_coerce_d(mod_env.aliases, gv, wv, COERCE_IR_MAX_DEPTH) {
+    (em, p)
+} else {
+    fn_cnt = mod_env.fns.len;
+    (em1, ks) = lbt_rt_call(fn_cnt, em, "s1_map_to_keys_arr", [p]);
+    (em2, vs) = lbt_rt_call(fn_cnt, em1, "s1_map_to_vals_arr", [p]);
+    (b0, len_v) = irb_load_i64(em2.b, ks, 0);
+    (b1, out0) = irb_const_i64(b0, 0);
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b1, out0, len_v);
+    (em_k, kw) = lbt_rt_call(fn_cnt, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks, i_v]);
+    b_k = emit_mark_word_ty(mod_env, em_k.b, kw, kty);
+    (em_v, vw) = lbt_rt_call(fn_cnt, Emit(b: b_k, exts: em_k.exts), "s1_arr_get_unchecked", [vs, i_v]);
+    b_v = emit_mark_word_ty(mod_env, em_v.b, vw, gv);
+    match coerce_word_d(mod_env, Emit(b: b_v, exts: em_v.exts), vw, gv, wv, COERCE_IR_MAX_DEPTH - 1) {
+        #err(e) -> #err(e),
+        (em_c, nw) -> {
+            (b_kk, kk) = irb_const_i64(em_c.b, s1_map_key_kind_impl(kty));
+            kvr_i = (if s1_type_word_is_rc(mod_env, kty) then 1 else 0)
+                + (if s1_type_word_is_rc(mod_env, wv) then 2 else 0);
+            (b_kv, kvr) = irb_const_i64(b_kk, kvr_i);
+            (em_s, out1) = lbt_rt_call(
+                fn_cnt,
+                Emit(b: b_kv, exts: em_c.exts),
+                "s1_map_set_rc",
+                [out_v, kw, nw, kk, kvr],
+            );
+            b_ex = irb_close_counted_loop(em_s.b, hdr_blk, i_v, out_v, out1, br_i);
+            (Emit(b: b_ex, exts: em_s.exts), out_v)
+        },
+    }
+};
+
+/// Coerces map [lv] to target `Map(wk, wv)`, re-boxing existing values if needed.
+coerce_map_val_ir(mod_env: ModuleEnv, em: Emit, lv: LowerVal, wk: S1Type, wv: S1Type) -> (Emit, LowerVal)
+    | CompileErr = match lv {
+    #val(p, #map(gk, gv)) -> match coerce_map_vals_ir(mod_env, em, p, if gk is #any then wk else gk, gv, wv) {
+        #err(e) -> #err(e),
+        (em1, np) -> (em1, #val(np, #map(wk, wv))),
+    },
+    #val(p, _) -> (em, #val(p, #map(wk, wv))),
+    _ -> (em, lv),
+};

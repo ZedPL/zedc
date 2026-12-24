@@ -1,0 +1,491 @@
+//! Uniform 1-word heap boxing/unboxing, runtime-call emission, struct scalarization, and coercion
+//! (`PortCaps = []`).
+
+import bytes_util.{gi};
+import ir.{IR_CALL, TY_F64, TY_I64};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_call_word,
+    irb_new,
+    irb_param,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.rc_lower.{
+    emit_alloc_words_rc,
+    emit_box_pair_for_ty,
+    emit_load_tagged_pair,
+    emit_load_typed_word,
+    emit_mark_tagged_ty,
+    emit_mark_word_ty,
+};
+import stage1_driver.rc_meta.{RC_LAYOUT, s1_type_word_is_rc, s1_types_rc_flags};
+import stage1_driver.lower_box_ext.{
+    coerce_record_to_main_args,
+    emit_single_param_slot,
+    promote_any_to_tagged,
+    retag_tagged_for_target,
+};
+import stage1_driver.lower_box_pred.{
+    s1_is_struct_or_struct_union,
+    s1_map_key_kind_impl,
+    unwrap_tagged_inner_ty,
+    val_type_of_impl,
+};
+import stage1_driver.lower_box_tuple.{
+    coerce_array_elems_ir,
+    coerce_map_val_ir,
+    coerce_tuple_before_tag,
+    coerce_tuple_elems,
+};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
+import stage1_driver.lower_union.{
+    s1_coerce_compat_env,
+    s1_non_atom_tag_id,
+    s1_record_matches_struct,
+    s1_struct_same_layout,
+    s1_struct_same_order,
+    s1_union_multi_non_atom,
+};
+import stage1_driver.s1_types.{S1Type, s1_coerce_ok_env, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, empty_struct_layout, err_check};
+
+/// Scalarization, tuple key arity, and tagged-word ABI constants.
+local BOX_ABI = { #maxScalarFields -> 2, #pairArity -> 2, #tripleArity -> 3, #taggedWords -> 2 };
+
+/// Returns `true` iff struct [sl] uses zero-allocation inline SSA scalarization (`<= 2` `int`/`bool` fields).
+s1_struct_is_scalarized(sl: StructLayout) -> bool = sl.fields.len <= BOX_ABI[#maxScalarFields]
+    && loop k {
+        initial .ok = true;
+        while k < sl.fields.len && ok;
+        hd = if k >= 0 && k < sl.has_defaults.len { sl.has_defaults[k] } else { false };
+        ft = if k >= 0 && k < sl.field_types.len { sl.field_types[k] } else { #any };
+        if hd || !match ft { #int -> true, #bool -> true, _ -> false } {
+            ok' = false;
+        };
+    }.ok;
+
+/// Classifies a `Map`/`Set` key `S1Type` into its `rt_shim.c` key-kind tag.
+s1_map_key_kind(kty: S1Type) -> int = s1_map_key_kind_impl(kty);
+
+/// Returns the static `S1Type` carried by any `LowerVal`.
+val_type_of(lv: LowerVal) -> S1Type = val_type_of_impl(lv);
+
+/// Looks up `StructLayout` by name [sname] in [mod_env], or returns `empty_struct_layout()`.
+lookup_struct_layout(
+    mod_env: ModuleEnv,
+    sname: Utf8String,
+) -> StructLayout = match mod_env.struct_by_name.get(sname) {
+    #notFound -> empty_struct_layout(),
+    sidx -> if sidx >= 0 && sidx < mod_env.structs.len { mod_env.structs[sidx] } else {
+        empty_struct_layout()
+    },
+};
+
+/// Builds a fresh scalarized `AggVal` for struct [sl] from ordered 1-word vregs [slots].
+make_scalar_struct_agg(sl: StructLayout, slots: [int]) -> AggVal {
+    built = loop k {
+        initial .fm: Map(Utf8String, int) = Map();
+        initial .ft: Map(Utf8String, S1Type) = Map();
+        while k < sl.fields.len;
+        fnm = sl.fields[k];
+        fty = if k >= 0 && k < sl.field_types.len { sl.field_types[k] } else { #int };
+        fm' = fm.set(fnm, gi(slots, k, 0));
+        ft' = ft.set(fnm, fty);
+    };
+    AggVal(
+        fields: built.fm,
+        field_types: built.ft,
+        slot_names: sl.fields,
+        slots:,
+        slot_types: sl.field_types,
+        ty: #struct(sl.name),
+    )
+}
+
+/// Emits a SysV call returning [ret_ty] (`TY_I64` or `TY_F64`) to runtime helper [cname].
+local emit_rt_call_ty(fn_cnt: int, em: Emit, ret_ty: int, cname: Utf8String, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+    (b1, astart, alen) = irb_push_call_args(em.b, args);
+    (b2, res) = irb_emit(b1, IR_CALL, ret_ty, sym, astart, alen, 0, 0);
+    (Emit(b: b2, exts: ex2), res)
+}
+
+/// Emits a 1-word SysV call to runtime helper [cname] with argument vregs [args].
+emit_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) = emit_rt_call_ty(
+    fn_cnt,
+    em,
+    TY_I64,
+    cname,
+    args,
+);
+
+/// Emits a SysV call returning `TY_F64` (`xmm0`) to runtime helper [cname] with argument vregs [args].
+emit_rt_call_f64(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) = emit_rt_call_ty(
+    fn_cnt,
+    em,
+    TY_F64,
+    cname,
+    args,
+);
+
+/// Emits a 2-word SysV call (`S1Word { tag, val }`) to runtime helper [cname] with argument vregs [args].
+emit_rt_call_word(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+    (b1, lo, hi) = irb_emit_call_word(em.b, sym, args);
+    (Emit(b: b1, exts: ex2), lo, hi)
+}
+
+/// Allocates a heap-boxed `n`-word object storing [words] contiguously at `k * WORD_BYTES`.
+emit_alloc_words(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
+    n = words.len;
+    (b0, nw) = irb_const_i64(em.b, if n > 0 then n else 1);
+    (em1, ptr) = emit_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "zed_s1_alloc", [nw]);
+    b_done = loop k {
+        initial .cur = em1.b;
+        while k < n;
+        cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * RC_LAYOUT[#wordBytes]);
+    }.cur;
+    (Emit(b: b_done, exts: em1.exts), ptr)
+}
+
+/// Converts any `LowerVal` into a single 64-bit SSA word with exact Perceus RC metadata using [mod_env].
+box_val_to_word_env(mod_env: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
+    #tagged(tv, pv, ty) -> emit_box_pair_for_ty(mod_env, em, tv, pv, ty),
+    #agg(ag) -> {
+        n = ag.slots.len;
+        if n == 0 {
+            (b1, z) = irb_const_i64(em.b, 0);
+            (Emit(b: b1, exts: em.exts), z)
+        } else if n == 1 && s1_is_struct_or_struct_union(ag.ty) { (em, gi(ag.slots, 0, 0)) } else {
+            emit_alloc_words_rc(mod_env.fns.len, em, ag.slots, s1_types_rc_flags(mod_env, ag.slot_types))
+        }
+    },
+    _ -> box_val_to_word(mod_env.fns.len, em, lv),
+};
+
+/// Converts any `LowerVal` into a single 64-bit SSA word vreg for storage.
+box_val_to_word(fn_cnt: int, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
+    #val(v, ty) -> match ty { #f64 -> emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [v]), _ -> (em, v) },
+    #arr(p, _, _) -> (em, p),
+    #boxed(p, _) -> (em, p),
+    #tagged(tv, pv, _) -> emit_rt_call(fn_cnt, em, "s1_box_pair", [tv, pv]),
+    #agg(ag) -> {
+        n = ag.slots.len;
+        if n == 0 {
+            (b1, z) = irb_const_i64(em.b, 0);
+            (Emit(b: b1, exts: em.exts), z)
+        } else if n == 1 && s1_is_struct_or_struct_union(ag.ty) { (em, gi(ag.slots, 0, 0)) } else {
+            emit_alloc_words(fn_cnt, em, ag.slots)
+        }
+    },
+    #void -> {
+        (b1, z) = irb_const_i64(em.b, 0);
+        (Emit(b: b1, exts: em.exts), z)
+    },
+    #term -> err_check("cannot box terminated expression"),
+};
+
+/// Reconstructs a typed `LowerVal` from a 1-word SSA vreg [wv] given expected static `S1Type` [ty].
+unbox_word_to_val(mod_env: ModuleEnv, em: Emit, wv: int, ty: S1Type) -> (
+    Emit,
+    LowerVal,
+) = if s1_type_is_tagged(ty) {
+    (b2, tv, pv) = emit_load_tagged_pair(mod_env, em.b, wv, ty);
+    (Emit(b: b2, exts: em.exts), #tagged(tv, pv, ty))
+} else {
+    match ty {
+        #f64 -> {
+            (em1, fv) = emit_rt_call_f64(mod_env.fns.len, em, "s1_f64_from_bits", [wv]);
+            (em1, #val(fv, #f64))
+        },
+        #array(ety) -> (em, #arr(wv, ety, -1)),
+        #struct(sname) -> match mod_env.struct_by_name.get(sname) {
+            #notFound -> (em, #boxed(wv, ty)),
+            sidx -> {
+                sl = if sidx >= 0 && sidx < mod_env.structs.len { mod_env.structs[sidx] } else {
+                    empty_struct_layout()
+                };
+                if !s1_struct_is_scalarized(sl) { (em, #boxed(wv, ty)) } else if sl.fields.len == 0 {
+                    (em, #agg(make_scalar_struct_agg(sl, [])))
+                } else if sl.fields.len == 1 { (em, #agg(make_scalar_struct_agg(sl, [wv]))) } else {
+                    t0 = if sl.field_types.len > 0 then sl.field_types[0] else #any;
+                    t1 = if sl.field_types.len > 1 then sl.field_types[1] else #any;
+                    (b1, f0) = emit_load_typed_word(mod_env, em.b, wv, 0, t0);
+                    (b2, f1) = emit_load_typed_word(mod_env, b1, wv, RC_LAYOUT[#wordBytes], t1);
+                    (Emit(b: b2, exts: em.exts), #agg(make_scalar_struct_agg(sl, [f0, f1])))
+                }
+            },
+        },
+        #tuple(ts) -> if ts.len == 0 then (em, #val(wv, #unit)) else (em, #boxed(wv, ty)),
+        #record(_, _) -> (em, #boxed(wv, ty)),
+        _ -> (em, #val(wv, ty)),
+    }
+};
+
+/// Packs a structural record `#agg(ag)` into nominal struct [sname] in canonical declaration field order.
+pack_record_as_struct_env(mod_env: ModuleEnv, em: Emit, ag: AggVal, sname: Utf8String) -> (Emit, LowerVal)
+    | CompileErr {
+    sl = lookup_struct_layout(mod_env, sname);
+    ord = loop k {
+        initial .ws: [int] = [];
+        initial .ok = true;
+        while k < sl.fields.len && ok;
+        fnm = sl.fields[k];
+        if ag.fields.contains(fnm) {
+            ws' = ws.push(ag.fields.get(fnm));
+        } else {
+            ok' = false;
+        };
+    };
+    if !ord.ok {
+        err_check("missing field converting record to struct `" ++ sname ++ "`")
+    } else if s1_struct_is_scalarized(sl) { (em, #agg(make_scalar_struct_agg(sl, ord.ws))) } else {
+        (em1, ptr) = emit_alloc_words_rc(
+            mod_env.fns.len,
+            em,
+            ord.ws,
+            s1_types_rc_flags(mod_env, sl.field_types),
+        );
+        (em1, #boxed(ptr, #struct(sl.name)))
+    }
+}
+
+/// Reorders fields of boxed struct [gsn] at [ptr] into target struct [wsn]'s declaration order.
+local repack_boxed_struct_env(mod_env: ModuleEnv, em: Emit, ptr: int, gsn: Utf8String, wsn: Utf8String) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    src_sl = lookup_struct_layout(mod_env, gsn);
+    dst_sl = lookup_struct_layout(mod_env, wsn);
+    ord = loop k {
+        initial .b = em.b;
+        initial .ws: [int] = [];
+        initial .ok = true;
+        while k < dst_sl.fields.len && ok;
+        fnm = dst_sl.fields[k];
+        match src_sl.field_index.get(fnm) {
+            #notFound -> {
+                ok' = false;
+            },
+            si -> {
+                fty = if si >= 0 && si < src_sl.field_types.len then src_sl.field_types[si] else #any;
+                (b1, wv) = emit_load_typed_word(mod_env, b, ptr, si * RC_LAYOUT[#wordBytes], fty);
+                b' = b1;
+                ws' = ws.push(wv);
+            },
+        };
+    };
+    em0 = Emit(b: ord.b, exts: em.exts);
+    if !ord.ok {
+        err_check("missing field converting struct `" ++ gsn ++ "` to `" ++ wsn ++ "`")
+    } else if s1_struct_is_scalarized(dst_sl) { (em0, #agg(make_scalar_struct_agg(dst_sl, ord.ws))) } else {
+        (em1, np) = emit_alloc_words_rc(
+            mod_env.fns.len,
+            em0,
+            ord.ws,
+            s1_types_rc_flags(mod_env, dst_sl.field_types),
+        );
+        (em1, #boxed(np, #struct(dst_sl.name)))
+    }
+}
+
+/// Promotes any `LowerVal` to 2-word `(tag, pay)` for target union [want_ty].
+promote_to_tagged_box_for(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (
+    Emit,
+    int,
+    int,
+    S1Type,
+)
+    | CompileErr = match lv {
+    #tagged(tv, pv, ty) -> retag_tagged_for_target(mod_env, em, tv, pv, ty, want_ty),
+    #val(w, #any) -> promote_any_to_tagged(mod_env, em, w, want_ty),
+    _ -> match box_val_to_word_env(mod_env, em, lv) {
+        #err(e) -> #err(e),
+        (em1, w) -> {
+            gty = val_type_of(lv);
+            tag_c = if s1_union_multi_non_atom(mod_env.aliases, want_ty) then s1_non_atom_tag_id(gty) else 0;
+            (b2, tv) = irb_const_i64(em1.b, tag_c);
+            (Emit(b: b2, exts: em1.exts), tv, w, gty)
+        },
+    },
+};
+
+/// Promotes any `LowerVal` to 2-word `(tag, pay)` over `Emit` with exact Perceus RC metadata.
+promote_to_tagged_box_env(mod_env: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, int, int, S1Type)
+    | CompileErr = promote_to_tagged_box_for(mod_env, em, lv, #any);
+
+/// Promotes any `LowerVal` to 2-word `(tag, pay)` over `Emit`.
+promote_to_tagged_box(fn_cnt: int, em: Emit, lv: LowerVal) -> (Emit, int, int, S1Type)
+    | CompileErr = match lv {
+    #tagged(tv, pv, ty) -> (em, tv, pv, ty),
+    _ -> match box_val_to_word(fn_cnt, em, lv) {
+        #err(e) -> #err(e),
+        (em1, w) -> {
+            (b2, z) = irb_const_i64(em1.b, 0);
+            (Emit(b: b2, exts: em1.exts), z, w, val_type_of(lv))
+        },
+    },
+};
+
+/// Validates [lv] against expected [want_ty] and coerces containers/structs/unions.
+coerce_val_to_type(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (Emit, LowerVal)
+    | CompileErr {
+    got_ty = val_type_of(lv);
+    if !s1_coerce_ok_env(mod_env.aliases, got_ty, want_ty)
+        && !s1_coerce_compat_env(mod_env, got_ty, want_ty) {
+        err_check(
+            "type mismatch: expected `"
+                ++ s1_type_describe(want_ty)
+                ++ "`, got `"
+                ++ s1_type_describe(got_ty)
+                ++ "`",
+        )
+    } else if s1_type_is_tagged(want_ty) {
+        match coerce_tuple_before_tag(mod_env, em, lv, got_ty, want_ty) {
+            #err(e) -> #err(e),
+            (em0, lv0) -> match promote_to_tagged_box_for(mod_env, em0, lv0, want_ty) {
+                #err(e) -> #err(e),
+                (em1, tv, pv, _t) -> (em1, #tagged(tv, pv, want_ty)),
+            },
+        }
+    } else {
+        (em_u, lv_u) = match lv {
+            #tagged(_, pv, #union(ms)) -> unbox_word_to_val(
+                mod_env,
+                em,
+                pv,
+                unwrap_tagged_inner_ty(mod_env.aliases, #union(ms), want_ty),
+            ),
+            #tagged(_, pv, #alias(anm)) -> unbox_word_to_val(
+                mod_env,
+                em,
+                pv,
+                unwrap_tagged_inner_ty(mod_env.aliases, #alias(anm), want_ty),
+            ),
+            _ -> (em, lv),
+        };
+        match want_ty {
+            #struct(wsn) -> match lv_u {
+                #agg(ag) -> match ag.ty {
+                    #record(fns, _) -> if s1_record_matches_struct(
+                        mod_env,
+                        fns,
+                        wsn,
+                    ) then pack_record_as_struct_env(mod_env, em_u, ag, wsn) else (em_u, lv_u),
+                    #struct(gsn) -> if s1_struct_same_order(mod_env, gsn, wsn)
+                        && s1_struct_is_scalarized(lookup_struct_layout(mod_env, wsn)) {
+                        (em_u, #agg(ag with { ty = want_ty }))
+                    } else if s1_struct_same_layout(mod_env, gsn, wsn) {
+                        pack_record_as_struct_env(mod_env, em_u, ag, wsn)
+                    } else { (em_u, lv_u) },
+                    _ -> (em_u, lv_u),
+                },
+                #boxed(p, #struct(gsn)) -> if s1_struct_same_order(mod_env, gsn, wsn)
+                    && !s1_struct_is_scalarized(lookup_struct_layout(mod_env, wsn)) {
+                    (em_u, #boxed(p, want_ty))
+                } else if s1_struct_same_layout(mod_env, gsn, wsn) {
+                    repack_boxed_struct_env(mod_env, em_u, p, gsn, wsn)
+                } else { (em_u, lv_u) },
+                _ -> (em_u, lv_u),
+            },
+            #int -> match lv_u {
+                #boxed(p, #struct(gsn)) -> if gsn == "num_int::Int" then (em_u, #val(p, #int)) else (
+                    em_u,
+                    lv_u,
+                ),
+                _ -> (em_u, lv_u),
+            },
+            #array(we) -> match lv_u {
+                #arr(p, ge, sl) -> {
+                    unbox_t = !s1_type_is_tagged(we)
+                        && !(we is #any)
+                        && (s1_type_is_tagged(ge)
+                            || ge is #any && !(we is #tuple(_)) && !(we is #record(_, _)) && sl != 0);
+                    if unbox_t {
+                        (b1, erc) = irb_const_i64(em_u.b, if s1_type_word_is_rc(mod_env, we) then 1 else 0);
+                        (em1, np) = emit_rt_call(
+                            mod_env.fns.len,
+                            Emit(b: b1, exts: em_u.exts),
+                            "s1_arr_unbox_tagged_rc",
+                            [p, erc],
+                        );
+                        inner_ge = unwrap_tagged_inner_ty(mod_env.aliases, ge, we);
+                        coerce_array_elems_ir(mod_env, em1, np, inner_ge, we, sl)
+                    } else { coerce_array_elems_ir(mod_env, em_u, p, ge, we, sl) }
+                },
+                _ -> (em_u, lv_u),
+            },
+            #map(wk, wv) -> coerce_map_val_ir(mod_env, em_u, lv_u, wk, wv),
+            #set(_) -> match lv_u { #val(p, _) -> (em_u, #val(p, want_ty)), _ -> (em_u, lv_u) },
+            #tuple(ts) -> coerce_tuple_elems(mod_env, em_u, lv_u, ts),
+            #mainArgs -> coerce_record_to_main_args(mod_env, em_u, lv_u),
+            _ -> (em_u, lv_u),
+        }
+    }
+}
+
+/// Validates [lv] against [want_ty] and boxes it into one 64-bit SSA word in one step.
+coerce_and_box_word(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (Emit, int)
+    | CompileErr = match coerce_val_to_type(mod_env, em, lv, want_ty) {
+    #err(e) -> #err(e),
+    (em1, cv) -> box_val_to_word_env(mod_env, em1, cv),
+};
+
+/// Allocates incoming `IR_PARAM` vregs for all formal parameters of [sig].
+emit_fn_params_box(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String, LowerVal), [int]) {
+    init = loop p {
+        initial .b = irb_new(sig.is_cryptosafe);
+        initial .env: Map(Utf8String, LowerVal) = Map();
+        initial .wipes: [int] = [];
+        initial .pidx = 0;
+        while p < sig.arity;
+        pname = if p >= 0 && p < sig.param_names.len { sig.param_names[p] } else { "" };
+        pty = if p >= 0 && p < sig.param_types.len { sig.param_types[p] } else { #int };
+        psec = gi(sig.param_secret, p, 0);
+        if s1_type_is_tagged(pty) {
+            (b1, tv) = irb_param(b, pidx, psec);
+            (b2, pv) = irb_param(b1, pidx + 1, psec);
+            b' = emit_mark_tagged_ty(mod_env, b2, tv, pv, pty);
+            env' = env.set(pname, #tagged(tv, pv, pty));
+            wipes' = if psec != 0 then wipes.push(tv).push(pv) else wipes;
+            pidx' = pidx + BOX_ABI[#taggedWords];
+        } else {
+            sc_sl = match pty {
+                #struct(sname) -> {
+                    sl = lookup_struct_layout(mod_env, sname);
+                    if s1_struct_is_scalarized(sl) then sl else #none
+                },
+                _ -> #none,
+            };
+            match sc_sl {
+                #none -> {
+                    (b1, lv, w2) = emit_single_param_slot(mod_env, b, pidx, psec, pty, wipes);
+                    (b', env', wipes', pidx') = (b1, env.set(pname, lv), w2, pidx + 1);
+                },
+                sl -> {
+                    fl = loop k {
+                        initial .cb = b;
+                        initial .sl_vs: [int] = [];
+                        initial .cw = wipes;
+                        while k < sl.fields.len;
+                        (bn, fv) = irb_param(cb, pidx + k, psec);
+                        ft = if k < sl.field_types.len { sl.field_types[k] } else { #any };
+                        bm = emit_mark_word_ty(mod_env, bn, fv, ft);
+                        (cb', sl_vs', cw') = (bm, sl_vs.push(fv), if psec != 0 then cw.push(fv) else cw);
+                    };
+                    (b', env', wipes', pidx') = (
+                        fl.cb,
+                        env.set(pname, #agg(make_scalar_struct_agg(sl, fl.sl_vs))),
+                        fl.cw,
+                        pidx + sl.fields.len,
+                    );
+                },
+            };
+        };
+    };
+    (init.b, init.env, init.wipes)
+}

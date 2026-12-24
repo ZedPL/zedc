@@ -1,0 +1,356 @@
+//! $O(V + E)$ Phases 2 and 3 of `stream_fuse`: one-sided unindexed join lowering and remap-conservation
+//! static `distinct` elision.
+//!
+//! Mirrors: crates/zed-opt/src/stream_fuse_lower.rs (Phases 2–3: `run_one_sided_join_lowering`,
+//! `match_one_sided_left`, `run_distinct_elision`, `output_mask`) 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//! Phase 4 (`run_push_pull_fusion`) lives in `opt.stream_fuse_lower_fuse`.
+//!
+//! ## Invariants
+//! - Phase 2 only lowers single-use, non-output, same-region/same-scope, non-stateful left operands probing
+//!   an indexed right-hand `Arrangement`.
+//! - Phase 3 only elides non-impure `Distinct` stages backed by upstream distinctness and pair-injective
+//!   sound remap-conservation witnesses.
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import opt.stream_fuse_cert.{StreamFuseCertBuilder, cert_builder_push};
+import opt.stream_fuse_cse.{compact_redirected_plan};
+import verify.stream_fuse_check_types.{
+    ElideDistinctStep,
+    OneSidedJoinStep,
+    OptStageId,
+    key_extractor_eq,
+    order_tag_eq,
+    stream_stage_default,
+};
+import zir.arr.{get_bool, get_int};
+import zir.stream_ir.{
+    OptStreamWitness,
+    StageJoinInfo,
+    StreamInjectivityWitness,
+    StreamPlan,
+    StreamStage,
+    StreamStageKind,
+    preserves_key_uniqueness,
+    stage_use_counts,
+    stream_witness_is_sound_for_distinct_elision,
+};
+import zir.stream_ir_ops.{stream_effect_is_impure, stream_map_is_pair_injective};
+
+/// Result of inspecting a candidate left operand for Phase-2 one-sided join lowering.
+///
+/// ## Fields
+/// - [matched]: `true` when the left operand is eligible for one-sided lowering.
+/// - [ephemeral]: Direct ephemeral stream stage ID probing the right arrangement.
+/// - [eliminated_arr]: Optional bypassed single-use `IdentityKey` left arrangement.
+struct OneSidedLeftMatch { matched: bool, ephemeral: int, eliminated_arr: OptStageId }
+
+/// Output of a Phase-2 or Phase-3 optimization pass.
+///
+/// ## Fields
+/// - [plan]: Compacted `StreamPlan` produced by the phase.
+/// - [cert]: Updated `StreamFuseCertBuilder`.
+/// - [count]: Number of rewrites applied in this phase.
+struct LowerPhaseOut { plan: StreamPlan, cert: StreamFuseCertBuilder, count: int }
+
+/// Optional `(witness_stage, witness)` provenance carried along distinct streams in Phase 3.
+///
+/// ## Variants
+/// - [#none]: No upstream witness-bearing `Map` stage recorded.
+/// - [#some]: Pair `(stage_id, witness)` of the latest pair-injective `Map` witness.
+type OptStageWit = #none | #some((int, StreamInjectivityWitness));
+
+/// Builds a boolean mask flagging every observable output stage ID of [plan].
+///
+/// ## Params
+/// - [plan]: Target `StreamPlan`.
+///
+/// ## Returns
+/// Boolean array of length `plan.stages.len`.
+output_mask(plan: StreamPlan) -> [bool] = loop i {
+    initial .mask = fill_bools(plan.stages.len, false);
+    while i < plan.outputs.len;
+    mask' = set_bool(mask, get_int(plan.outputs, i, -1), true);
+}.mask;
+
+/// Returns `true` iff [kind] is an `#arrangement` stage.
+///
+/// ## Params
+/// - [kind]: Candidate `StreamStageKind`.
+///
+/// ## Returns
+/// `true` for `#arrangement`.
+local is_arrangement(kind: StreamStageKind) -> bool = match kind { #arrangement(_) -> true, _ -> false };
+
+/// Returns `true` iff [kind] carries persistent internal state or scope transitions that disqualify it as an
+/// ephemeral unindexed left probe stream.
+///
+/// ## Params
+/// - [kind]: Candidate `StreamStageKind`.
+///
+/// ## Returns
+/// `true` for `Arrangement`, `Integrate`, `Delay`, `EnterScope`, `LeaveScope`, or `NestedFixFeedback`.
+local is_stateful_stage_kind(kind: StreamStageKind) -> bool = match kind {
+    #arrangement(_) -> true,
+    #integrate(_) -> true,
+    #delay(_, _) -> true,
+    #enterScope(_, _) -> true,
+    #leaveScope(_) -> true,
+    #nestedFixFeedback(_, _) -> true,
+    _ -> false,
+};
+
+/// Checks whether [left_stage] (at [left]) qualifies as an ephemeral stream (or single-use `IdentityKey`
+/// arrangement over one) for join [stage].
+///
+/// ## Params
+/// - [plan]: Phase-2 `StreamPlan`.
+/// - [stage]: Candidate `StreamJoin` / `StreamSemijoin` stage.
+/// - [left_stage]: Resolved left operand `StreamStage`.
+/// - [left]: Left operand stage index.
+/// - [redirect]: Active Phase-2 redirect array (`-1` = unredirected).
+///
+/// ## Returns
+/// [OneSidedLeftMatch] indicating eligibility and any bypassed left arrangement.
+local match_one_sided_left(
+    plan: StreamPlan,
+    stage: StreamStage,
+    left_stage: StreamStage,
+    left: int,
+    redirect: [int],
+) -> OneSidedLeftMatch {
+    no_match = OneSidedLeftMatch(matched: false, ephemeral: 0, eliminated_arr: #none);
+    match left_stage.kind {
+        #arrangement(a) -> {
+            inp_stage = if a.input >= 0 && a.input < plan.stages.len { plan.stages[a.input] } else {
+                stream_stage_default()
+            };
+            can_bypass = key_extractor_eq(a.key_extractor, #identityKey)
+                && left_stage.region_id == stage.region_id
+                && left_stage.scope == stage.scope
+                && order_tag_eq(left_stage.order, stage.order)
+                && !stream_effect_is_impure(left_stage.effect)
+                && get_int(redirect, left, -1) < 0
+                && !is_stateful_stage_kind(inp_stage.kind);
+            if can_bypass {
+                OneSidedLeftMatch(matched: true, ephemeral: a.input, eliminated_arr: #some(left))
+            } else { no_match }
+        },
+        other -> if is_stateful_stage_kind(other) { no_match } else if left_stage.region_id == stage.region_id
+            && left_stage.scope == stage.scope {
+            OneSidedLeftMatch(matched: true, ephemeral: left, eliminated_arr: #none)
+        } else { no_match },
+    }
+}
+
+/// Phase 2: Lowers single-use ephemeral-left `StreamJoin` / `StreamSemijoin` stages probing an indexed
+/// right-hand `Arrangement` to one-sided unindexed probes.
+///
+/// ## Params
+/// - [plan]: Input `StreamPlan` entering Phase 2.
+/// - [cert]: Rolling `StreamFuseCertBuilder`.
+///
+/// ## Returns
+/// [LowerPhaseOut] with compacted plan, updated cert builder, and lowered count.
+run_one_sided_join_lowering(plan: StreamPlan, cert: StreamFuseCertBuilder) -> LowerPhaseOut {
+    n = plan.stages.len;
+    uses = stage_use_counts(plan);
+    is_output = output_mask(plan);
+    no_match = OneSidedLeftMatch(matched: false, ephemeral: 0, eliminated_arr: #none);
+    pass = loop idx {
+        initial .stages: [StreamStage] = [];
+        initial .red = fill_ints(n, -1);
+        initial .lowered = 0;
+        initial .cb = cert;
+        while idx < n;
+        st = plan.stages[idx];
+        // Match non-lowered StreamJoin or StreamSemijoin stages.
+        cand = match st.kind {
+            #streamJoin(j) -> ({
+                ok: !j.one_sided_left_ephemeral,
+                left: j.left,
+                right: j.right,
+                is_semi: false,
+            }),
+            #streamSemijoin(j) -> ({
+                ok: !j.one_sided_left_ephemeral,
+                left: j.left,
+                right: j.right,
+                is_semi: true,
+            }),
+            _ -> ({ ok: false, left: 0, right: 0, is_semi: false }),
+        };
+        lm = if cand.ok && cand.left >= 0 && cand.left < plan.stages.len {
+            r_st = if cand.right >= 0 && cand.right < plan.stages.len { plan.stages[cand.right] } else {
+                stream_stage_default()
+            };
+            if is_arrangement(r_st.kind)
+                && get_int(uses, cand.left, 0) == 1
+                && !get_bool(is_output, cand.left, false)
+                && cand.left != cand.right {
+                match_one_sided_left(plan, st, plan.stages[cand.left], cand.left, red)
+            } else { no_match }
+        } else { no_match };
+        if lm.matched {
+            red' = match lm.eliminated_arr {
+                #some(_) -> set_int(red, cand.left, lm.ephemeral),
+                #none -> red,
+            };
+            jinfo = StageJoinInfo(left: cand.left, right: cand.right, one_sided_left_ephemeral: true);
+            new_kind: StreamStageKind = if cand.is_semi then #streamSemijoin(jinfo) else #streamJoin(jinfo);
+            stages' = stages.push(st with { kind = new_kind });
+            lowered' = lowered + 1;
+            cb' = cert_builder_push(
+                cb,
+                #oneSidedJoin(
+                    OneSidedJoinStep(
+                        join_stage: st.id,
+                        is_semijoin: cand.is_semi,
+                        ephemeral_stream: lm.ephemeral,
+                        indexed_arrangement: cand.right,
+                        eliminated_arrangement: lm.eliminated_arr,
+                    ),
+                ),
+            );
+        } else {
+            stages' = stages.push(st);
+        };
+    };
+    if pass.lowered == 0 { LowerPhaseOut(plan:, cert: pass.cb, count: 0) } else {
+        updated = StreamPlan(stages: pass.stages, outputs: plan.outputs);
+        LowerPhaseOut(plan: compact_redirected_plan(updated, pass.red), cert: pass.cb, count: pass.lowered)
+    }
+}
+
+/// Per-stage distinctness and witness provenance recorded in Phase 3.
+///
+/// ## Fields
+/// - [is_distinct]: `true` when the integrated Z-set output is provably distinct.
+/// - [wit]: Provenance of the latest pair-injective `Map` witness.
+local struct DistinctFact { is_distinct: bool, wit: OptStageWit }
+
+/// Loop state of the Phase 3 sweep in [run_distinct_elision].
+///
+/// ## Fields
+/// - [facts]: Per-stage [DistinctFact] pushed in topological stage order.
+/// - [red]: Dense redirect table (`-1` = retained, `>= 0` = redirect target).
+/// - [elided]: Number of `Distinct` stages elided so far.
+/// - [cb]: Rolling `StreamFuseCertBuilder`.
+struct DistinctAcc { facts: [DistinctFact], red: [int], elided: int, cb: StreamFuseCertBuilder }
+
+/// Reads the upstream [DistinctFact] at [inp], or a non-distinct default when out of bounds.
+local fact_at(facts: [DistinctFact], inp: int) -> DistinctFact = if inp >= 0 && inp < facts.len {
+    facts[inp]
+} else { DistinctFact(is_distinct: false, wit: #none) };
+
+/// Copies distinctness and witness provenance from input [inp] for the current stage.
+///
+/// ## Params
+/// - [acc]: Current [DistinctAcc].
+/// - [inp]: Upstream stage supplying the facts.
+///
+/// ## Returns
+/// Updated [DistinctAcc] with the inherited fact pushed.
+local distinct_inherit(acc: DistinctAcc, inp: int) -> DistinctAcc = acc with {
+    facts = acc.facts.push(fact_at(acc.facts, inp)),
+};
+
+/// Elides `Distinct` stage [st] at [idx] when its input [inp] is already distinct.
+///
+/// ## Params
+/// - [acc]: Current [DistinctAcc].
+/// - [st]: The `Distinct` stage.
+/// - [idx]: Dense position of [st].
+/// - [inp]: Upstream stage of [st].
+///
+/// ## Returns
+/// Updated [DistinctAcc]; the output of a `Distinct` stage is always distinct.
+local distinct_visit_distinct(acc: DistinctAcc, st: StreamStage, idx: int, inp: int) -> DistinctAcc {
+    up = fact_at(acc.facts, inp);
+    marked = acc with { facts = acc.facts.push(DistinctFact(is_distinct: true, wit: #none)) };
+    if !stream_effect_is_impure(st.effect) && up.is_distinct {
+        // Redirect the stage to its input and certify the elision with the witness chain.
+        (ws, wv): (OptStageId, OptStreamWitness) = match up.wit {
+            #some((sid, wit)) -> (#some(sid), #some(wit)),
+            #none -> (#none, #none),
+        };
+        marked with {
+            red = set_int(acc.red, idx, inp),
+            elided = acc.elided + 1,
+            cb = cert_builder_push(
+                acc.cb,
+                #elideDistinct(
+                    ElideDistinctStep(
+                        distinct_stage: st.id,
+                        upstream_stage: inp,
+                        witness_stage: ws,
+                        witness: wv,
+                    ),
+                ),
+            ),
+        }
+    } else { marked }
+}
+
+/// Visits stage [idx] of the Phase 3 sweep.
+///
+/// ## Params
+/// - [acc]: Current [DistinctAcc].
+/// - [st]: Stage at position [idx].
+/// - [idx]: Dense stage position.
+///
+/// ## Returns
+/// Updated [DistinctAcc] with stage [idx]'s [DistinctFact] pushed.
+local distinct_visit_stage(acc: DistinctAcc, st: StreamStage, idx: int) -> DistinctAcc {
+    pure = !stream_effect_is_impure(st.effect);
+    no_fact = DistinctFact(is_distinct: false, wit: #none);
+    match st.kind {
+        // A source is distinct exactly when its declaration says so.
+        #source(_, init_d) -> acc with {
+            facts = acc.facts.push(DistinctFact(is_distinct: init_d, wit: #none)),
+        },
+        // Pure filters and delays keep the distinctness of their (earlier) input.
+        #whereFilter(inp, _) -> if pure && inp < idx { distinct_inherit(acc, inp) } else {
+            acc with { facts = acc.facts.push(no_fact) }
+        },
+        #delay(inp, _) -> if pure && inp < idx { distinct_inherit(acc, inp) } else {
+            acc with { facts = acc.facts.push(no_fact) }
+        },
+        // A pure pair-injective map with a sound witness keeps distinctness and records the witness.
+        #map(m) -> match m.witness {
+            #none -> acc with { facts = acc.facts.push(no_fact) },
+            #some(wit) -> if fact_at(acc.facts, m.input).is_distinct
+                && pure
+                && stream_map_is_pair_injective(m.op)
+                && preserves_key_uniqueness(m.invertibility)
+                && stream_witness_is_sound_for_distinct_elision(wit) {
+                acc with { facts = acc.facts.push(DistinctFact(is_distinct: true, wit: #some((st.id, wit)))) }
+            } else { acc with { facts = acc.facts.push(no_fact) } },
+        },
+        #distinct(inp) -> distinct_visit_distinct(acc, st, idx, inp),
+        _ -> acc with { facts = acc.facts.push(no_fact) },
+    }
+}
+
+/// Phase 3: Statically elides non-impure `Distinct` stages whenever upstream distinctness is provably
+/// preserved via `Source.initially_distinct`, non-impure filters/delays, and pair-injective `Map` stages
+/// carrying sound remap-conservation injectivity witnesses.
+///
+/// ## Params
+/// - [plan]: Input `StreamPlan` entering Phase 3.
+/// - [cert]: Rolling `StreamFuseCertBuilder`.
+///
+/// ## Returns
+/// [LowerPhaseOut] with compacted plan, updated cert builder, and elided count.
+run_distinct_elision(plan: StreamPlan, cert: StreamFuseCertBuilder) -> LowerPhaseOut {
+    n = plan.stages.len;
+    // Forward topological sweep tracking integrated Z-set distinctness and witness provenance.
+    pass = loop idx {
+        initial .acc = DistinctAcc(facts: [], red: fill_ints(n, -1), elided: 0, cb: cert);
+        while idx < n;
+        st = plan.stages[idx];
+        acc' = distinct_visit_stage(acc, st, idx);
+    }.acc;
+    if pass.elided == 0 { LowerPhaseOut(plan:, cert: pass.cb, count: 0) } else {
+        LowerPhaseOut(plan: compact_redirected_plan(plan, pass.red), cert: pass.cb, count: pass.elided)
+    }
+}

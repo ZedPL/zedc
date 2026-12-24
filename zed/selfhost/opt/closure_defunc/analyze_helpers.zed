@@ -1,0 +1,362 @@
+//! Monomorphic private higher-order helper specialization analysis for `opt.closure_defunc`.
+//!
+//! Mirrors: crates/zed-opt/src/closure_defunc/analyze_helpers.rs
+//!
+//! When every direct call to a private helper `h(..., f, ...)` passes the same known `#single(L)` lambda
+//! (with `<= max_captures` scalar captures), appends `L`'s scalar captures as direct parameters of `h`, seeds
+//! `f` inside `h`'s body, and lets `prune_helpers` eliminate both the dead `#function`-typed parameter and
+//! the call-site `#lambda` heap allocation.
+
+import intern.interner.{SymId};
+import opt.closure_defunc.{ClosureDefuncConfig};
+import opt.closure_defunc.plan.{
+    CapRef,
+    ClosureTarget,
+    ClosureVal,
+    DefuncPlan,
+    DevirtSite,
+    HelperCallSite,
+    HelperSpecPlan,
+    lambda_capture_fact,
+    push_child_regions,
+};
+import zir.arr.{get_bool};
+import zir.facts.{EdgeFact};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// One recorded direct call site to a helper along with known closure provenance per argument slot.
+struct DirectCallEntry { apply_nid: NodeId, args: [#none | #some(ClosureVal)] }
+
+/// Candidate monomorphic helper specialization ready to be analyzed and committed into `DefuncPlan`.
+struct HelperCand {
+    callee_fid: FuncId,
+    owner_name: SymId,
+    body_rid: RegionId,
+    cap_facts: [EdgeFact],
+    per_site_caps: [[CapRef]],
+    seeded_known: Map(ValueId, ClosureVal),
+}
+
+/// Returns `true` iff [key] is present and `true` in boolean set [m].
+local set_has(m: Map(int, bool), key: int) -> bool = if m.contains(key) { m[key] } else { false };
+
+/// Collects all functions protected from private higher-order helper specialization (`@cryptosafe`,
+/// `@memoize`, intrinsics, C exports, foreign imports, linalg tags, and AD sites).
+collect_protected_helpers(module: ZirModule) -> Map(FuncId, bool) {
+    m0: Map(FuncId, bool) = Map();
+    m1 = loop i {
+        initial .m = m0;
+        while i < module.cryptosafe_funcs.len;
+        m' = m.set(module.cryptosafe_funcs[i], true);
+    }.m;
+    m2 = loop i {
+        initial .m = m1;
+        while i < module.memoized_funcs.len;
+        m' = m.set(module.memoized_funcs[i], true);
+    }.m;
+    m3 = loop i {
+        initial .m = m2;
+        while i < module.intrinsics.len;
+        m' = m.set(module.intrinsics[i].func, true);
+    }.m;
+    m4 = loop i {
+        initial .m = m3;
+        while i < module.c_exports.len;
+        m' = m.set(module.c_exports[i].func, true);
+    }.m;
+    m5 = loop i {
+        initial .m = m4;
+        while i < module.foreign_imports.len;
+        m' = m.set(module.foreign_imports[i].func, true);
+    }.m;
+    m6 = loop i {
+        initial .m = m5;
+        while i < module.linalg_tags.len;
+        m' = m.set(module.linalg_tags[i].func, true);
+    }.m;
+    loop i {
+        initial .m = m6;
+        while i < module.ad_sites.len;
+        m' = m.set(module.ad_sites[i].func, true);
+    }.m
+}
+
+/// Collects every `FuncId` directly called from any `@cryptosafe` region in [module].
+collect_crypto_called_funcs(module: ZirModule, in_crypto: [bool]) -> Map(FuncId, bool) = loop r_idx {
+    initial .out: Map(FuncId, bool) = Map();
+    while r_idx < module.regions.len;
+    if get_bool(in_crypto, r_idx, false) {
+        reg = module.regions[r_idx];
+        out' = loop i {
+            initial .m = out;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < module.nodes.len {
+                m' = match module.nodes[nid].kind { #apply(#direct(fid)) -> m.set(fid, true), _ -> m };
+            };
+        }.m;
+    };
+}.out;
+
+/// Returns `true` iff [root] or any nested child region contains an `#apply(#indirect)` node
+/// (`crates/zed-opt/src/closure_defunc/analyze.rs::region_contains_indirect_apply`).
+region_contains_indirect_apply(module: ZirModule, root: RegionId) -> bool {
+    loop {
+        initial stk: [RegionId] = [root];
+        initial .hit = false;
+        while stk.len > 0 && !hit;
+        (rest, rid) = stk.pop();
+        if rid >= 0 && rid < module.regions.len {
+            reg = module.regions[rid];
+            step = loop i {
+                initial .st = rest;
+                initial .found = false;
+                while i < reg.nodes.len && !found;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < module.nodes.len {
+                    k = module.nodes[nid].kind;
+                    match k {
+                        #apply(#indirect) -> {
+                            found' = true;
+                        },
+                        _ -> {
+                            st' = st ++ push_child_regions(module, k);
+                        },
+                    };
+                };
+            };
+            stk' = step.st;
+            hit' = step.found;
+        } else {
+            stk' = rest;
+        };
+    }.hit
+}
+
+/// Returns `true` iff function [fid] directly calls itself inside any transitively nested region.
+is_self_recursive(module: ZirModule, fid: FuncId) -> bool {
+    if fid < 0 || fid >= module.funcs.len { true } else {
+        loop {
+            initial stk: [RegionId] = [module.funcs[fid].body];
+            initial .hit = false;
+            while stk.len > 0 && !hit;
+            (rest, rid) = stk.pop();
+            if rid >= 0 && rid < module.regions.len {
+                reg = module.regions[rid];
+                step = loop i {
+                    initial .st = rest;
+                    initial .found = false;
+                    while i < reg.nodes.len && !found;
+                    nid = reg.nodes[i];
+                    if nid >= 0 && nid < module.nodes.len {
+                        k = module.nodes[nid].kind;
+                        match k {
+                            #apply(#direct(c)) -> if c == fid {
+                                found' = true;
+                            },
+                            _ -> {
+                                st' = st ++ push_child_regions(module, k);
+                            },
+                        };
+                    };
+                };
+                stk' = step.st;
+                hit' = step.found;
+            } else {
+                stk' = rest;
+            };
+        }.hit
+    }
+}
+
+/// Returns the shared `#single(ClosureTarget)` at argument slot [p_idx] iff every call site in [site_list]
+/// passes the exact same `lambda_nid` and capture count `<= max_captures`.
+match_mono_closure_param(site_list: [DirectCallEntry], p_idx: int, max_captures: int) -> #none
+    | #some(ClosureTarget) {
+    if 0 < site_list.len && p_idx >= 0 {
+        first_args = site_list[0].args;
+        if p_idx < first_args.len {
+            match first_args[p_idx] {
+                #some(#single(first_t)) -> if first_t.captures.len > max_captures { #none } else {
+                    all_ok = loop i {
+                        initial .ok = true;
+                        while i < site_list.len && ok;
+                        args = site_list[i].args;
+                        ok' = if p_idx >= 0 && p_idx < args.len {
+                            match args[p_idx] {
+                                #some(#single(t)) -> t.lambda_nid == first_t.lambda_nid
+                                    && t.captures.len == first_t.captures.len,
+                                _ -> false,
+                            }
+                        } else { false };
+                    }.ok;
+                    if all_ok then #some(first_t) else #none
+                },
+                _ -> #none,
+            }
+        } else { #none }
+    } else { #none }
+}
+
+/// Builds a [HelperCand] for private helper [callee_fid] by seeding every monomorphic closure parameter
+/// across all call sites in [site_list].
+build_helper_candidate(
+    module: ZirModule,
+    cfg: ClosureDefuncConfig,
+    callee_fid: FuncId,
+    owner_name: SymId,
+    body_rid: RegionId,
+    site_list: [DirectCallEntry],
+) -> #none | #some(HelperCand) {
+    if body_rid < 0 || body_rid >= module.regions.len { #none } else {
+        body_params = module.regions[body_rid].params;
+        init_per_site: [[CapRef]] = for _ in 0..<site_list.len { [] };
+        scan = loop p_idx {
+            initial .seeded: Map(ValueId, ClosureVal) = Map();
+            initial .cap_facts: [EdgeFact] = [];
+            initial .per_site = init_per_site;
+            initial .any_seeded = false;
+            while p_idx < body_params.len;
+            (cap_facts', per_site', seeded', any_seeded') = match match_mono_closure_param(
+                site_list,
+                p_idx,
+                cfg.max_captures,
+            ) {
+                #none -> (cap_facts, per_site, seeded, any_seeded),
+                #some(first_t) -> {
+                    base = cap_facts.len;
+                    cf_next = loop c_idx {
+                        initial .cf = cap_facts;
+                        while c_idx < first_t.captures.len;
+                        cf' = cf.push(lambda_capture_fact(module, first_t.lambda_nid, c_idx));
+                    }.cf;
+                    ps_next = loop s_idx {
+                        initial .ps = per_site;
+                        while s_idx < site_list.len && s_idx < ps.len;
+                        args = site_list[s_idx].args;
+                        if p_idx < args.len {
+                            ps' = match args[p_idx] {
+                                #some(#single(t)) -> ps.set(s_idx, ps[s_idx] ++ t.captures),
+                                _ -> ps,
+                            };
+                        };
+                    }.ps;
+                    inner_caps: [CapRef] = for k in 0..<first_t.captures.len {
+                        #helperParam(callee_fid, base + k)
+                    };
+                    tgt = ClosureTarget(
+                        lambda_nid: first_t.lambda_nid,
+                        owner_name: first_t.owner_name,
+                        param_count: first_t.param_count,
+                        result_count: first_t.result_count,
+                        captures: inner_caps,
+                    );
+                    (cf_next, ps_next, seeded.set(body_params[p_idx], #single(tgt)), true)
+                },
+            };
+        };
+        if !scan.any_seeded { #none } else {
+            #some(
+                HelperCand(
+                    callee_fid:,
+                    owner_name:,
+                    body_rid:,
+                    cap_facts: scan.cap_facts,
+                    per_site_caps: scan.per_site,
+                    seeded_known: scan.seeded,
+                ),
+            )
+        }
+    }
+}
+
+/// Merges a sub-analysis [sub_plan] for helper candidate [cand] into [plan] if it discovers at least one new
+/// devirtualization site not already in [existing_sites].
+commit_helper_spec(
+    site_list: [DirectCallEntry],
+    cand: HelperCand,
+    sub_plan: DefuncPlan,
+    existing_sites: Map(NodeId, bool),
+    plan: DefuncPlan,
+) -> (Map(NodeId, bool), DefuncPlan) {
+    filt = loop i {
+        initial .ex = existing_sites;
+        initial .news: [DevirtSite] = [];
+        while i < sub_plan.sites.len;
+        s = sub_plan.sites[i];
+        if !set_has(ex, s.apply_nid) {
+            ex' = ex.set(s.apply_nid, true);
+            news' = news.push(s);
+        };
+    };
+    if filt.news.len == 0 { (filt.ex, plan) } else {
+        call_sites = loop i {
+            initial .cs: [HelperCallSite] = [];
+            while i < site_list.len && i < cand.per_site_caps.len;
+            cs' = cs.push(HelperCallSite(apply_nid: site_list[i].apply_nid, caps: cand.per_site_caps[i]));
+        }.cs;
+        hspec = HelperSpecPlan(body_rid: cand.body_rid, cap_facts: cand.cap_facts, call_sites:);
+        next_plan = plan with {
+            helper_specs = plan.helper_specs.set(cand.callee_fid, hspec),
+            sites = plan.sites ++ filt.news,
+        };
+        (filt.ex, next_plan)
+    }
+}
+
+/// Discovers eligible monomorphic private higher-order helper candidates across [callee_fids] and [calls],
+/// skipping exported, entry, protected, `@cryptosafe`-called, factory, and self-recursive functions.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [cfg]: Active `ClosureDefuncConfig`.
+/// - [in_crypto]: Per-region `@cryptosafe` membership flags.
+/// - [callee_fids]: Deterministic ordered list of callee `FuncId`s recorded in [calls].
+/// - [calls]: Map from callee `FuncId` to its recorded direct call sites.
+/// - [plan]: Current `DefuncPlan` (checked for existing factory entries).
+///
+/// ## Returns
+/// Ordered list of eligible [HelperCand]s ready for region analysis and [commit_helper_spec].
+discover_monomorphic_helper_candidates(
+    module: ZirModule,
+    cfg: ClosureDefuncConfig,
+    in_crypto: [bool],
+    callee_fids: [FuncId],
+    calls: Map(FuncId, [DirectCallEntry]),
+    plan: DefuncPlan,
+) -> [HelperCand] {
+    protected = collect_protected_helpers(module);
+    crypto_callees = collect_crypto_called_funcs(module, in_crypto);
+    entry_fid = match module.entry { #none -> -1, #some(ef) -> ef };
+    loop i {
+        initial .cands: [HelperCand] = [];
+        while i < callee_fids.len;
+        callee_fid = callee_fids[i];
+        if calls.contains(callee_fid)
+            && callee_fid >= 0
+            && callee_fid < module.funcs.len
+            && !set_has(protected, callee_fid)
+            && !set_has(crypto_callees, callee_fid)
+            && !plan.factories.contains(callee_fid) {
+            site_list = calls[callee_fid];
+            fdef = module.funcs[callee_fid];
+            if site_list.len > 0
+                && !fdef.exported
+                && callee_fid != entry_fid
+                && !is_self_recursive(module, callee_fid) {
+                cands' = match build_helper_candidate(
+                    module,
+                    cfg,
+                    callee_fid,
+                    fdef.name,
+                    fdef.body,
+                    site_list,
+                ) {
+                    #none -> cands,
+                    #some(cand) -> cands.push(cand),
+                };
+            };
+        };
+    }.cands
+}

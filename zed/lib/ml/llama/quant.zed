@@ -1,0 +1,499 @@
+//! Block quantization codecs and fused dot products / GEMV for GGUF `Q8_0`, `Q4_0`, `Q4_K`, and OCP
+//! Microscaling `MXFP4` (`E8M0` + `F4E2M1`) (`PortCaps = []`).
+//!
+//! Written as thin, declarative `DotAssign` loops so `zedc`'s compiler-pushdown pipeline can fuse
+//! dequantize-in-register + SIMD/Tensor-Core micro-kernels automatically.
+
+import num.{
+    Byte,
+    e8m0_to_f64,
+    f16_bits_to_f64,
+    f4e2m1_to_f64,
+    f64_to_e8m0,
+    f64_to_f16_bits,
+    f64_to_f4e2m1,
+    get_f64,
+    get_int,
+    is_finite_f64,
+    round_clamp_int,
+};
+import num_consts.{QUANT_C, QUANT_F};
+
+// --- 1. Block Geometry Constants ---
+
+/// Total singleton-key constant map of quantization block element counts (`#qk32`, `#qkK`).
+QUANT_BLOCK_ELEMS = { #qk32 -> 32, #qkK -> 256 };
+
+/// Total singleton-key constant map of serialized quantization block byte sizes.
+QUANT_BLOCK_BYTES = { #q8_0 -> 34, #q4_0 -> 18, #q4_k -> 144, #mxfp4 -> 17 };
+
+/// Closed union of quantization wire decode errors.
+type QuantError = #quantTruncated | #quantDimMismatch;
+
+// --- 2. GGUF `Q8_0` Block Codec (32 elems: `f16 d` + 32 x `i8`) ---
+
+/// GGUF `Q8_0` quantized block (`d_bits`: IEEE binary16 scale, `qs`: 32 signed integers in `-127..=127`).
+struct Q8_0Block { d_bits: int[0..=65535], qs: [int] }
+
+/// Computes the maximum absolute value across `xs[off..off+n]` (propagating `NaN`).
+local block_amax(xs: [f64], off: int, n: int[0..]) -> f64 = loop i {
+    initial .am = 0.0;
+    while i < n;
+    a = fabs(get_f64(xs, off + i, 0.0));
+    am' = if a != a || a > am then a else am;
+}.am;
+
+/// Quantizes 32 floats starting at `xs[off]` into a GGUF [Q8_0Block].
+q8_0_quantize_block(xs: [f64], off: int) -> Q8_0Block {
+    amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
+    d_bits = f64_to_f16_bits(amax / QUANT_F[#q8Max]);
+    d = f16_bits_to_f64(d_bits);
+    inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
+    qs = loop i {
+        initial .out: [int] = [];
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        q = round_clamp_int(get_f64(xs, off + i, 0.0) * inv_d, QUANT_C[#i8Min], QUANT_C[#i8Max]);
+        out*.push(q);
+    }.out;
+    Q8_0Block(d_bits:, qs:)
+}
+
+/// Dequantizes a GGUF [Q8_0Block] back to 32 `f64` values.
+q8_0_dequantize_block(blk: Q8_0Block) -> [f64] {
+    d = f16_bits_to_f64(blk.d_bits);
+    loop i {
+        initial .out: [f64] = [];
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        out*.push(d * f64(get_int(blk.qs, i, 0)));
+    }.out
+}
+
+/// Fused dequantize-and-dot product between [blk] and `x[off..off+32]`.
+q8_0_dot_f64(blk: Q8_0Block, x: [f64], off: int) -> f64 {
+    d = f16_bits_to_f64(blk.d_bits);
+    acc = loop i {
+        initial .s = 0.0;
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        s' = s + f64(get_int(blk.qs, i, 0)) * get_f64(x, off + i, 0.0);
+    }.s;
+    d * acc
+}
+
+/// Exact integer-domain dot product between two `Q8_0` blocks [a] and [b], scaled once by `d_a * d_b`.
+q8_0_dot_q8_0(a: Q8_0Block, b: Q8_0Block) -> f64 {
+    isum = loop i {
+        initial .s = 0;
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        s' = s + get_int(a.qs, i, 0) * get_int(b.qs, i, 0);
+    }.s;
+    f16_bits_to_f64(a.d_bits) * f16_bits_to_f64(b.d_bits) * f64(isum)
+}
+
+/// Encodes [blk] into its 34-byte GGUF `Q8_0` wire layout (`[u8]`).
+q8_0_encode_bytes(blk: Q8_0Block) -> [int] {
+    base = [
+        bitAnd(blk.d_bits, QUANT_C[#byteMask]),
+        bitAnd(shr(blk.d_bits, QUANT_C[#byteBits]), QUANT_C[#byteMask]),
+    ];
+    loop i {
+        initial .out = base;
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        out*.push(bitAnd(get_int(blk.qs, i, 0), QUANT_C[#byteMask]));
+    }.out
+}
+
+/// Decodes a 34-byte GGUF `Q8_0` block from `raw[off..off+34]`.
+q8_0_decode_bytes(raw: [int], off: int) -> Q8_0Block | #quantTruncated {
+    if off < 0 || off + QUANT_BLOCK_BYTES[#q8_0] > raw.len { #quantTruncated } else {
+        lo = bitAnd(get_int(raw, off, 0), QUANT_C[#byteMask]);
+        hi = bitAnd(get_int(raw, off + 1, 0), QUANT_C[#byteMask]);
+        d_raw = bitOr(lo, shl(hi, QUANT_C[#byteBits]));
+        d_bits = if d_raw < 0 then 0 else if d_raw > QUANT_C[#u16Max] then QUANT_C[#u16Max] else d_raw;
+        qs = loop i {
+            initial .out: [int] = [];
+            while i < QUANT_BLOCK_ELEMS[#qk32];
+            b = bitAnd(get_int(raw, off + QUANT_C[#hdrF16Bytes] + i, 0), QUANT_C[#byteMask]);
+            s = if b >= QUANT_C[#i8Sign] then b - QUANT_C[#i8Mod] else b;
+            out*.push(s);
+        }.out;
+        Q8_0Block(d_bits:, qs:)
+    }
+}
+
+// --- 3. GGUF `Q4_0` Block Codec (32 elems: `f16 d` + 16 packed nibble bytes) ---
+
+/// GGUF `Q4_0` quantized block (`d_bits`: binary16 scale, `qs`: 16 packed bytes; low nibble = `0..15`, high
+/// nibble = `16..31`, unbiased by `-8`).
+struct Q4_0Block { d_bits: int[0..=65535], qs: [int] }
+
+/// Quantizes 32 floats starting at `xs[off]` into a GGUF [Q4_0Block].
+q4_0_quantize_block(xs: [f64], off: int) -> Q4_0Block {
+    amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
+    d_bits = f64_to_f16_bits(amax / QUANT_F[#q4Max]);
+    d = f16_bits_to_f64(d_bits);
+    inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
+    qs = loop i {
+        initial .out: [int] = [];
+        while i < QUANT_C[#q4Pairs];
+        q0 = round_clamp_int(get_f64(xs, off + i, 0.0) * inv_d + QUANT_F[#q4Bias], 0, QUANT_C[#nibbleMax]);
+        q1 = round_clamp_int(
+            get_f64(xs, off + i + QUANT_C[#q4Pairs], 0.0) * inv_d + QUANT_F[#q4Bias],
+            0,
+            QUANT_C[#nibbleMax],
+        );
+        out*.push(bitOr(q0, shl(q1, QUANT_C[#nibbleShift])));
+    }.out;
+    Q4_0Block(d_bits:, qs:)
+}
+
+/// Dequantizes a GGUF [Q4_0Block] back to 32 `f64` values.
+q4_0_dequantize_block(blk: Q4_0Block) -> [f64] {
+    d = f16_bits_to_f64(blk.d_bits);
+    lo_vals = loop i {
+        initial .out: [f64] = [];
+        while i < QUANT_C[#q4Pairs];
+        q0 = bitAnd(get_int(blk.qs, i, 0), QUANT_C[#nibbleMask]) - QUANT_C[#q4Bias];
+        out*.push(d * f64(q0));
+    }.out;
+    loop i {
+        initial .out = lo_vals;
+        while i < QUANT_C[#q4Pairs];
+        q1 = bitAnd(shr(get_int(blk.qs, i, 0), QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask])
+            - QUANT_C[#q4Bias];
+        out*.push(d * f64(q1));
+    }.out
+}
+
+/// Fused dequantize-and-dot product between [blk] and `x[off..off+32]`.
+q4_0_dot_f64(blk: Q4_0Block, x: [f64], off: int) -> f64 {
+    d = f16_bits_to_f64(blk.d_bits);
+    acc = loop i {
+        initial .s = 0.0;
+        while i < QUANT_C[#q4Pairs];
+        byte = get_int(blk.qs, i, 0);
+        q0 = bitAnd(byte, QUANT_C[#nibbleMask]) - QUANT_C[#q4Bias];
+        q1 = bitAnd(shr(byte, QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask]) - QUANT_C[#q4Bias];
+        s' = s + f64(q0) * get_f64(x, off + i, 0.0) + f64(q1) * get_f64(x, off + i + QUANT_C[#q4Pairs], 0.0);
+    }.s;
+    d * acc
+}
+
+/// Encodes [blk] into its 18-byte GGUF `Q4_0` wire layout (`[u8]`).
+q4_0_encode_bytes(blk: Q4_0Block) -> [int] {
+    base = [
+        bitAnd(blk.d_bits, QUANT_C[#byteMask]),
+        bitAnd(shr(blk.d_bits, QUANT_C[#byteBits]), QUANT_C[#byteMask]),
+    ];
+    loop i {
+        initial .out = base;
+        while i < QUANT_C[#q4Pairs];
+        out*.push(bitAnd(get_int(blk.qs, i, 0), QUANT_C[#byteMask]));
+    }.out
+}
+
+/// Decodes an 18-byte GGUF `Q4_0` block from `raw[off..off+18]`.
+q4_0_decode_bytes(raw: [int], off: int) -> Q4_0Block | #quantTruncated {
+    if off < 0 || off + QUANT_BLOCK_BYTES[#q4_0] > raw.len { #quantTruncated } else {
+        lo = bitAnd(get_int(raw, off, 0), QUANT_C[#byteMask]);
+        hi = bitAnd(get_int(raw, off + 1, 0), QUANT_C[#byteMask]);
+        d_raw = bitOr(lo, shl(hi, QUANT_C[#byteBits]));
+        d_bits = if d_raw < 0 then 0 else if d_raw > QUANT_C[#u16Max] then QUANT_C[#u16Max] else d_raw;
+        qs = loop i {
+            initial .out: [int] = [];
+            while i < QUANT_C[#q4Pairs];
+            out*.push(bitAnd(get_int(raw, off + QUANT_C[#hdrF16Bytes] + i, 0), QUANT_C[#byteMask]));
+        }.out;
+        Q4_0Block(d_bits:, qs:)
+    }
+}
+
+// --- 4. GGUF `Q4_K` Super-Block Codec (256 elems: `d`, `dmin`, 12B scales, 128B qs = 144B) ---
+
+/// GGUF `Q4_K` 256-element super-block matching `block_q4_K` in `llama.cpp`.
+struct Q4KBlock { d_bits: int[0..=65535], dmin_bits: int[0..=65535], scales: [int], qs: [int] }
+
+/// Unpacks 6-bit `(scale, min)` pair for sub-block [j] (`0..=7`) from 12-byte [scales] array (exact
+/// `get_scale_min_k4` bit layout from `llama.cpp`).
+q4_k_scale_min(scales: [int], j: int[0..=7]) -> (int, int) {
+    g = QUANT_C[#kGroups];
+    sh = QUANT_C[#nibbleShift];
+    if j < g {
+        (
+            bitAnd(get_int(scales, j, 0), QUANT_C[#kScaleMask]),
+            bitAnd(get_int(scales, j + g, 0), QUANT_C[#kScaleMask]),
+        )
+    } else {
+        s_lo = bitAnd(get_int(scales, j + g, 0), QUANT_C[#nibbleMask]);
+        s_hi = shl(shr(bitAnd(get_int(scales, j - g, 0), QUANT_C[#kHi2Mask]), QUANT_C[#kHi2Shift]), sh);
+        m_lo = shr(bitAnd(get_int(scales, j + g, 0), QUANT_C[#kHiNibbleMask]), sh);
+        m_hi = shl(shr(bitAnd(get_int(scales, j, 0), QUANT_C[#kHi2Mask]), QUANT_C[#kHi2Shift]), sh);
+        (bitOr(s_lo, s_hi), bitOr(m_lo, m_hi))
+    }
+}
+
+/// Packs 8 6-bit sub-block scales [sc] and 8 6-bit sub-block mins [mn] into 12 wire bytes.
+local pack_q4_k_scales(sc: [int], mn: [int]) -> [int] {
+    g = QUANT_C[#kGroups];
+    sh = QUANT_C[#nibbleShift];
+    b0 = loop j {
+        initial .out: [int] = [];
+        while j < g;
+        s0 = bitAnd(get_int(sc, j, 0), QUANT_C[#kScaleMask]);
+        s4_hi = shl(bitAnd(shr(get_int(sc, j + g, 0), sh), QUANT_C[#kTop2Mask]), QUANT_C[#kHi2Shift]);
+        out*.push(bitOr(s0, s4_hi));
+    }.out;
+    b1 = loop j {
+        initial .out = b0;
+        while j < g;
+        m0 = bitAnd(get_int(mn, j, 0), QUANT_C[#kScaleMask]);
+        m4_hi = shl(bitAnd(shr(get_int(mn, j + g, 0), sh), QUANT_C[#kTop2Mask]), QUANT_C[#kHi2Shift]);
+        out*.push(bitOr(m0, m4_hi));
+    }.out;
+    loop j {
+        initial .out = b1;
+        while j < g;
+        s4_lo = bitAnd(get_int(sc, j + g, 0), QUANT_C[#nibbleMask]);
+        m4_lo = shl(bitAnd(get_int(mn, j + g, 0), QUANT_C[#nibbleMask]), sh);
+        out*.push(bitOr(s4_lo, m4_lo));
+    }.out
+}
+
+/// Computes `(min, max)` over 32-element sub-block `xs[off..off+32]` (order-independent for `NaN`).
+local subblock_minmax(xs: [f64], off: int) -> (f64, f64) {
+    lp = loop i {
+        initial .lo = get_f64(xs, off, 0.0);
+        initial .hi = get_f64(xs, off, 0.0);
+        while i < QUANT_BLOCK_ELEMS[#qk32];
+        v = get_f64(xs, off + i, 0.0);
+        lo' = if v != v || v < lo then v else lo;
+        hi' = if v != v || v > hi then v else hi;
+    };
+    (if lp.lo != lp.lo || lp.lo < 0.0 then lp.lo else 0.0, lp.hi)
+}
+
+/// Quantizes 256 floats starting at `xs[off]` into a GGUF [Q4KBlock].
+q4_k_quantize_block(xs: [f64], off: int) -> Q4KBlock {
+    qk = QUANT_BLOCK_ELEMS[#qk32];
+    stats = loop sb {
+        initial .scs: [f64] = [];
+        initial .mns: [f64] = [];
+        initial .max_sc = 0.0;
+        initial .max_mn = 0.0;
+        while sb < QUANT_C[#kSubBlocks];
+        (lo, hi) = subblock_minmax(xs, off + sb * qk);
+        mn = 0.0 - lo;
+        sc = (hi - lo) / QUANT_F[#q4kNibbleMax];
+        scs*.push(sc);
+        mns*.push(mn);
+        max_sc' = if sc > max_sc then sc else max_sc;
+        max_mn' = if mn > max_mn then mn else max_mn;
+    };
+    d_bits = f64_to_f16_bits(stats.max_sc / QUANT_F[#q4kScaleMax]);
+    dmin_bits = f64_to_f16_bits(stats.max_mn / QUANT_F[#q4kScaleMax]);
+    d = f16_bits_to_f64(d_bits);
+    dmin = f16_bits_to_f64(dmin_bits);
+    inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
+    inv_dm = if dmin > 0.0 && is_finite_f64(dmin) then 1.0 / dmin else 0.0;
+    qsm = loop sb {
+        initial .qsc: [int] = [];
+        initial .qmn: [int] = [];
+        while sb < QUANT_C[#kSubBlocks];
+        qsc*.push(round_clamp_int(get_f64(stats.scs, sb, 0.0) * inv_d, 0, QUANT_C[#kScaleMask]));
+        qmn*.push(round_clamp_int(get_f64(stats.mns, sb, 0.0) * inv_dm, 0, QUANT_C[#kScaleMask]));
+    };
+    scales = pack_q4_k_scales(qsm.qsc, qsm.qmn);
+    qs = loop grp {
+        initial .out: [int] = [];
+        while grp < QUANT_C[#kGroups];
+        sb0 = grp * 2;
+        sb1 = sb0 + 1;
+        sc0 = d * f64(get_int(qsm.qsc, sb0, 0));
+        mn0 = dmin * f64(get_int(qsm.qmn, sb0, 0));
+        sc1 = d * f64(get_int(qsm.qsc, sb1, 0));
+        mn1 = dmin * f64(get_int(qsm.qmn, sb1, 0));
+        inv0 = if sc0 > 0.0 && is_finite_f64(sc0) then 1.0 / sc0 else 0.0;
+        inv1 = if sc1 > 0.0 && is_finite_f64(sc1) then 1.0 / sc1 else 0.0;
+        out' = loop l {
+            initial .acc = out;
+            while l < qk;
+            base = off + grp * QUANT_C[#kGroupElems] + l;
+            q0 = round_clamp_int((get_f64(xs, base, 0.0) + mn0) * inv0, 0, QUANT_C[#nibbleMax]);
+            q1 = round_clamp_int((get_f64(xs, base + qk, 0.0) + mn1) * inv1, 0, QUANT_C[#nibbleMax]);
+            acc*.push(bitOr(q0, shl(q1, QUANT_C[#nibbleShift])));
+        }.acc;
+    }.out;
+    Q4KBlock(d_bits:, dmin_bits:, scales:, qs:)
+}
+
+/// Dequantizes a GGUF [Q4KBlock] back to 256 `f64` values.
+q4_k_dequantize_block(blk: Q4KBlock) -> [f64] {
+    d = f16_bits_to_f64(blk.d_bits);
+    dmin = f16_bits_to_f64(blk.dmin_bits);
+    qk = QUANT_BLOCK_ELEMS[#qk32];
+    loop grp {
+        initial .out: [f64] = [];
+        while grp < QUANT_C[#kGroups];
+        sb0 = grp * 2;
+        sb1 = sb0 + 1;
+        (sc0_i, mn0_i) = q4_k_scale_min(blk.scales, if sb0 is int[0..=7] then sb0 else 0);
+        (sc1_i, mn1_i) = q4_k_scale_min(blk.scales, if sb1 is int[0..=7] then sb1 else 0);
+        d0 = d * f64(sc0_i);
+        m0 = dmin * f64(mn0_i);
+        d1 = d * f64(sc1_i);
+        m1 = dmin * f64(mn1_i);
+        p0 = loop l {
+            initial .acc = out;
+            while l < qk;
+            q0 = bitAnd(get_int(blk.qs, grp * qk + l, 0), QUANT_C[#nibbleMask]);
+            acc*.push(d0 * f64(q0) - m0);
+        }.acc;
+        out' = loop l {
+            initial .acc = p0;
+            while l < qk;
+            q1 = bitAnd(shr(get_int(blk.qs, grp * qk + l, 0), QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask]);
+            acc*.push(d1 * f64(q1) - m1);
+        }.acc;
+    }.out
+}
+
+/// Fused dequantize-and-dot product between [blk] and `x[off..off+256]`.
+q4_k_dot_f64(blk: Q4KBlock, x: [f64], off: int) -> f64 {
+    d = f16_bits_to_f64(blk.d_bits);
+    dmin = f16_bits_to_f64(blk.dmin_bits);
+    qk = QUANT_BLOCK_ELEMS[#qk32];
+    loop grp {
+        initial .sum = 0.0;
+        while grp < QUANT_C[#kGroups];
+        sb0 = grp * 2;
+        sb1 = sb0 + 1;
+        (sc0_i, mn0_i) = q4_k_scale_min(blk.scales, if sb0 is int[0..=7] then sb0 else 0);
+        (sc1_i, mn1_i) = q4_k_scale_min(blk.scales, if sb1 is int[0..=7] then sb1 else 0);
+        d0 = d * f64(sc0_i);
+        m0 = dmin * f64(mn0_i);
+        d1 = d * f64(sc1_i);
+        m1 = dmin * f64(mn1_i);
+        gsum = loop l {
+            initial .s = 0.0;
+            while l < qk;
+            b = get_int(blk.qs, grp * qk + l, 0);
+            base = off + grp * QUANT_C[#kGroupElems] + l;
+            v0 = d0 * f64(bitAnd(b, QUANT_C[#nibbleMask])) - m0;
+            v1 = d1 * f64(bitAnd(shr(b, QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask])) - m1;
+            s' = s + v0 * get_f64(x, base, 0.0) + v1 * get_f64(x, base + qk, 0.0);
+        }.s;
+        sum' = sum + gsum;
+    }.sum
+}
+
+// --- 5. OCP Microscaling `MXFP4` Block Codec (32 elems: 1B `E8M0` + 16B packed `F4E2M1` = 17B) ---
+
+/// OCP MX `MXFP4` 32-element block (`e8m0`: shared power-of-two exponent, `qs`: 16 packed `F4E2M1` bytes).
+struct MxFp4Block { e8m0: Byte, qs: [int] }
+
+/// Quantizes 32 floats starting at `xs[off]` into an OCP [MxFp4Block].
+mxfp4_quantize_block(xs: [f64], off: int) -> MxFp4Block {
+    amax = block_amax(xs, off, QUANT_BLOCK_ELEMS[#qk32]);
+    e8m0 = f64_to_e8m0(amax, QUANT_F[#mxfp4Max]);
+    scale = e8m0_to_f64(e8m0);
+    inv_s = if scale > 0.0 && is_finite_f64(scale) then 1.0 / scale else 0.0;
+    qs = loop i {
+        initial .out: [int] = [];
+        while i < QUANT_C[#q4Pairs];
+        c0 = f64_to_f4e2m1(get_f64(xs, off + i * 2, 0.0) * inv_s);
+        c1 = f64_to_f4e2m1(get_f64(xs, off + i * 2 + 1, 0.0) * inv_s);
+        out*.push(bitOr(c0, shl(c1, QUANT_C[#nibbleShift])));
+    }.out;
+    MxFp4Block(e8m0:, qs:)
+}
+
+/// Dequantizes an OCP [MxFp4Block] back to 32 `f64` values.
+mxfp4_dequantize_block(blk: MxFp4Block) -> [f64] {
+    scale = e8m0_to_f64(blk.e8m0);
+    loop i {
+        initial .out: [f64] = [];
+        while i < QUANT_C[#q4Pairs];
+        b = get_int(blk.qs, i, 0);
+        c0 = bitAnd(b, QUANT_C[#nibbleMask]);
+        c1 = bitAnd(shr(b, QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask]);
+        out' = out.push(scale * f4e2m1_to_f64(c0)).push(scale * f4e2m1_to_f64(c1));
+    }.out
+}
+
+/// Fused dequantize-and-dot product between OCP [MxFp4Block] [blk] and `x[off..off+32]`.
+mxfp4_dot_f64(blk: MxFp4Block, x: [f64], off: int) -> f64 {
+    scale = e8m0_to_f64(blk.e8m0);
+    acc = loop i {
+        initial .s = 0.0;
+        while i < QUANT_C[#q4Pairs];
+        b = get_int(blk.qs, i, 0);
+        v0 = f4e2m1_to_f64(bitAnd(b, QUANT_C[#nibbleMask]));
+        v1 = f4e2m1_to_f64(bitAnd(shr(b, QUANT_C[#nibbleShift]), QUANT_C[#nibbleMask]));
+        s' = s + v0 * get_f64(x, off + i * 2, 0.0) + v1 * get_f64(x, off + i * 2 + 1, 0.0);
+    }.s;
+    scale * acc
+}
+
+/// Encodes [blk] into its 17-byte OCP `MXFP4` wire layout (`[u8]`).
+mxfp4_encode_bytes(blk: MxFp4Block) -> [int] = loop i {
+    initial .out: [int] = [blk.e8m0];
+    while i < QUANT_C[#q4Pairs];
+    out*.push(bitAnd(get_int(blk.qs, i, 0), QUANT_C[#byteMask]));
+}.out;
+
+/// Decodes a 17-byte OCP `MXFP4` block from `raw[off..off+17]`.
+mxfp4_decode_bytes(raw: [int], off: int) -> MxFp4Block | #quantTruncated {
+    if off < 0 || off + QUANT_BLOCK_BYTES[#mxfp4] > raw.len { #quantTruncated } else {
+        e_raw = bitAnd(get_int(raw, off, 0), QUANT_C[#byteMask]);
+        e8m0 = if e_raw < 0 then 0 else if e_raw > QUANT_C[#e8m0Max] then QUANT_C[#e8m0Max] else e_raw;
+        qs = loop i {
+            initial .out: [int] = [];
+            while i < QUANT_C[#q4Pairs];
+            out*.push(bitAnd(get_int(raw, off + 1 + i, 0), QUANT_C[#byteMask]));
+        }.out;
+        MxFp4Block(e8m0:, qs:)
+    }
+}
+
+// --- 6. Quantized GEMV (`matvec_q8_0` & `matvec_mxfp4`) ---
+
+/// Computes quantized matrix-vector product `y = W_q8 @ x` for `[rows, cols]` matrix stored as flat `Q8_0`
+/// blocks (`cols` must be a positive multiple of `32`).
+matvec_q8_0(blocks: [Q8_0Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f64] | #quantDimMismatch {
+    if cols == 0 || cols mod QUANT_BLOCK_ELEMS[#qk32] != 0 || x.len != cols { #quantDimMismatch } else {
+        bpr = cols div QUANT_BLOCK_ELEMS[#qk32];
+        if blocks.len != rows * bpr { #quantDimMismatch } else {
+            k = QUANT_BLOCK_ELEMS[#qk32];
+            for r in 0..<rows {
+                loop b {
+                    initial .acc = 0.0;
+                    while b < bpr;
+                    idx = r * bpr + b;
+                    if idx >= 0 && idx < blocks.len {
+                        acc' = acc + q8_0_dot_f64(blocks[idx], x, b * k);
+                    };
+                }.acc
+            }
+        }
+    }
+}
+
+/// Computes quantized matrix-vector product `y = W_mxfp4 @ x` for `[rows, cols]` matrix stored as flat OCP
+/// `MXFP4` blocks (`cols` must be a positive multiple of `32`).
+matvec_mxfp4(blocks: [MxFp4Block], x: [f64], rows: int[0..], cols: int[0..]) -> [f64] | #quantDimMismatch {
+    if cols == 0 || cols mod QUANT_BLOCK_ELEMS[#qk32] != 0 || x.len != cols { #quantDimMismatch } else {
+        bpr = cols div QUANT_BLOCK_ELEMS[#qk32];
+        if blocks.len != rows * bpr { #quantDimMismatch } else {
+            k = QUANT_BLOCK_ELEMS[#qk32];
+            for r in 0..<rows {
+                loop b {
+                    initial .acc = 0.0;
+                    while b < bpr;
+                    idx = r * bpr + b;
+                    if idx >= 0 && idx < blocks.len {
+                        acc' = acc + mxfp4_dot_f64(blocks[idx], x, b * k);
+                    };
+                }.acc
+            }
+        }
+    }
+}

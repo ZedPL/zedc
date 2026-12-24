@@ -1,0 +1,376 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_intra`.
+//!
+//! Exercises `theta_owns_builder_op`, `try_hoist_intra_proc_maps_sets`, `hoist_maps_sets_in_tree`, all
+//! `MapFuseOutcome` counters (`#pointQuery`, `#injectiveStream`, `#idempotentFold`, `#pipeline`), Set
+//! hoisting (bare `#theta` and `#gamma`-guarded), rollback on miss, and all eligibility guards.
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.{
+    CrossFnFuseConfig,
+    CrossFnFuseStats,
+    cross_fn_fuse_empty_stats,
+    cross_fn_fuse_release_config,
+};
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_region_at,
+};
+import opt.cross_fn_fuse.hoist_intra.{
+    hoist_maps_sets_in_tree,
+    theta_owns_builder_op,
+    try_hoist_intra_proc_maps_sets,
+};
+import opt.cross_fn_fuse.types.{get_int};
+import opt.cross_fn_fuse_ir.analyze.{analyze_module_funcs};
+import opt.cross_fn_fuse_ir.ir_util.{append_value_pool, get_region_at};
+import opt.cross_fn_fuse_ir.types.{FuncAnalysis, NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty};
+import zir.par_fold_flags.{par_fold_op_min};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends one `FuncDef` wrapping [body] to `m` and returns `(m1, fid)`.
+local push_func(m: ZirModule, body: RegionId) -> (ZirModule, int) {
+    fid = m.funcs.len;
+    fd = FuncDef(name: SymId(raw: fid + 1), body:, exported: false, span: span_synthetic());
+    (m with { funcs = m.funcs.push(fd) }, fid)
+}
+
+/// Appends a single `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` into `rid` and returns `(m1, nid, outs)`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Emits a `#constVal` node attached to `rid`.
+local add_const(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    (m1, nid, vid) = emit_const_in(m, rid, cv, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a binary `#prim` node attached to `rid`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, lhs, rhs, ty);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, vid)
+}
+
+/// Emits a 2-way `#gamma` node attached to `rid`.
+local add_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    pred: ValueId,
+    fwds: [ValueId],
+    br_f: RegionId,
+    br_t: RegionId,
+    out_tys: [ZirType],
+) -> (ZirModule, NodeId, [ValueId]) {
+    facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < out_tys.len;
+        fs*.push(edge_fact_typed(out_tys[i]));
+    }.fs;
+    (m1, nid, outs) = emit_gamma_2way(m, rid, pred, fwds, br_f, br_t, facts);
+    reg = get_region_at(m1, rid);
+    (set_region_at(m1, rid, reg with { nodes = reg.nodes.push(nid) }), nid, outs)
+}
+
+/// Tests `theta_owns_builder_op` across OOB regions, direct `ArrayPush`/`MapSet`/`SetInsert`, nested `#gamma`
+/// descent (`push_regions`), and skipping nested `#theta`/`#lambda` subtrees.
+test_theta_owns_builder_op_all_cases() -> bool {
+    (m0, r_pure) = push_reg(zir_module_new(), Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m1, p0) = push_param(m0, r_pure, #int);
+    (m2, _, _) = add_binop(m1, r_pure, #add, p0, p0, #int);
+
+    (m3, r_arr) = push_reg(m2, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m4, _, _) = push_node(m3, r_arr, #prim(#arrayPush), [p0, p0], [#array(#int)]);
+
+    (m5, r_map) = push_reg(m4, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m6, _, _) = push_node(m5, r_map, #prim(#mapSet), [p0, p0, p0], [#map(#int, #int)]);
+
+    (m7, r_set) = push_reg(m6, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m8, _, _) = push_node(m7, r_set, #prim(#setInsert), [p0, p0], [#set(#int)]);
+
+    // Nested inside #gamma branch -> owned (true).
+    (m9, r_gam_host) = push_reg(m8, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m10, r_bf) = push_reg(m9, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m11, r_bt) = push_reg(m10, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m12, _, _) = push_node(m11, r_bt, #prim(#mapSet), [p0, p0, p0], [#map(#int, #int)]);
+    (m13, _, _) = add_gamma(m12, r_gam_host, p0, [], r_bf, r_bt, []);
+
+    // Hidden inside nested #theta and #lambda -> NOT owned (false).
+    (m14, r_nested_skip) = push_reg(m13, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m15, _, _) = push_node(m14, r_nested_skip, #theta(r_map), [], []);
+    (m16, _, _) = push_node(m15, r_nested_skip, #lambda(r_set, 0, 0), [], []);
+
+    !theta_owns_builder_op(m16, -1)
+        && !theta_owns_builder_op(m16, 99)
+        && !theta_owns_builder_op(m16, r_pure)
+        && theta_owns_builder_op(m16, r_arr)
+        && theta_owns_builder_op(m16, r_map)
+        && theta_owns_builder_op(m16, r_set)
+        && theta_owns_builder_op(m16, r_gam_host)
+        && !theta_owns_builder_op(m16, r_nested_skip)
+}
+
+/// Builds a single-function module with a bare Map `#theta` builder and consumer selected by `mode`:
+/// 0=`MapContains` (`#pointQuery`), 1=`MapLen` (`#injectiveStream`), 2=`MapKeys`+`ParFold(min)`
+/// (`#idempotentFold`), 3=Law M2c Map-to-Map pipeline + `MapLen` (`#pipeline` then `#injectiveStream`),
+/// 4=escaping Map (rollback).
+local build_map_func_module(mode: int) -> (ZirModule, int, RegionId) {
+    (m0, r_fn) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_pb) = push_reg(m0, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m2, p_n) = push_param(m1, r_fn, #int);
+    (m3, p_q) = push_param(m2, r_fn, #int);
+    (m4, _, v_c0) = add_const(m3, r_fn, #int(0), #int);
+    (m5, _, v_c1) = add_const(m4, r_fn, #int(1), #int);
+    // Include an unrelated ArrayMake in mode 0 to exercise `#prim(#arrayMake)` in count_collection_producers.
+    m6 = if mode == 0 {
+        (ma, _, _) = push_node(m5, r_fn, #prim(#arrayMake), [], [#array(#int)]);
+        ma
+    } else { m5 };
+    (m7, _, mk_o) = push_node(m6, r_fn, #prim(#mapMake), [], [#map(#int, #int)]);
+    v_make = get_int(mk_o, 0, NO_IDX);
+
+    (m8, p_iv) = push_param(m7, r_pb, #int);
+    (m9, p_m) = push_param(m8, r_pb, #map(#int, #int));
+    (m10, _, iv_n) = add_binop(m9, r_pb, #add, p_iv, v_c1, #int);
+    (m11, _, cond) = add_binop(m10, r_pb, #lt, iv_n, p_n, #bool);
+    key_v = if mode == 2 { v_c1 } else { p_iv };
+    (m12, _, ms_o) = push_node(m11, r_pb, #prim(#mapSet), [p_m, key_v, p_iv], [#map(#int, #int)]);
+    m13 = set_region_at(
+        m12,
+        r_pb,
+        get_region_at(m12, r_pb) with { results = [cond, iv_n, get_int(ms_o, 0, NO_IDX)] },
+    );
+    (m14, _, pth_o) = push_node(m13, r_fn, #theta(r_pb), [v_c0, v_make], [#int, #map(#int, #int)]);
+    v_mid = get_int(pth_o, 1, NO_IDX);
+
+    m_done = if mode == 0 {
+        (mc, _, co) = push_node(m14, r_fn, #prim(#mapContains), [v_mid, p_q], [#bool]);
+        set_region_at(mc, r_fn, get_region_at(mc, r_fn) with { results = co })
+    } else if mode == 1 {
+        (ml, _, lo) = push_node(m14, r_fn, #prim(#mapLen), [v_mid], [#int]);
+        set_region_at(ml, r_fn, get_region_at(ml, r_fn) with { results = lo })
+    } else if mode == 2 {
+        (mk0, _, ko) = push_node(m14, r_fn, #prim(#mapKeys), [v_mid], [#array(#int)]);
+        (mk1, _, f_min) = add_const(mk0, r_fn, #int(par_fold_op_min()), #int);
+        (mk2, _, pfo) = push_node(mk1, r_fn, #prim(#parFold), [get_int(ko, 0, NO_IDX), f_min], [#int]);
+        set_region_at(mk2, r_fn, get_region_at(mk2, r_fn) with { results = pfo })
+    } else if mode == 3 {
+        // Law M2c Map-to-Map pipeline: m2 = map_values(m1, v + 1), followed by MapLen(m2).
+        (mp0, _, m2_init_o) = push_node(m14, r_fn, #prim(#mapMake), [], [#map(#int, #int)]);
+        v_m2_init = get_int(m2_init_o, 0, NO_IDX);
+        (mp1, _, ks_o) = push_node(mp0, r_fn, #prim(#mapKeys), [v_mid], [#array(#int)]);
+        v_ks = get_int(ks_o, 0, NO_IDX);
+        (mp2, _, l_o) = push_node(mp1, r_fn, #prim(#arrayLen), [v_ks], [#int]);
+        v_len = get_int(l_o, 0, NO_IDX);
+        (mp3, _, v_cmp) = add_binop(mp2, r_fn, #lt, v_c0, v_len, #bool);
+        (mp4, r_bz) = push_reg(mp3, Region(kind: #gammaBranch, params: [], nodes: [], results: [v_m2_init]));
+        (mp5, r_br) = push_reg(mp4, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+        (mp6, r_cb) = push_reg(mp5, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+        (mp7, cj) = push_param(mp6, r_cb, #int);
+        (mp8, cm2) = push_param(mp7, r_cb, #map(#int, #int));
+        (mp9, cks) = push_param(mp8, r_cb, #array(#int));
+        (mp10, cm1) = push_param(mp9, r_cb, #map(#int, #int));
+        (mp11, _, k_o) = push_node(mp10, r_cb, #prim(#arrayGet), [cks, cj], [#int]);
+        vk = get_int(k_o, 0, NO_IDX);
+        (mp12, _, v_o) = push_node(mp11, r_cb, #prim(#mapGet), [cm1, vk], [#int]);
+        vv = get_int(v_o, 0, NO_IDX);
+        (mp13, _, v_t) = add_binop(mp12, r_cb, #add, vv, v_c1, #int);
+        (mp14, _, m2_n_o) = push_node(mp13, r_cb, #prim(#mapSet), [cm2, vk, v_t], [#map(#int, #int)]);
+        (mp15, _, j_n) = add_binop(mp14, r_cb, #add, cj, v_c1, #int);
+        (mp16, _, c_c) = add_binop(mp15, r_cb, #lt, j_n, v_len, #bool);
+        mp17 = set_region_at(
+            mp16,
+            r_cb,
+            get_region_at(mp16, r_cb) with { results = [c_c, j_n, get_int(m2_n_o, 0, NO_IDX), cks, cm1] },
+        );
+        (mp18, _, cth_o) = push_node(
+            mp17,
+            r_br,
+            #theta(r_cb),
+            [v_c0, v_m2_init, v_ks, v_mid],
+            [#int, #map(#int, #int), #array(#int), #map(#int, #int)],
+        );
+        mp19 = set_region_at(
+            mp18,
+            r_br,
+            get_region_at(mp18, r_br) with { results = [get_int(cth_o, 1, NO_IDX)] },
+        );
+        (mp20, _, gam_o) = add_gamma(mp19, r_fn, v_cmp, [], r_bz, r_br, [#map(#int, #int)]);
+        (mp21, _, final_len) = push_node(mp20, r_fn, #prim(#mapLen), [get_int(gam_o, 0, NO_IDX)], [#int]);
+        set_region_at(mp21, r_fn, get_region_at(mp21, r_fn) with { results = final_len })
+    } else { set_region_at(m14, r_fn, get_region_at(m14, r_fn) with { results = [v_mid] }) };
+    (m_f, fid) = push_func(m_done, r_fn);
+    (m_f, fid, r_fn)
+}
+
+/// Builds a single-function module with a `#gamma`-guarded Set producer + `SetContains`.
+local build_guarded_set_func_module() -> (ZirModule, int, RegionId) {
+    (m0, r_fn) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_bz) = push_reg(m0, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m2, r_br) = push_reg(m1, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m3, r_pb) = push_reg(m2, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m4, p_n) = push_param(m3, r_fn, #int);
+    (m5, p_q) = push_param(m4, r_fn, #int);
+    (m6, _, v_c0) = add_const(m5, r_fn, #int(0), #int);
+    (m7, _, v_c1) = add_const(m6, r_fn, #int(1), #int);
+    (m8, _, v_gt) = add_binop(m7, r_fn, #gt, p_n, v_c0, #bool);
+    (m9, _, sm_o) = push_node(m8, r_fn, #prim(#setMake), [], [#set(#int)]);
+    v_make = get_int(sm_o, 0, NO_IDX);
+
+    (m10, p_iv) = push_param(m9, r_pb, #int);
+    (m11, p_s) = push_param(m10, r_pb, #set(#int));
+    (m12, _, iv_n) = add_binop(m11, r_pb, #add, p_iv, v_c1, #int);
+    (m13, _, cond) = add_binop(m12, r_pb, #lt, iv_n, p_n, #bool);
+    (m14, _, si_o) = push_node(m13, r_pb, #prim(#setInsert), [p_s, p_iv], [#set(#int)]);
+    m15 = set_region_at(
+        m14,
+        r_pb,
+        get_region_at(m14, r_pb) with { results = [cond, iv_n, get_int(si_o, 0, NO_IDX)] },
+    );
+    (m16, pz) = push_param(m15, r_bz, #set(#int));
+    m17 = set_region_at(m16, r_bz, get_region_at(m16, r_bz) with { results = [pz] });
+    (m18, pr) = push_param(m17, r_br, #set(#int));
+    (m19, _, th_o) = push_node(m18, r_br, #theta(r_pb), [v_c0, pr], [#int, #set(#int)]);
+    m20 = set_region_at(m19, r_br, get_region_at(m19, r_br) with { results = [get_int(th_o, 1, NO_IDX)] });
+    (m21, _, g_o) = add_gamma(m20, r_fn, v_gt, [v_make], r_bz, r_br, [#set(#int)]);
+    (m22, _, sc_o) = push_node(m21, r_fn, #prim(#setContains), [get_int(g_o, 0, NO_IDX), p_q], [#bool]);
+    m23 = set_region_at(m22, r_fn, get_region_at(m22, r_fn) with { results = sc_o });
+    (m24, fid) = push_func(m23, r_fn);
+    (m24, fid, r_fn)
+}
+
+/// Helper returning `true` when `try_hoist_intra_proc_maps_sets` eliminates zero maps/sets.
+local intra_eliminated_zero(
+    m: ZirModule,
+    fid: int,
+    fa: FuncAnalysis,
+    cfg: CrossFnFuseConfig,
+    st: CrossFnFuseStats,
+    esym: #none | #some(SymId),
+) -> bool {
+    (_, _, _, hs) = try_hoist_intra_proc_maps_sets(m, fid, fa, cfg, st, #none, esym);
+    hs.maps_eliminated == 0 && hs.sets_eliminated == 0
+}
+
+/// Tests `try_hoist_intra_proc_maps_sets` and `hoist_maps_sets_in_tree` across all four Map outcomes,
+/// `#gamma`-guarded Set hoisting, multi-round Law M2c chaining, atomic rollback, and eligibility guards.
+test_try_hoist_intra_proc_maps_sets_and_guards() -> bool {
+    cfg = cross_fn_fuse_release_config();
+    st0 = cross_fn_fuse_empty_stats();
+    esym = #some(SymId(raw: 9));
+
+    // 1. Map #pointQuery + ArrayMake counter + commit path.
+    (m_pq, fid_pq, _) = build_map_func_module(0);
+    fa_pq = analyze_module_funcs(m_pq, cfg);
+    (_, _, st_pq, hs_pq) = try_hoist_intra_proc_maps_sets(m_pq, fid_pq, fa_pq, cfg, st0, #none, esym);
+    pq_ok = hs_pq.map_point_query_fusions == 1
+        && hs_pq.maps_eliminated == 1
+        && st_pq.cross_fn_collections_fused == 1;
+
+    // 2. Map #injectiveStream (MapLen).
+    (m_is, fid_is, _) = build_map_func_module(1);
+    fa_is = analyze_module_funcs(m_is, cfg);
+    (_, _, _, hs_is) = try_hoist_intra_proc_maps_sets(m_is, fid_is, fa_is, cfg, st0, #none, esym);
+    is_ok = hs_is.map_injective_stream_fusions == 1 && hs_is.maps_eliminated == 1;
+
+    // 3. Map #idempotentFold (MapKeys + ParFold(min)).
+    (m_id, _, r_id) = build_map_func_module(2);
+    (_, hs_id) = hoist_maps_sets_in_tree(m_id, r_id, [], #none, esym);
+    id_ok = hs_id.map_idempotent_fusions == 1 && hs_id.maps_eliminated == 1;
+
+    // 4. Law M2c #pipeline chaining into downstream MapLen (2 hoist rounds -> 2 maps eliminated!).
+    (m_pi, fid_pi, _) = build_map_func_module(3);
+    fa_pi = analyze_module_funcs(m_pi, cfg);
+    (_, _, _, hs_pi) = try_hoist_intra_proc_maps_sets(m_pi, fid_pi, fa_pi, cfg, st0, #none, esym);
+    pi_ok = hs_pi.maps_eliminated == 2 && hs_pi.map_injective_stream_fusions == 2;
+
+    // 5. #gamma-guarded Set producer -> SetContains (bump_set_outcome).
+    (m_set, fid_set, _) = build_guarded_set_func_module();
+    fa_set = analyze_module_funcs(m_set, cfg);
+    (_, _, _, hs_set) = try_hoist_intra_proc_maps_sets(m_set, fid_set, fa_set, cfg, st0, #none, esym);
+    set_ok = hs_set.set_fusions == 1 && hs_set.sets_eliminated == 1;
+
+    // 6. Atomic rollback on unfusable escaping Map.
+    (m_rb, fid_rb, _) = build_map_func_module(4);
+    fa_rb = analyze_module_funcs(m_rb, cfg);
+    (m_rb_out, _, st_rb, hs_rb) = try_hoist_intra_proc_maps_sets(m_rb, fid_rb, fa_rb, cfg, st0, #none, esym);
+    rb_ok = hs_rb.maps_eliminated == 0
+        && st_rb.cross_fn_collections_fused == 0
+        && m_rb_out.nodes.len == m_rb.nodes.len;
+
+    // 7. Eligibility guards: caller_fid < 0, >= fa.roles.len, >= work.funcs.len, recursive, cryptosafe,
+    //    special_caller, cryptosafe_regions, and no MapMake/SetMake in caller.
+    fa_rec = fa_pq with { recursive = [true] };
+    fa_cry = fa_pq with { cryptosafe = [true] };
+    fa_spc = fa_pq with { special_caller = [true] };
+    fa_crg = fa_pq with { cryptosafe_regions = [true, false] };
+    fa_big = fa_pq with { roles = [#none, #none] };
+    (m_nom0, r_nom) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m_nom1, _, _) = add_const(m_nom0, r_nom, #int(1), #int);
+    (m_nom, fid_nom) = push_func(m_nom1, r_nom);
+    fa_nom = analyze_module_funcs(m_nom, cfg);
+    guards_ok = intra_eliminated_zero(m_pq, -1, fa_pq, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, 5, fa_pq, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, 1, fa_big, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, fid_pq, fa_rec, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, fid_pq, fa_cry, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, fid_pq, fa_spc, cfg, st0, esym)
+        && intra_eliminated_zero(m_pq, fid_pq, fa_crg, cfg, st0, esym)
+        && intra_eliminated_zero(m_nom, fid_nom, fa_nom, cfg, st0, esym);
+
+    pq_ok && is_ok && id_ok && pi_ok && set_ok && rb_ok && guards_ok
+}

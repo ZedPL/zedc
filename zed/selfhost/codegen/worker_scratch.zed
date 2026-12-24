@@ -1,0 +1,422 @@
+//! Rattle §1.3 generation-indexed reusable per-worker scratch arenas (`codegen.worker_scratch`,
+//! `PortCaps = []`).
+//!
+//! Eliminates per-function heap allocation and `O(cap)` zero-fill (`memset`) across parallel codegen worker
+//! threads by stamping each dense slot with a monotonic generation counter `cur_gen`. Advancing to the next
+//! function bumps `cur_gen` in `O(1)`; a full stamp clear runs only on generation wraparound
+//! (`cur_gen >= max_gen`), and backing arrays grow amortized `2x` only when a function exceeds high-water
+//! capacity.
+
+/// Scratch-table boundary constants and default wraparound ceiling (`2^30 - 1`).
+local SCRATCH_CFG = {
+    #empty_gen -> 0,
+    #init_gen -> 1,
+    #default_max_gen -> 1073741823,
+    #min_cap -> 1,
+    #zero -> 0,
+    #grow_factor -> 2,
+};
+
+/// Allocates a dense integer array of length [n] filled with [val].
+local fill_ints(n: int, val: int) -> [int] = for _i in 0..<n { val };
+
+/// Single dense generation-indexed scratch table supporting `O(1)` logical clears.
+///
+/// ## Fields
+/// - [vals]: Dense integer backing slots.
+/// - [gens]: Per-slot generation stamps (`gens[i] == cur_gen` iff slot `i` is live in the current epoch).
+/// - [cur_gen]: Active monotonic generation counter (`1..=max_gen`).
+/// - [max_gen]: Wraparound threshold before a single full stamp clear resets generations to `1`.
+/// - [touched]: Distinct live slots written during [cur_gen].
+/// - [resets]: Total logical generation resets performed.
+/// - [wraps]: Total wraparound full stamp clears performed.
+/// - [grows]: Total capacity growth reallocations performed.
+struct GenStampTable {
+    vals: [int],
+    gens: [int],
+    cur_gen: int,
+    max_gen: int,
+    touched: int,
+    resets: int,
+    wraps: int,
+    grows: int,
+}
+
+/// Identifies one of the four per-worker scratch pools inside [WorkerScratchArena].
+type ScratchPoolKind = #vregMap | #blockMarks | #worklist | #spillSlots;
+
+/// Reusable per-worker scratch arena bundling four generation-indexed tables across codegen passes.
+///
+/// ## Fields
+/// - [worker_id]: Non-negative worker thread identifier.
+/// - [epoch]: Monotonic function-compilation epoch (`0` before first [worker_scratch_begin_fn]).
+/// - [reuses]: Number of function compilations that reused all four pools with zero growth/memset.
+/// - [vreg_map]: Dense virtual-register to physical-register / interval scratch map.
+/// - [block_marks]: Per-basic-block visitation / dominance generation marks.
+/// - [worklist]: Reusable worklist / DFS order scratch buffer.
+/// - [spill_slots]: Per-virtual-register stack spill-slot assignment table.
+struct WorkerScratchArena {
+    worker_id: int,
+    epoch: int,
+    reuses: int,
+    vreg_map: GenStampTable,
+    block_marks: GenStampTable,
+    worklist: GenStampTable,
+    spill_slots: GenStampTable,
+}
+
+/// Snapshot telemetry summary extracted from a [WorkerScratchArena].
+///
+/// ## Fields
+/// - [worker_id]: Owning worker thread identifier.
+/// - [epoch]: Total functions started on this arena.
+/// - [reuses]: Compilations served with zero reallocation and zero `memset`.
+/// - [total_wraps]: Sum of generation wraparounds across all four pools.
+/// - [total_grows]: Sum of backing capacity growths across all four pools.
+/// - [vreg_cap]: High-water slot capacity of `vreg_map`.
+/// - [block_cap]: High-water slot capacity of `block_marks`.
+/// - [worklist_cap]: High-water slot capacity of `worklist`.
+/// - [spill_cap]: High-water slot capacity of `spill_slots`.
+/// - [live_slots]: Sum of distinct live slots touched in the active epoch across all pools.
+struct WorkerScratchStats {
+    worker_id: int,
+    epoch: int,
+    reuses: int,
+    total_wraps: int,
+    total_grows: int,
+    vreg_cap: int,
+    block_cap: int,
+    worklist_cap: int,
+    spill_cap: int,
+    live_slots: int,
+}
+
+/// Allocates a [GenStampTable] with capacity [cap] (clamped to `>= 1`) and wraparound limit [max_gen].
+///
+/// ## Params
+/// - [cap]: Initial slot capacity.
+/// - [max_gen]: Wraparound generation limit (clamped to `>= 1`).
+///
+/// ## Returns
+/// Fresh [GenStampTable] at generation `1` with zero live slots.
+gen_table_new(cap: int, max_gen: int) -> GenStampTable {
+    n = if cap < SCRATCH_CFG[#min_cap] then SCRATCH_CFG[#min_cap] else cap;
+    mg = if max_gen < SCRATCH_CFG[#init_gen] then SCRATCH_CFG[#init_gen] else max_gen;
+    GenStampTable(
+        vals: fill_ints(n, SCRATCH_CFG[#zero]),
+        gens: fill_ints(n, SCRATCH_CFG[#empty_gen]),
+        cur_gen: SCRATCH_CFG[#init_gen],
+        max_gen: mg,
+        touched: 0,
+        resets: 0,
+        wraps: 0,
+        grows: 0,
+    )
+}
+
+/// Logically clears [t] in `O(1)` by incrementing `cur_gen`; clears `gens` only on generation wraparound.
+///
+/// ## Params
+/// - [t]: Existing [GenStampTable].
+///
+/// ## Returns
+/// Cleared [GenStampTable] with `touched == 0` and incremented `resets` (plus `wraps` on wraparound).
+gen_table_reset(t: GenStampTable) -> GenStampTable {
+    if t.cur_gen < t.max_gen { t with { cur_gen = t.cur_gen + 1, touched = 0, resets = t.resets + 1 } } else {
+        // Wraparound: reset all generation stamps once so stale slots can never alias generation 1.
+        t with {
+            gens = fill_ints(t.gens.len, SCRATCH_CFG[#empty_gen]),
+            cur_gen = SCRATCH_CFG[#init_gen],
+            touched = 0,
+            resets = t.resets + 1,
+            wraps = t.wraps + 1,
+        }
+    }
+}
+
+/// Prepares [t] for a new compilation needing [needed] slots, reusing capacity in `O(1)` whenever possible.
+///
+/// When `needed <= t.vals.len`, performs a zero-allocation generation reset and reports `reused = true`.
+/// Otherwise grows the backing arrays by at least `2x` and reports `reused = false`.
+///
+/// ## Params
+/// - [t]: Existing [GenStampTable].
+/// - [needed]: Minimum slot capacity required by the next function.
+///
+/// ## Returns
+/// `(prepared_table, reused)` where `reused` is `true` iff no reallocation occurred.
+gen_table_begin(t: GenStampTable, needed: int) -> (GenStampTable, bool) {
+    if needed <= t.vals.len { (gen_table_reset(t), true) } else {
+        doubled = t.vals.len * SCRATCH_CFG[#grow_factor];
+        grown = if needed > doubled then needed else doubled;
+        next_gen = if t.cur_gen < t.max_gen then t.cur_gen + 1 else SCRATCH_CFG[#init_gen];
+        next_wraps = if t.cur_gen < t.max_gen then t.wraps else t.wraps + 1;
+        (
+            GenStampTable(
+                vals: fill_ints(grown, SCRATCH_CFG[#zero]),
+                gens: fill_ints(grown, SCRATCH_CFG[#empty_gen]),
+                cur_gen: next_gen,
+                max_gen: t.max_gen,
+                touched: 0,
+                resets: t.resets + 1,
+                wraps: next_wraps,
+                grows: t.grows + 1,
+            ),
+            false,
+        )
+    }
+}
+
+/// Returns `true` iff slot [idx] in [t] is in bounds and was written during the active generation.
+///
+/// ## Params
+/// - [t]: Active [GenStampTable].
+/// - [idx]: Candidate slot index.
+///
+/// ## Returns
+/// `true` iff `0 <= idx < t.vals.len` and `t.gens[idx] == t.cur_gen`.
+gen_table_is_live(t: GenStampTable, idx: int) -> bool = idx >= 0
+    && idx < t.gens.len
+    && t.gens[idx] == t.cur_gen;
+
+/// Reads slot [idx] from [t] in the active generation.
+///
+/// ## Params
+/// - [t]: Active [GenStampTable].
+/// - [idx]: Slot index (`0..<t.vals.len`).
+///
+/// ## Returns
+/// Stored `int` if live in `cur_gen`, `#unset` if untouched in `cur_gen`, or `#outOfBounds`.
+gen_table_get(t: GenStampTable, idx: int) -> int | #unset | #outOfBounds {
+    if idx < 0 || idx >= t.vals.len || idx >= t.gens.len { #outOfBounds } else if t.gens[idx] != t.cur_gen {
+        #unset
+    } else { t.vals[idx] }
+}
+
+/// Reads slot [idx] from [t], returning [default_val] whenever [idx] is unset or out of bounds.
+///
+/// ## Params
+/// - [t]: Active [GenStampTable].
+/// - [idx]: Slot index.
+/// - [default_val]: Fallback sentinel when slot [idx] is unset or out of bounds.
+///
+/// ## Returns
+/// Stored value for `cur_gen`, or [default_val].
+gen_table_get_or(t: GenStampTable, idx: int, default_val: int) -> int = match gen_table_get(t, idx) {
+    (#unset | #outOfBounds) -> @sentinel default_val,
+    v -> v,
+};
+
+/// Writes [val] into slot [idx] of [t] under `cur_gen`, preserving `RC = 1` in-place mutation.
+///
+/// ## Params
+/// - [t]: Active [GenStampTable].
+/// - [idx]: Slot index (`0..<t.vals.len`).
+/// - [val]: Integer value to store.
+///
+/// ## Returns
+/// Updated [GenStampTable] (incrementing `touched` only on first write in `cur_gen`), or `#outOfBounds`.
+gen_table_set(t: GenStampTable, idx: int, val: int) -> GenStampTable | #outOfBounds {
+    if idx < 0 || idx >= t.vals.len || idx >= t.gens.len { #outOfBounds } else {
+        fresh = t.gens[idx] != t.cur_gen;
+        next_touched = if fresh then t.touched + 1 else t.touched;
+        t with { vals = t.vals.set(idx, val), gens = t.gens.set(idx, t.cur_gen), touched = next_touched }
+    }
+}
+
+/// Allocates a [WorkerScratchArena] with explicit per-pool capacities and wraparound ceiling [max_gen].
+///
+/// ## Params
+/// - [worker_id]: Worker identifier (clamped to `>= 0`).
+/// - [vreg_cap]: Initial `vreg_map` capacity.
+/// - [block_cap]: Initial `block_marks` capacity.
+/// - [worklist_cap]: Initial `worklist` capacity.
+/// - [spill_cap]: Initial `spill_slots` capacity.
+/// - [max_gen]: Generation wraparound limit for every pool.
+///
+/// ## Returns
+/// Fresh [WorkerScratchArena] at epoch `0`.
+worker_scratch_new_with_max_gen(
+    worker_id: int,
+    vreg_cap: int,
+    block_cap: int,
+    worklist_cap: int,
+    spill_cap: int,
+    max_gen: int,
+) -> WorkerScratchArena {
+    wid = if worker_id < 0 then 0 else worker_id;
+    WorkerScratchArena(
+        worker_id: wid,
+        epoch: 0,
+        reuses: 0,
+        vreg_map: gen_table_new(vreg_cap, max_gen),
+        block_marks: gen_table_new(block_cap, max_gen),
+        worklist: gen_table_new(worklist_cap, max_gen),
+        spill_slots: gen_table_new(spill_cap, max_gen),
+    )
+}
+
+/// Allocates a [WorkerScratchArena] with default generation ceiling (`2^30 - 1`).
+///
+/// ## Params
+/// - [worker_id]: Worker identifier.
+/// - [vreg_cap]: Initial `vreg_map` capacity.
+/// - [block_cap]: Initial `block_marks` capacity.
+/// - [worklist_cap]: Initial `worklist` capacity.
+/// - [spill_cap]: Initial `spill_slots` capacity.
+///
+/// ## Returns
+/// Fresh [WorkerScratchArena] ready for `O(1)` cross-function reuse.
+worker_scratch_new(
+    worker_id: int,
+    vreg_cap: int,
+    block_cap: int,
+    worklist_cap: int,
+    spill_cap: int,
+) -> WorkerScratchArena = worker_scratch_new_with_max_gen(
+    worker_id,
+    vreg_cap,
+    block_cap,
+    worklist_cap,
+    spill_cap,
+    SCRATCH_CFG[#default_max_gen],
+);
+
+/// Starts a new function compilation epoch on [arena], resetting all four scratch pools in `O(1)`.
+///
+/// Any pool whose capacity is already sufficient is cleared purely via generation bump (zero allocation, zero
+/// `memset`). Reports `reused = true` iff all four pools fit without growth after epoch `0`.
+///
+/// ## Params
+/// - [arena]: Existing [WorkerScratchArena].
+/// - [need_vregs]: Required `vreg_map` slot count.
+/// - [need_blocks]: Required `block_marks` slot count.
+/// - [need_work]: Required `worklist` slot count.
+/// - [need_spills]: Required `spill_slots` slot count.
+///
+/// ## Returns
+/// `(updated_arena, reused)` ready for the next function compilation.
+worker_scratch_begin_fn(
+    arena: WorkerScratchArena,
+    need_vregs: int,
+    need_blocks: int,
+    need_work: int,
+    need_spills: int,
+) -> (WorkerScratchArena, bool) {
+    (vm, r_v) = gen_table_begin(arena.vreg_map, need_vregs);
+    (bm, r_b) = gen_table_begin(arena.block_marks, need_blocks);
+    (wl, r_w) = gen_table_begin(arena.worklist, need_work);
+    (sp, r_s) = gen_table_begin(arena.spill_slots, need_spills);
+    // Count a zero-alloc reuse once the arena has already served at least one prior epoch.
+    reused = arena.epoch > 0 && r_v && r_b && r_w && r_s;
+    next_reuses = if reused then arena.reuses + 1 else arena.reuses;
+    (
+        WorkerScratchArena(
+            worker_id: arena.worker_id,
+            epoch: arena.epoch + 1,
+            reuses: next_reuses,
+            vreg_map: vm,
+            block_marks: bm,
+            worklist: wl,
+            spill_slots: sp,
+        ),
+        reused,
+    )
+}
+
+/// Writes [val] into slot [idx] of pool [pool] inside [arena] under the active generation.
+///
+/// ## Params
+/// - [arena]: Active [WorkerScratchArena].
+/// - [pool]: Target [ScratchPoolKind].
+/// - [idx]: Slot index.
+/// - [val]: Value to store.
+///
+/// ## Returns
+/// Updated [WorkerScratchArena], or `#outOfBounds` if [idx] exceeds pool capacity.
+worker_scratch_put(arena: WorkerScratchArena, pool: ScratchPoolKind, idx: int, val: int) -> WorkerScratchArena
+    | #outOfBounds = match pool {
+    #vregMap -> match gen_table_set(arena.vreg_map, idx, val) {
+        #outOfBounds -> #outOfBounds,
+        t -> arena with { vreg_map = t },
+    },
+    #blockMarks -> match gen_table_set(arena.block_marks, idx, val) {
+        #outOfBounds -> #outOfBounds,
+        t -> arena with { block_marks = t },
+    },
+    #worklist -> match gen_table_set(arena.worklist, idx, val) {
+        #outOfBounds -> #outOfBounds,
+        t -> arena with { worklist = t },
+    },
+    #spillSlots -> match gen_table_set(arena.spill_slots, idx, val) {
+        #outOfBounds -> #outOfBounds,
+        t -> arena with { spill_slots = t },
+    },
+};
+
+/// Reads slot [idx] from pool [pool] inside [arena] in the active generation.
+///
+/// ## Params
+/// - [arena]: Active [WorkerScratchArena].
+/// - [pool]: Target [ScratchPoolKind].
+/// - [idx]: Slot index.
+///
+/// ## Returns
+/// Live value, `#unset`, or `#outOfBounds`.
+worker_scratch_get(arena: WorkerScratchArena, pool: ScratchPoolKind, idx: int) -> int
+    | #unset
+    | #outOfBounds = match pool {
+    #vregMap -> gen_table_get(arena.vreg_map, idx),
+    #blockMarks -> gen_table_get(arena.block_marks, idx),
+    #worklist -> gen_table_get(arena.worklist, idx),
+    #spillSlots -> gen_table_get(arena.spill_slots, idx),
+};
+
+/// Reads slot [idx] from pool [pool] inside [arena], returning [default_val] if unset or out of bounds.
+///
+/// ## Params
+/// - [arena]: Active [WorkerScratchArena].
+/// - [pool]: Target [ScratchPoolKind].
+/// - [idx]: Slot index.
+/// - [default_val]: Fallback value.
+///
+/// ## Returns
+/// Stored value for the active generation, or [default_val].
+worker_scratch_get_or(
+    arena: WorkerScratchArena,
+    pool: ScratchPoolKind,
+    idx: int,
+    default_val: int,
+) -> int = match worker_scratch_get(arena, pool, idx) {
+    (#unset | #outOfBounds) -> @sentinel default_val,
+    v -> v,
+};
+
+/// Collects a deterministic [WorkerScratchStats] snapshot from [arena].
+///
+/// ## Params
+/// - [arena]: Active [WorkerScratchArena].
+///
+/// ## Returns
+/// Aggregated [WorkerScratchStats] across all four scratch pools.
+worker_scratch_stats(arena: WorkerScratchArena) -> WorkerScratchStats = WorkerScratchStats(
+    worker_id: arena.worker_id,
+    epoch: arena.epoch,
+    reuses: arena.reuses,
+    total_wraps: arena.vreg_map.wraps
+        + arena.block_marks.wraps
+        + arena.worklist.wraps
+        + arena.spill_slots.wraps,
+    total_grows: arena.vreg_map.grows
+        + arena.block_marks.grows
+        + arena.worklist.grows
+        + arena.spill_slots.grows,
+    vreg_cap: arena.vreg_map.vals.len,
+    block_cap: arena.block_marks.vals.len,
+    worklist_cap: arena.worklist.vals.len,
+    spill_cap: arena.spill_slots.vals.len,
+    live_slots: arena.vreg_map.touched
+        + arena.block_marks.touched
+        + arena.worklist.touched
+        + arena.spill_slots.touched,
+);

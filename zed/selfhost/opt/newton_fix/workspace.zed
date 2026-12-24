@@ -1,0 +1,414 @@
+//! Reusable scratch workspace for Newtonian fixpoint iteration and Kleene matrix closure.
+//!
+//! Mirrors: crates/zed-opt/src/newton_fix/workspace.rs (`NewtonWorkspace`, `kleene_star_matrix_into`,
+//! `solve_newton_scc_into`, `kleene_star_matrix_with_scratch`, and `solve_newton_scc_with_workspace`).
+//!
+//! ## Invariants
+//! - All scratch buffers (`f_vals`, `next_vals`, `jac`, `row_k`, `col_k`, `pref`, `suff`, `comp_vars`) are
+//!   owned by `NewtonWorkspace` and updated via bounds-checked Perceus `RC=1` setters (`set_semi`).
+//! - `kleene_star_matrix_into` fails closed with `#matrixDimMismatch(dim, mat.len)` whenever
+//!   `dim < 0 || dim * dim != mat.len`, and routes signed-tropical semirings through exact `i128` closure.
+//! - `solve_newton_scc_into` validates `config`, `sys`, `comp_vars`, `values`, and `global_to_local` before
+//!   executing iterative Newton rounds bounded strictly by `config.max_rounds`.
+
+import opt.newton_fix.poly.{
+    NewtonConfig,
+    NewtonError,
+    PolySystem,
+    newton_config_validate,
+    poly_system_num_vars,
+    poly_system_validate,
+    poly_var_from_u32,
+};
+import opt.newton_fix.poly_ops.{eval_jacobian_block, poly_system_eval_var_at};
+import opt.newton_fix.semiring.{SemiVal, SemiringKind};
+import opt.newton_fix.semiring_ops.{
+    fill_semi,
+    get_semi,
+    semi_add,
+    semi_eq,
+    semi_is_tropical_signed,
+    semi_is_zero,
+    semi_mul,
+    semi_one,
+    semi_star,
+    semi_zero,
+    set_semi,
+};
+import opt.newton_fix.solver_ops.{kleene_star_matrix_tropical_i128};
+
+/// Reusable scratch buffers for [kleene_star_matrix_into] and [solve_newton_scc_into].
+///
+/// ## Fields
+/// - [f_vals]: Evaluated `F(v)` buffer for active SCC variables.
+/// - [next_vals]: Next Newton iterate buffer for active SCC variables.
+/// - [jac]: Row-major `c x c` Jacobian scratch buffer.
+/// - [row_k]: Pivoted row `k` scratch buffer for Lehmann closure.
+/// - [col_k]: Pivoted column `k` scratch buffer for Lehmann closure.
+/// - [pref]: Monomial prefix-product scratch buffer.
+/// - [suff]: Monomial suffix-product scratch buffer.
+/// - [comp_vars]: Scratch buffer for active SCC global variable indices.
+struct NewtonWorkspace {
+    f_vals: [SemiVal],
+    next_vals: [SemiVal],
+    jac: [SemiVal],
+    row_k: [SemiVal],
+    col_k: [SemiVal],
+    pref: [SemiVal],
+    suff: [SemiVal],
+    comp_vars: [int],
+}
+
+/// Output of [kleene_star_matrix_into] carrying the closed matrix and updated workspace.
+///
+/// ## Fields
+/// - [mat]: Row-major `dim x dim` Kleene star closure `A*`.
+/// - [ws]: Updated [NewtonWorkspace] with retained scratch buffers.
+struct KleeneIntoOut { mat: [SemiVal], ws: NewtonWorkspace }
+
+/// Output of [solve_newton_scc_into] carrying updated values, iteration count, convergence flag, and
+/// workspace.
+///
+/// ## Fields
+/// - [values]: Updated global assignment vector.
+/// - [rounds]: Number of Newton rounds executed on the SCC.
+/// - [converged]: `true` iff every variable in `comp_vars` reached an exact fixpoint.
+/// - [ws]: Updated [NewtonWorkspace] with retained scratch buffers.
+struct NewtonSccIntoOut { values: [SemiVal], rounds: int, converged: bool, ws: NewtonWorkspace }
+
+/// Internal result of one Lehmann closure pass returning closed matrix plus updated scratch buffers.
+local struct KleeneScratchOut { mat: [SemiVal], row_k: [SemiVal], col_k: [SemiVal] }
+
+/// Creates an empty [NewtonWorkspace] whose scratch buffers grow on demand (`NewtonWorkspace::new`).
+///
+/// ## Returns
+/// Empty [NewtonWorkspace].
+newton_workspace_new() -> NewtonWorkspace = NewtonWorkspace(
+    f_vals: [],
+    next_vals: [],
+    jac: [],
+    row_k: [],
+    col_k: [],
+    pref: [],
+    suff: [],
+    comp_vars: [],
+);
+
+/// Pre-allocates [NewtonWorkspace] scratch buffers for SCCs up to [max_scc_dim] and monomial degree up to
+/// [max_term_degree] (`NewtonWorkspace::with_capacity`).
+///
+/// ## Params
+/// - [kind]: Semiring kind used to populate typed zero slots.
+/// - [max_scc_dim]: Maximum expected SCC dimension.
+/// - [max_term_degree]: Maximum expected monomial degree.
+///
+/// ## Returns
+/// Pre-sized [NewtonWorkspace].
+newton_workspace_with_capacity(
+    kind: SemiringKind,
+    max_scc_dim: int,
+    max_term_degree: int,
+) -> NewtonWorkspace {
+    dim = max(0, max_scc_dim);
+    deg = max(0, max_term_degree);
+    z = semi_zero(kind);
+    NewtonWorkspace(
+        f_vals: fill_semi(dim, z),
+        next_vals: fill_semi(dim, z),
+        jac: fill_semi(dim * dim, z),
+        row_k: fill_semi(dim, z),
+        col_k: fill_semi(dim, z),
+        pref: fill_semi(deg, z),
+        suff: fill_semi(deg, z),
+        comp_vars: [],
+    )
+}
+
+/// Resizes scratch vector [buf] to [len] filled with [z], reusing [buf] in place when lengths already match.
+local resize_semi_buf(buf: [SemiVal], len: int, z: SemiVal) -> [SemiVal] = if buf.len == len {
+    loop i {
+        initial .out = buf;
+        while i < len;
+        out' = set_semi(out, i, z);
+    }.out
+} else { fill_semi(len, z) };
+
+/// Performs one Lehmann pivot step [k] over row-major `dim x dim` matrix [mat] using scratch rows [row_k0]
+/// and [col_k0].
+local lehmann_pivot_step(
+    mat: [SemiVal],
+    dim: int,
+    k: int,
+    row_k0: [SemiVal],
+    col_k0: [SemiVal],
+    z: SemiVal,
+) -> KleeneScratchOut {
+    star_kk = semi_star(get_semi(mat, k * dim + k, z));
+    row_k = loop j {
+        initial .rk = row_k0;
+        while j < dim;
+        rk' = set_semi(rk, j, semi_mul(star_kk, get_semi(mat, k * dim + j, z)));
+    }.rk;
+    col_k = loop i {
+        initial .ck = col_k0;
+        while i < dim;
+        ck' = set_semi(ck, i, get_semi(mat, i * dim + k, z));
+    }.ck;
+    mat_next = loop i {
+        initial .cur = mat;
+        while i < dim;
+        ci = get_semi(col_k, i, z);
+        if !semi_is_zero(ci) {
+            row_off = i * dim;
+            cur' = loop j {
+                initial .m = cur;
+                while j < dim;
+                rj = get_semi(row_k, j, z);
+                if !semi_is_zero(rj) {
+                    idx = row_off + j;
+                    m' = set_semi(m, idx, semi_add(get_semi(m, idx, z), semi_mul(ci, rj)));
+                };
+            }.m;
+        };
+    }.cur;
+    KleeneScratchOut(mat: mat_next, row_k:, col_k:)
+}
+
+/// Computes exact Lehmann Kleene star closure `A*` of row-major `dim x dim` matrix [mat] using caller scratch
+/// vectors [row_k0] and [col_k0] (`kleene_star_matrix_with_scratch`).
+///
+/// ## Params
+/// - [mat]: Validated row-major `dim x dim` matrix.
+/// - [dim]: Non-negative matrix dimension.
+/// - [kind]: Semiring kind.
+/// - [row_k0]: Reusable row scratch buffer.
+/// - [col_k0]: Reusable column scratch buffer.
+///
+/// ## Returns
+/// [KleeneScratchOut] with closed matrix and updated scratch buffers.
+local kleene_star_matrix_with_scratch(
+    mat: [SemiVal],
+    dim: int,
+    kind: SemiringKind,
+    row_k0: [SemiVal],
+    col_k0: [SemiVal],
+) -> KleeneScratchOut {
+    if dim <= 0 { KleeneScratchOut(mat:, row_k: row_k0, col_k: col_k0) } else if dim == 1 {
+        z = semi_zero(kind);
+        v0 = semi_add(semi_star(get_semi(mat, 0, z)), semi_one(kind));
+        KleeneScratchOut(mat: set_semi(mat, 0, v0), row_k: row_k0, col_k: col_k0)
+    } else {
+        z = semi_zero(kind);
+        one = semi_one(kind);
+        rk_init = resize_semi_buf(row_k0, dim, z);
+        ck_init = resize_semi_buf(col_k0, dim, z);
+        piv = loop k {
+            initial .cur_mat = mat;
+            initial .rk = rk_init;
+            initial .ck = ck_init;
+            while k < dim;
+            step = lehmann_pivot_step(cur_mat, dim, k, rk, ck, z);
+            cur_mat' = step.mat;
+            rk' = step.row_k;
+            ck' = step.col_k;
+        };
+        closed = loop i {
+            initial .cur = piv.cur_mat;
+            while i < dim;
+            diag = i * dim + i;
+            cur' = set_semi(cur, diag, semi_add(get_semi(cur, diag, z), one));
+        }.cur;
+        KleeneScratchOut(mat: closed, row_k: piv.rk, col_k: piv.ck)
+    }
+}
+
+/// Computes the exact Kleene star closure `A*` of a flat row-major `dim x dim` matrix reusing [ws] scratch
+/// buffers (`kleene_star_matrix_into`).
+///
+/// ## Params
+/// - [mat]: Flat row-major `dim x dim` matrix.
+/// - [dim]: Matrix dimension.
+/// - [kind]: Semiring kind.
+/// - [ws]: Reusable [NewtonWorkspace].
+///
+/// ## Returns
+/// [KleeneIntoOut] on success, or `#matrixDimMismatch(dim, mat.len)` / `#overflow` on error.
+kleene_star_matrix_into(mat: [SemiVal], dim: int, kind: SemiringKind, ws: NewtonWorkspace) -> KleeneIntoOut
+    | NewtonError {
+    if dim < 0 || dim * dim != mat.len { #matrixDimMismatch(dim, mat.len) } else if semi_is_tropical_signed(
+        kind,
+    ) {
+        match kleene_star_matrix_tropical_i128(mat, dim, kind) {
+            (#overflow
+            | #invalidConfig(_)
+            | #invalidVar(_, _)
+            | #sccDimExceeded(_, _)
+            | #matrixDimMismatch(_, _)) -> #overflow,
+            closed -> KleeneIntoOut(mat: closed, ws:),
+        }
+    } else {
+        out = kleene_star_matrix_with_scratch(mat, dim, kind, ws.row_k, ws.col_k);
+        KleeneIntoOut(mat: out.mat, ws: ws with { row_k = out.row_k, col_k = out.col_k })
+    }
+}
+
+/// Checks whether every variable in [comp_vars] satisfies `F_u(values) == values[u]`.
+local scc_at_fixpoint(sys: PolySystem, comp_vars: [int], values: [SemiVal], z: SemiVal) -> bool = loop i {
+    initial .eq = true;
+    while i < comp_vars.len && eq;
+    u = comp_vars[i];
+    eq' = semi_eq(poly_system_eval_var_at(sys, u, values), get_semi(values, u, z));
+}.eq;
+
+/// Validates that every global variable index in [comp_vars] is within `[0, n)`.
+local validate_comp_vars(comp_vars: [int], n: int) -> #ok | NewtonError = loop i {
+    initial ok = true;
+    initial .status: #ok | NewtonError = #ok;
+    while i < comp_vars.len && ok;
+    u = comp_vars[i];
+    if u < 0 || u >= n {
+        ok' = false;
+        status' = #invalidVar(poly_var_from_u32(u), n);
+    };
+}.status;
+
+/// Executes one Newtonian SCC update round using workspace scratch buffers.
+local newton_scc_ws_round(
+    sys: PolySystem,
+    comp_vars: [int],
+    global_to_local: [int],
+    values: [SemiVal],
+    f_vals: [SemiVal],
+    ws: NewtonWorkspace,
+) -> { values: [SemiVal], ws: NewtonWorkspace } {
+    c = comp_vars.len;
+    z = semi_zero(sys.kind);
+    jac_raw = eval_jacobian_block(sys, comp_vars, global_to_local, values);
+    kl = kleene_star_matrix_with_scratch(jac_raw, c, sys.kind, ws.row_k, ws.col_k);
+    next_vals = loop i {
+        initial .nv = ws.next_vals;
+        while i < comp_vars.len;
+        u = comp_vars[i];
+        row_off = i * c;
+        acc = loop j {
+            initial .cur = get_semi(values, u, z);
+            while j < c;
+            jval = get_semi(kl.mat, row_off + j, z);
+            fj = get_semi(f_vals, j, z);
+            if !semi_is_zero(jval) && !semi_is_zero(fj) {
+                cur' = semi_add(cur, semi_mul(jval, fj));
+            };
+        }.cur;
+        nv' = set_semi(nv, i, acc);
+    }.nv;
+    vals_next = loop i {
+        initial .vs = values;
+        while i < comp_vars.len;
+        u = comp_vars[i];
+        vs' = set_semi(vs, u, get_semi(next_vals, i, z));
+    }.vs;
+    .values = vals_next;
+    .ws = ws with {
+        f_vals = f_vals,
+        next_vals = next_vals,
+        jac = kl.mat,
+        row_k = kl.row_k,
+        col_k = kl.col_k,
+    };
+}
+
+/// Core Newton SCC solver reusing caller-owned [ws0] buffers (`solve_newton_scc_with_workspace`).
+local solve_newton_scc_with_workspace(
+    sys: PolySystem,
+    comp_vars: [int],
+    global_to_local: [int],
+    values: [SemiVal],
+    config: NewtonConfig,
+    ws0: NewtonWorkspace,
+) -> NewtonSccIntoOut {
+    c = comp_vars.len;
+    z = semi_zero(sys.kind);
+    ws_init = ws0 with {
+        f_vals = resize_semi_buf(ws0.f_vals, c, z),
+        next_vals = resize_semi_buf(ws0.next_vals, c, z),
+        jac = resize_semi_buf(ws0.jac, c * c, z),
+    };
+    iter = loop {
+        initial .vs = values;
+        initial .ws = ws_init;
+        initial .rounds = 0;
+        initial .done = false;
+        while rounds < config.max_rounds && !done;
+        rounds' = rounds + 1;
+        eval_res = loop i {
+            initial .fv = ws.f_vals;
+            initial .fixed = true;
+            while i < comp_vars.len;
+            u = comp_vars[i];
+            cur_f = poly_system_eval_var_at(sys, u, vs);
+            if !semi_eq(cur_f, get_semi(vs, u, z)) {
+                fixed' = false;
+            };
+            fv' = set_semi(fv, i, cur_f);
+        };
+        if eval_res.fixed {
+            ws' = ws with { f_vals = eval_res.fv };
+            done' = true;
+        } else {
+            step = newton_scc_ws_round(sys, comp_vars, global_to_local, vs, eval_res.fv, ws);
+            vs' = step.values;
+            ws' = step.ws;
+        };
+    };
+    converged = if iter.done then true else scc_at_fixpoint(sys, comp_vars, iter.vs, z);
+    NewtonSccIntoOut(values: iter.vs, rounds: iter.rounds, converged:, ws: iter.ws)
+}
+
+/// Solves a single SCC of [sys] in place inside [values] using caller-owned scratch workspace [ws]
+/// (`solve_newton_scc_into`).
+///
+/// ## Params
+/// - [sys]: Polynomial equation system over an idempotent semiring.
+/// - [comp_vars]: Global variable indices belonging to the target SCC.
+/// - [global_to_local]: Global-to-local SCC index map (`-1` outside the SCC).
+/// - [values]: Current global variable assignment vector (length `>= num_vars`).
+/// - [config]: Solver iteration and SCC-dimension limits.
+/// - [ws]: Reusable [NewtonWorkspace].
+///
+/// ## Returns
+/// [NewtonSccIntoOut] on success, or `NewtonError` when validation fails.
+solve_newton_scc_into(
+    sys: PolySystem,
+    comp_vars: [int],
+    global_to_local: [int],
+    values: [SemiVal],
+    config: NewtonConfig,
+    ws: NewtonWorkspace,
+) -> NewtonSccIntoOut | NewtonError {
+    match newton_config_validate(config) {
+        #ok -> match poly_system_validate(sys) {
+            #ok -> {
+                n = poly_system_num_vars(sys);
+                c = comp_vars.len;
+                if c > config.max_scc_dim { #sccDimExceeded(c, config.max_scc_dim) } else if values.len < n
+                    || global_to_local.len < n { #invalidConfig("values") } else {
+                    match validate_comp_vars(comp_vars, n) {
+                        #ok -> if c == 0 { NewtonSccIntoOut(values:, rounds: 0, converged: true, ws:) } else {
+                            solve_newton_scc_with_workspace(
+                                sys,
+                                comp_vars,
+                                global_to_local,
+                                values,
+                                config,
+                                ws,
+                            )
+                        },
+                        err -> err,
+                    }
+                }
+            },
+            err -> err,
+        },
+        err -> err,
+    }
+}

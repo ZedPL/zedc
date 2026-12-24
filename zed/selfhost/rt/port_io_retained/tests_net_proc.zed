@@ -1,0 +1,314 @@
+//! Mirrors: crates/zed-rt/src/port_net.rs Mirrors: crates/zed-rt/src/port_proc.rs
+
+import rt.port_io_reason.{IoErrorInfo};
+import rt.port_io_retained.net_deadline.{
+    TcpSocketModel,
+    classify_deadline_io_error,
+    deadline_from_timeout,
+    decode_tcp_frame_bounded,
+    decode_tcp_frame_len,
+    encode_tcp_frame,
+    read_chunk_bounded_model,
+    remaining_deadline_ns,
+    tcp_socket_new,
+    tcp_socket_write_all,
+};
+import rt.port_io_retained.net_error.{
+    NetError,
+    atom_timeout,
+    net_check_bounded_len,
+    net_check_budget,
+    net_error_oom_bytes,
+    net_error_to_atom,
+    net_error_to_port_error,
+    net_map_io_err,
+    parse_endpoint_host_port,
+};
+import rt.port_io_retained.net_registry.{
+    net_resource_table_new,
+    net_table_close_handle,
+    net_table_drain_lifo,
+    net_table_get_tcp_listener,
+    net_table_get_tcp_stream,
+    net_table_get_udp_socket,
+    net_table_register_tcp_listener,
+    net_table_register_tcp_stream,
+    net_table_register_udp_socket,
+};
+import rt.port_io_retained.proc_registry.{
+    ChildHandleModel,
+    child_handle_spawn,
+    child_reap_wstatus,
+    child_stop,
+    child_write_and_close_stdin,
+    proc_resource_table_new,
+    proc_table_drain_lifo,
+    proc_table_get_child,
+    proc_table_register_child,
+};
+import rt.port_io_retained.proc_types.{
+    KillPolicy,
+    ProcError,
+    atom_invalid_limit,
+    atom_ok,
+    exit_code_from_raw,
+    exit_code_is_reserved_runtime,
+    kill_policy_term,
+    proc_error_oom_bytes,
+    proc_error_to_atom,
+    proc_error_to_port_error,
+    proc_status_code,
+    proc_status_is_ok,
+    proc_status_to_atom,
+    spawn_spec_new,
+};
+import rt.port_io_retained.proc_unix.{
+    PipePumpResult,
+    decode_wait_status,
+    encode_exit_wstatus,
+    encode_signal_wstatus,
+    finalize_run_output,
+    plan_stop_signals,
+    pump_pipes_bounded_model,
+    sig_cont,
+    sig_kill,
+    sig_term,
+    validate_spawn_strings,
+};
+import rt.word_atoms.{atom_alloc_failed, atom_io_error, atom_permission_denied};
+
+/// Returns `true` iff every condition in [conds] is `true`.
+local all_true(conds: [bool]) -> bool = conds.all(x -> x);
+
+/// Returns `0` when [ok] is `true`, otherwise [code].
+net_proc_exit_code(ok: bool, code: int) -> int = if ok then 0 else code;
+
+/// Returns the first non-zero code in [codes], or `0` if all are zero.
+net_proc_first_nonzero(codes: [int]) -> int = loop i {
+    initial .out = 0;
+    while i < codes.len && out == 0;
+    out' = codes[i];
+}.out;
+
+/// Unwraps a [TcpSocketModel] result or returns [fallback].
+net_proc_unwrap_sock(res: TcpSocketModel | NetError, fallback: TcpSocketModel) -> TcpSocketModel = match res {
+    (ns is TcpSocketModel) -> ns,
+    _ -> @sentinel fallback,
+};
+
+/// Unwraps a [ChildHandleModel] result or returns [fallback].
+net_proc_unwrap_child(
+    res: ChildHandleModel | ProcError,
+    fallback: ChildHandleModel,
+) -> ChildHandleModel = match res { (c is ChildHandleModel) -> c, _ -> @sentinel fallback };
+
+/// Checks whether [res] is a `#procInvalidSpec` error.
+net_proc_is_invalid_spec(res: #ok | KillPolicy | ProcError) -> bool = match res {
+    #procInvalidSpec(_) -> true,
+    _ -> false,
+};
+
+/// Checks whether [res] is `#killTerm(100, 20)`.
+net_proc_is_kill_term(res: KillPolicy | ProcError) -> bool = match res {
+    #killTerm(100, 20) -> true,
+    _ -> false,
+};
+
+/// Checks whether [res] is `#procBudgetExceeded(5, 4)`.
+net_proc_is_budget_exceeded(res: PipePumpResult | ProcError) -> bool = match res {
+    #procBudgetExceeded(5, 4) -> true,
+    _ -> false,
+};
+
+/// Checks a framed TCP wire encoding/decoding roundtrip.
+net_proc_check_frame(res: [int] | NetError) -> bool = match res {
+    (wire is [int]) -> all_true(
+        [
+            decode_tcp_frame_len(wire, 0) == 3,
+            decode_tcp_frame_bounded(wire, 0, 16, 64, "a:1") == ([10, 20, 30], 7),
+        ],
+    ),
+    _ -> false,
+};
+
+/// Checks a `net_table_get_tcp_stream` result for expected TX buffer length.
+net_proc_check_stream_tx(res: TcpSocketModel | NetError, want_len: int) -> bool = match res {
+    (s is TcpSocketModel) -> s.tx_buf.len == want_len,
+    _ -> false,
+};
+
+/// Checks a `pump_pipes_bounded_model` result finalized with exit status `0`.
+net_proc_check_pump(res: PipePumpResult | ProcError) -> bool = match res {
+    (p is PipePumpResult) -> {
+        ro = finalize_run_output(p, encode_exit_wstatus(0));
+        all_true([ro.stdout.len == 2, ro.stderr.len == 1, ro.status == #procOk])
+    },
+    _ -> false,
+};
+
+/// Checks a `ChildHandleModel` write, reap, and stop sequence.
+net_proc_check_child_lifecycle(res: ChildHandleModel | ProcError) -> bool = match res {
+    (ch0 is ChildHandleModel) -> match child_write_and_close_stdin(ch0, [65, 66]) {
+        (ch1 is ChildHandleModel) -> {
+            (ch2, st2) = child_reap_wstatus(ch1, encode_exit_wstatus(0));
+            (ch3, st3) = child_stop(ch2, false);
+            all_true([ch1.stdin_written == 2, st2 == #procOk, st3 == #procOk, ch3.signals_sent.len == 0])
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Tests `net_error` and `net_deadline` error mapping, parsing, deadlines, and budgets.
+local test_net_errors_and_deadlines() -> int {
+    dl = deadline_from_timeout(100, 50);
+    pe_ok = match net_error_to_port_error(#netTimeout("net.read", "127.0.0.1:80")) {
+        #io("net.read", _) -> true,
+        _ -> false,
+    };
+    ok = all_true(
+        [
+            net_error_to_atom(#netPermissionDenied("net.connect", "x:80")).payload
+                == atom_permission_denied(),
+            net_error_to_atom(#netTimeout("net.read", "x:80")).payload == atom_timeout(),
+            net_error_to_atom(#netBudgetExceeded(9, 4)).payload == atom_alloc_failed(),
+            net_error_to_atom(#netClosedHandle(0)).payload == atom_io_error(),
+            net_error_oom_bytes(#netBudgetExceeded(9, 4)) == 9,
+            pe_ok,
+            parse_endpoint_host_port("127.0.0.1:443") == ("127.0.0.1", 443),
+            parse_endpoint_host_port("[::1]:8080") == ("::1", 8080),
+            parse_endpoint_host_port("127.0.0.1:70000") == #invalid,
+            net_check_budget(10, 11) == #netBudgetExceeded(11, 10),
+            net_check_bounded_len(100, 50, 32) == #netBudgetExceeded(50, 32),
+            net_map_io_err("net.read", "a:1", IoErrorInfo(kind: #timedOut, raw_os_error: #none), "to")
+                == #netTimeout("net.read", "a:1"),
+            remaining_deadline_ns(120, dl, "net.read", "a:1") == 30,
+            remaining_deadline_ns(160, dl, "net.read", "a:1") == #netTimeout("net.read", "a:1"),
+            classify_deadline_io_error(
+                120,
+                dl,
+                "net.read",
+                "a:1",
+                IoErrorInfo(kind: #interrupted, raw_os_error: #none),
+                "eintr",
+            )
+                == #retry,
+            classify_deadline_io_error(
+                160,
+                dl,
+                "net.read",
+                "a:1",
+                IoErrorInfo(kind: #interrupted, raw_os_error: #none),
+                "eintr",
+            )
+                == #timeout,
+        ],
+    );
+    net_proc_exit_code(ok, 1)
+}
+
+/// Tests TCP framing, chunk reading, and `NetResourceTable` LIFO teardown.
+local test_net_framing_and_registry() -> int {
+    s0 = tcp_socket_new("127.0.0.1:1000", "127.0.0.1:2000");
+    s1 = net_proc_unwrap_sock(tcp_socket_write_all(s0, [1, 2]), s0);
+    (nt1, h_tcp) = net_table_register_tcp_stream(net_resource_table_new(), s1);
+    (nt2, h_lis) = net_table_register_tcp_listener(nt1, "127.0.0.1:8080");
+    (nt3, h_udp) = net_table_register_udp_socket(nt2, "127.0.0.1:8081");
+    nt4 = net_table_close_handle(nt3, h_lis);
+    (nt5, order) = net_table_drain_lifo(nt4);
+    ok = all_true(
+        [
+            net_proc_check_frame(encode_tcp_frame([10, 20, 30])),
+            read_chunk_bounded_model([1, 2, 3, 4], 1, 2, 10) == ([2, 3], 3),
+            net_proc_check_stream_tx(net_table_get_tcp_stream(nt3, h_tcp), 2),
+            net_table_get_tcp_listener(nt3, h_lis) == "127.0.0.1:8080",
+            net_table_get_udp_socket(nt3, h_udp) == "127.0.0.1:8081",
+            net_table_get_tcp_listener(nt4, h_lis) == #netClosedHandle(h_lis.slot),
+            nt5.open_count == 0,
+            nt5.closed_count == 3,
+            order == [h_udp.slot, h_tcp.slot],
+        ],
+    );
+    net_proc_exit_code(ok, 2)
+}
+
+/// Tests `proc_types` and `proc_unix` status decoding, signals, and bounded pipe pumping.
+local test_proc_types_and_unix() -> int {
+    s_false = plan_stop_signals(#killTerm(100, 20), false);
+    s_true = plan_stop_signals(#killTerm(100, 20), true);
+    ok = all_true(
+        [
+            exit_code_from_raw(0) == 0,
+            exit_code_from_raw(256) == #none,
+            exit_code_is_reserved_runtime(2),
+            !exit_code_is_reserved_runtime(0),
+            proc_status_is_ok(#procOk),
+            proc_status_to_atom(#procOk).payload == atom_ok(),
+            proc_status_to_atom(#procTimeout).payload == atom_timeout(),
+            proc_status_to_atom(#procOom(#cgroupOom)).payload == atom_alloc_failed(),
+            proc_status_code(#procOk) == 0,
+            proc_status_code(#procExit(42)) == 42,
+            proc_status_code(#procSignal(9)) == 137,
+            proc_status_code(#procTimeout) == 124,
+            proc_status_code(#procOom(#rlimitAs)) == 137,
+            net_proc_is_invalid_spec(kill_policy_term(100, 100)),
+            net_proc_is_kill_term(kill_policy_term(100, 20)),
+            proc_error_to_atom(#procInvalidSpec("bad")).payload == atom_invalid_limit(),
+            proc_error_oom_bytes(#procBudgetExceeded(20, 10)) == 20,
+            proc_error_to_port_error(#procPermissionDenied("proc.spawn", "/bin/sh"))
+                == #permissionDenied("proc.spawn", "/bin/sh"),
+            decode_wait_status(encode_exit_wstatus(0)) == #procOk,
+            decode_wait_status(encode_exit_wstatus(7)) == #procExit(7),
+            decode_wait_status(encode_signal_wstatus(15)) == #procSignal(15),
+            validate_spawn_strings("/bin/echo", ["hi"]) == #ok,
+            net_proc_is_invalid_spec(validate_spawn_strings("", [])),
+            plan_stop_signals(#killImmediate, false).len == 1,
+            s_false == [sig_term(), sig_cont(), sig_kill()],
+            s_true == [sig_term(), sig_cont()],
+            net_proc_check_pump(pump_pipes_bounded_model([1, 2], [3, 4], [5], 10, 100, 50, 100)),
+            net_proc_is_budget_exceeded(pump_pipes_bounded_model([], [1, 2, 3], [4, 5], 4, 100, 10, #none)),
+        ],
+    );
+    net_proc_exit_code(ok, 3)
+}
+
+/// Tests `ChildHandleModel` lifecycle and `ProcResourceTable` LIFO teardown.
+local test_proc_registry() -> int {
+    spec = spawn_spec_new("/bin/true");
+    dflt_ch = ChildHandleModel(
+        pid: 0,
+        executable: "",
+        kill_policy: #killImmediate,
+        reaped: true,
+        stdin_closed: true,
+        stdin_written: 0,
+        signals_sent: [],
+        final_status: #procOk,
+    );
+    ch_a = net_proc_unwrap_child(child_handle_spawn(201, spec), dflt_ch);
+    ch_b = net_proc_unwrap_child(child_handle_spawn(202, spec), ch_a);
+    (pt1, ha) = proc_table_register_child(proc_resource_table_new(), ch_a);
+    (pt2, hb) = proc_table_register_child(pt1, ch_b);
+    got_ch = net_proc_unwrap_child(proc_table_get_child(pt2, ha), dflt_ch);
+    (pt3, order) = proc_table_drain_lifo(pt2);
+    ok = all_true(
+        [
+            net_proc_check_child_lifecycle(child_handle_spawn(101, spec)),
+            got_ch.pid == 201,
+            pt3.active_count == 0,
+            pt3.stopped_count == 2,
+            order == [hb.slot, ha.slot],
+        ],
+    );
+    net_proc_exit_code(ok, 4)
+}
+
+/// Entrypoint running all Net and Proc unit tests (`0` = all pass).
+main() -> int = net_proc_first_nonzero(
+    [
+        test_net_errors_and_deadlines(),
+        test_net_framing_and_registry(),
+        test_proc_types_and_unix(),
+        test_proc_registry(),
+    ],
+);

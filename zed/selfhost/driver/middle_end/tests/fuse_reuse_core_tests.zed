@@ -1,0 +1,486 @@
+//! Core unit and branch-coverage tests for `driver.middle_end.reuse_fuse_pass`.
+//!
+//! Exercises `reuse_fuse_stats_default`, `record_report`, `staged_has_fuel_bounds`, `is_isolated_module` (all
+//! 6 isolation triggers + non-isolated theta plans), `has_unclonable_parallel_nodes` (`#parBool`, `#parFork`,
+//! `#dagSchedule`), `verify_reuse_opt_result`, and `run_reuse_fuse_pass*` (live TRMC lowering, disabled
+//! reshaping, planner errors, `theta_plans`/`frame_plans` detach-and-restore, DDG refresh, and
+//! caller-supplied `ReuseOptResult` verification).
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+import driver.middle_end.guard.{middle_end_report_new};
+import driver.middle_end.reuse_fuse_pass.{
+    FuelDefSummary,
+    ReuseFuseStats,
+    ReuseOptResult,
+    build_reuse_opt_result,
+    finalize_reuse_post_checks,
+    has_unclonable_parallel_nodes,
+    is_isolated_module,
+    plan_live_reuse_opt,
+    record_report,
+    reuse_fuse_stats_default,
+    run_reuse_fuse_pass,
+    run_reuse_fuse_pass_opts,
+    run_reuse_fuse_pass_with,
+    staged_has_fuel_bounds,
+    verify_reuse_opt_result,
+};
+import hash.digest.{Digest, digest_zero};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import verify.reuse_check.{ReuseAuditReport, ReuseOptCert, compute_reuse_opt_cert_digest};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_record_cryptosafe,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_new,
+    param_spec_typed,
+};
+import zir.builder_emit.{
+    builder_emit_const,
+    builder_emit_dag_schedule,
+    builder_emit_lambda,
+    builder_emit_par_bool,
+    builder_emit_par_fork,
+};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.frames.{FrameWindowPlan};
+import zir.hash.{alpha_hash_module};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.par_fork.{
+    DagChunkMeta,
+    DagOutputSource,
+    DagScheduleEmitSpec,
+    ParForkEmitSpec,
+    ParForkPlan,
+    work_quantum_zero,
+};
+import zir.patch.{patch_domain_prune_all, patch_plan_make, splice_plan_from_inner};
+import zir.rc_alias.{apply_alias_facts};
+import zir.rc_model.{module_rc_plan_empty};
+import zir.reuse_loop_codec.{compute_reuse_loop_digest_with_mod_digest};
+import zir.reuse_loop_plan.{plan_reuse_loop_with_trmc};
+import zir.stream_ir.{StreamPlan, StreamStage};
+import zir.theta.{ThetaKeyOnlySplit, ThetaLoopPlan};
+
+/// Typed `#int` edge fact.
+local f_int() -> EdgeFact = edge_fact_typed(#int);
+
+/// Typed `#bool` edge fact.
+local f_bool() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Unwraps `builder_begin_function` in test fixtures.
+local u_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    FuncId,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, -1, []));
+
+/// Unwraps `builder_create_region` in test fixtures.
+local u_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps single-output builder emits in test fixtures.
+local u_val(res: (ModuleBuilder, NodeId, ValueId) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    ValueId,
+) = res else #err(_) -> @sentinel ((fb, -1, -1));
+
+/// Unwraps multi-output builder emits in test fixtures.
+local u_vals(res: (ModuleBuilder, NodeId, [ValueId]) | #err(ZirError), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, []));
+
+/// Unwraps `ModuleBuilder` result in test fixtures.
+local u_bld(res: ModuleBuilder | #err(ZirError), fb: ModuleBuilder) -> ModuleBuilder = res
+    else #err(_) -> @sentinel fb;
+
+/// Hashes a valid test module or returns the sentinel zero digest.
+local must_hash(m: ZirModule, it: StringInterner) -> Digest = alpha_hash_module(m, it)
+    else #err(_) -> @sentinel digest_zero();
+
+/// Builds a valid minimal 1-function `ZirModule`, optionally marked `@cryptosafe`.
+local build_simple_mod(mark_crypto: bool) -> (ZirModule, StringInterner) {
+    sp = span_synthetic();
+    (it1, f_sym) = interner_intern(interner_new(), "rf_entry");
+    b0 = builder_new();
+    (b1, fid, rid, _) = u_fn(
+        builder_begin_function(b0, f_sym, [param_spec_typed(#none, #int)], true, sp),
+        b0,
+    );
+    (b2, _, v0) = u_val(builder_emit_const(b1, rid, #int(11), f_int(), sp), b1);
+    b3 = u_bld(builder_set_region_results(b2, rid, [v0]), b2);
+    b4 = if mark_crypto { builder_record_cryptosafe(b3, fid) } else { b3 };
+    (builder_finish(builder_set_entry(b4, fid)), it1)
+}
+
+/// Builds a `validate_module`-valid module with an uncaptured lambda outer reference so live reuse planning
+/// rejects it with `#rcBalance`.
+local build_bad_lam_mod() -> (ZirModule, StringInterner) {
+    sp = span_synthetic();
+    (it1, f_sym) = interner_intern(interner_new(), "rf_bad_lam");
+    f_fn = edge_fact_typed(#func([], [#int]));
+    b0 = builder_new();
+    (b1, fid, rid, ps) = u_fn(builder_begin_function(b0, f_sym, [param_spec_new(f_int())], true, sp), b0);
+    p0 = get_int(ps, 0, -1);
+    (b2, lr, _) = u_reg(builder_create_region(b1, #lambda, []), b1);
+    b3 = u_bld(builder_set_region_results(b2, lr, [p0]), b2);
+    (b4, _, clos) = u_val(builder_emit_lambda(b3, rid, lr, 0, 1, [], f_fn, sp), b3);
+    b5 = u_bld(builder_set_region_results(b4, rid, [clos]), b4);
+    (builder_finish(builder_set_entry(b5, fid)), it1)
+}
+
+/// Builds a valid `#parBool` module (non-isolated, but carries an unclonable parallel node).
+local build_par_bool_mod() -> (ZirModule, StringInterner) {
+    sp = span_synthetic();
+    (it1, f_sym) = interner_intern(interner_new(), "rf_par_bool");
+    b0 = builder_new();
+    (b1, fid, rid, _) = u_fn(builder_begin_function(b0, f_sym, [], true, sp), b0);
+    (b2, br0, _) = u_reg(builder_create_region(b1, #parBoolBranch, []), b1);
+    (b3, _, t0) = u_val(builder_emit_const(b2, br0, #bool(true), f_bool(), sp), b2);
+    b4 = u_bld(builder_set_region_results(b3, br0, [t0]), b3);
+    (b5, br1, _) = u_reg(builder_create_region(b4, #parBoolBranch, []), b4);
+    (b6, _, t1) = u_val(builder_emit_const(b5, br1, #bool(false), f_bool(), sp), b5);
+    b7 = u_bld(builder_set_region_results(b6, br1, [t1]), b6);
+    (b8, _, pv) = u_val(builder_emit_par_bool(b7, rid, #and, false, [], [br0, br1], f_bool(), sp), b7);
+    // Trailing const ensures `!found` loop early-exit fires before end of `m.nodes`.
+    (b9, _, _) = u_val(builder_emit_const(b8, rid, #int(0), f_int(), sp), b8);
+    b10 = u_bld(builder_set_region_results(b9, rid, [pv]), b9);
+    (builder_finish(builder_set_entry(b10, fid)), it1)
+}
+
+/// Builds a module containing a `#parFork` node for `has_unclonable_parallel_nodes`.
+local build_par_fork_mod() -> ZirModule {
+    sp = span_synthetic();
+    (_, f_sym) = interner_intern(interner_new(), "rf_par_fork");
+    b0 = builder_new();
+    (b1, fid, rid, _) = u_fn(builder_begin_function(b0, f_sym, [], true, sp), b0);
+    (b2, br0, _) = u_reg(builder_create_region(b1, #parForkBranch, []), b1);
+    (b3, _, v0) = u_val(builder_emit_const(b2, br0, #int(1), f_int(), sp), b2);
+    b4 = u_bld(builder_set_region_results(b3, br0, [v0]), b3);
+    (b5, br1, _) = u_reg(builder_create_region(b4, #parForkBranch, []), b4);
+    (b6, _, v1) = u_val(builder_emit_const(b5, br1, #int(2), f_int(), sp), b5);
+    b7 = u_bld(builder_set_region_results(b6, br1, [v1]), b6);
+    spec = ParForkEmitSpec(
+        join_mode: #all,
+        fork_mode: #always,
+        spec_arm_mask: 0,
+        guard: #none,
+        forwarded_inputs: [],
+        branches: [br0, br1],
+        branch_quanta: [work_quantum_zero(), work_quantum_zero()],
+        out_facts: [f_int(), f_int()],
+        spec_mem_headroom_pct: 0,
+        cryptosafe: false,
+    );
+    (b8, _, outs) = u_vals(builder_emit_par_fork(b7, rid, spec, sp), b7);
+    b9 = u_bld(builder_set_region_results(b8, rid, [get_int(outs, 0, -1)]), b8);
+    builder_finish(builder_set_entry(b9, fid))
+}
+
+/// Builds a module containing a `#dagSchedule` node for `has_unclonable_parallel_nodes`.
+local build_dag_sched_mod() -> ZirModule {
+    sp = span_synthetic();
+    (_, f_sym) = interner_intern(interner_new(), "rf_dag");
+    b0 = builder_new();
+    (b1, fid, rid, _) = u_fn(builder_begin_function(b0, f_sym, [], true, sp), b0);
+    (b2, c0, _) = u_reg(builder_create_region(b1, #dagChunk, []), b1);
+    (b3, _, v0) = u_val(builder_emit_const(b2, c0, #int(1), f_int(), sp), b2);
+    b4 = u_bld(builder_set_region_results(b3, c0, [v0]), b3);
+    (b5, c1, _) = u_reg(builder_create_region(b4, #dagChunk, []), b4);
+    (b6, _, v1) = u_val(builder_emit_const(b5, c1, #int(2), f_int(), sp), b5);
+    b7 = u_bld(builder_set_region_results(b6, c1, [v1]), b6);
+    cm0 = DagChunkMeta(
+        region: c0,
+        quantum: work_quantum_zero(),
+        heft_rank: 0,
+        lpt_rank: 0,
+        heft_lane: 0,
+        input_sources: [],
+        result_count: 1,
+    );
+    cm1 = cm0 with { region = c1 };
+    spec = DagScheduleEmitSpec(
+        fork_mode: #always,
+        guard: #none,
+        outer_inputs: [],
+        chunks: [cm0, cm1],
+        edges: [],
+        output_sources: [DagOutputSource(chunk_idx: 0, result_idx: 0)],
+        out_facts: [f_int()],
+    );
+    (b8, _, outs) = u_vals(builder_emit_dag_schedule(b7, rid, spec, sp), b7);
+    b9 = u_bld(builder_set_region_results(b8, rid, [get_int(outs, 0, -1)]), b8);
+    builder_finish(builder_set_entry(b9, fid))
+}
+
+/// Builds a minimal `ThetaLoopPlan` with optional `@cryptosafe` padded bound.
+local mk_theta_plan(crypto_bound: #none | #some(int)) -> ThetaLoopPlan = ThetaLoopPlan(
+    kind: #genLoop,
+    gen_vars: [],
+    step_locals: [],
+    stops: [],
+    checkpoints: [],
+    step_count: #exactConst(1),
+    demanded_bound: #none,
+    key_only_split: ThetaKeyOnlySplit(
+        enabled: false,
+        key_only_slots: [],
+        cryptosafe_padded_bound: crypto_bound,
+    ),
+    has_step_index: false,
+    wavefront: #none,
+    loop_debug_name: #none,
+    span: span_synthetic(),
+    digest: digest_zero(),
+);
+
+/// Builds a minimal `FrameWindowPlan`.
+local mk_frame_plan() -> FrameWindowPlan = FrameWindowPlan(
+    vars: [],
+    step_count: #exactConst(1),
+    demanded_bound: #none,
+    has_break_checkpoints: false,
+    access_sites: [],
+    digest: digest_zero(),
+    span: span_synthetic(),
+);
+
+/// Tests defaults, `record_report`, `staged_has_fuel_bounds`, `is_isolated_module`, and
+/// `has_unclonable_parallel_nodes`.
+test_reuse_fuse_helpers_isolation_and_parallel_nodes() -> bool {
+    d = reuse_fuse_stats_default();
+    ok_def = d.reuse_tokens_paired == 0
+        && d.static_unique_reuses == 0
+        && d.trmc_lowered == 0
+        && d.rec_fusions_verified == 0
+        && d.frame_callables == 0
+        && !d.skipped_isolated;
+    st = ReuseFuseStats(
+        reuse_tokens_paired: 3,
+        static_unique_reuses: 1,
+        trmc_lowered: 2,
+        rec_fusions_verified: 4,
+        frame_callables: 1,
+        skipped_isolated: false,
+    );
+    rep = record_report(middle_end_report_new(#meRelease, 5), st);
+    ok_rep = rep.reuse_tokens_paired == 3 && rep.trmc_lowered == 2 && rep.rec_fusions_verified == 4;
+    // staged_has_fuel_bounds: empty, clean, is_fuel_bounded early exit, has_fuel_limit.
+    f_clean = FuelDefSummary(is_fuel_bounded: false, has_fuel_limit: false);
+    f_bnd = FuelDefSummary(is_fuel_bounded: true, has_fuel_limit: false);
+    f_lim = FuelDefSummary(is_fuel_bounded: false, has_fuel_limit: true);
+    ok_fuel = !staged_has_fuel_bounds([])
+        && !staged_has_fuel_bounds([f_clean])
+        && staged_has_fuel_bounds([f_bnd, f_clean])
+        && staged_has_fuel_bounds([f_clean, f_lim]);
+    // is_isolated_module: all 6 isolation causes + clean theta_plans negative check.
+    (m0, _) = build_simple_mod(false);
+    (m_crypto, _) = build_simple_mod(true);
+    sp = span_synthetic();
+    pp = patch_plan_make(
+        #patch,
+        #map,
+        #int,
+        #int,
+        #none,
+        patch_domain_prune_all(),
+        [],
+        #none,
+        sp,
+        digest_zero(),
+    );
+    spl = splice_plan_from_inner(pp);
+    splan = StreamPlan(
+        stages: [
+            StreamStage(id: 0, region_id: 0, scope: 0, order: #lex, effect: #pure, kind: #source(1, false)),
+        ],
+        outputs: [0],
+    );
+    pfp = ParForkPlan(node: 0, branch_quanta: [], guard: #none, spec_mem_headroom_pct: 0, cryptosafe: false);
+    tp_norm = mk_theta_plan(#none);
+    tp_crypto = mk_theta_plan(#some(8));
+    ok_iso = !is_isolated_module(m0)
+        && !is_isolated_module(m0 with { theta_plans = [tp_norm] })
+        && is_isolated_module(m0 with { patch_plans = [pp] })
+        && is_isolated_module(m0 with { splice_plans = [spl] })
+        && is_isolated_module(m0 with { stream_plans = [splan] })
+        && is_isolated_module(m0 with { theta_plans = [tp_crypto, tp_norm] })
+        && is_isolated_module(m_crypto)
+        && is_isolated_module(m0 with { par_fork_plans = [pfp] });
+    // has_unclonable_parallel_nodes: none, #parBool, #parFork, #dagSchedule.
+    (m_pb, _) = build_par_bool_mod();
+    ok_par = !has_unclonable_parallel_nodes(m0)
+        && has_unclonable_parallel_nodes(m_pb)
+        && has_unclonable_parallel_nodes(build_par_fork_mod())
+        && has_unclonable_parallel_nodes(build_dag_sched_mod());
+    ok_def && ok_rep && ok_fuel && ok_iso && ok_par
+}
+
+/// Tests isolation skip, invalid ZIR rejection, disabled reshaping, and `#parBool` guard.
+test_reuse_fuse_pass_gates_and_par_bool() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    (m_crypto, it_c) = build_simple_mod(true);
+    // Isolated module skips untouched.
+    ok_iso = match run_reuse_fuse_pass(m_crypto, it_c) {
+        #ok(o) -> o.stats.skipped_isolated && o.replaced is #none,
+        #err(_) -> false,
+    };
+    // Invalid input module rejected by validate_module.
+    ok_inv = match run_reuse_fuse_pass(m0 with { entry = #some(999) }, it0) {
+        #err(#errOpt(msg)) -> msg.byte_len > 0,
+        _ -> false,
+    };
+    // Live pass with reshaping disabled (`allow_rec_transform=false`) and via `#parBool`.
+    ok_no_trmc = match run_reuse_fuse_pass_opts(m0, it0, false) {
+        #ok(o) -> !o.stats.skipped_isolated && o.stats.trmc_lowered == 0 && o.replaced is #some,
+        #err(_) -> false,
+    };
+    (m_pb, it_pb) = build_par_bool_mod();
+    ok_pb = match run_reuse_fuse_pass(m_pb, it_pb) {
+        #ok(o) -> !o.stats.skipped_isolated && o.replaced is #some,
+        #err(_) -> false,
+    };
+    ok_iso && ok_inv && ok_no_trmc && ok_pb
+}
+
+/// Tests live planner rejection via uncaptured lambda outer ref and live positive run (`enable_trmc=true`).
+test_reuse_fuse_pass_live_ok_and_plan_err() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    ok_live = match run_reuse_fuse_pass(m0, it0) {
+        #ok(o) -> !o.stats.skipped_isolated && o.stats.trmc_lowered == 0 && o.replaced is #some,
+        #err(_) -> false,
+    };
+    (m_bad_lam, it_bl) = build_bad_lam_mod();
+    ok_plan_err = match run_reuse_fuse_pass(m_bad_lam, it_bl) {
+        #err(#errRuntime(msg)) -> msg == "reuse optimization failed: reuse loop planning rejected",
+        _ -> false,
+    };
+    ok_live && ok_plan_err
+}
+
+/// Tests `theta_plans` and `frame_plans` detach-and-restore through `run_reuse_fuse_pass`.
+test_reuse_fuse_pass_theta_and_frame_plans() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    tp = mk_theta_plan(#none);
+    fp = mk_frame_plan();
+    ok_theta = match run_reuse_fuse_pass(m0 with { theta_plans = [tp] }, it0) {
+        #ok(o) -> match o.replaced { #some((m_out, _)) -> m_out.theta_plans.len == 1, #none -> false },
+        #err(_) -> false,
+    };
+    ok_frame = match run_reuse_fuse_pass(m0 with { frame_plans = [fp] }, it0) {
+        #ok(o) -> match o.replaced { #some((m_out, _)) -> m_out.frame_plans.len == 1, #none -> false },
+        #err(_) -> false,
+    };
+    ok_theta && ok_frame
+}
+
+/// Tests `ddg_ranks` re-emission inside `finalize_reuse_outcome`.
+test_reuse_fuse_pass_ddg_refresh() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    match emit_module_ddg_ranks(m0, it0) {
+        #err(_) -> false,
+        #ok(ddg_out) -> match run_reuse_fuse_pass(ddg_out.module, it0) {
+            #ok(o) -> match o.replaced { #some((m_out, _)) -> m_out.ddg_ranks.len > 0, #none -> false },
+            #err(_) -> false,
+        },
+    }
+}
+
+/// Tests explicit `reuse_opt` (`#some`) and `verify_reuse_opt_result` (valid + tampered cert).
+test_reuse_fuse_pass_custom_reuse_opt() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    match plan_reuse_loop_with_trmc(m0, [], it0) {
+        #err(_) -> false,
+        (plan, rc_plan) -> {
+            m_wb = apply_alias_facts(m0, rc_plan);
+            bd = must_hash(m0, it0);
+            ad = must_hash(m_wb, it0);
+            // Rebind `plan.digest` to `m_wb` after alias-fact writeback changes `edge_facts`.
+            plan2 = plan with { digest = compute_reuse_loop_digest_with_mod_digest(plan, ad) };
+            cert = ReuseOptCert(
+                before_digest: bd,
+                after_digest: ad,
+                plan_digest: plan2.digest,
+                plan_bytes: #none,
+                cert_digest: compute_reuse_opt_cert_digest(bd, ad, plan2.digest),
+            );
+            good = ReuseOptResult(module: m_wb, rc_plan:, plan: plan2, cert:, static_unique_reuses: 0);
+            bad = good with { cert = cert with { cert_digest = digest_zero() } };
+            ok_v_ok = verify_reuse_opt_result(m0, good, it0) is #ok;
+            ok_v_err = match verify_reuse_opt_result(m0, bad, it0) {
+                #err(#errRuntime(msg)) -> msg == "reuse cert check failed",
+                _ -> false,
+            };
+            ok_pass_ok = match run_reuse_fuse_pass_with(m0, it0, true, #none, #some(good)) {
+                #ok(o) -> o.replaced is #some,
+                #err(_) -> false,
+            };
+            ok_pass_err = match run_reuse_fuse_pass_with(m0, it0, true, #none, #some(bad)) {
+                #err(#errRuntime(msg)) -> msg == "reuse cert check failed",
+                _ -> false,
+            };
+            ok_v_ok && ok_v_err && ok_pass_ok && ok_pass_err
+        },
+    }
+}
+
+/// Tests fail-closed error paths of `plan_live_reuse_opt`, `build_reuse_opt_result`, and
+/// `finalize_reuse_post_checks` (TRMC rejection, before/after hash errors, DDG re-emit error, post-ZIR
+/// validation error, and RC balance mismatch).
+test_reuse_fuse_live_and_post_check_errors() -> bool {
+    (m0, it0) = build_simple_mod(false);
+    m_bad = m0 with { entry = #some(999) };
+    // TRMC lowering rejects invalid ZIR module when `enable_trmc = true`.
+    ok_trmc_err = match plan_live_reuse_opt(m_bad, it0, true) {
+        #err(#errRuntime(msg)) -> msg == "reuse optimization failed: TRMC lowering rejected",
+        _ -> false,
+    };
+    match plan_reuse_loop_with_trmc(m0, [], it0) {
+        #err(_) -> false,
+        (plan, rc_plan) -> {
+            m_wb = apply_alias_facts(m0, rc_plan);
+            // `build_reuse_opt_result` rejects invalid `before` and invalid `final_mod`.
+            ok_bh = build_reuse_opt_result(m_bad, m_wb, rc_plan, plan, it0) is #err(#errOpt(_));
+            ok_ah = build_reuse_opt_result(m0, m_bad, rc_plan, plan, it0) is #err(#errOpt(_));
+            match build_reuse_opt_result(m0, m_wb, rc_plan, plan, it0) {
+                #err(_) -> false,
+                #ok(reused) -> {
+                    audit = ReuseAuditReport(
+                        trmc_funcs_verified: 0,
+                        reuse_sites_verified: 0,
+                        frame_callables_verified: 0,
+                        grade: #proved,
+                    );
+                    // Post-checks fail closed on DDG emit error, invalid ZIR, and empty/unbalanced RC plan.
+                    ok_ddg = finalize_reuse_post_checks(m_bad, true, reused, audit, 0, it0) is #err(
+                        #errRuntime(_),
+                    );
+                    ok_val = finalize_reuse_post_checks(m_bad, false, reused, audit, 0, it0) is #err(
+                        #errOpt(_),
+                    );
+                    bad_rc = reused with { rc_plan = module_rc_plan_empty() };
+                    ok_rc = finalize_reuse_post_checks(m_wb, false, bad_rc, audit, 0, it0) is #err(
+                        #errCodegen(_),
+                    );
+                    ok_trmc_err && ok_bh && ok_ah && ok_ddg && ok_val && ok_rc
+                },
+            }
+        },
+    }
+}

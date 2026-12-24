@@ -1,0 +1,431 @@
+//! Multi-function relocatable ELF64 `.o` emitter (`EM_X86_64 = 62`) and Patchable `UnitImage` hot-patcher /
+//! unit composer for `zed/backend/x64_full/`.
+//!
+//! Emits `.text`, `.rodata`, `.rela.text` (`R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`), `.symtab`
+//! (local `.rodata` symbols + global functions + undefined `zed_rt_*` externals), `.strtab`, `.shstrtab`, and
+//! `.note.GNU-stack`. Pure module (`PortCaps = []`).
+
+import bytes_util.{align_pad, append_ints, fits_i32, gi, patch_i32, patch_i64, push_u64, push_zeros};
+import elf64_consts.{ELF, SHN, SYM_INFO, emit_all_shdrs, emit_ehdr, emit_sym};
+import lower.{RELOC, UnitImage};
+import lower_bigint.{BI_RELOC, reloc_helper_sym_name};
+import x64_enc_consts.{OPC, WIDTH};
+
+/// Missing-element sentinel for fail-closed ELF64 input validation and symbol search.
+local ELF_SENT = { #miss -> -1 };
+
+// --- 1. String Table & Patchable `UnitImage` Helpers ---
+
+/// Result of appending one null-terminated symbol name onto `.strtab`.
+///
+/// ## Fields
+/// - [strtab]: Extended `.strtab` byte array.
+/// - [name_off]: Starting byte offset of the appended symbol name in [strtab].
+struct StrtabAdd { strtab: [int], name_off: int }
+
+/// Appends UTF-8 string [name] plus a trailing NUL byte onto [strtab].
+///
+/// ## Params
+/// - [strtab]: Existing `.strtab` byte buffer (must begin with `[0]`).
+/// - [name]: Symbol name string.
+///
+/// ## Returns
+/// [StrtabAdd] with extended table and symbol name offset.
+strtab_push(strtab: [int], name: Utf8String) -> StrtabAdd {
+    off = strtab.len;
+    out = loop i {
+        initial .b = strtab;
+        while i < name.byte_len;
+        byte = name.byte_at(i);
+        b*.push(byte);
+    }.b;
+    StrtabAdd(strtab: out.push(0), name_off: off)
+}
+
+/// Builds a `.strtab` and offset vector from an array of symbol names starting with initial [strtab].
+///
+/// ## Params
+/// - [strtab]: Initial `.strtab` buffer (pass `[0]` for the first group).
+/// - [names]: Symbol names to intern.
+///
+/// ## Returns
+/// `(updated_strtab, name_offsets)`.
+strtab_add_all(strtab: [int], names: [Utf8String]) -> ([int], [int]) {
+    res = loop i {
+        initial .st = strtab;
+        initial .offs: [int] = [];
+        while i < names.len;
+        nm = names[i];
+        added = strtab_push(st, nm);
+        st' = added.strtab;
+        offs*.push(added.name_off);
+    };
+    (res.st, res.offs)
+}
+
+/// Hot-patches a 32-bit PC-relative relocation (`target_off - reloc_off + addend`) in [code].
+///
+/// ## Params
+/// - [code]: Relocatable `UnitImage` code buffer.
+/// - [reloc_off]: Byte offset of the 4-byte `rel32` field.
+/// - [target_off]: Target byte offset inside the image.
+/// - [addend]: Signed relocation addend (typically `-4`).
+///
+/// ## Returns
+/// Patched code buffer, or `#patchError` fail-closed on OOB or signed 32-bit overflow.
+unit_patch_rel32(code: [int], reloc_off: int, target_off: int, addend: int) -> [int] | #patchError {
+    disp = target_off - reloc_off + addend;
+    if reloc_off < 0
+        || reloc_off + WIDTH[#imm32_bytes] > code.len
+        || !fits_i32(disp) then #patchError else patch_i32(code, reloc_off, disp)
+}
+
+/// Hot-patches a 64-bit absolute relocation (`R_X86_64_64`) at [reloc_off] in [code].
+///
+/// ## Params
+/// - [code]: Relocatable `UnitImage` code buffer.
+/// - [reloc_off]: Byte offset of the 8-byte `imm64` field.
+/// - [target_addr]: 64-bit absolute target address.
+///
+/// ## Returns
+/// Patched code buffer, or `#patchError` fail-closed on OOB.
+unit_patch_abs64(code: [int], reloc_off: int, target_addr: int) -> [int] | #patchError = if reloc_off < 0
+    || reloc_off + WIDTH[#imm64_bytes] > code.len then #patchError else patch_i64(
+    code,
+    reloc_off,
+    target_addr,
+);
+
+// --- 2. Multi-Function Unit Composition ---
+
+/// Merged `.text` section and adjusted per-function offsets/relocations across `UnitImage`s.
+///
+/// ## Fields
+/// - [code]: Concatenated 16-byte-aligned `.text` bytes (`0x90` `nop` inter-function padding).
+/// - [fn_offs]: Starting `.text` byte offset for each function.
+/// - [fn_lens]: Exact unpadded machine-code byte length of each function.
+/// - [reloc_offs]: Shifted relocation offsets in [code].
+/// - [reloc_kinds]: Relocation types (`1`, `2`, `4`).
+/// - [reloc_syms]: Target symbol IDs (`-1` for `.rodata`, `>= 0` for function/external).
+/// - [reloc_addends]: Signed 64-bit addends.
+struct ComposedText {
+    code: [int],
+    fn_offs: [int],
+    fn_lens: [int],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    reloc_addends: [int],
+}
+
+/// Appends [count] `nop` (`0x90`) alignment padding bytes onto [buf].
+local push_nops(buf: [int], count: int) -> [int] = loop i {
+    initial .out = buf;
+    while i < count;
+    out*.push(OPC[#nop]);
+}.out;
+
+/// Appends shifted relocations from one `UnitImage` onto the merged relocation vectors.
+local append_shifted_relocs(ro: [int], rk: [int], rs: [int], ra: [int], u: UnitImage, base_off: int) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    res = loop k {
+        initial .o = ro;
+        initial .kd = rk;
+        initial .s = rs;
+        initial .a = ra;
+        while k < u.reloc_offs.len;
+        o*.push(base_off + gi(u.reloc_offs, k, 0));
+        kd*.push(gi(u.reloc_kinds, k, 0));
+        s*.push(gi(u.reloc_syms, k, 0));
+        a*.push(gi(u.reloc_addends, k, 0));
+    };
+    (res.o, res.kd, res.s, res.a)
+}
+
+/// Composes multiple `UnitImage`s into one 16-byte-aligned `.text` section with shifted relocations.
+///
+/// ## Params
+/// - [units]: Ordered list of compiled per-function `UnitImage`s.
+///
+/// ## Returns
+/// Populated [ComposedText].
+compose_units(units: [UnitImage]) -> ComposedText {
+    res = loop i {
+        initial .code: [int] = [];
+        initial .foffs: [int] = [];
+        initial .flens: [int] = [];
+        initial .ro: [int] = [];
+        initial .rk: [int] = [];
+        initial .rs: [int] = [];
+        initial .ra: [int] = [];
+        while i < units.len;
+        u = units[i];
+        pad = align_pad(code.len, ELF[#text_align]);
+        c0 = push_nops(code, pad);
+        foff = c0.len;
+        code' = append_ints(c0, u.code);
+        foffs*.push(foff);
+        flens*.push(u.code.len);
+        no, nk, ns, na = append_shifted_relocs(ro, rk, rs, ra, u, foff);
+        ro' = no;
+        rk' = nk;
+        rs' = ns;
+        ra' = na;
+    };
+    ComposedText(
+        code: res.code,
+        fn_offs: res.foffs,
+        fn_lens: res.flens,
+        reloc_offs: res.ro,
+        reloc_kinds: res.rk,
+        reloc_syms: res.rs,
+        reloc_addends: res.ra,
+    )
+}
+
+// --- 3. Full Relocatable ELF64 `.o` Emitter (`EM_X86_64 = 62`) ---
+
+/// Complete input specification for emitting a relocatable ELF64 `.o` object file.
+///
+/// ## Fields
+/// - [code]: `.text` machine-code bytes.
+/// - [rodata]: `.rodata` constant pool / LUT bytes (may be empty).
+/// - [fn_offs]: Starting byte offset of each defined global function in [code].
+/// - [fn_lens]: Byte length of each defined global function in [code].
+/// - [fn_names]: Symbol names of defined global functions (`0..fn_offs.len`).
+/// - [ext_names]: Symbol names of undefined external symbols (e.g. `zed_rt_*`).
+/// - [ro_sym_names]: Optional local `.rodata` symbol names (`STT_OBJECT`).
+/// - [ro_sym_offs]: Starting byte offsets in [rodata] for [ro_sym_names].
+/// - [ro_sym_lens]: Byte lengths in [rodata] for [ro_sym_names].
+/// - [reloc_offs]: Relocation offsets in [code].
+/// - [reloc_kinds]: ELF64 relocation types (`1`, `2`, `4`).
+/// - [reloc_syms]: Target symbol indices (`-1` for `.rodata`, `0..fn_cnt+ext_cnt` for globals).
+/// - [reloc_addends]: Signed 64-bit relocation addends.
+struct Elf64Input {
+    code: [int],
+    rodata: [int],
+    fn_offs: [int],
+    fn_lens: [int],
+    fn_names: [Utf8String],
+    ext_names: [Utf8String],
+    ro_sym_names: [Utf8String],
+    ro_sym_offs: [int],
+    ro_sym_lens: [int],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    reloc_addends: [int],
+}
+
+/// Validates every byte in [xs] lies in `0..=255`.
+local bytes_valid(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    b = gi(xs, i, ELF_SENT[#miss]);
+    if b < 0 || b > WIDTH[#byte_mask] {
+        ok' = false;
+    };
+}.ok;
+
+/// Validates all input slices, ranges, relocation kinds, and byte values fail-closed.
+local validate_elf_input(inp: Elf64Input) -> bool {
+    fn_cnt = inp.fn_offs.len;
+    ro_cnt = inp.ro_sym_names.len;
+    rc_cnt = inp.reloc_offs.len;
+    tot_g = fn_cnt + inp.ext_names.len;
+    lens_ok = fn_cnt == inp.fn_lens.len
+        && fn_cnt == inp.fn_names.len
+        && ro_cnt == inp.ro_sym_offs.len
+        && ro_cnt == inp.ro_sym_lens.len
+        && rc_cnt == inp.reloc_kinds.len
+        && rc_cnt == inp.reloc_syms.len
+        && rc_cnt == inp.reloc_addends.len;
+    if !lens_ok || !bytes_valid(inp.code) || !bytes_valid(inp.rodata) { false } else {
+        f_ok = loop i {
+            initial .ok = true;
+            while i < fn_cnt && ok;
+            o = gi(inp.fn_offs, i, ELF_SENT[#miss]);
+            l = gi(inp.fn_lens, i, ELF_SENT[#miss]);
+            if o < 0 || l < 0 || o + l > inp.code.len {
+                ok' = false;
+            };
+        }.ok;
+        r_ok = loop i {
+            initial .ok = f_ok;
+            while i < ro_cnt && ok;
+            o = gi(inp.ro_sym_offs, i, ELF_SENT[#miss]);
+            l = gi(inp.ro_sym_lens, i, ELF_SENT[#miss]);
+            if o < 0 || l < 0 || o + l > inp.rodata.len {
+                ok' = false;
+            };
+        }.ok;
+        loop i {
+            initial .ok = r_ok;
+            while i < rc_cnt && ok;
+            ro = gi(inp.reloc_offs, i, ELF_SENT[#miss]);
+            rk = gi(inp.reloc_kinds, i, ELF_SENT[#miss]);
+            rs = gi(inp.reloc_syms, i, BI_RELOC[#sym_min] + ELF_SENT[#miss]);
+            w = if rk == RELOC[#abs64] then WIDTH[#imm64_bytes] else if rk == RELOC[#pc32]
+                || rk == RELOC[#plt32] then WIDTH[#imm32_bytes] else 0;
+            sym_ok = rs == RELOC[#sym_rodata]
+                || rs <= RELOC[#sym_fma_f64] && rs >= BI_RELOC[#sym_min]
+                || rs >= 0 && rs < tot_g;
+            if w == 0 || ro < 0 || ro + w > inp.code.len || !sym_ok {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Emits `.rela.text` and `.symtab` entries for [inp].
+local emit_rela_and_syms(
+    b_ro: [int],
+    inp: Elf64Input,
+    ro_noffs: [int],
+    fn_noffs: [int],
+    ext_noffs: [int],
+    first_global: int,
+) -> [int] {
+    b_rela = loop i {
+        initial .out = b_ro;
+        while i < inp.reloc_offs.len;
+        roff = gi(inp.reloc_offs, i, 0);
+        rk = gi(inp.reloc_kinds, i, 0);
+        rs = gi(inp.reloc_syms, i, 0);
+        esym = if rs == RELOC[#sym_rodata] then ELF[#sym_rodata_sec] else first_global + rs;
+        rinfo = esym * WIDTH[#u32_radix] + rk;
+        out' = push_u64(push_u64(push_u64(out, roff), rinfo), gi(inp.reloc_addends, i, 0));
+    }.out;
+    // Sym 0: NULL; Sym 1: local `.rodata` section (`STB_LOCAL | STT_SECTION = 3`, `shndx = 2`).
+    b_s0 = emit_sym(
+        emit_sym(b_rela, 0, 0, SHN[#undef], 0, 0),
+        0,
+        SYM_INFO[#local_section],
+        SHN[#rodata],
+        0,
+        0,
+    );
+    b_s1 = loop i {
+        initial .out = b_s0;
+        while i < inp.ro_sym_names.len;
+        out' = emit_sym(
+            out,
+            gi(ro_noffs, i, 0),
+            SYM_INFO[#local_object],
+            SHN[#rodata],
+            gi(inp.ro_sym_offs, i, 0),
+            gi(inp.ro_sym_lens, i, 0),
+        );
+    }.out;
+    b_s2 = loop i {
+        initial .out = b_s1;
+        while i < inp.fn_offs.len;
+        out' = emit_sym(
+            out,
+            gi(fn_noffs, i, 0),
+            SYM_INFO[#global_func],
+            SHN[#text],
+            gi(inp.fn_offs, i, 0),
+            gi(inp.fn_lens, i, 0),
+        );
+    }.out;
+    loop i {
+        initial .out = b_s2;
+        while i < inp.ext_names.len;
+        out' = emit_sym(out, gi(ext_noffs, i, 0), SYM_INFO[#global_notype], SHN[#undef], 0, 0);
+    }.out
+}
+
+/// Finds index of [name] in [exts], or `-1` if absent.
+local find_ext_sym(exts: [Utf8String], name: Utf8String) -> int = loop i {
+    initial .found = ELF_SENT[#miss];
+    while i < exts.len && found < 0;
+    if exts[i] == name {
+        found' = i;
+    };
+}.found;
+
+/// Rewrites one negative sentinel relocation ID [sid] in [inp] to an explicit external symbol [name].
+local materialize_one_helper(inp: Elf64Input, sid: int, name: Utf8String) -> Elf64Input {
+    needs = inp.reloc_syms.any(rs -> rs == sid);
+    if !needs { inp } else {
+        ex = find_ext_sym(inp.ext_names, name);
+        exts = if ex >= 0 then inp.ext_names else inp.ext_names.push(name);
+        sym_idx = inp.fn_offs.len + (if ex >= 0 then ex else inp.ext_names.len);
+        rs2 = loop i {
+            initial .out: [int] = [];
+            while i < inp.reloc_syms.len;
+            rs = gi(inp.reloc_syms, i, 0);
+            out*.push(if rs == sid then sym_idx else rs);
+        }.out;
+        inp with { ext_names = exts, reloc_syms = rs2 }
+    }
+}
+
+/// Rewrites negative sentinel relocations (`-2..=RELOC_SYM_BI_MIN`) to explicit external symbols.
+local materialize_helper_syms(inp: Elf64Input) -> Elf64Input = loop k {
+    initial .cur = inp;
+    while RELOC[#sym_fma_f64] - k >= BI_RELOC[#sym_min];
+    sid = RELOC[#sym_fma_f64] - k;
+    nm = if sid == RELOC[#sym_fma_f64] then "zed_rt_fma_f64" else reloc_helper_sym_name(sid);
+    cur' = materialize_one_helper(cur, sid, nm);
+}.cur;
+
+/// Emits a complete linkable relocatable ELF64 `.o` (`EM_X86_64 = 62`) object file.
+///
+/// ## Params
+/// - [inp_raw]: Validated [Elf64Input] containing `.text`, `.rodata`, symbols, and relocations.
+///
+/// ## Returns
+/// Complete ELF64 `.o` byte vector, or `#elfError` fail-closed on malformed inputs.
+elf64_emit_object(inp_raw: Elf64Input) -> [int] | #elfError {
+    if !validate_elf_input(inp_raw) { #elfError } else {
+        inp = materialize_helper_syms(inp_raw);
+        shstr, sh_noffs = strtab_add_all(
+            [0],
+            [".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"],
+        );
+        st1, ro_noffs = strtab_add_all([0], inp.ro_sym_names);
+        st2, fn_noffs = strtab_add_all(st1, inp.fn_names);
+        strtab, ext_noffs = strtab_add_all(st2, inp.ext_names);
+        first_global = ELF[#fixed_local_syms] + inp.ro_sym_names.len;
+        sym_cnt = first_global + inp.fn_offs.len + inp.ext_names.len;
+        text_off = ELF[#ehdr_size];
+        text_pad = align_pad(text_off + inp.code.len, ELF[#text_align]);
+        ro_off = text_off + inp.code.len + text_pad;
+        ro_pad = align_pad(ro_off + inp.rodata.len, ELF[#table_align]);
+        rela_off = ro_off + inp.rodata.len + ro_pad;
+        rela_sz = inp.reloc_offs.len * ELF[#rela_size];
+        sym_off = rela_off + rela_sz;
+        sym_sz = sym_cnt * ELF[#sym_size];
+        str_off = sym_off + sym_sz;
+        shstr_off = str_off + strtab.len;
+        shdr_pad = align_pad(shstr_off + shstr.len, ELF[#table_align]);
+        shdr_off = shstr_off + shstr.len + shdr_pad;
+        b_text = push_zeros(append_ints(emit_ehdr(shdr_off), inp.code), text_pad);
+        b_ro = push_zeros(append_ints(b_text, inp.rodata), ro_pad);
+        b_sym = emit_rela_and_syms(b_ro, inp, ro_noffs, fn_noffs, ext_noffs, first_global);
+        b_shstr = push_zeros(append_ints(append_ints(b_sym, strtab), shstr), shdr_pad);
+        emit_all_shdrs(
+            b_shstr,
+            sh_noffs,
+            text_off,
+            inp.code.len,
+            ro_off,
+            inp.rodata.len,
+            rela_off,
+            rela_sz,
+            sym_off,
+            sym_sz,
+            first_global,
+            str_off,
+            strtab.len,
+            shstr_off,
+            shstr.len,
+        )
+    }
+}

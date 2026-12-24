@@ -1,0 +1,489 @@
+//! Pure-Zed RP-DAG incremental file watcher and workspace AST splice controller ([RpWorkspaceModel],
+//! [rp_workspace_new], [rp_apply_wave], [rp_apply_source_event], `zed/tooling/lsp_core/rp_ast_splice.zed`,
+//! `PortCaps = []`).
+//!
+//! Strictly partitions workspace inputs into S0-folded static inputs (`RpStaticInputs`), unchanged dynamic
+//! inputs (green, zero recomputation), and changed dynamic inputs (watched `#disk` snapshots and
+//! higher-precedence `#overlay` editor buffers). Propagates changes strictly through the minimal `LspDag`
+//! dirty cone with export-signature early cutoff and splices updated AST/symbol/diagnostic slices in
+//! `O(|dirty_cone|)` without rebuilding untouched units.
+
+import lsp_core.dag.{
+    LspDag,
+    dag_apply_edit,
+    dag_build_workspace_linear,
+    dag_get,
+    dag_lookup_dirty_flag,
+    dag_lookup_eval_count,
+    dag_mix,
+    dag_ok,
+    dag_set,
+    dag_validate,
+    dom_all,
+};
+import lsp_core.rp_slice_scan.{
+    RpEventKind,
+    RpParsedSlice,
+    RpSourceOrigin,
+    RpStaticInputs,
+    RpUnitEvent,
+    RpUnitSlice,
+    RpWaveReport,
+    rp_empty_unit_slice,
+    rp_err_bad_dom_mask,
+    rp_err_bad_syntax_mode,
+    rp_err_bad_workspace,
+    rp_err_oob_unit,
+    rp_extract_unit_slice,
+    rp_get_parsed,
+    rp_get_slice,
+    rp_ok,
+    rp_persist_ints,
+    rp_persist_parsed,
+    rp_persist_slices,
+    rp_set_parsed,
+    rp_set_slice,
+    rp_static_valid,
+    rp_unit_sig,
+};
+
+/// Persistent incremental LSP workspace model combining static inputs, dynamic inputs, `LspDag`, and slices.
+struct RpWorkspaceModel {
+    static_in: RpStaticInputs,
+    static_fold_count: int,
+    dag: LspDag,
+    wave_epoch: int,
+    disk_slices: [RpParsedSlice],
+    overlay_active: [int],
+    overlay_hash: [int],
+    effective_hash: [int],
+    unit_rev: [int],
+    slices: [RpUnitSlice],
+    splice_stamp: [int],
+    total_symbols: int,
+    total_diags: int,
+    workspace_digest: int,
+}
+
+/// Result returned by [rp_apply_wave].
+struct RpWaveResult { ok: bool, err: int, ws: RpWorkspaceModel, report: RpWaveReport }
+
+/// Point-in-time `O(1)` inspection view of one workspace unit slice.
+struct RpUnitSnapshot {
+    ok: bool,
+    unit_id: int,
+    origin: RpSourceOrigin,
+    effective_hash: int,
+    revision: int,
+    slice: RpUnitSlice,
+    dag_eval_count: int,
+}
+
+/// Internal accumulator threaded through a single dirty-cone splice pass.
+local struct SpliceOut { ws: RpWorkspaceModel, spliced: int, steps: int }
+
+/// Builds a fresh [RpWorkspaceModel] over [dag] with S0-folded [static_in] in `O(N)`.
+rp_workspace_from_dag(dag: LspDag, static_in: RpStaticInputs) -> RpWorkspaceModel {
+    n = dag.node_count;
+    cfg = static_in.config_hash;
+    init = loop u {
+        while u < n;
+        initial .disks: [RpParsedSlice] = [];
+        initial .eff: [int] = [];
+        initial .sls: [RpUnitSlice] = [];
+        initial .z: [int] = [];
+        initial .w_dig = 0;
+        bh = dag_get(dag.body_hash, u, 0);
+        ih = dag_get(dag.iface_hash, u, 0);
+        ch = dag_mix(bh, ih);
+        ah = dag_mix(ch, cfg);
+        sdig = dag_mix(ih, ah);
+        usig = rp_unit_sig(ah, 1, sdig, 0, 0);
+        disks*.push(
+            RpParsedSlice(
+                content_hash: ch,
+                body_hash: bh,
+                iface_hash: ih,
+                ast_hash: ch,
+                sym_count: 1,
+                sym_digest: sdig,
+                diag_count: 0,
+                diag_digest: 0,
+            ),
+        );
+        eff*.push(ch);
+        sls*.push(
+            RpUnitSlice(
+                ast_hash: ah,
+                sym_count: 1,
+                sym_digest: sdig,
+                diag_count: 0,
+                diag_digest: 0,
+                slice_epoch: 0,
+                splice_count: 0,
+                unit_sig: usig,
+            ),
+        );
+        z*.push(0);
+        w_dig' = bitXor(w_dig, usig);
+    };
+    zp = rp_persist_ints(init.z);
+    RpWorkspaceModel(
+        static_in:,
+        static_fold_count: 1,
+        dag:,
+        wave_epoch: 0,
+        disk_slices: rp_persist_parsed(init.disks),
+        overlay_active: zp,
+        overlay_hash: zp,
+        effective_hash: rp_persist_ints(init.eff),
+        unit_rev: zp,
+        slices: rp_persist_slices(init.sls),
+        splice_stamp: zp,
+        total_symbols: n,
+        total_diags: 0,
+        workspace_digest: init.w_dig,
+    )
+}
+
+/// Builds a linear `N`-unit disjoint-diamond [RpWorkspaceModel] for incremental scaling tests.
+rp_workspace_new(n_units: int, static_in: RpStaticInputs) -> RpWorkspaceModel = rp_workspace_from_dag(
+    dag_build_workspace_linear(n_units),
+    static_in,
+);
+
+/// Full `O(V + E)` structural validator checking static inputs, `LspDag` acyclicity, and slice lengths.
+rp_validate_workspace(ws: RpWorkspaceModel) -> bool {
+    n = ws.dag.node_count;
+    rp_static_valid(ws.static_in)
+        && n > 0
+        && dag_validate(ws.dag) == dag_ok()
+        && ws.disk_slices.len == n
+        && ws.effective_hash.len == n
+        && ws.slices.len == n
+}
+
+/// Splices one unit `u`'s AST, symbol, and diagnostic slice in `O(log_32 N)` with XOR-delta digest.
+local rp_splice_unit(
+    ws: RpWorkspaceModel,
+    u: int,
+    new_ast: int,
+    new_syms: int,
+    new_sym_dig: int,
+    new_diags: int,
+    new_diag_dig: int,
+    wave_ep: int,
+) -> RpWorkspaceModel {
+    prev = rp_get_slice(ws.slices, u);
+    new_sig = rp_unit_sig(new_ast, new_syms, new_sym_dig, new_diags, new_diag_dig);
+    next_sl = RpUnitSlice(
+        ast_hash: new_ast,
+        sym_count: new_syms,
+        sym_digest: new_sym_dig,
+        diag_count: new_diags,
+        diag_digest: new_diag_dig,
+        slice_epoch: wave_ep,
+        splice_count: prev.splice_count + 1,
+        unit_sig: new_sig,
+    );
+    ws with {
+        slices = rp_set_slice(ws.slices, u, next_sl),
+        total_symbols = ws.total_symbols - prev.sym_count + new_syms,
+        total_diags = ws.total_diags - prev.diag_count + new_diags,
+        workspace_digest = bitXor(bitXor(ws.workspace_digest, prev.unit_sig), new_sig),
+    }
+}
+
+/// Derives and splices updated slice hashes for one downstream dirty-cone unit [v] from `dag1`.
+local rp_splice_derived_unit(
+    ws: RpWorkspaceModel,
+    dag1: LspDag,
+    v: int,
+    cfg: int,
+    wave_ep: int,
+) -> RpWorkspaceModel {
+    pv = rp_get_slice(ws.slices, v);
+    v_ast = dag_mix(dag_get(dag1.val_hash, v, 0), cfg);
+    v_sdig = dag_mix(dag_get(dag1.iface_hash, v, 0), v_ast);
+    v_ddig = if pv.diag_count == 0 then 0 else dag_mix(v_ast, pv.diag_count + 1);
+    rp_splice_unit(ws, v, v_ast, pv.sym_count, v_sdig, pv.diag_count, v_ddig, wave_ep)
+}
+
+/// Walks ONLY the `LspDag` dirty cone starting at [root_id] (`dirty_stamp[v] == dag1.epoch`) and splices
+/// updated slices in `O(|dirty_cone|)` without scanning untouched units.
+local rp_splice_dirty_cone(
+    ws0: RpWorkspaceModel,
+    dag1: LspDag,
+    root_id: int,
+    root_sl: RpParsedSlice,
+    dom_mask: int,
+    wave_ep: int,
+    evaluated: int,
+) -> SpliceOut {
+    cfg = ws0.static_in.config_hash;
+    ws_d = ws0 with { dag = dag1 };
+    if evaluated == 0 {
+        // Comment-only edit: content hash changed, but body/export hashes stayed identical (root cutoff).
+        SpliceOut(ws: ws_d, spliced: 0, steps: 1)
+    } else {
+        ws1 = rp_splice_unit(
+            ws_d,
+            root_id,
+            dag_mix(root_sl.ast_hash, cfg),
+            root_sl.sym_count,
+            root_sl.sym_digest,
+            root_sl.diag_count,
+            root_sl.diag_digest,
+            wave_ep,
+        );
+        ws2 = ws1 with { splice_stamp = dag_set(ws1.splice_stamp, root_id, wave_ep) };
+        lp = loop {
+            initial .ws = ws2;
+            initial .queue: [int] = [root_id];
+            initial .q_head = 0;
+            initial .spliced = 1;
+            initial .steps = 1;
+            while q_head < queue.len;
+            u = dag_get(queue, q_head, -1);
+            s0 = dag_get(dag1.succ_off, u, 0);
+            s1 = dag_get(dag1.succ_off, u + 1, 0);
+            inner = loop {
+                initial .e = s0;
+                initial .w = ws;
+                initial .q = queue;
+                initial .sp = spliced;
+                initial .st = steps;
+                while e < s1;
+                v = dag_get(dag1.succ_dst, e, -1);
+                em = dag_get(dag1.succ_dom_mask, e, 0);
+                take = bitAnd(em, dom_mask) != 0
+                    && dag_lookup_dirty_flag(dag1, v) == 1
+                    && dag_get(w.splice_stamp, v, 0) != wave_ep;
+                if take {
+                    w1 = rp_splice_derived_unit(w, dag1, v, cfg, wave_ep);
+                    w' = w1 with { splice_stamp = dag_set(w1.splice_stamp, v, wave_ep) };
+                    q' = q.push(v);
+                    sp' = sp + 1;
+                };
+                st' = st + 1;
+                e' = e + 1;
+            };
+            ws' = inner.w;
+            queue' = inner.q;
+            spliced' = inner.sp;
+            steps' = inner.st;
+            q_head' = q_head + 1;
+        };
+        SpliceOut(ws: lp.ws, spliced: lp.spliced, steps: lp.steps)
+    }
+}
+
+/// Re-folds changed [next_static] inputs once and re-splices every live unit under the new static config.
+local rp_refold_static_all(ws: RpWorkspaceModel, next_static: RpStaticInputs, wave_ep: int) -> SpliceOut {
+    n = ws.dag.node_count;
+    cfg = next_static.config_hash;
+    ws0 = ws with { static_in = next_static, static_fold_count = ws.static_fold_count + 1 };
+    lp = loop u {
+        while u < n;
+        initial .w = ws0;
+        w' = rp_splice_derived_unit(w, w.dag, u, cfg, wave_ep);
+    };
+    SpliceOut(ws: lp.w, spliced: n, steps: n + 1)
+}
+
+/// Updates `effective_hash` and `unit_rev` for unit [u] iff [next_h] differs from the prior effective hash.
+local rp_commit_effective(
+    ws: RpWorkspaceModel,
+    u: int,
+    next_h: int,
+    changed: bool,
+) -> RpWorkspaceModel = if !changed { ws } else {
+    ws with {
+        effective_hash = dag_set(ws.effective_hash, u, next_h),
+        unit_rev = dag_set(ws.unit_rev, u, dag_get(ws.unit_rev, u, 0) + 1),
+    }
+};
+
+/// Applies overlay-over-disk precedence for [ev], returning `(updated_ws, eff_slice, is_changed)`.
+local rp_resolve_dynamic_event(ws: RpWorkspaceModel, ev: RpUnitEvent) -> (
+    RpWorkspaceModel,
+    RpParsedSlice,
+    bool,
+) {
+    u = ev.unit_id;
+    prev_eff = dag_get(ws.effective_hash, u, 0);
+    has_ov = dag_get(ws.overlay_active, u, 0) != 0;
+    match ev.kind {
+        #diskWrite -> {
+            w1 = ws with { disk_slices = rp_set_parsed(ws.disk_slices, u, ev.slice) };
+            // Active editor overlay masks disk writes so effective input stays unchanged (green).
+            if has_ov { (w1, ev.slice, false) } else {
+                changed = ev.slice.content_hash != prev_eff;
+                (rp_commit_effective(w1, u, ev.slice.content_hash, changed), ev.slice, changed)
+            }
+        },
+        (#overlayOpen | #overlayEdit) -> {
+            changed = ev.slice.content_hash != prev_eff;
+            w1 = ws with {
+                overlay_active = dag_set(ws.overlay_active, u, 1),
+                overlay_hash = dag_set(ws.overlay_hash, u, ev.slice.content_hash),
+            };
+            (rp_commit_effective(w1, u, ev.slice.content_hash, changed), ev.slice, changed)
+        },
+        #overlayClose -> {
+            disk_sl = rp_get_parsed(ws.disk_slices, u, ev.slice);
+            changed = disk_sl.content_hash != prev_eff;
+            w1 = ws with {
+                overlay_active = dag_set(ws.overlay_active, u, 0),
+                overlay_hash = dag_set(ws.overlay_hash, u, 0),
+            };
+            (rp_commit_effective(w1, u, disk_sl.content_hash, changed), disk_sl, changed)
+        },
+    }
+}
+
+/// Validates [events] against workspace bounds and legal domain masks in `O(|events|)`.
+local rp_validate_events(n: int, events: [RpUnitEvent]) -> int = loop i {
+    initial .err = rp_ok();
+    while i < events.len && err == rp_ok();
+    ev = events[i];
+    if ev.unit_id < 0 || ev.unit_id >= n {
+        err' = rp_err_oob_unit();
+    } else if !(ev.dom_mask is int[1..=31]) {
+        err' = rp_err_bad_dom_mask();
+    };
+}.err;
+
+/// Builds a fail-closed [RpWaveResult] preserving [ws] untouched.
+local rp_wave_err(ws: RpWorkspaceModel, err: int) -> RpWaveResult = RpWaveResult(
+    ok: false,
+    err:,
+    ws:,
+    report: RpWaveReport(
+        ok: false,
+        err:,
+        wave_epoch: ws.wave_epoch,
+        static_folded: false,
+        unchanged_inputs: 0,
+        changed_inputs: 0,
+        dag_evaluated: 0,
+        early_cutoffs: 0,
+        dirty_cone_size: 0,
+        spliced_units: 0,
+        work_steps: 0,
+    ),
+);
+
+/// Applies one atomic RP-DAG watcher/editor wave in `O(|events| + |dirty_cone| log |dirty_cone|)`.
+///
+/// Unchanged static inputs incur zero S0 re-folds; unchanged dynamic inputs stay green with zero DAG
+/// evaluation or splicing; changed dynamic inputs propagate strictly through `LspDag`'s dirty cone with
+/// export-signature early cutoff and splice updated per-unit slices without scanning untouched units.
+rp_apply_wave(ws: RpWorkspaceModel, next_static: RpStaticInputs, events: [RpUnitEvent]) -> RpWaveResult {
+    n = ws.dag.node_count;
+    ev_err = rp_validate_events(n, events);
+    if !rp_static_valid(next_static) { rp_wave_err(ws, rp_err_bad_syntax_mode()) } else if n <= 0
+        || ws.disk_slices.len != n
+        || ws.effective_hash.len != n
+        || ws.slices.len != n { rp_wave_err(ws, rp_err_bad_workspace()) } else if ev_err != rp_ok() {
+        rp_wave_err(ws, ev_err)
+    } else {
+        next_wave = ws.wave_epoch + 1;
+        static_changed = next_static.config_hash != ws.static_in.config_hash;
+        st0 = if static_changed { rp_refold_static_all(ws, next_static, next_wave) } else {
+            SpliceOut(ws:, spliced: 0, steps: 0)
+        };
+        lp = loop i {
+            initial .w = st0.ws;
+            initial .unch = 0;
+            initial .chg = 0;
+            initial .evals = 0;
+            initial .cuts = 0;
+            initial .cone = 0;
+            initial .spl = st0.spliced;
+            initial .steps = st0.steps;
+            while i < events.len;
+            ev = events[i];
+            (w1, eff_sl, changed) = rp_resolve_dynamic_event(w, ev);
+            if !changed {
+                w' = w1;
+                unch' = unch + 1;
+                steps' = steps + 1;
+            } else {
+                chg' = chg + 1;
+                ed = dag_apply_edit(w1.dag, ev.unit_id, eff_sl.body_hash, eff_sl.iface_hash, ev.dom_mask);
+                sp = rp_splice_dirty_cone(
+                    w1,
+                    ed.dag,
+                    ev.unit_id,
+                    eff_sl,
+                    ev.dom_mask,
+                    next_wave,
+                    ed.evaluated,
+                );
+                w' = sp.ws;
+                evals' = evals + ed.evaluated;
+                cuts' = cuts + ed.cutoffs;
+                cone' = cone + ed.cone_size;
+                spl' = spl + sp.spliced;
+                steps' = steps + 1 + ed.evaluated + sp.steps;
+            };
+        };
+        did_work = static_changed || lp.chg > 0;
+        final_ep = if did_work then next_wave else ws.wave_epoch;
+        RpWaveResult(
+            ok: true,
+            err: rp_ok(),
+            ws: lp.w with { wave_epoch = final_ep },
+            report: RpWaveReport(
+                ok: true,
+                err: rp_ok(),
+                wave_epoch: final_ep,
+                static_folded: static_changed,
+                unchanged_inputs: lp.unch,
+                changed_inputs: lp.chg,
+                dag_evaluated: lp.evals,
+                early_cutoffs: lp.cuts,
+                dirty_cone_size: lp.cone,
+                spliced_units: lp.spl,
+                work_steps: lp.steps,
+            ),
+        )
+    }
+}
+
+/// Convenience helper for applying a single source-text edit event on unit [unit_id].
+rp_apply_source_event(
+    ws: RpWorkspaceModel,
+    unit_id: int,
+    kind: RpEventKind,
+    src: Bytes,
+) -> RpWaveResult = rp_apply_wave(
+    ws,
+    ws.static_in,
+    [RpUnitEvent(unit_id:, kind:, slice: rp_extract_unit_slice(src), dom_mask: dom_all())],
+);
+
+/// `O(1)` read-only snapshot of unit [unit_id]'s spliced AST/symbol/diagnostic slice and origin.
+rp_inspect_unit(ws: RpWorkspaceModel, unit_id: int) -> RpUnitSnapshot = if unit_id < 0
+    || unit_id >= ws.dag.node_count {
+    RpUnitSnapshot(
+        ok: false,
+        unit_id:,
+        origin: #disk,
+        effective_hash: 0,
+        revision: 0,
+        slice: rp_empty_unit_slice(),
+        dag_eval_count: -1,
+    )
+} else {
+    RpUnitSnapshot(
+        ok: true,
+        unit_id:,
+        origin: if dag_get(ws.overlay_active, unit_id, 0) != 0 then #overlay else #disk,
+        effective_hash: dag_get(ws.effective_hash, unit_id, 0),
+        revision: dag_get(ws.unit_rev, unit_id, 0),
+        slice: rp_get_slice(ws.slices, unit_id),
+        dag_eval_count: dag_lookup_eval_count(ws.dag, unit_id),
+    )
+};

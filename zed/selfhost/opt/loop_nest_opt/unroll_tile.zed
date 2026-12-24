@@ -1,0 +1,473 @@
+//! Deterministic 4x inner-`Theta` unrolling / blocking for dense numeric and array loops.
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/unroll_tile.rs 1-to-1 in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Invariants
+//! - Transforms pure innermost counted `Theta` loops with unit-stride `i' = i + 1` and invariant upper bound
+//!   `i' < limit` into a `limit > 3 && i_init < limit - 3` guard, a 4x-unrolled main `Theta` executing 4
+//!   sequential left-to-right IEEE-754 steps, and a `0..3`-trip guarded scalar tail `Theta`.
+//! - Strictly preserves `@cryptosafe` isolation, exact left-to-right IEEE-754 order, and `validate_module`.
+
+import opt.ad_opt.builder.{
+    AdBuilder,
+    CopyJob,
+    ad_builder_begin_function,
+    ad_builder_create_region,
+    ad_builder_emit_const,
+    ad_builder_emit_gamma,
+    ad_builder_emit_prim,
+    ad_builder_emit_theta,
+    ad_builder_finish,
+    ad_builder_latch_err,
+    ad_builder_new,
+    ad_builder_set_entry,
+    ad_builder_set_region_results,
+    alloc_child_region,
+    region_param_specs,
+};
+import opt.ad_opt.rebuild.{emit_copied_node};
+import opt.ad_opt.rebuild_par.{build_par_fork_plan_index};
+import opt.carrier_fuse_guards.{
+    get_fact_safe,
+    get_node_safe,
+    get_region_safe,
+    node_input_ids,
+    node_output_ids,
+};
+import opt.laws.cryptosafe.{build_cryptosafe_regions};
+import opt.loop_nest_opt.par_vec_plan.{commit_or_rollback};
+import opt.loop_nest_opt.unroll_tile_match.{UnrollCand, match_unroll_candidate, unroll_region_preorder};
+import span.types.{Span, span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{ZirModule, zir_node_span};
+import zir.ir_ops.{NodeKind};
+import zir.validate.{validate_module};
+
+/// Unroll factor for pure innermost counted `Theta` loops (`INNER_UNROLL_FACTOR`).
+INNER_UNROLL_FACTOR = 4;
+
+/// Maximum residual iterations executed by the scalar tail loop (`INNER_UNROLL_FACTOR - 1`).
+local UNROLL_TAIL_MAX = 3;
+
+/// Reads source span for [nid] in [src], defaulting to `span_synthetic()`.
+local node_span(src: ZirModule, nid: int) -> Span = match zir_node_span(src, nid) {
+    #some(s) -> s,
+    #none -> span_synthetic(),
+};
+
+/// Resolves [orig] through [vm], latching `ValueOutOfBounds` on miss.
+lookup_unroll_val(b: AdBuilder, vm: Map(int, int), orig: int) -> {
+    builder: AdBuilder,
+    val: int,
+} = match vm.get(orig) {
+    #notFound -> {
+        .builder = ad_builder_latch_err(b, #valueOutOfBounds(orig, vm.len));
+        .val = 0;
+    },
+    v -> {
+        .builder = b;
+        .val = v;
+    },
+};
+
+/// Binds each `(old_v, new_v)` pair from [olds] and [news] into [vm].
+local bind_pairs(vm: Map(int, int), olds: [int], news: [int]) -> Map(int, int) = loop i {
+    initial .m = vm;
+    while i < olds.len;
+    m*.set(olds[i], get_int(news, i, 0));
+}.m;
+
+/// Maps each input in [orig_in] through [vm], returning updated builder and mapped values.
+local map_inputs(b: AdBuilder, vm: Map(int, int), orig_in: [int]) -> {
+    builder: AdBuilder,
+    vals: [int],
+} = loop j {
+    initial .builder = b;
+    initial .vals: [int] = [];
+    while j < orig_in.len;
+    lk = lookup_unroll_val(builder, vm, orig_in[j]);
+    builder' = lk.builder;
+    vals*.push(lk.val);
+};
+
+/// Copies all nodes of pure innermost region [src_rid] into [dst_rid], returning updated builder and map.
+local inline_step_into(
+    src: ZirModule,
+    b: AdBuilder,
+    src_rid: int,
+    dst_rid: int,
+    arg_vals: [int],
+    outer_vm: Map(int, int),
+    wl: [CopyJob],
+    pf_idx: Map(int, int),
+) -> { builder: AdBuilder, vm: Map(int, int), worklist: [CopyJob] } {
+    sreg = get_region_safe(src, src_rid);
+    vm0 = bind_pairs(outer_vm, sreg.params, arg_vals);
+    loop i {
+        initial .builder = b;
+        initial .vm = vm0;
+        initial .worklist = wl;
+        while i < sreg.nodes.len;
+        nid = sreg.nodes[i];
+        nd = get_node_safe(src, nid);
+        sp = node_span(src, nid);
+        orig_in = node_input_ids(src, nid);
+        orig_out = node_output_ids(src, nid);
+        in_s = map_inputs(builder, vm, orig_in);
+        of = for ov in orig_out { get_fact_safe(src, ov) };
+        em = emit_copied_node(
+            src,
+            in_s.builder,
+            dst_rid,
+            nid,
+            nd.kind,
+            in_s.vals,
+            of,
+            sp,
+            worklist,
+            false,
+            pf_idx,
+        );
+        builder' = em.builder;
+        worklist' = em.worklist;
+        vm' = bind_pairs(vm, orig_out, em.outs);
+    }
+}
+
+/// Emits the 4x-unrolled `ThetaBody` executing 4 sequential left-to-right iterations per backedge.
+local build_quad_theta_body(
+    src: ZirModule,
+    b: AdBuilder,
+    c: UnrollCand,
+    lim_m3: int,
+    outer_vm: Map(int, int),
+    wl: [CopyJob],
+    pf_idx: Map(int, int),
+    sp: Span,
+) -> { builder: AdBuilder, body_rid: int, worklist: [CopyJob] } {
+    breg = get_region_safe(src, c.body_rid);
+    orig_res = breg.results.slice(1, breg.results.len);
+    cr = ad_builder_create_region(b, #thetaBody, region_param_specs(src, c.body_rid));
+    unrolled = loop step {
+        initial .cb = cr.builder;
+        initial .state = cr.params;
+        initial .cwl = wl;
+        while step < INNER_UNROLL_FACTOR;
+        inlined = inline_step_into(src, cb, c.body_rid, cr.region_id, state, outer_vm, cwl, pf_idx);
+        mapped = map_inputs(inlined.builder, inlined.vm, orig_res);
+        cb' = mapped.builder;
+        state' = mapped.vals;
+        cwl' = inlined.worklist;
+    };
+    iv_end = get_int(unrolled.state, c.iv_slot, -1);
+    cont4 = ad_builder_emit_prim(
+        unrolled.cb,
+        cr.region_id,
+        #lt,
+        [iv_end, lim_m3],
+        edge_fact_typed(#bool),
+        sp,
+    );
+    q_res = [cont4.val] ++ unrolled.state;
+    .builder = ad_builder_set_region_results(cont4.builder, cr.region_id, q_res);
+    .body_rid = cr.region_id;
+    .worklist = unrolled.cwl;
+}
+
+/// Emits the `limit > 3 && iv < limit - 3` guarded 4x unroll + `0..3` scalar tail replacing [c].
+local emit_unrolled_theta(
+    src: ZirModule,
+    b: AdBuilder,
+    dst_rid: int,
+    c: UnrollCand,
+    mapped_in: [int],
+    out_facts: [EdgeFact],
+    vm: Map(int, int),
+    wl: [CopyJob],
+    pf_idx: Map(int, int),
+    sp: Span,
+) -> { builder: AdBuilder, outs: [int], worklist: [CopyJob] } {
+    lim_lk = lookup_unroll_val(b, vm, c.limit_outer);
+    lim_v = lim_lk.val;
+    e3 = ad_builder_emit_const(lim_lk.builder, dst_rid, #int(UNROLL_TAIL_MAX), edge_fact_typed(#int), sp);
+    egt3 = ad_builder_emit_prim(e3.builder, dst_rid, #gt, [lim_v, e3.val], edge_fact_typed(#bool), sp);
+    elm3 = ad_builder_emit_prim(egt3.builder, dst_rid, #sub, [lim_v, e3.val], c.limit_fact, sp);
+    iv0 = get_int(mapped_in, c.iv_slot, -1);
+    eiv = ad_builder_emit_prim(elm3.builder, dst_rid, #lt, [iv0, elm3.val], edge_fact_typed(#bool), sp);
+    ecq = ad_builder_emit_prim(eiv.builder, dst_rid, #and, [egt3.val, eiv.val], edge_fact_typed(#bool), sp);
+
+    br_sc = ad_builder_create_region(ecq.builder, #gammaBranch, []);
+    sc_b = alloc_child_region(src, br_sc.builder, c.body_rid, wl);
+    sc_t = ad_builder_emit_theta(sc_b.builder, br_sc.region_id, sc_b.dst_rid, mapped_in, out_facts, sp);
+    b_sc = ad_builder_set_region_results(sc_t.builder, br_sc.region_id, sc_t.outs);
+
+    br_q = ad_builder_create_region(b_sc, #gammaBranch, []);
+    qb = build_quad_theta_body(src, br_q.builder, c, elm3.val, vm, sc_b.worklist, pf_idx, sp);
+    qt = ad_builder_emit_theta(qb.builder, br_q.region_id, qb.body_rid, mapped_in, out_facts, sp);
+    eht = ad_builder_emit_prim(
+        qt.builder,
+        br_q.region_id,
+        #lt,
+        [get_int(qt.outs, c.iv_slot, -1), lim_v],
+        edge_fact_typed(#bool),
+        sp,
+    );
+    br_done = ad_builder_create_region(eht.builder, #gammaBranch, []);
+    b_done = ad_builder_set_region_results(br_done.builder, br_done.region_id, qt.outs);
+    br_tail = ad_builder_create_region(b_done, #gammaBranch, []);
+    tb = alloc_child_region(src, br_tail.builder, c.body_rid, qb.worklist);
+    tt = ad_builder_emit_theta(tb.builder, br_tail.region_id, tb.dst_rid, qt.outs, out_facts, sp);
+    b_tail = ad_builder_set_region_results(tt.builder, br_tail.region_id, tt.outs);
+    qf = ad_builder_emit_gamma(
+        b_tail,
+        br_q.region_id,
+        eht.val,
+        [],
+        [br_done.region_id, br_tail.region_id],
+        out_facts,
+        sp,
+    );
+    b_q = ad_builder_set_region_results(qf.builder, br_q.region_id, qf.outs);
+
+    g = ad_builder_emit_gamma(b_q, dst_rid, ecq.val, [], [br_sc.region_id, br_q.region_id], out_facts, sp);
+    .builder = g.builder;
+    .outs = g.outs;
+    .worklist = tb.worklist;
+}
+
+/// Emits either an unrolled `Theta` or a copied node for [nid] inside [dst_rid].
+local emit_unroll_or_copy(
+    src: ZirModule,
+    b: AdBuilder,
+    dst_rid: int,
+    nid: int,
+    kind: NodeKind,
+    mapped_in: [int],
+    of: [EdgeFact],
+    cvm: Map(int, int),
+    cwl: [CopyJob],
+    cand_map: Map(int, UnrollCand),
+    is_crypto: bool,
+    pf_idx: Map(int, int),
+    sp: Span,
+) -> { builder: AdBuilder, outs: [int], worklist: [CopyJob] } {
+    if cand_map.contains(nid) {
+        c = cand_map[nid];
+        emit_unrolled_theta(src, b, dst_rid, c, mapped_in, of, cvm, cwl, pf_idx, sp)
+    } else {
+        em = emit_copied_node(src, b, dst_rid, nid, kind, mapped_in, of, sp, cwl, is_crypto, pf_idx);
+        r = {
+            .builder = em.builder;
+            .outs = em.outs;
+            .worklist = em.worklist;
+        };
+        r
+    }
+}
+
+/// Rebuilds one region [job], replacing matched `Theta` nodes in [cand_map] with 4x-unrolled blocks.
+local rebuild_region_unrolling(
+    src: ZirModule,
+    b: AdBuilder,
+    job: CopyJob,
+    vm: Map(int, int),
+    wl: [CopyJob],
+    cand_map: Map(int, UnrollCand),
+    crypto: [bool],
+    pf_idx: Map(int, int),
+) -> { builder: AdBuilder, vm: Map(int, int), worklist: [CopyJob] } {
+    orig_reg = get_region_safe(src, job.orig_rid);
+    is_crypto = get_bool(crypto, job.orig_rid, false);
+    vm0 = bind_pairs(vm, orig_reg.params, job.dst_params);
+    body = loop i {
+        initial .cb = b;
+        initial .cvm = vm0;
+        initial .cwl = wl;
+        while i < orig_reg.nodes.len;
+        nid = orig_reg.nodes[i];
+        nd = get_node_safe(src, nid);
+        sp = node_span(src, nid);
+        orig_in = node_input_ids(src, nid);
+        orig_out = node_output_ids(src, nid);
+        in_s = map_inputs(cb, cvm, orig_in);
+        of = for ov in orig_out { get_fact_safe(src, ov) };
+        em = emit_unroll_or_copy(
+            src,
+            in_s.builder,
+            job.dst_rid,
+            nid,
+            nd.kind,
+            in_s.vals,
+            of,
+            cvm,
+            cwl,
+            cand_map,
+            is_crypto,
+            pf_idx,
+            sp,
+        );
+        cb' = em.builder;
+        cwl' = em.worklist;
+        cvm' = bind_pairs(cvm, orig_out, em.outs);
+    };
+    res_s = map_inputs(body.cb, body.cvm, orig_reg.results);
+    .builder = ad_builder_set_region_results(res_s.builder, job.dst_rid, res_s.vals);
+    .vm = body.cvm;
+    .worklist = body.cwl;
+}
+
+/// Scans one region [prid] for eligible inner `Theta` unroll candidates.
+local scan_region_unroll_cands(
+    m: ZirModule,
+    crypto: [bool],
+    prid: int,
+    cmap0: Map(int, UnrollCand),
+    cnt0: int,
+) -> { cm: Map(int, UnrollCand), cc: int } {
+    preg = get_region_safe(m, prid);
+    loop j {
+        initial .cm = cmap0;
+        initial .cc = cnt0;
+        while j < preg.nodes.len;
+        nid = preg.nodes[j];
+        nd = get_node_safe(m, nid);
+        (ncm, ncc) = match nd.kind {
+            #theta(body) -> {
+                is_c = get_bool(crypto, prid, false) || get_bool(crypto, body, false);
+                if is_c { (cm, cc) } else {
+                    match match_unroll_candidate(m, prid, nid, body) {
+                        #some(c) -> (cm.set(nid, c), cc + 1),
+                        #none -> (cm, cc),
+                    }
+                }
+            },
+            _ -> (cm, cc),
+        };
+        cm' = ncm;
+        cc' = ncc;
+    }
+}
+
+/// Collects eligible 4x-unrollable inner `Theta` candidates across [m] in region preorder.
+local collect_unroll_candidates(m: ZirModule, crypto: [bool]) -> (Map(int, UnrollCand), int) {
+    order = unroll_region_preorder(m);
+    r = loop i {
+        initial .cmap: Map(int, UnrollCand) = Map();
+        initial .cnt = 0;
+        while i < order.len;
+        step = scan_region_unroll_cands(m, crypto, order[i], cmap, cnt);
+        cmap' = step.cm;
+        cnt' = step.cc;
+    };
+    (r.cmap, r.cnt)
+}
+
+/// Finalizes and validates rebuilt unrolled module [fin_b], rolling back fail-closed to [orig] on error.
+commit_unroll_builder(fin_b: AdBuilder, orig: ZirModule, cnt: int) -> (
+    ZirModule,
+    int,
+) = match ad_builder_finish(fin_b) {
+    #err(_) -> (orig, 0),
+    out -> {
+        (final_m, committed) = commit_or_rollback(out, orig, true);
+        if committed then (final_m, cnt) else (orig, 0)
+    },
+};
+
+/// Unrolls eligible pure innermost counted `Theta` loops by 4x across [m] (`unroll_inner_counted_thetas`).
+///
+/// Mirrors `crates/zed-opt/src/loop_nest_opt/unroll_tile.rs::unroll_inner_counted_thetas`.
+unroll_inner_counted_thetas(m: ZirModule) -> (ZirModule, int) | #err(ZirError) {
+    match validate_module(m) {
+        #err(e) -> #err(e),
+        #ok -> {
+            crypto = build_cryptosafe_regions(m);
+            (found_cmap, found_cnt) = collect_unroll_candidates(m, crypto);
+            if found_cnt == 0 { (m, 0) } else {
+                seeded = loop f {
+                    initial .cb = ad_builder_new();
+                    initial .wl: [CopyJob] = [];
+                    while f < m.funcs.len;
+                    fd = m.funcs[f];
+                    bf = ad_builder_begin_function(
+                        cb,
+                        fd.name,
+                        region_param_specs(m, fd.body),
+                        fd.exported,
+                        fd.span,
+                    );
+                    cb' = bf.builder;
+                    wl*.push(CopyJob(orig_rid: fd.body, dst_rid: bf.body_region, dst_params: bf.params));
+                };
+                b_e = match m.entry { #none -> seeded.cb, #some(ef) -> ad_builder_set_entry(seeded.cb, ef) };
+                m_tags = b_e.inner.module with {
+                    intrinsics = m.intrinsics,
+                    cryptosafe_funcs = m.cryptosafe_funcs,
+                    cpu_tiers = m.cpu_tiers,
+                    tier_variants = m.tier_variants,
+                };
+                b0 = b_e with { inner = b_e.inner with { module = m_tags } };
+                pf_idx = build_par_fork_plan_index(m);
+                fin_b = loop {
+                    initial .cb = b0;
+                    initial vm: Map(int, int) = Map();
+                    initial wl = seeded.wl;
+                    while wl.len > 0;
+                    (rest, job) = wl.pop();
+                    st = rebuild_region_unrolling(m, cb, job, vm, rest, found_cmap, crypto, pf_idx);
+                    cb' = st.builder;
+                    vm' = st.vm;
+                    wl' = st.worklist;
+                }.cb;
+                commit_unroll_builder(fin_b, m, found_cnt)
+            }
+        },
+    }
+}
+
+/// `@fuel`-gated wrapper around `unroll_inner_counted_thetas` (Bug #12: skips unrolling under `@fuel(n)`).
+unroll_inner_counted_thetas_gated(m: ZirModule, has_fuel_bounds: bool) -> (ZirModule, int)
+    | #err(ZirError) = if has_fuel_bounds { (m, 0) } else { unroll_inner_counted_thetas(m) };
+
+local dot_elem(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+/// Evaluates an exact left-to-right 4x-unrolled integer dot product for differential parity tests.
+eval_unroll4_dot_int(xs: [int], ys: [int], limit: int) -> int {
+    if limit > UNROLL_TAIL_MAX {
+        lim_m3 = limit - UNROLL_TAIL_MAX;
+        main_r = loop {
+            initial .i = 0;
+            initial .acc = 0;
+            while i < lim_m3;
+            a0 = dot_elem(xs, i) * dot_elem(ys, i);
+            a1 = dot_elem(xs, i + 1) * dot_elem(ys, i + 1);
+            a2 = dot_elem(xs, i + 2) * dot_elem(ys, i + 2);
+            a3 = dot_elem(xs, i + 3) * dot_elem(ys, i + 3);
+            acc' = acc + a0 + a1 + a2 + a3;
+            i' = i + INNER_UNROLL_FACTOR;
+        };
+        loop {
+            initial .i = main_r.i;
+            initial .acc = main_r.acc;
+            while i < limit;
+            acc' = acc + dot_elem(xs, i) * dot_elem(ys, i);
+            i' = i + 1;
+        }.acc
+    } else {
+        loop {
+            initial .i = 0;
+            initial .acc = 0;
+            while i < limit;
+            acc' = acc + dot_elem(xs, i) * dot_elem(ys, i);
+            i' = i + 1;
+        }.acc
+    }
+} test {
+    eval_unroll4_dot_int([1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 8], 0) -> 0,
+    eval_unroll4_dot_int([1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 8], 1) -> 2,
+    eval_unroll4_dot_int([1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 8], 3) -> 20,
+    eval_unroll4_dot_int([1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 8], 4) -> 40,
+    eval_unroll4_dot_int([1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 8], 7) -> 168,
+}

@@ -1,0 +1,352 @@
+//! Canonical bounded-capacity replay for definedness `fix` cones (`zed/selfhost/kernel/fix_bounded.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/fix_bounded.rs` 1-to-1: guarantees every `#ok` acknowledgement corresponds
+//! to a committed write and produces bit-identical values and port traces across `Pull`, `Rounds`, and
+//! `Chaotic` schedules.
+//!
+//! Mirrors: crates/zed-kernel/src/fix_bounded.rs
+
+import intern.interner.{SymId};
+import kernel.error.{opt_val_none};
+import kernel.eval_hooks.{EvalBreakUnitRes, EvalHooks, call_attempt_definedness_key};
+import kernel.eval_prov.{session_record_entry_prov};
+import kernel.eval_state.{EvalSession, session_with_va};
+import kernel.eval_types.{CacheUndo, DefinednessSpec, EvalBreak};
+import kernel.family_trie.{val_cache_key};
+import kernel.fix_tx.{
+    session_insert_defined_entry,
+    session_lookup_defined_entry,
+    session_rollback_cache_journal,
+};
+import kernel.fix_waiter.{
+    CommittedPortBatch,
+    WaiterGraph,
+    min_heap_pop,
+    min_heap_push_all,
+    sort_port_batches,
+    waiter_graph_cycle_keys,
+    waiter_graph_mark_defined,
+    waiter_graph_new,
+    waiter_graph_register_deferred,
+};
+import kernel.keypath.{keypath_from_value};
+import kernel.port.{BufferedPush};
+import kernel.port_tx.{
+    ports_apply_committed,
+    ports_begin_tx,
+    ports_remaining_capacity,
+    ports_rollback_tx,
+    ports_take_tx,
+};
+import kernel.value_types.{FamilyId, ValId};
+
+/// Returns `true` when [committed_ports] exceeds remaining capacity on any bounded output port
+/// (`needs_bounded_capacity_replay`).
+///
+/// ## Params
+/// - [s]: `EvalSession`.
+/// - [committed_ports]: Array of `CommittedPortBatch`.
+///
+/// ## Returns
+/// `bool` result.
+needs_bounded_capacity_replay(s: EvalSession, committed_ports: [CommittedPortBatch]) -> bool {
+    totals = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < committed_ports.len;
+        ps = committed_ports[i].pushes;
+        m' = loop j {
+            initial .mm = m;
+            while j < ps.len;
+            p = ps[j].port;
+            // Accumulate committed push count per output port id.
+            cur_cnt = mm.get(p.raw) else #notFound -> @sentinel 0;
+            mm' = mm.set(p.raw, cur_cnt + 1);
+        }.mm;
+    }.m;
+    ks = totals.keys;
+    loop i {
+        initial .over = false;
+        while i < ks.len && !over;
+        pid = ks[i];
+        // Verify aggregate port pushes stay within each port's remaining capacity.
+        cnt = totals.get(pid) else #notFound -> @sentinel 0;
+        rem = ports_remaining_capacity(s.ports, SymId(raw: pid));
+        if rem.valid && cnt > rem.cap {
+            over' = true;
+        };
+    }.over
+}
+
+/// Result of canonical bounded-capacity replay.
+///
+/// ## Variants
+/// - [#ok]: Carries `s: EvalSession, keys: [ValId], pushes: [BufferedPush]`.
+/// - [#brk]: Carries `s: EvalSession, brk: EvalBreak`.
+type BoundedReplayRes = #ok(s: EvalSession, keys: [ValId], pushes: [BufferedPush])
+    | #brk(s: EvalSession, brk: EvalBreak);
+
+/// Loop state for [run_bounded_canonical_loop].
+///
+/// ## Fields
+/// - [s]: `EvalSession` field.
+/// - [wg]: `WaiterGraph` field.
+/// - [heap]: Array of `ValId` field.
+/// - [committed]: Array of `ValId` field.
+/// - [has_brk]: `bool` field.
+/// - [brk_v]: `EvalBreak` field.
+local struct BoundedLoopSt {
+    s: EvalSession,
+    wg: WaiterGraph,
+    heap: [ValId],
+    committed: [ValId],
+    has_brk: bool,
+    brk_v: EvalBreak,
+}
+
+/// Steps [run_bounded_canonical_loop] once.
+///
+/// ## Params
+/// - [st]: [BoundedLoopSt].
+/// - [h]: `EvalHooks`.
+/// - [fix_id]: `FamilyId`.
+/// - [spec]: `DefinednessSpec`.
+///
+/// ## Returns
+/// [BoundedLoopSt] result.
+local step_bounded_key(
+    st: BoundedLoopSt,
+    h: EvalHooks,
+    fix_id: FamilyId,
+    spec: DefinednessSpec,
+) -> BoundedLoopSt {
+    // Unpack `st` up front so its fields drop to `RC=1` instead of staying pinned across nested matches.
+    s0 = st.s;
+    wg0 = st.wg;
+    heap0 = st.heap;
+    committed = st.committed;
+    brk_v = st.brk_v;
+    (h1, key) = min_heap_pop(s0, heap0);
+    ks = val_cache_key(s0.store.vals, key);
+    wg_pop = wg0 with { in_ready = wg0.in_ready.remove(ks) };
+    match call_attempt_definedness_key(s0, h, fix_id, spec, key) {
+        #brk(s1, b) -> BoundedLoopSt(s: s1, wg: wg_pop, heap: h1, committed:, has_brk: true, brk_v: b),
+        #ok(s1, #defined(val, pushes)) -> {
+            p_res = if pushes.len > 0 {
+                ports_apply_committed(s1.ports, s1.store.vals, pushes, s1.atoms)
+            } else { #ok(s1.store.vals, s1.ports) };
+            match p_res {
+                #err(e) -> BoundedLoopSt(
+                    s: s1,
+                    wg: wg_pop,
+                    heap: h1,
+                    committed:,
+                    has_brk: true,
+                    brk_v: #err(e),
+                ),
+                #ok(va2, p2) -> {
+                    s2 = session_insert_defined_entry(
+                        session_with_va(s1, va2) with { ports = p2 },
+                        fix_id,
+                        key,
+                        val,
+                    );
+                    (wg2, woken) = waiter_graph_mark_defined(s2, wg_pop, key, []);
+                    BoundedLoopSt(
+                        s: s2,
+                        wg: wg2,
+                        heap: min_heap_push_all(s2, h1, woken),
+                        committed: committed.push(key),
+                        has_brk: false,
+                        brk_v:,
+                    )
+                },
+            }
+        },
+        #ok(s1, #deferred(deps)) -> {
+            undef = loop i {
+                initial .out: [ValId] = [];
+                while i < deps.len;
+                d = deps[i];
+                if !session_lookup_defined_entry(s1, fix_id, d).valid {
+                    out*.push(d);
+                };
+            }.out;
+            (wg2, woken) = waiter_graph_register_deferred(s1, wg_pop, key, undef, []);
+            BoundedLoopSt(
+                s: s1,
+                wg: wg2,
+                heap: min_heap_push_all(s1, h1, woken),
+                committed:,
+                has_brk: false,
+                brk_v:,
+            )
+        },
+    }
+}
+
+/// Drives canonical key-order bounded-capacity replay loop (`run_bounded_canonical_loop`).
+///
+/// ## Params
+/// - [s]: `EvalSession`.
+/// - [h]: `EvalHooks`.
+/// - [fix_id]: `FamilyId`.
+/// - [spec]: `DefinednessSpec`.
+/// - [target]: `ValId`.
+///
+/// ## Returns
+/// `#ok(s: EvalSession, keys: [ValId]) | #brk(s: EvalSession, brk: EvalBreak)` result.
+local run_bounded_canonical_loop(
+    s: EvalSession,
+    h: EvalHooks,
+    fix_id: FamilyId,
+    spec: DefinednessSpec,
+    target: ValId,
+) -> #ok(s: EvalSession, keys: [ValId]) | #brk(s: EvalSession, brk: EvalBreak) {
+    (wg0, init_rdy) = waiter_graph_new(s, target);
+    st = loop {
+        initial .cur = BoundedLoopSt(
+            s:,
+            wg: wg0,
+            heap: init_rdy,
+            committed: [],
+            has_brk: false,
+            brk_v: #err(#outOfFuel),
+        );
+        while cur.heap.len > 0 && !cur.has_brk;
+        cur' = step_bounded_key(cur, h, fix_id, spec);
+    }.cur;
+    if st.has_brk { #brk(st.s, st.brk_v) } else if st.wg.cone.keys.len > 0 {
+        #brk(st.s, #err(#undefinedCycle(waiter_graph_cycle_keys(st.s, st.wg))))
+    } else { #ok(st.s, st.committed) }
+}
+
+/// Replays the demanded cone in canonical key order inside an outer port tx
+/// (`run_definedness_bounded_canonical`).
+///
+/// ## Params
+/// - [s]: `EvalSession`.
+/// - [h]: `EvalHooks`.
+/// - [fix_id]: `FamilyId`.
+/// - [spec]: `DefinednessSpec`.
+/// - [target]: `ValId`.
+///
+/// ## Returns
+/// [BoundedReplayRes] result.
+run_definedness_bounded_canonical(
+    s: EvalSession,
+    h: EvalHooks,
+    fix_id: FamilyId,
+    spec: DefinednessSpec,
+    target: ValId,
+) -> BoundedReplayRes {
+    (p0, outer_tx) = ports_begin_tx(s.ports);
+    match run_bounded_canonical_loop(s with { ports = p0 }, h, fix_id, spec, target) {
+        #brk(s1, b) -> #brk(s1 with { ports = ports_rollback_tx(s1.ports, outer_tx) }, b),
+        #ok(s1, keys) -> {
+            (p1, pushes) = ports_take_tx(s1.ports, outer_tx);
+            #ok(s1 with { ports = p1 }, keys, pushes)
+        },
+    }
+}
+
+/// Records `FixEntry` provenance for every defined key in [prov_keys].
+///
+/// ## Params
+/// - [s]: `EvalSession`.
+/// - [fix_id]: `FamilyId`.
+/// - [spec]: `DefinednessSpec`.
+/// - [prov_keys]: Array of `ValId`.
+///
+/// ## Returns
+/// `EvalSession` result.
+local record_cone_prov(
+    s: EvalSession,
+    fix_id: FamilyId,
+    spec: DefinednessSpec,
+    prov_keys: [ValId],
+) -> EvalSession = loop i {
+    initial .cs = s;
+    while i < prov_keys.len;
+    k = prov_keys[i];
+    def = session_lookup_defined_entry(cs, fix_id, k);
+    if def.valid {
+        cs' = session_record_entry_prov(
+            cs,
+            spec.step,
+            keypath_from_value(cs.store.vals, k),
+            [],
+            #fixEntry,
+            def.val,
+        );
+    };
+}.cs;
+
+/// Finalizes a resolved definedness-`fix` cone, committing ports and provenance
+/// (`finalize_definedness_cone`).
+///
+/// ## Params
+/// - [s]: `EvalSession`.
+/// - [h]: `EvalHooks`.
+/// - [fix_id]: `FamilyId`.
+/// - [spec]: `DefinednessSpec`.
+/// - [target_key]: `ValId`.
+/// - [cone_journal_mark]: `int`.
+/// - [committed_ports]: Array of `CommittedPortBatch`.
+///
+/// ## Returns
+/// `EvalBreakUnitRes` result.
+finalize_definedness_cone(
+    s: EvalSession,
+    h: EvalHooks,
+    fix_id: FamilyId,
+    spec: DefinednessSpec,
+    target_key: ValId,
+    cone_journal_mark: int,
+    committed_ports: [CommittedPortBatch],
+) -> EvalBreakUnitRes {
+    record_prov = s.provenance.active;
+    prep: BoundedReplayRes = if needs_bounded_capacity_replay(s, committed_ports) {
+        s_rb = session_rollback_cache_journal(s, cone_journal_mark);
+        d1 = if s_rb.tx_journal_depth > 0 then s_rb.tx_journal_depth - 1 else 0;
+        j1: [CacheUndo] = if d1 == 0 then [] else s_rb.cache_journal;
+        run_definedness_bounded_canonical(
+            s_rb with { tx_journal_depth = d1, cache_journal = j1 },
+            h,
+            fix_id,
+            spec,
+            target_key,
+        )
+    } else {
+        d1 = if s.tx_journal_depth > 0 then s.tx_journal_depth - 1 else 0;
+        j1: [CacheUndo] = if d1 == 0 then [] else s.cache_journal;
+        s1 = s with { tx_journal_depth = d1, cache_journal = j1 };
+        sorted = sort_port_batches(s1, committed_ports);
+
+        agg = loop i {
+            initial .ks: [ValId] = [];
+            initial .ps: [BufferedPush] = [];
+            while i < sorted.len;
+            b = sorted[i];
+            if record_prov {
+                ks*.push(b.key);
+            };
+            ps' = ps ++ b.pushes;
+        };
+        #ok(s1, agg.ks, agg.ps)
+    };
+    match prep {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, prov_keys, ordered_pushes) -> match ports_apply_committed(
+            s1.ports,
+            s1.store.vals,
+            ordered_pushes,
+            s1.atoms,
+        ) {
+            #err(e) -> #brk(s1, #err(e)),
+            #ok(va2, p2) -> {
+                s2 = session_with_va(s1, va2) with { ports = p2 };
+                #ok(if record_prov then record_cone_prov(s2, fix_id, spec, prov_keys) else s2)
+            },
+        },
+    }
+}

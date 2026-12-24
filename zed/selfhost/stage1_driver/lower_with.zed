@@ -1,0 +1,255 @@
+//! Single and nested dotted `with` field-update lowering (`a with { x = v }`, `a with { b.c = v }`)
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_steps.zed`.
+//!
+//! Pure module (`PortCaps = []`). Supports scalarized `#agg` updates, heap-boxed copy-on-write structs
+//! (`s1_box_set`), and tagged single-struct unions with zero recursion.
+
+import bytes_util.{gi, si};
+import syntax.ast.expr_ops.{FieldUpdate};
+import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_box.{
+    box_val_to_word_env,
+    coerce_and_box_word,
+    emit_rt_call,
+    lookup_struct_layout,
+    val_type_of,
+};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerVal, Machine, WithUpdsFrame};
+import stage1_driver.lower_util.{pop_val};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type, s1_union_members_env};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Result of applying a `with` update keeping [Emit] and updated [LowerVal] separated.
+local struct WithRes { em: Emit, val: LowerVal }
+
+/// Intermediate walk state for nested dotted `with` paths on heap-boxed structs.
+local struct BoxedPathWalk { cur: Emit, ptrs: [int], lens: [int], idxs: [int], leaf_ty: S1Type }
+
+/// Applies one single-segment `with` update on a scalarized [AggVal].
+local apply_with_agg(ro: LowerRo, em: Emit, ag: AggVal, fnm: Utf8String, lv: LowerVal) -> WithRes
+    | CompileErr {
+    if !ag.fields.contains(fnm) { err_check("unknown field `" ++ fnm ++ "` in `with` update") } else {
+        want_ty = if ag.field_types.contains(fnm) { ag.field_types.get(fnm) } else { #any };
+        match coerce_and_box_word(ro.mod_env, em, lv, want_ty) {
+            #err(e) -> #err(e),
+            (em2, wv) -> {
+                spos = loop k {
+                    initial .found = -1;
+                    while k < ag.slot_names.len && found < 0;
+                    if ag.slot_names[k] == fnm {
+                        found' = k;
+                    };
+                }.found;
+                sl2 = if spos >= 0 then si(ag.slots, spos, wv) else ag.slots;
+                WithRes(em: em2, val: #agg(ag with { fields = ag.fields.set(fnm, wv), slots = sl2 }))
+            },
+        }
+    }
+}
+
+/// Walks a dotted field path [path] through nested heap-boxed structs starting at `(root_ptr, root_sname)`.
+local walk_with_boxed_path(
+    ro: LowerRo,
+    em: Emit,
+    root_ptr: int,
+    root_sname: Utf8String,
+    path: [Utf8String],
+) -> BoxedPathWalk | CompileErr {
+    walk = loop k {
+        initial .cur = em;
+        initial .ptrs: [int] = [root_ptr];
+        initial .lens: [int] = [];
+        initial .idxs: [int] = [];
+        initial .cur_sn = root_sname;
+        initial .leaf_ty: S1Type = #any;
+        initial .err: CompileErr | #none = #none;
+        while k < path.len && match err { #none -> true, _ -> false };
+        fnm = path[k];
+        sl = lookup_struct_layout(ro.mod_env, cur_sn);
+        match sl.field_index.get(fnm) {
+            #notFound -> {
+                err' = err_check("unknown field `" ++ fnm ++ "` on struct `" ++ cur_sn ++ "` in `with`");
+            },
+            fpos -> {
+                ft = if fpos >= 0 && fpos < sl.field_types.len { sl.field_types[fpos] } else { #any };
+                lens' = lens.push(sl.fields.len);
+                idxs' = idxs.push(fpos);
+                if k + 1 < path.len {
+                    match ft {
+                        #struct(sub_sn) -> {
+                            p_cur = gi(ptrs, k, 0);
+                            (b1a, child_p) = irb_load_i64(cur.b, p_cur, fpos * RC_LAYOUT[#wordBytes]);
+                            b1 = irb_mark_rc(b1a, child_p, RC_KIND[#ptr]);
+                            cur' = Emit(b: b1, exts: cur.exts);
+                            ptrs' = ptrs.push(child_p);
+                            cur_sn' = sub_sn;
+                        },
+                        _ -> {
+                            err' = err_check("nested `with` segment `" ++ fnm ++ "` is not a struct");
+                        },
+                    };
+                } else {
+                    leaf_ty' = ft;
+                };
+            },
+        };
+    };
+    match walk.err {
+        #err(e) -> #err(e),
+        #none -> BoxedPathWalk(
+            cur: walk.cur,
+            ptrs: walk.ptrs,
+            lens: walk.lens,
+            idxs: walk.idxs,
+            leaf_ty: walk.leaf_ty,
+        ),
+    }
+}
+
+/// Applies a single or nested dotted `with` field update (`a.b... = lv`) on a heap-boxed struct pointer.
+local apply_with_boxed(
+    ro: LowerRo,
+    em: Emit,
+    root_ptr: int,
+    root_sname: Utf8String,
+    path: [Utf8String],
+    lv: LowerVal,
+) -> WithRes | CompileErr = match walk_with_boxed_path(ro, em, root_ptr, root_sname, path) {
+    #err(e) -> #err(e),
+    walk -> {
+        // Allow RC-detachment placeholder containers (`Map()`, `[]`) into boxed struct slots.
+        is_detach = match walk.leaf_ty { #struct(_) -> true, _ -> false }
+            && match val_type_of(lv) { #map(_, _) -> true, #array(_) -> true, _ -> false };
+        coerced = if is_detach { box_val_to_word_env(ro.mod_env, walk.cur, lv) } else {
+            coerce_and_box_word(ro.mod_env, walk.cur, lv, walk.leaf_ty)
+        };
+        match coerced {
+            #err(e) -> #err(e),
+            (em2, leaf_w) -> {
+                reb = loop step {
+                    initial .cur = em2;
+                    initial .val_w = leaf_w;
+                    while step < path.len;
+                    k = path.len - 1 - step;
+                    orig_p = gi(walk.ptrs, k, 0);
+                    nwords = gi(walk.lens, k, 1);
+                    fpos = gi(walk.idxs, k, 0);
+                    (b0, nw_v) = irb_const_i64(cur.b, nwords);
+                    (b0b, fp_v) = irb_const_i64(b0, fpos);
+                    (em_c, new_p) = emit_rt_call(
+                        ro.mod_env.fns.len,
+                        Emit(b: b0b, exts: cur.exts),
+                        "s1_box_set",
+                        [orig_p, nw_v, fp_v, val_w],
+                    );
+                    cur' = em_c;
+                    val_w' = new_p;
+                };
+                WithRes(em: reb.cur, val: #boxed(reb.val_w, #struct(root_sname)))
+            },
+        }
+    },
+};
+
+/// Completes `#withBase(upds)` by validating or unwrapping the receiver struct/record value.
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active [Machine].
+/// - [upds]: Ordered field update nodes.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_with_base(ro: LowerRo, m: Machine, upds: [FieldUpdate]) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, bv) -> {
+        base_opt: LowerVal | #none = match bv {
+            #agg(_) -> bv,
+            #boxed(_, #struct(_)) -> bv,
+            #boxed(_, #record(_, _)) -> bv,
+            #val(_, #any) -> bv,
+            #tagged(_, pv, bty) -> {
+                ms = s1_union_members_env(ro.mod_env.aliases, bty);
+                loop k {
+                    initial .found: LowerVal | #none = #none;
+                    while k < ms.len && match found { #none -> true, _ -> false };
+                    if match ms[k] { #struct(_) -> true, _ -> false } {
+                        found' = #boxed(pv, ms[k]);
+                    };
+                }.found
+            },
+            _ -> #none,
+        };
+        match base_opt {
+            #none -> err_check("`with` update requires struct or record receiver"),
+            base_val -> m with {
+                vals = vs,
+                frames = m.frames.push(#withUpds(WithUpdsFrame(updates: upds, idx: 0, base_val:))),
+            },
+        }
+    },
+};
+
+/// Completes `#withPush(wf, path)` updating either scalarized `#agg` or heap-boxed struct.
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active [Machine].
+/// - [wf]: Active [WithUpdsFrame].
+/// - [path]: Dotted update field segments.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_with_push(ro: LowerRo, m: Machine, wf: WithUpdsFrame, path: [Utf8String]) -> Machine
+    | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> {
+        em0 = Emit(b: m.st.b, exts: m.st.exts);
+        upd_res = match wf.base_val {
+            #agg(ag) -> if path.len != 1 {
+                err_lower("nested `with` on scalarized aggregate not supported")
+            } else { apply_with_agg(ro, em0, ag, path[0], lv) },
+            #boxed(ptr, #struct(sname)) -> apply_with_boxed(ro, em0, ptr, sname, path, lv),
+            #boxed(ptr, #record(fns, ftys)) -> if path.len != 1 {
+                err_lower("nested `with` on boxed record not supported")
+            } else {
+                fpos = loop k {
+                    initial .hit = -1;
+                    while k < fns.len && hit < 0;
+                    if fns[k] == path[0] {
+                        hit' = k;
+                    };
+                }.hit;
+                if fpos < 0 { err_check("unknown record field `" ++ path[0] ++ "` in `with`") } else {
+                    ft = if fpos < ftys.len then ftys[fpos] else #any;
+                    match coerce_and_box_word(ro.mod_env, em0, lv, ft) {
+                        #err(e) -> #err(e),
+                        (em1, vw) -> {
+                            (b1, nw_v) = irb_const_i64(em1.b, fns.len);
+                            (b2, fp_v) = irb_const_i64(b1, fpos);
+                            (em2, np) = emit_rt_call(
+                                ro.mod_env.fns.len,
+                                Emit(b: b2, exts: em1.exts),
+                                "s1_box_set",
+                                [ptr, nw_v, fp_v, vw],
+                            );
+                            WithRes(em: em2, val: #boxed(np, #record(fns, ftys)))
+                        },
+                    }
+                }
+            },
+            #val(v, #any) -> WithRes(em: em0, val: #val(v, #any)),
+            _ -> err_check("`with` update requires struct or record receiver"),
+        };
+        match upd_res {
+            #err(e) -> #err(e),
+            wr -> m with {
+                st = m.st with { b = wr.em.b, exts = wr.em.exts },
+                vals = vs,
+                frames = m.frames.push(#withUpds(wf with { base_val = wr.val })),
+            },
+        }
+    },
+};

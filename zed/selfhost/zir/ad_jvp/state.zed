@@ -1,0 +1,498 @@
+//! Mutable translation state, worklist items, and dual-value tables for forward-mode JVP.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/ctrl.rs (`RegionDualMode`, `RegionWorkItem`, `JvpState`, `init_state`,
+//! `region_kind_of`), factored into an acyclic leaf module imported by all node, primitive, math, and
+//! control-flow translators.
+
+import zir.ad_jvp.analyze_kink.{KinkAnalysis};
+import zir.ad_jvp.jvp_emit.{JvpBuilder, jb_latch_err, jb_new};
+import zir.ad_jvp.shared.{JVP_MATH_OP_COUNT, JvpMathOp, OptMathOp, OptZirType, jvp_math_op_idx};
+import zir.ad_jvp.types.{
+    JvpConfig,
+    JvpError,
+    JvpStats,
+    MalformedOperandErr,
+    OptTangentVal,
+    TangentVal,
+    jvp_stats_default,
+};
+import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
+import zir.facts.{ZirType};
+import zir.ir.{RegionKind, ZirModule};
+
+/// Payload for `RegionDualMode::#lambda`.
+///
+/// ## Fields
+/// - [orig_param_count]: original call parameter count (excluding captures).
+/// - [may_kink]: `true` when `#notDifferentiable` may flow through tangents.
+struct LambdaDualMode { orig_param_count: int, may_kink: bool }
+
+/// How parameters and results of a source region map onto its dual JVP region.
+///
+/// ## Variants
+/// - [#function]: top-level function body carrying `may_kink`.
+/// - [#lambda]: closure body carrying [LambdaDualMode].
+/// - [#forwarded]: `Gamma` branch or `ElseHandle` body carrying target `out_tan_tys`.
+/// - [#elseHandler]: `ElseHandle` handler arm carrying target `out_tan_tys`.
+/// - [#thetaBody]: `Theta` loop body carrying carried `out_tan_tys`.
+type RegionDualMode = #function(bool)
+    | #lambda(LambdaDualMode)
+    | #forwarded([ZirType])
+    | #elseHandler([ZirType])
+    | #thetaBody([ZirType]);
+
+/// Payload for `RegionWorkItem::#dual`.
+///
+/// ## Fields
+/// - [orig_rid]: source `RegionId`.
+/// - [jvp_rid]: target dual `RegionId`.
+/// - [mode]: structural [RegionDualMode].
+struct DualRegionJob { orig_rid: int, jvp_rid: int, mode: RegionDualMode }
+
+/// Payload for `RegionWorkItem::#verbatim`.
+///
+/// ## Fields
+/// - [orig_rid]: source `RegionId`.
+/// - [dst_rid]: destination cloned `RegionId`.
+struct VerbatimRegionJob { orig_rid: int, dst_rid: int }
+
+/// One pending region job in the strictly iterative JVP translation worklist.
+///
+/// ## Variants
+/// - [#dual]: translate a region into dual-number ZIR.
+/// - [#verbatim]: clone a primal math helper region verbatim.
+type RegionWorkItem = #dual(DualRegionJob) | #verbatim(VerbatimRegionJob);
+
+/// Translation state threaded linearly through iterative forward-mode JVP.
+///
+/// ## Fields
+/// - [src]: immutable source `ZirModule`.
+/// - [config]: active `JvpConfig`.
+/// - [builder]: latched-error `JvpBuilder`.
+/// - [func_map]: dense map `orig FuncId -> OptInt` JVP `FuncId`.
+/// - [math_primal_clones]: dense 9-slot map `JvpMathOp index -> OptInt` cloned primal `FuncId`.
+/// - [math_orig_to_clone]: dense map `orig FuncId -> OptInt` cloned primal `FuncId`.
+/// - [primal_values]: dense map `orig ValueId -> OptInt` primal `ValueId`.
+/// - [tangent_vals]: dense map `orig ValueId -> OptTangentVal`.
+/// - [tangent_types]: dense map `orig ValueId -> OptZirType`.
+/// - [clone_values]: dense map `orig ValueId -> OptInt` verbatim-cloned `ValueId`.
+/// - [region_may_kink]: per-region kink bitmap from `KinkAnalysis`.
+/// - [func_may_kink]: per-function output kink bitmap.
+/// - [func_in_kink]: per-function input kink bitmap.
+/// - [slice_has_kinks]: `true` when any kink site exists in the target slice.
+/// - [worklist]: iterative region translation stack.
+/// - [stats]: accumulated `JvpStats`.
+struct JvpState {
+    src: ZirModule,
+    config: JvpConfig,
+    builder: JvpBuilder,
+    func_map: [OptInt],
+    math_primal_clones: [OptInt],
+    math_orig_to_clone: [OptInt],
+    primal_values: [OptInt],
+    tangent_vals: [OptTangentVal],
+    tangent_types: [OptZirType],
+    clone_values: [OptInt],
+    region_may_kink: [bool],
+    func_may_kink: [bool],
+    func_in_kink: [bool],
+    slice_has_kinks: bool,
+    worklist: [RegionWorkItem],
+    stats: JvpStats,
+}
+
+/// Result bundle pairing updated [JvpState] with emitted `(primal, tan, tan_ty)`.
+///
+/// ## Fields
+/// - [st]: updated [JvpState].
+/// - [primal]: emitted primal `ValueId`.
+/// - [tan]: emitted `TangentVal`.
+/// - [tan_ty]: static tangent `ZirType`.
+struct DualOut { st: JvpState, primal: int, tan: TangentVal, tan_ty: ZirType }
+
+/// Fallible result returning [DualOut] or a typed `JvpError`.
+///
+/// ## Variants
+/// - [#ok]: emitted [DualOut].
+/// - [#err]: typed `JvpError`.
+type DualRes = #ok(DualOut) | #err(JvpError);
+
+/// Fallible result returning an updated [JvpState] or a typed `JvpError`.
+///
+/// ## Variants
+/// - [#ok]: updated [JvpState].
+/// - [#err]: typed `JvpError`.
+type StateRes = #ok(JvpState) | #err(JvpError);
+
+/// Fallible result returning `(JvpState, ValueId)` or a typed `JvpError`.
+///
+/// ## Variants
+/// - [#ok]: pair `(state, value_id)`.
+/// - [#err]: typed `JvpError`.
+type StateValRes = #ok((JvpState, int)) | #err(JvpError);
+
+/// Fallible result returning `(JvpState, [ValueId])` or a typed `JvpError`.
+///
+/// ## Variants
+/// - [#ok]: pair `(state, value_ids)`.
+/// - [#err]: typed `JvpError`.
+type StateValsRes = #ok((JvpState, [int])) | #err(JvpError);
+
+/// Allocates a dense `[OptTangentVal]` array of length [len] filled with `#none`.
+///
+/// ## Params
+/// - [len]: array length.
+///
+/// ## Returns
+/// Dense `[OptTangentVal]` filled with `#none`.
+local fill_none_tan(len: int) -> [OptTangentVal] = for _ in 0..<len { #none };
+
+/// Allocates a dense `[OptZirType]` array of length [len] filled with `#none`.
+///
+/// ## Params
+/// - [len]: array length.
+///
+/// ## Returns
+/// Dense `[OptZirType]` filled with `#none`.
+local fill_none_ty(len: int) -> [OptZirType] = for _ in 0..<len { #none };
+
+/// Linearly updates index [idx] in [arr] to [val] (`RC=1` safe without self-fallback).
+///
+/// ## Params
+/// - [arr]: array consumed linearly.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `OptTangentVal`.
+///
+/// ## Returns
+/// Updated `[OptTangentVal]`.
+local set_opt_tan(arr: [OptTangentVal], idx: int, val: OptTangentVal) -> [OptTangentVal] = if idx >= 0
+    && idx < arr.len { arr.set(idx, val) } else { arr };
+
+/// Linearly updates index [idx] in [arr] to [val] (`RC=1` safe without self-fallback).
+///
+/// ## Params
+/// - [arr]: array consumed linearly.
+/// - [idx]: zero-based index.
+/// - [val]: replacement `OptZirType`.
+///
+/// ## Returns
+/// Updated `[OptZirType]`.
+local set_opt_ty(arr: [OptZirType], idx: int, val: OptZirType) -> [OptZirType] = if idx >= 0
+    && idx < arr.len { arr.set(idx, val) } else { arr };
+
+/// Initializes a fresh [JvpState] sized to [src] with pre-pass [kinks].
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/ctrl.rs::init_state` 1-to-1.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [config]: active `JvpConfig`.
+/// - [kinks]: pre-computed `KinkAnalysis`.
+///
+/// ## Returns
+/// Initialized [JvpState].
+jvp_state_init(src: ZirModule, config: JvpConfig, kinks: KinkAnalysis) -> JvpState = JvpState(
+    src:,
+    config:,
+    builder: jb_new(),
+    func_map: fill_opt_ints(src.funcs.len),
+    math_primal_clones: fill_opt_ints(JVP_MATH_OP_COUNT),
+    math_orig_to_clone: fill_opt_ints(src.funcs.len),
+    primal_values: fill_opt_ints(src.values.len),
+    tangent_vals: fill_none_tan(src.values.len),
+    tangent_types: fill_none_ty(src.values.len),
+    clone_values: fill_opt_ints(src.values.len),
+    region_may_kink: kinks.region_may_kink,
+    func_may_kink: kinks.func_may_kink,
+    func_in_kink: kinks.func_in_kink,
+    slice_has_kinks: kinks.slice_has_kinks,
+    worklist: [],
+    stats: jvp_stats_default(),
+);
+
+/// Looks up the dual `(primal, tan, tan_ty)` recorded for source `ValueId` [orig].
+///
+/// Mirrors `JvpState::lookup_dual`, defaulting unmapped values to `(0, #unit, #unit)`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// Triple `(primal_vid, tangent_val, tangent_type)`.
+jvp_lookup_dual(st: JvpState, orig: int) -> (int, TangentVal, ZirType) {
+    p = if orig >= 0 && orig < st.primal_values.len {
+        match st.primal_values[orig] { #none -> 0, #some(v) -> v }
+    } else { 0 };
+    t = if orig >= 0 && orig < st.tangent_vals.len {
+        match st.tangent_vals[orig] { #none -> #unit, #some(tv) -> tv }
+    } else { #unit };
+    tty = if orig >= 0 && orig < st.tangent_types.len {
+        match st.tangent_types[orig] { #none -> #unit, #some(ty) -> ty }
+    } else { #unit };
+    (p, t, tty)
+}
+
+/// Latches `#malformedOperand` on `st.builder` when source `ValueId` [orig] has no primal mapping.
+///
+/// Mirrors the fail-closed guard in `crates/zed-zir/src/ad_jvp/ctrl.rs::lookup_dual`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId` being read.
+/// - [site]: blaming source `NodeId` (`0` for region results).
+///
+/// ## Returns
+/// Updated [JvpState] with `#malformedOperand` latched on unmapped [orig].
+jvp_check_mapped_val(st: JvpState, orig: int, site: int) -> JvpState = match st.primal_values[orig] {
+    #some(_) -> st,
+    (#none | #outOfBounds) -> {
+        (st1, jb0) = jvp_take_builder(st);
+        st1 with {
+            builder = jb_latch_err(
+                jb0,
+                #malformedOperand(MalformedOperandErr(node: site, reason: "unmapped source value in JVP")),
+            ),
+        }
+    },
+};
+
+/// Latches `#malformedOperand` on `st.builder` for the first unmapped source `ValueId` in [vals].
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [vals]: source `ValueId`s read by node [site].
+/// - [site]: blaming source `NodeId` (`0` for region results).
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_check_mapped_vals(st: JvpState, vals: [int], site: int) -> JvpState = vals.foldl(
+    st,
+    (cur, v) -> jvp_check_mapped_val(cur, v, site),
+);
+
+/// Detaches `st.builder` with a fresh placeholder so callers mutate the builder at `RC=1`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+///
+/// ## Returns
+/// Pair `(detached_state, builder)`.
+jvp_take_builder(st: JvpState) -> (JvpState, JvpBuilder) {
+    jb = st.builder;
+    (st with { builder = jb_new() }, jb)
+}
+
+/// Pushes [item] onto `st.worklist` linearly (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [item]: pending [RegionWorkItem].
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_push_work(st: JvpState, item: RegionWorkItem) -> JvpState {
+    wl = st.worklist;
+    empty_w: [RegionWorkItem] = [];
+    st1 = st with { worklist = empty_w };
+    st1 with { worklist = wl.push(item) }
+}
+
+/// Pops the top [RegionWorkItem] off `st.worklist` linearly (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+///
+/// ## Returns
+/// Pair `(updated_state, #some(item) | #none)`.
+jvp_pop_work(st: JvpState) -> (JvpState, #none | #some(RegionWorkItem)) {
+    wl = st.worklist;
+    empty_w: [RegionWorkItem] = [];
+    st1 = st with { worklist = empty_w };
+    match wl.pop() { #empty -> (st1, #none), (rest, item) -> (st1 with { worklist = rest }, #some(item)) }
+}
+
+/// Records `orig_fid -> jvp_fid` in `st.func_map` linearly (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_fid]: source `FuncId`.
+/// - [jvp_fid]: emitted JVP `FuncId`.
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_set_func_map(st: JvpState, orig_fid: int, jvp_fid: int) -> JvpState {
+    fm = st.func_map;
+    empty_i: [OptInt] = [];
+    st1 = st with { func_map = empty_i };
+    st1 with { func_map = set_opt_int(fm, orig_fid, #some(jvp_fid)) }
+}
+
+/// Records a predeclared primal math helper clone linearly (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig_fid]: source `FuncId`.
+/// - [opt_op]: optional catalog `OptMathOp`.
+/// - [clone_fid]: emitted cloned `FuncId`.
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_set_math_clone(st: JvpState, orig_fid: int, opt_op: OptMathOp, clone_fid: int) -> JvpState {
+    clones0 = st.math_primal_clones;
+    map0 = st.math_orig_to_clone;
+    empty_i: [OptInt] = [];
+    st1 = st with { math_primal_clones = empty_i, math_orig_to_clone = empty_i };
+    clones1 = match opt_op {
+        #none -> clones0,
+        #some(op) -> set_opt_int(clones0, jvp_math_op_idx(op), #some(clone_fid)),
+    };
+    st1 with {
+        math_primal_clones = clones1,
+        math_orig_to_clone = set_opt_int(map0, orig_fid, #some(clone_fid)),
+    }
+}
+
+/// Records the dual `(primal, tan, tan_ty)` mapping for source `ValueId` [orig] (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId`.
+/// - [primal]: emitted primal `ValueId`.
+/// - [tan]: emitted `TangentVal`.
+/// - [tan_ty]: static tangent `ZirType`.
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_record_dual(st: JvpState, orig: int, primal: int, tan: TangentVal, tan_ty: ZirType) -> JvpState {
+    pv = st.primal_values;
+    tv = st.tangent_vals;
+    tt = st.tangent_types;
+    empty_i: [OptInt] = [];
+    empty_t: [OptTangentVal] = [];
+    empty_y: [OptZirType] = [];
+    st1 = st with { primal_values = empty_i, tangent_vals = empty_t, tangent_types = empty_y };
+    st1 with {
+        primal_values = set_opt_int(pv, orig, #some(primal)),
+        tangent_vals = set_opt_tan(tv, orig, #some(tan)),
+        tangent_types = set_opt_ty(tt, orig, #some(tan_ty)),
+    }
+}
+
+/// Records a verbatim-cloned value mapping `orig -> dst` inside `st.clone_values` (`RC=1` swap-out).
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId`.
+/// - [dst]: cloned `ValueId`.
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_record_clone_val(st: JvpState, orig: int, dst: int) -> JvpState {
+    cv = st.clone_values;
+    empty_i: [OptInt] = [];
+    st1 = st with { clone_values = empty_i };
+    st1 with { clone_values = set_opt_int(cv, orig, #some(dst)) }
+}
+
+/// Looks up the verbatim-cloned `ValueId` for [orig], returning `#none` if absent.
+jvp_lookup_clone_val_opt(st: JvpState, orig: int) -> OptInt = if orig >= 0 && orig < st.clone_values.len {
+    st.clone_values[orig]
+} else { #none };
+
+/// Looks up the verbatim-cloned `ValueId` for [orig], defaulting to `0` if absent.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [orig]: source `ValueId`.
+///
+/// ## Returns
+/// Cloned `ValueId` or `0`.
+jvp_lookup_clone_val(st: JvpState, orig: int) -> int = match jvp_lookup_clone_val_opt(st, orig) {
+    #none -> 0,
+    #some(v) -> v,
+};
+
+/// Looks up the cloned primal `FuncId` registered for elementary math [op].
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [op]: elementary `JvpMathOp`.
+///
+/// ## Returns
+/// `#some(clone_fid)` when registered, or `#none`.
+jvp_lookup_primal_math_func(st: JvpState, op: JvpMathOp) -> OptInt {
+    idx = jvp_math_op_idx(op);
+    if idx >= 0 && idx < st.math_primal_clones.len { st.math_primal_clones[idx] } else { #none }
+}
+
+/// Returns `true` iff source region [rid] may produce or receive a kink atom.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [rid]: source `RegionId`.
+///
+/// ## Returns
+/// Boolean kink flag for [rid].
+jvp_is_region_kinky(st: JvpState, rid: int) -> bool = if rid >= 0 && rid < st.region_may_kink.len {
+    st.region_may_kink[rid]
+} else { false };
+
+/// Returns `true` iff source function [fid] output tangent may carry a kink atom.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [fid]: source `FuncId`.
+///
+/// ## Returns
+/// Boolean output kink flag for [fid].
+jvp_is_func_kinky(st: JvpState, fid: int) -> bool = if fid >= 0 && fid < st.func_may_kink.len {
+    st.func_may_kink[fid]
+} else { false };
+
+/// Returns `true` iff source function [fid] input tangents may carry a kink atom.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+/// - [fid]: source `FuncId`.
+///
+/// ## Returns
+/// Boolean input kink flag for [fid].
+jvp_is_func_in_kinky(st: JvpState, fid: int) -> bool = if fid >= 0 && fid < st.func_in_kink.len {
+    st.func_in_kink[fid]
+} else { false };
+
+/// Increments `st.stats.zero_tangents_elided` by `1`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_inc_zero_elided(st: JvpState) -> JvpState = st with {
+    stats = st.stats with { zero_tangents_elided = st.stats.zero_tangents_elided + 1 },
+};
+
+/// Increments `st.stats.kinks_guarded` by `1`.
+///
+/// ## Params
+/// - [st]: active [JvpState].
+///
+/// ## Returns
+/// Updated [JvpState].
+jvp_inc_kinks_guarded(st: JvpState) -> JvpState = st with {
+    stats = st.stats with { kinks_guarded = st.stats.kinks_guarded + 1 },
+};
+
+/// Returns the `RegionKind` of [rid] in [src], defaulting to `#function` if out of bounds.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [rid]: target `RegionId`.
+///
+/// ## Returns
+/// Structural `RegionKind`.
+jvp_region_kind_of(src: ZirModule, rid: int) -> RegionKind = match src.regions[rid] {
+    #outOfBounds -> #function,
+    reg -> reg.kind,
+};

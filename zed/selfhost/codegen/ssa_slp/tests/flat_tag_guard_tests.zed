@@ -1,0 +1,412 @@
+//! Unit tests and fail-closed negative controls for REPORT.md P0 #1 in `codegen.ssa_slp.{mem,mem_prov,plan}`:
+//! guarding `elide_bounds` 128-bit SIMD vector loads against `ObjTag::PVecRoot` (`eff_len == 0`) promotion.
+
+import codegen.proof_fold.{NodeOptInfo, node_opt_info_default, opt_stats_zero};
+import codegen.proof_opts.{ModuleOptPlan};
+import codegen.s3_core.abi.{ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrSig,
+    ir_append_entry_params,
+    ir_create_block,
+    ir_func_new,
+    ir_switch_to_block,
+};
+import codegen.ssa_flat_licm.{flat_licm_eff_len_of, flat_tag_may_promote_to_pvec};
+import codegen.ssa_slp.mem.{
+    SlpVecLoadGuardPlan,
+    SlpVecLoadSpec,
+    emit_slp_vec_load_ir,
+    slp_plan_vec_load_guards,
+    slp_plan_vec_store_guards,
+    slp_vec_load_admits_runtime,
+    slp_vec_load_guard_plan_sound,
+};
+import codegen.ssa_slp.mem_prov.{collect_slp_flat_load_cands, slp_arr_proven_flat_tag};
+import codegen.ssa_slp.plan.{slp_can_fuse_flat_load_unchecked, slp_flat_mem_pair_needs_tag_guard};
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_pvec_root};
+import span.types.{span_synthetic};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{NodeKind, id_span_new};
+import zir.rc_model.{NodeRcOps, module_rc_plan_empty, node_rc_ops_empty};
+
+/// Creates a seeded `IrFunc` with 6 `#i64` entry params (`0..5`) ready for instruction emission.
+local mk_ir_func6() -> IrFunc {
+    sig = IrSig(params: [#i64, #i64, #i64, #i64, #i64, #i64], returns: [#i64]);
+    f0 = ir_func_new("p0_slp_guard_fn", sig);
+    (f1, entry) = ir_create_block(f0);
+    f2 = ir_switch_to_block(f1, entry);
+    (f3, _ps) = ir_append_entry_params(f2, entry);
+    f3
+}
+
+/// Counts instructions in [f] matching `(op, imm, sym)` (`-999` / `"*"` wildcards).
+local count_insts(f: IrFunc, op: Utf8String, imm: int, sym: Utf8String) -> int = loop bi {
+    initial .cnt = 0;
+    while bi < f.blocks.len;
+    blk = f.blocks[bi];
+    cnt' = loop ii {
+        initial .c = cnt;
+        while ii < blk.insts.len;
+        ins = blk.insts[ii];
+        if ins.op == op && (imm == -999 || ins.imm == imm) && (sym == "*" || ins.sym == sym) {
+            c' = c + 1;
+        };
+    }.c;
+}.cnt;
+
+/// Returns the linearized instruction sequence index of the first matching `(op, imm, sym)`, or `-1`.
+local first_inst_pos(f: IrFunc, op: Utf8String, imm: int, sym: Utf8String) -> int {
+    res = loop bi {
+        initial .seq = 0;
+        initial .hit = -1;
+        while bi < f.blocks.len && hit < 0;
+        blk = f.blocks[bi];
+        st = loop ii {
+            initial .s = seq;
+            initial .h = hit;
+            while ii < blk.insts.len && h < 0;
+            ins = blk.insts[ii];
+            if ins.op == op && (imm == -999 || ins.imm == imm) && (sym == "*" || ins.sym == sym) {
+                h' = s;
+            };
+            s' = s + 1;
+        };
+        seq' = st.s;
+        hit' = st.h;
+    };
+    res.hit
+}
+
+/// Appends a pure `ValueDef` + typed `EdgeFact` into [m] and returns `(updated, vid)`.
+local add_val(m: ZirModule, reg: int, origin: #regionParam(int, int) | #nodeOutput(int, int)) -> (
+    ZirModule,
+    int,
+) {
+    vid = m.values.len;
+    (
+        m with {
+            values = m.values.push(ValueDef(region: reg, origin:, name: #none)),
+            edge_facts = m.edge_facts.push(edge_fact_typed(#f64)),
+        },
+        vid,
+    )
+}
+
+/// Appends a `Node` with [ins] and [outs] into [m] and returns `(updated, nid)`.
+local add_node(m: ZirModule, reg: int, kind: NodeKind, ins: [int], outs: [int]) -> (ZirModule, int) {
+    in_start = m.value_pool.len;
+    vp1 = loop i {
+        initial .p = m.value_pool;
+        while i < ins.len;
+        p' = p.push(ins[i]);
+    }.p;
+    out_start = vp1.len;
+    vp2 = loop i {
+        initial .p = vp1;
+        while i < outs.len;
+        p' = p.push(outs[i]);
+    }.p;
+    nid = m.nodes.len;
+    nd = Node(
+        region: reg,
+        kind:,
+        inputs: id_span_new(in_start, ins.len),
+        outputs: id_span_new(out_start, outs.len),
+    );
+    (
+        m with {
+            value_pool = vp2,
+            nodes = m.nodes.push(nd),
+            node_spans = m.node_spans.push(span_synthetic()),
+        },
+        nid,
+    )
+}
+
+/// Bounds-safe `[ValRepr]` setter for test fixtures.
+local set_repr(xs: [ValRepr], i: int, v: ValRepr) -> [ValRepr] = if i >= 0 && i < xs.len {
+    xs.set(i, v)
+} else { xs };
+
+/// Builds a uniform `[ValRepr]` vector of length [n].
+local fill_reprs(n: int, r: ValRepr) -> [ValRepr] = loop i {
+    initial .out: [ValRepr] = [];
+    while i < n;
+    out' = out.push(r);
+}.out;
+
+/// Builds a uniform `[NodeOptInfo]` vector of length [n].
+local fill_nopts(n: int, info: NodeOptInfo) -> [NodeOptInfo] = loop i {
+    initial .out: [NodeOptInfo] = [];
+    while i < n;
+    out' = out.push(info);
+}.out;
+
+/// Builds a ZIR fixture with a 48-element `FlatF64` `#arrayMake`, optional `#arraySet`, and two consecutive
+/// `ArrayGet` loads (`0, 1`) with `elide_bounds = true`.
+local build_48_elem_fixture(with_set: bool, extra_base_use: bool, heterog_val: bool) -> (
+    ZirModule,
+    ModuleOptPlan,
+    [int],
+    int,
+    int,
+) {
+    m0 = zir_module_new() with { consts = [#int(0), #int(1)] };
+    ps = loop i {
+        initial .mm = m0;
+        initial .ids: [int] = [];
+        while i < 48;
+        (mm2, vid) = add_val(mm, 0, #regionParam(0, i));
+        mm' = mm2;
+        ids' = ids.push(vid);
+    };
+    (m1, v_box) = add_val(ps.mm, 0, #regionParam(0, 48));
+    (m2, v_c0) = add_val(m1, 0, #nodeOutput(0, 0));
+    (m3, v_c1) = add_val(m2, 0, #nodeOutput(1, 0));
+    (m4, v_arr0) = add_val(m3, 0, #nodeOutput(2, 0));
+    (m5, n_c0) = add_node(m4, 0, #constVal(0), [], [v_c0]);
+    (m6, n_c1) = add_node(m5, 0, #constVal(1), [], [v_c1]);
+    (m7, n_mk) = add_node(m6, 0, #prim(#arrayMake), ps.ids, [v_arr0]);
+    base_ord: [int] = [n_c0, n_c1, n_mk];
+    (m8, arr_use, ord0) = if with_set {
+        set_nid = m7.nodes.len;
+        (ma, v_arr1) = add_val(m7, 0, #nodeOutput(set_nid, 0));
+        w_val = if heterog_val then v_box else ps.ids[0] else #outOfBounds -> @sentinel 0;
+        (mb, n_set) = add_node(ma, 0, #prim(#arraySet), [v_arr0, v_c0, w_val], [v_arr1]);
+        (mb, v_arr1, base_ord.push(n_set))
+    } else { (m7, v_arr0, base_ord) };
+    g0_nid = m8.nodes.len;
+    (m9, v_g0) = add_val(m8, 0, #nodeOutput(g0_nid, 0));
+    (m10, n_g0) = add_node(m9, 0, #prim(#arrayGet), [arr_use, v_c0], [v_g0]);
+    g1_nid = m10.nodes.len;
+    (m11, v_g1) = add_val(m10, 0, #nodeOutput(g1_nid, 0));
+    (m12, n_g1) = add_node(m11, 0, #prim(#arrayGet), [arr_use, v_c1], [v_g1]);
+    ord = ord0.push(n_g0).push(n_g1);
+    res_vids: [int] = if extra_base_use then [v_arr0, v_g0, v_g1] else [v_g0, v_g1];
+    reg = Region(kind: #function, params: ps.ids.push(v_box), nodes: ord, results: res_vids);
+    zir = m12 with { regions = [reg] };
+    r0 = fill_reprs(zir.values.len, #unboxedF64);
+    r1 = set_repr(
+        set_repr(set_repr(set_repr(r0, v_box, #boxedWord), v_c0, #unboxedI64), v_c1, #unboxedI64),
+        v_arr0,
+        #boxedWord,
+    );
+    r2 = set_repr(r1, arr_use, #boxedWord);
+    el_opt = node_opt_info_default() with { elide_bounds = true };
+    opt = ModuleOptPlan(
+        enabled: true,
+        val_reprs: r2,
+        node_opts: fill_nopts(zir.nodes.len, el_opt),
+        stats: opt_stats_zero(),
+        region_calls: [false],
+    );
+    (zir, opt, ord, v_arr0, arr_use)
+}
+
+/// Proves a 48-element array with `elide_bounds == true` and `proven_flat_tag == false` MUST require and emit
+/// an `eff_len != 0` (hoisted) or `ObjTag::FlatF64`/`FlatI64` (unhoisted) guard strictly BEFORE 128-bit
+/// vector load emission, and proves forged unguarded plans fail closed.
+test_48_elem_unproven_requires_eff_len_and_flat_tag_guards() -> bool {
+    hoisted_f64 = SlpVecLoadSpec(
+        carrier: #f64x2,
+        is_cryptosafe: false,
+        has_hoisted_licm: true,
+        has_hoisted_header: false,
+        has_fast_idx: true,
+        elide_bounds: true,
+        proven_flat_tag: false,
+    );
+    p_h = slp_plan_vec_load_guards(hoisted_f64);
+    // Negative controls: forged P0 #1 buggy plans MUST be rejected by soundness verifier!
+    forged_unchecked = SlpVecLoadGuardPlan(
+        legal: true,
+        allow_unchecked_direct: true,
+        need_heap_guard: false,
+        need_flat_tag_guard: false,
+        need_eff_len_nonzero_guard: false,
+        need_bounds_guard: false,
+    );
+    forged_unguarded = forged_unchecked with { allow_unchecked_direct = false };
+    sound_ok = p_h.legal
+        && !p_h.allow_unchecked_direct
+        && p_h.need_eff_len_nonzero_guard
+        && !p_h.need_bounds_guard
+        && slp_vec_load_guard_plan_sound(hoisted_f64, p_h)
+        && !slp_vec_load_guard_plan_sound(hoisted_f64, forged_unchecked)
+        && !slp_vec_load_guard_plan_sound(hoisted_f64, forged_unguarded);
+    f0 = mk_ir_func6();
+    ir_h_ok = match emit_slp_vec_load_ir(f0, hoisted_f64, 0, 1, 2, 3) {
+        #none -> false,
+        #some((fh, _)) -> {
+            pos_ne = first_inst_pos(fh, "icmp_imm", 0, "ne");
+            pos_br = first_inst_pos(fh, "brif", -999, "slow");
+            pos_ld = first_inst_pos(fh, "load", 24, "*");
+            fh.blocks.len >= 4
+                && pos_ne >= 0
+                && pos_br > pos_ne
+                && pos_ld > pos_br
+                && count_insts(fh, "icmp_imm", 0, "ne") == 1
+                && count_insts(fh, "load", 24, "*") == 1
+        },
+    };
+    unhoisted_f64 = hoisted_f64 with { has_hoisted_licm = false };
+    unhoisted_i64 = unhoisted_f64 with { carrier = #i64x2 };
+    p_uf = slp_plan_vec_load_guards(unhoisted_f64);
+    ir_u_ok = p_uf.need_heap_guard
+        && p_uf.need_flat_tag_guard
+        && !p_uf.allow_unchecked_direct
+        && slp_vec_load_guard_plan_sound(unhoisted_f64, p_uf)
+        && match emit_slp_vec_load_ir(f0, unhoisted_f64, 0, 1, 2, 3) {
+            #none -> false,
+            #some((fu, _)) -> {
+                pos_tag = first_inst_pos(fu, "icmp_imm", obj_tag_flat_f64(), "eq");
+                pos_ld = first_inst_pos(fu, "load", 24, "*");
+                count_insts(fu, "uload8", 8, "*") == 1
+                    && pos_tag >= 0
+                    && pos_ld > pos_tag
+                    && count_insts(fu, "brif", -999, "slow") == 2
+            },
+        }
+        && match emit_slp_vec_load_ir(f0, unhoisted_i64, 0, 1, 2, 3) {
+            #none -> false,
+            #some((fi, _)) -> count_insts(fi, "icmp_imm", obj_tag_flat_i64(), "eq") == 1,
+        };
+    plan_gate_ok = slp_flat_mem_pair_needs_tag_guard(true, false)
+        && !slp_can_fuse_flat_load_unchecked(#f64x2, false, true, 0, 1, true, false)
+        && match emit_slp_vec_load_ir(f0, hoisted_f64 with { is_cryptosafe = true }, 0, 1, 2, 3) {
+            #none -> true,
+            #some(_) -> false,
+        };
+    st_plan = slp_plan_vec_store_guards(#f64x2, false, true, false);
+    st_ok = st_plan.legal
+        && st_plan.need_heap_guard
+        && st_plan.need_rc_unique_guard
+        && st_plan.need_flat_tag_guard
+        && !st_plan.need_bounds_guard
+        && !slp_plan_vec_store_guards(#f64x2, true, true, true).legal;
+    sound_ok && ir_h_ok && ir_u_ok && plan_gate_ok && st_ok
+}
+
+/// Proves a `PVecRoot`-promoted (`eff_len == 0`) 48-element array from `RC > 1` `.set()` is rejected / falls
+/// back to slow path even when bounds are statically proven (`elide_bounds == true`), plus fail-closed
+/// provenance negative controls.
+test_pvec_root_promoted_48_elem_rejected_despite_elide_bounds() -> bool {
+    (zir, opt, ord, v_arr0, arr_use) = build_48_elem_fixture(true, false, false);
+    rc_dup = module_rc_plan_empty() with {
+        node_ops = [
+            node_rc_ops_empty(),
+            node_rc_ops_empty(),
+            NodeRcOps(pre: [], post: [#dup(v_arr0)], input_modes: []),
+        ],
+        node_ops_present = [false, false, true],
+    };
+    cands = collect_slp_flat_load_cands(zir, opt, rc_dup, ord, #none, false, []);
+    cand_ok = cands.len == 1
+        && cands[0].elide_bounds
+        && !cands[0].proven_flat_tag
+        && !slp_arr_proven_flat_tag(zir, opt, rc_dup, arr_use, #f64x2);
+    eff_pvec = flat_licm_eff_len_of(true, obj_tag_pvec_root(), obj_tag_flat_f64(), 48);
+    eff_flat = flat_licm_eff_len_of(true, obj_tag_flat_f64(), obj_tag_flat_f64(), 48);
+    spec_h = SlpVecLoadSpec(
+        carrier: #f64x2,
+        is_cryptosafe: false,
+        has_hoisted_licm: true,
+        has_hoisted_header: false,
+        has_fast_idx: true,
+        elide_bounds: true,
+        proven_flat_tag: false,
+    );
+    spec_u = spec_h with { has_hoisted_licm = false };
+    rt_ok = flat_tag_may_promote_to_pvec(48, true, true, true)
+        && eff_pvec == 0
+        && eff_flat == 48
+        && !slp_vec_load_admits_runtime(spec_h, true, obj_tag_pvec_root(), eff_pvec, 48, 0)
+        && !slp_vec_load_admits_runtime(spec_u, true, obj_tag_pvec_root(), eff_pvec, 48, 0)
+        && slp_vec_load_admits_runtime(spec_h, true, obj_tag_flat_f64(), eff_flat, 48, 0)
+        && slp_vec_load_admits_runtime(spec_u, true, obj_tag_flat_f64(), eff_flat, 48, 0);
+    // Negative controls: shared multi-use without #dup, heterogeneous write, regionParam, empty #arrayMake,
+    // and cross-region captured #arraySet (loop-body mutation of outer flat array -> fail-closed!)
+    (z_sh, o_sh, _, _, a_sh) = build_48_elem_fixture(true, true, false);
+    (z_ht, o_ht, _, _, a_ht) = build_48_elem_fixture(true, false, true);
+    m_emp0 = zir_module_new();
+    (m_emp1, v_emp) = add_val(m_emp0, 0, #nodeOutput(0, 0));
+    (m_emp2, _) = add_node(m_emp1, 0, #prim(#arrayMake), [], [v_emp]);
+    o_emp = ModuleOptPlan(
+        enabled: true,
+        val_reprs: [#boxedWord],
+        node_opts: [node_opt_info_default()],
+        stats: opt_stats_zero(),
+        region_calls: [],
+    );
+    m_xr0 = zir_module_new();
+    (m_xr1, xr_el) = add_val(m_xr0, 0, #regionParam(0, 0));
+    (m_xr2, xr_ix) = add_val(m_xr1, 0, #regionParam(0, 1));
+    (m_xr3, xr_a0) = add_val(m_xr2, 0, #nodeOutput(0, 0));
+    (m_xr4, xr_a1) = add_val(m_xr3, 1, #nodeOutput(1, 0));
+    (m_xr5, _) = add_node(m_xr4, 0, #prim(#arrayMake), [xr_el, xr_el], [xr_a0]);
+    (m_xr6, _) = add_node(m_xr5, 1, #prim(#arraySet), [xr_a0, xr_ix, xr_el], [xr_a1]);
+    o_xr = ModuleOptPlan(
+        enabled: true,
+        val_reprs: [#unboxedF64, #unboxedI64, #boxedWord, #boxedWord],
+        node_opts: [node_opt_info_default(), node_opt_info_default()],
+        stats: opt_stats_zero(),
+        region_calls: [],
+    );
+    neg_ok = !slp_arr_proven_flat_tag(z_sh, o_sh, module_rc_plan_empty(), a_sh, #f64x2)
+        && !slp_arr_proven_flat_tag(z_ht, o_ht, module_rc_plan_empty(), a_ht, #f64x2)
+        && !slp_arr_proven_flat_tag(zir, opt, module_rc_plan_empty(), 0, #f64x2)
+        && !slp_arr_proven_flat_tag(m_emp2, o_emp, module_rc_plan_empty(), v_emp, #f64x2)
+        && !slp_arr_proven_flat_tag(m_xr6, o_xr, module_rc_plan_empty(), xr_a1, #f64x2);
+    cand_ok && rt_ok && neg_ok
+}
+
+/// Proves a statically proven 48-element `FlatF64` (direct `#arrayMake` or unique `RC == 1` homogeneous
+/// `#arraySet` with zero `#dup` and single use) has `proven_flat_tag == true` and fuses cleanly.
+test_proven_flat_f64_48_elem_fuses_cleanly() -> bool {
+    (z_dir, o_dir, ord_dir, _, arr_dir) = build_48_elem_fixture(false, false, false);
+    (z_u1, o_u1, ord_u1, _, arr_u1) = build_48_elem_fixture(true, false, false);
+    rc_emp = module_rc_plan_empty();
+    c_dir = collect_slp_flat_load_cands(z_dir, o_dir, rc_emp, ord_dir, #none, false, []);
+    c_u1 = collect_slp_flat_load_cands(z_u1, o_u1, rc_emp, ord_u1, #none, false, []);
+    cands_ok = !flat_tag_may_promote_to_pvec(48, false, true, true)
+        && !flat_tag_may_promote_to_pvec(48, true, false, true)
+        && slp_arr_proven_flat_tag(z_dir, o_dir, rc_emp, arr_dir, #f64x2)
+        && slp_arr_proven_flat_tag(z_u1, o_u1, rc_emp, arr_u1, #f64x2)
+        && c_dir.len == 1
+        && c_dir[0].elide_bounds
+        && c_dir[0].proven_flat_tag
+        && c_u1.len == 1
+        && c_u1[0].elide_bounds
+        && c_u1[0].proven_flat_tag;
+    spec_ok = SlpVecLoadSpec(
+        carrier: #f64x2,
+        is_cryptosafe: false,
+        has_hoisted_licm: true,
+        has_hoisted_header: false,
+        has_fast_idx: true,
+        elide_bounds: true,
+        proven_flat_tag: true,
+    );
+    plan = slp_plan_vec_load_guards(spec_ok);
+    f0 = mk_ir_func6();
+    ir_ok = plan.legal
+        && plan.allow_unchecked_direct
+        && !plan.need_eff_len_nonzero_guard
+        && !plan.need_flat_tag_guard
+        && !plan.need_bounds_guard
+        && slp_vec_load_guard_plan_sound(spec_ok, plan)
+        && slp_can_fuse_flat_load_unchecked(#f64x2, false, true, 0, 1, true, true)
+        && !slp_flat_mem_pair_needs_tag_guard(true, true)
+        && slp_vec_load_admits_runtime(spec_ok, true, obj_tag_flat_f64(), 48, 48, 0)
+        && match emit_slp_vec_load_ir(f0, spec_ok, 0, 1, 2, 3) {
+            #none -> false,
+            #some((fp, _)) -> fp.blocks.len == 1
+                && count_insts(fp, "brif", -999, "*") == 0
+                && count_insts(fp, "uload8", -999, "*") == 0
+                && count_insts(fp, "icmp_imm", -999, "*") == 0
+                && count_insts(fp, "load", 24, "*") == 1,
+        };
+    cands_ok && ir_ok
+}

@@ -1,0 +1,443 @@
+//! Unit tests for `closure_gen`, `closure_gen_entry`, `code_inspect`, `codegen_lib`, and `coll_ops`.
+//!
+//! Exercises lambda declaration/packing/trampolines, direct-arg entry guards and capture loads, read-only
+//! CLIF/vcode inspection, `i64` root graph evaluation/lowering, and `R3-01` collection ops.
+
+import codegen.abi_map.{SsaVal};
+import codegen.closure_gen.{
+    declare_lambdas,
+    emit_lambda_trampoline_clif,
+    plan_indirect_apply_clif,
+    plan_pack_words_to_slot,
+};
+import codegen.closure_gen_entry.{
+    emit_conditional_clo_drop_entry,
+    emit_direct_word_drops,
+    emit_lambda_stack_guard,
+    expected_lambda_word_tag,
+    load_lambda_params,
+    unpack_word_pair,
+};
+import codegen.code_inspect.{
+    InspectConfig,
+    emit_kind_as_str,
+    emit_kind_parse,
+    inspect_config_default,
+    inspect_function_codegen,
+    inspect_module_codegen,
+    opt_stats_zero,
+};
+import codegen.codegen_lib.{RootI64Graph, detect_linker_in_paths, eval_root_i64, lower_root_i64_clif};
+import codegen.coll_ops.{
+    SMALL_INLINE_SLICE_MAX_CAP,
+    can_inline_small_slice,
+    coll_decl_specs,
+    coll_prim_target,
+    small_slice_out_len,
+};
+import codegen.s1_core.str_util.{str_contains};
+import codegen.s3_core.abi.{ValRepr, atom_table_default};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrSig,
+    func_val_map_get,
+    ir_create_block,
+    ir_func_new,
+    ir_switch_to_block,
+};
+import codegen.s3_core.opt_plan.{module_opt_plan_default};
+import codegen.ssa_share.{share_lower_index_from_plan};
+import hash.digest.{digest_zero};
+import intern.interner.{interner_intern, interner_new, sym_id};
+import num.int.{I64_MAX, I64_MIN};
+import rt.word_atoms.{tag_atom, tag_bool, tag_f64, tag_int, tag_unit};
+import span.types.{span_synthetic};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{IdSpan, PrimOp};
+import zir.share.{SharePlan};
+
+/// Counts total emitted instructions across all basic blocks of [f].
+local count_ir_insts(f: IrFunc) -> int {
+    loop bi {
+        initial .tot = 0;
+        while bi < f.blocks.len;
+        tot' = tot + f.blocks[bi].insts.len;
+    }.tot
+}
+
+/// Checks whether any instruction in [f] invokes symbol [sym].
+local ir_has_call_sym(f: IrFunc, sym: Utf8String) -> bool {
+    loop bi {
+        initial .hit = false;
+        while bi < f.blocks.len && !hit;
+        blk = f.blocks[bi];
+        hit' = loop ii {
+            initial .ok = false;
+            while ii < blk.insts.len && !ok;
+            inst = blk.insts[ii];
+            if inst.op == "call" && inst.sym == sym {
+                ok' = true;
+            };
+        }.ok;
+    }.hit
+}
+
+/// Tests `closure_gen`: `declare_lambdas`, `plan_pack_words_to_slot`, trampolines, and indirect apply.
+test_closure_gen_full() -> bool {
+    sp = span_synthetic();
+    n0 = Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 0),
+    );
+    n1 = Node(
+        region: 0,
+        kind: #lambda(1, 2, 1),
+        inputs: IdSpan(start: 0, len: 2),
+        outputs: IdSpan(start: 0, len: 0),
+    );
+    // Lambda with out-of-bounds input IdSpan exercises `#none` capture fallback.
+    n2 = Node(
+        region: 0,
+        kind: #lambda(2, 1, 1),
+        inputs: IdSpan(start: 9, len: 2),
+        outputs: IdSpan(start: 0, len: 0),
+    );
+    zir = zir_module_new() with { nodes = [n0, n1, n2], node_spans = [sp, sp, sp], value_pool = [0, 1] };
+    list, by_node = declare_lambdas(zir);
+    ok_decl = list.len == 2
+        && list[0].node == 1
+        && list[0].capture_count == 2
+        && list[0].clif_sym_name == "zed_lam_1"
+        && list[1].node == 2
+        && list[1].capture_count == 0
+        && by_node.contains(1)
+        && !by_node.contains(0);
+    // Pack empty slice and all 8 SsaVal variants.
+    slot0 = plan_pack_words_to_slot([]);
+    vals: [SsaVal] = [#unit, #bool(1), #i64(2), #f32(3), #f64(4), #atom(5), #nichedPtr(6, 1), #word(7, 8)];
+    slot8 = plan_pack_words_to_slot(vals);
+    ok_pack = slot0.word_count == 0
+        && slot0.byte_size == 0
+        && slot8.word_count == 8
+        && slot8.byte_size == 128
+        && slot8.box_tags.len == 8
+        && slot8.box_tags[0] == tag_unit()
+        && slot8.box_tags[2] == tag_int()
+        && slot8.box_tags[7] == -1;
+    // Emit trampoline with and without stack guard, and indirect apply plans.
+    f_guarded = emit_lambda_trampoline_clif(list[0], true, 9, 5);
+    f_plain = emit_lambda_trampoline_clif(list[0], false, 9, 5);
+    ia0 = plan_indirect_apply_clif(0, #unboxedI64);
+    ia2 = plan_indirect_apply_clif(2, #boxedWord);
+    ok_emit = f_guarded.blocks.len == 3
+        && f_guarded.blocks[2].insts.len == 5
+        && f_plain.blocks[2].insts.len == 3
+        && ia0.len == 4
+        && ia2.len == 4
+        && ia2[2].opcode == "call_indirect";
+    ok_decl && ok_pack && ok_emit
+} test { test_closure_gen_full() -> true }
+
+/// Tests `closure_gen_entry`: drops, stack guard, tag mapping, and `load_lambda_params` with captures.
+test_closure_gen_entry_full() -> bool {
+    sig = IrSig(params: [#i64], returns: [#i64, #i64]);
+    f0, b0 = ir_create_block(ir_func_new("lam_entry", sig));
+    f1 = ir_switch_to_block(f0, b0);
+    at = atom_table_default();
+    // Empty vs non-empty direct word drops and conditional closure drop.
+    f_empty = emit_direct_word_drops(f1, 0, [], false);
+    f_drop_loc = emit_direct_word_drops(f1, 0, [(1, 2), (3, 4)], false);
+    f_drop_at = emit_direct_word_drops(f1, 0, [(1, 2)], true);
+    f_clo = emit_conditional_clo_drop_entry(f1, 0, 1, 2, 3, true);
+    f_guard = emit_lambda_stack_guard(f1, at, 0, 1, 2, 3, false, [(4, 5)], true);
+    ok_drops = count_ir_insts(f_empty) == 0
+        && unpack_word_pair([]) == (0, 0)
+        && unpack_word_pair([7]) == (7, 0)
+        && unpack_word_pair([7, 9]) == (7, 9)
+        && ir_has_call_sym(f_drop_loc, "zed_rt_dec_rc")
+        && ir_has_call_sym(f_drop_at, "zed_rt_dec_rc_atomic")
+        && ir_has_call_sym(f_clo, "zed_rt_dec_rc_atomic")
+        && ir_has_call_sym(f_guard, "zed_rt_stack_enter")
+        && f_guard.blocks.len >= 3;
+    // All 7 ValRepr variants for expected_lambda_word_tag.
+    ok_tags = expected_lambda_word_tag(#unboxedUnit) == #some(tag_unit())
+        && expected_lambda_word_tag(#unboxedBool) == #some(tag_bool())
+        && expected_lambda_word_tag(#unboxedI64) == #some(tag_int())
+        && expected_lambda_word_tag(#unboxedF32) == #some(tag_f64())
+        && expected_lambda_word_tag(#unboxedF64) == #some(tag_f64())
+        && expected_lambda_word_tag(#unboxedAtom) == #some(tag_atom())
+        && expected_lambda_word_tag(#boxedWord) == #none;
+    // Build ZIR, ModuleOptPlan, and ShareLowerIndex for load_lambda_params (direct + boxed + capture).
+    v0 = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    v1 = ValueDef(region: 0, origin: #regionParam(0, 1), name: #none);
+    v2 = ValueDef(region: 0, origin: #regionParam(0, 2), name: #none);
+    r0 = Region(kind: #lambda, params: [0, 1, 2], nodes: [], results: [0]);
+    zir = zir_module_new() with {
+        regions = [r0],
+        values = [v0, v1, v2],
+        edge_facts = [edge_fact_typed(#int), edge_fact_typed(#str), edge_fact_typed(#bool)],
+    };
+    val_reprs: [ValRepr] = [#unboxedI64, #boxedWord, #unboxedBool];
+    opt = module_opt_plan_default(zir, true) with { val_reprs = val_reprs };
+    splan_seq = SharePlan(
+        value_modes: [#local, #local, #local],
+        func_summaries: [],
+        region_parallel: [false],
+        promote_to_atomic: [],
+        digest: digest_zero(),
+    );
+    splan_par = SharePlan(
+        value_modes: [#maybeShared, #local, #local],
+        func_summaries: [],
+        region_parallel: [true],
+        promote_to_atomic: [],
+        digest: digest_zero(),
+    );
+    sh_seq = share_lower_index_from_plan(zir, splan_seq);
+    sh_par = share_lower_index_from_plan(zir, splan_par);
+    // Run with stack guard + full arg_words (hits guarded tag check, boxed skip, and capture load).
+    f_lp1, vm1 = load_lambda_params(
+        zir,
+        opt,
+        sh_seq,
+        at,
+        f1,
+        0,
+        2,
+        [0, 1, 2],
+        true,
+        0,
+        10,
+        11,
+        12,
+        false,
+        [(20, 21), (22, 23)],
+    );
+    // Run without stack guard + short arg_words + parallel body (hits else fallback and non-guarded guard).
+    f_lp2, vm2 = load_lambda_params(
+        zir,
+        opt,
+        sh_par,
+        at,
+        f1,
+        0,
+        2,
+        [0, 1, 2],
+        false,
+        0,
+        10,
+        11,
+        12,
+        true,
+        [(20, 21)],
+    );
+    ok_lp = ir_has_call_sym(f_lp1, "zed_rt_stack_leave")
+        && ir_has_call_sym(f_lp1, "zed_rt_closure_capture")
+        && !ir_has_call_sym(f_lp2, "zed_rt_stack_leave")
+        && ir_has_call_sym(f_lp2, "zed_rt_inc_rc_atomic")
+        && match func_val_map_get(vm1, 0) { #some(#i64Reg(_)) -> true, _ -> false }
+        && match func_val_map_get(vm1, 1) { #some(#wordReg(_, _)) -> true, _ -> false }
+        && match func_val_map_get(vm2, 2) { #some(#boolReg(_)) -> true, _ -> false };
+    ok_drops && ok_tags && ok_lp
+} test { test_closure_gen_entry_full() -> true }
+
+/// Tests `code_inspect`: `emit_kind_*`, configs, module inspection, and single-function lookup.
+test_code_inspect_full() -> bool {
+    ok_kind = emit_kind_parse("clif") == #ok(#clif)
+        && emit_kind_parse("vcode") == #ok(#vcode)
+        && match emit_kind_parse("bad") { #err(#backend(_)) -> true, _ -> false }
+        && emit_kind_as_str(#clif) == "clif"
+        && emit_kind_as_str(#vcode) == "vcode";
+    cfg_v = inspect_config_default();
+    cfg_c = InspectConfig(opt_level: #fast, enable_proof_opts: false, emit_kind: #clif);
+    st0 = opt_stats_zero();
+    ok_cfg = cfg_v.emit_kind == #vcode
+        && cfg_v.enable_proof_opts
+        && st0.elided_overflow_checks == 0
+        && st0.tail_calls_lowered == 0;
+    it1, s_alpha = interner_intern(interner_new(), "alpha");
+    sp = span_synthetic();
+    v0 = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+    r0 = Region(kind: #function, params: [0], nodes: [], results: [0]);
+    f0 = FuncDef(name: s_alpha, body: 0, exported: true, span: sp);
+    // Function with uninterned SymId and out-of-bounds body exercises fallback name and empty region.
+    f1 = FuncDef(name: sym_id(99), body: 99, exported: false, span: sp);
+    zir = zir_module_new() with { funcs = [f0, f1], regions = [r0], values = [v0] };
+    m_named = inspect_module_codegen(zir, #some(it1), cfg_v);
+    m_anon = inspect_module_codegen(zir, #none, cfg_c);
+    ok_mod = m_named.len == 2
+        && m_named[0].name == "alpha"
+        && m_named[1].name == "zed_fn_1"
+        && match m_named[0].vcode { #some(vc) -> str_contains(vc, "alpha"), #none -> false }
+        && m_anon.len == 2
+        && m_anon[0].name == "zed_fn_0"
+        && m_anon[0].vcode == #none
+        && str_contains(m_anon[0].clif, "function %zed_fn_0");
+    ok_fn = match inspect_function_codegen(zir, #some(it1), sym_id(99), cfg_c) {
+        #ok(info) -> info.name == "zed_fn_1" && info.code_bytes > 0,
+        #err(_) -> false,
+    }
+        && match inspect_function_codegen(zir, #some(it1), sym_id(777), cfg_v) {
+            #err(#missingFunction(777)) -> true,
+            _ -> false,
+        };
+    ok_kind && ok_cfg && ok_mod && ok_fn
+} test { test_code_inspect_full() -> true }
+
+/// Tests `codegen_lib`: linker detection, `eval_root_i64` (all ops/overflows/errors), and CLIF lowering.
+test_codegen_lib_full() -> bool {
+    ok_ld = detect_linker_in_paths(["", "/usr/bin"], [true, true]) == #lld
+        && detect_linker_in_paths(["/usr/bin", "/bin"], [false, false]) == #systemDriver
+        && detect_linker_in_paths(["/usr/bin"], [false, true]) == #systemDriver;
+    g_ok = RootI64Graph(
+        ops: [
+            #constI64(10),
+            #constBool(true),
+            #constBool(false),
+            #addI64(0, 1),
+            #subI64(3, 2),
+            #mulI64(4, 0),
+        ],
+        result: #some(5),
+    );
+    ok_eval = eval_root_i64(g_ok) == #ok(110)
+        && eval_root_i64(RootI64Graph(ops: [], result: #none)) == #err(#missingResult)
+        && eval_root_i64(RootI64Graph(ops: [#constI64(1)], result: #some(-1))) == #err(#missingResult)
+        && eval_root_i64(RootI64Graph(ops: [#constI64(1)], result: #some(1))) == #err(#missingResult);
+    // Out-of-range references on add/sub/mul across negative and >=len lhs/rhs, plus early loop abort.
+    bad_graphs: [RootI64Graph] = [
+        RootI64Graph(ops: [#addI64(-1, 0), #constI64(1)], result: #some(0)),
+        RootI64Graph(ops: [#constI64(1), #addI64(2, 0)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #addI64(0, -1)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #addI64(0, 5)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #subI64(-1, 0)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #subI64(2, 0)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #subI64(0, -1)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #subI64(0, 5)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #mulI64(-1, 0)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #mulI64(2, 0)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #mulI64(0, -1)], result: #some(1)),
+        RootI64Graph(ops: [#constI64(1), #mulI64(0, 5)], result: #some(1)),
+    ];
+    ok_bad_ref = loop i {
+        initial .ok = true;
+        while i < bad_graphs.len;
+        if match eval_root_i64(bad_graphs[i]) { #err(#invalidZir(_)) -> false, _ -> true } {
+            ok' = false;
+        };
+    }.ok;
+    // Signed 64-bit overflows on add, sub, mul across both I64_MIN and I64_MAX bounds.
+    ovf_graphs: [RootI64Graph] = [
+        RootI64Graph(ops: [#constI64(I64_MAX), #constI64(1), #addI64(0, 1)], result: #some(2)),
+        RootI64Graph(ops: [#constI64(I64_MIN), #constI64(-1), #addI64(0, 1)], result: #some(2)),
+        RootI64Graph(ops: [#constI64(I64_MIN), #constI64(1), #subI64(0, 1)], result: #some(2)),
+        RootI64Graph(ops: [#constI64(I64_MAX), #constI64(-1), #subI64(0, 1)], result: #some(2)),
+        RootI64Graph(ops: [#constI64(I64_MAX), #constI64(2), #mulI64(0, 1)], result: #some(2)),
+        RootI64Graph(ops: [#constI64(I64_MIN), #constI64(2), #mulI64(0, 1)], result: #some(2)),
+    ];
+    ok_ovf = loop i {
+        initial .ok = true;
+        while i < ovf_graphs.len;
+        if match eval_root_i64(ovf_graphs[i]) { #err(#runtime(_)) -> false, _ -> true } {
+            ok' = false;
+        };
+    }.ok;
+    // CLIF lowering for both OptLevels, ovf_out_param true/false, and missing/OOB result errors.
+    ok_clif = match lower_root_i64_clif(g_ok, true, #speed) {
+        #ok((fn_c, txt)) -> fn_c.sig.params.len == 1
+            && str_contains(txt, "iadd.i64")
+            && str_contains(txt, "isub.i64")
+            && str_contains(txt, "imul.i64"),
+        #err(_) -> false,
+    }
+        && match lower_root_i64_clif(g_ok, false, #fast) {
+            #ok((fn_c, _)) -> fn_c.sig.params.len == 0,
+            #err(_) -> false,
+        }
+        && match lower_root_i64_clif(RootI64Graph(ops: [], result: #none), false, #fast) {
+            #err(#missingResult) -> true,
+            _ -> false,
+        }
+        && match lower_root_i64_clif(RootI64Graph(ops: [#constI64(1)], result: #some(-1)), false, #fast) {
+            #err(#missingResult) -> true,
+            _ -> false,
+        }
+        && match lower_root_i64_clif(RootI64Graph(ops: [#constI64(1)], result: #some(3)), false, #fast) {
+            #err(#missingResult) -> true,
+            _ -> false,
+        };
+    ok_ld && ok_eval && ok_bad_ref && ok_ovf && ok_clif
+} test { test_codegen_lib_full() -> true }
+
+/// Tests `coll_ops`: all 23 decl specs, all 32 `coll_prim_target` arms, and small inline slice predicates.
+test_coll_ops_full() -> bool {
+    specs = coll_decl_specs();
+    ok_specs = specs.len == 23
+        && specs[0].name == "zed_jit_pvec_push_owned"
+        && specs[22].name == "zed_jit_range_slice_owned";
+    all_ops: [PrimOp] = [
+        #arrayPush,
+        #arrayPop,
+        #arraySet,
+        #arrayConcat,
+        #mapMake,
+        #mapGet,
+        #mapSet,
+        #mapRemove,
+        #mapLen,
+        #setLen,
+        #bytesLen,
+        #rangeLen,
+        #mapContains,
+        #setContains,
+        #mapKeys,
+        #mapValues,
+        #setMake,
+        #setInsert,
+        #setRemove,
+        #setUnion,
+        #setInter,
+        #setDiff,
+        #bytesMake,
+        #bytesGet,
+        #bytesSlice,
+        #bytesConcat,
+        #rangeMake(true),
+        #rangeMake(false),
+        #rangeMakeOpen,
+        #rangeGet,
+        #rangeContains,
+        #rangeSlice,
+    ];
+    ok_mapped = loop i {
+        initial .ok = true;
+        while i < all_ops.len;
+        if match coll_prim_target(all_ops[i]) { #none -> true, _ -> false } {
+            ok' = false;
+        };
+    }.ok;
+    ok_spec_arms = match coll_prim_target(#rangeMake(true)) {
+        #none -> false,
+        t -> t.shape == #w2Flag(1) && t.releases_deferred_reuse,
+    }
+        && match coll_prim_target(#rangeMake(false)) {
+            #none -> false,
+            t -> t.shape == #w2Flag(0) && t.releases_deferred_reuse,
+        }
+        && match coll_prim_target(#add) { #none -> true, _ -> false };
+    ok_slice = SMALL_INLINE_SLICE_MAX_CAP == 14
+        && can_inline_small_slice(false, true, 14, 2, 10)
+        && !can_inline_small_slice(true, true, 14, 2, 10)
+        && !can_inline_small_slice(false, false, 14, 2, 10)
+        && !can_inline_small_slice(false, true, -1, 0, 0)
+        && !can_inline_small_slice(false, true, 15, 0, 5)
+        && !can_inline_small_slice(false, true, 10, -1, 5)
+        && !can_inline_small_slice(false, true, 10, 6, 5)
+        && !can_inline_small_slice(false, true, 10, 0, 11)
+        && small_slice_out_len(2, 9) == 7
+        && small_slice_out_len(9, 2) == 0;
+    ok_specs && ok_mapped && ok_spec_arms && ok_slice
+} test { test_coll_ops_full() -> true }

@@ -1,0 +1,229 @@
+//! Mirrors: crates/zed-rt/src/flat_slab.rs
+//!
+//! Per-`RtHeap` zero-leak freelist pool for small flat arrays (`1 <= cap <= 64`, `ObjTag::FlatI64` and
+//! `ObjTag::FlatF64`), stamping `DEAD_SLAB_FLAG = 0x2000` and bit-62 tagged intrusive next links via
+//! `rt.rc_fast.{slab_push_dead, slab_pop_dead}` (Wave 3 P0 Fix #4).
+
+import rt.heap_raw.{RtHeap, heap_empty_slot, heap_slot_set, object_layout};
+import rt.heap_tags.{header_size, obj_tag_pmap, obj_tag_pset, obj_tag_tuple};
+import rt.iter_drop_raw.{IntrusiveDropQueue, intrusive_queue_pop_dead};
+import rt.rc_fast.{slab_pop_dead, slab_push_dead};
+
+/// Grouped integer constants for `flat_slab`.
+local FLAT_SLAB_CFG = {
+    #flatSlabMaxCap -> 64,
+    #bucketCount -> 64,
+    #bucketPoolLimit -> 64,
+    #flatSlabWordBytes -> 8,
+    #tuple2Bucket -> 3,
+};
+
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#flatSlabMaxCap]`.
+FLAT_SLAB_MAX_CAP = FLAT_SLAB_CFG[#flatSlabMaxCap];
+
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#bucketCount]`.
+BUCKET_COUNT = FLAT_SLAB_CFG[#bucketCount];
+
+/// Compatibility constant alias for `FLAT_SLAB_CFG[#bucketPoolLimit]`.
+BUCKET_POOL_LIMIT = FLAT_SLAB_CFG[#bucketPoolLimit];
+
+/// Returns the bucket index (`0..64`) for an exact flat-array capacity (`1 <= cap <= 64`), or `#none`.
+bucket_for_cap(cap: int) -> #none | #some(int) = if cap <= 0 || cap > FLAT_SLAB_MAX_CAP { #none } else {
+    #some(cap - 1)
+};
+
+/// Returns the bucket index (`0..64`) for an exact freed flat-array byte size, or `#none`.
+bucket_for_size(bytes: int) -> #none | #some(int) {
+    if bytes <= header_size() { #none } else {
+        payload = bytes - header_size();
+        if payload mod FLAT_SLAB_CFG[#flatSlabWordBytes] != 0 { #none } else {
+            cap = payload div FLAT_SLAB_CFG[#flatSlabWordBytes];
+            if cap > BUCKET_COUNT { #none } else { #some(cap - 1) }
+        }
+    }
+}
+
+/// Single exact-size `FlatSlab` bucket storing dead nodes with bit-62 tagged intrusive links.
+struct SlabBucket { head: int, len: int }
+
+/// Creates an empty [SlabBucket].
+local slab_bucket_new() -> SlabBucket = SlabBucket(head: 0, len: 0);
+
+/// Per-`RtHeap` intrusive freelist pool for small `FlatI64` and `FlatF64` blocks.
+struct FlatSlab { buckets: [SlabBucket] }
+
+/// Creates an empty [FlatSlab] with `64` zero-length exact-capacity buckets.
+flat_slab_new() -> FlatSlab {
+    bs = loop i {
+        initial .acc: [SlabBucket] = [];
+        while i < BUCKET_COUNT;
+        acc*.push(slab_bucket_new());
+    }.acc;
+    FlatSlab(buckets: bs)
+}
+
+/// Returns a default empty [FlatSlab] (`FlatSlab::default`).
+flat_slab_default() -> FlatSlab = flat_slab_new();
+
+/// Reads bucket [idx] from [slab], falling back to an empty bucket if out of bounds.
+local get_bucket(slab: FlatSlab, idx: int) -> SlabBucket = slab.buckets[idx]
+    else #outOfBounds -> @sentinel slab_bucket_new();
+
+/// Replaces bucket [idx] in [slab] with [b].
+local set_bucket(slab: FlatSlab, idx: int, b: SlabBucket) -> FlatSlab = match slab {
+    FlatSlab(buckets:) -> if idx < buckets.len {
+        FlatSlab(buckets: buckets.set(idx, b) else #outOfBounds -> @sentinel [])
+    } else { FlatSlab(buckets:) },
+};
+
+/// Pops a dead slot from bucket [b] of [slab], returning `(addr_or_zero, updated_slab)`.
+local pop_from_bucket(heap: RtHeap, slab: FlatSlab, b: int) -> (int, FlatSlab) {
+    bk = get_bucket(slab, b);
+    (addr, nh, nl) = slab_pop_dead(heap, bk.head, bk.len);
+    (addr, set_bucket(slab, b, SlabBucket(head: nh, len: nl)))
+}
+
+/// Pops a recycled dead slot address matching `(tag, cap)` (`0` on miss) after budget checks pass.
+flat_slab_pop_recycled(heap: RtHeap, slab: FlatSlab, tag: int, cap: int, tuple2_free: IntrusiveDropQueue) -> (
+    int,
+    FlatSlab,
+    IntrusiveDropQueue,
+) {
+    if tag == obj_tag_tuple() && cap == 2 {
+        (addr, t2) = intrusive_queue_pop_dead(heap, tuple2_free);
+        if addr != 0 { (addr, slab, t2) } else {
+            (addr2, s2) = pop_from_bucket(heap, slab, FLAT_SLAB_CFG[#tuple2Bucket]);
+            (addr2, s2, t2)
+        }
+    } else {
+        match object_layout(tag, cap) {
+            #rtErr(_err) -> (0, slab, tuple2_free),
+            size -> match bucket_for_size(size) {
+                #none -> (0, slab, tuple2_free),
+                #some(b) -> {
+                    (addr, s2) = pop_from_bucket(heap, slab, b);
+                    (addr, s2, tuple2_free)
+                },
+            },
+        }
+    }
+}
+
+/// Attempts to recycle dead slot [addr] of `(tag, layout_size)` into its exact-capacity bucket, stamping
+/// `DEAD_SLAB_FLAG = 0x2000` and bit-62 tagged intrusive next links.
+flat_slab_try_recycle(heap: RtHeap, slab: FlatSlab, addr: int, tag: int, layout_size: int) -> (
+    RtHeap,
+    FlatSlab,
+    bool,
+) {
+    tuple2_size = header_size() + 2 * 2 * FLAT_SLAB_CFG[#flatSlabWordBytes];
+    if addr <= 0
+        || tag == obj_tag_pmap()
+        || tag == obj_tag_pset()
+        || tag == obj_tag_tuple() && layout_size == tuple2_size { (heap, slab, false) } else {
+        match bucket_for_size(layout_size) {
+            #none -> (heap, slab, false),
+            #some(b) -> {
+                bk = get_bucket(slab, b);
+                if bk.len >= BUCKET_POOL_LIMIT { (heap, slab, false) } else {
+                    (h2, nh, nl) = slab_push_dead(heap, bk.head, bk.len, addr);
+                    (h2, set_bucket(slab, b, SlabBucket(head: nh, len: nl)), true)
+                }
+            },
+        }
+    }
+}
+
+/// Releases one pooled dead slot [addr] back to `heap.free_list` without double-decrementing live stats.
+local release_pooled_slot(heap: RtHeap, addr: int) -> RtHeap = match heap_slot_set(
+    heap,
+    addr,
+    heap_empty_slot(),
+) {
+    RtHeap(
+        heap_id:,
+        next_heap_id:,
+        slots:,
+        free_list:,
+        stats:,
+        has_max_live_bytes:,
+        max_live_bytes:,
+        atomic_freed_objects:,
+        atomic_freed_bytes:,
+        retire_head:,
+        retire_len:,
+        retire_quantum:,
+    ) -> RtHeap(
+        heap_id:,
+        next_heap_id:,
+        slots:,
+        free_list: free_list.push(addr),
+        stats:,
+        has_max_live_bytes:,
+        max_live_bytes:,
+        atomic_freed_objects:,
+        atomic_freed_bytes:,
+        retire_head:,
+        retire_len:,
+        retire_quantum:,
+    ),
+};
+
+/// Drains every dead slot linked in bit-62 tagged [bk], returning `(updated_heap, empty_bucket)`.
+local drain_bucket_slots(heap: RtHeap, bk: SlabBucket) -> (RtHeap, SlabBucket) {
+    res = loop {
+        initial .ch = heap;
+        initial .cb = bk;
+        while cb.head != 0;
+        (addr, nh, nl) = slab_pop_dead(ch, cb.head, cb.len);
+        if addr > 0 {
+            ch' = release_pooled_slot(ch, addr);
+        };
+        cb' = SlabBucket(head: nh, len: nl);
+    };
+    (res.ch, res.cb)
+}
+
+/// Drains every dead slot linked in [q], returning `(updated_heap, empty_queue)`.
+local drain_queue_slots(heap: RtHeap, q: IntrusiveDropQueue) -> (RtHeap, IntrusiveDropQueue) {
+    res = loop {
+        initial .ch = heap;
+        initial .cq = q;
+        while cq.head != 0;
+        (addr, nq) = intrusive_queue_pop_dead(ch, cq);
+        if addr > 0 {
+            ch' = release_pooled_slot(ch, addr);
+        };
+        cq' = nq;
+    };
+    (res.ch, res.cq)
+}
+
+/// Deterministically deallocates every pooled block across all `64` buckets (`FlatSlab::drain_dealloc`).
+flat_slab_drain_dealloc(heap: RtHeap, slab: FlatSlab) -> (RtHeap, FlatSlab) {
+    res = loop b {
+        initial .ch = heap;
+        initial .cs = slab;
+        while b < cs.buckets.len;
+        bk = get_bucket(cs, b);
+        if bk.len != 0 || bk.head != 0 {
+            (nh, nb) = drain_bucket_slots(ch, bk);
+            ch' = nh;
+            cs' = set_bucket(cs, b, nb);
+        };
+    };
+    (res.ch, res.cs)
+}
+
+/// Drains [tuple2_free] on heap teardown (`FlatSlab::drain_tuple2`).
+flat_slab_drain_tuple2(heap: RtHeap, tuple2_free: IntrusiveDropQueue) -> (
+    RtHeap,
+    IntrusiveDropQueue,
+) = drain_queue_slots(heap, tuple2_free);
+
+/// Returns the total number of dead blocks currently cached across all buckets (`FlatSlab::pooled_len`).
+flat_slab_pooled_len(slab: FlatSlab) -> int = loop b {
+    initial .sum = 0;
+    while b < slab.buckets.len;
+    sum' = sum + get_bucket(slab, b).len;
+}.sum;

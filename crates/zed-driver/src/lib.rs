@@ -1,0 +1,405 @@
+//! End-to-end interleaved compilation pipeline driver for Zed (`R1-09`):
+//! `SourceMap -> zed-syntax -> zed-resolve -> zed-stage -> ResidualZir -> zed-codegen`
+//! plus the permanent differential oracle (`JIT == AOT == zed-kernel`).
+
+#![forbid(unsafe_code)]
+
+mod ad_lower;
+mod agent_ast_walk;
+pub mod agent_dev;
+pub mod agent_edit;
+mod agent_edit_member;
+mod agent_edit_ops;
+mod agent_edit_param;
+mod agent_edit_sel;
+mod agent_edit_sib;
+mod agent_edit_verify;
+mod agent_edit_ws;
+pub mod agent_elf;
+pub mod agent_explain;
+pub mod agent_handles;
+pub mod agent_json;
+pub mod agent_mem;
+pub mod agent_query;
+mod agent_query_ast_hash;
+pub mod agent_query_holes;
+mod agent_query_render;
+pub mod agent_query_sem;
+mod agent_query_ws;
+pub mod agent_size;
+mod agent_size_chains;
+pub mod agent_targets;
+mod agent_targets_triples;
+pub mod agent_view;
+pub mod analyzer_plugin;
+mod analyzer_plugin_meta;
+pub mod ast_match;
+mod codec_eval;
+pub mod compile_dag_budget;
+mod dbsp_eval;
+pub mod ddg_emit;
+mod ddg_emit_rec;
+mod ddg_emit_tier3;
+pub mod diag_bridge;
+pub mod diag_cascade;
+pub mod dirty_cone;
+pub mod doc_site;
+mod error_summary;
+pub mod format_tree;
+pub mod gardel;
+pub mod global_cache;
+pub mod incremental_session;
+mod incremental_session_graph;
+mod incremental_session_symbol;
+pub mod interleave_rt;
+pub mod intrinsics_driver;
+pub mod item_incremental;
+mod kernel_port_bridge;
+pub mod live_debug;
+pub mod live_eval;
+pub mod live_patch;
+pub mod llvm_oracle;
+pub mod lsp_session;
+pub mod manifest_caps;
+pub mod middle_end;
+mod ml_pass;
+pub mod oracle;
+pub mod oracle_cli;
+pub mod oracle_opt;
+mod oracle_port;
+pub mod pin_ops;
+pub mod pin_ops_diamond;
+mod pin_ops_diamond_model;
+pub mod pin_workflow;
+pub mod pipeline;
+mod pipeline_aot;
+pub mod port_replay;
+pub mod prelude;
+mod prelude_scan;
+pub mod proof_discharge;
+pub mod pure_zed_be;
+pub mod quartz_prof;
+mod r7_wire_eval;
+pub mod remarks;
+mod replay_host;
+pub mod rpc_split;
+pub mod rpc_split_wire;
+pub mod rt_compile_jit;
+pub mod skills;
+mod target_pipeline;
+pub mod test_runner;
+pub mod unit_link;
+mod unit_link_map;
+mod unit_link_shims;
+mod unit_link_ufcs;
+pub mod value_codec;
+mod value_codec_typed;
+pub mod watch_probe;
+mod watch_probe_purity;
+mod workspace_atomic;
+pub mod workspace_diags;
+pub mod workspace_ext;
+mod workspace_fs;
+pub mod workspace_loader;
+pub mod zedi_cache;
+pub mod zedi_codec;
+use zed_hash::ContentAddress;
+use zed_intern::Interner;
+use zed_opt::fold_constants;
+use zed_span::FileId;
+use zed_syntax::lex;
+use zed_verify::verify_hash_chain;
+use zed_zir::ZirGraph;
+
+pub use agent_dev::{
+    DevDeclSummary, DevSnapshot, DevSymbol, dev_snapshot_file, dev_snapshot_source,
+    render_dev_snapshot,
+};
+pub use agent_edit::{
+    EditOp, EditOptions, EditOutput, edit_file, edit_source, parse_param_spec, render_edit,
+};
+pub use agent_elf::{ElfInspect, ElfSymEntry, inspect_elf64, is_elf_magic};
+pub use agent_explain::{
+    FixPlanReport, explain_rule, fix_plan_source, fix_plan_workspace, parse_max_safety,
+    render_rule_catalog,
+};
+pub use agent_handles::{
+    DeclEntry, MIN_HANDLE_HEX_LEN, assign_shortest_unique_handles, extract_decl_entries,
+    module_interface_fingerprint, resolve_handle,
+};
+pub use agent_json::{JsonWriter, hash_source, hash_source_hex};
+pub use agent_mem::{
+    AliasCounts, FuncMemSummary, MemReport, RcOpCounts, ReprCounts, mem_report_file,
+    mem_report_source, project_module_rc_plan, render_mem_report,
+};
+pub use agent_query::{QueryHit, QueryMode, QueryOutput, query_file, query_source, render_query};
+pub use agent_query_holes::{
+    HoleQueryCandidate, HoleQueryEntry, HoleQueryRepair, TypedHolesOutput, query_typed_holes,
+    query_typed_holes_file, render_typed_holes, render_typed_holes_json, render_typed_holes_plain,
+};
+pub use agent_query_sem::{
+    DeclAlphaHash, DuplicateGroup, compute_unit_alpha_hashes, find_alpha_duplicate_groups,
+    find_zir_duplicate_groups,
+};
+pub use agent_size::{
+    SizeItem, SizeReport, render_size_report, size_elf_bytes, size_path, size_source,
+};
+pub use agent_targets::*;
+pub use agent_view::{
+    DEFAULT_AROUND_RADIUS, ViewLine, ViewMode, ViewOptions, ViewOutput, render_view, view_source,
+};
+pub use analyzer_plugin::*;
+pub use ddg_emit::{
+    emit_module_ddg_ranks, emit_module_ddg_ranks_with_effects, verify_compiled_trace_order,
+};
+pub use diag_bridge::{
+    DiagFormat, collect_unit_diagnostics, cycle_witnesses_to_docs, render_diagnostics,
+    resolve_errors_to_docs, syntax_errors_to_docs,
+};
+pub use diag_cascade::suppress_cascading_diagnostics;
+pub use dirty_cone::{
+    ConeEdgeSpec, ConeNodeId, ConeNodeSpec, DirtyConeEngine, DirtyConeError, DirtyConeGraph,
+    DirtyConeReplayLog, DirtyConeStats, DirtyConeWaveRecord, NodeMode, ReplayVerifyReport,
+    WaveReport, check_all_ranks_consistent, check_edge_version_rank,
+};
+pub use doc_site::*;
+pub use format_tree::{
+    FormatFileOutcome, FormatFileStatus, FormatTreeReport, discover_zed_files, format_path,
+    format_path_with, format_source_verified, format_source_verified_with_mode,
+};
+pub use gardel::*;
+pub use incremental_session::{
+    CutoffGranularity, IncrementalSessionConfig, IncrementalUnitInput, IncrementalWaveSummary,
+    IncrementalWorkspaceSession, UnitCheckSnapshot, verify_certified_zir_cone,
+};
+pub use interleave_rt::{
+    DOM_DRIVER_PARALLEL_WS_V1, HeartbeatConeRunner, InterleavedDirtyBridge, ParallelCompiledUnit,
+    ParallelWorkspaceReport, compile_units_interleaved_parallel,
+};
+pub use intrinsics_driver::{
+    MultiTierCompileOutput, MultiTierOracleReport, TierParityEntry, build_aot_with_cpu_tiers,
+    build_aot_with_cpu_tiers_and_config, compile_source_with_cpu_tiers,
+    compile_source_with_cpu_tiers_with_mode, inspect_file_with_cpu_tiers,
+    inspect_source_with_cpu_tiers, parse_cpu_tiers_flag, verify_multi_tier_differential,
+};
+pub use item_incremental::*;
+pub use live_debug::{
+    DebugCheckpoint, FloatClass, LiveDebugConfig, LiveDebugError, LiveDebugSession,
+    LiveDebugTimeline, NanOriginConfig, NanOriginReport, NanStageOrigin, ReplayContinueMode,
+    ReplayContinueReport, inspect_nan_origin_source, inspect_nan_origin_unit,
+    nan_origin_fast_bypass,
+};
+pub use live_eval::{
+    EpochPin, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LiveFnHandle,
+    LivePatchCap, LiveSlotSnapshot, LiveTableConfig, LiveTableStats, ReactivityProfile,
+    VerifiedZirArtifact, WxCodePage, WxPageId, compile_source_to_native,
+    compile_source_to_native_named, compile_source_to_zir, compile_source_to_zir_named,
+    compile_zir_to_native, interpret_source, interpret_source_named, interpret_zir,
+    run_native_handle, run_native_handle_i64_zero_alloc, verify_external_zir, verify_zir_binary,
+};
+pub use llvm_oracle::{
+    LlvmOracleConfig, LlvmOracleError, LlvmOracleReport, SelfProofBundle, audit_self_proof_bundle,
+    build_module_farkas_witness, build_self_proof_bundle, compile_and_run_mlir_module,
+    compile_and_run_mlir_module_with_config, mlir_surface_to_canonical, verify_farkas_witness,
+    verify_llvm_differential_and_self_proof, verify_tier_parity,
+};
+pub use lsp_session::{
+    CompletionItemKind, EditCutoffKind, FastDevLinkResult, InlayFact, InlayFactKind,
+    LiveFunctionPatchReport, LspCompletionItem, LspEditReport, LspHoverInfo, LspLiveStatus,
+    LspLocation, LspSessionConfig, LspSessionError, LspWorkspaceSession, PatchableUnitImage,
+    PrelinkedHostImage, SEMANTIC_TOKEN_TYPES, SemanticTokenEntry, UnitPatchResult,
+    WatchProbeResult, WatchProbeStatus,
+};
+pub use manifest_caps::{
+    RuntimePolicy, build_mock_port_host, default_cli_caps, derive_manifest_runtime_policy,
+    derive_workspace_runtime_policy,
+};
+pub use middle_end::reactive_pass::{
+    ReactivePassOutput, ReactivePassStats, render_reactive_explain_table,
+    run_reactive_middle_end_pass,
+};
+pub use middle_end::reuse_fuse_pass::{ReuseFuseOutcome, ReuseFuseStats};
+pub use middle_end::{
+    CryptosafeFastPlan, EGraphCertEntry, EGraphPassConfig, EGraphPassOutput, MiddleEndLevel,
+    MiddleEndOutput, MiddleEndReport, ProofUnlockSummary, StrategySchedule,
+};
+pub use oracle::{
+    MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
+    R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
+    verify_differential, verify_native_parity, verify_port_replay_parity, verify_unit_differential,
+};
+pub use oracle_cli::{
+    CliOracleReport, CliRunOutput, alloc_jit_main_args, build_kernel_main_args, entry_arity,
+    run_jit_with_cli_args, verify_cli_differential_with_mode, verify_unit_cli_differential,
+};
+pub use oracle_port::verify_port_replay_with_host;
+pub use pin_ops::{
+    DepPurity, DiamondDepSpec, DiamondPinError, DiamondPinIndex, DiamondPinResolution,
+    HASH_QUALIFIER_LEN, HashScopedPinKey, PinReport, ResolvedDiamondPin,
+    collect_package_byte_entries, compute_package_bytes_digest, emit_canonical_diamond_pins,
+    parse_and_validate_diamond_pins, resolve_diamond_pins, splice_inline_hash_pins,
+};
+pub use pin_workflow::pin_workspace;
+pub use pipeline::{
+    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
+    RunOutput, build_aot, build_aot_consuming, compile_source_for_target,
+    compile_source_for_triple, compile_source_with_mode_and_taint,
+    compile_source_with_mode_taint_and_target, emit_aot_object, emit_aot_object_consuming,
+    format_source, format_source_with_mode, link_aot_object, replay_jit, replay_zir, run_jit,
+    run_jit_recorded, run_zir_jit, run_zir_recorded,
+};
+pub use zed_codegen::mlir::{
+    MlirCompileConfig, MlirLlvmToolPlan, MlirPgoMode, compile_mlir_with_config, mlir_llvm_tool_plan,
+};
+/// Compiles `source` under an explicit [`SyntaxMode`] (`Legacy` or `DotAssign`).
+pub fn compile_source_with_mode(
+    file_name: &str,
+    source: &str,
+    config: CompileConfig,
+    mode: SyntaxMode,
+) -> Result<CompiledUnit, DriverError> {
+    compile_source_with_mode_and_taint(file_name, source, config, mode, None)
+}
+/// Compiles `source` through the interleaved `Check <-> PE` DAG (`DotAssign`).
+pub fn compile_source(
+    file_name: &str,
+    source: &str,
+    config: CompileConfig,
+) -> Result<CompiledUnit, DriverError> {
+    compile_source_with_mode(file_name, source, config, zed_syntax::SyntaxMode::DotAssign)
+}
+/// Runs the full 4-way differential oracle under an explicit [`zed_syntax::SyntaxMode`].
+pub fn verify_differential_with_mode(
+    tag: &str,
+    source: &str,
+    config: &OracleConfig,
+    mode: zed_syntax::SyntaxMode,
+) -> Result<OracleReport, DriverError> {
+    oracle::verify_unit(tag, source, config, true, mode)
+}
+pub use port_replay::{
+    ContinueTier, MockParityReport, ReplayBoundaryMode, WaveBatch, WaveOutcome, WaveReplayReport,
+    WaveScriptStep, classify_continue_tier, record_waves, replay_waves,
+    verify_mock_four_way_parity, verify_mock_port_zir_parity,
+};
+pub use prelude::{
+    PRELUDE_MANGLE_PREFIX, PreparedPreludeSource, compile_source_with_prelude_interface,
+    embedded_prelude_exports, embedded_prelude_hash, might_reference_embedded_prelude,
+    might_reference_prelude_interface, prepare_source_with_custom_interface,
+    prepare_source_with_interface, prepare_source_with_mode, prepare_source_with_prelude,
+};
+pub use proof_discharge::{
+    DischargedCert, DischargedObligation, ProofDischargeReport, discharge_residual_obligations,
+    extract_contradiction_problem, verify_linear_certificate, verify_omega_certificate,
+};
+pub use pure_zed_be::{
+    CrossBuildConfig, CrossBuildOutput, CrossLinkerSession, CrossRunOutput, PureZedArch,
+    PureZedBeError, PureZedBuildOutput, PureZedCLibOutput, PureZedCompilerInfo,
+    PureZedCompilerOrigin, PureZedConfig, PureZedObjectFormat, PureZedObjectOutput,
+    PureZedRunOutput, audit_cross_binary, build_cross_target, build_cross_target_with_session,
+    build_pure_zed_c_library, build_pure_zed_native_aot, discover_or_build_pure_zed_compiler,
+    emit_pure_zed_arm64_object, emit_pure_zed_object, run_cross_target_binary,
+    run_pure_zed_native_binary,
+};
+pub use remarks::{
+    RemarkFilter, collect_unit_opt_remarks, inspect_compiled_file, inspect_compiled_source,
+    remarks_from_opt_stats, render_inspect_report, render_unit_opt_remarks,
+    render_workspace_diagnostics_with_remarks,
+};
+pub use rt_compile_jit::{RtJitCompileOutcome, RtJitEngine, RtJitError, RtJitTelemetry};
+pub use skills::{
+    ACTIVE_RING, DocFence, DocFenceMode, EMBEDDED_SKILLS, SkillSlice, SkillTopic,
+    extract_doc_fences, find_skill_topic, get_skill_topic, render_skill_slice, render_skills_list,
+};
+pub use target_pipeline::compile_workspace_file_for_target;
+pub use test_runner::{
+    TestCaseOutcome, TestSuiteReport, run_tests_file, run_tests_file_with_mode, run_tests_source,
+    run_tests_source_with_mode,
+};
+pub use unit_link::{
+    CompiledWorkspace, build_workspace_aot, compile_source_for_kernel_cover,
+    compile_workspace_file, compile_workspace_file_mapped, compile_workspace_for_build,
+    compile_workspace_for_check, compile_workspace_for_cover, link_workspace_to_source,
+    run_workspace_jit,
+};
+pub use unit_link_map::LinkedSpanMap;
+pub use value_codec::{
+    format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
+    word_to_kernel,
+};
+pub use watch_probe::{
+    PromotedTestRow, WatchProbeBatchReport, WatchProbeCache, WatchProbeError, WatchProbeOutcome,
+    WatchProbeSite, evaluate_watch_probes, extract_watch_probes, promote_probe_to_test_row,
+};
+pub use workspace_diags::*;
+pub use workspace_ext::{LIBZED_PKG_NAME, discover_libzed_root};
+pub use workspace_fs::atomic_write_file;
+pub use workspace_loader::{
+    LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
+    resolve_unit_file, unit_path_from_file,
+};
+pub use zed_codegen::{AotOutputMode, EmitKind, FuncCodegenInfo, InspectConfig, OptLevel};
+pub use zed_diag::{
+    DiagnosticFixPlan, E_TARGET_BLOCKED, RepairSafety, RuleExplain, TargetBlocker,
+    TargetBlockerStage,
+};
+pub use zed_resolve::{
+    Capability, GrantPolicy, PackageManifest, PinEntry, PinFile, PinKind, PreludeDeclInterface,
+    PreludeDeclKind, PreludeInterface, PreludeInterfaceError, PreludeUnitInterface,
+    build_embedded_prelude_interface,
+};
+pub use zed_rt::{
+    DEFAULT_STACK_LIMIT, ExitReclaimError, ExitReclaimPolicy, ExitReclaimReport, MainLimits,
+    MockPortHost, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
+};
+pub use zed_syntax::SyntaxMode;
+pub use {error_summary::*, global_cache::*, zedi_cache::*, zedi_codec::*};
+/// Lexes and checks `source` through the interleaved `Check <-> PE` pipeline.
+pub fn check_source(source: &str) -> Result<CheckSummary, DriverError> {
+    let mut interner = Interner::new();
+    let tokens = lex(FileId(0), source, &mut interner)?;
+    let unit = compile_source("<memory>", source, CompileConfig::default())?;
+    Ok(CheckSummary {
+        token_count: tokens.len().saturating_sub(1),
+        diagnostics: unit.diagnostics.as_slice().to_vec(),
+    })
+}
+/// Optimizes, verifies, and JIT-executes `graph` natively via Cranelift.
+pub fn optimize_verify_and_run_i64(
+    graph: &ZirGraph,
+    opt: OptLevel,
+) -> Result<RunSummary, DriverError> {
+    let (optimized, cert) = fold_constants(graph)?;
+    let chain: Vec<(ContentAddress, ContentAddress)> =
+        cert.steps.iter().map(|s| (s.before, s.after)).collect();
+    let grade = verify_hash_chain(graph, &optimized, &chain)?;
+    let result = zed_codegen::eval_i64_jit(&optimized, opt)?;
+    Ok(RunSummary {
+        address: optimized.content_address(),
+        grade,
+        result,
+    })
+}
+#[cfg(test)]
+#[path = "audit_cov_a_tests.rs"]
+mod audit_cov_a_tests;
+#[cfg(test)]
+#[path = "coverage_unit_tests.rs"]
+mod cov_tests;
+#[cfg(test)]
+#[path = "coverage_ext_tests.rs"]
+mod cov_tests_ext;
+#[cfg(test)]
+#[path = "coverage_final_tests.rs"]
+mod cov_tests_final;
+#[cfg(test)]
+#[path = "coverage_final2_tests.rs"]
+mod cov_tests_final2;
+#[cfg(test)]
+#[path = "coverage_final3_tests.rs"]
+mod cov_tests_final3;
+#[cfg(test)]
+mod security_audit_tests;
+#[cfg(test)]
+#[path = "lib_smoke_tests.rs"]
+mod tests;

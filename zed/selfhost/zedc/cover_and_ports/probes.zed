@@ -1,0 +1,450 @@
+//! Insert isolated kernel output probes on every branch edge and function entry for `zedc cover`.
+//!
+//! Mirrors: crates/zedc/src/cover_and_ports/probes.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{u32_max};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import kernel.term.{
+    MatchArm,
+    PatNode,
+    Term,
+    TermArena,
+    term_alloc,
+    term_alloc_spanned,
+    term_get,
+    term_len,
+    term_span,
+};
+import kernel.value_types.{PatId, TermId, ValArena, term_id, val_get, val_int};
+import num.int.{int_from_zed};
+import span.source_file.{SourceFile};
+import span.types.{Span, span_eq};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+import syntax.ast.ids.{DeclId};
+
+/// Unwraps nested `#annotated` declaration wrappers to reach the inner declaration handle.
+local unwrap_annotated_id(ast: AstArena, id: DeclId) -> DeclId {
+    loop {
+        initial .cur = id;
+        initial done = false;
+        while !done;
+        match arena_decl(ast, cur) {
+            #annotated(ad) -> {
+                cur' = ad.decl;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    }.cur
+}
+
+/// Single instrumented function-entry or branch coverage site.
+///
+/// Mirrors `probes::Site`.
+///
+/// ## Fields
+/// - [func]: Enclosing function or method name.
+/// - [file]: Source file name.
+/// - [kind]: `"function"` or `"branch"`.
+/// - [arm]: Zero-based arm index.
+/// - [line]: One-based start line.
+/// - [end_line]: One-based end line.
+/// - [start_byte]: Inclusive start UTF-8 byte offset.
+/// - [end_byte]: Exclusive end UTF-8 byte offset.
+/// - [hits]: Recorded runtime hit count.
+struct CoverSite {
+    func: Utf8String,
+    file: Utf8String,
+    kind: Utf8String,
+    arm: int,
+    line: int,
+    end_line: int,
+    start_byte: int,
+    end_byte: int,
+    hits: int,
+}
+
+/// Owned declaration span and name entry inside [OwnersIndex].
+///
+/// ## Fields
+/// - `span`: Byte span of the declaration.
+/// - [name]: Qualified function or `Type.method` name.
+struct DeclOwner { span: Span, name: Utf8String }
+
+/// 64-byte bucketed index mapping any source span to its enclosing function or method in `O(1)` amortized.
+///
+/// Mirrors `probes::Owners`.
+///
+/// ## Fields
+/// - [decls]: Top-level callable declarations in source order.
+/// - [first]: Bucket index mapping `byte_offset div 64` to the earliest overlapping declaration index.
+struct OwnersIndex { decls: [DeclOwner], first: [int] }
+
+/// Byte width of each bucket in [OwnersIndex].
+local OWNER_BUCKET_BYTES = 64;
+
+/// Builds an [OwnersIndex] over all top-level functions and methods starting before [source_len].
+///
+/// Mirrors `Owners::of`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [it]: Symbol interner.
+/// - [source_len]: Byte cutoff separating user source from linked prelude.
+///
+/// ## Returns
+/// Populated [OwnersIndex].
+owners_of(ast: AstArena, top_decls: [DeclId], it: StringInterner, source_len: int) -> OwnersIndex {
+    st = loop i {
+        initial .decls: [DeclOwner] = [];
+        initial .first: [int] = [];
+        while i < top_decls.len;
+        raw = top_decls[i];
+        id = unwrap_annotated_id(ast, raw);
+        (decls', first') = match arena_decl_span(ast, id) {
+            #none -> (decls, first),
+            sp -> if sp.start.raw < source_len {
+                nm_opt = match arena_decl(ast, id) {
+                    #function(f) -> interner_resolve_or_empty(it, f.name),
+                    #method(m) -> interner_resolve_or_empty(it, m.receiver)
+                        ++ "."
+                        ++ interner_resolve_or_empty(it, m.name),
+                    _ -> #none,
+                };
+                match nm_opt {
+                    #none -> (decls, first),
+                    name -> {
+                        target_len = sp.end.raw div OWNER_BUCKET_BYTES + 1;
+                        idx = decls.len;
+                        next_first = loop {
+                            initial .f = first;
+                            while f.len < target_len;
+                            f*.push(idx);
+                        }.f;
+                        (decls.push(DeclOwner(span: sp, name:)), next_first)
+                    },
+                }
+            } else { (decls, first) },
+        };
+    };
+    OwnersIndex(decls: st.decls, first: st.first)
+}
+
+/// Finds the enclosing callable [DeclOwner] covering [sp], or `#none`.
+///
+/// Mirrors `Owners::at`.
+///
+/// ## Params
+/// - [owners]: Prebuilt [OwnersIndex].
+/// - [sp]: Target expression span.
+///
+/// ## Returns
+/// Enclosing [DeclOwner], or `#none`.
+owners_at(owners: OwnersIndex, sp: Span) -> DeclOwner | #none {
+    bucket = sp.start.raw div OWNER_BUCKET_BYTES;
+    first_idx = owners.first[bucket] else #outOfBounds -> @sentinel -1;
+    if first_idx < 0 { #none } else {
+        loop {
+            initial i = first_idx;
+            initial .found: DeclOwner | #none = #none;
+            initial done = false;
+            while i >= 0 && i < owners.decls.len && !done;
+            d = owners.decls[i];
+            if d.span.start.raw > sp.start.raw {
+                done' = true;
+            } else if d.span.file.raw == sp.file.raw && sp.end.raw <= d.span.end.raw {
+                found' = d;
+                done' = true;
+            } else {
+                i' = i + 1;
+            };
+        }.found
+    }
+}
+
+/// Mutable-by-value state threaded while injecting coverage probe terms.
+local struct ProbeState { va: ValArena, extra: [Term], sites: [CoverSite], base_len: int }
+
+/// Looks up `PatNode` at [id] inside [arena], returning `#none` if out of bounds.
+local pat_opt(arena: TermArena, id: PatId) -> PatNode | #none = arena.pats[id.raw] else #outOfBounds -> #none;
+
+/// Returns `true` when [arm] matches the compiler-synthesized `AtomTag` shape
+/// `Atom(tag, [_]) -> Lit(Atom(tag, []))`.
+local is_atom_tag_arm(va: ValArena, arena: TermArena, arm: MatchArm) -> bool = match pat_opt(
+    arena,
+    arm.pattern,
+) {
+    #atom(name, payload) -> payload.len == 1
+        && match pat_opt(arena, payload[0]) {
+            #wildcard -> match term_get(arena, arm.body) {
+                #lit(vid) -> match val_get(va, vid) {
+                    #atom(bname, bp) -> bname.raw == name.raw && bp.len == 0,
+                    _ -> false,
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Returns `true` when [arm] matches the compiler-synthesized `AtomPayload` shape
+/// `Atom(tag, [Bind(p)]) -> Var(p)`.
+local is_atom_payload_arm(arena: TermArena, arm: MatchArm) -> bool = match pat_opt(arena, arm.pattern) {
+    #atom(_, payload) -> payload.len == 1
+        && match pat_opt(arena, payload[0]) {
+            #bind(p) -> match term_get(arena, arm.body) { #var(v) -> p.raw == v.raw, _ -> false },
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Returns `true` when `[first, last]` matches the compiler-synthesized `Discard` failure guard
+/// `[AnyAtom(Some(s)) -> Var(s), _ -> Discard { .. }]`.
+local is_discard_guard_match(arena: TermArena, first: MatchArm, last: MatchArm) -> bool = match pat_opt(
+    arena,
+    first.pattern,
+) {
+    #anyAtom(#none) -> false,
+    #anyAtom(s) -> match term_get(arena, first.body) {
+        #var(v) -> v.raw == s.raw
+            && match term_get(arena, last.body) { #discard(_, _, _, _, _) -> true, _ -> false },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Detects compiler-synthesized `#matchExpr` wrappers emitted by `zir_to_kernel` (`AtomTag` / `AtomPayload`
+/// enumeration across all workspace atoms and `Discard` error-propagation guards) so they never inflate user
+/// branch denominators.
+///
+/// Mirrors `probes::is_synthetic_zir_match` 1-to-1.
+///
+/// ## Params
+/// - [va]: Kernel `ValArena` for inspecting `#lit` atom/unit payloads.
+/// - [arena]: Kernel `TermArena` holding terms and patterns.
+/// - [scrutinee]: Match scrutinee `TermId`.
+/// - [arms]: Ordered match arms.
+///
+/// ## Returns
+/// `true` iff the match is one of the three synthetic `zir_to_kernel` wrapper shapes.
+is_synthetic_zir_match(va: ValArena, arena: TermArena, scrutinee: TermId, arms: [MatchArm]) -> bool {
+    if arms.len < 2 { false } else {
+        init_len = arms.len - 1;
+        last = arms[init_len];
+        if !(pat_opt(arena, last.pattern) is #wildcard) { false } else {
+            // 1. `AtomTag`: `[Atom(tag, [_]) -> Lit(Atom(tag, [])), ..., _ -> scrutinee]`.
+            atom_tag = last.body.raw == scrutinee.raw
+                && loop i {
+                    initial .ok = true;
+                    while i < init_len && ok;
+                    if !is_atom_tag_arm(va, arena, arms[i]) {
+                        ok' = false;
+                    };
+                }.ok;
+            if atom_tag { true } else {
+                // 2. `AtomPayload`: `[Atom(tag, [Bind(p)]) -> Var(p), ..., _ -> Lit(Unit)]`.
+                last_is_unit = match term_get(arena, last.body) {
+                    #lit(lvid) -> val_get(va, lvid) is #unit,
+                    _ -> false,
+                };
+                atom_payload = last_is_unit
+                    && loop i {
+                        initial .ok = true;
+                        while i < init_len && ok;
+                        if !is_atom_payload_arm(arena, arms[i]) {
+                            ok' = false;
+                        };
+                    }.ok;
+                // 3. `Discard` failure guard: `[AnyAtom(Some(s)) -> Var(s), _ -> Discard { .. }]`.
+                atom_payload || init_len == 1 && is_discard_guard_match(arena, arms[0], last)
+            }
+        }
+    }
+}
+
+/// Records a coverage site at explicit span [sp] and wraps [body_id] with a
+/// `#port(#push(port, #none, site_index))` probe term.
+local record_site(
+    ps: ProbeState,
+    file: SourceFile,
+    port: SymId,
+    body_id: TermId,
+    name: Utf8String,
+    kind: Utf8String,
+    arm: int,
+    sp: Span,
+) -> (ProbeState, TermId) {
+    lc_s = file.line_col(sp.start);
+    lc_e = file.line_col(sp.end);
+    first = ps.base_len + ps.extra.len;
+    idx = ps.sites.len;
+    site = CoverSite(
+        func: name,
+        file: file.name,
+        kind:,
+        arm:,
+        line: lc_s.line,
+        end_line: lc_e.line,
+        start_byte: sp.start.raw,
+        end_byte: sp.end.raw,
+        hits: 0,
+    );
+    (va1, idx_val) = val_int(ps.va, int_from_zed(idx));
+    t0: Term = #lit(idx_val);
+    t1: Term = #port(#push(port, #none, term_id(first)));
+    t2: Term = #letBind(port, term_id(first + 1), body_id);
+    extra1 = ps.extra.push(t0).push(t1).push(t2);
+    ps1 = ProbeState(va: va1, extra: extra1, sites: ps.sites.push(site), base_len: ps.base_len);
+    (ps1, term_id(first + 2))
+}
+
+/// Resolves [body_id]'s same-file span (falling back to [fallback]) and delegates to [record_site].
+local wrap_edge(
+    ps: ProbeState,
+    file: SourceFile,
+    arena: TermArena,
+    port: SymId,
+    body_id: TermId,
+    name: Utf8String,
+    kind: Utf8String,
+    arm: int,
+    fallback: Span,
+) -> (ProbeState, TermId) {
+    sp = match term_span(arena, body_id) {
+        #none -> fallback,
+        s -> if s.file.raw == file.id.raw then s else fallback,
+    };
+    record_site(ps, file, port, body_id, name, kind, arm, sp)
+}
+
+/// Instruments a single kernel `Term` at [sp] if it is a function entry, `if`, `match`, or `else`.
+local instrument_term(
+    ps: ProbeState,
+    file: SourceFile,
+    arena: TermArena,
+    port: SymId,
+    term: Term,
+    name: Utf8String,
+    sp: Span,
+    is_entry: bool,
+) -> (ProbeState, Term) = match term {
+    // Always attribute function-entry sites to the declaration span so direct AST-to-kernel and ZIR-to-kernel
+    // lowering emit identical `SiteKey`s.
+    #lambda(params, body) -> if is_entry {
+        (ps1, b1) = record_site(ps, file, port, body, name, "function", 0, sp);
+        (ps1, #lambda(params, b1))
+    } else { (ps, #lambda(params, body)) },
+    #ifExpr(cond, then_br, else_br) -> {
+        (ps1, t1) = wrap_edge(ps, file, arena, port, then_br, name, "branch", 0, sp);
+        (ps2, e1) = wrap_edge(ps1, file, arena, port, else_br, name, "branch", 1, sp);
+        (ps2, #ifExpr(cond, t1, e1))
+    },
+    #matchExpr(scrut, arms) -> if is_synthetic_zir_match(ps.va, arena, scrut, arms) {
+        (ps, #matchExpr(scrut, arms))
+    } else {
+        // Arms sharing the exact same lowered body `TermId` (e.g., `else #tag -> body` bare+payload pairs or
+        // OR-patterns) represent a single user branch target.
+        st = loop i {
+            initial .cur = ps;
+            initial .seen: Map(int, TermId) = Map();
+            initial .new_arms: [MatchArm] = [];
+            while i < arms.len;
+            arm = arms[i];
+            orig = arm.body;
+            match seen.get(orig.raw) {
+                #notFound -> {
+                    (c2, b2) = wrap_edge(cur, file, arena, port, orig, name, "branch", i, sp);
+                    cur' = c2;
+                    seen' = seen.set(orig.raw, b2);
+                    new_arms*.push(MatchArm(pattern: arm.pattern, body: b2));
+                },
+                wrapped -> {
+                    new_arms*.push(MatchArm(pattern: arm.pattern, body: wrapped));
+                },
+            };
+        };
+        (st.cur, #matchExpr(scrut, st.new_arms))
+    },
+    #elseExpr(base, atoms, bind, fallback) -> {
+        (ps1, f1) = wrap_edge(ps, file, arena, port, fallback, name, "branch", 0, sp);
+        (ps1, #elseExpr(base, atoms, bind, f1))
+    },
+    other -> (ps, other),
+};
+
+/// Instruments all function entries and branch edges in [arena], returning `(val_arena, term_arena, sites)`.
+///
+/// Mirrors `probes::instrument` 1-to-1.
+///
+/// ## Params
+/// - [va]: Kernel value arena for allocating probe site index integers.
+/// - [arena]: Original kernel term arena.
+/// - [file]: Entry `SourceFile` for line/column mapping.
+/// - [owners]: Precomputed [OwnersIndex].
+/// - [port]: Isolated coverage output port symbol.
+///
+/// ## Returns
+/// `#ok((ValArena, TermArena, [CoverSite]))` or `#err(reason)`.
+instrument_kernel_arena(
+    va: ValArena,
+    arena: TermArena,
+    file: SourceFile,
+    owners: OwnersIndex,
+    port: SymId,
+) -> #ok((ValArena, TermArena, [CoverSite])) | #err(Utf8String) {
+    n = term_len(arena);
+    st = loop i {
+        initial .ps = ProbeState(va:, extra: [], sites: [], base_len: n);
+        initial .out = TermArena(terms: [], spans: [], pats: arena.pats);
+        initial .err: Utf8String | #none = #none;
+        while i < n && match err { #none -> true, _ -> false };
+        tid = term_id(i);
+        match term_get(arena, tid) {
+            #none -> {
+                err' = "incomplete kernel arena";
+            },
+            term -> match term_span(arena, tid) {
+                #none -> {
+                    err' = "incomplete kernel arena";
+                },
+                sp -> {
+                    res = match owners_at(owners, sp) {
+                        #none -> (ps, term),
+                        own -> instrument_term(
+                            ps,
+                            file,
+                            arena,
+                            port,
+                            term,
+                            own.name,
+                            sp,
+                            span_eq(own.span, sp),
+                        ),
+                    };
+                    (ps1, t1) = res;
+                    allocated = term_alloc_spanned(out, t1, sp);
+                    (out1, _id) = allocated;
+                    ps' = ps1;
+                    out' = out1;
+                },
+            },
+        };
+    };
+    match st.err {
+        #none -> if term_len(st.out) + st.ps.extra.len > u32_max() {
+            #err("instrumented arena exceeds TermId range")
+        } else {
+            final_arena = loop k {
+                initial .a = st.out;
+                while k < st.ps.extra.len;
+                (a2, _id) = term_alloc(a, st.ps.extra[k]);
+                a' = a2;
+            }.a;
+            #ok((st.ps.va, final_arena, st.ps.sites))
+        },
+        e -> #err(e),
+    }
+}

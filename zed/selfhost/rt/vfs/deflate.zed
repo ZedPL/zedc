@@ -1,0 +1,374 @@
+//! Mirrors: crates/zed-rt/src/vfs/deflate.rs
+
+import rt.vfs.budget.{NestedInflationAllowance, vfs_allowance_reserve_inflated_bytes};
+import rt.vfs.deflate_huff.{
+    VfsBitReader,
+    VfsHuffTable,
+    vfs_bit_reader_new,
+    vfs_br_align_to_byte,
+    vfs_br_read_aligned_u16,
+    vfs_br_read_bits,
+    vfs_deflate_fixed_tables,
+    vfs_deflate_read_dynamic_tables,
+    vfs_huff_decode,
+};
+import rt.vfs.error.{VfsError, vfs_bytes_append};
+import rt.vfs.slice.{VfsSlice};
+
+/// Sliding dictionary window size (`32 KiB`).
+local VFS_DEFLATE_WINDOW_SIZE = 32768;
+
+/// Sliding dictionary window bitmask (`32767`).
+local VFS_DEFLATE_WINDOW_MASK = 32767;
+
+/// Streaming flush chunk threshold (`4096` bytes).
+local VFS_DEFLATE_OUT_FLUSH = 4096;
+
+/// Base match length table for RFC 1951 length symbols `257 + idx` (`0 <= idx < 29`).
+local VFS_DEFLATE_LEN_BASE = [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    15,
+    17,
+    19,
+    23,
+    27,
+    31,
+    35,
+    43,
+    51,
+    59,
+    67,
+    83,
+    99,
+    115,
+    131,
+    163,
+    195,
+    227,
+    258,
+];
+
+/// Extra bit count for RFC 1951 length symbol `257 + idx`.
+local vfs_deflate_len_extra(idx: int) -> int = if idx < 8 || idx >= 28 { 0 } else { (idx - 4) / 4 };
+
+/// Base match distance table for RFC 1951 distance symbols `0..=29`.
+local VFS_DEFLATE_DIST_BASE = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    7,
+    9,
+    13,
+    17,
+    25,
+    33,
+    49,
+    65,
+    97,
+    129,
+    193,
+    257,
+    385,
+    513,
+    769,
+    1025,
+    1537,
+    2049,
+    3073,
+    4097,
+    6145,
+    8193,
+    12289,
+    16385,
+    24577,
+];
+
+/// Extra bit count for RFC 1951 distance symbol `idx`.
+local vfs_deflate_dist_extra(idx: int) -> int = if idx < 4 { 0 } else { (idx - 2) / 2 };
+
+/// Bounded 32 KiB sliding-window sink enforcing incremental `NestedInflationAllowance` checks.
+local struct VfsWindowSink {
+    window: [int],
+    win_pos: int[0..=32767],
+    chunk_buf: [int],
+    output: [int],
+    total_emitted: int,
+    compressed_len: int,
+    allowance: NestedInflationAllowance,
+}
+
+/// Allocates a fresh [VfsWindowSink] with a zeroed 32 KiB circular dictionary window.
+local vfs_ws_new(compressed_len: int, allowance: NestedInflationAllowance) -> VfsWindowSink {
+    win = loop i {
+        initial .w: [int] = [];
+        while i < VFS_DEFLATE_WINDOW_SIZE;
+        w' = w.push(0);
+    }.w;
+    VfsWindowSink(
+        window: win,
+        win_pos: 0,
+        chunk_buf: [],
+        output: [],
+        total_emitted: 0,
+        compressed_len:,
+        allowance:,
+    )
+}
+
+/// Flushes buffered bytes in [ws] against `NestedInflationAllowance` into `output`.
+local vfs_ws_flush(ws: VfsWindowSink) -> VfsWindowSink | VfsError = match ws {
+    VfsWindowSink(window:, win_pos:, chunk_buf:, output:, total_emitted:, compressed_len:, allowance:) -> {
+        if chunk_buf.len == 0 {
+            VfsWindowSink(window:, win_pos:, chunk_buf:, output:, total_emitted:, compressed_len:, allowance:)
+        } else {
+            delta = chunk_buf.len;
+            ra = vfs_allowance_reserve_inflated_bytes(allowance, delta, total_emitted, compressed_len);
+            if ra is VfsError { ra } else {
+                VfsWindowSink(
+                    window:,
+                    win_pos:,
+                    chunk_buf: [],
+                    output: vfs_bytes_append(output, chunk_buf),
+                    total_emitted: total_emitted + delta,
+                    compressed_len:,
+                    allowance: ra,
+                )
+            }
+        }
+    },
+};
+
+/// Pushes a single decoded byte [b] into the 32 KiB ring buffer (`RC=1`) and flushes at 4 KiB.
+local vfs_ws_push_byte(ws: VfsWindowSink, b: int) -> VfsWindowSink | VfsError = match ws {
+    VfsWindowSink(window:, win_pos:, chunk_buf:, output:, total_emitted:, compressed_len:, allowance:) -> {
+        win1 = if win_pos < window.len { window.set(win_pos, b) } else { window };
+        next_pos = bitAnd(win_pos + 1, VFS_DEFLATE_WINDOW_MASK);
+        buf1 = chunk_buf.push(b);
+        ws1 = VfsWindowSink(
+            window: win1,
+            win_pos: next_pos,
+            chunk_buf: buf1,
+            output:,
+            total_emitted:,
+            compressed_len:,
+            allowance:,
+        );
+        if buf1.len >= VFS_DEFLATE_OUT_FLUSH { vfs_ws_flush(ws1) } else { ws1 }
+    },
+};
+
+/// Copies [length] bytes from back-reference distance [dist] in the 32 KiB sliding window.
+local vfs_ws_copy_backref(ws: VfsWindowSink, dist: int, length: int) -> VfsWindowSink | VfsError {
+    produced = ws.total_emitted + ws.chunk_buf.len;
+    if dist > produced { #decompressFailed } else {
+        st = loop i {
+            initial .cur = ws;
+            initial .has_err = false;
+            initial .err: VfsError = #decompressFailed;
+            while i < length && !has_err;
+            src_idx = bitAnd(cur.win_pos - dist + VFS_DEFLATE_WINDOW_SIZE, VFS_DEFLATE_WINDOW_MASK);
+            b = cur.window[src_idx] else #outOfBounds -> @sentinel 0;
+            rw = vfs_ws_push_byte(cur, b);
+            if rw is VfsError {
+                has_err' = true;
+                err' = rw;
+            } else {
+                cur' = rw;
+            };
+        };
+        if st.has_err { st.err } else { st.cur }
+    }
+}
+
+/// Decodes one length/distance back-reference symbol `sym >= 257` into [ws].
+local vfs_decode_backref_step(sym: int, br1: VfsBitReader, dist_table: VfsHuffTable, ws: VfsWindowSink) -> (
+    VfsBitReader,
+    VfsWindowSink,
+)
+    | VfsError {
+    lidx = sym - 257;
+    if lidx >= 29 || lidx < 0 { #decompressFailed } else {
+        rl = vfs_br_read_bits(br1, vfs_deflate_len_extra(lidx));
+        if rl is VfsError { rl } else {
+            (lex, br2) = rl;
+            length = VFS_DEFLATE_LEN_BASE[lidx] + lex;
+            rd = vfs_huff_decode(dist_table, br2);
+            if rd is VfsError { rd } else {
+                (dsym, br3) = rd;
+                if dsym >= 30 || dsym < 0 { #decompressFailed } else {
+                    re = vfs_br_read_bits(br3, vfs_deflate_dist_extra(dsym));
+                    if re is VfsError { re } else {
+                        (dex, br4) = re;
+                        dist = VFS_DEFLATE_DIST_BASE[dsym] + dex;
+                        rw = vfs_ws_copy_backref(ws, dist, length);
+                        if rw is VfsError { rw } else { (br4, rw) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes a single fixed or dynamic Huffman block into [ws] (`decode_huffman_block`).
+local vfs_decode_huffman_block(
+    br: VfsBitReader,
+    lit_table: VfsHuffTable,
+    dist_table: VfsHuffTable,
+    ws: VfsWindowSink,
+) -> (VfsBitReader, VfsWindowSink) | VfsError {
+    st = loop {
+        initial .cur_br = br;
+        initial .cur_ws = ws;
+        initial .done = false;
+        initial .has_err = false;
+        initial .err: VfsError = #decompressFailed;
+        while !done && !has_err;
+        rs = vfs_huff_decode(lit_table, cur_br);
+        if rs is VfsError {
+            has_err' = true;
+            err' = rs;
+        } else {
+            (sym, br1) = rs;
+            if sym < 256 {
+                cur_br' = br1;
+                rw = vfs_ws_push_byte(cur_ws, sym);
+                if rw is VfsError {
+                    has_err' = true;
+                    err' = rw;
+                } else {
+                    cur_ws' = rw;
+                };
+            } else if sym == 256 {
+                cur_br' = br1;
+                done' = true;
+            } else {
+                rb = vfs_decode_backref_step(sym, br1, dist_table, cur_ws);
+                if rb is VfsError {
+                    has_err' = true;
+                    err' = rb;
+                } else {
+                    (br_n, ws_n) = rb;
+                    cur_br' = br_n;
+                    cur_ws' = ws_n;
+                };
+            };
+        };
+    };
+    if st.has_err { st.err } else { (st.cur_br, st.cur_ws) }
+}
+
+/// Decodes a raw uncompressed stored DEFLATE block (`btype == 0`).
+local vfs_decode_stored_block(br: VfsBitReader, ws: VfsWindowSink) -> (VfsBitReader, VfsWindowSink)
+    | VfsError {
+    br0 = vfs_br_align_to_byte(br);
+    r0 = vfs_br_read_aligned_u16(br0);
+    if r0 is VfsError { r0 } else {
+        (len, br1) = r0;
+        r1 = vfs_br_read_aligned_u16(br1);
+        if r1 is VfsError { r1 } else {
+            (nlen, br2) = r1;
+            if len != bitXor(nlen, 65535) { #decompressFailed } else {
+                st = loop i {
+                    initial .cur_br = br2;
+                    initial .cur_ws = ws;
+                    initial .has_err = false;
+                    initial .err: VfsError = #decompressFailed;
+                    while i < len && !has_err;
+                    rb = vfs_br_read_bits(cur_br, 8);
+                    if rb is VfsError {
+                        has_err' = true;
+                        err' = rb;
+                    } else {
+                        (b, next_br) = rb;
+                        cur_br' = next_br;
+                        rw = vfs_ws_push_byte(cur_ws, b);
+                        if rw is VfsError {
+                            has_err' = true;
+                            err' = rw;
+                        } else {
+                            cur_ws' = rw;
+                        };
+                    };
+                };
+                if st.has_err { st.err } else { (st.cur_br, st.cur_ws) }
+            }
+        }
+    }
+}
+
+/// Streams a raw RFC 1951 DEFLATE payload from [compressed] in bounded `O(1)` window memory while enforcing
+/// [allowance] incrementally (`inflate_deflate_streaming`).
+///
+/// ## Params
+/// - [compressed]: Source compressed `VfsSlice`.
+/// - [allowance]: Owned `NestedInflationAllowance`.
+///
+/// ## Returns
+/// Pair `(inflated_bytes, updated_allowance)` or `#decompressFailed` / `#budgetExceeded`.
+vfs_inflate_deflate_streaming(compressed: VfsSlice, allowance: NestedInflationAllowance) -> (
+    [int],
+    NestedInflationAllowance,
+)
+    | VfsError {
+    st = loop {
+        initial .cur_br = vfs_bit_reader_new(compressed);
+        initial .cur_ws = vfs_ws_new(compressed.len, allowance);
+        initial .done = false;
+        initial .has_err = false;
+        initial .err: VfsError = #decompressFailed;
+        while !done && !has_err;
+        rf = vfs_br_read_bits(cur_br, 1);
+        if rf is VfsError {
+            has_err' = true;
+            err' = rf;
+        } else {
+            (bfinal, br1) = rf;
+            rt = vfs_br_read_bits(br1, 2);
+            if rt is VfsError {
+                has_err' = true;
+                err' = rt;
+            } else {
+                (btype, br2) = rt;
+                block_res = if btype == 0 { vfs_decode_stored_block(br2, cur_ws) } else if btype == 1 {
+                    ft = vfs_deflate_fixed_tables();
+                    if ft is VfsError { ft } else {
+                        (lt, dt) = ft;
+                        vfs_decode_huffman_block(br2, lt, dt, cur_ws)
+                    }
+                } else if btype == 2 {
+                    dt_res = vfs_deflate_read_dynamic_tables(br2);
+                    if dt_res is VfsError { dt_res } else {
+                        (lt, dt, br3) = dt_res;
+                        vfs_decode_huffman_block(br3, lt, dt, cur_ws)
+                    }
+                } else { #decompressFailed };
+                if block_res is VfsError {
+                    has_err' = true;
+                    err' = block_res;
+                } else {
+                    (next_br, next_ws) = block_res;
+                    cur_br' = next_br;
+                    cur_ws' = next_ws;
+                    if bfinal != 0 {
+                        done' = true;
+                    };
+                };
+            };
+        };
+    };
+    if st.has_err { st.err } else {
+        rf = vfs_ws_flush(st.cur_ws);
+        if rf is VfsError { rf } else { (rf.output, rf.allowance) }
+    }
+}

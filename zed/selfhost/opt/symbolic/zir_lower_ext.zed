@@ -1,0 +1,248 @@
+//! Transcendental math catalog emission and exact small-integer power expansion for `opt.symbolic.zir_lower`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/zir_lower.rs
+
+import intern.interner.{sym_id};
+import num.int.{int_to_zed};
+import num.rat.{rat_is_integer, rat_num};
+import opt.symbolic.arena.{SymArena, sym_arena_get};
+import opt.symbolic.arena_node.{
+    SymNode,
+    sn_const_f32,
+    sn_const_f64,
+    sn_const_int,
+    sn_const_rat,
+    sn_exp,
+    sn_log,
+    sn_sin,
+};
+import opt.symbolic.types.{SymRefusal, ref_invalid_zir, ref_unsupported_zir_node, refusal_is_err, refusal_ok};
+import span.types.{Span};
+import zir.ad_jvp.shared.{JvpMathCatalog, JvpMathOp, jvp_math_catalog_lookup_op, jvp_math_op_idx};
+import zir.arr.{get_int};
+import zir.builder.{ModuleBuilder, builder_begin_function, builder_set_region_results, param_spec_new};
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+import zir.error_show.{zir_error_show};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir_ids.{FuncId};
+import zir.ir_ops.{PrimOp};
+
+/// File-local numeric constants.
+local K = {
+    #u32MaxSentinel -> 4294967295,
+    #f64FracBits -> 52,
+    #f64ExpMask -> 2047,
+    #f64ExpBias -> 1023,
+    #f64FracMask -> 4503599627370495,
+    #f32FracBits -> 23,
+    #f32ExpMask -> 255,
+    #f32ExpBias -> 127,
+    #f32FracMask -> 8388607,
+};
+
+/// Mapping from a lowered local transcendental wrapper `FuncId` to its external math catalog `FuncId`.
+struct MathExternPair { local_fid: FuncId, target_fid: FuncId }
+
+/// State tracking deduplicated local transcendental wrappers and external math-catalog pairs during lowering.
+struct MathLowerState { wrappers: Map(int, int), extern_map: [MathExternPair] }
+
+/// Creates an empty [MathLowerState].
+math_lower_state_new() -> MathLowerState = MathLowerState(wrappers: Map(), extern_map: []);
+
+/// Synthetic sentinel `NodeId` (`u32::MAX`) used in symbolic lowering refusals.
+local synth_nid() -> int = K[#u32MaxSentinel];
+
+/// Emits one primitive ZIR node [op] with [args] and [fact] into region [rid], mapping any ZIR error.
+local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: EdgeFact, span: Span) -> (
+    ModuleBuilder,
+    int,
+    SymRefusal,
+) = match builder_emit_prim(b, rid, op, args, fact, span) {
+    #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+    (b1, _, vid) -> (b1, vid, refusal_ok()),
+};
+
+/// Decodes IEEE-754 `f64` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^53`), else `#none`.
+local f64_bits_exact_int(bits: int) -> #none | #some(int) {
+    sign = bitAnd(shr(bits, 63), 1);
+    exp_raw = bitAnd(shr(bits, K[#f64FracBits]), K[#f64ExpMask]);
+    frac = bitAnd(bits, K[#f64FracMask]);
+    if exp_raw == 0 && frac == 0 { #some(0) } else {
+        e = exp_raw - K[#f64ExpBias];
+        if e < 0 || e > 53 { #none } else if e == 53 {
+            if frac == 0 {
+                mag = shl(1, 53);
+                #some(if sign == 1 then -mag else mag)
+            } else { #none }
+        } else {
+            shift = 52 - e;
+            low_mask = shl(1, shift) - 1;
+            if bitAnd(frac, low_mask) != 0 { #none } else {
+                mag = shl(1, e) + shr(frac, shift);
+                #some(if sign == 1 then -mag else mag)
+            }
+        }
+    }
+}
+
+/// Decodes IEEE-754 `f32` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^24`), else `#none`.
+local f32_bits_exact_int(bits: int) -> #none | #some(int) {
+    sign = bitAnd(shr(bits, 31), 1);
+    exp_raw = bitAnd(shr(bits, K[#f32FracBits]), K[#f32ExpMask]);
+    frac = bitAnd(bits, K[#f32FracMask]);
+    if exp_raw == 0 && frac == 0 { #some(0) } else {
+        e = exp_raw - K[#f32ExpBias];
+        if e < 0 || e > 24 { #none } else if e == 24 {
+            if frac == 0 {
+                mag = shl(1, 24);
+                #some(if sign == 1 then -mag else mag)
+            } else { #none }
+        } else {
+            shift = 23 - e;
+            low_mask = shl(1, shift) - 1;
+            if bitAnd(frac, low_mask) != 0 { #none } else {
+                mag = shl(1, e) + shr(frac, shift);
+                #some(if sign == 1 then -mag else mag)
+            }
+        }
+    }
+}
+
+/// Extracts an exact integer exponent from symbolic node [id] (`Int`, whole `Rat`, or exact `f64`/`f32`).
+local exact_int_exp(arena: SymArena, id: int) -> #none | #some(int) = match sym_arena_get(arena, id) {
+    #none -> #none,
+    nd -> if nd.tag == sn_const_int() { #some(nd.int_val) } else if nd.tag == sn_const_rat() {
+        if rat_is_integer(nd.rat_val) then #some(int_to_zed(rat_num(nd.rat_val))) else #none
+    } else if nd.tag == sn_const_f64() { f64_bits_exact_int(nd.int_val) } else if nd.tag == sn_const_f32() {
+        f32_bits_exact_int(nd.int_val)
+    } else { #none },
+};
+
+/// Expands `base ^ exp0` (`2 <= exp0 <= 16`) via binary exponentiation into `#mul` ZIR nodes.
+local emit_small_pow_mul(b: ModuleBuilder, rid: int, base: int, exp0: int, fact: EdgeFact, span: Span) -> (
+    ModuleBuilder,
+    int,
+    SymRefusal,
+) {
+    st = loop {
+        initial .cur_b = b;
+        initial cur = base;
+        initial .acc = -1;
+        initial exp = exp0;
+        initial .err = refusal_ok();
+        while exp > 0 && !refusal_is_err(err);
+        (b1, a1, e1) = if bitAnd(exp, 1) == 1 {
+            if acc < 0 { (cur_b, cur, refusal_ok()) } else {
+                emit_prim_one(cur_b, rid, #mul, [acc, cur], fact, span)
+            }
+        } else { (cur_b, acc, refusal_ok()) };
+        next_exp = shr(exp, 1);
+        if next_exp > 0 {
+            (b2, c2, e2) = emit_prim_one(b1, rid, #mul, [cur, cur], fact, span);
+            cur_b' = b2;
+            acc' = a1;
+            cur' = c2;
+            exp' = next_exp;
+            err' = e2;
+        } else {
+            cur_b' = b1;
+            acc' = a1;
+            exp' = 0;
+            err' = e1;
+        };
+    };
+    (st.cur_b, if st.acc >= 0 then st.acc else base, st.err)
+}
+
+/// Emits a symbolic power node, expanding exact integer exponents `2..=16` via binary multiplication.
+emit_pow_node(
+    b: ModuleBuilder,
+    rid: int,
+    arena: SymArena,
+    lhs: int,
+    rhs: int,
+    fact: EdgeFact,
+    lowered: Map(int, int),
+    span: Span,
+) -> (ModuleBuilder, int, SymRefusal) {
+    va = lowered.get(lhs) else #notFound -> @sentinel 0;
+    is_float = match fact.ty { #f64 -> true, #f32 -> true, _ -> false };
+    match exact_int_exp(arena, rhs) {
+        #some(exp) -> if !is_float && exp >= 2 && exp <= 16 {
+            emit_small_pow_mul(b, rid, va, exp, fact, span)
+        } else {
+            match builder_emit_const(b, rid, #int(exp), edge_fact_typed(#int), span) {
+                #err(ze) -> (b, 0, ref_invalid_zir(zir_error_show(ze))),
+                (b1, _, vb_int) -> emit_prim_one(b1, rid, #pow, [va, vb_int], fact, span),
+            }
+        },
+        #none -> {
+            vb = lowered.get(rhs) else #notFound -> @sentinel 0;
+            emit_prim_one(b, rid, #pow, [va, vb], fact, span)
+        },
+    }
+}
+
+/// Emits a direct `#apply` call to a local transcendental math wrapper mapped in [math], or refuses.
+emit_transcendental_node(
+    b: ModuleBuilder,
+    rid: int,
+    nd: SymNode,
+    fact: EdgeFact,
+    lowered: Map(int, int),
+    math: JvpMathCatalog,
+    mst: MathLowerState,
+    span: Span,
+) -> (ModuleBuilder, MathLowerState, int, SymRefusal) {
+    op: JvpMathOp = if nd.tag == sn_exp() { #exp } else if nd.tag == sn_log() { #log } else if nd.tag
+        == sn_sin() { #sin } else { #cos };
+    match jvp_math_catalog_lookup_op(math, op) {
+        #none -> (
+            b,
+            mst,
+            0,
+            ref_unsupported_zir_node(
+                synth_nid(),
+                "transcendental symbolic leaves require R6 AD/math lowering",
+            ),
+        ),
+        #some(dst_fid) -> {
+            op_k = jvp_math_op_idx(op);
+            existing = mst.wrappers.get(op_k) else #notFound -> @sentinel -1;
+            (b1, mst1, wrap_fid, werr) = if existing >= 0 { (b, mst, existing, refusal_ok()) } else {
+                match builder_begin_function(
+                    b,
+                    sym_id(K[#u32MaxSentinel] - op_k),
+                    [param_spec_new(fact)],
+                    false,
+                    span,
+                ) {
+                    #err(ze) -> (b, mst, 0, ref_invalid_zir(zir_error_show(ze))),
+                    (ba, sfid, srid, sparams) -> match builder_set_region_results(
+                        ba,
+                        srid,
+                        [get_int(sparams, 0, 0)],
+                    ) {
+                        #err(ze) -> (ba, mst, 0, ref_invalid_zir(zir_error_show(ze))),
+                        bb -> {
+                            nm = MathLowerState(
+                                wrappers: mst.wrappers.set(op_k, sfid),
+                                extern_map: mst.extern_map.push(
+                                    MathExternPair(local_fid: sfid, target_fid: dst_fid),
+                                ),
+                            );
+                            (bb, nm, sfid, refusal_ok())
+                        },
+                    },
+                }
+            };
+            if refusal_is_err(werr) { (b1, mst1, 0, werr) } else {
+                v = lowered.get(nd.lhs) else #notFound -> @sentinel 0;
+                match builder_emit_apply(b1, rid, #direct(wrap_fid), [v], [fact], span) {
+                    #err(ze) -> (b1, mst1, 0, ref_invalid_zir(zir_error_show(ze))),
+                    (b2, _, outs) -> (b2, mst1, get_int(outs, 0, 0), refusal_ok()),
+                }
+            }
+        },
+    }
+}

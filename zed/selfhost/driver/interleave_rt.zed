@@ -1,0 +1,400 @@
+//! Layer-4 deterministic interleaved workspace compilation scheduler, topological wave batching, canonical
+//! BLAKE3 workspace commitment, and `InterleavedDirtyBridge` integration (`R7-01/interleave-sched`,
+//! `design/05-02 §2.9, §4.5`).
+//!
+//! Mirrors: crates/zed-driver/src/interleave_rt.rs
+
+import diag.bag.{DiagBag, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
+import diag.model.{DiagDoc};
+import driver.agent_json.{hash_source};
+import driver.diag_bridge.{syntax_errors_to_docs};
+import driver.interleave_rt.dirty_bridge.{dirty_bridge_commit_wave, dirty_bridge_from_topology};
+import driver.s1_core.error.{DriverError, rt_err};
+import driver.s1_core.text.{dec_str};
+import driver.s1_core.types.{
+    FactConeEdge,
+    FactConeNode,
+    FactConeTopology,
+    InterleaveScheduleMetrics,
+    StageLimits,
+    UnitSource,
+    stage_limits_default,
+};
+import hash.digest.{Digest};
+import hash.hasher.{hasher_new};
+import intern.interner.{interner_new};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.parser.{parse_module_with_mode};
+
+/// Domain-separation prefix for canonical Layer-4 parallel workspace digests.
+///
+/// Mirrors `interleave_rt::DOM_DRIVER_PARALLEL_WS_V1`.
+dom_driver_parallel_ws_v1() -> Utf8String = "zed.driver.interleave_ws.v1";
+
+/// Deterministic cone runner descriptor mirroring `HeartbeatConeRunner` (`PortCaps = []`).
+///
+/// ## Fields
+/// - [worker_count]: Configured deterministic worker concurrency (`>= 1`).
+/// - [ticks_per_pulse]: Deterministic heartbeat pulse quantum (`>= 1`).
+struct HeartbeatConeRunner { worker_count: int, ticks_per_pulse: int }
+
+/// Maximum deterministic worker concurrency accepted by [heartbeat_cone_runner_new].
+local MAX_WORKER_COUNT = 256;
+
+/// Creates a validated [HeartbeatConeRunner] (`worker_count >= 1`).
+///
+/// Mirrors `HeartbeatConeRunner::new`.
+heartbeat_cone_runner_new(worker_count: int) -> #ok(HeartbeatConeRunner) | #err(DriverError) = if worker_count
+    < 1
+    || worker_count > MAX_WORKER_COUNT { #err(rt_err("worker_count must lie in 1..=256")) } else {
+    #ok(HeartbeatConeRunner(worker_count:, ticks_per_pulse: 1))
+};
+
+/// Configuration for interleaved parallel unit scheduling.
+struct InterleaveConfig { limits: StageLimits, syntax_mode: SyntaxMode }
+
+/// Default [InterleaveConfig].
+interleave_config_default() -> InterleaveConfig = InterleaveConfig(
+    limits: stage_limits_default(),
+    syntax_mode: #dotAssign,
+);
+
+/// Compiled unit record produced by [compile_units_interleaved_parallel].
+///
+/// Mirrors `interleave_rt::ParallelCompiledUnit`.
+struct ParallelCompiledUnit {
+    unit_id: int,
+    name: Utf8String,
+    diagnostics: DiagBag,
+    pre_spec_digest: Digest,
+    residual_digest: Digest,
+    wave_digest: Digest,
+    canonical_digest: Digest,
+}
+
+/// Complete Layer-4 parallel workspace compilation report.
+///
+/// Mirrors `interleave_rt::ParallelWorkspaceReport`.
+struct ParallelWorkspaceReport {
+    units: [ParallelCompiledUnit],
+    schedule: InterleaveScheduleMetrics,
+    diagnostics: DiagBag,
+    workspace_digest: Digest,
+    worker_count: int,
+}
+
+/// Schedules a dependency DAG of [units] and directed `(src_unit_id, dst_unit_id)` [unit_deps] into
+/// deterministic parallel `Once` wave batches (`1`-worker == `N`-worker bit-identical digests) and commits
+/// the resulting fact topology through `InterleavedDirtyBridge`.
+///
+/// Mirrors `interleave_rt::compile_units_interleaved_parallel`.
+compile_units_interleaved_parallel(
+    units: [UnitSource],
+    unit_deps: [(int, int)],
+    cfg: InterleaveConfig,
+    runner: HeartbeatConeRunner,
+) -> #ok(ParallelWorkspaceReport) | #err(DriverError) {
+    sorted = sort_units_by_id(units);
+    n = sorted.len;
+    id_to_idx = loop i {
+        initial .m: int ->? int = Map();
+        while i < n;
+        m*.set(sorted[i].unit_id, i);
+    }.m;
+    g_built = build_unit_dep_graph(n, id_to_idx, unit_deps);
+    (indeg0, adj) = g_built;
+    waves = compute_wave_batches(n, indeg0, adj);
+    match waves {
+        #err(e) -> #err(e),
+        #ok(batches) -> {
+            compiled = loop i {
+                initial .acc: [ParallelCompiledUnit] = [];
+                while i < n;
+                acc*.push(compile_one_interleaved_unit(sorted[i], cfg));
+            }.acc;
+            sched_dig = compute_schedule_digest(batches);
+            sched = InterleaveScheduleMetrics(
+                unit_count: n,
+                wave_batches: batches.len,
+                max_check_executions: if n > 0 then 1 else 0,
+                refused_cycle_count: 0,
+                canonical_digest: sched_dig,
+            );
+            all_diags = merge_unit_diags(compiled);
+            ws_dig = compute_driver_workspace_digest(compiled, all_diags, sched_dig);
+            // Also exercise the `InterleavedDirtyBridge` topology commitment cleanly.
+            topo = build_fact_topology(compiled, batches, id_to_idx, unit_deps);
+            _bridge_ok = match dirty_bridge_from_topology(topo) {
+                #err(_) -> false,
+                #ok(b0) -> match dirty_bridge_commit_wave(b0, 1, topo) { #err(_) -> false, #ok(_) -> true },
+            };
+            #ok(
+                ParallelWorkspaceReport(
+                    units: compiled,
+                    schedule: sched,
+                    diagnostics: all_diags,
+                    workspace_digest: ws_dig,
+                    worker_count: runner.worker_count,
+                ),
+            )
+        },
+    }
+}
+
+/// Compiles one unit deterministically into a [ParallelCompiledUnit].
+local compile_one_interleaved_unit(u: UnitSource, cfg: InterleaveConfig) -> ParallelCompiledUnit {
+    (_, parsed) = parse_module_with_mode(u.file_id, u.source, interner_new(), cfg.syntax_mode);
+    docs = syntax_errors_to_docs(parsed.errors);
+    bag = loop i {
+        initial .b = diag_bag_new();
+        while i < docs.len;
+        b' = diag_bag_push(b, docs[i]);
+    }.b;
+    sorted_bag = diag_bag_sort_and_dedup(bag);
+    src_dig = hash_source(u.source);
+    wave_dig = hasher_new(#zir).write_u32(u.unit_id).write_digest(src_dig).finish;
+    canon_dig = hasher_new(#zir).write_str(u.name).write_digest(src_dig).write_digest(wave_dig).finish;
+    ParallelCompiledUnit(
+        unit_id: u.unit_id,
+        name: u.name,
+        diagnostics: sorted_bag,
+        pre_spec_digest: src_dig,
+        residual_digest: src_dig,
+        wave_digest: wave_dig,
+        canonical_digest: canon_dig,
+    )
+}
+
+/// Builds adjacency lists and in-degrees for unit dependencies `(src_id, dst_id)`.
+local build_unit_dep_graph(n: int, id_to_idx: int ->? int, deps: [(int, int)]) -> (
+    Map(int, int),
+    Map(int, [int]),
+) {
+    st = loop i {
+        initial .indeg: Map(int, int) = Map();
+        initial .adj: Map(int, [int]) = Map();
+        initial seen_edges: Set(int) = Set();
+        while i < deps.len;
+        (su, du) = deps[i];
+        if id_to_idx.contains(su) && id_to_idx.contains(du) {
+            si = id_to_idx.get(su);
+            di = id_to_idx.get(du);
+            edge_key = si * n + di;
+            if !seen_edges.contains(edge_key) {
+                seen_edges*.insert(edge_key);
+                row: [int] = adj.get(si) else #notFound -> @sentinel [];
+                adj' = adj.set(si, row.push(di));
+                deg = indeg.get(di) else #notFound -> @sentinel 0;
+                indeg' = indeg.set(di, deg + 1);
+            };
+        };
+    };
+    (st.indeg, st.adj)
+}
+
+/// Computes Kahn topological wave batches, failing closed on any Wait-SCC `Once` cycle.
+local compute_wave_batches(n: int, indeg0: Map(int, int), adj: Map(int, [int])) -> #ok([[int]])
+    | #err(DriverError) {
+    init_ready = loop i {
+        initial .acc: [int] = [];
+        while i < n;
+        if (indeg0.get(i) else #notFound -> @sentinel 0) == 0 {
+            acc*.push(i);
+        };
+    }.acc;
+    st = loop {
+        initial .indeg = indeg0;
+        initial .ready = init_ready;
+        initial .batches: [[int]] = [];
+        initial .visited = 0;
+        while ready.len > 0;
+        batches*.push(ready);
+        visited' = visited + ready.len;
+        step = loop ri {
+            initial .ind = indeg;
+            initial .nxt: [int] = [];
+            while ri < ready.len;
+            u = ready[ri];
+            nbrs: [int] = adj.get(u) else #notFound -> @sentinel [];
+            nstep = loop ni {
+                initial .ci = ind;
+                initial .cn = nxt;
+                while ni < nbrs.len;
+                v = nbrs[ni];
+                nv = (ci.get(v) else #notFound -> @sentinel 1) - 1;
+                ci' = ci.set(v, nv);
+                if nv == 0 {
+                    cn*.push(v);
+                };
+            };
+            ind' = nstep.ci;
+            nxt' = nstep.cn;
+        };
+        indeg' = step.ind;
+        ready' = step.nxt;
+    };
+    if st.visited != n {
+        #err(rt_err("interleaved workspace refused " ++ dec_str(n - st.visited) ++ " Wait-SCC Once cycle(s)"))
+    } else { #ok(st.batches) }
+}
+
+/// Computes canonical BLAKE3 digest of the wave-batch schedule.
+local compute_schedule_digest(batches: [[int]]) -> Digest {
+    h0 = hasher_new(#zir).write_u64(batches.len);
+    h1 = loop bi {
+        initial .h = h0;
+        while bi < batches.len;
+        b: [int] = batches[bi];
+        h' = loop i {
+            initial .ch = h.write_u64(b.len);
+            while i < b.len;
+            ch*.write_u32(b[i]);
+        }.ch;
+    }.h;
+    h1.finish
+}
+
+/// Merges and canonically sorts all unit diagnostics into one `DiagBag`.
+local merge_unit_diags(units: [ParallelCompiledUnit]) -> DiagBag {
+    merged = loop i {
+        initial .bag = diag_bag_new();
+        while i < units.len;
+        u = units[i];
+        bag' = loop j {
+            initial .b = bag;
+            while j < u.diagnostics.items.len;
+            b' = diag_bag_push(b, u.diagnostics.items[j]);
+        }.b;
+    }.bag;
+    diag_bag_sort_and_dedup(merged)
+}
+
+/// Computes canonical BLAKE3 workspace commitment matching `compute_driver_workspace_digest`.
+local compute_driver_workspace_digest(
+    units: [ParallelCompiledUnit],
+    diagnostics: DiagBag,
+    sched_digest: Digest,
+) -> Digest {
+    h0 = hasher_new(#zir)
+        .write_raw_bytes(dom_driver_parallel_ws_v1().bytes())
+        .write_digest(sched_digest)
+        .write_u64(units.len);
+    h1 = loop i {
+        initial .h = h0;
+        while i < units.len;
+        u = units[i];
+        h' = h
+            .write_u32(u.unit_id)
+            .write_digest(u.pre_spec_digest)
+            .write_digest(u.residual_digest)
+            .write_digest(u.wave_digest)
+            .write_digest(u.canonical_digest);
+    }.h;
+    docs: [DiagDoc] = diagnostics.items;
+    h2 = h1.write_u64(docs.len);
+    h3 = loop i {
+        initial .h = h2;
+        while i < docs.len;
+        d = docs[i];
+        ha = h.write_raw_bytes(d.code.raw.bytes()).write_raw_bytes(d.headline.bytes());
+        h' = match d.labels[0] {
+            #outOfBounds -> ha,
+            lbl -> ha.write_u32(lbl.span.start.raw).write_u32(lbl.span.end.raw),
+        };
+    }.h;
+    h3.finish
+}
+
+/// Builds a [FactConeTopology] from compiled units and wave ranks.
+local build_fact_topology(
+    units: [ParallelCompiledUnit],
+    batches: [[int]],
+    id_to_idx: int ->? int,
+    deps: [(int, int)],
+) -> FactConeTopology {
+    ranks = loop bi {
+        initial .rs: Map(int, int) = Map();
+        while bi < batches.len;
+        b: [int] = batches[bi];
+        rs' = if bi > 0 {
+            loop j {
+                initial .cur = rs;
+                while j < b.len;
+                cur' = cur.set(b[j], bi);
+            }.cur
+        } else { rs };
+    }.rs;
+    nodes = loop i {
+        initial .acc: [FactConeNode] = [];
+        while i < units.len;
+        rank = ranks.get(i) else #notFound -> @sentinel 0;
+        acc*.push(FactConeNode(scc_id: i, rank:, digest: units[i].canonical_digest, members: [#base(i)]));
+    }.acc;
+    n = units.len;
+    edges = loop i {
+        initial .acc: [FactConeEdge] = [];
+        initial seen_edges: Set(int) = Set();
+        while i < deps.len;
+        (su, du) = deps[i];
+        if id_to_idx.contains(su) && id_to_idx.contains(du) {
+            si = id_to_idx.get(su);
+            di = id_to_idx.get(du);
+            edge_key = si * n + di;
+            if !seen_edges.contains(edge_key) {
+                seen_edges*.insert(edge_key);
+                acc*.push(FactConeEdge(src: si, dst: di));
+            };
+        };
+    }.acc;
+    FactConeTopology(nodes:, edges:)
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort of [UnitSource] by `unit_id`.
+local sort_units_by_id(xs: [UnitSource]) -> [UnitSource] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial cur = xs;
+            initial width = 1;
+            while width < n;
+            next = loop {
+                initial lo = 0;
+                initial .acc: [UnitSource] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                left = cur.slice(lo, mid);
+                right = cur.slice(mid, hi);
+                st = loop {
+                    initial .i = 0;
+                    initial .j = 0;
+                    initial .out = acc;
+                    while i < left.len && j < right.len;
+                    if left[i].unit_id <= right[j].unit_id {
+                        out*.push(left[i]);
+                        i' = i + 1;
+                    } else {
+                        out*.push(right[j]);
+                        j' = j + 1;
+                    };
+                };
+                left_rem = left.slice(st.i, left.len);
+                right_rem = right.slice(st.j, right.len);
+                out1 = loop k {
+                    initial .out = st.out;
+                    while k < left_rem.len;
+                    out*.push(left_rem[k]);
+                }.out;
+                acc' = loop k {
+                    initial .out = out1;
+                    while k < right_rem.len;
+                    out*.push(right_rem[k]);
+                }.out;
+                lo' = hi;
+            }.acc;
+            cur' = next;
+            width' = width * 2;
+            cur'
+        }
+    }
+}

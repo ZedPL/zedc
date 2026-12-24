@@ -1,0 +1,248 @@
+//! End-to-end unit tests for `opt.vectorize.slp_plan`: 8/4/2-lane greedy packing, multi-depth Kahn buckets,
+//! `@cryptosafe` & `supports_f64` & scalar-target guards, non-affine swizzle remaps, impure skip, and invalid
+//! ZIR fail-closed rejection.
+
+import hash.digest.{digest_eq, digest_zero};
+import intern.interner.{sym_id};
+import opt.vectorize.slp_plan.{plan_module_slp_packs, plan_module_slp_packs_with_guards};
+import opt.vectorize.slp_plan_core.{SlpPackPlan};
+import opt.vectorize.types.{
+    simd_target_avx2,
+    simd_target_avx512_evl,
+    simd_target_neon,
+    simd_target_scalar_only,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_push_remap_unchecked,
+    builder_record_cryptosafe,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_return};
+import zir.facts.{
+    EdgeFact,
+    domain_summary_from_interval,
+    edge_fact_typed,
+    edge_fact_with_domain,
+    edge_fact_with_purity,
+    int_interval_closed,
+};
+import zir.ir.{ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.remap.{BitSwizzleDetail, NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
+
+/// Helper emitting `n` independent binary `#prim(op)` ops taking `(a, b)` into `rid`.
+local emit_n_prims(
+    b0: ModuleBuilder,
+    rid: RegionId,
+    op: PrimOp,
+    a: ValueId,
+    b: ValueId,
+    fact: EdgeFact,
+    n: int,
+) -> (ModuleBuilder, [NodeId], [ValueId]) {
+    sp = span_synthetic();
+    res = loop i {
+        initial .cur = b0;
+        initial .nids: [NodeId] = [];
+        initial .vids: [ValueId] = [];
+        while i < n;
+        (b1, nid, vid) = match builder_emit_prim(cur, rid, op, [a, b], fact, sp) {
+            #err(_) -> @sentinel ((cur, -1, -1)),
+            ok -> ok,
+        };
+        cur' = b1;
+        nids' = nids.push(nid);
+        vids' = vids.push(vid);
+    };
+    (res.cur, res.nids, res.vids)
+}
+
+/// Builds a valid `ZirModule` with 9 `f32` adds (depth 0), 6 `f64` muls (depth 0), 2 `i64` adds (depth 0), 2
+/// dependent `f32` adds (depth 1), 1 impure `f64` sub, 1 non-SLP `f64` div, and 1 `constVal`.
+local build_rich_slp_module() -> (ZirModule, [NodeId]) {
+    sp = span_synthetic();
+    empty_vs: [ValueId] = [];
+    f32_ef = edge_fact_typed(#f32);
+    f64_ef = edge_fact_typed(#f64);
+    f64_imp = edge_fact_with_purity(f64_ef, #impure);
+    i64_ef = edge_fact_with_domain(
+        edge_fact_typed(#int),
+        domain_summary_from_interval(int_interval_closed(0, 100)),
+    );
+    ps = [param_spec_new(f32_ef), param_spec_new(f64_ef), param_spec_new(i64_ef)];
+    (b1, _fid, rid, pvals) = match builder_begin_function(builder_new(), sym_id(1), ps, true, sp) {
+        #err(_) -> @sentinel ((builder_new(), 0, 0, empty_vs)),
+        ok -> ok,
+    };
+    pf32 = get_int(pvals, 0, 0);
+    pf64 = get_int(pvals, 1, 0);
+    pi64 = get_int(pvals, 2, 0);
+    (b2, _, _vc) = match builder_emit_const(b1, rid, #int(1), i64_ef, sp) {
+        #err(_) -> @sentinel ((b1, -1, -1)),
+        ok -> ok,
+    };
+    (b3, _, _vdiv) = match builder_emit_prim(b2, rid, #div, [pf64, pf64], f64_ef, sp) {
+        #err(_) -> @sentinel ((b2, -1, -1)),
+        ok -> ok,
+    };
+    (b4, _, _vimp) = match builder_emit_prim(b3, rid, #sub, [pf64, pf64], f64_imp, sp) {
+        #err(_) -> @sentinel ((b3, -1, -1)),
+        ok -> ok,
+    };
+    (b5, n_f32, v_f32) = emit_n_prims(b4, rid, #add, pf32, pf32, f32_ef, 9);
+    (b6, _n_f64, _v_f64) = emit_n_prims(b5, rid, #mul, pf64, pf64, f64_ef, 6);
+    (b7, _n_i64, v_i64) = emit_n_prims(b6, rid, #add, pi64, pi64, i64_ef, 2);
+    d0a = get_int(v_f32, 0, pf32);
+    d0b = get_int(v_f32, 1, pf32);
+    (b8, _n_d1, _v_d1) = emit_n_prims(b7, rid, #add, d0a, d0b, f32_ef, 2);
+    ret_v = get_int(v_i64, 0, pi64);
+    b9 = match builder_set_region_results(b8, rid, [ret_v]) { #err(_) -> @sentinel b8, ok -> ok };
+    (b10, _) = match builder_emit_return(b9, rid, [ret_v], sp) { #err(_) -> @sentinel ((b9, -1)), ok -> ok };
+    (builder_finish(b10), n_f32)
+}
+
+/// Tests greedy 8/4/2-lane packing, leftovers, multi-depth buckets, digests, and guard combinations.
+test_slp_plan_packing_and_guards() -> bool {
+    (m, n_f32) = build_rich_slp_module();
+    avx2 = simd_target_avx2();
+    avx512 = simd_target_avx512_evl();
+    neon = simd_target_neon();
+    sc = simd_target_scalar_only();
+    no_f64 = avx2 with { supports_f64 = false };
+    crypto_t = avx2 with { is_cryptosafe_target = true };
+    p_avx2 = match plan_module_slp_packs(m, avx2, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 18 && pl.skipped_nodes == 2 && pl.packs.len == 5,
+        _ -> false,
+    };
+    d_eq = match plan_module_slp_packs(m, avx512, false) {
+        (p1 is SlpPackPlan) -> match plan_module_slp_packs(m, avx512, false) {
+            (p2 is SlpPackPlan) -> digest_eq(p1.plan_digest, p2.plan_digest),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    p_neon = match plan_module_slp_packs(m, neon, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 18 && pl.skipped_nodes == 2,
+        _ -> false,
+    };
+    p_cs_flag = match plan_module_slp_packs(m, avx2, true) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 2 && pl.skipped_nodes == 18 && pl.is_cryptosafe,
+        _ -> false,
+    };
+    p_cs_target = match plan_module_slp_packs(m, crypto_t, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 2 && pl.skipped_nodes == 18,
+        _ -> false,
+    };
+    m_cs = m with { cryptosafe_funcs = [0] };
+    p_cs_mod = match plan_module_slp_packs(m_cs, avx2, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 2 && pl.skipped_nodes == 18,
+        _ -> false,
+    };
+    p_nof64 = match plan_module_slp_packs(m, no_f64, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 12 && pl.skipped_nodes == 8,
+        _ -> false,
+    };
+    p_sc = match plan_module_slp_packs(m, sc, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 0 && pl.skipped_nodes == 20 && pl.packs.len == 0,
+        _ -> false,
+    };
+    g0 = get_int(n_f32, 0, -1);
+    p_guard = match plan_module_slp_packs_with_guards(m, [g0], avx2, false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 18 && pl.skipped_nodes == 2,
+        _ -> false,
+    };
+    p_avx2 && d_eq && p_neon && p_cs_flag && p_cs_target && p_cs_mod && p_nof64 && p_sc && p_guard
+}
+
+/// Tests `collect_non_affine_nodes` via `module.remaps` (affine, non-affine XOR swizzle, and `#none` cert)
+/// plus `#invalidZir` fail-closed error path.
+test_slp_plan_remaps_and_invalid_zir() -> bool {
+    sp = span_synthetic();
+    empty_vs: [ValueId] = [];
+    ef_int = edge_fact_typed(#int);
+    ps = [param_spec_new(ef_int), param_spec_new(ef_int)];
+    (b1, fid, rid, pvals) = match builder_begin_function(builder_new(), sym_id(2), ps, true, sp) {
+        #err(_) -> @sentinel ((builder_new(), 0, 0, empty_vs)),
+        ok -> ok,
+    };
+    p0 = get_int(pvals, 0, 0);
+    p1 = get_int(pvals, 1, 0);
+    (b2, n_swiz, _v0) = match builder_emit_prim(b1, rid, #reindex, [p0, p1], ef_int, sp) {
+        #err(_) -> @sentinel ((b1, 0, 0)),
+        ok -> ok,
+    };
+    (b3, n_aff, _v1) = match builder_emit_prim(b2, rid, #reindex, [p0, p1], ef_int, sp) {
+        #err(_) -> @sentinel ((b2, 0, 0)),
+        ok -> ok,
+    };
+    (b4, n_grp, v2) = match builder_emit_prim(b3, rid, #group, [p0, p1], ef_int, sp) {
+        #err(_) -> @sentinel ((b3, 0, 0)),
+        ok -> ok,
+    };
+    swiz_cert = ZirInjectivityCert(
+        catalog_version: 2,
+        entry: #bitSwizzleAffine,
+        invertibility: #bijective,
+        requires_collision_atom: false,
+        digest: digest_zero(),
+        detail: #bitSwizzle(
+            BitSwizzleDetail(width_bits: 2, basis_masks: [2, 1], inverse_masks: [2, 1], outer_affine: #none),
+        ),
+        sub_witnesses: [],
+    );
+    aff_cert = ZirInjectivityCert(
+        catalog_version: 2,
+        entry: #identity,
+        invertibility: #bijective,
+        requires_collision_atom: false,
+        digest: digest_zero(),
+        detail: #identity,
+        sub_witnesses: [],
+    );
+    rm_swiz = NodeRemapInfo(
+        node: n_swiz,
+        op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+        cert: #some(swiz_cert),
+        lineage: #preserve,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+    );
+    rm_aff = NodeRemapInfo(
+        node: n_aff,
+        op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+        cert: #some(aff_cert),
+        lineage: #preserve,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+    );
+    rm_grp = NodeRemapInfo(
+        node: n_grp,
+        op: #group,
+        cert: #none,
+        lineage: #widen,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+    );
+    b5 = match builder_push_remap_unchecked(b4, rm_swiz) { #err(_) -> @sentinel b4, ok -> ok };
+    b6 = match builder_push_remap_unchecked(b5, rm_aff) { #err(_) -> @sentinel b5, ok -> ok };
+    b7 = match builder_push_remap_unchecked(b6, rm_grp) { #err(_) -> @sentinel b6, ok -> ok };
+    b8 = builder_record_cryptosafe(b7, fid);
+    b9 = match builder_set_region_results(b8, rid, [v2]) { #err(_) -> @sentinel b8, ok -> ok };
+    (b10, _) = match builder_emit_return(b9, rid, [v2], sp) { #err(_) -> @sentinel ((b9, -1)), ok -> ok };
+    m_remaps = builder_finish(b10);
+    remaps_ok = match plan_module_slp_packs(m_remaps, simd_target_avx2(), false) {
+        (pl is SlpPackPlan) -> pl.packed_nodes == 0 && pl.skipped_nodes == 0,
+        _ -> false,
+    };
+    m_bad = zir_module_new() with { edge_facts = [ef_int] };
+    bad_ok = plan_module_slp_packs(m_bad, simd_target_avx2(), false) is #invalidZir(_);
+    remaps_ok && bad_ok
+}

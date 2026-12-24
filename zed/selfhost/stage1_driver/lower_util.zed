@@ -1,0 +1,498 @@
+//! Operator tables, typed value extractors, flattening, and binding helpers (`PortCaps = []`).
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR_ADD, IR_DIV, IR_MOD, IR_MUL, IR_SUB};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.gen_keys.{InitTarget};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.rc_lower.{emit_load_typed_word};
+import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.lower_box.{coerce_val_to_type, emit_rt_call_word, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_box_pred.{retype_loop_shape, widen_loop_ty};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerSt, LowerVal, Machine};
+import stage1_driver.lower_num_alg.{propagate_wild_atoms};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{
+    S1Type,
+    s1_assignable_env,
+    s1_is_bool_compat,
+    s1_is_f64_compat,
+    s1_is_int_compat,
+    s1_type_describe,
+    s1_type_is_tagged,
+    s1_union_members_env,
+};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+import stage1_driver.rc_meta.{RC_LAYOUT};
+
+/// Pops the top [LowerVal] from [m], returning `(rest_vals, val)` or `#err`.
+pop_val(m: Machine) -> ([LowerVal], LowerVal) | CompileErr = match m.vals.pop() {
+    #empty -> err_lower("internal value stack underflow"),
+    pair -> pair,
+};
+
+/// Returns the static [S1Type] carried by [lv].
+lower_val_type(lv: LowerVal) -> S1Type = val_type_of(lv);
+
+/// Extracts the scalar vreg ID from [val], failing closed on non-scalars.
+expect_scalar_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+    #val(v, _) -> v,
+    #agg(_) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg),
+    #boxed(_, ty) -> err_check(
+        "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+    #tagged(_, pv, ty) -> match ty {
+        #union(_) -> pv,
+        _ -> err_check(
+            "type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+        ),
+    },
+    #arr(_, _, _) -> err_check("type mismatch: expected scalar value in " ++ ctx_msg ++ ", got `[..]`"),
+    #void -> err_check("type mismatch: effect-only expression produces no value in " ++ ctx_msg),
+    #term -> err_lower("unexpected terminated branch value in " ++ ctx_msg),
+};
+
+/// Extracts an integer scalar vreg from [val], failing closed on `#bool` or non-scalars.
+expect_int_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+    #val(v, ty) -> if s1_is_int_compat(ty)
+        || match ty { #union(_) -> true, _ -> false } then v else err_check(
+        "type mismatch: expected `int` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+    _ -> expect_scalar_vreg(val, ctx_msg),
+};
+
+/// Extracts an `f64` scalar vreg from [val], failing closed on non-`f64` values.
+expect_f64_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+    #val(v, ty) -> if s1_is_f64_compat(ty) then v else err_check(
+        "type mismatch: expected `f64` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+    _ -> expect_scalar_vreg(val, ctx_msg),
+};
+
+/// Extracts a boolean scalar vreg from [val], failing closed on `#int` or non-scalars.
+expect_bool_vreg(val: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match val {
+    #val(v, ty) -> if s1_is_bool_compat(ty) then v else err_check(
+        "type mismatch: expected `bool` in " ++ ctx_msg ++ ", got `" ++ s1_type_describe(ty) ++ "`",
+    ),
+    _ -> expect_scalar_vreg(val, ctx_msg),
+};
+
+/// Flattens any [LowerVal] into its ordered SSA scalar vreg list for loop headers, breaks, and joins.
+flatten_lower_val(lv: LowerVal) -> [int] = match lv {
+    #val(v, _) -> [v],
+    #tagged(tv, pv, _) -> [tv, pv],
+    #arr(ptr, _, _) -> [ptr],
+    #boxed(ptr, _) -> [ptr],
+    #agg(ag) -> ag.slots,
+    #void -> [],
+    #term -> [],
+};
+
+/// Reconstructs a [LowerVal] matching [tmpl] from flat [vregs] starting at [off], returning
+/// `(val, next_off)`.
+unflatten_lower_val(tmpl: LowerVal, vregs: [int], off: int) -> (LowerVal, int) = match tmpl {
+    #val(_, ty) -> (#val(gi(vregs, off, 0), ty), off + 1),
+    #tagged(_, _, ty) -> (#tagged(gi(vregs, off, 0), gi(vregs, off + 1, 0), ty), off + 2),
+    #arr(_, ety, _) -> (#arr(gi(vregs, off, 0), ety, -1), off + 1),
+    #boxed(_, ty) -> (#boxed(gi(vregs, off, 0), ty), off + 1),
+    #agg(ag) -> {
+        n = ag.slots.len;
+        rebuilt = loop k {
+            initial .fm: Map(Utf8String, int) = Map();
+            initial .sl: [int] = [];
+            while k < n;
+            v = gi(vregs, off + k, 0);
+            nm = if k >= 0 && k < ag.slot_names.len { ag.slot_names[k] } else { "" };
+            sl' = sl.push(v);
+            if nm != "" {
+                fm' = fm.set(nm, v);
+            };
+        };
+        (
+            #agg(
+                AggVal(
+                    fields: rebuilt.fm,
+                    field_types: ag.field_types,
+                    slot_names: ag.slot_names,
+                    slots: rebuilt.sl,
+                    slot_types: ag.slot_types,
+                    ty: ag.ty,
+                ),
+            ),
+            off + n,
+        )
+    },
+    #void -> (#void, off),
+    #term -> (#term, off),
+};
+
+/// Maps an integer arithmetic `BinOp` to its Low-ZIR opcode, or `-1` if not arithmetic.
+bin_op_to_arith_ir(op: BinOp) -> int = match op {
+    #add -> IR_ADD,
+    #sub -> IR_SUB,
+    #mul -> IR_MUL,
+    #div -> IR_DIV,
+    #intDiv -> IR_DIV,
+    #mod -> IR_MOD,
+    _ -> -1,
+};
+
+/// Maps a comparison `BinOp` to its x86-64 condition code (`CC_*`), or `-1` if not a comparison.
+bin_op_to_cmp_cc(op: BinOp) -> int = match op {
+    #eq -> CC_E,
+    #ne -> CC_NE,
+    #lt -> CC_L,
+    #le -> CC_LE,
+    #gt -> CC_G,
+    #ge -> CC_GE,
+    _ -> -1,
+};
+
+/// Returns `true` iff builtin call [name] is a pure constant-time bitwise operator.
+is_pure_bitwise_builtin(name: Utf8String) -> bool = name == "bitAnd"
+    || name == "bitOr"
+    || name == "bitXor"
+    || name == "shl"
+    || name == "shr";
+
+/// Pushes all value expressions of [args] onto worklist [stack].
+local push_call_arg_exprs(stack: [ExprId], args: [CallArg]) -> [ExprId] = loop k {
+    initial .s = stack;
+    while k < args.len;
+    s' = match args[k] { arg -> match arg.value { #none -> s, v -> s.push(v) } };
+}.s;
+
+/// Iteratively checks whether expression [root] is strictly pure, call-free, loop-free, memory-free, and
+/// div-free so that a `@cryptosafe` `if` may safely flatten into branchless `IR_SELECT` (`cmovne`).
+is_pure_ct_expr(arena: AstArena, it: StringInterner, root: ExprId) -> bool = loop {
+    initial stack: [ExprId] = [root];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    popped = stack.pop();
+    step = match popped {
+        (rest, eid) -> match arena_expr(arena, eid) {
+            #int(_) -> (rest, ok),
+            #bool(_) -> (rest, ok),
+            #name(_) -> (rest, ok),
+            #unary(u) -> (rest.push(u.operand), ok),
+            #binary(bin) -> {
+                bad_div = match bin.op {
+                    #div -> true,
+                    #intDiv -> true,
+                    #mod -> true,
+                    #pow -> true,
+                    _ -> false,
+                };
+                if bad_div then (rest, false) else (rest.push(bin.lhs).push(bin.rhs), ok)
+            },
+            #if(ife) -> match ife.else_branch {
+                #none -> (rest, false),
+                eb -> (rest.push(ife.cond).push(ife.then_branch).push(eb), ok),
+            },
+            #block(blk) -> if blk.stmts.len == 0 {
+                match blk.tail { #none -> (rest, false), tid -> (rest.push(tid), ok) }
+            } else { (rest, false) },
+            #call(c) -> match arena_expr(arena, c.callee) {
+                #name(sym) -> if is_pure_bitwise_builtin(interner_resolve_or_empty(it, sym))
+                    && c.args.len == 2 { (push_call_arg_exprs(rest, c.args), ok) } else { (rest, false) },
+                _ -> (rest, false),
+            },
+            #field(f) -> (rest.push(f.receiver), ok),
+            _ -> (rest, false),
+        },
+    };
+    (stack', ok') = step;
+}.ok;
+
+/// Looks up the current [LowerVal] of loop variable [name] (pending primed update first, else lexical env).
+lookup_loop_val(
+    env: Map(Utf8String, LowerVal),
+    primed: Map(Utf8String, LowerVal),
+    name: Utf8String,
+) -> LowerVal | #none = match primed.get(name) {
+    #notFound -> match env.get(name) { #notFound -> #none, lv -> lv },
+    lv -> lv,
+};
+
+/// Validates declared type [ty_opt] against lowered [val] and coerces containers/tagged values.
+local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: LowerVal) -> (LowerSt, LowerVal)
+    | CompileErr = match ty_opt {
+    #none -> (st, val),
+    tid -> match resolve_s1_type(
+        ro.arena,
+        ro.it,
+        ro.mod_env.struct_canon,
+        ro.mod_env.aliases,
+        ro.mod_env.alias_canon,
+        tid,
+    ) {
+        #unknownType(unm) -> err_check("unknown binding type `" ++ unm ++ "`"),
+        want_ty -> match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), val, want_ty) {
+            #err(e) -> #err(e),
+            (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
+        },
+    },
+};
+
+/// Records one single-variable primed update `base' = val`, enforcing loop-variable validity and
+/// single-mutation-per-iteration (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
+local assign_primed_var(ro: LowerRo, st: LowerSt, nm: Utf8String, base: Utf8String, val: LowerVal) -> LowerSt
+    | CompileErr {
+    if !st.in_loop { err_check("primed update `" ++ nm ++ "` outside loop") } else if base
+        == st.loop_step_var {
+        err_check("cannot assign to immutable loop step variable `" ++ nm ++ "`")
+    } else if st.primed_written.contains(base) {
+        err_check("duplicate next-state assignment to `" ++ nm ++ "` in same iteration")
+    } else {
+        shape_idx = loop k {
+            initial .found = -1;
+            while k < st.loop_vars.len && found < 0;
+            if st.loop_vars[k] == base {
+                found' = k;
+            };
+        }.found;
+        if shape_idx < 0 { err_check("unknown loop state variable `" ++ nm ++ "`") } else {
+            tmpl = if shape_idx >= 0 && shape_idx < st.loop_shapes.len { st.loop_shapes[shape_idx] } else {
+                #void
+            };
+            want_ty = val_type_of(tmpl);
+            got_ty = val_type_of(val);
+            eff_ty = widen_loop_ty(ro.mod_env.aliases, want_ty, got_ty);
+            shapes2 = if shape_idx >= 0 && shape_idx < st.loop_shapes.len {
+                st.loop_shapes.set(shape_idx, retype_loop_shape(tmpl, eff_ty))
+                    else #outOfBounds -> @sentinel st.loop_shapes
+            } else { st.loop_shapes };
+            match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), val, eff_ty) {
+                #err(e) -> #err(e),
+                (em1, cv0) -> {
+                    (em2, cv) = match (tmpl, cv0) {
+                        (#agg(tag_ag), #boxed(p, _)) -> unbox_word_to_val(ro.mod_env, em1, p, tag_ag.ty),
+                        _ -> (em1, cv0),
+                    };
+                    st with {
+                        b = em2.b,
+                        exts = em2.exts,
+                        env = st.env.set(nm, cv),
+                        primed = st.primed.set(base, cv),
+                        primed_written = st.primed_written.insert(base),
+                        loop_shapes = shapes2,
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Binds one single target [bt] to [ev] in [st].
+local bind_one_target(ro: LowerRo, st: LowerSt, bt: BindTarget, ev: LowerVal) -> LowerSt
+    | CompileErr = match bt {
+    #wild -> propagate_wild_atoms(ro, st, ev),
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        match primed_base_of(nm) {
+            #none -> st with { env = st.env.set(nm, ev) },
+            base -> assign_primed_var(ro, st, nm, base, ev),
+        }
+    },
+};
+
+/// Unwraps a tagged union value matching an [arity]-element tuple for multi-target destructuring.
+local unwrap_tagged_multi_val(ro: LowerRo, st1: LowerSt, arity: int, val: LowerVal) -> (
+    LowerSt,
+    LowerVal,
+) = match val {
+    #tagged(_, pv, ty) -> {
+        ms = s1_union_members_env(ro.mod_env.aliases, ty);
+        scan = loop k {
+            initial .found: S1Type | #none = #none;
+            initial .has_any = false;
+            while k < ms.len && match found { #none -> true, _ -> false };
+            if match ms[k] { #tuple(ts) -> ts.len == arity, _ -> false } {
+                found' = ms[k];
+            } else if match ms[k] { #any -> true, _ -> false } {
+                has_any' = true;
+            };
+        };
+        match scan.found {
+            #none -> if scan.has_any then (st1, #val(pv, #any)) else (st1, val),
+            tt -> {
+                (em1, lv) = unbox_word_to_val(ro.mod_env, Emit(b: st1.b, exts: st1.exts), pv, tt);
+                (st1 with { b = em1.b, exts = em1.exts }, lv)
+            },
+        }
+    },
+    other -> (st1, other),
+};
+
+/// Destructures multi-target tuple/aggregate binding [targets] against [val].
+local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: LowerVal) -> LowerSt
+    | CompileErr {
+    (st0, uval) = unwrap_tagged_multi_val(ro, st1, targets.len, val);
+    match uval {
+        #agg(ag) -> if ag.slots.len < targets.len { err_check("tuple destructuring arity mismatch") } else {
+            res = loop k {
+                initial .cur = st0;
+                initial .err: CompileErr | #none = #none;
+                while k < targets.len && match err { #none -> true, _ -> false };
+                wk = gi(ag.slots, k, 0);
+                vt = if k >= 0 && k < ag.slot_types.len { ag.slot_types[k] } else { #int };
+                (em1, ev) = unbox_word_to_val(ro.mod_env, Emit(b: cur.b, exts: cur.exts), wk, vt);
+                match bind_one_target(ro, cur with { b = em1.b, exts = em1.exts }, targets[k], ev) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    s3 -> {
+                        cur' = s3;
+                    },
+                };
+            };
+            match res.err { #none -> res.cur, e -> e }
+        },
+        #boxed(ptr, ty) -> {
+            etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
+            if etys.len > 0 && etys.len < targets.len {
+                err_check("tuple destructuring arity mismatch")
+            } else {
+                res = loop k {
+                    initial .cur = st0;
+                    initial .err: CompileErr | #none = #none;
+                    while k < targets.len && match err { #none -> true, _ -> false };
+                    vt = if k >= 0 && k < etys.len { etys[k] } else { #any };
+                    (em2, ev) = if vt is #any {
+                        (b1, iv) = irb_const_i64(cur.b, k);
+                        (em_w, _tv, wk) = emit_rt_call_word(
+                            ro.mod_env.fns.len,
+                            Emit(b: b1, exts: cur.exts),
+                            "s1_box_get_rc_word",
+                            [ptr, iv],
+                        );
+                        (em_w, #val(wk, #any))
+                    } else {
+                        (b1, wk) = emit_load_typed_word(
+                            ro.mod_env,
+                            cur.b,
+                            ptr,
+                            k * RC_LAYOUT[#wordBytes],
+                            vt,
+                        );
+                        unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, vt)
+                    };
+                    match bind_one_target(ro, cur with { b = em2.b, exts = em2.exts }, targets[k], ev) {
+                        #err(e) -> {
+                            err' = #err(e);
+                        },
+                        s3 -> {
+                            cur' = s3;
+                        },
+                    };
+                };
+                match res.err { #none -> res.cur, e -> e }
+            }
+        },
+        #val(ptr, #any) -> {
+            res = loop k {
+                initial .cur = st0;
+                initial .err: CompileErr | #none = #none;
+                while k < targets.len && match err { #none -> true, _ -> false };
+                (b1, iv) = irb_const_i64(cur.b, k);
+                (em1, _tv, wk) = emit_rt_call_word(
+                    ro.mod_env.fns.len,
+                    Emit(b: b1, exts: cur.exts),
+                    "s1_box_get_rc_word",
+                    [ptr, iv],
+                );
+                (ncur, nerr) = match bind_one_target(
+                    ro,
+                    cur with { b = em1.b, exts = em1.exts },
+                    targets[k],
+                    #val(wk, #any),
+                ) {
+                    #err(e) -> (cur, #err(e)),
+                    s3 -> (s3, err),
+                };
+                cur' = ncur;
+                err' = nerr;
+            };
+            match res.err { #none -> res.cur, e -> e }
+        },
+        _ -> err_check("multi-target binding requires tuple or aggregate value"),
+    }
+}
+
+/// Binds statement binding [targets] against lowered [raw_val], checking [ty_opt] and single-mutation rules.
+bind_stmt_targets(
+    ro: LowerRo,
+    st: LowerSt,
+    targets: [BindTarget],
+    ty_opt: TypeId | #none,
+    raw_val: LowerVal,
+) -> LowerSt | CompileErr = match raw_val {
+    #void -> err_check("cannot bind effect-only expression with no value"),
+    #term -> err_lower("cannot bind terminated expression"),
+    _ -> match check_bind_type(ro, st, ty_opt, raw_val) {
+        #err(e) -> #err(e),
+        (st1, val) -> if targets.len == 1 { bind_one_target(ro, st1, targets[0], val) } else {
+            bind_multi_targets(ro, st1, targets, val)
+        },
+    },
+};
+
+/// Extracts single-variable or multi-variable `initial` target names and optional type annotation from
+/// [target].
+extract_init_target_info(it: StringInterner, target: InitTarget) -> ([Utf8String], TypeId | #none)
+    | CompileErr = match target {
+    #typed(t) -> ([interner_resolve_or_empty(it, t.name)], t.ty),
+    #names(ns) -> {
+        names = loop k {
+            initial .out: [Utf8String] = [];
+            while k < ns.len;
+            out' = match ns[k] { sym -> out.push(interner_resolve_or_empty(it, sym)) };
+        }.out;
+        (names, #none)
+    },
+    #frameBoundary(_) -> ([], #none),
+    #indexed(_) -> ([], #none),
+};
+
+/// Unwraps a tagged union containing exactly one non-atom member (e.g. `AnchorSig | #none`) to its payload.
+unwrap_tagged_single_val(ro: LowerRo, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
+    #tagged(_, pv, ty) -> {
+        ms = s1_union_members_env(ro.mod_env.aliases, ty);
+        res = loop k {
+            initial .found: S1Type | #none = #none;
+            initial .cnt = 0;
+            while k < ms.len;
+            mt = ms[k];
+            is_atom = match mt { #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+            if !is_atom {
+                found' = mt;
+                cnt' = cnt + 1;
+            };
+        };
+        if res.cnt == 1 then match res.found {
+            #none -> (em, lv),
+            inner -> unbox_word_to_val(ro.mod_env, em, pv, inner),
+        } else (em, lv)
+    },
+    _ -> (em, lv),
+};
+
+/// Compile-time safe `i64` arithmetic bounds (`#constLim = 2^30 - 1`, `#negMin = -i64::MAX`).
+SAFE_I64_BOUNDS = { #constLim -> 1073741823, #negMin -> -9223372036854775807 };
+
+/// Returns `true` iff [c] lies in `[-constLim, constLim]` (safe for unchecked `i64` `+`/`-`/`*`).
+const_fits_safe_i30(c: int) -> bool = c >= -SAFE_I64_BOUNDS[#constLim] && c <= SAFE_I64_BOUNDS[#constLim];
+
+/// Returns `true` when [lv] is a composite aggregate, boxed tuple/struct, map, or set value.
+is_composite_eq_val(lv: LowerVal) -> bool = match lv {
+    #agg(_) -> true,
+    #boxed(_, _) -> true,
+    #val(_, #map(_, _)) -> true,
+    #val(_, #set(_)) -> true,
+    _ -> false,
+};

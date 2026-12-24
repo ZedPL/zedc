@@ -1,0 +1,491 @@
+//! Coverage tests for `stage.spec_dedup_emit`.
+
+import hash.digest.{digest_zero};
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+import resolve.model.{DefId};
+import span.types.{span_synthetic};
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
+import stage.p2_core.dag_types.{CompileNodeId};
+import stage.residual.{ResidualZir, build_residual_zir};
+import stage.spec.{SpecOutcome, compute_spec_key, spec_dead_branches_new, specialized_unit_empty};
+import stage.spec_dedup.{CanonicalSpecHash, SpecDedupEntry, canonical_spec_id_eq, spec_dedup_table_new};
+import stage.spec_dedup.fold.{CandidateOutput};
+import stage.spec_dedup.hash_plan.{DedupPlan};
+import stage.spec_dedup.meta.{DeclMeta, SpecDedupInput};
+import stage.spec_dedup_emit.{
+    emit_deduplicated_residual,
+    finalize_dedup_unit,
+    intern_unique_spec_name,
+    resolve_spec_id,
+};
+import stage.tree_shake.{identity_tree_shake_stats};
+import syntax.ast.{arena_new};
+import zir.builder.{
+    ModuleBuilder,
+    builder_attach_keypath,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_push_remap_unchecked,
+    builder_record_cryptosafe,
+    builder_record_intrinsic,
+    builder_record_memoized,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{
+    builder_emit_apply,
+    builder_emit_const,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_load_param,
+    builder_emit_par_fork,
+    builder_emit_port_call,
+    builder_emit_prim,
+    builder_emit_return,
+};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Node, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{id_span_new};
+import zir.keypath.{keypath_root, origin_synthetic, value_keypath_root};
+import zir.par_fork.{ParForkEmitSpec, work_quantum_zero};
+import zir.rc_model.{module_rc_plan_empty};
+import zir.remap.{NodeRemapInfo};
+
+/// Helper checking `emit_deduplicated_residual` returns `#err(#invalidZir(_))`.
+local is_iz_err(
+    inp: SpecDedupInput,
+    cand: CandidateOutput,
+    plan: DedupPlan,
+    it: StringInterner,
+) -> bool = emit_deduplicated_residual(inp, cand, plan, it) is #err(#invalidZir(_));
+
+/// Helper setting region results, preserving [b] on error.
+local set_res(b: ModuleBuilder, rid: RegionId, vs: [ValueId]) -> ModuleBuilder = builder_set_region_results(
+    b,
+    rid,
+    vs,
+)
+    else #err(_) -> @sentinel b;
+
+/// Builds a tiny valid base ZIR module and `ResidualZir`.
+local mk_tiny_residual() -> (ZirModule, ResidualZir, StringInterner) {
+    sp = span_synthetic();
+    (it, fn_sym) = interner_intern(interner_new(), "base_fn");
+    b0 = builder_new();
+    m = match builder_begin_function(b0, fn_sym, [], true, sp) {
+        #err(_) -> builder_finish(b0),
+        (b1, fid, body, _) -> {
+            b2 = builder_set_entry(b1, fid);
+            match builder_emit_const(b2, body, #int(1), edge_fact_typed(#int), sp) {
+                #err(_) -> builder_finish(b2),
+                (b3, _, cv) -> builder_finish(set_res(b3, body, [cv])),
+            }
+        },
+    };
+    rz = match build_residual_zir(m, Map(), it) {
+        #ok(r) -> r,
+        #err(_) -> ResidualZir(
+            pre_spec_hash: digest_zero(),
+            residual_module: m,
+            residual_rc_plan: module_rc_plan_empty(),
+            side_table: Map(),
+            folded_values: 0,
+            pruned_branches: 0,
+            tree_shake_stats: identity_tree_shake_stats(m),
+        ),
+    };
+    (m, rz, it)
+}
+
+/// Appends the representative clone function (fid 1) and dropped clone function (fid 2).
+local add_rep_and_drop_funcs(b0: ModuleBuilder, s_rep: SymId, s_drop: SymId) -> ModuleBuilder {
+    sp = span_synthetic();
+    inf = edge_fact_typed(#int);
+    b1 = match builder_begin_function(b0, s_rep, [param_spec_new(inf)], false, sp) {
+        #err(_) -> b0,
+        (bx1, _, body1, ps1) -> {
+            q0 = ps1[0] else #outOfBounds -> @sentinel 0;
+            match builder_emit_const(bx1, body1, #int(10), inf, sp) {
+                #err(_) -> bx1,
+                (bx2, _, c10) -> match builder_emit_prim(bx2, body1, #add, [q0, c10], inf, sp) {
+                    #err(_) -> bx2,
+                    (bx3, _, sum1) -> set_res(bx3, body1, [sum1]),
+                },
+            }
+        },
+    };
+    match builder_begin_function(b1, s_drop, [], false, sp) {
+        #err(_) -> b1,
+        (bd1, fid2, body2, _) -> {
+            bd2 = builder_record_intrinsic(
+                builder_record_cryptosafe(builder_record_memoized(bd1, fid2), fid2),
+                fid2,
+                #bitClz,
+            );
+            match builder_emit_const(bd2, body2, #int(0), inf, sp) {
+                #err(_) -> bd2,
+                (bd3, _, z) -> set_res(bd3, body2, [z]),
+            }
+        },
+    }
+}
+
+/// Emits a `Gamma` + `Lambda` + `#indirect`/`#direct` `Apply` + `PortCall` + `Return` chain in [body0].
+local emit_body0_tail(
+    b0: ModuleBuilder,
+    body0: RegionId,
+    p0: ValueId,
+    c_true: ValueId,
+    add_v: ValueId,
+    nid_add: NodeId,
+    s_port: SymId,
+) -> ModuleBuilder {
+    sp = span_synthetic();
+    inf = edge_fact_typed(#int);
+    (b1, gv) = match builder_create_region(b0, #gammaBranch, [param_spec_new(inf)]) {
+        #err(_) -> (b0, add_v),
+        (bd, br0, bp0) -> match builder_create_region(
+            set_res(bd, br0, bp0),
+            #gammaBranch,
+            [param_spec_new(inf)],
+        ) {
+            #err(_) -> (bd, add_v),
+            (be, br1, bp1) -> match builder_emit_gamma(
+                set_res(be, br1, bp1),
+                body0,
+                c_true,
+                [add_v],
+                [br0, br1],
+                [inf],
+                sp,
+            ) {
+                #err(_) -> (be, add_v),
+                (bf, _, outs) -> (bf, outs[0] else #outOfBounds -> @sentinel add_v),
+            },
+        },
+    };
+    (b2, iv) = match builder_create_region(b1, #lambda, [param_spec_new(inf)]) {
+        #err(_) -> (b1, gv),
+        (bg, lbody, lps) -> match builder_emit_lambda(
+            set_res(bg, lbody, lps),
+            body0,
+            lbody,
+            1,
+            1,
+            [],
+            edge_fact_typed(#func([#int], [#int])),
+            sp,
+        ) {
+            #err(_) -> (bg, gv),
+            (bh, _, lam_v) -> match builder_emit_apply(bh, body0, #indirect, [lam_v, gv], [inf], sp) {
+                #err(_) -> (bh, gv),
+                (bi, _, outs) -> (bi, outs[0] else #outOfBounds -> @sentinel gv),
+            },
+        },
+    };
+    (b3, dv) = match builder_emit_apply(b2, body0, #direct(1), [iv], [inf], sp) {
+        #err(_) -> (b2, iv),
+        (bj, _, outs) -> (bj, outs[0] else #outOfBounds -> @sentinel iv),
+    };
+    (b4, pv) = match builder_emit_const(b3, body0, #unit, edge_fact_typed(#unit), sp) {
+        #err(_) -> (b3, dv),
+        (bk0, _, u_tok) -> match builder_emit_port_call(
+            bk0,
+            body0,
+            s_port,
+            #read,
+            [u_tok],
+            [inf, edge_fact_typed(#state(s_port))],
+            sp,
+        ) {
+            #err(_) -> (bk0, dv),
+            (bk, _, outs) -> (bk, outs[0] else #outOfBounds -> @sentinel dv),
+        },
+    };
+    b5 = match builder_emit_return(b4, body0, [pv], sp) { #err(_) -> b4, (bl, _) -> bl };
+    b6 = set_res(b5, body0, [pv]);
+    b7 = builder_attach_keypath(b6, value_keypath_root(p0, keypath_root(), origin_synthetic()))
+        else #err(_) -> @sentinel b6;
+    r_ok = NodeRemapInfo(
+        node: nid_add,
+        op: #group,
+        cert: #none,
+        lineage: #root,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+    );
+    b8 = builder_push_remap_unchecked(b7, r_ok) else #err(_) -> @sentinel b7;
+    builder_push_remap_unchecked(b8, r_ok with { node = 999 }) else #err(_) -> @sentinel b8
+}
+
+/// Builds a rich 3-function candidate `ZirModule` covering leaf + structured nodes and metadata for emit.
+local mk_emit_candidate_mod() -> (ZirModule, StringInterner) {
+    sp = span_synthetic();
+    (it0, s_base) = interner_intern(interner_new(), "base_f");
+    (it1, s_rep) = interner_intern(it0, "base_f");
+    (it2, s_drop) = interner_intern(it1, "drop_f");
+    (it3, s_port) = interner_intern(it2, "io");
+    inf = edge_fact_typed(#int);
+    bf = edge_fact_typed(#bool);
+    b0 = builder_new();
+    m = match builder_begin_function(b0, s_base, [param_spec_new(inf)], true, sp) {
+        #err(_) -> builder_finish(b0),
+        (b1, fid0, body0, ps0) -> {
+            p0 = ps0[0] else #outOfBounds -> @sentinel 0;
+            b2 = builder_record_intrinsic(
+                builder_record_intrinsic(builder_set_entry(b1, fid0), fid0, #bitPopcount),
+                fid0,
+                #bitPopcount,
+            );
+            b5 = builder_record_memoized(
+                builder_record_cryptosafe(builder_record_cryptosafe(b2, fid0), fid0),
+                fid0,
+            );
+            b6 = add_rep_and_drop_funcs(b5, s_rep, s_drop);
+            match builder_emit_const(b6, body0, #bool(true), bf, sp) {
+                #err(_) -> builder_finish(b6),
+                (ba, _, c_true) -> match builder_emit_load_param(ba, body0, 0, inf, sp) {
+                    #err(_) -> builder_finish(ba),
+                    (bb, _, lp0) -> match builder_emit_prim(bb, body0, #add, [p0, lp0], inf, sp) {
+                        #err(_) -> builder_finish(bb),
+                        (bc, _, add_v) -> match builder_emit_prim(bc, body0, #group, [p0, lp0], inf, sp) {
+                            #err(_) -> builder_finish(bc),
+                            (bd, nid_grp, _) -> builder_finish(
+                                emit_body0_tail(bd, body0, p0, c_true, add_v, nid_grp, s_port),
+                            ),
+                        },
+                    },
+                },
+            }
+        },
+    };
+    (m, it3)
+}
+
+/// Exercises `resolve_spec_id`, `intern_unique_spec_name`, `finalize_dedup_unit`, and
+/// `emit_deduplicated_residual`.
+test_spec_dedup_emit_all() -> bool {
+    (m_base, rz_base, it_b) = mk_tiny_residual();
+    d0 = DefId(raw: 0);
+    d1 = DefId(raw: 1);
+    e0 = SpecDedupEntry(
+        id: #base(d0),
+        hash: CanonicalSpecHash(digest: digest_zero()),
+        fact_digest: digest_zero(),
+        source_def: d0,
+        zir_func: 0,
+        surviving_params: [],
+        effects: external_effects_pure(),
+        facts: fact_summary_empty(),
+        is_cryptosafe: false,
+        is_sanitizer: false,
+        merged_keys: [],
+        merged_clones: [],
+    );
+    tbl = spec_dedup_table_new() with {
+        base_entries = Map().set(d0.raw, e0),
+        clone_to_canonical = [#shared(0)],
+        shared_entries = [e0 with { id = #shared(0), zir_func = 1 }],
+    };
+    rs_ok = canonical_spec_id_eq(resolve_spec_id(tbl, #base(d0)), #base(d0))
+        && canonical_spec_id_eq(resolve_spec_id(tbl, #base(d1)), #base(d1))
+        && canonical_spec_id_eq(resolve_spec_id(tbl, #clone(0)), #shared(0))
+        && canonical_spec_id_eq(resolve_spec_id(tbl, #clone(5)), #shared(5));
+    (it_u0, s_foo) = interner_intern(it_b, "foo");
+    (it_u1, s_col) = interner_intern(it_u0, "foo__spec_0");
+    (it_u2, n1, u_map) = intern_unique_spec_name(it_u1, s_foo, 0, Map().set(s_col.raw, true));
+    (_, n2, _) = intern_unique_spec_name(it_u2, SymId(raw: 999), 0, u_map);
+    name_ok = n1.raw != s_col.raw && n2.raw >= 0;
+    k_d0 = compute_spec_key(d0, [], it_u2);
+    spec_out = SpecOutcome(
+        id: #clone(0),
+        def: d0,
+        key: k_d0,
+        dag_node: CompileNodeId(raw: 0),
+        projected_args: [],
+        dead_branches: spec_dead_branches_new(),
+        live_callees: [],
+        effects: external_effects_pure(),
+        facts: fact_summary_empty(),
+        widened_params: [],
+        knot_tied: false,
+    );
+    su_2 = specialized_unit_empty() with {
+        specs = [spec_out, spec_out with { id = #clone(1) }],
+        callsite_targets = Map().set(10, #clone(0)),
+    };
+    inp_empty = SpecDedupInput(
+        pre_spec: m_base,
+        func_ids: Map(),
+        base_residual: rz_base,
+        spec: su_2,
+        ast: arena_new(),
+        top_decls: [],
+        resolved: stage_resolved_view_empty(),
+        settled_fn_consts: Map(),
+        extra_impure: [],
+        fuel_limits: Map(),
+    );
+    plan_empty = DedupPlan(table: tbl, shared_reps: [], cand_to_final_fid: [0], dead_params_eliminated: 0);
+    fin_dups = finalize_dedup_unit(inp_empty, plan_empty);
+    fin_nodups = finalize_dedup_unit(inp_empty with { spec = specialized_unit_empty() }, plan_empty);
+    fin_ok = fin_dups.duplicates_eliminated == 1 && fin_nodups.duplicates_eliminated == 0;
+    (cand_mod, it_c) = mk_emit_candidate_mod();
+    decl_meta = DeclMeta(cryptosafe_defs: Map(), sanitizer_defs: Map(), secret_params: Map());
+    cand0 = CandidateOutput(
+        module: cand_mod,
+        base_count: 1,
+        base_cand_fids: [0],
+        clone_cand_fids: [1],
+        clone_surviving_params: [[0]],
+        clone_base_arity: [1],
+        unsimplified_clones: [],
+        decl_meta:,
+    );
+    fast_ok = emit_deduplicated_residual(inp_empty, cand0, plan_empty, it_c) is #ok(_);
+    plan_full = DedupPlan(
+        table: tbl,
+        shared_reps: [1],
+        cand_to_final_fid: [0, 1, -1],
+        dead_params_eliminated: 1,
+    );
+    full_ok = match emit_deduplicated_residual(inp_empty, cand0, plan_full, it_c) {
+        #ok((rz_out, _, _)) -> rz_out.residual_module.funcs.len == 2,
+        #err(_) -> false,
+    };
+    cand_no_entry = cand0 with { module = cand_mod with { entry = #none } };
+    no_entry_ok = emit_deduplicated_residual(inp_empty, cand_no_entry, plan_full, it_c) is #ok(_);
+    err_base_oob = is_iz_err(inp_empty, cand0 with { base_count = 9 }, plan_full, it_c);
+    err_rep_oob = is_iz_err(inp_empty, cand0, plan_full with { shared_reps = [99] }, it_c);
+    bad_funcs = match cand_mod.funcs[0] {
+        #outOfBounds -> cand_mod.funcs,
+        f0 -> cand_mod.funcs.set(0, f0 with { body = 99 }) else #outOfBounds -> @sentinel cand_mod.funcs,
+    };
+    err_reg_oob = is_iz_err(
+        inp_empty,
+        cand0 with { module = cand_mod with { funcs = bad_funcs } },
+        plan_full,
+        it_c,
+    );
+    // Shared rep with bad body region (hits `reg_shared` `k_opt = #none` branch):
+    bad_rep_fs = if cand_mod.funcs.len > 1 {
+        cand_mod.funcs.set(1, cand_mod.funcs[1] with { body = 99 })
+    } else { cand_mod.funcs };
+    err_rep_body = is_iz_err(
+        inp_empty,
+        cand0 with { module = cand_mod with { funcs = bad_rep_fs } },
+        plan_full,
+        it_c,
+    );
+    // Uncaptured outer value in lambda -> passes emit, fails `plan_and_verify_rc` (`#err(#rcPlan(_))`):
+    sp = span_synthetic();
+    inf = edge_fact_typed(#int);
+    fnf = edge_fact_typed(#func([], [#int]));
+    (it_u, s_u) = interner_intern(it_c, "u_lam");
+    m_uncap = match builder_begin_function(builder_new(), s_u, [param_spec_new(inf)], true, sp) {
+        #err(_) -> cand_mod,
+        (u1, uf0, ur0, ups) -> {
+            up0 = ups[0] else #outOfBounds -> @sentinel 0;
+            u2 = builder_set_entry(u1, uf0);
+            match builder_create_region(u2, #lambda, []) {
+                #err(_) -> builder_finish(u2),
+                (u3, ulr, _) -> match builder_emit_prim(u3, ulr, #add, [up0, up0], inf, sp) {
+                    #err(_) -> builder_finish(u3),
+                    (u4, _, ulv) -> {
+                        u4r = set_res(u4, ulr, [ulv]);
+                        match builder_emit_lambda(u4r, ur0, ulr, 0, 1, [], fnf, sp) {
+                            #err(_) -> builder_finish(u4r),
+                            (u5, _, ulo) -> {
+                                u5r = set_res(u5, ur0, [ulo]);
+                                match builder_begin_function(u5r, s_u, [], false, sp) {
+                                    #err(_) -> builder_finish(u5r),
+                                    (u6, _, _, _) -> builder_finish(u6),
+                                }
+                            },
+                        }
+                    },
+                },
+            }
+        },
+    };
+    err_rc = emit_deduplicated_residual(inp_empty, cand0 with { module = m_uncap }, plan_full, it_u) is #err(
+        #rcPlan(_),
+    );
+    zsp = id_span_new(0, 0);
+    bsp = id_span_new(999, 1);
+    (m_leaf, m_val_err) = match builder_begin_function(builder_new(), s_u, [param_spec_new(inf)], true, sp) {
+        #err(_) -> (cand_mod, cand_mod),
+        (l1, lf0, lr0, _) -> {
+            l2 = builder_set_entry(l1, lf0);
+            l3 = match builder_create_region(l2, #parForkBranch, []) {
+                #err(_) -> l2,
+                (la, pfr, _) -> {
+                    pf = ParForkEmitSpec(
+                        join_mode: #all,
+                        fork_mode: #inline,
+                        spec_arm_mask: 0,
+                        guard: #none,
+                        forwarded_inputs: [],
+                        branches: [pfr],
+                        branch_quanta: [work_quantum_zero()],
+                        out_facts: [],
+                        spec_mem_headroom_pct: 0,
+                        cryptosafe: false,
+                    );
+                    match builder_emit_par_fork(la, lr0, pf, sp) { #err(_) -> la, (lb, _, _) -> lb }
+                },
+            };
+            l4 = match builder_begin_function(l3, s_u, [], false, sp) { #err(_) -> l3, (lc, _, _, _) -> lc };
+            mb = builder_finish(l4);
+            n0 = mb.nodes.len;
+            s01 = id_span_new(0, 1);
+            s11 = id_span_new(1, 1);
+            ns = mb.nodes
+                .push(Node(region: lr0, kind: #constVal(999), inputs: zsp, outputs: s01))
+                .push(Node(region: lr0, kind: #gamma(s01), inputs: s11, outputs: zsp))
+                .push(Node(region: lr0, kind: #loadParam(0), inputs: bsp, outputs: bsp))
+                .push(Node(region: lr0, kind: #prim(#add), inputs: s01, outputs: zsp))
+                .push(Node(region: lr0, kind: #returnNode, inputs: zsp, outputs: zsp));
+            m_a = mb with {
+                node_spans = [],
+                edge_facts = [],
+                nodes = ns,
+                region_pool = [99],
+                value_pool = [999, 0],
+                regions = if mb.regions.len > 0 {
+                    mb.regions.set(
+                        0,
+                        mb.regions[0] with { nodes = [0, 999, n0, n0 + 1, n0 + 2, n0 + 3, n0 + 4] },
+                    )
+                } else { mb.regions },
+            };
+            m_v = mb with {
+                nodes = mb.nodes.push(Node(region: lr0, kind: #loadParam(9), inputs: zsp, outputs: zsp)),
+                regions = if mb.regions.len > 0 {
+                    mb.regions.set(0, mb.regions[0] with { nodes = [n0] })
+                } else { mb.regions },
+            };
+            (m_a, m_v)
+        },
+    };
+    m_dup_rm = if cand_mod.remaps.len > 0 {
+        cand_mod with { remaps = cand_mod.remaps.push(cand_mod.remaps[0]) }
+    } else { cand_mod };
+    m_bad_kp = cand_mod with {
+        keypaths = [
+            value_keypath_root(0, keypath_root(), origin_synthetic()) with { transform = #repack([0, 0]) },
+        ],
+    };
+    ok_em = is_iz_err(inp_empty, cand0 with { module = m_leaf }, plan_full, it_u)
+        && is_iz_err(inp_empty, cand0 with { module = m_val_err }, plan_full, it_u)
+        && is_iz_err(inp_empty, cand0 with { module = m_dup_rm }, plan_full, it_c)
+        && is_iz_err(inp_empty, cand0 with { module = m_bad_kp }, plan_full, it_c);
+    ok_a = rs_ok && name_ok && fin_ok && fast_ok && full_ok && no_entry_ok;
+    ok_b = err_base_oob && err_rep_oob && err_reg_oob && err_rep_body && err_rc && ok_em;
+    ok_a && ok_b
+}

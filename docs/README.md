@@ -1,0 +1,60 @@
+# Zed Compiler & Runtime Documentation
+
+This directory holds engineering documents, release notes, audit reports, interactive site assets, and the active roadmap for [`ZedPL/zedc`](https://github.com/ZedPL/zedc).
+
+Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zedc` GitHub Wiki](https://github.com/ZedPL/zedc/wiki)** (`https://github.com/ZedPL/zedc.wiki.git`) rather than being duplicated in this repository.
+
+**Current Ground-Truth Status on `main`:**
+- **Coverage, Formal Soundness & Adversarial Fuzzing:** **`22/22` Rust crates closed** (`>= 95.00%` unrounded R/F/L coverage), **`1,327` zero-trust Lean 4 theorems** (`1,327` `#guard_msgs in #print axioms` guards, `1,358` definitions, `lean --trust=0 -DwarningAsError=true`, `v4.36.0`, through Wave 13), and **Wave 7 76-program 4-way differential SMT fuzzer** (`fuzz_wave7_sroa_smallstr_fastmod_*`).
+- **3-Binary `zedpl` Suite & Agent/Editor Tooling (`#110`):** Ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (*"Jedi"* — standalone interpreter/JIT/REPL), and **`zedsh`** (shell), plus the LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **20 tools** (7 core compiler/skill tools + **13 `lsp_*` semantic tools** including `lsp_ast_match`), `resources/*` (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`), backed by the RP-DAG incremental LSP file watcher and Rattle/Rain tooling (`zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, `zedc opt-audit`).
+- **Performance & Correctness Waves (`#111`–`#144`):** `118.59x` multi-level nested-record `Theta` SROA + loop-depth hot inlining, `42.53x` serial `ParBool` fast path + 64B cache-padded `HeartbeatDeque` + zero-copy tiled wavefront, `12.33x` inline 112-bit register `SmallStr`/`SmallBytes` slicing, `BiMap .inv` UFCS resolution & constant-folding, `O(N)` `ArrayPush` `flatMap` + direct-array `SeqOrderedValues` elision, `FlatMap`/`PMap`/`PVec`/`PAM` unique-owner fast paths, and `O(1)` undo-trail `ScopeStack` + `O(log F)` foreign lookup + CSR `scope_edges` + zero-alloc export hashing.
+
+---
+
+## GitHub Wiki Guides (`ZedPL/zedc` Wiki — Simplest to Deepest)
+
+1. **[Home](https://github.com/ZedPL/zedc/wiki)** — Overview of Zed's core capabilities, guides, and specifications.
+2. **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)** — First-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
+3. **[Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide)** — Authoritative quick-reference for writing idiomatic, compiler-verified Zed (`DotAssign` canonical syntax).
+4. **[Features](https://github.com/ZedPL/zedc/wiki/Features)** — Inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, verification, numeric formats, and hardware targets.
+5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Complete CLI switches, subcommands, and environment-variable reference for `zedc`, `zedi`, and `zedsh`.
+6. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
+7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and cross-function allocation-eliding fusion.
+8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
+9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Complete guide to `zedc`'s developer tooling, canonical formatter, checked documentation engine, `zedc mcp install`, and the 20-tool LSP-backed MCP `2024-11-05` server.
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — End-to-end verification architecture (zero-trust Lean 4 theorems, `zed-verify` replay, 4-way parity, and adversarial SMT fuzzing).
+11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
+12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
+13. **[Wiki Sidebar Index](https://github.com/ZedPL/zedc/wiki/_Sidebar)** — Canonical navigation sidebar ordering all Wiki guides and companion `ZedPL/*` links.
+
+---
+
+## Engineering Documents in `docs/`
+
+| Document | Purpose |
+| --- | --- |
+| [`CLI_REFERENCE.md`](CLI_REFERENCE.md) | Complete reference for the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`), global switches, subcommands, flags, portable path rules, and environment variables (also served by `zedc mcp` at `zed://docs/cli-reference`). |
+| [`ZED_STYLE_GUIDE.md`](ZED_STYLE_GUIDE.md) | Canonical idiomatic Zed style guide & package durability standards (`@sentinel`, disjoint domain-atom rewrites, bounded totality, `RC == 1` reuse, ZedDoc; served at `zed://docs/style-guide`). |
+| [`RELEASE_DISTRIBUTION_SETUP.md`](RELEASE_DISTRIBUTION_SETUP.md) | Multi-channel signed release, code-signing, and 16-channel distribution setup guide for `zedpl` (`zedc`, `zedi`, `zedsh`) and the live `zedpl.org` playground. |
+| [`BOOTSTRAPPING.md`](BOOTSTRAPPING.md) | Step-by-step `v0.0.1` self-rebuild, hermetic `stage2 == stage3` fixpoint, Wheeler DDC, and 7-target cross-compilation commands. |
+| [`RELEASE_NOTES_v0.9.0.md`](RELEASE_NOTES_v0.9.0.md) | `v0.9.0` multi-platform release notes for the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`) and lockstep VS Code extension. |
+| [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) | Historical `v0.0.1` bootstrap release summary and artifact matrix. |
+| [`TODO.md`](TODO.md) | Active pre-`v0.0.1` and post-retirement engineering backlog (`§9.1 -> §9.2 -> §9.5 -> §10.0`). |
+| [`CORE_MINIMIZATION_STDLIB_PUSHDOWN.md`](CORE_MINIMIZATION_STDLIB_PUSHDOWN.md) | §9.2 blueprint: shrinking ZIR `PrimOp` `129 -> ~52` and pushing `~46,500+` LOC into pure-Zed `zed/prelude/` & `ZedPL/libzed` via `S0` PE + UMP. |
+| [`TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) | §10.0 spec: `CompilerBuild = HostSpec × CompilerTargetProfile` `S0` specialization (zero `#ifdef`, `0 B` pruned backends/linkers/CLI subsystems). |
+| [`OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md`](OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md) | Middle-end optimizer, fusion, and backend lowering audit and implementation plan. |
+| [`OPTIMIZER_COMPARATIVE_AUDIT.md`](OPTIMIZER_COMPARATIVE_AUDIT.md) | Comparative audit of Zed's optimization and lowering passes against baseline targets. |
+| [`POST_RETIREMENT_CI_PLAN.md`](POST_RETIREMENT_CI_PLAN.md) | CI and release-verification architecture after Rust bootstrap retirement. |
+| [`PURE_ZED_TEST_PARITY_REPORT.md`](PURE_ZED_TEST_PARITY_REPORT.md) | Pure-Zed self-hosting test parity inventory across compiler and runtime suites. |
+| [`site/`](site/) | Interactive browser playground and 8-lesson showcase site deployed to [zedpl.org](https://zedpl.org/). |
+| [`assets/`](assets/) | Repository banner and artwork ([`assets/banner.svg`](assets/banner.svg)). |
+
+---
+
+## Formal Language Specification & Companion Repositories
+
+- **[`design/README.md`](../design/README.md)** — Complete 7-part, 35-chapter formal language specification and compiler architecture.
+- **[`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md)** — Dense authoring reference (also embedded in `zedc skill --full`).
+- **[`BOOTSTRAP.md`](../BOOTSTRAP.md)** — Top-level self-hosting bootstrap policy and retirement criteria.
+- **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — Pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`).
+- **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language performance and scaling benchmarks.

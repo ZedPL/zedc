@@ -1,0 +1,405 @@
+//! Three-tier unified-ABI pure-Zed x86-64 compilation router with Rideau-Leroy `check_alloc`, `mop_verify`
+//! post-checks, per-worker generation scratch reuse, and certified `#baseline` fallback
+//! (`zed/backend/x64_full/tier_codegen/tier_dispatch.zed`).
+//!
+//! Pure module (`PortCaps = []`). Wires `ir`, `ir_validate`, `regalloc`, `lower`, `check_alloc`,
+//! `mop_verify`, and `pipeline` across `#baseline`, `#quick`, and `#o3`.
+
+import check_alloc.{check_alloc};
+import ir.{IrFunc, RegAllocPlan};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower.{UnitImage, lower_plan, lower_plan_unopt};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline.{CertifiedUnit, compile_and_verify_fn, pipe_wrap_verify};
+import regalloc.{regalloc_fn};
+import tier_codegen.scratch_arena.{WorkerScratch, scratch_reset_gen, scratch_set};
+import tier_codegen.tier_config.{
+    CodegenTier,
+    FallbackReason,
+    TierPreset,
+    TierTelemetry,
+    mk_telemetry,
+    tier_exceeds_fuel,
+    tier_preset,
+};
+
+/// Scratch-slot indices stamped per compiled function for worker-local metadata tracking.
+local DISP_K = { #slot_ops -> 0, #slot_blocks -> 1 };
+
+/// Fail-closed compilation errors that cannot be recovered by tier fallback.
+type TierCompileError = #invalidIr
+    | #cryptoViolation
+    | #decodeError
+    | #isaViolation
+    | #meetsViolation
+    | #ctViolation;
+
+/// Certified output of one three-tier compilation, bundling machine code, telemetry, and worker scratch.
+///
+/// ## Fields
+/// - [certified]: Verified `CertifiedUnit` containing `.text` bytes, relocations, and `VerifyReport`.
+/// - [telemetry]: Deterministic `TierTelemetry` recording requested/used tier and any fallback reason.
+/// - [alloc_checked]: `true` iff Rideau-Leroy `check_alloc` certified the winning allocation plan.
+/// - [checked_insts]: Number of IR instructions certified by `check_alloc` (`0` on `#baseline`).
+/// - [scratch]: Updated generation-indexed `WorkerScratch` ready for reuse on the next function.
+struct TierCompileResult {
+    certified: CertifiedUnit,
+    telemetry: TierTelemetry,
+    alloc_checked: bool,
+    checked_insts: int,
+    scratch: WorkerScratch,
+}
+
+/// Stamps one metadata slot in [s] when [idx] fits within capacity, keeping `RC=1` in-place reuse.
+local stamp_scratch_slot(s: WorkerScratch, idx: int, val: int) -> WorkerScratch = scratch_set(s, idx, val)
+    else #outOfBounds -> @sentinel s;
+
+/// Advances [s] to a fresh generation and stamps function op and block counts in `O(1)`.
+local prepare_worker_scratch(s: WorkerScratch, fn: IrFunc) -> WorkerScratch {
+    s1 = scratch_reset_gen(s);
+    s2 = stamp_scratch_slot(s1, DISP_K[#slot_ops], fn.ops.len);
+    stamp_scratch_slot(s2, DISP_K[#slot_blocks], fn.num_blocks)
+}
+
+/// Converts a `verify_machine_code` outcome into a [TierCompileResult] or propagates [TierCompileError].
+local wrap_verified_result(
+    unit: UnitImage,
+    vres: VerifyReport | #decodeError | #isaViolation | #meetsViolation | #ctViolation,
+    tier_requested: CodegenTier,
+    tier_used: CodegenTier,
+    reason: FallbackReason,
+    alloc_checked: bool,
+    checked_insts: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError = match pipe_wrap_verify(unit, vres) {
+    #decodeError -> #decodeError,
+    #isaViolation -> #isaViolation,
+    #meetsViolation -> #meetsViolation,
+    #ctViolation -> #ctViolation,
+    certified -> TierCompileResult(
+        certified:,
+        telemetry: mk_telemetry(
+            tier_requested,
+            tier_used,
+            reason,
+            certified.unit.code.len,
+            certified.report.frame_depth,
+        ),
+        alloc_checked:,
+        checked_insts:,
+        scratch:,
+    ),
+};
+
+/// Compiles [fn] with the certified `#baseline` preset (`lower_plan_unopt` + `mop_verify`), recording
+/// [tier_requested] and [reason] in `TierTelemetry`.
+local compile_baseline_inner(
+    fn: IrFunc,
+    vblk: [int],
+    tier_requested: CodegenTier,
+    reason: FallbackReason,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    bp = tier_preset(#baseline);
+    ra = regalloc_fn(fn, vblk, bp.max_callee_gprs, bp.max_caller_gprs, bp.max_xmms);
+    match lower_plan_unopt(fn, vblk, ra) {
+        #invalidIr -> #invalidIr,
+        unit -> {
+            vres = verify_machine_code(
+                unit.code,
+                unit.reloc_offs,
+                unit.host_features,
+                unit.cryptosafe,
+                init_sec_gpr,
+                init_sec_xmm,
+            );
+            wrap_verified_result(unit, vres, tier_requested, #baseline, reason, false, 0, scratch)
+        },
+    }
+}
+
+/// Verifies a candidate [unit] produced for [preset] via `mop_verify`, automatically falling back to
+/// `#baseline` with `#mopVerifyFailed` when [preset] permits fallback and verification fails.
+///
+/// ## Params
+/// - [fn]: Validated Low-ZIR function.
+/// - [vblk]: Block ownership map from `ir_build_block_map`.
+/// - [preset]: Active `TierPreset`.
+/// - [unit]: Candidate `UnitImage` emitted by the tier lowerer.
+/// - [alloc_checked]: Whether `check_alloc` certified the allocation plan.
+/// - [checked_insts]: Instruction count certified by `check_alloc`.
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask for `mop_verify`.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask for `mop_verify`.
+/// - [scratch]: Active `WorkerScratch` for this compilation.
+///
+/// ## Returns
+/// Certified [TierCompileResult] (either from [preset] or `#baseline` fallback) or [TierCompileError].
+verify_tier_unit_or_fallback(
+    fn: IrFunc,
+    vblk: [int],
+    preset: TierPreset,
+    unit: UnitImage,
+    alloc_checked: bool,
+    checked_insts: int,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    vres = verify_machine_code(
+        unit.code,
+        unit.reloc_offs,
+        unit.host_features,
+        unit.cryptosafe,
+        init_sec_gpr,
+        init_sec_xmm,
+    );
+    match vres {
+        (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> if preset.allow_fallback {
+            compile_baseline_inner(
+                fn,
+                vblk,
+                preset.tier,
+                #mopVerifyFailed,
+                init_sec_gpr,
+                init_sec_xmm,
+                scratch,
+            )
+        } else {
+            wrap_verified_result(
+                unit,
+                vres,
+                preset.tier,
+                preset.tier,
+                #none,
+                alloc_checked,
+                checked_insts,
+                scratch,
+            )
+        },
+        report -> TierCompileResult(
+            certified: CertifiedUnit(unit:, report:),
+            telemetry: mk_telemetry(preset.tier, preset.tier, #none, unit.code.len, report.frame_depth),
+            alloc_checked:,
+            checked_insts:,
+            scratch:,
+        ),
+    }
+}
+
+/// Lowers [fn] using [ra] according to `preset.enable_opt` and runs `mop_verify` with automatic fallback.
+local lower_and_verify_tier(
+    fn: IrFunc,
+    vblk: [int],
+    preset: TierPreset,
+    ra: RegAllocPlan,
+    alloc_checked: bool,
+    checked_insts: int,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    lres = if preset.enable_opt { lower_plan(fn, vblk, ra) } else { lower_plan_unopt(fn, vblk, ra) };
+    match lres {
+        #invalidIr -> if preset.allow_fallback {
+            compile_baseline_inner(
+                fn,
+                vblk,
+                preset.tier,
+                #loweringFailed,
+                init_sec_gpr,
+                init_sec_xmm,
+                scratch,
+            )
+        } else { #invalidIr },
+        unit -> verify_tier_unit_or_fallback(
+            fn,
+            vblk,
+            preset,
+            unit,
+            alloc_checked,
+            checked_insts,
+            init_sec_gpr,
+            init_sec_xmm,
+            scratch,
+        ),
+    }
+}
+
+/// Runs `check_alloc` (when enabled on [preset]) on candidate [ra], falling back to `#baseline` on failure.
+local check_and_lower_plan(
+    fn: IrFunc,
+    vblk: [int],
+    preset: TierPreset,
+    ra: RegAllocPlan,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    if !preset.run_check_alloc {
+        lower_and_verify_tier(fn, vblk, preset, ra, false, 0, init_sec_gpr, init_sec_xmm, scratch)
+    } else {
+        match check_alloc(fn, vblk, ra) {
+            (#invalidPlan | #clobberViolation | #allocMismatch) -> compile_baseline_inner(
+                fn,
+                vblk,
+                preset.tier,
+                #checkAllocFailed,
+                init_sec_gpr,
+                init_sec_xmm,
+                scratch,
+            ),
+            chk -> lower_and_verify_tier(
+                fn,
+                vblk,
+                preset,
+                ra,
+                true,
+                chk.checked_insts,
+                init_sec_gpr,
+                init_sec_xmm,
+                scratch,
+            ),
+        }
+    }
+}
+
+/// Compiles [fn] under [preset] using a caller-supplied candidate `RegAllocPlan` [cand_ra], running
+/// `ir_validate`, fuel checks, Rideau-Leroy `check_alloc`, lowering, and `mop_verify` with automatic
+/// `#baseline` fallback.
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [preset]: Active `TierPreset`.
+/// - [cand_ra]: Candidate `RegAllocPlan` to validate and lower.
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask.
+/// - [scratch]: Reusable per-worker `WorkerScratch`.
+///
+/// ## Returns
+/// Certified [TierCompileResult] or fail-closed [TierCompileError].
+compile_with_candidate_plan(
+    fn: IrFunc,
+    preset: TierPreset,
+    cand_ra: RegAllocPlan,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    match ir_build_block_map(fn) {
+        #invalidIr -> #invalidIr,
+        vblk -> match ir_validate(fn) {
+            #invalidIr -> #invalidIr,
+            #cryptoViolation -> #cryptoViolation,
+            _taint -> {
+                s1 = prepare_worker_scratch(scratch, fn);
+                if tier_exceeds_fuel(preset, fn.ops.len) {
+                    compile_baseline_inner(
+                        fn,
+                        vblk,
+                        preset.tier,
+                        #fuelExhausted,
+                        init_sec_gpr,
+                        init_sec_xmm,
+                        s1,
+                    )
+                } else { check_and_lower_plan(fn, vblk, preset, cand_ra, init_sec_gpr, init_sec_xmm, s1) }
+            },
+        },
+    }
+}
+
+/// Compiles [fn] under an explicit [preset], routing `#baseline`, `#quick`, and `#o3` through `ir_validate`,
+/// `regalloc`, `check_alloc`, `lower`, and `mop_verify` with automatic per-function `#baseline` fallback.
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [preset]: Explicit `TierPreset` (e.g., from `tier_preset` or `tier_preset_with_fuel`).
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask.
+/// - [scratch]: Reusable per-worker `WorkerScratch`.
+///
+/// ## Returns
+/// Certified [TierCompileResult] or fail-closed [TierCompileError].
+compile_function_preset(
+    fn: IrFunc,
+    preset: TierPreset,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError {
+    match ir_build_block_map(fn) {
+        #invalidIr -> #invalidIr,
+        vblk -> match ir_validate(fn) {
+            #invalidIr -> #invalidIr,
+            #cryptoViolation -> #cryptoViolation,
+            _taint -> {
+                s1 = prepare_worker_scratch(scratch, fn);
+                if preset.tier == #baseline {
+                    compile_baseline_inner(fn, vblk, #baseline, #none, init_sec_gpr, init_sec_xmm, s1)
+                } else if tier_exceeds_fuel(preset, fn.ops.len) {
+                    compile_baseline_inner(
+                        fn,
+                        vblk,
+                        preset.tier,
+                        #fuelExhausted,
+                        init_sec_gpr,
+                        init_sec_xmm,
+                        s1,
+                    )
+                } else {
+                    ra = regalloc_fn(
+                        fn,
+                        vblk,
+                        preset.max_callee_gprs,
+                        preset.max_caller_gprs,
+                        preset.max_xmms,
+                    );
+                    check_and_lower_plan(fn, vblk, preset, ra, init_sec_gpr, init_sec_xmm, s1)
+                }
+            },
+        },
+    }
+}
+
+/// Compiles [fn] using the canonical unified-ABI preset for [tier] (`#baseline`, `#quick`, or `#o3`).
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [tier]: Requested `CodegenTier`.
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask.
+/// - [scratch]: Reusable per-worker `WorkerScratch`.
+///
+/// ## Returns
+/// Certified [TierCompileResult] or fail-closed [TierCompileError].
+compile_function_tier(
+    fn: IrFunc,
+    tier: CodegenTier,
+    init_sec_gpr: int,
+    init_sec_xmm: int,
+    scratch: WorkerScratch,
+) -> TierCompileResult | TierCompileError = compile_function_preset(
+    fn,
+    tier_preset(tier),
+    init_sec_gpr,
+    init_sec_xmm,
+    scratch,
+);
+
+/// Compiles [fn] directly through `pipeline.compile_and_verify_fn` using `#baseline` ABI register caps for
+/// differential parity verification against the root `x64_full` pipeline.
+///
+/// ## Params
+/// - [fn]: Low-ZIR CFG function.
+/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask.
+/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask.
+///
+/// ## Returns
+/// Certified `CertifiedUnit` from `pipeline.compile_and_verify_fn` or fail-closed [TierCompileError].
+compile_baseline_pipeline(fn: IrFunc, init_sec_gpr: int, init_sec_xmm: int) -> CertifiedUnit
+    | TierCompileError {
+    bp = tier_preset(#baseline);
+    compile_and_verify_fn(fn, bp.max_callee_gprs, bp.max_caller_gprs, bp.max_xmms, init_sec_gpr, init_sec_xmm)
+}

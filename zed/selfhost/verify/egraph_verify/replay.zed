@@ -1,0 +1,461 @@
+//! Step-by-step independent equational proof replayer for `EGraphCert` in `verify.egraph_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/egraph_verify/replay.rs 1-to-1 in strictly iterative $O(|\text{cert}|)$
+//! time.
+
+import verify.egraph_verify.analysis.{analyze_and_validate_terms};
+import verify.egraph_verify.codec.{compute_term_dag_digest, verify_egraph_cert_digest};
+import verify.egraph_verify.error.{EGraphVerifyError, EGraphVerifyReport, EndpointErr, LimitErr, StepPairErr};
+import verify.egraph_verify.eval.{
+    StepCheckRes,
+    StepVerifyCtx,
+    verify_ac_canonicalize_step,
+    verify_constant_fold_step,
+};
+import verify.egraph_verify.policy.{BoundSorts, VerifiedCustomRule, VerifyPolicy, bound_sorts_default};
+import verify.egraph_verify.rules.{RuleStepArgs, verify_rule_step};
+import verify.egraph_verify.term.{
+    CertNode,
+    cert_ac_tag,
+    cert_bin_tag,
+    cert_unary_tag,
+    max_cert_chain_len,
+    max_cert_steps,
+    max_cert_terms,
+    secret_taint_is_secret,
+    self_equal_step,
+};
+import verify.egraph_verify.term_ops.{cert_node_arity, cert_node_children};
+import verify.egraph_verify.types.{CertStep, EGraphCert};
+import verify.egraph_verify.uf.{
+    EClassUnionFind,
+    TermAnalysis,
+    ec_uf_class_float,
+    ec_uf_class_secret,
+    ec_uf_class_sort,
+    ec_uf_from_analysis,
+    ec_uf_union_checked,
+    unify_sorts,
+};
+import zir.arr.{get_bool};
+
+/// Result of [verify_egraph_cert] and [verify_egraph_cert_bound].
+type VerifyEGraphRes = #ok(EGraphVerifyReport) | #err(EGraphVerifyError);
+
+/// One proved equality pair `(lhs, rhs)` emitted by a verified proof step.
+///
+/// ## Fields
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+local struct ProvedPair { lhs: int, rhs: int }
+
+/// Result of replaying all certificate proof steps.
+///
+/// ## Fields
+/// - [proved]: proved equality pairs in step order.
+/// - [uf]: final e-class union-find state.
+local struct ReplayOut { proved: [ProvedPair], uf: EClassUnionFind }
+
+/// Validates term index [term] is strictly within `[0, terms.len)`.
+///
+/// ## Params
+/// - [terms]: Certificate term arena.
+/// - [term]: candidate term index.
+///
+/// ## Returns
+/// `#ok` or `#err(#egInvalidTermId(...))`.
+local check_term_id(terms: [CertNode], term: int) -> StepCheckRes = match terms[term] {
+    #outOfBounds -> #err(#egInvalidTermId(term, terms.len)),
+    // Execute `check_term_id` while preserving deterministic bounds and invariants.
+    _ -> #ok,
+};
+
+/// Checks anti-OOM size caps and law-flag authorization against [policy].
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+/// - [policy]: caller verification policy.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+local check_limits_and_policy(cert: EGraphCert, policy: VerifyPolicy) -> StepCheckRes {
+    if cert.terms.len > max_cert_terms() {
+        #err(#egLimitExceeded(LimitErr(field: "terms", count: cert.terms.len, limit: max_cert_terms())))
+    } else if cert.steps.len > max_cert_steps() {
+        #err(#egLimitExceeded(LimitErr(field: "steps", count: cert.steps.len, limit: max_cert_steps())))
+    } else {
+        req = cert.active_flags.bits;
+        perm = policy.permitted_flags.bits;
+        if bitOr(req, perm) != perm { #err(#egUnauthorizedLawFlags(req, perm)) } else { #ok }
+    }
+}
+
+/// Checks whether two `CertNode`s have the exact same operator head and arity.
+///
+/// ## Params
+/// - [a]: first node.
+/// - [b]: second node.
+///
+/// ## Returns
+/// `true` iff both nodes share identical operator head and child arity.
+local same_operator_head(a: CertNode, b: CertNode) -> bool = match a {
+    #cnUnary(ua) -> match b { #cnUnary(ub) -> cert_unary_tag(ua.op) == cert_unary_tag(ub.op), _ -> false },
+    #cnBinary(ba) -> match b { #cnBinary(bb) -> cert_bin_tag(ba.op) == cert_bin_tag(bb.op), _ -> false },
+    #cnAcMulti(aa) -> match b {
+        #cnAcMulti(ab) -> cert_ac_tag(aa.op) == cert_ac_tag(ab.op) && aa.args.len == ab.args.len,
+        _ -> false,
+    },
+    #cnCtSelect(_) -> match b { #cnCtSelect(_) -> true, _ -> false },
+    #cnOp(oa) -> match b { #cnOp(ob) -> oa.tag == ob.tag && oa.args.len == ob.args.len, _ -> false },
+    _ -> false,
+};
+
+/// Verifies a `CertJustification::Congruence` step at [idx].
+///
+/// ## Params
+/// - [terms]: term arena.
+/// - [idx]: current proof step index.
+/// - [lhs]: left term handle.
+/// - [rhs]: right term handle.
+/// - [child_proofs]: per-child prior step references or `SELF_EQUAL_STEP`.
+/// - [proved]: previously verified step pairs `0..idx`.
+///
+/// ## Returns
+/// `#ok` or `#err(#egInvalidCongruence(...))`.
+local verify_congruence_step(
+    terms: [CertNode],
+    idx: int,
+    lhs: int,
+    rhs: int,
+    child_proofs: [int],
+    proved: [ProvedPair],
+) -> StepCheckRes {
+    pair = StepPairErr(step: idx, lhs:, rhs:);
+    match terms[lhs] {
+        #outOfBounds -> #err(#egInvalidCongruence(pair)),
+        ln -> match terms[rhs] {
+            #outOfBounds -> #err(#egInvalidCongruence(pair)),
+            rn -> if !same_operator_head(ln, rn) || cert_node_arity(ln) != child_proofs.len {
+                #err(#egInvalidCongruence(pair))
+            } else {
+                lc_arr = cert_node_children(ln);
+                rc_arr = cert_node_children(rn);
+                ok = loop k {
+                    initial .good = true;
+                    while k < child_proofs.len && good;
+                    lc = lc_arr[k];
+                    rc = rc_arr[k];
+                    pid = child_proofs[k];
+                    if pid == self_equal_step() {
+                        if lc != rc {
+                            good' = false;
+                        };
+                    } else {
+                        match proved[pid] {
+                            #outOfBounds -> {
+                                good' = false;
+                            },
+                            pp -> {
+                                if !(pp.lhs == lc && pp.rhs == rc || pp.lhs == rc && pp.rhs == lc) {
+                                    good' = false;
+                                };
+                            },
+                        };
+                    };
+                }.good;
+                if ok then #ok else #err(#egInvalidCongruence(pair))
+            },
+        },
+    }
+}
+
+/// Verifies a `CertJustification::Chain` transitivity step at [idx].
+///
+/// ## Params
+/// - [idx]: current proof step index.
+/// - [lhs]: left endpoint handle.
+/// - [rhs]: right endpoint handle.
+/// - [step_ids]: ordered prior step indices chaining [lhs] to [rhs].
+/// - [proved]: previously verified step pairs `0..idx`.
+///
+/// ## Returns
+/// `#ok` or `#err(#egInvalidChain(...))`.
+local verify_chain_step(idx: int, lhs: int, rhs: int, step_ids: [int], proved: [ProvedPair]) -> StepCheckRes {
+    pair = StepPairErr(step: idx, lhs:, rhs:);
+    if step_ids.len < 2 || step_ids.len > max_cert_chain_len() { #err(#egInvalidChain(pair)) } else {
+        st = loop k {
+            initial .cur = lhs;
+            initial .good = true;
+            while k < step_ids.len && good;
+            si = step_ids[k];
+            match proved[si] {
+                #outOfBounds -> {
+                    good' = false;
+                },
+                pp -> {
+                    if pp.lhs == cur {
+                        cur' = pp.rhs;
+                    } else if pp.rhs == cur {
+                        cur' = pp.lhs;
+                    } else {
+                        good' = false;
+                    };
+                },
+            };
+        };
+        if st.good && st.cur == rhs then #ok else #err(#egInvalidChain(pair))
+    }
+}
+
+/// Builds a lookup map of caller-authorized custom rewrite rules keyed by `rule_id` (first entry wins).
+local build_custom_rule_map(rules: [VerifiedCustomRule]) -> Map(int, VerifiedCustomRule) = loop i {
+    initial .m: Map(int, VerifiedCustomRule) = Map();
+    while i < rules.len;
+    r = rules[i];
+    if !m.contains(r.rule_id) {
+        m*.set(r.rule_id, r);
+    };
+}.m;
+
+/// Verifies a single `CertStep` at index [idx].
+///
+/// ## Params
+/// - [ctx]: shared step verification context.
+/// - [custom_rules]: pre-indexed map of caller-authorized custom rules keyed by `rule_id`.
+/// - [idx]: current step index.
+/// - [step]: proof step to check.
+/// - [proved]: previously verified step pairs `0..idx`.
+///
+/// ## Returns
+/// `#ok` or `#err(EGraphVerifyError)`.
+local verify_single_step(
+    ctx: StepVerifyCtx,
+    custom_rules: Map(int, VerifiedCustomRule),
+    idx: int,
+    step: CertStep,
+    proved: [ProvedPair],
+) -> StepCheckRes = match step.justification {
+    #cjReflexivity -> if step.lhs != step.rhs {
+        #err(#egInvalidReflexivity(StepPairErr(step: idx, lhs: step.lhs, rhs: step.rhs)))
+    } else { #ok },
+    #cjRule(r) -> verify_rule_step(
+        ctx,
+        custom_rules,
+        RuleStepArgs(
+            step_idx: idx,
+            lhs: step.lhs,
+            rhs: step.rhs,
+            rule_id: r.rule_id,
+            forward: r.forward,
+            claimed_safety: r.safety,
+        ),
+    ),
+    #cjConstantFold(cf) -> verify_constant_fold_step(ctx, idx, step.lhs, step.rhs, cf.forward, cf.safety),
+    #cjAcCanonicalize(fwd) -> verify_ac_canonicalize_step(ctx, idx, step.lhs, step.rhs, fwd),
+    #cjCongruence(cps) -> verify_congruence_step(ctx.terms, idx, step.lhs, step.rhs, cps, proved),
+    #cjChain(sids) -> verify_chain_step(idx, step.lhs, step.rhs, sids, proved),
+};
+
+/// Verifies and applies a single proof step at [idx], returning the updated union-find or an error.
+local replay_one_step(
+    cert: EGraphCert,
+    custom_map: Map(int, VerifiedCustomRule),
+    ta: TermAnalysis,
+    uf: EClassUnionFind,
+    proved: [ProvedPair],
+    idx: int,
+    step: CertStep,
+) -> #ok(EClassUnionFind) | #err(EGraphVerifyError) {
+    match check_term_id(cert.terms, step.lhs) {
+        #err(e) -> #err(e),
+        #ok -> match check_term_id(cert.terms, step.rhs) {
+            #err(e) -> #err(e),
+            #ok -> match unify_sorts(ec_uf_class_sort(uf, step.lhs), ec_uf_class_sort(uf, step.rhs)) {
+                #none -> #err(#egSortMismatch(StepPairErr(step: idx, lhs: step.lhs, rhs: step.rhs))),
+                #some(_) -> {
+                    ctx = StepVerifyCtx(terms: cert.terms, ta:, uf:, flags: cert.active_flags);
+                    match verify_single_step(ctx, custom_map, idx, step, proved) {
+                        #err(e) -> #err(e),
+                        #ok -> ec_uf_union_checked(uf, idx, step.lhs, step.rhs),
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Replays every proof step in `cert.steps`, maintaining the monotone e-class union-find.
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+/// - [policy]: caller verification policy.
+/// - [ta]: finalized term analysis.
+/// - [uf0]: initial e-class union-find.
+///
+/// ## Returns
+/// `#ok(ReplayOut)` or `#err(EGraphVerifyError)`.
+local replay_cert_steps(
+    cert: EGraphCert,
+    policy: VerifyPolicy,
+    ta: TermAnalysis,
+    uf0: EClassUnionFind,
+) -> #ok(ReplayOut) | #err(EGraphVerifyError) {
+    custom_map = build_custom_rule_map(policy.custom_rules);
+    st = loop idx {
+        initial .uf = uf0;
+        initial .proved: [ProvedPair] = [];
+        initial .err: #ok | #err(EGraphVerifyError) = #ok;
+        while idx < cert.steps.len && match err { #ok -> true, _ -> false };
+        step = cert.steps[idx];
+        match replay_one_step(cert, custom_map, ta, uf, proved, idx, step) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            #ok(uf_next) -> {
+                uf' = uf_next;
+                proved*.push(ProvedPair(lhs: step.lhs, rhs: step.rhs));
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReplayOut(proved: st.proved, uf: st.uf)) }
+}
+
+/// Checks that the final proved step matches `(cert.initial_root, cert.final_root)` in either orientation (or
+/// empty steps when `initial_root == final_root`).
+///
+/// ## Params
+/// - [cert]: certificate under verification.
+/// - [proved]: replayed step pairs.
+///
+/// ## Returns
+/// `#ok` or `#err(#egEndpointMismatch(...))`.
+local verify_endpoints(cert: EGraphCert, proved: [ProvedPair]) -> StepCheckRes = match proved.pop() {
+    #empty -> if cert.initial_root == cert.final_root { #ok } else {
+        #err(
+            #egEndpointMismatch(
+                EndpointErr(
+                    expected_lhs: cert.initial_root,
+                    expected_rhs: cert.final_root,
+                    got_lhs: cert.initial_root,
+                    got_rhs: cert.initial_root,
+                ),
+            ),
+        )
+    },
+    (_, last) -> if last.lhs == cert.initial_root && last.rhs == cert.final_root
+        || last.lhs == cert.final_root && last.rhs == cert.initial_root { #ok } else {
+        #err(
+            #egEndpointMismatch(
+                EndpointErr(
+                    expected_lhs: cert.initial_root,
+                    expected_rhs: cert.final_root,
+                    got_lhs: last.lhs,
+                    got_rhs: last.rhs,
+                ),
+            ),
+        )
+    },
+};
+
+/// Finalizes the `EGraphVerifyReport` after steps and endpoints pass verification.
+///
+/// ## Params
+/// - [cert]: verified certificate.
+/// - [ta]: finalized term analysis.
+/// - [uf]: final e-class union-find.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(#egMalformedTermArena(...))`.
+local build_verify_report(
+    cert: EGraphCert,
+    ta: TermAnalysis,
+    uf: EClassUnionFind,
+) -> VerifyEGraphRes = match compute_term_dag_digest(cert.terms, cert.initial_root) {
+    #none -> #err(#egMalformedTermArena(cert.initial_root)),
+    #some(init_d) -> match compute_term_dag_digest(cert.terms, cert.final_root) {
+        #none -> #err(#egMalformedTermArena(cert.final_root)),
+        #some(fin_d) -> #ok(
+            EGraphVerifyReport(
+                grade: #proved,
+                cert_digest: cert.cert_digest,
+                initial_term_digest: init_d,
+                final_term_digest: fin_d,
+                verified_steps: cert.steps.len,
+                root_is_secret: secret_taint_is_secret(ec_uf_class_secret(uf, cert.initial_root))
+                    || secret_taint_is_secret(ec_uf_class_secret(uf, cert.final_root)),
+                root_has_wipe: get_bool(ta.has_wipe, cert.initial_root, false)
+                    && get_bool(ta.has_wipe, cert.final_root, false),
+                root_is_float: ec_uf_class_float(uf, cert.initial_root)
+                    || ec_uf_class_float(uf, cert.final_root),
+            ),
+        ),
+    },
+};
+
+/// Independently verifies [cert] under [policy] and caller-bound sort constraints [bound] in strictly
+/// iterative $O(|\text{cert}|)$ time.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/replay.rs::verify_egraph_cert_bound`.
+///
+/// ## Params
+/// - [cert]: certificate to verify.
+/// - [policy]: caller verification policy.
+/// - [bound]: caller-bound custom op and root sort signatures.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(EGraphVerifyError)`.
+verify_egraph_cert_bound(
+    cert: EGraphCert,
+    policy: VerifyPolicy,
+    bound: BoundSorts,
+) -> VerifyEGraphRes = match check_limits_and_policy(cert, policy) {
+    #err(e) -> #err(e),
+    #ok -> if !verify_egraph_cert_digest(cert) { #err(#egDigestMismatch) } else {
+        match analyze_and_validate_terms(cert, policy, bound) {
+            #err(e) -> #err(e),
+            #ok(ta) -> match check_term_id(cert.terms, cert.initial_root) {
+                #err(e) -> #err(e),
+                #ok -> match check_term_id(cert.terms, cert.final_root) {
+                    #err(e) -> #err(e),
+                    #ok -> if get_bool(ta.has_wipe, cert.initial_root, false)
+                        != get_bool(ta.has_wipe, cert.final_root, false) {
+                        #err(
+                            #egWipeElisionViolation(
+                                StepPairErr(
+                                    step: cert.steps.len,
+                                    lhs: cert.initial_root,
+                                    rhs: cert.final_root,
+                                ),
+                            ),
+                        )
+                    } else {
+                        uf0 = ec_uf_from_analysis(cert.terms, ta);
+                        match replay_cert_steps(cert, policy, ta, uf0) {
+                            #err(e) -> #err(e),
+                            #ok(ro) -> match verify_endpoints(cert, ro.proved) {
+                                #err(e) -> #err(e),
+                                #ok -> build_verify_report(cert, ta, ro.uf),
+                            },
+                        }
+                    },
+                },
+            },
+        }
+    },
+};
+
+/// Independently verifies [cert] under [policy] in strictly iterative $O(|\text{cert}|)$ time.
+///
+/// Mirrors `crates/zed-verify/src/egraph_verify/replay.rs::verify_egraph_cert`.
+///
+/// ## Params
+/// - [cert]: certificate to verify.
+/// - [policy]: caller verification policy.
+///
+/// ## Returns
+/// `#ok(EGraphVerifyReport)` or `#err(EGraphVerifyError)`.
+verify_egraph_cert(cert: EGraphCert, policy: VerifyPolicy) -> VerifyEGraphRes = verify_egraph_cert_bound(
+    cert,
+    policy,
+    bound_sorts_default(),
+);

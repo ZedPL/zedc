@@ -1,0 +1,280 @@
+//! `Theta` loop-carried string builder rewrite (`acc' = acc ++ chunk` -> `ArrayPush` + `StrJoin`).
+//!
+//! Mirrors: crates/zed-opt/src/string_builder_fuse/theta_builder.rs (rewrite & emission)
+//!
+//! Consumes verified `ThetaBuilderPlan` candidates from `opt.string_builder_fuse.theta_verify` and rewrites
+//! each loop-carried `Utf8String` accumulator into an amortized `O(n)` `[Utf8String]` `ArrayPush` builder
+//! materialized once after the loop via `StrJoin(chunks, "")`.
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr, region_slice_arr};
+import opt.string_builder_fuse.common.{
+    StringBuilderFuseReport,
+    alloc_1out_node,
+    insert_nodes_after,
+    insert_nodes_before,
+    is_empty_str_const,
+    is_str_concat_node,
+    neutralize_node,
+    push_const,
+    push_value_pool,
+    region_params_arr,
+    region_results_arr,
+    rewrite_uses_in_region_tree,
+    set_node_inputs,
+    set_region_nodes,
+    set_region_results,
+    set_val_ty,
+    unwrap_gamma_param,
+};
+import opt.string_builder_fuse.theta_verify.{ThetaBuilderPlan, find_theta_builder_plan};
+import zir.arr.{get_int};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Matches a tracked `#add`/`#seqConcat` string append against [vmap], returning
+/// `#some((cur_arr, chunk, out_vid))`.
+local match_tracked_str_concat(
+    m: ZirModule,
+    nid: NodeId,
+    ins: [ValueId],
+    outs: [ValueId],
+    vmap: int ->? ValueId,
+) -> #none | #some((ValueId, ValueId, ValueId)) {
+    if is_str_concat_node(m, nid) {
+        match vmap.get(get_int(ins, 0, -1)) {
+            #notFound -> #none,
+            cur_arr -> #some((cur_arr, get_int(ins, 1, -1), get_int(outs, 0, -1))),
+        }
+    } else { #none }
+}
+
+/// Rewrites one `Gamma` node's branch regions for [rewrite_str_body] and updates matching `Gamma` output.
+local rewrite_str_gamma(
+    m: ZirModule,
+    branches_span: [RegionId],
+    outs: [ValueId],
+    vmap: int ->? ValueId,
+    arr_ty: ZirType,
+    dead: [NodeId],
+) -> (ZirModule, int ->? ValueId, [NodeId]) {
+    g_step = loop b {
+        initial .gm = m;
+        initial .gdead = dead;
+        initial .hit_out: #none | #some(int) = #none;
+        while b < branches_span.len;
+        br = branches_span[b];
+        (gm1, local_vm, gdead1) = rewrite_str_body(gm, br, vmap, arr_ty, gdead);
+        if br >= 0 && br < gm1.regions.len {
+            breg = gm1.regions[br];
+            upd = loop ri {
+                initial .new_res: [ValueId] = [];
+                initial .ho = hit_out;
+                while ri < breg.results.len;
+                rv = breg.results[ri];
+                (val1, ho1) = match local_vm.get(rv) { #notFound -> (rv, ho), mapped -> (mapped, #some(ri)) };
+                new_res' = new_res.push(val1);
+                ho' = ho1;
+            };
+            gm' = set_region_results(gm1, br, upd.new_res);
+            hit_out' = upd.ho;
+        } else {
+            gm' = gm1;
+        };
+        gdead' = gdead1;
+    };
+    match g_step.hit_out {
+        #some(ri) -> if ri < outs.len {
+            ov = get_int(outs, ri, -1);
+            (set_val_ty(g_step.gm, ov, arr_ty), vmap.set(ov, ov), g_step.gdead)
+        } else { (g_step.gm, vmap, g_step.gdead) },
+        #none -> (g_step.gm, vmap, g_step.gdead),
+    }
+}
+
+/// Rewrites tracked string appends inside [rid] into `ArrayPush` nodes, recursively entering `Gamma` arms.
+local rewrite_str_body(
+    m: ZirModule,
+    rid: RegionId,
+    vmap_in: int ->? ValueId,
+    arr_ty: ZirType,
+    to_neutralize_in: [NodeId],
+) -> (ZirModule, int ->? ValueId, [NodeId]) {
+    if rid < 0 || rid >= m.regions.len { (m, vmap_in, to_neutralize_in) } else {
+        orig_nodes = m.regions[rid].nodes;
+        st = loop i {
+            initial .cm = m;
+            initial .vmap = vmap_in;
+            initial .new_nodes: [NodeId] = [];
+            initial .dead = to_neutralize_in;
+            while i < orig_nodes.len;
+            nid = orig_nodes[i];
+            ins = node_inputs_arr(cm, nid);
+            outs = node_outputs_arr(cm, nid);
+            (cm_n, vm_n, nn_n, dead_n) = match match_tracked_str_concat(cm, nid, ins, outs, vmap) {
+                #some((cur_arr, chunk, out_vid)) -> if is_empty_str_const(cm, chunk) {
+                    (cm, vmap.set(out_vid, cur_arr), new_nodes.push(nid), dead.push(nid))
+                } else {
+                    (cm1, pn, pv) = alloc_1out_node(cm, rid, #prim(#arrayPush), [cur_arr, chunk], arr_ty);
+                    (cm1, vmap.set(out_vid, pv), new_nodes.push(pn).push(nid), dead.push(nid))
+                },
+                #none -> if nid >= 0 && nid < cm.nodes.len {
+                    match cm.nodes[nid].kind {
+                        #gamma(branches) -> {
+                            brs = region_slice_arr(cm, branches);
+                            (cm1, vm1, dead1) = rewrite_str_gamma(cm, brs, outs, vmap, arr_ty, dead);
+                            (cm1, vm1, new_nodes.push(nid), dead1)
+                        },
+                        _ -> (cm, vmap, new_nodes.push(nid), dead),
+                    }
+                } else { (cm, vmap, new_nodes.push(nid), dead) },
+            };
+            cm' = cm_n;
+            vmap' = vm_n;
+            new_nodes' = nn_n;
+            dead' = dead_n;
+        };
+        (set_region_nodes(st.cm, rid, st.new_nodes), st.vmap, st.dead)
+    }
+}
+
+/// Emits `Const("")` + `StrJoin(chunks_out, "")` right after [outer_node] and rewrites uses of [chunks_out].
+local emit_post_loop_join(
+    m: ZirModule,
+    enclosing: RegionId,
+    outer_node: NodeId,
+    chunks_out: ValueId,
+) -> ZirModule {
+    (m1, empty_cid) = push_const(m, #str(""));
+    (m2, sep_nid, sep_val) = alloc_1out_node(m1, enclosing, #constVal(empty_cid), [], #str);
+    (m3, join_nid, join_val) = alloc_1out_node(m2, enclosing, #prim(#strJoin), [chunks_out, sep_val], #str);
+    // Rewrite existing uses BEFORE inserting join_nid so join_nid keeps chunks_out as its input.
+    m4 = rewrite_uses_in_region_tree(m3, enclosing, chunks_out, join_val);
+    insert_nodes_after(m4, enclosing, outer_node, [sep_nid, join_nid])
+}
+
+/// Retypes the guard `Gamma` false-branch result and output when [plan] is `Gamma`-guarded.
+local finish_guard_output(
+    m: ZirModule,
+    plan: ThetaBuilderPlan,
+    init_arr_val: ValueId,
+    theta_out: ValueId,
+    arr_ty: ZirType,
+) -> (ZirModule, ValueId) = match plan.guard_branches {
+    #some((f_br, _)) -> {
+        g_outs = node_outputs_arr(m, plan.outer_node);
+        if plan.outer_out_idx < g_outs.len {
+            g_out = get_int(g_outs, plan.outer_out_idx, -1);
+            fres = region_results_arr(m, f_br);
+            new_fres: [ValueId] = for k in 0..<fres.len {
+                if k == plan.outer_out_idx then init_arr_val else fres[k]
+            };
+            ma = set_region_results(m, f_br, new_fres);
+            (set_val_ty(ma, g_out, arr_ty), g_out)
+        } else { (m, theta_out) }
+    },
+    #none -> (m, theta_out),
+};
+
+/// Applies a verified `ThetaBuilderPlan`, returning `#some(updated_module)` on success.
+local apply_theta_builder_plan(
+    m: ZirModule,
+    enclosing: RegionId,
+    gamma_parents: int ->? NodeId,
+    plan: ThetaBuilderPlan,
+) -> #none | #some(ZirModule) {
+    t_outs = node_outputs_arr(m, plan.theta_node);
+    if plan.slot >= t_outs.len { #none } else {
+        arr_ty: ZirType = #array(#str);
+        unwrapped_init = unwrap_gamma_param(m, gamma_parents, plan.init_str);
+        init_elems: [ValueId] = if is_empty_str_const(m, unwrapped_init) then [] else [plan.init_str];
+        (m1, init_arr_nid, init_arr_val) = alloc_1out_node(
+            m,
+            enclosing,
+            #prim(#arrayMake),
+            init_elems,
+            arr_ty,
+        );
+        m2 = insert_nodes_before(m1, enclosing, plan.outer_node, [init_arr_nid]);
+        t_ins0 = node_inputs_arr(m2, plan.theta_node);
+        t_ins1: [ValueId] = for k in 0..<t_ins0.len { if k == plan.slot then init_arr_val else t_ins0[k] };
+        (m3, in_span) = push_value_pool(m2, t_ins1);
+        m4 = set_node_inputs(m3, plan.theta_node, in_span);
+        bparams = region_params_arr(m4, plan.theta_body);
+        acc_param = get_int(bparams, plan.slot, -1);
+        theta_out = get_int(t_outs, plan.slot, -1);
+        (m5, unit_cid) = push_const(m4, #unit);
+        vmap0: int ->? ValueId = Map();
+        (m6, vmap1, to_neutralize) = rewrite_str_body(
+            m5,
+            plan.theta_body,
+            vmap0.set(acc_param, acc_param),
+            arr_ty,
+            [],
+        );
+        m7 = loop i {
+            initial .cm = m6;
+            while i < to_neutralize.len;
+            cm' = neutralize_node(cm, to_neutralize[i], unit_cid);
+        }.cm;
+        m8 = set_val_ty(set_val_ty(m7, acc_param, arr_ty), theta_out, arr_ty);
+        rslot = plan.slot + 1;
+        bres = region_results_arr(m8, plan.theta_body);
+        new_results: [ValueId] = for k in 0..<bres.len {
+            rv = bres[k];
+            if k == rslot { vmap1.get(rv) else #notFound -> @sentinel rv } else { rv }
+        };
+        m9 = set_region_results(m8, plan.theta_body, new_results);
+        (m10, chunks_out) = finish_guard_output(m9, plan, init_arr_val, theta_out, arr_ty);
+        #some(emit_post_loop_join(m10, enclosing, plan.outer_node, chunks_out))
+    }
+}
+
+/// Scans [enclosing] and lowers every eligible `Theta` string-builder loop to amortized `O(n)` `[Utf8String]`
+/// `ArrayPush` + single post-loop `StrJoin`.
+///
+/// ## Params
+/// - [m]: Owned `ZirModule`.
+/// - [enclosing]: Enclosing `RegionId` to scan.
+/// - [gamma_parents]: Map from branch `RegionId` to parent `Gamma` `NodeId`.
+/// - [report]: Running `StringBuilderFuseReport`.
+///
+/// ## Returns
+/// `(updated_module, updated_report)`.
+fuse_theta_builders_in_region(
+    m: ZirModule,
+    enclosing: RegionId,
+    gamma_parents: int ->? NodeId,
+    report: StringBuilderFuseReport,
+) -> (ZirModule, StringBuilderFuseReport) {
+    nodes: [NodeId] = if enclosing >= 0 && enclosing < m.regions.len then m.regions[enclosing].nodes else [];
+    st = loop i {
+        initial .cm = m;
+        initial .rep = report;
+        while i < nodes.len;
+        nid = nodes[i];
+        inner = loop {
+            initial .im = cm;
+            initial .ir = rep;
+            initial done = false;
+            while !done;
+            (im_n, ir_n, done_n) = match find_theta_builder_plan(im, nid) {
+                #none -> (im, ir, true),
+                #some(plan) -> match apply_theta_builder_plan(im, enclosing, gamma_parents, plan) {
+                    #some(im1) -> (
+                        im1,
+                        ir with { theta_builders_fused = ir.theta_builders_fused + 1 },
+                        false,
+                    ),
+                    #none -> (im, ir, true),
+                },
+            };
+            im' = im_n;
+            ir' = ir_n;
+            done' = done_n;
+        };
+        cm' = inner.im;
+        rep' = inner.ir;
+    };
+    (st.cm, st.rep)
+}

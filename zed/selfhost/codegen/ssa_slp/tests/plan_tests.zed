@@ -1,0 +1,364 @@
+//! Real coverage tests for `codegen.ssa_slp.plan` covering candidate eligibility filtering, bucket chunking,
+//! connected-tree union-find profitability scoring, `MAX_TREE_SPAN` gating, scalar extraction costing,
+//! leftover pairing, and flat memory pair fusion.
+
+import codegen.proof_fold.{NodeOptInfo, node_opt_info_default, opt_stats_zero};
+import codegen.proof_opts.{ModuleOptPlan};
+import codegen.s2_core.abi.{ValRepr};
+import codegen.ssa_slp.plan.{
+    build_region_slp_plan,
+    collect_region_slp_cands,
+    slp_can_fuse_flat_mem_pair,
+    slp_can_pair_leftover,
+};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_with_purity};
+import zir.intrinsics_tiers.{IntrinsicTag};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{NodeKind, id_span_new};
+import zir.rc_model.{NodeRcOps, module_rc_plan_empty, node_rc_ops_empty};
+
+/// Bounds-safe int lookup helper for test arrays.
+local at_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+/// Bounds-safe `[ValRepr]` setter for tests.
+local set_repr(xs: [ValRepr], i: int, v: ValRepr) -> [ValRepr] {
+    if i >= 0 && i < xs.len { xs.set(i, v) } else { xs }
+}
+
+/// Bounds-safe `[NodeOptInfo]` setter for tests.
+local set_nopt(xs: [NodeOptInfo], i: int, v: NodeOptInfo) -> [NodeOptInfo] {
+    if i >= 0 && i < xs.len { xs.set(i, v) } else { xs }
+}
+
+/// Bounds-safe `[EdgeFact]` setter for tests.
+local set_ef(xs: [EdgeFact], i: int, v: EdgeFact) -> [EdgeFact] {
+    if i >= 0 && i < xs.len { xs.set(i, v) } else { xs }
+}
+
+/// Appends a pure typed `ValueDef` into [m] (and its `EdgeFact`) and returns `(updated, vid)`.
+local add_val(m: ZirModule, region: int, origin: #regionParam(int, int) | #nodeOutput(int, int)) -> (
+    ZirModule,
+    int,
+) {
+    vid = m.values.len;
+    (
+        m with {
+            values = m.values.push(ValueDef(region:, origin:, name: #none)),
+            edge_facts = m.edge_facts.push(edge_fact_typed(#f64)),
+        },
+        vid,
+    )
+}
+
+/// Appends a `Node` with [ins] and [outs] into [m] and returns `(updated, nid)`.
+local add_node(m: ZirModule, region: int, kind: NodeKind, ins: [int], outs: [int]) -> (ZirModule, int) {
+    in_start = m.value_pool.len;
+    vp1 = loop i {
+        initial .p = m.value_pool;
+        while i < ins.len;
+        p' = p.push(ins[i]);
+    }.p;
+    out_start = vp1.len;
+    vp2 = loop i {
+        initial .p = vp1;
+        while i < outs.len;
+        p' = p.push(outs[i]);
+    }.p;
+    nid = m.nodes.len;
+    nd = Node(
+        region:,
+        kind:,
+        inputs: id_span_new(in_start, ins.len),
+        outputs: id_span_new(out_start, outs.len),
+    );
+    (
+        m with {
+            value_pool = vp2,
+            nodes = m.nodes.push(nd),
+            node_spans = m.node_spans.push(span_synthetic()),
+        },
+        nid,
+    )
+}
+
+/// Builds a uniform `ValRepr` vector of length [n].
+local fill_reprs(n: int, r: ValRepr) -> [ValRepr] {
+    loop i {
+        initial .out: [ValRepr] = [];
+        while i < n;
+        out' = out.push(r);
+    }.out
+}
+
+/// Builds a uniform `[NodeOptInfo]` vector of length [n].
+local fill_nopts(n: int, info: NodeOptInfo) -> [NodeOptInfo] {
+    loop i {
+        initial .out: [NodeOptInfo] = [];
+        while i < n;
+        out' = out.push(info);
+    }.out
+}
+
+/// Covers `build_region_slp_plan` early exits, all supported/unsupported region kinds, and every
+/// `eligible_slp_node` rejection guard.
+test_slp_plan_gates_and_eligibility() -> bool {
+    m0 = zir_module_new();
+    (m1, v_p0) = add_val(m0, 0, #regionParam(0, 0));
+    (m2, v_p1) = add_val(m1, 0, #regionParam(0, 1));
+    (m3, v_p2) = add_val(m2, 0, #regionParam(0, 2));
+    // Allocate 13 output values for 13 nodes testing every filter condition
+    vs = loop i {
+        initial .mm = m3;
+        initial .ids: [int] = [];
+        while i < 13;
+        (mm2, vid) = add_val(mm, 0, #nodeOutput(i, 0));
+        mm' = mm2;
+        ids' = ids.push(vid);
+    };
+    m4 = vs.mm;
+    // Mark ids[7] impure and drop edge_fact for ids[8] by truncating or pushing a val without edge_fact
+    ef_imp = edge_fact_with_purity(edge_fact_typed(#f64), #impure);
+    ef1 = set_ef(m4.edge_facts, at_i(vs.ids, 7), ef_imp);
+    // Add one extra value without an edge_fact (`#none` edge fact)
+    v_nofact = m4.values.len;
+    m5 = m4 with {
+        values = m4.values.push(ValueDef(region: 0, origin: #nodeOutput(8, 0), name: #none)),
+        edge_facts = ef1,
+    };
+    // Build nodes: 0: tail_nid match 1: is_dead 2: cse_alias #some 3: const_fold #some 4: rc pre.len > 0 5:
+    // rc post.len > 0 6: outs.len == 0 7: impure edge_fact 8: #none edge_fact 9: classify_cg_node -> #none
+    // (#returnNode) 10: wrong ins.len (#add with 1 input) 11: mismatched input repr (v_p2 is #boxedWord) 12:
+    // illegal under reg_crypto (#f64x2 #add)
+    (m6, n0) = add_node(m5, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 0)]);
+    (m7, n1) = add_node(m6, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 1)]);
+    (m8, n2) = add_node(m7, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 2)]);
+    (m9, n3) = add_node(m8, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 3)]);
+    (m10, n4) = add_node(m9, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 4)]);
+    (m11, n5) = add_node(m10, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 5)]);
+    (m12, n6) = add_node(m11, 0, #prim(#add), [v_p0, v_p1], []);
+    (m13, n7) = add_node(m12, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 7)]);
+    (m14, n8) = add_node(m13, 0, #prim(#add), [v_p0, v_p1], [v_nofact]);
+    (m15, n9) = add_node(m14, 0, #returnNode, [v_p0], [at_i(vs.ids, 9)]);
+    (m16, n10) = add_node(m15, 0, #prim(#add), [v_p0], [at_i(vs.ids, 10)]);
+    (m17, n11) = add_node(m16, 0, #prim(#add), [v_p0, v_p2], [at_i(vs.ids, 11)]);
+    (m18, n12) = add_node(m17, 0, #prim(#add), [v_p0, v_p1], [at_i(vs.ids, 12)]);
+    order = [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12];
+    r_fn = Region(kind: #function, params: [v_p0, v_p1, v_p2], nodes: order, results: []);
+    r_th = Region(kind: #thetaBody, params: [], nodes: [], results: []);
+    r_ga = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+    r_la = Region(kind: #lambda, params: [], nodes: [], results: []);
+    r_eb = Region(kind: #elseBody, params: [], nodes: [], results: []);
+    zir = m18 with { regions = [r_fn, r_th, r_ga, r_la, r_eb] };
+    reprs = set_repr(fill_reprs(zir.values.len, #unboxedF64), v_p2, #boxedWord);
+    d_opt = node_opt_info_default();
+    nopts1 = set_nopt(fill_nopts(zir.nodes.len, d_opt), n1, d_opt with { is_dead = true });
+    nopts2 = set_nopt(nopts1, n2, d_opt with { cse_alias = #some(v_p0) });
+    nopts = set_nopt(nopts2, n3, d_opt with { const_fold = #some(#bool(true)) });
+    opt_on = ModuleOptPlan(
+        enabled: true,
+        val_reprs: reprs,
+        node_opts: nopts,
+        stats: opt_stats_zero(),
+        region_calls: [false, false, false, false, false],
+    );
+    opt_off = opt_on with { enabled = false };
+    rc_emp = node_rc_ops_empty();
+    rc_pre = NodeRcOps(pre: [#dup(v_p0)], post: [], input_modes: []);
+    rc_post = NodeRcOps(pre: [], post: [#drop(v_p0)], input_modes: []);
+    rc = module_rc_plan_empty() with {
+        node_ops = [rc_emp, rc_emp, rc_emp, rc_emp, rc_pre, rc_post, rc_emp],
+        node_ops_present = [true, false, false, false, true, true, true],
+    };
+    g0 = build_region_slp_plan(zir, opt_off, rc, 0, order, #none, false).active_count == 0;
+    g1 = build_region_slp_plan(zir, opt_on, rc, 0, [n0], #none, false).active_count == 0;
+    g2 = build_region_slp_plan(zir, opt_on, rc, -1, order, #none, false).active_count == 0;
+    g3 = build_region_slp_plan(zir, opt_on, rc, 99, order, #none, false).active_count == 0;
+    g4 = build_region_slp_plan(zir, opt_on, rc, 4, order, #none, false).active_count == 0;
+    g5 = build_region_slp_plan(zir, opt_on, rc, 0, order, #some(n0), true).active_count == 0;
+    g6 = build_region_slp_plan(zir, opt_on, rc, 1, [n9, n10], #none, false).active_count == 0;
+    g7 = build_region_slp_plan(zir, opt_on, rc, 2, [n9, n10], #none, false).active_count == 0;
+    g8 = build_region_slp_plan(zir, opt_on, rc, 3, [n9, n10], #none, false).active_count == 0;
+    // Also hit collect_region_slp_cands with short depths `[]`
+    c_short = collect_region_slp_cands(zir, opt_on, rc, [n12, n0], #none, false, []);
+    p_ok = slp_can_pair_leftover(#div, #f64x2)
+        && slp_can_pair_leftover(#sqrt, #i64x2)
+        && !slp_can_pair_leftover(#add, #f64x2)
+        && !slp_can_pair_leftover(#div, #f32x4)
+        && slp_can_fuse_flat_mem_pair(#f64x2, false, true, 0, 1)
+        && !slp_can_fuse_flat_mem_pair(#f64x2, true, true, 0, 1)
+        && !slp_can_fuse_flat_mem_pair(#f64x2, false, false, 0, 1);
+    g0 && g1 && g2 && g3 && g4 && g5 && g6 && g7 && g8 && c_short.len == 1 && p_ok
+}
+
+/// Covers connected-tree union-find merging, splats, exact/partial/swapped lane matching, unprofitable pack
+/// rejection, scalar extract demand, and `#f64x2`/`#f32x4`/`#i64x2` + all 10 `SlpCgOp`s.
+test_slp_plan_trees_carriers_and_profitability() -> bool {
+    m0 = zir_module_new() with { intrinsics = [IntrinsicTag(func: 0, id: #mathSqrt)] };
+    (m1, p0) = add_val(m0, 0, #regionParam(0, 0));
+    (m2, p1) = add_val(m1, 0, #regionParam(0, 1));
+    (m3, p2) = add_val(m2, 0, #regionParam(0, 2));
+    (m4, p3) = add_val(m3, 0, #regionParam(0, 3));
+    // Allocate 24 output values: pack0 (0,1): mul(p0,p1), mul(p2,p3) [depth 0, distinct inputs] pack1 (2,3):
+    // add(o0,p0), add(o1,p0) [depth 1, chained from pack0 + splat p0] pack2 (4,5): sub(o2,o0), sub(o3,o1)
+    // [depth 2, chained from pack1 AND pack0 -> multi-hop uf_find!] pack3 (6,7): div(o1,o0), div(o0,o1)
+    // [depth 1, swapped lanes -> li0 != 0] pack4 (8,9): div(o0,p0), div(p1,p1) [depth 1, lane1 #notFound in
+    // same_pack_lanes] pack5 (10,11): div(o0,p2), div(o3,p3) [depth 2, lane1 from different pack] pack6
+    // (12,13): neg(p0), neg(p1) [depth 0, UNPROFITABLE: sc=4, vc=2+2+2=6] pack7 (14,15): abs(p0), abs(p1)
+    // [depth 0] pack8 (16,17): sqrt(p0), sqrt(p1) [depth 0, profitable: sc=32, vc=16+2+0=18] consumer (18):
+    // returnNode(o4, o12, o13) [scalar use outside SLP packs!]
+    vs = loop i {
+        initial .mm = m4;
+        initial .o: [int] = [];
+        while i < 19;
+        (mm2, vid) = add_val(mm, 0, #nodeOutput(i, 0));
+        mm' = mm2;
+        o' = o.push(vid);
+    };
+    o = vs.o;
+    (ma0, n0) = add_node(vs.mm, 0, #prim(#mul), [p0, p1], [at_i(o, 0)]);
+    (ma1, n1) = add_node(ma0, 0, #prim(#mul), [p2, p3], [at_i(o, 1)]);
+    (ma2, n2) = add_node(ma1, 0, #prim(#add), [at_i(o, 0), p0], [at_i(o, 2)]);
+    (ma3, n3) = add_node(ma2, 0, #prim(#add), [at_i(o, 1), p0], [at_i(o, 3)]);
+    (ma4, n4) = add_node(ma3, 0, #prim(#sub), [at_i(o, 2), at_i(o, 0)], [at_i(o, 4)]);
+    (ma5, n5) = add_node(ma4, 0, #prim(#sub), [at_i(o, 3), at_i(o, 1)], [at_i(o, 5)]);
+    (ma6, n6) = add_node(ma5, 0, #prim(#div), [at_i(o, 1), at_i(o, 0)], [at_i(o, 6)]);
+    (ma7, n7) = add_node(ma6, 0, #prim(#div), [at_i(o, 0), at_i(o, 1)], [at_i(o, 7)]);
+    (ma8, n8) = add_node(ma7, 0, #prim(#div), [at_i(o, 0), p0], [at_i(o, 8)]);
+    (ma9, n9) = add_node(ma8, 0, #prim(#div), [p1, at_i(o, 0)], [at_i(o, 9)]);
+    (ma10, n10) = add_node(ma9, 0, #prim(#div), [at_i(o, 0), at_i(o, 2)], [at_i(o, 10)]);
+    (ma11, n11) = add_node(ma10, 0, #prim(#div), [at_i(o, 3), p3], [at_i(o, 11)]);
+    (ma12, n12) = add_node(ma11, 0, #prim(#neg), [p0], [at_i(o, 12)]);
+    (ma13, n13) = add_node(ma12, 0, #prim(#neg), [p1], [at_i(o, 13)]);
+    (ma14, n14) = add_node(ma13, 0, #prim(#abs), [p0], [at_i(o, 14)]);
+    (ma15, n15) = add_node(ma14, 0, #prim(#abs), [p1], [at_i(o, 15)]);
+    (ma16, n16) = add_node(ma15, 0, #apply(#direct(0)), [p0], [at_i(o, 16)]);
+    (ma17, n17) = add_node(ma16, 0, #apply(#direct(0)), [p1], [at_i(o, 17)]);
+    (ma18, n18) = add_node(ma17, 0, #returnNode, [at_i(o, 4), at_i(o, 12), at_i(o, 13)], [at_i(o, 18)]);
+    ord = [n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15, n16, n17, n18];
+    reg = Region(
+        kind: #function,
+        params: [p0, p1, p2, p3],
+        nodes: ord,
+        results: [at_i(o, 5), at_i(o, 12), at_i(o, 13)],
+    );
+    zir = ma18 with { regions = [reg] };
+    opt = ModuleOptPlan(
+        enabled: true,
+        val_reprs: fill_reprs(zir.values.len, #unboxedF64),
+        node_opts: fill_nopts(zir.nodes.len, node_opt_info_default()),
+        stats: opt_stats_zero(),
+        region_calls: [false],
+    );
+    plan_f64 = build_region_slp_plan(zir, opt, module_rc_plan_empty(), 0, ord, #none, false);
+    // Test #f32x4 (4 lanes) + #i64x2 (#bitAnd, #bitOr, #bitXor, #add w/ elide_overflow) + val_repr_eq
+    // mismatches
+    b0 = zir_module_new();
+    (b1, q0) = add_val(b0, 0, #regionParam(0, 0));
+    (b2, q1) = add_val(b1, 0, #regionParam(0, 1));
+    (b3, q_bad) = add_val(b2, 0, #regionParam(0, 2));
+    b_vs = loop i {
+        initial .mm = b3;
+        initial .ids: [int] = [];
+        while i < 15;
+        (mm2, vid) = add_val(mm, 0, #nodeOutput(i, 0));
+        mm' = mm2;
+        ids' = ids.push(vid);
+    };
+    bo = b_vs.ids;
+    // 0..3: 4x #f32x4 mul; 4: #f64 out w/ #f32 in; 5..6: #i64x2 bitAnd; 7..8: bitOr; 9..10: bitXor; 11..12:
+    // #i64x2 add; 13: #f64 out w/ #i64 in; 14: #f32 out w/ #f64 in
+    (c0, bn0) = add_node(b_vs.mm, 0, #prim(#mul), [q0, q1], [at_i(bo, 0)]);
+    (c1, bn1) = add_node(c0, 0, #prim(#mul), [q0, q1], [at_i(bo, 1)]);
+    (c2, bn2) = add_node(c1, 0, #prim(#mul), [q0, q1], [at_i(bo, 2)]);
+    (c3, bn3) = add_node(c2, 0, #prim(#mul), [q0, q1], [at_i(bo, 3)]);
+    (c4, bn4) = add_node(c3, 0, #prim(#mul), [q0, q_bad], [at_i(bo, 4)]);
+    (c5, bn5) = add_node(c4, 0, #prim(#bitAnd), [q0, q1], [at_i(bo, 5)]);
+    (c6, bn6) = add_node(c5, 0, #prim(#bitAnd), [q0, q1], [at_i(bo, 6)]);
+    (c7, bn7) = add_node(c6, 0, #prim(#bitOr), [q0, q1], [at_i(bo, 7)]);
+    (c8, bn8) = add_node(c7, 0, #prim(#bitOr), [q0, q1], [at_i(bo, 8)]);
+    (c9, bn9) = add_node(c8, 0, #prim(#bitXor), [q0, q1], [at_i(bo, 9)]);
+    (c10, bn10) = add_node(c9, 0, #prim(#bitXor), [q0, q1], [at_i(bo, 10)]);
+    (c11, bn11) = add_node(c10, 0, #prim(#add), [q0, q1], [at_i(bo, 11)]);
+    (c12, bn12) = add_node(c11, 0, #prim(#add), [q0, q1], [at_i(bo, 12)]);
+    (c13, bn13) = add_node(c12, 0, #prim(#add), [q0, q_bad], [at_i(bo, 13)]);
+    (c14, bn14) = add_node(c13, 0, #prim(#mul), [q_bad, q0], [at_i(bo, 14)]);
+    ord_f32 = [bn0, bn1, bn2, bn3, bn4, bn14];
+    ord_i64 = [bn5, bn6, bn7, bn8, bn9, bn10, bn11, bn12, bn13];
+    zir_b = c14 with {
+        regions = [
+            Region(kind: #function, params: [q0, q1, q_bad], nodes: ord_f32, results: []),
+            Region(kind: #function, params: [q0, q1, q_bad], nodes: ord_i64, results: []),
+        ],
+    };
+    opt_f32 = ModuleOptPlan(
+        enabled: true,
+        val_reprs: set_repr(
+            set_repr(fill_reprs(zir_b.values.len, #unboxedF32), q_bad, #unboxedF64),
+            at_i(bo, 4),
+            #unboxedF64,
+        ),
+        node_opts: fill_nopts(zir_b.nodes.len, node_opt_info_default()),
+        stats: opt_stats_zero(),
+        region_calls: [false, false],
+    );
+    opt_i64 = ModuleOptPlan(
+        enabled: true,
+        val_reprs: set_repr(
+            set_repr(fill_reprs(zir_b.values.len, #unboxedI64), q_bad, #unboxedF64),
+            at_i(bo, 13),
+            #unboxedF64,
+        ),
+        node_opts: fill_nopts(zir_b.nodes.len, node_opt_info_default() with { elide_overflow = true }),
+        stats: opt_stats_zero(),
+        region_calls: [false, false],
+    );
+    plan_f32 = build_region_slp_plan(zir_b, opt_f32, module_rc_plan_empty(), 0, ord_f32, #none, false);
+    plan_i64 = build_region_slp_plan(zir_b, opt_i64, module_rc_plan_empty(), 1, ord_i64, #none, false);
+    plan_f64.active_count >= 5 && plan_f32.active_count == 1 && plan_i64.active_count >= 1
+}
+
+/// Covers the `MAX_TREE_SPAN` (`> 16`) depth-gap branch when a pack consumes an earlier pack more than 16
+/// topological levels away.
+test_slp_plan_max_tree_span() -> bool {
+    m0 = zir_module_new();
+    (m1, p0) = add_val(m0, 0, #regionParam(0, 0));
+    (m2, p1) = add_val(m1, 0, #regionParam(0, 1));
+    // Pack at depth 0: n0, n1 -> o0, o1
+    (m3, o0) = add_val(m2, 0, #nodeOutput(0, 0));
+    (m4, o1) = add_val(m3, 0, #nodeOutput(1, 0));
+    (m5, n0) = add_node(m4, 0, #prim(#div), [p0, p1], [o0]);
+    (m6, n1) = add_node(m5, 0, #prim(#div), [p1, p0], [o1]);
+    // Build a 17-step scalar chain starting from o0 to push depth to 18!
+    ch = loop k {
+        initial .mm = m6;
+        initial .prev = o0;
+        initial .ord = [n0, n1];
+        while k < 17;
+        nid = mm.nodes.len;
+        (mm1, vid) = add_val(mm, 0, #nodeOutput(nid, 0));
+        (mm2, nd) = add_node(mm1, 0, #prim(#add), [prev, p0], [vid]);
+        mm' = mm2;
+        prev' = vid;
+        ord' = ord.push(nd);
+    };
+    // Add two high-depth nodes (depth 18) consuming `(o0, o1)` AND `ch.prev` so depth=18, pred_d=0 -> span=18
+    // > 16!
+    nid_a = ch.mm.nodes.len;
+    (m7, oa) = add_val(ch.mm, 0, #nodeOutput(nid_a, 0));
+    (m8, na) = add_node(m7, 0, #prim(#div), [o0, ch.prev], [oa]);
+    nid_b = m8.nodes.len;
+    (m9, ob) = add_val(m8, 0, #nodeOutput(nid_b, 0));
+    (m10, nb) = add_node(m9, 0, #prim(#div), [o1, ch.prev], [ob]);
+    ord = ch.ord.push(na).push(nb);
+    zir = m10 with { regions = [Region(kind: #function, params: [p0, p1], nodes: ord, results: [])] };
+    opt = ModuleOptPlan(
+        enabled: true,
+        val_reprs: fill_reprs(zir.values.len, #unboxedF64),
+        node_opts: fill_nopts(zir.nodes.len, node_opt_info_default()),
+        stats: opt_stats_zero(),
+        region_calls: [false],
+    );
+    plan = build_region_slp_plan(zir, opt, module_rc_plan_empty(), 0, ord, #none, false);
+    plan.active_count >= 2
+}

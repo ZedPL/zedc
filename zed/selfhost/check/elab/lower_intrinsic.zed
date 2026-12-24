@@ -1,0 +1,401 @@
+//! Elaboration hooks for `@intrinsic("<id>")`, `@cryptosafe`, and `target::has_intrinsic("<id>")` into ZIR
+//! and `zed-kernel` (`R9-04b/target-intrinsics-rust`, `design/05-04 §5b.1 & §5b.5`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_intrinsic.rs
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+import resolve.model.{DefId};
+import span.types.{Span};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr_ops.{CallArg, MatchArm};
+import syntax.ast.ids.{DeclId, ExprId};
+import zir.builder.{ModuleBuilder, builder_record_cryptosafe, builder_record_intrinsic};
+import zir.intrinsics.{IntrinsicId, intrinsic_from_canonical};
+import zir.ir_ids.{FuncId, RegionId};
+import check.elab.{ElabError, unwrap_annotated};
+import check.elab.block_elab.stdio_push.{ensure_zir_port_state, mask_to_port_syms, scan_block_stdio_stmts};
+import check.elab.block_plan.{BranchSpec, block_stmt_slice_resolve};
+import check.elab.lower_expr_step.{ZirLowerer};
+import check.elab.lower_ports.{is_port_prelude_name, port_prelude_domain};
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs, resolved_expr_res};
+import check.s4_core.typed_unit.{typed_selected_call};
+import check.s4_core.util.{unescape_string_lit};
+
+/// Returns `true` iff [raw_decl] carries a declaration-level `@cryptosafe` annotation.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [raw_decl]: Outer declaration handle.
+///
+/// ## Returns
+/// `true` when `@cryptosafe` appears in the outer annotation chain.
+decl_has_cryptosafe_annot(ast: AstArena, interner: StringInterner, raw_decl: DeclId) -> bool = loop {
+    initial cur = raw_decl;
+    initial .found = false;
+    initial .done = false;
+    while !done && !found;
+    match arena_decl(ast, cur) {
+        #annotated(an) -> {
+            if annots_have_name(interner, an.annots, "cryptosafe") {
+                found' = true;
+            } else {
+                cur' = an.decl;
+            };
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.found;
+
+/// Extracts an `@intrinsic("<id>")` annotation from [raw_decl], returning its canonical `IntrinsicId`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [raw_decl]: Outer declaration handle.
+///
+/// ## Returns
+/// Canonical `IntrinsicId`, or `#none`.
+extract_decl_intrinsic_id(ast: AstArena, interner: StringInterner, raw_decl: DeclId) -> IntrinsicId
+    | #none = loop {
+    initial cur = raw_decl;
+    initial .found: IntrinsicId | #none = #none;
+    initial .done = false;
+    while !done && found is #none;
+    match arena_decl(ast, cur) {
+        #annotated(an) -> {
+            found' = find_intrinsic_in_annots(ast, interner, an.annots);
+            cur' = an.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.found;
+
+/// Returns `true` if any annotation in [annots] has name [target].
+local annots_have_name(interner: StringInterner, annots: [Annot], target: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    a = annots[i];
+    nm = interner_resolve(interner, a.name) else #none -> @sentinel "";
+    if nm == target {
+        hit' = true;
+    };
+}.hit;
+
+/// Searches [annots] for `@intrinsic("...")` and decodes its canonical `IntrinsicId`.
+local find_intrinsic_in_annots(ast: AstArena, interner: StringInterner, annots: [Annot]) -> IntrinsicId
+    | #none = loop i {
+    initial .out: IntrinsicId | #none = #none;
+    while i < annots.len && out is #none;
+    a = annots[i];
+    nm = interner_resolve(interner, a.name) else #none -> @sentinel "";
+    if nm == "intrinsic" {
+        out' = parse_intrinsic_arg_id(ast, interner, a.args);
+    };
+}.out;
+
+/// Decodes a single string-literal argument in [args] into a canonical `IntrinsicId`.
+local parse_intrinsic_arg_id(ast: AstArena, interner: StringInterner, args: [CallArg]) -> IntrinsicId
+    | #none {
+    if args.len != 1 { #none } else {
+        a0 = args[0];
+        match a0.value {
+            #none -> #none,
+            eid -> match arena_expr(ast, eid) {
+                #string(s) -> match interner_resolve(interner, s) {
+                    #none -> #none,
+                    raw -> match unescape_string_lit(raw) {
+                        #none -> #none,
+                        txt -> intrinsic_from_canonical(txt),
+                    },
+                },
+                _ -> #none,
+            },
+        }
+    }
+}
+
+/// Returns `true` iff [root] contains any expression-level `@cryptosafe` annotation, `with cryptosafe(...)`
+/// facet, or nested `@cryptosafe` declaration.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_intrinsic.rs::expr_contains_cryptosafe`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff `@cryptosafe` appears anywhere inside [root].
+expr_contains_cryptosafe(ast: AstArena, interner: StringInterner, root: ExprId) -> bool = loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop();
+    match arena_expr(ast, eid) {
+        #annotated(an) -> if annots_have_name(interner, an.annots, "cryptosafe") {
+            stack' = rest;
+            found' = true;
+        } else {
+            stack' = rest.push(an.expr);
+        },
+        #withFacet(wf) -> {
+            nm = interner_resolve(interner, wf.facet) else #none -> @sentinel "";
+            if nm == "cryptosafe" {
+                stack' = rest;
+                found' = true;
+            } else {
+                stack' = push_expr_children(ast, eid, rest);
+            };
+        },
+        #block(b) -> {
+            (hit, next_s) = scan_block_cryptosafe(ast, interner, b.stmts, b.tail, rest);
+            found' = hit;
+            stack' = next_s;
+        },
+        _ -> {
+            stack' = push_expr_children(ast, eid, rest);
+        },
+    };
+}.found;
+
+/// Scans statements of a block for nested `@cryptosafe` declarations and queues child expressions.
+local scan_block_cryptosafe(
+    ast: AstArena,
+    interner: StringInterner,
+    stmts: [int],
+    tail: ExprId | #none,
+    stack: [ExprId],
+) -> (bool, [ExprId]) {
+    s0 = match tail { #none -> stack, t -> stack.push(t) };
+    st = loop i {
+        initial .s = s0;
+        initial .hit = false;
+        while i < stmts.len && !hit;
+        sid = stmts[i];
+        match arena_stmt(ast, sid) {
+            #decl(did) -> if decl_has_cryptosafe_annot(ast, interner, did) {
+                hit' = true;
+            } else {
+                inner = unwrap_annotated(ast, did);
+                s' = match arena_decl(ast, inner) {
+                    #function(f) -> s.push(f.body),
+                    #method(m) -> s.push(m.body),
+                    _ -> s,
+                };
+            },
+            _ -> {
+                s' = push_stmt_body_exprs(ast, sid, s);
+            },
+        };
+    };
+    (st.hit, st.s)
+}
+
+/// Records `@intrinsic` and `@cryptosafe` tags on [fid] inside [builder].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_intrinsic.rs::record_decl_intrinsic_and_cryptosafe`.
+record_decl_intrinsic_and_cryptosafe(
+    builder: ModuleBuilder,
+    ast: AstArena,
+    interner: StringInterner,
+    raw_decl: DeclId,
+    fid: FuncId,
+    body: ExprId | #none,
+) -> ModuleBuilder {
+    b1 = match extract_decl_intrinsic_id(ast, interner, raw_decl) {
+        #none -> builder,
+        id -> builder_record_intrinsic(builder, fid, id),
+    };
+    is_cs = decl_has_cryptosafe_annot(ast, interner, raw_decl)
+        || match body { #none -> false, b -> expr_contains_cryptosafe(ast, interner, b) };
+    if is_cs then builder_record_cryptosafe(b1, fid) else b1
+}
+
+/// Parses a `target::has_intrinsic("<id>")` call when [callee] matches `target::has_intrinsic`.
+///
+/// Mirrors `try_enter_target_has_intrinsic_zir` / `try_enter_target_has_intrinsic_kernel` classification.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [callee]: Callee expression handle.
+/// - [args]: Call argument list.
+/// - [span]: Source span of the call.
+///
+/// ## Returns
+/// `#notQuery` if not `target::has_intrinsic`, `#ok(IntrinsicId)` when valid, or `#err(ElabError)`.
+classify_target_has_intrinsic_call(
+    ast: AstArena,
+    interner: StringInterner,
+    callee: ExprId,
+    args: [CallArg],
+    span: Span,
+) -> #notQuery | #ok(IntrinsicId) | #err(ElabError) = match arena_expr(ast, callee) {
+    #readFacet(rf) -> {
+        fnm = interner_resolve(interner, rf.facet) else #none -> @sentinel "";
+        is_target = match arena_expr(ast, rf.receiver) {
+            #name(sym) -> (interner_resolve(interner, sym) else #none -> @sentinel "") == "target",
+            _ -> false,
+        };
+        if is_target && fnm == "has_intrinsic" {
+            match parse_intrinsic_arg_id(ast, interner, args) {
+                #none -> #err(#unsupportedExpr("invalid target::has_intrinsic argument", span)),
+                id -> #ok(id),
+            }
+        } else { #notQuery }
+    },
+    _ -> #notQuery,
+};
+
+/// Returns `true` when [root] contains a Phase-2 port prelude call or a direct call to a port-threaded
+/// helper.
+expr_contains_port_or_helper(ctx: ZirLowerer, root: ExprId) -> bool = loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop();
+    hit = match arena_expr(ctx.ast, eid) {
+        #call(c) -> {
+            is_b = match arena_expr(ctx.ast, c.callee) {
+                #name(sym) -> is_port_prelude_name(
+                    interner_resolve(ctx.interner, sym) else #none -> @sentinel "",
+                ),
+                _ -> false,
+            };
+            is_b || resolve_helper_ports(ctx, eid, c.callee).len > 0
+        },
+        #methodCall(_) -> resolve_helper_ports(ctx, eid, eid).len > 0,
+        _ -> false,
+    };
+    found' = hit;
+    stack' = if hit then [] else push_expr_children(ctx.ast, eid, rest);
+}.found;
+
+/// Returns the threaded port-domain symbols for a direct helper call, if any.
+local resolve_helper_ports(ctx: ZirLowerer, call_eid: ExprId, callee_eid: ExprId) -> [SymId] {
+    d_opt: DefId | #none = typed_selected_call(ctx.typed, call_eid)
+        else #none -> @sentinel match resolved_expr_res(ctx.resolved, callee_eid) {
+            #resSingle(d) -> d,
+            _ -> #none,
+        };
+    match d_opt { #none -> [], d -> ctx.def_port_syms.get(d.raw) else #notFound -> @sentinel [] }
+}
+
+/// Ensures [parent] holds an active `State(port)` token for every port domain touched inside either branch.
+seed_if_branch_ports(
+    ctx: ZirLowerer,
+    parent: RegionId,
+    then_br: BranchSpec,
+    else_br: BranchSpec,
+    span: Span,
+) -> ZirLowerer {
+    roots = collect_branch_roots(ctx.ast, else_br, collect_branch_roots(ctx.ast, then_br, []));
+    seed_roots_ports(ctx, parent, roots, span)
+}
+
+/// Ensures [parent] holds an active `State(port)` token for every port domain touched in match [arms].
+seed_match_arm_ports(ctx: ZirLowerer, parent: RegionId, arms: [MatchArm], span: Span) -> ZirLowerer {
+    roots = loop i {
+        initial .acc: [ExprId] = [];
+        while i < arms.len;
+        a = arms[i];
+        a1 = acc.push(a.body);
+        acc' = match a.guard { #none -> a1, g -> a1.push(g) };
+    }.acc;
+    seed_roots_ports(ctx, parent, roots, span)
+}
+
+/// Ensures [parent] holds a `State(port)` token for every port touched in [roots].
+seed_roots_ports(ctx: ZirLowerer, parent: RegionId, roots: [ExprId], span: Span) -> ZirLowerer {
+    ports = collect_roots_ports(ctx, roots);
+    loop i {
+        initial .c = ctx;
+        while i < ports.len;
+        p = ports[i];
+        (c1, _) = ensure_zir_port_state(c, parent, p, span);
+        c' = c1;
+    }.c
+}
+
+/// Appends top-level expression roots from branch [br] into [out].
+local collect_branch_roots(ast: AstArena, br: BranchSpec, out: [ExprId]) -> [ExprId] = match br {
+    #expr(e) -> out.push(e),
+    #unit -> out,
+    #seq(seq) -> {
+        o0 = match seq.prefix_discard { #none -> out, pd -> out.push(pd) };
+        o1 = match seq.tail { #none -> o0, t -> o0.push(t) };
+        sids = block_stmt_slice_resolve(ast, seq.stmts);
+        loop i {
+            initial .acc = o1;
+            while i < sids.len;
+            sid = sids[i];
+            acc' = push_stmt_body_exprs(ast, sid, acc);
+        }.acc
+    },
+};
+
+/// Collects ordered port-domain symbols touched directly or via helper calls inside [roots].
+local collect_roots_ports(ctx: ZirLowerer, roots: [ExprId]) -> [SymId] {
+    st = loop {
+        initial stack = roots;
+        initial .seen: Set(int) = Set();
+        while stack.len > 0;
+        (rest, eid) = stack.pop();
+        match arena_expr(ctx.ast, eid) {
+            #lambda(_) -> {
+                stack' = rest;
+            },
+            #call(c) -> {
+                s1 = match arena_expr(ctx.ast, c.callee) {
+                    #name(sym) -> match port_prelude_domain(
+                        interner_resolve(ctx.interner, sym) else #none -> @sentinel "",
+                    ) {
+                        #none -> seen,
+                        dom -> match interner_get(ctx.interner, dom) {
+                            #none -> seen,
+                            ps -> seen.insert(ps.raw),
+                        },
+                    },
+                    _ -> seen,
+                };
+                hps = resolve_helper_ports(ctx, eid, c.callee);
+                seen' = insert_syms(s1, hps);
+                stack' = push_expr_children(ctx.ast, eid, rest);
+            },
+            #methodCall(_) -> {
+                seen' = insert_syms(seen, resolve_helper_ports(ctx, eid, eid));
+                stack' = push_expr_children(ctx.ast, eid, rest);
+            },
+            #block(b) -> {
+                (s1, _, next_s) = scan_block_stdio_stmts(
+                    ctx.ast,
+                    ctx.interner,
+                    b.stmts,
+                    b.tail,
+                    seen,
+                    [],
+                    rest,
+                );
+                seen' = s1;
+                stack' = next_s;
+            },
+            _ -> {
+                stack' = push_expr_children(ctx.ast, eid, rest);
+            },
+        };
+    };
+    mask_to_port_syms(ctx.interner, st.seen)
+}
+
+/// Inserts each raw symbol id from [syms] into [seen].
+local insert_syms(seen: Set(int), syms: [SymId]) -> Set(int) = loop i {
+    initial .s = seen;
+    while i < syms.len;
+    s*.insert(syms[i].raw);
+}.s;

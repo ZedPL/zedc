@@ -1,0 +1,433 @@
+//! `MachBuffer`-Style Iterative Short-Branch Relaxation for Pure-Zed x86-64 Codegen
+//! (`zed/backend/x64_full/branch_relax.zed`, `docs/OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md` Wave O5-B).
+//!
+//! Pure module (`PortCaps = []`). Relaxes unconditional `JMP` (2 B `EB rel8` vs 5 B `E9 rel32`) and
+//! conditional `Jcc` (2 B `70+cc rel8` vs 6 B `0F 80+cc rel32`) via monotone optimistic fixed-point
+//! iteration, guaranteeing zero displacement miscalculation even when an earlier branch cascades.
+
+import bytes_util.{append_ints, fill_ints, fits_i32, fits_i8, gi, push_u32, read_i32_le, si, sign_extend_8};
+import inst.{CC};
+import x64_enc_consts.{OPC, OPC_0F, PFX, REGBITS, WIDTH};
+
+/// Short/long branch encoding lengths and relaxation item kinds.
+BR_K = {
+    #short_len -> 2,
+    #jmp_long_len -> 5,
+    #jcc_long_len -> 6,
+    #jmp_short_saved -> 3,
+    #jcc_short_saved -> 4,
+    #undef_label_off -> -1,
+    #item_bytes -> 0,
+    #item_label -> 1,
+    #item_jmp -> 2,
+    #item_jcc -> 3,
+    #item_nops -> 4,
+    #min_multi_passes -> 2,
+    #exp_long_count -> 2,
+    #exp_short_count -> 4,
+};
+
+/// Intra-instruction byte offsets and boolean flag values for branch relaxation/verification.
+local BR_OFF = {
+    #disp8 -> 1,
+    #jmp_disp32 -> 1,
+    #jcc_opc2 -> 1,
+    #jcc_disp32 -> 2,
+    #flag_long -> 1,
+    #step -> 1,
+};
+
+/// Sequence of fixed byte chunks, labels, and relaxable x86-64 branches.
+struct X64BranchBuf { kinds: [int], arg0: [int], arg1: [int], raw_bytes: [int], num_labels: int }
+
+/// Finalized x86-64 machine bytes and relaxation metrics.
+struct X64RelaxResult {
+    bytes: [int],
+    label_offs: [int],
+    branch_is_long: [int],
+    passes: int,
+    short_count: int,
+    long_count: int,
+    bytes_saved: int,
+}
+
+/// Constructs an empty [X64BranchBuf] with [num_labels] label slots.
+x64_bbuf_new(num_labels: int) -> X64BranchBuf = X64BranchBuf(
+    kinds: [],
+    arg0: [],
+    arg1: [],
+    raw_bytes: [],
+    num_labels:,
+);
+
+/// Appends raw fixed-size bytes [bs] to [buf].
+x64_bbuf_push_bytes(buf: X64BranchBuf, bs: [int]) -> X64BranchBuf {
+    st = buf.raw_bytes.len;
+    buf with {
+        kinds = buf.kinds.push(BR_K[#item_bytes]),
+        arg0 = buf.arg0.push(bs.len),
+        arg1 = buf.arg1.push(st),
+        raw_bytes = append_ints(buf.raw_bytes, bs),
+    }
+}
+
+/// Appends [n] single-byte `NOP` (`0x90`) padding bytes to [buf] without growing `raw_bytes`.
+x64_bbuf_push_nops(buf: X64BranchBuf, n: int) -> X64BranchBuf = buf with {
+    kinds = buf.kinds.push(BR_K[#item_nops]),
+    arg0 = buf.arg0.push(n),
+    arg1 = buf.arg1.push(0),
+};
+
+/// Binds label [lbl] at the current position of [buf].
+x64_bbuf_label(buf: X64BranchBuf, lbl: int) -> X64BranchBuf = buf with {
+    kinds = buf.kinds.push(BR_K[#item_label]),
+    arg0 = buf.arg0.push(lbl),
+    arg1 = buf.arg1.push(0),
+};
+
+/// Appends a relaxable unconditional jump to [target_lbl].
+x64_bbuf_jmp(buf: X64BranchBuf, target_lbl: int) -> X64BranchBuf = buf with {
+    kinds = buf.kinds.push(BR_K[#item_jmp]),
+    arg0 = buf.arg0.push(target_lbl),
+    arg1 = buf.arg1.push(0),
+};
+
+/// Appends a relaxable conditional jump (`cc` in `0..=15`) to [target_lbl].
+x64_bbuf_jcc(buf: X64BranchBuf, cc: int, target_lbl: int) -> X64BranchBuf = buf with {
+    kinds = buf.kinds.push(BR_K[#item_jcc]),
+    arg0 = buf.arg0.push(target_lbl),
+    arg1 = buf.arg1.push(cc),
+};
+
+/// Returns the emitted byte length of branch-buffer item kind [k] given short vs long encoding [is_long].
+local item_size(k: int, a0: int, is_long: int) -> int = if k == BR_K[#item_bytes] || k == BR_K[#item_nops] {
+    a0
+} else if k == BR_K[#item_label] { 0 } else if k == BR_K[#item_jmp] {
+    if is_long != 0 then BR_K[#jmp_long_len] else BR_K[#short_len]
+} else if is_long != 0 { BR_K[#jcc_long_len] } else { BR_K[#short_len] };
+
+/// Validates all items and computes initial optimistic label offsets in a single pass (`RC=1` `loffs`).
+local layout_and_validate_init(buf: X64BranchBuf) -> ([int], bool) {
+    n = buf.kinds.len;
+    if buf.num_labels < 0 || buf.arg0.len != n || buf.arg1.len != n { ([], false) } else {
+        st = loop i {
+            initial .loffs = fill_ints(buf.num_labels, BR_K[#undef_label_off]);
+            initial off = 0;
+            initial .ok = true;
+            while i < n && ok;
+            k = gi(buf.kinds, i, 0);
+            a0 = gi(buf.arg0, i, 0);
+            a1 = gi(buf.arg1, i, 0);
+            if k == BR_K[#item_bytes] {
+                if a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_bytes.len {
+                    off' = off + a0;
+                } else {
+                    ok' = false;
+                };
+            } else if k == BR_K[#item_nops] {
+                if a0 >= 0 {
+                    off' = off + a0;
+                } else {
+                    ok' = false;
+                };
+            } else if k == BR_K[#item_label] {
+                if a0 >= 0 && a0 < buf.num_labels && gi(loffs, a0, 0) < 0 {
+                    loffs' = si(loffs, a0, off);
+                } else {
+                    ok' = false;
+                };
+            } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] && a1 >= 0 && a1 <= REGBITS[#cc_max] {
+                if a0 >= 0 && a0 < buf.num_labels {
+                    off' = off + BR_K[#short_len];
+                } else {
+                    ok' = false;
+                };
+            } else {
+                ok' = false;
+            };
+        };
+        (st.loffs, st.ok)
+    }
+}
+
+/// Updates label offsets in-place (`RC=1`) for subsequent fixed-point relaxation passes.
+local update_label_offsets(buf: X64BranchBuf, is_long: [int], loffs_in: [int]) -> [int] {
+    n = buf.kinds.len;
+    loop i {
+        initial .loffs = loffs_in;
+        initial off = 0;
+        while i < n;
+        k = gi(buf.kinds, i, 0);
+        a0 = gi(buf.arg0, i, 0);
+        if k == BR_K[#item_label] && a0 >= 0 && a0 < buf.num_labels {
+            loffs' = si(loffs, a0, off);
+        };
+        cur_long = if is_long.len == 0 then 0 else gi(is_long, i, 0);
+        off' = off + item_size(k, a0, cur_long);
+    }.loffs
+}
+
+/// Materializes relaxed branch-buffer items into final machine bytes using converged [loffs] and [is_long].
+local emit_relaxed(buf: X64BranchBuf, loffs: [int], is_long: [int], passes: int) -> X64RelaxResult
+    | #invalidBranch {
+    n = buf.kinds.len;
+    st = loop i {
+        initial .out: [int] = [];
+        initial off = 0;
+        initial .sh = 0;
+        initial .lg = 0;
+        initial .saved = 0;
+        initial .ok = true;
+        while i < n && ok;
+        k = gi(buf.kinds, i, 0);
+        a0 = gi(buf.arg0, i, 0);
+        a1 = gi(buf.arg1, i, 0);
+        if k == BR_K[#item_bytes] {
+            out' = loop j {
+                initial .b = out;
+                while j < a0;
+                b*.push(gi(buf.raw_bytes, a1 + j, 0));
+            }.b;
+            off' = off + a0;
+        } else if k == BR_K[#item_nops] {
+            out' = loop j {
+                initial .b = out;
+                while j < a0;
+                b*.push(OPC[#nop]);
+            }.b;
+            off' = off + a0;
+        } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
+            long_f = is_long.len > 0 && gi(is_long, i, 0) != 0;
+            sz = item_size(k, a0, if long_f then BR_OFF[#flag_long] else 0);
+            tgt = gi(loffs, a0, BR_K[#undef_label_off]);
+            disp = tgt - (off + sz);
+            if tgt < 0 || !long_f && !fits_i8(disp) || long_f && !fits_i32(disp) {
+                ok' = false;
+            } else if !long_f {
+                sh' = sh + BR_OFF[#step];
+                saved' = saved
+                    + (if k == BR_K[#item_jmp] then BR_K[#jmp_short_saved] else BR_K[#jcc_short_saved]);
+                opc = if k == BR_K[#item_jmp] then OPC[#jmp_rel8] else OPC[#jcc_rel8_base] + a1;
+                out' = out.push(opc).push(bitAnd(disp, WIDTH[#byte_mask]));
+                off' = off + BR_K[#short_len];
+            } else {
+                lg' = lg + BR_OFF[#step];
+                out' = if k == BR_K[#item_jmp] { push_u32(out.push(OPC[#jmp_rel32]), disp) } else {
+                    push_u32(out.push(PFX[#esc_0f]).push(OPC_0F[#jcc_rel32_base] + a1), disp)
+                };
+                off' = off + sz;
+            };
+        };
+    };
+    if !st.ok { #invalidBranch } else {
+        X64RelaxResult(
+            bytes: st.out,
+            label_offs: loffs,
+            branch_is_long: is_long,
+            passes:,
+            short_count: st.sh,
+            long_count: st.lg,
+            bytes_saved: st.saved,
+        )
+    }
+}
+
+/// Runs monotone iterative short-branch relaxation on [buf] and emits exact x86-64 machine bytes.
+x64_relax_and_emit(buf: X64BranchBuf) -> X64RelaxResult | #invalidBranch {
+    (lo0, valid0) = layout_and_validate_init(buf);
+    if !valid0 { #invalidBranch } else {
+        n = buf.kinds.len;
+        fix = loop iter {
+            initial .il: [int] = [];
+            initial .loffs = lo0;
+            initial .done = false;
+            initial .ok = true;
+            initial .ps = 0;
+            while !done && ok && iter <= n;
+            lo = if iter == 0 then loffs else update_label_offsets(buf, il, loffs);
+            step = loop i {
+                initial .nl = il;
+                initial off = 0;
+                initial .ch = false;
+                initial .sok = true;
+                while i < n && sok;
+                k = gi(buf.kinds, i, 0);
+                a0 = gi(buf.arg0, i, 0);
+                cur_long = if nl.len == 0 then 0 else gi(nl, i, 0);
+                if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
+                    tgt = gi(lo, a0, BR_K[#undef_label_off]);
+                    if tgt < 0 {
+                        sok' = false;
+                    } else if cur_long == 0 {
+                        disp = tgt - (off + BR_K[#short_len]);
+                        if !fits_i8(disp) {
+                            base_nl = if nl.len == 0 then fill_ints(n, 0) else nl;
+                            nl' = si(base_nl, i, BR_OFF[#flag_long]);
+                            ch' = true;
+                        };
+                    };
+                };
+                off' = off + item_size(k, a0, cur_long);
+            };
+            il' = step.nl;
+            loffs' = lo;
+            ps' = iter + BR_OFF[#step];
+            ok' = step.sok;
+            done' = !step.ch;
+        };
+        if !fix.ok { #invalidBranch } else { emit_relaxed(buf, fix.loffs, fix.il, fix.ps) }
+    }
+}
+
+/// Independently decodes every emitted branch in [res] and verifies exact target offset equality.
+verify_x64_relaxed(buf: X64BranchBuf, res: X64RelaxResult) -> bool {
+    n = buf.kinds.len;
+    st = loop i {
+        initial .off = 0;
+        initial .ok = true;
+        while i < n && ok;
+        k = gi(buf.kinds, i, 0);
+        a0 = gi(buf.arg0, i, 0);
+        a1 = gi(buf.arg1, i, 0);
+        if k == BR_K[#item_bytes] || k == BR_K[#item_nops] {
+            off' = off + a0;
+        } else if k == BR_K[#item_label] {
+            ok' = gi(res.label_offs, a0, BR_K[#undef_label_off]) == off;
+        } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
+            lg = res.branch_is_long.len > 0 && gi(res.branch_is_long, i, 0) != 0;
+            tgt = gi(res.label_offs, a0, BR_K[#undef_label_off]);
+            if !lg {
+                want_op = if k == BR_K[#item_jmp] then OPC[#jmp_rel8] else OPC[#jcc_rel8_base] + a1;
+                disp = sign_extend_8(gi(res.bytes, off + BR_OFF[#disp8], 0));
+                ok' = tgt >= 0 && gi(res.bytes, off, 0) == want_op && off + BR_K[#short_len] + disp == tgt;
+                off' = off + BR_K[#short_len];
+            } else if k == BR_K[#item_jmp] {
+                disp = read_i32_le(res.bytes, off + BR_OFF[#jmp_disp32]);
+                ok' = tgt >= 0
+                    && gi(res.bytes, off, 0) == OPC[#jmp_rel32]
+                    && off + BR_K[#jmp_long_len] + disp == tgt;
+                off' = off + BR_K[#jmp_long_len];
+            } else {
+                disp = read_i32_le(res.bytes, off + BR_OFF[#jcc_disp32]);
+                ok' = tgt >= 0
+                    && gi(res.bytes, off, 0) == PFX[#esc_0f]
+                    && gi(res.bytes, off + BR_OFF[#jcc_opc2], 0) == OPC_0F[#jcc_rel32_base] + a1
+                    && off + BR_K[#jcc_long_len] + disp == tgt;
+                off' = off + BR_K[#jcc_long_len];
+            };
+        };
+    };
+    st.ok && st.off == res.bytes.len
+}
+
+/// Runs [pred] on `x64_relax_and_emit(b)`, returning `false` on `#invalidBranch`.
+local relax_check(b: X64BranchBuf, pred: X64RelaxResult -> bool) -> bool = match x64_relax_and_emit(b) {
+    #invalidBranch -> false,
+    r -> pred(r),
+};
+
+/// Verifies forward `jmp`/`jcc` branch relaxation across [nops] padding bytes matches [expect_long].
+local check_fwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
+    b0 = x64_bbuf_new(1);
+    b1 = if is_jcc then x64_bbuf_jcc(b0, CC[#e], 0) else x64_bbuf_jmp(b0, 0);
+    b2 = x64_bbuf_label(x64_bbuf_push_nops(b1, nops), 0);
+    long_sz = if is_jcc then BR_K[#jcc_long_len] else BR_K[#jmp_long_len];
+    want_sz = if !expect_long then BR_K[#short_len] else long_sz;
+    relax_check(
+        b2,
+        r -> [
+            verify_x64_relaxed(b2, r),
+            r.bytes.len == nops + want_sz,
+            (r.long_count == 1) == expect_long,
+        ].all(x -> x),
+    )
+}
+
+/// Verifies backward `jmp`/`jcc` branch relaxation across [nops] padding bytes matches [expect_long].
+local check_bwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
+    b0 = x64_bbuf_push_nops(x64_bbuf_label(x64_bbuf_new(1), 0), nops);
+    b1 = if is_jcc then x64_bbuf_jcc(b0, CC[#ne], 0) else x64_bbuf_jmp(b0, 0);
+    long_sz = if is_jcc then BR_K[#jcc_long_len] else BR_K[#jmp_long_len];
+    want_sz = if !expect_long then BR_K[#short_len] else long_sz;
+    relax_check(
+        b1,
+        r -> [
+            verify_x64_relaxed(b1, r),
+            r.bytes.len == nops + want_sz,
+            (r.long_count == 1) == expect_long,
+        ].all(x -> x),
+    )
+}
+
+/// Verifies exact `rel8`/`rel32` boundaries at `disp = 127`, `128`, `-128`, and `-129`.
+test_x64_branch_relax_exact_boundaries() -> bool {
+    max_short_fwd = WIDTH[#i8_max];
+    min_long_fwd = WIDTH[#i8_max] + 1;
+    max_short_bwd = WIDTH[#i8_max] - 1;
+    min_long_bwd = WIDTH[#i8_max];
+    [
+        check_fwd_disp(false, max_short_fwd, false),
+        check_fwd_disp(false, min_long_fwd, true),
+        check_fwd_disp(true, max_short_fwd, false),
+        check_fwd_disp(true, min_long_fwd, true),
+        check_bwd_disp(false, max_short_bwd, false),
+        check_bwd_disp(false, min_long_bwd, true),
+        check_bwd_disp(true, max_short_bwd, false),
+        check_bwd_disp(true, min_long_bwd, true),
+    ].all(x -> x)
+}
+
+/// Verifies cascading relaxation when inner branch growth pushes an outer branch past `127`.
+test_x64_branch_relax_cascading_chain() -> bool {
+    inner_nops = 124;
+    tail_nops = 4;
+    b0 = x64_bbuf_jcc(x64_bbuf_new(2), CC[#e], 0);
+    b1 = x64_bbuf_jmp(b0, 1);
+    b2 = x64_bbuf_label(x64_bbuf_push_nops(b1, inner_nops), 0);
+    b3 = x64_bbuf_label(x64_bbuf_push_nops(b2, tail_nops), 1);
+    want_len = BR_K[#jcc_long_len] + BR_K[#jmp_long_len] + inner_nops + tail_nops;
+    relax_check(
+        b3,
+        r -> [
+            verify_x64_relaxed(b3, r),
+            r.passes >= BR_K[#min_multi_passes],
+            r.long_count == BR_K[#exp_long_count],
+            r.short_count == 0,
+            r.bytes.len == want_len,
+        ].all(x -> x),
+    )
+}
+
+/// Verifies hot-loop byte savings (`14 B` saved across 2 short `jmp` + 2 short `jcc`).
+test_x64_branch_relax_hot_loop_savings() -> bool {
+    loop_body_nops = 8;
+    tail_nops = 4;
+    expected_saved = 2 * BR_K[#jmp_short_saved] + 2 * BR_K[#jcc_short_saved];
+    b0 = x64_bbuf_label(x64_bbuf_new(2), 0);
+    b1 = x64_bbuf_jcc(x64_bbuf_push_nops(b0, loop_body_nops), CC[#e], 1);
+    b2 = x64_bbuf_jcc(x64_bbuf_push_nops(b1, loop_body_nops), CC[#ne], 0);
+    b3 = x64_bbuf_jmp(x64_bbuf_push_nops(b2, tail_nops), 0);
+    b4 = x64_bbuf_jmp(x64_bbuf_label(b3, 1), 0);
+    relax_check(
+        b4,
+        r -> [
+            verify_x64_relaxed(b4, r),
+            r.short_count == BR_K[#exp_short_count],
+            r.long_count == 0,
+            r.bytes_saved == expected_saved,
+        ].all(x -> x),
+    )
+}
+
+/// Verifies `verify_x64_relaxed` fails closed when `label_offs` omits a label at offset `0`.
+test_x64_branch_relax_missing_label_fail_closed() -> bool {
+    b = x64_bbuf_jmp(x64_bbuf_label(x64_bbuf_new(1), 0), 0);
+    bad_b = x64_bbuf_jmp(x64_bbuf_new(1), 0);
+    [
+        relax_check(
+            b,
+            r -> [verify_x64_relaxed(b, r), !verify_x64_relaxed(b, r with { label_offs = [] })].all(x -> x),
+        ),
+        !relax_check(bad_b, _r -> true),
+    ].all(x -> x)
+}

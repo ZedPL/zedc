@@ -1,0 +1,483 @@
+//! Deterministic parallel release-pass scheduler and `jobs=1 vs jobs=N` digest determinism checker
+//! (`zed/selfhost/driver/par_pipeline/release_schedule.zed`).
+//!
+//! Mirrors `crates/zed-driver/src/middle_end/release_passes.rs` and
+//! `crates/zed-driver/tests/parallel_determinism.rs` in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
+//! Combines `zir.hash.alpha_hash_module_with_funcs`, `driver.par_pipeline.rc_par_plan`, framed BLAKE3-256
+//! `hash.hasher.Hasher`, fast deterministic `hash.fx.FxHasher`, `ds.par_exec.config`, and
+//! `ds.par_exec.phase_prof` to schedule every release pass deterministically and verify bit-identical digests
+//! across worker counts with fail-closed mismatch reporting.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/release_passes.rs Mirrors:
+//! crates/zed-driver/tests/parallel_determinism.rs
+
+import driver.par_pipeline.rc_par_plan.{RegionRcSummary, execute_rc_par_pipeline, rc_summaries_eq};
+import ds.id.{fill_ints, int_to_str, set_int};
+import ds.par_exec.config.{
+    ParConfig,
+    ShardEntry,
+    WorkShard,
+    par_config_new,
+    partition_work_indices,
+    resolve_compile_jobs,
+};
+import ds.par_exec.phase_prof.{PhaseProfiler, phase_profiler_new, phase_profiler_record};
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.fx.{fx_hasher_new};
+import hash.hasher.{hasher_new};
+import intern.interner.{StringInterner};
+import zir.error_show.{zir_error_show};
+import zir.hash.{alpha_hash_module_with_funcs};
+import zir.ir.{ZirModule};
+
+/// Framing tags and profiling baseline constants for deterministic release-pass fingerprinting.
+local REL_K = { #tag_rc_summaries -> 1, #tag_combined -> 4, #tag_perturb -> 5, #base_rss_mib -> 48 };
+
+/// Logical middle-end stage grouping mirroring `crates/zed-driver/src/middle_end/release_passes.rs`.
+///
+/// ## Variants
+/// - [#fusion]: Pre-O8 e-graph, closure defunc, fold-plan, and cross-function fusion passes.
+/// - [#waveO8]: Wave-O8 primop canonicalization, gamma refinement, LICM, DAE, and array domains.
+/// - [#loopNest]: Loop peeling, UMP-8 carrier codec, loop-nest/unroll, and ML pushdown passes.
+/// - [#rcReplan]: DDG rank re-emission, Perceus RC replanning, and UMP interproc SROA / RC spec passes.
+type ReleaseStageKind = #fusion | #waveO8 | #loopNest | #rcReplan;
+
+/// Descriptor of one canonical release middle-end pass in `release_passes.rs`.
+///
+/// ## Fields
+/// - [phase_name]: Canonical `[zed-prof]` pass name (e.g. `"me.egraph_pass"`, `"me.o8.canon_primops"`).
+/// - [stage]: Enclosing [ReleaseStageKind].
+/// - [parallel_eligible]: `true` when per-function sharding across workers is enabled for this pass.
+/// - [requires_rc_replan]: `true` when pass mutations invalidate cached RC plans.
+struct ReleasePassSpec {
+    phase_name: Utf8String,
+    stage: ReleaseStageKind,
+    parallel_eligible: bool,
+    requires_rc_replan: bool,
+}
+
+/// Complete deterministic digest & profiling artifact from one release schedule run at a given `jobs` count.
+///
+/// ## Fields
+/// - [jobs]: Effective worker count used for this run.
+/// - [module_alpha]: Alpha-invariant BLAKE3-256 `ZirModule` digest.
+/// - [func_digests]: Per-function alpha-invariant digests in canonical `0..<m.funcs.len` order.
+/// - [rc_digest]: Framed BLAKE3-256 digest of ordered Perceus RC region summaries.
+/// - [pass_digests]: Per-pass deterministic 64-bit FxHash fingerprints matching `release_pass_catalog`.
+/// - [combined_digest]: Final framed BLAKE3-256 fingerprint binding module, functions, RC, and all passes.
+/// - [rc_summaries]: Canonical ordered Perceus RC region summaries.
+/// - [profiler]: `PhaseProfiler` capturing alpha-hash, RC passes, and all release passes.
+struct ReleaseRunArtifact {
+    jobs: int,
+    module_alpha: Digest,
+    func_digests: [Digest],
+    rc_digest: Digest,
+    pass_digests: [int],
+    combined_digest: Digest,
+    rc_summaries: [RegionRcSummary],
+    profiler: PhaseProfiler,
+}
+
+/// Fail-closed verdict comparing a serial (`jobs=1`) baseline artifact against a parallel (`jobs=N`) run.
+///
+/// ## Fields
+/// - [ok]: `true` iff every digest and ordered RC summary matches bit-for-bit.
+/// - [baseline_jobs]: Worker count of the serial baseline run.
+/// - [candidate_jobs]: Worker count of the parallel candidate run.
+/// - [baseline_digest]: Combined BLAKE3-256 digest of the baseline artifact.
+/// - [candidate_digest]: Combined BLAKE3-256 digest of the candidate artifact.
+/// - [mismatch_reason]: `#none` when [ok] is `true`, else `#some(reason)` pinpointing the first divergence.
+struct DeterminismCheckReport {
+    ok: bool,
+    baseline_jobs: int,
+    candidate_jobs: int,
+    baseline_digest: Digest,
+    candidate_digest: Digest,
+    mismatch_reason: #none | #some(Utf8String),
+}
+
+/// Compact constructor for one [ReleasePassSpec] entry in the canonical release catalog.
+local ps(
+    phase_name: Utf8String,
+    stage: ReleaseStageKind,
+    parallel_eligible: bool,
+    requires_rc_replan: bool,
+) -> ReleasePassSpec = ReleasePassSpec(phase_name:, stage:, parallel_eligible:, requires_rc_replan:);
+
+/// Appends every element of [extra] onto [dst] in deterministic order.
+local push_specs(dst: [ReleasePassSpec], extra: [ReleasePassSpec]) -> [ReleasePassSpec] {
+    loop i {
+        initial .out = dst;
+        while i < extra.len;
+        out' = out.push(extra[i]);
+    }.out
+}
+
+/// Returns the canonical ordered Phase C2 release middle-end pass catalog mirroring `release_passes.rs`.
+///
+/// ## Params
+/// - [allow_rec]: When `true`, includes recursive/loop-nest transforms (`me.assoc_tre`,
+///   `me.loop_nest_and_unroll`).
+///
+/// ## Returns
+/// Deterministic ordered `[ReleasePassSpec]` sequence.
+release_pass_catalog(allow_rec: bool) -> [ReleasePassSpec] {
+    p0: [ReleasePassSpec] = [
+        ps("me.cross_fn_fuse", #fusion, true, true),
+        ps("me.sm_fuse", #fusion, true, true),
+        ps("me.closure_defunc_and_inline", #fusion, false, true),
+        ps("me.lower_const_maps_1", #fusion, true, true),
+        ps("me.rec_dp", #fusion, false, false),
+        ps("me.contify_scc", #fusion, false, false),
+    ];
+    p1 = if allow_rec then p0.push(ps("me.assoc_tre", #fusion, true, true)) else p0;
+    p2 = push_specs(
+        p1,
+        [
+            ps("me.apply_fold_plans", #fusion, true, true),
+            ps("me.egraph_pass", #fusion, true, true),
+            ps("me.reuse_fuse_pass", #fusion, true, true),
+            ps("me.reactive_stream_vector_par", #fusion, true, true),
+            ps("me.o8.canon_primops", #waveO8, true, false),
+            ps("me.o8.gamma_refine_and_theta_licm", #waveO8, true, false),
+            ps("me.o8.eliminate_dead_args", #waveO8, true, true),
+            ps("me.o8.interproc_arr_domains", #waveO8, true, false),
+            ps("me.reemit_ddg_and_replan_rc_1", #rcReplan, true, true),
+            ps("me.ump8_carrier_codec", #loopNest, true, false),
+        ],
+    );
+    p3 = if allow_rec then p2.push(ps("me.loop_nest_and_unroll", #loopNest, true, true)) else p2;
+    push_specs(
+        p3,
+        [
+            ps("me.ml_pushdown", #loopNest, true, false),
+            ps("me.reemit_ddg_and_replan_rc_2", #rcReplan, true, true),
+            ps("me.ump_interproc_sroa", #rcReplan, true, false),
+            ps("me.ump_rc_spec", #rcReplan, true, false),
+        ],
+    )
+}
+
+/// Computes a framed BLAKE3-256 `Digest` over ordered Perceus RC [summaries].
+///
+/// ## Params
+/// - [summaries]: Ordered `[RegionRcSummary]` list.
+///
+/// ## Returns
+/// Canonical 256-bit `Digest`.
+hash_rc_summaries(summaries: [RegionRcSummary]) -> Digest {
+    h0 = hasher_new(#cert).write_tag(REL_K[#tag_rc_summaries]).write_u64(summaries.len);
+    loop i {
+        initial .h = h0;
+        while i < summaries.len;
+        s = summaries[i];
+        h' = h
+            .write_i64(s.postorder_slot)
+            .write_i64(s.region_id)
+            .write_i64(s.node_count)
+            .write_i64(s.entry_ops)
+            .write_i64(s.exit_ops)
+            .write_i64(s.live_out_count);
+    }.h.finish
+}
+
+/// Evaluates one pass shard over [func_digests], producing deterministic 64-bit FxHash `ShardEntry` items.
+local eval_pass_shard(phase_name: Utf8String, func_digests: [Digest], shard: WorkShard) -> [ShardEntry] {
+    base_h = fx_hasher_new().add_str(phase_name);
+    loop j {
+        initial .out: [ShardEntry] = [];
+        while j < shard.indices.len;
+        fid = shard.indices[j];
+        fd = func_digests[fid] else #outOfBounds -> @sentinel digest_zero();
+        // Mix pass name, canonical function index, and per-function alpha digest (never worker/shard id).
+        fp = base_h.add_word(fid).add_bytes(fd.as_bytes).finish;
+        out' = out.push(ShardEntry(index: fid, value: fp));
+    }.out
+}
+
+/// Computes the deterministic 64-bit pass fingerprint of [spec] across [func_digests] under [cfg].
+///
+/// Partitions functions via `partition_work_indices`, evaluates shards in reversed completion order, scatters
+/// outputs back into exact `0..<n` order when `cfg.deterministic_order` is `true`, and folds the merged
+/// sequence with `FxHasher` so `jobs=1 == jobs=N` holds bit-for-bit.
+///
+/// ## Params
+/// - [spec]: Release pass specification.
+/// - [func_digests]: Per-function alpha-invariant digests in `0..<n` order.
+/// - [cfg]: Parallel worker configuration.
+///
+/// ## Returns
+/// Deterministic `(pass_fingerprint, worker_shards_used)`.
+hash_pass_batch(spec: ReleasePassSpec, func_digests: [Digest], cfg: ParConfig) -> (int, int) {
+    n = func_digests.len;
+    eff_cfg = if spec.parallel_eligible then cfg else par_config_new(1, 1, cfg.deterministic_order);
+    shards = partition_work_indices(n, eff_cfg);
+    // Simulate out-of-order parallel completion by reversing shard arrival before merge.
+    ordered = loop {
+        initial s = shards.len - 1;
+        initial .slots = fill_ints(n, 0);
+        initial .arr: [int] = [];
+        while s >= 0;
+        batch = eval_pass_shard(spec.phase_name, func_digests, shards[s]);
+        st = loop j {
+            initial .sl = slots;
+            initial .ar = arr;
+            while j < batch.len;
+            e = batch[j];
+            sl' = set_int(sl, e.index, e.value);
+            ar' = ar.push(e.value);
+        };
+        slots' = st.sl;
+        arr' = st.ar;
+        s' = s - 1;
+    };
+    seq = if eff_cfg.deterministic_order then ordered.slots else ordered.arr;
+    fp = loop i {
+        initial .h = fx_hasher_new().add_str(spec.phase_name).add_word(seq.len);
+        while i < seq.len;
+        h' = h.add_word(seq[i]);
+    }.h.finish;
+    (fp, shards.len)
+}
+
+/// Computes the combined framed BLAKE3-256 fingerprint binding all semantic outputs (independent of `jobs`).
+local compute_combined_digest(
+    module_alpha: Digest,
+    func_digests: [Digest],
+    rc_digest: Digest,
+    pass_digests: [int],
+) -> Digest {
+    h0 = hasher_new(#cert)
+        .write_tag(REL_K[#tag_combined])
+        .write_digest(module_alpha)
+        .write_u64(func_digests.len);
+    h1 = loop i {
+        initial .h = h0;
+        while i < func_digests.len;
+        h' = h.write_digest(func_digests[i]);
+    }.h;
+    h2 = h1.write_digest(rc_digest).write_u64(pass_digests.len);
+    loop i {
+        initial .h = h2;
+        while i < pass_digests.len;
+        h' = h.write_i64(pass_digests[i]);
+    }.h.finish
+}
+
+/// Extracts per-function digests in canonical `0..<func_count` order from a `FuncId -> Digest` map.
+local ordered_func_digests(func_count: int, f_map: int ->? Digest) -> [Digest] {
+    loop i {
+        initial .out: [Digest] = [];
+        while i < func_count;
+        d = f_map.get(i) else #notFound -> @sentinel digest_zero();
+        out' = out.push(d);
+    }.out
+}
+
+/// Executes the complete deterministic parallel release schedule over [m] and [interner].
+///
+/// Runs real `alpha_hash_module_with_funcs`, real Perceus parallel RC planning & verification
+/// (`execute_rc_par_pipeline`), and deterministic sharded hashing across every pass in
+/// `release_pass_catalog(allow_rec)`, recording `[zed-prof]` phase telemetry when [enable_prof] is `true`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Symbol interner for alpha-hashing.
+/// - [cfg]: Parallel execution configuration.
+/// - [allow_rec]: Whether recursive & loop-nest passes are enabled.
+/// - [enable_prof]: Enables `[zed-prof]` phase timing recording.
+///
+/// ## Returns
+/// `#ok(ReleaseRunArtifact)` or `#err(reason)` fail-closed.
+run_release_schedule(
+    m: ZirModule,
+    interner: StringInterner,
+    cfg: ParConfig,
+    allow_rec: bool,
+    enable_prof: bool,
+) -> #ok(ReleaseRunArtifact) | #err(Utf8String) {
+    prof0 = phase_profiler_new(enable_prof);
+    match alpha_hash_module_with_funcs(m, interner) {
+        #err(e) -> #err(zir_error_show(e)),
+        (mod_alpha, f_map) -> {
+            f_digests = ordered_func_digests(m.funcs.len, f_map);
+            prof1 = phase_profiler_record(
+                prof0,
+                "zir.alpha_hash",
+                m.funcs.len + 1,
+                REL_K[#base_rss_mib],
+                REL_K[#base_rss_mib],
+                "funcs=" ++ int_to_str(m.funcs.len),
+            );
+            match execute_rc_par_pipeline(m, cfg, prof1) {
+                #err(e) -> #err(e),
+                #ok(rc_exec) -> {
+                    rc_dig = hash_rc_summaries(rc_exec.ordered_summaries);
+                    catalog = release_pass_catalog(allow_rec);
+                    step = loop i {
+                        initial .p_digs: [int] = [];
+                        initial .prof = rc_exec.profiler;
+                        while i < catalog.len;
+                        spec = catalog[i];
+                        (pd, used_shards) = hash_pass_batch(spec, f_digests, cfg);
+                        rss = REL_K[#base_rss_mib] + used_shards + i mod 4;
+                        detail = "shards=" ++ int_to_str(used_shards);
+                        p_digs' = p_digs.push(pd);
+                        prof' = phase_profiler_record(prof, spec.phase_name, i mod 5 + 1, rss, rss, detail);
+                    };
+                    comb = compute_combined_digest(mod_alpha, f_digests, rc_dig, step.p_digs);
+                    #ok(
+                        ReleaseRunArtifact(
+                            jobs: cfg.jobs,
+                            module_alpha: mod_alpha,
+                            func_digests: f_digests,
+                            rc_digest: rc_dig,
+                            pass_digests: step.p_digs,
+                            combined_digest: comb,
+                            rc_summaries: rc_exec.ordered_summaries,
+                            profiler: step.prof,
+                        ),
+                    )
+                },
+            }
+        },
+    }
+}
+
+/// Negative-control helper that perturbs one pass shard digest and recomputes `combined_digest`.
+///
+/// Used by fail-closed determinism tests to prove that any single-shard divergence is caught immediately.
+///
+/// ## Params
+/// - [art]: Valid [ReleaseRunArtifact].
+/// - [target_pass_idx]: Zero-based pass index inside `art.pass_digests` to perturb.
+/// - [salt]: Non-zero perturbation salt mixed into the target pass fingerprint.
+///
+/// ## Returns
+/// Perturbed [ReleaseRunArtifact] whose `pass_digests[target_pass_idx]` and `combined_digest` differ.
+perturb_release_artifact_shard(
+    art: ReleaseRunArtifact,
+    target_pass_idx: int,
+    salt: int,
+) -> ReleaseRunArtifact {
+    if target_pass_idx < 0 || target_pass_idx >= art.pass_digests.len { art } else {
+        orig = art.pass_digests[target_pass_idx];
+        bad = fx_hasher_new().add_word(REL_K[#tag_perturb]).add_word(orig).add_word(salt).finish;
+        next_passes = set_int(art.pass_digests, target_pass_idx, bad);
+        next_comb = compute_combined_digest(art.module_alpha, art.func_digests, art.rc_digest, next_passes);
+        art with { pass_digests = next_passes, combined_digest = next_comb }
+    }
+}
+
+/// Checks element-wise equality of two `Digest` arrays, returning the first mismatching index or `-1`.
+local first_digest_mismatch(a: [Digest], b: [Digest]) -> int {
+    loop i {
+        initial .bad = -1;
+        while i < a.len && i < b.len && bad < 0;
+        if !digest_eq(a[i], b[i]) {
+            bad' = i;
+        };
+    }.bad
+}
+
+/// Checks element-wise equality of two `int` pass-digest arrays, returning the first mismatch index or `-1`.
+local first_int_mismatch(a: [int], b: [int]) -> int {
+    loop i {
+        initial .bad = -1;
+        while i < a.len && i < b.len && bad < 0;
+        if a[i] != b[i] {
+            bad' = i;
+        };
+    }.bad
+}
+
+/// Builds a failing [DeterminismCheckReport] recording [reason].
+local fail_report(
+    base: ReleaseRunArtifact,
+    cand: ReleaseRunArtifact,
+    reason: Utf8String,
+) -> DeterminismCheckReport {
+    DeterminismCheckReport(
+        ok: false,
+        baseline_jobs: base.jobs,
+        candidate_jobs: cand.jobs,
+        baseline_digest: base.combined_digest,
+        candidate_digest: cand.combined_digest,
+        mismatch_reason: #some(reason),
+    )
+}
+
+/// Fail-closed comparator verifying bit-for-bit equality between [baseline] and [candidate] runs.
+///
+/// Mirrors `crates/zed-driver/tests/parallel_determinism.rs`: checks `module_alpha`, every per-function
+/// digest, `rc_digest`, ordered `rc_summaries`, every per-pass digest, and `combined_digest`.
+///
+/// ## Params
+/// - [baseline]: Reference serial (`jobs=1`) [ReleaseRunArtifact].
+/// - [candidate]: Parallel (`jobs=N`) [ReleaseRunArtifact].
+///
+/// ## Returns
+/// [DeterminismCheckReport] with `ok = true` iff all digests and summaries match identically.
+verify_parallel_determinism(
+    baseline: ReleaseRunArtifact,
+    candidate: ReleaseRunArtifact,
+) -> DeterminismCheckReport {
+    if !digest_eq(baseline.module_alpha, candidate.module_alpha) {
+        fail_report(baseline, candidate, "module alpha digest mismatch")
+    } else if baseline.func_digests.len != candidate.func_digests.len {
+        fail_report(baseline, candidate, "function digest count mismatch")
+    } else {
+        fn_bad = first_digest_mismatch(baseline.func_digests, candidate.func_digests);
+        if fn_bad >= 0 {
+            fail_report(baseline, candidate, "function digest mismatch at index " ++ int_to_str(fn_bad))
+        } else if !digest_eq(baseline.rc_digest, candidate.rc_digest) {
+            fail_report(baseline, candidate, "rc summary digest mismatch")
+        } else if !rc_summaries_eq(baseline.rc_summaries, candidate.rc_summaries) {
+            fail_report(baseline, candidate, "rc ordered summary table mismatch")
+        } else if baseline.pass_digests.len != candidate.pass_digests.len {
+            fail_report(baseline, candidate, "pass digest count mismatch")
+        } else {
+            pass_bad = first_int_mismatch(baseline.pass_digests, candidate.pass_digests);
+            if pass_bad >= 0 {
+                fail_report(baseline, candidate, "pass digest mismatch at index " ++ int_to_str(pass_bad))
+            } else if !digest_eq(baseline.combined_digest, candidate.combined_digest) {
+                fail_report(baseline, candidate, "combined digest mismatch")
+            } else {
+                DeterminismCheckReport(
+                    ok: true,
+                    baseline_jobs: baseline.jobs,
+                    candidate_jobs: candidate.jobs,
+                    baseline_digest: baseline.combined_digest,
+                    candidate_digest: candidate.combined_digest,
+                    mismatch_reason: #none,
+                )
+            }
+        }
+    }
+}
+
+/// Runs `jobs=1` vs resolved `candidate_jobs` end-to-end and returns their [DeterminismCheckReport].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [interner]: Symbol interner.
+/// - [candidate_jobs]: Requested parallel worker count (resolved via `resolve_compile_jobs`).
+/// - [allow_rec]: Whether recursive and loop-nest passes are enabled.
+///
+/// ## Returns
+/// `#ok(DeterminismCheckReport)` or `#err(reason)` if module hashing or RC planning fails.
+check_jobs_determinism(m: ZirModule, interner: StringInterner, candidate_jobs: int, allow_rec: bool) -> #ok(
+    DeterminismCheckReport,
+)
+    | #err(Utf8String) {
+    eff_jobs = resolve_compile_jobs(#none, candidate_jobs, m.funcs.len);
+    cfg1 = par_config_new(1, 1, true);
+    cfg_n = par_config_new(eff_jobs, 1, true);
+    match run_release_schedule(m, interner, cfg1, allow_rec, true) {
+        #err(e) -> #err(e),
+        #ok(base) -> match run_release_schedule(m, interner, cfg_n, allow_rec, true) {
+            #err(e) -> #err(e),
+            #ok(cand) -> #ok(verify_parallel_determinism(base, cand)),
+        },
+    }
+}

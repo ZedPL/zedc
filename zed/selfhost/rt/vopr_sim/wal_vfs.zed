@@ -1,0 +1,299 @@
+//! Simulated durable-vs-pending Write-Ahead Log filesystem (`WalVfs`) with crash recovery and deterministic
+//! seeded mid-append torn writes.
+
+import rt.vopr_sim.rng_and_mask.{RngState, splitmix64_next};
+
+/// Grouped byte-mask and torn-write corruption constants for `wal_vfs`.
+local VFS_CFG = { #byteMask -> 255, #singleByteChoices -> 2, #tornXorMask -> 85 };
+
+/// One simulated file with separate fsynced `durable` and unflushed `pending` byte buffers.
+///
+/// ## Fields
+/// - [path]: Logical file path within the simulated filesystem.
+/// - [durable]: Bytes committed by `vfs_fsync` (or torn-persisted before crash).
+/// - [pending]: Unflushed buffered bytes appended by `vfs_write`.
+/// - [open_handles]: Count of currently open file descriptors referencing this file.
+struct WalFile { path: Utf8String, durable: [int], pending: [int], open_handles: int }
+
+/// Simulated multi-file WAL filesystem with deterministic file ordering.
+///
+/// ## Fields
+/// - [files]: Ordered list of [WalFile] entries in the virtual filesystem.
+struct WalVfs { files: [WalFile] }
+
+/// Outcome of simulating an abrupt crash and recovery pass over a [WalVfs].
+///
+/// ## Fields
+/// - [vfs]: Post-recovery [WalVfs] with empty `pending` buffers and zero open handles.
+/// - [rng]: Advanced `RngState` after any seeded torn-write draws.
+/// - [torn_files]: Number of files that suffered a partial or corrupted torn write.
+/// - [torn_bytes]: Total pending bytes partially persisted during torn writes.
+/// - [dropped_bytes]: Total unflushed pending bytes lost in the crash.
+struct CrashRecoveryResult {
+    vfs: WalVfs,
+    rng: RngState,
+    torn_files: int,
+    torn_bytes: int,
+    dropped_bytes: int,
+}
+
+/// Internal per-file crash-recovery step result.
+local struct FileRecoveryStep {
+    file: WalFile,
+    rng: RngState,
+    was_torn: bool,
+    torn_bytes: int,
+    dropped_bytes: int,
+}
+
+/// Creates an empty [WalVfs] containing zero files.
+///
+/// ## Returns
+/// Empty [WalVfs].
+vfs_new() -> WalVfs = WalVfs(files: []);
+
+/// Finds the index of [path] inside [files], or returns `-1` if absent.
+///
+/// ## Params
+/// - [files]: Ordered array of [WalFile] entries.
+/// - [path]: Target logical file path.
+///
+/// ## Returns
+/// Zero-based index into [files], or `-1` when not found.
+vfs_find_file_idx(files: [WalFile], path: Utf8String) -> int = loop i {
+    initial found = -1;
+    while i < files.len;
+    if found < 0 && files[i].path == path {
+        found' = i;
+    };
+    found'
+};
+
+/// Appends the first [count] bytes of [src] (masked to `0..=255`) onto [dst].
+local append_prefix_bytes(dst: [int], src: [int], count: int) -> [int] = loop i {
+    initial .acc = dst;
+    while i < count && i < src.len;
+    acc*.push(bitAnd(src[i], VFS_CFG[#byteMask]));
+}.acc;
+
+/// Opens a handle to [path] in [vfs], creating an empty [WalFile] if it does not yet exist.
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+///
+/// ## Returns
+/// Updated [WalVfs] with incremented `open_handles` for [path].
+vfs_open(vfs: WalVfs, path: Utf8String) -> WalVfs {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len {
+        f = vfs.files[idx];
+        nf = f with { open_handles = f.open_handles + 1 };
+        WalVfs(files: vfs.files.set(idx, nf))
+    } else {
+        nf = WalFile(path:, durable: [], pending: [], open_handles: 1);
+        WalVfs(files: vfs.files.push(nf))
+    }
+}
+
+/// Closes one open handle on [path] in [vfs].
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+///
+/// ## Returns
+/// Updated [WalVfs], `#notFound` if [path] is absent, or `#notOpen` if no handle is open.
+vfs_close(vfs: WalVfs, path: Utf8String) -> WalVfs | #notFound | #notOpen {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len {
+        f = vfs.files[idx];
+        if f.open_handles <= 0 { #notOpen } else {
+            nf = f with { open_handles = f.open_handles - 1 };
+            WalVfs(files: vfs.files.set(idx, nf))
+        }
+    } else { #notFound }
+}
+
+/// Returns the total number of open file handles across all files in [vfs].
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+///
+/// ## Returns
+/// Sum of `open_handles` across all files.
+vfs_open_handle_count(vfs: WalVfs) -> int = loop i {
+    initial total = 0;
+    while i < vfs.files.len;
+    total' = total + vfs.files[i].open_handles;
+    total'
+};
+
+/// Appends [data] bytes to the unflushed `pending` buffer of [path] in [vfs].
+///
+/// Creates [path] with zero open handles if it does not yet exist.
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+/// - [data]: Bytes to append (each masked to `0..=255`).
+///
+/// ## Returns
+/// Updated [WalVfs] with [data] staged in `pending`.
+vfs_write(vfs: WalVfs, path: Utf8String, data: [int]) -> WalVfs {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len {
+        f = vfs.files[idx];
+        np = append_prefix_bytes(f.pending, data, data.len);
+        nf = f with { pending = np };
+        WalVfs(files: vfs.files.set(idx, nf))
+    } else {
+        np = append_prefix_bytes([], data, data.len);
+        nf = WalFile(path:, durable: [], pending: np, open_handles: 0);
+        WalVfs(files: vfs.files.push(nf))
+    }
+}
+
+/// Commits all buffered `pending` bytes of [path] into its `durable` buffer.
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+///
+/// ## Returns
+/// Updated [WalVfs], or `#notFound` if [path] does not exist.
+vfs_fsync(vfs: WalVfs, path: Utf8String) -> WalVfs | #notFound {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len {
+        f = vfs.files[idx];
+        nd = append_prefix_bytes(f.durable, f.pending, f.pending.len);
+        nf = f with { durable = nd, pending = [] };
+        WalVfs(files: vfs.files.set(idx, nf))
+    } else { #notFound }
+}
+
+/// Reads the durable on-disk bytes of [path] (ignoring unflushed `pending` data).
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+///
+/// ## Returns
+/// Durable byte array, or `#notFound` if [path] does not exist.
+vfs_read_durable(vfs: WalVfs, path: Utf8String) -> [int] | #notFound {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len { vfs.files[idx].durable } else { #notFound }
+}
+
+/// Reads the live process-visible bytes (`durable ++ pending`) of [path].
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs].
+/// - [path]: Logical file path.
+///
+/// ## Returns
+/// Combined durable and pending byte array, or `#notFound` if [path] does not exist.
+vfs_read_visible(vfs: WalVfs, path: Utf8String) -> [int] | #notFound {
+    idx = vfs_find_file_idx(vfs.files, path);
+    if idx >= 0 && idx < vfs.files.len {
+        f = vfs.files[idx];
+        append_prefix_bytes(f.durable, f.pending, f.pending.len)
+    } else { #notFound }
+}
+
+/// Recovers a single [WalFile] after a crash, either rolling back `pending` or tearing mid-append.
+local recover_single_file(f: WalFile, rng: RngState, allow_torn: bool) -> FileRecoveryStep {
+    plen = f.pending.len;
+    if plen == 0 {
+        FileRecoveryStep(
+            file: f with { open_handles = 0 },
+            rng:,
+            was_torn: false,
+            torn_bytes: 0,
+            dropped_bytes: 0,
+        )
+    } else if !allow_torn {
+        // Clean power-loss rollback: discard the entire unflushed pending suffix.
+        FileRecoveryStep(
+            file: f with { pending = [], open_handles = 0 },
+            rng:,
+            was_torn: false,
+            torn_bytes: 0,
+            dropped_bytes: plen,
+        )
+    } else if plen < 2 {
+        // Single-byte pending tear: deterministically drop or persist a bit-flipped byte.
+        d = splitmix64_next(rng);
+        if d.value mod VFS_CFG[#singleByteChoices] == 0 {
+            FileRecoveryStep(
+                file: f with { pending = [], open_handles = 0 },
+                rng: d.rng,
+                was_torn: false,
+                torn_bytes: 0,
+                dropped_bytes: 1,
+            )
+        } else {
+            b0 = f.pending[0] else #outOfBounds -> @sentinel 0;
+            corrupt = bitXor(b0, VFS_CFG[#tornXorMask]);
+            nd = f.durable.push(bitAnd(corrupt, VFS_CFG[#byteMask]));
+            FileRecoveryStep(
+                file: f with { durable = nd, pending = [], open_handles = 0 },
+                rng: d.rng,
+                was_torn: true,
+                torn_bytes: 1,
+                dropped_bytes: 0,
+            )
+        }
+    } else {
+        // Multi-byte pending tear: pick a strict mid-append cut in `1..<plen`.
+        d = splitmix64_next(rng);
+        cut = d.value mod (plen - 1) + 1;
+        nd = append_prefix_bytes(f.durable, f.pending, cut);
+        FileRecoveryStep(
+            file: f with { durable = nd, pending = [], open_handles = 0 },
+            rng: d.rng,
+            was_torn: true,
+            torn_bytes: cut,
+            dropped_bytes: plen - cut,
+        )
+    }
+}
+
+/// Simulates a crash and recovery across every file in [vfs].
+///
+/// When [allow_torn] is `false`, every unflushed `pending` suffix is cleanly rolled back to `durable`. When
+/// [allow_torn] is `true`, files with unflushed `pending` bytes undergo a deterministic seeded mid-append
+/// torn write driven by [rng].
+///
+/// ## Params
+/// - [vfs]: Current [WalVfs] at crash time.
+/// - [rng]: Deterministic `RngState` for seeded torn-write cut points.
+/// - [allow_torn]: `true` to inject seeded mid-append torn writes, `false` for clean rollback.
+///
+/// ## Returns
+/// [CrashRecoveryResult] containing the recovered [WalVfs], updated `RngState`, and tear statistics.
+vfs_crash_recover(vfs: WalVfs, rng: RngState, allow_torn: bool) -> CrashRecoveryResult {
+    st = loop i {
+        initial .out_files: [WalFile] = [];
+        initial .cur_rng = rng;
+        initial .torn_files = 0;
+        initial .torn_bytes = 0;
+        initial .dropped_bytes = 0;
+        while i < vfs.files.len;
+        step = recover_single_file(vfs.files[i], cur_rng, allow_torn);
+        out_files' = out_files.push(step.file);
+        cur_rng' = step.rng;
+        if step.was_torn {
+            torn_files' = torn_files + 1;
+        };
+        torn_bytes' = torn_bytes + step.torn_bytes;
+        dropped_bytes' = dropped_bytes + step.dropped_bytes;
+    };
+    CrashRecoveryResult(
+        vfs: WalVfs(files: st.out_files),
+        rng: st.cur_rng,
+        torn_files: st.torn_files,
+        torn_bytes: st.torn_bytes,
+        dropped_bytes: st.dropped_bytes,
+    )
+}

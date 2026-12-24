@@ -1,0 +1,498 @@
+//! Extracted control-flow, statement, lambda, and call completion steps for `check.infer`
+//! (`s5a_core.infer_ctrl_step`).
+
+import check.arrow_names.expr_shapes.{prepare_call_arg_expectations, set_expected_method_arg_shapes};
+import check.env.tx_ops.{
+    type_env_begin_tx,
+    type_env_mark_unreachable,
+    type_env_record_dead_branch,
+    type_env_rollback_branch_narrowings,
+    type_env_set_expr_type,
+};
+import check.failure.{bind_pat_type};
+import check.infer_call.{finish_call_step, finish_lambda_env};
+import check.infer_ctrl.{
+    check_if_cond_ty,
+    finish_bind_stmt,
+    finish_block_step,
+    finish_if_else_step,
+    finish_return_stmt,
+};
+import check.infer_else.{enter_else_arm_step, finish_else_chain, split_top_level_atoms};
+import check.infer_lambda_inter.{LambdaInterFrame, finish_lambda_inter_branch_env};
+import check.infer_local_decl.{finish_local_fn_inferred, prepare_local_decl};
+import check.s5a_core.infer_step.{
+    InferStep,
+    infer_collect_arg_meta,
+    infer_pop_n,
+    infer_pop_one,
+    infer_push_call_args,
+};
+import check.s5a_core.types.{CallableFrame, CheckInputs, CheckMode, FnContext, ResolvedCallArg, TypeEnv};
+import check.s5a_core.types_ops.{callable_frame_new};
+import check.typed_holes.{finish_bind_hole_if_any, lower_bind_ann_or_hole, record_type_hole};
+import intern.interner.{SymId};
+import span.types.{Span, span_synthetic};
+import check.diag.{E_NON_EXHAUSTIVE_MATCH};
+import check.diag_constraints.{push_constrained_diag};
+import diag.model.{diag_error};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_stmt, arena_stmt_span};
+import syntax.ast.expr_ops.{ElseArm, MatchArm};
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+import types.arena_node.{TypeArena, TypeId};
+import types.arena_ops.{ty_union};
+import types.union.pat.{PatArena, PatNode, pat_alloc, pat_arena_new};
+import types.union.tracker_state.{MatchTracker};
+import types.union_tracker.{tracker_check_arm, tracker_empty, tracker_is_exhaustive, tracker_new};
+
+/// Dispatches statement, block, `if`/`else`, `else`-chain, `match`, lambda, and call completion steps.
+infer_dispatch_ctrl(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    step: InferStep,
+    work: [InferStep],
+    vals: [TypeId],
+    frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
+    #execStmt(sid) -> step_exec_stmt(env, inputs, sid, work, vals, frames),
+    #finishBind(targets, ann_ty, val_e, sp) -> {
+        (vr, vty) = infer_pop_one(vals, env.arena.never);
+        e1 = finish_bind_hole_if_any(env, inputs, sp, vty);
+        (finish_bind_stmt(e1, inputs, targets, ann_ty, val_e, vty, sp), work, vr, frames)
+    },
+    #finishReturn(eid, sp) -> {
+        (vr, vty) = infer_pop_one(vals, env.arena.never);
+        def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
+        match frames.pop() {
+            #empty -> {
+                (e1, _) = finish_return_stmt(env, inputs, def_f, eid, vty, sp);
+                (e1, work, vr, [])
+            },
+            (f_rest, cur_f) -> {
+                (e1, nf) = finish_return_stmt(env, inputs, cur_f, eid, vty, sp);
+                (e1, work, vr, f_rest.push(nf))
+            },
+        }
+    },
+    #finishBlock(id, has_tail, diverges, mark) -> {
+        (vr, tail_opt) = if has_tail {
+            (v1, t) = infer_pop_one(vals, env.arena.unit);
+            (v1, t)
+        } else { (vals, #none) };
+        (e1, res) = finish_block_step(env, inputs, id, has_tail, diverges, tail_opt, mark);
+        (e1, work, vr.push(res), frames)
+    },
+    #afterIfCond(id, tb, eb, mode, csp) -> {
+        (vr, cty) = infer_pop_one(vals, env.arena.never);
+        (e1, catoms, static_b) = check_if_cond_ty(env, inputs, cty, csp);
+        (e2, tmark) = type_env_begin_tx(e1);
+        tu = match static_b { #none -> false, b -> !b };
+        eu = static_b else #none -> @sentinel false;
+        e3 = if tu {
+            type_env_record_dead_branch(type_env_mark_unreachable(e2), tb, #guardPruned, #none)
+        } else { e2 };
+        w1 = work.push(#afterIfThen(id, tb, eb, mode, tmark, tu, eu)).push(#enterExpr(tb, mode));
+        (e3, w1, vr.push(catoms), frames)
+    },
+    #afterIfThen(id, tb, eb, mode, tmark, tu, eu) -> {
+        e1 = type_env_rollback_branch_narrowings(env, tmark);
+        (e2, emark) = type_env_begin_tx(e1);
+        match eb {
+            #none -> (
+                e2,
+                work.push(#afterIfElse(id, tb, eb, tu, eu, emark)),
+                vals.push(e2.arena.unit),
+                frames,
+            ),
+            ex -> {
+                e3 = if eu {
+                    type_env_record_dead_branch(type_env_mark_unreachable(e2), ex, #guardPruned, #none)
+                } else { e2 };
+                (
+                    e3,
+                    work.push(#afterIfElse(id, tb, eb, tu, eu, emark)).push(#enterExpr(ex, mode)),
+                    vals,
+                    frames,
+                )
+            },
+        }
+    },
+    #afterIfElse(id, tb, eb, tu, eu, emark) -> {
+        (v1, ety) = infer_pop_one(vals, env.arena.unit);
+        (v2, tty) = infer_pop_one(v1, env.arena.never);
+        (v3, catoms) = infer_pop_one(v2, env.arena.never);
+        (e1, res) = finish_if_else_step(env, inputs, id, tb, eb, tty, ety, catoms, tu, eu, emark);
+        (e1, work, v3.push(res), frames)
+    },
+    other -> dispatch_else_match_call(env, inputs, other, work, vals, frames),
+};
+
+/// Dispatches `else`-chain and `match` completion steps, forwarding callable/call steps.
+local dispatch_else_match_call(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    step: InferStep,
+    work: [InferStep],
+    vals: [TypeId],
+    frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
+    #afterElseBase(id, arms, mode) -> {
+        (vr, bty) = infer_pop_one(vals, env.arena.never);
+        (ar1, non_atom, rem) = split_top_level_atoms(env.arena, bty);
+        (env with { arena = ar1 }, work.push(#nextElseArm(id, arms, 0, non_atom, rem, [], mode)), vr, frames)
+    },
+    #nextElseArm(id, arms, idx, non_atom, rem, atys, mode) -> if idx < 0 || idx >= arms.len {
+        (e1, res) = finish_else_chain(env, id, non_atom, rem, atys);
+        (e1, work, vals.push(res), frames)
+    } else {
+        arm = arms[idx];
+        (e1, mark) = type_env_begin_tx(env);
+        (e2, next_rem, dead) = enter_else_arm_step(e1, inputs, rem, arm);
+        nxt = #afterElseArm(id, arms, idx, non_atom, next_rem, atys, mode, mark, dead);
+        (e2, work.push(nxt).push(#enterExpr(arm.body, mode)), vals, frames)
+    },
+    #afterElseArm(id, arms, idx, non_atom, rem, atys, mode, mark, dead) -> {
+        (vr, aty) = infer_pop_one(vals, env.arena.never);
+        e1 = type_env_rollback_branch_narrowings(env, mark);
+        atys1 = if dead then atys else atys.push(aty);
+        (e1, work.push(#nextElseArm(id, arms, idx + 1, non_atom, rem, atys1, mode)), vr, frames)
+    },
+    #afterMatchScrut(id, arms, mode) -> {
+        (vr, sty) = infer_pop_one(vals, env.arena.never);
+        (e1, mtys, deads) = precheck_s5a_match(env, inputs, id, arms, sty);
+        (e1, work.push(#nextMatchArm(id, arms, 0, sty, [], mtys, deads, mode)), vr, frames)
+    },
+    #nextMatchArm(id, arms, idx, sty, atys, mtys, deads, mode) -> if idx < 0 || idx >= arms.len {
+        u = ty_union(env.arena, atys);
+        (type_env_set_expr_type(env with { arena = u.arena }, id, u.id), work, vals.push(u.id), frames)
+    } else {
+        arm = arms[idx];
+        mty = if idx < mtys.len { mtys[idx] } else { sty };
+        (e1, mark) = type_env_begin_tx(env);
+        e2 = bind_pat_type(e1, inputs.ast, inputs.resolved, arm.pat, mty);
+        match arm.guard {
+            #none -> {
+                nxt = #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+                (e2, work.push(nxt).push(#enterExpr(arm.body, mode)), vals, frames)
+            },
+            g -> {
+                nxt = #afterMatchGuard(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+                (e2, work.push(nxt).push(#enterExpr(g, #synth)), vals, frames)
+            },
+        }
+    },
+    #afterMatchGuard(id, arms, idx, sty, atys, mtys, deads, mode, mark) -> {
+        (vr, gty) = infer_pop_one(vals, env.arena.never);
+        arm = if idx >= 0 && idx < arms.len { arms[idx] } else {
+            MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic())
+        };
+        gsp = match arm.guard {
+            #none -> arm.span,
+            g -> { arena_expr_span(inputs.ast, g) else #none -> @sentinel arm.span },
+        };
+        (e1, _catoms, _sb) = check_if_cond_ty(env, inputs, gty, gsp);
+        nxt = #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark);
+        (e1, work.push(nxt).push(#enterExpr(arm.body, mode)), vr, frames)
+    },
+    #afterMatchArm(id, arms, idx, sty, atys, mtys, deads, mode, mark) -> {
+        (vr, aty) = infer_pop_one(vals, env.arena.never);
+        e1 = type_env_rollback_branch_narrowings(env, mark);
+        dead = if idx >= 0 && idx < deads.len { deads[idx] } else { false };
+        atys1 = if dead then atys else atys.push(aty);
+        (e1, work.push(#nextMatchArm(id, arms, idx + 1, sty, atys1, mtys, deads, mode)), vr, frames)
+    },
+    other -> dispatch_call_and_fn(env, inputs, other, work, vals, frames),
+};
+
+/// Completes one intersection-arrow lambda branch step, either scheduling the next branch or pushing the
+/// combined intersection type.
+local finish_lambda_inter_step(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    lframe: LambdaInterFrame,
+    work: [InferStep],
+    vals: [TypeId],
+    frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+    (vr, bty) = infer_pop_one(vals, env.arena.never);
+    def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
+    empty_fs: [CallableFrame] = [];
+    (fs1, fr) = frames.pop() else #empty -> @sentinel ((empty_fs, def_f));
+    this_ty = match fs1[fs1.len - 1] { #outOfBounds -> #none, f -> f.ctx.this_ty };
+    match finish_lambda_inter_branch_env(env, inputs, lframe, bty, fr, this_ty) {
+        #nextBranch(bo) -> {
+            w1 = work.push(#finishLambdaInterBranch(bo.frame)).push(#enterExpr(bo.frame.body, bo.body_mode));
+            (bo.env, w1, vr, fs1.push(bo.call_frame))
+        },
+        #done(e1, inter_ty) -> (e1, work, vr.push(inter_ty), fs1),
+    }
+}
+
+/// Dispatches lambda, call, method, and local-function completion steps.
+local dispatch_call_and_fn(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    step: InferStep,
+    work: [InferStep],
+    vals: [TypeId],
+    frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) = match step {
+    #finishLambda(id, ptys, mark) -> {
+        (vr, bty) = infer_pop_one(vals, env.arena.never);
+        def_f = callable_frame_new(FnContext(ret_ty: #none, ret_span: #none, this_ty: #none), #none);
+        (fs1, fr) = frames.pop() else #empty -> @sentinel (([], def_f));
+        (e1, fn_ty) = finish_lambda_env(env, inputs, id, ptys, bty, fr, mark);
+        (e1, work, vr.push(fn_ty), fs1)
+    },
+    #finishLambdaInterBranch(lframe) -> finish_lambda_inter_step(env, inputs, lframe, work, vals, frames),
+    #afterCallCallee(id, callee, args, sp) -> {
+        cty = if vals.len > 0 { vals[vals.len - 1] } else { env.arena.never };
+        (e1, exp_opt) = prepare_call_arg_expectations(env, inputs, id, callee, cty, args);
+        cnm = match arena_expr(inputs.ast, callee) { #name(s) -> s, _ -> SymId(raw: 0) };
+        meta = infer_collect_arg_meta(args);
+        w1 = infer_push_call_args(args, exp_opt, work.push(#finishCall(id, callee, cnm, meta, true, sp)));
+        (e1, w1, vals, frames)
+    },
+    #afterMethodRecv(id, method, args, rsp, sp) -> {
+        e1 = set_expected_method_arg_shapes(env, inputs, id, args);
+        arg_meta = infer_collect_arg_meta(args);
+        all_meta = loop i {
+            initial .acc: [(SymId | #none, Span)] = [(#none, rsp)];
+            while i < arg_meta.len;
+            acc' = acc.push(arg_meta[i]);
+        }.acc;
+        w1 = infer_push_call_args(
+            args,
+            #none,
+            work.push(#finishCall(id, #none, method, all_meta, false, sp)),
+        );
+        (e1, w1, vals, frames)
+    },
+    #finishCall(id, callee, cnm, meta, has_cty, sp) -> {
+        (v1, arg_tys) = infer_pop_n(vals, meta.len);
+        (v2, cty_opt) = if has_cty {
+            (vr, ct) = infer_pop_one(v1, env.arena.never);
+            (vr, ct)
+        } else { (v1, #none) };
+        rargs = loop i {
+            initial .acc: [ResolvedCallArg] = [];
+            while i < meta.len;
+            (lbl, asp) = meta[i];
+            ty = if i < arg_tys.len { arg_tys[i] } else { env.arena.never };
+            acc' = acc.push(ResolvedCallArg(label: lbl, ty:, span: asp));
+        }.acc;
+        (e1, res) = finish_call_step(env, inputs, id, callee, cty_opt, cnm, rargs, sp);
+        (e1, work, v2.push(res), frames)
+    },
+    #finishLocalFn(def_opt, ptys, decl_ret, ret_hole_ast, mark) -> {
+        (vr, bty) = infer_pop_one(vals, env.arena.never);
+        e1 = type_env_rollback_branch_narrowings(env, mark);
+        e1h = match ret_hole_ast {
+            #none -> e1,
+            htid -> {
+                nm: SymId | #none = match def_opt {
+                    #none -> #none,
+                    d -> e1.def_names.get(d.raw) else #notFound -> #none,
+                };
+                record_type_hole(e1, inputs, htid, bty, nm)
+            },
+        };
+        e2 = match decl_ret { #none -> finish_local_fn_inferred(e1h, inputs, def_opt, ptys, bty), _ -> e1h };
+        fs1 = if frames.len > 1 {
+            (f_rest, _) = frames.pop();
+            f_rest
+        } else { frames };
+        (e2, work, vr, fs1)
+    },
+    _ -> (env, work, vals, frames),
+};
+
+/// Executes one block statement `StmtId`.
+local step_exec_stmt(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    sid: StmtId,
+    work: [InferStep],
+    vals: [TypeId],
+    frames: [CallableFrame],
+) -> (TypeEnv, [InferStep], [TypeId], [CallableFrame]) {
+    sp = arena_stmt_span(inputs.ast, sid) else #none -> @sentinel span_synthetic();
+    match arena_stmt(inputs.ast, sid) {
+        #bind(b) -> {
+            (e1, ann) = lower_bind_ann_or_hole(env, inputs, b.ty, b.value, sp, false);
+            m: CheckMode = match ann { #none -> #synth, (t, _) -> #check(t) };
+            (
+                e1,
+                work.push(#finishBind(b.targets, ann, b.value, sp)).push(#enterExpr(b.value, m)),
+                vals,
+                frames,
+            )
+        },
+        #return(es) -> if es.len >= 1 {
+            e0 = es[0];
+            rm: CheckMode = match frames[frames.len - 1] {
+                #outOfBounds -> #synth,
+                f -> match f.ctx.ret_ty { #none -> #synth, t -> #check(t) },
+            };
+            (env, work.push(#finishReturn(e0, sp)).push(#enterExpr(e0, rm)), vals, frames)
+        } else { (env, work, vals, frames) },
+        #expr(e) -> (env, work.push(#popDiscard).push(#enterExpr(e, #synth)), vals, frames),
+        #decl(did) -> {
+            (e1, act) = prepare_local_decl(env, inputs, did, sp);
+            match act {
+                #none -> (e1, work, vals, frames),
+                #discardExpr(e) -> (e1, work.push(#popDiscard).push(#enterExpr(e, #synth)), vals, frames),
+                #bind(ts, ann, ve, dsp) -> {
+                    m: CheckMode = match ann { #none -> #synth, (t, _) -> #check(t) };
+                    (e1, work.push(#finishBind(ts, ann, ve, dsp)).push(#enterExpr(ve, m)), vals, frames)
+                },
+                #localFn(def_opt, _ps, ptys, decl_ret, ret_hole_ast, body, _dsp) -> {
+                    (e2, mark) = type_env_begin_tx(e1);
+                    rm: CheckMode = match decl_ret { #none -> #synth, (t, _) -> #check(t) };
+                    rty = match decl_ret { #none -> #none, (t, _) -> t };
+                    rsp = match decl_ret { #none -> #none, (_, s) -> s };
+                    fr = callable_frame_new(FnContext(ret_ty: rty, ret_span: rsp, this_ty: #none), def_opt);
+                    w1 = work
+                        .push(#finishLocalFn(def_opt, ptys, decl_ret, ret_hole_ast, mark))
+                        .push(#enterExpr(body, rm));
+                    (e2, w1, vals, frames.push(fr))
+                },
+            }
+        },
+        _ -> (env, work, vals, frames),
+    }
+}
+
+/// Lowers a non-compound surface AST pattern [pid] into `PatArena`.
+local lower_s5a_leaf_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
+    PatArena,
+    int,
+) = match arena_pat(ast, pid) {
+    #wild -> {
+        o = pat_alloc(pats, #wild);
+        (o.pats, o.idx)
+    },
+    #name(_) -> {
+        o = pat_alloc(pats, #wild);
+        (o.pats, o.idx)
+    },
+    #bool(b) -> {
+        o = pat_alloc(pats, #exact(if b then arena.bool_true.raw else arena.bool_false.raw));
+        (o.pats, o.idx)
+    },
+    #string(sym) -> {
+        o = pat_alloc(pats, #strLit(sym.raw));
+        (o.pats, o.idx)
+    },
+    #int(_) -> {
+        o = pat_alloc(pats, #opaque(arena.int_ty.raw));
+        (o.pats, o.idx)
+    },
+    #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
+        o = pat_alloc(pats, #atom((pa.name.raw, false, 0)));
+        (o.pats, o.idx)
+    } else {
+        w = pat_alloc(pats, #wild);
+        o = pat_alloc(w.pats, #atom((pa.name.raw, true, w.idx)));
+        (o.pats, o.idx)
+    },
+    _ -> {
+        o = pat_alloc(pats, #wild);
+        (o.pats, o.idx)
+    },
+};
+
+/// Lowers a surface AST pattern [pid] into `PatArena` for `s5a_core` exhaustiveness tracking.
+local lower_s5a_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
+    PatArena,
+    int,
+) = match arena_pat(ast, pid) {
+    #or(alts) -> {
+        st = loop i {
+            initial .ps = pats;
+            initial .idxs: [int] = [];
+            while i < alts.len;
+            aid = alts[i];
+            (ps1, aidx) = lower_s5a_leaf_pat(ast, arena, ps, aid);
+            ps' = ps1;
+            idxs' = idxs.push(aidx);
+        };
+        o = pat_alloc(st.ps, #or(st.idxs));
+        (o.pats, o.idx)
+    },
+    #tuple(items) -> {
+        st = loop i {
+            initial .ps = pats;
+            initial .idxs: [int] = [];
+            while i < items.len;
+            iid = items[i];
+            (ps1, iidx) = lower_s5a_leaf_pat(ast, arena, ps, iid);
+            ps' = ps1;
+            idxs' = idxs.push(iidx);
+        };
+        o = pat_alloc(st.ps, #tuple(st.idxs));
+        (o.pats, o.idx)
+    },
+    _ -> lower_s5a_leaf_pat(ast, arena, pats, pid),
+};
+
+/// Checks arm [idx] against [tr], emitting `E_UNREACHABLE_ARM` if dead and returning narrowed type.
+local check_s5a_match_arm(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    pats: PatArena,
+    tr: MatchTracker,
+    idx: int,
+    arm: MatchArm,
+    sty: TypeId,
+) -> (TypeEnv, PatArena, MatchTracker, TypeId, bool) {
+    (pats1, pidx) = lower_s5a_pat(inputs.ast, env.arena, pats, arm.pat);
+    guarded = arm.guard is not #none;
+    match tracker_check_arm(tr, env.arena, pats1, idx, pidx, guarded) {
+        #refusal(_) -> (env, pats1, tr, sty, false),
+        #ok(res) -> {
+            e1 = env with { arena = res.arena };
+            if !res.outcome.reachable {
+                d = diag_error("E_UNREACHABLE_ARM", arm.span, "unreachable match arm");
+                e2 = push_constrained_diag(e1, inputs.interner, d);
+                (e2, pats1, res.tracker, e2.arena.never, true)
+            } else { (e1, pats1, res.tracker, TypeId(raw: res.outcome.matched_ty), false) }
+        },
+    }
+}
+
+/// Pre-checks match arms with `MatchTracker` for reachability, narrowing, and exhaustiveness.
+local precheck_s5a_match(env: TypeEnv, inputs: CheckInputs, id: ExprId, arms: [MatchArm], sty: TypeId) -> (
+    TypeEnv,
+    [TypeId],
+    [bool],
+) {
+    tr0 = match tracker_new(env.arena, sty.raw) { #ok(t) -> t, #refusal(_) -> tracker_empty(env.arena) };
+    st = loop i {
+        initial .e = env;
+        initial .ps = pat_arena_new();
+        initial .tr = tr0;
+        initial .mtys: [TypeId] = [];
+        initial .deads: [bool] = [];
+        while i < arms.len;
+        arm = arms[i];
+        (e1, ps1, tr1, mty, dead) = check_s5a_match_arm(e, inputs, ps, tr, i, arm, sty);
+        e' = e1;
+        ps' = ps1;
+        tr' = tr1;
+        mtys' = mtys.push(mty);
+        deads' = deads.push(dead);
+    };
+    ef = match tracker_is_exhaustive(st.tr, st.e.arena) {
+        #ok(ex) -> if ex { st.e } else {
+            sp = arena_expr_span(inputs.ast, id) else #none -> @sentinel span_synthetic();
+            push_constrained_diag(
+                st.e,
+                inputs.interner,
+                diag_error(E_NON_EXHAUSTIVE_MATCH, sp, "non-exhaustive match expression"),
+            )
+        },
+        #refusal(_) -> st.e,
+    };
+    (ef, st.mtys, st.deads)
+}

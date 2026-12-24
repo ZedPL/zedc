@@ -1,0 +1,210 @@
+//! Parallel `Always`, `Guarded`, and thunk definition CLIF lowering for `NodeKind::ParFork`.
+//!
+//! Emits exact Perceus atomic RC promotion (`zed_rt_promote_rc_atomic`) for shared RC-bearing captures,
+//! 6-argument C-ABI `zed_rt_par_fork_all(ctx, lanes_ptr, lane_count, env_ptr, env_len, out_ptr)` dispatch,
+//! zero-initialized output slots, and deterministic ascending lane-order result loads.
+//!
+//! Mirrors: crates/zed-codegen/src/par_fork/lower.rs
+
+import codegen.par_fork.inline.{
+    ParForkLaneMeta,
+    ParForkLowerState,
+    ParForkMeta,
+    emit_par_fork_inline,
+    emit_parallel_out_join,
+    emit_zero_init_word_slot,
+};
+import codegen.s2_core.bits.{int_str};
+import codegen.s2_core.clif.{
+    ClifFunc,
+    ClifModule,
+    clif_emit,
+    clif_fresh_blk,
+    clif_fresh_val,
+    clif_func_new,
+    clif_module_add_func,
+};
+import zir.facts_repr.{edge_fact_needs_rc};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{NodeId, ValueId};
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode};
+
+/// Default parallel `ParFork` speculative headroom percentage.
+local DEFAULT_HEADROOM_PCT: int = 25;
+
+/// Word stride and payload offset in bytes for packed `env_slot` / `out_slot`.
+local WORD_STRIDE: int = 16;
+
+/// Payload byte offset inside a 16-byte `Word`.
+local WORD_PAY_OFF: int = 8;
+
+/// Evaluates a `ForkGuard` SSA register as a non-zero boolean predicate.
+eval_guard_bool(f: ClifFunc, guard_reg: Utf8String) -> (ClifFunc, Utf8String) {
+    (f1, b) = clif_fresh_val(f);
+    (clif_emit(f1, "  " ++ b ++ " = icmp_imm ne " ++ guard_reg ++ ", 0"), b)
+}
+
+/// Defines one outlined `ParFork` lane thunk `(ctx, env_ptr, cancel_ptr) -> (tag, payload)`.
+define_one_par_fork_thunk(
+    m: ClifModule,
+    meta: ParForkMeta,
+    lane_idx: int,
+    lane: ParForkLaneMeta,
+) -> ClifModule {
+    f0 = clif_emit(
+        clif_func_new(lane.symbol, ["i64", "i64", "i64"], ["i64", "i64"]),
+        "block0(v0: i64, v1: i64, v2: i64):",
+    );
+    hdr = "  ; cancel_check v2; par_fork_node=" ++ int_str(meta.node) ++ " lane=" ++ int_str(lane_idx);
+    f1 = clif_emit(f0, hdr);
+    f2 = clif_emit(
+        f1,
+        "  ; load_env fwd="
+            ++ int_str(meta.fwd_len)
+            ++ " outer="
+            ++ int_str(lane.outer_bindings.len)
+            ++ " branch=r"
+            ++ int_str(lane.branch),
+    );
+    f3 = loop i {
+        initial .cur = f2;
+        while i < meta.fwd_len;
+        off_t = int_str(i * WORD_STRIDE);
+        off_p = int_str(i * WORD_STRIDE + WORD_PAY_OFF);
+        (c1, wt) = clif_fresh_val(cur);
+        (c2, wp) = clif_fresh_val(c1);
+        c3 = clif_emit(c2, "  " ++ wt ++ " = load.i64 v1+" ++ off_t);
+        cur' = clif_emit(c3, "  " ++ wp ++ " = load.i64 v1+" ++ off_p);
+    }.cur;
+    f4 = loop oi {
+        initial .cur = f3;
+        while oi < lane.outer_bindings.len;
+        (slot_idx, _) = lane.outer_bindings[oi];
+        off_t = int_str(slot_idx * WORD_STRIDE);
+        off_p = int_str(slot_idx * WORD_STRIDE + WORD_PAY_OFF);
+        (c1, wt) = clif_fresh_val(cur);
+        (c2, wp) = clif_fresh_val(c1);
+        c3 = clif_emit(c2, "  " ++ wt ++ " = load.i64 v1+" ++ off_t);
+        cur' = clif_emit(c3, "  " ++ wp ++ " = load.i64 v1+" ++ off_p);
+    }.cur;
+    f5 = clif_emit(f4, "  ; eval_branch_boxed r" ++ int_str(lane.branch));
+    f6 = clif_emit(f5, "  return v0, v1");
+    clif_module_add_func(m, f6)
+}
+
+/// Lowers `NodeKind::ParFork` (`Inline`, `Always`, or `Guarded`) into CLIF SSA on [f].
+emit_par_fork(
+    zir: ZirModule,
+    state: ParForkLowerState,
+    f: ClifFunc,
+    nid: NodeId,
+    join_mode: JoinMode,
+    fork_mode: ForkMode,
+    spec_arm_mask: int,
+    branches: IdSpan,
+    outputs: [ValueId],
+    has_active_fuel: bool,
+) -> ClifFunc {
+    if fork_mode == #inline || has_active_fuel || !state.fork_by_node.contains(nid) {
+        emit_par_fork_inline(zir, f, join_mode, branches, outputs)
+    } else if fork_mode == #always {
+        emit_par_fork_parallel(zir, state, f, nid, join_mode, spec_arm_mask, outputs)
+    } else {
+        (f1, gb) = eval_guard_bool(f, "v_guard");
+        (f2, par_b) = clif_fresh_blk(f1);
+        (f3, inl_b) = clif_fresh_blk(f2);
+        (f4, join_b) = clif_fresh_blk(f3);
+        f5 = clif_emit(f4, "  brif " ++ gb ++ ", " ++ par_b ++ ", " ++ inl_b);
+        f6 = clif_emit(f5, par_b ++ ":");
+        f7 = emit_par_fork_parallel(zir, state, f6, nid, join_mode, spec_arm_mask, outputs);
+        f8 = clif_emit(f7, "  jump " ++ join_b);
+        f9 = clif_emit(f8, inl_b ++ ":");
+        f10 = emit_par_fork_inline(zir, f9, join_mode, branches, outputs);
+        f11 = clif_emit(f10, "  jump " ++ join_b);
+        clif_emit(f11, join_b ++ ":")
+    }
+}
+
+/// Emits atomic RC promotion and stack packing for `meta.env_values` plus lane thunk pointer table.
+local emit_par_fork_env_and_lanes(zir: ZirModule, f: ClifFunc, meta: ParForkMeta) -> ClifFunc {
+    f1 = loop ei {
+        initial .cur = f;
+        while ei < meta.env_values.len;
+        vid = meta.env_values[ei];
+        need_rc = match zir_edge_fact(zir, vid) { #none -> true, #some(ef) -> edge_fact_needs_rc(ef) };
+        c1 = if need_rc {
+            clif_emit(
+                cur,
+                "  call %zed_rt_promote_rc_atomic(v_ctx, env_t"
+                    ++ int_str(ei)
+                    ++ ", env_p"
+                    ++ int_str(ei)
+                    ++ ")",
+            )
+        } else { cur };
+        off_t = int_str(ei * WORD_STRIDE);
+        off_p = int_str(ei * WORD_STRIDE + WORD_PAY_OFF);
+        c2 = clif_emit(c1, "  stack_store.i64 env_t" ++ int_str(ei) ++ ", env_slot+" ++ off_t);
+        cur' = clif_emit(c2, "  stack_store.i64 env_p" ++ int_str(ei) ++ ", env_slot+" ++ off_p);
+    }.cur;
+    loop li {
+        initial .cur = f1;
+        while li < meta.lanes.len;
+        lane = meta.lanes[li];
+        (c1, fa) = clif_fresh_val(cur);
+        c2 = clif_emit(c1, "  " ++ fa ++ " = func_addr.i64 %" ++ lane.symbol);
+        cur' = clif_emit(c2, "  stack_store.i64 " ++ fa ++ ", lanes_slot+" ++ int_str(li * 8));
+    }.cur
+}
+
+/// Emits the runtime parallel dispatch call for `Always` or `Guarded`-true `ParFork`.
+local emit_par_fork_parallel(
+    zir: ZirModule,
+    state: ParForkLowerState,
+    f: ClifFunc,
+    nid: NodeId,
+    join_mode: JoinMode,
+    spec_arm_mask: int,
+    outputs: [ValueId],
+) -> ClifFunc {
+    meta_idx = state.fork_by_node.get(nid) else #notFound -> @sentinel -1;
+    meta = if meta_idx >= 0 && meta_idx < state.forks.len { state.forks[meta_idx] } else {
+        ParForkMeta(node: -1, lanes: [], env_values: [], fwd_len: 0, headroom_pct: DEFAULT_HEADROOM_PCT)
+    };
+    k = meta.lanes.len;
+    f0 = clif_emit(
+        f,
+        "  ; par_fork_parallel lanes=" ++ int_str(k) ++ " env=" ++ int_str(meta.env_values.len),
+    );
+    match join_mode {
+        #all -> {
+            f1 = emit_par_fork_env_and_lanes(zir, f0, meta);
+            f2 = emit_zero_init_word_slot(f1, "out_slot", if outputs.len > 1 then outputs.len else 1);
+            (f3, st) = clif_fresh_val(f2);
+            (f4, sp) = clif_fresh_val(f3);
+            call_s = "  "
+                ++ st
+                ++ ", "
+                ++ sp
+                ++ " = call %zed_rt_par_fork_all(v_ctx, lanes_slot, "
+                ++ int_str(k)
+                ++ ", env_slot, "
+                ++ int_str(meta.env_values.len)
+                ++ ", out_slot)";
+            f5 = clif_emit(f4, call_s);
+            emit_parallel_out_join(zir, f5, st, sp, "out_slot", outputs)
+        },
+        #cancelOnFalse -> clif_emit(f0, "  call %zed_rt_par_bool_run(op=0, lanes=" ++ int_str(k) ++ ")"),
+        #cancelOnTrue -> clif_emit(f0, "  call %zed_rt_par_bool_run(op=1, lanes=" ++ int_str(k) ++ ")"),
+        #speculativeSelect -> clif_emit(
+            f0,
+            "  call %zed_rt_par_fork_spec_select(lanes="
+                ++ int_str(k)
+                ++ ", mask="
+                ++ int_str(spec_arm_mask)
+                ++ ", headroom="
+                ++ int_str(meta.headroom_pct)
+                ++ ")",
+        ),
+    }
+}

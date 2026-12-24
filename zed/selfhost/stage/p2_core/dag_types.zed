@@ -1,0 +1,460 @@
+//! Fact-level interleaved compilation DAG (`CompileDag`) boundary types and CSR graph analysis for Part 2.
+//!
+//! Mirrors: crates/zed-stage/src/dag.rs (Part 2 `CompileDag` and iterable WTO subgraph helpers).
+
+import ds.graph.{DiGraph, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
+import ds.id as dsid;
+import ds.scc.{tarjan_scc};
+import ds.topo.{topo_sort};
+import ds.wto.{WtoElem, bourdoncle_wto_all};
+import hash.digest.{Digest};
+import resolve.model.{DefId};
+import span.types.{Span, span_synthetic};
+import syntax.ast.ids.{DeclId, ExprId};
+import zir.arr.{get_int, sort_dedup_ints};
+import zir.ir_ops.{ConstVal};
+import stage.p2_core.arr.{pack_u32_pair_tag};
+
+/// Compact handle for one fact node inside [CompileDag].
+///
+/// ## Fields
+/// - [raw]: Zero-based dense node index.
+struct CompileNodeId { raw: int }
+
+/// Optional [CompileNodeId] wrapper.
+type OptCompileNodeId = #none | #some(CompileNodeId);
+
+/// Optional `DefId` wrapper.
+type OptDefId = #none | #some(DefId);
+
+/// Stratification class of a [CompileDag] fact node (`design/05-02 §2.1`).
+///
+/// ## Variants
+/// - [#iterable]: Monotone fixpoint node solved within purely iterable WTO SCCs.
+/// - [#once]: Single-shot node; cycles through `#once` are refused deterministically.
+type NodeClass = #iterable | #once;
+
+/// Payload for `#checkDecl` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [decl]: Declaration handle.
+/// - [def]: Optional primary definition handle.
+struct CheckDeclNode { decl: DeclId, def: OptDefId }
+
+/// Payload for `#checkExpr` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [decl]: Enclosing declaration handle.
+/// - [expr]: Target expression handle.
+struct CheckExprNode { decl: DeclId, expr: ExprId }
+
+/// Payload for `#guardSelect` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [decl]: Enclosing declaration handle.
+/// - [if_expr]: Conditional expression handle.
+/// - [then_node]: Optional child node owning the `then` branch.
+/// - [else_node]: Optional child node owning the `else` branch.
+struct GuardSelectNode {
+    decl: DeclId,
+    if_expr: ExprId,
+    then_node: OptCompileNodeId,
+    else_node: OptCompileNodeId,
+}
+
+/// Payload for `#evalPe` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [expr]: Expression to partially evaluate.
+/// - [def]: Optional binding definition settled by this PE node.
+/// - [key_hash]: Canonical BLAKE3 content key for deduplication.
+struct EvalPeNode { expr: ExprId, def: OptDefId, key_hash: Digest }
+
+/// Payload for `#peSpecialize` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [def]: Specialized callee definition.
+/// - [spec_key]: Canonical BLAKE3 digest of `SpecMask`-projected static arguments.
+struct PeSpecializeNode { def: DefId, spec_key: Digest }
+
+/// Payload for `#evalTypeExpr` in [CompileNodeKind].
+///
+/// ## Fields
+/// - [decl]: Owning type-alias or signature declaration.
+/// - [def]: Optional resolved definition handle.
+struct EvalTypeExprNode { decl: DeclId, def: OptDefId }
+
+/// Fine-grained compiler fact represented by a node in [CompileDag].
+///
+/// ## Variants
+/// - [#resolve]: Lexical resolution summary for a definition (`#iterable`).
+/// - [#sig]: Declared or inferred signature fact (`#iterable`).
+/// - [#domains]: Abstract domain fixpoint over an SCC (`#iterable`).
+/// - [#effects]: Purity/effect/termination fact over an SCC (`#iterable`).
+/// - [#checkDecl]: Declaration body check (`#once`).
+/// - [#checkExpr]: Standalone expression/arm check (`#once`).
+/// - [#guardSelect]: Compile-time guard evaluator and dead-arm pruner (`#once`, PE).
+/// - [#evalPe]: Content-addressed partial-evaluation node (`#once`, PE).
+/// - [#peSpecialize]: Call-site polyvariant specialization node (`#once`, PE).
+/// - [#evalTypeExpr]: Computed compile-time type expression (`#once`, PE).
+/// - [#elab]: ZIR elaboration node (`#once`).
+type CompileNodeKind = #resolve(DefId)
+    | #sig(DefId)
+    | #domains(int)
+    | #effects(int)
+    | #checkDecl(CheckDeclNode)
+    | #checkExpr(CheckExprNode)
+    | #guardSelect(GuardSelectNode)
+    | #evalPe(EvalPeNode)
+    | #peSpecialize(PeSpecializeNode)
+    | #evalTypeExpr(EvalTypeExprNode)
+    | #elab(DeclId);
+
+/// Returns the stratification [NodeClass] of [kind].
+compile_node_kind_class(kind: CompileNodeKind) -> NodeClass = match kind {
+    (#resolve(_) | #sig(_) | #domains(_) | #effects(_)) -> #iterable,
+    (#checkDecl(_)
+    | #checkExpr(_)
+    | #guardSelect(_)
+    | #evalPe(_)
+    | #peSpecialize(_)
+    | #evalTypeExpr(_)
+    | #elab(_)) -> #once,
+};
+
+/// Returns `true` when [kind] starts as a partial-evaluation / guard barrier node.
+compile_node_kind_is_initial_pe(kind: CompileNodeKind) -> bool = match kind {
+    (#evalPe(_) | #peSpecialize(_) | #evalTypeExpr(_) | #guardSelect(_)) -> true,
+    (#resolve(_) | #sig(_) | #domains(_) | #effects(_) | #checkDecl(_) | #checkExpr(_) | #elab(_)) -> false,
+};
+
+/// Directed edge taxonomy between [CompileDag] fact nodes (`design/05-02 §2.2`).
+type EdgeKind = #hardDep | #pePrecondition | #peOutcome | #dynamicDemand;
+
+/// Auto-total bijective tag map for [EdgeKind] discriminants (`0..=3`).
+local EDGE_KIND_TAG = { #hardDep <-> 0, #pePrecondition <-> 1, #peOutcome <-> 2, #dynamicDemand <-> 3 };
+
+/// Maps [kind] to its deterministic integer discriminant `0..=3`.
+edge_kind_tag(kind: EdgeKind) -> int = EDGE_KIND_TAG[kind];
+
+/// Directed edge record `(target, kind)` stored in [CompileDag] adjacency lists.
+struct DagEdge { target: CompileNodeId, kind: EdgeKind }
+
+/// Lifecycle state of a single [CompileDag] node.
+type NodeStatus = #pending
+    | #inReadyCheck
+    | #inReadyPe
+    | #finalDynamic
+    | #finalStatic(ConstVal)
+    | #residualized
+    | #pruned
+    | #refused
+    | #poisoned;
+
+/// Returns `true` iff [st] is a terminal settled lifecycle state.
+node_status_is_settled(st: NodeStatus) -> bool = match st {
+    (#pending | #inReadyCheck | #inReadyPe) -> false,
+    (#finalDynamic | #residualized | #pruned | #refused | #poisoned) -> true,
+    #finalStatic(_) -> true,
+};
+
+/// Returns `true` iff [st] is `#inReadyCheck`.
+node_status_is_ready_check(st: NodeStatus) -> bool = match st {
+    #inReadyCheck -> true,
+    (#pending | #inReadyPe | #finalDynamic | #residualized | #pruned | #refused | #poisoned) -> false,
+    #finalStatic(_) -> false,
+};
+
+/// Returns `true` iff [st] is `#inReadyPe`.
+node_status_is_ready_pe(st: NodeStatus) -> bool = match st {
+    #inReadyPe -> true,
+    (#pending | #inReadyCheck | #finalDynamic | #residualized | #pruned | #refused | #poisoned) -> false,
+    #finalStatic(_) -> false,
+};
+
+/// Metadata stored per vertex in [CompileDag].
+///
+/// ## Fields
+/// - [kind]: Semantic compiler fact kind.
+/// - [label]: Human-readable label for diagnostics.
+/// - [span]: Primary source span associated with this fact.
+struct CompileNode { kind: CompileNodeKind, label: Utf8String, span: Span }
+
+/// Deterministic shortest-cycle witness anchored at the canonically smallest `#once` node.
+///
+/// ## Fields
+/// - [once_node]: Canonically smallest `#once` node anchoring the cycle.
+/// - [cycle_nodes]: Ordered cycle path `[once_node, ..., once_node]`.
+struct CycleWitness { once_node: CompileNodeId, cycle_nodes: [CompileNodeId] }
+
+/// Condensed stratification analysis produced by [compile_dag_analyze].
+///
+/// ## Fields
+/// - [topo_rank]: Condensed topological rank per node.
+/// - [iterable_sccs]: Multi-node purely iterable SCC member lists.
+/// - [node_iterable_scc]: Dense array mapping node index to its `iterable_sccs` index (`-1` if none).
+struct DagAnalysis { topo_rank: [int], iterable_sccs: [[CompileNodeId]], node_iterable_scc: [int] }
+
+/// Flat-arena fact-level compilation DAG (`O(V + E)` storage and condensation).
+///
+/// ## Fields
+/// - [nodes]: Arena of [CompileNode] metadata indexed by `CompileNodeId.raw`.
+/// - [out_edges]: Outgoing adjacency list per node.
+/// - [in_edges]: Incoming adjacency list per node.
+/// - [edge_seen]: Exact `(from, to, kind_tag)` deduplication map.
+struct CompileDag {
+    nodes: [CompileNode],
+    out_edges: [[DagEdge]],
+    in_edges: [[DagEdge]],
+    edge_seen: Map(int, bool),
+}
+
+/// Creates an empty [CompileDag].
+///
+/// ## Returns
+/// Empty compilation DAG.
+compile_dag_new() -> CompileDag = CompileDag(nodes: [], out_edges: [], in_edges: [], edge_seen: Map());
+
+/// Allocates a new fact node in [dag] and returns `(updated_dag, id)`.
+///
+/// ## Params
+/// - [dag]: Compilation DAG.
+/// - [kind]: Fact node kind.
+/// - [label]: Diagnostic label.
+/// - [span]: Source span.
+///
+/// ## Returns
+/// `(updated_dag, CompileNodeId)`.
+compile_dag_add_node(dag: CompileDag, kind: CompileNodeKind, label: Utf8String, span: Span) -> (
+    CompileDag,
+    CompileNodeId,
+) {
+    id = CompileNodeId(raw: dag.nodes.len);
+    empty_adj: [DagEdge] = [];
+    next = dag with {
+        nodes = dag.nodes.push(CompileNode(kind:, label:, span:)),
+        out_edges = dag.out_edges.push(empty_adj),
+        in_edges = dag.in_edges.push(empty_adj),
+    };
+    (next, id)
+}
+
+/// Replaces slot [idx] of [adjs] in place (`RC=1`), returning [adjs] unchanged if out of bounds.
+local set_adj_slot(adjs: [[DagEdge]], idx: int, val: [DagEdge]) -> [[DagEdge]] = adjs.set(idx, val)
+    else #outOfBounds -> @sentinel adjs;
+
+/// Appends [edge] onto `adjs[idx]` with `RC=1` in-place take-and-replace reuse.
+local push_adj_edge(adjs: [[DagEdge]], idx: int, edge: DagEdge) -> [[DagEdge]] {
+    empty: [DagEdge] = [];
+    cur = adjs[idx] else #outOfBounds -> @sentinel empty;
+    cleared = set_adj_slot(adjs, idx, empty);
+    set_adj_slot(cleared, idx, cur.push(edge))
+}
+
+/// Adds directed edge `from -> to` of [kind] to [dag], ignoring duplicates in `O(1)`.
+compile_dag_add_edge(dag: CompileDag, from: CompileNodeId, to: CompileNodeId, kind: EdgeKind) -> CompileDag {
+    { nodes, out_edges, in_edges, edge_seen } = dag;
+    n = nodes.len;
+    if from.raw < 0 || from.raw >= n || to.raw < 0 || to.raw >= n {
+        CompileDag(nodes:, out_edges:, in_edges:, edge_seen:)
+    } else {
+        key = pack_u32_pair_tag(from.raw, to.raw, edge_kind_tag(kind));
+        if edge_seen.contains(key) { CompileDag(nodes:, out_edges:, in_edges:, edge_seen:) } else {
+            CompileDag(
+                nodes:,
+                out_edges: push_adj_edge(out_edges, from.raw, DagEdge(target: to, kind:)),
+                in_edges: push_adj_edge(in_edges, to.raw, DagEdge(target: from, kind:)),
+                edge_seen: edge_seen.set(key, true),
+            )
+        }
+    }
+}
+
+/// Returns the node count of [dag].
+compile_dag_len(dag: CompileDag) -> int = dag.nodes.len;
+
+/// Returns metadata for [id] in [dag], or `#none` when out of bounds.
+compile_dag_node(dag: CompileDag, id: CompileNodeId) -> CompileNode | #none {
+    if id.raw >= 0 && id.raw < dag.nodes.len { dag.nodes[id.raw] } else { #none }
+}
+
+/// Returns outgoing edges from [id] in [dag].
+compile_dag_outgoing(dag: CompileDag, id: CompileNodeId) -> [DagEdge] {
+    empty: [DagEdge] = [];
+    if id.raw >= 0 && id.raw < dag.out_edges.len { dag.out_edges[id.raw] } else { empty }
+}
+
+/// Returns incoming edges into [id] in [dag].
+compile_dag_incoming(dag: CompileDag, id: CompileNodeId) -> [DagEdge] {
+    empty: [DagEdge] = [];
+    if id.raw >= 0 && id.raw < dag.in_edges.len { dag.in_edges[id.raw] } else { empty }
+}
+
+/// Builds a flat CSR `DiGraph` view over all vertices and edges of [dag] in `O(V + E)`.
+compile_dag_to_digraph(dag: CompileDag) -> DiGraph {
+    n = dag.nodes.len;
+    b = loop u {
+        initial .gb = digraph_builder_with_nodes(n);
+        while u < n;
+        outs = compile_dag_outgoing(dag, CompileNodeId(raw: u));
+        gb' = loop k {
+            initial .cur = gb;
+            while k < outs.len;
+            cur' = digraph_builder_add_edge(cur, dsid.node_id(u), dsid.node_id(outs[k].target.raw));
+        }.cur;
+    }.gb;
+    digraph_builder_build(b)
+}
+
+/// Returns `true` if SCC component [comp] is cyclic, PE-edge-free, and purely `#iterable`.
+local is_pure_iterable_scc(dag: CompileDag, comp: [dsid.NodeId], cid: int, comp_of: [int]) -> bool {
+    is_cyc = if comp.len > 1 { true } else {
+        // Every Tarjan SCC component is non-empty; check whether the singleton has a self-loop.
+        first = dsid.get_node_raw(comp, 0);
+        outs0 = compile_dag_outgoing(dag, CompileNodeId(raw: first));
+        loop k {
+            initial .hit = false;
+            while k < outs0.len && !hit;
+            if outs0[k].target.raw == first {
+                hit' = true;
+            };
+        }.hit
+    };
+    if !is_cyc { false } else {
+        loop i {
+            initial .ok = true;
+            while i < comp.len && ok;
+            uid = comp[i];
+            // Every SCC vertex ID comes from this DAG; fail closed to `#once` on impossible miss.
+            nd = compile_dag_node(dag, CompileNodeId(raw: uid.raw))
+                else #none -> @sentinel CompileNode(kind: #elab(0), label: "", span: span_synthetic());
+            if compile_node_kind_class(nd.kind) != #iterable {
+                ok' = false;
+            } else {
+                outs = compile_dag_outgoing(dag, CompileNodeId(raw: uid.raw));
+                bad_pe = loop k {
+                    initial .bad = false;
+                    while k < outs.len && !bad;
+                    e = outs[k];
+                    if (e.kind == #pePrecondition || e.kind == #peOutcome)
+                        && get_int(comp_of, e.target.raw, -1) == cid {
+                        bad' = true;
+                    };
+                }.bad;
+                if bad_pe {
+                    ok' = false;
+                };
+            };
+        }.ok
+    }
+}
+
+/// Computes condensed topological rank per SCC component index.
+local condensed_comp_ranks(dag: CompileDag, comp_of: [int], num_c: int) -> [int] {
+    n = dag.nodes.len;
+    cond_b = loop u {
+        initial .gb = digraph_builder_with_nodes(num_c);
+        while u < n;
+        cu = get_int(comp_of, u, 0);
+        outs = compile_dag_outgoing(dag, CompileNodeId(raw: u));
+        gb' = loop k {
+            initial .cur = gb;
+            while k < outs.len;
+            cv = get_int(comp_of, outs[k].target.raw, 0);
+            if cu != cv {
+                cur' = digraph_builder_add_edge(cur, dsid.node_id(cu), dsid.node_id(cv));
+            };
+        }.cur;
+    }.gb;
+    order: [dsid.NodeId] = match topo_sort(digraph_builder_build(cond_b)) {
+        #ok(ord) -> ord,
+        #cycle(_) -> [],
+    };
+    loop r {
+        initial .ranks = dsid.fill_ints(num_c, 0);
+        while r < order.len;
+        ranks' = dsid.set_int(ranks, order[r].raw, r);
+    }.ranks
+}
+
+/// Computes condensed SCCs, topological ranks via `ds.scc` + `ds.topo`, and purely iterable cyclic SCCs.
+///
+/// ## Params
+/// - [dag]: Compilation DAG.
+///
+/// ## Returns
+/// [DagAnalysis] with topological ranks and iterable SCC descriptors.
+compile_dag_analyze(dag: CompileDag) -> DagAnalysis {
+    n = dag.nodes.len;
+    scc = tarjan_scc(compile_dag_to_digraph(dag));
+    num_c = scc.components.len;
+    comp_rank = condensed_comp_ranks(dag, scc.component_of, num_c);
+    topo_rank = loop i {
+        initial .tr: [int] = [];
+        while i < n;
+        tr*.push(get_int(comp_rank, get_int(scc.component_of, i, 0), 0));
+    }.tr;
+    collected = loop ci {
+        initial .sccs: [[CompileNodeId]] = [];
+        initial .node_scc = dsid.fill_ints(n, -1);
+        while ci < num_c;
+        // Every Tarjan component at index `ci` is non-empty and owns component ID `ci`.
+        comp = scc.components[ci];
+        if is_pure_iterable_scc(dag, comp, ci, scc.component_of) {
+            scc_idx = sccs.len;
+            raws = loop k {
+                initial .out: [int] = [];
+                while k < comp.len;
+                out*.push(comp[k].raw);
+            }.out;
+            sorted_raws = sort_dedup_ints(raws);
+            res_m = loop k {
+                initial .ms: [CompileNodeId] = [];
+                initial .ns = node_scc;
+                while k < sorted_raws.len;
+                m = get_int(sorted_raws, k, 0);
+                ms*.push(CompileNodeId(raw: m));
+                ns' = dsid.set_int(ns, m, scc_idx);
+            };
+            sccs*.push(res_m.ms);
+            node_scc' = res_m.ns;
+        };
+    };
+    DagAnalysis(topo_rank:, iterable_sccs: collected.sccs, node_iterable_scc: collected.node_scc)
+}
+
+/// Builds the local `0..<members.len` CSR `DiGraph` induced by [members] in `O(|members| + |E_scc|)`.
+///
+/// Mirrors `CompileDag::build_iterable_subgraph`.
+compile_dag_build_iterable_subgraph(dag: CompileDag, members: [CompileNodeId]) -> DiGraph {
+    loc_map = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < members.len;
+        m*.set(members[i].raw, i);
+    }.m;
+    gb = loop i {
+        initial .b = digraph_builder_with_nodes(members.len);
+        while i < members.len;
+        outs = compile_dag_outgoing(dag, members[i]);
+        b' = loop k {
+            initial .cur = b;
+            while k < outs.len;
+            dst_opt = loc_map.get(outs[k].target.raw);
+            if !(dst_opt is #notFound) {
+                cur' = digraph_builder_add_edge(cur, dsid.node_id(i), dsid.node_id(dst_opt));
+            };
+        }.cur;
+    }.b;
+    digraph_builder_build(gb)
+}
+
+/// Computes Bourdoncle Weak Topological Ordering (`ds.wto.bourdoncle_wto_all`) for a purely iterable SCC.
+compile_dag_compute_iterable_wto(dag: CompileDag, members: [CompileNodeId]) -> [WtoElem] = bourdoncle_wto_all(
+    compile_dag_build_iterable_subgraph(dag, members),
+);
+
+/// Returns a synthetic empty [CompileNode] fallback for safe array indexing.
+///
+/// ## Returns
+/// Synthetic `#domains(0)` fallback node.
+compile_node_default() -> CompileNode = CompileNode(kind: #domains(0), label: "", span: span_synthetic());

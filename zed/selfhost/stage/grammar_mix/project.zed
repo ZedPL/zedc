@@ -1,0 +1,398 @@
+//! Compile-time dead-field projection pruning and rule-level tree-shaking for `struct ... grammar`
+//! (`zed/selfhost/stage/grammar_mix/project.zed`).
+//!
+//! Given a target root rule and a set of live projected fields, prunes unused decoded fields, emits a direct
+//! static-offset zero-allocation decoder for fixed-width binary structs (skipping dead fields completely),
+//! and tree-shakes unreachable rules, scanners, and constant-pool entries from `parser_zir` and
+//! `printer_zir`.
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/project.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, interner_resolve};
+import stage.core_arr.{sort_dedup_strs};
+import stage.core_types.{StageLimits};
+import stage.grammar_mix.{stage_user_grammar};
+import stage.grammar_mix.lower_scan_leaf.{gm_nth_or};
+import stage.grammar_mix.types.{GrammarMixError};
+import stage.grammar_mix_project_emit.{
+    ProjectedFieldLayout,
+    analyze_fixed_binary_layout,
+    emit_direct_projected_parser,
+};
+import stage.tree_shake.{prune_unreachable_consts};
+import syntax.user_grammar.error.{ExecErrUnknownRule};
+import syntax.user_grammar.ir.{
+    GExprId,
+    GrammarMode,
+    RelationalConstraint,
+    UserGrammarRule,
+    UserGrammarSpec,
+    spec_child_slice,
+    spec_sym_str,
+};
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+import zir.facts.{EdgeFact, edge_fact_with_alias};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId};
+import zir.tree_shake.{tree_shake_module};
+import zir.tree_shake.types.{tree_shake_roots_explicit};
+import zir.validate.{validate_module};
+
+/// Total parser ZIR function suffix lookup indexed by `GrammarMode`.
+local PARSE_FUNC_SUFFIX = { #text -> "parse_text", #binary -> "parse_bytes" };
+
+/// Total serializer ZIR function suffix lookup indexed by `GrammarMode`.
+local SER_FUNC_SUFFIX = { #text -> "serialize_text", #binary -> "serialize_bytes" };
+
+/// Projection specification naming a root grammar rule and the subset of its fields needed by downstream
+/// consumers.
+///
+/// Mirrors `GrammarFieldProjection`.
+struct GrammarFieldProjection {
+    /// Target root rule to retain and specialize.
+    root_rule: Utf8String,
+    /// Set of field names needed from `root_rule` (unused fields are pruned).
+    live_fields: [Utf8String],
+}
+
+/// Builds a [GrammarFieldProjection] for [root_rule] retaining deduplicated, sorted [live_fields].
+///
+/// Mirrors `GrammarFieldProjection::new`.
+grammar_field_projection_new(
+    root_rule: Utf8String,
+    live_fields: [Utf8String],
+) -> GrammarFieldProjection = GrammarFieldProjection(root_rule:, live_fields: sort_dedup_strs(live_fields));
+
+/// Output of [stage_user_grammar_projected]: pruned & tree-shaken parser and printer ZIR modules plus exact
+/// dead-field and compaction telemetry.
+///
+/// Mirrors `ProjectedGrammarPlan`.
+struct ProjectedGrammarPlan {
+    /// Strict grammar mode (`#text` or `#binary`).
+    mode: GrammarMode,
+    /// Specialized root rule name.
+    root_rule: Utf8String,
+    /// Sorted list of retained fields (requested live fields + constraint deps).
+    retained_fields: [Utf8String],
+    /// Sorted list of dead fields skipped during specialization.
+    pruned_fields: [Utf8String],
+    /// Direct static-offset layouts when fixed-width binary fast path applied.
+    direct_field_layouts: [ProjectedFieldLayout],
+    /// Exact total wire frame size in bytes when fixed-width binary fast path applied.
+    total_fixed_bytes: #none | #some(int),
+    /// Interner backing symbol IDs inside `parser_zir` and `printer_zir`.
+    zir_interner: StringInterner,
+    /// Validated, pruned, and tree-shaken parser ZIR module.
+    parser_zir: ZirModule,
+    /// Validated and tree-shaken printer ZIR module.
+    printer_zir: ZirModule,
+    /// Parser function count before projection/shaking.
+    funcs_before: int,
+    /// Parser function count after projection/shaking.
+    funcs_after: int,
+    /// Parser node count before projection/shaking.
+    nodes_before: int,
+    /// Parser node count after projection/shaking.
+    nodes_after: int,
+    /// Total unreachable constant-pool entries compacted across parser + printer.
+    consts_removed: int,
+}
+
+/// Resets every `EdgeFact.alias` to `#unknown` after tree-shaking compacts node/region indices.
+local clear_alias_facts(m: ZirModule) -> ZirModule {
+    efs = loop i {
+        initial .out: [EdgeFact] = [];
+        while i < m.edge_facts.len;
+        out' = out.push(edge_fact_with_alias(m.edge_facts[i], #unknown));
+    }.out;
+    m with { edge_facts = efs }
+}
+
+/// Tree-shakes [module] to the single explicit [root] function, compacts dead constants, clears stale alias
+/// facts when compaction removed items, and validates the resulting ZIR module.
+///
+/// Mirrors `shake_single_root` + `shake_grammar_module`.
+shake_single_root(module: ZirModule, root: #none | #some(FuncId)) -> #ok((ZirModule, int))
+    | #err(GrammarMixError) {
+    match root {
+        #none -> #ok((module, 0)),
+        #some(fid) -> match tree_shake_module(module, tree_shake_roots_explicit([fid])) {
+            #err(_) -> #err(#zirErr(#emptyGraph)),
+            #ok((shaken0, stats)) -> {
+                (shaken_c, consts_removed) = prune_unreachable_consts(shaken0);
+                changed = stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0;
+                shaken1 = if changed then clear_alias_facts(shaken_c) else shaken_c;
+                match validate_module(shaken1) {
+                    #err(_) -> #err(#zirErr(#emptyGraph)),
+                    #ok -> #ok((shaken1, consts_removed)),
+                }
+            },
+        },
+    }
+}
+
+/// Finds the generated parser or serializer `FuncId` for [rule_name] in [module] under [mode].
+///
+/// Mirrors `find_rule_func`.
+find_rule_func(
+    module: ZirModule,
+    interner: StringInterner,
+    rule_name: Utf8String,
+    mode: GrammarMode,
+    is_parser: bool,
+) -> #none | #some(FuncId) {
+    suffix = if is_parser then PARSE_FUNC_SUFFIX[mode] else SER_FUNC_SUFFIX[mode];
+    target = rule_name ++ "__" ++ suffix;
+    loop i {
+        initial .found: #none | #some(FuncId) = #none;
+        while i < module.funcs.len && found == #none;
+        f = module.funcs[i];
+        hit = match interner_resolve(interner, f.name) { #none -> false, nm -> nm == target };
+        found' = if hit then #some(i) else found;
+    }.found
+}
+
+/// Finds the `UserGrammarRule` in [spec] whose name matches [target_name], or `#none` when absent.
+local find_rule_by_name(spec: UserGrammarSpec, target_name: Utf8String) -> #none | #some(UserGrammarRule) {
+    loop i {
+        initial .found: #none | #some(UserGrammarRule) = #none;
+        while i < spec.rules.len && found is #none;
+        r = spec.rules[i];
+        found' = if spec_sym_str(spec, r.name) == target_name then #some(r) else found;
+    }.found
+}
+
+/// Builds a `Map(Utf8String, bool)` membership set from [xs].
+local str_set_from_list(xs: [Utf8String]) -> Map(Utf8String, bool) {
+    loop i {
+        initial .m: Map(Utf8String, bool) = Map();
+        while i < xs.len;
+        m' = m.set(xs[i], true);
+    }.m
+}
+
+/// Pushes [kids] onto [st0] in reverse order so LIFO pops visit children left-to-right.
+local push_reversed(st0: [GExprId], kids: [GExprId]) -> [GExprId] {
+    loop k {
+        initial .st = st0;
+        while k < kids.len;
+        rev_idx = kids.len - 1 - k;
+        st' = st.push(gm_nth_or(kids, rev_idx, 0));
+    }.st
+}
+
+/// Collects all captured field names declared anywhere inside [root] in [spec], returning a sorted,
+/// deduplicated list matching Rust `BTreeSet<String>`.
+///
+/// Mirrors `collect_rule_field_names`.
+collect_rule_field_names(spec: UserGrammarSpec, root: GExprId) -> [Utf8String] {
+    raw = loop {
+        initial .stack: [GExprId] = [root];
+        initial .fields: [Utf8String] = [];
+        while stack.len > 0;
+        // `stack.len > 0` guarantees `top_idx` is in `[0, stack.len)`.
+        top_idx = stack.len - 1;
+        eid = stack[top_idx];
+        rest = stack.slice(0, top_idx);
+        (stack', fields') = match spec.exprs[eid] {
+            #outOfBounds -> (rest, fields),
+            #seq(sl) -> (push_reversed(rest, spec_child_slice(spec, sl.start, sl.len)), fields),
+            #choice(sl) -> (push_reversed(rest, spec_child_slice(spec, sl.start, sl.len)), fields),
+            #item(it) -> {
+                f1 = match it.capture { #none -> fields, sym -> fields.push(spec_sym_str(spec, sym)) };
+                (rest.push(it.primary), f1)
+            },
+            _ -> (rest, fields),
+        };
+    }.fields;
+    sort_dedup_strs(raw)
+}
+
+/// Computes the fixpoint set of retained fields for [rule_name] by intersecting [requested] with [all_fields]
+/// and transitively pulling in count/tag dependencies from [constraints].
+///
+/// Mirrors `compute_retained_fields`.
+compute_retained_fields(
+    all_fields: [Utf8String],
+    requested: [Utf8String],
+    rule_name: Utf8String,
+    constraints: [RelationalConstraint],
+) -> (Map(Utf8String, bool), [Utf8String]) {
+    all_set = str_set_from_list(all_fields);
+    init_list = loop i {
+        initial .out: [Utf8String] = [];
+        while i < requested.len;
+        f = requested[i];
+        out' = if all_set.contains(f) then out.push(f) else out;
+    }.out;
+    init_set = str_set_from_list(init_list);
+    final_state = loop {
+        initial .retained = init_set;
+        initial .names = init_list;
+        initial .changed = true;
+        while changed;
+        step = loop ci {
+            initial .ret = retained;
+            initial .ns = names;
+            initial .ch = false;
+            while ci < constraints.len;
+            (ret', ns', ch') = match constraints[ci] {
+                #fieldCount(fc) -> if fc.rule == rule_name
+                    && ret.contains(fc.list_field)
+                    && all_set.contains(fc.count_field)
+                    && !ret.contains(fc.count_field) {
+                    (ret.set(fc.count_field, true), ns.push(fc.count_field), true)
+                } else { (ret, ns, ch) },
+                #taggedUnion(tu) -> if tu.rule == rule_name
+                    && ret.contains(tu.branch_field)
+                    && all_set.contains(tu.tag_field)
+                    && !ret.contains(tu.tag_field) {
+                    (ret.set(tu.tag_field, true), ns.push(tu.tag_field), true)
+                } else { (ret, ns, ch) },
+            };
+        };
+        retained' = step.ret;
+        names' = step.ns;
+        changed' = step.ch;
+    };
+    (final_state.retained, sort_dedup_strs(final_state.names))
+}
+
+/// Specializes the parser ZIR module for [rule] using either the direct static-offset fixed-width binary fast
+/// path or single-root tree-shaking.
+specialize_parser_zir(
+    spec: UserGrammarSpec,
+    rule: UserGrammarRule,
+    rule_name: Utf8String,
+    mode: GrammarMode,
+    retained_set: Map(Utf8String, bool),
+    interner0: StringInterner,
+    parser_zir0: ZirModule,
+) -> #ok((StringInterner, ZirModule, int, [ProjectedFieldLayout], #none | #some(int)))
+    | #err(GrammarMixError) {
+    direct_opt = if mode == #binary && rule.kind == #binaryStruct {
+        analyze_fixed_binary_layout(spec, rule, retained_set)
+    } else { #none };
+    match direct_opt {
+        #none -> {
+            pfid = find_rule_func(parser_zir0, interner0, rule_name, mode, true);
+            match shake_single_root(parser_zir0, pfid) {
+                #err(e) -> #err(e),
+                #ok((pz0, c_rem)) -> {
+                    pz1 = match pz0.entry {
+                        #none -> if pz0.funcs.len > 0 then pz0 with { entry = #some(0) } else pz0,
+                        #some(_) -> pz0,
+                    };
+                    #ok((interner0, pz1, c_rem, [], #none))
+                },
+            }
+        },
+        layout -> match emit_direct_projected_parser(interner0, rule_name, layout) {
+            #err(e) -> #err(e),
+            #ok((it1, pz0)) -> {
+                (pz1, c_rem) = prune_unreachable_consts(pz0);
+                match validate_module(pz1) {
+                    #err(ze) -> #err(#zirErr(ze)),
+                    #ok -> #ok((it1, pz1, c_rem, layout.live_fields, #some(layout.total_bytes))),
+                }
+            },
+        },
+    }
+}
+
+/// Stages [spec] specialized to [projection]: skips dead fields (emitting a direct static-offset
+/// zero-allocation decoder for fixed-width binary structs) and tree-shakes unreachable rules, scanners, and
+/// dead constants.
+///
+/// Mirrors `stage_user_grammar_projected`.
+stage_user_grammar_projected(
+    spec: UserGrammarSpec,
+    projection: GrammarFieldProjection,
+    limits: StageLimits,
+) -> #ok(ProjectedGrammarPlan) | #err(GrammarMixError) {
+    match find_rule_by_name(spec, projection.root_rule) {
+        #none -> #err(#execErr(#unknownRule(ExecErrUnknownRule(name: projection.root_rule)))),
+        #some(rule) -> match stage_user_grammar(spec, limits) {
+            #err(e) -> #err(e),
+            #ok(base) -> {
+                funcs_before = base.parser_zir.funcs.len;
+                nodes_before = base.parser_zir.nodes.len;
+                rule_name = spec_sym_str(spec, rule.name);
+                all_fields = collect_rule_field_names(spec, rule.body);
+                (retained_set, retained_fields) = compute_retained_fields(
+                    all_fields,
+                    projection.live_fields,
+                    rule_name,
+                    base.constraints,
+                );
+                pruned_fields = loop i {
+                    initial .out: [Utf8String] = [];
+                    while i < all_fields.len;
+                    f = all_fields[i];
+                    out' = if !retained_set.contains(f) then out.push(f) else out;
+                }.out;
+                printer_fid = find_rule_func(
+                    base.printer_zir,
+                    base.zir_interner,
+                    rule_name,
+                    base.mode,
+                    false,
+                );
+                match shake_single_root(base.printer_zir, printer_fid) {
+                    #err(e) -> #err(e),
+                    #ok((printer_zir, printer_consts_removed)) -> match specialize_parser_zir(
+                        spec,
+                        rule,
+                        rule_name,
+                        base.mode,
+                        retained_set,
+                        base.zir_interner,
+                        base.parser_zir,
+                    ) {
+                        #err(e) -> #err(e),
+                        #ok(
+                            (
+                                zir_interner,
+                                parser_zir,
+                                parser_consts,
+                                direct_field_layouts,
+                                total_fixed_bytes,
+                            ),
+                        ) -> #ok(
+                            ProjectedGrammarPlan(
+                                mode: base.mode,
+                                root_rule: rule_name,
+                                retained_fields:,
+                                pruned_fields:,
+                                direct_field_layouts:,
+                                total_fixed_bytes:,
+                                zir_interner:,
+                                parser_zir:,
+                                printer_zir:,
+                                funcs_before:,
+                                funcs_after: parser_zir.funcs.len,
+                                nodes_before:,
+                                nodes_after: parser_zir.nodes.len,
+                                consts_removed: parser_consts + printer_consts_removed,
+                            ),
+                        ),
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Parses Zed grammar source text and stages it with dead-field projection pruning.
+///
+/// Mirrors `stage_user_grammar_source_projected`.
+stage_user_grammar_source_projected(
+    source: Utf8String,
+    projection: GrammarFieldProjection,
+    limits: StageLimits,
+) -> #ok(ProjectedGrammarPlan) | #err(GrammarMixError) {
+    match parse_user_grammar_spec(source) {
+        (spec is UserGrammarSpec) -> stage_user_grammar_projected(spec, projection, limits),
+        err -> #err(#parseErr(err)),
+    }
+}

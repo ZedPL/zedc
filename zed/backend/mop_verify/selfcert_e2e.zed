@@ -1,0 +1,480 @@
+//! Pure-Zed end-to-end self-certifying backend verification pipeline (`docs/TODO.md` §6.2): decodes linked
+//! ELF64 `.text` bytes (`x86_64` and `aarch64`) into flat `MOp` micro-ops, checks untrusted per-PC `EdgeFact`
+//! interval/congruence hints, Perceus ownership/liveness tokens, zero-search cutting-plane Presburger
+//! certificates, and 1-bit `@cryptosafe` traces, and emits a `.zed.cert` v1 wire certificate + certified
+//! ELF64 image compatible with `zed/tooling/zed_cert_verify/`. Pure module (`PortCaps = []`).
+
+import check.{MopHints, PtrFact, mop_check};
+import consts.{INT_SPEC, LE_SHIFT};
+import ct.{ct_check, ct_infer_hints};
+import mop.{MOP_KIND, MOp};
+import pipeline.{cert_lower_a64, cert_lower_x64};
+
+/// Target ISA codes matching `zed/tooling/zed_cert_verify/cert_format.zed`.
+SC_ISA = { #x86_64 <-> 1, #aarch64 <-> 2, #riscv64 <-> 3 };
+
+/// Wire-format constants matching `zed/tooling/zed_cert_verify/{cert_format,cert_codec}.zed`.
+SC_WIRE = {
+    #version -> 1,
+    #flagCryptosafe -> 1,
+    #allKernels -> 15,
+    #signedBias -> 1073741824,
+    #u32Bits -> 32,
+    #u32Bytes -> 4,
+    #fnvInit -> 2166136261,
+    #fnvPrime -> 16777619,
+    #fnvMod -> 2147483647,
+    #pbMaxCoeff -> 1000000000,
+    #pbMaxDiv -> 1000000,
+    #pbRowsMax -> 4,
+    #opSetReg -> 9,
+    #opIte -> 8,
+    #opFlags -> 10,
+    #relDigestMod -> 1000000,
+};
+
+/// ELF64 header and section-table constants matching `zed/tooling/zed_cert_verify/elf_reader.zed`.
+SC_ELF = {
+    #ehdrSize -> 64,
+    #shdrSize -> 64,
+    #emX64 -> 62,
+    #emA64 -> 183,
+    #etExec -> 2,
+    #offShoff -> 40,
+    #offShent -> 58,
+    #offShnum -> 60,
+    #offShstr -> 62,
+    #shOffType -> 4,
+    #shOffOffset -> 24,
+    #shOffSize -> 32,
+    #shtProgbits -> 1,
+    #shtStrtab -> 3,
+    #textAlign -> 16,
+    #certAlign -> 8,
+    #nameText -> 1,
+    #nameShstrtab -> 7,
+    #nameCert -> 17,
+};
+
+/// 5-byte `.zed.cert` magic `"ZCERT"`.
+ZCERT_MAGIC = [90, 67, 69, 82, 84];
+
+/// 7-byte ELF64 little-endian identification header prefix.
+ELF_IDENT = [127, 69, 76, 70, 2, 1, 1];
+
+/// ASCII bytes for the `".text"` section name.
+SEC_TEXT_NAME = [46, 116, 101, 120, 116];
+
+/// One weighted inequality row `a0*x0 + a1*x1 + a2*x2 + a3*x3 <= rhs` with non-negative multiplier `lambda`.
+struct PbRow { a0: int, a1: int, a2: int, a3: int, rhs: int, lambda: int }
+
+/// Zero-search Chvatal-Gomory cutting-plane Presburger certificate over 4 variables.
+struct PbCert {
+    rows: [PbRow],
+    target_a0: int,
+    target_a1: int,
+    target_a2: int,
+    target_a3: int,
+    target_rhs: int,
+    divisor: int,
+}
+
+/// Complete untrusted input bundle for end-to-end post-link self-certification.
+struct SelfCertInput {
+    isa: int,
+    text_bytes: [int],
+    hints: MopHints,
+    pb_certs: [PbCert],
+    entry_secret: int,
+    strict_ct: bool,
+    kernel_mask: int,
+}
+
+/// Verified self-certification output containing summary digests, `.zed.cert` bytes, and certified ELF64.
+struct SelfCertOut {
+    isa: int,
+    text_digest: int,
+    text_len: int,
+    mop_count: int,
+    accesses: int,
+    edges: int,
+    secret_selects: int,
+    pb_count: int,
+    cert_bytes: [int],
+    elf_bytes: [int],
+}
+
+/// Fail-closed error union across ELF parsing, ISA decoding, memory/Perceus/CT checking, and Presburger
+/// certs.
+type SelfCertErr = #elfError
+    | #badIsa
+    | #decodeError
+    | #boundsFault
+    | #uafFault
+    | #alignFault
+    | #cfgError
+    | #hintMismatch
+    | #hintError
+    | #ctViolation
+    | #pbInvalidDivisor
+    | #pbNegMult
+    | #pbOverflow
+    | #pbResidual;
+
+/// Reads a single byte at [off] from [bs], returning `0` on out-of-bounds.
+local sc_u8(bs: [int], off: int) -> int = bs[off] else #outOfBounds -> @sentinel 0;
+
+/// Reads a 16-bit little-endian unsigned integer from [bs] at [off].
+local sc_u16_le(bs: [int], off: int) -> int = sc_u8(bs, off) + shl(sc_u8(bs, off + 1), LE_SHIFT[#b1]);
+
+/// Reads a 32-bit little-endian unsigned integer from [bs] at [off].
+local sc_u32_le(bs: [int], off: int) -> int = sc_u8(bs, off)
+    + shl(sc_u8(bs, off + 1), LE_SHIFT[#b1])
+    + shl(sc_u8(bs, off + 2), LE_SHIFT[#b2])
+    + shl(sc_u8(bs, off + 3), LE_SHIFT[#b3]);
+
+/// Reads a 64-bit little-endian unsigned integer (low 48 bits safe) from [bs] at [off].
+local sc_u64_le(bs: [int], off: int) -> int = sc_u32_le(bs, off)
+    + shl(sc_u32_le(bs, off + 4), SC_WIRE[#u32Bits]);
+
+/// Appends a 16-bit little-endian unsigned integer to [out].
+local sc_push_u16(out: [int], v: int) -> [int] {
+    base = INT_SPEC[#byteMod];
+    out.push(v mod base).push(v div base mod base)
+}
+
+/// Appends a 32-bit little-endian unsigned integer to [out].
+local sc_push_u32(out: [int], v: int) -> [int] {
+    base = INT_SPEC[#byteMod];
+    b0 = v mod base;
+    q1 = v div base;
+    b1 = q1 mod base;
+    q2 = q1 div base;
+    b2 = q2 mod base;
+    b3 = q2 div base mod base;
+    out.push(b0).push(b1).push(b2).push(b3)
+}
+
+/// Appends a 64-bit little-endian unsigned integer to [out].
+local sc_push_u64(out: [int], v: int) -> [int] = sc_push_u32(
+    sc_push_u32(out, v mod INT_SPEC[#u32Mod]),
+    v div INT_SPEC[#u32Mod] mod INT_SPEC[#u32Mod],
+);
+
+/// Appends a sequence of 32-bit little-endian unsigned integers to [dst].
+local sc_push_u32s(dst: [int], vs: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < vs.len;
+    out' = sc_push_u32(out, vs[i]);
+}.out;
+
+/// Appends a sequence of biased signed 32-bit wire integers (`v + 2^30`) to [dst].
+local sc_push_s32s(dst: [int], vs: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < vs.len;
+    out' = sc_push_u32(out, vs[i] + SC_WIRE[#signedBias]);
+}.out;
+
+/// Appends all bytes of [src] onto [dst].
+local sc_append_bytes(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out*.push(sc_u8(src, i));
+}.out;
+
+/// Slices [len] bytes starting at [off] from [bs].
+local sc_slice(bs: [int], off: int, len: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < len;
+    out*.push(sc_u8(bs, off + i));
+}.out;
+
+/// Returns `true` iff the NUL-terminated string at `str_off + name_idx` in [elf] equals `SEC_TEXT_NAME`.
+local sc_is_text_name(elf: [int], str_off: int, str_size: int, name_idx: int) -> bool {
+    if name_idx < 0 || name_idx + SEC_TEXT_NAME.len >= str_size { false } else {
+        matched = loop i {
+            initial .ok = true;
+            while i < SEC_TEXT_NAME.len && ok;
+            ok' = sc_u8(elf, str_off + name_idx + i) == sc_u8(SEC_TEXT_NAME, i);
+        }.ok;
+        matched && sc_u8(elf, str_off + name_idx + SEC_TEXT_NAME.len) == 0
+    }
+}
+
+/// Extracts the `.text` section bytes from a linked ELF64 little-endian image.
+sc_extract_elf_text(elf: [int]) -> [int] | #elfError {
+    if elf.len < SC_ELF[#ehdrSize] { #elfError } else {
+        hdr_ok = loop i {
+            initial .ok = true;
+            while i < ELF_IDENT.len && ok;
+            ok' = sc_u8(elf, i) == sc_u8(ELF_IDENT, i);
+        }.ok;
+        shoff = sc_u64_le(elf, SC_ELF[#offShoff]);
+        shent = sc_u16_le(elf, SC_ELF[#offShent]);
+        shnum = sc_u16_le(elf, SC_ELF[#offShnum]);
+        shstr = sc_u16_le(elf, SC_ELF[#offShstr]);
+        if !hdr_ok
+            || shent != SC_ELF[#shdrSize]
+            || shnum < 2
+            || shstr >= shnum
+            || shoff < SC_ELF[#ehdrSize]
+            || shoff + shnum * shent > elf.len { #elfError } else {
+            str_hdr = shoff + shstr * shent;
+            str_off = sc_u64_le(elf, str_hdr + SC_ELF[#shOffOffset]);
+            str_sz = sc_u64_le(elf, str_hdr + SC_ELF[#shOffSize]);
+            if str_off < 0 || str_sz <= 0 || str_off + str_sz > elf.len { #elfError } else {
+                found = loop i {
+                    initial .t_off = -1;
+                    initial .t_sz = 0;
+                    while i < shnum && t_off < 0;
+                    hdr = shoff + i * shent;
+                    nm = sc_u32_le(elf, hdr);
+                    ty = sc_u32_le(elf, hdr + SC_ELF[#shOffType]);
+                    if ty == SC_ELF[#shtProgbits] && sc_is_text_name(elf, str_off, str_sz, nm) {
+                        t_off' = sc_u64_le(elf, hdr + SC_ELF[#shOffOffset]);
+                        t_sz' = sc_u64_le(elf, hdr + SC_ELF[#shOffSize]);
+                    };
+                };
+                if found.t_off < 0 || found.t_sz <= 0 || found.t_off + found.t_sz > elf.len {
+                    #elfError
+                } else { sc_slice(elf, found.t_off, found.t_sz) }
+            }
+        }
+    }
+}
+
+/// Packs little-endian `.text` bytes into 32-bit AArch64 instruction words, failing closed on bad length.
+sc_bytes_to_u32_words(bs: [int]) -> [int] | #decodeError {
+    w_bytes = SC_WIRE[#u32Bytes];
+    if bs.len <= 0 || bs.len mod w_bytes != 0 { #decodeError } else {
+        n = bs.len div w_bytes;
+        loop i {
+            initial .out: [int] = [];
+            while i < n;
+            out*.push(sc_u32_le(bs, i * w_bytes));
+        }.out
+    }
+}
+
+/// Floor division `floor(num / den)` for positive [den].
+local sc_floor_div(num: int, den: int[1..]) -> int = if num >= 0 { num div den } else {
+    q = (0 - num) div den;
+    r = (0 - num) mod den;
+    if r == 0 then 0 - q else 0 - q - 1
+};
+
+/// Checks one Presburger certificate (`sum lambda_i * row_i`, dividing by `divisor` with floor-RHS rounding).
+sc_verify_pb_cert(cert: PbCert) -> #ok | #pbInvalidDivisor | #pbNegMult | #pbOverflow | #pbResidual {
+    d = cert.divisor;
+    if d <= 0 || d > SC_WIRE[#pbMaxDiv] || cert.rows.len == 0 || cert.rows.len > SC_WIRE[#pbRowsMax] {
+        #pbInvalidDivisor
+    } else {
+        lim = SC_WIRE[#pbMaxCoeff];
+        st = loop i {
+            initial .s0 = 0;
+            initial .s1 = 0;
+            initial .s2 = 0;
+            initial .s3 = 0;
+            initial .srhs = 0;
+            initial .bad_neg = false;
+            initial .bad_ovf = false;
+            while i < cert.rows.len && !bad_neg && !bad_ovf;
+            r = cert.rows[i];
+            if r.lambda < 0 {
+                bad_neg' = true;
+            } else if r.a0 > lim
+                || r.a0 < 0 - lim
+                || r.a1 > lim
+                || r.a1 < 0 - lim
+                || r.a2 > lim
+                || r.a2 < 0 - lim
+                || r.a3 > lim
+                || r.a3 < 0 - lim
+                || r.rhs > lim
+                || r.rhs < 0 - lim
+                || r.lambda > lim {
+                bad_ovf' = true;
+            } else {
+                s0' = s0 + r.lambda * r.a0;
+                s1' = s1 + r.lambda * r.a1;
+                s2' = s2 + r.lambda * r.a2;
+                s3' = s3 + r.lambda * r.a3;
+                srhs' = srhs + r.lambda * r.rhs;
+            };
+        };
+        if st.bad_neg { #pbNegMult } else if st.bad_ovf { #pbOverflow } else {
+            eq_ok = st.s0 == d * cert.target_a0
+                && st.s1 == d * cert.target_a1
+                && st.s2 == d * cert.target_a2
+                && st.s3 == d * cert.target_a3;
+            if eq_ok && sc_floor_div(st.srhs, d) <= cert.target_rhs then #ok else #pbResidual
+        }
+    }
+}
+
+/// Computes the deterministic `.text` FNV digest matching `zed/tooling/zed_cert_verify/cert_format.zed`.
+sc_text_digest(bytes: [int], off: int, len: int) -> int = loop i {
+    initial .acc = SC_WIRE[#fnvInit] mod SC_WIRE[#fnvMod];
+    while i < len;
+    b = sc_u8(bytes, off + i);
+    acc' = ((acc + b + 1) * SC_WIRE[#fnvPrime] + i) mod SC_WIRE[#fnvMod];
+}.acc;
+
+/// Appends one [PbCert] in `.zed.cert` v1 binary wire format onto [dst].
+local sc_encode_pb(dst: [int], c: PbCert) -> [int] {
+    h = sc_push_s32s(
+        sc_push_u32(dst, c.rows.len),
+        [c.target_a0, c.target_a1, c.target_a2, c.target_a3, c.target_rhs, c.divisor],
+    );
+    c.rows.foldl(h, (out: [int], r: PbRow) -> sc_push_s32s(out, [r.a0, r.a1, r.a2, r.a3, r.rhs, r.lambda]))
+}
+
+/// Appends one `EdgeFact` hint (from [PtrFact]) in `.zed.cert` v1 wire format onto [dst].
+local sc_encode_ef(dst: [int], f: PtrFact) -> [int] {
+    m_wire = if f.md <= 0 then 1 else f.md;
+    r_wire = if f.md <= 0 then 0 else f.res;
+    sc_push_s32s(dst, [f.pc, f.reg, f.lo, f.hi, m_wire, r_wire])
+}
+
+/// Appends one `MOpStep` record in `.zed.cert` v1 wire format onto [dst].
+local sc_encode_mop(dst: [int], pc: int, m: MOp, sec_init: int) -> [int] {
+    op_code = match MOP_KIND.inv[m.kind] {
+        #setReg -> SC_WIRE[#opSetReg],
+        #ite -> SC_WIRE[#opIte],
+        #flags -> SC_WIRE[#opFlags],
+        (#load | #store | #branch | #guard | #unmodeled | #sys | #outOfBounds) -> 0,
+    };
+    opaq = if m.kind == MOP_KIND[#unmodeled] then 1 else 0;
+    sc_push_s32s(dst, [m.kind, pc, m.dst, m.src1, m.src2, m.imm, op_code, opaq, opaq, sec_init])
+}
+
+/// Serializes the complete `.zed.cert` v1 wire certificate matching `zed/tooling/zed_cert_verify/`.
+sc_encode_zed_cert(inp: SelfCertInput, digest: int, mops: [MOp]) -> [int] {
+    flags = if inp.strict_ct then SC_WIRE[#flagCryptosafe] else 0;
+    h0 = sc_append_bytes([], ZCERT_MAGIC).push(SC_WIRE[#version]).push(inp.isa).push(flags);
+    h1 = sc_push_u64(sc_push_u64(h0, digest), inp.text_bytes.len);
+    hdr = sc_push_u32s(h1, [inp.pb_certs.len, inp.hints.facts.len, mops.len, 1, inp.kernel_mask, 0, 0, 0]);
+    b_pb = inp.pb_certs.foldl(hdr, sc_encode_pb);
+    b_ef = inp.hints.facts.foldl(b_pb, sc_encode_ef);
+    b_mop = loop i {
+        initial .out = b_ef;
+        while i < mops.len;
+        out' = sc_encode_mop(out, i, mops[i], if i == 0 then inp.entry_secret else 0);
+    }.out;
+    rel_dig = if digest <= 0 then 1 else digest mod SC_WIRE[#relDigestMod] + 1;
+    sc_push_s32s(b_mop, [0, 0, mops.len, 1, 1, rel_dig, rel_dig, 1])
+}
+
+/// Appends one 64-byte ELF64 section header onto [dst].
+local sc_shdr(dst: [int], name: int, ty: int, off: int, sz: int, align: int) -> [int] {
+    a = sc_push_u64(sc_push_u64(sc_push_u64(sc_push_u64(sc_push_u32s(dst, [name, ty]), 0), 0), off), sz);
+    sc_push_u64(sc_push_u64(sc_push_u32s(a, [0, 0]), align), 0)
+}
+
+/// Builds a well-formed ELF64 image carrying `.text` and (when non-empty) `.zed.cert`, compatible with
+/// `zed/tooling/zed_cert_verify/elf_reader.zed`.
+sc_build_certified_elf64(isa: int, text_bytes: [int], cert_bytes: [int]) -> [int] {
+    has_cert = cert_bytes.len > 0;
+    shnum = if has_cert then 4 else 3;
+    em = if isa == SC_ISA[#aarch64] then SC_ELF[#emA64] else SC_ELF[#emX64];
+    shstrtab = sc_append_bytes(
+        [0, 46, 116, 101, 120, 116, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98],
+        [0, 46, 122, 101, 100, 46, 99, 101, 114, 116, 0],
+    );
+    text_off = SC_ELF[#ehdrSize];
+    cert_off = text_off + text_bytes.len;
+    str_off = cert_off + cert_bytes.len;
+    shoff = str_off + shstrtab.len;
+    e1 = sc_append_bytes(ELF_IDENT, [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    e2 = sc_push_u32(sc_push_u16(sc_push_u16(e1, SC_ELF[#etExec]), em), 1);
+    e3 = sc_push_u64(sc_push_u64(sc_push_u64(e2, 0), 0), shoff);
+    e4 = sc_push_u16(sc_push_u16(sc_push_u32(e3, 0), SC_ELF[#ehdrSize]), 0);
+    e5 = sc_push_u16(sc_push_u16(sc_push_u16(sc_push_u16(e4, 0), SC_ELF[#shdrSize]), shnum), shnum - 1);
+    body = sc_append_bytes(sc_append_bytes(sc_append_bytes(e5, text_bytes), cert_bytes), shstrtab);
+    s0 = sc_shdr(body, 0, 0, 0, 0, 0);
+    s1 = sc_shdr(s0, SC_ELF[#nameText], SC_ELF[#shtProgbits], text_off, text_bytes.len, SC_ELF[#textAlign]);
+    s2 = if has_cert {
+        sc_shdr(s1, SC_ELF[#nameCert], SC_ELF[#shtProgbits], cert_off, cert_bytes.len, SC_ELF[#certAlign])
+    } else { s1 };
+    sc_shdr(s2, SC_ELF[#nameShstrtab], SC_ELF[#shtStrtab], str_off, shstrtab.len, 1)
+}
+
+/// Decodes raw `.text` bytes for [isa] into a flat `MOp` program.
+local sc_decode_isa(isa: int, text_bytes: [int]) -> [MOp] | #badIsa | #decodeError = match SC_ISA.inv[isa] {
+    #x86_64 -> if text_bytes.len <= 0 then #decodeError else cert_lower_x64(text_bytes),
+    #aarch64 -> match sc_bytes_to_u32_words(text_bytes) {
+        #decodeError -> #decodeError,
+        ws -> cert_lower_a64(ws),
+    },
+    (#riscv64 | #outOfBounds) -> #badIsa,
+};
+
+/// Runs the complete end-to-end self-certifying verification pipeline on [inp], returning a certified ELF64 +
+/// `.zed.cert` artifact or a fail-closed error atom.
+sc_certify_text(inp: SelfCertInput) -> #ok(SelfCertOut) | SelfCertErr {
+    match sc_decode_isa(inp.isa, inp.text_bytes) {
+        #badIsa -> #badIsa,
+        #decodeError -> #decodeError,
+        mops -> match mop_check(mops, inp.hints) {
+            #boundsFault -> #boundsFault,
+            #uafFault -> #uafFault,
+            #alignFault -> #alignFault,
+            #cfgError -> #cfgError,
+            #hintMismatch -> #hintMismatch,
+            #hintError -> #hintError,
+            chk -> match ct_check(mops, ct_infer_hints(mops, inp.entry_secret), inp.entry_secret) {
+                #ctViolation -> #ctViolation,
+                #cfgError -> #cfgError,
+                #hintMismatch -> #hintMismatch,
+                #hintError -> #hintError,
+                ctr -> {
+                    pb_err = loop i {
+                        initial .err: #ok | #pbInvalidDivisor | #pbNegMult | #pbOverflow | #pbResidual = #ok;
+                        while i < inp.pb_certs.len && err == #ok;
+                        err' = sc_verify_pb_cert(inp.pb_certs[i]);
+                    }.err;
+                    match pb_err {
+                        #pbInvalidDivisor -> #pbInvalidDivisor,
+                        #pbNegMult -> #pbNegMult,
+                        #pbOverflow -> #pbOverflow,
+                        #pbResidual -> #pbResidual,
+                        #ok -> {
+                            dig = sc_text_digest(inp.text_bytes, 0, inp.text_bytes.len);
+                            cb = sc_encode_zed_cert(inp, dig, mops);
+                            #ok(
+                                SelfCertOut(
+                                    isa: inp.isa,
+                                    text_digest: dig,
+                                    text_len: inp.text_bytes.len,
+                                    mop_count: mops.len,
+                                    accesses: chk.accesses,
+                                    edges: chk.edges,
+                                    secret_selects: ctr.secret_selects,
+                                    pb_count: inp.pb_certs.len,
+                                    cert_bytes: cb,
+                                    elf_bytes: sc_build_certified_elf64(inp.isa, inp.text_bytes, cb),
+                                ),
+                            )
+                        },
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Extracts `.text` from a linked ELF64 image and runs [sc_certify_text] end-to-end.
+sc_certify_linked_elf(
+    isa: int,
+    linked_elf: [int],
+    hints: MopHints,
+    pb_certs: [PbCert],
+    entry_secret: int,
+    strict_ct: bool,
+    kernel_mask: int,
+) -> #ok(SelfCertOut) | SelfCertErr = match sc_extract_elf_text(linked_elf) {
+    #elfError -> #elfError,
+    text_bytes -> sc_certify_text(
+        SelfCertInput(isa:, text_bytes:, hints:, pb_certs:, entry_secret:, strict_ct:, kernel_mask:),
+    ),
+};

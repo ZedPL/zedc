@@ -1,0 +1,418 @@
+//! Fail-closed structural validation, linear `#secret` taint propagation, and `@cryptosafe`
+//! DOIT/cache/branch-oblivious enforcement for `IrFunc` in `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Validates block layout, SSA value references, phi edge types, tail-call
+//! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{
+    IR,
+    IrFunc,
+    TY,
+    ir_is_call,
+    ir_is_term,
+    ir_op_valid,
+    ir_produces_val,
+    ir_uses_a0,
+    ir_uses_a1,
+    ir_uses_a2,
+    ir_uses_call_args,
+};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
+import isa_tiers.{FEAT, isa_has_features};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{REGBITS};
+
+/// Sentinel and `#secret` taint bit constants for IR validation.
+local VAL_K = { #none -> -1, #taint_off -> 0, #taint_on -> 1, #node_stride -> 2 };
+
+/// Computes exact `O(N)` block ownership array `vreg_block[i] = b` for every instruction `i`.
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc`.
+///
+/// ## Returns
+/// Array mapping instruction index to block index, or `#invalidIr` if block ranges are malformed.
+ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    if nb <= 0 || n <= 0 || fn.block_start.len != nb || fn.block_len.len != nb { #invalidIr } else {
+        st = loop b {
+            initial .cur = 0;
+            initial .ok = true;
+            initial .vblk = fill_ints(n, 0);
+            while b < nb && ok;
+            bs = gi(fn.block_start, b, VAL_K[#none]);
+            bl = gi(fn.block_len, b, VAL_K[#none]);
+            if bs != cur || bl <= 0 || bs + bl > n {
+                ok' = false;
+            } else {
+                inner = loop k {
+                    initial .vm = vblk;
+                    initial .iok = true;
+                    initial .seen_non_param = false;
+                    while k < bl && iok;
+                    idx = bs + k;
+                    op = gi(fn.ops, idx, VAL_K[#none]);
+                    is_last = k + 1 == bl;
+                    is_param = op == IR[#param] || op == IR[#block_param];
+                    bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
+                    if !ir_op_valid(op)
+                        || bad_t
+                        || op == IR[#param] && b != 0
+                        || op == IR[#block_param] && b == 0
+                        || is_param && seen_non_param {
+                        iok' = false;
+                    } else {
+                        vm' = si(vm, idx, b);
+                        if !is_param {
+                            seen_non_param' = true;
+                        };
+                    };
+                };
+                vblk' = inner.vm;
+                if inner.iok {
+                    cur' = bs + bl;
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+        if st.ok && st.cur == n then st.vblk else #invalidIr
+    }
+}
+
+/// Returns `true` iff SSA value [u] dominates and precedes its use at instruction [cur_i].
+local dom_use_ok(dom: DomTree, vblk: [int], u: int, cur_i: int) -> bool {
+    ub = gi(vblk, u, VAL_K[#none]);
+    ib = gi(vblk, cur_i, VAL_K[#none]);
+    u >= 0 && u < cur_i && ub >= 0 && ib >= 0 && (ub == ib || ir_dom_dominates(dom, ub, ib))
+}
+
+/// Validates a `call_args[start .. start + len]` slice, SSA dominance, and tail-call register limits.
+local ir_check_call_slice(
+    fn: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    cur_i: int,
+    start: int,
+    len: int,
+    is_tail: bool,
+) -> bool {
+    n = fn.ops.len;
+    if start < 0 || len < 0 || start + len > fn.call_args.len { false } else {
+        cs = loop k {
+            initial .ok = true;
+            initial .gprs = 0;
+            initial .xmms = 0;
+            while k < len && ok;
+            av = gi(fn.call_args, start + k, VAL_K[#none]);
+            bad = av < 0
+                || av >= n
+                || !dom_use_ok(dom, vblk, av, cur_i)
+                || !ir_produces_val(gi(fn.ops, av, VAL_K[#none]));
+            is_f64 = !bad && gi(fn.types, av, TY[#i64]) == TY[#f64];
+            if bad {
+                ok' = false;
+            };
+            xmms' = xmms + (if is_f64 then 1 else 0);
+            gprs' = gprs + (if !bad && !is_f64 then 1 else 0);
+        };
+        cs.ok && (!is_tail || cs.gprs <= ABI[#sysv_gpr_arg_max] && cs.xmms <= ABI[#sysv_xmm_arg_max])
+    }
+}
+
+/// Counts `IR_BLOCK_PARAM` instructions per basic block in exact `O(N)` time.
+local ir_count_block_params(fn: IrFunc) -> [int] {
+    nb = fn.num_blocks;
+    loop b {
+        initial .out: [int] = [];
+        while b < nb;
+        bs = gi(fn.block_start, b, 0);
+        bl = gi(fn.block_len, b, 0);
+        cnt = loop k {
+            initial .c = 0;
+            while k < bl;
+            if gi(fn.ops, bs + k, VAL_K[#none]) == IR[#block_param] {
+                c' = c + 1;
+            };
+        }.c;
+        out*.push(cnt);
+    }.out
+}
+
+/// Validates `IR_JMP` target block [tgt] and exact-arity distinct phi slice `[start .. start + len)`.
+local ir_check_jmp_slice(
+    fn: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    bp_cnt: [int],
+    jmp_idx: int,
+    tgt: int,
+    start: int,
+    len: int,
+) -> bool {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    if tgt < 0
+        || tgt >= nb
+        || start < 0
+        || len < 0
+        || len != gi(bp_cnt, tgt, VAL_K[#none])
+        || start + len > fn.phi_dsts.len
+        || start + len > fn.phi_srcs.len { false } else {
+        loop k {
+            initial .ok = true;
+            initial .seen: Map(int, int) = Map();
+            while k < len && ok;
+            dv = gi(fn.phi_dsts, start + k, VAL_K[#none]);
+            sv = gi(fn.phi_srcs, start + k, VAL_K[#none]);
+            d_ok = dv >= 0
+                && dv < n
+                && gi(fn.ops, dv, VAL_K[#none]) == IR[#block_param]
+                && gi(vblk, dv, VAL_K[#none]) == tgt;
+            s_ok = dom_use_ok(dom, vblk, sv, jmp_idx) && ir_produces_val(gi(fn.ops, sv, VAL_K[#none]));
+            ty_ok = (gi(fn.types, dv, 0) == TY[#f64]) == (gi(fn.types, sv, 0) == TY[#f64]);
+            dup = seen.contains(dv);
+            if !d_ok || !s_ok || !ty_ok || dup {
+                ok' = false;
+            } else {
+                seen*.set(dv, VAL_K[#taint_on]);
+            };
+        }.ok
+    }
+}
+
+/// Validates operands, SSA dominance, GPR/XMM type classes, call slices, phi edges, and ISA gates.
+local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) -> bool {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        op = gi(fn.ops, i, VAL_K[#none]);
+        ty = gi(fn.types, i, VAL_K[#none]);
+        u0 = gi(fn.a0, i, VAL_K[#none]);
+        u1 = gi(fn.a1, i, VAL_K[#none]);
+        u2 = gi(fn.a2, i, VAL_K[#none]);
+        im = gi(fn.imm, i, 0);
+        s = gi(fn.secret, i, VAL_K[#none]);
+        bad_ty = ty < TY[#i64] || ty > TY[#word_ptr] || s != VAL_K[#taint_off] && s != VAL_K[#taint_on];
+        bad_a0 = ir_uses_a0(op) && (u0 < 0 || u0 >= n || !ir_produces_val(gi(fn.ops, u0, VAL_K[#none])));
+        bad_a1 = ir_uses_a1(op) && (u1 < 0 || u1 >= n || !ir_produces_val(gi(fn.ops, u1, VAL_K[#none])));
+        bad_a2 = ir_uses_a2(op) && (u2 < 0 || u2 >= n || !ir_produces_val(gi(fn.ops, u2, VAL_K[#none])));
+        bad_ord = ir_uses_a0(op) && !dom_use_ok(dom, vblk, u0, i)
+            || ir_uses_a1(op) && !dom_use_ok(dom, vblk, u1, i)
+            || ir_uses_a2(op) && !dom_use_ok(dom, vblk, u2, i);
+        bad_cls = !bad_ty && !bad_a0 && !bad_a1 && !bad_a2 && !ir_op_types_ok(fn, i);
+        bad_wh = op == IR[#word_hi] && (u0 != i - 1 || gi(fn.ops, u0, VAL_K[#none]) != IR[#call_word]);
+        bad_cc = (op == IR[#cmp] || op == IR[#fcmp]) && (u2 < 0 || u2 > REGBITS[#cc_max]);
+        bad_disp = (op == IR[#load_i64] || op == IR[#store_i64]) && !fits_i32(im);
+        bad_feat = op == IR[#popcnt] && !isa_has_features(fn.host_features, FEAT[#popcnt])
+            || op == IR[#lzcnt] && !isa_has_features(fn.host_features, FEAT[#lzcnt])
+            || op == IR[#tzcnt] && !isa_has_features(fn.host_features, FEAT[#bmi1]);
+        bad_br = op == IR[#br_if]
+            && (u1 < 0
+                || u1 >= nb
+                || u2 < 0
+                || u2 >= nb
+                || gi(bp_cnt, u1, VAL_K[#none]) != 0
+                || gi(bp_cnt, u2, VAL_K[#none]) != 0);
+        is_tail = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+        bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, vblk, dom, i, u1, u2, is_tail);
+        bad_jmp = op == IR[#jmp] && !ir_check_jmp_slice(fn, vblk, dom, bp_cnt, i, u0, u1, u2);
+        if bad_ty
+            || bad_a0
+            || bad_a1
+            || bad_a2
+            || bad_ord
+            || bad_cls
+            || bad_wh
+            || bad_cc
+            || bad_disp
+            || bad_feat
+            || bad_br
+            || bad_ca
+            || bad_jmp {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Collects `#secret` def-use and CFG memory-state (`n + i`) taint edges `src -> dst` for [fn].
+local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    res = loop i {
+        initial .es: [int] = [];
+        initial .ed: [int] = [];
+        while i < n;
+        op = gi(fn.ops, i, 0);
+        pv = ir_produces_val(op);
+        s0 = pv && ir_uses_a0(op);
+        s1 = pv && ir_uses_a1(op);
+        s2 = pv && ir_uses_a2(op);
+        e0 = if s0 then es.push(gi(fn.a0, i, 0)) else es;
+        d0 = if s0 then ed.push(i) else ed;
+        e1 = if s1 then e0.push(gi(fn.a1, i, 0)) else e0;
+        d1 = if s1 then d0.push(i) else d0;
+        e2 = if s2 then e1.push(gi(fn.a2, i, 0)) else e1;
+        d2 = if s2 then d1.push(i) else d1;
+        m_in = n + i;
+        m_nx = m_in + 1;
+        ft = !ir_is_term(op);
+        e3 = if ft then e2.push(m_in) else e2;
+        d3 = if ft then d2.push(m_nx) else d2;
+        b0_a = if op == IR[#br_if] then gi(fn.a1, i, VAL_K[#none]) else VAL_K[#none];
+        b0 = if op == IR[#jmp] then gi(fn.a0, i, VAL_K[#none]) else b0_a;
+        s_b0 = if b0 >= 0 && b0 < nb then gi(fn.block_start, b0, VAL_K[#none]) else VAL_K[#none];
+        e4 = if s_b0 >= 0 && s_b0 < n then e3.push(m_in) else e3;
+        d4 = if s_b0 >= 0 && s_b0 < n then d3.push(n + s_b0) else d3;
+        b1 = if op == IR[#br_if] then gi(fn.a2, i, VAL_K[#none]) else VAL_K[#none];
+        s_b1 = if b1 >= 0 && b1 < nb then gi(fn.block_start, b1, VAL_K[#none]) else VAL_K[#none];
+        e5 = if s_b1 >= 0 && s_b1 < n then e4.push(m_in) else e4;
+        d5 = if s_b1 >= 0 && s_b1 < n then d4.push(n + s_b1) else d4;
+        is_cm = ir_is_call(op);
+        rd_m = op == IR[#load_i64] || is_cm;
+        e6 = if rd_m then e5.push(m_in) else e5;
+        d6 = if rd_m then d5.push(i) else d5;
+        wr_m = op == IR[#store_i64] || is_cm;
+        w_src = if op == IR[#store_i64] then gi(fn.a1, i, 0) else i;
+        em = if wr_m then e6.push(w_src) else e6;
+        dm = if wr_m then d6.push(m_nx) else d6;
+        is_phi = op == IR[#jmp];
+        ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
+        base = gi(fn.a1, i, 0);
+        inner = loop k {
+            initial .xs = em;
+            initial .xd = dm;
+            while k < ln;
+            xs*.push(if is_phi then gi(fn.phi_srcs, base + k, 0) else gi(fn.call_args, base + k, 0));
+            xd*.push(if is_phi then gi(fn.phi_dsts, base + k, 0) else i);
+        };
+        es' = inner.xs;
+        ed' = inner.xd;
+    };
+    (res.es, res.ed)
+}
+
+/// Propagates `#secret` taint to a fixpoint in exact `O(N + E)` via a CSR def-use worklist (no pass cap),
+/// including CFG memory-state nodes `n + i` across stores, loads, and calls.
+///
+/// ## Params
+/// - [fn]: Validated `IrFunc`.
+///
+/// ## Returns
+/// Taint bit vector (`0` public, `1` `#secret`) of length `fn.ops.len`.
+ir_propagate_secret(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    num_nodes = n * VAL_K[#node_stride] + 1;
+    es, ed = ir_secret_edges(fn);
+    cnt = loop e {
+        initial .c = fill_ints(num_nodes + 1, 0);
+        while e < es.len;
+        sv = gi(es, e, VAL_K[#none]);
+        if sv >= 0 && sv < num_nodes {
+            c' = si(c, sv + 1, gi(c, sv + 1, 0) + 1);
+        };
+    }.c;
+    offs = loop v {
+        initial .o = cnt;
+        while v < num_nodes;
+        o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    }.o;
+    csr = loop e {
+        initial .t = fill_ints(es.len, VAL_K[#none]);
+        initial .cur = for i in 0..<offs.len { gi(offs, i, 0) };
+        while e < es.len;
+        sv = gi(es, e, VAL_K[#none]);
+        if sv >= 0 && sv < num_nodes {
+            pos = gi(cur, sv, 0);
+            t' = si(t, pos, gi(ed, e, VAL_K[#none]));
+            cur' = si(cur, sv, pos + 1);
+        };
+    }.t;
+    seeds = loop v {
+        initial .q: [int] = [];
+        while v < n;
+        if gi(fn.secret, v, 0) != 0 {
+            q*.push(v);
+        };
+    }.q;
+    full = loop {
+        initial .taint = fill_ints(num_nodes, 0);
+        initial q = seeds;
+        initial head = 0;
+        while head < q.len;
+        u = gi(q, head, 0);
+        head' = head + 1;
+        if gi(taint, u, VAL_K[#taint_on]) == 0 {
+            lo = gi(offs, u, 0);
+            hi = gi(offs, u + 1, lo);
+            pushed = loop k {
+                initial .qq = q;
+                while lo + k < hi;
+                w = gi(csr, lo + k, VAL_K[#none]);
+                if w >= 0 && w < num_nodes && gi(taint, w, VAL_K[#taint_on]) == 0 {
+                    qq*.push(w);
+                };
+            }.qq;
+            taint' = si(taint, u, VAL_K[#taint_on]);
+            q' = pushed;
+        };
+    }.taint;
+    full.slice(0, n)
+}
+
+/// Validates strict `@cryptosafe` DOIT & cache/branch-oblivious rules against propagated [taint].
+local ir_check_cryptosafe(fn: IrFunc, taint: [int]) -> bool {
+    n = fn.ops.len;
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        op = gi(fn.ops, i, 0);
+        t0 = ir_uses_a0(op) && gi(taint, gi(fn.a0, i, 0), 0) != 0;
+        t1 = ir_uses_a1(op) && gi(taint, gi(fn.a1, i, 0), 0) != 0;
+        t2 = ir_uses_a2(op) && gi(taint, gi(fn.a2, i, 0), 0) != 0;
+        bad_div = op == IR[#div] || op == IR[#mod];
+        bad_bit = op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt];
+        bad_sh = (op == IR[#shl] || op == IR[#sar] || op == IR[#shr]) && t1;
+        bad_br = op == IR[#br_if] && t0;
+        bad_mem = (op == IR[#load_i64] || op == IR[#store_i64] || op == IR[#rodata_lut_load]) && t0;
+        bad_fp = op >= IR[#fadd] && op <= IR[#fma] && (t0 || t1 || t2);
+        bad_ind = (op == IR[#call_indirect] || op == IR[#tail_call_indirect]) && t0;
+        if bad_div || bad_bit || bad_sh || bad_br || bad_mem || bad_fp || bad_ind {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Validates [fn] structure, operand types, ISA feature gates, and `@cryptosafe` security rules.
+///
+/// ## Params
+/// - [fn]: Candidate `IrFunc`.
+///
+/// ## Returns
+/// Propagated `#secret` taint vector on success, or `#invalidIr` / `#cryptoViolation` fail-closed.
+ir_validate(fn: IrFunc) -> [int] | #invalidIr | #cryptoViolation {
+    n = fn.ops.len;
+    lens_ok = fn.types.len == n
+        && fn.a0.len == n
+        && fn.a1.len == n
+        && fn.a2.len == n
+        && fn.imm.len == n
+        && fn.secret.len == n
+        && fn.phi_dsts.len == fn.phi_srcs.len;
+    if !lens_ok { #invalidIr } else {
+        match ir_build_block_map(fn) {
+            #invalidIr -> #invalidIr,
+            vblk -> match ir_build_dom_tree(fn) {
+                #invalidIr -> #invalidIr,
+                dom -> if !ir_check_operands(fn, vblk, dom, ir_count_block_params(fn)) { #invalidIr } else {
+                    taint = ir_propagate_secret(fn);
+                    if fn.cryptosafe && !ir_check_cryptosafe(fn, taint) then #cryptoViolation else taint
+                },
+            },
+        }
+    }
+}

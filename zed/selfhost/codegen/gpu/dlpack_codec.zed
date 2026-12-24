@@ -1,0 +1,428 @@
+//! DLPack v1.0 descriptor validation, stride/contiguity calculation, wire codec, and `O(1)` lookup.
+//!
+//! Mirrors: crates/zed-codegen/src/gpu/dlpack_codec.rs
+
+import codegen.gpu.dlpack.{
+    DLPACK_FLAG_IS_COPIED,
+    DLPACK_FLAG_READ_ONLY,
+    DLPACK_MAJOR_VERSION,
+    DLPACK_MAX_NDIM,
+    DLPACK_MINOR_VERSION,
+    DlDataType,
+    DlDataTypeCode,
+    DlDevice,
+    DlDeviceType,
+    DlManagedTensorDesc,
+    DlPackError,
+    DlTensorDesc,
+    dl_device_type_code,
+    dl_device_type_from_code,
+    dl_dtype_code,
+    dl_dtype_from_code,
+};
+import num.int.{I64_MAX};
+import rt.word_atoms.{u64_max};
+
+/// Scalar bit-width, lane-cap, and byte-rounding constants for DLPack dtype validation.
+local DL_BITS = {
+    #b4 -> 4,
+    #b6 -> 6,
+    #b8 -> 8,
+    #b16 -> 16,
+    #b32 -> 32,
+    #b64 -> 64,
+    #b128 -> 128,
+    #maxLanes -> 64,
+    #byteRoundUp -> 7,
+};
+
+/// Canonical 64-bit DLPack v1.0 wire header word count (`11`).
+local DL_WIRE_HDR_WORDS = 11;
+
+/// Canonical 64-bit DLPack v1.0 wire header field offsets (`0..=10`).
+local DL_WIRE = {
+    #offMajor -> 0,
+    #offMinor -> 1,
+    #offFlags -> 2,
+    #offDevType -> 3,
+    #offDevId -> 4,
+    #offDtypeCode -> 5,
+    #offDtypeBits -> 6,
+    #offDtypeLanes -> 7,
+    #offNdim -> 8,
+    #offByteOffset -> 9,
+    #offReqBytes -> 10,
+};
+
+/// Bitmasks and packing scales for the `O(1)` DLPack fast-path probe (`ExpectZero` constant-folded).
+local DL_PROBE = { #devMask -> 3, #dtypeMask -> 15, #devScale -> 100, #dtypeScale -> 10 };
+
+/// Validates a `DlDataType` against bit-width rules and target `DlDeviceType`.
+validate_dtype(device: DlDeviceType, dtype: DlDataType) -> #ok | #err(DlPackError) {
+    b = dtype.bits;
+    valid_bits = match dtype.code {
+        (#int | #uInt) -> b is int[1, 2, 4, 8, 16, 32, 64, 128],
+        #float -> b is int[16, 32, 64],
+        #opaqueHandle -> b == DL_BITS[#b64],
+        #bfloat -> b == DL_BITS[#b16],
+        #complex -> b is int[64, 128],
+        (#bool
+        | #float8E3m4
+        | #float8E4m3
+        | #float8E4m3b11fnuz
+        | #float8E4m3fn
+        | #float8E4m3fnuz
+        | #float8E5m2) -> b == DL_BITS[#b8],
+        #float4E2m1fn -> b == DL_BITS[#b4],
+        (#float6E2m3fn | #float6E3m2fn) -> b == DL_BITS[#b6],
+    };
+    if !valid_bits || dtype.lanes <= 0 || dtype.lanes > DL_BITS[#maxLanes] {
+        #err(#invalidDtype(dl_dtype_code(dtype.code), dtype.bits, dtype.lanes))
+    } else {
+        metal_f64 = device == #metal
+            && (dtype.code == #float && b == DL_BITS[#b64] || dtype.code == #complex && b == DL_BITS[#b128]);
+        gpu_i128 = (device == #vulkan || device == #metal)
+            && (dtype.code == #int || dtype.code == #uInt)
+            && b == DL_BITS[#b128];
+        if metal_f64 || gpu_i128 { #err(#unsupportedDeviceDtype(device, dtype)) } else { #ok }
+    }
+}
+
+/// Computes canonical C row-major element strides for [shape].
+c_contiguous_strides(shape: [int]) -> #ok([int]) | #err(DlPackError) {
+    neg = loop i {
+        initial .bad = shape.len > DLPACK_MAX_NDIM;
+        while i < shape.len && !bad;
+        if shape[i] < 0 {
+            bad' = true;
+        };
+    }.bad;
+    if neg { #err(#invalidShape) } else {
+        init: [int] = for _ in 0..<shape.len { 0 };
+        st = loop {
+            initial i = shape.len;
+            initial .strides: [int] = init;
+            initial .acc = 1;
+            initial .ovf = false;
+            while i > 0 && !ovf;
+            d = shape[i - 1];
+            if i - 1 < strides.len {
+                strides*.set(i - 1, acc);
+            };
+            fac = if d == 0 then 1 else d;
+            nxt = acc * fac;
+            if nxt > I64_MAX {
+                ovf' = true;
+            } else {
+                acc' = nxt;
+            };
+            i' = i - 1;
+        };
+        if st.ovf then #err(#overflow) else #ok(st.strides)
+    }
+}
+
+/// Returns `true` when `(shape, strides)` is C row-major contiguous.
+is_c_contiguous(shape: [int], strides: [int]) -> bool {
+    if shape.len != strides.len { false } else {
+        loop {
+            initial i = shape.len;
+            initial .expected = 1;
+            initial .ok = true;
+            while i > 0 && ok;
+            d = shape[i - 1];
+            s = strides[i - 1];
+            if d > 1 {
+                if s != expected || expected * d > I64_MAX {
+                    ok' = false;
+                } else {
+                    expected' = expected * d;
+                };
+            };
+            i' = i - 1;
+        }.ok
+    }
+}
+
+/// Returns `true` when `(shape, strides)` is Fortran column-major contiguous.
+is_f_contiguous(shape: [int], strides: [int]) -> bool {
+    if shape.len != strides.len { false } else {
+        loop idx {
+            initial .expected = 1;
+            initial .ok = true;
+            while idx < shape.len && ok;
+            d = shape[idx];
+            s = strides[idx];
+            if d > 1 {
+                if s != expected || expected * d > I64_MAX {
+                    ok' = false;
+                } else {
+                    expected' = expected * d;
+                };
+            };
+        }.ok
+    }
+}
+
+/// Computes `(required_bytes, total_elems)` checking `u64` overflow strictly.
+local compute_span_and_elems(item_bits: int, shape: [int], strides: [int], byte_offset: int) -> #ok(
+    (int, int),
+)
+    | #err(DlPackError) {
+    u64m = u64_max();
+    st = loop i {
+        initial .elems = 1;
+        initial .max_idx = 0;
+        initial .has_zero = false;
+        initial .ovf = false;
+        while i < shape.len && i < strides.len && !ovf;
+        d = shape[i];
+        s = strides[i];
+        if d == 0 {
+            has_zero' = true;
+            elems' = 0;
+        } else {
+            ne = elems * d;
+            delta = (d - 1) * s;
+            nm = max_idx + delta;
+            if ne > u64m || delta > u64m || nm > u64m {
+                ovf' = true;
+            } else {
+                elems' = ne;
+                max_idx' = nm;
+            };
+        };
+    };
+    if st.ovf { #err(#overflow) } else if st.has_zero { #ok((byte_offset, 0)) } else {
+        span_elems = if shape.len == 0 then 1 else st.max_idx + 1;
+        total_bits = span_elems * item_bits;
+        payload = (total_bits + DL_BITS[#byteRoundUp]) div DL_BITS[#b8];
+        req = byte_offset + payload;
+        if span_elems > u64m || total_bits > u64m || req > u64m { #err(#overflow) } else {
+            #ok((req, st.elems))
+        }
+    }
+}
+
+/// Validates and constructs a zero-copy `DlManagedTensorDesc` (`strides_in == []` infers C strides).
+build_dlpack_managed(
+    device: DlDevice,
+    dtype: DlDataType,
+    shape: [int],
+    strides_in: [int],
+    byte_offset: int,
+    backing_bytes: int,
+    flags: int,
+) -> #ok(DlManagedTensorDesc) | #err(DlPackError) {
+    if device.device_id < 0 { #err(#invalidDeviceId(device.device_id)) } else {
+        match validate_dtype(device.device_type, dtype) {
+            #err(e) -> #err(e),
+            #ok -> {
+                bad_shape = loop i {
+                    initial .b = shape.len > DLPACK_MAX_NDIM;
+                    while i < shape.len && !b;
+                    if shape[i] < 0 {
+                        b' = true;
+                    };
+                }.b;
+                if bad_shape { #err(#invalidShape) } else {
+                    strides_res = if strides_in.len == 0 {
+                        c_contiguous_strides(shape)
+                    } else if strides_in.len != shape.len { #err(#invalidStride) } else {
+                        bad_s = loop i {
+                            initial .b = false;
+                            while i < strides_in.len && !b;
+                            if strides_in[i] < 0 {
+                                b' = true;
+                            };
+                        }.b;
+                        if bad_s then #err(#invalidStride) else #ok(strides_in)
+                    };
+                    match strides_res {
+                        #err(e) -> #err(e),
+                        #ok(strides) -> finish_dlpack_managed(
+                            device,
+                            dtype,
+                            shape,
+                            strides,
+                            byte_offset,
+                            backing_bytes,
+                            flags,
+                        ),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Completes alignment, span, broadcast-alias, and contiguity validation for [build_dlpack_managed].
+local finish_dlpack_managed(
+    device: DlDevice,
+    dtype: DlDataType,
+    shape: [int],
+    strides: [int],
+    byte_offset: int,
+    backing_bytes: int,
+    flags: int,
+) -> #ok(DlManagedTensorDesc) | #err(DlPackError) {
+    item_bits = dtype.bits * dtype.lanes;
+    raw_align = item_bits div DL_BITS[#b8];
+    align = if raw_align < 1 then 1 else raw_align;
+    if byte_offset < 0 || byte_offset mod align != 0 { #err(#unalignedByteOffset(byte_offset, align)) } else {
+        match compute_span_and_elems(item_bits, shape, strides, byte_offset) {
+            #err(e) -> #err(e),
+            #ok((required_bytes, total_elems)) -> if backing_bytes < required_bytes {
+                #err(#bufferTooSmall(backing_bytes, required_bytes))
+            } else {
+                read_only = bitAnd(flags, DLPACK_FLAG_READ_ONLY) != 0;
+                copied = bitAnd(flags, DLPACK_FLAG_IS_COPIED) != 0;
+                aliased = loop i {
+                    initial .a = false;
+                    while i < shape.len && i < strides.len && !a;
+                    if shape[i] > 1 && strides[i] == 0 {
+                        a' = true;
+                    };
+                }.a;
+                if aliased && !read_only { #err(#mutableBroadcastAlias) } else {
+                    #ok(
+                        DlManagedTensorDesc(
+                            version_major: DLPACK_MAJOR_VERSION,
+                            version_minor: DLPACK_MINOR_VERSION,
+                            flags:,
+                            tensor: DlTensorDesc(
+                                device:,
+                                ndim: shape.len,
+                                dtype:,
+                                shape:,
+                                strides:,
+                                byte_offset:,
+                            ),
+                            is_c_contiguous: is_c_contiguous(shape, strides),
+                            is_f_contiguous: is_f_contiguous(shape, strides),
+                            is_zero_copy: !copied && (read_only || !aliased),
+                            required_bytes:,
+                            total_elems:,
+                        ),
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Encodes a `DlManagedTensorDesc` into canonical 64-bit DLPack v1.0 wire words (`11 + 2 * ndim`).
+encode_dlpack_words(mt: DlManagedTensorDesc) -> [int] {
+    t = mt.tensor;
+    hdr = [
+        mt.version_major,
+        mt.version_minor,
+        mt.flags,
+        dl_device_type_code(t.device.device_type),
+        t.device.device_id,
+        dl_dtype_code(t.dtype.code),
+        t.dtype.bits,
+        t.dtype.lanes,
+        t.ndim,
+        t.byte_offset,
+        mt.required_bytes,
+    ];
+    w1 = loop i {
+        initial .acc = hdr;
+        while i < t.shape.len;
+        acc*.push(t.shape[i]);
+    }.acc;
+    loop i {
+        initial .acc = w1;
+        while i < t.strides.len;
+        acc*.push(t.strides[i]);
+    }.acc
+}
+
+/// Reads wire header word [off] from [words] (`words.len >= DL_WIRE_HDR_WORDS`).
+local wire_hdr_word(words: [int], off: int) -> int {
+    idx = off;
+    if idx >= 0 && idx < words.len { words[idx] } else { -1 }
+}
+
+/// Decodes and re-verifies canonical DLPack wire [words] against [backing_bytes]; fails closed on tamper.
+verify_dlpack_words(words: [int], backing_bytes: int) -> #ok(int) | #err(DlPackError) {
+    if words.len < DL_WIRE_HDR_WORDS { #err(#invalidHeader) } else {
+        ndim = wire_hdr_word(words, DL_WIRE[#offNdim]);
+        if wire_hdr_word(words, DL_WIRE[#offMajor]) != DLPACK_MAJOR_VERSION
+            || wire_hdr_word(words, DL_WIRE[#offMinor]) != DLPACK_MINOR_VERSION
+            || ndim < 0
+            || ndim > DLPACK_MAX_NDIM
+            || words.len != DL_WIRE_HDR_WORDS + 2 * ndim { #err(#invalidHeader) } else {
+            match dl_device_type_from_code(wire_hdr_word(words, DL_WIRE[#offDevType])) {
+                #err(e) -> #err(e),
+                #ok(dt_dev) -> match dl_dtype_from_code(wire_hdr_word(words, DL_WIRE[#offDtypeCode])) {
+                    #err(e) -> #err(e),
+                    #ok(dcode) -> {
+                        shape = loop i {
+                            initial .acc: [int] = [];
+                            while i < ndim;
+                            idx = DL_WIRE_HDR_WORDS + i;
+                            if idx >= 0 && idx < words.len {
+                                acc*.push(words[idx]);
+                            };
+                        }.acc;
+                        strides = loop i {
+                            initial .acc: [int] = [];
+                            while i < ndim;
+                            idx = DL_WIRE_HDR_WORDS + ndim + i;
+                            if idx >= 0 && idx < words.len {
+                                acc*.push(words[idx]);
+                            };
+                        }.acc;
+                        dev = DlDevice(
+                            device_type: dt_dev,
+                            device_id: wire_hdr_word(words, DL_WIRE[#offDevId]),
+                        );
+                        dtype = DlDataType(
+                            code: dcode,
+                            bits: wire_hdr_word(words, DL_WIRE[#offDtypeBits]),
+                            lanes: wire_hdr_word(words, DL_WIRE[#offDtypeLanes]),
+                        );
+                        match build_dlpack_managed(
+                            dev,
+                            dtype,
+                            shape,
+                            strides,
+                            wire_hdr_word(words, DL_WIRE[#offByteOffset]),
+                            backing_bytes,
+                            wire_hdr_word(words, DL_WIRE[#offFlags]),
+                        ) {
+                            #err(e) -> #err(e),
+                            #ok(built) -> if built.required_bytes
+                                != wire_hdr_word(words, DL_WIRE[#offReqBytes]) { #err(#invalidHeader) } else {
+                                #ok(built.required_bytes)
+                            },
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Zero-allocation `O(1)` DLPack device + dtype descriptor lookup (`ExpectZero` PMU fast path).
+lookup_dlpack_descriptor_o1(seed: int) -> int {
+    d_idx = bitAnd(seed, DL_PROBE[#devMask]);
+    dev_code = match d_idx {
+        0 -> dl_device_type_code(#cpu),
+        1 -> dl_device_type_code(#cuda),
+        2 -> dl_device_type_code(#vulkan),
+        3 -> dl_device_type_code(#rocm),
+    };
+    code_raw = bitAnd(seed, DL_PROBE[#dtypeMask]);
+    bits = match code_raw {
+        (0..=2) -> DL_BITS[#b32],
+        (3 | 5) -> DL_BITS[#b64],
+        4 -> DL_BITS[#b16],
+        (6..=12) -> DL_BITS[#b8],
+        13 -> DL_BITS[#b4],
+        (14..=15) -> DL_BITS[#b6],
+    };
+    dev_code * DL_PROBE[#devScale] + code_raw * DL_PROBE[#dtypeScale] + bits + 1
+}

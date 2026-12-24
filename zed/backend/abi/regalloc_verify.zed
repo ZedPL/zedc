@@ -1,0 +1,496 @@
+//! `$O(N \log N)$` Rideau–Leroy semantic register-allocation, parallel-copy, and CFG edge validator
+//! (`zed/backend/abi/regalloc_verify.zed`).
+//!
+//! Pure tiny-TCB module (`PortCaps = []`). Independently certifies `(vreg -> phys_reg | spill_slot)` transfer
+//! equations parameterized strictly by `ArchRegModel`, validating home-location soundness, single-instruction
+//! def/use & clobber equations, call-site caller-saved clobbers & callee-saved preservation, symbolic
+//! parallel-copy move sequences, and CFG block-exit to successor-entry join simulation (`⊑`).
+
+import consts.{ABI_GEOM, NO_REG, RA_PACK};
+import reg_model.{
+    ArchRegModel,
+    OP_CLASS,
+    arch_fixed_clobber_mask,
+    arch_gpr_is_allocatable,
+    arch_vec_is_allocatable,
+};
+import regalloc.{RaProgram, RaResult, ra_sort_intervals_min_heap};
+import regalloc_heap.{ParCopyPlan, iheap_pop, iheap_push};
+import regalloc_opt.{RaOptResult};
+import util.{gi, mask_has, mask_set, regs_to_mask};
+
+/// Dense canonical location-space bases and marker constants for symbolic equation tracking.
+local RV_K = { #vecBase -> 32, #gprSpillBase -> 64, #vecSpillBase -> 65536, #seen -> 1 };
+
+/// Shared local alias for dense integer equation maps (`loc -> vreg` or `vreg -> loc`).
+local type IMap = Map(int, int);
+
+/// Shared local alias for internal pass/fail verification status.
+local type VRes = #ok | VerifyErr;
+
+/// Shared local alias for public validator return type.
+local type VOut = VerifyReport | VerifyErr;
+
+/// Closed fail-closed violation taxonomy emitted by the Rideau–Leroy allocation validator.
+type VerifyErr = #invalidPlan
+    | #reservedRegViolation
+    | #calleeUnsavedViolation
+    | #badSpillSlot
+    | #fixedRegViolation
+    | #regClobber
+    | #callerSavedClobber
+    | #useMismatch
+    | #invalidParCopy
+    | #cycleSwapCorruption
+    | #scratchClobber
+    | #missingCopy
+    | #cfgMissingLiveIn
+    | #cfgEdgeMismatch
+    | #cfgLocConflict;
+
+/// Certified validation summary returned when a register-allocation, parallel-copy, or CFG check passes.
+struct VerifyReport { vregs: int, uses: int, calls: int, edges: int }
+
+/// Per-block boundary equations `(vreg -> loc)` at entry and exit for Rideau–Leroy CFG simulation (`⊑`).
+struct CfgBlockEq { block_id: int, entry_v: [int], entry_l: [int], exit_v: [int], exit_l: [int] }
+
+/// Directed CFG edge `pred -> succ` with optional phi parallel-copy bindings and lowered move plan.
+struct CfgEdgeSpec { pred: int, succ: int, phi_dst: [int], phi_src: [int], plan: ParCopyPlan, is_vec: bool }
+
+/// Shared immutable context threaded through the `$O(N \log N)$` Rideau–Leroy sweep.
+local struct VerifyCtx { model: ArchRegModel, prog: RaProgram, res: RaResult, remat: [int] }
+
+/// Symbolic abstract state threaded through the `$O(N \log N)$` Rideau–Leroy sweep.
+local struct SweepSt { lv: IMap, hd: [int], hl: int, ci: int, ki: int, us: int, ca: int, err: VRes }
+
+/// Symbolic parallel-copy execution trace checked by [verify_par_post].
+local struct ParTrace { env: IMap, wr: IMap, tc: [int], ds: IMap, ls: IMap }
+
+/// Looks up [k] in [m], returning `@sentinel def` when absent.
+local mget(m: IMap, k: int, def: int) -> int = m.get(k) else #notFound -> @sentinel def;
+
+// --- 1. Canonical Home-Location Encoding & Structural Plan Checks (`O(N)`) ---
+
+/// Encodes `(is_vec, phys, spill)` into a dense disjoint location ID (`0..=31` GPR, `32..=63` Vec, `64+slot`
+/// GPR spill, `65536+slot` Vec spill, or `NO_REG` if invalid).
+ra_encode_home_loc(is_vec: bool, phys: int, spill: int) -> int = if phys >= 0 && spill < 0 {
+    if is_vec then RV_K[#vecBase] + phys else phys
+} else if phys < 0 && spill >= 0 {
+    if is_vec then RV_K[#vecSpillBase] + spill else RV_K[#gprSpillBase] + spill
+} else { NO_REG };
+
+/// Returns the canonical home location for vreg [vid] in [ctx].
+local vreg_loc(ctx: VerifyCtx, vid: int) -> int = ra_encode_home_loc(
+    gi(ctx.prog.is_vec, vid, 0) != 0,
+    gi(ctx.res.vreg_phys, vid, NO_REG),
+    gi(ctx.res.vreg_spill, vid, NO_REG),
+);
+
+/// Validates that declared callee-saved list [used] contains unique registers within [allowed].
+local valid_callee_list(used: [int], allowed: int) -> bool = loop i {
+    initial seen = 0;
+    initial .ok = true;
+    while i < used.len && ok;
+    r = gi(used, i, NO_REG);
+    bad = !mask_has(allowed, r) || mask_has(seen, r);
+    ok' = !bad;
+    seen' = if bad then seen else mask_set(seen, r);
+}.ok;
+
+/// Validates one vreg's home location (`phys`, `spill`, `off`, `remat`, `fixed`) against [ctx].
+local check_one_home(ctx: VerifyCtx, cg: int, cv: int, vid: int) -> VRes {
+    m = ctx.model;
+    is_v = gi(ctx.prog.is_vec, vid, 0) != 0;
+    r = gi(ctx.res.vreg_phys, vid, NO_REG);
+    sl = gi(ctx.res.vreg_spill, vid, NO_REG);
+    off = gi(ctx.res.vreg_spill_off, vid, NO_REG);
+    rm = ctx.remat.len > 0 && gi(ctx.remat, vid, 0) != 0;
+    fx = gi(ctx.prog.fixed_reg, vid, NO_REG);
+    if r >= 0 && sl >= 0 { #invalidPlan } else if r >= 0 {
+        alloc_ok = if is_v then arch_vec_is_allocatable(m, r) else arch_gpr_is_allocatable(m, r);
+        cm = if is_v then m.abi.callee_saved_vec_mask else m.abi.callee_saved_gpr_mask;
+        saved_ok = !mask_has(cm, r) || mask_has(if is_v then cv else cg, r);
+        if !alloc_ok { #reservedRegViolation } else if !saved_ok { #calleeUnsavedViolation } else if fx >= 0
+            && r != fx { #fixedRegViolation } else if rm { #invalidPlan } else { #ok }
+    } else if rm { if sl >= 0 || fx >= 0 then #invalidPlan else #ok } else {
+        am = if is_v then ABI_GEOM[#stackAlignMask] else ABI_GEOM[#wordAlignMask];
+        sz = if is_v then m.vec_spill_bytes else m.gpr_spill_bytes;
+        bad = sl < 0
+            || off < m.abi.shadow_space_bytes
+            || bitAnd(off, am) != 0
+            || off + sz > ctx.res.spill_layout.frame_bytes;
+        if bad then #badSpillSlot else if fx >= 0 then #fixedRegViolation else #ok
+    }
+}
+
+/// Validates structural frame geometry, callee-saved sets, and every vreg home in `$O(N)`.
+local check_plan_homes(ctx: VerifyCtx) -> VRes {
+    n = ctx.prog.num_vregs;
+    m = ctx.model;
+    res = ctx.res;
+    len_ok = n >= 0 && res.vreg_phys.len == n && res.vreg_spill.len == n && res.vreg_spill_off.len == n;
+    rm_ok = ctx.remat.len == 0 || ctx.remat.len == n;
+    frm_ok = res.spill_layout.shadow_space_bytes == m.abi.shadow_space_bytes
+        && bitAnd(res.spill_layout.frame_bytes, ABI_GEOM[#stackAlignMask]) == 0;
+    cal_ok = valid_callee_list(res.used_callee_gprs, m.abi.callee_saved_gpr_mask)
+        && valid_callee_list(res.used_callee_vecs, m.abi.callee_saved_vec_mask);
+    if !(len_ok && rm_ok && frm_ok && cal_ok) { #invalidPlan } else {
+        cg = regs_to_mask(res.used_callee_gprs);
+        cv = regs_to_mask(res.used_callee_vecs);
+        loop vid {
+            initial .err: VRes = #ok;
+            while vid < n && err == #ok;
+            err' = check_one_home(ctx, cg, cv, vid);
+        }.err
+    }
+}
+
+// --- 2. `$O(N \log N)` Symbolic Equation Sweep (Defs, Uses, Clobbers & Calls) ---
+
+/// Expires all live equations whose `end_pos < pos` from [st] in amortized `$O(\log N)`.
+local sweep_expire(ctx: VerifyCtx, st: SweepSt, pos: int) -> SweepSt {
+    fin = loop {
+        initial .lv = st.lv;
+        initial .hd = st.hd;
+        initial .hl = st.hl;
+        while hl > 0 && gi(hd, 0, 0) div RA_PACK[#vidMult] < pos;
+        vid = bitAnd(gi(hd, 0, 0), RA_PACK[#vidMask]);
+        loc = vreg_loc(ctx, vid);
+        if mget(lv, loc, NO_REG) == vid {
+            lv*.set(loc, NO_REG);
+        };
+        (hd', hl') = iheap_pop(hd, hl);
+    };
+    st with { lv = fin.lv, hd = fin.hd, hl = fin.hl }
+}
+
+/// Applies clobber mask [cm] on bank [iv] at [pos], rejecting live overlap (`ic` picks
+/// `#callerSavedClobber`).
+local apply_clob(c: VerifyCtx, st: SweepSt, cm: int, pos: int, iv: bool, ic: bool, ex: int) -> SweepSt {
+    if st.err != #ok || cm == 0 { st } else {
+        w = if iv then c.model.abi.vec_count else c.model.abi.gpr_count;
+        base = if iv then RV_K[#vecBase] else 0;
+        viol: VerifyErr = if ic then #callerSavedClobber else #regClobber;
+        fin = loop r {
+            initial .lv = st.lv;
+            initial .err: VRes = #ok;
+            while r < w && err == #ok;
+            if mask_has(cm, r) {
+                held = mget(lv, base + r, NO_REG);
+                if held >= 0 && held != ex {
+                    err' = if gi(c.prog.end_pos, held, NO_REG) >= pos then viol else #ok;
+                    lv*.set(base + r, NO_REG);
+                };
+            };
+        };
+        st with { lv = fin.lv, err = fin.err }
+    }
+}
+
+/// Drains sorted call-site and fixed-clobber events strictly below position [limit].
+local drain_events(ctx: VerifyCtx, st: SweepSt, limit: int) -> SweepSt {
+    calls = ctx.prog.call_positions;
+    cpos = ctx.prog.clobber_pos;
+    cg = ctx.model.call_clobber_gpr_mask;
+    cv = ctx.model.call_clobber_vec_mask;
+    s_calls = loop {
+        initial .s = st;
+        while s.err == #ok && s.ci < calls.len && gi(calls, s.ci, limit) < limit;
+        cp = gi(calls, s.ci, 0);
+        s1 = apply_clob(ctx, sweep_expire(ctx, s, cp), cg, cp, false, true, NO_REG);
+        s2 = apply_clob(ctx, s1, cv, cp, true, true, NO_REG);
+        s' = s2 with { ci = s2.ci + 1, ca = s2.ca + 1 };
+    }.s;
+    loop {
+        initial .s = s_calls;
+        while s.err == #ok && s.ki < cpos.len && gi(cpos, s.ki, limit) < limit;
+        cp = gi(cpos, s.ki, 0);
+        cm = gi(ctx.prog.clobber_mask, s.ki, 0);
+        s1 = apply_clob(ctx, sweep_expire(ctx, s, cp), cm, cp, false, false, NO_REG);
+        s' = s1 with { ki = s1.ki + 1 };
+    }.s
+}
+
+/// Verifies the Rideau–Leroy operand equation `lv[home(u)] == u` for operand [u] used at [pos].
+local check_use_eq(ctx: VerifyCtx, st: SweepSt, u: int, pos: int) -> SweepSt = if st.err != #ok || u < 0 {
+    st
+} else if u >= ctx.prog.num_vregs { st with { err = #useMismatch } } else if ctx.remat.len > 0
+    && gi(ctx.remat, u, 0) != 0 { st with { us = st.us + 1 } } else {
+    loc = vreg_loc(ctx, u);
+    if loc < 0 || mget(st.lv, loc, NO_REG) != u || gi(ctx.prog.end_pos, u, NO_REG) < pos {
+        st with { err = #useMismatch }
+    } else { st with { us = st.us + 1 } }
+};
+
+/// Validates one vreg definition [vid] during the `$O(N \log N)$` Rideau–Leroy sweep.
+local step_def_eq(ctx: VerifyCtx, st: SweepSt, vid: int) -> SweepSt {
+    sp = gi(ctx.prog.start_pos, vid, 0);
+    ep = gi(ctx.prog.end_pos, vid, sp);
+    s1 = sweep_expire(ctx, drain_events(ctx, st, sp), sp);
+    s2 = check_use_eq(ctx, s1, gi(ctx.prog.src0_vreg, vid, NO_REG), sp);
+    s3 = check_use_eq(ctx, s2, gi(ctx.prog.src1_vreg, vid, NO_REG), sp);
+    s4 = drain_events(ctx, s3, sp + 1);
+    opc = gi(ctx.prog.op_class, vid, 0);
+    is_v = gi(ctx.prog.is_vec, vid, 0) != 0;
+    op_c = if !is_v && opc != OP_CLASS[#call] then arch_fixed_clobber_mask(ctx.model, opc) else 0;
+    s5 = apply_clob(ctx, s4, op_c, sp, false, false, vid);
+    if s5.err != #ok || ctx.remat.len > 0 && gi(ctx.remat, vid, 0) != 0 { s5 } else {
+        loc = vreg_loc(ctx, vid);
+        held = mget(s5.lv, loc, NO_REG);
+        if held >= 0 && held != vid && gi(ctx.prog.end_pos, held, NO_REG) >= sp {
+            s5 with { err = #regClobber }
+        } else {
+            (nhd, nhl) = iheap_push(s5.hd, s5.hl, ep * RA_PACK[#vidMult] + vid);
+            s5 with { lv = s5.lv.set(loc, vid), hd = nhd, hl = nhl }
+        }
+    }
+}
+
+/// Validates `(prog, res)` with optional [remat] via `$O(N \log N)` Rideau–Leroy equation sweep.
+verify_ra_equations_remat(model: ArchRegModel, prog: RaProgram, res: RaResult, remat: [int]) -> VOut {
+    ctx = VerifyCtx(model:, prog:, res:, remat:);
+    match check_plan_homes(ctx) {
+        #ok -> {
+            sord = ra_sort_intervals_min_heap(prog);
+            swept = loop idx {
+                initial .st = SweepSt(lv: Map(), hd: [], hl: 0, ci: 0, ki: 0, us: 0, ca: 0, err: #ok);
+                while idx < sord.len && st.err == #ok;
+                st' = step_def_eq(ctx, st, gi(sord, idx, 0));
+            }.st;
+            mc = gi(prog.call_positions, prog.call_positions.len - 1, 0);
+            mk = gi(prog.clobber_pos, prog.clobber_pos.len - 1, 0);
+            fin = drain_events(ctx, swept, (if mc > mk then mc else mk) + 1);
+            match fin.err {
+                #ok -> VerifyReport(vregs: prog.num_vregs, uses: fin.us, calls: fin.ca, edges: 0),
+                e -> e,
+            }
+        },
+        e -> e,
+    }
+}
+
+/// Validates `(p, r)` under [m] via `$O(N \log N)` Rideau–Leroy symbolic equational simulation.
+verify_ra_equations(m: ArchRegModel, p: RaProgram, r: RaResult) -> VOut {
+    verify_ra_equations_remat(m, p, r, [])
+}
+
+/// Validates an optimized [RaOptResult] (including rematerialized intervals) under [m].
+verify_ra_opt_equations(m: ArchRegModel, o: RaOptResult) -> VOut {
+    verify_ra_equations_remat(m, o.effective_prog, o.res, o.remat_vregs)
+}
+
+// --- 3. Symbolic Parallel-Copy Move-Sequence Validation (`O((K + M) log K)`) ---
+
+/// Validates final symbolic trace [tr] against `d <- s` and live/scratch/reserved safety.
+local verify_par_post(m: ArchRegModel, d: [int], s: [int], p: ParCopyPlan, tr: ParTrace, iv: bool) -> VRes {
+    res_w = if iv then m.abi.vec_count else m.abi.gpr_count;
+    res_m = if iv then m.abi.reserved_vec_mask else m.abi.reserved_gpr_mask;
+    d_err = loop j {
+        initial .err: VRes = #ok;
+        while j < d.len && err == #ok;
+        dj = gi(d, j, NO_REG);
+        sj = gi(s, j, NO_REG);
+        err' = if mget(tr.env, dj, dj) == sj then #ok else if dj != sj
+            && !tr.wr.contains(dj) then #missingCopy else #cycleSwapCorruption;
+    }.err;
+    loop t {
+        initial .err = d_err;
+        while t < tr.tc.len && err == #ok;
+        loc = gi(tr.tc, t, NO_REG);
+        is_res = loc >= 0 && loc < res_w && mask_has(res_m, loc);
+        is_scr = loc == p.scratch_reg || loc == p.scratch_mem_reg;
+        bad = is_res
+            || !tr.ds.contains(loc) && (tr.ls.contains(loc) || !is_scr) && mget(tr.env, loc, loc) != loc;
+        err' = if bad then #scratchClobber else #ok;
+    }.err
+}
+
+/// Symbolically validates sequential [p] against simultaneous parallel copies `d[j] <- s[j]`, rejecting
+/// missing copies, cyclic swap corruption, and clobbered scratch/live/reserved registers.
+verify_par_copy_eq(m: ArchRegModel, d: [int], s: [int], p: ParCopyPlan, lv: [int], iv: bool) -> VOut {
+    if d.len != s.len || p.moves_dst.len != p.moves_src.len { #invalidParCopy } else {
+        d_chk = loop j {
+            initial .ds: IMap = Map();
+            initial .ok = true;
+            while j < d.len && ok;
+            dj = gi(d, j, NO_REG);
+            bad = dj < 0 || gi(s, j, NO_REG) < 0 || ds.contains(dj);
+            ok' = !bad;
+            if !bad {
+                ds*.set(dj, RV_K[#seen]);
+            };
+        };
+        ls = loop i {
+            initial .acc: IMap = Map();
+            while i < lv.len;
+            l = gi(lv, i, NO_REG);
+            if l >= 0 {
+                acc*.set(l, RV_K[#seen]);
+            };
+        }.acc;
+        ex = loop t {
+            initial .env: IMap = Map();
+            initial .wr: IMap = Map();
+            initial .tc: [int] = [];
+            initial .ok = d_chk.ok;
+            while t < p.moves_dst.len && ok;
+            sd = gi(p.moves_dst, t, NO_REG);
+            ss = gi(p.moves_src, t, NO_REG);
+            bad = sd < 0 || ss < 0;
+            ok' = !bad;
+            if !bad {
+                env*.set(sd, mget(env, ss, ss));
+                wr*.set(sd, RV_K[#seen]);
+                tc*.push(sd);
+            };
+        };
+        if !ex.ok { #invalidParCopy } else {
+            tr = ParTrace(env: ex.env, wr: ex.wr, tc: ex.tc, ds: d_chk.ds, ls:);
+            match verify_par_post(m, d, s, p, tr, iv) {
+                #ok -> VerifyReport(vregs: d.len, uses: p.moves_dst.len, calls: 0, edges: 0),
+                e -> e,
+            }
+        }
+    }
+}
+
+// --- 4. Rideau–Leroy CFG Edge & Join Simulation (`⊑`) ---
+
+/// Builds verified bijective `(vreg -> loc, loc -> vreg)` maps from parallel `(vregs, locs)` arrays.
+local build_eq_maps(vregs: [int], locs: [int]) -> (IMap, IMap) | VerifyErr = if vregs.len != locs.len {
+    #cfgEdgeMismatch
+} else {
+    fin = loop i {
+        initial .v2l: IMap = Map();
+        initial .l2v: IMap = Map();
+        initial .err: VRes = #ok;
+        while i < vregs.len && err == #ok;
+        v = gi(vregs, i, NO_REG);
+        l = gi(locs, i, NO_REG);
+        err' = if v < 0 || l < 0 || v2l.contains(v) then #cfgEdgeMismatch else if l2v.contains(
+            l,
+        ) then #cfgLocConflict else #ok;
+        if err' == #ok {
+            v2l*.set(v, l);
+            l2v*.set(l, v);
+        };
+    };
+    match fin.err { #ok -> (fin.v2l, fin.l2v), e -> e }
+};
+
+/// Tests Rideau–Leroy equation subsumption `have_l2v ⊑ (need_v, need_l)`.
+eq_state_subsumes(have_l2v: IMap, need_v: [int], need_l: [int]) -> VRes = if need_v.len != need_l.len {
+    #cfgEdgeMismatch
+} else {
+    loop i {
+        initial seen_l: IMap = Map();
+        initial .err: VRes = #ok;
+        while i < need_v.len && err == #ok;
+        v = gi(need_v, i, NO_REG);
+        l = gi(need_l, i, NO_REG);
+        err' = if v < 0 || l < 0 then #cfgEdgeMismatch else if seen_l.contains(
+            l,
+        ) then #cfgLocConflict else if mget(have_l2v, l, NO_REG) != v then #cfgEdgeMismatch else #ok;
+        if err' == #ok {
+            seen_l*.set(l, v);
+        };
+    }.err
+};
+
+/// Simulates phi bindings, parallel-copy soundness, and `post ⊑ succ.entry` for one resolved CFG edge.
+local check_edge(m: ArchRegModel, succ: CfgBlockEq, pv2l: IMap, pl2v: IMap, edge: CfgEdgeSpec) -> VOut {
+    match build_eq_maps(succ.entry_v, succ.entry_l) {
+        (e is VerifyErr) -> e,
+        (sv2l, _) -> {
+            pr = loop i {
+                initial .pd: [int] = [];
+                initial .ps: [int] = [];
+                initial .pof: IMap = Map();
+                initial .err: VRes = #ok;
+                while i < edge.phi_dst.len && err == #ok;
+                dv = gi(edge.phi_dst, i, NO_REG);
+                sv = gi(edge.phi_src, i, NO_REG);
+                sl = mget(pv2l, sv, NO_REG);
+                dl = mget(sv2l, dv, NO_REG);
+                err' = if sl < 0 then #cfgMissingLiveIn else if dl < 0
+                    || pof.contains(dv) then #cfgEdgeMismatch else #ok;
+                if err' == #ok {
+                    pd*.push(dl);
+                    ps*.push(sl);
+                    pof*.set(dv, sv);
+                };
+            };
+            ls = loop i {
+                initial .live: [int] = [];
+                initial .err = pr.err;
+                while i < succ.entry_v.len && err == #ok;
+                v = gi(succ.entry_v, i, NO_REG);
+                if !pr.pof.contains(v) {
+                    pl = mget(pv2l, v, NO_REG);
+                    err' = if pl < 0 then #cfgMissingLiveIn else #ok;
+                    if pl >= 0 {
+                        live*.push(pl);
+                    };
+                };
+            };
+            md = edge.plan.moves_dst;
+            ms = edge.plan.moves_src;
+            match ls.err {
+                #ok -> match verify_par_copy_eq(m, pr.pd, pr.ps, edge.plan, ls.live, edge.is_vec) {
+                    (e is VerifyErr) -> e,
+                    _ -> {
+                        post = loop t {
+                            initial .pm = pl2v;
+                            while t < md.len;
+                            pm*.set(gi(md, t, NO_REG), mget(pm, gi(ms, t, NO_REG), NO_REG));
+                        }.pm;
+                        exp = for i in 0..<succ.entry_v.len {
+                            v = gi(succ.entry_v, i, NO_REG);
+                            mget(pr.pof, v, v)
+                        };
+                        match eq_state_subsumes(post, exp, succ.entry_l) {
+                            #ok -> VerifyReport(vregs: succ.entry_v.len, uses: md.len, calls: 0, edges: 1),
+                            e -> e,
+                        }
+                    },
+                },
+                e -> e,
+            }
+        },
+    }
+}
+
+/// Validates one CFG edge `pred -> succ` under Rideau–Leroy `⊑` simulation and parallel-copy verification.
+verify_cfg_edge(model: ArchRegModel, blocks: [CfgBlockEq], edge: CfgEdgeSpec) -> VOut = if edge.pred < 0
+    || edge.pred >= blocks.len
+    || edge.succ < 0
+    || edge.succ >= blocks.len
+    || edge.phi_dst.len != edge.phi_src.len { #cfgEdgeMismatch } else {
+    pred = blocks[edge.pred];
+    match build_eq_maps(pred.exit_v, pred.exit_l) {
+        (e is VerifyErr) -> e,
+        (pv2l, pl2v) -> check_edge(model, blocks[edge.succ], pv2l, pl2v, edge),
+    }
+};
+
+/// Validates every directed CFG edge in [edges] across [blocks] under Rideau–Leroy `⊑` join simulation.
+verify_cfg_joins(model: ArchRegModel, blocks: [CfgBlockEq], edges: [CfgEdgeSpec]) -> VOut {
+    fin = loop i {
+        initial .vr = 0;
+        initial .us = 0;
+        initial .ed = 0;
+        initial .err: VRes = #ok;
+        while i < edges.len && err == #ok;
+        match verify_cfg_edge(model, blocks, edges[i]) {
+            (e is VerifyErr) -> {
+                err' = e;
+            },
+            rep -> {
+                vr' = vr + rep.vregs;
+                us' = us + rep.uses;
+                ed' = ed + rep.edges;
+            },
+        };
+    };
+    match fin.err { #ok -> VerifyReport(vregs: fin.vr, uses: fin.us, calls: 0, edges: fin.ed), e -> e }
+}

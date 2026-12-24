@@ -1,0 +1,409 @@
+//! Exhaustive unit tests for `regalloc_coalesce.zed`, `regalloc_split.zed`, `regalloc_opt.zed`,
+//! `sched_model.zed`, `sched.zed`, and `bench.zed`.
+//!
+//! Pure module (`PortCaps = []`). Exercises bidirectional move-hint propagation, GPR/Vec call-boundary
+//! splitting, weighted remat/eviction, all scheduler op latencies, pressure throttling, reverse `ldp`/`stp`
+//! pairing, cyclic DAG fallback, and all `bench.zed` builders/extractors.
+
+import bench.{
+    bench_build_ra_workload,
+    bench_build_sched_workload,
+    bench_concat_frame_bytes,
+    bench_run_ra_workload,
+    bench_run_sched_workload,
+    extract_arm64_win_large_frame_bytes,
+    extract_win64_seh_bundle,
+    extract_win_arm64_seh_bundle,
+    extract_x64_win64_large_frame_bytes,
+    verify_cross_isa_par_copy,
+    verify_pressure_throttling_workload,
+};
+import call_frame.{synthesize_call_frame};
+import call_frame_helpers.{push_arm_if};
+import call_lower.{CALL_CONV};
+import consts.{A64_GPR, NO_REG, X64_GPR, X64_XMM};
+import inst_arm64.{ARM_OP};
+import inst_consts.{X64_ENC};
+import inst_x64.{x64_inst_eq};
+import inst_x64_dec.{X64_OP};
+import reg_model.{OP_CLASS, arch_reg_model_from_abi};
+import regalloc.{RaProgram, verify_ra_result};
+import regalloc_coalesce.{
+    RaMoveHints,
+    count_emitted_moves,
+    propagate_hints_bidir,
+    ra_move_hints_empty,
+    wimmer_franz_alloc_coalesced,
+};
+import regalloc_heap.{SpillLayout};
+import regalloc_opt.{verify_ra_opt_result, wimmer_franz_alloc_opt};
+import regalloc_slot.{ra_find_weighted_victim};
+import regalloc_split.{
+    RA_MAX_LOOP_DEPTH,
+    RaSpillPolicy,
+    ra_spill_policy_auto,
+    ra_spill_policy_default,
+    spill_weight_for_depth,
+    split_at_call_boundaries,
+    vreg_spill_cost,
+};
+import sched.{schedule_block};
+import sched_model.{
+    DagMeta,
+    SOP,
+    SchedBlock,
+    arch_sched_model_from_reg,
+    build_csr_meta,
+    cp_key,
+    kill_delta,
+    kill_key,
+    pop_valid_iheap,
+    sched_op_latency,
+    verify_schedule,
+};
+import seh_arm64.{ARM64_SEH};
+import seh_cfi.{DW_CFA};
+import spec.{TARGET_ID, abi_spec_for_tag};
+import util.{all_ok, fill_i, gi, si};
+
+local OPT_SCHED = { #badId -> 99, #hugeCp -> 2000000, #vecLoads -> 16, #vecTotal -> 24 };
+
+/// Helper building a minimal `RaProgram` of [n] intervals with customizable bank/starts/ends/calls.
+local mk_prog(n: int, starts: [int], ends: [int], is_v: [int], calls: [int]) -> RaProgram = RaProgram(
+    num_vregs: n,
+    start_pos: starts,
+    end_pos: ends,
+    is_vec: is_v,
+    fixed_reg: fill_i(n, NO_REG),
+    op_class: fill_i(n, OP_CLASS[#alu]),
+    src0_vreg: fill_i(n, NO_REG),
+    src1_vreg: fill_i(n, NO_REG),
+    call_positions: calls,
+    clobber_pos: [],
+    clobber_mask: [],
+    out_arg_bytes: 0,
+);
+
+/// Verifies `regalloc_coalesce.zed` empty hints, move counting, bidirectional propagation, and error paths.
+test_regalloc_coalesce_all_branches() -> bool {
+    m = arch_reg_model_from_abi(abi_spec_for_tag(#x86_64Linux));
+    e_neg = ra_move_hints_empty(-1);
+    e_pos = ra_move_hints_empty(4);
+    prog = mk_prog(5, [0, 4, 8, 12, 0], [3, 7, 11, 15, 6], [0, 0, 0, 0, 1], []);
+    hints = RaMoveHints(
+        copy_dst: [1, 2, 2, 0, 4, -1, 9, 1],
+        copy_src: [0, 1, 0, 0, 0, 0, 0, 3, 2],
+        pref_reg: [X64_GPR[#rax], NO_REG, NO_REG, X64_GPR[#rcx], X64_XMM[#xmm0]],
+    );
+    (eff, part) = propagate_hints_bidir(prog, hints);
+    (eff_m0, part_m0) = propagate_hints_bidir(prog, ra_move_hints_empty(5));
+    (_, _) = propagate_hints_bidir(
+        prog,
+        RaMoveHints(copy_dst: [1, 2], copy_src: [0], pref_reg: [NO_REG, X64_GPR[#rdx], NO_REG]),
+    );
+    ok_coal = match wimmer_franz_alloc_coalesced(m, prog, hints) {
+        #reservedRegViolation -> false,
+        cr -> {
+            (t, c, em) = count_emitted_moves(
+                cr.res,
+                RaMoveHints(
+                    copy_dst: [1, -1, 3],
+                    copy_src: [0, 0, 0],
+                    pref_reg: [X64_GPR[#rax], X64_GPR[#rbx], NO_REG],
+                ),
+            );
+            verify_ra_result(m, prog, cr.res) && t == 4 && c >= 1 && em == t - c
+        },
+    };
+    bad_p = prog with { fixed_reg = si(prog.fixed_reg, 0, X64_GPR[#rsp]) };
+    ok_bad = match wimmer_franz_alloc_coalesced(m, bad_p, hints) {
+        #reservedRegViolation -> true,
+        _ -> false,
+    };
+    all_ok(
+        [
+            e_neg.pref_reg.len == 0 && e_pos.pref_reg.len == 0,
+            eff_m0.len == 0 && part_m0.len == 0,
+            gi(eff, 1, NO_REG) == X64_GPR[#rax] && gi(eff, 2, NO_REG) == X64_GPR[#rax],
+            gi(part, 1, NO_REG) == 0 && gi(part, 2, NO_REG) == 1,
+            ok_coal && ok_bad,
+        ],
+    )
+}
+
+/// Verifies `regalloc_split.zed` and `regalloc_opt.zed` policies, GPR/Vec call splits, remat, and negatives.
+test_regalloc_split_and_opt_all_branches() -> bool {
+    m_sysv = arch_reg_model_from_abi(abi_spec_for_tag(#x86_64Linux));
+    m_win = arch_reg_model_from_abi(abi_spec_for_tag(#x86_64Windows));
+    def_p = ra_spill_policy_default(4);
+    ok_w = def_p.loop_depth.len == 4
+        && !def_p.enable_call_split
+        && spill_weight_for_depth(-2) == 1
+        && spill_weight_for_depth(0) == 1
+        && spill_weight_for_depth(RA_MAX_LOOP_DEPTH + 3) == spill_weight_for_depth(RA_MAX_LOOP_DEPTH)
+        && vreg_spill_cost(RaSpillPolicy(loop_depth: [1, 1], is_remat: [1, 0], enable_call_split: false), 0)
+            == 0
+        && vreg_spill_cost(RaSpillPolicy(loop_depth: [1, 1], is_remat: [1, 0], enable_call_split: false), 1)
+            == 8;
+    p_sv = mk_prog(4, [0, 0, 0, 0], [10, 10, 10, 10], [0, 0, 1, 0], [5]) with {
+        fixed_reg = [X64_GPR[#rbx], NO_REG, NO_REG, NO_REG],
+    };
+    h_sv = RaMoveHints(copy_dst: [], copy_src: [], pref_reg: [NO_REG, NO_REG, X64_XMM[#xmm0], X64_GPR[#rbx]]);
+    pol_sv = RaSpillPolicy(loop_depth: [1, 0, -1, 9], is_remat: [0, 1, 0, 0], enable_call_split: true);
+    (ep_sv, eh_sv, _, _, sc_sv) = split_at_call_boundaries(m_sysv, p_sv, h_sv, pol_sv);
+    nv = 13;
+    p_wv = mk_prog(nv, for i in 0..<nv { i }, for i in 0..<nv { 20 + i }, fill_i(nv, 1), [15]) with {
+        fixed_reg = si(fill_i(nv, NO_REG), 1, X64_XMM[#xmm6]),
+    };
+    pol_wv = RaSpillPolicy(
+        loop_depth: for i in 0..<nv { if i == 0 then -1 else if i == 1 then 8 else 1 },
+        is_remat: si(fill_i(nv, 0), 0, 1),
+        enable_call_split: true,
+    );
+    (_, _, _, _, sc_wv) = split_at_call_boundaries(m_win, p_wv, ra_move_hints_empty(nv), pol_wv);
+    (_, _, _, _, sc_off) = split_at_call_boundaries(m_sysv, p_sv, h_sv, def_p);
+    (_, _, _, _, sc_nc) = split_at_call_boundaries(m_sysv, p_sv with { call_positions = [] }, h_sv, pol_sv);
+    p_bad = mk_prog(1, [0], [4], [0], []) with { fixed_reg = [X64_GPR[#rsp]] };
+    ok_bad = match wimmer_franz_alloc_opt(m_sysv, p_bad, ra_move_hints_empty(1), ra_spill_policy_default(1)) {
+        #reservedRegViolation -> true,
+        _ -> false,
+    };
+    n = m_sysv.pool_gpr_regs.len + 4;
+    starts = for i in 0..<n { i };
+    ends = for i in 0..<n { if i == 0 then n + 20 else if i < 3 then n + 10 else n + 30 + i };
+    opcs = for i in 0..<n { if i == 0 then OP_CLASS[#const] else OP_CLASS[#alu] };
+    prog = mk_prog(n, starts, ends, fill_i(n, 0), []) with { op_class = opcs };
+    depths = for i in 0..<n { if i < 3 then 0 else if i < n - 1 then 3 else 0 };
+    pol = ra_spill_policy_auto(prog, depths, false);
+    ok_opt = match wimmer_franz_alloc_opt(m_sysv, prog, ra_move_hints_empty(n), pol) {
+        #reservedRegViolation -> false,
+        opt -> verify_ra_opt_result(m_sysv, pol, opt)
+            && !verify_ra_opt_result(m_sysv, pol, opt with { remat_vregs = [] })
+            && opt.remat_count >= 1
+            && opt.res.spill_layout.gpr_spill_count >= 1,
+    };
+    all_ok(
+        [
+            ok_w,
+            sc_sv == 1 && ep_sv.num_vregs == 5 && eh_sv.pref_reg.len == 5,
+            sc_wv == 1 && sc_off == 0 && sc_nc == 0,
+            ok_bad && ok_opt,
+        ],
+    )
+}
+
+/// Verifies `sched_model.zed` models, all 11 op latencies, key clamping, CSR meta, and verifier negatives.
+test_sched_model_latencies_meta_and_verifier() -> bool {
+    m_x64 = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#x86_64Linux)));
+    m_a64 = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#aarch64Macos)));
+    m_wasm = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#wasm32Wasi)));
+    bad_rm = arch_reg_model_from_abi(abi_spec_for_tag(#wasm32Wasi));
+    m_bad = arch_sched_model_from_reg(bad_rm with { abi = bad_rm.abi with { isa_id = OPT_SCHED[#badId] } });
+    ok_lat = sched_op_latency(m_x64, SOP[#alu]) == 1
+        && sched_op_latency(m_x64, SOP[#mul]) == 3
+        && sched_op_latency(m_x64, SOP[#load]) == 4
+        && sched_op_latency(m_x64, SOP[#store]) == 1
+        && sched_op_latency(m_x64, SOP[#fpFma]) == 4
+        && sched_op_latency(m_x64, SOP[#call]) == 5
+        && sched_op_latency(m_x64, SOP[#spectreGuard]) == 2
+        && sched_op_latency(m_x64, SOP[#div]) == 14
+        && sched_op_latency(m_x64, SOP[#cmpTest]) == 1
+        && sched_op_latency(m_x64, SOP[#branch]) == 1
+        && sched_op_latency(m_x64, SOP[#cryptoBarrier]) == 1
+        && sched_op_latency(m_x64, OPT_SCHED[#badId]) == 1
+        && m_a64.pair_ldp_stp
+        && !m_wasm.fuse_cmp_branch
+        && !m_bad.has_doit_dit_barrier;
+    blk = SchedBlock(
+        num_nodes: 4,
+        cryptosafe: false,
+        ops: [SOP[#load], SOP[#alu], SOP[#alu], SOP[#store]],
+        is_vec: [0, 0, 0, NO_REG],
+        is_secret: [0, 0, 0, 0],
+        dep0: [NO_REG, 0, 0, 1],
+        dep1: [NO_REG, 0, 1, 2],
+        ord_dep: [NO_REG, 0, NO_REG, 0],
+        base_reg: [A64_GPR[#fp], NO_REG, NO_REG, A64_GPR[#fp]],
+        mem_off: [0, 0, 0, 8],
+    );
+    (meta, _, ru) = build_csr_meta(m_x64, blk);
+    big_meta = DagMeta(
+        succ_start: [0],
+        succ_len: [0],
+        succ_to: [],
+        cp_height: [OPT_SCHED[#hugeCp]],
+        epoch: [0],
+        max_cp: OPT_SCHED[#hugeCp],
+    );
+    (_, _, p_empty) = pop_valid_iheap([], 0, [0]);
+    (_, _, p_stale) = pop_valid_iheap([0, 1], 2, [1, 0]);
+    blk_od = blk with {
+        dep0 = [NO_REG, NO_REG, NO_REG, NO_REG],
+        dep1 = [NO_REG, NO_REG, NO_REG, NO_REG],
+        ord_dep = [NO_REG, 0, 1, 2],
+    };
+    ok_ver = verify_schedule(blk, [0, 1, 2, 3])
+        && !verify_schedule(blk, [0, 1])
+        && !verify_schedule(blk, [-1, 1, 2, 3])
+        && !verify_schedule(blk, [0, 9, 2, 3])
+        && !verify_schedule(blk, [0, 0, 2, 3])
+        && !verify_schedule(blk, [1, 0, 2, 3])
+        && !verify_schedule(blk, [0, 2, 1, 3])
+        && !verify_schedule(blk_od, [1, 0, 2, 3]);
+    ok_lat
+        && cp_key(big_meta, 0) >= 0
+        && kill_key(big_meta, 0, 0) >= 0
+        && kill_delta(blk, ru, 1) <= 1
+        && p_empty == NO_REG
+        && p_stale == 1
+        && ok_ver
+        && meta.max_cp > 0
+}
+
+/// Verifies `sched.zed` vector pressure throttling, reverse `ldp`/`stp` pairing, stale `kill_heap`, and
+/// `bench.zed` builders/extractors/errors.
+test_sched_edges_and_bench_workloads() -> bool {
+    m_x64 = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#x86_64Linux)));
+    m_a64 = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#aarch64Macos)));
+    st = loop i {
+        initial .ops: [int] = [];
+        initial .iv: [int] = [];
+        initial .d0: [int] = [];
+        initial .d1: [int] = [];
+        while i < OPT_SCHED[#vecTotal];
+        if i < OPT_SCHED[#vecLoads] {
+            ops*.push(SOP[#load]);
+            iv*.push(1);
+            d0*.push(NO_REG);
+            d1*.push(NO_REG);
+        } else {
+            k = i - OPT_SCHED[#vecLoads];
+            ops*.push(SOP[#fpFma]);
+            iv*.push(1);
+            d0*.push(k * 2);
+            d1*.push(k * 2 + 1);
+        };
+    };
+    b_vec = SchedBlock(
+        num_nodes: OPT_SCHED[#vecTotal],
+        cryptosafe: false,
+        ops: st.ops,
+        is_vec: st.iv,
+        is_secret: fill_i(OPT_SCHED[#vecTotal], 0),
+        dep0: st.d0,
+        dep1: st.d1,
+        ord_dep: fill_i(OPT_SCHED[#vecTotal], NO_REG),
+        base_reg: fill_i(OPT_SCHED[#vecTotal], NO_REG),
+        mem_off: fill_i(OPT_SCHED[#vecTotal], 0),
+    );
+    r_vec = schedule_block(m_x64, b_vec);
+    b_a64 = SchedBlock(
+        num_nodes: 6,
+        cryptosafe: false,
+        ops: [SOP[#load], SOP[#load], SOP[#div], SOP[#store], SOP[#alu], SOP[#alu]],
+        is_vec: [0, 0, 0, NO_REG, 0, 0],
+        is_secret: [0, 0, 0, 0, 0, 0],
+        dep0: [NO_REG, NO_REG, 1, 2, 0, 0],
+        dep1: [NO_REG, NO_REG, NO_REG, NO_REG, 0, 4],
+        ord_dep: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
+        base_reg: [A64_GPR[#fp], A64_GPR[#fp], NO_REG, A64_GPR[#fp], NO_REG, NO_REG],
+        mem_off: [16, 24, 0, 48, 0, 0],
+    );
+    r_a64 = schedule_block(m_a64, b_a64);
+    // Targeted edge blocks for `sched.zed`:
+    // 1. 3 adjacent AArch64 loads `[16, 24, 32]` so `p_lo` is already scheduled when `[32]` looks downward.
+    b_tri = SchedBlock(
+        num_nodes: 3,
+        cryptosafe: false,
+        ops: [SOP[#load], SOP[#load], SOP[#load]],
+        is_vec: [0, 0, 0],
+        is_secret: [0, 0, 0],
+        dep0: [NO_REG, NO_REG, NO_REG],
+        dep1: [NO_REG, NO_REG, NO_REG],
+        ord_dep: [NO_REG, NO_REG, NO_REG],
+        base_reg: [A64_GPR[#fp], A64_GPR[#fp], A64_GPR[#fp]],
+        mem_off: [16, 24, 32],
+    );
+    r_tri = schedule_block(m_a64, b_tri);
+    // 2. Stale `kill_heap` fallback under tight pressure (`gpr_pressure_limit = 1`) + `rem == 2 -> 1` with
+    //    one ready successor and one non-ready successor, plus dual-branch fusion (`fn >= 0`) & Wasm no-fuse.
+    m_tight = m_x64 with { gpr_pressure_limit = 1 };
+    b_stale = SchedBlock(
+        num_nodes: 6,
+        cryptosafe: false,
+        ops: [SOP[#cmpTest], SOP[#branch], SOP[#branch], SOP[#load], SOP[#load], SOP[#alu]],
+        is_vec: [NO_REG, NO_REG, NO_REG, 0, 0, 0],
+        is_secret: [0, 0, 0, 0, 0, 0],
+        dep0: [NO_REG, 0, 0, NO_REG, NO_REG, 3],
+        dep1: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, 4],
+        ord_dep: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
+        base_reg: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
+        mem_off: [0, 0, 0, 0, 0, 0],
+    );
+    r_stale = schedule_block(m_tight, b_stale);
+    m_wasm = arch_sched_model_from_reg(arch_reg_model_from_abi(abi_spec_for_tag(#wasm32Wasi)));
+    r_wasm = schedule_block(m_wasm, b_stale);
+    // 3. Cross-epoch `@cryptosafe` successor (`same_ep == false`) + `rem == 2 -> 1` ready vs non-ready succs.
+    b_ep = SchedBlock(
+        num_nodes: 5,
+        cryptosafe: true,
+        ops: [SOP[#load], SOP[#alu], SOP[#alu], SOP[#cryptoBarrier], SOP[#alu]],
+        is_vec: [0, 0, 0, NO_REG, 0],
+        is_secret: [1, 1, 1, 0, 1],
+        dep0: [NO_REG, 0, 0, NO_REG, 0],
+        dep1: [NO_REG, NO_REG, NO_REG, NO_REG, 1],
+        ord_dep: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
+        base_reg: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
+        mem_off: [0, 0, 0, 0, 0],
+    );
+    r_ep = schedule_block(m_a64, b_ep);
+    b_cyc = SchedBlock(
+        num_nodes: 2,
+        cryptosafe: false,
+        ops: [SOP[#alu], SOP[#alu]],
+        is_vec: [0, 0],
+        is_secret: [0, 0],
+        dep0: [1, 0],
+        dep1: [NO_REG, NO_REG],
+        ord_dep: [NO_REG, NO_REG],
+        base_reg: [NO_REG, NO_REG],
+        mem_off: [0, 0],
+    );
+    r_cyc = schedule_block(m_x64, b_cyc);
+    ra_p = bench_build_ra_workload(20);
+    bad_ra = ra_p with { fixed_reg = si(ra_p.fixed_reg, 0, X64_GPR[#rsp]) };
+    sb0 = bench_build_sched_workload(16, false);
+    sb1 = bench_build_sched_workload(16, true);
+    bad_f = synthesize_call_frame(
+        abi_spec_for_tag(#x86_64Linux),
+        [OPT_SCHED[#badId]],
+        [],
+        16,
+        0,
+        false,
+        false,
+    );
+    all_ok(
+        [
+            verify_schedule(b_vec, r_vec.order) && r_vec.peak_vec_live > 0 && r_vec.throttle_events > 0,
+            verify_schedule(b_a64, r_a64.order) && r_a64.paired_ldp_stp == 1 && gi(r_a64.order, 0, -1) == 1,
+            verify_schedule(b_tri, r_tri.order) && verify_schedule(b_stale, r_stale.order),
+            verify_schedule(b_stale, r_wasm.order) && verify_schedule(b_ep, r_ep.order),
+            r_cyc.order.len == 0 && !verify_schedule(b_cyc, r_cyc.order),
+            bench_run_ra_workload(ra_p, TARGET_ID[#x86_64Linux]) > 0,
+            bench_run_ra_workload(ra_p, OPT_SCHED[#badId]) == -1,
+            bench_run_ra_workload(bad_ra, TARGET_ID[#x86_64Linux]) == -2,
+            bench_run_sched_workload(sb0, TARGET_ID[#x86_64Linux]) > 0,
+            bench_run_sched_workload(sb1, TARGET_ID[#aarch64Macos]) > 0,
+            bench_run_sched_workload(sb0, OPT_SCHED[#badId]) == -1,
+            bench_run_sched_workload(b_cyc, TARGET_ID[#x86_64Linux]) == -2,
+            bench_concat_frame_bytes(bad_f).len == 0,
+            extract_x64_win64_large_frame_bytes().len > 40,
+            extract_arm64_win_large_frame_bytes().len > 40,
+            extract_win64_seh_bundle().len > 20,
+            extract_win_arm64_seh_bundle().len > 20,
+            verify_pressure_throttling_workload() >= 100,
+            verify_cross_isa_par_copy() == 1,
+        ],
+    )
+}

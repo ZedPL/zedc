@@ -1,0 +1,478 @@
+//! End-to-end tests for global cache (`#cacheStatus`, `#cacheGc`), proof trust audit (`#proofAudit`),
+//! anti-cheating Lean kernel gate (`#kernelGate`), optimizer fallback ledger (`#optLedger`), Phase D
+//! fixpoint/DDC/4-way/oracle verifier (`#diffFixpoint`), and top-level fail-closed `router` dispatch.
+
+import driver.global_cache.cache_key.{
+    CacheKeyInput,
+    ZediExportItem,
+    ZediInterfaceSummary,
+    build_cache_key,
+    zedi_export_sig_hash,
+};
+import driver.global_cache.cache_verify.{
+    StoredArtifact,
+    VerifyExpectation,
+    ZEDI_SCHEMA_VERSION,
+    build_verified_artifact,
+};
+import driver.global_cache.lru_index.{CacheEntry, lru_index_new, lru_insert};
+import hash.digest.{digest_zero};
+import opt.fallback_ledger.collector.{ledger_empty, ledger_record};
+import opt.fallback_ledger.types.{FallbackCause, OptFallback};
+import verify.kernel_gate.baseline_lock.{build_baseline_manifest};
+import verify.kernel_gate.tamper_suite.{clean_baseline_axioms_text, clean_baseline_source};
+import verify.proof_audit.trust_closure.{
+    AssumeAxiom,
+    CapabilityGrant,
+    ForeignBoundary,
+    TrustGraph,
+    UnverifiedWaiver,
+    make_verified_node,
+};
+import zedc.cli_tools_wire.router.{dispatch_tool_subcmd, render_tool_output, run_tool_argv};
+import zedc.cli_tools_wire.subcmd_types.{
+    CachePayload,
+    DiffFixpointPayload,
+    FourWayProgramInput,
+    KernelGatePayload,
+    OptLedgerPayload,
+    ProofAuditPayload,
+    ToolFlags,
+    ToolInvocation,
+    ToolSubcmd,
+};
+import zedc.cli_tools_wire.trust_and_cache_dispatch.{
+    dispatch_cache_gc_stateful,
+    dispatch_cache_status_stateful,
+};
+import zedc.core.text.{str_contains};
+import zedc.diff_harness.fixpoint.{DdcStagePair, HermeticEnvSpec, StageArtifact};
+import zedc.diff_harness.four_way.{CorpusCaseResult, ElfHygiene, LaneResult};
+import zedc.lsp_json_lex.{json_as_str, json_get};
+import zedc.lsp_json_parse.{parse_json};
+
+/// Named numeric constants for cache, exit-status, and Phase D fixtures.
+local CK = {
+    #exit_ok -> 0,
+    #exit_fail -> 1,
+    #exit_usage -> 2,
+    #cap_100 -> 100,
+    #cap_250 -> 250,
+    #sz_40 -> 40,
+    #sz_50 -> 50,
+    #sz_120 -> 120,
+    #elf_bytes -> 12000,
+};
+
+/// Canonical 64-hex SHA-256 fixtures for Phase D fixpoint/DDC verification.
+local H_S1_OBJ = "1111111111111111111111111111111111111111111111111111111111111111";
+
+local H_S1_BIN = "2222222222222222222222222222222222222222222222222222222222222222";
+
+local H_OFF_OBJ = "3333333333333333333333333333333333333333333333333333333333333333";
+
+local H_OFF_BIN = "4444444444444444444444444444444444444444444444444444444444444444";
+
+local H_S23_OBJ = "ad75b0e6c9fd1646c172e5be8616406f20f40bef4174ed8af810b556328542c0";
+
+local H_S23_BIN = "c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371";
+
+local H_DRIFT_BIN = "ffbf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371";
+
+/// Returns `true` when [payload] parses as valid RFC-8259 JSON matching schema and [subcmd_lbl].
+local check_json_envelope(payload: Utf8String, subcmd_lbl: Utf8String) -> bool {
+    match parse_json(payload) {
+        #err(_) -> false,
+        #ok(doc) -> {
+            sub = match json_get(doc, doc.root, "subcommand") {
+                #none -> "",
+                id -> json_as_str(doc, id) else #none -> @sentinel "",
+            };
+            sub == subcmd_lbl
+        },
+    }
+}
+
+/// Builds a passing [DiffFixpointPayload] fixture exercising 3-stage, DDC, 4-way, and oracle gates.
+local mk_diff_payload() -> DiffFixpointPayload {
+    herm = HermeticEnvSpec(env_cleared: true, source_date_epoch: 0, path_isolated: true);
+    s1 = StageArtifact(
+        stage_name: "stage1_full",
+        workdir: "/tmp/pd/s1",
+        obj_sha256: H_S1_OBJ,
+        bin_sha256: H_S1_BIN,
+        byte_size: 400000,
+        build_ms: 1200,
+        max_rss_kb: 90000,
+    );
+    s2 = StageArtifact(
+        stage_name: "stage2_full",
+        workdir: "/tmp/pd/s2",
+        obj_sha256: H_S23_OBJ,
+        bin_sha256: H_S23_BIN,
+        byte_size: 320000,
+        build_ms: 900,
+        max_rss_kb: 80000,
+    );
+    s3 = s2 with { stage_name = "stage3_full", workdir = "/tmp/pd/s3" };
+    s1_off = s1 with {
+        stage_name = "stage1_off",
+        workdir = "/tmp/pd/s1_off",
+        obj_sha256 = H_OFF_OBJ,
+        bin_sha256 = H_OFF_BIN,
+    };
+    ddc_off = DdcStagePair(stage1: s1_off, stage2: s2 with { workdir = "/tmp/pd/ddc_off" });
+    ddc_rel = DdcStagePair(stage1: s1, stage2: s2 with { workdir = "/tmp/pd/ddc_rel" });
+    lanes = [
+        LaneResult(lane: #kernel, exit_code: 0, stdout: "ok\n", stderr: "", live_objects: 0),
+        LaneResult(lane: #prePeJit, exit_code: 0, stdout: "ok\n", stderr: "", live_objects: 0),
+        LaneResult(lane: #postPeJit, exit_code: 0, stdout: "ok\n", stderr: "", live_objects: 0),
+        LaneResult(lane: #aotElf, exit_code: 0, stdout: "ok\n", stderr: "", live_objects: 0),
+    ];
+    elf = ElfHygiene(size_bytes: CK[#elf_bytes], debug_bytes: 0, has_rpath: false, compiler_symbols: []);
+    rc = CorpusCaseResult(
+        suite: "zed/corpus",
+        case_name: "smoke",
+        exit_code: 0,
+        stdout: "ok\n",
+        stderr: "",
+        live_objects: 0,
+        compile_ms: 50,
+        max_rss_kb: 20000,
+        binary_bytes: CK[#elf_bytes],
+    );
+    DiffFixpointPayload(
+        title: "Phase D Audit",
+        hermetic: herm,
+        stage1: s1,
+        stage2: s2,
+        stage3: s3,
+        ddc_off:,
+        ddc_rel:,
+        four_way_inputs: [FourWayProgramInput(program: "smoke", lanes:, elf:)],
+        rust_cases: [rc],
+        zed_cases: [rc],
+    )
+}
+
+/// Verifies `#cacheStatus` (store, verified hit, `.zedi` cutoff, quarantine, invalid/oversized) and
+/// `#cacheGc`.
+test_cache_status_quarantine_and_lru_gc() -> bool {
+    z1 = ZediInterfaceSummary(
+        module_path: "app.math",
+        schema_version: ZEDI_SCHEMA_VERSION,
+        exports: [ZediExportItem(symbol_name: "add", signature_text: "(int,int)->int", is_public: true)],
+        body_hash: "body_v1",
+    );
+    z2 = z1 with { body_hash = "body_v2" };
+    sig = zedi_export_sig_hash(z1);
+    ki = CacheKeyInput(
+        compiler_version: "0.1.0",
+        target_triple: "x86_64-linux-musl",
+        opt_tier: "O2",
+        flags: ["--dot-assign"],
+        source_hash: "src_h1",
+        transitive_export_sig_hashes: [sig],
+    );
+    k1 = build_cache_key(ki);
+    art1 = build_verified_artifact("0.1.0", sig, [1, 2, 3, 4]);
+    ent1 = CacheEntry(
+        key: k1,
+        artifact_rel_path: "a.zedi",
+        size_bytes: CK[#sz_40],
+        last_used_tick: 0,
+        export_sig_hash: sig,
+        compiler_version: "0.1.0",
+    );
+    exp = VerifyExpectation(
+        expected_schema_version: ZEDI_SCHEMA_VERSION,
+        expected_compiler_version: "0.1.0",
+        expected_export_sig_hash: sig,
+    );
+    empty_arts: Map(Utf8String, StoredArtifact) = Map();
+    // Positive: store + verified hit + `.zedi` body-only early cutoff!
+    (idx1, r_hit) = dispatch_cache_status_stateful(
+        ToolFlags(),
+        CachePayload(
+            index: lru_index_new(CK[#cap_250]),
+            artifacts: empty_arts,
+            key_input: ki,
+            store_entry: ent1,
+            store_artifact: art1,
+            verify_expect: exp,
+            prev_zedi: z1,
+            next_zedi: z2,
+        ),
+    );
+    // Negative: bit-flipped payload -> fail-closed quarantine (`ZEDI_PAYLOAD_BIT_FLIP`) + eviction!
+    tampered = art1 with { payload_bytes = [9, 2, 3, 4] };
+    r_quar = run_tool_argv(
+        ["zedc", "cache", "status", "--lookup", k1],
+        #cacheData(CachePayload(index: idx1, artifacts: empty_arts.set(k1, tampered), verify_expect: exp)),
+    );
+    // Negative: strict miss + invalid negative size + oversized insert + skipped verify.
+    r_miss = run_tool_argv(
+        ["zedc", "cache", "--lookup", "missing_key", "--strict"],
+        #cacheData(CachePayload(index: idx1, artifacts: empty_arts, verify_expect: exp)),
+    );
+    r_bad_sz = run_tool_argv(
+        ["zedc", "cache"],
+        #cacheData(
+            CachePayload(index: idx1, artifacts: empty_arts, store_entry: ent1 with { size_bytes = -1 }),
+        ),
+    );
+    r_over = run_tool_argv(
+        ["zedc", "cache"],
+        #cacheData(
+            CachePayload(index: idx1, artifacts: empty_arts, store_entry: ent1 with { size_bytes = 999 }),
+        ),
+    );
+    r_no_art = run_tool_argv(
+        ["zedc", "cache"],
+        #cacheData(
+            CachePayload(index: idx1, artifacts: empty_arts, store_entry: ent1 with { key = "k_meta" }),
+        ),
+    );
+    // Cache GC: insert 4 entries (40B + 50B + 40B + oversized 120B) then shrink to 100B cap -> evicts
+    // oldest + oversized!
+    (g1, ri1) = lru_insert(lru_index_new(CK[#cap_250]), ent1 with { key = "k_old", size_bytes = CK[#sz_40] });
+    (g2, ri2) = lru_insert(g1, ent1 with { key = "k_mid", size_bytes = CK[#sz_50] });
+    (g3, ri3) = lru_insert(g2, ent1 with { key = "k_new", size_bytes = CK[#sz_40] });
+    (g4, ri4) = lru_insert(g3, ent1 with { key = "k_big", size_bytes = CK[#sz_120] });
+    ok_seed = ri1 is #ok(_) && ri2 is #ok(_) && ri3 is #ok(_) && ri4 is #ok(_);
+    (gc_idx, r_gc) = dispatch_cache_gc_stateful(
+        ToolFlags(max_bytes: CK[#cap_100]),
+        CachePayload(index: g4, artifacts: empty_arts),
+    );
+    r_gc_def = run_tool_argv(
+        ["zedc", "cache", "gc"],
+        #cacheData(CachePayload(index: gc_idx, artifacts: empty_arts)),
+    );
+    ok_hit = r_hit.exit_code == CK[#exit_ok]
+        && check_json_envelope(r_hit.json_payload, "cache-status")
+        && str_contains(r_hit.json_payload, "\"lookup_status\":\"hit_verified\"")
+        && str_contains(r_hit.json_payload, "\"zedi_cutoff_hit\":true");
+    ok_neg = r_quar.exit_code == CK[#exit_fail]
+        && str_contains(r_quar.json_payload, "ZEDI_PAYLOAD_BIT_FLIP")
+        && r_miss.exit_code == CK[#exit_fail]
+        && r_bad_sz.exit_code == CK[#exit_fail]
+        && r_over.exit_code == CK[#exit_fail]
+        && r_no_art.exit_code == CK[#exit_ok];
+    ok_gc = ok_seed
+        && r_gc.exit_code == CK[#exit_ok]
+        && check_json_envelope(r_gc.json_payload, "cache-gc")
+        && gc_idx.total_bytes <= CK[#cap_100]
+        && str_contains(r_gc.json_payload, "\"k_big\"")
+        && str_contains(r_gc.json_payload, "\"roundtrip_ok\":true")
+        && r_gc_def.exit_code == CK[#exit_ok];
+    ok_hit && ok_neg && ok_gc
+}
+
+/// Verifies `#proofAudit` pure pass, `--mutate` kill-rate gate, and fail-closed tamper/waiver/strict
+/// rejections.
+test_proof_audit_and_negative_controls() -> bool {
+    // 1. Clean pure-proved graph passes `--strict-pure`.
+    n_pure = make_verified_node("math::pure", #propEq("y", "x"), [], [], [], [], [], false);
+    g_pure = TrustGraph(nodes: [n_pure], manifest_grants: []);
+    r_pure = run_tool_argv(
+        ["zedc", "proof", "--audit", "math::pure", "--no-cache", "--strict-pure"],
+        #proofAuditData(ProofAuditPayload(graph: g_pure)),
+    );
+    // 2. Transitive graph with `@assume` + `CapabilityGrant` + spoofed cache passes `--mutate` (10000 bps).
+    ax = AssumeAxiom(symbol: "app::leaf", axiom_id: "AX-1", prop: #propLe("n", "64"));
+    ffi = ForeignBoundary(symbol: "app::leaf", lib_name: "libc", c_symbol: "memcmp", commutes_all: true);
+    cap = CapabilityGrant(symbol: "app::mid", manifest_cap: "port(Files)", scope: "read:*");
+    n_leaf = make_verified_node("app::leaf", #propTrue, [], [ax], [ffi], [], [], true);
+    n_mid = make_verified_node("app::mid", #propTrue, ["app::leaf"], [], [], [cap], [], true);
+    n_root = make_verified_node("app::root", #propTrue, ["app::mid"], [], [], [], [], false);
+    g_full = TrustGraph(nodes: [n_root, n_mid, n_leaf], manifest_grants: ["port(Files)"]);
+    r_mut_ok = run_tool_argv(
+        ["zedc", "proof", "--audit", "app::root", "--mutate"],
+        #proofAuditData(ProofAuditPayload(graph: g_full)),
+    );
+    // 3. Negative controls: strict-pure on FFI graph, tampered `.zedi` hash, waiver, low-kill mutation suite.
+    r_strict_fail = run_tool_argv(
+        ["zedc", "proof", "--audit", "app::root", "--strict-pure"],
+        #proofAuditData(ProofAuditPayload(graph: g_full)),
+    );
+    g_tamper = TrustGraph(
+        nodes: [n_root with { zedi_export_hash = digest_zero() }, n_mid, n_leaf],
+        manifest_grants: ["port(Files)"],
+    );
+    r_tamper = run_tool_argv(
+        ["zedc", "proof", "--audit", "app::root"],
+        #proofAuditData(ProofAuditPayload(graph: g_tamper)),
+    );
+    w = UnverifiedWaiver(symbol: "app::w", waiver_id: "W-1", reason: "temp");
+    g_waiver = TrustGraph(
+        nodes: [make_verified_node("app::w", #propTrue, [], [], [], [], [w], false)],
+        manifest_grants: [],
+    );
+    r_waiver = run_tool_argv(
+        ["zedc", "proof", "--audit", "app::w"],
+        #proofAuditData(ProofAuditPayload(graph: g_waiver)),
+    );
+    r_mut_fail = run_tool_argv(
+        ["zedc", "proof", "--audit", "math::pure", "--mutate"],
+        #proofAuditData(ProofAuditPayload(graph: g_pure)),
+    );
+    r_pure.exit_code == CK[#exit_ok]
+        && check_json_envelope(r_pure.json_payload, "proof-audit")
+        && r_mut_ok.exit_code == CK[#exit_ok]
+        && str_contains(r_mut_ok.json_payload, "\"kill_rate_bps\":10000")
+        && r_strict_fail.exit_code == CK[#exit_fail]
+        && r_tamper.exit_code == CK[#exit_fail]
+        && str_contains(r_tamper.summary_line, "corrupted .zedi export hash")
+        && r_waiver.exit_code == CK[#exit_fail]
+        && r_mut_fail.exit_code == CK[#exit_fail]
+}
+
+/// Verifies `#kernelGate` self-test (14/14), clean baseline pass, pre-built manifest, and tampered rejection.
+test_kernel_gate_and_tamper_controls() -> bool {
+    clean_src = clean_baseline_source();
+    clean_ax = clean_baseline_axioms_text();
+    r_self = run_tool_argv(["zedc", "kernel-gate", "--self-test"], #noPayload);
+    r_clean = run_tool_argv(
+        ["zedc", "proof", "--kernel-gate"],
+        #kernelGateData(
+            KernelGatePayload(
+                file: "Verify.lean",
+                baseline_source: clean_src,
+                candidate_source: clean_src,
+                axioms_output: clean_ax,
+            ),
+        ),
+    );
+    // Pre-locked manifest branch + tampered `sorry` bypass negative control.
+    ok_pre = match build_baseline_manifest("Verify.lean", clean_src) {
+        (#unterminatedComment | #unterminatedString | #noTheorems) -> false,
+        manifest -> {
+            r_tampered = run_tool_argv(
+                ["zedc", "kernel-gate"],
+                #kernelGateData(
+                    KernelGatePayload(
+                        file: "Verify.lean",
+                        baseline_source: clean_src,
+                        candidate_source: clean_src ++ "\ntheorem cheat : False := by sorry\n",
+                        axioms_output: clean_ax,
+                        expected_manifest: manifest,
+                    ),
+                ),
+            );
+            r_tampered.exit_code == CK[#exit_fail]
+                && check_json_envelope(r_tampered.json_payload, "kernel-gate")
+                && str_contains(r_tampered.json_payload, "\"kind\":\"bypass\"")
+        },
+    };
+    r_no_thm = run_tool_argv(
+        ["zedc", "kernel-gate"],
+        #kernelGateData(
+            KernelGatePayload(
+                file: "Empty.lean",
+                baseline_source: "def x : Nat := 1\n",
+                candidate_source: "def x : Nat := 1\n",
+                axioms_output: "",
+            ),
+        ),
+    );
+    r_missing = run_tool_argv(["zedc", "kernel-gate"], #noPayload);
+    r_self.exit_code == CK[#exit_ok]
+        && str_contains(r_self.summary_line, "killed=14/14")
+        && r_clean.exit_code == CK[#exit_ok]
+        && ok_pre
+        && r_no_thm.exit_code == CK[#exit_fail]
+        && r_missing.exit_code == CK[#exit_usage]
+}
+
+/// Verifies `#optLedger` deterministic merge, filtering, inlay hints, and zero-degradation fail-closed gate.
+test_opt_ledger_and_fallback_violations() -> bool {
+    e1 = OptFallback(
+        func: "hot_loop",
+        span_start: 10,
+        span_end: 40,
+        loss: #simdDeclined,
+        cause: FallbackCause(pass: "simd_vec", reason: "non-unit stride"),
+    );
+    e2 = OptFallback(
+        func: "hot_loop",
+        span_start: 50,
+        span_end: 70,
+        loss: #boundsDynamic,
+        cause: FallbackCause(pass: "bounds_elim", reason: "unknown upper bound"),
+    );
+    l1 = ledger_record(ledger_empty(8), e1);
+    l2 = ledger_record(ledger_empty(8), e2);
+    p_nonempty = OptLedgerPayload(ledgers: [l1, l2], cap: 8);
+    r_ok = run_tool_argv(
+        ["zedc", "opt-audit", "--pass", "simd_vec", "--func", "hot_loop", "--max-fallbacks", "4"],
+        #optLedgerData(p_nonempty),
+    );
+    r_over = run_tool_argv(["zedc", "opt-audit", "--max-fallbacks", "1"], #optLedgerData(p_nonempty));
+    r_strict_fail = run_tool_argv(["zedc", "opt-audit", "--strict"], #optLedgerData(p_nonempty));
+    r_strict_ok = run_tool_argv(
+        ["zedc", "opt-audit", "--strict"],
+        #optLedgerData(OptLedgerPayload(ledgers: [ledger_empty(4)], cap: 4)),
+    );
+    r_ok.exit_code == CK[#exit_ok]
+        && check_json_envelope(r_ok.json_payload, "opt-ledger")
+        && str_contains(r_ok.json_payload, "\"pass_matches\":1")
+        && str_contains(r_ok.json_payload, "\"func_matches\":2")
+        && str_contains(r_ok.json_payload, "simd_declined:1")
+        && r_over.exit_code == CK[#exit_fail]
+        && r_strict_fail.exit_code == CK[#exit_fail]
+        && r_strict_ok.exit_code == CK[#exit_ok]
+}
+
+/// Verifies `#diffFixpoint` passing Phase D gate, Markdown rendering, and fail-closed fixpoint/DDC drift.
+test_diff_fixpoint_pass_and_drift_fail() -> bool {
+    good = mk_diff_payload();
+    r_ok = run_tool_argv(["zedc", "verify-fixpoint", "--markdown", "--json"], #diffFixpointData(good));
+    bad = good with { stage3 = good.stage3 with { bin_sha256 = H_DRIFT_BIN } };
+    r_fail = run_tool_argv(["zedc", "diff-fixpoint"], #diffFixpointData(bad));
+    bad_ddc = good with {
+        ddc_rel = good.ddc_rel with { stage2 = good.ddc_rel.stage2 with { bin_sha256 = H_DRIFT_BIN } },
+    };
+    r_ddc_fail = run_tool_argv(["zedc", "verify-fixpoint"], #diffFixpointData(bad_ddc));
+    r_ok.exit_code == CK[#exit_ok]
+        && check_json_envelope(r_ok.json_payload, "diff-fixpoint")
+        && str_contains(r_ok.json_payload, "\"passed\":true")
+        && str_contains(r_ok.json_payload, "Phase D Audit")
+        && str_contains(render_tool_output(r_ok, true), "zedc.cli_tools_wire.v1")
+        && r_fail.exit_code == CK[#exit_fail]
+        && str_contains(r_fail.summary_line, "diff-fixpoint: FAIL")
+        && r_ddc_fail.exit_code == CK[#exit_fail]
+        && str_contains(r_ddc_fail.summary_line, "ddc=fail")
+}
+
+/// Verifies top-level router fail-closed exit code `2` on invalid argv and mismatched payloads for all 9
+/// subcmds.
+test_router_fail_closed_parse_and_payload_mismatch() -> bool {
+    r_bad_argv = run_tool_argv(["zedc", "unknown-cmd"], #noPayload);
+    subs: [ToolSubcmd] = [
+        #lspWatch,
+        #mcpQuery,
+        #astAudit,
+        #proofAudit,
+        #kernelGate,
+        #cacheStatus,
+        #cacheGc,
+        #optLedger,
+        #diffFixpoint,
+        #sim,
+        #profile,
+    ];
+    bad_pay = #optLedgerData(OptLedgerPayload(ledgers: [], cap: 1));
+    alt_pay = #noPayload;
+    all_rejected = loop i {
+        initial .ok = true;
+        while i < subs.len && ok;
+        sub = subs[i];
+        pay = if sub is #optLedger then alt_pay else bad_pay;
+        rep = dispatch_tool_subcmd(ToolInvocation(subcmd: sub, flags: ToolFlags(), payload: pay));
+        if rep.exit_code != CK[#exit_usage]
+            || !str_contains(rep.summary_line, "missing or mismatched payload") {
+            ok' = false;
+        };
+    }.ok;
+    r_bad_argv.exit_code == CK[#exit_usage] && all_rejected
+}

@@ -1,0 +1,244 @@
+//! Internal plan, provenance, capture-environment, and ZIR arena helpers for `opt.closure_defunc`.
+//!
+//! Mirrors: crates/zed-opt/src/closure_defunc/plan.rs (plus shared `CapEnv`, `DevirtMode`,
+//! `ClosureDefuncCertEntry`, and arena helpers from `clone.rs`, `prune.rs`, `rewrite.rs`, `verify.rs`).
+//!
+//! ## Invariants
+//! - Every arena update (`alloc_value`, `push_value_pool`, `push_region_pool`, `reindex_region_params`)
+//!   bounds-checks before `.set` so Perceus `RC=1` reuse holds with zero `#outOfBounds` traps.
+//! - `CapEnv` resolves `CapRef` handles fail-closed (`#none` on missing entries, never silent sentinels).
+
+import intern.interner.{SymId};
+import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.ir.{ValueDef, ValueOrigin, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Reference to a scalar capture value in the current region's scope.
+type CapRef = #localCap(ValueId)
+    | #forwarded(RegionId, int)
+    | #gammaExtra(NodeId, int)
+    | #helperParam(FuncId, int);
+
+/// Pure closure-returning factory summary (`f(args...) -> Lambda(L, captures)`).
+struct FactoryInfo {
+    owner_name: SymId,
+    lambda_nid: NodeId,
+    param_count: int,
+    result_count: int,
+    capture_param_indices: [int],
+}
+
+/// Concrete known single-lambda closure provenance.
+struct ClosureTarget {
+    lambda_nid: NodeId,
+    owner_name: SymId,
+    param_count: int,
+    result_count: int,
+    captures: [CapRef],
+}
+
+/// Single variant in a small closed-set tagged `Gamma` closure join.
+struct SwitchVariant { lambda_nid: NodeId, owner_name: SymId, captures: [CapRef] }
+
+/// Extra outputs to append to a `Gamma` node for unboxed closure joins.
+struct GammaExtraPlan {
+    branch_values: [[#none | #some(CapRef)]],
+    tag_slots: Map(int, [int]),
+    extra_facts: [EdgeFact],
+}
+
+/// Abstract closure provenance for a `ValueId` in its defining region.
+type ClosureVal = #single(ClosureTarget) | #switchVal(CapRef, int, int, [SwitchVariant]);
+
+/// Planned devirtualization rewrite for one `ApplyTarget::Indirect` node.
+type DevirtKind = #directDevirt(NodeId, SymId, [CapRef]) | #switchDevirt(CapRef, [SwitchVariant]);
+
+/// One planned `ApplyTarget::Indirect` site to devirtualize.
+struct DevirtSite { apply_nid: NodeId, kind: DevirtKind }
+
+/// Planned scalar capture forwarding for a region-entering node.
+struct ForwardPlan {
+    parent_region: RegionId,
+    node: NodeId,
+    caps: [CapRef],
+    child_regions: [RegionId],
+    is_theta: bool,
+}
+
+/// One direct call site to a monomorphic higher-order helper.
+struct HelperCallSite { apply_nid: NodeId, caps: [CapRef] }
+
+/// Planned capture-parameter specialization for a private higher-order helper.
+struct HelperSpecPlan { body_rid: RegionId, cap_facts: [EdgeFact], call_sites: [HelperCallSite] }
+
+/// Complete deterministic devirtualization plan for a `ZirModule`.
+struct DefuncPlan {
+    factories: Map(FuncId, FactoryInfo),
+    helper_specs: Map(FuncId, HelperSpecPlan),
+    region_preorder: [RegionId],
+    forwards: Map(NodeId, ForwardPlan),
+    gamma_extras: Map(NodeId, GammaExtraPlan),
+    sites: [DevirtSite],
+}
+
+/// Returns an empty [DefuncPlan].
+defunc_plan_empty() -> DefuncPlan = DefuncPlan(
+    factories: Map(),
+    helper_specs: Map(),
+    region_preorder: [],
+    forwards: Map(),
+    gamma_extras: Map(),
+    sites: [],
+);
+
+/// Returns `true` iff [plan] has no scheduled indirect devirtualization sites.
+defunc_plan_is_empty(plan: DefuncPlan) -> bool = plan.sites.len == 0;
+
+/// Devirtualization mode recorded in a [ClosureDefuncCertEntry].
+type DevirtMode = #direct | #switch(int);
+
+/// One certified `ApplyTarget::Indirect` devirtualization entry.
+struct ClosureDefuncCertEntry {
+    apply_nid: NodeId,
+    mode: DevirtMode,
+    source_lambdas: [NodeId],
+    specialized_funcs: [FuncId],
+    capture_counts: [int],
+}
+
+/// Capture resolution environment mapping forwarded, gamma-extra, and helper-param [CapRef]s to concrete
+/// `ValueId`s in the rewritten module.
+struct CapEnv {
+    forwarded: Map(int, [ValueId]),
+    gamma_extras: Map(int, [ValueId]),
+    helper_params: Map(int, [ValueId]),
+}
+
+/// Returns an empty [CapEnv].
+cap_env_empty() -> CapEnv = CapEnv(forwarded: Map(), gamma_extras: Map(), helper_params: Map());
+
+/// Looks up `arr[idx]` in `table[key]`, returning `#none` if either key or index is missing.
+local lookup_indexed(table: Map(int, [ValueId]), key: int, idx: int) -> #none | #some(ValueId) {
+    if !table.contains(key) { #none } else {
+        xs = table[key];
+        if idx >= 0 && idx < xs.len { #some(xs[idx]) } else { #none }
+    }
+}
+
+/// Resolves a single [CapRef] in [env] to its concrete `ValueId` (or `#none`).
+cap_env_resolve(env: CapEnv, r: CapRef) -> #none | #some(ValueId) = match r {
+    #localCap(v) -> #some(v),
+    #forwarded(rid, idx) -> lookup_indexed(env.forwarded, rid, idx),
+    #gammaExtra(gnid, idx) -> lookup_indexed(env.gamma_extras, gnid, idx),
+    #helperParam(fid, idx) -> lookup_indexed(env.helper_params, fid, idx),
+};
+
+/// Resolves every [CapRef] in [refs] using [env], returning `#none` if any capture cannot be resolved.
+cap_env_resolve_all(env: CapEnv, refs: [CapRef]) -> #none | #some([ValueId]) {
+    res = loop i {
+        initial .out: [ValueId] = [];
+        initial .ok = true;
+        while i < refs.len && ok;
+        match cap_env_resolve(env, refs[i]) {
+            #none -> {
+                ok' = false;
+            },
+            #some(v) -> {
+                out' = out.push(v);
+            },
+        };
+    };
+    if res.ok then #some(res.out) else #none
+}
+
+/// Allocates a fresh SSA value in [module] with parallel `EdgeFact` entry and returns
+/// `(updated_module, vid)`.
+alloc_value(
+    module: ZirModule,
+    region: RegionId,
+    origin: ValueOrigin,
+    name: #none | #some(SymId),
+    fact: EdgeFact,
+) -> (ZirModule, ValueId) {
+    vid = module.values.len;
+    m1 = module with {
+        values = module.values.push(ValueDef(region:, origin:, name:)),
+        edge_facts = module.edge_facts.push(fact),
+    };
+    (m1, vid)
+}
+
+/// Appends [vals] to `module.value_pool` and returns `(updated_module, IdSpan)`.
+push_value_pool(module: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+    start = module.value_pool.len;
+    pool = loop i {
+        initial .p = module.value_pool;
+        while i < vals.len;
+        p' = p.push(vals[i]);
+    }.p;
+    (module with { value_pool = pool }, { start:, len: vals.len })
+}
+
+/// Appends [rids] to `module.region_pool` and returns `(updated_module, IdSpan)`.
+push_region_pool(module: ZirModule, rids: [RegionId]) -> (ZirModule, IdSpan) {
+    start = module.region_pool.len;
+    pool = loop i {
+        initial .p = module.region_pool;
+        while i < rids.len;
+        p' = p.push(rids[i]);
+    }.p;
+    (module with { region_pool = pool }, { start:, len: rids.len })
+}
+
+/// Re-indexes every `RegionParam` origin on `module.regions[rid].params` to match contiguous `0..params.len`.
+reindex_region_params(module: ZirModule, rid: RegionId) -> ZirModule {
+    if rid < 0 || rid >= module.regions.len { module } else {
+        params = module.regions[rid].params;
+        vals = loop i {
+            initial .vs = module.values;
+            while i < params.len;
+            pvid = params[i];
+            if pvid >= 0 && pvid < vs.len {
+                vd = vs[pvid];
+                vs' = vs.set(pvid, vd with { origin = #regionParam(rid, i) });
+            };
+        }.vs;
+        module with { values = vals }
+    }
+}
+
+/// Collects direct child `RegionId`s owned by [kind] inside [module].
+push_child_regions(module: ZirModule, kind: NodeKind) -> [RegionId] = match kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(brs) -> match zir_region_pool_slice(module, brs) { #none -> [], #some(xs) -> xs },
+    #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) { #none -> [], #some(xs) -> xs },
+    #parFork(_, _, _, brs) -> match zir_region_pool_slice(module, brs) { #none -> [], #some(xs) -> xs },
+    #dagSchedule(_, chunks, _) -> match zir_region_pool_slice(module, chunks) {
+        #none -> [],
+        #some(xs) -> xs,
+    },
+    #elseHandle(body, arms, _) -> {
+        arm_rids = loop i {
+            initial .out: [RegionId] = [];
+            while i < arms.len;
+            idx = arms.start + i;
+            if idx >= 0 && idx < module.else_arm_pool.len {
+                out' = out.push(module.else_arm_pool[idx].handler);
+            };
+        }.out;
+        [body] ++ arm_rids
+    },
+    _ -> [],
+};
+
+/// Returns the `EdgeFact` for capture slot [cap_idx] of `Lambda` node [lambda_nid] in [module].
+lambda_capture_fact(module: ZirModule, lambda_nid: NodeId, cap_idx: int) -> EdgeFact {
+    match zir_node_inputs(module, lambda_nid) {
+        #none -> edge_fact_unknown(),
+        #some(ins) -> if cap_idx >= 0 && cap_idx < ins.len {
+            match zir_edge_fact(module, ins[cap_idx]) { #none -> edge_fact_unknown(), #some(f) -> f }
+        } else { edge_fact_unknown() },
+    }
+}

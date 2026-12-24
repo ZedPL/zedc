@@ -1,0 +1,184 @@
+//! Iterative frame-stack driver loop of the patch VM (`zed/selfhost/zir/patch_interp/vm_run.zed`).
+//!
+//! Mirrors `MAX_THETA_ITERS`, `MAX_CALL_DEPTH`, and `run_region` in `crates/zed-zir/src/patch_interp.rs`
+//! 1-to-1; per-node stepping lives in [zir.patch_interp.vm_core].
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp.rs
+
+import zir.ir.{Region, ZirModule};
+import zir.patch_interp.types.{InterpAtomMap, VmEnv, VmVal, VmValRes};
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+import zir.patch_interp.vm_core.{
+    Frame,
+    OptVmEnv,
+    ThetaState,
+    bind_node_outputs,
+    bind_region_params,
+    read_vals,
+    step_node,
+};
+
+/// Iterative VM execution budgets matching `crates/zed-zir/src/patch_interp.rs`.
+local VM_LIMIT = { #max_theta_iters -> 50000, #max_call_depth -> 256 };
+
+/// Maximum iterations permitted for any `Theta` loop (`50_000`).
+max_theta_iters() -> int = VM_LIMIT[#max_theta_iters];
+
+/// Maximum active frame-stack depth permitted in the iterative VM (`256`).
+max_call_depth() -> int = VM_LIMIT[#max_call_depth];
+
+/// Suspended parent frame paired with the destination `NodeId` awaiting results.
+///
+/// ## Fields
+/// - [parent]: caller [Frame] to resume once the child region finishes.
+/// - [dest_nid]: `NodeId` whose outputs receive child region results.
+/// - [saved_env]: caller environment restored on return (`#none` for inline child regions).
+struct StackEntry { parent: Frame, dest_nid: int, saved_env: OptVmEnv }
+
+/// Mutable execution state threaded linearly across ticks of [run_region].
+///
+/// ## Fields
+/// - [vals]: dense SSA value table indexed by `ValueId`.
+/// - [stack]: explicit call/region frame stack.
+/// - [cur]: currently executing [Frame].
+struct VmState { vals: VmEnv, stack: [StackEntry], cur: Frame }
+
+/// Outcome of one iterative tick of [run_region] (`#cont`, `#done`, or `#err`).
+type VmTickRes = #cont(VmState) | #done(VmVal) | #err(PatchPlanError);
+
+/// Pops the parent frame and binds [out_slice] to `dest_nid`, or returns entry result.
+local pop_or_return_frame(
+    module: ZirModule,
+    vals: VmEnv,
+    stack: [StackEntry],
+    raw_results: [VmVal],
+    out_slice: [VmVal],
+) -> VmTickRes = match stack.pop() {
+    #empty -> if raw_results.len > 0 then #done(raw_results[0]) else #err(
+        patch_eval_err("driver returned zero values"),
+    ),
+    (rest_stack, entry) -> {
+        parent_env = match entry.saved_env { #none -> vals, #some(prev_env) -> prev_env };
+        match bind_node_outputs(module, entry.dest_nid, out_slice, parent_env) {
+            #err(e) -> #err(e),
+            #ok(nv) -> #cont(VmState(vals: nv, stack: rest_stack, cur: entry.parent)),
+        }
+    },
+};
+
+/// Finishes a region once its cursor reaches `reg.nodes.len`, handling `Theta` re-entry or return.
+local finish_region_frame(module: ZirModule, reg: Region, st: VmState) -> VmTickRes {
+    // Unpack `st` before downstream updates so `vals` and `stack` stay at `RC=1`.
+    vals = st.vals;
+    stack = st.stack;
+    cur = st.cur;
+    match read_vals(vals, reg.results) {
+        #err(e) -> #err(e),
+        #ok(results) -> match cur.theta_loop {
+            #none -> pop_or_return_frame(module, vals, stack, results, results),
+            #some(th) -> if results.len <= 0 then #err(
+                patch_eval_err("ThetaBody result[0] is not Bool"),
+            ) else match results[0] {
+                #boolVal(cont) -> {
+                    tail = results.slice(1, results.len);
+                    if !cont { pop_or_return_frame(module, vals, stack, results, tail) } else if th.iters + 1
+                        > max_theta_iters() { #err(patch_eval_err("Theta iteration budget exceeded")) } else {
+                        // Rebind `ThetaBody` parameters with `results[1..]` for next iteration.
+                        next_th = ThetaState(body: th.body, iters: th.iters + 1);
+                        match bind_region_params(module, th.body, tail, vals) {
+                            #err(e) -> #err(e),
+                            #ok(nv) -> #cont(
+                                VmState(
+                                    vals: nv,
+                                    stack:,
+                                    cur: Frame(region: th.body, cursor: 0, theta_loop: #some(next_th)),
+                                ),
+                            ),
+                        }
+                    }
+                },
+                _ -> #err(patch_eval_err("ThetaBody result[0] is not Bool")),
+            },
+        },
+    }
+}
+
+/// Advances the iterative VM by one node step or one region exit transition.
+local step_vm_tick(
+    module: ZirModule,
+    st: VmState,
+    atom_map: InterpAtomMap,
+) -> VmTickRes = match module.regions[st.cur.region] {
+    #outOfBounds -> #err(patch_eval_err("region out of bounds")),
+    reg -> match reg.nodes[st.cur.cursor] {
+        #outOfBounds -> finish_region_frame(module, reg, st),
+        nid -> {
+            // Unpack `st` before `step_node` so `vals` and `stack` mutate at `RC=1`.
+            vals = st.vals;
+            stack = st.stack;
+            adv_cur = st.cur with { cursor = st.cur.cursor + 1 };
+            match step_node(module, nid, vals, atom_map) {
+                #err(e) -> #err(e),
+                #ok(out) -> match out.child {
+                    #none -> #cont(VmState(vals: out.vals, stack:, cur: adv_cur)),
+                    #some(child) -> if stack.len >= max_call_depth() {
+                        #err(patch_eval_err("VM frame depth budget exceeded"))
+                    } else {
+                        // Push suspended parent frame and descend into child region iteratively.
+                        next_stack = stack.push(
+                            StackEntry(parent: adv_cur, dest_nid: nid, saved_env: out.saved_env),
+                        );
+                        #cont(VmState(vals: out.vals, stack: next_stack, cur: child))
+                    },
+                },
+            }
+        },
+    },
+};
+
+/// Executes [entry_region] inside [module] on [args] using an explicit iterative frame stack.
+///
+/// Mirrors `patch_interp::run_region` 1-to-1 with bounded `Theta` iterations (`50_000`) and bounded call
+/// stack depth (`256`).
+///
+/// ## Params
+/// - [module]: lowered `ZirModule`.
+/// - [entry_region]: entry `RegionId`.
+/// - [args]: runtime entry arguments.
+/// - [atom_map]: bijective atom registry.
+///
+/// ## Returns
+/// `#ok(VmVal)` returned by [entry_region], or `#err(PatchPlanError)`.
+run_region(module: ZirModule, entry_region: int, args: [VmVal], atom_map: InterpAtomMap) -> VmValRes {
+    init_env: VmEnv = Map();
+    match bind_region_params(module, entry_region, args, init_env) {
+        #err(e) -> #err(e),
+        #ok(bound_vals) -> {
+            init_st = VmState(
+                vals: bound_vals,
+                stack: [],
+                cur: Frame(region: entry_region, cursor: 0, theta_loop: #none),
+            );
+            // Run strictly iterative frame-stack ticks until top-level return or runtime error.
+            loop {
+                initial state = init_st;
+                initial finished = false;
+                initial .outcome: VmValRes = #err(patch_eval_err("driver returned zero values"));
+                while !finished;
+                match step_vm_tick(module, state, atom_map) {
+                    #cont(next_st) -> {
+                        state' = next_st;
+                    },
+                    #done(v) -> {
+                        finished' = true;
+                        outcome' = #ok(v);
+                    },
+                    #err(e) -> {
+                        finished' = true;
+                        outcome' = #err(e);
+                    },
+                };
+            }.outcome
+        },
+    }
+}

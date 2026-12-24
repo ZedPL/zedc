@@ -1,0 +1,375 @@
+//! Versioned binary encoder and bounds-checked anti-OOM decoder for `ZirModule.keypaths`.
+//!
+//! Mirrors `crates/zed-zir/src/keypath_codec.rs` byte-for-byte in pure `SyntaxMode::DotAssign`. Every
+//! discriminant tag, integer width, anti-OOM count floor (`12` for entries, `2` for steps, `4` for
+//! permutations, `8` for wave coords), and error offset matches Rust `zed-zir` identically.
+//!
+//! Mirrors: crates/zed-zir/src/keypath_codec.rs
+
+import zir.codec_bin_dec_reader.{
+    BinReader,
+    bin_reader_read_count,
+    bin_reader_read_i64,
+    bin_reader_read_opt_u32,
+    bin_reader_read_span,
+    bin_reader_read_sym,
+    bin_reader_read_u32,
+    bin_reader_read_u64,
+    bin_reader_read_u8,
+    read_const_val,
+};
+import zir.codec_bin_wire.{
+    SymEncoder,
+    sym_encoder_lookup,
+    sym_encoder_record,
+    write_const_val,
+    write_i64,
+    write_len,
+    write_opt_u32,
+    write_span,
+    write_u32,
+    write_u64,
+};
+import zir.error.{CodecError};
+import zir.ir.{ZirModule};
+import zir.keypath.{
+    KeyPath,
+    KeyStep,
+    LineageTransform,
+    OriginDescriptor,
+    ValueKeyPath,
+    keypath_from_steps,
+    origin_new,
+};
+import intern.interner.{SymId, sym_id};
+import span.types.{span_synthetic};
+import zir.bytes.{le_bytes_to_uint};
+
+/// Bijective wire-tag map for `LineageTransform` (`0..=5`).
+LINEAGE_TRANSFORM_TAG = {
+    #root <-> 0,
+    #preserve <-> 1,
+    #widen <-> 2,
+    #repack <-> 3,
+    #truncate <-> 4,
+    #genStep <-> 5,
+};
+
+/// Bijective wire-tag map for `KeyStep` (`0..=7`).
+KEY_STEP_TAG = {
+    #constKey <-> 0,
+    #dynamicKey <-> 1,
+    #rank <-> 2,
+    #gen <-> 3,
+    #wave <-> 4,
+    #field <-> 5,
+    #siteRank <-> 6,
+    #seqKey <-> 7,
+};
+
+/// Anti-OOM minimum byte floors and `u32` width for keypath binary decoding.
+local KP_WIRE_C = { #entryFloor -> 12, #stepFloor -> 2, #permFloor -> 4, #waveFloor -> 8, #u32Bytes -> 4 };
+
+/// Records all symbols referenced by `m.keypaths` into [syms] in exact scan order.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [syms]: Owned `SymEncoder`.
+///
+/// ## Returns
+/// Updated `SymEncoder` including all origin labels, field names, and atom keys.
+collect_keypath_syms(m: ZirModule, syms: SymEncoder) -> SymEncoder {
+    if m.keypaths.len == 0 { syms } else {
+        loop i {
+            initial .enc = syms;
+            while i < m.keypaths.len;
+            kp = m.keypaths[i];
+            enc1 = match kp.origin.label { #some(lbl) -> sym_encoder_record(enc, lbl), #none -> enc };
+            // Scan every step for `#field` or `#constKey(#atom(...))` symbols.
+            enc' = loop j {
+                initial .e = enc1;
+                while j < kp.keypath.steps.len;
+                step: KeyStep = kp.keypath.steps[j];
+                e' = match step {
+                    #field(sym) -> sym_encoder_record(e, sym),
+                    #constKey(#atom(sym)) -> sym_encoder_record(e, sym),
+                    _ -> e,
+                };
+            }.e;
+        }.enc
+    }
+}
+
+/// Binary-encodes a `LineageTransform` onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [transform]: Lineage transformation.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_transform(out: [int], transform: LineageTransform) -> [int] {
+    match transform {
+        #root -> out.push(LINEAGE_TRANSFORM_TAG[#root]),
+        #preserve -> out.push(LINEAGE_TRANSFORM_TAG[#preserve]),
+        #widen -> out.push(LINEAGE_TRANSFORM_TAG[#widen]),
+        #repack(perm) -> {
+            o0 = write_len(out.push(LINEAGE_TRANSFORM_TAG[#repack]), perm.len);
+            loop i {
+                initial .acc = o0;
+                while i < perm.len;
+                acc' = write_u32(acc, perm[i]);
+            }.acc
+        },
+        #truncate(kept_levels) -> write_u32(out.push(LINEAGE_TRANSFORM_TAG[#truncate]), kept_levels),
+        #genStep -> out.push(LINEAGE_TRANSFORM_TAG[#genStep]),
+    }
+}
+
+/// Binary-encodes a single `KeyStep` onto [out].
+local write_step(out: [int], step: KeyStep, syms: SymEncoder) -> [int] {
+    match step {
+        #constKey(val) -> write_const_val(out.push(KEY_STEP_TAG[#constKey]), val, syms),
+        #dynamicKey(vid) -> write_u32(out.push(KEY_STEP_TAG[#dynamicKey]), vid),
+        #rank(rank) -> write_u64(out.push(KEY_STEP_TAG[#rank]), rank),
+        #gen(step_idx) -> write_i64(out.push(KEY_STEP_TAG[#gen]), step_idx),
+        #wave(epoch, coords) -> {
+            o0 = write_len(write_u64(out.push(KEY_STEP_TAG[#wave]), epoch), coords.len);
+            loop i {
+                initial .acc = o0;
+                while i < coords.len;
+                acc' = write_u64(acc, coords[i]);
+            }.acc
+        },
+        #field(sym) -> write_u32(out.push(KEY_STEP_TAG[#field]), sym_encoder_lookup(syms, sym)),
+        #siteRank(rank) -> write_u32(out.push(KEY_STEP_TAG[#siteRank]), rank),
+        #seqKey(idx) -> write_u64(out.push(KEY_STEP_TAG[#seqKey]), idx),
+    }
+}
+
+/// Appends the binary `keypaths` section of [m] onto [out].
+///
+/// ## Params
+/// - [out]: Byte accumulator.
+/// - [m]: Source `ZirModule`.
+/// - [syms]: Populated local `SymEncoder`.
+///
+/// ## Returns
+/// Extended byte buffer.
+write_keypaths(out: [int], m: ZirModule, syms: SymEncoder) -> [int] {
+    o0 = write_len(out, m.keypaths.len);
+    loop i {
+        initial .acc = o0;
+        while i < m.keypaths.len;
+        kp = m.keypaths[i];
+        a1 = write_transform(write_opt_u32(write_u32(acc, kp.value), kp.source), kp.transform);
+        a2 = write_len(a1, kp.keypath.steps.len);
+        a3 = loop j {
+            initial .s_acc = a2;
+            while j < kp.keypath.steps.len;
+            step: KeyStep = kp.keypath.steps[j];
+            s_acc' = write_step(s_acc, step, syms);
+        }.s_acc;
+        opt_lbl: #none | #some(int) = match kp.origin.label {
+            #some(s) -> #some(sym_encoder_lookup(syms, s)),
+            #none -> #none,
+        };
+        acc' = write_span(write_opt_u32(a3, opt_lbl), kp.origin.span);
+    }.acc
+}
+
+/// Binary-decodes a `LineageTransform` from [r].
+///
+/// ## Params
+/// - [r]: Binary cursor.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, LineageTransform)`, or `#err(CodecError)`.
+read_transform(r: BinReader) -> (BinReader, LineageTransform) | #err(CodecError) {
+    offset = r.pos;
+    match bin_reader_read_u8(r) {
+        #err(e) -> #err(e),
+        (r1, tag) -> match LINEAGE_TRANSFORM_TAG.inv[tag] {
+            #root -> (r1, #root),
+            #preserve -> (r1, #preserve),
+            #widen -> (r1, #widen),
+            #repack -> match bin_reader_read_count(r1, KP_WIRE_C[#permFloor]) {
+                #err(e) -> #err(e),
+                (r2, len) -> {
+                    w = KP_WIRE_C[#permFloor];
+                    perm = loop i {
+                        initial .acc: [int] = [];
+                        while i < len;
+                        acc' = acc.push(le_bytes_to_uint(r2.bytes, r2.pos + i * w, w));
+                    }.acc;
+                    (BinReader(bytes: r2.bytes, pos: r2.pos + len * w), #repack(perm))
+                },
+            },
+            #truncate -> match bin_reader_read_u32(r1) {
+                #err(e) -> #err(e),
+                (r2, kept_levels) -> (r2, #truncate(kept_levels)),
+            },
+            #genStep -> (r1, #genStep),
+            #outOfBounds -> #err(#unknownTag(offset, "lineage_transform", tag)),
+        },
+    }
+}
+
+/// Binary-decodes a `#wave` coordinate array (`epoch`, `len`, `coords`).
+local read_wave_step(r: BinReader) -> (BinReader, KeyStep) | #err(CodecError) {
+    match bin_reader_read_u64(r) {
+        #err(e) -> #err(e),
+        (r1, epoch) -> match bin_reader_read_count(r1, KP_WIRE_C[#waveFloor]) {
+            #err(e) -> #err(e),
+            (r2, len) -> {
+                w = KP_WIRE_C[#waveFloor];
+                coords = loop i {
+                    initial .acc: [int] = [];
+                    while i < len;
+                    acc' = acc.push(le_bytes_to_uint(r2.bytes, r2.pos + i * w, w));
+                }.acc;
+                (BinReader(bytes: r2.bytes, pos: r2.pos + len * w), #wave(epoch, coords))
+            },
+        },
+    }
+}
+
+/// Binary-decodes a single `KeyStep` from [r] using local symbol table [syms].
+local read_step(r: BinReader, syms: [SymId]) -> (BinReader, KeyStep) | #err(CodecError) {
+    offset = r.pos;
+    match bin_reader_read_u8(r) {
+        #err(e) -> #err(e),
+        (r1, tag) -> match KEY_STEP_TAG.inv[tag] {
+            #constKey -> match read_const_val(r1, syms) {
+                #err(e) -> #err(e),
+                (r2, cv) -> (r2, #constKey(cv)),
+            },
+            #dynamicKey -> match bin_reader_read_u32(r1) {
+                #err(e) -> #err(e),
+                (r2, vid) -> (r2, #dynamicKey(vid)),
+            },
+            #rank -> match bin_reader_read_u64(r1) { #err(e) -> #err(e), (r2, rank) -> (r2, #rank(rank)) },
+            #gen -> match bin_reader_read_i64(r1) {
+                #err(e) -> #err(e),
+                (r2, step_idx) -> (r2, #gen(step_idx)),
+            },
+            #wave -> read_wave_step(r1),
+            #field -> match bin_reader_read_sym(r1, syms) {
+                #err(e) -> #err(e),
+                (r2, sym) -> (r2, #field(sym)),
+            },
+            #siteRank -> match bin_reader_read_u32(r1) {
+                #err(e) -> #err(e),
+                (r2, rank) -> (r2, #siteRank(rank)),
+            },
+            #seqKey -> match bin_reader_read_u64(r1) { #err(e) -> #err(e), (r2, idx) -> (r2, #seqKey(idx)) },
+            #outOfBounds -> #err(#unknownTag(offset, "key_step", tag)),
+        },
+    }
+}
+
+/// Binary-decodes a single `ValueKeyPath` entry from [r].
+local read_one_keypath(r: BinReader, syms: [SymId]) -> (BinReader, ValueKeyPath) | #err(CodecError) {
+    match bin_reader_read_u32(r) {
+        #err(e) -> #err(e),
+        (r1, value) -> match bin_reader_read_opt_u32(r1) {
+            #err(e) -> #err(e),
+            (r2, source) -> match read_transform(r2) {
+                #err(e) -> #err(e),
+                (r3, transform) -> match bin_reader_read_count(r3, KP_WIRE_C[#stepFloor]) {
+                    #err(e) -> #err(e),
+                    (r4, step_count) -> {
+                        st_res = loop j {
+                            initial .cur = r4;
+                            initial .steps: [KeyStep] = [];
+                            initial .ok = true;
+                            initial .err_val: CodecError = #invalidMagic;
+                            while j < step_count && ok;
+                            match read_step(cur, syms) {
+                                #err(e) -> {
+                                    ok' = false;
+                                    err_val' = e;
+                                },
+                                (rn, st) -> {
+                                    cur' = rn;
+                                    steps' = steps.push(st);
+                                },
+                            };
+                        };
+                        if !st_res.ok { #err(st_res.err_val) } else {
+                            match bin_reader_read_opt_u32(st_res.cur) {
+                                #err(e) -> #err(e),
+                                (r5, opt_idx) -> {
+                                    lbl_res: (#none | #some(SymId)) | #err(CodecError) = match opt_idx {
+                                        #none -> #none,
+                                        #some(idx) -> match syms[idx] {
+                                            #outOfBounds -> #err(
+                                                #symbolOutOfBounds(
+                                                    r5.pos - KP_WIRE_C[#u32Bytes],
+                                                    idx,
+                                                    syms.len,
+                                                ),
+                                            ),
+                                            sym -> #some(sym),
+                                        },
+                                    };
+                                    match lbl_res {
+                                        #err(e) -> #err(e),
+                                        label -> match bin_reader_read_span(r5) {
+                                            #err(e) -> #err(e),
+                                            (r6, sp) -> (
+                                                r6,
+                                                ValueKeyPath(
+                                                    value:,
+                                                    source:,
+                                                    transform:,
+                                                    keypath: keypath_from_steps(st_res.steps),
+                                                    origin: origin_new(label, sp),
+                                                ),
+                                            ),
+                                        },
+                                    }
+                                },
+                            }
+                        }
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Decodes the bounds-checked binary `keypaths` section into `m.keypaths`.
+///
+/// ## Params
+/// - [r]: Binary cursor positioned at the keypaths section.
+/// - [syms]: Decoded local symbol table.
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Tuple `(advanced_reader, updated_module)`, or `#err(CodecError)`.
+read_keypaths(r: BinReader, syms: [SymId], m: ZirModule) -> (BinReader, ZirModule) | #err(CodecError) {
+    match bin_reader_read_count(r, KP_WIRE_C[#entryFloor]) {
+        #err(e) -> #err(e),
+        (r1, count) -> {
+            res = loop i {
+                initial .cur = r1;
+                initial .kps = m.keypaths;
+                initial .ok = true;
+                initial .err_val: CodecError = #invalidMagic;
+                while i < count && ok;
+                match read_one_keypath(cur, syms) {
+                    #err(e) -> {
+                        ok' = false;
+                        err_val' = e;
+                    },
+                    (rn, kp) -> {
+                        cur' = rn;
+                        kps' = kps.push(kp);
+                    },
+                };
+            };
+            if res.ok { (res.cur, m with { keypaths = res.kps }) } else { #err(res.err_val) }
+        },
+    }
+}

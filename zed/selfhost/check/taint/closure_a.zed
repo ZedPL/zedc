@@ -1,0 +1,468 @@
+//! Call-graph edge wiring, per-node summary computation, exact cyclic-SCC worklist solver, and monotone
+//! closure-capture / lambda-parameter fixed-point convergence (`design/04-04 §6.1`).
+//!
+//! Mirrors: crates/zed-check/src/taint/closure.rs
+
+import check.taint.bind_helpers_a.{record_def_var_taint, record_value_bind_taint};
+import check.taint.eval.{eval_expr_tree};
+import check.taint.flow_worklist.{join_summary, resolve_all_sink_and_fn_flows, summary_changed};
+import check.taint.hof_carry.{lambda_param_key};
+import check.taint.hof_carry_a.{record_def_outer_capture};
+import check.taint.lattice_a.{taint_set_clean, taint_set_is_clean, taint_set_join};
+import check.taint.param_mask.{
+    ParamMask,
+    outer_captures_empty,
+    outer_captures_join,
+    outer_captures_single,
+    param_mask_empty,
+    param_mask_eq,
+    param_mask_single,
+    param_mask_to_u64_saturated,
+    param_mask_union,
+};
+import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
+import check.taint.sink_flow_a.{CallableMeta, TaintSummary, sentinel_param_taint_info, taint_summary_clean};
+import check.taint.transfer_a.{
+    TaintVal,
+    extract_secret_subset,
+    taint_val_from_set,
+    taint_val_join,
+    taint_val_strip_param_masks,
+    taint_val_with_param_bit,
+};
+import ds.graph.{DiGraph, digraph_successors};
+import ds.id.{NodeId};
+import hash.digest.{digest_zero};
+import resolve.model.{DefId};
+import syntax.ast.ids.{ExprId};
+
+/// Resolves all Phase-1 local/top-level callable and sink value flows to fixed point.
+///
+/// ## Params
+/// - [b]: Taint builder.
+///
+/// ## Returns
+/// Updated `TaintBuilder`.
+resolve_collected_aliases(b: TaintBuilder) -> TaintBuilder = resolve_all_sink_and_fn_flows(b);
+
+/// Seeds local taint map and def-key list for formal parameters of callable [nid].
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callable node index.
+///
+/// ## Returns
+/// `(next_b, locals_map, local_defs)` triple.
+seed_param_locals(b: TaintBuilder, nid: int) -> (TaintBuilder, Map(int, TaintVal), [DefId]) {
+    meta = taint_builder_node(b, nid);
+    if meta.params.len == 0 { (b, Map(), []) } else {
+        lam_eid: ExprId | #none = match meta.key { #lambdaKey(e) -> e, _ -> #none };
+        res = loop idx {
+            initial .cur = b;
+            initial .locs: Map(int, TaintVal) = Map();
+            initial .defs: [DefId] = [];
+            while idx < meta.params.len;
+            p = meta.params[idx];
+            (c2, l2, d2) = match p.def_id {
+                #none -> (cur, locs, defs),
+                d -> {
+                    b0 = p.declared_taint else #none -> @sentinel taint_set_clean();
+                    base = match lam_eid {
+                        #none -> b0,
+                        le -> match cur.lambda_param_taint.get(lambda_param_key(le, idx)) {
+                            #notFound -> b0,
+                            lt -> taint_set_join(b0, lt),
+                        },
+                    };
+                    sec = extract_secret_subset(base, cur.lattice);
+                    tv = taint_val_with_param_bit(taint_val_from_set(base, sec), idx);
+                    cx = if cur.record_flows {
+                        c1 = record_def_outer_capture(
+                            cur,
+                            d,
+                            outer_captures_single(nid, param_mask_single(idx)),
+                        );
+                        if !taint_set_is_clean(base) {
+                            record_def_var_taint(c1, d, taint_val_strip_param_masks(tv))
+                        } else { c1 }
+                    } else { cur };
+                    (cx, locs.set(d.raw, tv), defs.push(d))
+                },
+            };
+            cur' = c2;
+            locs' = l2;
+            defs' = d2;
+        };
+        (res.cur, res.locs, res.defs)
+    }
+}
+
+/// Finalizes a node's `TaintSummary` and return-mask table from evaluated body value [bv].
+///
+/// ## Params
+/// - [b3]: Updated builder after body evaluation.
+/// - [nid]: Callable node index.
+/// - [meta]: Node metadata.
+/// - [bv]: Evaluated body taint value.
+/// - [sink_mask]: Merged parameter sink mask.
+///
+/// ## Returns
+/// `(next_b, TaintSummary)` pair.
+local finish_node_summary(
+    b3: TaintBuilder,
+    nid: int[0..],
+    meta: CallableMeta,
+    bv: TaintVal,
+    sink_mask: ParamMask,
+) -> (TaintBuilder, TaintSummary) = if meta.is_sanitizer {
+    nrm = if nid < b3.node_ret_pmask.len { b3.node_ret_pmask.set(nid, param_mask_empty()) } else {
+        b3.node_ret_pmask
+    };
+    out_t = meta.declared_ret_taint else #none -> @sentinel taint_set_clean();
+    sec = if meta.in_cryptosafe && b3.config.strict_cryptosafe_secrets { bv.secret } else {
+        extract_secret_subset(out_t, b3.lattice)
+    };
+    sum = TaintSummary(
+        value_taint: out_t,
+        domain_taint: taint_set_clean(),
+        secret_taint: sec,
+        param_to_return_mask: 0,
+        param_sink_mask: param_mask_to_u64_saturated(sink_mask),
+        is_sanitizer: true,
+        in_cryptosafe: meta.in_cryptosafe,
+        declared_return_taint: meta.declared_ret_taint,
+        digest: digest_zero(),
+    );
+    (b3 with { node_ret_pmask = nrm }, sum)
+} else {
+    old_rm = if nid < b3.node_ret_pmask.len { b3.node_ret_pmask[nid] } else { param_mask_empty() };
+    next_rm = param_mask_union(old_rm, bv.param_mask);
+    nrm = if nid < b3.node_ret_pmask.len { b3.node_ret_pmask.set(nid, next_rm) } else { b3.node_ret_pmask };
+    decl_ann = meta.declared_annot_taint else #none -> @sentinel taint_set_clean();
+    val = taint_set_join(bv.val, decl_ann);
+    sec = taint_set_join(bv.secret, extract_secret_subset(val, b3.lattice));
+    sum = TaintSummary(
+        value_taint: val,
+        domain_taint: bv.domain,
+        secret_taint: sec,
+        param_to_return_mask: param_mask_to_u64_saturated(next_rm),
+        param_sink_mask: param_mask_to_u64_saturated(sink_mask),
+        is_sanitizer: false,
+        in_cryptosafe: meta.in_cryptosafe,
+        declared_return_taint: meta.declared_ret_taint,
+        digest: digest_zero(),
+    );
+    (b3 with { node_ret_pmask = nrm }, sum)
+};
+
+/// Reads `xs[i]` when in bounds, returning an empty `ParamMask` otherwise.
+local pmask_at(xs: [ParamMask], i: int) -> ParamMask = if i >= 0 && i < xs.len { xs[i] } else {
+    param_mask_empty()
+};
+
+/// Commits evaluated node sink/capture masks, value-bind taint, and final summary for [nid].
+///
+/// ## Params
+/// - [cur]: Builder after evaluating node body and extra expressions.
+/// - [nid]: Callable node index.
+/// - [meta]: Callable node metadata.
+/// - [bv]: Evaluated body taint value.
+/// - [prev_nid]: Outer `cur_eval_nid` to restore.
+/// - [prev_sink]: Outer `cur_sink_pmask` to restore.
+///
+/// ## Returns
+/// `(next_b, summary)` pair.
+local commit_node_summary(
+    cur: TaintBuilder,
+    nid: int[0..],
+    meta: CallableMeta,
+    bv: TaintVal,
+    prev_nid: int | #none,
+    prev_sink: ParamMask,
+) -> (TaintBuilder, TaintSummary) {
+    sink_mask = param_mask_union(cur.cur_sink_pmask, pmask_at(cur.node_sink_pmask, nid));
+    nsm = if nid < cur.node_sink_pmask.len { cur.node_sink_pmask.set(nid, sink_mask) } else {
+        cur.node_sink_pmask
+    };
+    old_cap = if nid < cur.node_captured_pmask.len { cur.node_captured_pmask[nid] } else {
+        outer_captures_empty()
+    };
+    ncap = if bv.outer.entries.len > 0 && nid < cur.node_captured_pmask.len {
+        cur.node_captured_pmask.set(nid, outer_captures_join(old_cap, bv.outer))
+    } else { cur.node_captured_pmask };
+    b2 = cur with {
+        cur_eval_nid = prev_nid,
+        cur_sink_pmask = prev_sink,
+        node_sink_pmask = nsm,
+        node_captured_pmask = ncap,
+    };
+    b3 = if meta.is_value_bind {
+        match meta.key {
+            #defKey(d) -> record_value_bind_taint(b2, d, taint_val_strip_param_masks(bv)),
+            _ -> b2,
+        }
+    } else { b2 };
+    finish_node_summary(b3, nid, meta, bv, sink_mask)
+}
+
+/// Evaluates node [nid]'s body and updates its summary, return/sink masks, and outer captures, clearing
+/// scratch `expr_vals` per callable so memory stays `$O(|fn\_body|)$`.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [nid]: Callable node index.
+/// - [summaries]: Current callable summaries.
+/// - [expr_vals]: Unused legacy scratch parameter (cleared per callable).
+/// - [expr_keys]: Unused legacy scratch key list (cleared per callable).
+///
+/// ## Returns
+/// `(next_b, summary, empty_expr_vals, empty_expr_keys)` tuple.
+compute_node_summary(
+    b: TaintBuilder,
+    nid: int,
+    summaries: [TaintSummary],
+    expr_vals: Map(int, TaintVal),
+    expr_keys: [ExprId],
+) -> (TaintBuilder, TaintSummary, Map(int, TaintVal), [ExprId]) {
+    _ = (expr_vals, expr_keys);
+    if nid < 0 { (b, taint_summary_clean(), Map(), []) } else {
+        meta = taint_builder_node(b, nid);
+        match meta.body {
+            #none -> (b, if nid < summaries.len { summaries[nid] } else { taint_summary_clean() }, Map(), []),
+            body -> {
+                prev_nid = b.cur_eval_nid;
+                prev_sink = b.cur_sink_pmask;
+                (b1, locs0, ldefs0) = seed_param_locals(
+                    b with { cur_eval_nid = nid, cur_sink_pmask = param_mask_empty() },
+                    nid,
+                );
+                r0 = eval_expr_tree(b1, body, meta.in_cryptosafe, summaries, locs0, ldefs0, Map(), [], #none);
+                r1 = if meta.is_value_bind && meta.extra_exprs.len > 0 {
+                    loop i {
+                        initial .cur = r0.b;
+                        initial .bv = r0.val;
+                        initial .locs = r0.locals;
+                        while i < meta.extra_exprs.len;
+                        ex = meta.extra_exprs[i];
+                        rx = eval_expr_tree(
+                            cur,
+                            ex,
+                            meta.in_cryptosafe,
+                            summaries,
+                            locs,
+                            ldefs0,
+                            Map(),
+                            [],
+                            #none,
+                        );
+                        cur' = rx.b;
+                        bv' = taint_val_join(bv, rx.val);
+                        locs' = rx.locals;
+                    }
+                } else {
+                    .cur = r0.b;
+                    .bv = r0.val;
+                    .locs = r0.locals;
+                };
+                (b4, sum) = commit_node_summary(r1.cur, nid, meta, r1.bv, prev_nid, prev_sink);
+                (b4, sum, Map(), [])
+            },
+        }
+    }
+}
+
+/// Builds reverse SCC-internal adjacency list `callee_pos -> [caller_pos]`.
+///
+/// ## Params
+/// - [comp]: SCC vertices.
+/// - [graph]: Call graph.
+///
+/// ## Returns
+/// Reverse adjacency table indexed by position in [comp].
+local build_scc_rev_list(comp: [NodeId], graph: DiGraph) -> [[int[0..]]] {
+    cpos = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < comp.len;
+        m' = m.set(comp[i].raw, i);
+    }.m;
+    rev0 = loop _i {
+        initial .r: [[int[0..]]] = [];
+        while _i < comp.len;
+        r' = r.push([]);
+    }.r;
+    loop i {
+        initial .r = rev0;
+        while i < comp.len;
+        succs = digraph_successors(graph, comp[i]);
+        r' = loop k {
+            initial .acc = r;
+            while k < succs.len;
+            s = succs[k];
+            acc' = match cpos.get(s.raw) {
+                #notFound -> acc,
+                j -> if j >= 0 && j < acc.len {
+                    ev: [int[0..]] = [];
+                    pj: [int[0..]] = acc[j];
+                    acc0: [[int[0..]]] = acc.set(j, ev);
+                    acc0.set(j, pj.push(i))
+                } else { acc },
+            };
+        }.acc;
+    }.r
+}
+
+/// Exact monotone worklist solver for a cyclic SCC [comp] (zero arbitrary iteration cutoff).
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [comp]: SCC vertices.
+/// - [graph]: Call graph.
+/// - [summaries]: Current summaries array.
+/// - [expr_vals]: Scratch expression taint map.
+/// - [expr_keys]: Scratch expression keys.
+///
+/// ## Returns
+/// `(next_b, next_summaries, next_expr_vals, next_expr_keys)` tuple.
+solve_cyclic_scc(
+    b: TaintBuilder,
+    comp: [NodeId],
+    graph: DiGraph,
+    summaries: [TaintSummary],
+    expr_vals: Map(int, TaintVal),
+    expr_keys: [ExprId],
+) -> (TaintBuilder, [TaintSummary], Map(int, TaintVal), [ExprId]) {
+    rev = build_scc_rev_list(comp, graph);
+    init = loop i {
+        initial .iq: Set(int) = Set();
+        initial .q: [int[0..]] = [];
+        while i < comp.len;
+        iq' = iq.insert(i);
+        q' = q.push(i);
+    };
+    run = loop {
+        initial .cur = b;
+        initial .sums = summaries;
+        initial .ev = expr_vals;
+        initial .ek = expr_keys;
+        initial in_q = init.iq;
+        initial queue = init.q;
+        initial head = 0;
+        while head < queue.len;
+        pos = queue[head];
+        iq0 = in_q.remove(pos);
+        nid = if pos < comp.len { comp[pos] } else { NodeId(raw: 0) }.raw;
+        prev_ret = pmask_at(cur.node_ret_pmask, nid);
+        prev_sink = pmask_at(cur.node_sink_pmask, nid);
+        (c1, raw, ev1, ek1) = compute_node_summary(
+            cur with { ret_env_changed = false, param_call_changed = false },
+            nid,
+            sums,
+            ev,
+            ek,
+        );
+        old_sum = if nid >= 0 && nid < sums.len { sums[nid] } else { taint_summary_clean() };
+        joined = join_summary(old_sum, raw);
+        changed = summary_changed(old_sum, joined)
+            || !param_mask_eq(pmask_at(c1.node_ret_pmask, nid), prev_ret)
+            || !param_mask_eq(pmask_at(c1.node_sink_pmask, nid), prev_sink)
+            || c1.param_call_changed
+            || c1.ret_env_changed;
+        (sums2, iq2, q2) = if changed {
+            sx: [TaintSummary] = if nid >= 0 && nid < sums.len { sums.set(nid, joined) } else { sums };
+            preds: [int[0..]] = if pos < rev.len { rev[pos] } else { [] };
+            w = loop k {
+                initial .iq = iq0;
+                initial .q = queue;
+                while k < preds.len;
+                p = preds[k];
+                if !iq.contains(p) {
+                    iq' = iq.insert(p);
+                    q' = q.push(p);
+                };
+            };
+            (sx, w.iq, w.q)
+        } else { (sums, iq0, queue) };
+        cur' = c1;
+        sums' = sums2;
+        ev' = ev1;
+        ek' = ek1;
+        in_q' = iq2;
+        queue' = q2;
+        head' = head + 1;
+    };
+    (run.cur, run.sums, run.ev, run.ek)
+}
+
+/// Builds whole-unit reverse call adjacency and initial worklist queue for closure convergence.
+///
+/// ## Params
+/// - [b]: Taint builder.
+/// - [graph]: Call graph.
+/// - [nested]: Lambda and nested-node indices.
+///
+/// ## Returns
+/// Triple `(rev_adj, in_queue_flags, queue)`.
+seed_closure_worklist(b: TaintBuilder, graph: DiGraph, nested: [int]) -> ([[int]], [bool], [int]) {
+    n = b.nodes.len;
+    rev0 = loop _i {
+        initial .r: [[int]] = [];
+        while _i < n;
+        r' = r.push([]);
+    }.r;
+    rev = loop u {
+        initial .r = rev0;
+        while u < n;
+        succs = digraph_successors(graph, NodeId(raw: u));
+        r' = loop k {
+            initial .acc = r;
+            while k < succs.len;
+            s = succs[k].raw;
+            if s >= 0 && s < acc.len {
+                ev: [int] = [];
+                ps: [int] = acc[s];
+                acc0: [[int]] = acc.set(s, ev);
+                acc' = acc0.set(s, ps.push(u));
+            };
+        }.acc;
+    }.r;
+    iq0 = loop _i {
+        initial .iq: [bool] = [];
+        while _i < n;
+        iq' = iq.push(false);
+    }.iq;
+    s1 = loop i {
+        initial .iq = iq0;
+        initial .q: [int] = [];
+        while i < nested.len;
+        nid = nested[i];
+        if nid >= 0 && nid < n && nid < iq.len && !iq[nid] {
+            iq' = iq.set(nid, true);
+            q' = q.push(nid);
+        };
+    };
+    s2 = loop i {
+        initial .iq = s1.iq;
+        initial .q = s1.q;
+        while i < n;
+        is_def = match taint_builder_node(b, i).key {
+            #paramDefaultKey(_) -> true,
+            #structFieldDefaultKey(_, _) -> true,
+            _ -> false,
+        };
+        if is_def && i < iq.len && !iq[i] {
+            iq' = iq.set(i, true);
+            q' = q.push(i);
+        };
+    };
+    s3 = loop i {
+        initial .iq = s2.iq;
+        initial .q = s2.q;
+        while i < b.dirty_nodes.len;
+        d = b.dirty_nodes[i];
+        if d >= 0 && d < n && d < iq.len && !iq[d] {
+            iq' = iq.set(d, true);
+            q' = q.push(d);
+        };
+    };
+    (rev, s3.iq, s3.q)
+}

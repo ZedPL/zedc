@@ -1,0 +1,337 @@
+//! Faithful $O(E)$ RVSDG lowering for `RankArray` (`PVec`) `patch` and atomic-wave `splice`
+//! (`zed/selfhost/zir/patch_lower_rank.zed`).
+//!
+//! Mirrors `lower_rank_patch`, `emit_rank_patch_body`, and `lower_rank_splice` from
+//! `crates/zed-zir/src/patch_lower_rank.rs` 1-to-1, eliding `#outOfBounds` guards whenever statically
+//! domain-pruned and delegating atomic-wave splice assembly to `zir.patch_lower.rank_splice`.
+//!
+//! Mirrors: crates/zed-zir/src/patch_lower_rank.rs
+
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.facts.{EdgeFact};
+import zir.ir_ops.{PrimOp};
+import zir.patch.{PatchPlan, PatchUpdateOp};
+import zir.theta_lower.{
+    ZirAppender,
+    atom_fact,
+    pure_bool_fact,
+    pure_int_fact,
+    appender_create_region,
+    appender_emit_const,
+    appender_emit_gamma_one,
+    appender_emit_int,
+    appender_emit_prim,
+    appender_set_region_results,
+};
+import zir.patch_lower.rank_splice.{emit_rank_splice_wave};
+import zir.patch_lower.slot_folds.{emit_update_op};
+import zir.patch_lower.types.{LowerAtoms, elem_val_fact};
+import ds.id.{get_int};
+import intern.interner.{StringInterner};
+import zir.arr.{opt_int_or};
+
+/// Per-edit accumulator threading builder state and current `RankArray` `ValueId`.
+///
+/// ## Fields
+/// - [app]: updated `ZirAppender`.
+/// - [atoms]: updated `LowerAtoms`.
+/// - [interner]: updated `StringInterner`.
+/// - [cur]: resulting array `ValueId`.
+local struct RankStepOut { app: ZirAppender, atoms: LowerAtoms, interner: StringInterner, cur: int }
+
+/// Lowers a `RankArray` `patch` plan into [body], eliding `#outOfBounds` guards when pruned.
+///
+/// When `plan.domain_prune.may_emit_oob` is `true`, emits a conjunction checking `edit.key < target.len` for
+/// every edit before dispatching into `emit_rank_patch_body` or returning `#outOfBounds`.
+///
+/// ## Params
+/// - [a]: active `ZirAppender`.
+/// - [body]: enclosing driver body `RegionId`.
+/// - [target]: source array `ValueId`.
+/// - [plan]: validated `RankArray` patch `PatchPlan`.
+/// - [coll_fact]: array collection `EdgeFact`.
+/// - [out_fact]: driver return `EdgeFact` (unioned with `#outOfBounds` when unpruned).
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string `StringInterner`.
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
+lower_rank_patch(
+    a: ZirAppender,
+    body: int,
+    target: int,
+    plan: PatchPlan,
+    coll_fact: EdgeFact,
+    out_fact: EdgeFact,
+    atoms: LowerAtoms,
+    interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+    if !plan.domain_prune.may_emit_oob {
+        // Domain proof discharged all out-of-bounds checks; emit unguarded body directly.
+        emit_rank_patch_body(a, body, target, plan, coll_fact, atoms, interner)
+    } else {
+        span = plan.span;
+        bool_f = pure_bool_fact();
+        a1, len_v = appender_emit_prim(a, body, #arrayLen, [target], pure_int_fact(), span);
+        a2, ok0 = appender_emit_const(a1, body, #bool(true), bool_f, span);
+        // Conjoin `edit.key < target.len` across all rank-level edits.
+        chk = loop idx {
+            initial .cur_a = a2;
+            initial .all_ok = ok0;
+            while idx < plan.edits.len;
+            edit = plan.edits[idx];
+            a3, idx_v = appender_emit_int(cur_a, body, edit.key, span);
+            a4, lt = appender_emit_prim(a3, body, #lt, [idx_v, len_v], bool_f, span);
+            a5, next_ok = appender_emit_prim(a4, body, #and, [all_ok, lt], bool_f, span);
+            cur_a' = a5;
+            all_ok' = next_ok;
+        };
+        specs: [ParamSpec] = [param_spec_new(coll_fact)];
+        // Out-of-bounds branch (`false`): return `#outOfBounds`.
+        a6, br_oob, _ = appender_create_region(chk.cur_a, #gammaBranch, specs);
+        a7, oob_v = appender_emit_const(a6, br_oob, #atom(atoms.oob), atom_fact(atoms.oob), span);
+        a8 = appender_set_region_results(a7, br_oob, [oob_v]);
+        // In-bounds branch (`true`): apply all rank edits sequentially.
+        a9, br_ok, pok = appender_create_region(a8, #gammaBranch, specs);
+        a10, atoms2, int2, updated = emit_rank_patch_body(
+            a9,
+            br_ok,
+            get_int(pok, 0),
+            plan,
+            coll_fact,
+            atoms,
+            interner,
+        );
+        a11 = appender_set_region_results(a10, br_ok, [updated]);
+        a12, out = appender_emit_gamma_one(
+            a11,
+            body,
+            chk.all_ok,
+            [target],
+            [br_oob, br_ok],
+            out_fact,
+            target,
+            span,
+        );
+        (a12, atoms2, int2, out)
+    }
+}
+
+/// Lowers one sticky-guarded `#update` edit on a `RankArray` element inside [reg].
+///
+/// Reads the current element via `ArrayGet`, tests `IsAnyAtom`, and emits a two-branch `Gamma` that applies
+/// [op] and writes via `ArraySet` on normal values while leaving sticky failure atoms untouched.
+///
+/// ## Params
+/// - [a]: active `ZirAppender`.
+/// - [reg]: enclosing `RegionId`.
+/// - [cur_arr]: current array `ValueId`.
+/// - [idx_v]: element index `ValueId`.
+/// - [op]: update operator to apply to non-atom values.
+/// - [inner_specs]: three-parameter branch signature `(arr, idx, old_val)`.
+/// - [coll_fact]: array collection `EdgeFact`.
+/// - [val_fact]: element `EdgeFact`.
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string `StringInterner`.
+/// - [plan]: enclosing `PatchPlan` supplying the source span.
+///
+/// ## Returns
+/// [RankStepOut] carrying the updated appender, atom registry, interner, and resulting array `ValueId`.
+local emit_rank_update_step(
+    a: ZirAppender,
+    reg: int,
+    cur_arr: int,
+    idx_v: int,
+    op: PatchUpdateOp,
+    inner_specs: [ParamSpec],
+    coll_fact: EdgeFact,
+    val_fact: EdgeFact,
+    atoms: LowerAtoms,
+    interner: StringInterner,
+    plan: PatchPlan,
+) -> RankStepOut {
+    span = plan.span;
+    a1, old_v = appender_emit_prim(a, reg, #arrayGet, [cur_arr, idx_v], val_fact, span);
+    a2, is_atom = appender_emit_prim(a1, reg, #isAnyAtom, [old_v], pure_bool_fact(), span);
+    // Normal value branch (`false`): apply `op` and write via `ArraySet`.
+    a3, br_ok, po = appender_create_region(a2, #gammaBranch, inner_specs);
+    po0 = get_int(po, 0);
+    po1 = get_int(po, 1);
+    po2 = get_int(po, 2);
+    upd = emit_update_op(a3, br_ok, po2, op, val_fact, atoms, interner, span);
+    a4, set_arr = appender_emit_prim(upd.app, br_ok, #arraySet, [po0, po1, upd.val], coll_fact, span);
+    a5 = appender_set_region_results(a4, br_ok, [set_arr]);
+    // Sticky atom branch (`true`): leave array untouched.
+    a6, br_st, ps = appender_create_region(a5, #gammaBranch, inner_specs);
+    a7 = appender_set_region_results(a6, br_st, [get_int(ps, 0)]);
+    a8, out = appender_emit_gamma_one(
+        a7,
+        reg,
+        is_atom,
+        [cur_arr, idx_v, old_v],
+        [br_ok, br_st],
+        coll_fact,
+        cur_arr,
+        span,
+    );
+    RankStepOut(app: a8, atoms: upd.atoms, interner: upd.interner, cur: out)
+}
+
+/// Lowers in-bounds `RankArray` `#set` and sticky `#update` edits inside [reg].
+///
+/// `#update` delegates to [emit_rank_update_step] so pre-existing sticky failure atoms pass through
+/// unchanged, whereas `#set` writes unconditionally.
+///
+/// ## Params
+/// - [a]: active `ZirAppender`.
+/// - [reg]: enclosing `RegionId`.
+/// - [cur]: initial array `ValueId`.
+/// - [plan]: validated `RankArray` patch `PatchPlan`.
+/// - [coll_fact]: array collection `EdgeFact`.
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string `StringInterner`.
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, updated_array_val)`.
+local emit_rank_patch_body(
+    a: ZirAppender,
+    reg: int,
+    cur: int,
+    plan: PatchPlan,
+    coll_fact: EdgeFact,
+    atoms: LowerAtoms,
+    interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+    val_fact = elem_val_fact(plan, atoms);
+    span = plan.span;
+    inner_specs: [ParamSpec] = [
+        param_spec_new(coll_fact),
+        param_spec_new(pure_int_fact()),
+        param_spec_new(val_fact),
+    ];
+    // Fold each rank edit linearly over the persistent array edge.
+    st = loop idx {
+        initial .cur_a = a;
+        initial .cur_atoms = atoms;
+        initial .cur_int = interner;
+        initial .cur_arr = cur;
+        while idx < plan.edits.len;
+        edit = plan.edits[idx];
+        a1, idx_v = appender_emit_int(cur_a, reg, edit.key, span);
+        step = match edit.kind {
+            #update -> {
+                op = match edit.update_op { #none -> #identity, #some(u) -> u };
+                emit_rank_update_step(
+                    a1,
+                    reg,
+                    cur_arr,
+                    idx_v,
+                    op,
+                    inner_specs,
+                    coll_fact,
+                    val_fact,
+                    cur_atoms,
+                    cur_int,
+                    plan,
+                )
+            },
+            _ -> {
+                // `#set` overwrites unconditionally, clearing any sticky atom at `idx_v`.
+                a2, val_v = appender_emit_int(a1, reg, opt_int_or(edit.value, 0), span);
+                a3, set_arr = appender_emit_prim(
+                    a2,
+                    reg,
+                    #arraySet,
+                    [cur_arr, idx_v, val_v],
+                    coll_fact,
+                    span,
+                );
+                RankStepOut(app: a3, atoms: cur_atoms, interner: cur_int, cur: set_arr)
+            },
+        };
+        cur_a' = step.app;
+        cur_atoms' = step.atoms;
+        cur_int' = step.interner;
+        cur_arr' = step.cur;
+    };
+    (st.cur_a, st.cur_atoms, st.cur_int, st.cur_arr)
+}
+
+/// Lowers a `RankArray` atomic-wave `splice` plan into [body], guarding bounds when unpruned.
+///
+/// Uses `<=` (`#le`) for gap `#insert` indices (`0..=len`) and `<` (`#lt`) for entry edits (`0..<len`), then
+/// delegates wave assembly to `emit_rank_splice_wave`.
+///
+/// ## Params
+/// - [a]: active `ZirAppender`.
+/// - [body]: enclosing driver body `RegionId`.
+/// - [target]: source array `ValueId`.
+/// - [plan]: validated `RankArray` splice `PatchPlan`.
+/// - [coll_fact]: array collection `EdgeFact`.
+/// - [out_fact]: driver return `EdgeFact`.
+/// - [atoms]: lowering atom registry.
+/// - [interner]: active string `StringInterner`.
+///
+/// ## Returns
+/// 4-tuple `(next_appender, next_atoms, next_interner, result_val)`.
+lower_rank_splice(
+    a: ZirAppender,
+    body: int,
+    target: int,
+    plan: PatchPlan,
+    coll_fact: EdgeFact,
+    out_fact: EdgeFact,
+    atoms: LowerAtoms,
+    interner: StringInterner,
+) -> (ZirAppender, LowerAtoms, StringInterner, int) {
+    if !plan.domain_prune.may_emit_oob {
+        // Domain proof discharged all out-of-bounds checks; emit wave directly.
+        emit_rank_splice_wave(a, body, target, plan, coll_fact, atoms, interner)
+    } else {
+        span = plan.span;
+        bool_f = pure_bool_fact();
+        a1, len_v = appender_emit_prim(a, body, #arrayLen, [target], pure_int_fact(), span);
+        a2, ok0 = appender_emit_const(a1, body, #bool(true), bool_f, span);
+        // Check `key <= len` for `#insert` gap edits and `key < len` for entry edits.
+        chk = loop idx {
+            initial .cur_a = a2;
+            initial .all_ok = ok0;
+            while idx < plan.edits.len;
+            edit = plan.edits[idx];
+            a3, idx_v = appender_emit_int(cur_a, body, edit.key, span);
+            cmp_op: PrimOp = if edit.kind == #insert then #le else #lt;
+            a4, ok = appender_emit_prim(a3, body, cmp_op, [idx_v, len_v], bool_f, span);
+            a5, next_ok = appender_emit_prim(a4, body, #and, [all_ok, ok], bool_f, span);
+            cur_a' = a5;
+            all_ok' = next_ok;
+        };
+        specs: [ParamSpec] = [param_spec_new(coll_fact)];
+        // Out-of-bounds branch (`false`): return `#outOfBounds`.
+        a6, br_oob, _ = appender_create_region(chk.cur_a, #gammaBranch, specs);
+        a7, oob_v = appender_emit_const(a6, br_oob, #atom(atoms.oob), atom_fact(atoms.oob), span);
+        a8 = appender_set_region_results(a7, br_oob, [oob_v]);
+        // In-bounds branch (`true`): run atomic-wave splice assembly.
+        a9, br_ok, pok = appender_create_region(a8, #gammaBranch, specs);
+        a10, atoms2, int2, spliced = emit_rank_splice_wave(
+            a9,
+            br_ok,
+            get_int(pok, 0),
+            plan,
+            coll_fact,
+            atoms,
+            interner,
+        );
+        a11 = appender_set_region_results(a10, br_ok, [spliced]);
+        a12, out = appender_emit_gamma_one(
+            a11,
+            body,
+            chk.all_ok,
+            [target],
+            [br_oob, br_ok],
+            out_fact,
+            target,
+            span,
+        );
+        (a12, atoms2, int2, out)
+    }
+}

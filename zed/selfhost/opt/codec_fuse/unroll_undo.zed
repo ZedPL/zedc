@@ -1,0 +1,493 @@
+//! Speculative collapse of `loop_nest_opt::unroll_tile` 4x-unrolled `#gamma` diamonds back to their
+//! equivalent scalar `#theta`, plus unreachable `#gamma(false)` `#elseHandle` atom reconciliation for
+//! `codec_fuse` (`zed/selfhost/opt/codec_fuse/unroll_undo.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/unroll_undo.rs.
+
+import intern.interner.{SymId};
+import opt.codec_fuse.scan_real.{collect_else_atom_sequence};
+import opt.codec_fuse.types.{NO_IDX, node_tree_uses_val, origin_node_id, push_region_pool, push_val_pool};
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+import opt.laws.compact.{compact_module};
+import opt.laws.index_batch.{batch_new};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_child_regions,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+    remove_nodes_from_region,
+    rewrite_value_in_regions,
+};
+import span.types.{span_synthetic};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_edge_fact};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind, PrimOp, id_span_new};
+import zir.validate.{validate_module};
+
+/// Recognized 4x-unrolled `#gamma` diamond ready to collapse back to its scalar `#theta`.
+local struct UnrollDiamond {
+    /// Region owning `gamma_nid`.
+    parent_rid: RegionId,
+    /// Outer `#gamma(limit > 3 && iv < limit - 3)` node.
+    gamma_nid: NodeId,
+    /// Original scalar `#theta` node inside the false branch.
+    theta_scalar: NodeId,
+    /// Body region of `theta_scalar`.
+    scalar_body: RegionId,
+    /// Guard arithmetic/comparison nodes feeding `gamma_nid` in `parent_rid`.
+    guard_nodes: [NodeId],
+}
+
+/// Speculatively collapses `unroll_tile` 4x `#gamma` diamonds inside [func] into a candidate `ZirModule`,
+/// returning `#none` without mutating when [func] has none or validation fails.
+try_collapse_unrolled_func_candidate(m: ZirModule, func: FuncId) -> #none | #some(ZirModule) {
+    hits = collect_unroll_diamonds(m, func);
+    if hits.len == 0 { #none } else { apply_unroll_diamonds(m, func, hits) }
+}
+
+/// Collapses all `unroll_tile` 4x `#gamma` diamonds inside [func] back to their scalar `#theta`, returning
+/// `(updated_module, collapsed_count)`.
+collapse_unrolled_thetas_in_func(m: ZirModule, func: FuncId) -> (ZirModule, int) {
+    hits = collect_unroll_diamonds(m, func);
+    if hits.len == 0 { (m, 0) } else {
+        match apply_unroll_diamonds(m, func, hits) {
+            #some(compacted) -> (compacted, hits.len),
+            #none -> (m, 0),
+        }
+    }
+}
+
+/// Walks [func]'s region tree collecting all 4x-unrolled `#gamma` diamonds.
+local collect_unroll_diamonds(m: ZirModule, func: FuncId) -> [UnrollDiamond] {
+    if func < 0 || func >= m.funcs.len { [] } else {
+        root = m.funcs[func].body;
+        loop {
+            initial .stack: [RegionId] = [root];
+            initial .hits: [UnrollDiamond] = [];
+            while stack.len > 0;
+            (rest, rid) = stack.pop();
+            nodes = get_region_at(m, rid).nodes;
+            step = loop i {
+                initial .st = rest;
+                initial .acc = hits;
+                while i < nodes.len;
+                nid = nodes[i];
+                (st1, acc1) = match match_unroll4_gamma(m, rid, nid) {
+                    #some((theta_scalar, scalar_body, guard_nodes)) -> (
+                        st,
+                        acc.push(
+                            UnrollDiamond(
+                                parent_rid: rid,
+                                gamma_nid: nid,
+                                theta_scalar:,
+                                scalar_body:,
+                                guard_nodes:,
+                            ),
+                        ),
+                    ),
+                    #none -> {
+                        kids = collect_child_regions(m, get_node_at(m, nid).kind);
+                        s2 = loop k {
+                            initial .sk = st;
+                            while k < kids.len;
+                            sk*.push(kids[k]);
+                        }.sk;
+                        (s2, acc)
+                    },
+                };
+                st' = st1;
+                acc' = acc1;
+            };
+            stack' = step.st;
+            hits' = step.acc;
+        }.hits
+    }
+}
+
+/// Rewrites every matched diamond in [hits] to a cloned scalar `#theta`, validating the result.
+local apply_unroll_diamonds(m: ZirModule, func: FuncId, hits: [UnrollDiamond]) -> #none | #some(ZirModule) {
+    m1 = loop i {
+        initial .mc = m;
+        while i < hits.len;
+        mc' = collapse_one_diamond(mc, hits[i]);
+    }.mc;
+    if func < 0 || func >= m1.funcs.len { #none } else {
+        m2 = compact_module(m1, batch_new(m1, 0));
+        match validate_module(m2) { #ok -> #some(m2), #err(_) -> #none }
+    }
+}
+
+/// Collapses one [hit] diamond in `hit.parent_rid`, splicing the cloned scalar `#theta` before
+/// `hit.gamma_nid`.
+local collapse_one_diamond(m: ZirModule, hit: UnrollDiamond) -> ZirModule {
+    theta_ins = node_ins(m, hit.theta_scalar);
+    g_outs = node_outs(m, hit.gamma_nid);
+    sc_reg = get_region_at(m, hit.scalar_body);
+    p_facts = loop i {
+        initial .fs: [EdgeFact] = [];
+        while i < sc_reg.params.len;
+        fs*.push(match zir_edge_fact(m, sc_reg.params[i]) { #some(ef) -> ef, #none -> edge_fact_unknown() });
+    }.fs;
+    (m1, new_body) = push_empty_region(m, #thetaBody, p_facts, []);
+    nb_params = get_region_at(m1, new_body).params;
+    vm0 = loop i {
+        initial .vm: int ->? ValueId = Map();
+        while i < sc_reg.params.len && i < nb_params.len;
+        vm*.set(sc_reg.params[i], nb_params[i]);
+    }.vm;
+    (m2, vm1, _) = clone_region_nodes_into(m1, hit.scalar_body, new_body, vm0, []);
+    nb_res = loop i {
+        initial .rs: [ValueId] = [];
+        while i < sc_reg.results.len;
+        old_r = sc_reg.results[i];
+        rs*.push(vm1.get(old_r) else #notFound -> @sentinel old_r);
+    }.rs;
+    m3 = if new_body >= 0 && new_body < m2.regions.len {
+        m2 with { regions = m2.regions.set(new_body, m2.regions[new_body] with { results = nb_res }) }
+    } else { m2 };
+    (m4, new_tnid, new_outs) = emit_multi_out_node(
+        m3,
+        hit.parent_rid,
+        hit.gamma_nid,
+        #theta(new_body),
+        theta_ins,
+        g_outs,
+    );
+    sub = loop i {
+        initial .s: int ->? ValueId = Map();
+        while i < g_outs.len && i < new_outs.len;
+        s*.set(g_outs[i], new_outs[i]);
+    }.s;
+    m5 = rewrite_value_in_regions(m4, collect_subtree_regions(m4, hit.parent_rid), sub);
+    dead = collect_unused_guard_nodes(m5, hit.parent_rid, hit.gamma_nid, hit.guard_nodes).push(hit.gamma_nid);
+    _ = new_tnid;
+    remove_nodes_from_region(m5, hit.parent_rid, dead)
+}
+
+/// Emits a multi-output node of [kind] before [before_nid] in [rid], copying edge facts from [old_outs].
+local emit_multi_out_node(
+    m: ZirModule,
+    rid: RegionId,
+    before_nid: NodeId,
+    kind: NodeKind,
+    inputs: [ValueId],
+    old_outs: [ValueId],
+) -> (ZirModule, NodeId, [ValueId]) {
+    (m1, in_span) = push_val_pool(m, inputs);
+    nid = m1.nodes.len;
+    st = loop i {
+        initial .mc = m1;
+        initial .outs: [ValueId] = [];
+        while i < old_outs.len;
+        vid = mc.values.len;
+        fact = match zir_edge_fact(mc, old_outs[i]) { #some(ef) -> ef, #none -> edge_fact_unknown() };
+        mc' = mc with {
+            values = mc.values.push(ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none)),
+            edge_facts = mc.edge_facts.push(fact),
+        };
+        outs*.push(vid);
+    };
+    (m2, out_span) = push_val_pool(st.mc, st.outs);
+    m3 = m2 with {
+        nodes = m2.nodes.push(Node(region: rid, kind:, inputs: in_span, outputs: out_span)),
+        node_spans = m2.node_spans.push(span_synthetic()),
+    };
+    m4 = insert_before_in_region(m3, rid, before_nid, nid);
+    (m4, nid, st.outs)
+}
+
+/// Inserts [nid] into [rid]'s node list immediately before [before_nid].
+local insert_before_in_region(m: ZirModule, rid: RegionId, before_nid: NodeId, nid: NodeId) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len { m } else {
+        reg = m.regions[rid];
+        pos = loop i {
+            initial .p = reg.nodes.len;
+            while i < reg.nodes.len && p == reg.nodes.len;
+            if reg.nodes[i] == before_nid {
+                p' = i;
+            };
+        }.p;
+        nodes1 = loop i {
+            initial .out: [NodeId] = [];
+            while i <= reg.nodes.len;
+            out' = if i == pos && i < reg.nodes.len { out.push(nid).push(reg.nodes[i]) } else if i == pos {
+                out.push(nid)
+            } else if i < reg.nodes.len { out.push(reg.nodes[i]) } else { out };
+        }.out;
+        m with { regions = m.regions.set(rid, reg with { nodes = nodes1 }) }
+    }
+}
+
+/// Returns guard nodes in [guard_nodes] that have no remaining uses outside [gamma_nid] and [guard_nodes].
+local collect_unused_guard_nodes(
+    m: ZirModule,
+    parent_rid: RegionId,
+    gamma_nid: NodeId,
+    guard_nodes: [NodeId],
+) -> [NodeId] {
+    reg = get_region_at(m, parent_rid);
+    loop i {
+        initial .dead: [NodeId] = [];
+        while i < guard_nodes.len;
+        gn = guard_nodes[i];
+        outs = node_outs(m, gn);
+        if outs.len > 0 && !contains_int(reg.results, outs[0]) {
+            gv = outs[0];
+            used = loop j {
+                initial .u = false;
+                while j < reg.nodes.len && !u;
+                other = reg.nodes[j];
+                if other != gamma_nid
+                    && other != gn
+                    && !contains_int(guard_nodes, other)
+                    && node_tree_uses_val(m, other, gv) {
+                    u' = true;
+                };
+            }.u;
+            if !used {
+                dead*.push(gn);
+            };
+        };
+    }.dead
+}
+
+/// Recognizes a 4x-unrolled `#gamma` diamond at [g_nid] inside [parent_rid].
+local match_unroll4_gamma(m: ZirModule, parent_rid: RegionId, g_nid: NodeId) -> #none
+    | #some((NodeId, RegionId, [NodeId])) {
+    match get_node_at(m, g_nid).kind {
+        #gamma(brs) -> {
+            bs = region_pool_list(m, brs);
+            g_ins = node_ins(m, g_nid);
+            if bs.len != 2 || g_ins.len != 1 { #none } else {
+                match collect_unroll_guard_nodes(m, parent_rid, g_ins[0]) {
+                    #none -> #none,
+                    #some(guards) -> {
+                        rs = get_region_at(m, bs[0]);
+                        if rs.params.len != 0 || rs.nodes.len != 1 { #none } else {
+                            ts = rs.nodes[0];
+                            match get_node_at(m, ts).kind {
+                                #theta(sc_body) -> {
+                                    sc_ins = node_ins(m, ts);
+                                    if same_int_list(rs.results, node_outs(m, ts))
+                                        && is_unroll_quad_branch(m, bs[1], sc_ins) {
+                                        #some((ts, sc_body, guards))
+                                    } else { #none }
+                                },
+                                _ -> #none,
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        _ -> #none,
+    }
+}
+
+/// Matches the `And(Gt(limit, 3), Lt(iv, Sub(limit, 3)))` guard feeding an unrolled `#gamma`.
+local collect_unroll_guard_nodes(m: ZirModule, parent_rid: RegionId, cond: ValueId) -> #none
+    | #some([NodeId]) {
+    match prim_output_node(m, cond, #and) {
+        #none -> #none,
+        #some(and_nid) -> {
+            a_ins = node_ins(m, and_nid);
+            if a_ins.len != 2 { #none } else {
+                match (prim_output_node(m, a_ins[0], #gt), prim_output_node(m, a_ins[1], #lt)) {
+                    (#some(gt_nid), #some(lt_nid)) -> {
+                        g0 = push_if_in_region(m, parent_rid, [], and_nid);
+                        g1 = push_if_in_region(m, parent_rid, g0, gt_nid);
+                        g2 = push_if_in_region(m, parent_rid, g1, lt_nid);
+                        lt_ins = node_ins(m, lt_nid);
+                        g3 = if lt_ins.len == 2 {
+                            match prim_output_node(m, lt_ins[1], #sub) {
+                                #some(sub_nid) -> push_if_in_region(m, parent_rid, g2, sub_nid),
+                                #none -> g2,
+                            }
+                        } else { g2 };
+                        gt_ins = node_ins(m, gt_nid);
+                        g4 = if gt_ins.len == 2 {
+                            c3_nid = origin_node_id(m, gt_ins[1]);
+                            is_const = c3_nid != NO_IDX
+                                && match get_node_at(m, c3_nid).kind { #constVal(_) -> true, _ -> false };
+                            if is_const { push_if_in_region(m, parent_rid, g3, c3_nid) } else { g3 }
+                        } else { g3 };
+                        #some(g4)
+                    },
+                    _ -> #none,
+                }
+            }
+        },
+    }
+}
+
+/// Appends [nid] to [xs] when [nid] lives in [rid].
+local push_if_in_region(m: ZirModule, rid: RegionId, xs: [NodeId], nid: NodeId) -> [NodeId] = if get_node_at(
+    m,
+    nid,
+).region
+    == rid { xs.push(nid) } else { xs };
+
+/// Returns `#some(nid)` when [vid] is produced by `#prim(op)`.
+local prim_output_node(m: ZirModule, vid: ValueId, op: PrimOp) -> #none | #some(NodeId) {
+    nid = origin_node_id(m, vid);
+    if nid == NO_IDX { #none } else {
+        hit = match (get_node_at(m, nid).kind, op) {
+            (#prim(#and), #and) -> true,
+            (#prim(#gt), #gt) -> true,
+            (#prim(#lt), #lt) -> true,
+            (#prim(#sub), #sub) -> true,
+            _ -> false,
+        };
+        if hit { #some(nid) } else { #none }
+    }
+}
+
+/// Verifies the `[Theta_4x, Lt, Gamma_tail]` shape of the 4x-unrolled branch [br_quad].
+local is_unroll_quad_branch(m: ZirModule, br_quad: RegionId, sc_ins: [ValueId]) -> bool {
+    rq = get_region_at(m, br_quad);
+    if rq.params.len != 0 || rq.nodes.len != 3 { false } else {
+        (theta_quad, cmp_nid, g_tail) = (rq.nodes[0], rq.nodes[1], rq.nodes[2]);
+        is_qt = match get_node_at(m, theta_quad).kind { #theta(_) -> true, _ -> false }
+            && same_int_list(node_ins(m, theta_quad), sc_ins);
+        is_lt = match get_node_at(m, cmp_nid).kind { #prim(#lt) -> true, _ -> false };
+        if !is_qt || !is_lt { false } else {
+            match get_node_at(m, g_tail).kind {
+                #gamma(tbrs) -> {
+                    tbs = region_pool_list(m, tbrs);
+                    q_outs = node_outs(m, theta_quad);
+                    if tbs.len != 2 { false } else {
+                        rd = get_region_at(m, tbs[0]);
+                        rt = get_region_at(m, tbs[1]);
+                        done_ok = rd.nodes.len == 0 && same_int_list(rd.results, q_outs);
+                        tail_ok = rt.nodes.len == 1
+                            && match get_node_at(m, rt.nodes[0]).kind { #theta(_) -> true, _ -> false }
+                            && same_int_list(node_ins(m, rt.nodes[0]), q_outs)
+                            && same_int_list(node_outs(m, rt.nodes[0]), rt.results);
+                        done_ok && tail_ok && same_int_list(node_outs(m, g_tail), rq.results)
+                    }
+                },
+                _ -> false,
+            }
+        }
+    }
+}
+
+/// Restores duplicate `#elseHandle` atoms dropped when collapsing a 4x-unrolled `#gamma` diamond by emitting
+/// an unreachable `#gamma(false)` witness block, preserving `verify_carrier_codec_cert` parity.
+reconcile_unrolled_else_atoms(m: ZirModule, root: RegionId, pre_else: [SymId]) -> (ZirModule, bool) {
+    post_else = collect_else_atom_sequence(m, root);
+    if same_sym_list(post_else, pre_else) { (m, true) } else if post_else.len >= pre_else.len
+        || !sym_starts_with(pre_else, post_else) { (m, false) } else {
+        (m1, c_false) = emit_simple_const(m, root, #bool(false), #bool);
+        (m2, c_zero) = emit_simple_const(m1, root, #int(0), #int);
+        (m3, br_false) = push_empty_region(m2, #gammaBranch, [], [c_zero]);
+        (m4, br_true) = push_empty_region(m3, #gammaBranch, [], [c_zero]);
+        m5 = loop i {
+            initial .mc = m4;
+            while i < pre_else.len - post_else.len;
+            idx = post_else.len + i;
+            if idx >= 0 && idx < pre_else.len {
+                atom = pre_else[idx];
+                (ma, eb) = push_empty_region(mc, #elseBody, [], [c_zero]);
+                (mb, eh) = push_empty_region(ma, #elseHandler, [edge_fact_unknown()], [c_zero]);
+                arm_start = mb.else_arm_pool.len;
+                mc1 = mb with { else_arm_pool = mb.else_arm_pool.push(ElseArm(atom:, handler: eh)) };
+                arms = id_span_new(arm_start, 1);
+                (mc2, _) = emit_region_node(mc1, br_true, #elseHandle(eb, arms, #none), [], #int);
+                mc' = mc2;
+            };
+        }.mc;
+        (m6, br_span) = push_region_pool(m5, [br_false, br_true]);
+        (m7, _) = emit_region_node(m6, root, #gamma(br_span), [c_false], #int);
+        (m7, same_sym_list(collect_else_atom_sequence(m7, root), pre_else))
+    }
+}
+
+/// Emits a zero-input constant node at the end of [region].
+local emit_simple_const(m: ZirModule, region: RegionId, val: ConstVal, ty: ZirType) -> (ZirModule, ValueId) {
+    cid = m.consts.len;
+    emit_region_node(m with { consts = m.consts.push(val) }, region, #constVal(cid), [], ty)
+}
+
+/// Appends a single-output node of [kind] with [inputs] and [out_ty] to [region].
+local emit_region_node(
+    m: ZirModule,
+    region: RegionId,
+    kind: NodeKind,
+    inputs: [ValueId],
+    out_ty: ZirType,
+) -> (ZirModule, ValueId) {
+    (m1, in_span) = push_val_pool(m, inputs);
+    nid = m1.nodes.len;
+    out_vid = m1.values.len;
+    m2 = m1 with {
+        values = m1.values.push(ValueDef(region:, origin: #nodeOutput(nid, 0), name: #none)),
+        edge_facts = m1.edge_facts.push(edge_fact_typed(out_ty)),
+    };
+    (m3, out_span) = push_val_pool(m2, [out_vid]);
+    m4 = m3 with {
+        nodes = m3.nodes.push(Node(region:, kind:, inputs: in_span, outputs: out_span)),
+        node_spans = m3.node_spans.push(span_synthetic()),
+    };
+    m5 = if region >= 0 && region < m4.regions.len {
+        reg = m4.regions[region];
+        m4 with { regions = m4.regions.set(region, reg with { nodes = reg.nodes.push(nid) }) }
+    } else { m4 };
+    (m5, out_vid)
+}
+
+/// Appends an empty `Region` of [kind] with [param_facts] and [results] to [m].
+local push_empty_region(m: ZirModule, kind: RegionKind, param_facts: [EdgeFact], results: [ValueId]) -> (
+    ZirModule,
+    RegionId,
+) {
+    rid = m.regions.len;
+    st = loop i {
+        initial .mc = m;
+        initial .params: [ValueId] = [];
+        while i < param_facts.len;
+        vid = mc.values.len;
+        mc' = mc with {
+            values = mc.values.push(ValueDef(region: rid, origin: #regionParam(rid, i), name: #none)),
+            edge_facts = mc.edge_facts.push(param_facts[i]),
+        };
+        params*.push(vid);
+    };
+    m1 = st.mc with { regions = st.mc.regions.push(Region(kind:, params: st.params, nodes: [], results:)) };
+    (m1, rid)
+}
+
+/// Compares two integer lists elementwise.
+local same_int_list(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        if get_int(a, i, NO_IDX) != get_int(b, i, NO_IDX) {
+            eq' = false;
+        };
+    }.eq;
+
+/// Compares two `SymId` lists elementwise.
+local same_sym_list(a: [SymId], b: [SymId]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        if a[i].raw != b[i].raw {
+            eq' = false;
+        };
+    }.eq;
+
+/// Returns `true` when [pre] starts with [prefix].
+local sym_starts_with(pre: [SymId], prefix: [SymId]) -> bool = prefix.len <= pre.len
+    && loop i {
+        initial .ok = true;
+        while i < prefix.len && ok;
+        if pre[i].raw != prefix[i].raw {
+            ok' = false;
+        };
+    }.ok;

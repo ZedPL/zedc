@@ -1,0 +1,467 @@
+//! Iterative structural, ownership, arity, and dominance validator.
+//!
+//! Mirrors: crates/zed-zir/src/validate.rs
+//!
+//! Every handle (`RegionId`, `NodeId`, `ValueId`, `FuncId`, `ConstId`) and every flat pool `IdSpan` is
+//! bounds-checked before indexing. Arena ownership lives in `zir.validate_arena`, node arities in
+//! `zir.validate_arity`, intra-region acyclicity and region-tree dominance in `zir.validate_scope`, lexical
+//! value dominance in `zir.validate_scope_tour`, and port-state linearity in `zir.validate_ports`.
+
+import zir.ddg_validate.{check_ddg_ranks};
+import zir.ddg_validate_plans.{check_attached_plans};
+import zir.error.{ZirError};
+import zir.facts.{
+    DomainSummary,
+    EdgeFact,
+    ZirRecordField,
+    ZirType,
+    congruence_is_valid,
+    cost_hint_is_valid,
+    int_interval_is_inverted,
+};
+import zir.ffi_meta_mod.{validate_ffi_metadata};
+import zir.intrinsics_tiers_mod.{validate_intrinsics_metadata};
+import zir.ir.{ZirModule};
+import zir.ir_ops.{NodeKind};
+import zir.keypath_hash.{validate_keypath_entry};
+import zir.linalg_ad_meta_mod.{validate_linalg_ad_metadata};
+import zir.remap_validate.{validate_remap_entry};
+import zir.validate.repr.{check_boundary_reprs};
+import zir.validate_arena.{check_arena_bounds_and_ownership};
+import zir.validate_arity.{validate_all_arities};
+import zir.validate_ports.{validate_port_linearity};
+import zir.validate_scope.{build_region_dominators, check_intra_region_acyclicity};
+import zir.validate_scope_tour.{check_dominance_and_scoping};
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+import zir.ir_ids.{NodeId, ValueId};
+
+/// Computes `O(V + E)` intra-region topological node orders respecting inputs, keypaths, and nested
+/// control-region lexical captures (`compute_region_node_orders`).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok(region_orders)` mapping each `RegionId` to its topological `[NodeId]` order.
+///
+/// ## Fails
+/// The first `ZirError` from region dominator construction or intra-region cycle detection.
+compute_region_node_orders(m: ZirModule) -> #ok([[NodeId]]) | #err(ZirError) = match build_region_dominators(
+    m,
+) {
+    #err(e) -> #err(e),
+    #ok(dom_res) -> {
+        (dom, _) = dom_res;
+        check_intra_region_acyclicity(m, dom)
+    },
+};
+
+/// Validates [m] completely without native recursion, mirroring `validate_module`.
+///
+/// Checks parallel table lengths, edge-fact invariants, attached metadata and plans, arena and pool bounds,
+/// strict region-tree ownership, all node and region arities, boundary representations, required remap
+/// descriptors, intra-region acyclicity, linear port-state discipline, and strict lexical dominance and
+/// scoping, in that order.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when [m] is well formed.
+///
+/// ## Fails
+/// The first `ZirError` found, in the Rust check order.
+validate_module(m: ZirModule) -> #ok | #err(ZirError) {
+    // Each stage runs only if every earlier stage passed, matching the Rust `?` chain.
+    match check_tables_and_facts(m) {
+        #err(e) -> #err(e),
+        #ok -> match check_arena_bounds_and_ownership(m) {
+            #err(e) -> #err(e),
+            #ok -> match build_region_dominators(m) {
+                #err(e) -> #err(e),
+                #ok(dom_res) -> {
+                    (dom, root_regions) = dom_res;
+                    match validate_all_arities(m) {
+                        #err(e) -> #err(e),
+                        #ok -> match check_boundary_reprs(m) {
+                            #err(e) -> #err(e),
+                            #ok -> match check_required_remap_descriptors(m) {
+                                #err(e) -> #err(e),
+                                // Region node orders feed the final dominance and scoping pass.
+                                #ok -> match check_intra_region_acyclicity(m, dom) {
+                                    #err(e) -> #err(e),
+                                    #ok(region_orders) -> match validate_port_linearity(m) {
+                                        #err(e) -> #err(e),
+                                        #ok -> check_dominance_and_scoping(
+                                            m,
+                                            dom,
+                                            root_regions,
+                                            region_orders,
+                                        ),
+                                    },
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Validates `m.entry` when present.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when absent or in bounds, else `#err(#funcOutOfBounds)`.
+local check_entry_handle(m: ZirModule) -> #ok | #err(ZirError) = match m.entry {
+    #none -> #ok,
+    #some(fid) -> if fid < 0 || fid >= m.funcs.len { #err(#funcOutOfBounds(fid, m.funcs.len)) } else { #ok },
+};
+
+/// Checks the parallel table lengths, the entry handle, every edge fact, and the attached metadata tables and
+/// plans, mirroring `check_tables_and_facts`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when every table is consistent.
+///
+/// ## Fails
+/// `#edgeFactTableMismatch`, `#nodeSpanTableMismatch`, `#funcOutOfBounds`, or the first error from the
+/// per-fact, keypath, remap, DDG-rank, intrinsic, or attached-plan checks.
+local check_tables_and_facts(m: ZirModule) -> #ok | #err(ZirError) {
+    if m.edge_facts.len != m.values.len {
+        #err(#edgeFactTableMismatch(m.values.len, m.edge_facts.len))
+    } else if m.node_spans.len != m.nodes.len {
+        #err(#nodeSpanTableMismatch(m.nodes.len, m.node_spans.len))
+    } else {
+        match check_entry_handle(m) {
+            #err(e) -> #err(e),
+            #ok -> match check_edge_facts_from(m, 0) {
+                #err(e) -> #err(e),
+                #ok -> match check_keypath_table_from(
+                    m,
+                    m.values.len,
+                    0,
+                    bitset_with_capacity(m.values.len),
+                ) {
+                    #err(e) -> #err(e),
+                    #ok -> match check_remap_table_from(m, 0, bitset_with_capacity(m.nodes.len)) {
+                        #err(e) -> #err(e),
+                        #ok -> match check_ddg_ranks(m) {
+                            #err(e) -> #err(e),
+                            rank_by_val -> match validate_intrinsics_metadata(m) {
+                                #err(e) -> #err(e),
+                                #ok -> match validate_ffi_metadata(m) {
+                                    #err(e) -> #err(e),
+                                    #ok -> match validate_linalg_ad_metadata(m) {
+                                        #err(e) -> #err(e),
+                                        #ok -> check_attached_plans(m, rank_by_val),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Checks every edge fact in value order starting at [idx].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [idx]: Current value index.
+///
+/// ## Returns
+/// `#ok` when every remaining fact is well formed.
+local check_edge_facts_from(m: ZirModule, idx: int[0..]) -> #ok | #err(ZirError) {
+    if idx >= m.edge_facts.len { #ok } else {
+        // The value handle is the fact's position in the parallel table.
+        match check_one_edge_fact(m, idx, m.edge_facts[idx]) {
+            #err(e) -> #err(e),
+            #ok -> check_edge_facts_from(m, idx + 1),
+        }
+    }
+}
+
+/// Checks one edge fact: its alias region handle, its abstract domain, then its type.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [vid]: Value handle the fact belongs to.
+/// - [fact]: The `EdgeFact` to check.
+///
+/// ## Returns
+/// `#ok` when the fact is well formed.
+///
+/// ## Fails
+/// `#regionOutOfBounds` for a dangling `#region` alias, or the first domain or type error.
+local check_one_edge_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> #ok | #err(ZirError) {
+    alias_res = match fact.alias {
+        #region(rid) -> if rid < 0 || rid >= m.regions.len {
+            #err(#regionOutOfBounds(rid, m.regions.len))
+        } else { #ok },
+        _ -> #ok,
+    };
+    match alias_res {
+        #err(e) -> #err(e),
+        #ok -> {
+            dom_res = match fact.domain { #none -> #ok, d -> check_domain_summary(vid, d) };
+            match dom_res {
+                #err(e) -> #err(e),
+                #ok -> if !cost_hint_is_valid(fact.cost) {
+                    #err(#invalidEdgeFact(vid, "invalid WorkSpan cost hint"))
+                } else { check_type_well_formed(vid, fact.ty) },
+            }
+        },
+    }
+}
+
+/// Checks interval orientation, congruence validity, and finite-set ordering of one domain summary.
+///
+/// ## Params
+/// - [vid]: Value handle the domain belongs to.
+/// - [d]: The `DomainSummary` to check.
+///
+/// ## Returns
+/// `#ok` when the domain is well formed.
+///
+/// ## Fails
+/// `#invalidEdgeFact` naming the first violated invariant.
+local check_domain_summary(vid: ValueId, d: DomainSummary) -> #ok | #err(ZirError) {
+    inverted = match d.interval { #none -> false, iv -> int_interval_is_inverted(iv) };
+    bad_cong = match d.congruence { #none -> false, c -> !congruence_is_valid(c) };
+    unsorted = match d.finite_set { #none -> false, #some(vals) -> !ints_strictly_ascending_from(vals, 0) };
+    // An inverted interval is legal only on the bottom element.
+    if inverted && !d.is_bottom {
+        #err(#invalidEdgeFact(vid, "inverted integer interval on non-bottom domain"))
+    } else if bad_cong {
+        #err(#invalidEdgeFact(vid, "invalid congruence modulus or remainder"))
+    } else if unsorted {
+        #err(#invalidEdgeFact(vid, "finite_set must be strictly ascending without duplicates"))
+    } else { #ok }
+}
+
+/// Returns whether every adjacent pair of [vals] from [i] onward is strictly increasing.
+///
+/// ## Params
+/// - [vals]: Finite-set members.
+/// - [i]: Current element index.
+///
+/// ## Returns
+/// `true` when [vals] from [i] is strictly ascending.
+local ints_strictly_ascending_from(vals: [int], i: int[0..]) -> bool {
+    if i + 1 >= vals.len { true } else if vals[i] < vals[i + 1] {
+        ints_strictly_ascending_from(vals, i + 1)
+    } else { false }
+}
+
+/// Returns whether [ty] is a leaf type with no nested component types.
+///
+/// ## Params
+/// - [ty]: Type to classify.
+///
+/// ## Returns
+/// `true` for scalar, atom, and state types.
+local zir_type_is_leaf(ty: ZirType) -> bool = match ty {
+    (#tuple(_)
+    | #record(_)
+    | #array(_)
+    | #map(_, _)
+    | #set(_)
+    | #range(_)
+    | #func(_, _)
+    | #union(_)) -> false,
+    _ -> true,
+};
+
+/// Appends all types in [items] from [i] onward onto [stack] in-place (`RC=1`).
+///
+/// ## Params
+/// - [stack]: Current type worklist.
+/// - [items]: Child types to push.
+/// - [i]: Next index in [items].
+///
+/// ## Returns
+/// Extended worklist stack.
+local push_types(stack: [ZirType], items: [ZirType], i: int[0..]) -> [ZirType] {
+    if i >= items.len { stack } else { push_types(stack.push(items[i]), items, i + 1) }
+}
+
+/// Walks the type worklist [stack] tail-recursively and returns `true` on the first duplicate record field.
+///
+/// ## Params
+/// - [stack]: Explicit worklist of types to inspect.
+///
+/// ## Returns
+/// `true` when any reachable record contains a duplicate field name.
+local walk_types(stack: [ZirType]) -> bool {
+    if stack.len > 0 {
+        (rest, ty) = stack.pop();
+        // Children are appended in declaration order, so the last one is visited first.
+        (next, dup) = match ty {
+            #record(fields) -> push_record_fields(rest, fields, 0, Map()),
+            (#tuple(items) | #union(items)) -> (push_types(rest, items, 0), false),
+            (#array(elem) | #set(elem) | #range(elem)) -> (rest.push(elem), false),
+            #map(k, v) -> (rest.push(k).push(v), false),
+            #func(params, results) -> (push_types(push_types(rest, params, 0), results, 0), false),
+            _ -> (rest, false),
+        };
+        if dup { true } else { walk_types(next) }
+    } else { false }
+}
+
+/// Walks the type tree rooted at [root] with an explicit stack and rejects duplicate record field names,
+/// mirroring `check_type_well_formed`.
+///
+/// ## Params
+/// - [vid]: Value handle the type belongs to.
+/// - [root]: Root `ZirType`.
+///
+/// ## Returns
+/// `#ok` when no record in the tree repeats a field name.
+///
+/// ## Fails
+/// `#invalidEdgeFact(vid, "record type contains duplicate field name")`.
+check_type_well_formed(vid: ValueId, root: ZirType) -> #ok | #err(ZirError) {
+    // Leaf types skip the stack allocation entirely, as in Rust.
+    has_dup = if zir_type_is_leaf(root) then false else walk_types([root]);
+    if has_dup { #err(#invalidEdgeFact(vid, "record type contains duplicate field name")) } else { #ok }
+}
+
+/// Pushes every field type of [fields] from [i] onto [stack], stopping at the first repeated field name.
+///
+/// ## Params
+/// - [stack]: Current type worklist.
+/// - [fields]: Record fields in declaration order.
+/// - [i]: Current field index.
+/// - [seen]: Field symbols observed so far.
+///
+/// ## Returns
+/// `(next_stack, has_duplicate)`.
+local push_record_fields(stack: [ZirType], fields: [ZirRecordField], i: int[0..], seen: Map(int, bool)) -> (
+    [ZirType],
+    bool,
+) {
+    if i >= fields.len { (stack, false) } else {
+        f = fields[i];
+        // A field symbol already in `seen` is a duplicate field.
+        if seen.contains(f.field.raw) { (stack, true) } else {
+            push_record_fields(stack.push(f.ty), fields, i + 1, seen.set(f.field.raw, true))
+        }
+    }
+}
+
+/// Returns whether [kind] is a remap primitive that requires `NodeRemapInfo` metadata.
+///
+/// ## Params
+/// - [kind]: Node kind to classify.
+///
+/// ## Returns
+/// `true` for `#reindex`, `#group`, `#discard`, and `#classes` primitives.
+local node_needs_remap(kind: NodeKind) -> bool = match kind {
+    #prim(op) -> match op { (#reindex | #group | #discard | #classes) -> true, _ -> false },
+    _ -> false,
+};
+
+/// Marks every node referenced by `m.remaps[i..]` in [has].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [i]: Next remap table index.
+/// - [has]: Running bitset of annotated nodes.
+///
+/// ## Returns
+/// Completed bitset.
+local collect_remap_nodes(m: ZirModule, i: int[0..], has: BitSet) -> BitSet {
+    if i >= m.remaps.len { has } else {
+        (h2, _) = bitset_insert(has, m.remaps[i].node);
+        collect_remap_nodes(m, i + 1, h2)
+    }
+}
+
+/// Verifies every remap primitive from [nid] onward is present in [has_remap].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [has_remap]: Bitset of nodes carrying remap metadata.
+/// - [nid]: Current node index.
+///
+/// ## Returns
+/// `#ok` or `#err(#invalidRemap)` at the first offender.
+local check_remap_nodes_from(m: ZirModule, has_remap: BitSet, nid: int[0..]) -> #ok | #err(ZirError) {
+    if nid >= m.nodes.len { #ok } else if node_needs_remap(m.nodes[nid].kind)
+        && !bitset_contains(has_remap, nid) {
+        #err(#invalidRemap(nid, "remap primitive requires NodeRemapInfo metadata"))
+    } else { check_remap_nodes_from(m, has_remap, nid + 1) }
+}
+
+/// Requires a remap descriptor on every remap primitive, mirroring `check_required_remap_descriptors`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// `#ok` when every remap primitive carries metadata.
+///
+/// ## Fails
+/// `#invalidRemap(node, "remap primitive requires NodeRemapInfo metadata")` at the first offender.
+local check_required_remap_descriptors(m: ZirModule) -> #ok | #err(ZirError) {
+    has_remap = collect_remap_nodes(m, 0, bitset_with_capacity(m.nodes.len));
+    check_remap_nodes_from(m, has_remap, 0)
+}
+
+/// Validates every remap entry from [i] onward and rejects duplicate metadata on one node.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [i]: Current remap entry index.
+/// - [seen]: Nodes already carrying remap metadata.
+///
+/// ## Returns
+/// `#ok` or the first remap validation error.
+local check_remap_table_from(m: ZirModule, i: int[0..], seen: BitSet) -> #ok | #err(ZirError) {
+    if i >= m.remaps.len { #ok } else {
+        info = m.remaps[i];
+        match validate_remap_entry(m, info) {
+            #err(e) -> #err(e),
+            #ok -> {
+                (s2, fresh) = bitset_insert(seen, info.node);
+                if !fresh { #err(#invalidRemap(info.node, "duplicate remap metadata on node")) } else {
+                    check_remap_table_from(m, i + 1, s2)
+                }
+            },
+        }
+    }
+}
+
+/// Validates every keypath entry from [i] onward and rejects duplicate annotations on one value.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [count]: Number of values in `m.values`.
+/// - [i]: Current keypath entry index.
+/// - [seen]: Values already carrying a keypath annotation.
+///
+/// ## Returns
+/// `#ok` or the first keypath validation error.
+local check_keypath_table_from(m: ZirModule, count: int, i: int[0..], seen: BitSet) -> #ok | #err(ZirError) {
+    if i >= m.keypaths.len { #ok } else {
+        kp = m.keypaths[i];
+        match validate_keypath_entry(kp, count) {
+            #err(e) -> #err(e),
+            #ok -> {
+                (s2, fresh) = bitset_insert(seen, kp.value);
+                if !fresh { #err(#invalidKeyPath(kp.value, "duplicate keypath annotation on value")) } else {
+                    check_keypath_table_from(m, count, i + 1, s2)
+                }
+            },
+        }
+    }
+}

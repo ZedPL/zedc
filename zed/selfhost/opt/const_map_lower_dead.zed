@@ -1,0 +1,262 @@
+//! Bug #20 dead constant-map capture detachment (`Gamma` / `ElseHandle`) and dead constant-map producer
+//! elimination (`MapMake`, `MapInverse`, `MapSet`, constant `TupleMake`, and 0-arg helper `Apply`).
+//!
+//! Mirrors: crates/zed-opt/src/const_map_lower_emit.rs
+
+import ds.id.{set_int};
+import opt.const_map_lower_emit.{emit_const_node, zir_set_edge_fact, zir_set_region};
+import opt.const_map_lower_key.{
+    ChildCapRegion,
+    RegionParent,
+    child_capture_regions,
+    extract_map_make_entries,
+    value_const_key,
+};
+import opt.const_map_lower_resolve.{
+    ConstMapFuncEntry,
+    collect_used_values_in_region_tree,
+    replace_node_with_const,
+    resolve_const_map,
+};
+import span.types.{span_synthetic};
+import zir.arr.{get_bool, get_int};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Node, ZirModule, zir_node_inputs, zir_node_outputs};
+
+/// File-local numeric constants.
+local K = { #noId -> -1 };
+
+/// Maximum dead-map fixpoint rounds per region.
+MAX_DEAD_MAP_ROUNDS = 8;
+
+/// State returned by [detach_dead_const_map_captures].
+struct DetachOut { module: ZirModule, detached: bool, unit_cid: int, unit_vid: int }
+
+/// Prepends [nid] to the front of [nodes] (`reg.nodes.insert(0, nid)`).
+local prepend_node(nodes: [int], nid: int) -> [int] = loop i {
+    initial .acc: [int] = [nid];
+    while i < nodes.len;
+    acc*.push(nodes[i]);
+}.acc;
+
+/// Returns `true` iff [nid] is a pure constant-map producer eligible for dead-map elimination.
+local is_const_map_producer(
+    m: ZirModule,
+    nid: int,
+    const_map_funcs: [ConstMapFuncEntry],
+    parent_node: [RegionParent],
+) -> bool {
+    res = if nid >= 0 && nid < m.nodes.len {
+        nd = m.nodes[nid];
+        outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
+        out0 = if outs.len > 0 { outs[0] } else { K[#noId] };
+        match nd.kind {
+            #prim(#mapMake) -> match extract_map_make_entries(m, nid) { #some(_) -> true, #none -> false },
+            #prim(#tupleMake) -> if out0 < 0 { false } else {
+                match value_const_key(m, out0) { #some(_) -> true, #none -> false }
+            },
+            #prim(#mapInverse) -> if out0 < 0 { false } else {
+                match resolve_const_map(m, const_map_funcs, parent_node, out0) {
+                    #some(_) -> true,
+                    #none -> false,
+                }
+            },
+            #prim(#mapSet) -> if out0 < 0 { false } else {
+                match resolve_const_map(m, const_map_funcs, parent_node, out0) {
+                    #some(_) -> true,
+                    #none -> false,
+                }
+            },
+            #apply(#direct(fid)) -> match zir_node_inputs(m, nid) {
+                #some(ins) -> if ins.len == 0 && fid >= 0 && fid < const_map_funcs.len {
+                    const_map_funcs[fid].has_entries
+                } else { false },
+                #none -> false,
+            },
+            _ -> false,
+        }
+    } else { false };
+    res
+}
+
+/// Returns `#some(param_vids)` iff capture slot [c] is dead across every child region in [kids].
+local dead_capture_param_vids(m: ZirModule, kids: [ChildCapRegion], child_used: [[bool]], c: int) -> #none
+    | #some([int]) {
+    st = loop ki {
+        initial .all_dead = true;
+        initial .vids: [int] = [];
+        while ki < kids.len && ki < child_used.len && all_dead;
+        kr = kids[ki];
+        used = child_used[ki];
+        if kr.rid >= 0 && kr.rid < m.regions.len {
+            p_vid = get_int(m.regions[kr.rid].params, kr.param_skip + c, K[#noId]);
+            if !get_bool(used, p_vid, true) {
+                vids*.push(p_vid);
+            } else {
+                all_dead' = false;
+            };
+        } else {
+            all_dead' = false;
+        };
+    };
+    if st.all_dead { #some(st.vids) } else { #none }
+}
+
+/// Lazily emits a single `ConstVal::Unit` node at the start of [rid] if not already created.
+local ensure_unit_val(m: ZirModule, rid: int, unit_cid: int, unit_vid: int) -> (
+    ZirModule,
+    int,
+    int,
+) = if unit_vid >= 0 { (m, unit_cid, unit_vid) } else {
+    cid = if unit_cid >= 0 { unit_cid } else { m.consts.len };
+    m0 = if unit_cid >= 0 { m } else { m with { consts = m.consts.push(#unit) } };
+    (m1, unid, uvid) = emit_const_node(m0, rid, cid, edge_fact_typed(#unit), span_synthetic());
+    m2 = if rid >= 0 && rid < m1.regions.len {
+        reg = m1.regions[rid];
+        m1 with {
+            regions = zir_set_region(m1.regions, rid, reg with { nodes = prepend_node(reg.nodes, unid) }),
+        }
+    } else { m1 };
+    (m2, cid, uvid)
+};
+
+/// Detaches dead constant-map captures for one region-carrying node [nd].
+local detach_node_captures(
+    m_in: ZirModule,
+    rid: int,
+    nd: Node,
+    const_map_funcs: [ConstMapFuncEntry],
+    parent_node: [RegionParent],
+    ucid_in: int,
+    uvid_in: int,
+) -> DetachOut {
+    match child_capture_regions(m_in, nd.kind) {
+        #none -> DetachOut(module: m_in, detached: false, unit_cid: ucid_in, unit_vid: uvid_in),
+        #some(info) -> {
+            start = nd.inputs.start;
+            len = nd.inputs.len;
+            if len <= info.cap_off || start + len > m_in.value_pool.len {
+                DetachOut(module: m_in, detached: false, unit_cid: ucid_in, unit_vid: uvid_in)
+            } else {
+                child_used = loop ki {
+                    initial .acc: [[bool]] = [];
+                    while ki < info.kids.len;
+                    acc*.push(collect_used_values_in_region_tree(m_in, info.kids[ki].rid));
+                }.acc;
+                ef_unit = edge_fact_typed(#unit);
+                st = loop c {
+                    initial .im = m_in;
+                    initial .idet = false;
+                    initial .ic = ucid_in;
+                    initial .iv = uvid_in;
+                    while c < len - info.cap_off;
+                    arg = get_int(im.value_pool, start + info.cap_off + c, K[#noId]);
+                    is_cm = match resolve_const_map(im, const_map_funcs, parent_node, arg) {
+                        #some(_) -> true,
+                        #none -> false,
+                    };
+                    (next_im, next_idet, next_ic, next_iv) = if is_cm {
+                        match dead_capture_param_vids(im, info.kids, child_used, c) {
+                            #none -> (im, idet, ic, iv),
+                            #some(p_vids) -> {
+                                (m1, nc, nv) = ensure_unit_val(im, rid, ic, iv);
+                                m2 = m1 with {
+                                    value_pool = set_int(m1.value_pool, start + info.cap_off + c, nv),
+                                };
+                                m3 = loop ki {
+                                    initial .km = m2;
+                                    while ki < p_vids.len;
+                                    km' = km with {
+                                        edge_facts = zir_set_edge_fact(km.edge_facts, p_vids[ki], ef_unit),
+                                    };
+                                }.km;
+                                (m3, true, nc, nv)
+                            },
+                        }
+                    } else { (im, idet, ic, iv) };
+                    im' = next_im;
+                    idet' = next_idet;
+                    ic' = next_ic;
+                    iv' = next_iv;
+                };
+                DetachOut(module: st.im, detached: st.idet, unit_cid: st.ic, unit_vid: st.iv)
+            }
+        },
+    }
+}
+
+/// Detaches dead constant-map captures through `Gamma` and `ElseHandle` nodes in [rid] (Bug #20).
+detach_dead_const_map_captures(
+    m_in: ZirModule,
+    rid: int,
+    orig_nodes: [int],
+    const_map_funcs: [ConstMapFuncEntry],
+    parent_node: [RegionParent],
+    unit_cid_in: int,
+    unit_vid_in: int,
+) -> DetachOut {
+    st = loop ni {
+        initial .m = m_in;
+        initial .detached = false;
+        initial .ucid = unit_cid_in;
+        initial .uvid = unit_vid_in;
+        while ni < orig_nodes.len;
+        nid = orig_nodes[ni];
+        if nid >= 0 && nid < m.nodes.len {
+            step = detach_node_captures(m, rid, m.nodes[nid], const_map_funcs, parent_node, ucid, uvid);
+            m' = step.module;
+            detached' = detached || step.detached;
+            ucid' = step.unit_cid;
+            uvid' = step.unit_vid;
+        };
+    };
+    DetachOut(module: st.m, detached: st.detached, unit_cid: st.ucid, unit_vid: st.uvid)
+}
+
+/// Runs the bounded fixpoint dead-capture detachment and dead constant-map producer elimination in [rid].
+eliminate_dead_const_maps_in_region(
+    m_in: ZirModule,
+    rid: int,
+    const_map_funcs: [ConstMapFuncEntry],
+    parent_node: [RegionParent],
+) -> (ZirModule, int) {
+    orig_nodes: [int] = if rid >= 0 && rid < m_in.regions.len { m_in.regions[rid].nodes } else { [] };
+    st = loop round {
+        initial .m = m_in;
+        initial .eliminated = 0;
+        initial .ucid = K[#noId];
+        initial .uvid = K[#noId];
+        initial .done = false;
+        while round < MAX_DEAD_MAP_ROUNDS && !done;
+        det = detach_dead_const_map_captures(m, rid, orig_nodes, const_map_funcs, parent_node, ucid, uvid);
+        used = collect_used_values_in_region_tree(det.module, rid);
+        sweep = loop ri {
+            initial .sm = det.module;
+            initial .selim = eliminated;
+            initial .scid = det.unit_cid;
+            while ri < orig_nodes.len;
+            nid = get_int(orig_nodes, orig_nodes.len - 1 - ri, K[#noId]);
+            if is_const_map_producer(sm, nid, const_map_funcs, parent_node) {
+                outs: [int] = match zir_node_outputs(sm, nid) { #some(v) -> v, #none -> [] };
+                m_vid = if outs.len > 0 { outs[0] } else { K[#noId] };
+                if m_vid >= 0 && !get_bool(used, m_vid, true) {
+                    cid = if scid >= 0 { scid } else { sm.consts.len };
+                    sm0 = if scid >= 0 { sm } else { sm with { consts = sm.consts.push(#unit) } };
+                    sm1 = replace_node_with_const(sm0, nid, cid);
+                    sm2 = sm1 with {
+                        edge_facts = zir_set_edge_fact(sm1.edge_facts, m_vid, edge_fact_typed(#unit)),
+                    };
+                    sm' = sm2;
+                    selim' = selim + 1;
+                    scid' = cid;
+                };
+            };
+        };
+        m' = sweep.sm;
+        eliminated' = sweep.selim;
+        ucid' = sweep.scid;
+        uvid' = det.unit_vid;
+        done' = sweep.selim == eliminated && !det.detached;
+    };
+    (st.m, st.eliminated)
+}

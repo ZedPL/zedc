@@ -1,0 +1,488 @@
+//! Static work-stealing fork planner, cheap-first `ParBool` filter, four-condition `SpeculativeSelect`
+//! admission, and communication-aware DAG coarsening / HEFT-LPT scheduling.
+//!
+//! Mirrors: crates/zed-opt/src/par_fork_plan.rs (`design/05-05 §3.4–§3.5`) in pure `SyntaxMode::DotAssign`
+//! Zed, integrating `opt.par_fork_plan.{types,quantum,spec_admit,dag_coarsen}`.
+//!
+//! ## Invariants
+//! - Validates `ForkPlanTarget` thresholds and `ZirModule` structure fail-closed before planning.
+//! - Honors `@cryptosafe` regions and `@hint(speculate: #off)` / `@hint(fork: #inline)` annotations.
+
+import opt.carrier_fuse_guards.{get_node_safe, get_value_safe};
+import opt.par_fork_plan.dag_coarsen.{coarsen_and_schedule_dag};
+import opt.par_fork_plan.dag_coarsen_types.{CoarsenedDagSchedule, DagTaskGraph, get_wq};
+import opt.par_fork_plan.quantum.{
+    classify_fork_mode,
+    estimate_module_region_quanta,
+    estimate_module_region_quanta_with_costs,
+    filter_par_bool_cheap_first,
+};
+import opt.par_fork_plan.quantum_order.{pf_empty_func, pf_empty_node, pf_empty_value_def};
+import opt.par_fork_plan.spec_admit.{admit_speculative_select};
+import opt.par_fork_plan.value_plan.{
+    ParMapChunk,
+    ParMapPlan,
+    ValueForkContainer,
+    ValueForkPlan,
+    partition_par_map_chunks,
+    plan_par_map,
+    plan_value_par_fork,
+};
+import opt.par_fork_plan.value_purity.{
+    ValueForkReject,
+    audit_branches_value_fork_purity,
+    audit_region_value_fork_purity,
+    module_cryptosafe_region_set,
+};
+import opt.par_fork_plan.types.{
+    ForkPlanConfig,
+    ForkPlanError,
+    ForkPlanReport,
+    ForkPlanTarget,
+    ParBoolFilterPlan,
+    ParForkDecision,
+    PlanWorkQuantum,
+    QuantumCostHint,
+    SpecAdmitDecision,
+    SpecAdmitReject,
+    default_spec_headroom_pct,
+    empty_par_bool_filter_plan,
+    fork_plan_config_default,
+    fork_plan_target_multicore_default,
+    fork_plan_target_serial_only,
+    fork_plan_target_validate,
+    max_spec_headroom_pct,
+    min_tau_fork_us,
+    sat_mul_u32,
+    sat_mul_u64,
+    wq_constant,
+    wq_zero,
+};
+import zir.arr.{get_int, slice_ints};
+import zir.error_show.{zir_error_show};
+import zir.facts.{EdgeFact};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ops.{ForkMode, IdSpan, JoinMode, ParBoolOp};
+import zir.par_fork.{WorkQuantum};
+import zir.validate.{validate_module};
+
+/// Slices a validated region-pool span from [module].
+local pool_regions(module: ZirModule, span: IdSpan) -> [int] = slice_ints(
+    module.region_pool,
+    span.start,
+    span.start + span.len,
+);
+
+/// Collects `PlanWorkQuantum` entries for every validated `RegionId` in [regions] from [region_quanta].
+///
+/// ## Params
+/// - [regions]: Ordered `RegionId` list.
+/// - [region_quanta]: Per-region estimated quanta.
+///
+/// ## Returns
+/// Aligned `[PlanWorkQuantum]` array.
+local collect_quanta(
+    regions: [int],
+    region_quanta: [PlanWorkQuantum],
+) -> [PlanWorkQuantum] = for rid in regions { get_wq(region_quanta, rid) };
+
+/// Estimates the condition work quantum for validated `Gamma` node [gamma_nid] from its predicate producer.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [gamma_nid]: Target `Gamma` `NodeId`.
+/// - [region_quanta]: Precomputed per-region quanta.
+///
+/// ## Returns
+/// Condition `PlanWorkQuantum`.
+local estimate_cond_quantum(
+    module: ZirModule,
+    gamma_nid: int,
+    region_quanta: [PlanWorkQuantum],
+) -> PlanWorkQuantum {
+    cond_val = get_int(module.value_pool, get_node_safe(module, gamma_nid).inputs.start, -1);
+    vd = get_value_safe(module, cond_val);
+    match vd.origin {
+        #nodeOutput(prod, _) -> {
+            pnode = get_node_safe(module, prod);
+            match pnode.kind {
+                #apply(target) -> match target {
+                    #direct(fid) -> {
+                        fdef = module.funcs[fid] else #outOfBounds -> @sentinel pf_empty_func();
+                        get_wq(region_quanta, fdef.body)
+                    },
+                    #indirect -> wq_constant(1, 2, 0),
+                },
+                #theta(body) -> {
+                    bq = get_wq(region_quanta, body);
+                    WorkQuantum(
+                        work_lb_us: bq.work_lb_us,
+                        work_ub_us: max(sat_mul_u32(bq.work_ub_us, 64), min_tau_fork_us()),
+                        depth_ub_us: max(sat_mul_u32(bq.depth_ub_us, 64), min_tau_fork_us()),
+                        alloc_bytes_ub: sat_mul_u64(bq.alloc_bytes_ub, 64),
+                        super_constant: true,
+                    )
+                },
+                _ -> wq_constant(1, 2, 0),
+            }
+        },
+        _ -> wq_zero(),
+    }
+}
+
+/// Plans cheap-first inline filtering and parallel cancel-group tail for one `#parBool` node.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: `#parBool` `NodeId`.
+/// - [op]: `ParBoolOp` (`#and` or `#or`).
+/// - [full_scan]: Constant-time full-scan flag.
+/// - [branches]: Operand branch `IdSpan`.
+/// - [cfg]: `ForkPlanConfig`.
+/// - [in_crypto]: `true` when enclosing region is `@cryptosafe`.
+/// - [report]: Running `ForkPlanReport`.
+///
+/// ## Returns
+/// Updated `ForkPlanReport`.
+local plan_par_bool_site(
+    module: ZirModule,
+    nid: int,
+    op: ParBoolOp,
+    full_scan: bool,
+    branches: IdSpan,
+    cfg: ForkPlanConfig,
+    in_crypto: bool,
+    report: ForkPlanReport,
+) -> ForkPlanReport {
+    brs = pool_regions(module, branches);
+    br_quanta = collect_quanta(brs, report.region_quanta);
+    force_inline = cfg.hint_inline_nodes.contains(nid);
+    filter = filter_par_bool_cheap_first(
+        br_quanta,
+        cfg.target.tau_fork_us,
+        full_scan || force_inline,
+        in_crypto,
+    );
+    is_par = match filter.fork_mode { #inline -> false, _ -> true };
+    jm: JoinMode = match op { #and -> #cancelOnFalse, #or -> #cancelOnTrue };
+    dec = ParForkDecision(
+        node: nid,
+        join_mode: jm,
+        fork_mode: filter.fork_mode,
+        spec_arm_mask: 0,
+        has_par_bool_filter: true,
+        par_bool_filter: filter,
+        has_spec_reject: false,
+        spec_reject: #disabledOrUnsupported,
+    );
+    report with {
+        decisions = report.decisions.push(dec),
+        par_bool_analyzed = report.par_bool_analyzed + 1,
+        par_bool_inlined_operands = report.par_bool_inlined_operands + filter.inline_prefix.len,
+        par_bool_parallel = report.par_bool_parallel + (if is_par then 1 else 0),
+    }
+}
+
+/// Records one rejected `SpeculativeSelect` site in [report].
+///
+/// ## Params
+/// - [report]: Running `ForkPlanReport`.
+/// - [nid]: `#gamma` `NodeId`.
+/// - [reason]: Rejection reason.
+///
+/// ## Returns
+/// Updated `ForkPlanReport` with an inline decision carrying [reason].
+local record_spec_reject(
+    report: ForkPlanReport,
+    nid: int,
+    reason: SpecAdmitReject,
+) -> ForkPlanReport = report with {
+    spec_select_rejected = report.spec_select_rejected + 1,
+    decisions = report.decisions.push(
+        ParForkDecision(
+            node: nid,
+            join_mode: #speculativeSelect,
+            fork_mode: #inline,
+            spec_arm_mask: 0,
+            has_par_bool_filter: false,
+            par_bool_filter: empty_par_bool_filter_plan(),
+            has_spec_reject: true,
+            spec_reject: reason,
+        ),
+    ),
+};
+
+/// Evaluates four-condition `SpeculativeSelect` admission for one `#gamma` node.
+///
+/// ## Params
+/// - [module]: Source `ZirModule`.
+/// - [nid]: `#gamma` `NodeId`.
+/// - [branches]: Arm branch `IdSpan`.
+/// - [cfg]: `ForkPlanConfig`.
+/// - [in_crypto]: `true` when enclosing region is `@cryptosafe`.
+/// - [report]: Running `ForkPlanReport`.
+///
+/// ## Returns
+/// Updated `ForkPlanReport`.
+local plan_gamma_spec_site(
+    module: ZirModule,
+    nid: int,
+    branches: IdSpan,
+    cfg: ForkPlanConfig,
+    in_crypto: bool,
+    report: ForkPlanReport,
+) -> ForkPlanReport {
+    brs = pool_regions(module, branches);
+    arm_quanta = collect_quanta(brs, report.region_quanta);
+    // A configured override replaces the estimated condition cost for this node.
+    cond_q = if cfg.cond_work_overrides.contains(nid) { cfg.cond_work_overrides[nid] } else {
+        estimate_cond_quantum(module, nid, report.region_quanta)
+    };
+    match admit_speculative_select(module, nid, cond_q, brs, arm_quanta, cfg, in_crypto) {
+        // Every rejection keeps the gamma inline and records the reason.
+        #disabledOrUnsupported -> record_spec_reject(report, nid, #disabledOrUnsupported),
+        #forbiddenUnderCryptosafe -> record_spec_reject(report, nid, #forbiddenUnderCryptosafe),
+        #armCountOutOfRange -> record_spec_reject(report, nid, #armCountOutOfRange),
+        #conditionBelowQuantum -> record_spec_reject(report, nid, #conditionBelowQuantum),
+        #noEligibleArm -> record_spec_reject(report, nid, #noEligibleArm),
+        dec -> report with {
+            spec_select_admitted = report.spec_select_admitted + 1,
+            decisions = report.decisions.push(
+                ParForkDecision(
+                    node: nid,
+                    join_mode: #speculativeSelect,
+                    fork_mode: dec.fork_mode,
+                    spec_arm_mask: dec.spec_arm_mask,
+                    has_par_bool_filter: false,
+                    par_bool_filter: empty_par_bool_filter_plan(),
+                    has_spec_reject: false,
+                    spec_reject: #disabledOrUnsupported,
+                ),
+            ),
+        },
+    }
+}
+
+/// Runs work-quantum planning, cheap-first `ParBool` filtering, and `SpeculativeSelect` admission over
+/// [module] with optional [rich_costs] in $O(V + E)$ time.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [cfg]: `ForkPlanConfig`.
+/// - [rich_costs]: Optional per-`ValueId` `QuantumCostHint` map.
+///
+/// ## Returns
+/// `ForkPlanReport` or fail-closed `ForkPlanError`.
+plan_module_par_forks_with_costs(
+    module: ZirModule,
+    cfg: ForkPlanConfig,
+    rich_costs: Map(int, QuantumCostHint),
+) -> ForkPlanReport | ForkPlanError = match fork_plan_target_validate(cfg.target) {
+    #ok -> match validate_module(module) {
+        #err(ze) -> #invalidZir(zir_error_show(ze)),
+        #ok -> {
+            r_quanta = estimate_module_region_quanta_with_costs(module, cfg.work_overrides, rich_costs);
+            cs_regs = module_cryptosafe_region_set(module, cfg.cryptosafe_regions);
+            rep0 = ForkPlanReport(
+                region_quanta: r_quanta,
+                decisions: [],
+                par_bool_analyzed: 0,
+                par_bool_inlined_operands: 0,
+                par_bool_parallel: 0,
+                spec_select_admitted: 0,
+                spec_select_rejected: 0,
+                par_fork_audited: 0,
+            );
+            loop nid {
+                initial .rep = rep0;
+                while nid < module.nodes.len;
+                nd = module.nodes[nid];
+                in_crypto = cs_regs.contains(nd.region);
+                rep' = match nd.kind {
+                    #parBool(op, full_scan, branches) -> plan_par_bool_site(
+                        module,
+                        nid,
+                        op,
+                        full_scan,
+                        branches,
+                        cfg,
+                        in_crypto,
+                        rep,
+                    ),
+                    #gamma(branches) -> plan_gamma_spec_site(module, nid, branches, cfg, in_crypto, rep),
+                    #parFork(join_mode, _, spec_arm_mask, branches) -> {
+                        br_ids = pool_regions(module, branches);
+                        br_q = collect_quanta(br_ids, rep.region_quanta);
+                        fm = if cfg.hint_inline_nodes.contains(nid) { #inline } else if join_mode == #all {
+                            if in_crypto
+                                || br_ids.len < 2
+                                || cfg.target.worker_count <= 1
+                                || audit_branches_value_fork_purity(module, br_ids, cs_regs) != #ok {
+                                #inline
+                            } else { classify_fork_mode(br_q, cfg.target.tau_fork_us, false) }
+                        } else { classify_fork_mode(br_q, cfg.target.tau_fork_us, in_crypto) };
+                        rep with {
+                            par_fork_audited = rep.par_fork_audited + 1,
+                            decisions = rep.decisions.push(
+                                ParForkDecision(
+                                    node: nid,
+                                    join_mode:,
+                                    fork_mode: fm,
+                                    spec_arm_mask:,
+                                    has_par_bool_filter: false,
+                                    par_bool_filter: empty_par_bool_filter_plan(),
+                                    has_spec_reject: false,
+                                    spec_reject: #disabledOrUnsupported,
+                                ),
+                            ),
+                        }
+                    },
+                    _ -> rep,
+                };
+            }.rep
+        },
+    },
+    err -> err,
+};
+
+/// Runs post-fusion/post-vectorization static work-quantum planning over [module] using [cfg].
+///
+/// Mirrors `crates/zed-opt/src/par_fork_plan.rs::plan_module_par_forks` 1-to-1.
+///
+/// ## Params
+/// - [module]: Input `ZirModule`.
+/// - [cfg]: `ForkPlanConfig`.
+///
+/// ## Returns
+/// `ForkPlanReport` or `ForkPlanError`.
+plan_module_par_forks(module: ZirModule, cfg: ForkPlanConfig) -> ForkPlanReport
+    | ForkPlanError = plan_module_par_forks_with_costs(module, cfg, Map());
+
+/// Returns default speculative heap headroom percentage (`25`).
+pf_default_spec_headroom_pct() -> int = default_spec_headroom_pct();
+
+/// Returns maximum speculative heap headroom percentage (`50`).
+pf_max_spec_headroom_pct() -> int = max_spec_headroom_pct();
+
+/// Returns calibrated multicore default `ForkPlanTarget`.
+pf_multicore_target() -> ForkPlanTarget = fork_plan_target_multicore_default();
+
+/// Returns serial-only `ForkPlanTarget`.
+pf_serial_target() -> ForkPlanTarget = fork_plan_target_serial_only();
+
+/// Returns default `ForkPlanConfig`.
+pf_default_config() -> ForkPlanConfig = fork_plan_config_default();
+
+/// Estimates per-region `PlanWorkQuantum` across [module] with [overrides].
+pf_estimate_region_quanta(
+    module: ZirModule,
+    overrides: Map(int, PlanWorkQuantum),
+) -> [PlanWorkQuantum] = estimate_module_region_quanta(module, overrides);
+
+/// Classifies `ForkMode` for branch [quanta] against [tau_fork_us].
+pf_classify_fork_mode(
+    quanta: [PlanWorkQuantum],
+    tau_fork_us: int,
+    is_cryptosafe: bool,
+) -> ForkMode = classify_fork_mode(quanta, tau_fork_us, is_cryptosafe);
+
+/// Runs cheap-first inline filtering on flat N-ary `ParBool` [branch_quanta].
+pf_filter_par_bool(
+    branch_quanta: [PlanWorkQuantum],
+    tau_fork_us: int,
+    full_scan: bool,
+    is_cryptosafe: bool,
+) -> ParBoolFilterPlan = filter_par_bool_cheap_first(branch_quanta, tau_fork_us, full_scan, is_cryptosafe);
+
+/// Evaluates four-condition `SpeculativeSelect` admission for a `Gamma` site.
+pf_admit_speculative_select(
+    module: ZirModule,
+    nid: int,
+    cond_quantum: PlanWorkQuantum,
+    arm_regions: [int],
+    arm_quanta: [PlanWorkQuantum],
+    cfg: ForkPlanConfig,
+    in_cryptosafe: bool,
+) -> SpecAdmitDecision | SpecAdmitReject = admit_speculative_select(
+    module,
+    nid,
+    cond_quantum,
+    arm_regions,
+    arm_quanta,
+    cfg,
+    in_cryptosafe,
+);
+
+/// Coarsens [graph], performs 256-bit transitive reduction, and computes a comm-aware HEFT/LPT schedule.
+pf_coarsen_dag(
+    graph: DagTaskGraph,
+    tau_fork_us: int,
+    worker_count: int,
+    max_dag_chunks: int,
+) -> CoarsenedDagSchedule | ForkPlanError = coarsen_and_schedule_dag(
+    graph,
+    tau_fork_us,
+    worker_count,
+    max_dag_chunks,
+);
+
+/// Audits value-fork purity and `@cryptosafe` isolation for region [rid] in [module].
+pf_audit_value_fork_purity(module: ZirModule, rid: RegionId, cryptosafe_regions: Map(int, bool)) -> #ok
+    | ValueForkReject = audit_region_value_fork_purity(
+    module,
+    rid,
+    module_cryptosafe_region_set(module, cryptosafe_regions),
+);
+
+/// Plans a typed value-returning `par [...]` `#parFork(#all)` site with fail-closed guards.
+pf_plan_value_par_fork(
+    module: ZirModule,
+    branch_regions: [RegionId],
+    forwarded_inputs: [ValueId],
+    out_facts: [EdgeFact],
+    container: ValueForkContainer,
+    cfg: ForkPlanConfig,
+    in_cryptosafe: bool,
+    hint_inline: bool,
+) -> ValueForkPlan = plan_value_par_fork(
+    module,
+    branch_regions,
+    forwarded_inputs,
+    out_facts,
+    container,
+    cfg,
+    in_cryptosafe,
+    hint_inline,
+);
+
+/// Partitions `[0..<n)` into deterministic balanced `par_map` chunks in ascending index order.
+pf_partition_par_map_chunks(
+    n: int,
+    worker_count: int,
+    max_chunks: int,
+    elem_quantum: PlanWorkQuantum,
+) -> [ParMapChunk] = partition_par_map_chunks(n, worker_count, max_chunks, elem_quantum);
+
+/// Plans typed `par_map(xs, f)` partitioning `[InT]` across worker chunks with deterministic gather.
+pf_plan_par_map(
+    module: ZirModule,
+    mapper_region: RegionId,
+    elem_in_fact: EdgeFact,
+    elem_out_fact: EdgeFact,
+    captured_vals: [ValueId],
+    known_len: #none | #some(int),
+    cfg: ForkPlanConfig,
+    in_cryptosafe: bool,
+    hint_inline: bool,
+) -> ParMapPlan = plan_par_map(
+    module,
+    mapper_region,
+    elem_in_fact,
+    elem_out_fact,
+    captured_vals,
+    known_len,
+    cfg,
+    in_cryptosafe,
+    hint_inline,
+);

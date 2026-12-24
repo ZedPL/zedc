@@ -1,0 +1,407 @@
+//! High-ROI direct-register x86-64 lowering, `cmp + br_if` branch fusion, inverted fallthrough branches,
+//! leaf-function frame elision, direct self-tail-call loop jumps, and dead-value/folded-const elision for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Every emitted instruction is canonical and independently certified by
+//! `mop_verify.verify_machine_code`.
+
+import bytes_util.{EXT_OP, fits_i32, gi, si};
+import inst.{OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import par_copy.{emit1, emit_par_copy_pair, load_gpr, spill_disp, store_gpr, vreg_loc_id};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Fast-lowering sentinels, cold-stub kind tags, target-encoding bases, and Perceus RC header constants.
+FAST_K = {
+    #none -> -1,
+    #cc_inv_bit -> 1,
+    #stub_checked_alu -> 0,
+    #stub_checked_cmp_br -> 1,
+    #stub_call1 -> 2,
+    #stub_checked_cmp -> 3,
+    #stub_tgt_base -> 1000000,
+    #rc_hdr_disp -> -16,
+    #rc_immortal -> -1,
+    #rc_unique -> 1,
+    #rc_step -> 1,
+};
+
+/// Bijective involution swapping condition codes for `C cmp x` -> `x swap(cmp) C`.
+local FAST_CC_SWAP = {
+    2 <-> 7,
+    3 <-> 6,
+    4 <-> 4,
+    5 <-> 5,
+    6 <-> 3,
+    7 <-> 2,
+    12 <-> 15,
+    13 <-> 14,
+    14 <-> 13,
+    15 <-> 12,
+};
+
+/// Bijective Low-ZIR binary integer ALU opcodes (`IR`) <-> x86-64 `rr` ALU opcodes (`OP`).
+local FAST_ALU_RR = { 4 <-> 0, 5 <-> 1, 6 <-> 2, 9 <-> 3, 10 <-> 4, 11 <-> 5 };
+
+/// 41-bit mask of pure non-trapping Low-ZIR opcodes (`0..=40`) eligible for dead-value elision.
+local PURE_ELIDABLE_MASK = 1215509298803;
+
+/// Exclusive upper bound of opcodes encoded in [PURE_ELIDABLE_MASK].
+local PURE_ELIDABLE_MAX = 41;
+
+/// Returns the swapped condition code for `C cmp x` -> `x swap(cmp) C`, or `-1` if unswappable.
+fast_swap_cc(cc: int) -> int = FAST_CC_SWAP[cc] else #notFound -> @sentinel FAST_K[#none];
+
+/// Returns `true` iff [fn] under [ra] is eligible for frameless leaf-function prologue/epilogue elision.
+///
+/// Requires `enable_opt`, `!cryptosafe`, zero callee-saved pushes, zero spill slots, zero `sub rsp`, zero
+/// stack-passed incoming parameters, and zero non-inline calls (tail calls are permitted at entry alignment).
+is_frameless_leaf(fn: IrFunc, ra: RegAllocPlan, enable_opt: bool) -> bool {
+    if !enable_opt || fn.cryptosafe || ra.callee_count != 0 || ra.spill_slots != 0 || ra.sub_rsp != 0 {
+        false
+    } else {
+        b0_len = gi(fn.block_len, 0, 0);
+        p_ok = loop k {
+            initial .g = 0;
+            initial .x = 0;
+            while k < b0_len;
+            if gi(fn.ops, k, FAST_K[#none]) == IR[#param] {
+                is_f = gi(fn.types, k, 0) == TY[#f64];
+                x' = x + (if is_f then 1 else 0);
+                g' = g + (if is_f then 0 else 1);
+            };
+        };
+        if p_ok.g > ABI[#sysv_gpr_arg_max] || p_ok.x > ABI[#sysv_xmm_arg_max] { false } else {
+            loop i {
+                initial .leaf = true;
+                while i < fn.ops.len && leaf;
+                op = gi(fn.ops, i, FAST_K[#none]);
+                im = gi(fn.imm, i, 0);
+                inl_dup = op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline];
+                fma_c = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+                bi_c = im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+                if ir_is_call(op) && !inl_dup || fma_c || bi_c {
+                    leaf' = false;
+                };
+            }.leaf
+        }
+    }
+}
+
+/// Returns `true` iff instruction [i] is a pure non-trapping value producer safe to elide when unused.
+is_elidable_pure_op(fn: IrFunc, i: int) -> bool {
+    op = gi(fn.ops, i, FAST_K[#none]);
+    im = gi(fn.imm, i, 0);
+    is_chk = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+    !is_chk && op >= 0 && op < PURE_ELIDABLE_MAX && bitAnd(shr(PURE_ELIDABLE_MASK, op), 1) != 0
+}
+
+/// Returns `(buf, phys_reg)` using vreg [v]'s allocated GPR directly when resident, else loading into [tmp].
+reg_or_load(buf: [int], ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, FAST_K[#none]);
+    if r >= 0 then (buf, r) else (load_gpr(buf, ra, v, tmp), tmp)
+}
+
+/// Emits `IR_CONST_I64` directly into vreg [i]'s home register or spill slot using `xor r32, r32` for `0`.
+fast_emit_const_i64(buf: [int], ra: RegAllocPlan, i: int, im: int) -> [int] {
+    rd = gi(ra.vreg_reg, i, FAST_K[#none]);
+    if rd >= 0 {
+        if im == 0 { emit1(buf, inst_rr(EXT_OP[#xor32_rr], rd, rd)) } else if fits_i32(im) {
+            emit1(buf, inst_ri(OP[#mov_ri32], rd, im))
+        } else { emit1(buf, inst_ri(OP[#movabs], rd, im)) }
+    } else if im == 0 {
+        emit1(buf, inst_mem(OP[#store_zero_mem], REG[#rbp], 0, spill_disp(ra, gi(ra.vreg_spill, i, 0))))
+    } else {
+        b1 = emit1(buf, inst_ri(if fits_i32(im) then OP[#mov_ri32] else OP[#movabs], REG[#rax], im));
+        store_gpr(b1, ra, i, REG[#rax])
+    }
+}
+
+/// Emits `IR_LOAD_I64` directly from base register into destination register when GPR-resident.
+fast_emit_load_i64(buf: [int], ra: RegAllocPlan, i: int, u0: int, im: int) -> [int] {
+    (b0, rb) = reg_or_load(buf, ra, u0, REG[#r10]);
+    rd = gi(ra.vreg_reg, i, FAST_K[#none]);
+    if rd >= 0 { emit1(b0, inst_mem(OP[#load_mem], rd, rb, im)) } else {
+        store_gpr(emit1(b0, inst_mem(OP[#load_mem], REG[#rax], rb, im)), ra, i, REG[#rax])
+    }
+}
+
+/// Emits `IR_STORE_I64` directly from base/value registers, using `store_zero_mem` for constant `0`.
+fast_emit_store_i64(buf: [int], ra: RegAllocPlan, ana: X64SuperoptAna, u0: int, u1: int, im: int) -> [int] {
+    (b0, rb) = reg_or_load(buf, ra, u0, REG[#r10]);
+    if gi(ana.const_ok, u1, 0) != 0 && gi(ana.const_val, u1, 0) == 0 {
+        emit1(b0, inst_mem(OP[#store_zero_mem], rb, 0, im))
+    } else {
+        (b1, rv) = reg_or_load(b0, ra, u1, REG[#r11]);
+        emit1(b1, inst_mem(OP[#store_mem], rb, rv, im))
+    }
+}
+
+/// Emits flags for `u0 cc u1` using `test r, r` against `0`, `cmp r, imm32`, or direct `cmp r0, r1`.
+fast_emit_cmp_flags(buf: [int], ra: RegAllocPlan, ana: X64SuperoptAna, u0: int, u1: int, cc: int) -> (
+    [int],
+    int,
+) {
+    c0 = gi(ana.const_ok, u0, 0) != 0;
+    c1 = gi(ana.const_ok, u1, 0) != 0;
+    v0 = gi(ana.const_val, u0, 0);
+    v1 = gi(ana.const_val, u1, 0);
+    sw = fast_swap_cc(cc);
+    if c1 && v1 == 0 {
+        (b1, r0) = reg_or_load(buf, ra, u0, REG[#r10]);
+        (emit1(b1, inst_rr(OP[#test_rr], r0, r0)), cc)
+    } else if c0 && v0 == 0 && sw >= 0 {
+        (b1, r1) = reg_or_load(buf, ra, u1, REG[#r10]);
+        (emit1(b1, inst_rr(OP[#test_rr], r1, r1)), sw)
+    } else if c1 && fits_i32(v1) {
+        (b1, r0) = reg_or_load(buf, ra, u0, REG[#r10]);
+        (emit1(b1, inst_ri(OP[#cmp_ri], r0, v1)), cc)
+    } else if c0 && fits_i32(v0) && sw >= 0 {
+        (b1, r1) = reg_or_load(buf, ra, u1, REG[#r10]);
+        (emit1(b1, inst_ri(OP[#cmp_ri], r1, v0)), sw)
+    } else {
+        (b1, r0) = reg_or_load(buf, ra, u0, REG[#r10]);
+        (b2, r1) = reg_or_load(b1, ra, u1, REG[#r11]);
+        (emit1(b2, inst_rr(OP[#cmp_rr], r0, r1)), cc)
+    }
+}
+
+/// Emits direct-register `IR_CMP` using `fast_emit_cmp_flags` and direct `setcc` + `movzx` into `dst`.
+fast_lower_cmp(
+    buf: [int],
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    i: int,
+    u0: int,
+    u1: int,
+    cc: int,
+) -> [int] {
+    (b1, ecc) = fast_emit_cmp_flags(buf, ra, ana, u0, u1, cc);
+    rd = gi(ra.vreg_reg, i, FAST_K[#none]);
+    dst = if rd >= 0 then rd else REG[#rax];
+    b2 = emit1(emit1(b1, mk_inst(OP[#setcc], dst, 0, 0, 0, ecc, 0, 0)), inst_rr(OP[#movzx_r64_r8], dst, dst));
+    if rd >= 0 then b2 else store_gpr(b2, ra, i, REG[#rax])
+}
+
+/// Direct-register lowering for unchecked binary integer ALU (`add/sub/imul/and/or/xor`), `neg`, and `cmp`.
+fast_lower_int_direct(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> [int] | #noMatch {
+    rd = gi(ra.vreg_reg, i, FAST_K[#none]);
+    r0 = gi(ra.vreg_reg, u0, FAST_K[#none]);
+    r1 = gi(ra.vreg_reg, u1, FAST_K[#none]);
+    if op == IR[#cmp] { fast_lower_cmp(buf, ra, ana, i, u0, u1, u2) } else if op == IR[#neg] && rd >= 0 {
+        emit1(load_gpr(buf, ra, u0, rd), mk_inst(OP[#neg_r], rd, 0, 0, 0, 0, 0, 0))
+    } else if op == IR[#add]
+        && !fn.cryptosafe
+        && rd >= 0
+        && r0 >= 0
+        && r1 >= 0
+        && rd != r0
+        && rd != r1
+        && r0 != REG[#rsp]
+        && r1 != REG[#rsp] { emit1(buf, mk_inst(EXT_OP[#lea_sib], rd, r0, r1, 0, 0, 0, 0)) } else {
+        match FAST_ALU_RR[op] {
+            #notFound -> #noMatch,
+            mop -> if rd >= 0 && rd != r1 {
+                (b2, s1) = reg_or_load(load_gpr(buf, ra, u0, rd), ra, u1, REG[#r10]);
+                emit1(b2, inst_rr(mop, rd, s1))
+            } else if rd >= 0 && rd == r1 && op != IR[#sub] {
+                (b1, s0) = reg_or_load(buf, ra, u0, REG[#r10]);
+                emit1(b1, inst_rr(mop, rd, s0))
+            } else {
+                (b2, s1) = reg_or_load(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#r10]);
+                store_gpr(emit1(b2, inst_rr(mop, REG[#rax], s1)), ra, i, REG[#rax])
+            },
+        }
+    }
+}
+
+/// Emits `jcc` with inverted fallthrough when `tb == nxt && fb != nxt`, avoiding `jcc +2; jmp fb`.
+///
+/// Returns `(buf, fix_off_a, fix_tgt_a, fix_off_b, fix_tgt_b)` (`-1` when unused).
+fast_emit_jcc_pair(buf: [int], cc: int, tb: int, fb: int, nxt: int) -> ([int], int, int, int, int) {
+    none = FAST_K[#none];
+    if tb == nxt && fb != nxt {
+        b1 = emit1(buf, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, bitXor(cc, FAST_K[#cc_inv_bit]), 0, 0));
+        (b1, b1.len - WIDTH[#imm32_bytes], fb, none, none)
+    } else if fb == nxt {
+        b1 = emit1(buf, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0));
+        (b1, b1.len - WIDTH[#imm32_bytes], tb, none, none)
+    } else {
+        b1 = emit1(buf, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0));
+        fa = b1.len - WIDTH[#imm32_bytes];
+        b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b2, fa, tb, b2.len - WIDTH[#imm32_bytes], fb)
+    }
+}
+
+/// Attempts to emit a direct self-tail-call parallel copy + intra-function `jmp block_0`.
+///
+/// Fails closed returning `#noSelfTail` if types/arity mismatch or shrink-wrap prefix is active.
+try_emit_self_tail_call(buf: [int], fn: IrFunc, ra: RegAllocPlan, u1: int, u2: int, early_has: bool) -> (
+    [int],
+    int,
+)
+    | #noSelfTail {
+    if fn.cryptosafe || early_has { #noSelfTail } else {
+        b0_len = gi(fn.block_len, 0, 0);
+        ps = loop k {
+            initial .pvs: [int] = [];
+            while k < b0_len;
+            if gi(fn.ops, k, FAST_K[#none]) == IR[#param] {
+                pvs*.push(k);
+            };
+        }.pvs;
+        if ps.len != u2 { #noSelfTail } else {
+            chk = loop k {
+                initial .gd: [int] = [];
+                initial .gs: [int] = [];
+                initial .xd: [int] = [];
+                initial .xs: [int] = [];
+                initial .ok = true;
+                while k < u2 && ok;
+                pv = gi(ps, k, 0);
+                av = gi(fn.call_args, u1 + k, 0);
+                pf = gi(fn.types, pv, 0) == TY[#f64];
+                if pf != (gi(fn.types, av, 0) == TY[#f64]) {
+                    ok' = false;
+                } else if pf {
+                    xd*.push(vreg_loc_id(ra, pv));
+                    xs*.push(vreg_loc_id(ra, av));
+                } else {
+                    gd*.push(vreg_loc_id(ra, pv));
+                    gs*.push(vreg_loc_id(ra, av));
+                };
+            };
+            if !chk.ok { #noSelfTail } else {
+                b1 = emit_par_copy_pair(buf, ra, chk.gd, chk.gs, chk.xd, chk.xs);
+                b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+                (b2, b2.len - WIDTH[#imm32_bytes])
+            }
+        }
+    }
+}
+
+/// Checks if block [b]'s `IR_BR_IF` terminator can fuse with its immediately preceding single-use `IR_CMP`.
+detect_fused_cmp_at(fn: IrFunc, vblk: [int], uses: [int], skip_blk: [int], b: int) -> int {
+    none = FAST_K[#none];
+    st = gi(fn.block_start, b, 0);
+    ln = gi(fn.block_len, b, 0);
+    ti = st + ln - 1;
+    if gi(skip_blk, b, 0) != 0 || ln < 2 || gi(fn.ops, ti, none) != IR[#br_if] { none } else {
+        cv = gi(fn.a0, ti, none);
+        if cv != ti - 1
+            || gi(fn.ops, cv, none) != IR[#cmp]
+            || gi(vblk, cv, none) != b
+            || gi(uses, cv, 0) != 1 { none } else { cv }
+    }
+}
+
+/// Returns `true` iff [v] is an `IR_CONST_I64` instruction.
+local is_const_i64(fn: IrFunc, v: int) -> bool = v >= 0 && gi(fn.ops, v, FAST_K[#none]) == IR[#const_i64];
+
+/// Returns `true` iff [v] is a single-use `const_i64` whose immediate fits in signed `i32`.
+local is_fold_c32(fn: IrFunc, uses: [int], v: int) -> bool = is_const_i64(fn, v)
+    && gi(uses, v, 0) == 1
+    && fits_i32(gi(fn.imm, v, 0));
+
+/// Marks `skip_inst[v] = 1` for dead pure ops and single-use `const_i64` folded as immediates.
+///
+/// Accounts for [stl_fwd] sources so STLF-forwarded constants are never skipped, matches exact `u1`-first
+/// folding precedence of `fast_emit_cmp_flags` / `try_alu_imm_superopt` (preventing deletion of `u0` when
+/// `u1` is a multi-use or non-`i32` constant), and skips bitwise/shift folding when BMI1/BMI2 features are
+/// active to keep `andn`/`bzhi` operands live.
+mark_dead_and_folded_insts(
+    fn: IrFunc,
+    vblk: [int],
+    uses_in: [int],
+    skip_blk: [int],
+    skip_inst_in: [int],
+    stl_fwd: [int],
+) -> [int] {
+    n = fn.ops.len;
+    none = FAST_K[#none];
+    no_bmi = bitAnd(fn.host_features, bitOr(FEAT[#bmi1], FEAT[#bmi2])) == 0;
+    uses = loop i {
+        initial .u = uses_in;
+        while i < n;
+        fv = gi(stl_fwd, i, none);
+        if fv >= 0 && fv < n {
+            u' = si(u, fv, gi(u, fv, 0) + 1);
+        };
+    }.u;
+    sk1 = loop i {
+        initial .sk = skip_inst_in;
+        while i < n;
+        if gi(sk, i, 0) == 0
+            && gi(skip_blk, gi(vblk, i, 0), 0) == 0
+            && gi(uses, i, 0) == 0
+            && is_elidable_pure_op(fn, i) {
+            sk' = si(sk, i, 1);
+        };
+    }.sk;
+    loop i {
+        initial .sk = sk1;
+        while i < n;
+        if gi(skip_blk, gi(vblk, i, 0), 0) == 0 && gi(sk, i, 0) == 0 {
+            op = gi(fn.ops, i, none);
+            u0 = gi(fn.a0, i, none);
+            u1 = gi(fn.a1, i, none);
+            c0 = is_const_i64(fn, u0);
+            c1 = is_const_i64(fn, u1);
+            v0 = if c0 then gi(fn.imm, u0, 0) else 0;
+            v1 = if c1 then gi(fn.imm, u1, 0) else 0;
+            is_chk = !fn.cryptosafe && gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+            if !is_chk && op == IR[#cmp] {
+                sw = fast_swap_cc(gi(fn.a2, i, none));
+                if c1 && v1 == 0 {
+                    if gi(uses, u1, 0) == 1 {
+                        sk' = si(sk, u1, 1);
+                    };
+                } else if c0 && v0 == 0 && sw >= 0 {
+                    if gi(uses, u0, 0) == 1 {
+                        sk' = si(sk, u0, 1);
+                    };
+                } else if c1 && fits_i32(v1) {
+                    if gi(uses, u1, 0) == 1 {
+                        sk' = si(sk, u1, 1);
+                    };
+                } else if c0 && fits_i32(v0) && sw >= 0 && gi(uses, u0, 0) == 1 {
+                    sk' = si(sk, u0, 1);
+                };
+            } else if op == IR[#store_i64] && is_fold_c32(fn, uses, u1) && v1 == 0 {
+                sk' = si(sk, u1, 1);
+            } else if !is_chk && (op == IR[#add] || no_bmi && (op == IR[#and] || op == IR[#xor])) {
+                if c1 {
+                    if is_fold_c32(fn, uses, u1) {
+                        sk' = si(sk, u1, 1);
+                    };
+                } else if is_fold_c32(fn, uses, u0) {
+                    sk' = si(sk, u0, 1);
+                };
+            } else if !is_chk && op == IR[#sub] && !(c0 && v0 == 0) && is_fold_c32(fn, uses, u1) {
+                sk' = si(sk, u1, 1);
+            } else if !is_chk
+                && no_bmi
+                && (op == IR[#shl] || op == IR[#sar] || op == IR[#shr])
+                && is_fold_c32(fn, uses, u1)
+                && v1 >= 0
+                && v1 <= WIDTH[#shift_mask_64] {
+                sk' = si(sk, u1, 1);
+            };
+        };
+    }.sk
+}

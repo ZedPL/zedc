@@ -1,0 +1,440 @@
+//! Strictly iterative RVSDG `ZirModule` to `zed-kernel` `KernelOracle` translator (`R6-02b`).
+//!
+//! Used for units containing surface AD / symbolic transforms (`module.ad_sites.len > 0`) so `zed-kernel`
+//! executes the exact differentiated / symbolically transformed RVSDG functions for 4-way differential parity
+//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`).
+//!
+//! Mirrors: crates/zed-check/src/elab/zir_to_kernel.rs
+
+import ds.graph.{digraph_successors};
+import ds.id.{NodeId};
+import ds.scc.{tarjan_scc};
+import intern.interner.{StringInterner, SymId};
+import kernel.value_types.{TermId};
+import resolve.model.{DefId};
+import span.types.{Span, span_synthetic};
+import zir.ir.{Node, ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import check.elab.{ElabError, KernelFuncEntry, KernelOracle, KernelPreambleEntry};
+import check.elab.zir_to_kernel_coll.{collect_module_atoms, lower_coll_or_reduce_prim, lower_par_bool};
+import check.elab.zir_to_kernel_ctx.{
+    ZirKernelCtx,
+    apply_z_fixed,
+    build_func_call_graph,
+    func_sym,
+    lower_const,
+    push_child_regions,
+    reachable_funcs,
+    val_sym,
+    wrap_z_combinator,
+    zir_kernel_ctx_new,
+    zk_alloc,
+    zk_fresh_sym,
+    zk_reg_term,
+    zk_tuple_get,
+    zk_val_var,
+    zk_var,
+    zk_wrap_lets,
+};
+import check.elab.zir_to_kernel_ops.{
+    lower_else_handle,
+    lower_gamma,
+    lower_lambda,
+    lower_theta,
+    try_lower_core_prim,
+};
+
+/// Computes iterative post-order traversal of [root] and all nested regions in [m].
+local postorder_regions(m: ZirModule, root: RegionId) -> [RegionId] = loop {
+    initial stack: [(RegionId, bool)] = [(root, false)];
+    initial .order: [RegionId] = [];
+    while stack.len > 0;
+    (rest, item) = stack.pop();
+    (rid, expanded) = item;
+    if expanded {
+        stack' = rest;
+        order*.push(rid);
+    } else {
+        kids: [RegionId] = match m.regions[rid] {
+            #outOfBounds -> [],
+            reg -> loop i {
+                initial .acc: [RegionId] = [];
+                while i < reg.nodes.len;
+                acc' = match m.nodes[reg.nodes[i]] {
+                    #outOfBounds -> acc,
+                    nd -> push_child_regions(m, nd.kind, acc),
+                };
+            }.acc,
+        };
+        stack' = loop i {
+            initial .sk = rest.push((rid, true));
+            while i < kids.len;
+            sk*.push((kids[i], false));
+        }.sk;
+    };
+}.order;
+
+/// Maps `[ins[start..]]` into `#var` terms on [ctx].
+local zk_slice_vars(ctx: ZirKernelCtx, ins: [ValueId], start: int, span: Span) -> (ZirKernelCtx, [TermId]) {
+    r = loop i {
+        initial .c = ctx;
+        initial .acc: [TermId] = [];
+        while start + i < ins.len;
+        in_idx = start + i;
+        in_v = ins[in_idx] else #outOfBounds -> @sentinel 0;
+        (cn, vt) = zk_val_var(c, in_v, span);
+        c' = cn;
+        acc*.push(vt);
+    };
+    (r.c, r.acc)
+}
+
+/// Lowers one RVSDG node [nd] at [nid] into a kernel term inside its enclosing region.
+local lower_node_term(
+    ctx: ZirKernelCtx,
+    nid: int,
+    nd: Node,
+    reg_terms: Map(RegionId, TermId),
+    span: Span,
+) -> #ok((ZirKernelCtx, TermId)) | #err(ElabError) {
+    ev: [ValueId] = [];
+    ins: [ValueId] = match zir_node_inputs(ctx.module, nid) { #none -> ev, #some(xs) -> xs };
+    match nd.kind {
+        #constVal(cid) -> #ok(
+            lower_const(ctx, match zir_const_val(ctx.module, cid) { #none -> #none, #some(c) -> c }, span),
+        ),
+        #prim(op) -> {
+            (c0, ts) = zk_slice_vars(ctx, ins, 0, span);
+            match try_lower_core_prim(c0, op, ins, ts, span) {
+                #some(res) -> res,
+                #none -> lower_coll_or_reduce_prim(c0, nid, op, ins, ts, span),
+            }
+        },
+        #lambda(body, pc, _) -> #ok(lower_lambda(ctx, body, pc, ins, reg_terms, span)),
+        #gamma(brs) -> #ok(lower_gamma(ctx, brs, ins, reg_terms, span)),
+        #parBool(op, full_scan, brs) -> #ok(lower_par_bool(ctx, op, full_scan, brs, reg_terms, span)),
+        #theta(body) -> #ok(lower_theta(ctx, body, ins, reg_terms, span)),
+        #elseHandle(body, arms, dflt) -> #ok(lower_else_handle(ctx, body, arms, dflt, ins, reg_terms, span)),
+        #apply(tgt) -> match tgt {
+            #direct(fid) -> {
+                (c1, callee) = zk_var(ctx, func_sym(fid), span);
+                (c2, args) = zk_slice_vars(c1, ins, 0, span);
+                #ok(zk_alloc(c2, #app(callee, args), span))
+            },
+            #indirect -> {
+                in0 = if ins.len > 0 { ins[0] } else { 0 };
+                (c1, callee) = zk_val_var(ctx, in0, span);
+                (c2, args) = zk_slice_vars(c1, ins, 1, span);
+                #ok(zk_alloc(c2, #app(callee, args), span))
+            },
+        },
+        #loadParam(idx) -> {
+            pvid = match ctx.module.regions[nd.region] {
+                #outOfBounds -> 0,
+                r -> if idx >= 0 && idx < r.params.len { r.params[idx] } else { 0 },
+            };
+            #ok(zk_val_var(ctx, pvid, span))
+        },
+        #portCall(port, #push) -> {
+            (c1, val_t) = if ins.len > 1 then zk_val_var(ctx, ins[1], span) else lower_const(
+                ctx,
+                #unit,
+                span,
+            );
+            #ok(zk_alloc(c1, #port(#push(port, #none, val_t)), span))
+        },
+        #returnNode -> #ok(lower_const(ctx, #unit, span)),
+        _ -> #err(#unsupportedExpr("unsupported ZIR node in AD kernel oracle", span)),
+    }
+}
+
+/// Binds 0, 1, or multiple outputs of lowered node term [t] onto [binds] (preserving side effects and
+/// projecting multi-output tuples via `zk_tuple_get`).
+local bind_node_outputs(
+    ctx: ZirKernelCtx,
+    outs: [ValueId],
+    t: TermId,
+    binds: [(SymId, TermId)],
+    span: Span,
+) -> (ZirKernelCtx, [(SymId, TermId)]) = if outs.len == 0 {
+    (c1, fresh) = zk_fresh_sym(ctx);
+    (c1, binds.push((fresh, t)))
+} else if outs.len == 1 { (ctx, binds.push((val_sym(outs[0]), t))) } else {
+    (c1, tup_sym) = zk_fresh_sym(ctx);
+    st = loop j {
+        initial .c = c1;
+        initial .bs = binds.push((tup_sym, t));
+        while j < outs.len;
+        (ca, tv) = zk_var(c, tup_sym, span);
+        (cb, pj) = zk_tuple_get(ca, tv, j, span);
+        c' = cb;
+        bs*.push((val_sym(outs[j]), pj));
+    };
+    (st.c, st.bs)
+};
+
+/// Lowers one RVSDG region [rid] bottom-up using pre-lowered child [reg_terms].
+local lower_region_body(
+    ctx: ZirKernelCtx,
+    rid: RegionId,
+    reg_terms: Map(RegionId, TermId),
+    span: Span,
+) -> #ok((ZirKernelCtx, TermId)) | #err(ElabError) = match ctx.module.regions[rid] {
+    #outOfBounds -> #ok(lower_const(ctx, #unit, span)),
+    reg -> {
+        built = loop i {
+            initial .c = ctx;
+            initial .binds: [(SymId, TermId)] = [];
+            initial .err: #none | #some(ElabError) = #none;
+            while err is #none && i < reg.nodes.len;
+            nid = reg.nodes[i];
+            nsp = if nid >= 0 && nid < ctx.module.node_spans.len { ctx.module.node_spans[nid] } else { span };
+            (c', binds', err') = match c.module.nodes[nid] {
+                #outOfBounds -> (c, binds, err),
+                nd -> match nd.kind {
+                    #returnNode -> (c, binds, err),
+                    _ -> match lower_node_term(c, nid, nd, reg_terms, nsp) {
+                        #err(e) -> (c, binds, #some(e)),
+                        #ok((ca, t)) -> {
+                            ev: [ValueId] = [];
+                            outs: [ValueId] = match zir_node_outputs(c.module, nid) {
+                                #none -> ev,
+                                #some(xs) -> xs,
+                            };
+                            (cb, b1) = bind_node_outputs(ca, outs, t, binds, nsp);
+                            (cb, b1, err)
+                        },
+                    },
+                },
+            };
+        };
+        match built.err {
+            #some(e) -> #err(e),
+            #none -> {
+                (c2, tail_t) = if reg.results.len == 0 {
+                    lower_const(built.c, #unit, span)
+                } else if reg.results.len == 1 { zk_val_var(built.c, reg.results[0], span) } else {
+                    (ca, ts) = zk_slice_vars(built.c, reg.results, 0, span);
+                    zk_alloc(ca, #tuple(ts), span)
+                };
+                #ok(zk_wrap_lets(c2, built.binds, tail_t, span))
+            },
+        }
+    },
+};
+
+/// Lowers top-level function [fid] iteratively into `(ctx, param_syms, body_term)`.
+local lower_func_body(ctx: ZirKernelCtx, fid: FuncId) -> #ok((ZirKernelCtx, [SymId], TermId))
+    | #err(ElabError) = match ctx.module.funcs[fid] {
+    #outOfBounds -> #ok((ctx, [], TermId(raw: 0))),
+    fdef -> {
+        order = postorder_regions(ctx.module, fdef.body);
+        st = loop i {
+            initial .c = ctx;
+            initial .rt: Map(RegionId, TermId) = Map();
+            initial .err: #none | #some(ElabError) = #none;
+            while err is #none && i < order.len;
+            rid = order[i];
+            match lower_region_body(c, rid, rt, fdef.span) {
+                #err(e) -> {
+                    err' = #some(e);
+                },
+                #ok((c1, t)) -> {
+                    c' = c1;
+                    rt*.set(rid, t);
+                },
+            };
+        };
+        match st.err {
+            #some(e) -> #err(e),
+            #none -> {
+                es: [SymId] = [];
+                params: [SymId] = match st.c.module.regions[fdef.body] {
+                    #outOfBounds -> es,
+                    r -> for rp in r.params { val_sym(rp) },
+                };
+                (c_end, body_t) = zk_reg_term(st.c, st.rt, fdef.body, fdef.span);
+                #ok((c_end, params, body_t))
+            },
+        }
+    },
+};
+
+/// Emits a mutually recursive SCC (`comp.len > 1`) via a single thunked Z-combinator tuple pack
+/// (`emit_mutual_func_scc`).
+local emit_mutual_func_scc(
+    ctx: ZirKernelCtx,
+    comp: [NodeId],
+    pre: [KernelPreambleEntry],
+    fns: [KernelFuncEntry],
+    dt: Map(int, TermId),
+) -> #ok((ZirKernelCtx, [KernelPreambleEntry], [KernelFuncEntry], Map(int, TermId))) | #err(ElabError) {
+    (c0, rec_fn_sym) = zk_fresh_sym(ctx);
+    sp = span_synthetic();
+    built = loop i {
+        initial .c = c0;
+        initial .lams: [(FuncId, SymId, TermId, Span)] = [];
+        initial .err: #none | #some(ElabError) = #none;
+        while err is #none && i < comp.len;
+        fid = comp[i].raw;
+        (c', lams', err') = match c.module.funcs[fid] {
+            #outOfBounds -> (c, lams, err),
+            fdef -> match lower_func_body(c, fid) {
+                #err(le) -> (c, lams, #some(le)),
+                #ok((ca, ps, body0)) -> {
+                    (cb, tup_sym) = zk_fresh_sym(ca);
+                    pb = loop j {
+                        initial .cc = cb;
+                        initial .bs: [(SymId, TermId)] = [];
+                        while j < comp.len;
+                        (cd, tv) = zk_var(cc, tup_sym, fdef.span);
+                        (ce, pj) = zk_tuple_get(cd, tv, j, fdef.span);
+                        cc' = ce;
+                        bs*.push((func_sym(comp[j].raw), pj));
+                    };
+                    (c1, body1) = zk_wrap_lets(pb.cc, pb.bs, body0, fdef.span);
+                    (c2, rec_v) = zk_var(c1, rec_fn_sym, fdef.span);
+                    (c3, call_rec) = zk_alloc(c2, #app(rec_v, []), fdef.span);
+                    (c4, body2) = zk_wrap_lets(c3, [(tup_sym, call_rec)], body1, fdef.span);
+                    (c5, lf) = zk_alloc(c4, #lambda(ps, body2), fdef.span);
+                    (c5, lams.push((fid, fdef.name, lf, fdef.span)), err)
+                },
+            },
+        };
+    };
+    match built.err {
+        #some(e) -> #err(e),
+        #none -> {
+            lam_ts = for x in built.lams {
+                (_, _, lf, _) = x;
+                lf
+            };
+            (c1, tup) = zk_alloc(built.c, #tuple(lam_ts), sp);
+            (c2, pack) = zk_alloc(c1, #lambda([rec_fn_sym], tup), sp);
+            (c3, fixed_tup) = apply_z_fixed(c2, pack, #none, sp);
+            (c4, scc_sym) = zk_fresh_sym(c3);
+            out = loop slot {
+                initial .c = c4;
+                initial .p = pre.push(KernelPreambleEntry(sym: scc_sym, value: fixed_tup));
+                initial .f = fns;
+                initial .d = dt;
+                while slot < built.lams.len;
+                (fid, nm, _, fsp) = built.lams[slot];
+                (ca, sv) = zk_var(c, scc_sym, fsp);
+                (cb, proj) = zk_tuple_get(ca, sv, slot, fsp);
+                fsym = func_sym(fid);
+                c' = cb;
+                p*.push(KernelPreambleEntry(sym: fsym, value: proj));
+                f*.push(KernelFuncEntry(surface_name: nm, def_id: DefId(raw: fid), synth_sym: fsym));
+                d*.set(fid, proj);
+            };
+            #ok((out.c, out.p, out.f, out.d))
+        },
+    }
+}
+
+/// Returns `true` iff any function in SCC [comp] is marked in [reach].
+local scc_is_reachable(comp: [NodeId], reach: Set(int)) -> bool = loop i {
+    initial .hit = false;
+    while !hit && i < comp.len;
+    hit' = comp[i].raw in reach;
+}.hit;
+
+/// Wraps a zero-argument `module.entry` call in top-level [pre] bindings on [ctx].
+local build_oracle_entry(ctx: ZirKernelCtx, module: ZirModule, pre: [KernelPreambleEntry]) -> (
+    ZirKernelCtx,
+    TermId | #none,
+) = match module.entry {
+    #none -> (ctx, #none),
+    #some(efid) -> match module.funcs[efid] {
+        #outOfBounds -> (ctx, #none),
+        fdef -> match module.regions[fdef.body] {
+            #outOfBounds -> (ctx, #none),
+            reg -> if reg.params.len > 0 { (ctx, #none) } else {
+                (c1, ev) = zk_var(ctx, func_sym(efid), fdef.span);
+                (c2, call_t) = zk_alloc(c1, #app(ev, []), fdef.span);
+                pairs = for pe in pre { (pe.sym, pe.value) };
+                zk_wrap_lets(c2, pairs, call_t, fdef.span)
+            },
+        },
+    },
+};
+
+/// Lowers a validated ZIR [module] into a `KernelOracle` across reachable SCCs.
+zir_module_to_kernel_oracle(module: ZirModule, interner: StringInterner) -> #ok(KernelOracle)
+    | #err(ElabError) {
+    graph = build_func_call_graph(module);
+    reach = reachable_funcs(module, graph);
+    sccs = tarjan_scc(graph);
+    st = loop ci {
+        initial .ctx = zir_kernel_ctx_new(module, collect_module_atoms(module, interner));
+        initial .pre: [KernelPreambleEntry] = [];
+        initial .fns: [KernelFuncEntry] = [];
+        initial .dt: Map(int, TermId) = Map();
+        initial .err: #none | #some(ElabError) = #none;
+        while err is #none && ci < sccs.components.len;
+        comp = sccs.components[ci];
+        if scc_is_reachable(comp, reach) && comp.len > 0 {
+            if comp.len == 1 {
+                u = comp[0];
+                fid = u.raw;
+                (ctx', pre', fns', dt', err') = match module.funcs[fid] {
+                    #outOfBounds -> (ctx, pre, fns, dt, err),
+                    fdef -> match lower_func_body(ctx, fid) {
+                        #err(le) -> (ctx, pre, fns, dt, #some(le)),
+                        #ok((ca, ps, body)) -> {
+                            (cb, lam0) = zk_alloc(ca, #lambda(ps, body), fdef.span);
+                            succs = digraph_successors(graph, u);
+                            self_rec = loop k {
+                                initial .hit = false;
+                                while !hit && k < succs.len;
+                                hit' = succs[k].raw == fid;
+                            }.hit;
+                            fsym = func_sym(fid);
+                            (cc, fn_t) = if self_rec then wrap_z_combinator(
+                                cb,
+                                fsym,
+                                lam0,
+                                ps.len,
+                                fdef.span,
+                            ) else (cb, lam0);
+                            (
+                                cc,
+                                pre.push(KernelPreambleEntry(sym: fsym, value: fn_t)),
+                                fns.push(
+                                    KernelFuncEntry(
+                                        surface_name: fdef.name,
+                                        def_id: DefId(raw: fid),
+                                        synth_sym: fsym,
+                                    ),
+                                ),
+                                dt.set(fid, fn_t),
+                                err,
+                            )
+                        },
+                    },
+                };
+            } else {
+                match emit_mutual_func_scc(ctx, comp, pre, fns, dt) {
+                    #err(le) -> {
+                        err' = #some(le);
+                    },
+                    #ok((c1, p1, f1, d1)) -> {
+                        ctx' = c1;
+                        pre' = p1;
+                        fns' = f1;
+                        dt' = d1;
+                    },
+                };
+            };
+        };
+    };
+    match st.err {
+        #some(e) -> #err(e),
+        #none -> {
+            (ctx_e, entry) = build_oracle_entry(st.ctx, module, st.pre);
+            (arena, functions, preamble, def_terms) = (ctx_e.arena, st.fns, st.pre, st.dt);
+            #ok(KernelOracle(arena:, entry:, functions:, preamble:, def_terms:))
+        },
+    }
+}

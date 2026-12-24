@@ -1,0 +1,367 @@
+//! 1-bit `#secret` constant-time ARMv8.4-DIT CFG fixed-point verifier over decoded AArch64 machine code
+//! enforcing entry/post-`BL` NZCV hygiene, `X29`/`X30`/`SP` frame & slot integrity (`PortCaps = []`).
+
+import consts.{
+    A64_REG,
+    A64_ENC,
+    A64_OP,
+    CT_ERR,
+    FRAME_SAVED,
+    a64_op_is_cond_select,
+    a64_op_is_ct_alu,
+    a64_op_is_flag_alu,
+    a64_op_is_gpr_mem,
+    a64_op_is_var_shift,
+    a64_scaled_add_imm,
+};
+import ct_verify_rules.{
+    ct_ret_err,
+    ct_tail_err,
+    any_slot_tainted,
+    check_ct_sp_fp_aliasing,
+    is_ct_epilogue_allowed,
+    is_ct_epilogue_entry,
+    is_ct_prologue_op,
+    reg_is_sec,
+    set_reg_sec,
+    store_slot_sec,
+};
+import ct_verify_mem.{CT_BIT, CT_SLOT, CtState, step_ct_mem};
+import decode.{decode_word};
+import encode.{ArmInst};
+import encode_clever.{a64_op_is_ccmp, a64_op_is_ccmp_reg};
+import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
+
+/// Constant-time ARMv8.4-DIT verification summary report.
+struct CtReport { ok: bool, error_code: int, dit_enable_count: int, dit_disable_count: int, csel_count: int }
+
+/// Packed metadata bit weights, invalid stack-slot sentinel, and 1-bit taint flags.
+local CT_META = { #fp_set -> 4, #epilogue -> 8, #dit_on -> 16 };
+
+/// Returns `true` iff [inst] is a conditional or compare-zero branch whose condition is `#secret`.
+local is_secret_branch(inst: ArmInst, reg_taint: int, flag_taint: bool) -> bool = inst.op == A64_OP[#b_cond]
+    && flag_taint
+    || (inst.op == A64_OP[#cbz] || inst.op == A64_OP[#cbnz]) && reg_is_sec(reg_taint, inst.rd);
+
+/// Steps constant-time taint and DIT invariants across ALU, shift, and conditional-select instructions.
+local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
+    op = inst.op;
+    if op == A64_OP[#eor_reg] && inst.rd == inst.rn && inst.rn == inst.rm {
+        s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
+    } else if a64_op_is_var_shift(op) && reg_is_sec(s.reg_taint, inst.rm) {
+        s with { err = CT_ERR[#non_dit] }
+    } else if a64_op_is_cond_select(op) {
+        if !s.dit_on { s with { err = CT_ERR[#dit_frame] } } else if s.flag_dirty {
+            s with { err = CT_ERR[#secret_addr] }
+        } else {
+            d_sec = s.flag_taint || reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm);
+            s with {
+                reg_taint = set_reg_sec(s.reg_taint, inst.rd, d_sec),
+                csels = if first then s.csels + 1 else s.csels,
+                next_pc = pc + 1,
+            }
+        }
+    } else if op == A64_OP[#cmp_imm] || op == A64_OP[#cmp_reg] || a64_op_is_ccmp(op) {
+        f_sec = reg_is_sec(s.reg_taint, inst.rn)
+            || (op == A64_OP[#cmp_reg] || a64_op_is_ccmp_reg(op)) && reg_is_sec(s.reg_taint, inst.rm)
+            || a64_op_is_ccmp(op) && s.flag_taint;
+        s with {
+            err = if f_sec && !s.dit_on then CT_ERR[#dit_frame] else CT_ERR[#ok],
+            flag_taint = f_sec,
+            flag_dirty = false,
+            next_pc = pc + 1,
+        }
+    } else if op == A64_OP[#cset] {
+        if s.flag_dirty { s with { err = CT_ERR[#secret_addr] } } else {
+            e_c = if s.flag_taint && !s.dit_on then CT_ERR[#dit_frame] else CT_ERR[#ok];
+            s with {
+                err = e_c,
+                reg_taint = set_reg_sec(s.reg_taint, inst.rd, s.flag_taint),
+                next_pc = pc + 1,
+            }
+        }
+    } else if op == A64_OP[#movz] || op >= A64_OP[#movn] && op <= A64_OP[#adrp] {
+        s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
+    } else if op == A64_OP[#movk] {
+        e_k = if reg_is_sec(s.reg_taint, inst.rd) && !s.dit_on then CT_ERR[#dit_frame] else CT_ERR[#ok];
+        s with { err = e_k, next_pc = pc + 1 }
+    } else if (op == A64_OP[#add_imm] || op == A64_OP[#sub_imm]) && inst.rd == A64_REG[#sp] {
+        scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+        delta = if op == A64_OP[#sub_imm] then 0 - scaled else scaled;
+        nsp = s.sp_d + delta;
+        if nsp > 0 || nsp mod A64_ENC[#stack_align] != 0 { s with { err = CT_ERR[#dit_frame] } } else {
+            s with { sp_d = nsp, next_pc = pc + 1 }
+        }
+    } else if op == A64_OP[#add_imm] && inst.rd == A64_REG[#fp] && inst.rn == A64_REG[#sp] {
+        s with { fp_set = true, reg_taint = set_reg_sec(s.reg_taint, A64_REG[#fp], false), next_pc = pc + 1 }
+    } else {
+        reads_rm = op >= A64_OP[#add_reg] && op <= A64_OP[#asrv]
+            || op >= A64_OP[#bic_reg] && op <= A64_OP[#eon_reg]
+            || op == A64_OP[#extr];
+        s_sec = if op == A64_OP[#neg] { reg_is_sec(s.reg_taint, inst.rm) } else if op == A64_OP[#madd] {
+            reg_is_sec(s.reg_taint, inst.rn)
+                || reg_is_sec(s.reg_taint, inst.rm)
+                || reg_is_sec(s.reg_taint, inst.ra)
+        } else { reg_is_sec(s.reg_taint, inst.rn) || reads_rm && reg_is_sec(s.reg_taint, inst.rm) };
+        sets_f = a64_op_is_flag_alu(op);
+        e_op = if s_sec && !s.dit_on then CT_ERR[#dit_frame] else CT_ERR[#ok];
+        s with {
+            err = e_op,
+            reg_taint = set_reg_sec(s.reg_taint, inst.rd, s_sec),
+            flag_taint = if sets_f then s_sec else s.flag_taint,
+            flag_dirty = if sets_f then false else s.flag_dirty,
+            next_pc = pc + 1,
+        }
+    }
+}
+
+/// Steps `RET`, `B`, and `BL` control-flow instructions in `@cryptosafe` mode. Steps constant-time branch,
+/// call, and return invariants at [pc].
+local step_ct_ctrl(s0: CtState, inst: ArmInst, pc: int, n: int, is_rel: bool) -> CtState {
+    op = inst.op;
+    if op == A64_OP[#ret] {
+        e_ret = ct_ret_err(
+            inst.rn,
+            s0.reg_taint,
+            s0.dit_on,
+            s0.sp_d,
+            s0.fp_saved,
+            any_slot_tainted(s0.slot_taint),
+            s0.mem_sec,
+        );
+        s0 with { err = e_ret, active = false, saw_exit = e_ret == CT_ERR[#ok] }
+    } else if op == A64_OP[#b] {
+        tgt = pc + inst.imm div A64_ENC[#insn_bytes];
+        is_ext_tail = is_rel
+            || tgt == 0 && inst.imm != 0 && s0.sp_d == 0 && s0.fp_saved == FRAME_SAVED[#none];
+        if is_ext_tail && s0.sp_d == 0 && s0.fp_saved == FRAME_SAVED[#none] {
+            e_tail = ct_tail_err(s0.reg_taint, s0.dit_on, any_slot_tainted(s0.slot_taint), s0.mem_sec);
+            s0 with { err = e_tail, active = false, saw_exit = e_tail == CT_ERR[#ok] }
+        } else if s0.in_epilogue || tgt < 0 || tgt >= n { s0 with { err = CT_ERR[#dit_frame] } } else {
+            s0 with { next_pc = tgt }
+        }
+    } else {
+        tgt = pc + inst.imm div A64_ENC[#insn_bytes];
+        rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < n;
+        bad_bl = !rel_ok
+            || !s0.dit_on
+            || s0.in_epilogue
+            || s0.fp_saved != FRAME_SAVED[#both]
+            || s0.mem_sec
+            || bitAnd(s0.reg_taint, A64_REG[#caller_saved_mask]) != 0;
+        if bad_bl { s0 with { err = CT_ERR[#dit_frame] } } else {
+            s0 with {
+                reg_taint = bitOr(s0.reg_taint, A64_REG[#caller_saved_mask]),
+                flag_taint = true,
+                flag_dirty = true,
+                dit_on = false,
+                next_pc = pc + 1,
+            }
+        }
+    }
+}
+
+/// Dispatches a single decoded instruction through prologue, memory, ALU, and control rules.
+local step_ct_inst(
+    s: CtState,
+    inst: ArmInst,
+    pc: int,
+    n: int,
+    first: bool,
+    rel_set: Map(int, int),
+) -> CtState {
+    op = inst.op;
+    rel_k = pc * A64_ENC[#insn_bytes];
+    is_rel = if rel_set.contains(rel_k) then rel_set[rel_k] != 0 else false;
+    if op < 0 { s with { err = CT_ERR[#decode] } } else if is_secret_branch(inst, s.reg_taint, s.flag_taint) {
+        s with { err = CT_ERR[#secret_ctrl] }
+    } else if !op_is_dit_whitelisted(op) { s with { err = CT_ERR[#non_dit] } } else {
+        al_err = check_ct_sp_fp_aliasing(
+            inst,
+            s.sp_d,
+            s.fp_saved,
+            s.fp_set,
+            s.frame_locked,
+            s.in_epilogue,
+            is_rel,
+        );
+        ep_now = s.in_epilogue || is_ct_epilogue_entry(inst);
+        ep_ok = !s.in_epilogue || is_ct_epilogue_allowed(inst, s.sp_d, s.fp_saved);
+        if al_err != CT_ERR[#ok] { s with { err = al_err } } else if !ep_ok {
+            s with { err = CT_ERR[#dit_frame] }
+        } else {
+            lock_now = s.frame_locked || ep_now || !is_ct_prologue_op(inst, s.sp_d, s.fp_saved, s.fp_set);
+            s0 = s with { frame_locked = lock_now, in_epilogue = ep_now };
+            if a64_op_is_gpr_mem(op) { step_ct_mem(s0, inst, pc) } else if op == A64_OP[#msr_dit] {
+                if inst.imm == A64_ENC[#dit_enable] {
+                    s0 with {
+                        dit_on = true,
+                        dit_en = if first then s0.dit_en + 1 else s0.dit_en,
+                        next_pc = pc + 1,
+                    }
+                } else if !s0.dit_on { s0 with { err = CT_ERR[#dit_frame] } } else {
+                    s0 with {
+                        dit_on = false,
+                        dit_dis = if first then s0.dit_dis + 1 else s0.dit_dis,
+                        next_pc = pc + 1,
+                    }
+                }
+            } else if op == A64_OP[#ret] || op == A64_OP[#b] || op == A64_OP[#bl] {
+                step_ct_ctrl(s0, inst, pc, n, is_rel)
+            } else if a64_op_is_ct_alu(op) { step_ct_alu(s0, inst, pc, first) } else {
+                s0 with { next_pc = pc + 1 }
+            }
+        }
+    }
+}
+
+/// Verifies that unvisited instructions contain no invalid opcodes or non-DIT instructions.
+local scan_dead_ct_err(words: [int], seen: [int], err: int) -> int = loop i {
+    initial .e = err;
+    while i < words.len && e == CT_ERR[#ok];
+    op = decode_word(gi(words, i, -1)).op;
+    if op < 0 {
+        e' = CT_ERR[#decode];
+    } else if !op_is_dit_whitelisted(op) {
+        e' = CT_ERR[#non_dit];
+    } else if gi(seen, i, 0) == 0 {
+        e' = CT_ERR[#dit_frame];
+    };
+}.e;
+
+/// Initializes the abstract constant-time state from [secret_arg_mask].
+local init_ct_state(secret_arg_mask: int) -> CtState {
+    e: [int] = [];
+    CtState(
+        err: CT_ERR[#ok],
+        reg_taint: bitAnd(secret_arg_mask, A64_REG[#arg_mask]),
+        flag_taint: true,
+        flag_dirty: true,
+        mem_sec: false,
+        slot_taint: e,
+        slot_ever: e,
+        slot_ver: 0,
+        sp_d: 0,
+        fp_saved: FRAME_SAVED[#none],
+        fp_set: false,
+        fp_slot: CT_SLOT[#none],
+        lr_slot: CT_SLOT[#none],
+        frame_locked: false,
+        in_epilogue: false,
+        dit_on: false,
+        dit_en: 0,
+        dit_dis: 0,
+        csels: 0,
+        next_pc: 0,
+        active: true,
+        saw_exit: false,
+    )
+}
+
+/// Packs frame, epilogue, and DIT flags into a single integer for worklist state comparison.
+local pack_ct_meta(s: CtState) -> int = s.fp_saved
+    + (if s.fp_set then CT_META[#fp_set] else 0)
+    + (if s.in_epilogue then CT_META[#epilogue] else 0)
+    + (if s.dit_on then CT_META[#dit_on] else 0);
+
+/// Builds a `Map(int, int)` lookup table of authorized relocated byte offsets. Builds a fast lookup map of
+/// word-aligned relocation offsets.
+local mk_rel_set(reloc_offs: [int]) -> Map(int, int) = loop k {
+    initial .m: Map(int, int) = Map();
+    while k < reloc_offs.len;
+    m*.set(gi(reloc_offs, k, CT_SLOT[#none]), CT_BIT[#set]);
+}.m;
+
+/// Converts a boolean taint/flag bit to its integer `CT_BIT` encoding (`0` or `1`). Converts a boolean taint
+/// flag into its canonical `CT_BIT` integer encoding.
+local ct_bit(b: bool) -> int = if b then CT_BIT[#set] else CT_BIT[#clear];
+
+/// Verifies ARMv8.4-DIT constant-time safety on [words] with authorized [reloc_offs] and [secret_arg_mask].
+/// Verifies 1-bit `#secret` constant-time and ARMv8.4-DIT safety with relocation offsets.
+verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int) -> CtReport = if words.len
+    == 0 {
+    CtReport(
+        ok: false,
+        error_code: CT_ERR[#dit_frame],
+        dit_enable_count: 0,
+        dit_disable_count: 0,
+        csel_count: 0,
+    )
+} else {
+    n = words.len;
+    rel_set = mk_rel_set(reloc_offs);
+    res = loop {
+        initial .s = init_ct_state(secret_arg_mask);
+        initial .seen = fill_i(n, 0);
+        initial pc_reg = fill_i(n, 0);
+        initial pc_flg = fill_i(n, 0);
+        initial pc_fdy = fill_i(n, 0);
+        initial pc_mem = fill_i(n, 0);
+        initial pc_meta = fill_i(n, 0);
+        initial pc_sp = fill_i(n, 0);
+        initial pc_sver = fill_i(n, 0);
+        while s.err == CT_ERR[#ok] && s.active;
+        pc = s.next_pc;
+        if pc < 0 || pc >= n {
+            s' = s with { err = CT_ERR[#dit_frame], active = false };
+        } else if gi(seen, pc, 0) != 0 {
+            if gi(pc_meta, pc, 0) != pack_ct_meta(s) || gi(pc_sp, pc, 0) != s.sp_d {
+                s' = s with { err = CT_ERR[#dit_frame], active = false };
+            } else {
+                m_reg = bitOr(gi(pc_reg, pc, 0), s.reg_taint);
+                m_flg = bitOr(gi(pc_flg, pc, 0), ct_bit(s.flag_taint));
+                m_fdy = bitOr(gi(pc_fdy, pc, 0), ct_bit(s.flag_dirty));
+                m_mem = bitOr(gi(pc_mem, pc, 0), ct_bit(s.mem_sec));
+                if m_reg == gi(pc_reg, pc, 0)
+                    && m_flg == gi(pc_flg, pc, 0)
+                    && m_fdy == gi(pc_fdy, pc, 0)
+                    && m_mem == gi(pc_mem, pc, 0)
+                    && gi(pc_sver, pc, 0) == s.slot_ver {
+                    s' = s with { active = false };
+                } else {
+                    pc_reg' = set_i(pc_reg, pc, m_reg);
+                    pc_flg' = set_i(pc_flg, pc, m_flg);
+                    pc_fdy' = set_i(pc_fdy, pc, m_fdy);
+                    pc_mem' = set_i(pc_mem, pc, m_mem);
+                    pc_sver' = set_i(pc_sver, pc, s.slot_ver);
+                    s_in = s with {
+                        reg_taint = m_reg,
+                        flag_taint = m_flg != 0,
+                        flag_dirty = m_fdy != 0,
+                        mem_sec = m_mem != 0,
+                    };
+                    s' = step_ct_inst(s_in, decode_word(gi(words, pc, -1)), pc, n, false, rel_set);
+                };
+            };
+        } else {
+            seen' = set_i(seen, pc, CT_BIT[#set]);
+            pc_reg' = set_i(pc_reg, pc, s.reg_taint);
+            pc_flg' = set_i(pc_flg, pc, ct_bit(s.flag_taint));
+            pc_fdy' = set_i(pc_fdy, pc, ct_bit(s.flag_dirty));
+            pc_mem' = set_i(pc_mem, pc, ct_bit(s.mem_sec));
+            pc_meta' = set_i(pc_meta, pc, pack_ct_meta(s));
+            pc_sp' = set_i(pc_sp, pc, s.sp_d);
+            pc_sver' = set_i(pc_sver, pc, s.slot_ver);
+            s' = step_ct_inst(s, decode_word(gi(words, pc, -1)), pc, n, true, rel_set);
+        };
+    };
+    dead_err = scan_dead_ct_err(words, res.seen, res.s.err);
+    final_err = if dead_err != CT_ERR[#ok] then dead_err else if !res.s.saw_exit
+        || res.s.dit_en == 0
+        || res.s.dit_dis == 0 then CT_ERR[#dit_frame] else CT_ERR[#ok];
+    CtReport(
+        ok: final_err == CT_ERR[#ok],
+        error_code: final_err,
+        dit_enable_count: res.s.dit_en,
+        dit_disable_count: res.s.dit_dis,
+        csel_count: res.s.csels,
+    )
+};
+
+/// Verifies ARMv8.4-DIT constant-time safety on [words] with no relocations and [secret_arg_mask]. Verifies
+/// 1-bit `#secret` constant-time and ARMv8.4-DIT safety without relocations.
+verify_ct_dit(words: [int], secret_arg_mask: int) -> CtReport = verify_ct_dit_with_relocs(
+    words,
+    [],
+    secret_arg_mask,
+);

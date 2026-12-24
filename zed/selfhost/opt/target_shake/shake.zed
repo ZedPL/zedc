@@ -1,0 +1,344 @@
+//! Interprocedural dead-branch, dead-adapter, and constant-pool tree-shaker running right after `S0`
+//! target-guard folding (`zed/selfhost/opt/target_shake/shake.zed`).
+//!
+//! Computes exact live call-graph and pure-node demand reachability from entrypoints after unselected OS/ISA
+//! arms are pruned by `stage.target_fold`, erasing ALL unreachable non-target OS/ISA helper functions,
+//! `@foreign` imports, and string/bytes literal pool entries to `0` bytes (`O(V + E)` strictly iterative,
+//! zero native recursion, zero `@sentinel` traps).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import intern.interner.{StringInterner};
+import opt.target_shake.reach.{
+    compute_target_reachability,
+    const_pool_contains_bytes,
+    const_pool_contains_str,
+    const_pool_literal_bytes,
+    module_func_names,
+    module_has_func_named,
+};
+import stage.target_fold.{
+    TargetFoldReport,
+    TargetSpec,
+    fold_target_guards_with_specs,
+    target_fold_report_empty,
+};
+import zir.arr.{OptInt, get_int};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact, edge_fact_with_alias};
+import zir.ir.{Node, Region, ZirModule};
+import zir.ir_ids.{ValueId};
+import zir.ir_ops.{ConstVal};
+import zir.tree_shake.rebuild.{rebuild_shaken_module};
+import zir.tree_shake.tables.{build_node_remap, build_region_remap};
+import zir.tree_shake.types.{Reachability, TreeShakeRoots, tree_shake_roots_entry_and_exported};
+import zir.validate.{validate_module};
+
+/// Deterministic metrics summarizing `S0` target-guard folding + interprocedural tree-shaking.
+///
+/// ## Fields
+/// - [fold]: Embedded `TargetFoldReport` from `stage.target_fold` (zeroed when shaking standalone).
+/// - [funcs_before]: Function count before target folding / shaking.
+/// - [funcs_after]: Live function count surviving after shaking.
+/// - [funcs_removed]: Unreachable functions erased (`max(funcs_before - funcs_after, 0)`).
+/// - [regions_before]: Region count before shaking.
+/// - [regions_after]: Live region count after shaking.
+/// - [regions_removed]: Unreachable regions erased.
+/// - [nodes_before]: RVSDG node count before shaking.
+/// - [nodes_after]: Live node count after shaking.
+/// - [nodes_removed]: Dead/unreachable nodes erased.
+/// - [consts_before]: Constant-pool entries before shaking.
+/// - [consts_after]: Live constant-pool entries after shaking.
+/// - [consts_removed]: Unreachable constants erased.
+/// - [literal_bytes_before]: Total `#str` + `#bytes` literal pool bytes before shaking.
+/// - [literal_bytes_after]: Surviving `#str` + `#bytes` literal pool bytes after shaking.
+/// - [literal_bytes_removed]: Unreachable string/bytes literal bytes erased.
+/// - [foreign_imports_before]: `@foreign` import entries before shaking.
+/// - [foreign_imports_after]: Live `@foreign` import entries after shaking.
+/// - [foreign_imports_removed]: Unreachable non-target `@foreign` imports erased.
+/// - [func_remap]: Dense old-to-new `FuncId` remapping (`#none` when pruned).
+struct TargetShakeReport {
+    fold: TargetFoldReport,
+    funcs_before: int,
+    funcs_after: int,
+    funcs_removed: int,
+    regions_before: int,
+    regions_after: int,
+    regions_removed: int,
+    nodes_before: int,
+    nodes_after: int,
+    nodes_removed: int,
+    consts_before: int,
+    consts_after: int,
+    consts_removed: int,
+    literal_bytes_before: int,
+    literal_bytes_after: int,
+    literal_bytes_removed: int,
+    foreign_imports_before: int,
+    foreign_imports_after: int,
+    foreign_imports_removed: int,
+    func_remap: [OptInt],
+}
+
+/// Output of interprocedural target tree-shaking pairing compacted `ZirModule`, interner, and report.
+///
+/// ## Fields
+/// - [module]: Validated compacted `ZirModule` holding only live active-target code and literals.
+/// - [interner]: Updated `StringInterner`.
+/// - [report]: Exact [TargetShakeReport] metrics.
+struct TargetShakeOut { module: ZirModule, interner: StringInterner, report: TargetShakeReport }
+
+/// Result of target tree-shaking (`#ok(TargetShakeOut)` or fail-closed `#err(ZirError)`).
+type TargetShakeRes = #ok(TargetShakeOut) | #err(ZirError);
+
+/// Returns `true` iff any function, region, node, constant, or literal byte was erased.
+target_shake_changed(r: TargetShakeReport) -> bool = r.funcs_removed > 0
+    || r.regions_removed > 0
+    || r.nodes_removed > 0
+    || r.consts_removed > 0
+    || r.literal_bytes_removed > 0;
+
+/// Returns total UTF-8 string and raw byte literal footprint in `m.consts`.
+target_shake_literal_bytes(m: ZirModule) -> int = const_pool_literal_bytes(m);
+
+/// Returns `true` iff any surviving `#str` constant in `m.consts` contains [needle].
+target_shake_has_str(m: ZirModule, needle: Utf8String) -> bool = const_pool_contains_str(m, needle);
+
+/// Returns `true` iff any surviving `#bytes` constant in `m.consts` equals [needle].
+target_shake_has_bytes(m: ZirModule, needle: [int]) -> bool = const_pool_contains_bytes(m, needle);
+
+/// Returns `true` iff any surviving function in [m] resolves to [name] in [interner].
+target_shake_has_func(
+    m: ZirModule,
+    interner: StringInterner,
+    name: Utf8String,
+) -> bool = module_has_func_named(m, interner, name);
+
+/// Returns resolved function names for all surviving functions in [m].
+target_shake_func_names(m: ZirModule, interner: StringInterner) -> [Utf8String] = module_func_names(
+    m,
+    interner,
+);
+
+/// Saturating subtraction `max(a - b, 0)`.
+local sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
+
+/// Resets `edge_facts[i].alias` to `#unknown` after arena compaction.
+local clear_stale_alias_facts(m: ZirModule) -> ZirModule {
+    efs = loop i {
+        initial .out: [EdgeFact] = [];
+        while i < m.edge_facts.len;
+        out' = out.push(edge_fact_with_alias(m.edge_facts[i], #unknown));
+    }.out;
+    m with { edge_facts = efs }
+}
+
+/// Compacts unreachable entries out of `m.consts` and remaps `#constVal(cid)` nodes in `O(|N| + |C|)`.
+local compact_const_pool(m: ZirModule) -> ZirModule {
+    total = m.consts.len;
+    if total == 0 { m } else {
+        mark = loop i {
+            initial .used = fill_bools(total, false);
+            initial .live = 0;
+            while i < m.nodes.len;
+            cid = match m.nodes[i].kind { #constVal(c) -> c, _ -> -1 };
+            if cid >= 0 && cid < total && cid < used.len && !used[cid] {
+                used' = set_bool(used, cid, true);
+                live' = live + 1;
+            };
+        };
+        if mark.live == total { m } else {
+            comp = loop i {
+                initial .nc: [ConstVal] = [];
+                initial .rm = fill_ints(total, -1);
+                while i < total && i < mark.used.len;
+                if mark.used[i] {
+                    nid_c = nc.len;
+                    nc' = nc.push(m.consts[i]);
+                    rm' = set_int(rm, i, nid_c);
+                };
+            };
+            nodes2 = loop i {
+                initial .ns: [Node] = [];
+                while i < m.nodes.len;
+                nd = m.nodes[i];
+                nd2 = match nd.kind {
+                    #constVal(cid) -> nd with { kind = #constVal(get_int(comp.rm, cid, cid)) },
+                    _ -> nd,
+                };
+                ns' = ns.push(nd2);
+            }.ns;
+            m with { consts = comp.nc, nodes = nodes2 }
+        }
+    }
+}
+
+/// Removes demand-pruned pure nodes from surviving `Region.nodes` lists after `rebuild_shaken_module`.
+local strip_dead_region_nodes(m: ZirModule, reach: Reachability, shaken: ZirModule) -> ZirModule {
+    reg_map = build_region_remap(reach.regions);
+    node_map = build_node_remap(reach.nodes);
+    regs0 = shaken.regions;
+    s0 = shaken with { regions = [] };
+    regs1 = loop old_rid {
+        initial .rs: [Region] = [];
+        while old_rid < m.regions.len && old_rid < reg_map.len;
+        rs' = match reg_map[old_rid] {
+            #some(nr) -> {
+                old_nodes = m.regions[old_rid].nodes;
+                live_nodes = loop j {
+                    initial .ns: [int] = [];
+                    while j < old_nodes.len;
+                    ns' = match node_map[old_nodes[j]] { #some(nn) -> ns.push(nn), _ -> ns };
+                }.ns;
+                match regs0[nr] { #outOfBounds -> rs, r -> rs.push(r with { nodes = live_nodes }) }
+            },
+            #none -> rs,
+        };
+    }.rs;
+    s0 with { regions = regs1 }
+}
+
+/// Builds identity `FuncId` remapping `[#some(0), ..., #some(n - 1)]`.
+local identity_func_remap(n: int) -> [OptInt] = loop i {
+    initial .out: [OptInt] = [];
+    while i < n;
+    out' = out.push(#some(i));
+}.out;
+
+/// Constructs a [TargetShakeReport] comparing [before] against [after] with [fold] and [func_remap].
+local build_shake_report(
+    before: ZirModule,
+    after: ZirModule,
+    fold: TargetFoldReport,
+    func_remap: [OptInt],
+) -> TargetShakeReport {
+    lb_before = const_pool_literal_bytes(before);
+    lb_after = const_pool_literal_bytes(after);
+    TargetShakeReport(
+        fold:,
+        funcs_before: before.funcs.len,
+        funcs_after: after.funcs.len,
+        funcs_removed: sat_sub(before.funcs.len, after.funcs.len),
+        regions_before: before.regions.len,
+        regions_after: after.regions.len,
+        regions_removed: sat_sub(before.regions.len, after.regions.len),
+        nodes_before: before.nodes.len,
+        nodes_after: after.nodes.len,
+        nodes_removed: sat_sub(before.nodes.len, after.nodes.len),
+        consts_before: before.consts.len,
+        consts_after: after.consts.len,
+        consts_removed: sat_sub(before.consts.len, after.consts.len),
+        literal_bytes_before: lb_before,
+        literal_bytes_after: lb_after,
+        literal_bytes_removed: sat_sub(lb_before, lb_after),
+        foreign_imports_before: before.foreign_imports.len,
+        foreign_imports_after: after.foreign_imports.len,
+        foreign_imports_removed: sat_sub(before.foreign_imports.len, after.foreign_imports.len),
+        func_remap:,
+    )
+}
+
+/// Shakes [m] against [roots], erasing all unreachable functions, dead pure nodes, dead `@foreign` imports,
+/// and unreachable string/bytes constant-pool entries to `0` bytes.
+///
+/// ## Params
+/// - [m]: Input `ZirModule` (validated before and after shaking).
+/// - [interner]: Active `StringInterner`.
+/// - [roots]: Entrypoint root policy (`#entryAndExported` or `#explicit(fids)`).
+///
+/// ## Returns
+/// `#ok(TargetShakeOut)` or fail-closed `#err(ZirError)`.
+shake_target_module(
+    m: ZirModule,
+    interner: StringInterner,
+    roots: TreeShakeRoots,
+) -> TargetShakeRes = match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> match compute_target_reachability(m, roots) {
+        #err(e) -> #err(e),
+        #ok(reach) -> {
+            unchanged = reach.live_funcs == m.funcs.len
+                && reach.live_regions == m.regions.len
+                && reach.live_nodes == m.nodes.len;
+            rebuilt_res: #ok((ZirModule, [OptInt])) | #err(ZirError) = if unchanged {
+                #ok((compact_const_pool(m), identity_func_remap(m.funcs.len)))
+            } else {
+                match rebuild_shaken_module(m, reach, interner) {
+                    #err(e) -> #err(e),
+                    #ok((sh0, stats)) -> {
+                        sh1 = strip_dead_region_nodes(m, reach, sh0);
+                        sh2 = clear_stale_alias_facts(compact_const_pool(sh1));
+                        #ok((sh2, stats.func_remap))
+                    },
+                }
+            };
+            match rebuilt_res {
+                #err(e) -> #err(e),
+                #ok((shaken, remap)) -> match validate_module(shaken) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(
+                        TargetShakeOut(
+                            module: shaken,
+                            interner:,
+                            report: build_shake_report(m, shaken, target_fold_report_empty(), remap),
+                        ),
+                    ),
+                },
+            }
+        },
+    },
+};
+
+/// Runs `S0` target-guard folding (`stage.target_fold`) for [spec] with optional seeded `TargetSpec`
+/// parameters [spec_param_vids], immediately followed by interprocedural reachability & constant-pool
+/// tree-shaking from [roots].
+///
+/// ## Params
+/// - [m]: Cross-platform input `ZirModule`.
+/// - [interner0]: Active `StringInterner`.
+/// - [spec]: Active compile-time [TargetSpec] (`os` x `isa`).
+/// - [spec_param_vids]: Optional `ValueId`s of `TargetSpec` parameters bound at `S0`.
+/// - [roots]: Entrypoint root policy.
+///
+/// ## Returns
+/// `#ok(TargetShakeOut)` with zero bytes of unselected OS/ISA code or strings, or `#err(ZirError)`.
+fold_and_shake_with_specs(
+    m: ZirModule,
+    interner0: StringInterner,
+    spec: TargetSpec,
+    spec_param_vids: [ValueId],
+    roots: TreeShakeRoots,
+) -> TargetShakeRes = match fold_target_guards_with_specs(m, interner0, spec, spec_param_vids) {
+    #err(e) -> #err(e),
+    #ok(folded) -> match shake_target_module(folded.module, folded.interner, roots) {
+        #err(e) -> #err(e),
+        #ok(shaken) -> #ok(
+            TargetShakeOut(
+                module: shaken.module,
+                interner: shaken.interner,
+                report: build_shake_report(m, shaken.module, folded.report, shaken.report.func_remap),
+            ),
+        ),
+    },
+};
+
+/// End-to-end `S0` target-guard folding + interprocedural tree-shaking for [spec] using default
+/// `#entryAndExported` roots.
+///
+/// ## Params
+/// - [m]: Cross-platform input `ZirModule`.
+/// - [interner0]: Active `StringInterner`.
+/// - [spec]: Active compile-time [TargetSpec] (`os` x `isa`).
+///
+/// ## Returns
+/// `#ok(TargetShakeOut)` or fail-closed `#err(ZirError)`.
+fold_and_shake_for_target(
+    m: ZirModule,
+    interner0: StringInterner,
+    spec: TargetSpec,
+) -> TargetShakeRes = fold_and_shake_with_specs(
+    m,
+    interner0,
+    spec,
+    [],
+    tree_shake_roots_entry_and_exported(),
+);

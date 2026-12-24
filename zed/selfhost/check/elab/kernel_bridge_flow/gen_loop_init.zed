@@ -1,0 +1,390 @@
+//! Initial-state tuple builder, negative-boundary `Map` synthesis, step-frame appending, and Form 1/3
+//! bare-expression evaluation-site classification for kernel `Term::Gen` loops.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_init.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import kernel.value_types.{TermId};
+import resolve.lookup.{ResolvedUnit};
+import span.types.{Span};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.ids.{ExprId};
+import check.elab.block_elab.kloop.{BareTaintIndex, KLoopMode, bare_node_taints_split, build_kloop_value};
+import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim, ktuple_get, kvar};
+import check.elab.kernel_bridge_flow.gen_loop_step_ops.{LoopDefs};
+import check.elab.kernel_bridge_flow.gen_loop_tree.{project_kernel_loop_val};
+import check.elab.kernel_bridge_flow.gen_loop_tree_batch.{
+    KBatchState,
+    KPrimedUpdateStmt,
+    KStepItem,
+    commit_kprimed,
+    eval_kcond_tree_batch,
+};
+import check.elab.kernel_bridge_flow.gen_loop_tree_batch_ops.{
+    KBatchCallbacks,
+    call_kbatch_lower_expr,
+    call_kbatch_mut_update,
+};
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+import check.s4_core.plan_types.{GenLoopPlan};
+import check.s4_core.util.{set_bool_at};
+import syntax.ast.ids.{StmtId};
+
+/// Bijective integer and ASCII constants for generator loop initialization.
+local LOOP_INIT_K = { #zero <-> 0, #one <-> 1, #negOneStep <-> -1, #primeByte <-> 39 };
+
+/// Target descriptor for one lowered `initial` expression.
+///
+/// Mirrors `InitTargetKind` in `gen_loop_init.rs`.
+type KInitTargetKind = #unkeyedNames([SymId]) | #negPoint(int, int);
+
+/// Three-way bare-expression evaluation site classification mirroring `BareEvalSite`.
+type KBareEvalSite = #postTheta | #perStepStateOnly | #perStepInStep;
+
+/// Builds the initial state tuple `(0, init_0, ..., init_{k-1})` entering a kernel `Term::Gen` node.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_init.rs::eval_kloop_initials`.
+build_kloop_init_tuple(ctx: KernelLowerer, init_terms: [TermId], span: Span) -> (KernelLowerer, TermId) {
+    (c1, z_t) = kint(ctx, LOOP_INIT_K[#zero], span);
+    kalloc(c1, #tuple([z_t].concat(init_terms)), span)
+}
+
+/// Records one lowered `initial` symbol [vs] into [unkeyed] or [neg_inits], emitting tuple projections into
+/// [let_wraps] when destructuring multiple unkeyed names.
+///
+/// Mirrors `record_kinit_target` in `gen_loop_init.rs`.
+record_kinit_target(
+    ctx: KernelLowerer,
+    kind: KInitTargetKind,
+    vs: SymId,
+    span: Span,
+    let_wraps: [(SymId, TermId)],
+    unkeyed: Map(int, SymId),
+    neg_inits: Map((int, int), SymId),
+) -> (KernelLowerer, [(SymId, TermId)], Map(int, SymId), Map((int, int), SymId)) = match kind {
+    #unkeyedNames(names) -> if names.len == 1 {
+        (ctx, let_wraps, unkeyed.set(names[0].raw, vs), neg_inits)
+    } else {
+        res = loop i {
+            initial .c = ctx;
+            initial .lw = let_wraps;
+            initial .uk = unkeyed;
+            while i < names.len;
+            (c1, es) = kfresh_sym(c);
+            (c2, vv) = kvar(c1, vs, span);
+            (c3, proj) = ktuple_get(c2, vv, i, span);
+            c' = c3;
+            lw*.push((es, proj));
+            uk*.set(names[i].raw, es);
+        };
+        (res.c, res.lw, res.uk, neg_inits)
+    },
+    #negPoint(gv_idx, neg_step) -> (ctx, let_wraps, unkeyed, neg_inits.set((gv_idx, neg_step), vs)),
+};
+
+/// Resolves the initial symbol for every generation variable in [plan] from [unkeyed] or step `-1` in
+/// [neg_inits].
+///
+/// Mirrors `finalize_kinit_gv_syms` in `gen_loop_init.rs`.
+finalize_kinit_gv_syms(
+    plan: GenLoopPlan,
+    unkeyed: Map(int, SymId),
+    neg_inits: Map((int, int), SymId),
+) -> [SymId] | #none {
+    res = loop i {
+        initial .out: [SymId] = [];
+        initial .ok = true;
+        while ok && i < plan.gen_vars.len;
+        gv = plan.gen_vars[i];
+        fb_found: SymId | #none = neg_inits.get((i, LOOP_INIT_K[#negOneStep])) else #notFound -> #none;
+        found: SymId | #none = unkeyed.get(gv.name.raw) else #notFound -> @sentinel fb_found;
+        match found {
+            #none -> {
+                ok' = false;
+            },
+            s -> {
+                out*.push(s);
+            },
+        };
+    };
+    if res.ok then res.out else #none
+}
+
+/// Synthesizes negative-boundary maps `{-nd -> v_{-nd}, ..., -1 -> v_{-1}}` for generation variables with
+/// positive lookback depths in [neg_depths].
+///
+/// Mirrors `build_kneg_maps` in `gen_loop_init.rs`.
+build_kneg_maps(
+    ctx: KernelLowerer,
+    neg_depths: [int],
+    init_gv_syms: [SymId],
+    neg_inits: Map((int, int), SymId),
+    span: Span,
+    let_wraps: [(SymId, TermId)],
+) -> (KernelLowerer, [SymId | #none], [(SymId, TermId)]) {
+    res = loop gv_idx {
+        initial .c = ctx;
+        initial .nms: [SymId | #none] = [];
+        initial .lw = let_wraps;
+        while gv_idx < init_gv_syms.len;
+        nd = if gv_idx < neg_depths.len then neg_depths[gv_idx] else LOOP_INIT_K[#zero];
+        if nd > LOOP_INIT_K[#zero] {
+            (c0, m0) = kprim(c, #mapMake, [], span);
+            def_vs = init_gv_syms[gv_idx];
+            built = loop k {
+                initial .cc = c0;
+                initial .m = m0;
+                while k < nd;
+                g = k - nd;
+                vs = neg_inits.get((gv_idx, g)) else #notFound -> @sentinel def_vs;
+                (ca, gt) = kint(cc, g, span);
+                (cb, vt) = kvar(ca, vs, span);
+                (cd, m1) = kprim(cb, #mapSet, [m, gt, vt], span);
+                cc' = cd;
+                m' = m1;
+            };
+            (c1, ms) = kfresh_sym(built.cc);
+            c' = c1;
+            nms*.push(ms);
+            lw*.push((ms, built.m));
+        } else {
+            nms*.push(#none);
+        };
+    };
+    (res.c, res.nms, res.lw)
+}
+
+/// Increments [t_sym], inserts the current step's frame record into [fr_sym], and returns
+/// `(updated_ctx, next_t_sym, next_fr_sym, done_rec, updated_binds)`.
+///
+/// Mirrors `append_kloop_step_frame` in `gen_loop_init.rs`.
+append_kloop_step_frame(
+    ctx: KernelLowerer,
+    plan: GenLoopPlan,
+    kmode: KLoopMode,
+    t_sym: SymId,
+    fr_sym: SymId,
+    next_gv_syms: [SymId],
+    sl_syms: [SymId],
+    bare_sym: SymId | #none,
+    oob_atom: SymId,
+    skipped_atom: SymId,
+    let_binds: [(SymId, TermId)],
+    span: Span,
+) -> (KernelLowerer, SymId, SymId, TermId, [(SymId, TermId)]) {
+    (c1, next_t_sym) = kfresh_sym(ctx);
+    (c2, tv0) = kvar(c1, t_sym, span);
+    (c3, one_t) = kint(c2, LOOP_INIT_K[#one], span);
+    (c4, t_plus_1) = kprim(c3, #add, [tv0, one_t], span);
+    binds1 = let_binds.push((next_t_sym, t_plus_1));
+    src = #allComputed(sl_syms);
+    (c5, frame_rec) = build_kloop_value(
+        c4,
+        plan,
+        kmode,
+        next_gv_syms,
+        src,
+        bare_sym,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
+    (c6, next_fr_sym) = kfresh_sym(c5);
+    (c7, fr_v) = kvar(c6, fr_sym, span);
+    (c8, tv1) = kvar(c7, t_sym, span);
+    (c9, fr_ins) = kprim(c8, #mapSet, [fr_v, tv1, frame_rec], span);
+    binds2 = binds1.push((next_fr_sym, fr_ins));
+    (c10, done_rec) = build_kloop_value(
+        c9,
+        plan,
+        kmode,
+        next_gv_syms,
+        src,
+        bare_sym,
+        oob_atom,
+        skipped_atom,
+        span,
+    );
+    (c10, next_t_sym, next_fr_sym, done_rec, binds2)
+}
+
+/// Checks whether any bind target in [targets] has a primed name (`x'`).
+local targets_have_primed(interner: StringInterner, targets: [BindTarget]) -> bool = loop i {
+    initial .found = false;
+    while !found && i < targets.len;
+    found' = match targets[i] {
+        #wild -> false,
+        #name(s) -> match interner_resolve(interner, s) {
+            #none -> false,
+            txt -> {
+                bs = txt.bytes();
+                bs.len > 0 && bs[bs.len - 1] == LOOP_INIT_K[#primeByte]
+            },
+        },
+    };
+}.found;
+
+/// Checks whether a block at [eid] contains step-tainting statements (`break`, `push`, `emit`, `return`, or
+/// primed binds) at the active loop/function depth.
+///
+/// Mirrors `block_taints_and_record_fns` in `gen_loop_init.rs`.
+block_taints_bare_site(
+    ast: AstArena,
+    interner: StringInterner,
+    eid: ExprId,
+    loop_d: int,
+    fn_d: int,
+) -> bool = match arena_expr(ast, eid) {
+    #block(eb) -> loop i {
+        initial .tainted = false;
+        while !tainted && i < eb.stmts.len;
+        tainted' = match arena_stmt(ast, eb.stmts[i]) {
+            #break -> loop_d == LOOP_INIT_K[#zero],
+            #push(_) -> loop_d == LOOP_INIT_K[#zero],
+            #emit(_) -> loop_d == LOOP_INIT_K[#zero],
+            #return(_) -> fn_d == LOOP_INIT_K[#zero],
+            #bind(sb) -> loop_d == LOOP_INIT_K[#zero] && targets_have_primed(interner, sb.targets),
+            #decl(did) -> match arena_decl(ast, did) {
+                #push(_) -> loop_d == LOOP_INIT_K[#zero],
+                #bind(db) -> loop_d == LOOP_INIT_K[#zero] && targets_have_primed(interner, db.targets),
+                _ -> false,
+            },
+            _ -> false,
+        };
+    }.tainted,
+    _ -> false,
+};
+
+/// Classifies whether a Form 1/3 loop's [bare_eid] evaluates once post-`Theta` (`#postTheta`), per-step with
+/// state-only fallback (`#perStepStateOnly`), or per-step with step-local/effect semantics
+/// (`#perStepInStep`).
+///
+/// Mirrors `classify_bare_eval_site` in `gen_loop_init.rs`.
+classify_bare_eval_site(
+    ast: AstArena,
+    resolved: ResolvedUnit,
+    interner: StringInterner,
+    taint: BareTaintIndex,
+    has_external_effect: bool,
+    bare_eid: ExprId,
+) -> KBareEvalSite {
+    if has_external_effect {
+        return #perStepInStep;
+    };
+    walk = loop {
+        initial .work: [(ExprId, int, int)] = [(bare_eid, LOOP_INIT_K[#zero], LOOP_INIT_K[#zero])];
+        initial .uses_step = false;
+        initial .uses_unprimed = false;
+        while !uses_step && work.len > 0;
+        (w1, item) = work.pop();
+        (eid, ld, fd) = item;
+        if eid < LOOP_INIT_K[#zero] {
+            work' = w1;
+        } else {
+            (st, ug) = bare_node_taints_split(taint, ast, resolved, eid, ld);
+            bt = block_taints_bare_site(ast, interner, eid, ld, fd);
+            uses_step' = uses_step || st || bt;
+            uses_unprimed' = uses_unprimed || ug;
+            work' = push_bare_walk_children(ast, eid, ld, fd, w1);
+        };
+    };
+    if walk.uses_step then #perStepInStep else if walk.uses_unprimed then #perStepStateOnly else #postTheta
+}
+
+/// Pushes child expressions of [eid] with updated `(loop_depth, fn_depth)` onto [work].
+local push_bare_walk_children(ast: AstArena, eid: ExprId, ld: int, fd: int, work: [(ExprId, int, int)]) -> [(
+    ExprId,
+    int,
+    int,
+)] = match arena_expr(ast, eid) {
+    #loop(el) -> work.push((el.body, ld + LOOP_INIT_K[#one], fd)),
+    #for(ef) -> {
+        w1 = work.push((ef.body, ld + LOOP_INIT_K[#one], fd));
+        w2 = match ef.guard { #none -> w1, g -> w1.push((g, ld + LOOP_INIT_K[#one], fd)) };
+        loop i {
+            initial .w = w2;
+            while i < ef.gens.len;
+            w*.push((ef.gens[i].iter, ld, fd));
+        }.w
+    },
+    #lambda(el) -> work.push((el.body, ld, fd + LOOP_INIT_K[#one])),
+    #binary(eb) -> work.push((eb.lhs, ld, fd)).push((eb.rhs, ld, fd)),
+    #unary(eu) -> work.push((eu.operand, ld, fd)),
+    #if(ei) -> {
+        w1 = work.push((ei.cond, ld, fd)).push((ei.then_branch, ld, fd));
+        match ei.else_branch { #none -> w1, eb -> w1.push((eb, ld, fd)) }
+    },
+    #block(eb) -> {
+        w1 = match eb.tail { #none -> work, t -> work.push((t, ld, fd)) };
+        loop i {
+            initial .w = w1;
+            while i < eb.stmts.len;
+            w' = match arena_stmt(ast, eb.stmts[i]) {
+                #bind(sb) -> w.push((sb.value, ld, fd)),
+                #expr(e) -> w.push((e, ld, fd)),
+                _ -> w,
+            };
+        }.w
+    },
+    _ -> work,
+};
+
+/// Evaluates ordered step items [items] (step locals and primed updates), dispatching `#condTree(root)`
+/// updates to `eval_kcond_tree_batch` so multi-variable branch trees lower once (`O(N)`).
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_init.rs::eval_kstep_items`.
+eval_kstep_items(
+    st: KBatchState,
+    primed_updates: [KPrimedUpdateStmt],
+    break_levels: Map(StmtId, int),
+    loop_defs: LoopDefs,
+    items: [KStepItem],
+    computed_sl: [bool],
+    eval_local: (KBatchState, int) -> KBatchState,
+    cbs: KBatchCallbacks,
+    span: Span,
+) -> (KBatchState, [bool]) {
+    res = loop {
+        initial .cur = st;
+        initial .csl = computed_sl;
+        initial .idx = 0;
+        while idx >= 0 && idx < items.len;
+        (next_cur, next_csl, next_idx) = match items[idx] {
+            #local(slot) -> (eval_local(cur, slot), set_bool_at(csl, slot, true), idx + 1),
+            #primed(u_idx) -> if u_idx >= 0 && u_idx < primed_updates.len {
+                upd = primed_updates[u_idx];
+                match upd.kind {
+                    #condTree(root) -> {
+                        (st1, end_idx) = eval_kcond_tree_batch(
+                            cur,
+                            primed_updates,
+                            break_levels,
+                            loop_defs,
+                            items,
+                            idx,
+                            u_idx,
+                            root,
+                            cbs,
+                            span,
+                        );
+                        (st1, csl, end_idx + 1)
+                    },
+                    #assign(rhs, proj) -> {
+                        (c1, raw) = call_kbatch_lower_expr(cbs, cur.ctx, rhs);
+                        (c2, pv) = project_kernel_loop_val(c1, raw, proj, upd.span);
+                        (commit_kprimed(cur with { ctx = c2 }, loop_defs, upd, pv), csl, idx + 1)
+                    },
+                    (#mutCall(eid) | #mutFor(eid)) -> {
+                        (c1, ut) = call_kbatch_mut_update(cbs, cur.ctx, eid, upd.span);
+                        (commit_kprimed(cur with { ctx = c1 }, loop_defs, upd, ut), csl, idx + 1)
+                    },
+                }
+            } else { (cur, csl, idx + 1) },
+        };
+        cur' = next_cur;
+        csl' = next_csl;
+        idx' = next_idx;
+    };
+    (res.cur, res.csl)
+}

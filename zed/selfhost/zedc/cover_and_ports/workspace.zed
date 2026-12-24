@@ -1,0 +1,489 @@
+//! Workspace coverage site deduplication, canonical unit-prefix stripping, and mixed-schema branch
+//! reconciliation for `zedc cover --workspace`.
+//!
+//! Mirrors: crates/zedc/src/cover_and_ports/workspace.rs 1-to-1 in pure `SyntaxMode::DotAssign` with
+//! `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec, str_cmp_bytes};
+import syntax.format.text_util.{str_ends_with, str_starts_with};
+import zedc.core.text.{path_file_name, sort_strings, str_slice_bytes_safe, str_split_once};
+import zedc.cover_and_ports.probes.{CoverSite};
+
+/// Numeric and ASCII constants for canonical site keys, prefix stripping, and uncovered truncation.
+local WS_K = {
+    #max_uncovered -> 40,
+    #key_pad_width -> 10,
+    #ascii_0 -> 48,
+    #ascii_9 -> 57,
+    #ascii_under -> 95,
+};
+
+/// Canonical cross-test site key excluding per-link function names so distinct unit IDs unify identically.
+///
+/// Mirrors `workspace::SiteKey`.
+struct SiteKey { kind: Utf8String, start_byte: int, end_byte: int, arm: int }
+
+/// Merged coverage site accumulating hits across runs alongside its shortest canonical display name.
+///
+/// Mirrors `workspace::MergedSite`.
+struct MergedSite { key: SiteKey, func: Utf8String, line: int, end_line: int, hits: int }
+
+/// Deterministic insertion-tracked table of [MergedSite] records indexed by encoded [SiteKey].
+struct SiteTable { keys: [Utf8String] = [], entries: Map(Utf8String, MergedSite) = Map() }
+
+/// Deterministic string set with `O(1)` membership and linear union.
+struct StrSet { items: [Utf8String] = [], seen: Map(Utf8String, bool) = Map() }
+
+/// Per-file merged coverage sites keeping function entries unified across all runs while partitioning branch
+/// sites by kernel lowering schema (`DirectAst` vs `ZirAd`) so incompatible branch spans never inflate
+/// denominators (`workspace::FileSites`).
+struct FileSites {
+    funcs: SiteTable = SiteTable(),
+    direct_seen_funcs: StrSet = StrSet(),
+    zir_seen_funcs: StrSet = StrSet(),
+    direct_branches: SiteTable = SiteTable(),
+    zir_branches: SiteTable = SiteTable(),
+}
+
+/// Production-file attribution pairing a canonical file path with one measured `CoverSite`.
+struct ProdSiteEntry { path: Utf8String, site: CoverSite }
+
+/// Measured outcome of running one workspace test file (`workspace::TestRunOutcome`).
+struct TestRunOutcome {
+    test_rel: Utf8String,
+    err: Utf8String | #none,
+    is_zir_lowered: bool,
+    prod_sites_hit: int,
+    prod_sites: [ProdSiteEntry],
+}
+
+/// Streaming workspace accumulator merging worker outcomes deterministically regardless of merge order
+/// (`workspace::StreamAcc`).
+struct StreamAcc {
+    failed: Map(int, (Utf8String, Utf8String)) = Map(),
+    failed_idxs: [int] = [],
+    shadow: Map(int, Utf8String) = Map(),
+    shadow_idxs: [int] = [],
+    merged: Map(Utf8String, FileSites) = Map(),
+    merged_paths: [Utf8String] = [],
+}
+
+/// Final per-file workspace coverage row rendered in reports and checked against `--min-pct`
+/// (`workspace_render::FileCovRow`).
+struct FileCovRow {
+    rel: Utf8String,
+    subdir: Utf8String,
+    imported: bool = false,
+    funcs_hit: int = 0,
+    funcs_total: int = 0,
+    branches_hit: int = 0,
+    branches_total: int = 0,
+    func_pct: f64 = 0.0,
+    branch_pct: f64 = 0.0,
+    uncovered: [Utf8String] = [],
+}
+
+/// Computes unrounded coverage percentage (`100.0` when [total] is zero; mirrors `workspace_render::pct`).
+cov_pct(hit: int, total: int) -> f64 = if total == 0 then 100.0 else 100.0 * f64(hit) / f64(total);
+
+/// Creates an empty [SiteTable].
+site_table_new() -> SiteTable = SiteTable();
+
+/// Creates an empty [StrSet].
+str_set_new() -> StrSet = StrSet();
+
+/// Inserts [val] into [s] if absent.
+str_set_insert(s: StrSet, val: Utf8String) -> StrSet = if s.seen.contains(val) { s } else {
+    StrSet(items: s.items.push(val), seen: s.seen.set(val, true))
+};
+
+/// Returns `true` iff [s] contains [val].
+str_set_contains(s: StrSet, val: Utf8String) -> bool = s.seen.contains(val);
+
+/// Extends [dst] with every string present in [src].
+local str_set_extend(dst: StrSet, src: StrSet) -> StrSet = loop i {
+    initial .cur = dst;
+    while i < src.items.len;
+    cur' = str_set_insert(cur, src.items[i]);
+}.cur;
+
+/// Creates an empty [FileSites] container.
+file_sites_new() -> FileSites = FileSites();
+
+/// Creates an empty [StreamAcc] accumulator (`workspace::new_stream_acc`).
+new_stream_acc() -> StreamAcc = StreamAcc();
+
+/// Zero-pads a non-negative integer to 10 ASCII digits so lexicographical order matches numeric order.
+local pad_key_int(n: int) -> Utf8String {
+    raw = diag_int_dec(n);
+    loop {
+        initial .cur = raw;
+        while cur.byte_len < WS_K[#key_pad_width];
+        cur' = "0" ++ cur;
+    }.cur
+}
+
+/// Encodes [key] into a canonical, order-preserving lookup string.
+site_key_encode(key: SiteKey) -> Utf8String = key.kind
+    ++ ":"
+    ++ pad_key_int(key.start_byte)
+    ++ ":"
+    ++ pad_key_int(key.end_byte)
+    ++ ":"
+    ++ pad_key_int(key.arm);
+
+/// Looks up [key] inside [tbl], returning the [MergedSite] or `#none`.
+site_table_get(tbl: SiteTable, key: SiteKey) -> MergedSite | #none = match tbl.entries.get(
+    site_key_encode(key),
+) {
+    #notFound -> #none,
+    ms -> ms,
+};
+
+/// Returns all [MergedSite] entries in [tbl] sorted canonically by `(kind, start_byte, end_byte, arm)`.
+local site_table_sorted(tbl: SiteTable) -> [MergedSite] {
+    sorted = sort_strings(tbl.keys);
+    loop i {
+        initial .out: [MergedSite] = [];
+        while i < sorted.len;
+        k = sorted[i];
+        if tbl.entries.contains(k) {
+            out' = out.push(tbl.entries[k]);
+        };
+    }.out
+}
+
+/// Returns the byte offset immediately after a leading `<digits>_` prefix in [s], or `0` when absent.
+local digits_underscore_len(s: Utf8String) -> int {
+    bs = s.bytes();
+    n = bs.len;
+    d = loop {
+        initial .i = 0;
+        while i < n && bs[i] >= WS_K[#ascii_0] && bs[i] <= WS_K[#ascii_9];
+        i' = i + 1;
+    }.i;
+    if d > 0 && d < n && bs[d] == WS_K[#ascii_under] then d + 1 else 0
+}
+
+/// Strips [pref] from [s] when present, returning [s] unchanged otherwise.
+local strip_if_starts(s: Utf8String, pref: Utf8String) -> Utf8String = if str_starts_with(s, pref) {
+    str_slice_bytes_safe(s, pref.byte_len, s.byte_len)
+} else { s };
+
+/// Strips per-link prefixes (`__zed_prel_`, `__zed_ov<digits>_`, `__zed_u<digits>_(pub_|loc_)?`) from one
+/// identifier segment.
+local canonicalize_ident_segment(seg: Utf8String) -> Utf8String = if str_starts_with(seg, "__zed_prel_") {
+    strip_if_starts(seg, "__zed_prel_")
+} else if str_starts_with(seg, "__zed_ov") {
+    rest = strip_if_starts(seg, "__zed_ov");
+    off = digits_underscore_len(rest);
+    if off > 0 then str_slice_bytes_safe(rest, off, rest.byte_len) else seg
+} else if str_starts_with(seg, "__zed_u") {
+    rest = strip_if_starts(seg, "__zed_u");
+    off = digits_underscore_len(rest);
+    if off > 0 {
+        after_u = str_slice_bytes_safe(rest, off, rest.byte_len);
+        if str_starts_with(after_u, "pub_") { strip_if_starts(after_u, "pub_") } else {
+            strip_if_starts(after_u, "loc_")
+        }
+    } else { seg }
+} else { seg };
+
+/// Strips per-link prefixes (`__zed_u<digits>_(pub_|loc_)?`, `__zed_prel_`, `__zed_ov<digits>_`) from both
+/// standalone functions and `Receiver.method` segments (`workspace::canonicalize_site_func`).
+canonicalize_site_func(func: Utf8String) -> Utf8String = match str_split_once(func, ".") {
+    #none -> canonicalize_ident_segment(func),
+    pair -> {
+        (recv, meth) = pair;
+        canonicalize_ident_segment(recv) ++ "." ++ canonicalize_ident_segment(meth)
+    },
+};
+
+/// Returns `true` when [a] is strictly preferred over [b] as the canonical merged display name
+/// (`(a.len, a) < (b.len, b)`).
+local func_is_more_canonical(a: Utf8String, b: Utf8String) -> bool = a.byte_len < b.byte_len
+    || a.byte_len == b.byte_len && str_cmp_bytes(a, b) < 0;
+
+/// Merges one site hit record into [tbl], summing hits and keeping the shortest canonical display name.
+local merge_site_entry(
+    tbl: SiteTable,
+    key: SiteKey,
+    func: Utf8String,
+    line: int,
+    end_line: int,
+    hits: int,
+) -> SiteTable {
+    k = site_key_encode(key);
+    if tbl.entries.contains(k) {
+        prev = tbl.entries[k];
+        best = if func_is_more_canonical(func, prev.func) then func else prev.func;
+        tbl with { entries = tbl.entries.set(k, prev with { func = best, hits = prev.hits + hits }) }
+    } else {
+        SiteTable(
+            keys: tbl.keys.push(k),
+            entries: tbl.entries.set(k, MergedSite(key:, func:, line:, end_line:, hits:)),
+        )
+    }
+}
+
+/// Merges every entry of [src] into [dst].
+local merge_site_table(dst: SiteTable, src: SiteTable) -> SiteTable {
+    items = site_table_sorted(src);
+    loop i {
+        initial .cur = dst;
+        while i < items.len;
+        ms = items[i];
+        cur' = merge_site_entry(cur, ms.key, ms.func, ms.line, ms.end_line, ms.hits);
+    }.cur
+}
+
+/// Inserts one production `CoverSite` from a test run into [base_fs], partitioning branches by schema.
+local merge_site_into_file(base_fs: FileSites, s: CoverSite, is_zir_lowered: bool) -> FileSites {
+    key = SiteKey(kind: s.kind, start_byte: s.start_byte, end_byte: s.end_byte, arm: s.arm);
+    func = canonicalize_site_func(s.func);
+    fs1 = if is_zir_lowered {
+        base_fs with { zir_seen_funcs = str_set_insert(base_fs.zir_seen_funcs, func) }
+    } else { base_fs with { direct_seen_funcs = str_set_insert(base_fs.direct_seen_funcs, func) } };
+    if s.kind == "function" {
+        fs1 with { funcs = merge_site_entry(fs1.funcs, key, func, s.line, s.end_line, s.hits) }
+    } else if is_zir_lowered {
+        fs1 with { zir_branches = merge_site_entry(fs1.zir_branches, key, func, s.line, s.end_line, s.hits) }
+    } else {
+        fs1 with {
+            direct_branches = merge_site_entry(fs1.direct_branches, key, func, s.line, s.end_line, s.hits),
+        }
+    }
+}
+
+/// Merges a single [TestRunOutcome] at index [idx] into [acc] (`workspace::merge_outcome`).
+merge_outcome(acc: StreamAcc, idx: int, out: TestRunOutcome) -> StreamAcc = match out.err {
+    #none -> {
+        sh_acc = if out.prod_sites_hit == 0 {
+            next_idxs = if acc.shadow.contains(idx) then acc.shadow_idxs else acc.shadow_idxs.push(idx);
+            acc with { shadow = acc.shadow.set(idx, out.test_rel), shadow_idxs = next_idxs }
+        } else { acc };
+        loop i {
+            initial .cur = sh_acc;
+            while i < out.prod_sites.len;
+            item = out.prod_sites[i];
+            p = item.path;
+            (base_fs, next_paths) = if cur.merged.contains(p) { (cur.merged[p], cur.merged_paths) } else {
+                (file_sites_new(), cur.merged_paths.push(p))
+            };
+            fs2 = merge_site_into_file(base_fs, item.site, out.is_zir_lowered);
+            cur' = cur with { merged = cur.merged.set(p, fs2), merged_paths = next_paths };
+        }.cur
+    },
+    err_msg -> {
+        next_idxs = if acc.failed.contains(idx) then acc.failed_idxs else acc.failed_idxs.push(idx);
+        acc with { failed = acc.failed.set(idx, (out.test_rel, err_msg)), failed_idxs = next_idxs }
+    },
+};
+
+/// Combines two per-file [FileSites] records across worker shards.
+local merge_file_sites(tfs: FileSites, sfs: FileSites) -> FileSites = FileSites(
+    funcs: merge_site_table(tfs.funcs, sfs.funcs),
+    direct_seen_funcs: str_set_extend(tfs.direct_seen_funcs, sfs.direct_seen_funcs),
+    zir_seen_funcs: str_set_extend(tfs.zir_seen_funcs, sfs.zir_seen_funcs),
+    direct_branches: merge_site_table(tfs.direct_branches, sfs.direct_branches),
+    zir_branches: merge_site_table(tfs.zir_branches, sfs.zir_branches),
+);
+
+/// Merges a partial worker [StreamAcc] [src] into [dst] associatively and commutatively
+/// (`workspace::merge_stream_acc`).
+merge_stream_acc(dst: StreamAcc, src: StreamAcc) -> StreamAcc {
+    a1 = loop i {
+        initial .cur = dst;
+        while i < src.failed_idxs.len;
+        idx = src.failed_idxs[i];
+        if src.failed.contains(idx) {
+            next_idxs = if cur.failed.contains(idx) then cur.failed_idxs else cur.failed_idxs.push(idx);
+            cur' = cur with { failed = cur.failed.set(idx, src.failed[idx]), failed_idxs = next_idxs };
+        };
+    }.cur;
+    a2 = loop i {
+        initial .cur = a1;
+        while i < src.shadow_idxs.len;
+        idx = src.shadow_idxs[i];
+        if src.shadow.contains(idx) {
+            next_idxs = if cur.shadow.contains(idx) then cur.shadow_idxs else cur.shadow_idxs.push(idx);
+            cur' = cur with { shadow = cur.shadow.set(idx, src.shadow[idx]), shadow_idxs = next_idxs };
+        };
+    }.cur;
+    loop i {
+        initial .cur = a2;
+        while i < src.merged_paths.len;
+        p = src.merged_paths[i];
+        if src.merged.contains(p) {
+            (tfs, next_paths) = if cur.merged.contains(p) { (cur.merged[p], cur.merged_paths) } else {
+                (file_sites_new(), cur.merged_paths.push(p))
+            };
+            comb = merge_file_sites(tfs, src.merged[p]);
+            cur' = cur with { merged = cur.merged.set(p, comb), merged_paths = next_paths };
+        };
+    }.cur
+}
+
+/// Formats one uncovered [MergedSite] as `"func(kind[arm])@Lline-end_line"`.
+local format_uncovered(ms: MergedSite) -> Utf8String = ms.func
+    ++ "("
+    ++ ms.key.kind
+    ++ "["
+    ++ diag_int_dec(ms.key.arm)
+    ++ "])@L"
+    ++ diag_int_dec(ms.line)
+    ++ "-"
+    ++ diag_int_dec(ms.end_line);
+
+/// Tallies branch hit/total counts and collects up to 40 uncovered branch descriptors.
+local tally_branch_slice(items: [MergedSite], bh: int, bt: int, uncovered: [Utf8String]) -> (
+    int,
+    int,
+    [Utf8String],
+) {
+    st = loop i {
+        initial .h = bh;
+        initial .t = bt;
+        initial .u = uncovered;
+        while i < items.len;
+        ms = items[i];
+        t' = t + 1;
+        h' = h + (if ms.hits > 0 then 1 else 0);
+        if ms.hits == 0 && u.len < WS_K[#max_uncovered] {
+            u' = u.push(format_uncovered(ms));
+        };
+    };
+    (st.h, st.t, st.u)
+}
+
+/// Reads grouped [MergedSite] array for [k] from [m], returning `[]` when absent.
+local map_sites_or_empty(m: Map(Utf8String, [MergedSite]), k: Utf8String) -> [MergedSite] = if m.contains(k) {
+    m[k]
+} else { [] };
+
+/// Groups a sorted [MergedSite] list by canonical `ms.func` while updating [all_funcs].
+local group_branches_by_func(items: [MergedSite], all_funcs: StrSet) -> (
+    Map(Utf8String, [MergedSite]),
+    StrSet,
+) {
+    st = loop i {
+        initial .by: Map(Utf8String, [MergedSite]) = Map();
+        initial .fs = all_funcs;
+        while i < items.len;
+        ms = items[i];
+        by' = by.set(ms.func, map_sites_or_empty(by, ms.func).push(ms));
+        fs' = str_set_insert(fs, ms.func);
+    };
+    (st.by, st.fs)
+}
+
+/// Counts sites with `hits > 0` in [items].
+local count_hit_sites(items: [MergedSite]) -> int = loop i {
+    initial .c = 0;
+    while i < items.len;
+    c' = c + (if items[i].hits > 0 then 1 else 0);
+}.c;
+
+/// Reconciles `DirectAst` and `ZirAd` branch schemas per function without ever mixing incompatible branch
+/// `SiteKey` schemas or allowing synthetic ZIR `Gamma` expansions to inflate denominators
+/// (`workspace::tally_file_branches`).
+local tally_file_branches(sites: FileSites, bh: int, bt: int, uncovered: [Utf8String]) -> (
+    int,
+    int,
+    [Utf8String],
+) = if sites.zir_branches.keys.len == 0 {
+    tally_branch_slice(site_table_sorted(sites.direct_branches), bh, bt, uncovered)
+} else if sites.direct_branches.keys.len == 0 {
+    tally_branch_slice(site_table_sorted(sites.zir_branches), bh, bt, uncovered)
+} else {
+    (by_direct, f1) = group_branches_by_func(site_table_sorted(sites.direct_branches), str_set_new());
+    (by_zir, f2) = group_branches_by_func(site_table_sorted(sites.zir_branches), f1);
+    all_funcs = sort_strings(f2.items);
+    st = loop i {
+        initial .h = bh;
+        initial .t = bt;
+        initial .u = uncovered;
+        while i < all_funcs.len;
+        fname = all_funcs[i];
+        in_direct = str_set_contains(sites.direct_seen_funcs, fname);
+        in_zir = str_set_contains(sites.zir_seen_funcs, fname);
+        d_list = map_sites_or_empty(by_direct, fname);
+        z_list = map_sites_or_empty(by_zir, fname);
+        (h', t', u') = if !in_zir || in_direct && z_list.len == 0 {
+            tally_branch_slice(d_list, h, t, u)
+        } else if !in_direct { tally_branch_slice(z_list, h, t, u) } else if d_list.len == 0 {
+            // DirectAst observed `fname` with 0 user branches (e.g. `min`/`max` lowered to `Term::Prim`),
+            // whereas ZirAd expanded those primitives into synthetic `Gamma`s.
+            (h, t, u)
+        } else {
+            d_hit = count_hit_sites(d_list);
+            z_hit = count_hit_sites(z_list);
+            // Exact rational comparison (`z_hit / z_tot > d_hit / d_tot`), preferring DirectAst on ties.
+            if z_hit * d_list.len > d_hit * z_list.len { tally_branch_slice(z_list, h, t, u) } else {
+                tally_branch_slice(d_list, h, t, u)
+            }
+        };
+    };
+    (st.h, st.t, st.u)
+};
+
+/// Computes the top-level directory bucket of workspace-relative path [rel] (or `"<root>"`).
+local rel_subdir(rel: Utf8String) -> Utf8String = match str_split_once(rel, "/") {
+    #none -> "<root>",
+    pair -> {
+        (head, _) = pair;
+        head
+    },
+};
+
+/// Builds sorted [FileCovRow] summaries for every production file in [prod_paths], preserving unimported
+/// files honestly at `0.0%` (`workspace::build_rows`).
+build_rows(root: Utf8String, prod_paths: [Utf8String], merged: Map(Utf8String, FileSites)) -> [FileCovRow] {
+    prefix = if str_ends_with(root, "/") then root else root ++ "/";
+    sorted_paths = sort_strings(prod_paths);
+    loop i {
+        initial .rows: [FileCovRow] = [];
+        while i < sorted_paths.len;
+        p = sorted_paths[i];
+        rel = strip_if_starts(p, prefix);
+        subdir = rel_subdir(rel);
+        row = if merged.contains(p) {
+            sites = merged[p];
+            (fh, ft, u1) = tally_branch_slice(site_table_sorted(sites.funcs), 0, 0, []);
+            (bh, bt, u2) = tally_file_branches(sites, 0, 0, u1);
+            FileCovRow(
+                rel:,
+                subdir:,
+                imported: true,
+                funcs_hit: fh,
+                funcs_total: ft,
+                branches_hit: bh,
+                branches_total: bt,
+                func_pct: cov_pct(fh, ft),
+                branch_pct: cov_pct(bh, bt),
+                uncovered: u2,
+            )
+        } else { FileCovRow(rel:, subdir:) };
+        rows*.push(row);
+    }.rows
+}
+
+/// Returns `true` when [rel] matches the workspace test-file naming or directory convention
+/// (`workspace::is_test_rel_path`).
+is_test_rel_path(rel: Utf8String) -> bool {
+    fname = path_file_name(rel);
+    by_name = str_ends_with(fname, "_test.zed")
+        || str_ends_with(fname, "_tests.zed")
+        || str_starts_with(fname, "test_")
+        || fname == "tests.zed";
+    parts = rel.split("/");
+    by_name
+        || loop i {
+            initial .hit = false;
+            while i + 1 < parts.len && !hit;
+            c = parts[i];
+            if c == "tests" || c == "test" || str_starts_with(c, "tests_") || str_starts_with(c, "test_") {
+                hit' = true;
+            };
+        }.hit
+}

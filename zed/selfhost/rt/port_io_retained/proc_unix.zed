@@ -1,0 +1,157 @@
+//! Mirrors: crates/zed-rt/src/port_proc/unix_pipes.rs Mirrors: crates/zed-rt/src/port_proc/unix_proc.rs
+//!
+//! POSIX wait-status decoding, NUL-byte spawn validation, process-group stop signal planning, monotonic
+//! deadline / poll-timeout arithmetic, and bounded pipe-pump budgeting.
+
+import rt.port_io_retained.proc_types.{KillPolicy, ProcError, ProcStatus, RunOutput};
+
+/// Grouped POSIX signal, bitmask, pipe-turn, and monotonic timeout constants.
+local PROC_UNIX_CFG = {
+    #maxTurnBytes -> 65536,
+    #sigKill -> 9,
+    #sigTerm -> 15,
+    #sigCont -> 18,
+    #sigMask -> 127,
+    #byteMask -> 255,
+    #exitShift -> 8,
+    #nsPerMs -> 1000000,
+    #maxPollMs -> 2147483647,
+};
+
+/// Maximum bytes transferred per poll turn on a non-blocking pipe (`MAX_TURN_BYTES = 64 KiB`).
+pipe_max_turn_bytes() -> int = PROC_UNIX_CFG[#maxTurnBytes];
+
+/// POSIX `SIGKILL` signal number (`9`).
+sig_kill() -> int = PROC_UNIX_CFG[#sigKill];
+
+/// POSIX `SIGTERM` signal number (`15`).
+sig_term() -> int = PROC_UNIX_CFG[#sigTerm];
+
+/// POSIX `SIGCONT` signal number (`18`).
+sig_cont() -> int = PROC_UNIX_CFG[#sigCont];
+
+/// Validates that a POSIX syscall return value [rc] is non-negative (`unix_proc::check_nonneg`).
+check_nonneg(rc: int, label: Utf8String) -> int | ProcError = if rc < 0 {
+    #procIo(label, "", #other(rc), "syscall failed")
+} else { rc };
+
+/// Computes saturating monotonic elapsed nanoseconds `max(0, now_ns - start_ns)`.
+monotonic_elapsed_ns(start_ns: int, now_ns: int) -> int = if now_ns > start_ns then now_ns - start_ns else 0;
+
+/// Computes remaining deadline nanoseconds (`#none` if no timeout, `0` if expired).
+remaining_deadline_ns(start_ns: int, now_ns: int, timeout_ns: int | #none) -> int | #none = match timeout_ns {
+    #none -> #none,
+    t -> {
+        elapsed = monotonic_elapsed_ns(start_ns, now_ns);
+        if elapsed >= t then 0 else t - elapsed
+    },
+};
+
+/// Converts remaining deadline [rem_ns] into a POSIX `poll(2)` millisecond timeout (`-1` = infinite).
+///
+/// Rounds any positive sub-millisecond remainder up to `1 ms` and saturates at `i32::MAX`.
+compute_poll_timeout_ms(rem_ns: int | #none) -> int = match rem_ns {
+    #none -> -1,
+    ns -> if ns <= 0 { 0 } else {
+        ms = (ns + PROC_UNIX_CFG[#nsPerMs] - 1) div PROC_UNIX_CFG[#nsPerMs];
+        if ms > PROC_UNIX_CFG[#maxPollMs] then PROC_UNIX_CFG[#maxPollMs] else ms
+    },
+};
+
+/// Returns the bounded chunk size for a single non-blocking pipe turn (`min(avail, MAX_TURN_BYTES)`).
+pipe_turn_chunk_len(avail: int) -> int = if avail <= 0 { 0 } else if avail > PROC_UNIX_CFG[#maxTurnBytes] {
+    PROC_UNIX_CFG[#maxTurnBytes]
+} else { avail };
+
+/// Decodes a POSIX `waitpid` raw `wstatus` integer into a canonical [ProcStatus].
+decode_wait_status(wstatus: int) -> ProcStatus {
+    sig = bitAnd(wstatus, PROC_UNIX_CFG[#sigMask]);
+    if sig == 0 {
+        code = bitAnd(shr(wstatus, PROC_UNIX_CFG[#exitShift]), PROC_UNIX_CFG[#byteMask]);
+        if code == 0 then #procOk else #procExit(code)
+    } else { #procSignal(sig) }
+}
+
+/// Encodes a normal exit code [code] into a POSIX `waitpid` `wstatus` (`(code & 0xff) << 8`).
+encode_exit_wstatus(code: int) -> int = shl(
+    bitAnd(code, PROC_UNIX_CFG[#byteMask]),
+    PROC_UNIX_CFG[#exitShift],
+);
+
+/// Encodes a signal number [sig] into a POSIX `waitpid` `wstatus` (`sig & 0x7f`).
+encode_signal_wstatus(sig: int) -> int = bitAnd(sig, PROC_UNIX_CFG[#sigMask]);
+
+/// Returns `true` iff [s] contains a `0` byte.
+local has_nul_byte(s: Utf8String) -> bool = loop i {
+    initial .found = false;
+    while i < s.byte_len && !found;
+    b = if i >= 0 && i < s.byte_len { s.byte_at(i) } else { 1 };
+    found' = b == 0;
+}.found;
+
+/// Validates a `SpawnSpec` executable and argument strings for embedded NUL bytes (`cstring_arg`).
+validate_spawn_strings(executable: Utf8String, args: [Utf8String]) -> #ok | ProcError {
+    if executable.byte_len == 0 {
+        #procInvalidSpec("executable path must be non-empty")
+    } else if has_nul_byte(executable) {
+        #procInvalidSpec("executable path contains interior NUL byte")
+    } else {
+        bad_idx = loop i {
+            initial .found = -1;
+            while i < args.len && found < 0;
+            a = args[i];
+            found' = if has_nul_byte(a) then i else found;
+        }.found;
+        if bad_idx >= 0 then #procInvalidSpec("argument contains interior NUL byte") else #ok
+    }
+}
+
+/// Computes the deterministic signal sequence emitted by `stop_process_group` for [policy].
+plan_stop_signals(policy: KillPolicy, exited_before_grace: bool) -> [int] = match policy {
+    #killImmediate -> [sig_kill()],
+    #killTerm(_, _) -> if exited_before_grace { [sig_term(), sig_cont()] } else {
+        [sig_term(), sig_cont(), sig_kill()]
+    },
+};
+
+/// Result of bounded simultaneous stdin/stdout/stderr pipe pumping (`unix_pipes::pump_pipes`).
+struct PipePumpResult { stdout: [int], stderr: [int], stdin_written: int, timed_out: bool }
+
+/// Computes the effective combined stdout+stderr byte budget `min(max_output_bytes, remaining_budget)`.
+pipe_effective_budget(max_output_bytes: int | #none, remaining_budget: int) -> int = match max_output_bytes {
+    #none -> remaining_budget,
+    cap -> if cap < remaining_budget then cap else remaining_budget,
+};
+
+/// Models deadlock-free bounded pipe pumping with combined stdout+stderr budget enforcement.
+pump_pipes_bounded_model(
+    stdin_bytes: [int],
+    child_stdout: [int],
+    child_stderr: [int],
+    max_output_bytes: int | #none,
+    remaining_budget: int,
+    elapsed_ns: int,
+    timeout_ns: int | #none,
+) -> PipePumpResult | ProcError {
+    eff_limit = pipe_effective_budget(max_output_bytes, remaining_budget);
+    timed_out = match timeout_ns { #none -> false, t -> elapsed_ns > t };
+    if timed_out {
+        PipePumpResult(stdout: [], stderr: [], stdin_written: stdin_bytes.len, timed_out: true)
+    } else {
+        total = child_stdout.len + child_stderr.len;
+        if total > eff_limit { #procBudgetExceeded(total, eff_limit) } else {
+            PipePumpResult(
+                stdout: child_stdout,
+                stderr: child_stderr,
+                stdin_written: stdin_bytes.len,
+                timed_out: false,
+            )
+        }
+    }
+}
+
+/// Combines a [PipePumpResult] and raw POSIX `wstatus` into a final [RunOutput].
+finalize_run_output(pump: PipePumpResult, wstatus: int) -> RunOutput {
+    status = if pump.timed_out then #procTimeout else decode_wait_status(wstatus);
+    RunOutput(stdout: pump.stdout, stderr: pump.stderr, status:)
+}

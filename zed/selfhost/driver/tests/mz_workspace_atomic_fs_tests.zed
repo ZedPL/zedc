@@ -1,0 +1,308 @@
+//! Real coverage tests for `driver.workspace_atomic` and `driver.workspace_fs`.
+//!
+//! Exercises virtual two-phase atomic writes, collision-retry exhaustion, publish rollback, identifier
+//! scanning, non-overlapping edit sorting/application, path mapping, package-root discovery, advisory lock
+//! helpers, and `libzed` syntax-mode compatibility parsing.
+
+import driver.workspace_atomic.{
+    FileWriteSpec,
+    StagedWriteEntry,
+    atomic_write_batch_virtual,
+    allocate_unique_temp,
+    format_sibling_temp_path,
+    sync_parent_dirs_list,
+    temp_parent_dir,
+    virtual_fs_new,
+};
+import driver.workspace_fs.{
+    TextSpanEdit,
+    apply_non_overlapping_edits,
+    compute_entry_unit_path,
+    compute_path_lock_name,
+    discover_package_root_virtual,
+    effective_workspace_mode,
+    find_ident_offset,
+    is_ident_byte,
+    join_unit_path,
+    parse_unit_with_libzed_compat,
+    push_valid_edit,
+    resolve_unit_file,
+    resolve_user_lock_dir,
+    sort_path_lock_keys,
+    unit_path_from_file,
+};
+import intern.interner.{interner_new};
+import span.types.{file_id_new};
+
+/// Named constants for atomic temp-allocation tests.
+local ATOMIC_TEST_K = { #retry_cap -> 1024, #lock_name_len -> 47 };
+
+/// Builds a `Set(Utf8String)` colliding all 1024 sibling temp candidates for `(dest, prefix, pid)`.
+local fill_temp_collisions(dest: Utf8String, prefix: Utf8String, pid: int) -> Set(Utf8String) = loop i {
+    initial .s: Set(Utf8String) = Set();
+    while i < ATOMIC_TEST_K[#retry_cap];
+    s' = s.insert(format_sibling_temp_path(dest, prefix, pid, i));
+}.s;
+
+/// Covers `temp_parent_dir`, `format_sibling_temp_path`, `allocate_unique_temp`, and `sync_parent_dirs_list`.
+test_workspace_atomic_helpers_and_alloc() -> bool {
+    fs0 = virtual_fs_new();
+    p_ok = temp_parent_dir("foo.zed") == "."
+        && temp_parent_dir("/foo.zed") == "/"
+        && temp_parent_dir("/a/b/foo.zed") == "/a/b"
+        && format_sibling_temp_path("/foo.zed", ".zedc-tmp-", 7, 10) == "/.zedc-tmp-7-000000000000000a.tmp"
+        && format_sibling_temp_path("a/foo.zed", ".zedc-bak-", 7, 1) == "a/.zedc-bak-7-0000000000000001.tmp";
+    // Exhausted with 0 attempts and with 2 colliding attempts.
+    err_zero = match allocate_unique_temp(fs0, "/d/x.zed", ".zedc-tmp-", 9, 0) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    c0 = format_sibling_temp_path("/d/x.zed", ".zedc-tmp-", 9, 0);
+    c1 = format_sibling_temp_path("/d/x.zed", ".zedc-tmp-", 9, 1);
+    c2 = format_sibling_temp_path("/d/x.zed", ".zedc-tmp-", 9, 2);
+    fs_col = fs0 with { files = fs0.files.set(c0, [1]), dirs = fs0.dirs.insert(c1) };
+    err_full = match allocate_unique_temp(fs_col, "/d/x.zed", ".zedc-tmp-", 9, 2) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    ok_hit = match allocate_unique_temp(fs_col, "/d/x.zed", ".zedc-tmp-", 9, 5) {
+        #ok(pair) -> {
+            (fs1, got) = pair;
+            got == c2 && fs1.next_seq == 3
+        },
+        #err(_) -> false,
+    };
+    // sync_parent_dirs_list: empty and non-empty with duplicates.
+    s_empty = sync_parent_dirs_list([]);
+    e1 = StagedWriteEntry(
+        dest: "/b/f1.zed",
+        staged_path: "/b/t1",
+        backup_path: #none,
+        staged_armed: true,
+        backup_armed: false,
+    );
+    e2 = StagedWriteEntry(
+        dest: "/a/f2.zed",
+        staged_path: "/a/t2",
+        backup_path: "/a/b2",
+        staged_armed: true,
+        backup_armed: true,
+    );
+    e3 = StagedWriteEntry(
+        dest: "/b/f3.zed",
+        staged_path: "/b/t3",
+        backup_path: #none,
+        staged_armed: false,
+        backup_armed: false,
+    );
+    dirs = sync_parent_dirs_list([e1, e2, e3]);
+    sync_ok = s_empty.len == 0 && dirs.len == 2 && dirs[0] == "/a" && dirs[1] == "/b";
+    p_ok && err_zero && err_full && ok_hit && sync_ok
+}
+
+/// Covers `atomic_write_batch_virtual` commit, empty batch, staging failures, and rollbacks.
+test_workspace_atomic_batch_and_rollback() -> bool {
+    fs0 = virtual_fs_new();
+    empty_ok = match atomic_write_batch_virtual(fs0, [], 1, -1) { #ok(_) -> true, #err(_) -> false };
+    // Destination is a directory (with a 2nd spec to cover loop early-exit on err).
+    fs_dir = fs0 with { dirs = fs0.dirs.insert("/d") };
+    dir_err = match atomic_write_batch_virtual(
+        fs_dir,
+        [FileWriteSpec(dest: "/d", bytes: [1]), FileWriteSpec(dest: "/ok", bytes: [2])],
+        2,
+        -1,
+    ) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    // Exhaust backup temp allocation on existing file, and staging temp allocation on new file.
+    fs_bak_full = fs0 with {
+        files = fs0.files.set("/x/a.zed", [1]),
+        dirs = fill_temp_collisions("/x/a.zed", ".zedc-bak-", 5),
+    };
+    bak_err = match atomic_write_batch_virtual(
+        fs_bak_full,
+        [FileWriteSpec(dest: "/x/a.zed", bytes: [2])],
+        5,
+        -1,
+    ) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    fs_tmp_full = fs0 with { dirs = fill_temp_collisions("/x/b.zed", ".zedc-tmp-", 6) };
+    tmp_err = match atomic_write_batch_virtual(
+        fs_tmp_full,
+        [FileWriteSpec(dest: "/x/b.zed", bytes: [2])],
+        6,
+        -1,
+    ) {
+        #err(_) -> true,
+        #ok(_) -> false,
+    };
+    // Normal commit: existing file + new file, zero leftover temps/backups.
+    fs_base = fs0 with { files = fs0.files.set("/p/old.zed", [1, 2]) };
+    specs2 = [
+        FileWriteSpec(dest: "/p/old.zed", bytes: [9, 9]),
+        FileWriteSpec(dest: "/p/new.zed", bytes: [7]),
+    ];
+    commit_ok = match atomic_write_batch_virtual(fs_base, specs2, 3, -1) {
+        #err(_) -> false,
+        #ok(fs1) -> fs1.files.keys().len == 2
+            && match fs1.files.get("/p/old.zed") { #notFound -> false, bs -> bs.len == 2 && bs[0] == 9 }
+            && match fs1.files.get("/p/new.zed") { #notFound -> false, bs -> bs.len == 1 && bs[0] == 7 },
+    };
+    // Injected failure at index 0 (0 published, cleans up both existing-file backup & new-file temp).
+    rb0_ok = match atomic_write_batch_virtual(fs_base, specs2, 4, 0) {
+        #ok(_) -> false,
+        #err(pair) -> {
+            (fs_r0, err0) = pair;
+            is_io = match err0 { #errIo(_) -> true, _ -> false };
+            is_io
+                && fs_r0.files.keys().len == 1
+                && !fs_r0.files.contains("/p/new.zed")
+                && match fs_r0.files.get("/p/old.zed") {
+                    #notFound -> false,
+                    bs -> bs.len == 2 && bs[0] == 1 && bs[1] == 2,
+                }
+        },
+    };
+    // Injected failure at index 2 (rolls back existing file + new file, cleans unpublished 3rd spec).
+    specs3 = [
+        FileWriteSpec(dest: "/p/old.zed", bytes: [9]),
+        FileWriteSpec(dest: "/p/new1.zed", bytes: [8]),
+        FileWriteSpec(dest: "/p/new2.zed", bytes: [7]),
+    ];
+    rb2_ok = match atomic_write_batch_virtual(fs_base, specs3, 8, 2) {
+        #ok(_) -> false,
+        #err(pair) -> {
+            (fs_r2, err2) = pair;
+            is_io = match err2 { #errIo(_) -> true, _ -> false };
+            is_io
+                && fs_r2.files.keys().len == 1
+                && !fs_r2.files.contains("/p/new1.zed")
+                && !fs_r2.files.contains("/p/new2.zed")
+                && match fs_r2.files.get("/p/old.zed") {
+                    #notFound -> false,
+                    bs -> bs.len == 2 && bs[0] == 1 && bs[1] == 2,
+                }
+        },
+    };
+    empty_ok && dir_err && bak_err && tmp_err && commit_ok && rb0_ok && rb2_ok
+}
+
+/// Covers `is_ident_byte`, `find_ident_offset`, `push_valid_edit`, and `apply_non_overlapping_edits`.
+test_workspace_fs_ident_and_edits() -> bool {
+    id_ok = is_ident_byte(97) && is_ident_byte(48) && is_ident_byte(95) && !is_ident_byte(45);
+    f_empty = match find_ident_offset("abc", "") { #none -> true, #some(_) -> false };
+    f_miss = match find_ident_offset("xyz", "abc") { #none -> true, #some(_) -> false };
+    f_exact = match find_ident_offset("foo", "foo") { #some(p) -> p == 0, #none -> false };
+    f_skip = match find_ident_offset("afoo foobar foo bar", "foo") { #some(p) -> p == 12, #none -> false };
+    f_partial_only = match find_ident_offset("afoo", "foo") { #none -> true, #some(_) -> false };
+    // push_valid_edit: negative start, inverted range, end past EOF, valid span.
+    pv_ok = push_valid_edit("abcd", -1, 2, "x", []).len == 0
+        && push_valid_edit("abcd", 3, 2, "x", []).len == 0
+        && push_valid_edit("abcd", 0, 5, "x", []).len == 0
+        && push_valid_edit("abcd", 1, 3, "XY", []).len == 1;
+    // apply_non_overlapping_edits: empty, single, 5-edit overlap/equal-start, and 3-edit odd merge.
+    e_empty = apply_non_overlapping_edits("abcdef", []) == "abcdef";
+    e_one = apply_non_overlapping_edits("abcdef", [TextSpanEdit(start: 1, end: 3, replacement: "X")])
+        == "aXdef";
+    ed5 = [
+        TextSpanEdit(start: 5, end: 7, replacement: "C"),
+        TextSpanEdit(start: 2, end: 4, replacement: "short"),
+        TextSpanEdit(start: 2, end: 6, replacement: "LONG"),
+        TextSpanEdit(start: 3, end: 5, replacement: "ov"),
+        TextSpanEdit(start: 0, end: 1, replacement: "A"),
+    ];
+    e_five = apply_non_overlapping_edits("0123456789", ed5) == "A1LONG6789";
+    ed3 = [
+        TextSpanEdit(start: 4, end: 6, replacement: "Y"),
+        TextSpanEdit(start: 0, end: 2, replacement: "X"),
+        TextSpanEdit(start: 0, end: 1, replacement: "Z"),
+    ];
+    e_three = apply_non_overlapping_edits("0123456", ed3) == "X23Y6";
+    id_ok
+        && f_empty
+        && f_miss
+        && f_exact
+        && f_skip
+        && f_partial_only
+        && pv_ok
+        && e_empty
+        && e_one
+        && e_five
+        && e_three
+}
+
+/// Covers `resolve_unit_file`, `unit_path_from_file`, `discover_package_root_virtual`,
+/// `compute_entry_unit_path`, `join_unit_path`, lock helpers, and `libzed` parser compat.
+test_workspace_fs_paths_locks_and_compat() -> bool {
+    r_ok = resolve_unit_file("/", []) == "/"
+        && resolve_unit_file("/pkg/", []) == "/pkg"
+        && resolve_unit_file("/pkg", []) == "/pkg"
+        && resolve_unit_file("/", ["a", "b"]) == "/a/b.zed"
+        && resolve_unit_file("", ["a", "b"]) == "a/b.zed"
+        && resolve_unit_file("/pkg/", ["a", "b"]) == "/pkg/a/b.zed";
+    u_ok = match unit_path_from_file("/", "/a/b.zed") {
+        #ok(s) -> s.len == 2 && s[0] == "a" && s[1] == "b",
+        #err(_) -> false,
+    }
+        && match unit_path_from_file("", "a/b") {
+            #ok(s) -> s.len == 2 && s[0] == "a" && s[1] == "b",
+            #err(_) -> false,
+        }
+        && match unit_path_from_file("/pkg/", "/pkg/a/b.zed") {
+            #ok(s) -> s.len == 2 && s[1] == "b",
+            #err(_) -> false,
+        }
+        && match unit_path_from_file("/pkg", "/other/a.zed") { #err(_) -> true, #ok(_) -> false }
+        && match unit_path_from_file("/pkg", "/pkg/") { #err(_) -> true, #ok(_) -> false }
+        && match unit_path_from_file("/pkg", "/pkg/1bad/ok.zed") { #err(_) -> true, #ok(_) -> false };
+    m_root: Set(Utf8String) = Set().insert("/ws");
+    m_both = m_root.insert("/");
+    m_empty: Set(Utf8String) = Set();
+    d_ok = match discover_package_root_virtual("/", true, m_both) { #none -> false, p -> p == "/" }
+        && match discover_package_root_virtual("/ws/sub/", true, m_root) { #none -> false, p -> p == "/ws" }
+        && match discover_package_root_virtual("/ws", true, m_root) { #none -> false, p -> p == "/ws" }
+        && match discover_package_root_virtual("main.zed", false, m_empty) { #none -> true, _ -> false }
+        && match discover_package_root_virtual("/main.zed", false, m_empty) { #none -> true, _ -> false }
+        && match discover_package_root_virtual("/a/b/main.zed", false, m_empty) { #none -> true, _ -> false }
+        && match discover_package_root_virtual("a/b/main.zed", false, m_empty) { #none -> true, _ -> false }
+        && match discover_package_root_virtual("/ws/a/b/main.zed", false, m_root) {
+            #none -> false,
+            p -> p == "/ws",
+        };
+    ln1 = compute_path_lock_name("/ws/a.zed");
+    ln2 = compute_path_lock_name("/ws/b.zed");
+    lock_ok = ln1.byte_len == ATOMIC_TEST_K[#lock_name_len]
+        && ln1 == compute_path_lock_name("/ws/a.zed")
+        && ln1 != ln2
+        && resolve_user_lock_dir("/run/u/", "/c", "/u/me", "/tmp", "5") == "/run/u/zedc-locks"
+        && resolve_user_lock_dir("/", "", "", "", "") == "//zedc-locks"
+        && resolve_user_lock_dir("rel", "/var/cache", "/u/me", "/tmp", "5") == "/var/cache/zed/locks"
+        && resolve_user_lock_dir("", "", "/u/me/", "/tmp", "5") == "/u/me/.cache/zed/locks"
+        && resolve_user_lock_dir("", "", "", "", "") == "/tmp/zedc-locks-0"
+        && resolve_user_lock_dir("", "", "", "/var/tmp/", "42") == "/var/tmp/zedc-locks-42"
+        && sort_path_lock_keys(["b", "a", "b"]).len == 2;
+    ep_ok = join_unit_path(compute_entry_unit_path(#none, "app.zed")) == "app"
+        && join_unit_path(compute_entry_unit_path(#none, "raw")) == "raw"
+        && join_unit_path(compute_entry_unit_path(#none, "/a/b/.zed")) == "main"
+        && join_unit_path(compute_entry_unit_path("/ws", "/ws/src/mod.zed")) == "src.mod"
+        && join_unit_path(compute_entry_unit_path("/ws", "/other/app.zed")) == "app";
+    fid = file_id_new(0);
+    (it1, o1) = parse_unit_with_libzed_compat(fid, "f() -> int = 1;\n", #dotAssign, false, interner_new());
+    (it2, o2) = parse_unit_with_libzed_compat(fid, "f() -> int = 1;\n", #legacy, true, it1);
+    (it3, o3) = parse_unit_with_libzed_compat(fid, "f() -> int { local x = 1; x }\n", #legacy, true, it2);
+    (it4, o4) = parse_unit_with_libzed_compat(fid, "f() -> int = (;\n", #legacy, true, it3);
+    (_, o5) = parse_unit_with_libzed_compat(fid, "f() -> int { local x = 1; x }\n", #legacy, false, it4);
+    compat_ok = o1.errors.len == 0
+        && o2.errors.len == 0
+        && o3.errors.len == 0
+        && o4.errors.len > 0
+        && o5.errors.len == 0
+        && effective_workspace_mode(#dotAssign, [#legacy]) == #dotAssign
+        && effective_workspace_mode(#legacy, []) == #legacy
+        && effective_workspace_mode(#legacy, [#legacy, #legacy]) == #legacy
+        && effective_workspace_mode(#legacy, [#dotAssign, #legacy]) == #dotAssign;
+    r_ok && u_ok && d_ok && lock_ok && ep_ok && compat_ok
+}

@@ -1,0 +1,360 @@
+//! Durable-vs-pending torn-write WAL VFS double, SplitMix64 PRNG, event fault bitmasks, and CRC32 WAL
+//! recovery.
+//!
+//! Mirrors: crates/zed-rt/src/port_fault_wal.rs
+
+/// Grouped integer constants for `port_fault_wal`.
+local WAL_CFG = {
+    #u64Mask -> 18446744073709551615,
+    #u32Mask -> 4294967295,
+    #byteMask -> 255,
+    #splitmixGamma -> 11400714819323198485,
+    #splitmixMulA -> 13787848793156543929,
+    #splitmixMulB -> 10723151780598845931,
+    #splitmixShiftA -> 30,
+    #splitmixShiftB -> 27,
+    #splitmixShiftC -> 31,
+    #crc32Poly -> 3988292384,
+    #bitsPerByte -> 8,
+    #faultMaskAll -> 511,
+    #walHeaderBytes -> 30,
+    #walCrcBytes -> 4,
+    #walMagic0 -> 90,
+    #walMagic1 -> 87,
+    #walMagic2 -> 65,
+    #walMagic3 -> 76,
+    #walFlagCommit -> 1,
+    #walOffFlags -> 4,
+    #walOffStrength -> 5,
+    #walOffTxId -> 14,
+    #walOffKeyLen -> 22,
+    #walOffPayloadLen -> 26,
+    #u64Bytes -> 8,
+    #u32Bytes -> 4,
+};
+
+/// Bijective bitmask mapping for the nine canonical [FaultKind] variants.
+local FAULT_KIND_BIT = {
+    #ioTimeout <-> 1,
+    #eintr <-> 2,
+    #tornWrite <-> 4,
+    #fsyncDrop <-> 8,
+    #reorderPending <-> 16,
+    #permissionDenied <-> 32,
+    #diskFull <-> 64,
+    #clockSkew <-> 128,
+    #crashStop <-> 256,
+};
+
+/// Bijective binary tag mapping for [WalStrength].
+local WAL_STRENGTH_TAG = { #transactional <-> 1, #idempotent <-> 2, #raw <-> 3 };
+
+/// Nine canonical injectable fault event kinds (`port_fault_wal.rs::FaultKind`).
+///
+/// ## Variants
+/// - [#ioTimeout]: I/O operation timed out.
+/// - [#eintr]: Interrupted system call.
+/// - [#tornWrite]: Partial prefix write persisted before crash.
+/// - [#fsyncDrop]: Unflushed write silently dropped on crash.
+/// - [#reorderPending]: Pending writes flushed out of program order.
+/// - [#permissionDenied]: Capability or OS permission denial.
+/// - [#diskFull]: Storage quota exhausted.
+/// - [#clockSkew]: Wall-clock skew step injected.
+/// - [#crashStop]: Abrupt process crash-stop.
+type FaultKind = #ioTimeout
+    | #eintr
+    | #tornWrite
+    | #fsyncDrop
+    | #reorderPending
+    | #permissionDenied
+    | #diskFull
+    | #clockSkew
+    | #crashStop;
+
+/// Commit durability strength for a WAL record (`port_types.rs::CommitStrength`).
+///
+/// ## Variants
+/// - [#transactional]: Wave-atomic all-or-nothing commit.
+/// - [#idempotent]: Key-deduplicated retry-safe write.
+/// - [#raw]: At-least-once unbuffered stream record.
+type WalStrength = #transactional | #idempotent | #raw;
+
+/// Deterministic SplitMix64 PRNG step output (`port_fault_wal.rs::FaultPrng`).
+///
+/// ## Fields
+/// - [state]: Updated 64-bit PRNG state.
+/// - [value]: Generated 64-bit unsigned integer.
+struct PrngStep { state: int, value: int }
+
+/// One scheduled deterministic fault event (`port_fault_wal.rs::FaultScheduleEntry`).
+///
+/// ## Fields
+/// - [step]: Zero-based operation step index.
+/// - [kind]: Canonical [FaultKind] atom.
+/// - [param]: Deterministic auxiliary parameter.
+struct FaultScheduleEntry { step: int, kind: FaultKind, param: int }
+
+/// One CRC32-protected WAL record (`port_fault_wal.rs::WalRecord`).
+///
+/// ## Fields
+/// - [seq]: Monotonic record sequence number.
+/// - [tx_id]: Transaction identifier for `#transactional` records.
+/// - [strength]: Commit durability contract.
+/// - [is_commit]: `true` when this record commits `tx_id`.
+/// - [idem_key]: Idempotency key for `#idempotent` records.
+/// - [payload]: Raw byte payload (0..=255 per element).
+struct WalRecord {
+    seq: int,
+    tx_id: int,
+    strength: WalStrength,
+    is_commit: bool,
+    idem_key: [int],
+    payload: [int],
+}
+
+/// Summary of WAL recovery after crash or torn write (`port_fault_wal.rs::WalRecovery`).
+///
+/// ## Fields
+/// - [valid_bytes]: Count of valid CRC32-verified prefix bytes.
+/// - [discarded_tail_bytes]: Count of trailing torn/corrupt bytes discarded.
+/// - [committed_tx_count]: Count of committed `#transactional` records.
+/// - [rolled_back_tx_count]: Count of rolled-back uncommitted `#transactional` records.
+/// - [idempotent_count]: Count of unique recovered `#idempotent` keys.
+/// - [deduplicated_retries]: Count of duplicate `#idempotent` retries absorbed.
+/// - [raw_count]: Count of decoded `#raw` records.
+struct WalRecovery {
+    valid_bytes: int,
+    discarded_tail_bytes: int,
+    committed_tx_count: int,
+    rolled_back_tx_count: int,
+    idempotent_count: int,
+    deduplicated_retries: int,
+    raw_count: int,
+}
+
+/// Single-path durable-vs-pending WAL VFS double (`port_fault_wal.rs::WalVfs`).
+///
+/// ## Fields
+/// - [durable]: Fsynced durable bytes.
+/// - [pending]: Buffered unflushed bytes.
+/// - [open_handles]: Count of currently open virtual file handles.
+struct WalVfsFile { durable: [int], pending: [int], open_handles: int }
+
+/// Returns the bitmask bit for [kind] (`FaultKind::bit`).
+///
+/// ## Params
+/// - [kind]: Target [FaultKind].
+///
+/// ## Returns
+/// Single-bit integer mask.
+fault_kind_bit(kind: FaultKind) -> int = FAULT_KIND_BIT[kind];
+
+/// Returns `true` iff [kind] is enabled in bitmask [mask] (`FaultMask::contains`).
+///
+/// ## Params
+/// - [mask]: Integer fault bitmask.
+/// - [kind]: Target [FaultKind].
+///
+/// ## Returns
+/// `true` iff the bit is set.
+fault_mask_contains(mask: int, kind: FaultKind) -> bool = bitAnd(mask, fault_kind_bit(kind)) != 0;
+
+/// Returns the mask enabling all nine canonical fault kinds (`FaultMask::ALL`).
+///
+/// ## Returns
+/// Bitmask `511`.
+fault_mask_all() -> int = WAL_CFG[#faultMaskAll];
+
+/// Advances a SplitMix64 PRNG state by one step (`FaultPrng::next_u64`).
+///
+/// ## Params
+/// - [state]: Current 64-bit PRNG state.
+///
+/// ## Returns
+/// [PrngStep] holding updated state and mixed 64-bit value.
+splitmix64_step(state: int) -> PrngStep {
+    next_s = bitAnd(state + WAL_CFG[#splitmixGamma], WAL_CFG[#u64Mask]);
+    z1 = bitAnd(
+        bitXor(next_s, shr(next_s, WAL_CFG[#splitmixShiftA])) * WAL_CFG[#splitmixMulA],
+        WAL_CFG[#u64Mask],
+    );
+    z2 = bitAnd(bitXor(z1, shr(z1, WAL_CFG[#splitmixShiftB])) * WAL_CFG[#splitmixMulB], WAL_CFG[#u64Mask]);
+    val = bitAnd(bitXor(z2, shr(z2, WAL_CFG[#splitmixShiftC])), WAL_CFG[#u64Mask]);
+    PrngStep(state: next_s, value: val)
+}
+
+/// Computes IEEE 802.3 CRC32 over byte sequence [data] (`vfs::crc32_ieee`).
+///
+/// ## Params
+/// - [data]: Byte sequence (0..=255 per element).
+///
+/// ## Returns
+/// Unsigned 32-bit CRC32 checksum.
+wal_crc32(data: [int]) -> int {
+    lp = loop i {
+        initial .crc = WAL_CFG[#u32Mask];
+        while i < data.len;
+        b = bitAnd(data[i], WAL_CFG[#byteMask]);
+        inner = loop bit {
+            initial .c = bitXor(crc, b);
+            while bit < WAL_CFG[#bitsPerByte];
+            c' = if bitAnd(c, 1) != 0 then bitXor(shr(c, 1), WAL_CFG[#crc32Poly]) else shr(c, 1);
+        };
+        crc' = inner.c;
+    };
+    bitAnd(bitXor(lp.crc, WAL_CFG[#u32Mask]), WAL_CFG[#u32Mask])
+}
+
+/// Appends little-endian [count]-byte encoding of integer [val] to [buf].
+local push_le_bytes(buf: [int], val: int, count: int) -> [int] = loop i {
+    initial .acc = buf;
+    while i < count;
+    acc*.push(bitAnd(shr(val, i * WAL_CFG[#bitsPerByte]), WAL_CFG[#byteMask]));
+}.acc;
+
+/// Reads byte at [idx] in [buf], returning `0` when out of bounds.
+local byte_at_or_zero(buf: [int], idx: int) -> int = buf[idx] else #outOfBounds -> @sentinel 0;
+
+/// Decodes little-endian [count]-byte unsigned integer from [buf] at [offset].
+local read_le_bytes(buf: [int], offset: int, count: int) -> int {
+    lp = loop i {
+        initial .acc = 0;
+        while i < count;
+        b = bitAnd(byte_at_or_zero(buf, offset + i), WAL_CFG[#byteMask]);
+        acc' = acc + shl(b, i * WAL_CFG[#bitsPerByte]);
+    };
+    lp.acc
+}
+
+/// Encodes one [WalRecord] into a CRC32-protected binary frame (`encode_wal_record`).
+///
+/// ## Params
+/// - [rec]: [WalRecord] to encode.
+///
+/// ## Returns
+/// Byte array containing header, key, payload, and 4-byte IEEE CRC32 trailer.
+encode_wal_record(rec: WalRecord) -> [int] {
+    flag_b = if rec.is_commit then WAL_CFG[#walFlagCommit] else 0;
+    stag = WAL_STRENGTH_TAG[rec.strength];
+    b0 = [WAL_CFG[#walMagic0], WAL_CFG[#walMagic1], WAL_CFG[#walMagic2], WAL_CFG[#walMagic3], flag_b, stag];
+    b1 = push_le_bytes(b0, rec.seq, WAL_CFG[#u64Bytes]);
+    b2 = push_le_bytes(b1, rec.tx_id, WAL_CFG[#u64Bytes]);
+    b3 = push_le_bytes(b2, rec.idem_key.len, WAL_CFG[#u32Bytes]);
+    b4 = push_le_bytes(b3, rec.payload.len, WAL_CFG[#u32Bytes]);
+    b5 = loop i {
+        initial .acc = b4;
+        while i < rec.idem_key.len;
+        acc*.push(rec.idem_key[i]);
+    }.acc;
+    b6 = loop j {
+        initial .acc = b5;
+        while j < rec.payload.len;
+        acc*.push(rec.payload[j]);
+    }.acc;
+    crc = wal_crc32(b6);
+    push_le_bytes(b6, crc, WAL_CFG[#walCrcBytes])
+}
+
+/// Slices [data] from [start] up to [end_idx].
+local slice_bytes(data: [int], start: int, end_idx: int) -> [int] = loop i {
+    initial .acc: [int] = [];
+    while start + i < end_idx;
+    acc*.push(byte_at_or_zero(data, start + i));
+}.acc;
+
+/// Decodes and recovers WAL records from a byte stream (`recover_wal_bytes`).
+///
+/// ## Params
+/// - [bytes]: Raw WAL byte image (may contain a torn or CRC-corrupt tail).
+///
+/// ## Returns
+/// [WalRecovery] summary with committed transactions and deduplicated idempotent entries.
+recover_wal_bytes(bytes: [int]) -> WalRecovery {
+    lp = loop step {
+        initial .off = 0;
+        initial .done = false;
+        initial .tx_pending = {};
+        initial .committed_tx = 0;
+        initial .idem_seen = {};
+        initial .idem_dups = 0;
+        initial .raw_cnt = 0;
+        while !done && off + WAL_CFG[#walHeaderBytes] + WAL_CFG[#walCrcBytes] <= bytes.len();
+        m0 = byte_at_or_zero(bytes, off);
+        m1 = byte_at_or_zero(bytes, off + 1);
+        m2 = byte_at_or_zero(bytes, off + 2);
+        m3 = byte_at_or_zero(bytes, off + 3);
+        valid_magic = m0 == WAL_CFG[#walMagic0]
+            && m1 == WAL_CFG[#walMagic1]
+            && m2 == WAL_CFG[#walMagic2]
+            && m3 == WAL_CFG[#walMagic3];
+        klen = read_le_bytes(bytes, off + WAL_CFG[#walOffKeyLen], WAL_CFG[#u32Bytes]);
+        plen = read_le_bytes(bytes, off + WAL_CFG[#walOffPayloadLen], WAL_CFG[#u32Bytes]);
+        body_end = off + WAL_CFG[#walHeaderBytes] + klen + plen;
+        frame_end = body_end + WAL_CFG[#walCrcBytes];
+        in_bounds = valid_magic && frame_end <= bytes.len();
+        crc_ok = if in_bounds then wal_crc32(slice_bytes(bytes, off, body_end))
+            == read_le_bytes(bytes, body_end, WAL_CFG[#u32Bytes]) else false;
+        stag = byte_at_or_zero(bytes, off + WAL_CFG[#walOffStrength]);
+        valid_tag = stag == WAL_STRENGTH_TAG[#transactional]
+            || stag == WAL_STRENGTH_TAG[#idempotent]
+            || stag == WAL_STRENGTH_TAG[#raw];
+        ok = crc_ok && valid_tag;
+        is_commit = bitAnd(byte_at_or_zero(bytes, off + WAL_CFG[#walOffFlags]), WAL_CFG[#walFlagCommit]) != 0;
+        tx_id = read_le_bytes(bytes, off + WAL_CFG[#walOffTxId], WAL_CFG[#u64Bytes]);
+        key_hash = wal_crc32(
+            slice_bytes(bytes, off + WAL_CFG[#walHeaderBytes], off + WAL_CFG[#walHeaderBytes] + klen),
+        );
+        prev_tx = tx_pending[tx_id] else #notFound -> @sentinel 0;
+        next_tx_map = if ok && stag == WAL_STRENGTH_TAG[#transactional] {
+            if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1)
+        } else { tx_pending };
+        next_comm = if ok && stag == WAL_STRENGTH_TAG[#transactional] && is_commit then committed_tx
+            + prev_tx
+            + 1 else committed_tx;
+        already_idem = idem_seen[key_hash] else #notFound -> @sentinel false;
+        next_idem_map = if ok && stag == WAL_STRENGTH_TAG[#idempotent] then idem_seen.set(
+            key_hash,
+            true,
+        ) else idem_seen;
+        next_dups = if ok && stag == WAL_STRENGTH_TAG[#idempotent] && already_idem then idem_dups
+            + 1 else idem_dups;
+        next_raw = if ok && stag == WAL_STRENGTH_TAG[#raw] then raw_cnt + 1 else raw_cnt;
+        off' = if ok then frame_end else off;
+        done' = !ok;
+        tx_pending' = next_tx_map;
+        committed_tx' = next_comm;
+        idem_seen' = next_idem_map;
+        idem_dups' = next_dups;
+        raw_cnt' = next_raw;
+    };
+    rolled = lp.tx_pending.values().foldl(0, (a, c) -> a + c);
+    WalRecovery(
+        valid_bytes: lp.off,
+        discarded_tail_bytes: bytes.len() - lp.off,
+        committed_tx_count: lp.committed_tx,
+        rolled_back_tx_count: rolled,
+        idempotent_count: lp.idem_seen.len(),
+        deduplicated_retries: lp.idem_dups,
+        raw_count: lp.raw_cnt,
+    )
+}
+
+/// Simulates a deterministic power-loss crash on [vfs] using [seed] and [mask] (`WalVfs::simulate_crash`).
+///
+/// ## Params
+/// - [vfs]: Dual durable-vs-pending [WalVfsFile].
+/// - [seed]: Deterministic SplitMix64 crash seed.
+/// - [mask]: Enabled fault bitmask.
+///
+/// ## Returns
+/// Post-crash [WalVfsFile] with `open_handles == 0` and durable/pending synchronized.
+wal_vfs_simulate_crash(vfs: WalVfsFile, seed: int, mask: int) -> WalVfsFile {
+    dirty = vfs.pending != vfs.durable;
+    next_dur = if dirty && fault_mask_contains(mask, #tornWrite) && vfs.pending.len() > 1 {
+        st = splitmix64_step(seed);
+        span = max(1, vfs.pending.len() - 1);
+        cut = 1 + st.value mod span;
+        slice_bytes(vfs.pending, 0, cut)
+    } else { vfs.durable };
+    WalVfsFile(durable: next_dur, pending: next_dur, open_handles: 0)
+}

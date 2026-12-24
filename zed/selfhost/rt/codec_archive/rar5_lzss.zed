@@ -1,0 +1,338 @@
+//! Pure-Zed RAR5 v5.0 LZSS block decompressor. Mirrors: crates/zed-rt/src/codec_archive/rar5_lzss.rs
+
+import rt.codec_archive.limits.{ArchiveError, ArchiveLimits, archive_check_output, ca_byte, ca_shl};
+import rt.codec_archive.rar5_huff.{
+    RarBits,
+    RarBitsRes,
+    RarSymRes,
+    RarTables,
+    RarTablesRes,
+    rar5_len_bonus,
+    rar_bits_align,
+    rar_bits_read,
+    rar_huff_decode,
+    read_rar5_tables,
+};
+
+/// Grouped RAR5 LZSS symbol range, slot decoding, and block-header constants.
+local RLZSS = {
+    #shortSlotLim -> 8,
+    #minMatch -> 2,
+    #litCount -> 256,
+    #symRepeatLast -> 257,
+    #symCacheBase -> 258,
+    #symCacheMax -> 261,
+    #symMatchBase -> 262,
+    #directDistLim -> 4,
+    #lowDistBits -> 4,
+    #bitsPerByte -> 8,
+    #byteBitMask -> 7,
+    #hdrChecksumInit -> 90,
+    #hdrSizeShift -> 3,
+    #hdrSizeMask -> 3,
+    #hdrMaxBytes -> 3,
+    #hdrLastBit -> 64,
+    #hdrTablesBit -> 128,
+};
+
+/// Decoded match length paired with updated bit reader.
+local struct SlotLenRes { br: RarBits, len: int }
+
+/// Decoded match distance paired with updated bit reader.
+local struct DistReadRes { br: RarBits, dist: int }
+
+/// Mutable RAR5 LZSS block decoder state carrying 4 recent distances.
+local struct BlockState { br: RarBits, d0: int, d1: int, d2: int, d3: int, last_len: int, out: [int] }
+
+/// Parsed RAR5 LZSS block header metadata.
+local struct RarBlockHdr { br: RarBits, block_bit_end: int, last_block: bool, has_tables: bool }
+
+/// Decodes a RAR5 length slot (`0..=43`) into a byte length (`>= 2`).
+local slot_to_length(br: RarBits, slot: int) -> SlotLenRes | ArchiveError {
+    if slot < RLZSS[#shortSlotLim] { SlotLenRes(br:, len: RLZSS[#minMatch] + slot) } else {
+        lbits = slot div 4 - 1;
+        base = RLZSS[#minMatch] + ca_shl(bitOr(4, bitAnd(slot, 3)), lbits);
+        match rar_bits_read(br, lbits) {
+            (e is ArchiveError) -> e,
+            r -> SlotLenRes(br: r.br, len: base + r.val),
+        }
+    }
+}
+
+/// Copies a back-reference match `(dist, len)` into [out] under [lim].
+local rar5_copy_match(
+    out: [int],
+    dist: int,
+    len: int,
+    uncomp_size: int,
+    comp_len: int,
+    lim: ArchiveLimits,
+) -> [int] | ArchiveError {
+    if dist <= 0 || dist > out.len || out.len + len > uncomp_size { #corruptData } else {
+        match archive_check_output(lim, comp_len, out.len + len) {
+            (e is ArchiveError) -> e,
+            _ -> loop i {
+                initial .acc = out;
+                while i < len;
+                acc*.push(ca_byte(acc, acc.len - dist));
+            }.acc,
+        }
+    }
+}
+
+/// Decodes an explicit RAR5 match symbol (`sym >= 262`) and applies distance length bonus.
+local decode_explicit_match(
+    st: BlockState,
+    tables: RarTables,
+    sym: int,
+    uncomp_size: int,
+    comp_len: int,
+    lim: ArchiveLimits,
+) -> BlockState | ArchiveError {
+    match slot_to_length(st.br, sym - RLZSS[#symMatchBase]) {
+        (e is ArchiveError) -> e,
+        lr -> match rar_huff_decode(tables.dc, lr.br) {
+            (e is ArchiveError) -> e,
+            dsr -> {
+                dslot = dsr.sym;
+                dres = if dslot < RLZSS[#directDistLim] { DistReadRes(br: dsr.br, dist: dslot + 1) } else {
+                    dbits = dslot div 2 - 1;
+                    base = ca_shl(bitOr(2, bitAnd(dslot, 1)), dbits);
+                    if dbits >= RLZSS[#lowDistBits] {
+                        match rar_bits_read(dsr.br, dbits - RLZSS[#lowDistBits]) {
+                            (e is ArchiveError) -> e,
+                            hi -> match rar_huff_decode(tables.ldc, hi.br) {
+                                (e is ArchiveError) -> e,
+                                lo -> DistReadRes(
+                                    br: lo.br,
+                                    dist: base + shl(hi.val, RLZSS[#lowDistBits]) + lo.sym + 1,
+                                ),
+                            },
+                        }
+                    } else {
+                        match rar_bits_read(dsr.br, dbits) {
+                            (e is ArchiveError) -> e,
+                            ex -> DistReadRes(br: ex.br, dist: base + ex.val + 1),
+                        }
+                    }
+                };
+                match dres {
+                    (e is ArchiveError) -> e,
+                    dr -> if dr.dist > st.out.len { #corruptData } else {
+                        mlen = rar5_len_bonus(lr.len, dr.dist);
+                        match rar5_copy_match(st.out, dr.dist, mlen, uncomp_size, comp_len, lim) {
+                            (e is ArchiveError) -> e,
+                            nout -> BlockState(
+                                br: dr.br,
+                                d0: dr.dist,
+                                d1: st.d0,
+                                d2: st.d1,
+                                d3: st.d2,
+                                last_len: mlen,
+                                out: nout,
+                            ),
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Decodes a cached-distance RAR5 repeat match (`cidx` in `0..=3`).
+local decode_cached_match(
+    st: BlockState,
+    tables: RarTables,
+    cidx: int,
+    uncomp_size: int,
+    comp_len: int,
+    lim: ArchiveLimits,
+) -> BlockState | ArchiveError {
+    dist = if cidx == 0 then st.d0 else if cidx == 1 then st.d1 else if cidx == 2 then st.d2 else st.d3;
+    nd1 = if cidx >= 1 then st.d0 else st.d1;
+    nd2 = if cidx >= 2 then st.d1 else st.d2;
+    nd3 = if cidx >= 3 then st.d2 else st.d3;
+    match rar_huff_decode(tables.rc, st.br) {
+        (e is ArchiveError) -> e,
+        rsr -> match slot_to_length(rsr.br, rsr.sym) {
+            (e is ArchiveError) -> e,
+            lr -> match rar5_copy_match(st.out, dist, lr.len, uncomp_size, comp_len, lim) {
+                (e is ArchiveError) -> e,
+                nout -> BlockState(
+                    br: lr.br,
+                    d0: dist,
+                    d1: nd1,
+                    d2: nd2,
+                    d3: nd3,
+                    last_len: lr.len,
+                    out: nout,
+                ),
+            },
+        },
+    }
+}
+
+/// Applies one decoded main-table symbol [sym] to [st1].
+local decode_block_sym_step(
+    st1: BlockState,
+    tables: RarTables,
+    sym: int,
+    uncomp_size: int,
+    comp_len: int,
+    lim: ArchiveLimits,
+) -> BlockState | ArchiveError {
+    if sym < RLZSS[#litCount] {
+        match archive_check_output(lim, comp_len, st1.out.len + 1) {
+            (e is ArchiveError) -> e,
+            _ -> st1 with { out = st1.out.push(sym) },
+        }
+    } else if sym == RLZSS[#symRepeatLast] {
+        if st1.last_len == 0 { st1 } else {
+            match rar5_copy_match(st1.out, st1.d0, st1.last_len, uncomp_size, comp_len, lim) {
+                (e is ArchiveError) -> e,
+                nout -> st1 with { out = nout },
+            }
+        }
+    } else if sym >= RLZSS[#symCacheBase] && sym <= RLZSS[#symCacheMax] {
+        decode_cached_match(st1, tables, sym - RLZSS[#symCacheBase], uncomp_size, comp_len, lim)
+    } else if sym >= RLZSS[#symMatchBase] {
+        decode_explicit_match(st1, tables, sym, uncomp_size, comp_len, lim)
+    } else { #unsupportedMethod }
+}
+
+/// Decodes all LZSS symbols within a single RAR5 block up to [block_bit_end].
+local decode_block_symbols(
+    st0: BlockState,
+    tables: RarTables,
+    block_bit_end: int,
+    uncomp_size: int,
+    lim: ArchiveLimits,
+) -> BlockState | ArchiveError {
+    comp_len = st0.br.data.len;
+    res = loop {
+        initial .st = st0;
+        initial .err: bool | ArchiveError = false;
+        while st.br.bit_pos < block_bit_end && st.out.len < uncomp_size && !(err is ArchiveError);
+        match rar_huff_decode(tables.nc, st.br) {
+            (e is ArchiveError) -> {
+                err' = e;
+            },
+            sr -> {
+                st1 = st with { br = sr.br };
+                match decode_block_sym_step(st1, tables, sr.sym, uncomp_size, comp_len, lim) {
+                    (e is ArchiveError) -> {
+                        st' = st1;
+                        err' = e;
+                    },
+                    nst -> {
+                        st' = nst;
+                    },
+                }
+            },
+        }
+    };
+    match res.err { (e is ArchiveError) -> e, _ -> res.st }
+}
+
+/// Reads and checksum-verifies a byte-aligned RAR5 LZSS block header.
+local read_block_hdr(br0: RarBits) -> RarBlockHdr | ArchiveError {
+    br1 = rar_bits_align(br0);
+    match rar_bits_read(br1, RLZSS[#bitsPerByte]) {
+        (e is ArchiveError) -> e,
+        fr -> match rar_bits_read(fr.br, RLZSS[#bitsPerByte]) {
+            (e is ArchiveError) -> e,
+            cr -> {
+                byte_count = bitAnd(shr(fr.val, RLZSS[#hdrSizeShift]), RLZSS[#hdrSizeMask]) + 1;
+                if byte_count > RLZSS[#hdrMaxBytes] { #corruptData } else {
+                    bs = loop {
+                        initial .i = 0;
+                        initial .cur = cr.br;
+                        initial .bsize = 0;
+                        initial .csum = bitXor(RLZSS[#hdrChecksumInit], fr.val);
+                        initial .err: bool | ArchiveError = false;
+                        while i < byte_count && !(err is ArchiveError);
+                        match rar_bits_read(cur, RLZSS[#bitsPerByte]) {
+                            (e is ArchiveError) -> {
+                                err' = e;
+                            },
+                            br2 -> {
+                                i' = i + 1;
+                                cur' = br2.br;
+                                bsize' = bitOr(bsize, ca_shl(br2.val, i * RLZSS[#bitsPerByte]));
+                                csum' = bitXor(csum, br2.val);
+                            },
+                        }
+                    };
+                    match bs.err {
+                        (e is ArchiveError) -> e,
+                        _ -> if bs.csum != cr.val { #corruptChecksum } else {
+                            pad_bits = RLZSS[#byteBitMask] - bitAnd(fr.val, RLZSS[#byteBitMask]);
+                            block_bits = bs.bsize * RLZSS[#bitsPerByte] - pad_bits;
+                            if block_bits < 0 { #corruptData } else {
+                                RarBlockHdr(
+                                    br: bs.cur,
+                                    block_bit_end: bs.cur.bit_pos + block_bits,
+                                    last_block: bitAnd(fr.val, RLZSS[#hdrLastBit]) != 0,
+                                    has_tables: bitAnd(fr.val, RLZSS[#hdrTablesBit]) != 0,
+                                )
+                            }
+                        },
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// Decompresses a RAR5 v5.0 LZSS + canonical Huffman payload under `lim`.
+rar5_decompress_lzss(comp: [int], uncomp_size: int, lim: ArchiveLimits) -> [int] | ArchiveError {
+    res = loop {
+        initial .st = BlockState(
+            br: RarBits(data: comp, bit_pos: 0),
+            d0: 1,
+            d1: 1,
+            d2: 1,
+            d3: 1,
+            last_len: 0,
+            out: [],
+        );
+        initial .tbl: bool | RarTables = false;
+        initial .last_block = false;
+        initial .err: bool | ArchiveError = false;
+        while !last_block && st.out.len < uncomp_size && !(err is ArchiveError);
+        match read_block_hdr(st.br) {
+            (e is ArchiveError) -> {
+                last_block' = true;
+                err' = e;
+            },
+            bh -> {
+                t_res = if bh.has_tables { read_rar5_tables(bh.br) } else {
+                    match tbl { (t is RarTables) -> RarTablesRes(br: bh.br, tables: t), _ -> #corruptData }
+                };
+                match t_res {
+                    (e is ArchiveError) -> {
+                        last_block' = true;
+                        err' = e;
+                    },
+                    tr -> {
+                        st1 = st with { br = tr.br };
+                        match decode_block_symbols(st1, tr.tables, bh.block_bit_end, uncomp_size, lim) {
+                            (e is ArchiveError) -> {
+                                st' = st1;
+                                tbl' = tr.tables;
+                                last_block' = true;
+                                err' = e;
+                            },
+                            nst -> {
+                                st' = nst;
+                                tbl' = tr.tables;
+                                last_block' = bh.last_block;
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    };
+    match res.err { (e is ArchiveError) -> e, _ -> res.st.out }
+}

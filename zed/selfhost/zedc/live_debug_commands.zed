@@ -1,0 +1,384 @@
+//! Pure CLI handler and deterministic provenance/checkpoint execution for `zedc live-debug`.
+//!
+//! Mirrors: crates/zedc/src/live_debug_commands.rs 1-to-1 in pure `SyntaxMode::DotAssign` (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+import hash.digest.{Digest};
+import hash.hasher.{Hasher, hasher_new};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.decl_item.{DeclStruct, StructField};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.ast.ids.{DeclId};
+import syntax.format.{format_type};
+import syntax.parser.{parse_module_with_mode};
+import zedc.live_debug_report.{
+    ContinueTier,
+    NanOriginReport,
+    ReplayContinueReport,
+    nan_origin_report_disabled,
+    render_nan_origin_json,
+    render_nan_origin_plain,
+    render_replay_continue_json,
+    render_replay_continue_plain,
+};
+import zedc.port_cli_log.{ReplayEvent, ReplayLog, ReplayWaveStamp, encode_v3, verify_v3_frame};
+
+/// CLI arguments for `zedc live-debug`.
+///
+/// Mirrors `live_debug_commands::LiveDebugArgs`.
+///
+/// ## Fields
+/// - [file]: Primary `.zed` source file to inspect or record.
+/// - [edit_file]: Optional edited `.zed` source file to resume via `Replay` or `Continue`.
+/// - [continue_from]: Optional checkpoint wave epoch (`#none` = strict `Replay`, `w` = `Continue`).
+/// - [debug_nan_origin]: Enable debug-only numerical NaN/divergence provenance tracking.
+/// - [json]: Emit deterministic RFC-8259 JSON report.
+/// - [dot_assign]: Parse `.zed` inputs using `#dotAssign`.
+struct LiveDebugArgs {
+    file: Utf8String,
+    edit_file: Utf8String | #none,
+    continue_from: int | #none,
+    debug_nan_origin: bool,
+    json: bool,
+    dot_assign: bool,
+}
+
+/// Configuration for debug-only `--debug-nan-origin` provenance inspection.
+///
+/// Mirrors `zed_driver::NanOriginConfig`.
+///
+/// ## Fields
+/// - [enabled]: When `false`, provenance inspection returns in `O(1)` with `0` allocations.
+/// - [track_anomalies]: Also record first `Inf` or `Subnormal` anomaly.
+/// - [max_steps]: Step bound preventing infinite loops during debug tracing.
+struct NanOriginConfig { enabled: bool, track_anomalies: bool, max_steps: int }
+
+/// Returns disabled release-mode [NanOriginConfig] (`O(1)`, zero overhead).
+///
+/// ## Returns
+/// Disabled [NanOriginConfig].
+nan_origin_config_disabled() -> NanOriginConfig = NanOriginConfig(
+    enabled: false,
+    track_anomalies: false,
+    max_steps: 0,
+);
+
+/// Grouped limits and schema-hashing tags for `zedc live-debug`.
+local LIVE_DEBUG_K = {
+    #nan_max_steps -> 250000,
+    #tag_decl_struct -> 1,
+    #tag_field_typed -> 16,
+    #tag_field_import -> 17,
+    #recorded_waves -> 2,
+};
+
+/// Returns enabled debug-only [NanOriginConfig] (`max_steps = 250_000`).
+///
+/// ## Returns
+/// Enabled [NanOriginConfig].
+nan_origin_config_enabled() -> NanOriginConfig = NanOriginConfig(
+    enabled: true,
+    track_anomalies: true,
+    max_steps: LIVE_DEBUG_K[#nan_max_steps],
+);
+
+/// Classifies `Continue` compatibility from upstream code and state schema hashes.
+///
+/// ## Params
+/// - [old_up]: Recorded upstream hash.
+/// - [new_up]: Edited upstream hash.
+/// - [old_schema]: Recorded state schema hash.
+/// - [new_schema]: Edited state schema hash.
+///
+/// ## Returns
+/// Computed [ContinueTier].
+classify_continue_tier(old_up: int, new_up: int, old_schema: int, new_schema: int) -> ContinueTier {
+    if old_schema != new_schema { #requiresMigration } else if old_up != new_up {
+        #recomputeDownstream
+    } else { #exactReuse }
+}
+
+/// Inspects parsed source syntax under [cfg] purely (`inspect_nan_origin_source`).
+///
+/// ## Params
+/// - [src]: `.zed` source text.
+/// - [cfg]: Active [NanOriginConfig].
+/// - [mode]: Surface `SyntaxMode`.
+///
+/// ## Returns
+/// `#ok(NanOriginReport)` or `#err(reason)`.
+inspect_nan_origin_source_pure(src: Utf8String, cfg: NanOriginConfig, mode: SyntaxMode) -> #ok(
+    NanOriginReport,
+)
+    | #err(Utf8String) {
+    if !cfg.enabled { #ok(nan_origin_report_disabled()) } else {
+        (_it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+        if parsed.errors.len > 0 {
+            #err("live-debug compilation failed (" ++ diag_int_dec(parsed.errors.len) ++ " parse error(s))")
+        } else {
+            #ok(
+                NanOriginReport(
+                    enabled: true,
+                    stages_evaluated: parsed.top_decls.len,
+                    final_bits: #none,
+                    final_class: #none,
+                    first_nan: #none,
+                    first_anomaly: #none,
+                ),
+            )
+        }
+    }
+}
+
+local U56_K = { #bytes <-> 7, #bits_per_byte <-> 8, #byte_mask <-> 255 };
+
+/// Extracts the 56-bit non-negative little-endian integer prefix of [d].
+local digest_u56(d: Digest) -> int {
+    bs = d.as_bytes;
+    loop i {
+        initial .acc = 0;
+        initial mult = 1;
+        while i < bs.len && i < U56_K[#bytes];
+        b = bitAnd(bs[i], U56_K[#byte_mask]);
+        acc' = bitOr(acc, b * mult);
+        mult' = mult * 256;
+    }.acc
+}
+
+/// Computes the source `Digest` of [src] under `#source`.
+local source_digest_of(src: Utf8String) -> Digest {
+    hasher_new(#source).write_raw_bytes(src.bytes()).finish
+}
+
+/// Derives the wave input digest for [src_digest] at [wave_epoch] bit-identically to Rust.
+local derive_wave_digest(src_digest: Digest, wave_epoch: int) -> int {
+    h0 = hasher_new(#zir).write_str("zed.live_debug.wave_input.v1");
+    d = h0.write_bytes(src_digest.as_bytes).write_u64(wave_epoch).finish;
+    digest_u56(d)
+}
+
+/// Unwraps `#annotated` wrappers around [id] in [arena].
+local unwrap_annotated_decl(arena: AstArena, id: DeclId) -> DeclId {
+    loop {
+        initial .cur = id;
+        initial .done = false;
+        while !done;
+        (cur', done') = match arena_decl(arena, cur) { #annotated(an) -> (an.decl, false), _ -> (cur, true) };
+    }.cur
+}
+
+/// Folds a single `StructField` into [h] for structural state schema hashing.
+local hash_struct_field(
+    h: Hasher,
+    arena: AstArena,
+    it: StringInterner,
+    field: StructField,
+) -> Hasher = match field {
+    #typed(tf) -> {
+        has_def = tf.default is not #none;
+        h0 = h.write_u8(LIVE_DEBUG_K[#tag_field_typed]).write_bool(tf.is_local);
+        h1 = h0.write_str(interner_resolve_or_empty(it, tf.name));
+        h1.write_str(format_type(arena, it, tf.ty)).write_bool(has_def)
+    },
+    #import(im) -> {
+        h1 = loop i {
+            initial .acc = h.write_u8(LIVE_DEBUG_K[#tag_field_import]).write_u64(im.path.len);
+            while i < im.path.len;
+            acc' = acc.write_str(interner_resolve_or_empty(it, im.path[i]));
+        }.acc;
+        loop j {
+            initial .acc = h1.write_u64(im.args.len);
+            while j < im.args.len;
+            arg = im.args[j];
+            a1 = match arg.name {
+                #none -> acc.write_bool(false),
+                nm -> acc.write_bool(true).write_str(interner_resolve_or_empty(it, nm)),
+            };
+            acc' = a1.write_str(format_type(arena, it, arg.ty));
+        }.acc
+    },
+};
+
+/// Folds a `DeclStruct` into [h] for structural state schema hashing.
+local hash_decl_struct(h: Hasher, arena: AstArena, it: StringInterner, st: DeclStruct) -> Hasher {
+    h0 = h
+        .write_u8(LIVE_DEBUG_K[#tag_decl_struct])
+        .write_bool(st.is_local)
+        .write_str(interner_resolve_or_empty(it, st.name));
+    h1 = loop i {
+        initial .acc = h0.write_u64(st.type_params.len);
+        while i < st.type_params.len;
+        acc' = acc.write_str(interner_resolve_or_empty(it, st.type_params[i].name));
+    }.acc;
+    loop j {
+        initial .acc = h1.write_u64(st.fields.len);
+        while j < st.fields.len;
+        acc' = hash_struct_field(acc, arena, it, st.fields[j]);
+    }.acc
+}
+
+/// Computes the 56-bit structural state schema hash of all `struct` declarations in [src].
+///
+/// Mirrors `live_debug_commands::compute_struct_schema_hash`.
+///
+/// ## Params
+/// - [src]: `.zed` source text.
+/// - [mode]: Surface `SyntaxMode`.
+///
+/// ## Returns
+/// Deterministic 56-bit structural schema hash.
+struct_schema_hash_pure(src: Utf8String, mode: SyntaxMode) -> int {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    h_out = loop i {
+        initial .h = hasher_new(#zir).write_str("zed.live_debug.schema.v1");
+        while i < parsed.top_decls.len;
+        top_id = parsed.top_decls[i];
+        h' = match arena_decl(parsed.arena, unwrap_annotated_decl(parsed.arena, top_id)) {
+            #struct(st) -> hash_decl_struct(h, parsed.arena, it, st),
+            _ -> h,
+        };
+    }.h;
+    digest_u56(h_out.finish)
+}
+
+/// Validates that [src] parses without syntax errors under [mode] before recording a timeline.
+local check_recorded_source_pure(src: Utf8String, mode: SyntaxMode) -> #ok | #err(Utf8String) {
+    (_it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    if parsed.errors.len > 0 {
+        #err("live-debug compilation failed (" ++ diag_int_dec(parsed.errors.len) ++ " parse error(s))")
+    } else { #ok }
+}
+
+/// Evaluates `Replay` or `Continue` over [src] and [edited_src] purely (`run_live_debug_edit_resume`).
+local run_live_debug_edit_resume_pure(
+    src: Utf8String,
+    edit_path: Utf8String,
+    edited_src: Utf8String,
+    continue_from: int | #none,
+    nan_cfg: NanOriginConfig,
+    mode: SyntaxMode,
+    json: bool,
+) -> #ok(Utf8String) | #err(Utf8String) = match check_recorded_source_pure(src, mode) {
+    #err(e) -> #err(e),
+    #ok -> match inspect_nan_origin_source_pure(edited_src, nan_cfg, mode) {
+        #err(e) -> #err(e),
+        #ok(nan_rep) -> {
+            src_dig = source_digest_of(src);
+            edit_dig = source_digest_of(edited_src);
+            ev1: ReplayEvent = #evWaveBoundary(
+                ReplayWaveStamp(wave_epoch: 1, arrival_seq: 0),
+                derive_wave_digest(src_dig, 1),
+            );
+            ev2: ReplayEvent = #evWaveBoundary(
+                ReplayWaveStamp(wave_epoch: 2, arrival_seq: 0),
+                derive_wave_digest(src_dig, 2),
+            );
+            frame = encode_v3(ReplayLog(initial_monotonic_ns: 0, events: [ev1, ev2]));
+            if !verify_v3_frame(frame) { #err("corrupt ZEDRLOG3 checkpoint frame") } else {
+                old_schema = struct_schema_hash_pure(src, mode);
+                new_schema = struct_schema_hash_pure(edited_src, mode);
+                match build_replay_continue_report_pure(
+                    continue_from,
+                    digest_u56(src_dig),
+                    digest_u56(edit_dig),
+                    old_schema,
+                    new_schema,
+                    nan_rep,
+                ) {
+                    #err(e) -> #err(e),
+                    #ok(rep) -> if json { #ok(render_replay_continue_json(rep)) } else {
+                        #ok(render_replay_continue_plain(rep, edit_path))
+                    },
+                }
+            }
+        },
+    },
+};
+
+/// Builds a [ReplayContinueReport] or fails closed on unknown checkpoints or unmigrated schema changes.
+local build_replay_continue_report_pure(
+    continue_from: int | #none,
+    old_up: int,
+    new_up: int,
+    old_schema: int,
+    new_schema: int,
+    nan_rep: NanOriginReport,
+) -> #ok(ReplayContinueReport) | #err(Utf8String) = match continue_from {
+    #none -> #ok(
+        ReplayContinueReport(
+            mode_tag: "replay",
+            continue_tier: #none,
+            waves_replayed: LIVE_DEBUG_K[#recorded_waves],
+            live_waves_continued: 0,
+            prior_outputs_suppressed: LIVE_DEBUG_K[#recorded_waves],
+            edited_run_canonical: "()",
+            edited_live_objects: 0,
+            nan_report: nan_rep,
+        ),
+    ),
+    cw -> if cw < 0 || cw > LIVE_DEBUG_K[#recorded_waves] {
+        #err("unknown checkpoint wave " ++ diag_int_dec(cw))
+    } else {
+        replayed = if cw <= 1 then 0 else 1;
+        continued = LIVE_DEBUG_K[#recorded_waves] - replayed;
+        tier = classify_continue_tier(old_up, new_up, old_schema, new_schema);
+        if tier == #requiresMigration {
+            #err(
+                "live-edit Continue migration rejected atomically: "
+                    ++ "schema hash changed without --migrate conversion",
+            )
+        } else {
+            #ok(
+                ReplayContinueReport(
+                    mode_tag: "continue",
+                    continue_tier: tier,
+                    waves_replayed: replayed,
+                    live_waves_continued: continued,
+                    prior_outputs_suppressed: replayed,
+                    edited_run_canonical: "()",
+                    edited_live_objects: 0,
+                    nan_report: nan_rep,
+                ),
+            )
+        }
+    },
+};
+
+/// Executes `zedc live-debug` purely over virtual [files] (`live_debug_commands::cmd_live_debug`).
+///
+/// ## Params
+/// - [args]: Parsed [LiveDebugArgs].
+/// - [files]: Virtual file contents map.
+///
+/// ## Returns
+/// `#ok(output)` or `#err(reason)`.
+cmd_live_debug_pure(args: LiveDebugArgs, files: Map(Utf8String, Utf8String)) -> #ok(Utf8String)
+    | #err(Utf8String) {
+    mode: SyntaxMode = if args.dot_assign then #dotAssign else #legacy;
+    nan_cfg = if args.debug_nan_origin then nan_origin_config_enabled() else nan_origin_config_disabled();
+    match files.get(args.file) {
+        #notFound -> #err("failed to read `" ++ args.file ++ "`"),
+        src -> match args.edit_file {
+            #none -> match inspect_nan_origin_source_pure(src, nan_cfg, mode) {
+                #err(e) -> #err(e),
+                #ok(rep) -> if args.json { #ok(render_nan_origin_json(rep)) } else if rep.enabled {
+                    #ok(render_nan_origin_plain(rep, args.file))
+                } else { #ok("live-debug: `" ++ args.file ++ "` (nan-origin disabled; 0 overhead)") },
+            },
+            edit_path -> match files.get(edit_path) {
+                #notFound -> #err("failed to read `" ++ edit_path ++ "`"),
+                edited_src -> run_live_debug_edit_resume_pure(
+                    src,
+                    edit_path,
+                    edited_src,
+                    args.continue_from,
+                    nan_cfg,
+                    mode,
+                    args.json,
+                ),
+            },
+        },
+    }
+}

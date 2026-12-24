@@ -1,0 +1,392 @@
+//! Parent resolution, dismantled-shell lookup, and body disjointness checks for
+//! `verify.outcome_disjoint_verify`.
+//!
+//! Mirrors: crates/zed-verify/src/outcome_disjoint_verify.rs
+//!
+//! Splits the per-node RC/disjointness inspection helpers out of `verify.outcome_disjoint_verify` so every
+//! module stays strictly `<= 500` LOC while preserving 1:1 fail-closed semantics with Rust.
+
+import intern.interner.{SymId};
+import verify.outcome_disjoint_verify_walk.{RegionIndex, node_subtree_uses, values_contains};
+import zir.ir.{ZirModule, zir_node_inputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.memory_plan.{StaticCard, StaticMemoryPlan};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, rc_plan_moved_outer_values, rc_plan_node, rc_plan_region};
+
+/// Optional `StaticMemoryPlan` passed to `verify_outcome_disjoint_plan`.
+type OptStaticMemoryPlan = #none | #some(StaticMemoryPlan);
+
+/// Optional zero-based integer index or node/value handle.
+type OptInt = #none | #some(int);
+
+/// Resolved parent value and optional forwarded slot for a restituted handler value.
+///
+/// ## Fields
+/// - [vp]: Parent value entering the `ElseHandle` node.
+/// - [fwd_slot]: `#some(k)` when forwarded via region parameter `k + 1`, or `#none` when moved outer.
+struct ResolvedParent { vp: ValueId, fwd_slot: OptInt }
+
+/// Immutable context shared while verifying all `#restitute` edges of one `ElseHandle` node.
+///
+/// ## Fields
+/// - [module]: ZIR module under verification.
+/// - [rc]: Perceus RC plan under verification.
+/// - [plan]: Optional static memory plan for `#unique` soundness checks.
+/// - [ridx]: Prebuilt region-tree ancestry and parallel/loop index.
+/// - [parent_rid]: Enclosing region containing [eh_nid].
+/// - [eh_nid]: `ElseHandle` node ID.
+/// - [body]: Guarded body region ID of [eh_nid].
+/// - [eh_inputs]: Input value slice of [eh_nid].
+/// - [covered]: Failure atoms handled by explicit arms of [eh_nid].
+struct VerifyCtx {
+    module: ZirModule,
+    rc: ModuleRcPlan,
+    plan: OptStaticMemoryPlan,
+    ridx: RegionIndex,
+    parent_rid: RegionId,
+    eh_nid: NodeId,
+    body: RegionId,
+    eh_inputs: [ValueId],
+    covered: [SymId],
+}
+
+/// Looks up `StaticCard` for [value] in [mp], defaulting to `#dynamic` when out of bounds.
+///
+/// ## Params
+/// - [mp]: Static memory plan.
+/// - [value]: Target value ID.
+///
+/// ## Returns
+/// Recorded `StaticCard` or `#dynamic`.
+mp_card(mp: StaticMemoryPlan, value: ValueId) -> StaticCard {
+    if value >= 0 && value < mp.value_card.len { mp.value_card[value] } else { #dynamic }
+}
+
+/// Returns the single producer node in [body] when `body.results` has length 1 and its definition is
+/// `#nodeOutput(node, 0)` in [body], or `#none` otherwise.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [body]: Guarded `ElseHandle` body region ID.
+///
+/// ## Returns
+/// `#some(node)` or `#none`.
+body_result_node(module: ZirModule, body: RegionId) -> OptInt {
+    if body < 0 || body >= module.regions.len { #none } else {
+        results = module.regions[body].results;
+        if results.len != 1 { #none } else {
+            res = results[0];
+            if res < 0 || res >= module.values.len { #none } else {
+                def = module.values[res];
+                if def.region != body { #none } else {
+                    match def.origin {
+                        #nodeOutput(node, idx) -> if idx == 0 { #some(node) } else { #none },
+                        _ -> #none,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the parent value entering `ElseHandle` for handler value [value] (either a forwarded region
+/// parameter `index >= 1` or a `moved_outer` capture).
+///
+/// ## Params
+/// - [ctx]: `ElseHandle` verification context.
+/// - [h_rid]: Handler region ID.
+/// - [value]: Restituted value ID.
+///
+/// ## Returns
+/// `#some(ResolvedParent)` or `#none`.
+resolve_parent(ctx: VerifyCtx, h_rid: RegionId, value: ValueId) -> #none | #some(ResolvedParent) {
+    if value >= 0 && value < ctx.module.values.len && ctx.module.values[value].region == h_rid {
+        match ctx.module.values[value].origin {
+            #regionParam(_, index) -> if index >= 1 {
+                slot = index - 1;
+                if slot < ctx.eh_inputs.len {
+                    #some(ResolvedParent(vp: ctx.eh_inputs[slot], fwd_slot: #some(slot)))
+                } else { #none }
+            } else { #none },
+            _ -> #none,
+        }
+    } else if values_contains(rc_plan_moved_outer_values(ctx.rc, ctx.eh_nid), value) {
+        #some(ResolvedParent(vp: value, fwd_slot: #none))
+    } else { #none }
+}
+
+/// Scans one node's pre-ops [nops] for a matching outer `#dismantleTake(agg, _, _, value)`.
+///
+/// ## Params
+/// - [ctx]: `ElseHandle` verification context.
+/// - [moved]: Outer values moved `#owned` into `ctx.eh_nid`.
+/// - [nops]: Pre/post RC ops for one node inside `ctx.body`.
+/// - [value]: Restituted field projection value ID.
+///
+/// ## Returns
+/// `#some(agg)` when a valid outer shell aggregate is found, else `#none`.
+local scan_dismantle_pre_ops(ctx: VerifyCtx, moved: [ValueId], nops: NodeRcOps, value: ValueId) -> OptInt {
+    loop j {
+        initial .res: OptInt = #none;
+        while match res { #none -> true, #some(_) -> false } && j < nops.pre.len;
+        cand: OptInt = match nops.pre[j] {
+            #dismantleTake(agg, _, _, dst) -> {
+                outer_agg = agg >= 0
+                    && agg < ctx.module.values.len
+                    && ctx.module.values[agg].region != ctx.body;
+                if dst == value
+                    && outer_agg
+                    && !values_contains(moved, agg)
+                    && !values_contains(ctx.eh_inputs, agg) { #some(agg) } else { #none }
+            },
+            _ -> #none,
+        };
+        if match cand { #some(_) -> true, #none -> false } {
+            res' = cand;
+        };
+    }.res
+}
+
+/// Searches `ctx.body` for a `§2.4.2` `#dismantleTake(agg, _, _, value)` whose outer aggregate `agg` lives
+/// outside `ctx.body` and is neither moved-outer nor an input of `ctx.eh_nid`.
+///
+/// ## Params
+/// - [ctx]: `ElseHandle` verification context.
+/// - [value]: Restituted field projection value ID.
+///
+/// ## Returns
+/// `#some(agg)` when found, else `#none`.
+find_dismantled_shell_agg(ctx: VerifyCtx, value: ValueId) -> OptInt {
+    if ctx.body < 0 || ctx.body >= ctx.module.regions.len { #none } else {
+        bnodes = ctx.module.regions[ctx.body].nodes;
+        moved = rc_plan_moved_outer_values(ctx.rc, ctx.eh_nid);
+        loop i {
+            initial .found: OptInt = #none;
+            while match found { #none -> true, #some(_) -> false } && i < bnodes.len;
+            bnid = bnodes[i];
+            hit: OptInt = match rc_plan_node(ctx.rc, bnid) {
+                #none -> #none,
+                #some(nops) -> scan_dismantle_pre_ops(ctx, moved, nops, value),
+            };
+            if match hit { #some(_) -> true, #none -> false } {
+                found' = hit;
+            };
+        }.found
+    }
+}
+
+/// Returns `true` iff [rc] inserts `#dup(v)` in the pre-ops of node [nid].
+///
+/// ## Params
+/// - [rc]: Module RC plan.
+/// - [nid]: Target node ID.
+/// - [v]: Value ID to check.
+///
+/// ## Returns
+/// `true` when `#dup(v)` is present in `nid`'s pre-ops.
+local is_duped(rc: ModuleRcPlan, nid: NodeId, v: ValueId) -> bool {
+    match rc_plan_node(rc, nid) {
+        #none -> false,
+        #some(nops) -> loop i {
+            initial .hit = false;
+            while !hit && i < nops.pre.len;
+            if match nops.pre[i] { #dup(dv) -> dv == v, _ -> false } {
+                hit' = true;
+            };
+        }.hit,
+    }
+}
+
+/// Returns `true` iff input slot [s] of node [nid] has ownership mode `#owned` in [rc].
+///
+/// ## Params
+/// - [rc]: Module RC plan.
+/// - [nid]: Target node ID.
+/// - [s]: Zero-based input slot index.
+///
+/// ## Returns
+/// `true` when `input_modes[s]` is `#owned`.
+local slot_owned(rc: ModuleRcPlan, nid: NodeId, s: int) -> bool {
+    match rc_plan_node(rc, nid) {
+        #none -> false,
+        #some(nops) -> if s >= 0 && s < nops.input_modes.len {
+            match nops.input_modes[s] { #owned -> true, #borrowed -> false }
+        } else { false },
+    }
+}
+
+/// Finds the first index of [target] in [order], or `-1` when absent.
+///
+/// ## Params
+/// - [order]: Topological node order slice.
+/// - [target]: Target node ID.
+///
+/// ## Returns
+/// Zero-based index or `-1`.
+local node_order_pos(order: [NodeId], target: NodeId) -> int {
+    loop i {
+        initial .pos = -1;
+        while pos < 0 && i < order.len;
+        if order[i] == target {
+            pos' = i;
+        };
+    }.pos
+}
+
+/// Returns `true` iff parent value [pv] is duplicated at `ctx.eh_nid`, appears the wrong number of times in
+/// `ctx.eh_inputs`, or remains live after `ctx.eh_nid` in `ctx.parent_rid`.
+///
+/// ## Params
+/// - [ctx]: `ElseHandle` verification context.
+/// - [pv]: Parent value ID.
+/// - [fwd]: `#some(slot)` if forwarded via input slot, `#none` if moved outer.
+///
+/// ## Returns
+/// `true` when [pv] fails unique-transfer preconditions (fail-closed).
+has_dup_or_post_use(ctx: VerifyCtx, pv: ValueId, fwd: OptInt) -> bool {
+    hits = loop i {
+        initial .cnt = 0;
+        while i < ctx.eh_inputs.len;
+        if ctx.eh_inputs[i] == pv {
+            cnt' = cnt + 1;
+        };
+    }.cnt;
+    expected_hits = match fwd { #some(_) -> 1, #none -> 0 };
+    if is_duped(ctx.rc, ctx.eh_nid, pv) || hits != expected_hits { true } else if ctx.parent_rid < 0
+        || ctx.parent_rid >= ctx.module.regions.len { true } else {
+        match rc_plan_region(ctx.rc, ctx.parent_rid) {
+            #none -> true,
+            #some(rplan) -> {
+                order = rplan.node_order;
+                pos = node_order_pos(order, ctx.eh_nid);
+                if pos < 0 { true } else if values_contains(ctx.module.regions[ctx.parent_rid].results, pv) {
+                    true
+                } else {
+                    loop {
+                        initial .used = false;
+                        initial idx = pos + 1;
+                        while !used && idx >= 0 && idx < order.len;
+                        nid = order[idx];
+                        nins: [ValueId] = match zir_node_inputs(ctx.module, nid) {
+                            #none -> [],
+                            #some(xs) -> xs,
+                        };
+                        if values_contains(nins, pv) || node_subtree_uses(ctx.module, nid, pv) {
+                            used' = true;
+                        };
+                        idx' = idx + 1;
+                    }.used
+                }
+            },
+        }
+    }
+}
+
+/// Checks every non-`call_nid` node in [order] for conflicting pre-owning, post-call, or subtree uses of
+/// [v_body].
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [rc]: Module RC plan.
+/// - [order]: Topological node execution order of `body`.
+/// - [call_nid]: Body producer node ID.
+/// - [call_pos]: Index of [call_nid] in [order].
+/// - [v_body]: Value ID consumed by [call_nid].
+///
+/// ## Returns
+/// `true` iff no conflicting use exists anywhere in [order].
+local check_body_order_disjoint(
+    module: ZirModule,
+    rc: ModuleRcPlan,
+    order: [NodeId],
+    call_nid: NodeId,
+    call_pos: int,
+    v_body: ValueId,
+) -> bool {
+    loop p {
+        initial .ok = true;
+        while ok && p < order.len;
+        nid = order[p];
+        if nid != call_nid {
+            nins: [ValueId] = match zir_node_inputs(module, nid) { #none -> [], #some(xs) -> xs };
+            pre_own = if p < call_pos {
+                loop s {
+                    initial .hit = false;
+                    while !hit && s < nins.len;
+                    if nins[s] == v_body && slot_owned(rc, nid, s) {
+                        hit' = true;
+                    };
+                }.hit
+            } else { false };
+            if pre_own
+                || p > call_pos && values_contains(nins, v_body)
+                || node_subtree_uses(module, nid, v_body) {
+                ok' = false;
+            };
+        };
+    }.ok
+}
+
+/// Verifies that [v_body] is uniquely consumed as a single `#owned` input slot (`< 64`) of [call_nid] in
+/// [body] with no pre-owning use, no post-call use, and no nested-subtree escape.
+///
+/// ## Params
+/// - [module]: ZIR module.
+/// - [rc]: Module RC plan.
+/// - [body]: Guarded body region ID.
+/// - [call_nid]: Sole body result producer node ID.
+/// - [v_body]: Body value ID expected to be uniquely consumed.
+///
+/// ## Returns
+/// `#some(slot)` on success, or `#none` on any violation.
+check_body_disjoint(
+    module: ZirModule,
+    rc: ModuleRcPlan,
+    body: RegionId,
+    call_nid: NodeId,
+    v_body: ValueId,
+) -> OptInt {
+    if is_duped(rc, call_nid, v_body) { #none } else {
+        match zir_node_inputs(module, call_nid) {
+            #none -> #none,
+            #some(call_ins) -> {
+                // Scan call inputs for exactly one `#owned` slot `< 64` matching `v_body`.
+                scan = loop i {
+                    initial .slot: OptInt = #none;
+                    initial .bad = false;
+                    while !bad && i < call_ins.len;
+                    if call_ins[i] == v_body {
+                        already = match slot { #some(_) -> true, #none -> false };
+                        if already || i >= 64 || !slot_owned(rc, call_nid, i) {
+                            bad' = true;
+                        } else {
+                            slot' = #some(i);
+                        };
+                    };
+                };
+                if scan.bad { #none } else {
+                    match scan.slot {
+                        #none -> #none,
+                        #some(call_slot) -> match rc_plan_region(rc, body) {
+                            #none -> #none,
+                            #some(rplan) -> {
+                                call_pos = node_order_pos(rplan.node_order, call_nid);
+                                if call_pos < 0 { #none } else {
+                                    ok = check_body_order_disjoint(
+                                        module,
+                                        rc,
+                                        rplan.node_order,
+                                        call_nid,
+                                        call_pos,
+                                        v_body,
+                                    );
+                                    if ok { #some(call_slot) } else { #none }
+                                }
+                            },
+                        },
+                    }
+                }
+            },
+        }
+    }
+}

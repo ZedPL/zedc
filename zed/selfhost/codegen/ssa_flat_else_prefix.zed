@@ -1,0 +1,406 @@
+//! Guarded `FusedElse` prefix evaluation (`Shr`/`Shl`, checked `Add`/`Sub`/`Mul`/`Neg`, `BitNot`, and zero-RC
+//! borrowed `RecordGet`/`TupleGet` field chains) (`0` `unsafe`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_else_prefix.rs
+//!
+//! Provides constant shift-width resolution ([const_shift_0_63]), guarded integer unbox/arithmetic lowering
+//! ([try_emit_guarded_bin_int]), prefix guard classification ([prefix_needs_guard]), fast-path non-heap drop
+//! verification ([rc_ops_only_nonheap_drops], [prefix_node_is_nonheap_on_fast_path]), and prefix admission
+//! ([is_prefix_node]).
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_emit_inst,
+    ir_seal_block,
+    ir_switch_to_block,
+};
+import codegen.ssa_flat_else_field.{tuple_get_offset_ok};
+import rt.word_atoms.{tag_int};
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Shift-width and IR constants for guarded `FusedElse` prefix lowering.
+local PREFIX_CFG = { #shiftBitsLimit -> 64, #zero -> 0, #twoResults -> 2 };
+
+/// Maximum exclusive bit-shift width (`0..<64`) for inline `i64` `Shr`/`Shl` fast paths.
+SHIFT_BITS_LIMIT = PREFIX_CFG[#shiftBitsLimit];
+
+/// Per-node optimization flags queried by `FusedElse` prefix analysis.
+struct PrefixNodeOpt {
+    is_dead: bool,
+    has_cse_alias: bool,
+    const_fold_int: #none | #some(int),
+    has_const_fold: bool,
+    elide_overflow: bool,
+}
+
+/// Emits a guarded step branching to [slow_blk] on failure and switching to a fresh sealed block.
+local emit_guard_step(f: IrFunc, cond: int, slow_blk: int) -> IrFunc {
+    (f1, next_blk) = ir_create_block(f);
+    f2 = ir_emit0(f1, "brif", #i8, [cond], next_blk, "slow");
+    _ = slow_blk;
+    ir_seal_block(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Emits an overflow guard branching to [slow_blk] when overflow flag [of_reg] is non-zero.
+local guard_no_ovf(f: IrFunc, of_reg: int, slow_blk: int) -> IrFunc {
+    (f1, next_blk) = ir_create_block(f);
+    f2 = ir_emit0(f1, "brif", #i8, [of_reg], slow_blk, "next");
+    ir_seal_block(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Resolves a statically known `0..<64` constant shift count for [vid], if any.
+const_shift_0_63(zir: ZirModule, node_opts: [PrefixNodeOpt], vid: ValueId) -> #none | #some(int) {
+    match zir.values[vid] {
+        #outOfBounds -> #none,
+        vdef -> match vdef.origin {
+            #nodeOutput(nid, _) -> {
+                fold_hit: #none | #some(int) = if nid >= 0 && nid < node_opts.len {
+                    match node_opts[nid].const_fold_int {
+                        #some(k) -> if k >= 0 && k < SHIFT_BITS_LIMIT then #some(k) else #none,
+                        #none -> #none,
+                    }
+                } else { #none };
+                match fold_hit {
+                    #some(k) -> #some(k),
+                    #none -> match zir.nodes[nid] {
+                        #outOfBounds -> #none,
+                        n -> match n.kind {
+                            #constVal(cid) -> match zir_const_val(zir, cid) {
+                                #some(#int(k)) -> if k >= 0 && k < SHIFT_BITS_LIMIT then #some(k) else #none,
+                                _ -> #none,
+                            },
+                            _ -> #none,
+                        },
+                    },
+                }
+            },
+            _ -> #none,
+        },
+    }
+}
+
+/// Unboxes an `i64` register from [sv], emitting a `tag::INT` guard to [slow_blk] for `#wordReg`.
+unbox_int_guarded(f: IrFunc, sv: SsaVal, slow_blk: int) -> #none | #some((IrFunc, int)) = match sv {
+    #i64Reg(v) -> #some((f, v)),
+    #wordReg(t, p) -> {
+        (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [t], tag_int(), "eq");
+        #some((emit_guard_step(f1, ok, slow_blk), p))
+    },
+    _ -> #none,
+};
+
+/// Emits a guarded unary `BitNot` or `Neg` on [sva], branching to [slow_blk] on signed overflow.
+try_emit_guarded_unary_int(f: IrFunc, op: PrimOp, sva: SsaVal, elide_overflow: bool, slow_blk: int) -> #none
+    | #some((IrFunc, SsaVal)) = match unbox_int_guarded(f, sva, slow_blk) {
+    #none -> #none,
+    #some((f1, a)) -> match op {
+        #bitNot -> {
+            (f2, r) = ir_emit1(f1, "bnot", #i64, [a], PREFIX_CFG[#zero], "");
+            #some((f2, #i64Reg(r)))
+        },
+        #neg -> if elide_overflow {
+            (f2, r) = ir_emit1(f1, "ineg", #i64, [a], PREFIX_CFG[#zero], "");
+            #some((f2, #i64Reg(r)))
+        } else {
+            (f2, z) = ir_emit1(f1, "iconst", #i64, [], PREFIX_CFG[#zero], "");
+            r0 = f2.next_val;
+            of = r0 + 1;
+            (f3, _rs) = ir_emit_inst(
+                f2,
+                "ssub_overflow",
+                #i64,
+                [z, a],
+                PREFIX_CFG[#zero],
+                "",
+                PREFIX_CFG[#twoResults],
+            );
+            #some((guard_no_ovf(f3, of, slow_blk), #i64Reg(r0)))
+        },
+        _ -> #none,
+    },
+};
+
+/// Emits a checked binary overflow op (`sadd_overflow`/`ssub_overflow`/`smul_overflow`).
+local emit_checked_bin_ovf(f: IrFunc, op_name: Utf8String, a: int, bv: int, slow_blk: int) -> (IrFunc, int) {
+    r0 = f.next_val;
+    of = r0 + 1;
+    (f1, _rs) = ir_emit_inst(f, op_name, #i64, [a, bv], PREFIX_CFG[#zero], "", PREFIX_CFG[#twoResults]);
+    (guard_no_ovf(f1, of, slow_blk), r0)
+}
+
+/// Emits a guarded binary integer prefix op (`Add`/`Sub`/`Mul`/`Shr`/`Shl`/`BitAnd`/`BitOr`/`BitXor`).
+try_emit_guarded_bin_int(
+    f: IrFunc,
+    op: PrimOp,
+    sva: SsaVal,
+    svb: SsaVal,
+    const_shift: #none | #some(int),
+    elide_overflow: bool,
+    slow_blk: int,
+) -> #none | #some((IrFunc, SsaVal)) = match unbox_int_guarded(f, sva, slow_blk) {
+    #none -> #none,
+    #some((f1, a)) -> match unbox_int_guarded(f1, svb, slow_blk) {
+        #none -> #none,
+        #some((f2, bv)) -> match op {
+            #add -> {
+                (f3, r) = if elide_overflow {
+                    ir_emit1(f2, "iadd", #i64, [a, bv], PREFIX_CFG[#zero], "")
+                } else { emit_checked_bin_ovf(f2, "sadd_overflow", a, bv, slow_blk) };
+                #some((f3, #i64Reg(r)))
+            },
+            #sub -> {
+                (f3, r) = if elide_overflow {
+                    ir_emit1(f2, "isub", #i64, [a, bv], PREFIX_CFG[#zero], "")
+                } else { emit_checked_bin_ovf(f2, "ssub_overflow", a, bv, slow_blk) };
+                #some((f3, #i64Reg(r)))
+            },
+            #mul -> {
+                (f3, r) = if elide_overflow {
+                    ir_emit1(f2, "imul", #i64, [a, bv], PREFIX_CFG[#zero], "")
+                } else { emit_checked_bin_ovf(f2, "smul_overflow", a, bv, slow_blk) };
+                #some((f3, #i64Reg(r)))
+            },
+            #shr -> {
+                (f3, r) = match const_shift {
+                    #some(k) -> ir_emit1(f2, "sshr_imm", #i64, [a], k, ""),
+                    #none -> {
+                        (fa, ok) = ir_emit1(f2, "icmp_imm", #i8, [bv], SHIFT_BITS_LIMIT, "ult");
+                        fb = emit_guard_step(fa, ok, slow_blk);
+                        ir_emit1(fb, "sshr", #i64, [a, bv], PREFIX_CFG[#zero], "")
+                    },
+                };
+                #some((f3, #i64Reg(r)))
+            },
+            #shl -> {
+                (f3, r) = match const_shift {
+                    #some(k) -> ir_emit1(f2, "ishl_imm", #i64, [a], k, ""),
+                    #none -> {
+                        (fa, ok) = ir_emit1(f2, "icmp_imm", #i8, [bv], SHIFT_BITS_LIMIT, "ult");
+                        fb = emit_guard_step(fa, ok, slow_blk);
+                        ir_emit1(fb, "ishl", #i64, [a, bv], PREFIX_CFG[#zero], "")
+                    },
+                };
+                f4 = if elide_overflow { f3 } else {
+                    (fc, back) = match const_shift {
+                        #some(k) -> ir_emit1(f3, "sshr_imm", #i64, [r], k, ""),
+                        #none -> ir_emit1(f3, "sshr", #i64, [r, bv], PREFIX_CFG[#zero], ""),
+                    };
+                    (fd, exact) = ir_emit1(fc, "icmp", #i8, [back, a], PREFIX_CFG[#zero], "eq");
+                    emit_guard_step(fd, exact, slow_blk)
+                };
+                #some((f4, #i64Reg(r)))
+            },
+            #bitAnd -> {
+                (f3, r) = ir_emit1(f2, "band", #i64, [a, bv], PREFIX_CFG[#zero], "");
+                #some((f3, #i64Reg(r)))
+            },
+            #bitOr -> {
+                (f3, r) = ir_emit1(f2, "bor", #i64, [a, bv], PREFIX_CFG[#zero], "");
+                #some((f3, #i64Reg(r)))
+            },
+            #bitXor -> {
+                (f3, r) = ir_emit1(f2, "bxor", #i64, [a, bv], PREFIX_CFG[#zero], "");
+                #some((f3, #i64Reg(r)))
+            },
+            _ -> #none,
+        },
+    },
+};
+
+/// Returns `true` when [ops] is empty or contains only `RcOp::Drop` of values in [nonheap].
+rc_ops_only_nonheap_drops(ops: [RcOp], nonheap: Set(ValueId)) -> bool = loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    ok' = match ops[i] { #drop(v) -> nonheap.contains(v), _ -> false };
+}.ok;
+
+/// Returns `true` iff [r] is one of the 4 unboxed non-heap scalar representations.
+local is_unboxed_scalar_repr(r: ValRepr) -> bool = match r {
+    #unboxedI64 -> true,
+    #unboxedF64 -> true,
+    #unboxedF32 -> true,
+    #unboxedBool -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [nid] produces only unboxed non-heap scalars or zero-RC borrowed field projections.
+prefix_node_is_nonheap_on_fast_path(
+    zir: ZirModule,
+    node_opts: [PrefixNodeOpt],
+    val_reprs: [ValRepr],
+    nid: NodeId,
+) -> bool {
+    skip = nid >= 0
+        && nid < node_opts.len
+        && (node_opts[nid].is_dead || node_opts[nid].has_cse_alias || node_opts[nid].has_const_fold);
+    if skip { true } else {
+        match zir.nodes[nid] {
+            #outOfBounds -> true,
+            node -> {
+                outs: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+                all_unboxed = loop i {
+                    initial .ok = true;
+                    while i < outs.len && ok;
+                    v = outs[i];
+                    ok' = v >= 0 && v < val_reprs.len && is_unboxed_scalar_repr(val_reprs[v]);
+                }.ok;
+                if all_unboxed { true } else {
+                    match node.kind {
+                        #constVal(cid) -> match zir_const_val(zir, cid) {
+                            #some(#int(_)) -> true,
+                            #some(#f64(_)) -> true,
+                            #some(#bool(_)) -> true,
+                            #some(#unit) -> true,
+                            #some(#atom(_)) -> true,
+                            _ -> false,
+                        },
+                        #prim(#tupleGet(idx)) -> tuple_get_offset_ok(idx),
+                        #prim(op) -> match op {
+                            (#add
+                            | #sub
+                            | #mul
+                            | #neg
+                            | #shr
+                            | #shl
+                            | #bitAnd
+                            | #bitOr
+                            | #bitXor
+                            | #bitNot
+                            | #recordGet(_)) -> true,
+                            _ -> false,
+                        },
+                        _ -> false,
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Returns `true` iff any node in [prefix] requires a guarded `slow_blk` fallback during `FusedElse`
+/// lowering.
+prefix_needs_guard(
+    zir: ZirModule,
+    node_opts: [PrefixNodeOpt],
+    val_reprs: [ValRepr],
+    prefix: [NodeId],
+) -> bool = loop i {
+    initial .need = false;
+    while i < prefix.len && !need;
+    nid = prefix[i];
+    if nid >= 0 && nid < node_opts.len {
+        nopt = node_opts[nid];
+        if !nopt.is_dead && !nopt.has_cse_alias && !nopt.has_const_fold {
+            need' = match zir.nodes[nid] {
+                #outOfBounds -> false,
+                node -> match node.kind {
+                    #prim(op) -> match op {
+                        (#recordGet(_) | #tupleGet(_)) -> true,
+                        _ -> {
+                            outs: [ValueId] = match zir_node_outputs(zir, nid) {
+                                #none -> [],
+                                #some(xs) -> xs,
+                            };
+                            ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+                            has_boxed = loop j {
+                                initial .b = false;
+                                while j < outs.len && !b;
+                                v = outs[j];
+                                b' = v >= 0
+                                    && v < val_reprs.len
+                                    && match val_reprs[v] { #boxedWord -> true, _ -> false };
+                            }.b
+                                || loop j {
+                                    initial .b = false;
+                                    while j < ins.len && !b;
+                                    v = ins[j];
+                                    b' = v >= 0
+                                        && v < val_reprs.len
+                                        && match val_reprs[v] { #boxedWord -> true, _ -> false };
+                                }.b;
+                            if has_boxed { true } else {
+                                is_flt = outs.len > 0
+                                    && outs[0] >= 0
+                                    && outs[0] < val_reprs.len
+                                    && match val_reprs[outs[0]] {
+                                        (#unboxedF64 | #unboxedF32) -> true,
+                                        _ -> false,
+                                    };
+                                const_sh = ins.len > 1
+                                    && match const_shift_0_63(zir, node_opts, ins[1]) {
+                                        #some(_) -> true,
+                                        #none -> false,
+                                    };
+                                elide_ovf = nopt.elide_overflow;
+                                match op {
+                                    (#add | #sub | #mul | #neg) -> !elide_ovf && !is_flt,
+                                    #shr -> !const_sh,
+                                    #shl -> !const_sh || !elide_ovf,
+                                    _ -> false,
+                                }
+                            }
+                        },
+                    },
+                    _ -> false,
+                },
+            };
+        };
+    };
+}.need;
+
+/// Checks whether [nid] is admissible as a `FusedElse` prefix node under
+/// `(allow_guarded, allow_field_reads)`.
+is_prefix_node(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    node_opts: [PrefixNodeOpt],
+    val_reprs: [ValRepr],
+    nid: NodeId,
+    has_promotions: bool,
+    allow_guarded: bool,
+    allow_field_reads: bool,
+    nonheap: Set(ValueId),
+) -> bool {
+    has_rc = if nid >= 0
+        && nid < rc.node_ops.len
+        && nid < rc.node_ops_present.len
+        && rc.node_ops_present[nid] {
+        o = rc.node_ops[nid];
+        o.pre.len > 0
+            || !allow_guarded && o.post.len > 0
+            || allow_guarded && !rc_ops_only_nonheap_drops(o.post, nonheap)
+    } else { false };
+    if has_rc || has_promotions || nid < 0 || nid >= zir.nodes.len || nid >= node_opts.len { false } else {
+        opt = node_opts[nid];
+        if opt.is_dead || opt.has_cse_alias { true } else {
+            outs: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+            ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+            match zir.nodes[nid].kind {
+                #loadParam(_) -> true,
+                #constVal(_) -> !allow_guarded
+                    || prefix_node_is_nonheap_on_fast_path(zir, node_opts, val_reprs, nid),
+                #prim(op) -> if opt.has_const_fold { true } else {
+                    match op {
+                        #recordGet(_) -> allow_field_reads && ins.len == 1 && outs.len == 1,
+                        #tupleGet(idx) -> allow_field_reads
+                            && tuple_get_offset_ok(idx)
+                            && ins.len == 1
+                            && outs.len == 1,
+                        (#add | #sub | #mul | #neg | #shr | #shl) -> allow_guarded || opt.elide_overflow,
+                        (#bitAnd | #bitOr | #bitXor | #bitNot) -> true,
+                        (#and | #or | #not | #eq | #ne | #lt | #le | #gt | #ge) -> true,
+                        _ -> false,
+                    }
+                },
+                _ -> false,
+            }
+        }
+    }
+}

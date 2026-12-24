@@ -1,0 +1,222 @@
+//! Kernel-bridge grouped functional `with` record update lowering backed by `#recordWith` (exact open
+//! width-subtyping, nested dotted-path prefix trees, and union-of-records atom pass-through wrappers) plus
+//! erased-facet pass-through checks (`R2-01`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_with.rs
+
+import intern.interner.{SymId};
+import kernel.term.{MatchArm, TermField, pat_alloc};
+import kernel.value_types.{TermId};
+import span.types.{Span};
+import syntax.ast.expr_ops.{FieldUpdate};
+import syntax.ast.ids.{ExprId};
+import check.elab.kernel_bridge_step.{KernelLowerer, drain_terms, kalloc, kfresh_sym, pop_term};
+import check.s4_core.check_facets.{WithNode, WithTree, build_with_tree};
+
+/// Built-in erased facet names whose `with_facet` wrappers are transparent to `zed-kernel`.
+local ERASED_KERNEL_FACETS = {
+    "units" -> true,
+    "assumedUnits" -> true,
+    "names" -> true,
+    "order" -> true,
+    "taint" -> true,
+    "secret" -> true,
+    "inexact" -> true,
+    "precision" -> true,
+    "approx" -> true,
+    "layout" -> true,
+    "nonblocking" -> true,
+    "store" -> true,
+    "commit" -> true,
+    "commitMode" -> true,
+    "check" -> true,
+};
+
+/// Returns `true` when [facet_name] is a built-in erased facet transparent to kernel lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::enter_kmust_consume`.
+is_erased_kernel_facet(facet_name: Utf8String) -> bool = ERASED_KERNEL_FACETS.contains(facet_name);
+
+/// Parent link carried by an iterative nested-`with` rebuild frame.
+///
+/// ## Fields
+/// - [field]: Parent record field name receiving the rebuilt nested record.
+/// - [sub_sym]: Fresh binder for the projected nested sub-record.
+/// - [sub_proj]: Kernel `#field` projection term bound to [sub_sym].
+struct KWithParent { field: SymId, sub_sym: SymId, sub_proj: TermId }
+
+/// Iterative stack frame for rebuilding a nested `WithTree` into kernel `#recordWith` + `#letBind`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::KWithFrame`.
+struct KWithFrame { rec_sym: SymId, nodes: [(SymId, int)], updates: [TermField], next_idx: int[0..] }
+
+/// Wraps kernel [inner_term] evaluated on variable [var_sym] with a `Match` pass-through so any runtime
+/// failure atom in [arg_term] bubbles out unchanged.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::wrap_atom_passthrough`.
+wrap_atom_passthrough(
+    ctx: KernelLowerer,
+    arg_term: TermId,
+    var_sym: SymId,
+    inner_term: TermId,
+    span: Span,
+) -> (KernelLowerer, TermId) {
+    (c1, atom_sym) = kfresh_sym(ctx);
+    (ta1, p_atom) = pat_alloc(c1.arena, #anyAtom(atom_sym));
+    (ta2, p_bind) = pat_alloc(ta1, #bind(var_sym));
+    (c2, atom_var) = kalloc(c1 with { arena = ta2 }, #var(atom_sym), span);
+    arms = [MatchArm(pattern: p_atom, body: atom_var), MatchArm(pattern: p_bind, body: inner_term)];
+    kalloc(c2, #matchExpr(arg_term, arms), span)
+}
+
+/// Wraps [rebuilt] evaluated on [base_sym] with a `#matchExpr` pass-through so any runtime atom in [base_sym]
+/// returns unchanged while non-atom records execute [rebuilt].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::wrap_atom_passthrough`.
+wrap_atom_passthrough_sym(ctx: KernelLowerer, base_sym: SymId, rebuilt: TermId, span: Span) -> (
+    KernelLowerer,
+    TermId,
+) {
+    (c1, atom_sym) = kfresh_sym(ctx);
+    (c2, scrut) = kalloc(c1, #var(base_sym), span);
+    (c3, atom_body) = kalloc(c2, #var(atom_sym), span);
+    (ta1, p_atom) = pat_alloc(c3.arena, #anyAtom(atom_sym));
+    (ta2, p_wild) = pat_alloc(ta1, #wildcard);
+    arms = [MatchArm(pattern: p_atom, body: atom_body), MatchArm(pattern: p_wild, body: rebuilt)];
+    kalloc(c3 with { arena = ta2 }, #matchExpr(scrut, arms), span)
+}
+
+/// Allocates [count] fresh symbols in [ctx] for binding RHS terms once in evaluation order.
+local alloc_rhs_syms(ctx: KernelLowerer, count: int) -> (KernelLowerer, [SymId]) {
+    st = loop i {
+        initial .cur = ctx;
+        initial .syms: [SymId] = [];
+        while i < count;
+        (c1, s) = kfresh_sym(cur);
+        cur' = c1;
+        syms*.push(s);
+    };
+    (st.cur, st.syms)
+}
+
+/// Wraps [body] in nested `#letBind` bindings for `(rhs_syms[i] = rhs_terms[i])` in reverse order, followed
+/// by the outer `base_sym = base_term` binding.
+local wrap_with_lets(
+    ctx: KernelLowerer,
+    base_sym: SymId,
+    base_term: TermId,
+    rhs_syms: [SymId],
+    rhs_terms: [TermId],
+    body: TermId,
+    span: Span,
+) -> (KernelLowerer, TermId) {
+    st = loop {
+        initial .cur = ctx;
+        initial .acc = body;
+        initial rem_s = rhs_syms;
+        initial rem_t = rhs_terms;
+        while rem_s.len > 0 && rem_t.len > 0;
+        (rem_s', rs) = rem_s.pop();
+        (rem_t', rt) = rem_t.pop();
+        (c1, next_b) = kalloc(cur, #letBind(rs, rt, acc), span);
+        cur' = c1;
+        acc' = next_b;
+    };
+    kalloc(st.cur, #letBind(base_sym, base_term, st.acc), span)
+}
+
+/// Iteratively rebuilds a nested `WithTree` over [root_sym] into nested `#recordWith` and `#letBind` kernel
+/// terms without recursion (handling arbitrary dotted-path depth).
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::rebuild_kwith_iter`.
+rebuild_kwith_iter(ctx: KernelLowerer, root_sym: SymId, tree: WithTree, rhs_syms: [SymId], span: Span) -> (
+    KernelLowerer,
+    TermId,
+) {
+    root_frame = KWithFrame(rec_sym: root_sym, nodes: tree.roots, updates: [], next_idx: 0);
+    st = loop {
+        initial .cur = ctx;
+        initial active = root_frame;
+        initial parents: [(KWithFrame, KWithParent)] = [];
+        initial finished = false;
+        initial .result = TermId(raw: 0);
+        while !finished;
+        idx = active.next_idx;
+        anodes = active.nodes;
+        if idx < anodes.len {
+            (fname, nid) = anodes[idx];
+            done1 = active with { next_idx = idx + 1 };
+            match tree.nodes[nid] {
+                #outOfBounds -> {
+                    active' = done1;
+                },
+                #leaf(vidx, _) -> {
+                    vsym = rhs_syms[vidx] else #outOfBounds -> @sentinel root_sym;
+                    (c1, val_ref) = kalloc(cur, #var(vsym), span);
+                    cur' = c1;
+                    active' = done1 with {
+                        updates = done1.updates.push(TermField(name: fname, term: val_ref)),
+                    };
+                },
+                #branch(children, _) -> {
+                    (c1, sub_sym) = kfresh_sym(cur);
+                    (c2, target) = kalloc(c1, #var(done1.rec_sym), span);
+                    (c3, proj) = kalloc(c2, #field(target, fname), span);
+                    child = KWithFrame(rec_sym: sub_sym, nodes: children, updates: [], next_idx: 0);
+                    plink = KWithParent(field: fname, sub_sym:, sub_proj: proj);
+                    cur' = c3;
+                    parents' = parents.push((done1, plink));
+                    active' = child;
+                },
+            };
+        } else {
+            (c1, target) = kalloc(cur, #var(active.rec_sym), span);
+            (c2, rec_term) = kalloc(c1, #recordWith(target, active.updates), span);
+            if parents.len > 0 {
+                (rest_p, top_p) = parents.pop();
+                (par, p) = top_p;
+                (c3, wrapped) = kalloc(c2, #letBind(p.sub_sym, p.sub_proj, rec_term), span);
+                cur' = c3;
+                parents' = rest_p;
+                active' = par with { updates = par.updates.push(TermField(name: p.field, term: wrapped)) };
+            } else {
+                cur' = c2;
+                result' = rec_term;
+                finished' = true;
+            };
+        };
+    };
+    (st.cur, st.result)
+}
+
+/// Finalizes a kernel `base with { path = expr, ... }` update expression into nested `#recordWith` and
+/// `#letBind` terms, optionally wrapping with an atom pass-through when [base_has_atoms].
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::finish_kwith`.
+finish_kwith_checked(
+    ctx: KernelLowerer,
+    base_has_atoms: bool,
+    updates: [FieldUpdate],
+    span: Span,
+    vals: [TermId],
+) -> (KernelLowerer, [TermId]) {
+    (v1, rhs_terms) = drain_terms(vals, updates.len);
+    (v_rest, base_t) = pop_term(v1);
+    tree = build_with_tree(updates);
+    (c1, base_sym) = kfresh_sym(ctx);
+    (c2, rhs_syms) = alloc_rhs_syms(c1, rhs_terms.len);
+    (c3, rebuilt) = rebuild_kwith_iter(c2, base_sym, tree, rhs_syms, span);
+    (c4, body0) = if base_has_atoms { wrap_atom_passthrough_sym(c3, base_sym, rebuilt, span) } else {
+        (c3, rebuilt)
+    };
+    (c5, out_t) = wrap_with_lets(c4, base_sym, base_t, rhs_syms, rhs_terms, body0, span);
+    (c5, v_rest.push(out_t))
+}
+
+/// Finalizes a kernel `base with { path = expr, ... }` update expression into `#recordWith`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_with.rs::finish_kwith`.
+finish_kwith(ctx: KernelLowerer, _base_expr: ExprId, updates: [FieldUpdate], span: Span, vals: [TermId]) -> (
+    KernelLowerer,
+    [TermId],
+) = finish_kwith_checked(ctx, false, updates, span, vals);

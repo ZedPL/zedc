@@ -1,0 +1,404 @@
+//! Strictly iterative $O(V + E)$ bidirectional interprocedural kink propagation analysis for forward-mode JVP
+//! (`zed/selfhost/zir/ad_jvp/analyze_kink.zed`).
+//!
+//! Mirrors `KinkAnalysis`, `KinkGraph`, and `analyze_kink_propagation` from
+//! `crates/zed-zir/src/ad_jvp/analyze.rs` 1-to-1, propagating `#notDifferentiable` bottom-up through
+//! callers/parents and top-down through callees/children across calls, loops, branches, and closures.
+//!
+//! Mirrors: crates/zed-zir/src/ad_jvp/analyze.rs.
+
+import zir.ad_jvp.analyze.{collect_reachable_regions};
+import zir.ad_jvp.shared.{for_each_child_region};
+import zir.ad_jvp.shared.{OptMathOp, jvp_math_catalog_lookup_func, scalar_carrier_of};
+import zir.ad_jvp.types.{JvpConfig, jvp_config_not_diff_atom};
+import zir.arr.{OptInt, fill_opt_ints, set_opt_int};
+import zir.ir.{Node, ZirModule, zir_edge_fact, zir_node_outputs};
+import ds.id.{fill_bools, set_bool};
+
+/// Result of bidirectional interprocedural kink analysis over the target slice.
+///
+/// ## Fields
+/// - [region_may_kink]: bitmap indexed by `RegionId` (`true` if region may produce/receive kinks).
+/// - [func_may_kink]: bitmap indexed by `FuncId` (`true` if function output tangent may kink).
+/// - [func_in_kink]: bitmap indexed by `FuncId` (`true` if function input tangent may kink).
+/// - [slice_has_kinks]: `true` when any kink site exists in the differentiated slice.
+struct KinkAnalysis {
+    region_may_kink: [bool],
+    func_may_kink: [bool],
+    func_in_kink: [bool],
+    slice_has_kinks: bool,
+}
+
+/// Internal adjacency graph and work queues for iterative kink propagation.
+///
+/// ## Fields
+/// - [reg_kink]: per-region kink bitmap.
+/// - [fn_kink]: per-function output kink bitmap.
+/// - [fn_in_kink]: per-function input kink bitmap.
+/// - [parent_reg]: parent `RegionId` for each nested child region.
+/// - [child_regs]: child `RegionId` lists indexed by parent `RegionId`.
+/// - [reg_to_func]: owning `FuncId` for each top-level function body `RegionId`.
+/// - [reverse_calls]: caller `RegionId`s indexed by callee `FuncId`.
+/// - [forward_calls]: callee `FuncId`s indexed by caller `RegionId`.
+/// - [indirect_regs]: regions performing indirect closure calls.
+/// - [queue_regs]: pending `RegionId` worklist.
+/// - [queue_fns]: pending `FuncId` worklist.
+local struct KinkGraph {
+    reg_kink: [bool],
+    fn_kink: [bool],
+    fn_in_kink: [bool],
+    parent_reg: [OptInt],
+    child_regs: [[int]],
+    reg_to_func: [OptInt],
+    reverse_calls: [[int]],
+    forward_calls: [[int]],
+    indirect_regs: [int],
+    queue_regs: [int],
+    queue_fns: [int],
+}
+
+/// Allocates an array of [len] empty `[int]` adjacency lists.
+local fill_empty_adj(len: int) -> [[int]] = for _ in 0..<len {
+    e: [int] = [];
+    e
+};
+
+/// Appends [val] onto bucket `adj[idx]` linearly (`RC=1` safe without self-fallback).
+///
+/// ## Params
+/// - [adj]: adjacency table consumed linearly.
+/// - [idx]: zero-based bucket index.
+/// - [val]: edge target ID to push.
+///
+/// ## Returns
+/// Updated adjacency table.
+local push_adj(adj: [[int]], idx: int, val: int) -> [[int]] = if idx >= 0 && idx < adj.len {
+    cur: [int] = adj[idx];
+    // Clear the slot first so `cur` is uniquely owned and the push below runs in place.
+    cleared: [[int]] = adj.set(idx, []);
+    cleared.set(idx, cur.push(val))
+} else { adj };
+
+/// Returns `true` iff [opt_op] is `#some(#min)` or `#some(#max)`.
+local is_minmax_op(opt_op: OptMathOp) -> bool = match opt_op { #some(#min | #max) -> true, _ -> false };
+
+/// Marks [rid] kinky and enqueues it on `queue_regs` iff not already marked (`RC=1` swap-out).
+local kg_mark_reg_kink(g: KinkGraph, rid: int) -> KinkGraph {
+    if rid >= 0 && rid < g.reg_kink.len && !g.reg_kink[rid] {
+        rk = g.reg_kink;
+        qr = g.queue_regs;
+        empty_b: [bool] = [];
+        empty_i: [int] = [];
+        g1 = g with { reg_kink = empty_b, queue_regs = empty_i };
+        g1 with { reg_kink = set_bool(rk, rid, true), queue_regs = qr.push(rid) }
+    } else { g }
+}
+
+/// Marks [fid] output-kinky and enqueues it on `queue_fns` iff not already marked (`RC=1` swap-out).
+local kg_mark_fn_kink(g: KinkGraph, fid: int) -> KinkGraph = match g.fn_kink[fid] {
+    false -> {
+        fk = g.fn_kink;
+        qf = g.queue_fns;
+        empty_b: [bool] = [];
+        empty_i: [int] = [];
+        g1 = g with { fn_kink = empty_b, queue_fns = empty_i };
+        g1 with { fn_kink = set_bool(fk, fid, true), queue_fns = qf.push(fid) }
+    },
+    (true | #outOfBounds) -> g,
+};
+
+/// Marks [callee] input-kinky and enqueues its body region iff newly marked (`RC=1` swap-out).
+local kg_mark_fn_in_kink(g: KinkGraph, src: ZirModule, callee: int) -> KinkGraph {
+    if callee >= 0 && callee < g.fn_in_kink.len && callee < src.funcs.len && !g.fn_in_kink[callee] {
+        fi = g.fn_in_kink;
+        empty_b: [bool] = [];
+        g1 = g with { fn_in_kink = empty_b };
+        g2 = g1 with { fn_in_kink = set_bool(fi, callee, true) };
+        kg_mark_reg_kink(g2, src.funcs[callee].body)
+    } else { g }
+}
+
+/// Records `body -> fid` function ownership in `reg_to_func` (`RC=1` swap-out).
+local kg_set_reg_to_func(g: KinkGraph, body: int, fid: int) -> KinkGraph {
+    rtf = g.reg_to_func;
+    empty_o: [OptInt] = [];
+    g1 = g with { reg_to_func = empty_o };
+    g1 with { reg_to_func = set_opt_int(rtf, body, #some(fid)) }
+}
+
+/// Records bidirectional parent/child region edge `parent <-> child` (`RC=1` swap-out).
+local kg_link_child_reg(g: KinkGraph, parent: int, child: int) -> KinkGraph {
+    pr = g.parent_reg;
+    cr = g.child_regs;
+    empty_o: [OptInt] = [];
+    empty_a: [[int]] = [];
+    g1 = g with { parent_reg = empty_o, child_regs = empty_a };
+    g1 with { parent_reg = set_opt_int(pr, child, #some(parent)), child_regs = push_adj(cr, parent, child) }
+}
+
+/// Records direct call edge `rid -> callee` in forward/reverse call tables (`RC=1` swap-out).
+local kg_add_direct_call(g: KinkGraph, rid: int, callee: int) -> KinkGraph {
+    rev = g.reverse_calls;
+    fwd = g.forward_calls;
+    empty_a: [[int]] = [];
+    g1 = g with { reverse_calls = empty_a, forward_calls = empty_a };
+    g1 with { reverse_calls = push_adj(rev, callee, rid), forward_calls = push_adj(fwd, rid, callee) }
+}
+
+/// Records an indirect closure call site inside [rid] (`RC=1` swap-out).
+local kg_add_indirect_reg(g: KinkGraph, rid: int) -> KinkGraph {
+    ind = g.indirect_regs;
+    empty_i: [int] = [];
+    g1 = g with { indirect_regs = empty_i };
+    g1 with { indirect_regs = ind.push(rid) }
+}
+
+/// Computes bidirectional interprocedural kink propagation over the target slice.
+///
+/// Mirrors `crates/zed-zir/src/ad_jvp/analyze.rs::analyze_kink_propagation` 1-to-1.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [root]: optional root `FuncId`.
+/// - [target_funcs]: differentiated target functions.
+/// - [config]: active `JvpConfig`.
+///
+/// ## Returns
+/// Populated [KinkAnalysis] bitmaps.
+analyze_kink_propagation(
+    src: ZirModule,
+    root: OptInt,
+    target_funcs: [int],
+    config: JvpConfig,
+) -> KinkAnalysis {
+    n_reg = src.regions.len;
+    n_fn = src.funcs.len;
+    match jvp_config_not_diff_atom(config) {
+        #none -> KinkAnalysis(
+            region_may_kink: fill_bools(n_reg, false),
+            func_may_kink: fill_bools(n_fn, false),
+            func_in_kink: fill_bools(n_fn, false),
+            slice_has_kinks: false,
+        ),
+        #some(_) -> {
+            reachable = collect_reachable_regions(src, root, target_funcs, config);
+            g0 = KinkGraph(
+                reg_kink: fill_bools(n_reg, false),
+                fn_kink: fill_bools(n_fn, false),
+                fn_in_kink: fill_bools(n_fn, false),
+                parent_reg: fill_opt_ints(n_reg),
+                child_regs: fill_empty_adj(n_reg),
+                reg_to_func: fill_opt_ints(n_reg),
+                reverse_calls: fill_empty_adj(n_fn),
+                forward_calls: fill_empty_adj(n_reg),
+                indirect_regs: [],
+                queue_regs: [],
+                queue_fns: [],
+            );
+            g1 = seed_func_roots(src, reachable, config, g0);
+            g2 = scan_reachable_regions_for_kinks(src, reachable, config, g1);
+            slice_has_kinks = g2.queue_regs.len > 0 || g2.queue_fns.len > 0;
+            g3 = if slice_has_kinks {
+                ind_regs = g2.indirect_regs;
+                g_ind = loop i {
+                    initial .cur = g2;
+                    while i < ind_regs.len;
+                    cur' = kg_mark_reg_kink(cur, ind_regs[i]);
+                }.cur;
+                propagate_kinks(src, g_ind)
+            } else { g2 };
+            KinkAnalysis(
+                region_may_kink: g3.reg_kink,
+                func_may_kink: g3.fn_kink,
+                func_in_kink: g3.fn_in_kink,
+                slice_has_kinks:,
+            )
+        },
+    }
+}
+
+/// Seeds `reg_to_func` ownership and marks reachable `min`/`max` catalog functions kinky.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [reachable]: reachable region bitmap.
+/// - [config]: active `JvpConfig`.
+/// - [g]: initial [KinkGraph].
+///
+/// ## Returns
+/// Seeded [KinkGraph].
+local seed_func_roots(
+    src: ZirModule,
+    reachable: [bool],
+    config: JvpConfig,
+    g: KinkGraph,
+) -> KinkGraph = loop fid {
+    initial .cur = g;
+    while fid < src.funcs.len;
+    fdef = src.funcs[fid];
+    c1 = kg_set_reg_to_func(cur, fdef.body, fid);
+    body = fdef.body;
+    is_reach = if body >= 0 && body < reachable.len { reachable[body] } else { false };
+    is_mm = is_minmax_op(jvp_math_catalog_lookup_func(config.math, fid));
+    cur' = if is_reach && is_mm then kg_mark_fn_kink(c1, fid) else c1;
+}.cur;
+
+/// Scans reachable regions for continuous `Abs`, `min`/`max`, calls, and child region links.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [reachable]: reachable region bitmap.
+/// - [config]: active `JvpConfig`.
+/// - [g]: active [KinkGraph].
+///
+/// ## Returns
+/// Populated [KinkGraph].
+local scan_reachable_regions_for_kinks(
+    src: ZirModule,
+    reachable: [bool],
+    config: JvpConfig,
+    g: KinkGraph,
+) -> KinkGraph = loop rid {
+    initial .cur = g;
+    while rid < src.regions.len && rid < reachable.len;
+    keep = reachable[rid];
+    cur' = if keep {
+        reg = src.regions[rid];
+        loop i {
+            initial .st = cur;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            st' = match src.nodes[nid] {
+                #outOfBounds -> st,
+                n -> scan_kink_node(src, rid, nid, n, config, st),
+            };
+        }.st
+    } else { cur };
+}.cur;
+
+/// Classifies a single node [n] inside region [rid] for kink seeding and edge linkage.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [rid]: enclosing `RegionId`.
+/// - [nid]: node handle `NodeId`.
+/// - [n]: node record.
+/// - [config]: active `JvpConfig`.
+/// - [g]: active [KinkGraph].
+///
+/// ## Returns
+/// Updated [KinkGraph].
+local scan_kink_node(
+    src: ZirModule,
+    rid: int,
+    nid: int,
+    n: Node,
+    config: JvpConfig,
+    g: KinkGraph,
+) -> KinkGraph = match n.kind {
+    #prim(#abs) -> if abs_node_is_continuous(src, nid) then kg_mark_reg_kink(g, rid) else g,
+    #apply(#direct(callee)) -> if is_minmax_op(jvp_math_catalog_lookup_func(config.math, callee)) {
+        kg_mark_reg_kink(g, rid)
+    } else { kg_add_direct_call(g, rid, callee) },
+    #apply(#indirect) -> kg_add_indirect_reg(g, rid),
+    _ -> {
+        kids = for_each_child_region(src, n.kind);
+        loop i {
+            initial .cur = g;
+            while i < kids.len;
+            cur' = kg_link_child_reg(cur, rid, kids[i]);
+        }.cur
+    },
+};
+
+/// Returns `true` iff `Abs` node [nid] produces a continuous differentiable scalar carrier.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [nid]: `PrimOp::#abs` node handle.
+///
+/// ## Returns
+/// `true` when output 0 has a valid `ScalarCarrier`.
+local abs_node_is_continuous(src: ZirModule, nid: int) -> bool = match zir_node_outputs(src, nid) {
+    #none -> false,
+    #some(outs) -> match outs[0] {
+        #outOfBounds -> false,
+        v0 -> match zir_edge_fact(src, v0) {
+            #none -> false,
+            #some(f) -> match scalar_carrier_of(f.ty) { #none -> false, #some(_) -> true },
+        },
+    },
+};
+
+/// Runs iterative bidirectional fixed-point propagation over `queue_regs` and `queue_fns`.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [g]: seeded [KinkGraph].
+///
+/// ## Returns
+/// Converged [KinkGraph].
+local propagate_kinks(src: ZirModule, g: KinkGraph) -> KinkGraph = loop {
+    initial .cur = g;
+    while cur.queue_regs.len > 0 || cur.queue_fns.len > 0;
+    c1 = drain_kink_reg_queue(src, cur);
+    cur' = drain_kink_fn_queue(c1);
+}.cur;
+
+/// Drains `g.queue_regs`, propagating kinks to parent, owning func, children, and callees.
+///
+/// ## Params
+/// - [src]: source `ZirModule`.
+/// - [g]: active [KinkGraph].
+///
+/// ## Returns
+/// Updated [KinkGraph] with empty `queue_regs`.
+local drain_kink_reg_queue(src: ZirModule, g: KinkGraph) -> KinkGraph = loop {
+    initial .cur = g;
+    while cur.queue_regs.len > 0;
+    qr = cur.queue_regs;
+    empty_i: [int] = [];
+    (qr_rest, rid) = qr.pop();
+    c0 = cur with { queue_regs = empty_i } with { queue_regs = qr_rest };
+    // Propagate upward to enclosing parent region and owning top-level function.
+    c1 = match c0.parent_reg[rid] {
+        #some(parent) -> kg_mark_reg_kink(c0, parent),
+        (#none | #outOfBounds) -> c0,
+    };
+    c2 = match c1.reg_to_func[rid] { #some(fid) -> kg_mark_fn_kink(c1, fid), (#none | #outOfBounds) -> c1 };
+    // Propagate downward to nested child regions and directly called functions.
+    children: [int] = c2.child_regs[rid] else #outOfBounds -> @sentinel [];
+    c3 = loop i {
+        initial .st = c2;
+        while i < children.len;
+        st' = kg_mark_reg_kink(st, children[i]);
+    }.st;
+    callees: [int] = c3.forward_calls[rid] else #outOfBounds -> @sentinel [];
+    cur' = loop i {
+        initial .st = c3;
+        while i < callees.len;
+        st' = kg_mark_fn_in_kink(st, src, callees[i]);
+    }.st;
+}.cur;
+
+/// Drains `g.queue_fns`, propagating output kinks back to every direct call site region.
+///
+/// ## Params
+/// - [g]: active [KinkGraph].
+///
+/// ## Returns
+/// Updated [KinkGraph] with empty `queue_fns`.
+local drain_kink_fn_queue(g: KinkGraph) -> KinkGraph = loop {
+    initial .cur = g;
+    while cur.queue_fns.len > 0;
+    qf = cur.queue_fns;
+    empty_i: [int] = [];
+    (qf_rest, fid) = qf.pop();
+    c0 = cur with { queue_fns = empty_i } with { queue_fns = qf_rest };
+    callers: [int] = c0.reverse_calls[fid] else #outOfBounds -> @sentinel [];
+    cur' = loop i {
+        initial .st = c0;
+        while i < callers.len;
+        st' = kg_mark_reg_kink(st, callers[i]);
+    }.st;
+}.cur;

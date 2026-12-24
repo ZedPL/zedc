@@ -1,0 +1,353 @@
+//! Per-region constant-map operation lowering (`MapLen`, `IsAnyAtom`/`AtomIs`, `MapContains`, `MapGet`) and
+//! dead `NodeRemapInfo` pruning for `opt.const_map_lower`.
+//!
+//! Mirrors: crates/zed-opt/src/const_map_lower.rs
+
+import intern.interner.{sym_id};
+import opt.const_map_lower_emit.{
+    GammaStep,
+    affine_int_offset,
+    contiguous_int_range,
+    emit_affine_int_get,
+    emit_int_range_contains,
+    lower_to_gamma_chain,
+    sort_int_steps_for_lut,
+    zir_set_region,
+};
+import opt.const_map_lower_key.{
+    RegionParent,
+    ZirConstMapEntry,
+    type_can_hold_not_found,
+    value_const_key,
+    zir_find_key_index,
+};
+import opt.const_map_lower_resolve.{ConstMapFuncEntry, replace_node_with_const, resolve_const_map};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+import zir.remap.{NodeRemapInfo};
+
+/// Per-region context for lowering constant-map operations.
+struct RegionLowerCtx {
+    rid: int,
+    crypto: bool,
+    not_found_raw: int,
+    const_map_funcs: [ConstMapFuncEntry],
+    parent_node: [RegionParent],
+}
+
+/// Output of lowering a single region's map operations.
+struct RegionOpsOut { module: ZirModule, const_ops_folded: int, dynamic_ops_lowered: int }
+
+/// Outcome of attempting to lower one node inside [lower_region_map_ops].
+struct NodeLowerOut {
+    module: ZirModule,
+    prefix_nodes: [int],
+    const_folded: int,
+    dynamic_lowered: int,
+    modified: bool,
+}
+
+/// Returns `true` iff any entry in [entries] uses a `#tuple` key.
+local has_tuple_key(entries: [ZirConstMapEntry]) -> bool = loop i {
+    initial .hit = false;
+    while i < entries.len && !hit;
+    hit' = match entries[i].key { #tuple(_) -> true, _ -> false };
+}.hit;
+
+/// Returns the first output `EdgeFact` of [nid], or [fallback] when unavailable.
+local node_out_fact(m: ZirModule, nid: int, fallback: EdgeFact) -> EdgeFact {
+    outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
+    res = if outs.len > 0 { match zir_edge_fact(m, outs[0]) { #some(ef) -> ef, #none -> fallback } } else {
+        fallback
+    };
+    res
+}
+
+/// Returns `true` iff `m.edge_facts[vid].ty == #int`.
+local value_is_int_typed(m: ZirModule, vid: int) -> bool = match zir_edge_fact(m, vid) {
+    #some(ef) -> ef.ty is #int,
+    #none -> false,
+};
+
+/// Folds node [nid] to constant [cid].
+local fold_node_to_const(
+    m: ZirModule,
+    nid: int,
+    cid: int,
+    prefix_nodes: [int],
+) -> NodeLowerOut = NodeLowerOut(
+    module: replace_node_with_const(m, nid, cid),
+    prefix_nodes:,
+    const_folded: 1,
+    dynamic_lowered: 0,
+    modified: true,
+);
+
+/// Unchanged bailout outcome for `try_lower_node`.
+local no_change(m: ZirModule, prefix_nodes: [int]) -> NodeLowerOut = NodeLowerOut(
+    module: m,
+    prefix_nodes:,
+    const_folded: 0,
+    dynamic_lowered: 0,
+    modified: false,
+);
+
+/// Folds unary `MapLen` (when [is_len]) or `IsAnyAtom`/`AtomIs` (`false`) on a constant map.
+local try_fold_unary_map_op(
+    m: ZirModule,
+    nid: int,
+    map_vid: int,
+    is_len: bool,
+    ctx: RegionLowerCtx,
+    prefix_nodes: [int],
+) -> NodeLowerOut = match resolve_const_map(m, ctx.const_map_funcs, ctx.parent_node, map_vid) {
+    #none -> no_change(m, prefix_nodes),
+    #some(entries) -> {
+        cid = m.consts.len;
+        cv = if is_len { #int(entries.len) } else { #bool(false) };
+        m1 = m with { consts = m.consts.push(cv) };
+        fold_node_to_const(m1, nid, cid, prefix_nodes)
+    },
+};
+
+/// Lowers `PrimOp::MapContains` on a constant map to a constant, `O(1)` range check, or `Gamma` chain.
+local try_lower_map_contains(
+    m: ZirModule,
+    nid: int,
+    map_vid: int,
+    key_vid: int,
+    ctx: RegionLowerCtx,
+    prefix_nodes: [int],
+) -> NodeLowerOut = match resolve_const_map(m, ctx.const_map_funcs, ctx.parent_node, map_vid) {
+    #none -> no_change(m, prefix_nodes),
+    #some(entries) -> match value_const_key(m, key_vid) {
+        #some(kp) -> {
+            cid = m.consts.len;
+            hit = zir_find_key_index(entries, kp[0]) >= 0;
+            m1 = m with { consts = m.consts.push(#bool(hit)) };
+            fold_node_to_const(m1, nid, cid, prefix_nodes)
+        },
+        #none -> if ctx.crypto { no_change(m, prefix_nodes) } else if entries.len == 0 {
+            cid = m.consts.len;
+            m1 = m with { consts = m.consts.push(#bool(false)) };
+            fold_node_to_const(m1, nid, cid, prefix_nodes)
+        } else {
+            rng_opt = if value_is_int_typed(m, key_vid) { contiguous_int_range(entries) } else { #none };
+            match rng_opt {
+                #some(rng) -> {
+                    (m1, p1) = emit_int_range_contains(
+                        m,
+                        ctx.rid,
+                        nid,
+                        key_vid,
+                        rng[0],
+                        rng[1],
+                        prefix_nodes,
+                    );
+                    NodeLowerOut(
+                        module: m1,
+                        prefix_nodes: p1,
+                        const_folded: 0,
+                        dynamic_lowered: 1,
+                        modified: true,
+                    )
+                },
+                #none -> if has_tuple_key(entries) { no_change(m, prefix_nodes) } else {
+                    true_cid = m.consts.len;
+                    false_cid = true_cid + 1;
+                    m1 = m with { consts = m.consts.push(#bool(true)).push(#bool(false)) };
+                    steps = loop i {
+                        initial .acc: [GammaStep] = [];
+                        while i < entries.len;
+                        acc*.push(GammaStep(key: entries[i].key, val_cid: true_cid));
+                    }.acc;
+                    out_fact = node_out_fact(m1, nid, edge_fact_typed(#bool));
+                    (m2, p1) = lower_to_gamma_chain(
+                        m1,
+                        ctx.rid,
+                        nid,
+                        key_vid,
+                        out_fact,
+                        steps,
+                        false_cid,
+                        prefix_nodes,
+                    );
+                    NodeLowerOut(
+                        module: m2,
+                        prefix_nodes: p1,
+                        const_folded: 0,
+                        dynamic_lowered: 1,
+                        modified: true,
+                    )
+                },
+            }
+        },
+    },
+};
+
+/// Lowers dynamic-key `PrimOp::MapGet` on non-empty constant [entries_in] outside `@cryptosafe`.
+local lower_dynamic_map_get(
+    m: ZirModule,
+    nid: int,
+    key_vid: int,
+    entries_in: [ZirConstMapEntry],
+    out_fact: EdgeFact,
+    can_miss: bool,
+    ctx: RegionLowerCtx,
+    prefix_nodes: [int],
+) -> NodeLowerOut {
+    aff_opt = if !can_miss && out_fact.ty is #int && value_is_int_typed(m, key_vid) {
+        affine_int_offset(m, entries_in)
+    } else { #none };
+    match aff_opt {
+        #some(delta) -> {
+            (m1, p1) = emit_affine_int_get(m, ctx.rid, nid, key_vid, delta, prefix_nodes);
+            NodeLowerOut(module: m1, prefix_nodes: p1, const_folded: 0, dynamic_lowered: 1, modified: true)
+        },
+        #none -> if has_tuple_key(entries_in) { no_change(m, prefix_nodes) } else {
+            sorted = sort_int_steps_for_lut(entries_in);
+            if sorted.len > 0 && !(can_miss && ctx.not_found_raw < 0) {
+                (m1, default_cid, step_count) = if can_miss {
+                    cid = m.consts.len;
+                    (m with { consts = m.consts.push(#atom(sym_id(ctx.not_found_raw))) }, cid, sorted.len)
+                } else {
+                    last = sorted[sorted.len - 1];
+                    (m, last.val_cid, sorted.len - 1)
+                };
+                steps = loop i {
+                    initial .acc: [GammaStep] = [];
+                    while i < step_count && i < sorted.len;
+                    e = sorted[i];
+                    acc*.push(GammaStep(key: e.key, val_cid: e.val_cid));
+                }.acc;
+                (m2, p1) = lower_to_gamma_chain(
+                    m1,
+                    ctx.rid,
+                    nid,
+                    key_vid,
+                    out_fact,
+                    steps,
+                    default_cid,
+                    prefix_nodes,
+                );
+                NodeLowerOut(
+                    module: m2,
+                    prefix_nodes: p1,
+                    const_folded: 0,
+                    dynamic_lowered: 1,
+                    modified: true,
+                )
+            } else { no_change(m, prefix_nodes) }
+        },
+    }
+}
+
+/// Lowers `PrimOp::MapGet` on a constant map to a constant, affine `Add`, or `Gamma` chain.
+local try_lower_map_get(
+    m: ZirModule,
+    nid: int,
+    map_vid: int,
+    key_vid: int,
+    ctx: RegionLowerCtx,
+    prefix_nodes: [int],
+) -> NodeLowerOut = match resolve_const_map(m, ctx.const_map_funcs, ctx.parent_node, map_vid) {
+    #none -> no_change(m, prefix_nodes),
+    #some(entries) -> {
+        out_fact = node_out_fact(m, nid, edge_fact_unknown());
+        can_miss = type_can_hold_not_found(out_fact.ty, ctx.not_found_raw);
+        match value_const_key(m, key_vid) {
+            #some(kp) -> {
+                idx = zir_find_key_index(entries, kp[0]);
+                if idx >= 0 && idx < entries.len {
+                    fold_node_to_const(m, nid, entries[idx].val_cid, prefix_nodes)
+                } else if can_miss && ctx.not_found_raw >= 0 {
+                    cid = m.consts.len;
+                    m1 = m with { consts = m.consts.push(#atom(sym_id(ctx.not_found_raw))) };
+                    fold_node_to_const(m1, nid, cid, prefix_nodes)
+                } else { no_change(m, prefix_nodes) }
+            },
+            #none -> if ctx.crypto { no_change(m, prefix_nodes) } else if entries.len == 0 {
+                if can_miss && ctx.not_found_raw >= 0 {
+                    cid = m.consts.len;
+                    m1 = m with { consts = m.consts.push(#atom(sym_id(ctx.not_found_raw))) };
+                    fold_node_to_const(m1, nid, cid, prefix_nodes)
+                } else { no_change(m, prefix_nodes) }
+            } else if entries.len == 1 && !can_miss {
+                fold_node_to_const(m, nid, entries[0].val_cid, prefix_nodes)
+            } else { lower_dynamic_map_get(m, nid, key_vid, entries, out_fact, can_miss, ctx, prefix_nodes) },
+        }
+    },
+};
+
+/// Lowers all eligible constant-map operations inside `ctx.rid`.
+lower_region_map_ops(m_in: ZirModule, ctx: RegionLowerCtx) -> RegionOpsOut {
+    orig_nodes: [int] = if ctx.rid >= 0 && ctx.rid < m_in.regions.len { m_in.regions[ctx.rid].nodes } else {
+        []
+    };
+    st = loop i {
+        initial .m = m_in;
+        initial .new_nodes: [int] = [];
+        initial .modified = false;
+        initial .folded = 0;
+        initial .lowered = 0;
+        while i < orig_nodes.len;
+        nid = orig_nodes[i];
+        out = if nid >= 0 && nid < m.nodes.len {
+            ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
+            match m.nodes[nid].kind {
+                #prim(#mapLen) -> if ins.len == 1 {
+                    try_fold_unary_map_op(m, nid, ins[0], true, ctx, new_nodes)
+                } else { no_change(m, new_nodes) },
+                #prim(#isAnyAtom) -> if ins.len == 1 {
+                    try_fold_unary_map_op(m, nid, ins[0], false, ctx, new_nodes)
+                } else { no_change(m, new_nodes) },
+                #prim(#atomIs(_)) -> if ins.len == 1 {
+                    try_fold_unary_map_op(m, nid, ins[0], false, ctx, new_nodes)
+                } else { no_change(m, new_nodes) },
+                #prim(#mapContains) -> if ins.len == 2 {
+                    try_lower_map_contains(m, nid, ins[0], ins[1], ctx, new_nodes)
+                } else { no_change(m, new_nodes) },
+                #prim(#mapGet) -> if ins.len == 2 {
+                    try_lower_map_get(m, nid, ins[0], ins[1], ctx, new_nodes)
+                } else { no_change(m, new_nodes) },
+                _ -> no_change(m, new_nodes),
+            }
+        } else { no_change(m, new_nodes) };
+        m' = out.module;
+        new_nodes' = out.prefix_nodes.push(nid);
+        modified' = modified || out.modified;
+        folded' = folded + out.const_folded;
+        lowered' = lowered + out.dynamic_lowered;
+    };
+    final_m = if st.modified && ctx.rid >= 0 && ctx.rid < st.m.regions.len {
+        reg = st.m.regions[ctx.rid];
+        st.m with { regions = zir_set_region(st.m.regions, ctx.rid, reg with { nodes = st.new_nodes }) }
+    } else { st.m };
+    RegionOpsOut(module: final_m, const_ops_folded: st.folded, dynamic_ops_lowered: st.lowered)
+}
+
+/// Retains only `m.remaps` entries whose node still has its expected `PrimOp`.
+prune_dead_remaps(m: ZirModule) -> ZirModule {
+    kept = loop i {
+        initial .acc: [NodeRemapInfo] = [];
+        while i < m.remaps.len;
+        info = m.remaps[i];
+        if info.node >= 0 && info.node < m.nodes.len {
+            ok = match m.nodes[info.node].kind {
+                #prim(op) -> match info.op {
+                    #reindex(_) -> op is #reindex,
+                    #group -> op is #group,
+                    #discard(_) -> op is #discard,
+                    #inverse -> op is #mapInverse,
+                    #image -> op is #mapImage,
+                    #classes(_) -> op is #classes,
+                },
+                _ -> false,
+            };
+            if ok {
+                acc*.push(info);
+            };
+        };
+    }.acc;
+    m with { remaps = kept }
+}

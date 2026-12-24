@@ -1,0 +1,496 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/whitebox_tests.rs,
+//! crates/zed-rt/src/ffi_isolate/sys_fd_hygiene_tests.rs
+//!
+//! Comprehensive pure-Zed unit tests for `ffi_isolate` mirrors exercising config validation, seccomp BPF
+//! compilation/verification/evaluation, Landlock ABI 0-6, policy wire round-trip & tamper rejection, IPC
+//! framing, topological loss tracking, RPC server loop, worker state machine, and
+//! `sys_fd_hygiene`/`sys_linux`/`sys_sandbox`.
+
+import rt.ffi_isolate_handle.handle_error.{FfiHandleError, HandleId, handle_id_new};
+import rt.ffi_isolate_handle.handle_registry.{
+    FfiHandleRegistry,
+    ffi_handle_registry_new,
+    reg_live_count,
+    reg_register,
+    reg_state,
+};
+import rt.ffi_isolate_handle.handle_types.{HandleSpec};
+import rt.ffi_isolate_handle.ipc.{IsolateFrame, decode_frame_slice, encode_frame, isolate_frame_new};
+import rt.ffi_isolate_handle.isolate_config.{
+    IsolateConfig,
+    IsolateLimits,
+    LauncherMode,
+    SandboxReport,
+    compute_isolate_config_digest,
+    isolate_config_new,
+    isolate_config_validate,
+    restrict_policy_default,
+    sandbox_report_from_wire_bytes,
+    sandbox_report_to_wire_bytes,
+};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure, isolate_failure_atom};
+import rt.ffi_isolate_handle.loss.{
+    loss_tracker_contains,
+    loss_tracker_len,
+    loss_tracker_mark_all_lost,
+    loss_tracker_new,
+    loss_tracker_track,
+    loss_tracker_untrack,
+};
+import rt.ffi_isolate_handle.sandbox.{
+    CompiledLandlockPlan,
+    CompiledSandboxPolicy,
+    compile_landlock_plan,
+    compile_sandbox_policy,
+    landlock_ruleset_attr_size,
+};
+import rt.ffi_isolate_handle.sandbox_wire.{
+    decode_sandbox_policy_bytes,
+    encode_sandbox_policy_bytes,
+    is_valid_utf8_bytes,
+};
+import rt.ffi_isolate_handle.seccomp.{
+    BpfInsn,
+    CompiledSeccompFilter,
+    SeccompArch,
+    audit_arch_aarch64,
+    audit_arch_x86_64,
+    compile_seccomp_filter,
+    seccomp_ret_allow,
+    seccomp_ret_errno_eacces,
+    seccomp_ret_errno_eperm,
+    seccomp_ret_kill_process,
+    verify_and_eval_seccomp_bpf,
+    verify_seccomp_bpf_program,
+    x32_syscall_bit,
+};
+import rt.ffi_isolate_handle.server.{run_child_worker_over_stream};
+import rt.ffi_isolate_handle.sys_linux_sandbox.{
+    apply_close_range_decision,
+    apply_nonblock_step,
+    build_landlock_ruleset_attr,
+    check_sandbox_step,
+    clamp_landlock_abi,
+    compute_path_access_mask,
+    compute_rlimit_pair,
+    decode_wait_status,
+    extract_dirent64_fds,
+    finalize_sandbox_report,
+    parse_ascii_fd,
+    remaining_poll_ms,
+    verify_landlock_net_abi,
+    verify_sandbox_preconditions,
+};
+import rt.ffi_isolate_handle.wire_util.{bytes_eq, push_bytes, push_u16_le, push_u64_le};
+import rt.ffi_isolate_handle.worker.{
+    worker_apply_handshake_reply,
+    worker_handle_call_response,
+    worker_prepare_call_frame,
+    worker_prepare_init_frame,
+    worker_reap_and_classify_failure,
+    worker_shutdown,
+    worker_state_new,
+    worker_track_handle,
+};
+import rt.ffi_isolate_handle.worker_launch.{
+    EnvEntry,
+    call_deadline_ns,
+    classify_call_reply,
+    classify_termination,
+    select_launcher_mode,
+    validate_child_args,
+    validate_child_env,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+
+/// Returns `true` iff every element in [conds] is `true`.
+local all_true(conds: [bool]) -> bool = conds.all(x -> x);
+
+/// Builds a `SandboxReport` with all flags enabled except optional [seccomp_enforced].
+local mk_rep(abi: int, sc: bool, lm: LauncherMode) -> SandboxReport = SandboxReport(
+    dumpable_disabled: true,
+    rlimits_applied: true,
+    no_new_privs_applied: true,
+    landlock_abi_detected: abi,
+    landlock_enforced: true,
+    seccomp_enforced: sc,
+    launcher_used: lm,
+);
+
+/// Evaluates [sec] on `(arch, nr)`, returning `-1` on error.
+local ti_eval(sec: CompiledSeccompFilter, arch: int, nr: int) -> int = verify_and_eval_seccomp_bpf(
+    sec,
+    arch,
+    nr,
+)
+    else #isolateErr(_) -> @sentinel -1;
+
+/// Unwraps `reg_register`, returning `(empty, id0, false)` on error.
+local ti_reg(res: (FfiHandleRegistry, HandleId) | FfiHandleError) -> (
+    FfiHandleRegistry,
+    HandleId,
+    bool,
+) = match res {
+    #ffiHandleErr(_) -> (ffi_handle_registry_new(), handle_id_new(0, 0), false),
+    ok -> {
+        (r, id) = ok;
+        (r, id, true)
+    },
+};
+
+/// Unwraps byte payload results, returning `[]` on error.
+local ti_bytes(res: [int] | IsolateFailure) -> [int] = res else #isolateErr(_) -> @sentinel [];
+
+/// Returns `true` iff optional [v] equals [want].
+local ti_opt_eq(v: int | #none, want: int) -> bool = match v { #none -> false, n -> n == want };
+
+/// Bounds-checked integer element lookup in [xs] returning [d] on out-of-bounds.
+local ti_at(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+/// Bounds-checked integer element update in [xs] returning `[]` on out-of-bounds.
+local ti_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel [];
+
+/// Decodes a `SandboxReport` from [wire], returning `(report, ok)`.
+local ti_decode_report(wire: [int], fallback: SandboxReport) -> (
+    SandboxReport,
+    bool,
+) = match sandbox_report_from_wire_bytes(wire) { #isolateErr(_) -> (fallback, false), r -> (r, true) };
+
+/// Decodes a `CompiledSandboxPolicy` from [wire], returning `(policy, ok)`.
+local ti_decode_policy(wire: [int], fallback: CompiledSandboxPolicy) -> (
+    CompiledSandboxPolicy,
+    bool,
+) = match decode_sandbox_policy_bytes(wire) { #isolateErr(_) -> (fallback, false), p -> (p, true) };
+
+/// Decodes an `IsolateFrame` from [wire], returning `(frame, ok)`.
+local ti_decode_frame(wire: [int], max_b: int, fallback: IsolateFrame) -> (
+    IsolateFrame,
+    bool,
+) = match decode_frame_slice(wire, max_b) { #isolateErr(_) -> (fallback, false), f -> (f, true) };
+
+/// Compiles a `LandlockPlan` returning `(abi, scoped, ok)`.
+local ti_ll_plan(cfg: IsolateConfig, abi: int) -> (int, int, bool) = match compile_landlock_plan(cfg, abi) {
+    #isolateErr(_) -> (0, 0, false),
+    p -> (p.abi, p.scoped, true),
+};
+
+/// Builds a `LandlockRulesetAttr` from [plan] at [abi], returning `(eff_abi, attr_size, scoped, ok)`.
+local ti_ll_attr(plan: CompiledLandlockPlan, abi: int) -> (
+    int,
+    int,
+    int,
+    bool,
+) = match build_landlock_ruleset_attr(plan, abi) {
+    #none -> (0, 0, 0, false),
+    a -> (a.eff_abi, a.attr_size, a.scoped, true),
+};
+
+/// Compiles a seccomp filter for [cfg]/[arch] and evaluates `(eval_arch, nr)`.
+local ti_seccomp_eval_cfg(
+    cfg: IsolateConfig,
+    arch: SeccompArch,
+    eval_arch: int,
+    nr: int,
+) -> int = match compile_seccomp_filter(cfg, arch) { #isolateErr(_) -> -1, f -> ti_eval(f, eval_arch, nr) };
+
+/// Verifies `IsolateConfig` validation, canonical digest order-independence, and `SandboxReport` wire codec.
+@test
+test_isolate_config_digest_and_report_wire() -> bool {
+    c0 = isolate_config_new("libfoo.so");
+    rp = restrict_policy_default();
+    bad_mem = c0 with {
+        limits = IsolateLimits(memory_bytes: 1024, cpu_secs: 1, call_timeout_ms: 10, max_payload_bytes: 128),
+    };
+    bad_port = c0 with { restrict = rp with { allowed_tcp_ports = [443] } };
+    c_a = c0 with {
+        restrict = rp with {
+            read_paths = ["/etc/b", "/etc/a", "/etc/a"],
+            write_paths = ["/tmp/z"],
+            allow_network = true,
+            allowed_tcp_ports = [443, 80, 443],
+        },
+    };
+    c_b = c0 with {
+        restrict = rp with {
+            read_paths = ["/etc/a", "/etc/b"],
+            write_paths = ["/tmp/z"],
+            allow_network = true,
+            allowed_tcp_ports = [80, 443],
+        },
+    };
+    rep = mk_rep(5, true, #memfdExecveat);
+    wire = sandbox_report_to_wire_bytes(rep);
+    (r2, r2_ok) = ti_decode_report(wire, rep);
+    (_, bad_rep_ok) = ti_decode_report(ti_set(wire, 0, 2), rep);
+    all_true(
+        [
+            !all_true([true, false]),
+            ti_at([], 0, -1) == -1,
+            ti_set([], 0, 1).len == 0,
+            !(isolate_config_validate(c0) is #isolateErr),
+            isolate_config_validate(c0 with { library = "../evil.so" }) is #isolateErr,
+            isolate_config_validate(bad_mem) is #isolateErr,
+            isolate_config_validate(bad_port) is #isolateErr,
+            bytes_eq(compute_isolate_config_digest(c_a), compute_isolate_config_digest(c_b)),
+            r2_ok,
+            r2.landlock_abi_detected == 5,
+            r2.seccomp_enforced,
+            r2.launcher_used == #memfdExecveat,
+            !bad_rep_ok,
+            isolate_failure_atom(#signal((11, #signal))) == #signal,
+            isolate_failure_atom(#io(("read", "e"))) == #ioError,
+        ],
+    )
+}
+
+/// Verifies seccomp-BPF evaluation and sandbox wire round-trip.
+local check_seccomp_eval_and_wire(pol: CompiledSandboxPolicy) -> bool {
+    bad_sec = CompiledSeccompFilter(arch: #x86_64, insns: [], digest: []);
+    wire = encode_sandbox_policy_bytes(pol);
+    (pol2, pol2_ok) = ti_decode_policy(wire, pol);
+    (_, trail_ok) = ti_decode_policy(wire.push(0), pol);
+    all_true(
+        [
+            ti_eval(pol.seccomp, audit_arch_x86_64(), 0) == seccomp_ret_allow(),
+            ti_eval(pol.seccomp, audit_arch_x86_64(), 41) == seccomp_ret_errno_eacces(),
+            ti_eval(pol.seccomp, audit_arch_x86_64(), 101) == seccomp_ret_errno_eperm(),
+            ti_eval(pol.seccomp, audit_arch_x86_64(), x32_syscall_bit()) == seccomp_ret_kill_process(),
+            ti_eval(pol.seccomp, audit_arch_aarch64(), 0) == seccomp_ret_kill_process(),
+            ti_eval(bad_sec, audit_arch_x86_64(), 0) == -1,
+            pol.landlock.abi == 6,
+            landlock_ruleset_attr_size(pol.landlock.abi) == 24,
+            pol2_ok,
+            bytes_eq(pol.policy_digest, pol2.policy_digest),
+            bytes_eq(pol.landlock.digest, pol2.landlock.digest),
+            bytes_eq(pol.seccomp.digest, pol2.seccomp.digest),
+            !trail_ok,
+        ],
+    )
+}
+
+/// Compiles and validates a sandbox policy at [abi]/[arch].
+local ti_compile_and_check_policy(
+    cfg: IsolateConfig,
+    abi: int,
+    arch: SeccompArch,
+) -> bool = match compile_sandbox_policy(cfg, abi, arch) {
+    #isolateErr(_) -> false,
+    pol -> check_seccomp_eval_and_wire(pol),
+};
+
+/// Verifies seccomp-bpf compilation, verification, evaluation (x86_64 + aarch64), Landlock, and wire codec.
+@test
+test_seccomp_landlock_and_policy_wire() -> bool {
+    cfg = isolate_config_new("libcrypto.so") with {
+        restrict = restrict_policy_default() with {
+            read_paths = ["/usr/lib"],
+            write_paths = ["/tmp/out"],
+            enforcement = #strict,
+        },
+    };
+    bad_cfg = isolate_config_new("../bad");
+    (ll_abi, ll_sc, ll_ok) = ti_ll_plan(cfg, 4);
+    (_, _, ll_bad) = ti_ll_plan(bad_cfg, 4);
+    all_true(
+        [
+            !ti_compile_and_check_policy(cfg, 0, #x86_64),
+            !ti_compile_and_check_policy(cfg, 2, #x86_64),
+            ti_compile_and_check_policy(cfg, 6, #x86_64),
+            verify_seccomp_bpf_program([BpfInsn(code: 0x20, jt: 0, jf: 0, k: 0)]) is #isolateErr,
+            ti_seccomp_eval_cfg(cfg, #aarch64, audit_arch_aarch64(), 63) == seccomp_ret_allow(),
+            ti_seccomp_eval_cfg(bad_cfg, #aarch64, audit_arch_aarch64(), 63) == -1,
+            is_valid_utf8_bytes(utf8_string_to_bytes("/usr/lib")),
+            !is_valid_utf8_bytes([0xFF, 0xFE]),
+            ll_ok,
+            ll_abi == 4,
+            ll_sc == 0,
+            !ll_bad,
+        ],
+    )
+}
+
+/// Verifies framed worker stream request/response round-trip for [cfg] with [max_b] framing limit.
+local check_worker_stream_roundtrip(
+    cfg: IsolateConfig,
+    max_b: int,
+    pl: [int],
+) -> bool = match worker_state_new(1234, cfg, 4, #x86_64, #selfExeFallback) {
+    #isolateErr(_) -> false,
+    w0 -> {
+        init_wire = ti_bytes(worker_prepare_init_frame(w0, #selfExeFallback));
+        match worker_prepare_call_frame(w0, 9, [], pl) {
+            #isolateErr(_) -> false,
+            ok_c -> {
+                (w1, seq, req_wire) = ok_c;
+                (w2, shut_wire) = worker_shutdown(w1);
+                rx = push_bytes(push_bytes(init_wire, req_wire), shut_wire);
+                match run_child_worker_over_stream(
+                    rx,
+                    max_b,
+                    (_op, _hs, p) -> #ok(p),
+                    (_p, lm) -> mk_rep(4, true, lm),
+                ) {
+                    #isolateErr(_) -> false,
+                    ok_s -> {
+                        (handled, tx) = ok_s;
+                        all_true([handled == 1, tx.len > 64, w2.reaped, seq == 1])
+                    },
+                }
+            },
+        }
+    },
+};
+
+/// Verifies bounded IPC framing, BLAKE3 tamper detection, HandleLossTracker topological loss, child RPC
+/// server loop, and host worker state machine.
+@test
+test_ipc_loss_tracker_server_and_worker() -> bool {
+    f = isolate_frame_new(#request, 7, 42, [handle_id_new(0, 1)], [10, 20, 30]);
+    wire = ti_bytes(encode_frame(f, 1024));
+    (f2, dec_ok) = ti_decode_frame(wire, 1024, f);
+    last_i = wire.len - 1;
+    (_, tamp_ok) = ti_decode_frame(ti_set(wire, last_i, bitXor(ti_at(wire, last_i, 0), 1)), 1024, f);
+    r0 = ffi_handle_registry_new();
+    p_spec = HandleSpec(
+        kind: #opaquePtr((0x1000, "Conn", 8)),
+        policy: #autoRelease("conn_close"),
+        keeps: [],
+        not_passed_during_stop: false,
+    );
+    (r1, parent_id, ok_p) = ti_reg(reg_register(r0, p_spec));
+    (_, _, bad_reg) = ti_reg(reg_register(r0, p_spec with { policy = #autoRelease("") }));
+    c_spec = p_spec with {
+        kind = #opaquePtr((0x2000, "Stmt", 8)),
+        policy = #autoRelease("stmt_close"),
+        keeps = [parent_id],
+    };
+    (r2, child_id, ok_c) = ti_reg(reg_register(r1, c_spec));
+    t0 = loss_tracker_track(loss_tracker_new(), parent_id);
+    (t2, removed) = loss_tracker_untrack(loss_tracker_track(t0, handle_id_new(99, 1)), handle_id_new(99, 1));
+    (t3, r3, cnt) = match loss_tracker_mark_all_lost(t2, r2, #none) {
+        #isolateErr(_) -> (t2, r2, -1),
+        (tn, rn, _h, c) -> (tn, rn, c),
+    };
+    cfg_demo = isolate_config_new("libdemo.so");
+    cfg_small = cfg_demo with { limits = cfg_demo.limits with { max_payload_bytes = 1024 } };
+    all_true(
+        [
+            ti_bytes(encode_frame(f, 1)).len == 0,
+            dec_ok,
+            f2.seq == 7,
+            f2.opcode == 42,
+            f2.handles.len == 1,
+            bytes_eq(f2.payload, [10, 20, 30]),
+            !tamp_ok,
+            ok_p,
+            !bad_reg,
+            ok_c,
+            loss_tracker_contains(t2, parent_id),
+            loss_tracker_len(t2) == 1,
+            removed,
+            cnt == 2,
+            loss_tracker_len(t3) == 0,
+            reg_live_count(r3) == 0,
+            reg_state(r3, child_id) is #lost,
+            check_worker_stream_roundtrip(cfg_demo, 1048576, [1, 2, 3]),
+            !check_worker_stream_roundtrip(isolate_config_new("../bad"), 1048576, [1, 2, 3]),
+            !check_worker_stream_roundtrip(cfg_small, 1048576, for _ in 0..<1030 { 1 }),
+            !check_worker_stream_roundtrip(cfg_demo, 1, [1, 2, 3]),
+        ],
+    )
+}
+
+/// Verifies worker handshake/call error handling and reap classification for [cfg].
+local check_worker_reap_only(cfg: IsolateConfig) -> bool = match worker_state_new(
+    7,
+    cfg,
+    4,
+    #x86_64,
+    #selfExeFallback,
+) {
+    #isolateErr(_) -> false,
+    w0 -> {
+        w1 = worker_track_handle(w0, handle_id_new(0, 1));
+        bad_hs = worker_apply_handshake_reply(
+            w1,
+            isolate_frame_new(#handshake, 1, 0, [], []),
+            #selfExeFallback,
+        );
+        bad_call = worker_handle_call_response(
+            w1,
+            1,
+            isolate_frame_new(#responseOk, 99, 0, [], []),
+            #none,
+            #none,
+        );
+        (w_dead, _r_opt, _h_opt, err_sig) = worker_reap_and_classify_failure(
+            w1,
+            #signaled(9),
+            #lost(("eof", #lost)),
+            #none,
+            #none,
+        );
+        all_true([bad_hs is #isolateErr, bad_call is #isolateErr, !w_dead.alive, err_sig is #signal])
+    },
+};
+
+/// Compiles Landlock plan for [cfg] and verifies ruleset attr construction.
+local check_ll_attr_for_cfg(cfg: IsolateConfig) -> bool = match compile_landlock_plan(cfg, 6) {
+    #isolateErr(_) -> false,
+    plan -> {
+        (ea, sz, sc, a_ok) = ti_ll_attr(plan, 4);
+        (_, _, _, a_zero) = ti_ll_attr(plan, 0);
+        all_true([a_ok, ea == 4, sz == 16, sc == 0, !a_zero])
+    },
+};
+
+/// Verifies worker launch argument validation and termination classification.
+local check_worker_launch_and_reap(cfg: IsolateConfig) -> bool = all_true(
+    [
+        check_ll_attr_for_cfg(cfg),
+        !check_ll_attr_for_cfg(isolate_config_new("../bad")),
+        !(validate_child_args(["--ok"]) is #isolateErr),
+        validate_child_env([EnvEntry(key: "A=B", val: "1")]) is #isolateErr,
+        call_deadline_ns(10, 5) == 5000010,
+        select_launcher_mode(#memfdExecveat, true, false) == #selfExeFallback,
+        classify_call_reply(1, isolate_frame_new(#responseOk, 2, 0, [], [])) is #replyErr,
+        classify_termination(#signaled(11), #lost(("eof", #lost))) is #signal,
+        check_worker_reap_only(cfg),
+        !check_worker_reap_only(isolate_config_new("../bad")),
+    ],
+);
+
+/// Verifies `sys_fd_hygiene`, `sys_linux`, `sys_sandbox`, and `worker_launch` helpers.
+@test
+test_sys_linux_sandbox_and_worker_launch() -> bool {
+    d_entry = push_bytes(push_u16_le(push_u64_le(push_u64_le([], 1), 1), 24), [10, 55, 0, 0, 0, 0]);
+    fds = extract_dirent64_fds(d_entry, 5, 6);
+    (rcur, rmax) = compute_rlimit_pair(100, 500);
+    all_true(
+        [
+            fds.len == 1,
+            ti_at(fds, 0, -1) == 7,
+            ti_opt_eq(parse_ascii_fd([49, 50, 51]), 123),
+            !ti_opt_eq(parse_ascii_fd([]), 0),
+            apply_close_range_decision(38) == #fallbackProcSelfFd,
+            apply_close_range_decision(0) == #done,
+            decode_wait_status(0x2A00) == #exited(42),
+            decode_wait_status(11) == #signaled(11),
+            remaining_poll_ms(1000, 1000) is #none,
+            ti_opt_eq(remaining_poll_ms(1000, 2500000), 3),
+            apply_nonblock_step(#bytes(0), 4, true) == #brokenPipe,
+            apply_nonblock_step(#bytes(0), 4, false) == #eof,
+            apply_nonblock_step(#wouldBlock, 4, false) == #continue(4),
+            rcur == 100,
+            rmax == 100,
+            clamp_landlock_abi(-1) == 0,
+            clamp_landlock_abi(9) == 6,
+            compute_path_access_mask(false, 25022, 65535) == 16390,
+            verify_sandbox_preconditions(true, true, false, true, true) is #isolateErr,
+            verify_landlock_net_abi(true, true, 3) is #isolateErr,
+            !(check_sandbox_step(false, "seccomp", #stepErr("no")) is #isolateErr),
+            finalize_sandbox_report(true, mk_rep(4, false, #selfExeFallback)) is #isolateErr,
+            check_worker_launch_and_reap(isolate_config_new("libx.so")),
+        ],
+    )
+}

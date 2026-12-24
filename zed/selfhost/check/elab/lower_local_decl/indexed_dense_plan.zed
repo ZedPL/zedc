@@ -1,0 +1,418 @@
+//! Bounded-domain extraction, `FixedRing(2)` row retention planning (`W6`), and dense family strategy
+//! selection backing `check.elab.lower_local_decl.indexed_dense`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_plan.rs
+
+import intern.interner.{StringInterner, SymId};
+import resolve.lookup.{ResolvedUnit};
+import resolve.model.{DefId};
+import span.types.{Span};
+import syntax.ast.{AstArena};
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyBound};
+import syntax.ast.ids.{ExprId};
+import check.elab.lower_expr_step.{ZirLowerer};
+import check.elab.lower_local_decl.indexed_dense_ops.{OptDenseMax};
+import check.elab.lower_local_decl.indexed_dense_plan_axis.{
+    all_reads_match_row_hi,
+    all_reads_match_row_or_col_hi,
+    check_ring2_self_reads,
+    compute_outer_lag,
+    extract_axis_raw,
+    extract_hi_spec_impl,
+    hi_le_spec_impl,
+    hi_proven_ge_impl,
+    is_ascending_row_major_2d,
+    parse_bound_range_spec,
+    parse_closed_range_impl,
+};
+import check.elab.lower_local_decl.indexed_dense_scalar.{ScalarRing1DPlan};
+import check.elab.lower_local_decl.indexed_dense_scan.{
+    HiSpec,
+    all_expr_refs_full_index,
+    expr_mentions_def,
+    hi_spec_eq,
+    scan_block_family_reads,
+};
+import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
+import check.gen.boundary_expr.{extract_const_i64};
+import check.gen.bounds_prop.{infer_2d_family_retention};
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Auto-total constant map of local numeric constants.
+local C = { #i64MaxSafe -> 9223372036854775803, #maxRing2ColBoundaries -> 16 };
+
+/// Bounded integer axis specification for dense flat-array or ring-buffer lowering.
+///
+/// ## Fields
+/// - `lo`: Inclusive lower bound across main clause and all boundaries.
+/// - [main_lo]: Inclusive lower bound of the main recurrence clause.
+/// - [hi_spec]: Loop-invariant upper bound specification.
+/// - [hi_expr]: Upper bound AST expression.
+/// - [hi_below]: `true` when the range is half-open (`..<`).
+/// - [hi_max]: Static inclusive upper bound used for `i64` unboxing.
+struct DenseAxisPlan { lo: int, main_lo: int, hi_spec: HiSpec, hi_expr: ExprId, hi_below: bool, hi_max: int }
+
+/// Classified row-0 boundary clause for `FixedRing(2)` 2D lowering (`W6`).
+///
+/// ## Fields
+/// - [col_key]: Column index key for row 0.
+/// - [value]: Boundary RHS expression.
+/// - [span]: Source span.
+struct Ring2Row0Boundary { col_key: IndexKey, value: ExprId, span: Span }
+
+/// Classified per-row fixed-column boundary clause (`d[i in 1..=m][c] = expr`) (`W6`).
+///
+/// ## Fields
+/// - [row_sym]: Row axis binder symbol.
+/// - [row_span]: Row axis binder span.
+/// - [col_const]: Fixed integer column index.
+/// - [value]: Boundary RHS expression.
+/// - [span]: Source span.
+struct Ring2ColBoundary { row_sym: SymId, row_span: Span, col_const: int, value: ExprId, span: Span }
+
+/// Storage strategy selected for a bounded non-escaping 1D or 2D indexed family.
+///
+/// ## Variants
+/// - [#flat1D]: Contiguous 1D flat array (`W5`).
+/// - [#flat2D]: Contiguous row-major 2D flat array (`W5`).
+/// - [#ring2]: Two-row ping-pong `FixedRing(2)` carrier (`W6`).
+/// - [#scalarRing1D]: Zero-allocation `K`-register scalar ring (`Wave O22A`).
+type DenseFamilyPlan = #flat1D(DenseAxisPlan)
+    | #flat2D(DenseAxisPlan, DenseAxisPlan, int)
+    | #ring2(
+        DenseAxisPlan,
+        DenseAxisPlan,
+        SymId,
+        Span,
+        SymId,
+        Span,
+        [Ring2Row0Boundary],
+        [Ring2ColBoundary],
+        bool,
+        int,
+    )
+    | #scalarRing1D(ScalarRing1DPlan);
+
+/// Attempts to plan dense flat-array (`W5`) or `FixedRing(2)` (`W6`) lowering for a non-escaping 1D or 2D
+/// block-local `IndexedDef`.
+plan_dense_family(
+    ctx: ZirLowerer,
+    block_expr: ExprId,
+    def_id: DefId,
+    name: SymId,
+    keys: [IndexKey],
+    value: ExprId,
+    boundaries: [BoundaryItem],
+    span: Span,
+) -> DenseFamilyPlan | #none = if keys.len == 1 {
+    plan_dense_1d_or_2d(ctx, block_expr, def_id, name, keys[0], #none, value, boundaries, span)
+} else if keys.len == 2 {
+    plan_dense_1d_or_2d(ctx, block_expr, def_id, name, keys[0], keys[1], value, boundaries, span)
+} else { #none };
+
+/// Shared 1D/2D dense family planner after static key arity validation.
+local plan_dense_1d_or_2d(
+    ctx: ZirLowerer,
+    block_expr: ExprId,
+    def_id: DefId,
+    name: SymId,
+    key0: IndexKey,
+    key1_opt: IndexKey | #none,
+    value: ExprId,
+    boundaries: [BoundaryItem],
+    span: Span,
+) -> DenseFamilyPlan | #none {
+    dims = match key1_opt { #none -> 1, _ -> 2 };
+    match scan_block_family_reads(ctx, block_expr, def_id, name, dims) {
+        #none -> #none,
+        post_reads -> if !all_expr_refs_full_index(ctx, def_id, name, dims, value)
+            || !all_boundaries_full_index(ctx, def_id, name, dims, boundaries) { #none } else {
+            match extract_axis_plan(ctx, key0, boundaries, 0) {
+                #none -> #none,
+                (axis0, i_sym, i_span) -> match key1_opt {
+                    #none -> #flat1D(axis0),
+                    key1 -> plan_dense_2d_family(
+                        ctx,
+                        def_id,
+                        name,
+                        key1,
+                        value,
+                        boundaries,
+                        span,
+                        axis0,
+                        i_sym,
+                        i_span,
+                        post_reads,
+                    ),
+                },
+            }
+        },
+    }
+}
+
+/// Extracts a bounded [DenseAxisPlan] and binder `(sym, span)` for axis [ax] across main key and boundaries.
+extract_axis_plan(ctx: ZirLowerer, main_key: IndexKey, boundaries: [BoundaryItem], ax: int) -> (
+    DenseAxisPlan,
+    SymId,
+    Span,
+)
+    | #none = match extract_axis_raw(ctx, main_key, boundaries, ax) {
+    #none -> #none,
+    (lo, main_lo, hi_spec, hi_expr, hi_below, hi_max, name, span) -> (
+        DenseAxisPlan(lo:, main_lo:, hi_spec:, hi_expr:, hi_below:, hi_max:),
+        name,
+        span,
+    ),
+};
+
+/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant `lo`.
+parse_closed_range(ast: AstArena, interner: StringInterner, iter: ExprId) -> (int, ExprId, bool)
+    | #none = parse_closed_range_impl(ast, interner, iter);
+
+/// Extracts a loop-invariant `(HiSpec, hi_max)` upper bound from [expr] (adjusted by `-1` when [below]).
+extract_hi_spec(
+    ast: AstArena,
+    resolved: ResolvedUnit,
+    interner: StringInterner,
+    typed: TypedUnit,
+    expr: ExprId,
+    below: bool,
+) -> (HiSpec, int) | #none = extract_hi_spec_impl(ast, resolved, interner, typed, expr, below);
+
+/// Returns `true` when upper bound [a] is statically guaranteed `<= [b]`.
+hi_le_spec(a: HiSpec, b: HiSpec) -> bool = hi_le_spec_impl(a, b);
+
+/// Returns `true` when [spec] is statically proven `>= `lo`` using [typed]'s integer bounds.
+hi_proven_ge(typed: TypedUnit, spec: HiSpec, lo: int) -> bool = hi_proven_ge_impl(typed, spec, lo);
+
+/// Selects between `#ring2` and `#flat2D` storage for a bounded 2D family given [outer_max_lag] and
+/// post-construction read locality flags (`W6`).
+select_2d_dense_plan(
+    axis0: DenseAxisPlan,
+    axis1: DenseAxisPlan,
+    i_sym: SymId,
+    i_span: Span,
+    j_sym: SymId,
+    j_span: Span,
+    row0_bounds: [Ring2Row0Boundary],
+    col_bounds: [Ring2ColBoundary],
+    outer_max_lag: int,
+    reads_only_last_row: bool,
+    reads_only_last_row_or_col: bool,
+) -> DenseFamilyPlan = if outer_max_lag <= 1 && reads_only_last_row {
+    #ring2(axis0, axis1, i_sym, i_span, j_sym, j_span, row0_bounds, col_bounds, false, outer_max_lag)
+} else if outer_max_lag <= 1 && reads_only_last_row_or_col {
+    #ring2(axis0, axis1, i_sym, i_span, j_sym, j_span, row0_bounds, col_bounds, true, outer_max_lag)
+} else { #flat2D(axis0, axis1, outer_max_lag) };
+
+/// Returns the static maximum flattened cell count for a 2D [axis0] x [axis1] dense table.
+dense_2d_total_max(axis0: DenseAxisPlan, axis1: DenseAxisPlan) -> OptDenseMax {
+    r = axis0.hi_max - axis0.lo + 1;
+    c = axis1.hi_max - axis1.lo + 1;
+    if r <= 0 || c <= 0 || r > C[#i64MaxSafe] / c then #noBound else #maxBound(r * c)
+}
+
+/// Returns `true` iff every constant boundary index up to [max_const_boundary] is guaranteed `<= [min_hi]`.
+axis_boundaries_fit_min_hi(lo: int, max_const_boundary: int, min_hi: int) -> bool = min_hi
+    >= (if max_const_boundary > lo then max_const_boundary else lo);
+
+/// Plans a 2D dense family, choosing `#ring2` when lag-1 retention applies or `#flat2D` otherwise.
+local plan_dense_2d_family(
+    ctx: ZirLowerer,
+    def_id: DefId,
+    name: SymId,
+    key1: IndexKey,
+    value: ExprId,
+    boundaries: [BoundaryItem],
+    span: Span,
+    axis0: DenseAxisPlan,
+    i_sym: SymId,
+    i_span: Span,
+    post_reads: [[ExprId]],
+) -> DenseFamilyPlan | #none = match extract_axis_plan(ctx, key1, boundaries, 1) {
+    #none -> #none,
+    (axis1, j_sym, j_span) -> try_plan_ring2(
+        ctx,
+        def_id,
+        name,
+        value,
+        boundaries,
+        axis0,
+        i_sym,
+        i_span,
+        axis1,
+        j_sym,
+        j_span,
+        post_reads,
+    )
+        else #none -> {
+            outer_max_lag = compute_outer_lag(ctx, def_id, i_sym, value) else #none -> @sentinel 1;
+            _ = span;
+            #flat2D(axis0, axis1, outer_max_lag)
+        },
+};
+
+/// Verifies every boundary RHS only references [def_id] via full [dims]-indexed reads.
+local all_boundaries_full_index(
+    ctx: ZirLowerer,
+    def_id: DefId,
+    name: SymId,
+    dims: int,
+    boundaries: [BoundaryItem],
+) -> bool = loop i {
+    initial .ok = true;
+    while i < boundaries.len && ok;
+    ok' = all_expr_refs_full_index(ctx, def_id, name, dims, boundaries[i].value);
+}.ok;
+
+/// Attempts to select `FixedRing(2)` two-row ping-pong storage (`W6`) for a bounded 2D family.
+local try_plan_ring2(
+    ctx: ZirLowerer,
+    def_id: DefId,
+    name: SymId,
+    value: ExprId,
+    boundaries: [BoundaryItem],
+    axis0: DenseAxisPlan,
+    i_sym: SymId,
+    i_span: Span,
+    axis1: DenseAxisPlan,
+    j_sym: SymId,
+    j_span: Span,
+    post_reads: [[ExprId]],
+) -> DenseFamilyPlan | #none = match derive_indexed_axis_schedule(
+    ctx.ast,
+    ctx.interner,
+    name,
+    [i_sym, j_sym],
+    value,
+) {
+    #none -> #none,
+    sched -> if !is_ascending_row_major_2d(sched) || axis0.main_lo != axis0.lo + 1 { #none } else {
+        match check_ring2_self_reads(ctx, def_id, i_sym, j_sym, axis1.main_lo, value) {
+            #none -> #none,
+            outer_max_lag -> match classify_ring2_boundaries(ctx, def_id, boundaries, axis0, axis1) {
+                #none -> #none,
+                (row0_bounds, col_bounds) -> {
+                    all_last_row = all_reads_match_row_hi(ctx, post_reads, axis0.hi_spec);
+                    all_last_row_or_col = all_reads_match_row_or_col_hi(
+                        ctx,
+                        post_reads,
+                        axis0.hi_spec,
+                        axis1.hi_spec,
+                    );
+                    match infer_2d_family_retention(outer_max_lag, all_last_row, all_last_row_or_col) {
+                        #fixedRing2(needs_last_col) -> #ring2(
+                            axis0,
+                            axis1,
+                            i_sym,
+                            i_span,
+                            j_sym,
+                            j_span,
+                            row0_bounds,
+                            col_bounds,
+                            needs_last_col,
+                            outer_max_lag,
+                        ),
+                        #fullGrid -> #none,
+                    }
+                },
+            },
+        }
+    },
+};
+
+/// Unwraps a pre-validated constant boundary index (guaranteed present by `scan_axis_boundaries`).
+local validated_boundary_const(ctx: ZirLowerer, expr: ExprId, fallback: int) -> int = extract_const_i64(
+    ctx.ast,
+    ctx.interner,
+    expr,
+)
+    else #none -> @sentinel fallback;
+
+/// Classifies 2D boundary clauses into row-0 and per-row fixed-column clauses for `FixedRing(2)`.
+local classify_ring2_boundaries(
+    ctx: ZirLowerer,
+    def_id: DefId,
+    boundaries: [BoundaryItem],
+    axis0: DenseAxisPlan,
+    axis1: DenseAxisPlan,
+) -> ([Ring2Row0Boundary], [Ring2ColBoundary]) | #none {
+    st = loop i {
+        initial .ok = true;
+        initial .row0: [Ring2Row0Boundary] = [];
+        initial .cols: [Ring2ColBoundary] = [];
+        initial .covered: Set(int) = Set();
+        while i < boundaries.len && ok;
+        b = boundaries[i];
+        if b.keys.len != 2 || expr_mentions_def(ctx, def_id, b.value) {
+            ok' = false;
+        } else {
+            k0 = b.keys[0];
+            k1 = b.keys[1];
+            match (k0, k1) {
+                (#expr(r_e), col_key) -> if validated_boundary_const(ctx, r_e.expr, axis0.lo - 1)
+                    == axis0.lo {
+                    row0*.push(Ring2Row0Boundary(col_key:, value: b.value, span: b.span));
+                } else {
+                    ok' = false;
+                },
+                (#bound(rb), #expr(c_e)) -> match classify_one_col_boundary(
+                    ctx,
+                    rb,
+                    c_e.expr,
+                    b,
+                    axis0,
+                    axis1,
+                ) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    cb -> {
+                        covered*.insert(cb.col_const);
+                        cols*.push(cb);
+                    },
+                },
+                _ -> {
+                    ok' = false;
+                },
+            };
+        };
+    };
+    need_cols = axis1.main_lo - axis1.lo;
+    if !st.ok || need_cols > C[#maxRing2ColBoundaries] { #none } else {
+        all_cov = loop {
+            initial .cur = axis1.lo;
+            initial .good = true;
+            while cur < axis1.main_lo && good;
+            good' = st.covered.contains(cur);
+            cur' = cur + 1;
+        }.good;
+        if all_cov then (st.row0, st.cols) else #none
+    }
+}
+
+/// Validates and constructs one [Ring2ColBoundary] clause (`d[i in main_lo..=hi0][c] = expr`).
+local classify_one_col_boundary(
+    ctx: ZirLowerer,
+    rb: IndexKeyBound,
+    c_expr: ExprId,
+    b: BoundaryItem,
+    axis0: DenseAxisPlan,
+    axis1: DenseAxisPlan,
+) -> Ring2ColBoundary | #none {
+    c_const = validated_boundary_const(ctx, c_expr, axis1.main_lo);
+    match parse_bound_range_spec(ctx, rb.iter) {
+        #none -> #none,
+        (b_lo, b_hi, _, _, _) -> if b_lo != axis0.main_lo
+            || !hi_spec_eq(b_hi, axis0.hi_spec)
+            || c_const >= axis1.main_lo { #none } else {
+            Ring2ColBoundary(
+                row_sym: rb.name,
+                row_span: rb.span,
+                col_const: c_const,
+                value: b.value,
+                span: b.span,
+            )
+        },
+    }
+}

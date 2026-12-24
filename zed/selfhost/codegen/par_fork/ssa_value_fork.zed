@@ -1,0 +1,379 @@
+//! Shard-3 structured SSA IR (`IrModule` / `IrFunc`) lowering for typed value-returning `par [...]` and
+//! chunked `par_map(xs, f)` over `HeartbeatScheduler` (`zed_rt_par_fork_all`).
+//!
+//! ## Invariants
+//! - Every RC-bearing shared input (`xs` and heap captures) is atomically promoted via
+//!   `zed_rt_promote_rc_atomic` prior to `zed_rt_par_fork_all`.
+//! - Output word slots `out_slot[0..k]` are pre-initialized to `Word::unit()` before fork and gathered in
+//!   strictly ascending slot index order `0..<k`, preserving `output[i] == f(xs[i])` regardless of worker
+//!   completion order.
+//! - `@cryptosafe`, effectful/port-using, serial-policy, fueled, or trivial (`< 2`) sites decline parallel
+//!   execution fail-closed with zero worker thunks and zero `zed_rt_par_fork_all` calls.
+
+import codegen.par_fork.par_map_lower.{
+    ParMapChunkSpan,
+    ParMapClifSpec,
+    ValueParClifSpec,
+    par_map_chunk_symbol,
+    par_map_spec_admits_parallel,
+    value_par_lane_symbol,
+    value_par_spec_admits_parallel,
+};
+import codegen.par_fork.ssa_value_helpers.{
+    alloc_zero_out_slot_ir,
+    declare_par_fork_rt_symbols,
+    define_worker_thunk_ir,
+    emit_par_map_seq_ir,
+    emit_value_par_seq_ir,
+    pack_and_promote_env_ir,
+    pack_lane_thunks_ir,
+};
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    IrModule,
+    box_to_word_ir,
+    ir_append_block_param,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_emit_inst,
+    ir_seal_block,
+    ir_switch_to_block,
+    unbox_from_word_ir,
+};
+import codegen.strategy.target_spec.{ParLowering};
+import rt.word_atoms.{tag_unit};
+
+/// Result of lowering a typed value-returning `par [e0, e1, ...]` node into `IrModule` / `IrFunc`.
+struct SsaValueParResult {
+    module: IrModule,
+    func: IrFunc,
+    outputs: [SsaVal],
+    gathered: SsaVal,
+    lane_thunk_ids: [int],
+    lowered_parallel: bool,
+}
+
+/// Result of lowering a typed `par_map(xs, f)` operation into `IrModule` / `IrFunc`.
+struct SsaParMapResult {
+    module: IrModule,
+    func: IrFunc,
+    result: SsaVal,
+    chunk_thunk_ids: [int],
+    lowered_parallel: bool,
+}
+
+/// Emits parallel `zed_rt_par_fork_all` dispatch, failure check, and deterministic ascending lane gather.
+local emit_value_par_parallel_ir(
+    f: IrFunc,
+    spec: ValueParClifSpec,
+    syms: [Utf8String],
+    ctx_reg: int,
+    atoms_reg: int,
+    env_vals: [SsaVal],
+    out_reprs: [ValRepr],
+) -> (IrFunc, [SsaVal], SsaVal) {
+    ctor = match spec.container {
+        #tupleOut -> "zed_jit_tuple_new_owned",
+        #arrayOut(_) -> "zed_jit_array_new_owned",
+    };
+    k = syms.len;
+    (f1, env_ptr, env_len) = pack_and_promote_env_ir(f, ctx_reg, env_vals, spec.env_needs_rc);
+    (f2, lanes_ptr, lane_cnt) = pack_lane_thunks_ir(f1, syms);
+    (f3, _out_slot, out_ptr) = alloc_zero_out_slot_ir(f2, k);
+    (f4, st_rs) = ir_emit_inst(
+        f3,
+        "call",
+        #i64,
+        [ctx_reg, lanes_ptr, lane_cnt, env_ptr, env_len, out_ptr],
+        0,
+        "zed_rt_par_fork_all",
+        2,
+    );
+    st = st_rs[0] else #outOfBounds -> @sentinel 0;
+    sp = st_rs[1] else #outOfBounds -> @sentinel 0;
+    (f5, is_err) = ir_emit1(f4, "icmp_imm", #i8, [st], tag_unit(), "ne");
+    (f6, err_b) = ir_create_block(f5);
+    (f7, ok_b) = ir_create_block(f6);
+    (f8, mrg_b) = ir_create_block(f7);
+    (f9, mt) = ir_append_block_param(f8, mrg_b, #i64);
+    (f10, mp) = ir_append_block_param(f9, mrg_b, #i64);
+    f11 = ir_emit0(f10, "brif", #i8, [is_err, err_b, ok_b], 0, "");
+    f12 = ir_seal_block(ir_switch_to_block(f11, err_b), err_b);
+    f13 = ir_emit0(f12, "jump", #i64, [mrg_b, st, sp], 0, "");
+    f14 = ir_seal_block(ir_switch_to_block(f13, ok_b), ok_b);
+    loaded = loop i {
+        initial .cur = f14;
+        initial .outs: [SsaVal] = [];
+        while i < k;
+        (fa, wt) = ir_emit1(cur, "load", #i64, [out_ptr], i * 16, "out_tag");
+        (fb, wp) = ir_emit1(fa, "load", #i64, [out_ptr], i * 16 + 8, "out_pay");
+        rp = out_reprs[i] else #outOfBounds -> @sentinel #boxedWord;
+        (fc, sv) = unbox_from_word_ir(fb, wt, wp, rp);
+        cur' = fc;
+        outs*.push(sv);
+    };
+    (f15, gr) = ir_emit_inst(loaded.cur, "call", #i64, [ctx_reg, atoms_reg, out_ptr, lane_cnt], 0, ctor, 2);
+    gt = gr[0] else #outOfBounds -> @sentinel 0;
+    gp = gr[1] else #outOfBounds -> @sentinel 0;
+    f16 = ir_emit0(f15, "jump", #i64, [mrg_b, gt, gp], 0, "");
+    f17 = ir_seal_block(ir_switch_to_block(f16, mrg_b), mrg_b);
+    (f17, loaded.outs, #wordReg(mt, mp))
+}
+
+/// Emits a `#guarded` diamond branching between parallel and sequential `par [e0, e1, ...]` paths.
+local emit_value_par_guarded_ir(
+    m: IrModule,
+    f: IrFunc,
+    spec: ValueParClifSpec,
+    syms: [Utf8String],
+    ids: [int],
+    ctx_reg: int,
+    atoms_reg: int,
+    guard_reg: int,
+    env_vals: [SsaVal],
+    out_reprs: [ValRepr],
+) -> SsaValueParResult {
+    (f1, par_b) = ir_create_block(f);
+    (f2, seq_b) = ir_create_block(f1);
+    (f3, join_b) = ir_create_block(f2);
+    (f4, jt) = ir_append_block_param(f3, join_b, #i64);
+    (f5, jp) = ir_append_block_param(f4, join_b, #i64);
+    (f6, g_ok) = ir_emit1(f5, "icmp_imm", #i8, [guard_reg], 0, "ne");
+    f7 = ir_emit0(f6, "brif", #i8, [g_ok, par_b, seq_b], 0, "");
+    f8 = ir_seal_block(ir_switch_to_block(f7, par_b), par_b);
+    (f9, outs, par_g) = emit_value_par_parallel_ir(f8, spec, syms, ctx_reg, atoms_reg, env_vals, out_reprs);
+    (f10, pw) = box_to_word_ir(f9, par_g);
+    (pt, pp) = pw;
+    f11 = ir_emit0(f10, "jump", #i64, [join_b, pt, pp], 0, "");
+    f12 = ir_seal_block(ir_switch_to_block(f11, seq_b), seq_b);
+    (f13, _souts, seq_g) = emit_value_par_seq_ir(f12, spec, ctx_reg, atoms_reg, env_vals, out_reprs);
+    (f14, qw) = box_to_word_ir(f13, seq_g);
+    (qt, qp) = qw;
+    f15 = ir_emit0(f14, "jump", #i64, [join_b, qt, qp], 0, "");
+    f16 = ir_seal_block(ir_switch_to_block(f15, join_b), join_b);
+    SsaValueParResult(
+        module: m,
+        func: f16,
+        outputs: outs,
+        gathered: #wordReg(jt, jp),
+        lane_thunk_ids: ids,
+        lowered_parallel: true,
+    )
+}
+
+/// Lowers typed value-returning `par [e0, e1, ...]` into Shard-3 SSA IR over `zed_rt_par_fork_all`.
+emit_ssa_value_par_fork(
+    m: IrModule,
+    f: IrFunc,
+    spec: ValueParClifSpec,
+    ctx_reg: int,
+    atoms_reg: int,
+    guard_reg: int,
+    env_vals: [SsaVal],
+    out_reprs: [ValRepr],
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> SsaValueParResult {
+    if !value_par_spec_admits_parallel(spec, policy, has_active_fuel) {
+        (f_seq, outs, gathered) = emit_value_par_seq_ir(f, spec, ctx_reg, atoms_reg, env_vals, out_reprs);
+        SsaValueParResult(
+            module: m,
+            func: f_seq,
+            outputs: outs,
+            gathered:,
+            lane_thunk_ids: [],
+            lowered_parallel: false,
+        )
+    } else {
+        (m1, _rt) = declare_par_fork_rt_symbols(m);
+        th = loop i {
+            initial .mc = m1;
+            initial .syms: [Utf8String] = [];
+            initial .ids: [int] = [];
+            while i < spec.branches.len;
+            sym = value_par_lane_symbol(spec.node, i);
+            (mc2, id) = define_worker_thunk_ir(mc, sym, "zed_par_val_lane_body", i, spec.branches[i], 0);
+            mc' = mc2;
+            syms*.push(sym);
+            ids*.push(id);
+        };
+        if spec.fork_mode == #always {
+            (f_par, outs, gathered) = emit_value_par_parallel_ir(
+                f,
+                spec,
+                th.syms,
+                ctx_reg,
+                atoms_reg,
+                env_vals,
+                out_reprs,
+            );
+            SsaValueParResult(
+                module: th.mc,
+                func: f_par,
+                outputs: outs,
+                gathered:,
+                lane_thunk_ids: th.ids,
+                lowered_parallel: true,
+            )
+        } else {
+            emit_value_par_guarded_ir(
+                th.mc,
+                f,
+                spec,
+                th.syms,
+                th.ids,
+                ctx_reg,
+                atoms_reg,
+                guard_reg,
+                env_vals,
+                out_reprs,
+            )
+        }
+    }
+}
+
+/// Emits parallel chunk dispatch over `zed_rt_par_fork_all` and strictly ordered `0..<k` chunk gather.
+local emit_par_map_parallel_ir(
+    f: IrFunc,
+    spec: ParMapClifSpec,
+    syms: [Utf8String],
+    ctx_reg: int,
+    atoms_reg: int,
+    xs_val: SsaVal,
+    env_vals: [SsaVal],
+) -> (IrFunc, SsaVal) {
+    k = syms.len;
+    all_env = [xs_val].concat(env_vals);
+    all_rc = [true].concat(spec.env_needs_rc);
+    (f1, env_ptr, env_len) = pack_and_promote_env_ir(f, ctx_reg, all_env, all_rc);
+    (f2, lanes_ptr, lane_cnt) = pack_lane_thunks_ir(f1, syms);
+    (f3, _out_slot, out_ptr) = alloc_zero_out_slot_ir(f2, k);
+    (f4, st_rs) = ir_emit_inst(
+        f3,
+        "call",
+        #i64,
+        [ctx_reg, lanes_ptr, lane_cnt, env_ptr, env_len, out_ptr],
+        0,
+        "zed_rt_par_fork_all",
+        2,
+    );
+    st = st_rs[0] else #outOfBounds -> @sentinel 0;
+    sp = st_rs[1] else #outOfBounds -> @sentinel 0;
+    (f5, is_err) = ir_emit1(f4, "icmp_imm", #i8, [st], tag_unit(), "ne");
+    (f6, err_b) = ir_create_block(f5);
+    (f7, ok_b) = ir_create_block(f6);
+    (f8, mrg_b) = ir_create_block(f7);
+    (f9, mt) = ir_append_block_param(f8, mrg_b, #i64);
+    (f10, mp) = ir_append_block_param(f9, mrg_b, #i64);
+    f11 = ir_emit0(f10, "brif", #i8, [is_err, err_b, ok_b], 0, "");
+    f12 = ir_seal_block(ir_switch_to_block(f11, err_b), err_b);
+    f13 = ir_emit0(f12, "jump", #i64, [mrg_b, st, sp], 0, "");
+    f14 = ir_seal_block(ir_switch_to_block(f13, ok_b), ok_b);
+    gathered = loop ci {
+        initial .cur = f14;
+        initial .acc_t = 0;
+        initial .acc_p = 0;
+        while ci < k;
+        (fa, ct) = ir_emit1(cur, "load", #i64, [out_ptr], ci * 16, "chunk_tag");
+        (fb, cp) = ir_emit1(fa, "load", #i64, [out_ptr], ci * 16 + 8, "chunk_pay");
+        if ci == 0 {
+            cur' = fb;
+            acc_t' = ct;
+            acc_p' = cp;
+        } else {
+            (fc, cr) = ir_emit_inst(
+                fb,
+                "call",
+                #i64,
+                [ctx_reg, atoms_reg, acc_t, acc_p, ct, cp],
+                ci,
+                "zed_jit_array_concat_owned",
+                2,
+            );
+            cur' = fc;
+            acc_t' = cr[0] else #outOfBounds -> @sentinel 0;
+            acc_p' = cr[1] else #outOfBounds -> @sentinel 0;
+        };
+    };
+    f15 = ir_emit0(gathered.cur, "jump", #i64, [mrg_b, gathered.acc_t, gathered.acc_p], 0, "");
+    f16 = ir_seal_block(ir_switch_to_block(f15, mrg_b), mrg_b);
+    (f16, #wordReg(mt, mp))
+}
+
+/// Lowers typed `par_map(xs, f)` into Shard-3 SSA IR over `zed_rt_par_fork_all` with fail-closed guards.
+emit_ssa_par_map(
+    m: IrModule,
+    f: IrFunc,
+    spec: ParMapClifSpec,
+    ctx_reg: int,
+    atoms_reg: int,
+    xs_val: SsaVal,
+    xs_len_reg: int,
+    env_vals: [SsaVal],
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> SsaParMapResult {
+    if !par_map_spec_admits_parallel(spec, policy, has_active_fuel) {
+        (f_seq, res) = emit_par_map_seq_ir(f, spec, ctx_reg, atoms_reg, xs_val, xs_len_reg);
+        SsaParMapResult(module: m, func: f_seq, result: res, chunk_thunk_ids: [], lowered_parallel: false)
+    } else {
+        (m1, _rt) = declare_par_fork_rt_symbols(m);
+        th = loop ci {
+            initial .mc = m1;
+            initial .syms: [Utf8String] = [];
+            initial .ids: [int] = [];
+            while ci < spec.chunks.len;
+            ch: ParMapChunkSpan = spec.chunks[ci];
+            sym = par_map_chunk_symbol(spec.node, ch.chunk_idx);
+            (mc2, id) = define_worker_thunk_ir(
+                mc,
+                sym,
+                "zed_par_map_chunk_body",
+                ch.chunk_idx,
+                ch.start,
+                ch.end,
+            );
+            mc' = mc2;
+            syms*.push(sym);
+            ids*.push(id);
+        };
+        if spec.fork_mode == #always {
+            (f_par, res) = emit_par_map_parallel_ir(f, spec, th.syms, ctx_reg, atoms_reg, xs_val, env_vals);
+            SsaParMapResult(
+                module: th.mc,
+                func: f_par,
+                result: res,
+                chunk_thunk_ids: th.ids,
+                lowered_parallel: true,
+            )
+        } else {
+            (f1, par_b) = ir_create_block(f);
+            (f2, seq_b) = ir_create_block(f1);
+            (f3, join_b) = ir_create_block(f2);
+            (f4, jt) = ir_append_block_param(f3, join_b, #i64);
+            (f5, jp) = ir_append_block_param(f4, join_b, #i64);
+            (f6, can_par) = ir_emit1(f5, "icmp_imm", #i8, [xs_len_reg], spec.min_par_elems, "sge");
+            f7 = ir_emit0(f6, "brif", #i8, [can_par, par_b, seq_b], 0, "");
+            f8 = ir_seal_block(ir_switch_to_block(f7, par_b), par_b);
+            (f9, par_res) = emit_par_map_parallel_ir(f8, spec, th.syms, ctx_reg, atoms_reg, xs_val, env_vals);
+            (f10, pw) = box_to_word_ir(f9, par_res);
+            (pt, pp) = pw;
+            f11 = ir_emit0(f10, "jump", #i64, [join_b, pt, pp], 0, "");
+            f12 = ir_seal_block(ir_switch_to_block(f11, seq_b), seq_b);
+            (f13, seq_res) = emit_par_map_seq_ir(f12, spec, ctx_reg, atoms_reg, xs_val, xs_len_reg);
+            (f14, qw) = box_to_word_ir(f13, seq_res);
+            (qt, qp) = qw;
+            f15 = ir_emit0(f14, "jump", #i64, [join_b, qt, qp], 0, "");
+            f16 = ir_seal_block(ir_switch_to_block(f15, join_b), join_b);
+            SsaParMapResult(
+                module: th.mc,
+                func: f16,
+                result: #wordReg(jt, jp),
+                chunk_thunk_ids: th.ids,
+                lowered_parallel: true,
+            )
+        }
+    }
+}

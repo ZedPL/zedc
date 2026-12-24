@@ -1,0 +1,438 @@
+//! Recursive multi-variable `CondTree` expression, block, statement, and `match` lowering backing
+//! `check.elab.kernel_bridge_flow.gen_loop_tree_batch`.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree_batch.rs
+
+import intern.interner.{SymId};
+import kernel.value_types.{TermId};
+import span.types.{Span};
+import syntax.ast.{arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.dot_assign.{DotBindMeta};
+import syntax.ast.expr_ops.{MatchArm};
+import syntax.ast.ids.{ExprId, StmtId};
+import check.elab.{unwrap_annotated};
+import check.elab.block_elab.destruct.{LoopBindProj, loop_bind_proj, stmt_bind_parts, stmt_expr_part};
+import check.elab.kernel_bridge_flow.gen_loop.{kint, klet, kprim, kvar};
+import check.elab.kernel_bridge_flow.gen_loop_tree.{
+    bind_local_targets,
+    enter_klocal_fn_scope,
+    finish_klocal_fn,
+    project_kernel_loop_val,
+    unwrap_annotated_expr,
+    wrap_ktree_bound_targets,
+};
+import check.elab.kernel_bridge_pat.{bind_kpat_syms, build_guarded_kmatch};
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym, krollback_scope};
+import check.elab.lower_gen_branch.deps.{TreeDepCache, tree_dep_block_plan, tree_dep_is_active};
+import check.elab.lower_gen_branch.deps_active.{DepQuery};
+import check.elab.lower_mut_method.{mut_call_target_slot};
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+/// Target metadata for one carried generation variable in a batched `CondTree` lowering.
+struct KBatchPrimedTarget { base_sym: SymId, primed_sym: SymId | #none }
+
+/// Callbacks bridging `KernelLowerer` expression and mutating-method lowering without import cycles.
+struct KBatchCallbacks {
+    lower_expr: (KernelLowerer, ExprId) -> (KernelLowerer, TermId),
+    lower_mut_update: (KernelLowerer, ExprId, Span) -> (KernelLowerer, TermId),
+}
+
+/// Read-only environment threaded across recursive batched `CondTree` lowering calls.
+struct KBatchEnv {
+    targets: [KBatchPrimedTarget],
+    query: DepQuery,
+    bases: [SymId],
+    break_levels: Map(StmtId, int),
+    cbs: KBatchCallbacks,
+}
+
+/// Deferred operation collected while walking one batched conditional-tree block (`BatchOp`).
+local type BatchOp = #setSlot(int, TermId, Span)
+    | #setAll(TermId, Span)
+    | #bindTargets([SymId | #none], TermId, Span);
+
+/// Invokes `cbs.lower_expr(ctx, eid)` without triggering UFCS method dispatch.
+call_kbatch_lower_expr(cbs: KBatchCallbacks, ctx: KernelLowerer, eid: ExprId) -> (KernelLowerer, TermId) {
+    f = cbs.lower_expr;
+    f(ctx, eid)
+}
+
+/// Invokes `cbs.lower_mut_update(ctx, eid, span)` without triggering UFCS method dispatch.
+call_kbatch_mut_update(cbs: KBatchCallbacks, ctx: KernelLowerer, eid: ExprId, span: Span) -> (
+    KernelLowerer,
+    TermId,
+) {
+    f = cbs.lower_mut_update;
+    f(ctx, eid, span)
+}
+
+/// Safely reads `xs[idx]`, defaulting to `false` when out of bounds.
+local bool_at(xs: [bool], idx: int) -> bool = match xs[idx] { #outOfBounds -> @sentinel false, b -> b };
+
+/// Constructs a [KBatchEnv] from [targets], [break_levels], and [cbs].
+make_kbatch_env(
+    targets: [KBatchPrimedTarget],
+    break_levels: Map(StmtId, int),
+    cbs: KBatchCallbacks,
+) -> KBatchEnv {
+    st = loop i {
+        initial .psyms: Set(int) = Set();
+        initial .bases: [SymId] = [];
+        while i < targets.len;
+        t = targets[i];
+        bases*.push(t.base_sym);
+        psyms' = match t.primed_sym { #none -> psyms, ps -> psyms.insert(ps.raw) };
+    };
+    query = DepQuery(is_break_mode: false, target_level: #none, primed_syms: st.psyms);
+    KBatchEnv(targets:, query:, bases: st.bases, break_levels:, cbs:)
+}
+
+/// Allocates `#tuple(items)` at [span].
+local pack_tuple(ctx: KernelLowerer, items: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+    ctx,
+    #tuple(items),
+    span,
+);
+
+/// Maps each symbol in [syms] to a `#var(sym)` term at [span].
+local cur_var_terms(ctx: KernelLowerer, syms: [SymId], span: Span) -> (KernelLowerer, [TermId]) {
+    st = loop i {
+        initial .c = ctx;
+        initial .out: [TermId] = [];
+        while i < syms.len;
+        (c1, tv) = kvar(c, syms[i], span);
+        c' = c1;
+        out*.push(tv);
+    };
+    (st.c, st.out)
+}
+
+/// Recursively lowers a conditional/block/match/`#mutMethodCall` expression [eid_in] for all batched targets,
+/// producing a single `k`-tuple term whose `i`-th element is the updated value of slot `i`.
+///
+/// Mirrors `gen_loop_tree_batch.rs::lower_ktree_batch_expr`.
+lower_ktree_batch_expr(
+    ctx: KernelLowerer,
+    eid_in: ExprId,
+    env: KBatchEnv,
+    carries: [TermId],
+    dep_cache: TreeDepCache,
+    span: Span,
+) -> (KernelLowerer, TreeDepCache, TermId) {
+    eid = unwrap_annotated_expr(ctx.ast, eid_in);
+    (dc1, is_act) = tree_dep_is_active(dep_cache, ctx.ast, env.query, env.break_levels, eid);
+    if !is_act {
+        (c1, tp) = pack_tuple(ctx, carries, span);
+        return (c1, dc1, tp);
+    };
+    espan = arena_expr_span(ctx.ast, eid) else #none -> @sentinel span;
+    match arena_expr(ctx.ast, eid) {
+        #block(eb) -> lower_ktree_batch_block(ctx, eid, eb.stmts, eb.tail, env, carries, dc1, espan),
+        #if(ei) -> {
+            (c1, cond_t) = call_kbatch_lower_expr(env.cbs, ctx, ei.cond);
+            (c2, dc2, then_t) = lower_ktree_batch_expr(c1, ei.then_branch, env, carries, dc1, espan);
+            (c3, dc3, else_t) = match ei.else_branch {
+                #none -> {
+                    (cn, tp) = pack_tuple(c2, carries, espan);
+                    (cn, dc2, tp)
+                },
+                eb -> lower_ktree_batch_expr(c2, eb, env, carries, dc2, espan),
+            };
+            (c4, if_t) = kalloc(c3, #ifExpr(cond_t, then_t, else_t), espan);
+            (c4, dc3, if_t)
+        },
+        #match(em) -> lower_ktree_batch_match(ctx, em.scrutinee, em.arms, env, carries, dc1, espan),
+        #mutMethodCall(_) -> match mut_call_target_slot(ctx.ast, env.bases, eid) {
+            #none -> {
+                (c1, tp) = pack_tuple(ctx, carries, espan);
+                (c1, dc1, tp)
+            },
+            slot -> if slot >= 0 && slot < carries.len {
+                (c1, upd_t) = call_kbatch_mut_update(env.cbs, ctx, eid, espan);
+                (c2, tp) = pack_tuple(c1, carries.set(slot, upd_t), espan);
+                (c2, dc1, tp)
+            } else {
+                (c1, tp) = pack_tuple(ctx, carries, espan);
+                (c1, dc1, tp)
+            },
+        },
+        _ -> {
+            (c1, tp) = pack_tuple(ctx, carries, espan);
+            (c1, dc1, tp)
+        },
+    }
+}
+
+/// Lowers one block inside a batched `CondTree`, skipping statements not needed by `BlockDepPlan`.
+local lower_ktree_batch_block(
+    ctx: KernelLowerer,
+    block_eid: ExprId,
+    stmts: [StmtId],
+    tail: ExprId | #none,
+    env: KBatchEnv,
+    carries: [TermId],
+    dep_cache: TreeDepCache,
+    span: Span,
+) -> (KernelLowerer, TreeDepCache, TermId) {
+    (dc1, bplan) = tree_dep_block_plan(dep_cache, ctx.ast, env.query, env.break_levels, block_eid);
+    mark = ctx.sym_undo.len;
+    cs_st = loop i {
+        initial .c = ctx;
+        initial .syms: [SymId] = [];
+        initial .pairs: [(SymId, TermId)] = [];
+        while i < carries.len;
+        (c1, s) = kfresh_sym(c);
+        c' = c1;
+        syms*.push(s);
+        pairs*.push((s, carries[i]));
+    };
+    st_stmts = loop idx {
+        initial .c = cs_st.c;
+        initial .dc = dc1;
+        initial .ops: [BatchOp] = [];
+        while idx < stmts.len;
+        if bool_at(bplan.needed_stmt, idx) {
+            bneed = bool_at(bplan.bind_needed, idx);
+            ract = bool_at(bplan.rhs_active, idx);
+            (c1, dc_n, ops1) = step_batch_stmt(c, stmts[idx], bneed, ract, env, cs_st.syms, dc, span, ops);
+            c' = c1;
+            dc' = dc_n;
+            ops' = ops1;
+        };
+    };
+    (c_body, dc_fin, body0) = match tail {
+        #none -> {
+            (ca, cvs) = cur_var_terms(st_stmts.c, cs_st.syms, span);
+            (cb, tp) = pack_tuple(ca, cvs, span);
+            (cb, st_stmts.dc, tp)
+        },
+        teid -> if bplan.tail_active {
+            (ca, cvs) = cur_var_terms(st_stmts.c, cs_st.syms, span);
+            lower_ktree_batch_expr(ca, teid, env, cvs, st_stmts.dc, span)
+        } else {
+            (ca, cvs) = cur_var_terms(st_stmts.c, cs_st.syms, span);
+            (cb, tp) = pack_tuple(ca, cvs, span);
+            (cb, st_stmts.dc, tp)
+        },
+    };
+    (c_folded, body1) = fold_batch_ops(c_body, cs_st.syms, st_stmts.ops, body0);
+    c_rb = krollback_scope(c_folded, mark);
+    wrapped = loop {
+        initial .c = c_rb;
+        initial .b = body1;
+        initial ps = cs_st.pairs;
+        while ps.len > 0;
+        (rest, pair) = ps.pop();
+        (sym, car) = pair;
+        (cn, bn) = klet(c, sym, car, b, span);
+        c' = cn;
+        b' = bn;
+        ps' = rest;
+    };
+    (wrapped.c, dc_fin, wrapped.b)
+}
+
+/// Finds `(slot, LoopBindProj)` pairs where [targets_vec] binds one of [ptargets]'s primed symbols.
+local find_batch_bind_hits(
+    targets_vec: [BindTarget],
+    meta: DotBindMeta | #none,
+    ptargets: [KBatchPrimedTarget],
+) -> [(int, LoopBindProj)] = loop slot {
+    initial .hits: [(int, LoopBindProj)] = [];
+    while slot < ptargets.len;
+    hits' = match ptargets[slot].primed_sym {
+        #none -> hits,
+        ps -> {
+            pos = loop j {
+                initial .found = -1;
+                while j < targets_vec.len && found < 0;
+                found' = match targets_vec[j] { #name(s) -> if s.raw == ps.raw then j else -1, #wild -> -1 };
+            }.found;
+            if pos >= 0 then hits.push((slot, loop_bind_proj(targets_vec, meta, pos))) else hits
+        },
+    };
+}.hits;
+
+/// Lowers one `#bind` statement inside a batched `CondTree` block.
+local step_batch_bind_stmt(
+    ctx: KernelLowerer,
+    targets_vec: [BindTarget],
+    value: ExprId,
+    bneed: bool,
+    ract: bool,
+    env: KBatchEnv,
+    cur_syms: [SymId],
+    dep_cache: TreeDepCache,
+    sspan: Span,
+    ops: [BatchOp],
+) -> (KernelLowerer, TreeDepCache, [BatchOp]) {
+    hits = find_batch_bind_hits(targets_vec, #none, env.targets);
+    (c1, ops1, handled) = if hits.len > 0 || bneed {
+        (ca, vt) = call_kbatch_lower_expr(env.cbs, ctx, value);
+        (cb, ops_b) = if bneed {
+            (cb1, bound) = bind_local_targets(ca, targets_vec, sspan);
+            (cb1, ops.push(#bindTargets(bound, vt, sspan)))
+        } else { (ca, ops) };
+        if hits.len > 0 {
+            (cc, ops_v, val_sym_opt) = if hits.len > 1 {
+                (cc1, vs) = kfresh_sym(cb);
+                vopt: SymId | #none = vs;
+                (cc1, ops_b.push(#bindTargets([vopt], vt, sspan)), vopt)
+            } else {
+                vopt: SymId | #none = #none;
+                (cb, ops_b, vopt)
+            };
+            pushed = loop hi {
+                initial .c = cc;
+                initial .o: [BatchOp] = ops_v;
+                while hi < hits.len;
+                (slot, proj) = hits[hi];
+                (c_src, src) = match val_sym_opt { #none -> (c, vt), s -> kvar(c, s, sspan) };
+                (c_pv, pv) = project_kernel_loop_val(c_src, src, proj, sspan);
+                c' = c_pv;
+                o*.push(#setSlot(slot, pv, sspan));
+            };
+            (pushed.c, pushed.o, true)
+        } else { (cb, ops_b, false) }
+    } else { (ctx, ops, false) };
+    ops_cur: [BatchOp] = ops1;
+    if handled || !ract { (c1, dep_cache, ops_cur) } else {
+        (c2, cvs) = cur_var_terms(c1, cur_syms, sspan);
+        (c3, dc1, sub_t) = lower_ktree_batch_expr(c2, value, env, cvs, dep_cache, sspan);
+        (c3, dc1, ops_cur.push(#setAll(sub_t, sspan)))
+    }
+}
+
+/// Lowers one statement inside a batched `CondTree` block.
+local step_batch_stmt(
+    ctx: KernelLowerer,
+    sid: StmtId,
+    bneed: bool,
+    ract: bool,
+    env: KBatchEnv,
+    cur_syms: [SymId],
+    dep_cache: TreeDepCache,
+    span: Span,
+    ops: [BatchOp],
+) -> (KernelLowerer, TreeDepCache, [BatchOp]) {
+    sspan = arena_stmt_span(ctx.ast, sid) else #none -> @sentinel span;
+    match stmt_bind_parts(ctx.ast, sid) {
+        #none -> match stmt_expr_part(ctx.ast, sid) {
+            #none -> match arena_stmt(ctx.ast, sid) {
+                #decl(raw_did) -> {
+                    did = unwrap_annotated(ctx.ast, raw_did);
+                    match arena_decl(ctx.ast, did) {
+                        #function(df) -> match resolved_decl_def(ctx.resolved, did) {
+                            #none -> (ctx, dep_cache, ops),
+                            def_id -> {
+                                (c1, pmark, kparams) = enter_klocal_fn_scope(ctx, def_id, df.name, df.params);
+                                (c2, bterm) = call_kbatch_lower_expr(env.cbs, c1, df.body);
+                                (c3, bound, lam, lspan) = finish_klocal_fn(
+                                    c2,
+                                    def_id,
+                                    df.name,
+                                    pmark,
+                                    kparams,
+                                    bterm,
+                                    sspan,
+                                );
+                                (c3, dep_cache, ops.push(#bindTargets(bound, lam, lspan)))
+                            },
+                        },
+                        _ -> (ctx, dep_cache, ops),
+                    }
+                },
+                _ -> (ctx, dep_cache, ops),
+            },
+            sub_eid -> {
+                (c1, cvs) = cur_var_terms(ctx, cur_syms, sspan);
+                (c2, dc1, sub_t) = lower_ktree_batch_expr(c1, sub_eid, env, cvs, dep_cache, sspan);
+                (c2, dc1, ops.push(#setAll(sub_t, sspan)))
+            },
+        },
+        (tv, val) -> step_batch_bind_stmt(ctx, tv, val, bneed, ract, env, cur_syms, dep_cache, sspan, ops),
+    }
+}
+
+/// Folds deferred [ops] in reverse order around [body], threading [cur_syms].
+local fold_batch_ops(ctx: KernelLowerer, cur_syms: [SymId], ops: [BatchOp], body: TermId) -> (
+    KernelLowerer,
+    TermId,
+) {
+    res = loop {
+        initial .c = ctx;
+        initial .b = body;
+        initial rem = ops;
+        while rem.len > 0;
+        (rem1, op) = rem.pop();
+        (cn, bn) = match op {
+            #setSlot(slot, vt, ospan) -> match cur_syms[slot] {
+                #outOfBounds -> (c, b),
+                sym -> klet(c, sym, vt, b, ospan),
+            },
+            #setAll(tup_t, ospan) -> {
+                (c0, tmp) = kfresh_sym(c);
+                unp = loop {
+                    initial .cc = c0;
+                    initial .bb = b;
+                    initial rem_s = cur_syms;
+                    while rem_s.len > 0;
+                    (rs1, sym) = rem_s.pop();
+                    (c1, tv) = kvar(cc, tmp, ospan);
+                    (c2, il) = kint(c1, rs1.len, ospan);
+                    (c3, elem) = kprim(c2, #tupleGet, [tv, il], ospan);
+                    (c4, b_next) = klet(c3, sym, elem, bb, ospan);
+                    cc' = c4;
+                    bb' = b_next;
+                    rem_s' = rs1;
+                };
+                klet(unp.cc, tmp, tup_t, unp.bb, ospan)
+            },
+            #bindTargets(bound, vt, ospan) -> wrap_ktree_bound_targets(c, bound, vt, b, ospan),
+        };
+        rem' = rem1;
+        c' = cn;
+        b' = bn;
+    };
+    (res.c, res.b)
+}
+
+/// Lowers a `match` expression inside a batched `CondTree`.
+local lower_ktree_batch_match(
+    ctx: KernelLowerer,
+    scrutinee: ExprId,
+    arms: [MatchArm],
+    env: KBatchEnv,
+    carries: [TermId],
+    dep_cache: TreeDepCache,
+    span: Span,
+) -> (KernelLowerer, TreeDepCache, TermId) {
+    (c1, scrut_t) = call_kbatch_lower_expr(env.cbs, ctx, scrutinee);
+    (c2, scrut_s) = kfresh_sym(c1);
+    arm_st = loop i {
+        initial .c = c2;
+        initial .dc = dep_cache;
+        initial .out: [(MatchArm, TermId | #none, TermId)] = [];
+        while i < arms.len;
+        arm = arms[i];
+        mark = c.sym_undo.len;
+        c_pat = bind_kpat_syms(c, arm.pat);
+        (c_g, guard_opt) = match arm.guard {
+            #none -> (c_pat, #none),
+            geid -> call_kbatch_lower_expr(env.cbs, c_pat, geid),
+        };
+        (c_b, dc_n, body_t) = lower_ktree_batch_expr(c_g, arm.body, env, carries, dc, arm.span);
+        c' = krollback_scope(c_b, mark);
+        dc' = dc_n;
+        out*.push((arm, guard_opt, body_t));
+    };
+    (c3, fallback) = pack_tuple(arm_st.c, carries, span);
+    match build_guarded_kmatch(c3, scrut_s, arm_st.out, fallback) {
+        #err(e) -> (c3 with { err = e }, arm_st.dc, fallback),
+        (c4, body) -> {
+            (c5, let_t) = klet(c4, scrut_s, scrut_t, body, span);
+            (c5, arm_st.dc, let_t)
+        },
+    }
+}

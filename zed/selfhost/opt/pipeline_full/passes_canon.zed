@@ -1,0 +1,446 @@
+//! Real Stage-1 canonicalization, algebraic simplification, dead-argument, closure-mirror, and fuel-bounded
+//! e-graph pass adapters (`opt.pipeline_full.passes_canon`).
+//!
+//! Pure-Zed (`SyntaxMode::DotAssign`, `PortCaps = []`) wrappers delegating directly to production `opt.*`
+//! passes with zero shadow reimplementations.
+//!
+//! ## Invariants
+//! - Every pass returns the updated `ZirModule` paired with an accurate `PassRunStat`.
+//! - E-graph saturation strictly respects `effective_egraph_fuel(cfg)`, skips `@cryptosafe` and empty-body
+//!   functions, verifies emitted `EGraphCert`s under `egraph_strict_policy()` when `enable_pass_cert` holds,
+//!   and only accepts non-bloating rewrites that change the alpha-invariant module digest.
+
+import hash.digest.{digest_eq};
+import intern.interner.{StringInterner};
+import opt.carrier_fuse_guards.{
+    get_fact_safe,
+    get_node_safe,
+    get_region_safe,
+    node_input_ids,
+    node_output_ids,
+};
+import opt.closure_defunc_mirror.{
+    MirrorOptCert,
+    mirror_opt_config_release,
+    run_closure_defunc_mirror,
+    verify_mirror_opt_cert,
+};
+import opt.cse_record_len.{cse_record_len_changed, cse_record_len_validated};
+import opt.dead_arg_elim.{dead_arg_elim_changed, eliminate_dead_args_validated};
+import opt.demanded_bits.{demanded_bits_changed, narrow_demanded_bits_validated};
+import opt.egraph.{
+    egraph_add,
+    egraph_add_ac_flattened,
+    egraph_new,
+    egraph_rebuild,
+    egraph_saturate,
+    egraph_standard_rules,
+};
+import opt.egraph.cert.emitter.{emit_egraph_cert_for_extracted};
+import opt.egraph.cert.types.{cert_emit_config_default};
+import opt.egraph.core.{EGraph};
+import opt.egraph.extract.{extract_default_config, extract_default_cost_model};
+import opt.egraph.extract.knuth.{extract_acyclic};
+import opt.egraph.extract.model_dag.{ExtractedDag};
+import opt.egraph.fold_ops.{scheduler_config_default};
+import opt.egraph.node.{
+    eac_add,
+    eac_and,
+    eac_bit_and,
+    eac_bit_or,
+    eac_bit_xor,
+    eac_mul,
+    eac_or,
+    ebop_sub,
+    enode_binary,
+    enode_const_bool,
+    enode_const_int,
+    enode_unary,
+    enode_var,
+    euop_neg,
+    euop_not,
+};
+import opt.egraph.rules.{EGraphRewriteRule};
+import opt.egraph.zir_bridge.emitter.{splice_extracted_funcs_into_module};
+import opt.egraph.zir_bridge.types.{zbe_is_ok};
+import opt.gamma_const_fold.{fold_gamma_constants_validated, gamma_const_fold_changed};
+import opt.gamma_hoist_sink.{gamma_hoist_sink_changed, hoist_and_sink_gamma_validated};
+import opt.gamma_tuple_split.{split_gamma_tuples_validated};
+import opt.int_interval_prop_pass.{propagate_int_intervals_validated};
+import opt.laws.{laws_config_debug_fast, laws_config_release, optimize_laws};
+import opt.laws.types.{LawPassResult};
+import opt.pipeline_full.config.{
+    MiddleEndConfig,
+    PassRunStat,
+    effective_egraph_fuel,
+    pass_stat_ran,
+    pass_stat_skipped,
+    safe_module_digest,
+};
+import verify.egraph_verify.{egraph_strict_policy, egraph_verify_cert};
+import zir.arr.{get_int};
+import zir.ir.{Region, ZirModule, zir_const_val, zir_is_cryptosafe_func};
+import zir.ir_ids.{FuncId};
+import zir.ir_ops.{PrimOp};
+
+/// Named numeric limits for Stage-1 canonicalization and e-graph scheduling.
+local CANON_K = {
+    #quickLawPasses -> 2,
+    #releaseLawPasses -> 4,
+    #maxEgraphIterPerFunc -> 4,
+    #sortInt -> 1,
+    #sortBool -> 5,
+};
+
+/// Runs the 28-law algebraic RVSDG rewriter (`opt.laws.optimize_laws`) under tier-appropriate config.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_laws(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    law_cfg = if cfg.tier == #quick {
+        laws_config_debug_fast() with { max_passes = CANON_K[#quickLawPasses] }
+    } else { laws_config_release() with { max_passes = CANON_K[#releaseLawPasses] } };
+    res = optimize_laws(m, interner, law_cfg);
+    if res is LawPassResult {
+        changed = res.stats.rewrites_applied > 0;
+        (res.module, pass_stat_ran("laws", changed, n0, res.module.nodes.len))
+    } else { (m, pass_stat_skipped("laws", n0, "laws_error")) }
+}
+
+/// Runs dominator-scoped constant/tag propagation and dead `Gamma` folding (`opt.gamma_const_fold`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_gamma_const_fold(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = fold_gamma_constants_validated(m);
+    changed = gamma_const_fold_changed(out.report);
+    (out.module, pass_stat_ran("gamma_const_fold", changed, n0, out.module.nodes.len))
+}
+
+/// Runs closed `i64` integer interval propagation (`opt.int_interval_prop_pass`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_int_interval_prop(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    (next_m, tightened) = propagate_int_intervals_validated(m);
+    (next_m, pass_stat_ran("int_interval_prop", tightened > 0, n0, next_m.nodes.len))
+}
+
+/// Runs `DemandedBits` & `KnownBits` bitwise narrowing (`opt.demanded_bits`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_demanded_bits(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = narrow_demanded_bits_validated(m);
+    changed = demanded_bits_changed(out.report);
+    (out.module, pass_stat_ran("demanded_bits", changed, n0, out.module.nodes.len))
+}
+
+/// Runs dominator-scoped redundant projection CSE (`opt.cse_record_len`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_cse_record_len(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = cse_record_len_validated(m);
+    changed = cse_record_len_changed(out.report);
+    (out.module, pass_stat_ran("cse_record_len", changed, n0, out.module.nodes.len))
+}
+
+/// Runs common-expression `Gamma` hoisting and sinking (`opt.gamma_hoist_sink`) in `#release` mode.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_gamma_hoist_sink(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if cfg.tier != #release { (m, pass_stat_skipped("gamma_hoist_sink", n0, "tier_quick")) } else {
+        out = hoist_and_sink_gamma_validated(m);
+        changed = gamma_hoist_sink_changed(out.report);
+        (out.module, pass_stat_ran("gamma_hoist_sink", changed, n0, out.module.nodes.len))
+    }
+}
+
+/// Runs multi-output `Gamma` tuple scalarization (`opt.gamma_tuple_split`) when `enable_sroa` holds.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_gamma_tuple_split(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_sroa { (m, pass_stat_skipped("gamma_tuple_split", n0, "sroa_disabled")) } else {
+        (next_m, rep) = split_gamma_tuples_validated(m);
+        total = rep.gammas_split + rep.tuple_makes_eliminated + rep.tuple_gets_folded;
+        (next_m, pass_stat_ran("gamma_tuple_split", total > 0, n0, next_m.nodes.len))
+    }
+}
+
+/// Runs interprocedural dead-argument and unused-return-slot elimination (`opt.dead_arg_elim`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+///
+/// ## Returns
+/// `(updated_module, stat)`.
+run_pass_dead_arg_elim(m: ZirModule) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    out = eliminate_dead_args_validated(m);
+    changed = dead_arg_elim_changed(out.report);
+    (out.module, pass_stat_ran("dead_arg_elim", changed, n0, out.module.nodes.len))
+}
+
+/// Independently audits a `MirrorOptCert` against [m] under strict release mirror config.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cert]: Candidate `MirrorOptCert`.
+///
+/// ## Returns
+/// `true` iff `verify_mirror_opt_cert` returns `#ok(true)`.
+audit_mirror_cert(m: ZirModule, cert: MirrorOptCert) -> bool = match verify_mirror_opt_cert(
+    m,
+    cert,
+    mirror_opt_config_release(),
+) {
+    #ok(ok) -> ok,
+    #err(_) -> false,
+};
+
+/// Runs the closure defunctionalization / contification / union-tag SROA mirror analyzer and tiny-TCB
+/// certificate verifier (`opt.closure_defunc_mirror`).
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(module, stat)`.
+run_pass_closure_defunc_mirror(m: ZirModule, cfg: MiddleEndConfig) -> (ZirModule, PassRunStat) {
+    n0 = m.nodes.len;
+    if !cfg.enable_sroa { (m, pass_stat_skipped("closure_defunc_mirror", n0, "sroa_disabled")) } else {
+        mcfg = mirror_opt_config_release();
+        match run_closure_defunc_mirror(m, mcfg) {
+            #err(_) -> (m, pass_stat_skipped("closure_defunc_mirror", n0, "mirror_rejected")),
+            #ok(cert) -> {
+                cert_ok = if cfg.enable_pass_cert { audit_mirror_cert(m, cert) } else { true };
+                (m, pass_stat_ran("closure_defunc_mirror", !cert_ok, n0, n0))
+            },
+        }
+    }
+}
+
+/// Maps a pure exact scalar `ZirType` (`#int` or `#bool`) to its `CertSort` wire tag (`0` if unsupported).
+local exact_sort_tag(m: ZirModule, vid: int) -> int {
+    ef = get_fact_safe(m, vid);
+    if ef.purity != #pure { 0 } else {
+        match ef.ty { #int -> CANON_K[#sortInt], #bool -> CANON_K[#sortBool], _ -> 0 }
+    }
+}
+
+/// Looks up an already-lowered operand class id in [v2c] (returns `-1` sentinel if absent).
+local v2c_class(v2c: Map(int, int), vid: int) -> int = v2c.get(vid) else #notFound -> @sentinel -1;
+
+/// Interns one pure scalar primitive node (`#add`, `#mul`, `#sub`, `#neg`, `#bitAnd`, `#bitOr`, `#bitXor`,
+/// `#and`, `#or`, `#not`) into [eg] using already-lowered operand classes [v2c].
+local lower_exact_prim(eg: EGraph, op: PrimOp, ins: [int], v2c: Map(int, int)) -> (EGraph, int, bool) {
+    c0 = v2c_class(v2c, get_int(ins, 0, -1));
+    c1 = v2c_class(v2c, get_int(ins, 1, -1));
+    match op {
+        #neg -> {
+            r = egraph_add(eg, enode_unary(euop_neg(), c0));
+            (r.eg, r.id, true)
+        },
+        #not -> {
+            r = egraph_add(eg, enode_unary(euop_not(), c0));
+            (r.eg, r.id, true)
+        },
+        #sub -> {
+            r = egraph_add(eg, enode_binary(ebop_sub(), c0, c1));
+            (r.eg, r.id, true)
+        },
+        (#add | #mul | #bitAnd | #bitOr | #bitXor | #and | #or) -> {
+            ac = match op {
+                #add -> eac_add(),
+                #mul -> eac_mul(),
+                #bitAnd -> eac_bit_and(),
+                #bitOr -> eac_bit_or(),
+                #bitXor -> eac_bit_xor(),
+                #and -> eac_and(),
+                _ -> eac_or(),
+            };
+            r = egraph_add_ac_flattened(eg, ac, [c0, c1]);
+            (r.eg, r.id, true)
+        },
+        _ -> (eg, -1, false),
+    }
+}
+
+/// Lowers one single-output pure scalar node [nid] into [eg], returning `(eg, class_id, ok)`.
+local lower_exact_node(m: ZirModule, nid: int, eg: EGraph, v2c: Map(int, int)) -> (EGraph, int, bool) {
+    nd = get_node_safe(m, nid);
+    match nd.kind {
+        #constVal(k) -> match zir_const_val(m, k) {
+            #some(#int(v)) -> {
+                r = egraph_add(eg, enode_const_int(v));
+                (r.eg, r.id, true)
+            },
+            #some(#bool(b)) -> {
+                r = egraph_add(eg, enode_const_bool(b));
+                (r.eg, r.id, true)
+            },
+            _ -> (eg, -1, false),
+        },
+        #prim(op) -> lower_exact_prim(eg, op, node_input_ids(m, nid), v2c),
+        _ -> (eg, -1, false),
+    }
+}
+
+/// Lowers a non-empty pure single-result exact scalar function [body] into a fresh `EGraph`, returning
+/// `(ok, eg, root_class, var_sort_ids, var_sort_vals)`.
+local lower_exact_func_to_egraph(m: ZirModule, body: Region) -> (bool, EGraph, int, [int], [int]) {
+    rv = get_int(body.results, 0, -1);
+    if body.nodes.len == 0 || body.results.len != 1 || exact_sort_tag(m, rv) == 0 {
+        (false, egraph_new(), -1, [], [])
+    } else {
+        p_st = loop pi {
+            initial .ok = true;
+            initial .eg = egraph_new();
+            initial .v2c: Map(int, int) = Map();
+            initial .sids: [int] = [];
+            initial .svals: [int] = [];
+            while ok && pi < body.params.len;
+            pv = get_int(body.params, pi, -1);
+            st = exact_sort_tag(m, pv);
+            if st == 0 {
+                ok' = false;
+            } else {
+                r = egraph_add(eg, enode_var(pi));
+                eg' = r.eg;
+                v2c' = v2c.set(pv, r.id);
+                sids*.push(pi);
+                svals*.push(st);
+            };
+        };
+        n_st = loop ni {
+            initial .ok = p_st.ok;
+            initial .eg = p_st.eg;
+            initial .v2c: Map(int, int) = p_st.v2c;
+            while ok && ni < body.nodes.len;
+            nid = get_int(body.nodes, ni, -1);
+            outs = node_output_ids(m, nid);
+            ov = get_int(outs, 0, -1);
+            if outs.len != 1 || exact_sort_tag(m, ov) == 0 {
+                ok' = false;
+            } else {
+                (eg1, cid, step_ok) = lower_exact_node(m, nid, eg, v2c);
+                ok' = step_ok;
+                eg' = eg1;
+                v2c' = v2c.set(ov, cid);
+            };
+        };
+        if !n_st.ok { (false, n_st.eg, -1, [], []) } else {
+            root = v2c_class(n_st.v2c, rv);
+            rb = egraph_rebuild(n_st.eg);
+            (root >= 0, rb.eg, root, p_st.sids, p_st.svals)
+        }
+    }
+}
+
+/// Runs equality saturation, cost-optimal extraction, and optional `EGraphCert` verification on one candidate
+/// function [body] within remaining fuel [rem_fuel].
+local converge_one_func(
+    m: ZirModule,
+    body: Region,
+    rules: [EGraphRewriteRule],
+    rem_fuel: int,
+    cfg: MiddleEndConfig,
+) -> (#none | #some(ExtractedDag), int) {
+    (lower_ok, eg0, root, sids, svals) = lower_exact_func_to_egraph(m, body);
+    if !lower_ok { (#none, 0) } else {
+        iter_cap = if rem_fuel < CANON_K[#maxEgraphIterPerFunc] { rem_fuel } else {
+            CANON_K[#maxEgraphIterPerFunc]
+        };
+        sat = egraph_saturate(eg0, rules, scheduler_config_default() with { max_iterations = iter_cap });
+        spent = if sat.report.iterations > 0 { sat.report.iterations } else { 1 };
+        if sat.report.total_merges <= 0 { (#none, spent) } else {
+            ex = extract_acyclic(sat.eg, root, extract_default_cost_model(), extract_default_config());
+            cert_ok = if cfg.enable_pass_cert {
+                ccfg = cert_emit_config_default() with { var_sort_ids = sids, var_sort_vals = svals };
+                cr = emit_egraph_cert_for_extracted(sat.eg, root, ex.dag, rules, ccfg);
+                egraph_verify_cert(cr.cert, egraph_strict_policy()) is #ok(_)
+            } else { true };
+            if cert_ok { (#some(ex.dag), spent) } else { (#none, spent) }
+        }
+    }
+}
+
+/// Runs fuel-bounded ZIR <-> E-Graph equality saturation, extraction, certification, and splicing
+/// (`opt.egraph`, `opt.egraph.extract`, `opt.egraph.zir_bridge.emitter`) across non-`@cryptosafe` functions.
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [interner]: Active `StringInterner`.
+/// - [cfg]: Active `MiddleEndConfig`.
+///
+/// ## Returns
+/// `(updated_module, stat, egraph_fuel_used)`.
+run_pass_egraph(m: ZirModule, interner: StringInterner, cfg: MiddleEndConfig) -> (
+    ZirModule,
+    PassRunStat,
+    int,
+) {
+    n0 = m.nodes.len;
+    fuel = effective_egraph_fuel(cfg);
+    if fuel <= 0 { (m, pass_stat_skipped("egraph", n0, "egraph_fuel_zero"), 0) } else {
+        // Construct the standard 19-rule catalog once per pass invocation rather than per function.
+        rules = egraph_standard_rules();
+        scan = loop fid {
+            initial .used = 0;
+            initial .repls: [(FuncId, ExtractedDag)] = [];
+            while fid < m.funcs.len && used < fuel;
+            (used', repls') = if zir_is_cryptosafe_func(m, fid) { (used, repls) } else {
+                body = get_region_safe(m, m.funcs[fid].body);
+                (dag_opt, spent) = converge_one_func(m, body, rules, fuel - used, cfg);
+                next_repls = match dag_opt { #some(dag) -> repls.push((fid, dag)), #none -> repls };
+                (used + spent, next_repls)
+            };
+        };
+        if scan.repls.len == 0 { (m, pass_stat_ran("egraph", false, n0, n0), scan.used) } else {
+            (spliced, serr) = splice_extracted_funcs_into_module(m, scan.repls, interner);
+            // Accept only validated, non-bloating rewrites that strictly change the module digest.
+            before_d = safe_module_digest(m, interner);
+            after_d = safe_module_digest(spliced, interner);
+            accepted = zbe_is_ok(serr) && spliced.nodes.len <= n0 && !digest_eq(before_d, after_d);
+            if accepted { (spliced, pass_stat_ran("egraph", true, n0, spliced.nodes.len), scan.used) } else {
+                (m, pass_stat_ran("egraph", false, n0, n0), scan.used)
+            }
+        }
+    }
+}

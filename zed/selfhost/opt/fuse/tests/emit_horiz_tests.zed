@@ -1,0 +1,343 @@
+//! Unit tests sealing `opt.fuse.emit_horizontal_summary`, `opt.fuse.emit_horizontal_group`, and
+//! `opt.fuse.emit_horizontal`.
+//!
+//! Exercises region-tree DFS barrier and earliest-use summaries, lazy barrier prefix caching, loop grouping,
+//! independent-cluster partitioning across barriers and dependencies, builder priority selection, and full
+//! `run_horizontal_fusion_sweep` emission (including budget exhaustion, unsupported sources, and alias
+//! downgrades).
+
+import opt.fold_plan.{AlgebraicProps, FoldPlan, MonoidSpec};
+import opt.fuse.analyze_types.{CountedLoop, LoopRole, ModuleFuseView, empty_counted_loop};
+import opt.fuse.emit_horizontal.{run_horizontal_fusion_sweep};
+import opt.fuse.emit_horizontal_group.{
+    group_loops,
+    loop_at,
+    partition_independent_clusters,
+    pick_horizontal_builder,
+};
+import opt.fuse.emit_horizontal_summary.{
+    horiz_barrier_prefix,
+    horiz_earliest_use,
+    horiz_summary_build,
+    no_barrier_between,
+    no_use_pos,
+};
+import opt.fuse.ir_util.{set_region_results};
+import opt.fuse.types.{fuse_config_default};
+import opt.laws.index.{module_index_build};
+import opt.laws.index_batch.{batch_mark_dead, batch_new};
+import opt.laws.index_emit.{batch_create_region, batch_emit_const, batch_emit_node, batch_emit_prim};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_with_purity};
+import zir.ir.{Region, ZirModule, zir_module_new};
+
+/// Builds a synthetic `CountedLoop` over `src` in `r_fn` with the given position, body, and role.
+local mk_loop(
+    r_fn: int,
+    outer_node: int,
+    pos: int,
+    body: int,
+    src: int,
+    elem_val: int,
+    acc_p: int,
+    acc_init: int,
+    acc_next: int,
+    out_v: int,
+    skip: [int],
+    facts: [EdgeFact],
+    role: LoopRole,
+) -> CountedLoop = empty_counted_loop() with {
+    region = r_fn,
+    outer_node = outer_node,
+    pos_in_region = pos,
+    theta_body = body,
+    src = src,
+    elem_val = elem_val,
+    skip_nodes = skip,
+    acc_params = [acc_p],
+    acc_inits = [acc_init],
+    acc_nexts = [acc_next],
+    acc_facts = facts,
+    out_vals = [out_v],
+    role = role,
+};
+
+/// Tests `emit_horizontal_summary`: DFS walk, nested impurity, visited re-entry, prefix cache, and queries.
+@test
+test_horiz_summary_full() -> bool {
+    sp = span_synthetic();
+    f_int = edge_fact_with_purity(edge_fact_typed(#int), #pure);
+    f_imp = edge_fact_with_purity(edge_fact_typed(#int), #impure);
+    f_bool = edge_fact_with_purity(edge_fact_typed(#bool), #pure);
+
+    m0 = zir_module_new();
+    (m1, b1, r_fn, ps) = batch_create_region(m0, batch_new(m0, 256), #function, [f_int, f_bool]);
+    v_x = get_int(ps, 0, -1);
+    v_b = get_int(ps, 1, -1);
+    (m2, b2, _, v_c1) = batch_emit_const(m1, b1, r_fn, -1, #int(1), f_int, sp);
+    (m3, b3, _, v_a1) = batch_emit_prim(m2, b2, r_fn, -1, #add, [v_x, v_c1], f_int, sp);
+    // Use v_a1 at pos 2 AND again at pos 3 (earliest_use stays 2, hits p < eu false branch!)
+    (m4, b4, _, v_a2) = batch_emit_prim(m3, b3, r_fn, -1, #add, [v_a1, v_c1], f_int, sp);
+    // Child region with an impure node (div -> directly impure), referenced by a Gamma
+    (m5, b5, r_b0, _) = batch_create_region(m4, b4, #gammaBranch, []);
+    (m6, b6, _, v_div) = batch_emit_prim(m5, b5, r_b0, -1, #div, [v_a1, v_c1], f_imp, sp);
+    m7 = set_region_results(m6, r_b0, [v_div]);
+    (m8, b8, r_b1, _) = batch_create_region(m7, b6, #gammaBranch, []);
+    m9 = set_region_results(m8, r_b1, [v_a2]);
+    // Pure nested gamma (neither child impure -> child_impure == false)
+    (m10, b10, r_p0, _) = batch_create_region(m9, b8, #gammaBranch, []);
+    m11 = set_region_results(m10, r_p0, [v_c1]);
+    p1 = m11.region_pool.len;
+    m12: ZirModule = m11 with { region_pool = m11.region_pool.push(r_b0).push(r_b1) };
+    (m13, b13, _, _) = batch_emit_node(m12, b10, r_fn, -1, #gamma({ start: p1, len: 2 }), [v_b], [f_int], sp);
+    // Second gamma reusing r_b1 (hits already-visited in #enterRegion) and OOB -1 region (hits rid < 0)
+    p2 = m13.region_pool.len;
+    m14: ZirModule = m13 with { region_pool = m13.region_pool.push(r_p0).push(r_b1) };
+    (m15, b15, _, _) = batch_emit_node(m14, b13, r_fn, -1, #gamma({ start: p2, len: 2 }), [v_b], [f_int], sp);
+    p3 = m15.region_pool.len;
+    m16: ZirModule = m15 with { region_pool = m15.region_pool.push(-1).push(999) };
+    (m17, _, _, _) = batch_emit_node(m16, b15, r_fn, -1, #gamma({ start: p3, len: 2 }), [v_b], [f_int], sp);
+    // Put -1 in r_fn.results (hits record_use iv < 0) and -1 in r_fn.nodes (hits node_impure fallback true)
+    m18 = set_region_results(m17, r_fn, [v_a2, -1]);
+    regs = loop ri {
+        initial .out: [Region] = [];
+        while ri < m18.regions.len;
+        rg = m18.regions[ri];
+        out' = out.push(if ri == r_fn then rg with { nodes = rg.nodes.push(-1) } else rg);
+    }.out;
+    m19: ZirModule = m18 with { regions = regs };
+
+    s0 = horiz_summary_build(m19);
+    // First prefix query (cache miss -> builds & caches)
+    bp1 = horiz_barrier_prefix(s0, m19, r_fn);
+    // Second prefix query (cache hit!)
+    bp2 = horiz_barrier_prefix(bp1.summary, m19, r_fn);
+    // OOB region queries
+    bp_neg = horiz_barrier_prefix(bp2.summary, m19, -1);
+    bp_oob = horiz_barrier_prefix(bp_neg.summary, m19, 999);
+
+    eu_a1 = horiz_earliest_use(bp2.summary, v_a1);
+    eu_oob = horiz_earliest_use(bp2.summary, -1);
+    nb_ok = no_barrier_between(bp2.prefix, 0, 2);
+    nb_bar = !no_barrier_between(bp2.prefix, 1, 4);
+    nb_rev = !no_barrier_between(bp2.prefix, 4, 1);
+
+    no_use_pos() > 0
+        && eu_a1 == 2
+        && eu_oob == no_use_pos()
+        && bp1.prefix.len == bp2.prefix.len
+        && bp_neg.prefix.len == 1
+        && bp_oob.prefix.len == 1
+        && nb_ok
+        && nb_bar
+        && nb_rev
+}
+
+/// Tests `emit_horizontal_group` and `emit_horizontal`: grouping, partitioning, priorities, and full sweeps.
+@test
+test_horiz_group_and_sweep_full() -> bool {
+    sp = span_synthetic();
+    f_int = edge_fact_with_purity(edge_fact_typed(#int), #pure);
+    f_imp = edge_fact_with_purity(edge_fact_typed(#int), #impure);
+    f_uniq = f_int with { alias = #unique };
+    f_arr = edge_fact_with_purity(edge_fact_typed(#array(#int)), #pure);
+    f_arr_u = f_arr with { alias = #unique };
+
+    m0 = zir_module_new();
+    (m1, b1, r_fn, ps) = batch_create_region(m0, batch_new(m0, 512), #function, [f_arr, f_int]);
+    v_arr = get_int(ps, 0, -1);
+    v_scalar = get_int(ps, 1, -1);
+    (m2, b2, n_0, v_c0) = batch_emit_const(m1, b1, r_fn, -1, #int(0), f_int, sp);
+    (m3, b3, n_1, v_c1) = batch_emit_const(m2, b2, r_fn, -1, #int(1), f_int, sp);
+    (m4, b4, n_2, v_o0) = batch_emit_prim(m3, b3, r_fn, -1, #add, [v_c0, v_c1], f_int, sp);
+    (m5, b5, n_3, v_o1) = batch_emit_prim(m4, b4, r_fn, -1, #add, [v_c0, v_c1], f_int, sp);
+    // Impure barrier at pos 4
+    (m6, b6, _, _) = batch_emit_prim(m5, b5, r_fn, -1, #div, [v_c1, v_c1], f_imp, sp);
+    // Loops at pos 5 and 6; pos 7 uses v_o5; pos 8 is after use of v_o5
+    (m7, b7, n_5, v_o5) = batch_emit_prim(m6, b6, r_fn, -1, #add, [v_c0, v_c1], f_int, sp);
+    (m8, b8, n_6, v_o6) = batch_emit_prim(m7, b7, r_fn, -1, #add, [v_c0, v_c1], f_int, sp);
+    (m9, b9, _, _) = batch_emit_prim(m8, b8, r_fn, -1, #add, [v_o5, v_c1], f_int, sp);
+    (m10, b10, n_8, v_o8) = batch_emit_prim(m9, b9, r_fn, -1, #add, [v_c0, v_c1], f_int, sp);
+
+    // Loop body for inlining
+    (m11, b11, r_tb, p_tb) = batch_create_region(m10, b10, #thetaBody, [f_int, f_int]);
+    v_ti = get_int(p_tb, 0, -1);
+    v_ta = get_int(p_tb, 1, -1);
+    (m12, b12, n_tg, v_te) = batch_emit_prim(m11, b11, r_tb, -1, #arrayGet, [v_arr, v_ti], f_int, sp);
+    (m13, b13, _, v_tn) = batch_emit_prim(m12, b12, r_tb, -1, #add, [v_ta, v_te], f_int, sp);
+    m14 = set_region_results(m13, r_tb, [v_tn]);
+
+    fp = FoldPlan(
+        spec: MonoidSpec(
+            op: #add,
+            carrier: #int,
+            identity: #intZero,
+            props: AlgebraicProps(associative: true, commutative: true, idempotent: false, exact: true),
+        ),
+        policy: #unorderedAssociative,
+        side: #left,
+        init_is_identity: true,
+    );
+    l_m1 = mk_loop(
+        r_fn,
+        n_2,
+        2,
+        r_tb,
+        v_arr,
+        v_te,
+        v_ta,
+        v_c0,
+        v_tn,
+        v_o0,
+        [n_tg],
+        [f_uniq],
+        #roleMerger([fp]),
+    );
+    l_m2 = mk_loop(r_fn, n_3, 3, r_tb, v_arr, v_te, v_ta, v_c0, v_tn, v_o1, [n_tg], [f_int], #roleMerger([]));
+    // After barrier: pos 5 (appender preserves=false, unique -> downgraded to shared, + 2nd fact), pos 6
+    // (preserves=true), pos 8 (singleton after dep)
+    l_a1 = mk_loop(
+        r_fn,
+        n_5,
+        5,
+        r_tb,
+        v_arr,
+        v_te,
+        v_ta,
+        v_c0,
+        v_tn,
+        v_o5,
+        [n_tg],
+        [f_arr_u, f_int],
+        #roleAppender(#mapShape(-1, v_tn), false),
+    ) with {
+        acc_inits = [v_c0, v_c1],
+        acc_nexts = [v_tn, v_c1],
+    };
+    l_a2 = mk_loop(
+        r_fn,
+        n_6,
+        6,
+        r_tb,
+        v_arr,
+        v_te,
+        v_ta,
+        v_c0,
+        v_tn,
+        v_o6,
+        [n_tg],
+        [f_arr_u],
+        #roleAppender(#mapShape(-1, v_tn), true),
+    );
+    l_s = mk_loop(r_fn, n_8, 8, r_tb, v_arr, v_te, v_ta, v_c0, v_tn, v_o8, [n_tg], [f_int], #roleMerger([]));
+    // Different src group (scalar -> emit_source_setup fails!)
+    l_sc1 = mk_loop(
+        r_fn,
+        n_0,
+        0,
+        r_tb,
+        v_scalar,
+        v_te,
+        v_ta,
+        v_c0,
+        v_tn,
+        v_c0,
+        [n_tg],
+        [f_int],
+        #roleMerger([]),
+    );
+    l_sc2 = mk_loop(
+        r_fn,
+        n_1,
+        1,
+        r_tb,
+        v_scalar,
+        v_te,
+        v_ta,
+        v_c0,
+        v_tn,
+        v_c1,
+        [n_tg],
+        [f_int],
+        #roleMerger([]),
+    );
+    // Role variety for pick_horizontal_builder
+    l_dict = l_m1 with { role = #roleDictMerger(true) };
+    l_grp = l_m1 with { role = #roleGroupMerger(true) };
+    l_vec = l_m1 with { role = #roleVecMerger(true) };
+
+    v_all = ModuleFuseView(
+        loops: [l_m1, l_m2, l_a1, l_a2, l_s, l_sc1, l_sc2, l_dict, l_grp, l_vec],
+        high_nodes: [],
+        loop_by_out: [],
+        high_by_out: [],
+    );
+    idx = module_index_build(m14);
+    cfg = fuse_config_default();
+
+    // 1. loop_at OOB & valid, pick_horizontal_builder all 5 priorities
+    la_oob = loop_at(v_all, -1).outer_node == -1;
+    p_dict = pick_horizontal_builder(v_all, [7, 8, 9, 2, 0]) == #dictMerger;
+    p_grp = pick_horizontal_builder(v_all, [8, 9, 2, 0]) == #groupMerger;
+    p_vec = pick_horizontal_builder(v_all, [9, 2, 0]) == #vecMerger;
+    p_app = pick_horizontal_builder(v_all, [2, 0]) == #appender;
+    p_mer = pick_horizontal_builder(v_all, [0, 1]) == #merger;
+
+    // 2. group_loops: empty, disabled builder, dead node
+    v_empty = ModuleFuseView(loops: [], high_nodes: [], loop_by_out: [], high_by_out: []);
+    g_empty = group_loops(m14, v_empty, cfg, b13);
+    cfg_no_m = fuse_config_default() with {
+        enable_merger = false,
+        enable_dict_merger = false,
+        enable_group_merger = false,
+        enable_vec_merger = false,
+    };
+    b_dead = batch_mark_dead(b13, n_6);
+    g_filt = group_loops(m14, v_all, cfg_no_m, b_dead);
+
+    // 3. partition_independent_clusters: singleton before barrier + pair + dep split + trailing singleton
+    s0 = horiz_summary_build(m14);
+    v_part = ModuleFuseView(
+        loops: [l_m1, l_m2, l_a1, l_a2, l_s],
+        high_nodes: [],
+        loop_by_out: [],
+        high_by_out: [],
+    );
+    pt1 = partition_independent_clusters(s0, m14, r_fn, v_part, [0, 1, 2, 3, 4]);
+    // Singleton followed by barrier followed by pair
+    pt2 = partition_independent_clusters(pt1.summary, m14, r_fn, v_part, [0, 2, 3]);
+
+    // 4. run_horizontal_fusion_sweep: a) !any_pair (only 1 loop) -> early return
+    v_one = ModuleFuseView(loops: [l_m1], high_nodes: [], loop_by_out: [], high_by_out: []);
+    sw_none = run_horizontal_fusion_sweep(m14, idx, v_one, #merger, cfg, b13);
+    // b) budget == 0 -> sets budget_hit = true
+    b_zero = batch_new(m14, 0);
+    sw_zero = run_horizontal_fusion_sweep(m14, idx, v_part, #merger, cfg, b_zero);
+    // c) full sweep on #merger (emits [l_m1, l_m2], skips #appender cluster, hits scalar e.ok == false, hits
+    // singleton group)
+    v_mix = ModuleFuseView(
+        loops: [l_m1, l_m2, l_a1, l_a2, l_s, l_sc1, l_sc2],
+        high_nodes: [],
+        loop_by_out: [],
+        high_by_out: [],
+    );
+    sw_mer = run_horizontal_fusion_sweep(m14, idx, v_mix, #merger, cfg, b13);
+    // d) full sweep on #appender (emits [l_a1, l_a2] exercising alias downgrade & preserves_unique)
+    sw_app = run_horizontal_fusion_sweep(m14, idx, v_part, #appender, cfg, b13);
+
+    la_oob
+        && p_dict
+        && p_grp
+        && p_vec
+        && p_app
+        && p_mer
+        && g_empty.len == 0
+        && g_filt.len == 1
+        && pt1.clusters.len == 2
+        && pt2.clusters.len == 1
+        && sw_none.pending.len == 0
+        && sw_zero.batch.budget_hit
+        && sw_mer.pending.len == 1
+        && sw_app.pending.len == 1
+}

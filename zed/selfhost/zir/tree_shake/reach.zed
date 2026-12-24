@@ -1,0 +1,166 @@
+//! Iterative $O(V + E)$ demand-driven reachability entry point for IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake.rs (`compute_reachability`, `seed_root_funcs`, `enqueue_func`,
+//! `checked_region_slice`) wired to `zir.tree_shake.demand` (`DemandWalker`, mirroring
+//! `crates/zed-zir/src/tree_shake/demand.rs`).
+//!
+//! ## Architecture & Invariants
+//! - Validates module table invariants up front, seeds root functions, builds dynamic-patch and CPU-tier
+//!   callee lists, and runs `demand_walker_run` to prune dead pure nodes (`#constVal`, `#lambda`,
+//!   `#loadParam`) and dead closure subgraphs in `O(V + E)`.
+//! - Statically total with zero `@sentinel` traps.
+
+import ds.id.{fill_bools, set_bool};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, RegionId};
+import zir.ir_ops.{IdSpan};
+import zir.tree_shake.demand.{demand_walker_run};
+import zir.tree_shake.demand_meta.{demand_walker_new};
+import zir.tree_shake.reach_callees.{build_extra_callees, build_region_patch_callees, check_table_invariants};
+import zir.tree_shake.types.{Reachability, TreeShakeRoots};
+
+/// Seeded root state pairing initial `Reachability` bitmaps with the initial root `FuncId` queue.
+///
+/// ## Fields
+/// - [funcs]: Per-function liveness bitmap.
+/// - [live_funcs]: Count of seeded root functions.
+/// - [func_queue]: Initial root `FuncId` stack.
+local struct SeedState { funcs: [bool], live_funcs: int, func_queue: [FuncId] }
+
+/// Empty [SeedState] returned on fail-closed error exits so live arrays stay uniquely owned (`RC == 1`).
+local empty_seed_state() -> SeedState = SeedState(funcs: [], live_funcs: 0, func_queue: []);
+
+/// Marks [fid] reachable and pushes it onto `st.func_queue` if not already seen.
+///
+/// ## Params
+/// - [fid]: Candidate `FuncId`.
+/// - [func_count]: Function arena length.
+/// - [st]: Current [SeedState].
+///
+/// ## Returns
+/// `#ok(updated_seed)` or `#err(#funcOutOfBounds)`.
+local enqueue_root_func(fid: FuncId, func_count: int, st: SeedState) -> #ok(SeedState) | #err(ZirError) {
+    if fid < 0 || fid >= st.funcs.len { #err(#funcOutOfBounds(fid, func_count)) } else if st.funcs[fid] {
+        #ok(st)
+    } else {
+        { funcs, live_funcs, func_queue } = st;
+        #ok(
+            SeedState(
+                funcs: set_bool(funcs, fid, true),
+                live_funcs: live_funcs + 1,
+                func_queue: func_queue.push(fid),
+            ),
+        )
+    }
+}
+
+/// Enqueues every `FuncId` in [fids] onto [st] in order.
+local enqueue_root_slice(fids: [FuncId], func_count: int, st: SeedState) -> #ok(SeedState) | #err(ZirError) {
+    res = loop i {
+        initial .cur = st;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while i < fids.len && !failed;
+        match enqueue_root_func(fids[i], func_count, cur) {
+            #err(e) -> {
+                cur' = empty_seed_state();
+                failed' = true;
+                err' = e;
+            },
+            #ok(ns) -> {
+                cur' = ns;
+            },
+        };
+    };
+    if res.failed then #err(res.err) else #ok(res.cur)
+}
+
+/// Seeds the root functions selected by [roots].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [roots]: Root selection policy.
+/// - [st]: Initial empty [SeedState].
+///
+/// ## Returns
+/// `#ok(seeded_state)` or `#err(#funcOutOfBounds)` for an out-of-bounds root.
+local seed_root_funcs(m: ZirModule, roots: TreeShakeRoots, st: SeedState) -> #ok(SeedState)
+    | #err(ZirError) = match roots {
+    #explicit(explicit_roots) -> enqueue_root_slice(explicit_roots, m.funcs.len, st),
+    #entryAndExported -> {
+        // Entry first, then exported functions in arena order, then `@export("c")` functions.
+        fids0 = loop fid {
+            initial .out: [FuncId] = match m.entry { #none -> [], #some(entry) -> [entry] };
+            while fid < m.funcs.len;
+            if m.funcs[fid].exported {
+                out' = out.push(fid);
+            };
+        }.out;
+        fids = loop i {
+            initial .out = fids0;
+            while i < m.c_exports.len;
+            out' = out.push(m.c_exports[i].func);
+        }.out;
+        enqueue_root_slice(fids, m.funcs.len, st)
+    },
+};
+
+/// Returns the `region_pool` slice named by [span].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [span]: `region_pool` span.
+///
+/// ## Returns
+/// The regions in [span].
+///
+/// ## Fails
+/// - [#poolRangeOutOfBounds] when [span] exceeds `m.region_pool`.
+checked_region_slice(m: ZirModule, span: IdSpan) -> [RegionId] | #err(ZirError) = match zir_region_pool_slice(
+    m,
+    span,
+) {
+    #some(xs) -> xs,
+    #none -> #err(#poolRangeOutOfBounds("region_pool", span.start, span.len, m.region_pool.len)),
+};
+
+/// Computes demand-driven reachability vectors of [m] from [roots] in iterative $O(V + E)$ time.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [roots]: Root selection policy.
+///
+/// ## Returns
+/// `#ok(Reachability)`.
+///
+/// ## Fails
+/// Any error of `check_table_invariants`, [seed_root_funcs], callee-list builders, or `demand_walker_run`.
+compute_reachability(m: ZirModule, roots: TreeShakeRoots) -> #ok(Reachability)
+    | #err(ZirError) = match check_table_invariants(m) {
+    #err(e) -> #err(e),
+    #ok -> {
+        init_seed = SeedState(funcs: fill_bools(m.funcs.len, false), live_funcs: 0, func_queue: []);
+        match seed_root_funcs(m, roots, init_seed) {
+            #err(e) -> #err(e),
+            #ok(seeded) -> match build_region_patch_callees(m) {
+                #err(e) -> #err(e),
+                #ok(patch_callees) -> match build_extra_callees(m) {
+                    #err(e) -> #err(e),
+                    #ok(extra_callees) -> {
+                        init_reach = Reachability(
+                            funcs: seeded.funcs,
+                            regions: fill_bools(m.regions.len, false),
+                            nodes: fill_bools(m.nodes.len, false),
+                            live_funcs: seeded.live_funcs,
+                            live_regions: 0,
+                            live_nodes: 0,
+                        );
+                        walker = demand_walker_new(m, init_reach, seeded.func_queue);
+                        demand_walker_run(m, patch_callees, extra_callees, walker)
+                    },
+                },
+            },
+        }
+    },
+};

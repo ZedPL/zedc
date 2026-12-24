@@ -1,0 +1,432 @@
+//! Static weak term-acyclicity and non-growing rule-set admission check.
+//!
+//! Mirrors: crates/zed-opt/src/egraph/acyclicity.rs in pure `SyntaxMode::DotAssign` Zed. Builds a
+//! constructor-position dependency graph over `(OpSym, arg_pos)` vertices (collapsing AC multiset positions
+//! to `0`), marking edges that embed a variable or ground term at strictly greater constructor depth as
+//! *special* (`growing`). Strictly iterative $O(V + E)$ Tarjan SCC analysis (`opt.egraph.acyclicity_scc`)
+//! verifies no SCC contains a special edge.
+//!
+//! Invariants: a rule set is admitted only when every pattern is valid and no special (growing) edge joins
+//! two vertices of the same SCC; on rejection the report is zeroed and the error names the rule and position;
+//! AC positions are collapsed to `0`. Complexity: $O(V + E)$ over the dependency graph, which is linear in
+//! the total pattern size.
+
+import opt.egraph.acyclicity_scc.{tarjan_scc_int_graph};
+import opt.egraph.pat.{
+    EPAT_TAG,
+    EPat,
+    EPatNode,
+    EmatchError,
+    default_max_pat_nodes,
+    em_err_is_ok,
+    em_err_ok,
+    epat_node_empty,
+    epat_root_node,
+};
+import opt.egraph.pat_ops.{epat_validate, epat_validate_rhs_vars};
+import opt.egraph.rules.{EGraphRewriteRule, rule_empty};
+import ds.id.{set_int};
+import zir.arr.{get_bool, get_int, sort_dedup_ints};
+
+/// Total singleton-key map for packed bitmask radices (`2^32`, `2^32 - 1`, `2^16`, `2^16 - 1`).
+local PACK_MASK = {
+    #u32Base -> 4294967296,
+    #u32Mask -> 4294967295,
+    #u32Shift -> 32,
+    #u16Base -> 65536,
+    #u16Mask -> 65535,
+};
+
+/// Total singleton-key discriminant map for `OpSym` constructor tags (`0=none`, `1..=5`).
+local OP_SYM_TAG = { #none -> 0, #unary -> 1, #binary -> 2, #acMulti -> 3, #ctSelect -> 4, #op -> 5 };
+
+/// Total singleton-key discriminant map for `RuleAdmissionError` variants (`0=ok`, `1..=3`).
+local ADM_ERR_TAG = { #ok -> 0, #invalidPattern -> 1, #directExpansion -> 2, #growingCycle -> 3 };
+
+// --- Constructor Symbols, Position Keys & Diagnostics ---
+
+/// Constructor operator symbol in the weak term-acyclicity dependency graph.
+///
+/// Tag encoding: `1=Unary`, `2=Binary`, `3=AcMulti`, `4=CtSelect`, `5=Op`.
+///
+/// ## Fields
+/// - [tag]: constructor kind (`1..=5`; `0` for none).
+/// - [aux]: inner operator tag (`EUnaryOp`, `EBinOp`, `EAcOp`, or `Op` tag).
+struct OpSym { tag: int, aux: int }
+
+/// Returns a sentinel [OpSym] representing `None`.
+op_sym_none() -> OpSym = OpSym(tag: OP_SYM_TAG[#none], aux: 0);
+
+/// Packs [op] injectively into a non-negative integer key for sorting and deduplication.
+local op_sym_to_int(op: OpSym) -> int = op.tag * PACK_MASK[#u32Base] + bitAnd(op.aux, PACK_MASK[#u32Mask]);
+
+/// Unpacks an integer key produced by [op_sym_to_int] back to [OpSym].
+local op_sym_from_int(k: int) -> OpSym = OpSym(
+    tag: shr(k, PACK_MASK[#u32Shift]),
+    aux: bitAnd(k, PACK_MASK[#u32Mask]),
+);
+
+/// Constructor argument position `(op, pos)` in the dependency graph.
+///
+/// ## Fields
+/// - [op]: enclosing constructor [OpSym].
+/// - [pos]: zero-based argument slot (`0` for unary and symmetric AC operators).
+struct PositionKey { op: OpSym, pos: int }
+
+/// Returns a sentinel [PositionKey].
+pos_key_empty() -> PositionKey = PositionKey(op: op_sym_none(), pos: 0);
+
+/// Tests exact equality of two [PositionKey]s.
+local pos_key_eq(a: PositionKey, b: PositionKey) -> bool = a.op.tag == b.op.tag
+    && a.op.aux == b.op.aux
+    && a.pos == b.pos;
+
+/// Packs [k] injectively into an integer key for $O(1)$ map lookup.
+local pos_key_to_int(k: PositionKey) -> int = op_sym_to_int(k.op) * PACK_MASK[#u16Base]
+    + bitAnd(k.pos, PACK_MASK[#u16Mask]);
+
+/// Summary returned when a rule set passes [check_weak_term_acyclicity].
+///
+/// ## Fields
+/// - [vertices]: number of distinct constructor positions in the dependency graph.
+/// - [edges]: total dependency edges across all admitted rules.
+/// - [special_edges]: number of strictly growing (`special`) edges (all outside cycles).
+/// - [scc_count]: number of strongly connected components inspected.
+struct AcyclicityReport { vertices: int, edges: int, special_edges: int, scc_count: int }
+
+/// Returns a zero-initialized [AcyclicityReport].
+acyclicity_report_zero() -> AcyclicityReport = AcyclicityReport(
+    vertices: 0,
+    edges: 0,
+    special_edges: 0,
+    scc_count: 0,
+);
+
+/// Structured error returned when a rule set fails static weak term-acyclicity admission.
+///
+/// Tag encoding: `0=Ok`, `1=InvalidPattern`, `2=DirectExpansion`, `3=GrowingCycle`.
+///
+/// ## Fields
+/// - [tag]: error discriminant (`0` means admitted).
+/// - [rule_id]: identifier of the offending rule.
+/// - [source]: underlying `EmatchError` (`tag == 1`).
+/// - [position]: violating [PositionKey] inside the growing SCC (`tag == 3`).
+struct RuleAdmissionError { tag: int, rule_id: int, source: EmatchError, position: PositionKey }
+
+/// Constructs a no-error sentinel [RuleAdmissionError] (`tag == 0`).
+adm_err_ok() -> RuleAdmissionError = RuleAdmissionError(
+    tag: ADM_ERR_TAG[#ok],
+    rule_id: 0,
+    source: em_err_ok(),
+    position: pos_key_empty(),
+);
+
+/// Returns `true` iff [err] represents admission success (`err.tag == 0`).
+///
+/// ## Params
+/// - [err]: [RuleAdmissionError] to inspect.
+///
+/// ## Returns
+/// `true` on success.
+adm_err_is_ok(err: RuleAdmissionError) -> bool = err.tag == ADM_ERR_TAG[#ok];
+
+/// Result returned by [check_weak_term_acyclicity].
+///
+/// ## Fields
+/// - [report]: [AcyclicityReport] populated on admission.
+/// - [err]: [RuleAdmissionError] (`tag == 0` on admission).
+struct AcyclicityResult { report: AcyclicityReport, err: RuleAdmissionError }
+
+// --- Pattern Summaries & Intrusive Dependency Graph ---
+
+/// One pattern variable occurrence with its enclosing constructor position and ancestor path.
+///
+/// ## Fields
+/// - [var_id]: `PatVar` index.
+/// - [pos]: immediate enclosing [PositionKey].
+/// - [depth]: constructor depth from pattern root (`>= 1`).
+/// - [ancestors]: full path of enclosing [PositionKey]s from root to [pos].
+struct VarOccurrence { var_id: int, pos: PositionKey, depth: int, ancestors: [PositionKey] }
+
+/// Structural summary of one `EPat` used to emit dependency edges.
+///
+/// ## Fields
+/// - [has_root_op]: `true` when root is a constructor (not a bare variable or constant).
+/// - [root_op]: root constructor [OpSym].
+/// - [max_height]: maximum root-to-leaf depth.
+/// - [ops]: sorted deduplicated constructor [OpSym]s occurring in the pattern.
+/// - [var_occs]: all variable occurrences beneath constructors.
+struct PatSummary {
+    has_root_op: bool,
+    root_op: OpSym,
+    max_height: int,
+    ops: [OpSym],
+    var_occs: [VarOccurrence],
+}
+
+/// Explicit DFS frame for `summarize_pat`.
+///
+/// ## Fields
+/// - [pid]: `PatId` to visit.
+/// - [path]: enclosing [PositionKey] path.
+/// - [depth]: constructor depth.
+struct PatWalkFrame { pid: int, path: [PositionKey], depth: int }
+
+/// Directed constructor-position dependency graph with intrusive adjacency lists.
+///
+/// ## Fields
+/// - [pos_to_id]: `int ->? int` map from packed [PositionKey] to dense vertex id.
+/// - [id_to_pos]: dense vertex id -> [PositionKey].
+/// - [head]: head outgoing edge index per vertex (`-1` if none).
+/// - [to]: target vertex id per edge.
+/// - [special]: `true` for strictly growing (`special`) edges.
+/// - [rule_id]: originating rewrite rule id per edge.
+/// - [next]: next outgoing edge index (`-1` at end).
+/// - [special_count]: total count of special edges.
+struct DepGraph {
+    pos_to_id: int ->? int,
+    id_to_pos: [PositionKey],
+    head: [int],
+    to: [int],
+    special: [bool],
+    rule_id: [int],
+    next: [int],
+    special_count: int,
+}
+
+/// Creates an empty [DepGraph].
+local dep_graph_new() -> DepGraph = DepGraph(
+    pos_to_id: Map(),
+    id_to_pos: [],
+    head: [],
+    to: [],
+    special: [],
+    rule_id: [],
+    next: [],
+    special_count: 0,
+);
+
+/// Interns [key] in [g], returning `(updated_graph, vertex_id)`.
+local dep_intern(g: DepGraph, key: PositionKey) -> (DepGraph, int) {
+    pk = pos_key_to_int(key);
+    match g.pos_to_id.get(pk) {
+        #notFound -> {
+            vid = g.id_to_pos.len;
+            g2 = g with {
+                pos_to_id = g.pos_to_id.set(pk, vid),
+                id_to_pos = g.id_to_pos.push(key),
+                head = g.head.push(-1),
+            };
+            (g2, vid)
+        },
+        hit -> (g, hit),
+    }
+}
+
+/// Adds a directed edge `from -> to` marked [is_special] for [rid] into [g].
+local dep_add_edge(g: DepGraph, from: PositionKey, to: PositionKey, is_special: bool, rid: int) -> DepGraph {
+    (g1, u) = dep_intern(g, from);
+    (g2, v) = dep_intern(g1, to);
+    e_idx = g2.to.len;
+    g2 with {
+        to = g2.to.push(v),
+        special = g2.special.push(is_special),
+        rule_id = g2.rule_id.push(rid),
+        next = g2.next.push(get_int(g2.head, u, -1)),
+        head = set_int(g2.head, u, e_idx),
+        special_count = if is_special then g2.special_count + 1 else g2.special_count,
+    }
+}
+
+/// Extracts the constructor [OpSym] of [node], returning `(false, op_sym_none())` for leaves.
+local op_sym_of(node: EPatNode) -> (bool, OpSym) {
+    if node.tag == EPAT_TAG[#unary] { (true, OpSym(tag: OP_SYM_TAG[#unary], aux: node.op)) } else if node.tag
+        == EPAT_TAG[#binary] { (true, OpSym(tag: OP_SYM_TAG[#binary], aux: node.op)) } else if node.tag
+        == EPAT_TAG[#acMulti] { (true, OpSym(tag: OP_SYM_TAG[#acMulti], aux: node.op)) } else if node.tag
+        == EPAT_TAG[#ctSelect] { (true, OpSym(tag: OP_SYM_TAG[#ctSelect], aux: 0)) } else if node.tag
+        == EPAT_TAG[#op] { (true, OpSym(tag: OP_SYM_TAG[#op], aux: node.op)) } else { (false, op_sym_none()) }
+}
+
+/// Summarizes [pat] iteratively to collect root op, height, constructor ops, and var occurrences.
+local summarize_pat(pat: EPat) -> PatSummary {
+    (has_root, root_op) = op_sym_of(epat_root_node(pat));
+    empty_path: [PositionKey] = [];
+    init_fr = PatWalkFrame(pid: pat.root, path: empty_path, depth: 0);
+    walk = loop {
+        initial sbuf: [PatWalkFrame] = [init_fr];
+        initial stop = 1;
+        initial .max_h = 0;
+        initial .raw_ops: [int] = [];
+        initial .occs: [VarOccurrence] = [];
+        while stop > 0;
+        t_pop = stop - 1;
+        fr: PatWalkFrame = sbuf[t_pop]
+            else #outOfBounds -> @sentinel PatWalkFrame(pid: 0, path: [], depth: 0);
+        if fr.depth > max_h {
+            max_h' = fr.depth;
+        };
+        pid = fr.pid;
+        nd = pat.nodes[pid] else #outOfBounds -> @sentinel epat_node_empty();
+        if nd.tag == EPAT_TAG[#var] {
+            if fr.path.len > 0 {
+                pos = fr.path[fr.path.len - 1];
+                occs' = occs.push(VarOccurrence(var_id: nd.op, pos:, depth: fr.depth, ancestors: fr.path));
+            };
+            stop' = t_pop;
+        } else {
+            (is_op, op) = op_sym_of(nd);
+            if is_op {
+                raw_ops' = raw_ops.push(op_sym_to_int(op));
+                ex = loop j {
+                    initial .sb = sbuf;
+                    initial .st = t_pop;
+                    while j < nd.children.len;
+                    pos_slot = if op.tag == OP_SYM_TAG[#acMulti] then 0 else j;
+                    cpath = fr.path.push(PositionKey(op:, pos: pos_slot));
+                    cfr = PatWalkFrame(pid: get_int(nd.children, j, 0), path: cpath, depth: fr.depth + 1);
+                    if st < sb.len {
+                        sb' = sb.set(st, cfr);
+                    } else {
+                        sb' = sb.push(cfr);
+                    };
+                    st' = st + 1;
+                };
+                sbuf' = ex.sb;
+                stop' = ex.st;
+            } else {
+                stop' = t_pop;
+            };
+        };
+    };
+    uniq_ints = sort_dedup_ints(walk.raw_ops);
+    ops = loop i {
+        initial .out: [OpSym] = [];
+        while i < uniq_ints.len;
+        out' = out.push(op_sym_from_int(get_int(uniq_ints, i, 0)));
+    }.out;
+    PatSummary(has_root_op: has_root, root_op:, max_height: walk.max_h, ops:, var_occs: walk.occs)
+}
+
+/// Validates patterns and emits dependency edges for one [rule] into [g].
+local add_rule_edges(g: DepGraph, rule: EGraphRewriteRule) -> (DepGraph, RuleAdmissionError) {
+    e1 = epat_validate(rule.lhs, default_max_pat_nodes());
+    e2 = if em_err_is_ok(e1) then epat_validate(rule.rhs, default_max_pat_nodes()) else e1;
+    e3 = if em_err_is_ok(e2) then epat_validate_rhs_vars(rule.rhs, rule.lhs) else e2;
+    if !em_err_is_ok(e3) {
+        (
+            g,
+            RuleAdmissionError(
+                tag: ADM_ERR_TAG[#invalidPattern],
+                rule_id: rule.id,
+                source: e3,
+                position: pos_key_empty(),
+            ),
+        )
+    } else {
+        ls = summarize_pat(rule.lhs);
+        rs = summarize_pat(rule.rhs);
+        if !ls.has_root_op {
+            if rs.has_root_op {
+                (
+                    g,
+                    RuleAdmissionError(
+                        tag: ADM_ERR_TAG[#directExpansion],
+                        rule_id: rule.id,
+                        source: em_err_ok(),
+                        position: pos_key_empty(),
+                    ),
+                )
+            } else { (g, adm_err_ok()) }
+        } else {
+            // Emit variable-flow edges (marked growing whenever RHS depth exceeds LHS depth).
+            g1 = loop li {
+                initial .ga = g;
+                while li < ls.var_occs.len;
+                lo = ls.var_occs[li];
+                ga' = loop ri {
+                    initial .gb = ga;
+                    while ri < rs.var_occs.len;
+                    ro = rs.var_occs[ri];
+                    if lo.var_id == ro.var_id {
+                        growing = ro.depth > lo.depth;
+                        gb1 = dep_add_edge(gb, lo.pos, ro.pos, growing, rule.id);
+                        gb' = loop ai {
+                            initial .gc = gb1;
+                            while ai < ro.ancestors.len;
+                            anc = ro.ancestors[ai];
+                            if !pos_key_eq(anc, ro.pos) {
+                                gc' = dep_add_edge(gc, lo.pos, anc, growing, rule.id);
+                            };
+                        }.gc;
+                    };
+                }.gb;
+            }.ga;
+            // Emit height-growth or ground-constructor edges from LHS root position 0.
+            from0 = PositionKey(op: ls.root_op, pos: 0);
+            emit_special = rs.max_height > ls.max_height;
+            emit_ground = !emit_special && ls.var_occs.len == 0 && rs.ops.len > 0;
+            g2 = if emit_special || emit_ground {
+                loop oi {
+                    initial .ga = g1;
+                    while oi < rs.ops.len;
+                    rop = rs.ops[oi];
+                    ga' = dep_add_edge(ga, from0, PositionKey(op: rop, pos: 0), emit_special, rule.id);
+                }.ga
+            } else { g1 };
+            (g2, adm_err_ok())
+        }
+    }
+}
+
+/// Statically verifies that [rules] is weakly term-acyclic strictly iteratively in $O(|\text{rules}|)$.
+///
+/// ## Params
+/// - [rules]: candidate rewrite rule set.
+///
+/// ## Returns
+/// [AcyclicityResult] with `err.tag == 0` on admission, else structured [RuleAdmissionError].
+check_weak_term_acyclicity(rules: [EGraphRewriteRule]) -> AcyclicityResult {
+    built = loop i {
+        initial .g = dep_graph_new();
+        initial .err = adm_err_ok();
+        while i < rules.len && adm_err_is_ok(err);
+        rule = rules[i];
+        (g2, rerr) = add_rule_edges(g, rule);
+        g' = g2;
+        err' = rerr;
+    };
+    if !adm_err_is_ok(built.err) { AcyclicityResult(report: acyclicity_report_zero(), err: built.err) } else {
+        g = built.g;
+        (scc_ids, scc_count) = tarjan_scc_int_graph(g.id_to_pos.len, g.head, g.to, g.next);
+        // Reject if any special (`growing`) edge connects two vertices in the same SCC.
+        cyc_err = loop u {
+            initial .err = adm_err_ok();
+            while u < g.head.len && adm_err_is_ok(err);
+            err' = loop {
+                initial e = get_int(g.head, u, -1);
+                initial .e2 = adm_err_ok();
+                while e != -1 && adm_err_is_ok(e2);
+                is_sp = get_bool(g.special, e, false);
+                v = get_int(g.to, e, 0);
+                if is_sp && get_int(scc_ids, u, -1) == get_int(scc_ids, v, -2) {
+                    e2' = RuleAdmissionError(
+                        tag: ADM_ERR_TAG[#growingCycle],
+                        rule_id: get_int(g.rule_id, e, 0),
+                        source: em_err_ok(),
+                        position: g.id_to_pos[u] else #outOfBounds -> @sentinel pos_key_empty(),
+                    );
+                };
+                e' = get_int(g.next, e, -1);
+            }.e2;
+        }.err;
+        if !adm_err_is_ok(cyc_err) { AcyclicityResult(report: acyclicity_report_zero(), err: cyc_err) } else {
+            rep = AcyclicityReport(
+                vertices: g.id_to_pos.len,
+                edges: g.to.len,
+                special_edges: g.special_count,
+                scc_count:,
+            );
+            AcyclicityResult(report: rep, err: adm_err_ok())
+        }
+    }
+}

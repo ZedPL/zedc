@@ -1,0 +1,442 @@
+//! Live-range-tightening pure-read scheduler for `zir.rc_liveness`.
+//!
+//! Hoists live, pure, total, non-consuming borrow-read operations (and their pure scalar/constant dependency
+//! cones) ahead of independent CoW mutators, control-flow nodes (`#gamma`, `#elseHandle`, `#theta`), and
+//! calls that consume the same RC-tracked value. All data dependencies and the relative order of anchored
+//! nodes are strictly preserved.
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness/schedule.rs
+
+import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import zir.arr.{contains_int, get_bool, get_int};
+import zir.error.{ZirError};
+import zir.facts_repr.{edge_fact_needs_rc};
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, PrimOp};
+import zir.prim_meta.{prim_is_cow_mutator};
+import zir.rc_liveness.order.{collect_child_regions_vec, local_producers_tree};
+import zir.rc_liveness.tree.{RegionTreeIndex, region_tree_outer_live_in};
+
+/// Pure, total, non-consuming borrow reads whose earlier evaluation shortens RC live ranges and enables
+/// `rc == 1` reuse, moves, and early drops.
+local is_pure_borrow_read_prim(op: PrimOp) -> bool = match op {
+    (#recordGet(_) | #tupleGet(_) | #arrayLen | #arrayGet | #mapLen | #mapGet | #mapContains) -> true,
+    (#setLen | #setContains | #bytesLen | #bytesGet | #strLen | #strByteLen | #strByteAt) -> true,
+    (#strCharAt | #rangeLen | #rangeGet | #rangeContains | #atomIs(_) | #atomTag | #atomPayload) -> true,
+    #isAnyAtom -> true,
+    _ -> false,
+};
+
+/// Pure, total, non-consuming nodes safe to move ahead of independent anchored nodes when feeding a promoted
+/// borrow-read of an RC-tracked value.
+local is_pure_hoist_dep(kind: NodeKind) -> bool = match kind {
+    #constVal(_) -> true,
+    #prim(op) -> is_pure_borrow_read_prim(op)
+        || match op {
+            (#add | #sub | #mul | #neg | #abs | #eq | #ne | #lt | #le | #gt | #ge) -> true,
+            (#and | #or | #not | #xor | #bitAnd | #bitOr | #bitXor | #bitNot | #shl | #shr) -> true,
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Consumers where avoiding an `rc == 2` duplicate unlocks in-place CoW reuse, `moved_outer` ownership
+/// transfer, outcome restitution, or `DismantleTake`.
+local is_cow_or_ctrl_consumer(kind: NodeKind) -> bool = match kind {
+    #prim(op) -> prim_is_cow_mutator(op),
+    (#gamma(_) | #elseHandle(_, _, _) | #theta(_) | #apply(_)) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [vid] carries an RC-tracked edge fact in [m].
+local value_needs_rc(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(ef) -> edge_fact_needs_rc(ef),
+};
+
+/// Returns the single producing `NodeId` of an `#elseBody` region result so the fallible body result remains
+/// anchored during pure-read hoisting.
+local else_body_result_node(m: ZirModule, rid: RegionId, reg: Region) -> #none | #some(NodeId) {
+    if reg.kind != #elseBody || reg.results.len != 1 { #none } else {
+        rv = reg.results[0];
+        if rv < 0 || rv >= m.values.len { #none } else {
+            vdef = m.values[rv];
+            if vdef.region != rid { #none } else {
+                match vdef.origin { #nodeOutput(node, _) -> #some(node), _ -> #none }
+            }
+        }
+    }
+}
+
+/// Inserts RC-tracked inputs of [nid] and `outer_live_in` values of its direct child regions into
+/// [consumed_rc].
+local record_consumed_rc(
+    m: ZirModule,
+    nid: NodeId,
+    kind: NodeKind,
+    tree: RegionTreeIndex,
+    consumed_rc: BitSet,
+) -> BitSet {
+    empty_v: [ValueId] = [];
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+    c1 = loop i {
+        initial .bs = consumed_rc;
+        while i < ins.len;
+        inp = ins[i];
+        if value_needs_rc(m, inp) {
+            (bs2, _) = bitset_insert(bs, inp);
+            bs' = bs2;
+        };
+    }.bs;
+    kids = collect_child_regions_vec(m, kind);
+    loop ki {
+        initial .bs = c1;
+        while ki < kids.len;
+        ovs = region_tree_outer_live_in(tree, kids[ki]);
+        bs' = loop oi {
+            initial .b = bs;
+            while oi < ovs.len;
+            ov = ovs[oi];
+            if value_needs_rc(m, ov) {
+                (b2, _) = bitset_insert(b, ov);
+                b' = b2;
+            };
+        }.b;
+    }.bs
+}
+
+/// Classification result for [classify_nodes]: per-position `anchored` and `promote` masks.
+local struct ClassifyResult { anchored: [bool], promote: [bool] }
+
+/// Classifies every node in [base_order] as anchored vs hoistable and identifies pure borrow-reads whose
+/// inputs were already consumed by an earlier CoW or control-flow node.
+///
+/// Bails out with `#none` if any node is `#writeHoleSlot` or no promotion candidate exists.
+local classify_nodes(
+    m: ZirModule,
+    base_order: [NodeId],
+    tree: RegionTreeIndex,
+    pinned: #none | #some(NodeId),
+) -> #none | #some(ClassifyResult) {
+    n = base_order.len;
+    empty_v: [ValueId] = [];
+    res = loop pos {
+        initial .anc = fill_bools(n, false);
+        initial .prom = fill_bools(n, false);
+        initial .crc = bitset_with_capacity(m.values.len);
+        initial .has_cand = false;
+        initial .bail = false;
+        while pos < n && !bail;
+        nid = base_order[pos];
+        if nid < 0 || nid >= m.nodes.len {
+            bail' = true;
+        } else {
+            nd = m.nodes[nid];
+            is_hole = match nd.kind { #prim(#writeHoleSlot) -> true, _ -> false };
+            if is_hole {
+                bail' = true;
+            } else {
+                is_pin = match pinned { #some(p) -> p == nid, #none -> false };
+                is_anc = is_pin || !is_pure_hoist_dep(nd.kind);
+                anc' = set_bool(anc, pos, is_anc);
+                if is_anc {
+                    if is_cow_or_ctrl_consumer(nd.kind) {
+                        crc' = record_consumed_rc(m, nid, nd.kind, tree, crc);
+                    };
+                } else {
+                    is_read = match nd.kind { #prim(op) -> is_pure_borrow_read_prim(op), _ -> false };
+                    if is_read {
+                        ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+                        hits = loop ii {
+                            initial .h = false;
+                            while ii < ins.len && !h;
+                            if bitset_contains(crc, ins[ii]) {
+                                h' = true;
+                            };
+                        }.h;
+                        if hits {
+                            prom' = set_bool(prom, pos, true);
+                            has_cand' = true;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if res.bail || !res.has_cand { #none } else {
+        #some(ClassifyResult(anchored: res.anc, promote: res.prom))
+    }
+}
+
+/// Bounds-safe successor-row lookup with an explicit `@sentinel` fallback.
+local succ_row(succs: [[int]], i: int) -> [int] {
+    empty_i: [int] = [];
+    succs[i] else #outOfBounds -> @sentinel empty_i
+}
+
+/// Appends edge `src -> dst` to `succs` and increments `indeg[dst]` preserving `RC == 1` ownership.
+local add_dag_edge(succs: [[int]], indeg: [int], src: int, dst: int) -> ([[int]], [int]) {
+    empty_i: [int] = [];
+    row = succ_row(succs, src);
+    // Detach `succs[src]` before pushing so `row` stays uniquely owned (`RC == 1`).
+    s0 = succs.set(src, empty_i) else #outOfBounds -> @sentinel succs;
+    s1 = s0.set(src, row.push(dst)) else #outOfBounds -> @sentinel s0;
+    d1 = set_int(indeg, dst, get_int(indeg, dst, 0) + 1);
+    (s1, d1)
+}
+
+/// Builds the intra-region scheduling DAG `(succs, indeg)` preserving all data dependencies and the relative
+/// order of every anchored node.
+local build_schedule_dag(
+    m: ZirModule,
+    rid: RegionId,
+    base_order: [NodeId],
+    tree: RegionTreeIndex,
+    local_pos: [int],
+    anchored: [bool],
+) -> ([[int]], [int]) {
+    n = base_order.len;
+    init_succs = loop i {
+        initial .acc: [[int]] = [];
+        while i < n;
+        empty_i: [int] = [];
+        acc' = acc.push(empty_i);
+    }.acc;
+    res = loop pos {
+        initial .succs = init_succs;
+        initial .indeg = fill_ints(n, 0);
+        initial .prev_anc = -1;
+        while pos < n;
+        nid = base_order[pos];
+        prods = local_producers_tree(m, rid, nid, tree);
+        st = loop pi {
+            initial .s = succs;
+            initial .d = indeg;
+            while pi < prods.len;
+            dp = get_int(local_pos, prods[pi], -1);
+            if dp >= 0 && dp < n {
+                (s2, d2) = add_dag_edge(s, d, dp, pos);
+                s' = s2;
+                d' = d2;
+            };
+        };
+        if get_bool(anchored, pos, false) {
+            if prev_anc >= 0 {
+                (s3, d3) = add_dag_edge(st.s, st.d, prev_anc, pos);
+                succs' = s3;
+                indeg' = d3;
+            } else {
+                succs' = st.s;
+                indeg' = st.d;
+            };
+            prev_anc' = pos;
+        } else {
+            succs' = st.s;
+            indeg' = st.d;
+        };
+    };
+    (res.succs, res.indeg)
+}
+
+/// Drops dead promotions (nodes with no intra-region successors and no output in `reg.results`).
+local prune_dead_promotions(
+    m: ZirModule,
+    reg: Region,
+    base_order: [NodeId],
+    succs: [[int]],
+    promote: [bool],
+) -> ([bool], bool) {
+    empty_v: [ValueId] = [];
+    res = loop pos {
+        initial .p = promote;
+        initial .any_live = false;
+        while pos < base_order.len;
+        if get_bool(p, pos, false) {
+            has_succ = succ_row(succs, pos).len > 0;
+            used = if has_succ { true } else {
+                outs = match zir_node_outputs(m, base_order[pos]) { #none -> empty_v, #some(xs) -> xs };
+                loop oi {
+                    initial .hit = false;
+                    while oi < outs.len && !hit;
+                    if contains_int(reg.results, outs[oi]) {
+                        hit' = true;
+                    };
+                }.hit
+            };
+            if used {
+                any_live' = true;
+            } else {
+                p' = set_bool(p, pos, false);
+            };
+        };
+    };
+    (res.p, res.any_live)
+}
+
+/// Propagates promotion flags backward through unanchored pure dependency cones in reverse topological order.
+local propagate_promote_cones(
+    m: ZirModule,
+    rid: RegionId,
+    base_order: [NodeId],
+    tree: RegionTreeIndex,
+    local_pos: [int],
+    anchored: [bool],
+    promote: [bool],
+) -> [bool] {
+    n = base_order.len;
+    loop step {
+        initial .p = promote;
+        while step < n;
+        pos = n - 1 - step;
+        if get_bool(p, pos, false) {
+            prods = local_producers_tree(m, rid, get_int(base_order, pos, -1), tree);
+            p' = loop pi {
+                initial .q = p;
+                while pi < prods.len;
+                dp = get_int(local_pos, prods[pi], -1);
+                if dp >= 0 && dp < n && !get_bool(anchored, dp, true) {
+                    q' = set_bool(q, dp, true);
+                };
+            }.q;
+        };
+    }.p
+}
+
+/// Pushes [key] into a binary min-heap [h] in `O(log n)` time.
+local heap_push(h: [int], key: int) -> [int] {
+    h0 = h.push(key);
+    loop {
+        initial .arr = h0;
+        initial idx = h0.len - 1;
+        while idx > 0;
+        parent = (idx - 1) div 2;
+        pv = get_int(arr, parent, 0);
+        cv = get_int(arr, idx, 0);
+        if cv < pv {
+            arr' = set_int(set_int(arr, idx, pv), parent, cv);
+            idx' = parent;
+        } else {
+            break;
+        };
+    }.arr
+}
+
+/// Pops the minimum key from non-empty binary min-heap [h] in `O(log n)` time.
+local heap_pop(h: [int]) -> ([int], int) {
+    top = get_int(h, 0, 0);
+    match h.pop() {
+        #empty -> (h, top),
+        (h1, last) -> if h1.len == 0 { (h1, top) } else {
+            h2 = set_int(h1, 0, last);
+            n = h2.len;
+            sifted = loop {
+                initial .arr = h2;
+                initial idx = 0;
+                while idx * 2 + 1 < n;
+                left = idx * 2 + 1;
+                right = left + 1;
+                lv = get_int(arr, left, 0);
+                best = if right < n && get_int(arr, right, 0) < lv then right else left;
+                bv = get_int(arr, best, 0);
+                cv = get_int(arr, idx, 0);
+                if bv < cv {
+                    arr' = set_int(set_int(arr, idx, bv), best, cv);
+                    idx' = best;
+                } else {
+                    break;
+                };
+            }.arr;
+            (sifted, top)
+        },
+    }
+}
+
+/// Runs priority Kahn scheduling in `O((V + E) log V)` time, preferring promoted positions (`key < n`) over
+/// non-promoted positions (`key >= n`) and breaking ties by ascending original `base_order` position.
+local run_priority_kahn(base_order: [NodeId], promote: [bool], succs: [[int]], indeg: [int]) -> [NodeId] {
+    n = base_order.len;
+    init_heap = loop pos {
+        initial .h: [int] = [];
+        while pos < n;
+        if get_int(indeg, pos, 1) == 0 {
+            key = if get_bool(promote, pos, false) then pos else n + pos;
+            h' = heap_push(h, key);
+        };
+    }.h;
+    loop {
+        initial h = init_heap;
+        initial deg = indeg;
+        initial .out: [NodeId] = [];
+        while h.len > 0;
+        (h1, key) = heap_pop(h);
+        pos = if key >= n then key - n else key;
+        out' = out.push(get_int(base_order, pos, 0));
+        row = succ_row(succs, pos);
+        st = loop si {
+            initial .hq = h1;
+            initial .dg = deg;
+            while si < row.len;
+            nxt = row[si];
+            nd = get_int(dg, nxt, 0) - 1;
+            dg' = set_int(dg, nxt, nd);
+            if nd == 0 {
+                nk = if get_bool(promote, nxt, false) then nxt else n + nxt;
+                hq' = heap_push(hq, nk);
+            };
+        };
+        h' = st.hq;
+        deg' = st.dg;
+    }.out
+}
+
+/// Reorders a valid topological [base_order] of [rid] in `O((V + E) log V)` time by hoisting live pure RC
+/// borrow-reads ahead of independent CoW/control consumers of the same RC value, taking an `O(V + E)` fast
+/// path when no conflict exists.
+///
+/// Mirrors `crates/zed-zir/src/rc_liveness/schedule.rs::tighten_region_order`.
+///
+/// ## Params
+/// - [m]: Enclosing `ZirModule`.
+/// - [rid]: Region being scheduled.
+/// - [base_order]: Valid topological node order of [rid].
+/// - [tree]: Precomputed `RegionTreeIndex`.
+/// - [local_pos]: Reusable scratch table (`-1` outside [rid]), cleared back to `-1` before return.
+///
+/// ## Returns
+/// `(tightened_order, cleared_local_pos)` or `#err(ZirError)`.
+tighten_region_order(
+    m: ZirModule,
+    rid: RegionId,
+    base_order: [NodeId],
+    tree: RegionTreeIndex,
+    local_pos: [int],
+) -> ([NodeId], [int]) | #err(ZirError) {
+    if base_order.len <= 1 || rid < 0 || rid >= m.regions.len { (base_order, local_pos) } else {
+        reg = m.regions[rid];
+        pinned = else_body_result_node(m, rid, reg);
+        match classify_nodes(m, base_order, tree, pinned) {
+            #none -> (base_order, local_pos),
+            #some(cls) -> {
+                lp1 = loop pos {
+                    initial .lp = local_pos;
+                    while pos < base_order.len;
+                    lp' = set_int(lp, base_order[pos], pos);
+                }.lp;
+                (succs, indeg) = build_schedule_dag(m, rid, base_order, tree, lp1, cls.anchored);
+                (prom1, has_live) = prune_dead_promotions(m, reg, base_order, succs, cls.promote);
+                ord = if !has_live { base_order } else {
+                    prom2 = propagate_promote_cones(m, rid, base_order, tree, lp1, cls.anchored, prom1);
+                    run_priority_kahn(base_order, prom2, succs, indeg)
+                };
+                lp_clear = loop pos {
+                    initial .lp = lp1;
+                    while pos < base_order.len;
+                    lp' = set_int(lp, base_order[pos], -1);
+                }.lp;
+                (ord, lp_clear)
+            },
+        }
+    }
+}

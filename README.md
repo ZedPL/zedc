@@ -1,0 +1,330 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Zed programming language" width="420">
+</p>
+
+<p align="center">
+  <strong>Deterministic, race-free, pause-free dataflow systems &amp; numerical programming</strong><br>
+  <a href="https://github.com/ZedPL/zedc/wiki">Wiki</a> ·
+  <a href="https://github.com/ZedPL/zedc/wiki/Features">Features</a> ·
+  <a href="https://github.com/ZedPL/zedc/wiki/Command-Line-Options">Command-Line Options</a> ·
+  <a href="https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh"><code>zedi</code> &amp; <code>zedsh</code></a> ·
+  <a href="https://zedpl.org/">Playground &amp; Lessons</a> ·
+  <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
+  <a href="design/README.md">Language Spec</a> ·
+  <a href="design/ZED_AUTHORING_PROMPT.md">Authoring Prompt</a> ·
+  <a href="docs/RELEASE_NOTES_v0.9.0.md">Release Notes</a>
+</p>
+
+---
+
+# Zed Compiler & Runtime (`v0.9.0`)
+
+**Zed** is a general-purpose dataflow programming language built on a single foundational premise: **removing the ability to read the "current" value of a mutable place turns every program's source text into an explicit, acyclic value-dependency DAG**.
+
+From that single premise follow automatic multicore and GPU parallelization, zero data races, exact pause-free Perceus reference counting with `RC == 1` in-place reuse and zero-RAM register streaming, bit-identical deterministic parallel reductions (`1-core == N-core`), set-theoretic failure-as-data typing (`T | #atom` with single-`else` multi-arm recovery), universal partial-evaluation staging (`mix` & Futamura projections), and spreadsheet-style reactive incrementality.
+
+- **New to Zed?** Start with the **[Zed Wiki](https://github.com/ZedPL/zedc/wiki)**, browse the full **[Features](https://github.com/ZedPL/zedc/wiki/Features)** catalog, read **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)**, or try live lessons in your browser at **[zedpl.org](https://zedpl.org/)**.
+- **Looking for flags & subcommands?** See **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** in the Wiki (or [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)).
+
+---
+
+## The Zed Toolchain (`zedc`, `zedi`, `zedsh`)
+
+Installing `zedpl` gives you three standalone binaries (see [Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options) and the [`zedi` & `zedsh` Scripting & Shell Guide](https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh) with 12 Bash-to-Zed examples):
+
+| Binary | What It Is | Typical Usage |
+| --- | --- | --- |
+| **`zedc`** | **Compiler, Verifier, Formatter, Test/PMU Runner, LSP & MCP Server.** Compiles `.zed` programs into standalone native executables (`< 1 MB` stripped) across 6 OS×ISA targets + WASI Preview 1 + CUDA/SPIR-V GPUs with zero external SDKs; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware-PMU tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server (`zedc lsp`) and the 20-tool AI agent MCP server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
+| **`zedi`** (*"Jedi"*) | **Standalone Interpreter, JIT Script Runner & Interactive REPL.** Evaluates Zed expressions, scripts, stdin pipelines, and multi-line interactive REPL sessions directly with no explicit build step (JIT-compiled by default, or `--interp` for the reference kernel interpreter). | `zedi` *(interactive REPL)*<br>`zedi -e '1 + 2 * 3'`<br>`zedi script.zed arg1 arg2`<br>`zedi --interp script.zed` · `zedi -` *(stdin)* |
+| **`zedsh`** | **Zed-Syntax Interactive & Scripting Shell.** A `/etc/shells`-compatible interactive and scripting shell powered by Zed syntax (`#!/usr/bin/env zedsh`), featuring backtick external commands (`` `git status` ``), structured `with prop: val` options, single-stream `\|` pipelines, and failure-as-data error handling instead of silent exit-code swallowing. | `zedsh` *(interactive shell)*<br>`zedsh -c '<code...>'`<br>`zedsh deploy.zed arg1` |
+
+---
+
+## Installation
+
+Install signed binaries for **`zedc`**, **`zedi`**, and **`zedsh`** with one command (SHA-256 verified):
+
+- **macOS & Linux (`x86_64` & `aarch64`):**
+  ```bash
+  curl -fsSL https://zedpl.org/install.sh | sh
+  ```
+- **Windows (`x86_64` & `ARM64`, Authenticode-signed):**
+  ```powershell
+  irm https://zedpl.org/install.ps1 | iex
+  ```
+
+Verify your installation:
+
+```bash
+zedc --version && zedi --version && zedsh --version
+```
+
+For platform package managers and alternative channels — **Homebrew, Fedora/RHEL COPR, Debian/Ubuntu `.deb`, Arch Linux & Omarchy `.pkg.tar.zst`, Nix Flakes, Scoop, WinGet, Chocolatey, PyPI (`uv`/`pip`), Docker/GHCR, GitHub Actions (`ZedPL/setup-zed`), portable WASI (`wasmtime`), and direct release archives** — see **[INSTALL.md](https://github.com/ZedPL/zedc/blob/main/INSTALL.md)**.
+
+---
+
+## Your First 60 Seconds with Zed
+
+New to Zed? Here is a complete walkthrough from a blank file to a standalone native executable.
+
+1. **Try an instant one-liner or interactive REPL with `zedi`** (no files needed):
+   ```bash
+   zedi -e '([1, 2, 3, 4] >< (+))'
+   # or launch the interactive REPL:
+   zedi
+   ```
+
+2. **Save your first Zed program as `hello.zed`:**
+   ```zed
+   //! First Zed program: bounded domain, inline unit tests, parallel fold, and stdout output.
+
+   /// Maps a 0..=15 nibble to its ASCII hex character.
+   hex_digit(n: int[0..=15]) -> Utf8String {
+       code = if n < 10 then 48 + n else 87 + n;
+       from_codepoint(code)
+   } test { 0 -> "0", 9 -> "9", 10 -> "a", 15 -> "f" }
+
+   /// Sums an array using deterministic parallel tree reduction (`><`), or `0` if empty.
+   sum_all(xs: [int]) -> int = xs >< (+) else #empty -> @sentinel 0 test {
+       [] -> 0,
+       [1, 2, 3, 4] -> 10,
+   }
+
+   /// Entry point: writes to stdout via the explicit `MainArgs` capability.
+   main(m: MainArgs) {
+       hex = hex_digit(10);
+       total = sum_all([1, 2, 3, 4]);
+       m.stdout <- "Hello from Zed!\n10 in hex is ${hex}; sum is ${total}\n";
+   }
+   ```
+   A few things to notice right away:
+   - **`int[0..=15]`** is a compile-time bounded integer domain — calling `hex_digit(16)` is rejected statically, with zero runtime overhead.
+   - **`test { ... }`** attaches inline unit tests directly to any function.
+   - **`xs >< (+)`** reduces an array in parallel with bit-identical results across 1 or N cores; **`else #empty -> @sentinel 0`** explicitly handles the empty-array failure atom (Zed has no `null` and no hidden exceptions).
+   - **`m: MainArgs`** is an explicit OS capability — pure functions have no ambient I/O, while `main` writes explicitly to `m.stdout <- "..."`.
+
+3. **Format, statically verify, run tests, execute, and compile to a native binary:**
+   ```bash
+   zedc fmt --check hello.zed              # Canonical 110-column formatter
+   zedc check --deny-warnings hello.zed    # Static domain, failure, unit & warning check
+   zedc test hello.zed                     # Runs all 6 inline `test { ... }` cases
+   zedc run hello.zed                      # Compiles & runs immediately via JIT
+   zedc build --strip --no-dwarf hello.zed -o hello && ./hello
+   ```
+
+4. **Cross-compile from any OS to macOS, Windows, Linux, or WebAssembly — zero external SDKs:**
+   ```bash
+   zedc build --target aarch64-macos --strip --no-dwarf hello.zed -o hello-macos
+   zedc build --target x86_64-windows --strip --no-dwarf hello.zed -o hello.exe
+   zedc build --target wasm32-wasip1 --wasi hello.zed -o hello.wasm
+   ```
+
+5. **Explore interactively in your browser:** Try the 8-lesson visual showcase and live playground (no install required) at **[zedpl.org](https://zedpl.org/)**, or read the [Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide) on the Wiki.
+
+---
+
+## Editor Support, VS Code Extension & TextMate Grammar
+
+Official IDE support — `zedc lsp` diagnostics, hover, goto-definition, completions, formatting, AST search, visual DAG margin, pure watch probes, reactive `.znb` sketchbook notebooks, syntax highlighting (`scopeName: "source.zed"` for `*.zed`, `*.znb`, `*.zmd`, plus `#!/usr/bin/env zedc|zedi|zedsh` shebang detection), bracket/indentation rules, and Zed snippets — is published as **`zedpl.zed-language-server`** ([`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/)) and backed by the standalone TextMate bundle in [`editors/textmate/`](editors/textmate/README.md):
+
+- **VS Code Extension ([VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=zedpl.zed-language-server)):** Works in VS Code, Cursor, Windsurf, and other Marketplace-compatible editors:
+  ```bash
+  code --install-extension zedpl.zed-language-server
+  ```
+- **Open VSX Extension ([Open VSX Registry](https://open-vsx.org/extension/zedpl/zed-language-server)):** For VSCodium, Positron, Eclipse Theia, and open-source VS Code forks:
+  ```bash
+  codium --install-extension zedpl.zed-language-server
+  ```
+- **Standalone TextMate Highlighting Mode ([`editors/textmate/`](editors/textmate/README.md)):** Use the GitHub-Linguist-compliant Oniguruma TextMate grammar directly in TextMate, Sublime Text, JetBrains IDEs (*Settings → Editor → TextMate Bundles*), Shiki, or any TextMate-compatible highlighter:
+  - Grammar: [`editors/textmate/zed.tmLanguage.json`](editors/textmate/zed.tmLanguage.json)
+  - Language configuration: [`editors/textmate/language-configuration.json`](editors/textmate/language-configuration.json)
+  - Snippets: [`editors/textmate/snippets/zed.json`](editors/textmate/snippets/zed.json)
+  - Grammar verification suite: [`editors/textmate/verify_grammar.mjs`](editors/textmate/verify_grammar.mjs)
+- **Language Server (`zedc lsp`):** Built into `zedc` for any LSP-capable editor (Neovim, Helix, Emacs, Sublime LSP) with incremental diagnostics, hover types, goto-definition, references, completions, inlay hints, code actions (`@sentinel`, disjoint `else` rewrites), AST structural search (`zed/astSearch`), rename, and 110-column formatting.
+
+---
+
+## MCP Server Setup (`zedc mcp`) for AI Agent Harnesses
+
+Because Zed is a brand-new programming language, frontier LLMs have little or no Zed code in their pre-training data. That is not a problem when working with AI coding agents: `zedc` ships with a built-in **Model Context Protocol (MCP)** server (`zedc mcp`) that gives any MCP-compatible agent everything it needs on demand:
+
+- **Complete embedded language documentation & authoring prompt:** Served live as MCP resources and prompts (`zed://prompt/authoring` / `zed-authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://grammar/full`, and `zed://skills/<topic>`), teaching your agent idiomatic Zed syntax, idioms, testing workflow, and compiler rules automatically.
+- **Live semantic context directly from the Zed Language Server (LSP) & compiler (`20` tools):** 7 core compiler/skill tools (`dev`, `explain`, `skills`, `ports`, `cover`, `patch_apply`, `skill_prompt`) plus **13 `lsp_*` semantic tools** (`lsp_diagnostics`, `lsp_hover`, `lsp_definition`, `lsp_references`, `lsp_document_symbols`, `lsp_workspace_symbols`, `lsp_completions`, `lsp_inlay_hints`, `lsp_code_actions`, `lsp_rename_preview`, `lsp_format`, `lsp_semantic_tokens`, `lsp_ast_match`).
+
+Instead of guessing syntax or hallucinating APIs, your agent reads the authoritative spec directly from `zedc mcp` and iterates against live compiler types, diagnostics, tests, and quick-fixes — writing clean, idiomatic, compiler-verified Zed code immediately without ever having been trained on Zed.
+
+### One-Command Setup
+
+Run one command to automatically detect installed AI coding agent harnesses on Linux, macOS, or Windows and install the Zed MCP server into each of them:
+
+```bash
+zedc mcp install
+```
+
+`zedc mcp install` prints every agent harness directory it found and configured without touching your other settings (add `--dry-run` to preview first). **Restart your agent harnesses** afterward so they pick up the `zed` MCP server. For manual configuration snippets, see [`INSTALL.md`](https://github.com/ZedPL/zedc/blob/main/INSTALL.md#manual-mcp-server-configuration) or the Wiki's [Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP) guide.
+
+### Prompting Your Agent
+
+Once `zed` is connected, simply tell your agent:
+
+> *"Use the `zed` MCP server to develop a project in Zed that..."*
+
+The harness and the built-in Zed MCP prompt handle the rest — loading the language reference, checking live diagnostics, writing and running unit tests, and iterating until your project builds with zero warnings or errors.
+
+*(Using a web chat without MCP? Run `zedc skill --full` or copy [`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md) directly into your conversation.)*
+
+---
+
+## Idiomatic Zed Showcase
+
+<pre><code><i>// Bounded domains, single-`else` atoms, units, `@cryptosafe`, and parallel morphisms.</i>
+<b>type</b> Nibble = <b>int</b>[0..=15];
+
+hex_digit(n: Nibble) -&gt; <b>Utf8String</b> = from_codepoint(<b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n);
+
+compute_rate(divisors: [<b>int</b>], slot: <b>int</b>) -&gt; <b>int</b> | <b>#outOfBounds</b> | <b>#divByZero</b> {
+    d = divisors[slot];
+    120 <b>div</b> d
+}
+
+<i>// Single `else` handles multiple failure atoms; `_` catches any remaining failure atom.</i>
+rate_or_code(divisors: [<b>int</b>], slot: <b>int</b>, stale: <b>bool</b>) -&gt; <b>int</b> {
+    raw = <b>if</b> stale { <b>#staleSlot</b> } <b>else</b> { compute_rate(divisors, slot) };
+    raw <b>else</b> <b>#outOfBounds</b> -&gt; -1, <b>#divByZero</b> -&gt; 0, _ -&gt; -2
+}
+
+<i>// Zero-cost affine &amp; SI physical units (`degC - degC -&gt; K`, erased at S0 before codegen).</i>
+temp_delta(t1: <b>f64</b> <b>with</b> <b>units</b>("degC"), t0: <b>f64</b> <b>with</b> <b>units</b>("degC")) -&gt; <b>f64</b> <b>with</b> <b>units</b>(
+    "K",
+) = t1 - t0;
+
+<i>// End-to-end `@cryptosafe` constant-time secret byte equality (branchless + return wiping).</i>
+<b><i>@cryptosafe</i></b>
+ct_eq_byte(
+    x: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>),
+    y: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>),
+) -&gt; <b>int</b> {
+    d = bitXor(x, y);
+    d1 = bitOr(d, shr(d, 4));
+    d2 = bitOr(d1, shr(d1, 2));
+    d3 = bitOr(d2, shr(d2, 1));
+    bitXor(bitAnd(d3, 1), 1)
+}
+
+<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + primed-update loop.</i>
+summarize(xs: [<b>int</b>]) {
+    par_sum = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0;
+    prefixes = xs.scan(0, (a, b) -&gt; a + b);
+    loop_sum = <b>loop</b> i {
+        <b>initial</b> acc = 0;
+        <b>while</b> i &lt; xs.len;
+        v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+        acc' = acc + v;
+        acc'
+    };
+    .count = prefixes.len;
+    .sum = par_sum + loop_sum;
+}
+
+main() -&gt; <b>int</b> {
+    dt = temp_delta(25.0 <b>with</b> <b>units</b>("degC"), 20.0 <b>with</b> <b>units</b>("degC")) <b>without</b> <b>units</b>("K");
+    stats = summarize([1, 2, 3, 4]);
+    _ = hex_digit(10);
+    _ = dt;
+    stats.count + stats.sum + rate_or_code([6, 0], 0, <b>false</b>) + ct_eq_byte(42, 42)
+}</code></pre>
+
+Built-in forward and reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) differentiate Zed functions directly with functorial unit propagation:
+
+<pre><code><i>// Built-in forward &amp; reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`).</i>
+cubic(x: <b>f64</b>) -&gt; <b>f64</b> = x * x * x - 3.0 * x;
+
+ad_totals(x: <b>f64</b>) -&gt; <b>f64</b> {
+    g = grad(cubic, x);
+    (_, dy_fwd) = jvp(cubic, x, 1.0);
+    (y_rev, pullback) = vjp(cubic, x);
+    h = hvp(cubic, x, 1.0);
+    g + dy_fwd + y_rev + pullback(1.0) + h
+}
+
+main() -&gt; <b>bool</b> = ad_totals(2.0) == 41.0;</code></pre>
+
+---
+
+## Working with the Self-Hosted Compiler & Corpus
+
+Zed is a self-hosting compiler — you only need an installed `zedc` binary (no external C/Rust SDK required) to check, format, test, and build corpus programs or compiler packages:
+
+```bash
+# Type-check, test, and compile a standalone < 1 MB native executable from the corpus
+zedc fmt --check zed/corpus/01-word-count.zed
+zedc check --deny-warnings zed/corpus/01-word-count.zed
+zedc test zed/corpus/01-word-count.zed
+zedc build --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count
+
+# Cross-compile to macOS ARM64, Windows x64, or WASI Preview 1 with zero external SDKs
+zedc build --target aarch64-macos --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count-macos
+zedc build --target x86_64-windows --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count.exe
+zedc build --target wasm32-wasip1 --wasi zed/corpus/01-word-count.zed -o word-count.wasm
+```
+
+For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Diverse Double-Compiling (DDC), see **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** on the Wiki (and [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)).
+
+---
+
+## Wiki Guides & Companion `ZedPL` Repositories
+
+### Core Wiki Guides ([`ZedPL/zedc` Wiki](https://github.com/ZedPL/zedc/wiki) — Simplest to Deepest)
+
+1. **[Home](https://github.com/ZedPL/zedc/wiki)** — Overview of Zed's core capabilities, guides, and specifications.
+2. **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)** — Approachable first-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
+3. **[Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide)** — Authoritative quick-reference for writing idiomatic, compiler-verified Zed (`DotAssign` canonical syntax).
+4. **[Features](https://github.com/ZedPL/zedc/wiki/Features)** — Complete inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, partial evaluation, numerics, units, AD, static verification, and hardware targets.
+5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Full switch, subcommand, and environment-variable reference for `zedc`, `zedi`, and `zedsh`.
+6. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
+7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and allocation-eliding fusion.
+8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
+9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Developer tooling, canonical formatter, checked docs, whole-codebase AST search, RP-DAG incremental LSP, and the 20-tool LSP-backed MCP server (`zedc mcp`).
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — Zero-trust Lean 4 kernel theorems, `zed-verify` certificate replay, 4-way differential parity, and adversarial SMT fuzzing.
+11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), zero-SDK cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
+12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
+
+### Companion Websites & `ZedPL/*` Repositories
+
+- **[zedpl.org](https://zedpl.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
+- **[zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)** — Cross-language performance & scaling results
+- **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed self-hosted compiler, native/Wasm/GPU backends & linkers, Lean 4 proofs, and runtime
+- **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`)
+- **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language benchmark suite
+- **[`ZedPL/make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)** — Language-design defect catalog informing Zed's static guarantees
+
+---
+
+## Repository Layout
+
+- [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler packages, native/Wasm/GPU emitters, and zero-external-SDK linkers (`zed/backend/link/`)
+- [`zed/prelude/`](zed/prelude/) — standard Zed prelude (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
+- [`zed/grammar/`](zed/grammar/) — normative PEG lexical, surface syntax, and notation grammars
+- [`zed/lib/`](zed/lib/) — pure-Zed protocol, OS/ISA (`zed/lib/arch/`), networking (`zed/lib/net/`), and ML reference libraries (`zed/lib/ml/{llama,torch,jax}/`)
+- [`zed/corpus/`](zed/corpus/) — end-to-end reference Zed programs and input/output fixtures
+- [`zed/tests/`](zed/tests/) — pure-Zed selfhost verification, benchmark, parity, and diagnostic/domain regression suites
+- [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
+- [`docs/`](docs/README.md) — CLI reference ([`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)), style guide ([`docs/ZED_STYLE_GUIDE.md`](docs/ZED_STYLE_GUIDE.md)), release notes, bootstrapping guide, and the live playground site ([`docs/site/`](docs/site/))
+- [`editors/textmate/`](editors/textmate/README.md) & [`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/) — official VS Code / Open VSX extension (`zedpl.zed-language-server`) and standalone GitHub-Linguist-compliant TextMate grammar
+- [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) proof-kernel soundness theorems ([`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean))
+
+---
+
+## Author
+
+Zed was created by [Luke Hutchison](https://x.com/LH).
+
+## License
+
+Licensed under the [MIT License](LICENSE).
+
+## Naming Style Guide
+
+- **The name of this language is Zed, not ZedLang.** Please refer to this language simply as "Zed".
+- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware); the official domain is [zedpl.org](https://zedpl.org/) and the GitHub org is [ZedPL](https://github.com/ZedPL).
+- "ZedLang" is used only in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) because `@zedpl` was already taken.

@@ -1,0 +1,344 @@
+//! Single-pass `O(N)` `Theta` string-builder verification and slot discovery (`opt.string_builder_fuse`).
+//!
+//! Mirrors: crates/zed-opt/src/string_builder_fuse/theta_builder.rs (analysis & verification)
+//!
+//! Verifies that a loop-carried `Utf8String` accumulator is strictly append-only across straight-line and
+//! `Gamma`-branched bodies in a single `O(|region|)` pass ([verify_str_region_once]), eliminating `O(R^D)`
+//! blowup on deeply nested `Gamma` trees.
+
+import opt.laws.op_mask.{node_inputs_arr, node_outputs_arr, region_slice_arr};
+import opt.string_builder_fuse.common.{is_str_concat_node, is_str_val, push_child_regions};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Recognized `Theta` string-builder candidate in an enclosing region.
+///
+/// ## Fields
+/// - [outer_node]: Direct `Theta` or enclosing 2-arm guard `Gamma`.
+/// - [guard_branches]: `#some((false_br, true_br))` when `Gamma`-guarded, else `#none`.
+/// - [theta_node]: Target `Theta` node.
+/// - [theta_body]: Body region of [theta_node].
+/// - [slot]: Loop-carried accumulator slot index in `theta_node` inputs/outputs.
+/// - [outer_out_idx]: Output index on [outer_node] carrying the accumulated string.
+/// - [init_str]: Initial `Utf8String` `ValueId` entering [slot].
+struct ThetaBuilderPlan {
+    outer_node: NodeId,
+    guard_branches: #none | #some((RegionId, RegionId)),
+    theta_node: NodeId,
+    theta_body: RegionId,
+    slot: int,
+    outer_out_idx: int,
+    init_str: ValueId,
+}
+
+/// Returns `true` iff [targets] contains [vid].
+local set_has(targets: int ->? bool, vid: ValueId) -> bool = targets.contains(vid);
+
+/// Returns `true` iff any element of [xs] is present in [targets].
+local any_in_set(xs: [ValueId], targets: int ->? bool) -> bool {
+    loop i {
+        initial .hit = false;
+        while !hit && i < xs.len;
+        if set_has(targets, xs[i]) {
+            hit' = true;
+        };
+    }.hit
+}
+
+/// Returns `true` iff any node input or region result in [root]'s subtree uses a value in [targets].
+local region_uses_any(m: ZirModule, root: RegionId, targets: int ->? bool) -> bool {
+    loop {
+        initial stack: [(RegionId, bool)] = [(root, false)];
+        initial .found = false;
+        while !found && stack.len > 0;
+        last = stack.len - 1;
+        (rid, _) = stack[last];
+        popped: [(RegionId, bool)] = for i in 0..<last { stack[i] };
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            if any_in_set(reg.results, targets) {
+                found' = true;
+                stack' = popped;
+            } else {
+                step = loop j {
+                    initial .st = popped;
+                    initial .hit = false;
+                    while !hit && j < reg.nodes.len;
+                    nid = reg.nodes[j];
+                    if any_in_set(node_inputs_arr(m, nid), targets) {
+                        hit' = true;
+                    } else if nid >= 0 && nid < m.nodes.len {
+                        st' = push_child_regions(m, m.nodes[nid].kind, false, st);
+                    };
+                };
+                found' = step.hit;
+                stack' = step.st;
+            };
+        } else {
+            stack' = popped;
+        };
+    }.found
+}
+
+/// Verifies a `Gamma` node's branches in one pass, requiring all branches to agree on the tracked result
+/// slot.
+local verify_str_gamma(m: ZirModule, branches: IdSpan, outer_tracked: int ->? bool) -> #none
+    | #some((int, #none | #some(int))) {
+    brs = region_slice_arr(m, branches);
+    st = loop idx {
+        initial .ok = true;
+        initial .total = 0;
+        initial .out_idx: #none | #some(int) = #none;
+        while ok && idx < brs.len;
+        match verify_str_region_once(m, brs[idx], outer_tracked) {
+            #none -> {
+                ok' = false;
+            },
+            #some((c, br_hit)) -> {
+                total' = total + c;
+                if idx == 0 {
+                    out_idx' = br_hit;
+                } else {
+                    same = match out_idx {
+                        #none -> match br_hit { #none -> true, #some(_) -> false },
+                        #some(a) -> match br_hit { #some(b) -> a == b, #none -> false },
+                    };
+                    if !same {
+                        ok' = false;
+                    };
+                };
+            },
+        };
+    };
+    if st.ok then #some((st.total, st.out_idx)) else #none
+}
+
+/// Scans region results to verify that at most one result holds a tracked value (and at least one if
+/// `appends > 0`).
+local verify_region_results(m: ZirModule, region: RegionId, tracked: int ->? bool, appends: int) -> #none
+    | #some((int, #none | #some(int))) {
+    results: [ValueId] = if region >= 0 && region < m.regions.len then m.regions[region].results else [];
+    res_scan = loop ri {
+        initial .ok = true;
+        initial .hit: #none | #some(int) = #none;
+        while ok && ri < results.len;
+        if set_has(tracked, results[ri]) {
+            match hit {
+                #some(_) -> {
+                    ok' = false;
+                },
+                #none -> {
+                    hit' = #some(ri);
+                },
+            };
+        };
+    };
+    if !res_scan.ok { #none } else {
+        no_hit = match res_scan.hit { #none -> true, #some(_) -> false };
+        if no_hit && appends > 0 then #none else #some((appends, res_scan.hit))
+    }
+}
+
+/// Verifies [region] in a single `O(|region|)` pass (visiting every node and nested `Gamma` branch at most
+/// once — zero `O(R^D)` blowup!) and returns `(append_count, unique_tracked_result_idx)`.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [region]: Candidate `RegionId`.
+/// - [tracked_in]: Set of `ValueId`s currently holding the unique builder accumulator.
+///
+/// ## Returns
+/// `#some((appends, unique_result_idx))` when append-only and single-exit, else `#none`.
+verify_str_region_once(m: ZirModule, region: RegionId, tracked_in: int ->? bool) -> #none
+    | #some((int, #none | #some(int))) {
+    nodes: [NodeId] = if region >= 0 && region < m.regions.len then m.regions[region].nodes else [];
+    st = loop i {
+        initial .ok = true;
+        initial .appends = 0;
+        initial .tracked = tracked_in;
+        while ok && i < nodes.len;
+        nid = nodes[i];
+        ins = node_inputs_arr(m, nid);
+        outs = node_outputs_arr(m, nid);
+        uses_tracked = any_in_set(ins, tracked);
+        if is_str_concat_node(m, nid)
+            && ins.len == 2
+            && outs.len == 1
+            && set_has(tracked, ins[0])
+            && !set_has(tracked, ins[1]) {
+            tracked' = tracked.set(outs[0], true);
+            appends' = appends + 1;
+        } else if nid >= 0 && nid < m.nodes.len {
+            kind = m.nodes[nid].kind;
+            match kind {
+                #gamma(branches) -> if uses_tracked {
+                    ok' = false;
+                } else {
+                    match verify_str_gamma(m, branches, tracked) {
+                        #none -> {
+                            ok' = false;
+                        },
+                        #some((c, out_idx)) -> {
+                            appends' = appends + c;
+                            tracked' = match out_idx {
+                                #some(ri) -> if ri >= 0 && ri < outs.len then tracked.set(
+                                    outs[ri],
+                                    true,
+                                ) else tracked,
+                                #none -> tracked,
+                            };
+                        },
+                    };
+                },
+                _ -> if uses_tracked {
+                    ok' = false;
+                } else {
+                    children = push_child_regions(m, kind, false, []);
+                    leaked = loop c {
+                        initial .bad = false;
+                        while !bad && c < children.len;
+                        (cr, _) = children[c];
+                        if region_uses_any(m, cr, tracked) {
+                            bad' = true;
+                        };
+                    }.bad;
+                    if leaked {
+                        ok' = false;
+                    };
+                },
+            };
+        };
+    };
+    if !st.ok then #none else verify_region_results(m, region, st.tracked, st.appends)
+}
+
+/// Checks whether [acc_param] -> [acc_res] in [region] is a strictly append-only string accumulator.
+local verify_append_only_str(m: ZirModule, region: RegionId, acc_param: ValueId, acc_res: ValueId) -> bool {
+    tracked0: int ->? bool = Map();
+    tracked = tracked0.set(acc_param, true);
+    match verify_str_region_once(m, region, tracked) {
+        #some((appends, #some(ri))) -> appends > 0
+            && region >= 0
+            && region < m.regions.len
+            && ri >= 0
+            && ri < m.regions[region].results.len
+            && m.regions[region].results[ri] == acc_res,
+        _ -> false,
+    }
+}
+
+/// Resolves the matching guard `Gamma` output index for a `Gamma`-guarded `Theta` slot, or `-1` if invalid.
+local find_guard_out_idx(
+    m: ZirModule,
+    f_br: RegionId,
+    t_br: RegionId,
+    target_out: ValueId,
+    init_str: ValueId,
+) -> int {
+    if f_br < 0 || f_br >= m.regions.len || t_br < 0 || t_br >= m.regions.len { -1 } else {
+        t_res = m.regions[t_br].results;
+        f_res = m.regions[f_br].results;
+        pos = loop j {
+            initial .p = -1;
+            while p < 0 && j < t_res.len;
+            if t_res[j] == target_out {
+                p' = j;
+            };
+        }.p;
+        if pos >= 0 && pos < f_res.len && f_res[pos] == init_str then pos else -1
+    }
+}
+
+/// Finds the first eligible string-builder accumulator slot inside [theta_node].
+local find_slot_in_theta(
+    m: ZirModule,
+    outer_node: NodeId,
+    guard_branches: #none | #some((RegionId, RegionId)),
+    theta_node: NodeId,
+    theta_body: RegionId,
+) -> #none | #some(ThetaBuilderPlan) {
+    t_ins = node_inputs_arr(m, theta_node);
+    t_outs = node_outputs_arr(m, theta_node);
+    if theta_body < 0 || theta_body >= m.regions.len { #none } else {
+        breg = m.regions[theta_body];
+        if breg.params.len != t_ins.len || breg.results.len != t_ins.len + 1 { #none } else {
+            loop slot {
+                initial .found: #none | #some(ThetaBuilderPlan) = #none;
+                while slot < t_ins.len && match found { #none -> true, #some(_) -> false };
+                init_str = t_ins[slot];
+                if is_str_val(m, init_str) && slot < breg.params.len && slot + 1 < breg.results.len {
+                    acc_param = breg.params[slot];
+                    acc_res = breg.results[slot + 1];
+                    if verify_append_only_str(m, theta_body, acc_param, acc_res) {
+                        out_idx = if outer_node == theta_node { slot } else {
+                            match guard_branches {
+                                #some((f_br, t_br)) -> if slot < t_outs.len {
+                                    find_guard_out_idx(m, f_br, t_br, t_outs[slot], init_str)
+                                } else { -1 },
+                                #none -> -1,
+                            }
+                        };
+                        if out_idx >= 0 {
+                            found' = #some(
+                                ThetaBuilderPlan(
+                                    outer_node:,
+                                    guard_branches:,
+                                    theta_node:,
+                                    theta_body:,
+                                    slot:,
+                                    outer_out_idx: out_idx,
+                                    init_str:,
+                                ),
+                            );
+                        };
+                    };
+                };
+            }.found
+        }
+    }
+}
+
+/// Inspects node [nid] (direct `Theta` or 2-arm `Gamma`-guarded `Theta`) for a builder plan.
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [nid]: Candidate `NodeId` in the enclosing region.
+///
+/// ## Returns
+/// `#some(plan)` when [nid] contains a fusible string-builder loop, else `#none`.
+find_theta_builder_plan(m: ZirModule, nid: NodeId) -> #none | #some(ThetaBuilderPlan) {
+    if nid < 0 || nid >= m.nodes.len { #none } else {
+        match m.nodes[nid].kind {
+            #theta(body) -> find_slot_in_theta(m, nid, #none, nid, body),
+            #gamma(branches) -> {
+                brs = region_slice_arr(m, branches);
+                if brs.len != 2 { #none } else {
+                    f_br = brs[0];
+                    t_br = brs[1];
+                    t_nodes: [NodeId] = if t_br >= 0
+                        && t_br < m.regions.len then m.regions[t_br].nodes else [];
+                    found_theta = loop i {
+                        initial .hit: #none | #some((NodeId, RegionId)) = #none;
+                        while i < t_nodes.len && match hit { #none -> true, #some(_) -> false };
+                        tn = t_nodes[i];
+                        if tn >= 0 && tn < m.nodes.len {
+                            hit' = match m.nodes[tn].kind { #theta(body) -> #some((tn, body)), _ -> hit };
+                        };
+                    }.hit;
+                    match found_theta {
+                        #some((theta_nid, body)) -> find_slot_in_theta(
+                            m,
+                            nid,
+                            #some((f_br, t_br)),
+                            theta_nid,
+                            body,
+                        ),
+                        #none -> #none,
+                    }
+                }
+            },
+            _ -> #none,
+        }
+    }
+}

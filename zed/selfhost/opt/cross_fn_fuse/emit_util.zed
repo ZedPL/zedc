@@ -1,0 +1,409 @@
+//! Shared ZIR node emitters, region/node splicers, and post-loop rewrite helpers backing
+//! `zed/selfhost/opt/cross_fn_fuse/{hoist_map*,hoist_set,hoist_parfold_emit,hoist_zip}`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold_emit.rs Mirrors:
+//! crates/zed-opt/src/cross_fn_fuse/hoist_map.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.types.{edge_fact_of, get_int, get_val_or, has_key, unwrap_fallible_scalar_ty};
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+    rewrite_value_in_regions,
+};
+import opt.cross_fn_fuse_ir.types.{GuardedOuter, NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp, id_span_empty, id_span_new};
+
+/// Updates `m.regions[rid]` in place when [rid] is in bounds.
+set_region_at(m: ZirModule, rid: RegionId, reg: Region) -> ZirModule {
+    if rid >= 0 && rid < m.regions.len {
+        regs = m.regions.set(rid, reg);
+        m with { regions = regs }
+    } else { m }
+}
+
+/// Updates `m.nodes[nid]` in place when [nid] is in bounds.
+set_node_at(m: ZirModule, nid: NodeId, node: Node) -> ZirModule {
+    if nid >= 0 && nid < m.nodes.len {
+        nodes = m.nodes.set(nid, node);
+        m with { nodes = nodes }
+    } else { m }
+}
+
+/// Updates `m.values[vid]` in place when [vid] is in bounds.
+set_value_at(m: ZirModule, vid: ValueId, vdef: ValueDef) -> ZirModule {
+    if vid >= 0 && vid < m.values.len {
+        vals = m.values.set(vid, vdef);
+        m with { values = vals }
+    } else { m }
+}
+
+/// Appends one `ValueDef` and its `EdgeFact` to [m], returning `(m1, new_vid)`.
+alloc_value(m: ZirModule, vdef: ValueDef, fact: EdgeFact) -> (ZirModule, ValueId) {
+    vid = m.values.len;
+    vals = m.values.push(vdef);
+    facts = m.edge_facts.push(fact);
+    (m with { values = vals, edge_facts = facts }, vid)
+}
+
+/// Emits a typed `#constVal` node in [rid] (not yet inserted into `reg.nodes`), returning `(m1, nid, vid)`.
+emit_const_in(m: ZirModule, rid: RegionId, cv: ConstVal, ty: ZirType) -> (ZirModule, NodeId, ValueId) {
+    cid = m.consts.len;
+    consts = m.consts.push(cv);
+    m1 = m with { consts = consts };
+    nid = m1.nodes.len;
+    (m2, vid) = alloc_value(
+        m1,
+        ValueDef(region: rid, origin: #nodeOutput(nid, 0), name: #none),
+        edge_fact_typed(ty),
+    );
+    (m3, out_sp) = append_value_pool(m2, [vid]);
+    nodes = m3.nodes.push(Node(region: rid, kind: #constVal(cid), inputs: id_span_empty(), outputs: out_sp));
+    spans = m3.node_spans.push(span_synthetic());
+    (m3 with { nodes = nodes, node_spans = spans }, nid, vid)
+}
+
+/// Emits a typed zero constant in [rid] for `#int`, `#unknown`, `#f64`, or `#bool`.
+emit_scalar_zero_const(m: ZirModule, rid: RegionId, ty: ZirType) -> #none
+    | #some((ZirModule, NodeId, ValueId)) = match unwrap_fallible_scalar_ty(ty) {
+    #int -> #some(emit_const_in(m, rid, #int(0), #int)),
+    #unknown -> #some(emit_const_in(m, rid, #int(0), #int)),
+    #f64 -> #some(emit_const_in(m, rid, #f64({ bits: 0 }), #f64)),
+    #bool -> #some(emit_const_in(m, rid, #bool(false), #bool)),
+    _ -> #none,
+};
+
+/// Emits a binary primitive node `#prim(op)(lhs, rhs)` in [rid], returning `(m1, nid, vid)`.
+emit_binop_in(m: ZirModule, rid: RegionId, op: PrimOp, lhs: ValueId, rhs: ValueId, ty: ZirType) -> (
+    ZirModule,
+    NodeId,
+    ValueId,
+) {
+    (m1, in_sp) = append_value_pool(m, [lhs, rhs]);
+    nid = m1.nodes.len;
+    (m2, vid) = alloc_value(
+        m1,
+        ValueDef(region: rid, origin: #nodeOutput(nid, 0), name: #none),
+        edge_fact_typed(ty),
+    );
+    (m3, out_sp) = append_value_pool(m2, [vid]);
+    nodes = m3.nodes.push(Node(region: rid, kind: #prim(op), inputs: in_sp, outputs: out_sp));
+    spans = m3.node_spans.push(span_synthetic());
+    (m3 with { nodes = nodes, node_spans = spans }, nid, vid)
+}
+
+/// Allocates a passthrough `#gammaBranch` region returning [results].
+alloc_passthrough_branch(m: ZirModule, results: [ValueId]) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    regs = m.regions.push(Region(kind: #gammaBranch, params: [], nodes: [], results:));
+    (m with { regions = regs }, rid)
+}
+
+/// Emits a 2-way boolean `#gamma(pred, fwds, [br_false, br_true])` node in [rid].
+emit_gamma_2way(
+    m: ZirModule,
+    rid: RegionId,
+    pred: ValueId,
+    fwds: [ValueId],
+    br_false: RegionId,
+    br_true: RegionId,
+    out_facts: [EdgeFact],
+) -> (ZirModule, NodeId, [ValueId]) {
+    br_start = m.region_pool.len;
+    rpool = m.region_pool.push(br_false).push(br_true);
+    m1 = m with { region_pool = rpool };
+    g_ins = loop i {
+        initial .acc: [ValueId] = [pred];
+        while i < fwds.len;
+        acc*.push(fwds[i]);
+    }.acc;
+    (m2, in_sp) = append_value_pool(m1, g_ins);
+    nid = m2.nodes.len;
+    out_st = loop i {
+        initial .cur = m2;
+        initial .outs: [ValueId] = [];
+        while i < out_facts.len;
+        (cm, ov) = alloc_value(
+            cur,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            out_facts[i],
+        );
+        cur' = cm;
+        outs*.push(ov);
+    };
+    (m3, out_sp) = append_value_pool(out_st.cur, out_st.outs);
+    nodes = m3.nodes.push(
+        Node(region: rid, kind: #gamma(id_span_new(br_start, 2)), inputs: in_sp, outputs: out_sp),
+    );
+    spans = m3.node_spans.push(span_synthetic());
+    (m3 with { nodes = nodes, node_spans = spans }, nid, out_st.outs)
+}
+
+/// Replaces element at [idx] in [xs] with [repl].
+splice_one_for_many(xs: [int], idx: int, repl: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < xs.len;
+    if i == idx {
+        out' = loop j {
+            initial .acc = out;
+            while j < repl.len;
+            acc*.push(repl[j]);
+        }.acc;
+    } else {
+        out*.push(xs[i]);
+    };
+}.out;
+
+/// Replaces `region.params[slot]` with fresh parameters typed by [new_facts] and reindexes `RegionParam`
+/// origins.
+splice_region_params(m: ZirModule, rid: RegionId, slot: int, new_facts: [EdgeFact]) -> #none
+    | #some((ZirModule, [ValueId])) {
+    reg = get_region_at(m, rid);
+    if slot < 0 || slot >= reg.params.len { #none } else {
+        alloc_st = loop i {
+            initial .cur = m;
+            initial .fresh: [ValueId] = [];
+            while i < new_facts.len;
+            (cm, pv) = alloc_value(
+                cur,
+                ValueDef(region: rid, origin: #regionParam(rid, slot + i), name: #none),
+                new_facts[i],
+            );
+            cur' = cm;
+            fresh*.push(pv);
+        };
+        new_params = splice_one_for_many(reg.params, slot, alloc_st.fresh);
+        m1 = set_region_at(alloc_st.cur, rid, reg with { params = new_params });
+        m2 = loop i {
+            initial .cur = m1;
+            while i < new_params.len;
+            pv = new_params[i];
+            vd = get_value_at(cur, pv);
+            cur' = set_value_at(cur, pv, vd with { origin = #regionParam(rid, i) });
+        }.cur;
+        #some((m2, alloc_st.fresh))
+    }
+}
+
+/// Replaces `node_ins(m, nid)[slot]` with [repl].
+splice_node_inputs(m: ZirModule, nid: NodeId, slot: int, repl: [ValueId]) -> ZirModule {
+    ins = node_ins(m, nid);
+    if slot < 0 || slot >= ins.len { m } else {
+        new_ins = splice_one_for_many(ins, slot, repl);
+        (m1, in_sp) = append_value_pool(m, new_ins);
+        set_node_at(m1, nid, get_node_at(m1, nid) with { inputs = in_sp })
+    }
+}
+
+/// Replaces `node_outs(m, nid)[slot]` with fresh outputs typed by [new_facts] and reindexes `NodeOutput`
+/// origins.
+splice_node_outputs(m: ZirModule, rid: RegionId, nid: NodeId, slot: int, new_facts: [EdgeFact]) -> (
+    ZirModule,
+    [ValueId],
+) {
+    outs = node_outs(m, nid);
+    if slot < 0 || slot >= outs.len { (m, []) } else {
+        alloc_st = loop i {
+            initial .cur = m;
+            initial .fresh: [ValueId] = [];
+            while i < new_facts.len;
+            (cm, ov) = alloc_value(
+                cur,
+                ValueDef(region: rid, origin: #nodeOutput(nid, slot + i), name: #none),
+                new_facts[i],
+            );
+            cur' = cm;
+            fresh*.push(ov);
+        };
+        new_outs = splice_one_for_many(outs, slot, alloc_st.fresh);
+        (m1, out_sp) = append_value_pool(alloc_st.cur, new_outs);
+        m2 = set_node_at(m1, nid, get_node_at(m1, nid) with { outputs = out_sp });
+        m3 = loop i {
+            initial .cur = m2;
+            while i < new_outs.len;
+            ov = new_outs[i];
+            vd = get_value_at(cur, ov);
+            cur' = set_value_at(cur, ov, vd with { origin = #nodeOutput(nid, i) });
+        }.cur;
+        (m3, alloc_st.fresh)
+    }
+}
+
+/// Rewrites a `#gamma`-guarded outer producer shell to forward and return [new_inits] / [new_facts].
+rewrite_guarded_outer(
+    m: ZirModule,
+    outer_rid: RegionId,
+    prod_theta: NodeId,
+    theta_slot: int,
+    g: GuardedOuter,
+    new_inits: [ValueId],
+    new_facts: [EdgeFact],
+) -> #none | #some((ZirModule, [ValueId])) {
+    (m1, z_res_vals, r_theta_inits) = if g.fwd_arr_idx >= 0 {
+        fi = g.fwd_arr_idx;
+        match splice_region_params(m, g.br_zero, fi, new_facts) {
+            #none -> (m, [], []),
+            #some((ma, zp)) -> match splice_region_params(ma, g.br_run, fi, new_facts) {
+                #none -> (m, [], []),
+                #some((mb, rp)) -> (splice_node_inputs(mb, g.gamma_nid, 1 + fi, new_inits), zp, rp),
+            },
+        }
+    } else { (m, new_inits, new_inits) };
+    if z_res_vals.len != new_facts.len { #none } else {
+        m2 = splice_node_inputs(m1, prod_theta, theta_slot, r_theta_inits);
+        (m3, t_outs) = splice_node_outputs(m2, g.br_run, prod_theta, theta_slot, new_facts);
+        zreg = get_region_at(m3, g.br_zero);
+        rreg = get_region_at(m3, g.br_run);
+        m4 = set_region_at(
+            m3,
+            g.br_zero,
+            zreg with { results = splice_one_for_many(zreg.results, g.gamma_out_slot, z_res_vals) },
+        );
+        m5 = set_region_at(
+            m4,
+            g.br_run,
+            rreg with { results = splice_one_for_many(rreg.results, g.gamma_out_slot, t_outs) },
+        );
+        (m6, g_outs) = splice_node_outputs(m5, outer_rid, g.gamma_nid, g.gamma_out_slot, new_facts);
+        #some((m6, g_outs))
+    }
+}
+
+/// Clones a flat `#constVal` or `#prim` node [src_nid] into [dst_rid], updating [vmap].
+clone_flat_node(m: ZirModule, src_nid: NodeId, dst_rid: RegionId, vmap: int ->? ValueId) -> #none
+    | #some((ZirModule, NodeId, int ->? ValueId)) {
+    kind = get_node_at(m, src_nid).kind;
+    is_flat = match kind { #constVal(_) -> true, #prim(_) -> true, _ -> false };
+    if !is_flat { #none } else {
+        ins = node_ins(m, src_nid);
+        new_ins = for v in ins { get_val_or(vmap, v, v) };
+        old_outs = node_outs(m, src_nid);
+        (m1, in_sp) = append_value_pool(m, new_ins);
+        nid = m1.nodes.len;
+        st = loop i {
+            initial .cur = m1;
+            initial .vm = vmap;
+            initial .nouts: [ValueId] = [];
+            while i < old_outs.len;
+            ov = old_outs[i];
+            (cm, nv) = alloc_value(
+                cur,
+                ValueDef(region: dst_rid, origin: #nodeOutput(nid, i), name: #none),
+                edge_fact_of(cur, ov),
+            );
+            cur' = cm;
+            vm*.set(ov, nv);
+            nouts*.push(nv);
+        };
+        (m2, out_sp) = if st.nouts.len == 0 { (st.cur, id_span_empty()) } else {
+            append_value_pool(st.cur, st.nouts)
+        };
+        nodes = m2.nodes.push(Node(region: dst_rid, kind:, inputs: in_sp, outputs: out_sp));
+        spans = m2.node_spans.push(span_synthetic());
+        #some((m2 with { nodes = nodes, node_spans = spans }, nid, st.vm))
+    }
+}
+
+/// Emits `#gamma(found, [br_false -> cloned(handler_reg), br_true -> final_val])` in [rid].
+emit_post_else_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    found: ValueId,
+    final_val: ValueId,
+    handler_reg: RegionId,
+    out_fact: EdgeFact,
+) -> #none | #some((ZirModule, NodeId, ValueId)) {
+    (m1, br_f) = alloc_passthrough_branch(m, []);
+    (m2, h_vm, cloned_nodes) = clone_region_nodes_into(m1, handler_reg, br_f, Map(), []);
+    h_orig_res = get_region_at(m2, handler_reg).results;
+    if h_orig_res.len > 0 {
+        h_v = get_val_or(h_vm, h_orig_res[0], h_orig_res[0]);
+        bf_reg = get_region_at(m2, br_f);
+        m3 = set_region_at(m2, br_f, bf_reg with { nodes = cloned_nodes, results = [h_v] });
+        (m4, br_t) = alloc_passthrough_branch(m3, [final_val]);
+        (m5, g_nid, g_outs) = emit_gamma_2way(m4, rid, found, [], br_f, br_t, [out_fact]);
+        if g_outs.len > 0 { #some((m5, g_nid, g_outs[0])) } else { #none }
+    } else { #none }
+}
+
+/// Emits `#gamma(found, [br_false -> #constVal(#atom(atom_sym)), br_true -> final_val])` in [rid].
+emit_post_atom_gamma(
+    m: ZirModule,
+    rid: RegionId,
+    found: ValueId,
+    final_val: ValueId,
+    atom_sym: SymId,
+    out_fact: EdgeFact,
+) -> (ZirModule, NodeId, ValueId) {
+    (m1, br_f) = alloc_passthrough_branch(m, []);
+    (m2, atom_n, atom_v) = emit_const_in(m1, br_f, #atom(atom_sym), #atomSym(atom_sym));
+    bf_reg = get_region_at(m2, br_f);
+    m3 = set_region_at(m2, br_f, bf_reg with { nodes = [atom_n], results = [atom_v] });
+    (m4, br_t) = alloc_passthrough_branch(m3, [final_val]);
+    (m5, g_nid, g_outs) = emit_gamma_2way(m4, rid, found, [], br_f, br_t, [out_fact]);
+    (m5, g_nid, get_int(g_outs, 0, NO_IDX))
+}
+
+/// Inserts [extra] immediately before [before_nid] inside `m.regions[rid].nodes`.
+insert_nodes_before(m: ZirModule, rid: RegionId, before_nid: NodeId, extra: [NodeId]) -> ZirModule {
+    reg = get_region_at(m, rid);
+    rebuilt = loop i {
+        initial .acc: [NodeId] = [];
+        while i < reg.nodes.len;
+        nid = reg.nodes[i];
+        if nid == before_nid {
+            acc' = loop j {
+                initial .a = acc;
+                while j < extra.len;
+                a*.push(extra[j]);
+            }.a.push(nid);
+        } else {
+            acc*.push(nid);
+        };
+    }.acc;
+    set_region_at(m, rid, reg with { nodes = rebuilt })
+}
+
+/// Prepends [pre_nodes] to [rid], drops [dead_nodes], inserts [post_nodes] after [after_node], and applies
+/// [subst].
+finalize_coll_rewrite(
+    m: ZirModule,
+    root: RegionId,
+    rid: RegionId,
+    after_node: NodeId,
+    pre_nodes: [NodeId],
+    post_nodes: [NodeId],
+    dead_nodes: int ->? bool,
+    subst: int ->? ValueId,
+) -> ZirModule {
+    reg = get_region_at(m, rid);
+    rebuilt = loop i {
+        initial .acc: [NodeId] = pre_nodes;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i];
+        if !has_key(dead_nodes, nid) {
+            if nid == after_node {
+                acc' = loop j {
+                    initial .a = acc.push(nid);
+                    while j < post_nodes.len;
+                    a*.push(post_nodes[j]);
+                }.a;
+            } else {
+                acc*.push(nid);
+            };
+        };
+    }.acc;
+    m1 = set_region_at(m, rid, reg with { nodes = rebuilt });
+    rewrite_value_in_regions(m1, collect_subtree_regions(m1, root), subst)
+}

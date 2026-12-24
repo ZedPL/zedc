@@ -1,0 +1,432 @@
+//! Function `where` precondition assumption in callee bodies and fail-closed verification at call sites.
+//!
+//! Mirrors: crates/zed-check/src/rel_bounds/where_pre.rs
+
+import check.env.{type_env_bind_scope_sym, type_env_binder_def, type_env_push_diag};
+import check.env.tx_ops.{type_env_begin_tx, type_env_rollback_branch_narrowings, type_env_set_def_type};
+import check.narrow_core.{binop_to_raw_cmp, flip_cmp, negate_cmp};
+import check.rel_bounds.{rel_proves_nonzero};
+import check.rel_bounds.extract.{
+    extract_const_i64,
+    extract_place_path,
+    extract_sym_term,
+    record_rel_cond_split,
+};
+import check.rel_bounds.queries.{env_lower_bound, env_upper_bound, type_array_len_hi, type_array_len_lo};
+import check.rel_bounds.state.{ExtSymTerm, FnWherePrecond, RelBoundsState, rel_state_diff_le_bound};
+import check.s5a_core.types.{CheckInputs, FnSig, ParamSig, TypeEnv};
+import diag.model.{diag_error};
+import domains.constraint.{CmpOp};
+import intern.interner.{SymId, interner_resolve};
+import resolve.model.{DefId};
+import span.types.{Span};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{ExprId};
+import syntax.ast.ty_pat_arena.{arena_type_where_refines};
+import types.arena_node.{TypeId};
+
+/// Diagnostic code emitted when a callee's relational `where` precondition cannot be proved at a call site.
+E_WHERE_REFINEMENT_UNPROVED = "E_WHERE_REFINEMENT_UNPROVED";
+
+/// AST type-node identifier alias (distinct from lowered `types.arena_node.TypeId`).
+local type AstTypeId = int;
+
+/// Substituted call-site value of a relational `where` operand.
+///
+/// ## Variants
+/// - [#substConst]: Constant integer value.
+/// - [#substSym]: Symbolic term plus integer offset `(term, off)`.
+local type SubstVal = #substConst(int) | #substSym(ExtSymTerm, int);
+
+/// Lowers a callable's return type with its parameters temporarily bound in scope so trailing function-level
+/// `where` predicates (`-> Ret where ...`) typecheck cleanly, then rolls back the scope.
+lower_ret_type_with_params(
+    env: TypeEnv,
+    ret_ty_ast: AstTypeId,
+    param_sigs: [ParamSig],
+    lower_fn: (TypeEnv, AstTypeId) -> (TypeEnv, TypeId),
+) -> (TypeEnv, TypeId) {
+    (env0, mark) = type_env_begin_tx(env);
+    env1 = loop i {
+        initial .cur = env0;
+        while i < param_sigs.len;
+        p = param_sigs[i];
+        cur' = match type_env_binder_def(cur, p.name, p.span) {
+            #none -> cur,
+            pdef -> {
+                e1 = type_env_set_def_type(cur, pdef, p.ty);
+                type_env_bind_scope_sym(e1, p.name, pdef)
+            },
+        };
+    }.cur;
+    (env2, lowered) = lower_fn(env1, ret_ty_ast);
+    env3 = type_env_rollback_branch_narrowings(env2, mark);
+    (env3, lowered)
+}
+
+/// Collects trailing `where` predicates from a callable's parameter and return annotations during signature
+/// registration and stores them in [st].
+record_callable_where_preconds(
+    st: RelBoundsState,
+    inputs: CheckInputs,
+    def_id: DefId,
+    params: [Param],
+    ret_ty: AstTypeId | #none,
+) -> RelBoundsState {
+    tids0 = loop i {
+        initial .acc: [AstTypeId] = [];
+        while i < params.len;
+        acc' = match params[i].ty { #none -> acc, tid -> acc.push(tid) };
+    }.acc;
+    tids = match ret_ty { #none -> tids0, rt -> tids0.push(rt) };
+    preconds = loop i {
+        initial .out: [FnWherePrecond] = [];
+        while i < tids.len;
+        out' = match arena_type_where_refines(inputs.ast, tids[i]) {
+            #none -> out,
+            refines -> loop j {
+                initial .acc: [FnWherePrecond] = out;
+                while j < refines.len;
+                wr = refines[j];
+                acc' = match wr.binder { #none -> acc.push(FnWherePrecond(pred_expr: wr.pred)), _ -> acc };
+            }.acc,
+        };
+    }.out;
+    if preconds.len == 0 { st } else {
+        st with { fn_where_preconds = st.fn_where_preconds.set(def_id.raw, preconds) }
+    }
+}
+
+/// Assumes a callable's recorded `where` preconditions into [st] while checking the callee body.
+assume_callable_where_clauses(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    callee_def: DefId | #none,
+) -> RelBoundsState = match callee_def {
+    #none -> st,
+    def_id -> match st.fn_where_preconds.get(def_id.raw) {
+        #notFound -> st,
+        preconds -> loop i {
+            initial .cur = st;
+            while i < preconds.len;
+            cur' = record_rel_cond_split(cur, env, inputs, preconds[i].pred_expr, true);
+        }.cur,
+    },
+};
+
+/// Verifies every recorded relational `where` precondition on [callee_def] at a call site, emitting
+/// `E_WHERE_REFINEMENT_UNPROVED` fail-closed when any precondition cannot be statically proved.
+check_call_where_preconds(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    callee_def: DefId,
+    sig: FnSig,
+    entries: [(SymId | #none, ExprId | #none, Span)],
+    assigned: [int | #none],
+    call_span: Span,
+) -> TypeEnv = match st.fn_where_preconds.get(callee_def.raw) {
+    #notFound -> env,
+    preconds -> {
+        arg_map = build_arg_map(sig, entries, assigned);
+        loop i {
+            initial .cur = env;
+            while i < preconds.len;
+            ok = prove_subst_pred(st, cur, inputs, preconds[i].pred_expr, arg_map, true);
+            if !ok {
+                cur' = type_env_push_diag(
+                    cur,
+                    diag_error(
+                        E_WHERE_REFINEMENT_UNPROVED,
+                        call_span,
+                        "cannot statically prove relational `where` precondition at call site",
+                    ),
+                );
+            };
+        }.cur
+    },
+};
+
+/// Extracts the optional argument expression from a call-entry triple.
+local entry_arg_expr(entry: (SymId | #none, ExprId | #none, Span)) -> ExprId | #none = entry[1];
+
+/// Maps each formal parameter `SymId.raw` to its bound call-site argument `ExprId`.
+local build_arg_map(
+    sig: FnSig,
+    entries: [(SymId | #none, ExprId | #none, Span)],
+    assigned: [int | #none],
+) -> Map(int, ExprId) {
+    params = sig.params;
+    loop slot_idx {
+        initial .out: Map(int, ExprId) = Map();
+        while slot_idx < assigned.len;
+        out' = match assigned[slot_idx] {
+            #none -> out,
+            arg_idx -> if slot_idx < params.len && arg_idx >= 0 && arg_idx < entries.len {
+                match entry_arg_expr(entries[arg_idx]) {
+                    #none -> out,
+                    arg_expr -> out.set(params[slot_idx].name.raw, arg_expr),
+                }
+            } else { out },
+        };
+    }.out
+}
+
+/// Iteratively splits boolean conjunctions/negations in [pred] and proves every substituted atom.
+local prove_subst_pred(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    pred: ExprId,
+    arg_map: Map(int, ExprId),
+    truthy: bool,
+) -> bool = loop {
+    initial .stack: [(ExprId, bool)] = [(pred, truthy)];
+    initial .ok = true;
+    while ok && stack.len > 0;
+    (rest, item) = stack.pop();
+    (eid, pol) = item;
+    match arena_expr(inputs.ast, eid) {
+        #none -> {
+            ok' = false;
+            stack' = rest;
+        },
+        #unary(u) -> match u.op {
+            #not -> {
+                stack' = rest.push((u.operand, !pol));
+            },
+            _ -> {
+                ok' = false;
+                stack' = rest;
+            },
+        },
+        #binary(b) -> match b.op {
+            #and -> if pol {
+                stack' = rest.push((b.rhs, true)).push((b.lhs, true));
+            } else {
+                ok' = false;
+                stack' = rest;
+            },
+            #or -> if !pol {
+                stack' = rest.push((b.rhs, false)).push((b.lhs, false));
+            } else {
+                ok' = false;
+                stack' = rest;
+            },
+            _ -> match binop_to_raw_cmp(b.op) {
+                #none -> {
+                    ok' = false;
+                    stack' = rest;
+                },
+                raw_cmp -> {
+                    cmp = if pol { raw_cmp } else { negate_cmp(raw_cmp) };
+                    if !prove_subst_cmp(st, env, inputs, cmp, b.lhs, b.rhs, arg_map) {
+                        ok' = false;
+                    };
+                    stack' = rest;
+                },
+            },
+        },
+        _ -> {
+            ok' = false;
+            stack' = rest;
+        },
+    };
+}.ok;
+
+/// Substitutes formal parameters in [expr] using [arg_map] to yield a constant or symbolic term.
+local subst_val(env: TypeEnv, inputs: CheckInputs, expr: ExprId, arg_map: Map(int, ExprId)) -> SubstVal
+    | #none = loop {
+    initial .cur = expr;
+    initial .off = 0;
+    initial .done = false;
+    initial .out: SubstVal | #none = #none;
+    while !done;
+    match arena_expr(inputs.ast, cur) {
+        #none -> {
+            done' = true;
+        },
+        #binary(b) -> match b.op {
+            #add -> match extract_const_i64(inputs.ast, inputs.interner, b.rhs) {
+                #none -> match extract_const_i64(inputs.ast, inputs.interner, b.lhs) {
+                    #none -> {
+                        done' = true;
+                    },
+                    c -> {
+                        off' = off + c;
+                        cur' = b.rhs;
+                    },
+                },
+                c -> {
+                    off' = off + c;
+                    cur' = b.lhs;
+                },
+            },
+            #sub -> match extract_const_i64(inputs.ast, inputs.interner, b.rhs) {
+                #none -> {
+                    done' = true;
+                },
+                c -> {
+                    off' = off - c;
+                    cur' = b.lhs;
+                },
+            },
+            _ -> {
+                out' = match extract_const_i64(inputs.ast, inputs.interner, cur) {
+                    #none -> #none,
+                    c -> #substConst(c + off),
+                };
+                done' = true;
+            },
+        },
+        #field(f) -> {
+            is_len = match interner_resolve(inputs.interner, f.field) {
+                ("len" | "count") -> true,
+                _ -> false,
+            };
+            out' = if is_len {
+                match resolve_subst_place_expr(inputs, f.receiver, arg_map) {
+                    #none -> #none,
+                    base_expr -> eval_len_subst(env, inputs, base_expr, off),
+                }
+            } else { #none };
+            done' = true;
+        },
+        #name(sym) -> {
+            out' = match arg_map.get(sym.raw) {
+                #notFound -> #none,
+                actual -> eval_scalar_subst(inputs, actual, off),
+            };
+            done' = true;
+        },
+        _ -> {
+            out' = match extract_const_i64(inputs.ast, inputs.interner, cur) {
+                #none -> #none,
+                c -> #substConst(c + off),
+            };
+            done' = true;
+        },
+    };
+}.out;
+
+/// Resolves a formal parameter `#name` receiver to its call-site argument expression.
+local resolve_subst_place_expr(inputs: CheckInputs, expr: ExprId, arg_map: Map(int, ExprId)) -> ExprId
+    | #none = match arena_expr(inputs.ast, expr) {
+    #name(sym) -> arg_map.get(sym.raw) else #notFound -> #none,
+    _ -> #none,
+};
+
+/// Evaluates `actual.len + off` into a symbolic length term or exact constant array length.
+local eval_len_subst(env: TypeEnv, inputs: CheckInputs, actual: ExprId, off: int) -> SubstVal | #none {
+    match extract_place_path(inputs.ast, inputs.resolved, actual) {
+        #none -> match env.expr_types.get(actual) {
+            #notFound -> #none,
+            ty -> match type_array_len_lo(env, ty) {
+                #none -> #none,
+                lo -> match type_array_len_hi(env, ty) {
+                    #none -> #none,
+                    hi -> if lo == hi { #substConst(lo + off) } else { #none },
+                },
+            },
+        },
+        p -> #substSym(#base(#symLen(p)), off),
+    }
+}
+
+/// Evaluates a scalar call-site argument `actual + off` into a constant or symbolic term.
+local eval_scalar_subst(inputs: CheckInputs, actual: ExprId, off: int) -> SubstVal | #none {
+    match extract_const_i64(inputs.ast, inputs.interner, actual) {
+        #none -> match extract_sym_term(inputs.ast, inputs.resolved, inputs.interner, actual) {
+            #none -> #none,
+            (term, a_off) -> #substSym(term, a_off + off),
+        },
+        c -> #substConst(c + off),
+    }
+}
+
+/// Proves a substituted comparison `lhs cmp rhs` against [st] and [env].
+local prove_subst_cmp(
+    st: RelBoundsState,
+    env: TypeEnv,
+    inputs: CheckInputs,
+    cmp: CmpOp,
+    lhs: ExprId,
+    rhs: ExprId,
+    arg_map: Map(int, ExprId),
+) -> bool = match subst_val(env, inputs, lhs, arg_map) {
+    #none -> false,
+    lv -> match subst_val(env, inputs, rhs, arg_map) {
+        #none -> false,
+        rv -> match lv {
+            #substConst(a) -> match rv {
+                #substConst(b) -> match cmp {
+                    #eq -> a == b,
+                    #ne -> a != b,
+                    #lt -> a < b,
+                    #le -> a <= b,
+                    #gt -> a > b,
+                    #ge -> a >= b,
+                },
+                #substSym(t, off) -> prove_term_cmp_const(st, env, t, off, flip_cmp(cmp), a),
+            },
+            #substSym(lt, lo) -> match rv {
+                #substConst(c) -> prove_term_cmp_const(st, env, lt, lo, cmp, c),
+                #substSym(rt, ro) -> prove_term_cmp_term(st, lt, lo, cmp, rt, ro),
+            },
+        },
+    },
+};
+
+/// Proves `term + off cmp c` using constant bounds and nonzero facts.
+local prove_term_cmp_const(
+    st: RelBoundsState,
+    env: TypeEnv,
+    term: ExtSymTerm,
+    off: int,
+    cmp: CmpOp,
+    c: int,
+) -> bool {
+    rhs = c - off;
+    match cmp {
+        #ge -> match env_lower_bound(st, env, term) { #none -> false, lo -> lo >= rhs },
+        #gt -> match env_lower_bound(st, env, term) { #none -> false, lo -> lo > rhs },
+        #le -> match env_upper_bound(st, env, term) { #none -> false, hi -> hi <= rhs },
+        #lt -> match env_upper_bound(st, env, term) { #none -> false, hi -> hi < rhs },
+        #eq -> {
+            lo_ok = match env_lower_bound(st, env, term) { #none -> false, lo -> lo == rhs };
+            hi_ok = match env_upper_bound(st, env, term) { #none -> false, hi -> hi == rhs };
+            lo_ok && hi_ok
+        },
+        #ne -> if rhs == 0 { match term { #base(t) -> rel_proves_nonzero(st.base, t), _ -> false } } else {
+            gt_ok = match env_lower_bound(st, env, term) { #none -> false, lo -> lo > rhs };
+            lt_ok = match env_upper_bound(st, env, term) { #none -> false, hi -> hi < rhs };
+            gt_ok || lt_ok
+        },
+    }
+}
+
+/// Proves `lt + lo cmp rt + ro` using difference bounds in [st].
+local prove_term_cmp_term(
+    st: RelBoundsState,
+    lt: ExtSymTerm,
+    lo: int,
+    cmp: CmpOp,
+    rt: ExtSymTerm,
+    ro: int,
+) -> bool {
+    delta = ro - lo;
+    match cmp {
+        #lt -> match rel_state_diff_le_bound(st, lt, rt) { #none -> false, d -> d <= delta - 1 },
+        #le -> match rel_state_diff_le_bound(st, lt, rt) { #none -> false, d -> d <= delta },
+        #gt -> match rel_state_diff_le_bound(st, rt, lt) { #none -> false, d -> d <= 0 - delta - 1 },
+        #ge -> match rel_state_diff_le_bound(st, rt, lt) { #none -> false, d -> d <= 0 - delta },
+        #eq -> {
+            fwd = match rel_state_diff_le_bound(st, lt, rt) { #none -> false, d -> d <= delta };
+            rev = match rel_state_diff_le_bound(st, rt, lt) { #none -> false, d -> d <= 0 - delta };
+            fwd && rev
+        },
+        #ne -> false,
+    }
+}

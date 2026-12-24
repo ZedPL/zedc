@@ -1,0 +1,478 @@
+//! Deterministic topological `SpecDedupTable` and [DedupPlan] assembly from settled per-SCC
+//! `CanonicalSpecHash` values, plus callee-bound dataflow hashing for colliding callees.
+//!
+//! Mirrors: crates/zed-stage/src/spec_dedup/hash_plan.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+import hash.digest.{Digest, digest_zero};
+import hash.hasher.{hasher_new};
+import intern.interner.{StringInterner};
+import resolve.model.{DefId};
+import zir.ir.{ZirModule, zir_const_val, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{FuncId, NodeId};
+import stage.eval_cache.{hash_const_val};
+import stage.p2_core.arr.{HeapItem, sort_heap_items};
+import stage.p2_core.check_types.{external_effects_pure, fact_summary_empty};
+import stage.residual_topo.{ModuleTopoDeps, topo_order_region_nodes_with_deps};
+import stage.spec.{SpecOutcome, spec_key_map_str};
+import stage.spec_dedup.{
+    CanonicalSpecHash,
+    CanonicalSpecId,
+    SpecDedupEntry,
+    SpecDedupTable,
+    canonical_spec_hash_eq,
+    spec_dedup_table_new,
+};
+import stage.spec_dedup.fold.{CandidateOutput};
+import stage.spec_dedup.meta.{SpecDedupInput};
+
+/// Auto-total bijective map of specialization deduplication domain hash tags.
+local SD_TAG = {
+    #node <-> 0x7B,
+    #out <-> 0x7C,
+    #region <-> 0x7D,
+    #selfCall <-> 0x7E,
+    #sccCall <-> 0x7F,
+    #extCall <-> 0x80,
+};
+
+/// Auto-total bijective map of deduplication node-kind u8 tags (`1..=6`).
+local SD_KIND = {
+    #constVal <-> 1,
+    #loadParam <-> 2,
+    #prim <-> 3,
+    #apply <-> 4,
+    #other <-> 5,
+    #parBool <-> 6,
+};
+
+/// Auto-total bijective map of parallel-boolean operator tags (`0..=1`).
+local PAR_BOOL_TAG = { #and <-> 0, #or <-> 1 };
+
+/// Candidate function role: base top-level function or specialized clone index.
+type CandRole = #baseRole(int) | #cloneRole(int);
+
+/// Finalized Level-2 deduplication plan ready for compact `ResidualZir` emission.
+struct DedupPlan {
+    table: SpecDedupTable,
+    shared_reps: [FuncId],
+    cand_to_final_fid: [FuncId],
+    dead_params_eliminated: int,
+}
+
+/// Replaces slot [idx] in `[CanonicalSpecId]` with `RC=1` in-place reuse.
+set_cid_slot(xs: [CanonicalSpecId], idx: int, val: CanonicalSpecId) -> [CanonicalSpecId] {
+    // Execute `set_cid_slot` while preserving deterministic bounds and invariants.
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
+
+/// Replaces slot [idx] in `[SpecDedupEntry]` with `RC=1` in-place reuse.
+set_entry_slot(xs: [SpecDedupEntry], idx: int, val: SpecDedupEntry) -> [SpecDedupEntry] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
+
+/// Assembles a deterministic topological [DedupPlan] merging duplicate clones with identical
+/// `CanonicalSpecHash` signatures.
+assemble_dedup_plan(
+    input: SpecDedupInput,
+    cand: CandidateOutput,
+    roles: [CandRole],
+    components: [[dsid.NodeId]],
+    canon_hashes: [CanonicalSpecHash],
+    fact_digests: [Digest],
+) -> DedupPlan {
+    init_c2c: [CanonicalSpecId] = for _i in 0..<input.spec.specs.len { #shared(0) };
+    init_c2f = dsid.iota_ints(cand.module.funcs.len);
+    p0 = DedupPlan(
+        table: spec_dedup_table_new() with { clone_to_canonical = init_c2c },
+        shared_reps: [],
+        cand_to_final_fid: init_c2f,
+        dead_params_eliminated: 0,
+    );
+    (p1, base_hash_by_def) = seed_base_entries(input, cand, roles, canon_hashes, fact_digests, p0);
+    p2 = loop ci_comp {
+        initial .plan = p1;
+        while ci_comp < components.len;
+        comp = components[ci_comp];
+        raw_clones = loop k {
+            initial .hs: [HeapItem] = [];
+            while k < comp.len;
+            u = comp[k].raw;
+            hs' = match if u >= 0 && u < roles.len then roles[u] else #baseRole(-1) {
+                #cloneRole(ci) -> {
+                    def_raw = match input.spec.specs[ci] { #outOfBounds -> 0, o -> o.def.raw };
+                    hs.push(HeapItem(key0: def_raw, key1: ci, key2: 0, node: u))
+                },
+                #baseRole(_) -> hs,
+            };
+        }.hs;
+        sorted = sort_heap_items(raw_clones);
+        plan' = loop k {
+            initial .pl = plan;
+            while k < sorted.len;
+            h = sorted[k];
+            ci = h.key1;
+            cfid = h.node;
+            ch = canon_hashes[cfid] else #outOfBounds -> @sentinel CanonicalSpecHash(digest: digest_zero());
+            fd = fact_digests[cfid] else #outOfBounds -> @sentinel digest_zero();
+            pl' = register_clone(input, cand, ci, cfid, ch, fd, base_hash_by_def, pl);
+        }.pl;
+    }.plan;
+    { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = p2;
+    { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+    tail_res = loop ci {
+        initial .c2c = clone_to_canonical;
+        initial .k2c = key_to_canonical;
+        while ci < input.spec.specs.len;
+        if (if ci < cand.clone_cand_fids.len then cand.clone_cand_fids[ci] else -1) < 0 {
+            outcome = input.spec.specs[ci];
+            cid: CanonicalSpecId = #base(outcome.def);
+            c2c' = set_cid_slot(c2c, ci, cid);
+            k2c*.set(spec_key_map_str(outcome.key), cid);
+        };
+    };
+    DedupPlan(
+        table: SpecDedupTable(
+            shared_entries:,
+            base_entries:,
+            key_to_canonical: tail_res.k2c,
+            clone_to_canonical: tail_res.c2c,
+            hash_to_canonical:,
+        ),
+        shared_reps:,
+        cand_to_final_fid:,
+        dead_params_eliminated:,
+    )
+}
+
+/// Seeds `base_entries` and `base_hash_by_def` from candidate base function roles.
+local seed_base_entries(
+    input: SpecDedupInput,
+    cand: CandidateOutput,
+    roles: [CandRole],
+    canon_hashes: [CanonicalSpecHash],
+    fact_digests: [Digest],
+    plan0: DedupPlan,
+) -> (DedupPlan, Map(int, (CanonicalSpecHash, FuncId))) {
+    { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan0;
+    { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+    res = loop idx {
+        initial .be = base_entries;
+        initial .bh: Map(int, (CanonicalSpecHash, FuncId)) = Map();
+        while idx < roles.len;
+        (bh', be') = match roles[idx] {
+            #baseRole(def_raw) -> if def_raw >= 0 {
+                def = DefId(raw: def_raw);
+                arity = match cand.module.funcs[idx] {
+                    #outOfBounds -> 0,
+                    f -> match cand.module.regions[f.body] { #outOfBounds -> 0, r -> r.params.len },
+                };
+                ch = canon_hashes[idx]
+                    else #outOfBounds -> @sentinel CanonicalSpecHash(digest: digest_zero());
+                fd = fact_digests[idx] else #outOfBounds -> @sentinel digest_zero();
+                eff = input.spec.def_effects.get(def_raw) else #notFound -> @sentinel external_effects_pure();
+                fs = input.spec.def_facts.get(def_raw) else #notFound -> @sentinel fact_summary_empty();
+                bfid = input.func_ids.get(def_raw) else #notFound -> @sentinel idx;
+                entry = SpecDedupEntry(
+                    id: #base(def),
+                    hash: ch,
+                    fact_digest: fd,
+                    source_def: def,
+                    zir_func: bfid,
+                    surviving_params: dsid.iota_ints(arity),
+                    effects: eff,
+                    facts: fs,
+                    is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(def_raw),
+                    is_sanitizer: cand.decl_meta.sanitizer_defs.contains(def_raw),
+                    merged_keys: [],
+                    merged_clones: [],
+                );
+                (bh.set(def_raw, (ch, bfid)), be.set(def_raw, entry))
+            } else { (bh, be) },
+            #cloneRole(_) -> (bh, be),
+        };
+    };
+    plan1 = DedupPlan(
+        table: SpecDedupTable(
+            shared_entries:,
+            base_entries: res.be,
+            key_to_canonical:,
+            clone_to_canonical:,
+            hash_to_canonical:,
+        ),
+        shared_reps:,
+        cand_to_final_fid:,
+        dead_params_eliminated:,
+    );
+    (plan1, res.bh)
+}
+
+/// Allocates a new `#shared` canonical entry for clone [ci] in [plan] with `RC=1` reuse.
+local register_new_shared_clone(
+    cand: CandidateOutput,
+    outcome: SpecOutcome,
+    ci: int,
+    cfid: FuncId,
+    hash: CanonicalSpecHash,
+    fact_digest: Digest,
+    surviving: [int],
+    base_arity: int,
+    khex: Utf8String,
+    hhex: Utf8String,
+    plan: DedupPlan,
+) -> DedupPlan {
+    { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan;
+    { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+    s = shared_entries.len;
+    cid: CanonicalSpecId = #shared(s);
+    final_fid = cand.base_count + s;
+    dropped = if base_arity > surviving.len then base_arity - surviving.len else 0;
+    entry = SpecDedupEntry(
+        id: cid,
+        hash:,
+        fact_digest:,
+        source_def: outcome.def,
+        zir_func: final_fid,
+        surviving_params: surviving,
+        effects: outcome.effects,
+        facts: outcome.facts,
+        is_cryptosafe: cand.decl_meta.cryptosafe_defs.contains(outcome.def.raw),
+        is_sanitizer: cand.decl_meta.sanitizer_defs.contains(outcome.def.raw),
+        merged_keys: [outcome.key],
+        merged_clones: [ci],
+    );
+    DedupPlan(
+        table: SpecDedupTable(
+            shared_entries: shared_entries.push(entry),
+            base_entries:,
+            key_to_canonical: key_to_canonical.set(khex, cid),
+            clone_to_canonical: set_cid_slot(clone_to_canonical, ci, cid),
+            hash_to_canonical: hash_to_canonical.set(hhex, cid),
+        ),
+        shared_reps: shared_reps.push(cfid),
+        cand_to_final_fid: dsid.set_int(cand_to_final_fid, cfid, final_fid),
+        dead_params_eliminated: dead_params_eliminated + dropped,
+    )
+}
+
+/// Registers clone [ci] into an existing or new shared canonical entry in [plan].
+register_shared_clone(
+    cand: CandidateOutput,
+    outcome: SpecOutcome,
+    ci: int,
+    cfid: FuncId,
+    hash: CanonicalSpecHash,
+    fact_digest: Digest,
+    surviving: [int],
+    base_arity: int,
+    khex: Utf8String,
+    hhex: Utf8String,
+    plan: DedupPlan,
+) -> DedupPlan {
+    match plan.table.hash_to_canonical.get(hhex) {
+        #notFound -> register_new_shared_clone(
+            cand,
+            outcome,
+            ci,
+            cfid,
+            hash,
+            fact_digest,
+            surviving,
+            base_arity,
+            khex,
+            hhex,
+            plan,
+        ),
+        existing -> {
+            { table, shared_reps, cand_to_final_fid, dead_params_eliminated } = plan;
+            { shared_entries, base_entries, key_to_canonical, clone_to_canonical, hash_to_canonical } = table;
+            match existing {
+                #shared(s) -> {
+                    final_fid = cand.base_count + s;
+                    se1 = match shared_entries[s] {
+                        #outOfBounds -> shared_entries,
+                        ent -> set_entry_slot(
+                            shared_entries,
+                            s,
+                            ent with {
+                                merged_keys = ent.merged_keys.push(outcome.key),
+                                merged_clones = ent.merged_clones.push(ci),
+                            },
+                        ),
+                    };
+                    DedupPlan(
+                        table: SpecDedupTable(
+                            shared_entries: se1,
+                            base_entries:,
+                            key_to_canonical: key_to_canonical.set(khex, existing),
+                            clone_to_canonical: set_cid_slot(clone_to_canonical, ci, existing),
+                            hash_to_canonical:,
+                        ),
+                        shared_reps:,
+                        cand_to_final_fid: dsid.set_int(cand_to_final_fid, cfid, final_fid),
+                        dead_params_eliminated:,
+                    )
+                },
+                #base(_) -> DedupPlan(
+                    table: SpecDedupTable(
+                        shared_entries:,
+                        base_entries:,
+                        key_to_canonical: key_to_canonical.set(khex, existing),
+                        clone_to_canonical: set_cid_slot(clone_to_canonical, ci, existing),
+                        hash_to_canonical:,
+                    ),
+                    shared_reps:,
+                    cand_to_final_fid:,
+                    dead_params_eliminated:,
+                ),
+            }
+        },
+    }
+}
+
+/// Registers one lowered clone `(ci, cfid)` into [plan], merging onto base or an existing shared entry when
+/// its canonical signature matches.
+local register_clone(
+    input: SpecDedupInput,
+    cand: CandidateOutput,
+    ci: int,
+    cfid: FuncId,
+    hash: CanonicalSpecHash,
+    fact_digest: Digest,
+    base_hash_by_def: Map(int, (CanonicalSpecHash, FuncId)),
+    plan: DedupPlan,
+) -> DedupPlan {
+    match input.spec.specs[ci] {
+        #outOfBounds -> plan,
+        outcome -> {
+            empty_is: [int] = [];
+            surviving = cand.clone_surviving_params[ci] else #outOfBounds -> @sentinel empty_is;
+            base_arity = cand.clone_base_arity[ci] else #outOfBounds -> @sentinel 0;
+            khex = spec_key_map_str(outcome.key);
+            hhex = hash.digest.to_hex;
+            base_fid_opt: FuncId | #none = if surviving.len == base_arity {
+                match base_hash_by_def.get(outcome.def.raw) {
+                    #notFound -> #none,
+                    (bh, bfid) -> if canonical_spec_hash_eq(bh, hash) then bfid else #none,
+                }
+            } else { #none };
+            match base_fid_opt {
+                #none -> register_shared_clone(
+                    cand,
+                    outcome,
+                    ci,
+                    cfid,
+                    hash,
+                    fact_digest,
+                    surviving,
+                    base_arity,
+                    khex,
+                    hhex,
+                    plan,
+                ),
+                bfid -> {
+                    cid: CanonicalSpecId = #base(outcome.def);
+                    table = plan.table;
+                    be1 = match table.base_entries.get(outcome.def.raw) {
+                        #notFound -> table.base_entries,
+                        ent -> table.base_entries.set(
+                            outcome.def.raw,
+                            ent with {
+                                merged_keys = ent.merged_keys.push(outcome.key),
+                                merged_clones = ent.merged_clones.push(ci),
+                            },
+                        ),
+                    };
+                    plan with {
+                        table = table with {
+                            base_entries = be1,
+                            key_to_canonical = table.key_to_canonical.set(khex, cid),
+                            clone_to_canonical = set_cid_slot(table.clone_to_canonical, ci, cid),
+                        },
+                        cand_to_final_fid = dsid.set_int(plan.cand_to_final_fid, cfid, bfid),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Context for iterative callee-bound dataflow hashing when a function invokes distinct callees that share
+/// identical α-hashes.
+struct DataflowHashCtx {
+    module: ZirModule,
+    topo: ModuleTopoDeps,
+    interner: StringInterner,
+    caller_idx: int,
+    scc_stamp: [int],
+    cur_stamp: int,
+    scc_ranks: [int],
+    canon_hashes: [CanonicalSpecHash],
+}
+
+/// Computes an α-invariant callee-bound dataflow digest for [fid] in `O(V + E)`.
+hash_callee_bound_dataflow(ctx: DataflowHashCtx, fid: FuncId) -> Digest {
+    match ctx.module.funcs[fid] {
+        #outOfBounds -> digest_zero(),
+        func -> {
+            nodes = topo_order_region_nodes_with_deps(ctx.module, func.body, ctx.topo);
+            h0 = hasher_new(#zir).write_tag(SD_TAG[#region]).write_u64(nodes.len);
+            res = loop i {
+                initial .h = h0;
+                initial vals: Map(int, Digest) = Map();
+                while i < nodes.len;
+                nid = nodes[i];
+                nd = hash_df_node_simple(ctx, nid, vals);
+                h' = h.write_digest(nd);
+                outs: [int] = match zir_node_outputs(ctx.module, nid) { #none -> [], #some(xs) -> xs };
+                vals' = loop oi {
+                    initial .vm = vals;
+                    while oi < outs.len;
+                    od = hasher_new(#zir).write_tag(SD_TAG[#out]).write_digest(nd).write_u64(oi).finish;
+                    vm*.set(outs[oi], od);
+                }.vm;
+            };
+            res.h.finish
+        },
+    }
+}
+
+/// Hashes one node [nid] binding direct callee identities to self/peer/external canonical hashes.
+local hash_df_node_simple(ctx: DataflowHashCtx, nid: NodeId, vals: Map(int, Digest)) -> Digest {
+    h0 = hasher_new(#zir).write_tag(SD_TAG[#node]);
+    h1 = match ctx.module.nodes[nid] {
+        #outOfBounds -> h0.write_u8(SD_KIND[#other]),
+        nd -> match nd.kind {
+            #constVal(cid) -> match zir_const_val(ctx.module, cid) {
+                #none -> h0.write_u8(SD_KIND[#constVal]),
+                #some(cv) -> hash_const_val(h0.write_u8(SD_KIND[#constVal]), cv, ctx.interner),
+            },
+            #loadParam(idx) -> h0.write_u8(SD_KIND[#loadParam]).write_u32(idx),
+            #prim(_) -> h0.write_u8(SD_KIND[#prim]),
+            #apply(#direct(callee)) -> {
+                ha = h0.write_u8(SD_KIND[#apply]);
+                if callee == ctx.caller_idx { ha.write_tag(SD_TAG[#selfCall]) } else if callee >= 0
+                    && callee < ctx.scc_stamp.len
+                    && ctx.scc_stamp[callee] == ctx.cur_stamp {
+                    rk = if callee < ctx.scc_ranks.len then ctx.scc_ranks[callee] else 0;
+                    ha.write_tag(SD_TAG[#sccCall]).write_u32(rk)
+                } else {
+                    ch = if callee >= 0 && callee < ctx.canon_hashes.len { ctx.canon_hashes[callee] } else {
+                        CanonicalSpecHash(digest: digest_zero())
+                    };
+                    ha.write_tag(SD_TAG[#extCall]).write_digest(ch.digest)
+                }
+            },
+            #parBool(op, fs, _) -> h0.write_u8(SD_KIND[#parBool]).write_u8(PAR_BOOL_TAG[op]).write_bool(fs),
+            _ -> h0.write_u8(SD_KIND[#other]),
+        },
+    };
+    ins: [int] = match zir_node_inputs(ctx.module, nid) { #none -> [], #some(xs) -> xs };
+    hf = loop i {
+        initial .h = h1;
+        while i < ins.len;
+        d = vals.get(ins[i]) else #notFound -> @sentinel digest_zero();
+        h' = h.write_digest(d);
+    }.h;
+    hf.finish
+}

@@ -1,0 +1,465 @@
+//! Law M1/M2a scalar `(k, v)` entry-fold fusion over injective `Map` builders (`Phase UMP-4`).
+//!
+//! Matches a `MapKeys(mid)` + guarded `#theta` consumer folding `(k, MapGet(mid, k))` into a single
+//! associative-commutative scalar accumulator, verifies pure dependency closure, and delegates ZIR emission
+//! to `hoist_map_entries_emit`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_entries.rs
+
+import opt.cross_fn_fuse.hoist_map_common.{collect_map_get_reads};
+import opt.cross_fn_fuse.hoist_map_entries_emit.{emit_entries_fold_fusion};
+import opt.cross_fn_fuse.hoist_map_shell.{
+    tail_vals,
+    filter_nodes_by_set,
+    build_val_set,
+    classify_non_acc_slots,
+    collect_body_elem_reads,
+    match_keys_gamma_shell,
+    push_all_vals,
+    resolve_branch_val,
+};
+import opt.cross_fn_fuse.hoist_range.{equal_init_vals};
+import opt.cross_fn_fuse.map_key_injective.{prove_theta_keys_injective, value_available_before};
+import opt.cross_fn_fuse.types.{
+    CollBuilderProducer,
+    MapEntriesFoldPlan,
+    find_int_pos,
+    get_int,
+    has_key,
+    has_val_key,
+    key_proof_is_proven,
+    sanitize_cloned_fact,
+};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+    use_count_of,
+};
+import opt.cross_fn_fuse_ir.simplify.{const_int_of};
+import zir.facts.{EdgeFact, ZirType};
+import zir.ir.{Region, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Maximum associative-commutative reduction chain depth traced from `acc_next` to `acc_param`.
+local MAX_ACC_CHAIN_STEPS: int = 8;
+
+/// Attempts Law M1/M2a scalar `(k, v)` entry-fold fusion when `prod.mid_val` has exactly two uses in
+/// `prod.region`: `MapKeys(mid)` and a guarded `#theta` folding `(k, MapGet(mid, k))`.
+try_fuse_map_entries_fold(
+    m: ZirModule,
+    root: RegionId,
+    regions: [RegionId],
+    uses: int ->? int,
+    prod: CollBuilderProducer,
+    consumers: [NodeId],
+    pure_funcs: [bool],
+) -> (ZirModule, bool) {
+    if prod.has_remove
+        || consumers.len != 2
+        || !key_proof_is_proven(
+            prove_theta_keys_injective(m, prod.prod_body, prod.insert_keys, prod.max_inserts_per_iter),
+        ) { (m, false) } else {
+        c0 = consumers[0];
+        c1 = consumers[1];
+        pair_opt = match (get_node_at(m, c0).kind, get_node_at(m, c1).kind) {
+            (#prim(#mapKeys), #gamma(_)) -> #some((c0, c1)),
+            (#gamma(_), #prim(#mapKeys)) -> #some((c1, c0)),
+            _ -> #none,
+        };
+        match pair_opt {
+            #none -> (m, false),
+            #some((keys_nid, gamma_nid)) -> match match_entries_fold_consumer(
+                m,
+                regions,
+                uses,
+                prod,
+                keys_nid,
+                gamma_nid,
+                pure_funcs,
+            ) {
+                #none -> (m, false),
+                #some(plan) -> emit_entries_fold_fusion(m, root, prod, plan),
+            },
+        }
+    }
+}
+
+/// Finds the unique live scalar accumulator output of the consumer `#gamma` fed by its `#theta`.
+local find_single_live_acc(
+    m: ZirModule,
+    uses: int ->? int,
+    prod: CollBuilderProducer,
+    g_fwd: [ValueId],
+    g_outs: [ValueId],
+    zreg: Region,
+    rreg: Region,
+    t_ins: [ValueId],
+    t_outs: [ValueId],
+) -> #none | #some((ValueId, ValueId, int)) {
+    st = loop g_slot {
+        initial .found: #none | #some((ValueId, ValueId, int)) = #none;
+        initial .ok = true;
+        while g_slot < g_outs.len && ok;
+        g_out = g_outs[g_slot];
+        if use_count_of(uses, g_out) > 0 {
+            already = match found { #some(_) -> true, #none -> false };
+            if already || g_slot >= zreg.results.len || g_slot >= rreg.results.len {
+                ok' = false;
+            } else {
+                init_z = resolve_branch_val(zreg, g_fwd, zreg.results[g_slot]);
+                rv = rreg.results[g_slot];
+                t_slot = find_int_pos(t_outs, rv);
+                if t_slot <= 0
+                    || t_slot >= t_ins.len
+                    || !value_available_before(m, prod.region, init_z, prod.outer_node)
+                    || !equal_init_vals(m, init_z, resolve_branch_val(rreg, g_fwd, t_ins[t_slot])) {
+                    ok' = false;
+                } else {
+                    found' = #some((g_out, init_z, t_slot));
+                };
+            };
+        };
+    };
+    if st.ok { st.found } else { #none }
+}
+
+/// Matches the full Law M1/M2a entry-fold consumer and builds a `MapEntriesFoldPlan`.
+local match_entries_fold_consumer(
+    m: ZirModule,
+    regions: [RegionId],
+    uses: int ->? int,
+    prod: CollBuilderProducer,
+    keys_nid: NodeId,
+    gamma_nid: NodeId,
+    pure_funcs: [bool],
+) -> #none | #some(MapEntriesFoldPlan) {
+    match match_keys_gamma_shell(m, regions, prod, keys_nid, gamma_nid, pure_funcs) {
+        #none -> #none,
+        #some((keys_v, pre_len_nid, pre_cmp_nid, br_z, br_r, cons_theta, cons_body)) -> {
+            g_ins = node_ins(m, gamma_nid);
+            g_outs = node_outs(m, gamma_nid);
+            g_fwd = tail_vals(g_ins);
+            zreg = get_region_at(m, br_z);
+            rreg = get_region_at(m, br_r);
+            breg = get_region_at(m, cons_body);
+            t_ins = node_ins(m, cons_theta);
+            t_outs = node_outs(m, cons_theta);
+            iv_zero = t_ins.len >= 2
+                && match const_int_of(m, resolve_branch_val(rreg, g_fwd, t_ins[0])) {
+                    #some(0) -> true,
+                    _ -> false,
+                };
+            if iv_zero && breg.params.len > 0 {
+                match find_single_live_acc(m, uses, prod, g_fwd, g_outs, zreg, rreg, t_ins, t_outs) {
+                    #none -> #none,
+                    #some((acc_out, acc_init, acc_t_slot)) -> if acc_t_slot < breg.params.len
+                        && 1 + acc_t_slot < breg.results.len {
+                        match_entries_body_plan(
+                            m,
+                            prod,
+                            keys_nid,
+                            keys_v,
+                            pre_len_nid,
+                            pre_cmp_nid,
+                            gamma_nid,
+                            cons_body,
+                            rreg,
+                            breg,
+                            g_fwd,
+                            t_ins,
+                            acc_out,
+                            acc_init,
+                            acc_t_slot,
+                        )
+                    } else { #none },
+                }
+            } else { #none }
+        },
+    }
+}
+
+/// Verifies that [acc_next] updates [acc_param] via an associative-commutative scalar chain and returns its
+/// topologically ordered pure dependency slice in [body].
+local verify_assoc_comm_entry_update(
+    m: ZirModule,
+    body: RegionId,
+    acc_param: ValueId,
+    acc_next: ValueId,
+    acc_ty: ZirType,
+    k_set: int ->? bool,
+    v_vals: [ValueId],
+    invariant_map: int ->? ValueId,
+) -> #none | #some([NodeId]) {
+    n0: int ->? bool = Map();
+    st = loop step {
+        initial .cur = acc_next;
+        initial .chain_tag = 0;
+        initial .pure_roots: [ValueId] = [];
+        initial .need = n0;
+        initial .ok = true;
+        while cur != acc_param && ok;
+        if step >= MAX_ACC_CHAIN_STEPS {
+            ok' = false;
+        } else {
+            match get_value_at(m, cur).origin {
+                #nodeOutput(node, 0) -> {
+                    nd = get_node_at(m, node);
+                    ins = node_ins(m, node);
+                    (next_ok, next_tag, next_cur, next_roots, next_need) = match nd.kind {
+                        #prim(op) -> {
+                            tag = assoc_comm_op_tag(op, acc_ty);
+                            same_op = chain_tag == 0 || chain_tag == tag;
+                            if nd.region == body && tag > 0 && same_op && ins.len == 2 {
+                                lhs = expr_depends_on_val(m, body, ins[0], acc_param);
+                                rhs = expr_depends_on_val(m, body, ins[1], acc_param);
+                                if lhs && !rhs {
+                                    (true, tag, ins[0], pure_roots.push(ins[1]), need.set(node, true))
+                                } else if !lhs && rhs {
+                                    (true, tag, ins[1], pure_roots.push(ins[0]), need.set(node, true))
+                                } else { (false, chain_tag, cur, pure_roots, need) }
+                            } else { (false, chain_tag, cur, pure_roots, need) }
+                        },
+                        _ -> (false, chain_tag, cur, pure_roots, need),
+                    };
+                    ok' = next_ok;
+                    chain_tag' = next_tag;
+                    cur' = next_cur;
+                    pure_roots' = next_roots;
+                    need' = next_need;
+                },
+                _ -> {
+                    ok' = false;
+                },
+            };
+        };
+    };
+    if !st.ok || st.chain_tag == 0 { #none } else {
+        collect_pure_entry_deps(m, body, acc_param, k_set, v_vals, invariant_map, st.pure_roots, st.need)
+    }
+}
+
+/// Walks backward from [init_work] collecting pure entry-expression nodes in [body] without touching
+/// [acc_param].
+local collect_pure_entry_deps(
+    m: ZirModule,
+    body: RegionId,
+    acc_param: ValueId,
+    k_set: int ->? bool,
+    v_vals: [ValueId],
+    invariant_map: int ->? ValueId,
+    init_work: [ValueId],
+    init_need: int ->? bool,
+) -> #none | #some([NodeId]) {
+    v_set = build_val_set(v_vals);
+    body_regs = build_val_set(collect_subtree_regions(m, body));
+    st = loop iter {
+        initial .work = init_work;
+        initial .need = init_need;
+        initial .ok = true;
+        while work.len > 0 && ok;
+        v = work[work.len - 1];
+        rest = work.slice(0, work.len - 1);
+        if v == acc_param {
+            work' = rest;
+            ok' = false;
+        } else if has_key(k_set, v) || has_key(v_set, v) || has_val_key(invariant_map, v) {
+            work' = rest;
+        } else {
+            vdata = get_value_at(m, v);
+            if !has_key(body_regs, vdata.region) {
+                work' = rest;
+            } else {
+                (nw, nn, nok) = match vdata.origin {
+                    #nodeOutput(node, _) -> {
+                        nd = get_node_at(m, node);
+                        if nd.region != body || !is_pure_entry_node(nd.kind) {
+                            (rest, need, false)
+                        } else if has_key(need, node) { (rest, need, true) } else {
+                            (push_all_vals(rest, node_ins(m, node)), need.set(node, true), true)
+                        }
+                    },
+                    _ -> (rest, need, false),
+                };
+                work' = nw;
+                need' = nn;
+                ok' = nok;
+            };
+        };
+    };
+    if !st.ok { #none } else { #some(filter_nodes_by_set(get_region_at(m, body).nodes, st.need)) }
+}
+
+/// Returns `true` when [kind] is a pure constant or non-map, non-dividing primitive op allowed in entry
+/// folds.
+local is_pure_entry_node(kind: NodeKind) -> bool = match kind {
+    #constVal(_) -> true,
+    #prim(op) -> match op {
+        #mapGet -> false,
+        #mapContains -> false,
+        #mapKeys -> false,
+        #mapValues -> false,
+        #mapLen -> false,
+        #mapSet -> false,
+        #mapRemove -> false,
+        #div -> false,
+        #mod -> false,
+        _ -> true,
+    },
+    _ -> false,
+};
+
+/// Returns a nonzero operator tag when [op] is associative and commutative on scalar type [ty], else `0`.
+local assoc_comm_op_tag(op: PrimOp, ty: ZirType) -> int = match ty {
+    #int -> match op { #add -> 1, #mul -> 2, #bitAnd -> 3, #bitOr -> 4, #bitXor -> 5, _ -> 0 },
+    #bool -> match op { #and -> 6, #or -> 7, _ -> 0 },
+    _ -> 0,
+};
+
+/// Returns `true` when the expression rooted at [root] inside [body] transitively reads [target].
+local expr_depends_on_val(m: ZirModule, body: RegionId, root: ValueId, target: ValueId) -> bool {
+    s0: int ->? bool = Map();
+    loop iter {
+        initial .work: [ValueId] = [root];
+        initial .seen = s0;
+        initial .hit = false;
+        while work.len > 0 && !hit;
+        v = work[work.len - 1];
+        rest = work.slice(0, work.len - 1);
+        if v == target {
+            work' = rest;
+            hit' = true;
+        } else if has_key(seen, v) {
+            work' = rest;
+        } else {
+            seen' = seen.set(v, true);
+            work' = match get_value_at(m, v).origin {
+                #nodeOutput(node, _) -> if get_node_at(m, node).region == body {
+                    push_all_vals(rest, node_ins(m, node))
+                } else { rest },
+                _ -> rest,
+            };
+        };
+    }.hit
+}
+
+/// Validates the scalar accumulator type, entry reads, and associative-commutative update slice.
+local match_entries_body_plan(
+    m: ZirModule,
+    prod: CollBuilderProducer,
+    keys_nid: NodeId,
+    keys_v: ValueId,
+    pre_len_nid: NodeId,
+    pre_cmp_nid: NodeId,
+    gamma_nid: NodeId,
+    cons_body: RegionId,
+    rreg: Region,
+    breg: Region,
+    g_fwd: [ValueId],
+    t_ins: [ValueId],
+    acc_out: ValueId,
+    acc_init: ValueId,
+    acc_t_slot: int,
+) -> #none | #some(MapEntriesFoldPlan) {
+    acc_param = get_int(breg.params, acc_t_slot, 0);
+    acc_next = get_int(breg.results, 1 + acc_t_slot, 0);
+    j_param = get_int(breg.params, 0, 0);
+    acc_fact = sanitize_cloned_fact(m, acc_param);
+    ty_ok = match acc_fact.ty { #int -> true, #bool -> true, _ -> false };
+    if !ty_ok { #none } else {
+        match classify_non_acc_slots(
+            m,
+            cons_body,
+            rreg,
+            breg,
+            g_fwd,
+            t_ins,
+            acc_t_slot,
+            keys_v,
+            prod.mid_val,
+        ) {
+            #none -> #none,
+            #some((keys_aliases, mid_aliases, invariant_map)) -> match collect_body_elem_reads(
+                m,
+                cons_body,
+                keys_v,
+                j_param,
+                keys_aliases,
+            ) {
+                #none -> #none,
+                #some((k_vals, _)) -> if k_vals.len == 0 { #none } else {
+                    build_entries_fold_plan(
+                        m,
+                        keys_nid,
+                        pre_len_nid,
+                        pre_cmp_nid,
+                        gamma_nid,
+                        cons_body,
+                        acc_out,
+                        acc_init,
+                        acc_param,
+                        acc_next,
+                        acc_fact,
+                        k_vals,
+                        mid_aliases,
+                        invariant_map,
+                    )
+                },
+            },
+        }
+    }
+}
+
+/// Verifies entry reads and associative-commutative update, returning a `MapEntriesFoldPlan`.
+local build_entries_fold_plan(
+    m: ZirModule,
+    keys_nid: NodeId,
+    pre_len_nid: NodeId,
+    pre_cmp_nid: NodeId,
+    gamma_nid: NodeId,
+    cons_body: RegionId,
+    acc_out: ValueId,
+    acc_init: ValueId,
+    acc_param: ValueId,
+    acc_next: ValueId,
+    acc_fact: EdgeFact,
+    k_vals: [ValueId],
+    mid_aliases: int ->? bool,
+    invariant_map: int ->? ValueId,
+) -> #none | #some(MapEntriesFoldPlan) {
+    k_set = build_val_set(k_vals);
+    v_vals = collect_map_get_reads(m, cons_body, mid_aliases, k_set);
+    match verify_assoc_comm_entry_update(
+        m,
+        cons_body,
+        acc_param,
+        acc_next,
+        acc_fact.ty,
+        k_set,
+        v_vals,
+        invariant_map,
+    ) {
+        #none -> #none,
+        #some(slice_nodes) -> #some(
+            MapEntriesFoldPlan(
+                keys_nid:,
+                pre_len_nid:,
+                pre_cmp_nid:,
+                gamma_nid:,
+                acc_out:,
+                acc_init:,
+                acc_param:,
+                acc_next:,
+                acc_fact:,
+                k_vals:,
+                v_vals:,
+                slice_nodes:,
+                invariant_map:,
+            ),
+        ),
+    }
+}

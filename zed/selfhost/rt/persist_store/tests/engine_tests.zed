@@ -1,0 +1,288 @@
+//! Exhaustive tests for `engine.zed` and `engine_commit.zed`.
+
+import hash.blake3.{blake3_hash};
+import rt.persist_store.backend.{MemoryJournal, memory_journal_new};
+import rt.persist_store.engine.{
+    PersistStore,
+    default_page_max_rows,
+    persist_config_default,
+    persist_store_abort_txn,
+    persist_store_begin_txn,
+    persist_store_check_not_poisoned,
+    persist_store_close,
+    persist_store_get,
+    persist_store_is_poisoned,
+    persist_store_live_keys,
+    persist_store_open_memory,
+    persist_store_open_memory_with_handshake,
+    persist_store_poison,
+    persist_store_reopen_memory,
+    persist_store_rollback_txn,
+    persist_store_stats,
+    persist_store_tombstone_count,
+    persist_store_txn_get,
+    persist_store_txn_state,
+};
+import rt.persist_store.engine_commit.{
+    persist_store_apply_migration,
+    persist_store_checkpoint,
+    persist_store_commit_txn,
+    persist_store_poison_if_wal_reset_err,
+};
+import rt.persist_store.migrate_checks.{migration_plan_empty, migration_plan_with_step};
+import rt.persist_store.schema.{VersionedSchema, versioned_schema_new};
+import rt.persist_store.store_schema.{
+    StoreRow,
+    StoreSchema,
+    store_column_new,
+    store_row_get,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+};
+import rt.persist_store.table.{versioned_table_new};
+import rt.persist_store.txn.{
+    PersistTxn,
+    persist_txn_delete,
+    persist_txn_new,
+    persist_txn_put,
+    persist_txn_slots_new,
+};
+
+/// Helper building a v1 or v2 `VersionedSchema`.
+local mk_ev(ver: int, with_extra: bool) -> VersionedSchema {
+    cols = if with_extra {
+        [
+            store_column_new("id", #colInt) with { primary_key = true },
+            store_column_new("v", #colInt),
+            store_column_new("tag", #colUtf8(16)),
+        ]
+    } else { [store_column_new("id", #colInt) with { primary_key = true }, store_column_new("v", #colInt)] };
+    sc = match store_schema_new("eng", #file, #transactional, cols) {
+        (s is StoreSchema) -> s,
+        _ -> @sentinel StoreSchema(
+            name: "eng",
+            kind: #file,
+            commit_strength: #transactional,
+            columns: cols,
+            primary_key_cols: ["id"],
+            unique_cols: [],
+            fingerprint: 1,
+        ),
+    };
+    match versioned_schema_new(ver, sc, []) {
+        (v is VersionedSchema) -> v,
+        _ -> @sentinel VersionedSchema(
+            version: ver,
+            schema: sc,
+            composite_unique_indexes: [],
+            all_unique_indexes: [],
+            schema_hash: blake3_hash([]),
+        ),
+    }
+}
+
+/// Builds a valid row `(id, v)`.
+local mk_er(id: int, v: int) -> StoreRow = store_row_set(
+    store_row_set(store_row_new(), "id", #valInt(id)),
+    "v",
+    #valInt(v),
+);
+
+/// Opens a fresh `PersistStore`, falling back to an empty struct if open fails.
+local open_or_empty(v: VersionedSchema) -> PersistStore = match persist_store_open_memory(
+    1,
+    v,
+    persist_config_default(),
+) {
+    #storeOk(s) -> s,
+    _ -> PersistStore(
+        store_id: 1,
+        schema: v,
+        config: persist_config_default(),
+        journal: memory_journal_new(),
+        generation: 0,
+        wal_tail_hash: [],
+        table: versioned_table_new(v.all_unique_indexes.len),
+        txns: persist_txn_slots_new(),
+        checkpoints: 0,
+        wal_frames_replayed: 0,
+        migrations_applied: 0,
+        poisoned: #none,
+    ),
+};
+
+/// Covers `engine.zed`: open, handshake, poison, begin, get, txn_get, rollback, abort, stats, close.
+test_engine_core_lifecycle() -> bool {
+    v1 = mk_ev(1, false);
+    v2 = mk_ev(2, true);
+    cfg = persist_config_default();
+    cfg_ok = default_page_max_rows() == 64 && cfg.page_max_rows == 64;
+
+    // Reopen error on corrupt journal + handshake ok & error
+    reopen_err = persist_store_reopen_memory(
+        1,
+        memory_journal_new() with { snapshot_bytes = [1, 2, 3] },
+        v1,
+        cfg,
+    ) is #pCorruptHeader(_);
+    hs_ok = persist_store_open_memory_with_handshake(1, v1, v1.schema, #readWrite, ["id", "v"], cfg) is (
+        PersistStore,
+        _,
+    )
+        && persist_store_open_memory_with_handshake(1, v2, v1.schema, #readWrite, ["tag"], cfg) is #pStore(_);
+
+    st0 = open_or_empty(v1);
+    st_p = persist_store_poison(st0, "write_wal_header", "disk full");
+    poison_ok = !persist_store_is_poisoned(st0)
+        && persist_store_is_poisoned(st_p)
+        && persist_store_check_not_poisoned(st0) is #ok
+        && persist_store_check_not_poisoned(st_p) is #pPoisoned(_, _)
+        && persist_store_begin_txn(st_p) is #pPoisoned(_, _)
+        && persist_store_get(st_p, "k1") is #pPoisoned(_, _);
+
+    // Begin 2 txns, test txn_get (put, delete, mvcc), rollback (with active > 0 and == 0), abort (with
+    // active > 0 and == 0), close with active txn err & ok
+    (st1, tx1) = match persist_store_begin_txn(st0) {
+        (s, t) -> (s, t),
+        _ -> (st0, persist_txn_new(0, 0, 0, #none) with { consumed = true }),
+    };
+    (st2, tx2) = match persist_store_begin_txn(st1) { (s, t) -> (s, t), _ -> (st1, tx1) };
+    tx1_p = match persist_txn_put(tx1, "k1", mk_er(1, 10)) { #txnOk(t) -> t, _ -> tx1 };
+    tx1_d = match persist_txn_delete(tx1_p, "k2") { #txnOk(t) -> t, _ -> tx1_p };
+
+    tget_ok = persist_store_txn_get(st_p, tx1, "k1") is #pPoisoned(_, _)
+        && persist_store_txn_get(st2, tx1 with { consumed = true }, "k1") is #pStore(#txnAlreadyConsumed(_))
+        && persist_store_txn_get(st2, tx1 with { txn_id = 999 }, "k1") is #pStore(#txnAlreadyConsumed(_))
+        && match persist_store_txn_get(st2, tx1_d, "k1") {
+            (r is StoreRow) -> store_row_get(r, "v") == #valInt(10),
+            _ -> false,
+        }
+        && persist_store_txn_get(st2, tx1_d, "k2") is #pStore(#notFound(_))
+        && persist_store_txn_get(st2, tx1_d, "k3") is #pStore(#notFound(_));
+
+    // Rollback errors (consumed, invalid slot) + rollback with active_count > 0 + abort with active_count ==
+    // 0
+    rb_err = persist_store_rollback_txn(st2, tx1 with { consumed = true }) is #pStore(#txnAlreadyConsumed(_))
+        && persist_store_rollback_txn(st2, tx1 with { txn_id = 999 }) is #pStore(#txnAlreadyConsumed(_))
+        && persist_store_close(st2) is #pActiveTxns(2);
+    st3 = match persist_store_rollback_txn(st2, tx1) { #storeOk(s) -> s, _ -> st2 };
+    st4 = persist_store_abort_txn(st3, tx2.slot_idx, tx2.txn_id);
+    (st5, tx3) = match persist_store_begin_txn(st4) { (s, t) -> (s, t), _ -> (st4, tx1) };
+    (st6, tx4) = match persist_store_begin_txn(st5) { (s, t) -> (s, t), _ -> (st5, tx1) };
+    st7 = persist_store_abort_txn(st6, tx3.slot_idx, tx3.txn_id);
+    st8 = match persist_store_rollback_txn(st7, tx4) { #storeOk(s) -> s, _ -> st7 };
+
+    stats = persist_store_stats(st8);
+    meta_ok = stats.rolled_back_txns == 2
+        && stats.aborted_txns == 2
+        && persist_store_live_keys(st8).len == 0
+        && persist_store_tombstone_count(st8) == 0
+        && persist_store_txn_state(st8, tx4.txn_id) == #txnRolledBack
+        && persist_store_close(st8) is MemoryJournal;
+
+    cfg_ok && reopen_err && hs_ok && poison_ok && tget_ok && rb_err && meta_ok
+}
+
+/// Covers `engine_commit.zed`: commit, checkpoint, migration, IO failures, and poisoning.
+test_engine_commit_checkpoint_migrate() -> bool {
+    v1 = mk_ev(1, false);
+    v2 = mk_ev(2, true);
+    st0 = open_or_empty(v1);
+    st_p = persist_store_poison(st0, "write_wal_header", "boom");
+
+    // Helper poison_if_wal_reset_err (all 3 paths)
+    p_help = persist_store_is_poisoned(
+        persist_store_poison_if_wal_reset_err(st0, #pIo("write_wal_header", "x", "e")),
+    )
+        && !persist_store_is_poisoned(
+            persist_store_poison_if_wal_reset_err(st0, #pIo("write_snapshot", "x", "e")),
+        )
+        && !persist_store_is_poisoned(persist_store_poison_if_wal_reset_err(st0, #pInvalidSchema("x")));
+
+    // Commit errors: poisoned, consumed, inactive slot, empty commit, single-put commit (with concurrent
+    // txn), multi-op commit, validation error, WAL append IO error
+    (st1, tx_e) = match persist_store_begin_txn(st0) {
+        (s, t) -> (s, t),
+        _ -> (st0, persist_txn_new(0, 0, 0, #none) with { consumed = true }),
+    };
+    c_errs = persist_store_commit_txn(st_p, tx_e) is #psErr(_, #pPoisoned(_, _))
+        && persist_store_commit_txn(st1, tx_e with { consumed = true }) is #psErr(
+            _,
+            #pStore(#txnAlreadyConsumed(_)),
+        )
+        && persist_store_commit_txn(st1, tx_e with { txn_id = 999 }) is #psErr(
+            _,
+            #pStore(#txnAlreadyConsumed(_)),
+        );
+
+    // Empty commit
+    st2 = match persist_store_commit_txn(st1, tx_e) { #psOk(s, _) -> s, _ -> st1 };
+
+    // Single-put commit with concurrent reader active (preserve_history = true)
+    (st3, tx_r) = match persist_store_begin_txn(st2) { (s, t) -> (s, t), _ -> (st2, tx_e) };
+    (st4, tx_w1) = match persist_store_begin_txn(st3) { (s, t) -> (s, t), _ -> (st3, tx_e) };
+    tx_w1p = match persist_txn_put(tx_w1, "k1", mk_er(1, 10)) { #txnOk(t) -> t, _ -> tx_w1 };
+    st5 = match persist_store_commit_txn(st4, tx_w1p) { #psOk(s, _) -> s, _ -> st4 };
+
+    // Validation error commit (invalid empty row) + WAL IO error commit
+    (st6, tx_bad) = match persist_store_begin_txn(st5) { (s, t) -> (s, t), _ -> (st5, tx_e) };
+    tx_badp = match persist_txn_put(tx_bad, "k2", store_row_new()) { #txnOk(t) -> t, _ -> tx_bad };
+    val_err = persist_store_commit_txn(st6, tx_badp) is #psErr(_, #pStore(#invalidRow(_)));
+
+    (st7, tx_io) = match persist_store_begin_txn(st5) { (s, t) -> (s, t), _ -> (st5, tx_e) };
+    tx_iop = match persist_txn_put(tx_io, "k2", mk_er(2, 20)) { #txnOk(t) -> t, _ -> tx_io };
+    io_err = persist_store_commit_txn(
+        st7 with { journal = st7.journal with { fail_next_write = true } },
+        tx_iop,
+    ) is #psErr(_, #pIo(_, _, _));
+
+    // Roll back concurrent reader, then multi-op commit (#noPreTuples)
+    st8 = match persist_store_rollback_txn(st5, tx_r) { #storeOk(s) -> s, _ -> st5 };
+    (st9, tx_m) = match persist_store_begin_txn(st8) { (s, t) -> (s, t), _ -> (st8, tx_e) };
+    tx_m1 = match persist_txn_put(tx_m, "k2", mk_er(2, 20)) { #txnOk(t) -> t, _ -> tx_m };
+    tx_m2 = match persist_txn_delete(tx_m1, "k1") { #txnOk(t) -> t, _ -> tx_m1 };
+    st10 = match persist_store_commit_txn(st9, tx_m2) { #psOk(s, _) -> s, _ -> st9 };
+
+    // Checkpoint: poisoned, active txns, snapshot IO err, WAL reset IO err (poisons), ok
+    chk_ok = persist_store_checkpoint(st_p) is #psErr(_, #pPoisoned(_, _))
+        && persist_store_checkpoint(st5) is #psErr(_, #pActiveTxns(_))
+        && persist_store_checkpoint(
+            st10 with { journal = st10.journal with { fail_next_write = true } },
+        ) is #psErr(_, #pIo(_, _, _))
+        && match persist_store_checkpoint(
+            st10 with { journal = st10.journal with { fail_wal_reset_after_snapshot = true } },
+        ) {
+            #psErr(sp, #pIo(_, _, _)) -> persist_store_is_poisoned(sp),
+            _ -> false,
+        }
+        && persist_store_checkpoint(st10) is #psOk(_, _);
+
+    // Migration: poisoned, active txns, rejected plan, snapshot IO err, WAL reset IO err (poisons), ok
+    plan = migration_plan_with_step(migration_plan_empty(), #stepBackfill("tag", #valUtf8("t")));
+    mig_ok = persist_store_apply_migration(st_p, v2, plan) is #psErr(_, #pPoisoned(_, _))
+        && persist_store_apply_migration(st5, v2, plan) is #psErr(_, #pActiveTxns(_))
+        && persist_store_apply_migration(st10, v2, migration_plan_empty()) is #psErr(
+            _,
+            #pMigrationRejected(_),
+        )
+        && persist_store_apply_migration(
+            st10 with { journal = st10.journal with { fail_next_write = true } },
+            v2,
+            plan,
+        ) is #psErr(_, #pIo(_, _, _))
+        && match persist_store_apply_migration(
+            st10 with { journal = st10.journal with { fail_wal_reset_after_snapshot = true } },
+            v2,
+            plan,
+        ) {
+            #psErr(sp, #pIo(_, _, _)) -> persist_store_is_poisoned(sp),
+            _ -> false,
+        }
+        && match persist_store_apply_migration(st10, v2, plan) {
+            #psMigOk(_, rep) -> rep.to_version == 2 && rep.migrated_rows == 1,
+            _ -> false,
+        };
+
+    p_help && c_errs && val_err && io_err && chk_ok && mig_ok
+}

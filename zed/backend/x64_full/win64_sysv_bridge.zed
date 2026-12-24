@@ -1,0 +1,434 @@
+//! Pure-Zed Win64 (`x86_64-pc-windows-msvc`) <-> SysV64 (`sysv64`) 16-byte `Word` ABI bridge and machine-code
+//! trampoline emitter/verifier for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Enforces the cross-OS Win64 split: Zed-internal and runtime calls
+//! (`zed_rt_*`, `zed_jit_*`, `entry_wrapper`, `closure_trampoline`) use SysV64 two-register `Word`
+//! (`RAX:RDX`, `RDI/RSI/...`), while ONLY host C entrypoints (`main`, `zed_aot_run*`, `zed_rt_export_invoke`)
+//! use Win64 fastcall (`RCX`/`RDX`/`R8`/`R9` + 32-byte shadow space, callee-saved `RDI`/`RSI`/`XMM6..XMM15`,
+//! and hidden `sret` in `RCX` for 16-byte `Word` returns).
+
+import bytes_util.{EXT_OP, align_pad, gi};
+import inst.{OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import lower.{RELOC, UnitImage};
+import par_copy.{emit1};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+// --- 1. ABI Classification & Bridge Specification Types ---
+
+/// Calling convention selected for an x86-64 symbol on `x86_64-pc-windows-msvc`.
+type X64CallConv = #sysv64 | #win64Fastcall;
+
+/// Host vs. Zed runtime symbol role governing Win64/SysV calling-convention selection.
+type HostEntryKind = #cMain | #zedAotRun | #zedRtExportInvoke | #zedRuntime | #zedInternal;
+
+/// Direction of an emitted Win64 <-> SysV64 ABI adapter trampoline.
+type BridgeDirection = #win64ToSysv | #sysvToWin64;
+
+/// Per-parameter ABI lowering class (`64-bit` scalar/pointer vs. 16-byte `Word` `(tag, payload)`).
+type WordArgKind = #scalar64 | #word16;
+
+/// Architectural Win64 and SysV AMD64 frame, shadow-space, XMM save, and `Word` geometry constants.
+WIN64_ABI = {
+    #shadow_bytes -> 32,
+    #word_bytes -> 16,
+    #word_hi_off -> 8,
+    #slot_bytes -> 8,
+    #align_bytes -> 16,
+    #align_mask -> 15,
+    #win64_reg_max -> 4,
+    #win64_max_args -> 8,
+    #sysv_reg_max -> 6,
+    #xmm_first_callee -> 6,
+    #xmm_callee_count -> 10,
+    #xmm_all_mask -> 1023,
+    #xmm_slot_bytes -> 16,
+    #rbp_in_sysv_off -> 16,
+    #rbp_in_win64_off -> 48,
+    #none -> -1,
+};
+
+/// Win64 integer register-argument order (`RCX, RDX, R8, R9`).
+local WIN64_ARG_GPRS = [REG[#rcx], REG[#rdx], REG[#r8], REG[#r9]];
+
+/// SysV AMD64 integer register-argument order (`RDI, RSI, RDX, RCX, R8, R9`).
+local SYSV_ARG_GPRS = [REG[#rdi], REG[#rsi], REG[#rdx], REG[#rcx], REG[#r8], REG[#r9]];
+
+/// Declarative specification for one Win64 <-> SysV64 trampoline adapter.
+struct Win64BridgeSpec {
+    direction: BridgeDirection,
+    arg_kinds: [WordArgKind],
+    returns_word: bool,
+    save_xmm6_to_15: bool,
+    target_indirect: bool,
+    target_sym: int,
+}
+
+/// Computed stack-frame, register-save, shadow-space, and `Word` buffer layout for a [Win64BridgeSpec].
+struct Win64BridgeLayout {
+    callee_gprs: [int],
+    xmm_save_count: int,
+    shadow_bytes: int,
+    out_stack_slots: int,
+    sret_off: int,
+    word_pack_base: int,
+    sub_rsp: int,
+    sysv_gpr_count: int,
+    win64_slot_count: int,
+}
+
+/// Emitted canonical machine-code artifact for one Win64 <-> SysV64 ABI trampoline.
+struct Win64BridgeImage { spec: Win64BridgeSpec, layout: Win64BridgeLayout, code: [int], call_reloc_off: int }
+
+/// Returns the calling convention required for [kind] on `x86_64-pc-windows-msvc`.
+win64_call_conv_for_entry(kind: HostEntryKind) -> X64CallConv = match kind {
+    (#cMain | #zedAotRun | #zedRtExportInvoke) -> #win64Fastcall,
+    (#zedRuntime | #zedInternal) -> #sysv64,
+};
+
+/// Classifies an exported or runtime symbol [sym] on `x86_64-pc-windows-msvc` (`#win64Fastcall` for host C
+/// entrypoints `main`/`zed_aot_run*`/`zed_rt_export_invoke`, `#sysv64` for all `zed_rt_*`/`zed_jit_*`).
+win64_call_conv_for_symbol(sym: Utf8String) -> X64CallConv = match sym {
+    ("main"
+    | "zed_aot_run"
+    | "zed_aot_run_scalar"
+    | "zed_aot_run_pure"
+    | "zed_aot_run_stdout_imm"
+    | "zed_aot_run_pure_imm"
+    | "zed_rt_export_invoke") -> #win64Fastcall,
+    _ -> #sysv64,
+};
+
+// --- 2. Canonical Host-Entrypoint Presets & Layout Planner ---
+
+/// Preset spec bridging Win64 host `main(argc, argv) -> i32` into SysV64 `main(argc, argv) -> i32`.
+win64_bridge_spec_host_main(target_sym: int) -> Win64BridgeSpec = Win64BridgeSpec(
+    direction: #win64ToSysv,
+    arg_kinds: [#scalar64, #scalar64],
+    returns_word: false,
+    save_xmm6_to_15: true,
+    target_indirect: false,
+    target_sym:,
+);
+
+/// Preset spec bridging SysV64 caller into Win64 host `zed_aot_run` (7 scalar/pointer args -> `i32`).
+win64_bridge_spec_zed_aot_run(target_sym: int) -> Win64BridgeSpec = Win64BridgeSpec(
+    direction: #sysvToWin64,
+    arg_kinds: for _ in 0..<7 { #scalar64 },
+    returns_word: false,
+    save_xmm6_to_15: false,
+    target_indirect: false,
+    target_sym:,
+);
+
+/// Preset spec bridging SysV64 caller into Win64 host `zed_rt_export_invoke` (8 scalar/pointer args ->
+/// `u32`).
+win64_bridge_spec_export_invoke(target_sym: int) -> Win64BridgeSpec = Win64BridgeSpec(
+    direction: #sysvToWin64,
+    arg_kinds: for _ in 0..<8 { #scalar64 },
+    returns_word: false,
+    save_xmm6_to_15: false,
+    target_indirect: false,
+    target_sym:,
+);
+
+/// Preset spec bridging Win64 host caller into SysV64 `ZedEntryFn(ctx, args_ptr, args_len) -> Word` via
+/// `sret`.
+win64_bridge_spec_word_entry(target_sym: int, target_indirect: bool) -> Win64BridgeSpec = Win64BridgeSpec(
+    direction: #win64ToSysv,
+    arg_kinds: [#scalar64, #scalar64, #scalar64],
+    returns_word: true,
+    save_xmm6_to_15: true,
+    target_indirect:,
+    target_sym:,
+);
+
+/// Validates [spec] and computes its exact 16-byte-aligned stack, XMM save, shadow-space, and `Word` layout.
+plan_win64_bridge(spec: Win64BridgeSpec) -> Win64BridgeLayout | #invalidBridgeSpec {
+    counts = loop k {
+        initial .sysv_n = 0;
+        initial .word_n = 0;
+        while k < spec.arg_kinds.len;
+        is_w = spec.arg_kinds[k] == #word16;
+        sysv_n' = sysv_n + (if is_w then 2 else 1);
+        word_n' = word_n + (if is_w then 1 else 0);
+    };
+    win64_n = spec.arg_kinds.len + (if spec.returns_word then 1 else 0);
+    bad_dir = match spec.direction {
+        #win64ToSysv -> counts.sysv_n > WIN64_ABI[#sysv_reg_max],
+        #sysvToWin64 -> win64_n > WIN64_ABI[#win64_max_args],
+    };
+    if !spec.target_indirect && spec.target_sym < 0 || bad_dir { #invalidBridgeSpec } else {
+        match spec.direction {
+            #win64ToSysv -> {
+                // Save Win64 callee-saved GPRs clobbered by SysV (`RDI`, `RSI`), plus `RBX` for `sret`.
+                callee_gprs = if spec.returns_word then [REG[#rbx], REG[#rdi], REG[#rsi]] else [
+                    REG[#rdi],
+                    REG[#rsi],
+                ];
+                xmm_cnt = if spec.save_xmm6_to_15 then WIN64_ABI[#xmm_callee_count] else 0;
+                push_b = (2 + callee_gprs.len) * WIN64_ABI[#slot_bytes];
+                sub_rsp = xmm_cnt * WIN64_ABI[#xmm_slot_bytes] + align_pad(push_b, WIN64_ABI[#align_bytes]);
+                Win64BridgeLayout(
+                    callee_gprs:,
+                    xmm_save_count: xmm_cnt,
+                    shadow_bytes: 0,
+                    out_stack_slots: 0,
+                    sret_off: WIN64_ABI[#none],
+                    word_pack_base: WIN64_ABI[#none],
+                    sub_rsp:,
+                    sysv_gpr_count: counts.sysv_n,
+                    win64_slot_count: win64_n,
+                )
+            },
+            #sysvToWin64 -> {
+                out_stk = if win64_n > WIN64_ABI[#win64_reg_max] then win64_n
+                    - WIN64_ABI[#win64_reg_max] else 0;
+                raw_out = WIN64_ABI[#shadow_bytes] + out_stk * WIN64_ABI[#slot_bytes];
+                lbase = raw_out + align_pad(raw_out, WIN64_ABI[#align_bytes]);
+                sret_b = if spec.returns_word then WIN64_ABI[#word_bytes] else 0;
+                Win64BridgeLayout(
+                    callee_gprs: [],
+                    xmm_save_count: 0,
+                    shadow_bytes: WIN64_ABI[#shadow_bytes],
+                    out_stack_slots: out_stk,
+                    sret_off: if spec.returns_word then lbase else WIN64_ABI[#none],
+                    word_pack_base: if counts.word_n > 0 then lbase + sret_b else WIN64_ABI[#none],
+                    sub_rsp: lbase + sret_b + counts.word_n * WIN64_ABI[#word_bytes],
+                    sysv_gpr_count: counts.sysv_n,
+                    win64_slot_count: win64_n,
+                )
+            },
+        }
+    }
+}
+
+// --- 3. Canonical Machine-Code Emission (`#win64ToSysv` & `#sysvToWin64`) ---
+
+/// Emits prologue (`push rbp; mov rbp, rsp`, callee GPR pushes, `sub rsp`, and `XMM6..XMM15` `movaps` saves).
+local emit_bridge_prologue(layout: Win64BridgeLayout) -> [int] {
+    b0 = emit1(
+        emit1([], mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0)),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+    );
+    b1 = loop k {
+        initial .b = b0;
+        while k < layout.callee_gprs.len;
+        b' = emit1(b, mk_inst(OP[#push_r], 0, gi(layout.callee_gprs, k, 0), 0, 0, 0, 0, 0));
+    }.b;
+    b2 = if layout.sub_rsp > 0 then emit1(b1, inst_ri(OP[#sub_ri], REG[#rsp], layout.sub_rsp)) else b1;
+    loop k {
+        initial .b = b2;
+        while k < layout.xmm_save_count;
+        b' = emit1(
+            b,
+            inst_mem(
+                EXT_OP[#movaps_store],
+                REG[#rsp],
+                WIN64_ABI[#xmm_first_callee] + k,
+                k * WIN64_ABI[#xmm_slot_bytes],
+            ),
+        );
+    }.b
+}
+
+/// Loads Win64 incoming slot [wslot] (`RCX/RDX/R8/R9` or `[rbp + 48 + ...]`) into [dst].
+local emit_load_win64_slot(buf: [int], wslot: int, dst: int) -> [int] = if wslot < WIN64_ABI[#win64_reg_max] {
+    src = gi(WIN64_ARG_GPRS, wslot, REG[#rcx]);
+    if src == dst then buf else emit1(buf, inst_rr(OP[#mov_rr], dst, src))
+} else {
+    disp = WIN64_ABI[#rbp_in_win64_off] + (wslot - WIN64_ABI[#win64_reg_max]) * WIN64_ABI[#slot_bytes];
+    emit1(buf, inst_mem(OP[#load_mem], dst, REG[#rbp], disp))
+};
+
+/// Marshals Win64 incoming args (unpacking `#word16` pointers into 2 SysV GPRs) into SysV64 regs.
+local emit_win64_to_sysv_args(buf: [int], spec: Win64BridgeSpec) -> [int] {
+    b0 = if spec.returns_word then emit1(buf, inst_rr(OP[#mov_rr], REG[#rbx], REG[#rcx])) else buf;
+    loop k {
+        initial .b = b0;
+        initial sysv_g = 0;
+        while k < spec.arg_kinds.len;
+        wslot = k + (if spec.returns_word then 1 else 0);
+        if spec.arg_kinds[k] == #word16 {
+            d_tag = gi(SYSV_ARG_GPRS, sysv_g, REG[#rdi]);
+            d_pay = gi(SYSV_ARG_GPRS, sysv_g + 1, REG[#rsi]);
+            // Stage through `R10` when `ptr == d_tag` or on stack so `[ptr + 8]` is never clobbered.
+            direct = wslot < WIN64_ABI[#win64_reg_max] && gi(WIN64_ARG_GPRS, wslot, REG[#rcx]) != d_tag;
+            ptr_r = if direct then gi(WIN64_ARG_GPRS, wslot, REG[#rcx]) else REG[#r10];
+            bp = if direct then b else emit_load_win64_slot(b, wslot, REG[#r10]);
+            b1 = emit1(bp, inst_mem(OP[#load_mem], d_tag, ptr_r, 0));
+            b' = emit1(b1, inst_mem(OP[#load_mem], d_pay, ptr_r, WIN64_ABI[#word_hi_off]));
+            sysv_g' = sysv_g + 2;
+        } else {
+            b' = emit_load_win64_slot(b, wslot, gi(SYSV_ARG_GPRS, sysv_g, REG[#rdi]));
+            sysv_g' = sysv_g + 1;
+        };
+    }.b
+}
+
+/// Loads SysV incoming slot [sslot] (`RDI..R9` or `[rbp + 16 + ...]`) into [dst].
+local emit_load_sysv_slot(buf: [int], sslot: int, dst: int) -> [int] = if sslot < WIN64_ABI[#sysv_reg_max] {
+    src = gi(SYSV_ARG_GPRS, sslot, REG[#rdi]);
+    if src == dst then buf else emit1(buf, inst_rr(OP[#mov_rr], dst, src))
+} else {
+    disp = WIN64_ABI[#rbp_in_sysv_off] + (sslot - WIN64_ABI[#sysv_reg_max]) * WIN64_ABI[#slot_bytes];
+    emit1(buf, inst_mem(OP[#load_mem], dst, REG[#rbp], disp))
+};
+
+/// Stores SysV incoming slot [sslot] to `[rsp + rsp_disp]` (staging through `R10` if incoming stack arg).
+local emit_store_sysv_to_rsp(buf: [int], sslot: int, rsp_disp: int) -> [int] = if sslot
+    < WIN64_ABI[#sysv_reg_max] {
+    emit1(buf, inst_mem(OP[#store_mem], REG[#rsp], gi(SYSV_ARG_GPRS, sslot, REG[#rdi]), rsp_disp))
+} else {
+    emit1(
+        emit_load_sysv_slot(buf, sslot, REG[#r10]),
+        inst_mem(OP[#store_mem], REG[#rsp], REG[#r10], rsp_disp),
+    )
+};
+
+/// Marshals SysV64 args into Win64 shadow/stack slots, packs `#word16` buffers, and loads `RCX..R9`.
+local emit_sysv_to_win64_args(buf: [int], spec: Win64BridgeSpec, layout: Win64BridgeLayout) -> [int] {
+    meta = loop k {
+        initial .sb: [int] = [];
+        initial .po: [int] = [];
+        initial s_cur = 0;
+        initial w_cur = 0;
+        while k < spec.arg_kinds.len;
+        sb*.push(s_cur);
+        is_w = spec.arg_kinds[k] == #word16;
+        po*.push(if is_w then layout.word_pack_base + w_cur * WIN64_ABI[#word_bytes] else WIN64_ABI[#none]);
+        s_cur' = s_cur + (if is_w then 2 else 1);
+        w_cur' = w_cur + (if is_w then 1 else 0);
+    };
+    // Stage 1: pack `#word16` pairs onto local stack; Stage 2: write Win64 stack slots `>= 4` above shadow.
+    b1 = loop k {
+        initial .b = buf;
+        while k < spec.arg_kinds.len;
+        if spec.arg_kinds[k] == #word16 {
+            s0 = gi(meta.sb, k, 0);
+            p0 = gi(meta.po, k, 0);
+            b' = emit_store_sysv_to_rsp(
+                emit_store_sysv_to_rsp(b, s0, p0),
+                s0 + 1,
+                p0 + WIN64_ABI[#word_hi_off],
+            );
+        };
+    }.b;
+    b2 = loop k {
+        initial .b = b1;
+        while k < spec.arg_kinds.len;
+        wslot = k + (if spec.returns_word then 1 else 0);
+        if wslot >= WIN64_ABI[#win64_reg_max] {
+            out_d = WIN64_ABI[#shadow_bytes] + (wslot - WIN64_ABI[#win64_reg_max]) * WIN64_ABI[#slot_bytes];
+            b' = if spec.arg_kinds[k] == #word16 {
+                emit1(
+                    emit1(b, inst_mem(OP[#lea_mem], REG[#r10], REG[#rsp], gi(meta.po, k, 0))),
+                    inst_mem(OP[#store_mem], REG[#rsp], REG[#r10], out_d),
+                )
+            } else { emit_store_sysv_to_rsp(b, gi(meta.sb, k, 0), out_d) };
+        };
+    }.b;
+    // Stage 3: populate Win64 register args in descending order (`R9 -> R8 -> RDX -> RCX`), then `sret`.
+    b3 = loop j {
+        initial .b = b2;
+        while j < spec.arg_kinds.len;
+        k = spec.arg_kinds.len - 1 - j;
+        wslot = k + (if spec.returns_word then 1 else 0);
+        if wslot < WIN64_ABI[#win64_reg_max] {
+            dst = gi(WIN64_ARG_GPRS, wslot, REG[#rcx]);
+            b' = if spec.arg_kinds[k] == #word16 {
+                emit1(b, inst_mem(OP[#lea_mem], dst, REG[#rsp], gi(meta.po, k, 0)))
+            } else { emit_load_sysv_slot(b, gi(meta.sb, k, 0), dst) };
+        };
+    }.b;
+    if spec.returns_word { emit1(b3, inst_mem(OP[#lea_mem], REG[#rcx], REG[#rsp], layout.sret_off)) } else {
+        b3
+    }
+}
+
+/// Emits call instruction, 16-byte `Word` `sret` pack/unpack, XMM6..XMM15 restores, and canonical epilogue.
+local emit_bridge_call_and_epilogue(buf: [int], spec: Win64BridgeSpec, layout: Win64BridgeLayout) -> (
+    [int],
+    int,
+) {
+    (b_call, rel_off) = if spec.target_indirect {
+        (emit1(buf, mk_inst(OP[#call_reg], 0, REG[#r11], 0, 0, 0, 0, 0)), WIN64_ABI[#none])
+    } else {
+        bc = emit1(buf, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (bc, bc.len - WIDTH[#imm32_bytes])
+    };
+    b_ret = if !spec.returns_word { b_call } else {
+        match spec.direction {
+            #win64ToSysv -> {
+                // Pack SysV `(RAX, RDX)` into Win64 `sret` (`RBX`) and return `sret` pointer in `RAX`.
+                b1 = emit1(b_call, inst_mem(OP[#store_mem], REG[#rbx], REG[#rax], 0));
+                b2 = emit1(b1, inst_mem(OP[#store_mem], REG[#rbx], REG[#rdx], WIN64_ABI[#word_hi_off]));
+                emit1(b2, inst_rr(OP[#mov_rr], REG[#rax], REG[#rbx]))
+            },
+            #sysvToWin64 -> {
+                // Unpack Win64 `sret` buffer `[rsp + sret_off]` into SysV `(RAX, RDX)`.
+                b1 = emit1(b_call, inst_mem(OP[#load_mem], REG[#rax], REG[#rsp], layout.sret_off));
+                emit1(
+                    b1,
+                    inst_mem(OP[#load_mem], REG[#rdx], REG[#rsp], layout.sret_off + WIN64_ABI[#word_hi_off]),
+                )
+            },
+        }
+    };
+    b_xmm = loop k {
+        initial .b = b_ret;
+        while k < layout.xmm_save_count;
+        b' = emit1(
+            b,
+            inst_mem(
+                EXT_OP[#movaps_load],
+                WIN64_ABI[#xmm_first_callee] + k,
+                REG[#rsp],
+                k * WIN64_ABI[#xmm_slot_bytes],
+            ),
+        );
+    }.b;
+    b_sp = if layout.sub_rsp > 0 then emit1(
+        b_xmm,
+        inst_ri(OP[#add_ri], REG[#rsp], layout.sub_rsp),
+    ) else b_xmm;
+    b_pop = loop k {
+        initial .b = b_sp;
+        while k < layout.callee_gprs.len;
+        r = gi(layout.callee_gprs, layout.callee_gprs.len - 1 - k, 0);
+        b' = emit1(b, mk_inst(OP[#pop_r], r, 0, 0, 0, 0, 0, 0));
+    }.b;
+    (emit1(emit1(b_pop, mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0)), inst_zero(OP[#ret])), rel_off)
+}
+
+/// Emits a complete, canonical Win64 <-> SysV64 ABI trampoline image for [spec].
+emit_win64_sysv_bridge(spec: Win64BridgeSpec) -> Win64BridgeImage
+    | #invalidBridgeSpec = match plan_win64_bridge(spec) {
+    #invalidBridgeSpec -> #invalidBridgeSpec,
+    layout -> {
+        b_pro = emit_bridge_prologue(layout);
+        b_arg = match spec.direction {
+            #win64ToSysv -> emit_win64_to_sysv_args(b_pro, spec),
+            #sysvToWin64 -> emit_sysv_to_win64_args(b_pro, spec, layout),
+        };
+        (code, call_reloc_off) = emit_bridge_call_and_epilogue(b_arg, spec, layout);
+        Win64BridgeImage(spec:, layout:, code:, call_reloc_off:)
+    },
+};
+
+/// Converts a [Win64BridgeImage] into a relocatable `UnitImage` for `elf64` / `mop_verify` integration.
+win64_bridge_to_unit_image(img: Win64BridgeImage, host_features: int) -> UnitImage {
+    has_rel = img.call_reloc_off >= 0;
+    UnitImage(
+        code: img.code,
+        reloc_offs: if has_rel then [img.call_reloc_off] else [],
+        reloc_kinds: if has_rel then [RELOC[#plt32]] else [],
+        reloc_syms: if has_rel then [img.spec.target_sym] else [],
+        reloc_addends: if has_rel then [ABI[#reloc_pc32_addend]] else [],
+        callee_count: img.layout.callee_gprs.len,
+        spill_slots: 0,
+        sub_rsp: img.layout.sub_rsp,
+        cryptosafe: false,
+        host_features:,
+    )
+}

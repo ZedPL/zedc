@@ -1,0 +1,369 @@
+//! Session closure pool mark-and-sweep GC, native `Prim::RecFix` self-recursive closures, and zero-clone tail
+//! self-call fast path (`zed/selfhost/kernel/closure_gc.zed`).
+//!
+//! Mirrors `crates/zed-kernel/src/closure_gc.rs` 1-to-1: allocates lambdas into `EvalSession.closures`
+//! (`ClosurePool`), triggers exact mark-and-sweep GC strictly under
+//! `eval_depth == 1 && tx_journal_depth == 0 && value_trace is #none`, implements `Prim::RecFix`, and updates
+//! tail-recursive self-call environments in place without cloning captures.
+//!
+//! Mirrors: crates/zed-kernel/src/closure_gc.rs
+
+import intern.interner.{SymId};
+import kernel.closure_gc_mark.{
+    mark_family_node,
+    mark_family_side_roots,
+    mark_fid,
+    mark_frame,
+    mark_map,
+    mark_record_entries,
+    mark_state_new,
+    mark_val_list,
+    mark_value,
+};
+import kernel.closure_pool.{
+    ClosureSlot,
+    closure_pool_alloc,
+    closure_pool_borrow_val,
+    closure_pool_get_slot,
+    closure_pool_needs_gc,
+    closure_pool_sweep,
+};
+import kernel.error.{KernelError, OptVal, opt_val_none};
+import kernel.pmap.{pmap_entry_slot_count, pmap_needs_gc, pmap_node_slot_count, pmap_sweep};
+import kernel.eval_hooks.{EvalOutcomeRes};
+import kernel.eval_memo.{func_memo_cache_values, func_memo_has_body};
+import kernel.eval_state.{EvalSession, session_with_va};
+import kernel.eval_trace_types.{eval_value_trace_record_raw};
+import kernel.eval_types.{Frame, FrameResult, StepTarget};
+import kernel.fix_tx.{restore_env_binding, session_capture_closure_records, value_contains_fix_pending};
+import kernel.term.{term_get};
+import kernel.value_types.{
+    Closure,
+    ClosureId,
+    RecordEntry,
+    TermId,
+    ValId,
+    val_closure_ref,
+    val_get,
+    val_is_atom,
+};
+
+/// Result of extracting a callable closure together with optional arena handle and `RecFix` self-binder.
+///
+/// ## Variants
+/// - [#ok]: Extracted closure, optional `ClosureId`, and optional `RecFix` self-binding symbol.
+/// - [#err]: Operand is not a callable closure or its slot was absent.
+type ExtractClosureMetaRes = #ok(closure: Closure, cid: ClosureId | #none, self_bind: SymId | #none) | #err;
+
+/// Outcome of checking `@fuel(n)` during `session_try_fast_tail_self_call`.
+///
+/// ## Variants
+/// - [#fastProceed]: Proceed with zero-clone tail self-call.
+/// - [#fastPushBoundary]: Fuel boundary frame required; fall back to standard invocation.
+/// - [#fastExhausted]: Fuel exhausted; apply failure atom `atom`.
+type FastFuelCheck = #fastProceed | #fastPushBoundary | #fastExhausted(atom: ValId);
+
+/// Result of attempting the zero-clone tail self-call fast path (`try_fast_tail_self_call`).
+///
+/// ## Variants
+/// - [#miss]: Not a fast-path tail self-call; fall back to standard closure invocation.
+/// - [#hit]: Handled directly on the trampoline with updated session, frame result, and frames.
+/// - [#err]: Arity mismatch or kernel error detected on fast path.
+type FastTailCallRes = #miss
+    | #hit(s: EvalSession, res: FrameResult, frames: [Frame])
+    | #err(err: KernelError);
+
+/// Allocates [cl] into `s.closures` and returns `(updated_session, closure_ref_val)` (`alloc_closure`).
+session_alloc_closure(s: EvalSession, cl: Closure) -> (EvalSession, ValId) {
+    (pool1, va1, ref_v) = closure_pool_alloc(
+        s.closures,
+        s.store.vals,
+        ClosureSlot(closure: cl, self_bind: #none),
+    );
+    (session_with_va(s, va1) with { closures = pool1 }, ref_v)
+}
+
+/// Borrows the underlying `Closure` for `#closure` or `#closureRef` [val] (`borrow_closure`).
+session_borrow_closure(s: EvalSession, val: ValId) -> Closure | #none = closure_pool_borrow_val(
+    s.closures,
+    s.store.vals,
+    val,
+);
+
+/// Extracts `(closure, opt_cid, opt_self_bind)` from [val] (`extract_closure_with_meta`).
+session_extract_closure_with_meta(s: EvalSession, val: ValId) -> ExtractClosureMetaRes = match val_get(
+    s.store.vals,
+    val,
+) {
+    #closureRef(cid) -> match closure_pool_get_slot(s.closures, cid) {
+        #none -> #err,
+        slot -> #ok(slot.closure, cid, slot.self_bind),
+    },
+    #closure(cl) -> #ok(cl, #none, #none),
+    _ -> #err,
+};
+
+/// Records a variable binding on `s.value_trace` when opt-in value tracing is active.
+session_record_trace_bind(s: EvalSession, sym: SymId, val: ValId) -> EvalSession = match s.value_trace {
+    #none -> s,
+    tr -> if value_contains_fix_pending(s.store.vals, val) { s } else {
+        s with { value_trace = eval_value_trace_record_raw(tr, sym, val) }
+    },
+};
+
+/// Returns `true` when [frames] reaches `#restoreEnv(_, active_cid)` matching [target_cid] with only
+/// `#restoreBind` frames above it (`tail_reaches_restore_env_cid`).
+tail_reaches_restore_env_cid(frames: [Frame], target_cid: ClosureId) -> bool = loop {
+    initial fs = frames;
+    initial .done = false;
+    initial .hit = false;
+    while !done && fs.len > 0;
+    (rest, f) = fs.pop();
+    fs' = rest;
+    (done', hit') = match f {
+        #restoreBind(_, _) -> (false, false),
+        #restoreEnv(_, active_cid) -> (
+            true,
+            match active_cid { #none -> false, cid -> cid.raw == target_cid.raw },
+        ),
+        _ -> (true, false),
+    };
+}.hit;
+
+/// Triggers exact arena GC strictly when `eval_depth == 1 && tx_journal_depth == 0 && value_trace is #none`
+/// and either `closures` or `store.pmaps` needs GC (`EvalSession::maybe_gc_arenas`).
+session_maybe_gc_arenas(s: EvalSession, frames: [Frame], extra_val: OptVal) -> EvalSession = if s.eval_depth
+    == 1
+    && s.tx_journal_depth == 0
+    && s.value_trace is #none
+    && (closure_pool_needs_gc(s.closures) || pmap_needs_gc(s.store.pmaps)) {
+    session_gc_arenas(s, frames, extra_val)
+} else { s };
+
+/// Runs an exact iterative mark-and-sweep GC pass over `s.closures` and `s.store.pmaps`, reclaiming all
+/// unreachable closure slots and `PMapArena` nodes/entries (`EvalSession::gc_arenas`).
+session_gc_arenas(s: EvalSession, frames: [Frame], extra_val: OptVal) -> EvalSession {
+    clen = s.closures.slots.len;
+    flen = if s.families.nodes.len > s.store.handles.len { s.families.nodes.len } else {
+        s.store.handles.len
+    };
+    pnlen = pmap_node_slot_count(s.store.pmaps);
+    pelen = pmap_entry_slot_count(s.store.pmaps);
+    if clen == 0 && pnlen == 0 && pelen == 0 { s } else {
+        va = s.store.vals;
+        st0a = mark_map(mark_state_new(clen, flen, pnlen, pelen), va, s.env);
+        st0 = if extra_val.valid then mark_value(st0a, va, extra_val.val) else st0a;
+        st1 = loop i {
+            initial .cur = st0;
+            while i < frames.len;
+            cur' = mark_frame(cur, va, frames[i]);
+        }.cur;
+        st2 = mark_family_side_roots(st1, s.store, s.families);
+        st3a = loop i {
+            initial .cur = st2;
+            while i < s.active_fixes.len;
+            af = s.active_fixes[i];
+            cur' = mark_value(mark_fid(cur, af.fix_id), va, af.key);
+        }.cur;
+        st3 = loop i {
+            initial .cur = st3a;
+            while i < s.active_cap_fids.len;
+            ofid = s.active_cap_fids[i];
+            cur' = if ofid.valid then mark_fid(cur, ofid.fid) else cur;
+        }.cur;
+        st4 = if s.fix_discovery.active { mark_val_list(st3, va, s.fix_discovery.disc.deps) } else { st3 };
+        st5 = if s.fix_trace.active { mark_val_list(st4, va, s.fix_trace.trace) } else { st4 };
+        st6 = if s.func_memo.active {
+            mark_val_list(st5, va, func_memo_cache_values(s.func_memo.state))
+        } else { st5 };
+        st7 = loop {
+            initial .cur = st6;
+            while cur.work.len > 0 || cur.fam_work.len > 0;
+            c1 = loop {
+                initial .cw = cur;
+                while cw.work.len > 0;
+                w0 = cw.work;
+                cw0 = cw with { work = [] };
+                (rest, cid) = w0.pop();
+                cw1 = cw0 with { work = rest };
+                cw' = match closure_pool_get_slot(s.closures, cid) {
+                    #none -> cw1,
+                    slot -> mark_record_entries(cw1, va, slot.closure.captures),
+                };
+            }.cw;
+            cur' = loop {
+                initial .fw = c1;
+                while fw.fam_work.len > 0;
+                fw0 = fw.fam_work;
+                fx0 = fw with { fam_work = [] };
+                (rest, fid) = fw0.pop();
+                fw' = mark_family_node(fx0 with { fam_work = rest }, s.store, s.families, fid);
+            }.fw;
+        }.cur;
+        closures1 = closure_pool_sweep(s.closures, st7.marked);
+        store1 = if pnlen > 0 || pelen > 0 {
+            s.store with { pmaps = pmap_sweep(s.store.pmaps, st7.pmap_nodes, st7.pmap_entries) }
+        } else { s.store };
+        s with { closures = closures1, store = store1 }
+    }
+}
+
+/// Runs [session_gc_arenas] with no extra root value (`EvalSession::gc_closures` compatibility entry point).
+session_gc_closures(s: EvalSession, frames: [Frame]) -> EvalSession = session_gc_arenas(
+    s,
+    frames,
+    opt_val_none(),
+);
+
+/// Evaluates `Term::Lambda`, triggering arena GC strictly when top-level and a pool needs GC
+/// (`eval_lambda_term`).
+session_eval_lambda_term(s: EvalSession, params: [SymId], body: TermId, frames: [Frame]) -> (
+    EvalSession,
+    StepTarget,
+) {
+    s0 = session_maybe_gc_arenas(s, frames, opt_val_none());
+    (s1, captures) = session_capture_closure_records(s0, body, params);
+    (s2, cv) = session_alloc_closure(s1, Closure(params:, body:, captures:));
+    (s2, #apply(cv))
+}
+
+/// Evaluates `Prim::RecFix([λself. λparams. body])`, allocating a single self-recursive closure slot with
+/// zero per-iteration closure churn (`EvalSession::eval_rec_fix_prim`).
+session_eval_rec_fix_prim(s: EvalSession, args: [ValId]) -> EvalOutcomeRes = if args.len != 1 {
+    #err(#typeMismatch(#recFix))
+} else {
+    gen_val = args[0];
+    if val_is_atom(s.store.vals, gen_val) { #ok(s, #value(gen_val)) } else {
+        match session_borrow_closure(s, gen_val) {
+            #none -> #err(#notCallable),
+            gen_cl -> if gen_cl.params.len != 1 { #err(#arityMismatch(1, gen_cl.params.len)) } else {
+                fn_sym = gen_cl.params[0];
+                match term_get(s.arena, gen_cl.body) {
+                    #lambda(params, body) -> {
+                        slot = ClosureSlot(
+                            closure: Closure(params:, body:, captures: gen_cl.captures),
+                            self_bind: fn_sym,
+                        );
+                        (pool1, va1, ref_v) = closure_pool_alloc(s.closures, s.store.vals, slot);
+                        #ok(session_with_va(s, va1) with { closures = pool1 }, #value(ref_v))
+                    },
+                    _ -> #err(#notCallable),
+                }
+            },
+        }
+    }
+};
+
+/// Builds a fresh callee lexical environment from [captures], optional `RecFix` self-binding, and zipped
+/// `(params, args)`, recording trace bindings when active.
+build_callee_env_with_self(
+    s: EvalSession,
+    captures: [RecordEntry],
+    cid_opt: ClosureId | #none,
+    self_bind: SymId | #none,
+    params: [SymId],
+    args: [ValId],
+) -> (EvalSession, Map(int, ValId)) {
+    m0 = loop i {
+        initial .m: Map(int, ValId) = Map();
+        while i < captures.len;
+        e = captures[i];
+        m' = m.set(e.key.raw, e.val);
+    }.m;
+    (s1, m1) = match cid_opt {
+        #none -> (s, m0),
+        cid -> match self_bind {
+            #none -> (s, m0),
+            sym -> {
+                (va1, ref_v) = val_closure_ref(s.store.vals, cid);
+                (session_with_va(s, va1), m0.set(sym.raw, ref_v))
+            },
+        },
+    };
+    st = loop i {
+        initial .cs = s1;
+        initial .m = m1;
+        while i < params.len;
+        p = params[i];
+        a = args[i] else #outOfBounds -> @sentinel ValId(raw: 0);
+        cs' = session_record_trace_bind(cs, p, a);
+        m' = m.set(p.raw, a);
+    };
+    (st.cs, st.m)
+}
+
+/// Replaces the `active_cid` on the top `#restoreEnv` frame of [frames] during tail-call reuse.
+update_top_restore_env_cid(frames: [Frame], cid_opt: ClosureId | #none) -> [Frame] = match frames.pop() {
+    #empty -> frames,
+    (rest, top) -> match top {
+        #restoreEnv(saved, _) -> rest.push(#restoreEnv(saved, cid_opt)),
+        other -> rest.push(other),
+    },
+};
+
+/// Unwinds `#restoreBind` frames above the current `#restoreEnv` and overwrites [params] in place.
+local apply_fast_tail_env_update(
+    s1: EvalSession,
+    fs1: [Frame],
+    params: [SymId],
+    args: [ValId],
+    body: TermId,
+) -> FastTailCallRes {
+    e0 = s1.env;
+    empty_e: Map(int, ValId) = Map();
+    s_swap = s1 with { env = empty_e };
+    unwound = loop {
+        initial .env = e0;
+        initial .fs = fs1;
+        initial done = false;
+        while !done;
+        (env', fs', done') = match fs.pop() {
+            #empty -> (env, fs, true),
+            (rest, fr) -> match fr {
+                #restoreBind(name, prev) -> (restore_env_binding(env, name, prev), rest, false),
+                other -> (env, rest.push(other), true),
+            },
+        };
+    };
+    bound = loop i {
+        initial .cs = s_swap;
+        initial .env = unwound.env;
+        while i < params.len;
+        p = params[i];
+        a = args[i] else #outOfBounds -> @sentinel ValId(raw: 0);
+        cs' = session_record_trace_bind(cs, p, a);
+        env' = env.set(p.raw, a);
+    };
+    #hit(bound.cs with { env = bound.env }, #next(#eval(body)), unwound.fs)
+}
+
+/// Zero-clone fast path for tail-recursive self-calls (`loop` iterations and tail-recursive functions),
+/// updating parameter bindings in place on `s.env` without cloning captures (`try_fast_tail_self_call`).
+session_try_fast_tail_self_call(
+    s: EvalSession,
+    callee: ValId,
+    args: [ValId],
+    frames: [Frame],
+    check_fuel: (EvalSession, TermId, [Frame]) -> (EvalSession, [Frame], FastFuelCheck),
+) -> FastTailCallRes = match val_get(s.store.vals, callee) {
+    #closureRef(cid) -> if !tail_reaches_restore_env_cid(frames, cid) { #miss } else {
+        match closure_pool_get_slot(s.closures, cid) {
+            #none -> #miss,
+            slot -> {
+                params = slot.closure.params;
+                if params.len != args.len { #err(#arityMismatch(params.len, args.len)) } else {
+                    body = slot.closure.body;
+                    if s.func_memo.active && func_memo_has_body(s.func_memo.state, body) { #miss } else {
+                        (s1, fs1, fcheck) = check_fuel(s, body, frames);
+                        match fcheck {
+                            #fastExhausted(exh_atom) -> #hit(s1, #next(#apply(exh_atom)), fs1),
+                            #fastPushBoundary -> #miss,
+                            #fastProceed -> apply_fast_tail_env_update(s1, fs1, params, args, body),
+                        }
+                    }
+                }
+            },
+        }
+    },
+    _ -> #miss,
+};

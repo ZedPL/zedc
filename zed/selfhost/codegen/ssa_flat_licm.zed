@@ -1,0 +1,336 @@
+//! Loop-invariant `FlatI64`/`FlatF64` header, tag, and length hoisting across structured `Theta` pre-headers.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_licm.rs
+//!
+//! ## Safety Invariant (REPORT.md P0 #1)
+//! Preheader hoisting encodes `!is_heap || obj_tag != want_tag` (including `ObjTag::PVecRoot` after an
+//! `RC > 1` `.set(...)` promotion on `len >= 8`, e.g. `48`-element arrays) as `eff_len = 0`. Therefore,
+//! `elide_bounds == true` (which proves only `0 <= idx < logical_len`, NEVER flat `ObjTag`) MUST STILL guard
+//! `eff_len != 0` before any inline flat-buffer load unless `proven_flat_tag == true`.
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    box_to_word_ir,
+    ir_append_block_param,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_iconst,
+    ir_seal_block,
+    ir_switch_to_block,
+};
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+import codegen.s3_core.zir_nav.{s3_node_at, s3_push_all_children, s3_region_at, s3_vdef_at};
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
+import rt.word_atoms.{tag_heap_ptr, tag_int};
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Minimum flat-array length at which an `RC > 1` `ArraySet`/`ArrayPush`/`ArrayPop` promotes to `PVecRoot`.
+FLAT_SHARED_PROMOTE_LEN = 8;
+
+/// Header layout offsets and hoisting cap for `Theta` flat-array LICM.
+local LICM_CFG = { #tagOff -> 8, #lenOff -> 12, #dataOff -> 24, #elemShift -> 3, #maxHoisted -> 16 };
+
+/// Maximum loop-invariant flat arrays hoisted per `Theta` pre-header.
+max_hoisted_per_theta() -> int = LICM_CFG[#maxHoisted];
+
+/// Hoisted flat-array candidate descriptor for a loop-invariant `ArrayGet` base.
+///
+/// ## Fields
+/// - [coll_vid]: Loop-invariant base array value ID.
+/// - [want_tag]: Expected flat `ObjTag` (`20` = `FlatI64`, `21` = `FlatF64`).
+/// - [proven_flat_tag]: `true` iff static origin proves [coll_vid] holds [want_tag] without `PVecRoot` risk.
+struct FlatLicmCandidate { coll_vid: ValueId, want_tag: int, proven_flat_tag: bool }
+
+/// Preheader-hoisted `FlatI64`/`FlatF64` pointer, effective length (`0` on tag mismatch), and tag proof.
+struct HoistedFlatArray { ptr_reg: int, eff_len_reg: int, want_tag: int, proven_flat_tag: bool }
+
+/// Runtime guard mode required before an inline flat-buffer load from a [HoistedFlatArray].
+///
+/// ## Variants
+/// - [#directUnchecked]: Zero runtime guard (legal ONLY when `elide_bounds && proven_flat_tag`).
+/// - [#guardEffLenNonZero]: Emit `eff_len != 0` guard (required when `elide_bounds && !proven_flat_tag`).
+/// - [#guardIdxLtEffLen]: Emit `idx <u eff_len` guard (checks both bounds and `eff_len != 0`).
+type FlatLicmLoadGuard = #directUnchecked | #guardEffLenNonZero | #guardIdxLtEffLen;
+
+/// Returns `true` when an array of length [arr_len] mutated via `ArraySet` may promote to `ObjTag::PVecRoot`.
+flat_tag_may_promote_to_pvec(
+    arr_len: int,
+    has_array_set: bool,
+    rc_may_exceed_one: bool,
+    homogeneous_flat_elem: bool,
+) -> bool {
+    if arr_len < 0 { true } else {
+        has_array_set && (!homogeneous_flat_elem || rc_may_exceed_one && arr_len >= FLAT_SHARED_PROMOTE_LEN)
+    }
+}
+
+/// Models preheader `select(is_heap && actual_tag == want_tag, raw_len, 0)` encoding tag mismatch as `0`.
+flat_licm_eff_len_of(is_heap: bool, actual_tag: int, want_tag: int, raw_len: int) -> int {
+    if is_heap && actual_tag == want_tag && raw_len > 0 { raw_len } else { 0 }
+}
+
+/// Selects the mandatory [FlatLicmLoadGuard] for a hoisted load; `elide_bounds` alone NEVER bypasses
+/// `eff_len != 0` unless [proven_flat_tag] is `true`.
+flat_licm_load_guard_mode(elide_bounds: bool, proven_flat_tag: bool) -> FlatLicmLoadGuard {
+    if !elide_bounds { #guardIdxLtEffLen } else if proven_flat_tag { #directUnchecked } else {
+        #guardEffLenNonZero
+    }
+}
+
+/// Evaluates whether the selected [FlatLicmLoadGuard] admits a fast-path load at [idx] given [eff_len].
+flat_licm_guard_passes(eff_len: int, idx: int, elide_bounds: bool, proven_flat_tag: bool) -> bool {
+    match flat_licm_load_guard_mode(elide_bounds, proven_flat_tag) {
+        #directUnchecked -> true,
+        #guardEffLenNonZero -> eff_len != 0,
+        #guardIdxLtEffLen -> idx >= 0 && idx < eff_len,
+    }
+}
+
+/// Maps a scalar [ValRepr] (`#unboxedI64` / `#unboxedF64`) to its `ObjTag`.
+local repr_to_flat_tag(repr: ValRepr) -> #none | #some(int) = match repr {
+    #unboxedI64 -> #some(obj_tag_flat_i64()),
+    #unboxedF64 -> #some(obj_tag_flat_f64()),
+    _ -> #none,
+};
+
+/// Unwraps an optional value-ID slice from `zir_node_inputs` / `zir_node_outputs`.
+local unwrap_vids(v: #none | #some([ValueId])) -> [ValueId] = match v { #some(xs) -> xs, #none -> [] };
+
+/// Returns `true` iff [vid] is statically proven to hold flat [want_tag] (`FlatI64`/`FlatF64`) with zero
+/// `PVecRoot` promotion risk (non-empty homogeneous `#prim(#arrayMake)` of matching scalar repr).
+zir_value_proven_flat_tag(zir: ZirModule, opt: ModuleOptPlan, vid: ValueId, want_tag: int) -> bool {
+    tag_valid = want_tag == obj_tag_flat_i64() || want_tag == obj_tag_flat_f64();
+    if !tag_valid || vid < 0 || vid >= zir.values.len { false } else {
+        match s3_vdef_at(zir, vid).origin {
+            #nodeOutput(nid, slot) -> if slot == 0 && nid >= 0 && nid < zir.nodes.len {
+                match s3_node_at(zir, nid).kind {
+                    #prim(#arrayMake) -> {
+                        ins = unwrap_vids(zir_node_inputs(zir, nid));
+                        if ins.len == 0 { false } else {
+                            loop i {
+                                initial .ok = true;
+                                while i < ins.len && ok;
+                                ok' = match repr_to_flat_tag(module_opt_plan_repr(opt, ins[i])) {
+                                    #some(t) -> t == want_tag,
+                                    #none -> false,
+                                };
+                            }.ok
+                        }
+                    },
+                    _ -> false,
+                }
+            } else { false },
+            #regionParam(_, _) -> false,
+        }
+    }
+}
+
+/// Inspects node [nid] for an eligible flat `ArrayGet` (direct or fused `ElseHandle`).
+local inspect_flat_get_candidate(zir: ZirModule, opt: ModuleOptPlan, nid: int) -> #none
+    | #some(FlatLicmCandidate) {
+    kind = s3_node_at(zir, nid).kind;
+    match kind {
+        #prim(#arrayGet) -> {
+            ins = unwrap_vids(zir_node_inputs(zir, nid));
+            outs = unwrap_vids(zir_node_outputs(zir, nid));
+            if ins.len > 0 && outs.len > 0 {
+                cv = ins[0];
+                ov = outs[0];
+                match repr_to_flat_tag(module_opt_plan_repr(opt, ov)) {
+                    #some(t) -> #some(
+                        FlatLicmCandidate(
+                            coll_vid: cv,
+                            want_tag: t,
+                            proven_flat_tag: zir_value_proven_flat_tag(zir, opt, cv, t),
+                        ),
+                    ),
+                    #none -> #none,
+                }
+            } else { #none }
+        },
+        #elseHandle(eb, _, _) -> {
+            outs = unwrap_vids(zir_node_outputs(zir, nid));
+            eb_reg = s3_region_at(zir, eb);
+            if outs.len == 1 && eb_reg.nodes.len > 0 {
+                ov = outs[0];
+                ln = eb_reg.nodes[eb_reg.nodes.len - 1];
+                is_get = ln >= 0
+                    && ln < zir.nodes.len
+                    && match s3_node_at(zir, ln).kind { #prim(#arrayGet) -> true, _ -> false };
+                if is_get {
+                    ins = unwrap_vids(zir_node_inputs(zir, ln));
+                    if ins.len > 0 {
+                        cv = ins[0];
+                        match repr_to_flat_tag(module_opt_plan_repr(opt, ov)) {
+                            #some(t) -> #some(
+                                FlatLicmCandidate(
+                                    coll_vid: cv,
+                                    want_tag: t,
+                                    proven_flat_tag: zir_value_proven_flat_tag(zir, opt, cv, t),
+                                ),
+                            ),
+                            #none -> #none,
+                        }
+                    } else { #none }
+                } else { #none }
+            } else { #none }
+        },
+        _ -> #none,
+    }
+}
+
+/// Scans [body] and nested regions collecting locally defined values, mutated arrays, and visited regions.
+local scan_theta_defs_and_muts(zir: ZirModule, body: RegionId) -> (int ->? bool, int ->? bool, [RegionId]) {
+    empty_m: int ->? bool = Map();
+    res = loop {
+        initial stk: [RegionId] = [body];
+        initial .defined = empty_m;
+        initial .mutated = empty_m;
+        initial .regs: [RegionId] = [];
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        reg = s3_region_at(zir, rid);
+        d1 = loop p {
+            initial .acc = defined;
+            while p < reg.params.len;
+            acc' = acc.set(reg.params[p], true);
+        }.acc;
+        st = loop i {
+            initial .wk = rest;
+            initial .d = d1;
+            initial .mu = mutated;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            outs = unwrap_vids(zir_node_outputs(zir, nid));
+            d' = loop j {
+                initial .a = d;
+                while j < outs.len;
+                a' = a.set(outs[j], true);
+            }.a;
+            if nid >= 0 && nid < zir.nodes.len {
+                nk = s3_node_at(zir, nid).kind;
+                is_mut = match nk {
+                    (#prim(#arraySet) | #prim(#arrayPush) | #prim(#arrayPop)) -> true,
+                    _ -> false,
+                };
+                if is_mut {
+                    mins = unwrap_vids(zir_node_inputs(zir, nid));
+                    if mins.len > 0 {
+                        mu' = mu.set(mins[0], true);
+                    };
+                };
+                wk' = s3_push_all_children(zir, nk, wk);
+            };
+        };
+        stk' = st.wk;
+        defined' = st.d;
+        mutated' = st.mu;
+        regs' = regs.push(rid);
+    };
+    (res.defined, res.mutated, res.regs)
+}
+
+/// Collects loop-invariant, non-mutated `ArrayGet` base values in [body] eligible for pre-header hoisting.
+collect_theta_invariant_flat_gets(zir: ZirModule, opt: ModuleOptPlan, body: RegionId) -> [FlatLicmCandidate] {
+    (defined, mutated, regs) = scan_theta_defs_and_muts(zir, body);
+    empty_seen: int ->? bool = Map();
+    loop r {
+        initial .seen = empty_seen;
+        initial .out: [FlatLicmCandidate] = [];
+        while r < regs.len && out.len < max_hoisted_per_theta();
+        reg = s3_region_at(zir, regs[r]);
+        st = loop i {
+            initial .s = seen;
+            initial .acc = out;
+            while i < reg.nodes.len && acc.len < max_hoisted_per_theta();
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < zir.nodes.len {
+                (ns, nacc) = match inspect_flat_get_candidate(zir, opt, nid) {
+                    #some(c) -> if !defined.contains(c.coll_vid)
+                        && !mutated.contains(c.coll_vid)
+                        && !s.contains(c.coll_vid) { (s.set(c.coll_vid, true), acc.push(c)) } else {
+                        (s, acc)
+                    },
+                    #none -> (s, acc),
+                };
+                s' = ns;
+                acc' = nacc;
+            };
+        };
+        seen' = st.s;
+        out' = st.acc;
+    }.out
+}
+
+/// Emits preheader `is_heap && obj_tag == want_tag` guard encoding tag mismatch (`PVecRoot`) as
+/// `eff_len = 0`.
+emit_preheader_flat_licm_guard(f: IrFunc, coll_sv: SsaVal, want_tag: int, proven_flat_tag: bool) -> (
+    IrFunc,
+    HoistedFlatArray,
+) {
+    (f0, aw) = box_to_word_ir(f, coll_sv);
+    (ct, cp) = aw;
+    (f1, zero) = ir_iconst(f0, #i64, 0);
+    (f2, check_blk) = ir_create_block(f1);
+    (f3, merge_blk) = ir_create_block(f2);
+    (f4, merged_eff_len) = ir_append_block_param(f3, merge_blk, #i64);
+    (f5, is_heap) = ir_emit1(f4, "icmp_imm", #i8, [ct], tag_heap_ptr(), "eq");
+    f6 = ir_emit0(f5, "brif", #i8, [is_heap], check_blk, "merge");
+    f7 = ir_seal_block(ir_switch_to_block(f6, check_blk), check_blk);
+    (f8, obj_tag) = ir_emit1(f7, "uload8", #i64, [cp], LICM_CFG[#tagOff], "");
+    (f9, tag_ok) = ir_emit1(f8, "icmp_imm", #i8, [obj_tag], want_tag, "eq");
+    (f10, raw_len) = ir_emit1(f9, "uload32", #i64, [cp], LICM_CFG[#lenOff], "");
+    (f11, eff_len) = ir_emit1(f10, "select", #i64, [tag_ok, raw_len, zero], 0, "");
+    f12 = ir_emit0(f11, "jump", #i64, [eff_len], merge_blk, "");
+    f13 = ir_seal_block(ir_switch_to_block(f12, merge_blk), merge_blk);
+    (f13, HoistedFlatArray(ptr_reg: cp, eff_len_reg: merged_eff_len, want_tag:, proven_flat_tag:))
+}
+
+/// Emits a hoisted `FlatI64`/`FlatF64` load enforcing `eff_len != 0` whenever
+/// `elide_bounds && !proven_flat_tag`.
+emit_hoisted_flat_get_ir(
+    f: IrFunc,
+    entry: HoistedFlatArray,
+    idx_reg: int,
+    out_repr: ValRepr,
+    elide_bounds: bool,
+    slow_blk: int,
+) -> (IrFunc, SsaVal) {
+    f_guarded = match flat_licm_load_guard_mode(elide_bounds, entry.proven_flat_tag) {
+        #directUnchecked -> f,
+        #guardEffLenNonZero -> {
+            (fa, nz) = ir_emit1(f, "icmp_imm", #i8, [entry.eff_len_reg], 0, "ne");
+            (fb, next_blk) = ir_create_block(fa);
+            fc = ir_emit0(fb, "brif", #i8, [nz], next_blk, "slow");
+            _ = slow_blk;
+            ir_seal_block(ir_switch_to_block(fc, next_blk), next_blk)
+        },
+        #guardIdxLtEffLen -> {
+            (fa, in_b) = ir_emit1(f, "icmp", #i8, [idx_reg, entry.eff_len_reg], 0, "ult");
+            (fb, next_blk) = ir_create_block(fa);
+            fc = ir_emit0(fb, "brif", #i8, [in_b], next_blk, "slow");
+            _ = slow_blk;
+            ir_seal_block(ir_switch_to_block(fc, next_blk), next_blk)
+        },
+    };
+    (f1, off) = ir_emit1(f_guarded, "ishl_imm", #i64, [idx_reg], LICM_CFG[#elemShift], "");
+    (f2, ptr) = ir_emit1(f1, "iadd", #i64, [entry.ptr_reg, off], 0, "");
+    match out_repr {
+        #unboxedI64 -> {
+            (f3, v) = ir_emit1(f2, "load", #i64, [ptr], LICM_CFG[#dataOff], "");
+            (f3, #i64Reg(v))
+        },
+        #unboxedF64 -> {
+            (f3, v) = ir_emit1(f2, "load", #f64, [ptr], LICM_CFG[#dataOff], "");
+            (f3, #f64Reg(v))
+        },
+        _ -> {
+            (f3, v) = ir_emit1(f2, "load", #i64, [ptr], LICM_CFG[#dataOff], "");
+            (f4, wt) = ir_iconst(f3, #i64, entry.want_tag + tag_int() - obj_tag_flat_i64());
+            (f4, #wordReg(wt, v))
+        },
+    }
+}

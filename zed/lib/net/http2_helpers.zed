@@ -1,0 +1,266 @@
+//! Internal RFC 9113 HTTP/2 binary helpers, raw frame decode/encode, chunk writers, and padding/priority
+//! stripping shared by `zed/lib/net/http2.zed` (`PortCaps = []`). Pure, zero host I/O.
+
+import net.http_types.{http_append_bytes};
+
+/// Auto-total map of RFC 9113 frame flag bitmasks used by binary helpers.
+H2H_FL = { #es -> 1, #ack -> 1, #eh -> 4, #pad -> 8, #pri -> 32 };
+
+/// Bijective RFC 9113 frame-type table (`0=DATA..9=CONTINUATION`).
+H2H_FT = {
+    #da <-> 0,
+    #hd <-> 1,
+    #pr <-> 2,
+    #rs <-> 3,
+    #st <-> 4,
+    #pp <-> 5,
+    #pg <-> 6,
+    #ga <-> 7,
+    #wu <-> 8,
+    #ct <-> 9,
+};
+
+/// Grouped RFC 9113 bit-shift, mask, header-offset, and frame-size constants.
+local H2H_C = {
+    #bm -> 255,
+    #s8 -> 8,
+    #s16 -> 16,
+    #s24 -> 24,
+    #m24 -> 16777215,
+    #m31 -> 2147483647,
+    #b31 -> 2147483648,
+    #minFs -> 16384,
+    #u32Len -> 4,
+    #prioLen -> 5,
+    #setEnt -> 6,
+    #u64Len -> 8,
+    #hdrLen -> 9,
+    #tOff -> 3,
+    #fOff -> 4,
+    #sOff -> 5,
+};
+
+/// RFC 9113 `PADDED` frame flag bitmask.
+H2H_FLAG_PADDED = H2H_FL[#pad];
+
+/// RFC 9113 `PRIORITY` frame flag bitmask.
+H2H_FLAG_PRIORITY = H2H_FL[#pri];
+
+/// Bounds-checked octet read returning `b[i] & 0xFF` (or `0` when out of bounds).
+h2_byte_at(b: [int], i: int) -> int = if i >= 0 && i < b.len then bitAnd(b[i], H2H_C[#bm]) else 0;
+
+/// Reads an unsigned big-endian 32-bit integer at [off] in [buf].
+h2_u32be(buf: [int], off: int) -> int {
+    shl(h2_byte_at(buf, off), H2H_C[#s24])
+        + shl(h2_byte_at(buf, off + 1), H2H_C[#s16])
+        + shl(h2_byte_at(buf, off + 2), H2H_C[#s8])
+        + h2_byte_at(buf, off + 3)
+}
+
+/// Appends unsigned big-endian 32-bit integer [v] onto [dst].
+h2_push_u32be(dst: [int], v: int) -> [int] = dst
+    .push(bitAnd(shr(v, H2H_C[#s24]), H2H_C[#bm]))
+    .push(bitAnd(shr(v, H2H_C[#s16]), H2H_C[#bm]))
+    .push(bitAnd(shr(v, H2H_C[#s8]), H2H_C[#bm]))
+    .push(bitAnd(v, H2H_C[#bm]));
+
+/// Appends one 9-byte HTTP/2 frame header and `src[start .. start + count)` payload directly onto [dst].
+h2_append_slice_frame(dst: [int], ft: int, fl: int, sid: int, src: [int], start: int, count: int) -> [int] {
+    pl = max(count, 0);
+    b = H2H_C[#bm];
+    h0 = dst.push(bitAnd(shr(pl, H2H_C[#s16]), b)).push(bitAnd(shr(pl, H2H_C[#s8]), b)).push(bitAnd(pl, b));
+    h1 = h2_push_u32be(h0.push(bitAnd(ft, b)).push(bitAnd(fl, b)), bitAnd(sid, H2H_C[#m31]));
+    loop i {
+        initial .o = h1;
+        while i < count;
+        o*.push(h2_byte_at(src, start + i));
+    }.o
+}
+
+/// Decodes and validates one raw RFC 9113 frame starting at [o] in [b], enforcing [mfs].
+///
+/// ## Returns
+/// `(frame_type, flags, stream_id, payload, next_off)`.
+h2_decode_raw_frame(b: [int], o: int, mfs: int) -> (int, int, int, [int], int)
+    | #incomplete
+    | #h2FrameSizeError
+    | #h2ProtocolError {
+    if o < 0 || o + H2H_C[#hdrLen] > b.len { #incomplete } else {
+        plen = shl(h2_byte_at(b, o), H2H_C[#s16])
+            + shl(h2_byte_at(b, o + 1), H2H_C[#s8])
+            + h2_byte_at(b, o + 2);
+        ft = h2_byte_at(b, o + H2H_C[#tOff]);
+        fl = h2_byte_at(b, o + H2H_C[#fOff]);
+        sid = bitAnd(h2_u32be(b, o + H2H_C[#sOff]), H2H_C[#m31]);
+        end = o + H2H_C[#hdrLen] + plen;
+        if plen > mfs { #h2FrameSizeError } else if end > b.len { #incomplete } else {
+            match h2_validate_frame_meta(ft, fl, sid, plen) {
+                #h2ProtocolError -> #h2ProtocolError,
+                #h2FrameSizeError -> #h2FrameSizeError,
+                #ok -> (ft, fl, sid, b.slice(o + H2H_C[#hdrLen], end), end),
+            }
+        }
+    }
+}
+
+/// Appends chunked `HEADERS`/`CONTINUATION` or flow-controlled `DATA` frames for [src] onto [dst].
+///
+/// ## Returns
+/// `(wire, bytes_written)` where `bytes_written <= src.len`.
+h2_write_chunks(
+    dst: [int],
+    sid: int,
+    src: [int],
+    is_hdr: bool,
+    end_stream: bool,
+    max_fs: int,
+    avail_win: int,
+) -> ([int], int) {
+    mfs = max(max_fs, H2H_C[#minFs]);
+    lp = loop {
+        initial .pos = 0;
+        initial first = true;
+        initial .win = max(avail_win, 0);
+        initial .out = dst;
+        while if is_hdr then first || pos < src.len else pos < src.len && win > 0;
+        take = if is_hdr then min(src.len - pos, mfs) else min(min(src.len - pos, mfs), win);
+        last = pos + take >= src.len;
+        ft = if !is_hdr then H2H_FT[#da] else if first then H2H_FT[#hd] else H2H_FT[#ct];
+        fl = if is_hdr then (if first && end_stream then H2H_FL[#es] else 0)
+            + (if last then H2H_FL[#eh] else 0) else if last && end_stream then H2H_FL[#es] else 0;
+        out' = h2_append_slice_frame(out, ft, fl, sid, src, pos, take);
+        pos' = pos + take;
+        win' = if is_hdr then win else win - take;
+        first' = false;
+    };
+    (lp.out, lp.pos)
+}
+
+/// Serializes RFC 9113 `SETTINGS` `(id, value)` pairs into a 6-byte-per-entry payload.
+h2_settings_payload(pairs: [(int, int)]) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < pairs.len;
+    (id, val) = pairs[i];
+    o' = h2_push_u32be(o.push(bitAnd(shr(id, H2H_C[#s8]), H2H_C[#bm])).push(bitAnd(id, H2H_C[#bm])), val);
+}.o;
+
+/// Serializes an 8-byte RFC 9113 `PING` opaque payload, zero-padding short inputs.
+h2_ping_payload(op: [int]) -> [int] = for i in 0..<H2H_C[#u64Len] { h2_byte_at(op, i) };
+
+/// Serializes an RFC 9113 `GOAWAY` payload (`last_stream_id`, `error_code`, and optional debug data).
+h2_goaway_payload(last_id: int, code: int, dbg: [int]) -> [int] = http_append_bytes(
+    h2_push_u32be(h2_push_u32be([], bitAnd(last_id, H2H_C[#m31])), code),
+    dbg,
+);
+
+/// Serializes a 5-byte RFC 9113 `PRIORITY` payload (`exclusive | dep_stream`, `weight - 1`).
+h2_priority_payload(dep: int, excl: bool, weight: int) -> [int] {
+    w = bitOr(if excl then H2H_C[#b31] else 0, bitAnd(dep, H2H_C[#m31]));
+    h2_push_u32be([], w).push(bitAnd(weight - 1, H2H_C[#bm]))
+}
+
+/// Validates per-frame RFC 9113 stream-ID and payload-length invariants.
+h2_validate_frame_meta(ft: int, fl: int, sid: int, plen: int) -> #ok
+    | #h2ProtocolError
+    | #h2FrameSizeError = match H2H_FT.inv[ft] else #outOfBounds -> #unk {
+    (#da | #hd | #ct) -> if sid == 0 then #h2ProtocolError else #ok,
+    #pr -> if sid == 0 then #h2ProtocolError else if plen != H2H_C[#prioLen] then #h2FrameSizeError else #ok,
+    #rs -> if sid == 0 then #h2ProtocolError else if plen != H2H_C[#u32Len] then #h2FrameSizeError else #ok,
+    #st -> if sid != 0 then #h2ProtocolError else if bitAnd(fl, H2H_FL[#es]) != 0 && plen != 0
+        || plen mod H2H_C[#setEnt] != 0 then #h2FrameSizeError else #ok,
+    #pp -> if sid == 0 then #h2ProtocolError else if plen < H2H_C[#u32Len] then #h2FrameSizeError else #ok,
+    #pg -> if sid != 0 then #h2ProtocolError else if plen != H2H_C[#u64Len] then #h2FrameSizeError else #ok,
+    #ga -> if sid != 0 then #h2ProtocolError else if plen < H2H_C[#u64Len] then #h2FrameSizeError else #ok,
+    #wu -> if plen != H2H_C[#u32Len] then #h2FrameSizeError else #ok,
+    #unk -> #ok,
+};
+
+/// Strips optional `PADDED` and `PRIORITY` fields from a `HEADERS` or `DATA` frame payload.
+h2_strip_pad_prio(pl: [int], flags: int, allow_prio: bool) -> [int] | #h2ProtocolError {
+    padded = bitAnd(flags, H2H_FLAG_PADDED) != 0;
+    has_prio = allow_prio && bitAnd(flags, H2H_FLAG_PRIORITY) != 0;
+    pad_len = if padded then if pl.len < 1 then -1 else bitAnd(pl[0], H2H_C[#bm]) else 0;
+    start = (if padded then 1 else 0) + (if has_prio then H2H_C[#prioLen] else 0);
+    if pad_len < 0 || start + pad_len > pl.len { #h2ProtocolError } else { pl.slice(start, pl.len - pad_len) }
+}
+
+/// Encodes one raw RFC 9113 frame header and payload without struct allocation overhead.
+h2_encode_raw_frame(ft: int, fl: int, sid: int, payload: [int], max_fs: int) -> [int]
+    | #h2FrameSizeError
+    | #h2ProtocolError {
+    plen = payload.len;
+    ft_ok = ft >= H2H_FT[#da] && ft <= H2H_FT[#ct];
+    if plen > max_fs || plen > H2H_C[#m24] { #h2FrameSizeError } else if sid < 0
+        || sid > H2H_C[#m31]
+        || !ft_ok { #h2ProtocolError } else { h2_append_slice_frame([], ft, fl, sid, payload, 0, plen) }
+}
+
+/// Appends one serialized HTTP/2 header block (splitting into `CONTINUATION` if > `max_fs`).
+h2_append_hblock(dst: [int], stream_id: int, block: [int], end_stream: bool, max_fs: int) -> [int] {
+    (out, _) = h2_write_chunks(dst, stream_id, block, true, end_stream, max_fs, 0);
+    out
+}
+
+/// Appends flow-control-bounded `DATA` frames onto [dst], returning `(wire, bytes_sent)`.
+h2_append_data_windowed(
+    dst: [int],
+    stream_id: int,
+    body: [int],
+    has_trailers: bool,
+    max_fs: int,
+    avail: int,
+) -> ([int], int) = h2_write_chunks(dst, stream_id, body, false, !has_trailers, max_fs, avail);
+
+/// Validates an RFC 9113 `WINDOW_UPDATE` increment against connection or stream window bounds.
+h2_check_wu(sid: int, inc: int, conn_win: int, sl: int, st_state: int, st_win: int) -> #conn
+    | #stream
+    | #h2ProtocolError
+    | #h2FlowControlError = if inc == 0 { #h2ProtocolError } else if sid == 0 {
+    if conn_win + inc > H2H_C[#m31] then #h2FlowControlError else #conn
+} else if sl < 0 || st_state == 0 { #h2ProtocolError } else if st_win + inc > H2H_C[#m31] {
+    #h2FlowControlError
+} else { #stream };
+
+/// Classifies one RFC 9113 `SETTINGS` `(id, val)` entry into an action tag or protocol/flow error.
+h2_check_setting(id: int, val: int) -> #hpack
+    | #initWin
+    | #maxFs
+    | #ignore
+    | #h2ProtocolError
+    | #h2FlowControlError = if id == 1 { #hpack } else if id == 2 && val != 0 && val != 1
+    || id == 5 && (val < H2H_C[#minFs] || val > H2H_C[#m24]) { #h2ProtocolError } else if id == 4
+    && val > H2H_C[#m31] { #h2FlowControlError } else if id == 4 { #initWin } else if id == 5 {
+    #maxFs
+} else { #ignore };
+
+/// Appends one validated RFC 9113 frame onto [dst], enforcing [max_fs] and 31-bit stream ID bounds.
+h2_append_raw_frame(dst: [int], ft: int, fl: int, sid: int, payload: [int], max_fs: int) -> [int]
+    | #h2FrameSizeError
+    | #h2ProtocolError {
+    plen = payload.len;
+    ft_ok = ft >= H2H_FT[#da] && ft <= H2H_FT[#ct];
+    if plen > max_fs || plen > H2H_C[#m24] { #h2FrameSizeError } else if sid < 0
+        || sid > H2H_C[#m31]
+        || !ft_ok { #h2ProtocolError } else { h2_append_slice_frame(dst, ft, fl, sid, payload, 0, plen) }
+}
+
+/// Parses and validates all 6-byte RFC 9113 `SETTINGS` entries in [pl] into ordered action pairs.
+h2_parse_settings(pl: [int]) -> [(#hpack | #initWin | #maxFs, int)] | #h2ProtocolError | #h2FlowControlError {
+    lp = loop i {
+        initial .out: [(#hpack | #initWin | #maxFs, int)] = [];
+        initial .err: #ok | #proto | #flow = #ok;
+        while i * H2H_C[#setEnt] < pl.len && err == #ok;
+        off = i * H2H_C[#setEnt];
+        id = shl(h2_byte_at(pl, off), H2H_C[#s8]) + h2_byte_at(pl, off + 1);
+        val = h2_u32be(pl, off + 2);
+        act = h2_check_setting(id, val);
+        if act == #h2ProtocolError {
+            err' = #proto;
+        } else if act == #h2FlowControlError {
+            err' = #flow;
+        } else if act != #ignore {
+            out*.push((act, val));
+        };
+    };
+    match lp.err { #proto -> #h2ProtocolError, #flow -> #h2FlowControlError, #ok -> lp.out }
+}

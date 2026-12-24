@@ -1,0 +1,487 @@
+//! Rattle §2(1) — Pure-Zed untrusted PGO ingestion and Pettis–Hansen hot-trace basic-block layout pass for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Strictly outside the TCB: untrusted profile artifacts are validated
+//! fail-soft and every candidate layout is verified to be an exact bijection over `0..<n` (pinning entry
+//! block `0`), so empty, stale, corrupted, or adversarial profiles gracefully fall back to default
+//! deterministic order `[0, 1, ..., n - 1]` with zero soundness risk.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+
+// --- 1. Profile Wire Constants, Status Atoms, & Layout Result Structs ---
+
+/// Untrusted PGO ingestion outcome (`#applied` on valid hot profile, `#fallback*` on graceful degradation).
+type PgoStatus = #applied
+    | #fallbackEmpty
+    | #fallbackBadMagic
+    | #fallbackBadVersion
+    | #fallbackStaleFingerprint
+    | #fallbackMalformed;
+
+/// Wire magic (`"ZPGO"`), schema version, FNV-1a fingerprint constants, and unset sentinel.
+PGO_K = {
+    #magic -> 1515210575,
+    #version -> 1,
+    #none -> -1,
+    #fnv_offset -> 1469598103934665603,
+    #fnv_prime -> 1099511628211,
+    #hash_mask -> 2305843009213693951,
+};
+
+/// Untrusted intra-function basic-block and CFG-edge execution profile.
+struct PgoBlockProfile {
+    magic: int,
+    version: int,
+    cfg_fingerprint: int,
+    block_counts: [int],
+    edge_src: [int],
+    edge_dst: [int],
+    edge_weight: [int],
+}
+
+/// Finalized Pettis–Hansen basic-block layout with hot/cold split index and fallthrough metrics.
+struct PgoBlockLayout {
+    status: PgoStatus,
+    order: [int],
+    pos_of_block: [int],
+    cold_split_idx: int,
+    chain_count: int,
+    fallthrough_weight: int,
+    default_fallthrough_weight: int,
+    total_edge_weight: int,
+}
+
+/// Mixes one integer [v] into a non-negative 61-bit FNV-1a accumulator [h] without BigInt promotion.
+local mix_hash(h: int, v: int) -> int = bitAnd(bitXor(h, v) * PGO_K[#fnv_prime], PGO_K[#hash_mask]);
+
+/// Computes a deterministic structural fingerprint for a graph with [num_nodes] nodes and directed edges.
+pgo_cfg_fingerprint(num_nodes: int, edge_src: [int], edge_dst: [int]) -> int {
+    n = if num_nodes < 0 then 0 else num_nodes;
+    m = if edge_src.len < edge_dst.len then edge_src.len else edge_dst.len;
+    h0 = mix_hash(mix_hash(PGO_K[#fnv_offset], n), m);
+    loop i {
+        initial .h = h0;
+        while i < m;
+        h' = mix_hash(mix_hash(h, gi(edge_src, i, 0)), gi(edge_dst, i, 0));
+    }.h
+}
+
+/// Extracts real directed CFG edges `(src_blk, dst_blk)` from all terminators of an x86-64 `IrFunc`.
+pgo_extract_ir_cfg(fn: IrFunc) -> ([int], [int]) {
+    res = loop b {
+        initial .srcs: [int] = [];
+        initial .dsts: [int] = [];
+        while b < fn.num_blocks;
+        blen = gi(fn.block_len, b, 0);
+        if blen > 0 {
+            ti = gi(fn.block_start, b, 0) + blen - 1;
+            op = gi(fn.ops, ti, PGO_K[#none]);
+            if op == IR[#jmp] {
+                srcs*.push(b);
+                dsts*.push(gi(fn.a0, ti, 0));
+            } else if op == IR[#br_if] {
+                t_b = gi(fn.a1, ti, 0);
+                f_b = gi(fn.a2, ti, 0);
+                srcs' = if f_b != t_b then srcs.push(b).push(b) else srcs.push(b);
+                dsts' = if f_b != t_b then dsts.push(t_b).push(f_b) else dsts.push(t_b);
+            };
+        };
+    };
+    (res.srcs, res.dsts)
+}
+
+/// Independent `O(n)` TCB validator proving [order] is a bijection over `0..<n` (pinning `0` if requested).
+pgo_verify_layout_perm(order: [int], n: int, pin_entry: bool) -> bool {
+    if n < 0 || order.len != n { false } else if n == 0 { true } else if pin_entry && gi(order, 0, -1) != 0 {
+        false
+    } else {
+        loop i {
+            initial .seen = fill_ints(n, 0);
+            initial .ok = true;
+            while i < n && ok;
+            v = gi(order, i, PGO_K[#none]);
+            if v < 0 || v >= n || gi(seen, v, 1) != 0 {
+                ok' = false;
+            } else {
+                seen' = si(seen, v, 1);
+            };
+        }.ok
+    }
+}
+
+/// Builds inverse position array `pos[order[i]] = i` in `O(n)`.
+pgo_invert_perm(order: [int], n: int) -> [int] = loop i {
+    initial .pos = fill_ints(n, 0);
+    while i < n;
+    pos' = si(pos, gi(order, i, 0), i);
+}.pos;
+
+/// Returns canonical identity permutation `[0, 1, ..., n - 1]`.
+pgo_identity_order(n: int) -> [int] = if n <= 0 then [] else for i in 0..<n { i };
+
+// --- 2. Shared Validation, `O(E log E)` Merge Sort, & Path-Compressed DSU ---
+
+/// Validates untrusted profile header, optional fingerprint, array shapes, bounds, and non-negativity.
+pgo_validate_graph_profile(
+    n: int,
+    magic: int,
+    version: int,
+    prof_fp: int,
+    exp_fp: int,
+    counts: [int],
+    src: [int],
+    dst: [int],
+    weight: [int],
+) -> PgoStatus {
+    if magic != PGO_K[#magic] { #fallbackBadMagic } else if version != PGO_K[#version] {
+        #fallbackBadVersion
+    } else if exp_fp != 0 && prof_fp != exp_fp { #fallbackStaleFingerprint } else {
+        en = src.len;
+        shape_ok = en == dst.len && en == weight.len && (counts.len == 0 || counts.len == n);
+        if !shape_ok { #fallbackMalformed } else {
+            chk = loop i {
+                initial .ok = true;
+                initial .nz = false;
+                while i < counts.len && ok;
+                c = gi(counts, i, -1);
+                if c < 0 {
+                    ok' = false;
+                } else if c > 0 {
+                    nz' = true;
+                };
+            };
+            echk = loop i {
+                initial .ok = chk.ok;
+                initial .nz = chk.nz;
+                while i < en && ok;
+                u = gi(src, i, -1);
+                v = gi(dst, i, -1);
+                w = gi(weight, i, -1);
+                if u < 0 || u >= n || v < 0 || v >= n || w < 0 {
+                    ok' = false;
+                } else if w > 0 {
+                    nz' = true;
+                };
+            };
+            if !echk.ok { #fallbackMalformed } else if !echk.nz || n <= 1 { #fallbackEmpty } else { #applied }
+        }
+    }
+}
+
+/// Returns `true` iff triple `(a0, b0, w0)` precedes `(a1, b1, w1)` under `(-weight, +a, +b)` order.
+local triple_before(a0: int, b0: int, w0: int, a1: int, b1: int, w1: int) -> bool = w0 > w1
+    || w0 == w1 && (a0 < a1 || a0 == a1 && b0 <= b1);
+
+/// Merges sorted runs `[lo..mid)` and `[mid..hi)` inside `(sa, sb, sw)` into `(da, db, dw)`.
+local merge_triple_run(
+    sa: [int],
+    sb: [int],
+    sw: [int],
+    da: [int],
+    db: [int],
+    dw: [int],
+    lo: int,
+    mid: int,
+    hi: int,
+) -> ([int], [int], [int]) {
+    res = loop {
+        initial i = lo;
+        initial j = mid;
+        initial k = lo;
+        initial .oa = da;
+        initial .ob = db;
+        initial .ow = dw;
+        while k < hi;
+        take_l = j >= hi
+            || i < mid
+                && triple_before(
+                    gi(sa, i, 0),
+                    gi(sb, i, 0),
+                    gi(sw, i, 0),
+                    gi(sa, j, 0),
+                    gi(sb, j, 0),
+                    gi(sw, j, 0),
+                );
+        pick = if take_l then i else j;
+        oa' = si(oa, k, gi(sa, pick, 0));
+        ob' = si(ob, k, gi(sb, pick, 0));
+        ow' = si(ow, k, gi(sw, pick, 0));
+        i' = if take_l then i + 1 else i;
+        j' = if take_l then j else j + 1;
+        k' = k + 1;
+    };
+    (res.oa, res.ob, res.ow)
+}
+
+/// Deterministic `O(m log m)` bottom-up merge sort over parallel triples by `(-w, +a, +b)`.
+pgo_sort_triples_desc(a: [int], b: [int], w: [int]) -> ([int], [int], [int]) {
+    m = a.len;
+    if m <= 1 { (a, b, w) } else {
+        st = loop {
+            initial .ca = a;
+            initial .cb = b;
+            initial .cw = w;
+            initial width = 1;
+            while width < m;
+            step = loop {
+                initial lo = 0;
+                initial .na = fill_ints(m, 0);
+                initial .nb = fill_ints(m, 0);
+                initial .nw = fill_ints(m, 0);
+                while lo < m;
+                mid = if lo + width < m then lo + width else m;
+                hi = if lo + width * 2 < m then lo + width * 2 else m;
+                (na1, nb1, nw1) = merge_triple_run(ca, cb, cw, na, nb, nw, lo, mid, hi);
+                na' = na1;
+                nb' = nb1;
+                nw' = nw1;
+                lo' = hi;
+            };
+            ca' = step.na;
+            cb' = step.nb;
+            cw' = step.nw;
+            width' = width * 2;
+        };
+        (st.ca, st.cb, st.cw)
+    }
+}
+
+/// Iterative path-halving disjoint-set `find` returning `(updated_parent, root)` in `O(alpha(n))`.
+pgo_dsu_find(parent: [int], x: int) -> ([int], int) {
+    res = loop {
+        initial .p = parent;
+        initial .cur = x;
+        while gi(p, cur, cur) != cur;
+        par = gi(p, cur, cur);
+        gp = gi(p, par, par);
+        p' = si(p, cur, gp);
+        cur' = gp;
+    };
+    (res.p, res.cur)
+}
+
+// --- 3. Pettis–Hansen Hot-Trace Basic-Block Layout & Cold Splitting ---
+
+/// Coalesces profile edges present in the real CFG `(cfg_src, cfg_dst)` and derives per-block heat.
+local coalesce_cfg_edges(n: int, cfg_src: [int], cfg_dst: [int], prof: PgoBlockProfile) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    int,
+) {
+    real_m = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < cfg_src.len && i < cfg_dst.len;
+        u = gi(cfg_src, i, -1);
+        v = gi(cfg_dst, i, -1);
+        if u >= 0 && u < n && v >= 0 && v < n {
+            m*.set(u * n + v, 1);
+        };
+    }.m;
+    acc = loop i {
+        initial .keys: [int] = [];
+        initial .wm: Map(int, int) = Map();
+        initial .in_w = fill_ints(n, 0);
+        initial .out_w = fill_ints(n, 0);
+        initial .tot = 0;
+        while i < prof.edge_src.len;
+        u = gi(prof.edge_src, i, 0);
+        v = gi(prof.edge_dst, i, 0);
+        w = gi(prof.edge_weight, i, 0);
+        k = u * n + v;
+        if w > 0 && real_m.contains(k) {
+            prev = wm.get(k) else #notFound -> @sentinel 0;
+            if prev == 0 {
+                keys*.push(k);
+            };
+            wm*.set(k, prev + w);
+            out_w' = si(out_w, u, gi(out_w, u, 0) + w);
+            in_w' = si(in_w, v, gi(in_w, v, 0) + w);
+            tot' = tot + w;
+        };
+    };
+    es = loop i {
+        initial .su: [int] = [];
+        initial .sv: [int] = [];
+        initial .sw: [int] = [];
+        while i < acc.keys.len;
+        k = gi(acc.keys, i, 0);
+        su*.push(k div n);
+        sv*.push(k mod n);
+        sw*.push(acc.wm.get(k) else #notFound -> @sentinel 0);
+    };
+    bw = if prof.block_counts.len == n { prof.block_counts } else {
+        for b in 0..<n {
+            iw = gi(acc.in_w, b, 0);
+            ow = gi(acc.out_w, b, 0);
+            if iw > ow then iw else ow
+        }
+    };
+    (es.su, es.sv, es.sw, bw, acc.tot)
+}
+
+/// Builds a deterministic identity fallback [PgoBlockLayout] for [status].
+local fallback_block_layout(n: int, status: PgoStatus) -> PgoBlockLayout {
+    ord = pgo_identity_order(n);
+    PgoBlockLayout(
+        status:,
+        order: ord,
+        pos_of_block: ord,
+        cold_split_idx: if n > 0 then n else 0,
+        chain_count: if n > 0 then n else 0,
+        fallthrough_weight: 0,
+        default_fallthrough_weight: 0,
+        total_edge_weight: 0,
+    )
+}
+
+/// Appends all blocks in chain headed by [head] onto [ord] and returns `(updated_ord, max_heat)`.
+local walk_block_chain(ord: [int], next_b: [int], bw: [int], head: int, limit: int) -> ([int], int) {
+    res = loop {
+        initial .out = ord;
+        initial .best = 0;
+        initial cur = head;
+        initial steps = 0;
+        while cur >= 0 && steps < limit;
+        out*.push(cur);
+        w = gi(bw, cur, 0);
+        if w > best {
+            best' = w;
+        };
+        cur' = gi(next_b, cur, PGO_K[#none]);
+        steps' = steps + 1;
+    };
+    (res.out, res.best)
+}
+
+/// Runs Pettis–Hansen bottom-up chain formation over sorted hot CFG edges, returning `(next_b, prev_b)`.
+local build_block_chains(n: int, su: [int], sv: [int], sw: [int], bw: [int], thr: int) -> ([int], [int]) {
+    ch = loop i {
+        initial .par = pgo_identity_order(n);
+        initial .nxt = fill_ints(n, PGO_K[#none]);
+        initial .prv = fill_ints(n, PGO_K[#none]);
+        while i < su.len;
+        u = gi(su, i, 0);
+        v = gi(sv, i, 0);
+        w = gi(sw, i, 0);
+        // Never chain cold blocks (`<= thr`) onto hot traces, and keep entry block `0` as a chain head.
+        hot_pair = w > thr && (u == 0 || gi(bw, u, 0) > thr) && gi(bw, v, 0) > thr;
+        if hot_pair && u != v && v != 0 && gi(nxt, u, 0) < 0 && gi(prv, v, 0) < 0 {
+            (p1, ru) = pgo_dsu_find(par, u);
+            (p2, rv) = pgo_dsu_find(p1, v);
+            if ru != rv {
+                par' = si(p2, rv, ru);
+                nxt' = si(nxt, u, v);
+                prv' = si(prv, v, u);
+            } else {
+                par' = p2;
+            };
+        };
+    };
+    (ch.nxt, ch.prv)
+}
+
+/// Partitions chains into entry + sorted hot + sorted cold order, returning `(order, cold_split, chains)`.
+local emit_block_chains(n: int, nxt: [int], prv: [int], bw: [int], thr: int) -> ([int], int, int) {
+    parts = loop b {
+        initial .hh: [int] = [];
+        initial .hw: [int] = [];
+        initial .ch_h: [int] = [];
+        initial .ch_w: [int] = [];
+        while b < n;
+        if b != 0 && gi(prv, b, 0) < 0 {
+            (_, heat) = walk_block_chain([], nxt, bw, b, n);
+            if heat > thr {
+                hh*.push(b);
+                hw*.push(heat);
+            } else {
+                ch_h*.push(b);
+                ch_w*.push(heat);
+            };
+        };
+    };
+    (hot_h, _, _) = pgo_sort_triples_desc(parts.hh, fill_ints(parts.hh.len, 0), parts.hw);
+    (cold_h, _, _) = pgo_sort_triples_desc(parts.ch_h, fill_ints(parts.ch_h.len, 0), parts.ch_w);
+    (ord0, _) = walk_block_chain([], nxt, bw, 0, n);
+    ord_hot = loop k {
+        initial .o = ord0;
+        while k < hot_h.len;
+        (o1, _) = walk_block_chain(o, nxt, bw, gi(hot_h, k, 0), n);
+        o' = o1;
+    }.o;
+    ord_all = loop k {
+        initial .o = ord_hot;
+        while k < cold_h.len;
+        (o1, _) = walk_block_chain(o, nxt, bw, gi(cold_h, k, 0), n);
+        o' = o1;
+    }.o;
+    (ord_all, ord_hot.len, 1 + hot_h.len + cold_h.len)
+}
+
+/// Computes Pettis–Hansen hot-trace basic-block layout with cold-block splitting over an arbitrary CFG.
+///
+/// Entry block `0` is always pinned first; cold blocks (`heat <= cold_threshold`) are never chained onto hot
+/// traces and are split into `[cold_split_idx ..< num_blocks]`. Falls back deterministically on invalid,
+/// empty, or stale profiles.
+pgo_layout_blocks(
+    num_blocks: int,
+    cfg_src: [int],
+    cfg_dst: [int],
+    prof: PgoBlockProfile,
+    cold_threshold: int,
+) -> PgoBlockLayout {
+    n = if num_blocks < 0 then 0 else num_blocks;
+    thr = if cold_threshold < 0 then 0 else cold_threshold;
+    st = pgo_validate_graph_profile(
+        n,
+        prof.magic,
+        prof.version,
+        prof.cfg_fingerprint,
+        pgo_cfg_fingerprint(n, cfg_src, cfg_dst),
+        prof.block_counts,
+        prof.edge_src,
+        prof.edge_dst,
+        prof.edge_weight,
+    );
+    if st != #applied { fallback_block_layout(n, st) } else {
+        (eu, ev, ew, bw, tot_w) = coalesce_cfg_edges(n, cfg_src, cfg_dst, prof);
+        (su, sv, sw) = pgo_sort_triples_desc(eu, ev, ew);
+        (nxt, prv) = build_block_chains(n, su, sv, sw, bw, thr);
+        (ord_all, cold_split, chain_cnt) = emit_block_chains(n, nxt, prv, bw, thr);
+        if !pgo_verify_layout_perm(ord_all, n, true) { fallback_block_layout(n, #fallbackMalformed) } else {
+            pos = pgo_invert_perm(ord_all, n);
+            ft = loop i {
+                initial .opt_w = 0;
+                initial .def_w = 0;
+                while i < su.len;
+                u = gi(su, i, 0);
+                v = gi(sv, i, 0);
+                w = gi(sw, i, 0);
+                if gi(pos, v, -2) == gi(pos, u, 0) + 1 {
+                    opt_w' = opt_w + w;
+                };
+                if v == u + 1 {
+                    def_w' = def_w + w;
+                };
+            };
+            PgoBlockLayout(
+                status: #applied,
+                order: ord_all,
+                pos_of_block: pos,
+                cold_split_idx: cold_split,
+                chain_count: chain_cnt,
+                fallthrough_weight: ft.opt_w,
+                default_fallthrough_weight: ft.def_w,
+                total_edge_weight: tot_w,
+            )
+        }
+    }
+}
+
+/// Runs untrusted PGO + Pettis–Hansen hot-trace block layout directly on a real x86-64 `IrFunc`.
+pgo_layout_ir_func(fn: IrFunc, prof: PgoBlockProfile, cold_threshold: int) -> PgoBlockLayout {
+    (srcs, dsts) = pgo_extract_ir_cfg(fn);
+    pgo_layout_blocks(fn.num_blocks, srcs, dsts, prof, cold_threshold)
+}

@@ -1,0 +1,323 @@
+//! Origin-keyed `Seq` reference patch and splice evaluators (`zed/selfhost/zir/patch_eval/seq.zed`).
+//!
+//! Mirrors `index_seq_origins`, `eval_seq_patch`, and `eval_seq_splice` from
+//! `crates/zed-zir/src/patch_eval.rs` 1-to-1. Edits are bucketed by rank in $O(|base| + |edits|)$. The
+//! origin-key index and the splice origin-key uniqueness set are hash maps with $O(1)$ expected inserts and
+//! lookups; Rust uses a `BTreeMap` and a `BTreeSet` there but only inserts into them and looks keys up, so
+//! their order is never observed.
+//!
+//! Mirrors: crates/zed-zir/src/patch_eval.rs
+
+import zir.patch.{PatchEditSpec};
+import zir.patch_eval.val.{
+    EvalSeqEntry,
+    OptPatchEvalVal,
+    PatchEvalAtoms,
+    eval_fold_slot_from_opt,
+    eval_fold_slot_into_opt,
+    fold_eval_edits,
+    fold_eval_edits_slice,
+};
+import zir.patch_validate.error.{PatchPlanError, patch_eval_err};
+import zir.arr.{OptInt, opt_int_or};
+
+/// Result of building the unique origin-key index for an input `Seq`: a map from each origin key to its
+/// zero-based position in `base`.
+type OriginIndexRes = #ok(int ->? int) | #err(PatchPlanError);
+
+/// Optional `EvalSeqEntry` used for in-place `Seq` patch slot updates/deletions.
+type OptEvalSeqEntry = #none | #some(EvalSeqEntry);
+
+/// Unwrapped outcome of `Seq` patch or splice evaluation.
+///
+/// ## Variants
+/// - [#seq]: updated origin-keyed sequence.
+/// - [#missingOrigin]: pre-validation rejected an unknown origin key before edits ran.
+type SeqEvalOut = #seq([EvalSeqEntry]) | #missingOrigin(int);
+
+/// Result of evaluating a `Seq` `PatchPlan` or `SplicePlan`.
+type SeqEvalRes = #ok(SeqEvalOut) | #err(PatchPlanError);
+
+/// Intrusive linear rank-bucket lists partitioning `edits` across `0..=base.len`.
+///
+/// ## Fields
+/// - [head]: first edit index in bucket `rank`.
+/// - [tail]: last edit index in bucket `rank`.
+/// - [next_idx]: next edit index in the same bucket.
+local struct RankBuckets { head: int ->? int, tail: int ->? int, next_idx: int ->? int }
+
+/// Result of partitioning `Seq` `Splice` edits into rank buckets.
+local type RankBucketsRes = #ok(RankBuckets) | #missing(int);
+
+/// Result of processing one `Seq` splice position `pos`.
+local struct SplicePosOut { out: [EvalSeqEntry], seen: int ->? bool }
+
+/// Fallible result of processing one `Seq` splice position `pos`.
+local type SplicePosRes = #ok(SplicePosOut) | #err(PatchPlanError);
+
+/// Returns the exclusive end index of the contiguous same-key edit group starting at [start].
+///
+/// Mirrors `patch_eval::next_key_group` in `crates/zed-zir/src/patch_eval.rs`.
+///
+/// ## Params
+/// - [edits]: sorted edit array (`start < edits.len`).
+/// - [start]: inclusive start index of the current key group.
+///
+/// ## Returns
+/// Exclusive end index `end` where every `edits[start..end]` shares `edits[start].key`.
+next_key_group(edits: [PatchEditSpec], start: int) -> int = if start < 0 || start >= edits.len {
+    start
+} else {
+    key = edits[start].key;
+    loop {
+        initial .i = start + 1;
+        while i < edits.len && edits[i].key == key;
+        i' = i + 1;
+    }.i
+};
+
+/// Looks up the base position of origin [key] in [origin_to_pos].
+local origin_pos_get(origin_to_pos: int ->? int, key: int) -> OptInt = match origin_to_pos.get(key) {
+    #notFound -> #none,
+    pos -> #some(pos),
+};
+
+/// Indexes all origin keys in [base] to their positions, rejecting duplicate origin keys.
+///
+/// Mirrors `patch_eval::index_seq_origins` 1-to-1 in $O(|base|)$ expected time.
+///
+/// ## Params
+/// - [base]: input `(origin_key, val)` sequence.
+///
+/// ## Returns
+/// `#ok(origin_to_pos)` or `#err(#eval("duplicate origin key in input Seq"))`.
+index_seq_origins(base: [EvalSeqEntry]) -> OriginIndexRes {
+    st = loop i {
+        initial .idx: int ->? int = Map();
+        initial .dup = false;
+        while i < base.len && !dup;
+        key = base[i].origin_key;
+        if idx.contains(key) {
+            dup' = true;
+        } else {
+            idx' = idx.set(key, i);
+        };
+    };
+    if st.dup then #err(patch_eval_err("duplicate origin key in input Seq")) else #ok(st.idx)
+}
+
+/// Evaluates a keyed `Patch` plan over origin-keyed `Seq` [base].
+///
+/// Mirrors `patch_eval::eval_seq_patch` 1-to-1: updates existing entries in place (deleting on `#absent`) and
+/// appends newly landed absent keys in ascending key order.
+///
+/// ## Params
+/// - [base]: input sequence.
+/// - [edits]: validated canonical edit slice.
+/// - [atoms]: failure atom configuration.
+///
+/// ## Returns
+/// `#ok(#seq(out))` or `#err(PatchPlanError)`.
+eval_seq_patch_raw(
+    base: [EvalSeqEntry],
+    edits: [PatchEditSpec],
+    atoms: PatchEvalAtoms,
+) -> SeqEvalRes = match index_seq_origins(base) {
+    #err(e) -> #err(e),
+    #ok(_) -> {
+        base_by_key = loop i {
+            initial .tbl: int ->? EvalSeqEntry = Map();
+            while i < base.len;
+            entry = base[i];
+            tbl' = tbl.set(entry.origin_key, entry);
+        }.tbl;
+        // Fold each same-key edit group against existing slots or appended absent keys.
+        st = loop {
+            initial ei = 0;
+            initial .updates: int ->? OptPatchEvalVal = Map();
+            initial .appends: [EvalSeqEntry] = [];
+            while ei >= 0 && ei < edits.len;
+            end_i = next_key_group(edits, ei);
+            key = edits[ei].key;
+            match base_by_key.get(key) {
+                #notFound -> {
+                    folded = eval_fold_slot_into_opt(fold_eval_edits_slice(#absent, edits, ei, end_i, atoms));
+                    appends' = match folded {
+                        #some(v) -> appends.push(EvalSeqEntry(origin_key: key, val: v)),
+                        #none -> appends,
+                    };
+                },
+                orig_entry -> {
+                    folded = eval_fold_slot_into_opt(
+                        fold_eval_edits_slice(
+                            eval_fold_slot_from_opt(#some(orig_entry.val)),
+                            edits,
+                            ei,
+                            end_i,
+                            atoms,
+                        ),
+                    );
+                    updates' = updates.set(key, folded);
+                },
+            };
+            ei' = end_i;
+        };
+        // Flatten surviving original slots in base order, then append newly created entries.
+        kept = loop i {
+            initial .out: [EvalSeqEntry] = [];
+            while i < base.len;
+            entry = base[i];
+            out' = match st.updates.get(entry.origin_key) {
+                #notFound -> out.push(entry),
+                #none -> out,
+                #some(v) -> out.push(EvalSeqEntry(origin_key: entry.origin_key, val: v)),
+            };
+        }.out;
+        full = loop i {
+            initial .out = kept;
+            while i < st.appends.len;
+            out' = out.push(st.appends[i]);
+        }.out;
+        #ok(#seq(full))
+    },
+};
+
+/// Buckets `Seq` `Splice` edits into intrusive per-rank lists (`0..=base_len`), preserving edit order.
+local bucket_seq_splice_edits(
+    base_len: int,
+    origin_to_pos: int ->? int,
+    edits: [PatchEditSpec],
+    atoms: PatchEvalAtoms,
+) -> RankBucketsRes {
+    st = loop ei {
+        initial .head: int ->? int = Map();
+        initial .tail: int ->? int = Map();
+        initial .next_idx: int ->? int = Map();
+        initial .missing = false;
+        while ei < edits.len && !missing;
+        edit = edits[ei];
+        // `#end` edits target the trailing gap `base_len`; others resolve via `origin_to_pos`.
+        rank_opt = if edit.is_seq_end then #some(base_len) else origin_pos_get(origin_to_pos, edit.key);
+        match rank_opt {
+            #none -> {
+                missing' = true;
+            },
+            #some(rank) -> match tail.get(rank) {
+                #notFound -> {
+                    head' = head.set(rank, ei);
+                    tail' = tail.set(rank, ei);
+                },
+                cur_tail -> {
+                    next_idx' = next_idx.set(cur_tail, ei);
+                    tail' = tail.set(rank, ei);
+                },
+            },
+        };
+    };
+    if st.missing { #missing(atoms.missing) } else {
+        #ok(RankBuckets(head: st.head, tail: st.tail, next_idx: st.next_idx))
+    }
+}
+
+/// Processes all gap inserts and entry edits at a single `Seq` splice position [pos].
+local step_seq_splice_pos(
+    pos: int[0..],
+    base: [EvalSeqEntry],
+    edits: [PatchEditSpec],
+    buckets: RankBuckets,
+    out_in: [EvalSeqEntry],
+    seen_in: int ->? bool,
+    atoms: PatchEvalAtoms,
+) -> SplicePosRes {
+    // Walk the bucket for `pos`: emit gap `#insert`s immediately and collect entry ops.
+    bst = loop {
+        initial cur = buckets.head.get(pos) else #notFound -> @sentinel -1;
+        initial .out = out_in;
+        initial .seen = seen_in;
+        initial .entry_ops: [PatchEditSpec] = [];
+        initial .failed = false;
+        initial .err: PatchPlanError = patch_eval_err("Seq splice insert collided with existing origin key");
+        while cur >= 0 && cur < edits.len && !failed;
+        e = edits[cur];
+        if e.kind == #insert {
+            ins_k = opt_int_or(e.insert_origin_key, 0);
+            if seen.contains(ins_k) {
+                failed' = true;
+                err' = patch_eval_err("Seq splice insert collided with existing origin key");
+            } else {
+                seen' = seen.set(ins_k, true);
+                out' = out.push(EvalSeqEntry(origin_key: ins_k, val: #intVal(opt_int_or(e.value, 0))));
+            };
+        } else {
+            entry_ops' = entry_ops.push(e);
+        };
+        cur' = buckets.next_idx.get(cur) else #notFound -> @sentinel -1;
+    };
+    if bst.failed { #err(bst.err) } else if pos < base.len {
+        orig = base[pos];
+        final_opt = if bst.entry_ops.len == 0 { #some(orig.val) } else {
+            eval_fold_slot_into_opt(
+                fold_eval_edits(eval_fold_slot_from_opt(#some(orig.val)), bst.entry_ops, atoms),
+            )
+        };
+        match final_opt {
+            #none -> #ok(SplicePosOut(out: bst.out, seen: bst.seen)),
+            #some(v) -> if bst.seen.contains(orig.origin_key) {
+                #err(patch_eval_err("Seq splice insert collided with kept origin key"))
+            } else {
+                #ok(
+                    SplicePosOut(
+                        out: bst.out.push(EvalSeqEntry(origin_key: orig.origin_key, val: v)),
+                        seen: bst.seen.set(orig.origin_key, true),
+                    ),
+                )
+            },
+        }
+    } else { #ok(SplicePosOut(out: bst.out, seen: bst.seen)) }
+}
+
+/// Evaluates an atomic-wave `Splice` plan over origin-keyed `Seq` [base].
+///
+/// Mirrors `patch_eval::eval_seq_splice` 1-to-1: rejects missing target origins before running edits,
+/// enforces origin-key uniqueness across inserted and kept entries, and emits gap inserts immediately
+/// preceding each original element.
+///
+/// ## Params
+/// - [base]: input sequence.
+/// - [edits]: validated canonical splice edit slice.
+/// - [atoms]: failure atom configuration.
+///
+/// ## Returns
+/// `#ok(#seq(out))`, `#ok(#missingOrigin(atoms.missing))`, or `#err(PatchPlanError)`.
+eval_seq_splice_raw(
+    base: [EvalSeqEntry],
+    edits: [PatchEditSpec],
+    atoms: PatchEvalAtoms,
+) -> SeqEvalRes = match index_seq_origins(base) {
+    #err(e) -> #err(e),
+    #ok(origin_to_pos) -> match bucket_seq_splice_edits(base.len, origin_to_pos, edits, atoms) {
+        #missing(atom_id) -> #ok(#missingOrigin(atom_id)),
+        #ok(buckets) -> {
+            st = loop pos {
+                initial .out: [EvalSeqEntry] = [];
+                initial seen: int ->? bool = Map();
+                initial .failed = false;
+                initial .err: PatchPlanError = patch_eval_err(
+                    "Seq splice insert collided with kept origin key",
+                );
+                while pos <= base.len && !failed;
+                match step_seq_splice_pos(pos, base, edits, buckets, out, seen, atoms) {
+                    #err(e) -> {
+                        failed' = true;
+                        err' = e;
+                    },
+                    #ok(po) -> {
+                        out' = po.out;
+                        seen' = po.seen;
+                    },
+                };
+            };
+            if st.failed then #err(st.err) else #ok(#seq(st.out))
+        },
+    },
+};

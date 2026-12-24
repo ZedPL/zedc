@@ -1,0 +1,351 @@
+//! Interprocedural dead-argument and unused-return-slot elimination across private direct calls
+//! (`O(|V| + |E|)`).
+//!
+//! Mirrors: crates/zed-opt/src/dead_arg_elim.rs
+//!
+//! For every closed-world private function (`!exported`, not `entry`, not `@cryptosafe`, not `@memoized`, not
+//! an intrinsic/linalg/tier/FFI/AD target) with at least one direct `#apply(#direct(fid))` call site:
+//! 1. Drops any non-`#state` parameter whose `RegionParam` `ValueId` (and any `#loadParam` reading it) has
+//!    zero live uses in the callee body, removing the corresponding argument from every direct call site.
+//! 2. Drops any non-`#state` unused return slot from multi-result functions (`results.len > 1`, keeping at
+//!    least one return slot) when every direct call site leaves that output `ValueId` unused.
+//! 3. Rebuilds region parameter/result lists and `Apply` spans cleanly and validates the resulting
+//!    `ZirModule`.
+
+import opt.laws.compact.{compact_module};
+import opt.laws.index_batch.{batch_new};
+import zir.arr.{get_bool, get_int};
+import zir.error.{ZirError};
+import zir.ir.{
+    Node,
+    Region,
+    ZirModule,
+    zir_edge_fact,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+};
+import zir.ir_ops.{IdSpan};
+import zir.validate.{validate_module};
+
+/// Summary metrics produced by [eliminate_dead_args] and [eliminate_dead_args_validated].
+struct DeadArgElimReport {
+    funcs_rewritten: int,
+    params_eliminated: int,
+    return_slots_eliminated: int,
+    call_sites_updated: int,
+    cryptosafe_skipped: int,
+}
+
+/// Output of [eliminate_dead_args_validated].
+struct DeadArgElimOut { module: ZirModule, report: DeadArgElimReport }
+
+/// Result of validated [eliminate_dead_args].
+type DeadArgElimRes = #ok(DeadArgElimOut) | #err(ZirError);
+
+/// Per-function shrink plan computed for one private callee.
+struct FuncShrinkPlan {
+    fid: int,
+    body: int,
+    keep_params: [bool],
+    keep_results: [bool],
+    dropped_params: int,
+    dropped_results: int,
+}
+
+/// Creates a zero-initialized [DeadArgElimReport].
+dead_arg_elim_report_empty() -> DeadArgElimReport = DeadArgElimReport(
+    funcs_rewritten: 0,
+    params_eliminated: 0,
+    return_slots_eliminated: 0,
+    call_sites_updated: 0,
+    cryptosafe_skipped: 0,
+);
+
+/// Total parameter and return-slot rewrites applied.
+dead_arg_elim_total_rewrites(r: DeadArgElimReport) -> int = r.params_eliminated + r.return_slots_eliminated;
+
+/// Returns `true` iff at least one parameter or return slot was eliminated.
+dead_arg_elim_changed(r: DeadArgElimReport) -> bool = dead_arg_elim_total_rewrites(r) > 0;
+
+/// Marks index [idx] in boolean vector [flags] as `true` (Perceus RC=1 safe).
+local mark_bool(flags: [bool], idx: int) -> [bool] = if idx >= 0 && idx < flags.len {
+    flags.set(idx, true)
+} else { flags };
+
+/// Returns `true` iff value [v] has a `#state(_)` type.
+local is_state_value(m: ZirModule, v: int) -> bool = match zir_edge_fact(m, v) {
+    #none -> false,
+    #some(ef) -> match ef.ty { #state(_) -> true, _ -> false },
+};
+
+/// Collects pinned functions that must not have their signatures narrowed.
+local collect_pinned_funcs(m: ZirModule) -> ([bool], int) {
+    n = m.funcs.len;
+    p0: [bool] = for _i in 0..<n { false };
+    p1 = match m.entry { #some(e) -> mark_bool(p0, e), #none -> p0 };
+    st1 = loop fi {
+        initial .p = p1;
+        initial .cr = 0;
+        while fi < m.funcs.len;
+        exp = m.funcs[fi].exported;
+        is_cr = zir_is_cryptosafe_func(m, fi);
+        is_mem = zir_is_memoized_func(m, fi);
+        p' = if exp || is_cr || is_mem { mark_bool(p, fi) } else { p };
+        cr' = if is_cr { cr + 1 } else { cr };
+    };
+    p2 = loop i {
+        initial .p = st1.p;
+        while i < m.intrinsics.len;
+        fid = m.intrinsics[i].func;
+        p' = mark_bool(p, fid);
+    }.p;
+    p3 = loop i {
+        initial .p = p2;
+        while i < m.linalg_tags.len;
+        fid = m.linalg_tags[i].func;
+        p' = mark_bool(p, fid);
+    }.p;
+    p4 = loop i {
+        initial .p = p3;
+        while i < m.tier_variants.len;
+        tv = m.tier_variants[i];
+        p' = mark_bool(mark_bool(p, tv.base_func), tv.variant_func);
+    }.p;
+    p5 = loop i {
+        initial .p = p4;
+        while i < m.foreign_imports.len;
+        fid = m.foreign_imports[i].func;
+        p' = mark_bool(p, fid);
+    }.p;
+    p6 = loop i {
+        initial .p = p5;
+        while i < m.c_exports.len;
+        fid = m.c_exports[i].func;
+        p' = mark_bool(p, fid);
+    }.p;
+    p7 = loop i {
+        initial .p = p6;
+        while i < m.ad_sites.len;
+        s = m.ad_sites[i];
+        p' = mark_bool(mark_bool(p, s.func), s.primal_func);
+    }.p;
+    (p7, st1.cr)
+}
+
+/// Scans SSA value use counts and counts direct call sites per function in `O(|V| + |E|)`.
+local scan_uses_and_direct_calls(m: ZirModule) -> ([int], [int]) {
+    u0: [int] = for _i in 0..<m.values.len { 0 };
+    c0: [int] = for _i in 0..<m.funcs.len { 0 };
+    st = loop rid {
+        initial .uses = u0;
+        initial .calls = c0;
+        while rid < m.regions.len;
+        reg = m.regions[rid];
+        (r_res, r_nodes) = (reg.results, reg.nodes);
+        u1 = loop i {
+            initial .u = uses;
+            while i < r_res.len;
+            rv = get_int(r_res, i, -1);
+            u' = if rv >= 0 && rv < u.len { u.set(rv, get_int(u, rv, 0) + 1) } else { u };
+        }.u;
+        inner = loop i {
+            initial .u = u1;
+            initial .c = calls;
+            while i < r_nodes.len;
+            nid = get_int(r_nodes, i, -1);
+            ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
+            u' = loop j {
+                initial .uu = u;
+                while j < ins.len;
+                iv = get_int(ins, j, -1);
+                uu' = if iv >= 0 && iv < uu.len { uu.set(iv, get_int(uu, iv, 0) + 1) } else { uu };
+            }.uu;
+            callee = if nid >= 0 && nid < m.nodes.len {
+                match m.nodes[nid].kind { #apply(#direct(fid)) -> fid, _ -> -1 }
+            } else { -1 };
+            c' = if callee >= 0 && callee < c.len { c.set(callee, get_int(c, callee, 0) + 1) } else { c };
+        };
+        uses' = inner.u;
+        calls' = inner.c;
+    };
+    (st.uses, st.calls)
+}
+
+/// Computes whether any direct call to [fid] reads return slot [r].
+local any_call_uses_result(m: ZirModule, uses: [int], fid: int, r: int) -> bool = loop nid {
+    initial .used = false;
+    while !used && nid < m.nodes.len;
+    is_call = match m.nodes[nid].kind { #apply(#direct(c)) -> c == fid, _ -> false };
+    used' = if is_call {
+        outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
+        ov = get_int(outs, r, -1);
+        ov >= 0 && get_int(uses, ov, 0) > 0
+    } else { false };
+}.used;
+
+/// Builds a [FuncShrinkPlan] for callee [fid] if any param or return slot is dead.
+local plan_func_shrink(m: ZirModule, uses: [int], fid: int, body: int, reg: Region) -> #none
+    | #some(FuncShrinkPlan) {
+    (params, results, nodes) = (reg.params, reg.results, reg.nodes);
+    lp0: [bool] = for _i in 0..<params.len { false };
+    live_lp = loop i {
+        initial .lp = lp0;
+        while i < nodes.len;
+        nid = get_int(nodes, i, -1);
+        idx = if nid >= 0 && nid < m.nodes.len {
+            match m.nodes[nid].kind { #loadParam(k) -> k, _ -> -1 }
+        } else { -1 };
+        outs: [int] = if idx >= 0 { match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] } } else {
+            []
+        };
+        ov = get_int(outs, 0, -1);
+        lp' = if idx >= 0 && ov >= 0 && get_int(uses, ov, 0) > 0 { mark_bool(lp, idx) } else { lp };
+    }.lp;
+    pst = loop i {
+        initial .kp: [bool] = [];
+        initial .dp = 0;
+        while i < params.len;
+        pv = get_int(params, i, -1);
+        keep = get_int(uses, pv, 0) > 0 || get_bool(live_lp, i, false) || is_state_value(m, pv);
+        kp' = kp.push(keep);
+        dp' = if keep { dp } else { dp + 1 };
+    };
+    rst = loop r {
+        initial .kr: [bool] = [];
+        initial .dr = 0;
+        initial .kept = results.len;
+        while r < results.len;
+        rv = get_int(results, r, -1);
+        can_drop = results.len > 1
+            && kept > 1
+            && !is_state_value(m, rv)
+            && !any_call_uses_result(m, uses, fid, r);
+        kr' = kr.push(!can_drop);
+        dr' = if can_drop { dr + 1 } else { dr };
+        kept' = if can_drop { kept - 1 } else { kept };
+    };
+    if pst.dp > 0 || rst.dr > 0 {
+        #some(
+            FuncShrinkPlan(
+                fid:,
+                body:,
+                keep_params: pst.kp,
+                keep_results: rst.kr,
+                dropped_params: pst.dp,
+                dropped_results: rst.dr,
+            ),
+        )
+    } else { #none }
+}
+
+/// Applies one [FuncShrinkPlan] to callee params/results and direct `Apply` sites (compacted afterward).
+local apply_shrink_plan(m: ZirModule, plan: FuncShrinkPlan, reg: Region) -> (
+    [int],
+    [int],
+    [Node],
+    [int],
+    int,
+) {
+    (old_params, old_results) = (reg.params, reg.results);
+    new_p = loop i {
+        initial .out: [int] = [];
+        while i < old_params.len;
+        pv = get_int(old_params, i, -1);
+        out' = if get_bool(plan.keep_params, i, true) { out.push(pv) } else { out };
+    }.out;
+    new_r = loop i {
+        initial .out: [int] = [];
+        while i < old_results.len;
+        rv = get_int(old_results, i, -1);
+        out' = if get_bool(plan.keep_results, i, true) { out.push(rv) } else { out };
+    }.out;
+    cst = loop nid {
+        initial .nodes = m.nodes;
+        initial .pool = m.value_pool;
+        initial .updated = 0;
+        while nid < nodes.len;
+        is_call = match nodes[nid].kind { #apply(#direct(c)) -> c == plan.fid, _ -> false };
+        if is_call {
+            ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
+            outs: [int] = match zir_node_outputs(m, nid) { #some(v) -> v, #none -> [] };
+            in_start = pool.len;
+            p_in = loop i {
+                initial .vp = pool;
+                while i < ins.len;
+                vp' = if get_bool(plan.keep_params, i, true) { vp.push(get_int(ins, i, -1)) } else { vp };
+            }.vp;
+            in_len = p_in.len - in_start;
+            out_start = p_in.len;
+            p_out = loop r {
+                initial .vp = p_in;
+                while r < outs.len;
+                ov = get_int(outs, r, -1);
+                vp' = if get_bool(plan.keep_results, r, true) { vp.push(ov) } else { vp };
+            }.vp;
+            out_len = p_out.len - out_start;
+            nodes' = nodes.set(
+                nid,
+                nodes[nid] with {
+                    inputs = IdSpan(start: in_start, len: in_len),
+                    outputs = IdSpan(start: out_start, len: out_len),
+                },
+            );
+            pool' = p_out;
+            updated' = updated + 1;
+        };
+    };
+    (new_p, new_r, cst.nodes, cst.pool, cst.updated)
+}
+
+/// Runs interprocedural dead-argument & unused-return-slot elimination on a validated `ZirModule`.
+eliminate_dead_args_validated(m: ZirModule) -> DeadArgElimOut {
+    (pinned, cr_skip) = collect_pinned_funcs(m);
+    (uses, calls) = scan_uses_and_direct_calls(m);
+    st = loop fi {
+        initial .cur_m = m;
+        initial .rep = dead_arg_elim_report_empty() with { cryptosafe_skipped = cr_skip };
+        while fi < cur_m.funcs.len;
+        can_opt = !get_bool(pinned, fi, true) && get_int(calls, fi, 0) > 0;
+        if can_opt {
+            body = cur_m.funcs[fi].body;
+            if body >= 0 && body < cur_m.regions.len {
+                reg = cur_m.regions[body];
+                (nm, nr) = match plan_func_shrink(cur_m, uses, fi, body, reg) {
+                    #none -> (cur_m, rep),
+                    #some(plan) -> {
+                        (new_p, new_r, nodes2, pool2, sites) = apply_shrink_plan(cur_m, plan, reg);
+                        regs1 = cur_m.regions.set(body, reg with { params = new_p, results = new_r });
+                        (
+                            cur_m with { regions = regs1, nodes = nodes2, value_pool = pool2 },
+                            rep with {
+                                funcs_rewritten = rep.funcs_rewritten + 1,
+                                params_eliminated = rep.params_eliminated + plan.dropped_params,
+                                return_slots_eliminated = rep.return_slots_eliminated + plan.dropped_results,
+                                call_sites_updated = rep.call_sites_updated + sites,
+                            },
+                        )
+                    },
+                };
+                cur_m' = nm;
+                rep' = nr;
+            };
+        };
+    };
+    out_m = if dead_arg_elim_changed(st.rep) {
+        compact_module(st.cur_m, batch_new(st.cur_m, 0)) with { ddg_ranks = [] }
+    } else { st.cur_m };
+    DeadArgElimOut(module: out_m, report: st.rep)
+}
+
+/// Validates [m], runs [eliminate_dead_args_validated], and re-validates on change.
+eliminate_dead_args(m: ZirModule) -> DeadArgElimRes = match validate_module(m) {
+    #err(e) -> #err(e),
+    #ok -> {
+        res = eliminate_dead_args_validated(m);
+        if dead_arg_elim_changed(res.report) {
+            match validate_module(res.module) { #err(e) -> #err(e), #ok -> #ok(res) }
+        } else { #ok(res) }
+    },
+};

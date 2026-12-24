@@ -1,0 +1,298 @@
+//! Comprehensive unit tests for `driver.middle_end.reactive_hoist`.
+//!
+//! Exercises `collect_hoist_support_nodes` (transitive `#constVal` + `#prim` support, diamond dedup,
+//! cross-region inputs, `#regionParam` origins, non-fold / non-const-prim nodes, out-of-bounds node/value/
+//! action handles, and `#none` input spans), `build_hoist_plan` (`#raHoistInitOnce`, `#raHoistLoopInvariant`,
+//! non-theta and invalid regions, truncated action tables, `loop_min_trips`), `run_hoist_directives` (secret,
+//! impure, lazy-guarded, non-lazy, valid and invalid modules), and `finalize_hoist_outcome` (zero-witness,
+//! witness without DDG, witness with DDG, DDG error, validation error, and RC-plan error).
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+import driver.middle_end.reactive_hoist.{
+    HoistDirective,
+    HoistPlan,
+    HoistReport,
+    build_hoist_plan,
+    collect_hoist_support_nodes,
+    finalize_hoist_outcome,
+    run_hoist_directives,
+};
+import driver.middle_end.reactive_plan.{
+    ReactiveAction,
+    ReactivityPlan,
+    reactivity_profile_balanced,
+    wave_root_spec_default,
+};
+import ds.id.{fill_bools};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{BytePos, FileId, Span, span_new};
+import zir.builder.{
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_lambda, builder_emit_prim};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{IdSpan};
+
+/// Synthetic zero-byte span for ZIR fixtures.
+local mk_span() -> Span = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+
+/// Builds a valid minimal 1-function `ZirModule` (optionally with an uncaptured lambda outer ref).
+local build_valid_mod(uncaptured_lambda: bool) -> (ZirModule, StringInterner) {
+    sp = mk_span();
+    (it0, s_main) = interner_intern(interner_new(), "hoist_main");
+    f_int = edge_fact_typed(#int);
+    b0 = builder_new();
+    (b1, f_main, r_main, _) = builder_begin_function(b0, s_main, [param_spec_typed(#none, #int)], true, sp)
+        else #err(_) -> @sentinel ((b0, 0, 0, []));
+    (b2, _, v0) = builder_emit_const(b1, r_main, #int(42), f_int, sp) else #err(_) -> @sentinel ((b1, 0, 0));
+    (b3, v_out) = if uncaptured_lambda {
+        // Lambda body directly references outer `v0` without capturing it: passes `validate_module`
+        // (dominates) but fails `plan_module_rc` with `#uncapturedLambdaOuterRef`.
+        (bx1, r_lam, _) = builder_create_region(b2, #lambda, []) else #err(_) -> @sentinel ((b2, 0, []));
+        (bx2, _, v_lam) = builder_emit_prim(bx1, r_lam, #neg, [v0], f_int, sp)
+            else #err(_) -> @sentinel ((bx1, 0, v0));
+        bx3 = builder_set_region_results(bx2, r_lam, [v_lam]) else #err(_) -> @sentinel bx2;
+        (bx4, _, v_clos) = builder_emit_lambda(bx3, r_main, r_lam, 0, 1, [], f_int, sp)
+            else #err(_) -> @sentinel ((bx3, 0, v0));
+        (bx4, v_clos)
+    } else { (b2, v0) };
+    b4 = builder_set_region_results(b3, r_main, [v_out]) else #err(_) -> @sentinel b3;
+    (builder_finish(builder_set_entry(b4, f_main)), it0)
+}
+
+/// Builds a synthetic module exercising every branch of `build_hoist_plan` and `collect_hoist_support_nodes`.
+local build_hoist_plan_fixture() -> (ZirModule, ReactivityPlan) {
+    // Regions: r0 = #function, r1 = #thetaBody.
+    r0 = Region(kind: #function, params: [0], nodes: [0], results: []);
+    r1 = Region(kind: #thetaBody, params: [1], nodes: [1, 2, 3, 4, 5, 6, 7], results: []);
+    // Values: v0: r0 regionParam (different region from r1) v1: r1 regionParam (origin = #regionParam) v2: r1
+    // output of n1 (#constVal, #raFoldStatic -> support) v3: r1 output of n2 (#prim, #raFoldStatic, uses v2
+    // twice -> transitive + already-queued dedup) v4: r1 output of n3 (#loadParam, #raFoldStatic -> NOT
+    // const/prim) v5: r1 output of n4 (#constVal, #raInlineRecompute -> NOT #raFoldStatic) v6: r1 output of
+    // dangling src node 99 (src >= plan.node_actions.len & src >= m.nodes.len) v7: r1 output of n9 (n9 is in
+    // actions as #raFoldStatic? Wait: test src < actions.len vs src >= nodes.len)
+    vs = [
+        ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+        ValueDef(region: 1, origin: #regionParam(1, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(1, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(2, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(3, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(4, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(99, 0), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(9, 0), name: #none),
+    ];
+    // Pool slices: [0..2]: [2, 2] -> n2 reads v2 twice (diamond dedup on n1) [2..11]:
+    // [0, 1, 3, 4, 5, 6, 7, -1, 99] -> n5 reads cross-region, param, support, non-const, non-fold, dangling
+    // src>=actions, src in actions but >= nodes, inp<0, inp>=values.len!
+    vpool = [2, 2, 0, 1, 3, 4, 5, 6, 7, -1, 99];
+    // Nodes: n0: r0 (#function) with #raHoistInitOnce -> skipped because not #thetaBody n1: r1 #constVal
+    // (#raFoldStatic) -> transitive support leaf n2: r1 #prim (#raFoldStatic, inputs=[v2, v2]) -> immediate
+    // support node n3: r1 #loadParam(0) (#raFoldStatic) -> fails is_const_prim n4: r1 #constVal
+    // (#raInlineRecompute) -> fails is_fold n5: r1 #prim (#raHoistInitOnce, inputs=vpool[2..11]) -> primary
+    // #hkInitOnce n6: r1 #prim (#raHoistLoopInvariant(1, true), bad input span 50..52 -> #none inputs) ->
+    // primary lazy n7: region=-1 (negative region bounds branch) n8: region=99 (OOB region bounds branch) n9
+    // (extra node index in actions only? No, make n8 at idx 8 with region 99, and make n9 in r1 beyond
+    // actions len when testing truncated plan!)
+    nodes = [
+        Node(
+            region: 0,
+            kind: #constVal(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #constVal(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #prim(#add),
+            inputs: IdSpan(start: 0, len: 2),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #loadParam(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #constVal(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #prim(#add),
+            inputs: IdSpan(start: 2, len: 9),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 1,
+            kind: #prim(#div),
+            inputs: IdSpan(start: 50, len: 2),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: -1,
+            kind: #constVal(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+        Node(
+            region: 99,
+            kind: #constVal(0),
+            inputs: IdSpan(start: 0, len: 0),
+            outputs: IdSpan(start: 0, len: 0),
+        ),
+    ];
+    // 10 actions (len 10 > nodes.len=9) so v7 (origin=nodeOutput(9)) has src < actions.len && #raFoldStatic
+    // but src >= m.nodes.len!
+    acts: [ReactiveAction] = [
+        #raHoistInitOnce,
+        #raFoldStatic,
+        #raFoldStatic,
+        #raFoldStatic,
+        #raInlineRecompute,
+        #raHoistInitOnce,
+        #raHoistLoopInvariant(1, true),
+        #raFoldStatic,
+        #raFoldStatic,
+        #raFoldStatic,
+    ];
+    m = zir_module_new() with { regions = [r0, r1], values = vs, value_pool = vpool, nodes = nodes };
+    plan = ReactivityPlan(
+        profile: reactivity_profile_balanced(),
+        value_strata: [],
+        node_actions: acts,
+        hot_path_nodes: [],
+        remarks: [],
+        compile_work_used: 0,
+        lut_bytes_used: 0,
+        memo_bytes_used: 0,
+    );
+    (m, plan)
+}
+
+/// Tests `build_hoist_plan` and `collect_hoist_support_nodes` across all normal and defensive branches.
+test_build_hoist_plan_and_support_collection() -> bool {
+    (m, plan) = build_hoist_plan_fixture();
+    trips0: Map(int, int) = Map();
+    trips1 = trips0.set(1, 0).set(2, 3);
+    spec = wave_root_spec_default() with {
+        loop_min_trips = trips1,
+        secret_nodes = Set().insert(4),
+        impure_nodes = Set().insert(3),
+    };
+    hp = build_hoist_plan(m, plan, spec);
+    // Support nodes n2 and n1 should precede primary hoists n5 and n6.
+    ok_dirs = hp.directives.len == 4
+        && hp.directives[0].node == 2
+        && hp.directives[0].kind == #hkInitOnce
+        && hp.directives[1].node == 1
+        && hp.directives[1].kind == #hkInitOnce
+        && hp.directives[2].node == 5
+        && hp.directives[2].kind == #hkInitOnce
+        && hp.directives[3].node == 6
+        && hp.directives[3].kind == #hkLoopInvariant(1, true)
+        && !hp.known_non_zero_trip_loops.contains(1)
+        && hp.known_non_zero_trip_loops.contains(2);
+    // Test truncated `plan.node_actions` (covers `nid < plan.node_actions.len == false`) and empty module.
+    short_plan = plan with { node_actions = [#raFoldStatic] };
+    hp_short = build_hoist_plan(m, short_plan, spec);
+    hp_empty = build_hoist_plan(zir_module_new(), short_plan, spec);
+    ok_short = hp_short.directives.len == 0 && hp_empty.directives.len == 0;
+    // Directly invoke `collect_hoist_support_nodes` with negative/OOB primary node IDs and an oversized
+    // `queued0` table so `src >= plan.node_actions.len` and `src >= m.nodes.len` branches execute.
+    sup_oob = collect_hoist_support_nodes(
+        m,
+        plan,
+        [(-1, #hkInitOnce), (999, #hkInitOnce)],
+        fill_bools(m.nodes.len, false),
+    );
+    sup_wide = collect_hoist_support_nodes(m, plan, [(5, #hkInitOnce)], fill_bools(100, false));
+    ok_oob = sup_oob.len == 0 && sup_wide == [2, 1];
+    ok_dirs && ok_short && ok_oob
+}
+
+/// Tests `run_hoist_directives` and `finalize_hoist_outcome` across audit, DDG, validation, and RC paths.
+test_run_and_finalize_hoist_directives() -> bool {
+    (m_valid, it) = build_valid_mod(false);
+    // Directive list covering secret refusal, impure refusal, lazy-guarded loop invariant, non-lazy loop
+    // invariant, and initOnce.
+    hp = HoistPlan(
+        directives: [
+            HoistDirective(node: 10, kind: #hkInitOnce),
+            HoistDirective(node: 11, kind: #hkInitOnce),
+            HoistDirective(node: 12, kind: #hkLoopInvariant(1, true)),
+            HoistDirective(node: 13, kind: #hkLoopInvariant(1, false)),
+            HoistDirective(node: 14, kind: #hkInitOnce),
+        ],
+        known_non_zero_trip_loops: Set(),
+        discharged_fallible_nodes: Set(),
+        secret_nodes: Set().insert(10),
+        impure_nodes: Set().insert(11),
+    );
+    ok_run_ok = match run_hoist_directives(m_valid, hp, it) {
+        #ok((rw, rep)) -> rw is #none && rep.refused_unsafe_count == 2 && rep.lazy_guarded_nodes == [12],
+        #err(_) -> false,
+    };
+    // Empty directives also exercises zero-iteration loop in `run_hoist_directives`.
+    hp_empty = hp with { directives = [] };
+    ok_run_empty = match run_hoist_directives(m_valid, hp_empty, it) {
+        #ok((rw, rep)) -> rw is #none && rep.refused_unsafe_count == 0 && rep.lazy_guarded_nodes.len == 0,
+        #err(_) -> false,
+    };
+    // Invalid module with zero witnesses returns `#err(#errOpt(...))`.
+    m_bad = m_valid with { entry = #some(999) };
+    ok_run_bad = run_hoist_directives(m_bad, hp, it) is #err;
+    // Non-empty witness report exercises the full post-hoist pipeline in `finalize_hoist_outcome`:
+    rep_wit = HoistReport(
+        hoisted_init_once: 1,
+        hoisted_loop_invariant: 0,
+        witnesses: [0],
+        lazy_guarded_nodes: [],
+        refused_unsafe_count: 0,
+    );
+    // 1. Valid module WITHOUT DDG ranks (`had_ddg == false`) -> `#ok((#some((m2, rc)), rep))`.
+    ok_wit_plain = match finalize_hoist_outcome(m_valid, rep_wit, it) {
+        #ok((#some((m2, _)), rep)) -> m2.nodes.len == m_valid.nodes.len && rep.witnesses == [0],
+        _ -> false,
+    };
+    // 2. Valid module WITH DDG ranks (`had_ddg == true`) -> re-emits DDG ranks + validates + plans RC.
+    ok_wit_ddg = match emit_module_ddg_ranks(m_valid, it) {
+        #ok(ddg) -> match finalize_hoist_outcome(ddg.module, rep_wit, it) {
+            #ok((#some((m2, _)), _)) -> m2.ddg_ranks.len > 0,
+            _ -> false,
+        },
+        #err(_) -> false,
+    };
+    // 3. Invalid module WITHOUT DDG ranks (`had_ddg == false`) -> fails `validate_module`.
+    ok_wit_val_err = finalize_hoist_outcome(m_bad, rep_wit, it) is #err;
+    // 4. Invalid module WITH DDG ranks (`had_ddg == true`) -> fails `emit_module_ddg_ranks`.
+    ok_wit_ddg_err = match emit_module_ddg_ranks(m_valid, it) {
+        #ok(ddg) -> finalize_hoist_outcome(ddg.module with { entry = #some(999) }, rep_wit, it) is #err,
+        #err(_) -> false,
+    };
+    // 5. Module with uncaptured lambda outer ref -> passes `validate_module`, fails `plan_module_rc`.
+    (m_rc_err, it_rc) = build_valid_mod(true);
+    ok_wit_rc_err = finalize_hoist_outcome(m_rc_err, rep_wit, it_rc) is #err;
+    ok_run_ok
+        && ok_run_empty
+        && ok_run_bad
+        && ok_wit_plain
+        && ok_wit_ddg
+        && ok_wit_val_err
+        && ok_wit_ddg_err
+        && ok_wit_rc_err
+}

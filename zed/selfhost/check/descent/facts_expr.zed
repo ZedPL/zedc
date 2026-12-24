@@ -1,0 +1,486 @@
+//! Compound expression traversal, call/method-call dispatch, and local-declaration helpers backing
+//! `check.descent.facts`.
+//!
+//! Mirrors: crates/zed-check/src/descent/facts_expr.rs
+
+import check.descent.facts_expr.alloc_ops.{
+    collect_bind_names,
+    is_builtin_coll_ctor_name,
+    is_builtin_combinator_fn,
+    is_combinator_method_name,
+    is_fold_eligible_ty,
+    is_heap_allocating_method_name,
+};
+import check.descent.facts_pat.{is_finite_collection_ty};
+import check.s3_core.env.{ResolvedView, rv_decl_def, rv_def, rv_expr_resolution};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import resolve.model.{DefId};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr.{Expr, ForGen};
+import syntax.ast.expr_ops.{CallArg, Param, StringPart};
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import syntax.ast.remap.{remap_child_exprs};
+import types.arena_node.{TypeArena, TypeId};
+
+/// Termination annotation names recognized on local declarations.
+local TERM_ANNOT_KIND: Map(Utf8String, #flag | #measure) = {
+    "total" -> #flag,
+    "preallocated" -> #flag,
+    "fuel" -> #flag,
+    "measure" -> #measure,
+    "decreases" -> #measure,
+};
+
+/// Classification of a built-in method call for termination and `@preallocated` tracking.
+struct MethodCallFact {
+    finite_combinator: bool,
+    non_finite_combinator: bool,
+    is_patch_or_splice: bool,
+    has_heap_alloc: bool,
+}
+
+/// Classification of a built-in free function call name.
+type BuiltinCalleeClass = #collCtor | #combinator | #other;
+
+/// Full classification of a named free call (`Expr::Call` with `Expr::Name` callee).
+///
+/// Mirrors `BodyWalker::classify_named_call` in `crates/zed-check/src/descent/facts_expr.rs`.
+type NamedCallClass = #localFn(DefId)
+    | #resolvedFn(DefId)
+    | #allocCtor
+    | #builtinCollCtor
+    | #builtinCombinator
+    | #indirect;
+
+/// Flattened traversal plan for one leaf or compound expression node.
+///
+/// Mirrors `BodyWalker::visit_leaf_or_compound` and `visit_non_alloc_expr`.
+struct ExprTraversePlan {
+    has_heap_alloc: bool,
+    children: [ExprId],
+    lambda_params: [SymId],
+    is_lambda: bool,
+    loop_measure: (ExprId, ExprId) | #none,
+}
+
+/// Action plan for a local declaration statement inside a block.
+///
+/// Mirrors `BodyWalker::visit_local_decl` in `crates/zed-check/src/descent/facts_expr.rs`.
+type LocalDeclPlan = #fnDecl(DefId | #none, [SymId], [ExprId], ExprId)
+    | #bindDecl([BindTarget], ExprId, (ExprId, ExprId) | #none)
+    | #indexedDecl(SymId, [IndexKey], ExprId, [BoundaryItem])
+    | #exprDecl(ExprId)
+    | #emptyDecl;
+
+/// Result of inspecting a local declaration for termination annotations and body traversal.
+struct LocalDeclStep { inner_did: DeclId, record_annotated: bool, plan: LocalDeclPlan }
+
+/// Binding target lowering classification for `Stmt::Bind` / `Decl::Bind`.
+///
+/// Mirrors `BodyWalker::push_bind_targets`.
+type BindTargetPlan = #bindLocal(SymId, ExprId) | #shadowMany([SymId], ExprId);
+
+/// Classifies a non-user method call on [receiver] with method [method].
+classify_builtin_method_call(
+    it: StringInterner,
+    arena: TypeArena,
+    expr_types: Map(int, TypeId),
+    receiver: ExprId,
+    method: SymId,
+) -> MethodCallFact = classify_method_call_with_plans(
+    it,
+    arena,
+    expr_types,
+    receiver,
+    method,
+    false,
+    false,
+    false,
+);
+
+/// Classifies a non-user method call including checked recursive-fold plan and collection-op flags.
+///
+/// Mirrors `BodyWalker::visit_method_call` in `crates/zed-check/src/descent/facts_expr.rs`.
+classify_method_call_with_plans(
+    it: StringInterner,
+    arena: TypeArena,
+    expr_types: Map(int, TypeId),
+    receiver: ExprId,
+    method: SymId,
+    has_rec_plan: bool,
+    coll_op_alloc: bool,
+    coll_op_patch_splice: bool,
+) -> MethodCallFact {
+    mn = interner_resolve(it, method) else #none -> @sentinel "";
+    is_comb = is_combinator_method_name(mn);
+    fin_comb = if !is_comb { false } else if has_rec_plan { true } else {
+        match expr_types.get(receiver) {
+            #notFound -> false,
+            rt -> is_finite_collection_ty(arena, rt)
+                || (mn == "fold" || mn == "map") && is_fold_eligible_ty(arena, rt),
+        }
+    };
+    MethodCallFact(
+        finite_combinator: is_comb && fin_comb,
+        non_finite_combinator: is_comb && !fin_comb,
+        is_patch_or_splice: mn == "patch" || mn == "splice" || coll_op_patch_splice,
+        has_heap_alloc: is_heap_allocating_method_name(mn) || coll_op_alloc,
+    )
+}
+
+/// Classifies free callee name [sym] for allocation and combinator accounting.
+classify_builtin_callee(it: StringInterner, sym: SymId) -> BuiltinCalleeClass {
+    cn = interner_resolve(it, sym) else #none -> @sentinel "";
+    if is_builtin_coll_ctor_name(cn) { #collCtor } else if is_builtin_combinator_fn(cn) { #combinator } else {
+        #other
+    }
+}
+
+/// Classifies a named call `callee(args)` using resolution, local-function defs, known signatures, and struct
+/// constructors.
+///
+/// Mirrors `BodyWalker::classify_named_call` in `crates/zed-check/src/descent/facts_expr.rs`.
+classify_named_call(
+    it: StringInterner,
+    resolved: ResolvedView,
+    callee: ExprId,
+    sym: SymId,
+    local_fn_defs: Set(int),
+    known_fn_defs: Set(int),
+    shadowed_syms: Set(int),
+    struct_by_name: Set(int),
+) -> NamedCallClass = match rv_expr_resolution(resolved, callee) {
+    #resSingle(def_id) -> if local_fn_defs.contains(def_id.raw) {
+        #localFn(def_id)
+    } else if known_fn_defs.contains(def_id.raw) { #resolvedFn(def_id) } else {
+        match rv_def(resolved, def_id) {
+            #none -> #indirect,
+            info -> match info.kind {
+                #dkStruct -> #allocCtor,
+                #dkType -> #allocCtor,
+                #dkPrelude(_) -> builtin_class_to_named(classify_builtin_callee(it, sym)),
+                _ -> #indirect,
+            },
+        }
+    },
+    #none -> if !shadowed_syms.contains(sym.raw) && struct_by_name.contains(sym.raw) { #allocCtor } else {
+        builtin_class_to_named(classify_builtin_callee(it, sym))
+    },
+    _ -> builtin_class_to_named(classify_builtin_callee(it, sym)),
+};
+
+/// Maps a [BuiltinCalleeClass] to its corresponding [NamedCallClass].
+local builtin_class_to_named(cls: BuiltinCalleeClass) -> NamedCallClass = match cls {
+    #collCtor -> #builtinCollCtor,
+    #combinator -> #builtinCombinator,
+    #other -> #indirect,
+};
+
+/// Unwraps local declaration annotations, returning `(inner_decl, has_term_annot, measure_expr)`.
+unwrap_local_decl_annots(ast: AstArena, it: StringInterner, raw_did: DeclId) -> (
+    DeclId,
+    bool,
+    ExprId | #none,
+) {
+    res = loop {
+        initial .did = raw_did;
+        initial .has_t = false;
+        initial .meas: ExprId | #none = #none;
+        initial done = false;
+        while !done;
+        match arena_decl(ast, did) {
+            #annotated(ann) -> {
+                st = loop i {
+                    initial .ht = has_t;
+                    initial .me = meas;
+                    while i < ann.annots.len;
+                    a = ann.annots[i];
+                    an = interner_resolve(it, a.name) else #none -> @sentinel "";
+                    kind = TERM_ANNOT_KIND.get(an);
+                    if kind is #flag {
+                        ht' = true;
+                    } else if kind is #measure {
+                        ht' = true;
+                        a_args = a.args;
+                        if a_args.len == 1 {
+                            me' = a_args[0].value;
+                        };
+                    };
+                };
+                has_t' = st.ht;
+                meas' = st.me;
+                did' = ann.decl;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    };
+    (res.did, res.has_t, res.meas)
+}
+
+/// Unwraps `Expr::WithFacet` wrappers around a loop target to find the underlying `Expr::Loop`.
+unwrap_loop_target(ast: AstArena, eid: ExprId) -> ExprId | #none {
+    cur = loop {
+        initial .c = eid;
+        initial done = false;
+        while !done;
+        match arena_expr(ast, c) {
+            #withFacet(wf) -> {
+                c' = wf.base;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    }.c;
+    match arena_expr(ast, cur) { #loop(_) -> cur, _ -> #none }
+}
+
+/// Extracts value expressions from [args] in source order.
+collect_arg_exprs(args: [CallArg]) -> [ExprId] = loop i {
+    initial .out: [ExprId] = [];
+    while i < args.len;
+    v = args[i].value;
+    if v is not #none {
+        out*.push(v);
+    };
+}.out;
+
+/// Pre-registers all local `#function` / `#method` declarations in block statements [stmts].
+///
+/// Mirrors `BodyWalker::pre_register_local_fns` in `crates/zed-check/src/descent/facts_expr.rs`.
+pre_register_local_fns(
+    ast: AstArena,
+    resolved: ResolvedView,
+    stmts: [StmtId],
+    local_fn_defs: Set(int),
+    local_fn_order: [DefId],
+) -> (Set(int), [DefId]) {
+    res = loop i {
+        initial .defs = local_fn_defs;
+        initial .order = local_fn_order;
+        while i < stmts.len;
+        raw_did: DeclId | #none = match arena_stmt(ast, stmts[i]) { #decl(d) -> d, _ -> #none };
+        if raw_did is not #none {
+            did = unwrap_decl_annots_only(ast, raw_did);
+            is_fn = match arena_decl(ast, did) { #function(_) -> true, #method(_) -> true, _ -> false };
+            if is_fn {
+                def_id = rv_decl_def(resolved, did);
+                if def_id is not #none && !defs.contains(def_id.raw) {
+                    defs*.insert(def_id.raw);
+                    order*.push(def_id);
+                };
+            };
+        };
+    };
+    (res.defs, res.order)
+}
+
+/// Strips nested `#annotated` wrappers from [raw_did].
+local unwrap_decl_annots_only(ast: AstArena, raw_did: DeclId) -> DeclId = loop {
+    initial .did = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, did) {
+        #annotated(an) -> {
+            did' = an.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.did;
+
+/// Plans traversal and termination-annotation recording for a local declaration statement [raw_did].
+///
+/// Mirrors `BodyWalker::visit_local_decl` in `crates/zed-check/src/descent/facts_expr.rs`.
+plan_local_decl(ast: AstArena, it: StringInterner, resolved: ResolvedView, raw_did: DeclId) -> LocalDeclStep {
+    (did, has_term, measure_expr) = unwrap_local_decl_annots(ast, it, raw_did);
+    is_fn = match arena_decl(ast, did) { #function(_) -> true, #method(_) -> true, _ -> false };
+    rec_ann = has_term || is_fn;
+    plan: LocalDeclPlan = match arena_decl(ast, did) {
+        #function(f) -> {
+            (pnames, defs) = extract_param_names_and_defaults(f.params);
+            #fnDecl(rv_decl_def(resolved, did), pnames, defs, f.body)
+        },
+        #method(m) -> {
+            (pnames, defs) = extract_param_names_and_defaults(m.params);
+            #fnDecl(rv_decl_def(resolved, did), pnames, defs, m.body)
+        },
+        #bind(b) -> {
+            lm: (ExprId, ExprId) | #none = match measure_expr {
+                #none -> #none,
+                me -> match unwrap_loop_target(ast, b.value) { #none -> #none, le -> (le, me) },
+            };
+            #bindDecl(b.targets, b.value, lm)
+        },
+        #indexedDef(ix) -> #indexedDecl(ix.name, ix.keys, ix.value, ix.boundaries),
+        #expr(e) -> #exprDecl(e),
+        #push(p) -> #exprDecl(p.value),
+        _ -> #emptyDecl,
+    };
+    LocalDeclStep(inner_did: did, record_annotated: rec_ann, plan:)
+}
+
+/// Extracts parameter names and non-none default value expressions from [params].
+local extract_param_names_and_defaults(params: [Param]) -> ([SymId], [ExprId]) {
+    st = loop i {
+        initial .names: [SymId] = [];
+        initial .defs: [ExprId] = [];
+        while i < params.len;
+        p = params[i];
+        names*.push(p.name);
+        d = p.default;
+        if d is not #none {
+            defs*.push(d);
+        };
+    };
+    (st.names, st.defs)
+}
+
+/// Classifies `Stmt::Bind` / `Decl::Bind` targets into single-local binding vs multi-binder shadowing.
+///
+/// Mirrors `BodyWalker::push_bind_targets` in `crates/zed-check/src/descent/facts_expr.rs`.
+plan_bind_targets(targets: [BindTarget], value: ExprId) -> BindTargetPlan {
+    ts = targets;
+    if ts.len == 1 {
+        match ts[0] { #name(sym) -> #bindLocal(sym, value), #wild -> #shadowMany([], value) }
+    } else { #shadowMany(collect_bind_names(ts), value) }
+}
+
+/// Extracts `(binder_names, iter_expr)` entries from `for` comprehension generators [gens].
+///
+/// Mirrors `BodyWalker::visit_for` generator unpacking.
+plan_for_gens(gens: [ForGen]) -> [([SymId], ExprId)] = loop i {
+    initial .out: [([SymId], ExprId)] = [];
+    while i < gens.len;
+    g = gens[i];
+    out*.push((collect_bind_names(g.binders), g.iter));
+}.out;
+
+/// Plans heap-allocation flags, child expressions, lambda params, and loop measures for a leaf or compound
+/// expression [expr].
+///
+/// Mirrors `BodyWalker::visit_leaf_or_compound` and `visit_non_alloc_expr`.
+plan_leaf_or_compound(ast: AstArena, it: StringInterner, expr: Expr) -> ExprTraversePlan = match expr {
+    #array(xs) -> expr_plan_basic(true, xs),
+    #display(d) -> match d {
+        #set(xs) -> expr_plan_basic(true, xs),
+        #map(es) -> expr_plan_basic(true, flatten_map_display(es)),
+        #empty -> expr_plan_basic(false, []),
+    },
+    #record(fs) -> {
+        cs = loop i {
+            initial .acc: [ExprId] = [];
+            while i < fs.len;
+            e = fs[i].value;
+            if e is not #none {
+                acc*.push(e);
+            };
+        }.acc;
+        expr_plan_basic(true, cs)
+    },
+    #with(w) -> {
+        cs = loop i {
+            initial .acc: [ExprId] = [w.base];
+            while i < w.updates.len;
+            acc*.push(w.updates[i].value);
+        }.acc;
+        expr_plan_basic(true, cs)
+    },
+    #stringInterp(si) -> expr_plan_basic(true, collect_interp_holes(si.parts)),
+    #binary(b) -> expr_plan_basic(b.op is #concat, [b.lhs, b.rhs]),
+    other -> plan_non_alloc_expr(ast, it, other),
+};
+
+/// Plans traversal for non-allocating or conditionally allocating expressions.
+local plan_non_alloc_expr(ast: AstArena, it: StringInterner, expr: Expr) -> ExprTraversePlan = match expr {
+    #index(ix) -> expr_plan_basic(false, [ix.receiver, ix.index]),
+    #lambda(lm) -> {
+        (pnames, defs) = extract_param_names_and_defaults(lm.params);
+        ExprTraversePlan(
+            has_heap_alloc: true,
+            children: defs.push(lm.body),
+            lambda_params: pnames,
+            is_lambda: true,
+            loop_measure: #none,
+        )
+    },
+    #string(_) -> expr_plan_basic(true, []),
+    #unary(u) -> expr_plan_basic(false, [u.operand]),
+    #is(x) -> expr_plan_basic(false, [x.expr]),
+    #safeField(sf) -> expr_plan_basic(false, [sf.receiver]),
+    #readFacet(rf) -> expr_plan_basic(false, [rf.receiver]),
+    #without(wo) -> expr_plan_basic(false, [wo.base]),
+    #tuple(xs) -> expr_plan_basic(xs.len > 0, xs),
+    #range(rg) -> {
+        cs: [ExprId] = match rg.end { #none -> [rg.start], e -> [rg.start, e] };
+        expr_plan_basic(true, cs)
+    },
+    #mutMethodCall(mm) -> {
+        mn = interner_resolve(it, mm.method) else #none -> @sentinel "";
+        expr_plan_basic(is_heap_allocating_method_name(mn), [mm.receiver] ++ collect_arg_exprs(mm.args))
+    },
+    #withFacet(wf) -> {
+        fn_m = interner_resolve(it, wf.facet) else #none -> @sentinel "";
+        wf_args = wf.args;
+        lm: (ExprId, ExprId) | #none = if (fn_m == "measure" || fn_m == "decreases") && wf_args.len == 1 {
+            match wf_args[0].value {
+                #none -> #none,
+                me -> match unwrap_loop_target(ast, wf.base) { #none -> #none, le -> (le, me) },
+            }
+        } else { #none };
+        ExprTraversePlan(
+            has_heap_alloc: false,
+            children: [wf.base] ++ collect_arg_exprs(wf_args),
+            lambda_params: [],
+            is_lambda: false,
+            loop_measure: lm,
+        )
+    },
+    #parBool(pb) -> expr_plan_basic(false, pb.operands),
+    #annotated(an) -> {
+        cs = loop i {
+            initial .acc: [ExprId] = [];
+            while i < an.annots.len;
+            acc' = push_all_exprs(acc, collect_arg_exprs(an.annots[i].args));
+        }.acc;
+        expr_plan_basic(false, cs.push(an.expr))
+    },
+    #remap(r) -> expr_plan_basic(false, remap_child_exprs(r)),
+    _ -> expr_plan_basic(false, []),
+};
+
+/// Appends all expression ids in [src] onto [dst] in `O(src.len)` time.
+local push_all_exprs(dst: [ExprId], src: [ExprId]) -> [ExprId] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out*.push(src[i]);
+}.out;
+
+/// Constructs a standard non-lambda [ExprTraversePlan].
+local expr_plan_basic(has_heap_alloc: bool, children: [ExprId]) -> ExprTraversePlan = ExprTraversePlan(
+    has_heap_alloc:,
+    children:,
+    lambda_params: [],
+    is_lambda: false,
+    loop_measure: #none,
+);
+
+/// Flattens `(key, val)` map display entries into `[k0, v0, k1, v1, ...]`.
+local flatten_map_display(es: [(ExprId, ExprId)]) -> [ExprId] = loop i {
+    initial .acc: [ExprId] = [];
+    while i < es.len;
+    (k, v) = es[i];
+    acc' = acc.push(k).push(v);
+}.acc;
+
+/// Extracts hole expressions from string interpolation parts.
+local collect_interp_holes(parts: [StringPart]) -> [ExprId] = loop i {
+    initial .acc: [ExprId] = [];
+    while i < parts.len;
+    acc' = match parts[i] { #hole(e) -> acc.push(e), #literal(_) -> acc };
+}.acc;

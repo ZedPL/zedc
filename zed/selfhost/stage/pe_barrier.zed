@@ -1,0 +1,278 @@
+//! Zero-duplication PE-barrier scheduler (`PeBarrierScheduler`) over `CompileDag`.
+//!
+//! Mirrors: crates/zed-stage/src/pe_barrier.rs 1-to-1 in pure `SyntaxMode::DotAssign`. Enforces
+//! `check_executions[v] <= 1`: `ready_pe_q` strictly preempts ascending-topo-rank `ready_check_q`, dynamic
+//! `Check -> PE` promotion updates outgoing edges in `O(out_deg)`, and waiting `#once` cycles are refused
+//! deterministically with shortest-cycle BFS witnesses.
+
+import ds.id as dsid;
+import ds.wto.{WtoElem};
+import zir.arr.{get_bool, get_int};
+import zir.ir_ops.{ConstVal};
+import stage.dag_cycle.{compute_initial_degrees, propagate_initial_pe_dirty, walk_wto_scc_members};
+import stage.p2_core.arr.{HeapItem, min_heap_pop_item};
+import stage.p2_core.dag_types.{
+    CompileDag,
+    CompileNodeId,
+    CycleWitness,
+    NodeStatus,
+    compile_dag_analyze,
+    compile_dag_compute_iterable_wto,
+    compile_dag_len,
+    node_status_is_ready_check,
+    node_status_is_ready_pe,
+};
+import stage.pe_barrier_ops.{
+    PeBarrierScheduler,
+    pe_drain_poison_queue,
+    pe_get_status,
+    pe_maybe_enqueue,
+    pe_promote_check_to_pe,
+    pe_prune_roots,
+    pe_refuse_waiting_once_cycles,
+    pe_settle_node,
+};
+
+/// Payload for `#pruneArms` in [CheckOutcome].
+struct CheckPruneArms { guard_const: ConstVal | #none, pruned: [CompileNodeId] }
+
+/// Result returned by a checker execution callback for a PE-quiescent checker node.
+type CheckOutcome = #settledDynamic
+    | #settledStatic(ConstVal)
+    | #promoteToPe
+    | #pruneArms(CheckPruneArms)
+    | #poisoned;
+
+/// Payload for `#prunedArms` in [PeOutcome].
+struct PePrunedArms { value: ConstVal, pruned: [CompileNodeId] }
+
+/// Result returned by a partial-evaluation execution callback.
+type PeOutcome = #evaluated(ConstVal) | #residualized | #prunedArms(PePrunedArms) | #poisoned;
+
+/// Instrumented scheduling telemetry proving the Zero-Duplication Invariant (`max_check_executions <= 1`).
+struct ScheduleMetrics {
+    check_executions: [int],
+    pe_executions: [int],
+    pruned_nodes: int,
+    poisoned_nodes: int,
+    refused_cycles: [CycleWitness],
+    max_check_executions: int,
+}
+
+/// Creates a length-[n] ``NodeStatus`` vector filled with `#pending`.
+local fill_pending(n: int) -> [NodeStatus] = loop _i {
+    initial .out: [NodeStatus] = [];
+    while _i < n;
+    out' = out.push(#pending);
+}.out;
+
+/// Initializes a `PeBarrierScheduler` over [dag] in `O((V + E) log V)` time.
+///
+/// Mirrors `PeBarrierScheduler::new`.
+pe_barrier_scheduler_new(dag: CompileDag) -> PeBarrierScheduler {
+    n = compile_dag_len(dag);
+    analysis = compile_dag_analyze(dag);
+    (unresolved_deps, is_pe_node) = compute_initial_degrees(dag, analysis);
+    (pe_dirty_preds, contam_propagated) = propagate_initial_pe_dirty(dag, analysis, is_pe_node);
+    scc_count = analysis.iterable_sccs.len;
+    s0 = PeBarrierScheduler(
+        analysis:,
+        status: fill_pending(n),
+        unresolved_deps:,
+        is_pe_node:,
+        pe_dirty_preds:,
+        pruned_in_preds: dsid.fill_ints(n, 0),
+        poison_pending: dsid.fill_bools(n, false),
+        contam_propagated:,
+        scc_solved: dsid.fill_bools(scc_count, false),
+        ready_pe_q: [],
+        ready_check_q: [],
+        check_executions: dsid.fill_ints(n, 0),
+        pe_executions: dsid.fill_ints(n, 0),
+        refused_cycles: [],
+    );
+    loop i {
+        initial .cur = s0;
+        while i < n;
+        cur' = pe_maybe_enqueue(cur, CompileNodeId(raw: i));
+    }.cur
+}
+
+/// Returns the lifecycle `NodeStatus` of [id], or `#none` when out of bounds.
+pe_barrier_status(sched: PeBarrierScheduler, id: CompileNodeId) -> NodeStatus | #none = if id.raw >= 0
+    && id.raw < sched.status.len { sched.status[id.raw] } else { #none };
+
+/// Returns the settled `ConstVal` if [id] finished in `#finalStatic`.
+pe_barrier_const_value(sched: PeBarrierScheduler, id: CompileNodeId) -> ConstVal | #none {
+    match pe_barrier_status(sched, id) { #finalStatic(v) -> v, _ -> #none }
+}
+
+/// Collects final [ScheduleMetrics] from [sched].
+pe_barrier_collect_metrics(sched: PeBarrierScheduler) -> ScheduleMetrics {
+    counts = loop i {
+        initial .pruned = 0;
+        initial .poisoned = 0;
+        initial .max_chk = 0;
+        while i < sched.status.len;
+        (pruned', poisoned') = match sched.status[i] {
+            #pruned -> (pruned + 1, poisoned),
+            #poisoned -> (pruned, poisoned + 1),
+            _ -> (pruned, poisoned),
+        };
+        c = get_int(sched.check_executions, i, 0);
+        if c > max_chk {
+            max_chk' = c;
+        };
+    };
+    ScheduleMetrics(
+        check_executions: sched.check_executions,
+        pe_executions: sched.pe_executions,
+        pruned_nodes: counts.pruned,
+        poisoned_nodes: counts.poisoned,
+        refused_cycles: sched.refused_cycles,
+        max_check_executions: counts.max_chk,
+    )
+}
+
+/// Executes one popped PE frontier item [item].
+local step_pe_item(
+    s1: PeBarrierScheduler,
+    dag: CompileDag,
+    item: HeapItem,
+    on_pe: (CompileDag, CompileNodeId) -> PeOutcome,
+) -> PeBarrierScheduler {
+    id = CompileNodeId(raw: item.node);
+    is_ready = node_status_is_ready_pe(pe_get_status(s1.status, id.raw));
+    if !is_ready { s1 } else {
+        next_pe = get_int(s1.pe_executions, id.raw, 0) + 1;
+        s2 = s1 with { pe_executions = dsid.set_int(s1.pe_executions, id.raw, next_pe) };
+        match on_pe(dag, id) {
+            #evaluated(v) -> pe_settle_node(s2, dag, id, #finalStatic(v)),
+            #residualized -> pe_settle_node(s2, dag, id, #residualized),
+            #prunedArms(pa) -> {
+                s3 = pe_prune_roots(s2, dag, pa.pruned);
+                pe_settle_node(s3, dag, id, #finalStatic(pa.value))
+            },
+            #poisoned -> pe_drain_poison_queue(s2, dag, [id]),
+        }
+    }
+}
+
+/// Executes one popped PE-clean check frontier item [item] (single node or iterable SCC).
+local step_check_item(
+    s1: PeBarrierScheduler,
+    dag: CompileDag,
+    item: HeapItem,
+    on_check: (CompileDag, CompileNodeId) -> CheckOutcome,
+    on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> PeBarrierScheduler {
+    id = CompileNodeId(raw: item.node);
+    is_ready = node_status_is_ready_check(pe_get_status(s1.status, id.raw));
+    if !is_ready { s1 } else {
+        scc_idx = get_int(s1.analysis.node_iterable_scc, id.raw, -1);
+        if scc_idx >= 0 {
+            if get_bool(s1.scc_solved, scc_idx, true) { s1 } else {
+                match s1.analysis.iterable_sccs[scc_idx] {
+                    #outOfBounds -> s1,
+                    ms -> {
+                        ce0 = s1.check_executions;
+                        s1_e = s1 with { check_executions = [] };
+                        chk1 = loop k {
+                            initial .ce = ce0;
+                            while k < ms.len;
+                            ce' = match ms[k] { m -> dsid.set_int(ce, m.raw, get_int(ce, m.raw, 0) + 1) };
+                        }.ce;
+                        s2 = s1_e with {
+                            scc_solved = dsid.set_bool(s1_e.scc_solved, scc_idx, true),
+                            check_executions = chk1,
+                        };
+                        wto = compile_dag_compute_iterable_wto(dag, ms);
+                        ok = on_scc(dag, ms, wto);
+                        loop k {
+                            initial .sc = s2;
+                            while k < ms.len;
+                            sc' = match ms[k] {
+                                m -> if ok then pe_settle_node(
+                                    sc,
+                                    dag,
+                                    m,
+                                    #finalDynamic,
+                                ) else pe_drain_poison_queue(sc, dag, [m]),
+                            };
+                        }.sc
+                    },
+                }
+            }
+        } else {
+            next_ck = get_int(s1.check_executions, id.raw, 0) + 1;
+            s2 = s1 with { check_executions = dsid.set_int(s1.check_executions, id.raw, next_ck) };
+            match on_check(dag, id) {
+                #settledDynamic -> pe_settle_node(s2, dag, id, #finalDynamic),
+                #settledStatic(v) -> pe_settle_node(s2, dag, id, #finalStatic(v)),
+                #promoteToPe -> pe_promote_check_to_pe(s2, dag, id),
+                #pruneArms(pa) -> {
+                    s3 = pe_prune_roots(s2, dag, pa.pruned);
+                    st_next = match pa.guard_const { #none -> #finalDynamic, v -> #finalStatic(v) };
+                    pe_settle_node(s3, dag, id, st_next)
+                },
+                #poisoned -> pe_drain_poison_queue(s2, dag, [id]),
+            }
+        }
+    }
+}
+
+/// Re-exports `walk_wto_scc_members` matching `crates/zed-stage/src/pe_barrier.rs::walk_wto_scc_members`.
+pe_barrier_walk_wto_scc_members(members: [CompileNodeId], wto: [WtoElem]) -> [(CompileNodeId, bool)]
+    | #none = walk_wto_scc_members(members, wto);
+
+/// Default `DagExecutor::solve_iterable_scc` implementation walking [wto] in exact Bourdoncle order.
+default_solve_iterable_scc(
+    dag: CompileDag,
+    members: [CompileNodeId],
+    wto: [WtoElem],
+    on_check: (CompileDag, CompileNodeId) -> CheckOutcome,
+) -> bool {
+    match walk_wto_scc_members(members, wto) {
+        #none -> false,
+        ordered -> loop i {
+            initial .ok = true;
+            while i < ordered.len && ok;
+            ok' = match ordered[i] { (node, _) -> match on_check(dag, node) { #poisoned -> false, _ -> ok } };
+        }.ok,
+    }
+}
+
+/// Executes [sched0] to full quiescence using pure callback hooks `(on_check, on_pe, on_scc)`.
+///
+/// Mirrors `PeBarrierScheduler::run`.
+pe_barrier_run(
+    sched0: PeBarrierScheduler,
+    dag: CompileDag,
+    on_check: (CompileDag, CompileNodeId) -> CheckOutcome,
+    on_pe: (CompileDag, CompileNodeId) -> PeOutcome,
+    on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> (PeBarrierScheduler, ScheduleMetrics) {
+    fin = loop {
+        initial .s = sched0;
+        initial done = false;
+        while !done;
+        (pe_q1, pe_top) = min_heap_pop_item(s.ready_pe_q);
+        (s', done') = match pe_top {
+            #none -> {
+                (chk_q1, chk_top) = min_heap_pop_item(s.ready_check_q);
+                match chk_top {
+                    #none -> {
+                        (s_ref, prog) = pe_refuse_waiting_once_cycles(s, dag);
+                        (s_ref, !prog)
+                    },
+                    item -> (
+                        step_check_item(s with { ready_check_q = chk_q1 }, dag, item, on_check, on_scc),
+                        done,
+                    ),
+                }
+            },
+            item -> (step_pe_item(s with { ready_pe_q = pe_q1 }, dag, item, on_pe), done),
+        };
+    }.s;
+    (fin, pe_barrier_collect_metrics(fin))
+}

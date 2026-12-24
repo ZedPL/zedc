@@ -1,0 +1,245 @@
+//! Projected-stream counted consumer matcher for Law M2a/M2b/M3b/M3c (`Phase UMP-4`).
+//!
+//! Factored out of `hoist_set` so `hoist_set` stays well under `500` LOC while providing full
+//! single-accumulator counted stream matching and `RegionSlicePlan` construction over projected
+//! `MapKeys`/`MapValues`/`SeqOrderedValues` arrays.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_set.rs
+
+import opt.cross_fn_fuse.hoist_map_shell.{
+    build_val_set,
+    collect_body_elem_reads,
+    match_keys_gamma_shell,
+    resolve_branch_val,
+    tail_vals,
+};
+import opt.cross_fn_fuse.hoist_range.{equal_init_vals};
+import opt.cross_fn_fuse.hoist_slice.{build_region_slice_plan};
+import opt.cross_fn_fuse.map_key_injective.{value_available_before};
+import opt.cross_fn_fuse.types.{
+    CollBuilderProducer,
+    RegionSlicePlan,
+    SliceCtx,
+    find_int_pos,
+    sanitize_cloned_fact,
+    val_used_in_subtree,
+};
+import opt.cross_fn_fuse_ir.ir_util.{
+    collect_subtree_regions,
+    get_region_at,
+    node_ins,
+    node_outs,
+    use_count_of,
+};
+import opt.cross_fn_fuse_ir.simplify.{const_int_of};
+import opt.cross_fn_fuse_ir.types.{ConsumerAccSlot, CountedStreamConsumer, NO_IDX};
+import zir.ir.{Region, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Result of classifying non-accumulator slots for a projected stream consumer.
+local struct StreamSlotScan { aliases: int ->? bool, inv_params: [ValueId], inv_inits: [ValueId], ok: bool }
+
+/// Matches a single-accumulator counted stream consumer over [proj_v] and builds its `RegionSlicePlan`.
+match_projected_stream_consumer(
+    m: ZirModule,
+    regions: [RegionId],
+    uses: int ->? int,
+    prod: CollBuilderProducer,
+    proj_nid: NodeId,
+    proj_v: ValueId,
+    gamma_nid: NodeId,
+    pure_funcs: [bool],
+) -> #none | #some((CountedStreamConsumer, RegionSlicePlan)) {
+    match match_keys_gamma_shell(m, regions, prod, proj_nid, gamma_nid, pure_funcs) {
+        #none -> #none,
+        #some((_, pre_len_nid, pre_cmp_nid, br_z, br_r, cons_theta, cons_body)) -> {
+            g_ins = node_ins(m, gamma_nid);
+            g_outs = node_outs(m, gamma_nid);
+            g_fwd = tail_vals(g_ins);
+            zreg = get_region_at(m, br_z);
+            rreg = get_region_at(m, br_r);
+            breg = get_region_at(m, cons_body);
+            t_ins = node_ins(m, cons_theta);
+            t_outs = node_outs(m, cons_theta);
+            iv_zero = t_ins.len >= 2
+                && match const_int_of(m, resolve_branch_val(rreg, g_fwd, t_ins[0])) {
+                    #some(0) -> true,
+                    _ -> false,
+                };
+            if iv_zero && breg.params.len > 0 {
+                match find_stream_acc_slot(m, uses, prod, g_fwd, g_outs, zreg, rreg, t_ins, t_outs) {
+                    #none -> #none,
+                    #some((acc_out, acc_init, acc_t_slot)) -> build_projected_stream_plan(
+                        m,
+                        proj_v,
+                        pre_len_nid,
+                        pre_cmp_nid,
+                        gamma_nid,
+                        cons_theta,
+                        cons_body,
+                        rreg,
+                        breg,
+                        g_fwd,
+                        t_ins,
+                        acc_out,
+                        acc_init,
+                        acc_t_slot,
+                    ),
+                }
+            } else { #none }
+        },
+    }
+}
+
+/// Finds the unique live accumulator slot in a projected stream `#gamma` consumer.
+local find_stream_acc_slot(
+    m: ZirModule,
+    uses: int ->? int,
+    prod: CollBuilderProducer,
+    g_fwd: [ValueId],
+    g_outs: [ValueId],
+    zreg: Region,
+    rreg: Region,
+    t_ins: [ValueId],
+    t_outs: [ValueId],
+) -> #none | #some((ValueId, ValueId, int)) {
+    st = loop g_slot {
+        initial .found: #none | #some((ValueId, ValueId, int)) = #none;
+        initial .ok = true;
+        while g_slot < g_outs.len && ok;
+        g_out = g_outs[g_slot];
+        if use_count_of(uses, g_out) > 0 {
+            already = match found { #some(_) -> true, #none -> false };
+            if already || g_slot >= zreg.results.len || g_slot >= rreg.results.len {
+                ok' = false;
+            } else {
+                init_z = resolve_branch_val(zreg, g_fwd, zreg.results[g_slot]);
+                t_slot = find_int_pos(t_outs, rreg.results[g_slot]);
+                if t_slot <= 0
+                    || t_slot >= t_ins.len
+                    || !value_available_before(m, prod.region, init_z, prod.outer_node)
+                    || !equal_init_vals(m, init_z, resolve_branch_val(rreg, g_fwd, t_ins[t_slot])) {
+                    ok' = false;
+                } else {
+                    found' = #some((g_out, init_z, t_slot));
+                };
+            };
+        };
+    };
+    if st.ok { st.found } else { #none }
+}
+
+/// Collects [proj_v] aliases and loop-invariant `(param, init)` pairs across non-accumulator `#theta` slots.
+local collect_stream_invariants(
+    m: ZirModule,
+    cons_body: RegionId,
+    rreg: Region,
+    breg: Region,
+    g_fwd: [ValueId],
+    t_ins: [ValueId],
+    acc_slot: int,
+    proj_v: ValueId,
+) -> StreamSlotScan {
+    a0: int ->? bool = Map();
+    st = loop i {
+        initial .s = 1;
+        initial .aliases = a0.set(proj_v, true);
+        initial .inv_params: [ValueId] = [];
+        initial .inv_inits: [ValueId] = [];
+        initial .ok = true;
+        while s < t_ins.len && ok;
+        if s != acc_slot {
+            if s < breg.params.len {
+                ov = resolve_branch_val(rreg, g_fwd, t_ins[s]);
+                bp = breg.params[s];
+                pass_through = 1 + s < breg.results.len && breg.results[1 + s] == bp;
+                if !pass_through {
+                    if val_used_in_subtree(m, cons_body, bp) {
+                        ok' = false;
+                    };
+                } else if ov == proj_v {
+                    aliases' = aliases.set(bp, true);
+                } else {
+                    inv_params' = inv_params.push(bp);
+                    inv_inits' = inv_inits.push(ov);
+                };
+            } else {
+                ok' = false;
+            };
+        };
+        s' = s + 1;
+    };
+    StreamSlotScan(aliases: st.aliases, inv_params: st.inv_params, inv_inits: st.inv_inits, ok: st.ok)
+}
+
+/// Builds the `CountedStreamConsumer` and `RegionSlicePlan` for a validated stream accumulator slot.
+local build_projected_stream_plan(
+    m: ZirModule,
+    proj_v: ValueId,
+    pre_len_nid: NodeId,
+    pre_cmp_nid: NodeId,
+    gamma_nid: NodeId,
+    cons_theta: NodeId,
+    cons_body: RegionId,
+    rreg: Region,
+    breg: Region,
+    g_fwd: [ValueId],
+    t_ins: [ValueId],
+    acc_out: ValueId,
+    acc_init: ValueId,
+    acc_t_slot: int,
+) -> #none | #some((CountedStreamConsumer, RegionSlicePlan)) {
+    if acc_t_slot >= 0
+        && acc_t_slot < breg.params.len
+        && 1 + acc_t_slot < breg.results.len
+        && breg.params.len > 0 {
+        acc_param = breg.params[acc_t_slot];
+        acc_next = breg.results[1 + acc_t_slot];
+        acc_fact = sanitize_cloned_fact(m, acc_param);
+        p_st = collect_stream_invariants(m, cons_body, rreg, breg, g_fwd, t_ins, acc_t_slot, proj_v);
+        if !p_st.ok { #none } else {
+            match collect_body_elem_reads(m, cons_body, proj_v, breg.params[0], p_st.aliases) {
+                #none -> #none,
+                #some((elem_vals, _)) -> if elem_vals.len == 0 { #none } else {
+                    ctx = SliceCtx(
+                        elem_vals:,
+                        j_param: breg.params[0],
+                        disallowed: p_st.aliases,
+                        cons_subtree: build_val_set(collect_subtree_regions(m, cons_body)),
+                        dead_guard_r0: NO_IDX,
+                        dead_guard_r1: NO_IDX,
+                    );
+                    match build_region_slice_plan(m, cons_body, [acc_next], ctx, 0, false, [], []) {
+                        #none -> #none,
+                        #some((plan, uses_idx, _, _)) -> {
+                            slot = ConsumerAccSlot(
+                                init_val: acc_init,
+                                body_param: acc_param,
+                                body_next: acc_next,
+                                caller_out: acc_out,
+                                fact: acc_fact,
+                            );
+                            cons = CountedStreamConsumer(
+                                outer_node: gamma_nid,
+                                has_guard: true,
+                                guard_gamma: gamma_nid,
+                                pre_len_node: pre_len_nid,
+                                pre_cmp_node: pre_cmp_nid,
+                                cons_theta:,
+                                cons_body:,
+                                j_param: breg.params[0],
+                                uses_idx:,
+                                elem_vals:,
+                                inv_params: p_st.inv_params,
+                                inv_inits: p_st.inv_inits,
+                                acc_slots: [slot],
+                                skip_nodes: [],
+                            );
+                            #some((cons, plan))
+                        },
+                    }
+                },
+            }
+        }
+    } else { #none }
+}

@@ -1,0 +1,375 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_map` single-consumer point queries and stats.
+//!
+//! Exercises `try_hoist_map_producer` across `MapContains`, bare `MapGet`, `#elseHandle(MapGet)` (outer query
+//! and hoisted body-local `#constVal` query), `#elseHandle(ParFold)` fallback, `MapLen`, escape and
+//! consumer-count rejections, and `record_map_hoist_stats`.
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.{cross_fn_fuse_empty_stats};
+import opt.cross_fn_fuse.emit_util.{alloc_value, emit_binop_in, emit_const_in, set_region_at};
+import opt.cross_fn_fuse.hoist_map.{record_map_hoist_stats, try_hoist_map_producer};
+import opt.cross_fn_fuse.types.{empty_map_hoist_stats, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    compute_subtree_uses,
+    get_region_at,
+};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, NodeKind, id_span_empty, id_span_new};
+import zir.par_fold_flags.{
+    ParFoldFlags,
+    par_fold_carrier_auto,
+    par_fold_flags_encode,
+    par_fold_op_add,
+    par_fold_policy_canonical_tree,
+};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends a raw `Node` with `ins` and `out_tys` to `m` and attaches it to `rid`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Allocates a `#regionParam` value in `rid` and appends it to `reg.params`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Returns index `0` of `vs`, or `NO_IDX`.
+local first_out(vs: [ValueId]) -> ValueId = get_int(vs, 0, NO_IDX);
+
+/// Builds a bare injective Map producer (`MapMake` + `#theta` with `iv' = iv + 1`, `MapSet(m, iv, iv)`).
+local make_map_producer(with_remove: bool) -> (ZirModule, RegionId, NodeId, ValueId, ValueId) {
+    map_ty: ZirType = #map(#int, #int);
+    (m0, r_fn) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, cond) = push_param(m0, r_fn, #bool);
+    (m2, iv_init) = push_param(m1, r_fn, #int);
+    (m3, q_val) = push_param(m2, r_fn, #int);
+    (m4, _, mm_vs) = push_node(m3, r_fn, #prim(#mapMake), [], [map_ty]);
+    mm_v = first_out(mm_vs);
+    (m5, r_tb) = push_reg(m4, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m6, p_iv) = push_param(m5, r_tb, #int);
+    (m7, p_m) = push_param(m6, r_tb, map_ty);
+    (m8, n_c1, v_c1) = emit_const_in(m7, r_tb, #int(1), #int);
+    (m9, n_add, iv_next) = emit_binop_in(m8, r_tb, #add, p_iv, v_c1, #int);
+    m10 = set_region_at(m9, r_tb, get_region_at(m9, r_tb) with { nodes = [n_c1, n_add] });
+    (m11, _, ms_vs) = push_node(m10, r_tb, #prim(#mapSet), [p_m, p_iv, p_iv], [map_ty]);
+    (m12, out_m) = if with_remove {
+        (mr, _, mr_vs) = push_node(m11, r_tb, #prim(#mapRemove), [first_out(ms_vs), p_iv], [map_ty]);
+        (mr, first_out(mr_vs))
+    } else { (m11, first_out(ms_vs)) };
+    m13 = set_region_at(m12, r_tb, get_region_at(m12, r_tb) with { results = [cond, iv_next, out_m] });
+    (m14, n_th, th_vs) = push_node(m13, r_fn, #theta(r_tb), [iv_init, mm_v], [#int, map_ty]);
+    (m14, r_fn, n_th, get_int(th_vs, 1, NO_IDX), q_val)
+}
+
+/// Runs `try_hoist_map_producer` on `m` computing subtree regions and use counts automatically.
+local run_hoist(
+    m: ZirModule,
+    r_fn: RegionId,
+    n_th: NodeId,
+    nf: #none | #some(SymId),
+    emp: #none | #some(SymId),
+) -> (ZirModule, #none | #some(#pointQuery | #injectiveStream | #idempotentFold | #pipeline)) {
+    regs = collect_subtree_regions(m, r_fn);
+    uses = compute_subtree_uses(m, regs);
+    try_hoist_map_producer(m, r_fn, regs, uses, r_fn, n_th, [], nf, emp)
+}
+
+/// Tests `MapContains`, bare `MapGet`, `MapLen`, escape, consumer-count, and unknown-op dispatches.
+test_hoist_map_contains_bare_get_and_len() -> bool {
+    nf = SymId(raw: 11);
+    (m0, r_fn, n_th, mid_v, q_val) = make_map_producer(false);
+    (m0_rem, r_fn_r, n_th_r, mid_r, _) = make_map_producer(true);
+
+    // 1) Non-producer node, escaping mid_val, 0 consumers, 3 consumers, unknown consumer.
+    m_esc = set_region_at(m0, r_fn, get_region_at(m0, r_fn) with { results = [mid_v] });
+    (m_3c1, _, _) = push_node(m0, r_fn, #prim(#mapLen), [mid_v], [#int]);
+    (m_3c2, _, _) = push_node(m_3c1, r_fn, #prim(#mapLen), [mid_v], [#int]);
+    (m_3c3, _, _) = push_node(m_3c2, r_fn, #prim(#mapLen), [mid_v], [#int]);
+    (m_unk, _, _) = push_node(m0, r_fn, #prim(#add), [mid_v, q_val], [#int]);
+    (_, r_nonp) = run_hoist(m0, r_fn, 0, #some(nf), #none);
+    (_, r_esc) = run_hoist(m_esc, r_fn, n_th, #some(nf), #none);
+    (_, r_0c) = run_hoist(m0, r_fn, n_th, #some(nf), #none);
+    (_, r_3c) = run_hoist(m_3c3, r_fn, n_th, #some(nf), #none);
+    (_, r_unk) = run_hoist(m_unk, r_fn, n_th, #some(nf), #none);
+
+    // 2) MapContains success and failure (query defined after producer).
+    (mc_ok0, _, mc_vs) = push_node(m0, r_fn, #prim(#mapContains), [mid_v, q_val], [#bool]);
+    mc_ok1 = set_region_at(mc_ok0, r_fn, get_region_at(mc_ok0, r_fn) with { results = [first_out(mc_vs)] });
+    (mc_f, res_c_ok) = run_hoist(mc_ok1, r_fn, n_th, #some(nf), #none);
+    (mc_bad0, _, late_vs) = push_node(m0, r_fn, #prim(#add), [q_val, q_val], [#int]);
+    (mc_bad1, _, _) = push_node(mc_bad0, r_fn, #prim(#mapContains), [mid_v, first_out(late_vs)], [#bool]);
+    (_, res_c_bad) = run_hoist(mc_bad1, r_fn, n_th, #some(nf), #none);
+
+    // 3) Bare MapGet: success, not_found_sym=#none, bad ins/outs, late query, unsupported #str value type.
+    (mg_ok0, _, mg_vs) = push_node(m0, r_fn, #prim(#mapGet), [mid_v, q_val], [#int]);
+    mg_ok1 = set_region_at(mg_ok0, r_fn, get_region_at(mg_ok0, r_fn) with { results = [first_out(mg_vs)] });
+    (mg_f, res_mg_ok) = run_hoist(mg_ok1, r_fn, n_th, #some(nf), #none);
+    (_, res_mg_nonf) = run_hoist(mg_ok1, r_fn, n_th, #none, #none);
+    (mg_b1, _, _) = push_node(m0, r_fn, #prim(#mapGet), [mid_v], [#int]);
+    (mg_b2, _, _) = push_node(m0, r_fn, #prim(#mapGet), [mid_v, q_val], []);
+    (mg_b3a, _, late2_vs) = push_node(m0, r_fn, #prim(#add), [q_val, q_val], [#int]);
+    (mg_b3b, _, _) = push_node(mg_b3a, r_fn, #prim(#mapGet), [mid_v, first_out(late2_vs)], [#int]);
+    (mg_b4, _, _) = push_node(m0, r_fn, #prim(#mapGet), [mid_v, q_val], [#str]);
+    (_, res_mg_b1) = run_hoist(mg_b1, r_fn, n_th, #some(nf), #none);
+    (_, res_mg_b2) = run_hoist(mg_b2, r_fn, n_th, #some(nf), #none);
+    (_, res_mg_b3) = run_hoist(mg_b3b, r_fn, n_th, #some(nf), #none);
+    (_, res_mg_b4) = run_hoist(mg_b4, r_fn, n_th, #some(nf), #none);
+
+    // 4) MapLen: success on injective no-remove producer, failure on producer with remove.
+    (ml_ok0, _, ml_vs) = push_node(m0, r_fn, #prim(#mapLen), [mid_v], [#int]);
+    ml_ok1 = set_region_at(ml_ok0, r_fn, get_region_at(ml_ok0, r_fn) with { results = [first_out(ml_vs)] });
+    (ml_f, res_ml_ok) = run_hoist(ml_ok1, r_fn, n_th, #some(nf), #none);
+    (ml_bad, _, _) = push_node(m0_rem, r_fn_r, #prim(#mapLen), [mid_r], [#int]);
+    (_, res_ml_bad) = run_hoist(ml_bad, r_fn_r, n_th_r, #some(nf), #none);
+
+    r_nonp is #none
+        && r_esc is #none
+        && r_0c is #none
+        && r_3c is #none
+        && r_unk is #none
+        && res_c_ok is #some(#pointQuery)
+        && get_int(get_region_at(mc_f, r_fn).results, 0, NO_IDX) != first_out(mc_vs)
+        && res_c_bad is #none
+        && res_mg_ok is #some(#pointQuery)
+        && get_int(get_region_at(mg_f, r_fn).results, 0, NO_IDX) != first_out(mg_vs)
+        && res_mg_nonf is #none
+        && res_mg_b1 is #none
+        && res_mg_b2 is #none
+        && res_mg_b3 is #none
+        && res_mg_b4 is #none
+        && res_ml_ok is #some(#injectiveStream)
+        && get_int(get_region_at(ml_f, r_fn).results, 0, NO_IDX) != first_out(ml_vs)
+        && res_ml_bad is #none
+}
+
+/// Tests `#elseHandle(MapGet)` (outer query, body-local `#constVal` query hoisting, all rejection paths) and
+/// `#elseHandle(ParFold)` fallback, plus `record_map_hoist_stats`.
+test_hoist_map_else_get_parfold_and_stats() -> bool {
+    nf = SymId(raw: 11);
+    emp = SymId(raw: 22);
+    (m0, r_fn, n_th, mid_v, q_val) = make_map_producer(false);
+    (m1, r_h_ok) = push_reg(m0, Region(kind: #elseHandler, params: [], nodes: [], results: [q_val]));
+    (m2, r_h_emp) = push_reg(m1, Region(kind: #elseHandler, params: [], nodes: [], results: []));
+    m3 = m2 with {
+        else_arm_pool = [
+            ElseArm(atom: nf, handler: r_h_ok),
+            ElseArm(atom: nf, handler: r_h_emp),
+            ElseArm(atom: emp, handler: r_h_ok),
+        ],
+    };
+    arm_nf = id_span_new(0, 1);
+    arm_nf_emph = id_span_new(1, 1);
+    arm_emp = id_span_new(2, 1);
+    arm_two = id_span_new(0, 2);
+    arm_oob = id_span_new(9, 1);
+
+    // 1) Valid #elseHandle(MapGet) with outer-available query q_val.
+    (mo0, eb_out) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mo1, _, g_out_vs) = push_node(mo0, eb_out, #prim(#mapGet), [mid_v, q_val], [#int]);
+    mo2 = set_region_at(mo1, eb_out, get_region_at(mo1, eb_out) with { results = [first_out(g_out_vs)] });
+    (mo3, _, eh_out_vs) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_nf, #none), [], [#int]);
+    mo4 = set_region_at(mo3, r_fn, get_region_at(mo3, r_fn) with { results = [first_out(eh_out_vs)] });
+    (mo_f, res_out) = run_hoist(mo4, r_fn, n_th, #some(nf), #some(emp));
+
+    // 2) Valid #elseHandle(MapGet) with body-local #constVal query (hoisted into prod.region).
+    (mc0, eb_c) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mc1, n_qc, qc_v) = emit_const_in(mc0, eb_c, #int(7), #int);
+    mc2 = set_region_at(mc1, eb_c, get_region_at(mc1, eb_c) with { nodes = [n_qc] });
+    (mc3, _, gc_vs) = push_node(mc2, eb_c, #prim(#mapGet), [mid_v, qc_v], [#int]);
+    mc4 = set_region_at(mc3, eb_c, get_region_at(mc3, eb_c) with { results = [first_out(gc_vs)] });
+    (mc5, _, eh_c_vs) = push_node(mc4, r_fn, #elseHandle(eb_c, arm_nf, #none), [], [#int]);
+    mc6 = set_region_at(mc5, r_fn, get_region_at(mc5, r_fn) with { results = [first_out(eh_c_vs)] });
+    (mc_f, res_const) = run_hoist(mc6, r_fn, n_th, #some(nf), #some(emp));
+
+    // 3) #elseHandle(ParFold) fallback when not_found_sym is #none or atom is #empty.
+    flags_add = par_fold_flags_encode(
+        ParFoldFlags(
+            op: par_fold_op_add(),
+            policy: par_fold_policy_canonical_tree(),
+            carrier: par_fold_carrier_auto(),
+            empty_returns_atom: true,
+        ),
+    );
+    (mp0, eb_pf) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mp1, n_fl, fl_v) = emit_const_in(mp0, eb_pf, #int(flags_add), #int);
+    mp2 = set_region_at(mp1, eb_pf, get_region_at(mp1, eb_pf) with { nodes = [n_fl] });
+    (mp3, _, pf_vs) = push_node(mp2, eb_pf, #prim(#parFold), [mid_v, fl_v], [#int]);
+    mp4 = set_region_at(mp3, eb_pf, get_region_at(mp3, eb_pf) with { results = [first_out(pf_vs)] });
+    (mp5, _, eh_pf_vs) = push_node(mp4, r_fn, #elseHandle(eb_pf, arm_emp, #none), [], [#int]);
+    mp6 = set_region_at(mp5, r_fn, get_region_at(mp5, r_fn) with { results = [first_out(eh_pf_vs)] });
+    (_, res_pf1) = run_hoist(mp6, r_fn, n_th, #none, #some(emp));
+    (_, res_pf2) = run_hoist(mp6, r_fn, n_th, #some(nf), #some(emp));
+
+    // 4) #elseHandle(MapGet) rejections (all reference mid_v without escaping so they reach
+    //    try_fuse_else_map_get): non-empty else ins, OOB body (<0 and >=len), bad arms (oob & 2 arms), empty
+    //    body results, 0 else outs, regionParam result, non-mapGet inner node, extra non-const body node, bad
+    //    gins arity, bad const cid (<0 and >=len), non-const body-local query, regionParam body-local query,
+    //    #str val_fact zero fail, empty handler.
+    (mb1, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_nf, #none), [q_val], [#int]);
+    (mb2, _, _) = push_node(m3, r_fn, #elseHandle(99, arm_nf, #none), [mid_v], [#int]);
+    (mb2b, _, _) = push_node(m3, r_fn, #elseHandle(-1, arm_nf, #none), [mid_v], [#int]);
+    (mb3, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_oob, #none), [], [#int]);
+    (mb4, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_two, #none), [], [#int]);
+    (mb5a, eb_nores) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb5b, _, _) = push_node(mb5a, eb_nores, #prim(#mapLen), [mid_v], [#int]);
+    (mb5, _, _) = push_node(mb5b, r_fn, #elseHandle(eb_nores, arm_nf, #none), [], [#int]);
+    (mb5c, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_nf, #none), [], []);
+    (mb6, eb_rp) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: [q_val]));
+    (mb6a, _, _) = push_node(mb6, eb_rp, #prim(#mapLen), [mid_v], [#int]);
+    (mb6b, _, _) = push_node(mb6a, r_fn, #elseHandle(eb_rp, arm_nf, #none), [], [#int]);
+    (mb7, eb_nonmg) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb7b, _, nmg_vs) = push_node(mb7, eb_nonmg, #prim(#mapLen), [mid_v], [#int]);
+    mb7c = set_region_at(
+        mb7b,
+        eb_nonmg,
+        get_region_at(mb7b, eb_nonmg) with { results = [first_out(nmg_vs)] },
+    );
+    (mb7d, _, _) = push_node(mb7c, r_fn, #elseHandle(eb_nonmg, arm_nf, #none), [], [#int]);
+    (mb8, _, _) = push_node(mo2, eb_out, #prim(#add), [q_val, q_val], [#int]);
+    (mb8b, _, _) = push_node(mb8, r_fn, #elseHandle(eb_out, arm_nf, #none), [], [#int]);
+    (mb8c0, eb_g1) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb8c1, _, g1_vs) = push_node(mb8c0, eb_g1, #prim(#mapGet), [mid_v], [#int]);
+    mb8c2 = set_region_at(mb8c1, eb_g1, get_region_at(mb8c1, eb_g1) with { results = [first_out(g1_vs)] });
+    (mb8c, _, _) = push_node(mb8c2, r_fn, #elseHandle(eb_g1, arm_nf, #none), [], [#int]);
+    // Bad const cid (>= len and < 0) inside body-local query.
+    (mb9, eb_bcid) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb9b, _, bcid_vs) = push_node(mb9, eb_bcid, #constVal(99), [], [#int]);
+    (mb9c, _, bmg_vs) = push_node(mb9b, eb_bcid, #prim(#mapGet), [mid_v, first_out(bcid_vs)], [#int]);
+    mb9d = set_region_at(mb9c, eb_bcid, get_region_at(mb9c, eb_bcid) with { results = [first_out(bmg_vs)] });
+    (mb9e, _, _) = push_node(mb9d, r_fn, #elseHandle(eb_bcid, arm_nf, #none), [], [#int]);
+    (mb9f0, eb_ncid) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb9f1, _, ncid_vs) = push_node(mb9f0, eb_ncid, #constVal(-1), [], [#int]);
+    (mb9f2, _, nmg2_vs) = push_node(mb9f1, eb_ncid, #prim(#mapGet), [mid_v, first_out(ncid_vs)], [#int]);
+    mb9f3 = set_region_at(
+        mb9f2,
+        eb_ncid,
+        get_region_at(mb9f2, eb_ncid) with { results = [first_out(nmg2_vs)] },
+    );
+    (mb9f, _, _) = push_node(mb9f3, r_fn, #elseHandle(eb_ncid, arm_nf, #none), [], [#int]);
+    // Non-const body-local query (defined after outer_node in r_fn) & regionParam query in body.
+    (mb10, eb_bpar) = push_reg(m3, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb10b, bp_q) = push_param(mb10, eb_bpar, #int);
+    (mb10c, _, bpmg_vs) = push_node(mb10b, eb_bpar, #prim(#mapGet), [mid_v, bp_q], [#int]);
+    mb10d = set_region_at(
+        mb10c,
+        eb_bpar,
+        get_region_at(mb10c, eb_bpar) with { results = [first_out(bpmg_vs)] },
+    );
+    (mb10e, _, _) = push_node(mb10d, r_fn, #elseHandle(eb_bpar, arm_nf, #none), [], [#int]);
+    (mb11a, _, late_q_vs) = push_node(m3, r_fn, #prim(#add), [q_val, q_val], [#int]);
+    (mb11b, eb_lq) = push_reg(mb11a, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (mb11c, _, lqmg_vs) = push_node(mb11b, eb_lq, #prim(#mapGet), [mid_v, first_out(late_q_vs)], [#int]);
+    mb11d = set_region_at(mb11c, eb_lq, get_region_at(mb11c, eb_lq) with { results = [first_out(lqmg_vs)] });
+    (mb11e, _, _) = push_node(mb11d, r_fn, #elseHandle(eb_lq, arm_nf, #none), [], [#int]);
+    // #str output type zero-const failure and empty handler failure.
+    (mb12, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_nf, #none), [], [#str]);
+    (mb13, _, _) = push_node(mo2, r_fn, #elseHandle(eb_out, arm_nf_emph, #none), [], [#int]);
+
+    bads = [
+        mb1,
+        mb2,
+        mb2b,
+        mb3,
+        mb4,
+        mb5,
+        mb5c,
+        mb6b,
+        mb7d,
+        mb8b,
+        mb8c,
+        mb9e,
+        mb9f,
+        mb10e,
+        mb11e,
+        mb12,
+        mb13,
+    ];
+    rej_ok = loop i {
+        initial .ok = true;
+        while i < bads.len && ok;
+        (_, r) = run_hoist(bads[i], r_fn, n_th, #some(nf), #some(emp));
+        ok' = r is #none;
+    }.ok;
+
+    // 5) record_map_hoist_stats across all branching combinations.
+    st0 = cross_fn_fuse_empty_stats();
+    hs0 = empty_map_hoist_stats();
+    s1 = record_map_hoist_stats(
+        hs0 with { maps_eliminated = 1, intermediates_eliminated = 1, range_stream_hoists = 2 },
+        st0,
+        5,
+        2,
+        3,
+        true,
+    );
+    s2 = record_map_hoist_stats(
+        hs0 with { sets_eliminated = 2, intermediates_eliminated = 4, horizontal_fusions = 1 },
+        s1,
+        1,
+        3,
+        0,
+        false,
+    );
+    s3 = record_map_hoist_stats(hs0, s2, 4, 2, 1, false);
+    stats_ok = s1.cross_fn_collections_fused == 1
+        && s1.cross_fn_intermediate_arrays_eliminated == 2
+        && s1.inlined_calls == 3
+        && s1.horizontal_fusions == 1
+        && s1.range_stream_hoists == 2
+        && s2.cross_fn_intermediate_arrays_eliminated == 6
+        && s2.horizontal_fusions == 2
+        && s3.horizontal_fusions == 2
+        && s3.cross_fn_intermediate_arrays_eliminated == 8;
+
+    res_out is #some(#pointQuery)
+        && get_int(get_region_at(mo_f, r_fn).results, 0, NO_IDX) != first_out(eh_out_vs)
+        && res_const is #some(#pointQuery)
+        && get_int(get_region_at(mc_f, r_fn).results, 0, NO_IDX) != first_out(eh_c_vs)
+        && res_pf1 is #some(#injectiveStream)
+        && res_pf2 is #some(#injectiveStream)
+        && rej_ok
+        && stats_ok
+}

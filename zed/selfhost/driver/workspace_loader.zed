@@ -1,0 +1,435 @@
+//! Multi-file unit discovery, `zed.manifest` loading, cycle detection, and workspace loader state.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_loader.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import diag.bag.{DiagBag, diag_bag_has_errors, diag_bag_new, diag_bag_push, diag_bag_sort_and_dedup};
+import driver.middle_end.{MiddleEndLevel};
+import driver.pin_ops.{
+    UnitImportPinSite,
+    UnitPinMeta,
+    is_under_tampered_dep,
+    verify_pin_file_entries,
+    verify_workspace_pins_pure,
+};
+import driver.pin_ops_diamond.{verify_hash_scoped_lockfile_entries};
+import driver.s2_core.types.{StageLimits, SyntaxMode, stage_limits_default};
+import driver.workspace_diags.{
+    check_reserved_decl_names,
+    manifest_error_to_doc,
+    missing_manifest_doc,
+    missing_unit_file_doc,
+};
+import driver.workspace_ext.{expected_dep_display, libzed_pkg_name, resolve_dep_unit_file_virtual};
+import driver.workspace_fs.{
+    compute_entry_unit_path,
+    discover_package_root_virtual,
+    effective_workspace_mode,
+    join_unit_path,
+};
+import driver.workspace_loader.resolve_grants.{canonicalize_unit_import_segs, should_check_workspace_grants};
+import hash.digest.{Digest};
+import resolve.deps.sort.{sort_dedup_strs};
+import resolve.grants_model.{GrantPolicy};
+import resolve.manifest.{parse_manifest};
+import resolve.manifest_model.{PackageManifest};
+import resolve.model.{UnitId};
+import resolve.pins.{pin_file_parse};
+import resolve.pins_model.{PinMismatch};
+import span.types.{FileId, Span};
+import syntax.ast.dot_assign as ast_da;
+import zir.arr.{get_str};
+
+/// Synthetic virtual `FileId` bases for in-memory `zed.manifest` and `zed.pins` files.
+local VIRTUAL_FILE_ID = { #manifest -> 10000, #pins -> 10001 };
+
+/// Configuration controlling multi-unit loading, capability grants, and pin checks (`PackageConfig`).
+///
+/// ## Fields
+/// - [link_workers]: Maximum parallel workers preparing disjoint resolved units.
+/// - [stage_limits]: Staging work and memory bounds for downstream compilation.
+/// - [verify_pins]: When `true`, requires every reachable import and lockfile entry to be pinned.
+/// - [grant_policy]: Capability grant enforcement policy across loaded units.
+/// - [syntax_mode]: Surface syntax mode (`#syntaxLegacy` or `#syntaxDotAssign`).
+/// - [middle_end]: Middle-end optimization level for the linked unit.
+struct PackageConfig {
+    link_workers: int,
+    stage_limits: StageLimits,
+    verify_pins: bool,
+    grant_policy: GrantPolicy,
+    syntax_mode: SyntaxMode,
+    middle_end: MiddleEndLevel,
+}
+
+/// Returns default [PackageConfig] in `DotAssign` mode.
+///
+/// ## Returns
+/// Default [PackageConfig].
+package_config_default() -> PackageConfig = PackageConfig(
+    link_workers: 1,
+    stage_limits: stage_limits_default(),
+    verify_pins: false,
+    grant_policy: #policyAllNonPrelude,
+    syntax_mode: #syntaxDotAssign,
+    middle_end: #meRelease,
+);
+
+/// Pure loaded unit descriptor mirroring `zed_driver::LoadedUnit`.
+///
+/// ## Fields
+/// - [id]: Unit handle assigned in the unit graph.
+/// - [path]: Dotted unit path segments (`["geometry", "shapes"]`).
+/// - [dotted]: Canonical dot-joined unit path (`"geometry.shapes"`).
+/// - [file_id]: Source map file handle.
+/// - [disk_path]: Normalized virtual path.
+/// - [source]: Raw UTF-8 source text.
+/// - [package_root]: Nearest package root directory owning this unit.
+/// - [is_dependency]: `true` when under a nested dependency package root.
+/// - [is_prelude]: `true` when configured prelude unit.
+/// - [export_address]: Framed BLAKE3 export content address.
+/// - [imports]: Extracted import pin sites.
+/// - [top_decl_names]: Top-level declaration `(name, span)` pairs for reserved-prefix audit.
+struct LoadedUnit {
+    id: UnitId,
+    path: [Utf8String],
+    dotted: Utf8String,
+    file_id: FileId,
+    disk_path: Utf8String,
+    source: Utf8String,
+    package_root: Utf8String,
+    is_dependency: bool,
+    is_prelude: bool,
+    export_address: Digest,
+    imports: [UnitImportPinSite],
+    top_decl_names: [(Utf8String, Span)],
+}
+
+/// Complete multi-unit loaded and pin-verified workspace (`LoadedWorkspace`).
+///
+/// ## Fields
+/// - [package_root]: Nearest `zed.manifest` package root directory, or `#none`.
+/// - [manifest]: Parsed root `PackageManifest`, or `#none`.
+/// - [entry_unit]: Entry `UnitId`.
+/// - [units]: All transitively loaded units.
+/// - [compile_order]: Dependency-first topological compilation order.
+/// - [pin_mismatches]: Recorded pin mismatches.
+/// - [syntax_mode]: Surface syntax mode used to parse and link units in this workspace.
+/// - [diagnostics]: Sorted, deduplicated `DiagBag`.
+struct LoadedWorkspace {
+    package_root: Utf8String | #none,
+    manifest: PackageManifest | #none,
+    entry_unit: UnitId,
+    units: [LoadedUnit],
+    compile_order: [UnitId],
+    pin_mismatches: [PinMismatch],
+    syntax_mode: SyntaxMode,
+    diagnostics: DiagBag,
+}
+
+/// Returns `true` iff transitive capability grant verification applies to [ws].
+///
+/// ## Params
+/// - [ws]: Loaded workspace.
+///
+/// ## Returns
+/// `true` when `ws.package_root` is present.
+loaded_workspace_checks_grants(ws: LoadedWorkspace) -> bool = should_check_workspace_grants(ws.package_root);
+
+/// Returns `true` when any error diagnostic occurred in [ws].
+///
+/// ## Params
+/// - [ws]: Loaded workspace.
+///
+/// ## Returns
+/// `true` if `ws.diagnostics` has errors.
+loaded_workspace_has_errors(ws: LoadedWorkspace) -> bool = diag_bag_has_errors(ws.diagnostics);
+
+/// Parses a root `zed.manifest` text if present, recording any `ManifestError` into [bag].
+///
+/// ## Params
+/// - [manifest_text]: Optional manifest UTF-8 source.
+/// - [file_id]: Manifest `FileId`.
+/// - [bag]: Existing `DiagBag`.
+///
+/// ## Returns
+/// `(PackageManifest | #none, DiagBag)`.
+load_root_manifest_text(manifest_text: #none | #some(Utf8String), file_id: FileId, bag: DiagBag) -> (
+    PackageManifest | #none,
+    DiagBag,
+) = match manifest_text {
+    #none -> (#none, bag),
+    #some(txt) -> match parse_manifest(file_id, txt) {
+        #manifestOk(m) -> (m, bag),
+        #manifestErr(errs) -> {
+            b1 = loop i {
+                initial .b = bag;
+                while i < errs.len;
+                b' = diag_bag_push(b, manifest_error_to_doc(errs[i]));
+            }.b;
+            (#none, b1)
+        },
+    },
+};
+
+/// Projects loaded [units] into `UnitPinMeta` entries for pin verification.
+local units_to_pin_metas(units: [LoadedUnit]) -> [UnitPinMeta] = loop i {
+    initial .out: [UnitPinMeta] = [];
+    while i < units.len;
+    u = units[i];
+    out' = out.push(
+        UnitPinMeta(
+            dotted: u.dotted,
+            file_id: u.file_id,
+            source: u.source,
+            imports: u.imports,
+            export_address: u.export_address,
+            is_prelude: u.is_prelude,
+        ),
+    );
+}.out;
+
+/// Returns `true` when dependency byte-tree digests must be computed (`zed.pins` present or `verify_pins`).
+///
+/// Mirrors lazy dependency byte hashing in `crates/zed-driver/src/pin_workflow.rs`.
+///
+/// ## Params
+/// - [pins_text]: Optional `zed.pins` UTF-8 text.
+/// - [verify_pins]: Whether strict pin verification was requested.
+///
+/// ## Returns
+/// `true` iff dependency package byte digests are needed.
+should_hash_dep_bytes(pins_text: #none | #some(Utf8String), verify_pins: bool) -> bool = match pins_text {
+    #none -> verify_pins,
+    #some(_) -> true,
+};
+
+/// Pre-checks dependency `bytes` pins in [pins_text] before inspecting dependency unit ASTs.
+///
+/// Mirrors `precheck_dep_bytes_before_lex` in `crates/zed-driver/src/pin_workflow.rs`.
+///
+/// ## Params
+/// - [pins_text]: Optional `zed.pins` UTF-8 text.
+/// - [pins_file_id]: Source `FileId` for `zed.pins`.
+/// - [dep_byte_hashes]: Map of dependency package names to computed byte digests.
+///
+/// ## Returns
+/// Set of tampered dependency package keys whose units must halt before parsing.
+precheck_tampered_dep_bytes(
+    pins_text: #none | #some(Utf8String),
+    pins_file_id: FileId,
+    dep_byte_hashes: Map(Utf8String, Digest),
+) -> Set(Utf8String) = match pins_text {
+    #none -> Set(),
+    #some(txt) -> match pin_file_parse(pins_file_id, txt) {
+        #pinsErr(_) -> {
+            dks = dep_byte_hashes.keys();
+            loop i {
+                initial .acc: Set(Utf8String) = Set();
+                while i < dks.len;
+                acc' = acc.insert(get_str(dks, i, ""));
+            }.acc
+        },
+        #pinsOk(pf) -> {
+            (t0, _, _) = verify_hash_scoped_lockfile_entries(pf, dep_byte_hashes, Set(), [], []);
+            (tamp, _) = verify_pin_file_entries(pf, Map(), #none, dep_byte_hashes);
+            dks = dep_byte_hashes.keys();
+            loop i {
+                initial .acc = t0;
+                while i < dks.len;
+                k = get_str(dks, i, "");
+                acc' = if tamp.contains(k) then acc.insert(k) else acc;
+            }.acc
+        },
+    },
+};
+
+/// Filters out dependency units whose owning package failed its pre-lex `bytes` pin check.
+local filter_untampered_units(
+    units: [LoadedUnit],
+    tampered_deps: Set(Utf8String),
+) -> [LoadedUnit] = if tampered_deps.len == 0 { units } else {
+    loop i {
+        initial .out: [LoadedUnit] = [];
+        while i < units.len;
+        u = units[i];
+        out' = if u.is_dependency && is_under_tampered_dep(u.dotted, tampered_deps) { out } else {
+            out.push(u)
+        };
+    }.out
+};
+
+/// Discovers missing dependency imports across [units] against virtual package files [known_files].
+load_virtual_workspace(
+    entry_file: Utf8String,
+    manifest_dirs: Set(Utf8String),
+    libzed_root: #none | #some(Utf8String),
+    known_files: Set(Utf8String),
+    available_units: [Utf8String],
+    units: [LoadedUnit],
+    manifest_text: #none | #some(Utf8String),
+    pins_text: #none | #some(Utf8String),
+    dep_byte_hashes: Map(Utf8String, Digest),
+    cfg: PackageConfig,
+    allow_test_harness: bool,
+) -> LoadedWorkspace {
+    pkg_root = discover_package_root_virtual(entry_file, false, manifest_dirs);
+    entry_dotted = join_unit_path(compute_entry_unit_path(pkg_root, entry_file));
+    (manifest, bag0) = load_root_manifest_text(
+        manifest_text,
+        FileId(raw: VIRTUAL_FILE_ID[#manifest]),
+        diag_bag_new(),
+    );
+    eff_dep_hashes: Map(Utf8String, Digest) = if should_hash_dep_bytes(pins_text, cfg.verify_pins) {
+        dep_byte_hashes
+    } else { Map() };
+    tampered_deps = precheck_tampered_dep_bytes(
+        pins_text,
+        FileId(raw: VIRTUAL_FILE_ID[#pins]),
+        eff_dep_hashes,
+    );
+    active_units = filter_untampered_units(units, tampered_deps);
+    loaded_set = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < active_units.len;
+        s' = s.insert(active_units[i].dotted);
+    }.s;
+    entry_uid = loop i {
+        initial .hit = UnitId(raw: 0);
+        while i < active_units.len;
+        u = active_units[i];
+        hit' = if u.dotted == entry_dotted then u.id else hit;
+    }.hit;
+    bag1 = check_units_imports_and_reserved(
+        pkg_root,
+        libzed_root,
+        known_files,
+        sort_dedup_strs(available_units),
+        loaded_set,
+        tampered_deps,
+        active_units,
+        entry_uid,
+        allow_test_harness,
+        bag0,
+    );
+    (mismatches, pin_diags) = verify_workspace_pins_pure(
+        pins_text,
+        FileId(raw: VIRTUAL_FILE_ID[#pins]),
+        units_to_pin_metas(active_units),
+        eff_dep_hashes,
+        cfg.verify_pins,
+    );
+    bag2 = loop i {
+        initial .b = bag1;
+        while i < pin_diags.len;
+        b' = diag_bag_push(b, pin_diags[i]);
+    }.b;
+    order = loop i {
+        initial .out: [UnitId] = [];
+        while i < active_units.len;
+        out' = out.push(active_units[i].id);
+    }.out;
+    LoadedWorkspace(
+        package_root: pkg_root,
+        manifest:,
+        entry_unit: entry_uid,
+        units: active_units,
+        compile_order: order,
+        pin_mismatches: mismatches,
+        syntax_mode: cfg.syntax_mode,
+        diagnostics: diag_bag_sort_and_dedup(bag2),
+    )
+}
+
+/// Returns `true` when root [manifest] declares `cprefix = "libzed"`.
+///
+/// Mirrors `st.root_is_libzed` in `workspace_loader::load_workspace_with_overlays_opts`.
+///
+/// ## Params
+/// - [manifest]: Optional parsed root `PackageManifest`.
+///
+/// ## Returns
+/// `true` iff root package is `libzed`.
+manifest_is_libzed_root(manifest: PackageManifest | #none) -> bool = match manifest {
+    #none -> false,
+    m -> m.has_cprefix && m.cprefix == libzed_pkg_name(),
+};
+
+/// Returns `true` iff a unit with path [segs] belongs to `libzed` under [root_is_libzed].
+///
+/// Mirrors `is_lz` in `workspace_loader::register_and_load_unit`.
+///
+/// ## Params
+/// - [root_is_libzed]: Whether the root workspace manifest declares `cprefix = "libzed"`.
+/// - [segs]: Unit dotted path segments.
+///
+/// ## Returns
+/// `true` iff the unit should receive `libzed` `DotAssign` compatibility parsing.
+unit_is_libzed_compat(root_is_libzed: bool, segs: [Utf8String]) -> bool = root_is_libzed
+    || get_str(segs, 0, "") == libzed_pkg_name();
+
+/// Resolves the effective workspace `SyntaxMode` from configured [configured] and per-unit parsed AST modes.
+///
+/// Mirrors `effective_workspace_mode` call in `workspace_loader::load_workspace_with_overlays_opts`.
+///
+/// ## Params
+/// - [configured]: Configured `PackageConfig.syntax_mode`.
+/// - [unit_modes]: Parsed AST `SyntaxMode` values (`syntax.ast.dot_assign.SyntaxMode`) for all units.
+///
+/// ## Returns
+/// Effective workspace `SyntaxMode`.
+resolve_loaded_workspace_syntax_mode(configured: SyntaxMode, unit_modes: [ast_da.SyntaxMode]) -> SyntaxMode {
+    cfg_ast: ast_da.SyntaxMode = match configured {
+        #syntaxLegacy -> #legacy,
+        #syntaxDotAssign -> #dotAssign,
+    };
+    match effective_workspace_mode(cfg_ast, unit_modes) {
+        #legacy -> #syntaxLegacy,
+        #dotAssign -> #syntaxDotAssign,
+    }
+}
+
+/// Checks missing manifest, missing imported unit files, and reserved `__zed_*` names across [units].
+local check_units_imports_and_reserved(
+    pkg_root: Utf8String | #none,
+    libzed_root: #none | #some(Utf8String),
+    known_files: Set(Utf8String),
+    avail_units: [Utf8String],
+    loaded_set: Set(Utf8String),
+    tampered_deps: Set(Utf8String),
+    units: [LoadedUnit],
+    entry_uid: UnitId,
+    allow_test_harness: bool,
+    bag: DiagBag,
+) -> DiagBag {
+    loop i {
+        initial .b = bag;
+        while i < units.len;
+        u = units[i];
+        b1 = check_reserved_decl_names(u.top_decl_names, allow_test_harness && u.id.raw == entry_uid.raw, b);
+        b' = loop j {
+            initial .ub = b1;
+            while j < u.imports.len;
+            imp = u.imports[j];
+            dep_segs = canonicalize_unit_import_segs(
+                pkg_root,
+                u.package_root,
+                u.path,
+                imp.dotted.split("."),
+                known_files,
+            );
+            dep_dotted = join_unit_path(dep_segs);
+            ub' = match pkg_root {
+                #none -> diag_bag_push(ub, missing_manifest_doc(dep_dotted, imp.span)),
+                root -> if loaded_set.contains(dep_dotted)
+                    || is_under_tampered_dep(dep_dotted, tampered_deps) { ub } else {
+                    match resolve_dep_unit_file_virtual(root, dep_segs, libzed_root, known_files) {
+                        #none -> {
+                            exp = expected_dep_display(root, dep_segs, libzed_root);
+                            diag_bag_push(ub, missing_unit_file_doc(dep_dotted, exp, imp.span, avail_units))
+                        },
+                        _ -> ub,
+                    }
+                },
+            };
+        }.ub;
+    }.b
+}

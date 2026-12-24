@@ -1,0 +1,430 @@
+//! Core workspace state structures (`CompiledUnitBundle`, `WorkspaceUnitSlot`, `LspWorkspaceSession`) and
+//! unit compilation helpers backing `driver.lsp_session` and `driver.lsp_session.live_ops`.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session.rs
+
+import diag.bag.{DiagBag, diag_bag_has_errors};
+import driver.agent_ast_walk.{WalkItem, push_decl_children, push_expr_children, push_stmt_children};
+import driver.agent_handles.{DeclEntry, extract_decl_entries, module_interface_fingerprint};
+import driver.diag_bridge.{collect_unit_diagnostics};
+import driver.live_eval.cap as exec_cap;
+import driver.live_eval.table.promote as exec_tbl;
+import driver.live_patch.engine.{LivePatchEngine};
+import driver.lsp_session.features.{build_span_index};
+import driver.lsp_session.features_sort.{SpanFactEntry};
+import driver.lsp_session.types.{LspSessionConfig, LspSessionError, PrelinkedHostImage, UnitReloc};
+import driver.lsp_session.unit_image.{PatchableUnitImage, UnitAtom, hash_atom_seed, unit_image_from_zir};
+import driver.lsp_session.watch.{WatchProbeStatus};
+import hash.digest.{Digest};
+import hash.hasher.{hasher_new};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.line_index.{line_index_from_bytes};
+import span.source_file.{SourceFile};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.parser.{parse_module_with_mode};
+import zir.ir.{ZirModule};
+
+/// Compiled frontend and patchable image bundle produced for one workspace unit.
+///
+/// Mirrors `lsp_session::CompiledUnitBundle`.
+///
+/// ## Fields
+/// - [source_file]: Indexed `SourceFile`.
+/// - [diagnostics]: Sorted, deduplicated `DiagBag`.
+/// - [decls]: Extracted top-level `DeclEntry` list.
+/// - [def_types]: Inferred/signature type strings keyed by declaration name.
+/// - [interface_fingerprint]: Combined exported BLAKE3 interface fingerprint.
+/// - [span_index]: Sorted `O(log M)` `SpanFactEntry` array.
+/// - [unit_image]: Optional `PatchableUnitImage`.
+/// - [overlay_diagnostics]: Optional workspace-overlay `DiagBag` overriding single-unit diagnostics.
+struct CompiledUnitBundle {
+    source_file: SourceFile,
+    diagnostics: DiagBag,
+    decls: [DeclEntry],
+    def_types: Map(Utf8String, Utf8String),
+    interface_fingerprint: Utf8String,
+    span_index: [SpanFactEntry],
+    unit_image: PatchableUnitImage | #none,
+    overlay_diagnostics: DiagBag | #none,
+}
+
+/// Per-document state stored in [LspWorkspaceSession].
+///
+/// Mirrors `lsp_session::WorkspaceUnitSlot`.
+///
+/// ## Fields
+/// - [uri]: Document URI.
+/// - [source]: Current UTF-8 source buffer.
+/// - [source_hash]: BLAKE3 source content digest.
+/// - [interface_fingerprint]: Exported interface fingerprint.
+/// - [version]: Monotonic per-unit edit version.
+/// - [source_file]: Indexed `SourceFile`.
+/// - [diagnostics]: Sorted unit `DiagBag`.
+/// - [decls]: Extracted top-level declarations.
+/// - [def_types]: Inferred type strings keyed by declaration name.
+/// - [span_index]: Sorted `O(log M)` span index.
+/// - [unit_image]: Optional `PatchableUnitImage`.
+/// - [deps]: Upstream dependency slot indices.
+/// - [rev_deps]: Downstream dependent slot indices.
+/// - [watch_cache]: Content-addressed pure watch probe cache.
+/// - [overlay_diagnostics]: Optional workspace-overlay `DiagBag` overriding single-unit diagnostics.
+/// - [closed]: `true` after `lsp_session_close_unit`.
+struct WorkspaceUnitSlot {
+    uri: Utf8String,
+    source: Utf8String,
+    source_hash: Digest,
+    interface_fingerprint: Utf8String,
+    version: int,
+    source_file: SourceFile,
+    diagnostics: DiagBag,
+    decls: [DeclEntry],
+    def_types: Map(Utf8String, Utf8String),
+    span_index: [SpanFactEntry],
+    unit_image: PatchableUnitImage | #none,
+    deps: Set(int),
+    rev_deps: Set(int),
+    watch_cache: Map(Utf8String, WatchProbeStatus),
+    overlay_diagnostics: DiagBag | #none,
+    closed: bool,
+}
+
+/// Returns effective diagnostics for [b], preferring workspace-overlay diagnostics when present.
+effective_bundle_diagnostics(b: CompiledUnitBundle) -> DiagBag = match b.overlay_diagnostics {
+    #none -> @sentinel b.diagnostics,
+    ov -> ov,
+};
+
+/// Returns effective diagnostics for [slot], preferring workspace-overlay diagnostics when present.
+effective_unit_diagnostics(slot: WorkspaceUnitSlot) -> DiagBag = match slot.overlay_diagnostics {
+    #none -> @sentinel slot.diagnostics,
+    ov -> ov,
+};
+
+/// Incremental `CompileDag` workspace LSP server session.
+///
+/// Mirrors `lsp_session::LspWorkspaceSession`.
+///
+/// ## Fields
+/// - [config]: Session `LspSessionConfig`.
+/// - [host]: Prelinked host base image (`compiler_sym_count == 0`).
+/// - [units]: Dense array of [WorkspaceUnitSlot] entries.
+/// - [by_uri]: `O(1)` lookup map from open URI to slot index.
+/// - [live_engine]: Reactive `LivePatchEngine`.
+/// - [exec_table]: Executable W^X `LiveCodeTable`.
+/// - [exec_slots]: `O(1)` map from live function name to executable `FnSlotId`.
+/// - [epoch]: Monotonic workspace epoch.
+/// - [total_lld_invocations]: Cumulative LLD invocations (`0` on incremental/dev fast-link).
+struct LspWorkspaceSession {
+    config: LspSessionConfig,
+    host: PrelinkedHostImage,
+    units: [WorkspaceUnitSlot],
+    by_uri: Map(Utf8String, int),
+    live_engine: LivePatchEngine,
+    exec_table: exec_tbl.LiveCodeTable,
+    exec_slots: Map(Utf8String, exec_cap.FnSlotId),
+    epoch: int,
+    total_lld_invocations: int,
+}
+
+/// Total constant map for declaration- and AST-derived unit-image sizing and alignment.
+local DECL_IMG_K = {
+    #bytesPerNode -> 8,
+    #nodeBytes -> 16,
+    #minAtomSize -> 32,
+    #alignMask -> 63,
+    #alignBytes -> 64,
+    #minAtomCap -> 256,
+    #relocOff -> 8,
+    #relocWidth -> 4,
+    #hostStackSym -> 5,
+};
+
+/// Rounds non-negative [v] up to the next 64-byte alignment boundary.
+local align_slot_64(v: int) -> int = (v + DECL_IMG_K[#alignMask])
+    div DECL_IMG_K[#alignBytes]
+    * DECL_IMG_K[#alignBytes];
+
+/// Builds a `PatchableUnitImage` from extracted top-level function/method [decls].
+///
+/// ## Params
+/// - [uri]: Owning unit URI.
+/// - [decls]: Extracted `DeclEntry` list.
+///
+/// ## Returns
+/// Constructed `PatchableUnitImage` with 2x aligned slot capacity.
+unit_image_from_decls(uri: Utf8String, decls: [DeclEntry]) -> PatchableUnitImage {
+    st = loop i {
+        initial .atoms: [UnitAtom] = [];
+        initial .by_name: Map(Utf8String, int) = Map();
+        initial cursor = 0;
+        while i < decls.len;
+        d = decls[i];
+        (na, nbn, nc) = if d.kind == "function" || d.kind == "method" {
+            idx = atoms.len;
+            span_len = d.span.end.raw - d.span.start.raw;
+            est_nodes = if span_len > 0 then span_len div DECL_IMG_K[#bytesPerNode] + 1 else 1;
+            size = max(
+                est_nodes * DECL_IMG_K[#nodeBytes] + DECL_IMG_K[#minAtomSize],
+                DECL_IMG_K[#minAtomSize],
+            );
+            capacity = max(align_slot_64(size * 2), DECL_IMG_K[#minAtomCap]);
+            relocs = [
+                UnitReloc(
+                    offset: DECL_IMG_K[#relocOff],
+                    kind: #pltStub,
+                    target: #hostRtSym(DECL_IMG_K[#hostStackSym]),
+                    addend: 0,
+                ),
+            ];
+            alpha_hash = hasher_new(#module)
+                .write_str("zed.lsp.atom.decl.v1")
+                .write_str(d.name)
+                .write_str(d.full_hash).finish;
+            atom = UnitAtom(
+                name: d.name,
+                kind: #code,
+                offset: cursor,
+                size:,
+                capacity:,
+                alpha_hash:,
+                epoch: 1,
+                line: d.line_start,
+                col: 1,
+                relocs:,
+            );
+            (atoms.push(atom), by_name.set(d.name, idx), cursor + capacity)
+        } else { (atoms, by_name, cursor) };
+        atoms' = na;
+        by_name' = nbn;
+        cursor' = nc;
+    };
+    PatchableUnitImage(uri:, atoms: st.atoms, by_name: st.by_name, hot_patch_count: 0)
+}
+
+/// Walks the AST of declaration [decl_id] iteratively to count nodes and collect direct local-atom call
+/// targets in declaration order.
+local walk_decl_calls(
+    arena: AstArena,
+    decl_id: int,
+    interner: StringInterner,
+    by_name: Map(Utf8String, int),
+) -> (int, [int]) {
+    res = loop {
+        initial work: [WalkItem] = [#decl(decl_id)];
+        initial .nodes = 0;
+        initial .targets: [int] = [];
+        while work.len > 0;
+        (rest, item) = work.pop();
+        match item {
+            #decl(did) -> {
+                work' = push_decl_children(arena, did, rest);
+            },
+            #stmt(sid) -> {
+                nodes' = nodes + 1;
+                work' = push_stmt_children(arena, sid, rest);
+            },
+            #expr(eid) -> {
+                nodes' = nodes + 1;
+                targets' = match arena_expr(arena, eid) {
+                    #call(c) -> match arena_expr(arena, c.callee) {
+                        #name(sym) -> match by_name.get(interner_resolve_or_empty(interner, sym)) {
+                            #notFound -> targets,
+                            tidx -> targets.push(tidx),
+                        },
+                        _ -> targets,
+                    },
+                    _ -> targets,
+                };
+                work' = push_expr_children(arena, eid, rest);
+            },
+        };
+    };
+    (res.nodes, res.targets)
+}
+
+/// Builds a `PatchableUnitImage` from parsed AST declarations with real node counts, exact `(line, col)`,
+/// direct-call `#x86Pc32` local-atom relocations, `#pltStub` host-runtime relocations, and canonical
+/// `hash_atom_seed` digests.
+///
+/// ## Params
+/// - [uri]: Owning unit URI.
+/// - [arena]: Parsed module `AstArena`.
+/// - [interner]: Module `StringInterner`.
+/// - [sf]: Indexed `SourceFile`.
+/// - [decls]: Extracted `DeclEntry` list.
+///
+/// ## Returns
+/// Constructed `PatchableUnitImage`.
+unit_image_from_ast(
+    uri: Utf8String,
+    arena: AstArena,
+    interner: StringInterner,
+    sf: SourceFile,
+    decls: [DeclEntry],
+) -> PatchableUnitImage {
+    pass1 = loop i {
+        initial .fns: [DeclEntry] = [];
+        initial .by_name: Map(Utf8String, int) = Map();
+        while i < decls.len;
+        d = decls[i];
+        (nfns, nbn) = if d.kind == "function" || d.kind == "method" {
+            (fns.push(d), by_name.set(d.name, fns.len))
+        } else { (fns, by_name) };
+        fns' = nfns;
+        by_name' = nbn;
+    };
+    st = loop i {
+        initial .atoms: [UnitAtom] = [];
+        initial cursor = 0;
+        while i < pass1.fns.len;
+        d = pass1.fns[i];
+        (na, nc) = {
+            (ncount, targets) = walk_decl_calls(arena, d.decl_id, interner, pass1.by_name);
+            eff_nodes = max(ncount, 1);
+            size = max(
+                eff_nodes * DECL_IMG_K[#nodeBytes] + DECL_IMG_K[#minAtomSize],
+                DECL_IMG_K[#minAtomSize],
+            );
+            capacity = max(align_slot_64(size * 2), DECL_IMG_K[#minAtomCap]);
+            // Each call adds >=2 AST nodes (+32B to size) and only 8B to roff, so every reloc fits in size.
+            rloop = loop ti {
+                initial .acc: [UnitReloc] = [];
+                initial .roff = DECL_IMG_K[#relocOff];
+                while ti < targets.len;
+                tidx = targets[ti];
+                acc' = acc.push(UnitReloc(offset: roff, kind: #x86Pc32, target: #localAtom(tidx), addend: 0));
+                roff' = roff + DECL_IMG_K[#relocOff];
+            };
+            relocs = rloop.acc.push(
+                UnitReloc(
+                    offset: rloop.roff,
+                    kind: #pltStub,
+                    target: #hostRtSym(DECL_IMG_K[#hostStackSym]),
+                    addend: 0,
+                ),
+            );
+            lc = sf.line_col(d.span.start);
+            atom = UnitAtom(
+                name: d.name,
+                kind: #code,
+                offset: cursor,
+                size:,
+                capacity:,
+                alpha_hash: hash_atom_seed(d.name, eff_nodes, relocs.len),
+                epoch: 1,
+                line: lc.line,
+                col: lc.col,
+                relocs:,
+            );
+            (atoms.push(atom), cursor + capacity)
+        };
+        atoms' = na;
+        cursor' = nc;
+    };
+    PatchableUnitImage(uri:, atoms: st.atoms, by_name: pass1.by_name, hot_patch_count: 0)
+}
+
+/// Compiles [source] for [uri] into a [CompiledUnitBundle] under [cfg], using [zir_opt] to build a full
+/// ZIR-backed `PatchableUnitImage` when supplied and AST-backed direct-call relocations otherwise.
+///
+/// ## Params
+/// - [cfg]: Session `LspSessionConfig`.
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document source.
+/// - [zir_opt]: Optional lowered `ZirModule`.
+/// - [zir_it]: Interner paired with [zir_opt].
+///
+/// ## Returns
+/// Compiled [CompiledUnitBundle].
+compile_unit_bundle_with_zir(
+    cfg: LspSessionConfig,
+    uri: Utf8String,
+    source: Utf8String,
+    zir_opt: ZirModule | #none,
+    zir_it: StringInterner,
+) -> CompiledUnitBundle {
+    fid = file_id_new(0);
+    raw_bytes = source.bytes();
+    sf = SourceFile(id: fid, name: uri, text: source, raw_bytes:, lines: line_index_from_bytes(raw_bytes));
+    (it, parsed) = parse_module_with_mode(fid, source, interner_new(), cfg.syntax_mode);
+    diagnostics = collect_unit_diagnostics(parsed.errors, [], [], [], it);
+    decls = extract_decl_entries(parsed.arena, parsed.top_decls, it, sf, source.byte_len);
+    def_types = loop i {
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while i < decls.len;
+        d = decls[i];
+        m' = if d.signature.byte_len > 0 then m.set(d.name, d.signature) else m;
+    }.m;
+    interface_fingerprint = module_interface_fingerprint(decls);
+    span_index = build_span_index(parsed.arena, parsed.top_decls, it, sf, decls, source.byte_len, def_types);
+    unit_image: PatchableUnitImage | #none = if diag_bag_has_errors(diagnostics) { #none } else {
+        match zir_opt {
+            #none -> unit_image_from_ast(uri, parsed.arena, it, sf, decls),
+            zir -> unit_image_from_zir(uri, zir, zir_it, sf),
+        }
+    };
+    CompiledUnitBundle(
+        source_file: sf,
+        diagnostics:,
+        decls:,
+        def_types:,
+        interface_fingerprint:,
+        span_index:,
+        unit_image:,
+        overlay_diagnostics: #none,
+    )
+}
+
+/// Compiles [source] for [uri] into a [CompiledUnitBundle] under [cfg].
+///
+/// ## Params
+/// - [cfg]: Session `LspSessionConfig`.
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document source.
+///
+/// ## Returns
+/// Compiled [CompiledUnitBundle].
+compile_unit_bundle(
+    cfg: LspSessionConfig,
+    uri: Utf8String,
+    source: Utf8String,
+) -> CompiledUnitBundle = compile_unit_bundle_with_zir(cfg, uri, source, #none, interner_new());
+
+/// Compiles [source] for [uri] into a [CompiledUnitBundle] under [cfg], using [zir_opt] to build a full
+/// ZIR-backed `PatchableUnitImage` when supplied and AST-backed direct-call relocations otherwise.
+///
+/// Mirrors `LspWorkspaceSession::compile_unit_state`.
+///
+/// ## Params
+/// - [cfg]: Session `LspSessionConfig`.
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document source.
+/// - [zir_opt]: Optional lowered `ZirModule`.
+/// - [zir_it]: Interner paired with [zir_opt].
+///
+/// ## Returns
+/// `#ok(CompiledUnitBundle)` or `#err(LspSessionError)`.
+compile_unit_state_with_zir(
+    cfg: LspSessionConfig,
+    uri: Utf8String,
+    source: Utf8String,
+    zir_opt: ZirModule | #none,
+    zir_it: StringInterner,
+) -> #ok(CompiledUnitBundle) | #err(LspSessionError) = #ok(
+    compile_unit_bundle_with_zir(cfg, uri, source, zir_opt, zir_it),
+);
+
+/// Compiles [source] for [uri] into a [CompiledUnitBundle] under [cfg].
+///
+/// Mirrors `LspWorkspaceSession::compile_unit_state`.
+///
+/// ## Params
+/// - [cfg]: Session `LspSessionConfig`.
+/// - [uri]: Document URI.
+/// - [source]: Raw UTF-8 document source.
+///
+/// ## Returns
+/// `#ok(CompiledUnitBundle)` or `#err(LspSessionError)`.
+compile_unit_state(cfg: LspSessionConfig, uri: Utf8String, source: Utf8String) -> #ok(CompiledUnitBundle)
+    | #err(LspSessionError) = #ok(compile_unit_bundle(cfg, uri, source));

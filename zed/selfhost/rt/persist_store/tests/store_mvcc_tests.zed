@@ -1,0 +1,151 @@
+//! Exhaustive tests for `store`.
+
+import rt.persist_store.store.{
+    store_audit_unconsumed_txns,
+    store_begin_txn,
+    store_get,
+    store_get_in_snapshot,
+    store_new,
+    store_release_all_aborts,
+    store_single_put_fast,
+    store_snapshot_arena_nodes,
+    store_txn_commit,
+    store_txn_get,
+    store_txn_rollback,
+    store_txn_state,
+    store_with_catalog_handshake,
+    store_with_initial_generation,
+};
+import rt.persist_store.store_schema.{
+    StoreSchema,
+    store_column_new,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+};
+import rt.persist_store.store_snap.{SnapshotRoot};
+import rt.persist_store.store_txn.{store_txn_delete, store_txn_put, txn_finalizer_registry_new};
+
+/// Builds a test `StoreSchema` with primary key `id` and nullable unique column `email`.
+local mk_store_schema() -> StoreSchema {
+    c_id = store_column_new("id", #colInt) with { primary_key = true };
+    c_em = store_column_new("email", #colUtf8(32)) with { nullable = true, unique = true };
+    match store_schema_new("users", #file, #transactional, [c_id, c_em]) {
+        (sc is StoreSchema) -> sc,
+        _ -> @sentinel StoreSchema(
+            name: "users",
+            kind: #file,
+            commit_strength: #transactional,
+            columns: [c_id, c_em],
+            primary_key_cols: ["id"],
+            unique_cols: ["email"],
+            fingerprint: 1,
+        ),
+    }
+}
+
+/// Covers `store.zed` handshake, MVCC reads, unique constraints, delete, rollback, aborts, overflow, fast
+/// put.
+test_store_full() -> bool {
+    sc = mk_store_schema();
+    // Handshake ok & error
+    hs_ok = match store_with_catalog_handshake(sc, sc, #readWrite, #none, 1) {
+        (s0, rep) -> rep.schema_name == "users" && store_snapshot_arena_nodes(s0) == 0,
+        _ -> false,
+    };
+    hs_err = store_with_catalog_handshake(
+        sc,
+        sc with { kind = #kv },
+        #readOnly,
+        #none,
+        1,
+    ) is #contractMismatch(_);
+
+    s0 = store_new(sc, 1);
+    s_other = store_new(sc, 2);
+    reg0 = txn_finalizer_registry_new();
+    r_a = store_row_set(store_row_set(store_row_new(), "id", #valInt(1)), "email", #valUtf8("a@x"));
+    r_b = store_row_set(store_row_set(store_row_new(), "id", #valInt(2)), "email", #valUtf8("b@x"));
+    r_dup = store_row_set(store_row_set(store_row_new(), "id", #valInt(3)), "email", #valUtf8("a@x"));
+    r_null = store_row_set(store_row_set(store_row_new(), "id", #valInt(4)), "email", #valNull);
+    r_noem = store_row_set(store_row_new(), "id", #valInt(5));
+    r_bad = store_row_set(store_row_new(), "id", #valBool(true));
+
+    // Commit k1, k4 (null unique), k5 (omitted unique)
+    (s1, reg1, t1) = store_begin_txn(s0, reg0, []);
+    t1w = store_txn_put(store_txn_put(store_txn_put(t1, "k1", r_a), "k4", r_null), "k5", r_noem);
+    // Overlay get: hit, miss, wrong store
+    g_hit = !(store_txn_get(s1, t1w, "k1") is #notFound(_));
+    g_wrong = store_txn_get(s_other, t1w, "k1") is #txnAlreadyConsumed(_);
+    (s2, reg2, c1) = store_txn_commit(s1, reg1, t1w);
+    // Double commit on consumed txn + wrong store commit/rollback
+    (_, _, c_wrong) = store_txn_commit(s_other, reg2, t1w);
+    (_, _, c_dup) = store_txn_commit(s2, reg2, t1w);
+    (_, _, rb_wrong) = store_txn_rollback(s_other, reg2, t1w);
+    (_, _, rb_dup) = store_txn_rollback(s2, reg2, t1w);
+
+    // Unique collision within batch + against existing owner + schema invalid row
+    (s3, reg3, t2) = store_begin_txn(s2, reg2, []);
+    t2_dup = store_txn_put(store_txn_put(t2, "x1", r_b), "x2", r_b);
+    (s3a, reg3a, c_inbatch) = store_txn_commit(s3, reg3, t2_dup);
+
+    (s4, reg4, t3) = store_begin_txn(s3a, reg3a, []);
+    (s4a, reg4a, c_exist) = store_txn_commit(s4, reg4, store_txn_put(t3, "k2", r_dup));
+
+    (s5, reg5, t4) = store_begin_txn(s4a, reg4a, []);
+    (s5a, reg5a, c_badrow) = store_txn_commit(s5, reg5, store_txn_put(t4, "k2", r_bad));
+
+    // Delete k1 and check tombstone read + re-insert over tombstone
+    (s6, reg6, t5) = store_begin_txn(s5a, reg5a, []);
+    t5d = store_txn_delete(t5, "k1");
+    g_del = store_txn_get(s6, t5d, "k1") is #notFound(_);
+    (s7, reg7, _c5) = store_txn_commit(s6, reg6, t5d);
+    get_tomb = store_get(s7, "k1") is #notFound(_);
+    // Update k1 over tombstone + explicit rollback
+    (s8, reg8, t6) = store_begin_txn(s7, reg7, []);
+    (s8a, reg8a, _c6) = store_txn_commit(s8, reg8, store_txn_put(t6, "k1", r_a));
+    (s9, reg9, t7) = store_begin_txn(s8a, reg8a, []);
+    (s9a, reg9a, rb_ok) = store_txn_rollback(s9, reg9, t7);
+
+    // Unconsumed audit + release_all_aborts (with entries for this store and another store)
+    (s10, reg10, t8) = store_begin_txn(s9a, reg9a, []);
+    (_so, reg10b, _to) = store_begin_txn(s_other, reg10, []);
+    aud_fail = !(store_audit_unconsumed_txns(s10) is #ok);
+    (s11, _reg11) = store_release_all_aborts(s10, reg10b);
+    aud_ok = store_audit_unconsumed_txns(s11) is #ok && store_txn_state(s11, t8.txn_id) == #txnAborted;
+
+    // Generation overflow + fast single put (insert new + overwrite live + overwrite tombstone)
+    s_max = store_with_initial_generation(sc, 0xFFFF_FFFF_FFFF_FFFF, 9);
+    (s_max1, rm1, tm) = store_begin_txn(s_max, txn_finalizer_registry_new(), []);
+    (_, _, c_ovf) = store_txn_commit(s_max1, rm1, tm);
+    sf1 = store_single_put_fast(s11, "fast_new", r_b, 100, true);
+    sf2 = store_single_put_fast(sf1, "fast_new", r_b, 101, true);
+    sf3 = store_single_put_fast(s7, "k1", r_a, 102, false);
+    (sw1, rw1, tw1) = store_begin_txn(sf3 with { live_row_count = 0 }, txn_finalizer_registry_new(), []);
+    tw2 = store_txn_put(store_txn_delete(tw1, "k1"), "k_swap", r_a);
+    (sw2, _rw2, cw) = store_txn_commit(sw1, rw1, tw2);
+    fast_ok = !(store_get_in_snapshot(sf2, SnapshotRoot(root: sf2.rows.root), "fast_new") is #notFound(_))
+        && !(store_get(sf3, "k1") is #notFound(_))
+        && !(cw is #collision(_, _))
+        && sw2.live_row_count == 1;
+
+    hs_ok
+        && hs_err
+        && g_hit
+        && g_wrong
+        && !(c1 is #notFound(_))
+        && c_wrong is #contractMismatch(_)
+        && c_dup is #txnAlreadyConsumed(_)
+        && rb_wrong is #contractMismatch(_)
+        && rb_dup is #txnAlreadyConsumed(_)
+        && c_inbatch is #collision(_, _)
+        && c_exist is #collision(_, _)
+        && c_badrow is #invalidRow(_)
+        && g_del
+        && get_tomb
+        && rb_ok is #ok
+        && aud_fail
+        && aud_ok
+        && c_ovf is #generationOverflow
+        && fast_ok
+}

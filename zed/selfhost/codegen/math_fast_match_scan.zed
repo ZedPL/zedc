@@ -1,0 +1,493 @@
+//! Region scanning, IEEE-754 constant fingerprint tables, and SSA origin/return tracing for
+//! `codegen.math_fast_match`.
+//!
+//! Pure analysis module (`PortCaps = []`) over `ZirModule` arenas with iterative region traversal, zero
+//! `@sentinel` fallbacks, and exact IEEE-754 bit-pattern fingerprints.
+
+import codegen.s3_core.zir_nav.{s3_push_child_regions};
+import num.float.{F64_POS_INF_BITS, F64_SIGN_MASK, canon_f64_from_bits, canon_f64_is_nan, canon_f64_new};
+import zir.arr.{contains_int};
+import zir.ir.{
+    ZirModule,
+    zir_const_val,
+    zir_edge_fact,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Bounded traversal limits for constant-expression and region-forwarding chains.
+local SCAN_LIMIT = { #constDepth -> 3, #chainHops -> 32 };
+
+/// Named finite `f64` structural fingerprint constants matching prelude math implementations.
+MF = {
+    #zero -> 0.0,
+    #one -> 1.0,
+    #negOne -> -1.0,
+    #quarter -> 0.25,
+    #twentyFour -> 24.0,
+    #expOverflow -> 709.782712893384,
+    #expUnderflow -> -745.1332191019412,
+    #expScale -> 11.090354888959125,
+    #halfLn2 -> 0.34657359027997264,
+    #expLn2Hi -> 0.6931471803691238,
+    #expLn2Lo -> 1.9082149292705877e-10,
+    #cwHalfPiHi -> 1.5707963109016418,
+    #cwHalfPiMid -> 1.5893254712295857e-8,
+    #cwHalfPiLo -> 6.123233932053594e-17,
+    #cwInvHalfPi -> 0.6366197723675814,
+    #cwMagic -> 6755399441055744.0,
+    #halfPi -> 1.5707963267948966,
+    #pi -> 3.141592653589793,
+    #quarterPi -> 0.7853981633974483,
+    #tau -> 6.283185307179586,
+    #lnScale -> 16777216.0,
+    #invLnScale -> 0.000000059604644775390625,
+    #sqrtScale -> 4096.0,
+    #invSqrtScale -> 0.000244140625,
+    #sqrt2 -> 1.4142135623730951,
+    #invSqrt2 -> 0.7071067811865476,
+    #ln2 -> 0.6931471805599453,
+};
+
+/// Structural summary of a scanned ZIR function body for fast-math classification.
+struct FuncScan {
+    consts: Set(int),
+    unique_callees: [FuncId],
+    total_callees: int,
+    self_calls: int,
+    single_call: #none | #some(NodeId),
+    has_non_guard_prim: bool,
+    has_extra_ctrl: bool,
+    has_gamma: bool,
+    has_theta: bool,
+    parent_gamma: int ->? NodeId,
+    nodes: [NodeId],
+}
+
+/// Internal accumulator threaded across region nodes during [scan_func_shape_with_self].
+local struct ScanAcc { stack: [RegionId], seen_callees: Set(int), scan: FuncScan }
+
+/// Returns the IEEE-754 `f64` bit pattern of finite literal [x].
+fb(x: f64) -> int = canon_f64_new(x).bits;
+
+/// Converts finite `f64` literals [xs] into canonical IEEE-754 bit patterns.
+fbs(xs: [f64]) -> [int] = for x in xs { canon_f64_new(x).bits };
+
+/// Returns `true` iff IEEE-754 bit pattern [bits] represents `+0.0` or `-0.0`.
+is_zero_bits(bits: int) -> bool = bits == fb(MF[#zero]) || bits == F64_SIGN_MASK;
+
+/// Returns the canonical guard-float bit patterns (`0.0`, `-0.0`, `1.0`, `+inf`, `-inf`).
+guard_float_bits() -> [int] = [
+    fb(MF[#zero]),
+    F64_SIGN_MASK,
+    fb(MF[#one]),
+    F64_POS_INF_BITS,
+    bitOr(F64_SIGN_MASK, F64_POS_INF_BITS),
+];
+
+/// Returns allowed `f64` bit patterns for post-PE 1-arg `alg_trig_cw` clones (with inlined `sin_p`/`cos_p`).
+cw_clone_allowed_bits() -> [int] {
+    a = fbs([-1.0, 0.5, 2.0, 4.0, 0.25, 5.0e8, 6.283185307179586, 12.566370614359172]);
+    b = fbs([0.6366197723675814, 6755399441055744.0, 1.5707963109016418, 1.5893254712295857e-8]);
+    c = fbs([6.123233932053594e-17, 6.36831716351095e-25, 2.7557313707070068e-6]);
+    d = fbs([-2.5050760253406863e-8, 1.58969099521155e-10, -0.16666666666666632]);
+    e = fbs([8.33333333332249e-3, -1.984126982985795e-4, -2.7557314351390663e-7]);
+    f = fbs([2.087572321298175e-9, -1.1359647557788195e-11, 0.0416666666666666]);
+    g = fbs([-1.388888888887411e-3, 2.480158728947673e-5]);
+    guard_float_bits().concat(a).concat(b).concat(c).concat(d).concat(e).concat(f).concat(g)
+}
+
+/// Returns allowed `f64` bit patterns for iterative `Theta` or post-PE unfolded prelude `exp`/`alg_exp_r`.
+exp_allowed_bits() -> [int] {
+    a = fbs([709.782712893384, -745.1332191019412, 11.090354888959125, 0.34657359027997264]);
+    b = fbs([0.6931471803691238, 1.9082149292705877e-10, 0.6931471805599453, -1.0, 2.0, 0.5]);
+    c = fbs([16.0, -16.0, 16777216.0, 0.000000059604644775390625, 2.2250738585072014e-308]);
+    d = fbs([0.16666666666666666, 0.041666666666666664, 8.333333333333333e-3, 1.388888888888889e-3]);
+    e = fbs([1.984126984126984e-4, 2.48015873015873e-5, 2.7557319223985893e-6, 2.755731922398589e-7]);
+    f = fbs([2.505210838544172e-8, 2.08767569878681e-9, 1.6059043836821613e-10, 1.1470745597729725e-11]);
+    guard_float_bits().concat(a).concat(b).concat(c).concat(d).concat(e).concat(f)
+}
+
+/// Returns allowed `f64` bit patterns for iterative `Theta` or post-PE unfolded prelude `log`/`alg_ln_r`.
+ln_allowed_bits() -> [int] {
+    a = fbs([16777216.0, 0.000000059604644775390625, 24.0, -24.0, 1.4142135623730951]);
+    b = fbs([0.7071067811865476, 0.6931471805599453, 0.6931471803691238, 1.9082149292705877e-10]);
+    c = fbs([-1.0, 0.5, 2.0, 1.0 / 3.0, 0.2, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0, 1.0 / 13.0]);
+    d = fbs([1.0 / 15.0, 1.0 / 17.0, 1.0 / 19.0, 1.0 / 21.0, 1.0 / 23.0, 3.0, 5.0, 7.0, 9.0]);
+    e = fbs([11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0]);
+    guard_float_bits().concat(a).concat(b).concat(c).concat(d).concat(e)
+}
+
+/// Returns `true` iff [vid] is defined solely by constants and constant `#div`/`#neg` within [depth].
+local is_const_only_value(zir: ZirModule, pg: int ->? NodeId, vid: ValueId, depth: int[0..=3]) -> bool {
+    depth > 0
+        && match zir.values[trace_origin_pg(zir, pg, vid, -1)] {
+            #outOfBounds -> false,
+            vdef -> match vdef.origin {
+                #nodeOutput(node, 0) -> match zir.nodes[node] {
+                    #outOfBounds -> false,
+                    nd -> match nd.kind {
+                        #constVal(_) -> true,
+                        #prim(op) -> op is #div | #neg
+                            && match zir_node_inputs(zir, node) {
+                                #none -> false,
+                                #some(ins) -> loop i {
+                                    initial .ok = true;
+                                    while i < ins.len && ok;
+                                    ok' = is_const_only_value(zir, pg, ins[i], depth - 1);
+                                }.ok,
+                            },
+                        _ -> false,
+                    },
+                },
+                _ -> false,
+            },
+        }
+}
+
+/// Returns `true` iff primitive [op] at [nid] is a pure guard comparison, boolean op, or const `div`/`neg`.
+local is_guard_only_prim(zir: ZirModule, pg: int ->? NodeId, nid: NodeId, op: PrimOp) -> bool {
+    op is #eq | #ne | #lt | #le | #gt | #ge | #and | #or | #not
+        || op is #div | #neg
+            && match zir_node_inputs(zir, nid) {
+                #none -> false,
+                #some(ins) -> loop i {
+                    initial .ok = true;
+                    while i < ins.len && ok;
+                    ok' = is_const_only_value(zir, pg, ins[i], SCAN_LIMIT[#constDepth]);
+                }.ok,
+            }
+}
+
+/// Returns `true` iff region [rid] directly owns any non-guard primitive node (or is out of bounds).
+region_has_non_guard_prim(zir: ZirModule, scan: FuncScan, rid: RegionId) -> bool = match zir.regions[rid] {
+    #outOfBounds -> true,
+    reg -> loop i {
+        initial .bad = false;
+        while i < reg.nodes.len && !bad;
+        nid = reg.nodes[i];
+        bad' = match zir.nodes[nid] {
+            #outOfBounds -> false,
+            nd -> match nd.kind {
+                #prim(op) -> !is_guard_only_prim(zir, scan.parent_gamma, nid, op),
+                _ -> false,
+            },
+        };
+    }.bad,
+};
+
+/// Processes one ZIR node [nid] into accumulator [acc] and pushes its non-lambda child regions.
+local scan_one_node(zir: ZirModule, acc: ScanAcc, nid: NodeId, self_fid: #none | #some(FuncId)) -> ScanAcc {
+    match zir.nodes[nid] {
+        #outOfBounds -> acc,
+        nd -> {
+            (s0, seen0) = (acc.scan with { nodes = acc.scan.nodes.push(nid) }, acc.seen_callees);
+            (s1, seen1) = match nd.kind {
+                #constVal(cid) -> match zir_const_val(zir, cid) {
+                    #some(#f64(cf)) -> (s0 with { consts = s0.consts.insert(cf.bits) }, seen0),
+                    _ -> (s0, seen0),
+                },
+                #apply(#direct(callee)) -> {
+                    tot = s0.total_callees + 1;
+                    if self_fid == #some(callee) {
+                        (s0 with { total_callees = tot, self_calls = s0.self_calls + 1 }, seen0)
+                    } else {
+                        sc = if tot == 1 then #some(nid) else #none;
+                        uc = if seen0.contains(callee) then s0.unique_callees else s0.unique_callees.push(
+                            callee,
+                        );
+                        (
+                            s0 with { total_callees = tot, single_call = sc, unique_callees = uc },
+                            seen0.insert(callee),
+                        )
+                    }
+                },
+                #prim(op) -> (
+                    if is_guard_only_prim(zir, s0.parent_gamma, nid, op) then s0 else s0 with {
+                        has_non_guard_prim = true,
+                    },
+                    seen0,
+                ),
+                #gamma(branches) -> {
+                    brs: [RegionId] = match zir_region_pool_slice(zir, branches) {
+                        #none -> [],
+                        #some(xs) -> xs,
+                    };
+                    pg = loop i {
+                        initial .m = s0.parent_gamma;
+                        while i < brs.len;
+                        m*.set(brs[i], nid);
+                    }.m;
+                    (s0 with { has_gamma = true, parent_gamma = pg }, seen0)
+                },
+                #theta(_) -> (s0 with { has_theta = true }, seen0),
+                #loadParam(_) -> (s0, seen0),
+                #returnNode -> (s0, seen0),
+                _ -> (s0 with { has_extra_ctrl = true }, seen0),
+            };
+            ScanAcc(stack: s3_push_child_regions(zir, nd.kind, acc.stack), seen_callees: seen1, scan: s1)
+        },
+    }
+}
+
+/// Scans region [body] iteratively for `f64` constants, direct callees, and control structure.
+///
+/// Mirrors `crates/zed-codegen/src/math_fast_match.rs::scan_func_shape_with_self`.
+scan_func_shape_with_self(zir: ZirModule, body: RegionId, self_fid: #none | #some(FuncId)) -> FuncScan {
+    empty_s: Set(int) = Set();
+    empty_pg: int ->? NodeId = Map();
+    init_scan = FuncScan(
+        consts: empty_s,
+        unique_callees: [],
+        total_callees: 0,
+        self_calls: 0,
+        single_call: #none,
+        has_non_guard_prim: false,
+        has_extra_ctrl: false,
+        has_gamma: false,
+        has_theta: false,
+        parent_gamma: empty_pg,
+        nodes: [],
+    );
+    loop {
+        initial .acc = ScanAcc(stack: [body], seen_callees: empty_s, scan: init_scan);
+        initial visited: Set(int) = empty_s;
+        while acc.stack.len > 0;
+        (rest, rid) = acc.stack.pop();
+        a0 = acc with { stack = rest };
+        if visited.contains(rid) {
+            acc' = a0;
+        } else {
+            visited' = visited.insert(rid);
+            acc' = match zir.regions[rid] {
+                #outOfBounds -> a0,
+                reg -> loop i {
+                    initial .cur = a0;
+                    while i < reg.nodes.len;
+                    cur' = scan_one_node(zir, cur, reg.nodes[i], self_fid);
+                }.cur,
+            };
+        };
+    }.acc.scan
+}
+
+/// Scans region [body] without distinguishing self-calls (mirrors `scan_func_shape`).
+scan_func_shape(zir: ZirModule, body: RegionId) -> FuncScan = scan_func_shape_with_self(zir, body, #none);
+
+/// Returns `true` iff every non-NaN `f64` constant in [scan] appears in [allowed] bit patterns.
+all_consts_allowed(scan: FuncScan, allowed: [int]) -> bool {
+    cs = scan.consts.orderedValues;
+    loop i {
+        initial .ok = true;
+        while i < cs.len && ok;
+        ok' = canon_f64_is_nan(canon_f64_from_bits(cs[i])) || contains_int(allowed, cs[i]);
+    }.ok
+}
+
+/// Returns `true` iff [scan] contains every `f64` bit pattern in [req].
+has_all_bits(scan: FuncScan, req: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < req.len && ok;
+    ok' = scan.consts.contains(req[i]);
+}.ok;
+
+/// Advances one step backward along `LoadParam`/`RegionParam` forwarding from [cur].
+local step_param_origin(zir: ZirModule, pg: int ->? NodeId, cur: ValueId) -> #none
+    | #some(ValueId) = match zir.values[cur] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+        #nodeOutput(node, 0) -> match zir.nodes[node] {
+            #outOfBounds -> #none,
+            nd -> match nd.kind {
+                #loadParam(pidx) -> match zir.regions[vdef.region] {
+                    #outOfBounds -> #none,
+                    reg -> match reg.params[pidx] { #outOfBounds -> #none, p -> #some(p) },
+                },
+                _ -> #none,
+            },
+        },
+        #regionParam(reg_id, pidx) -> if pg.contains(reg_id) {
+            match zir_node_inputs(zir, pg.get(reg_id)) {
+                #none -> #none,
+                #some(gins) -> match gins[1 + pidx] { #outOfBounds -> #none, cap -> #some(cap) },
+            }
+        } else { #none },
+        _ -> #none,
+    },
+};
+
+/// Traces [vid] backward through `#loadParam`/`#regionParam` captures using parent-gamma map [pg].
+local trace_origin_pg(
+    zir: ZirModule,
+    pg: int ->? NodeId,
+    vid: ValueId,
+    stop_at: ValueId,
+) -> ValueId = loop step {
+    initial .cur = vid;
+    initial stop = false;
+    while step < SCAN_LIMIT[#chainHops] && !stop;
+    (cur', stop') = if cur == stop_at { (cur, true) } else {
+        match step_param_origin(zir, pg, cur) { #none -> (cur, true), #some(nv) -> (nv, false) }
+    };
+}.cur;
+
+/// Traces [vid] backward through `#loadParam`/`#regionParam` captures, stopping early at [stop_at].
+trace_origin_val(zir: ZirModule, scan: FuncScan, vid: ValueId, stop_at: ValueId) -> ValueId = trace_origin_pg(
+    zir,
+    scan.parent_gamma,
+    vid,
+    stop_at,
+);
+
+/// Returns `true` iff [vid] traces directly through params/captures to [body] param 0.
+value_is_raw_param(
+    zir: ZirModule,
+    body: RegionId,
+    scan: FuncScan,
+    vid: ValueId,
+) -> bool = match zir.regions[body] {
+    #outOfBounds -> false,
+    breg -> match breg.params[0] {
+        #outOfBounds -> false,
+        bp0 -> trace_origin_val(zir, scan, vid, bp0) == bp0,
+    },
+};
+
+/// Returns `true` iff arg 0 of [call_nid] traces directly through params/captures to [body] param 0.
+call_arg0_is_raw_param(
+    zir: ZirModule,
+    body: RegionId,
+    scan: FuncScan,
+    call_nid: NodeId,
+) -> bool = match zir_node_inputs(zir, call_nid) {
+    #none -> false,
+    #some(ins) -> match ins[0] { #outOfBounds -> false, v -> value_is_raw_param(zir, body, scan, v) },
+};
+
+/// Returns `true` iff any non-`#returnNode` node in [rnodes] consumes [vid].
+used_in_region_body(zir: ZirModule, rnodes: [NodeId], vid: ValueId) -> bool = loop i {
+    initial .used = false;
+    while i < rnodes.len && !used;
+    nid = rnodes[i];
+    used' = match zir.nodes[nid] {
+        #outOfBounds -> false,
+        nd -> !(nd.kind is #returnNode)
+            && match zir_node_inputs(zir, nid) { #none -> false, #some(ins) -> contains_int(ins, vid) },
+    };
+}.used;
+
+/// Returns `true` iff the sole result of [call_nid] flows unmodified straight out of [body].
+call_returns_directly(
+    zir: ZirModule,
+    body: RegionId,
+    scan: FuncScan,
+    call_nid: NodeId,
+) -> bool = match zir_node_outputs(zir, call_nid) {
+    #none -> false,
+    #some(outs) -> outs.len == 1
+        && loop step {
+            initial cur = outs[0];
+            initial .ok = false;
+            initial stop = false;
+            while step < SCAN_LIMIT[#chainHops] && !ok && !stop;
+            (cur', ok', stop') = match zir.values[cur] {
+                #outOfBounds -> (cur, false, true),
+                vdef -> match zir.regions[vdef.region] {
+                    #outOfBounds -> (cur, false, true),
+                    reg -> if reg.results.len != 1
+                        || reg.results[0] != cur
+                        || used_in_region_body(zir, reg.nodes, cur) { (cur, false, true) } else if vdef.region
+                        == body { (cur, true, false) } else if scan.parent_gamma.contains(vdef.region) {
+                        match zir_node_outputs(zir, scan.parent_gamma.get(vdef.region)) {
+                            #some(gouts) -> if gouts.len == 1 then (gouts[0], false, false) else (
+                                cur,
+                                false,
+                                true,
+                            ),
+                            #none -> (cur, false, true),
+                        }
+                    } else { (cur, false, true) },
+                },
+            };
+        }.ok,
+};
+
+/// Returns `true` iff any callee in [callees] contains every `f64` bit pattern in [req_bits].
+any_callee_has_all(zir: ZirModule, callees: [FuncId], req_bits: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < callees.len && !hit;
+    hit' = match zir.funcs[callees[i]] {
+        #outOfBounds -> false,
+        fd -> has_all_bits(scan_func_shape_with_self(zir, fd.body, #none), req_bits),
+    };
+}.hit;
+
+/// Resolves [vid] to its constant [ConstVal] if defined directly by `#constVal`.
+resolve_const_val(zir: ZirModule, vid: ValueId) -> #none | #some(ConstVal) = match zir.values[vid] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+        #nodeOutput(node, _) -> match zir.nodes[node] {
+            #outOfBounds -> #none,
+            nd -> match nd.kind { #constVal(cid) -> zir_const_val(zir, cid), _ -> #none },
+        },
+        #regionParam(_, _) -> #none,
+    },
+};
+
+/// Resolves [vid] (traced through param captures) to its `f64` IEEE-754 bit pattern.
+resolve_const_f64_traced(zir: ZirModule, scan: FuncScan, vid: ValueId) -> #none
+    | #some(int) = match resolve_const_val(zir, trace_origin_val(zir, scan, vid, -1)) {
+    #some(#f64(cf)) -> #some(cf.bits),
+    _ -> #none,
+};
+
+/// Extracts `(op, in0, in1)` when traced [vid] is output 0 of a binary `#prim(op)` node.
+val_prim2(zir: ZirModule, scan: FuncScan, vid: ValueId) -> #none
+    | #some((PrimOp, ValueId, ValueId)) = match zir.values[trace_origin_val(zir, scan, vid, -1)] {
+    #outOfBounds -> #none,
+    vd -> match vd.origin {
+        #nodeOutput(nid, 0) -> match zir.nodes[nid] {
+            #outOfBounds -> #none,
+            nd -> match (nd.kind, zir_node_inputs(zir, nid)) {
+                (#prim(op), #some(ins)) -> if ins.len == 2 then #some((op, ins[0], ins[1])) else #none,
+                _ -> #none,
+            },
+        },
+        _ -> #none,
+    },
+};
+
+/// Returns `true` iff [vid] evaluates to `+Inf` (when [want_inf]) or `NaN` (when `!want_inf`), including
+/// unfolded `1.0 / +0.0` and `0.0 / 0.0`.
+val_is_special_f64(zir: ZirModule, scan: FuncScan, vid: ValueId, want_inf: bool) -> bool {
+    tv = trace_origin_val(zir, scan, vid, -1);
+    match resolve_const_val(zir, tv) {
+        #some(#f64(cf)) -> if want_inf then cf.bits == F64_POS_INF_BITS else canon_f64_is_nan(cf),
+        _ -> match val_prim2(zir, scan, tv) {
+            #some((#div, a, b)) -> match (
+                resolve_const_f64_traced(zir, scan, a),
+                resolve_const_f64_traced(zir, scan, b),
+            ) {
+                (#some(ba), #some(bb)) -> if want_inf then ba == fb(MF[#one])
+                    && bb == fb(MF[#zero]) else is_zero_bits(ba) && is_zero_bits(bb),
+                _ -> false,
+            },
+            _ -> false,
+        },
+    }
+}
+
+/// Returns `true` iff edge [vid] has scalar floating-point type (`#f64`, or `#f32` when [allow_f32]).
+edge_is_float(zir: ZirModule, vid: ValueId, allow_f32: bool) -> bool = match zir_edge_fact(zir, vid) {
+    #some(f) -> f.ty is #f64 || allow_f32 && f.ty is #f32,
+    #none -> false,
+};
+
+/// Returns `true` iff edge [vid] has exact integer type `#int`.
+edge_is_int(zir: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(zir, vid) {
+    #some(f) -> f.ty is #int,
+    #none -> false,
+};

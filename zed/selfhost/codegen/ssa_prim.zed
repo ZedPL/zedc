@@ -1,0 +1,455 @@
+//! Constant and scalar primitive operation SSA lowering (`R1-08a` + `proof-opts` + `bv_peephole`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim.rs
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{
+    FuncValMap,
+    IrFunc,
+    box_to_word_ir,
+    convert_repr_ir,
+    func_val_map_get,
+    ir_emit1,
+    ir_emit_inst,
+    ir_iconst,
+    unbox_from_word_ir,
+};
+import codegen.s3_core.error.{CodegenError, codegen_backend_err};
+import codegen.s3_core.opt_plan.{ConstScalar, NodeOptInfo};
+import codegen.ssa_coll.{
+    emit_array_get,
+    emit_array_slice,
+    emit_atom_is,
+    emit_atom_wrap,
+    emit_is_any_atom,
+    emit_record_op,
+    emit_tuple_get,
+    emit_word_seq_alloc,
+};
+import codegen.ssa_fast_div.{
+    emit_const_euclid_div_ir,
+    emit_const_euclid_mod_ir,
+    emit_i64_mul_const_ir,
+    emit_inline_euclid_div_ir,
+    emit_inline_euclid_mod_ir,
+    find_ir_const_i64,
+    try_emit_bv_peephole_ir,
+    try_emit_word_const_fast_ir,
+};
+import codegen.ssa_prim_boxed.{try_emit_boxed_int_fast};
+import codegen.ssa_restitute_ops.{has_dismantle_take};
+import intern.interner.{sym_id};
+import rt.text_ws.{utf8_bytes};
+import rt.word_small.{word_small_bytes, word_small_str_from_bytes};
+import zir.bytes.{int_fits_i64};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ids.{ConstId, NodeId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Encodes a scalar/boxed `PrimOp` into its compact C-ABI opcode (`1..=24`), fail-closed on others.
+///
+/// Matches Rust `zed_codegen::ssa_prim::prim_opcode` 1-to-1.
+prim_opcode(op: PrimOp) -> #ok(int) | #err(CodegenError) = match op {
+    #add -> #ok(1),
+    #sub -> #ok(2),
+    #mul -> #ok(3),
+    #div -> #ok(4),
+    #mod -> #ok(5),
+    #neg -> #ok(6),
+    #abs -> #ok(7),
+    #pow -> #ok(8),
+    #eq -> #ok(9),
+    #ne -> #ok(10),
+    #lt -> #ok(11),
+    #le -> #ok(12),
+    #gt -> #ok(13),
+    #ge -> #ok(14),
+    #and -> #ok(15),
+    #or -> #ok(16),
+    #not -> #ok(17),
+    #xor -> #ok(18),
+    #bitAnd -> #ok(19),
+    #bitOr -> #ok(20),
+    #bitXor -> #ok(21),
+    #bitNot -> #ok(22),
+    #shl -> #ok(23),
+    #shr -> #ok(24),
+    _ -> #err(codegen_backend_err("primitive op has no scalar C-ABI opcode")),
+};
+
+/// Emits a folded compile-time [ConstScalar] into [f] with representation [repr].
+emit_const_scalar(f: IrFunc, cs: ConstScalar, repr: ValRepr) -> (IrFunc, SsaVal) {
+    raw = match cs {
+        #unit -> (f, #unit),
+        #bool(b) -> {
+            (f1, r) = ir_iconst(f, #i8, if b { 1 } else { 0 });
+            (f1, #boolReg(r))
+        },
+        #int(n) -> {
+            (f1, r) = ir_iconst(f, #i64, n);
+            (f1, #i64Reg(r))
+        },
+        #f32Bits(bits) -> {
+            (f1, r) = ir_emit1(f, "f32const", #f32, [], bits, "");
+            (f1, #f32Reg(r))
+        },
+        #f64Bits(bits) -> {
+            (f1, r) = ir_emit1(f, "f64const", #f64, [], bits, "");
+            (f1, #f64Reg(r))
+        },
+    };
+    (f_raw, sv) = raw;
+    convert_repr_ir(f_raw, sv, repr)
+}
+
+/// Lowers one ZIR constant pool entry [cid] into [f] with representation [repr].
+emit_const(f: IrFunc, zir: ZirModule, ctx_reg: int, atoms_reg: int, cid: ConstId, repr: ValRepr) -> #ok(
+    (IrFunc, SsaVal),
+)
+    | #err(CodegenError) {
+    match zir_const_val(zir, cid) {
+        #none -> #err(codegen_backend_err("missing constant pool entry")),
+        #some(cv) -> match cv {
+            #unit -> #ok(convert_repr_ir(f, #unit, repr)),
+            #bool(b) -> #ok(emit_const_scalar(f, #bool(b), repr)),
+            #int(n) -> if int_fits_i64(n) { #ok(emit_const_scalar(f, #int(n), repr)) } else {
+                (f1, rs) = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], n, "zed_jit_const_bigint", 2);
+                #ok(unbox_pair(f1, rs, repr))
+            },
+            #f64(cf) -> #ok(emit_const_scalar(f, #f64Bits(cf.bits), repr)),
+            #f32(cf) -> #ok(emit_const_scalar(f, #f32Bits(cf.bits), repr)),
+            #atom(sym) -> {
+                (f1, r) = ir_iconst(f, #i64, sym.raw);
+                #ok(convert_repr_ir(f1, #atomReg(r), repr))
+            },
+            #str(s) -> match word_small_str_from_bytes(utf8_bytes(s)) {
+                #none -> {
+                    (f1, rs) = ir_emit_inst(
+                        f,
+                        "call",
+                        #i64,
+                        [ctx_reg, atoms_reg],
+                        cid,
+                        "zed_jit_const_str",
+                        2,
+                    );
+                    #ok(unbox_pair(f1, rs, repr))
+                },
+                w -> {
+                    (f1, tr) = ir_iconst(f, #i64, w.tag);
+                    (f2, pr) = ir_iconst(f1, #i64, w.payload);
+                    #ok(unbox_from_word_ir(f2, tr, pr, repr))
+                },
+            },
+            #bytes(bs) -> match word_small_bytes(bs) {
+                #none -> {
+                    (f1, rs) = ir_emit_inst(
+                        f,
+                        "call",
+                        #i64,
+                        [ctx_reg, atoms_reg],
+                        cid,
+                        "zed_jit_const_bytes",
+                        2,
+                    );
+                    #ok(unbox_pair(f1, rs, repr))
+                },
+                w -> {
+                    (f1, tr) = ir_iconst(f, #i64, w.tag);
+                    (f2, pr) = ir_iconst(f1, #i64, w.payload);
+                    #ok(unbox_from_word_ir(f2, tr, pr, repr))
+                },
+            },
+            #rat(_) -> {
+                (f1, rs) = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], cid, "zed_jit_const_rat", 2);
+                #ok(unbox_pair(f1, rs, repr))
+            },
+        },
+    }
+}
+
+/// Emits unboxed signed `i64` arithmetic/comparison when overflow/div-by-zero checks are proved safe,
+/// applying `bv_peephole` (`ClearLowestSetBit`, `a +/- (-b)`) prior to standard lowering.
+local try_unboxed_i64_bin(
+    f: IrFunc,
+    op: PrimOp,
+    a_reg: int,
+    b_reg: int,
+    nopt: NodeOptInfo,
+    out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) {
+    match try_emit_bv_peephole_ir(f, op, a_reg, b_reg, nopt.elide_overflow) {
+        #some((f1, r)) -> #some(convert_repr_ir(f1, #i64Reg(r), out_repr)),
+        #none -> {
+            ca = find_ir_const_i64(f, a_reg);
+            cb = find_ir_const_i64(f, b_reg);
+            match op {
+                #add -> if nopt.elide_overflow {
+                    (f1, r) = if cb == #some(0) { (f, a_reg) } else if ca == #some(0) { (f, b_reg) } else {
+                        ir_emit1(f, "iadd", #i64, [a_reg, b_reg], 0, "")
+                    };
+                    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                } else { #none },
+                #sub -> if nopt.elide_overflow {
+                    (f1, r) = if cb == #some(0) { (f, a_reg) } else {
+                        ir_emit1(f, "isub", #i64, [a_reg, b_reg], 0, "")
+                    };
+                    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                } else { #none },
+                #mul -> if nopt.elide_overflow {
+                    (f1, r) = match cb {
+                        #some(c) -> emit_i64_mul_const_ir(f, a_reg, c),
+                        #none -> match ca {
+                            #some(c) -> emit_i64_mul_const_ir(f, b_reg, c),
+                            #none -> ir_emit1(f, "imul", #i64, [a_reg, b_reg], 0, ""),
+                        },
+                    };
+                    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                } else { #none },
+                #div -> {
+                    fast_d = match cb {
+                        #some(d) -> if d > 0 || d == -1 && nopt.elide_overflow {
+                            emit_const_euclid_div_ir(f, a_reg, d)
+                        } else { #none },
+                        #none -> #none,
+                    };
+                    match fast_d {
+                        #some((f1, r)) -> #some(convert_repr_ir(f1, #i64Reg(r), out_repr)),
+                        #none -> if nopt.elide_div_zero && nopt.elide_overflow {
+                            (f1, r) = emit_inline_euclid_div_ir(f, a_reg, b_reg);
+                            #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                        } else { #none },
+                    }
+                },
+                #mod -> {
+                    fast_m = match cb {
+                        #some(d) -> if d > 0 { emit_const_euclid_mod_ir(f, a_reg, d) } else { #none },
+                        #none -> #none,
+                    };
+                    match fast_m {
+                        #some((f1, r)) -> #some(convert_repr_ir(f1, #i64Reg(r), out_repr)),
+                        #none -> if nopt.elide_div_zero {
+                            (f1, r) = emit_inline_euclid_mod_ir(f, a_reg, b_reg);
+                            #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                        } else { #none },
+                    }
+                },
+                (#eq | #ne | #lt | #le | #gt | #ge) -> {
+                    cc = match op {
+                        #eq -> "eq",
+                        #ne -> "ne",
+                        #lt -> "slt",
+                        #le -> "sle",
+                        #gt -> "sgt",
+                        #ge -> "sge",
+                    };
+                    (f1, b) = ir_emit1(f, "icmp", #i8, [a_reg, b_reg], 0, cc);
+                    #some(convert_repr_ir(f1, #boolReg(b), out_repr))
+                },
+                (#bitAnd | #bitOr | #bitXor) -> {
+                    mnem = match op { #bitAnd -> "band", #bitOr -> "bor", #bitXor -> "bxor" };
+                    (f1, r) = ir_emit1(f, mnem, #i64, [a_reg, b_reg], 0, "");
+                    #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+                },
+                _ -> #none,
+            }
+        },
+    }
+}
+
+/// Emits unboxed IEEE `f32`/`f64` binary arithmetic/comparison (boundary-only NaN canonicalization).
+local try_unboxed_float_bin(
+    f: IrFunc,
+    op: PrimOp,
+    a_reg: int,
+    b_reg: int,
+    is_f32: bool,
+    out_repr: ValRepr,
+) -> #none | #some((IrFunc, SsaVal)) = match op {
+    (#add | #sub | #mul | #div) -> {
+        mnem = match op { #add -> "fadd", #sub -> "fsub", #mul -> "fmul", #div -> "fdiv" };
+        ty = if is_f32 { #f32 } else { #f64 };
+        (f1, r) = ir_emit1(f, mnem, ty, [a_reg, b_reg], 0, "");
+        sv = if is_f32 { #f32Reg(r) } else { #f64Reg(r) };
+        #some(convert_repr_ir(f1, sv, out_repr))
+    },
+    (#eq | #ne | #lt | #le | #gt | #ge) -> {
+        cc = match op { #eq -> "eq", #ne -> "ne", #lt -> "lt", #le -> "le", #gt -> "gt", #ge -> "ge" };
+        (f1, b) = ir_emit1(f, "fcmp", #i8, [a_reg, b_reg], 0, cc);
+        #some(convert_repr_ir(f1, #boolReg(b), out_repr))
+    },
+    _ -> #none,
+};
+
+/// Emits unboxed IEEE `f32`/`f64` unary `fneg`/`fabs` (boundary-only NaN canonicalization).
+local try_unboxed_float_un(f: IrFunc, op: PrimOp, a_reg: int, is_f32: bool, out_repr: ValRepr) -> #none
+    | #some((IrFunc, SsaVal)) = match op {
+    (#neg | #abs) -> {
+        mnem = match op { #neg -> "fneg", #abs -> "fabs" };
+        ty = if is_f32 { #f32 } else { #f64 };
+        (f1, r) = ir_emit1(f, mnem, ty, [a_reg], 0, "");
+        sv = if is_f32 { #f32Reg(r) } else { #f64Reg(r) };
+        #some(convert_repr_ir(f1, sv, out_repr))
+    },
+    _ -> #none,
+};
+
+/// Lowers a boxed or unboxed scalar `PrimOp` with C-ABI opcode [code].
+local emit_scalar_opcode(
+    f: IrFunc,
+    vmap: FuncValMap,
+    ctx_reg: int,
+    atoms_reg: int,
+    op: PrimOp,
+    code: int,
+    inputs: [ValueId],
+    nopt: NodeOptInfo,
+    out_repr: ValRepr,
+) -> #ok((IrFunc, SsaVal)) {
+    if inputs.len == 2 {
+        sv0 = match func_val_map_get(vmap, inputs[0]) { #some(v) -> v, #none -> #unit };
+        sv1 = match func_val_map_get(vmap, inputs[1]) { #some(v) -> v, #none -> #unit };
+        fast = match sv0 {
+            #i64Reg(a) -> match sv1 {
+                #i64Reg(b) -> try_unboxed_i64_bin(f, op, a, b, nopt, out_repr),
+                _ -> #none,
+            },
+            #f32Reg(a) -> match sv1 {
+                #f32Reg(b) -> try_unboxed_float_bin(f, op, a, b, true, out_repr),
+                _ -> #none,
+            },
+            #f64Reg(a) -> match sv1 {
+                #f64Reg(b) -> try_unboxed_float_bin(f, op, a, b, false, out_repr),
+                _ -> #none,
+            },
+            _ -> #none,
+        };
+        fast2 = match fast {
+            #some(res) -> #some(res),
+            #none -> try_emit_word_const_fast_ir(f, ctx_reg, atoms_reg, op, sv0, sv1, out_repr, 0, false),
+        };
+        fast3 = match fast2 {
+            #some(res) -> #some(res),
+            #none -> try_emit_boxed_int_fast(f, ctx_reg, atoms_reg, op, code, sv0, sv1, out_repr),
+        };
+        match fast3 {
+            #some(res) -> #ok(res),
+            #none -> {
+                f1, w0 = box_to_word_ir(f, sv0);
+                t0, p0 = w0;
+                f2, w1 = box_to_word_ir(f1, sv1);
+                t1, p1_r = w1;
+                (f3, op_r) = ir_iconst(f2, #i32, code);
+                (f4, rs) = ir_emit_inst(
+                    f3,
+                    "call",
+                    #i64,
+                    [ctx_reg, op_r, atoms_reg, t0, p0, t1, p1_r],
+                    0,
+                    "zed_jit_prim_binary",
+                    2,
+                );
+                #ok(unbox_pair(f4, rs, out_repr))
+            },
+        }
+    } else { emit_scalar_unary(f, vmap, ctx_reg, atoms_reg, op, code, inputs, out_repr) }
+}
+
+/// Lowers a unary scalar `PrimOp` with unboxed float fast path or `zed_jit_prim_unary` fallback.
+local emit_scalar_unary(
+    f: IrFunc,
+    vmap: FuncValMap,
+    ctx_reg: int,
+    atoms_reg: int,
+    op: PrimOp,
+    code: int,
+    inputs: [ValueId],
+    out_repr: ValRepr,
+) -> #ok((IrFunc, SsaVal)) {
+    sv0 = if inputs.len > 0 {
+        match func_val_map_get(vmap, inputs[0]) { #some(v) -> v, #none -> #unit }
+    } else { #unit };
+    fast_u = match sv0 {
+        #f32Reg(a) -> try_unboxed_float_un(f, op, a, true, out_repr),
+        #f64Reg(a) -> try_unboxed_float_un(f, op, a, false, out_repr),
+        _ -> #none,
+    };
+    match fast_u {
+        #some(res) -> #ok(res),
+        #none -> {
+            f1, w0 = box_to_word_ir(f, sv0);
+            t0, p0 = w0;
+            (f2, op_r) = ir_iconst(f1, #i32, code);
+            (f3, rs) = ir_emit_inst(
+                f2,
+                "call",
+                #i64,
+                [ctx_reg, op_r, atoms_reg, t0, p0],
+                0,
+                "zed_jit_prim_unary",
+                2,
+            );
+            #ok(unbox_pair(f3, rs, out_repr))
+        },
+    }
+}
+
+/// Lowers one ZIR `NodeKind::Prim(op)` node into SSA IR (fast paths + runtime C-ABI dispatch).
+emit_prim(
+    f: IrFunc,
+    rc: ModuleRcPlan,
+    vmap: FuncValMap,
+    ctx_reg: int,
+    atoms_reg: int,
+    nid: NodeId,
+    op: PrimOp,
+    inputs: [ValueId],
+    nopt: NodeOptInfo,
+    out_repr: ValRepr,
+) -> #ok((IrFunc, SsaVal)) | #err(CodegenError) {
+    reuse_id = match nopt.reuse_from { #some(v) -> v, #none -> -1 };
+    dismantle = has_dismantle_take(rc, nid);
+    match op {
+        #tupleMake -> #ok(emit_word_seq_alloc(f, vmap, ctx_reg, atoms_reg, inputs, reuse_id, true)),
+        #arrayMake -> #ok(emit_word_seq_alloc(f, vmap, ctx_reg, atoms_reg, inputs, reuse_id, false)),
+        #tupleGet(idx) -> #ok(emit_tuple_get(f, vmap, ctx_reg, atoms_reg, inputs, idx, out_repr, dismantle)),
+        #arrayGet -> #ok(emit_array_get(f, vmap, ctx_reg, atoms_reg, inputs, out_repr, nopt.elide_bounds)),
+        #arraySlice -> #ok(emit_array_slice(f, vmap, ctx_reg, atoms_reg, inputs, out_repr)),
+        #atomWrap(tag) -> #ok(emit_atom_wrap(f, vmap, ctx_reg, atoms_reg, tag, inputs, reuse_id)),
+        #atomIs(tag) -> #ok(emit_atom_is(f, vmap, ctx_reg, inputs, tag, out_repr)),
+        #isAnyAtom -> #ok(emit_is_any_atom(f, vmap, ctx_reg, inputs, out_repr)),
+        #recordMake -> #ok(
+            emit_record_op(
+                f,
+                vmap,
+                ctx_reg,
+                atoms_reg,
+                "zed_jit_record_make_owned",
+                inputs,
+                sym_id(0),
+                out_repr,
+            ),
+        ),
+        #recordGet(sym) -> {
+            sn = if dismantle { "zed_jit_record_take_owned" } else { "zed_jit_record_get_owned" };
+            #ok(emit_record_op(f, vmap, ctx_reg, atoms_reg, sn, inputs, sym, out_repr))
+        },
+        #recordWith(sym) -> #ok(
+            emit_record_op(f, vmap, ctx_reg, atoms_reg, "zed_jit_record_with_owned", inputs, sym, out_repr),
+        ),
+        _ -> match prim_opcode(op) {
+            #err(_) -> {
+                (f1, rs) = ir_emit_inst(f, "call", #i64, [ctx_reg, atoms_reg], nid, "zed_jit_prim_ext", 2);
+                #ok(unbox_pair(f1, rs, out_repr))
+            },
+            #ok(code) -> emit_scalar_opcode(f, vmap, ctx_reg, atoms_reg, op, code, inputs, nopt, out_repr),
+        },
+    }
+}
+
+local unbox_pair(f: IrFunc, rs: [int], repr: ValRepr) -> (IrFunc, SsaVal) {
+    r0 = if rs.len > 0 { rs[0] } else { 0 };
+    r1 = if rs.len > 1 { rs[1] } else { 0 };
+    unbox_from_word_ir(f, r0, r1, repr)
+}

@@ -1,0 +1,384 @@
+//! Lean pure-Zed ARM64 (AArch64) full native backend facade, core self-check (`< 1 MB` AOT ELF), and
+//! hardware-PMU `1x -> 8x` scaling probes (`PortCaps = []`).
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import ct_verify.{verify_ct_dit};
+import decode.{decode_word, inst_eq, roundtrip_ok};
+import encode.{ArmInst, encode_inst, mk_inst, words_to_bytes};
+import ir.{IrFunc};
+import ir_consts.{IR_INTRIN_ID, IR_OP};
+import isa_tiers.{cond_eq, cond_lt, cond_ne, gi, o1_isa_dit_probe};
+import lower.{arm64_compile_cfg_fn};
+import lower_ctrl.{arm64_patch_branch26};
+import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
+import mop_verify.{verify_meets_with_relocs};
+import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
+import phi_moves.{resolve_parallel_moves};
+import programs.{prog_theta_fact};
+import programs_ext.{prog_bad_cryptosafe, prog_bench_cfg, prog_cryptosafe_select, prog_tail_fact};
+import r8_probes.{bench_validate_dom_cfg, prog_bench_comb_cfg, prog_bench_diamond_cfg};
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+local A64_SAMPLE_OP_COUNT = A64_OP[#nop] + 1;
+
+/// Expected ELF64/Mach-O 64 object header offsets, magic bytes, and minimum size floor.
+local OBJ_HDR = {
+    #elf_machine_off <-> 18,
+    #elf_em_aarch64 <-> 183,
+    #macho_magic_off <-> 0,
+    #macho_magic_b0 <-> 207,
+    #min_bytes <-> 256,
+};
+
+/// Canonical sample immediates and displacements for 76-opcode round-trip verification.
+local SAMPLE_IMM = {
+    #alu -> 42,
+    #mov16 -> 4660,
+    #adr_off -> -24,
+    #adrp_page -> 3,
+    #uoff -> 32,
+    #unscaled -> -16,
+    #pair_pre -> -32,
+    #pair_post -> 32,
+    #pair_off -> 16,
+    #br_off -> -16,
+    #bcond_off -> 28,
+    #cbz_off -> 20,
+    #bcond_sweep_base -> -24,
+};
+
+/// Self-check fixture parameters and packed status-word radix weights.
+local SELF_CHK = {
+    #status_ok -> 0,
+    #status_err -> -1,
+    #ct_secret_mask -> 7,
+    #cs_mode -> 1,
+    #bad_cs_branch -> 0,
+    #bad_cs_div -> 1,
+    #w_rt -> 100000,
+    #w_meets -> 10000,
+    #w_ct -> 1000,
+    #w_neg -> 100,
+    #w_patch -> 10,
+    #pack_scale -> 10000,
+};
+
+/// Probe register fixtures and frame layout constants for regalloc/lowering parity checks.
+local PROBE_CFG = {
+    #gpr_a -> 19,
+    #gpr_b -> 20,
+    #gpr_c -> 21,
+    #fp_a -> 8,
+    #fp_b -> 9,
+    #fp_c -> 10,
+    #no_spill -> -1,
+    #save_gpr_off -> 16,
+    #save_fp_off -> 40,
+    #frame_bytes -> 64,
+    #max_live -> 6,
+    #patch_disp -> 32,
+    #pack_hundred -> 100,
+};
+
+/// Returns a canonical representative `ArmInst` for low opcodes (`A64_OP_ADD_IMM..=A64_OP_LDP_OFF`).
+local sample_inst_lo(op: int) -> ArmInst {
+    if op <= A64_OP[#adds_imm] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], 0, 0, SAMPLE_IMM[#alu], 0, 0)
+    } else if op == A64_OP[#subs_imm] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], 0, 0, SAMPLE_IMM[#alu], 0, A64_ENC[#add_imm_shift12])
+    } else if op == A64_OP[#cmp_imm] {
+        mk_inst(op, A64_REG[#zr], A64_REG[#x2], 0, 0, SAMPLE_IMM[#alu], 0, 0)
+    } else if op <= A64_OP[#subs_reg] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0)
+    } else if op == A64_OP[#cmp_reg] {
+        mk_inst(op, A64_REG[#zr], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0)
+    } else if op == A64_OP[#neg] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#zr], A64_REG[#x3], 0, 0, 0, 0)
+    } else if op == A64_OP[#mul] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], A64_REG[#zr], 0, 0, 0)
+    } else if op == A64_OP[#madd] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], A64_REG[#x4], 0, 0, 0)
+    } else if op <= A64_OP[#asrv] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0)
+    } else if op == A64_OP[#csel] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, cond_ne(), 0)
+    } else if op == A64_OP[#cset] { mk_inst(op, A64_REG[#x1], 0, 0, 0, 0, cond_eq(), 0) } else if op
+        <= A64_OP[#movn] {
+        mk_inst(op, A64_REG[#x1], 0, 0, 0, SAMPLE_IMM[#mov16], 0, A64_ENC[#hw_shift_16])
+    } else if op == A64_OP[#adr] { mk_inst(op, A64_REG[#x1], 0, 0, 0, SAMPLE_IMM[#adr_off], 0, 0) } else if op
+        == A64_OP[#adrp] { mk_inst(op, A64_REG[#x1], 0, 0, 0, SAMPLE_IMM[#adrp_page], 0, 0) } else if op
+        <= A64_OP[#str_uoff] {
+        mk_inst(op, A64_REG[#x8], A64_REG[#fp], 0, 0, SAMPLE_IMM[#uoff], 0, 0)
+    } else if op <= A64_OP[#str_reg] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0)
+    } else if op <= A64_OP[#stur] {
+        mk_inst(op, A64_REG[#x1], A64_REG[#fp], 0, 0, SAMPLE_IMM[#unscaled], 0, 0)
+    } else if op == A64_OP[#stp_pre] {
+        mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], SAMPLE_IMM[#pair_pre], 0, 0)
+    } else if op == A64_OP[#ldp_post] {
+        mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], SAMPLE_IMM[#pair_post], 0, 0)
+    } else { mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], SAMPLE_IMM[#pair_off], 0, 0) }
+}
+
+/// Returns a canonical representative `ArmInst` for high opcodes (`A64_OP_FADD_D..=A64_OP_NOP`).
+local sample_inst_hi(op: int) -> ArmInst {
+    if op <= A64_OP[#fdiv_d] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+        <= A64_OP[#fmov_dd] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+        == A64_OP[#fmadd_d] {
+        mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0)
+    } else if op == A64_OP[#fcmp_d] { mk_inst(op, 0, A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+        <= A64_OP[#fmov_xd] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+        <= A64_OP[#str_d_uoff] {
+        mk_inst(op, A64_REG[#x8], A64_REG[#fp], 0, 0, SAMPLE_IMM[#uoff], 0, 0)
+    } else if op == A64_OP[#stp_d_pre] {
+        mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], SAMPLE_IMM[#pair_pre], 0, 0)
+    } else if op == A64_OP[#ldp_d_post] {
+        mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], SAMPLE_IMM[#pair_post], 0, 0)
+    } else if op <= A64_OP[#umov_w_b] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+        <= A64_OP[#pmull_1d] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+        <= A64_OP[#bl] { mk_inst(op, 0, 0, 0, 0, SAMPLE_IMM[#br_off], 0, 0) } else if op == A64_OP[#b_cond] {
+        mk_inst(op, 0, 0, 0, 0, SAMPLE_IMM[#bcond_off], cond_lt(), 0)
+    } else if op <= A64_OP[#cbnz] {
+        mk_inst(op, A64_REG[#x16], 0, 0, 0, SAMPLE_IMM[#cbz_off], 0, 0)
+    } else if op <= A64_OP[#blr] { mk_inst(op, 0, A64_REG[#x16], 0, 0, 0, 0, 0) } else if op == A64_OP[#ret] {
+        mk_inst(op, 0, A64_REG[#lr], 0, 0, 0, 0, 0)
+    } else if op == A64_OP[#brk] { mk_inst(op, 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0) } else if op
+        == A64_OP[#msr_dit] { mk_inst(op, 0, 0, 0, 0, A64_ENC[#dit_enable], 0, 0) } else {
+        mk_inst(A64_OP[#nop], 0, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+/// Returns a canonical representative `ArmInst` for opcode [op] (`0..=A64_OP_NOP`) for round-trip checking.
+sample_inst_for_op(op: int) -> ArmInst = if op <= A64_OP[#ldp_off] then sample_inst_lo(
+    op,
+) else sample_inst_hi(op);
+
+/// Encodes all 76 canonical AArch64 opcodes into a 32-bit word array for external oracle checking.
+emit_all_76_sample_words() -> [int] = loop op {
+    initial .out: [int] = [];
+    while op < A64_SAMPLE_OP_COUNT;
+    out*.push(encode_inst(sample_inst_for_op(op)));
+}.out;
+
+/// Verifies `decode(encode(inst)) == inst` across all 76 opcodes and all 14 `B.cond` codes.
+verify_all_roundtrips() -> int {
+    c1 = loop op {
+        initial .ok = 0;
+        while op < A64_SAMPLE_OP_COUNT;
+        if roundtrip_ok(sample_inst_for_op(op)) {
+            ok' = ok + 1;
+        };
+    }.ok;
+    c2 = loop cc {
+        initial .ok = 0;
+        while cc < A64_COND[#max_branch];
+        if roundtrip_ok(
+            mk_inst(
+                A64_OP[#b_cond],
+                0,
+                0,
+                0,
+                0,
+                SAMPLE_IMM[#bcond_sweep_base] + cc * A64_ENC[#insn_bytes],
+                cc,
+                0,
+            ),
+        ) {
+            ok' = ok + 1;
+        };
+    }.ok;
+    c1 + c2
+}
+
+/// Decodes [w] and re-encodes the resulting instruction to prove canonical bijection on bit flips.
+probe_bitflip_bijection(w: int) -> int {
+    inst = decode_word(w);
+    if inst.op < 0 then A64_OP[#invalid] else encode_inst(inst)
+}
+
+/// Linear `$O(n)` encode + decode round-trip workload over [n] instructions (for `1x -> 8x` PMU).
+bench_encode_decode(n: int) -> int {
+    cnt = if n < 1 then 1 else n;
+    loop i {
+        initial .passed = 0;
+        while i < cnt;
+        inst = sample_inst_for_op(i mod A64_SAMPLE_OP_COUNT);
+        w = encode_inst(inst);
+        dec = decode_word(w);
+        if w >= 0 && inst_eq(dec, inst) {
+            passed' = passed + 1;
+        };
+    }.passed
+}
+
+/// Builds a scalable `IrFunc` of size [n] outside the measured closure for PMU scaling.
+bench_build_cfg(n: int) -> IrFunc = prog_bench_cfg(n);
+
+/// Builds a worst-case 2-arm diamond ladder CFG (`3*m + 3` blocks) for Lengauer–Tarjan PMU scaling.
+bench_build_diamond_cfg(m: int) -> IrFunc = prog_bench_diamond_cfg(m);
+
+/// Builds a worst-case degree-`<= 2` comb DAG (`2*m + 2` blocks) for Lengauer–Tarjan PMU scaling.
+bench_build_comb_cfg(m: int) -> IrFunc = prog_bench_comb_cfg(m);
+
+/// Runs Lengauer–Tarjan dominator + reducible RPO IR validation on pre-built [fn].
+bench_validate_dag_cfg(fn: IrFunc) -> int = bench_validate_dom_cfg(fn);
+
+/// Runs regalloc + 2-pass lowering + `MOp` `Meets` + ELF64 & Mach-O 64 emission on pre-built [fn].
+bench_lower_and_emit(fn: IrFunc) -> int {
+    img = arm64_compile_cfg_fn(fn);
+    if img.status != SELF_CHK[#status_ok] { 0 } else {
+        m = verify_meets_with_relocs(img.words, img.reloc_offs);
+        elf = arm64_emit_elf64(
+            img.code,
+            img.rodata,
+            [0],
+            [img.code.len],
+            img.reloc_offs,
+            img.reloc_kinds,
+            img.reloc_syms,
+            img.reloc_addends,
+        );
+        mo = arm64_emit_macho64(
+            img.code,
+            img.rodata,
+            [0],
+            [img.code.len],
+            img.reloc_offs,
+            img.reloc_kinds,
+            img.reloc_syms,
+            img.reloc_addends,
+        );
+        if m.ok then elf.len + mo.len else 0
+    }
+}
+
+/// Zero-allocation `$O(1)` ISA tier + ARMv8.4-DIT whitelist probe (re-exported for PMU `ExpectZero`).
+bench_o1_isa_dit(n: int) -> int = o1_isa_dit_probe(n);
+
+/// Returns `1` iff every boolean in [flags] is `true`, else `0`.
+lib_all_flag(flags: [bool]) -> int {
+    bad = loop i {
+        initial .cnt = 0;
+        while i < flags.len;
+        if !flags[i] {
+            cnt' = cnt + 1;
+        };
+    }.cnt;
+    if bad == 0 then 1 else 0
+}
+
+/// Runs the core pure-Zed backend pipeline self-check exercising encode/decode round-trip, CFG lowering
+/// (`Theta` factorial, zero-frame tail call, `@cryptosafe` DIT + forced spill), `Meets`, 1-bit `#secret` DIT
+/// trace verification, fail-closed rejection, hot-patching, and dual object emit.
+arm64_core_self_check() -> int {
+    rt_ok = lib_all_flag([verify_all_roundtrips() == A64_SAMPLE_OP_COUNT + A64_COND[#max_branch]]);
+    im_fact = arm64_compile_cfg_fn(prog_theta_fact());
+    im_cs = arm64_compile_cfg_fn(prog_cryptosafe_select(SELF_CHK[#cs_mode]));
+    im_tail = arm64_compile_cfg_fn(prog_tail_fact());
+    meets_ok = lib_all_flag(
+        [
+            verify_meets_with_relocs(im_fact.words, im_fact.reloc_offs).ok,
+            verify_meets_with_relocs(im_cs.words, im_cs.reloc_offs).ok,
+            verify_meets_with_relocs(im_tail.words, im_tail.reloc_offs).ok,
+        ],
+    );
+    ct = verify_ct_dit(im_cs.words, SELF_CHK[#ct_secret_mask]);
+    ct_ok = lib_all_flag([ct.ok, ct.csel_count == 1, ct.dit_enable_count == 1, ct.dit_disable_count == 1]);
+    neg_ok = lib_all_flag(
+        [
+            arm64_compile_cfg_fn(prog_bad_cryptosafe(SELF_CHK[#bad_cs_branch])).status
+                == SELF_CHK[#status_err],
+            arm64_compile_cfg_fn(prog_bad_cryptosafe(SELF_CHK[#bad_cs_div])).status == SELF_CHK[#status_err],
+        ],
+    );
+    patched = arm64_patch_branch26(im_tail.code, gi(im_tail.patch_offs, 0, 0), 0, false);
+    patch_ok = lib_all_flag([patched.len == im_tail.code.len]);
+    elf = arm64_emit_elf64(
+        im_fact.code,
+        im_fact.rodata,
+        [0],
+        [im_fact.code.len],
+        im_fact.reloc_offs,
+        im_fact.reloc_kinds,
+        im_fact.reloc_syms,
+        im_fact.reloc_addends,
+    );
+    mo = arm64_emit_macho64(
+        im_fact.code,
+        im_fact.rodata,
+        [0],
+        [im_fact.code.len],
+        im_fact.reloc_offs,
+        im_fact.reloc_kinds,
+        im_fact.reloc_syms,
+        im_fact.reloc_addends,
+    );
+    obj_ok = lib_all_flag(
+        [
+            elf.len > OBJ_HDR[#min_bytes],
+            gi(elf, OBJ_HDR[#elf_machine_off], 0) == OBJ_HDR[#elf_em_aarch64],
+            mo.len > OBJ_HDR[#min_bytes],
+            gi(mo, OBJ_HDR[#macho_magic_off], 0) == OBJ_HDR[#macho_magic_b0],
+        ],
+    );
+    flags = rt_ok * SELF_CHK[#w_rt]
+        + meets_ok * SELF_CHK[#w_meets]
+        + ct_ok * SELF_CHK[#w_ct]
+        + neg_ok * SELF_CHK[#w_neg]
+        + patch_ok * SELF_CHK[#w_patch]
+        + obj_ok;
+    flags * SELF_CHK[#pack_scale] + elf.len + mo.len
+}
+
+/// Exercises CFG validation, Wimmer–Franz regalloc, and `$O(M)` cyclic parallel-copy resolution.
+parity_regalloc_phi_probe() -> int {
+    ra = arm64_regalloc_cfg(prog_theta_fact());
+    sm = resolve_parallel_moves(
+        [PROBE_CFG[#gpr_a], PROBE_CFG[#gpr_b]],
+        [PROBE_CFG[#gpr_b], PROBE_CFG[#gpr_a]],
+        0,
+    );
+    ra.frame_bytes * PROBE_CFG[#pack_hundred] + sm.dsts.len
+}
+
+/// Exercises prologue, integer ALU, `f64` FP, hardware intrinsics, and `BL26` hot-patching.
+parity_lower_ops_probe() -> int {
+    ns = PROBE_CFG[#no_spill];
+    ra = RegAllocResult(
+        vreg_phys: [
+            PROBE_CFG[#gpr_a],
+            PROBE_CFG[#gpr_b],
+            PROBE_CFG[#gpr_c],
+            PROBE_CFG[#fp_a],
+            PROBE_CFG[#fp_b],
+            PROBE_CFG[#fp_c],
+        ],
+        vreg_is_fp: [0, 0, 0, 1, 1, 1],
+        vreg_spill: [ns, ns, ns, ns, ns, ns],
+        callee_gprs: [PROBE_CFG[#gpr_a], PROBE_CFG[#gpr_b], PROBE_CFG[#gpr_c]],
+        callee_fps: [PROBE_CFG[#fp_a], PROBE_CFG[#fp_b], PROBE_CFG[#fp_c]],
+        spill_slots: 0,
+        out_stack_bytes: 0,
+        spill_base_off: PROBE_CFG[#frame_bytes],
+        save_gpr_off: PROBE_CFG[#save_gpr_off],
+        save_fp_off: PROBE_CFG[#save_fp_off],
+        fp_lr_off: 0,
+        frame_bytes: PROBE_CFG[#frame_bytes],
+        max_live: PROBE_CFG[#max_live],
+    );
+    w0 = emit_prologue([], ra, false);
+    w1 = emit_int_alu(w0, ra, 2, IR_OP[#add], 0, 1, 0);
+    w2 = emit_fp_op(w1, ra, 5, IR_OP[#fadd], 3, 4, 0);
+    w3 = emit_intrin_op(w2, ra, 2, IR_INTRIN_ID[#popcnt], 0, 0);
+    stub = words_to_bytes(
+        [
+            encode_inst(mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0)),
+            encode_inst(mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0)),
+        ],
+    );
+    patched = arm64_patch_branch26(stub, 0, PROBE_CFG[#patch_disp], true);
+    w3.len * PROBE_CFG[#pack_hundred] + patched.len
+}
+
+/// Entrypoint executing [arm64_core_self_check] for 4-way differential parity (`< 1 MB` AOT ELF).
+main() -> int = arm64_core_self_check();

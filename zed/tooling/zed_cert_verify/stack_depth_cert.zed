@@ -1,0 +1,447 @@
+//! Rattle §1.5 concrete post-link `@stack(bytes: N)` stack-depth certification (`PortCaps = []`).
+//!
+//! Combines per-function concrete emitted `frame_depth` bytes (with ABI return-address overhead and alignment
+//! padding), linked direct and indirect-call target sets, and verified `TerminationCert` recursion depth
+//! bounds to compute and certify exact worst-case byte stack depth in `O(V + E)` time via iterative Tarjan
+//! SCC condensation and bottom-up reverse-topological DP.
+
+import stack_scc.{
+    CallAdj,
+    SCC_NONE,
+    SccDecomp,
+    compute_tarjan_sccs,
+    contains_int,
+    get_adj_row,
+    get_bool,
+    get_int,
+    set_int,
+};
+
+/// Architectural stack defaults and sentinel values for post-link stack certification.
+STACK_CERT_CFG = {
+    #defaultRetBytes -> 8,
+    #defaultAlign -> 16,
+    #maxRetBytes -> 16,
+    #maxAlign -> 64,
+    #noLimit -> -1,
+    #defaultGlobalBudget -> 8388608,
+};
+
+/// Fail-closed status code strings for every [StackCertError] variant.
+local STACK_CERT_ERR_STR = {
+    #emptyCallGraph -> "stack_empty_call_graph",
+    #invalidFrameSpec -> "stack_invalid_frame_spec",
+    #invalidStackLimit -> "stack_invalid_stack_limit",
+    #invalidCallEdge -> "stack_invalid_call_edge",
+    #unresolvedIndirectCall -> "stack_unresolved_indirect_call",
+    #unboundedRecursion -> "stack_unbounded_recursion",
+    #stackBudgetExceeded -> "stack_budget_exceeded",
+    #globalBudgetExceeded -> "stack_global_budget_exceeded",
+};
+
+/// Fail-closed error union produced by [verify_stack_depth_cert].
+///
+/// ## Variants
+/// - [#emptyCallGraph]: Zero function specs were provided.
+/// - [#invalidFrameSpec]: Negative `frame_depth`, invalid `fn_id`, bad `entry_fn`, or bad ABI alignment.
+/// - [#invalidStackLimit]: Negative `@stack(bytes: N)` limit (`< -1`) or invalid global budget (`0` /
+///   `< -1`).
+/// - [#invalidCallEdge]: Out-of-range caller/callee index or empty direct call target list.
+/// - [#unresolvedIndirectCall]: Indirect/closure call site has an empty resolved target set.
+/// - [#unboundedRecursion]: Cyclic SCC lacks a verified covering `TerminationCert`.
+/// - [#stackBudgetExceeded]: A function's exact worst-case bytes exceed its `@stack(bytes: N)` contract.
+/// - [#globalBudgetExceeded]: Entry function worst-case bytes exceed `global_budget_bytes`.
+type StackCertError = #emptyCallGraph
+    | #invalidFrameSpec
+    | #invalidStackLimit
+    | #invalidCallEdge
+    | #unresolvedIndirectCall
+    | #unboundedRecursion
+    | #stackBudgetExceeded
+    | #globalBudgetExceeded;
+
+/// Concrete per-function emitted frame specification paired with an optional `@stack(bytes: N)` limit.
+///
+/// ## Fields
+/// - [fn_id]: Dense function index (`0..<V`).
+/// - [frame_depth]: Concrete emitted frame bytes from linked machine code (`>= 0`).
+/// - [ret_addr_bytes]: Per-call return-address / link-register overhead (`0..=16`).
+/// - [call_align]: Power-of-two ABI stack alignment in bytes (`1..=64`, e.g. `16`).
+/// - [stack_limit]: Declared `@stack(bytes: N)` limit in bytes, or `-1` (`STACK_CERT_CFG[#noLimit]`).
+struct StackFrameSpec { fn_id: int, frame_depth: int, ret_addr_bytes: int, call_align: int, stack_limit: int }
+
+/// Linked call-graph site representing either a direct call or an indirect/closure call target set.
+///
+/// ## Fields
+/// - [caller]: Calling function index (`0..<V`).
+/// - [is_indirect]: `true` when [targets] is an indirect/closure callee set.
+/// - [targets]: Non-empty list of resolved callee function indices (`0..<V`).
+struct CallGraphEdge { caller: int, is_indirect: bool, targets: [int] }
+
+/// Verified recursion-depth certificate bounding simultaneous live activations inside one cyclic SCC.
+///
+/// ## Fields
+/// - [cert_id]: Non-negative certificate identifier.
+/// - [scc_members]: Function indices covered by this termination proof.
+/// - [max_recursion_depth]: Certified upper bound on live frames in the SCC (`>= 1`).
+/// - [verified]: `true` only when sealed by the termination checker; `false` fails closed.
+struct TerminationCert { cert_id: int, scc_members: [int], max_recursion_depth: int, verified: bool }
+
+/// Whole-program post-link stack certification input bundle.
+///
+/// ## Fields
+/// - [entry_fn]: Root entry function index (`0..<V`).
+/// - [frames]: Per-function emitted frame specs indexed `0..<V`.
+/// - [edges]: Direct and indirect linked call-graph edges.
+/// - [term_certs]: Verified `TerminationCert` bounds for recursive SCCs.
+/// - [global_budget_bytes]: Program-wide stack cap (`>= 1`), or `-1` for unchecked global cap.
+struct PostLinkStackSpec {
+    entry_fn: int,
+    frames: [StackFrameSpec],
+    edges: [CallGraphEdge],
+    term_certs: [TerminationCert],
+    global_budget_bytes: int,
+}
+
+/// Exact certification summary returned when every `@stack(bytes: N)` and global budget holds.
+///
+/// ## Fields
+/// - [fn_count]: Total functions `V` certified.
+/// - [direct_edge_count]: Total direct call target edges verified.
+/// - [indirect_edge_count]: Total indirect call target edges verified.
+/// - [certified_attr_count]: Number of `@stack(bytes: N)`-annotated functions certified.
+/// - [certified_scc_count]: Number of cyclic SCCs certified via `TerminationCert`.
+/// - [entry_worst_bytes]: Exact worst-case concrete stack depth from `entry_fn`.
+/// - [max_stack_bytes]: Maximum worst-case concrete stack depth across all functions.
+/// - [worst_fn_id]: Function index attaining [max_stack_bytes].
+/// - [per_fn_worst_bytes]: Per-function worst-case concrete byte depth array (`len == V`).
+struct StackDepthCertReport {
+    fn_count: int,
+    direct_edge_count: int,
+    indirect_edge_count: int,
+    certified_attr_count: int,
+    certified_scc_count: int,
+    entry_worst_bytes: int,
+    max_stack_bytes: int,
+    worst_fn_id: int,
+    per_fn_worst_bytes: [int],
+}
+
+/// Result union produced by [verify_stack_depth_cert].
+type StackDepthCertRes = #ok(StackDepthCertReport) | StackCertError;
+
+/// Internal result of bottom-up SCC worst-case stack-depth DP.
+local struct SccDpOut { ok: bool, dp: [int], certified_sccs: int }
+
+/// Converts a [StackCertError] atom to its canonical machine-readable status string.
+///
+/// ## Params
+/// - [err]: Fail-closed stack certification error atom.
+///
+/// ## Returns
+/// Canonical snake-case status code string.
+stack_cert_err_code(err: StackCertError) -> Utf8String = STACK_CERT_ERR_STR[err];
+
+/// Computes ABI-aligned concrete stack bytes for one activation (`frame_depth + ret_addr_bytes`, padded up to
+/// a multiple of `call_align`).
+///
+/// ## Params
+/// - [frame_depth]: Concrete emitted frame bytes (`>= 0`).
+/// - [ret_addr_bytes]: Return-address overhead bytes (`>= 0`).
+/// - [call_align]: Positive power-of-two stack alignment (`>= 1`).
+///
+/// ## Returns
+/// Exact aligned frame size in bytes (`>= 0`).
+aligned_frame_bytes(frame_depth: int, ret_addr_bytes: int, call_align: int) -> int {
+    raw = frame_depth + ret_addr_bytes;
+    align: int[1..] = if call_align > 0 then call_align else 1;
+    if raw <= 0 then 0 else (raw + align - 1) div align * align
+}
+
+/// Returns `true` when [n] is a positive power of two within `[1, maxAlign]`.
+///
+/// ## Params
+/// - [n]: Candidate stack alignment value.
+///
+/// ## Returns
+/// `true` iff [n] is a valid power-of-two ABI alignment.
+local is_valid_align(n: int) -> bool = n >= 1 && n <= STACK_CERT_CFG[#maxAlign] && bitAnd(n, n - 1) == 0;
+
+/// Validates structural invariants of every frame spec, global cap, and direct/indirect call edge.
+///
+/// ## Params
+/// - [spec]: Candidate [PostLinkStackSpec].
+///
+/// ## Returns
+/// `#ok` when structurally valid, or a fail-closed [StackCertError].
+local validate_stack_spec(spec: PostLinkStackSpec) -> #ok | StackCertError {
+    n = spec.frames.len;
+    no_lim = STACK_CERT_CFG[#noLimit];
+    if n == 0 { #emptyCallGraph } else if spec.entry_fn < 0 || spec.entry_fn >= n {
+        #invalidFrameSpec
+    } else if spec.global_budget_bytes < no_lim || spec.global_budget_bytes == 0 { #invalidStackLimit } else {
+        f_err = loop i {
+            initial .st: #ok | StackCertError = #ok;
+            while i < n && st == #ok;
+            f = spec.frames[i];
+            if f.fn_id != i
+                || f.frame_depth < 0
+                || f.ret_addr_bytes < 0
+                || f.ret_addr_bytes > STACK_CERT_CFG[#maxRetBytes]
+                || !is_valid_align(f.call_align) {
+                st' = #invalidFrameSpec;
+            } else if f.stack_limit < no_lim {
+                st' = #invalidStackLimit;
+            };
+        }.st;
+        if f_err != #ok { f_err } else {
+            loop i {
+                initial .st: #ok | StackCertError = #ok;
+                while i < spec.edges.len && st == #ok;
+                e = spec.edges[i];
+                if e.caller < 0 || e.caller >= n {
+                    st' = #invalidCallEdge;
+                } else if e.targets.len == 0 {
+                    st' = if e.is_indirect then #unresolvedIndirectCall else #invalidCallEdge;
+                } else {
+                    bad_t = loop j {
+                        initial .bad = false;
+                        while j < e.targets.len && !bad;
+                        t = e.targets[j];
+                        if t < 0 || t >= n {
+                            bad' = true;
+                        };
+                    }.bad;
+                    if bad_t {
+                        st' = #invalidCallEdge;
+                    };
+                };
+            }.st
+        }
+    }
+}
+
+/// Builds deduplicated adjacency lists merging direct and indirect/closure call target sets.
+///
+/// ## Params
+/// - [n]: Number of functions.
+/// - [edges]: Validated call-graph edges.
+///
+/// ## Returns
+/// `CallAdj` with merged adjacency lists and direct/indirect edge counts.
+local build_call_adj(n: int[0..], edges: [CallGraphEdge]) -> CallAdj {
+    init_adj: [[int]] = for _ in 0..<n { [] };
+    r = loop i {
+        initial .adj: [[int]] = init_adj;
+        initial .dir_cnt = 0;
+        initial .ind_cnt = 0;
+        while i < edges.len;
+        e = edges[i];
+        u = e.caller;
+        cur = get_adj_row(adj, u);
+        merged = loop j {
+            initial .row: [int] = cur;
+            while j < e.targets.len;
+            t = e.targets[j];
+            if !contains_int(row, t) {
+                row*.push(t);
+            };
+        }.row;
+        adj' = if u >= 0 && u < adj.len { adj.set(u, merged) } else { adj };
+        if e.is_indirect {
+            ind_cnt' = ind_cnt + e.targets.len;
+        } else {
+            dir_cnt' = dir_cnt + e.targets.len;
+        };
+    };
+    CallAdj(adj: r.adj, direct_edges: r.dir_cnt, indirect_edges: r.ind_cnt)
+}
+
+/// Finds the tightest verified [TerminationCert] covering every member of cyclic SCC [members].
+///
+/// Rejects unverified certs (`verified == false`), negative `cert_id`, non-positive `max_recursion_depth`,
+/// and partial certs that omit any member of [members].
+///
+/// ## Params
+/// - [members]: Function indices in the cyclic SCC.
+/// - [certs]: Available termination certificates.
+///
+/// ## Returns
+/// Positive certified recursion depth (`>= 1`), or `-1` if no valid cert covers the entire SCC.
+local find_verified_term_depth(members: [int], certs: [TerminationCert]) -> int = loop i {
+    initial .best = SCC_NONE;
+    while i < certs.len;
+    c = certs[i];
+    if c.verified && c.cert_id >= 0 && c.max_recursion_depth >= 1 {
+        covers_all = loop j {
+            initial .ok = true;
+            while j < members.len && ok;
+            if !contains_int(c.scc_members, members[j]) {
+                ok' = false;
+            };
+        }.ok;
+        if covers_all && (best == SCC_NONE || c.max_recursion_depth < best) {
+            best' = c.max_recursion_depth;
+        };
+    };
+}.best;
+
+/// Computes worst-case stack bytes for one cyclic SCC [cid] with certified depth [k]:
+/// `k * max_{u in SCC} frame(u) + max_{u in SCC, v in adj[u] \ SCC} dp[v]`.
+///
+/// ## Params
+/// - [cid]: Cyclic SCC index.
+/// - [members]: Member function indices.
+/// - [k]: Certified maximum simultaneous activation depth (`>= 1`).
+/// - [fbytes]: Aligned per-function frame sizes.
+/// - [adj]: Merged call-graph adjacency lists.
+/// - [scc_of]: Vertex-to-SCC map.
+/// - [dp]: Already-computed worst-case bytes for downstream SCCs.
+///
+/// ## Returns
+/// Exact conservative worst-case byte stack depth for every function in SCC [cid].
+local eval_cyclic_scc_bytes(
+    cid: int,
+    members: [int],
+    k: int,
+    fbytes: [int],
+    adj: [[int]],
+    scc_of: [int],
+    dp: [int],
+) -> int {
+    stats = loop m {
+        initial .heavy = 0;
+        initial .exit_max = 0;
+        while m < members.len;
+        u = members[m];
+        fb = get_int(fbytes, u);
+        if fb > heavy {
+            heavy' = fb;
+        };
+        nbrs = get_adj_row(adj, u);
+        ex = loop j {
+            initial .mx = exit_max;
+            while j < nbrs.len;
+            v = nbrs[j];
+            vb = get_int(dp, v);
+            if get_int(scc_of, v) != cid && vb > mx {
+                mx' = vb;
+            };
+        }.mx;
+        exit_max' = ex;
+    };
+    k * stats.heavy + stats.exit_max
+}
+
+/// Runs bottom-up reverse-topological SCC stack-depth DP, failing closed on any uncertified cycle.
+///
+/// ## Params
+/// - [fbytes]: Aligned concrete frame sizes per function.
+/// - [adj]: Merged call-graph adjacency lists.
+/// - [sccs]: Tarjan SCC decomposition (callees before callers).
+/// - [certs]: Termination certificates for recursive SCCs.
+///
+/// ## Returns
+/// [SccDpOut] with `ok = false` iff an uncertified recursive SCC was encountered.
+local run_scc_stack_dp(fbytes: [int], adj: [[int]], sccs: SccDecomp, certs: [TerminationCert]) -> SccDpOut {
+    n = fbytes.len;
+    r = loop cid {
+        initial .dp: [int] = for _ in 0..<n { 0 };
+        initial .cert_sccs = 0;
+        initial .ok = true;
+        while cid < sccs.scc_nodes.len && ok;
+        members = sccs.scc_nodes[cid];
+        if !get_bool(sccs.scc_cyclic, cid) {
+            // Acyclic singleton: exact worst-case depth is own aligned frame plus deepest callee.
+            u = get_int(members, 0);
+            nbrs = get_adj_row(adj, u);
+            callee_max = loop j {
+                initial .mx = 0;
+                while j < nbrs.len;
+                vb = get_int(dp, nbrs[j]);
+                if vb > mx {
+                    mx' = vb;
+                };
+            }.mx;
+            dp' = set_int(dp, u, get_int(fbytes, u) + callee_max);
+        } else {
+            k = find_verified_term_depth(members, certs);
+            if k < 1 {
+                ok' = false;
+            } else {
+                total = eval_cyclic_scc_bytes(cid, members, k, fbytes, adj, sccs.scc_of, dp);
+                dp' = loop m {
+                    initial .d2: [int] = dp;
+                    while m < members.len;
+                    d2' = set_int(d2, members[m], total);
+                }.d2;
+                cert_sccs' = cert_sccs + 1;
+            };
+        };
+    };
+    SccDpOut(ok: r.ok, dp: r.dp, certified_sccs: r.cert_sccs)
+}
+
+/// Certifies concrete post-link `@stack(bytes: N)` and global byte stack budgets over [spec].
+///
+/// Handles concrete emitted `frame_depth`, ABI return-address and alignment padding, direct and indirect-call
+/// target sets, and `TerminationCert`-bounded recursion cycles. Fails closed on invalid specs, unresolved
+/// indirect calls, uncertified recursion cycles, and per-function or global budget overruns.
+///
+/// ## Params
+/// - [spec]: Whole-program post-link stack specification.
+///
+/// ## Returns
+/// `#ok(StackDepthCertReport)` when every stack contract holds, or a fail-closed [StackCertError].
+verify_stack_depth_cert(spec: PostLinkStackSpec) -> StackDepthCertRes = match validate_stack_spec(spec) {
+    #ok -> {
+        n = spec.frames.len;
+        fbytes = for i in 0..<n {
+            f = spec.frames[i];
+            aligned_frame_bytes(f.frame_depth, f.ret_addr_bytes, f.call_align)
+        };
+        built = build_call_adj(n, spec.edges);
+        sccs = compute_tarjan_sccs(n, built.adj);
+        dp_out = run_scc_stack_dp(fbytes, built.adj, sccs, spec.term_certs);
+        if !dp_out.ok { #unboundedRecursion } else {
+            chk = loop i {
+                initial .over_attr = false;
+                initial .cert_cnt = 0;
+                initial .max_b = 0;
+                initial .worst = 0;
+                while i < n && !over_attr;
+                f = spec.frames[i];
+                used = get_int(dp_out.dp, i);
+                if f.stack_limit >= 0 && used > f.stack_limit {
+                    over_attr' = true;
+                } else {
+                    if f.stack_limit >= 0 {
+                        cert_cnt' = cert_cnt + 1;
+                    };
+                    if used > max_b {
+                        max_b' = used;
+                        worst' = i;
+                    };
+                };
+            };
+            entry_b = get_int(dp_out.dp, spec.entry_fn);
+            if chk.over_attr { #stackBudgetExceeded } else if spec.global_budget_bytes >= 1
+                && entry_b > spec.global_budget_bytes { #globalBudgetExceeded } else {
+                #ok(
+                    StackDepthCertReport(
+                        fn_count: n,
+                        direct_edge_count: built.direct_edges,
+                        indirect_edge_count: built.indirect_edges,
+                        certified_attr_count: chk.cert_cnt,
+                        certified_scc_count: dp_out.certified_sccs,
+                        entry_worst_bytes: entry_b,
+                        max_stack_bytes: chk.max_b,
+                        worst_fn_id: chk.worst,
+                        per_fn_worst_bytes: dp_out.dp,
+                    ),
+                )
+            }
+        }
+    },
+    err -> err,
+};

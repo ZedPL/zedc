@@ -1,0 +1,381 @@
+//! Lowering helpers for surface `m.stdout <- expr;` / `m.stderr <- expr;` push statements into RVSDG
+//! `PortCall(Push)` nodes with linear `ZirType::State(port)` token threading and matching kernel `Port` terms
+//! (`R9-05/aot-cli-stdio`).
+//!
+//! Mirrors: crates/zed-check/src/elab/block_elab/stdio_push.rs
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
+import span.types.{Span};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.decl.{PushTarget};
+import syntax.ast.ids.{ExprId, StmtId};
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.builder_emit.{builder_emit_gamma, builder_emit_port_call};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir_ids.{RegionId, ValueId};
+import check.elab.{ElabError};
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_gamma, zir_set_region_results};
+import check.elab.lower_ports.{port_prelude_domain};
+import check.s4_core.ast_walk.{push_expr_children, push_stmt_body_exprs};
+
+/// Canonical linear capability port domain names threaded across ZIR control-flow regions.
+PORT_STATE_NAMES: [Utf8String] = [
+    "stderr",
+    "stdout",
+    "stdin",
+    "clock",
+    "fs",
+    "net",
+    "proc",
+    "log",
+    "store",
+    "policy",
+];
+
+/// Returns the interned `"stdout"`, `"stderr"`, or qualified `"log"` symbol when [target] is an unkeyed
+/// output push target, or `#none`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::stdio_push_port_sym`.
+///
+/// ## Params
+/// - [interner]: Symbol interner.
+/// - [target]: Push target from `Stmt::Push` or `Decl::Push`.
+///
+/// ## Returns
+/// Interned output port `SymId`, or `#none`.
+stdio_push_port_sym(interner: StringInterner, target: PushTarget) -> SymId | #none {
+    if target.keys.len > 0 { #none } else {
+        sym_opt: SymId | #none = target.port
+            else #none -> @sentinel if target.path.len > 0 && target.path.len <= 2 {
+                target.path[target.path.len - 1]
+            } else { #none };
+        qualified = target.port is not #none || target.path.len >= 2;
+        match sym_opt {
+            #none -> #none,
+            sym -> {
+                nm = interner_resolve(interner, sym) else #none -> @sentinel "";
+                if nm == "stdout" || nm == "stderr" || nm == "log" && qualified then sym else #none
+            },
+        }
+    }
+}
+
+/// Classifies [target] as `(port_sym, qualified)` where `qualified` is `true` for `m.stdout` / `m::stdout` /
+/// `m.stderr` / `m::stderr` and `false` for bare `stdout` / `stderr`.
+///
+/// Mirrors `stdio_push_port_info`.
+stdio_push_port_info(interner: StringInterner, target: PushTarget) -> (SymId, bool) | #none {
+    match stdio_push_port_sym(interner, target) {
+        #none -> #none,
+        sym -> {
+            qualified = target.port is not #none || target.path.len == 2;
+            (sym, qualified)
+        },
+    }
+}
+
+/// Validates [target] as a qualified stdio push (`m.stdout <-` / `m.stderr <-`), rejecting bare ambient
+/// `stdout <-` / `stderr <-` with `#ambientStdioCapability`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::checked_stdio_push_port`.
+///
+/// ## Params
+/// - [interner]: Symbol interner.
+/// - [target]: Surface `PushTarget`.
+/// - [span]: Statement source span.
+///
+/// ## Returns
+/// `#ok(port_sym | #none)` or `#err(#ambientStdioCapability(..))`.
+checked_stdio_push_port(interner: StringInterner, target: PushTarget, span: Span) -> #ok(SymId | #none)
+    | #err(ElabError) = match stdio_push_port_info(interner, target) {
+    #none -> #ok(#none),
+    (sym, qualified) -> if qualified { #ok(sym) } else {
+        nm = interner_resolve(interner, sym) else #none -> @sentinel "stdout";
+        #err(#ambientStdioCapability(nm, span))
+    },
+};
+
+/// Collects canonical ordered port symbols (across all 10 `PORT_STATE_NAMES` domains) pushed or called
+/// anywhere inside [root].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::collect_stdio_push_ports`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [root]: Root expression handle (e.g. function or loop body).
+///
+/// ## Returns
+/// Deduplicated list of capability port `SymId`s in canonical `PORT_STATE_NAMES` order.
+collect_stdio_push_ports(ast: AstArena, interner: StringInterner, root: ExprId) -> [SymId] {
+    st = loop {
+        initial stack: [ExprId] = [root];
+        initial .seen: Set(int) = Set();
+        while stack.len > 0;
+        (rest, eid) = stack.pop();
+        match arena_expr(ast, eid) {
+            #lambda(_) -> {
+                stack' = rest;
+            },
+            #call(c) -> {
+                s1 = match arena_expr(ast, c.callee) {
+                    #name(sym) -> match port_prelude_domain(
+                        interner_resolve(interner, sym) else #none -> @sentinel "",
+                    ) {
+                        #none -> seen,
+                        dom -> match interner_get(interner, dom) {
+                            #none -> seen,
+                            psym -> seen.insert(psym.raw),
+                        },
+                    },
+                    _ -> seen,
+                };
+                seen' = s1;
+                stack' = push_expr_children(ast, eid, rest);
+            },
+            #block(b) -> {
+                (seen1, _, next_s) = scan_block_stdio_stmts(ast, interner, b.stmts, b.tail, seen, [], rest);
+                seen' = seen1;
+                stack' = next_s;
+            },
+            _ -> {
+                stack' = push_expr_children(ast, eid, rest);
+            },
+        };
+    };
+    mask_to_port_syms(interner, st.seen)
+}
+
+/// Converts a set of raw port-domain symbol ids into ordered `SymId`s in `PORT_STATE_NAMES` order.
+mask_to_port_syms(interner: StringInterner, seen: Set(int)) -> [SymId] = loop i {
+    initial .out: [SymId] = [];
+    while i < PORT_STATE_NAMES.len;
+    out' = match interner_get(interner, PORT_STATE_NAMES[i]) {
+        #none -> out,
+        sym -> if seen.contains(sym.raw) then out.push(sym) else out,
+    };
+}.out;
+
+/// Seeds [child] (`GammaBranch`) with any active linear `ZirType::State(port)` tokens held by [parent].
+inherit_parent_port_states(ctx: ZirLowerer, parent: RegionId, child: RegionId) -> ZirLowerer {
+    ps = loop i {
+        initial .m = ctx.port_states;
+        while i < PORT_STATE_NAMES.len;
+        m' = match interner_get(ctx.interner, PORT_STATE_NAMES[i]) {
+            #none -> m,
+            sym -> match m.get((parent, sym.raw)) { #notFound -> m, tok -> m.set((child, sym.raw), tok) },
+        };
+    }.m;
+    ctx with { port_states = ps }
+}
+
+/// Emits a `Gamma` node threading any linear port state tokens mutated inside [else_rid] or [then_rid].
+emit_if_gamma_with_ports(
+    ctx: ZirLowerer,
+    parent: RegionId,
+    cond_val: ValueId,
+    else_rid: RegionId,
+    then_rid: RegionId,
+    else_val: ValueId,
+    then_val: ValueId,
+    fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    tp = loop i {
+        initial .ports: [SymId] = [];
+        initial .e_res: [ValueId] = [else_val];
+        initial .t_res: [ValueId] = [then_val];
+        while i < PORT_STATE_NAMES.len;
+        (p1, er1, tr1) = match interner_get(ctx.interner, PORT_STATE_NAMES[i]) {
+            #none -> (ports, e_res, t_res),
+            sym -> match ctx.port_states.get((parent, sym.raw)) {
+                #notFound -> (ports, e_res, t_res),
+                pt -> {
+                    et = ctx.port_states.get((else_rid, sym.raw)) else #notFound -> @sentinel pt;
+                    tt = ctx.port_states.get((then_rid, sym.raw)) else #notFound -> @sentinel pt;
+                    if et != pt || tt != pt { (ports.push(sym), e_res.push(et), t_res.push(tt)) } else {
+                        (ports, e_res, t_res)
+                    }
+                },
+            },
+        };
+        ports' = p1;
+        e_res' = er1;
+        t_res' = tr1;
+    };
+    if tp.ports.len == 0 {
+        zir_emit_gamma(ctx, parent, cond_val, [], [else_rid, then_rid], fact, span)
+    } else {
+        c1 = zir_set_region_results(ctx, else_rid, tp.e_res);
+        c2 = zir_set_region_results(c1, then_rid, tp.t_res);
+        match builder_emit_gamma(
+            c2.builder,
+            parent,
+            cond_val,
+            [],
+            [else_rid, then_rid],
+            with_port_facts([fact], tp.ports),
+            span,
+        ) {
+            #err(ze) -> (c2 with { err = #zir(ze) }, 0),
+            (b1, _, outs) -> {
+                ps = loop i {
+                    initial .m = c2.port_states;
+                    while i < tp.ports.len;
+                    idx = 1 + i;
+                    if idx < outs.len {
+                        m*.set((parent, tp.ports[i].raw), outs[idx]);
+                    };
+                }.m;
+                (c2 with { builder = b1, port_states = ps }, if outs.len > 0 then outs[0] else 0)
+            },
+        }
+    }
+}
+
+/// Seeds [region]'s `port_states` map with incoming parameter `ValueId`s starting at [off].
+seed_region_ports(
+    ctx: ZirLowerer,
+    region: RegionId,
+    ports: [SymId],
+    param_vids: [ValueId],
+    off: int,
+) -> ZirLowerer {
+    ps = loop i {
+        initial .m = ctx.port_states;
+        while i < ports.len;
+        idx = off + i;
+        if idx >= 0 && idx < param_vids.len {
+            m*.set((region, ports[i].raw), param_vids[idx]);
+        };
+    }.m;
+    ctx with { port_states = ps }
+}
+
+/// Appends the final `ValueId` of each threaded port in [ports] from [region] onto [base].
+collect_region_ports(
+    ctx: ZirLowerer,
+    region: RegionId,
+    ports: [SymId],
+    base: [ValueId],
+) -> [ValueId] = loop i {
+    initial .out = base;
+    while i < ports.len;
+    out' = match ctx.port_states.get((region, ports[i].raw)) { #notFound -> out, v -> out.push(v) };
+}.out;
+
+/// Ensures [region] holds an active linear `ZirType::State(port)` token for [port], seeding `#push` for
+/// stdio/log domains and `#sync` for other capability domains.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::ensure_zir_port_state`.
+ensure_zir_port_state(ctx: ZirLowerer, region: RegionId, port: SymId, span: Span) -> (ZirLowerer, ValueId) {
+    match ctx.port_states.get((region, port.raw)) {
+        #notFound -> {
+            (c1, unit_v) = zir_emit_const(ctx, region, #unit, edge_fact_typed(#unit), span);
+            out_fact = edge_fact_typed(#state(port));
+            nm = interner_resolve(c1.interner, port) else #none -> @sentinel "";
+            is_push = nm == "stdout" || nm == "stderr" || nm == "log";
+            (c2, tok) = if is_push {
+                (c_e, emp) = zir_emit_const(c1, region, #str(""), edge_fact_typed(#str), span);
+                match builder_emit_port_call(
+                    c_e.builder,
+                    region,
+                    port,
+                    #push,
+                    [unit_v, emp],
+                    [out_fact],
+                    span,
+                ) {
+                    #err(ze) -> (c_e with { err = #zir(ze) }, 0),
+                    (b1, _, outs) -> (c_e with { builder = b1 }, if outs.len > 0 then outs[0] else 0),
+                }
+            } else {
+                (c_s, seed_op) = zir_emit_const(c1, region, #int(0), edge_fact_typed(#int), span);
+                match builder_emit_port_call(
+                    c_s.builder,
+                    region,
+                    port,
+                    #sync,
+                    [unit_v, seed_op],
+                    [out_fact, edge_fact_typed(#unit)],
+                    span,
+                ) {
+                    #err(ze) -> (c_s with { err = #zir(ze) }, 0),
+                    (b1, _, outs) -> (c_s with { builder = b1 }, if outs.len > 0 then outs[0] else 0),
+                }
+            };
+            (c2 with { port_states = c2.port_states.set((region, port.raw), tok) }, tok)
+        },
+        tok -> (ctx, tok),
+    }
+}
+
+/// Scans block statements for stdio `#push` targets and pushes child expressions onto [stack].
+scan_block_stdio_stmts(
+    ast: AstArena,
+    interner: StringInterner,
+    stmts: [StmtId],
+    tail: ExprId | #none,
+    seen: Set(int),
+    out: [SymId],
+    stack: [ExprId],
+) -> (Set(int), [SymId], [ExprId]) {
+    s0 = match tail { #none -> stack, t -> stack.push(t) };
+    st = loop i {
+        initial .sn = seen;
+        initial .acc = out;
+        initial .wk = s0;
+        while i < stmts.len;
+        sid = stmts[i];
+        match arena_stmt(ast, sid) {
+            #push(p) -> {
+                match stdio_push_port_sym(interner, p.target) {
+                    #none -> {
+                        wk' = push_stmt_body_exprs(ast, sid, wk);
+                    },
+                    sym -> {
+                        if !sn.contains(sym.raw) {
+                            sn*.insert(sym.raw);
+                            acc*.push(sym);
+                        };
+                        wk*.push(p.value);
+                    },
+                };
+            },
+            _ -> {
+                wk' = push_stmt_body_exprs(ast, sid, wk);
+            },
+        };
+    };
+    (st.sn, st.acc, st.wk)
+}
+
+/// Appends linear `ZirType::State(port)` `ParamSpec` entries onto [params] for each port in [ports].
+///
+/// Mirrors `with_port_facts` / `seed_region_ports` parameter preparation.
+append_port_param_specs(params: [ParamSpec], ports: [SymId]) -> [ParamSpec] = loop i {
+    initial .out = params;
+    while i < ports.len;
+    out*.push(param_spec_new(edge_fact_typed(#state(ports[i]))));
+}.out;
+
+/// Appends linear `ZirType::State(port)` `EdgeFact` entries onto [facts] for each port in [ports].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/stdio_push.rs::with_port_facts`.
+with_port_facts(facts: [EdgeFact], ports: [SymId]) -> [EdgeFact] = loop i {
+    initial .out = facts;
+    while i < ports.len;
+    out*.push(edge_fact_typed(#state(ports[i])));
+}.out;
+
+/// Returns `true` when [sid] is a loop-body `Stmt::Push` or `Stmt::Emit` carrying an unkeyed stdio push.
+///
+/// Mirrors `stmt_loop_push_or_emit`.
+stmt_loop_push_or_emit(ast: AstArena, interner: StringInterner, sid: StmtId) -> bool = match arena_stmt(
+    ast,
+    sid,
+) {
+    #push(p) -> stdio_push_port_sym(interner, p.target) is not #none,
+    #emit(em) -> match em.target { #none -> false, t -> stdio_push_port_sym(interner, t) is not #none },
+    _ -> false,
+};

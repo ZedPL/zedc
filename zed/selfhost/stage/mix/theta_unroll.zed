@@ -1,0 +1,458 @@
+//! Strictly iterative static `Theta` loop unrolling (enabling 1st Futamura projection eliminating interpreter
+//! dispatch loops) and clean tail-fallback residualization under `StageLimits(W, M)`
+//! (`zed/selfhost/stage/mix/theta_unroll.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/theta_unroll.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import span.types.{Span};
+import stage.bta.types.{bta_summary_node_bta};
+import stage.core_arr.{get_int_or};
+import stage.core_const.{const_to_edge_fact};
+import stage.core_topo.{param_specs_for};
+import stage.mix.env.{
+    eng_bind_entry,
+    eng_create_mapped_region,
+    eng_get_const,
+    eng_is_node_security_isolated,
+    eng_is_security_isolated,
+    eng_latch_zir,
+    eng_materialize_val,
+    eng_materialize_vals,
+    eng_record_const_val,
+    eng_rewind_to,
+    eng_topo_nodes,
+    eng_undo_mark,
+};
+import stage.mix.types.{
+    GammaFinish,
+    MixEngine,
+    MixRegionWork,
+    ThetaFinish,
+    ThetaUnrollState,
+    mix_budget_charge_work,
+    mix_region_work_normal,
+};
+import zir.builder.{ParamSpec, builder_create_region, builder_set_region_results};
+import zir.builder_emit.{builder_emit_const, builder_emit_load_param};
+import zir.facts.{EdgeFact};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal};
+
+/// Dispatches a `#theta` loop node into static unrolling or residual loop emission.
+eng_step_theta(
+    eng: MixEngine,
+    rw: MixRegionWork,
+    nid: NodeId,
+    body: RegionId,
+    old_carried: [ValueId],
+    old_outs: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+) -> MixEngine {
+    is_pure = match bta_summary_node_bta(eng.bta, nid) { #none -> false, nb -> nb.is_pure };
+    any_const = loop i {
+        initial .hit = false;
+        while i < old_carried.len && !hit;
+        hit' = match eng_get_const(eng, old_carried[i]) { #none -> hit, _ -> true };
+    }.hit;
+    body_params = match eng.src.regions[body] {
+        #outOfBounds -> #none,
+        r -> if r.params.len == old_carried.len && r.results.len == 1 + old_carried.len { r.params } else {
+            #none
+        },
+    };
+    can_unroll = eng.config.enable_theta_unroll
+        && !eng.budget.limit_hit
+        && !eng_is_node_security_isolated(eng, nid, old_carried)
+        && !eng.seeds.cryptosafe_funcs.contains(rw.func_id)
+        && !eng.src_cryptosafe.contains(rw.func_id)
+        && is_pure
+        && any_const;
+    match body_params {
+        #none -> {
+            (e1, new_carried) = eng_materialize_vals(eng, old_carried, rw.dst_region, span);
+            e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+            eng_push_residual_theta(
+                e2,
+                rw.dst_region,
+                rw.func_id,
+                body,
+                new_carried,
+                old_outs,
+                out_facts,
+                span,
+            )
+        },
+        bparams -> if can_unroll {
+            start_theta_unroll(eng, rw, body, bparams, old_carried, old_outs, out_facts, span)
+        } else {
+            (e1, new_carried) = eng_materialize_vals(eng, old_carried, rw.dst_region, span);
+            e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+            eng_push_residual_theta(
+                e2,
+                rw.dst_region,
+                rw.func_id,
+                body,
+                new_carried,
+                old_outs,
+                out_facts,
+                span,
+            )
+        },
+    }
+}
+
+/// Initializes static unrolling of `#theta` [body] by snapshotting carried values/constants.
+local start_theta_unroll(
+    eng0: MixEngine,
+    rw: MixRegionWork,
+    body: RegionId,
+    body_params: [ValueId],
+    old_carried: [ValueId],
+    old_outs: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+) -> MixEngine {
+    init = loop i {
+        initial .e = eng0;
+        initial .vals: [int] = [];
+        initial .consts: [ConstVal | #none] = [];
+        while i < old_carried.len;
+        ov = old_carried[i];
+        // Caller `eng_step_theta` already ensured no carried input is security-isolated.
+        match eng_get_const(e, ov) {
+            #none -> {
+                (e2, mv) = eng_materialize_val(e, ov, rw.dst_region, span);
+                e' = e2;
+                vals*.push(mv);
+                consts*.push(#none);
+            },
+            cv -> {
+                vals*.push(-1);
+                consts*.push(cv);
+            },
+        };
+    };
+    e1 = init.e with { stack = init.e.stack.push(#regionItem(rw)) };
+    push_theta_unroll_iter(
+        e1,
+        rw.dst_region,
+        rw.func_id,
+        body,
+        body_params,
+        init.vals,
+        init.consts,
+        old_outs,
+        out_facts,
+        span,
+    )
+}
+
+/// Pushes one spliced `Theta` body iteration and its `ThetaUnrollState` continuation.
+local push_theta_unroll_iter(
+    eng0: MixEngine,
+    dst_region: RegionId,
+    func_id: FuncId,
+    body: RegionId,
+    params: [ValueId],
+    carried_vals: [int],
+    carried_consts: [ConstVal | #none],
+    old_outs: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+) -> MixEngine {
+    iter_mark = eng_undo_mark(eng0);
+    e1 = loop i {
+        initial .e = eng0;
+        while i < params.len && i < carried_vals.len && i < carried_consts.len;
+        e' = eng_bind_entry(e, params[i], carried_vals[i], carried_consts[i]);
+    }.e;
+    st = ThetaUnrollState(dst_region:, func_id:, body:, old_outs:, out_facts:, span:, iter_mark:);
+    nodes = eng_topo_nodes(e1, body);
+    work = MixRegionWork(
+        src_region: body,
+        dst_region:,
+        func_id:,
+        nodes:,
+        cursor: 0,
+        spliced: true,
+        spliced_params: carried_vals,
+        splice_outputs: #none,
+        is_fn_root: false,
+        param_remap: #none,
+        return_span: #none,
+        pure_cse: Map(),
+    );
+    e1 with { stack = e1.stack.push(#finishItem(#thetaUnrollFin(st))).push(#regionItem(work)) }
+}
+
+/// Snapshot captured at the exit of one unrolled `Theta` iteration.
+local struct ThetaIterSnap {
+    body_params: [ValueId],
+    cont_const: ConstVal | #none,
+    cont_ssa: int,
+    next_vals: [int],
+    next_consts: [ConstVal | #none],
+}
+
+/// Snapshots the continuation predicate and carried outputs of an unrolled `Theta` body.
+local snapshot_theta_iter_exit(eng0: MixEngine, st: ThetaUnrollState) -> (
+    MixEngine,
+    ThetaIterSnap | #none,
+) = match eng0.src.regions[st.body] {
+    #outOfBounds -> (eng0, #none),
+    reg -> {
+        results = reg.results;
+        if results.len > 0 {
+            cont_vid = results[0];
+            cont_const: ConstVal | #none = if !eng_is_security_isolated(eng0, cont_vid) {
+                eng_get_const(eng0, cont_vid)
+            } else { #none };
+            (e1, cont_ssa) = match cont_const {
+                #bool(_) -> (eng0, -1),
+                _ -> eng_materialize_val(eng0, cont_vid, st.dst_region, st.span),
+            };
+            res = loop i {
+                initial .e = e1;
+                initial .nvals: [int] = [];
+                initial .nconsts: [ConstVal | #none] = [];
+                while i + 1 < results.len;
+                nv = results[i + 1];
+                c: ConstVal | #none = if !eng_is_security_isolated(e, nv) then eng_get_const(
+                    e,
+                    nv,
+                ) else #none;
+                match c {
+                    #none -> {
+                        (e2, mv) = eng_materialize_val(e, nv, st.dst_region, st.span);
+                        e' = e2;
+                        nvals*.push(mv);
+                        nconsts*.push(#none);
+                    },
+                    cv -> {
+                        nvals*.push(-1);
+                        nconsts*.push(cv);
+                    },
+                };
+            };
+            (
+                res.e,
+                ThetaIterSnap(
+                    body_params: reg.params,
+                    cont_const:,
+                    cont_ssa:,
+                    next_vals: res.nvals,
+                    next_consts: res.nconsts,
+                ),
+            )
+        } else { (eng0, #none) }
+    },
+};
+
+/// Completes one unrolled `Theta` iteration: exits, unrolls next step, or emits residual tail fallback.
+eng_finish_theta_unroll(eng0: MixEngine, st: ThetaUnrollState) -> MixEngine {
+    (e1, snap_opt) = snapshot_theta_iter_exit(eng0, st);
+    e2 = eng_rewind_to(e1, st.iter_mark);
+    match snap_opt {
+        #none -> e2,
+        snap -> match snap.cont_const {
+            #bool(false) -> {
+                e3 = e2 with { stats = e2.stats with { loops_unrolled = e2.stats.loops_unrolled + 1 } };
+                loop i {
+                    initial .e = e3;
+                    while i < st.old_outs.len && i < snap.next_vals.len && i < snap.next_consts.len;
+                    oo = st.old_outs[i];
+                    e' = match snap.next_consts[i] {
+                        #none -> eng_bind_entry(e, oo, get_int_or(snap.next_vals, i, -1), #none),
+                        cv -> eng_record_const_val(e, oo, cv),
+                    };
+                }.e
+            },
+            #bool(true) -> {
+                (b1, charged) = if !e2.budget.limit_hit { mix_budget_charge_work(e2.budget, 1) } else {
+                    (e2.budget, false)
+                };
+                e3 = e2 with { budget = b1 };
+                if charged {
+                    push_theta_unroll_iter(
+                        e3,
+                        st.dst_region,
+                        st.func_id,
+                        st.body,
+                        snap.body_params,
+                        snap.next_vals,
+                        snap.next_consts,
+                        st.old_outs,
+                        st.out_facts,
+                        st.span,
+                    )
+                } else {
+                    (e4, mat) = materialize_carried_vec(
+                        e3,
+                        st.dst_region,
+                        snap.next_vals,
+                        snap.next_consts,
+                        st.span,
+                    );
+                    eng_push_residual_theta(
+                        e4,
+                        st.dst_region,
+                        st.func_id,
+                        st.body,
+                        mat,
+                        st.old_outs,
+                        st.out_facts,
+                        st.span,
+                    )
+                }
+            },
+            _ -> {
+                (e3, mat) = materialize_carried_vec(
+                    e2,
+                    st.dst_region,
+                    snap.next_vals,
+                    snap.next_consts,
+                    st.span,
+                );
+                // `snapshot_theta_iter_exit` already materialized `cont_ssa` for all non-bool continuations.
+                emit_theta_tail_fallback(e3, st, snap.cont_ssa, mat, snap.body_params)
+            },
+        },
+    }
+}
+
+/// Materializes mixed `(vals, consts)` carried state into concrete destination SSA values.
+local materialize_carried_vec(
+    eng0: MixEngine,
+    dst_region: RegionId,
+    vals: [int],
+    consts: [ConstVal | #none],
+    span: Span,
+) -> (MixEngine, [ValueId]) {
+    res = loop i {
+        initial .e = eng0;
+        initial .out: [ValueId] = [];
+        while i < vals.len && i < consts.len;
+        match consts[i] {
+            #none -> {
+                out*.push(get_int_or(vals, i, 0));
+            },
+            c -> {
+                fact = const_to_edge_fact(c);
+                match builder_emit_const(e.builder, dst_region, c, fact, span) {
+                    #err(ze) -> {
+                        e' = eng_latch_zir(e, ze);
+                        out*.push(0);
+                    },
+                    ok -> {
+                        (b2, _, nv) = ok;
+                        e' = e with { builder = b2 };
+                        out*.push(nv);
+                    },
+                };
+            },
+        };
+    };
+    (res.e, res.out)
+}
+
+/// Emits a dynamic `Gamma(pred, exit_branch, residual_theta_branch)` when an unrolled loop's condition turns
+/// dynamic.
+local emit_theta_tail_fallback(
+    eng0: MixEngine,
+    st: ThetaUnrollState,
+    pred: ValueId,
+    next_carried: [ValueId],
+    body_params: [ValueId],
+) -> MixEngine {
+    specs = param_specs_for(eng0.src, body_params);
+    (e1, false_br) = build_passthrough_branch(eng0, specs, st.span);
+    (e2, true_br, true_carried) = build_load_params_branch(e1, specs, st.span);
+    gfin = GammaFinish(
+        dst_region: st.dst_region,
+        new_pred: pred,
+        new_fwd: next_carried,
+        new_branches: [false_br, true_br],
+        old_outs: st.old_outs,
+        out_facts: st.out_facts,
+        span: st.span,
+    );
+    mark = eng_undo_mark(e2);
+    e3 = e2 with {
+        stack = e2.stack
+            .push(#finishItem(#gammaFin(gfin)))
+            .push(#rewindScopeItem(mark))
+            .push(#finishItem(#finishRegionOuts(true_br, st.old_outs, st.span))),
+    };
+    eng_push_residual_theta(
+        e3,
+        true_br,
+        st.func_id,
+        st.body,
+        true_carried,
+        st.old_outs,
+        st.out_facts,
+        st.span,
+    )
+}
+
+/// Creates a `GammaBranch` region forwarding all `LoadParam(i)` values straight to region results.
+local build_passthrough_branch(eng0: MixEngine, specs: [ParamSpec], span: Span) -> (MixEngine, RegionId) {
+    (e1, br, outs) = build_load_params_branch(eng0, specs, span);
+    match builder_set_region_results(e1.builder, br, outs) {
+        #err(ze) -> (eng_latch_zir(e1, ze), br),
+        b2 -> (e1 with { builder = b2 }, br),
+    }
+}
+
+/// Creates a `GammaBranch` region with `LoadParam(i)` emitted for every slot in [specs].
+local build_load_params_branch(eng0: MixEngine, specs: [ParamSpec], span: Span) -> (
+    MixEngine,
+    RegionId,
+    [ValueId],
+) {
+    match builder_create_region(eng0.builder, #gammaBranch, specs) {
+        #err(ze) -> (eng_latch_zir(eng0, ze), 0, []),
+        (b1, br, _) -> {
+            res = loop i {
+                initial .e = eng0 with { builder = b1 };
+                initial .outs: [ValueId] = [];
+                while i < specs.len;
+                ps = specs[i];
+                match builder_emit_load_param(e.builder, br, i, ps.fact, span) {
+                    #err(ze) -> {
+                        e' = eng_latch_zir(e, ze);
+                        outs*.push(0);
+                    },
+                    ok -> {
+                        (b2, _, lv) = ok;
+                        e' = e with { builder = b2 };
+                        outs*.push(lv);
+                    },
+                };
+            };
+            (res.e, br, res.outs)
+        },
+    }
+}
+
+/// Pushes a residual `#theta` region body and deferred `ThetaFinish` onto `eng0.stack`.
+eng_push_residual_theta(
+    eng0: MixEngine,
+    dst_region: RegionId,
+    func_id: FuncId,
+    body: RegionId,
+    new_carried: [ValueId],
+    old_outs: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+) -> MixEngine {
+    (e1, new_body) = eng_create_mapped_region(eng0, #thetaBody, body, [], false);
+    fin = ThetaFinish(dst_region:, new_body:, new_carried:, old_outs:, out_facts:, span:);
+    nodes = eng_topo_nodes(e1, body);
+    e1 with {
+        stack = e1.stack
+            .push(#finishItem(#thetaFin(fin)))
+            .push(#regionItem(mix_region_work_normal(body, new_body, func_id, nodes))),
+    }
+}

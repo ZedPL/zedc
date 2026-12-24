@@ -1,0 +1,444 @@
+//! Iterative $O(|\text{decls}| + |\text{spellings}|)$ memoized post-order DFS alias expansion and full
+//! cycle-chain reporting (`§4.3`).
+//!
+//! Mirrors the DFS core of `crates/zed-domains/src/units/expand.rs` (lines 25–41, 114–223, 361–428), split
+//! from `expand.zed` so every module stays strictly below 500 LOC and every function stays strictly below 80
+//! LOC.
+
+import domains.units.base_exp.{bexp_from_base_axis, bexp_scaled};
+import domains.units.def.{
+    OptResolvedDef,
+    OptUnit,
+    ResolvedUnitDef,
+    opt_axis_none,
+    opt_axis_some,
+    opt_resolved_none,
+    opt_resolved_some,
+    opt_unit_none,
+    opt_unit_some,
+    unit_def_classify,
+};
+import domains.units.expand_eval.{UnitResolveResult, reg_eval_parsed_text, reg_undeclared_error};
+import domains.units.ext_intern.{StringInterner};
+import domains.units.parse.{parse_unit_text};
+import domains.units.parse_factors.{ParsedUnitFactor, ParsedUnitText};
+import domains.units.registry.{UnitRegistry, reg_lookup_name, reg_target_label};
+import domains.units.types.{
+    UnitAxisId,
+    UnitDeclId,
+    UnitError,
+    non_linear_unit_err,
+    unit_axis,
+    unit_is_linear,
+    unit_point,
+};
+
+/// Graph node key in the alias/spelling dependency DAG.
+///
+/// ## Fields
+/// - [is_spelling]: `false` for `UnitDeclId(idx)`, `true` for `spelling_exprs[idx]`.
+/// - [idx]: Zero-based declaration or spelling index.
+struct NodeKey { is_spelling: bool, idx: int }
+
+/// Explicit stack frame for iterative post-order DFS expansion.
+///
+/// ## Variants
+/// - [#enter]: First visit to `key`; parses target expression and pushes dependencies.
+/// - [#finish]: Post-order evaluation of `key` using its already-parsed `parsed` AST.
+type DfsStep = #enter(key: NodeKey) | #finish(key: NodeKey, parsed: ParsedUnitText);
+
+/// Result of collecting dependency [NodeKey]s from a parsed `UnitText`.
+///
+/// ## Variants
+/// - [#ok]: Ordered list of dependency keys.
+type DepsResult = #ok(deps: [NodeKey]) | UnitError;
+
+/// Tri-color DFS visit state for alias/spelling expansion.
+type VisitState = #unvisited | #visiting | #visited;
+
+/// Result of running iterative DFS from one unvisited root node.
+///
+/// ## Variants
+/// - [#ok]: Updated registry, interner, and visit-state arrays (`#unvisited`, `#visiting`, `#visited`).
+type DfsRunResult = #ok(reg: UnitRegistry, interner: StringInterner, d_st: [VisitState], s_st: [VisitState])
+    | UnitError;
+
+/// Internal step result returned by entering one DFS node.
+///
+/// ## Variants
+/// - [#ok]: Updated registry, visit states, active path, and explicit stack.
+type EnterStepResult = #ok(
+    reg: UnitRegistry,
+    d_st: [VisitState],
+    s_st: [VisitState],
+    path: [NodeKey],
+    stack: [DfsStep],
+)
+    | UnitError;
+
+/// Compares two [NodeKey] values for exact equality.
+node_key_eq(a: NodeKey, b: NodeKey) -> bool = a.is_spelling == b.is_spelling && a.idx == b.idx;
+
+/// Returns the human-readable declaration or spelling name for [key].
+local node_key_label(reg: UnitRegistry, key: NodeKey) -> Utf8String = if key.is_spelling {
+    reg_target_label(reg, #spellingExpr(idx: key.idx))
+} else { reg_target_label(reg, #decl(id: UnitDeclId(raw: key.idx))) };
+
+/// Reads the [VisitState] of [key] (`#unvisited` if out of bounds).
+get_visit_state(key: NodeKey, d_st: [VisitState], s_st: [VisitState]) -> VisitState = if key.is_spelling {
+    s_st[key.idx] else #outOfBounds -> @sentinel #unvisited
+} else { d_st[key.idx] else #outOfBounds -> @sentinel #unvisited };
+
+/// Bounds-checked `RC=1` in-place [VisitState] array update (`O(1)` Perceus reuse).
+set_visit(xs: [VisitState], idx: int, st: VisitState) -> [VisitState] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, st)
+} else { xs };
+
+/// Writes visit state [st] for [key], returning updated `(d_st, s_st)` at `RC=1`.
+local set_visit_state(key: NodeKey, st: VisitState, d_st: [VisitState], s_st: [VisitState]) -> (
+    [VisitState],
+    [VisitState],
+) = if key.is_spelling then (d_st, set_visit(s_st, key.idx, st)) else (set_visit(d_st, key.idx, st), s_st);
+
+/// Builds a `#aliasCycle` error listing every node on the cycle from [repeated] back to [repeated] in exact
+/// traversal order.
+local build_cycle_error(reg: UnitRegistry, active_path: [NodeKey], repeated: NodeKey) -> UnitError {
+    n = active_path.len();
+    start = loop i {
+        initial .pos = 0;
+        initial found = false;
+        while i < n && !found;
+        match active_path[i] {
+            k -> if node_key_eq(k, repeated) {
+                pos' = i;
+                found' = true;
+            },
+        };
+    }.pos;
+    chain = for k in active_path.slice(start, n) { node_key_label(reg, k) };
+    #aliasCycle(cycle: chain.push(node_key_label(reg, repeated)))
+}
+
+/// Collects all declaration/spelling dependency keys referenced by [parsed].
+///
+/// ## Params
+/// - [reg]: Registry for resolving factor names.
+/// - [parsed]: Parsed `UnitText` AST.
+///
+/// ## Returns
+/// `#ok(deps:)` or `#undeclaredUnit`.
+local collect_parsed_deps(reg: UnitRegistry, parsed: ParsedUnitText) -> DepsResult {
+    factors: [ParsedUnitFactor] = match parsed {
+        (#empty | #kindOnly(_)) -> [],
+        #linear(lin, _) -> lin.numerator ++ lin.denominator,
+        #log(_, lin) -> lin.numerator ++ lin.denominator,
+    };
+    st = loop i {
+        initial .out: [NodeKey] = [];
+        initial .err: UnitError | #none = #none;
+        initial has_err = false;
+        while i < factors.len() && !has_err;
+        match factors[i] {
+            f -> match reg_lookup_name(reg, f.name) {
+                #notFound -> {
+                    err' = reg_undeclared_error(reg, f.name);
+                    has_err' = true;
+                },
+                #decl(id) -> {
+                    out*.push(NodeKey(is_spelling: false, idx: id.raw));
+                },
+                #spellingExpr(idx) -> {
+                    out*.push(NodeKey(is_spelling: true, idx:));
+                },
+            },
+        };
+    };
+    st.err else #none -> #ok(deps: st.out)
+}
+
+/// Updates `resolved_decls[idx]` (`!is_spelling`) or `resolved_spellings[idx]` (`is_spelling`) in [reg] at
+/// Perceus `RC=1`.
+local set_resolved_slot(
+    reg: UnitRegistry,
+    is_spelling: bool,
+    idx: int,
+    d_ent: OptResolvedDef,
+    s_ent: OptUnit,
+) -> UnitRegistry {
+    decls = reg.decls;
+    decl_by_name = reg.decl_by_name;
+    spellings = reg.spellings;
+    spelling_keys = reg.spelling_keys;
+    spelling_exprs = reg.spelling_exprs;
+    spelling_by_name = reg.spelling_by_name;
+    axes = reg.axes;
+    axis_of_decl = reg.axis_of_decl;
+    rd = reg.resolved_decls;
+    rs = reg.resolved_spellings;
+    rad_axis = reg.rad_axis;
+    ratio_kind = reg.ratio_kind;
+    expanded = reg.expanded;
+    resolved_decls = if !is_spelling && idx >= 0 && idx < rd.len { rd.set(idx, d_ent) } else { rd };
+    resolved_spellings = if is_spelling && idx >= 0 && idx < rs.len { rs.set(idx, s_ent) } else { rs };
+    UnitRegistry(
+        decls:,
+        decl_by_name:,
+        spellings:,
+        spelling_keys:,
+        spelling_exprs:,
+        spelling_by_name:,
+        axes:,
+        axis_of_decl:,
+        resolved_decls:,
+        resolved_spellings:,
+        rad_axis:,
+        ratio_kind:,
+        expanded:,
+    )
+}
+
+/// Looks up the assigned `UnitAxisId` for declaration index [idx], defaulting to `UnitAxisId(raw: 0)`.
+axis_of_decl_or0(reg: UnitRegistry, idx: int) -> UnitAxisId {
+    ax_opt = reg.axis_of_decl[idx] else #outOfBounds -> @sentinel opt_axis_none();
+    if ax_opt.has then ax_opt.val else UnitAxisId(raw: 0)
+}
+
+/// Stores the memoized base resolution for `#base` declaration [id].
+///
+/// ## Params
+/// - [reg]: Registry to update.
+/// - [id]: Base declaration identifier.
+///
+/// ## Returns
+/// Updated `UnitRegistry`.
+local resolve_base_decl(reg: UnitRegistry, id: UnitDeclId) -> UnitRegistry {
+    axis = axis_of_decl_or0(reg, id.raw);
+    unit = unit_axis(axis, #none);
+    rec = ResolvedUnitDef(
+        decl_id: id,
+        kind: #base,
+        axis: opt_axis_some(axis),
+        unit:,
+        underlying_linear: unit,
+        base_expansion: bexp_from_base_axis(axis.raw),
+    );
+    set_resolved_slot(reg, false, id.raw, opt_resolved_some(rec), opt_unit_none())
+}
+
+/// Stores the memoized resolution for non-base declaration or spelling `key`.
+///
+/// ## Params
+/// - [reg]: Registry to update.
+/// - `key`: Node key being finalized.
+/// - [target]: Evaluated target unit and base expansion.
+///
+/// ## Returns
+/// `#ok(reg:)` or `#pointUnitInCompound`.
+local store_resolved(reg: UnitRegistry, key: NodeKey, target: UnitResolveResult) -> #ok(reg: UnitRegistry)
+    | UnitError = if key.is_spelling {
+    #ok(
+        reg: set_resolved_slot(
+            reg,
+            true,
+            key.idx,
+            opt_resolved_none(target.base_expansion),
+            opt_unit_some(target.unit),
+        ),
+    )
+} else {
+    match reg.decls[key.idx] {
+        #outOfBounds -> #ok(reg:),
+        def -> {
+            id = UnitDeclId(raw: key.idx);
+            decl_kind = unit_def_classify(def);
+            if decl_kind == #alias {
+                rec = ResolvedUnitDef(
+                    decl_id: id,
+                    kind: #alias,
+                    axis: opt_axis_none(),
+                    unit: target.unit,
+                    underlying_linear: target.unit,
+                    base_expansion: target.base_expansion,
+                );
+                #ok(reg: set_resolved_slot(reg, false, key.idx, opt_resolved_some(rec), opt_unit_none()))
+            } else if !unit_is_linear(target.unit) { non_linear_unit_err(target.unit, def.name) } else {
+                ax = axis_of_decl_or0(reg, key.idx);
+                unit = if decl_kind == #point { unit_point(ax, def.offset, target.unit.kind) } else {
+                    unit_axis(ax, target.unit.kind)
+                };
+                rec = ResolvedUnitDef(
+                    decl_id: id,
+                    kind: decl_kind,
+                    axis: opt_axis_some(ax),
+                    unit:,
+                    underlying_linear: target.unit,
+                    base_expansion: bexp_scaled(target.base_expansion, def.factor, def.pi_power),
+                );
+                #ok(reg: set_resolved_slot(reg, false, key.idx, opt_resolved_some(rec), opt_unit_none()))
+            }
+        },
+    }
+};
+
+/// Pushes unvisited dependencies in reverse order onto [stack], returning `#aliasCycle` immediately if any
+/// dependency is currently in state `#visiting`.
+///
+/// ## Params
+/// - [reg]: Registry for cycle label formatting.
+/// - [deps]: Ordered dependency keys of the current node.
+/// - [active_path]: Current active DFS ancestor path.
+/// - [d_st]: Declaration visit states.
+/// - [s_st]: Spelling visit states.
+/// - [stack]: Current explicit DFS stack (already containing `#finish` for the parent).
+///
+/// ## Returns
+/// `#ok(stack:)` or `#aliasCycle`.
+local push_dfs_deps(
+    reg: UnitRegistry,
+    deps: [NodeKey],
+    active_path: [NodeKey],
+    d_st: [VisitState],
+    s_st: [VisitState],
+    stack: [DfsStep],
+) -> #ok(stack: [DfsStep]) | UnitError {
+    st = loop {
+        initial idx = deps.len() - 1;
+        initial .stk = stack;
+        initial .err: UnitError | #none = #none;
+        initial has_err = false;
+        while idx >= 0 && !has_err;
+        match deps[idx] {
+            dep -> {
+                vs = get_visit_state(dep, d_st, s_st);
+                if vs == #visiting {
+                    err' = build_cycle_error(reg, active_path, dep);
+                    has_err' = true;
+                } else if vs == #unvisited {
+                    stk*.push(#enter(key: dep));
+                };
+            },
+        };
+        idx' = idx - 1;
+    };
+    st.err else #none -> #ok(stack: st.stk)
+}
+
+/// Handles one `#enter(key)` step of the iterative post-order DFS stack machine.
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [key]: Node being entered.
+/// - [d_st]: Declaration visit states.
+/// - [s_st]: Spelling visit states.
+/// - [path]: Current active ancestor path.
+/// - [popped]: DFS stack after popping `#enter(key)`.
+///
+/// ## Returns
+/// `#ok(reg:, d_st:, s_st:, path:, stack:)` or `UnitError`.
+local handle_dfs_enter(
+    reg: UnitRegistry,
+    key: NodeKey,
+    d_st: [VisitState],
+    s_st: [VisitState],
+    path: [NodeKey],
+    popped: [DfsStep],
+) -> EnterStepResult = if get_visit_state(key, d_st, s_st) == #visited {
+    #ok(reg:, d_st:, s_st:, path:, stack: popped)
+} else if !key.is_spelling && match reg.decls[key.idx] { #outOfBounds -> false, d -> d.unit == #base } {
+    r1 = resolve_base_decl(reg, UnitDeclId(raw: key.idx));
+    (ds1, ss1) = set_visit_state(key, #visited, d_st, s_st);
+    #ok(reg: r1, d_st: ds1, s_st: ss1, path:, stack: popped)
+} else {
+    expr_str = if key.is_spelling {
+        match reg.spelling_exprs[key.idx] { #outOfBounds -> "", sp -> sp.means }
+    } else {
+        match reg.decls[key.idx] { #outOfBounds -> "", d -> match d.unit { #base -> "", #expr(s) -> s } }
+    };
+    match parse_unit_text(expr_str) {
+        #ok(parsed) -> {
+            (ds1, ss1) = set_visit_state(key, #visiting, d_st, s_st);
+            next_path = path.push(key);
+            match collect_parsed_deps(reg, parsed) {
+                #ok(deps) -> {
+                    with_fin = popped.push(#finish(key:, parsed:));
+                    match push_dfs_deps(reg, deps, next_path, ds1, ss1, with_fin) {
+                        #ok(next_stk) -> #ok(reg:, d_st: ds1, s_st: ss1, path: next_path, stack: next_stk),
+                        err -> err,
+                    }
+                },
+                err -> err,
+            }
+        },
+        err -> err,
+    }
+};
+
+/// Runs iterative memoized post-order DFS expansion starting at [start].
+///
+/// ## Params
+/// - [reg]: Current registry.
+/// - [start]: Unvisited root node key.
+/// - [d_st]: Declaration visit states.
+/// - [s_st]: Spelling visit states.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `#ok(reg:, interner:, d_st:, s_st:)` or `UnitError`.
+dfs_expand_from(
+    reg: UnitRegistry,
+    start: NodeKey,
+    d_st: [VisitState],
+    s_st: [VisitState],
+    interner: StringInterner,
+) -> DfsRunResult {
+    st = loop {
+        initial .r = reg;
+        initial .it = interner;
+        initial .ds = d_st;
+        initial .ss = s_st;
+        initial .path: [NodeKey] = [];
+        initial .stack: [DfsStep] = [#enter(key: start)];
+        initial .err: UnitError | #none = #none;
+        initial has_err = false;
+        while stack.len() > 0 && !has_err;
+        match stack.pop() {
+            (popped, step) -> match step {
+                #enter(key) -> match handle_dfs_enter(r, key, ds, ss, path, popped) {
+                    #ok(r1, ds1, ss1, p1, stk1) -> {
+                        r' = r1;
+                        ds' = ds1;
+                        ss' = ss1;
+                        path' = p1;
+                        stack' = stk1;
+                    },
+                    e -> {
+                        err' = e;
+                        has_err' = true;
+                    },
+                },
+                #finish(key, parsed) -> match reg_eval_parsed_text(r, parsed, it) {
+                    #ok(it1, eval_res) -> match store_resolved(r, key, eval_res) {
+                        #ok(r1) -> {
+                            (ds1, ss1) = set_visit_state(key, #visited, ds, ss);
+                            r' = r1;
+                            it' = it1;
+                            ds' = ds1;
+                            ss' = ss1;
+                            path' = path.slice(0, path.len() - 1);
+                            stack' = popped;
+                        },
+                        e -> {
+                            err' = e;
+                            has_err' = true;
+                        },
+                    },
+                    e -> {
+                        err' = e;
+                        has_err' = true;
+                    },
+                },
+            },
+        };
+    };
+    st.err else #none -> #ok(reg: st.r, interner: st.it, d_st: st.ds, s_st: st.ss)
+}

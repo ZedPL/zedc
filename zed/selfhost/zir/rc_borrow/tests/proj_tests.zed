@@ -1,0 +1,464 @@
+//! Unit tests for `zir.rc_borrow.proj` (`propagate_proj_must_own`, `compute_node_input_modes`,
+//! `materialize_borrow_modes`).
+//!
+//! Exercises projected-field ownership demand across `#recordGet`, `#tupleGet`, CoW mutators, direct calls,
+//! `Theta` loops, `Gamma` sibling cycles, outer `root_ctrl` captures, `ElseHandle` regions (with and without
+//! `default_arm`), and every `NodeKind` arm of `compute_node_input_modes` / `materialize_borrow_modes`.
+
+import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
+import intern.interner.{SymId, sym_id};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{
+    ModuleBuilder,
+    ParamSpec,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{
+    builder_emit_apply,
+    builder_emit_const,
+    builder_emit_else_handle,
+    builder_emit_gamma,
+    builder_emit_lambda,
+    builder_emit_port_call,
+    builder_emit_prim,
+    builder_emit_theta,
+};
+import zir.facts.{EdgeFact, ZirRecordField, ZirType, edge_fact_typed};
+import zir.ir.{RegionKind, ZirModule};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{ApplyTarget, ConstVal, ElseArm, IdSpan, OptRegionId, PortOp, PrimOp, id_span_new};
+import zir.rc_borrow.proj.{compute_node_input_modes, materialize_borrow_modes, propagate_proj_must_own};
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+import zir.rc_plan.{OwnershipMode};
+
+/// Flat builder state tracking `ModuleBuilder` and error status without deep `match` nesting.
+struct BSt { b: ModuleBuilder, ok: bool }
+
+/// Begins a function on [st], returning `(next_state, fid, body_rid, param_ids)`.
+local st_fn(st: BSt, name: SymId, ps: [ParamSpec], exp: bool) -> (BSt, FuncId, RegionId, [ValueId]) {
+    if !st.ok { (st, -1, -1, []) } else {
+        match builder_begin_function(st.b, name, ps, exp, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1, -1, []),
+            (b1, fid, rid, pids) -> (BSt(b: b1, ok: true), fid, rid, pids),
+        }
+    }
+}
+
+/// Creates a region on [st], returning `(next_state, rid, param_ids)`.
+local st_reg(st: BSt, kind: RegionKind, ps: [ParamSpec]) -> (BSt, RegionId, [ValueId]) {
+    if !st.ok { (st, -1, []) } else {
+        match builder_create_region(st.b, kind, ps) {
+            #err(_) -> (st with { ok = false }, -1, []),
+            (b1, rid, pids) -> (BSt(b: b1, ok: true), rid, pids),
+        }
+    }
+}
+
+/// Sets region results on [st].
+local st_res(st: BSt, rid: RegionId, res: [ValueId]) -> BSt {
+    if !st.ok { st } else {
+        match builder_set_region_results(st.b, rid, res) {
+            #err(_) -> st with { ok = false },
+            b1 -> BSt(b: b1, ok: true),
+        }
+    }
+}
+
+/// Emits a primitive node on [st], returning `(next_state, out_val)`.
+local st_prim(st: BSt, rid: RegionId, op: PrimOp, ins: [ValueId], fact: EdgeFact) -> (BSt, ValueId) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_prim(st.b, rid, op, ins, fact, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, v) -> (BSt(b: b1, ok: true), v),
+        }
+    }
+}
+
+/// Emits a constant node on [st], returning `(next_state, out_val)`.
+local st_const(st: BSt, rid: RegionId, val: ConstVal, fact: EdgeFact) -> (BSt, ValueId) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_const(st.b, rid, val, fact, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, v) -> (BSt(b: b1, ok: true), v),
+        }
+    }
+}
+
+/// Emits an `#apply` node on [st], returning `(next_state, first_out)`.
+local st_apply(st: BSt, rid: RegionId, tgt: ApplyTarget, ins: [ValueId], fs: [EdgeFact]) -> (BSt, ValueId) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_apply(st.b, rid, tgt, ins, fs, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, outs) -> (BSt(b: b1, ok: true), get_int(outs, 0, -1)),
+        }
+    }
+}
+
+/// Emits a `#gamma` node on [st], returning `(next_state, first_out, branch_span)`.
+local st_gamma(st: BSt, rid: RegionId, pred: ValueId, fwd: [ValueId], brs: [RegionId], fs: [EdgeFact]) -> (
+    BSt,
+    ValueId,
+    IdSpan,
+) {
+    if !st.ok { (st, -1, id_span_new(0, 0)) } else {
+        start = st.b.module.region_pool.len;
+        match builder_emit_gamma(st.b, rid, pred, fwd, brs, fs, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1, id_span_new(0, 0)),
+            (b1, _nid, outs) -> (BSt(b: b1, ok: true), get_int(outs, 0, -1), id_span_new(start, brs.len)),
+        }
+    }
+}
+
+/// Emits a `#theta` node on [st], returning `(next_state, outs)`.
+local st_theta(st: BSt, rid: RegionId, body: RegionId, ins: [ValueId], fs: [EdgeFact]) -> (BSt, [ValueId]) {
+    if !st.ok { (st, []) } else {
+        match builder_emit_theta(st.b, rid, body, ins, fs, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, []),
+            (b1, _nid, outs) -> (BSt(b: b1, ok: true), outs),
+        }
+    }
+}
+
+/// Emits an `#elseHandle` node on [st], returning `(next_state, first_out)`.
+local st_else(
+    st: BSt,
+    rid: RegionId,
+    body: RegionId,
+    arms: [ElseArm],
+    def_arm: OptRegionId,
+    ins: [ValueId],
+    fs: [EdgeFact],
+) -> (BSt, ValueId) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_else_handle(st.b, rid, body, arms, def_arm, ins, fs, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, outs) -> (BSt(b: b1, ok: true), get_int(outs, 0, -1)),
+        }
+    }
+}
+
+/// Emits a `#lambda` node on [st], returning `(next_state, closure_val)`.
+local st_lam(st: BSt, rid: RegionId, body: RegionId, caps: [ValueId], fact: EdgeFact) -> (BSt, ValueId) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_lambda(st.b, rid, body, 1, 1, caps, fact, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, v) -> (BSt(b: b1, ok: true), v),
+        }
+    }
+}
+
+/// Emits a `#portCall` node on [st], returning `(next_state, first_out)`.
+local st_port(st: BSt, rid: RegionId, port: SymId, op: PortOp, ins: [ValueId], fs: [EdgeFact]) -> (
+    BSt,
+    ValueId,
+) {
+    if !st.ok { (st, -1) } else {
+        match builder_emit_port_call(st.b, rid, port, op, ins, fs, span_synthetic()) {
+            #err(_) -> (st with { ok = false }, -1),
+            (b1, _nid, outs) -> (BSt(b: b1, ok: true), get_int(outs, 0, -1)),
+        }
+    }
+}
+
+/// Fixture holding a multi-function ZIR module covering projection/CoW/control-flow demand paths.
+struct ProjFixture {
+    m: ZirModule,
+    lv: ModuleLiveness,
+    callee_p0: ValueId,
+    rec_param: ValueId,
+    gamma_tup: ValueId,
+    gamma_br1_p0: ValueId,
+    outer_cand: ValueId,
+    outer_in_gamma: ValueId,
+    outer_after: ValueId,
+    theta_tup: ValueId,
+    else_arr: ValueId,
+    gamma_span: IdSpan,
+    arr_val: ValueId,
+    int_val: ValueId,
+}
+
+/// Builds callee (`fid = 0`) and record-projection + CoW + scalar-prim function (`fid = 1`).
+local build_part1() -> (BSt, FuncId, ValueId, ValueId, ValueId) {
+    arr_ty: ZirType = #array(#int);
+    arr_f = edge_fact_typed(arr_ty);
+    int_f = edge_fact_typed(#bool);
+    f_sym = sym_id(7);
+    rec_ty: ZirType = #record([ZirRecordField(field: f_sym, ty: arr_ty)]);
+    s0 = BSt(b: builder_new(), ok: true);
+    (s1, callee_fid, c_body, cps) = st_fn(
+        s0,
+        sym_id(1),
+        [param_spec_typed(#none, arr_ty), param_spec_typed(#none, #bool)],
+        false,
+    );
+    cp0 = get_int(cps, 0, 0);
+    cp1 = get_int(cps, 1, 0);
+    (s2, c_out) = st_prim(s1, c_body, #arrayPush, [cp0, cp1], arr_f);
+    s3 = st_res(s2, c_body, [c_out]);
+    (s4, _f1, r_body, rps) = st_fn(
+        s3,
+        sym_id(2),
+        [param_spec_typed(#none, rec_ty), param_spec_typed(#none, #bool)],
+        true,
+    );
+    rec_p = get_int(rps, 0, 0);
+    n_p = get_int(rps, 1, 0);
+    (s5, fld) = st_prim(s4, r_body, #recordGet(f_sym), [rec_p], arr_f);
+    (s6, p1) = st_prim(s5, r_body, #arrayPush, [fld, n_p], arr_f);
+    (s7, _p2) = st_prim(s6, r_body, #arrayPush, [fld, n_p], arr_f);
+    (s8, _sc_cow) = st_prim(s7, r_body, #arrayPush, [n_p, n_p], int_f);
+    (s9, a_out) = st_apply(s8, r_body, #direct(callee_fid), [p1, n_p], [arr_f]);
+    (s10, ln) = st_prim(s9, r_body, #arrayLen, [a_out], int_f);
+    s11 = st_res(s10, r_body, [ln]);
+    (s11, callee_fid, cp0, rec_p, n_p)
+}
+
+/// Appends the `Gamma` sibling-cycle and outer-capture function (`fid = 2`).
+local build_gamma_func(st0: BSt, callee_fid: FuncId) -> (
+    BSt,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    IdSpan,
+) {
+    arr_ty: ZirType = #array(#int);
+    tup_ty: ZirType = #tuple([arr_ty, #bool]);
+    arr_f = edge_fact_typed(arr_ty);
+    int_f = edge_fact_typed(#bool);
+    ps = [
+        param_spec_typed(#none, #bool),
+        param_spec_typed(#none, tup_ty),
+        param_spec_typed(#none, #bool),
+        param_spec_typed(#none, arr_ty),
+        param_spec_typed(#none, arr_ty),
+        param_spec_typed(#none, arr_ty),
+    ];
+    (s1, _fid, f_body, fps) = st_fn(st0, sym_id(3), ps, true);
+    flag = get_int(fps, 0, 0);
+    tup_p = get_int(fps, 1, 0);
+    sc_p = get_int(fps, 2, 0);
+    o_cand = get_int(fps, 3, 0);
+    o_in_g = get_int(fps, 4, 0);
+    o_after = get_int(fps, 5, 0);
+    br_ps = [
+        param_spec_typed(#none, tup_ty),
+        param_spec_typed(#none, #bool),
+        param_spec_typed(#none, arr_ty),
+    ];
+    (s2, br0, b0ps) = st_reg(s1, #gammaBranch, br_ps);
+    b0_tup = get_int(b0ps, 0, 0);
+    b0_sc = get_int(b0ps, 1, 0);
+    (s3, f0) = st_prim(s2, br0, #tupleGet(0), [b0_tup], arr_f);
+    (s4, f1) = st_prim(s3, br0, #tupleGet(1), [b0_tup], int_f);
+    (s5, pushed) = st_prim(s4, br0, #arrayPush, [f0, f1], arr_f);
+    (s6, _) = st_apply(s5, br0, #direct(callee_fid), [o_cand, b0_sc], [arr_f]);
+    (s7, _) = st_apply(s6, br0, #direct(callee_fid), [o_in_g, b0_sc], [arr_f]);
+    (s8, _) = st_apply(s7, br0, #direct(callee_fid), [o_after, b0_sc], [arr_f]);
+    s9 = st_res(s8, br0, [pushed]);
+    (s10, br1, b1ps) = st_reg(s9, #gammaBranch, br_ps);
+    b1_tup = get_int(b1ps, 0, 0);
+    (s11, b1_arr) = st_prim(s10, br1, #tupleGet(0), [b1_tup], arr_f);
+    s12 = st_res(s11, br1, [b1_arr]);
+    (s13, g0, g_span) = st_gamma(s12, f_body, flag, [tup_p, sc_p, o_in_g], [br0, br1], [arr_f]);
+    // Single-branch gamma forwarding non-param `g0`.
+    (s14, sbr, sps) = st_reg(s13, #gammaBranch, [param_spec_typed(#none, arr_ty)]);
+    s15 = st_res(s14, sbr, [get_int(sps, 0, 0)]);
+    (s16, _g2, _sp2) = st_gamma(s15, f_body, flag, [g0], [sbr], [arr_f]);
+    (s17, lv_out) = st_prim(s16, f_body, #arrayLen, [o_after], int_f);
+    s18 = st_res(s17, f_body, [lv_out]);
+    (s18, tup_p, b1_tup, o_cand, o_in_g, o_after, g_span)
+}
+
+/// Appends the `Theta` + `ElseHandle` + `Lambda` + `IndirectApply` + `PortCall` function (`fid = 3`).
+local build_theta_else_func(st0: BSt, callee_fid: FuncId) -> (BSt, ValueId, ValueId) {
+    arr_ty: ZirType = #array(#int);
+    tup_ty: ZirType = #tuple([arr_ty, #int]);
+    arr_f = edge_fact_typed(arr_ty);
+    tup_f = edge_fact_typed(tup_ty);
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    atom_f = edge_fact_typed(#atomAny);
+    fn_f = edge_fact_typed(#func([arr_ty], [arr_ty]));
+    st_f = edge_fact_typed(#state(sym_id(9)));
+    ps = [
+        param_spec_typed(#none, tup_ty),
+        param_spec_typed(#none, arr_ty),
+        param_spec_typed(#none, #int),
+        ParamSpec(name: #none, fact: st_f),
+    ];
+    (s1, _fid, f_body, fps) = st_fn(st0, sym_id(4), ps, true);
+    t_tup = get_int(fps, 0, 0);
+    e_arr = get_int(fps, 1, 0);
+    sc_n = get_int(fps, 2, 0);
+    st_in = get_int(fps, 3, 0);
+    (s2, th_body, thps) = st_reg(
+        s1,
+        #thetaBody,
+        [param_spec_typed(#none, tup_ty), param_spec_typed(#none, #int)],
+    );
+    th0 = get_int(thps, 0, 0);
+    th1 = get_int(thps, 1, 0);
+    (s3, cond) = st_const(s2, th_body, #bool(false), bool_f);
+    (s4, ta) = st_prim(s3, th_body, #tupleGet(0), [th0], arr_f);
+    (s5, _) = st_prim(s4, th_body, #arrayPush, [ta, th1], arr_f);
+    (s6, _) = st_apply(s5, th_body, #direct(callee_fid), [e_arr, th1], [arr_f]);
+    s7 = st_res(s6, th_body, [cond, th0, th1]);
+    (s8, _th_outs) = st_theta(s7, f_body, th_body, [t_tup, sc_n], [tup_f, int_f]);
+    h_ps = [ParamSpec(name: #none, fact: atom_f), ParamSpec(name: #none, fact: arr_f)];
+    (s9, eb1, eb1_ps) = st_reg(s8, #elseBody, [param_spec_typed(#none, arr_ty)]);
+    s10 = st_res(s9, eb1, [get_int(eb1_ps, 0, 0)]);
+    (s11, eh1, eh1_ps) = st_reg(s10, #elseHandler, h_ps);
+    s12 = st_res(s11, eh1, [get_int(eh1_ps, 1, 0)]);
+    (s13, ed1, ed1_ps) = st_reg(s12, #elseHandler, h_ps);
+    s14 = st_res(s13, ed1, [get_int(ed1_ps, 1, 0)]);
+    (s15, e1_out) = st_else(
+        s14,
+        f_body,
+        eb1,
+        [ElseArm(atom: sym_id(20), handler: eh1)],
+        #some(ed1),
+        [e_arr],
+        [arr_f],
+    );
+    (s16, eb2, eb2_ps) = st_reg(s15, #elseBody, [param_spec_typed(#none, arr_ty)]);
+    s17 = st_res(s16, eb2, [get_int(eb2_ps, 0, 0)]);
+    (s18, e2_out) = st_else(s17, f_body, eb2, [], #none, [e1_out], [arr_f]);
+    (s19, p_out) = st_prim(s18, f_body, #arrayPush, [e2_out, sc_n], arr_f);
+    (s20, lb, lb_ps) = st_reg(s19, #lambda, [param_spec_typed(#none, arr_ty)]);
+    s21 = st_res(s20, lb, [get_int(lb_ps, 0, 0)]);
+    (s22, clo) = st_lam(s21, f_body, lb, [p_out], fn_f);
+    (s23, i_out) = st_apply(s22, f_body, #indirect, [clo, p_out], [arr_f]);
+    (s24, port_out) = st_port(s23, f_body, sym_id(9), #push, [st_in, i_out], [st_f]);
+    s25 = st_res(s24, f_body, [port_out]);
+    (s25, t_tup, e_arr)
+}
+
+/// Assembles the complete [ProjFixture] with liveness.
+local build_proj_fixture() -> #none | #some(ProjFixture) {
+    (s1, callee_fid, callee_p0, rec_param, int_val) = build_part1();
+    (s2, gamma_tup, gamma_br1_p0, outer_cand, outer_in_gamma, outer_after, gamma_span) = build_gamma_func(
+        s1,
+        callee_fid,
+    );
+    (s3, theta_tup, else_arr) = build_theta_else_func(s2, callee_fid);
+    if !s3.ok { #none } else {
+        m = builder_finish(s3.b);
+        match analyze_liveness(m) {
+            #err(_) -> #none,
+            lv -> #some(
+                ProjFixture(
+                    m:,
+                    lv:,
+                    callee_p0:,
+                    rec_param:,
+                    gamma_tup:,
+                    gamma_br1_p0:,
+                    outer_cand:,
+                    outer_in_gamma:,
+                    outer_after:,
+                    theta_tup:,
+                    else_arr:,
+                    gamma_span:,
+                    arr_val: else_arr,
+                    int_val:,
+                ),
+            ),
+        }
+    }
+}
+
+/// Checks whether two `OwnershipMode` values are equal.
+local mode_is(m: OwnershipMode, expected: OwnershipMode) -> bool = match (m, expected) {
+    (#owned, #owned) -> true,
+    (#borrowed, #borrowed) -> true,
+    _ -> false,
+};
+
+/// Tests `propagate_proj_must_own` across `#recordGet`, `#tupleGet`, `Gamma` sibling cycles, outer
+/// `root_ctrl` captures, `Theta` loops, `ElseHandle` regions, and direct calls.
+///
+/// ## Returns
+/// `true` when every expected promotion and non-promotion matches.
+test_propagate_proj_must_own_all_constructs() -> bool {
+    match build_proj_fixture() {
+        #none -> false,
+        #some(fx) -> {
+            (base0, _) = bitset_insert(bitset_with_capacity(fx.m.values.len), fx.callee_p0);
+            mo = propagate_proj_must_own(fx.m, fx.lv, base0);
+            ok_rec = bitset_contains(mo, fx.rec_param);
+            ok_gamma = bitset_contains(mo, fx.gamma_tup) && bitset_contains(mo, fx.gamma_br1_p0);
+            ok_outer = bitset_contains(mo, fx.outer_cand)
+                && bitset_contains(mo, fx.outer_in_gamma)
+                && bitset_contains(mo, fx.outer_after);
+            ok_theta = bitset_contains(mo, fx.theta_tup);
+            ok_else = bitset_contains(mo, fx.else_arr);
+            ok_rec && ok_gamma && ok_outer && ok_theta && ok_else
+        },
+    }
+}
+
+/// Tests `materialize_borrow_modes` and every `NodeKind` / boundary branch of `compute_node_input_modes`.
+///
+/// ## Returns
+/// `true` when all materialized and direct input mode assertions pass.
+test_materialize_and_compute_node_input_modes() -> bool {
+    match build_proj_fixture() {
+        #none -> false,
+        #some(fx) -> {
+            (base0, _) = bitset_insert(bitset_with_capacity(fx.m.values.len), fx.callee_p0);
+            mo = propagate_proj_must_own(fx.m, fx.lv, base0);
+            (f_modes, r_modes, n_modes) = materialize_borrow_modes(fx.m, mo);
+            ok_lens = f_modes.len == fx.m.funcs.len
+                && r_modes.len == fx.m.regions.len
+                && n_modes.len == fx.m.nodes.len;
+            a = fx.arr_val;
+            sc = fx.int_val;
+            m_dir_oob_slot = compute_node_input_modes(fx.m, #apply(#direct(0)), [a, sc, a], r_modes);
+            m_dir_oob_fid = compute_node_input_modes(fx.m, #apply(#direct(999)), [a], r_modes);
+            m_dir_empty_rm = compute_node_input_modes(fx.m, #apply(#direct(0)), [a], []);
+            m_ind = compute_node_input_modes(fx.m, #apply(#indirect), [a, a], r_modes);
+            m_push = compute_node_input_modes(fx.m, #portCall(sym_id(9), #push), [a, a], r_modes);
+            m_sync = compute_node_input_modes(fx.m, #portCall(sym_id(9), #sync), [a, a], r_modes);
+            m_read = compute_node_input_modes(fx.m, #portCall(sym_id(9), #read), [a], r_modes);
+            m_gam = compute_node_input_modes(fx.m, #gamma(fx.gamma_span), [a, a, sc, a, a], r_modes);
+            m_bad_gam = compute_node_input_modes(fx.m, #gamma(id_span_new(999, 2)), [a, a], r_modes);
+            ok_dir = m_dir_oob_slot.len == 3
+                && mode_is(m_dir_oob_slot[0], #owned)
+                && mode_is(m_dir_oob_slot[1], #borrowed)
+                && mode_is(m_dir_oob_slot[2], #owned)
+                && m_dir_oob_fid.len == 1
+                && mode_is(m_dir_oob_fid[0], #owned)
+                && m_dir_empty_rm.len == 1
+                && mode_is(m_dir_empty_rm[0], #owned);
+            ok_ops = m_ind.len == 2
+                && mode_is(m_ind[0], #borrowed)
+                && mode_is(m_ind[1], #owned)
+                && m_push.len == 2
+                && mode_is(m_push[0], #borrowed)
+                && mode_is(m_push[1], #owned)
+                && m_sync.len == 2
+                && mode_is(m_sync[0], #borrowed)
+                && mode_is(m_sync[1], #owned)
+                && m_read.len == 1
+                && mode_is(m_read[0], #borrowed);
+            ok_gam = m_gam.len == 5
+                && mode_is(m_gam[0], #borrowed)
+                && mode_is(m_gam[1], #owned)
+                && mode_is(m_gam[2], #borrowed)
+                && mode_is(m_gam[3], #borrowed)
+                && mode_is(m_gam[4], #borrowed)
+                && m_bad_gam.len == 2
+                && mode_is(m_bad_gam[1], #borrowed);
+            ok_lens && ok_dir && ok_ops && ok_gam
+        },
+    }
+}

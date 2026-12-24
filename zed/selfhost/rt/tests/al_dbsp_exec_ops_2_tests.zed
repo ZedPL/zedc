@@ -1,0 +1,405 @@
+//! Exhaustive unit tests for `rt.dbsp_plan_exec` two-phase prepare/commit/rollback, fast paths, and errors.
+
+import rt.dbsp.{DbspError};
+import rt.dbsp_plan.{
+    CompiledDbspPlan,
+    DbspPlanBuilder,
+    JoinOp,
+    JoinProjection,
+    PlanOp,
+    ReachOp,
+    RingOp,
+    TagOp,
+    plan_builder_build,
+    plan_builder_input,
+    plan_builder_new,
+    plan_builder_output,
+    plan_builder_push,
+};
+import rt.dbsp_plan_exec.{
+    DbspPlanHandle,
+    plan_handle_commit,
+    plan_handle_prepare_with,
+    plan_handle_rollback,
+    plan_handle_stage,
+    plan_handle_stage_port,
+    plan_handle_step,
+    plan_instantiate,
+};
+import rt.dbsp_plan_spec.{PLAN_SPEC_RECORD_WIDTH, decode_plan_spec};
+import rt.word.{word_int};
+import rt.word_atoms.{i64_max};
+import rt.zset.{zbatch_from_unsorted};
+import rt.zset_types.{ZBatch, ZEntry, zbatch_empty};
+
+/// Builds a canonical `ZBatch` from `(key, val, weight)` triples.
+local make_batch(xs: [(int, int, int)]) -> ZBatch {
+    es = loop i {
+        initial .acc: [ZEntry] = [];
+        while i < xs.len;
+        (k, v, w) = xs[i];
+        acc*.push(ZEntry(key: word_int(k), val: word_int(v), weight: w));
+    }.acc;
+    zbatch_from_unsorted(es) else #zsetErr(_) -> @sentinel zbatch_empty()
+}
+
+/// Flattens variable-length records into zero-padded `PLAN_SPEC_RECORD_WIDTH`-word flat specs.
+local pack_records(recs: [[int]]) -> [int] {
+    w = PLAN_SPEC_RECORD_WIDTH;
+    none: [int] = [];
+    loop i {
+        initial .out: [int] = [];
+        while i < recs.len * w;
+        ri = i div w;
+        ci = i mod w;
+        rec = if ri >= 0 && ri < recs.len { recs[ri] } else { none };
+        out*.push(if ci >= 0 && ci < rec.len { rec[ci] } else { 0 });
+    }.out
+}
+
+/// Builds a two-input join plan with a CSE duplicate join node (no rings).
+local build_join_plan() -> CompiledDbspPlan | DbspError {
+    b0 = plan_builder_new();
+    p = JoinProjection(key: #colKey, val: #colLeft);
+    match plan_builder_input(b0, "l") {
+        (b1, l) -> match plan_builder_input(b1, "r") {
+            (b2, r) -> match plan_builder_push(b2, #join(JoinOp(left: l, right: r, proj: p))) {
+                (b3, j0) -> match plan_builder_push(b3, #join(JoinOp(left: l, right: r, proj: p))) {
+                    (b4, j1) -> match plan_builder_output(b4, "o0", j0) {
+                        (b5 is DbspPlanBuilder) -> match plan_builder_output(b5, "o1", j1) {
+                            (b6 is DbspPlanBuilder) -> plan_builder_build(b6),
+                            e -> e,
+                        },
+                        e -> e,
+                    },
+                    e -> e,
+                },
+                e -> e,
+            },
+            e -> e,
+        },
+        e -> e,
+    }
+}
+
+/// Verifies `plan_instantiate` failure propagation and empty/missing canonicals.
+@test
+test_exec_instantiate_edge_cases() -> bool {
+    bad_plan = CompiledDbspPlan(
+        ops: [#delay(RingOp(src: 0, n: 0)), #negate(0)],
+        input_names: [],
+        input_nodes: [],
+        output_names: ["o"],
+        output_nodes: [0],
+        canonical: [0, 1],
+        arranged: [false, false],
+    );
+    bad_inst = match plan_instantiate(bad_plan) { #invalidDelayDepth -> true, _ -> false };
+    min_plan = CompiledDbspPlan(
+        ops: [#input(0)],
+        input_names: [],
+        input_nodes: [],
+        output_names: [],
+        output_nodes: [],
+        canonical: [],
+        arranged: [false],
+    );
+    min_ok = match plan_instantiate(min_plan) {
+        (hm is DbspPlanHandle) -> match plan_handle_stage(hm, []) {
+            (hm2 is DbspPlanHandle) -> hm2.pending.len == 0,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    bad_inst && min_ok
+}
+
+/// Verifies `plan_handle_stage` and `plan_handle_stage_port` across arity, port bounds, overflows, and phase.
+@test
+test_exec_staging_and_ports() -> bool = match build_join_plan() {
+    (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+        (h0 is DbspPlanHandle) -> {
+            b_max = make_batch([(1, 10, i64_max())]);
+            b_one = make_batch([(1, 10, 1)]);
+            arity_err = match plan_handle_stage(h0, [b_one]) { #invalidPlan -> true, _ -> false };
+            noop_st = match plan_handle_stage(h0, [zbatch_empty(), zbatch_empty()]) {
+                (nh is DbspPlanHandle) -> nh.pending.len == 2,
+                _ -> false,
+            };
+            h1 = match plan_handle_stage(h0, [b_max, zbatch_empty()]) {
+                (nh is DbspPlanHandle) -> nh,
+                _ -> @sentinel h0,
+            };
+            st_ovf = match plan_handle_stage(h1, [b_one, b_one]) { #weightOverflow -> true, _ -> false };
+            p_neg = match plan_handle_stage_port(h0, -1, b_one) { #invalidPlan -> true, _ -> false };
+            p_hi = match plan_handle_stage_port(h0, 9, b_one) { #invalidPlan -> true, _ -> false };
+            p_empty = match plan_handle_stage_port(h0, 0, zbatch_empty()) {
+                (nh is DbspPlanHandle) -> nh.pending[0].entries.len == 0,
+                _ -> false,
+            };
+            p_ovf = match plan_handle_stage_port(h1, 0, b_one) { #weightOverflow -> true, _ -> false };
+            h2 = match plan_handle_stage_port(h0, 1, b_one) {
+                (nh is DbspPlanHandle) -> nh,
+                _ -> @sentinel h0,
+            };
+            (hp, ps) = plan_handle_prepare_with(h2, _i -> #continue);
+            phase_st = match plan_handle_stage(hp, [zbatch_empty(), zbatch_empty()]) {
+                #planPhase -> true,
+                _ -> false,
+            };
+            phase_sp = match plan_handle_stage_port(hp, 0, zbatch_empty()) { #planPhase -> true, _ -> false };
+            arity_err
+                && noop_st
+                && st_ovf
+                && p_neg
+                && p_hi
+                && p_empty
+                && p_ovf
+                && status_is_ok(ps)
+                && phase_st
+                && phase_sp
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Verifies noop fast path, cooperative abort, phase errors, slow ring path, commit, and rollback.
+@test
+test_exec_noop_abort_commit_and_rings() -> bool {
+    // Non-ring join plan: noop prepare/rollback/abort/commit (both deltas_dirty true & false).
+    noop_ok = match build_join_plan() {
+        (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+            (h0 is DbspPlanHandle) -> {
+                com_err = match plan_handle_commit(h0) { #planPhase -> true, _ -> false };
+                step_err = match plan_handle_step(h0, [zbatch_empty()]) {
+                    (_h, #invalidPlan) -> true,
+                    _ -> false,
+                };
+                b = make_batch([(1, 10, 1)]);
+                (h1, s1) = plan_handle_step(h0, [b, b]);
+                // First noop prepare clears deltas_dirty; verify double-prepare #planPhase & noop rollback.
+                (hp1, sp1) = plan_handle_prepare_with(h1, _i -> #continue);
+                (_hp_dup, dup_err) = plan_handle_prepare_with(hp1, _i -> #continue);
+                h_rb1 = plan_handle_rollback(hp1);
+                // Noop abort at node 0 (early loop exit in ab loop).
+                (h_ab, ab_err) = plan_handle_prepare_with(h_rb1, i -> if i == 0 then #abort else #continue);
+                // Noop commit from dirty=false, then second consecutive noop commit.
+                (h2, s2) = plan_handle_step(h_ab, [zbatch_empty(), zbatch_empty()]);
+                (h3, s3) = plan_handle_step(h2, [zbatch_empty(), zbatch_empty()]);
+                com_err
+                    && step_err
+                    && match s1 { #ok -> true, _ -> false }
+                    && match sp1 { #ok -> true, _ -> false }
+                    && match dup_err { #planPhase -> true, _ -> false }
+                    && match ab_err { #stepAborted(0) -> true, _ -> false }
+                    && match s2 { #ok -> true, _ -> false }
+                    && match s3 { #ok -> true, _ -> false }
+                    && h3.epoch == 3
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    // Plan with a delay ring and a join takes slow path on empty pending, hitting join_delta both-empty.
+    ring_spec = pack_records([[0], [0], [7, 0, 2], [4, 2], [5, 0, 1, 0, 0, 1, 0], [10, 3], [10, 4]]);
+    ring_ok = match decode_plan_spec(ring_spec) {
+        (rp is CompiledDbspPlan) -> match plan_instantiate(rp) {
+            (r0 is DbspPlanHandle) -> {
+                (r1, ab) = plan_handle_prepare_with(r0, i -> if i == 2 then #abort else #continue);
+                (r2, s2) = plan_handle_step(r1, [make_batch([(1, 5, 1)]), zbatch_empty()]);
+                (r3, s3) = plan_handle_step(r2, [zbatch_empty(), zbatch_empty()]);
+                r0.has_rings
+                    && match ab { #stepAborted(2) -> true, _ -> false }
+                    && status_is_ok(s2)
+                    && status_is_ok(s3)
+                    && r3.epoch == 2
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    noop_ok && ring_ok
+}
+
+/// Returns `true` iff a step/prepare status is `#ok`.
+local status_is_ok(s: #ok | DbspError) -> bool = match s { #ok -> true, _ -> false };
+
+/// Returns `true` iff a step/prepare status is `#weightOverflow`.
+local status_is_ovf(s: #ok | DbspError) -> bool = match s { #weightOverflow -> true, _ -> false };
+
+/// Returns `true` iff a step/prepare status is `#invalidPlan`.
+local status_is_invalid(s: #ok | DbspError) -> bool = match s { #invalidPlan -> true, _ -> false };
+
+/// Verifies all 4 join overflow failure modes, arrangement integration overflow, and `stage_integrals`
+/// overflow.
+@test
+test_exec_join_and_integral_overflows() -> bool {
+    ovf_join_ok = match build_join_plan() {
+        (plan is CompiledDbspPlan) -> match plan_instantiate(plan) {
+            (h0 is DbspPlanHandle) -> {
+                b_max = make_batch([(1, 10, i64_max())]);
+                b_one = make_batch([(1, 10, 1)]);
+                b_two = make_batch([(1, 10, 2)]);
+                // 1) Arrangement staged_integrate overflow in eval_node.
+                (ha1, sa1) = plan_handle_step(h0, [b_max, zbatch_empty()]);
+                (_ha2, err_arr) = plan_handle_step(ha1, [b_one, zbatch_empty()]);
+                // 2) join_rows(r.committed, dlt, true) overflow.
+                (hb1, sb1) = plan_handle_step(h0, [zbatch_empty(), b_max]);
+                (_hb2, err_lprobe) = plan_handle_step(hb1, [b_two, zbatch_empty()]);
+                // 3) join_rows(staged_current(l), drt, false) overflow.
+                (_hc2, err_rprobe) = plan_handle_step(ha1, [zbatch_empty(), b_two]);
+                // 4) zbatch_from_unsorted(xs ++ ys) overflow in join_delta.
+                b_near = make_batch([(1, 10, i64_max() - 1)]);
+                (hd1, sd1) = plan_handle_step(h0, [b_one, b_near]);
+                (_hd2, err_merge) = plan_handle_step(hd1, [b_one, b_one]);
+                status_is_ok(sa1)
+                    && status_is_ok(sb1)
+                    && status_is_ok(sd1)
+                    && status_is_ovf(err_arr)
+                    && status_is_ovf(err_lprobe)
+                    && status_is_ovf(err_rprobe)
+                    && status_is_ovf(err_merge)
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    // 5) stage_integrals overflow on output 0 of a 2-output plan (exits integrals loop early on `!bad`).
+    int_spec = pack_records([[0], [10, 0], [10, 0]]);
+    ovf_int_ok = match decode_plan_spec(int_spec) {
+        (p is CompiledDbspPlan) -> match plan_instantiate(p) {
+            (h0 is DbspPlanHandle) -> {
+                (h1, s1) = plan_handle_step(h0, [make_batch([(1, 0, i64_max())])]);
+                (_h2, s2) = plan_handle_step(h1, [make_batch([(1, 0, 1)])]);
+                status_is_ok(s1) && status_is_ovf(s2)
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    ovf_join_ok && ovf_int_ok
+}
+
+/// Runs `plan_handle_prepare_with` on a single-op synthetic plan whose node states are all `#stateless`.
+local run_bad_state_op(op: PlanOp) -> #ok | DbspError {
+    p = CompiledDbspPlan(
+        ops: [op],
+        input_names: ["i"],
+        input_nodes: [0],
+        output_names: ["o"],
+        output_nodes: [0],
+        canonical: [0],
+        arranged: [false],
+    );
+    match plan_instantiate(p) {
+        (h0 is DbspPlanHandle) -> {
+            h_bad = h0 with { nodes = [#stateless], has_rings = true };
+            (_hr, st) = plan_handle_prepare_with(h_bad, _i -> #continue);
+            st
+        },
+        e -> e,
+    }
+}
+
+/// Verifies defensive bounds and mismatched-state paths across `cn`, `dl`, `eval_op`, `eval_node`,
+/// `stage_integrals`, `plan_handle_commit`, and `plan_handle_rollback`.
+@test
+test_exec_defensive_bounds_and_states() -> bool {
+    bad_states = status_is_invalid(run_bad_state_op(#distinct(0)))
+        && status_is_invalid(run_bad_state_op(#delay(RingOp(src: 0, n: 1))))
+        && status_is_invalid(run_bad_state_op(#window(RingOp(src: 0, n: 1))))
+        && status_is_invalid(run_bad_state_op(#nestedReach(ReachOp(edges: 0, seeds: 0, max_steps: 2))));
+    p_oob = CompiledDbspPlan(
+        ops: [#input(-1), #input(99), #negate(-1), #negate(99)],
+        input_names: ["i"],
+        input_nodes: [0],
+        output_names: ["o"],
+        output_nodes: [0],
+        canonical: [0, 1, 2, 3],
+        arranged: [false, false, false, false],
+    );
+    oob_ok = match plan_instantiate(p_oob) {
+        (h0 is DbspPlanHandle) -> {
+            h_trunc = h0 with {
+                plan = p_oob with { output_nodes = [] },
+                nodes = [],
+                arrangements = [],
+                deltas = [],
+                has_rings = true,
+            };
+            (hp, sp) = plan_handle_prepare_with(h_trunc, _i -> #continue);
+            com_ok = match plan_handle_commit(hp) { (hc is DbspPlanHandle) -> hc.epoch == 1, _ -> false };
+            com0_ok = match plan_handle_commit(hp with { integrals = [] }) {
+                (hc is DbspPlanHandle) -> hc.epoch == 1,
+                _ -> false,
+            };
+            rb_ok = plan_handle_rollback(hp).epoch == 0
+                && plan_handle_rollback(hp with { integrals = [] }).epoch == 0;
+            status_is_ok(sp) && com_ok && com0_ok && rb_ok
+        },
+        _ -> false,
+    };
+    bad_states && oob_ok
+}
+
+/// Verifies out-of-bounds join arrangements and end-to-end execution of all 10 `PlanOp` kinds.
+@test
+test_exec_join_bounds_and_all_ops() -> bool {
+    j_proj = JoinProjection(key: #colKey, val: #colLeft);
+    b1 = make_batch([(1, 10, 1)]);
+    j_checks = loop k {
+        initial .ok = true;
+        while k < 4 && ok;
+        jop = match k {
+            0 -> #join(JoinOp(left: -1, right: 0, proj: j_proj)),
+            1 -> #join(JoinOp(left: 99, right: 0, proj: j_proj)),
+            2 -> #join(JoinOp(left: 0, right: -1, proj: j_proj)),
+            _ -> #join(JoinOp(left: 0, right: 99, proj: j_proj)),
+        };
+        jp = CompiledDbspPlan(
+            ops: [#input(0), jop],
+            input_names: ["i"],
+            input_nodes: [0],
+            output_names: ["o"],
+            output_nodes: [1],
+            canonical: [0, 1],
+            arranged: [k >= 2, false],
+        );
+        ok' = match plan_instantiate(jp) {
+            (h0 is DbspPlanHandle) -> match plan_handle_step(h0, [b1]) {
+                (_h, #invalidPlan) -> true,
+                _ -> false,
+            },
+            _ -> false,
+        };
+    }.ok;
+    all_spec = pack_records(
+        [
+            [0],
+            [0],
+            [1, 0, 1, 2],
+            [2, 0, 1, 0],
+            [3, 2, 3],
+            [4, 4],
+            [6, 0],
+            [8, 0, 2],
+            [9, 1, 0, 4],
+            [10, 5],
+            [10, 6],
+            [10, 7],
+            [10, 8],
+        ],
+    );
+    all_ops_ok = match decode_plan_spec(all_spec) {
+        (ap is CompiledDbspPlan) -> match plan_instantiate(ap) {
+            (ah0 is DbspPlanHandle) -> match plan_handle_step(ah0, [b1, make_batch([(1, 2, 1)])]) {
+                (_ah1, #ok) -> true,
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    j_checks && all_ops_ok
+}

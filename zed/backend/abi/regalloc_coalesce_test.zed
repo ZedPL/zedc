@@ -1,0 +1,434 @@
+//! Tests and negative controls for hint-driven SSA move coalescing (`regalloc_coalesce.zed`), loop-depth
+//! spill weighting, rematerialization, and call-boundary splitting (`regalloc_opt.zed`). Pure test module
+//! (`PortCaps = []`).
+
+import bench.{bench_concat_frame_bytes};
+import call_frame.{SynthesizedFrame};
+import call_frame_helpers.{push_arm_if};
+import call_lower.{CALL_CONV};
+import consts.{A64_GPR, NO_REG, X64_ARCH, X64_GPR};
+import inst_arm64.{ARM_OP};
+import inst_consts.{X64_ENC};
+import inst_x64.{x64_inst_eq};
+import inst_x64_dec.{X64_OP};
+import reg_model.{ArchRegModel, OP_CLASS, arch_reg_model_from_abi};
+import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc, wimmer_franz_alloc_weighted};
+import regalloc_coalesce.{
+    RaMoveHints,
+    count_emitted_moves,
+    ra_move_hints_empty,
+    wimmer_franz_alloc_coalesced,
+};
+import regalloc_heap.{SpillLayout};
+import regalloc_opt.{verify_ra_opt_result, wimmer_franz_alloc_opt};
+import regalloc_slot.{ra_find_weighted_victim};
+import regalloc_split.{RaSpillPolicy, ra_spill_policy_auto, spill_weight_for_depth};
+import sched.{SchedResult};
+import sched_model.{SOP};
+import seh_arm64.{ARM64_SEH};
+import seh_cfi.{DW_CFA};
+import spec.{TARGET_ID, abi_spec_for_target};
+import util.{fill_i, gi};
+
+local COALESCE_TEST = {
+    #workloadVregs -> 10,
+    #hotLoopDepth -> 2,
+    #pressureExtra -> 3,
+    #callSplitExtra -> 2,
+    #missingPhys -> -2,
+};
+
+/// Builds a loop + 4-arg call + return workload for [target_id].
+local loop_call_workload(target_id: int) -> (ArchRegModel, RaProgram, RaMoveHints) | #invalidTarget {
+    match abi_spec_for_target(target_id) {
+        #invalidTarget -> #invalidTarget,
+        sp -> {
+            m = arch_reg_model_from_abi(sp);
+            a0 = gi(sp.gpr_arg_regs, 0, 0);
+            a1 = gi(sp.gpr_arg_regs, 1, 1);
+            a2 = gi(sp.gpr_arg_regs, 2, 2);
+            a3 = gi(sp.gpr_arg_regs, 3, 3);
+            r0 = gi(sp.gpr_ret_regs, 0, 0);
+            prog = RaProgram(
+                num_vregs: COALESCE_TEST[#workloadVregs],
+                start_pos: [0, 1, 2, 3, 6, 7, 8, 9, 14, 18],
+                end_pos: [5, 6, 7, 8, 11, 11, 11, 11, 17, 22],
+                is_vec: fill_i(COALESCE_TEST[#workloadVregs], 0),
+                fixed_reg: fill_i(COALESCE_TEST[#workloadVregs], NO_REG),
+                op_class: fill_i(COALESCE_TEST[#workloadVregs], OP_CLASS[#alu]),
+                src0_vreg: fill_i(COALESCE_TEST[#workloadVregs], NO_REG),
+                src1_vreg: fill_i(COALESCE_TEST[#workloadVregs], NO_REG),
+                call_positions: [12],
+                clobber_pos: [],
+                clobber_mask: [],
+                out_arg_bytes: 0,
+            );
+            hints = RaMoveHints(
+                copy_dst: [4, 5, 6, 7, 9],
+                copy_src: [0, 1, 2, 3, 8],
+                pref_reg: [NO_REG, NO_REG, NO_REG, NO_REG, a3, a2, a1, a0, NO_REG, r0],
+            );
+            (m, prog, hints)
+        },
+    }
+}
+
+/// Returns `(total_moves, baseline_emitted, coalesced_emitted)` on [target_id] (`(-1,-1,-1)` on error).
+coalesce_savings_probe(target_id: int) -> (int, int, int) = match loop_call_workload(target_id) {
+    #invalidTarget -> (NO_REG, NO_REG, NO_REG),
+    (m, prog, hints) -> match wimmer_franz_alloc(m, prog) {
+        #reservedRegViolation -> (NO_REG, NO_REG, NO_REG),
+        base_ra -> match wimmer_franz_alloc_coalesced(m, prog, hints) {
+            #reservedRegViolation -> (NO_REG, NO_REG, NO_REG),
+            coal -> {
+                (tot, _, base_emit) = count_emitted_moves(base_ra, hints);
+                (tot, base_emit, coal.emitted_moves)
+            },
+        },
+    },
+};
+
+/// Verifies move coalescing reduces emitted moves across SysV, Win64, and AAPCS64.
+test_regalloc_move_coalescing_reduces_moves() -> bool {
+    targets = [
+        TARGET_ID[#x86_64Linux],
+        TARGET_ID[#x86_64Windows],
+        TARGET_ID[#aarch64Linux],
+        TARGET_ID[#aarch64Macos],
+        TARGET_ID[#aarch64Windows],
+    ];
+    loop i {
+        initial .all_ok = true;
+        while i < targets.len && all_ok;
+        tid = gi(targets, i, TARGET_ID[#x86_64Linux]);
+        all_ok' = match loop_call_workload(tid) {
+            #invalidTarget -> false,
+            (m, prog, hints) -> match wimmer_franz_alloc(m, prog) {
+                #reservedRegViolation -> false,
+                base_ra -> match wimmer_franz_alloc_coalesced(m, prog, hints) {
+                    #reservedRegViolation -> false,
+                    coal -> {
+                        (_, _, base_emit) = count_emitted_moves(base_ra, hints);
+                        verify_ra_result(m, prog, coal.res)
+                            && coal.emitted_moves < base_emit
+                            && coal.emitted_moves == 0
+                    },
+                },
+            },
+        };
+    }.all_ok
+}
+
+/// Verifies bidirectional coalescing when a phi header (`dst`) starts before its latch value (`src`).
+test_regalloc_phi_backedge_coalescing() -> bool = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
+    #invalidTarget -> false,
+    sp -> {
+        m = arch_reg_model_from_abi(sp);
+        prog = RaProgram(
+            num_vregs: 3,
+            start_pos: [0, 2, 10],
+            end_pos: [6, 14, 16],
+            is_vec: [0, 0, 0],
+            fixed_reg: [NO_REG, NO_REG, NO_REG],
+            op_class: [OP_CLASS[#alu], OP_CLASS[#alu], OP_CLASS[#alu]],
+            src0_vreg: [NO_REG, NO_REG, NO_REG],
+            src1_vreg: [NO_REG, NO_REG, NO_REG],
+            call_positions: [],
+            clobber_pos: [],
+            clobber_mask: [],
+            out_arg_bytes: 0,
+        );
+        hints = RaMoveHints(copy_dst: [0], copy_src: [2], pref_reg: [NO_REG, NO_REG, NO_REG]);
+        match wimmer_franz_alloc_coalesced(m, prog, hints) {
+            #reservedRegViolation -> false,
+            c -> verify_ra_result(m, prog, c.res)
+                && gi(c.res.vreg_phys, 0, NO_REG) >= 0
+                && gi(c.res.vreg_phys, 0, NO_REG) == gi(c.res.vreg_phys, 2, COALESCE_TEST[#missingPhys])
+                && c.coalesced_moves == 1,
+        }
+    },
+};
+
+/// Verifies loop-depth spill weighting protects hot inner-loop intervals over cold outer intervals.
+test_regalloc_loop_depth_spill_weighting() -> bool = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
+    #invalidTarget -> false,
+    sp -> {
+        m = arch_reg_model_from_abi(sp);
+        k = m.pool_gpr_regs.len;
+        n = k + COALESCE_TEST[#pressureExtra];
+        starts = for i in 0..<n { i };
+        ends = for i in 0..<n { if i < COALESCE_TEST[#pressureExtra] then n + 10 else n + 40 + i };
+        depths = for i in 0..<n {
+            if i < COALESCE_TEST[#pressureExtra] then 0 else COALESCE_TEST[#hotLoopDepth]
+        };
+        prog = RaProgram(
+            num_vregs: n,
+            start_pos: starts,
+            end_pos: ends,
+            is_vec: fill_i(n, 0),
+            fixed_reg: fill_i(n, NO_REG),
+            op_class: fill_i(n, OP_CLASS[#alu]),
+            src0_vreg: fill_i(n, NO_REG),
+            src1_vreg: fill_i(n, NO_REG),
+            call_positions: [],
+            clobber_pos: [],
+            clobber_mask: [],
+            out_arg_bytes: 0,
+        );
+        policy = RaSpillPolicy(loop_depth: depths, is_remat: fill_i(n, 0), enable_call_split: false);
+        match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), policy) {
+            #reservedRegViolation -> false,
+            opt -> {
+                hot_in_regs = loop i {
+                    initial .ok = true;
+                    while i < n && ok;
+                    if i >= COALESCE_TEST[#pressureExtra] && gi(opt.res.vreg_phys, i, NO_REG) < 0 {
+                        ok' = false;
+                    };
+                }.ok;
+                verify_ra_opt_result(m, policy, opt)
+                    && hot_in_regs
+                    && opt.weighted_spill_cost == COALESCE_TEST[#pressureExtra] * spill_weight_for_depth(0)
+            },
+        }
+    },
+};
+
+/// Verifies rematerializable constants/addresses consume 0 stack spill slots and 0 weighted spill cost.
+test_regalloc_remat_zero_spill_slots() -> bool = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
+    #invalidTarget -> false,
+    sp -> {
+        m = arch_reg_model_from_abi(sp);
+        k = m.pool_gpr_regs.len;
+        n = k + COALESCE_TEST[#pressureExtra];
+        starts = for i in 0..<n { i };
+        ends = for i in 0..<n { n + 20 + i };
+        remat_flags = for i in 0..<n { if i < COALESCE_TEST[#pressureExtra] then 1 else 0 };
+        prog = RaProgram(
+            num_vregs: n,
+            start_pos: starts,
+            end_pos: ends,
+            is_vec: fill_i(n, 0),
+            fixed_reg: fill_i(n, NO_REG),
+            op_class: fill_i(n, OP_CLASS[#alu]),
+            src0_vreg: fill_i(n, NO_REG),
+            src1_vreg: fill_i(n, NO_REG),
+            call_positions: [],
+            clobber_pos: [],
+            clobber_mask: [],
+            out_arg_bytes: 0,
+        );
+        policy = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: remat_flags, enable_call_split: false);
+        match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), policy) {
+            #reservedRegViolation -> false,
+            opt -> {
+                bad_pol = RaSpillPolicy(
+                    loop_depth: fill_i(n, 0),
+                    is_remat: fill_i(n, 0),
+                    enable_call_split: false,
+                );
+                verify_ra_opt_result(m, policy, opt)
+                    && !verify_ra_opt_result(m, bad_pol, opt)
+                    && opt.remat_count == COALESCE_TEST[#pressureExtra]
+                    && opt.res.spill_layout.gpr_spill_count == 0
+                    && opt.weighted_spill_cost == 0
+            },
+        }
+    },
+};
+
+/// Verifies call-boundary splitting allocates caller-saved registers when callee-saved regs saturate.
+test_regalloc_call_boundary_splitting() -> bool = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
+    #invalidTarget -> false,
+    sp -> {
+        m = arch_reg_model_from_abi(sp);
+        cal_cnt = m.pool_gpr_regs.len - m.pool_gpr_caller_count;
+        n = cal_cnt + COALESCE_TEST[#callSplitExtra];
+        call_p = n + 5;
+        starts = for i in 0..<n { i };
+        ends = for i in 0..<n { call_p + 10 + i };
+        prog = RaProgram(
+            num_vregs: n,
+            start_pos: starts,
+            end_pos: ends,
+            is_vec: fill_i(n, 0),
+            fixed_reg: fill_i(n, NO_REG),
+            op_class: fill_i(n, OP_CLASS[#alu]),
+            src0_vreg: fill_i(n, NO_REG),
+            src1_vreg: fill_i(n, NO_REG),
+            call_positions: [call_p],
+            clobber_pos: [],
+            clobber_mask: [],
+            out_arg_bytes: 0,
+        );
+        pol_no = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: fill_i(n, 0), enable_call_split: false);
+        pol_yes = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: fill_i(n, 0), enable_call_split: true);
+        match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), pol_no) {
+            #reservedRegViolation -> false,
+            unsplit -> match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), pol_yes) {
+                #reservedRegViolation -> false,
+                split -> verify_ra_opt_result(m, pol_yes, split)
+                    && split.split_count == COALESCE_TEST[#callSplitExtra]
+                    && unsplit.res.spill_layout.gpr_spill_count == COALESCE_TEST[#callSplitExtra]
+                    && split.res.spill_layout.gpr_spill_count == 0,
+            },
+        }
+    },
+};
+
+/// Verifies reserved x18, call-clobber, and idiv-clobber hints are safely rejected.
+test_regalloc_coalescing_negative_controls() -> bool {
+    ts = [TARGET_ID[#aarch64Macos], TARGET_ID[#aarch64Windows]];
+    x18_ok = loop i {
+        initial .ok = true;
+        while i < ts.len && ok;
+        ok' = match abi_spec_for_target(gi(ts, i, TARGET_ID[#aarch64Macos])) {
+            #invalidTarget -> false,
+            sp -> {
+                m = arch_reg_model_from_abi(sp);
+                prog = RaProgram(
+                    num_vregs: 2,
+                    start_pos: [0, 2],
+                    end_pos: [4, 6],
+                    is_vec: [0, 0],
+                    fixed_reg: [NO_REG, NO_REG],
+                    op_class: [OP_CLASS[#alu], OP_CLASS[#alu]],
+                    src0_vreg: [NO_REG, NO_REG],
+                    src1_vreg: [NO_REG, NO_REG],
+                    call_positions: [],
+                    clobber_pos: [],
+                    clobber_mask: [],
+                    out_arg_bytes: 0,
+                );
+                hints = RaMoveHints(copy_dst: [], copy_src: [], pref_reg: [A64_GPR[#x18], A64_GPR[#x18]]);
+                match wimmer_franz_alloc_coalesced(m, prog, hints) {
+                    #reservedRegViolation -> false,
+                    c -> verify_ra_result(m, prog, c.res)
+                        && gi(c.res.vreg_phys, 0, A64_GPR[#x18]) != A64_GPR[#x18]
+                        && gi(c.res.vreg_phys, 1, A64_GPR[#x18]) != A64_GPR[#x18],
+                }
+            },
+        };
+    }.ok;
+    clob_ok = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
+        #invalidTarget -> false,
+        sp -> {
+            m = arch_reg_model_from_abi(sp);
+            prog = RaProgram(
+                num_vregs: 2,
+                start_pos: [0, 10],
+                end_pos: [8, 16],
+                is_vec: [0, 0],
+                fixed_reg: [NO_REG, NO_REG],
+                op_class: [OP_CLASS[#alu], OP_CLASS[#alu]],
+                src0_vreg: [NO_REG, NO_REG],
+                src1_vreg: [NO_REG, NO_REG],
+                call_positions: [4],
+                clobber_pos: [12],
+                clobber_mask: [X64_ARCH[#idivClobberMask]],
+                out_arg_bytes: 0,
+            );
+            hints = RaMoveHints(copy_dst: [], copy_src: [], pref_reg: [X64_GPR[#rdi], X64_GPR[#rax]]);
+            match wimmer_franz_alloc_coalesced(m, prog, hints) {
+                #reservedRegViolation -> false,
+                c -> {
+                    p0 = gi(c.res.vreg_phys, 0, NO_REG);
+                    p1 = gi(c.res.vreg_phys, 1, NO_REG);
+                    verify_ra_result(m, prog, c.res)
+                        && p0 != X64_GPR[#rdi]
+                        && p1 != X64_GPR[#rax]
+                        && p1 != X64_GPR[#rdx]
+                },
+            }
+        },
+    };
+    x18_ok && clob_ok
+}
+
+/// Verifies call-splitting and coalescing across sequential non-overlapping call intervals.
+local check_seq_non_overlapping_calls(m: ArchRegModel) -> bool {
+    cal_cnt = m.pool_gpr_regs.len - m.pool_gpr_caller_count;
+    seq_n = cal_cnt * 2;
+    c0 = 10;
+    c1 = 40;
+    seq_s = for i in 0..<seq_n { if i < cal_cnt then i else 30 + (i - cal_cnt) };
+    seq_e = for i in 0..<seq_n { if i < cal_cnt then 20 + i else 50 + (i - cal_cnt) };
+    seq_prog = RaProgram(
+        num_vregs: seq_n,
+        start_pos: seq_s,
+        end_pos: seq_e,
+        is_vec: fill_i(seq_n, 0),
+        fixed_reg: fill_i(seq_n, NO_REG),
+        op_class: fill_i(seq_n, OP_CLASS[#alu]),
+        src0_vreg: fill_i(seq_n, NO_REG),
+        src1_vreg: fill_i(seq_n, NO_REG),
+        call_positions: [c0, c1],
+        clobber_pos: [],
+        clobber_mask: [],
+        out_arg_bytes: 0,
+    );
+    seq_pol = ra_spill_policy_auto(seq_prog, fill_i(seq_n, 0), true);
+    match wimmer_franz_alloc_opt(m, seq_prog, ra_move_hints_empty(seq_n), seq_pol) {
+        #reservedRegViolation -> false,
+        opt -> verify_ra_opt_result(m, seq_pol, opt)
+            && opt.split_count == 0
+            && opt.res.spill_layout.gpr_spill_count == 0,
+    }
+}
+
+/// Verifies `regalloc.zed` native loop-depth weighting (`wimmer_franz_alloc_weighted`), `OP_CLASS[#const]`
+/// auto-rematerialization (`ra_spill_policy_auto`), and per-call-site saturation splitting.
+test_regalloc_weighted_auto_remat_and_per_call_split() -> bool = match abi_spec_for_target(
+    TARGET_ID[#x86_64Linux],
+) {
+    #invalidTarget -> false,
+    sp -> {
+        m = arch_reg_model_from_abi(sp);
+        k = m.pool_gpr_regs.len;
+        n = k + COALESCE_TEST[#pressureExtra];
+        starts = for i in 0..<n { i };
+        ends = for i in 0..<n { if i < COALESCE_TEST[#pressureExtra] then n + 8 else n + 32 + i };
+        depths = for i in 0..<n {
+            if i < COALESCE_TEST[#pressureExtra] then 0 else COALESCE_TEST[#hotLoopDepth]
+        };
+        opcs = for i in 0..<n {
+            if i < COALESCE_TEST[#pressureExtra] then OP_CLASS[#const] else OP_CLASS[#alu]
+        };
+        prog = RaProgram(
+            num_vregs: n,
+            start_pos: starts,
+            end_pos: ends,
+            is_vec: fill_i(n, 0),
+            fixed_reg: fill_i(n, NO_REG),
+            op_class: opcs,
+            src0_vreg: fill_i(n, NO_REG),
+            src1_vreg: fill_i(n, NO_REG),
+            call_positions: [],
+            clobber_pos: [],
+            clobber_mask: [],
+            out_arg_bytes: 0,
+        );
+        ok_w = match wimmer_franz_alloc_weighted(m, prog, depths) {
+            #reservedRegViolation -> false,
+            r -> {
+                hot_ok = loop i {
+                    initial .ok = true;
+                    while i < n && ok;
+                    if i >= COALESCE_TEST[#pressureExtra] && gi(r.vreg_phys, i, NO_REG) < 0 {
+                        ok' = false;
+                    };
+                }.ok;
+                verify_ra_result(m, prog, r) && hot_ok
+            },
+        };
+        auto_pol = ra_spill_policy_auto(prog, depths, false);
+        ok_auto = match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), auto_pol) {
+            #reservedRegViolation -> false,
+            opt -> verify_ra_opt_result(m, auto_pol, opt)
+                && opt.remat_count == COALESCE_TEST[#pressureExtra]
+                && opt.res.spill_layout.gpr_spill_count == 0
+                && opt.weighted_spill_cost == 0,
+        };
+        ok_w && ok_auto && check_seq_non_overlapping_calls(m)
+    },
+};

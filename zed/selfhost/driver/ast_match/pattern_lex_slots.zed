@@ -1,0 +1,385 @@
+//! Slot specification records, registration, constraint merging, and symbol validation for Stage-1 lexing.
+//!
+//! Mirrors: crates/zed-driver/src/ast_match/pattern_lex.rs (slot model and validation helpers)
+//!
+//! Separated from `pattern_lex.zed` to keep every module under 500 LOC with a strict acyclic DAG.
+
+import diag.text_util.{diag_int_dec};
+import driver.ast_match.model.{SlotConstraint, norm_sym_key};
+import driver.ast_match.types.{
+    PatError,
+    SlotKind,
+    SlotQuant,
+    pat_error,
+    pat_error_new,
+    pat_error_with_second_span,
+    pat_error_with_span,
+    pat_error_with_suggestion,
+    slot_kind_as_str,
+};
+
+/// Named ASCII byte constants shared by slot validation helpers.
+local PLS_BYTE = { #qmark -> 63, #star -> 42, #plus -> 43, #lbrace -> 123, #dot -> 46 };
+
+/// Metadata for a single introduced metavariable slot.
+///
+/// ## Fields
+/// - [id]: Dense zero-based slot index (`0..N`).
+/// - [name]: Symbol name without leading `$` (`"_"` for anonymous wildcard).
+/// - [anonymous]: `true` when anonymous (`$_`, `${_:kind}`, `$...`).
+/// - [kind]: Explicit inline or constraint-merged `SlotKind`.
+/// - [quant]: Cardinality `SlotQuant`.
+/// - [primed]: Trailing prime `'` (`$x'` or `${x:ident}'`).
+/// - [span]: Byte span `(start, end)` in the pattern source.
+/// - [synthetic_ident]: Synthetic Zed identifier injected for surface parsing (`__zpat_s_<id>__`).
+struct SlotSpec {
+    id: int,
+    name: Utf8String,
+    anonymous: bool,
+    kind: SlotKind | #none,
+    quant: SlotQuant,
+    primed: bool,
+    span: (int, int),
+    synthetic_ident: Utf8String,
+}
+
+/// Kind of token emitted by the Stage-1 pattern lexer.
+type PatTokenKind = #metaSlot(int) | #raw(Utf8String);
+
+/// Token in the lexed pattern stream.
+///
+/// ## Fields
+/// - [kind]: Token payload (`#metaSlot(id)` or `#raw(text)`).
+/// - [span]: Byte span `(start, end)` in pattern source.
+struct PatToken { kind: PatTokenKind, span: (int, int) }
+
+/// Result of Stage-1 pattern lexing.
+///
+/// ## Fields
+/// - [tokens]: Lexed token stream.
+/// - [slots]: All slot specifications in declaration order.
+/// - [declared]: Declared named symbols mapped to `(slot_id, (start, end))` for uniqueness checks.
+struct LexedPattern { tokens: [PatToken], slots: [SlotSpec], declared: Map(Utf8String, (int, (int, int))) }
+
+/// Returns `true` if byte [b] is a forbidden bare unbraced modifier (`?`, `*`, `+`, `{`).
+///
+/// ## Params
+/// - [b]: Byte value to test.
+///
+/// ## Returns
+/// `true` iff [b] is one of `?`, `*`, `+`, `{`.
+is_unbraced_modifier_byte(b: int) -> bool = b == PLS_BYTE[#qmark]
+    || b == PLS_BYTE[#star]
+    || b == PLS_BYTE[#plus]
+    || b == PLS_BYTE[#lbrace];
+
+/// Validates that a declared metavariable [name] is neither reserved (`$match`) nor duplicate in [seen].
+///
+/// ## Params
+/// - [name]: Candidate metavariable name without `$`.
+/// - [seen]: Previously declared symbol names.
+///
+/// ## Returns
+/// Updated list of declared names, or `PatError`.
+validate_slot_symbol(name: Utf8String, seen: [Utf8String]) -> [Utf8String] | PatError {
+    if name == "_" { seen } else if name == "match" {
+        pat_error_new(
+            "E_PAT_RESERVED_SYMBOL",
+            "reserved symbol `$match` cannot be declared in a pattern",
+            "rename `$match` to another unique symbol name",
+        )
+    } else {
+        has_dup = loop i {
+            initial .found = false;
+            while i < seen.len && !found;
+            found' = seen[i] == name;
+        }.found;
+        if has_dup {
+            pat_error_new(
+                "E_PAT_DUPLICATE_SYMBOL",
+                "duplicate metavariable symbol `$" ++ name ++ "` in pattern",
+                "use distinct names and relate them in `where`",
+            )
+        } else { seen.push(name) }
+    }
+}
+
+/// Checks whether [next_byte] after a bare `$name` is an illegal unbraced modifier (allowing `?.`).
+///
+/// ## Params
+/// - [next_byte]: Byte immediately following `$name`.
+/// - [after_next]: Byte immediately following [next_byte] (or `-1` at EOF).
+///
+/// ## Returns
+/// `true` when valid, or `E_PAT_UNBRACED_MODIFIER` `PatError`.
+check_unbraced_suffix(next_byte: int, after_next: int) -> bool | PatError = if next_byte == PLS_BYTE[#qmark]
+    && after_next == PLS_BYTE[#dot] { true } else if is_unbraced_modifier_byte(next_byte) {
+    pat_error_new(
+        "E_PAT_UNBRACED_MODIFIER",
+        "inline modifier on metavariable must be enclosed in `\${...}`",
+        "wrap the metavariable and modifier in `\${...}`",
+    )
+} else { true };
+
+/// Validates that [sym] referenced in `slots` or `where` was declared in [declared].
+///
+/// ## Params
+/// - [sym]: Referenced symbol name without `$`.
+/// - [declared]: Declared symbol names.
+///
+/// ## Returns
+/// `true` when found, or `E_PAT_UNKNOWN_SYMBOL` `PatError`.
+validate_referenced_symbol(sym: Utf8String, declared: [Utf8String]) -> bool | PatError {
+    found = loop i {
+        initial .ok = false;
+        while i < declared.len && !ok;
+        ok' = declared[i] == sym;
+    }.ok;
+    if found { true } else {
+        pat_error_new(
+            "E_PAT_UNKNOWN_SYMBOL",
+            "constraint references undeclared symbol `$" ++ sym ++ "`",
+            "declare `$" ++ sym ++ "` in the pattern or remove the constraint",
+        )
+    }
+}
+
+/// Validates and registers a metavariable slot into ([slots], [declared]), merging [constraints].
+///
+/// ## Params
+/// - [slots]: Existing slot specifications in declaration order.
+/// - [declared]: Declared named symbol table.
+/// - [constraints]: Normalized per-slot constraints map.
+/// - [name]: Slot name without leading `$`.
+/// - [inline_kind]: Optional inline `SlotKind`.
+/// - [quant0]: Parsed inline `SlotQuant`.
+/// - [primed0]: `true` if slot carries a trailing prime `'`.
+/// - [span]: Diagnostic byte span `(start, end)`.
+///
+/// ## Returns
+/// Updated `(slots, declared, slot_id)` or a normative `PatError`.
+register_slot_entry(
+    slots: [SlotSpec],
+    declared: Map(Utf8String, (int, (int, int))),
+    constraints: Map(Utf8String, SlotConstraint),
+    name: Utf8String,
+    inline_kind: SlotKind | #none,
+    quant0: SlotQuant,
+    primed0: bool,
+    span: (int, int),
+) -> ([SlotSpec], Map(Utf8String, (int, (int, int))), int) | PatError {
+    (s0, s1) = span;
+    if name == "match" {
+        pat_error_with_suggestion(
+            pat_error_with_span(
+                pat_error(
+                    "E_PAT_RESERVED_SYMBOL",
+                    "`$match` is reserved for the root matched AST fragment and cannot be declared",
+                ),
+                s0,
+                s1,
+            ),
+            "rename the slot (e.g. `$m` or `$node`)",
+        )
+    } else {
+        anonymous = name == "_";
+        dup_err = if !anonymous {
+            match declared.get(name) {
+                #notFound -> #ok,
+                (_prev_id, prev_span) -> {
+                    (p0, p1) = prev_span;
+                    pat_error_with_suggestion(
+                        pat_error_with_second_span(
+                            pat_error_with_span(
+                                pat_error(
+                                    "E_PAT_DUPLICATE_SYMBOL",
+                                    "duplicate named metavariable `$" ++ name ++ "` in pattern",
+                                ),
+                                s0,
+                                s1,
+                            ),
+                            p0,
+                            p1,
+                        ),
+                        "use distinct names `$"
+                            ++ name
+                            ++ "_1` and `$"
+                            ++ name
+                            ++ "_2` with `where: [{\"same_symbol\": [\"$"
+                            ++ name
+                            ++ "_1\", \"$"
+                            ++ name
+                            ++ "_2\"]}]`",
+                    )
+                },
+            }
+        } else { #ok };
+        if dup_err is PatError { dup_err } else {
+            finish_register_slot(
+                slots,
+                declared,
+                constraints,
+                name,
+                anonymous,
+                inline_kind,
+                quant0,
+                primed0,
+                span,
+            )
+        }
+    }
+}
+
+/// Merges `constraints[name]`, checks quantifier bounds, and appends the new [SlotSpec].
+local finish_register_slot(
+    slots: [SlotSpec],
+    declared: Map(Utf8String, (int, (int, int))),
+    constraints: Map(Utf8String, SlotConstraint),
+    name: Utf8String,
+    anonymous: bool,
+    inline_kind: SlotKind | #none,
+    quant0: SlotQuant,
+    primed0: bool,
+    span: (int, int),
+) -> ([SlotSpec], Map(Utf8String, (int, (int, int))), int) | PatError {
+    (s0, s1) = span;
+    merged = if !anonymous {
+        match constraints.get(name) {
+            #notFound -> (inline_kind, quant0, primed0),
+            c -> merge_slot_constraint(name, inline_kind, quant0, primed0, c, s0, s1),
+        }
+    } else { (inline_kind, quant0, primed0) };
+    match merged {
+        (e is PatError) -> e,
+        (kind, quant, primed) -> {
+            bad_bounds = match quant.max { #none -> false, mx -> quant.min > mx };
+            if bad_bounds {
+                mx_str = match quant.max { #none -> "", mx -> diag_int_dec(mx) };
+                pat_error_with_span(
+                    pat_error(
+                        "E_PAT_SYNTAX",
+                        "invalid quantifier bounds on `$"
+                            ++ name
+                            ++ "`: min "
+                            ++ diag_int_dec(quant.min)
+                            ++ " > max "
+                            ++ mx_str,
+                    ),
+                    s0,
+                    s1,
+                )
+            } else {
+                id = slots.len;
+                spec = SlotSpec(
+                    id:,
+                    name:,
+                    anonymous:,
+                    kind:,
+                    quant:,
+                    primed:,
+                    span:,
+                    synthetic_ident: "__zpat_s_" ++ diag_int_dec(id) ++ "__",
+                );
+                decl2 = if anonymous then declared else declared.set(name, (id, span));
+                (slots.push(spec), decl2, id)
+            }
+        },
+    }
+}
+
+/// Merges an explicit `SlotConstraint` into inline `(kind, quant, primed)` metadata.
+local merge_slot_constraint(
+    name: Utf8String,
+    inline_kind: SlotKind | #none,
+    quant0: SlotQuant,
+    primed0: bool,
+    c: SlotConstraint,
+    s0: int,
+    s1: int,
+) -> (SlotKind | #none, SlotQuant, bool) | PatError {
+    kind_res: SlotKind | #none | PatError = match c.kind {
+        #none -> inline_kind,
+        ck -> match inline_kind {
+            #none -> ck,
+            ik -> if ik == ck { ck } else {
+                pat_error_with_span(
+                    pat_error(
+                        "E_PAT_KIND_MISMATCH",
+                        "conflicting slot kinds on `$"
+                            ++ name
+                            ++ "`: inline `"
+                            ++ slot_kind_as_str(ik)
+                            ++ "` vs constraint `"
+                            ++ slot_kind_as_str(ck)
+                            ++ "`",
+                    ),
+                    s0,
+                    s1,
+                )
+            },
+        },
+    };
+    match kind_res {
+        (e is PatError) -> e,
+        kind -> {
+            q1 = match c.min { #none -> quant0, lo -> quant0 with { min = lo, variadic = true } };
+            q2 = match c.max { #none -> q1, hi -> q1 with { max = hi, variadic = true } };
+            primed = match c.primed { true -> true, _ -> primed0 };
+            (kind, q2, primed)
+        },
+    }
+}
+
+/// Validates that all `slots` keys and `where` endpoints exist in [declared].
+///
+/// ## Params
+/// - [declared]: Declared named symbol table.
+/// - [constraints]: Per-slot constraints map.
+/// - [where_syms]: `(lhs, rhs)` pairs from `where` clauses.
+///
+/// ## Returns
+/// `true` when all references resolve, or `PatError`.
+validate_constraints_and_where(
+    declared: Map(Utf8String, (int, (int, int))),
+    constraints: Map(Utf8String, SlotConstraint),
+    where_syms: [(Utf8String, Utf8String)],
+) -> bool | PatError {
+    ckeys = constraints.keys();
+    c_err = loop i {
+        initial .err: PatError | #ok = #ok;
+        while i < ckeys.len;
+        norm = norm_sym_key(ckeys[i]);
+        if norm == "match" {
+            err' = pat_error(
+                "E_PAT_RESERVED_SYMBOL",
+                "reserved symbol `$match` cannot be constrained in `slots`",
+            );
+        } else if !declared.contains(norm) {
+            err' = pat_error(
+                "E_PAT_UNKNOWN_SYMBOL",
+                "`slots` references undeclared symbol `$" ++ norm ++ "`",
+            );
+        };
+    }.err;
+    if c_err is PatError { c_err } else {
+        w_err = loop i {
+            initial .err: PatError | #ok = #ok;
+            while i < where_syms.len && err is #ok;
+            (a, b) = where_syms[i];
+            na = norm_sym_key(a);
+            nb = norm_sym_key(b);
+            if na != "match" && !declared.contains(na) {
+                err' = pat_error(
+                    "E_PAT_UNKNOWN_SYMBOL",
+                    "`where` references undeclared symbol `$" ++ na ++ "`",
+                );
+            } else if nb != "match" && !declared.contains(nb) {
+                err' = pat_error(
+                    "E_PAT_UNKNOWN_SYMBOL",
+                    "`where` references undeclared symbol `$" ++ nb ++ "`",
+                );
+            };
+        }.err;
+        if w_err is PatError { w_err } else { true }
+    }
+}

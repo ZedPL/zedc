@@ -1,0 +1,307 @@
+//! ZIR lowering for dynamic `Map.patch` and shared helpers for `Array.patch`, `Array.splice`, and `Fn.patch`
+//! (`R6-05` / `F-15`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch.rs
+
+import intern.interner.{SymId, interner_intern, interner_resolve};
+import span.types.{Span};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import zir.attached_plans.{
+    builder_attach_patch_plan,
+    builder_attach_splice_plan,
+    coll_patch_flag_check_oob,
+    coll_patch_flag_map,
+    coll_patch_flag_may_update,
+    coll_patch_flag_ranked,
+    coll_patch_flag_splice,
+};
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{zir_edge_fact};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.patch.{PatchDomainPrune, PatchTargetKind};
+import zir.patch_dynamic.{dynamic_patch_spec_new, dynamic_patch_spec_with_version_edges};
+import zir.patch_hash.{
+    patch_plan_new,
+    patch_plan_with_dynamic_delta,
+    splice_plan_new,
+    splice_plan_with_dynamic_delta,
+};
+import check.elab.lower_expr_step.{
+    ZirLowerer,
+    zir_create_region,
+    zir_emit_const,
+    zir_emit_gamma,
+    zir_emit_prim,
+    zir_emit_theta,
+    zir_set_region_results,
+};
+import check.s4_core.util.{get_int_or};
+
+/// Auto-total constant map of collection-patch flags and loop counters.
+PATCH_CONST = { #flagsEmpty -> 0, #zero -> 0, #one -> 1 };
+
+/// Interned atom tags shared across map, array, splice, and function patch lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::PatchAtoms`.
+struct PatchAtoms {
+    set: SymId,
+    insert: SymId,
+    delete: SymId,
+    update: SymId,
+    exists: SymId,
+    missing: SymId,
+    oob: SymId,
+}
+
+/// Interns all canonical patch/splice atom tags on [ctx].
+///
+/// Mirrors `PatchAtoms::lookup`.
+patch_atoms_lookup(ctx: ZirLowerer) -> (ZirLowerer, PatchAtoms) {
+    (i1, s_set) = interner_intern(ctx.interner, "set");
+    (i2, s_ins) = interner_intern(i1, "insert");
+    (i3, s_del) = interner_intern(i2, "delete");
+    (i4, s_upd) = interner_intern(i3, "update");
+    (i5, s_ex) = interner_intern(i4, "exists");
+    (i6, s_miss) = interner_intern(i5, "missing");
+    (i7, s_oob) = interner_intern(i6, "outOfBounds");
+    atoms = PatchAtoms(
+        set: s_set,
+        insert: s_ins,
+        delete: s_del,
+        update: s_upd,
+        exists: s_ex,
+        missing: s_miss,
+        oob: s_oob,
+    );
+    (ctx with { interner = i7 }, atoms)
+}
+
+/// Canonical `int` `EdgeFact` helper for patch lowering.
+patch_int_fact() -> EdgeFact = edge_fact_typed(#int);
+
+/// Canonical `bool` `EdgeFact` helper for patch lowering.
+patch_bool_fact() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Emits an integer constant [n] into [reg].
+patch_emit_int(ctx: ZirLowerer, reg: RegionId, n: int, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+    ctx,
+    reg,
+    #int(n),
+    patch_int_fact(),
+    span,
+);
+
+/// Emits an atom constant `#tag` into [reg].
+patch_emit_atom(ctx: ZirLowerer, reg: RegionId, tag: SymId, span: Span) -> (
+    ZirLowerer,
+    ValueId,
+) = zir_emit_const(ctx, reg, #atom(tag), edge_fact_typed(#atomSym(tag)), span);
+
+/// Emits `#atomIs(#exists) || #atomIs(#missing)` for sticky patch-failure preservation.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::emit_is_patch_failure`.
+emit_is_patch_failure(ctx: ZirLowerer, reg: RegionId, val: ValueId, atoms: PatchAtoms, span: Span) -> (
+    ZirLowerer,
+    ValueId,
+) {
+    bf = patch_bool_fact();
+    (c1, is_ex) = zir_emit_prim(ctx, reg, #atomIs(atoms.exists), [val], bf, span);
+    (c2, is_ms) = zir_emit_prim(c1, reg, #atomIs(atoms.missing), [val], bf, span);
+    zir_emit_prim(c2, reg, #or, [is_ex, is_ms], bf, span)
+}
+
+/// Emits a zero-safe counted `Theta` loop iterating `idx` over `0..<count` while threading `acc`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::emit_counted_theta`.
+emit_counted_theta(
+    ctx: ZirLowerer,
+    reg: RegionId,
+    count: ValueId,
+    init: ValueId,
+    acc_fact: EdgeFact,
+    span: Span,
+    body_fn: (ZirLowerer, RegionId, ValueId, ValueId) -> (ZirLowerer, ValueId),
+) -> (ZirLowerer, ValueId) {
+    (c0, zero) = patch_emit_int(ctx, reg, PATCH_CONST[#zero], span);
+    (c1, has_any) = zir_emit_prim(c0, reg, #lt, [zero, count], patch_bool_fact(), span);
+    (c2, br_empty, _) = zir_create_region(c1, #gammaBranch, []);
+    c3 = zir_set_region_results(c2, br_empty, [init]);
+    (c4, br_loop, _) = zir_create_region(c3, #gammaBranch, []);
+    specs: [ParamSpec] = [param_spec_new(patch_int_fact()), param_spec_new(acc_fact)];
+    (c5, th_rid, th_params) = zir_create_region(c4, #thetaBody, specs);
+    idx_v = get_int_or(th_params, 0, 0);
+    acc_v = get_int_or(th_params, 1, 0);
+    (c6, next_acc) = body_fn(c5, th_rid, idx_v, acc_v);
+    (c7, one) = patch_emit_int(c6, th_rid, PATCH_CONST[#one], span);
+    (c8, next_idx) = zir_emit_prim(c7, th_rid, #add, [idx_v, one], patch_int_fact(), span);
+    (c9, cont) = zir_emit_prim(c8, th_rid, #lt, [next_idx, count], patch_bool_fact(), span);
+    c10 = zir_set_region_results(c9, th_rid, [cont, next_idx, next_acc]);
+    (c11, outs) = zir_emit_theta(c10, br_loop, th_rid, [zero, init], [patch_int_fact(), acc_fact], span);
+    final_acc = get_int_or(outs, 1, init);
+    c12 = zir_set_region_results(c11, br_loop, [final_acc]);
+    zir_emit_gamma(c12, reg, has_any, [], [br_empty, br_loop], acc_fact, span)
+}
+
+/// Conservatively determines whether delta expression [delta_expr] may contain `#update(f)` callbacks.
+///
+/// Returns `false` only when [delta_expr] is a static map literal whose edit values are all direct `#set`,
+/// `#insert`, or `#delete` entries (including ranked sub-maps and `[Edit(V)]` arrays).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::delta_expr_may_update`.
+delta_expr_may_update(ctx: ZirLowerer, delta_expr: ExprId | #none) -> bool = match delta_expr {
+    #none -> true,
+    eid -> match arena_expr(ctx.ast, eid) {
+        #display(d) -> match d { #map(entries) -> !all_map_entries_update_free(ctx, entries), _ -> true },
+        _ -> true,
+    },
+};
+
+/// Returns `true` when every entry value in [entries] is statically free of `#update`.
+local all_map_entries_update_free(ctx: ZirLowerer, entries: [(ExprId, ExprId)]) -> bool = loop i {
+    initial .ok = true;
+    while i < entries.len && ok;
+    (_, ev) = entries[i];
+    ok' = edit_slot_expr_update_free(ctx, ev);
+}.ok;
+
+/// Returns `true` when one delta slot expression (single edit, ranked sub-map, or edit array) is update-free.
+local edit_slot_expr_update_free(ctx: ZirLowerer, eid: ExprId) -> bool = match arena_expr(ctx.ast, eid) {
+    #display(d) -> match d {
+        #map(sub) -> loop i {
+            initial .ok = true;
+            while i < sub.len && ok;
+            (_, ev) = sub[i];
+            ok' = is_non_update_edit_expr(ctx, ev);
+        }.ok,
+        _ -> is_non_update_edit_expr(ctx, eid),
+    },
+    #array(elems) -> loop i {
+        initial .ok = true;
+        while i < elems.len && ok;
+        ok' = is_non_update_edit_expr(ctx, elems[i]);
+    }.ok,
+    _ -> is_non_update_edit_expr(ctx, eid),
+};
+
+/// Returns `true` iff [eid] is a direct `#set(...)`, `#insert(...)`, or `#delete` edit expression.
+local is_non_update_edit_expr(ctx: ZirLowerer, eid: ExprId) -> bool = match arena_expr(ctx.ast, eid) {
+    #atom(sym) -> match interner_resolve(ctx.interner, sym) { #none -> false, s -> s == "delete" },
+    #call(c) -> match arena_expr(ctx.ast, c.callee) {
+        #atom(sym) -> match interner_resolve(ctx.interner, sym) {
+            #none -> false,
+            s -> s == "set" || s == "insert",
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Emits a single `#collPatch` primitive node with mode bitmask [flags] and attaches a versioned Tier-2
+/// `PatchPlan` / `SplicePlan` carrying a `DynamicPatchSpec` with `(base_v, post_v)` version edges.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::emit_coll_patch_node`.
+emit_coll_patch_node(
+    ctx: ZirLowerer,
+    coll_v: ValueId,
+    delta_v: ValueId,
+    flags: int,
+    fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    reg = ctx.cur_region;
+    (c1, fl_v) = patch_emit_int(ctx, reg, flags, span);
+    (c2, out_v) = zir_emit_prim(c1, reg, #collPatch, [coll_v, delta_v, fl_v], fact, span);
+    c3 = attach_dynamic_patch_plan(c2, coll_v, delta_v, out_v, flags, fact, span);
+    (c3, out_v)
+}
+
+/// Attaches a canonical `PatchPlan` or `SplicePlan` with `DynamicPatchSpec` version edges to [ctx].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::attach_dynamic_patch_plan`.
+attach_dynamic_patch_plan(
+    ctx: ZirLowerer,
+    coll_v: ValueId,
+    delta_v: ValueId,
+    out_v: ValueId,
+    flags: int,
+    fact: EdgeFact,
+    span: Span,
+) -> ZirLowerer {
+    is_splice = bitAnd(flags, coll_patch_flag_splice()) != 0;
+    is_map = bitAnd(flags, coll_patch_flag_map()) != 0;
+    check_oob = bitAnd(flags, coll_patch_flag_check_oob()) != 0;
+    may_update = bitAnd(flags, coll_patch_flag_may_update()) != 0;
+    target_kind: PatchTargetKind = if is_map then #map else #rankArray;
+    base_ty: ZirType = match zir_edge_fact(ctx.builder.module, coll_v) {
+        #some(ef) -> ef.ty,
+        #none -> fact.ty,
+    };
+    (key_ty, val_ty) = extract_patch_kv_types(base_ty, is_map);
+    prune = PatchDomainPrune(may_emit_exists: is_map, may_emit_missing: is_map, may_emit_oob: check_oob);
+    base_spec = dynamic_patch_spec_new(delta_v) with {
+        may_contain_insert = is_map || is_splice,
+        may_contain_delete = is_map || is_splice,
+        may_contain_update = may_update,
+        keys_statically_in_domain = !check_oob && !is_map,
+    };
+    spec = dynamic_patch_spec_with_version_edges(base_spec, coll_v, out_v);
+    b1 = if is_splice {
+        sp0 = splice_plan_new(target_kind, key_ty, val_ty, #none, prune, [], #none, span, ctx.interner);
+        sp1 = splice_plan_with_dynamic_delta(sp0, spec, ctx.interner);
+        builder_attach_splice_plan(ctx.builder, sp1)
+    } else {
+        pp0 = patch_plan_new(
+            #patch,
+            target_kind,
+            key_ty,
+            val_ty,
+            #none,
+            prune,
+            [],
+            #none,
+            span,
+            ctx.interner,
+        );
+        pp1 = patch_plan_with_dynamic_delta(pp0, spec, ctx.interner);
+        builder_attach_patch_plan(ctx.builder, pp1)
+    };
+    ctx with { builder = b1 }
+}
+
+/// Extracts `(key_ty, val_ty)` from collection ZIR type [ty] for plan attachment.
+local extract_patch_kv_types(ty: ZirType, is_map: bool) -> (ZirType, ZirType) = match ty {
+    #map(k, v) -> (k, v),
+    #array(v) -> (#int, v),
+    _ -> if is_map then (#unknown, #unknown) else (#int, #unknown),
+};
+
+/// Computes the `#collPatch` mode bitmask for a `Map.patch` operation.
+map_patch_flags(ranked: bool, may_update: bool) -> int {
+    f0 = coll_patch_flag_map();
+    f1 = if ranked then bitOr(f0, coll_patch_flag_ranked()) else f0;
+    if may_update then bitOr(f1, coll_patch_flag_may_update()) else f1
+}
+
+/// Emits `#collPatch` ZIR for dynamic `m.patch(delta)` with explicit [ranked] and [delta_expr] flags.
+emit_map_patch_unfueled(
+    ctx: ZirLowerer,
+    map_v: ValueId,
+    delta_v: ValueId,
+    ranked: bool,
+    delta_expr: ExprId | #none,
+    fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    flags = map_patch_flags(ranked, delta_expr_may_update(ctx, delta_expr));
+    emit_coll_patch_node(ctx, map_v, delta_v, flags, fact, span)
+}
+
+/// Emits ZIR for `Map.patch(m, delta)` using the canonical `#collPatch` node and attached `PatchPlan`.
+///
+/// Preserves the legacy 5-argument entry point used by `lower_expr_coll`.
+emit_zir_map_patch(ctx: ZirLowerer, map_v: ValueId, delta_v: ValueId, fact: EdgeFact, span: Span) -> (
+    ZirLowerer,
+    ValueId,
+) = emit_map_patch_unfueled(ctx, map_v, delta_v, false, #none, fact, span);

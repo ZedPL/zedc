@@ -1,0 +1,431 @@
+//! Pure R1 constant and checked-call partial evaluator (`r1-pe-eval`) strictly metered by `StageLimits`
+//! `(W, M)` with iterative work/value stacks and sound atom bubbling (`design/05-02 §3.2–§3.3`).
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import kernel.error.{BuiltinAtoms};
+import resolve.model.{DefId};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprCall};
+import syntax.ast.expr_ops.{BinOp, CallArg, StringPart, UnaryOp};
+import syntax.ast.ids.{ExprId};
+import zir.ir_ops.{ConstVal};
+import stage.eval_cache.{PeEvalOutcome, ResidualReason};
+import stage.eval_ops.{
+    ScopeFrames,
+    const_val_mem_bytes,
+    parse_int_const,
+    parse_rat_lit_str,
+    scope_frames_bind_local,
+    scope_frames_new,
+    scope_frames_pop_block,
+    scope_frames_pop_call,
+    scope_frames_push_block,
+    scope_frames_push_call,
+};
+import stage.eval_r1_call.{
+    assemble_string_interp,
+    collect_string_interp_holes,
+    lookup_resolved_val,
+    prepare_user_call,
+    resolve_prelude_call_name,
+};
+import stage.eval_r1_kernel.{
+    builtin_atoms_from_ref,
+    eval_binary_metered,
+    eval_prelude_metered,
+    eval_unary_metered,
+};
+import stage.eval_r1_table.{
+    EvalBudget,
+    PureFnEntry,
+    PureFnTable,
+    eval_budget_charge,
+    eval_budget_max_pow_bits,
+    eval_budget_new,
+    eval_budget_release,
+    eval_budget_remaining_kernel_limits,
+    eval_budget_tick,
+};
+import stage.p2_core.ast_util.{StageResolvedView, unescape_string_lit_str};
+import stage.p2_core.limits.{StageLimits};
+
+/// Explicit evaluation worklist instruction for iterative R1 partial evaluation.
+local type EvalStep = #enter(ExprId)
+    | #unary(UnaryOp)
+    | #binary(BinOp)
+    | #shortLhs(BinOp, ExprId)
+    | #ifCond(ExprId, ExprId | #none)
+    | #callFinish(ExprId, ExprCall, int)
+    | #stringInterpFinish([StringPart], int)
+    | #popBlockScope
+    | #popCallFrame
+    | #bindLocal(SymId)
+    | #pushUnit
+    | #discard;
+
+/// Iterative evaluation machine state threaded with `RC=1` ownership.
+local struct EvalMachine {
+    scopes: ScopeFrames,
+    work: [EvalStep],
+    vals: [ConstVal],
+    budget: EvalBudget,
+    atoms: BuiltinAtoms,
+}
+
+/// Pushes [val] onto `m.vals` while charging its exact byte footprint.
+local push_val(m: EvalMachine, val: ConstVal) -> #ok(EvalMachine) | #err(ResidualReason) {
+    // Execute `push_val` while preserving deterministic bounds and invariants.
+    match eval_budget_charge(m.budget, const_val_mem_bytes(val)) {
+        #err(e) -> #err(e),
+        #ok(b1) -> #ok(m with { vals = m.vals.push(val), budget = b1 }),
+    }
+}
+
+/// Pops the top value off `m.vals` and releases its byte footprint with `RC=1` ownership.
+local pop_val(m: EvalMachine) -> (EvalMachine, ConstVal) {
+    { scopes, work, vals: vs0, budget, atoms } = m;
+    if vs0.len > 0 {
+        (rest, v) = vs0.pop();
+        b1 = eval_budget_release(budget, const_val_mem_bytes(v));
+        (EvalMachine(scopes:, work:, vals: rest, budget: b1, atoms:), v)
+    } else { (EvalMachine(scopes:, work:, vals: vs0, budget:, atoms:), #unit) }
+}
+
+/// Pops [count] values from `m0.vals` in original left-to-right evaluation order.
+local pop_n_vals(m0: EvalMachine, count: int) -> (EvalMachine, [ConstVal]) {
+    popped = loop k {
+        initial .m = m0;
+        initial .rev: [ConstVal] = [];
+        while k < count;
+        (m1, v) = pop_val(m);
+        m' = m1;
+        rev*.push(v);
+    };
+    args = loop {
+        initial i = popped.rev.len - 1;
+        initial .out: [ConstVal] = [];
+        while i >= 0;
+        out*.push(popped.rev[i]);
+        i' = i - 1;
+    }.out;
+    (popped.m, args)
+}
+
+/// Enters an AST expression node [eid] on [m].
+local enter_eval_expr(
+    ast: AstArena,
+    resolved: StageResolvedView,
+    interner: StringInterner,
+    known_consts: Map(int, ConstVal),
+    eid: ExprId,
+    m: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+    match arena_expr(ast, eid) {
+        #none -> #err(#runtimeFailure),
+        #int(sym) -> match parse_int_const(interner, sym) { #err(e) -> #err(e), #ok(v) -> push_val(m, v) },
+        #rat(sym) -> match interner_resolve(interner, sym) {
+            #none -> #err(#runtimeFailure),
+            raw -> match parse_rat_lit_str(raw) { #none -> #err(#runtimeFailure), r -> push_val(m, #rat(r)) },
+        },
+        #bool(b) -> push_val(m, #bool(b)),
+        #string(sym) -> match interner_resolve(interner, sym) {
+            #none -> #err(#runtimeFailure),
+            raw -> match unescape_string_lit_str(raw) {
+                #none -> #err(#runtimeFailure),
+                s -> push_val(m, #str(s)),
+            },
+        },
+        #stringInterp(si) -> match collect_string_interp_holes(resolved, interner, eid, si.parts) {
+            #err(e) -> #err(e),
+            #ok(holes) -> {
+                w1 = loop {
+                    initial i = holes.len - 1;
+                    initial .w = m.work.push(#stringInterpFinish(si.parts, holes.len));
+                    while i >= 0;
+                    w*.push(#enter(holes[i]));
+                    i' = i - 1;
+                }.w;
+                #ok(m with { work = w1 })
+            },
+        },
+        #atom(sym) -> push_val(m, #atom(sym)),
+        #name(sym) -> match lookup_resolved_val(resolved, known_consts, eid, sym, m.scopes) {
+            #err(e) -> #err(e),
+            #ok(v) -> push_val(m, v),
+        },
+        #unary(u) -> #ok(m with { work = m.work.push(#unary(u.op)).push(#enter(u.operand)) }),
+        #binary(b) -> if b.op == #and || b.op == #or {
+            #ok(m with { work = m.work.push(#shortLhs(b.op, b.rhs)).push(#enter(b.lhs)) })
+        } else { #ok(m with { work = m.work.push(#binary(b.op)).push(#enter(b.rhs)).push(#enter(b.lhs)) }) },
+        #if(ife) -> #ok(
+            m with { work = m.work.push(#ifCond(ife.then_branch, ife.else_branch)).push(#enter(ife.cond)) },
+        ),
+        #call(c) -> {
+            st = loop {
+                initial i = c.args.len - 1;
+                initial .w = m.work.push(#callFinish(eid, c, c.args.len));
+                initial .ok = true;
+                while i >= 0 && ok;
+                (w', ok') = match c.args[i].value { #none -> (w, false), e -> (w.push(#enter(e)), ok) };
+                i' = i - 1;
+            };
+            if !st.ok then #err(#nonStaticOperand) else #ok(m with { work = st.w })
+        },
+        #block(blk) -> enter_block_expr(ast, blk.stmts, blk.tail, m),
+        _ -> #err(#nonStaticOperand),
+    }
+}
+
+/// Enters a pure R1 block expression on [m].
+local enter_block_expr(ast: AstArena, stmts: [int], tail: ExprId | #none, m: EvalMachine) -> #ok(EvalMachine)
+    | #err(ResidualReason) {
+    w0 = m.work.push(#popBlockScope).push(match tail { #none -> #pushUnit, t -> #enter(t) });
+    st = loop {
+        initial i = stmts.len - 1;
+        initial .w = w0;
+        initial .ok = true;
+        while i >= 0 && ok;
+        (w', ok') = match arena_stmt(ast, stmts[i]) {
+            #bind(b) -> if b.targets.len == 1 {
+                match b.targets[0] {
+                    #name(sym) -> (w.push(#bindLocal(sym)).push(#enter(b.value)), ok),
+                    _ -> (w, false),
+                }
+            } else { (w, false) },
+            #expr(e) -> (w.push(#discard).push(#enter(e)), ok),
+            _ -> (w, false),
+        };
+        i' = i - 1;
+    };
+    if !st.ok then #err(#nonStaticOperand) else #ok(
+        m with { scopes = scope_frames_push_block(m.scopes), work = st.w },
+    )
+}
+
+/// Finishes a pure R1 function call (`#callFinish(call_id, c, argc)`).
+local finish_eval_call(
+    ast: AstArena,
+    resolved: StageResolvedView,
+    interner: StringInterner,
+    pure_fns: PureFnTable,
+    call_id: ExprId,
+    c: ExprCall,
+    argc: int,
+    m0: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+    (m1, args) = pop_n_vals(m0, argc);
+    def_opt: DefId | #none = resolved.expr_defs.get(call_id)
+        else #notFound -> @sentinel (resolved.expr_defs.get(c.callee) else #notFound -> #none);
+    match def_opt {
+        #none -> #err(#nonStaticOperand),
+        def_id -> {
+            is_prel = match resolved.def_is_prelude_fn.get(def_id.raw) { true -> true, _ -> false };
+            if is_prel {
+                match resolve_prelude_call_name(resolved, interner, def_id, c.args) {
+                    #err(e) -> #err(e),
+                    #ok(nm) -> match eval_prelude_metered(
+                        nm,
+                        args,
+                        interner,
+                        m1.atoms,
+                        eval_budget_remaining_kernel_limits(m1.budget),
+                        eval_budget_max_pow_bits(m1.budget),
+                    ) {
+                        #err(e) -> #err(e),
+                        #ok(res) -> push_val(m1, res),
+                    },
+                }
+            } else {
+                match pure_fns.funcs.get(def_id.raw) {
+                    #notFound -> #err(#impure),
+                    entry -> if args.len == 0 && entry.param_names.len == 0 {
+                        match pure_fns.settled_zero_arg.get(def_id.raw) {
+                            #notFound -> enter_user_call(ast, interner, entry, c.args, args, m1),
+                            zv -> push_val(m1, zv),
+                        }
+                    } else { enter_user_call(ast, interner, entry, c.args, args, m1) },
+                }
+            }
+        },
+    }
+}
+
+/// Finishes an interpolated string (`#stringInterpFinish(parts, hole_count)`).
+local finish_string_interp_step(
+    interner: StringInterner,
+    parts: [StringPart],
+    hole_count: int,
+    m0: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+    (m1, hole_vals) = pop_n_vals(m0, hole_count);
+    match assemble_string_interp(interner, parts, hole_vals) { #err(e) -> #err(e), #ok(v) -> push_val(m1, v) }
+}
+
+/// Binds call arguments, checks atom bubbling, and pushes a new call frame onto [m].
+local enter_user_call(
+    ast: AstArena,
+    interner: StringInterner,
+    entry: PureFnEntry,
+    ast_args: [CallArg],
+    args: [ConstVal],
+    m: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+    match prepare_user_call(ast, interner, entry.decl_id, entry.param_names, ast_args, args) {
+        #err(e) -> #err(e),
+        #ok(#bubbled(v)) -> push_val(m, v),
+        #ok(#ready(cf, fbytes)) -> match eval_budget_charge(m.budget, fbytes) {
+            #err(e) -> #err(e),
+            #ok(b1) -> {
+                w2 = loop {
+                    initial i = cf.missing_defaults.len - 1;
+                    initial .w = m.work.push(#popCallFrame).push(#enter(entry.body));
+                    while i >= 0;
+                    md = cf.missing_defaults[i];
+                    w' = w.push(#bindLocal(md.name)).push(#enter(md.default_expr));
+                    i' = i - 1;
+                }.w;
+                #ok(
+                    EvalMachine(
+                        scopes: scope_frames_push_call(m.scopes, cf.frame, fbytes),
+                        work: w2,
+                        vals: m.vals,
+                        budget: b1,
+                        atoms: m.atoms,
+                    ),
+                )
+            },
+        },
+    }
+}
+
+/// Executes one `#binary(op)` worklist step on [m1].
+local step_eval_binary(op: BinOp, m1: EvalMachine) -> #ok(EvalMachine) | #err(ResidualReason) {
+    (m2, r) = pop_val(m1);
+    (m3, l) = pop_val(m2);
+    match eval_binary_metered(
+        op,
+        l,
+        r,
+        m3.atoms,
+        eval_budget_remaining_kernel_limits(m3.budget),
+        eval_budget_max_pow_bits(m3.budget),
+    ) {
+        #err(e) -> #err(e),
+        #ok(o) -> push_val(m3, o),
+    }
+}
+
+/// Executes one worklist instruction [step] on [m1].
+local step_eval_work(
+    ast: AstArena,
+    resolved: StageResolvedView,
+    interner: StringInterner,
+    known_consts: Map(int, ConstVal),
+    pure_fns: PureFnTable,
+    step: EvalStep,
+    m1: EvalMachine,
+) -> #ok(EvalMachine) | #err(ResidualReason) {
+    match step {
+        #enter(eid) -> enter_eval_expr(ast, resolved, interner, known_consts, eid, m1),
+        #unary(op) -> {
+            (m2, v) = pop_val(m1);
+            match eval_unary_metered(op, v, m2.atoms, eval_budget_remaining_kernel_limits(m2.budget)) {
+                #err(e) -> #err(e),
+                #ok(o) -> push_val(m2, o),
+            }
+        },
+        #binary(op) -> step_eval_binary(op, m1),
+        #shortLhs(op, rhs) -> {
+            (m2, v) = pop_val(m1);
+            match v {
+                #bool(b) -> if op == #and && !b || op == #or && b then push_val(m2, #bool(b)) else #ok(
+                    m2 with { work = m2.work.push(#enter(rhs)) },
+                ),
+                _ -> #err(#runtimeFailure),
+            }
+        },
+        #ifCond(tb, eb) -> {
+            (m2, v) = pop_val(m1);
+            match v {
+                #bool(b) -> if b { #ok(m2 with { work = m2.work.push(#enter(tb)) }) } else {
+                    match eb {
+                        #none -> push_val(m2, #unit),
+                        e -> #ok(m2 with { work = m2.work.push(#enter(e)) }),
+                    }
+                },
+                _ -> #err(#runtimeFailure),
+            }
+        },
+        #callFinish(cid, c, argc) -> finish_eval_call(ast, resolved, interner, pure_fns, cid, c, argc, m1),
+        #stringInterpFinish(parts, hc) -> finish_string_interp_step(interner, parts, hc, m1),
+        #popBlockScope -> {
+            (sc1, freed) = scope_frames_pop_block(m1.scopes);
+            #ok(m1 with { scopes = sc1, budget = eval_budget_release(m1.budget, freed) })
+        },
+        #popCallFrame -> {
+            (sc1, freed) = scope_frames_pop_call(m1.scopes);
+            #ok(m1 with { scopes = sc1, budget = eval_budget_release(m1.budget, freed) })
+        },
+        #bindLocal(sym) -> {
+            (m2, val) = pop_val(m1);
+            nb = const_val_mem_bytes(val);
+            match eval_budget_charge(m2.budget, nb) {
+                #err(e) -> #err(e),
+                #ok(b_ch) -> {
+                    (sc1, freed) = scope_frames_bind_local(m2.scopes, sym, val, nb);
+                    #ok(m2 with { scopes = sc1, budget = eval_budget_release(b_ch, freed) })
+                },
+            }
+        },
+        #pushUnit -> push_val(m1, #unit),
+        #discard -> {
+            (m2, v) = pop_val(m1);
+            match v { _ -> #ok(m2) }
+        },
+    }
+}
+
+/// Evaluates one pure R1 expression [root] iteratively under [limits] against [known_consts] and [pure_fns].
+///
+/// Mirrors `crates/zed-stage/src/eval_r1.rs::eval_r1_expr`.
+eval_r1_expr(
+    ast: AstArena,
+    resolved: StageResolvedView,
+    interner: StringInterner,
+    root: ExprId,
+    known_consts: Map(int, ConstVal),
+    pure_fns: PureFnTable,
+    limits: StageLimits,
+) -> PeEvalOutcome {
+    atoms = builtin_atoms_from_ref(interner);
+    res = loop {
+        initial .scopes = scope_frames_new();
+        initial work: [EvalStep] = [#enter(root)];
+        initial .vals: [ConstVal] = [];
+        initial .budget = eval_budget_new(limits);
+        initial .err: ResidualReason | #none = #none;
+        while work.len > 0 && match err { #none -> true, _ -> false };
+        (scopes', work', vals', budget', err') = match eval_budget_tick(budget) {
+            #err(e) -> (scopes, work, vals, budget, e),
+            #ok(b1) -> {
+                (w_rest, step) = work.pop();
+                m1 = EvalMachine(scopes:, work: w_rest, vals:, budget: b1, atoms:);
+                match step_eval_work(ast, resolved, interner, known_consts, pure_fns, step, m1) {
+                    #err(e) -> (scopes, w_rest, vals, b1, e),
+                    #ok(mn) -> (mn.scopes, mn.work, mn.vals, mn.budget, err),
+                }
+            },
+        };
+    };
+    match res.err {
+        #none -> {
+            (_, val) = pop_val(
+                EvalMachine(scopes: res.scopes, work: [], vals: res.vals, budget: res.budget, atoms:),
+            );
+            #evaluated(val)
+        },
+        e -> #residualized(e),
+    }
+}

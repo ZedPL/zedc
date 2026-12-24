@@ -1,0 +1,415 @@
+//! Shared AST algebra binding types, evaluation steps, type lowering, and iterative container traversal
+//! backing `algebras.ast_check*` (`design/04-05 §8.1`).
+//!
+//! Mirrors: crates/zed-check/src/algebras/ast_check_walk.rs
+
+import check.algebras.model.{
+    AlgebraType,
+    DivisionAlgebraKind,
+    ReductionDecision,
+    alg_type_real,
+    alg_type_with_unit,
+    scalar_carrier_from_name,
+};
+import check.algebras.ops_a.{normalize_algebra_unit};
+import check.shared_s1.lit.{eval_const_small_int};
+import check.unit_check.model.{unit_env_resolve_text};
+import check.unit_check.model_a.{UnitCheckEnv};
+import diag.model.{DiagDoc};
+import domains.bound.{Bound};
+import domains.interval.{Interval, iv_closed, iv_top};
+import domains.units.ext_intern as unit_it_m;
+import domains.units.parse_num_utf8.{str_ends_with, str_starts_with};
+import domains.units.types.{Unit};
+import intern.interner as ast_it_m;
+import intern.interner.{SymId, interner_resolve};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr_ops.{BinOp, CallArg, RangeKind, UnaryOp};
+import syntax.ast.ids as ast_ids;
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.side.{arena_type_facets};
+
+/// Local alias for unit `StringInterner`.
+local type UnitInterner = unit_it_m.StringInterner;
+
+/// Local alias for AST `StringInterner`.
+local type AstInterner = ast_it_m.StringInterner;
+
+/// Local alias for AST `TypeId`.
+local type AstTypeId = ast_ids.TypeId;
+
+/// Non-tuple algebra binding stored inside tuple elements.
+type AstLeafBinding = #algebra(AlgebraType, Interval | #none) | #array(AlgebraType, int | #none);
+
+/// Typed binding stored in the iterative surface AST algebra environment.
+///
+/// ## Variants
+/// - [#algebra]: Scalar or division-algebra value paired with optional static integer interval.
+/// - [#array]: Homogeneous array of algebra elements with optional static length.
+/// - [#tuple]: Heterogeneous tuple of optional leaf algebra bindings.
+type AstBindingType = #algebra(AlgebraType, Interval | #none)
+    | #array(AlgebraType, int | #none)
+    | #tuple([AstLeafBinding | #none]);
+
+/// Extracts the underlying `AlgebraType` when [bty] is `#algebra`.
+///
+/// ## Params
+/// - [bty]: AST binding type.
+///
+/// ## Returns
+/// `AlgebraType | #none`.
+binding_as_algebra(bty: AstBindingType) -> AlgebraType | #none = match bty {
+    #algebra(ty, _) -> ty,
+    _ -> #none,
+};
+
+/// Extracts the static integer interval when [bty] is `#algebra`.
+///
+/// ## Params
+/// - [bty]: AST binding type.
+///
+/// ## Returns
+/// `Interval | #none`.
+binding_interval(bty: AstBindingType) -> Interval | #none = match bty { #algebra(_, iv) -> iv, _ -> #none };
+
+/// Complete verification summary produced by `check_ast_algebras`.
+///
+/// ## Fields
+/// - [checked_decls]: Total top-level declarations inspected.
+/// - [checked_exprs]: Total expressions analyzed across all checked declarations.
+/// - [expr_types]: Map from `ExprId` to inferred [AstBindingType].
+/// - [reduction_decisions]: Map from `ExprId` to recorded `ReductionDecision`.
+/// - [diagnostics]: Diagnostics collected across the module.
+struct AstAlgebraCheckReport {
+    checked_decls: int,
+    checked_exprs: int,
+    expr_types: Map(int, AstBindingType),
+    reduction_decisions: Map(int, ReductionDecision),
+    diagnostics: [DiagDoc],
+}
+
+/// Creates an empty [AstAlgebraCheckReport].
+///
+/// ## Returns
+/// Fresh empty report.
+ast_alg_report_empty() -> AstAlgebraCheckReport = AstAlgebraCheckReport(
+    checked_decls: 0,
+    checked_exprs: 0,
+    expr_types: Map(),
+    reduction_decisions: Map(),
+    diagnostics: [],
+);
+
+/// Iterative work-stack step for expression checking in `algebras.ast_check_expr`.
+///
+/// ## Variants
+/// - [#enter], [#enterLocalDecl], [#bindTargets], [#dropValue], [#dropCount], [#finishBlock],
+///   [#finishLocalFn], [#finishLambda], [#finishIf], [#finishElse], [#finishUnary], [#finishBinary],
+///   [#finishArray], [#finishTuple], [#finishField], [#finishCall], [#finishWithFacet].
+type EvalStep = #enter(ExprId)
+    | #enterLocalDecl(DeclId)
+    | #bindTargets([BindTarget], AstBindingType | #none, Span)
+    | #dropValue
+    | #dropCount(int)
+    | #finishBlock(bool, int)
+    | #finishLocalFn(int)
+    | #finishLambda(int)
+    | #finishIf(ExprId, bool)
+    | #finishElse(ExprId, int)
+    | #finishUnary(ExprId, UnaryOp, Span)
+    | #finishBinary(ExprId, BinOp, ExprId, Span)
+    | #finishArray(ExprId, int, Span)
+    | #finishTuple(ExprId, int)
+    | #finishField(ExprId, SymId)
+    | #finishCall(ExprId, SymId | #none, Utf8String, int, Span)
+    | #finishWithFacet(ExprId, Utf8String, Utf8String | #none, bool, Span);
+
+/// Iterative expression evaluation context threaded through `ast_check_{expr,ops,calls}`.
+///
+/// ## Fields
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [locals]: Lexical map `SymId.raw -> AstBindingType`.
+/// - [fn_rets]: Top-level function return map `(SymId.raw, arity) -> AstBindingType | #none`.
+/// - [scope_undo]: Lexical scope undo log `(SymId.raw, previous_binding)`.
+/// - [report]: Accumulated algebra check report.
+/// - [work]: Pending [EvalStep] worklist stack.
+/// - [vals]: Operand value stack (`AstBindingType | #none`).
+struct ExprEvalCtx {
+    env: UnitCheckEnv,
+    unit_it: UnitInterner,
+    locals: Map(int, AstBindingType),
+    fn_rets: Map((int, int), AstBindingType | #none),
+    scope_undo: [(int, AstBindingType | #none)],
+    report: AstAlgebraCheckReport,
+    work: [EvalStep],
+    vals: [AstBindingType | #none],
+}
+
+/// Binds [sym] to [bty] in `ctx.locals` while recording undo history.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [sym]: Variable symbol.
+/// - [bty]: Bound algebra type.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+ctx_bind_scoped(ctx: ExprEvalCtx, sym: SymId, bty: AstBindingType) -> ExprEvalCtx {
+    prev: AstBindingType | #none = ctx.locals.get(sym.raw) else #notFound -> #none;
+    ctx with { locals = ctx.locals.set(sym.raw, bty), scope_undo = ctx.scope_undo.push((sym.raw, prev)) }
+}
+
+/// Restores lexical bindings back to undo depth [undo_len].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [undo_len]: Target undo log length.
+///
+/// ## Returns
+/// Restored [ExprEvalCtx].
+ctx_restore_scope(ctx: ExprEvalCtx, undo_len: int) -> ExprEvalCtx {
+    u0 = ctx.scope_undo;
+    loc0 = ctx.locals;
+    ctx0 = ctx with { scope_undo = [], locals = Map() };
+    // Guard `u.len > 0` directly so `u.pop()` is statically proven non-empty.
+    res = loop {
+        initial .u = u0;
+        initial .loc = loc0;
+        while u.len > undo_len && u.len > 0;
+        (u1, entry) = u.pop();
+        (key, prev) = entry;
+        u' = u1;
+        loc' = match prev { #none -> loc.remove(key), old -> loc.set(key, old) };
+    };
+    ctx0 with { locals = res.loc, scope_undo = res.u }
+}
+
+/// Records resolved type [bty] for [eid] into `ctx.report.expr_types` and pushes onto `ctx.vals`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Expression handle.
+/// - [bty]: Resolved binding type.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+ctx_push_resolved(ctx: ExprEvalCtx, eid: ExprId, bty: AstBindingType) -> ExprEvalCtx = ctx with {
+    report = ctx.report with { expr_types = ctx.report.expr_types.set(eid, bty) },
+    vals = ctx.vals.push(bty),
+};
+
+/// Records an `AlgebraType` result or error diagnostic onto [ctx].
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Expression handle.
+/// - [res]: Checked algebra result.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+ctx_record_alg_result(
+    ctx: ExprEvalCtx,
+    eid: ExprId,
+    res: #ok(AlgebraType) | #err(DiagDoc),
+) -> ExprEvalCtx = match res {
+    #ok(ty) -> ctx_push_resolved(ctx, eid, #algebra(ty, #none)),
+    #err(d) -> ctx with {
+        report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
+        vals = ctx.vals.push(#none),
+    },
+};
+
+/// Extracts a single string literal argument from [args], or `#none`.
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [args]: Call argument list.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// Unquoted string literal or `#none`.
+extract_str_arg(ast: AstArena, args: [CallArg], ast_it: AstInterner) -> Utf8String | #none = if args.len
+    != 1 { #none } else {
+    a0 = args[0];
+    match a0.value {
+        #none -> #none,
+        vid -> match arena_expr(ast, vid) {
+            #string(sym) -> match interner_resolve(ast_it, sym) {
+                #none -> #none,
+                raw -> if raw.byte_len >= 2 && str_starts_with(raw, "\"") && str_ends_with(raw, "\"") {
+                    raw.slice(1, raw.byte_len - 1)
+                } else { raw },
+            },
+            _ -> #none,
+        },
+    }
+};
+
+/// Extracts a `with units(...)` / `with assumedUnits(...)` unit attached to type [tid].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ast]: Surface AST arena.
+/// - [tid]: Surface type handle.
+/// - [ast_it]: AST interner.
+/// - [report]: Current check report.
+///
+/// ## Returns
+/// 5-tuple `(env, unit_it, unit_opt, span, report)`.
+extract_type_unit_facet(
+    env: UnitCheckEnv,
+    unit_it: UnitInterner,
+    ast: AstArena,
+    tid: AstTypeId,
+    ast_it: AstInterner,
+    report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, Unit | #none, Span, AstAlgebraCheckReport) = match arena_type_facets(
+    ast,
+    tid,
+) {
+    #none -> (env, unit_it, #none, span_synthetic(), report),
+    facets -> {
+        res = loop i {
+            initial .e = env;
+            initial .ui = unit_it;
+            initial .u: Unit | #none = #none;
+            initial .sp = span_synthetic();
+            initial .rep = report;
+            initial .found = false;
+            while i < facets.len && !found;
+            f = facets[i];
+            nm = interner_resolve(ast_it, f.facet) else #none -> @sentinel "";
+            (e2, ui2, u2, sp2, rep2, f2) = if nm == "units" || nm == "assumedUnits" {
+                match extract_str_arg(ast, f.args, ast_it) {
+                    #none -> (e, ui, u, sp, rep, found),
+                    txt -> match unit_env_resolve_text(e, txt, ui, f.span) {
+                        #ok((e1, ui1, u1)) -> (e1, ui1, u1, f.span, rep, true),
+                        #err(d) -> (e, ui, u, sp, rep with { diagnostics = rep.diagnostics.push(d) }, found),
+                    },
+                }
+            } else { (e, ui, u, sp, rep, found) };
+            e' = e2;
+            ui' = ui2;
+            u' = u2;
+            sp' = sp2;
+            rep' = rep2;
+            found' = f2;
+        };
+        (res.e, res.ui, res.u, res.sp, res.rep)
+    },
+};
+
+/// Validates a unit attached to a division-algebra type (`#real` skips normalization).
+///
+/// ## Params
+/// - [kind]: Division algebra kind.
+/// - [u]: Optional unit.
+/// - [span]: Diagnostic span.
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(validated_unit, updated_report)`.
+validate_div_alg_unit(
+    kind: DivisionAlgebraKind,
+    u: Unit | #none,
+    span: Span,
+    env: UnitCheckEnv,
+    unit_it: UnitInterner,
+    report: AstAlgebraCheckReport,
+) -> (Unit | #none, AstAlgebraCheckReport) = if kind == #real { (u, report) } else {
+    match normalize_algebra_unit(u, env, unit_it, span) {
+        #ok(nu) -> (nu, report),
+        #err(d) -> (#none, report with { diagnostics = report.diagnostics.push(d) }),
+    }
+};
+
+/// Extracts a static integer interval from an AST `Range` type (`lo..=hi`, `lo..<hi`, `lo..`).
+///
+/// ## Params
+/// - [ast]: Surface AST arena.
+/// - [ast_it]: AST interner.
+/// - [low]: Optional low bound expr.
+/// - [kind]: Range kind.
+/// - [high]: Optional high bound expr.
+///
+/// ## Returns
+/// Static `Interval`.
+extract_ast_interval(
+    ast: AstArena,
+    ast_it: AstInterner,
+    low: ExprId | #none,
+    kind: RangeKind,
+    high: ExprId | #none,
+) -> Interval {
+    lo: Bound = match low {
+        #none -> #negInf,
+        e -> match eval_const_small_int(ast, ast_it, e) { #none -> #negInf, v -> #finite(v:) },
+    };
+    hi: Bound = match high {
+        #none -> #posInf,
+        e -> match eval_const_small_int(ast, ast_it, e) {
+            #none -> #posInf,
+            v -> match kind { #below -> #finite(v: v - 1), _ -> #finite(v:) },
+        },
+    };
+    iv_closed(lo, hi)
+}
+
+/// Constant map from concrete division-algebra shorthand names to `(DivisionAlgebraKind, ScalarCarrier)`.
+local CONCRETE_ALG_TYPE = {
+    "ComplexInt" -> (#complex, #int),
+    "ComplexF64" -> (#complex, #f64),
+    "QuatInt" -> (#quat, #int),
+    "QuatF64" -> (#quat, #f64),
+    "OctInt" -> (#oct, #int),
+    "OctF64" -> (#oct, #f64),
+};
+
+/// Lowers a resolved algebra type name [nm] and optional [unit] facet into an `AstBindingType`.
+///
+/// ## Params
+/// - [env1]: Unit checking environment.
+/// - [ui1]: Domains unit interner.
+/// - [nm]: Resolved type name.
+/// - [unit]: Optional parsed unit facet.
+/// - [unit_sp]: Unit facet span.
+/// - [rep1]: Current check report.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, AstBindingType | #none, report)`.
+lower_named_algebra_type(
+    env1: UnitCheckEnv,
+    ui1: UnitInterner,
+    nm: Utf8String,
+    unit: Unit | #none,
+    unit_sp: Span,
+    rep1: AstAlgebraCheckReport,
+) -> (
+    UnitCheckEnv,
+    UnitInterner,
+    AstBindingType | #none,
+    AstAlgebraCheckReport,
+) = match scalar_carrier_from_name(nm) {
+    #none -> match CONCRETE_ALG_TYPE[nm] {
+        #notFound -> (env1, ui1, #none, rep1),
+        (kind, carrier) -> {
+            (cu, rep2) = validate_div_alg_unit(kind, unit, unit_sp, env1, ui1, rep1);
+            (
+                env1,
+                ui1,
+                #algebra(alg_type_with_unit(AlgebraType(kind:, carrier:, unit: #none), cu), #none),
+                rep2,
+            )
+        },
+    },
+    car -> {
+        iv: Interval | #none = if car == #int then iv_top() else #none;
+        (env1, ui1, #algebra(alg_type_with_unit(alg_type_real(car), unit), iv), rep1)
+    },
+};

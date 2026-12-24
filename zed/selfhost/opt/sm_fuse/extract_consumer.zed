@@ -1,0 +1,439 @@
+//! Consumer state-machine automaton extraction for state-machine fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/extract_consumer.rs
+//!
+//! ## Architecture
+//! Recognizes sequential fold loops over an intermediate array `mid_val`:
+//! - Finds the sequential index slot initialized to `0` and incremented by `idx + 1`.
+//! - Parses continuation predicates (`idx < len(mid)` alone, Form 1 `And(idx < len, extra)`, and Form 2
+//!   short-circuit `Gamma([false, extra])` or `Gamma([false, lt_len])`).
+//! - Extracts optional initial liveness from the outer guard `Gamma` (`And` or short-circuit `Gamma` with
+//!   `0 < len(mid)` / `len(mid) > 0` / `len(mid) != 0` / `len(mid) >= 1` / `1 <= len(mid)`).
+//! - Scans consumer uses to locate the unique `ArrayGet(mid, idx)` (or enclosing `ElseHandle` wrapping a
+//!   single `ArrayGet(mid, idx)`) and verify `idx` never escapes externally.
+
+import opt.sm_fuse.extract.{
+    collect_region_subtree,
+    defining_node,
+    is_const_bool,
+    is_const_int,
+    unwrap_loop_node,
+};
+import opt.sm_fuse.types.{
+    ConsumerAutomaton,
+    EarlyExitSpec,
+    InitAliveExpr,
+    UnwrappedLoop,
+    sm_gamma_branches,
+    sm_get_int,
+    sm_node_ins,
+    sm_node_kind,
+    sm_node_outs,
+    sm_region_or_empty,
+    sm_region_slice,
+    sm_val_def_or_output,
+};
+import zir.arr.{contains_int};
+import zir.ir.{Region, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Returns `true` iff [nid] is an `#prim(#arrayLen)` node whose sole input is in [mid_set].
+local is_mid_len_node(m: ZirModule, nid: NodeId, mid_set: int ->? bool) -> bool = match sm_node_kind(m, nid) {
+    #prim(#arrayLen) -> {
+        ins = sm_node_ins(m, nid);
+        ins.len == 1 && mid_set.contains(ins[0])
+    },
+    _ -> false,
+};
+
+/// Collects all `ArrayLen(mid)` nodes inside [root]'s region subtree.
+local collect_mid_len_nodes(m: ZirModule, root: RegionId, mid_set: int ->? bool) -> [NodeId] {
+    regs = collect_region_subtree(m, root);
+    loop ri {
+        initial .found: [NodeId] = [];
+        while ri < regs.len;
+        nodes = sm_region_or_empty(m, regs[ri]).nodes;
+        found' = loop ni {
+            initial .acc = found;
+            while ni < nodes.len;
+            nid = nodes[ni];
+            if is_mid_len_node(m, nid, mid_set) {
+                acc' = acc.push(nid);
+            };
+        }.acc;
+    }.found
+}
+
+/// Returns `true` iff [vid] is an `ArrayLen(mid)` output where `mid` is in [mid_set].
+local is_mid_len_val(m: ZirModule, vid: ValueId, mid_set: int ->? bool) -> bool = match defining_node(
+    m,
+    vid,
+) {
+    #none -> false,
+    #some(nid) -> is_mid_len_node(m, nid, mid_set),
+};
+
+/// Returns `true` iff [vid] computes `lhs < rhs` (or equivalent `rhs > lhs` / `lhs != rhs`) comparing
+/// [lhs_target] against `ArrayLen(mid)`.
+local is_bounds_cmp(m: ZirModule, vid: ValueId, lhs_target: ValueId, mid_set: int ->? bool) -> bool {
+    match defining_node(m, vid) {
+        #none -> false,
+        #some(nid) -> {
+            ins = sm_node_ins(m, nid);
+            if ins.len != 2 { false } else {
+                a = ins[0];
+                b = ins[1];
+                match sm_node_kind(m, nid) {
+                    #prim(#lt) -> a == lhs_target && is_mid_len_val(m, b, mid_set),
+                    #prim(#gt) -> b == lhs_target && is_mid_len_val(m, a, mid_set),
+                    #prim(#ne) -> a == lhs_target && is_mid_len_val(m, b, mid_set)
+                        || b == lhs_target && is_mid_len_val(m, a, mid_set),
+                    _ -> false,
+                }
+            }
+        },
+    }
+}
+
+/// Returns `true` iff [vid] is a non-empty length check on `mid`: `0 < len(mid)`, `len(mid) > 0`,
+/// `len(mid) != 0`, `0 != len(mid)`, `len(mid) >= 1`, or `1 <= len(mid)`.
+local is_nonempty_mid_check(m: ZirModule, vid: ValueId, mid_set: int ->? bool) -> bool {
+    match defining_node(m, vid) {
+        #none -> false,
+        #some(nid) -> {
+            ins = sm_node_ins(m, nid);
+            if ins.len != 2 { false } else {
+                a = ins[0];
+                b = ins[1];
+                match sm_node_kind(m, nid) {
+                    #prim(#lt) -> is_const_int(m, a, 0) && is_mid_len_val(m, b, mid_set),
+                    #prim(#gt) -> is_mid_len_val(m, a, mid_set) && is_const_int(m, b, 0),
+                    #prim(#ne) -> is_const_int(m, a, 0) && is_mid_len_val(m, b, mid_set)
+                        || is_mid_len_val(m, a, mid_set) && is_const_int(m, b, 0),
+                    #prim(#ge) -> is_mid_len_val(m, a, mid_set) && is_const_int(m, b, 1),
+                    #prim(#le) -> is_const_int(m, a, 1) && is_mid_len_val(m, b, mid_set),
+                    _ -> false,
+                }
+            }
+        },
+    }
+}
+
+/// Resolves a short-circuit `Gamma([br_false { false }, br_true { res }])` returning `(cond, true_res)`.
+local unwrap_short_circuit_and_gamma(m: ZirModule, nid: NodeId, br_span: IdSpan) -> #none
+    | #some((ValueId, ValueId)) {
+    ins = sm_node_ins(m, nid);
+    brs = sm_region_slice(m, br_span);
+    if ins.len > 0 && brs.len == 2 {
+        rf = sm_region_or_empty(m, brs[0]);
+        rt = sm_region_or_empty(m, brs[1]);
+        if rf.results.len == 1 && rt.results.len == 1 && is_const_bool(m, rf.results[0], false) {
+            tr = rt.results[0];
+            resolved = match sm_val_def_or_output(m, tr).origin {
+                #regionParam(_, pi) -> sm_get_int(ins, pi + 1, tr),
+                #nodeOutput(_, _) -> tr,
+            };
+            #some((ins[0], resolved))
+        } else { #none }
+    } else { #none }
+}
+
+/// Parses the consumer's continuation predicate [cont_v] against [idx_next] and [mid_set].
+///
+/// Supports:
+/// - Pure bounds check `idx_next < len(mid)` -> `#some(#none)` (no early exit)
+/// - Form 1: `And(bounds, extra)` or `And(extra, bounds)` -> `#some(#some(extra))`
+/// - Form 2: Short-circuit `Gamma([false, extra])` or `Gamma([false, bounds])` -> `#some(#some(extra))`
+local parse_consumer_continuation(
+    m: ZirModule,
+    cont_v: ValueId,
+    idx_next: ValueId,
+    mid_set: int ->? bool,
+) -> #none | #some(#none | #some(ValueId)) {
+    if is_bounds_cmp(m, cont_v, idx_next, mid_set) { #some(#none) } else {
+        match defining_node(m, cont_v) {
+            #none -> #none,
+            #some(nid) -> match sm_node_kind(m, nid) {
+                #prim(#and) -> {
+                    ins = sm_node_ins(m, nid);
+                    if ins.len == 2 {
+                        if is_bounds_cmp(m, ins[0], idx_next, mid_set) {
+                            #some(#some(ins[1]))
+                        } else if is_bounds_cmp(m, ins[1], idx_next, mid_set) { #some(#some(ins[0])) } else {
+                            #none
+                        }
+                    } else { #none }
+                },
+                #gamma(br_span) -> match unwrap_short_circuit_and_gamma(m, nid, br_span) {
+                    #none -> #none,
+                    #some((c, tr)) -> if is_bounds_cmp(m, c, idx_next, mid_set) {
+                        #some(#some(tr))
+                    } else if is_bounds_cmp(m, tr, idx_next, mid_set) { #some(#some(c)) } else { #none },
+                },
+                _ -> #none,
+            },
+        }
+    }
+}
+
+/// Extracts the initial liveness expression from the consumer's optional outer guard condition.
+local extract_init_alive(m: ZirModule, guard_cond: #none | #some(ValueId), mid_set: int ->? bool) -> #none
+    | #some((InitAliveExpr, bool)) {
+    match guard_cond {
+        #none -> #some((#constTrue, false)),
+        #some(gc) -> if is_nonempty_mid_check(m, gc, mid_set) { #some((#constTrue, false)) } else {
+            match defining_node(m, gc) {
+                #none -> #none,
+                #some(nid) -> match sm_node_kind(m, nid) {
+                    #prim(#and) -> {
+                        ins = sm_node_ins(m, nid);
+                        if ins.len == 2 {
+                            if is_nonempty_mid_check(m, ins[0], mid_set) {
+                                #some((#value(ins[1]), true))
+                            } else if is_nonempty_mid_check(m, ins[1], mid_set) {
+                                #some((#value(ins[0]), true))
+                            } else { #none }
+                        } else { #none }
+                    },
+                    #gamma(br_span) -> match unwrap_short_circuit_and_gamma(m, nid, br_span) {
+                        #none -> #none,
+                        #some((c, tr)) -> if is_nonempty_mid_check(m, c, mid_set) {
+                            #some((#value(tr), true))
+                        } else if is_nonempty_mid_check(m, tr, mid_set) { #some((#value(c), true)) } else {
+                            #none
+                        },
+                    },
+                    _ -> #none,
+                },
+            }
+        },
+    }
+}
+
+/// Checks if [vid] computes `idx_param + 1` (or `1 + idx_param`).
+local is_idx_plus_one(m: ZirModule, vid: ValueId, idx_param: ValueId) -> bool {
+    match defining_node(m, vid) {
+        #none -> false,
+        #some(nid) -> match sm_node_kind(m, nid) {
+            #prim(#add) -> {
+                ins = sm_node_ins(m, nid);
+                ins.len == 2
+                    && (ins[0] == idx_param && is_const_int(m, ins[1], 1)
+                        || ins[1] == idx_param && is_const_int(m, ins[0], 1))
+            },
+            _ -> false,
+        },
+    }
+}
+
+/// Finds the sequential index slot (`init == 0`, `next == idx + 1`) inside [ul] with body [breg].
+local find_consumer_index_slot(m: ZirModule, ul: UnwrappedLoop, breg: Region) -> #none
+    | #some((int, ValueId)) {
+    t_ins = sm_node_ins(m, ul.theta_node);
+    if breg.params.len != t_ins.len || breg.results.len != t_ins.len + 1 { #none } else {
+        loop s {
+            initial .found: #none | #some((int, ValueId)) = #none;
+            while s < t_ins.len && match found { #none -> true, #some(_) -> false };
+            tv = t_ins[s];
+            init_v = match ul.guard_cond {
+                #none -> tv,
+                #some(_) -> match sm_val_def_or_output(m, tv).origin {
+                    #regionParam(_, pi) -> sm_get_int(sm_node_ins(m, ul.outer_node), pi + 1, tv),
+                    #nodeOutput(_, _) -> tv,
+                },
+            };
+            if is_const_int(m, init_v, 0) && is_idx_plus_one(m, breg.results[s + 1], breg.params[s]) {
+                found' = #some((s, breg.results[s + 1]));
+            };
+        }.found
+    }
+}
+
+/// Checks whether [nid] is `ArrayGet(mid, idx_param)` or an `ElseHandle` whose body contains a single
+/// `ArrayGet(mid, idx_param)` node.
+local is_elem_load_node(
+    m: ZirModule,
+    nid: NodeId,
+    mid_set: int ->? bool,
+    idx_param: ValueId,
+) -> bool = match sm_node_kind(m, nid) {
+    #prim(#arrayGet) -> {
+        ins = sm_node_ins(m, nid);
+        ins.len == 2 && mid_set.contains(ins[0]) && ins[1] == idx_param
+    },
+    #elseHandle(body_rid, _, _) -> {
+        bnodes = sm_region_or_empty(m, body_rid).nodes;
+        bnodes.len == 1 && is_elem_load_node(m, bnodes[0], mid_set, idx_param)
+    },
+    _ -> false,
+};
+
+/// Scans [nodes] for the unique element-load node (`ArrayGet(mid, idx)` or wrapping `ElseHandle`) and
+/// verifies no other node uses `mid` (outside `ArrayLen(mid)`).
+local scan_consumer_uses(m: ZirModule, nodes: [NodeId], mid_set: int ->? bool, idx_param: ValueId) -> #none
+    | #some((NodeId, ValueId)) {
+    st = loop i {
+        initial .ok = true;
+        initial .load_nid = -1;
+        initial .load_val = -1;
+        while i < nodes.len && ok;
+        nid = nodes[i];
+        if is_elem_load_node(m, nid, mid_set, idx_param) {
+            outs = sm_node_outs(m, nid);
+            if load_nid != -1 || outs.len != 1 {
+                ok' = false;
+            } else {
+                load_nid' = nid;
+                load_val' = outs[0];
+            };
+        } else if !is_mid_len_node(m, nid, mid_set) {
+            ins = sm_node_ins(m, nid);
+            uses_mid = loop ii {
+                initial .hit = false;
+                while ii < ins.len && !hit;
+                hit' = mid_set.contains(ins[ii]);
+            }.hit;
+            if uses_mid {
+                ok' = false;
+            };
+        };
+    };
+    if st.ok && st.load_nid != -1 then #some((st.load_nid, st.load_val)) else #none
+}
+
+/// Returns `true` iff the index slot's final output is exposed externally via `outer_node`'s outputs (used by
+/// any node in [enclosing] or as a region result of [enclosing]).
+local idx_exposed_externally(m: ZirModule, enclosing: RegionId, ul: UnwrappedLoop, idx_slot: int) -> bool {
+    outer_outs = sm_node_outs(m, ul.outer_node);
+    idx_out_pos = loop i {
+        initial .pos = -1;
+        while i < ul.out_map.len && pos == -1;
+        if ul.out_map[i] == idx_slot {
+            pos' = i;
+        };
+    }.pos;
+    match outer_outs[idx_out_pos] {
+        #outOfBounds -> false,
+        idx_out -> match m.regions[enclosing] {
+            #outOfBounds -> true,
+            _ -> {
+                subtree = collect_region_subtree(m, enclosing);
+                loop ri {
+                    initial .used = false;
+                    while ri < subtree.len && !used;
+                    reg = sm_region_or_empty(m, subtree[ri]);
+                    used' = if contains_int(reg.results, idx_out) { true } else {
+                        loop ni {
+                            initial .u = false;
+                            while ni < reg.nodes.len && !u;
+                            u' = contains_int(sm_node_ins(m, reg.nodes[ni]), idx_out);
+                        }.u
+                    };
+                }.used
+            },
+        },
+    }
+}
+
+/// Builds the alias set for [mid_val] across an optional guard `Gamma`'s run-branch parameters.
+local build_consumer_mid_set(m: ZirModule, ul: UnwrappedLoop, mid_val: ValueId) -> int ->? bool {
+    mid_set0: int ->? bool = Map().set(mid_val, true);
+    match ul.guard_cond {
+        #none -> mid_set0,
+        #some(_) -> {
+            g_ins = sm_node_ins(m, ul.outer_node);
+            brs = sm_gamma_branches(m, ul.outer_node);
+            br1 = sm_get_int(brs, 1, -1);
+            bparams = sm_region_or_empty(m, br1).params;
+            loop ci {
+                initial .ms = mid_set0;
+                while ci + 1 < g_ins.len && ci < bparams.len;
+                if g_ins[ci + 1] == mid_val {
+                    ms' = ms.set(bparams[ci], true);
+                };
+            }.ms
+        },
+    }
+}
+
+/// Extracts a `ConsumerAutomaton` from candidate loop node [nid] operating over [mid_val] inside region
+/// [enclosing].
+///
+/// ## Params
+/// - [m]: Owning `ZirModule`.
+/// - [enclosing]: Enclosing `RegionId` owning [nid].
+/// - [nid]: Candidate consumer loop `NodeId`.
+/// - [mid_val]: Intermediate array `ValueId` produced by the candidate producer.
+///
+/// ## Returns
+/// `#some(ConsumerAutomaton)` when [nid] is a valid sequential consumer of [mid_val], else `#none`.
+extract_consumer(m: ZirModule, enclosing: RegionId, nid: NodeId, mid_val: ValueId) -> #none
+    | #some(ConsumerAutomaton) {
+    match unwrap_loop_node(m, nid) {
+        #none -> #none,
+        #some(ul) -> match m.regions[ul.body_region] {
+            #outOfBounds -> #none,
+            breg -> {
+                mid_set = build_consumer_mid_set(m, ul, mid_val);
+                match find_consumer_index_slot(m, ul, breg) {
+                    #none -> #none,
+                    #some((idx_slot, idx_next)) -> if idx_exposed_externally(m, enclosing, ul, idx_slot) {
+                        #none
+                    } else {
+                        cont_v = sm_get_int(breg.results, 0, -1);
+                        idx_param = sm_get_int(breg.params, idx_slot, -1);
+                        match parse_consumer_continuation(m, cont_v, idx_next, mid_set) {
+                            #none -> #none,
+                            #some(extra_opt) -> match extract_init_alive(m, ul.guard_cond, mid_set) {
+                                #none -> #none,
+                                #some((init_alive_expr, has_guard_init)) -> {
+                                    early_exit: #none | #some(EarlyExitSpec) = match extra_opt {
+                                        #none -> #none,
+                                        #some(extra_v) -> #some(
+                                            EarlyExitSpec(
+                                                alive_slot: -1,
+                                                init_alive_expr:,
+                                                cont_extra: extra_v,
+                                                has_guard_init:,
+                                            ),
+                                        ),
+                                    };
+                                    match scan_consumer_uses(m, breg.nodes, mid_set, idx_param) {
+                                        #none -> #none,
+                                        #some((load_nid, load_val)) -> {
+                                            mid_lens = collect_mid_len_nodes(m, ul.body_region, mid_set);
+                                            live_slots = loop oi {
+                                                initial .acc: [int] = [];
+                                                while oi < ul.out_map.len;
+                                                slot = ul.out_map[oi];
+                                                if slot != idx_slot {
+                                                    acc' = acc.push(slot);
+                                                };
+                                            }.acc;
+                                            #some(
+                                                ConsumerAutomaton(
+                                                    outer_node: ul.outer_node,
+                                                    guard_cond: ul.guard_cond,
+                                                    theta_node: ul.theta_node,
+                                                    body_region: ul.body_region,
+                                                    idx_slot:,
+                                                    state_arity: breg.params.len - 1,
+                                                    early_exit:,
+                                                    elem_load_node: load_nid,
+                                                    elem_val: load_val,
+                                                    mid_len_nodes: mid_lens,
+                                                    live_out_slots: live_slots,
+                                                ),
+                                            )
+                                        },
+                                    }
+                                },
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    }
+}

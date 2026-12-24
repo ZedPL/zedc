@@ -1,0 +1,419 @@
+//! Mirrors: crates/zed-rt/src/timer_fast.rs
+//!
+//! Low-overhead monotonic nanosecond timer runtime model (strictly distinct from wall-clock reads). Selects
+//! the lowest-overhead monotonic OS clock backend at stage S0 (`CLOCK_MONOTONIC` via Linux vDSO,
+//! `CLOCK_UPTIME_RAW` on macOS, overflow-safe 128-bit `QueryPerformanceCounter` on Windows,
+//! `clock_time_get(MONOTONIC, 1)` on WASI, or `#mockMono` for deterministic simulation), enforces strict
+//! non-decreasing timestamp clamping, provides exact nanosecond/microsecond/millisecond conversion helpers,
+//! and verifies low-overhead per-read latency budgets.
+
+/// Nanoseconds per microsecond (`1_000`).
+local NS_PER_US = 1_000;
+
+/// Half of one microsecond in nanoseconds (`500`) for half-up rounding.
+local HALF_US_NS = 500;
+
+/// Nanoseconds per millisecond (`1_000_000`).
+local NS_PER_MS = 1_000_000;
+
+/// Half of one millisecond in nanoseconds (`500_000`) for half-up rounding.
+local HALF_MS_NS = 500_000;
+
+/// Nanoseconds per second (`1_000_000_000`).
+local NS_PER_SEC = 1_000_000_000;
+
+/// Default Windows `QueryPerformanceFrequency` tick rate (`10 MHz`).
+local QPC_DEFAULT_FREQ_HZ = 10_000_000;
+
+/// Default per-read overhead ceiling on Linux vDSO (`40 ns`).
+local BUDGET_LINUX_VDSO_NS = 40;
+
+/// Default per-read overhead ceiling on macOS `CLOCK_UPTIME_RAW` (`40 ns`).
+local BUDGET_MACOS_UPTIME_NS = 40;
+
+/// Default per-read overhead ceiling on Windows QPC (`60 ns`).
+local BUDGET_WINDOWS_QPC_NS = 60;
+
+/// Default per-read overhead ceiling on WASI `clock_time_get` (`250 ns`).
+local BUDGET_WASI_MONO_NS = 250;
+
+/// Default per-read overhead ceiling on `#mockMono` (`10 ns`).
+local BUDGET_MOCK_MONO_NS = 10;
+
+/// Target operating system selector used at stage S0 to pick the monotonic timer backend.
+///
+/// ## Variants
+/// - [#linux]: Linux host using vDSO `CLOCK_MONOTONIC`.
+/// - [#macos]: macOS host using `CLOCK_UPTIME_RAW`.
+/// - [#windows]: Windows host using 128-bit scaled `QueryPerformanceCounter`.
+/// - [#wasi]: WebAssembly WASI host using `clock_time_get(MONOTONIC, 1)`.
+/// - [#mock]: Deterministic virtual host using `#mockMono`.
+type TimerTargetOs = #linux | #macos | #windows | #wasi | #mock;
+
+/// Low-overhead monotonic timer backend selected per target OS (never a wall-clock source).
+///
+/// ## Variants
+/// - [#linuxVdsoMono]: Linux vDSO `CLOCK_MONOTONIC` direct user-space page read.
+/// - [#macosUptimeRaw]: macOS `CLOCK_UPTIME_RAW` Mach monotonic counter read.
+/// - [#windowsQpc128]: Windows `QueryPerformanceCounter` with overflow-safe 128-bit scaling.
+/// - [#wasiClockMono]: WASI Preview 1 `clock_time_get(MONOTONIC, 1)`.
+/// - [#mockMono]: Deterministic in-memory monotonic mock backend.
+type TimerBackend = #linuxVdsoMono | #macosUptimeRaw | #windowsQpc128 | #wasiClockMono | #mockMono;
+
+/// Fail-closed error taxonomy for monotonic timer configuration, QPC scaling, and budget checks.
+///
+/// ## Variants
+/// - [#invalidFrequency]: QPC tick frequency was `<= 0` Hz.
+/// - [#invalidBudget]: Per-read latency budget or sample count was `<= 0`.
+/// - [#readOverheadExceeded]: Measured average read overhead `(avg_ns, budget_ns)` exceeded ceiling.
+/// - [#clockNotMonotonic]: Observed `(start_ns, end_ns)` pair moved backward in time.
+type TimerError = #invalidFrequency
+    | #invalidBudget
+    | #readOverheadExceeded(int, int)
+    | #clockNotMonotonic(int, int);
+
+/// Immutable value-threaded state of a low-overhead monotonic nanosecond timer.
+///
+/// ## Fields
+/// - [backend]: Stage-S0 selected [TimerBackend].
+/// - [origin_ns]: Non-negative monotonic origin timestamp in nanoseconds.
+/// - [last_ns]: Strictly non-decreasing latest observed monotonic nanosecond timestamp.
+/// - [qpc_freq_hz]: Windows QPC tick frequency in Hz (`> 0`).
+/// - [read_count]: Total number of monotonic reads performed through this handle.
+/// - [clamped_regressions]: Number of raw backward readings clamped to preserve monotonicity.
+/// - [read_budget_ns]: Low-overhead per-read latency ceiling in nanoseconds (`> 0`).
+struct FastMonoTimer {
+    backend: TimerBackend,
+    origin_ns: int,
+    last_ns: int,
+    qpc_freq_hz: int,
+    read_count: int,
+    clamped_regressions: int,
+    read_budget_ns: int,
+}
+
+/// Summary report emitted when a low-overhead read-budget verification passes.
+///
+/// ## Fields
+/// - [samples]: Number of consecutive timer reads measured (`> 0`).
+/// - [total_ns]: Total monotonic nanoseconds elapsed across all reads.
+/// - [avg_ns_per_read]: Floor average nanoseconds per read (`total_ns div samples`).
+/// - [max_budget_ns]: Configured per-read ceiling in nanoseconds.
+/// - [within_budget]: `true` when `total_ns <= samples * max_budget_ns`.
+struct ReadBudgetReport {
+    samples: int,
+    total_ns: int,
+    avg_ns_per_read: int,
+    max_budget_ns: int,
+    within_budget: bool,
+}
+
+/// Stage-S0 selector mapping target OS [os] to its lowest-overhead monotonic [TimerBackend].
+///
+/// ## Params
+/// - [os]: Target operating system atom.
+///
+/// ## Returns
+/// Canonical monotonic [TimerBackend] for [os].
+timer_backend_for_os(os: TimerTargetOs) -> TimerBackend = match os {
+    #linux -> #linuxVdsoMono,
+    #macos -> #macosUptimeRaw,
+    #windows -> #windowsQpc128,
+    #wasi -> #wasiClockMono,
+    #mock -> #mockMono,
+};
+
+/// Parses a lowercase OS name (`"linux"`, `"macos"`, `"darwin"`, `"windows"`, `"wasi"`) into a
+/// [TimerBackend], falling back to `#mockMono` for synthetic or unknown hosts.
+///
+/// ## Params
+/// - [os_name]: Target OS identifier string.
+///
+/// ## Returns
+/// Selected [TimerBackend].
+timer_backend_for_os_name(os_name: Utf8String) -> TimerBackend = if os_name == "linux" {
+    #linuxVdsoMono
+} else if os_name == "macos" || os_name == "darwin" { #macosUptimeRaw } else if os_name == "windows" {
+    #windowsQpc128
+} else if os_name == "wasi" { #wasiClockMono } else { #mockMono };
+
+/// Returns the canonical low-level OS clock mechanism label for [backend].
+///
+/// ## Params
+/// - [backend]: Active [TimerBackend].
+///
+/// ## Returns
+/// Human-readable OS clock primitive identifier.
+timer_backend_label(backend: TimerBackend) -> Utf8String = match backend {
+    #linuxVdsoMono -> "CLOCK_MONOTONIC",
+    #macosUptimeRaw -> "CLOCK_UPTIME_RAW",
+    #windowsQpc128 -> "QueryPerformanceCounter",
+    #wasiClockMono -> "clock_time_get(MONOTONIC, 1)",
+    #mockMono -> "mock_monotonic",
+};
+
+/// Returns the default low-overhead per-read latency ceiling (in nanoseconds) for [backend].
+///
+/// ## Params
+/// - [backend]: Active [TimerBackend].
+///
+/// ## Returns
+/// Default per-read budget in nanoseconds.
+timer_backend_default_budget_ns(backend: TimerBackend) -> int = match backend {
+    #linuxVdsoMono -> BUDGET_LINUX_VDSO_NS,
+    #macosUptimeRaw -> BUDGET_MACOS_UPTIME_NS,
+    #windowsQpc128 -> BUDGET_WINDOWS_QPC_NS,
+    #wasiClockMono -> BUDGET_WASI_MONO_NS,
+    #mockMono -> BUDGET_MOCK_MONO_NS,
+};
+
+/// Returns `true` confirming [backend] is a monotonic-only clock (never subject to NTP wall jumps).
+///
+/// ## Params
+/// - [_backend]: Any [TimerBackend].
+///
+/// ## Returns
+/// Constant `true`.
+timer_is_monotonic_only(_backend: TimerBackend) -> bool = true;
+
+/// Returns `false` confirming [backend] is strictly distinct from wall-clock (`CLOCK_REALTIME`) reads.
+///
+/// ## Params
+/// - [_backend]: Any [TimerBackend].
+///
+/// ## Returns
+/// Constant `false`.
+timer_is_wall_clock(_backend: TimerBackend) -> bool = false;
+
+/// Clamps raw monotonic sample [raw] against prior watermark [prev] so readings never move backward.
+///
+/// Negative origins or raw hardware glitches below `0` are also clamped to `0`.
+///
+/// ## Params
+/// - [prev]: Prior non-decreasing watermark in nanoseconds.
+/// - [raw]: Newly observed raw timestamp in nanoseconds.
+///
+/// ## Returns
+/// Strictly non-decreasing non-negative nanosecond timestamp `>= max(0, prev)`.
+timer_clamp_monotonic(prev: int, raw: int) -> int {
+    floor_prev = if prev < 0 then 0 else prev;
+    if raw < floor_prev then floor_prev else raw
+}
+
+/// Converts Windows `QueryPerformanceCounter` [ticks] at [freq_hz] Hz to exact nanoseconds using
+/// overflow-safe 128-bit quotient/remainder decomposition:
+/// `(ticks div freq) * 1e9 + ((ticks mod freq) * 1e9) div freq`.
+///
+/// Because `ticks mod freq < freq`, the intermediate product never overflows 128-bit arithmetic even when
+/// `ticks` approaches `u64::MAX`, and matches exact `floor((ticks * 1_000_000_000) / freq_hz)` bit-for-bit.
+///
+/// ## Params
+/// - [ticks]: Raw QPC tick counter (`<= 0` clamps to `0`).
+/// - [freq_hz]: `QueryPerformanceFrequency` rate in Hz (must be `> 0`).
+///
+/// ## Returns
+/// Exact scaled nanoseconds, or `#invalidFrequency` when `freq_hz <= 0`.
+timer_qpc_ticks_to_ns(ticks: int, freq_hz: int) -> int | TimerError {
+    if freq_hz <= 0 { #invalidFrequency } else if ticks <= 0 { 0 } else {
+        // Decompose into whole seconds plus fractional remainder to mirror fixed-width 128-bit QPC scaling.
+        whole_secs = ticks div freq_hz;
+        rem_ticks = ticks mod freq_hz;
+        whole_secs * NS_PER_SEC + rem_ticks * NS_PER_SEC div freq_hz
+    }
+}
+
+/// Computes exact `(ticks * 1_000_000_000) div freq_hz` directly in arbitrary-precision integer arithmetic
+/// for cross-checking against [timer_qpc_ticks_to_ns].
+///
+/// ## Params
+/// - [ticks]: Raw QPC tick counter (`<= 0` clamps to `0`).
+/// - [freq_hz]: Tick frequency in Hz (must be `> 0`).
+///
+/// ## Returns
+/// Exact scaled nanoseconds, or `#invalidFrequency` when `freq_hz <= 0`.
+timer_qpc_ticks_to_ns_exact128(ticks: int, freq_hz: int) -> int | TimerError {
+    if freq_hz <= 0 { #invalidFrequency } else if ticks <= 0 { 0 } else { ticks * NS_PER_SEC div freq_hz }
+}
+
+/// Constructs a fresh [FastMonoTimer] for target OS [os] anchored at [origin_ns].
+///
+/// ## Params
+/// - [os]: Stage-S0 target OS selector.
+/// - [origin_ns]: Initial monotonic origin timestamp in nanoseconds (negative clamped to `0`).
+///
+/// ## Returns
+/// Initialized [FastMonoTimer].
+timer_new(os: TimerTargetOs, origin_ns: int) -> FastMonoTimer {
+    backend = timer_backend_for_os(os);
+    base = if origin_ns < 0 then 0 else origin_ns;
+    FastMonoTimer(
+        backend:,
+        origin_ns: base,
+        last_ns: base,
+        qpc_freq_hz: QPC_DEFAULT_FREQ_HZ,
+        read_count: 0,
+        clamped_regressions: 0,
+        read_budget_ns: timer_backend_default_budget_ns(backend),
+    )
+}
+
+/// Updates the QPC tick frequency on [t], rejecting non-positive frequencies fail-closed.
+///
+/// ## Params
+/// - [t]: Owned [FastMonoTimer].
+/// - [freq_hz]: New QPC frequency in Hz (`> 0`).
+///
+/// ## Returns
+/// Updated [FastMonoTimer] or `#invalidFrequency`.
+timer_with_qpc_freq(t: FastMonoTimer, freq_hz: int) -> FastMonoTimer | TimerError = if freq_hz <= 0 {
+    #invalidFrequency
+} else { t with { qpc_freq_hz = freq_hz } };
+
+/// Updates the per-read overhead budget ceiling on [t], rejecting non-positive budgets fail-closed.
+///
+/// ## Params
+/// - [t]: Owned [FastMonoTimer].
+/// - [budget_ns]: Maximum allowed average nanoseconds per read (`> 0`).
+///
+/// ## Returns
+/// Updated [FastMonoTimer] or `#invalidBudget`.
+timer_with_read_budget(t: FastMonoTimer, budget_ns: int) -> FastMonoTimer | TimerError = if budget_ns <= 0 {
+    #invalidBudget
+} else { t with { read_budget_ns = budget_ns } };
+
+/// Ingests one raw nanosecond reading [raw_ns] into [t], clamping any backward regression monotonically.
+///
+/// ## Params
+/// - [t]: Owned [FastMonoTimer].
+/// - [raw_ns]: Raw monotonic nanosecond reading from OS clock.
+///
+/// ## Returns
+/// Pair `(updated_timer, clamped_ns)`.
+timer_sample_ns(t: FastMonoTimer, raw_ns: int) -> (FastMonoTimer, int) {
+    clamped = timer_clamp_monotonic(t.last_ns, raw_ns);
+    regressed = if raw_ns < t.last_ns then 1 else 0;
+    t1 = t with {
+        last_ns = clamped,
+        read_count = t.read_count + 1,
+        clamped_regressions = t.clamped_regressions + regressed,
+    };
+    (t1, clamped)
+}
+
+/// Ingests one raw Windows QPC tick sample [raw_ticks] into [t], scaling via overflow-safe 128-bit math.
+///
+/// ## Params
+/// - [t]: Owned [FastMonoTimer].
+/// - [raw_ticks]: Raw QPC counter value.
+///
+/// ## Returns
+/// Pair `(updated_timer, clamped_ns)` or [TimerError].
+timer_sample_qpc(t: FastMonoTimer, raw_ticks: int) -> (FastMonoTimer, int)
+    | TimerError = match timer_qpc_ticks_to_ns(raw_ticks, t.qpc_freq_hz) {
+    (e is TimerError) -> e,
+    ns -> timer_sample_ns(t, ns),
+};
+
+/// Deterministically advances a mock/virtual timer [t] by non-negative [delta_ns].
+///
+/// ## Params
+/// - [t]: Owned [FastMonoTimer].
+/// - [delta_ns]: Nanoseconds to advance (negative values clamp to `0`).
+///
+/// ## Returns
+/// Pair `(updated_timer, new_ns)`.
+timer_advance_mock(t: FastMonoTimer, delta_ns: int) -> (FastMonoTimer, int) {
+    step = if delta_ns < 0 then 0 else delta_ns;
+    timer_sample_ns(t, t.last_ns + step)
+}
+
+/// Returns non-negative elapsed nanoseconds between [start_ns] and [end_ns] (clamped to `0` on regression).
+///
+/// ## Params
+/// - [start_ns]: Starting monotonic timestamp in nanoseconds.
+/// - [end_ns]: Ending monotonic timestamp in nanoseconds.
+///
+/// ## Returns
+/// Elapsed delta `max(0, end_ns - start_ns)`.
+timer_elapsed_ns(start_ns: int, end_ns: int) -> int = if end_ns <= start_ns then 0 else end_ns - start_ns;
+
+/// Returns monotonic nanoseconds elapsed since [t]'s creation origin.
+///
+/// ## Params
+/// - [t]: Active [FastMonoTimer].
+///
+/// ## Returns
+/// Elapsed nanoseconds since `t.origin_ns`.
+timer_elapsed_since_origin(t: FastMonoTimer) -> int = timer_elapsed_ns(t.origin_ns, t.last_ns);
+
+/// Converts nanoseconds [ns] to whole microseconds (floor, clamping negatives to `0`).
+timer_ns_to_us(ns: int) -> int = if ns <= 0 then 0 else ns div NS_PER_US;
+
+/// Converts nanoseconds [ns] to whole milliseconds (floor, clamping negatives to `0`).
+timer_ns_to_ms(ns: int) -> int = if ns <= 0 then 0 else ns div NS_PER_MS;
+
+/// Converts nanoseconds [ns] to whole seconds (floor, clamping negatives to `0`).
+timer_ns_to_secs(ns: int) -> int = if ns <= 0 then 0 else ns div NS_PER_SEC;
+
+/// Converts nanoseconds [ns] to rounded microseconds (half-up, clamping negatives to `0`).
+timer_ns_to_us_round(ns: int) -> int = if ns <= 0 then 0 else (ns + HALF_US_NS) div NS_PER_US;
+
+/// Converts nanoseconds [ns] to rounded milliseconds (half-up, clamping negatives to `0`).
+timer_ns_to_ms_round(ns: int) -> int = if ns <= 0 then 0 else (ns + HALF_MS_NS) div NS_PER_MS;
+
+/// Converts microseconds [us] to nanoseconds (clamping negatives to `0`).
+timer_us_to_ns(us: int) -> int = if us <= 0 then 0 else us * NS_PER_US;
+
+/// Converts milliseconds [ms] to nanoseconds (clamping negatives to `0`).
+timer_ms_to_ns(ms: int) -> int = if ms <= 0 then 0 else ms * NS_PER_MS;
+
+/// Verifies that [sample_count] consecutive reads elapsed from [start_ns] to [end_ns] stay within [t]'s
+/// low-overhead per-read latency budget.
+///
+/// Uses exact multiplication `total_ns <= sample_count * budget_ns` so fractional overages above the budget
+/// are caught fail-closed with `#readOverheadExceeded(avg_ceil_ns, budget_ns)`.
+///
+/// ## Params
+/// - [t]: Active [FastMonoTimer] providing `read_budget_ns`.
+/// - [start_ns]: Monotonic timestamp before the measurement loop.
+/// - [end_ns]: Monotonic timestamp after the measurement loop.
+/// - [sample_count]: Number of timer reads measured (must be `> 0`).
+///
+/// ## Returns
+/// [ReadBudgetReport] when within budget, or [TimerError].
+timer_verify_read_budget(t: FastMonoTimer, start_ns: int, end_ns: int, sample_count: int) -> ReadBudgetReport
+    | TimerError {
+    if sample_count <= 0 || t.read_budget_ns <= 0 { #invalidBudget } else if end_ns < start_ns {
+        #clockNotMonotonic(start_ns, end_ns)
+    } else {
+        total_ns = end_ns - start_ns;
+        avg_floor = total_ns div sample_count;
+        if total_ns > sample_count * t.read_budget_ns {
+            avg_ceil = (total_ns + sample_count - 1) div sample_count;
+            #readOverheadExceeded(avg_ceil, t.read_budget_ns)
+        } else {
+            ReadBudgetReport(
+                samples: sample_count,
+                total_ns:,
+                avg_ns_per_read: avg_floor,
+                max_budget_ns: t.read_budget_ns,
+                within_budget: true,
+            )
+        }
+    }
+}
+
+/// Verifies that every consecutive pair in timestamp sequence [samples] is strictly non-decreasing.
+///
+/// ## Params
+/// - [samples]: Recorded sequence of nanosecond readings.
+///
+/// ## Returns
+/// `true` iff `samples[i] >= samples[i - 1]` for all `1 <= i < samples.len`.
+timer_verify_monotonic_series(samples: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i + 1 < samples.len && ok;
+    if samples[i + 1] < samples[i] {
+        ok' = false;
+    };
+}.ok;

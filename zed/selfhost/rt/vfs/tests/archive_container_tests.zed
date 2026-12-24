@@ -1,0 +1,479 @@
+//! Unit tests for `rt.vfs.{archive_bridge, container, tests_archives}`.
+
+import rt.vfs.archive_bridge.{
+    VfsDecodedArchiveItem,
+    vfs_archive_limits_for,
+    vfs_bridge_max_zip_bzip2_in,
+    vfs_bridge_max_zip_bzip2_out,
+    vfs_map_archive_err,
+    vfs_mem_archive_build,
+    vfs_mem_archive_open_entry,
+    vfs_open_compressed_tar_stream,
+    vfs_sniff_bzip2,
+    vfs_sniff_gzip,
+    vfs_sniff_rar,
+    vfs_sniff_xz,
+};
+import rt.vfs.budget.{
+    InflationBudgetConfig,
+    vfs_allowance_new,
+    vfs_cache_policy_default,
+    vfs_inflation_budget_default,
+    vfs_tracker_new,
+};
+import rt.vfs.container.{
+    VfsMountContext,
+    VfsMountInner,
+    VfsWalkEntry,
+    vfs_mount_ctx_enter_nested,
+    vfs_mount_ctx_new,
+    vfs_mount_entries,
+    vfs_mount_get_entry,
+    vfs_mount_open_dir,
+    vfs_mount_open_entry,
+    vfs_mount_open_nested,
+    vfs_mount_open_slice,
+    vfs_mount_resolve_chain,
+    vfs_mount_walk_recursive,
+    vfs_registry_sniff_driver,
+    vfs_should_probe_nested,
+};
+import rt.vfs.deflate_huff.{vfs_crc32_ieee};
+import rt.vfs.dir_view.{vfs_dir_view_open, vfs_host_fs_add_dir, vfs_host_fs_add_file, vfs_host_fs_new};
+import rt.vfs.error.{VfsEntryMeta, VfsError, vfs_bytes_append, vfs_bytes_eq, vfs_entry_meta_empty};
+import rt.vfs.slice.{VfsSlice, vfs_slice_from_bytes, vfs_slice_read_all};
+import rt.vfs.tests_archives.{
+    vfs_arch_expect_dir_err,
+    vfs_arch_expect_inflate_err,
+    vfs_arch_expect_inflate_ok,
+    vfs_arch_expect_mem_len,
+    vfs_arch_expect_mount_chain,
+    vfs_arch_expect_mount_entry,
+    vfs_arch_expect_pax_path,
+    vfs_arch_expect_walk_len,
+    vfs_arch_expect_z64,
+};
+import rt.vfs.zip_parse.{vfs_zip_sig_cdh, vfs_zip_sig_eocd, vfs_zip_sig_lfh};
+
+/// Checks whether a mount result equals error [want].
+local is_m_err(r: VfsMountInner | VfsError, want: VfsError) -> bool = if r is VfsError then r
+    == want else false;
+
+/// Checks whether an entry-open result equals error [want].
+local is_e_err(r: (VfsSlice, VfsMountContext) | VfsError, want: VfsError) -> bool = if r is VfsError then r
+    == want else false;
+
+/// Checks whether a nested-mount result equals error [want].
+local is_n_err(
+    r: (VfsMountInner, VfsMountContext) | VfsError,
+    want: VfsError,
+) -> bool = if r is VfsError then r == want else false;
+
+/// Checks whether a recursive walk result equals error [want].
+local is_w_err(
+    r: ([VfsWalkEntry], VfsMountContext) | VfsError,
+    want: VfsError,
+) -> bool = if r is VfsError then r == want else false;
+
+/// Checks whether a slice result equals error [want].
+local is_s_err(r: VfsSlice | VfsError, want: VfsError) -> bool = if r is VfsError then r == want else false;
+
+/// Appends an unsigned 16-bit little-endian integer onto [out].
+local push_u16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+/// Appends an unsigned 32-bit little-endian integer onto [out].
+local push_u32(out: [int], v: int) -> [int] = push_u16(push_u16(out, bitAnd(v, 65535)), shr(v, 16));
+
+/// Returns [n] zero bytes.
+local mk_zeros(n: int) -> [int] = loop i {
+    initial .b: [int] = [];
+    while i < n;
+    b' = b.push(0);
+}.b;
+
+/// Formats [val] as [digits] big-endian ASCII octal digits.
+local mk_octal(val: int, digits: int) -> [int] {
+    rev = loop i {
+        initial .out: [int] = [];
+        initial cur = val;
+        while i < digits;
+        out' = out.push(48 + (cur - cur / 8 * 8));
+        cur' = cur / 8;
+    }.out;
+    loop i {
+        initial .out: [int] = [];
+        while i < rev.len;
+        out' = out.push(rev[rev.len - 1 - i] else #outOfBounds -> @sentinel 48);
+    }.out
+}
+
+/// Builds a single 512-byte-padded POSIX ustar tar entry.
+local mk_tar_entry_raw(name: [int], payload: [int], typeflag: int) -> [int] {
+    pre0 = vfs_bytes_append(name, mk_zeros(100 - name.len));
+    pre1 = vfs_bytes_append(vfs_bytes_append(pre0, mk_zeros(24)), mk_octal(payload.len, 11));
+    pre = vfs_bytes_append(pre1, mk_zeros(13));
+    post0 = vfs_bytes_append([typeflag], mk_zeros(100));
+    post = vfs_bytes_append(vfs_bytes_append(post0, [117, 115, 116, 97, 114, 0, 48, 48]), mk_zeros(247));
+    s0 = loop i {
+        initial .s = 256;
+        while i < pre.len;
+        s' = s + pre[i];
+    }.s;
+    ck = loop i {
+        initial .s = s0;
+        while i < post.len;
+        s' = s + post[i];
+    }.s;
+    hdr = vfs_bytes_append(vfs_bytes_append(pre, vfs_bytes_append(mk_octal(ck, 6), [0, 32])), post);
+    rem = payload.len - payload.len / 512 * 512;
+    pad = if rem == 0 then 0 else 512 - rem;
+    vfs_bytes_append(vfs_bytes_append(hdr, payload), mk_zeros(pad))
+}
+
+/// Builds a complete single-file `.tar` archive.
+local mk_tar_file(name: [int], payload: [int]) -> [int] = vfs_bytes_append(
+    mk_tar_entry_raw(name, payload, 48),
+    mk_zeros(1024),
+);
+
+/// Builds a minimal stored-entry `.zip` archive (or empty `.zip` when `name.len == 0`).
+local mk_zip_single(name: [int], data: [int], gp: int, crc_delta: int) -> [int] {
+    if name.len == 0 {
+        b0 = push_u32([], vfs_zip_sig_eocd());
+        push_u16(push_u32(push_u32(push_u16(push_u16(push_u16(push_u16(b0, 0), 0), 0), 0), 0), 0), 0)
+    } else {
+        crc = vfs_crc32_ieee(data) + crc_delta;
+        l0 = push_u16(push_u16(push_u16(push_u32([], vfs_zip_sig_lfh()), 20), gp), 0);
+        l1 = push_u32(push_u32(push_u32(push_u16(push_u16(l0, 0), 0), crc), data.len), data.len);
+        lfh = vfs_bytes_append(vfs_bytes_append(push_u16(push_u16(l1, name.len), 0), name), data);
+        c0 = push_u16(push_u16(push_u16(push_u16(push_u32([], vfs_zip_sig_cdh()), 20), 20), gp), 0);
+        c1 = push_u32(push_u32(push_u32(push_u16(push_u16(c0, 0), 0), crc), data.len), data.len);
+        c2 = push_u32(
+            push_u32(push_u16(push_u16(push_u16(push_u16(push_u16(c1, name.len), 0), 0), 0), 0), 0),
+            0,
+        );
+        cd = vfs_bytes_append(c2, name);
+        e0 = push_u16(push_u16(push_u16(push_u16(push_u32([], vfs_zip_sig_eocd()), 0), 0), 1), 1);
+        eocd = push_u16(push_u32(push_u32(e0, cd.len), lfh.len), 0);
+        vfs_bytes_append(vfs_bytes_append(lfh, cd), eocd)
+    }
+}
+
+/// Covers every function and branch in `archive_bridge.zed`.
+test_vfs_archive_bridge_all_branches() -> bool {
+    const_ok = vfs_bridge_max_zip_bzip2_in() == 67108864 && vfs_bridge_max_zip_bzip2_out() == 268435456;
+    map_ok = vfs_map_archive_err(#archOutputLimitExceeded) == #budgetExceeded
+        && vfs_map_archive_err(#archCompressionRatioExceeded) == #budgetExceeded
+        && vfs_map_archive_err(#archEntryCountExceeded) == #budgetExceeded
+        && vfs_map_archive_err(#archCorruptChecksum) == #corruptChecksum
+        && vfs_map_archive_err(#archUnsafeArchivePath) == #unsafePath
+        && vfs_map_archive_err(#archEncryptedArchive) == #unsupportedMethod
+        && vfs_map_archive_err(#archOtherError) == #decompressFailed;
+    a0 = vfs_allowance_new(vfs_inflation_budget_default());
+    a_used = a0 with { total_inflated_bytes = a0.config.max_total_inflated_bytes + 5 };
+    lim_ok = vfs_archive_limits_for(a0).max_uncompressed_bytes > 0
+        && vfs_archive_limits_for(a_used).max_uncompressed_bytes == 0;
+    sniff_ok = !vfs_sniff_gzip(vfs_slice_from_bytes([31]))
+        && !vfs_sniff_gzip(vfs_slice_from_bytes([0, 0]))
+        && vfs_sniff_gzip(vfs_slice_from_bytes([31, 139, 8]))
+        && !vfs_sniff_bzip2(vfs_slice_from_bytes([66, 90]))
+        && !vfs_sniff_bzip2(vfs_slice_from_bytes([0, 0, 0, 49]))
+        && !vfs_sniff_bzip2(vfs_slice_from_bytes([66, 90, 104, 48]))
+        && !vfs_sniff_bzip2(vfs_slice_from_bytes([66, 90, 104, 58]))
+        && vfs_sniff_bzip2(vfs_slice_from_bytes([66, 90, 104, 49]))
+        && !vfs_sniff_xz(vfs_slice_from_bytes([253]))
+        && !vfs_sniff_xz(vfs_slice_from_bytes([0, 0, 0, 0, 0, 0]))
+        && vfs_sniff_xz(vfs_slice_from_bytes([253, 55, 122, 88, 90, 0]))
+        && !vfs_sniff_rar(vfs_slice_from_bytes([82, 97]))
+        && !vfs_sniff_rar(vfs_slice_from_bytes([0, 0, 0, 0, 0, 0, 0, 0]))
+        && vfs_sniff_rar(vfs_slice_from_bytes([82, 97, 114, 33, 26, 7, 1, 0]))
+        && vfs_sniff_rar(vfs_slice_from_bytes([82, 97, 114, 33, 26, 7, 0, 99]));
+    t0 = vfs_tracker_new();
+    a_tiny = vfs_allowance_new(
+        InflationBudgetConfig(
+            max_total_inflated_bytes: 2,
+            max_compression_ratio: 100,
+            max_nesting_depth: 4,
+            max_open_fds: 4,
+            max_entries_per_container: 8,
+        ),
+    );
+    items = [
+        VfsDecodedArchiveItem(path: [98], is_dir: false, data: [10, 20, 30]),
+        VfsDecodedArchiveItem(path: [100], is_dir: true, data: []),
+        VfsDecodedArchiveItem(path: [97], is_dir: false, data: [7]),
+    ];
+    dups = [
+        VfsDecodedArchiveItem(path: [97], is_dir: false, data: [1]),
+        VfsDecodedArchiveItem(path: [97], is_dir: false, data: [2]),
+    ];
+    mem_ok = match vfs_mem_archive_build(1, [], 0, a0, t0) { (v, _, _) -> v.entries.len == 0, _ -> false }
+        && match vfs_mem_archive_build(1, items, 10, a_tiny, t0) { #budgetExceeded -> true, _ -> false }
+        && match vfs_mem_archive_build(1, dups, 10, a0, t0) { #corruptContainer -> true, _ -> false }
+        && match vfs_mem_archive_build(1, items, 10, a0, t0) {
+            (v, _, _) -> v.entries.len == 3
+                && is_s_err(vfs_mem_archive_open_entry(v, [46, 46]), #unsafePath)
+                && is_s_err(vfs_mem_archive_open_entry(v, [122]), #entryNotFound)
+                && is_s_err(vfs_mem_archive_open_entry(v, [100]), #notAFile)
+                && is_s_err(
+                    vfs_mem_archive_open_entry(v with { by_path = v.by_path.set([121], 99) }, [121]),
+                    #notAFile,
+                )
+                && match vfs_mem_archive_open_entry(v with { slices = [] }, [98]) {
+                    (sl is VfsSlice) -> sl.len == 0,
+                    _ -> false,
+                }
+                && match vfs_mem_archive_open_entry(v, [98]) { (sl is VfsSlice) -> sl.len == 3, _ -> false },
+            _ -> false,
+        };
+    tar_ok_bytes = mk_tar_file([97], [65, 66]);
+    a_zero_ent = vfs_allowance_new(vfs_inflation_budget_default() with { max_entries_per_container = 0 });
+    ctar_ok = match vfs_open_compressed_tar_stream(10, tar_ok_bytes, a_tiny, t0) {
+        #budgetExceeded -> true,
+        _ -> false,
+    }
+        && match vfs_open_compressed_tar_stream(3, [1, 2, 3], a0, t0) { #notAContainer -> true, _ -> false }
+        && match vfs_open_compressed_tar_stream(10, tar_ok_bytes, a_zero_ent, t0) {
+            #budgetExceeded -> true,
+            _ -> false,
+        }
+        && match vfs_open_compressed_tar_stream(10, tar_ok_bytes, a0, t0) {
+            (tv, _, _) -> tv.entries.len == 1,
+            _ -> false,
+        };
+    const_ok && map_ok && lim_ok && sniff_ok && mem_ok && ctar_ok
+}
+
+/// Covers driver sniffing, mounting, entry lookup/open, nesting, and chain resolution in `container.zed`.
+test_vfs_container_mount_and_chain() -> bool {
+    ctx0 = vfs_mount_ctx_new(vfs_cache_policy_default(), vfs_inflation_budget_default());
+    ctx_d0 = vfs_mount_ctx_new(
+        vfs_cache_policy_default(),
+        vfs_inflation_budget_default() with { max_nesting_depth = 0 },
+    );
+    ctx_e0 = vfs_mount_ctx_new(
+        vfs_cache_policy_default(),
+        vfs_inflation_budget_default() with { max_entries_per_container = 0 },
+    );
+    empty_zip = mk_zip_single([], [], 0, 0);
+    good_zip = mk_zip_single([122, 46, 116, 120, 116], [88, 89], 0, 0);
+    bad_zip = vfs_bytes_append(push_u32([], vfs_zip_sig_lfh()), mk_zeros(20));
+    good_tar = mk_tar_file([116, 46, 116, 120, 116], [79, 75]);
+    drv_ok = vfs_registry_sniff_driver(vfs_slice_from_bytes(empty_zip)) == #drvZip
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes(good_tar)) == #drvTar
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes([31, 139, 8])) == #drvTarGz
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes([66, 90, 104, 57])) == #drvTarBz2
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes([253, 55, 122, 88, 90, 0])) == #drvTarXz
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes([82, 97, 114, 33, 26, 7, 1, 0])) == #drvRar
+        && vfs_registry_sniff_driver(vfs_slice_from_bytes([1, 2, 3])) == #drvNone
+        && match vfs_mount_ctx_enter_nested(ctx0) {
+            (c1 is VfsMountContext) -> c1.allowance.depth == 1,
+            _ -> false,
+        }
+        && match vfs_mount_ctx_enter_nested(ctx_d0) { #budgetExceeded -> true, _ -> false };
+    open_ok = is_m_err(vfs_mount_open_slice(vfs_slice_from_bytes(bad_zip), ctx0), #corruptContainer)
+        && is_m_err(vfs_mount_open_slice(vfs_slice_from_bytes(good_tar), ctx_e0), #budgetExceeded)
+        && is_m_err(vfs_mount_open_slice(vfs_slice_from_bytes([1, 2, 3]), ctx0), #notAContainer)
+        && is_m_err(vfs_mount_open_slice(vfs_slice_from_bytes([31, 139, 8]), ctx0), #unsupportedMethod)
+        && is_m_err(vfs_mount_open_dir(vfs_host_fs_new(), [47, 114], ctx0), #notAContainer);
+    root = [47, 114];
+    fs1 = vfs_host_fs_add_file(
+        vfs_host_fs_add_dir(vfs_host_fs_new(), [], [], root),
+        root,
+        [100],
+        [47, 114, 47, 100],
+        [55],
+    );
+    zname = [122, 46, 116, 120, 116];
+    zm_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(good_zip), ctx0) {
+        (m is VfsMountInner) -> vfs_mount_entries(m).len == 1
+            && match vfs_mount_get_entry(m, [46, 46]) { #none -> true, _ -> false }
+            && match vfs_mount_get_entry(m, [110, 111]) { #none -> true, _ -> false }
+            && match vfs_mount_get_entry(m, zname) {
+                (e is VfsEntryMeta) -> e.uncompressed_size == 2,
+                _ -> false,
+            }
+            && is_e_err(vfs_mount_open_entry(m, [110, 111], #singleSequential, fs1, ctx0), #entryNotFound)
+            && match vfs_mount_open_entry(m, zname, #singleSequential, fs1, ctx0) {
+                (sl, _) -> match vfs_slice_read_all(sl, 16) {
+                    (bs is [int]) -> vfs_bytes_eq(bs, [88, 89]),
+                    _ -> false,
+                },
+                _ -> false,
+            }
+            && is_n_err(vfs_mount_open_nested(m, zname, fs1, ctx_d0), #budgetExceeded)
+            && is_n_err(vfs_mount_open_nested(m, [110, 111], fs1, ctx0), #entryNotFound)
+            && is_n_err(vfs_mount_open_nested(m, zname, fs1, ctx0), #notAContainer)
+            && is_e_err(vfs_mount_resolve_chain(m, [], #singleSequential, fs1, ctx0), #unsafePath)
+            && match vfs_mount_resolve_chain(m, zname, #singleSequential, fs1, ctx0) {
+                (sl, _) -> sl.len == 2,
+                _ -> false,
+            }
+            && is_e_err(
+                vfs_mount_resolve_chain(m, [110, 111, 33, 47, 97], #singleSequential, fs1, ctx0),
+                #entryNotFound,
+            ),
+        _ -> false,
+    };
+    tm_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(good_tar), ctx0) {
+        (m is VfsMountInner) -> is_e_err(
+            vfs_mount_open_entry(m, [110, 111], #singleSequential, fs1, ctx0),
+            #entryNotFound,
+        ),
+        _ -> false,
+    };
+    dm_ok = match vfs_mount_open_dir(fs1, root, ctx0) {
+        (m is VfsMountInner) -> vfs_mount_entries(m).len == 1
+            && is_e_err(vfs_mount_open_entry(m, [110, 111], #singleSequential, fs1, ctx0), #entryNotFound),
+        _ -> false,
+    };
+    mm_ok = match vfs_mem_archive_build(
+        1,
+        [VfsDecodedArchiveItem(path: [109], is_dir: false, data: [9])],
+        1,
+        ctx0.allowance,
+        ctx0.tracker,
+    ) {
+        (mv, _, _) -> {
+            m: VfsMountInner = #memMount(mv);
+            vfs_mount_entries(m).len == 1
+                && is_e_err(vfs_mount_open_entry(m, [110, 111], #singleSequential, fs1, ctx0), #entryNotFound)
+                && match vfs_mount_open_entry(m, [109], #singleSequential, fs1, ctx0) {
+                    (sl, _) -> sl.len == 1,
+                    _ -> false,
+                }
+        },
+        _ -> false,
+    };
+    drv_ok && open_ok && zm_ok && tm_ok && dm_ok && mm_ok
+}
+
+/// Covers `vfs_should_probe_nested` and every branch of `vfs_mount_walk_recursive` in `container.zed`.
+test_vfs_container_walk_all_branches() -> bool {
+    ctx0 = vfs_mount_ctx_new(vfs_cache_policy_default(), vfs_inflation_budget_default());
+    fs0 = vfs_host_fs_new();
+    probe_ok = vfs_should_probe_nested(vfs_entry_meta_empty() with { is_zero_copy_eligible = true })
+        && vfs_should_probe_nested(vfs_entry_meta_empty() with { path = [97, 46, 90, 73, 80] })
+        && vfs_should_probe_nested(vfs_entry_meta_empty() with { path = [97, 46, 114, 97, 114] })
+        && !vfs_should_probe_nested(vfs_entry_meta_empty() with { path = [97, 46, 116, 120, 116] });
+    inner_zip = mk_zip_single([122], [1], 0, 0);
+    corrupt_zip = vfs_bytes_append(push_u32([], vfs_zip_sig_lfh()), mk_zeros(20));
+    outer_tar = vfs_bytes_append(
+        vfs_bytes_append(
+            vfs_bytes_append(
+                vfs_bytes_append(
+                    mk_tar_entry_raw([100], [], 53),
+                    mk_tar_entry_raw([103, 46, 122, 105, 112], inner_zip, 48),
+                ),
+                mk_tar_entry_raw([98, 46, 122, 105, 112], corrupt_zip, 48),
+            ),
+            mk_tar_entry_raw([112, 46, 116, 120, 116], [1, 2, 3], 48),
+        ),
+        mk_zeros(1024),
+    );
+    ctx_rem0 = ctx0 with {
+        allowance = ctx0.allowance with { depth = ctx0.allowance.config.max_nesting_depth },
+    };
+    ctx_cap2 = vfs_mount_ctx_new(
+        vfs_cache_policy_default(),
+        vfs_inflation_budget_default() with { max_entries_per_container = 2 },
+    );
+    walk_tar_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(outer_tar), ctx0) {
+        (m is VfsMountInner) -> match vfs_mount_walk_recursive(m, 99, fs0, ctx0) {
+            (es, _) -> es.len == 5,
+            _ -> false,
+        }
+            && match vfs_mount_walk_recursive(m, 1, fs0, ctx_rem0) { (es, _) -> es.len == 4, _ -> false }
+            && is_w_err(vfs_mount_walk_recursive(m, 1, fs0, ctx_cap2), #budgetExceeded),
+        _ -> false,
+    };
+    empty_walk_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(mk_zip_single([], [], 0, 0)), ctx0) {
+        (m is VfsMountInner) -> match vfs_mount_walk_recursive(m, 2, fs0, ctx0) {
+            (es, _) -> es.len == 0,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    enc_zip = mk_zip_single([101, 46, 122, 105, 112], [1, 2], 1, 0);
+    crc_zip = mk_zip_single([99, 46, 122, 105, 112], [1, 2], 0, 1);
+    txt_zip = mk_zip_single([116, 46, 116, 120, 116], [1, 2], 1, 0);
+    zip_walk_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(enc_zip), ctx0) {
+        (m is VfsMountInner) -> match vfs_mount_walk_recursive(m, 2, fs0, ctx0) {
+            (es, _) -> es.len == 1,
+            _ -> false,
+        },
+        _ -> false,
+    }
+        && match vfs_mount_open_slice(vfs_slice_from_bytes(crc_zip), ctx0) {
+            (m is VfsMountInner) -> is_w_err(vfs_mount_walk_recursive(m, 2, fs0, ctx0), #corruptChecksum),
+            _ -> false,
+        }
+        && match vfs_mount_open_slice(vfs_slice_from_bytes(txt_zip), ctx0) {
+            (m is VfsMountInner) -> match vfs_mount_walk_recursive(m, 2, fs0, ctx0) {
+                (es, _) -> es.len == 1,
+                _ -> false,
+            },
+            _ -> false,
+        };
+    outer_unsafe = mk_tar_file([117, 46, 116, 97, 114], mk_tar_file([46, 46, 47, 97], [1]));
+    root = [47, 114];
+    fs1 = vfs_host_fs_add_file(
+        vfs_host_fs_add_dir(vfs_host_fs_new(), [], [], root),
+        root,
+        [97],
+        [47, 114, 47, 97],
+        [1],
+    );
+    ctx_nofd = vfs_mount_ctx_new(
+        vfs_cache_policy_default(),
+        vfs_inflation_budget_default() with { max_open_fds = 0 },
+    );
+    fatal_ok = match vfs_mount_open_slice(vfs_slice_from_bytes(outer_unsafe), ctx0) {
+        (m is VfsMountInner) -> is_w_err(vfs_mount_walk_recursive(m, 2, fs0, ctx0), #unsafePath),
+        _ -> false,
+    }
+        && match vfs_mount_open_dir(fs1, root, ctx_nofd) {
+            (m is VfsMountInner) -> is_w_err(vfs_mount_walk_recursive(m, 2, fs1, ctx_nofd), #budgetExceeded),
+            _ -> false,
+        };
+    probe_ok && walk_tar_ok && empty_walk_ok && zip_walk_ok && fatal_ok
+}
+
+/// Covers the error/fallback branches of public helper functions in `tests_archives.zed`.
+test_vfs_archives_helper_fallbacks() -> bool {
+    ctx0 = vfs_mount_ctx_new(vfs_cache_policy_default(), vfs_inflation_budget_default());
+    ctx_cap0 = vfs_mount_ctx_new(
+        vfs_cache_policy_default(),
+        vfs_inflation_budget_default() with { max_entries_per_container = 0 },
+    );
+    root = [47, 114];
+    fs1 = vfs_host_fs_add_file(
+        vfs_host_fs_add_dir(vfs_host_fs_new(), [], [], root),
+        root,
+        [97],
+        [47, 114, 47, 97],
+        [1],
+    );
+    dm = vfs_mount_open_dir(fs1, root, ctx0);
+    dv = vfs_dir_view_open(fs1, root, 8);
+    mm = vfs_mem_archive_build(
+        1,
+        [VfsDecodedArchiveItem(path: [97], is_dir: false, data: [1])],
+        1,
+        ctx0.allowance,
+        ctx0.tracker,
+    );
+    vfs_arch_expect_inflate_ok(#decompressFailed, [], 0) == 0
+        && vfs_arch_expect_inflate_err(([], ctx0.allowance), #decompressFailed) == 0
+        && vfs_arch_expect_mount_entry(#corruptContainer, [97], fs1, ctx0, []) == 0
+        && vfs_arch_expect_mount_entry(dm, [122], fs1, ctx0, []) == 0
+        && vfs_arch_expect_mount_chain(#corruptContainer, [97], fs1, ctx0, []) == 0
+        && vfs_arch_expect_mount_chain(dm, [122], fs1, ctx0, []) == 0
+        && vfs_arch_expect_walk_len(#corruptContainer, fs1, ctx0, 0) == 0
+        && vfs_arch_expect_walk_len(dm, fs1, ctx_cap0, 0) == 0
+        && vfs_arch_expect_dir_err(dv) == 0
+        && vfs_arch_expect_pax_path(#corruptContainer, []) == 0
+        && vfs_arch_expect_z64(#corruptContainer, 0, 0, 0) == 0
+        && vfs_arch_expect_mem_len(#budgetExceeded, [97], 1) == 0
+        && vfs_arch_expect_mem_len(mm, [122], 1) == 0
+}

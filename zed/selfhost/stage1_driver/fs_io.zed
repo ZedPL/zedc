@@ -1,0 +1,500 @@
+//! Operating-system file I/O boundary for `zed/selfhost/stage1_driver/`: UTF-8 source reading via Zed's
+//! `port(Fs)` (`readFile`), iterative multi-module sibling `.zed` closure loading via C11 `<stdio.h>`
+//! (`fopen`/`fgetc`/`fclose`), and raw binary ELF64 `.o` emission via ISO C11/POSIX `libc` (`@foreign("c")`).
+//!
+//! Isolated impure boundary (`grants`: `fs, foreign(c)`). Every allocated C buffer, `FILE*`, and file
+//! descriptor is deterministically released on both success and failure paths.
+
+import stage1_driver.import_scan.{balance_bytes_chunks, scan_import_mods_fast};
+import stage1_driver.manifest_roots.{
+    fallback_import_candidates,
+    mod_name_to_rel_path,
+    parse_manifest_dep_roots,
+    path_is_c_safe,
+    reverse_join_mod_segs,
+    selfhost_import_candidates,
+    split_mod_pkg_prefix,
+};
+import stage1_driver.mod_topo.{join_dir_rel, split_path_dir_stem};
+import stage1_driver.types.{CompileErr};
+
+/// Allocates [n] raw bytes via ISO C11 `malloc`.
+@foreign("c", "malloc")
+c_malloc: (n: i64) -> i64 | #lost;
+
+/// Releases a C heap pointer [p] allocated by [c_malloc].
+@foreign("c", "free")
+c_free: (p: i64) -> () | #lost;
+
+/// Fills [n] bytes at [dst] with byte [val] via ISO C11 `memset`.
+@foreign("c", "memset")
+c_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+/// Creates or truncates a POSIX file at C string [path] with octal [mode].
+@foreign("c", "creat")
+c_creat: (path: i64, mode: i32) -> i32 | #lost;
+
+/// Writes [count] bytes from [buf] to POSIX file descriptor [fd].
+@foreign("c", "write")
+c_write: (fd: i32, buf: i64, count: i64) -> i64 | #lost;
+
+/// Closes POSIX file descriptor [fd].
+@foreign("c", "close")
+c_close: (fd: i32) -> i32 | #lost;
+
+/// Opens a C `FILE*` stream for C string [path] with mode [mode].
+@foreign("c", "fopen")
+c_fopen: (path: i64, mode: i64) -> i64 | #lost;
+
+/// Reads the next unsigned byte (or `-1` on EOF) from C `FILE*` [fp].
+@foreign("c", "fgetc")
+c_fgetc: (fp: i64) -> i32 | #lost;
+
+/// Closes a C `FILE*` stream [fp].
+@foreign("c", "fclose")
+c_fclose: (fp: i64) -> i32 | #lost;
+
+/// Signed 64-bit upper bound (`2^63 - 1`), kept scalar to preserve singleton narrowing.
+local I64_MAX = 9223372036854775807;
+
+/// Negated signed 64-bit bound (`-I64_MAX`), kept scalar to preserve singleton narrowing.
+local I64_NEG_MAX = -9223372036854775807;
+
+/// Unsigned byte upper bound (`0xFF`), kept scalar to preserve `int[0..=255]` narrowing.
+local U8_MAX = 255;
+
+/// C-stdio read chunk size, POSIX `0644` mode, and `16 MiB` binary read ceiling.
+local FS_IO_CFG = { #readChunk -> 128, #mode0644 -> 420, #maxBinRead -> 16777216 };
+
+/// Reads a UTF-8 `.zed` source file at [path] using Zed's capability-gated `port(Fs)` (`readFile`).
+///
+/// ## Params
+/// - [path]: Filesystem path to read.
+///
+/// ## Returns
+/// UTF-8 file contents, or `#ioErr(reason)` fail-closed.
+read_source_file(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = match readFile(path) {
+    #notFound -> #ioErr("file not found: " ++ path),
+    #permissionDenied -> #ioErr("permission denied reading: " ++ path),
+    #invalidUtf8 -> #ioErr("invalid UTF-8 in source file: " ++ path),
+    #ioError -> #ioErr("I/O error reading: " ++ path),
+    #timeout -> #ioErr("timed out reading: " ++ path),
+    text -> text,
+};
+
+/// Loaded multi-module source closure from disk ready for pure `mod_graph` compilation.
+///
+/// ## Fields
+/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
+/// - [entry_name]: Dotted module name of the requested entry file.
+struct DiskWorkspace { sources: Map(Utf8String, Utf8String), entry_name: Utf8String }
+
+/// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
+local clamp_i64(x: int) -> i64 = if x >= I64_NEG_MAX && x <= I64_MAX then x else 0;
+
+/// Allocates a NUL-terminated C string copy of [path] in heap memory (`0` on allocation failure).
+local alloc_c_string(path: Utf8String) -> i64 {
+    blen = path.byte_len;
+    sz = clamp_i64(blen + 1);
+    if sz <= 0 { 0 } else {
+        ptr = c_malloc(sz) else #lost -> @sentinel 0;
+        if ptr <= 0 { 0 } else if ptr > I64_MAX - blen {
+            _ = c_free(ptr) else #lost -> @sentinel (());
+            0
+        } else {
+            st = loop i {
+                initial .ok = true;
+                while i < blen && ok;
+                b = path.byte_at(i);
+                dst = clamp_i64(ptr + i);
+                r = c_memset(dst, b, 1) else #lost -> @sentinel 0;
+                if r == 0 {
+                    ok' = false;
+                };
+            };
+            if !st.ok {
+                _ = c_free(ptr) else #lost -> @sentinel (());
+                0
+            } else {
+                nul_dst = clamp_i64(ptr + blen);
+                _ = c_memset(nul_dst, 0, 1) else #lost -> @sentinel 0;
+                ptr
+            }
+        }
+    }
+}
+
+/// Allocates a contiguous C byte buffer initialized from [bytes] (`0` on allocation failure).
+local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
+    n = bytes.len;
+    sz = clamp_i64(if n > 0 then n else 1);
+    if sz <= 0 { 0 } else {
+        ptr = c_malloc(sz) else #lost -> @sentinel 0;
+        if ptr <= 0 { 0 } else if ptr > I64_MAX - n {
+            _ = c_free(ptr) else #lost -> @sentinel (());
+            0
+        } else {
+            st = loop i {
+                initial .ok = true;
+                while i < n && ok;
+                b = bytes[i];
+                dst = clamp_i64(ptr + i);
+                r = c_memset(dst, b, 1) else #lost -> @sentinel 0;
+                if r == 0 {
+                    ok' = false;
+                };
+            };
+            if !st.ok {
+                _ = c_free(ptr) else #lost -> @sentinel (());
+                0
+            } else { ptr }
+        }
+    }
+}
+
+/// Opens [path] via C11 `fopen(path, "rb")`, returning a `FILE*` handle or `0` on failure.
+local fopen_rb_c(path: Utf8String) -> i64 = if !path_is_c_safe(path) { 0 } else {
+    pbuf = alloc_c_string(path);
+    if pbuf == 0 { 0 } else {
+        mbuf = alloc_c_string("rb");
+        if mbuf == 0 {
+            _ = c_free(pbuf) else #lost -> @sentinel (());
+            0
+        } else {
+            fp = c_fopen(pbuf, mbuf) else #lost -> @sentinel 0;
+            _ = c_free(mbuf) else #lost -> @sentinel (());
+            _ = c_free(pbuf) else #lost -> @sentinel (());
+            fp
+        }
+    }
+};
+
+/// Returns `true` iff file [path] exists via C11 `fopen("rb")` probe (loop-safe, zero linear port tokens).
+local file_exists_c(path: Utf8String) -> bool {
+    fp = fopen_rb_c(path);
+    if fp == 0 { false } else {
+        _ = c_fclose(fp) else #lost -> @sentinel -1;
+        true
+    }
+}
+
+/// Walks ancestor directories of [start_dir] looking for `zed.manifest` to locate the workspace root and
+/// compute the dotted module name (e.g. `stage1_driver.main`) relative to it.
+local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (Utf8String, Utf8String) {
+    st = loop {
+        initial .cur_dir = start_dir;
+        initial .rev_segs: [Utf8String] = [stem];
+        initial .found = false;
+        initial done = false;
+        while !done && !found;
+        manifest = join_dir_rel(cur_dir, "zed.manifest");
+        (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
+        parent_selfhost = leaf_dir != ""
+            && par_dir != cur_dir
+            && file_exists_c(join_dir_rel(par_dir, "zed.manifest"))
+            && file_exists_c(join_dir_rel(par_dir, "span/types.zed"));
+        if file_exists_c(manifest) && !parent_selfhost {
+            found' = true;
+        } else if cur_dir == "" || cur_dir == "/" {
+            done' = true;
+        } else {
+            if leaf_dir == "" || par_dir == cur_dir {
+                done' = true;
+            } else {
+                cur_dir' = par_dir;
+                rev_segs' = rev_segs.push(leaf_dir);
+            };
+        };
+    };
+    if !st.found then (start_dir, stem) else (st.cur_dir, reverse_join_mod_segs(st.rev_segs))
+}
+
+/// Reads a UTF-8 `.zed` file via C11 `fopen`/`fgetc` fallback when `port(Fs)` returns `#permissionDenied`.
+local read_file_c_stdio_fallback(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
+    fp = fopen_rb_c(path);
+    if fp == 0 { #ioErr("file not found: " ++ path) } else {
+        // Accumulate into small 128-byte chunks then balance-join in O(N log N) (never O(N^2)!).
+        chunks = loop {
+            initial .out: [Bytes] = [];
+            initial .cur = Bytes();
+            initial done = false;
+            while !done;
+            ch = c_fgetc(fp) else #lost -> @sentinel -1;
+            if ch >= 0 && ch <= U8_MAX {
+                c2 = cur ++ Bytes(ch);
+                if c2.len >= FS_IO_CFG[#readChunk] {
+                    out' = out.push(c2);
+                    cur' = Bytes();
+                } else {
+                    cur' = c2;
+                };
+            } else {
+                if cur.len > 0 {
+                    out' = out.push(cur);
+                };
+                done' = true;
+            };
+        }.out;
+        _ = c_fclose(fp) else #lost -> @sentinel -1;
+        raw = balance_bytes_chunks(chunks);
+        match str_from_bytes(raw) { #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path), s -> s }
+    }
+}
+
+/// Reads a UTF-8 `.zed` file at [path] via C11 stdio (loop-safe for ZIR port-state linearity).
+local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) = read_file_c_stdio_fallback(
+    path,
+);
+
+/// Walks ancestors of [start_dir] finding the first directory where `dir/<rel_dir>/<probe>` exists.
+local find_ancestor_root_by_probe(
+    start_dir: Utf8String,
+    rel_dirs: [Utf8String],
+    probe: Utf8String,
+) -> Utf8String = loop {
+    initial .cur_dir = start_dir;
+    initial .found = "";
+    initial done = false;
+    while !done && found == "";
+    hit = loop k {
+        initial .h = "";
+        while k < rel_dirs.len && h == "";
+        rd = rel_dirs[k];
+        cand = if rd == "" then cur_dir else join_dir_rel(cur_dir, rd);
+        if file_exists_c(join_dir_rel(cand, probe)) {
+            h' = cand;
+        };
+    }.h;
+    if hit != "" {
+        found' = hit;
+    } else if cur_dir == "" || cur_dir == "/" {
+        done' = true;
+    } else {
+        (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
+        if leaf_dir == "" || par_dir == cur_dir {
+            done' = true;
+        } else {
+            cur_dir' = par_dir;
+        };
+    };
+}.found;
+
+/// Returns the first existing filesystem path in [cands], or `""` if none exists.
+local first_existing_path(cands: [Utf8String]) -> Utf8String = loop k {
+    initial .found = "";
+    while k < cands.len && found == "";
+    if file_exists_c(cands[k]) {
+        found' = cands[k];
+    };
+}.found;
+
+/// Resolves an imported canonical module [mod_name] / [rel_path] against manifest [dep_roots], sibling
+/// [libzed_root], [base_dir], and ancestor [selfhost_root].
+local resolve_import_disk_path(
+    cur_dir: Utf8String,
+    base_dir: Utf8String,
+    dep_roots: Map(Utf8String, Utf8String),
+    libzed_root: Utf8String,
+    selfhost_root: Utf8String,
+    mod_name: Utf8String,
+    rel_path: Utf8String,
+) -> Utf8String {
+    (pkg, pkg_rel) = split_mod_pkg_prefix(mod_name);
+    if dep_roots.contains(pkg) {
+        root = dep_roots.get(pkg);
+        p1 = join_dir_rel(root, pkg_rel);
+        if file_exists_c(p1) { p1 } else {
+            p2 = join_dir_rel(root, rel_path);
+            if file_exists_c(p2) then p2 else p1
+        }
+    } else if pkg == "libzed" && libzed_root != "" { join_dir_rel(libzed_root, pkg_rel) } else {
+        local_p = if cur_dir != "" && cur_dir != base_dir {
+            cp = join_dir_rel(cur_dir, rel_path);
+            if file_exists_c(cp) then cp else ""
+        } else { "" };
+        if local_p != "" { local_p } else {
+            hit = first_existing_path(fallback_import_candidates(base_dir, mod_name, rel_path));
+            if hit != "" { hit } else {
+                sh_hit = first_existing_path(selfhost_import_candidates(selfhost_root, mod_name, rel_path));
+                if sh_hit != "" then sh_hit else join_dir_rel(base_dir, rel_path)
+            }
+        }
+    }
+}
+
+/// Enqueues unvisited imported modules scanned in `O(N)` from [text] onto `(q_mods, q_paths)`.
+local enqueue_parsed_imports(
+    mname: Utf8String,
+    cur_dir: Utf8String,
+    text: Utf8String,
+    base_dir: Utf8String,
+    dep_roots: Map(Utf8String, Utf8String),
+    libzed_root: Utf8String,
+    selfhost_root: Utf8String,
+    srcs: Map(Utf8String, Utf8String),
+    q_mods: [Utf8String],
+    q_paths: [Utf8String],
+) -> ([Utf8String], [Utf8String], CompileErr | #none) {
+    deps = scan_import_mods_fast(mname, text);
+    enq = loop k {
+        initial .qm = q_mods;
+        initial .qp = q_paths;
+        while k < deps.len;
+        dep = deps[k];
+        if !srcs.contains(dep) {
+            resolved = resolve_import_disk_path(
+                cur_dir,
+                base_dir,
+                dep_roots,
+                libzed_root,
+                selfhost_root,
+                dep,
+                mod_name_to_rel_path(dep),
+            );
+            qm' = qm.push(dep);
+            qp' = qp.push(resolved);
+        };
+    };
+    (enq.qm, enq.qp, #none)
+}
+
+/// Reads [entry_path] and iteratively loads all transitively imported `.zed` files across the workspace root,
+/// `zed.manifest` `[dependencies]` roots, and sibling `libzed/zed.manifest` in `O(V + E)` hermetically.
+load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8String) | CompileErr {
+    (raw_dir, raw_stem) = split_path_dir_stem(entry_path);
+    (base_dir, entry_mod) = find_workspace_root_and_mod(raw_dir, raw_stem);
+    manifest_path = join_dir_rel(base_dir, "zed.manifest");
+    dep_roots = if file_exists_c(manifest_path) {
+        match read_file_c_utf8(manifest_path) {
+            #ioErr(_) -> Map(),
+            mtext -> parse_manifest_dep_roots(base_dir, mtext),
+        }
+    } else { Map() };
+    libzed_key = "libzed";
+    libzed_root = if dep_roots.contains(libzed_key) { dep_roots.get(libzed_key) } else {
+        find_ancestor_root_by_probe(base_dir, ["libzed"], "zed.manifest")
+    };
+    selfhost_root = find_ancestor_root_by_probe(base_dir, ["", "selfhost", "zed/selfhost"], "span/types.zed");
+    st = loop {
+        initial .q_mods: [Utf8String] = [entry_mod];
+        initial .q_paths: [Utf8String] = [entry_path];
+        initial .head = 0;
+        initial .srcs: Map(Utf8String, Utf8String) = Map();
+        initial .io_err: Utf8String = "";
+        initial .cmp_err: CompileErr | #none = #none;
+        while head < q_mods.len && io_err == "" && match cmp_err { #none -> true, _ -> false };
+        mname = q_mods[head];
+        fpath = if head >= 0 && head < q_paths.len { q_paths[head] } else { "" };
+        head' = head + 1;
+        step = if srcs.contains(mname) { (q_mods, q_paths, srcs, io_err, cmp_err) } else {
+            match read_file_c_utf8(fpath) {
+                #ioErr(msg) -> (q_mods, q_paths, srcs, msg, cmp_err),
+                text -> {
+                    srcs2 = srcs.set(mname, text);
+                    (fdir, _fstem) = split_path_dir_stem(fpath);
+                    (qm2, qp2, ce2) = enqueue_parsed_imports(
+                        mname,
+                        fdir,
+                        text,
+                        base_dir,
+                        dep_roots,
+                        libzed_root,
+                        selfhost_root,
+                        srcs2,
+                        q_mods,
+                        q_paths,
+                    );
+                    (qm2, qp2, srcs2, io_err, ce2)
+                },
+            }
+        };
+        (q_mods', q_paths', srcs', io_err', cmp_err') = step;
+    };
+    if st.io_err != "" { #ioErr(st.io_err) } else {
+        match st.cmp_err { #none -> DiskWorkspace(sources: st.srcs, entry_name: entry_mod), e -> e }
+    }
+}
+
+/// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
+local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = if buf_ptr <= 0 || buf_ptr > I64_MAX - len {
+    false
+} else {
+    loop {
+        initial off = 0;
+        initial .ok = true;
+        while off < len && ok;
+        src = clamp_i64(buf_ptr + off);
+        rem = clamp_i64(len - off);
+        nw = c_write(fd, src, rem) else #lost -> @sentinel -1;
+        if nw <= 0 {
+            ok' = false;
+        } else {
+            off' = off + nw;
+        };
+    }.ok
+};
+
+/// Writes raw binary bytes [bytes] (such as an ELF64 `.o` file) to [path] with mode `0644`.
+///
+/// Allocates both path and data buffers before invoking `creat` so memory failure never truncates [path].
+///
+/// ## Params
+/// - [path]: Destination filesystem path.
+/// - [bytes]: Raw byte payload (`0..=255`).
+///
+/// ## Returns
+/// `#ok` on full durable write and clean `close`, or `#ioErr(reason)` fail-closed.
+write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8String) {
+    if !path_is_c_safe(path) { #ioErr("invalid output path") } else {
+        pbuf = alloc_c_string(path);
+        if pbuf == 0 { #ioErr("failed to allocate output path buffer") } else {
+            dbuf = alloc_c_bytes(bytes);
+            if dbuf == 0 {
+                _ = c_free(pbuf) else #lost -> @sentinel (());
+                #ioErr("failed to allocate output data buffer")
+            } else {
+                fd = c_creat(pbuf, FS_IO_CFG[#mode0644]) else #lost -> @sentinel -1;
+                _ = c_free(pbuf) else #lost -> @sentinel (());
+                if fd < 0 {
+                    _ = c_free(dbuf) else #lost -> @sentinel (());
+                    #ioErr("failed to create output file: " ++ path)
+                } else {
+                    wrote = write_all_fd(fd, dbuf, bytes.len);
+                    _ = c_free(dbuf) else #lost -> @sentinel (());
+                    closed = c_close(fd) else #lost -> @sentinel -1;
+                    if wrote && closed == 0 { #ok } else { #ioErr("failed writing output file: " ++ path) }
+                }
+            }
+        }
+    }
+}
+
+/// Reads raw binary bytes from [path] (up to 16 MiB) using C11 `fopen("rb")` / `fgetc` / `fclose`.
+///
+/// ## Params
+/// - [path]: Filesystem path of the binary to inspect.
+///
+/// ## Returns
+/// Raw byte array (`[int[0..=255]]`), or `#ioErr(reason)` fail-closed.
+read_binary_file(path: Utf8String) -> [int[0..=255]] | #ioErr(Utf8String) {
+    fp = fopen_rb_c(path);
+    if fp == 0 { #ioErr("cannot open binary file: " ++ path) } else {
+        st = loop {
+            initial .out: [int[0..=255]] = [];
+            initial done = false;
+            initial .too_big = false;
+            while !done && !too_big;
+            ch = c_fgetc(fp) else #lost -> @sentinel -1;
+            if ch < 0 {
+                done' = true;
+            } else if out.len >= FS_IO_CFG[#maxBinRead] {
+                too_big' = true;
+            } else {
+                b: int[0..=255] = if ch <= U8_MAX then ch else 0;
+                out' = out.push(b);
+            };
+        };
+        _ = c_fclose(fp) else #lost -> @sentinel -1;
+        if st.too_big then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else st.out
+    }
+}

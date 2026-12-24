@@ -1,0 +1,372 @@
+//! Static Perceus partial-evaluation lowering (`UMP-1B`) for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Mirrors `zed/backend/x64_full/ump_elide.zed` and `zed/backend/arm64_full/ump_elide.zed` for core
+//! WebAssembly (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §4.3):
+//! - `Unique` drop -> `local.get $ptr; call $zed_rt_drop_unique` (`0` load, `0` eq/eqz, `0` branch).
+//! - `KnownShared` drop -> non-branching `i64.load; i64.const 1; i64.sub; i64.store` (`0` branch, `0` free).
+//! - `elide_cow_check` -> elides `i64.load; i64.const 1; i64.ne; if ... call $zed_rt_cow_clone; end`.
+//! - `unconditional_reuse` -> direct `local.get $src; local.set $dst` (or 0 bytes if `$src == $dst`).
+//! - `unconditional_dismantle` -> bare `local.get $agg; i64.load $field_off; local.set $dst` (`0` `inc_rc`).
+//! - Strictly gated by `!in_crypto` (`@cryptosafe` functions emit zero elisions) with optional
+//!   `ZED_RT_ASSERT_UNIQUE` poison hook (`call $zed_rt_assert_unique`).
+
+import consts.{WASM_OP, WASM_VAL};
+import leb128.{get_byte, push_sleb_unchecked, push_uleb_unchecked};
+
+// --- 1. Imported Function Indices & Opcode Constants ---
+
+/// Imported Wasm function indices for `env.zed_rt_*` Perceus helpers (`0..=5`).
+WASM_UMP_FN = {
+    #dropUnique <-> 0,
+    #dropDynamic <-> 1,
+    #cowClone <-> 2,
+    #incRc <-> 3,
+    #alloc <-> 4,
+    #assertUnique <-> 5,
+};
+
+/// Bare `#atom` drop cardinality discriminant (`dynamic`, certified `unique`, or `knownShared`).
+type UmpDropKind = #dynamic | #shared | #unique;
+
+/// Cross-backend compatibility alias for `#dynamic` drop lowering.
+UMP_DROP_DYNAMIC = #dynamic;
+
+/// Cross-backend compatibility alias for `#unique` drop lowering.
+UMP_DROP_UNIQUE = #unique;
+
+/// Cross-backend compatibility alias for `#shared` drop lowering.
+UMP_DROP_SHARED = #shared;
+
+/// UMP Perceus header layout, reference-count sentinel, and drop-mask constants.
+UMP_CFG = {
+    #memAlignI64 -> 3,
+    #rcHeaderOff -> 0,
+    #rcStepOne -> 1,
+    #rcUniqueOne -> 1,
+    #maxDropMaskSlots -> 62,
+};
+
+// --- 2. Certified Plan & Lowering Output Structures ---
+
+/// Per-node certified Perceus elision flags mirroring `zed_zir::NodeElisionPlan`.
+struct UmpNodeElision {
+    elide_cow_check: bool,
+    unconditional_reuse: bool,
+    unconditional_dismantle: bool,
+    unique_pre_drop_mask: int,
+    unique_post_drop_mask: int,
+    shared_pre_drop_mask: int,
+    shared_post_drop_mask: int,
+}
+
+/// Per-region certified entry/exit `Drop` elision bitmasks mirroring `zed_zir::RegionElisionPlan`.
+struct UmpRegionElision {
+    unique_entry_drop_mask: int,
+    shared_entry_drop_mask: int,
+    unique_exit_drop_mask: int,
+    shared_exit_drop_mask: int,
+}
+
+/// Emitted Wasm bytecode buffer and static elision telemetry.
+struct UmpWasmOut {
+    buf: [int],
+    cmp_rc_count: int,
+    branch_count: int,
+    unique_elisions: int,
+    shared_elisions: int,
+    cow_elisions: int,
+    reuse_elisions: int,
+    dismantle_elisions: int,
+    assert_unique_calls: int,
+}
+
+// --- 3. Constructors & Bytecode Helpers ---
+
+/// Creates an empty [UmpWasmOut] buffer with zero telemetry counters.
+ump_wasm_empty() -> UmpWasmOut = UmpWasmOut(
+    buf: [],
+    cmp_rc_count: 0,
+    branch_count: 0,
+    unique_elisions: 0,
+    shared_elisions: 0,
+    cow_elisions: 0,
+    reuse_elisions: 0,
+    dismantle_elisions: 0,
+    assert_unique_calls: 0,
+);
+
+/// Creates a conservative all-dynamic [UmpNodeElision] (zero elisions enabled).
+ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
+    elide_cow_check: false,
+    unconditional_reuse: false,
+    unconditional_dismantle: false,
+    unique_pre_drop_mask: 0,
+    unique_post_drop_mask: 0,
+    shared_pre_drop_mask: 0,
+    shared_post_drop_mask: 0,
+);
+
+/// Returns `true` iff bit [idx] is set in [mask] (`0 <= idx < 62`).
+local mask_has_bit(mask: int, idx: int[0..]) -> bool = idx < UMP_CFG[#maxDropMaskSlots]
+    && bitAnd(mask, shl(1, idx)) != 0;
+
+/// Classifies drop slot [idx], failing closed to [#dynamic] when [in_crypto] is `true`.
+local classify_drop_kind(
+    unique_mask: int,
+    shared_mask: int,
+    idx: int[0..],
+    in_crypto: bool,
+) -> UmpDropKind = if in_crypto { #dynamic } else if mask_has_bit(unique_mask, idx) {
+    #unique
+} else if mask_has_bit(shared_mask, idx) { #shared } else { #dynamic };
+
+/// Emits `op uleb(imm)` into [buf].
+local push_op_u(buf: [int], op: int, imm: int) -> [int] = push_uleb_unchecked(buf.push(op), imm);
+
+/// Emits `i64.load align=3 offset=off` or `i64.store align=3 offset=off` into [buf].
+local push_mem_i64(buf: [int], op: int, off: int) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(buf.push(op), UMP_CFG[#memAlignI64]),
+    off,
+);
+
+/// Emits `i64.const val` into [buf].
+local push_i64_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i64Const]), val);
+
+/// Emits `i32.const val` into [buf].
+local push_i32_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i32Const]), val);
+
+/// Emits optional `ZED_RT_ASSERT_UNIQUE` poison hook (`local.get $ptr; call $zed_rt_assert_unique`).
+emit_wasm_assert_unique(o: UmpWasmOut, ptr_loc: int, poison_assert: bool) -> UmpWasmOut = if !poison_assert {
+    o
+} else {
+    b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#assertUnique]);
+    o with { buf = b1, assert_unique_calls = o.assert_unique_calls + 1 }
+};
+
+// --- 4. Per-Operation Static Perceus Lowering (WebAssembly) ---
+
+/// Lowers `RcOp::Drop` on [ptr_loc] under [drop_kind] using scratch `i64` local [tmp_rc_loc], strictly
+/// forcing full `#dynamic` lowering when [in_crypto] is `true`.
+emit_wasm_drop(
+    o: UmpWasmOut,
+    ptr_loc: int,
+    tmp_rc_loc: int,
+    drop_kind: UmpDropKind,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut {
+    eff = if in_crypto then #dynamic else drop_kind;
+    match eff {
+        #unique -> {
+            o0 = emit_wasm_assert_unique(o, ptr_loc, poison_assert);
+            b1 = push_op_u(
+                push_op_u(o0.buf, WASM_OP[#localGet], ptr_loc),
+                WASM_OP[#call],
+                WASM_UMP_FN[#dropUnique],
+            );
+            o0 with { buf = b1, unique_elisions = o0.unique_elisions + 1 }
+        },
+        #shared -> {
+            b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#localGet], ptr_loc);
+            b2 = push_i64_const(
+                push_mem_i64(b1, WASM_OP[#i64Load], UMP_CFG[#rcHeaderOff]),
+                UMP_CFG[#rcStepOne],
+            );
+            b3 = push_mem_i64(b2.push(WASM_OP[#i64Sub]), WASM_OP[#i64Store], UMP_CFG[#rcHeaderOff]);
+            o with { buf = b3, shared_elisions = o.shared_elisions + 1 }
+        },
+        #dynamic -> {
+            b1 = push_op_u(push_op_u(o.buf, WASM_OP[#localGet], ptr_loc), WASM_OP[#localGet], ptr_loc);
+            b2 = push_i64_const(
+                push_mem_i64(b1, WASM_OP[#i64Load], UMP_CFG[#rcHeaderOff]),
+                UMP_CFG[#rcStepOne],
+            );
+            b3 = push_op_u(b2.push(WASM_OP[#i64Sub]), WASM_OP[#localTee], tmp_rc_loc);
+            b4 = push_mem_i64(b3, WASM_OP[#i64Store], UMP_CFG[#rcHeaderOff]);
+            b5 = push_op_u(b4, WASM_OP[#localGet], tmp_rc_loc)
+                .push(WASM_OP[#i64Eqz])
+                .push(WASM_OP[#if])
+                .push(WASM_VAL[#blockVoid]);
+            b6 = push_op_u(
+                push_op_u(b5, WASM_OP[#localGet], ptr_loc),
+                WASM_OP[#call],
+                WASM_UMP_FN[#dropDynamic],
+            );
+            o with {
+                buf = b6.push(WASM_OP[#end]),
+                cmp_rc_count = o.cmp_rc_count + 1,
+                branch_count = o.branch_count + 1,
+            }
+        },
+    }
+}
+
+/// Lowers a Wasm CoW uniqueness guard on [ptr_loc], eliding `i64.load; i64.const 1; i64.ne; if ...` when
+/// certified and `!in_crypto`.
+emit_wasm_cow_guard(
+    o: UmpWasmOut,
+    ptr_loc: int,
+    plan: UmpNodeElision,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut = if !in_crypto && plan.elide_cow_check {
+    o0 = emit_wasm_assert_unique(o, ptr_loc, poison_assert);
+    o0 with { cow_elisions = o0.cow_elisions + 1 }
+} else {
+    b1 = push_mem_i64(
+        push_op_u(o.buf, WASM_OP[#localGet], ptr_loc),
+        WASM_OP[#i64Load],
+        UMP_CFG[#rcHeaderOff],
+    );
+    b2 = push_i64_const(b1, UMP_CFG[#rcUniqueOne])
+        .push(WASM_OP[#i64Ne])
+        .push(WASM_OP[#if])
+        .push(WASM_VAL[#blockVoid]);
+    b3 = push_op_u(push_op_u(b2, WASM_OP[#localGet], ptr_loc), WASM_OP[#call], WASM_UMP_FN[#cowClone]);
+    b4 = push_op_u(b3, WASM_OP[#localSet], ptr_loc).push(WASM_OP[#end]);
+    o with { buf = b4, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
+};
+
+/// Lowers `RcOp::TryReuse` from [src_loc] into [dst_loc] in Wasm.
+emit_wasm_try_reuse(
+    o: UmpWasmOut,
+    dst_loc: int,
+    src_loc: int,
+    alloc_bytes: int,
+    plan: UmpNodeElision,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut = if !in_crypto && plan.unconditional_reuse {
+    o0 = emit_wasm_assert_unique(o, src_loc, poison_assert);
+    b1 = if dst_loc == src_loc { o0.buf } else {
+        push_op_u(push_op_u(o0.buf, WASM_OP[#localGet], src_loc), WASM_OP[#localSet], dst_loc)
+    };
+    o0 with { buf = b1, reuse_elisions = o0.reuse_elisions + 1 }
+} else {
+    b1 = push_mem_i64(
+        push_op_u(o.buf, WASM_OP[#localGet], src_loc),
+        WASM_OP[#i64Load],
+        UMP_CFG[#rcHeaderOff],
+    );
+    b2 = push_i64_const(b1, UMP_CFG[#rcUniqueOne])
+        .push(WASM_OP[#i64Eq])
+        .push(WASM_OP[#if])
+        .push(WASM_VAL[#i32]);
+    b3 = push_op_u(b2, WASM_OP[#localGet], src_loc).push(WASM_OP[#else]);
+    b4 = push_op_u(push_op_u(b3, WASM_OP[#localGet], src_loc), WASM_OP[#call], WASM_UMP_FN[#dropDynamic]);
+    b5 = push_op_u(push_i32_const(b4, alloc_bytes), WASM_OP[#call], WASM_UMP_FN[#alloc]).push(WASM_OP[#end]);
+    b6 = push_op_u(b5, WASM_OP[#localSet], dst_loc);
+    o with { buf = b6, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
+};
+
+/// Lowers `RcOp::DismantleTake` loading field at [field_off] from [agg_loc] into [dst_loc] in Wasm.
+emit_wasm_dismantle_take(
+    o: UmpWasmOut,
+    dst_loc: int,
+    agg_loc: int,
+    field_off: int,
+    plan: UmpNodeElision,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut = if !in_crypto && plan.unconditional_dismantle {
+    o0 = emit_wasm_assert_unique(o, agg_loc, poison_assert);
+    b1 = push_op_u(
+        push_mem_i64(push_op_u(o0.buf, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], field_off),
+        WASM_OP[#localSet],
+        dst_loc,
+    );
+    o0 with { buf = b1, dismantle_elisions = o0.dismantle_elisions + 1 }
+} else {
+    b1 = push_op_u(
+        push_mem_i64(push_op_u(o.buf, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], field_off),
+        WASM_OP[#localSet],
+        dst_loc,
+    );
+    b2 = push_mem_i64(push_op_u(b1, WASM_OP[#localGet], agg_loc), WASM_OP[#i64Load], UMP_CFG[#rcHeaderOff]);
+    b3 = push_i64_const(b2, UMP_CFG[#rcUniqueOne])
+        .push(WASM_OP[#i64Ne])
+        .push(WASM_OP[#if])
+        .push(WASM_VAL[#blockVoid]);
+    b4 = push_op_u(push_op_u(b3, WASM_OP[#localGet], dst_loc), WASM_OP[#call], WASM_UMP_FN[#incRc]).push(
+        WASM_OP[#end],
+    );
+    o with { buf = b4, cmp_rc_count = o.cmp_rc_count + 1, branch_count = o.branch_count + 1 }
+};
+
+// --- 5. Batch Node & Region Drop Lowering (`O(k)` Linear) ---
+
+/// Lowers a list of drop local indices [locs] in `O(locs.len)`.
+local lower_wasm_drop_list(
+    o: UmpWasmOut,
+    locs: [int],
+    tmp_rc_loc: int,
+    unique_mask: int,
+    shared_mask: int,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut = loop k {
+    initial .cur = o;
+    while k < locs.len;
+    kind = classify_drop_kind(unique_mask, shared_mask, k, in_crypto);
+    cur' = emit_wasm_drop(cur, get_byte(locs, k, 0), tmp_rc_loc, kind, in_crypto, poison_assert);
+}.cur;
+
+/// Lowers all certified pre-op and post-op `RcOp::Drop` instructions for one ZIR node in Wasm.
+lower_wasm_node_drops(
+    o: UmpWasmOut,
+    pre_locs: [int],
+    post_locs: [int],
+    tmp_rc_loc: int,
+    plan: UmpNodeElision,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut {
+    o1 = lower_wasm_drop_list(
+        o,
+        pre_locs,
+        tmp_rc_loc,
+        plan.unique_pre_drop_mask,
+        plan.shared_pre_drop_mask,
+        in_crypto,
+        poison_assert,
+    );
+    lower_wasm_drop_list(
+        o1,
+        post_locs,
+        tmp_rc_loc,
+        plan.unique_post_drop_mask,
+        plan.shared_post_drop_mask,
+        in_crypto,
+        poison_assert,
+    )
+}
+
+/// Lowers all certified entry and exit `RcOp::Drop` instructions for one ZIR region in Wasm.
+lower_wasm_region_drops(
+    o: UmpWasmOut,
+    entry_locs: [int],
+    exit_locs: [int],
+    tmp_rc_loc: int,
+    plan: UmpRegionElision,
+    in_crypto: bool,
+    poison_assert: bool,
+) -> UmpWasmOut {
+    o1 = lower_wasm_drop_list(
+        o,
+        entry_locs,
+        tmp_rc_loc,
+        plan.unique_entry_drop_mask,
+        plan.shared_entry_drop_mask,
+        in_crypto,
+        poison_assert,
+    );
+    lower_wasm_drop_list(
+        o1,
+        exit_locs,
+        tmp_rc_loc,
+        plan.unique_exit_drop_mask,
+        plan.shared_exit_drop_mask,
+        in_crypto,
+        poison_assert,
+    )
+}

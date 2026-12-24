@@ -1,0 +1,491 @@
+//! Deterministic parallel execution configuration, compile-job resolution, work-shard partitioning, and
+//! order-invariant shard merging (`zed/selfhost/ds/par_exec/config.zed`).
+//!
+//! Mirrors `crates/zed-ds/src/par.rs` in pure `SyntaxMode::DotAssign` (`PortCaps = []`). Guarantees exact
+//! `jobs=1 == jobs=N` order invariance across contiguous and greedy Longest-Processing-Time (LPT) shard plans
+//! and propagates the lowest-index error deterministically regardless of worker completion order.
+//!
+//! Mirrors: crates/zed-ds/src/par.rs
+
+import ds.id.{
+    fill_bools,
+    fill_ints,
+    fill_strs,
+    get_bool,
+    get_int,
+    get_pair,
+    get_str,
+    set_bool,
+    set_int,
+    set_str,
+};
+
+/// Primary environment variable name overriding compiler worker parallelism.
+ENV_COMPILE_JOBS = "ZED_COMPILE_JOBS";
+
+/// Legacy environment variable alias overriding compiler/codegen worker thread count.
+ENV_CODEGEN_THREADS = "ZED_CODEGEN_THREADS";
+
+/// Clamping, chunking, and ASCII decimal parsing constants.
+local PAR_K = {
+    #max_jobs -> 256,
+    #default_min_chunk -> 2,
+    #dec_base -> 10,
+    #ascii_space -> 32,
+    #ascii_tab -> 9,
+    #ascii_lf -> 10,
+    #ascii_cr -> 13,
+    #ascii_zero -> 48,
+    #ascii_nine -> 57,
+};
+
+/// Parallel execution budget and ordering policy mirroring `crates/zed-ds/src/par.rs`.
+///
+/// ## Fields
+/// - [jobs]: Requested worker count (`>= 1`, clamped to `[1, 256]`).
+/// - [min_chunk]: Minimum work items per worker shard before spawning additional workers (`>= 1`).
+/// - [deterministic_order]: When `true`, shard outputs are reassembled in exact `0..n` input index order.
+struct ParConfig { jobs: int, min_chunk: int, deterministic_order: bool }
+
+/// One deterministic worker shard assigning original input indices and accumulated LPT weight.
+///
+/// ## Fields
+/// - [shard_id]: Zero-based worker shard identifier (`0..workers`).
+/// - [indices]: Original input indices assigned to this shard.
+/// - [total_weight]: Sum of positive item weights assigned to this shard.
+struct WorkShard { shard_id: int, indices: [int], total_weight: int }
+
+/// Indexed integer output emitted by one worker for original input slot [index].
+///
+/// ## Fields
+/// - [index]: Zero-based original input index.
+/// - [value]: Computed payload value for [index].
+struct ShardEntry { index: int, value: int }
+
+/// Fallible indexed output emitted by one worker for deterministic lowest-index error propagation.
+///
+/// ## Fields
+/// - [index]: Zero-based original input index.
+/// - [outcome]: Per-item `#ok(value)` or `#err(message)` result.
+struct IndexedOutcome { index: int, outcome: #ok(int) | #err(Utf8String) }
+
+/// Clamps raw worker count [n] into `[1, 256]`.
+local clamp_jobs(n: int) -> int[1..] = if n < 1 then 1 else if n > 256 then 256 else n;
+
+/// Clamps minimum chunk size [chunk] to at least `1`.
+local clamp_min_chunk(chunk: int) -> int[1..] = if chunk < 1 then 1 else chunk;
+
+/// Returns `true` iff ASCII byte [b] is space, tab, CR, or LF.
+local is_ws_byte(b: int) -> bool = b == PAR_K[#ascii_space]
+    || b == PAR_K[#ascii_tab]
+    || b == PAR_K[#ascii_lf]
+    || b == PAR_K[#ascii_cr];
+
+/// Reads byte [idx] from [bs], falling back to a sentinel `-1` if out of bounds.
+local raw_byte(bs: Bytes, idx: int) -> int = bs[idx] else #outOfBounds -> @sentinel -1;
+
+/// Parses an ASCII unsigned decimal integer after trimming surrounding whitespace, or returns `#none`.
+local parse_trimmed_uint(raw: Utf8String) -> #none | #some(int) {
+    bs = raw.bytes();
+    start = loop {
+        initial .p = 0;
+        while p < bs.len && is_ws_byte(raw_byte(bs, p));
+        p' = p + 1;
+    }.p;
+    stop = loop {
+        initial .q = bs.len;
+        while q > start && is_ws_byte(raw_byte(bs, q - 1));
+        q' = q - 1;
+    }.q;
+    if start >= stop { #none } else {
+        // Parse strict decimal digits and saturate above `max_jobs` to avoid integer overflow.
+        parsed = loop {
+            initial i = start;
+            initial .acc = 0;
+            initial .valid = true;
+            while i < stop && valid;
+            b = raw_byte(bs, i);
+            if b < PAR_K[#ascii_zero] || b > PAR_K[#ascii_nine] {
+                valid' = false;
+            } else {
+                next = acc * PAR_K[#dec_base] + (b - PAR_K[#ascii_zero]);
+                acc' = if next > PAR_K[#max_jobs] then PAR_K[#max_jobs] else next;
+                i' = i + 1;
+            };
+        };
+        if parsed.valid then #some(parsed.acc) else #none
+    }
+}
+
+/// Constructs a normalized [ParConfig] with clamped `jobs` (`[1, 256]`) and `min_chunk` (`>= 1`).
+par_config_new(jobs: int, min_chunk: int, deterministic_order: bool) -> ParConfig = ParConfig(
+    jobs: clamp_jobs(jobs),
+    min_chunk: clamp_min_chunk(min_chunk),
+    deterministic_order:,
+);
+
+/// Constructs a default deterministic [ParConfig] targeting [cpus] available cores (`min_chunk = 2`).
+par_config_default(cpus: int) -> ParConfig = par_config_new(cpus, PAR_K[#default_min_chunk], true);
+
+/// Constructs a serial (`jobs = 1`, `min_chunk = 1`) deterministic baseline [ParConfig].
+par_config_serial() -> ParConfig = par_config_new(1, 1, true);
+
+/// Caps [cfg]'s worker count to at most [max_workers] (minimum `1`, mirroring `compile_jobs_capped`).
+par_config_capped(cfg: ParConfig, max_workers: int) -> ParConfig {
+    cap = clamp_jobs(max_workers);
+    cur = clamp_jobs(cfg.jobs);
+    cfg with { jobs = if cur < cap then cur else cap }
+}
+
+/// Resolves worker count from optional primary (`ZED_COMPILE_JOBS`) and fallback (`ZED_CODEGEN_THREADS`)
+/// override strings and available CPU count [avail].
+///
+/// Mirrors `crates/zed-ds/src/par.rs::parse_jobs_override`. Valid overrides are clamped to `[1, 256]`.
+///
+/// ## Params
+/// - [primary]: Optional `ZED_COMPILE_JOBS` raw value.
+/// - [fallback]: Optional `ZED_CODEGEN_THREADS` raw value.
+/// - [avail]: Available hardware parallelism.
+///
+/// ## Returns
+/// Effective worker count in `[1, 256]`.
+parse_jobs_override(
+    primary: #none | #some(Utf8String),
+    fallback: #none | #some(Utf8String),
+    avail: int,
+) -> int {
+    p_res: #none | #some(int) = match primary { #none -> #none, #some(s) -> parse_trimmed_uint(s) };
+    match p_res {
+        #some(n) -> clamp_jobs(n),
+        #none -> {
+            f_res: #none | #some(int) = match fallback { #none -> #none, #some(s) -> parse_trimmed_uint(s) };
+            match f_res { #some(n) -> clamp_jobs(n), #none -> clamp_jobs(avail) }
+        },
+    }
+}
+
+/// Resolves effective compile worker count bounded by `[1, min(256, max(1, work_items))]`.
+///
+/// ## Params
+/// - [env_override]: Optional `ZED_COMPILE_JOBS` override text.
+/// - [cpus]: Available host CPU cores.
+/// - [work_items]: Number of independent compilation work items.
+///
+/// ## Returns
+/// Effective worker count guaranteed to lie in `[1, min(256, max(1, work_items))]`.
+resolve_compile_jobs(env_override: #none | #some(Utf8String), cpus: int, work_items: int) -> int {
+    req = parse_jobs_override(env_override, #none, cpus);
+    if work_items <= 1 { 1 } else if req > work_items { work_items } else { req }
+}
+
+/// Computes the deterministic shard count for [item_count] work items under [cfg].
+///
+/// Returns `0` for `item_count <= 0`, `1` when serial or `item_count <= cfg.min_chunk`, and otherwise
+/// `min(jobs, item_count div min_chunk)` so every shard receives at least `min_chunk` items.
+///
+/// ## Params
+/// - [cfg]: Parallel configuration.
+/// - [item_count]: Total number of work items.
+///
+/// ## Returns
+/// Number of shards in `0..=256`.
+effective_worker_count(cfg: ParConfig, item_count: int) -> int {
+    if item_count <= 0 { 0 } else {
+        jobs = clamp_jobs(cfg.jobs);
+        chunk = clamp_min_chunk(cfg.min_chunk);
+        if jobs <= 1 || item_count <= chunk { 1 } else {
+            by_chunk = item_count div chunk;
+            if jobs < by_chunk then jobs else by_chunk
+        }
+    }
+}
+
+/// Partitions `0..<item_count` into balanced contiguous [WorkShard]s under [cfg].
+///
+/// Every index in `0..<item_count` appears in exactly one shard; concatenating shard index lists recovers
+/// `0..<item_count` identically for every valid worker count.
+///
+/// ## Params
+/// - [item_count]: Total number of indexed work items.
+/// - [cfg]: Parallel configuration governing shard count and minimum chunk size.
+///
+/// ## Returns
+/// Ordered list of balanced [WorkShard]s (empty when `item_count <= 0`).
+partition_work_indices(item_count: int, cfg: ParConfig) -> [WorkShard] {
+    workers = effective_worker_count(cfg, item_count);
+    if workers <= 0 { [] } else {
+        base = item_count div workers;
+        rem = item_count mod workers;
+        // First `rem` shards receive `base + 1` items; remaining shards receive `base` items.
+        loop s {
+            initial cursor = 0;
+            initial .out: [WorkShard] = [];
+            while s < workers;
+            sz = if s < rem then base + 1 else base;
+            idxs = loop j {
+                initial .arr: [int] = [];
+                while j < sz;
+                arr' = arr.push(cursor + j);
+            }.arr;
+            out' = out.push(WorkShard(shard_id: s, indices: idxs, total_weight: sz));
+            cursor' = cursor + sz;
+        }.out
+    }
+}
+
+/// Deterministic LPT comparator ordering `(index, weight)` by descending weight then ascending index.
+local lpt_comes_before(a: (int, int), b: (int, int)) -> bool {
+    (ia, wa) = a;
+    (ib, wb) = b;
+    wa > wb || wa == wb && ia < ib
+}
+
+/// Merges two LPT-sorted `(index, weight)` arrays in `$O(|left| + |right|)$` time.
+local merge_lpt_pairs(left: [(int, int)], right: [(int, int)]) -> [(int, int)] {
+    m = loop {
+        initial .i = 0;
+        initial .j = 0;
+        initial .out: [(int, int)] = [];
+        while i < left.len && j < right.len;
+        if lpt_comes_before(left[i], right[j]) {
+            out' = out.push(left[i]);
+            i' = i + 1;
+        } else {
+            out' = out.push(right[j]);
+            j' = j + 1;
+        };
+    };
+    with_left = loop {
+        initial k = m.i;
+        initial .out = m.out;
+        while k < left.len;
+        out' = out.push(get_pair(left, k));
+        k' = k + 1;
+    }.out;
+    loop {
+        initial k = m.j;
+        initial .out = with_left;
+        while k < right.len;
+        out' = out.push(get_pair(right, k));
+        k' = k + 1;
+    }.out
+}
+
+/// Deterministically sorts `(index, weight)` pairs by descending weight then ascending index.
+local sort_lpt_pairs(pairs: [(int, int)]) -> [(int, int)] {
+    if pairs.len <= 1 { pairs } else {
+        mid = pairs.len div 2;
+        merge_lpt_pairs(sort_lpt_pairs(pairs.slice(0, mid)), sort_lpt_pairs(pairs.slice(mid, pairs.len)))
+    }
+}
+
+/// Returns the lowest shard index in `0..<loads.len` with minimal accumulated load.
+local min_load_shard(loads: [int]) -> int {
+    loop s {
+        initial .best = 0;
+        initial .best_load = get_int(loads, 0);
+        while s < loads.len;
+        ld = loads[s];
+        if ld < best_load {
+            best' = s;
+            best_load' = ld;
+        };
+    }.best
+}
+
+/// Partitions weighted items `0..<weights.len` into greedy Longest-Processing-Time (LPT) shards.
+///
+/// Mirrors `crates/zed-ds/src/par.rs::par_map_lpt_stateful`: sorts items by descending `max(1, weight)`
+/// breaking ties by ascending original index, and assigns each item to the lowest-load worker bucket.
+///
+/// ## Params
+/// - [weights]: Per-item cost weights (non-positive weights are floored to `1`).
+/// - [cfg]: Parallel configuration governing shard count and minimum chunk size.
+///
+/// ## Returns
+/// Deterministic LPT [WorkShard] assignment covering every index in `0..<weights.len` exactly once.
+partition_work_lpt(weights: [int], cfg: ParConfig) -> [WorkShard] {
+    n = weights.len;
+    workers = effective_worker_count(cfg, n);
+    if workers <= 0 { [] } else if workers == 1 {
+        single = loop i {
+            initial .idxs: [int] = [];
+            initial .tw = 0;
+            while i < n;
+            w = weights[i];
+            idxs' = idxs.push(i);
+            tw' = tw + (if w < 1 then 1 else w);
+        };
+        [WorkShard(shard_id: 0, indices: single.idxs, total_weight: single.tw)]
+    } else {
+        pairs = loop i {
+            initial .out: [(int, int)] = [];
+            while i < n;
+            w = weights[i];
+            out' = out.push((i, if w < 1 then 1 else w));
+        }.out;
+        sorted = sort_lpt_pairs(pairs);
+        // Greedily assign each sorted item to the least-loaded worker, recording its shard id.
+        assign = loop k {
+            initial .loads = fill_ints(workers, 0);
+            initial .owners: [int] = [];
+            while k < sorted.len;
+            (_, w) = sorted[k];
+            best = min_load_shard(loads);
+            loads' = set_int(loads, best, get_int(loads, best) + w);
+            owners' = owners.push(best);
+        };
+        loop s {
+            initial .shards: [WorkShard] = [];
+            while s < workers;
+            idxs = loop k {
+                initial .out: [int] = [];
+                while k < sorted.len;
+                if get_int(assign.owners, k) == s {
+                    (orig_idx, _) = sorted[k];
+                    out' = out.push(orig_idx);
+                };
+            }.out;
+            shards' = shards.push(
+                WorkShard(shard_id: s, indices: idxs, total_weight: get_int(assign.loads, s)),
+            );
+        }.shards
+    }
+}
+
+/// Validates and merges shard entry batches into a flat `[int]` array.
+///
+/// When [deterministic_order] is `true`, entries are scattered into exact `0..<item_count` slots so `jobs=1`
+/// and `jobs=N` (in any shard completion order) yield identical outputs. When `false`, entries keep shard
+/// arrival order while still rejecting out-of-bounds, duplicate, or missing indices.
+///
+/// ## Params
+/// - [item_count]: Expected total number of unique items (`>= 0`).
+/// - [shards]: Per-shard lists of [ShardEntry] outputs.
+/// - [deterministic_order]: Whether to reassemble strictly by `entry.index`.
+///
+/// ## Returns
+/// `#ok(values)` on complete bijective coverage, or `#err(reason)` on malformed shard data.
+merge_ordered_shards(item_count: int, shards: [[ShardEntry]], deterministic_order: bool) -> #ok([int])
+    | #err(Utf8String) {
+    if item_count < 0 { #err("negative item_count in merge_ordered_shards") } else {
+        st = loop s {
+            initial .slots = fill_ints(item_count, 0);
+            initial .arrival: [int] = [];
+            initial .seen = fill_bools(item_count, false);
+            initial .count = 0;
+            initial .err: #none | #some(Utf8String) = #none;
+            while s < shards.len && err is #none;
+            batch = shards[s];
+            inner = loop j {
+                initial .sl = slots;
+                initial .ar = arrival;
+                initial .sn = seen;
+                initial .cnt = count;
+                initial .ie: #none | #some(Utf8String) = #none;
+                while j < batch.len && ie is #none;
+                e = batch[j];
+                if e.index < 0 || e.index >= item_count {
+                    ie' = #some("shard index out of bounds");
+                } else if get_bool(sn, e.index) {
+                    ie' = #some("duplicate shard index");
+                } else {
+                    sl' = set_int(sl, e.index, e.value);
+                    ar' = ar.push(e.value);
+                    sn' = set_bool(sn, e.index, true);
+                    cnt' = cnt + 1;
+                };
+            };
+            slots' = inner.sl;
+            arrival' = inner.ar;
+            seen' = inner.sn;
+            count' = inner.cnt;
+            err' = inner.ie;
+        };
+        match st.err {
+            #some(msg) -> #err(msg),
+            #none -> if st.count != item_count { #err("missing shard index") } else if deterministic_order {
+                #ok(st.slots)
+            } else { #ok(st.arrival) },
+        }
+    }
+}
+
+/// Scans scattered outcome slots in ascending `0..<item_count` order so the lowest-index error wins.
+local finalize_ordered_outcomes(item_count: int, vals: [int], has_err: [bool], err_msgs: [Utf8String]) -> #ok(
+    [int],
+)
+    | #err(Utf8String) {
+    first_err = loop i {
+        initial .found: #none | #some(Utf8String) = #none;
+        while i < item_count && found is #none;
+        if get_bool(has_err, i) {
+            found' = #some(get_str(err_msgs, i));
+        };
+    }.found;
+    match first_err { #some(msg) -> #err(msg), #none -> #ok(vals) }
+}
+
+/// Reassembles fallible worker batches in exact `0..<item_count` order, returning the lowest-index error.
+///
+/// Mirrors `crates/zed-ds/src/par.rs::reassemble_ordered`.
+///
+/// ## Params
+/// - [item_count]: Expected total number of items (`>= 0`).
+/// - [batches]: Per-worker lists of [IndexedOutcome].
+///
+/// ## Returns
+/// `#ok(values)` in `0..<item_count` order, or the `#err(msg)` with the smallest original index.
+merge_ordered_outcomes(item_count: int, batches: [[IndexedOutcome]]) -> #ok([int]) | #err(Utf8String) {
+    if item_count < 0 { #err("negative item_count in merge_ordered_outcomes") } else {
+        st = loop s {
+            initial .vals = fill_ints(item_count, 0);
+            initial .has_err = fill_bools(item_count, false);
+            initial .err_msgs = fill_strs(item_count, "");
+            initial .seen = fill_bools(item_count, false);
+            initial .count = 0;
+            initial .bad: #none | #some(Utf8String) = #none;
+            while s < batches.len && bad is #none;
+            batch = batches[s];
+            inner = loop j {
+                initial .vs = vals;
+                initial .he = has_err;
+                initial .em = err_msgs;
+                initial .sn = seen;
+                initial .cnt = count;
+                initial .ib: #none | #some(Utf8String) = #none;
+                while j < batch.len && ib is #none;
+                item = batch[j];
+                if item.index < 0 || item.index >= item_count {
+                    ib' = #some("outcome index out of bounds");
+                } else if get_bool(sn, item.index) {
+                    ib' = #some("duplicate outcome index");
+                } else {
+                    sn' = set_bool(sn, item.index, true);
+                    cnt' = cnt + 1;
+                    match item.outcome {
+                        #ok(v) -> {
+                            vs' = set_int(vs, item.index, v);
+                        },
+                        #err(m) -> {
+                            he' = set_bool(he, item.index, true);
+                            em' = set_str(em, item.index, m);
+                        },
+                    };
+                };
+            };
+            vals' = inner.vs;
+            has_err' = inner.he;
+            err_msgs' = inner.em;
+            seen' = inner.sn;
+            count' = inner.cnt;
+            bad' = inner.ib;
+        };
+        match st.bad {
+            #some(msg) -> #err(msg),
+            #none -> if st.count != item_count { #err("missing outcome index") } else {
+                finalize_ordered_outcomes(item_count, st.vals, st.has_err, st.err_msgs)
+            },
+        }
+    }
+}

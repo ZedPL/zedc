@@ -1,0 +1,424 @@
+//! Pure-Zed ELF64, Mach-O-64, and Unix `ar` archive section-header scanner enforcing the FFI static
+//! constructor/destructor ban (Rain #4).
+//!
+//! Inspects raw bytes of linked foreign objects and static archives and fail-closed rejects any non-empty
+//! `.init_array`, `.preinit_array`, `.ctors`, `.fini_array`, `.dtors`, `__mod_init_func`, or
+//! `__mod_term_func` section (as well as Mach-O `S_MOD_INIT_FUNC_POINTERS` / `S_MOD_TERM_FUNC_POINTERS`
+//! section flags) unless `policy.isolate == true` or the section name is explicitly waived by policy.
+
+/// Binary container format recognized by [scan_ffi_binary].
+type BinaryFormat = #elf64 | #machO64 | #arArchive;
+
+/// Structured violation emitted for each non-empty banned constructor/destructor section.
+///
+/// ## Fields
+/// - [format]: Container format in which the violating section was discovered.
+/// - [section]: Decoded section name (for example `.init_array` or `__mod_init_func`).
+/// - [size_bytes]: Non-zero section payload size in bytes.
+struct CtorViolation { format: BinaryFormat, section: Utf8String, size_bytes: int }
+
+/// Policy governing whether discovered static constructors are rejected, isolated, or selectively waived.
+///
+/// ## Fields
+/// - [isolate]: When `true`, allows constructor sections because the foreign library runs isolated.
+/// - [waived_sections]: Exact section names explicitly waived from rejection.
+struct CtorScanPolicy { isolate: bool, waived_sections: [Utf8String] }
+
+/// Summary report returned when [scan_ffi_binary] permits a foreign object or archive.
+///
+/// ## Fields
+/// - [format]: Top-level binary container format scanned.
+/// - [sections_scanned]: Total number of section headers inspected across the artifact.
+/// - [violations]: Non-empty banned sections recorded (populated only when [isolated] is `true`).
+/// - [waived_count]: Count of banned sections explicitly waived by policy.
+/// - [isolated]: Mirrors `policy.isolate`.
+struct CtorScanReport {
+    format: BinaryFormat,
+    sections_scanned: int,
+    violations: [CtorViolation],
+    waived_count: int,
+    isolated: bool,
+}
+
+/// Fail-closed error returned by [scan_ffi_binary].
+type CtorScanError = #truncatedHeader(Utf8String)
+    | #unsupportedFormat(Utf8String)
+    | #malformedSectionTable(Utf8String)
+    | #ctorViolations([CtorViolation]);
+
+/// Header sizes, magic constants, and section flag masks for ELF64, Mach-O-64, and `ar` archives.
+local BIN_CONST = {
+    #elf_hdr_len -> 64,
+    #elf_shdr_min -> 64,
+    #elf_class_64 -> 2,
+    #elf_data_le -> 1,
+    #macho_hdr_len -> 32,
+    #macho_lc_seg64 -> 0x19,
+    #macho_seg64_hdr -> 72,
+    #macho_sect64_len -> 80,
+    #macho_sect_type_mask -> 0xFF,
+    #macho_s_mod_init -> 0x09,
+    #macho_s_mod_term -> 0x0A,
+    #ar_magic_len -> 8,
+    #ar_hdr_len -> 60,
+    #ascii_zero -> 48,
+    #ascii_nine -> 57,
+    #ascii_space -> 32,
+};
+
+/// Returns the default fail-closed [CtorScanPolicy] with zero waivers and `isolate = false`.
+ctor_scan_policy_strict() -> CtorScanPolicy = CtorScanPolicy(isolate: false, waived_sections: []);
+
+/// Returns an isolation [CtorScanPolicy] with `isolate = true`.
+ctor_scan_policy_isolated() -> CtorScanPolicy = CtorScanPolicy(isolate: true, waived_sections: []);
+
+/// Returns a [CtorScanPolicy] waiving the exact section names in [waived_sections].
+///
+/// ## Params
+/// - [waived_sections]: Exact banned section names explicitly permitted by policy.
+ctor_scan_policy_with_waivers(waived_sections: [Utf8String]) -> CtorScanPolicy = CtorScanPolicy(
+    isolate: false,
+    waived_sections:,
+);
+
+/// Reads byte [idx] from [bs], returning `0` when out of bounds (callers pre-validate header bounds).
+local byte_at_or_zero(bs: [int], idx: int) -> int = bs[idx] else #outOfBounds -> @sentinel 0;
+
+/// Reads an unsigned 16-bit little-endian integer at [off] in [bs].
+local read_u16_le(bs: [int], off: int) -> int = byte_at_or_zero(bs, off) + byte_at_or_zero(bs, off + 1) * 256;
+
+/// Reads an unsigned 32-bit little-endian integer at [off] in [bs].
+local read_u32_le(bs: [int], off: int) -> int = read_u16_le(bs, off) + read_u16_le(bs, off + 2) * 65536;
+
+/// Reads an unsigned 64-bit little-endian integer at [off] in [bs].
+local read_u64_le(bs: [int], off: int) -> int = read_u32_le(bs, off) + read_u32_le(bs, off + 4) * 4294967296;
+
+/// Decodes a NUL-terminated ASCII string from [bs] starting at [start] up to exclusive [limit].
+local read_cstr_ascii(bs: [int], start: int, limit: int) -> Utf8String {
+    hi = min(limit, bs.len);
+    parts = loop i {
+        initial .out: [Utf8String] = [];
+        initial done = false;
+        while start + i < hi && !done;
+        b = byte_at_or_zero(bs, start + i);
+        if b == 0 {
+            done' = true;
+        } else if b >= 32 && b <= 126 {
+            out' = out.push(from_codepoint(b));
+        };
+    }.out;
+    parts.concat("")
+}
+
+/// Returns `true` iff [s] starts with [prefix].
+local starts_with_str(s: Utf8String, prefix: Utf8String) -> bool {
+    plen = prefix.byte_len;
+    if s.byte_len < plen then false else s.slice(0, plen) == prefix
+}
+
+/// Returns `true` iff [name] is one of the 7 banned ELF/Mach-O constructor/destructor sections or a
+/// priority-suffixed ELF variant such as `.init_array.00101`.
+///
+/// ## Params
+/// - [name]: Decoded section name.
+is_banned_ctor_section(name: Utf8String) -> bool = name == ".init_array"
+    || name == ".preinit_array"
+    || name == ".ctors"
+    || name == ".fini_array"
+    || name == ".dtors"
+    || name == "__mod_init_func"
+    || name == "__mod_term_func"
+    || starts_with_str(name, ".init_array.")
+    || starts_with_str(name, ".preinit_array.")
+    || starts_with_str(name, ".ctors.")
+    || starts_with_str(name, ".fini_array.")
+    || starts_with_str(name, ".dtors.");
+
+/// Returns `true` iff [name] appears in [waived].
+local is_waived(name: Utf8String, waived: [Utf8String]) -> bool = waived.any(w -> w == name);
+
+/// Returns `true` iff [bs] begins with the 4-byte ELF magic `7F 45 4C 46`.
+local has_elf_magic(bs: [int]) -> bool = bs.len >= 4
+    && byte_at_or_zero(bs, 0) == 0x7F
+    && byte_at_or_zero(bs, 1) == 0x45
+    && byte_at_or_zero(bs, 2) == 0x4C
+    && byte_at_or_zero(bs, 3) == 0x46;
+
+/// Returns `true` iff [bs] begins with the little-endian Mach-O-64 magic `CF FA ED FE`.
+local has_macho64_magic(bs: [int]) -> bool = bs.len >= 4
+    && byte_at_or_zero(bs, 0) == 0xCF
+    && byte_at_or_zero(bs, 1) == 0xFA
+    && byte_at_or_zero(bs, 2) == 0xED
+    && byte_at_or_zero(bs, 3) == 0xFE;
+
+/// Returns `true` iff [bs] begins with the 8-byte Unix `ar` archive magic `!<arch>\n`.
+local has_ar_magic(bs: [int]) -> bool = bs.len >= BIN_CONST[#ar_magic_len]
+    && byte_at_or_zero(bs, 0) == 0x21
+    && byte_at_or_zero(bs, 1) == 0x3C
+    && byte_at_or_zero(bs, 2) == 0x61
+    && byte_at_or_zero(bs, 3) == 0x72
+    && byte_at_or_zero(bs, 4) == 0x63
+    && byte_at_or_zero(bs, 5) == 0x68
+    && byte_at_or_zero(bs, 6) == 0x3E
+    && byte_at_or_zero(bs, 7) == 0x0A;
+
+/// Scans an ELF64 little-endian object's section header table for non-empty banned ctor/dtor sections.
+local scan_elf64_raw(bs: [int]) -> #ok((int, [CtorViolation])) | #err(CtorScanError) {
+    if bs.len < BIN_CONST[#elf_hdr_len] {
+        #err(#truncatedHeader("ELF64 header shorter than 64 bytes"))
+    } else if byte_at_or_zero(bs, 4) != BIN_CONST[#elf_class_64]
+        || byte_at_or_zero(bs, 5) != BIN_CONST[#elf_data_le] {
+        #err(#unsupportedFormat("only little-endian ELF64 objects are supported"))
+    } else {
+        shoff = read_u64_le(bs, 40);
+        shentsize = read_u16_le(bs, 58);
+        shnum = read_u16_le(bs, 60);
+        shstrndx = read_u16_le(bs, 62);
+        if shnum == 0 { #ok((0, [])) } else if shentsize < BIN_CONST[#elf_shdr_min]
+            || shstrndx >= shnum
+            || shoff + shnum * shentsize > bs.len {
+            #err(#malformedSectionTable("ELF64 section header table out of bounds"))
+        } else {
+            str_hdr = shoff + shstrndx * shentsize;
+            str_off = read_u64_le(bs, str_hdr + 24);
+            str_sz = read_u64_le(bs, str_hdr + 32);
+            if str_off + str_sz > bs.len {
+                #err(#malformedSectionTable("ELF64 .shstrtab out of bounds"))
+            } else {
+                str_end = str_off + str_sz;
+                viols = loop i {
+                    initial .out: [CtorViolation] = [];
+                    while i < shnum;
+                    hdr = shoff + i * shentsize;
+                    name_off = read_u32_le(bs, hdr);
+                    sec_sz = read_u64_le(bs, hdr + 32);
+                    if sec_sz > 0 && str_off + name_off < str_end {
+                        sec_name = read_cstr_ascii(bs, str_off + name_off, str_end);
+                        if is_banned_ctor_section(sec_name) {
+                            out' = out.push(
+                                CtorViolation(format: #elf64, section: sec_name, size_bytes: sec_sz),
+                            );
+                        };
+                    };
+                }.out;
+                #ok((shnum, viols))
+            }
+        }
+    }
+}
+
+/// Scans sections inside a single Mach-O-64 `LC_SEGMENT_64` load command starting at [cmd_off].
+local scan_macho_seg64(bs: [int], cmd_off: int, cmd_size: int) -> #ok((int, [CtorViolation]))
+    | #err(CtorScanError) {
+    if cmd_size < BIN_CONST[#macho_seg64_hdr] {
+        #err(#malformedSectionTable("LC_SEGMENT_64 shorter than 72 bytes"))
+    } else {
+        nsects = read_u32_le(bs, cmd_off + 64);
+        sect_bytes = BIN_CONST[#macho_seg64_hdr] + nsects * BIN_CONST[#macho_sect64_len];
+        if sect_bytes > cmd_size {
+            #err(#malformedSectionTable("LC_SEGMENT_64 section array exceeds cmdsize"))
+        } else {
+            viols = loop s {
+                initial .out: [CtorViolation] = [];
+                while s < nsects;
+                soff = cmd_off + BIN_CONST[#macho_seg64_hdr] + s * BIN_CONST[#macho_sect64_len];
+                sec_name = read_cstr_ascii(bs, soff, soff + 16);
+                sec_sz = read_u64_le(bs, soff + 40);
+                flags = read_u32_le(bs, soff + 64);
+                sec_type = bitAnd(flags, BIN_CONST[#macho_sect_type_mask]);
+                flagged = sec_type == BIN_CONST[#macho_s_mod_init]
+                    || sec_type == BIN_CONST[#macho_s_mod_term];
+                if sec_sz > 0 && (is_banned_ctor_section(sec_name) || flagged) {
+                    out' = out.push(CtorViolation(format: #machO64, section: sec_name, size_bytes: sec_sz));
+                };
+            }.out;
+            #ok((nsects, viols))
+        }
+    }
+}
+
+/// Scans a little-endian Mach-O-64 binary's load commands for non-empty banned ctor/dtor sections.
+local scan_macho64_raw(bs: [int]) -> #ok((int, [CtorViolation])) | #err(CtorScanError) {
+    if bs.len < BIN_CONST[#macho_hdr_len] {
+        #err(#truncatedHeader("Mach-O-64 header shorter than 32 bytes"))
+    } else {
+        ncmds = read_u32_le(bs, 16);
+        sizeofcmds = read_u32_le(bs, 20);
+        cmds_end = BIN_CONST[#macho_hdr_len] + sizeofcmds;
+        if cmds_end > bs.len {
+            #err(#malformedSectionTable("Mach-O-64 load commands exceed file size"))
+        } else {
+            st = loop i {
+                initial pos = BIN_CONST[#macho_hdr_len];
+                initial .scanned = 0;
+                initial .viols: [CtorViolation] = [];
+                initial .err: #none | #some(CtorScanError) = #none;
+                while i < ncmds && match err { #none -> true, #some(_) -> false };
+                if pos + 8 > cmds_end {
+                    err' = #some(#malformedSectionTable("truncated Mach-O-64 load command"));
+                } else {
+                    cmd = read_u32_le(bs, pos);
+                    cmdsize = read_u32_le(bs, pos + 4);
+                    if cmdsize < 8 || pos + cmdsize > cmds_end {
+                        err' = #some(#malformedSectionTable("invalid Mach-O-64 load command size"));
+                    } else if cmd == BIN_CONST[#macho_lc_seg64] {
+                        match scan_macho_seg64(bs, pos, cmdsize) {
+                            #err(e) -> {
+                                err' = #some(e);
+                            },
+                            #ok((cnt, vs)) -> {
+                                scanned' = scanned + cnt;
+                                viols' = viols.concat(vs);
+                                pos' = pos + cmdsize;
+                            },
+                        };
+                    } else {
+                        pos' = pos + cmdsize;
+                    };
+                };
+            };
+            match st.err { #some(e) -> #err(e), #none -> #ok((st.scanned, st.viols)) }
+        }
+    }
+}
+
+/// Parses an ASCII space-padded decimal integer from [bs] over `[start, start + width)`.
+local parse_ar_decimal(bs: [int], start: int, width: int) -> #ok(int) | #err(CtorScanError) {
+    st = loop i {
+        initial .acc = 0;
+        initial .saw_digit = false;
+        initial .bad = false;
+        while i < width && !bad;
+        b = byte_at_or_zero(bs, start + i);
+        if b >= BIN_CONST[#ascii_zero] && b <= BIN_CONST[#ascii_nine] {
+            acc' = acc * 10 + (b - BIN_CONST[#ascii_zero]);
+            saw_digit' = true;
+        } else if b != BIN_CONST[#ascii_space] {
+            bad' = true;
+        };
+    };
+    if st.bad || !st.saw_digit {
+        #err(#malformedSectionTable("invalid decimal member size in ar archive"))
+    } else { #ok(st.acc) }
+}
+
+/// Returns `true` iff an `ar` member name is a linker symbol index rather than an object member.
+local is_ar_meta_member(name: Utf8String) -> bool = name == "/"
+    || name == "//"
+    || starts_with_str(name, "__.SYMDEF");
+
+/// Scans a Unix `ar` static archive by inspecting every ELF64 or Mach-O-64 object member.
+local scan_ar_raw(bs: [int]) -> #ok((int, [CtorViolation])) | #err(CtorScanError) {
+    st = loop {
+        initial pos = BIN_CONST[#ar_magic_len];
+        initial .scanned = 0;
+        initial .viols: [CtorViolation] = [];
+        initial .err: #none | #some(CtorScanError) = #none;
+        while pos < bs.len && match err { #none -> true, #some(_) -> false };
+        if pos + BIN_CONST[#ar_hdr_len] > bs.len {
+            err' = #some(#truncatedHeader("truncated ar member header"));
+        } else if byte_at_or_zero(bs, pos + 58) != 0x60 || byte_at_or_zero(bs, pos + 59) != 0x0A {
+            err' = #some(#malformedSectionTable("bad ar member header trailer"));
+        } else {
+            mname = read_cstr_ascii(bs, pos, pos + 16).trim;
+            match parse_ar_decimal(bs, pos + 48, 10) {
+                #err(e) -> {
+                    err' = #some(e);
+                },
+                #ok(msize) -> {
+                    payload_start = pos + BIN_CONST[#ar_hdr_len];
+                    payload_end = payload_start + msize;
+                    if payload_end > bs.len {
+                        err' = #some(#malformedSectionTable("ar member payload exceeds archive size"));
+                    } else {
+                        // Unix `ar` pads odd-sized members with a single trailing `\n` byte.
+                        next_pos = payload_end + msize mod 2;
+                        if is_ar_meta_member(mname) {
+                            pos' = next_pos;
+                        } else {
+                            member = bs.slice(payload_start, payload_end);
+                            mres = if has_elf_magic(member) {
+                                scan_elf64_raw(member)
+                            } else if has_macho64_magic(member) { scan_macho64_raw(member) } else {
+                                #err(#unsupportedFormat("unknown ar member format"))
+                            };
+                            match mres {
+                                #err(e) -> {
+                                    err' = #some(e);
+                                },
+                                #ok((cnt, vs)) -> {
+                                    scanned' = scanned + cnt;
+                                    viols' = viols.concat(vs);
+                                    pos' = next_pos;
+                                },
+                            };
+                        };
+                    };
+                },
+            };
+        };
+    };
+    match st.err { #some(e) -> #err(e), #none -> #ok((st.scanned, st.viols)) }
+}
+
+/// Applies [policy] waivers and isolation rules to raw [viols] found in a [fmt] artifact.
+local apply_ctor_policy(
+    fmt: BinaryFormat,
+    scanned: int,
+    viols: [CtorViolation],
+    policy: CtorScanPolicy,
+) -> #ok(CtorScanReport) | #err(CtorScanError) {
+    unwaived = viols.where(v -> !is_waived(v.section, policy.waived_sections)).orderedValues;
+    waived_count = viols.len - unwaived.len;
+    if policy.isolate {
+        #ok(
+            CtorScanReport(
+                format: fmt,
+                sections_scanned: scanned,
+                violations: unwaived,
+                waived_count:,
+                isolated: true,
+            ),
+        )
+    } else if unwaived.len > 0 { #err(#ctorViolations(unwaived)) } else {
+        #ok(
+            CtorScanReport(
+                format: fmt,
+                sections_scanned: scanned,
+                violations: [],
+                waived_count:,
+                isolated: false,
+            ),
+        )
+    }
+}
+
+/// Inspects raw foreign object or archive [bytes] under [policy] and fail-closed rejects any non-empty static
+/// constructor/destructor section unless isolated or explicitly waived.
+///
+/// ## Params
+/// - [bytes]: Raw bytes of an ELF64 object, Mach-O-64 object, or Unix `ar` static archive.
+/// - [policy]: Isolation and section-waiver policy.
+///
+/// ## Returns
+/// `#ok(CtorScanReport)` when permitted, or `#err(CtorScanError)` on malformed input or unwaived violations.
+scan_ffi_binary(bytes: [int], policy: CtorScanPolicy) -> #ok(CtorScanReport) | #err(CtorScanError) {
+    if bytes.len < 4 { #err(#truncatedHeader("binary shorter than 4-byte magic")) } else if has_elf_magic(
+        bytes,
+    ) {
+        match scan_elf64_raw(bytes) {
+            #err(e) -> #err(e),
+            #ok((scanned, viols)) -> apply_ctor_policy(#elf64, scanned, viols, policy),
+        }
+    } else if has_macho64_magic(bytes) {
+        match scan_macho64_raw(bytes) {
+            #err(e) -> #err(e),
+            #ok((scanned, viols)) -> apply_ctor_policy(#machO64, scanned, viols, policy),
+        }
+    } else if has_ar_magic(bytes) {
+        match scan_ar_raw(bytes) {
+            #err(e) -> #err(e),
+            #ok((scanned, viols)) -> apply_ctor_policy(#arArchive, scanned, viols, policy),
+        }
+    } else { #err(#unsupportedFormat("unrecognized binary magic (expected ELF64, Mach-O-64, or ar)")) }
+}

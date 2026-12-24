@@ -1,0 +1,237 @@
+//! Inline unboxed `FlatVec<i64>` / `FlatVec<f64>` `.set` fast path (`0` `unsafe`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_array_set_fast.rs
+//!
+//! When proof optimizations are enabled (`opt_enabled`), the enclosing function is not `@cryptosafe`, the
+//! array's static element type is `Int` (`FlatI64`) or `F64` (`FlatF64`), and the index is an unboxed `i64`,
+//! lowers directly to `tag == HEAP_PTR && ptr != 0 && (rc == 1) && obj_tag == FlatI64|FlatF64 && idx < len`
+//! followed by an in-place `[ptr + idx * 8 + 24] = val` store (with NaN canonicalization for `f64`) and zero
+//! C-ABI calls. When UMP certifies `StaticCard::Unique` (`should_elide_cow`), elides the `FLAT_RC_OFF` load +
+//! `rc == 1` guard and emits a poisoned-heap `zed_rt_assert_unique` audit call when `poison_assert` is
+//! enabled.
+
+import codegen.s3_core.abi.{SsaVal, ValRepr};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    box_to_word_ir,
+    ir_append_block_param,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_emit_inst,
+    ir_seal_block,
+    ir_switch_to_block,
+    unbox_from_word_ir,
+};
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
+import rt.word_atoms.{canon_nan_bits, tag_f64, tag_heap_ptr, tag_int};
+
+/// Header and element layout constants for inline scalar `FlatVec` `.set`.
+local SET_CFG = {
+    #rcOff -> 0,
+    #tagOff -> 8,
+    #lenOff -> 12,
+    #dataOff -> 24,
+    #elemShift -> 3,
+    #uniqueRc -> 1,
+    #zero -> 0,
+    #one -> 1,
+    #twoResults -> 2,
+};
+
+/// Static scalar element kind for inline unboxed `FlatVec<i64>` / `FlatVec<f64>` `.set`.
+type ScalarFlatKind = #i64 | #f64;
+
+/// Classified value operand for inline scalar `FlatVec` stores.
+type ScalarStore = #directI64(int) | #directF64(int) | #boxedI64(int, int) | #boxedF64(int, int);
+
+/// Lowering specification for one inline scalar `ArraySet` fast path.
+struct ScalarSetSpec {
+    kind: ScalarFlatKind,
+    idx_reg: int,
+    store: ScalarStore,
+    elide_bounds: bool,
+    elide_cow: bool,
+    poison_assert: bool,
+}
+
+/// Dispatch decision returned by [plan_array_set_dispatch].
+type ArraySetDispatchKind = #slowWordCall | #inlineScalarFast | #genericFlatFast;
+
+/// Returns the expected heap `ObjTag` code for [kind] (`FlatI64` or `FlatF64`).
+scalar_flat_obj_tag(kind: ScalarFlatKind) -> int = match kind {
+    #i64 -> obj_tag_flat_i64(),
+    #f64 -> obj_tag_flat_f64(),
+};
+
+/// Classifies `(kind, val_sv)` into a [ScalarStore] if eligible for inline unboxed `.set`.
+scalar_store_from_kind_and_val(kind: ScalarFlatKind, val_sv: SsaVal) -> #none | #some(ScalarStore) = match (
+    kind,
+    val_sv,
+) {
+    (#i64, #i64Reg(v)) -> #some(#directI64(v)),
+    (#f64, #f64Reg(v)) -> #some(#directF64(v)),
+    (#i64, #wordReg(vt, vp)) -> #some(#boxedI64(vt, vp)),
+    (#f64, #wordReg(vt, vp)) -> #some(#boxedF64(vt, vp)),
+    _ -> #none,
+};
+
+/// Classifies an array element type tag (`#int` / `#f64`) into [ScalarFlatKind].
+static_scalar_flat_kind(elem_kind: #int | #f64 | #other) -> #none | #some(ScalarFlatKind) = match elem_kind {
+    #int -> #some(#i64),
+    #f64 -> #some(#f64),
+    #other -> #none,
+};
+
+/// Chooses the `ArraySet` lowering path matching `ssa_array_set_fast::emit_array_set_dispatch`.
+plan_array_set_dispatch(
+    opt_enabled: bool,
+    is_cryptosafe: bool,
+    elem_kind: #int | #f64 | #other,
+    idx_sv: SsaVal,
+    val_sv: SsaVal,
+) -> ArraySetDispatchKind = if !opt_enabled || is_cryptosafe { #slowWordCall } else {
+    match (static_scalar_flat_kind(elem_kind), idx_sv) {
+        (#some(k), #i64Reg(_)) -> match scalar_store_from_kind_and_val(k, val_sv) {
+            #some(_) -> #inlineScalarFast,
+            #none -> #genericFlatFast,
+        },
+        _ -> #genericFlatFast,
+    }
+};
+
+/// Emits a guarded step branching to [slow_blk] on failure and switching to a fresh sealed continuation
+/// block.
+local emit_guard_step(f: IrFunc, cond: int, slow_blk: int) -> IrFunc {
+    (f1, next_blk) = ir_create_block(f);
+    f2 = ir_emit0(f1, "brif", #i8, [cond], next_blk, "slow");
+    _ = slow_blk;
+    ir_seal_block(ir_switch_to_block(f2, next_blk), next_blk)
+}
+
+/// Emits a value-tag guard for boxed `#boxedI64`/`#boxedF64` stores; no-op for direct unboxed registers.
+emit_scalar_val_tag_guard(f: IrFunc, store: ScalarStore, slow_blk: int) -> IrFunc = match store {
+    #boxedI64(vt, _) -> {
+        (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [vt], tag_int(), "eq");
+        emit_guard_step(f1, ok, slow_blk)
+    },
+    #boxedF64(vt, _) -> {
+        (f1, ok) = ir_emit1(f, "icmp_imm", #i8, [vt], tag_f64(), "eq");
+        emit_guard_step(f1, ok, slow_blk)
+    },
+    #directI64(_) -> f,
+    #directF64(_) -> f,
+};
+
+/// Emits NaN canonicalization for an `f64` SSA register (`is_nan ? CANON_NAN_BITS : x`).
+local emit_canon_f64(f: IrFunc, f_reg: int) -> (IrFunc, int) {
+    (f1, is_eq) = ir_emit1(f, "fcmp", #i8, [f_reg, f_reg], SET_CFG[#zero], "eq");
+    (f2, nan_bits) = ir_emit1(f1, "iconst", #i64, [], canon_nan_bits(), "");
+    (f3, nan_f) = ir_emit1(f2, "bitcast", #f64, [nan_bits], SET_CFG[#zero], "");
+    ir_emit1(f3, "select", #f64, [is_eq, f_reg, nan_f], SET_CFG[#zero], "")
+}
+
+/// Emits the inline element store at `[elem_ptr + FLAT_DATA_OFF]` for [store].
+emit_scalar_store(f: IrFunc, store: ScalarStore, elem_ptr: int) -> IrFunc = match store {
+    #directI64(v) -> ir_emit0(f, "store", #i64, [v, elem_ptr], SET_CFG[#dataOff], ""),
+    #boxedI64(_, v) -> ir_emit0(f, "store", #i64, [v, elem_ptr], SET_CFG[#dataOff], ""),
+    #directF64(v) -> {
+        (f1, canon) = emit_canon_f64(f, v);
+        ir_emit0(f1, "store", #f64, [canon, elem_ptr], SET_CFG[#dataOff], "")
+    },
+    #boxedF64(_, vp) -> {
+        (f1, fv) = ir_emit1(f, "bitcast", #f64, [vp], SET_CFG[#zero], "");
+        (f2, canon) = emit_canon_f64(f1, fv);
+        ir_emit0(f2, "store", #f64, [canon, elem_ptr], SET_CFG[#dataOff], "")
+    },
+};
+
+/// Emits inline `HEAP_PTR`, non-null, UMP-aware `rc == 1` (or poisoned-heap `zed_rt_assert_unique` audit),
+/// `ObjTag`, and optional bounds guards for [spec].
+emit_inline_scalar_set_guards(
+    f: IrFunc,
+    ctx_reg: int,
+    at: int,
+    ap: int,
+    spec: ScalarSetSpec,
+    slow_blk: int,
+) -> IrFunc {
+    (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [at], tag_heap_ptr(), "eq");
+    f2 = emit_guard_step(f1, is_heap, slow_blk);
+    (f3, non_null) = ir_emit1(f2, "icmp_imm", #i8, [ap], SET_CFG[#zero], "ne");
+    f4 = emit_guard_step(f3, non_null, slow_blk);
+    // UMP-1B CoW elision parity: elide `FLAT_RC_OFF` load + `rc == 1` check when certified unique.
+    f5 = if spec.elide_cow {
+        if spec.poison_assert {
+            ir_emit0(f4, "call", #i64, [ctx_reg, at, ap], SET_CFG[#zero], "zed_rt_assert_unique")
+        } else { f4 }
+    } else {
+        (fa, rc) = ir_emit1(f4, "load", #i64, [ap], SET_CFG[#rcOff], "");
+        (fb, is_uniq) = ir_emit1(fa, "icmp_imm", #i8, [rc], SET_CFG[#uniqueRc], "eq");
+        emit_guard_step(fb, is_uniq, slow_blk)
+    };
+    (f6, otag) = ir_emit1(f5, "uload8", #i64, [ap], SET_CFG[#tagOff], "");
+    (f7, tag_ok) = ir_emit1(f6, "icmp_imm", #i8, [otag], scalar_flat_obj_tag(spec.kind), "eq");
+    f8 = emit_guard_step(f7, tag_ok, slow_blk);
+    if spec.elide_bounds { f8 } else {
+        (f9, len_v) = ir_emit1(f8, "uload32", #i64, [ap], SET_CFG[#lenOff], "");
+        (f10, in_b) = ir_emit1(f9, "icmp", #i8, [spec.idx_reg, len_v], SET_CFG[#zero], "ult");
+        emit_guard_step(f10, in_b, slow_blk)
+    }
+}
+
+/// Emits the C-ABI slow fallback `zed_jit_pvec_set` (or `zed_jit_pvec_set_restitute` when
+/// `restitute_mask != 0`).
+local emit_array_set_slow_word(
+    f: IrFunc,
+    ctx_reg: int,
+    restitute_mask: int,
+    at: int,
+    ap: int,
+    idx_sv: SsaVal,
+    val_sv: SsaVal,
+) -> (IrFunc, int, int) {
+    (f1, iw) = box_to_word_ir(f, idx_sv);
+    (it, ip) = iw;
+    (f2, vw) = box_to_word_ir(f1, val_sv);
+    (vt, vp) = vw;
+    callee = if restitute_mask != SET_CFG[#zero] then "zed_jit_pvec_set_restitute" else "zed_jit_pvec_set";
+    args = if restitute_mask != SET_CFG[#zero] { [ctx_reg, at, ap, it, ip, vt, vp, restitute_mask] } else {
+        [ctx_reg, at, ap, it, ip, vt, vp]
+    };
+    (f3, rs) = ir_emit_inst(f2, "call", #i64, args, SET_CFG[#zero], callee, SET_CFG[#twoResults]);
+    r0 = if rs.len > 0 then rs[0] else SET_CFG[#zero];
+    r1 = if rs.len > 1 then rs[1] else SET_CFG[#zero];
+    (f3, r0, r1)
+}
+
+/// Emits the complete inline unboxed scalar `FlatVec<i64>`/`FlatVec<f64>` `.set` fast path with cold C-ABI
+/// fallback merge, mirroring `ssa_array_set_fast::emit_scalar_array_set_fast`.
+emit_scalar_array_set_fast(
+    f: IrFunc,
+    ctx_reg: int,
+    restitute_mask: int,
+    arr_sv: SsaVal,
+    idx_sv: SsaVal,
+    val_sv: SsaVal,
+    out_repr: ValRepr,
+    spec: ScalarSetSpec,
+) -> (IrFunc, SsaVal) {
+    (f0, aw) = box_to_word_ir(f, arr_sv);
+    (at, ap) = aw;
+    (f1, slow_blk) = ir_create_block(f0);
+    (f2, merge_blk) = ir_create_block(f1);
+    (f3, m_tag) = ir_append_block_param(f2, merge_blk, #i64);
+    (f4, m_pay) = ir_append_block_param(f3, merge_blk, #i64);
+    f5 = emit_inline_scalar_set_guards(f4, ctx_reg, at, ap, spec, slow_blk);
+    f6 = emit_scalar_val_tag_guard(f5, spec.store, slow_blk);
+    (f7, off) = ir_emit1(f6, "ishl_imm", #i64, [spec.idx_reg], SET_CFG[#elemShift], "");
+    (f8, ptr) = ir_emit1(f7, "iadd", #i64, [ap, off], SET_CFG[#zero], "");
+    f9 = emit_scalar_store(f8, spec.store, ptr);
+    f10 = ir_emit0(f9, "jump", #i64, [at, ap], merge_blk, "");
+    f11 = ir_seal_block(ir_switch_to_block(f10, slow_blk), slow_blk);
+    (f12, rt, rp) = emit_array_set_slow_word(f11, ctx_reg, restitute_mask, at, ap, idx_sv, val_sv);
+    f13 = ir_emit0(f12, "jump", #i64, [rt, rp], merge_blk, "");
+    f14 = ir_seal_block(ir_switch_to_block(f13, merge_blk), merge_blk);
+    unbox_from_word_ir(f14, m_tag, m_pay, out_repr)
+}

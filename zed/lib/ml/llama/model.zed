@@ -1,0 +1,455 @@
+//! End-to-end Llama Transformer model, GGUF v3 weight serialization/deserialization, and autoregressive
+//! forward/generation loops (`PortCaps = []`).
+
+import gguf.{GgufFile, gguf_align_up, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
+import gguf_wire.{
+    GGUF_SPEC,
+    GgufError,
+    GgufKv,
+    GgufTensorInfo,
+    gguf_join_bytes,
+    gguf_le_bytes,
+    gguf_read_le,
+    gguf_zero_pad,
+};
+import num.{f32_bits_to_f64, f64_to_f32_bits, fill_f64, get_f64, get_int, is_finite_f64};
+import num_consts.{MODEL_C, MODEL_F, MODEL_MIN_DIM};
+import ops.{
+    KvCache,
+    gqa_attention,
+    kv_cache_dims_ok,
+    kv_cache_init,
+    kv_cache_update,
+    matvec_f64,
+    rms_norm,
+    rope_apply,
+    swiglu_mlp,
+    vec_add_f64,
+};
+import sampler.{SamplerRng, sample_greedy, sample_top_p};
+
+// --- 1. Model Configuration & Weight Structures ---
+
+/// Llama architecture hyperparameters.
+struct LlamaConfig {
+    vocab_size: int[1..],
+    dim: int[2..],
+    hidden_dim: int[1..],
+    n_layers: int[1..],
+    n_heads: int[1..],
+    n_kv_heads: int[1..],
+    max_seq: int[1..],
+    rope_theta: f64 = MODEL_F[#ropeTheta],
+    rms_eps: f64 = MODEL_F[#rmsEps],
+}
+
+/// Weights for one Llama Transformer decoder layer.
+struct LlamaLayerWeights {
+    attn_norm: [f64],
+    wq: [f64],
+    wk: [f64],
+    wv: [f64],
+    wo: [f64],
+    ffn_norm: [f64],
+    w_gate: [f64],
+    w_up: [f64],
+    w_down: [f64],
+}
+
+/// Complete Llama decoder-only Transformer model.
+struct LlamaModel {
+    cfg: LlamaConfig,
+    tok_emb: [f64],
+    layers: [LlamaLayerWeights],
+    final_norm: [f64],
+    lm_head: [f64],
+}
+
+// --- 2. Forward Pass & Autoregressive Generation ---
+
+/// Runs one Transformer decoder layer [layer_idx] on hidden state [x] at position [pos], returning
+/// `(next_hidden, next_cache)`.
+llama_layer_forward(
+    x: [f64],
+    lw: LlamaLayerWeights,
+    cache: KvCache,
+    layer_idx: int[0..],
+    pos: int[0..],
+    cfg: LlamaConfig,
+) -> ([f64], KvCache) {
+    dim = cfg.dim;
+    hd = dim div cfg.n_heads;
+    head_dim = if hd < MODEL_MIN_DIM then MODEL_MIN_DIM else hd;
+    kv_dim = cfg.n_kv_heads * head_dim;
+    xn = rms_norm(x, lw.attn_norm, cfg.rms_eps);
+    q0 = matvec_f64(lw.wq, xn, dim, dim);
+    k0 = matvec_f64(lw.wk, xn, kv_dim, dim);
+    v0 = matvec_f64(lw.wv, xn, kv_dim, dim);
+    q = rope_apply(q0, cfg.n_heads, head_dim, pos, cfg.rope_theta);
+    k = rope_apply(k0, cfg.n_kv_heads, head_dim, pos, cfg.rope_theta);
+    c1 = kv_cache_update(cache, layer_idx, pos, k, v0);
+    attn = gqa_attention(q, c1, layer_idx, pos, cfg.n_heads, cfg.n_kv_heads, head_dim);
+    h1 = vec_add_f64(x, matvec_f64(lw.wo, attn, dim, dim));
+    h1n = rms_norm(h1, lw.ffn_norm, cfg.rms_eps);
+    ffn = swiglu_mlp(h1n, lw.w_gate, lw.w_up, lw.w_down, dim, cfg.hidden_dim);
+    (vec_add_f64(h1, ffn), c1)
+}
+
+/// Computes logits and updated `KvCache` for a single input [token_id] at sequence position [pos].
+llama_forward_token(model: LlamaModel, cache: KvCache, token_id: int[0..], pos: int[0..]) -> (
+    [f64],
+    KvCache,
+) {
+    cfg = model.cfg;
+    tok = if token_id < cfg.vocab_size then token_id else 0;
+    x0 = loop i {
+        initial .out: [f64] = [];
+        while i < cfg.dim;
+        out*.push(get_f64(model.tok_emb, tok * cfg.dim + i, 0.0));
+    }.out;
+    st = loop l {
+        initial .h = x0;
+        initial .c = cache;
+        while l < cfg.n_layers && l < model.layers.len;
+        lw = model.layers[l];
+        (nh, nc) = llama_layer_forward(h, lw, c, l, pos, cfg);
+        h' = nh;
+        c' = nc;
+    };
+    normed = rms_norm(st.h, model.final_norm, cfg.rms_eps);
+    logits = matvec_f64(model.lm_head, normed, cfg.vocab_size, cfg.dim);
+    (logits, st.c)
+}
+
+/// Runs autoregressive decoding from [prompt_tokens] for [gen_steps] new tokens using either greedy
+/// (`temp <= 0.0`) or keyed top-p sampling, returning `(generated_tokens, last_logits)`.
+llama_generate(
+    model: LlamaModel,
+    prompt_tokens: [int],
+    gen_steps: int[0..],
+    temp: f64,
+    top_p: f64,
+    seed: int,
+) -> ([int], [f64]) {
+    cfg = model.cfg;
+    hd = cfg.dim div cfg.n_heads;
+    kv_dim = cfg.n_kv_heads * (if hd < 1 then 1 else hd);
+    kv_pos = if kv_dim < 1 then 1 else kv_dim;
+    c0 = kv_cache_init(cfg.n_layers, cfg.max_seq, kv_pos);
+    prefill = loop i {
+        initial .c = c0;
+        initial .last_logits: [f64] = [];
+        while i < prompt_tokens.len && i < cfg.max_seq;
+        tid = get_int(prompt_tokens, i, 0);
+        t_safe = if tid < 0 then 0 else tid;
+        (lg, nc) = llama_forward_token(model, c, t_safe, i);
+        c' = nc;
+        last_logits' = lg;
+    };
+    dec = loop step {
+        initial .c = prefill.c;
+        initial .logits = prefill.last_logits;
+        initial .rng = SamplerRng(state: seed);
+        initial .out: [int] = [];
+        while step < gen_steps && prompt_tokens.len + step < cfg.max_seq;
+        (tok, nrng) = if !(temp > 0.0) || !is_finite_f64(temp) { (sample_greedy(logits), rng) } else {
+            sample_top_p(logits, temp, top_p, rng)
+        };
+        out*.push(tok);
+        rng' = nrng;
+        pos = prompt_tokens.len + step;
+        t_safe = if tok < 0 then 0 else tok;
+        (nlg, nc) = llama_forward_token(model, c, t_safe, pos);
+        c' = nc;
+        logits' = nlg;
+    };
+    (dec.out, dec.logits)
+}
+
+// --- 3. GGUF v3 Model Pack & Unpack (F32 Tensors) ---
+
+/// Encodes an `[f64]` tensor into little-endian IEEE-754 `f32` bytes.
+local pack_f32_tensor(xs: [f64]) -> Bytes = gguf_join_bytes(
+    for x in xs { gguf_le_bytes(f64_to_f32_bits(x), MODEL_C[#f32Bytes]) },
+);
+
+/// Decodes [count] little-endian IEEE-754 `f32` values from `data[off..off + count*4]`.
+local unpack_f32_tensor(data: Bytes, off: int, count: int) -> [f64] | #ggufTruncated = if off < 0
+    || off + count * MODEL_C[#f32Bytes] > data.len { #ggufTruncated } else {
+    loop i {
+        initial .out: [f64] = [];
+        while i < count;
+        p = off + i * MODEL_C[#f32Bytes];
+        bits = match gguf_read_le(data, p, MODEL_C[#f32Bytes]) { #ggufTruncated -> 0, (v, _) -> v };
+        out*.push(f32_bits_to_f64(bits));
+    }.out
+};
+
+/// Appends one F32 tensor [vals] named [name] into `(tensors, chunks, cur_len)` aligned to [align].
+local append_f32_tensor(
+    st: ([GgufTensorInfo], [Bytes], int[0..]),
+    name: Utf8String,
+    dims: [int],
+    vals: [f64],
+    align: int[1..],
+) -> ([GgufTensorInfo], [Bytes], int[0..]) {
+    (tensors, chunks, cur_len) = st;
+    off = gguf_align_up(cur_len, align);
+    c1 = if off > cur_len then chunks.push(gguf_zero_pad(off - cur_len)) else chunks;
+    raw = pack_f32_tensor(vals);
+    (tensors.push(GgufTensorInfo(name:, dims:, ggml_type: #f32, offset: off)), c1.push(raw), off + raw.len)
+}
+
+/// Formats a layer-scoped GGUF tensor name `"blk.<idx>.<suffix>"` in `O(digits)` via `.concat("")`.
+local blk_name(idx: int, suffix: Utf8String) -> Utf8String {
+    n0 = if idx < 0 then 0 else idx;
+    digits = if n0 == 0 { "0" } else {
+        rev = loop {
+            initial .cur = n0;
+            initial .ds: [Utf8String] = [];
+            while cur > 0;
+            ds*.push(from_codepoint(MODEL_C[#asciiZero] + cur mod MODEL_C[#decBase]));
+            cur' = cur div MODEL_C[#decBase];
+        }.ds;
+        for i in 0..<rev.len {
+            idx = rev.len - 1 - i;
+            if idx >= 0 && idx < rev.len { rev[idx] } else { "" }
+        }.concat("")
+    };
+    ["blk.", digits, ".", suffix].concat("")
+}
+
+/// Serializes [model] (hyperparameters + all F32 weights) into a canonical GGUF v3 `Bytes` buffer.
+llama_model_to_gguf(model: LlamaModel) -> Bytes | GgufError {
+    c = model.cfg;
+    al = GGUF_SPEC[#defaultAlign];
+    kvs = [
+        GgufKv(key: "general.architecture", vtype: #string, str_val: "llama"),
+        GgufKv(key: "general.alignment", vtype: #uint32, int_val: al),
+        GgufKv(key: "llama.vocab_size", vtype: #uint32, int_val: c.vocab_size),
+        GgufKv(key: "llama.embedding_length", vtype: #uint32, int_val: c.dim),
+        GgufKv(key: "llama.feed_forward_length", vtype: #uint32, int_val: c.hidden_dim),
+        GgufKv(key: "llama.block_count", vtype: #uint32, int_val: c.n_layers),
+        GgufKv(key: "llama.attention.head_count", vtype: #uint32, int_val: c.n_heads),
+        GgufKv(key: "llama.attention.head_count_kv", vtype: #uint32, int_val: c.n_kv_heads),
+        GgufKv(key: "llama.context_length", vtype: #uint32, int_val: c.max_seq),
+        GgufKv(key: "llama.rope.freq_base", vtype: #float32, float_val: c.rope_theta),
+        GgufKv(key: "llama.attention.layer_norm_rms_epsilon", vtype: #float32, float_val: c.rms_eps),
+    ];
+    s0 = append_f32_tensor(([], [], 0), "token_embd.weight", [c.vocab_size, c.dim], model.tok_emb, al);
+    s1 = append_f32_tensor(s0, "output_norm.weight", [c.dim], model.final_norm, al);
+    s2 = append_f32_tensor(s1, "output.weight", [c.vocab_size, c.dim], model.lm_head, al);
+    kv_dim = c.n_kv_heads * (c.dim div c.n_heads);
+    lp = loop l {
+        initial .st = s2;
+        while l < c.n_layers && l < model.layers.len;
+        lw = model.layers[l];
+        p1 = append_f32_tensor(st, blk_name(l, "attn_norm.weight"), [c.dim], lw.attn_norm, al);
+        p2 = append_f32_tensor(p1, blk_name(l, "attn_q.weight"), [c.dim, c.dim], lw.wq, al);
+        p3 = append_f32_tensor(p2, blk_name(l, "attn_k.weight"), [kv_dim, c.dim], lw.wk, al);
+        p4 = append_f32_tensor(p3, blk_name(l, "attn_v.weight"), [kv_dim, c.dim], lw.wv, al);
+        p5 = append_f32_tensor(p4, blk_name(l, "attn_output.weight"), [c.dim, c.dim], lw.wo, al);
+        p6 = append_f32_tensor(p5, blk_name(l, "ffn_norm.weight"), [c.dim], lw.ffn_norm, al);
+        p7 = append_f32_tensor(p6, blk_name(l, "ffn_gate.weight"), [c.hidden_dim, c.dim], lw.w_gate, al);
+        p8 = append_f32_tensor(p7, blk_name(l, "ffn_up.weight"), [c.hidden_dim, c.dim], lw.w_up, al);
+        st' = append_f32_tensor(p8, blk_name(l, "ffn_down.weight"), [c.dim, c.hidden_dim], lw.w_down, al);
+    };
+    (all_ts, all_cs, _) = lp.st;
+    gguf_serialize(kvs, all_ts, gguf_join_bytes(all_cs), al)
+}
+
+/// Reads an integer KV or returns [fallback].
+local kv_int(f: GgufFile, key: Utf8String, fallback: int) -> int = match gguf_get_kv(f, key) {
+    #notFound -> fallback,
+    kv -> kv.int_val,
+};
+
+/// Reads a float KV or returns [fallback].
+local kv_f64(f: GgufFile, key: Utf8String, fallback: f64) -> f64 = match gguf_get_kv(f, key) {
+    #notFound -> fallback,
+    kv -> kv.float_val,
+};
+
+/// Loads an F32 tensor named [name] of [count] elements from parsed `GgufFile` [f], failing closed with
+/// `#ggufTruncated` when the tensor is absent or its payload is shorter than `count * 4` bytes.
+local load_f32(f: GgufFile, name: Utf8String, count: int) -> [f64] | #ggufTruncated = match gguf_get_tensor(
+    f,
+    name,
+) {
+    #notFound -> #ggufTruncated,
+    ti -> unpack_f32_tensor(f.tensor_data, ti.offset, count),
+};
+
+/// Loads all 9 F32 weight tensors for layer [l] from [f], failing closed with `#ggufTruncated`.
+local load_layer_weights(f: GgufFile, l: int, cfg: LlamaConfig, kv_dim: int) -> LlamaLayerWeights
+    | #ggufTruncated {
+    d = cfg.dim;
+    h = cfg.hidden_dim;
+    a1 = load_f32(f, blk_name(l, "attn_norm.weight"), d);
+    a2 = load_f32(f, blk_name(l, "attn_q.weight"), d * d);
+    a3 = load_f32(f, blk_name(l, "attn_k.weight"), kv_dim * d);
+    a4 = load_f32(f, blk_name(l, "attn_v.weight"), kv_dim * d);
+    a5 = load_f32(f, blk_name(l, "attn_output.weight"), d * d);
+    a6 = load_f32(f, blk_name(l, "ffn_norm.weight"), d);
+    a7 = load_f32(f, blk_name(l, "ffn_gate.weight"), h * d);
+    a8 = load_f32(f, blk_name(l, "ffn_up.weight"), h * d);
+    a9 = load_f32(f, blk_name(l, "ffn_down.weight"), d * h);
+    match a1 {
+        #ggufTruncated -> #ggufTruncated,
+        attn_norm -> match a2 {
+            #ggufTruncated -> #ggufTruncated,
+            wq -> match a3 {
+                #ggufTruncated -> #ggufTruncated,
+                wk -> match a4 {
+                    #ggufTruncated -> #ggufTruncated,
+                    wv -> match a5 {
+                        #ggufTruncated -> #ggufTruncated,
+                        wo -> match a6 {
+                            #ggufTruncated -> #ggufTruncated,
+                            ffn_norm -> match a7 {
+                                #ggufTruncated -> #ggufTruncated,
+                                w_gate -> match a8 {
+                                    #ggufTruncated -> #ggufTruncated,
+                                    w_up -> match a9 {
+                                        #ggufTruncated -> #ggufTruncated,
+                                        w_down -> LlamaLayerWeights(
+                                            attn_norm:,
+                                            wq:,
+                                            wk:,
+                                            wv:,
+                                            wo:,
+                                            ffn_norm:,
+                                            w_gate:,
+                                            w_up:,
+                                            w_down:,
+                                        ),
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Parses a GGUF v3 buffer [raw] into a runnable [LlamaModel].
+llama_model_from_gguf(raw: Bytes) -> LlamaModel | GgufError = match gguf_parse(raw) {
+    (f is GgufFile) -> {
+        vs = kv_int(f, "llama.vocab_size", 1);
+        dm = kv_int(f, "llama.embedding_length", MODEL_C[#minDim]);
+        hd = kv_int(f, "llama.feed_forward_length", 1);
+        nl = kv_int(f, "llama.block_count", 1);
+        nh = kv_int(f, "llama.attention.head_count", 1);
+        nk = kv_int(f, "llama.attention.head_count_kv", 1);
+        ms = kv_int(f, "llama.context_length", 1);
+        cfg = LlamaConfig(
+            vocab_size: if vs < 1 then 1 else vs,
+            dim: if dm < MODEL_MIN_DIM then MODEL_MIN_DIM else dm,
+            hidden_dim: if hd < 1 then 1 else hd,
+            n_layers: if nl < 1 then 1 else nl,
+            n_heads: if nh < 1 then 1 else nh,
+            n_kv_heads: if nk < 1 then 1 else nk,
+            max_seq: if ms < 1 then 1 else ms,
+            rope_theta: kv_f64(f, "llama.rope.freq_base", MODEL_F[#ropeTheta]),
+            rms_eps: kv_f64(f, "llama.attention.layer_norm_rms_epsilon", MODEL_F[#rmsEps]),
+        );
+        head_dim = cfg.dim div cfg.n_heads;
+        kv_dim = cfg.n_kv_heads * head_dim;
+        heads_ok = cfg.dim mod cfg.n_heads == 0
+            && head_dim >= MODEL_C[#minDim]
+            && cfg.n_kv_heads <= cfg.n_heads;
+        if !heads_ok || !kv_cache_dims_ok(cfg.n_layers, cfg.max_seq, kv_dim) { #ggufBadDims } else {
+            lp = loop l {
+                initial .ok = true;
+                initial .out: [LlamaLayerWeights] = [];
+                while l < cfg.n_layers && ok;
+                match load_layer_weights(f, l, cfg, kv_dim) {
+                    #ggufTruncated -> {
+                        ok' = false;
+                    },
+                    lw -> {
+                        out*.push(lw);
+                    },
+                };
+            };
+            tok_r = load_f32(f, "token_embd.weight", cfg.vocab_size * cfg.dim);
+            fn_r = load_f32(f, "output_norm.weight", cfg.dim);
+            lm_r = load_f32(f, "output.weight", cfg.vocab_size * cfg.dim);
+            if !lp.ok { #ggufTruncated } else {
+                match tok_r {
+                    #ggufTruncated -> #ggufTruncated,
+                    tok_emb -> match fn_r {
+                        #ggufTruncated -> #ggufTruncated,
+                        final_norm -> match lm_r {
+                            #ggufTruncated -> #ggufTruncated,
+                            lm_head -> LlamaModel(cfg:, tok_emb:, layers: lp.out, final_norm:, lm_head:),
+                        },
+                    },
+                }
+            }
+        }
+    },
+    e -> e,
+};
+
+// --- 4. Deterministic 2-Layer Toy Llama Constructor ---
+
+/// Generates a deterministic F32-exact pseudo-random weight vector of length [n] from [seed].
+local det_weights(n: int[0..], seed: int, scale: f64) -> [f64] = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    v = (i * MODEL_C[#detMulI] + seed * MODEL_C[#detMulSeed] + MODEL_C[#detAdd]) mod MODEL_C[#detMod]
+        - MODEL_C[#detBias];
+    // Quantize through F32 so original and GGUF-reloaded models match bit-for-bit.
+    w = f32_bits_to_f64(f64_to_f32_bits(f64(v) * scale));
+    out*.push(w);
+}.out;
+
+/// Constructs a tiny deterministic 2-layer Llama model
+/// (`dim=8, hidden=16, n_heads=4, n_kv_heads=2, vocab=16, max_seq=8`) with F32-exact weights for end-to-end
+/// GGUF round-trip verification.
+make_toy_llama_model() -> LlamaModel {
+    dim = MODEL_C[#toyDim];
+    hid = MODEL_C[#toyHidden];
+    kv_dim = MODEL_C[#toyKvDim];
+    cfg = LlamaConfig(
+        vocab_size: MODEL_C[#toyVocab],
+        dim:,
+        hidden_dim: hid,
+        n_layers: MODEL_C[#toyLayers],
+        n_heads: MODEL_C[#toyHeads],
+        n_kv_heads: MODEL_C[#toyKvHeads],
+        max_seq: MODEL_C[#toyMaxSeq],
+        rope_theta: MODEL_F[#ropeTheta],
+        rms_eps: f32_bits_to_f64(f64_to_f32_bits(MODEL_F[#rmsEps])),
+    );
+    ones_dim = fill_f64(dim, 1.0);
+    layers = loop l {
+        initial .out: [LlamaLayerWeights] = [];
+        while l < MODEL_C[#toyLayers];
+        s = (l + 1) * MODEL_C[#toyLayerSeedMul];
+        sc = MODEL_F[#toyLayerScale];
+        lw = LlamaLayerWeights(
+            attn_norm: ones_dim,
+            wq: det_weights(dim * dim, s + 1, sc),
+            wk: det_weights(kv_dim * dim, s + 2, sc),
+            wv: det_weights(kv_dim * dim, s + 3, sc),
+            wo: det_weights(dim * dim, s + 4, sc),
+            ffn_norm: ones_dim,
+            w_gate: det_weights(hid * dim, s + 5, sc),
+            w_up: det_weights(hid * dim, s + 6, sc),
+            w_down: det_weights(dim * hid, s + 7, sc),
+        );
+        out*.push(lw);
+    }.out;
+    tok_elems = MODEL_C[#toyVocab] * dim;
+    LlamaModel(
+        cfg:,
+        tok_emb: det_weights(tok_elems, MODEL_C[#toyTokSeed], MODEL_F[#toyTokScale]),
+        layers:,
+        final_norm: ones_dim,
+        lm_head: det_weights(tok_elems, MODEL_C[#toyHeadSeed], MODEL_F[#toyHeadScale]),
+    )
+}

@@ -1,0 +1,285 @@
+//! Wave O15-B general codegen optimizations: self-tail-call `FlatVec` LICM and borrowed `TupleGet` RC
+//! elision.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_o15b_fast.rs
+
+import codegen.abi_map.{ValRepr};
+import codegen.proof_fold_cfg.{push_child_regions_rev};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Eligibility record for borrowed `TupleGet` RC elision (`BorrowedTupleGetCandidate`).
+///
+/// ## Fields
+/// - [same_region_drop]: `true` when Perceus inserts exactly one `RcOp::Drop` in the defining region.
+/// - [dup_count]: Number of `RcOp::Dup` operations on the extracted value (must be `0`).
+/// - [only_pure_preds]: `true` when every use is a pure read-only predicate (`AtomIs`/`IsAnyAtom`).
+/// - [escapes_region]: `true` when the value appears in the region's results.
+struct BorrowedTupleGetCandidate {
+    same_region_drop: bool,
+    dup_count: int,
+    only_pure_preds: bool,
+    escapes_region: bool,
+}
+
+/// Returns `true` when [c] can elide both the `TupleGet` RC increment and its matching `RcOp::Drop`.
+can_elide_borrowed_tuple_get_rc(c: BorrowedTupleGetCandidate) -> bool = c.same_region_drop
+    && c.dup_count == 0
+    && c.only_pure_preds
+    && !c.escapes_region;
+
+/// Per-region RC summary maps used to identify borrowed `TupleGet` outputs.
+struct RegionRcStats { inc_vals: Set(int), dec_region: Map(int, int), dec_count: Map(int, int) }
+
+/// Borrowed `TupleGet` candidate metadata mapping an output value to `(def_region, subject_tuple)`.
+struct BorrowedTupleEntry { out_vid: ValueId, def_region: RegionId, tup_vid: ValueId }
+
+/// Returns `true` iff [kind] is a pure read-only predicate that never retains or escapes its input.
+is_readonly_borrow_pred(kind: NodeKind) -> bool = match kind {
+    #prim(#atomIs(_)) -> true,
+    #prim(#isAnyAtom) -> true,
+    #prim(#arrayLen) -> true,
+    #prim(#bytesLen) -> true,
+    #prim(#rangeLen) -> true,
+    #prim(#mapLen) -> true,
+    #prim(#setLen) -> true,
+    _ -> false,
+};
+
+/// Iteratively collects [body] and every transitively nested child region in [zir].
+collect_body_regions(zir: ZirModule, body: RegionId) -> [RegionId] = loop {
+    initial stk: [RegionId] = [body];
+    initial .regions: [RegionId] = [];
+    while stk.len > 0;
+    (rest, rid) = stk.pop();
+    if rid >= 0 && rid < zir.regions.len {
+        reg = zir.regions[rid];
+        regions*.push(rid);
+        next_stk = loop i {
+            initial .s = rest;
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < zir.nodes.len {
+                s' = push_child_regions_rev(zir, zir.nodes[nid].kind, s);
+            };
+        }.s;
+        stk' = next_stk;
+    } else {
+        stk' = rest;
+    };
+}.regions;
+
+/// Records Perceus RC increments and drops from [ops] occurring in [rid] into [st].
+local record_rc_ops(ops: [RcOp], rid: RegionId, st: RegionRcStats) -> RegionRcStats = loop i {
+    initial .cur = st;
+    while i < ops.len;
+    cur' = match ops[i] {
+        #dup(v) -> cur with { inc_vals = cur.inc_vals.insert(v) },
+        #tryReuse(v, _) -> cur with { inc_vals = cur.inc_vals.insert(v) },
+        #dropResidual(v, _) -> cur with { inc_vals = cur.inc_vals.insert(v) },
+        #drop(v) -> {
+            prev = if v in cur.dec_count then cur.dec_count[v] else 0;
+            cur with { dec_region = cur.dec_region.set(v, rid), dec_count = cur.dec_count.set(v, prev + 1) }
+        },
+        (#restitute(_, _, _) | #dismantleTake(_, _, _, _)) -> cur,
+    };
+}.cur;
+
+/// Aggregates RC increment/drop statistics across [regions] from [rc_plan].
+collect_region_rc_stats(regions: [RegionId], rc_plan: ModuleRcPlan) -> RegionRcStats = loop i {
+    initial .st = RegionRcStats(inc_vals: Set(), dec_region: Map(), dec_count: Map());
+    while i < regions.len;
+    rid = regions[i];
+    st' = match rc_plan_region(rc_plan, rid) {
+        #none -> st,
+        #some(rp) -> {
+            s1 = record_rc_ops(rp.entry_ops, rid, st);
+            s2 = record_rc_ops(rp.exit_ops, rid, s1);
+            loop j {
+                initial .cur = s2;
+                while j < rp.node_order.len;
+                nid = rp.node_order[j];
+                cur' = match rc_plan_node(rc_plan, nid) {
+                    #none -> cur,
+                    #some(nops) -> record_rc_ops(nops.post, rid, record_rc_ops(nops.pre, rid, cur)),
+                };
+            }.cur
+        },
+    };
+}.st;
+
+/// Returns `true` iff [ty] guarantees a valid tuple or atom-union subject for `TupleGet(idx)`.
+is_safe_borrowed_tuple_subject(ty: ZirType, idx: int) -> bool = match ty {
+    #tuple(elems) -> idx >= 0 && idx < elems.len,
+    #union(arms) -> arms.len > 0
+        && loop i {
+            initial .ok = true;
+            while i < arms.len && ok;
+            ok' = match arms[i] {
+                #atomAny -> true,
+                #atomSym(_) -> true,
+                #tuple(elems) -> idx >= 0 && idx < elems.len,
+                _ -> false,
+            };
+        }.ok,
+    _ -> false,
+};
+
+/// Returns `true` iff any node in [regions] drops, reuses, or drop-residuals [tup].
+tup_dropped_in_node(rc_plan: ModuleRcPlan, regions: [RegionId], tup: ValueId) -> bool = loop i {
+    initial .hit = false;
+    while i < regions.len && !hit;
+    hit' = match rc_plan_region(rc_plan, regions[i]) {
+        #none -> hit,
+        #some(rp) -> loop j {
+            initial .found = false;
+            while j < rp.node_order.len && !found;
+            found' = match rc_plan_node(rc_plan, rp.node_order[j]) {
+                #none -> found,
+                #some(nops) -> ops_drop_val(nops.pre, tup) || ops_drop_val(nops.post, tup),
+            };
+        }.found,
+    };
+}.hit;
+
+/// Returns `true` iff [ops] contains a `#drop`, `#tryReuse`, or `#dropResidual` targeting [val].
+local ops_drop_val(ops: [RcOp], val: ValueId) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] {
+        #drop(v) -> v == val,
+        #tryReuse(v, _) -> v == val,
+        #dropResidual(v, _) -> v == val,
+        _ -> false,
+    };
+}.hit;
+
+/// Returns `true` iff [ops] contains any `#dismantleTake`.
+local ops_has_dismantle(ops: [RcOp]) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] { #dismantleTake(_, _, _, _) -> true, _ -> false };
+}.hit;
+
+/// Collects raw `TupleGet` candidates in [regions] with single same-region drop and zero dups.
+local collect_tuple_get_candidates(
+    zir: ZirModule,
+    rc_plan: ModuleRcPlan,
+    regions: [RegionId],
+    stats: RegionRcStats,
+) -> [BorrowedTupleEntry] = loop i {
+    initial .cands: [BorrowedTupleEntry] = [];
+    while i < regions.len;
+    rid = regions[i];
+    if rid >= 0 && rid < zir.regions.len {
+        reg = zir.regions[rid];
+        cands' = loop j {
+            initial .acc = cands;
+            while j < reg.nodes.len;
+            nid = reg.nodes[j];
+            if nid >= 0 && nid < zir.nodes.len {
+                acc' = match zir.nodes[nid].kind {
+                    #prim(#tupleGet(idx)) -> {
+                        ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+                        outs: [ValueId] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
+                        if ins.len >= 1 && outs.len >= 1 {
+                            tup = ins[0];
+                            out = outs[0];
+                            safe_subj = match zir_edge_fact(zir, tup) {
+                                #none -> false,
+                                #some(ef) -> is_safe_borrowed_tuple_subject(ef.ty, idx),
+                            };
+                            no_dismantle = match rc_plan_node(rc_plan, nid) {
+                                #none -> true,
+                                #some(nops) -> !ops_has_dismantle(nops.pre) && !ops_has_dismantle(nops.post),
+                            };
+                            one_drop = out in stats.dec_count
+                                && stats.dec_count[out] == 1
+                                && out in stats.dec_region
+                                && stats.dec_region[out] == rid;
+                            if safe_subj && no_dismantle && !(out in stats.inc_vals) && one_drop {
+                                acc.push(BorrowedTupleEntry(out_vid: out, def_region: rid, tup_vid: tup))
+                            } else { acc }
+                        } else { acc }
+                    },
+                    _ -> acc,
+                };
+            };
+        }.acc;
+    };
+}.cands;
+
+/// Identifies `PrimOp::TupleGet` outputs in [body] that are only inspected by pure read-only predicates in
+/// the same region and dropped in that region, returning their [ValueId] set.
+collect_borrowed_tuple_gets(zir: ZirModule, body: RegionId, rc_plan: ModuleRcPlan) -> Set(int) {
+    regions = collect_body_regions(zir, body);
+    stats = collect_region_rc_stats(regions, rc_plan);
+    cands = collect_tuple_get_candidates(zir, rc_plan, regions, stats);
+    if cands.len == 0 { Set() } else {
+        cand_reg = loop i {
+            initial .m: Map(int, int) = Map();
+            while i < cands.len;
+            m*.set(cands[i].out_vid, cands[i].def_region);
+        }.m;
+        bad = collect_escaped_or_impure_uses(zir, regions, cand_reg);
+        loop i {
+            initial .ok_set: Set(int) = Set();
+            while i < cands.len;
+            c = cands[i];
+            if !(c.out_vid in bad) && !tup_dropped_in_node(rc_plan, regions, c.tup_vid) {
+                ok_set*.insert(c.out_vid);
+            };
+        }.ok_set
+    }
+}
+
+/// Scans [regions] to mark any candidate output that escapes a region result or feeds a non-predicate node.
+local collect_escaped_or_impure_uses(zir: ZirModule, regions: [RegionId], cand_reg: Map(int, int)) -> Set(
+    int,
+) = loop i {
+    initial .bad: Set(int) = Set();
+    while i < regions.len;
+    rid = regions[i];
+    if rid >= 0 && rid < zir.regions.len {
+        reg = zir.regions[rid];
+        b1 = loop r {
+            initial .s = bad;
+            while r < reg.results.len;
+            rv = reg.results[r];
+            if rv in cand_reg {
+                s*.insert(rv);
+            };
+        }.s;
+        bad' = loop j {
+            initial .s = b1;
+            while j < reg.nodes.len;
+            nid = reg.nodes[j];
+            if nid >= 0 && nid < zir.nodes.len {
+                pure_pred = is_readonly_borrow_pred(zir.nodes[nid].kind);
+                ins: [ValueId] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
+                s' = loop k {
+                    initial .cur = s;
+                    while k < ins.len;
+                    inp = ins[k];
+                    if inp in cand_reg && (!pure_pred || cand_reg[inp] != rid) {
+                        cur*.insert(inp);
+                    };
+                }.cur;
+            };
+        }.s;
+    };
+}.bad;
+
+/// Returns `true` iff [reprs] is a single boxed or niched word followed by zero or more `#unboxedUnit`s.
+is_single_boxed_word_return(reprs: [ValRepr]) -> bool = if reprs.len == 0 { false } else {
+    head_ok = match reprs[0] { #boxedWord -> true, #nichedPtr(_) -> true, _ -> false };
+    head_ok
+        && loop i {
+            initial .ok = true;
+            while i + 1 < reprs.len && ok;
+            ok' = reprs[i + 1] == #unboxedUnit;
+        }.ok
+};

@@ -1,0 +1,306 @@
+//! Pure-Zed unit tests for `driver.remarks` and `driver.rt_compile_jit`.
+//!
+//! Exercises optimization remark filter parsing/formatting, reactive and codegen remark emission, CLIF/vcode
+//! inspection report rendering (plain text and RFC 8259 JSON), and Layer-4 runtime Futamura JIT compilation,
+//! caching, lockstep eviction, fallback, argument resolution, and surface admission.
+
+import driver.middle_end.reactive_pass.{reactive_pass_stats_default};
+import driver.remarks.{
+    FuncCodegenInfo,
+    RemarkFilter,
+    collect_reactive_opt_remarks,
+    remark_filter_allows_reactive,
+    remark_filter_as_str,
+    remark_filter_is_enabled,
+    remark_filter_parse,
+    remarks_from_opt_stats,
+    render_inspect_report,
+};
+import driver.rt_compile_jit.{
+    RtJitEngine,
+    compute_rt_compile_key,
+    rt_jit_admit_surface_smoke,
+    rt_jit_compile_or_fetch,
+    rt_jit_engine_new,
+    rt_jit_lookup_handle,
+    rt_jit_resolve_call_args,
+    rt_jit_telemetry_zero,
+};
+import driver.rt_compile_jit.invoke.{host_default_target};
+import driver.s2_core.text.{str_contains_substr};
+import driver.s2_core.types.{OptStats, opt_stats_zero};
+import ds.id.{ints_eq};
+import hash.digest.{digest_eq, digest_from_bytes, digest_zero};
+import span.types.{span_synthetic};
+
+/// Checks that `remark_filter_parse(raw)` returns `#ok(want)` and roundtrips through `remark_filter_as_str`.
+local check_filter_roundtrip(raw: Utf8String, want: RemarkFilter) -> bool = match remark_filter_parse(raw) {
+    #err(_) -> false,
+    #ok(f) -> f == want && remark_filter_as_str(f) == raw,
+};
+
+/// Tests remark filter parsing, formatting, enablement, and reactive admission across all 6 variants.
+test_remarks_filter_parsing_and_predicates() -> bool {
+    ok_rt = check_filter_roundtrip("none", #rfNone)
+        && check_filter_roundtrip("all", #rfAll)
+        && check_filter_roundtrip("opt", #rfOpt)
+        && check_filter_roundtrip("reuse", #rfReuse)
+        && check_filter_roundtrip("tailcall", #rfTailCall)
+        && check_filter_roundtrip("reactive", #rfReactive);
+    ok_err = match remark_filter_parse("bogus") {
+        #ok(_) -> false,
+        #err(e) -> match e { #errRuntime(msg) -> str_contains_substr(msg, "invalid --remarks"), _ -> false },
+    };
+    ok_en = !remark_filter_is_enabled(#rfNone)
+        && remark_filter_is_enabled(#rfAll)
+        && remark_filter_is_enabled(#rfOpt)
+        && remark_filter_is_enabled(#rfReuse)
+        && remark_filter_is_enabled(#rfTailCall)
+        && remark_filter_is_enabled(#rfReactive);
+    ok_re = remark_filter_allows_reactive(#rfAll)
+        && remark_filter_allows_reactive(#rfOpt)
+        && remark_filter_allows_reactive(#rfReactive)
+        && !remark_filter_allows_reactive(#rfNone)
+        && !remark_filter_allows_reactive(#rfReuse)
+        && !remark_filter_allows_reactive(#rfTailCall);
+    ok_rt && ok_err && ok_en && ok_re
+}
+
+/// Tests reactive and optimization stat remark emission across all filters, opt levels, and zero counters.
+test_remarks_collection_and_opt_stats() -> bool {
+    sp = span_synthetic();
+    rz = reactive_pass_stats_default();
+    ra = rz with { hoisted_nodes = 2 };
+    ok_re = collect_reactive_opt_remarks(sp, ra, #rfNone).len == 0
+        && collect_reactive_opt_remarks(sp, rz, #rfReactive).len == 0
+        && collect_reactive_opt_remarks(sp, ra, #rfReactive).len > 0;
+    full = OptStats(
+        unboxed_scalars: 1,
+        elided_bounds_checks: 4,
+        reuse_sites: 2,
+        contified_lambdas: 3,
+        tail_calls_lowered: 5,
+    );
+    zero = opt_stats_zero();
+    r_none = remarks_from_opt_stats(sp, #none, full, #optFast, #rfNone);
+    r_all = remarks_from_opt_stats(sp, "my_fn", full, #optFast, #rfAll);
+    r_opt = remarks_from_opt_stats(sp, #none, full, #optSpeed, #rfOpt);
+    r_zero = remarks_from_opt_stats(sp, #none, zero, #optSpeed, #rfAll);
+    r_reuse = remarks_from_opt_stats(sp, #none, full, #optFast, #rfReuse);
+    r_tc = remarks_from_opt_stats(sp, #none, full, #optFast, #rfTailCall);
+    r_react = remarks_from_opt_stats(sp, #none, full, #optFast, #rfReactive);
+    ok_all = r_all.len == 4
+        && r_all[0].code.raw == "R_OPT_REUSE"
+        && str_contains_substr(r_all[0].headline, "in `my_fn`")
+        && r_all[1].code.raw == "R_OPT_CONTIFY"
+        && r_all[2].code.raw == "R_OPT_TAILCALL"
+        && r_all[3].code.raw == "R_OPT_BOUNDS";
+    ok_opt = r_opt.len == 4 && !str_contains_substr(r_opt[0].headline, "in `");
+    ok_filters = r_none.len == 0
+        && r_zero.len == 0
+        && r_reuse.len == 1
+        && r_reuse[0].code.raw == "R_OPT_REUSE"
+        && r_tc.len == 2
+        && r_tc[0].code.raw == "R_OPT_CONTIFY"
+        && r_tc[1].code.raw == "R_OPT_TAILCALL"
+        && r_react.len == 0;
+    ok_re && ok_all && ok_opt && ok_filters
+}
+
+/// Tests `render_inspect_report` in both JSON and plain-text modes for `#emitClif` and `#emitVCode`.
+test_remarks_render_inspect_report() -> bool {
+    full = OptStats(
+        unboxed_scalars: 1,
+        elided_bounds_checks: 4,
+        reuse_sites: 2,
+        contified_lambdas: 3,
+        tail_calls_lowered: 5,
+    );
+    f1 = FuncCodegenInfo(name: "f1", code_bytes: 32, clif: "fn f1()   \n", vcode: #none, opt_stats: full);
+    f2 = FuncCodegenInfo(
+        name: "f2",
+        code_bytes: 64,
+        clif: "fn f2()\n",
+        vcode: "ret  \n",
+        opt_stats: opt_stats_zero(),
+    );
+    j_empty = render_inspect_report([], #emitClif, true);
+    j_vcode = render_inspect_report([f1, f2], #emitVCode, true);
+    p_empty = render_inspect_report([], #emitClif, false);
+    p_clif = render_inspect_report([f1, f2], #emitClif, false);
+    p_vcode = render_inspect_report([f1, f2], #emitVCode, false);
+    ok_json = j_empty == "{\"schema\":\"zedc.inspect.v1\",\"emit\":\"clif\",\"functions\":[]}"
+        && str_contains_substr(j_vcode, "\"emit\":\"vcode\"")
+        && str_contains_substr(j_vcode, "\"name\":\"f1\"")
+        && str_contains_substr(j_vcode, "\"vcode\":null")
+        && str_contains_substr(j_vcode, "\"name\":\"f2\"")
+        && str_contains_substr(j_vcode, "\"reuse_sites\":2");
+    ok_plain = p_empty == ""
+        && str_contains_substr(
+            p_clif,
+            "; fn f1 (emit=clif, code_bytes=32, reuse=2, tail_calls=5, bounds_elided=4)\nfn f1()\n\n; fn f2 ",
+        )
+        && str_contains_substr(p_vcode, "; fn f1 (emit=vcode,")
+        && str_contains_substr(p_vcode, "\nret\n");
+    ok_json && ok_plain
+}
+
+/// Tests `rt_compile_jit` cache hit/miss, oversized skip, and FIFO lockstep eviction on capacity 2.
+test_rt_jit_compile_cache_and_eviction() -> bool {
+    e0 = rt_jit_engine_new(2);
+    host = host_default_target();
+    host_fast = host with { opt_level = 0 };
+    h0 = digest_zero();
+    h1 = digest_from_bytes([1]);
+    h2 = digest_from_bytes([2]);
+    h3 = digest_from_bytes([3]);
+    slots1 = [#siConst(10), #siDynamic];
+    r1 = rt_jit_compile_or_fetch(e0, h0, h1, #some(1), slots1, [1], host_fast, #none, false);
+    match r1 {
+        #err(_) -> false,
+        #ok((e1, out1)) -> match out1 {
+            #rjoFallback(_, _, _) -> false,
+            #rjoCompiled(k1, _, _, _, rt_h1, jit_h1, c1) -> {
+                lu_hit = rt_jit_lookup_handle(e1, k1.to_hex);
+                lu_miss = rt_jit_lookup_handle(e1, "missing");
+                r_hit = rt_jit_compile_or_fetch(e1, h0, h1, #some(1), slots1, [1], host_fast, #none, false);
+                match r_hit {
+                    #err(_) -> false,
+                    #ok((e2, out_hit)) -> {
+                        ok_hit = match out_hit {
+                            #rjoCompiled(_, _, _, _, rth, jith, ch) -> rth && jith && ch,
+                            _ -> false,
+                        };
+                        r_over = rt_jit_compile_or_fetch(e2, h1, h2, #none, [], [], host, #none, true);
+                        match r_over {
+                            #err(_) -> false,
+                            #ok((e3, out_over)) -> {
+                                ok_over = match out_over {
+                                    #rjoCompiled(ko, _, _, _, _, _, co) -> !co
+                                        && rt_jit_lookup_handle(e3, ko.to_hex) is #none,
+                                    _ -> false,
+                                };
+                                r_ins2 = rt_jit_compile_or_fetch(
+                                    e3,
+                                    h1,
+                                    h2,
+                                    #none,
+                                    [],
+                                    [],
+                                    host,
+                                    #none,
+                                    false,
+                                );
+                                match r_ins2 {
+                                    #err(_) -> false,
+                                    #ok((e4, _)) -> {
+                                        r_ev = rt_jit_compile_or_fetch(
+                                            e4,
+                                            h2,
+                                            h3,
+                                            #none,
+                                            [],
+                                            [],
+                                            host,
+                                            #none,
+                                            false,
+                                        );
+                                        match r_ev {
+                                            #err(_) -> false,
+                                            #ok((e5, _)) -> !rt_h1
+                                                && !jit_h1
+                                                && c1
+                                                && !(lu_hit is #none)
+                                                && lu_miss is #none
+                                                && ok_hit
+                                                && ok_over
+                                                && e5.telemetry.rt_cache_hits == 1
+                                                && e5.telemetry.jit_cache_hits == 1
+                                                && e5.telemetry.jit_evictions == 1
+                                                && e5.telemetry.active_jit_modules == 2
+                                                && rt_jit_lookup_handle(e5, k1.to_hex) is #none,
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Tests `rt_compile_jit` engine init, content keys, target refusal, zero-cap eviction, and fallback.
+test_rt_jit_init_refusal_and_fallback() -> bool {
+    t0 = rt_jit_telemetry_zero();
+    e_clamp = rt_jit_engine_new(0);
+    e0 = rt_jit_engine_new(2);
+    host = host_default_target();
+    bad_tgt = host with { target_id = "aarch64-macos", arch = "aarch64", os = "macos" };
+    h0 = digest_zero();
+    h1 = digest_from_bytes([1]);
+    k_none = compute_rt_compile_key(h0, #none, [], host);
+    k_some = compute_rt_compile_key(h0, #some(3), [#siDynamic, #siConst(99)], host);
+    ok_init = t0.jit_compiles == 0
+        && t0.active_jit_modules == 0
+        && e_clamp.max_entries == 1
+        && e0.max_entries == 2
+        && k_none.to_hex.byte_len == 64
+        && !digest_eq(k_none, k_some);
+    ok_mismatch = match rt_jit_compile_or_fetch(e0, h0, h1, #none, [], [], bad_tgt, #none, false) {
+        #err(#rjeTargetMismatch(tid, hid)) -> tid == "aarch64-macos" && hid == "x86_64-linux",
+        _ -> false,
+    };
+    e_zero = RtJitEngine(
+        host_target: host,
+        max_entries: 0,
+        handles: Map(),
+        insertion_order: [],
+        telemetry: rt_jit_telemetry_zero(),
+    );
+    ok_zero_cap = match rt_jit_compile_or_fetch(e_zero, h0, h1, #none, [], [], host, #none, false) {
+        #err(_) -> false,
+        #ok((ez1, _)) -> ez1.telemetry.jit_evictions == 1 && ez1.telemetry.active_jit_modules == 1,
+    };
+    slots1 = [#siConst(10), #siDynamic];
+    ok_fb = match rt_jit_compile_or_fetch(e0, h0, h1, #some(1), slots1, [1], host, "poly-guard", false) {
+        #err(_) -> false,
+        #ok((ef, out_fb)) -> match out_fb {
+            #rjoFallback(_, reason, #some(fid)) -> reason == "poly-guard"
+                && fid == 1
+                && ef.telemetry.fallback_executions == 1,
+            _ -> false,
+        },
+    };
+    ok_init && ok_mismatch && ok_zero_cap && ok_fb
+}
+
+/// Tests `rt_jit_resolve_call_args` and `rt_jit_admit_surface_smoke` across success and failure arms.
+test_rt_jit_args_and_surface_smoke() -> bool {
+    h0 = digest_zero();
+    slots = [#siConst(10), #siDynamic];
+    out_entry = #rjoCompiled(h0, h0, #none, [], false, false, true);
+    out_fn = #rjoCompiled(h0, h0, #some(1), [1], false, false, true);
+    out_fb = #rjoFallback(h0, "poly", #some(1));
+    ok_entry_empty = match rt_jit_resolve_call_args(out_entry, [], []) {
+        #ok(xs) -> xs.len == 0,
+        #err(_) -> false,
+    };
+    ok_entry_err = match rt_jit_resolve_call_args(out_entry, [], [7, 8]) {
+        #err(#rjeArityMismatch(exp, got)) -> exp == 0 && got == 2,
+        _ -> false,
+    };
+    ok_fn = match rt_jit_resolve_call_args(out_fn, slots, [42]) {
+        #ok(xs) -> ints_eq(xs, [42]),
+        #err(_) -> false,
+    };
+    ok_fb = match rt_jit_resolve_call_args(out_fb, slots, [42]) {
+        #ok(xs) -> ints_eq(xs, [10, 42]),
+        #err(_) -> false,
+    };
+    exports = Set("add");
+    ok_smoke = rt_jit_admit_surface_smoke("compile(add, 1, true, \"hi\")", exports)
+        && !rt_jit_admit_surface_smoke("compile(missing, 1)", exports);
+    ok_entry_empty && ok_entry_err && ok_fn && ok_fb && ok_smoke
+}

@@ -1,0 +1,431 @@
+//! Strictly iterative worklist driver for the sealed LCF proof kernel.
+//!
+//! Mirrors: crates/zed-verify/src/proof_kernel/check.rs and `ProofKernel::verify` from `context.rs`,
+//! dispatching all 10 normative `ProofTerm` constructors iteratively without native recursion and sealing
+//! verified propositions into content-addressed `Theorem` values.
+
+import verify.proof_kernel.check_rules.{
+    RuleStateWork,
+    check_cases,
+    check_induction,
+    check_rewrite,
+    check_use,
+};
+import verify.proof_kernel.check_state.{
+    CheckState,
+    VerifyWork,
+    Work,
+    chain_op,
+    check_state_add_dep,
+    check_state_lower_grade,
+    check_state_new,
+    check_state_pop_hyps,
+    check_state_push_hyp,
+    check_state_restore_hidden,
+};
+import verify.proof_kernel.context.{
+    LawContext,
+    Theorem,
+    grade_tag,
+    law_context_get,
+    law_context_reflect_proc,
+    max_proof_steps,
+    theorem_hash_tag,
+    theorem_seal,
+};
+import verify.proof_kernel.error.{ProofError, ReflectDigestErr, ReflectGradeErr};
+import verify.proof_kernel.eval_exhaustive.{eval_exhaustive};
+import verify.proof_kernel.expr.{ProofExpr, binop_eq, expr_binary, expr_bool};
+import verify.proof_kernel.expr_ops.{expr_eq};
+import verify.proof_kernel.hash.{expr_digest};
+import verify.proof_kernel.linear_bind.{verify_domain_step};
+import verify.proof_kernel.reflect.{run_reflect_proc};
+import verify.proof_kernel.term.{ChainKind, LawId, ProofTerm};
+import hash.digest.{Digest, digest_eq};
+import hash.hasher.{hasher_new};
+import verify.grade.{Grade, grade_ge};
+import zir.arr.{sort_ints};
+
+/// Module-local constant map.
+local CONSTS = {
+    #pkcUtf8AsciiLim -> 128,
+    #pkcUtf82bLim -> 224,
+    #pkcUtf83bLim -> 240,
+    #pkcUtf82bMask -> 31,
+    #pkcUtf83bMask -> 15,
+    #pkcUtf8PayloadMask -> 63,
+    #pkcUtf8Shift6 -> 6,
+    #pkcUtf8Shift12 -> 12,
+    #pkcUtf84bLen -> 4,
+};
+
+/// Returns `true` when Unicode scalar codepoint [cp] has the Unicode `White_Space` property.
+///
+/// Matches Rust's `char::is_whitespace()` across all 25 Unicode `White_Space` scalars so `#assume`
+/// whitespace-only rejection matches `why.trim().is_empty()` identically.
+///
+/// ## Params
+/// - [cp]: Valid Unicode scalar codepoint.
+///
+/// ## Returns
+/// `true` iff [cp] is Unicode whitespace.
+local is_unicode_whitespace(
+    cp: int,
+) -> bool = cp is int[9..=13, 32, 133, 160, 5760, 8192..=8202, 8232, 8233, 8239, 8287, 12288];
+
+/// Returns `true` when UTF-8 string [s] is empty or contains only Unicode whitespace.
+///
+/// Decodes each multi-byte UTF-8 sequence in [s] and tests [is_unicode_whitespace].
+///
+/// ## Params
+/// - [s]: Candidate `#assume` justification string.
+///
+/// ## Returns
+/// `true` iff `s.trim().is_empty()` under Unicode `White_Space`. Reads byte at [idx] from [s], returning
+/// [fallback] if out of bounds.
+local utf8_byte(s: Utf8String, idx: int, fallback: int) -> int = s.byte_at(idx)
+    else #outOfBounds -> @sentinel fallback;
+
+local is_blank_utf8(s: Utf8String) -> bool = loop {
+    initial i = 0;
+    initial blank = true;
+    while i < s.byte_len && blank;
+    b0 = utf8_byte(s, i, 0);
+    if b0 < CONSTS[#pkcUtf8AsciiLim] {
+        if !is_unicode_whitespace(b0) {
+            blank' = false;
+        };
+        i' = i + 1;
+    } else if b0 < CONSTS[#pkcUtf82bLim] {
+        b1 = utf8_byte(s, i + 1, CONSTS[#pkcUtf8AsciiLim]);
+        cp = bitOr(
+            shl(bitAnd(b0, CONSTS[#pkcUtf82bMask]), CONSTS[#pkcUtf8Shift6]),
+            bitAnd(b1, CONSTS[#pkcUtf8PayloadMask]),
+        );
+        if !is_unicode_whitespace(cp) {
+            blank' = false;
+        };
+        i' = i + 2;
+    } else if b0 < CONSTS[#pkcUtf83bLim] {
+        b1 = utf8_byte(s, i + 1, CONSTS[#pkcUtf8AsciiLim]);
+        b2 = utf8_byte(s, i + 2, CONSTS[#pkcUtf8AsciiLim]);
+        cp = bitOr(
+            shl(bitAnd(b0, CONSTS[#pkcUtf83bMask]), CONSTS[#pkcUtf8Shift12]),
+            bitOr(
+                shl(bitAnd(b1, CONSTS[#pkcUtf8PayloadMask]), CONSTS[#pkcUtf8Shift6]),
+                bitAnd(b2, CONSTS[#pkcUtf8PayloadMask]),
+            ),
+        );
+        if !is_unicode_whitespace(cp) {
+            blank' = false;
+        };
+        i' = i + 3;
+    } else {
+        // 4-byte UTF-8 scalars (U+10000..U+10FFFF) contain no Unicode White_Space characters.
+        blank' = false;
+        i' = i + CONSTS[#pkcUtf84bLen];
+    };
+    blank'
+};
+
+/// Validates a `#chain` transitivity step and queues step `0` on [work].
+///
+/// Mirrors `proof_kernel::check::check_chain`.
+///
+/// ## Params
+/// - [goal]: Current goal proposition.
+/// - [kind]: Equality or implication chain relation.
+/// - [claims]: Intermediate claim list.
+/// - [steps]: Per-step subproof terms.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// `#ok([Work])` or `#err(#invalidChainStructure | #chainGoalMismatch)`.
+local check_chain(
+    goal: ProofExpr,
+    kind: ChainKind,
+    claims: [ProofExpr],
+    steps: [ProofTerm],
+    work: [Work],
+) -> #ok([Work]) | #err(ProofError) = if claims.len < 2 || claims.len != steps.len + 1 {
+    #err(#invalidChainStructure)
+} else if steps.len > max_proof_steps() {
+    msg = "proof verification step budget exceeded";
+    #err(#evalFailed(msg))
+} else {
+    expected_op = chain_op(kind);
+    match goal {
+        #binary(b) -> {
+            first = claims[0];
+            last = claims[claims.len - 1];
+            if !binop_eq(b.op, expected_op) || !expr_eq(b.lhs, first) || !expr_eq(b.rhs, last) {
+                #err(#chainGoalMismatch)
+            } else {
+                next_work = loop {
+                    initial i = steps.len - 1;
+                    initial acc = work;
+                    while i >= 0;
+                    step_goal = expr_binary(expected_op, claims[i], claims[i + 1]);
+                    acc' = acc.push(#verify(VerifyWork(goal: step_goal, term: steps[i])));
+                    i' = i - 1;
+                    acc'
+                };
+                #ok(next_work)
+            }
+        },
+        _ -> #err(#chainGoalMismatch),
+    }
+};
+
+/// Validates an `#implies` introduction step, pushing `assume` onto the scoped hypothesis stack.
+///
+/// Mirrors `proof_kernel::check::check_implies`.
+///
+/// ## Params
+/// - [st]: Active `CheckState`.
+/// - [goal]: Current goal proposition (must be `assume => rhs`).
+/// - [assume]: Declared antecedent proposition.
+/// - [then_term]: Subproof of consequent under [assume].
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// `#ok(RuleStateWork)` or `#err(#impliesGoalMismatch)`.
+local check_implies(
+    st: CheckState,
+    goal: ProofExpr,
+    assume: ProofExpr,
+    then_term: ProofTerm,
+    work: [Work],
+) -> #ok(RuleStateWork) | #err(ProofError) = match goal {
+    #binary(b) -> match b.op {
+        #implies -> if !expr_eq(b.lhs, assume) { #err(#impliesGoalMismatch) } else {
+            next_work = work.push(#popHyps(1)).push(#verify(VerifyWork(goal: b.rhs, term: then_term)));
+            next_st = check_state_push_hyp(st, b.lhs);
+            #ok(RuleStateWork(state: next_st, work: next_work))
+        },
+        _ -> #err(#impliesGoalMismatch),
+    },
+    _ -> #err(#impliesGoalMismatch),
+};
+
+/// Validates a `#reflect` step enforcing `grade >= #proved`, bound procedure, digest, and truth.
+///
+/// Mirrors `proof_kernel::check::check_reflect`.
+///
+/// ## Params
+/// - [st]: Active `CheckState`.
+/// - [goal]: Current goal proposition.
+/// - [sound]: Soundness law identifier.
+/// - [formula]: Reified formula matching [goal].
+/// - [formula_digest]: Declared canonical `Domain::Cert` digest of [formula].
+///
+/// ## Returns
+/// `#ok(CheckState)` or `#err(ProofError)`.
+local check_reflect(
+    st: CheckState,
+    goal: ProofExpr,
+    sound: LawId,
+    formula: ProofExpr,
+    formula_digest: Digest,
+) -> #ok(CheckState) | #err(ProofError) = match law_context_get(st.ctx, sound) {
+    #none -> #err(#unknownLaw(sound)),
+    #some(entry) -> if !grade_ge(entry.grade, #proved) {
+        #err(#reflectSoundnessNotProved(ReflectGradeErr(law_id: sound, grade: entry.grade)))
+    } else {
+        match law_context_reflect_proc(st.ctx, sound) {
+            #none -> #err(#reflectNotBound(sound)),
+            #some(proc) -> {
+                actual = expr_digest(formula);
+                if !digest_eq(actual, formula_digest) {
+                    #err(#reflectDigestMismatch(ReflectDigestErr(expected: formula_digest, actual:)))
+                } else if !expr_eq(formula, goal) {
+                    #err(#reflectFormulaGoalMismatch)
+                } else if !run_reflect_proc(proc, formula) { #err(#reflectDecisionFalse) } else {
+                    s1 = check_state_add_dep(st, sound);
+                    #ok(check_state_lower_grade(s1, entry.grade))
+                }
+            },
+        }
+    },
+};
+
+/// Dispatches one `#verify` work item across all 10 normative `ProofTerm` constructors.
+///
+/// Mirrors `proof_kernel::check::step_verify`.
+///
+/// ## Params
+/// - [st]: Active `CheckState`.
+/// - [goal]: Target goal proposition.
+/// - [term]: Proof term to verify.
+/// - [work]: Active worklist stack.
+///
+/// ## Returns
+/// `#ok(RuleStateWork)` or `#err(ProofError)`.
+local step_verify(st: CheckState, goal: ProofExpr, term: ProofTerm, work: [Work]) -> #ok(RuleStateWork)
+    | #err(ProofError) = match term {
+    #eval(e) -> match eval_exhaustive(e.domains, e.max_points, st.hyps, goal) {
+        #err(err) -> #err(err),
+        #ok -> #ok(RuleStateWork(state: st, work:)),
+    },
+    #domain(d) -> match verify_domain_step(d.var_map, d.problem, d.cert, st.hyps, goal) {
+        #err(err) -> #err(err),
+        #ok -> #ok(RuleStateWork(state: st, work:)),
+    },
+    #rewrite(r) -> match check_rewrite(st, goal, r.rule, r.direction, r.at, r.bindings) {
+        #err(err) -> #err(err),
+        #ok(next_st) -> #ok(RuleStateWork(state: next_st, work:)),
+    },
+    #chain(ch) -> match check_chain(goal, ch.kind, ch.claims, ch.steps, work) {
+        #err(err) -> #err(err),
+        #ok(next_work) -> #ok(RuleStateWork(state: st, work: next_work)),
+    },
+    #cases(cs) -> match check_cases(st, goal, cs.on, cs.domain, cs.arms, work) {
+        #err(err) -> #err(err),
+        #ok(next_work) -> #ok(RuleStateWork(state: st, work: next_work)),
+    },
+    #induction(ind) -> check_induction(st, goal, ind.on, ind.base, ind.step, work),
+    #use(u) -> match check_use(st, goal, u.rule, u.args) {
+        #err(err) -> #err(err),
+        #ok(next_st) -> #ok(RuleStateWork(state: next_st, work:)),
+    },
+    #implies(imp) -> check_implies(st, goal, imp.assume, imp.then_proof, work),
+    #reflect(rf) -> match check_reflect(st, goal, rf.sound, rf.formula, rf.formula_digest) {
+        #err(err) -> #err(err),
+        #ok(next_st) -> #ok(RuleStateWork(state: next_st, work:)),
+    },
+    #assume(a) -> if is_blank_utf8(a.why) { #err(#emptyAssumeReason) } else {
+        #ok(RuleStateWork(state: check_state_lower_grade(st, #assumed), work:))
+    },
+};
+
+/// Computes the canonical `Domain::Cert` BLAKE3 digest of a sealed `Theorem`.
+///
+/// Mirrors `proof_kernel::check::compute_theorem_digest` bit-for-bit.
+///
+/// ## Params
+/// - [ctx]: Law context providing cited law digests.
+/// - [prop]: Verified proposition.
+/// - [grade]: Achieved monotonic grade.
+/// - [law_deps]: Sorted deduplicated cited `LawId` list.
+///
+/// ## Returns
+/// Canonical 32-byte `Digest`.
+local compute_theorem_digest(ctx: LawContext, prop: ProofExpr, grade: Grade, law_deps: [LawId]) -> Digest {
+    h0 = hasher_new(#cert)
+        .write_str(theorem_hash_tag())
+        .write_digest(expr_digest(prop))
+        .write_tag(grade_tag(grade))
+        .write_u64(law_deps.len);
+    final_h = loop i {
+        initial h = h0;
+        while i < law_deps.len;
+        id = law_deps[i];
+        h_id = h.write_u64(id.raw);
+        h' = match law_context_get(ctx, id) {
+            #none -> h_id,
+            #some(entry) -> h_id.write_digest(entry.digest),
+        };
+        h'
+    };
+    final_h.finish
+}
+
+/// Verifies [term] against [goal] under [ctx] using a strictly iterative worklist.
+///
+/// Mirrors `proof_kernel::check::verify_proof`.
+///
+/// ## Params
+/// - [ctx]: Sealed `LawContext` registry.
+/// - [goal]: Target proposition to prove.
+/// - [term]: Untrusted `ProofTerm` witness.
+///
+/// ## Returns
+/// `#ok(Theorem)` when every check succeeds, or `#err(ProofError)` on the first failure.
+verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) | #err(ProofError) {
+    res = loop {
+        initial .st = check_state_new(ctx);
+        initial work: [Work] = [#verify(VerifyWork(goal:, term:))];
+        initial steps_used = 0;
+        initial .ok = true;
+        initial .err: ProofError = #emptyAssumeReason;
+        while work.len > 0 && ok;
+        (rest, item) = work.pop();
+        if steps_used >= max_proof_steps() {
+            ok' = false;
+            err' = #evalFailed("proof verification step budget exceeded");
+            work' = rest;
+        } else {
+            steps_used' = steps_used + 1;
+            step = match item {
+                #verify(v) -> match step_verify(st, v.goal, v.term, rest) {
+                    #err(e) -> {
+                        .ok = false;
+                        .err = e;
+                        .st = st;
+                        .work = rest;
+                    },
+                    #ok(next) -> {
+                        .ok = true;
+                        .err = err;
+                        .st = next.state;
+                        .work = next.work;
+                    },
+                },
+                #popHyps(n) -> {
+                    .ok = true;
+                    .err = err;
+                    .st = check_state_pop_hyps(st, n);
+                    .work = rest;
+                },
+                #pushHyps(hs) -> {
+                    next_st = loop i {
+                        initial acc = st;
+                        while i < hs.len;
+                        acc' = check_state_push_hyp(acc, hs[i]);
+                        acc'
+                    };
+                    {
+                        .ok = true;
+                        .err = err;
+                        .st = next_st;
+                        .work = rest;
+                    }
+                },
+                #restoreHidden(hidden) -> {
+                    .ok = true;
+                    .err = err;
+                    .st = check_state_restore_hidden(st, hidden);
+                    .work = rest;
+                },
+            };
+            ok' = step.ok;
+            err' = step.err;
+            st' = step.st;
+            work' = step.work;
+        };
+    };
+    if !res.ok { #err(res.err) } else {
+        sorted_raws = sort_ints(res.st.law_deps.keys);
+        law_deps = loop i {
+            initial out: [LawId] = [];
+            while i < sorted_raws.len;
+            raw = sorted_raws[i];
+            out' = out.push(LawId(raw:));
+            out'
+        };
+        digest = compute_theorem_digest(ctx, goal, res.st.grade, law_deps);
+        #ok(theorem_seal(goal, res.st.grade, digest, law_deps))
+    }
+}
+
+/// Public LCF proof-kernel verification entry point mirroring `ProofKernel::verify`.
+///
+/// ## Params
+/// - [ctx]: Sealed `LawContext` registry.
+/// - [goal]: Target proposition to verify.
+/// - [term]: Untrusted `ProofTerm` witness.
+///
+/// ## Returns
+/// `#ok(Theorem)` on acceptance, or `#err(ProofError)` on rejection.
+proof_kernel_verify(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem)
+    | #err(ProofError) = verify_proof(ctx, goal, term);

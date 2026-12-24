@@ -1,0 +1,453 @@
+//! Unit tests for `zir.rc_verify_ext.owned_fwd`.
+//!
+//! Exercises `record_else_owned_fwd` across missing plans, borrowed and mismatched slots, scalar and
+//! duplicate inputs, outer captures in body/arm/default regions, body-call restitution checks (explicit and
+//! wildcard default arms), and handler dead-on-entry marking.
+
+import ds.bitset.{BitSet, bitset_insert, bitset_with_capacity};
+import intern.interner.{SymId, sym_id};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId, id_span_empty, id_span_new};
+import zir.rc_liveness.{ModuleLiveness, analyze_liveness};
+import zir.rc_model.{
+    ModuleRcPlan,
+    NodeRcOps,
+    RcPlanError,
+    RegionRcPlan,
+    module_rc_plan_empty,
+    node_rc_ops_empty,
+    region_rc_plan_empty,
+};
+import zir.rc_outcomes_types.{
+    FuncOutcomeSummary,
+    ModuleOutcomes,
+    callee_restitute_empty,
+    module_outcomes_empty,
+};
+import zir.rc_plan.{OwnershipMode};
+import zir.rc_verify.base.{VerifyExt, verify_ext_is_dead_on_entry, verify_ext_is_else_owned_fwd};
+import zir.rc_verify_ext.owned_fwd.{record_else_owned_fwd};
+
+/// Creates an empty `VerifyExt` table.
+///
+/// ## Returns
+/// Empty `VerifyExt`.
+local empty_ext() -> VerifyExt = VerifyExt(
+    region_moved_outer: Map(),
+    dead_on_entry: Map(),
+    gamma_consumed: Map(),
+    else_shells: Map(),
+    region_else_shells: Map(),
+    else_owned_fwd: Map(),
+    callee_restitute: callee_restitute_empty(),
+    gamma_restituted_sources: Map(),
+);
+
+/// Builds a `ModuleOutcomes` with one function (`fid = 0`) having [possible_atoms], [unknown], and
+/// [untouched_tags] leaving slot `0` untouched.
+///
+/// ## Params
+/// - [possible_atoms]: Possible returned atoms of callee `0`.
+/// - [unknown]: Whether callee `0` may return an unknown atom.
+/// - [untouched_tags]: Atom tags on which param `0` is untouched.
+///
+/// ## Returns
+/// Configured `ModuleOutcomes`.
+local mk_outcomes(possible_atoms: [SymId], unknown: bool, untouched_tags: [SymId]) -> ModuleOutcomes {
+    (bits, _) = bitset_insert(bitset_with_capacity(2), 0);
+    by_tag = loop i {
+        initial acc: Map(int, BitSet) = {};
+        while i < untouched_tags.len;
+        acc' = acc.set(untouched_tags[i].raw, bits);
+        acc'
+    };
+    summary = FuncOutcomeSummary(possible_atoms:, may_return_unknown_atom: unknown, untouched_by_tag: by_tag);
+    ModuleOutcomes(funcs: [summary], present: [true])
+}
+
+/// Configuration knobs for constructing an `ElseHandle` owned-forward fixture module.
+///
+/// ## Fields
+/// - [eh_inputs]: Inputs to `ElseHandle` node `0`.
+/// - [body_params]: Number of params on `r1` (`0`, `1`, or `2`).
+/// - [body_has_result]: Whether `r1` yields `v_call_out`.
+/// - [extra_body_use]: Optional value used by trailing body node `2` (`-1` for none).
+/// - [arm_cap]: Optional outer value captured in arm handler `r2` (`-1` for none).
+/// - [def_cap]: Optional outer value captured in default handler `r3` (`-1` for none).
+/// - [has_default]: Whether `ElseHandle` has default arm `r3`.
+/// - [arm_param_count]: Number of params on `r2` (`1` omits forwarded slot `k+1`, `2` includes it).
+/// - [arm_handler_oob]: When `true`, explicit arm 0 points to out-of-bounds region `99`.
+local struct FwdCfg {
+    eh_inputs: [ValueId],
+    body_params: int,
+    body_has_result: bool,
+    extra_body_use: int,
+    arm_cap: int,
+    def_cap: int,
+    has_default: bool,
+    arm_param_count: int,
+    arm_handler_oob: bool,
+}
+
+/// Returns a baseline valid `FwdCfg` forwarding `v0` (string) into `r1` with explicit arm `r2` (`tag 1`).
+///
+/// ## Returns
+/// Default valid `FwdCfg`.
+local base_cfg() -> FwdCfg = FwdCfg(
+    eh_inputs: [0],
+    body_params: 1,
+    body_has_result: true,
+    extra_body_use: -1,
+    arm_cap: -1,
+    def_cap: -1,
+    has_default: false,
+    arm_param_count: 2,
+    arm_handler_oob: false,
+);
+
+/// Builds a `ZirModule` from [cfg].
+///
+/// Values: `v0` (r0 param0, `#str`), `v1` (r0 param1, `#int`), `v2` (r1 param0, `#str`), `v3` (r1 param1,
+/// `#str`), `v4` (r1 call out, `#int`), `v5` (r0 eh out, `#int`), `v6` (r2 param0, `#int`), `v7` (r2 param1,
+/// `#str`), `v8` (r3 param0, `#int`), `v9` (r3 param1, `#str`), `v10` (r4 callee param0, `#str`). Nodes: `n0`
+/// elseHandle in r0, `n1` direct call to `fid 0` in r1, `n2` optional extra node in r1, `n3` optional capture
+/// node in r2, `n4` optional capture node in r3.
+///
+/// ## Params
+/// - [cfg]: Fixture configuration.
+///
+/// ## Returns
+/// Constructed `ZirModule`.
+local mk_fwd_module(cfg: FwdCfg) -> ZirModule {
+    sp = span_synthetic();
+    // Pool layout: eh_inputs, [call_in], [4], [5], [extra_body_use], [arm_cap], [def_cap].
+    eh_in_len = cfg.eh_inputs.len;
+    call_in_idx = eh_in_len;
+    call_arg = if cfg.body_params >= 2 then 3 else 2;
+    vp1 = cfg.eh_inputs.push(call_arg).push(4).push(5);
+    extra_in_span = if cfg.extra_body_use >= 0 { id_span_new(vp1.len, 1) } else { id_span_empty() };
+    vp2 = if cfg.extra_body_use >= 0 { vp1.push(cfg.extra_body_use) } else { vp1 };
+    arm_in_span = if cfg.arm_cap >= 0 { id_span_new(vp2.len, 1) } else { id_span_empty() };
+    vp3 = if cfg.arm_cap >= 0 { vp2.push(cfg.arm_cap) } else { vp2 };
+    def_in_span = if cfg.def_cap >= 0 { id_span_new(vp3.len, 1) } else { id_span_empty() };
+    vp4 = if cfg.def_cap >= 0 { vp3.push(cfg.def_cap) } else { vp3 };
+    arm_h = if cfg.arm_handler_oob then 99 else 2;
+    arms = [ElseArm(atom: sym_id(1), handler: arm_h)];
+    def_opt: OptRegionId = if cfg.has_default then #some(3) else #none;
+    n0 = Node(
+        region: 0,
+        kind: #elseHandle(1, id_span_new(0, 1), def_opt),
+        inputs: id_span_new(0, eh_in_len),
+        outputs: id_span_new(call_in_idx + 2, 1),
+    );
+    n1 = Node(
+        region: 1,
+        kind: #apply(#direct(0)),
+        inputs: id_span_new(call_in_idx, 1),
+        outputs: id_span_new(call_in_idx + 1, 1),
+    );
+    n2 = Node(region: 1, kind: #prim(#neg), inputs: extra_in_span, outputs: id_span_empty());
+    n3 = Node(region: 2, kind: #prim(#neg), inputs: arm_in_span, outputs: id_span_empty());
+    n4 = Node(region: 3, kind: #prim(#neg), inputs: def_in_span, outputs: id_span_empty());
+    b_params: [ValueId] = if cfg.body_params == 0 { [] } else if cfg.body_params == 1 { [2] } else { [2, 3] };
+    b_nodes: [NodeId] = if cfg.extra_body_use >= 0 { [1, 2] } else { [1] };
+    b_res: [ValueId] = if cfg.body_has_result { [4] } else { [] };
+    r2_params: [ValueId] = if cfg.arm_param_count >= 2 { [6, 7] } else { [6] };
+    r2_nodes: [NodeId] = if cfg.arm_cap >= 0 { [3] } else { [] };
+    r3_nodes: [NodeId] = if cfg.def_cap >= 0 { [4] } else { [] };
+    r0 = Region(kind: #function, params: [0, 1], nodes: [0], results: [5]);
+    r1 = Region(kind: #elseBody, params: b_params, nodes: b_nodes, results: b_res);
+    r2 = Region(kind: #elseHandler, params: r2_params, nodes: r2_nodes, results: []);
+    r3 = Region(kind: #elseHandler, params: [8, 9], nodes: r3_nodes, results: []);
+    r4 = Region(kind: #function, params: [10], nodes: [], results: []);
+    vs: [ValueDef] = [
+        ValueDef(region: 0, origin: #regionParam(0, 0), name: #none),
+        ValueDef(region: 0, origin: #regionParam(0, 1), name: #none),
+        ValueDef(region: 1, origin: #regionParam(1, 0), name: #none),
+        ValueDef(region: 1, origin: #regionParam(1, 1), name: #none),
+        ValueDef(region: 1, origin: #nodeOutput(1, 0), name: #none),
+        ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+        ValueDef(region: 2, origin: #regionParam(2, 0), name: #none),
+        ValueDef(region: 2, origin: #regionParam(2, 1), name: #none),
+        ValueDef(region: 3, origin: #regionParam(3, 0), name: #none),
+        ValueDef(region: 3, origin: #regionParam(3, 1), name: #none),
+        ValueDef(region: 4, origin: #regionParam(4, 0), name: #none),
+    ];
+    efs = [
+        edge_fact_typed(#str),
+        edge_fact_typed(#bool),
+        edge_fact_typed(#str),
+        edge_fact_typed(#str),
+        edge_fact_typed(#int),
+        edge_fact_typed(#int),
+        edge_fact_typed(#int),
+        edge_fact_typed(#str),
+        edge_fact_typed(#int),
+        edge_fact_typed(#str),
+        edge_fact_typed(#str),
+    ];
+    zir_module_new() with {
+        regions = [r0, r1, r2, r3, r4],
+        nodes = [n0, n1, n2, n3, n4],
+        node_spans = [sp, sp, sp, sp, sp],
+        values = vs,
+        edge_facts = efs,
+        funcs = [
+            FuncDef(name: sym_id(10), body: 4, exported: false, span: sp),
+            FuncDef(name: sym_id(11), body: 0, exported: true, span: sp),
+        ],
+        value_pool = vp4,
+        else_arm_pool = arms,
+    }
+}
+
+/// Builds a `ModuleRcPlan` with explicit `eh_modes`, `body_modes`, `call_modes`, and `body_order`.
+///
+/// ## Params
+/// - [eh_modes]: Input modes for `ElseHandle` node 0.
+/// - [body_modes]: Param modes for body region 1.
+/// - [call_modes]: Input modes for body call node 1.
+/// - [body_order]: Node order for body region 1.
+///
+/// ## Returns
+/// Configured `ModuleRcPlan`.
+local mk_fwd_plan(
+    eh_modes: [OwnershipMode],
+    body_modes: [OwnershipMode],
+    call_modes: [OwnershipMode],
+    body_order: [NodeId],
+) -> ModuleRcPlan {
+    rp1 = RegionRcPlan(
+        region: 1,
+        node_order: body_order,
+        param_modes: body_modes,
+        entry_ops: [],
+        exit_ops: [],
+    );
+    n0 = NodeRcOps(pre: [], post: [], input_modes: eh_modes);
+    n1 = NodeRcOps(pre: [], post: [], input_modes: call_modes);
+    empty_n = node_rc_ops_empty();
+    module_rc_plan_empty() with {
+        regions = [
+            region_rc_plan_empty(0),
+            rp1,
+            region_rc_plan_empty(2),
+            region_rc_plan_empty(3),
+            region_rc_plan_empty(4),
+        ],
+        regions_present = [true, true, true, true, true],
+        node_ops = [n0, n1, empty_n, empty_n, empty_n],
+        node_ops_present = [true, true, true, true, true],
+    }
+}
+
+/// Runs `analyze_liveness` and extracts `ModuleLiveness` or returns a dummy failure flag.
+///
+/// ## Params
+/// - [m]: Module to analyze.
+///
+/// ## Returns
+/// `#ok(liveness)` or `#none`.
+local get_liveness(m: ZirModule) -> #none | #some(ModuleLiveness) = match analyze_liveness(m) {
+    #err(_) -> #none,
+    lv -> #some(lv),
+};
+
+/// Returns `true` when [r] is `#err(#modeMismatch(...))`.
+///
+/// ## Params
+/// - [r]: Result of `record_else_owned_fwd`.
+///
+/// ## Returns
+/// `true` on `#modeMismatch`.
+local is_mode_mismatch(r: #ok(VerifyExt) | #err(RcPlanError)) -> bool = match r {
+    #err(#modeMismatch(_, _, _, _, _)) -> true,
+    _ -> false,
+};
+
+/// Runs `record_else_owned_fwd` on a module built from [cfg] with [plan], [out], and [def_opt].
+///
+/// ## Params
+/// - [cfg]: Fixture configuration.
+/// - [plan]: RC plan.
+/// - [out]: Outcome summary.
+/// - [def_opt]: Default handler arm.
+///
+/// ## Returns
+/// `#some(result)` when liveness succeeds, or `#none`.
+local run_fwd(cfg: FwdCfg, plan: ModuleRcPlan, out: ModuleOutcomes, def_opt: OptRegionId) -> #none
+    | #some(#ok(VerifyExt) | #err(RcPlanError)) {
+    m = mk_fwd_module(cfg);
+    match get_liveness(m) {
+        #none -> #none,
+        #some(lv) -> #some(
+            record_else_owned_fwd(m, plan, lv, out, 0, 1, id_span_new(0, 1), def_opt, empty_ext()),
+        ),
+    }
+}
+
+/// Returns `true` when `run_fwd` produces `#err(#modeMismatch(...))`.
+///
+/// ## Params
+/// - [cfg]: Fixture configuration.
+/// - [plan]: RC plan.
+/// - [out]: Outcome summary.
+/// - [def_opt]: Default handler arm.
+///
+/// ## Returns
+/// `true` on `#modeMismatch`.
+local fails_mode(
+    cfg: FwdCfg,
+    plan: ModuleRcPlan,
+    out: ModuleOutcomes,
+    def_opt: OptRegionId,
+) -> bool = match run_fwd(cfg, plan, out, def_opt) { #some(r) -> is_mode_mismatch(r), #none -> false };
+
+/// Returns `true` when [r] is `#ok(_)`.
+///
+/// ## Params
+/// - [r]: Result of `record_else_owned_fwd`.
+///
+/// ## Returns
+/// `true` on `#ok`.
+local is_ext_ok(r: #ok(VerifyExt) | #err(RcPlanError)) -> bool = match r { #ok(_) -> true, #err(_) -> false };
+
+/// Tests missing plans/regions/spans, borrowed passthrough, and happy-path owned forwards (explicit-only,
+/// default arm with all tags named, default arm with uncaught tags covered, and short/OOB handler params).
+///
+/// ## Returns
+/// `true` when all valid cases record `else_owned_fwd` and `dead_on_entry` properly.
+test_record_else_owned_fwd_valid_and_noops() -> bool {
+    t1 = sym_id(1);
+    t2 = sym_id(2);
+    out1 = mk_outcomes([t1], false, [t1]);
+    p_ok = mk_fwd_plan([#owned], [#owned], [#owned], [1]);
+    m = mk_fwd_module(base_cfg());
+    match get_liveness(m) {
+        #none -> false,
+        #some(lv) -> {
+            // Missing node/region plan, OOB body, OOB nid (`zir_node_inputs` `#none`), bad arms (`#none`).
+            p_empty = module_rc_plan_empty();
+            p_extra = p_ok with {
+                regions = p_ok.regions.push(region_rc_plan_empty(5)),
+                regions_present = p_ok.regions_present.push(true),
+            };
+            ok_miss = is_ext_ok(
+                record_else_owned_fwd(m, p_empty, lv, out1, 0, 1, id_span_new(0, 1), #none, empty_ext()),
+            )
+                && is_ext_ok(
+                    record_else_owned_fwd(m, p_ok, lv, out1, 99, 99, id_span_new(99, 1), #none, empty_ext()),
+                )
+                && is_ext_ok(
+                    record_else_owned_fwd(m, p_extra, lv, out1, 0, 5, id_span_new(0, 1), #none, empty_ext()),
+                );
+            // Explicit-only owned forward marks `r2` param 1 (`v7`) dead on entry.
+            ok_exp = match record_else_owned_fwd(
+                m,
+                p_ok,
+                lv,
+                out1,
+                0,
+                1,
+                id_span_new(0, 1),
+                #none,
+                empty_ext(),
+            ) {
+                #ok(e) -> verify_ext_is_else_owned_fwd(e, 0, 0) && verify_ext_is_dead_on_entry(e, 2, 7),
+                #err(_) -> false,
+            };
+            // Borrowed slot 0 + owned slot 1 (tests `!in_owned && !bp_owned` and `count_of` miss).
+            p_two = mk_fwd_plan([#borrowed, #owned], [#borrowed, #owned], [#owned], [1]);
+            ok_two = match run_fwd(
+                base_cfg() with { eh_inputs = [1, 0], body_params = 2 },
+                p_two,
+                out1,
+                #none,
+            ) {
+                #some(#ok(e)) -> !verify_ext_is_else_owned_fwd(e, 0, 0)
+                    && verify_ext_is_else_owned_fwd(e, 0, 1),
+                _ -> false,
+            };
+            // Default arm with `tags_all_named == true` AND with `default_uncaught_all_in_tags == true`.
+            def_cfg = base_cfg() with { has_default = true };
+            ok_def_named = match run_fwd(def_cfg, p_ok, out1, #some(3)) {
+                #some(#ok(e)) -> verify_ext_is_dead_on_entry(e, 2, 7) && verify_ext_is_dead_on_entry(e, 3, 9),
+                _ -> false,
+            };
+            out_unc = mk_outcomes([t1, t2], false, [t2]);
+            ok_def_unc = match run_fwd(def_cfg, p_ok, out_unc, #some(3)) {
+                #some(#ok(e)) -> verify_ext_is_else_owned_fwd(e, 0, 0),
+                _ -> false,
+            };
+            // Short handler params (`arm_param_count: 1`) and OOB arm handler region (`99`).
+            ok_short = match run_fwd(base_cfg() with { arm_param_count = 1 }, p_ok, out1, #none) {
+                #some(#ok(e)) -> verify_ext_is_else_owned_fwd(e, 0, 0),
+                _ -> false,
+            };
+            m_hoob = mk_fwd_module(base_cfg() with { arm_handler_oob = true });
+            ok_hoob = match record_else_owned_fwd(
+                m_hoob,
+                p_ok,
+                lv,
+                out1,
+                0,
+                1,
+                id_span_new(0, 1),
+                #none,
+                empty_ext(),
+            ) {
+                #ok(e) -> verify_ext_is_else_owned_fwd(e, 0, 0),
+                #err(_) -> false,
+            };
+            ok_miss && ok_exp && ok_two && ok_def_named && ok_def_unc && ok_short && ok_hoob
+        },
+    }
+}
+
+/// Tests mode-mismatch rejection for missing body param, asymmetric modes, scalar input, duplicate input, and
+/// outer captures in body, explicit arm, and default arm.
+///
+/// ## Returns
+/// `true` when all invalid forward preconditions return `#modeMismatch`.
+test_record_else_owned_fwd_precondition_errors() -> bool {
+    t1 = sym_id(1);
+    out1 = mk_outcomes([t1], false, [t1]);
+    p_ok = mk_fwd_plan([#owned], [#owned], [#owned], [1]);
+    p_ib = mk_fwd_plan([#owned], [#borrowed], [#owned], [1]);
+    p_bi = mk_fwd_plan([#borrowed], [#owned], [#owned], [1]);
+    p_dup = mk_fwd_plan([#owned, #owned], [#owned, #owned], [#owned], [1]);
+    p_two = mk_fwd_plan([#owned], [#owned], [#owned], [1, 2]);
+    fails_mode(base_cfg() with { body_params = 0 }, p_ok, out1, #none)
+        && fails_mode(base_cfg(), p_ib, out1, #none)
+        && fails_mode(base_cfg(), p_bi, out1, #none)
+        && fails_mode(base_cfg() with { eh_inputs = [1] }, p_ok, out1, #none)
+        && fails_mode(base_cfg() with { eh_inputs = [0, 0] }, p_dup, out1, #none)
+        && fails_mode(base_cfg() with { extra_body_use = 0 }, p_two, out1, #none)
+        && fails_mode(base_cfg() with { arm_cap = 0 }, p_ok, out1, #none)
+        && fails_mode(base_cfg() with { has_default = true, def_cap = 0 }, p_ok, out1, #some(3))
+}
+
+/// Tests `check_else_restitute_body_call` and `default_uncaught_all_in_tags` failure paths.
+///
+/// ## Returns
+/// `true` when every non-restitutable body call returns `#modeMismatch`.
+test_record_else_owned_fwd_body_call_errors() -> bool {
+    t1 = sym_id(1);
+    t2 = sym_id(2);
+    t3 = sym_id(3);
+    out1 = mk_outcomes([t1], false, [t1]);
+    p_ok = mk_fwd_plan([#owned], [#owned], [#owned], [1]);
+    p_borr = mk_fwd_plan([#owned], [#owned], [#borrowed], [1]);
+    p_after = mk_fwd_plan([#owned], [#owned], [#owned], [1, 2]);
+    def_cfg = base_cfg() with { has_default = true };
+    fails_mode(base_cfg() with { body_has_result = false }, p_ok, out1, #none)
+        && fails_mode(base_cfg(), p_borr, out1, #none)
+        && fails_mode(base_cfg(), p_ok, module_outcomes_empty(), #none)
+        && fails_mode(base_cfg() with { extra_body_use = 2 }, p_after, out1, #none)
+        && fails_mode(def_cfg, p_ok, mk_outcomes([t1, t2], true, [t2]), #some(3))
+        && fails_mode(def_cfg, p_ok, mk_outcomes([t1, t2, t3], false, [t2]), #some(3))
+        && fails_mode(def_cfg, p_ok, mk_outcomes([t1], false, [t2]), #some(3))
+}

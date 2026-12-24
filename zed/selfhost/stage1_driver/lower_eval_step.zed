@@ -1,0 +1,227 @@
+//! Compound `#eval`, `#name`, and integer-literal evaluation helpers (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/lower_expr.zed`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and keeps `lower_expr.zed` strictly below 500 LOC.
+
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_RODATA_ADDR, TY_I64};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_closure.{lower_fnref_val, lower_lambda_expr};
+import stage1_driver.lower_coll_ext.{emit_bigint_lit_str};
+import stage1_driver.lower_compat.{topo_order_loop_body_stmts};
+import stage1_driver.lower_for.{start_lower_for};
+import stage1_driver.lower_frames.{
+    BlockStepFrame,
+    CallArgsFrame,
+    Emit,
+    LowerRo,
+    Machine,
+    RecFieldsFrame,
+    TupleElemsFrame,
+};
+import stage1_driver.lower_rt_coll.{const_map_index_key, const_or_unit_field_key, qual_unit_method_callee};
+import stage1_driver.lower_steps.{call_const_fn_getter};
+import stage1_driver.lower_steps_ctrl.{step_eval_else, step_eval_if, step_eval_loop};
+import stage1_driver.lower_surface.{resolve_surface_ident, step_par_bool_expr, step_surface_expr};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.rodata.{rodata_intern_str};
+import stage1_driver.types.{CompileErr, err_lower, err_parse, parse_int_lit_signed};
+
+/// ASCII `'` (apostrophe / prime suffix on loop-updated variables).
+local ASCII_PRIME = 39;
+
+/// Builds a `#callArgs` frame for [callee_name] and [args].
+local push_call_frame(
+    m: Machine,
+    callee_name: Utf8String,
+    is_atom_ctor: bool,
+    args: [CallArg],
+    in_tail: bool,
+) -> Machine = m with {
+    frames = m.frames.push(
+        #callArgs(CallArgsFrame(callee_name:, is_atom_ctor:, args:, idx: 0, acc_vals: [], in_tail:)),
+    ),
+};
+
+/// Resolves identifier `#name(nm)` against lexical `env`, module constants, and function references.
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active iterative lowering [Machine].
+/// - [nm]: Resolved surface identifier text.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_eval_name(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | CompileErr = match m.st.env.get(nm) {
+    #notFound -> match ro.mod_env.consts.get(nm) {
+        #notFound -> match ro.mod_env.str_consts.get(nm) {
+            #notFound -> match ro.mod_env.f64_consts.get(nm) {
+                #notFound -> match ro.mod_env.const_fns.get(nm) {
+                    #notFound -> match ro.mod_env.fn_by_name.get(nm) {
+                        #notFound -> if nm.byte_len > 1 && nm.byte_at(nm.byte_len - 1) == ASCII_PRIME {
+                            // Fall back to the active loop's primed-state map for `x'` reads.
+                            base_nm = nm.slice(0, nm.byte_len - 1);
+                            match m.st.primed.get(base_nm) {
+                                #notFound -> resolve_surface_ident(ro, m, nm),
+                                lv -> m with { vals = m.vals.push(lv) },
+                            }
+                        } else { resolve_surface_ident(ro, m, nm) },
+                        fidx -> lower_fnref_val(ro, m, fidx),
+                    },
+                    cfidx -> call_const_fn_getter(ro, m, cfidx),
+                },
+                ftxt -> match parse_f64_lit_bits(ftxt) {
+                    #badFloat -> err_parse("malformed float constant `" ++ nm ++ "`"),
+                    bits -> {
+                        (b1, v) = irb_const_f64(m.st.b, bits);
+                        m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(v, #f64)) }
+                    },
+                },
+            },
+            sv -> {
+                (rd2, roff) = rodata_intern_str(m.st.rodata, sv);
+                (b1, v) = irb_emit(m.st.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+                m with { st = m.st with { b = b1, rodata = rd2 }, vals = m.vals.push(#val(v, #str)) }
+            },
+        },
+        cv -> {
+            (b1, v) = irb_const_i64(m.st.b, cv);
+            m with {
+                st = m.st with { b = b1, consts = m.st.consts.set(v, cv) },
+                vals = m.vals.push(#val(v, #int)),
+            }
+        },
+    },
+    lv -> m with { vals = m.vals.push(lv) },
+};
+
+/// Lowers a signed or unsigned integer literal [raw] onto [m], falling back to BigInt when exceeding `i64`.
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active iterative lowering [Machine].
+/// - [raw]: Unsigned integer literal text.
+/// - [is_neg]: `true` when wrapped by unary `-`.
+///
+/// ## Returns
+/// Updated [Machine] with the lowered `#int` or heap BigInt value pushed.
+eval_int_lit_mach(
+    ro: LowerRo,
+    m: Machine,
+    raw: Utf8String,
+    is_neg: bool,
+) -> Machine = match parse_int_lit_signed(raw, is_neg) {
+    #badInt -> {
+        // Literals overflowing signed 64-bit bounds promote seamlessly to heap BigInt values.
+        lit = if is_neg then "-" ++ raw else raw;
+        (em1, rd2, lv) = emit_bigint_lit_str(
+            ro.mod_env.fns.len,
+            Emit(b: m.st.b, exts: m.st.exts),
+            m.st.rodata,
+            lit,
+        );
+        m with { st = m.st with { b = em1.b, exts = em1.exts, rodata = rd2 }, vals = m.vals.push(lv) }
+    },
+    val -> {
+        (b1, v) = irb_const_i64(m.st.b, val);
+        m with {
+            st = m.st with { b = b1, consts = m.st.consts.set(v, val) },
+            vals = m.vals.push(#val(v, #int)),
+        }
+    },
+};
+
+/// Expands a compound `#eval(eid, in_tail)` expression (calls, blocks, control flow, aggregates, postfix).
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active iterative lowering [Machine].
+/// - [eid]: Expression handle to expand.
+/// - [in_tail]: `true` when [eid] is in function tail-return position.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_eval_compound(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
+    | CompileErr = match arena_expr(ro.arena, eid) {
+    #call(c) -> match arena_expr(ro.arena, c.callee) {
+        #name(sym) -> {
+            cnm = interner_resolve_or_empty(ro.it, sym);
+            // Local variable shadowing takes precedence and dispatches via indirect closure call.
+            if m.st.env.contains(cnm) {
+                m with { frames = m.frames.push(#indCallRecv(c.args)).push(#eval(c.callee, false)) }
+            } else { push_call_frame(m, cnm, false, c.args, in_tail) }
+        },
+        #atom(sym) -> push_call_frame(m, interner_resolve_or_empty(ro.it, sym), true, c.args, in_tail),
+        _ -> m with { frames = m.frames.push(#indCallRecv(c.args)).push(#eval(c.callee, false)) },
+    },
+    #methodCall(mc) -> {
+        mnm = interner_resolve_or_empty(ro.it, mc.method);
+        qcal = qual_unit_method_callee(ro, m.st.env, mc.receiver, mnm);
+        if qcal != "" { push_call_frame(m, qcal, false, mc.args, in_tail) } else {
+            m with {
+                frames = m.frames.push(#mcallRecv(mc.receiver, mnm, mc.args)).push(#eval(mc.receiver, false)),
+            }
+        }
+    },
+    #block(blk) -> {
+        bf = BlockStepFrame(
+            stmts: if m.st.in_loop then topo_order_loop_body_stmts(ro.arena, ro.it, blk.stmts) else blk.stmts,
+            idx: 0,
+            exposed: Map(),
+            exp_types: Map(),
+            exp_names: [],
+            exp_slots: [],
+            exp_slot_types: [],
+            tail: blk.tail,
+            in_tail:,
+        );
+        m with { frames = m.frames.push(#restoreEnv(m.st.env)).push(#blockStep(bf)) }
+    },
+    #if(ife) -> step_eval_if(ro, m, ife, in_tail),
+    #match(em) -> {
+        svar = match arena_expr(ro.arena, em.scrutinee) {
+            #name(sym) -> interner_resolve_or_empty(ro.it, sym),
+            _ -> "",
+        };
+        m with {
+            frames = m.frames.push(#matchScrut(em.arms, svar, in_tail)).push(#eval(em.scrutinee, false)),
+        }
+    },
+    #else(ee) -> step_eval_else(ro, m, ee, in_tail),
+    #lambda(lam) -> lower_lambda_expr(ro, m, eid, lam),
+    #is(ei) -> m with { frames = m.frames.push(#isDone(ei.negated, ei.ty)).push(#eval(ei.expr, false)) },
+    #for(ef) -> start_lower_for(ro, m, ef),
+    #loop(lp) -> step_eval_loop(ro, m, lp, in_tail),
+    #tuple(elems) -> m with {
+        frames = m.frames.push(#tupElems(TupleElemsFrame(elems:, idx: 0, acc_vals: [], is_array: false))),
+    },
+    #array(elems) -> m with {
+        frames = m.frames.push(#tupElems(TupleElemsFrame(elems:, idx: 0, acc_vals: [], is_array: true))),
+    },
+    #record(rfs) -> m with {
+        frames = m.frames.push(
+            #recFields(RecFieldsFrame(rfields: rfs, idx: 0, fm: Map(), ft: Map(), sn: [], sl: [], st: [])),
+        ),
+    },
+    #field(f) -> {
+        fk = const_or_unit_field_key(ro, m.st.env, f.receiver, f.field);
+        if fk != "" then step_eval_name(ro, m, fk) else m with {
+            frames = m.frames.push(#field(f.field)).push(#eval(f.receiver, false)),
+        }
+    },
+    #index(ix) -> {
+        fk = const_map_index_key(ro, m.st.env, ix);
+        if fk != "" { step_eval_name(ro, m, fk) } else {
+            m with { frames = m.frames.push(#indexRecv(ix.index)).push(#eval(ix.receiver, false)) }
+        }
+    },
+    #with(w) -> m with { frames = m.frames.push(#withBase(w.updates)).push(#eval(w.base, false)) },
+    #none -> err_lower("invalid expression handle"),
+    #annotated(ann) -> m with { frames = m.frames.push(#eval(ann.expr, in_tail)) },
+    #parBool(pb) -> step_par_bool_expr(m, pb),
+    other -> step_surface_expr(ro, m, other, in_tail),
+};

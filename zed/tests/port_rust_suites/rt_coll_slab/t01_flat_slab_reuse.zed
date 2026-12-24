@@ -1,0 +1,234 @@
+//! Pure-Zed port of `crates/zed-rt/src/flat_slab.rs` behavioral tests:
+//! - Exact-capacity bucket mapping (`1 <= cap <= 64`), byte-size class boundaries, and
+//!   `BUCKET_POOL_LIMIT = 64`.
+//! - LIFO intrusive dead-slot freelist recycling, cross-tag (`FlatI64`/`FlatF64`/record/tuple) reuse, pool
+//!   saturation eviction, memory-budget OOM guard, and `live == 0` drain accounting.
+//! - Native outer-`Theta` ping-pong flat-array recycling and shared `RC > 1` CoW preservation.
+
+/// Exact-capacity slab configuration matching `crates/zed-rt/src/flat_slab.rs`.
+local SLAB_CFG = {
+    #headerBytes -> 24,
+    #wordBytes -> 8,
+    #maxCap -> 64,
+    #poolLimit -> 64,
+    #tagFlatI64 -> 10,
+    #tagFlatF64 -> 11,
+    #tagTuple -> 3,
+    #tagRecord -> 4,
+};
+
+/// Single exact-capacity LIFO freelist bucket storing recycled slot addresses. Returns a typed empty integer
+/// list.
+local empty_ints() -> [int] = [];
+
+/// Slab bucket record holding integer slot entries.
+struct Bucket { slots: [int] }
+
+/// Simulated per-heap `FlatSlab` pool tracking `64` exact-capacity buckets and live/budget counters.
+struct SimSlab {
+    buckets: [Bucket],
+    next_addr: int,
+    live: int,
+    used_bytes: int,
+    budget_bytes: int,
+    recycled_hits: int,
+    pool_drops: int,
+}
+
+/// Maps an exact flat-array capacity (`1 <= cap <= 64`) to its bucket index (`0..64`), or `-1`.
+bucket_for_cap(cap: int) -> int = if cap <= 0 || cap > SLAB_CFG[#maxCap] then -1 else cap - 1;
+
+/// Maps an exact object byte size (`header + 8 * cap`) to its bucket index (`0..64`), or `-1`.
+bucket_for_size(bytes: int) -> int {
+    hdr = SLAB_CFG[#headerBytes];
+    if bytes <= hdr { -1 } else {
+        payload = bytes - hdr;
+        if payload mod SLAB_CFG[#wordBytes] != 0 { -1 } else {
+            bucket_for_cap(payload div SLAB_CFG[#wordBytes])
+        }
+    }
+} test { 24 -> -1, 28 -> -1, 32 -> 0, 536 -> 63, 544 -> -1 }
+
+/// Creates a fresh empty [SimSlab] with `64` empty buckets and byte budget `budget`.
+local sim_slab_new(budget: int) -> SimSlab {
+    bs = loop i {
+        initial .acc: [Bucket] = [];
+        while i < SLAB_CFG[#maxCap];
+        acc' = acc.push(Bucket(slots: empty_ints()));
+    }.acc;
+    SimSlab(
+        buckets: bs,
+        next_addr: 1,
+        live: 0,
+        used_bytes: 0,
+        budget_bytes: budget,
+        recycled_hits: 0,
+        pool_drops: 0,
+    )
+}
+
+/// Allocates a block of `cap` words (reusing a matching exact-capacity slab slot if available).
+local sim_alloc(s: SimSlab, _tag: int, cap: int) -> (SimSlab, int) {
+    bytes = SLAB_CFG[#headerBytes] + cap * SLAB_CFG[#wordBytes];
+    if s.used_bytes + bytes > s.budget_bytes { (s, -1) } else {
+        bidx = bucket_for_cap(cap);
+        if bidx >= 0 {
+            bk = if bidx >= 0 && bidx < s.buckets.len { s.buckets[bidx] } else {
+                Bucket(slots: empty_ints())
+            };
+            if bk.slots.len > 0 {
+                last_idx = bk.slots.len - 1;
+                addr = bk.slots[last_idx];
+                trimmed = loop i {
+                    initial .out: [int] = [];
+                    while i < last_idx;
+                    out' = out.push(bk.slots[i]);
+                }.out;
+                nb = if bidx >= 0 && bidx < s.buckets.len {
+                    s.buckets.set(bidx, Bucket(slots: trimmed))
+                } else { s.buckets };
+                ns = s with {
+                    buckets = nb,
+                    live = s.live + 1,
+                    used_bytes = s.used_bytes + bytes,
+                    recycled_hits = s.recycled_hits + 1,
+                };
+                (ns, addr)
+            } else {
+                addr = s.next_addr;
+                ns = s with { next_addr = addr + 1, live = s.live + 1, used_bytes = s.used_bytes + bytes };
+                (ns, addr)
+            }
+        } else {
+            addr = s.next_addr;
+            ns = s with { next_addr = addr + 1, live = s.live + 1, used_bytes = s.used_bytes + bytes };
+            (ns, addr)
+        }
+    }
+}
+
+/// Releases a live block of `cap` words, pooling it up to `BUCKET_POOL_LIMIT = 64`.
+local sim_free(s: SimSlab, cap: int, addr: int) -> SimSlab {
+    bytes = SLAB_CFG[#headerBytes] + cap * SLAB_CFG[#wordBytes];
+    bidx = bucket_for_cap(cap);
+    base = s with { live = s.live - 1, used_bytes = s.used_bytes - bytes };
+    if bidx < 0 { base with { pool_drops = base.pool_drops + 1 } } else {
+        bk = if bidx >= 0 && bidx < base.buckets.len { base.buckets[bidx] } else {
+            Bucket(slots: empty_ints())
+        };
+        if bk.slots.len >= SLAB_CFG[#poolLimit] { base with { pool_drops = base.pool_drops + 1 } } else {
+            nb = if bidx >= 0 && bidx < base.buckets.len {
+                base.buckets.set(bidx, Bucket(slots: bk.slots.push(addr)))
+            } else { base.buckets };
+            base with { buckets = nb }
+        }
+    }
+}
+
+/// Counts total pooled dead slots across all `64` buckets.
+local sim_pooled_total(s: SimSlab) -> int = loop i {
+    initial .acc = 0;
+    while i < s.buckets.len;
+    bk = s.buckets[i];
+    acc' = acc + bk.slots.len;
+}.acc;
+
+/// Verifies all `64` capacity classes, boundary rejections (`0`, `65`, unaligned), and exact byte formulas.
+test_bucket_mapping_boundaries() -> bool {
+    all_ok = loop cap {
+        initial .ok = true;
+        while cap <= SLAB_CFG[#maxCap] && ok;
+        if cap == 0 {
+            ok' = bucket_for_cap(0) == -1 && bucket_for_size(SLAB_CFG[#headerBytes]) == -1;
+        } else {
+            bytes = SLAB_CFG[#headerBytes] + cap * SLAB_CFG[#wordBytes];
+            ok' = bucket_for_cap(cap) == cap - 1
+                && bucket_for_size(bytes) == cap - 1
+                && bucket_for_size(bytes + 1) == -1;
+        }
+    }.ok;
+    all_ok && bucket_for_cap(-1) == -1 && bucket_for_cap(65) == -1 && bucket_for_size(544) == -1
+} test { test_bucket_mapping_boundaries() -> true }
+
+/// Verifies cross-tag exact-capacity recycling (`FlatI64` -> `FlatF64` -> `Record` -> `Tuple`) and LIFO
+/// reuse.
+test_cross_tag_exact_capacity_reuse() -> bool {
+    s0 = sim_slab_new(65536);
+    (s1, a1) = sim_alloc(s0, SLAB_CFG[#tagFlatI64], 8);
+    (s2, a2) = sim_alloc(s1, SLAB_CFG[#tagFlatI64], 8);
+    s3 = sim_free(sim_free(s2, 8, a1), 8, a2);
+    (s4, r1) = sim_alloc(s3, SLAB_CFG[#tagFlatF64], 8);
+    (s5, r2) = sim_alloc(s4, SLAB_CFG[#tagRecord], 8);
+    (s6, r3) = sim_alloc(s5, SLAB_CFG[#tagTuple], 8);
+    s7 = sim_free(sim_free(sim_free(s6, 8, r1), 8, r2), 8, r3);
+    r1 == a2
+        && r2 == a1
+        && r3 != a1
+        && r3 != a2
+        && s7.recycled_hits == 2
+        && s7.live == 0
+        && s7.used_bytes == 0
+        && sim_pooled_total(s7) == 3
+} test { test_cross_tag_exact_capacity_reuse() -> true }
+
+/// Verifies `BUCKET_POOL_LIMIT = 64` saturation eviction, oversized (`cap = 65`) bypass, and OOM budget.
+test_pool_limit_and_budget_oom() -> bool {
+    s0 = sim_slab_new(100000);
+    allocs = loop i {
+        initial .s = s0;
+        initial .addrs: [int] = [];
+        while i < 70;
+        (ns, a) = sim_alloc(s, SLAB_CFG[#tagFlatI64], 4);
+        s' = ns;
+        addrs' = addrs.push(a);
+    };
+    drained = loop i {
+        initial .s = allocs.s;
+        while i < allocs.addrs.len;
+        a = allocs.addrs[i];
+        s' = sim_free(s, 4, a);
+    }.s;
+    (after_big, big_a) = sim_alloc(drained, SLAB_CFG[#tagFlatI64], 65);
+    after_big_free = sim_free(after_big, 65, big_a);
+    tight = sim_slab_new(64);
+    (t1, ok_a) = sim_alloc(tight, SLAB_CFG[#tagFlatI64], 4);
+    (t2, oom_a) = sim_alloc(t1, SLAB_CFG[#tagFlatI64], 4);
+    t3 = sim_free(t2, 4, ok_a);
+    sim_pooled_total(drained) == 64
+        && drained.pool_drops == 6
+        && after_big_free.pool_drops == 7
+        && after_big_free.live == 0
+        && ok_a == 1
+        && oom_a == -1
+        && t3.live == 0
+        && t3.used_bytes == 0
+} test { test_pool_limit_and_budget_oom() -> true }
+
+/// Exercises native outer-`Theta` ping-pong flat-array recycling and shared `RC > 1` CoW preservation.
+native_pingpong_and_cow(steps: int) -> int {
+    base = [3, 5, 7, 11, 13, 17, 19, 23];
+    final_row = loop i {
+        initial .row: [int] = base;
+        while i < steps;
+        next = loop j {
+            initial .out: [int] = [];
+            while j < 8;
+            prev = if j >= 0 && j < row.len { row[j] } else { 0 };
+            out' = out.push(prev + 1);
+        }.out;
+        row' = next;
+    }.row;
+    b0 = base[0];
+    b7 = base[7];
+    f0 = if 0 < final_row.len { final_row[0] } else { -1 };
+    f7 = if 7 < final_row.len { final_row[7] } else { -1 };
+    b0 * 10000 + b7 * 100 + (f7 - f0) + (f0 - b0)
+} test { 12 -> 32332 }
+
+/// Entry point returning deterministic checksum for 4-way differential parity.
+main() -> int {
+    b1 = if test_bucket_mapping_boundaries() then 1 else 0;
+    b2 = if test_cross_tag_exact_capacity_reuse() then 2 else 0;
+    b3 = if test_pool_limit_and_budget_oom() then 4 else 0;
+    native_pingpong_and_cow(12) + b1 + b2 + b3
+}

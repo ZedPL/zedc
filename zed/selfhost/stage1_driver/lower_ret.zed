@@ -1,0 +1,292 @@
+//! Function return ABI emission (`IR_RET` and `IR_RET_WORD`) for scalarized structs, boxed structs, tagged
+//! unions, tuples, records, arrays, floats, and scalars in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Validates return type assignability before emitting ABI-compliant return
+//! sequences and wiping any `@cryptosafe` secret registers.
+
+import bytes_util.{gi};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit_br_placeholder,
+    irb_emit_ret_checked,
+    irb_emit_ret_word_checked,
+    irb_open_block,
+    irb_patch_br_else,
+};
+import stage1_driver.lower_box.{
+    box_val_to_word_env,
+    coerce_and_box_word,
+    coerce_val_to_type,
+    emit_rt_call,
+    lookup_struct_layout,
+    pack_record_as_struct_env,
+    s1_struct_is_scalarized,
+    unbox_word_to_val,
+    val_type_of,
+};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, LowerVal};
+import stage1_driver.lower_union.{s1_record_matches_struct, s1_type_compat_env};
+import stage1_driver.lower_util.{expect_scalar_vreg};
+import stage1_driver.rc_lower.{emit_scalar_ret_em};
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+import stage1_driver.s1_types.{
+    S1Type,
+    s1_assignable_env,
+    s1_expand_alias,
+    s1_type_describe,
+    s1_type_is_tagged,
+    s1_union_members_env,
+};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower};
+
+/// Returns `true` iff top-level constant getter [sig] returns a single heap-boxed RC pointer eligible for
+/// lazy once-per-process memoization via `s1_const_cache_get` / `s1_const_cache_put`.
+is_cacheable_const_getter(mod_env: ModuleEnv, sig: FnSig, is_bind: bool) -> bool {
+    rty = s1_expand_alias(mod_env.aliases, sig.ret_type);
+    is_bind
+        && sig.arity == 0
+        && !s1_type_is_tagged(sig.ret_type)
+        && !s1_type_is_tagged(rty)
+        && s1_type_word_is_rc(mod_env, sig.ret_type)
+        && match rty { #struct(sn) -> !s1_struct_is_scalarized(lookup_struct_layout(mod_env, sn)), _ -> true }
+}
+
+/// Emits the lazy cache-hit fast-path prologue for a cacheable top-level constant getter [slot_id].
+emit_const_cache_prologue(fn_cnt: int, b0: IrBuilder, exts0: ExtPool, slot_id: int) -> (IrBuilder, ExtPool) {
+    // Check the per-process slot table before constructing any heap collection or struct constant.
+    (b1, slot_v) = irb_const_i64(b0, slot_id);
+    (em1, hit_v) = emit_rt_call(fn_cnt, Emit(b: b1, exts: exts0), "s1_const_cache_get", [slot_v]);
+    (b2, br_idx) = irb_emit_br_placeholder(em1.b, hit_v, 1);
+    (b3, _hit_blk) = irb_open_block(b2);
+    b4 = irb_emit_ret_checked(b3, hit_v, []);
+    (b5, miss_blk) = irb_open_block(b4);
+    (irb_patch_br_else(b5, br_idx, miss_blk), em1.exts)
+}
+
+/// Stores computed 1-word RC constant value [val] into `s1_const_cache_put(ro.cur_fn_idx, w)` and returns it.
+emit_cached_const_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
+    fn_cnt = ro.mod_env.fns.len;
+    (em_u, uval) = match val {
+        #tagged(_, pv, #union(_)) -> unbox_word_to_val(ro.mod_env, em, pv, ro.ret_type),
+        _ -> (em, val),
+    };
+    rty = s1_expand_alias(ro.mod_env.aliases, ro.ret_type);
+    wres = match rty {
+        #struct(_) -> box_val_to_word_env(ro.mod_env, em_u, uval),
+        #tuple(_) -> coerce_and_box_word(ro.mod_env, em_u, uval, rty),
+        #record(_, _) -> box_val_to_word_env(ro.mod_env, em_u, uval),
+        #array(_) -> match uval {
+            #arr(ptr, _, _) -> (em_u, ptr),
+            _ -> err_check("type mismatch: expected array in return"),
+        },
+        _ -> match uval {
+            #tagged(_, pv, _) -> (em_u, pv),
+            _ -> match expect_scalar_vreg(uval, "function return") { #err(e) -> #err(e), rv -> (em_u, rv) },
+        },
+    };
+    match wres {
+        #err(e) -> #err(e),
+        (em1, ptr) -> {
+            (b1, slot_v) = irb_const_i64(em1.b, ro.cur_fn_idx);
+            (em2, stored_v) = emit_rt_call(
+                fn_cnt,
+                Emit(b: b1, exts: em1.exts),
+                "s1_const_cache_put",
+                [slot_v, ptr],
+            );
+            Emit(b: irb_emit_ret_checked(em2.b, stored_v, []), exts: em2.exts)
+        },
+    }
+}
+
+/// Emits scalarized or boxed struct return ABI for `#struct(sname)`.
+local emit_struct_return_em(ro: LowerRo, em: Emit, sname: Utf8String, val: LowerVal) -> Emit | CompileErr {
+    val_res = match val {
+        #agg(ag) -> match ag.ty {
+            #record(fns, _) -> if s1_record_matches_struct(
+                ro.mod_env,
+                fns,
+                sname,
+            ) then pack_record_as_struct_env(ro.mod_env, em, ag, sname) else (em, val),
+            _ -> (em, val),
+        },
+        _ -> (em, val),
+    };
+    match val_res {
+        #err(e) -> #err(e),
+        (em0, val0) -> {
+            sl = lookup_struct_layout(ro.mod_env, sname);
+            if s1_struct_is_scalarized(sl) {
+                match val0 {
+                    #agg(ag) -> if ag.slots.len == 0 {
+                        (b1, z) = irb_const_i64(em0.b, 0);
+                        Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em0.exts)
+                    } else if ag.slots.len == 1 {
+                        Emit(
+                            b: irb_emit_ret_checked(em0.b, gi(ag.slots, 0, 0), ro.wipe_vregs),
+                            exts: em0.exts,
+                        )
+                    } else {
+                        Emit(
+                            b: irb_emit_ret_word_checked(
+                                em0.b,
+                                gi(ag.slots, 0, 0),
+                                gi(ag.slots, 1, 0),
+                                ro.wipe_vregs,
+                            ),
+                            exts: em0.exts,
+                        )
+                    },
+                    _ -> err_check("type mismatch: expected scalarized struct `" ++ sname ++ "` in return"),
+                }
+            } else {
+                match box_val_to_word_env(ro.mod_env, em0, val0) {
+                    #err(e) -> #err(e),
+                    (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+                }
+            }
+        },
+    }
+}
+
+/// Emits function return ABI (`IR_RET` or `IR_RET_WORD`) over `Emit` after validating [val].
+emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
+    fn_cnt = ro.mod_env.fns.len;
+    got_ty = val_type_of(val);
+    ms_g = s1_union_members_env(ro.mod_env.aliases, got_ty);
+    got_u_ok = ms_g.len > 1
+        && loop k {
+            initial .ok = false;
+            while k < ms_g.len && !ok;
+            ok' = s1_assignable_env(ro.mod_env.aliases, ms_g[k], ro.ret_type);
+        }.ok;
+    if !got_u_ok
+        && !s1_assignable_env(ro.mod_env.aliases, got_ty, ro.ret_type)
+        && !s1_type_compat_env(ro.mod_env, got_ty, ro.ret_type) {
+        err_check(
+            "type mismatch in return value: expected `"
+                ++ s1_type_describe(ro.ret_type)
+                ++ "`, got `"
+                ++ s1_type_describe(got_ty)
+                ++ "`",
+        )
+    } else if s1_type_is_tagged(ro.ret_type) {
+        match coerce_val_to_type(ro.mod_env, em, val, ro.ret_type) {
+            #err(e) -> #err(e),
+            (em1, cv) -> match cv {
+                #tagged(tv, pv, _) -> Emit(
+                    b: irb_emit_ret_word_checked(em1.b, tv, pv, ro.wipe_vregs),
+                    exts: em1.exts,
+                ),
+                _ -> err_lower("internal tagged return coercion error"),
+            },
+        }
+    } else {
+        (em_u, uval) = match val {
+            #tagged(_, pv, #union(_)) -> unbox_word_to_val(ro.mod_env, em, pv, ro.ret_type),
+            _ -> (em, val),
+        };
+        match ro.ret_type {
+            #struct(sname) -> emit_struct_return_em(ro, em_u, sname, uval),
+            #tuple(_) -> match coerce_and_box_word(ro.mod_env, em_u, uval, ro.ret_type) {
+                #err(e) -> #err(e),
+                (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+            },
+            #record(wf, wtys) -> {
+                uval_r = match uval {
+                    #agg(ag) -> if wtys.len == wf.len && wtys.len > 0 {
+                        fixed = loop k {
+                            initial .st: [S1Type] = [];
+                            while k < ag.slot_types.len;
+                            gt = ag.slot_types[k];
+                            snm = if k < ag.slot_names.len { ag.slot_names[k] } else { "" };
+                            wt = if gt is #any {
+                                loop j {
+                                    initial .f: S1Type = #any;
+                                    while j < wf.len && f is #any;
+                                    if wf[j] == snm {
+                                        f' = wtys[j];
+                                    };
+                                }.f
+                            } else { gt };
+                            st' = st.push(wt);
+                        }.st;
+                        #agg(ag with { slot_types = fixed })
+                    } else { uval },
+                    _ -> uval,
+                };
+                match box_val_to_word_env(ro.mod_env, em_u, uval_r) {
+                    #err(e) -> #err(e),
+                    (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+                }
+            },
+            #any -> match box_val_to_word_env(ro.mod_env, em_u, uval) {
+                #err(e) -> #err(e),
+                (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+            },
+            #array(_) -> match uval {
+                #arr(_, _, _) -> match coerce_val_to_type(ro.mod_env, em_u, uval, ro.ret_type) {
+                    #err(e) -> #err(e),
+                    (em1, #arr(ptr, _, _)) -> Emit(
+                        b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs),
+                        exts: em1.exts,
+                    ),
+                    _ -> err_check("type mismatch: expected array in return"),
+                },
+                #val(ptr, #any) -> Emit(b: irb_emit_ret_checked(em_u.b, ptr, ro.wipe_vregs), exts: em_u.exts),
+                _ -> err_check("type mismatch: expected array in return"),
+            },
+            #unit -> {
+                (b1, z) = irb_const_i64(em_u.b, 0);
+                Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em_u.exts)
+            },
+            #f64 -> match coerce_f64_vreg(fn_cnt, em_u, uval, "function return") {
+                #err(e) -> #err(e),
+                (em1, fv) -> Emit(b: irb_emit_ret_checked(em1.b, fv, ro.wipe_vregs), exts: em1.exts),
+            },
+            _ -> match uval {
+                #tagged(_, pv, _) -> Emit(
+                    b: irb_emit_ret_checked(em_u.b, pv, ro.wipe_vregs),
+                    exts: em_u.exts,
+                ),
+                _ -> match expect_scalar_vreg(uval, "function return") {
+                    #err(e) -> #err(e),
+                    rv -> emit_scalar_ret_em(ro, em_u, rv),
+                },
+            },
+        }
+    }
+}
+
+/// Emits the scoped per-invocation memoization prologue for a pure 1-arg `int -> int` self-recursive fn.
+emit_memo1_prologue(fn_cnt: int, b0: IrBuilder, exts0: ExtPool, fn_id: int, arg_v: int) -> (
+    IrBuilder,
+    ExtPool,
+) {
+    (b1, fid_v) = irb_const_i64(b0, fn_id);
+    (em1, hit_v) = emit_rt_call(fn_cnt, Emit(b: b1, exts: exts0), "s1_memo1_enter", [fid_v, arg_v]);
+    (b2, br_idx) = irb_emit_br_placeholder(em1.b, hit_v, 1);
+    (b3, _hit_blk) = irb_open_block(b2);
+    (em2, val_v) = emit_rt_call(fn_cnt, Emit(b: b3, exts: em1.exts), "s1_memo1_get_exit", [fid_v, hit_v]);
+    b4 = irb_emit_ret_checked(em2.b, val_v, []);
+    (b5, miss_blk) = irb_open_block(b4);
+    (irb_patch_br_else(b5, br_idx, miss_blk), em2.exts)
+}
+
+/// Emits the scoped memoization store+exit return epilogue for a pure 1-arg `int -> int` self-recursive fn.
+emit_memo1_return_em(ro: LowerRo, em: Emit, arg_v: int, val: LowerVal) -> Emit
+    | CompileErr = match expect_scalar_vreg(val, "function return") {
+    #err(e) -> #err(e),
+    rv -> {
+        (b1, fid_v) = irb_const_i64(em.b, ro.cur_fn_idx);
+        (em2, stored_v) = emit_rt_call(
+            ro.mod_env.fns.len,
+            Emit(b: b1, exts: em.exts),
+            "s1_memo1_store_exit",
+            [fid_v, arg_v, rv],
+        );
+        Emit(b: irb_emit_ret_checked(em2.b, stored_v, ro.wipe_vregs), exts: em2.exts)
+    },
+};

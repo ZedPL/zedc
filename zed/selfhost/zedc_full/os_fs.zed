@@ -1,0 +1,496 @@
+//! Isolated operating-system filesystem, environment, and stdin I/O boundary for `zed/selfhost/zedc_full/`.
+//!
+//! Holds `grants`: `stdio, fs, foreign(c)`. Every other module in `zedc_full/` (except `main.zed` and
+//! `boot_main.zed`) stays strictly `PortCaps = []`. All buffer management, chunked reading, UTF-8 decoding,
+//! and binary write logic is parameterized over injectable [RawIoOps] so tests exercise every branch.
+
+import span.source_file.{utf8_byte_slice};
+import zedc_full.workspace_types.{FsBridge};
+
+/// Allocates [n] raw bytes via ISO C11 `malloc`.
+@foreign("c", "malloc")
+c_malloc: (n: i64) -> i64 | #lost;
+
+/// Releases a C heap pointer [p] allocated by [c_malloc].
+@foreign("c", "free")
+c_free: (p: i64) -> () | #lost;
+
+/// Fills [n] bytes at [dst] with byte [val] via ISO C11 `memset`.
+@foreign("c", "memset")
+c_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+/// Opens a C `FILE*` stream for C string [path] with mode [mode].
+@foreign("c", "fopen")
+c_fopen: (path: i64, mode: i64) -> i64 | #lost;
+
+/// Reads the next unsigned byte (`0..=255`, or `-1` on EOF) from C `FILE*` [fp].
+@foreign("c", "fgetc")
+c_fgetc: (fp: i64) -> i32 | #lost;
+
+/// Closes a C `FILE*` stream [fp].
+@foreign("c", "fclose")
+c_fclose: (fp: i64) -> i32 | #lost;
+
+/// Creates or truncates a POSIX file at C string [path] with octal [mode].
+@foreign("c", "creat")
+c_creat: (path: i64, mode: i32) -> i32 | #lost;
+
+/// Writes [count] bytes from [buf] to POSIX file descriptor [fd].
+@foreign("c", "write")
+c_write: (fd: i32, buf: i64, count: i64) -> i64 | #lost;
+
+/// Closes POSIX file descriptor [fd].
+@foreign("c", "close")
+c_close: (fd: i32) -> i32 | #lost;
+
+/// Resolves an environment variable C string pointer via ISO C11 `getenv`.
+@foreign("c", "getenv")
+c_getenv: (name: i64) -> i64 | #lost;
+
+/// Computes the byte length of a NUL-terminated C string via ISO C11 `strlen`.
+@foreign("c", "strlen")
+c_strlen: (s: i64) -> i64 | #lost;
+
+/// Opens a POSIX memory stream over [buf] of [size] bytes with [mode] via `fmemopen`.
+@foreign("c", "fmemopen")
+c_fmemopen: (buf: i64, size: i64, mode: i64) -> i64 | #lost;
+
+/// Writes the current working directory into [buf] (capacity [size]) via POSIX `getcwd`.
+@foreign("c", "getcwd")
+c_getcwd: (buf: i64, size: i64) -> i64 | #lost;
+
+/// Creates a POSIX directory at C string [path] with octal [mode] via `mkdir`.
+@foreign("c", "mkdir")
+c_mkdir: (path: i64, mode: i32) -> i32 | #lost;
+
+/// Signed 64-bit upper bound (`2^63 - 1`), kept scalar to preserve `i64` narrowing.
+local I64_MAX = 9223372036854775807;
+
+/// Negated signed 64-bit bound (`-I64_MAX`), kept scalar to preserve `i64` narrowing.
+local I64_NEG_MAX = -9223372036854775807;
+
+/// Unsigned byte upper bound (`0xFF`), kept scalar to preserve `i32` narrowing.
+local U8_MAX = 255;
+
+/// I/O chunk sizes, POSIX file modes (`0644` / `0755`), ELF header constants, and buffer caps.
+local IO_K = {
+    #readChunk -> 128,
+    #stdinMax -> 1048576,
+    #cwdMax -> 4096,
+    #slash -> 47,
+    #mode0644 -> 420,
+    #mode0755 -> 493,
+    #elfMag0 -> 127,
+    #elfMag1 -> 69,
+    #elfMag2 -> 76,
+    #elfMag3 -> 70,
+    #elfEtExec -> 2,
+    #elfTypeOff -> 16,
+};
+
+/// Return type of Zed's capability-gated `readFile` builtin.
+type PortReadRes = Utf8String | #notFound | #permissionDenied | #invalidUtf8 | #ioError | #timeout;
+
+/// Return type of Zed's capability-gated `readStdinBytes` builtin.
+type StdinReadRes = Bytes | #permissionDenied | #invalidLimit | #ioError | #timeout;
+
+/// Injectable raw C11/POSIX I/O primitive table backing [make_fs_bridge_with_ops] without capturing linear
+/// port state tokens inside closures.
+struct RawIoOps {
+    malloc: i64 -> i64 | #lost,
+    free: i64 -> () | #lost,
+    memset: (i64, i32, i64) -> i64 | #lost,
+    fopen: (i64, i64) -> i64 | #lost,
+    fgetc: (i64, int) -> i32 | #lost,
+    fclose: i64 -> i32 | #lost,
+    creat: (i64, i32) -> i32 | #lost,
+    write: (i32, i64, i64) -> i64 | #lost,
+    close: i32 -> i32 | #lost,
+}
+
+/// Unwraps a fallible foreign `i64 | #lost` return using sentinel fallback [fb].
+unwrap_i64(res: i64 | #lost, fb: i64) -> i64 = match res { #lost -> @sentinel fb, v -> v };
+
+/// Unwraps a fallible foreign `i32 | #lost` return using sentinel fallback [fb].
+unwrap_i32(res: i32 | #lost, fb: i32) -> i32 = match res { #lost -> @sentinel fb, v -> v };
+
+/// Consumes a fallible foreign `() | #lost` cleanup return cleanly.
+ignore_unit(res: () | #lost) -> () = match res { #lost -> (), _ -> () };
+
+/// Returns `true` iff [path] is non-empty and contains no interior NUL byte (`0`).
+path_is_c_safe(path: Utf8String) -> bool = path.byte_len > 0
+    && loop i {
+        initial .ok = true;
+        while i < path.byte_len && ok;
+        ok' = path.byte_at(i) != 0;
+    }.ok;
+
+/// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
+clamp_i64(x: int) -> i64 = if x >= I64_NEG_MAX && x <= I64_MAX then x else 0;
+
+/// Narrows an integer byte value [b] into `i32` (`0..=255`).
+local clamp_byte_i32(b: int) -> i32 = if b >= 0 && b <= U8_MAX then b else 0;
+
+/// Returns POSIX mode `0755` when [bytes] starts with an ELF executable header (`ET_EXEC`), else `0644`.
+output_file_mode(bytes: [int]) -> i32 {
+    is_exec = bytes.len > IO_K[#elfTypeOff]
+        && bytes[0] == IO_K[#elfMag0]
+        && bytes[1] == IO_K[#elfMag1]
+        && bytes[2] == IO_K[#elfMag2]
+        && bytes[3] == IO_K[#elfMag3]
+        && bytes[IO_K[#elfTypeOff]] == IO_K[#elfEtExec];
+    if is_exec then IO_K[#mode0755] else IO_K[#mode0644]
+}
+
+/// Joins a list of `Bytes` chunks in balanced `O(N log N)` tree order to avoid quadratic copying.
+join_bytes_balanced(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop {
+        initial .cs = chunks;
+        while cs.len > 1;
+        nxt = loop {
+            initial .i = 0;
+            initial .acc: [Bytes] = [];
+            while i < cs.len;
+            a = cs[i];
+            if i + 1 < cs.len {
+                acc' = acc.push(a ++ cs[i + 1]);
+                i' = i + 2;
+            } else {
+                acc' = acc.push(a);
+                i' = i + 1;
+            };
+        }.acc;
+        cs' = nxt;
+    }.cs;
+    fin[0] else #outOfBounds -> @sentinel Bytes()
+};
+
+/// Allocates a NUL-terminated C string copy of [text] using [ops] (`0` on allocation failure).
+local alloc_c_string_ops(ops: RawIoOps, text: Utf8String) -> i64 {
+    blen = text.byte_len;
+    sz = clamp_i64(blen + 1);
+    alloc_fn = ops.malloc;
+    free_fn = ops.free;
+    memset_fn = ops.memset;
+    ptr = unwrap_i64(alloc_fn(sz), 0);
+    if ptr <= 0 { 0 } else if ptr > I64_MAX - blen {
+        _ = ignore_unit(free_fn(ptr));
+        0
+    } else {
+        st = loop i {
+            initial .ok = true;
+            while i < blen && ok;
+            dst = clamp_i64(ptr + i);
+            b = clamp_byte_i32(text.byte_at(i));
+            if unwrap_i64(memset_fn(dst, b, 1), 0) == 0 {
+                ok' = false;
+            };
+        };
+        if !st.ok {
+            _ = ignore_unit(free_fn(ptr));
+            0
+        } else {
+            _ = unwrap_i64(memset_fn(clamp_i64(ptr + blen), 0, 1), 0);
+            ptr
+        }
+    }
+}
+
+/// Allocates a contiguous C byte buffer initialized from [bytes] using [ops] (`0` on failure).
+local alloc_c_bytes_ops(ops: RawIoOps, bytes: [int]) -> i64 {
+    n = bytes.len;
+    sz = clamp_i64(if n > 0 then n else 1);
+    alloc_fn = ops.malloc;
+    free_fn = ops.free;
+    memset_fn = ops.memset;
+    ptr = unwrap_i64(alloc_fn(sz), 0);
+    if ptr <= 0 { 0 } else if ptr > I64_MAX - n {
+        _ = ignore_unit(free_fn(ptr));
+        0
+    } else {
+        st = loop i {
+            initial .ok = true;
+            while i < n && ok;
+            dst = clamp_i64(ptr + i);
+            b = clamp_byte_i32(bytes[i]);
+            if unwrap_i64(memset_fn(dst, b, 1), 0) == 0 {
+                ok' = false;
+            };
+        };
+        if !st.ok {
+            _ = ignore_unit(free_fn(ptr));
+            0
+        } else { ptr }
+    }
+}
+
+/// Opens [path] via `fopen(path, "rb")` using [ops], freeing both C string buffers deterministically.
+local fopen_rb_ops(ops: RawIoOps, path: Utf8String) -> i64 = if !path_is_c_safe(path) { 0 } else {
+    free_fn = ops.free;
+    fopen_fn = ops.fopen;
+    pbuf = alloc_c_string_ops(ops, path);
+    if pbuf == 0 { 0 } else {
+        mbuf = alloc_c_string_ops(ops, "rb");
+        if mbuf == 0 {
+            _ = ignore_unit(free_fn(pbuf));
+            0
+        } else {
+            fp = unwrap_i64(fopen_fn(pbuf, mbuf), 0);
+            _ = ignore_unit(free_fn(mbuf));
+            _ = ignore_unit(free_fn(pbuf));
+            fp
+        }
+    }
+};
+
+/// Reads UTF-8 file [path] via C `fopen`/`fgetc`/`fclose` in `O(N log N)` chunked `Bytes` accumulation.
+read_file_c_utf8_ops(ops: RawIoOps, path: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+    fp = fopen_rb_ops(ops, path);
+    if fp == 0 { #err("file not found: " ++ path) } else {
+        fgetc_fn = ops.fgetc;
+        fclose_fn = ops.fclose;
+        chunks = loop step {
+            initial .out: [Bytes] = [];
+            initial .cur = Bytes();
+            initial .done = false;
+            while !done;
+            ch = unwrap_i32(fgetc_fn(fp, step), -1);
+            if ch >= 0 && ch <= U8_MAX {
+                c2 = cur ++ Bytes(ch);
+                if c2.len >= IO_K[#readChunk] {
+                    out' = out.push(c2);
+                    cur' = Bytes();
+                } else {
+                    cur' = c2;
+                };
+            } else {
+                if cur.len > 0 {
+                    out' = out.push(cur);
+                };
+                done' = true;
+            };
+        }.out;
+        _ = unwrap_i32(fclose_fn(fp), -1);
+        raw = join_bytes_balanced(chunks);
+        match str_from_bytes(raw) {
+            #badEncoding -> #err("invalid UTF-8 in source file: " ++ path),
+            s -> #ok(s),
+        }
+    }
+}
+
+/// Decodes a `readFile` port result [res] for [path] into `#ok(text)` or `#err(reason)`.
+decode_port_read_res(res: PortReadRes, path: Utf8String) -> #ok(Utf8String) | #err(Utf8String) = match res {
+    #notFound -> #err("file not found: " ++ path),
+    #invalidUtf8 -> #err("invalid UTF-8 in source file: " ++ path),
+    (#permissionDenied | #ioError | #timeout) -> #err("I/O error reading: " ++ path),
+    text -> #ok(text),
+};
+
+/// Reads UTF-8 file [path] directly via Zed's capability-gated `readFile` port.
+read_file_via_port(path: Utf8String) -> #ok(Utf8String) | #err(Utf8String) = decode_port_read_res(
+    readFile(path),
+    path,
+);
+
+/// Decodes a `readStdinBytes` port result [res] into a UTF-8 string (`""` on EOF, I/O error, or bad UTF-8).
+decode_stdin_port_res(res: StdinReadRes) -> Utf8String = match res {
+    (#permissionDenied | #invalidLimit | #ioError | #timeout) -> "",
+    raw -> match str_from_bytes(raw) { #badEncoding -> @sentinel "", text -> text },
+};
+
+/// Returns `true` iff file or directory [path] exists and can be opened for reading via [ops].
+exists_with_ops(ops: RawIoOps, path: Utf8String) -> bool {
+    fp = fopen_rb_ops(ops, path);
+    if fp == 0 { false } else {
+        fclose_fn = ops.fclose;
+        _ = unwrap_i32(fclose_fn(fp), -1);
+        true
+    }
+}
+
+/// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
+local write_all_fd_ops(ops: RawIoOps, fd: i32, buf_ptr: i64, len: int) -> bool {
+    if buf_ptr <= 0 || buf_ptr > I64_MAX - len { false } else {
+        write_fn = ops.write;
+        loop {
+            initial .off = 0;
+            initial .ok = true;
+            while off < len && ok;
+            nw = unwrap_i64(write_fn(fd, clamp_i64(buf_ptr + off), clamp_i64(len - off)), -1);
+            if nw <= 0 {
+                ok' = false;
+            } else {
+                off' = off + nw;
+            };
+        }.ok
+    }
+}
+
+/// Writes binary payload [bytes] durably to [path] via POSIX `creat`/`write`/`close`, allocating buffers
+/// before creating the file so allocation failures never truncate [path].
+write_bin_with_ops(ops: RawIoOps, path: Utf8String, bytes: [int]) -> #ok | #err(Utf8String) {
+    if !path_is_c_safe(path) { #err("invalid output path") } else {
+        free_fn = ops.free;
+        creat_fn = ops.creat;
+        close_fn = ops.close;
+        pbuf = alloc_c_string_ops(ops, path);
+        if pbuf == 0 { #err("failed to allocate output path buffer") } else {
+            dbuf = alloc_c_bytes_ops(ops, bytes);
+            if dbuf == 0 {
+                _ = ignore_unit(free_fn(pbuf));
+                #err("failed to allocate output data buffer")
+            } else {
+                fd = unwrap_i32(creat_fn(pbuf, output_file_mode(bytes)), -1);
+                _ = ignore_unit(free_fn(pbuf));
+                if fd < 0 {
+                    _ = ignore_unit(free_fn(dbuf));
+                    #err("failed to create output file: " ++ path)
+                } else {
+                    wrote = write_all_fd_ops(ops, fd, dbuf, bytes.len);
+                    _ = ignore_unit(free_fn(dbuf));
+                    closed = unwrap_i32(close_fn(fd), -1);
+                    if wrote && closed == 0 { #ok } else { #err("failed writing output file: " ++ path) }
+                }
+            }
+        }
+    }
+}
+
+/// Reads a NUL-terminated C string pointer [ptr] into a `Utf8String` via `strlen` + `fmemopen` + `fgetc`.
+local read_c_str_ptr(ptr: i64) -> Utf8String = if ptr <= 0 { "" } else {
+    n = unwrap_i64(c_strlen(ptr), 0);
+    if n <= 0 { "" } else {
+        ops = os_raw_io_ops();
+        mbuf = alloc_c_string_ops(ops, "rb");
+        if mbuf == 0 { "" } else {
+            fp = unwrap_i64(c_fmemopen(ptr, n, mbuf), 0);
+            _ = ignore_unit(c_free(mbuf));
+            if fp == 0 { "" } else {
+                chunks = loop {
+                    initial .out: [Bytes] = [];
+                    initial .cur = Bytes();
+                    initial .done = false;
+                    while !done;
+                    ch = unwrap_i32(c_fgetc(fp), -1);
+                    if ch >= 0 && ch <= U8_MAX {
+                        c2 = cur ++ Bytes(ch);
+                        if c2.len >= IO_K[#readChunk] {
+                            out' = out.push(c2);
+                            cur' = Bytes();
+                        } else {
+                            cur' = c2;
+                        };
+                    } else {
+                        if cur.len > 0 {
+                            out' = out.push(cur);
+                        };
+                        done' = true;
+                    };
+                }.out;
+                _ = unwrap_i32(c_fclose(fp), -1);
+                str_from_bytes(join_bytes_balanced(chunks)) else #badEncoding -> @sentinel ""
+            }
+        }
+    }
+};
+
+/// Reads process environment variable [name] via C11 `getenv`, returning `""` when unset.
+os_getenv(name: Utf8String) -> Utf8String = if !path_is_c_safe(name) { "" } else {
+    ops = os_raw_io_ops();
+    nbuf = alloc_c_string_ops(ops, name);
+    if nbuf == 0 { "" } else {
+        vptr = unwrap_i64(c_getenv(nbuf), 0);
+        _ = ignore_unit(c_free(nbuf));
+        read_c_str_ptr(vptr)
+    }
+};
+
+/// Reads the current working directory via POSIX `getcwd`, falling back to `"."`.
+os_getcwd() -> Utf8String {
+    buf = unwrap_i64(c_malloc(clamp_i64(IO_K[#cwdMax])), 0);
+    if buf <= 0 { "." } else {
+        res = unwrap_i64(c_getcwd(buf, clamp_i64(IO_K[#cwdMax])), 0);
+        out = if res > 0 then read_c_str_ptr(res) else ".";
+        _ = ignore_unit(c_free(buf));
+        if out == "" then "." else out
+    }
+}
+
+/// Ensures parent directories of [path] exist via POSIX `mkdir` (`0755`, ignoring `EEXIST`).
+os_mkdir_parents(path: Utf8String) -> () {
+    ops = os_raw_io_ops();
+    n = path.byte_len;
+    _ = loop i {
+        initial .u = 0;
+        while i < n;
+        if i > 0 && path.byte_at(i) == IO_K[#slash] {
+            dir = utf8_byte_slice(path, 0, i) else #none -> @sentinel "";
+            if dir != "" && path_is_c_safe(dir) {
+                dbuf = alloc_c_string_ops(ops, dir);
+                if dbuf > 0 {
+                    _ = unwrap_i32(c_mkdir(dbuf, IO_K[#mode0755]), -1);
+                    _ = ignore_unit(c_free(dbuf));
+                };
+            };
+        };
+        u' = u + 1;
+    };
+    ()
+}
+
+/// Probes live OS environment variables for `zedc mcp install`: `(os_tag, home, appdata, xdg_config, cwd)`.
+os_detect_mcp_env_fields() -> (Utf8String, Utf8String, Utf8String, Utf8String, Utf8String) {
+    ostype = os_getenv("OSTYPE");
+    win_os = os_getenv("OS");
+    appdata = os_getenv("APPDATA");
+    userprof = os_getenv("USERPROFILE");
+    os_tag = if win_os == "Windows_NT" || appdata != "" && userprof != "" {
+        "windows"
+    } else if ostype.byte_len >= 6 && (utf8_byte_slice(ostype, 0, 6) else #none -> @sentinel "") == "darwin" {
+        "macos"
+    } else { "linux" };
+    home0 = os_getenv("HOME");
+    home = if os_tag == "windows" && userprof != "" { userprof } else if home0 != "" { home0 } else {
+        userprof
+    };
+    xdg = os_getenv("XDG_CONFIG_HOME");
+    cwd = os_getcwd();
+    (os_tag, home, appdata, xdg, cwd)
+}
+
+/// Constructs an injectable `FsBridge` backed by [ops].
+make_fs_bridge_with_ops(ops: RawIoOps) -> FsBridge = FsBridge(
+    read_utf8: p -> read_file_c_utf8_ops(ops, p),
+    exists: p -> exists_with_ops(ops, p),
+    write_bin: (p, bs) -> write_bin_with_ops(ops, p, bs),
+);
+
+/// Builds the real OS [RawIoOps] wiring ISO C11/POSIX `@foreign("c")` file I/O primitives.
+os_raw_io_ops() -> RawIoOps = RawIoOps(
+    malloc: n -> c_malloc(n),
+    free: p -> c_free(p),
+    memset: (d, v, n) -> c_memset(d, v, n),
+    fopen: (p, m) -> c_fopen(p, m),
+    fgetc: (fp, _step) -> c_fgetc(fp),
+    fclose: fp -> c_fclose(fp),
+    creat: (p, m) -> c_creat(p, m),
+    write: (fd, b, c) -> c_write(fd, b, c),
+    close: fd -> c_close(fd),
+);
+
+/// Returns the live OS-backed `FsBridge` for `zed/selfhost/zedc_full/{main,boot_main}.zed`.
+os_fs_bridge() -> FsBridge {
+    ops = os_raw_io_ops();
+    FsBridge(
+        read_utf8: p -> read_file_c_utf8_ops(ops, p),
+        exists: p -> exists_with_ops(ops, p),
+        write_bin: (p, bs) -> {
+            _ = os_mkdir_parents(p);
+            write_bin_with_ops(ops, p, bs)
+        },
+    )
+}
+
+/// Reads available UTF-8 text from process `stdin` (`lsp` / `mcp` stdio transport) via `readStdinBytes`.
+read_stdin_all() -> Utf8String = decode_stdin_port_res(readStdinBytes(IO_K[#stdinMax]));

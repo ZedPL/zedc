@@ -1,0 +1,279 @@
+//! Unit and regression tests for `x64_full` checked arbitrary-precision integer overflow lowering (`BUG-3`
+//! `i64::MIN div (-1)` promotion and `BUG-4` checked `+`/`-`/`*`/`neg`/`div`/`mod`/`cmp` with zero-overhead
+//! unchecked and `@cryptosafe` fast paths) (`PortCaps = []`).
+
+import inst.{CC};
+import x64_enc_consts;
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY};
+import stlf;
+import isa_tiers.{TIER_BASELINE_MASK};
+import x64_abi_consts.{ABI};
+import x64_op_bimap;
+import encode_simd;
+import avx512_swar;
+import encode;
+import par_copy;
+import ump_elide;
+import decode_mem;
+import superopt;
+import decode_simd;
+import decode;
+import fast_rem_bounds;
+import loop_idioms_simd;
+import loop_idioms;
+import lower_bigint.{BI_RELOC};
+import lower_ops;
+import clever_opt;
+import if_convert;
+import shrink_wrap;
+import liveness.{compute_liveness};
+import regalloc;
+import branch_relax;
+import lower_abi;
+import superopt_peephole_core;
+import lower_clever;
+import mach_relax;
+import opt_shrinkwrap_cmov;
+import lower.{RELOC};
+import ir_dom;
+import mop_lower;
+import ir_validate;
+import mop_checks;
+import mop_verify;
+import elf64_consts;
+import samples;
+import elf64.{Elf64Input, elf64_emit_object};
+import pipeline.{compile_and_verify_fn};
+
+/// Minimum valid ELF64 object byte length (exceeds 64-byte `Elf64_Ehdr`) and test sentinels.
+local ELF_TEST_K = { #min_elf_bytes -> 64, #miss_byte -> -2, #live_vreg -> 2, #crosses -> 1 };
+
+/// Builds a 2-arg `i64` binary op function with [op], [imm_flag], and [cryptosafe].
+local mk_bin_fn(op: int, imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+    cryptosafe:,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [4],
+    ops: [IR[#param], IR[#param], op, IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 2],
+    a1: [0, 0, 1, 0],
+    a2: [0, 0, 0, 0],
+    imm: [0, 1, imm_flag, 0],
+    secret: [0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a 1-arg `i64` unary `IR_NEG` function with [imm_flag] and [cryptosafe].
+local mk_neg_fn(imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+    cryptosafe:,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [3],
+    ops: [IR[#param], IR[#neg], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 1],
+    a1: [0, 0, 0],
+    a2: [0, 0, 0],
+    imm: [0, imm_flag, 0],
+    secret: [0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a 2-arg `IR_CMP` (`CMP_LT`) function with [imm_flag].
+local mk_cmp_fn(imm_flag: int) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [4],
+    ops: [IR[#param], IR[#param], IR[#cmp], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 2],
+    a1: [0, 0, 1, 0],
+    a2: [0, 0, CC[#l], 0],
+    imm: [0, 1, imm_flag, 0],
+    secret: [0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Returns `true` iff ASCII byte slice [needle] occurs inside [haystack].
+local bytes_has(haystack: [int], needle: Utf8String) -> bool {
+    nb = needle.bytes();
+    n = nb.len;
+    if n == 0 || haystack.len < n { false } else {
+        loop i {
+            initial .found = false;
+            while i <= haystack.len - n && !found;
+            hit = loop j {
+                initial .eq = true;
+                while j < n && eq;
+                if gi(haystack, i + j, ELF_TEST_K[#miss_byte]) != nb[j] {
+                    eq' = false;
+                };
+            }.eq;
+            if hit {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Compiles [irf], verifies MOp/decode/ISA/CT invariants, checks expected BigInt relocs, and checks ELF64
+/// materialization of [sym_name] and `g_s1_bigint_active`.
+local check_checked_op(
+    irf: IrFunc,
+    expect_sym: int,
+    sym_name: Utf8String,
+) -> bool = match compile_and_verify_fn(
+    irf,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    0,
+    0,
+) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> {
+        u = cu.unit;
+        has_active = u.reloc_syms.any(v -> v == BI_RELOC[#sym_active])
+            && u.reloc_kinds.any(v -> v == RELOC[#pc32]);
+        has_slow = u.reloc_syms.any(v -> v == expect_sym) && u.reloc_kinds.any(v -> v == RELOC[#plt32]);
+        elf_ok = match elf64_emit_object(
+            Elf64Input(
+                code: u.code,
+                rodata: [],
+                fn_offs: [0],
+                fn_lens: [u.code.len],
+                fn_names: ["bi_fn"],
+                ext_names: [sym_name],
+                ro_sym_names: [],
+                ro_sym_offs: [],
+                ro_sym_lens: [],
+                reloc_offs: u.reloc_offs,
+                reloc_kinds: u.reloc_kinds,
+                reloc_syms: u.reloc_syms,
+                reloc_addends: u.reloc_addends,
+            ),
+        ) {
+            #elfError -> false,
+            elf -> elf.len > ELF_TEST_K[#min_elf_bytes]
+                && bytes_has(elf, "g_s1_bigint_active")
+                && bytes_has(elf, sym_name),
+        };
+        has_active && has_slow && elf_ok
+    },
+};
+
+/// Verifies every checked `IR_INT_CHECKED` op lowers cleanly, passes MOp verification, and materializes
+/// ELF64.
+test_checked_int_ops_verify_and_elf() -> bool {
+    ok_add = check_checked_op(
+        mk_bin_fn(IR[#add], BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_add],
+        "s1_int_add_slow",
+    );
+    ok_sub = check_checked_op(
+        mk_bin_fn(IR[#sub], BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_sub],
+        "s1_int_sub_slow",
+    );
+    ok_mul = check_checked_op(
+        mk_bin_fn(IR[#mul], BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_mul],
+        "s1_int_mul_slow",
+    );
+    ok_neg = check_checked_op(
+        mk_neg_fn(BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_neg],
+        "s1_int_neg_slow",
+    );
+    ok_div = check_checked_op(
+        mk_bin_fn(IR[#div], BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_div],
+        "s1_int_div_slow",
+    );
+    ok_mod = check_checked_op(
+        mk_bin_fn(IR[#mod], BI_RELOC[#ir_int_checked], false),
+        BI_RELOC[#sym_mod],
+        "s1_int_mod_slow",
+    );
+    ok_cmp = check_checked_op(mk_cmp_fn(BI_RELOC[#ir_int_checked]), BI_RELOC[#sym_cmp], "s1_int_cmp_slow");
+    ok_add && ok_sub && ok_mul && ok_neg && ok_div && ok_mod && ok_cmp
+}
+
+/// Verifies [irf] compiles cleanly with zero relocations and at least one emitted instruction.
+local compiles_with_zero_relocs(irf: IrFunc) -> bool = match compile_and_verify_fn(
+    irf,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    0,
+    0,
+) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> cu.unit.reloc_offs.len == 0 && cu.report.inst_count > 0,
+};
+
+/// Verifies unchecked (`imm == 0`) ops and `@cryptosafe` functions emit ZERO BigInt relocations.
+test_unchecked_and_cryptosafe_zero_overhead() -> bool {
+    fast_ok = compiles_with_zero_relocs(mk_bin_fn(IR[#add], 0, false));
+    ct_ok = compiles_with_zero_relocs(mk_bin_fn(IR[#add], BI_RELOC[#ir_int_checked], true));
+    fast_ok && ct_ok
+}
+
+/// Builds a 3-param function where param 2 is live across the first `IR_ADD` with [imm_flag].
+local mk_live_across_fn(imm_flag: int) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [6],
+    ops: [IR[#param], IR[#param], IR[#param], IR[#add], IR[#add], IR[#ret]],
+    types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+    a0: [0, 0, 0, 0, 3, 4],
+    a1: [0, 0, 0, 1, 2, 0],
+    a2: [0, 0, 0, 0, 0, 0],
+    imm: [0, 1, 2, imm_flag, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Verifies liveness marks checked ops as call-crossing barriers while leaving unchecked ops call-free.
+test_checked_liveness_call_barrier() -> bool {
+    vblk = [0, 0, 0, 0, 0, 0];
+    lv_chk = compute_liveness(mk_live_across_fn(BI_RELOC[#ir_int_checked]), vblk);
+    lv_raw = compute_liveness(mk_live_across_fn(0), vblk);
+    gi(lv_chk.crosses_call, ELF_TEST_K[#live_vreg], 0) == ELF_TEST_K[#crosses]
+        && gi(lv_raw.crosses_call, ELF_TEST_K[#live_vreg], 0) == 0
+        && BI_RELOC[#sym_min] == BI_RELOC[#sym_cmp]
+}
+
+/// Runs all `bigint_opt_test` checks and returns `0` on full pass.
+main() -> int {
+    ok1 = test_checked_int_ops_verify_and_elf();
+    ok2 = test_unchecked_and_cryptosafe_zero_overhead();
+    ok3 = test_checked_liveness_call_barrier();
+    if ok1 && ok2 && ok3 { 0 } else { 1 }
+}

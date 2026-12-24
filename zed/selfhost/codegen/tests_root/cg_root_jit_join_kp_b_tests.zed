@@ -1,0 +1,206 @@
+//! Pure-Zed unit tests for `codegen.jit_move` linear-ownership staging, rollback, and closure boundary
+//! guards.
+
+import codegen.jit_move.{
+    JitArg,
+    ParamExpectation,
+    contains_closure_word,
+    count_moved_jit_args,
+    finalize_call_func_move,
+    jit_arg_is_move,
+    jit_arg_owned,
+    prepare_call_func_move,
+    release_all_moved,
+    stage_move_args,
+    validate_arg_word,
+    validate_jit_arg_mode,
+};
+import rt.heap.{heap_alloc_raw, heap_fresh, heap_live_objects};
+import rt.heap_raw.{RtHeap, heap_slot_get, heap_slot_set, heap_word_from_ptr, rc_header_new};
+import rt.heap_tags.{obj_tag_closure, obj_tag_tuple, rc_count_mask};
+import rt.owned_core.{OwnedWord, heap_wrap_allocated, owned_word_int, owned_word_unit};
+import rt.word.{Word, word_from_addr, word_int, word_is_unit, word_unit};
+import zir.rc_plan.{OwnershipMode};
+
+/// Allocates a live empty tuple object on [heap] and returns `(heap, OwnedWord)`.
+local alloc_tuple_owned(heap: RtHeap) -> (RtHeap, OwnedWord) {
+    hdr = rc_header_new(obj_tag_tuple(), 0, 0, 0, 0, 0);
+    match heap_alloc_raw(heap, hdr, [], [], []) {
+        #rtErr(_) -> (heap, owned_word_unit()),
+        (h1, addr) -> (h1, heap_wrap_allocated(h1, heap_word_from_ptr(addr))),
+    }
+}
+
+/// Allocates a live closure object on [heap] and returns `(heap, OwnedWord)`.
+local alloc_closure_owned(heap: RtHeap) -> (RtHeap, OwnedWord) {
+    hdr = rc_header_new(obj_tag_closure(), 0, 1, 0, 0, 0);
+    match heap_alloc_raw(heap, hdr, [], [], [42]) {
+        #rtErr(_) -> (heap, owned_word_unit()),
+        (h1, addr) -> (h1, heap_wrap_allocated(h1, heap_word_from_ptr(addr))),
+    }
+}
+
+/// Forces the refcount of [addr] in [heap] to `rc_count_mask() - 1` so the next `heap_inc_rc` overflows.
+local poison_rc_overflow(heap: RtHeap, addr: int) -> RtHeap = match heap_slot_get(heap, addr) {
+    #rtErr(_) -> heap,
+    slot -> heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = rc_count_mask() - 1 } }),
+};
+
+/// Tests mode checks, moved-arg counting, `JitArg` accessors, `validate_arg_word`, and
+/// `contains_closure_word`.
+test_jit_move_helpers_and_word_checks() -> bool {
+    ok_modes = validate_jit_arg_mode(#move, true) == #ok
+        && validate_jit_arg_mode(#move, false) == #errBorrowRequired
+        && validate_jit_arg_mode(#borrow, true) == #errMoveRequired
+        && validate_jit_arg_mode(#borrow, false) == #ok;
+    ok_count = count_moved_jit_args([]) == 0 && count_moved_jit_args([#move, #borrow, #move, #borrow]) == 2;
+
+    ow_i = owned_word_int(9);
+    a_b: JitArg = #borrowArg(ow_i);
+    a_m: JitArg = #moveArg(ow_i);
+    ok_acc = jit_arg_owned(a_b).word.payload == ow_i.word.payload
+        && jit_arg_owned(a_m).word.payload == ow_i.word.payload
+        && !jit_arg_is_move(a_b)
+        && jit_arg_is_move(a_m);
+
+    (_, h0) = heap_fresh(1);
+    (h1, ow_tup) = alloc_tuple_owned(h0);
+    (h2, ow_clo) = alloc_closure_owned(h1);
+
+    // Closure word inspection on scalar, invalid ptr, tuple ptr, and closure ptr.
+    ok_clo = !contains_closure_word(h2, word_int(1))
+        && !contains_closure_word(h2, word_from_addr(999))
+        && !contains_closure_word(h2, ow_tup.word)
+        && contains_closure_word(h2, ow_clo.word);
+
+    // Parameter shape validation: #any, #scalar, and #heapPtr.
+    ok_shape = match validate_arg_word(word_unit(), #any) { #ok -> true, _ -> false }
+        && match validate_arg_word(word_int(3), #scalar) { #ok -> true, _ -> false }
+        && match validate_arg_word(ow_tup.word, #scalar) { #err(#backend(_)) -> true, _ -> false }
+        && match validate_arg_word(ow_tup.word, #heapPtr) { #ok -> true, _ -> false }
+        && match validate_arg_word(word_int(3), #heapPtr) { #err(#backend(_)) -> true, _ -> false };
+
+    // release_all_moved drops moved args and leaves borrowed args intact.
+    (h3, rem) = release_all_moved(h2, [#borrowArg(ow_tup), #moveArg(ow_clo)]);
+    ok_rel = heap_live_objects(h3) == 1
+        && rem.len == 2
+        && !jit_arg_is_move(rem[0])
+        && jit_arg_is_move(rem[1])
+        && word_is_unit(jit_arg_owned(rem[1]).word);
+
+    ok_modes && ok_count && ok_acc && ok_clo && ok_shape && ok_rel
+} test { test_jit_move_helpers_and_word_checks() -> true }
+
+/// Tests `stage_move_args`, `prepare_call_func_move`, and `finalize_call_func_move` across success, rollback,
+/// arity/max-arg limits, foreign-heap provenance, closure boundary, and RC-overflow failures.
+test_jit_move_stage_prepare_and_finalize() -> bool {
+    (next_id, h0) = heap_fresh(1);
+    (_, h_other) = heap_fresh(next_id);
+    (h1, ow_t1) = alloc_tuple_owned(h0);
+    (h2, ow_t2) = alloc_tuple_owned(h1);
+    (h3, ow_t3) = alloc_tuple_owned(h2);
+    (_, ow_foreign) = alloc_tuple_owned(h_other);
+
+    // Successful staging: Borrow->Owned retains, Move->Owned transfers linearly, short specs/modes default.
+    st_ok = stage_move_args(
+        h3,
+        [#borrowArg(ow_t1), #moveArg(ow_t2), #moveArg(ow_t3)],
+        [#heapPtr, #heapPtr],
+        [#owned, #owned],
+        0,
+    );
+    ok_stage = match st_ok {
+        #err(_) -> false,
+        #ok(s) -> {
+            // Borrow->Owned (slot 0) retained, Move->Owned (slot 1) zeroed, Move->Borrowed (slot 2) kept.
+            ok_masks = s.raw_words.len == 3
+                && s.retained_mask.len == 3
+                && s.remaining_args.len == 3
+                && s.retained_mask[0]
+                && !s.retained_mask[1]
+                && !s.retained_mask[2]
+                && word_is_unit(jit_arg_owned(s.remaining_args[1]).word)
+                && !word_is_unit(jit_arg_owned(s.remaining_args[2]).word);
+            // Finalize releases remaining Move->Borrowed (ow_t3) and wraps non-closure result.
+            match finalize_call_func_move(s.heap, s.remaining_args, 2, word_int(77)) {
+                #err(_) -> false,
+                #ok((h_fin, res_ow)) -> ok_masks
+                    && res_ow.word.payload == 77
+                    && heap_live_objects(h_fin) == 2,
+            }
+        },
+    };
+
+    // Rollback after retaining arg0 and skipping arg1 when arg2 fails provenance check.
+    (_, hr0) = heap_fresh(10);
+    (hr1, rb_t1) = alloc_tuple_owned(hr0);
+    (hr2, rb_t2) = alloc_tuple_owned(hr1);
+    ok_rb_prov = match prepare_call_func_move(
+        hr2,
+        [#borrowArg(rb_t1), #borrowArg(rb_t2), #borrowArg(ow_foreign)],
+        [#heapPtr, #heapPtr, #heapPtr],
+        [#owned, #borrowed, #borrowed],
+        0,
+    ) {
+        #ok(_) -> false,
+        #err((h_clean, _args_clean, #backend(_))) -> heap_live_objects(h_clean) == 2,
+        #err(_) -> false,
+    };
+
+    // Shape error and closure-argument boundary rejection (#mayIndirect = 1).
+    (hr3, rb_clo) = alloc_closure_owned(hr2);
+    ok_spec_err = match prepare_call_func_move(hr3, [#borrowArg(rb_t1)], [#scalar], [#borrowed], 0) {
+        #err((_, _, #backend(_))) -> true,
+        _ -> false,
+    };
+    ok_clo_arg_err = match prepare_call_func_move(hr3, [#moveArg(rb_clo)], [#heapPtr], [#owned], 1) {
+        #err((h_clean, _, #backend(_))) -> heap_live_objects(h_clean) == 2,
+        _ -> false,
+    };
+
+    // RC overflow inside heap_inc_rc during Borrow->Owned staging triggers clean error + rollback.
+    (_, ho0) = heap_fresh(20);
+    (ho1, ow_ovf) = alloc_tuple_owned(ho0);
+    ho_bad = poison_rc_overflow(ho1, ow_ovf.word.payload);
+    ok_inc_err = match stage_move_args(ho_bad, [#borrowArg(ow_ovf)], [#heapPtr], [#owned], 0) {
+        #err((_, _, #backend(_))) -> true,
+        _ -> false,
+    };
+
+    // Arity mismatch and > 16 args rejection in prepare_call_func_move.
+    ok_arity_err = match prepare_call_func_move(hr2, [#moveArg(rb_t1)], [], [], 0) {
+        #err((h_clean, _, #backend(_))) -> heap_live_objects(h_clean) == 1,
+        _ -> false,
+    };
+    args17: [JitArg] = for _i in 0..<17 { #borrowArg(owned_word_unit()) };
+    modes17: [OwnershipMode] = for _i in 0..<17 { #borrowed };
+    specs17: [ParamExpectation] = for _i in 0..<17 { #any };
+    ok_max_err = match prepare_call_func_move(hr2, args17, specs17, modes17, 0) {
+        #err((_, _, #backend(_))) -> true,
+        _ -> false,
+    };
+
+    // Finalize rejects escaping closure when #mayLambda (2) is set, releasing it cleanly.
+    (_, hf0) = heap_fresh(30);
+    (hf1, esc_clo) = alloc_closure_owned(hf0);
+    ok_esc_clo = match finalize_call_func_move(hf1, [], 2, esc_clo.word) {
+        #err((h_clean, #backend(_))) -> heap_live_objects(h_clean) == 0,
+        _ -> false,
+    };
+    // Finalize allows closure result when #mayLambda bit is unset (cflags = 0).
+    (hf2, ok_clo_ret) = alloc_closure_owned(hf0);
+    ok_no_flag_ret = match finalize_call_func_move(hf2, [], 0, ok_clo_ret.word) {
+        #ok((h_fin, ow)) -> heap_live_objects(h_fin) == 1 && ow.word.payload == ok_clo_ret.word.payload,
+        #err(_) -> false,
+    };
+
+    ok_stage
+        && ok_rb_prov
+        && ok_spec_err
+        && ok_clo_arg_err
+        && ok_inc_err
+        && ok_arity_err
+        && ok_max_err
+        && ok_esc_clo
+        && ok_no_flag_ret
+} test { test_jit_move_stage_prepare_and_finalize() -> true }

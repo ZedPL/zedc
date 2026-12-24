@@ -1,0 +1,470 @@
+//! Break reachability predicates, AST identifier scans, boolean combinators, tail-loop unwrapping, external
+//! `::frames` demand analysis, and exact-key `PMap` `with bound(k)` trimming helpers shared by `loop` and
+//! `for` lowering.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_break.rs
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import span.types.{Span};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.expr_ops.{CallArg, RecordField};
+import syntax.ast.ids.{ExprId, StmtId};
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir_ids.{RegionId, ValueId};
+import check.elab.lower_expr_step.{
+    ZirLowerer,
+    zir_create_region,
+    zir_emit_const,
+    zir_emit_gamma,
+    zir_emit_prim,
+    zir_emit_theta,
+    zir_set_region_results,
+};
+import check.s4_core.ast_walk.{push_expr_children};
+
+/// External `::frames` demand classification for a named `loop` binding.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/frames_demand.rs::ExternalFramesDemand`.
+///
+/// ## Variants
+/// - [#none]: No runtime `::frames` reads outside the loop body.
+/// - [#bounded]: Bounded retention `with bound(k)` retaining the last `k` frames.
+/// - [#full]: Unbounded retention (requires statically proved upper step bound).
+type ExternalFramesDemand = #none | #bounded(int) | #full;
+
+/// Unwraps trivial single-tail block and annotation expressions to reach a direct `#loop` expression, or
+/// `#none`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/frames_demand.rs::unwrap_tail_loop_expr`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [root]: Starting expression handle.
+///
+/// ## Returns
+/// The unwrapped `#loop` `ExprId`, or `#none` when [root] does not wrap a direct `loop`.
+unwrap_tail_loop_expr(ast: AstArena, root: ExprId) -> ExprId | #none = loop {
+    initial cur = root;
+    initial .found: ExprId | #none = #none;
+    initial .done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+        #loop(_) -> {
+            found' = cur;
+            done' = true;
+        },
+        #block(b) -> if b.stmts.len == 0 {
+            match b.tail {
+                #none -> {
+                    done' = true;
+                },
+                t -> {
+                    cur' = t;
+                },
+            };
+        } else {
+            done' = true;
+        },
+        #annotated(an) -> {
+            cur' = an.expr;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.found;
+
+/// Returns `true` iff [eid] is a direct unconditional `{ break; }` block with no preceding local bindings and
+/// no tail expression.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::is_direct_break_block` (with
+/// `target_level = None`).
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [eid]: Candidate block expression handle.
+///
+/// ## Returns
+/// `true` iff [eid] is `{ break; }`.
+is_direct_break_block(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+    #block(b) -> b.tail is #none && b.stmts.len == 1 && arena_stmt(ast, b.stmts[0]) is #break,
+    _ -> false,
+};
+
+/// Returns `true` iff [eid] is a direct unconditional `{ break; }` block matching [target_level] in
+/// [break_levels] (with no preceding local bindings and no tail expression).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::is_direct_break_block`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [eid]: Candidate block expression handle.
+/// - [target_level]: Optional checkpoint break level filter (`#none` matches any level).
+/// - [break_levels]: Map from break statement IDs to their checkpoint levels.
+///
+/// ## Returns
+/// `true` iff [eid] is a single-statement `{ break; }` block matching [target_level].
+is_direct_break_block_at(
+    ast: AstArena,
+    eid: ExprId,
+    target_level: int | #none,
+    break_levels: Map(StmtId, int),
+) -> bool = match arena_expr(ast, eid) {
+    #block(b) -> if b.tail is #none && b.stmts.len == 1 {
+        sid = b.stmts[0];
+        if arena_stmt(ast, sid) is #break {
+            match target_level {
+                #none -> true,
+                lvl -> match break_levels.get(sid) { #notFound -> false, got -> got == lvl },
+            }
+        } else { false }
+    } else { false },
+    _ -> false,
+};
+
+/// Returns `true` iff [root] contains any `#break` statement reachable through `#block`, `#if`, or `#match`
+/// control flow without crossing nested `loop`/`for` boundaries.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::subtree_has_break`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// `true` iff a `#break` statement is reachable from [root].
+subtree_has_break(ast: AstArena, root: ExprId) -> bool = loop {
+    initial stack: [ExprId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, eid) = stack.pop();
+    match arena_expr(ast, eid) {
+        #block(b) -> {
+            (hit, next_s) = scan_block_for_break(ast, b.stmts, b.tail, rest);
+            found' = hit;
+            stack' = next_s;
+        },
+        #if(ix) -> {
+            s1 = rest.push(ix.then_branch);
+            stack' = match ix.else_branch { #none -> s1, eb -> s1.push(eb) };
+        },
+        #match(mx) -> {
+            stack' = loop i {
+                initial .s = rest;
+                while i < mx.arms.len;
+                s*.push(mx.arms[i].body);
+            }.s;
+        },
+        _ -> {
+            stack' = rest;
+        },
+    };
+}.found;
+
+/// Scans statements of one `#block` for `#break` and queues `#expr` statements plus optional [tail] onto
+/// [stack].
+local scan_block_for_break(ast: AstArena, stmts: [StmtId], tail: ExprId | #none, stack: [ExprId]) -> (
+    bool,
+    [ExprId],
+) {
+    s0 = match tail { #none -> stack, t -> stack.push(t) };
+    st = loop i {
+        initial .hit = false;
+        initial .wk = s0;
+        while i < stmts.len && !hit;
+        (h1, w1) = match arena_stmt(ast, stmts[i]) {
+            #break -> (true, wk),
+            #expr(e) -> (hit, wk.push(e)),
+            _ -> (hit, wk),
+        };
+        hit' = h1;
+        wk' = w1;
+    };
+    (st.hit, st.wk)
+}
+
+/// Records [sym] into [seen] and [out] if not previously encountered.
+local record_ident_sym(seen: Set(int), out: [SymId], sym: SymId) -> (Set(int), [SymId]) = if seen.contains(
+    sym.raw,
+) { (seen, out) } else { (seen.insert(sym.raw), out.push(sym)) };
+
+/// Records punned call-argument labels (`value is #none`) into [seen] and [out].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::push_call_args`.
+local record_punned_call_args(args: [CallArg], seen: Set(int), out: [SymId]) -> (Set(int), [SymId]) {
+    st = loop i {
+        initial .s = seen;
+        initial .o = out;
+        while i < args.len;
+        a = args[i];
+        lbl = a.label;
+        if a.value is #none && lbl is not #none {
+            (s1, o1) = record_ident_sym(s, o, lbl);
+            s' = s1;
+            o' = o1;
+        };
+    };
+    (st.s, st.o)
+}
+
+/// Records punned record-literal field names (`value is #none`) into [seen] and [out].
+local record_punned_record_fields(fields: [RecordField], seen: Set(int), out: [SymId]) -> (
+    Set(int),
+    [SymId],
+) {
+    st = loop i {
+        initial .s = seen;
+        initial .o = out;
+        while i < fields.len;
+        f = fields[i];
+        if f.value is #none {
+            (s1, o1) = record_ident_sym(s, o, f.name);
+            s' = s1;
+            o' = o1;
+        };
+    };
+    (st.s, st.o)
+}
+
+/// Iteratively collects all unique `Expr::Name(sym)` and punned call-arg / record-field identifier `SymId`s
+/// reachable from [roots] in encounter order (`O(subtree_nodes)`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::collect_expr_ident_syms`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [roots]: Seed expression handles.
+///
+/// ## Returns
+/// Unique referenced `[SymId]` list.
+collect_expr_ident_syms(ast: AstArena, roots: [ExprId]) -> [SymId] = loop {
+    initial stack = roots;
+    initial seen: Set(int) = Set();
+    initial .out: [SymId] = [];
+    while stack.len > 0;
+    (rest, eid) = stack.pop();
+    match arena_expr(ast, eid) {
+        #name(sym) -> {
+            (s1, o1) = record_ident_sym(seen, out, sym);
+            seen' = s1;
+            out' = o1;
+            stack' = rest;
+        },
+        #call(c) -> {
+            (s1, o1) = record_punned_call_args(c.args, seen, out);
+            seen' = s1;
+            out' = o1;
+            stack' = push_expr_children(ast, eid, rest);
+        },
+        #methodCall(mc) -> {
+            (s1, o1) = record_punned_call_args(mc.args, seen, out);
+            seen' = s1;
+            out' = o1;
+            stack' = push_expr_children(ast, eid, rest);
+        },
+        #mutMethodCall(mc) -> {
+            (s1, o1) = record_punned_call_args(mc.args, seen, out);
+            seen' = s1;
+            out' = o1;
+            stack' = push_expr_children(ast, eid, rest);
+        },
+        #withFacet(wf) -> {
+            (s1, o1) = record_punned_call_args(wf.args, seen, out);
+            seen' = s1;
+            out' = o1;
+            stack' = push_expr_children(ast, eid, rest);
+        },
+        #record(fs) -> {
+            (s1, o1) = record_punned_record_fields(fs, seen, out);
+            seen' = s1;
+            out' = o1;
+            stack' = push_expr_children(ast, eid, rest);
+        },
+        _ -> {
+            stack' = push_expr_children(ast, eid, rest);
+        },
+    };
+}.out;
+
+/// Classifies whether [eid] reads `loop_name::frames` (and if so, whether `with bound(k)` wraps it).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/frames_demand.rs::expr_frames_demand_mode`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [interner]: Symbol interner.
+/// - [eid]: Expression handle to classify.
+/// - [loop_name]: Symbol of the named `loop` binding.
+///
+/// ## Returns
+/// Matching [ExternalFramesDemand] classification.
+expr_frames_demand_mode(
+    ast: AstArena,
+    interner: StringInterner,
+    eid: ExprId,
+    loop_name: SymId,
+) -> ExternalFramesDemand = match arena_expr(ast, eid) {
+    #readFacet(rf) -> match interner_resolve(interner, rf.facet) {
+        #none -> #none,
+        fnm -> {
+            recv_match = match arena_expr(ast, rf.receiver) {
+                #name(s) -> s.raw == loop_name.raw,
+                _ -> false,
+            };
+            if recv_match && fnm == "frames" then #full else #none
+        },
+    },
+    #withFacet(wf) -> match interner_resolve(interner, wf.facet) {
+        #none -> expr_frames_demand_mode(ast, interner, wf.base, loop_name),
+        fnm -> if fnm == "bound" {
+            match expr_frames_demand_mode(ast, interner, wf.base, loop_name) {
+                #none -> #none,
+                _ -> #bounded(1),
+            }
+        } else { expr_frames_demand_mode(ast, interner, wf.base, loop_name) },
+    },
+    _ -> #none,
+};
+
+/// Disjoins a list of boolean values [conds] in [reg] using `PrimOp::Or` (`false` when empty).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::disjoin_bools`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer` state.
+/// - [reg]: Target ZIR region.
+/// - [conds]: Boolean condition `ValueId`s to disjoin.
+/// - [span]: Source span for emitted ZIR nodes.
+///
+/// ## Returns
+/// Pair `(next_ctx, disjoined_bool_val)`.
+disjoin_bools(ctx: ZirLowerer, reg: RegionId, conds: [ValueId], span: Span) -> (ZirLowerer, ValueId) {
+    bf = edge_fact_typed(#bool);
+    if conds.len > 0 {
+        first = conds[0];
+        st = loop i {
+            initial .c = ctx;
+            initial .acc = first;
+            while i < conds.len;
+            if i > 0 {
+                (c1, disj) = zir_emit_prim(c, reg, #or, [acc, conds[i]], bf, span);
+                c' = c1;
+                acc' = disj;
+            };
+        };
+        (st.c, st.acc)
+    } else { zir_emit_const(ctx, reg, #bool(false), bf, span) }
+}
+
+/// Retains only the last `min(len, k)` entries of [frames_map] while preserving their exact absolute step
+/// keys (`[max(0, len - k) ..< len)`), returning an empty `PMap` when `k <= 0` and passing [frames_map]
+/// through in `O(1)` when `len <= k`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::emit_bound_frames_map`.
+///
+/// ## Params
+/// - [ctx]: Active `ZirLowerer` state.
+/// - [reg]: Target ZIR region.
+/// - [frames_map]: Runtime `PMap` of absolute step index to frame value.
+/// - [k_val]: Runtime retention bound `k`.
+/// - [map_fact]: `EdgeFact` describing the frames `PMap` type.
+/// - [span]: Source span for emitted ZIR nodes.
+///
+/// ## Returns
+/// Pair `(next_ctx, bounded_frames_map_val)`.
+emit_bound_frames_map(
+    ctx: ZirLowerer,
+    reg: RegionId,
+    frames_map: ValueId,
+    k_val: ValueId,
+    map_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    keys_f = edge_fact_typed(#array(#int));
+    (c1, zero) = zir_emit_const(ctx, reg, #int(0), int_f, span);
+    (c2, k_pos) = zir_emit_prim(c1, reg, #gt, [k_val, zero], bool_f, span);
+    specs: [ParamSpec] = [param_spec_new(map_fact), param_spec_new(int_f)];
+    (c3, br_empty, _) = zir_create_region(c2, #gammaBranch, specs);
+    (c4, empty_map) = zir_emit_prim(c3, br_empty, #mapMake, [], map_fact, span);
+    c5 = zir_set_region_results(c4, br_empty, [empty_map]);
+    (c6, br_pos, pp) = zir_create_region(c5, #gammaBranch, specs);
+    if pp.len < 2 { (c6, frames_map) } else {
+        (c7, keys) = zir_emit_prim(c6, br_pos, #mapKeys, [pp[0]], keys_f, span);
+        (c8, len) = zir_emit_prim(c7, br_pos, #arrayLen, [keys], int_f, span);
+        (c9, over) = zir_emit_prim(c8, br_pos, #gt, [len, pp[1]], bool_f, span);
+        inner_specs: [ParamSpec] = [
+            param_spec_new(map_fact),
+            param_spec_new(keys_f),
+            param_spec_new(int_f),
+            param_spec_new(int_f),
+        ];
+        (c10, br_keep, pk) = zir_create_region(c9, #gammaBranch, inner_specs);
+        c11 = if pk.len > 0 then zir_set_region_results(c10, br_keep, [pk[0]]) else c10;
+        (c12, br_trim, pt) = zir_create_region(c11, #gammaBranch, inner_specs);
+        (c13, trimmed) = if pt.len >= 4 {
+            emit_trim_oldest_keys_theta(c12, br_trim, pt[0], pt[1], pt[2], pt[3], map_fact, span)
+        } else { (c12, frames_map) };
+        c14 = zir_set_region_results(c13, br_trim, [trimmed]);
+        (c15, pos_out) = zir_emit_gamma(
+            c14,
+            br_pos,
+            over,
+            [pp[0], keys, len, pp[1]],
+            [br_keep, br_trim],
+            map_fact,
+            span,
+        );
+        c16 = zir_set_region_results(c15, br_pos, [pos_out]);
+        zir_emit_gamma(c16, reg, k_pos, [frames_map, k_val], [br_empty, br_pos], map_fact, span)
+    }
+}
+
+/// Emits a `Theta` loop removing `keys[0 ..< len - k]` from [map_val] while preserving exact absolute step
+/// keys.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_break.rs::emit_trim_oldest_keys_theta`.
+local emit_trim_oldest_keys_theta(
+    ctx: ZirLowerer,
+    reg: RegionId,
+    map_val: ValueId,
+    keys_arr: ValueId,
+    len_val: ValueId,
+    k_val: ValueId,
+    map_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    keys_f = edge_fact_typed(#array(#int));
+    (c1, drop_cnt) = zir_emit_prim(ctx, reg, #sub, [len_val, k_val], int_f, span);
+    (c2, idx0) = zir_emit_const(c1, reg, #int(0), int_f, span);
+    carried_facts: [EdgeFact] = [int_f, int_f, keys_f, map_fact];
+    specs: [ParamSpec] = [
+        param_spec_new(int_f),
+        param_spec_new(int_f),
+        param_spec_new(keys_f),
+        param_spec_new(map_fact),
+    ];
+    (c3, tbody, tp) = zir_create_region(c2, #thetaBody, specs);
+    if tp.len < 4 { (c3, map_val) } else {
+        (c4, key) = zir_emit_prim(c3, tbody, #arrayGet, [tp[2], tp[0]], int_f, span);
+        (c5, next_map) = zir_emit_prim(c4, tbody, #mapRemove, [tp[3], key], map_fact, span);
+        (c6, one) = zir_emit_const(c5, tbody, #int(1), int_f, span);
+        (c7, next_idx) = zir_emit_prim(c6, tbody, #add, [tp[0], one], int_f, span);
+        (c8, cont) = zir_emit_prim(c7, tbody, #lt, [next_idx, tp[1]], bool_f, span);
+        c9 = zir_set_region_results(c8, tbody, [cont, next_idx, tp[1], tp[2], next_map]);
+        (c10, outs) = zir_emit_theta(
+            c9,
+            reg,
+            tbody,
+            [idx0, drop_cnt, keys_arr, map_val],
+            carried_facts,
+            span,
+        );
+        out_val = if outs.len > 3 then outs[3] else map_val;
+        (c10, out_val)
+    }
+}

@@ -1,0 +1,172 @@
+//! `LC_DYLD_CHAINED_FIXUPS` encoder for the built-in Mach-O 64 linker: `dyld_chained_fixups_header`,
+//! `dyld_chained_starts_in_image` / `_in_segment` page-start tables, `DYLD_CHAINED_IMPORT` records, and
+//! in-place `DYLD_CHAINED_PTR_64_BIND` / `DYLD_CHAINED_PTR_64_REBASE` chains
+//! (`pointer_format = DYLD_CHAINED_PTR_64_OFFSET`, 16 KiB pages).
+//!
+//! Pure module (`PortCaps = []`). Fixups are address-sorted once (`O(n log n)`), then every chain and page
+//! start is produced in one linear pass.
+
+import link_bytes.{align_up, append, gb, pad_len, pad_to, patch_u32, push_cstr, push_u16, push_u32, push_u64};
+import macho_consts.{MACHO_DYLD, MACHO_HDR};
+import wasm_link_consts.{LINK_BITS};
+
+/// Bijective Mach-O segment page size (`16 KiB`) and `__TEXT` image base (`4 GiB` after `__PAGEZERO`).
+MACHO_LAYOUT = { #page <-> 16384, #base <-> 4294967296 };
+
+/// Address-sorted chained fixup list.
+///
+/// ## Fields
+/// - [addr]: Virtual address of each pointer slot.
+/// - [bind]: `1` for `DYLD_CHAINED_PTR_64_BIND`, `0` for `DYLD_CHAINED_PTR_64_REBASE`.
+/// - [value]: Import ordinal (bind) or runtime target offset from the Mach-O header (rebase).
+/// - [addend]: Signed addend for bind entries (`0` for rebases).
+struct ChainedFixups { addr: [int], bind: [int], value: [int], addend: [int] }
+
+/// Writes one 64-bit chained pointer (`bind` bit 63, `next` bits 51..62) as two little-endian words.
+///
+/// ## Params
+/// - [buf]: Segment content.
+/// - [pos]: Slot offset inside [buf].
+/// - [bind]: `1` for bind, `0` for rebase.
+/// - [value]: Ordinal (24 bits) or rebase target (36 bits).
+/// - [addend]: 8-bit inline addend for binds.
+/// - [next]: Stride to the next fixup in 4-byte units (`0` ends the chain).
+local chain_word(buf: [int], pos: int, bind: int, value: int, addend: int, next: int) -> [int] {
+    lo = if bind == 1 then bitAnd(value, MACHO_DYLD[#ordinalMask])
+        + shl(bitAnd(addend, LINK_BITS[#maskU8]), MACHO_DYLD[#addendShift]) else bitAnd(
+        value,
+        LINK_BITS[#maskU32],
+    );
+    hi = if bind == 1 then MACHO_DYLD[#bindBitHi] + shl(next, MACHO_DYLD[#nextShiftHi]) else bitAnd(
+        shr(value, MACHO_DYLD[#hiWordShift]),
+        MACHO_DYLD[#rebaseHiMask],
+    )
+        + shl(next, MACHO_DYLD[#nextShiftHi]);
+    buf.patch_u32(pos, lo).patch_u32(pos + MACHO_DYLD[#hiWordOff], hi)
+}
+
+/// Writes every chain of the segment `[seg_va, seg_va + content.len)` into its bytes.
+///
+/// ## Params
+/// - [fx]: Address-sorted fixups.
+/// - [content]: Segment file bytes.
+/// - [seg_va]: Segment virtual address.
+encode_segment_chains(fx: ChainedFixups, content: [int], seg_va: int) -> [int] = loop j {
+    initial .out = content;
+    while j < fx.addr.len;
+    a = gb(fx.addr, j);
+    if a >= seg_va && a + MACHO_HDR[#ptrSize] <= seg_va + content.len {
+        nxt = gb(fx.addr, j + 1);
+        same_page = j + 1 < fx.addr.len
+            && nxt < seg_va + content.len
+            && (nxt - seg_va) div MACHO_LAYOUT[#page] == (a - seg_va) div MACHO_LAYOUT[#page];
+        stride = if same_page then (nxt - a) div MACHO_HDR[#strideUnit] else 0;
+        out' = chain_word(out, a - seg_va, gb(fx.bind, j), gb(fx.value, j), gb(fx.addend, j), stride);
+    };
+}.out;
+
+/// Builds one `dyld_chained_starts_in_segment` record (unpadded) in a single pass.
+///
+/// ## Params
+/// - [fx]: Address-sorted fixups.
+/// - [seg_va]: Segment virtual address.
+/// - [seg_size]: Segment virtual size.
+local starts_in_segment(fx: ChainedFixups, seg_va: int, seg_size: int) -> [int] {
+    pages = (seg_size + MACHO_LAYOUT[#page] - 1) div MACHO_LAYOUT[#page];
+    h2 = push_u32([], MACHO_DYLD[#segHdrSize] + MACHO_DYLD[#segStartEntryBytes] * pages)
+        .push_u16(MACHO_LAYOUT[#page])
+        .push_u16(MACHO_DYLD[#ptr64Offset])
+        .push_u64(seg_va - MACHO_LAYOUT[#base])
+        .push_u32(0)
+        .push_u16(pages);
+    loop p {
+        initial .out = h2;
+        initial cur = 0;
+        while p < pages;
+        // The first fixup at or beyond page `p` decides that page's start offset (`O(pages + fixups)`
+        // cursor).
+        lo = seg_va + p * MACHO_LAYOUT[#page];
+        k = loop q {
+            initial .idx = cur;
+            while idx < fx.addr.len && gb(fx.addr, idx) < lo;
+            idx' = idx + 1;
+        }.idx;
+        a = gb(fx.addr, k);
+        st = if k < fx.addr.len && a >= lo && a < lo + MACHO_LAYOUT[#page] then a
+            - lo else MACHO_DYLD[#ptrStartNone];
+        out' = push_u16(out, st);
+        cur' = k;
+    }.out
+}
+
+/// Whether any fixup lies inside `[seg_va, seg_va + seg_size)`.
+///
+/// ## Params
+/// - [fx]: Fixups.
+/// - [seg_va]: Segment virtual address.
+/// - [seg_size]: Segment virtual size.
+local seg_has_fixups(fx: ChainedFixups, seg_va: int, seg_size: int) -> bool = loop i {
+    initial .hit = false;
+    while i < fx.addr.len && !hit;
+    a = gb(fx.addr, i);
+    hit' = a >= seg_va && a < seg_va + seg_size;
+}.hit;
+
+/// Serializes the complete `LC_DYLD_CHAINED_FIXUPS` payload (8-byte aligned).
+///
+/// ## Params
+/// - [fx]: Address-sorted fixups.
+/// - [seg_va]: Virtual address of each of the image's segments in load-command order.
+/// - [seg_size]: Virtual size of each segment.
+/// - [imp_names]: Prefixed import names in ordinal order (all from `libSystem.B.dylib`, ordinal `1`).
+chained_fixups_blob(fx: ChainedFixups, seg_va: [int], seg_size: [int], imp_names: [Utf8String]) -> [int] {
+    nseg = seg_va.len;
+    sii_hdr = MACHO_DYLD[#siiHdrBytes] + MACHO_DYLD[#siiEntryBytes] * nseg;
+    // `dyld_chained_starts_in_image`: `seg_count` + `seg_info_offset[nseg]`, then 8-aligned segment records.
+    body = loop s {
+        initial .recs: [int] = [];
+        initial .offs: [int] = [];
+        while s < nseg;
+        va = gb(seg_va, s);
+        sz = gb(seg_size, s);
+        if seg_has_fixups(fx, va, sz) {
+            at = align_up(sii_hdr + recs.len, MACHO_HDR[#align8]);
+            recs' = recs.pad_len(at - sii_hdr).append(starts_in_segment(fx, va, sz));
+            offs*.push(at);
+        } else {
+            offs*.push(0);
+        };
+    };
+    sii = loop i {
+        initial .out = push_u32([], nseg);
+        while i < nseg;
+        out' = push_u32(out, gb(body.offs, i));
+    }.out;
+    starts = append(sii, body.recs);
+    imports_off = align_up(MACHO_DYLD[#fixupsHdrSize] + starts.len, MACHO_HDR[#align4]);
+    pool = loop i {
+        initial .bytes = [0];
+        initial .offs: [int] = [];
+        while i < imp_names.len;
+        offs*.push(bytes.len);
+        bytes' = push_cstr(bytes, imp_names[i]);
+    };
+    imps = loop i {
+        initial .out: [int] = [];
+        while i < imp_names.len;
+        out' = push_u32(
+            out,
+            MACHO_DYLD[#libsystemOrdinal] + shl(gb(pool.offs, i), MACHO_DYLD[#impNameShift]),
+        );
+    }.out;
+    symbols_off = imports_off + imps.len;
+    h2 = push_u32([], 0)
+        .push_u32(MACHO_DYLD[#fixupsHdrSize])
+        .push_u32(imports_off)
+        .push_u32(symbols_off)
+        .push_u32(imp_names.len)
+        .push_u32(MACHO_DYLD[#import])
+        .push_u32(0)
+        .pad_len(MACHO_DYLD[#fixupsHdrSize]);
+    h2.append(starts).pad_len(imports_off).append(imps).append(pool.bytes).pad_to(MACHO_HDR[#align8])
+}

@@ -1,0 +1,371 @@
+//! Checked end-to-end elaboration entrypoint (`elab-check`, `R1-07b`, `F-11`, `R9-04b`).
+//!
+//! Mirrors: crates/zed-check/src/elab/verify.rs
+//!
+//! Enforces the hard compiler invariant that Zed NEVER generates IR from untypechecked inputs, guaranteeing
+//! every returned `ZirModule` passes `validate_module`, linear `validate_must_consume`, `plan_module_rc`,
+//! `apply_alias_facts`, and `verify_rc_balance` alongside `lower_unit_to_kernel`.
+
+import intern.interner.{StringInterner, SymId, interner_get};
+import kernel.value_types.{TermId};
+import resolve.lookup.{ResolvedUnit};
+import resolve.model.{DefId};
+import span.types.{span_synthetic};
+import syntax.ast.{AstArena};
+import syntax.ast.ids.{DeclId};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, ValueId};
+import zir.rc_alias.{apply_alias_facts};
+import zir.rc_insert.{plan_module_rc};
+import zir.rc_verify.{verify_rc_balance};
+import zir.validate.{validate_module};
+import zir.validate_ports.consume.{validate_must_consume};
+import zir.validate_ports.consume_types.{ConsumeViolation, ConsumeViolationKind, MustConsumeSpec};
+import check.elab.{ElabError, ElaboratedUnit, KernelFuncEntry, KernelOracle, collect_top_decls};
+import check.elab.block_elab.resolve_check.{count_blocking_resolve_errors};
+import check.elab.corpus_helpers.{emit_zir_is_any_atom};
+import check.elab.corpus_khelpers.{emit_kernel_is_any_atom};
+import check.elab.kernel_bridge.{lower_unit_to_kernel};
+import check.elab.kernel_bridge_keypath.{run_kkeypath_step};
+import check.elab.kernel_bridge_remap_expr.{run_kremap_expr_step};
+import check.elab.kernel_coll_corpus.{plan_kcoll_prim};
+import check.elab.lower_ad.{pending_ad_state_new};
+import check.elab.lower_expr_remap.{nested_map_zir_type};
+import check.elab.lower_expr_with.{lower_unit_to_zir_with_seeds_and_roots};
+import check.elab.lower_ffi.{register_ffi_decls_and_exports};
+import check.elab.lower_linalg.{classify_prelude_linalg_op};
+import check.elab.lower_overload_val.{eval_pun_source};
+import check.elab.lower_r7_wire_kernel.{run_r7_kernel_step};
+import check.elab.lower_show_kernel.{emit_kernel_show};
+import check.elab.lower_show_zir.{emit_zir_show};
+import check.elab.lower_stream.{run_stream_step};
+import check.elab.reach.{ElabReachRoots};
+import check.elab.zir_to_kernel.{zir_module_to_kernel_oracle};
+import check.s4_core.check_facets.{
+    MustConsumeDecl,
+    collect_unit_must_consume_decls,
+    must_consume_to_zir_spec,
+};
+import check.s4_core.typed_unit.{TypedUnit};
+
+/// Number of Wave 1/2 elaboration submodules anchored by [elab_delta_anchor_count].
+local ELAB_DELTA_ANCHOR_COUNT = 14;
+
+/// Elaborates a checked unit into a validated, RC-verified `ZirModule`, its `ModuleRcPlan`, and a
+/// differential `KernelOracle`, refusing untypechecked inputs with `#untypecheckedInput`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_checked`.
+elaborate_checked(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, interner: StringInterner) -> #ok(
+    ElaboratedUnit,
+)
+    | #err(ElabError) {
+    top_decls = collect_top_decls(ast);
+    elaborate_unit_checked(ast, top_decls, resolved, typed, interner)
+}
+
+/// Elaborates a checked unit using an explicit [top_decls] slice.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked`.
+elaborate_unit_checked(
+    ast: AstArena,
+    top_decls: [DeclId],
+    resolved: ResolvedUnit,
+    typed: TypedUnit,
+    interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) = elaborate_unit_checked_with_must_consume(
+    ast,
+    top_decls,
+    resolved,
+    typed,
+    [],
+    interner,
+);
+
+/// Elaborates a checked unit with explicit [extra_must_consume] resource contracts (`F-11`).
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked_with_must_consume`.
+elaborate_unit_checked_with_must_consume(
+    ast: AstArena,
+    top_decls: [DeclId],
+    resolved: ResolvedUnit,
+    typed: TypedUnit,
+    extra_must_consume: [MustConsumeDecl],
+    interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) = elaborate_unit_checked_with_roots(
+    ast,
+    top_decls,
+    resolved,
+    typed,
+    extra_must_consume,
+    #entryAndExported,
+    interner,
+);
+
+/// Returns `true` iff [top_decls] contains any `with mustConsume(...)` resource declarations that require ZIR
+/// linear consumption verification.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::unit_has_must_consume_decls`.
+unit_has_must_consume_decls(
+    ast: AstArena,
+    top_decls: [DeclId],
+    interner: StringInterner,
+) -> bool = match interner_get(interner, "mustConsume") {
+    #none -> false,
+    _ -> collect_unit_must_consume_decls(ast, top_decls, interner).len > 0,
+};
+
+/// Elaborates a checked unit using explicit [top_decls], linear [extra_must_consume] contracts, and an
+/// explicit [roots] live-reachability filter (`R9-04b/tree-shake-pipeline-cg`).
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::elaborate_unit_checked_with_roots`.
+///
+/// ## Params
+/// - [ast]: Parsed AST arena.
+/// - [top_decls]: Top-level declaration handles.
+/// - [resolved]: Resolved unit tables.
+/// - [typed]: Checked `TypedUnit`.
+/// - [extra_must_consume]: Additional linear resource contracts.
+/// - [roots]: Active `ElabReachRoots` filter.
+/// - [interner]: Symbol interner.
+///
+/// ## Returns
+/// `#ok(ElaboratedUnit)` or `#err(ElabError)`.
+elaborate_unit_checked_with_roots(
+    ast: AstArena,
+    top_decls: [DeclId],
+    resolved: ResolvedUnit,
+    typed: TypedUnit,
+    extra_must_consume: [MustConsumeDecl],
+    roots: ElabReachRoots,
+    interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) {
+    type_errors = typed.error_count;
+    resolve_errors = count_blocking_resolve_errors(ast, resolved, typed, interner);
+    if type_errors > 0 || resolve_errors > 0 {
+        #err(#untypecheckedInput(type_errors + resolve_errors))
+    } else {
+        match lower_unit_to_zir_with_seeds_and_roots(ast, top_decls, resolved, typed, roots, interner) {
+            #err(e) -> #err(e),
+            #ok(zir_res) -> verify_and_finalize_zir_unit(
+                ast,
+                top_decls,
+                resolved,
+                typed,
+                extra_must_consume,
+                zir_res.module,
+                zir_res.func_ids,
+                zir_res.mc_seeds,
+                interner,
+            ),
+        }
+    }
+}
+
+/// Validates a lowered ZIR [module], enforces linear `mustConsume` contracts, runs Perceus RC planning and
+/// balance verification, and constructs the differential `KernelOracle` (`verify.rs`).
+verify_and_finalize_zir_unit(
+    ast: AstArena,
+    top_decls: [DeclId],
+    resolved: ResolvedUnit,
+    typed: TypedUnit,
+    extra_must_consume: [MustConsumeDecl],
+    module: ZirModule,
+    func_ids: Map(int, FuncId),
+    mc_seeds: [(ValueId, SymId)],
+    interner: StringInterner,
+) -> #ok(ElaboratedUnit) | #err(ElabError) = match validate_module(module) {
+    #err(ze) -> #err(#zir(ze)),
+    #ok -> {
+        mc_decls = append_builtin_store_txn_must_consume(
+            append_mc_decls(collect_unit_must_consume_decls(ast, top_decls, interner), extra_must_consume),
+            mc_seeds,
+            interner,
+        );
+        match verify_module_must_consume(module, mc_decls, mc_seeds) {
+            #err(e) -> #err(e),
+            #ok -> match plan_module_rc(module) {
+                #err(re) -> #err(#rcPlan(re)),
+                #ok(rc_plan) -> {
+                    m_final = apply_alias_facts(module, rc_plan);
+                    match verify_rc_balance(m_final, rc_plan) {
+                        #err(re) -> #err(#rcPlan(re)),
+                        #ok -> {
+                            k_res = if m_final.ad_sites.len == 0 {
+                                lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)
+                            } else {
+                                match zir_module_to_kernel_oracle(m_final, interner) {
+                                    #err(e) -> #err(e),
+                                    #ok(k0) -> #ok(remap_zir_oracle_defs(k0, func_ids)),
+                                }
+                            };
+                            match k_res {
+                                #err(e) -> #err(e),
+                                #ok(kernel) -> #ok(
+                                    ElaboratedUnit(module: m_final, rc_plan:, kernel:, func_ids:),
+                                ),
+                            }
+                        },
+                    }
+                },
+            },
+        }
+    },
+};
+
+/// Remaps ZIR `FuncId`-based definition handles in [kernel] back to resolved callable `DefId`s via
+/// [func_ids].
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::remap_zir_oracle_defs`.
+remap_zir_oracle_defs(kernel: KernelOracle, func_ids: Map(int, FuncId)) -> KernelOracle {
+    ks = func_ids.keys();
+    by_fid = loop i {
+        initial .m: Map(FuncId, int) = Map();
+        while i < ks.len;
+        did_raw = ks[i];
+        m' = match func_ids.get(did_raw) { #notFound -> m, fid -> m.set(fid, did_raw) };
+    }.m;
+    st = loop i {
+        initial .fns: [KernelFuncEntry] = [];
+        initial .dt: Map(int, TermId) = Map();
+        while i < kernel.functions.len;
+        entry = kernel.functions[i];
+        old_raw = entry.def_id.raw;
+        target_raw = by_fid.get(old_raw) else #notFound -> @sentinel old_raw;
+        fns*.push(entry with { def_id = DefId(raw: target_raw) });
+        dt' = match kernel.def_terms.get(old_raw) { #notFound -> dt, t -> dt.set(target_raw, t) };
+    };
+    kernel with { functions = st.fns, def_terms = st.dt }
+}
+
+/// Appends [extra] onto [base].
+local append_mc_decls(base: [MustConsumeDecl], extra: [MustConsumeDecl]) -> [MustConsumeDecl] = loop i {
+    initial .out = base;
+    while i < extra.len;
+    out*.push(extra[i]);
+}.out;
+
+/// Validates linear `mustConsume` resource consumption across [module] without permanently overwriting
+/// `module.edge_facts`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::verify_module_must_consume`.
+verify_module_must_consume(
+    module: ZirModule,
+    mc_decls: [MustConsumeDecl],
+    mc_seeds: [(ValueId, SymId)],
+) -> #ok | #err(ElabError) {
+    if mc_decls.len == 0 { #ok } else {
+        seeded_facts = loop i {
+            initial .fs = module.edge_facts;
+            while i < mc_seeds.len;
+            (vid, tag) = mc_seeds[i];
+            if vid >= 0 && vid < fs.len {
+                fs' = fs.set(vid, edge_fact_typed(#state(tag)));
+            };
+        }.fs;
+        specs = loop i {
+            initial .out: [MustConsumeSpec] = [];
+            while i < mc_decls.len;
+            out*.push(must_consume_to_zir_spec(mc_decls[i]));
+        }.out;
+        match validate_must_consume(module with { edge_facts = seeded_facts }, specs) {
+            #ok -> #ok,
+            #err(violations) -> match pick_primary_violation(violations) {
+                #none -> #ok,
+                v -> {
+                    msg = must_consume_violation_reason(v.kind);
+                    #err(#zir(#portStateViolation(v.region, v.node, v.value, msg)))
+                },
+            },
+        }
+    }
+}
+
+/// Prefers `#unauthorizedConsumer` when multiple violations exist (`verify_module_must_consume`).
+local pick_primary_violation(vs: [ConsumeViolation]) -> ConsumeViolation | #none = if vs.len > 0 {
+    // Positive `vs.len > 0` guard proves `vs[0]` statically total; override on `#unauthorizedConsumer`.
+    first = vs[0];
+    loop i {
+        initial .best: ConsumeViolation = first;
+        initial found_unauth = false;
+        while i < vs.len && !found_unauth;
+        v = vs[i];
+        if v.kind is #unauthorizedConsumer(_) {
+            best' = v;
+            found_unauth' = true;
+        };
+    }.best
+} else { #none };
+
+/// Appends the built-in linear `StoreTxn` `mustConsume` contract when any seed carries `StoreTxn`.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::append_builtin_store_txn_must_consume`.
+append_builtin_store_txn_must_consume(
+    mc_decls: [MustConsumeDecl],
+    mc_seeds: [(ValueId, SymId)],
+    interner: StringInterner,
+) -> [MustConsumeDecl] = match interner_get(interner, "StoreTxn") {
+    #none -> mc_decls,
+    tag -> {
+        has_seed = loop i {
+            initial .hit = false;
+            while !hit && i < mc_seeds.len;
+            (_, t) = mc_seeds[i];
+            hit' = t.raw == tag.raw;
+        }.hit;
+        has_decl = loop i {
+            initial .hit = false;
+            while !hit && i < mc_decls.len;
+            hit' = mc_decls[i].resource_tag.raw == tag.raw;
+        }.hit;
+        if !has_seed || has_decl { mc_decls } else {
+            c0: [SymId] = match interner_get(interner, "storeCommit") { #none -> [], c -> [c] };
+            c1 = match interner_get(interner, "storeRollback") { #none -> c0, r -> c0.push(r) };
+            mc_decls.push(
+                MustConsumeDecl(
+                    resource_tag: tag,
+                    consumers: c1,
+                    else_msg: "StoreTxn must be explicitly consumed by `storeCommit` or "
+                        ++ "`storeRollback` before scope exit",
+                    on_abort: match interner_get(interner, "storeRollback") { #none -> #none, s -> #some(s) },
+                    decl_span: span_synthetic(),
+                ),
+            )
+        }
+    },
+};
+
+/// Anchors every Wave 1/2 elaboration submodule transitively from `check.elab.verify`.
+elab_delta_anchor_count() -> int {
+    _ = emit_zir_is_any_atom;
+    _ = emit_kernel_is_any_atom;
+    _ = run_kkeypath_step;
+    _ = run_kremap_expr_step;
+    _ = plan_kcoll_prim;
+    _ = pending_ad_state_new;
+    _ = nested_map_zir_type;
+    _ = register_ffi_decls_and_exports;
+    _ = classify_prelude_linalg_op;
+    _ = eval_pun_source;
+    _ = run_r7_kernel_step;
+    _ = emit_kernel_show;
+    _ = emit_zir_show;
+    _ = run_stream_step;
+    ELAB_DELTA_ANCHOR_COUNT
+}
+
+/// Maps a ZIR `ConsumeViolationKind` to its canonical human-readable reason string.
+///
+/// Mirrors `crates/zed-check/src/elab/verify.rs::must_consume_violation_reason`.
+must_consume_violation_reason(kind: ConsumeViolationKind) -> Utf8String = match kind {
+    #emptyConsumerSet -> "mustConsume contract lists no consumers",
+    #unconsumedAtExit -> "mustConsume linear resource unconsumed at exit",
+    #doubleConsumed -> "mustConsume linear resource consumed twice",
+    #unauthorizedConsumer(u) -> if u.is_on_abort {
+        "onAbort handler cannot satisfy normal mustConsume"
+    } else { "mustConsume linear resource passed to unauthorized consumer" },
+    #capturedByLambda -> "mustConsume linear resource captured by closure",
+    #leakedInLoop -> "mustConsume linear resource leaked in loop",
+    #branchConsumptionMismatch -> "branches disagree on consuming mustConsume linear resource",
+    #packedIntoPrimitive -> "mustConsume linear resource packed into primitive",
+};

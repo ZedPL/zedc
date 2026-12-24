@@ -1,0 +1,344 @@
+//! Demand-driven `O(V + E)` reachability worklist for IR tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/demand.rs (`is_deferrable_pure_node`, `DemandWalker::run`,
+//! `drain_regions_and_values`, `visit_region`, `visit_demanded_value`, `activate_node`, `enqueue_value`,
+//! `push_child_regions`) in pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Architecture & Invariants
+//! - Defers pure, total, zero-effect nodes (`#constVal`, `#lambda`, `#loadParam`) inside live regions until
+//!   at least one of their output values is actually demanded by a live node, live region result, or live
+//!   attached metadata entry (handled via `zir.tree_shake.demand_meta`).
+//! - Every stack/queue `.pop()` is performed on a narrowed local binding under `len > 0`, proving totality
+//!   statically with zero `@sentinel` traps and `RC == 1` in-place reuse.
+
+import ds.id.{set_bool};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, id_span_in_bounds};
+import zir.tree_shake.demand_meta.{
+    DemandWalker,
+    demand_walker_into_reachability,
+    dw_demand_live_metadata_refs,
+    empty_demand_walker,
+};
+import zir.tree_shake.types.{Reachability};
+
+/// Returns `true` for pure, total, zero-effect nodes whose liveness is strictly demand-driven.
+///
+/// ## Params
+/// - [kind]: Candidate `NodeKind`.
+///
+/// ## Returns
+/// `true` for `#constVal`, `#lambda`, and `#loadParam`, otherwise `false`.
+is_deferrable_pure_node(kind: NodeKind) -> bool = match kind {
+    (#constVal(_) | #lambda(_, _, _) | #loadParam(_)) -> true,
+    _ -> false,
+};
+
+/// Marks [fid] reachable and pushes it onto `w.func_queue` if not already seen.
+///
+/// ## Params
+/// - [fid]: Target `FuncId`.
+/// - [f_count]: Total function count in the module.
+/// - [w]: Active `DemandWalker`.
+///
+/// ## Returns
+/// `#ok(updated_walker)` or `#err(#funcOutOfBounds)`.
+local dw_enqueue_func(fid: FuncId, f_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if fid < 0 || fid >= w.funcs.len { #err(#funcOutOfBounds(fid, f_count)) } else if w.funcs[fid] {
+        #ok(w)
+    } else {
+        fs = w.funcs;
+        fq = w.func_queue;
+        w0 = w with { funcs = [], func_queue = [] };
+        #ok(
+            w0 with {
+                funcs = set_bool(fs, fid, true),
+                live_funcs = w0.live_funcs + 1,
+                func_queue = fq.push(fid),
+            },
+        )
+    }
+}
+
+/// Enqueues every `FuncId` in [fids] onto `w.func_queue`.
+local dw_enqueue_funcs(fids: [FuncId], f_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    st = loop i {
+        initial .cur = w;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while i < fids.len && !failed;
+        (cur', failed', err') = match dw_enqueue_func(fids[i], f_count, cur) {
+            #err(e) -> (empty_demand_walker(), true, e),
+            #ok(nw) -> (nw, false, err),
+        };
+    };
+    if st.failed then #err(st.err) else #ok(st.cur)
+}
+
+/// Marks [vid] demanded and pushes it onto `w.value_stack` if not yet demanded.
+local dw_enqueue_value(vid: ValueId, v_count: int, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if vid < 0 || vid >= w.demanded_values.len {
+        #err(#valueOutOfBounds(vid, v_count))
+    } else if w.demanded_values[vid] { #ok(w) } else {
+        dv = w.demanded_values;
+        vs = w.value_stack;
+        w0 = w with { demanded_values = [], value_stack = [] };
+        #ok(w0 with { demanded_values = set_bool(dv, vid, true), value_stack = vs.push(vid) })
+    }
+}
+
+/// Pushes child regions owned by a node of [kind] onto [region_stack].
+local push_child_regions(m: ZirModule, kind: NodeKind, region_stack: [RegionId]) -> #ok([RegionId])
+    | #err(ZirError) = match kind {
+    (#lambda(body, _, _) | #theta(body)) -> #ok(region_stack.push(body)),
+    (#gamma(branches)
+    | #parBool(_, _, branches)
+    | #parFork(_, _, _, branches)
+    | #dagSchedule(_, branches, _)) -> match zir_region_pool_slice(m, branches) {
+        #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
+        #some(slice) -> #ok(region_stack.concat(slice)),
+    },
+    #elseHandle(body, arms, default_arm) -> match zir_else_arms(m, arms) {
+        #none -> #err(#poolRangeOutOfBounds("else_arm_pool", arms.start, arms.len, m.else_arm_pool.len)),
+        #some(arm_slice) -> {
+            with_arms = loop i {
+                initial .stk = region_stack.push(body);
+                while i < arm_slice.len;
+                stk' = stk.push(arm_slice[i].handler);
+            }.stk;
+            match default_arm { #none -> #ok(with_arms), #some(def_reg) -> #ok(with_arms.push(def_reg)) }
+        },
+    },
+    (#constVal(_) | #prim(_) | #apply(_) | #portCall(_, _) | #loadParam(_) | #returnNode) -> #ok(
+        region_stack,
+    ),
+};
+
+/// Marks node [nid] live, demands all of its input values, enqueues direct callees, and pushes child regions.
+local dw_activate_node(m: ZirModule, nid: NodeId, w: DemandWalker) -> #ok(DemandWalker) | #err(ZirError) {
+    if nid < 0 || nid >= m.nodes.len { #err(#nodeOutOfBounds(nid, m.nodes.len)) } else if nid < w.nodes.len
+        && w.nodes[nid] { #ok(w) } else {
+        node = m.nodes[nid];
+        ns = w.nodes;
+        w0 = w with { nodes = [] };
+        w1 = w0 with { nodes = set_bool(ns, nid, true), live_nodes = w0.live_nodes + 1 };
+        if !id_span_in_bounds(node.inputs, m.value_pool.len) {
+            #err(#poolRangeOutOfBounds("value_pool", node.inputs.start, node.inputs.len, m.value_pool.len))
+        } else {
+            // Demand every input value referenced by `node.inputs`.
+            in_res = loop offset {
+                initial .cur = w1;
+                initial .failed = false;
+                initial .err: ZirError = #emptyGraph;
+                while offset < node.inputs.len && !failed;
+                idx = node.inputs.start + offset;
+                inp = if idx >= 0 && idx < m.value_pool.len { m.value_pool[idx] } else { -1 };
+                (cur', failed', err') = match dw_enqueue_value(inp, m.values.len, cur) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(nw) -> (nw, false, err),
+                };
+            };
+            if in_res.failed { #err(in_res.err) } else {
+                call_res = match node.kind {
+                    #apply(#direct(callee)) -> dw_enqueue_func(callee, m.funcs.len, in_res.cur),
+                    _ -> #ok(in_res.cur),
+                };
+                match call_res {
+                    #err(e) -> #err(e),
+                    #ok(w2) -> {
+                        rs0 = w2.region_stack;
+                        w2c = w2 with { region_stack = [] };
+                        match push_child_regions(m, node.kind, rs0) {
+                            #err(e) -> #err(e),
+                            #ok(rs1) -> #ok(w2c with { region_stack = rs1 }),
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Activates a deferred pure producer node when one of its output values [vid] is demanded.
+local dw_visit_demanded_value(m: ZirModule, vid: ValueId, w: DemandWalker) -> #ok(DemandWalker)
+    | #err(ZirError) {
+    if vid < 0 || vid >= m.values.len { #ok(w) } else {
+        def = m.values[vid];
+        match def.origin {
+            #regionParam(_, _) -> #ok(w),
+            #nodeOutput(def_nid, _) -> if def_nid < 0 || def_nid >= m.nodes.len {
+                #err(#nodeOutOfBounds(def_nid, m.nodes.len))
+            } else {
+                def_node = m.nodes[def_nid];
+                already_live = def_nid < w.nodes.len && w.nodes[def_nid];
+                is_listed = def_nid < w.listed_nodes.len && w.listed_nodes[def_nid];
+                if !already_live && is_listed && is_deferrable_pure_node(def_node.kind) {
+                    if def_node.region < 0 || def_node.region >= w.regions.len {
+                        #err(#regionOutOfBounds(def_node.region, m.regions.len))
+                    } else if w.regions[def_node.region] { dw_activate_node(m, def_nid, w) } else { #ok(w) }
+                } else { #ok(w) }
+            },
+        }
+    }
+}
+
+/// Visits region [rid], activating eager nodes, recording deferred pure nodes, and demanding region results.
+local dw_visit_region(m: ZirModule, patch_callees: [[FuncId]], rid: RegionId, w: DemandWalker) -> #ok(
+    DemandWalker,
+)
+    | #err(ZirError) {
+    if rid < 0 || rid >= m.regions.len { #err(#regionOutOfBounds(rid, m.regions.len)) } else if rid
+        < w.regions.len
+        && w.regions[rid] { #ok(w) } else {
+        reg = m.regions[rid];
+        regs = w.regions;
+        w0 = w with { regions = [] };
+        w1 = w0 with { regions = set_bool(regs, rid, true), live_regions = w0.live_regions + 1 };
+        callees: [FuncId] = if rid < patch_callees.len { patch_callees[rid] } else { [] };
+        match dw_enqueue_funcs(callees, m.funcs.len, w1) {
+            #err(e) -> #err(e),
+            #ok(w2) -> {
+                n_st = loop i {
+                    initial .cur = w2;
+                    initial .failed = false;
+                    initial .err: ZirError = #emptyGraph;
+                    while i < reg.nodes.len && !failed;
+                    nid = reg.nodes[i];
+                    if nid < 0 || nid >= m.nodes.len {
+                        cur' = empty_demand_walker();
+                        failed' = true;
+                        err' = #nodeOutOfBounds(nid, m.nodes.len);
+                    } else {
+                        node = m.nodes[nid];
+                        ln = cur.listed_nodes;
+                        c0 = cur with { listed_nodes = [] };
+                        c1 = c0 with { listed_nodes = set_bool(ln, nid, true) };
+                        (cur', failed', err') = if !is_deferrable_pure_node(node.kind) {
+                            match dw_activate_node(m, nid, c1) {
+                                #err(e) -> (empty_demand_walker(), true, e),
+                                #ok(nw) -> (nw, false, err),
+                            }
+                        } else { (c1, false, err) };
+                    };
+                };
+                if n_st.failed { #err(n_st.err) } else {
+                    r_st = loop i {
+                        initial .cur = n_st.cur;
+                        initial .failed = false;
+                        initial .err: ZirError = #emptyGraph;
+                        while i < reg.results.len && !failed;
+                        (cur', failed', err') = match dw_enqueue_value(reg.results[i], m.values.len, cur) {
+                            #err(e) -> (empty_demand_walker(), true, e),
+                            #ok(nw) -> (nw, false, err),
+                        };
+                    };
+                    if r_st.failed then #err(r_st.err) else #ok(r_st.cur)
+                }
+            },
+        }
+    }
+}
+
+/// Drains `region_stack` and `value_stack` to a local fixpoint.
+local dw_drain_regions_and_values(m: ZirModule, patch_callees: [[FuncId]], w: DemandWalker) -> #ok(
+    DemandWalker,
+)
+    | #err(ZirError) {
+    st = loop {
+        initial .cur = w;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while (cur.region_stack.len > 0 || cur.value_stack.len > 0) && !failed;
+        rs = cur.region_stack;
+        if rs.len > 0 {
+            c0 = cur with { region_stack = [] };
+            (rest, rid) = rs.pop();
+            (cur', failed', err') = match dw_visit_region(
+                m,
+                patch_callees,
+                rid,
+                c0 with { region_stack = rest },
+            ) {
+                #err(e) -> (empty_demand_walker(), true, e),
+                #ok(nw) -> (nw, false, err),
+            };
+        } else {
+            vs = cur.value_stack;
+            c0 = cur with { value_stack = [] };
+            if vs.len > 0 {
+                (rest, vid) = vs.pop();
+                (cur', failed', err') = match dw_visit_demanded_value(
+                    m,
+                    vid,
+                    c0 with { value_stack = rest },
+                ) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(nw) -> (nw, false, err),
+                };
+            };
+        };
+    };
+    if st.failed then #err(st.err) else #ok(st.cur)
+}
+
+/// Runs the demand-driven reachability worklist to completion in `O(V + E)`.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [patch_callees]: Per-region dynamic-patch `update_lambda` callees.
+/// - [extra_callees]: Per-function CPU-tier variant callees.
+/// - [w]: Initialized `DemandWalker`.
+///
+/// ## Returns
+/// `#ok(final_reachability)` or `#err(ZirError)`.
+demand_walker_run(m: ZirModule, patch_callees: [[FuncId]], extra_callees: [[FuncId]], w: DemandWalker) -> #ok(
+    Reachability,
+)
+    | #err(ZirError) {
+    st = loop {
+        initial .cur = w;
+        initial .done = false;
+        initial .failed = false;
+        initial .err: ZirError = #emptyGraph;
+        while !done && !failed;
+        fq = cur.func_queue;
+        if fq.len > 0 {
+            c0 = cur with { func_queue = [] };
+            (rest, fid) = fq.pop();
+            c1 = c0 with { func_queue = rest };
+            if fid < 0 || fid >= m.funcs.len {
+                cur' = empty_demand_walker();
+                failed' = true;
+                err' = #funcOutOfBounds(fid, m.funcs.len);
+            } else {
+                fdef = m.funcs[fid];
+                callees: [FuncId] = if fid < extra_callees.len { extra_callees[fid] } else { [] };
+                (cur', failed', err') = match dw_enqueue_funcs(callees, m.funcs.len, c1) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(c2) -> {
+                        rs = c2.region_stack;
+                        c3 = c2 with { region_stack = [] } with { region_stack = rs.push(fdef.body) };
+                        match dw_drain_regions_and_values(m, patch_callees, c3) {
+                            #err(e) -> (empty_demand_walker(), true, e),
+                            #ok(c4) -> (c4, false, err),
+                        }
+                    },
+                };
+            };
+        } else {
+            (c_meta, changed) = dw_demand_live_metadata_refs(m, cur);
+            if !changed {
+                cur' = c_meta;
+                done' = true;
+            } else {
+                (cur', failed', err') = match dw_drain_regions_and_values(m, patch_callees, c_meta) {
+                    #err(e) -> (empty_demand_walker(), true, e),
+                    #ok(c_next) -> (c_next, false, err),
+                };
+            };
+        };
+    };
+    if st.failed then #err(st.err) else #ok(demand_walker_into_reachability(st.cur))
+}

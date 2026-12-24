@@ -1,0 +1,292 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_zip_emit`.
+//!
+//! Exercises exclusive `ArrayLen`/`#elseHandle(ArrayGet)` read collection (`collect_exclusive_len_get_reads`)
+//! and indexable-producer rewriting (`rewrite_indexable_producer`) including cross-region reads, fallback
+//! cloning, `#unknown` vs concrete `EdgeFact` propagation, dead-node pruning, and all negative rejections.
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse.emit_util.{alloc_value, emit_const_in, set_region_at};
+import opt.cross_fn_fuse.hoist_zip_emit.{
+    IndexableProducer,
+    MidReadUse,
+    collect_exclusive_len_get_reads,
+    rewrite_indexable_producer,
+};
+import opt.cross_fn_fuse.types.{contains_int, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{append_value_pool, get_region_at, node_ins};
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, NO_IDX, default_guarded_outer};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, NodeKind, id_span_empty, id_span_new};
+import zir.keypath.{keypath_root, origin_synthetic, value_keypath_root};
+
+/// Appends one `Region` to `m` and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    rid = m.regions.len;
+    (m with { regions = m.regions.push(reg) }, rid)
+}
+
+/// Appends one `Node` with `ins` and `out_tys` to `m` and attaches it to `rid`.
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Appends one `#regionParam` value to `rid` and returns `(m1, pv)`.
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    slot = reg.params.len;
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, slot), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Tests `collect_exclusive_len_get_reads` on valid reads and every negative/malformed `#elseHandle` case.
+test_collect_exclusive_len_get_reads() -> bool {
+    (m0, r_main) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_sub) = push_reg(m0, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m2, v_mid) = push_param(m1, r_main, #array(#int));
+    (m3, v_idx) = push_param(m2, r_main, #int);
+    (m4, v_str) = push_param(m3, r_main, #str);
+    (m5, _, v_fb_c) = emit_const_in(m4, r_main, #int(-1), #int);
+
+    // Valid ArrayLen in r_main + valid ElseHandle(ArrayGet(mid, v_idx)) in r_sub.
+    (m6, _, _) = push_node(m5, r_main, #prim(#arrayLen), [v_mid], [#int]);
+    (m7, r_eb) = push_reg(m6, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (m8, _, v_g_a) = push_node(m7, r_eb, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    m9 = set_region_at(m8, r_eb, get_region_at(m8, r_eb) with { results = v_g_a });
+    (m10, r_eh) = push_reg(m9, Region(kind: #elseHandler, params: [], nodes: [], results: [v_fb_c]));
+    m11 = m10 with { else_arm_pool = [ElseArm(atom: SymId(raw: 1), handler: r_eh)] };
+    (m12, _, _) = push_node(m11, r_sub, #elseHandle(r_eb, id_span_new(0, 1), #none), [], [#int]);
+    // Also add an unrelated node not using v_mid and include an OOB region id in all_regions.
+    (m13, _, _) = push_node(m12, r_sub, #prim(#add), [v_idx, v_idx], [#int]);
+    all_regs = [r_main, r_sub, r_eb, r_eh, -1, 99];
+
+    valid_ok = match collect_exclusive_len_get_reads(m13, all_regs, v_mid) {
+        #some(rs) -> rs.len == 2,
+        #none -> false,
+    };
+
+    // Keypath escape, result escape, zero reads, illegal non-len use, zero-output arrayLen.
+    m_kp = m13 with { keypaths = [value_keypath_root(v_mid, keypath_root(), origin_synthetic())] };
+    m_res = set_region_at(m13, r_main, get_region_at(m13, r_main) with { results = [v_mid] });
+    (m_bad_u, _, _) = push_node(m13, r_main, #prim(#add), [v_mid, v_idx], [#int]);
+    (m_len0, _, _) = push_node(m13, r_main, #prim(#arrayLen), [v_mid], []);
+    (m_len2, _, _) = push_node(m13, r_main, #prim(#arrayLen), [v_mid, v_idx], [#int]);
+    base_rej = collect_exclusive_len_get_reads(m_kp, all_regs, v_mid) is #none
+        && collect_exclusive_len_get_reads(m_res, all_regs, v_mid) is #none
+        && collect_exclusive_len_get_reads(m13, [r_eh], v_mid) is #none
+        && collect_exclusive_len_get_reads(m_bad_u, all_regs, v_mid) is #none
+        && collect_exclusive_len_get_reads(m_len0, all_regs, v_mid) is #none
+        && collect_exclusive_len_get_reads(m_len2, all_regs, v_mid) is #none;
+
+    // Malformed #elseHandle variants exercising every branch of match_else_array_get: bad arms span, 2 arms,
+    // handler with param, OOB handler, OOB body, zero-out elseHandle, default arm present, non-get node, 2
+    // gets, unary get, wrong array, non-int idx, zero-out get, wrong res.
+    (me0, r_eh_p) = push_reg(m5, Region(kind: #elseHandler, params: [], nodes: [], results: [v_fb_c]));
+    (me1, _) = push_param(me0, r_eh_p, #int);
+    (me2, r_eb_good) = push_reg(me1, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me3, _, v_gg) = push_node(me2, r_eb_good, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    me4 = set_region_at(me3, r_eb_good, get_region_at(me3, r_eb_good) with { results = v_gg });
+    (me5, r_eh_ok) = push_reg(me4, Region(kind: #elseHandler, params: [], nodes: [], results: [v_fb_c]));
+    (me6, r_eb_bad1) = push_reg(me5, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me7, _, _) = push_node(me6, r_eb_bad1, #prim(#add), [v_mid, v_idx], [#int]);
+    (me8, r_eb_bad2) = push_reg(me7, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me9, _, v_g2) = push_node(me8, r_eb_bad2, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    (me10, _, _) = push_node(me9, r_eb_bad2, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    me11 = set_region_at(me10, r_eb_bad2, get_region_at(me10, r_eb_bad2) with { results = v_g2 });
+    (me12, r_eb_bad3) = push_reg(me11, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me13, _, _) = push_node(me12, r_eb_bad3, #prim(#arrayGet), [v_mid], [#int]);
+    (me14, r_eb_bad4) = push_reg(me13, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me15, _, v_g4) = push_node(me14, r_eb_bad4, #prim(#arrayGet), [v_mid, v_str], [#int]);
+    me16 = set_region_at(me15, r_eb_bad4, get_region_at(me15, r_eb_bad4) with { results = v_g4 });
+    (me17, r_eb_bad5) = push_reg(me16, Region(kind: #elseBody, params: [], nodes: [], results: []));
+    (me18, _, _) = push_node(me17, r_eb_bad5, #prim(#arrayGet), [v_mid, v_idx], []);
+    (me19, r_eb_bad6) = push_reg(me18, Region(kind: #elseBody, params: [], nodes: [], results: [v_idx]));
+    (me20, _, _) = push_node(me19, r_eb_bad6, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+
+    me21 = me20 with {
+        else_arm_pool = [
+            ElseArm(atom: SymId(raw: 1), handler: r_eh_ok),
+            ElseArm(atom: SymId(raw: 2), handler: r_eh_p),
+            ElseArm(atom: SymId(raw: 3), handler: 999),
+            ElseArm(atom: SymId(raw: 4), handler: -1),
+        ],
+    };
+    (mf1, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(99, 1), #none), [], [#int]);
+    (mf2, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(0, 2), #none), [], [#int]);
+    (mf3, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(1, 1), #none), [], [#int]);
+    (mf4, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(2, 1), #none), [], [#int]);
+    (mf4b, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(3, 1), #none), [], [#int]);
+    (mf5, _, _) = push_node(me21, r_main, #elseHandle(999, id_span_new(0, 1), #none), [], [#int]);
+    (mf6, _, _) = push_node(me21, r_main, #elseHandle(r_eb_good, id_span_new(0, 1), #none), [], []);
+    (mf7, _, _) = push_node(
+        me21,
+        r_main,
+        #elseHandle(r_eb_good, id_span_new(0, 1), #some(r_eh_ok)),
+        [],
+        [#int],
+    );
+    (mf8, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad1, id_span_new(0, 1), #none), [], [#int]);
+    (mf9, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad2, id_span_new(0, 1), #none), [], [#int]);
+    (mf10, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad3, id_span_new(0, 1), #none), [], [#int]);
+    (mf11, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad4, id_span_new(0, 1), #none), [], [#int]);
+    (mf12, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad5, id_span_new(0, 1), #none), [], [#int]);
+    (mf13, _, _) = push_node(me21, r_main, #elseHandle(r_eb_bad6, id_span_new(0, 1), #none), [], [#int]);
+
+    else_rej = collect_exclusive_len_get_reads(mf1, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf2, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf3, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf4, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf4b, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf5, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf6, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf7, [r_main, r_eb_good], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf8, [r_main, r_eb_bad1], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf9, [r_main, r_eb_bad2], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf10, [r_main, r_eb_bad3], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf11, [r_main, r_eb_bad4], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf12, [r_main, r_eb_bad5], v_mid) is #none
+        && collect_exclusive_len_get_reads(mf13, [r_main, r_eb_bad6], v_mid) is #none;
+
+    valid_ok && base_rej && else_rej
+}
+
+/// Tests `rewrite_indexable_producer` across same/other regions, fallback cloning, facts, and OOB paths.
+test_rewrite_indexable_producer() -> bool {
+    (m0, r_prod) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, r_other) = push_reg(m0, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m1b, r_other2) = push_reg(m1, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m2, r_body) = push_reg(m1b, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m3, r_fb) = push_reg(m2, Region(kind: #elseHandler, params: [], nodes: [], results: []));
+
+    (m4, v_hi) = push_param(m3, r_prod, #int);
+    (m5, v_idx) = push_param(m4, r_prod, #int);
+    (m6, v_iv) = push_param(m5, r_body, #int);
+    (m7, _, v_c1) = emit_const_in(m6, r_body, #int(1), #int);
+    (m8, n_elem, v_elem_a) = push_node(m7, r_body, #prim(#add), [v_iv, v_c1], [#int]);
+    v_elem = get_int(v_elem_a, 0, NO_IDX);
+    // Extra non-elem node in r_body to exercise `skip_non_elem` push path.
+    (m9, _, _) = push_node(m8, r_body, #prim(#sub), [v_iv, v_c1], [#int]);
+    // Fallback region with a real constant node and result.
+    (m10, n_fbc, v_fbc) = emit_const_in(m9, r_fb, #int(-99), #int);
+    m11 = set_region_at(m10, r_fb, get_region_at(m10, r_fb) with { nodes = [n_fbc], results = [v_fbc] });
+
+    // Producer outer + init_arr + lenRead in r_prod, plus lenRead & two elseGets (known + #unknown fact)
+    // across r_prod and r_other.
+    (m12, n_init, _) = push_node(m11, r_prod, #prim(#arrayMake), [], [#array(#int)]);
+    (m13, n_outer, v_mid_a) = push_node(m12, r_prod, #theta(r_body), [], [#array(#int)]);
+    v_mid = get_int(v_mid_a, 0, NO_IDX);
+    (m14, n_len1, v_len1_a) = push_node(m13, r_prod, #prim(#arrayLen), [v_mid], [#int]);
+    (m15, n_len2, v_len2_a) = push_node(m14, r_other, #prim(#arrayLen), [v_mid], [#int]);
+    (m16, n_eg1, v_eg1_a) = push_node(m15, r_prod, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    (m17, n_eg2, v_eg2_a) = push_node(m16, r_other, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    (m17b, n_eg3, v_eg3_a) = push_node(m17, r_other2, #prim(#arrayGet), [v_mid, v_idx], [#int]);
+    (m18, n_keep, _) = push_node(
+        m17b,
+        r_prod,
+        #prim(#add),
+        [get_int(v_len1_a, 0, NO_IDX), get_int(v_eg1_a, 0, NO_IDX)],
+        [#int],
+    );
+    (m19, _, _) = push_node(m18, r_prod, #theta(r_other), [], []);
+    m20 = set_region_at(
+        m19,
+        r_other,
+        get_region_at(m19, r_other) with {
+            results = [get_int(v_len2_a, 0, NO_IDX), get_int(v_eg2_a, 0, NO_IDX)],
+        },
+    );
+
+    prod = ArrayPushProducer(
+        region: r_prod,
+        outer_node: n_outer,
+        init_arr_node: n_init,
+        has_guard: false,
+        guard: default_guarded_outer(),
+        prod_theta: n_outer,
+        prod_body: r_body,
+        theta_arr_slot: 0,
+        mid_val: v_mid,
+        is_source_free_or_range: true,
+        is_filtered: false,
+        filter_gamma: NO_IDX,
+        filter_true_br: NO_IDX,
+        filter_false_br: NO_IDX,
+        push_node: NO_IDX,
+        push_elem: v_elem,
+    );
+    ip = IndexableProducer(
+        prod:,
+        hi_val: v_hi,
+        iv_param: v_iv,
+        elem_val: v_elem,
+        elem_nodes: [n_elem],
+        elem_fact: edge_fact_typed(#int),
+    );
+    reads: [MidReadUse] = [
+        #lenRead(r_prod, n_len1, get_int(v_len1_a, 0, NO_IDX)),
+        #lenRead(r_other, n_len2, get_int(v_len2_a, 0, NO_IDX)),
+        #elseGet(r_prod, n_eg1, v_idx, r_fb, get_int(v_eg1_a, 0, NO_IDX), edge_fact_unknown()),
+        #elseGet(r_other, n_eg2, v_idx, r_fb, get_int(v_eg2_a, 0, NO_IDX), edge_fact_typed(#int)),
+        #elseGet(r_other2, n_eg3, v_idx, r_fb, get_int(v_eg3_a, 0, NO_IDX), edge_fact_typed(#int)),
+    ];
+
+    main_ok = match rewrite_indexable_producer(m20, r_prod, ip, reads) {
+        #none -> false,
+        #some(m_new) -> {
+            p_nodes = get_region_at(m_new, r_prod).nodes;
+            o_nodes = get_region_at(m_new, r_other).nodes;
+            k_ins = node_ins(m_new, n_keep);
+            !contains_int(p_nodes, n_outer)
+                && !contains_int(p_nodes, n_init)
+                && !contains_int(p_nodes, n_len1)
+                && !contains_int(p_nodes, n_eg1)
+                && !contains_int(o_nodes, n_len2)
+                && !contains_int(o_nodes, n_eg2)
+                && contains_int(p_nodes, n_keep)
+                && get_int(k_ins, 0, NO_IDX) != get_int(v_len1_a, 0, NO_IDX)
+                && get_int(k_ins, 1, NO_IDX) != get_int(v_eg1_a, 0, NO_IDX)
+        },
+    };
+
+    // Exercise defensive OOB fallback_reg, prod_body, and read region branches in `emit_checked_elem_read`
+    // and `prune_dead_pairs`.
+    ip_oob = ip with { prod = prod with { prod_body = NO_IDX } };
+    reads_oob: [MidReadUse] = [
+        #lenRead(99, n_len1, get_int(v_len1_a, 0, NO_IDX)),
+        #lenRead(-1, n_len1, get_int(v_len1_a, 0, NO_IDX)),
+        #elseGet(r_prod, n_eg1, v_idx, NO_IDX, get_int(v_eg1_a, 0, NO_IDX), edge_fact_typed(#int)),
+    ];
+    oob_ok = rewrite_indexable_producer(m20, r_prod, ip_oob, reads_oob) is #some(_);
+
+    main_ok && oob_ok
+}

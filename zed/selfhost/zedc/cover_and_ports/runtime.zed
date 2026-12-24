@@ -1,0 +1,432 @@
+//! Coverage aggregation, failure-atom exit auditing, and plain/JSON report rendering for `zedc cover`.
+//!
+//! Mirrors: crates/zedc/src/cover_and_ports/runtime.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import diag.text_util.{diag_int_dec};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import kernel.term.{TermArena, term_get, term_len, term_span};
+import kernel.value_types.{ValArena, term_id, val_get};
+import zedc.core.json_writer.{
+    jw_begin_field_arr,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zedc.core.text.{format_percent_2dp, sort_strings, str_join};
+import zedc.cover_and_ports.probes.{CoverSite, OwnersIndex, owners_at};
+import zir.ir.{ZirModule, zir_const_val, zir_else_arms, zir_region_pool_slice};
+import zir.ir_ids.{RegionId};
+import zir.ir_ops.{NodeKind};
+
+/// Percentage value returned when a coverage denominator is zero.
+local FULL_COVER_PCT = 100;
+
+/// One failure-atom construction or propagation site discovered in ZIR.
+///
+/// ## Fields
+/// - [func]: Enclosing function name.
+/// - [atom]: Interned atom name without leading `#`.
+struct FailureExitSite { func: Utf8String, atom: Utf8String }
+
+/// Aggregated per-function coverage totals.
+///
+/// ## Fields
+/// - [name]: Function name.
+/// - [hits]: Entry hit count.
+/// - [covered]: Covered branch count.
+/// - [total]: Total branch count.
+struct FuncCoverCount { name: Utf8String, hits: int, covered: int, total: int }
+
+/// Measured coverage sites from one test file plus whether the unit fell back to ZIR-AD kernel lowering.
+///
+/// Mirrors `runtime::MeasuredFile`.
+///
+/// ## Fields
+/// - [sites]: Recorded function and branch coverage sites.
+/// - [is_zir_lowered]: `true` when the elaborated `ZirModule` contained non-empty `ad_sites`.
+struct MeasuredFile { sites: [CoverSite], is_zir_lowered: bool }
+
+/// Returns `true` when [m] carries any AD sites and therefore falls back to ZIR-AD kernel lowering.
+///
+/// Mirrors `!e.module.ad_sites.is_empty()` in `runtime::measure_file`.
+///
+/// ## Params
+/// - [m]: Elaborated `ZirModule`.
+///
+/// ## Returns
+/// `true` iff `m.ad_sites.len > 0`.
+module_is_zir_lowered(m: ZirModule) -> bool = m.ad_sites.len > 0;
+
+/// Constructs a [MeasuredFile] pairing [sites] with the lowering-schema flag derived from [m].
+///
+/// ## Params
+/// - [sites]: Instrumented and executed `CoverSite` records.
+/// - [m]: Elaborated `ZirModule`.
+///
+/// ## Returns
+/// Populated [MeasuredFile].
+measured_file_from_module(sites: [CoverSite], m: ZirModule) -> MeasuredFile = MeasuredFile(
+    sites:,
+    is_zir_lowered: module_is_zir_lowered(m),
+);
+
+/// Pushes every child region owned by ZIR node kind [kind] onto worklist [stk].
+///
+/// Mirrors `cover_and_ports::push_child_regions`.
+///
+/// ## Params
+/// - [m]: Enclosing ZIR module.
+/// - [kind]: Inspected `NodeKind`.
+/// - [stk]: Active region traversal stack.
+///
+/// ## Returns
+/// Updated region stack.
+push_zir_child_regions(m: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionId] = match kind {
+    #gamma(branches) -> match zir_region_pool_slice(m, branches) { #none -> stk, #some(bs) -> stk ++ bs },
+    #parBool(_, _, branches) -> match zir_region_pool_slice(m, branches) {
+        #none -> stk,
+        #some(bs) -> stk ++ bs,
+    },
+    #elseHandle(body, arms, def_arm) -> {
+        s1 = stk.push(body);
+        s2 = match zir_else_arms(m, arms) {
+            #none -> s1,
+            #some(xs) -> loop i {
+                initial .acc = s1;
+                while i < xs.len;
+                acc*.push(xs[i].handler);
+            }.acc,
+        };
+        match def_arm { #none -> s2, #some(d) -> s2.push(d) }
+    },
+    #lambda(body, _, _) -> stk.push(body),
+    #theta(body) -> stk.push(body),
+    _ -> stk,
+};
+
+/// Counts total `#gamma` branch nodes in [m].
+///
+/// Mirrors `runtime::count`.
+///
+/// ## Params
+/// - [m]: ZIR module to inspect.
+///
+/// ## Returns
+/// Total number of `#gamma` nodes.
+count_gamma_nodes(m: ZirModule) -> int {
+    loop i {
+        initial .acc = 0;
+        while i < m.nodes.len;
+        inc = match m.nodes[i].kind { #gamma(_) -> 1, _ -> 0 };
+        acc' = acc + inc;
+    }.acc
+}
+
+/// Computes unreachable pruned branch count between checked [checked_m] and residual [residual_m].
+///
+/// ## Params
+/// - [checked_m]: Pre-PE checked ZIR module.
+/// - [residual_m]: Post-PE residual ZIR module.
+///
+/// ## Returns
+/// Non-negative count of statically eliminated `#gamma` nodes.
+count_unreachable_branches(checked_m: ZirModule, residual_m: ZirModule) -> int {
+    c1 = count_gamma_nodes(checked_m);
+    c2 = count_gamma_nodes(residual_m);
+    if c1 > c2 then c1 - c2 else 0
+}
+
+/// Collects every failure-atom exit site (`#constVal(#atom)` and `#prim(#atomWrap)`) across [m].
+///
+/// Mirrors `runtime::failure_exits` iteratively in `O(|V|)`.
+///
+/// ## Params
+/// - [m]: Checked ZIR module.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Array of [FailureExitSite] records in deterministic function/node order.
+collect_failure_exits(m: ZirModule, it: StringInterner) -> [FailureExitSite] {
+    rn = m.regions.len;
+    nn = m.nodes.len;
+    loop fi {
+        initial .out: [FailureExitSite] = [];
+        while fi < m.funcs.len;
+        func = m.funcs[fi];
+        owner = interner_resolve_or_empty(it, func.name);
+        out' = loop {
+            initial stk: [RegionId] = [func.body];
+            initial .acc = out;
+            while stk.len > 0;
+            (rest, rid) = stk.pop();
+            (stk', acc') = if rid >= 0 && rid < rn {
+                reg = m.regions[rid];
+                step = loop ni {
+                    initial .s = rest;
+                    initial .a = acc;
+                    while ni < reg.nodes.len;
+                    nid = reg.nodes[ni];
+                    if nid >= 0 && nid < nn {
+                        nd = m.nodes[nid];
+                        s' = push_zir_child_regions(m, nd.kind, s);
+                        atom_sym = match nd.kind {
+                            #constVal(cid) -> match zir_const_val(m, cid) {
+                                #some(#atom(sym)) -> #some(sym),
+                                _ -> #none,
+                            },
+                            #prim(#atomWrap(sym)) -> #some(sym),
+                            _ -> #none,
+                        };
+                        a' = match atom_sym {
+                            #none -> a,
+                            #some(sym) -> a.push(
+                                FailureExitSite(func: owner, atom: interner_resolve_or_empty(it, sym)),
+                            ),
+                        };
+                    };
+                };
+                (step.s, step.a)
+            } else { (rest, acc) };
+        }.acc;
+    }.out
+}
+
+/// Collects every failure-atom exit site directly from kernel [arena] using [owners] (`051c050dc`).
+///
+/// Mirrors `runtime::failure_exits_from_kernel` in `O(|arena|)` without requiring ZIR or middle-end lowering.
+///
+/// ## Params
+/// - [arena]: Kernel `TermArena`.
+/// - [va]: Kernel `ValArena` for inspecting `#lit` atom payloads.
+/// - [owners]: Precomputed `OwnersIndex` mapping spans to enclosing function names.
+/// - [it]: Symbol interner.
+///
+/// ## Returns
+/// Array of [FailureExitSite] entries attributed to their enclosing declarations.
+collect_failure_exits_from_kernel(
+    arena: TermArena,
+    va: ValArena,
+    owners: OwnersIndex,
+    it: StringInterner,
+) -> [FailureExitSite] {
+    n = term_len(arena);
+    loop i {
+        initial .out: [FailureExitSite] = [];
+        while i < n;
+        tid = term_id(i);
+        atom_opt = match term_get(arena, tid) {
+            #lit(vid) -> match val_get(va, vid) { #atom(sym, _) -> #some(sym), _ -> #none },
+            #atom(sym, _) -> #some(sym),
+            _ -> #none,
+        };
+        out' = match atom_opt {
+            #none -> out,
+            #some(sym) -> match term_span(arena, tid) {
+                #none -> out,
+                sp -> match owners_at(owners, sp) {
+                    #none -> out,
+                    own -> out.push(
+                        FailureExitSite(func: own.name, atom: interner_resolve_or_empty(it, sym)),
+                    ),
+                },
+            },
+        };
+    }.out
+}
+
+/// Aggregates site hits into sorted per-function [FuncCoverCount] summaries and global totals.
+///
+/// ## Params
+/// - [sites]: Recorded coverage sites.
+///
+/// ## Returns
+/// `(func_counts, reached_branches, total_branches, called_funcs, total_funcs)`.
+aggregate_cover_sites(sites: [CoverSite]) -> ([FuncCoverCount], int, int, int, int) {
+    st = loop i {
+        initial .names: [Utf8String] = [];
+        initial .tbl: Map(Utf8String, (int, int, int)) = Map();
+        initial .branches = 0;
+        initial .reached = 0;
+        initial .entries = 0;
+        initial .called = 0;
+        while i < sites.len;
+        s = sites[i];
+        (fh, fc, ft) = tbl.get(s.func) else #notFound -> @sentinel ((0, 0, 0));
+        next_names = if tbl.contains(s.func) then names else names.push(s.func);
+        (names', tbl', branches', reached', entries', called') = if s.kind == "function" {
+            (
+                next_names,
+                tbl.set(s.func, (fh + s.hits, fc, ft)),
+                branches,
+                reached,
+                entries + 1,
+                called + (if s.hits > 0 then 1 else 0),
+            )
+        } else {
+            hit_inc = if s.hits > 0 then 1 else 0;
+            (
+                next_names,
+                tbl.set(s.func, (fh, fc + hit_inc, ft + 1)),
+                branches + 1,
+                reached + hit_inc,
+                entries,
+                called,
+            )
+        };
+    };
+    sorted = sort_strings(st.names);
+    funcs = loop i {
+        initial .out: [FuncCoverCount] = [];
+        while i < sorted.len;
+        nm = sorted[i];
+        (hits, covered, total) = st.tbl.get(nm) else #notFound -> @sentinel ((0, 0, 0));
+        out*.push(FuncCoverCount(name: nm, hits:, covered:, total:));
+    }.out;
+    (funcs, st.reached, st.branches, st.called, st.entries)
+}
+
+/// Renders `zedc.cover.v1` JSON or plain-text report matching `runtime::render`.
+///
+/// ## Params
+/// - [label]: Source file label.
+/// - [sites]: Instrumented coverage sites with hit counts.
+/// - [atoms]: Failure-atom exit sites.
+/// - [unreachable]: Count of statically pruned branches.
+/// - [json_mode]: Emit JSON when `true`.
+///
+/// ## Returns
+/// Rendered coverage report string.
+render_cover_report(
+    label: Utf8String,
+    sites: [CoverSite],
+    atoms: [FailureExitSite],
+    unreachable: int,
+    json_mode: bool,
+) -> Utf8String {
+    (funcs, reached, branches, called, entries) = aggregate_cover_sites(sites);
+    b_pct = format_percent_2dp(reached, branches);
+    f_pct = format_percent_2dp(called, entries);
+    if json_mode {
+        render_cover_json(label, funcs, sites, atoms, reached, unreachable, branches, b_pct, f_pct)
+    } else {
+        render_cover_plain(label, funcs, sites, atoms, reached, branches, called, entries, b_pct, f_pct)
+    }
+}
+
+/// Renders `zedc.cover.v1` JSON output.
+local render_cover_json(
+    label: Utf8String,
+    funcs: [FuncCoverCount],
+    sites: [CoverSite],
+    atoms: [FailureExitSite],
+    reached: int,
+    unreachable: int,
+    branches: int,
+    b_pct: Utf8String,
+    f_pct: Utf8String,
+) -> Utf8String {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.cover.v1"), "file", label);
+    w1 = jw_field_int(jw_field_int(w0, "reached", reached), "unreachable", unreachable);
+    w2 = jw_field_raw(jw_field_int(w1, "uncovered", branches - reached), "branch_percent", b_pct);
+    w3 = jw_begin_field_arr(jw_field_raw(w2, "function_percent", f_pct), "functions");
+    w4 = loop i {
+        initial .w = w3;
+        while i < funcs.len;
+        f = funcs[i];
+        a0 = jw_field_int(jw_field_str(jw_begin_obj(w), "name", f.name), "hits", f.hits);
+        pct = format_percent_2dp(f.covered, f.total);
+        a1 = jw_field_raw(jw_field_int(a0, "branches", f.total), "branch_percent", pct);
+        w' = jw_end_obj(a1);
+    }.w;
+    w5 = jw_begin_field_arr(jw_end_arr(w4), "sites");
+    w6 = loop i {
+        initial .w = w5;
+        while i < sites.len;
+        s = sites[i];
+        st_lbl = if s.hits > 0 then "reached" else "uncovered";
+        pct_i = if s.hits > 0 then FULL_COVER_PCT else 0;
+        det = "lines " ++ diag_int_dec(s.line) ++ "-" ++ diag_int_dec(s.end_line);
+        b0 = jw_field_str(jw_field_str(jw_begin_obj(w), "func", s.func), "file", s.file);
+        b1 = jw_field_int(jw_field_str(b0, "kind", s.kind), "arm", s.arm);
+        b2 = jw_field_int(jw_field_int(b1, "line", s.line), "end_line", s.end_line);
+        b3 = jw_field_int(jw_field_int(b2, "start_byte", s.start_byte), "end_byte", s.end_byte);
+        b4 = jw_field_str(jw_field_int(b3, "hits", s.hits), "status", st_lbl);
+        w' = jw_end_obj(jw_field_str(jw_field_int(b4, "coverage_percent", pct_i), "detail", det));
+    }.w;
+    w7 = jw_begin_field_arr(jw_end_arr(w6), "failure_exits");
+    w8 = loop i {
+        initial .w = w7;
+        while i < atoms.len;
+        a = atoms[i];
+        w' = jw_end_obj(jw_field_str(jw_field_str(jw_begin_obj(w), "func", a.func), "atom", a.atom));
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w8)))
+}
+
+/// Renders human-readable plain-text coverage output.
+local render_cover_plain(
+    label: Utf8String,
+    funcs: [FuncCoverCount],
+    sites: [CoverSite],
+    atoms: [FailureExitSite],
+    reached: int,
+    branches: int,
+    called: int,
+    entries: int,
+    b_pct: Utf8String,
+    f_pct: Utf8String,
+) -> Utf8String {
+    hdr = "cover "
+        ++ label
+        ++ ": branches "
+        ++ diag_int_dec(reached)
+        ++ "/"
+        ++ diag_int_dec(branches)
+        ++ " ("
+        ++ b_pct
+        ++ "%), functions "
+        ++ diag_int_dec(called)
+        ++ "/"
+        ++ diag_int_dec(entries)
+        ++ " ("
+        ++ f_pct
+        ++ "%)";
+    l1 = loop i {
+        initial .acc: [Utf8String] = [hdr];
+        while i < funcs.len;
+        f = funcs[i];
+        acc*.push("  " ++ f.name ++ ": branch coverage " ++ format_percent_2dp(f.covered, f.total) ++ "%");
+    }.acc;
+    l2 = loop i {
+        initial .acc = l1;
+        while i < sites.len;
+        s = sites[i];
+        acc*.push(
+            "  "
+                ++ s.func
+                ++ " "
+                ++ s.kind
+                ++ "["
+                ++ diag_int_dec(s.arm)
+                ++ "] lines "
+                ++ diag_int_dec(s.line)
+                ++ "-"
+                ++ diag_int_dec(s.end_line)
+                ++ ": "
+                ++ diag_int_dec(s.hits)
+                ++ " hits",
+        );
+    }.acc;
+    l3 = loop i {
+        initial .acc = l2;
+        while i < atoms.len;
+        a = atoms[i];
+        acc*.push("  [failure-exit] " ++ a.func ++ " -> #" ++ a.atom);
+    }.acc;
+    str_join(l3, "\n")
+}

@@ -1,0 +1,478 @@
+//! Pattern exhaustiveness checking, union atom stripping, payload type lookup, and exact Euclidean
+//! `div`/`mod` emission helpers for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and zero higher-order callbacks.
+
+import bytes_util.{gi};
+import inst.{CC_G, CC_L};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_ADD, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_SELECT, IR_SUB, TY_I64};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{arena_pat};
+import syntax.ast.expr_ops.{MatchArm};
+import syntax.ast.ids.{PatId};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
+import stage1_driver.lower_box.{unbox_word_to_val, val_type_of};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_is.{bind_ctor_fields_em, pat_range_int_bounds, resolve_is_target_s1_type};
+import stage1_driver.lower_pat_bind.{
+    bind_dead_atom_pat,
+    bind_named_atom_pat_fields,
+    bind_record_pat_fields,
+    collect_tuple_bind_subs,
+};
+import stage1_driver.lower_pat_cov.{
+    all_pats_irrefutable,
+    atom_arms_cover_payload,
+    cov_add_is_type,
+    tuple_arms_cover_type,
+};
+import stage1_driver.lower_union.{s1_non_atom_tag_key};
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env, s1_union_merge};
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
+
+/// Emits exact Euclidean integer division `a div b` (`a.div_euclid(b)`) matching host `zedc` bit-for-bit.
+emit_euc_div(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
+    (b1, q) = irb_emit(b, IR_DIV, TY_I64, va, vb, 0, IR_INT_CHECKED, 0);
+    (b2, qb) = irb_emit(b1, IR_MUL, TY_I64, q, vb, 0, IR_INT_CHECKED, 0);
+    (b3, r) = irb_emit(b2, IR_SUB, TY_I64, va, qb, 0, IR_INT_CHECKED, 0);
+    (b4, z) = irb_const_i64(b3, 0);
+    (b5, r_neg) = irb_emit(b4, IR_CMP, TY_I64, r, z, CC_L, IR_INT_CHECKED, 0);
+    (b6, b_pos) = irb_emit(b5, IR_CMP, TY_I64, vb, z, CC_G, IR_INT_CHECKED, 0);
+    (b7, m1) = irb_const_i64(b6, -1);
+    (b8, p1) = irb_const_i64(b7, 1);
+    (b9, adj) = irb_emit(b8, IR_SELECT, TY_I64, b_pos, m1, p1, 0, 0);
+    (b10, q_adj) = irb_emit(b9, IR_ADD, TY_I64, q, adj, 0, IR_INT_CHECKED, 0);
+    irb_emit(b10, IR_SELECT, TY_I64, r_neg, q_adj, q, 0, 0)
+}
+
+/// Emits exact Euclidean non-negative modulus `a mod b` (`a.rem_positive(b)`) matching host `zedc`.
+emit_euc_mod(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
+    (b1, r) = irb_emit(b, IR_MOD, TY_I64, va, vb, 0, IR_INT_CHECKED, 0);
+    (b2, z) = irb_const_i64(b1, 0);
+    (b3, r_neg) = irb_emit(b2, IR_CMP, TY_I64, r, z, CC_L, IR_INT_CHECKED, 0);
+    (b4, rb) = irb_emit(b3, IR_ADD, TY_I64, r, vb, 0, IR_INT_CHECKED, 0);
+    irb_emit(b4, IR_SELECT, TY_I64, r_neg, rb, r, 0, 0)
+}
+
+/// Inserts the atom name of [pid] into [atoms] iff all of its payload sub-patterns are irrefutable.
+local insert_irref_atom_pat(ro: LowerRo, atoms: Set(Utf8String), pid: PatId) -> Set(
+    Utf8String,
+) = match arena_pat(ro.arena, pid) {
+    #atom(pa) -> if all_pats_irrefutable(ro, pa.ordered) {
+        atoms.insert(interner_resolve_or_empty(ro.it, pa.name))
+    } else { atoms },
+    _ -> atoms,
+};
+
+/// Coverage bitmask flags for [check_match_exhaustive].
+local COV_BIT = {
+    #catchAll -> 1,
+    #unreachable -> 2,
+    #boolTrue -> 4,
+    #boolFalse -> 8,
+    #tuple -> 16,
+    #structRec -> 32,
+    #scalar -> 64,
+};
+
+/// Minimum int-literal arm count and tuple word stride (`8` bytes).
+local PAT_CFG = { #minIntArms -> 3, #slotStride -> 8 };
+
+/// Returns `true` iff coverage bitmask [f] has bit [b] set.
+local cov_has(f: int, b: int) -> bool = f div b mod 2 != 0;
+
+/// Returns coverage bitmask [f] with bit [b] set.
+local cov_set(f: int, b: int) -> int = if cov_has(f, b) then f else f + b;
+
+/// Verifies every union member of [scrut_ty] is covered by `(fl, atoms, int_cov)` or tuple arms [arms].
+local verify_match_members_covered(
+    ro: LowerRo,
+    arms: [MatchArm],
+    scrut_ty: S1Type,
+    fl: int,
+    atoms: Set(Utf8String),
+    int_cov: int,
+) -> #ok | CompileErr {
+    members = s1_union_members_env(ro.mod_env.aliases, scrut_ty);
+    tuple_cov = cov_has(fl, COV_BIT[#tuple])
+        || loop ti {
+            initial .tc = false;
+            while ti < members.len && !tc;
+            tc' = match members[ti] { #tuple(etys) -> tuple_arms_cover_type(ro, arms, etys), _ -> false };
+        }.tc;
+    ok = loop k {
+        initial .yes = true;
+        while k < members.len && yes;
+        mk = members[k];
+        nk = s1_non_atom_tag_key(mk);
+        hit = nk != "" && atoms.contains(nk)
+            || match mk {
+                #atom(nm) -> atoms.contains(nm)
+                    || nm == "empty" && tuple_cov
+                    || (nm == "notFound" || nm == "outOfBounds")
+                        && (atoms.len > 0
+                            || int_cov >= PAT_CFG[#minIntArms]
+                            || cov_has(fl, COV_BIT[#scalar])
+                            || cov_has(fl, COV_BIT[#structRec])
+                            || cov_has(fl, COV_BIT[#tuple])
+                            || cov_has(fl, COV_BIT[#boolTrue]) && cov_has(fl, COV_BIT[#boolFalse])),
+                #atomVal(nm, pty) -> atoms.contains(nm) || atom_arms_cover_payload(ro, arms, nm, pty),
+                #bool -> cov_has(fl, COV_BIT[#boolTrue]) && cov_has(fl, COV_BIT[#boolFalse]),
+                #tuple(etys) -> cov_has(fl, COV_BIT[#tuple]) || tuple_arms_cover_type(ro, arms, etys),
+                #struct(_) -> cov_has(fl, COV_BIT[#structRec]),
+                #record(_, _) -> cov_has(fl, COV_BIT[#structRec]),
+                #int -> int_cov >= PAT_CFG[#minIntArms]
+                    || cov_has(fl, COV_BIT[#scalar])
+                    || atoms.contains("divByZero"),
+                #str -> cov_has(fl, COV_BIT[#scalar]),
+                #f64 -> cov_has(fl, COV_BIT[#scalar]),
+                #rat -> cov_has(fl, COV_BIT[#scalar]) || atoms.contains("divByZero"),
+                #bytes -> cov_has(fl, COV_BIT[#scalar]),
+                #any -> atoms.len > 0
+                    || cov_has(fl, COV_BIT[#tuple])
+                    || cov_has(fl, COV_BIT[#structRec])
+                    || cov_has(fl, COV_BIT[#scalar]),
+                _ -> false,
+            };
+        yes' = hit;
+    }.yes;
+    if ok then #ok else err_check("non-exhaustive `match`: missing pattern coverage")
+}
+
+/// Accumulates exhaustiveness coverage flags and atoms across an `#or(ps)` pattern list.
+local step_cov_or_pat(ro: LowerRo, ps: [PatId], fl: int, atoms: Set(Utf8String), int_cov: int) -> (
+    int,
+    Set(Utf8String),
+    int,
+) {
+    sub = loop j {
+        initial .sa = atoms;
+        initial .sf = fl;
+        initial .si = int_cov;
+        while j < ps.len;
+        (sa', sf', si') = match arena_pat(ro.arena, gi(ps, j, -1)) {
+            #atom(_) -> (insert_irref_atom_pat(ro, sa, gi(ps, j, -1)), sf, si),
+            #bool(b) -> (sa, cov_set(sf, if b then COV_BIT[#boolTrue] else COV_BIT[#boolFalse]), si),
+            #int(_) -> (sa, sf, si + 1),
+            #range(_) -> (sa, cov_set(sf, COV_BIT[#scalar]), si),
+            _ -> (sa, sf, si),
+        };
+    };
+    (sub.sf, sub.sa, sub.si)
+}
+
+/// Checks static exhaustiveness and unreachable post-catch-all arms of [arms] against [scrut_ty].
+check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok | CompileErr {
+    if arms.len == 0 { err_check("non-exhaustive `match`: empty arm list") } else {
+        cov = loop i {
+            initial .fl = 0;
+            initial .atoms: Set(Utf8String) = Set();
+            initial .rng_lo = 1;
+            initial .rng_hi = 0;
+            initial .int_cov = 0;
+            while i < arms.len && !cov_has(fl, COV_BIT[#unreachable]);
+            step = if cov_has(fl, COV_BIT[#catchAll]) {
+                (cov_set(fl, COV_BIT[#unreachable]), atoms, rng_lo, rng_hi, int_cov)
+            } else {
+                match arms[i] {
+                    arm -> match arm.guard {
+                        #none -> match arena_pat(ro.arena, arm.pat) {
+                            #wild -> (cov_set(fl, COV_BIT[#catchAll]), atoms, rng_lo, rng_hi, int_cov),
+                            #name(_) -> (cov_set(fl, COV_BIT[#catchAll]), atoms, rng_lo, rng_hi, int_cov),
+                            #tuple(ps) -> (
+                                if all_pats_irrefutable(ro, ps) then cov_set(fl, COV_BIT[#tuple]) else fl,
+                                atoms,
+                                rng_lo,
+                                rng_hi,
+                                int_cov,
+                            ),
+                            #ctor(_) -> (cov_set(fl, COV_BIT[#structRec]), atoms, rng_lo, rng_hi, int_cov),
+                            #record(_) -> (cov_set(fl, COV_BIT[#structRec]), atoms, rng_lo, rng_hi, int_cov),
+                            #int(pi) -> {
+                                iv = parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg)
+                                    else #badInt -> @sentinel 0;
+                                if cov_has(fl, COV_BIT[#scalar])
+                                    && rng_lo <= rng_hi
+                                    && iv >= rng_lo
+                                    && iv <= rng_hi {
+                                    (cov_set(fl, COV_BIT[#unreachable]), atoms, rng_lo, rng_hi, int_cov)
+                                } else { (fl, atoms, rng_lo, rng_hi, int_cov + 1) }
+                            },
+                            #range(pr) -> {
+                                (lo_v, hi_v) = pat_range_int_bounds(ro, pr);
+                                if lo_v <= hi_v {
+                                    (cov_set(fl, COV_BIT[#scalar]), atoms, lo_v, hi_v, int_cov)
+                                } else { (cov_set(fl, COV_BIT[#scalar]), atoms, rng_lo, rng_hi, int_cov) }
+                            },
+                            #is(pi) -> {
+                                (nf, na) = cov_add_is_type(ro, pi.ty, fl, atoms);
+                                (nf, na, rng_lo, rng_hi, int_cov)
+                            },
+                            #bool(flag) -> (
+                                cov_set(fl, if flag then COV_BIT[#boolTrue] else COV_BIT[#boolFalse]),
+                                atoms,
+                                rng_lo,
+                                rng_hi,
+                                int_cov,
+                            ),
+                            #atom(_) -> (
+                                fl,
+                                insert_irref_atom_pat(ro, atoms, arm.pat),
+                                rng_lo,
+                                rng_hi,
+                                int_cov,
+                            ),
+                            #or(ps) -> {
+                                (sf, sa, si) = step_cov_or_pat(ro, ps, fl, atoms, int_cov);
+                                (sf, sa, rng_lo, rng_hi, si)
+                            },
+                            _ -> (fl, atoms, rng_lo, rng_hi, int_cov),
+                        },
+                        _ -> (fl, atoms, rng_lo, rng_hi, int_cov),
+                    },
+                }
+            };
+            (fl', atoms', rng_lo', rng_hi', int_cov') = step;
+        };
+        if cov_has(cov.fl, COV_BIT[#unreachable]) {
+            err_check("unreachable `match` arm after catch-all pattern")
+        } else if cov_has(cov.fl, COV_BIT[#catchAll]) { #ok } else {
+            verify_match_members_covered(ro, arms, scrut_ty, cov.fl, cov.atoms, cov.int_cov)
+        }
+    }
+}
+
+/// Looks up the merged payload `S1Type` across all [atom_name] variants inside union [scrut_ty].
+lookup_atom_payload_ty(ro: LowerRo, scrut_ty: S1Type, atom_name: Utf8String) -> S1Type {
+    ms = s1_union_members_env(ro.mod_env.aliases, scrut_ty);
+    loop k {
+        initial .found: S1Type = #any;
+        initial hit = false;
+        while k < ms.len;
+        (f2, h2) = match ms[k] {
+            #atomVal(nm, pty) -> if nm == atom_name {
+                (if hit then s1_union_merge(found, pty) else pty, true)
+            } else { (found, hit) },
+            _ -> (found, hit),
+        };
+        found' = f2;
+        hit' = h2;
+    }.found
+}
+
+/// Computes the narrowed `S1Type` remaining from [scrut_ty] after subtracting every atom in [covered].
+narrow_union_after_atoms(ro: LowerRo, scrut_ty: S1Type, covered: Set(Utf8String)) -> S1Type {
+    ms = s1_union_members_env(ro.mod_env.aliases, scrut_ty);
+    rem = loop k {
+        initial .out: [S1Type] = [];
+        while k < ms.len;
+        drop = match ms[k] {
+            #atom(nm) -> covered.contains(nm),
+            #atomVal(nm, _) -> covered.contains(nm),
+            other -> {
+                nk = s1_non_atom_tag_key(other);
+                nk != "" && covered.contains(nk)
+            },
+        };
+        if !drop {
+            out' = out.push(ms[k]);
+        };
+    }.out;
+    if rem.len == 0 then #int else if rem.len == 1 then rem[0] else #union(rem)
+}
+
+/// Strips all atom members from union [ty] (used by wildcard `else` fallback handlers).
+strip_all_atoms_from_type(ro: LowerRo, ty: S1Type) -> S1Type {
+    ms = s1_union_members_env(ro.mod_env.aliases, ty);
+    rem = loop k {
+        initial .out: [S1Type] = [];
+        while k < ms.len;
+        drop = match ms[k] { #atom(_) -> true, #atomVal(_, _) -> true, _ -> false };
+        if !drop {
+            out' = out.push(ms[k]);
+        };
+    }.out;
+    if rem.len == 0 then #int else if rem.len == 1 then rem[0] else #union(rem)
+}
+
+/// Strips atom name [atom_nm] from union type [ty] after `else #atom_nm -> fallback` handles it.
+strip_atom_from_type(ro: LowerRo, ty: S1Type, atom_nm: Utf8String) -> S1Type = narrow_union_after_atoms(
+    ro,
+    ty,
+    Set().insert(atom_nm),
+);
+
+/// Worklist item for strictly iterative pattern variable binding (`O(1)` native stack).
+local struct BindTask { scrut: LowerVal, pid: PatId, covered: Set(Utf8String) }
+
+/// Single worklist step output keeping `Emit`, environment map, and remaining tasks separated.
+local struct BindStepRes { em: Emit, env: Map(Utf8String, LowerVal), tasks: [BindTask] }
+
+/// Final pattern-binding output keeping `Emit` and bound environment map separated.
+struct BindVarsRes { em: Emit, env: Map(Utf8String, LowerVal) }
+
+/// Appends `(scrut, pid)` pairs as fresh [BindTask] entries onto [rest].
+local push_sub_bind_tasks(rest: [BindTask], subs: [(LowerVal, PatId)]) -> [BindTask] = loop k {
+    initial .s = rest;
+    while k < subs.len;
+    (flv, spid) = subs[k];
+    s' = s.push(BindTask(scrut: flv, pid: spid, covered: Set()));
+}.s;
+
+/// Binds tuple pattern [ps] against [scrut], narrowing tagged union scrutinees to the matching tuple arm.
+local step_bind_tuple_pat(
+    ro: LowerRo,
+    em: Emit,
+    e: Map(Utf8String, LowerVal),
+    rest: [BindTask],
+    scrut: LowerVal,
+    covered: Set(Utf8String),
+    ps: [PatId],
+) -> BindStepRes | CompileErr = match scrut {
+    #tagged(_tv, pv, bty) -> {
+        ms = s1_union_members_env(ro.mod_env.aliases, bty);
+        tup_ty = loop k {
+            initial .found: S1Type | #none = #none;
+            while k < ms.len && match found { #none -> true, _ -> false };
+            mt = ms[k];
+            if match mt { #tuple(ts) -> ts.len == ps.len, _ -> false } {
+                found' = mt;
+            };
+        }.found;
+        rem_ty = match tup_ty { #none -> narrow_union_after_atoms(ro, bty, covered), t -> t };
+        (em1, tup_lv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
+        match collect_tuple_bind_subs(ro, em1, tup_lv, ps) {
+            #err(er) -> #err(er),
+            (em2, subs) -> BindStepRes(em: em2, env: e, tasks: push_sub_bind_tasks(rest, subs)),
+        }
+    },
+    other -> match collect_tuple_bind_subs(ro, em, other, ps) {
+        #err(er) -> #err(er),
+        (em1, subs) -> BindStepRes(em: em1, env: e, tasks: push_sub_bind_tasks(rest, subs)),
+    },
+};
+
+/// Steps one popped [BindTask] for [bind_pat_vars_deep].
+local step_bind_task(
+    ro: LowerRo,
+    em: Emit,
+    e: Map(Utf8String, LowerVal),
+    rest: [BindTask],
+    task: BindTask,
+) -> BindStepRes | CompileErr = match arena_pat(ro.arena, task.pid) {
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        match task.scrut {
+            #tagged(tv, pv, bty) -> {
+                rem_ty = narrow_union_after_atoms(ro, bty, task.covered);
+                if s1_type_is_tagged(rem_ty) {
+                    BindStepRes(em:, env: e.set(nm, #tagged(tv, pv, rem_ty)), tasks: rest)
+                } else {
+                    (em1, ulv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
+                    BindStepRes(em: em1, env: e.set(nm, ulv), tasks: rest)
+                }
+            },
+            other -> BindStepRes(em:, env: e.set(nm, other), tasks: rest),
+        }
+    },
+    #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 { BindStepRes(em:, env: e, tasks: rest) } else {
+        anm = interner_resolve_or_empty(ro.it, pa.name);
+        pty = lookup_atom_payload_ty(ro, val_type_of(task.scrut), anm);
+        pv_opt = match task.scrut { #tagged(_tv, pv, _bty) -> pv, #val(pv, #any) -> pv, _ -> -1 };
+        if pv_opt < 0 {
+            (em1, env1, subs) = bind_dead_atom_pat(ro, em, e, pa);
+            BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
+        } else if pa.ordered.len == 1 {
+            sp0 = gi(pa.ordered, 0, -1);
+            if match arena_pat(ro.arena, sp0) { #wild -> false, _ -> true } {
+                (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv_opt, pty);
+                pms = s1_union_members_env(ro.mod_env.aliases, pty);
+                icov = loop k {
+                    initial .c: Set(Utf8String) = Set();
+                    while k < pms.len;
+                    inm = match pms[k] { #atom(n) -> n, #atomVal(n, _) -> n, _ -> "" };
+                    c' = if inm != "" && task.covered.contains(anm ++ "::" ++ inm) then c.insert(inm) else c;
+                }.c;
+                BindStepRes(
+                    em: em1,
+                    env: e,
+                    tasks: rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: icov)),
+                )
+            } else { BindStepRes(em:, env: e, tasks: rest) }
+        } else if pa.ordered.len > 1 {
+            match collect_tuple_bind_subs(ro, em, #boxed(pv_opt, pty), pa.ordered) {
+                #err(er) -> #err(er),
+                (em1, subs) -> BindStepRes(em: em1, env: e, tasks: push_sub_bind_tasks(rest, subs)),
+            }
+        } else {
+            (em1, env1, subs) = bind_named_atom_pat_fields(ro, em, e, pa, anm, pty, pv_opt);
+            BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
+        }
+    },
+    #tuple(ps) -> step_bind_tuple_pat(ro, em, e, rest, task.scrut, task.covered, ps),
+    #is(pi) -> match pi.binder {
+        #none -> BindStepRes(em:, env: e, tasks: rest),
+        sym -> {
+            nm = interner_resolve_or_empty(ro.it, sym);
+            match task.scrut {
+                #tagged(tv, pv, _bty) -> match resolve_is_target_s1_type(ro, pi.ty) {
+                    #err(er) -> #err(er),
+                    target_ty -> if s1_type_is_tagged(target_ty) {
+                        BindStepRes(em:, env: e.set(nm, #tagged(tv, pv, target_ty)), tasks: rest)
+                    } else {
+                        (em1, ulv) = unbox_word_to_val(ro.mod_env, em, pv, target_ty);
+                        BindStepRes(em: em1, env: e.set(nm, ulv), tasks: rest)
+                    },
+                },
+                other -> BindStepRes(em:, env: e.set(nm, other), tasks: rest),
+            }
+        },
+    },
+    #ctor(pc) -> {
+        (em1, env1, subs) = bind_ctor_fields_em(ro, em, e, task.scrut, pc);
+        BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
+    },
+    #record(rfs) -> {
+        (em1, env1, subs) = bind_record_pat_fields(ro, em, e, task.scrut, rfs);
+        BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
+    },
+    #or(alts) -> if alts.len > 0 then BindStepRes(
+        em:,
+        env: e,
+        tasks: rest.push(BindTask(scrut: task.scrut, pid: gi(alts, 0, -1), covered: task.covered)),
+    ) else BindStepRes(em:, env: e, tasks: rest),
+    _ -> BindStepRes(em:, env: e, tasks: rest),
+};
+
+/// Iteratively binds all variables introduced by pattern [pid] against [scrut] into [env], narrowing union
+/// types against [covered] atoms from preceding arms.
+bind_pat_vars_deep(
+    ro: LowerRo,
+    em: Emit,
+    env: Map(Utf8String, LowerVal),
+    scrut: LowerVal,
+    pid: PatId,
+    covered: Set(Utf8String),
+) -> BindVarsRes | CompileErr {
+    run = loop {
+        initial .cur = em;
+        initial .e = env;
+        initial .stk: [BindTask] = [BindTask(scrut:, pid:, covered:)];
+        initial .err: CompileErr | #none = #none;
+        while stk.len > 0 && match err { #none -> true, _ -> false };
+
+        (rest, task) = match stk.pop() { p -> p };
+        match step_bind_task(ro, cur, e, rest, task) {
+            #err(er) -> {
+                err' = #err(er);
+            },
+            bs -> {
+                cur' = bs.em;
+                e' = bs.env;
+                stk' = bs.tasks;
+            },
+        };
+    };
+    match run.err { #none -> BindVarsRes(em: run.cur, env: run.e), e -> e }
+}

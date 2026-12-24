@@ -1,0 +1,496 @@
+//! Unit tests for `opt.cross_fn_fuse.hoist_map_entries` (Law M1/M2a scalar `(k, v)` entry-fold matching).
+//!
+//! Exercises end-to-end fusion across all supported associative-commutative `#int` and `#bool` operators,
+//! verifies rewritten producer/consumer ZIR structure, and tests guard, shell, accumulator-slot, chain, and
+//! pure-dependency rejection paths.
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    emit_binop_in,
+    emit_const_in,
+    emit_gamma_2way,
+    set_node_at,
+    set_region_at,
+    splice_one_for_many,
+};
+import opt.cross_fn_fuse.hoist_map_entries.{try_fuse_map_entries_fold};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, contains_int, edge_fact_of, get_int};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_subtree_regions,
+    compute_subtree_uses,
+    get_node_at,
+    get_region_at,
+    node_ins,
+    node_outs,
+};
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+import span.types.{span_synthetic};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, PrimOp, id_span_empty};
+
+/// Complete producer + Law M1/M2a entry-fold consumer ZIR fixture for `try_fuse_map_entries_fold`.
+local struct EntriesFixture {
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    keys_nid: NodeId,
+    gamma_nid: NodeId,
+    len_nid: NodeId,
+    br_z: RegionId,
+    br_r: RegionId,
+    c_theta: NodeId,
+    c_body: RegionId,
+    n_ag: NodeId,
+    n_mset: NodeId,
+    v_c0: ValueId,
+    v_k: ValueId,
+    v_v: ValueId,
+    c_j: ValueId,
+    c_acc: ValueId,
+    bad_g_ins: [ValueId],
+    nz_t_ins: [ValueId],
+    dead_root_nids: [NodeId],
+}
+
+/// Appends one `Region` to [m] and returns `(m1, rid)`.
+local push_reg(m: ZirModule, reg: Region) -> (ZirModule, RegionId) {
+    (m with { regions = m.regions.push(reg) }, m.regions.len)
+}
+
+/// Appends one raw `Node` with [ins] and [out_tys] to [m] and attaches it to [rid].
+local push_node(m: ZirModule, rid: RegionId, kind: NodeKind, ins: [ValueId], out_tys: [ZirType]) -> (
+    ZirModule,
+    NodeId,
+    [ValueId],
+) {
+    (m1, in_sp) = if ins.len == 0 { (m, id_span_empty()) } else { append_value_pool(m, ins) };
+    nid = m1.nodes.len;
+    ost = loop i {
+        initial .cm = m1;
+        initial .vs: [ValueId] = [];
+        while i < out_tys.len;
+        (cm1, ov) = alloc_value(
+            cm,
+            ValueDef(region: rid, origin: #nodeOutput(nid, i), name: #none),
+            edge_fact_typed(out_tys[i]),
+        );
+        cm' = cm1;
+        vs*.push(ov);
+    };
+    (m2, out_sp) = if ost.vs.len == 0 { (ost.cm, id_span_empty()) } else {
+        append_value_pool(ost.cm, ost.vs)
+    };
+    nd = Node(region: rid, kind:, inputs: in_sp, outputs: out_sp);
+    m3 = m2 with { nodes = m2.nodes.push(nd), node_spans = m2.node_spans.push(span_synthetic()) };
+    reg = get_region_at(m3, rid);
+    (set_region_at(m3, rid, reg with { nodes = reg.nodes.push(nid) }), nid, ost.vs)
+}
+
+/// Appends a typed `#regionParam` value to [rid].
+local push_param(m: ZirModule, rid: RegionId, ty: ZirType) -> (ZirModule, ValueId) {
+    reg = get_region_at(m, rid);
+    (m1, pv) = alloc_value(
+        m,
+        ValueDef(region: rid, origin: #regionParam(rid, reg.params.len), name: #none),
+        edge_fact_typed(ty),
+    );
+    (set_region_at(m1, rid, reg with { params = reg.params.push(pv) }), pv)
+}
+
+/// Attaches a freshly emitted node [nid] to `m.regions[rid].nodes`.
+local attach(m: ZirModule, rid: RegionId, nid: NodeId) -> ZirModule {
+    reg = get_region_at(m, rid);
+    set_region_at(m, rid, reg with { nodes = reg.nodes.push(nid) })
+}
+
+/// Replaces `m.regions[rid].results` with [res].
+local set_res(m: ZirModule, rid: RegionId, res: [ValueId]) -> ZirModule {
+    set_region_at(m, rid, get_region_at(m, rid) with { results = res })
+}
+
+/// Replaces `m.regions[rid].results[slot]` with [val] without leaking `#outOfBounds`.
+local set_res_at(m: ZirModule, rid: RegionId, slot: int, val: ValueId) -> ZirModule {
+    reg = get_region_at(m, rid);
+    set_region_at(m, rid, reg with { results = splice_one_for_many(reg.results, slot, [val]) })
+}
+
+/// Replaces `node_ins(m, nid)` with [ins].
+local set_ins(m: ZirModule, nid: NodeId, ins: [ValueId]) -> ZirModule {
+    (m1, sp) = append_value_pool(m, ins);
+    set_node_at(m1, nid, get_node_at(m1, nid) with { inputs = sp })
+}
+
+/// Allocates an `#int` `#nodeOutput(nid, idx)` value in [rid].
+local alloc_int_out(m: ZirModule, rid: RegionId, nid: NodeId, idx: int) -> (ZirModule, ValueId) {
+    alloc_value(m, ValueDef(region: rid, origin: #nodeOutput(nid, idx), name: #none), edge_fact_typed(#int))
+}
+
+/// Emits a binary op node into [rid], attaches it, and returns `(m1, out_val)`.
+local add_binop(m: ZirModule, rid: RegionId, op: PrimOp, a: ValueId, b: ValueId, ty: ZirType) -> (
+    ZirModule,
+    ValueId,
+) {
+    (m1, nid, vid) = emit_binop_in(m, rid, op, a, b, ty);
+    (attach(m1, rid, nid), vid)
+}
+
+/// Builds a canonical Law M1/M2a producer + consumer fixture with accumulator type [acc_ty] and op [op].
+local build_entries_fixture(acc_ty: ZirType, op: PrimOp, rhs_acc: bool, two_step: bool) -> EntriesFixture {
+    map_ty = #map(#int, acc_ty);
+    keys_ty = #array(#int);
+    (m0, root) = push_reg(zir_module_new(), Region(kind: #function, params: [], nodes: [], results: []));
+    (m1, v_n) = push_param(m0, root, #int);
+    (m2, v_inv) = push_param(m1, root, #int);
+    (m3, n_c0, v_c0) = emit_const_in(m2, root, #int(0), #int);
+    (m4, n_c1, v_c1) = emit_const_in(m3, root, #int(1), #int);
+    (m5, n_ok, v_outer_k) = emit_const_in(m4, root, #int(7), #int);
+    init_cv = match acc_ty { #bool -> #bool(false), _ -> #int(0) };
+    (m6, n_init, v_acc_init) = emit_const_in(m5, root, init_cv, acc_ty);
+    m7 = set_region_at(m6, root, get_region_at(m6, root) with { nodes = [n_c0, n_c1, n_ok, n_init] });
+
+    // Producer: MapMake + injective #theta inserting (p_iv, v_pv).
+    (m8, n_make, make_vs) = push_node(m7, root, #prim(#mapMake), [], [map_ty]);
+    v_m0 = get_int(make_vs, 0, NO_IDX);
+    (m9, p_body) = push_reg(m8, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m10, p_iv) = push_param(m9, p_body, #int);
+    (m11, p_map) = push_param(m10, p_body, map_ty);
+    (m12, n_pv, v_pv) = emit_const_in(m11, p_body, init_cv, acc_ty);
+    (m13, n_mset, mset_vs) = push_node(
+        attach(m12, p_body, n_pv),
+        p_body,
+        #prim(#mapSet),
+        [p_map, p_iv, v_pv],
+        [map_ty],
+    );
+    v_mnext = get_int(mset_vs, 0, NO_IDX);
+    (m14, v_ivn) = add_binop(m13, p_body, #add, p_iv, v_c1, #int);
+    (m15, v_pc) = add_binop(m14, p_body, #lt, v_ivn, v_n, #bool);
+    m16 = set_res(m15, p_body, [v_pc, v_ivn, v_mnext]);
+    (m17, n_pth, pth_outs) = push_node(m16, root, #theta(p_body), [v_c0, v_m0], [#int, map_ty]);
+    v_mid = get_int(pth_outs, 1, NO_IDX);
+
+    // Consumer shell: MapKeys -> ArrayLen -> 0 < len -> 2-way #gamma.
+    (m18, keys_nid, k_outs) = push_node(m17, root, #prim(#mapKeys), [v_mid], [keys_ty]);
+    v_keys = get_int(k_outs, 0, NO_IDX);
+    (m19, len_nid, l_outs) = push_node(m18, root, #prim(#arrayLen), [v_keys], [#int]);
+    v_len = get_int(l_outs, 0, NO_IDX);
+    (m20, cmp_nid, cmp_outs) = push_node(m19, root, #prim(#lt), [v_c0, v_len], [#bool]);
+    v_cmp = get_int(cmp_outs, 0, NO_IDX);
+
+    (m21, br_z) = push_reg(m20, Region(kind: #gammaBranch, params: [], nodes: [], results: [v_acc_init]));
+    (m22, br_r) = push_reg(m21, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (m23, r_p_keys) = push_param(m22, br_r, keys_ty);
+    (m24, r_p_mid) = push_param(m23, br_r, map_ty);
+    (m25, r_p_inv) = push_param(m24, br_r, #int);
+
+    // Consumer #theta body reading k = keys[j] and v = MapGet(mid, k).
+    (m26, c_body) = push_reg(m25, Region(kind: #thetaBody, params: [], nodes: [], results: []));
+    (m27, c_j) = push_param(m26, c_body, #int);
+    (m28, c_acc) = push_param(m27, c_body, acc_ty);
+    (m29, c_keys) = push_param(m28, c_body, keys_ty);
+    (m30, c_mid) = push_param(m29, c_body, map_ty);
+    (m31, c_inv) = push_param(m30, c_body, #int);
+    (m32, n_ag, ag_outs) = push_node(m31, c_body, #prim(#arrayGet), [c_keys, c_j], [#int]);
+    v_k = get_int(ag_outs, 0, NO_IDX);
+    (m33, _, mg_outs) = push_node(m32, c_body, #prim(#mapGet), [c_mid, v_k], [acc_ty]);
+    v_v = get_int(mg_outs, 0, NO_IDX);
+
+    // Build entry update: single-step or 2-step AC chain with pure deps & DAG diamond.
+    (m34, v_acc_next) = if two_step {
+        (ma, n_bc, v_bc) = emit_const_in(m33, c_body, #int(2), #int);
+        (mb, v_sub) = add_binop(attach(ma, c_body, n_bc), c_body, #sub, v_k, v_bc, #int);
+        (mc, v_dia) = add_binop(mb, c_body, #add, v_sub, v_sub, #int);
+        (md, v_inv1) = add_binop(mc, c_body, #add, v_dia, c_inv, #int);
+        (me, v_out1) = add_binop(md, c_body, #add, v_inv1, v_outer_k, #int);
+        (mf, v_s1) = add_binop(me, c_body, op, c_acc, v_out1, acc_ty);
+        add_binop(mf, c_body, op, v_v, v_s1, acc_ty)
+    } else {
+        add_binop(
+            m33,
+            c_body,
+            op,
+            if rhs_acc { v_v } else { c_acc },
+            if rhs_acc { c_acc } else { v_v },
+            acc_ty,
+        )
+    };
+    (m35, v_jn) = add_binop(m34, c_body, #add, c_j, v_c1, #int);
+    (m36, v_cc) = add_binop(m35, c_body, #lt, v_jn, v_len, #bool);
+    m37 = set_res(m36, c_body, [v_cc, v_jn, v_acc_next, c_keys, c_mid, c_inv]);
+    (m38, c_theta, ct_outs) = push_node(
+        m37,
+        br_r,
+        #theta(c_body),
+        [v_c0, v_acc_init, r_p_keys, r_p_mid, r_p_inv],
+        [#int, acc_ty, keys_ty, map_ty, #int],
+    );
+    ct_acc = get_int(ct_outs, 1, NO_IDX);
+    m39 = set_res(m38, br_r, [ct_acc]);
+    (m40, gamma_nid, g_outs) = emit_gamma_2way(
+        m39,
+        root,
+        v_cmp,
+        [v_keys, v_mid, v_inv],
+        br_z,
+        br_r,
+        [edge_fact_typed(acc_ty)],
+    );
+    v_acc_out = get_int(g_outs, 0, NO_IDX);
+    m41 = set_res(attach(m40, root, gamma_nid), root, [v_acc_out]);
+    prod = CollBuilderProducer(
+        region: root,
+        outer_node: n_pth,
+        init_make_node: n_make,
+        guarded: #none,
+        prod_theta: n_pth,
+        prod_body: p_body,
+        theta_coll_slot: 1,
+        mid_val: v_mid,
+        has_remove: false,
+        max_inserts_per_iter: 1,
+        insert_keys: [p_iv],
+    );
+    EntriesFixture(
+        m: m41,
+        root:,
+        prod:,
+        keys_nid:,
+        gamma_nid:,
+        len_nid:,
+        br_z:,
+        br_r:,
+        c_theta:,
+        c_body:,
+        n_ag:,
+        n_mset:,
+        v_c0:,
+        v_k:,
+        v_v:,
+        c_j:,
+        c_acc:,
+        bad_g_ins: [v_c0, v_keys, v_mid, v_inv],
+        nz_t_ins: [v_c1, v_acc_init, r_p_keys, r_p_mid, r_p_inv],
+        dead_root_nids: [n_make, keys_nid, len_nid, cmp_nid, gamma_nid],
+    )
+}
+
+/// Runs `try_fuse_map_entries_fold` on [fx] with computed subtree uses and [consumers].
+local run_entries(fx: EntriesFixture, m: ZirModule, prod: CollBuilderProducer, consumers: [NodeId]) -> (
+    ZirModule,
+    bool,
+) {
+    regs = collect_subtree_regions(m, fx.root);
+    uses = compute_subtree_uses(m, regs);
+    try_fuse_map_entries_fold(m, fx.root, regs, uses, prod, consumers, [])
+}
+
+/// Returns `true` when `try_fuse_map_entries_fold` fuses [fx] with [consumers].
+local can_fuse(fx: EntriesFixture, m: ZirModule, prod: CollBuilderProducer, consumers: [NodeId]) -> bool {
+    (_, fused) = run_entries(fx, m, prod, consumers);
+    fused
+}
+
+/// Tests successful Law M1/M2a fusion across all `#int` and `#bool` AC operators, both operand orders,
+/// multi-step chains with DAG diamonds & invariants, reversed consumer order, and rewritten ZIR structure.
+test_entries_fold_all_ac_ops_and_ir_rewrite() -> bool {
+    fx_add = build_entries_fixture(#int, #add, false, true);
+    (m_add, ok_add) = run_entries(fx_add, fx_add.m, fx_add.prod, [fx_add.keys_nid, fx_add.gamma_nid]);
+    r_nodes = get_region_at(m_add, fx_add.root).nodes;
+    pb_nodes = get_region_at(m_add, fx_add.prod.prod_body).nodes;
+    pt_ins = node_ins(m_add, fx_add.prod.prod_theta);
+    fused_out = get_int(node_outs(m_add, fx_add.prod.prod_theta), 1, NO_IDX);
+    dead_gone = loop i {
+        initial .ok = true;
+        while i < fx_add.dead_root_nids.len && ok;
+        ok' = !contains_int(r_nodes, fx_add.dead_root_nids[i]);
+    }.ok;
+    v_init = get_int(get_region_at(fx_add.m, fx_add.br_z).results, 0, NO_IDX);
+    ir_ok = ok_add
+        && dead_gone
+        && !contains_int(pb_nodes, fx_add.n_mset)
+        && get_int(pt_ins, 1, NO_IDX) == v_init
+        && get_int(get_region_at(m_add, fx_add.root).results, 0, NO_IDX) == fused_out
+        && fused_out != get_int(get_region_at(fx_add.m, fx_add.root).results, 0, NO_IDX)
+        && match edge_fact_of(m_add, fused_out).ty { #int -> true, _ -> false };
+
+    int_ops: [PrimOp] = [#mul, #bitAnd, #bitOr, #bitXor];
+    int_ok = loop i {
+        initial .ok = true;
+        while i < int_ops.len && ok;
+        fx = build_entries_fixture(#int, int_ops[i], i == 0, false);
+        ok' = can_fuse(fx, fx.m, fx.prod, [fx.gamma_nid, fx.keys_nid]);
+    }.ok;
+    fx_and = build_entries_fixture(#bool, #and, false, false);
+    fx_or = build_entries_fixture(#bool, #or, true, false);
+    ir_ok
+        && int_ok
+        && can_fuse(fx_and, fx_and.m, fx_and.prod, [fx_and.keys_nid, fx_and.gamma_nid])
+        && can_fuse(fx_or, fx_or.m, fx_or.prod, [fx_or.keys_nid, fx_or.gamma_nid])
+}
+
+/// Tests top-level guards, shell rejections, and every `find_single_live_acc` branch.
+test_entries_fold_guard_and_shell_rejections() -> bool {
+    fx = build_entries_fixture(#int, #add, false, false);
+    cs = [fx.keys_nid, fx.gamma_nid];
+    top_ok = !can_fuse(fx, fx.m, fx.prod with { has_remove = true }, cs)
+        && !can_fuse(fx, fx.m, fx.prod, [fx.keys_nid])
+        && !can_fuse(fx, fx.m, fx.prod with { insert_keys = [] }, cs)
+        && !can_fuse(fx, fx.m, fx.prod, [fx.keys_nid, fx.len_nid]);
+
+    // Shell failure, iv_zero failures (t_ins.len < 2, non-zero init), 0 body params.
+    m_0p = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { params = [] });
+    shell_ok = !can_fuse(fx, set_ins(fx.m, fx.gamma_nid, fx.bad_g_ins), fx.prod, cs)
+        && !can_fuse(fx, set_ins(fx.m, fx.c_theta, [fx.v_c0]), fx.prod, cs)
+        && !can_fuse(fx, set_ins(fx.m, fx.c_theta, fx.nz_t_ins), fx.prod, cs)
+        && !can_fuse(fx, m_0p, fx.prod, cs);
+
+    // find_single_live_acc: 0 live, skip dead + find live, 2 live, short zreg/rreg, t_slot <= 0 / >= t_ins,
+    // late init, unequal init, OOB breg params/results.
+    (_, r_0live) = try_fuse_map_entries_fold(
+        fx.m,
+        fx.root,
+        collect_subtree_regions(fx.m, fx.root),
+        Map(),
+        fx.prod,
+        cs,
+        [],
+    );
+    v_init = get_int(get_region_at(fx.m, fx.br_z).results, 0, NO_IDX);
+    v_c1 = get_int(fx.nz_t_ins, 0, NO_IDX);
+    ct_j = get_int(node_outs(fx.m, fx.c_theta), 0, NO_IDX);
+    ct_acc = get_int(node_outs(fx.m, fx.c_theta), 1, NO_IDX);
+    (md0, v_dead) = alloc_int_out(fx.m, fx.root, fx.gamma_nid, 0);
+    (md1, v_live2) = alloc_int_out(md0, fx.root, fx.gamma_nid, 1);
+    (md2, g2_sp) = append_value_pool(md1, [v_dead, v_live2]);
+    md3 = set_node_at(md2, fx.gamma_nid, get_node_at(md2, fx.gamma_nid) with { outputs = g2_sp });
+    md4 = set_res(set_res(md3, fx.br_z, [v_init, v_init]), fx.br_r, [ct_acc, ct_acc]);
+
+    (mt0, v_ex) = alloc_int_out(fx.m, fx.br_r, fx.c_theta, 5);
+    (mt1, ex_sp) = append_value_pool(mt0, node_outs(mt0, fx.c_theta).push(v_ex));
+    mt2 = set_res(
+        set_node_at(mt1, fx.c_theta, get_node_at(mt1, fx.c_theta) with { outputs = ex_sp }),
+        fx.br_r,
+        [v_ex],
+    );
+    (ml0, n_late, v_late) = emit_const_in(fx.m, fx.root, #int(0), #int);
+    m_bp = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { params = [fx.c_j] });
+
+    acc_ok = !r_0live
+        && can_fuse(fx, set_res(md4, fx.root, [v_live2]), fx.prod, cs)
+        && !can_fuse(fx, set_res(md4, fx.root, [v_dead, v_live2]), fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.br_z, []), fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.br_r, []), fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.br_r, [ct_j]), fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.br_r, [fx.v_c0]), fx.prod, cs)
+        && !can_fuse(fx, mt2, fx.prod, cs)
+        && !can_fuse(fx, set_res(attach(ml0, fx.root, n_late), fx.br_z, [v_late]), fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.br_z, [v_c1]), fx.prod, cs)
+        && !can_fuse(fx, m_bp, fx.prod, cs)
+        && !can_fuse(fx, set_res(fx.m, fx.c_body, [fx.v_c0, fx.v_c0]), fx.prod, cs);
+    top_ok && shell_ok && acc_ok
+}
+
+/// Replaces `c_body.results[2]` (accumulator next value) with [new_next] and runs entry-fold fusion.
+local try_acc_next(fx: EntriesFixture, m: ZirModule, new_next: ValueId) -> bool {
+    can_fuse(fx, set_res_at(m, fx.c_body, 2, new_next), fx.prod, [fx.keys_nid, fx.gamma_nid])
+}
+
+/// Tests body-plan, AC-chain, and pure-dependency rejections (including every disallowed `PrimOp`).
+test_entries_fold_body_and_ac_chain_rejections() -> bool {
+    // Non-#int/#bool acc type + non-AC ops (#sub on #int, #eq on #bool).
+    fx_f64 = build_entries_fixture(#f64, #add, false, false);
+    fx_sub = build_entries_fixture(#int, #sub, false, false);
+    fx_eq = build_entries_fixture(#bool, #eq, false, false);
+    ty_op_ok = !can_fuse(fx_f64, fx_f64.m, fx_f64.prod, [fx_f64.keys_nid, fx_f64.gamma_nid])
+        && !can_fuse(fx_sub, fx_sub.m, fx_sub.prod, [fx_sub.keys_nid, fx_sub.gamma_nid])
+        && !can_fuse(fx_eq, fx_eq.m, fx_eq.prod, [fx_eq.keys_nid, fx_eq.gamma_nid]);
+
+    fx = build_entries_fixture(#int, #add, false, false);
+    cs = [fx.keys_nid, fx.gamma_nid];
+    c_inv = get_int(get_region_at(fx.m, fx.c_body).params, 4, NO_IDX);
+    (mc0, v_ui) = add_binop(fx.m, fx.c_body, #add, fx.c_acc, c_inv, #int);
+    mc1 = set_res_at(set_res_at(mc0, fx.c_body, 2, v_ui), fx.c_body, 5, fx.v_c0);
+    cn0 = get_region_at(fx.m, fx.c_body).nodes;
+    cn_no_ag = loop i {
+        initial .out: [NodeId] = [];
+        while i < cn0.len;
+        if cn0[i] != fx.n_ag {
+            out*.push(cn0[i]);
+        };
+    }.out;
+    m_nok = set_region_at(fx.m, fx.c_body, get_region_at(fx.m, fx.c_body) with { nodes = cn_no_ag });
+    body_ok = !can_fuse(fx, mc1, fx.prod, cs) && !can_fuse(fx, m_nok, fx.prod, cs);
+
+    // AC-chain rejections: identity, regionParam, constVal, wrong region, mixed op, arity 1, acc+acc, k+v,
+    // >8.
+    (m_cv0, n_cv, v_cv) = emit_const_in(fx.m, fx.c_body, #int(5), #int);
+    (m_wr, v_wr) = add_binop(fx.m, fx.root, #add, fx.c_acc, fx.v_v, #int);
+    (m_mx0, v_m1) = add_binop(fx.m, fx.c_body, #add, fx.c_acc, fx.v_k, #int);
+    (m_mx1, v_m2) = add_binop(m_mx0, fx.c_body, #mul, v_m1, fx.v_v, #int);
+    (m_u1, _, u1_vs) = push_node(fx.m, fx.c_body, #prim(#add), [fx.c_acc], [#int]);
+    (m_aa, v_aa) = add_binop(fx.m, fx.c_body, #add, fx.c_acc, fx.c_acc, #int);
+    (m_kv, v_kv) = add_binop(fx.m, fx.c_body, #add, fx.v_k, fx.v_v, #int);
+    long_st = loop s {
+        initial .cm = fx.m;
+        initial .cur = fx.c_acc;
+        while s < 9;
+        (cm1, va) = add_binop(cm, fx.c_body, #add, cur, fx.v_k, #int);
+        cm' = cm1;
+        cur' = va;
+    };
+    chain_ok = !try_acc_next(fx, fx.m, fx.c_acc)
+        && !try_acc_next(fx, fx.m, fx.c_j)
+        && !try_acc_next(fx, attach(m_cv0, fx.c_body, n_cv), v_cv)
+        && !try_acc_next(fx, m_wr, v_wr)
+        && !try_acc_next(fx, m_mx1, v_m2)
+        && !try_acc_next(fx, m_u1, get_int(u1_vs, 0, NO_IDX))
+        && !try_acc_next(fx, m_aa, v_aa)
+        && !try_acc_next(fx, m_kv, v_kv)
+        && !try_acc_next(fx, long_st.cm, long_st.cur);
+
+    // All 9 disallowed PrimOps + non-prim #gamma + subregion node + body param c_j.
+    bad_ops: [PrimOp] = [
+        #mapGet,
+        #mapContains,
+        #mapKeys,
+        #mapValues,
+        #mapLen,
+        #mapSet,
+        #mapRemove,
+        #div,
+        #mod,
+    ];
+    bad_ops_ok = loop i {
+        initial .ok = true;
+        while i < bad_ops.len && ok;
+        (bm0, _, bvs) = push_node(fx.m, fx.c_body, #prim(bad_ops[i]), [fx.v_k, fx.v_v], [#int]);
+        (bm1, va) = add_binop(bm0, fx.c_body, #add, fx.c_acc, get_int(bvs, 0, NO_IDX), #int);
+        ok' = !try_acc_next(fx, bm1, va);
+    }.ok;
+    (mg0, sub_b0) = push_reg(fx.m, Region(kind: #gammaBranch, params: [], nodes: [], results: []));
+    (mg1, n_sc, v_sc) = emit_const_in(mg0, sub_b0, #int(3), #int);
+    mg2 = set_res(attach(mg1, sub_b0, n_sc), sub_b0, [v_sc]);
+    (mg3, sub_b1) = push_reg(mg2, Region(kind: #gammaBranch, params: [], nodes: [], results: [v_sc]));
+    (mg4, n_sg, sg_outs) = emit_gamma_2way(
+        mg3,
+        fx.c_body,
+        fx.v_c0,
+        [],
+        sub_b0,
+        sub_b1,
+        [edge_fact_typed(#int)],
+    );
+    mg5 = attach(mg4, fx.c_body, n_sg);
+    (mg6, v_ga) = add_binop(mg5, fx.c_body, #add, fx.c_acc, get_int(sg_outs, 0, NO_IDX), #int);
+    (mg7, v_sa) = add_binop(mg5, fx.c_body, #add, fx.c_acc, v_sc, #int);
+    (mj0, v_ja) = add_binop(fx.m, fx.c_body, #add, fx.c_acc, fx.c_j, #int);
+    dep_ok = bad_ops_ok
+        && !try_acc_next(fx, mg6, v_ga)
+        && !try_acc_next(fx, mg7, v_sa)
+        && !try_acc_next(fx, mj0, v_ja);
+
+    ty_op_ok && body_ok && chain_ok && dep_ok
+}

@@ -1,0 +1,272 @@
+//! Pure-Zed port of live-evolve schema migration, handle descriptor evolution, multi-version migration chains
+//! (`v1 -> v2 -> v3`), and atomic rollback on incompatible type narrowing.
+//!
+//! - Ports: crates/zed-driver/tests/r9_live_evolve.rs
+//! - Ports: crates/zed-driver/tests/r9_port_live_evolve_effects.rs
+
+/// Runtime field type tag for live-evolve schema definitions.
+type FieldTypeTag = #int32 | #int64 | #bool | #str | #handle;
+
+/// Schema migration step kind.
+type MigrationKind = #addField | #removeField | #renameField | #widenInt | #narrowReject;
+
+/// Status returned by transactional schema migration.
+type MigrationStatus = #ok | #incompatibleNarrowing | #duplicateField | #missingField;
+
+/// Single field in a versioned schema descriptor.
+struct SchemaField { field_id: int, ty: FieldTypeTag, default_val: int }
+
+/// Versioned schema descriptor for a live data type.
+struct SchemaDef { version: int, fields: [SchemaField] }
+
+/// Single migration operation applied to a schema and live record set.
+struct MigrationOp {
+    kind: MigrationKind,
+    field_id: int,
+    new_field_id: int,
+    ty: FieldTypeTag,
+    default_val: int,
+}
+
+/// Live retained record instance storing `(field_id, value)` pairs.
+struct LiveRecord { handle_id: int, schema_version: int, values: Map(int, int) }
+
+/// Outcome of migrating a schema and all retained live records atomically.
+struct MigrationOutcome {
+    status: MigrationStatus,
+    schema: SchemaDef,
+    records: [LiveRecord],
+    migrated_count: int,
+    reclaimed_fields: int,
+    schema_digest: int,
+}
+
+/// Computes a deterministic integer tag for a `FieldTypeTag`.
+field_type_code(ty: FieldTypeTag) -> int = match ty {
+    #int32 -> 1,
+    #int64 -> 2,
+    #bool -> 3,
+    #str -> 4,
+    #handle -> 5,
+} test { #int32 -> 1, #int64 -> 2, #handle -> 5 }
+
+/// Computes a deterministic digest of a `SchemaDef`.
+schema_digest(s: SchemaDef) -> int {
+    fields = s.fields;
+    loop i {
+        initial .h = s.version * 131 + 17;
+        while i < fields.len;
+        f = fields[i];
+        h' = (h * 65599 + f.field_id * 31 + field_type_code(f.ty) * 7 + f.default_val) mod 2147483647;
+    }.h
+}
+
+/// Checks whether a schema already contains `fid`.
+schema_has_field(s: SchemaDef, fid: int) -> bool {
+    fields = s.fields;
+    loop i {
+        initial .found = false;
+        while i < fields.len;
+        found' = found || fields[i].field_id == fid;
+    }.found
+}
+
+/// Returns the `FieldTypeTag` of `fid` if present, else `#int32`.
+schema_field_type(s: SchemaDef, fid: int) -> FieldTypeTag {
+    fields = s.fields;
+    loop i {
+        initial .ty: FieldTypeTag = #int32;
+        while i < fields.len;
+        f = fields[i];
+        ty' = if f.field_id == fid then f.ty else ty;
+    }.ty
+}
+
+/// Validates whether a single `MigrationOp` is compatible with `s`.
+validate_op(s: SchemaDef, op: MigrationOp) -> MigrationStatus = match op.kind {
+    #addField -> if schema_has_field(s, op.field_id) then #duplicateField else #ok,
+    #removeField -> if schema_has_field(s, op.field_id) then #ok else #missingField,
+    #renameField -> if !schema_has_field(s, op.field_id) { #missingField } else if schema_has_field(
+        s,
+        op.new_field_id,
+    ) { #duplicateField } else { #ok },
+    #widenInt -> if !schema_has_field(s, op.field_id) { #missingField } else if schema_field_type(
+        s,
+        op.field_id,
+    ) is #int32 { #ok } else { #incompatibleNarrowing },
+    #narrowReject -> #incompatibleNarrowing,
+};
+
+/// Applies a validated `MigrationOp` to a `SchemaDef`.
+apply_op_to_schema(s: SchemaDef, op: MigrationOp) -> SchemaDef {
+    fields = s.fields;
+    nf: [SchemaField] = match op.kind {
+        #addField -> fields.push(SchemaField(field_id: op.field_id, ty: op.ty, default_val: op.default_val)),
+        #removeField -> loop i {
+            initial .out: [SchemaField] = [];
+            while i < fields.len;
+            f = fields[i];
+            if f.field_id != op.field_id {
+                out*.push(f);
+            };
+        }.out,
+        #renameField -> loop i {
+            initial .out: [SchemaField] = [];
+            while i < fields.len;
+            f = fields[i];
+            f2 = if f.field_id == op.field_id then f with { field_id = op.new_field_id } else f;
+            out*.push(f2);
+        }.out,
+        #widenInt -> loop i {
+            initial .out: [SchemaField] = [];
+            while i < fields.len;
+            f = fields[i];
+            f2 = if f.field_id == op.field_id then f with { ty = #int64 } else f;
+            out*.push(f2);
+        }.out,
+        #narrowReject -> fields,
+    };
+    SchemaDef(version: s.version + 1, fields: nf)
+}
+
+/// Migrates a single `LiveRecord` under a validated `MigrationOp`.
+migrate_record(rec: LiveRecord, op: MigrationOp, new_ver: int) -> LiveRecord {
+    nvals = match op.kind {
+        #addField -> rec.values.set(op.field_id, op.default_val),
+        #removeField -> rec.values.remove(op.field_id),
+        #renameField -> {
+            v = rec.values[op.field_id] else #notFound -> @sentinel op.default_val;
+            dropped = rec.values.remove(op.field_id);
+            dropped.set(op.new_field_id, v)
+        },
+        #widenInt -> rec.values,
+        #narrowReject -> rec.values,
+    };
+    rec with { schema_version = new_ver, values = nvals }
+}
+
+/// Atomically applies a migration op to `s` and all `recs` (rolls back unchanged on failure).
+apply_migration_txn(s: SchemaDef, recs: [LiveRecord], op: MigrationOp) -> MigrationOutcome {
+    st = validate_op(s, op);
+    if !(st is #ok) {
+        MigrationOutcome(
+            status: st,
+            schema: s,
+            records: recs,
+            migrated_count: 0,
+            reclaimed_fields: 0,
+            schema_digest: schema_digest(s),
+        )
+    } else {
+        ns = apply_op_to_schema(s, op);
+        nrecs = loop i {
+            initial .out: [LiveRecord] = [];
+            while i < recs.len;
+            out*.push(migrate_record(recs[i], op, ns.version));
+        }.out;
+        reclaimed = if op.kind is #removeField then recs.len else 0;
+        MigrationOutcome(
+            status: #ok,
+            schema: ns,
+            records: nrecs,
+            migrated_count: recs.len,
+            reclaimed_fields: reclaimed,
+            schema_digest: schema_digest(ns),
+        )
+    }
+}
+
+/// Builds a v1 schema `[id: int32, score: int32]` and `n` retained live records.
+seed_v1_records(n: int) -> [LiveRecord] = loop i {
+    initial .out: [LiveRecord] = [];
+    while i < n;
+    m = Map().set(1, i + 100).set(2, (i + 1) * 10);
+    out*.push(LiveRecord(handle_id: i + 1, schema_version: 1, values: m));
+}.out;
+
+/// Builds the base v1 schema descriptor.
+seed_v1_schema() -> SchemaDef = SchemaDef(
+    version: 1,
+    fields: [
+        SchemaField(field_id: 1, ty: #int32, default_val: 0),
+        SchemaField(field_id: 2, ty: #int32, default_val: 0),
+    ],
+);
+
+/// Verifies `v1 -> v2 -> v3 -> v4` chain: add field, widen int32->int64, rename, remove.
+test_multi_version_migration_chain() -> bool {
+    s1 = seed_v1_schema();
+    r1 = seed_v1_records(4);
+    m2 = apply_migration_txn(
+        s1,
+        r1,
+        MigrationOp(kind: #addField, field_id: 3, new_field_id: 0, ty: #int64, default_val: 77),
+    );
+    m3 = apply_migration_txn(
+        m2.schema,
+        m2.records,
+        MigrationOp(kind: #widenInt, field_id: 2, new_field_id: 0, ty: #int64, default_val: 0),
+    );
+    m4 = apply_migration_txn(
+        m3.schema,
+        m3.records,
+        MigrationOp(kind: #renameField, field_id: 2, new_field_id: 20, ty: #int64, default_val: 0),
+    );
+    m5 = apply_migration_txn(
+        m4.schema,
+        m4.records,
+        MigrationOp(kind: #removeField, field_id: 1, new_field_id: 0, ty: #int32, default_val: 0),
+    );
+    recs5 = m5.records;
+    vals_ok = if recs5.len >= 4 {
+        rec0 = recs5[0];
+        rec3 = recs5[3];
+        v_ren = rec0.values[20] else #notFound -> @sentinel -1;
+        v_def = rec3.values[3] else #notFound -> @sentinel -1;
+        v_old = rec0.values[1] else #notFound -> @sentinel -99;
+        v_ren == 10 && v_def == 77 && v_old == -99
+    } else { false };
+    m2.status is #ok
+        && m3.status is #ok
+        && m4.status is #ok
+        && m5.status is #ok
+        && m5.schema.version == 5
+        && m5.reclaimed_fields == 4
+        && vals_ok
+        && m5.schema_digest != schema_digest(s1)
+} test { () -> true }
+
+/// Verifies atomic rollback on incompatible narrowing, duplicate field, and missing field.
+test_atomic_rollback_on_rejection() -> bool {
+    s1 = seed_v1_schema();
+    r1 = seed_v1_records(3);
+    d1 = schema_digest(s1);
+    bad_narrow = apply_migration_txn(
+        s1,
+        r1,
+        MigrationOp(kind: #narrowReject, field_id: 1, new_field_id: 0, ty: #int32, default_val: 0),
+    );
+    bad_dup = apply_migration_txn(
+        s1,
+        r1,
+        MigrationOp(kind: #addField, field_id: 1, new_field_id: 0, ty: #int64, default_val: 0),
+    );
+    bad_miss = apply_migration_txn(
+        s1,
+        r1,
+        MigrationOp(kind: #removeField, field_id: 99, new_field_id: 0, ty: #int32, default_val: 0),
+    );
+    bad_narrow.status is #incompatibleNarrowing
+        && bad_dup.status is #duplicateField
+        && bad_miss.status is #missingField
+        && bad_narrow.schema.version == 1
+        && bad_narrow.migrated_count == 0
+        && bad_narrow.schema_digest == d1
+} test { () -> true }
+
+/// Entry point returning a deterministic summary checksum for 4-way parity.
+main() -> int {
+    a = if test_multi_version_migration_chain() then 200 else 0;
+    b = if test_atomic_rollback_on_rejection() then 55 else 0;
+    a + b
+}

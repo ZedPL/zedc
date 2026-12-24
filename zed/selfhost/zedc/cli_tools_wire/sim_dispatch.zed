@@ -1,0 +1,330 @@
+//! Pure-Zed CLI dispatcher for `zedc sim` (Rattle §1.5 / Rain §1 VOPR fault simulation).
+//!
+//! Delegates directly to `rt.vopr_sim.{rng_and_mask, sim_driver, wal_vfs}` with deterministic multi-shard
+//! execution (`--jobs`), multi-seed chaos campaigns (`--seeds`), 1-minimal delta-debugging trace shrinking
+//! (`--shrink`), RFC-8259 JSON reports, and fail-closed non-zero exit codes. `PortCaps = []`.
+
+import diag.text_util.{diag_int_dec};
+import rt.vopr_sim.rng_and_mask.{
+    FaultMask,
+    RngState,
+    mask_count,
+    mask_empty,
+    mask_from_hex,
+    mask_set,
+    mask_test,
+    mask_to_hex,
+    rng_bernoulli_ppm,
+    rng_new,
+};
+import rt.vopr_sim.sim_driver.{
+    SeedRunReport,
+    ShrinkReport,
+    SimOutcome,
+    format_repro_cmd,
+    shrink_fault_mask,
+    sim_outcome_fail,
+    sim_outcome_ok,
+    sim_run_seeds,
+};
+import rt.vopr_sim.wal_vfs.{
+    vfs_crash_recover,
+    vfs_fsync,
+    vfs_new,
+    vfs_open,
+    vfs_open_handle_count,
+    vfs_write,
+};
+import zedc.cli_tools_wire.sim_profile_types.{SimArgs, SimFaultSpec, SimPayload, SimRule, parse_fault_spec};
+import zedc.cli_tools_wire.subcmd_types.{
+    ToolExitReport,
+    ToolFlags,
+    exit_code_for,
+    jw_close_obj,
+    jw_open_obj,
+    make_error_report,
+    make_tool_report,
+};
+import zedc.core.json_writer.{jw_field_bool, jw_field_int, jw_field_str};
+
+/// Grouped constants for built-in VOPR fault event indices and WAL payload sizing.
+local SIM_K = { #ev_io -> 0, #ev_torn -> 1, #ev_leak -> 2, #max_payload_bytes -> 32 };
+
+/// Formats an integer as base-10 text.
+local dec(n: int) -> Utf8String = diag_int_dec(n);
+
+/// Evaluates whether fault event [bit_idx] fires under [pinned] mask or Bernoulli [ppm].
+local eval_fault_bit(
+    rng: RngState,
+    enabled: bool,
+    ppm: int[0..=1000000],
+    pinned: FaultMask | #none,
+    bit_idx: int,
+    fired: FaultMask,
+) -> (RngState, bool, FaultMask) {
+    (next_rng, hit) = match pinned {
+        #none -> if enabled && ppm > 0 {
+            rb = rng_bernoulli_ppm(rng, ppm);
+            (rb.rng, rb.fired)
+        } else { (rng, false) },
+        pm -> (rng, enabled && (mask_test(pm, bit_idx) else #outOfBounds -> @sentinel false)),
+    };
+    next_fired = if hit then (mask_set(fired, bit_idx) else #outOfBounds -> @sentinel fired) else fired;
+    (next_rng, hit, next_fired)
+}
+
+/// Extracts up to `32` deterministic payload bytes from [source] for built-in WAL simulation.
+local source_payload_bytes(source: Utf8String) -> [int] {
+    bs = source.bytes();
+    out = loop i {
+        initial .acc: [int] = [];
+        while i < bs.len && i < SIM_K[#max_payload_bytes];
+        acc*.push(bs[i]);
+    }.acc;
+    if out.len == 0 then [65, 66, 67, 68] else out
+}
+
+/// Runs the built-in pure-Zed VOPR `WalVfs` chaos scenario for one seed under [spec] and optional [pinned].
+local run_builtin_wal_seed(
+    source: Utf8String,
+    spec: SimFaultSpec,
+    pinned: FaultMask | #none,
+    _seed: int,
+    rng0: RngState,
+) -> SimOutcome {
+    hdr = [90, 69, 68, 49];
+    pay = source_payload_bytes(source);
+    (r1, io_hit, m1) = eval_fault_bit(
+        rng0,
+        spec.allow_io,
+        spec.fault_ppm,
+        pinned,
+        SIM_K[#ev_io],
+        mask_empty(),
+    );
+    (r2, torn_hit, m2) = eval_fault_bit(r1, spec.allow_torn, spec.fault_ppm, pinned, SIM_K[#ev_torn], m1);
+    (r3, leak_hit, m3) = eval_fault_bit(r2, spec.inject_leak, spec.fault_ppm, pinned, SIM_K[#ev_leak], m2);
+    // Stage durable header via `vfs_fsync`, append pending payload, and simulate crash recovery.
+    v0 = vfs_write(vfs_open(vfs_new(), "wal.log"), "wal.log", hdr);
+    v1 = vfs_fsync(v0, "wal.log") else #notFound -> @sentinel v0;
+    v2 = vfs_write(v1, "wal.log", pay);
+    rec = vfs_crash_recover(v2, r3, spec.allow_crash && torn_hit);
+    // Crash recovery closes all handles; re-open when `leak_hit` fires so the zero-leak oracle catches it.
+    v3 = if leak_hit then vfs_open(rec.vfs, "wal.log") else rec.vfs;
+    open_cnt = vfs_open_handle_count(v3);
+    if io_hit && torn_hit { sim_outcome_fail("wal torn-write checksum mismatch", 0, open_cnt, m3) } else {
+        sim_outcome_ok(m3) with { open_resources = open_cnt }
+    }
+}
+
+/// Runs [total_seeds] seeds starting at [start_seed] partitioned deterministically across [jobs] shards.
+///
+/// Always reports the lowest failing seed in ascending shard order so `--jobs 1` and `--jobs N` agree.
+run_sharded_seeds(
+    start_seed: int,
+    total_seeds: int,
+    jobs: int,
+    scenario: (int, RngState) -> SimOutcome,
+) -> SeedRunReport {
+    safe_seeds = if total_seeds < 1 then 1 else total_seeds;
+    eff_jobs = if jobs < 1 { 1 } else if jobs > safe_seeds { safe_seeds } else { jobs };
+    base_per = safe_seeds div eff_jobs;
+    extra = safe_seeds mod eff_jobs;
+    loop j {
+        initial .done = false;
+        initial .ran = 0;
+        initial .cursor = start_seed;
+        initial .rep = SeedRunReport(
+            passed: true,
+            seeds_run: 0,
+            failing_seed: 0,
+            failure_reason: "",
+            fired_mask: mask_empty(),
+            live_objects: 0,
+            open_resources: 0,
+        );
+        while j < eff_jobs && !done;
+        shard_len = base_per + (if j < extra then 1 else 0);
+        sub = sim_run_seeds(cursor, shard_len, scenario);
+        ran' = ran + sub.seeds_run;
+        cursor' = cursor + shard_len;
+        if !sub.passed {
+            done' = true;
+            rep' = sub with { seeds_run = ran + sub.seeds_run };
+        } else {
+            rep' = rep with { seeds_run = ran + sub.seeds_run };
+        };
+    }.rep
+}
+
+/// Encodes a `SeedRunReport` plus optional `ShrinkReport` into a deterministic JSON object fragment.
+local encode_sim_result_json(
+    file: Utf8String,
+    jobs: int,
+    seeds: int,
+    start_seed: int,
+    spec: SimFaultSpec,
+    rep: SeedRunReport,
+    shrink_opt: ShrinkReport | #none,
+) -> Utf8String {
+    trace_hex = match shrink_opt { #none -> mask_to_hex(rep.fired_mask), sr -> mask_to_hex(sr.minimal_mask) };
+    repro = match shrink_opt {
+        #none -> if rep.passed then "" else format_repro_cmd(rep.failing_seed, rep.fired_mask),
+        sr -> sr.repro_cmd,
+    };
+    w0 = jw_open_obj().jw_field_str("file", file).jw_field_int("jobs", jobs);
+    w1 = w0.jw_field_int("seeds_requested", seeds).jw_field_int("seeds_run", rep.seeds_run);
+    w2 = w1.jw_field_int("start_seed", start_seed).jw_field_str("faults", spec.raw_spec);
+    w3 = w2.jw_field_int("fault_ppm", spec.fault_ppm).jw_field_bool("passed", rep.passed);
+    w4 = w3.jw_field_int("failing_seed", rep.failing_seed).jw_field_str("failure_reason", rep.failure_reason);
+    w5 = w4.jw_field_int("fired_faults", mask_count(rep.fired_mask)).jw_field_str("trace_hex", trace_hex);
+    w6 = w5.jw_field_int("live_objects", rep.live_objects).jw_field_int("open_resources", rep.open_resources);
+    w7 = match shrink_opt {
+        #none -> w6
+            .jw_field_bool("shrunk", false)
+            .jw_field_int("original_fault_count", 0)
+            .jw_field_int("minimal_fault_count", 0)
+            .jw_field_int("shrink_iterations", 0)
+            .jw_field_bool("is_one_minimal", false),
+        sr -> w6
+            .jw_field_bool("shrunk", true)
+            .jw_field_int("original_fault_count", sr.original_count)
+            .jw_field_int("minimal_fault_count", sr.minimal_count)
+            .jw_field_int("shrink_iterations", sr.iterations)
+            .jw_field_bool("is_one_minimal", sr.is_one_minimal),
+    };
+    jw_close_obj(w7.jw_field_str("repro_cmd", repro))
+}
+
+/// Sets every bit index in [bits] onto [mask].
+local set_mask_bits(mask: FaultMask, bits: [int]) -> FaultMask = loop i {
+    initial .m = mask;
+    while i < bits.len;
+    m' = mask_set(m, bits[i]) else #outOfBounds -> @sentinel m;
+}.m;
+
+/// Returns `true` iff every bit index in [bits] is set in [mask] (and [bits] is non-empty).
+local mask_has_all_bits(mask: FaultMask, bits: [int]) -> bool = bits.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < bits.len && ok;
+        if !(mask_test(mask, bits[i]) else #outOfBounds -> @sentinel false) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Evaluates a pure-value [SimRule] on [seed] with optional pinned replay [pinned] mask.
+local eval_sim_rule(rule: SimRule, seed: int, pinned: FaultMask | #none) -> SimOutcome {
+    seed_hits = rule.fail_seed < 0 || seed == rule.fail_seed;
+    if !seed_hits { sim_outcome_ok(mask_empty()) } else {
+        match pinned {
+            #none -> {
+                m1 = set_mask_bits(set_mask_bits(mask_empty(), rule.required_bits), rule.noisy_bits);
+                sim_outcome_fail(rule.failure_reason, rule.leak_objects, rule.leak_resources, m1)
+            },
+            pm -> if mask_has_all_bits(pm, rule.required_bits) {
+                sim_outcome_fail(rule.failure_reason, rule.leak_objects, rule.leak_resources, pm)
+            } else { sim_outcome_ok(pm) },
+        }
+    }
+}
+
+/// Core pure execution engine shared by `dispatch_sim` and `cmd_sim_pure`.
+local execute_sim_core(
+    file: Utf8String,
+    jobs: int,
+    seeds: int,
+    start_seed: int,
+    want_shrink: bool,
+    faults_raw: Utf8String,
+    trace_hex: Utf8String,
+    payload: SimPayload,
+) -> #ok((bool, Utf8String, Utf8String)) | #err(Utf8String) {
+    match parse_fault_spec(faults_raw) {
+        #err(e) -> #err(e),
+        #ok(spec) -> {
+            pinned_res: #ok(FaultMask | #none) | #err(Utf8String) = if trace_hex == "" { #ok(#none) } else {
+                match mask_from_hex(trace_hex) {
+                    #invalidHex -> #err("invalid `--trace` hex mask `" ++ trace_hex ++ "`"),
+                    fm -> #ok(fm),
+                }
+            };
+            match pinned_res {
+                #err(e) -> #err(e),
+                #ok(pinned) -> {
+                    scen = (s: int, r: RngState) -> match payload.rule {
+                        #none -> run_builtin_wal_seed(payload.source, spec, pinned, s, r),
+                        rl -> eval_sim_rule(rl, s, pinned),
+                    };
+                    rep = run_sharded_seeds(start_seed, seeds, jobs, scen);
+                    shrink_opt: ShrinkReport | #none = if !rep.passed && want_shrink {
+                        replay_fn = (s: int, m: FaultMask) -> match payload.rule {
+                            #none -> run_builtin_wal_seed(payload.source, spec, m, s, rng_new(s)),
+                            rl -> eval_sim_rule(rl, s, m),
+                        };
+                        shrink_fault_mask(rep.failing_seed, rep.fired_mask, replay_fn)
+                    } else { #none };
+                    res_json = encode_sim_result_json(file, jobs, seeds, start_seed, spec, rep, shrink_opt);
+                    repro_sfx = match shrink_opt {
+                        #none -> if rep.passed then "" else " repro="
+                            ++ format_repro_cmd(rep.failing_seed, rep.fired_mask),
+                        sr -> " minimal=" ++ dec(sr.minimal_count) ++ " repro=" ++ sr.repro_cmd,
+                    };
+                    summary = "sim: "
+                        ++ file
+                        ++ " "
+                        ++ (if rep.passed then "PASS" else "FAIL")
+                        ++ " seeds="
+                        ++ dec(rep.seeds_run)
+                        ++ "/"
+                        ++ dec(seeds)
+                        ++ " jobs="
+                        ++ dec(jobs)
+                        ++ repro_sfx;
+                    #ok((rep.passed, summary, res_json))
+                },
+            }
+        },
+    }
+}
+
+/// Dispatches `#sim` (`zedc sim --jobs N --seeds M --shrink --faults <spec> <file>`) via `cli_tools_wire`.
+dispatch_sim(flags: ToolFlags, payload: SimPayload) -> ToolExitReport {
+    match execute_sim_core(
+        flags.target,
+        flags.jobs,
+        flags.seeds,
+        flags.seed,
+        flags.shrink,
+        flags.faults,
+        flags.trace_hex,
+        payload,
+    ) {
+        #err(e) -> make_error_report("sim", #usageErr, e),
+        #ok(tup) -> {
+            (passed, summary, res_json) = tup;
+            make_tool_report(#sim, exit_code_for(if passed then #ok else #auditFail), summary, res_json)
+        },
+    }
+}
+
+/// Executes top-level `zedc sim` purely against virtual [source] text (`zedc_lib` entrypoint).
+cmd_sim_pure(args: SimArgs, source: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+    match execute_sim_core(
+        args.file,
+        args.jobs,
+        args.seeds,
+        args.seed,
+        args.shrink,
+        args.faults,
+        args.trace_hex,
+        SimPayload(source:),
+    ) {
+        #err(e) -> #err(e),
+        #ok(tup) -> {
+            (passed, summary, res_json) = tup;
+            rendered = if args.json then res_json else summary;
+            if passed then #ok(rendered) else #err(rendered)
+        },
+    }
+}

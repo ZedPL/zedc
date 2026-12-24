@@ -1,0 +1,494 @@
+//! Perceus VFS resource tracker, spill handles, inflation budgets & persistent O(log K) LRU cache
+//! (`zed/bootstrap_full/rt/vfs/cache_budget.zed`, `PortCaps = []`). Mirrors:
+//! crates/zed-rt/src/vfs/{budget,cache,fd_pool}.rs
+//!
+//! Tracks FD/spill quotas with idempotent `close_once`, enforces archive-bomb nesting/ratio budgets, and
+//! recycles cache slots via an intrusive doubly-linked LRU list.
+
+/// Error status codes (`0..=6`) for path, lookup, and descriptor/spill/depth budgets.
+local VFSC_E1 = { #ok -> 0, #unsafe -> 1, #notFound -> 2, #oob -> 3, #fds -> 4, #spill -> 5, #depth -> 6 };
+
+/// Error status codes (`7..=12`) for ratio, inflation, capability, closed, and duplicate errors.
+local VFSC_E2 = { #ratio -> 7, #infl -> 8, #noTemp -> 9, #closed -> 10, #unsup -> 11, #dup -> 12 };
+
+/// Access-hint (`#h*`) and materialization-plan (`#p*`) codes.
+local VFSC_H = { #seq -> 0, #rep -> 1, #rnd -> 2, #nest -> 3, #zero -> 0, #str -> 1, #mem -> 2, #sp -> 3 };
+
+/// Error status code (`0`) indicating `ok`.
+vfsc_err_ok() -> int = VFSC_E1[#ok];
+
+/// Error status code (`1`) indicating `unsafe path`.
+vfsc_err_unsafe_path() -> int = VFSC_E1[#unsafe];
+
+/// Error status code (`2`) indicating `not found`.
+vfsc_err_not_found() -> int = VFSC_E1[#notFound];
+
+/// Error status code (`3`) indicating `oob`.
+vfsc_err_oob() -> int = VFSC_E1[#oob];
+
+/// Error status code (`4`) indicating `budget fds`.
+vfsc_err_budget_fds() -> int = VFSC_E1[#fds];
+
+/// Error status code (`5`) indicating `budget spill`.
+vfsc_err_budget_spill() -> int = VFSC_E1[#spill];
+
+/// Error status code (`6`) indicating `budget depth`.
+vfsc_err_budget_depth() -> int = VFSC_E1[#depth];
+
+/// Error status code (`7`) indicating `budget ratio`.
+vfsc_err_budget_ratio() -> int = VFSC_E2[#ratio];
+
+/// Error status code (`8`) indicating `budget inflated`.
+vfsc_err_budget_inflated() -> int = VFSC_E2[#infl];
+
+/// Error status code (`9`) indicating `missing temp cap`.
+vfsc_err_missing_temp_cap() -> int = VFSC_E2[#noTemp];
+
+/// Error status code (`10`) indicating `closed`.
+vfsc_err_closed() -> int = VFSC_E2[#closed];
+
+/// Error status code (`11`) indicating `unsupported`.
+vfsc_err_unsupported() -> int = VFSC_E2[#unsup];
+
+/// Error status code (`12`) indicating `dup handle`.
+vfsc_err_dup_handle() -> int = VFSC_E2[#dup];
+
+/// Symbolic constant (`0`) for `hint single seq`.
+vfsc_hint_single_seq() -> int = VFSC_H[#seq];
+
+/// Symbolic constant (`1`) for `hint repeated`.
+vfsc_hint_repeated() -> int = VFSC_H[#rep];
+
+/// Symbolic constant (`2`) for `hint random`.
+vfsc_hint_random() -> int = VFSC_H[#rnd];
+
+/// Symbolic constant (`3`) for `hint nested`.
+vfsc_hint_nested() -> int = VFSC_H[#nest];
+
+/// Symbolic constant (`0`) for `plan zero copy`.
+vfsc_plan_zero_copy() -> int = VFSC_H[#zero];
+
+/// Symbolic constant (`1`) for `plan stream direct`.
+vfsc_plan_stream_direct() -> int = VFSC_H[#str];
+
+/// Symbolic constant (`2`) for `plan mem cache`.
+vfsc_plan_mem_cache() -> int = VFSC_H[#mem];
+
+/// Symbolic constant (`3`) for `plan spill file`.
+vfsc_plan_spill_file() -> int = VFSC_H[#sp];
+
+/// Perceus accounting record for open FDs, spill files, zero-copy slices, and cache telemetry.
+struct VfsTracker {
+    open_fds: int,
+    peak_open_fds: int,
+    total_fds_opened: int,
+    total_fds_closed: int,
+    live_spill_files: int,
+    total_spill_created: int,
+    total_spill_unlinked: int,
+    live_spill_bytes: int,
+    zero_copy_slices: int,
+    bytes_copied_to_mem: int,
+    bytes_spilled_to_disk: int,
+    decompression_count: int,
+    cache_hits: int,
+    cache_misses: int,
+    cache_evictions: int,
+    live_rc: Map(int, int),
+}
+
+/// Reference-counted handle tracked by [VfsTracker] for idempotent close and leak detection.
+struct VfsTrackedHandle { handle_id: int, is_spill: bool, closed: bool, rc: int, byte_len: int }
+
+/// Outcome of opening or cloning a [VfsTrackedHandle] alongside the updated [VfsTracker].
+struct VfsCloneRes { err: int, tr: VfsTracker, h: VfsTrackedHandle }
+
+/// Fail-closed archive-bomb and descriptor limits for VFS mounts.
+struct VfsBudgetConfig {
+    max_total_inflated_bytes: int,
+    max_compression_ratio: int,
+    max_nesting_depth: int,
+    max_open_fds: int,
+    max_entries_per_container: int,
+}
+
+/// Cumulative nesting-depth and inflated-byte allowance derived from [VfsBudgetConfig].
+struct VfsAllowance { cfg: VfsBudgetConfig, depth: int, total_inflated_bytes: int }
+
+/// Memory/spill caching thresholds and temporary-directory capability gate.
+struct VfsCachePolicy {
+    mem_cache_threshold: int,
+    max_mem_cache_bytes: int,
+    max_spill_bytes: int,
+    has_temp_dir_cap: bool,
+}
+
+/// Intrusive doubly-linked LRU cache keyed by integer handle ID with bounded byte capacity.
+struct VfsLruCache {
+    cap_bytes: int,
+    used_bytes: int,
+    clock: int,
+    size: int,
+    by_key: Map(int, int),
+    slot_key: Vec(int),
+    slot_sz: Vec(int),
+    slot_tick: Vec(int),
+    slot_prev: Vec(int),
+    slot_next: Vec(int),
+    free_slots: Vec(int),
+    head: int,
+    tail: int,
+    evictions: int,
+    hits: int,
+    misses: int,
+}
+
+/// Initializes a zeroed [VfsTracker] with an empty `live_rc` handle table.
+vfsc_tracker_new() -> VfsTracker = VfsTracker(
+    open_fds: 0,
+    peak_open_fds: 0,
+    total_fds_opened: 0,
+    total_fds_closed: 0,
+    live_spill_files: 0,
+    total_spill_created: 0,
+    total_spill_unlinked: 0,
+    live_spill_bytes: 0,
+    zero_copy_slices: 0,
+    bytes_copied_to_mem: 0,
+    bytes_spilled_to_disk: 0,
+    decompression_count: 0,
+    cache_hits: 0,
+    cache_misses: 0,
+    cache_evictions: 0,
+    live_rc: Map(),
+);
+
+/// Returns default fail-closed archive-bomb and FD limits as [VfsBudgetConfig].
+vfsc_budget_default() -> VfsBudgetConfig = VfsBudgetConfig(
+    max_total_inflated_bytes: 67108864,
+    max_compression_ratio: 100,
+    max_nesting_depth: 16,
+    max_open_fds: 256,
+    max_entries_per_container: 100000,
+);
+
+/// Initializes a zero-depth, zero-bytes [VfsAllowance] from `cfg`.
+vfsc_allowance_new(cfg: VfsBudgetConfig) -> VfsAllowance {
+    VfsAllowance(cfg:, depth: 0, total_inflated_bytes: 0)
+}
+
+/// Returns default memory/spill materialization thresholds as [VfsCachePolicy].
+vfsc_policy_default() -> VfsCachePolicy = VfsCachePolicy(
+    mem_cache_threshold: 262144,
+    max_mem_cache_bytes: 16777216,
+    max_spill_bytes: 134217728,
+    has_temp_dir_cap: false,
+);
+
+/// Shared admission & accounting path for FD and spill-file opens (enforces cap, uniqueness, budgets).
+local vc_open(tr: VfsTracker, has_cap: bool, max_fds: int, max_spill: int, bl: int, hid: int, sp: bool) -> (
+    int,
+    VfsTracker,
+    VfsTrackedHandle,
+) {
+    eh = VfsTrackedHandle(handle_id: hid, is_spill: sp, closed: true, rc: 0, byte_len: 0);
+    live = match tr.live_rc[hid] { #notFound -> false, rc -> rc > 0 };
+    if sp && !has_cap { (vfsc_err_missing_temp_cap(), tr, eh) } else if live {
+        (vfsc_err_dup_handle(), tr, eh)
+    } else if tr.open_fds + 1 > max_fds { (vfsc_err_budget_fds(), tr, eh) } else if sp
+        && (bl < 0 || bl > max_spill - tr.live_spill_bytes) { (vfsc_err_budget_spill(), tr, eh) } else {
+        no = tr.open_fds + 1;
+        nt = tr with {
+            open_fds = no,
+            peak_open_fds = if no > tr.peak_open_fds then no else tr.peak_open_fds,
+            total_fds_opened = tr.total_fds_opened + 1,
+            live_spill_files = tr.live_spill_files + (if sp then 1 else 0),
+            total_spill_created = tr.total_spill_created + (if sp then 1 else 0),
+            live_spill_bytes = tr.live_spill_bytes + (if sp then bl else 0),
+            bytes_spilled_to_disk = tr.bytes_spilled_to_disk + (if sp then bl else 0),
+            live_rc = tr.live_rc.set(hid, 1),
+        };
+        (0, nt, VfsTrackedHandle(handle_id: hid, is_spill: sp, closed: false, rc: 1, byte_len: bl))
+    }
+}
+
+/// Opens a tracked FD handle enforcing `max_open_fds` and unique live `hid`.
+vfsc_open_fd(tr: VfsTracker, max_open_fds: int, byte_len: int, hid: int) -> (
+    int,
+    VfsTracker,
+    VfsTrackedHandle,
+) = vc_open(tr, true, max_open_fds, 0, byte_len, hid, false);
+
+/// Opens a spill-file handle requiring `has_cap`, enforcing FD and spill-byte budgets.
+vfsc_open_spill(
+    tr: VfsTracker,
+    has_cap: bool,
+    max_open_fds: int,
+    max_spill_bytes: int,
+    byte_len: int,
+    hid: int,
+) -> (int, VfsTracker, VfsTrackedHandle) = vc_open(
+    tr,
+    has_cap,
+    max_open_fds,
+    max_spill_bytes,
+    byte_len,
+    hid,
+    true,
+);
+
+/// Increments the live reference count of `h` in `tr.live_rc`, failing with `#closed` if inactive.
+vfsc_clone_handle(tr: VfsTracker, h: VfsTrackedHandle) -> VfsCloneRes = match tr.live_rc[h.handle_id] {
+    #notFound -> VfsCloneRes(err: vfsc_err_closed(), tr:, h: h with { closed = true, rc = 0 }),
+    cur -> if cur < 1 { VfsCloneRes(err: vfsc_err_closed(), tr:, h: h with { closed = true, rc = 0 }) } else {
+        VfsCloneRes(
+            err: 0,
+            tr: tr with { live_rc = tr.live_rc.set(h.handle_id, cur + 1) },
+            h: h with { rc = cur + 1 },
+        )
+    },
+};
+
+/// Idempotently closes `h` once, releasing its FD and unlinking spill bytes if `is_spill`.
+vfsc_close_once(tr: VfsTracker, h: VfsTrackedHandle) -> (bool, VfsTracker, VfsTrackedHandle) {
+    ch = h with { closed = true, rc = 0 };
+    match tr.live_rc[h.handle_id] {
+        #notFound -> (false, tr, ch),
+        cur -> if cur < 1 { (false, tr, ch) } else {
+            t2 = tr with {
+                open_fds = tr.open_fds - 1,
+                total_fds_closed = tr.total_fds_closed + 1,
+                live_spill_files = tr.live_spill_files - (if h.is_spill then 1 else 0),
+                total_spill_unlinked = tr.total_spill_unlinked + (if h.is_spill then 1 else 0),
+                live_spill_bytes = tr.live_spill_bytes - (if h.is_spill then h.byte_len else 0),
+                live_rc = tr.live_rc.remove(h.handle_id),
+            };
+            (true, t2, ch)
+        },
+    }
+}
+
+/// Passthrough error hook preserving `h` for deterministic cleanup chaining.
+vfsc_on_error(h: VfsTrackedHandle, err_code: int) -> VfsTrackedHandle = if err_code == 0 then h else h;
+
+/// Decrements the handle refcount in `tr.live_rc`, triggering [vfsc_close_once] when it hits 0.
+vfsc_release_handle(tr: VfsTracker, h: VfsTrackedHandle) -> (VfsTracker, VfsTrackedHandle) {
+    match tr.live_rc[h.handle_id] {
+        #notFound -> (tr, h with { closed = true, rc = 0 }),
+        cur -> if cur < 1 { (tr, h with { closed = true, rc = 0 }) } else if cur == 1 {
+            (_, t2, h2) = vfsc_close_once(tr, h);
+            (t2, h2)
+        } else { (tr with { live_rc = tr.live_rc.set(h.handle_id, cur - 1) }, h with { rc = cur - 1 }) },
+    }
+}
+
+/// Increments nesting depth in `a`, returning `#budgetDepth` if `max_nesting_depth` is exceeded.
+vfsc_enter_nested(a: VfsAllowance) -> (int, VfsAllowance) {
+    nd = a.depth + 1;
+    if nd > a.cfg.max_nesting_depth { (vfsc_err_budget_depth(), a) } else { (0, a with { depth = nd }) }
+}
+
+/// Checks `uncomp / max(comp, 1)` against `max_compression_ratio` for payloads above 4 KiB.
+vfsc_check_declared_ratio(a: VfsAllowance, uncomp: int, comp: int) -> int {
+    (mcr, d) = (a.cfg.max_compression_ratio, if comp > 0 { comp } else { 1 });
+    if uncomp <= 4096 || mcr <= 0 { 0 } else if d <= 9223372036854775807 div mcr && uncomp > d * mcr {
+        vfsc_err_budget_ratio()
+    } else { 0 }
+}
+
+/// Reserves `delta` inflated bytes against total budget and max compression ratio (`> 4 KiB`).
+vfsc_reserve_inflated(a: VfsAllowance, delta: int, entry_so_far: int, comp: int) -> (int, VfsAllowance) {
+    if delta < 0 || delta > a.cfg.max_total_inflated_bytes - a.total_inflated_bytes {
+        (vfsc_err_budget_inflated(), a)
+    } else {
+        re = vfsc_check_declared_ratio(a, entry_so_far + delta, comp);
+        if re != 0 { (re, a) } else { (0, a with { total_inflated_bytes = a.total_inflated_bytes + delta }) }
+    }
+}
+
+/// Selects zero-copy, direct stream, in-memory cache, or capability-checked spill plan.
+vfsc_decide_materialization(
+    pol: VfsCachePolicy,
+    is_stored: bool,
+    uncomp_size: int,
+    hint_kind: int,
+    expected_reads: int,
+) -> (int, int) = if is_stored { (0, vfsc_plan_zero_copy()) } else {
+    wants = match hint_kind { 0 -> false, 1 -> expected_reads >= 2, _ -> true };
+    if !wants { (0, vfsc_plan_stream_direct()) } else if uncomp_size <= pol.mem_cache_threshold {
+        (0, vfsc_plan_mem_cache())
+    } else if !pol.has_temp_dir_cap { (vfsc_err_missing_temp_cap(), 0) } else if uncomp_size
+        > pol.max_spill_bytes { (vfsc_err_budget_spill(), 0) } else { (0, vfsc_plan_spill_file()) }
+};
+
+/// Bounds-checked element read returning `fb` when `i` is outside `0..<v.len`.
+local vc_get(v: Vec(int), i: int, fb: int) -> int = if i >= 0 && i < v.len { v[i] } else { fb };
+
+/// Bounds-checked in-place `v.set(i, val)` preserving Perceus `RC == 1` reuse.
+local vc_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i >= 0 && i < v.len { v.set(i, val) } else { v };
+
+/// Unlinks slot `sl` from the intrusive LRU doubly-linked list.
+local vc_unlink_slot(c: VfsLruCache, sl: int) -> VfsLruCache {
+    (pr, nx) = (vc_get(c.slot_prev, sl, -1), vc_get(c.slot_next, sl, -1));
+    sn1 = if pr >= 0 then vc_set(c.slot_next, pr, nx) else c.slot_next;
+    sp1 = if nx >= 0 then vc_set(c.slot_prev, nx, pr) else c.slot_prev;
+    c with {
+        slot_prev = vc_set(sp1, sl, -1),
+        slot_next = vc_set(sn1, sl, -1),
+        head = if pr < 0 then nx else c.head,
+        tail = if nx < 0 then pr else c.tail,
+    }
+}
+
+/// Appends slot `sl` at the MRU tail of the intrusive LRU doubly-linked list.
+local vc_link_tail(c: VfsLruCache, sl: int) -> VfsLruCache {
+    ot = c.tail;
+    sn1 = if ot >= 0 then vc_set(c.slot_next, ot, sl) else c.slot_next;
+    c with {
+        slot_prev = vc_set(c.slot_prev, sl, ot),
+        slot_next = vc_set(sn1, sl, -1),
+        head = if c.head < 0 then sl else c.head,
+        tail = sl,
+    }
+}
+
+/// Removes slot `sl` from `c.by_key` and the LRU list, recycling `sl` into `free_slots`.
+local vc_remove_slot(c: VfsLruCache, sl: int, count_evict: bool) -> VfsLruCache {
+    (k, sz, c1) = (vc_get(c.slot_key, sl, -1), vc_get(c.slot_sz, sl, 0), vc_unlink_slot(c, sl));
+    c1 with {
+        by_key = c1.by_key.remove(k),
+        free_slots = c1.free_slots.push(sl),
+        size = if c1.size > 0 then c1.size - 1 else 0,
+        used_bytes = if c1.used_bytes >= sz then c1.used_bytes - sz else 0,
+        evictions = c1.evictions + (if count_evict then 1 else 0),
+    }
+}
+
+/// Initializes an empty [VfsLruCache] with byte capacity `cap_bytes`.
+vfsc_lru_new(cap_bytes: int) -> VfsLruCache = VfsLruCache(
+    cap_bytes:,
+    used_bytes: 0,
+    clock: 0,
+    size: 0,
+    by_key: Map(),
+    slot_key: [],
+    slot_sz: [],
+    slot_tick: [],
+    slot_prev: [],
+    slot_next: [],
+    free_slots: [],
+    head: -1,
+    tail: -1,
+    evictions: 0,
+    hits: 0,
+    misses: 0,
+);
+
+/// Returns the oldest (head) entry's logical tick, or `-1` when empty.
+vfsc_lru_peek_min_tick(c: VfsLruCache) -> int = if c.head < 0 { -1 } else { vc_get(c.slot_tick, c.head, -1) };
+
+/// Returns the oldest (head) entry's key, or `-1` when empty.
+vfsc_lru_peek_min_key(c: VfsLruCache) -> int = if c.head < 0 { -1 } else { vc_get(c.slot_key, c.head, -1) };
+
+/// O(log K) lookup and LRU recency promotion (`hits`/`misses` tracked).
+vfsc_lru_get(c: VfsLruCache, key: int) -> (VfsLruCache, bool, int) {
+    nt = c.clock + 1;
+    match c.by_key[key] {
+        #notFound -> (c with { clock = nt, misses = c.misses + 1 }, false, 0),
+        sl -> {
+            c1 = if sl == c.tail then c else vc_link_tail(vc_unlink_slot(c, sl), sl);
+            c2 = c1 with { clock = nt, slot_tick = vc_set(c1.slot_tick, sl, nt), hits = c1.hits + 1 };
+            (c2, true, vc_get(c.slot_sz, sl, 0))
+        },
+    }
+}
+
+/// O(log K) oldest-victim eviction from the doubly-linked LRU head.
+vfsc_lru_pop_oldest(c: VfsLruCache) -> (VfsLruCache, int, int) = if c.head < 0 { (c, -1, 0) } else {
+    (vc_remove_slot(c, c.head, true), vc_get(c.slot_key, c.head, -1), vc_get(c.slot_sz, c.head, 0))
+};
+
+/// O(log K) insert with duplicate-key replacement and bounded LRU eviction (unbounded K).
+vfsc_lru_insert(c: VfsLruCache, key: int, nbytes: int) -> (VfsLruCache, int) = if nbytes < 0
+    || nbytes > c.cap_bytes { (c, 0) } else {
+    c0 = match c.by_key[key] { #notFound -> c, old_sl -> vc_remove_slot(c, old_sl, false) };
+    ev = loop {
+        initial .cur, .cnt = (c0, 0);
+        while cur.size > 0 && cur.used_bytes + nbytes > cur.cap_bytes;
+        (nc, _, _) = vfsc_lru_pop_oldest(cur);
+        (cur', cnt') = (nc, cnt + 1);
+    };
+    (u, tick, r) = (ev.cur, ev.cur.clock + 1, ev.cur.free_slots.len > 0);
+    sl = if r then vc_get(u.free_slots, u.free_slots.len - 1, 0) else u.slot_key.len;
+    nf = if r then match u.free_slots.pop() { (rest, _) -> rest, #empty -> u.free_slots } else u.free_slots;
+    c2 = u with {
+        free_slots = nf,
+        slot_key = if r then vc_set(u.slot_key, sl, key) else u.slot_key.push(key),
+        slot_sz = if r then vc_set(u.slot_sz, sl, nbytes) else u.slot_sz.push(nbytes),
+        slot_tick = if r then vc_set(u.slot_tick, sl, tick) else u.slot_tick.push(tick),
+        slot_prev = if r then u.slot_prev else u.slot_prev.push(-1),
+        slot_next = if r then u.slot_next else u.slot_next.push(-1),
+        by_key = u.by_key.set(key, sl),
+        size = u.size + 1,
+        used_bytes = u.used_bytes + nbytes,
+        clock = tick,
+    };
+    (vc_link_tail(c2, sl), ev.cnt)
+};
+
+/// Evicts oldest cache entries until both spill-byte and open-FD budgets can fit `incoming_bytes`.
+vfsc_lru_evict_for(c: VfsLruCache, inc: int, max_sb: int, live_sb: int, fds0: int, max_f: int) -> (
+    VfsLruCache,
+    int,
+    int,
+) {
+    lp = loop {
+        initial .cur, .sb, .fds = (c, live_sb, fds0);
+        while cur.size > 0 && (sb + inc > max_sb || fds >= max_f);
+        (nc, _, sz) = vfsc_lru_pop_oldest(cur);
+        (cur', sb', fds') = (nc, if sb >= sz then sb - sz else 0, if fds > 0 then fds - 1 else 0);
+    };
+    (lp.cur, lp.sb, lp.fds)
+}
+
+/// Pre-builds an unbounded `k`-entry LRU cache outside PMU measurement.
+vfsc_lru_build_sized(k: int, entry_bytes: int) -> VfsLruCache {
+    n = if k < 1 then 1 else k;
+    loop i {
+        while i < n;
+        initial .cur = vfsc_lru_new(n * entry_bytes);
+        cur' = vfsc_lru_insert(cur, i + 1, entry_bytes)[0];
+    }.cur
+}
+
+/// Advancing state-threaded O(log K) LRU touch + evict + insert PMU benchmark.
+vfsc_bench_lru_evict_logn(c: VfsLruCache, reps: int) -> int {
+    n0 = if c.size > 0 then c.size else 1;
+    loop i {
+        while i < reps;
+        initial cur, .acc = (c, 0);
+        touch_k = 1 + if n0 > 0 { (i * 131 + 17) mod n0 } else { 0 };
+        g = vfsc_lru_get(cur, touch_k);
+        ins = vfsc_lru_insert(g[0], 1000000 + i, 64);
+        (cur', acc') = (ins[0], acc + (if g[1] then 1 else 0) + ins[1] + (if ins[0].size > 0 then 1 else 0));
+    }.acc
+}
+
+/// Runs the standalone self-check suite for VFS tracking, budgets, and LRU eviction.
+vfsc_self_check() -> int {
+    op = vfsc_open_spill(vfsc_tracker_new(), true, 4, 4096, 512, 7);
+    cl = vfsc_clone_handle(op[1], op[2]);
+    (he, r1) = (vfsc_on_error(cl.h, vfsc_err_oob()), vfsc_release_handle(cl.tr, op[2]));
+    r3 = vfsc_release_handle(vfsc_release_handle(r1[0], he)[0], he);
+    g1 = vfsc_lru_get(vfsc_lru_insert(vfsc_lru_insert(vfsc_lru_new(100), 10, 50)[0], 20, 50)[0], 10);
+    c3 = vfsc_lru_insert(g1[0], 30, 50);
+    g2 = vfsc_lru_get(c3[0], 20);
+    pz = vfsc_decide_materialization(vfsc_policy_default(), true, 1000000, vfsc_hint_random(), 1);
+    pn = vfsc_decide_materialization(vfsc_policy_default(), false, 1000000, vfsc_hint_random(), 1);
+    ok1 = op[0] == 0 && cl.err == 0 && r1[0].open_fds == 1 && r3[0].open_fds == 0;
+    ok1b = ok1 && !vfsc_close_once(r3[0], r3[1])[0];
+    ok2 = r3[0].live_spill_files == 0 && r3[0].total_fds_closed == 1 && g1[1] && c3[1] == 1 && !g2[1];
+    ok3 = vfsc_lru_peek_min_key(g2[0]) == 10 && g2[0].hits == 1 && g2[0].misses == 1;
+    ok4 = pz[0] == 0 && pz[1] == vfsc_plan_zero_copy() && pn[0] == vfsc_err_missing_temp_cap();
+    if ok1b && ok2 && ok3 && ok4 then 42 else 0
+}

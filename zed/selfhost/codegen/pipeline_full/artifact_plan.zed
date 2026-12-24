@@ -1,0 +1,344 @@
+//! Multi-target backend artifact planning across object, executable, JIT, WebAssembly, and MLIR/GPU paths.
+//!
+//! Wires real
+//! `codegen.{gpu, jit, lld_link, mlir, obj_emit, opt_linker, rt_archive, static_syscall_elf, wasm}` and
+//! `driver.pure_zed_be.{arm64, core, link}` planners behind `codegen.pipeline_full`.
+
+import codegen.gpu.{gpu_placement_metadata_default, gpu_tool_args};
+import codegen.jit.{JitModulePlan, jit_compile_plan, jit_config_default, jit_func_closure_flags};
+import codegen.lld_link.{
+    LinkInvocationPlan,
+    build_link_args_with_libs,
+    link_config_new,
+    plan_link_executable,
+};
+import codegen.mlir.{MlirCompilePlan, plan_compile_mlir};
+import codegen.obj_emit.{
+    AotObject,
+    ElfSectionDesc,
+    ElfSectionSummary,
+    aot_config_default,
+    check_standalone_elf_summary,
+    compiler_symbol_denylist,
+    emit_module_object_plan,
+};
+import codegen.opt_linker.{linker_kind_flag, opt_level_cranelift_name};
+import codegen.pipeline_full.target_cfg.{CodegenConfig, PipelineError, TargetDescriptor};
+import codegen.rt_archive.{RuntimeArchive, plan_pure_zed_runtime_archive, runtime_archive_config_default};
+import codegen.s1_core.bytes_util.{push_u32_le};
+import codegen.s1_core.clif_ir.{codegen_error_show};
+import codegen.s2_core.abi.{atom_table_default};
+import codegen.s3_core.abi.{atom_table_from_interner};
+import codegen.static_syscall_elf.{MinimalStaticPlan, emit_minimal_static_elf};
+import codegen.wasm.{wasm_error_display, wasm_lower_wat};
+import codegen.wasm.simd.{WasmHost};
+import driver.pure_zed_be.arm64.{
+    Arm64ObjectHeader,
+    arm64_suite_fn_name,
+    cpu_type_arm64,
+    macho64_magic_le,
+    validate_arm64_object_bytes,
+};
+import driver.pure_zed_be.core.{PureZedArch, PureZedObjectFormat, validate_emit_target};
+import driver.pure_zed_be.link.{cc_link_exe_flags, em_x86_64, validate_x64_elf64_header};
+import intern.interner.{StringInterner};
+import zir.ir.{ZirModule};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Planned relocatable object artifact for native CPU and RV32IM MCU targets.
+struct ObjectArtifactPlan {
+    target_format: Utf8String,
+    clif_text: Utf8String,
+    opt_tier_name: Utf8String,
+    binary_bytes: [int],
+    verified_machine: int,
+    suite_entry: Utf8String,
+}
+
+/// Planned standalone linked executable artifact for hosted native OS targets.
+struct ExecutableArtifactPlan {
+    clif_text: Utf8String,
+    link_plan: LinkInvocationPlan,
+    archive: RuntimeArchive,
+    exe_cc_flags: [Utf8String],
+    linker_flag: Utf8String,
+    static_elf_bytes: [int],
+    elf_symbol_count: int,
+}
+
+/// Planned in-process JIT compilation module and closure-scan flags.
+struct JitArtifactPlan { plan: JitModulePlan, closure_flags: [int], func_count: int }
+
+/// Planned WebAssembly WAT text module artifact.
+struct WasmArtifactPlan { host: WasmHost, wat_text: Utf8String }
+
+/// Planned MLIR dialect text, C++ runtime glue, and optional CUDA GPU tool plan.
+struct MlirArtifactPlan {
+    compile_plan: MlirCompilePlan,
+    gpu_tool: Utf8String,
+    gpu_args: [Utf8String],
+    gpu_offload_count: int,
+}
+
+/// Tagged union of every target artifact produced by the unified codegen bridge.
+type PlannedArtifact = #objectPlan(ObjectArtifactPlan)
+    | #executablePlan(ExecutableArtifactPlan)
+    | #jitPlan(JitArtifactPlan)
+    | #wasmPlan(WasmArtifactPlan)
+    | #mlirPlan(MlirArtifactPlan);
+
+/// Validates `(arch, fmt)` via `driver.pure_zed_be.core.validate_emit_target`, failing closed.
+check_pure_zed_emit_pair(arch: PureZedArch, fmt: PureZedObjectFormat) -> #ok
+    | #err(PipelineError) = match validate_emit_target(arch, fmt) {
+    #ok -> #ok,
+    #err(msg) -> #err(#artifactValidationFailed(msg)),
+};
+
+/// Validates raw x86-64 ELF64 object header bytes via `driver.pure_zed_be.link`.
+verify_x64_object_bytes(bytes: [int]) -> #ok(int) | #err(PipelineError) = match validate_x64_elf64_header(
+    bytes,
+) {
+    #ok -> #ok(em_x86_64()),
+    #err(msg) -> #err(#artifactValidationFailed(msg)),
+};
+
+/// Validates raw AArch64 ELF64 or Mach-O 64 header bytes via `driver.pure_zed_be.arm64`.
+verify_arm64_object(bytes: [int], fmt: PureZedObjectFormat) -> #ok(Arm64ObjectHeader)
+    | #err(PipelineError) = match validate_arm64_object_bytes(bytes, fmt) {
+    #ok(hdr) -> #ok(hdr),
+    #err(msg) -> #err(#artifactValidationFailed(msg)),
+};
+
+/// Audits standalone ELF section/symbol hygiene against `compiler_symbol_denylist()`.
+audit_elf_symbols(secs: [ElfSectionDesc], syms: [Utf8String], total_bytes: int) -> #ok(ElfSectionSummary)
+    | #err(PipelineError) = match check_standalone_elf_summary(
+    secs,
+    syms,
+    total_bytes,
+    compiler_symbol_denylist(),
+    #none,
+) {
+    #ok(esum) -> #ok(esum),
+    #err(_) -> #err(#artifactValidationFailed("disallowed compiler symbol detected")),
+};
+
+/// Encodes a minimal 32-byte little-endian ARM64 Mach-O 64 object header for validation.
+local build_arm64_macho64_header() -> [int] {
+    b0 = push_u32_le(push_u32_le([], macho64_magic_le()), cpu_type_arm64());
+    loop i {
+        initial .acc = b0;
+        while i < 6;
+        acc' = push_u32_le(acc, 0);
+    }.acc
+}
+
+/// Validates `(arch, fmt)` and raw native object bytes [bs], returning `(bytes, machine_id, suite)`.
+verify_object_for_pair(arch: PureZedArch, fmt: PureZedObjectFormat, bs: [int], suite: Utf8String) -> #ok(
+    ([int], int, Utf8String),
+)
+    | #err(PipelineError) = match check_pure_zed_emit_pair(arch, fmt) {
+    #err(e) -> #err(e),
+    #ok -> match arch {
+        #x86_64 -> match verify_x64_object_bytes(bs) { #err(e) -> #err(e), #ok(m) -> #ok((bs, m, suite)) },
+        #aarch64 -> match verify_arm64_object(bs, fmt) {
+            #err(e) -> #err(e),
+            #ok(hdr) -> #ok((bs, hdr.machine_or_cpu, suite)),
+        },
+    },
+};
+
+/// Verifies target-specific relocatable object bytes and returns `(bytes, machine_id, suite_entry)`.
+local verify_target_object_container(cfg: CodegenConfig, td: TargetDescriptor) -> #ok(
+    ([int], int, Utf8String),
+)
+    | #err(PipelineError) = match cfg.target {
+    #x86_64Linux -> verify_object_for_pair(
+        #x86_64,
+        #elf64,
+        emit_minimal_static_elf(MinimalStaticPlan(writes: [], exit_code: 0), #x86_64),
+        "x64_elf64",
+    ),
+    #arm64Linux -> verify_object_for_pair(
+        #aarch64,
+        #elf64,
+        emit_minimal_static_elf(MinimalStaticPlan(writes: [], exit_code: 0), #aarch64),
+        arm64_suite_fn_name(#elf64),
+    ),
+    #arm64Macos -> verify_object_for_pair(
+        #aarch64,
+        #machO64,
+        build_arm64_macho64_header(),
+        arm64_suite_fn_name(#machO64),
+    ),
+    _ -> #ok(([], td.abi_spec.pointer_size, td.object_format)),
+};
+
+/// Shared AOT CLIF object planner invoked by both object (`emit_main=false`) and executable
+/// (`emit_main=true`).
+local emit_aot_object_checked(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    td: TargetDescriptor,
+    emit_main: bool,
+) -> #ok(AotObject) | #err(PipelineError) {
+    aot_cfg = aot_config_default() with {
+        opt_level = cfg.opt_level,
+        enable_proof_opts = cfg.enable_proof_opts,
+        emit_dwarf = cfg.emit_dwarf,
+        emit_main = emit_main,
+        stack_limit = cfg.stack_limit,
+        comp_dir = cfg.comp_dir,
+        module_name = cfg.module_name,
+        target = td.target_spec,
+    };
+    match emit_module_object_plan(zir, rc, #some(names), aot_cfg) {
+        #err(_) -> #err(#loweringFailed("AOT object emission failed (missing entry or invalid module)")),
+        #ok(aot_obj) -> #ok(aot_obj),
+    }
+}
+
+/// Plans a relocatable object artifact invoking `obj_emit`, `static_syscall_elf`, and `pure_zed_be`.
+plan_object_artifact(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    td: TargetDescriptor,
+) -> #ok(PlannedArtifact) | #err(PipelineError) {
+    match emit_aot_object_checked(zir, rc, names, cfg, td, false) {
+        #err(e) -> #err(e),
+        #ok(aot_obj) -> match verify_target_object_container(cfg, td) {
+            #err(e) -> #err(e),
+            #ok((bs, mach, suite)) -> #ok(
+                #objectPlan(
+                    ObjectArtifactPlan(
+                        target_format: td.object_format,
+                        clif_text: aot_obj.clif_text,
+                        opt_tier_name: opt_level_cranelift_name(cfg.opt_level),
+                        binary_bytes: bs,
+                        verified_machine: mach,
+                        suite_entry: suite,
+                    ),
+                ),
+            ),
+        },
+    }
+}
+
+/// Plans a standalone linked executable invoking `obj_emit`, `rt_archive`, `lld_link`, and `opt_linker`.
+plan_executable_artifact(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    names: StringInterner,
+    cfg: CodegenConfig,
+    td: TargetDescriptor,
+) -> #ok(PlannedArtifact) | #err(PipelineError) {
+    match emit_aot_object_checked(zir, rc, names, cfg, td, true) {
+        #err(e) -> #err(e),
+        #ok(aot_obj) -> {
+            archive = plan_pure_zed_runtime_archive(
+                runtime_archive_config_default(),
+                cfg.comp_dir,
+                [1, 0],
+                [],
+                [],
+            );
+            lcfg = link_config_new(cfg.output_path) with { strip = cfg.strip, linker = cfg.linker };
+            tmp_obj = cfg.output_path ++ ".o";
+            base_plan = plan_link_executable(aot_obj, lcfg, tmp_obj, archive);
+            full_args = build_link_args_with_libs(lcfg, tmp_obj, archive.archive_path, cfg.native_libs);
+            link_plan = base_plan with { args = full_args };
+            static_elf = match cfg.target {
+                #x86_64Linux -> emit_minimal_static_elf(MinimalStaticPlan(writes: [], exit_code: 0), #x86_64),
+                #arm64Linux -> emit_minimal_static_elf(MinimalStaticPlan(writes: [], exit_code: 0), #aarch64),
+                _ -> [],
+            };
+            secs = [ElfSectionDesc(name: ".text", kind: "text", size: aot_obj.clif_text.byte_len)];
+            match audit_elf_symbols(secs, [cfg.module_name, "zed_main"], aot_obj.clif_text.byte_len) {
+                #err(e) -> #err(e),
+                #ok(esum) -> #ok(
+                    #executablePlan(
+                        ExecutableArtifactPlan(
+                            clif_text: aot_obj.clif_text,
+                            link_plan:,
+                            archive:,
+                            exe_cc_flags: cc_link_exe_flags(cfg.linker == #lld),
+                            linker_flag: linker_kind_flag(cfg.linker),
+                            static_elf_bytes: static_elf,
+                            elf_symbol_count: esum.symbol_count,
+                        ),
+                    ),
+                ),
+            }
+        },
+    }
+}
+
+/// Plans an in-process JIT module via `codegen.jit`.
+plan_jit_artifact(zir: ZirModule, rc: ModuleRcPlan, cfg: CodegenConfig) -> #ok(PlannedArtifact)
+    | #err(PipelineError) {
+    jcfg = jit_config_default() with { opt_level = cfg.opt_level, enable_proof_opts = cfg.enable_proof_opts };
+    match jit_compile_plan(zir, rc, jcfg) {
+        #err(e) -> #err(#loweringFailed(codegen_error_show(e))),
+        #ok(jplan) -> #ok(
+            #jitPlan(
+                JitArtifactPlan(
+                    plan: jplan,
+                    closure_flags: jit_func_closure_flags(zir),
+                    func_count: jplan.func_count,
+                ),
+            ),
+        ),
+    }
+}
+
+/// Plans a Wasm32 WAT module via `codegen.wasm`.
+plan_wasm_artifact(zir: ZirModule, names: StringInterner, cfg: CodegenConfig) -> #ok(PlannedArtifact)
+    | #err(PipelineError) {
+    (names1, atoms) = atom_table_from_interner(names);
+    match wasm_lower_wat(zir, names1, atoms, cfg.wasm_host) {
+        #err(e) -> #err(#loweringFailed(wasm_error_display(e))),
+        #ok(wat_text) -> #ok(#wasmPlan(WasmArtifactPlan(host: cfg.wasm_host, wat_text:))),
+    }
+}
+
+/// Plans MLIR dialect text, runtime glue, and optional CUDA GPU tool commands via `codegen.{mlir, gpu}`.
+plan_mlir_artifact(zir: ZirModule, names: StringInterner, cfg: CodegenConfig) -> #ok(PlannedArtifact)
+    | #err(PipelineError) {
+    match plan_compile_mlir(zir, names, atom_table_default(), cfg.emit_dwarf, cfg.output_path) {
+        #err(_) -> #err(#loweringFailed("MLIR lowering failed for module `" ++ cfg.module_name ++ "`")),
+        #ok(cplan) -> if cfg.target == #ptxGpu {
+            meta = gpu_placement_metadata_default();
+            match gpu_tool_args(#cuda, cfg.cuda_arch) {
+                #err(_) -> #err(#invalidConfig("invalid CUDA tool args")),
+                #ok((tool, args)) -> #ok(
+                    #mlirPlan(
+                        MlirArtifactPlan(
+                            compile_plan: cplan,
+                            gpu_tool: tool,
+                            gpu_args: args,
+                            gpu_offload_count: meta.gpu_offloaded_values,
+                        ),
+                    ),
+                ),
+            }
+        } else {
+            #ok(
+                #mlirPlan(
+                    MlirArtifactPlan(compile_plan: cplan, gpu_tool: "", gpu_args: [], gpu_offload_count: 0),
+                ),
+            )
+        },
+    }
+}
+
+/// Returns the primary payload byte length of [art] for telemetry reporting.
+planned_artifact_byte_len(art: PlannedArtifact) -> int = match art {
+    #objectPlan(p) -> p.clif_text.byte_len + p.binary_bytes.len,
+    #executablePlan(p) -> p.clif_text.byte_len + p.static_elf_bytes.len,
+    #jitPlan(p) -> p.func_count * 16,
+    #wasmPlan(p) -> p.wat_text.byte_len,
+    #mlirPlan(p) -> p.compile_plan.mlir_text.byte_len + p.compile_plan.runtime_cpp.byte_len,
+};

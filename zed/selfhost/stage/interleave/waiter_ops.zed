@@ -1,0 +1,456 @@
+//! Node settling, pruning, poisoning, WTO `Iterable` SCC solving, Wait-SCC cycle refusal, and canonical
+//! digest assembly for `InterleaveDagScheduler` (`design/05-02 §2.6, §2.9`).
+//!
+//! Mirrors: crates/zed-stage/src/interleave/waiter_ops.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id as dsid;
+import ds.wto.{WtoElem};
+import zir.arr.{get_bool, get_int};
+import stage.dag_cycle.{extract_once_cycle_witnesses, walk_wto_scc_members};
+import stage.interleave.{DynamicDemandReq, InterleaveScheduleMetrics};
+import stage.interleave.cone_batch.{compute_schedule_digest, find_bottom_iterable_sccs};
+import stage.interleave.waiter_ops_core.{
+    InterleaveDagScheduler,
+    waiter_clear_pe_dirty,
+    waiter_ensure_edge_set_seeded,
+    waiter_get_status,
+    waiter_maybe_enqueue,
+    waiter_promote_reverse_pe_cone,
+    waiter_propagate_contam,
+    waiter_set_list,
+    waiter_set_status,
+    waiter_sort_dedup_demands,
+    waiter_tick,
+};
+import stage.p2_core.arr.{pack_u32_pair, pack_u32_pair_tag};
+import stage.p2_core.dag_types.{
+    CompileDag,
+    CompileNodeId,
+    CycleWitness,
+    DagEdge,
+    NodeStatus,
+    compile_dag_add_edge,
+    compile_dag_compute_iterable_wto,
+    compile_dag_incoming,
+    compile_dag_len,
+    compile_dag_outgoing,
+    edge_kind_tag,
+    node_status_is_settled,
+};
+import stage.p2_core.limits.{StageError};
+import stage.pe_barrier.{ScheduleMetrics};
+
+/// Settles [id] to [next_status], wakes registered waiters, clears PE dirty cone, and releases dependents.
+local waiter_settle_inner(
+    sched0: InterleaveDagScheduler,
+    dag: CompileDag,
+    id: CompileNodeId,
+    next_status: NodeStatus,
+    deferred0: [CompileNodeId],
+) -> (InterleaveDagScheduler, [CompileNodeId]) {
+    i = id.raw;
+    if node_status_is_settled(waiter_get_status(sched0.status, i)) { (sched0, deferred0) } else {
+        empty_ws: [CompileNodeId] = [];
+        w_len = if i >= 0 && i < sched0.waiters.len { sched0.waiters[i] } else { empty_ws }.len;
+        ws0 = sched0.waiters;
+        s0 = sched0 with {
+            is_pe_node = dsid.set_bool(sched0.is_pe_node, i, false),
+            status = waiter_set_status(sched0.status, i, next_status),
+            waiter_wakeups = sched0.waiter_wakeups + w_len,
+            waiters = [],
+        };
+        s1 = s0 with { waiters = if w_len > 0 then waiter_set_list(ws0, i, empty_ws) else ws0 };
+        (s2, def1) = if get_bool(s1.contam_propagated, i, false) {
+            waiter_clear_pe_dirty(s1, dag, id, deferred0)
+        } else { (s1, deferred0) };
+        my_scc = get_int(s2.analysis.node_iterable_scc, i, -1);
+        outs = compile_dag_outgoing(dag, id);
+        s3 = loop k {
+            initial .sc = s2;
+            while k < outs.len;
+            w = outs[k].target;
+            wi = w.raw;
+            same_iter = my_scc >= 0 && my_scc == get_int(sc.analysis.node_iterable_scc, wi, -1);
+            cur_dep = get_int(sc.unresolved_deps, wi, 0);
+            sc1 = if !same_iter && cur_dep > 0 {
+                sc with { unresolved_deps = dsid.set_int(sc.unresolved_deps, wi, cur_dep - 1) }
+            } else { sc };
+            sc' = waiter_maybe_enqueue(sc1, w);
+        }.sc;
+        (s3, def1)
+    }
+}
+
+/// Drains a BFS poison queue while deferring nodes behind active PE barriers.
+waiter_drain_poison(
+    sched0: InterleaveDagScheduler,
+    dag: CompileDag,
+    roots: [CompileNodeId],
+) -> InterleaveDagScheduler {
+    loop {
+        initial head = 0;
+        initial q = roots;
+        initial .s = sched0;
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        if !node_status_is_settled(waiter_get_status(s.status, u.raw)) {
+            (s1, deferred) = waiter_settle_inner(s, dag, u, #poisoned, []);
+            q_def = loop j {
+                initial .qq = q;
+                while j < deferred.len;
+                qq*.push(deferred[j]);
+            }.qq;
+            outs = compile_dag_outgoing(dag, u);
+            pp0 = s1.poison_pending;
+            s1_e = s1 with { poison_pending = [] };
+            step = loop k {
+                initial .pp = pp0;
+                initial .qq = q_def;
+                while k < outs.len;
+                w = outs[k].target;
+                wi = w.raw;
+                if !node_status_is_settled(waiter_get_status(s1_e.status, wi)) {
+                    if get_int(s1_e.pe_dirty_preds, wi, 0) > 0 {
+                        pp' = dsid.set_bool(pp, wi, true);
+                    } else {
+                        qq*.push(w);
+                    };
+                };
+            };
+            s' = s1_e with { poison_pending = step.pp };
+            q' = step.qq;
+        };
+    }.s
+}
+
+/// Settles [id] to [next_status] and drains any unlocked deferred poisons.
+waiter_settle_node(
+    sched: InterleaveDagScheduler,
+    dag: CompileDag,
+    id: CompileNodeId,
+    next_status: NodeStatus,
+) -> InterleaveDagScheduler {
+    (s1, deferred) = waiter_settle_inner(sched, dag, id, next_status, []);
+    if deferred.len == 0 then s1 else waiter_drain_poison(s1, dag, deferred)
+}
+
+/// Marks dead branch roots [roots] as `#pruned` and propagates pruning to wholly pruned join nodes.
+waiter_prune_roots(
+    sched0: InterleaveDagScheduler,
+    dag: CompileDag,
+    roots: [CompileNodeId],
+) -> InterleaveDagScheduler {
+    loop {
+        initial head = 0;
+        initial q = roots;
+        initial .s = sched0;
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        if !node_status_is_settled(waiter_get_status(s.status, u.raw)) {
+            s1 = waiter_settle_node(s, dag, u, #pruned);
+            outs = compile_dag_outgoing(dag, u);
+            pr0 = s1.pruned_in_preds;
+            s1_e = s1 with { pruned_in_preds = [] };
+            step = loop k {
+                initial .pr = pr0;
+                initial .qq = q;
+                while k < outs.len;
+                w = outs[k].target;
+                wi = w.raw;
+                p_next = get_int(pr, wi, 0) + 1;
+                pr' = dsid.set_int(pr, wi, p_next);
+                if p_next == compile_dag_incoming(dag, w).len
+                    && !node_status_is_settled(waiter_get_status(s1_e.status, wi)) {
+                    qq*.push(w);
+                };
+            };
+            s' = s1_e with { pruned_in_preds = step.pr };
+            q' = step.qq;
+        };
+    }.s
+}
+
+/// Solves active `#iterable` SCC members [members] once via Bourdoncle WTO.
+waiter_solve_iterable_members(
+    sched0: InterleaveDagScheduler,
+    dag: CompileDag,
+    members: [CompileNodeId],
+    on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> InterleaveDagScheduler {
+    active = loop k {
+        initial .out: [CompileNodeId] = [];
+        while k < members.len;
+        m = members[k];
+        if !node_status_is_settled(waiter_get_status(sched0.status, m.raw)) {
+            out*.push(m);
+        };
+    }.out;
+    if active.len == 0 { sched0 } else {
+        chk1 = loop k {
+            initial .ce = sched0.check_executions;
+            while k < active.len;
+            mi = active[k].raw;
+            ce' = dsid.set_int(ce, mi, get_int(ce, mi, 0) + 1);
+        }.ce;
+        s1 = sched0 with { iterable_sccs_solved = sched0.iterable_sccs_solved + 1, check_executions = chk1 };
+        wto = compile_dag_compute_iterable_wto(dag, active);
+        ok = on_scc(dag, active, wto);
+        match walk_wto_scc_members(active, wto) {
+            #none -> loop k {
+                initial .sc = s1;
+                while k < active.len;
+                sc' = waiter_drain_poison(sc, dag, [active[k]]);
+            }.sc,
+            ordered -> loop k {
+                initial .sc = s1;
+                while k < ordered.len;
+                (m, _) = ordered[k];
+                sc' = if ok then waiter_settle_node(sc, dag, m, #finalDynamic) else waiter_drain_poison(
+                    sc,
+                    dag,
+                    [m],
+                );
+            }.sc,
+        }
+    }
+}
+
+/// Refuses Wait-SCC cycle witnesses [witnesses] and poisons downstream dependents.
+local refuse_wait_witnesses(
+    s1: InterleaveDagScheduler,
+    dag: CompileDag,
+    witnesses: [CycleWitness],
+) -> InterleaveDagScheduler {
+    st_ref = loop k {
+        initial .sc = s1;
+        initial .poisons: [CompileNodeId] = [];
+        while k < witnesses.len;
+        w = witnesses[k];
+        anchor = w.once_node;
+        sc1 = waiter_settle_node(sc, dag, anchor, #refused);
+        p1 = loop j {
+            initial .ps = poisons;
+            while j < w.cycle_nodes.len;
+            m = w.cycle_nodes[j];
+            if m.raw != anchor.raw && !node_status_is_settled(waiter_get_status(sc1.status, m.raw)) {
+                ps*.push(m);
+            };
+        }.ps;
+        outs = compile_dag_outgoing(dag, anchor);
+        p2 = loop j {
+            initial .ps = p1;
+            while j < outs.len;
+            e = outs[j];
+            if !node_status_is_settled(waiter_get_status(sc1.status, e.target.raw)) {
+                ps*.push(e.target);
+            };
+        }.ps;
+        sc' = sc1 with { refused_cycles = sc1.refused_cycles.push(w) };
+        poisons' = p2;
+    };
+    waiter_drain_poison(st_ref.sc, dag, st_ref.poisons)
+}
+
+/// Resolves stalled waiting SCCs: refuses Wait-SCC `#once` cycles or solves newly formed `#iterable` SCCs.
+waiter_handle_stalled_sccs(
+    sched0: InterleaveDagScheduler,
+    dag: CompileDag,
+    on_scc: (CompileDag, [CompileNodeId], [WtoElem]) -> bool,
+) -> #ok((InterleaveDagScheduler, bool)) | #err(StageError) {
+    n = sched0.status.len;
+    wait_res = loop i {
+        initial .ws: [bool] = [];
+        initial .any = false;
+        while i < n;
+        w = !node_status_is_settled(waiter_get_status(sched0.status, i));
+        ws*.push(w);
+        if w {
+            any' = true;
+        };
+    };
+    if !wait_res.any { #ok((sched0, false)) } else {
+        match waiter_tick(sched0, n) {
+            #err(e) -> #err(e),
+            #ok(s1) -> {
+                witnesses = extract_once_cycle_witnesses(dag, wait_res.ws);
+                if witnesses.len > 0 { #ok((refuse_wait_witnesses(s1, dag, witnesses), true)) } else {
+                    dyn_sccs = find_bottom_iterable_sccs(dag, wait_res.ws);
+                    if dyn_sccs.len > 0 {
+                        s2 = loop k {
+                            initial .sc = s1;
+                            while k < dyn_sccs.len;
+                            sc' = waiter_solve_iterable_members(sc, dag, dyn_sccs[k], on_scc);
+                        }.sc;
+                        #ok((s2, true))
+                    } else {
+                        rem = loop i {
+                            initial .rs: [CompileNodeId] = [];
+                            while i < n;
+                            if get_bool(wait_res.ws, i, false) {
+                                rs*.push(CompileNodeId(raw: i));
+                            };
+                        }.rs;
+                        #ok((waiter_drain_poison(s1, dag, rem), true))
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Assembles final `InterleaveScheduleMetrics` and canonical BLAKE3 digest from [sched].
+waiter_collect_metrics(sched: InterleaveDagScheduler) -> InterleaveScheduleMetrics {
+    counts = loop i {
+        initial .pruned = 0;
+        initial .poisoned = 0;
+        initial .max_chk = 0;
+        while i < sched.status.len;
+        st = waiter_get_status(sched.status, i);
+        if st is #pruned {
+            pruned' = pruned + 1;
+        };
+        if st is #poisoned {
+            poisoned' = poisoned + 1;
+        };
+        c = get_int(sched.check_executions, i, 0);
+        if c > max_chk {
+            max_chk' = c;
+        };
+    };
+    dig = compute_schedule_digest(sched.keys, sched.status, sched.refused_cycles);
+    InterleaveScheduleMetrics(
+        base: ScheduleMetrics(
+            check_executions: sched.check_executions,
+            pe_executions: sched.pe_executions,
+            pruned_nodes: counts.pruned,
+            poisoned_nodes: counts.poisoned,
+            refused_cycles: sched.refused_cycles,
+            max_check_executions: counts.max_chk,
+        ),
+        batches_run: sched.batches_run,
+        pe_batches_run: sched.pe_batches_run,
+        check_batches_run: sched.check_batches_run,
+        max_parallel_batch_width: sched.max_parallel_batch_width,
+        iterable_sccs_solved: sched.iterable_sccs_solved,
+        dynamic_demands_added: sched.dynamic_demands_added,
+        waiter_registrations: sched.waiter_registrations,
+        waiter_wakeups: sched.waiter_wakeups,
+        promotions_to_pe: sched.promotions_to_pe,
+        work_steps: sched.work_steps,
+        canonical_digest: dig,
+    )
+}
+
+/// Attaches an unsettled dynamic demand edge `req.target -> requester` and registers a waiter.
+local attach_demand_edge_and_waiter(
+    sched0: InterleaveDagScheduler,
+    dag0: CompileDag,
+    requester: CompileNodeId,
+    req: DynamicDemandReq,
+) -> (InterleaveDagScheduler, CompileDag) {
+    req_i = requester.raw;
+    ti = req.target.raw;
+    ekey = pack_u32_pair_tag(ti, req_i, edge_kind_tag(req.edge_kind));
+    (s1, d1) = if !sched0.edge_set.contains(ekey) {
+        dag1 = compile_dag_add_edge(dag0, req.target, requester, req.edge_kind);
+        next_ud = get_int(sched0.unresolved_deps, req_i, 0) + 1;
+        sc_base = sched0 with {
+            edge_set = sched0.edge_set.set(ekey, true),
+            dynamic_demands_added = sched0.dynamic_demands_added + 1,
+            unresolved_deps = dsid.set_int(sched0.unresolved_deps, req_i, next_ud),
+        };
+        sc_pe = if get_bool(sc_base.contam_propagated, ti, false) || get_bool(sc_base.is_pe_node, ti, false) {
+            next_dp = get_int(sc_base.pe_dirty_preds, req_i, 0) + 1;
+            sc_d = sc_base with { pe_dirty_preds = dsid.set_int(sc_base.pe_dirty_preds, req_i, next_dp) };
+            waiter_propagate_contam(sc_d, dag1, requester)
+        } else { sc_base };
+        (sc_pe, dag1)
+    } else { (sched0, dag0) };
+    wkey = pack_u32_pair(ti, req_i);
+    s2 = if !s1.waiter_pairs.contains(wkey) {
+        empty_ws: [CompileNodeId] = [];
+        wp0 = s1.waiter_pairs;
+        ws0 = s1.waiters;
+        s1_e = s1 with { waiter_pairs = Map(), waiters = [] };
+        cur0 = if ti >= 0 && ti < ws0.len { ws0[ti] } else { empty_ws };
+        ws_c = waiter_set_list(ws0, ti, empty_ws);
+        s1_e with {
+            waiter_pairs = wp0.set(wkey, true),
+            waiters = waiter_set_list(ws_c, ti, cur0.push(requester)),
+            waiter_registrations = s1_e.waiter_registrations + 1,
+        }
+    } else { s1 };
+    s3 = if req.promote_target_to_pe then waiter_promote_reverse_pe_cone(s2, d1, req.target) else s2;
+    (s3, d1)
+}
+
+/// Applies a yielded `DynamicDemand` request list monotonically onto `(sched0, dag0)`.
+waiter_apply_dynamic_demand(
+    sched0: InterleaveDagScheduler,
+    dag0: CompileDag,
+    requester: CompileNodeId,
+    raw_demands: [DynamicDemandReq],
+) -> #ok((InterleaveDagScheduler, CompileDag)) | #err(StageError) {
+    s_seed = waiter_ensure_edge_set_seeded(sched0, dag0);
+    demands = waiter_sort_dedup_demands(raw_demands);
+    s_init = s_seed with { status = waiter_set_status(s_seed.status, requester.raw, #pending) };
+    res = loop k {
+        initial .s = s_init;
+        initial .d = dag0;
+        initial .added_unsettled = 0;
+        initial .added_settled = 0;
+        initial .poisoned = false;
+        initial .err: StageError | #none = #none;
+        while k < demands.len && !poisoned && err is #none;
+        req = demands[k];
+        match waiter_tick(s, 1) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok(st) -> {
+                ti = req.target.raw;
+                if ti < 0 || ti >= compile_dag_len(d) {
+                    s' = waiter_drain_poison(st, d, [requester]);
+                    poisoned' = true;
+                } else {
+                    t_st = waiter_get_status(st.status, ti);
+                    if node_status_is_settled(t_st) {
+                        if t_st is #refused || t_st is #poisoned {
+                            s' = waiter_drain_poison(st, d, [requester]);
+                            poisoned' = true;
+                        } else {
+                            ekey = pack_u32_pair_tag(ti, requester.raw, edge_kind_tag(req.edge_kind));
+                            if !st.edge_set.contains(ekey) {
+                                d' = compile_dag_add_edge(d, req.target, requester, req.edge_kind);
+                                s' = st with {
+                                    edge_set = st.edge_set.set(ekey, true),
+                                    dynamic_demands_added = st.dynamic_demands_added + 1,
+                                };
+                                added_settled' = added_settled + 1;
+                            } else {
+                                s' = st;
+                            };
+                        };
+                    } else {
+                        (s_next, d_next) = attach_demand_edge_and_waiter(st, d, requester, req);
+                        s' = s_next;
+                        d' = d_next;
+                        added_unsettled' = added_unsettled + 1;
+                    };
+                };
+            },
+        };
+    };
+    match res.err {
+        #none -> if res.poisoned { #ok((res.s, res.d)) } else if res.added_unsettled == 0 {
+            s_fin = if res.added_settled > 0 then waiter_maybe_enqueue(
+                res.s,
+                requester,
+            ) else waiter_drain_poison(res.s, res.d, [requester]);
+            #ok((s_fin, res.d))
+        } else { #ok((res.s, res.d)) },
+        e -> #err(e),
+    }
+}

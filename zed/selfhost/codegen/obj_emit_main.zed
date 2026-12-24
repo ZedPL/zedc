@@ -1,0 +1,410 @@
+//! Exported C `main(argc, argv) -> i32` shim, narrowest AOT runner selection, and `.rodata` `AotCliSpec`
+//! grant-table emission for standalone AOT objects (`R9-05/aot-cli-stdio`).
+//!
+//! Mirrors: crates/zed-codegen/src/obj_emit_main.rs
+//!
+//! Computes static [MainShimFlags] from ZIR (`entry_ret_is_slim_scalar`, `module_uses_ports`,
+//! `module_ports_stdout_stderr_only`) so `select_aot_runner` picks the narrowest C-ABI runner
+//! (`zed_aot_run_pure_imm`, `zed_aot_run_pure`, `zed_aot_run_stdout_imm`, `zed_aot_run_scalar`, or
+//! `zed_aot_run`) for linker `--gc-sections` dead-stripping.
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_repr};
+import codegen.rt_cli.{
+    AotCliSpec,
+    aot_cli_spec_to_le_bytes,
+    decode_grant_table,
+    decode_output_mode_and_reclaim,
+    scalar_port_caps,
+};
+import codegen.s2_core.bits.{int_str, u32_max};
+import codegen.s2_core.clif.{
+    ClifModule,
+    clif_emit,
+    clif_func_new,
+    clif_module_add_func,
+    clif_module_add_rodata,
+};
+import codegen.s2_core.error.{CodegenError};
+import codegen.s2_core.port_caps.{PortCaps, ProcGrant, port_caps_eq};
+import intern.interner.{StringInterner, interner_get};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact};
+import zir.ir_ids.{FuncId};
+import zir.rc_model.{ModuleRcPlan, rc_plan_func_params};
+
+/// C-ABI scalar port capability bitmask constants shared with `zed_aot_run`.
+local PORT_CAP_BIT = { #stdin -> 1, #stdout -> 2, #stderr -> 4, #clock -> 8, #log -> 16, #pmu -> 32 };
+
+/// Bijective ASCII tag bytes for serialized grant-table records (`'r'`, `'w'`, `'e'`, `'p'`).
+local GRANT_TAG = { #read <-> 114, #write <-> 119, #env <-> 101, #proc <-> 112 };
+
+/// Named AOT main-shim encoding constants.
+local SHIM_CONST = { #cliSpecAlign -> 8, #modePrintResult -> 1, #asciiLimit -> 128 };
+
+/// Static properties of a lowered ZIR module used by [select_aot_runner] to pick the narrowest runner.
+struct MainShimFlags {
+    has_foreign_imports: bool,
+    uses_ports: bool,
+    ports_stdout_stderr_only: bool,
+    ret_is_slim_scalar: bool,
+}
+
+/// Encodes scalar `PortCaps` flags into the compact C-ABI bitmask passed to `zed_aot_run*`.
+encode_port_caps(caps: PortCaps) -> int {
+    b0 = if caps.stdin then PORT_CAP_BIT[#stdin] else 0;
+    b1 = if caps.stdout then PORT_CAP_BIT[#stdout] else 0;
+    b2 = if caps.stderr then PORT_CAP_BIT[#stderr] else 0;
+    b3 = if caps.clock then PORT_CAP_BIT[#clock] else 0;
+    b4 = if caps.log then PORT_CAP_BIT[#log] else 0;
+    b5 = if caps.pmu then PORT_CAP_BIT[#pmu] else 0;
+    bitOr(bitOr(bitOr(b0, b1), bitOr(b2, b3)), bitOr(b4, b5))
+}
+
+/// Decodes a C-ABI capability bitmask produced by [encode_port_caps] back into `PortCaps`.
+decode_port_caps(bits: int) -> PortCaps = scalar_port_caps(bits);
+
+/// Looks up interned symbol [name] in optional [names], returning `u32_max()` when absent.
+local lookup_sym_or_max(names: #none | #some(StringInterner), name: Utf8String) -> int = match names {
+    #none -> u32_max(),
+    #some(it) -> match interner_get(it, name) { #none -> u32_max(), s -> s.raw },
+};
+
+/// Builds an `AotCliSpec` when [entry_fid] takes 1 parameter (`main(m: MainArgs)`), else `#none`.
+build_aot_cli_spec(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    entry_fid: FuncId,
+    names: #none | #some(StringInterner),
+) -> #none | #some(AotCliSpec) = match zir.funcs[entry_fid] {
+    #outOfBounds -> #none,
+    fdef -> match zir.regions[fdef.body] {
+        #outOfBounds -> #none,
+        reg -> if reg.params.len != 1 { #none } else {
+            fparams = rc_plan_func_params(rc, entry_fid);
+            p0_own = if fparams.len > 0 && fparams[0] == #owned then 1 else 0;
+            #some(
+                AotCliSpec(
+                    entry_arity: 1,
+                    param0_owned: p0_own,
+                    args_sym: lookup_sym_or_max(names, "args"),
+                    env_sym: lookup_sym_or_max(names, "env"),
+                    stderr_sym: lookup_sym_or_max(names, "stderr"),
+                    stdin_sym: lookup_sym_or_max(names, "stdin"),
+                    stdout_sym: lookup_sym_or_max(names, "stdout"),
+                    reserved: 0,
+                ),
+            )
+        },
+    },
+};
+
+/// Returns `true` iff every byte in UTF-8 string [s] is strictly 7-bit ASCII (`< 128`).
+local str_is_ascii(s: Utf8String) -> bool = loop i {
+    initial .ok = true;
+    while i < s.byte_len && ok;
+    ok' = s.byte_at(i) < SHIM_CONST[#asciiLimit];
+}.ok;
+
+/// Returns `true` iff [ty] is a slim scalar type formatted without `format_word_canonical`.
+///
+/// `#atom(_)` is intentionally excluded because atom types may carry heap `ObjTag::AtomPayload` values; bare
+/// constant atoms still qualify via the constant-origin check in [entry_ret_is_slim_scalar].
+local zir_type_is_slim_scalar(ty: ZirType) -> bool = match ty {
+    #unit -> true,
+    #bool -> true,
+    #int -> true,
+    #f64 -> true,
+    #union(alts) -> alts.len > 0
+        && loop i {
+            initial .ok = true;
+            while i < alts.len && ok;
+            ok' = zir_type_is_slim_scalar(alts[i]);
+        }.ok,
+    _ -> false,
+};
+
+/// Returns `true` when [entry_fid] is statically guaranteed to return a scalar, exact integer, bare atom
+/// constant, or ASCII string formatted identically by `zed_aot_run_pure_imm`.
+entry_ret_is_slim_scalar(
+    zir: ZirModule,
+    opt_plan: ModuleOptPlan,
+    entry_fid: FuncId,
+) -> bool = match zir.funcs[entry_fid] {
+    #outOfBounds -> false,
+    fdef -> match zir.regions[fdef.body] {
+        #outOfBounds -> false,
+        reg -> match reg.results[0] {
+            #outOfBounds -> false,
+            ret_vid -> {
+                repr_ok = module_opt_repr(opt_plan, ret_vid) is #unboxedI64 | #unboxedF64 | #unboxedBool;
+                fact_ok = match zir_edge_fact(zir, ret_vid) {
+                    #some(fact) -> zir_type_is_slim_scalar(fact.ty),
+                    #none -> false,
+                };
+                if repr_ok || fact_ok { true } else {
+                    match zir.values[ret_vid] {
+                        #outOfBounds -> false,
+                        vdef -> match vdef.origin {
+                            #nodeOutput(node, 0) -> match zir.nodes[node] {
+                                #outOfBounds -> false,
+                                nd -> match nd.kind {
+                                    #constVal(cid) -> match zir_const_val(zir, cid) {
+                                        #some(#unit) -> true,
+                                        #some(#bool(_)) -> true,
+                                        #some(#int(_)) -> true,
+                                        #some(#f64(_)) -> true,
+                                        #some(#atom(_)) -> true,
+                                        #some(#str(s)) -> str_is_ascii(s),
+                                        _ -> false,
+                                    },
+                                    _ -> false,
+                                },
+                            },
+                            _ -> false,
+                        },
+                    }
+                }
+            },
+        },
+    },
+};
+
+/// Returns `true` when [zir] contains at least one `#portCall` node.
+module_uses_ports(zir: ZirModule) -> bool = loop i {
+    initial .hit = false;
+    while i < zir.nodes.len && !hit;
+    hit' = zir.nodes[i].kind is #portCall(_, _);
+}.hit;
+
+/// Returns `true` when every `#portCall` in [zir] is `#push` to `stdout`, `stderr`, or `stdio`.
+module_ports_stdout_stderr_only(zir: ZirModule, names: #none | #some(StringInterner)) -> bool {
+    absent = u32_max();
+    stdout_p = lookup_sym_or_max(names, "stdout");
+    stderr_p = lookup_sym_or_max(names, "stderr");
+    stdio_p = lookup_sym_or_max(names, "stdio");
+    log_p = lookup_sym_or_max(names, "log");
+    loop i {
+        initial .ok = true;
+        while i < zir.nodes.len && ok;
+        ok' = match zir.nodes[i].kind {
+            #portCall(port, op) -> op == #push
+                && (stderr_p != absent && port.raw == stderr_p
+                    || (log_p == absent || port.raw != log_p)
+                        && (stdout_p == absent
+                            || port.raw == stdout_p
+                            || stdio_p != absent && port.raw == stdio_p)),
+            _ -> true,
+        };
+    }.ok
+}
+
+/// Computes static [MainShimFlags] for [entry_fid] in [zir] (mirrors `emit_main_shim_if_requested`).
+main_shim_flags_for(
+    zir: ZirModule,
+    opt_plan: ModuleOptPlan,
+    entry_fid: FuncId,
+    names: #none | #some(StringInterner),
+) -> MainShimFlags = MainShimFlags(
+    has_foreign_imports: zir.foreign_imports.len > 0,
+    uses_ports: module_uses_ports(zir),
+    ports_stdout_stderr_only: module_ports_stdout_stderr_only(zir, names),
+    ret_is_slim_scalar: entry_ret_is_slim_scalar(zir, opt_plan, entry_fid),
+);
+
+/// Selects the narrowest C-ABI AOT runner symbol so `--gc-sections` drops unused runtime baggage.
+select_aot_runner(
+    caps: PortCaps,
+    output_mode: int,
+    flags: MainShimFlags,
+    has_cli_spec: bool,
+    has_grants: bool,
+) -> Utf8String {
+    caps_bits = encode_port_caps(caps);
+    base_mode = match decode_output_mode_and_reclaim(output_mode) { (m, _) -> m };
+    slim_ret = base_mode != SHIM_CONST[#modePrintResult] || flags.ret_is_slim_scalar;
+    // Bitmask of `stdout | stderr` (`2 | 4 = 6`); any other capability bit requires a wider host.
+    stdout_stderr_mask = bitOr(PORT_CAP_BIT[#stdout], PORT_CAP_BIT[#stderr]);
+    stdout_only_ports = !flags.uses_ports
+        || flags.ports_stdout_stderr_only
+        || bitAnd(caps_bits, stdout_stderr_mask) == caps_bits;
+    needs_log_host = flags.uses_ports && caps.log && !flags.ports_stdout_stderr_only;
+    if has_grants || needs_log_host || flags.has_foreign_imports { "zed_aot_run" } else if has_cli_spec
+        || flags.uses_ports && caps_bits != 0 {
+        if stdout_only_ports && slim_ret then "zed_aot_run_stdout_imm" else "zed_aot_run_scalar"
+    } else if slim_ret { "zed_aot_run_pure_imm" } else { "zed_aot_run_pure" }
+}
+
+/// Appends a non-empty NUL-free UTF-8 string plus trailing `0` byte onto [dst].
+local append_grant_string(dst: [int], value: Utf8String) -> #ok([int]) | #err(CodegenError) {
+    if value.byte_len == 0 { #err(#unencodableCaps) } else {
+        st = loop i {
+            initial .out = dst;
+            initial .bad = false;
+            while i < value.byte_len && !bad;
+            b = value.byte_at(i);
+            if b == 0 {
+                bad' = true;
+            } else {
+                out*.push(b);
+            };
+        };
+        if st.bad then #err(#unencodableCaps) else #ok(st.out.push(0))
+    }
+}
+
+/// Encodes tagged read/write/env/proc grant strings and round-trip verifies against `decode_grant_table`.
+encode_grant_table(caps: PortCaps) -> #ok([int]) | #err(CodegenError) {
+    match append_tagged_list([], GRANT_TAG[#read], caps.read_paths) {
+        #err(e) -> #err(e),
+        #ok(b1) -> match append_tagged_list(b1, GRANT_TAG[#write], caps.write_paths) {
+            #err(e) -> #err(e),
+            #ok(b2) -> match append_tagged_list(b2, GRANT_TAG[#env], caps.env_vars) {
+                #err(e) -> #err(e),
+                #ok(b3) -> match append_proc_grants(b3, caps.proc_spawn) {
+                    #err(e) -> #err(e),
+                    #ok(bytes) -> {
+                        base = scalar_port_caps(encode_port_caps(caps));
+                        match decode_grant_table(base, bytes) {
+                            #some(dec) -> if port_caps_eq(dec, caps) then #ok(bytes) else #err(
+                                #unencodableCaps,
+                            ),
+                            #none -> #err(#unencodableCaps),
+                        }
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Appends `[tag, str..., 0]` for every string in [names].
+local append_tagged_list(dst: [int], tag: int, names: [Utf8String]) -> #ok([int]) | #err(CodegenError) {
+    st = loop i {
+        initial .out = dst;
+        initial .ok = true;
+        while i < names.len && ok;
+        match append_grant_string(out.push(tag), names[i]) {
+            #err(_) -> {
+                ok' = false;
+            },
+            #ok(o2) -> {
+                out' = o2;
+            },
+        };
+    };
+    if st.ok then #ok(st.out) else #err(#unencodableCaps)
+}
+
+/// Appends `['p', exe, 0, env..., 0, 0]` for every `ProcGrant`.
+local append_proc_grants(dst: [int], grants: [ProcGrant]) -> #ok([int]) | #err(CodegenError) {
+    st = loop i {
+        initial .out = dst;
+        initial .ok = true;
+        while i < grants.len && ok;
+        g = grants[i];
+        match append_grant_string(out.push(GRANT_TAG[#proc]), g.executable) {
+            #err(_) -> {
+                ok' = false;
+            },
+            #ok(o1) -> {
+                es = loop j {
+                    initial .cur = o1;
+                    initial .eok = true;
+                    while j < g.allowed_env.len && eok;
+                    match append_grant_string(cur, g.allowed_env[j]) {
+                        #err(_) -> {
+                            eok' = false;
+                        },
+                        #ok(c2) -> {
+                            cur' = c2;
+                        },
+                    };
+                };
+                if !es.eok {
+                    ok' = false;
+                } else {
+                    out' = es.cur.push(0);
+                };
+            },
+        };
+    };
+    if st.ok then #ok(st.out) else #err(#unencodableCaps)
+}
+
+/// Emits exported C `main(argc: i32, argv: i64) -> i32`, optional `.rodata` `AotCliSpec`, and selects the
+/// narrowest runner using [flags].
+build_main_shim_clif_with_flags(
+    m: ClifModule,
+    entry_sym: Utf8String,
+    cli_spec: #none | #some(AotCliSpec),
+    stack_limit: int,
+    caps: PortCaps,
+    output_mode: int,
+    flags: MainShimFlags,
+) -> #ok(ClifModule) | #err(CodegenError) {
+    match encode_grant_table(caps) {
+        #err(e) -> #err(e),
+        #ok(grants) -> {
+            need_spec = cli_spec is #some(_) || grants.len > 0;
+            m1 = if need_spec {
+                absent = u32_max();
+                sp0 = match cli_spec {
+                    #some(s) -> s,
+                    #none -> AotCliSpec(
+                        entry_arity: 0,
+                        param0_owned: 0,
+                        args_sym: absent,
+                        env_sym: absent,
+                        stderr_sym: absent,
+                        stdin_sym: absent,
+                        stdout_sym: absent,
+                        reserved: 0,
+                    ),
+                };
+                sp1 = sp0 with { reserved = grants.len };
+                bytes = aot_cli_spec_to_le_bytes(sp1).concat(grants);
+                clif_module_add_rodata(m, "zed_aot_cli_spec", SHIM_CONST[#cliSpecAlign], bytes)
+            } else { m };
+            runner = select_aot_runner(caps, output_mode, flags, cli_spec is #some(_), grants.len > 0);
+            spec_arg = if need_spec then "%zed_aot_cli_spec" else "0";
+            f0 = clif_emit(clif_func_new("main", ["i32", "i64"], ["i32"]), "block0(v0: i32, v1: i64):");
+            f1 = clif_emit(
+                f0,
+                "  code = call %"
+                    ++ runner
+                    ++ "(%"
+                    ++ entry_sym
+                    ++ ", "
+                    ++ int_str(stack_limit)
+                    ++ ", "
+                    ++ int_str(encode_port_caps(caps))
+                    ++ ", "
+                    ++ int_str(output_mode)
+                    ++ ", "
+                    ++ spec_arg
+                    ++ ", v0, v1)",
+            );
+            f2 = clif_emit(f1, "  return code");
+            #ok(clif_module_add_func(m1, f2))
+        },
+    }
+}
+
+/// Emits exported C `main(argc: i32, argv: i64) -> i32` using conservative default [MainShimFlags].
+build_main_shim_clif(
+    m: ClifModule,
+    entry_sym: Utf8String,
+    cli_spec: #none | #some(AotCliSpec),
+    stack_limit: int,
+    caps: PortCaps,
+    output_mode: int,
+) -> #ok(ClifModule) | #err(CodegenError) {
+    // Conservative fallback when caller has no ZIR/opt_plan: assume ports may be used and return is non-slim.
+    def_flags = MainShimFlags(
+        has_foreign_imports: false,
+        uses_ports: true,
+        ports_stdout_stderr_only: false,
+        ret_is_slim_scalar: false,
+    );
+    build_main_shim_clif_with_flags(m, entry_sym, cli_spec, stack_limit, caps, output_mode, def_flags)
+}

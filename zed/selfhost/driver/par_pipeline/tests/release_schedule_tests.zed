@@ -1,0 +1,321 @@
+//! End-to-end determinism tests for `driver.par_pipeline.release_schedule`
+//! (`zed/selfhost/driver/par_pipeline/tests/release_schedule_tests.zed`).
+//!
+//! Mirrors `crates/zed-driver/tests/parallel_determinism.rs`: proves `jobs=1 == jobs=4 == jobs=16` produce
+//! bit-for-bit identical BLAKE3-256 module alpha-hashes, per-function digests, Perceus RC summary digests,
+//! per-pass release digests, and combined fingerprints, verifies `[zed-prof]` phase profiler recording, and
+//! exercises fail-closed negative controls when any shard or digest is perturbed.
+
+import driver.par_pipeline.rc_par_plan.{RegionRcSummary, rc_summaries_eq};
+import driver.par_pipeline.release_schedule.{
+    check_jobs_determinism,
+    hash_pass_batch,
+    hash_rc_summaries,
+    perturb_release_artifact_shard,
+    release_pass_catalog,
+    run_release_schedule,
+    verify_parallel_determinism,
+};
+import ds.id.{int_to_str};
+import ds.par_exec.config.{par_config_new};
+import ds.par_exec.phase_prof.{format_phase_summary, total_elapsed_ms};
+import hash.digest.{digest_eq, digest_zero};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import span.types.{span_synthetic};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_entry,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_lambda, builder_emit_prim};
+import zir.error.{ZirError};
+import zir.facts.{edge_fact_typed};
+import zir.ir.{Region, ZirModule, zir_module_new};
+
+/// Appends one multi-op arithmetic function `rel_work_<idx>` to [b0] and [it0].
+local add_release_func(b0: ModuleBuilder, it0: StringInterner, idx: int) -> (ModuleBuilder, StringInterner)
+    | #err(ZirError) {
+    sp = span_synthetic();
+    (it1, fname) = interner_intern(it0, "rel_work_" ++ int_to_str(idx));
+    ef_i = edge_fact_typed(#int);
+    match builder_begin_function(b0, fname, [param_spec_typed(#none, #int)], true, sp) {
+        #err(e) -> #err(e),
+        (b1, fid, body, pvals) -> {
+            x0 = pvals[0] else #outOfBounds -> @sentinel 0;
+            steps = idx mod 3 + 1;
+            built = loop k {
+                initial .cb = b1;
+                initial .acc = x0;
+                initial .err: #none | #some(ZirError) = #none;
+                while k < steps && err is #none;
+                match builder_emit_const(cb, body, #int(idx * 5 + k + 1), ef_i, sp) {
+                    #err(e) -> {
+                        err' = #some(e);
+                    },
+                    (cb1, _, cv) -> match builder_emit_prim(cb1, body, #add, [acc, cv], ef_i, sp) {
+                        #err(e) -> {
+                            err' = #some(e);
+                        },
+                        (cb2, _, nv) -> {
+                            cb' = cb2;
+                            acc' = nv;
+                        },
+                    },
+                };
+            };
+            match built.err {
+                #some(e) -> #err(e),
+                #none -> match builder_set_region_results(built.cb, body, [built.acc]) {
+                    #err(e) -> #err(e),
+                    b2 -> (if idx == 0 then builder_set_entry(b2, fid) else b2, it1),
+                },
+            }
+        },
+    }
+}
+
+/// Builds a validated 5-function (prime count) `ZirModule` paired with its `StringInterner`.
+local build_release_workload() -> (ZirModule, StringInterner) | #err(ZirError) {
+    res = loop i {
+        initial .b = builder_new();
+        initial .it = interner_new();
+        initial .err: #none | #some(ZirError) = #none;
+        while i < 5 && err is #none;
+        match add_release_func(b, it, i) {
+            #err(e) -> {
+                err' = #some(e);
+            },
+            (nb, nit) -> {
+                b' = nb;
+                it' = nit;
+            },
+        };
+    };
+    match res.err { #some(e) -> #err(e), #none -> (builder_finish(res.b), res.it) }
+}
+
+/// Builds a malformed `ZirModule` whose entry `FuncId` is out of bounds to test alpha-hash error handling.
+local build_bad_entry_module() -> ZirModule {
+    zir_module_new() with {
+        entry = #some(99),
+        regions = [Region(kind: #function, params: [], nodes: [], results: [])],
+    }
+}
+
+/// Builds a `ZirModule` that alpha-hashes cleanly but fails RC insertion via uncaptured lambda outer ref.
+local build_bad_rc_module() -> (ZirModule, StringInterner) | #err(ZirError) {
+    sp = span_synthetic();
+    (it1, fname) = interner_intern(interner_new(), "bad_rc_lam");
+    ef_fn = edge_fact_typed(#func([], [#int]));
+    match builder_begin_function(builder_new(), fname, [param_spec_typed(#none, #int)], true, sp) {
+        #err(e) -> #err(e),
+        (b1, _, body, pvals) -> {
+            p0 = pvals[0] else #outOfBounds -> @sentinel 0;
+            match builder_create_region(b1, #lambda, []) {
+                #err(e) -> #err(e),
+                (b2, lam_body, _) -> match builder_set_region_results(b2, lam_body, [p0]) {
+                    #err(e) -> #err(e),
+                    b3 -> match builder_emit_lambda(b3, body, lam_body, 0, 1, [], ef_fn, sp) {
+                        #err(e) -> #err(e),
+                        (b4, _, lv) -> match builder_set_region_results(b4, body, [lv]) {
+                            #err(e) -> #err(e),
+                            b5 -> (builder_finish(b5), it1),
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Tests `jobs=1 == jobs=4 == jobs=16` bit-identical release artifacts, digests, and phase profiler output.
+@test
+test_release_schedule_jobs_1_4_16_determinism() -> bool {
+    match build_release_workload() {
+        #err(_) -> false,
+        (m, it) -> {
+            cat_rec = release_pass_catalog(true);
+            cat_norec = release_pass_catalog(false);
+            cat_ok = cat_rec.len == 22 && cat_norec.len == 20;
+            r1 = run_release_schedule(m, it, par_config_new(1, 1, true), true, true);
+            r4 = run_release_schedule(m, it, par_config_new(4, 1, true), true, true);
+            r16 = run_release_schedule(m, it, par_config_new(16, 1, true), true, true);
+            r4_norec = run_release_schedule(m, it, par_config_new(4, 1, true), false, false);
+            runs_ok = match (r1, r4, r16, r4_norec) {
+                (#ok(a1), #ok(a4), #ok(a16), #ok(anr)) -> {
+                    rep_1_4 = verify_parallel_determinism(a1, a4);
+                    rep_1_16 = verify_parallel_determinism(a1, a16);
+                    prof_text = format_phase_summary(a16.profiler);
+                    // Total phases: 1 alpha_hash + 3 RC passes + 22 release passes = 26 samples.
+                    rep_1_4.ok
+                        && rep_1_4.mismatch_reason is #none
+                        && rep_1_16.ok
+                        && rep_1_16.mismatch_reason is #none
+                        && digest_eq(a1.module_alpha, a4.module_alpha)
+                        && digest_eq(a1.module_alpha, a16.module_alpha)
+                        && digest_eq(a1.rc_digest, a16.rc_digest)
+                        && digest_eq(a1.combined_digest, a4.combined_digest)
+                        && digest_eq(a1.combined_digest, a16.combined_digest)
+                        && rc_summaries_eq(a1.rc_summaries, a16.rc_summaries)
+                        && a1.func_digests.len == 5
+                        && a16.pass_digests.len == 22
+                        && anr.pass_digests.len == 20
+                        && a16.profiler.samples.len == 26
+                        && anr.profiler.samples.len == 0
+                        && total_elapsed_ms(a16.profiler) > 0
+                        && prof_text.byte_len > 100
+                },
+                _ -> false,
+            };
+            cat_ok && runs_ok
+        },
+    }
+}
+
+/// Tests `check_jobs_determinism` convenience runner and `hash_pass_batch` parallel vs serial-only specs.
+@test
+test_check_jobs_determinism_and_pass_batch_sharding() -> bool {
+    match build_release_workload() {
+        #err(_) -> false,
+        (m, it) -> {
+            cat_rec = release_pass_catalog(true);
+            wrap_ok = match (
+                check_jobs_determinism(m, it, 4, true),
+                check_jobs_determinism(m, it, 16, false),
+            ) {
+                (#ok(d4), #ok(d16)) -> d4.ok
+                    && d16.ok
+                    && d4.baseline_jobs == 1
+                    && d4.candidate_jobs == 4
+                    && d16.candidate_jobs == 5,
+                _ -> false,
+            };
+            batch_ok = match run_release_schedule(m, it, par_config_new(1, 1, true), true, false) {
+                #err(_) -> false,
+                #ok(a1) -> if cat_rec.len < 3 { false } else {
+                    (fp_par1, w_par1) = hash_pass_batch(
+                        cat_rec[0],
+                        a1.func_digests,
+                        par_config_new(1, 1, true),
+                    );
+                    (fp_par16, w_par16) = hash_pass_batch(
+                        cat_rec[0],
+                        a1.func_digests,
+                        par_config_new(16, 1, true),
+                    );
+                    (fp_ser16, w_ser16) = hash_pass_batch(
+                        cat_rec[2],
+                        a1.func_digests,
+                        par_config_new(16, 1, true),
+                    );
+                    (fp_nondet, _) = hash_pass_batch(
+                        cat_rec[0],
+                        a1.func_digests,
+                        par_config_new(4, 1, false),
+                    );
+                    fp_par1 == fp_par16
+                        && fp_par1 != fp_nondet
+                        && w_par1 == 1
+                        && w_par16 == 5
+                        && w_ser16 == 1
+                        && fp_ser16 != 0
+                },
+            };
+            wrap_ok && batch_ok
+        },
+    }
+}
+
+/// Tests fail-closed negative controls: perturbing any shard, digest, or RC summary MUST fail verification.
+@test
+test_fail_closed_negative_control_on_perturbed_shard() -> bool {
+    match build_release_workload() {
+        #err(_) -> false,
+        (m, it) -> match (
+            run_release_schedule(m, it, par_config_new(1, 1, true), true, false),
+            run_release_schedule(m, it, par_config_new(16, 1, true), true, false),
+        ) {
+            (#ok(base), #ok(cand)) -> {
+                // 1. Primary negative control: perturb pass shard #7 (me.egraph_pass) by salt=1337.
+                pert = perturb_release_artifact_shard(cand, 7, 1337);
+                rep_pert = verify_parallel_determinism(base, pert);
+                pert_oob = perturb_release_artifact_shard(cand, 999, 1337);
+                pert_neg = perturb_release_artifact_shard(cand, -1, 1337);
+                oob_noop = verify_parallel_determinism(base, pert_oob).ok
+                    && verify_parallel_determinism(base, pert_neg).ok;
+                // 2. Exercise every individual guard in `verify_parallel_determinism`.
+                rep_alpha = verify_parallel_determinism(base, cand with { module_alpha = digest_zero() });
+                rep_flen = verify_parallel_determinism(base, cand with { func_digests = [] });
+                bad_fds = cand.func_digests.set(0, digest_zero())
+                    else #outOfBounds -> @sentinel cand.func_digests;
+                rep_fdig = verify_parallel_determinism(base, cand with { func_digests = bad_fds });
+                rep_rcd = verify_parallel_determinism(base, cand with { rc_digest = digest_zero() });
+                rep_rcs = verify_parallel_determinism(
+                    base,
+                    cand with {
+                        rc_summaries = [
+                            RegionRcSummary(
+                                postorder_slot: 0,
+                                region_id: 99,
+                                node_count: 1,
+                                entry_ops: 0,
+                                exit_ops: 0,
+                                live_out_count: 0,
+                            ),
+                        ],
+                    },
+                );
+                rep_plen = verify_parallel_determinism(base, cand with { pass_digests = [] });
+                rep_comb = verify_parallel_determinism(base, cand with { combined_digest = digest_zero() });
+                rc_h_diff = !digest_eq(hash_rc_summaries(base.rc_summaries), hash_rc_summaries([]));
+                // 3. Malformed modules fail closed in both alpha-hash and RC pipeline stages.
+                bad_m = build_bad_entry_module();
+                bad_run = match run_release_schedule(bad_m, it, par_config_new(4, 1, true), true, false) {
+                    #err(_) -> true,
+                    #ok(_) -> false,
+                };
+                bad_chk = match check_jobs_determinism(bad_m, it, 4, true) {
+                    #err(_) -> true,
+                    #ok(_) -> false,
+                };
+                bad_rc_run = match build_bad_rc_module() {
+                    #err(_) -> false,
+                    (bm, bit) -> match run_release_schedule(
+                        bm,
+                        bit,
+                        par_config_new(4, 1, true),
+                        true,
+                        false,
+                    ) {
+                        #err(_) -> true,
+                        #ok(_) -> false,
+                    },
+                };
+                !rep_pert.ok
+                    && match rep_pert.mismatch_reason {
+                        #some(r) -> r == "pass digest mismatch at index 7",
+                        #none -> false,
+                    }
+                    && !digest_eq(rep_pert.baseline_digest, rep_pert.candidate_digest)
+                    && oob_noop
+                    && !rep_alpha.ok
+                    && !rep_flen.ok
+                    && !rep_fdig.ok
+                    && !rep_rcd.ok
+                    && !rep_rcs.ok
+                    && !rep_plen.ok
+                    && !rep_comb.ok
+                    && rc_h_diff
+                    && bad_run
+                    && bad_chk
+                    && bad_rc_run
+            },
+            _ -> false,
+        },
+    }
+}

@@ -1,0 +1,208 @@
+//! Batched multi-variable `CondTree` lowering driver for `KernelLowerer`, matching ZIR's
+//! `start_cond_tree_batch` so a loop `if`/`match` updating `k` carried variables evaluates its branch body
+//! once (returning a `k`-tuple) rather than `k` times (`O(N)` instead of `O(k^N)`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree_batch.rs
+
+import intern.interner.{SymId};
+import kernel.value_types.{TermId};
+import span.types.{Span};
+import syntax.ast.ids.{ExprId, StmtId};
+import check.elab.block_elab.destruct.{LoopBindProj};
+import check.elab.kernel_bridge_flow.gen_loop.{KGenState, kgen_rebind_def, kint, kprim, kvar};
+import check.elab.kernel_bridge_flow.gen_loop_step_ops.{LoopDefs};
+import check.elab.kernel_bridge_flow.gen_loop_tree_batch_ops.{
+    KBatchCallbacks,
+    KBatchEnv,
+    KBatchPrimedTarget,
+    lower_ktree_batch_expr,
+    make_kbatch_env,
+};
+import check.elab.kernel_bridge_step.{KernelLowerer, kbind_scope, kfresh_sym};
+import check.elab.lower_gen_branch.deps.{tree_dep_cache_new};
+import check.elab.lower_gen_break.{collect_expr_ident_syms};
+import check.s4_core.util.{set_bool_at, sym_span_key};
+
+/// Classification of one primed update statement scheduled inside `eval_kstep_items`.
+///
+/// Mirrors `lower_gen_parse::PrimedUpdateKind`.
+type KPrimedUpdateKind = #assign(ExprId, LoopBindProj)
+    | #condTree(ExprId)
+    | #mutCall(ExprId)
+    | #mutFor(ExprId);
+
+/// Parsed primed update descriptor consumed by `eval_kcond_tree_batch` and `eval_kstep_items`.
+///
+/// Mirrors `lower_gen_parse::PrimedUpdateStmt`.
+struct KPrimedUpdateStmt {
+    gv_idx: int,
+    base_sym: SymId,
+    primed_sym: SymId | #none,
+    kind: KPrimedUpdateKind,
+    span: Span,
+}
+
+/// Ordered step work item mirroring `lower_gen_plan::StepItem`.
+type KStepItem = #local(int) | #primed(int);
+
+/// Threaded state mutated by `eval_kcond_tree_batch` and `commit_kprimed`.
+struct KBatchState {
+    ctx: KernelLowerer,
+    gen_state: KGenState,
+    next_gv_syms: [SymId],
+    computed_primed: [bool],
+    binds: [(SymId, TermId)],
+}
+
+/// Updates `xs[idx] = v` in place at `RC=1` when [idx] is in bounds.
+local set_sym_at(xs: [SymId], idx: int, v: SymId) -> [SymId] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, v)
+} else { xs };
+
+/// Commits one lowered primed update term [uterm] for [upd], updating `next_gv_syms`, `computed_primed`,
+/// `ctx.scope_syms`, `ctx.binder_defs`, and `loop_defs.primed_gen_vars`.
+///
+/// Mirrors `gen_loop_tree_batch.rs::commit_kprimed`.
+commit_kprimed(st: KBatchState, loop_defs: LoopDefs, upd: KPrimedUpdateStmt, uterm: TermId) -> KBatchState {
+    (c1, ns) = kfresh_sym(st.ctx);
+    binds1 = st.binds.push((ns, uterm));
+    ngv1 = set_sym_at(st.next_gv_syms, upd.gv_idx, ns);
+    cp1 = set_bool_at(st.computed_primed, upd.gv_idx, true);
+    (c2, gs1) = match upd.primed_sym {
+        #none -> (c1, st.gen_state),
+        ps -> {
+            cb = kbind_scope(c1, ps, ns);
+            gs_b = match cb.binder_defs.get(sym_span_key(ps, upd.span)) {
+                #notFound -> st.gen_state,
+                pdef -> kgen_rebind_def(st.gen_state, pdef, ns),
+            };
+            (cb, gs_b)
+        },
+    };
+    gs2 = if upd.gv_idx >= 0 && upd.gv_idx < loop_defs.primed_gen_vars.len {
+        match loop_defs.primed_gen_vars[upd.gv_idx] {
+            #none -> gs1,
+            (_, pdef) -> kgen_rebind_def(gs1, pdef, ns),
+        }
+    } else { gs1 };
+    KBatchState(ctx: c2, gen_state: gs2, next_gv_syms: ngv1, computed_primed: cp1, binds: binds1)
+}
+
+/// Lowers one `CondTree(root)` primed update together with any immediately following `CondTree(root)` updates
+/// for distinct carried variables in a single pass, returning `(updated_state, next_item_idx)`.
+///
+/// Mirrors `gen_loop_tree_batch.rs::eval_kcond_tree_batch`.
+eval_kcond_tree_batch(
+    st: KBatchState,
+    primed_updates: [KPrimedUpdateStmt],
+    break_levels: Map(StmtId, int),
+    loop_defs: LoopDefs,
+    items: [KStepItem],
+    item_idx: int,
+    first_upd_idx: int,
+    root: ExprId,
+    cbs: KBatchCallbacks,
+    span: Span,
+) -> (KBatchState, int) = if first_upd_idx < 0 || first_upd_idx >= primed_updates.len {
+    (st, item_idx)
+} else {
+    first = primed_updates[first_upd_idx];
+    rval_syms = collect_expr_ident_syms(st.ctx.ast, [root]);
+    rval_seen = loop i {
+        initial .s: Set(int) = Set();
+        while i < rval_syms.len;
+        s*.insert(rval_syms[i].raw);
+    }.s;
+    first_in_rval = match first.primed_sym { #none -> false, ps -> rval_seen.contains(ps.raw) };
+    collected = loop {
+        initial .cur_idx = item_idx;
+        initial .targets: [KBatchPrimedTarget] = [
+            KBatchPrimedTarget(base_sym: first.base_sym, primed_sym: first.primed_sym),
+        ];
+        initial .batch_upds: [KPrimedUpdateStmt] = [first];
+        initial .seen_gvs: Set(int) = Set().insert(first.gv_idx);
+        initial done = first_in_rval;
+        while !done && cur_idx + 1 < items.len;
+        match items[cur_idx + 1] {
+            #primed(next_u) -> if next_u >= 0 && next_u < primed_updates.len {
+                nu = primed_updates[next_u];
+                same_root = match nu.kind { #condTree(r2) -> r2 == root, _ -> false };
+                nu_in_rval = match nu.primed_sym { #none -> false, ps -> rval_seen.contains(ps.raw) };
+                if !same_root || seen_gvs.contains(nu.gv_idx) || nu_in_rval {
+                    done' = true;
+                } else {
+                    cur_idx' = cur_idx + 1;
+                    seen_gvs*.insert(nu.gv_idx);
+                    batch_upds*.push(nu);
+                    targets*.push(KBatchPrimedTarget(base_sym: nu.base_sym, primed_sym: nu.primed_sym));
+                };
+            } else {
+                done' = true;
+            },
+            (#local(_) | #outOfBounds) -> {
+                done' = true;
+            },
+        };
+    };
+    env = make_kbatch_env(collected.targets, break_levels, cbs);
+    finish_kcond_tree_batch(
+        st,
+        loop_defs,
+        env,
+        collected.batch_upds,
+        first.span,
+        root,
+        span,
+        collected.cur_idx,
+    )
+};
+
+/// Lowers the collected `CondTree` batch (single-var projection or multi-var tuple) and commits all slots.
+local finish_kcond_tree_batch(
+    st: KBatchState,
+    loop_defs: LoopDefs,
+    env: KBatchEnv,
+    batch_upds: [KPrimedUpdateStmt],
+    first_span: Span,
+    root: ExprId,
+    span: Span,
+    end_idx: int,
+) -> (KBatchState, int) {
+    car_st = loop i {
+        initial .c = st.ctx;
+        initial .cs: [TermId] = [];
+        while i < batch_upds.len;
+        gv = batch_upds[i].gv_idx;
+        sym = if gv >= 0 && gv < st.next_gv_syms.len then st.next_gv_syms[gv] else SymId(raw: 0);
+        (c1, tv) = kvar(c, sym, span);
+        c' = c1;
+        cs*.push(tv);
+    };
+    (c_tup, _cache, tup_term) = lower_ktree_batch_expr(
+        car_st.c,
+        root,
+        env,
+        car_st.cs,
+        tree_dep_cache_new(),
+        first_span,
+    );
+    if batch_upds.len == 1 {
+        u0 = batch_upds[0];
+        (c_idx, z_lit) = kint(c_tup, 0, u0.span);
+        (c_proj, proj0) = kprim(c_idx, #tupleGet, [tup_term, z_lit], u0.span);
+        (commit_kprimed(st with { ctx = c_proj }, loop_defs, u0, proj0), end_idx)
+    } else {
+        (c_bs, batch_sym) = kfresh_sym(c_tup);
+        st0 = st with { ctx = c_bs, binds = st.binds.push((batch_sym, tup_term)) };
+        st_fin = loop slot {
+            initial .cur = st0;
+            while slot < batch_upds.len;
+            u = batch_upds[slot];
+            (c1, bv) = kvar(cur.ctx, batch_sym, u.span);
+            (c2, idx_lit) = kint(c1, slot, u.span);
+            (c3, proj) = kprim(c2, #tupleGet, [bv, idx_lit], u.span);
+            cur' = commit_kprimed(cur with { ctx = c3 }, loop_defs, u, proj);
+        }.cur;
+        (st_fin, end_idx)
+    }
+}

@@ -1,0 +1,482 @@
+//! Strict guard-only structural recognition for prelude scalar `f64 -> f64` fast-math functions (`exp`,
+//! `sin`, `cos`, `log`, `sqrt`), canonical `@intrinsic` math tags, post-PE 1-arg `alg_trig_cw` clones,
+//! iterative `Theta`-loop `exp`/`log`, and inlined 2-arg helpers (`alg_trig_cw(x, 0.0|1.0)`,
+//! `alg_ln_r(x, 0.0|0)`, `alg_exp_r(x, 0)`).
+//!
+//! Mirrors: crates/zed-codegen/src/math_fast_match.rs
+//!
+//! Pure analysis module (`PortCaps = []`) over `ZirModule` arenas; region scanning and IEEE-754 fingerprint
+//! helpers live in `codegen.math_fast_match_scan`.
+
+import codegen.math_fast_match_scan as ms;
+import codegen.math_fast_match_scan.{FuncScan, MF, fb, fbs, has_all_bits, val_prim2};
+import zir.intrinsics.{IntrinsicId};
+import zir.ir.{ZirModule, zir_intrinsic_of, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+/// Scalar `f64 -> f64` prelude fast-math lowering kind mirroring `math_fast::FastMathOp`.
+type FastMathOp = #fastExp | #fastSin | #fastCos | #fastLn | #fastSqrt;
+
+/// Scans region [body] iteratively for `f64` constants, direct callees, and control structure.
+///
+/// Mirrors `crates/zed-codegen/src/math_fast_match.rs::scan_func_shape_with_self`.
+scan_func_shape_with_self(
+    zir: ZirModule,
+    body: RegionId,
+    self_fid: #none | #some(FuncId),
+) -> FuncScan = ms.scan_func_shape_with_self(zir, body, self_fid);
+
+/// Scans region [body] without distinguishing self-calls (mirrors `scan_func_shape`).
+scan_func_shape(zir: ZirModule, body: RegionId) -> FuncScan = ms.scan_func_shape(zir, body);
+
+/// Maps a canonical ZIR [IntrinsicId] to its scalar [FastMathOp], or `#none` when not a fast-math op.
+classify_intrinsic_id(id: IntrinsicId) -> FastMathOp | #none = match id {
+    #mathSqrt -> #fastSqrt,
+    _ -> #none,
+};
+
+/// Returns `true` iff guard-only region [rid] yields a single `+Inf` ([want_inf]) or `NaN` (`!want_inf`).
+local region_returns_special(
+    zir: ZirModule,
+    scan: FuncScan,
+    rid: RegionId,
+    want_inf: bool,
+) -> bool = !ms.region_has_non_guard_prim(zir, scan, rid)
+    && match zir.regions[rid] {
+        #outOfBounds -> false,
+        r -> r.results.len == 1 && ms.val_is_special_f64(zir, scan, r.results[0], want_inf),
+    };
+
+/// Returns `true` iff [v] is `#ne(x, x)` on raw [body] param 0.
+local is_self_ne(zir: ZirModule, body: RegionId, scan: FuncScan, v: ValueId) -> bool = match val_prim2(
+    zir,
+    scan,
+    v,
+) {
+    #some((#ne, a, b)) -> ms.value_is_raw_param(zir, body, scan, a)
+        && ms.value_is_raw_param(zir, body, scan, b),
+    _ -> false,
+};
+
+/// Returns `true` iff [sel] checks `x != x` directly or inside up to two `#or` nodes (`x != x || ...`).
+local sel_is_nan_guard(zir: ZirModule, body: RegionId, scan: FuncScan, sel: ValueId) -> bool = is_self_ne(
+    zir,
+    body,
+    scan,
+    sel,
+)
+    || match val_prim2(zir, scan, sel) {
+        #some((#or, a, b)) -> is_self_ne(zir, body, scan, a)
+            || is_self_ne(zir, body, scan, b)
+            || match val_prim2(zir, scan, a) {
+                #some((#or, c, d)) -> is_self_ne(zir, body, scan, c) || is_self_ne(zir, body, scan, d),
+                _ -> false,
+            },
+        _ -> false,
+    };
+
+/// Returns `(sel, b0, b1)` for the sole `#gamma` node directly producing the unconsumed result of [rid].
+local region_tail_gamma(zir: ZirModule, rid: RegionId) -> #none
+    | #some((ValueId, RegionId, RegionId)) = match zir.regions[rid] {
+    #outOfBounds -> #none,
+    reg -> if reg.results.len != 1 || ms.used_in_region_body(zir, reg.nodes, reg.results[0]) { #none } else {
+        match zir.values[reg.results[0]] {
+            #outOfBounds -> #none,
+            vd -> match vd.origin {
+                #nodeOutput(gnid, 0) -> match zir.nodes[gnid] {
+                    #outOfBounds -> #none,
+                    gnd -> match gnd.kind {
+                        #gamma(brs) -> match (zir_node_inputs(zir, gnid), zir_region_pool_slice(zir, brs)) {
+                            (#some(ins), #some(bs)) -> if ins.len >= 1 && bs.len == 2 {
+                                #some((ins[0], bs[0], bs[1]))
+                            } else { #none },
+                            _ -> #none,
+                        },
+                        _ -> #none,
+                    },
+                },
+                _ -> #none,
+            },
+        }
+    },
+};
+
+/// Checks whether [sel] compares raw [body] param 0 against [target_bits] (`#eqZero`, `#gtConst`,
+/// `#ltConst`).
+local sel_cmp_param_const(
+    zir: ZirModule,
+    body: RegionId,
+    scan: FuncScan,
+    sel: ValueId,
+    target_bits: int,
+    mode: #eqZero | #gtConst | #ltConst,
+) -> #none | #some(bool) = match val_prim2(zir, scan, sel) {
+    #none -> #none,
+    #some((op, a, b)) -> {
+        p_a = ms.value_is_raw_param(zir, body, scan, a);
+        p_b = ms.value_is_raw_param(zir, body, scan, b);
+        c_a = ms.resolve_const_f64_traced(zir, scan, a);
+        c_b = ms.resolve_const_f64_traced(zir, scan, b);
+        match mode {
+            #eqZero -> if op is #eq | #ne
+                && (p_a && match c_b { #some(bits) -> ms.is_zero_bits(bits), _ -> false }
+                    || p_b && match c_a { #some(bits) -> ms.is_zero_bits(bits), _ -> false }) {
+                #some(op is #eq)
+            } else { #none },
+            #gtConst -> if op is #gt && p_a && c_b == #some(target_bits)
+                || op is #lt && p_b && c_a == #some(target_bits) { #some(true) } else { #none },
+            #ltConst -> if op is #lt && p_a && c_b == #some(target_bits)
+                || op is #gt && p_b && c_a == #some(target_bits) { #some(true) } else { #none },
+        }
+    },
+};
+
+/// Returns `true` iff [vid] computes Cody-Waite quadrant index `n = y * (2/pi) + m - m`.
+local is_cw_quadrant_n(zir: ZirModule, scan: FuncScan, vid: ValueId) -> bool {
+    (magic, inv_hp) = (fb(MF[#cwMagic]), fb(MF[#cwInvHalfPi]));
+    match val_prim2(zir, scan, vid) {
+        #some((#sub, s_a, s_b)) -> ms.resolve_const_f64_traced(zir, scan, s_b) == #some(magic)
+            && match val_prim2(zir, scan, s_a) {
+                #some((#add, a_0, a_1)) -> {
+                    other = if ms.resolve_const_f64_traced(zir, scan, a_1)
+                        == #some(magic) then a_0 else if ms.resolve_const_f64_traced(zir, scan, a_0)
+                        == #some(magic) then a_1 else -1;
+                    other >= 0
+                        && match val_prim2(zir, scan, other) {
+                            #some((#mul, m_0, m_1)) -> ms.resolve_const_f64_traced(zir, scan, m_0)
+                                == #some(inv_hp)
+                                || ms.resolve_const_f64_traced(zir, scan, m_1) == #some(inv_hp),
+                            _ -> false,
+                        }
+                },
+                _ -> false,
+            },
+        _ -> false,
+    }
+}
+
+/// Classifies the `x == 0.0` guard of a 1-arg PE `alg_trig_cw` clone (`x` -> `#fastSin`, `1.0` ->
+/// `#fastCos`).
+local cw_zero_guard_op(zir: ZirModule, body: RegionId, scan: FuncScan) -> FastMathOp
+    | #none = match region_tail_gamma(zir, body) {
+    #none -> #none,
+    #some((s0, e0, t0)) -> {
+        z_opt: #none | #some(RegionId) = match sel_cmp_param_const(zir, body, scan, s0, 0, #eqZero) {
+            #some(is_eq) -> #some(if is_eq then t0 else e0),
+            #none -> if sel_is_nan_guard(zir, body, scan, s0)
+                && !ms.region_has_non_guard_prim(zir, scan, e0)
+                && region_returns_special(zir, scan, t0, false) {
+                match region_tail_gamma(zir, e0) {
+                    #some((s1, e1, t1)) -> match sel_cmp_param_const(zir, body, scan, s1, 0, #eqZero) {
+                        #some(is_eq) -> #some(if is_eq then t1 else e1),
+                        #none -> #none,
+                    },
+                    #none -> #none,
+                }
+            } else { #none },
+        };
+        match z_opt {
+            #none -> #none,
+            #some(zbr) -> if ms.region_has_non_guard_prim(zir, scan, zbr) { #none } else {
+                match zir.regions[zbr] {
+                    #outOfBounds -> #none,
+                    zr -> if zr.results.len != 1 { #none } else if ms.value_is_raw_param(
+                        zir,
+                        body,
+                        scan,
+                        zr.results[0],
+                    ) { #fastSin } else if ms.resolve_const_f64_traced(zir, scan, zr.results[0])
+                        == #some(fb(MF[#one])) { #fastCos } else { #none },
+                }
+            },
+        }
+    },
+};
+
+/// Classifies the folded `n + q_off` quadrant offset in a 1-arg PE `alg_trig_cw` clone.
+local cw_quadrant_offset_op(zir: ZirModule, scan: FuncScan) -> FastMathOp | #none {
+    (z_b, o_b, q_b) = (fb(MF[#zero]), fb(MF[#one]), fb(MF[#quarter]));
+    st = loop i {
+        initial .saw0 = false;
+        initial .saw1 = false;
+        initial .saw_q = false;
+        initial .bad = false;
+        while i < scan.nodes.len && !bad;
+        nid = scan.nodes[i];
+        (saw0', saw1', saw_q', bad') = match zir.nodes[nid] {
+            #outOfBounds -> (saw0, saw1, saw_q, bad),
+            nd -> match (nd.kind, zir_node_inputs(zir, nid)) {
+                (#prim(#add), #some(ins)) -> if ins.len == 2 {
+                    other = if is_cw_quadrant_n(zir, scan, ins[0]) then ins[1] else if is_cw_quadrant_n(
+                        zir,
+                        scan,
+                        ins[1],
+                    ) then ins[0] else -1;
+                    if other < 0 { (saw0, saw1, saw_q, bad) } else {
+                        match ms.resolve_const_f64_traced(zir, scan, other) {
+                            #some(b) -> if b == z_b { (true, saw1, saw_q, bad) } else if b == o_b {
+                                (saw0, true, saw_q, bad)
+                            } else { (saw0, saw1, saw_q, true) },
+                            #none -> (saw0, saw1, saw_q, true),
+                        }
+                    }
+                } else { (saw0, saw1, saw_q, bad) },
+                (#prim(#mul), #some(ins)) -> if ins.len == 2
+                    && (is_cw_quadrant_n(zir, scan, ins[0])
+                        && ms.resolve_const_f64_traced(zir, scan, ins[1]) == #some(q_b)
+                        || is_cw_quadrant_n(zir, scan, ins[1])
+                            && ms.resolve_const_f64_traced(zir, scan, ins[0]) == #some(q_b)) {
+                    (saw0, saw1, true, bad)
+                } else { (saw0, saw1, saw_q, bad) },
+                _ -> (saw0, saw1, saw_q, bad),
+            },
+        };
+    };
+    if st.bad { #none } else if st.saw0 && !st.saw1 { #fastSin } else if st.saw1 && !st.saw0 {
+        #fastCos
+    } else if !st.saw0 && !st.saw1 && st.saw_q { #fastSin } else { #none }
+}
+
+/// Classifies a 1-arg PE-specialized `alg_trig_cw` clone using precomputed [scan].
+local classify_pe_trig_cw_clone_scan(zir: ZirModule, body: RegionId, scan: FuncScan) -> FastMathOp | #none {
+    cw_req = fbs([MF[#cwHalfPiHi], MF[#cwHalfPiMid], MF[#cwHalfPiLo]]);
+    if scan.has_extra_ctrl
+        || scan.has_theta
+        || scan.self_calls != 0
+        || ms.region_has_non_guard_prim(zir, scan, body)
+        || !has_all_bits(scan, cw_req)
+        || !ms.all_consts_allowed(scan, ms.cw_clone_allowed_bits()) { #none } else {
+        (s1, s2) = (cw_zero_guard_op(zir, body, scan), cw_quadrant_offset_op(zir, scan));
+        if s1 != #none && s1 == s2 then s1 else #none
+    }
+}
+
+/// Classifies callee [fid] as a 1-arg PE-specialized `alg_trig_cw` clone (`#fastSin` or `#fastCos`).
+local classify_pe_trig_cw_clone(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = match zir.funcs[fid] {
+    #outOfBounds -> #none,
+    fdef -> match zir.regions[fdef.body] {
+        #outOfBounds -> #none,
+        reg -> if reg.params.len != 1
+            || reg.results.len != 1
+            || !ms.edge_is_float(zir, reg.params[0], true)
+            || !ms.edge_is_float(zir, reg.results[0], true)
+            || !(zir_intrinsic_of(zir, fid) is #none) { #none } else {
+            classify_pe_trig_cw_clone_scan(
+                zir,
+                fdef.body,
+                ms.scan_func_shape_with_self(zir, fdef.body, #some(fid)),
+            )
+        },
+    },
+};
+
+/// Returns `true` iff [body] has a clean outer domain guard chain (`[NaN->x] -> [x cmp target -> special]`).
+local domain_guard_chain_ok(
+    zir: ZirModule,
+    body: RegionId,
+    scan: FuncScan,
+    target_bits: int,
+    mode: #gtConst | #ltConst,
+    want_inf: bool,
+) -> bool {
+    body_has_gamma = match zir.regions[body] {
+        #outOfBounds -> true,
+        reg -> loop i {
+            initial .hit = false;
+            while i < reg.nodes.len && !hit;
+            hit' = match zir.nodes[reg.nodes[i]] { #outOfBounds -> false, nd -> nd.kind is #gamma(_) };
+        }.hit,
+    };
+    if !body_has_gamma { scan.has_theta } else {
+        match region_tail_gamma(zir, body) {
+            #none -> false,
+            #some((s0, e0, t0)) -> match sel_cmp_param_const(zir, body, scan, s0, target_bits, mode) {
+                #some(_) -> region_returns_special(zir, scan, t0, want_inf),
+                #none -> sel_is_nan_guard(zir, body, scan, s0)
+                    && !ms.region_has_non_guard_prim(zir, scan, t0)
+                    && !ms.region_has_non_guard_prim(zir, scan, e0)
+                    && match zir.regions[t0] {
+                        #outOfBounds -> false,
+                        tr -> tr.results.len == 1 && ms.value_is_raw_param(zir, body, scan, tr.results[0]),
+                    }
+                    && match region_tail_gamma(zir, e0) {
+                        #some((s1, _, t1)) -> sel_cmp_param_const(
+                            zir,
+                            body,
+                            scan,
+                            s1,
+                            target_bits,
+                            mode,
+                        ) is #some(_)
+                            && region_returns_special(zir, scan, t1, want_inf),
+                        #none -> false,
+                    },
+            },
+        }
+    }
+}
+
+/// Classifies iterative `Theta`-loop or post-PE unfolded prelude `exp` and `log` bodies.
+local classify_theta_or_unfolded_exp_ln(zir: ZirModule, body: RegionId, scan: FuncScan) -> FastMathOp
+    | #none {
+    if scan.has_extra_ctrl || ms.region_has_non_guard_prim(zir, scan, body) { #none } else {
+        exp_req = fbs([MF[#expOverflow], MF[#expUnderflow], MF[#expScale], MF[#halfLn2]]);
+        ln_req = fbs([MF[#lnScale], MF[#sqrt2], MF[#invSqrt2], MF[#ln2]]);
+        if has_all_bits(scan, exp_req)
+            && ms.all_consts_allowed(scan, ms.exp_allowed_bits())
+            && (scan.has_theta
+                || ms.any_callee_has_all(zir, scan.unique_callees, fbs([MF[#expScale], MF[#halfLn2]])))
+            && domain_guard_chain_ok(zir, body, scan, fb(MF[#expOverflow]), #gtConst, true) {
+            #fastExp
+        } else if scan.consts.contains(fb(MF[#zero]))
+            && has_all_bits(scan, ln_req)
+            && ms.all_consts_allowed(scan, ms.ln_allowed_bits())
+            && (scan.has_theta || ms.any_callee_has_all(zir, scan.unique_callees, ln_req))
+            && domain_guard_chain_ok(zir, body, scan, fb(MF[#zero]), #ltConst, false) { #fastLn } else {
+            #none
+        }
+    }
+}
+
+/// Classifies a verified transparent guard-only wrapper function into a [FastMathOp].
+local classify_transparent_wrapper(zir: ZirModule, scan: FuncScan) -> FastMathOp | #none {
+    gf = ms.guard_float_bits();
+    cs = scan.unique_callees;
+    (z, o) = (fb(MF[#zero]), fb(MF[#one]));
+    (e_hi, e_lo) = (fb(MF[#expOverflow]), fb(MF[#expUnderflow]));
+    cw_req = fbs([MF[#cwHalfPiHi], MF[#cwHalfPiMid], MF[#cwHalfPiLo]]);
+    ln_req = fbs([MF[#lnScale], MF[#sqrt2], MF[#invSqrt2], MF[#ln2]]);
+    sq_req = fbs([MF[#lnScale], MF[#invLnScale], MF[#sqrtScale], MF[#invSqrtScale]]);
+    if has_all_bits(scan, [e_hi, e_lo])
+        && ms.all_consts_allowed(scan, gf.push(e_hi).push(e_lo))
+        && ms.any_callee_has_all(zir, cs, fbs([MF[#expScale], MF[#halfLn2]])) {
+        #fastExp
+    } else if !scan.has_gamma && ms.any_callee_has_all(zir, cs, cw_req) {
+        if scan.consts.contains(z) && ms.all_consts_allowed(scan, [z]) {
+            #fastSin
+        } else if scan.consts.contains(o) && ms.all_consts_allowed(scan, [o]) {
+            #fastCos
+        } else if scan.consts.len == 0 && cs.len == 1 { classify_pe_trig_cw_clone(zir, cs[0]) } else { #none }
+    } else if scan.consts.contains(z)
+        && ms.all_consts_allowed(scan, gf)
+        && ms.any_callee_has_all(zir, cs, ln_req) { #fastLn } else if has_all_bits(scan, [z, o])
+        && ms.all_consts_allowed(scan, gf)
+        && ms.any_callee_has_all(zir, cs, sq_req) { #fastSqrt } else { #none }
+}
+
+/// Classifies recursive trig wrappers (`sin`/`cos`) and fully inlined `sqrt` functions.
+local classify_non_wrapper_math(zir: ZirModule, scan: FuncScan) -> FastMathOp | #none {
+    gf = ms.guard_float_bits();
+    trig_allowed = gf.concat(fbs([MF[#negOne], MF[#halfPi], MF[#pi], MF[#quarterPi], MF[#tau]]));
+    if has_all_bits(scan, fbs([MF[#halfPi], MF[#pi], MF[#quarterPi]]))
+        && ms.all_consts_allowed(scan, trig_allowed)
+        && scan.self_calls > 0
+        && ms.any_callee_has_all(zir, scan.unique_callees, [fb(MF[#tau])]) {
+        match scan.self_calls { 1 -> #fastCos, 2 -> #fastSin, _ -> #none }
+    } else {
+        sqrt_req = fbs([MF[#lnScale], MF[#invLnScale], MF[#sqrtScale], MF[#invSqrtScale]]);
+        if scan.total_callees == 0
+            && scan.self_calls == 0
+            && has_all_bits(scan, [fb(MF[#zero]), fb(MF[#one])].concat(sqrt_req))
+            && ms.all_consts_allowed(scan, gf.concat(sqrt_req)) { #fastSqrt } else { #none }
+    }
+}
+
+/// Structurally recognizes prelude `exp`, `sin`, `cos`, `log` (`ln`), and `sqrt` in [zir].
+///
+/// Mirrors `crates/zed-codegen/src/math_fast_match.rs::classify_prelude_math_func`.
+classify_prelude_math_func(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = match zir.funcs[fid] {
+    #outOfBounds -> #none,
+    fdef -> match zir.regions[fdef.body] {
+        #outOfBounds -> #none,
+        reg -> if reg.params.len != 1
+            || reg.results.len != 1
+            || !ms.edge_is_float(zir, reg.params[0], true)
+            || !ms.edge_is_float(zir, reg.results[0], true) { #none } else {
+            match zir_intrinsic_of(zir, fid) {
+                #some(id) -> classify_intrinsic_id(id),
+                #none -> {
+                    scan = ms.scan_func_shape_with_self(zir, fdef.body, #some(fid));
+                    if scan.has_extra_ctrl { #none } else {
+                        guard_op = if !scan.has_non_guard_prim && !scan.has_theta {
+                            is_transparent = scan.total_callees == 1
+                                && scan.self_calls == 0
+                                && match scan.single_call {
+                                    #some(nid) -> ms.call_arg0_is_raw_param(zir, fdef.body, scan, nid)
+                                        && ms.call_returns_directly(zir, fdef.body, scan, nid),
+                                    #none -> false,
+                                };
+                            tw = if is_transparent then classify_transparent_wrapper(zir, scan) else #none;
+                            if tw != #none then tw else classify_non_wrapper_math(zir, scan)
+                        } else { #none };
+                        if guard_op != #none { guard_op } else {
+                            cw = classify_pe_trig_cw_clone_scan(zir, fdef.body, scan);
+                            if cw != #none then cw else classify_theta_or_unfolded_exp_ln(
+                                zir,
+                                fdef.body,
+                                scan,
+                            )
+                        }
+                    }
+                },
+            }
+        },
+    },
+};
+
+/// Recognizes an inlined 2-arg helper call: `alg_trig_cw(x, 0.0|1.0)`, `alg_ln_r(x, 0.0|0)`, or
+/// `alg_exp_r(x, 0)` (recursive or iterative `Theta` loop).
+///
+/// Mirrors `crates/zed-codegen/src/math_fast_match.rs::classify_prelude_trig_cw_call`.
+classify_prelude_trig_cw_call(zir: ZirModule, fid: FuncId, selector_vid: ValueId) -> FastMathOp
+    | #none = match zir.funcs[fid] {
+    #outOfBounds -> #none,
+    fdef -> match zir.regions[fdef.body] {
+        #outOfBounds -> #none,
+        reg -> if reg.params.len != 2
+            || reg.results.len != 1
+            || !ms.edge_is_float(zir, reg.params[0], false)
+            || !ms.edge_is_float(zir, reg.results[0], false)
+            || !(zir_intrinsic_of(zir, fid) is #none) { #none } else if ms.edge_is_float(
+            zir,
+            reg.params[1],
+            false,
+        ) {
+            match ms.resolve_const_val(zir, selector_vid) {
+                #some(#f64(cf)) -> {
+                    scan = ms.scan_func_shape_with_self(zir, fdef.body, #some(fid));
+                    if scan.has_extra_ctrl { #none } else if has_all_bits(
+                        scan,
+                        fbs([MF[#cwHalfPiHi], MF[#cwHalfPiMid], MF[#cwHalfPiLo]]),
+                    ) {
+                        if cf.bits == fb(MF[#zero]) then #fastSin else if cf.bits
+                            == fb(MF[#one]) then #fastCos else #none
+                    } else if cf.bits == fb(MF[#zero])
+                        && (scan.self_calls > 0 || scan.has_theta)
+                        && has_all_bits(
+                            scan,
+                            fbs([MF[#lnScale], MF[#twentyFour], MF[#sqrt2], MF[#invSqrt2], MF[#ln2]]),
+                        ) { #fastLn } else { #none }
+                },
+                _ -> #none,
+            }
+        } else if ms.edge_is_int(zir, reg.params[1]) {
+            match ms.resolve_const_val(zir, selector_vid) {
+                #some(#int(0)) -> {
+                    scan = ms.scan_func_shape_with_self(zir, fdef.body, #some(fid));
+                    exp_ln2_ok = has_all_bits(scan, fbs([MF[#expLn2Hi], MF[#expLn2Lo]]))
+                        || scan.consts.contains(fb(MF[#ln2]));
+                    if scan.has_extra_ctrl || !(scan.self_calls > 0 || scan.has_theta) {
+                        #none
+                    } else if has_all_bits(scan, fbs([MF[#halfLn2], MF[#expScale]]))
+                        && exp_ln2_ok
+                        && ms.all_consts_allowed(scan, ms.exp_allowed_bits()) {
+                        #fastExp
+                    } else if has_all_bits(scan, fbs([MF[#lnScale], MF[#sqrt2], MF[#invSqrt2], MF[#ln2]]))
+                        && ms.all_consts_allowed(scan, ms.ln_allowed_bits()) { #fastLn } else { #none }
+                },
+                _ -> #none,
+            }
+        } else { #none },
+    },
+};

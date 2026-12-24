@@ -1,0 +1,370 @@
+//! Single-failure pure C-ABI binary primitive shims (`perf/rt-archive-tiny-elf-prune`).
+//!
+//! When ZIR static types guarantee at most one operand can carry a user failure atom, `merge_failure_words`
+//! (and its `pmap`/`pset`/`word_cmp` closure, ~25.6 KB) is unreachable. Routing those call sites here lets
+//! `ld.lld --gc-sections` drop the collection/comparison subsystem entirely for scalar, bitwise, float,
+//! boolean, and pure string programs.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_arith_pure.rs
+
+import codegen.rt_arith.{int_to_word_sim, rat_to_word_sim};
+import codegen.rt_atoms.{user_atom_id_of};
+import codegen.rt_bigint.{try_fast_int_addsub, try_fast_int_cmp, try_fast_int_divmod, try_fast_int_mul};
+import codegen.rt_cmp.{is_rope, word_bool_rt, word_to_int_sim, word_to_rat_sim};
+import codegen.s2_core.abi.{AtomTable, builtin_type_mismatch, f32_op_flag};
+import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
+import num.float.{f64_from_bits, f64_to_bits};
+import num.int.{DEFAULT_POW_MAX_BITS, Int, int_cmp, int_from_zed, int_is_negative, int_is_zero, int_to_zed};
+import num.int.convert.{int_pow_checked, int_to_u64};
+import num.rat.{rat_abs, rat_neg};
+import rt.word.{Word, word_as_bool, word_as_f64_bits, word_atom, word_int, word_is_scalar, word_raw_eq};
+import rt.word_atoms.{tag_f64};
+
+/// Map from compact binary opcode ID to semantic operation atom for pure primitive shims.
+local PURE_OP_KIND = {
+    1 -> #add,
+    2 -> #sub,
+    3 -> #mul,
+    4 -> #div,
+    5 -> #mod,
+    8 -> #pow,
+    9 -> #eq,
+    10 -> #ne,
+    11 -> #lt,
+    12 -> #le,
+    13 -> #gt,
+    14 -> #ge,
+    15 -> #and,
+    16 -> #or,
+    18 -> #xor,
+    19 -> #bitAnd,
+    20 -> #bitOr,
+    21 -> #bitXor,
+    23 -> #shl,
+    24 -> #shr,
+};
+
+/// 16-bit opcode mask used to clear `F32_OP_FLAG`.
+local PURE_OP_MASK_16 = 65535;
+
+/// Clears the `F32_OP_FLAG` bit from compact opcode [op].
+local strip_f32_flag(op: int) -> int = bitAnd(op, bitXor(f32_op_flag(), PURE_OP_MASK_16));
+
+/// Constructs a canonical `f64` `Word` from floating-point value [v].
+local word_f64_pure(v: f64) -> Word = Word(tag: tag_f64(), payload: f64_to_bits(v));
+
+/// Propagates the first user failure atom across `(a, b)`, retaining it on [h].
+///
+/// Mirrors `propagate_single_failure`: valid when ZIR proves at most one operand can fail.
+///
+/// ## Params
+/// - [h]: Simulated runtime `SimHeap`.
+/// - [a]: Left operand `Word`.
+/// - [b]: Right operand `Word`.
+///
+/// ## Returns
+/// `#some((updated_heap, failure_atom))` if either operand is a user failure atom, else `#none`.
+local propagate_single_failure(h: SimHeap, a: Word, b: Word) -> #none | #some((SimHeap, Word)) {
+    match user_atom_id_of(h, a) {
+        #some(_) -> #some((sim_inc_rc(h, a), a)),
+        #none -> match user_atom_id_of(h, b) { #some(_) -> #some((sim_inc_rc(h, b), b)), #none -> #none },
+    }
+}
+
+/// Extracts UTF-8 rope text from a live `#rope` slot in [h], or `""` if not a rope.
+local rope_text_of(h: SimHeap, w: Word) -> Utf8String {
+    match sim_get_slot(h, w) { #some(s) -> match s.obj { #rope(t) -> t, _ -> "" }, #none -> "" }
+}
+
+/// Evaluates `Bool` logical `And` (`15`), `Or` (`16`), or `Xor` (`18`).
+///
+/// ## Params
+/// - [op]: Compact opcode (`15`, `16`, or `18`).
+/// - [at]: Active `AtomTable`.
+/// - [a]: Left operand `Word`.
+/// - [b]: Right operand `Word`.
+///
+/// ## Returns
+/// Boolean result `Word` or `word_atom(at.type_mismatch)`.
+eval_bool_bin_core(op: int, at: AtomTable, a: Word, b: Word) -> Word {
+    match word_as_bool(a) {
+        #none -> word_atom(at.type_mismatch),
+        x -> match word_as_bool(b) {
+            #none -> word_atom(at.type_mismatch),
+            y -> match PURE_OP_KIND[strip_f32_flag(op)] {
+                #and -> word_bool_rt(x && y),
+                #or -> word_bool_rt(x || y),
+                #xor -> word_bool_rt(x != y),
+                _ -> word_atom(at.type_mismatch),
+            },
+        },
+    }
+}
+
+/// Evaluates exact `Int` left shift (`x << y`) with negative-shift and `DEFAULT_POW_MAX_BITS` guards.
+local eval_int_shl_big(h: SimHeap, at: AtomTable, x: Int, y: Int) -> (SimHeap, Word) {
+    if int_is_negative(y) { (h, word_atom(at.invalid)) } else if int_is_zero(x) { (h, word_int(0)) } else {
+        match int_to_u64(y) {
+            #none -> (h, word_atom(at.int_overflow)),
+            sh -> if sh < 0 || sh > DEFAULT_POW_MAX_BITS { (h, word_atom(at.int_overflow)) } else {
+                int_to_word_sim(h, int_from_zed(shl(int_to_zed(x), sh)))
+            },
+        }
+    }
+}
+
+/// Evaluates exact `Int` arithmetic right shift (`x >> y`) with negative-shift and sign-fill guards.
+local eval_int_shr_big(h: SimHeap, at: AtomTable, x: Int, y: Int) -> (SimHeap, Word) {
+    if int_is_negative(y) { (h, word_atom(at.invalid)) } else {
+        match int_to_u64(y) {
+            #none -> (h, word_int(if int_is_negative(x) then -1 else 0)),
+            sh -> if sh < 0 { (h, word_atom(at.invalid)) } else {
+                int_to_word_sim(h, int_from_zed(shr(int_to_zed(x), sh)))
+            },
+        }
+    }
+}
+
+/// Evaluates `Int` bitwise (`19..=21`) and shift (`23`, `24`) ops with exact `BigInt` semantics.
+///
+/// ## Params
+/// - [h]: Simulated runtime `SimHeap`.
+/// - [op]: Compact opcode (`19..=21`, `23`, `24`).
+/// - [at]: Active `AtomTable`.
+/// - [a]: Left operand `Word`.
+/// - [b]: Right operand `Word`.
+///
+/// ## Returns
+/// Pair `(updated_heap, result_or_error_word)`.
+eval_int_bit_core(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match word_to_int_sim(h, a) {
+        #none -> (h, word_atom(at.type_mismatch)),
+        #some(x) -> match word_to_int_sim(h, b) {
+            #none -> (h, word_atom(at.type_mismatch)),
+            #some(y) -> match PURE_OP_KIND[strip_f32_flag(op)] {
+                #bitAnd -> int_to_word_sim(h, int_from_zed(bitAnd(int_to_zed(x), int_to_zed(y)))),
+                #bitOr -> int_to_word_sim(h, int_from_zed(bitOr(int_to_zed(x), int_to_zed(y)))),
+                #bitXor -> int_to_word_sim(h, int_from_zed(bitXor(int_to_zed(x), int_to_zed(y)))),
+                #shl -> eval_int_shl_big(h, at, x, y),
+                #shr -> eval_int_shr_big(h, at, x, y),
+                _ -> (h, word_atom(at.type_mismatch)),
+            },
+        },
+    }
+}
+
+/// Evaluates `Int` exponentiation (`op == 8`) bounded by `DEFAULT_POW_MAX_BITS`.
+///
+/// ## Params
+/// - [h]: Simulated runtime `SimHeap`.
+/// - [at]: Active `AtomTable`.
+/// - [a]: Base `Word`.
+/// - [b]: Exponent `Word`.
+///
+/// ## Returns
+/// Pair `(updated_heap, result_or_error_word)`.
+eval_int_pow_core(h: SimHeap, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match word_to_int_sim(h, a) {
+        #none -> (h, word_atom(at.type_mismatch)),
+        #some(x) -> match word_to_int_sim(h, b) {
+            #none -> (h, word_atom(at.type_mismatch)),
+            #some(y) -> match int_pow_checked(x, y, DEFAULT_POW_MAX_BITS) {
+                #negativeExponent -> (h, word_atom(at.invalid)),
+                (#divByZero
+                | #nonPositiveModulus
+                | #negativeRoot
+                | #nonPositiveDegree
+                | #exponentOverflow(_)
+                | #modulusOverflow(_)
+                | #invalidFloat) -> (h, word_atom(at.int_overflow)),
+                v -> int_to_word_sim(h, v),
+            },
+        },
+    }
+}
+
+/// Pure string concatenation (`++`) without `merge_failure_words`.
+zed_jit_prim_str_concat_pure(h: SimHeap, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> if is_rope(h, a) && is_rope(h, b) {
+            sim_alloc(h, #rope(rope_text_of(h, a) ++ rope_text_of(h, b)))
+        } else { (h, word_atom(at.type_mismatch)) },
+    }
+}
+
+/// Pure `Int` add (`1`) / sub (`2`) without `merge_failure_words`.
+zed_jit_prim_int_addsub_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match try_fast_int_addsub(h, strip_f32_flag(op), at, a, b) {
+            #some(res) -> res,
+            #none -> (h, word_atom(at.type_mismatch)),
+        },
+    }
+}
+
+/// Pure `Int` multiply (`3`) without `merge_failure_words`.
+zed_jit_prim_int_mul_pure(h: SimHeap, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match try_fast_int_mul(h, at, a, b) {
+            #some(res) -> res,
+            #none -> (h, word_atom(at.type_mismatch)),
+        },
+    }
+}
+
+/// Pure `Int` div (`4`) / mod (`5`) without `merge_failure_words`.
+zed_jit_prim_int_divmod_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match try_fast_int_divmod(h, strip_f32_flag(op), at, a, b) {
+            #some(res) -> res,
+            #none -> (h, word_atom(at.type_mismatch)),
+        },
+    }
+}
+
+/// Pure `Int` bitwise/shift (`19..=21`, `23..=24`) without `merge_failure_words`.
+zed_jit_prim_int_bit_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> eval_int_bit_core(h, op, at, a, b),
+    }
+}
+
+/// Pure `Int` exponentiation (`8`) without `merge_failure_words`.
+zed_jit_prim_int_pow_pure(h: SimHeap, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) { #some(fail) -> fail, #none -> eval_int_pow_core(h, at, a, b) }
+}
+
+/// Pure `Int` ordering (`11..=14`) without `merge_failure_words`.
+zed_jit_prim_int_ord_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match try_fast_int_cmp(h, a, b) {
+            #none -> (h, word_atom(at.type_mismatch)),
+            #some(ord) -> match PURE_OP_KIND[strip_f32_flag(op)] {
+                #lt -> (h, word_bool_rt(ord == #lt)),
+                #le -> (h, word_bool_rt(ord == #lt || ord == #eq)),
+                #gt -> (h, word_bool_rt(ord == #gt)),
+                #ge -> (h, word_bool_rt(ord == #gt || ord == #eq)),
+                _ -> (h, word_atom(at.type_mismatch)),
+            },
+        },
+    }
+}
+
+/// Pure `f64`/`f32` arithmetic (`1..=4`) without `merge_failure_words`.
+zed_jit_prim_f64_bin_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match word_as_f64_bits(a) {
+            #none -> (h, word_atom(at.type_mismatch)),
+            abits -> match word_as_f64_bits(b) {
+                #none -> (h, word_atom(at.type_mismatch)),
+                bbits -> {
+                    x = f64_from_bits(abits);
+                    y = f64_from_bits(bbits);
+                    match PURE_OP_KIND[strip_f32_flag(op)] {
+                        #add -> (h, word_f64_pure(x + y)),
+                        #sub -> (h, word_f64_pure(x - y)),
+                        #mul -> (h, word_f64_pure(x * y)),
+                        #div -> (h, word_f64_pure(x / y)),
+                        _ -> (h, word_atom(at.type_mismatch)),
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Pure `f64`/`f32` ordering (`11..=14`) without `merge_failure_words`.
+zed_jit_prim_f64_ord_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> match word_as_f64_bits(a) {
+            #none -> (h, word_atom(at.type_mismatch)),
+            abits -> match word_as_f64_bits(b) {
+                #none -> (h, word_atom(at.type_mismatch)),
+                bbits -> {
+                    x = f64_from_bits(abits);
+                    y = f64_from_bits(bbits);
+                    match PURE_OP_KIND[strip_f32_flag(op)] {
+                        #lt -> (h, word_bool_rt(x < y)),
+                        #le -> (h, word_bool_rt(x <= y)),
+                        #gt -> (h, word_bool_rt(x > y)),
+                        #ge -> (h, word_bool_rt(x >= y)),
+                        _ -> (h, word_atom(at.type_mismatch)),
+                    }
+                },
+            },
+        },
+    }
+}
+
+/// Pure `Bool` logic (`15`, `16`, `18`) without `merge_failure_words`.
+zed_jit_prim_bool_bin_pure(h: SimHeap, op: int, at: AtomTable, a: Word, b: Word) -> (SimHeap, Word) {
+    match propagate_single_failure(h, a, b) {
+        #some(fail) -> fail,
+        #none -> (h, eval_bool_bin_core(op, at, a, b)),
+    }
+}
+
+/// Pure `Int`/`Bool` surface equality (`9`/`10`) without `word_surface_eq`.
+zed_jit_prim_int_eq_pure(h: SimHeap, op: int, a: Word, b: Word) -> Word {
+    eq = if word_is_scalar(a) && word_is_scalar(b) { word_raw_eq(a, b) } else {
+        match word_to_int_sim(h, a) {
+            #some(xa) -> match word_to_int_sim(h, b) { #some(xb) -> int_cmp(xa, xb) == #eq, #none -> false },
+            #none -> false,
+        }
+    };
+    match PURE_OP_KIND[strip_f32_flag(op)] {
+        #eq -> word_bool_rt(eq),
+        #ne -> word_bool_rt(!eq),
+        _ -> word_atom(builtin_type_mismatch()),
+    }
+}
+
+/// Pure `f64`/`f32` IEEE-754 equality (`9`/`10`) without `word_surface_eq`.
+zed_jit_prim_f64_eq_pure(op: int, a: Word, b: Word) -> Word {
+    eq = if a.tag == tag_f64() && b.tag == tag_f64() {
+        f64_from_bits(a.payload) == f64_from_bits(b.payload)
+    } else { false };
+    match PURE_OP_KIND[strip_f32_flag(op)] {
+        #eq -> word_bool_rt(eq),
+        #ne -> word_bool_rt(!eq),
+        _ -> word_atom(builtin_type_mismatch()),
+    }
+}
+
+/// Pure `Utf8String` equality (`9`/`10`) without `word_surface_eq` / `BigInt` / `Rat` closure.
+zed_jit_prim_str_eq_pure(h: SimHeap, op: int, a: Word, b: Word) -> Word {
+    eq = if word_raw_eq(a, b) { true } else if is_rope(h, a) && is_rope(h, b) {
+        rope_text_of(h, a) == rope_text_of(h, b)
+    } else { false };
+    match PURE_OP_KIND[strip_f32_flag(op)] {
+        #eq -> word_bool_rt(eq),
+        #ne -> word_bool_rt(!eq),
+        _ -> word_atom(builtin_type_mismatch()),
+    }
+}
+
+/// Evaluates unary `Neg` / `Abs` on an already-canonical runtime `Rat` word without invoking `gcd`.
+///
+/// ## Params
+/// - [h]: Simulated runtime `SimHeap`.
+/// - [at]: Active `AtomTable` (retained for 1:1 ABI parity with the Rust shim).
+/// - [a]: Candidate `#rat` `Word`.
+/// - [is_abs]: `true` for absolute value, `false` for arithmetic negation.
+///
+/// ## Returns
+/// `#some((updated_heap, rat_word))` when [a] is a canonical `#rat`, or `#none` otherwise.
+eval_unary_rat(h: SimHeap, at: AtomTable, a: Word, is_abs: bool) -> #none | #some((SimHeap, Word)) {
+    _ = at;
+    match word_to_rat_sim(h, a) {
+        #none -> #none,
+        #some(r) -> #some(rat_to_word_sim(h, if is_abs then rat_abs(r) else rat_neg(r))),
+    }
+}

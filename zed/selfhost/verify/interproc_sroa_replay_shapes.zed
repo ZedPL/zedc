@@ -1,0 +1,310 @@
+//! Aggregate-shape equality, constant-key extraction, and projection-only replay helpers for
+//! `verify.interproc_sroa_replay`.
+//!
+//! Mirrors: crates/zed-verify/src/interproc_sroa_replay.rs
+//!
+//! Separated from `interproc_sroa_replay.zed` to keep both modules cleanly under 500 LOC while preserving 1:1
+//! structural correspondence with Rust `zed-verify`. All map lookups use `.contains(k)` pre-checks so `zedc`
+//! proves totality with zero `@sentinel` fallbacks.
+
+import ds.bitset.{BitSet};
+import intern.interner.{SymId};
+import verify.interproc_sroa_check.{SroaAggShape, SroaMapKey};
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Module-local constant map for bounded return-branch recursion depth and packed `(FuncId, slot)` keys.
+local CONSTS = { #maxReturnBranchDepth -> 16, #slotStride -> 65536 };
+
+/// Packs `(fid, slot)` into a unique integer map key.
+pack_slot_key(fid: FuncId, slot: int) -> int = fid * CONSTS[#slotStride] + slot;
+
+/// Map from packed `(FuncId, slot)` keys to certified `SroaAggShape`.
+type ShapeMap = Map(int, SroaAggShape);
+
+/// Single use site of a `ValueId` in a `ZirModule`.
+type ValUse = #nodeInput(NodeId, int) | #regionResult;
+
+/// Direct call site `(caller, call_node)` targeting a callee function.
+struct CallSite { caller: FuncId, call_node: NodeId }
+
+/// Precomputed `O(V + E)` structural use/call/isolation index for a `ZirModule`.
+struct ModuleIndex { val_uses: Map(int, [ValUse]), calls_to: Map(int, [CallSite]), isolated: BitSet }
+
+/// Fail-closed structural replay error taxonomy matching `InterprocSroaCertError`.
+type ReplayError = #isolationViolation(FuncId, Utf8String)
+    | #invalidEntry(FuncId, Utf8String)
+    | #arityMismatch(FuncId, int, int, Utf8String)
+    | #leakedAggregateHandle(FuncId, Utf8String)
+    | #callSiteMismatch(FuncId, FuncId, Utf8String);
+
+/// Optional [ReplayError] accumulator for short-circuiting replay loops.
+type OptReplayError = #none | #some(ReplayError);
+
+/// Result type returned by replay verification entry points.
+type ReplayResult = #ok | #err(ReplayError);
+
+/// Optional [ShapeMap] passed when forwarded calls may carry scalarized shapes.
+type OptShapeMap = #none | #some(ShapeMap);
+
+/// Total bounded integer lookup returning `-1` when [i] is out of range.
+at_int_or_neg1(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { -1 };
+
+/// Looks up the `NodeKind` of [id] in [m], defaulting to `#returnNode` when out of bounds.
+node_kind_or_ret(m: ZirModule, id: NodeId) -> NodeKind = match m.nodes[id] {
+    #outOfBounds -> #returnNode,
+    n -> n.kind,
+};
+
+/// Unwraps an optional `ValueId` slice into a list, defaulting to `[]`.
+io_or_empty(opt: #none | #some([ValueId])) -> [ValueId] = match opt { #none -> [], #some(x) -> x };
+
+/// Converts an [OptReplayError] accumulator into a [ReplayResult].
+result_of_opt_err(e: OptReplayError) -> ReplayResult = match e { #some(x) -> #err(x), #none -> #ok };
+
+/// Looks up recorded [ValUse] sites for [vid] in [idx], returning `[]` when absent.
+uses_of_value(idx: ModuleIndex, vid: ValueId) -> [ValUse] {
+    empty: [ValUse] = [];
+    // `.contains` proves `idx.val_uses[vid]` total without `@sentinel`.
+    if idx.val_uses.contains(vid) { idx.val_uses[vid] } else { empty }
+}
+
+/// Collects all child region IDs referenced by an `#elseHandle` node.
+local else_child_regions(
+    m: ZirModule,
+    body: RegionId,
+    arms: IdSpan,
+    default_arm: #none | #some(RegionId),
+) -> [RegionId] {
+    r2: [RegionId] = match zir_else_arms(m, arms) {
+        #none -> [body],
+        #some(al) -> loop i {
+            initial .a: [RegionId] = [body];
+            while i < al.len;
+            a*.push(al[i].handler);
+        }.a,
+    };
+    match default_arm { #none -> r2, #some(dr) -> r2.push(dr) }
+}
+
+/// Returns all direct child region IDs owned by structured control-flow node [k].
+child_region_ids(m: ZirModule, k: NodeKind) -> [RegionId] = match k {
+    #theta(b) -> [b],
+    #lambda(b, _, _) -> [b],
+    #gamma(sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #parBool(_, _, sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #parFork(_, _, _, sp) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #dagSchedule(_, sp, _) -> io_or_empty(zir_region_pool_slice(m, sp)),
+    #elseHandle(b, arms, da) -> else_child_regions(m, b, arms, da),
+    _ -> [],
+};
+
+/// Structural equality for constant scalar `SroaMapKey` values.
+local map_key_eq(a: SroaMapKey, b: SroaMapKey) -> bool = match (a, b) {
+    (#intKey(x), #intKey(y)) -> x == y,
+    (#boolKey(x), #boolKey(y)) -> x == y,
+    (#atomKey(x), #atomKey(y)) -> x.raw == y.raw,
+    (#strKey(x), #strKey(y)) -> x == y,
+    _ -> false,
+};
+
+/// Checks whether two `SroaAggShape` values are structurally identical.
+sroa_shape_eq(a: SroaAggShape, b: SroaAggShape) -> bool = match (a, b) {
+    (#tupleShape(x), #tupleShape(y)) -> x == y,
+    (#recordShape(xs), #recordShape(ys)) -> xs.len == ys.len
+        && loop i {
+            initial .ok = true;
+            while i < xs.len && ok;
+            ok' = xs[i].raw == ys[i].raw;
+        }.ok,
+    (#mapShape(xs), #mapShape(ys)) -> xs.len == ys.len
+        && loop i {
+            initial .ok = true;
+            while i < xs.len && ok;
+            ok' = map_key_eq(xs[i], ys[i]);
+        }.ok,
+    _ -> false,
+};
+
+/// Extracts a constant scalar `SroaMapKey` from [vid] in [m], or `#none`.
+extract_const_scalar_key(m: ZirModule, vid: ValueId) -> #none | #some(SroaMapKey) = match m.values[vid] {
+    #outOfBounds -> #none,
+    vd -> match vd.origin {
+        #nodeOutput(nid, _) -> match node_kind_or_ret(m, nid) {
+            #constVal(cid) -> match m.consts[cid] {
+                #int(v) -> #some(#intKey(v)),
+                #bool(b) -> #some(#boolKey(b)),
+                #atom(s) -> #some(#atomKey(s)),
+                #str(s) -> #some(#strKey(s)),
+                _ -> #none,
+            },
+            _ -> #none,
+        },
+        _ -> #none,
+    },
+};
+
+/// Returns `true` iff [kind] with [ins] is a valid scalar projection of [agg] under [shape].
+is_valid_projection(
+    m: ZirModule,
+    kind: NodeKind,
+    ins: [ValueId],
+    agg: ValueId,
+    shape: SroaAggShape,
+) -> bool = match (kind, shape) {
+    (#prim(#recordGet(s)), #recordShape(fs)) -> ins.len == 1 && ins[0] == agg && fs.any(x -> x.raw == s.raw),
+    (#prim(#tupleGet(ix)), #tupleShape(ar)) -> ins.len == 1 && ins[0] == agg && ix >= 0 && ix < ar,
+    (#prim(#mapGet), #mapShape(ks)) -> ins.len == 2
+        && ins[0] == agg
+        && match extract_const_scalar_key(m, ins[1]) {
+            #none -> false,
+            #some(k) -> ks.any(x -> map_key_eq(x, k)),
+        },
+    _ -> false,
+};
+
+/// Verifies every use of [vid] in [m] is either a valid projection or a matching forward call.
+verify_value_only_projected(
+    m: ZirModule,
+    idx: ModuleIndex,
+    ow: FuncId,
+    vid: ValueId,
+    sh: SroaAggShape,
+    fwd: OptShapeMap,
+) -> ReplayResult {
+    uses = uses_of_value(idx, vid);
+    result_of_opt_err(
+        loop i {
+            initial .cur: OptReplayError = #none;
+            while i < uses.len && cur is #none;
+            cur' = match uses[i] {
+                #regionResult -> #some(#leakedAggregateHandle(ow, "region escape")),
+                #nodeInput(nid, ii) -> {
+                    k = node_kind_or_ret(m, nid);
+                    is_fwd = match (fwd, k) {
+                        (#some(pm), #apply(#direct(c))) -> {
+                            pk = pack_slot_key(c, ii);
+                            pm.contains(pk) && sroa_shape_eq(pm[pk], sh)
+                        },
+                        _ -> false,
+                    };
+                    if is_fwd || is_valid_projection(m, k, io_or_empty(zir_node_inputs(m, nid)), vid, sh) {
+                        #none
+                    } else { #some(#leakedAggregateHandle(ow, "non-proj escape")) }
+                },
+            };
+        }.cur,
+    )
+}
+
+/// Extracts the static `SroaAggShape` from a `TupleMake` or `RecordMake` node, or `#none`.
+extract_shape_from_make(m: ZirModule, nid: NodeId) -> #none | #some(SroaAggShape) = match node_kind_or_ret(
+    m,
+    nid,
+) {
+    #prim(#tupleMake) -> match zir_node_inputs(m, nid) {
+        #none -> #none,
+        #some(ins) -> #some(#tupleShape(ins.len)),
+    },
+    #prim(#recordMake) -> match zir_node_inputs(m, nid) {
+        #none -> #none,
+        #some(ins) -> if ins.len mod 2 != 0 { #none } else {
+            st = loop i {
+                initial .syms: [SymId] = [];
+                initial .ok = true;
+                while i * 2 < ins.len && ok;
+                match extract_const_scalar_key(m, at_int_or_neg1(ins, i * 2)) {
+                    #some(#atomKey(sym)) -> {
+                        syms*.push(sym);
+                    },
+                    _ -> {
+                        ok' = false;
+                    },
+                };
+            };
+            if st.ok { #some(#recordShape(st.syms)) } else { #none }
+        },
+    },
+    _ -> #none,
+};
+
+/// Checks that every branch region in [rs] produces a local aggregate matching [e] at result slot [sl].
+local all_branch_regions_match(
+    m: ZirModule,
+    ix: ModuleIndex,
+    rs: [RegionId],
+    sl: int,
+    e: SroaAggShape,
+    d: int,
+) -> bool = rs.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < rs.len && ok;
+        rid = rs[i];
+        ok' = match m.regions[rid] {
+            #outOfBounds -> false,
+            r -> match m.values[at_int_or_neg1(r.results, sl)] {
+                #outOfBounds -> false,
+                vd -> vd.region == rid
+                    && value_matches_depth(m, ix, at_int_or_neg1(r.results, sl), e, #none, d),
+            },
+        };
+    }.ok;
+
+/// Bounded depth-limited check that [vid] matches [exp] via make, forwarded call, or `Gamma`/`ElseHandle`.
+local value_matches_depth(
+    m: ZirModule,
+    idx: ModuleIndex,
+    vid: ValueId,
+    exp: SroaAggShape,
+    rm: OptShapeMap,
+    d: int,
+) -> bool = if d > CONSTS[#maxReturnBranchDepth] { false } else {
+    match m.values[vid] {
+        #outOfBounds -> false,
+        vd -> match vd.origin {
+            #nodeOutput(nid, oi) -> match (rm, node_kind_or_ret(m, nid)) {
+                (#some(mp), #apply(#direct(p))) -> {
+                    pk = pack_slot_key(p, oi);
+                    mp.contains(pk) && sroa_shape_eq(mp[pk], exp)
+                },
+                _ -> match extract_shape_from_make(m, nid) {
+                    #some(sh) -> sroa_shape_eq(sh, exp),
+                    #none -> {
+                        us = uses_of_value(idx, vid);
+                        k = node_kind_or_ret(m, nid);
+                        ok_ctrl = match (rm, exp, k) {
+                            (#none, #tupleShape(_), (#gamma(_) | #elseHandle(_, _, _))) -> true,
+                            (#none, #recordShape(_), (#gamma(_) | #elseHandle(_, _, _))) -> true,
+                            _ -> false,
+                        };
+                        ok_ctrl
+                            && us.len == 1
+                            && match us[0] {
+                                #regionResult -> all_branch_regions_match(
+                                    m,
+                                    idx,
+                                    child_region_ids(m, k),
+                                    oi,
+                                    exp,
+                                    d + 1,
+                                ),
+                                _ -> false,
+                            }
+                    },
+                },
+            },
+            _ -> false,
+        },
+    }
+};
+
+/// Returns `true` iff [v] constructs, merges (`Gamma`/`ElseHandle`), or forwards an aggregate matching [e].
+value_matches_shape(
+    m: ZirModule,
+    ix: ModuleIndex,
+    v: ValueId,
+    e: SroaAggShape,
+    rm: OptShapeMap,
+) -> bool = value_matches_depth(m, ix, v, e, rm, 0);

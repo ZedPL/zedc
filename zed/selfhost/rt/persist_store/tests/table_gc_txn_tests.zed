@@ -1,0 +1,410 @@
+//! Exhaustive tests for `table`, `table_gc`, and `txn`.
+
+import hash.blake3.{blake3_hash};
+import rt.persist_store.error.{PersistError};
+import rt.persist_store.format.{WalWriteEntry};
+import rt.persist_store.schema.{VersionedSchema, unique_index_def_new, versioned_schema_new};
+import rt.persist_store.store_schema.{
+    StoreRow,
+    StoreSchema,
+    store_column_new,
+    store_row_new,
+    store_row_set,
+    store_schema_new,
+};
+import rt.persist_store.table.{
+    HistoryEntry,
+    RowSlot,
+    VersionedTable,
+    min_history_gc,
+    min_tombstone_gc,
+    no_prev,
+    table_apply_batch,
+    table_get_at,
+    table_get_latest,
+    table_insert_recovered_row,
+    table_live_keys,
+    table_live_rows_sorted,
+    table_tombstone_count,
+    table_validate_batch,
+    versioned_table_new,
+};
+import rt.persist_store.table_gc.{
+    table_compact_tombstones,
+    table_compact_tombstones_below,
+    table_maybe_gc_after_commit,
+    table_prune_history_below,
+    table_reclaim_history_zero_alloc,
+    table_reclaim_idle,
+};
+import rt.persist_store.txn.{
+    PersistTxn,
+    PersistTxnSlots,
+    persist_slots_alloc,
+    persist_slots_bind_resource,
+    persist_slots_check_active,
+    persist_slots_finish_commit,
+    persist_slots_is_active,
+    persist_slots_mark_aborted,
+    persist_slots_mark_rolled_back,
+    persist_slots_oldest_active_base_gen,
+    persist_slots_state_of,
+    persist_txn_contract,
+    persist_txn_delete,
+    persist_txn_new,
+    persist_txn_put,
+    persist_txn_slots_new,
+    persist_txn_sorted_writes,
+};
+
+/// Helper building a schema with PK `id` and nullable unique column `u`.
+local mk_tbl_schema() -> VersionedSchema {
+    cols = [
+        store_column_new("id", #colInt) with { primary_key = true },
+        store_column_new("u", #colUtf8(16)) with { nullable = true, unique = true },
+    ];
+    sc = match store_schema_new("items", #file, #transactional, cols) {
+        (s is StoreSchema) -> s,
+        _ -> @sentinel StoreSchema(
+            name: "items",
+            kind: #file,
+            commit_strength: #transactional,
+            columns: cols,
+            primary_key_cols: ["id"],
+            unique_cols: ["u"],
+            fingerprint: 1,
+        ),
+    };
+    match versioned_schema_new(1, sc, [unique_index_def_new("u_c", ["u"])]) {
+        (v is VersionedSchema) -> v,
+        _ -> @sentinel VersionedSchema(
+            version: 1,
+            schema: sc,
+            composite_unique_indexes: [],
+            all_unique_indexes: [],
+            schema_hash: blake3_hash([]),
+        ),
+    }
+}
+
+/// Builds a valid row `(id, u)`.
+local mk_row(id: int, u: Utf8String | #none) -> StoreRow {
+    r0 = store_row_set(store_row_new(), "id", #valInt(id));
+    match u { #none -> store_row_set(r0, "u", #valNull), s -> store_row_set(r0, "u", #valUtf8(s)) }
+}
+
+/// Covers all MVCC reads, single/multi-write validation, history chains, and recovery inserts in `table.zed`.
+test_table_full() -> bool {
+    vs = mk_tbl_schema();
+    idxs = vs.all_unique_indexes;
+    t0 = versioned_table_new(idxs.len);
+    r1 = mk_row(1, "a");
+    r1_b = mk_row(1, "b");
+    r2 = mk_row(2, "a");
+    r2_null = mk_row(7, #none);
+    r_bad = store_row_new();
+
+    // Missing lookups + tombstone count 0
+    m0 = table_get_latest(t0, "k1") is #pStore(#notFound(_))
+        && table_get_at(t0, "k1", 0) is #pStore(#notFound(_))
+        && table_tombstone_count(t0) == 0;
+
+    // Single-put validation (with non-null + null unique), apply with preTuples & noPreTuples,
+    // preserve_history true & false
+    v_s1 = table_validate_batch(t0, vs, 0, [WalWriteEntry(key: "k1", op: #walPut(r1))]);
+    t1 = match v_s1 {
+        #preTuples(pts) -> table_apply_batch(
+            t0,
+            idxs,
+            1,
+            [WalWriteEntry(key: "k1", op: #walPut(r1))],
+            true,
+            pts,
+        ),
+        _ -> t0,
+    };
+    // Update same key with preserve_history=true (hits prev_idx != no_prev on second update) & false
+    v_self = table_validate_batch(t1, vs, 1, [WalWriteEntry(key: "k1", op: #walPut(r1))]);
+    t2 = table_apply_batch(t1, idxs, 2, [WalWriteEntry(key: "k1", op: #walPut(r1_b))], true, #noPreTuples);
+    t3 = table_apply_batch(t2, idxs, 3, [WalWriteEntry(key: "k1", op: #walPut(r1))], true, #noPreTuples);
+    t3b = table_apply_batch(
+        t3,
+        idxs,
+        4,
+        [WalWriteEntry(key: "k2", op: #walPut(r2_null))],
+        false,
+        #noPreTuples,
+    );
+    t3c = table_apply_batch(
+        t3b,
+        idxs,
+        5,
+        [WalWriteEntry(key: "k2", op: #walPut(r2_null))],
+        false,
+        #noPreTuples,
+    );
+
+    // MVCC time-travel reads across history chain (gen 0 -> notFound, gen 1 -> r1, gen 2 -> r1_b, gen 3 ->
+    // r1) plus OOB prev_idx fallback in table_get_at
+    t_oob = t3c with {
+        rows = t3c.rows.set("k_oob", RowSlot(current: r1, write_gen: 10, prev_idx: 9999)),
+        all_keys = t3c.all_keys.push("k_oob").push("k_ghost"),
+    };
+    mvcc_ok = !(table_get_at(t3c, "k1", 1) is PersistError)
+        && !(table_get_at(t3c, "k1", 2) is PersistError)
+        && !(table_get_at(t3c, "k1", 10) is PersistError)
+        && table_get_at(t3c, "k1", 0) is #pStore(#notFound(_))
+        && table_get_at(t_oob, "k_oob", 1) is #pStore(#notFound(_))
+        && table_live_keys(t_oob).len == 3
+        && table_live_rows_sorted(t_oob).len == 3;
+
+    // Single-put collision, single-delete validation, optimistic conflict, invalid row, multi-write collision
+    // (existing owner & duplicate within batch), multi-write swap (owner in batch) + delete
+    val_errs = table_validate_batch(
+        t3c,
+        vs,
+        5,
+        [WalWriteEntry(key: "k9", op: #walPut(r2))],
+    ) is #pUniqueCollision(_, _, _)
+        && table_validate_batch(t3c, vs, 5, [WalWriteEntry(key: "k1", op: #walDelete)]) is #noPreTuples
+        && table_validate_batch(t3c, vs, 0, [WalWriteEntry(key: "k1", op: #walDelete)]) is #pStore(
+            #collision(_, _),
+        )
+        && table_validate_batch(t3c, vs, 5, [WalWriteEntry(key: "k9", op: #walPut(r_bad))]) is #pStore(
+            #invalidRow(_),
+        )
+        && table_validate_batch(
+            t3c,
+            vs,
+            5,
+            [WalWriteEntry(key: "k8", op: #walPut(r2)), WalWriteEntry(key: "k9", op: #walPut(r2_null))],
+        ) is #pUniqueCollision(_, _, _)
+        && table_validate_batch(
+            t3c,
+            vs,
+            5,
+            [WalWriteEntry(key: "k8", op: #walPut(r1_b)), WalWriteEntry(key: "k9", op: #walPut(r1_b))],
+        ) is #pUniqueCollision(_, _, _)
+        && table_validate_batch(
+            t3c,
+            vs,
+            5,
+            [
+                WalWriteEntry(key: "k1", op: #walDelete),
+                WalWriteEntry(key: "k9", op: #walPut(r2)),
+                WalWriteEntry(key: "k7", op: #walPut(mk_row(99, #none))),
+            ],
+        ) is #noPreTuples;
+
+    // Delete batch (creates tombstone) + delete on already-tombstoned key + live_row_count==0 underflow guard
+    t4 = table_apply_batch(
+        t3c with { live_row_count = 0 },
+        idxs,
+        6,
+        [WalWriteEntry(key: "k1", op: #walDelete), WalWriteEntry(key: "k_new_del", op: #walDelete)],
+        true,
+        #noPreTuples,
+    );
+    t5 = table_apply_batch(t4, idxs, 7, [WalWriteEntry(key: "k1", op: #walDelete)], false, #noPreTuples);
+    tomb_ok = table_get_latest(t5, "k1") is #pStore(#notFound(_))
+        && table_get_at(t5, "k1", 7) is #pStore(#notFound(_))
+        && table_live_keys(t5).len == 1
+        && table_live_rows_sorted(t5).len == 1
+        && table_get_at(t3c, "missing", 1) is #pStore(#notFound(_))
+        && table_tombstone_count(t5) >= 1;
+
+    // table_insert_recovered_row: ok, null unique, write_gen > snap_gen, dup pk, invalid row, unique
+    // collision
+    tr0 = versioned_table_new(idxs.len);
+    tr1 = match table_insert_recovered_row(tr0, vs, 5, "k1", 2, r1) { #tblOk(nt) -> nt, _ -> tr0 };
+    tr2 = match table_insert_recovered_row(tr1, vs, 5, "k2", 2, r2_null) { #tblOk(nt) -> nt, _ -> tr1 };
+    rec_ok = tr2.live_row_count == 2
+        && table_insert_recovered_row(versioned_table_new(0), vs, 5, "k1", 2, r1) is #tblOk(_)
+        && table_insert_recovered_row(tr2, vs, 5, "k3", 9, r1_b) is #pCorruptHeader(_)
+        && table_insert_recovered_row(tr2, vs, 5, "k1", 2, r1_b) is #pCorruptHeader(_)
+        && table_insert_recovered_row(tr2, vs, 5, "k3", 2, r_bad) is #pStore(#invalidRow(_))
+        && table_insert_recovered_row(tr2, vs, 5, "k3", 2, r2) is #pUniqueCollision(_, _, _);
+
+    m0 && !(v_self is PersistError) && mvcc_ok && val_errs && tomb_ok && rec_ok
+}
+
+/// Covers all history reclamation, iterative chain pruning, and tombstone compaction paths in `table_gc.zed`.
+test_table_gc_full() -> bool {
+    vs = mk_tbl_schema();
+    idxs = vs.all_unique_indexes;
+    t0 = versioned_table_new(idxs.len);
+    r1 = mk_row(1, "a");
+
+    // Empty history reclaim is a no-op
+    noop_ok = table_reclaim_history_zero_alloc(t0).history.len == 0
+        && table_reclaim_history_zero_alloc(t0 with { history_keys = ["k1"] }).history.len == 0;
+
+    // Build history chain of length > min_history_gc() on k1 + k2 + ghost history_key + OOB history link
+    t1 = loop i {
+        initial .cur = t0;
+        while i < 6;
+        cur' = table_apply_batch(
+            cur,
+            idxs,
+            i + 1,
+            [WalWriteEntry(key: "k1", op: #walPut(mk_row(1, #none)))],
+            true,
+            #noPreTuples,
+        );
+    }.cur;
+    t2 = table_apply_batch(t1, idxs, 7, [WalWriteEntry(key: "k2", op: #walPut(r1))], true, #noPreTuples);
+    // Add ghost key + OOB prev_idx in history chain to exercise defensive arms
+    t3 = t2 with {
+        history_keys = t2.history_keys.push("ghost_hk"),
+        history = t2.history.push(HistoryEntry(row: #none, write_gen: 99, prev_idx: 9999)),
+    };
+    t3_oob = t3 with {
+        rows = t3.rows.set("k_bad", RowSlot(current: r1, write_gen: 100, prev_idx: t3.history.len - 1)),
+        history_keys = t3.history_keys.push("k_bad"),
+    };
+
+    // Prune below gen 4 (keeps gen 4..7 on k1, drops older; prunes k2 if write_gen <= oldest_base)
+    tp1 = table_prune_history_below(t3_oob, 4);
+    tp2 = table_prune_history_below(t2, 100);
+    prune_ok = tp1.history.len > 0 && tp2.history.len == 0;
+
+    // Tombstone compaction (idle and below oldest_base) with > min_tombstone_gc() tombstones Create 70
+    // tombstones (some with write_gen <= 10, some > 10, some with history, plus ghost key)
+    t_tombs = loop i {
+        initial .rows = t2.rows;
+        initial .keys = t2.all_keys;
+        while i < 70;
+        // Distinct key name per i using simple digit mapping
+        k = "d_"
+            ++ match i / 10 { 0 -> "0", 1 -> "1", 2 -> "2", 3 -> "3", 4 -> "4", 5 -> "5", 6 -> "6", _ -> "9" }
+            ++ match i - i / 10 * 10 {
+                0 -> "0",
+                1 -> "1",
+                2 -> "2",
+                3 -> "3",
+                4 -> "4",
+                5 -> "5",
+                6 -> "6",
+                7 -> "7",
+                8 -> "8",
+                _ -> "9",
+            };
+        wg = if i < 35 then 2 else 50;
+        rows' = rows.set(k, RowSlot(current: #none, write_gen: wg, prev_idx: no_prev()));
+        keys' = keys.push(k);
+    };
+    t_big = t2 with {
+        rows = t_tombs.rows,
+        all_keys = t_tombs.keys.push("ghost_key"),
+        next_tombstone_gc = min_tombstone_gc(),
+    };
+
+    // maybe_gc_after_commit with active oldest_base=10 (triggers both prune_history_below &
+    // compact_tombstones_below) and with oldest_base=1 (keeps > 64 tombstones so tc2 > min_tombstone_gc() is
+    // also hit)
+    t_gc_active = table_maybe_gc_after_commit(t_big, 10);
+    t_gc_keep = table_compact_tombstones_below(t_big, 1);
+    t_gc_clr = table_compact_tombstones_below(t_big, 999);
+    t_recl_ghost = table_reclaim_history_zero_alloc(t3);
+    t_gc_nop = table_maybe_gc_after_commit(t0, 1);
+    // Idle reclaim with > 64 tombstones (triggers table_compact_tombstones) & with retained-history tombstone
+    t_idle_small = table_maybe_gc_after_commit(t2, #none);
+    t_idle_big = table_maybe_gc_after_commit(t_big, #none);
+    // table_compact_tombstones with prev_idx != no_prev (keeps tombstone with history)
+    t_hist_tomb = t_big with {
+        rows = t_big.rows.set("d_00", RowSlot(current: #none, write_gen: 2, prev_idx: 0)),
+        next_tombstone_gc = 1,
+    };
+    t_ct_keep = table_compact_tombstones(t_hist_tomb);
+    // Force table_reclaim_idle with tc2 > min_tombstone_gc() by setting next_tombstone_gc low
+    t_reclaim_hi = table_reclaim_idle(t_big with { next_tombstone_gc = 10 });
+
+    noop_ok
+        && prune_ok
+        && t_gc_active.all_keys.len < t_big.all_keys.len
+        && t_gc_keep.next_tombstone_gc > min_tombstone_gc()
+        && t_gc_clr.next_tombstone_gc == min_tombstone_gc()
+        && t_recl_ghost.history.len == 0
+        && t_gc_nop.all_keys.len == 0
+        && t_idle_small.history.len == 0
+        && t_idle_big.all_keys.len < t_big.all_keys.len
+        && t_ct_keep.rows.contains("d_00")
+        && t_reclaim_hi.history.len == 0
+        && min_history_gc() == 4
+}
+
+/// Covers all `PersistTxnSlots` and `PersistTxn` operations in `txn.zed`.
+test_txn_full() -> bool {
+    c = persist_txn_contract();
+    s0 = persist_txn_slots_new();
+    // Empty/OOB checks
+    oob0 = persist_slots_oldest_active_base_gen(s0) is #none
+        && persist_slots_state_of(s0, 0) is #none
+        && !persist_slots_is_active(s0, 0, 0, 0)
+        && !persist_slots_is_active(s0, -1, 0, 0)
+        && persist_slots_check_active(s0, 0, 0) is #pStore(#txnAlreadyConsumed(_))
+        && persist_slots_bind_resource(s0, 0, 1).slots.len == 0
+        && persist_slots_bind_resource(s0, -1, 1).slots.len == 0
+        && persist_slots_mark_rolled_back(s0, 0, 0) is #pStore(#txnAlreadyConsumed(_))
+        && persist_slots_mark_rolled_back(s0, -1, 0) is #pStore(#txnAlreadyConsumed(_))
+        && persist_slots_finish_commit(s0, 0, 0).committed_count == 0
+        && persist_slots_finish_commit(s0, -1, 0).committed_count == 0
+        && persist_slots_mark_aborted(s0, 0, 0).aborted_count == 0
+        && persist_slots_mark_aborted(s0, -1, 0).aborted_count == 0;
+
+    // Alloc 3 slots with different base_gens (5, 2, 8) to exercise min/non-min in oldest_active_base_gen
+    (s1, i0, id0) = persist_slots_alloc(s0, 5);
+    (s2, i1, id1) = persist_slots_alloc(s1, 2);
+    (s3, i2, id2) = persist_slots_alloc(s2, 8);
+    s3b = persist_slots_bind_resource(s3, i0, 42);
+    act_ok = persist_slots_oldest_active_base_gen(s3b) == 2
+        && persist_slots_state_of(s3b, id1) == #txnActive
+        && persist_slots_is_active(s3b, i1, id1, 2)
+        && !persist_slots_is_active(s3b, i1, id1, 9)
+        && persist_slots_check_active(s3b, i0, id0) is #ok
+        && persist_slots_check_active(s3b, i0, id0 + 99) is #pStore(#txnAlreadyConsumed(_));
+
+    // Rollback i0, commit i1, abort i2 + wrong-id & zero-active guards + free-list reuse
+    s4 = match persist_slots_mark_rolled_back(s3b, i0, id0) {
+        (ns is PersistTxnSlots) -> ns,
+        _ -> @sentinel s3b,
+    };
+    s5 = persist_slots_finish_commit(s4, i1, id1);
+    s6 = persist_slots_mark_aborted(s5, i2, id2);
+    wrong_id = persist_slots_mark_rolled_back(s3b, i0, id0 + 99) is #pStore(#txnAlreadyConsumed(_))
+        && persist_slots_finish_commit(s3b, i0, id0 + 99).committed_count == 0
+        && persist_slots_mark_aborted(s3b, i0, id0 + 99).aborted_count == 0;
+    s_zero = s3b with { active_count = 0 };
+    zero_ok = !(persist_slots_mark_rolled_back(s_zero, i0, id0) is PersistError)
+        && persist_slots_finish_commit(s_zero, i1, id1).active_count == 0
+        && persist_slots_mark_aborted(s_zero, i2, id2).active_count == 0;
+    // Reuse freed slot + corrupt free_slot OOB fallback
+    (s7, _i3, _id3) = persist_slots_alloc(s6, 10);
+    (s7_oob, _, _) = persist_slots_alloc(s6 with { free_slots = [99] }, 10);
+
+    // PersistTxn put/delete/overwrite/consumed/sorted_writes (including missing write key)
+    r = mk_row(1, "a");
+    tx0 = persist_txn_new(id0, i0, 5, 42);
+    tx1 = match persist_txn_put(tx0, "b", r) { #txnOk(t) -> t, _ -> tx0 };
+    tx2 = match persist_txn_put(tx1, "b", r) { #txnOk(t) -> t, _ -> tx1 };
+    tx3 = match persist_txn_delete(tx2, "a") { #txnOk(t) -> t, _ -> tx2 };
+    tx4 = match persist_txn_delete(tx3, "a") { #txnOk(t) -> t, _ -> tx3 };
+    tx_done = tx4 with { consumed = true };
+    tx_ghost = tx4 with { write_keys = tx4.write_keys.push("missing") };
+    tx_ok = persist_txn_put(tx_done, "c", r) is #pStore(#txnAlreadyConsumed(_))
+        && persist_txn_delete(tx_done, "c") is #pStore(#txnAlreadyConsumed(_))
+        && persist_txn_sorted_writes(tx_ghost).len == 2;
+
+    c.type_name == "PersistTxn"
+        && oob0
+        && act_ok
+        && s6.active_count == 0
+        && s6.committed_count == 1
+        && s6.rolled_back_count == 1
+        && s6.aborted_count == 1
+        && wrong_id
+        && zero_ok
+        && s7.active_count == 1
+        && s7_oob.slots.len == 0
+        && tx_ok
+}

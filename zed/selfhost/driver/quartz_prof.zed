@@ -1,0 +1,494 @@
+//! Post-hoc Quartz multi-core critical-path profiler and Hollingsworth critical-path analysis.
+//!
+//! Analyzes `ParFork` and `DagSchedule` work-stealing execution traces in deterministic `O(V + E)` time,
+//! attributing Quartz `wall`, `alone`, `busy`, `locks`, and normalized `1/P` time per function alongside the
+//! exact Hollingsworth critical-path chain and advisory PGO export.
+//!
+//! Mirrors: crates/zed-driver/src/quartz_prof.rs
+
+import diag.text_util.{diag_int_dec};
+import ds.id.{fill_ints, get_int, get_int_or, set_int};
+
+/// Kind of parallel work-stealing task recorded in a [TraceSpan].
+type TraceTaskKind = #serialRoot | #parForkBranch | #dagScheduleChunk | #joinBarrier;
+
+/// Reason a worker spent `wait_ns` stalled inside a [TraceSpan].
+type WaitKind = #none | #lockContention | #barrierWait | #stealQueueWait;
+
+/// One executed task span recorded by the work-stealing runtime.
+struct TraceSpan {
+    task_id: int,
+    fn_id: int,
+    worker_id: int,
+    kind: TraceTaskKind,
+    start_ns: int,
+    end_ns: int,
+    wait_ns: int,
+    wait_kind: WaitKind,
+}
+
+/// Directed happens-before dependency edge between two tasks in a work-stealing trace.
+struct TraceEdge { from_task: int, to_task: int, handoff_ns: int }
+
+/// Complete post-hoc work-stealing trace over `ParFork` and `DagSchedule` tasks.
+struct WorkStealingTrace { num_workers: int, spans: [TraceSpan], edges: [TraceEdge] }
+
+/// Per-function Quartz (`wall`/`alone`/`busy`/`locks`) and Hollingsworth critical-path metrics.
+struct QuartzFnAttribution {
+    fn_id: int,
+    wall_ns: int,
+    alone_ns: int,
+    busy_ns: int,
+    locks_ns: int,
+    normalized_ns: int,
+    critical_path_ns: int,
+    span_count: int,
+}
+
+/// Complete deterministic report produced by [analyze_quartz_trace].
+struct QuartzReport {
+    total_wall_ns: int,
+    total_busy_ns: int,
+    total_locks_ns: int,
+    critical_path_ns: int,
+    critical_path_tasks: [int],
+    per_fn: [QuartzFnAttribution],
+}
+
+/// Advisory PGO profile entry exported by [quartz_report_to_pgo].
+struct QuartzPgoEntry { fn_id: int, entry_weight: int, call_count: int }
+
+/// Total elapsed wall duration (`end_ns - start_ns`, saturating at `0`).
+span_duration_ns(s: TraceSpan) -> int = if s.end_ns >= s.start_ns then s.end_ns - s.start_ns else 0;
+
+/// Active non-waiting execution time (`duration_ns - wait_ns`, saturating at `0`).
+span_active_ns(s: TraceSpan) -> int {
+    d = span_duration_ns(s);
+    if d >= s.wait_ns then d - s.wait_ns else 0
+}
+
+/// Lock/barrier contention time attributed to Quartz `locks`.
+span_lock_wait_ns(s: TraceSpan) -> int = if s.wait_kind == #lockContention || s.wait_kind == #barrierWait {
+    s.wait_ns
+} else { 0 };
+
+/// Predecessor sentinel index when a DAG node has no critical-path predecessor.
+local NO_PRED = -1;
+
+/// Indexed dense CSR DAG representation for `O(V + E)` Kahn topological DP.
+local struct IndexedDag { offsets: [int], to_idx: [int], handoff: [int], indeg: [int] }
+
+/// Longest critical-path length and ordered span index chain.
+local struct CriticalPathResult { best_len: int, chain: [int] }
+
+/// Sweep-line concurrency endpoint event (`delta == 1` start, `delta == -1` end).
+local struct ConcEvent { t: int, delta: int, idx: int }
+
+/// Validates all spans in [spans] and builds a unique `task_id -> span_index` map.
+local index_spans(spans: [TraceSpan]) -> #ok(Map(int, int)) | #err(Utf8String) {
+    fin = loop i {
+        initial .err_msg = "";
+        initial .id_map: Map(int, int) = Map();
+        while err_msg == "" && i < spans.len;
+        s = spans[i];
+        if s.end_ns < s.start_ns || s.wait_ns < 0 || s.wait_ns > span_duration_ns(s) {
+            err_msg' = "invalid timing on task_id " ++ diag_int_dec(s.task_id);
+        } else {
+            match id_map[s.task_id] {
+                #notFound -> {
+                    id_map*.set(s.task_id, i);
+                },
+                _ -> {
+                    err_msg' = "duplicate task_id " ++ diag_int_dec(s.task_id);
+                },
+            };
+        };
+    };
+    if fin.err_msg != "" then #err(fin.err_msg) else #ok(fin.id_map)
+}
+
+/// Resolves all dependency [edges] against [id_map] into a dense CSR [IndexedDag] of [n] vertices.
+local build_indexed_dag(n: int, edges: [TraceEdge], id_map: Map(int, int)) -> #ok(IndexedDag)
+    | #err(Utf8String) {
+    fin = loop i {
+        initial .err_msg = "";
+        initial .eu: [int] = [];
+        initial .ev: [int] = [];
+        initial .eh: [int] = [];
+        initial .outdeg = fill_ints(n, 0);
+        initial .indeg = fill_ints(n, 0);
+        while err_msg == "" && i < edges.len;
+        e = edges[i];
+        bad = "edge ("
+            ++ diag_int_dec(e.from_task)
+            ++ " -> "
+            ++ diag_int_dec(e.to_task)
+            ++ ") references unknown task";
+        match id_map[e.from_task] {
+            #notFound -> {
+                err_msg' = bad;
+            },
+            u -> match id_map[e.to_task] {
+                #notFound -> {
+                    err_msg' = bad;
+                },
+                v -> {
+                    eu*.push(u);
+                    ev*.push(v);
+                    eh*.push(e.handoff_ns);
+                    outdeg' = set_int(outdeg, u, get_int(outdeg, u) + 1);
+                    indeg' = set_int(indeg, v, get_int(indeg, v) + 1);
+                },
+            },
+        };
+    };
+    if fin.err_msg != "" { #err(fin.err_msg) } else {
+        offsets = loop i {
+            initial .acc: [int] = [0];
+            initial sum = 0;
+            while i < n;
+            next_sum = sum + get_int(fin.outdeg, i);
+            acc*.push(next_sum);
+            sum' = next_sum;
+        }.acc;
+        m = fin.eu.len;
+        sc = loop i {
+            initial .cur = offsets;
+            initial .to_idx = fill_ints(m, 0);
+            initial .handoff = fill_ints(m, 0);
+            while i < m;
+            u = fin.eu[i];
+            pos = get_int(cur, u);
+            to_idx' = set_int(to_idx, pos, get_int(fin.ev, i));
+            handoff' = set_int(handoff, pos, get_int(fin.eh, i));
+            cur' = set_int(cur, u, pos + 1);
+        };
+        #ok(IndexedDag(offsets:, to_idx: sc.to_idx, handoff: sc.handoff, indeg: fin.indeg))
+    }
+}
+
+/// Reconstructs the deterministic maximum-length critical-path chain from DP arrays [dist] and [pred].
+local extract_cp_chain(
+    spans: [TraceSpan],
+    init_task_id: int,
+    dist: [int],
+    pred: [int],
+) -> CriticalPathResult {
+    best = loop i {
+        initial .best_idx = 0;
+        initial .best_len = 0;
+        initial .best_task_id = init_task_id;
+        while i < spans.len;
+        d = get_int(dist, i);
+        si = spans[i];
+        if d > best_len || d == best_len && si.task_id < best_task_id {
+            best_len' = d;
+            best_idx' = i;
+            best_task_id' = si.task_id;
+        };
+    };
+    rev = loop {
+        initial cur = best.best_idx;
+        initial .ch: [int] = [];
+        while cur >= 0;
+        ch*.push(cur);
+        cur' = get_int_or(pred, cur, NO_PRED);
+    }.ch;
+    chain = for k in 0..<rev.len { get_int(rev, rev.len - 1 - k) };
+    CriticalPathResult(best_len: best.best_len, chain:)
+}
+
+/// Computes the Hollingsworth critical path in `O(V + E)` via Kahn topological DP, rejecting cycles.
+local compute_critical_path(spans: [TraceSpan], init_task_id: int, durs: [int], dag: IndexedDag) -> #ok(
+    CriticalPathResult,
+)
+    | #err(Utf8String) {
+    n = spans.len;
+    init_st = loop i {
+        initial .q: [int] = [];
+        initial .dist: [int] = [];
+        while i < n;
+        is_root = get_int(dag.indeg, i) == 0;
+        if is_root {
+            q*.push(i);
+        };
+        dist*.push(if is_root then get_int(durs, i) else 0);
+    };
+    dp = loop {
+        initial q_head = 0;
+        initial .q = init_st.q;
+        initial .indeg = dag.indeg;
+        initial .dist = init_st.dist;
+        initial .pred = fill_ints(n, NO_PRED);
+        initial .visited = 0;
+        while q_head < q.len;
+        u = get_int(q, q_head);
+        du = get_int(dist, u);
+        e_start = get_int(dag.offsets, u);
+        e_end = get_int(dag.offsets, u + 1);
+        step = loop {
+            initial j = e_start;
+            initial .sq = q;
+            initial .sind = indeg;
+            initial .sdist = dist;
+            initial .spred = pred;
+            while j < e_end;
+            v = get_int(dag.to_idx, j);
+            cand = du + get_int(dag.handoff, j) + get_int(durs, v);
+            dv = get_int(sdist, v);
+            pv = get_int_or(spred, v, NO_PRED);
+            if cand > dv || cand == dv && pv < 0 {
+                sdist' = set_int(sdist, v, cand);
+                spred' = set_int(spred, v, u);
+            };
+            nd = get_int_or(sind, v, 1) - 1;
+            sind' = set_int(sind, v, nd);
+            if nd == 0 {
+                sq*.push(v);
+            };
+            j' = j + 1;
+        };
+        q' = step.sq;
+        indeg' = step.sind;
+        dist' = step.sdist;
+        pred' = step.spred;
+        visited' = visited + 1;
+        q_head' = q_head + 1;
+    };
+    if dp.visited != n { #err("cycle detected in work-stealing task DAG") } else {
+        #ok(extract_cp_chain(spans, init_task_id, dp.dist, dp.pred))
+    }
+}
+
+/// Merges two sorted runs [left] and [right] onto [dst] in ascending `(t, delta)` order.
+local merge_conc_run(left: [ConcEvent], right: [ConcEvent], dst: [ConcEvent]) -> [ConcEvent] {
+    m = loop {
+        initial .i: int[0..] = 0;
+        initial .j: int[0..] = 0;
+        initial .out = dst;
+        while i < left.len && j < right.len;
+        av = left[i];
+        bv = right[j];
+        if av.t < bv.t || av.t == bv.t && av.delta <= bv.delta {
+            out*.push(av);
+            i' = i + 1;
+        } else {
+            out*.push(bv);
+            j' = j + 1;
+        };
+    };
+    m.out.concat(left.slice(m.i, left.len)).concat(right.slice(m.j, right.len))
+}
+
+/// Bottom-up iterative `O(n log n)` merge sort of [ConcEvent] by `(t, delta)`.
+local sort_conc_events(xs: [ConcEvent]) -> [ConcEvent] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial width = 1;
+            initial .cur = xs;
+            while width < n;
+            cur' = loop {
+                initial lo = 0;
+                initial .dst: [ConcEvent] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                dst' = merge_conc_run(cur.slice(lo, mid), cur.slice(mid, hi), dst);
+                lo' = lo + width * 2;
+            }.dst;
+            width' = width * 2;
+        }.cur
+    }
+}
+
+/// Returns `true` when [spans] are already sorted and pairwise non-overlapping (`O(V)` fast path).
+local spans_non_overlapping(spans: [TraceSpan]) -> bool = loop i {
+    initial .ok = true;
+    while ok && i + 1 < spans.len;
+    if spans[i + 1].start_ns < spans[i].end_ns {
+        ok' = false;
+    };
+}.ok;
+
+/// Deterministic sweep-line computing per-span Quartz `alone_ns` and normalized `1/P` time for [spans].
+local sweep_quartz_intervals(spans: [TraceSpan]) -> ([int], [int]) {
+    n = spans.len;
+    raw = loop i {
+        initial .ev: [ConcEvent] = [];
+        while i < spans.len;
+        s = spans[i];
+        if s.end_ns > s.start_ns {
+            ev' = ev
+                .push(ConcEvent(t: s.start_ns, delta: 1, idx: i))
+                .push(ConcEvent(t: s.end_ns, delta: -1, idx: i));
+        };
+    }.ev;
+    events = sort_conc_events(raw);
+    fin = loop {
+        initial i: int[0..] = 0;
+        initial .active: [int] = [];
+        initial .alone_arr = fill_ints(n, 0);
+        initial .norm_arr = fill_ints(n, 0);
+        while i < events.len;
+        t = events[i].t;
+        step = loop {
+            initial .j: int[0..] = i;
+            initial .act = active;
+            while j < events.len && events[j].t == t;
+            ev = events[j];
+            act' = if ev.delta > 0 then act.push(ev.idx) else act.where(v -> v != ev.idx).orderedValues;
+            j' = j + 1;
+        };
+        sj: int[0..] = step.j;
+        if sj < events.len && step.act.len > 0 {
+            dt = events[sj].t - t;
+            p = step.act.len;
+            // `step.act.len > 0` proves `p >= 1`, so Euclidean `div` is statically total.
+            share = dt div p;
+            upd = loop k {
+                initial .al = alone_arr;
+                initial .nm = norm_arr;
+                while k < step.act.len;
+                sidx = step.act[k];
+                if p == 1 {
+                    al' = set_int(al, sidx, get_int(al, sidx) + dt);
+                };
+                nm' = set_int(nm, sidx, get_int(nm, sidx) + share);
+            };
+            alone_arr' = upd.al;
+            norm_arr' = upd.nm;
+        };
+        active' = step.act;
+        i' = sj;
+    };
+    (fin.alone_arr, fin.norm_arr)
+}
+
+/// Computes per-span Quartz `alone_ns` and normalized `1/P` time via fast path or sweep-line.
+local compute_quartz_concurrency(spans: [TraceSpan]) -> ([int], [int]) = if spans_non_overlapping(spans) {
+    acts = for i in 0..<spans.len { span_active_ns(spans[i]) };
+    (acts, acts)
+} else { sweep_quartz_intervals(spans) };
+
+/// Precomputed per-span metric arrays for ascending `fn_id` grouping.
+local struct SpanMetrics { durs: [int], busys: [int], lockss: [int], alone: [int], norm: [int], cp: [int] }
+
+/// Aggregates per-span metrics [sm] for [spans] into ascending `fn_id` sorted [QuartzFnAttribution] rows.
+local group_by_fn(spans: [TraceSpan], sm: SpanMetrics) -> [QuartzFnAttribution] {
+    by_fn = sort_conc_events(for i in 0..<spans.len { ConcEvent(t: spans[i].fn_id, delta: 0, idx: i) });
+    zero = QuartzFnAttribution(
+        fn_id: 0,
+        wall_ns: 0,
+        alone_ns: 0,
+        busy_ns: 0,
+        locks_ns: 0,
+        normalized_ns: 0,
+        critical_path_ns: 0,
+        span_count: 0,
+    );
+    grouped = loop i {
+        initial .out: [QuartzFnAttribution] = [];
+        initial has_cur: bool = false;
+        initial .cur: QuartzFnAttribution = zero;
+        while i < by_fn.len;
+        ev = by_fn[i];
+        idx = ev.idx;
+        base = if has_cur && cur.fn_id == ev.t { cur } else {
+            if has_cur {
+                out*.push(cur);
+            };
+            zero with { fn_id = ev.t }
+        };
+        has_cur' = true;
+        cur' = base with {
+            wall_ns = base.wall_ns + get_int(sm.durs, idx),
+            alone_ns = base.alone_ns + get_int(sm.alone, idx),
+            busy_ns = base.busy_ns + get_int(sm.busys, idx),
+            locks_ns = base.locks_ns + get_int(sm.lockss, idx),
+            normalized_ns = base.normalized_ns + get_int(sm.norm, idx),
+            critical_path_ns = base.critical_path_ns + get_int(sm.cp, idx),
+            span_count = base.span_count + 1,
+        };
+    };
+    grouped.out.push(grouped.cur)
+}
+
+/// Builds a [QuartzReport] from validated [spans], first span [s0], precomputed [durs], and [cp].
+local build_quartz_report(
+    spans: [TraceSpan],
+    s0: TraceSpan,
+    durs: [int],
+    cp: CriticalPathResult,
+) -> QuartzReport {
+    agg = loop i {
+        initial .min_start = s0.start_ns;
+        initial .max_end = s0.end_ns;
+        initial .tot_busy = 0;
+        initial .tot_locks = 0;
+        initial .busys: [int] = [];
+        initial .lockss: [int] = [];
+        initial .task_ids: [int] = [];
+        while i < spans.len;
+        s = spans[i];
+        min_start' = if s.start_ns < min_start then s.start_ns else min_start;
+        max_end' = if s.end_ns > max_end then s.end_ns else max_end;
+        busy = span_active_ns(s);
+        locks = span_lock_wait_ns(s);
+        tot_busy' = tot_busy + busy;
+        tot_locks' = tot_locks + locks;
+        busys*.push(busy);
+        lockss*.push(locks);
+        task_ids*.push(s.task_id);
+    };
+    (alone, norm) = compute_quartz_concurrency(spans);
+    cp_agg = loop i {
+        initial .tasks: [int] = [];
+        initial .cp_ns = fill_ints(spans.len, 0);
+        while i < cp.chain.len;
+        idx = cp.chain[i];
+        tasks*.push(get_int(agg.task_ids, idx));
+        cp_ns' = set_int(cp_ns, idx, get_int(durs, idx));
+    };
+    sm = SpanMetrics(durs:, busys: agg.busys, lockss: agg.lockss, alone:, norm:, cp: cp_agg.cp_ns);
+    QuartzReport(
+        total_wall_ns: agg.max_end - agg.min_start,
+        total_busy_ns: agg.tot_busy,
+        total_locks_ns: agg.tot_locks,
+        critical_path_ns: cp.best_len,
+        critical_path_tasks: cp_agg.tasks,
+        per_fn: group_by_fn(spans, sm),
+    )
+}
+
+/// Analyzes a [WorkStealingTrace], computing Quartz attribution and Hollingsworth critical path.
+analyze_quartz_trace(trace: WorkStealingTrace) -> #ok(QuartzReport) | #err(Utf8String) {
+    empty_err = #err("empty work-stealing trace or zero workers");
+    if trace.num_workers <= 0 { empty_err } else {
+        spans = trace.spans;
+        match spans.first() {
+            #none -> empty_err,
+            s0 -> match index_spans(spans) {
+                #err(e) -> #err(e),
+                #ok(id_map) -> match build_indexed_dag(spans.len, trace.edges, id_map) {
+                    #err(e) -> #err(e),
+                    #ok(dag) -> {
+                        durs = for i in 0..<spans.len { span_duration_ns(spans[i]) };
+                        match compute_critical_path(spans, s0.task_id, durs, dag) {
+                            #err(e) -> #err(e),
+                            #ok(cp) -> #ok(build_quartz_report(spans, s0, durs, cp)),
+                        }
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Exports a [QuartzReport] into advisory [QuartzPgoEntry] records weighted by
+/// `max(critical_path_ns, busy_ns, 1)`.
+quartz_report_to_pgo(report: QuartzReport) -> [QuartzPgoEntry] = for i in 0..<report.per_fn.len {
+    a = report.per_fn[i];
+    w0 = if a.critical_path_ns > a.busy_ns then a.critical_path_ns else a.busy_ns;
+    QuartzPgoEntry(fn_id: a.fn_id, entry_weight: if w0 > 1 then w0 else 1, call_count: a.span_count)
+};

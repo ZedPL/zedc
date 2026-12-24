@@ -1,0 +1,406 @@
+//! Post-specialization iterative `O(V + E)` interprocedural IR tree-shaking for
+//! [`ZirModule`] (`R9-04b/tree-shake-zir-core`, `design/05-01 §1.11`).
+//!
+//! Traces all functions, closures, constants, and regions transitively reachable
+//! from an explicit root set ([`TreeShakeRoots::EntryAndExported`] or
+//! [`TreeShakeRoots::Explicit`]) across every nested RVSDG region (`Lambda`,
+//! `Gamma`, `Theta`, `ElseHandle`, `ParBool`, `ParFork`, `DagSchedule`) and
+//! dynamic-patch `update_lambda` handles, prunes dead pure nodes (`Const`,
+//! `Lambda`, `LoadParam`) and dead/duplicate constant-pool entries, then densely
+//! compacts and remaps all arenas, flat pools, parallel tables, and attached
+//! plans while preserving [`crate::validate_module`],
+//! [`crate::alpha_hash_module`], and Perceus RC balance.
+
+#![forbid(unsafe_code)]
+
+mod demand;
+mod meta;
+mod rebuild;
+mod tables;
+
+use zed_ds::Id;
+use zed_intern::Interner;
+
+use crate::error::ZirError;
+use crate::ir::{FuncId, IdSpan, RegionId, ZirModule};
+use crate::patch_dynamic::DynamicPatchSpec;
+use crate::rc_insert::{ModuleRcPlan, RcPlanError, plan_module_rc};
+use crate::rc_verify::verify_rc_balance;
+
+use self::demand::{DemandWalker, consts_need_compaction};
+use self::rebuild::rebuild_shaken_module;
+
+/// Root-set selection policy for post-specialization IR tree-shaking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeShakeRoots {
+    /// Retain `module.entry` (when present) and every exported `FuncDef`.
+    EntryAndExported,
+    /// Retain strictly the caller-specified root [`FuncId`] list (fails closed if OOB).
+    Explicit(Vec<FuncId>),
+}
+
+impl TreeShakeRoots {
+    /// Returns the default root policy keeping `module.entry` and all exported functions.
+    #[inline]
+    #[must_use]
+    pub const fn entry_and_exported() -> Self {
+        Self::EntryAndExported
+    }
+
+    /// Constructs an explicit root policy retaining strictly `roots` and their callees.
+    #[inline]
+    #[must_use]
+    pub const fn explicit(roots: Vec<FuncId>) -> Self {
+        Self::Explicit(roots)
+    }
+}
+
+/// Compaction statistics and dense `FuncId` remapping returned by [`tree_shake_module`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeShakeStats {
+    /// Total functions present in the input module before shaking.
+    pub funcs_before: usize,
+    /// Total live functions retained after shaking.
+    pub funcs_after: usize,
+    /// Number of unreachable functions eliminated (`funcs_before - funcs_after`).
+    pub funcs_removed: usize,
+    /// Number of unreachable regions eliminated.
+    pub regions_removed: usize,
+    /// Number of unreachable RVSDG nodes eliminated.
+    pub nodes_removed: usize,
+    /// Dense remapping indexed by original `FuncId::index()` (`None` when pruned).
+    pub func_remap: Vec<Option<FuncId>>,
+}
+
+impl TreeShakeStats {
+    /// Returns `true` iff original function `func` survived tree-shaking (`O(1)`, zero-alloc).
+    #[inline]
+    #[must_use]
+    pub fn is_reachable(&self, func: FuncId) -> bool {
+        self.func_remap
+            .get(func.index())
+            .is_some_and(Option::is_some)
+    }
+
+    /// Returns the dense remapped [`FuncId`] for original `func`, or `None` if pruned (`O(1)`).
+    #[inline]
+    #[must_use]
+    pub fn remapped_func(&self, func: FuncId) -> Option<FuncId> {
+        self.func_remap.get(func.index()).copied().flatten()
+    }
+}
+
+/// Internal reachability bit-vectors computed in one iterative `O(V + E)` pass.
+pub(super) struct Reachability {
+    pub(super) funcs: Vec<bool>,
+    pub(super) regions: Vec<bool>,
+    pub(super) nodes: Vec<bool>,
+    pub(super) live_funcs: usize,
+    pub(super) live_regions: usize,
+    pub(super) live_nodes: usize,
+}
+
+/// Computes which functions in `module` are transitively reachable from `roots`
+/// via an iterative `O(V + E)` worklist across all nested regions and dynamic patches.
+pub fn compute_reachable_funcs(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<Vec<bool>, ZirError> {
+    let reach = compute_reachability(module, roots)?;
+    Ok(reach.funcs)
+}
+
+/// Returns `true` iff `module` contains any unreachable function, region, node,
+/// or unreferenced/duplicate constant relative to `roots` (`O(V + E)`, zero clone).
+pub fn module_needs_tree_shake(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<bool, ZirError> {
+    let reach = compute_reachability(module, roots)?;
+    Ok(reach.live_funcs < module.funcs.len()
+        || reach.live_regions < module.regions.len()
+        || reach.live_nodes < module.nodes.len()
+        || consts_need_compaction(module, &reach)?)
+}
+
+/// Eliminates unreachable functions, regions, nodes, values, constants, and
+/// dead metadata from `module`, recomputing dynamic patch/splice digests with `interner`.
+pub fn tree_shake_module_with_interner(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+    interner: &Interner,
+) -> Result<(ZirModule, TreeShakeStats), ZirError> {
+    let reach = compute_reachability(module, roots)?;
+    let funcs_before = module.funcs.len();
+    if reach.live_funcs == funcs_before
+        && reach.live_regions == module.regions.len()
+        && reach.live_nodes == module.nodes.len()
+        && !consts_need_compaction(module, &reach)?
+    {
+        let func_remap = module
+            .funcs
+            .iter_enumerated()
+            .map(|(f, _)| Some(f))
+            .collect();
+        let stats = TreeShakeStats {
+            funcs_before,
+            funcs_after: funcs_before,
+            funcs_removed: 0,
+            regions_removed: 0,
+            nodes_removed: 0,
+            func_remap,
+        };
+        return Ok((module.clone(), stats));
+    }
+    rebuild_shaken_module(module, &reach, interner)
+}
+
+/// Eliminates unreachable entities from `module` (identity fast path when all live).
+pub fn tree_shake_module(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<(ZirModule, TreeShakeStats), ZirError> {
+    tree_shake_module_with_interner(module, roots, &Interner::new())
+}
+
+/// Runs [`tree_shake_module`], re-plans exact Perceus reference counting via
+/// [`plan_module_rc`], and independently verifies RC balance via
+/// [`verify_rc_balance`] on the compacted module.
+pub fn tree_shake_with_rc(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<(ZirModule, ModuleRcPlan, TreeShakeStats), ZirError> {
+    let (shaken, stats) = tree_shake_module(module, roots)?;
+    let rc_plan = plan_module_rc(&shaken).map_err(map_rc_error)?;
+    verify_rc_balance(&shaken, &rc_plan).map_err(map_rc_error)?;
+    Ok((shaken, rc_plan, stats))
+}
+
+fn map_rc_error(err: RcPlanError) -> ZirError {
+    match err {
+        RcPlanError::InvalidZir(zir_err) => zir_err,
+        other => ZirError::InvalidAttachedPlan {
+            kind: "rc_plan",
+            index: 0,
+            detail: other.to_string(),
+        },
+    }
+}
+
+fn compute_reachability(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<Reachability, ZirError> {
+    check_table_invariants(module)?;
+    let f_count = module.funcs.len();
+    let r_count = module.regions.len();
+    let n_count = module.nodes.len();
+
+    let mut reach = Reachability {
+        funcs: vec![false; f_count],
+        regions: vec![false; r_count],
+        nodes: vec![false; n_count],
+        live_funcs: 0,
+        live_regions: 0,
+        live_nodes: 0,
+    };
+    let mut func_queue: Vec<FuncId> = Vec::new();
+    seed_root_funcs(module, roots, &mut reach, &mut func_queue)?;
+    let patch_callees = build_region_patch_callees(module)?;
+    let extra_callees = build_extra_callees(module)?;
+
+    let mut walker = DemandWalker::new(
+        module,
+        &patch_callees,
+        &extra_callees,
+        &mut reach,
+        func_queue,
+    );
+    walker.run()?;
+    Ok(reach)
+}
+
+fn check_table_invariants(module: &ZirModule) -> Result<(), ZirError> {
+    if module.edge_facts.len() != module.values.len() {
+        return Err(ZirError::EdgeFactTableMismatch {
+            values: module.values.len(),
+            facts: module.edge_facts.len(),
+        });
+    }
+    if module.node_spans.len() != module.nodes.len() {
+        return Err(ZirError::NodeSpanTableMismatch {
+            nodes: module.nodes.len(),
+            spans: module.node_spans.len(),
+        });
+    }
+    if let Some(entry) = module.entry
+        && entry.index() >= module.funcs.len()
+    {
+        return Err(ZirError::FuncOutOfBounds {
+            func: entry,
+            count: module.funcs.len(),
+        });
+    }
+    Ok(())
+}
+
+fn seed_root_funcs(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+    reach: &mut Reachability,
+    func_queue: &mut Vec<FuncId>,
+) -> Result<(), ZirError> {
+    match roots {
+        TreeShakeRoots::EntryAndExported => {
+            if let Some(entry) = module.entry {
+                enqueue_func(entry, module.funcs.len(), reach, func_queue)?;
+            }
+            for (fid, fdef) in module.funcs.iter_enumerated() {
+                if fdef.exported {
+                    enqueue_func(fid, module.funcs.len(), reach, func_queue)?;
+                }
+            }
+            for exp in &module.c_exports {
+                enqueue_func(exp.func, module.funcs.len(), reach, func_queue)?;
+            }
+        }
+        TreeShakeRoots::Explicit(explicit_roots) => {
+            for &fid in explicit_roots {
+                enqueue_func(fid, module.funcs.len(), reach, func_queue)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn enqueue_func(
+    fid: FuncId,
+    func_count: usize,
+    reach: &mut Reachability,
+    func_queue: &mut Vec<FuncId>,
+) -> Result<(), ZirError> {
+    let slot = reach
+        .funcs
+        .get_mut(fid.index())
+        .ok_or(ZirError::FuncOutOfBounds {
+            func: fid,
+            count: func_count,
+        })?;
+    if !*slot {
+        *slot = true;
+        reach.live_funcs += 1;
+        func_queue.push(fid);
+    }
+    Ok(())
+}
+
+fn build_extra_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {
+    let has_pending_ad = module.ad_sites.iter().any(|s| !s.lowered);
+    if module.tier_variants.is_empty() && !has_pending_ad {
+        return Ok(Vec::new());
+    }
+    let f_count = module.funcs.len();
+    let mut by_base = vec![Vec::new(); f_count];
+    let check = |func: FuncId| -> Result<(), ZirError> {
+        if func.index() >= f_count {
+            return Err(ZirError::FuncOutOfBounds {
+                func,
+                count: f_count,
+            });
+        }
+        Ok(())
+    };
+    for tv in &module.tier_variants {
+        check(tv.base_func)?;
+        check(tv.variant_func)?;
+        by_base[tv.base_func.index()].push(tv.variant_func);
+    }
+    for site in &module.ad_sites {
+        if !site.lowered {
+            check(site.func)?;
+            check(site.primal_func)?;
+            by_base[site.func.index()].push(site.primal_func);
+        }
+    }
+    Ok(by_base)
+}
+
+fn build_region_patch_callees(module: &ZirModule) -> Result<Vec<Vec<FuncId>>, ZirError> {
+    let mut by_region: Vec<Vec<FuncId>> = Vec::new();
+    for plan in &module.patch_plans {
+        if let Some(spec) = &plan.dynamic_delta {
+            record_dynamic_patch_callee(module, spec, &mut by_region)?;
+        }
+    }
+    for plan in &module.splice_plans {
+        if let Some(spec) = &plan.inner.dynamic_delta {
+            record_dynamic_patch_callee(module, spec, &mut by_region)?;
+        }
+    }
+    Ok(by_region)
+}
+
+fn record_dynamic_patch_callee(
+    module: &ZirModule,
+    spec: &DynamicPatchSpec,
+    by_region: &mut Vec<Vec<FuncId>>,
+) -> Result<(), ZirError> {
+    let val_count = module.values.len();
+    let def = module
+        .values
+        .get(spec.delta_src)
+        .ok_or(ZirError::ValueOutOfBounds {
+            value: spec.delta_src,
+            count: val_count,
+        })?;
+    if let Some(base) = spec.base_version_edge
+        && base.index() >= val_count
+    {
+        return Err(ZirError::ValueOutOfBounds {
+            value: base,
+            count: val_count,
+        });
+    }
+    if let Some(post) = spec.post_version_edge
+        && post.index() >= val_count
+    {
+        return Err(ZirError::ValueOutOfBounds {
+            value: post,
+            count: val_count,
+        });
+    }
+    if let Some(callee) = spec.update_lambda {
+        if callee.index() >= module.funcs.len() {
+            return Err(ZirError::FuncOutOfBounds {
+                func: callee,
+                count: module.funcs.len(),
+            });
+        }
+        let r_idx = def.region.index();
+        if r_idx >= module.regions.len() {
+            return Err(ZirError::RegionOutOfBounds {
+                region: def.region,
+                count: module.regions.len(),
+            });
+        }
+        if by_region.is_empty() {
+            by_region.resize_with(module.regions.len(), Vec::new);
+        }
+        by_region[r_idx].push(callee);
+    }
+    Ok(())
+}
+
+pub(super) fn checked_region_slice(
+    module: &ZirModule,
+    span: IdSpan,
+) -> Result<&[RegionId], ZirError> {
+    module
+        .gamma_branches(span)
+        .ok_or(ZirError::PoolRangeOutOfBounds {
+            pool: "region_pool",
+            start: span.start,
+            len: span.len,
+            pool_len: module.region_pool.len(),
+        })
+}

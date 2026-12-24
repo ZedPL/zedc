@@ -1,0 +1,435 @@
+//! Reverse dependency graph, cycle-safe topological dirty-cone closure, and export-signature early cutoff.
+//!
+//! Maintains a deterministic workspace dependency graph (`forward_deps` + `reverse_deps`), computes the exact
+//! reverse-dependency dirty cone (`compute_dirty_cone`) ordered topologically (dependencies before
+//! dependents), and prunes downstream propagation immediately when a changed unit's export signature hash
+//! matches its cached signature hash.
+
+import zedc.core.text.{sort_strings};
+
+/// Workspace dependency graph with reverse-edge index and deterministic cycle-safe topological order.
+///
+/// ## Fields
+/// - [unit_order]: Canonical sorted list of all live workspace unit IDs.
+/// - [forward_deps]: Map from `unit_id` to sorted deduplicated list of imported dependency unit IDs.
+/// - [reverse_deps]: Map from `dep_id` to sorted deduplicated list of live dependent unit IDs.
+/// - [topo_order]: Deterministic topological order (dependencies before dependents; cycle nodes appended).
+/// - [has_cycle]: `true` iff at least one directed dependency cycle exists among live units.
+struct DepGraph {
+    unit_order: [Utf8String],
+    forward_deps: Map(Utf8String, [Utf8String]),
+    reverse_deps: Map(Utf8String, [Utf8String]),
+    topo_order: [Utf8String],
+    has_cycle: bool,
+}
+
+/// Topological reverse-dependency closure seeded from a set of dirty root units.
+///
+/// ## Fields
+/// - [roots]: Sorted deduplicated dirty root unit IDs present in the graph.
+/// - [ordered_nodes]: Transitive reverse-dependency cone ordered strictly by `DepGraph.topo_order`.
+/// - [in_cone]: Fast membership map (`unit_id -> true`) for all nodes in [ordered_nodes].
+struct DirtyCone { roots: [Utf8String], ordered_nodes: [Utf8String], in_cone: Map(Utf8String, bool) }
+
+/// Result of one export-signature early-cutoff check during topological dirty-cone evaluation.
+///
+/// ## Fields
+/// - [must_eval]: Updated map of downstream units that still require recompilation.
+/// - [cut_off]: `true` iff the unit's export signature matched its cached hash and pruned downstream work.
+struct CutoffStepResult { must_eval: Map(Utf8String, bool), cut_off: bool }
+
+/// Sorts and deduplicates a list of unit identifiers in `O(n log n)` time.
+///
+/// ## Params
+/// - [xs]: Raw unit identifiers.
+///
+/// ## Returns
+/// Sorted deduplicated unit identifiers.
+sort_dedup_units(xs: [Utf8String]) -> [Utf8String] {
+    sorted = sort_strings(xs);
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < sorted.len;
+        cur = sorted[i];
+        if i == 0 || cur != sorted[i - 1] {
+            out' = out.push(cur);
+        };
+    }.out
+}
+
+/// Builds a lookup map of live unit IDs for `O(1)` membership tests.
+///
+/// ## Params
+/// - [unit_order]: Sorted live unit IDs.
+///
+/// ## Returns
+/// Map `unit_id -> true` for every live unit.
+local build_live_set(unit_order: [Utf8String]) -> Map(Utf8String, bool) {
+    loop i {
+        initial .m: Map(Utf8String, bool) = Map();
+        while i < unit_order.len;
+        m' = m.set(unit_order[i], true);
+    }.m
+}
+
+/// Builds `reverse_deps` and per-unit `in_deg` maps across all live edges of [unit_order].
+///
+/// ## Params
+/// - [unit_order]: Sorted live unit IDs.
+/// - [forward_deps]: Forward import map (`unit -> deps`).
+/// - [live_set]: Live unit membership map.
+///
+/// ## Returns
+/// Tuple `(reverse_deps, in_deg)` where edges point `dep -> dependent`.
+local build_reverse_and_indeg(
+    unit_order: [Utf8String],
+    forward_deps: Map(Utf8String, [Utf8String]),
+    live_set: Map(Utf8String, bool),
+) -> (Map(Utf8String, [Utf8String]), Map(Utf8String, int)) {
+    empty_deps: [Utf8String] = [];
+    // Accumulate raw reverse edges and in-degrees in one pass over live units.
+    built = loop i {
+        initial .rev: Map(Utf8String, [Utf8String]) = Map();
+        initial .indeg: Map(Utf8String, int) = Map();
+        while i < unit_order.len;
+        u = unit_order[i];
+        raw_deps = if forward_deps.contains(u) then forward_deps[u] else empty_deps;
+        inner = loop j {
+            initial .r = rev;
+            initial .deg = 0;
+            while j < raw_deps.len;
+            d = raw_deps[j];
+            if live_set.contains(d) {
+                cur_rev = if r.contains(d) then r[d] else empty_deps;
+                r' = r.set(d, cur_rev.push(u));
+                deg' = deg + 1;
+            };
+        };
+        rev' = inner.r;
+        indeg' = indeg.set(u, inner.deg);
+    };
+    // Canonicalize every reverse-adjacency list in sorted deduplicated order.
+    sorted_rev = loop i {
+        initial .out: Map(Utf8String, [Utf8String]) = Map();
+        while i < unit_order.len;
+        u = unit_order[i];
+        if built.rev.contains(u) {
+            out' = out.set(u, sort_dedup_units(built.rev[u]));
+        };
+    }.out;
+    (sorted_rev, built.indeg)
+}
+
+/// Computes a deterministic Kahn topological ordering and cycle flag over [unit_order].
+///
+/// Any nodes locked inside a dependency cycle are appended in canonical lexicographical order so the
+/// resulting traversal order is always total, deterministic, and cycle-safe.
+///
+/// ## Params
+/// - [unit_order]: Sorted live unit IDs.
+/// - [reverse_deps]: Canonical reverse-dependency adjacency map (`dep -> dependents`).
+/// - [in_deg]: Initial in-degree map for every unit in [unit_order].
+///
+/// ## Returns
+/// Tuple `(topo_order, has_cycle)`.
+local compute_kahn_order(
+    unit_order: [Utf8String],
+    reverse_deps: Map(Utf8String, [Utf8String]),
+    in_deg: Map(Utf8String, int),
+) -> ([Utf8String], bool) {
+    empty_deps: [Utf8String] = [];
+    init_queue = loop i {
+        initial .q: [Utf8String] = [];
+        while i < unit_order.len;
+        u = unit_order[i];
+        if in_deg.contains(u) && in_deg[u] == 0 {
+            q' = q.push(u);
+        };
+    }.q;
+    // Standard O(V + E) FIFO Kahn drain; each acyclic node enters `q` exactly once.
+    drained = loop {
+        initial .head = 0;
+        initial .q = init_queue;
+        initial .deg = in_deg;
+        initial .topo: [Utf8String] = [];
+        initial .seen: Map(Utf8String, bool) = Map();
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        topo' = topo.push(u);
+        seen' = seen.set(u, true);
+        dependents = if reverse_deps.contains(u) then reverse_deps[u] else empty_deps;
+        stepped = loop j {
+            initial .dmap = deg;
+            initial .nq = q;
+            while j < dependents.len;
+            v = dependents[j];
+            if dmap.contains(v) {
+                next_d = dmap[v] - 1;
+                dmap' = dmap.set(v, next_d);
+                if next_d == 0 {
+                    nq' = nq.push(v);
+                };
+            };
+        };
+        deg' = stepped.dmap;
+        q' = stepped.nq;
+    };
+    has_cycle = drained.topo.len < unit_order.len;
+    final_topo = if !has_cycle { drained.topo } else {
+        loop i {
+            initial .acc = drained.topo;
+            while i < unit_order.len;
+            u = unit_order[i];
+            if !drained.seen.contains(u) {
+                acc' = acc.push(u);
+            };
+        }.acc
+    };
+    (final_topo, has_cycle)
+}
+
+/// Creates an empty [DepGraph] with zero units and zero edges.
+///
+/// ## Returns
+/// Empty [DepGraph].
+dep_graph_empty() -> DepGraph {
+    empty_fwd: Map(Utf8String, [Utf8String]) = Map();
+    empty_rev: Map(Utf8String, [Utf8String]) = Map();
+    DepGraph(
+        unit_order: [],
+        forward_deps: empty_fwd,
+        reverse_deps: empty_rev,
+        topo_order: [],
+        has_cycle: false,
+    )
+}
+
+/// Rebuilds a complete [DepGraph] from [unit_order] and [forward_deps].
+///
+/// ## Params
+/// - [unit_order]: Live workspace unit IDs (sorted and deduplicated internally).
+/// - [forward_deps]: Forward import map (`unit_id -> imported_unit_ids`).
+///
+/// ## Returns
+/// Rebuilt [DepGraph] with fresh `reverse_deps`, `topo_order`, and `has_cycle`.
+dep_graph_rebuild(unit_order: [Utf8String], forward_deps: Map(Utf8String, [Utf8String])) -> DepGraph {
+    order = sort_dedup_units(unit_order);
+    live_set = build_live_set(order);
+    empty_deps: [Utf8String] = [];
+    clean_fwd = loop i {
+        initial .m: Map(Utf8String, [Utf8String]) = Map();
+        while i < order.len;
+        u = order[i];
+        raw = if forward_deps.contains(u) then forward_deps[u] else empty_deps;
+        m' = m.set(u, sort_dedup_units(raw));
+    }.m;
+    (rev, in_deg) = build_reverse_and_indeg(order, clean_fwd, live_set);
+    (topo_order, has_cycle) = compute_kahn_order(order, rev, in_deg);
+    DepGraph(unit_order: order, forward_deps: clean_fwd, reverse_deps: rev, topo_order:, has_cycle:)
+}
+
+/// Inserts or updates [unit_id] with its forward import list [deps] and rebuilds reverse/topo indices.
+///
+/// ## Params
+/// - [g]: Existing [DepGraph].
+/// - [unit_id]: Unit identifier to insert or update.
+/// - [deps]: Forward dependency unit IDs imported by [unit_id].
+///
+/// ## Returns
+/// Updated cycle-safe [DepGraph].
+dep_graph_upsert_unit(g: DepGraph, unit_id: Utf8String, deps: [Utf8String]) -> DepGraph {
+    next_order = g.unit_order.push(unit_id);
+    next_fwd = g.forward_deps.set(unit_id, sort_dedup_units(deps));
+    dep_graph_rebuild(next_order, next_fwd)
+}
+
+/// Removes [unit_id] from [g] and rebuilds reverse/topo indices cleanly.
+///
+/// ## Params
+/// - [g]: Existing [DepGraph].
+/// - [unit_id]: Unit identifier to delete.
+///
+/// ## Returns
+/// Updated [DepGraph] with [unit_id] excised.
+dep_graph_remove_unit(g: DepGraph, unit_id: Utf8String) -> DepGraph {
+    next_order = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < g.unit_order.len;
+        u = g.unit_order[i];
+        if u != unit_id {
+            acc' = acc.push(u);
+        };
+    }.acc;
+    next_fwd = g.forward_deps.remove(unit_id);
+    dep_graph_rebuild(next_order, next_fwd)
+}
+
+/// Returns the sorted list of live units that directly depend on [unit_id].
+///
+/// ## Params
+/// - [g]: Active [DepGraph].
+/// - [unit_id]: Target dependency unit ID.
+///
+/// ## Returns
+/// Sorted dependent unit IDs (empty if none).
+dep_graph_dependents(g: DepGraph, unit_id: Utf8String) -> [Utf8String] {
+    empty: [Utf8String] = [];
+    if g.reverse_deps.contains(unit_id) then g.reverse_deps[unit_id] else empty
+}
+
+/// Returns the sorted list of forward imports recorded for [unit_id].
+///
+/// ## Params
+/// - [g]: Active [DepGraph].
+/// - [unit_id]: Target unit ID.
+///
+/// ## Returns
+/// Sorted forward dependency unit IDs (empty if none).
+dep_graph_dependencies(g: DepGraph, unit_id: Utf8String) -> [Utf8String] {
+    empty: [Utf8String] = [];
+    if g.forward_deps.contains(unit_id) then g.forward_deps[unit_id] else empty
+}
+
+/// Computes the exact transitive reverse-dependency [DirtyCone] from [dirty_roots] in topological order.
+///
+/// Strictly iterative and cycle-safe: each unit enters the BFS worklist at most once even if [g] contains
+/// cyclic imports.
+///
+/// ## Params
+/// - [g]: Active [DepGraph].
+/// - [dirty_roots]: Changed root unit IDs from the input partition.
+///
+/// ## Returns
+/// Topologically ordered [DirtyCone].
+compute_dirty_cone(g: DepGraph, dirty_roots: [Utf8String]) -> DirtyCone {
+    live_roots = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < dirty_roots.len;
+        r = dirty_roots[i];
+        if g.forward_deps.contains(r) {
+            acc' = acc.push(r);
+        };
+    }.acc;
+    roots = sort_dedup_units(live_roots);
+    init_vis = loop i {
+        initial .m: Map(Utf8String, bool) = Map();
+        while i < roots.len;
+        m' = m.set(roots[i], true);
+    }.m;
+    // Iterative reverse-edge BFS guarantees termination even on cyclic graphs.
+    closed = loop {
+        initial .head = 0;
+        initial .q = roots;
+        initial .vis = init_vis;
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        dependents = dep_graph_dependents(g, u);
+        stepped = loop j {
+            initial .nq = q;
+            initial .nv = vis;
+            while j < dependents.len;
+            v = dependents[j];
+            if !nv.contains(v) {
+                nv' = nv.set(v, true);
+                nq' = nq.push(v);
+            };
+        };
+        q' = stepped.nq;
+        vis' = stepped.nv;
+    }.vis;
+    ordered_nodes = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < g.topo_order.len;
+        u = g.topo_order[i];
+        if closed.contains(u) {
+            acc' = acc.push(u);
+        };
+    }.acc;
+    DirtyCone(roots:, ordered_nodes:, in_cone: closed)
+}
+
+/// Seeds the dynamic `must_eval` map with every dirty root in [cone].
+///
+/// ## Params
+/// - [cone]: Computed [DirtyCone].
+///
+/// ## Returns
+/// Map `root_id -> true` for all roots in [cone].
+dirty_cone_init_must_eval(cone: DirtyCone) -> Map(Utf8String, bool) {
+    loop i {
+        initial .m: Map(Utf8String, bool) = Map();
+        while i < cone.roots.len;
+        m' = m.set(cone.roots[i], true);
+    }.m
+}
+
+/// Applies export-signature early cutoff for [unit_id] after recompiling it.
+///
+/// If [force_propagate] is `false` and [cached_sig_hash] matches [new_sig_hash], downstream dependents are
+/// NOT marked in [must_eval], pruning them from the dirty cone immediately.
+///
+/// ## Params
+/// - [g]: Active [DepGraph].
+/// - [must_eval]: Current set of units scheduled for recompilation.
+/// - [unit_id]: Unit that was just recompiled.
+/// - [cached_sig_hash]: Previous cached export signature hash, or `#none` for a brand-new unit.
+/// - [new_sig_hash]: Newly computed export signature hash.
+/// - [force_propagate]: `true` when static compiler inputs changed (disables early cutoff).
+///
+/// ## Returns
+/// [CutoffStepResult] containing updated `must_eval` and whether early cutoff fired.
+dirty_cone_propagate_signature(
+    g: DepGraph,
+    must_eval: Map(Utf8String, bool),
+    unit_id: Utf8String,
+    cached_sig_hash: int | #none,
+    new_sig_hash: int,
+    force_propagate: bool,
+) -> CutoffStepResult {
+    is_cutoff = !force_propagate
+        && match cached_sig_hash { #none -> false, prev_h -> prev_h == new_sig_hash };
+    if is_cutoff { CutoffStepResult(must_eval:, cut_off: true) } else {
+        dependents = dep_graph_dependents(g, unit_id);
+        next_must = loop i {
+            initial .m = must_eval;
+            while i < dependents.len;
+            m' = m.set(dependents[i], true);
+        }.m;
+        CutoffStepResult(must_eval: next_must, cut_off: false)
+    }
+}
+
+/// Simulates export-signature early-cutoff pruning across [cone] given [unchanged_sigs].
+///
+/// ## Params
+/// - [g]: Active [DepGraph].
+/// - [cone]: Computed [DirtyCone].
+/// - [unchanged_sigs]: Map `unit_id -> true` for units whose recompiled export signature matched cache.
+///
+/// ## Returns
+/// Tuple `(surviving_units, pruned_units)` in topological order.
+dirty_cone_prune_offline(g: DepGraph, cone: DirtyCone, unchanged_sigs: Map(Utf8String, bool)) -> (
+    [Utf8String],
+    [Utf8String],
+) {
+    res = loop i {
+        initial .must = dirty_cone_init_must_eval(cone);
+        initial .surviving: [Utf8String] = [];
+        initial .pruned: [Utf8String] = [];
+        while i < cone.ordered_nodes.len;
+        u = cone.ordered_nodes[i];
+        if !must.contains(u) {
+            pruned' = pruned.push(u);
+        } else {
+            surviving' = surviving.push(u);
+            sig_same = unchanged_sigs.contains(u) && unchanged_sigs[u];
+            if !sig_same {
+                step = dirty_cone_propagate_signature(g, must, u, #none, 0, true);
+                must' = step.must_eval;
+            };
+        };
+    };
+    (res.surviving, res.pruned)
+}

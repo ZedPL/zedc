@@ -1,0 +1,454 @@
+//! Rewriter state, work-stack frame types, and primitive state helpers for the single-pass explicit-stack
+//! contification rewriter.
+//!
+//! Mirrors: crates/zed-zir/src/contify_rewrite.rs (`Rewriter`, `WorkFrame`, `FinishFrame`,
+//! `ElseHandleFinish`, `ThetaLoopFinish`, `RegionFrame`, `RegionFinish`, `DeliverTarget`, and the methods
+//! `record`, `create_region`, `set_region_results`, `emit_const`, `src_region`, `src_node`,
+//! `dst_region_params`, `bind_val`, `restore_to`, `record_scope_err`, `map_val`, `push_region_frame`).
+//! `rewrite_module`, `Rewriter::new`, and the driver loop live in `zir.contify_rewrite`; every `&mut self`
+//! method becomes a function taking and returning the [Rewriter] value.
+
+import zir.builder.{ModuleBuilder, ParamSpec, builder_create_region, builder_set_region_results};
+import zir.builder_emit.{builder_emit_const};
+import zir.contify_lower.{ExitId, ExitTable, WrapStep, exit_table_is_direct, exit_table_new, exit_table_push};
+import zir.contify_meta.{ContifyMetaIndex, TailReachIndex};
+import zir.contify_types.{
+    HostGroup,
+    LambdaInfo,
+    OptNodeId,
+    OptRegionId,
+    OptValueId,
+    PlannedContify,
+    contify_decision_is_contified,
+};
+import zir.error.{ZirError};
+import zir.facts.{EdgeFact};
+import zir.ir.{Node, Region, RegionKind, ZirModule, zir_node_span};
+import zir.ir_ops.{ConstVal, ElseArm, ForkMode, JoinMode, ParBoolOp};
+import zir.rc_liveness.{liveness_region};
+import ds.dense_map.{dense_map_get};
+import span.types.{Span, span_synthetic};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Continuation applied to a lowered region's final value tuple.
+///
+/// ## Variants
+/// - [#setResults]: `(dst_region)` sets the region results directly.
+/// - [#setElseBodyResults]: `(dst_region, wrap_exit, span)` wraps a direct tuple for a capturing `ElseBody`.
+/// - [#wrapExit]: `(dst_region, wrap_steps, span, next)` wraps with peeled steps, then continues with `next`.
+/// - [#rotateThetaBodyResults]: `(theta_body, outer_count)` rotates the loop tuple into `ThetaBody` results.
+/// - [#returnToParent]: delivers the tuple to the nearest enclosing lowering frame.
+/// - [#dispatchHostGroup]: `(group_id, dst_region, outer_exit, span, next)` dispatches a hosted group entry.
+type RegionFinish = #setResults(RegionId)
+    | #setElseBodyResults(RegionId, ExitId, Span)
+    | #wrapExit(RegionId, [WrapStep], Span, RegionFinish)
+    | #rotateThetaBodyResults(RegionId, int)
+    | #returnToParent
+    | #dispatchHostGroup(int, RegionId, ExitId, Span, RegionFinish);
+
+/// Destination for the outputs of a deferred structural node.
+///
+/// ## Variants
+/// - [#bindOldNode]: binds the outputs to the source node's outputs.
+/// - [#parentTail]: delivers the outputs as the enclosing frame's produced exit tuple.
+/// - [#finish]: applies a [RegionFinish] to the outputs.
+type DeliverTarget = #bindOldNode(NodeId) | #parentTail | #finish(RegionFinish);
+
+/// Deferred `Lambda` emission (Rust `FinishFrame::Lambda`).
+struct LambdaFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    body_rid: RegionId,
+    param_count: int,
+    result_count: int,
+    captures: [ValueId],
+    fact: EdgeFact,
+    span: Span,
+}
+
+/// Deferred `Gamma` emission (Rust `FinishFrame::Gamma`).
+struct GammaFinish {
+    dst_region: RegionId,
+    pred: ValueId,
+    forwarded: [ValueId],
+    branches: [RegionId],
+    out_facts: [EdgeFact],
+    span: Span,
+    deliver: DeliverTarget,
+}
+
+/// Deferred `Theta` emission (Rust `FinishFrame::Theta`).
+struct ThetaFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    body_rid: RegionId,
+    carried: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+}
+
+/// Deferred `ElseHandle` emission.
+struct ElseHandleFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    body_rid: RegionId,
+    arms: [ElseArm],
+    default_arm: OptRegionId,
+    forwarded: [ValueId],
+    out_facts: [EdgeFact],
+    span: Span,
+    is_tail_capture: bool,
+}
+
+/// Deferred `Theta` emission for a contified loop group.
+struct ThetaLoopFinish {
+    dst_region: RegionId,
+    theta_body: RegionId,
+    init_carried: [ValueId],
+    carried_facts: [EdgeFact],
+    outer_count: int,
+    span: Span,
+    deliver: DeliverTarget,
+}
+
+/// Deferred `ParBool` emission.
+struct ParBoolFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    op: ParBoolOp,
+    full_scan: bool,
+    inputs: [ValueId],
+    branches: [RegionId],
+    out_fact: EdgeFact,
+    span: Span,
+}
+
+/// Deferred `ParFork` emission.
+struct ParForkFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    join_mode: JoinMode,
+    fork_mode: ForkMode,
+    spec_arm_mask: int,
+    guard: OptValueId,
+    forwarded: [ValueId],
+    branches: [RegionId],
+    out_facts: [EdgeFact],
+    span: Span,
+}
+
+/// Deferred `DagSchedule` emission.
+struct DagScheduleFinish {
+    old_node: NodeId,
+    dst_region: RegionId,
+    fork_mode: ForkMode,
+    schedule_idx: int,
+    guard: OptValueId,
+    outer_inputs: [ValueId],
+    chunks: [RegionId],
+    out_facts: [EdgeFact],
+    span: Span,
+}
+
+/// Deferred work executed after all child regions of a structural node are lowered.
+///
+/// ## Variants
+/// - [#lambda], [#gamma], [#theta], [#elseHandle], [#thetaLoop]: deferred node emissions.
+/// - [#parBool], [#parFork], [#dagSchedule]: deferred parallel node emissions.
+/// - [#deliverDirectBranch]: `(dst_region, vals)` sets a direct-exit branch's results.
+/// - [#restoreUndo]: restores the value map to an undo-log mark.
+type FinishFrame = #lambda(LambdaFinish)
+    | #gamma(GammaFinish)
+    | #theta(ThetaFinish)
+    | #elseHandle(ElseHandleFinish)
+    | #thetaLoop(ThetaLoopFinish)
+    | #parBool(ParBoolFinish)
+    | #parFork(ParForkFinish)
+    | #dagSchedule(DagScheduleFinish)
+    | #deliverDirectBranch(RegionId, [ValueId])
+    | #restoreUndo(int);
+
+/// Resumable lowering state of one source region copied into a destination region.
+struct RegionFrame {
+    src_region: RegionId,
+    dst_region: RegionId,
+    nodes: [NodeId],
+    cursor: int,
+    inlined: bool,
+    in_capture: bool,
+    exit_id: ExitId,
+    entered: bool,
+    undo_mark: int,
+    kp_mark: int,
+    init_bindings: [(ValueId, ValueId)],
+    tail_handled: bool,
+    produced_exit: #none | #some([ValueId]),
+    finish: RegionFinish,
+}
+
+/// One entry of the rewriter's explicit work stack.
+type WorkFrame = #lowerRegion(RegionFrame) | #finish(FinishFrame);
+
+/// Complete state of one module rewrite pass.
+///
+/// ## Fields
+/// - [src]: Source module.
+/// - [planned]: Contification plan.
+/// - [builder]: Destination module builder.
+/// - [first_err]: First error recorded during the pass.
+/// - [exits]: Exit-contract arena.
+/// - [func_map]: Destination `FuncId` per source `FuncId`.
+/// - [region_map]: Destination region per source region.
+/// - [val_map]: Destination value currently bound to each source value.
+/// - [ever_val_map]: Persistent destination value recorded for each source value.
+/// - [undo]: Undo log of `(old, previous binding)` pairs.
+/// - [stack]: Explicit work stack.
+/// - [meta]: Remap and keypath lookup index.
+/// - [tail_reach]: Tail-lowering reachability index.
+/// - [pending_kps]: Queued `(keypath index, new value)` transfers.
+struct Rewriter {
+    src: ZirModule,
+    planned: PlannedContify,
+    builder: ModuleBuilder,
+    first_err: #none | #some(ZirError),
+    exits: ExitTable,
+    func_map: [FuncId],
+    region_map: [OptRegionId],
+    val_map: [OptValueId],
+    ever_val_map: [OptValueId],
+    undo: [(ValueId, OptValueId)],
+    stack: [WorkFrame],
+    meta: ContifyMetaIndex,
+    tail_reach: TailReachIndex,
+    pending_kps: [(int, ValueId)],
+}
+
+/// Records [e] as the first error unless one is already recorded (error arm of Rust `Rewriter::record`).
+rewriter_record(rw: Rewriter, e: ZirError) -> Rewriter = match rw.first_err {
+    #none -> rw with { first_err = #some(e) },
+    #some(_) -> rw,
+};
+
+/// Returns `planned.groups[gid]`, or an empty group when out of range.
+rewriter_group(rw: Rewriter, gid: int) -> HostGroup {
+    i = gid;
+    if i >= 0 && i < rw.planned.groups.len { rw.planned.groups[i] } else {
+        HostGroup(
+            host_region: 0,
+            kind: #gammaJoin,
+            members: [],
+            slot_facts: [],
+            single_entry: #none,
+            has_direct_exit: false,
+        )
+    }
+}
+
+/// Returns `planned.flow.lambdas[l]`, or a zero lambda record when out of range.
+rewriter_lambda(rw: Rewriter, l: int) -> LambdaInfo {
+    i = l;
+    if i >= 0 && i < rw.planned.flow.lambdas.len { rw.planned.flow.lambdas[i] } else {
+        LambdaInfo(idx: 0, node: 0, owner_region: 0, body: 0, output_val: 0, param_count: 0, result_count: 0)
+    }
+}
+
+/// Returns `true` when plan entry [l] is contified.
+rewriter_entry_contified(rw: Rewriter, l: int) -> bool {
+    i = l;
+    if i >= 0 && i < rw.planned.plan.entries.len {
+        contify_decision_is_contified(rw.planned.plan.entries[i].decision)
+    } else { false }
+}
+
+/// Creates a destination region, recording any error and returning `(0, [])` on failure.
+rewriter_create_region(rw: Rewriter, kind: RegionKind, specs: [ParamSpec]) -> (
+    Rewriter,
+    RegionId,
+    [ValueId],
+) {
+    empty_vals: [ValueId] = [];
+    match builder_create_region(rw.builder, kind, specs) {
+        #err(e) -> (rewriter_record(rw, e), 0, empty_vals),
+        (b1, rid, ps) -> (rw with { builder = b1 }, rid, ps),
+    }
+}
+
+/// Sets the results of destination region [rid], recording any error.
+rewriter_set_region_results(
+    rw: Rewriter,
+    rid: RegionId,
+    vals: [ValueId],
+) -> Rewriter = match builder_set_region_results(rw.builder, rid, vals) {
+    #err(e) -> rewriter_record(rw, e),
+    b1 -> rw with { builder = b1 },
+};
+
+/// Emits a constant into [rid] and returns its value (`0` on recorded failure).
+rewriter_emit_const(rw: Rewriter, rid: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
+    Rewriter,
+    ValueId,
+) = match builder_emit_const(rw.builder, rid, val, fact, span) {
+    #err(e) -> (rewriter_record(rw, e), 0),
+    (b1, _nid, vid) -> (rw with { builder = b1 }, vid),
+};
+
+/// Returns source region [rid], or `#none` when out of range.
+rewriter_src_region(rw: Rewriter, rid: RegionId) -> #none | #some(Region) {
+    r = rid;
+    if r >= 0 && r < rw.src.regions.len { #some(rw.src.regions[r]) } else { #none }
+}
+
+/// Returns the params of source region [rid], or `[]` when out of range.
+rewriter_src_region_params(rw: Rewriter, rid: RegionId) -> [ValueId] {
+    empty_vals: [ValueId] = [];
+    match rewriter_src_region(rw, rid) { #none -> empty_vals, #some(r) -> r.params }
+}
+
+/// Returns source node [nid], or `#none` when out of range.
+rewriter_src_node(rw: Rewriter, nid: NodeId) -> #none | #some(Node) {
+    n = nid;
+    if n >= 0 && n < rw.src.nodes.len { #some(rw.src.nodes[n]) } else { #none }
+}
+
+/// Returns the params of destination region [rid], or `[]` when out of range.
+rewriter_dst_region_params(rw: Rewriter, rid: RegionId) -> [ValueId] {
+    r = rid;
+    if r >= 0 && r < rw.builder.module.regions.len { rw.builder.module.regions[r].params } else { [] }
+}
+
+/// Returns the span of source node [nid], or the synthetic span.
+rewriter_node_span(rw: Rewriter, nid: NodeId) -> Span = match zir_node_span(rw.src, nid) {
+    #none -> span_synthetic(),
+    #some(s) -> s,
+};
+
+/// Returns the tail node of source region [rid], or `#none`.
+rewriter_tail_node(rw: Rewriter, rid: RegionId) -> OptNodeId {
+    r = rid;
+    if r >= 0 && r < rw.planned.flow.hierarchy.tail_node.len { rw.planned.flow.hierarchy.tail_node[r] } else {
+        #none
+    }
+}
+
+/// Binds [old] to [new_v] and logs the previous binding for [rewriter_restore_to].
+rewriter_bind_val(rw: Rewriter, old: ValueId, new_v: ValueId) -> Rewriter {
+    idx = old;
+    // Detach `undo`, `val_map`, and `ever_val_map` so Perceus mutates all three in place (`RC=1`).
+    u0 = rw.undo;
+    vm0 = rw.val_map;
+    evm0 = rw.ever_val_map;
+    rw0 = rw with { undo = [], val_map = [], ever_val_map = [] };
+    prev: OptValueId = if idx >= 0 && idx < vm0.len { vm0[idx] } else { #none };
+    vm1 = if idx >= 0 && idx < vm0.len { vm0.set(idx, #some(new_v)) } else { vm0 };
+    evm1 = if idx >= 0 && idx < evm0.len { evm0.set(idx, #some(new_v)) } else { evm0 };
+    rw0 with { undo = u0.push((old, prev)), val_map = vm1, ever_val_map = evm1 }
+}
+
+/// Unwinds the undo log down to [mark], restoring every previous binding.
+rewriter_restore_to(rw: Rewriter, mark: int) -> Rewriter {
+    // Detach `undo` and `val_map` before unwinding so Perceus mutates both in place (`RC=1`).
+    u0 = rw.undo;
+    vm0 = rw.val_map;
+    rw0 = rw with { undo = [], val_map = [] };
+    fin = loop {
+        initial .undo = u0;
+        initial .vm = vm0;
+        while undo.len > mark && undo.len > 0;
+        (rest, ent) = undo.pop();
+        (old, prev) = ent;
+        undo' = rest;
+        if old >= 0 && old < vm.len {
+            vm' = vm.set(old, prev);
+        };
+    };
+    rw0 with { undo = fin.undo, val_map = fin.vm }
+}
+
+/// Records a `#scopeViolation` for [value] used in [use_region].
+rewriter_record_scope_err(rw: Rewriter, value: ValueId, use_region: RegionId) -> Rewriter {
+    v = value;
+    def_region = if v >= 0 && v < rw.src.values.len { rw.src.values[v].region } else { use_region };
+    rewriter_record(rw, #scopeViolation(value, def_region, use_region, #none))
+}
+
+/// Returns the destination value bound to [old], recording a scope violation and returning `0` if unbound.
+rewriter_map_val(rw: Rewriter, old: ValueId) -> (Rewriter, ValueId) {
+    v = old;
+    opt: OptValueId = if v >= 0 && v < rw.val_map.len { rw.val_map[v] } else { #none };
+    match opt { #some(mapped) -> (rw, mapped), #none -> (rewriter_record_scope_err(rw, old, 0), 0) }
+}
+
+/// Pushes [w] onto the work stack.
+rewriter_push_work(rw: Rewriter, w: WorkFrame) -> Rewriter {
+    // Detach `stack` before `push()` so Perceus appends in place (`RC=1`).
+    stk = rw.stack;
+    rw0 = rw with { stack = [] };
+    rw0 with { stack = stk.push(w) }
+}
+
+/// Returns the canonical node order of source region [rid] from the liveness analysis.
+local region_node_order(rw: Rewriter, rid: RegionId) -> [NodeId] {
+    empty_nodes: [NodeId] = [];
+    match liveness_region(rw.planned.flow.liveness, rid) { #none -> empty_nodes, #some(r) -> r.node_order }
+}
+
+/// Wraps [exit_id] and [finish] in a group-entry exit when [src_region] hosts a multi-entry group.
+local enter_hosted_group(
+    rw: Rewriter,
+    src_region: RegionId,
+    dst_region: RegionId,
+    exit_id: ExitId,
+    finish: RegionFinish,
+) -> (Rewriter, ExitId, RegionFinish) = match dense_map_get(rw.planned.region_host_group, src_region) {
+    #none -> (rw, exit_id, finish),
+    gid -> match rewriter_group(rw, gid).single_entry {
+        #some(_, _) -> (rw, exit_id, finish),
+        #none -> {
+            // Detach `exits` before pushing so Perceus appends in place (`RC=1`).
+            ex0 = rw.exits;
+            rw0 = rw with { exits = exit_table_new() };
+            (ex1, inner_exit) = exit_table_push(ex0, #enterGroup(gid, exit_id));
+            span = match rewriter_tail_node(rw0, src_region) {
+                #none -> span_synthetic(),
+                #some(n) -> rewriter_node_span(rw0, n),
+            };
+            (rw0 with { exits = ex1 }, inner_exit, #dispatchHostGroup(gid, dst_region, exit_id, span, finish))
+        },
+    },
+};
+
+/// Pushes a fresh [RegionFrame] lowering [src_region] into [dst_region].
+rewriter_push_region_frame(
+    rw: Rewriter,
+    src_region: RegionId,
+    dst_region: RegionId,
+    inlined: bool,
+    exit_id: ExitId,
+    init_bindings: [(ValueId, ValueId)],
+    finish: RegionFinish,
+) -> Rewriter {
+    (rw1, ex, fin) = enter_hosted_group(rw, src_region, dst_region, exit_id, finish);
+    nodes = region_node_order(rw1, src_region);
+    capture_finish = match fin {
+        (#wrapExit(_, _, _, _) | #setElseBodyResults(_, _, _) | #dispatchHostGroup(_, _, _, _, _)) -> true,
+        (#setResults(_) | #rotateThetaBodyResults(_, _) | #returnToParent) -> false,
+    };
+    in_capture = inlined || !exit_table_is_direct(rw1.exits, ex) || capture_finish;
+    frame = RegionFrame(
+        src_region:,
+        dst_region:,
+        nodes:,
+        cursor: 0,
+        inlined:,
+        in_capture:,
+        exit_id: ex,
+        entered: false,
+        undo_mark: 0,
+        kp_mark: 0,
+        init_bindings:,
+        tail_handled: false,
+        produced_exit: #none,
+        finish: fin,
+    );
+    rewriter_push_work(rw1, #lowerRegion(frame))
+}

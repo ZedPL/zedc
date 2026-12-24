@@ -1,0 +1,458 @@
+//! Direct `zir.rec.lower_euler_plan_to_zir` delegation and RVSDG module splicer for pure tagged-atom
+//! recursive `.fold` and `.map` plans (`R4-02a/fold-map-rec`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs
+
+import intern.interner.{SymId, interner_intern};
+import span.types.{Span};
+import zir.builder.{ParamSpec, param_spec_new};
+import zir.builder_emit.{builder_emit_apply};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.ir.{
+    ZirModule,
+    zir_const_val,
+    zir_edge_fact,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ApplyTarget, NodeKind};
+import zir.rec.{euler_tour_plan_new_fold, euler_tour_plan_new_map, lower_euler_plan_to_zir};
+import zir.rec.types.{EulerLoweredIr, EulerTourPlan, RecZirError, ZirRecFoldOp, ZirRecMapOp};
+import check.elab.lower_expr_step.{
+    ZirLowerer,
+    zir_create_region,
+    zir_emit_apply,
+    zir_emit_const,
+    zir_emit_prim,
+    zir_emit_theta,
+    zir_set_region_results,
+};
+import check.elab.lower_gen.rec_zir_work_types.{zir_begin_function_rec, zir_emit_gamma_multi};
+import check.s4_core.plan_types.{RecShapeGraph};
+import check.s4_core.util.{get_int_or};
+
+/// Fallback zero handle id (`0`).
+local ZERO_ID = 0;
+
+/// Single-element count threshold (`1`).
+local SINGLE_COUNT = 1;
+
+/// Worklist command for iterative RVSDG region-tree splicing.
+local type SpliceStep = #populate(RegionId) | #emitNode(RegionId, NodeId) | #setResults(RegionId);
+
+/// Mutable remapping state threaded through the iterative Euler-IR splicer.
+local struct SpliceState { ctx: ZirLowerer, reg_map: Map(int, RegionId), val_map: Map(int, ValueId) }
+
+/// Builds a `tag.raw -> is_multi_arg` lookup table from [plan] and [multi_flags]. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::collect_multi_arg_tags`.
+local collect_multi_arg_tags(plan: EulerTourPlan, multi_flags: [[bool]]) -> Map(int, bool) = loop m_idx {
+    initial .out: Map(int, bool) = Map();
+    while m_idx < plan.members.len;
+    member = plan.members[m_idx];
+    flags: [bool] = if m_idx < multi_flags.len { multi_flags[m_idx] } else { [] };
+    out' = loop v_idx {
+        initial .acc = out;
+        while v_idx < member.variants.len;
+        v = member.variants[v_idx];
+        is_multi = if v_idx < flags.len { flags[v_idx] } else { v.slots.len > SINGLE_COUNT };
+        acc*.set(v.tag.raw, is_multi);
+    }.acc;
+}.out;
+
+/// Looks up the `EdgeFact` for [vid] in [src], defaulting to `edge_fact_unknown()`.
+local src_edge_fact(src: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(src, vid) {
+    #none -> edge_fact_unknown(),
+    #some(ef) -> ef,
+};
+
+/// Builds `[ParamSpec]` from a source region's parameter `ValueId` list.
+local region_param_specs(src: ZirModule, params: [ValueId]) -> [ParamSpec] = loop i {
+    initial .out: [ParamSpec] = [];
+    while i < params.len;
+    out*.push(param_spec_new(src_edge_fact(src, params[i])));
+}.out;
+
+/// Records pairwise `src_params[i] -> dst_params[i]` entries in [val_map].
+local insert_param_pairs(val_map: Map(int, ValueId), src_params: [ValueId], dst_params: [ValueId]) -> Map(
+    int,
+    ValueId,
+) = loop i {
+    initial .vm = val_map;
+    while i < src_params.len && i < dst_params.len;
+    vm*.set(src_params[i], dst_params[i]);
+}.vm;
+
+/// Filters and maps a list of source `ValueId`s through [val_map].
+local map_values(val_map: Map(int, ValueId), src_vals: [ValueId]) -> [ValueId] = loop i {
+    initial .out: [ValueId] = [];
+    while i < src_vals.len;
+    out' = match val_map.get(src_vals[i]) { #notFound -> out, dv -> out.push(dv) };
+}.out;
+
+/// Returns child `RegionId`s directly owned by [kind] inside [src]. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::child_regions_of`.
+local child_regions_of(src: ZirModule, kind: NodeKind) -> [RegionId] = match kind {
+    #gamma(branches) -> match zir_region_pool_slice(src, branches) { #none -> [], #some(rs) -> rs },
+    #theta(body) -> [body],
+    #lambda(body, _, _) -> [body],
+    _ -> [],
+};
+
+/// Ensures source region [s_rid] has a corresponding destination region and parameter mapping in [st].
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::ensure_mapped_region`.
+local ensure_mapped_region(st: SpliceState, src: ZirModule, s_rid: RegionId) -> SpliceState {
+    match st.reg_map.get(s_rid) {
+        #notFound -> match src.regions[s_rid] {
+            #outOfBounds -> st,
+            s_reg -> {
+                pspecs = region_param_specs(src, s_reg.params);
+                (c1, d_rid, d_params) = zir_create_region(st.ctx, s_reg.kind, pspecs);
+                rm1 = st.reg_map.set(s_rid, d_rid);
+                vm1 = insert_param_pairs(st.val_map, s_reg.params, d_params);
+                SpliceState(ctx: c1, reg_map: rm1, val_map: vm1)
+            },
+        },
+        _ -> st,
+    }
+}
+
+/// Flattens a `TupleMake` argument into direct multi-slot `AtomWrap` operands when applicable. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::flatten_multi_atom_inputs`.
+local flatten_multi_atom_inputs(
+    src: ZirModule,
+    tup_vid: ValueId,
+    d_ins: [ValueId],
+    val_map: Map(int, ValueId),
+) -> [ValueId] = match src.values[tup_vid] {
+    #outOfBounds -> d_ins,
+    vdef -> match vdef.origin {
+        #nodeOutput(node, out_idx) -> if out_idx != ZERO_ID { d_ins } else {
+            match src.nodes[node] {
+                #outOfBounds -> d_ins,
+                nd -> match nd.kind {
+                    #prim(#tupleMake) -> match zir_node_inputs(src, node) {
+                        #none -> d_ins,
+                        #some(raw_ins) -> if raw_ins.len > SINGLE_COUNT {
+                            map_values(val_map, raw_ins)
+                        } else { d_ins },
+                    },
+                    _ -> d_ins,
+                },
+            }
+        },
+        _ -> d_ins,
+    },
+};
+
+/// Emits one remapped RVSDG node of [kind] into destination region [d_rid]. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_spliced_node_kind`.
+local emit_spliced_node_kind(
+    ctx: ZirLowerer,
+    src: ZirModule,
+    d_rid: RegionId,
+    kind: NodeKind,
+    s_ins: [ValueId],
+    d_ins: [ValueId],
+    out_facts: [EdgeFact],
+    multi_tags: Map(int, bool),
+    func_map: Map(int, FuncId),
+    reg_map: Map(int, RegionId),
+    val_map: Map(int, ValueId),
+    span: Span,
+) -> (ZirLowerer, [ValueId]) {
+    first_fact = if out_facts.len > 0 { out_facts[ZERO_ID] } else { edge_fact_unknown() };
+    match kind {
+        #constVal(cid) -> {
+            cval = match zir_const_val(src, cid) { #none -> #unit, #some(cv) -> cv };
+            (c1, vid) = zir_emit_const(ctx, d_rid, cval, first_fact, span);
+            (c1, [vid])
+        },
+        #prim(#atomWrap(tag)) -> {
+            is_multi = multi_tags.get(tag.raw) else #notFound -> @sentinel false;
+            ins = if is_multi && s_ins.len == SINGLE_COUNT {
+                flatten_multi_atom_inputs(src, get_int_or(s_ins, ZERO_ID, ZERO_ID), d_ins, val_map)
+            } else { d_ins };
+            (c1, vid) = zir_emit_prim(ctx, d_rid, #atomWrap(tag), ins, first_fact, span);
+            (c1, [vid])
+        },
+        #prim(op) -> {
+            (c1, vid) = zir_emit_prim(ctx, d_rid, op, d_ins, first_fact, span);
+            (c1, [vid])
+        },
+        #apply(target) -> {
+            d_target: ApplyTarget = match target {
+                #direct(f) -> #direct(func_map.get(f) else #notFound -> @sentinel f),
+                #indirect -> #indirect,
+            };
+            match builder_emit_apply(ctx.builder, d_rid, d_target, d_ins, out_facts, span) {
+                #err(ze) -> (ctx with { err = #zir(ze) }, []),
+                (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+            }
+        },
+        #gamma(branches) -> {
+            s_brs: [RegionId] = match zir_region_pool_slice(src, branches) { #none -> [], #some(rs) -> rs };
+            d_brs = loop i {
+                initial .acc: [RegionId] = [];
+                while i < s_brs.len;
+                acc' = match reg_map.get(s_brs[i]) { #notFound -> acc, dr -> acc.push(dr) };
+            }.acc;
+            if d_ins.len == ZERO_ID { (ctx, []) } else {
+                pred = get_int_or(d_ins, ZERO_ID, ZERO_ID);
+                fwd = d_ins.slice(SINGLE_COUNT, d_ins.len);
+                zir_emit_gamma_multi(ctx, d_rid, pred, fwd, d_brs, out_facts, span)
+            }
+        },
+        #theta(body) -> {
+            d_body = reg_map.get(body) else #notFound -> @sentinel body;
+            zir_emit_theta(ctx, d_rid, d_body, d_ins, out_facts, span)
+        },
+        _ -> (ctx, []),
+    }
+}
+
+/// Splices one source node [nid] from [s_rid] into its mapped destination region. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::splice_single_node`.
+local splice_single_node(
+    st: SpliceState,
+    src: ZirModule,
+    s_rid: RegionId,
+    nid: NodeId,
+    multi_tags: Map(int, bool),
+    func_map: Map(int, FuncId),
+    span: Span,
+) -> SpliceState = match st.reg_map.get(s_rid) {
+    #notFound -> st,
+    d_rid -> match src.nodes[nid] {
+        #outOfBounds -> st,
+        node -> {
+            s_ins: [ValueId] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+            s_outs: [ValueId] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+            d_ins = map_values(st.val_map, s_ins);
+            out_facts = loop i {
+                initial .acc: [EdgeFact] = [];
+                while i < s_outs.len;
+                acc*.push(src_edge_fact(src, s_outs[i]));
+            }.acc;
+            (c1, d_outs) = emit_spliced_node_kind(
+                st.ctx,
+                src,
+                d_rid,
+                node.kind,
+                s_ins,
+                d_ins,
+                out_facts,
+                multi_tags,
+                func_map,
+                st.reg_map,
+                st.val_map,
+                span,
+            );
+            st with { ctx = c1, val_map = insert_param_pairs(st.val_map, s_outs, d_outs) }
+        },
+    },
+};
+
+/// Pushes child regions and nodes of source region [s_rid] onto the splice worklist stack.
+local populate_splice_region(st: SpliceState, src: ZirModule, s_rid: RegionId, stack: [SpliceStep]) -> (
+    SpliceState,
+    [SpliceStep],
+) = match src.regions[s_rid] {
+    #outOfBounds -> (st, stack),
+    reg -> {
+        s0 = stack.push(#setResults(s_rid));
+        res = loop i {
+            initial .cur = st;
+            initial .stk = s0;
+            while i < reg.nodes.len;
+            idx = reg.nodes.len - SINGLE_COUNT - i;
+            nid = get_int_or(reg.nodes, idx, ZERO_ID);
+            stk1 = stk.push(#emitNode(s_rid, nid));
+            (cur', stk') = match src.nodes[nid] {
+                #outOfBounds -> (cur, stk1),
+                node -> {
+                    kids = child_regions_of(src, node.kind);
+                    inner = loop k {
+                        initial .c = cur;
+                        initial .sk = stk1;
+                        while k < kids.len;
+                        child_rid = kids[k];
+                        c' = ensure_mapped_region(c, src, child_rid);
+                        sk*.push(#populate(child_rid));
+                    };
+                    (inner.c, inner.sk)
+                },
+            };
+        };
+        (res.cur, res.stk)
+    },
+};
+
+/// Iteratively splices a source region tree rooted at [root_src_rid] into `st.ctx.builder`. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::splice_region_tree`.
+local splice_region_tree(
+    st: SpliceState,
+    src: ZirModule,
+    root_src_rid: RegionId,
+    multi_tags: Map(int, bool),
+    func_map: Map(int, FuncId),
+    span: Span,
+) -> SpliceState = loop {
+    initial .cur = st;
+    initial .stk: [SpliceStep] = [#populate(root_src_rid)];
+    while stk.len > 0;
+    (rest, step) = stk.pop();
+    (cur', stk') = match step {
+        #populate(s_rid) -> populate_splice_region(cur, src, s_rid, rest),
+        #emitNode(s_rid, nid) -> (splice_single_node(cur, src, s_rid, nid, multi_tags, func_map, span), rest),
+        #setResults(s_rid) -> {
+            next_cur = match src.regions[s_rid] {
+                #outOfBounds -> cur,
+                reg -> match cur.reg_map.get(s_rid) {
+                    #notFound -> cur,
+                    d_rid -> {
+                        res_vals = map_values(cur.val_map, reg.results);
+                        cur with { ctx = zir_set_region_results(cur.ctx, d_rid, res_vals) }
+                    },
+                },
+            };
+            (next_cur, rest)
+        },
+    };
+}.cur;
+
+/// Splices all functions and RVSDG regions of [lowered] into `ctx.builder`, returning the remapped driver
+/// `FuncId`. Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::splice_euler_ir`.
+splice_euler_ir(
+    ctx: ZirLowerer,
+    lowered: EulerLoweredIr,
+    multi_flags: [[bool]],
+    safe_sym: SymId,
+    span: Span,
+) -> (ZirLowerer, FuncId) {
+    src = lowered.module;
+    multi_tags = collect_multi_arg_tags(lowered.plan, multi_flags);
+    pass1 = loop src_fid {
+        initial .c = ctx;
+        initial .fm: Map(int, FuncId) = Map();
+        initial .rm: Map(int, RegionId) = Map();
+        initial .vm: Map(int, ValueId) = Map();
+        while src_fid < src.funcs.len;
+        fdef = src.funcs[src_fid];
+        (c', fm', rm', vm') = match src.regions[fdef.body] {
+            #outOfBounds -> (c, fm, rm, vm),
+            body_reg -> {
+                pspecs = region_param_specs(src, body_reg.params);
+                (c1, dst_fid, dst_body, dst_params) = zir_begin_function_rec(c, safe_sym, pspecs, span);
+                (
+                    c1,
+                    fm.set(src_fid, dst_fid),
+                    rm.set(fdef.body, dst_body),
+                    insert_param_pairs(vm, body_reg.params, dst_params),
+                )
+            },
+        };
+    };
+    st0 = SpliceState(ctx: pass1.c, reg_map: pass1.rm, val_map: pass1.vm);
+    st_fin = loop i {
+        initial .cur = st0;
+        while i < src.funcs.len;
+        cur' = splice_region_tree(cur, src, src.funcs[i].body, multi_tags, pass1.fm, span);
+    }.cur;
+    driver_fid = pass1.fm.get(lowered.driver_fn) else #notFound -> @sentinel ZERO_ID;
+    (st_fin.ctx, driver_fid)
+}
+
+/// Lowers [plan_res], splices the resulting RVSDG module into [ctx], and emits a direct call to the driver.
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_lowered_euler_driver`.
+local emit_lowered_euler_driver(
+    ctx: ZirLowerer,
+    plan_res: #ok(EulerTourPlan) | #err(RecZirError),
+    multi_flags: [[bool]],
+    method_sym: SymId,
+    recv_val: ValueId,
+    cb_arr: ValueId,
+    ret_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) = match plan_res {
+    #err(_) -> (ctx with { err = #unsupportedExpr("invalid recursive Euler plan", span) }, ZERO_ID),
+    #ok(plan) -> {
+        (lowered_res, _tmp_it) = lower_euler_plan_to_zir(plan, ctx.interner);
+        match lowered_res {
+            #err(_) -> (ctx with { err = #unsupportedExpr("invalid recursive Euler plan", span) }, ZERO_ID),
+            #ok(lowered) -> {
+                (c1, driver_fid) = splice_euler_ir(ctx, lowered, multi_flags, method_sym, span);
+                zir_emit_apply(c1, c1.cur_region, #direct(driver_fid), [recv_val, cb_arr], ret_fact, span)
+            },
+        }
+    },
+};
+
+/// Lowers a pure tagged-atom recursive `.fold` call with explicit [multi_flags], [method_sym], and
+/// [algs_arr]. Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_fold_call`.
+emit_pure_euler_fold_call_with_args(
+    ctx: ZirLowerer,
+    op: ZirRecFoldOp,
+    multi_flags: [[bool]],
+    method_sym: SymId,
+    recv_val: ValueId,
+    algs_arr: ValueId,
+    ret_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    plan_res = euler_tour_plan_new_fold(op, ctx.interner);
+    emit_lowered_euler_driver(ctx, plan_res, multi_flags, method_sym, recv_val, algs_arr, ret_fact, span)
+}
+
+/// Lowers a pure tagged-atom recursive `.map` call with explicit [multi_flags], [method_sym], and
+/// [mappers_arr]. Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_map_call`.
+emit_pure_euler_map_call_with_args(
+    ctx: ZirLowerer,
+    op: ZirRecMapOp,
+    multi_flags: [[bool]],
+    method_sym: SymId,
+    recv_val: ValueId,
+    mappers_arr: ValueId,
+    ret_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    plan_res = euler_tour_plan_new_map(op, ctx.interner);
+    emit_lowered_euler_driver(ctx, plan_res, multi_flags, method_sym, recv_val, mappers_arr, ret_fact, span)
+}
+
+/// Lowers a pure tagged-atom recursive `.fold` call using its verified `ZirRecFoldOp` Euler-tour plan.
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_fold_call`.
+emit_pure_euler_fold_call(
+    ctx: ZirLowerer,
+    op: ZirRecFoldOp,
+    shape: RecShapeGraph,
+    recv_val: ValueId,
+    out_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    multi_flags: [[bool]] = match shape.pure_euler_fold { #none -> [], (_, mf) -> mf };
+    (it1, method_sym) = interner_intern(ctx.interner, "__zed_rec_euler_fold");
+    c0 = ctx with { interner = it1 };
+    arr_f = edge_fact_typed(#array(#func([#unknown], [#unknown])));
+    (c1, algs_arr) = zir_emit_prim(c0, c0.cur_region, #arrayMake, [], arr_f, span);
+    emit_pure_euler_fold_call_with_args(c1, op, multi_flags, method_sym, recv_val, algs_arr, out_fact, span)
+}
+
+/// Lowers a pure tagged-atom recursive `.map` call using its verified `ZirRecMapOp` Euler-tour plan. Mirrors
+/// `crates/zed-check/src/elab/lower_gen/rec_zir_euler.rs::emit_pure_euler_map_call`.
+emit_pure_euler_map_call(
+    ctx: ZirLowerer,
+    op: ZirRecMapOp,
+    shape: RecShapeGraph,
+    recv_val: ValueId,
+    out_fact: EdgeFact,
+    span: Span,
+) -> (ZirLowerer, ValueId) {
+    multi_flags: [[bool]] = match shape.pure_euler_map { #none -> [], (_, mf) -> mf };
+    (it1, method_sym) = interner_intern(ctx.interner, "__zed_rec_euler_map");
+    c0 = ctx with { interner = it1 };
+    arr_f = edge_fact_typed(#array(#func([#unknown], [#unknown])));
+    (c1, mappers_arr) = zir_emit_prim(c0, c0.cur_region, #arrayMake, [], arr_f, span);
+    emit_pure_euler_map_call_with_args(c1, op, multi_flags, method_sym, recv_val, mappers_arr, out_fact, span)
+}

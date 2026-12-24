@@ -1,0 +1,250 @@
+//! Compile-time partial-evaluation folding of constant `IntervalSet` construction, algebra (`.union`,
+//! `.intersect`, `.diff`), cardinality, and membership (`x in s`, `x not in s`, `s.contains(x)`) into
+//! zero-allocation static `TestIntervalSet` ZIR nodes with dead setup pruning
+//! (`zed/selfhost/stage/interval_set_pe.zed`, `design/05-04 §5c.1`).
+//!
+//! Mirrors: crates/zed-stage/src/interval_set_pe.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{fill_bools, set_bool};
+import stage.core_arr.{clamp_int, int_set_from_list};
+import stage.core_topo.{push_child_regions};
+import stage.interval_set_pe_eval.{FoldState, eval_prim_interval};
+import stage.interval_set_pe_rewrite.{apply_rewrites_in_place, compute_live_after_rewrites};
+import stage.mix.dce.{rebuild_live_module_with_rewrites};
+import zir.bytes.{int_fits_i64};
+import zir.error.{ZirError};
+import zir.ir.{
+    ZirModule,
+    zir_const_val,
+    zir_edge_fact,
+    zir_else_arms,
+    zir_has_attached_plans,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{NodeId, RegionId};
+import zir.ir_ops.{ElseArm, NodeKind};
+
+/// Auto-total bijective fixpoint round bounds for zero-parameter static `IntervalSet` function discovery.
+local ISP_ROUNDS = { #min <-> 1, #max <-> 8 };
+
+/// Folds compile-time `IntervalSet` expressions and rewrites `x in s` / `x not in s` / `s.contains(x)` into
+/// static zero-allocation `TestIntervalSet` checks, pruning dead setup nodes in $O(V + E)$.
+fold_static_interval_sets(m: ZirModule) -> #ok((ZirModule, int)) | #err(ZirError) {
+    st0 = FoldState(
+        fn_sets: Map(),
+        vals: Map(),
+        tests: Map(),
+        rewrites: Map(),
+        eliminable: fill_bools(m.nodes.len, false),
+    );
+    cs_set = int_set_from_list(m.cryptosafe_funcs);
+    st1 = compute_static_fn_interval_sets(m, st0, cs_set);
+    st2 = loop fid {
+        initial .st = st1;
+        while fid < m.funcs.len;
+        if !cs_set.contains(fid) {
+            st' = analyze_region_tree(m, st, m.funcs[fid].body);
+        };
+    }.st;
+    if st2.rewrites.len == 0 { #ok((m, 0)) } else {
+        count = st2.rewrites.len;
+        live = compute_live_after_rewrites(m, st2.eliminable, st2.rewrites);
+        has_meta = m.keypaths.len > 0
+            || m.remaps.len > 0
+            || m.ddg_ranks.len > 0
+            || m.linalg_tags.len > 0
+            || m.ad_sites.len > 0
+            || m.cpu_tiers.len > 0
+            || m.tier_variants.len > 0
+            || zir_has_attached_plans(m);
+        if has_meta { #ok((apply_rewrites_in_place(m, live, st2.rewrites), count)) } else {
+            match rebuild_live_module_with_rewrites(m, live, st2.rewrites) {
+                #err(e) -> #err(e),
+                #ok(rebuilt) -> #ok((rebuilt, count)),
+            }
+        }
+    }
+}
+
+/// Discovers zero-parameter pure functions returning constant `IntervalSet`s (up to 8 fixpoint rounds).
+local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState, cs_set: Map(int, bool)) -> FoldState {
+    max_rounds = clamp_int(m.funcs.len, ISP_ROUNDS[#min], ISP_ROUNDS[#max]);
+    loop {
+        initial .st = st0;
+        initial round = 0;
+        initial changed = true;
+        while round < max_rounds && changed;
+        step = loop fid {
+            initial .s = st;
+            initial .ch = false;
+            while fid < m.funcs.len;
+            if !s.fn_sets.contains(fid) && !cs_set.contains(fid) {
+                fd = m.funcs[fid];
+                if fd.body >= 0 && fd.body < m.regions.len {
+                    reg = m.regions[fd.body];
+                    if reg.params.len == 0 && reg.results.len == 1 && region_is_pure(m, s, fd.body) {
+                        s1 = analyze_region_tree(m, s, fd.body);
+                        r0 = reg.results[0];
+                        match s1.vals.get(r0) {
+                            #sIntervalSet(ivs) -> {
+                                s' = s1 with { fn_sets = s1.fn_sets.set(fid, ivs) };
+                                ch' = true;
+                            },
+                            _ -> {
+                                s' = s1;
+                            },
+                        };
+                    };
+                };
+            };
+        };
+        st' = step.s;
+        changed' = step.ch;
+        round' = round + 1;
+    }.st
+}
+
+/// Checks one node [nid] for purity inside `region_is_pure`, returning `(is_pure, next_stack)`.
+local check_pure_node(m: ZirModule, st: FoldState, nid: NodeId, stk: [RegionId]) -> (bool, [RegionId]) {
+    match m.nodes[nid] {
+        #outOfBounds -> (false, stk),
+        nd -> match nd.kind {
+            (#portCall(_, _) | #theta(_) | #parFork(_, _, _, _) | #dagSchedule(_, _, _)) -> (false, stk),
+            #apply(#direct(callee)) -> (st.fn_sets.contains(callee), stk),
+            #apply(_) -> (false, stk),
+            (#gamma(brs) | #parBool(_, _, brs)) -> {
+                bs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+                s2 = loop j {
+                    initial .s = stk;
+                    while j < bs.len;
+                    s' = s.push(bs[j]);
+                }.s;
+                (true, s2)
+            },
+            #elseHandle(body, arms, def_arm) -> {
+                as_: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
+                s1 = loop j {
+                    initial .s = stk.push(body);
+                    while j < as_.len;
+                    s' = s.push(as_[j].handler);
+                }.s;
+                (true, match def_arm { #none -> s1, #some(d) -> s1.push(d) })
+            },
+            _ -> {
+                outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+                all_p = loop j {
+                    initial .p = true;
+                    while j < outs.len && p;
+                    ef_p = match zir_edge_fact(m, outs[j]) { #none -> false, #some(f) -> f.purity == #pure };
+                    if !ef_p {
+                        p' = false;
+                    };
+                }.p;
+                (all_p, stk)
+            },
+        },
+    }
+}
+
+/// Returns `true` when [root] and all nested regions contain only pure non-loop/non-port nodes.
+local region_is_pure(m: ZirModule, st: FoldState, root: RegionId) -> bool {
+    loop {
+        initial stk: [RegionId] = [root];
+        initial .pure = true;
+        while stk.len > 0 && pure;
+        (rest, rid) = stk.pop();
+        match m.regions[rid] {
+            #outOfBounds -> {
+                pure' = false;
+            },
+            reg -> {
+                step = loop i {
+                    initial .s = rest;
+                    initial .ok = true;
+                    while i < reg.nodes.len && ok;
+                    (ok', s') = check_pure_node(m, st, reg.nodes[i], s);
+                };
+                if !step.ok {
+                    pure' = false;
+                } else {
+                    stk' = step.s;
+                };
+            },
+        };
+    }.pure
+}
+
+/// Walks the region tree rooted at [root] iteratively, recording static interval sets and rewrites.
+local analyze_region_tree(m: ZirModule, st0: FoldState, root: RegionId) -> FoldState {
+    loop {
+        initial stk: [RegionId] = [root];
+        initial .st = st0;
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        match m.regions[rid] {
+            #outOfBounds -> {
+                stk' = rest;
+            },
+            reg -> {
+                step = loop i {
+                    initial .s = st;
+                    initial .sk = rest;
+                    while i < reg.nodes.len;
+                    nid = reg.nodes[i];
+                    (s', sk') = match m.nodes[nid] {
+                        #outOfBounds -> (s, sk),
+                        nd -> {
+                            s_next = step_analyze_node(m, s, nid, nd.kind);
+                            kids = push_child_regions(m, nd.kind, []);
+                            // Push children in reverse order so DFS visits them left-to-right.
+                            sk_next = loop {
+                                initial j = kids.len - 1;
+                                initial .k2 = sk;
+                                while j >= 0;
+                                k2' = k2.push(kids[j]);
+                                j' = j - 1;
+                            }.k2;
+                            (s_next, sk_next)
+                        },
+                    };
+                };
+                st' = step.s;
+                stk' = step.sk;
+            },
+        };
+    }.st
+}
+
+/// Evaluates one node [nid] for static interval-set values or membership rewrites.
+local step_analyze_node(m: ZirModule, st: FoldState, nid: NodeId, kind: NodeKind) -> FoldState {
+    ins: [int] = match zir_node_inputs(m, nid) { #none -> [], #some(xs) -> xs };
+    outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+    if outs.len > 0 {
+        out0 = outs[0];
+        match kind {
+            #constVal(cid) -> {
+                st1 = st with { eliminable = set_bool(st.eliminable, nid, true) };
+                match zir_const_val(m, cid) {
+                    #some(#unit) -> st1 with { vals = st1.vals.set(out0, #sUnit) },
+                    #some(#int(n)) -> if int_fits_i64(n) then st1 with {
+                        vals = st1.vals.set(out0, #sInt(n)),
+                    } else st1,
+                    _ -> st1,
+                }
+            },
+            #apply(#direct(fid)) -> if ins.len == 0 && outs.len == 1 {
+                match st.fn_sets.get(fid) {
+                    #notFound -> st,
+                    ivs -> st with {
+                        vals = st.vals.set(out0, #sIntervalSet(ivs)),
+                        eliminable = set_bool(st.eliminable, nid, true),
+                    },
+                }
+            } else { st },
+            #prim(op) -> eval_prim_interval(m, st, nid, op, ins, out0),
+            _ -> st,
+        }
+    } else { st }
+}

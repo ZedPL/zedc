@@ -1,0 +1,441 @@
+//! Deterministic in-memory port host types, registration, canonical output ordering, and input read/lookup
+//! operations (`zed/selfhost/kernel/port.zed`).
+//!
+//! Mirrors the core half of `crates/zed-kernel/src/port.rs` 1-to-1; push/commit/transaction operations live
+//! in `kernel.port_tx`.
+//!
+//! Mirrors: crates/zed-kernel/src/port.rs
+
+import intern.interner.{StringInterner, SymId};
+import kernel.error.{
+    BuiltinAtoms,
+    KernelError,
+    OptInterner,
+    OptVal,
+    opt_interner_none,
+    opt_interner_some,
+    opt_val_none,
+    opt_val_some,
+};
+import kernel.pmap.{PMAP_EMPTY, PMapArena, pmap_arena_new, pmap_build_from_sorted, pmap_get};
+import kernel.port_policy.{
+    PolicyRes,
+    check_port_in_pure_regions_raw,
+    check_port_push_in_pure_regions_raw,
+    derive_interchangeable_int,
+};
+import kernel.value_coll_sort.{sort_dedup_family};
+import kernel.value_ord_sort.{cmp_port_entry_vals};
+import kernel.value_types.{Commutes, FamilyEntry, PureRegionCtx, ValArena, ValId, val_atom, val_int};
+import num.error.{ord_is_gt};
+
+/// A single committed entry written to an output port (`port.rs::PortEntry`).
+///
+/// ## Fields
+/// - [keypath]: Array of `ValId` field.
+/// - [key]: `OptVal` field.
+/// - [value]: `ValId` field.
+struct PortEntry { keypath: [ValId], key: OptVal, value: ValId }
+
+/// An uncommitted port push buffered during a speculative `fix` attempt (`port.rs::BufferedPush`).
+///
+/// ## Fields
+/// - [port]: `SymId` field.
+/// - [keypath]: Array of `ValId` field.
+/// - [key]: `OptVal` field.
+/// - [value]: `ValId` field.
+struct BufferedPush { port: SymId, keypath: [ValId], key: OptVal, value: ValId }
+
+/// Opaque transaction checkpoint returned by `ports_begin_tx` (`port.rs::PortTxMark`).
+///
+/// ## Fields
+/// - [depth]: `int` field.
+struct PortTxMark { depth: int }
+
+/// Monomorphic optional `Commutes` lookup result.
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [commutes]: `Commutes` field.
+struct OptCommutes { valid: bool, commutes: Commutes }
+
+/// Monomorphic optional remaining capacity (`valid == false` means unbounded or unknown).
+///
+/// ## Fields
+/// - [valid]: `bool` field.
+/// - [cap]: `int` field.
+struct OptCap { valid: bool, cap: int }
+
+/// Amortized `O(1)` FIFO queue of `ValId`s for scripted reads and acks.
+///
+/// ## Fields
+/// - [items]: Array of `ValId` field.
+/// - [head]: `int` field.
+struct ValQueue { items: [ValId], head: int }
+
+/// Per-output-port state including capacity, committed entries, and [#distinctKeys] written set.
+struct OutputPortState {
+    commutes: Commutes,
+    is_log: bool,
+    has_cap: bool,
+    capacity: int,
+    entries: [PortEntry],
+    written_keys_root: int,
+}
+
+/// Deterministic in-memory port host (`port.rs::MemoryPorts`).
+struct MemoryPorts {
+    pmaps: PMapArena,
+    commutes_map: Map(int, Commutes),
+    inputs: Map(int, ValId),
+    scripted_reads: Map(int, ValQueue),
+    lookups: Map(int, int),
+    interchangeable_seeds: Map(int, int),
+    outputs: Map(int, OutputPortState),
+    scripted_acks: Map(int, ValQueue),
+    tx_stack: [[BufferedPush]],
+    pending_counts: Map(int, int),
+}
+
+/// Fallible port operation result returning updated `(va, ports, val)`.
+///
+/// ## Variants
+/// - [#ok]: Carries `va: ValArena, ports: MemoryPorts, val: ValId`.
+/// - [#err]: Carries `err: KernelError`.
+type PortsValRes = #ok(va: ValArena, ports: MemoryPorts, val: ValId) | #err(err: KernelError);
+
+/// Fallible port commit result returning updated `(va, ports)`.
+type PortsCommitRes = #ok(va: ValArena, ports: MemoryPorts) | #err(err: KernelError);
+
+/// Default empty [OutputPortState] used for total map fallback branches.
+default_output_state() -> OutputPortState = OutputPortState(
+    commutes: #none,
+    is_log: false,
+    has_cap: false,
+    capacity: 0,
+    entries: [],
+    written_keys_root: PMAP_EMPTY,
+);
+
+/// Creates an empty [MemoryPorts] host (`MemoryPorts::new`).
+memory_ports_new() -> MemoryPorts = MemoryPorts(
+    pmaps: pmap_arena_new(),
+    commutes_map: Map(),
+    inputs: Map(),
+    scripted_reads: Map(),
+    lookups: Map(),
+    interchangeable_seeds: Map(),
+    outputs: Map(),
+    scripted_acks: Map(),
+    tx_stack: [],
+    pending_counts: Map(),
+);
+
+/// Pushes [val] onto the back of FIFO queue [q].
+queue_push(q: ValQueue, val: ValId) -> ValQueue = ValQueue(items: q.items.push(val), head: q.head);
+
+/// Pops the front of [q] if non-empty.
+queue_pop(q: ValQueue) -> (ValQueue, OptVal) = if q.head < q.items.len {
+    v = q.items[q.head] else #outOfBounds -> @sentinel ValId(raw: 0);
+    (q with { head = q.head + 1 }, opt_val_some(v))
+} else { (q, opt_val_none()) };
+
+/// Registers a whole-value input port with its commutation class (`add_input`).
+ports_add_input(
+    ports: MemoryPorts,
+    port: SymId,
+    value: ValId,
+    commutes: Commutes,
+) -> MemoryPorts = ports with {
+    commutes_map = ports.commutes_map.set(port.raw, commutes),
+    inputs = ports.inputs.set(port.raw, value),
+};
+
+/// Enqueues a scripted FIFO read value for [port] (`enqueue_read`).
+ports_enqueue_read(ports: MemoryPorts, port: SymId, value: ValId) -> MemoryPorts {
+    q0 = ports.scripted_reads.get(port.raw) else #notFound -> @sentinel ValQueue(items: [], head: 0);
+    ports with { scripted_reads = ports.scripted_reads.set(port.raw, queue_push(q0, value)) }
+}
+
+/// Enqueues a scripted FIFO ack value for [port] (`enqueue_ack`).
+ports_enqueue_ack(ports: MemoryPorts, port: SymId, ack: ValId) -> MemoryPorts {
+    q0 = ports.scripted_acks.get(port.raw) else #notFound -> @sentinel ValQueue(items: [], head: 0);
+    ports with { scripted_acks = ports.scripted_acks.set(port.raw, queue_push(q0, ack)) }
+}
+
+/// Registers a keyed lookup port from [entries] (`add_lookup`).
+ports_add_lookup(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    entries: [FamilyEntry],
+    commutes: Commutes,
+) -> MemoryPorts {
+    sorted = sort_dedup_family(va, entries);
+    (pm1, root) = pmap_build_from_sorted(ports.pmaps, sorted);
+    ports with {
+        pmaps = pm1,
+        commutes_map = ports.commutes_map.set(port.raw, commutes),
+        lookups = ports.lookups.set(port.raw, root),
+    }
+}
+
+/// Registers an [#interchangeable] deterministic keypath-derived input port (`add_interchangeable`).
+ports_add_interchangeable(ports: MemoryPorts, port: SymId, seed: int) -> MemoryPorts = ports with {
+    commutes_map = ports.commutes_map.set(port.raw, #interchangeable),
+    interchangeable_seeds = ports.interchangeable_seeds.set(port.raw, seed),
+};
+
+/// Registers an output port with [commutes], [is_log], and optional [capacity].
+ports_insert_output(
+    ports: MemoryPorts,
+    port: SymId,
+    commutes: Commutes,
+    is_log: bool,
+    has_cap: bool,
+    capacity: int,
+) -> MemoryPorts {
+    st = OutputPortState(commutes:, is_log:, has_cap:, capacity:, entries: [], written_keys_root: PMAP_EMPTY);
+    ports with {
+        commutes_map = ports.commutes_map.set(port.raw, commutes),
+        outputs = ports.outputs.set(port.raw, st),
+    }
+}
+
+/// Registers an output port with [commutes] and optional capacity (`add_output`).
+ports_add_output(
+    ports: MemoryPorts,
+    port: SymId,
+    commutes: Commutes,
+    has_cap: bool,
+    capacity: int,
+) -> MemoryPorts = ports_insert_output(ports, port, commutes, false, has_cap, capacity);
+
+/// Registers the diagnostic `log` output port (`add_log`).
+ports_add_log(ports: MemoryPorts, log_sym: SymId) -> MemoryPorts = ports_insert_output(
+    ports,
+    log_sym,
+    #keypath,
+    true,
+    false,
+    0,
+);
+
+/// Returns the declared commutation class of [port] (`PortHost::commutes`).
+ports_commutes(ports: MemoryPorts, port: SymId) -> OptCommutes = match ports.commutes_map.get(port.raw) {
+    #notFound -> OptCommutes(valid: false, commutes: #none),
+    commutes -> OptCommutes(valid: true, commutes:),
+};
+
+/// Returns `true` if [port] is the diagnostic `log` port (`PortHost::is_log`).
+ports_is_log(ports: MemoryPorts, port: SymId) -> bool = match ports.outputs.get(port.raw) {
+    #notFound -> false,
+    st -> st.is_log,
+};
+
+/// Validates port access inside pure regions against [ports] (`check_port_in_pure_regions`).
+check_port_in_pure_regions(
+    pure_stack: [PureRegionCtx],
+    port: SymId,
+    is_push: bool,
+    ports: MemoryPorts,
+) -> PolicyRes {
+    cm = ports_commutes(ports, port);
+    check_port_in_pure_regions_raw(
+        pure_stack,
+        port,
+        is_push,
+        cm.valid,
+        cm.commutes,
+        ports_is_log(ports, port),
+    )
+}
+
+/// Validates a port `push` inside pure regions against [ports] (`check_port_push_in_pure_regions`).
+check_port_push_in_pure_regions(
+    pure_stack: [PureRegionCtx],
+    port: SymId,
+    has_key: bool,
+    ports: MemoryPorts,
+) -> PolicyRes {
+    cm = ports_commutes(ports, port);
+    check_port_push_in_pure_regions_raw(
+        pure_stack,
+        port,
+        has_key,
+        cm.valid,
+        cm.commutes,
+        ports_is_log(ports, port),
+    )
+}
+
+/// Returns committed entries written to [port] in recording order (`output_entries`).
+ports_output_entries(ports: MemoryPorts, port: SymId) -> [PortEntry] = match ports.outputs.get(port.raw) {
+    #notFound -> [],
+    st -> st.entries,
+};
+
+/// Reads a provably-in-bounds [PortEntry] element during merge sort.
+local at_port_entry(xs: [PortEntry], idx: int) -> PortEntry = xs[idx]
+    else #outOfBounds -> @sentinel PortEntry(keypath: [], key: opt_val_none(), value: ValId(raw: 0));
+
+/// Sorts [entries] in canonical `(keypath, key, value)` order via iterative merge sort.
+sort_port_entries(va: ValArena, entries: [PortEntry], interner: OptInterner) -> [PortEntry] {
+    n = entries.len;
+    if n <= 1 { entries } else {
+        loop {
+            initial .cur = entries;
+            initial width = 1;
+            while width < n;
+            next_a = loop {
+                initial pos = 0;
+                initial .out: [PortEntry] = [];
+                while pos < n;
+                mid = if pos + width < n then pos + width else n;
+                end = if pos + width * 2 < n then pos + width * 2 else n;
+                out' = loop {
+                    initial l = pos;
+                    initial r = mid;
+                    initial .acc = out;
+                    while l < mid || r < end;
+                    take_l = if l >= mid { false } else if r >= end { true } else {
+                        ea = at_port_entry(cur, l);
+                        eb = at_port_entry(cur, r);
+                        !ord_is_gt(
+                            cmp_port_entry_vals(
+                                va,
+                                ea.keypath,
+                                ea.key,
+                                ea.value,
+                                eb.keypath,
+                                eb.key,
+                                eb.value,
+                                interner,
+                            ),
+                        )
+                    };
+                    if take_l {
+                        acc*.push(at_port_entry(cur, l));
+                        l' = l + 1;
+                    } else {
+                        acc*.push(at_port_entry(cur, r));
+                        r' = r + 1;
+                    };
+                }.acc;
+                pos' = end;
+            }.out;
+            cur' = next_a;
+            width' = width * 2;
+        }.cur
+    }
+}
+
+/// Returns committed values written to [port] ordered canonically under optional [interner].
+ports_sorted_values(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    interner: OptInterner,
+) -> [ValId] = match ports.outputs.get(port.raw) {
+    #notFound -> [],
+    st -> {
+        should_sort = match st.commutes { (#keypath | #all | #distinctKeys) -> true, _ -> false };
+        ordered = if should_sort then sort_port_entries(va, st.entries, interner) else st.entries;
+        for e in ordered { e.value }
+    },
+};
+
+/// Returns committed values for [port] in canonical order without interner (`canonical_values`).
+ports_canonical_values(ports: MemoryPorts, va: ValArena, port: SymId) -> [ValId] = ports_sorted_values(
+    ports,
+    va,
+    port,
+    opt_interner_none(),
+);
+
+/// Returns committed values for [port] in canonical order with [interner].
+ports_canonical_values_with_interner(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    interner: StringInterner,
+) -> [ValId] = ports_sorted_values(ports, va, port, opt_interner_some(interner));
+
+/// Reads an input port with optional [interner] (`read_with_interner`).
+ports_read_with_interner(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    keypath: [ValId],
+    interner: OptInterner,
+) -> PortsValRes = match ports.interchangeable_seeds.get(port.raw) {
+    #notFound -> match ports.scripted_reads.get(port.raw) {
+        #notFound -> match ports.inputs.get(port.raw) {
+            #notFound -> #err(#unknownPort(port)),
+            v -> #ok(va, ports, v),
+        },
+        q0 -> {
+            (q1, popped) = queue_pop(q0);
+            if popped.valid {
+                #ok(va, ports with { scripted_reads = ports.scripted_reads.set(port.raw, q1) }, popped.val)
+            } else {
+                match ports.inputs.get(port.raw) {
+                    #notFound -> #err(#unknownPort(port)),
+                    v -> #ok(va, ports, v),
+                }
+            }
+        },
+    },
+    seed -> {
+        (va1, iv) = val_int(va, derive_interchangeable_int(va, seed, keypath, interner));
+        #ok(va1, ports, iv)
+    },
+};
+
+/// Reads an input port without interner (`PortHost::read`).
+ports_read(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    keypath: [ValId],
+) -> PortsValRes = ports_read_with_interner(ports, va, port, keypath, opt_interner_none());
+
+/// Looks up [key] in lookup or [#interchangeable] port with optional [interner].
+ports_lookup_with_interner(
+    ports: MemoryPorts,
+    va: ValArena,
+    port: SymId,
+    key: ValId,
+    keypath: [ValId],
+    atoms: BuiltinAtoms,
+    interner: OptInterner,
+) -> PortsValRes = match ports.interchangeable_seeds.get(port.raw) {
+    #notFound -> match ports.lookups.get(port.raw) {
+        #notFound -> #err(#unknownPort(port)),
+        root -> match pmap_get(ports.pmaps, va, root, key) {
+            #none -> {
+                (va1, av) = val_atom(va, atoms.not_found);
+                #ok(va1, ports, av)
+            },
+            v -> #ok(va, ports, v),
+        },
+    },
+    seed -> {
+        (va1, iv) = val_int(va, derive_interchangeable_int(va, seed, keypath.push(key), interner));
+        #ok(va1, ports, iv)
+    },
+};
+
+/// Default synchronous port/store/policy call returning [#ioError] (`PortHost::sync`).
+ports_sync(
+    ports: MemoryPorts,
+    va: ValArena,
+    _port: SymId,
+    _op: int,
+    _args: [ValId],
+    _keypath: [ValId],
+    atoms: BuiltinAtoms,
+) -> PortsValRes {
+    (va1, av) = val_atom(va, atoms.io_error);
+    #ok(va1, ports, av)
+}

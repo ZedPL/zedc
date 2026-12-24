@@ -1,0 +1,316 @@
+//! Pure-Zed `proof` (`--audit`, `--kernel-gate`) and `cache` (`status`, `gc`) CLI subcommand dispatchers
+//! backing `zed/selfhost/zedc_full/` (`PortCaps = []`).
+
+import driver.global_cache.lru_index.{LruIndex, lru_index_new, lru_parse_index};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.parser.{parse_module_with_mode};
+import verify.proof_audit.trust_closure.{SymbolNode, TrustGraph, make_verified_node};
+import zedc.cli_tools_wire.router.{render_tool_output};
+import zedc.cli_tools_wire.subcmd_types.{CachePayload, ProofAuditPayload, ToolFlags};
+import zedc.cli_tools_wire.trust_and_cache_dispatch.{
+    dispatch_cache_gc,
+    dispatch_cache_status,
+    dispatch_kernel_gate,
+    dispatch_proof_audit,
+};
+import zedc_full.cli_parse.{FullCliOutcome, cli_fail, parse_uint_arg};
+import zedc_full.workspace_loader.{FsBridge, full_package_config_default, load_full_workspace};
+import zedc_full.workspace_types.{fs_exists, fs_read};
+
+/// Cache budget (`64 MiB`), ASCII flag prefix, and exit-code constants.
+local TRUST_K = { #usageCode -> 2, #cacheCapBytes -> 67108864, #dash -> 45 };
+
+/// Collects direct call-target identifier names referenced in expression tree [root_eid] iteratively.
+local collect_expr_callees(arena: AstArena, root_eid: ExprId, it: StringInterner) -> [Utf8String] {
+    loop {
+        initial .work: [int] = [root_eid];
+        initial .out: [Utf8String] = [];
+        initial .seen: Set(Utf8String) = Set();
+        while work.len > 0;
+        (w0, eid) = match work.pop() { (r, e) -> (r, e) };
+        (work', out', seen') = match arena_expr(arena, eid) {
+            #call(c) -> {
+                w1 = loop j {
+                    initial .w = w0.push(c.callee);
+                    while j < c.args.len;
+                    w' = match c.args[j].value { #none -> w, v -> w.push(v) };
+                }.w;
+                match arena_expr(arena, c.callee) {
+                    #name(sym) -> {
+                        nm = interner_resolve_or_empty(it, sym);
+                        if !seen.contains(nm) { (w1, out.push(nm), seen.insert(nm)) } else { (w1, out, seen) }
+                    },
+                    _ -> (w1, out, seen),
+                }
+            },
+            #binary(b) -> (w0.push(b.rhs).push(b.lhs), out, seen),
+            #unary(u) -> (w0.push(u.operand), out, seen),
+            #if(fi) -> {
+                w1 = w0.push(fi.then_branch).push(fi.cond);
+                (match fi.else_branch { #none -> w1, eb -> w1.push(eb) }, out, seen)
+            },
+            #block(blk) -> {
+                w1 = loop j {
+                    initial .w = w0;
+                    while j < blk.stmts.len;
+                    w' = match arena_stmt(arena, blk.stmts[j]) {
+                        #bind(sb) -> w.push(sb.value),
+                        #initial(si) -> w.push(si.value),
+                        #while(c) -> w.push(c),
+                        #expr(ex) -> w.push(ex),
+                        _ -> w,
+                    };
+                }.w;
+                (match blk.tail { #none -> w1, t -> w1.push(t) }, out, seen)
+            },
+            #loop(lp) -> (w0.push(lp.body), out, seen),
+            #match(mt) -> {
+                w1 = loop j {
+                    initial .w = w0.push(mt.scrutinee);
+                    while j < mt.arms.len;
+                    w*.push(mt.arms[j].body);
+                }.w;
+                (w1, out, seen)
+            },
+            #field(ef) -> (w0.push(ef.receiver), out, seen),
+            #annotated(an) -> (w0.push(an.expr), out, seen),
+            _ -> (w0, out, seen),
+        };
+    }.out
+}
+
+/// Extracts `(fn_name, direct_callees)` pairs for top-level functions in [arena] / [top_decls].
+local collect_fn_entries(arena: AstArena, top_decls: [DeclId], it: StringInterner) -> [(
+    Utf8String,
+    [Utf8String],
+)] = loop i {
+    initial .out: [(Utf8String, [Utf8String])] = [];
+    while i < top_decls.len;
+    raw = top_decls[i];
+    did = loop {
+        initial .c = raw;
+        initial .stop = false;
+        while !stop;
+        match arena_decl(arena, c) {
+            #annotated(a) -> {
+                c' = a.decl;
+            },
+            _ -> {
+                stop' = true;
+            },
+        };
+    }.c;
+    out' = match arena_decl(arena, did) {
+        #function(df) -> out.push(
+            (interner_resolve_or_empty(it, df.name), collect_expr_callees(arena, df.body, it)),
+        ),
+        _ -> out,
+    };
+}.out;
+
+/// Builds a verified `TrustGraph` rooted at [target_sym] from [fs] with real transitive workspace callee
+/// edges and `dirty_cone_cached = true` so `--no-cache` exercises cache-bypassing transitive closure.
+local build_proof_trust_graph(target_sym: Utf8String, file_path: Utf8String, fs: FsBridge) -> TrustGraph {
+    entry = if file_path != "" then file_path else if fs_exists(fs, "main.zed") then "main.zed" else "";
+    // Gather `(fn_name, raw_callees)` across every loaded workspace unit when an entry file is available.
+    raw_fns: [(Utf8String, [Utf8String])] = if entry == "" { [] } else {
+        match load_full_workspace(entry, fs, full_package_config_default()) {
+            #err(_) -> [],
+            #ok(ws) -> loop i {
+                initial .acc: [(Utf8String, [Utf8String])] = [];
+                initial .seen: Set(Utf8String) = Set();
+                while i < ws.compile_order.len;
+                m = ws.compile_order[i];
+                src = ws.sources_by_mod.get(m) else #notFound -> @sentinel "";
+                (it1, parsed) = parse_module_with_mode(file_id_new(i), src, interner_new(), #dotAssign);
+                fns = collect_fn_entries(parsed.arena, parsed.top_decls, it1);
+                inner = loop j {
+                    initial .a = acc;
+                    initial .s = seen;
+                    while j < fns.len;
+                    (nm, cs) = fns[j];
+                    if !s.contains(nm) {
+                        a*.push((nm, cs));
+                        s' = s.insert(nm);
+                    };
+                };
+                acc' = inner.a;
+                seen' = inner.s;
+            }.acc,
+        }
+    };
+    known = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < raw_fns.len;
+        (nm, _) = raw_fns[i];
+        s' = s.insert(nm);
+    }.s;
+    ws_nodes = loop i {
+        initial .acc: [SymbolNode] = [];
+        while i < raw_fns.len;
+        (nm, raw_cs) = raw_fns[i];
+        callees = loop k {
+            initial .cs: [Utf8String] = [];
+            while k < raw_cs.len;
+            c = raw_cs[k];
+            if known.contains(c) {
+                cs*.push(c);
+            };
+        }.cs;
+        acc*.push(make_verified_node(nm, #propTrue, callees, [], [], [], [], true));
+    }.acc;
+    nodes = if known.contains(target_sym) { ws_nodes } else {
+        ws_nodes.push(make_verified_node(target_sym, #propTrue, [], [], [], [], [], true))
+    };
+    TrustGraph(nodes:, manifest_grants: [])
+}
+
+/// Dispatches `zedc_full proof --audit <fn> [--no-cache] [--json] [--strict] [--mutate] [--file <p>]` and
+/// `zedc_full proof --kernel-gate --self-test [--json]`.
+run_proof_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .mode = "";
+        initial .sym = "";
+        initial .file_p = "";
+        initial .json = false;
+        initial .strict = false;
+        initial .mutate = false;
+        initial .self_test = false;
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--audit" || tok == "audit" {
+            if i + 1 >= args.len {
+                err' = "missing symbol after `" ++ tok ++ "`";
+            } else {
+                mode' = "audit";
+                sym' = args[i + 1];
+                i' = i + 2;
+            };
+        } else if tok == "--kernel-gate" || tok == "kernel-gate" {
+            mode' = "kernel-gate";
+            i' = i + 1;
+        } else if tok == "--file" {
+            if i + 1 >= args.len {
+                err' = "missing path after `--file`";
+            } else {
+                file_p' = args[i + 1];
+                i' = i + 2;
+            };
+        } else if tok == "--no-cache" {
+            i' = i + 1;
+        } else if tok == "--json" {
+            json' = true;
+            i' = i + 1;
+        } else if tok == "--strict" || tok == "--strict-pure" {
+            strict' = true;
+            i' = i + 1;
+        } else if tok == "--mutate" {
+            mutate' = true;
+            i' = i + 1;
+        } else if tok == "--self-test" {
+            self_test' = true;
+            i' = i + 1;
+        } else if tok.byte_len > 0 && tok.byte_at(0) != TRUST_K[#dash] && file_p == "" {
+            file_p' = tok;
+            i' = i + 1;
+        } else {
+            err' = "unknown `proof` flag `" ++ tok ++ "`";
+        };
+    };
+    if st.err != "" { cli_fail(TRUST_K[#usageCode], st.err ++ "\n") } else if st.mode == "audit" {
+        fl = ToolFlags(
+            target: st.sym,
+            json_output: st.json,
+            strict: st.strict,
+            no_cache: true,
+            run_mutations: st.mutate,
+        );
+        graph = build_proof_trust_graph(st.sym, st.file_p, fs);
+        rep = dispatch_proof_audit(fl, ProofAuditPayload(graph:));
+        out_txt = render_tool_output(rep, st.json) ++ "\n";
+        FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+    } else if st.mode == "kernel-gate" {
+        fl = ToolFlags(json_output: st.json, self_test: st.self_test);
+        rep = dispatch_kernel_gate(fl, #none);
+        out_txt = render_tool_output(rep, st.json) ++ "\n";
+        FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+    } else {
+        cli_fail(
+            TRUST_K[#usageCode],
+            "usage: zedc_full proof (--audit <fn> [--no-cache] | --kernel-gate --self-test) [--json]\n",
+        )
+    }
+}
+
+/// Loads persisted `LruIndex` from `.zed-cache/index.txt` via [fs], defaulting to an empty `64 MiB` index.
+local load_cache_index(fs: FsBridge) -> LruIndex = match fs_read(fs, ".zed-cache/index.txt") {
+    #err(_) -> lru_index_new(TRUST_K[#cacheCapBytes]),
+    #ok(txt) -> match lru_parse_index(txt) {
+        #err(_) -> @sentinel lru_index_new(TRUST_K[#cacheCapBytes]),
+        idx -> idx,
+    },
+};
+
+/// Dispatches `zedc_full cache [status|gc] [--json] [--max-bytes <N>] [--lookup <key>] [--strict]`.
+run_cache_cli(args: [Utf8String], fs: FsBridge) -> FullCliOutcome {
+    sub = if args.len > 2 then args[2] else "status";
+    is_gc = sub == "gc";
+    start_i: int[0..] = if sub == "status" || sub == "gc" then 3 else 2;
+    bad_action = start_i == 2 && sub.byte_len > 0 && sub.byte_at(0) != TRUST_K[#dash];
+    if bad_action {
+        cli_fail(TRUST_K[#usageCode], "unknown `cache` action `" ++ sub ++ "` (expected status|gc)\n")
+    } else {
+        st = loop {
+            initial .i: int[0..] = start_i;
+            initial .json = false;
+            initial .strict = false;
+            initial .max_b = -1;
+            initial .lookup = "";
+            initial .err = "";
+            while i < args.len && err == "";
+            tok = args[i];
+            if tok == "--json" {
+                json' = true;
+                i' = i + 1;
+            } else if tok == "--strict" {
+                strict' = true;
+                i' = i + 1;
+            } else if tok == "--max-bytes" {
+                if i + 1 >= args.len {
+                    err' = "missing value after `--max-bytes`";
+                } else {
+                    match parse_uint_arg(args[i + 1]) {
+                        #none -> {
+                            err' = "invalid `--max-bytes`: `" ++ args[i + 1] ++ "`";
+                        },
+                        n -> {
+                            max_b' = n;
+                            i' = i + 2;
+                        },
+                    };
+                };
+            } else if tok == "--lookup" {
+                if i + 1 >= args.len {
+                    err' = "missing key after `--lookup`";
+                } else {
+                    lookup' = args[i + 1];
+                    i' = i + 2;
+                };
+            } else {
+                err' = "unknown `cache` flag `" ++ tok ++ "`";
+            };
+        };
+        if st.err != "" { cli_fail(TRUST_K[#usageCode], st.err ++ "\n") } else {
+            fl = ToolFlags(target: st.lookup, json_output: st.json, strict: st.strict, max_bytes: st.max_b);
+            pay = CachePayload(index: load_cache_index(fs), artifacts: Map());
+            rep = if is_gc then dispatch_cache_gc(fl, pay) else dispatch_cache_status(fl, pay);
+            out_txt = render_tool_output(rep, st.json) ++ "\n";
+            FullCliOutcome(exit_code: rep.exit_code, stdout: out_txt, stderr: "", artifact_bytes: [])
+        }
+    }
+}

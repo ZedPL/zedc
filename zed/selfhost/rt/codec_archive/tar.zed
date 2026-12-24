@@ -1,0 +1,440 @@
+//! Pure-Zed POSIX `ustar` / PAX (`x`/`g`) / GNU (`L`) / legacy V7 TAR decoder. Mirrors:
+//! crates/zed-rt/src/codec_archive/tar.rs
+
+import rt.codec_archive.limits.{
+    ArchiveEntry,
+    ArchiveError,
+    ArchiveLimits,
+    archive_check_entries,
+    archive_check_output,
+    ca_byte,
+    ca_bytes_eq,
+    ca_extend,
+    ca_slice,
+    normalize_archive_path_bytes,
+};
+
+local BLOCK_SIZE = 512;
+
+/// Accumulated PAX extended header `path` and `size` overrides.
+local struct PaxState { has_path: bool, path: [int], has_size: bool, size: int }
+
+/// Updated tar entry list and cumulative uncompressed byte count.
+local struct TarEntryStep { entries: [ArchiveEntry], total_uncomp: int }
+
+/// Parses an octal or base-256 TAR numeric header field.
+parse_tar_number(field: [int]) -> int | ArchiveError {
+    if field.len == 0 { 0 } else if bitAnd(ca_byte(field, 0), 128) != 0 {
+        hi_end = if field.len > 8 then field.len - 8 else 1;
+        bad_hi = ca_byte(field, 0) != 128
+            || loop {
+                initial .i = 1;
+                initial .bad = false;
+                while i < hi_end && !bad;
+                bad' = ca_byte(field, i) != 0;
+                i' = i + 1;
+            }.bad;
+        if bad_hi { #corruptData } else {
+            loop {
+                initial .i = hi_end;
+                initial .val = 0;
+                while i < field.len;
+                val' = bitOr(shl(val, 8), ca_byte(field, i));
+                i' = i + 1;
+            }.val
+        }
+    } else {
+        end0 = loop {
+            initial .i = 0;
+            while i < field.len && ca_byte(field, i) != 0;
+            i' = i + 1;
+        }.i;
+        s = loop {
+            initial .i = 0;
+            while i < end0
+                && (ca_byte(field, i) == 32
+                    || ca_byte(field, i) == 9
+                    || ca_byte(field, i) == 10
+                    || ca_byte(field, i) == 13);
+            i' = i + 1;
+        }.i;
+        e = loop {
+            initial .i = end0;
+            while i > s
+                && (ca_byte(field, i - 1) == 32
+                    || ca_byte(field, i - 1) == 9
+                    || ca_byte(field, i - 1) == 10
+                    || ca_byte(field, i - 1) == 13);
+            i' = i - 1;
+        }.i;
+        if s >= e { 0 } else {
+            res = loop {
+                initial .i = s;
+                initial .val = 0;
+                initial .bad = false;
+                while i < e && !bad;
+                b = ca_byte(field, i);
+                if b < 48 || b > 55 {
+                    bad' = true;
+                } else {
+                    i' = i + 1;
+                    val' = bitOr(shl(val, 3), b - 48);
+                }
+            };
+            if res.bad then #corruptData else res.val
+        }
+    }
+}
+
+/// Verifies the unsigned 512-byte POSIX tar header checksum.
+local verify_tar_checksum(hdr: [int]) -> bool | ArchiveError {
+    match parse_tar_number(ca_slice(hdr, 148, 156)) {
+        (e is ArchiveError) -> e,
+        expected -> {
+            sums = loop i {
+                initial .usum = 256;
+                initial .ssum = 256;
+                while i < BLOCK_SIZE;
+                if i < 148 || i >= 156 {
+                    b = ca_byte(hdr, i);
+                    sb = if b >= 128 then b - 256 else b;
+                    usum' = usum + b;
+                    ssum' = ssum + sb;
+                }
+            };
+            if expected == sums.usum || expected == sums.ssum then true else #corruptChecksum
+        },
+    }
+}
+
+/// Extracts bytes up to the first NUL terminator in [field].
+local read_cstr_bytes(field: [int]) -> [int] {
+    end = loop {
+        initial .i = 0;
+        while i < field.len && ca_byte(field, i) != 0;
+        i' = i + 1;
+    }.i;
+    ca_slice(field, 0, end)
+}
+
+/// Parses an unsigned ASCII decimal integer from [bs].
+local parse_decimal_bytes(bs: [int]) -> int | ArchiveError {
+    if bs.len == 0 { #corruptData } else {
+        res = loop {
+            initial .i = 0;
+            initial .val = 0;
+            initial .bad = false;
+            while i < bs.len && !bad;
+            b = ca_byte(bs, i);
+            if b < 48 || b > 57 {
+                bad' = true;
+            } else {
+                i' = i + 1;
+                val' = val * 10 + (b - 48);
+            }
+        };
+        if res.bad then #corruptData else res.val
+    }
+}
+
+/// Scans `data[start..end]` for [needle], returning the first index or [end].
+local find_byte_in(data: [int], start: int, end: int, needle: int) -> int {
+    st = loop {
+        initial .i = start;
+        initial .found = false;
+        while i < end && !found;
+        if ca_byte(data, i) == needle {
+            found' = true;
+        } else {
+            i' = i + 1;
+        }
+    };
+    if st.found then st.i else -1
+}
+
+/// Parses PAX `len key=value\n` records from [payload] onto [init].
+local parse_pax_records(payload: [int], init: PaxState) -> PaxState | ArchiveError {
+    res = loop {
+        initial .pos = 0;
+        initial .st = init;
+        initial .err: bool | ArchiveError = false;
+        while pos < payload.len && !(err is ArchiveError);
+        sp = find_byte_in(payload, pos, payload.len, 32);
+        if sp < 0 {
+            err' = #corruptData;
+        } else {
+            match parse_decimal_bytes(ca_slice(payload, pos, sp)) {
+                (e is ArchiveError) -> {
+                    err' = e;
+                },
+                rec_len -> {
+                    body_start = sp + 1;
+                    rec_end = pos + rec_len;
+                    if rec_len <= 0
+                        || rec_end > payload.len
+                        || body_start >= rec_end
+                        || ca_byte(payload, rec_end - 1) != 10 {
+                        err' = #corruptData;
+                    } else {
+                        eq = find_byte_in(payload, body_start, rec_end - 1, 61);
+                        if eq < 0 {
+                            err' = #corruptData;
+                        } else {
+                            key = ca_slice(payload, body_start, eq);
+                            val = ca_slice(payload, eq + 1, rec_end - 1);
+                            if ca_bytes_eq(key, [112, 97, 116, 104]) {
+                                pos' = rec_end;
+                                st' = PaxState(
+                                    has_path: true,
+                                    path: val,
+                                    has_size: st.has_size,
+                                    size: st.size,
+                                );
+                            } else if ca_bytes_eq(key, [115, 105, 122, 101]) {
+                                match parse_decimal_bytes(val) {
+                                    (e is ArchiveError) -> {
+                                        err' = e;
+                                    },
+                                    sz -> {
+                                        pos' = rec_end;
+                                        st' = PaxState(
+                                            has_path: st.has_path,
+                                            path: st.path,
+                                            has_size: true,
+                                            size: sz,
+                                        );
+                                    },
+                                }
+                            } else {
+                                pos' = rec_end;
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    };
+    match res.err { (e is ArchiveError) -> e, _ -> res.st }
+}
+
+/// Returns `true` iff every byte in [hdr] is zero.
+local is_zero_block(hdr: [int]) -> bool = !loop i {
+    initial .nz = false;
+    while i < BLOCK_SIZE && !nz;
+    nz' = ca_byte(hdr, i) != 0;
+}.nz;
+
+/// Returns `true` iff [hdr] carries the `ustar` magic signature.
+local is_ustar(hdr: [int]) -> bool = ca_byte(hdr, 257) == 117
+    && ca_byte(hdr, 258) == 115
+    && ca_byte(hdr, 259) == 116
+    && ca_byte(hdr, 260) == 97
+    && ca_byte(hdr, 261) == 114;
+
+/// Resolves entry path using PAX, GNU longname, or ustar `prefix/name` precedence.
+local resolve_tar_name(hdr: [int], has_pax: bool, pax_p: [int], has_gnu: bool, gnu_p: [int]) -> [int] {
+    if has_pax { pax_p } else if has_gnu { gnu_p } else {
+        name = read_cstr_bytes(ca_slice(hdr, 0, 100));
+        if is_ustar(hdr) {
+            prefix = read_cstr_bytes(ca_slice(hdr, 345, 500));
+            if prefix.len == 0 then name else ca_extend(prefix.push(47), name)
+        } else { name }
+    }
+}
+
+/// Normalizes, checks limits, and appends one decoded tar entry.
+local push_tar_entry(
+    raw_name: [int],
+    typeflag: int,
+    payload: [int],
+    total_in: int,
+    total_uncomp: int,
+    entries: [ArchiveEntry],
+    lim: ArchiveLimits,
+) -> TarEntryStep | ArchiveError {
+    if typeflag != 53 && typeflag != 48 && typeflag != 0 { TarEntryStep(entries:, total_uncomp:) } else {
+        is_dir = typeflag == 53;
+        is_dot = raw_name.len == 1 && ca_byte(raw_name, 0) == 46
+            || raw_name.len == 2 && ca_byte(raw_name, 0) == 46 && ca_byte(raw_name, 1) == 47;
+        if is_dir && is_dot { TarEntryStep(entries:, total_uncomp:) } else {
+            match normalize_archive_path_bytes(raw_name) {
+                (e is ArchiveError) -> e,
+                norm -> match archive_check_entries(lim, entries.len + 1) {
+                    (e is ArchiveError) -> e,
+                    _ -> {
+                        nt = total_uncomp + payload.len;
+                        match archive_check_output(lim, total_in, nt) {
+                            (e is ArchiveError) -> e,
+                            _ -> {
+                                kind = if is_dir then #directory else #file;
+                                body = if is_dir then [] else payload;
+                                TarEntryStep(
+                                    entries: entries.push(ArchiveEntry(path: norm, kind:, data: body)),
+                                    total_uncomp: nt,
+                                )
+                            },
+                        }
+                    },
+                },
+            }
+        }
+    }
+}
+
+/// Mutable accumulator state threaded across tar block decoding.
+local struct TarLoopSt {
+    pos: int,
+    entries: [ArchiveEntry],
+    total_uncomp: int,
+    has_gnu: bool,
+    gnu_p: [int],
+    pax: PaxState,
+    saw_eof: bool,
+}
+
+/// Decodes and validates one 512-byte tar header block and its payload.
+local tar_decode_header_step(data: [int], st: TarLoopSt, lim: ArchiveLimits) -> TarLoopSt | ArchiveError {
+    hdr = ca_slice(data, st.pos, st.pos + BLOCK_SIZE);
+    if is_zero_block(hdr) {
+        TarLoopSt(
+            pos: st.pos,
+            entries: st.entries,
+            total_uncomp: st.total_uncomp,
+            has_gnu: st.has_gnu,
+            gnu_p: st.gnu_p,
+            pax: st.pax,
+            saw_eof: true,
+        )
+    } else {
+        match verify_tar_checksum(hdr) {
+            (e is ArchiveError) -> e,
+            _ -> {
+                tf = ca_byte(hdr, 156);
+                is_meta = tf == 76 || tf == 120 || tf == 103;
+                sz_res = if !is_meta && st.pax.has_size then st.pax.size else parse_tar_number(
+                    ca_slice(hdr, 124, 136),
+                );
+                match sz_res {
+                    (e is ArchiveError) -> e,
+                    eff_size -> match archive_check_output(lim, data.len, eff_size) {
+                        (e is ArchiveError) -> e,
+                        _ -> {
+                            data_start = st.pos + BLOCK_SIZE;
+                            if eff_size > data.len - data_start { #truncated } else {
+                                payload = ca_slice(data, data_start, data_start + eff_size);
+                                blocks = (eff_size + BLOCK_SIZE - 1) div BLOCK_SIZE;
+                                next_pos = data_start + blocks * BLOCK_SIZE;
+                                tar_apply_record(hdr, tf, payload, next_pos, data.len, st, lim)
+                            }
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Applies one decoded tar record (file, dir, PAX, or GNU longname) to [st].
+local tar_apply_record(
+    hdr: [int],
+    tf: int,
+    payload: [int],
+    next_pos: int,
+    total_in: int,
+    st: TarLoopSt,
+    lim: ArchiveLimits,
+) -> TarLoopSt | ArchiveError {
+    empty_pax = PaxState(has_path: false, path: [], has_size: false, size: 0);
+    if tf == 76 {
+        TarLoopSt(
+            pos: next_pos,
+            entries: st.entries,
+            total_uncomp: st.total_uncomp,
+            has_gnu: true,
+            gnu_p: read_cstr_bytes(payload),
+            pax: st.pax,
+            saw_eof: false,
+        )
+    } else if tf == 120 {
+        match parse_pax_records(payload, st.pax) {
+            (e is ArchiveError) -> e,
+            npax -> TarLoopSt(
+                pos: next_pos,
+                entries: st.entries,
+                total_uncomp: st.total_uncomp,
+                has_gnu: st.has_gnu,
+                gnu_p: st.gnu_p,
+                pax: npax,
+                saw_eof: false,
+            ),
+        }
+    } else if tf == 103 {
+        match parse_pax_records(payload, empty_pax) {
+            (e is ArchiveError) -> e,
+            _ -> TarLoopSt(
+                pos: next_pos,
+                entries: st.entries,
+                total_uncomp: st.total_uncomp,
+                has_gnu: st.has_gnu,
+                gnu_p: st.gnu_p,
+                pax: st.pax,
+                saw_eof: false,
+            ),
+        }
+    } else {
+        raw_name = resolve_tar_name(hdr, st.pax.has_path, st.pax.path, st.has_gnu, st.gnu_p);
+        match push_tar_entry(raw_name, tf, payload, total_in, st.total_uncomp, st.entries, lim) {
+            (e is ArchiveError) -> e,
+            es -> TarLoopSt(
+                pos: next_pos,
+                entries: es.entries,
+                total_uncomp: es.total_uncomp,
+                has_gnu: false,
+                gnu_p: [],
+                pax: empty_pax,
+                saw_eof: false,
+            ),
+        }
+    }
+}
+
+/// Decodes a raw (uncompressed) TAR archive stream under `lim`.
+tar_decode_raw(data: [int], lim: ArchiveLimits) -> [ArchiveEntry] | ArchiveError {
+    init_st = TarLoopSt(
+        pos: 0,
+        entries: [],
+        total_uncomp: 0,
+        has_gnu: false,
+        gnu_p: [],
+        pax: PaxState(has_path: false, path: [], has_size: false, size: 0),
+        saw_eof: false,
+    );
+    res = loop {
+        initial .st = init_st;
+        initial .err: bool | ArchiveError = false;
+        while !st.saw_eof && st.pos + BLOCK_SIZE <= data.len && !(err is ArchiveError);
+        match tar_decode_header_step(data, st, lim) {
+            (e is ArchiveError) -> {
+                err' = e;
+            },
+            nst -> {
+                st' = nst;
+            },
+        }
+    };
+    match res.err {
+        (e is ArchiveError) -> e,
+        _ -> {
+            trailing_nz = !res.st.saw_eof
+                && res.st.pos < data.len
+                && loop {
+                    initial .i = res.st.pos;
+                    initial .nz = false;
+                    while i < data.len && !nz;
+                    nz' = ca_byte(data, i) != 0;
+                    i' = i + 1;
+                }.nz;
+            if trailing_nz then #truncated else res.st.entries
+        },
+    }
+}

@@ -1,0 +1,498 @@
+//! Quartz sweep-line interval partitioner and Hollingsworth critical-path DAG extractor.
+//!
+//! Computes exact Quartz-normalized wall time (`dt / active_workers`), `alone` time (`active_workers == 1`),
+//! and `busy` time (`active_workers > 1`) in `O(n log n)` via a lazy-prefix sweep line, and extracts the
+//! longest weighted critical path over inter-span dependency DAGs in `O((V + E) log V)`.
+
+import rt.quartz_trace.trace_model.{
+    CriticalPathResult,
+    DepEdge,
+    QuartzPhaseRow,
+    QuartzSummary,
+    SpanEvent,
+    TraceData,
+    TraceError,
+    quartz_phase_row_zero,
+    span_duration_ns,
+    validate_trace,
+};
+
+/// Sweep-line Quartz profile totals paired with canonically sorted per-phase rows.
+struct QuartzProfile {
+    rows: [QuartzPhaseRow],
+    total_wall_ns: int,
+    total_quartz_wall_ns: f64,
+    total_alone_ns: int,
+    total_busy_ns: int,
+    max_concurrency: int,
+}
+
+/// Endpoint event emitted into the sweep line for each non-empty span.
+local struct SweepEvent { ts: int, delta: int, phase_idx: int[0..] }
+
+/// Per-phase sweep-line accumulator holding row counters and lazy prefix watermarks.
+local struct PhaseAcc { row: QuartzPhaseRow, active: int, last_alone: int, last_busy: int, last_quartz: f64 }
+
+/// Collected initial per-phase accumulators and raw sweep events prior to sorting.
+local struct PhasePrep { accs: [PhaseAcc], events: [SweepEvent] }
+
+/// Resolved dense directed edge `(u -> v)` with non-negative node indices.
+local struct DenseEdge { u: int[0..], v: int[0..] }
+
+/// Resolved DAG edges and per-node degree counts prior to CSR compaction.
+local struct ResolvedDag { edges: [DenseEdge], out_deg: [int], in_deg: [int] }
+
+/// CSR per-node adjacency range `[lo, hi)` paired with span weight.
+local struct CsrNode { weight: int, lo: int[0..], hi: int[0..] }
+
+/// CSR forward adjacency representation of a trace dependency graph.
+local struct CsrGraph { nodes: [CsrNode], flat: [int[0..]] }
+
+/// Per-node state for Hollingsworth longest-path dynamic programming.
+local struct DpNode { dist: int, prev: int, weight: int, lo: int[0..], hi: int[0..] }
+
+/// Converts non-negative integer [n] to exact IEEE-754 `f64` in `O(log n)` iterations.
+local nonneg_int_to_f64(n: int) -> f64 = loop {
+    initial cur = n;
+    initial p = 1.0;
+    initial .acc = 0.0;
+    while cur > 0;
+    if bitAnd(cur, 1) != 0 {
+        acc' = acc + p;
+    };
+    p' = p * 2.0;
+    cur' = cur div 2;
+}.acc;
+
+/// Returns `true` iff [a] sorts at or before [b]: `(ts ASC, delta ASC, phase_idx ASC)`.
+///
+/// Ordering `delta = -1` (span end) before `delta = +1` (span start) at equal timestamps ensures back-to-back
+/// spans `[0, t)` and `[t, 2t)` never inflate `max_concurrency`.
+local sweep_event_le(a: SweepEvent, b: SweepEvent) -> bool = if a.ts != b.ts { a.ts < b.ts } else if a.delta
+    != b.delta { a.delta < b.delta } else { a.phase_idx <= b.phase_idx };
+
+/// Merges two pre-sorted slices [a] and [b] of `SweepEvent` in `O(a.len + b.len)`.
+local merge_sweep_runs(a: [SweepEvent], b: [SweepEvent]) -> [SweepEvent] = loop {
+    initial i: int[0..] = 0;
+    initial j: int[0..] = 0;
+    initial .out: [SweepEvent] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+        if sweep_event_le(a[i], b[j]) {
+            out' = out.push(a[i]);
+            i' = i + 1;
+        } else {
+            out' = out.push(b[j]);
+            j' = j + 1;
+        };
+    } else if i < a.len {
+        out' = out.push(a[i]);
+        i' = i + 1;
+    } else if j < b.len {
+        out' = out.push(b[j]);
+        j' = j + 1;
+    };
+}.out;
+
+/// Iteratively sorts [events] in `O(m log m)` using bottom-up merge sort.
+local sort_sweep_events(events: [SweepEvent]) -> [SweepEvent] {
+    n = events.len;
+    loop {
+        initial .arr = events;
+        initial width = 1;
+        while width < n;
+        arr' = loop {
+            initial left = 0;
+            initial .next: [SweepEvent] = [];
+            while left < n;
+            mid = if left + width < n then left + width else n;
+            right = if left + 2 * width < n then left + 2 * width else n;
+            merged = merge_sweep_runs(arr.slice(left, mid), arr.slice(mid, right));
+            next' = next.concat(merged);
+            left' = left + 2 * width;
+        }.next;
+        width' = width * 2;
+    }.arr
+}
+
+/// Returns `true` iff [a] ranks ahead of [b]: `quartz_wall_ns DESC`, tie-broken by `phase ASC`.
+local phase_row_before(a: QuartzPhaseRow, b: QuartzPhaseRow) -> bool = if a.quartz_wall_ns
+    != b.quartz_wall_ns { a.quartz_wall_ns > b.quartz_wall_ns } else { a.phase <= b.phase };
+
+/// Merges two pre-sorted slices [a] and [b] of `QuartzPhaseRow` in `O(a.len + b.len)`.
+local merge_row_runs(a: [QuartzPhaseRow], b: [QuartzPhaseRow]) -> [QuartzPhaseRow] = loop {
+    initial i: int[0..] = 0;
+    initial j: int[0..] = 0;
+    initial .out: [QuartzPhaseRow] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+        if phase_row_before(a[i], b[j]) {
+            out' = out.push(a[i]);
+            i' = i + 1;
+        } else {
+            out' = out.push(b[j]);
+            j' = j + 1;
+        };
+    } else if i < a.len {
+        out' = out.push(a[i]);
+        i' = i + 1;
+    } else if j < b.len {
+        out' = out.push(b[j]);
+        j' = j + 1;
+    };
+}.out;
+
+/// Iteratively sorts [rows] in `O(P log P)` by `quartz_wall_ns` descending, then `phase` ascending.
+local sort_phase_rows(rows: [QuartzPhaseRow]) -> [QuartzPhaseRow] {
+    n = rows.len;
+    loop {
+        initial .arr = rows;
+        initial width = 1;
+        while width < n;
+        arr' = loop {
+            initial left = 0;
+            initial .next: [QuartzPhaseRow] = [];
+            while left < n;
+            mid = if left + width < n then left + width else n;
+            right = if left + 2 * width < n then left + 2 * width else n;
+            merged = merge_row_runs(arr.slice(left, mid), arr.slice(mid, right));
+            next' = next.concat(merged);
+            left' = left + 2 * width;
+        }.next;
+        width' = width * 2;
+    }.arr
+}
+
+/// Accumulates static per-span counters into phase accumulators and emits sweep events.
+local collect_phases_and_events(spans: [SpanEvent]) -> PhasePrep {
+    st = loop i {
+        initial phase_map: Map(Utf8String, int[0..]) = Map();
+        initial .accs: [PhaseAcc] = [];
+        initial .events: [SweepEvent] = [];
+        while i < spans.len;
+        s = spans[i];
+        dur = span_duration_ns(s);
+        res = match phase_map.get(s.phase) {
+            #notFound -> {
+                idx = accs.len;
+                base = quartz_phase_row_zero(s.phase) with {
+                    wall_ns = dur,
+                    cpu_ns = s.cpu_ns,
+                    kernel_ns = s.kernel_ns,
+                    lock_ns = s.lock_ns,
+                    faults = s.faults,
+                };
+                acc0 = PhaseAcc(row: base, active: 0, last_alone: 0, last_busy: 0, last_quartz: 0.0);
+                { p: idx, pm: phase_map.set(s.phase, idx), next_accs: accs.push(acc0) }
+            },
+            hit -> {
+                next_accs = if hit < accs.len {
+                    old = accs[hit];
+                    upd = old.row with {
+                        wall_ns = old.row.wall_ns + dur,
+                        cpu_ns = old.row.cpu_ns + s.cpu_ns,
+                        kernel_ns = old.row.kernel_ns + s.kernel_ns,
+                        lock_ns = old.row.lock_ns + s.lock_ns,
+                        faults = old.row.faults + s.faults,
+                    };
+                    accs.set(hit, old with { row = upd })
+                } else { accs };
+                { p: hit, pm: phase_map, next_accs: }
+            },
+        };
+        phase_map' = res.pm;
+        accs' = res.next_accs;
+        if dur > 0 {
+            events' = events
+                .push(SweepEvent(ts: s.start_ns, delta: 1, phase_idx: res.p))
+                .push(SweepEvent(ts: s.end_ns, delta: -1, phase_idx: res.p));
+        };
+    };
+    PhasePrep(accs: st.accs, events: st.events)
+}
+
+/// Computes exact Quartz-normalized `wall`, `alone`, and `busy` integrals for [spans] in `O(n log n)`.
+///
+/// Uses global cumulative prefix integrals (`cum_alone`, `cum_busy`, `cum_quartz`) flushed lazily per phase
+/// on each event boundary so per-event work stays `O(1)` regardless of phase count.
+compute_quartz_profile(spans: [SpanEvent]) -> QuartzProfile {
+    prep = collect_phases_and_events(spans);
+    sorted = sort_sweep_events(prep.events);
+    init_ts = if sorted.len > 0 then sorted[0].ts else 0;
+    sw = loop i {
+        initial .accs: [PhaseAcc] = prep.accs;
+        initial active = 0;
+        initial .max_conc = 0;
+        initial .cum_alone = 0;
+        initial .cum_busy = 0;
+        initial .cum_quartz = 0.0;
+        initial .total_wall = 0;
+        initial prev_ts = init_ts;
+        while i < sorted.len;
+        ev = sorted[i];
+        dt = ev.ts - prev_ts;
+        adv = dt > 0 && active > 0;
+        tw = if adv then total_wall + dt else total_wall;
+        ca = if adv && active == 1 then cum_alone + dt else cum_alone;
+        cb = if adv && active > 1 then cum_busy + dt else cum_busy;
+        cq = if adv { cum_quartz + nonneg_int_to_f64(dt) / nonneg_int_to_f64(active) } else { cum_quartz };
+        p = ev.phase_idx;
+        if p < accs.len {
+            a = accs[p];
+            next_row = if a.active > 0 {
+                a.row with {
+                    alone_ns = a.row.alone_ns + a.active * (ca - a.last_alone),
+                    busy_ns = a.row.busy_ns + a.active * (cb - a.last_busy),
+                    quartz_wall_ns = a.row.quartz_wall_ns
+                        + nonneg_int_to_f64(a.active) * (cq - a.last_quartz),
+                }
+            } else { a.row };
+            upd = PhaseAcc(
+                row: next_row,
+                active: a.active + ev.delta,
+                last_alone: ca,
+                last_busy: cb,
+                last_quartz: cq,
+            );
+            accs' = accs.set(p, upd);
+        };
+        next_act = active + ev.delta;
+        active' = next_act;
+        max_conc' = if next_act > max_conc then next_act else max_conc;
+        total_wall' = tw;
+        cum_alone' = ca;
+        cum_busy' = cb;
+        cum_quartz' = cq;
+        prev_ts' = ev.ts;
+    };
+    raw_rows = for j in 0..<sw.accs.len { sw.accs[j].row };
+    sorted_rows = sort_phase_rows(raw_rows);
+    tot_q = loop j {
+        initial .acc = 0.0;
+        while j < sorted_rows.len;
+        acc' = acc + sorted_rows[j].quartz_wall_ns;
+    }.acc;
+    QuartzProfile(
+        rows: sorted_rows,
+        total_wall_ns: sw.total_wall,
+        total_quartz_wall_ns: tot_q,
+        total_alone_ns: sw.cum_alone,
+        total_busy_ns: sw.cum_busy,
+        max_concurrency: sw.max_conc,
+    )
+}
+
+/// Validates [edges] against [id_map] and returns dense edges plus in/out degree arrays.
+local resolve_dag_edges(n: int, id_map: Map(int, int[0..]), edges: [DepEdge]) -> ResolvedDag | TraceError {
+    z: [int] = for _ in 0..<n { 0 };
+    st = loop i {
+        initial .dense: [DenseEdge] = [];
+        initial .out_deg: [int] = z;
+        initial .in_deg: [int] = z;
+        initial .err: #none | TraceError = #none;
+        while i < edges.len && err is #none;
+        e = edges[i];
+        match id_map.get(e.from_span) {
+            #notFound -> {
+                err' = #unknownSpan(e.from_span);
+            },
+            u -> match id_map.get(e.to_span) {
+                #notFound -> {
+                    err' = #unknownSpan(e.to_span);
+                },
+                v -> {
+                    dense' = dense.push(DenseEdge(u:, v:));
+                    out_deg' = if u < out_deg.len { out_deg.set(u, out_deg[u] + 1) } else { out_deg };
+                    in_deg' = if v < in_deg.len { in_deg.set(v, in_deg[v] + 1) } else { in_deg };
+                },
+            },
+        };
+    };
+    match st.err { #none -> ResolvedDag(edges: st.dense, out_deg: st.out_deg, in_deg: st.in_deg), e -> e }
+}
+
+/// Compiles resolved dense edges into CSR `(nodes, flat)` adjacency arrays in `O(V + E)`.
+local build_csr_succ(weights: [int], dag: ResolvedDag) -> CsrGraph {
+    built = loop i {
+        initial .nodes: [CsrNode] = [];
+        initial .cur: [int[0..]] = [];
+        initial acc: int[0..] = 0;
+        while i < weights.len && i < dag.out_deg.len;
+        d = dag.out_deg[i];
+        next_acc: int[0..] = if d > 0 then acc + d else acc;
+        nodes' = nodes.push(CsrNode(weight: weights[i], lo: acc, hi: next_acc));
+        cur' = cur.push(acc);
+        acc' = next_acc;
+    };
+    total_e = dag.edges.len;
+    init_flat: [int[0..]] = for _ in 0..<total_e { 0 };
+    flat = loop j {
+        initial .buf: [int[0..]] = init_flat;
+        initial cur: [int[0..]] = built.cur;
+        while j < total_e;
+        de = dag.edges[j];
+        u = de.u;
+        if u < cur.len {
+            pos = cur[u];
+            if pos < buf.len {
+                buf' = buf.set(pos, de.v);
+            };
+            cur' = cur.set(u, pos + 1);
+        };
+    }.buf;
+    CsrGraph(nodes: built.nodes, flat:)
+}
+
+/// Runs iterative Kahn topological sort over CSR graph [csr] in `O(V + E)`.
+local kahn_topo_order(n: int, in_deg0: [int], csr: CsrGraph) -> [int[0..]] | TraceError {
+    q0 = loop i {
+        initial .q: [int[0..]] = [];
+        while i < n && i < in_deg0.len;
+        if in_deg0[i] == 0 {
+            q' = q.push(i);
+        };
+    }.q;
+    res = loop {
+        initial queue: [int[0..]] = q0;
+        initial head: int[0..] = 0;
+        initial deg: [int] = in_deg0;
+        initial .topo: [int[0..]] = [];
+        while head < queue.len;
+        u = queue[head];
+        head' = head + 1;
+        topo' = topo.push(u);
+        (lo, hi) = if u < csr.nodes.len { (csr.nodes[u].lo, csr.nodes[u].hi) } else { (0, 0) };
+        step = loop {
+            initial k: int[0..] = lo;
+            initial .d: [int] = deg;
+            initial .q: [int[0..]] = queue;
+            while k < hi && k < csr.flat.len;
+            v = csr.flat[k];
+            if v < d.len {
+                nv = d[v] - 1;
+                d' = d.set(v, nv);
+                if nv == 0 {
+                    q' = q.push(v);
+                };
+            };
+            k' = k + 1;
+        };
+        deg' = step.d;
+        queue' = step.q;
+    };
+    if res.topo.len < n then #cyclicDag else res.topo
+}
+
+/// Runs Hollingsworth longest-path DP over topological order [topo] in `O(V + E)`.
+local run_longest_path_dp(topo: [int[0..]], csr: CsrGraph) -> [DpNode] {
+    init_nodes: [DpNode] = for i in 0..<csr.nodes.len {
+        cn = csr.nodes[i];
+        DpNode(dist: cn.weight, prev: -1, weight: cn.weight, lo: cn.lo, hi: cn.hi)
+    };
+    loop i {
+        initial .nodes: [DpNode] = init_nodes;
+        while i < topo.len;
+        u = topo[i];
+        if u < nodes.len {
+            nu = nodes[u];
+            nodes' = loop {
+                initial k: int[0..] = nu.lo;
+                initial .ns: [DpNode] = nodes;
+                while k < nu.hi && k < csr.flat.len;
+                v = csr.flat[k];
+                if v < ns.len {
+                    nv = ns[v];
+                    cand = nu.dist + nv.weight;
+                    if cand > nv.dist {
+                        ns' = ns.set(v, nv with { dist = cand, prev = u });
+                    };
+                };
+                k' = k + 1;
+            }.ns;
+        };
+    }.nodes
+}
+
+/// Reconstructs the winning critical-path span IDs from [spans] and DP [nodes].
+local reconstruct_critical_path(spans: [SpanEvent], nodes: [DpNode]) -> CriticalPathResult {
+    best = loop i {
+        initial .idx = 0;
+        initial .score = -1;
+        while i < nodes.len;
+        if nodes[i].dist > score {
+            idx' = i;
+            score' = nodes[i].dist;
+        };
+    };
+    rev = loop {
+        initial cur = best.idx;
+        initial .ids: [int] = [];
+        while cur >= 0 && cur < spans.len && cur < nodes.len;
+        ids' = ids.push(spans[cur].id);
+        cur' = nodes[cur].prev;
+    }.ids;
+    fwd = loop {
+        initial k = rev.len;
+        initial .out: [int] = [];
+        while k > 0;
+        k' = k - 1;
+        out' = out.push(rev[k - 1]);
+    }.out;
+    CriticalPathResult(span_ids: fwd, total_ns: best.score, edge_count: fwd.len - 1)
+}
+
+/// Extracts the Hollingsworth longest weighted critical path from [spans] and [edges].
+///
+/// Each span contributes its wall duration (`end_ns - start_ns`, clamped at `0`) as node weight. Returns
+/// `#unknownSpan(id)` if an edge references a missing span, or `#cyclicDag` if [edges] contain a directed
+/// cycle.
+extract_critical_path(spans: [SpanEvent], edges: [DepEdge]) -> CriticalPathResult | TraceError {
+    n = spans.len;
+    if n == 0 {
+        if edges.len > 0 { #unknownSpan(edges[0].from_span) } else {
+            CriticalPathResult(span_ids: [], total_ns: 0, edge_count: 0)
+        }
+    } else {
+        idx_build = loop i {
+            initial .id_map: Map(int, int[0..]) = Map();
+            initial .weights: [int] = [];
+            while i < n;
+            s = spans[i];
+            id_map' = id_map.set(s.id, i);
+            weights' = weights.push(span_duration_ns(s));
+        };
+        match resolve_dag_edges(n, idx_build.id_map, edges) {
+            (e is TraceError) -> e,
+            dag -> {
+                csr = build_csr_succ(idx_build.weights, dag);
+                match kahn_topo_order(n, dag.in_deg, csr) {
+                    (e is TraceError) -> e,
+                    topo -> {
+                        nodes = run_longest_path_dp(topo, csr);
+                        reconstruct_critical_path(spans, nodes)
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Validates [td], runs the Quartz sweep-line partitioner, and extracts the Hollingsworth critical path.
+analyze_trace(td: TraceData) -> QuartzSummary | TraceError = match validate_trace(td) {
+    (e is TraceError) -> e,
+    #ok -> {
+        prof = compute_quartz_profile(td.spans);
+        match extract_critical_path(td.spans, td.edges) {
+            (e is TraceError) -> e,
+            cp -> QuartzSummary(
+                rows: prof.rows,
+                total_wall_ns: prof.total_wall_ns,
+                total_quartz_wall_ns: prof.total_quartz_wall_ns,
+                total_alone_ns: prof.total_alone_ns,
+                total_busy_ns: prof.total_busy_ns,
+                max_concurrency: prof.max_concurrency,
+                critical_path: cp,
+            ),
+        }
+    },
+};

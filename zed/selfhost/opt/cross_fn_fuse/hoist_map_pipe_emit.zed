@@ -1,0 +1,281 @@
+//! Law M2c: Key-preserving Map-to-Map pipeline fusion emission (`Phase UMP-4`).
+//!
+//! Rewrites every `MapSet(m, k, v)` in an injective `#theta` builder to insert `f(k, v)` directly into `m2`,
+//! eliminating the intermediate map `m1`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_pipe.rs
+
+import opt.cross_fn_fuse.emit_util.{
+    alloc_value,
+    clone_flat_node,
+    finalize_coll_rewrite,
+    rewrite_guarded_outer,
+    set_region_at,
+    splice_node_inputs,
+    splice_node_outputs,
+    splice_one_for_many,
+    splice_region_params,
+};
+import opt.cross_fn_fuse.hoist_map_shell.{bind_all_vals, mark_array_len_dead, push_all_vals, tail_vals};
+import opt.cross_fn_fuse.map_key_injective.{collect_direct_uses_in_region};
+import opt.cross_fn_fuse.types.{CollBuilderProducer, MapTransformPlan, find_int_pos, get_int, get_val_or};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+    region_pool_list,
+};
+import span.types.{span_synthetic};
+import zir.facts.{EdgeFact};
+import zir.ir.{Node, ValueDef, ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Emits the Law M2c pipeline fusion by rewriting every `MapSet` in [prod] to insert `f(k, v)` into `m2`.
+emit_map_pipeline_fusion(m: ZirModule, root: RegionId, prod: CollBuilderProducer, plan: MapTransformPlan) -> (
+    ZirModule,
+    bool,
+) {
+    if prod.prod_body < 0 || prod.prod_body >= m.regions.len { (m, false) } else {
+        r = get_region_at(m, prod.prod_body);
+        slot = prod.theta_coll_slot;
+        if 1 + slot >= r.results.len { (m, false) } else {
+            facts = [plan.out_fact];
+            match splice_region_params(m, prod.prod_body, slot, facts) {
+                #none -> (m, false),
+                #some((m1, body_accs)) -> {
+                    old_p = get_int(r.params, slot, 0);
+                    old_out = get_int(r.results, 1 + slot, 0);
+                    acc0 = get_int(body_accs, 0, 0);
+                    (m2, body_next) = match rewrite_pipeline_tree(
+                        m1,
+                        prod.prod_body,
+                        old_p,
+                        old_out,
+                        acc0,
+                        facts,
+                        plan,
+                    ) {
+                        #some((mx, bn)) -> (mx, bn),
+                        #none -> (m1, old_out),
+                    };
+                    breg = get_region_at(m2, prod.prod_body);
+                    m3 = set_region_at(
+                        m2,
+                        prod.prod_body,
+                        breg with { results = splice_one_for_many(breg.results, 1 + slot, [body_next]) },
+                    );
+                    outer_res = match prod.guarded {
+                        #some(g) -> rewrite_guarded_outer(
+                            m3,
+                            prod.region,
+                            prod.prod_theta,
+                            slot,
+                            g,
+                            [plan.out_init_val],
+                            facts,
+                        ),
+                        #none -> {
+                            m4 = splice_node_inputs(m3, prod.prod_theta, slot, [plan.out_init_val]);
+                            #some(splice_node_outputs(m4, prod.region, prod.prod_theta, slot, facts))
+                        },
+                    };
+                    match outer_res {
+                        #none -> (m, false),
+                        #some((m5, final_outs)) -> if final_outs.len > 0 {
+                            (finalize_map_pipeline_dead(m5, root, prod, plan, final_outs[0]), true)
+                        } else { (m, false) },
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Recursively rewrites a `MapSet`/`#gamma` chain in [cur_rid] to insert transformed values into [cur_map].
+local rewrite_pipeline_tree(
+    m: ZirModule,
+    cur_rid: RegionId,
+    old_in: ValueId,
+    old_out: ValueId,
+    cur_map: ValueId,
+    facts: [EdgeFact],
+    plan: MapTransformPlan,
+) -> #none | #some((ZirModule, ValueId)) {
+    if old_in == old_out { #some((m, cur_map)) } else {
+        match get_value_at(m, old_out).origin {
+            #nodeOutput(node, index) -> match get_node_at(m, node).kind {
+                #prim(#mapSet) -> {
+                    ins = node_ins(m, node);
+                    if ins.len == 3 {
+                        match rewrite_pipeline_tree(m, cur_rid, old_in, ins[0], cur_map, facts, plan) {
+                            #none -> #none,
+                            #some((m1, prev_m)) -> splice_pipeline_set(
+                                m1,
+                                cur_rid,
+                                node,
+                                prev_m,
+                                ins[1],
+                                ins[2],
+                                plan,
+                            ),
+                        }
+                    } else { #none }
+                },
+                #gamma(branches) -> rewrite_pipeline_gamma(
+                    m,
+                    cur_rid,
+                    node,
+                    branches,
+                    index,
+                    old_in,
+                    cur_map,
+                    facts,
+                    plan,
+                ),
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Rewrites every branch of a `#gamma` node carrying the map chain for Law M2c.
+local rewrite_pipeline_gamma(
+    m: ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    branches: IdSpan,
+    g_out_idx: int,
+    old_in: ValueId,
+    cur_map: ValueId,
+    facts: [EdgeFact],
+    plan: MapTransformPlan,
+) -> #none | #some((ZirModule, ValueId)) {
+    brs = region_pool_list(m, branches);
+    ins = node_ins(m, node);
+    fwd = find_int_pos(tail_vals(ins), old_in);
+    st = loop i {
+        initial .cm = m;
+        initial .ok = true;
+        while i < brs.len && ok;
+        br = brs[i];
+        breg = get_region_at(cm, br);
+        step_res = if g_out_idx >= 0 && g_out_idx < breg.results.len {
+            if fwd >= 0 && fwd < breg.params.len {
+                b_old_in = breg.params[fwd];
+                b_old_out = breg.results[g_out_idx];
+                match splice_region_params(cm, br, fwd, facts) {
+                    #some((cm1, nps)) -> rewrite_pipeline_tree(
+                        cm1,
+                        br,
+                        b_old_in,
+                        b_old_out,
+                        get_int(nps, 0, cur_map),
+                        facts,
+                        plan,
+                    ),
+                    #none -> #none,
+                }
+            } else { rewrite_pipeline_tree(cm, br, old_in, breg.results[g_out_idx], cur_map, facts, plan) }
+        } else { #none };
+        (next_cm, next_ok) = match step_res {
+            #some((cm2, b_next)) -> {
+                br2 = get_region_at(cm2, br);
+                cm3 = set_region_at(
+                    cm2,
+                    br,
+                    br2 with { results = splice_one_for_many(br2.results, g_out_idx, [b_next]) },
+                );
+                (cm3, true)
+            },
+            #none -> (cm, false),
+        };
+        cm' = next_cm;
+        ok' = next_ok;
+    };
+    if !st.ok { #none } else {
+        m1 = if fwd >= 0 { splice_node_inputs(st.cm, node, 1 + fwd, [cur_map]) } else { st.cm };
+        (m2, outs) = splice_node_outputs(m1, cur_rid, node, g_out_idx, facts);
+        if outs.len > 0 { #some((m2, outs[0])) } else { #none }
+    }
+}
+
+/// Replaces [set_nid] in [cur_rid] with the cloned value-transform slice followed by
+/// `MapSet(prev_m, key, new_val)`.
+local splice_pipeline_set(
+    m: ZirModule,
+    cur_rid: RegionId,
+    set_nid: NodeId,
+    prev_m: ValueId,
+    key: ValueId,
+    val: ValueId,
+    plan: MapTransformPlan,
+) -> #none | #some((ZirModule, ValueId)) {
+    vm1 = bind_all_vals(plan.invariant_map, plan.k_vals, key);
+    vm2 = bind_all_vals(vm1, plan.v_vals, val);
+    cl = loop i {
+        initial .cm = m;
+        initial .vm = vm2;
+        initial .cloned: [NodeId] = [];
+        while i < plan.val_expr_nodes.len;
+        (cm_n, vm_n, cl_n) = match clone_flat_node(cm, plan.val_expr_nodes[i], cur_rid, vm) {
+            #some((cm1, nnid, vm1_next)) -> (cm1, vm1_next, cloned.push(nnid)),
+            #none -> (cm, vm, cloned),
+        };
+        cm' = cm_n;
+        vm' = vm_n;
+        cloned' = cl_n;
+    };
+    new_val = get_val_or(cl.vm, plan.transformed_val, plan.transformed_val);
+    (m1, in_span) = append_value_pool(cl.cm, [prev_m, key, new_val]);
+    next_nid = m1.nodes.len;
+    (m2, out_v) = alloc_value(
+        m1,
+        ValueDef(region: cur_rid, origin: #nodeOutput(next_nid, 0), name: #none),
+        plan.out_fact,
+    );
+    (m3, out_span) = append_value_pool(m2, [out_v]);
+    new_set_node = Node(region: cur_rid, kind: #prim(#mapSet), inputs: in_span, outputs: out_span);
+    m4 = m3 with { nodes = m3.nodes.push(new_set_node), node_spans = m3.node_spans.push(span_synthetic()) };
+    all_cloned = cl.cloned.push(next_nid);
+    reg = get_region_at(m4, cur_rid);
+    rebuilt = loop i {
+        initial .out: [NodeId] = [];
+        while i < reg.nodes.len;
+        nid = reg.nodes[i];
+        out' = if nid == set_nid { push_all_vals(out, all_cloned) } else { out.push(nid) };
+    }.out;
+    m5 = set_region_at(m4, cur_rid, reg with { nodes = rebuilt });
+    #some((m5, out_v))
+}
+
+/// Marks dead consumer shell nodes and substitutes `plan.out_val` with [final_out].
+local finalize_map_pipeline_dead(
+    m: ZirModule,
+    root: RegionId,
+    prod: CollBuilderProducer,
+    plan: MapTransformPlan,
+    final_out: ValueId,
+) -> ZirModule {
+    d0: int ->? bool = Map();
+    d1 = d0
+        .set(prod.init_make_node, true)
+        .set(plan.keys_nid, true)
+        .set(plan.pre_len_nid, true)
+        .set(plan.pre_cmp_nid, true)
+        .set(plan.gamma_nid, true);
+    kouts = node_outs(m, plan.keys_nid);
+    dead = if kouts.len > 0 {
+        match collect_direct_uses_in_region(m, prod.region, kouts[0]) {
+            #some(kuses) -> mark_array_len_dead(m, kuses, d1),
+            #none -> d1,
+        }
+    } else { d1 };
+    s0: int ->? ValueId = Map();
+    subst = s0.set(plan.out_val, final_out);
+    finalize_coll_rewrite(m, root, prod.region, prod.outer_node, [], [], dead, subst)
+}

@@ -1,0 +1,476 @@
+//! Strictly iterative AST traversal, declaration unwrapping, syntactic purity, and literal parsing helpers
+//! shared across `zed/selfhost/stage/` Part 2 modules.
+//!
+//! Mirrors: crates/zed-stage/src/ast_walk.rs (Part 2 iterative AST & literal helper surface).
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import resolve.model.{DefId};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl.{Stmt};
+import syntax.ast.decl_item.{Decl};
+import syntax.ast.expr.{Expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.gen_keys.{IndexKey};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import syntax.ast.remap.{remap_child_exprs};
+import num.convert_cast.{parse_f64_str};
+import zir.bytes.{byte_list_to_str};
+
+/// Auto-total bijective map of ASCII delimiter and prefix characters for literal parsing.
+local AST_ASCII = { #quote <-> 34, #minus <-> 45, #zero <-> 48, #backslash <-> 92, #underscore <-> 95 };
+
+/// Auto-total map of integer literal radices, prefix/suffix lengths, and hex digit offsets.
+local AST_RADIX = {
+    #bin -> 2,
+    #oct -> 8,
+    #dec -> 10,
+    #hex -> 16,
+    #hexLowerOff -> 87,
+    #hexUpperOff -> 55,
+    #prefixLen -> 2,
+    #minQuotedLen -> 2,
+    #escStep -> 2,
+    #floatSuffixLen -> 3,
+};
+
+/// Auto-total bijective escape table mapping ASCII escape byte `<->` decoded byte.
+local AST_ESCAPE = { 110 <-> 10, 114 <-> 13, 116 <-> 9, 92 <-> 92, 34 <-> 34 };
+
+/// Lightweight resolution lookup view over the real `syntax.ast` and `intern.interner` IDs.
+///
+/// ## Fields
+/// - [expr_defs]: Resolved single-target `ExprId -> DefId` map.
+/// - [decl_defs]: Declaration `DeclId -> DefId` map.
+/// - [pat_defs]: Pattern binder `PatId -> DefId` map.
+/// - [def_names]: Definition `DefId.raw -> SymId` map.
+/// - [def_is_value]: Definition `DefId.raw -> bool` (`true` for top-level immutable value bindings).
+/// - [def_is_func]: Definition `DefId.raw -> bool` (`true` for user functions/methods).
+/// - [def_is_prelude_fn]: Definition `DefId.raw -> bool` (`true` for prelude functions).
+struct StageResolvedView {
+    expr_defs: Map(int, DefId),
+    decl_defs: Map(int, DefId),
+    pat_defs: Map(int, DefId),
+    def_names: Map(int, SymId),
+    def_is_value: Map(int, bool),
+    def_is_func: Map(int, bool),
+    def_is_prelude_fn: Map(int, bool),
+}
+
+/// Returns an empty [StageResolvedView] with all lookup maps empty.
+stage_resolved_view_empty() -> StageResolvedView = StageResolvedView(
+    expr_defs: Map(),
+    decl_defs: Map(),
+    pat_defs: Map(),
+    def_names: Map(),
+    def_is_value: Map(),
+    def_is_func: Map(),
+    def_is_prelude_fn: Map(),
+);
+
+/// Creates an empty [StageResolvedView].
+stage_resolved_view_new() -> StageResolvedView = stage_resolved_view_empty();
+
+/// Strips any outer `#annotated` wrappers from [decl_id] iteratively.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [decl_id]: Potentially annotated declaration handle.
+///
+/// ## Returns
+/// Innermost non-`#annotated` `DeclId`.
+unwrap_decl_id(ast: AstArena, decl_id: DeclId) -> DeclId {
+    loop {
+        initial .cur = decl_id;
+        initial done = false;
+        while !done;
+        match arena_decl(ast, cur) {
+            #annotated(a) -> {
+                cur' = a.decl;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    }.cur
+}
+
+/// Appends optional value expressions of [args] onto [stk].
+local push_call_args_exprs(args: [CallArg], stk: [ExprId]) -> [ExprId] {
+    loop i {
+        initial .out = stk;
+        while i < args.len;
+        v = args[i].value;
+        if !(v is #none) {
+            out*.push(v);
+        };
+    }.out
+}
+
+/// Appends every element of [xs] onto [stk].
+local push_expr_slice(xs: [ExprId], stk: [ExprId]) -> [ExprId] {
+    loop i {
+        initial .out = stk;
+        while i < xs.len;
+        x = xs[i];
+        if !(x is #outOfBounds) {
+            out*.push(x);
+        };
+    }.out
+}
+
+/// Appends child expressions referenced inside [keys] onto [stk].
+local push_index_key_exprs(keys: [IndexKey], stk: [ExprId]) -> [ExprId] {
+    loop i {
+        initial .out = stk;
+        while i < keys.len;
+        k = keys[i];
+        if !(k is #outOfBounds) {
+            out*.push(match k { #bound(b) -> b.iter, #expr(e) -> e.expr });
+        };
+    }.out
+}
+
+/// Appends direct child expressions of statement [sid] onto [stk].
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [sid]: Statement handle.
+/// - [stk]: Explicit traversal stack.
+///
+/// ## Returns
+/// Extended traversal stack.
+push_stmt_children(ast: AstArena, sid: StmtId, stk: [ExprId]) -> [ExprId] {
+    match arena_stmt(ast, sid) {
+        #none -> stk,
+        #bind(b) -> stk.push(b.value),
+        #initial(init) -> stk.push(init.value),
+        #while(c) -> stk.push(c),
+        #until(c) -> stk.push(c),
+        #indexedDef(idx) -> push_index_key_exprs(idx.keys, stk.push(idx.value)),
+        #return(es) -> push_expr_slice(es, stk),
+        #push(p) -> push_expr_slice(p.target.keys, stk.push(p.value)),
+        #emit(em) -> stk.push(em.value),
+        #expr(e) -> stk.push(e),
+        #decl(did) -> match arena_decl(ast, unwrap_decl_id(ast, did)) {
+            #bind(b) -> stk.push(b.value),
+            #expr(e) -> stk.push(e),
+            #push(p) -> stk.push(p.value),
+            _ -> stk,
+        },
+        _ -> stk,
+    }
+}
+
+/// Appends `#stringInterp`, `#display`, and `#remap` child expressions onto [stk].
+local push_expr_display_children(expr: Expr, stk: [ExprId]) -> [ExprId] {
+    match expr {
+        #stringInterp(si) -> loop i {
+            initial .out = stk;
+            while i < si.parts.len;
+            out' = match si.parts[i] { #hole(h) -> out.push(h), _ -> out };
+        }.out,
+        #display(disp) -> match disp {
+            #empty -> stk,
+            #set(xs) -> push_expr_slice(xs, stk),
+            #map(es) -> loop i {
+                initial .out = stk;
+                while i < es.len;
+                pair = es[i];
+                if !(pair is #outOfBounds) {
+                    (k, v) = pair;
+                    out' = out.push(k).push(v);
+                };
+            }.out,
+        },
+        #remap(r) -> push_expr_slice(remap_child_exprs(r), stk),
+        _ -> stk,
+    }
+}
+
+/// Appends compound control/display children of [expr] onto [stk].
+local push_expr_compound_children(ast: AstArena, expr: Expr, stk: [ExprId]) -> [ExprId] {
+    match expr {
+        #block(blk) -> {
+            s1 = match blk.tail { #none -> stk, t -> stk.push(t) };
+            loop i {
+                initial .out = s1;
+                while i < blk.stmts.len;
+                sid = blk.stmts[i];
+                if !(sid is #outOfBounds) {
+                    out' = push_stmt_children(ast, sid, out);
+                };
+            }.out
+        },
+        #lambda(lam) -> stk.push(lam.body),
+        #if(ife) -> {
+            s1 = stk.push(ife.cond).push(ife.then_branch);
+            match ife.else_branch { #none -> s1, eb -> s1.push(eb) }
+        },
+        #else(el) -> loop i {
+            initial .out = stk.push(el.expr);
+            while i < el.arms.len;
+            arm = el.arms[i];
+            if !(arm is #outOfBounds) {
+                out*.push(arm.body);
+            };
+        }.out,
+        #match(m) -> loop i {
+            initial .out = stk.push(m.scrutinee);
+            while i < m.arms.len;
+            arm = m.arms[i];
+            if !(arm is #outOfBounds) {
+                s1 = out.push(arm.body);
+                out' = match arm.guard { #none -> s1, g -> s1.push(g) };
+            };
+        }.out,
+        #with(w) -> loop i {
+            initial .out = stk.push(w.base);
+            while i < w.updates.len;
+            u = w.updates[i];
+            if !(u is #outOfBounds) {
+                out*.push(u.value);
+            };
+        }.out,
+        #withFacet(wf) -> push_call_args_exprs(wf.args, stk.push(wf.base)),
+        #without(wo) -> stk.push(wo.base),
+        #for(fe) -> {
+            s1 = stk.push(fe.body);
+            s2 = match fe.guard { #none -> s1, g -> s1.push(g) };
+            loop i {
+                initial .out = s2;
+                while i < fe.gens.len;
+                g = fe.gens[i];
+                if !(g is #outOfBounds) {
+                    out*.push(g.iter);
+                };
+            }.out
+        },
+        #loop(le) -> stk.push(le.body),
+        #parBool(pb) -> push_expr_slice(pb.operands, stk),
+        #annotated(an) -> stk.push(an.expr),
+        other -> push_expr_display_children(other, stk),
+    }
+}
+
+/// Appends direct child `ExprId`s of [eid] onto explicit stack [stk] in `O(deg)` time.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [eid]: Expression handle.
+/// - [stk]: Explicit DFS stack.
+///
+/// ## Returns
+/// Extended `[ExprId]` stack.
+push_expr_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] {
+    match arena_expr(ast, eid) {
+        #none -> stk,
+        #unary(u) -> stk.push(u.operand),
+        #binary(b) -> stk.push(b.lhs).push(b.rhs),
+        #is(ix) -> stk.push(ix.expr),
+        #range(r) -> match r.end { #none -> stk.push(r.start), hi -> stk.push(r.start).push(hi) },
+        #call(c) -> push_call_args_exprs(c.args, stk.push(c.callee)),
+        #infixCall(ic) -> stk.push(ic.lhs).push(ic.rhs),
+        #methodCall(mc) -> push_call_args_exprs(mc.args, stk.push(mc.receiver)),
+        #mutMethodCall(mc) -> push_call_args_exprs(mc.args, stk.push(mc.receiver)),
+        #field(f) -> stk.push(f.receiver),
+        #safeField(f) -> stk.push(f.receiver),
+        #readFacet(f) -> stk.push(f.receiver),
+        #index(ix) -> stk.push(ix.receiver).push(ix.index),
+        #tuple(xs) -> push_expr_slice(xs, stk),
+        #array(xs) -> push_expr_slice(xs, stk),
+        #record(fs) -> loop i {
+            initial .out = stk;
+            while i < fs.len;
+            v = fs[i].value;
+            if !(v is #none) {
+                out*.push(v);
+            };
+        }.out,
+        other -> push_expr_compound_children(ast, other, stk),
+    }
+}
+
+/// Collects all resolved `DefId` references reachable under [root] iteratively.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [resolved]: Resolution view.
+/// - [root]: Root expression handle.
+///
+/// ## Returns
+/// Collected `[DefId]` list in DFS order.
+collect_expr_def_refs(ast: AstArena, resolved: StageResolvedView, root: ExprId) -> [DefId] {
+    loop {
+        initial stk: [ExprId] = [root];
+        initial .out: [DefId] = [];
+        while stk.len > 0;
+        (rest, eid) = stk.pop();
+        d_opt = resolved.expr_defs.get(eid);
+        if !(d_opt is #notFound) {
+            out*.push(d_opt);
+        };
+        stk' = push_expr_children(ast, eid, rest);
+    }.out
+}
+
+/// Checks whether [root] contains zero syntactic port pushes/emissions iteratively.
+///
+/// ## Params
+/// - [ast]: AST arena.
+/// - [root]: Expression root to inspect.
+///
+/// ## Returns
+/// `true` iff syntactically pure for R1 partial evaluation.
+is_expr_syntactically_pure(ast: AstArena, root: ExprId) -> bool {
+    loop {
+        initial stk: [ExprId] = [root];
+        initial .pure = true;
+        while stk.len > 0 && pure;
+        (rest, eid) = stk.pop();
+        has_push = match arena_expr(ast, eid) {
+            #block(blk) -> loop i {
+                initial .bad = false;
+                while i < blk.stmts.len && !bad;
+                sid = blk.stmts[i];
+                if match arena_stmt(ast, sid) { #push(_) -> true, #emit(_) -> true, _ -> false } {
+                    bad' = true;
+                };
+            }.bad,
+            #mutMethodCall(_) -> true,
+            _ -> false,
+        };
+        if has_push {
+            pure' = false;
+            stk' = [];
+        } else {
+            stk' = push_expr_children(ast, eid, rest);
+        };
+    }.pure
+}
+
+/// Parses an integer lexeme string (supporting `_` separators, `0x`/`0b`/`0o`, and optional leading `-`).
+///
+/// ## Params
+/// - [raw]: Integer token text.
+///
+/// ## Returns
+/// Parsed exact integer or `#none` on invalid syntax.
+parse_int_lexeme_str(raw: Utf8String) -> int | #none {
+    n = raw.byte_len;
+    if n == 0 { #none } else {
+        first = raw.byte_at(0);
+        neg = first == AST_ASCII[#minus];
+        start0 = if neg then 1 else 0;
+        if start0 >= n { #none } else {
+            b0 = raw.byte_at(start0);
+            b1 = if start0 + 1 < n then raw.byte_at(start0 + 1) else 0;
+            (radix, start) = if b0 == AST_ASCII[#zero] && b1 is int[88, 120] then (
+                AST_RADIX[#hex],
+                start0 + AST_RADIX[#prefixLen],
+            ) else if b0 == AST_ASCII[#zero] && b1 is int[66, 98] then (
+                AST_RADIX[#bin],
+                start0 + AST_RADIX[#prefixLen],
+            ) else if b0 == AST_ASCII[#zero] && b1 is int[79, 111] then (
+                AST_RADIX[#oct],
+                start0 + AST_RADIX[#prefixLen],
+            ) else (AST_RADIX[#dec], start0);
+            st = loop {
+                initial i = start;
+                initial .acc = 0;
+                initial .digits = 0;
+                initial .ok = true;
+                while i < n && ok;
+                ch = raw.byte_at(i);
+                if ch != AST_ASCII[#underscore] {
+                    d = if ch is int[48..=57] then ch - AST_ASCII[#zero] else if ch is int[97..=102] then ch
+                        - AST_RADIX[#hexLowerOff] else if ch is int[65..=70] then ch
+                        - AST_RADIX[#hexUpperOff] else -1;
+                    if d < 0 || d >= radix {
+                        ok' = false;
+                    } else {
+                        acc' = acc * radix + d;
+                        digits' = digits + 1;
+                    };
+                };
+                i' = i + 1;
+            };
+            if !st.ok || st.digits == 0 then #none else if neg then -st.acc else st.acc
+        }
+    }
+}
+
+/// Unescapes a quoted Zed string literal lexeme (`"..."`) into its decoded UTF-8 text.
+///
+/// ## Params
+/// - [raw]: Raw quoted token string.
+///
+/// ## Returns
+/// Unescaped string or `#none` when malformed.
+unescape_string_lit_str(raw: Utf8String) -> Utf8String | #none {
+    n = raw.byte_len;
+    if n < AST_RADIX[#minQuotedLen] || n < 2 { #none } else {
+        q0 = raw.byte_at(0);
+        q1 = raw.byte_at(n - 1);
+        if q0 != AST_ASCII[#quote] || q1 != AST_ASCII[#quote] { #none } else {
+            st = loop {
+                initial i = 1;
+                initial .bs: [int] = [];
+                initial .ok = true;
+                while i < n - 1 && ok;
+                b = raw.byte_at(i);
+                if b == AST_ASCII[#backslash] {
+                    if i + 1 >= n - 1 {
+                        ok' = false;
+                        i' = n;
+                    } else {
+                        esc = raw.byte_at(i + 1);
+                        match AST_ESCAPE[esc] {
+                            #notFound -> {
+                                ok' = false;
+                            },
+                            decoded -> {
+                                bs*.push(decoded);
+                            },
+                        };
+                        i' = i + AST_RADIX[#escStep];
+                    };
+                } else {
+                    bs*.push(b);
+                    i' = i + 1;
+                };
+            };
+            if st.ok { byte_list_to_str(st.bs) else #badEncoding -> #none } else { #none }
+        }
+    }
+}
+
+/// Resolves [sym] in [it] and parses it as an integer lexeme.
+parse_int_sym(it: StringInterner, sym: SymId) -> int | #none = match interner_resolve(it, sym) {
+    #none -> #none,
+    raw -> parse_int_lexeme_str(raw),
+};
+
+/// Parses a Zed float lexeme (stripping `_` separators and optional `f32`/`f64` suffix).
+parse_float_lexeme_str(raw: Utf8String) -> (f64, bool) | #none {
+    bs = loop i {
+        initial .out: [int] = [];
+        while i < raw.byte_len;
+        b = raw.byte_at(i);
+        if !(b is #outOfBounds) && b != AST_ASCII[#underscore] {
+            out*.push(b);
+        };
+    }.out;
+    match byte_list_to_str(bs) {
+        #badEncoding -> #none,
+        cleaned -> {
+            n = cleaned.byte_len;
+            sfx = AST_RADIX[#floatSuffixLen];
+            (num_str, is_f32) = if n > sfx && cleaned.slice(n - sfx, n) == "f32" {
+                (cleaned.slice(0, n - sfx), true)
+            } else if n > sfx && cleaned.slice(n - sfx, n) == "f64" {
+                (cleaned.slice(0, n - sfx), false)
+            } else { (cleaned, false) };
+            match parse_f64_str(num_str) { #none -> #none, f -> (f, is_f32) }
+        },
+    }
+}

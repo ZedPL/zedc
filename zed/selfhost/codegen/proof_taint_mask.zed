@@ -1,0 +1,467 @@
+//! 256-bit `TaintMask` (`4 x 64`-bit words), 255-atom `WideAtomBits` table, and key-use filtering.
+//!
+//! Eliminates `MAX_TRACKED_ATOMS = 63` overflow into `UNTRACKED_BIT` by:
+//! 1. Tracking up to `255` distinct failure atoms across 4 x 64-bit mask words (plus bit 0 `UNTRACKED_BIT`).
+//! 2. Pre-interning builtin failure atoms and all `ElseHandle` arm atoms before any other module atoms.
+//! 3. Skipping `#constVal(#atom(sym))` nodes whose uses are exclusively even-indexed `#recordMake` keys.
+
+import codegen.atom_table.{AtomTable};
+import codegen.proof_taint_graph.{ConsumerGraph, UseSite};
+import codegen.s2_core.bits.{u64_max};
+import intern.interner.{SymId};
+import zir.facts.{ZirType};
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_else_arms};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan};
+
+/// Maximum distinct named failure atoms tracked individually in a 256-bit [TaintMask] (`255`).
+local MAX_TRACKED_WIDE_ATOMS = 255;
+
+/// Total bit width of a [TaintMask] (`256`).
+local TAINT_MASK_BITS = 256;
+
+/// Bits per word inside a [TaintMask] (`64`).
+local TAINT_WORD_BITS = 64;
+
+/// 256-bit failure-atom taint bitmask (`bit 0` = `UNTRACKED_BIT`, `bits 1..=255` = tracked failure atoms).
+struct TaintMask { w0: int, w1: int, w2: int, w3: int }
+
+/// Maximum distinct named failure atoms tracked individually in [WideAtomBits] (`255`).
+max_tracked_wide_atoms() -> int = MAX_TRACKED_WIDE_ATOMS;
+
+/// Returns the empty (zero) 256-bit [TaintMask].
+taint_mask_empty() -> TaintMask = TaintMask(w0: 0, w1: 0, w2: 0, w3: 0);
+
+/// Returns the 256-bit [TaintMask] containing only `UNTRACKED_BIT` (`bit 0`).
+taint_mask_untracked() -> TaintMask = TaintMask(w0: 1, w1: 0, w2: 0, w3: 0);
+
+/// Returns a single-bit [TaintMask] for [bit_idx] (`0..=255`), falling back to `UNTRACKED_BIT` out of range.
+taint_mask_from_bit_index(bit_idx: int) -> TaintMask {
+    if bit_idx < 0 || bit_idx >= TAINT_MASK_BITS { taint_mask_untracked() } else {
+        w = bit_idx div TAINT_WORD_BITS;
+        b = shl(1, bit_idx mod TAINT_WORD_BITS);
+        if w == 0 { TaintMask(w0: b, w1: 0, w2: 0, w3: 0) } else if w == 1 {
+            TaintMask(w0: 0, w1: b, w2: 0, w3: 0)
+        } else if w == 2 { TaintMask(w0: 0, w1: 0, w2: b, w3: 0) } else {
+            TaintMask(w0: 0, w1: 0, w2: 0, w3: b)
+        }
+    }
+}
+
+/// Returns `true` iff all 256 bits of [m] are zero.
+taint_mask_is_empty(m: TaintMask) -> bool = m.w0 == 0 && m.w1 == 0 && m.w2 == 0 && m.w3 == 0;
+
+/// Returns `true` iff `UNTRACKED_BIT` (`bit 0`) is set in [m].
+taint_mask_has_untracked(m: TaintMask) -> bool = bitAnd(m.w0, 1) != 0;
+
+/// Returns `true` iff any tracked named failure-atom bit (`1..=255`) is set in [m].
+taint_mask_has_named_atoms(m: TaintMask) -> bool {
+    non_untracked = bitAnd(m.w0, bitXor(u64_max(), 1));
+    non_untracked != 0 || m.w1 != 0 || m.w2 != 0 || m.w3 != 0
+}
+
+/// Clears `UNTRACKED_BIT` (`bit 0`) from [m] while preserving all named failure-atom bits `1..=255`.
+taint_mask_clear_untracked(m: TaintMask) -> TaintMask {
+    TaintMask(w0: bitAnd(m.w0, bitXor(u64_max(), 1)), w1: m.w1, w2: m.w2, w3: m.w3)
+}
+
+/// Returns `true` iff [a] and [b] are bit-for-bit identical across all 256 bits.
+taint_mask_eq(a: TaintMask, b: TaintMask) -> bool = a.w0 == b.w0
+    && a.w1 == b.w1
+    && a.w2 == b.w2
+    && a.w3 == b.w3;
+
+/// Computes the 256-bit bitwise union `a | b`.
+taint_mask_or(a: TaintMask, b: TaintMask) -> TaintMask = TaintMask(
+    w0: bitOr(a.w0, b.w0),
+    w1: bitOr(a.w1, b.w1),
+    w2: bitOr(a.w2, b.w2),
+    w3: bitOr(a.w3, b.w3),
+);
+
+/// Computes the 256-bit bitwise difference `a & !b`.
+taint_mask_and_not(a: TaintMask, b: TaintMask) -> TaintMask {
+    all64 = u64_max();
+    TaintMask(
+        w0: bitAnd(a.w0, bitXor(all64, b.w0)),
+        w1: bitAnd(a.w1, bitXor(all64, b.w1)),
+        w2: bitAnd(a.w2, bitXor(all64, b.w2)),
+        w3: bitAnd(a.w3, bitXor(all64, b.w3)),
+    )
+}
+
+/// Allocates a length-[n] array of empty [TaintMask] entries.
+fill_taint_masks(n: int) -> [TaintMask] {
+    z = taint_mask_empty();
+    loop i {
+        initial .out: [TaintMask] = [];
+        while i < n;
+        out*.push(z);
+    }.out
+}
+
+/// `RC=1` in-place setter for `[TaintMask]`.
+set_taint_mask(xs: [TaintMask], idx: int, val: TaintMask) -> [TaintMask] {
+    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+}
+
+/// Maps up to 255 named failure atoms to distinct 256-bit [TaintMask] bits `1..=255`.
+struct WideAtomBits { by_sym: int ->? TaintMask, count: int }
+
+/// Creates an empty [WideAtomBits] table.
+wide_atom_bits_new() -> WideAtomBits {
+    empty: int ->? TaintMask = Map();
+    WideAtomBits(by_sym: empty, count: 0)
+}
+
+/// Interns [sym] to its unique 256-bit taint bit (`1..=255`), or falls back to `taint_mask_untracked()`.
+wide_atom_bits_intern(ab: WideAtomBits, sym: SymId) -> (WideAtomBits, TaintMask) {
+    c = ab.count;
+    match ab.by_sym.get(sym.raw) {
+        #notFound -> if c < 0 || c >= MAX_TRACKED_WIDE_ATOMS { (ab, taint_mask_untracked()) } else {
+            bit = taint_mask_from_bit_index(1 + c);
+            (WideAtomBits(by_sym: ab.by_sym.set(sym.raw, bit), count: c + 1), bit)
+        },
+        bit -> (ab, bit),
+    }
+}
+
+/// Looks up the 256-bit [TaintMask] previously assigned to [sym], or empty if unallocated.
+wide_atom_bits_lookup(ab: WideAtomBits, sym: SymId) -> TaintMask = ab.by_sym.get(sym.raw)
+    else #notFound -> @sentinel taint_mask_empty();
+
+/// Returns the 8 core builtin failure-atom symbols from [tbl] in pre-interning priority order.
+builtin_failure_syms_from_table(tbl: AtomTable) -> [SymId] = [
+    SymId(raw: tbl.out_of_bounds),
+    SymId(raw: tbl.not_finite),
+    SymId(raw: tbl.div_by_zero),
+    SymId(raw: tbl.stack_overflow),
+    SymId(raw: tbl.type_mismatch),
+    SymId(raw: tbl.empty),
+    SymId(raw: tbl.not_found),
+    SymId(raw: tbl.invalid),
+];
+
+/// Pre-interns every symbol in [syms] into [ab] in deterministic order.
+wide_atom_bits_preintern_syms(ab: WideAtomBits, syms: [SymId]) -> WideAtomBits {
+    loop i {
+        initial .cur = ab;
+        while i < syms.len;
+        (next_ab, _) = wide_atom_bits_intern(cur, syms[i]);
+        cur' = next_ab;
+    }.cur
+}
+
+/// Pre-interns every `ElseHandle` arm atom in [m] into [ab] before any other module atoms.
+wide_atom_bits_preintern_else_arms(ab: WideAtomBits, m: ZirModule) -> WideAtomBits {
+    loop nid {
+        initial .cur = ab;
+        while nid < m.nodes.len;
+        cur' = match m.nodes[nid].kind {
+            #elseHandle(_, arms, _) -> match zir_else_arms(m, arms) {
+                #none -> cur,
+                #some(list) -> loop i {
+                    initial .a = cur;
+                    while i < list.len;
+                    (a2, _) = wide_atom_bits_intern(a, list[i].atom);
+                    a' = a2;
+                }.a,
+            },
+            _ -> cur,
+        };
+    }.cur
+}
+
+/// Builds a [WideAtomBits] table with builtin failure atoms and all `ElseHandle` arm atoms pre-interned.
+wide_atom_bits_preintern_module(m: ZirModule, atoms: AtomTable) -> WideAtomBits {
+    ab1 = wide_atom_bits_preintern_syms(wide_atom_bits_new(), builtin_failure_syms_from_table(atoms));
+    wide_atom_bits_preintern_else_arms(ab1, m)
+}
+
+/// Computes the 256-bit taint mask for an unguarded function's atom-union result type [ty].
+wide_atom_bits_mask_for_type(ab: WideAtomBits, ty: ZirType) -> (WideAtomBits, TaintMask) {
+    st = loop {
+        initial stk: [ZirType] = [ty];
+        initial .cur_ab = ab;
+        initial .mask = taint_mask_empty();
+        while stk.len > 0;
+        (rest, cur) = stk.pop();
+        match cur {
+            (#unknown | #atomAny) -> {
+                mask' = taint_mask_or(mask, taint_mask_untracked());
+                stk' = rest;
+            },
+            #atomSym(s) -> {
+                (ab2, b) = wide_atom_bits_intern(cur_ab, s);
+                cur_ab' = ab2;
+                mask' = taint_mask_or(mask, b);
+                stk' = rest;
+            },
+            #union(arms) -> {
+                stk' = rest.concat(arms);
+            },
+            _ -> {
+                stk' = rest;
+            },
+        };
+    };
+    final_mask = if taint_mask_is_empty(st.mask) then taint_mask_untracked() else st.mask;
+    (st.cur_ab, final_mask)
+}
+
+/// Returns `true` iff use site [us] is an even-indexed key operand of `#prim(#recordMake)`.
+local is_record_field_key_use(m: ZirModule, us: UseSite) -> bool {
+    if us.slot < 0 || bitAnd(us.slot, 1) != 0 { false } else {
+        match m.nodes[us.node] {
+            #outOfBounds -> false,
+            nd -> match nd.kind { #prim(#recordMake) -> true, _ -> false },
+        }
+    }
+}
+
+/// Returns `true` iff [vid] has at least one use, never escapes as a region result, and every use is an
+/// even-indexed key operand of `#prim(#recordMake)`.
+is_record_key_only_val(m: ZirModule, g: ConsumerGraph, vid: ValueId) -> bool {
+    if vid < 0 || vid >= g.value_res_sites.len || vid >= g.input_uses.len { false } else {
+        rsites = g.value_res_sites[vid];
+        uses = g.input_uses[vid];
+        if rsites.len > 0 || uses.len == 0 { false } else {
+            loop i {
+                initial .ok = true;
+                while i < uses.len && ok;
+                if !is_record_field_key_use(m, uses[i]) {
+                    ok' = false;
+                };
+            }.ok
+        }
+    }
+}
+
+/// Returns `true` iff [outs] is non-empty and every output value is exclusively a `#recordMake` field key.
+all_outs_record_key_only(m: ZirModule, g: ConsumerGraph, outs: [ValueId]) -> bool {
+    if outs.len == 0 { false } else {
+        loop i {
+            initial .ok = true;
+            while i < outs.len && ok;
+            if !is_record_key_only_val(m, g, outs[i]) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Builds the caught-atom raw-symbol set from `ElseHandle` arm span [arms].
+local caught_atom_raw_set(m: ZirModule, arms: IdSpan) -> int ->? bool {
+    empty: int ->? bool = Map();
+    match zir_else_arms(m, arms) {
+        #none -> empty,
+        #some(list) -> loop i {
+            initial .s = empty;
+            while i < list.len;
+            s*.set(list[i].atom.raw, true);
+        }.s,
+    }
+}
+
+/// Returns the 256-bit taint mask of atoms admitted by [body] slot 0 not caught by [arms].
+else_body_uncaught_taint_mask(m: ZirModule, body: RegionId, arms: IdSpan, ab: WideAtomBits) -> (
+    WideAtomBits,
+    TaintMask,
+) {
+    caught = caught_atom_raw_set(m, arms);
+    def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
+    reg = if body >= 0 && body < m.regions.len { m.regions[body] } else { def_reg };
+    if reg.results.len <= 0 { (ab, taint_mask_empty()) } else {
+        b0 = reg.results[0];
+        match zir_edge_fact(m, b0) {
+            #none -> (ab, taint_mask_untracked()),
+            #some(f) -> {
+                st = loop {
+                    initial stk: [ZirType] = [f.ty];
+                    initial .cur_ab = ab;
+                    initial .mask = taint_mask_empty();
+                    while stk.len > 0;
+                    (rest, cur) = stk.pop();
+                    match cur {
+                        (#unknown | #atomAny) -> {
+                            mask' = taint_mask_or(mask, taint_mask_untracked());
+                            stk' = rest;
+                        },
+                        #atomSym(s) -> {
+                            if !caught.contains(s.raw) {
+                                (ab2, bit) = wide_atom_bits_intern(cur_ab, s);
+                                cur_ab' = ab2;
+                                mask' = taint_mask_or(mask, bit);
+                            };
+                            stk' = rest;
+                        },
+                        #union(us) -> {
+                            stk' = rest.concat(us);
+                        },
+                        _ -> {
+                            stk' = rest;
+                        },
+                    };
+                };
+                (st.cur_ab, st.mask)
+            },
+        }
+    }
+}
+
+/// Computes the monotone 256-bit taint mask escaping slot 0 of a default-free `ElseHandle`.
+else_slot0_escape_taint_mask(
+    m: ZirModule,
+    enid: NodeId,
+    body: RegionId,
+    arms: IdSpan,
+    body_mask: TaintMask,
+    ab: WideAtomBits,
+) -> TaintMask {
+    _ = (enid, body);
+    if taint_mask_has_untracked(body_mask) { body_mask } else {
+        arms_mask = match zir_else_arms(m, arms) {
+            #none -> taint_mask_empty(),
+            #some(list) -> loop i {
+                initial .acc = taint_mask_empty();
+                while i < list.len;
+                acc' = taint_mask_or(acc, wide_atom_bits_lookup(ab, list[i].atom));
+            }.acc,
+        };
+        taint_mask_and_not(body_mask, arms_mask)
+    }
+}
+
+/// Merges 256-bit [bits] into `masks[vid]`, queueing [vid] onto [work] iff new bits were added.
+mark_taint_mask(vid: ValueId, bits: TaintMask, masks: [TaintMask], work: [ValueId]) -> (
+    [TaintMask],
+    [ValueId],
+) {
+    if taint_mask_is_empty(bits) || vid < 0 || vid >= masks.len { (masks, work) } else {
+        cur = masks[vid];
+        next = taint_mask_or(cur, bits);
+        if !taint_mask_eq(next, cur) then (set_taint_mask(masks, vid, next), work.push(vid)) else (
+            masks,
+            work,
+        )
+    }
+}
+
+/// Merges 256-bit [bits] into every `ValueId` in [vids].
+mark_taint_mask_slice(vids: [ValueId], bits: TaintMask, masks: [TaintMask], work: [ValueId]) -> (
+    [TaintMask],
+    [ValueId],
+) {
+    if taint_mask_is_empty(bits) { (masks, work) } else {
+        st = loop i {
+            initial .ms = masks;
+            initial .wk = work;
+            while i < vids.len;
+            (m2, w2) = mark_taint_mask(vids[i], bits, ms, wk);
+            ms' = m2;
+            wk' = w2;
+        };
+        (st.ms, st.wk)
+    }
+}
+
+/// Merges 256-bit [bits] into parameter [idx] of region [rid].
+mark_region_param_mask(
+    m: ZirModule,
+    rid: RegionId,
+    idx: int,
+    bits: TaintMask,
+    masks: [TaintMask],
+    work: [ValueId],
+) -> ([TaintMask], [ValueId]) {
+    if rid < 0 || rid >= m.regions.len { (masks, work) } else {
+        reg = m.regions[rid];
+        if idx < 0 || idx >= reg.params.len { (masks, work) } else {
+            mark_taint_mask(reg.params[idx], bits, masks, work)
+        }
+    }
+}
+
+/// Returns `true` iff [vid] has unknown or missing type facts.
+local val_is_untyped_any(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #none -> true,
+    #some(f) -> f.ty is #unknown,
+};
+
+/// Returns `true` iff [vid]'s static type is a union containing at least one atom arm.
+local val_is_atom_union(m: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(m, vid) {
+    #none -> false,
+    #some(f) -> match f.ty {
+        #union(arms) -> loop i {
+            initial .hit = false;
+            while i < arms.len && !hit;
+            if arms[i] is #atomAny | #atomSym(_) {
+                hit' = true;
+            };
+        }.hit,
+        _ -> false,
+    },
+};
+
+/// Seeds initial 256-bit taint masks for a `#lambda` body's results and untyped parameters.
+seed_lambda_taint_mask(
+    m: ZirModule,
+    region_calls: [bool],
+    body: RegionId,
+    param_count: int,
+    masks: [TaintMask],
+    work: [ValueId],
+) -> ([TaintMask], [ValueId]) {
+    if body < 0 || body >= m.regions.len { (masks, work) } else {
+        reg = m.regions[body];
+        has_calls = if body >= 0 && body < region_calls.len { region_calls[body] } else { true };
+        (m1, w1) = if has_calls {
+            mark_taint_mask_slice(reg.results, taint_mask_untracked(), masks, work)
+        } else { (masks, work) };
+        st = loop i {
+            initial .ms = m1;
+            initial .wk = w1;
+            while i < param_count && i < reg.params.len;
+            pvid = reg.params[i];
+            if val_is_untyped_any(m, pvid) {
+                (m2, w2) = mark_taint_mask(pvid, taint_mask_untracked(), ms, wk);
+                ms' = m2;
+                wk' = w2;
+            };
+        };
+        (st.ms, st.wk)
+    }
+}
+
+/// Seeds 256-bit taint for untyped or atom-union outputs of a non-`AtomWrap` `Prim` or per-callsite
+/// intrinsic.
+seed_prim_output_taint_mask(
+    m: ZirModule,
+    outs: [ValueId],
+    ab: WideAtomBits,
+    masks: [TaintMask],
+    work: [ValueId],
+) -> (WideAtomBits, [TaintMask], [ValueId]) {
+    st = loop oi {
+        initial .a = ab;
+        initial .ms = masks;
+        initial .wk = work;
+        while oi < outs.len;
+        ov = outs[oi];
+        if val_is_untyped_any(m, ov) {
+            (m2, w2) = mark_taint_mask(ov, taint_mask_untracked(), ms, wk);
+            ms' = m2;
+            wk' = w2;
+        } else if val_is_atom_union(m, ov) {
+            (a2, bits) = match zir_edge_fact(m, ov) {
+                #none -> (a, taint_mask_untracked()),
+                #some(f) -> wide_atom_bits_mask_for_type(a, f.ty),
+            };
+            (m2, w2) = mark_taint_mask(ov, bits, ms, wk);
+            a' = a2;
+            ms' = m2;
+            wk' = w2;
+        };
+    };
+    (st.a, st.ms, st.wk)
+}

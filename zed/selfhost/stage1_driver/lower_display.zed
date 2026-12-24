@@ -1,0 +1,273 @@
+//! Display-literal (`{ k -> v, ... }` and `{ e0, e1, ... }`) lowering helpers (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Constructs persistent `Map(K, V)` and `Set(T)` values with exact element RC
+//! flags and display-map key metadata while keeping `lower_rt_coll.zed` and `lower_util.zed` below 500 LOC.
+
+import bytes_util.{gi};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.expr_ops.{DisplayExpr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.lower_box.{
+    coerce_and_box_word,
+    emit_rt_call,
+    s1_map_key_kind,
+    unbox_word_to_val,
+    val_type_of,
+};
+import stage1_driver.lower_frames.{DisplayElemsFrame, Emit, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_util.{pop_val};
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv};
+
+/// Constructs an initial [DisplayElemsFrame] for a `#set`, `#map`, or `#empty` display literal.
+///
+/// ## Params
+/// - [d]: Parsed surface [DisplayExpr] node.
+///
+/// ## Returns
+/// Initial worklist [DisplayElemsFrame].
+make_display_frame(d: DisplayExpr) -> DisplayElemsFrame {
+    (is_map, keys, vals): (bool, [ExprId], [ExprId]) = match d {
+        #set(es) -> (false, es, []),
+        #map(ps) -> {
+            kv = loop i {
+                initial .ks: [ExprId] = [];
+                initial .vs: [ExprId] = [];
+                while i < ps.len;
+                (k, v) = ps[i];
+                ks' = ks.push(k);
+                vs' = vs.push(v);
+            };
+            (true, kv.ks, kv.vs)
+        },
+        #empty -> (true, [], []),
+    };
+    DisplayElemsFrame(is_map:, keys:, vals:, idx: 0, eval_val: false, acc_keys: [], acc_vals: [])
+}
+
+/// Inserts one coerced key (and optional map value) entry into persistent map/set pointer [mp].
+local emit_display_insert_one(
+    mod_env: ModuleEnv,
+    em: Emit,
+    mp: int,
+    is_map: bool,
+    k_lv: LowerVal,
+    v_lv_opt: LowerVal | #none,
+    kty: S1Type,
+    vty: S1Type,
+    kk_val: int,
+    krc: int,
+    kv_rc_val: int,
+) -> (Emit, int) | CompileErr {
+    fn_cnt = mod_env.fns.len;
+    match coerce_and_box_word(mod_env, em, k_lv, kty) {
+        #err(e) -> #err(e),
+        (em1, kw) -> if is_map {
+            match v_lv_opt {
+                #none -> (em1, mp),
+                v_lv -> match coerce_and_box_word(mod_env, em1, v_lv, vty) {
+                    #err(e) -> #err(e),
+                    (em2, vw) -> {
+                        (b1, kk) = irb_const_i64(em2.b, kk_val);
+                        (b2, kvr) = irb_const_i64(b1, kv_rc_val);
+                        emit_rt_call(
+                            fn_cnt,
+                            Emit(b: b2, exts: em2.exts),
+                            "s1_map_set_rc",
+                            [mp, kw, vw, kk, kvr],
+                        )
+                    },
+                },
+            }
+        } else {
+            // Set literals store sentinel value `1` under each member key.
+            (b1, one) = irb_const_i64(em1.b, 1);
+            (b2, kk) = irb_const_i64(b1, kk_val);
+            (b3, kvr) = irb_const_i64(b2, krc);
+            emit_rt_call(fn_cnt, Emit(b: b3, exts: em1.exts), "s1_map_set_rc", [mp, kw, one, kk, kvr])
+        },
+    }
+}
+
+/// Unwraps a total `Map[k]` lookup union (`T | #notFound | #outOfBounds` with non-tagged `T`) inside a
+/// display-map value slot so statically valid constant-map lookups store unboxed `T` directly (preventing
+/// `S1_KIND_PAIR*` value poisoning and refcount leaks on maps like `KIND_SIGN_BIT`).
+local unwrap_total_map_index_val(mod_env: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
+    #tagged(_, pv, ty) -> {
+        ms = s1_union_members_env(mod_env.aliases, ty);
+        st = loop k {
+            initial .has_nf = false;
+            initial .has_oob = false;
+            initial .payload: S1Type | #none = #none;
+            initial .others = 0;
+            while k < ms.len;
+            match ms[k] {
+                #atom(a) -> if a == "notFound" {
+                    has_nf' = true;
+                } else if a == "outOfBounds" {
+                    has_oob' = true;
+                } else {
+                    others' = others + 1;
+                },
+                other -> {
+                    payload' = other;
+                    others' = others + 1;
+                },
+            };
+        };
+        if st.has_nf && st.has_oob && st.others == 1 then match st.payload {
+            #none -> (em, lv),
+            pt -> if !s1_type_is_tagged(pt) then unbox_word_to_val(mod_env, em, pv, pt) else (em, lv),
+        } else (em, lv)
+    },
+    _ -> (em, lv),
+};
+
+/// Builds a populated persistent `Map(K, V)` or `Set(T)` from evaluated display elements.
+///
+/// ## Params
+/// - [mod_env]: Active [ModuleEnv].
+/// - [em]: Active [Emit] state.
+/// - [is_map]: `true` for map literals, `false` for set literals.
+/// - [acc_keys]: Lowered key or set-element values. Returns `true` iff every key expression in [keys] is a
+///   static integer literal (`42` or `-42`).
+local all_int_lit_keys(arena: AstArena, keys: [ExprId]) -> bool = keys.len > 0
+    && loop k {
+        initial .ok = true;
+        while k < keys.len && ok;
+        eid = gi(keys, k, -1);
+        lit = match arena_expr(arena, eid) {
+            #int(_) -> true,
+            #unary(u) -> match arena_expr(arena, u.operand) { #int(_) -> true, _ -> false },
+            _ -> false,
+        };
+        if !lit {
+            ok' = false;
+        };
+    }.ok;
+
+/// - [acc_vals]: Lowered map values (empty for set literals).
+///
+/// ## Returns
+/// Updated `(Emit, LowerVal)` or fail-closed [CompileErr].
+finish_display_lit(
+    mod_env: ModuleEnv,
+    em: Emit,
+    is_map: bool,
+    lit_int_keys: bool,
+    acc_keys: [LowerVal],
+    acc_vals: [LowerVal],
+) -> (Emit, LowerVal) | CompileErr {
+    fn_cnt = mod_env.fns.len;
+    unw = loop j {
+        initial .cur = em;
+        initial .vs: [LowerVal] = [];
+        while is_map && j < acc_vals.len;
+        (em_u, uv) = unwrap_total_map_index_val(mod_env, cur, acc_vals[j]);
+        cur' = em_u;
+        vs' = vs.push(uv);
+    };
+    norm_vals = if is_map then unw.vs else acc_vals;
+    (em0, mp0) = emit_rt_call(fn_cnt, unw.cur, "s1_map_new", []);
+    if acc_keys.len > 0 {
+        kty = loop j {
+            initial .kt = val_type_of(acc_keys[0]);
+            while j < acc_keys.len;
+            kt' = s1_union_merge(kt, val_type_of(acc_keys[j]));
+        }.kt;
+        vty = if is_map && norm_vals.len > 0 {
+            loop j {
+                initial .vt = val_type_of(norm_vals[0]);
+                while j < norm_vals.len;
+                vt' = s1_union_merge(vt, val_type_of(norm_vals[j]));
+            }.vt
+        } else { #int };
+        kk_val = s1_map_key_kind(kty);
+        krc = if s1_type_word_is_rc(mod_env, kty) then 1 else 0;
+        vrc = if is_map && s1_type_word_is_rc(mod_env, vty) then 2 else 0;
+        kv_rc_val = krc + vrc;
+        st = loop i {
+            initial .cur = em0;
+            initial .mp = mp0;
+            initial .err: CompileErr | #none = #none;
+            while i < acc_keys.len && err is #none;
+            k_lv = acc_keys[i];
+            v_opt: LowerVal | #none = if is_map {
+                if i < norm_vals.len { norm_vals[i] } else { #none }
+            } else { #none };
+            match emit_display_insert_one(
+                mod_env,
+                cur,
+                mp,
+                is_map,
+                k_lv,
+                v_opt,
+                kty,
+                vty,
+                kk_val,
+                krc,
+                kv_rc_val,
+            ) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (em_n, np) -> {
+                    cur' = em_n;
+                    mp' = np;
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> if is_map {
+                // Only mark contiguous literal-integer display maps for `#outOfBounds` indexing.
+                (bm, ik) = irb_const_i64(
+                    st.cur.b,
+                    if lit_int_keys && match kty { #int -> true, _ -> false } then 1 else 0,
+                );
+                (em_d, mp_d) = emit_rt_call(
+                    fn_cnt,
+                    Emit(b: bm, exts: st.cur.exts),
+                    "s1_map_mark_display",
+                    [st.mp, ik],
+                );
+                (em_d, #val(mp_d, #map(kty, vty)))
+            } else { (st.cur, #val(st.mp, #set(kty))) },
+        }
+    } else { (em0, #val(mp0, if is_map then #map(#any, #any) else #set(#any))) }
+}
+
+/// Advances one `#displayElems(df)` worklist frame.
+step_display_elems(ro: LowerRo, m: Machine, df: DisplayElemsFrame) -> Machine | CompileErr = if df.idx
+    >= df.keys.len {
+    match finish_display_lit(
+        ro.mod_env,
+        Emit(b: m.st.b, exts: m.st.exts),
+        df.is_map,
+        all_int_lit_keys(ro.arena, df.keys),
+        df.acc_keys,
+        df.acc_vals,
+    ) {
+        #err(e) -> #err(e),
+        (em2, dv) -> m with { st = m.st with { b = em2.b, exts = em2.exts }, vals = m.vals.push(dv) },
+    }
+} else {
+    eid = if df.eval_val then gi(df.vals, df.idx, -1) else gi(df.keys, df.idx, -1);
+    m with { frames = m.frames.push(#displayPush(df)).push(#eval(eid, false)) }
+};
+
+/// Consumes one evaluated key or value for `#displayPush(df)`.
+step_display_push(m: Machine, df: DisplayElemsFrame) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> {
+        df2 = if df.is_map && !df.eval_val {
+            df with { eval_val = true, acc_keys = df.acc_keys.push(lv) }
+        } else if df.is_map {
+            df with { idx = df.idx + 1, eval_val = false, acc_vals = df.acc_vals.push(lv) }
+        } else { df with { idx = df.idx + 1, acc_keys = df.acc_keys.push(lv) } };
+        m with { vals = vs, frames = m.frames.push(#displayElems(df2)) }
+    },
+};

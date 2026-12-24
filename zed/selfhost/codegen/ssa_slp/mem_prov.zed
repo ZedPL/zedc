@@ -1,0 +1,312 @@
+//! Static flat-tag invariance provenance and consecutive 128-bit `FlatF64`/`FlatI64` load-pair collection for
+//! `codegen.ssa_slp.mem`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/mem.rs (`collect_cg_load_cands`, `try_match_load_entry`) plus
+//! static `proven_flat_tag` verification guarding against `ObjTag::PVecRoot` promotion on `RC > 1`
+//! `ArraySet`.
+
+import codegen.abi_map.{ValRepr};
+import codegen.proof_opts.{ModuleOptPlan, module_opt_node, module_opt_repr};
+import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_node_outs, s3_vdef_at};
+import codegen.ssa_slp.{SlpCarrier};
+import codegen.ssa_slp.mem.{slp_can_fuse_load_pair, slp_flat_carrier_of, slp_has_intervening_mem_write};
+import codegen.ssa_slp.plan_deps.{SlpIndexBase, slp_classify_index, slp_mem_op_legal};
+import zir.arr.{get_int};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{ValueId};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
+
+/// Maximum origin-chain walk depth for static `proven_flat_tag` analysis.
+local MAX_ORIGIN_HOPS = 8;
+
+/// Matched 2-lane contiguous `FlatF64`/`FlatI64` vector load candidate carrying explicit `elide_bounds` and
+/// `proven_flat_tag` certificates.
+struct SlpLoadPairCand {
+    topo_depth: int,
+    carrier: SlpCarrier,
+    arr_vid: ValueId,
+    nodes: [int],
+    outputs: [int],
+    base: SlpIndexBase,
+    off0: int,
+    elide_bounds: bool,
+    proven_flat_tag: bool,
+}
+
+/// Returns `true` iff [ops] contains `#dup(target)`.
+local rc_ops_have_dup(ops: [RcOp], target: ValueId) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] { #dup(v) -> v == target, _ -> false };
+}.hit;
+
+/// Returns `true` iff [rc] emits `#dup(target)` on any region entry/exit or node pre/post list.
+local rc_plan_has_dup(rc: ModuleRcPlan, target: ValueId) -> bool {
+    r_hit = loop r {
+        initial .hit = false;
+        while r < rc.regions.len && !hit;
+        if r < rc.regions_present.len && rc.regions_present[r] {
+            rp = rc.regions[r];
+            hit' = rc_ops_have_dup(rp.entry_ops, target) || rc_ops_have_dup(rp.exit_ops, target);
+        };
+    }.hit;
+    if r_hit { true } else {
+        loop n {
+            initial .hit = false;
+            while n < rc.node_ops.len && !hit;
+            if n < rc.node_ops_present.len && rc.node_ops_present[n] {
+                no = rc.node_ops[n];
+                hit' = rc_ops_have_dup(no.pre, target) || rc_ops_have_dup(no.post, target);
+            };
+        }.hit
+    }
+}
+
+/// Counts direct uses of [target] across all node inputs and region results in [zir].
+local zir_val_use_count(zir: ZirModule, target: ValueId) -> int {
+    n_uses = loop nid {
+        initial .cnt = 0;
+        while nid < zir.nodes.len;
+        ins = s3_node_ins(zir, nid);
+        cnt' = loop j {
+            initial .c = cnt;
+            while j < ins.len;
+            if ins[j] == target {
+                c' = c + 1;
+            };
+        }.c;
+    }.cnt;
+    loop rid {
+        initial .cnt = n_uses;
+        while rid < zir.regions.len;
+        res = zir.regions[rid].results;
+        cnt' = loop j {
+            initial .c = cnt;
+            while j < res.len;
+            if res[j] == target {
+                c' = c + 1;
+            };
+        }.c;
+    }.cnt
+}
+
+/// Returns `true` iff [repr] matches the scalar element representation of 2-lane [carrier].
+local repr_matches_carrier(repr: ValRepr, carrier: SlpCarrier) -> bool = match slp_flat_carrier_of(repr) {
+    #some(c) -> c == carrier,
+    #none -> false,
+};
+
+/// Returns `true` iff [arr_vid] is statically proven to hold `FlatF64`/`FlatI64` matching [carrier] with no
+/// `RC > 1` `ArraySet` promotion to `ObjTag::PVecRoot`.
+///
+/// Fails closed (`false`) on `#regionParam`, `ArraySet` with `#dup(base)` or `use_count(base) > 1`,
+/// heterogeneous writes, empty `#arrayMake`, or opaque control/call origins.
+slp_arr_proven_flat_tag(
+    zir: ZirModule,
+    opt: ModuleOptPlan,
+    rc: ModuleRcPlan,
+    arr_vid: ValueId,
+    carrier: SlpCarrier,
+) -> bool {
+    if !slp_mem_op_legal(carrier, false) { false } else {
+        walk = loop step {
+            initial .cur = arr_vid;
+            initial .done = false;
+            initial .proven = false;
+            while step < MAX_ORIGIN_HOPS && !done;
+            if cur < 0 || cur >= zir.values.len {
+                done' = true;
+            } else {
+                match s3_vdef_at(zir, cur).origin {
+                    #regionParam(_, _) -> {
+                        done' = true;
+                    },
+                    #nodeOutput(nid, slot) -> if slot != 0 || nid < 0 || nid >= zir.nodes.len {
+                        done' = true;
+                    } else {
+                        ins = s3_node_ins(zir, nid);
+                        match s3_node_at(zir, nid).kind {
+                            #prim(#arrayMake) -> {
+                                all_ok = ins.len > 0
+                                    && loop i {
+                                        initial .ok = true;
+                                        while i < ins.len && ok;
+                                        ok' = repr_matches_carrier(module_opt_repr(opt, ins[i]), carrier);
+                                    }.ok;
+                                proven' = all_ok;
+                                done' = true;
+                            },
+                            #prim(#arraySet) -> if ins.len == 3
+                                && ins[0] >= 0
+                                && ins[0] < zir.values.len
+                                && s3_vdef_at(zir, ins[0]).region == s3_node_at(zir, nid).region
+                                && repr_matches_carrier(module_opt_repr(opt, ins[2]), carrier)
+                                && !rc_plan_has_dup(rc, ins[0])
+                                && zir_val_use_count(zir, ins[0]) == 1 {
+                                cur' = ins[0];
+                            } else {
+                                done' = true;
+                            },
+                            _ -> {
+                                done' = true;
+                            },
+                        }
+                    },
+                }
+            };
+        };
+        walk.proven
+    }
+}
+
+/// Checks whether [nid] is an eligible scalar `ArrayGet` for flat 128-bit load coalescing.
+local match_flat_load_node(
+    zir: ZirModule,
+    opt: ModuleOptPlan,
+    rc: ModuleRcPlan,
+    nid: int,
+    tail_nid: #none | #some(int),
+) -> #none | #some((SlpCarrier, ValueId, int, SlpIndexBase, int, bool)) {
+    is_tail = match tail_nid { #some(tn) -> tn == nid, #none -> false };
+    nopt = module_opt_node(opt, nid);
+    skip_opt = is_tail
+        || nopt.is_dead
+        || match nopt.cse_alias { #some(_) -> true, #none -> false }
+        || match nopt.const_fold { #some(_) -> true, #none -> false };
+    skip_rc = match rc_plan_node(rc, nid) { #some(nr) -> nr.pre.len > 0 || nr.post.len > 0, #none -> false };
+    if skip_opt || skip_rc || nid < 0 || nid >= zir.nodes.len { #none } else {
+        is_get = match s3_node_at(zir, nid).kind { #prim(#arrayGet) -> true, _ -> false };
+        ins = s3_node_ins(zir, nid);
+        outs = s3_node_outs(zir, nid);
+        if !is_get || ins.len != 2 || outs.len != 1 { #none } else {
+            out_vid = outs[0];
+            pure_ok = nopt.elide_bounds
+                || match zir_edge_fact(zir, out_vid) {
+                    #some(f) -> match f.purity { #impure -> false, _ -> true },
+                    #none -> false,
+                };
+            idx_ok = match module_opt_repr(opt, ins[1]) {
+                #unboxedI64 -> true,
+                #boxedWord -> true,
+                _ -> false,
+            };
+            if !pure_ok || !idx_ok { #none } else {
+                match slp_flat_carrier_of(module_opt_repr(opt, out_vid)) {
+                    #none -> #none,
+                    #some(carrier) -> {
+                        (base, off) = slp_classify_index(zir, ins[1]);
+                        #some((carrier, ins[0], out_vid, base, off, nopt.elide_bounds))
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Finds the first eligible partner in `node_order` after index [i] forming a consecutive load pair.
+local find_load_pair_partner(
+    zir: ZirModule,
+    opt: ModuleOptPlan,
+    rc: ModuleRcPlan,
+    node_order: [int],
+    tail_nid: #none | #some(int),
+    depths: [int],
+    used: Set(int),
+    i: int,
+    c0: SlpCarrier,
+    arr0: ValueId,
+    out0: int,
+    b0: SlpIndexBase,
+    o0: int,
+    el0: bool,
+) -> (int, #none | #some(SlpLoadPairCand)) {
+    nid0 = get_int(node_order, i, -1);
+    res = loop j {
+        initial .hit = -1;
+        initial .cand_opt: #none | #some(SlpLoadPairCand) = #none;
+        while j < node_order.len && hit < 0;
+        if j > i && !(j in used) {
+            nid1 = node_order[j];
+            (nh, nc) = match match_flat_load_node(zir, opt, rc, nid1, tail_nid) {
+                #none -> (hit, cand_opt),
+                #some((c1, arr1, out1, b1, o1, el1)) -> {
+                    w = slp_has_intervening_mem_write(zir, node_order, i, j);
+                    if c0 == c1 && slp_can_fuse_load_pair(c0, false, arr0 == arr1, b0, o0, b1, o1, w) {
+                        d0 = get_int(depths, i, 0);
+                        d1 = get_int(depths, j, 0);
+                        td = if d0 > d1 then d0 else d1;
+                        pt = slp_arr_proven_flat_tag(zir, opt, rc, arr0, c0);
+                        (
+                            j,
+                            #some(
+                                SlpLoadPairCand(
+                                    topo_depth: td,
+                                    carrier: c0,
+                                    arr_vid: arr0,
+                                    nodes: [nid0, nid1],
+                                    outputs: [out0, out1],
+                                    base: b0,
+                                    off0: o0,
+                                    elide_bounds: el0 && el1,
+                                    proven_flat_tag: pt,
+                                ),
+                            ),
+                        )
+                    } else { (hit, cand_opt) }
+                },
+            };
+            hit' = nh;
+            cand_opt' = nc;
+        };
+    };
+    (res.hit, res.cand_opt)
+}
+
+/// Collects consecutive `FlatF64`/`FlatI64` `ArrayGet` load pairs in [node_order], tagging each pair with
+/// both `elide_bounds` and statically verified `proven_flat_tag` (fail-closed on `RC > 1` `ArraySet`).
+collect_slp_flat_load_cands(
+    zir: ZirModule,
+    opt: ModuleOptPlan,
+    rc: ModuleRcPlan,
+    node_order: [int],
+    tail_nid: #none | #some(int),
+    reg_crypto: bool,
+    depths: [int],
+) -> [SlpLoadPairCand] {
+    if reg_crypto || node_order.len < 2 { [] } else {
+        loop i {
+            initial .used: Set(int) = Set();
+            initial .out: [SlpLoadPairCand] = [];
+            while i < node_order.len;
+            if !(i in used) {
+                (nu, no) = match match_flat_load_node(zir, opt, rc, node_order[i], tail_nid) {
+                    #none -> (used, out),
+                    #some((c0, arr0, out0, b0, o0, el0)) -> {
+                        (hit, cand_opt) = find_load_pair_partner(
+                            zir,
+                            opt,
+                            rc,
+                            node_order,
+                            tail_nid,
+                            depths,
+                            used,
+                            i,
+                            c0,
+                            arr0,
+                            out0,
+                            b0,
+                            o0,
+                            el0,
+                        );
+                        match cand_opt {
+                            #none -> (used, out),
+                            #some(cand) -> (used.insert(i).insert(hit), out.push(cand)),
+                        }
+                    },
+                };
+                used' = nu;
+                out' = no;
+            };
+        }.out
+    }
+}

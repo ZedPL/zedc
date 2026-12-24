@@ -1,0 +1,490 @@
+//! Minimal incremental workspace AST/symbol-table model (`LspModel`) and topological AST splicer.
+//!
+//! Recompiles ONLY surviving dirty units from the RP-DAG dirty cone in topological order, applies
+//! export-signature early cutoff to prune unchanged downstream dependents, splices updated per-unit
+//! AST/symbol slices into the live workspace index without touching unchanged units, and records exact
+//! [SpliceTelemetry].
+
+import hash.fx.{fx_hasher_new};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+import syntax.ast.decl_item.{StructField};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, TypeId};
+import syntax.format.{format_type};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_join};
+import zedc.lsp_rp_watcher.dirty_cone.{
+    DepGraph,
+    DirtyCone,
+    compute_dirty_cone,
+    dep_graph_empty,
+    dep_graph_remove_unit,
+    dep_graph_upsert_unit,
+    dirty_cone_init_must_eval,
+    dirty_cone_propagate_signature,
+    sort_dedup_units,
+};
+import zedc.lsp_rp_watcher.input_partition.{
+    InputPartition,
+    StaticInputs,
+    WaveEvent,
+    input_partition_apply_wave,
+    input_partition_effective,
+    input_partition_new,
+    partition_delta_is_noop,
+};
+
+/// Domain-separation and kind-tag constants for export-signature hashing.
+local K = {
+    #domain_export -> 31,
+    #kind_fn -> 1,
+    #kind_method -> 2,
+    #kind_struct -> 3,
+    #kind_type -> 4,
+    #kind_iface -> 5,
+    #err_present -> 1,
+    #err_none -> 0,
+};
+
+/// Top-level declaration kind tracked in the incremental workspace symbol slice.
+type SymbolKind = #function | #method | #struct | #typeAlias | #interface;
+
+/// Compact symbol record extracted from one parsed unit AST.
+struct SymbolEntry {
+    name: Utf8String,
+    kind: SymbolKind,
+    is_public: bool,
+    signature: Utf8String,
+    start_byte: int,
+    end_byte: int,
+}
+
+/// Cached per-unit AST/symbol slice stored inside [LspModel].
+struct UnitAstSlice {
+    unit_id: Utf8String,
+    content_hash: int,
+    export_sig_hash: int,
+    imports: [Utf8String],
+    symbols: [SymbolEntry],
+    syntax_error_count: int,
+    compile_epoch: int,
+}
+
+/// Exact incremental recomputation and splicing telemetry for one committed wave.
+struct SpliceTelemetry {
+    wave_epoch: int,
+    unchanged_reused: int,
+    dirty_recompiled: int,
+    early_cutoffs: int,
+    spliced_units: int,
+    removed_units: int,
+}
+
+/// Live incremental LSP workspace model combining input partition, dependency graph, and AST slices.
+struct LspModel {
+    partition: InputPartition,
+    graph: DepGraph,
+    slices: Map(Utf8String, UnitAstSlice),
+    symbol_index: Map(Utf8String, [Utf8String]),
+    last_telemetry: SpliceTelemetry,
+}
+
+/// Internal classification of one top-level AST declaration during unit compilation.
+local type DeclItem = #imp(Utf8String) | #sym(SymbolEntry) | #skip;
+
+/// Maps [SymbolKind] to its deterministic export-hash tag.
+local symbol_kind_tag(kind: SymbolKind) -> int = match kind {
+    #function -> K[#kind_fn],
+    #method -> K[#kind_method],
+    #struct -> K[#kind_struct],
+    #typeAlias -> K[#kind_type],
+    #interface -> K[#kind_iface],
+};
+
+/// Constructs a [SymbolEntry] from extracted AST declaration metadata.
+local mk_sym(
+    name: Utf8String,
+    kind: SymbolKind,
+    is_public: bool,
+    signature: Utf8String,
+    start_byte: int,
+    end_byte: int,
+) -> SymbolEntry = SymbolEntry(name:, kind:, is_public:, signature:, start_byte:, end_byte:);
+
+/// Formats a function or method parameter list into a canonical `"(p: T, ...)"` string.
+local format_params_sig(ast: AstArena, it: StringInterner, params: [Param]) -> Utf8String {
+    parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < params.len;
+        p = params[i];
+        nm = interner_resolve_or_empty(it, p.name);
+        seg = match p.ty { #none -> nm, t -> nm ++ ": " ++ format_type(ast, it, t) };
+        acc' = acc.push(seg);
+    }.acc;
+    "(" ++ str_join(parts, ", ") ++ ")"
+}
+
+/// Formats an optional return type annotation into `" -> T"` or `""`.
+local format_ret_sig(ast: AstArena, it: StringInterner, ret_ty: TypeId | #none) -> Utf8String {
+    match ret_ty { #none -> "", t -> " -> " ++ format_type(ast, it, t) }
+}
+
+/// Formats public fields of a `struct` declaration into a canonical signature string.
+local format_struct_sig(ast: AstArena, it: StringInterner, fields: [StructField]) -> Utf8String {
+    parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < fields.len;
+        seg = match fields[i] {
+            #typed(tf) -> if tf.is_local { "" } else {
+                interner_resolve_or_empty(it, tf.name) ++ ": " ++ format_type(ast, it, tf.ty)
+            },
+            #import(imf) -> "import "
+                ++ str_join(for j in 0..<imf.path.len { interner_resolve_or_empty(it, imf.path[j]) }, "."),
+        };
+        if seg != "" {
+            acc' = acc.push(seg);
+        };
+    }.acc;
+    "struct{" ++ str_join(parts, ", ") ++ "}"
+}
+
+/// Classifies one top-level AST declaration [did] into an import, symbol, or skip item.
+local extract_decl_item(ast: AstArena, it: StringInterner, did: DeclId) -> DeclItem {
+    (sb, eb) = match arena_decl_span(ast, did) { #none -> (0, 0), sp -> (sp.start.raw, sp.end.raw) };
+    match arena_decl(ast, did) {
+        #import(imp) -> {
+            segs = for j in 0..<imp.path.len { interner_resolve_or_empty(it, imp.path[j]) };
+            #imp(str_join(segs, "."))
+        },
+        #function(f) -> {
+            nm = interner_resolve_or_empty(it, f.name);
+            sig = "fn" ++ format_params_sig(ast, it, f.params) ++ format_ret_sig(ast, it, f.ret_ty);
+            #sym(mk_sym(nm, #function, !f.is_local, sig, sb, eb))
+        },
+        #method(m) -> {
+            nm = interner_resolve_or_empty(it, m.receiver) ++ "." ++ interner_resolve_or_empty(it, m.name);
+            sig = "method" ++ format_params_sig(ast, it, m.params) ++ format_ret_sig(ast, it, m.ret_ty);
+            #sym(mk_sym(nm, #method, !m.is_local, sig, sb, eb))
+        },
+        #struct(s) -> {
+            nm = interner_resolve_or_empty(it, s.name);
+            #sym(mk_sym(nm, #struct, !s.is_local, format_struct_sig(ast, it, s.fields), sb, eb))
+        },
+        #typeAlias(ta) -> {
+            nm = interner_resolve_or_empty(it, ta.name);
+            #sym(mk_sym(nm, #typeAlias, !ta.is_local, "type=" ++ format_type(ast, it, ta.ty), sb, eb))
+        },
+        #interface(iface) -> {
+            nm = interner_resolve_or_empty(it, iface.name);
+            #sym(mk_sym(nm, #interface, !iface.is_local, "interface:" ++ nm, sb, eb))
+        },
+        _ -> #skip,
+    }
+}
+
+/// Computes the deterministic export-signature hash over public [symbols] and parse validity.
+local compute_export_sig_hash(symbols: [SymbolEntry], syntax_error_count: int) -> int {
+    err_flag = if syntax_error_count > 0 then K[#err_present] else K[#err_none];
+    init_h = fx_hasher_new().add_word(K[#domain_export]).add_word(err_flag);
+    loop i {
+        initial .h = init_h;
+        while i < symbols.len;
+        sym = symbols[i];
+        if sym.is_public {
+            h' = h.add_word(symbol_kind_tag(sym.kind)).add_str(sym.name).add_str(sym.signature);
+        };
+    }.h.finish
+}
+
+/// Parses one compilation unit into a [UnitAstSlice] with imports, symbols, and `export_sig_hash`.
+compile_unit_slice(
+    unit_id: Utf8String,
+    source: Utf8String,
+    content_hash: int,
+    mode: SyntaxMode,
+    epoch: int,
+) -> UnitAstSlice {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+    extracted = loop i {
+        initial .imports: [Utf8String] = [];
+        initial .symbols: [SymbolEntry] = [];
+        while i < parsed.top_decls.len;
+        item = extract_decl_item(parsed.arena, it, parsed.top_decls[i]);
+        (next_imps, next_syms) = match item {
+            #imp(path) -> (imports.push(path), symbols),
+            #sym(sym) -> (imports, symbols.push(sym)),
+            #skip -> (imports, symbols),
+        };
+        imports' = next_imps;
+        symbols' = next_syms;
+    };
+    err_cnt = parsed.errors.len;
+    UnitAstSlice(
+        unit_id:,
+        content_hash:,
+        export_sig_hash: compute_export_sig_hash(extracted.symbols, err_cnt),
+        imports: sort_dedup_units(extracted.imports),
+        symbols: extracted.symbols,
+        syntax_error_count: err_cnt,
+        compile_epoch: epoch,
+    )
+}
+
+/// Excises all symbol-index entries owned by [unit_id] from [index].
+local splice_remove_symbols(
+    index: Map(Utf8String, [Utf8String]),
+    unit_id: Utf8String,
+    old_slice: UnitAstSlice,
+) -> Map(Utf8String, [Utf8String]) {
+    loop i {
+        initial .idx = index;
+        while i < old_slice.symbols.len;
+        sym_name = old_slice.symbols[i].name;
+        if idx.contains(sym_name) {
+            cur = idx[sym_name];
+            kept = loop j {
+                initial .acc: [Utf8String] = [];
+                while j < cur.len;
+                if cur[j] != unit_id {
+                    acc' = acc.push(cur[j]);
+                };
+            }.acc;
+            idx' = if kept.len == 0 then idx.remove(sym_name) else idx.set(sym_name, kept);
+        };
+    }.idx
+}
+
+/// Splices all symbols from [new_slice] into [index] in canonical sorted order.
+local splice_add_symbols(
+    index: Map(Utf8String, [Utf8String]),
+    unit_id: Utf8String,
+    new_slice: UnitAstSlice,
+) -> Map(Utf8String, [Utf8String]) {
+    empty_ids: [Utf8String] = [];
+    loop i {
+        initial .idx = index;
+        while i < new_slice.symbols.len;
+        sym_name = new_slice.symbols[i].name;
+        cur = if idx.contains(sym_name) then idx[sym_name] else empty_ids;
+        idx' = idx.set(sym_name, sort_dedup_units(cur.push(unit_id)));
+    }.idx
+}
+
+/// Compares two sorted string arrays for exact equality.
+local str_arrays_equal(a: [Utf8String], b: [Utf8String]) -> bool {
+    if a.len != b.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            if a[i] != b[i] {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Creates an empty [LspModel] initialized with [static_in].
+lsp_model_new(static_in: StaticInputs) -> LspModel {
+    empty_slices: Map(Utf8String, UnitAstSlice) = Map();
+    empty_sym_idx: Map(Utf8String, [Utf8String]) = Map();
+    zero_tel = SpliceTelemetry(
+        wave_epoch: 0,
+        unchanged_reused: 0,
+        dirty_recompiled: 0,
+        early_cutoffs: 0,
+        spliced_units: 0,
+        removed_units: 0,
+    );
+    LspModel(
+        partition: input_partition_new(static_in),
+        graph: dep_graph_empty(),
+        slices: empty_slices,
+        symbol_index: empty_sym_idx,
+        last_telemetry: zero_tel,
+    )
+}
+
+/// Applies removals and registers brand-new dirty roots in `model.graph` before computing the dirty cone.
+local prepare_wave_state(model: LspModel, removed_units: [Utf8String], roots: [Utf8String]) {
+    after_rem = loop i {
+        initial .g = model.graph;
+        initial .sl = model.slices;
+        initial .idx = model.symbol_index;
+        initial .spliced = 0;
+        while i < removed_units.len;
+        rem = removed_units[i];
+        if sl.contains(rem) {
+            idx' = splice_remove_symbols(idx, rem, sl[rem]);
+            sl' = sl.remove(rem);
+            spliced' = spliced + 1;
+        };
+        g' = dep_graph_remove_unit(g, rem);
+    };
+    empty_deps: [Utf8String] = [];
+    // Register newly created units in the graph so `compute_dirty_cone` includes them.
+    with_new = loop i {
+        initial .g = after_rem.g;
+        while i < roots.len;
+        r = roots[i];
+        if !g.forward_deps.contains(r) {
+            g' = dep_graph_upsert_unit(g, r, empty_deps);
+        };
+    }.g;
+    .graph = with_new;
+    .slices = after_rem.sl;
+    .symbol_index = after_rem.idx;
+    .spliced_removed = after_rem.spliced;
+}
+
+/// Recompiles and splices one dirty unit [u], updating the graph, symbol index, and early-cutoff state.
+local recompile_and_splice_unit(
+    u: Utf8String,
+    source: Utf8String,
+    content_hash: int,
+    mode: SyntaxMode,
+    epoch: int,
+    static_changed: bool,
+    g: DepGraph,
+    sl: Map(Utf8String, UnitAstSlice),
+    idx: Map(Utf8String, [Utf8String]),
+    must: Map(Utf8String, bool),
+) {
+    new_sl = compile_unit_slice(u, source, content_hash, mode, epoch);
+    (cached_sig, imports_changed, idx_cleaned) = if sl.contains(u) {
+        old_sl = sl[u];
+        (
+            old_sl.export_sig_hash,
+            !str_arrays_equal(old_sl.imports, new_sl.imports),
+            splice_remove_symbols(idx, u, old_sl),
+        )
+    } else { (#none, true, idx) };
+    next_g = if imports_changed then dep_graph_upsert_unit(g, u, new_sl.imports) else g;
+    step = dirty_cone_propagate_signature(
+        next_g,
+        must,
+        u,
+        cached_sig,
+        new_sl.export_sig_hash,
+        static_changed,
+    );
+    .graph = next_g;
+    .slices = sl.set(u, new_sl);
+    .symbol_index = splice_add_symbols(idx_cleaned, u, new_sl);
+    .must_eval = step.must_eval;
+    .cut_off = step.cut_off;
+}
+
+/// Evaluates [cone] in topological order, skipping downstream units pruned by export-signature cutoff.
+local eval_dirty_cone_wave(
+    next_part: InputPartition,
+    cone: DirtyCone,
+    epoch: int,
+    static_changed: bool,
+    init_g: DepGraph,
+    init_sl: Map(Utf8String, UnitAstSlice),
+    init_idx: Map(Utf8String, [Utf8String]),
+    spliced_removed: int,
+) {
+    out_wave = loop i {
+        initial .g = init_g;
+        initial .sl = init_sl;
+        initial .idx = init_idx;
+        initial .must = dirty_cone_init_must_eval(cone);
+        initial .recompiled = 0;
+        initial .cutoffs = 0;
+        initial .spliced = spliced_removed;
+        while i < cone.ordered_nodes.len;
+        u = cone.ordered_nodes[i];
+        if must.contains(u) {
+            eff = input_partition_effective(next_part, u);
+            if !(eff is #notFound) {
+                res = recompile_and_splice_unit(
+                    u,
+                    eff.effective_text,
+                    eff.content_hash,
+                    next_part.static_in.syntax_mode,
+                    epoch,
+                    static_changed,
+                    g,
+                    sl,
+                    idx,
+                    must,
+                );
+                g' = res.graph;
+                sl' = res.slices;
+                idx' = res.symbol_index;
+                must' = res.must_eval;
+                recompiled' = recompiled + 1;
+                cutoffs' = cutoffs + (if res.cut_off then 1 else 0);
+                spliced' = spliced + 1;
+            };
+        };
+    };
+    .g = out_wave.g;
+    .sl = out_wave.sl;
+    .idx = out_wave.idx;
+    .recompiled = out_wave.recompiled;
+    .cutoffs = out_wave.cutoffs;
+    .spliced = out_wave.spliced;
+}
+
+/// Applies one [WaveEvent] incrementally to [model], recompiling and splicing only surviving dirty units.
+lsp_model_apply_wave(model: LspModel, ev: WaveEvent) -> (LspModel, SpliceTelemetry) {
+    (next_part, delta) = input_partition_apply_wave(model.partition, ev);
+    if partition_delta_is_noop(delta) {
+        tel = SpliceTelemetry(
+            wave_epoch: delta.wave_epoch,
+            unchanged_reused: next_part.dynamic_in.unit_order.len,
+            dirty_recompiled: 0,
+            early_cutoffs: 0,
+            spliced_units: 0,
+            removed_units: 0,
+        );
+        (model with { partition = next_part, last_telemetry = tel }, tel)
+    } else {
+        roots = if delta.static_changed then next_part.dynamic_in.unit_order else delta.changed_roots;
+        prep = prepare_wave_state(model, delta.removed_units, roots);
+        cone = compute_dirty_cone(prep.graph, roots);
+        eval = eval_dirty_cone_wave(
+            next_part,
+            cone,
+            delta.wave_epoch,
+            delta.static_changed,
+            prep.graph,
+            prep.slices,
+            prep.symbol_index,
+            prep.spliced_removed,
+        );
+        reused = next_part.dynamic_in.unit_order.len - eval.recompiled;
+        tel = SpliceTelemetry(
+            wave_epoch: delta.wave_epoch,
+            unchanged_reused: reused,
+            dirty_recompiled: eval.recompiled,
+            early_cutoffs: eval.cutoffs,
+            spliced_units: eval.spliced,
+            removed_units: delta.removed_units.len,
+        );
+        next_model = LspModel(
+            partition: next_part,
+            graph: eval.g,
+            slices: eval.sl,
+            symbol_index: eval.idx,
+            last_telemetry: tel,
+        );
+        (next_model, tel)
+    }
+}
+
+/// Looks up the cached [UnitAstSlice] for [unit_id] in [model], or `#notFound`.
+lsp_model_get_slice(model: LspModel, unit_id: Utf8String) -> UnitAstSlice | #notFound {
+    if model.slices.contains(unit_id) { model.slices[unit_id] } else { #notFound }
+}
+
+/// Returns the sorted list of workspace unit IDs currently defining symbol [sym_name].
+lsp_model_lookup_symbol_units(model: LspModel, sym_name: Utf8String) -> [Utf8String] {
+    empty: [Utf8String] = [];
+    if model.symbol_index.contains(sym_name) then model.symbol_index[sym_name] else empty
+}

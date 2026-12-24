@@ -1,0 +1,449 @@
+//! Shard-2 CLIF lowering for typed value-returning `par [...]` and chunked `par_map(xs, f)` over
+//! `HeartbeatScheduler` (`zed_rt_par_fork_all`) with exact Perceus RC ownership and deterministic gather.
+//!
+//! ## Invariants
+//! - Fail-closed purity & `@cryptosafe` guards: any `@cryptosafe`, impure/port-using, serial-policy, fueled,
+//!   or `< 2`-chunk site declines parallel fork and emits sequential inline code with zero worker thunks.
+//! - Shared `xs` and every RC-bearing capture are promoted atomically via `zed_rt_promote_rc_atomic` prior to
+//!   `zed_rt_par_fork_all`.
+//! - Parallel chunk outputs are gathered in strictly ascending slot order `0..<k` so `output[i] == f(xs[i])`
+//!   regardless of worker completion order.
+
+import codegen.par_fork.inline.{emit_zero_init_word_slot};
+import codegen.s2_core.bits.{int_str};
+import codegen.s2_core.clif.{
+    ClifFunc,
+    ClifModule,
+    clif_emit,
+    clif_fresh_blk,
+    clif_fresh_val,
+    clif_func_new,
+    clif_module_add_func,
+};
+import codegen.strategy.target_spec.{ParLowering, par_lowering_is_serial};
+import rt.word_atoms.{tag_unit};
+import zir.facts.{ZirType};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{ForkMode};
+
+/// Word stride in bytes for packed `Word` slots.
+local PM_WORD_STRIDE: int = 16;
+
+/// Payload byte offset inside a 16-byte `Word`.
+local PM_WORD_PAY_OFF: int = 8;
+
+/// Result container kind produced by a value-returning `par [e0, e1, ...]` expression.
+type ValueContainerKind = #tupleOut | #arrayOut(ZirType);
+
+/// Deterministic chunk index range `[start, end)` for one `par_map` worker lane (`start == -1` if dynamic).
+struct ParMapChunkSpan { chunk_idx: int, start: int, end: int }
+
+/// Backend lowering descriptor for typed `par_map(xs, f)` over `[InT] -> [OutT]`.
+struct ParMapClifSpec {
+    node: NodeId,
+    mapper_region: RegionId,
+    elem_in_ty: ZirType,
+    elem_out_ty: ZirType,
+    elem_in_needs_rc: bool,
+    elem_out_needs_rc: bool,
+    fork_mode: ForkMode,
+    min_par_elems: int,
+    chunks: [ParMapChunkSpan],
+    env_values: [ValueId],
+    env_needs_rc: [bool],
+    in_cryptosafe: bool,
+    body_is_pure: bool,
+}
+
+/// Backend lowering descriptor for typed value-returning `par [e0, e1, ...]`.
+struct ValueParClifSpec {
+    node: NodeId,
+    container: ValueContainerKind,
+    fork_mode: ForkMode,
+    branches: [RegionId],
+    out_types: [ZirType],
+    out_needs_rc: [bool],
+    env_values: [ValueId],
+    env_needs_rc: [bool],
+    in_cryptosafe: bool,
+    body_is_pure: bool,
+}
+
+/// Returns `true` iff [spec] passes all fail-closed guards for parallel `par_map` execution.
+par_map_spec_admits_parallel(
+    spec: ParMapClifSpec,
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> bool = !spec.in_cryptosafe
+    && spec.body_is_pure
+    && spec.fork_mode != #inline
+    && spec.chunks.len >= 2
+    && !par_lowering_is_serial(policy)
+    && !has_active_fuel;
+
+/// Returns `true` iff [spec] passes all fail-closed guards for parallel `par [...]` execution.
+value_par_spec_admits_parallel(
+    spec: ValueParClifSpec,
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> bool = !spec.in_cryptosafe
+    && spec.body_is_pure
+    && spec.fork_mode != #inline
+    && spec.branches.len >= 2
+    && !par_lowering_is_serial(policy)
+    && !has_active_fuel;
+
+/// Canonical symbol name for chunk worker [chunk_idx] of `par_map` node [nid].
+par_map_chunk_symbol(nid: NodeId, chunk_idx: int) -> Utf8String = "zed_par_map_"
+    ++ int_str(nid)
+    ++ "_chunk_"
+    ++ int_str(chunk_idx);
+
+/// Canonical symbol name for value-fork lane [lane_idx] of `par [...]` node [nid].
+value_par_lane_symbol(nid: NodeId, lane_idx: int) -> Utf8String = "zed_par_val_"
+    ++ int_str(nid)
+    ++ "_lane_"
+    ++ int_str(lane_idx);
+
+/// Returns compact type label for CLIF annotations (`bytes`, `int`, `f64`, `record`, `tuple`, `array`, etc.).
+zir_type_clif_label(ty: ZirType) -> Utf8String = match ty {
+    #bytes -> "bytes",
+    #int -> "int",
+    #f64 -> "f64",
+    #f32 -> "f32",
+    #bool -> "bool",
+    #str -> "str",
+    #record(_) -> "record",
+    #tuple(_) -> "tuple",
+    #array(_) -> "array",
+    _ -> "word",
+};
+
+/// Defines one chunk worker thunk `zed_par_map_{nid}_chunk_{c}(ctx, env_ptr, cancel_ptr) -> (tag, pay)`.
+local define_one_par_map_chunk_thunk(
+    m: ClifModule,
+    spec: ParMapClifSpec,
+    chunk: ParMapChunkSpan,
+) -> ClifModule {
+    sym = par_map_chunk_symbol(spec.node, chunk.chunk_idx);
+    f0 = clif_emit(
+        clif_func_new(sym, ["i64", "i64", "i64"], ["i64", "i64"]),
+        "block0(v0: i64, v1: i64, v2: i64):",
+    );
+    f1 = clif_emit(
+        f0,
+        "  ; par_map_chunk node="
+            ++ int_str(spec.node)
+            ++ " chunk="
+            ++ int_str(chunk.chunk_idx)
+            ++ " range=["
+            ++ int_str(chunk.start)
+            ++ ","
+            ++ int_str(chunk.end)
+            ++ ") in="
+            ++ zir_type_clif_label(spec.elem_in_ty)
+            ++ " out="
+            ++ zir_type_clif_label(spec.elem_out_ty),
+    );
+    f2 = clif_emit(f1, "  ; cancel_check v2; load shared xs from v1+0");
+    (f3, xst) = clif_fresh_val(f2);
+    (f4, xsp) = clif_fresh_val(f3);
+    f5 = clif_emit(f4, "  " ++ xst ++ " = load.i64 v1+0");
+    f6 = clif_emit(f5, "  " ++ xsp ++ " = load.i64 v1+8");
+    f7 = clif_emit(
+        f6,
+        "  ; map_loop_asc mapper=r"
+            ++ int_str(spec.mapper_region)
+            ++ " out_rc="
+            ++ (if spec.elem_out_needs_rc then "1" else "0")
+            ++ " captures="
+            ++ int_str(spec.env_values.len),
+    );
+    (f8, rt) = clif_fresh_val(f7);
+    (f9, rp) = clif_fresh_val(f8);
+    f10 = clif_emit(
+        f9,
+        "  " ++ rt ++ ", " ++ rp ++ " = call %zed_jit_array_new_owned(v0, v_atoms, chunk_buf, chunk_len)",
+    );
+    f11 = clif_emit(f10, "  return " ++ rt ++ ", " ++ rp);
+    clif_module_add_func(m, f11)
+}
+
+/// Defines all chunk worker thunks for [spec] into [m], or returns [m] unchanged when declined inline.
+define_par_map_clif_thunks(
+    m: ClifModule,
+    spec: ParMapClifSpec,
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> ClifModule = if !par_map_spec_admits_parallel(spec, policy, has_active_fuel) { m } else {
+    loop ci {
+        initial .cur = m;
+        while ci < spec.chunks.len;
+        cur' = define_one_par_map_chunk_thunk(cur, spec, spec.chunks[ci]);
+    }.cur
+};
+
+/// Emits sequential inline `par_map` loop (zero `zed_rt_par_fork_all` calls, empty-input fast path).
+local emit_par_map_inline_seq(f: ClifFunc, spec: ParMapClifSpec) -> ClifFunc {
+    f0 = clif_emit(
+        f,
+        "  ; par_map_inline_seq mapper=r"
+            ++ int_str(spec.mapper_region)
+            ++ " in="
+            ++ zir_type_clif_label(spec.elem_in_ty)
+            ++ " out="
+            ++ zir_type_clif_label(spec.elem_out_ty),
+    );
+    (f1, rt) = clif_fresh_val(f0);
+    (f2, rp) = clif_fresh_val(f1);
+    clif_emit(
+        f2,
+        "  " ++ rt ++ ", " ++ rp ++ " = call %zed_jit_array_new_owned(v_ctx, v_atoms, seq_buf, xs_len)",
+    )
+}
+
+/// Promotes shared `xs` and RC-bearing captures atomically, packing `env_slot` and `lanes_slot`.
+local emit_par_map_env_and_lanes(f: ClifFunc, spec: ParMapClifSpec) -> ClifFunc {
+    f1 = clif_emit(f, "  call %zed_rt_promote_rc_atomic(v_ctx, xs_t, xs_p)");
+    f2 = clif_emit(f1, "  stack_store.i64 xs_t, env_slot+0");
+    f3 = clif_emit(f2, "  stack_store.i64 xs_p, env_slot+8");
+    f4 = loop ei {
+        initial .cur = f3;
+        while ei < spec.env_values.len;
+        need_rc = spec.env_needs_rc[ei] else #outOfBounds -> @sentinel true;
+        c1 = if need_rc {
+            clif_emit(
+                cur,
+                "  call %zed_rt_promote_rc_atomic(v_ctx, cap_t"
+                    ++ int_str(ei)
+                    ++ ", cap_p"
+                    ++ int_str(ei)
+                    ++ ")",
+            )
+        } else { cur };
+        slot = ei + 1;
+        off_t = int_str(slot * PM_WORD_STRIDE);
+        off_p = int_str(slot * PM_WORD_STRIDE + PM_WORD_PAY_OFF);
+        c2 = clif_emit(c1, "  stack_store.i64 cap_t" ++ int_str(ei) ++ ", env_slot+" ++ off_t);
+        cur' = clif_emit(c2, "  stack_store.i64 cap_p" ++ int_str(ei) ++ ", env_slot+" ++ off_p);
+    }.cur;
+    loop ci {
+        initial .cur = f4;
+        while ci < spec.chunks.len;
+        (c1, fa) = clif_fresh_val(cur);
+        c2 = clif_emit(c1, "  " ++ fa ++ " = func_addr.i64 %" ++ par_map_chunk_symbol(spec.node, ci));
+        cur' = clif_emit(c2, "  stack_store.i64 " ++ fa ++ ", lanes_slot+" ++ int_str(ci * 8));
+    }.cur
+}
+
+/// Loads chunk outputs from `out_slot[0..<k]` in strictly ascending order and concatenates them cleanly.
+local emit_par_map_chunk_gather(f: ClifFunc, k: int, mrg_b: Utf8String) -> ClifFunc {
+    gathered = loop ci {
+        initial .cur = f;
+        initial .acc_t = "";
+        initial .acc_p = "";
+        while ci < k;
+        off_t = int_str(ci * PM_WORD_STRIDE);
+        off_p = int_str(ci * PM_WORD_STRIDE + PM_WORD_PAY_OFF);
+        (c1, ct) = clif_fresh_val(cur);
+        (c2, cp) = clif_fresh_val(c1);
+        c3 = clif_emit(c2, "  " ++ ct ++ " = load.i64 out_slot+" ++ off_t);
+        c4 = clif_emit(c3, "  " ++ cp ++ " = load.i64 out_slot+" ++ off_p);
+        if ci == 0 {
+            cur' = clif_emit(c4, "  ; gather_chunk[0] seed=(" ++ ct ++ ", " ++ cp ++ ")");
+            acc_t' = ct;
+            acc_p' = cp;
+        } else {
+            (c5, nt) = clif_fresh_val(c4);
+            (c6, np) = clif_fresh_val(c5);
+            call_s = "  "
+                ++ nt
+                ++ ", "
+                ++ np
+                ++ " = call %zed_jit_array_concat_owned(v_ctx, v_atoms, "
+                ++ acc_t
+                ++ ", "
+                ++ acc_p
+                ++ ", "
+                ++ ct
+                ++ ", "
+                ++ cp
+                ++ ")";
+            cur' = clif_emit(c6, call_s);
+            acc_t' = nt;
+            acc_p' = np;
+        };
+    };
+    g1 = clif_emit(
+        gathered.cur,
+        "  jump " ++ mrg_b ++ "(" ++ gathered.acc_t ++ ", " ++ gathered.acc_p ++ ")",
+    );
+    clif_emit(g1, mrg_b ++ ":")
+}
+
+/// Emits parallel `par_map` chunk dispatch over `zed_rt_par_fork_all` and ordered deterministic gather.
+local emit_par_map_parallel_body(f: ClifFunc, spec: ParMapClifSpec) -> ClifFunc {
+    k = spec.chunks.len;
+    f0 = clif_emit(
+        f,
+        "  ; par_map_parallel chunks="
+            ++ int_str(k)
+            ++ " in="
+            ++ zir_type_clif_label(spec.elem_in_ty)
+            ++ " out="
+            ++ zir_type_clif_label(spec.elem_out_ty),
+    );
+    f1 = emit_par_map_env_and_lanes(f0, spec);
+    f2 = emit_zero_init_word_slot(f1, "out_slot", k);
+    (f3, st) = clif_fresh_val(f2);
+    (f4, sp) = clif_fresh_val(f3);
+    f5 = clif_emit(
+        f4,
+        "  "
+            ++ st
+            ++ ", "
+            ++ sp
+            ++ " = call %zed_rt_par_fork_all(v_ctx, lanes_slot, "
+            ++ int_str(k)
+            ++ ", env_slot, "
+            ++ int_str(spec.env_values.len + 1)
+            ++ ", out_slot)",
+    );
+    (f6, err_b) = clif_fresh_blk(f5);
+    (f7, ok_b) = clif_fresh_blk(f6);
+    (f8, mrg_b) = clif_fresh_blk(f7);
+    (f9, is_err) = clif_fresh_val(f8);
+    g1 = clif_emit(f9, "  " ++ is_err ++ " = icmp_imm ne " ++ st ++ ", " ++ int_str(tag_unit()));
+    g2 = clif_emit(g1, "  brif " ++ is_err ++ ", " ++ err_b ++ ", " ++ ok_b);
+    g3 = clif_emit(g2, err_b ++ ":");
+    g4 = clif_emit(g3, "  jump " ++ mrg_b ++ "(" ++ st ++ ", " ++ sp ++ ")");
+    g5 = clif_emit(g4, ok_b ++ ":");
+    emit_par_map_chunk_gather(g5, k, mrg_b)
+}
+
+/// Lowers typed `par_map(xs, f)` into CLIF SSA on [f] (fail-closed sequential fallback when declined).
+emit_par_map_clif(f: ClifFunc, spec: ParMapClifSpec, policy: ParLowering, has_active_fuel: bool) -> ClifFunc {
+    if !par_map_spec_admits_parallel(spec, policy, has_active_fuel) {
+        emit_par_map_inline_seq(f, spec)
+    } else if spec.fork_mode == #always { emit_par_map_parallel_body(f, spec) } else {
+        (f1, can_par) = clif_fresh_val(f);
+        (f2, par_b) = clif_fresh_blk(f1);
+        (f3, seq_b) = clif_fresh_blk(f2);
+        (f4, join_b) = clif_fresh_blk(f3);
+        g1 = clif_emit(f4, "  " ++ can_par ++ " = icmp_imm sge xs_len, " ++ int_str(spec.min_par_elems));
+        g2 = clif_emit(g1, "  brif " ++ can_par ++ ", " ++ par_b ++ ", " ++ seq_b);
+        g3 = clif_emit(g2, par_b ++ ":");
+        g4 = emit_par_map_parallel_body(g3, spec);
+        g5 = clif_emit(g4, "  jump " ++ join_b);
+        g6 = clif_emit(g5, seq_b ++ ":");
+        g7 = emit_par_map_inline_seq(g6, spec);
+        g8 = clif_emit(g7, "  jump " ++ join_b);
+        clif_emit(g8, join_b ++ ":")
+    }
+}
+
+/// Emits sequential inline evaluation of `par [e0, e1, ...]` gathering into [ctor].
+local emit_value_par_inline_seq(f: ClifFunc, spec: ValueParClifSpec, ctor: Utf8String) -> ClifFunc {
+    k = spec.branches.len;
+    f0 = clif_emit(f, "  ; value_par_inline_seq lanes=" ++ int_str(k));
+    f1 = loop i {
+        initial .cur = f0;
+        while i < k;
+        cur' = clif_emit(cur, "  ; eval_lane[" ++ int_str(i) ++ "] r" ++ int_str(spec.branches[i]));
+    }.cur;
+    (f2, rt) = clif_fresh_val(f1);
+    (f3, rp) = clif_fresh_val(f2);
+    clif_emit(
+        f3,
+        "  " ++ rt ++ ", " ++ rp ++ " = call %" ++ ctor ++ "(v_ctx, v_atoms, out_slot, " ++ int_str(k) ++ ")",
+    )
+}
+
+/// Emits parallel `zed_rt_par_fork_all` dispatch and container gather for `par [e0, e1, ...]`.
+local emit_value_par_parallel_body(f: ClifFunc, spec: ValueParClifSpec, ctor: Utf8String) -> ClifFunc {
+    k = spec.branches.len;
+    f0 = loop ei {
+        initial .cur = f;
+        while ei < spec.env_values.len;
+        need_rc = spec.env_needs_rc[ei] else #outOfBounds -> @sentinel true;
+        cur' = if need_rc {
+            clif_emit(
+                cur,
+                "  call %zed_rt_promote_rc_atomic(v_ctx, env_t"
+                    ++ int_str(ei)
+                    ++ ", env_p"
+                    ++ int_str(ei)
+                    ++ ")",
+            )
+        } else { cur };
+    }.cur;
+    f1 = loop li {
+        initial .cur = f0;
+        while li < k;
+        (c1, fa) = clif_fresh_val(cur);
+        c2 = clif_emit(c1, "  " ++ fa ++ " = func_addr.i64 %" ++ value_par_lane_symbol(spec.node, li));
+        cur' = clif_emit(c2, "  stack_store.i64 " ++ fa ++ ", lanes_slot+" ++ int_str(li * 8));
+    }.cur;
+    f2 = emit_zero_init_word_slot(f1, "out_slot", k);
+    (f3, st) = clif_fresh_val(f2);
+    (f4, sp) = clif_fresh_val(f3);
+    f5 = clif_emit(
+        f4,
+        "  "
+            ++ st
+            ++ ", "
+            ++ sp
+            ++ " = call %zed_rt_par_fork_all(v_ctx, lanes_slot, "
+            ++ int_str(k)
+            ++ ", env_slot, "
+            ++ int_str(spec.env_values.len)
+            ++ ", out_slot)",
+    );
+    (f6, err_b) = clif_fresh_blk(f5);
+    (f7, ok_b) = clif_fresh_blk(f6);
+    (f8, mrg_b) = clif_fresh_blk(f7);
+    (f9, is_err) = clif_fresh_val(f8);
+    g1 = clif_emit(f9, "  " ++ is_err ++ " = icmp_imm ne " ++ st ++ ", " ++ int_str(tag_unit()));
+    g2 = clif_emit(g1, "  brif " ++ is_err ++ ", " ++ err_b ++ ", " ++ ok_b);
+    g3 = clif_emit(g2, err_b ++ ":");
+    g4 = clif_emit(g3, "  jump " ++ mrg_b ++ "(" ++ st ++ ", " ++ sp ++ ")");
+    g5 = clif_emit(g4, ok_b ++ ":");
+    (g6, rt) = clif_fresh_val(g5);
+    (g7, rp) = clif_fresh_val(g6);
+    g8 = clif_emit(
+        g7,
+        "  " ++ rt ++ ", " ++ rp ++ " = call %" ++ ctor ++ "(v_ctx, v_atoms, out_slot, " ++ int_str(k) ++ ")",
+    );
+    g9 = clif_emit(g8, "  jump " ++ mrg_b ++ "(" ++ rt ++ ", " ++ rp ++ ")");
+    clif_emit(g9, mrg_b ++ ":")
+}
+
+/// Lowers typed value-returning `par [e0, e1, ...]` returning a tuple or array into CLIF SSA on [f].
+emit_value_par_clif(
+    f: ClifFunc,
+    spec: ValueParClifSpec,
+    policy: ParLowering,
+    has_active_fuel: bool,
+) -> ClifFunc {
+    ctor = match spec.container {
+        #tupleOut -> "zed_jit_tuple_new_owned",
+        #arrayOut(_) -> "zed_jit_array_new_owned",
+    };
+    if !value_par_spec_admits_parallel(spec, policy, has_active_fuel) {
+        emit_value_par_inline_seq(f, spec, ctor)
+    } else if spec.fork_mode == #always { emit_value_par_parallel_body(f, spec, ctor) } else {
+        (f1, gb) = clif_fresh_val(f);
+        (f2, par_b) = clif_fresh_blk(f1);
+        (f3, seq_b) = clif_fresh_blk(f2);
+        (f4, join_b) = clif_fresh_blk(f3);
+        g1 = clif_emit(f4, "  " ++ gb ++ " = icmp_imm ne v_guard, 0");
+        g2 = clif_emit(g1, "  brif " ++ gb ++ ", " ++ par_b ++ ", " ++ seq_b);
+        g3 = clif_emit(g2, par_b ++ ":");
+        g4 = emit_value_par_parallel_body(g3, spec, ctor);
+        g5 = clif_emit(g4, "  jump " ++ join_b);
+        g6 = clif_emit(g5, seq_b ++ ":");
+        g7 = emit_value_par_inline_seq(g6, spec, ctor);
+        g8 = clif_emit(g7, "  jump " ++ join_b);
+        clif_emit(g8, join_b ++ ":")
+    }
+}

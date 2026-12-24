@@ -1,0 +1,191 @@
+//! Mirrors: crates/zed-rt/src/heartbeat_pool.rs
+//!
+//! Deterministic heartbeat work-stealing pool state machine: inline join accounting, Dekker
+//! pending-work/wakeup protocol, mandatory and speculative injectors, idle-worker gates, and shutdown.
+
+import rt.heartbeat_clock.{
+    HeartbeatConfig,
+    HeartbeatError,
+    HeartbeatStats,
+    SharedClock,
+    heartbeat_config_validate,
+    heartbeat_stats_zero,
+    shared_clock_new,
+};
+import rt.heartbeat_deque.{RawWorkDeque, ring_buf_new};
+
+/// Grouped scheduling thresholds mirroring `heartbeat_pool.rs`.
+local POOL_CFG = { #coarseMinGrain -> 64, #adaptiveModeKind -> 1 };
+
+/// Shared runtime state owned by one [HeartbeatScheduler] instance.
+struct PoolState {
+    config: HeartbeatConfig,
+    clock: SharedClock,
+    stats: HeartbeatStats,
+    worker_deques: [RawWorkDeque],
+    injector: [int],
+    speculative_injector: [int],
+    pending_tasks: int,
+    busy_workers: int,
+    sleeping_workers: int,
+    ready_workers: int,
+    shutdown: bool,
+}
+
+/// Initializes a [PoolState] with [config] and pre-allocated [worker_deques].
+pool_state_new(config: HeartbeatConfig, worker_deques: [RawWorkDeque]) -> PoolState = PoolState(
+    config:,
+    clock: shared_clock_new(config.mode),
+    stats: heartbeat_stats_zero(),
+    worker_deques:,
+    injector: [],
+    speculative_injector: [],
+    pending_tasks: 0,
+    busy_workers: 0,
+    sleeping_workers: 0,
+    ready_workers: worker_deques.len,
+    shutdown: false,
+);
+
+/// Records one sequential inline fork-join site (`total_joins += 1`, `inline_joins += 1`).
+pool_record_inline_join(pool: PoolState) -> PoolState = pool with {
+    stats = pool.stats with {
+        total_joins = pool.stats.total_joins + 1,
+        inline_joins = pool.stats.inline_joins + 1,
+    },
+};
+
+/// Flushes a thread-local batch of [count] inline fork-join sites into [pool] stats.
+pool_record_inline_joins(pool: PoolState, count: int) -> PoolState = if count <= 0 { pool } else {
+    pool with {
+        stats = pool.stats with {
+            total_joins = pool.stats.total_joins + count,
+            inline_joins = pool.stats.inline_joins + count,
+        },
+    }
+};
+
+/// Returns an `O(1)` count of spare idle background workers in [pool].
+pool_idle_workers(pool: PoolState) -> int {
+    bg = if pool.config.worker_count > 1 then pool.config.worker_count - 1 else 0;
+    if bg == 0 || pool.shutdown { 0 } else {
+        pending = if pool.pending_tasks > 0 then pool.pending_tasks else 0;
+        busy = if pool.busy_workers > 0 then pool.busy_workers else 0;
+        rem = bg - (busy + pending);
+        if rem > 0 then rem else 0
+    }
+}
+
+/// Decides whether a coarse data-parallel split with [right_len] elements should promote.
+pool_should_promote_coarse(pool: PoolState, right_len: int, depth: int) -> bool {
+    cfg = pool.config;
+    if right_len < cfg.min_grain || cfg.worker_count <= 1 || depth >= cfg.max_unfolding_depth {
+        false
+    } else if cfg.mode.kind == POOL_CFG[#adaptiveModeKind] && cfg.min_grain >= POOL_CFG[#coarseMinGrain] {
+        pool_idle_workers(pool) > 0
+    } else { true }
+}
+
+/// Reserves one pending-work token (Dekker wakeup protocol) and wakes one sleeping worker if any.
+pool_reserve_pending_work(pool: PoolState) -> (PoolState, bool) {
+    woke = pool.sleeping_workers > 0 && !pool.shutdown;
+    next_sleep = if woke then pool.sleeping_workers - 1 else pool.sleeping_workers;
+    (pool with { pending_tasks = pool.pending_tasks + 1, sleeping_workers = next_sleep }, woke)
+}
+
+/// Transitions one pending task into active busy execution on a background worker.
+pool_record_work_taken(pool: PoolState) -> PoolState {
+    next_pending = if pool.pending_tasks > 0 then pool.pending_tasks - 1 else 0;
+    pool with { pending_tasks = next_pending, busy_workers = pool.busy_workers + 1 }
+}
+
+/// Records completion of one busy worker's task (`busy_workers -= 1`).
+pool_notify_completion(pool: PoolState) -> PoolState {
+    next_busy = if pool.busy_workers > 0 then pool.busy_workers - 1 else 0;
+    pool with { busy_workers = next_busy }
+}
+
+/// Parks one idle worker when `pending_tasks == 0` and `!shutdown`; returns `(pool, parked)`.
+pool_worker_park(pool: PoolState) -> (PoolState, bool) = if pool.shutdown || pool.pending_tasks > 0 {
+    (pool, false)
+} else { (pool with { sleeping_workers = pool.sleeping_workers + 1 }, true) };
+
+/// Enqueues a mandatory job handle [job_id] onto the FIFO injector and reserves a pending token.
+pool_push_injector(pool: PoolState, job_id: int) -> (PoolState, bool) = if pool.shutdown {
+    (pool, false)
+} else {
+    p1 = pool with { injector = pool.injector.push(job_id) };
+    pool_reserve_pending_work(p1)
+};
+
+/// Enqueues a speculative job handle [job_id] onto the speculative FIFO injector.
+pool_push_speculative_injector(pool: PoolState, job_id: int) -> (PoolState, bool) = if pool.shutdown {
+    (pool, false)
+} else {
+    p1 = pool with { speculative_injector = pool.speculative_injector.push(job_id) };
+    pool_reserve_pending_work(p1)
+};
+
+/// Pops the oldest job handle from the mandatory injector (FIFO), or `#none` when empty.
+pool_pop_injector(pool: PoolState) -> (PoolState, int | #none) {
+    inj = pool.injector;
+    if inj.len > 0 {
+        head = inj[0];
+        (pool_record_work_taken(pool with { injector = inj.slice(1, inj.len) }), head)
+    } else { (pool, #none) }
+}
+
+/// Pops the oldest job handle from the speculative injector only when mandatory injector is empty.
+pool_pop_speculative_injector(pool: PoolState) -> (PoolState, int | #none) {
+    spec = pool.speculative_injector;
+    if pool.injector.len == 0 && spec.len > 0 {
+        head = spec[0];
+        (pool_record_work_taken(pool with { speculative_injector = spec.slice(1, spec.len) }), head)
+    } else { (pool, #none) }
+}
+
+/// Pops next available injector job with strict mandatory-before-speculative priority.
+pool_pop_next_job(pool: PoolState) -> (PoolState, int | #none) = if pool.injector.len > 0 {
+    pool_pop_injector(pool)
+} else { pool_pop_speculative_injector(pool) };
+
+/// Records one promoted heartbeat split (`total_joins += 1`, `promoted_splits += 1`).
+pool_record_promotion(pool: PoolState) -> PoolState = pool with {
+    stats = pool.stats with {
+        total_joins = pool.stats.total_joins + 1,
+        promoted_tasks = pool.stats.promoted_tasks + 1,
+    },
+};
+
+/// Records one successful cross-worker steal (`steals += 1`).
+pool_record_steal(pool: PoolState) -> PoolState = pool with {
+    stats = pool.stats with { stolen_tasks = pool.stats.stolen_tasks + 1 },
+};
+
+/// Signals graceful shutdown, waking all sleeping workers (`sleeping_workers = 0`).
+pool_signal_shutdown(pool: PoolState) -> PoolState = pool with { shutdown = true, sleeping_workers = 0 };
+
+/// Explicitly owned heartbeat work-stealing scheduler and worker pool.
+struct HeartbeatScheduler { state: PoolState, bg_thread_count: int }
+
+/// Creates a validated [HeartbeatScheduler] from [config].
+heartbeat_scheduler_new(config: HeartbeatConfig) -> HeartbeatScheduler
+    | HeartbeatError = match heartbeat_config_validate(config) {
+    #heartbeatErr(e) -> #heartbeatErr(e),
+    _ -> {
+        bg = if config.worker_count > 1 then config.worker_count - 1 else 0;
+        dqs = loop i {
+            initial .out: [RawWorkDeque] = [];
+            while i < bg;
+            dq = RawWorkDeque(
+                top: 0,
+                bottom: 0,
+                active_idx: 0,
+                max_cap: config.max_deque_capacity,
+                buffers: [ring_buf_new(config.initial_deque_capacity)],
+            );
+            out*.push(dq);
+        }.out;
+        HeartbeatScheduler(state: pool_state_new(config, dqs), bg_thread_count: bg)
+    },
+};

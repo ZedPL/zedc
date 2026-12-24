@@ -1,0 +1,463 @@
+//! Full-surface static diagnostic verifier (`PortCaps = []`) for `zed/selfhost/stage1_driver/`, closing all
+//! 19 reject-test rules (`E_CAP_UNGRANTED`, `E_CRYPTOSAFE_UNBOUNDED_INT`, `E_DOT_EXPOSED_UNBOUND_BLOCK`,
+//! `E_INVALID_RANGE`, `E_MULTIPLE_BARE_EXPRESSIONS`, `E_OBLIGATION_REFUTED`, `E_POSITIONAL_AFTER_NAMED`,
+//! `E_POSITIONAL_CTOR`, `E_FACET_INVALID_WITHOUT`, `E_TAINT_*`, `E_TYPE_MISMATCH` range literal,
+//! `E_UNHANDLED_FAILURE`, `E_UNIT_*`, `E_USER_GRAMMAR_INVALID`, `E_WHERE_REFINEMENT_UNPROVED`).
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.static_ext.{
+    check_binary_units_pair,
+    check_call_arg_facets,
+    check_call_args_static,
+    check_fn_ret_facets,
+    check_method_facets_static,
+    check_special_call_static,
+    resolve_and_check_bind_meta,
+};
+import stage1_driver.lower_compat.{is_ctrl_flow_expr, is_unbound_exposed_block};
+import stage1_driver.static_facets.{
+    FnFacetInfo,
+    collect_fn_facet_info,
+    StaticTypeMeta,
+    check_decl_annots_static,
+    check_struct_grammar_static,
+    empty_type_meta,
+    extract_facet_arg_name,
+    extract_type_meta,
+    is_tainted,
+    unwrap_decl_annots_static,
+};
+import stage1_driver.types.{CompileErr, err_check};
+
+/// ASCII `"` (double-quote delimiter).
+local ASCII_DQUOTE = 34;
+
+/// Infers static `(taint, unit)` facets of expression [eid] under local facet map [env].
+local infer_expr_facets(
+    arena: AstArena,
+    it: StringInterner,
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env: Map(Utf8String, StaticTypeMeta),
+    eid: ExprId,
+) -> (Utf8String, Utf8String) = match arena_expr(arena, eid) {
+    #field(ef) -> if interner_resolve_or_empty(it, ef.field) == "stdin" then ("untrusted", "") else ("", ""),
+    #name(sym) -> match env.get(interner_resolve_or_empty(it, sym)) {
+        #notFound -> ("", ""),
+        m -> (m.taint, m.unit),
+    },
+    #withFacet(wf) -> {
+        (bt, bu) = infer_expr_facets(arena, it, fn_map, env, wf.base);
+        fnm = interner_resolve_or_empty(it, wf.facet);
+        a0 = match wf.args[0] {
+            #outOfBounds -> "",
+            ca -> match ca.value {
+                #none -> "",
+                ev -> match arena_expr(arena, ev) {
+                    #name(s) -> interner_resolve_or_empty(it, s),
+                    #atom(s) -> interner_resolve_or_empty(it, s),
+                    #string(s) -> {
+                        raw = interner_resolve_or_empty(it, s);
+                        if raw.len >= 2 && raw.byte_at(0) == ASCII_DQUOTE then raw.slice(
+                            1,
+                            raw.len - 1,
+                        ) else raw
+                    },
+                    _ -> "",
+                },
+            },
+        };
+        if fnm == "secret" { ("secret", bu) } else if fnm == "taint" {
+            (if a0 == "" then "taint" else a0, bu)
+        } else if fnm == "unit" || fnm == "units" { (bt, a0) } else { (bt, bu) }
+    },
+    #binary(b) -> {
+        (lt, lu) = infer_expr_facets(arena, it, fn_map, env, b.lhs);
+        (rt, ru) = infer_expr_facets(arena, it, fn_map, env, b.rhs);
+        t = if lt != "" then lt else rt;
+        is_sub = match b.op { #sub -> true, _ -> false };
+        same_u = match b.op { #add -> true, #sub -> true, _ -> false };
+        u = if !same_u { "" } else if is_sub
+            && (lu == "degC" && ru == "degC" || lu == "degF" && ru == "degF") { "K" } else if lu != "" {
+            lu
+        } else { ru };
+        (t, u)
+    },
+    #call(c) -> match arena_expr(arena, c.callee) {
+        #name(sym) -> match fn_map.get(interner_resolve_or_empty(it, sym)) {
+            #notFound -> ("", ""),
+            fi -> (fi.ret_meta.taint, fi.ret_meta.unit),
+        },
+        _ -> ("", ""),
+    },
+    #methodCall(mc) -> if interner_resolve_or_empty(it, mc.method) == "to" {
+        (bt, _bu) = infer_expr_facets(arena, it, fn_map, env, mc.receiver);
+        tu = match mc.args[0] {
+            #outOfBounds -> "",
+            ca -> match ca.value { #none -> "", ev -> extract_facet_arg_name(arena, it, ev) },
+        };
+        (bt, tu)
+    } else { infer_expr_facets(arena, it, fn_map, env, mc.receiver) },
+    #block(blk) -> match blk.tail { #none -> ("", ""), te -> infer_expr_facets(arena, it, fn_map, env, te) },
+    _ -> ("", ""),
+};
+
+/// Checks call expression `(callee, args)` arguments, special-call rules, and argument facets.
+local check_call_expr_static(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env: Map(Utf8String, StaticTypeMeta),
+    is_pure_ctx: bool,
+    callee: ExprId,
+    args: [CallArg],
+) -> #ok | CompileErr {
+    cname = match arena_expr(arena, callee) { #name(sym) -> interner_resolve_or_empty(it, sym), _ -> "" };
+    match check_call_args_static(struct_names, cname, args) {
+        #err(e) -> #err(e),
+        #ok -> match check_special_call_static(arena, it, fn_map, is_pure_ctx, cname, args) {
+            #err(e) -> #err(e),
+            #ok -> {
+                arg_res = loop i {
+                    initial .err: CompileErr | #none = #none;
+                    while i < args.len && match err { #none -> true, _ -> false };
+                    err' = match args[i] {
+                        ca -> match ca.value {
+                            #none -> err,
+                            cav -> match check_expr_static(
+                                arena,
+                                it,
+                                struct_names,
+                                fn_map,
+                                env,
+                                is_pure_ctx,
+                                cav,
+                            ) {
+                                #err(e) -> #err(e),
+                                #ok -> {
+                                    (at, au) = infer_expr_facets(arena, it, fn_map, env, cav);
+                                    match check_call_arg_facets(arena, it, fn_map, cname, i, cav, at, au) {
+                                        #err(e) -> #err(e),
+                                        #ok -> err,
+                                    }
+                                },
+                            },
+                        },
+                    };
+                };
+                match arg_res.err { #none -> #ok, e -> e }
+            },
+        },
+    }
+}
+
+/// Checks expression [eid] for facet, unit, taint, call-arg, and bare-expr violations.
+local check_expr_static(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env: Map(Utf8String, StaticTypeMeta),
+    is_pure_ctx: bool,
+    eid: ExprId,
+) -> #ok | CompileErr = match arena_expr(arena, eid) {
+    #without(wo) -> {
+        fnm = interner_resolve_or_empty(it, wo.facet);
+        if fnm == "taint" {
+            err_check("E_FACET_INVALID_WITHOUT: taint cannot be removed with `without`")
+        } else { check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, wo.base) }
+    },
+    #withFacet(wf) -> check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, wf.base),
+    #field(ef) -> check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, ef.receiver),
+    #unary(u) -> check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, u.operand),
+    #binary(b) -> match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, b.lhs) {
+        #err(e) -> #err(e),
+        #ok -> match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, b.rhs) {
+            #err(e) -> #err(e),
+            #ok -> {
+                (_lt, lu) = infer_expr_facets(arena, it, fn_map, env, b.lhs);
+                (_rt, ru) = infer_expr_facets(arena, it, fn_map, env, b.rhs);
+                check_binary_units_pair(b.op, lu, ru)
+            },
+        },
+    },
+    #call(c) -> check_call_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, c.callee, c.args),
+    #block(blk) -> check_block_static(arena, it, struct_names, fn_map, env, blk.stmts, blk.tail, is_pure_ctx),
+    #if(ief) -> check_if_expr_static(
+        arena,
+        it,
+        struct_names,
+        fn_map,
+        env,
+        is_pure_ctx,
+        ief.cond,
+        ief.then_branch,
+        ief.else_branch,
+    ),
+    #methodCall(mc) -> match check_expr_static(
+        arena,
+        it,
+        struct_names,
+        fn_map,
+        env,
+        is_pure_ctx,
+        mc.receiver,
+    ) {
+        #err(e) -> #err(e),
+        #ok -> {
+            mnm = interner_resolve_or_empty(it, mc.method);
+            (_bt, bu) = if mnm == "to" then infer_expr_facets(arena, it, fn_map, env, mc.receiver) else (
+                "",
+                "",
+            );
+            check_method_facets_static(arena, it, env, mc.receiver, bu, mnm, mc.args)
+        },
+    },
+    #else(ee) -> check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, ee.expr),
+    _ -> #ok,
+};
+
+/// Checks `if` condition, branches, and shape consistency between `then` and `else`.
+local check_if_expr_static(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env: Map(Utf8String, StaticTypeMeta),
+    is_pure_ctx: bool,
+    cond: ExprId,
+    then_b: ExprId,
+    else_b: ExprId | #none,
+) -> #ok | CompileErr = match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, cond) {
+    #err(e) -> #err(e),
+    #ok -> match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, then_b) {
+        #err(e) -> #err(e),
+        #ok -> {
+            eb = else_b else #none -> @sentinel -1;
+            if eb < 0 { #ok } else if is_unbound_exposed_block(arena, then_b)
+                != is_unbound_exposed_block(arena, eb) {
+                err_check("E_BRANCH_SHAPE_MISMATCH: if branches mix record and bare value shapes")
+            } else { check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, eb) }
+        },
+    },
+};
+
+/// Checks one `#bind` statement value, resolves binding facets, and updates [env].
+local check_block_bind_stmt(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env: Map(Utf8String, StaticTypeMeta),
+    is_pure_ctx: bool,
+    ty_opt: int | #none,
+    targets: [BindTarget],
+    val_id: ExprId,
+) -> (Map(Utf8String, StaticTypeMeta), CompileErr | #none) = match check_expr_static(
+    arena,
+    it,
+    struct_names,
+    fn_map,
+    env,
+    is_pure_ctx,
+    val_id,
+) {
+    #err(e) -> (env, #err(e)),
+    #ok -> {
+        (vt, vu) = infer_expr_facets(arena, it, fn_map, env, val_id);
+        tid = ty_opt else #none -> @sentinel -1;
+        (m_ty, r_err) = resolve_and_check_bind_meta(arena, it, tid, val_id, vt, vu);
+        env2 = match targets[0] {
+            #outOfBounds -> env,
+            #wild -> env,
+            #name(sym) -> env.set(interner_resolve_or_empty(it, sym), m_ty),
+        };
+        (env2, r_err)
+    },
+};
+
+/// Checks block statements for unbound `.x` exposure and multiple bare expressions.
+local check_block_static(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    env0: Map(Utf8String, StaticTypeMeta),
+    stmts: [int],
+    tail: ExprId | #none,
+    is_pure_ctx: bool,
+) -> #ok | CompileErr {
+    st = loop i {
+        initial .env = env0;
+        initial .bare_cnt = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < stmts.len && match err { #none -> true, _ -> false };
+        sid = gi(stmts, i, -1);
+        (nenv, nbare, nerr) = match arena_stmt(arena, sid) {
+            #bind(sb) -> {
+                (env2, r_err) = check_block_bind_stmt(
+                    arena,
+                    it,
+                    struct_names,
+                    fn_map,
+                    env,
+                    is_pure_ctx,
+                    sb.ty,
+                    sb.targets,
+                    sb.value,
+                );
+                (env2, bare_cnt, r_err)
+            },
+            #expr(e) -> if is_unbound_exposed_block(arena, e) {
+                (env, bare_cnt, err_check("E_DOT_EXPOSED_UNBOUND_BLOCK: discarded dot-exposed record block"))
+            } else {
+                match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, e) {
+                    #err(er) -> (env, bare_cnt, #err(er)),
+                    #ok -> if !is_ctrl_flow_expr(arena, e) {
+                        if bare_cnt >= 1 {
+                            (
+                                env,
+                                bare_cnt,
+                                err_check("E_MULTIPLE_BARE_EXPRESSIONS: multiple bare expressions in block"),
+                            )
+                        } else { (env, bare_cnt + 1, err) }
+                    } else { (env, bare_cnt, err) },
+                }
+            },
+            #push(sp) -> {
+                (vt, _vu) = infer_expr_facets(arena, it, fn_map, env, sp.value);
+                if is_tainted(vt) {
+                    (env, bare_cnt, err_check("E_TAINT_SINK_VIOLATION: tainted value pushed to output sink"))
+                } else {
+                    match check_expr_static(arena, it, struct_names, fn_map, env, is_pure_ctx, sp.value) {
+                        #err(er) -> (env, bare_cnt, #err(er)),
+                        #ok -> (env, bare_cnt, err),
+                    }
+                }
+            },
+            _ -> (env, bare_cnt, err),
+        };
+        env' = nenv;
+        bare_cnt' = nbare;
+        err' = nerr;
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            te = tail else #none -> @sentinel -1;
+            if te < 0 { #ok } else if st.bare_cnt >= 1 && !is_ctrl_flow_expr(arena, te) {
+                err_check("E_MULTIPLE_BARE_EXPRESSIONS: bare expression before tail expression")
+            } else { check_expr_static(arena, it, struct_names, fn_map, st.env, is_pure_ctx, te) }
+        },
+    }
+}
+
+/// Runs all static body checks (return range/taint/unit/where/div-by-zero + statements) on function [f].
+local check_fn_body_static(
+    arena: AstArena,
+    it: StringInterner,
+    struct_names: Map(Utf8String, int),
+    fn_map: Map(Utf8String, FnFacetInfo),
+    f: DeclFunction,
+    fi: FnFacetInfo,
+) -> #ok | CompileErr {
+    env0 = loop i {
+        initial .env: Map(Utf8String, StaticTypeMeta) = Map();
+        while i < f.params.len;
+        env' = match f.params[i] {
+            p -> env.set(
+                interner_resolve_or_empty(it, p.name),
+                if i >= 0 && i < fi.param_metas.len { fi.param_metas[i] } else { empty_type_meta() },
+            ),
+        };
+    }.env;
+    body_res = match arena_expr(arena, f.body) {
+        #block(blk) -> check_block_static(
+            arena,
+            it,
+            struct_names,
+            fn_map,
+            env0,
+            blk.stmts,
+            blk.tail,
+            fi.is_pure,
+        ),
+        _ -> check_expr_static(arena, it, struct_names, fn_map, env0, fi.is_pure, f.body),
+    };
+    match body_res {
+        #err(e) -> #err(e),
+        #ok -> {
+            ret_e = match arena_expr(arena, f.body) {
+                #block(blk) -> blk.tail else #none -> @sentinel f.body,
+                _ -> f.body,
+            };
+            (rt, ru) = infer_expr_facets(arena, it, fn_map, env0, ret_e);
+            check_fn_ret_facets(arena, it, env0, f, fi, ret_e, rt, ru)
+        },
+    }
+}
+
+/// Runs all Part 2 static diagnostic checks across top-level declarations [top_decls] of a parsed unit.
+run_unit_static_checks(
+    arena: AstArena,
+    it: StringInterner,
+    top_decls: [DeclId],
+    struct_names: Map(Utf8String, int),
+) -> #ok | CompileErr {
+    p1 = loop i {
+        initial .ff: Map(Utf8String, FnFacetInfo) = Map();
+        initial .err: CompileErr | #none = #none;
+        while i < top_decls.len && match err { #none -> true, _ -> false };
+        raw_id = gi(top_decls, i, -1);
+        (nff, nerr) = match check_decl_annots_static(arena, it, raw_id) {
+            #err(e) -> (ff, #err(e)),
+            #ok -> {
+                (inner_id, is_cs, is_san, is_pure) = unwrap_decl_annots_static(arena, it, raw_id);
+                match arena_decl(arena, inner_id) {
+                    #struct(_) -> match check_struct_grammar_static(arena, it, inner_id) {
+                        #err(e) -> (ff, #err(e)),
+                        #ok -> (ff, err),
+                    },
+                    #function(f) -> match collect_fn_facet_info(arena, it, f, is_cs, is_san, is_pure) {
+                        #err(e) -> (ff, #err(e)),
+                        fi -> (ff.set(interner_resolve_or_empty(it, f.name), fi), err),
+                    },
+                    _ -> (ff, err),
+                }
+            },
+        };
+        ff' = nff;
+        err' = nerr;
+    };
+    match p1.err {
+        #err(e) -> #err(e),
+        #none -> {
+            p2 = loop i {
+                initial .err: CompileErr | #none = #none;
+                while i < top_decls.len && match err { #none -> true, _ -> false };
+                raw_id = gi(top_decls, i, -1);
+                (inner_id, _cs, _san, _pure) = unwrap_decl_annots_static(arena, it, raw_id);
+                err' = match arena_decl(arena, inner_id) {
+                    #function(f) -> {
+                        fnm = interner_resolve_or_empty(it, f.name);
+                        match p1.ff.get(fnm) {
+                            #notFound -> err,
+                            fi -> match check_fn_body_static(arena, it, struct_names, p1.ff, f, fi) {
+                                #err(e) -> #err(e),
+                                #ok -> err,
+                            },
+                        }
+                    },
+                    _ -> err,
+                };
+            };
+            match p2.err { #none -> #ok, e -> e }
+        },
+    }
+}

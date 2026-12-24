@@ -1,0 +1,462 @@
+//! Strictly iterative `O(V + E)` analysis, bilinear candidate detection, tier-aware vectorization, and
+//! `ParBool -> ParFork` promotion helpers for `driver.middle_end.vector_par_pass`.
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/vector_par_helpers.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.middle_end.vector_par_forks as forks;
+import driver.middle_end.vector_par_types.{
+    BilinearCandidate,
+    FloatStrassenSpec,
+    ForkPlanConfig,
+    ForkPlanReport,
+    ParForkPlanSummary,
+    SimdElemKind,
+    TierVectorPlan,
+    TierVectorSummary,
+    active_x86_isa_tier,
+    x86_tier_to_cpu_tier_spec,
+};
+import driver.s2_core.types.{DriverError};
+import intern.interner.{StringInterner};
+import verify.trace_order_types.{TraceOrderCert};
+import zir.intrinsics.{cpu_feat_dit_doit, cpu_feat_sse2, intrinsic_to_u16};
+import zir.intrinsics_tiers.{CpuTierSpec, TargetArch, cpu_tier_from_host_mask, target_arch_host};
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_else_arms, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{RegionId};
+import zir.ir_ops.{IdSpan, NodeKind};
+import zir.par_fork.{WorkQuantum};
+
+/// Static bilinear contraction and SIMD tile-width thresholds.
+BILINEAR_LIMITS = {
+    #minCrossover -> 2,
+    #quatMuls -> 16,
+    #quatSize -> 4,
+    #strassenMuls -> 8,
+    #karatsubaMuls -> 4,
+    #karatsubaArity -> 3,
+    #pairSize -> 2,
+    #minSimdTileBytes -> 16,
+};
+
+/// Minimum parallel fork work-quantum threshold in microseconds (`MIN_TAU_FORK_US = 30`).
+///
+/// ## Returns
+/// Constant `30`.
+min_tau_fork_us() -> int = forks.min_tau_fork_us();
+
+/// Default work-quantum constant `(30 us lb, 60 us ub, 0 alloc)`.
+///
+/// ## Returns
+/// Default `WorkQuantum`.
+default_work_quantum() -> WorkQuantum = forks.default_work_quantum();
+
+/// Returns `1 << shift` when `shift >= 0`, else `0`.
+///
+/// ## Params
+/// - [shift]: Non-negative bit shift position.
+///
+/// ## Returns
+/// Single-bit mask `1 << shift`, or `0` when [shift] is negative.
+bit_mask(shift: int) -> int = if shift >= 0 then shl(1, shift) else 0;
+
+/// Pushes child regions of [kind] inside [m] onto iterative worklist [stk].
+local push_child_regions(m: ZirModule, kind: NodeKind, stk: [RegionId]) -> [RegionId] = match kind {
+    #theta(body) -> stk.push(body),
+    #lambda(body, _, _) -> stk.push(body),
+    #gamma(brs) -> push_pool_regions(m, brs, stk),
+    #parBool(_, _, brs) -> push_pool_regions(m, brs, stk),
+    #parFork(_, _, _, brs) -> push_pool_regions(m, brs, stk),
+    #dagSchedule(_, brs, _) -> push_pool_regions(m, brs, stk),
+    #elseHandle(body, arms, def_arm) -> {
+        s1 = stk.push(body);
+        s2 = match zir_else_arms(m, arms) {
+            #none -> s1,
+            #some(xs) -> loop i {
+                initial .acc = s1;
+                while i < xs.len;
+                acc*.push(xs[i].handler);
+            }.acc,
+        };
+        match def_arm { #none -> s2, #some(d) -> s2.push(d) }
+    },
+    _ -> stk,
+};
+
+/// Appends every region in `region_pool` span [brs] onto [stk].
+local push_pool_regions(
+    m: ZirModule,
+    brs: IdSpan,
+    stk: [RegionId],
+) -> [RegionId] = match zir_region_pool_slice(m, brs) {
+    #none -> stk,
+    #some(xs) -> loop i {
+        initial .acc = stk;
+        while i < xs.len;
+        acc*.push(xs[i]);
+    }.acc,
+};
+
+/// Collects every `RegionId` transitively reachable from `m.cryptosafe_funcs` in `O(V + E)`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::collect_cryptosafe_regions`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+///
+/// ## Returns
+/// Set of `@cryptosafe`-isolated region ids.
+collect_cryptosafe_regions(m: ZirModule) -> Set(int) {
+    stk0 = loop i {
+        initial .s: [RegionId] = [];
+        while i < m.cryptosafe_funcs.len;
+        fid = m.cryptosafe_funcs[i];
+        if fid >= 0 && fid < m.funcs.len {
+            s*.push(m.funcs[fid].body);
+        };
+    }.s;
+    loop {
+        initial stk = stk0;
+        initial .out: Set(int) = Set();
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if !out.contains(rid) && rid >= 0 && rid < m.regions.len {
+            out*.insert(rid);
+            reg = m.regions[rid];
+            stk' = loop i {
+                initial .w = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    w' = push_child_regions(m, m.nodes[nid].kind, w);
+                };
+            }.w;
+        } else {
+            stk' = rest;
+        };
+    }.out
+}
+
+/// Detects the primary SIMD lane scalar element kind for [m], forcing `#sekI64` under `@cryptosafe`.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::detect_simd_elem_kind`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [is_cryptosafe]: `true` when `@cryptosafe` functions are present.
+///
+/// ## Returns
+/// `#sekF64` if any `#thetaBody` node produces `#f64` in non-cryptosafe mode, else `#sekI64`.
+detect_simd_elem_kind(m: ZirModule, is_cryptosafe: bool) -> SimdElemKind {
+    if is_cryptosafe { #sekI64 } else {
+        has_f64 = loop rid {
+            initial .found = false;
+            while rid < m.regions.len && !found;
+            reg = m.regions[rid];
+            if reg.kind == #thetaBody {
+                found' = loop i {
+                    initial .f = false;
+                    while i < reg.nodes.len && !f;
+                    outs: [int] = match zir_node_outputs(m, reg.nodes[i]) { #none -> [], #some(xs) -> xs };
+                    f' = loop k {
+                        initial .ff = false;
+                        while k < outs.len && !ff;
+                        ff' = match zir_edge_fact(m, outs[k]) {
+                            #none -> false,
+                            #some(ef) -> match ef.ty { #f64 -> true, _ -> false },
+                        };
+                    }.ff;
+                }.f;
+            };
+        }.found;
+        if has_f64 then #sekF64 else #sekI64
+    }
+}
+
+/// Counts `(int_muls, float_muls)` in function body [reg] inside [m].
+local count_region_muls(m: ZirModule, reg: Region) -> (int, int) {
+    st = loop i {
+        initial .im = 0;
+        initial .fm = 0;
+        while i < reg.nodes.len;
+        nid = reg.nodes[i];
+        if nid >= 0 && nid < m.nodes.len {
+            is_mul = match m.nodes[nid].kind { #prim(#mul) -> true, _ -> false };
+            if is_mul {
+                outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+                (nim, nfm) = if outs.len > 0 {
+                    match zir_edge_fact(m, outs[0]) {
+                        #none -> (im, fm),
+                        #some(ef) -> (
+                            match ef.ty { #int -> im + 1, _ -> im },
+                            match ef.ty { #f64 -> fm + 1, #f32 -> fm + 1, _ -> fm },
+                        ),
+                    }
+                } else { (im, fm) };
+                im' = nim;
+                fm' = nfm;
+            };
+        };
+    };
+    (st.im, st.fm)
+}
+
+/// Detects candidate exact-ring and opt-in `@approx` bilinear contraction sites across [m]'s functions.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::detect_bilinear_candidates`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [strassen_crossover_n]: Configured Strassen crossover dimension (`>= 2`).
+/// - [approx_float_strassen]: Optional explicit `@approx` float Strassen specification.
+///
+/// ## Returns
+/// Candidate `BilinearCandidate` array in function order.
+detect_bilinear_candidates(
+    m: ZirModule,
+    strassen_crossover_n: int,
+    approx_float_strassen: #none | #some(FloatStrassenSpec),
+) -> [BilinearCandidate] {
+    min_cross = BILINEAR_LIMITS[#minCrossover];
+    cross_n = if strassen_crossover_n >= min_cross then strassen_crossover_n else min_cross;
+    loop fid {
+        initial .out: [BilinearCandidate] = [];
+        while fid < m.funcs.len;
+        fdef = m.funcs[fid];
+        if fdef.body >= 0 && fdef.body < m.regions.len {
+            reg = m.regions[fdef.body];
+            (im, fm) = count_region_muls(m, reg);
+            out_arity = if reg.results.len > 0 {
+                match zir_edge_fact(m, reg.results[0]) {
+                    #none -> 0,
+                    #some(ef) -> match ef.ty { #tuple(xs) -> xs.len, _ -> 0 },
+                }
+            } else { 0 };
+            o1: [BilinearCandidate] = if im >= BILINEAR_LIMITS[#quatMuls] {
+                out.push(
+                    BilinearCandidate(
+                        scheme: #bskDeGrooteQuat8Mul,
+                        carrier: #acExactInt,
+                        size: BILINEAR_LIMITS[#quatSize],
+                    ),
+                )
+            } else if im >= BILINEAR_LIMITS[#strassenMuls] {
+                out.push(
+                    BilinearCandidate(scheme: #bskStrassenWinograd2x2, carrier: #acExactInt, size: cross_n),
+                )
+            } else if im >= BILINEAR_LIMITS[#karatsubaMuls] && out_arity == BILINEAR_LIMITS[#karatsubaArity] {
+                out.push(
+                    BilinearCandidate(
+                        scheme: #bskKaratsuba2Limb,
+                        carrier: #acExactInt,
+                        size: BILINEAR_LIMITS[#pairSize],
+                    ),
+                )
+            } else if im >= BILINEAR_LIMITS[#karatsubaMuls] {
+                out.push(
+                    BilinearCandidate(
+                        scheme: #bskGaussComplex3Mul,
+                        carrier: #acExactInt,
+                        size: BILINEAR_LIMITS[#pairSize],
+                    ),
+                )
+            } else { out };
+            out' = if fm >= BILINEAR_LIMITS[#strassenMuls] {
+                match approx_float_strassen {
+                    #none -> o1,
+                    #some(spec) -> o1.push(
+                        BilinearCandidate(
+                            scheme: #bskStrassenWinograd2x2,
+                            carrier: #acApproxFloat(spec),
+                            size: cross_n,
+                        ),
+                    ),
+                }
+            } else { o1 };
+        };
+    }.out
+}
+
+/// Plans tier-specific vectorization and active intrinsics over [m] for [tier] consuming [cert_vals].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [tier]: Target `CpuTierSpec`.
+/// - [cert_vals]: Certified `ValueId` set from `forks.collect_certified_vec_vals`.
+/// - [elem]: Selected `SimdElemKind`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
+///
+/// ## Returns
+/// Computed `TierVectorPlan`.
+plan_tier_vectorization(
+    m: ZirModule,
+    tier: CpuTierSpec,
+    cert_vals: Set(int),
+    elem: SimdElemKind,
+    is_cryptosafe: bool,
+) -> TierVectorPlan = forks.plan_tier_vectorization_inner(
+    m,
+    tier,
+    cert_vals,
+    collect_cryptosafe_regions(m),
+    elem,
+    is_cryptosafe,
+);
+
+/// Builds the fallback baseline `CpuTierSpec` for target architecture [host] and feature bitmask [mask].
+///
+/// ## Params
+/// - [host]: Target `TargetArch`.
+/// - [mask]: Active ISA feature capability bitmask.
+///
+/// ## Returns
+/// Canonical fallback `CpuTierSpec`.
+default_tier_for_arch(host: TargetArch, mask: int) -> CpuTierSpec = if host == #x86_64 {
+    x86_tier_to_cpu_tier_spec(active_x86_isa_tier(mask), bitAnd(mask, cpu_feat_dit_doit()) != 0)
+} else { cpu_tier_from_host_mask(host, mask) };
+
+/// Plans vectorization across `m.cpu_tiers` (or host baseline) consuming verified [cert].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cert]: Optional verified `TraceOrderCert` witness.
+/// - [interner]: String interner.
+/// - [elem]: Selected `SimdElemKind`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
+///
+/// ## Returns
+/// `#ok([TierVectorPlan])` or `#err(DriverError)`.
+plan_multi_tier_vectorization(
+    m: ZirModule,
+    cert: #none | #some(TraceOrderCert),
+    interner: StringInterner,
+    elem: SimdElemKind,
+    is_cryptosafe: bool,
+) -> #ok([TierVectorPlan]) | #err(DriverError) = match forks.collect_certified_vec_vals(m, cert, interner) {
+    #err(e) -> #err(e),
+    #ok(cert_vals) -> {
+        ps = if m.cpu_tiers.len > 0 {
+            loop i {
+                initial .out: [TierVectorPlan] = [];
+                while i < m.cpu_tiers.len;
+                out*.push(plan_tier_vectorization(m, m.cpu_tiers[i], cert_vals, elem, is_cryptosafe));
+            }.out
+        } else {
+            t = default_tier_for_arch(target_arch_host(), cpu_feat_sse2());
+            [plan_tier_vectorization(m, t, cert_vals, elem, is_cryptosafe)]
+        };
+        #ok(ps)
+    },
+};
+
+/// Summarizes `(primary_vectorized_loops, intrinsic_vec_rewrites)` across [plans] for [m].
+///
+/// Mirrors `crates/zed-driver/src/middle_end/vector_par_helpers.rs::summarize_tier_plans`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [plans]: Computed `[TierVectorPlan]` list.
+///
+/// ## Returns
+/// `(primary_vectorized_loops, intrinsic_vec_rewrites)`.
+summarize_tier_plans(m: ZirModule, plans: [TierVectorPlan]) -> (int, int) {
+    primary_vec = match plans[0] { #outOfBounds -> 0, p -> p.vectorized_loops + p.slp_packs };
+    target_queries = loop i {
+        initial .cnt = 0;
+        while i < m.nodes.len;
+        if match m.nodes[i].kind { #prim(#targetHasIntrinsic(_)) -> true, _ -> false } {
+            cnt' = cnt + 1;
+        };
+    }.cnt;
+    rewrites = loop pi {
+        initial .tot = 0;
+        while pi < plans.len;
+        plan = plans[pi];
+        bits = loop k {
+            initial .b = 0;
+            while k < plan.active_intrinsics.len;
+            b' = bitOr(b, bit_mask(intrinsic_to_u16(plan.active_intrinsics[k])));
+        }.b;
+        m_hits = loop ti {
+            initial .c = 0;
+            while ti < m.intrinsics.len;
+            if bitAnd(bits, bit_mask(intrinsic_to_u16(m.intrinsics[ti].id))) != 0 {
+                c' = c + 1;
+            };
+        }.c;
+        tier_vec = plan.vectorized_loops + plan.slp_packs;
+        extra = if plan.tile_bytes >= BILINEAR_LIMITS[#minSimdTileBytes] && tier_vec > 0 then tier_vec else 0;
+        tot' = tot + m_hits + extra;
+    }.tot;
+    (primary_vec, rewrites + target_queries * plans.len)
+}
+
+/// Plans tier vectorization and computes `TierVectorSummary` for [m] using verified [cert].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cert]: Optional verified `TraceOrderCert` witness.
+/// - [interner]: String interner.
+/// - [elem]: Selected `SimdElemKind`.
+/// - [is_cryptosafe]: Enforces constant-time intrinsic and DOIT filtering when `true`.
+///
+/// ## Returns
+/// `#ok(TierVectorSummary)` or `#err(DriverError)`.
+plan_tier_vectors(
+    m: ZirModule,
+    cert: #none | #some(TraceOrderCert),
+    interner: StringInterner,
+    elem: SimdElemKind,
+    is_cryptosafe: bool,
+) -> #ok(TierVectorSummary) | #err(DriverError) = match plan_multi_tier_vectorization(
+    m,
+    cert,
+    interner,
+    elem,
+    is_cryptosafe,
+) {
+    #err(e) -> #err(e),
+    #ok(plans) -> {
+        (vectorized_loops, intrinsic_vec_rewrites) = summarize_tier_plans(m, plans);
+        #ok(TierVectorSummary(plans:, vectorized_loops:, intrinsic_vec_rewrites:))
+    },
+};
+
+/// Delegates static `ParFork` work-quantum planning over [m] under [cfg].
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Effective `ForkPlanConfig`.
+///
+/// ## Returns
+/// Complete `ForkPlanReport`.
+plan_module_par_forks(m: ZirModule, cfg: ForkPlanConfig) -> ForkPlanReport = forks.plan_module_par_forks(
+    m,
+    cfg,
+);
+
+/// Plans `ParFork` work-quantum decisions and coarsens `>= 2` parallel sites into a `CoarsenedDagSchedule`.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [base_cfg]: Base `ForkPlanConfig`.
+/// - [cs_regions]: Additional `@cryptosafe` regions.
+///
+/// ## Returns
+/// Complete `ParForkPlanSummary`.
+plan_par_forks_and_dag(
+    m: ZirModule,
+    base_cfg: ForkPlanConfig,
+    cs_regions: Set(int),
+) -> ParForkPlanSummary = forks.plan_par_forks_and_dag(m, base_cfg, cs_regions);
+
+/// Promotes non-cryptosafe `#parBool` nodes admitted at `#always` into `#parFork` with attached
+/// `ParForkPlan`s, re-verifying structural ZIR and `verify_par_fork_module` fail-closed.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [cfg]: Active `ForkPlanConfig`.
+///
+/// ## Returns
+/// `#ok((updated_module, promoted_count))` or `#err(DriverError)`.
+promote_admitted_par_forks(m: ZirModule, cfg: ForkPlanConfig) -> #ok((ZirModule, int))
+    | #err(DriverError) = forks.promote_admitted_par_forks_with_cs(m, cfg, collect_cryptosafe_regions(m));

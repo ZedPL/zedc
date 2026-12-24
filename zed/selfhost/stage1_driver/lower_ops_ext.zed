@@ -1,0 +1,375 @@
+//! Logical short-circuit / `@cryptosafe` boolean operators and `++` array/string/bytes concatenation helpers
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_ops.zed`.
+//!
+//! Pure module (`PortCaps = []`). Contains zero recursion and keeps `lower_ops.zed` strictly below 500 LOC.
+
+import inst.{CC_E, CC_NE};
+import ir.{IR_AND, IR_CMP, IR_OR, TY_I64};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.expr_ops.{BinOp};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word};
+import stage1_driver.lower_box_pred.{unwrap_tagged_inner_ty};
+import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
+import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, pop_val};
+import stage1_driver.rc_lower.{emit_mark_tagged_ty};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_union_has_bytes, s1_union_members_env, s1_union_merge};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+/// Extracts a rational `S1Rat*` vreg from [lv] (supporting `#rat`, `#any`, or `#tagged` carrying `#rat`).
+local extract_rat_vreg(lv: LowerVal, ctx: Utf8String) -> int | CompileErr = match lv {
+    #val(v, #rat) -> v,
+    #val(v, #any) -> v,
+    #tagged(_, pv, _) -> pv,
+    _ -> err_check("type mismatch: expected `rat` in " ++ ctx),
+};
+
+/// Completes exact binary `rat` arithmetic (`+`, `-`, `*`, `/`, with checked `#divByZero` when needed).
+step_bin_rat_arith(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    op: BinOp,
+    lhs_lv: LowerVal,
+    rv: LowerVal,
+    need_dbz: bool,
+) -> Machine | CompileErr = match extract_rat_vreg(lhs_lv, "rat arithmetic lhs") {
+    #err(e) -> #err(e),
+    vl -> match extract_rat_vreg(rv, "rat arithmetic rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+            fn_cnt = ro.mod_env.fns.len;
+            em0 = Emit(b: m.st.b, exts: m.st.exts);
+            match op {
+                #div -> if need_dbz {
+                    (b1, t_dbz) = irb_const_i64(em0.b, atom_tag_id("divByZero"));
+                    (em1, tv, pv) = emit_rt_call_word(
+                        fn_cnt,
+                        Emit(b: b1, exts: em0.exts),
+                        "s1_rat_div_checked",
+                        [vl, vr, t_dbz],
+                    );
+                    m with {
+                        st = m.st with { b = em1.b, exts = em1.exts },
+                        vals = vs.push(#tagged(tv, pv, #union([#rat, #atom("divByZero")]))),
+                    }
+                } else {
+                    (em1, out) = emit_rt_call(fn_cnt, em0, "s1_rat_div", [vl, vr]);
+                    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, #rat)) }
+                },
+                _ -> {
+                    sym = match op {
+                        #add -> "s1_rat_add",
+                        #sub -> "s1_rat_sub",
+                        #mul -> "s1_rat_mul",
+                        _ -> "",
+                    };
+                    if sym == "" { err_check("unsupported `rat` operator") } else {
+                        (em1, out) = emit_rt_call(fn_cnt, em0, sym, [vl, vr]);
+                        m with {
+                            st = m.st with { b = em1.b, exts = em1.exts },
+                            vals = vs.push(#val(out, #rat)),
+                        }
+                    }
+                },
+            }
+        },
+    },
+};
+
+/// Completes exact binary `rat` comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) via `s1_rat_cmp`.
+step_bin_rat_cmp(ro: LowerRo, m: Machine, vs: [LowerVal], cc: int, lhs_lv: LowerVal, rv: LowerVal) -> Machine
+    | CompileErr = match extract_rat_vreg(lhs_lv, "rat comparison lhs") {
+    #err(e) -> #err(e),
+    vl -> match extract_rat_vreg(rv, "rat comparison rhs") {
+        #err(e) -> #err(e),
+        vr -> {
+            (em1, cmp_v) = emit_rt_call(
+                ro.mod_env.fns.len,
+                Emit(b: m.st.b, exts: m.st.exts),
+                "s1_rat_cmp",
+                [vl, vr],
+            );
+            (b1, z) = irb_const_i64(em1.b, 0);
+            (b2, out) = irb_emit(b1, IR_CMP, TY_I64, cmp_v, z, cc, 0, 0);
+            m with { st = m.st with { b = b2, exts = em1.exts }, vals = vs.push(#val(out, #bool)) }
+        },
+    },
+};
+
+/// Returns `true` iff union [ty] (expanded through [aliases]) contains bare atom [aname].
+ret_type_has_atom(aliases: Map(Utf8String, S1Type), ty: S1Type, aname: Utf8String) -> bool {
+    ms = s1_union_members_env(aliases, ty);
+    loop k {
+        initial .hit = false;
+        while k < ms.len && !hit;
+        hit' = match ms[k] { #atom(nm) -> nm == aname, _ -> false };
+    }.hit
+}
+
+/// Lowers integer arithmetic when either operand is a `#tagged` failure union (`int | #outOfBounds`, ...) or
+/// when `div`/`mod` can bubble `#divByZero` into [ro.ret_type].
+step_bin_arith_bubbling(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    op: BinOp,
+    ar: int,
+    lhs_lv: LowerVal,
+    rv: LowerVal,
+    need_dbz: bool,
+) -> Machine | CompileErr {
+    is_div = match op { #div -> true, #intDiv -> true, _ -> false };
+    is_mod = match op { #mod -> true, _ -> false };
+    (lt, vl, lty_extra) = match lhs_lv {
+        #tagged(tl, pl, bt) -> (tl, pl, bt),
+        _ -> match expect_int_vreg(lhs_lv, "arithmetic lhs") {
+            #err(_) -> (-2, -1, #int),
+            v -> (-1, v, #int),
+        },
+    };
+    (rt, vr, rty_extra) = match rv {
+        #tagged(tr, pr, bt) -> (tr, pr, bt),
+        _ -> match expect_int_vreg(rv, "arithmetic rhs") { #err(_) -> (-2, -1, #int), v -> (-1, v, #int) },
+    };
+    if lt == -2 || rt == -2 { err_check("type mismatch in arithmetic operand") } else {
+        (b0, z0) = irb_const_i64(m.st.b, 0);
+        (b1, br_l) = if lt >= 0 {
+            (ba, ok_l) = irb_emit(b0, IR_CMP, TY_I64, lt, z0, CC_E, 0, 0);
+            (bb, br) = irb_emit_br_placeholder(ba, ok_l, ba.block_start.len);
+            (bc, _lb) = irb_open_block(bb);
+            (bc, br)
+        } else { (b0, -1) };
+        (b2, br_r) = if rt >= 0 {
+            (ba, ok_r) = irb_emit(b1, IR_CMP, TY_I64, rt, z0, CC_E, 0, 0);
+            (bb, br) = irb_emit_br_placeholder(ba, ok_r, ba.block_start.len);
+            (bc, _rb) = irb_open_block(bb);
+            (bc, br)
+        } else { (b1, -1) };
+        (b3, br_z) = if need_dbz {
+            (ba, nz) = irb_emit(b2, IR_CMP, TY_I64, vr, z0, CC_NE, 0, 0);
+            (bb, br) = irb_emit_br_placeholder(ba, nz, ba.block_start.len);
+            (bc, _zb) = irb_open_block(bb);
+            (bc, br)
+        } else { (b2, -1) };
+        (b4, res_v) = if is_div { emit_euc_div(b3, vl, vr) } else if is_mod {
+            emit_euc_mod(b3, vl, vr)
+        } else {
+            chk = if ro.is_cryptosafe then 0 else IR_INT_CHECKED;
+            irb_emit(b3, ar, TY_I64, vl, vr, 0, chk, 0)
+        };
+        (b5, j_ok) = irb_emit_jmp_placeholder(b4);
+        (b6, j_el) = if br_l >= 0 {
+            ba = irb_patch_br_else(b5, br_l, b5.block_start.len);
+            (bb, _eb) = irb_open_block(ba);
+            irb_emit_jmp_placeholder(bb)
+        } else { (b5, -1) };
+        (b7, j_er) = if br_r >= 0 {
+            ba = irb_patch_br_else(b6, br_r, b6.block_start.len);
+            (bb, _eb) = irb_open_block(ba);
+            irb_emit_jmp_placeholder(bb)
+        } else { (b6, -1) };
+        (b8, j_ez, dbz_tag) = if br_z >= 0 {
+            ba = irb_patch_br_else(b7, br_z, b7.block_start.len);
+            (bb, _eb) = irb_open_block(ba);
+            (bc, dt) = irb_const_i64(bb, atom_tag_id("divByZero"));
+            (bd, jz) = irb_emit_jmp_placeholder(bc);
+            (bd, jz, dt)
+        } else { (b7, -1, 0) };
+        out_ty0 = s1_union_merge(s1_union_merge(#int, lty_extra), rty_extra);
+        out_ty = if need_dbz then s1_union_merge(out_ty0, #atom("divByZero")) else out_ty0;
+        (b9, jblk) = irb_open_block(b8);
+        (b10, p_tv) = irb_block_param(b9);
+        (b11, p_pv) = irb_block_param(b10);
+        b12 = emit_mark_tagged_ty(ro.mod_env, b11, p_tv, p_pv, out_ty);
+        b13 = irb_patch_jmp_phi(b12, j_ok, jblk, [p_tv, p_pv], [z0, res_v]);
+        b14 = if j_el >= 0 then irb_patch_jmp_phi(b13, j_el, jblk, [p_tv, p_pv], [lt, vl]) else b13;
+        b15 = if j_er >= 0 then irb_patch_jmp_phi(b14, j_er, jblk, [p_tv, p_pv], [rt, vr]) else b14;
+        b16 = if j_ez >= 0 then irb_patch_jmp_phi(b15, j_ez, jblk, [p_tv, p_pv], [dbz_tag, z0]) else b15;
+        m with { st = m.st with { b = b16 }, vals = vs.push(#tagged(p_tv, p_pv, out_ty)) }
+    }
+}
+
+/// Schedules RHS of `&&`/`||` (branchless under `@cryptosafe`, short-circuit CFG otherwise).
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active iterative lowering [Machine].
+/// - [vl]: Lowered LHS boolean vreg.
+/// - [rhs]: Right-hand operand expression handle.
+/// - [is_and]: `true` for `&&`, `false` for `||`.
+///
+/// ## Returns
+/// Updated [Machine] with RHS evaluation and join frame scheduled.
+step_log_lhs(ro: LowerRo, m: Machine, vl: int, rhs: ExprId, is_and: bool) -> Machine = if ro.is_cryptosafe {
+    // Under `@cryptosafe`, evaluate both operands without secret-dependent branches.
+    m with { frames = m.frames.push(#logCt(is_and, vl)).push(#eval(rhs, false)) }
+} else if is_and {
+    rhs_blk = m.st.b.block_start.len;
+    (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, rhs_blk);
+    (b2, _rb) = irb_open_block(b1);
+    m with {
+        st = m.st with { b = b2 },
+        frames = m.frames.push(#logJoin(true, br_idx, -1, 0)).push(#eval(rhs, false)),
+    }
+} else {
+    t_blk = m.st.b.block_start.len;
+    (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vl, t_blk);
+    (b2, _tb) = irb_open_block(b1);
+    (b3, ot) = irb_const_i64(b2, 1);
+    (b4, j_true) = irb_emit_jmp_placeholder(b3);
+    e_blk = b4.block_start.len;
+    b5 = irb_patch_br_else(b4, br_idx, e_blk);
+    (b6, _eb) = irb_open_block(b5);
+    m with {
+        st = m.st with { b = b6 },
+        frames = m.frames.push(#logJoin(false, br_idx, j_true, ot)).push(#eval(rhs, false)),
+    }
+};
+
+/// Steps logical `&&`/`||` completion frames (`#logCt`, `#logJoin`).
+///
+/// ## Params
+/// - [m]: Active iterative lowering [Machine].
+/// - [frame]: Popped logical completion [LowerFrame].
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_log_done(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+    #logCt(is_and, vl) -> match pop_val(m) {
+        #err(e) -> #err(e),
+        (vs, rv) -> match expect_bool_vreg(rv, "logical rhs") {
+            #err(e) -> #err(e),
+            vr -> {
+                (b0, z) = irb_const_i64(m.st.b, 0);
+                (b1, bl) = irb_emit(b0, IR_CMP, TY_I64, vl, z, CC_NE, 0, 0);
+                (b2, br) = irb_emit(b1, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
+                (b3, out) = irb_emit(b2, if is_and then IR_AND else IR_OR, TY_I64, bl, br, 0, 0, 0);
+                m with { st = m.st with { b = b3 }, vals = vs.push(#val(out, #bool)) }
+            },
+        },
+    },
+    #logJoin(is_and, br_idx, j_short, v_short) -> match pop_val(m) {
+        #err(e) -> #err(e),
+        (vs, rv) -> match expect_bool_vreg(rv, "logical rhs") {
+            #err(e) -> #err(e),
+            vr -> {
+                (b0, z) = irb_const_i64(m.st.b, 0);
+                (b1, bn) = irb_emit(b0, IR_CMP, TY_I64, vr, z, CC_NE, 0, 0);
+                (b2, j_rhs) = irb_emit_jmp_placeholder(b1);
+                (b3, j_other, v_other) = if is_and {
+                    eb = b2.block_start.len;
+                    bx = irb_patch_br_else(b2, br_idx, eb);
+                    (by, _fb) = irb_open_block(bx);
+                    (bz, zf) = irb_const_i64(by, 0);
+                    (bw, jf) = irb_emit_jmp_placeholder(bz);
+                    (bw, jf, zf)
+                } else { (b2, j_short, v_short) };
+                (bj0, jblk) = irb_open_block(b3);
+                (bj1, pv) = irb_block_param(bj0);
+                bj2 = irb_patch_jmp_phi(bj1, j_rhs, jblk, [pv], [bn]);
+                bj3 = irb_patch_jmp_phi(bj2, j_other, jblk, [pv], [v_other]);
+                m with { st = m.st with { b = bj3 }, vals = vs.push(#val(pv, #bool)) }
+            },
+        },
+    },
+    _ -> err_lower("internal logical dispatch error"),
+};
+
+/// Extracts `(ptr_vreg, elem_ty)` when [v] is statically an array (`#arr`, `#val(_, #array)`, or array
+/// union).
+local extract_arr_operand(aliases: Map(Utf8String, S1Type), v: LowerVal) -> (int, S1Type) | #none = match v {
+    #arr(p, ety, _) -> (p, ety),
+    #val(p, #array(ety)) -> (p, ety),
+    #tagged(_, p, ty) -> match unwrap_tagged_inner_ty(aliases, ty, #any) {
+        #array(ety) -> (p, ety),
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+/// Extracts `(ptr_vreg, elem_ty)` for an operand participating in array `++` (allowing `#any`/`#tagged`).
+local extract_arr_concat_peer(v: LowerVal) -> (int, S1Type) | #none = match v {
+    #arr(p, ety, _) -> (p, ety),
+    #val(p, #array(ety)) -> (p, ety),
+    #val(p, #any) -> (p, #any),
+    #tagged(_, p, _) -> (p, #any),
+    _ -> #none,
+};
+
+/// Emits `s1_arr_concat(pl, pr)` and pushes the concatenated `#arr` onto [vs].
+local finish_arr_concat(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    pl: int,
+    ety: S1Type,
+    pr: int,
+    rty: S1Type,
+) -> Machine {
+    (em1, out) = emit_rt_call(
+        ro.mod_env.fns.len,
+        Emit(b: m.st.b, exts: m.st.exts),
+        "s1_arr_concat",
+        [pl, pr],
+    );
+    elem_ty = match ety { #any -> rty, _ -> ety };
+    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#arr(out, elem_ty, -1)) }
+}
+
+/// Completes binary `++` concatenation on persistent `[T]` arrays, `Utf8String`, or `Bytes`.
+///
+/// ## Params
+/// - [ro]: Read-only lowering context.
+/// - [m]: Active iterative lowering [Machine].
+/// - [vs]: Value stack after popping [rv].
+/// - [lhs_lv]: Lowered left-hand operand.
+/// - [rv]: Lowered right-hand operand.
+///
+/// ## Returns
+/// Updated [Machine] or fail-closed [CompileErr].
+step_bin_concat(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: LowerVal) -> Machine
+    | CompileErr = match extract_arr_operand(ro.mod_env.aliases, lhs_lv) {
+    (pl, ety) -> match extract_arr_concat_peer(rv) {
+        (pr, rty) -> finish_arr_concat(ro, m, vs, pl, ety, pr, rty),
+        #none -> err_check("type mismatch in array `++` concatenation rhs"),
+    },
+    #none -> match extract_arr_operand(ro.mod_env.aliases, rv) {
+        (pr, rty) -> match extract_arr_concat_peer(lhs_lv) {
+            (pl, ety) -> finish_arr_concat(ro, m, vs, pl, ety, pr, rty),
+            #none -> err_check("type mismatch in array `++` concatenation lhs"),
+        },
+        #none -> match match lhs_lv {
+            #val(vl, lt) -> (vl, lt),
+            #tagged(_, vl, bt) -> (vl, if s1_union_has_bytes(ro.mod_env.aliases, bt) then #bytes else #str),
+            _ -> #bad,
+        } {
+            #bad -> err_check("type mismatch in `++` concatenation lhs"),
+            (vl, lt) -> match match rv { #val(vr, _) -> vr, #tagged(_, vr, _) -> vr, _ -> #bad } {
+                #bad -> err_check("type mismatch in `++` concatenation rhs"),
+                vr -> {
+                    // Both `Utf8String` and `Bytes` share the length-prefixed `s1_str_concat` runtime path.
+                    (em1, out) = emit_rt_call(
+                        ro.mod_env.fns.len,
+                        Emit(b: m.st.b, exts: m.st.exts),
+                        "s1_str_concat",
+                        [vl, vr],
+                    );
+                    rty = match lt { #bytes -> #bytes, _ -> #str };
+                    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, rty)) }
+                },
+            },
+        },
+    },
+};

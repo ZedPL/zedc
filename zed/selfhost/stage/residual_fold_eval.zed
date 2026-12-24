@@ -1,0 +1,311 @@
+//! Budget, [FoldCache], and ZIR function purity analysis for `stage.residual_fold`.
+//!
+//! Mirrors: crates/zed-stage/src/residual_fold.rs (`ResidualBudget`, `FoldCache`, `compute_pure_funcs`).
+
+import ds.id as dsid;
+import intern.interner.{StringInterner, interner_resolve};
+import num.int.{DEFAULT_POW_MAX_BITS};
+import zir.arr.{get_bool, get_int};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_edge_fact};
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+import zir.ir_ops.{ConstVal};
+import stage.eval_ops.{const_val_mem_bytes};
+import stage.p2_core.limits.{StageLimits};
+import stage.residual_topo.{
+    ModuleTopoDeps,
+    module_topo_deps_build,
+    push_child_regions,
+    topo_order_region_nodes_with_deps,
+};
+
+/// Byte-budget accounting constants for exponent bit-cap computation.
+local RFE_CFG = { #hdrBytes -> 16, #bitsPerByte -> 8 };
+
+/// Deterministic work and byte budget governing optional residual ZIR folding.
+///
+/// Mirrors `ResidualBudget`.
+struct ResidualBudget { steps_used: int, work_limit: int, mem_used: int, mem_limit: int }
+
+/// Creates a fresh [ResidualBudget] from [limits].
+residual_budget_new(limits: StageLimits) -> ResidualBudget = ResidualBudget(
+    steps_used: 0,
+    work_limit: limits.work_limit,
+    mem_used: 0,
+    mem_limit: limits.mem_limit_bytes,
+);
+
+/// Charges one abstract step against [b], returning `(updated_b, within_budget)`.
+residual_budget_tick(b: ResidualBudget) -> (ResidualBudget, bool) {
+    next = b.steps_used + 1;
+    (b with { steps_used = next }, next <= b.work_limit)
+}
+
+/// Returns `true` iff [val] fits within remaining byte budget of [b].
+residual_budget_can_fit(b: ResidualBudget, val: ConstVal) -> bool = b.mem_used + const_val_mem_bytes(val)
+    <= b.mem_limit;
+
+/// Charges [bytes] against [b], returning `(updated_b, accepted)`.
+residual_budget_charge_bytes(b: ResidualBudget, bytes: int) -> (ResidualBudget, bool) {
+    next = b.mem_used + bytes;
+    if next > b.mem_limit then (b, false) else (b with { mem_used = next }, true)
+}
+
+/// Charges `const_val_mem_bytes(val)` against [b].
+residual_budget_charge_val(b: ResidualBudget, val: ConstVal) -> (
+    ResidualBudget,
+    bool,
+) = residual_budget_charge_bytes(b, const_val_mem_bytes(val));
+
+/// Releases [bytes] from [b].
+residual_budget_release_bytes(b: ResidualBudget, bytes: int) -> ResidualBudget {
+    rem = b.mem_used - bytes;
+    b with { mem_used = if rem < 0 then 0 else rem }
+}
+
+/// Computes remaining maximum exponent bit budget from [b].
+residual_budget_max_pow_bits(b: ResidualBudget) -> int {
+    rem = b.mem_limit - b.mem_used;
+    payload = if rem > RFE_CFG[#hdrBytes] then rem - RFE_CFG[#hdrBytes] else 0;
+    bits = payload * RFE_CFG[#bitsPerByte];
+    if bits < DEFAULT_POW_MAX_BITS then bits else DEFAULT_POW_MAX_BITS
+}
+
+/// Module-wide memoization cache for pure direct ZIR call folding and per-region topological node orders.
+///
+/// Mirrors `FoldCache`.
+struct FoldCache {
+    calls: Map(Utf8String, ConstVal),
+    region_topo: Map(int, [NodeId]),
+    topo_deps: ModuleTopoDeps,
+}
+
+/// Creates a [FoldCache] precomputing `O(V + E)` capture dependencies once for [module].
+fold_cache_new(module: ZirModule) -> FoldCache = FoldCache(
+    calls: Map(),
+    region_topo: Map(),
+    topo_deps: module_topo_deps_build(module),
+);
+
+/// Ensures topological order for region [rid] is cached in [cache] and returns `(updated_cache, order)`.
+fold_cache_topo_vec(cache: FoldCache, module: ZirModule, rid: RegionId) -> (FoldCache, [NodeId]) {
+    match cache.region_topo.get(rid) {
+        #notFound -> {
+            ord = topo_order_region_nodes_with_deps(module, rid, cache.topo_deps);
+            (cache with { region_topo = cache.region_topo.set(rid, ord) }, ord)
+        },
+        cached -> (cache, cached),
+    }
+}
+
+/// Returns `true` iff [root] contains atom [atom_name] iteratively.
+local zir_type_contains_atom(root: ZirType, interner: StringInterner, atom_name: Utf8String) -> bool {
+    loop {
+        initial stk: [ZirType] = [root];
+        initial .found = false;
+        while stk.len > 0 && !found;
+        (rest, ty) = stk.pop();
+        (stk', found') = match ty {
+            #atomSym(sym) -> (
+                rest,
+                match interner_resolve(interner, sym) { #none -> found, s -> found || s == atom_name },
+            ),
+            (#union(items) | #tuple(items)) -> (
+                loop i {
+                    initial .acc = rest;
+                    while i < items.len;
+                    acc' = acc.push(items[i]);
+                }.acc,
+                found,
+            ),
+            #record(fs) -> (
+                loop i {
+                    initial .acc = rest;
+                    while i < fs.len;
+                    acc' = acc.push(fs[i].ty);
+                }.acc,
+                found,
+            ),
+            _ -> (rest, found),
+        };
+    }.found
+}
+
+/// Returns `true` if function body [body] can return `#stackOverflow` or `#fuelExhausted`.
+local func_may_exhaust_runtime_budget(module: ZirModule, body: RegionId, interner: StringInterner) -> bool {
+    match module.regions[body] {
+        #outOfBounds -> false,
+        reg -> loop i {
+            initial .bad = false;
+            while i < reg.results.len && !bad;
+            vid = get_int(reg.results, i, -1);
+            hit = match zir_edge_fact(module, vid) {
+                #none -> false,
+                #some(f) -> zir_type_contains_atom(f.ty, interner, "stackOverflow")
+                    || zir_type_contains_atom(f.ty, interner, "fuelExhausted"),
+            };
+            if hit {
+                bad' = true;
+            };
+        }.bad,
+    }
+}
+
+/// Scans one function body [body] for direct calls and impurity markers.
+local scan_func_purity(
+    module: ZirModule,
+    fid: int,
+    body: RegionId,
+    pure0: [bool],
+    callers0: [[int]],
+    q0: [int],
+) -> ([bool], [[int]], [int]) {
+    res = loop {
+        initial rstack: [RegionId] = if body >= 0 then [body] else [];
+        initial .p = pure0;
+        initial .cs = callers0;
+        initial .qq = q0;
+        while rstack.len > 0;
+        (rest, rid) = rstack.pop();
+        (rstack', p', cs', qq') = match module.regions[rid] {
+            #outOfBounds -> (rest, p, cs, qq),
+            reg -> {
+                step = loop j {
+                    initial .rs = rest;
+                    initial .p1 = p;
+                    initial .c1 = cs;
+                    initial .q1 = qq;
+                    while j < reg.nodes.len;
+                    nid = get_int(reg.nodes, j, -1);
+                    (rs', p1', c1', q1') = match module.nodes[nid] {
+                        #outOfBounds -> (rs, p1, c1, q1),
+                        nd -> match nd.kind {
+                            (#portCall(_, _) | #apply(#indirect)) -> if get_bool(p1, fid, false) {
+                                (rs, dsid.set_bool(p1, fid, false), c1, q1.push(fid))
+                            } else { (rs, p1, c1, q1) },
+                            #apply(#direct(callee)) -> if callee >= 0 && callee < c1.len {
+                                ea: [int] = [];
+                                cur0 = c1[callee];
+                                c1_c: [[int]] = c1.set(callee, ea);
+                                c_next: [[int]] = c1_c.set(callee, cur0.push(fid));
+                                (rs, p1, c_next, q1)
+                            } else { (rs, p1, c1, q1) },
+                            other -> (push_child_regions(module, other, rs), p1, c1, q1),
+                        },
+                    };
+                };
+                (step.rs, step.p1, step.c1, step.q1)
+            },
+        };
+    };
+    (res.p, res.cs, res.qq)
+}
+
+/// Seeds directly impure function ids (caller list, foreign imports, linalg tags, unlowered AD sites).
+local seed_impure_funcs(module: ZirModule, extra_impure: [FuncId]) -> ([bool], [int]) {
+    n = module.funcs.len;
+    seed0 = loop k {
+        initial .pure = dsid.fill_bools(n, true);
+        initial .q: [int] = [];
+        while k < extra_impure.len;
+        f = get_int(extra_impure, k, -1);
+        if f >= 0 && f < n && get_bool(pure, f, false) {
+            pure' = dsid.set_bool(pure, f, false);
+            q' = q.push(f);
+        };
+    };
+    seed_cs = loop k {
+        initial .pure = seed0.pure;
+        initial .q = seed0.q;
+        while k < module.cryptosafe_funcs.len;
+        f = get_int(module.cryptosafe_funcs, k, -1);
+        if f >= 0 && f < n && get_bool(pure, f, false) {
+            pure' = dsid.set_bool(pure, f, false);
+            q' = q.push(f);
+        };
+    };
+    seed1 = loop k {
+        initial .pure = seed_cs.pure;
+        initial .q = seed_cs.q;
+        while k < module.foreign_imports.len;
+        f = match module.foreign_imports[k] { imp -> imp.func };
+        if f >= 0 && f < n && get_bool(pure, f, false) {
+            pure' = dsid.set_bool(pure, f, false);
+            q' = q.push(f);
+        };
+    };
+    seed2 = loop k {
+        initial .pure = seed1.pure;
+        initial .q = seed1.q;
+        while k < module.linalg_tags.len;
+        f = match module.linalg_tags[k] { tag -> tag.func };
+        if f >= 0 && f < n && get_bool(pure, f, false) {
+            pure' = dsid.set_bool(pure, f, false);
+            q' = q.push(f);
+        };
+    };
+    seed3 = loop k {
+        initial .pure = seed2.pure;
+        initial .q = seed2.q;
+        while k < module.ad_sites.len;
+        f = match module.ad_sites[k] { site -> if !site.lowered then site.func else -1 };
+        if f >= 0 && f < n && get_bool(pure, f, false) {
+            pure' = dsid.set_bool(pure, f, false);
+            q' = q.push(f);
+        };
+    };
+    (seed3.pure, seed3.q)
+}
+
+/// Computes transitive ZIR function foldability in `O(V + E)` time.
+///
+/// Mirrors `crates/zed-stage/src/residual_fold.rs::compute_pure_funcs`.
+compute_pure_funcs(module: ZirModule, interner: StringInterner, extra_impure: [FuncId]) -> [bool] {
+    n = module.funcs.len;
+    empty_callers: [[int]] = loop _i {
+        initial .out: [[int]] = [];
+        while _i < n;
+        e: [int] = [];
+        out' = out.push(e);
+    }.out;
+    (seed_p, seed_q) = seed_impure_funcs(module, extra_impure);
+    scanned = loop fid {
+        initial .pure = seed_p;
+        initial .callers = empty_callers;
+        initial .q = seed_q;
+        while fid < n;
+        body = match module.funcs[fid] { f -> f.body };
+        (p0, q0) = if func_may_exhaust_runtime_budget(module, body, interner) && get_bool(pure, fid, false) {
+            (dsid.set_bool(pure, fid, false), q.push(fid))
+        } else { (pure, q) };
+        (p1, c1, q1) = scan_func_purity(module, fid, body, p0, callers, q0);
+        pure' = p1;
+        callers' = c1;
+        q' = q1;
+    };
+    loop {
+        initial head = 0;
+        initial .q = scanned.q;
+        initial .pure = scanned.pure;
+        while head < q.len;
+        head' = head + 1;
+        (pure', q') = match q[head] {
+            u -> match scanned.callers[u] {
+                #outOfBounds -> (pure, q),
+                cs -> {
+                    step = loop j {
+                        initial .p1 = pure;
+                        initial .q1 = q;
+                        while j < cs.len;
+                        (p1', q1') = match cs[j] {
+                            caller -> if caller >= 0 && caller < n && get_bool(p1, caller, false) {
+                                (dsid.set_bool(p1, caller, false), q1.push(caller))
+                            } else { (p1, q1) },
+                        };
+                    };
+                    (step.p1, step.q1)
+                },
+            },
+        };
+    }.pure
+}

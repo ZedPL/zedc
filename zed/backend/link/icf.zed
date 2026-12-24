@@ -1,0 +1,435 @@
+//! Deterministic Safe Identical Code Folding (ICF) pass for the built-in pure-Zed linker (`PortCaps = []`).
+//!
+//! Folds identical read-only `SEC_TEXT` function atoms whose machine bytes and resolved relocation targets
+//! match exactly, using deterministic 64-bit FNV-1a content hashing with exact byte-and-relocation equality
+//! verification (zero hash-collision false merges). Strictly preserves distinct addresses for entry points,
+//! address-taken functions (explicit `addr_taken` list or any address-taking relocation / data-section
+//! function-pointer reference), and non-text atoms.
+
+import link_bytes.{argsort, fill, gb, sb};
+import unit_image.{UI_RELOC, UI_SEC, UI_TGT, UnitImage};
+import wasm_link_consts.{ISA_ENC};
+
+/// FNV-1a hashing constants, CSR key strides, and sentinel tags for Safe ICF.
+local ICF_CFG = {
+    #fnvMask61 -> 2305843009213693951,
+    #fnvPrime64 -> 1099511628211,
+    #fnvOffset64 -> 1469598103934665603,
+    #fnvSeed32 -> 2166136261,
+    #csrAtomStride -> 1073741824,
+    #csrOffStride -> 32,
+    #relSelfTgt -> -2,
+    #relExtStride -> 65536,
+    #none -> -1,
+    #unwAbsent -> 0,
+    #unwPresent -> 1,
+};
+
+/// Relocation kinds that take the concrete address of a target atom (must preserve distinct addresses).
+local ADDR_TAKING_RELOCS = IntervalSet(
+    [
+        UI_RELOC[#x64Abs64],
+        UI_RELOC[#x64Gotpcrel],
+        UI_RELOC[#a64Abs64],
+        UI_RELOC[#a64Page21],
+        UI_RELOC[#a64Pageoff12],
+        UI_RELOC[#a64Gotpage21],
+        UI_RELOC[#a64Gotpageoff12],
+        UI_RELOC[#a64Ldst64Lo12],
+        UI_RELOC[#wasmMemAddr],
+        UI_RELOC[#wasmAddrI32],
+    ],
+);
+
+/// Result of running Safe Identical Code Folding on a `UnitImage`.
+///
+/// ## Fields
+/// - [image]: Rewritten `UnitImage` with relocations, roots, and unwind descriptors redirected to canonical
+///   atoms.
+/// - [canon_map]: Canonical representative atom id for every input atom (`canon_map[a] == a` when kept).
+/// - [folded_count]: Number of duplicate `SEC_TEXT` atoms folded into a canonical representative.
+/// - [bytes_saved]: Total `.text` machine-code bytes eliminated by folding.
+/// - [passes]: Number of fixed-point congruence passes executed.
+struct IcfResult { image: UnitImage, canon_map: [int], folded_count: int, bytes_saved: int, passes: int }
+
+/// Marks entry points, explicit [addr_taken] atoms, and implicit address-taken relocation targets as pinned.
+local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
+    na = img.atom_sect.len;
+    p0 = fill(na, 0);
+    p1 = if img.entry >= 0 && img.entry < na then sb(p0, img.entry, 1) else p0;
+    p2 = loop i {
+        initial .p = p1;
+        while i < addr_taken.len;
+        a = gb(addr_taken, i);
+        if a >= 0 && a < na {
+            p' = sb(p, a, 1);
+        };
+    }.p;
+    loop r {
+        initial .p = p2;
+        while r < img.rel_atom.len;
+        src = gb(img.rel_atom, r);
+        tgt = gb(img.rel_tgt, r);
+        ext = gb(img.rel_ext, r);
+        k = gb(img.rel_kind, r);
+        pc32_addr = k == UI_RELOC[#x64Pc32]
+            && {
+                ro = gb(img.rel_off, r);
+                op = if ro > 0 then gb(img.bytes, gb(img.atom_start, src) + ro - 1) else ICF_CFG[#none];
+                op != ISA_ENC[#x64CallRel32Op] && op != ISA_ENC[#x64JmpRel32Op]
+            };
+        pin_tgt = ext == UI_TGT[#atom]
+            && tgt >= 0
+            && tgt < na
+            && (k in ADDR_TAKING_RELOCS || pc32_addr || gb(img.atom_sect, src) != UI_SEC[#text]);
+        if pin_tgt {
+            p' = sb(p, tgt, 1);
+        };
+    }.p
+}
+
+/// Resolves the `i`-th sorted relocation index (`i` directly when input relocations are already sorted).
+local reloc_idx(ord: [int], i: int) -> int = if ord.len == 0 then i else gb(ord, i);
+
+/// Builds a CSR `(perm, prefix_offsets)` index grouping relocations by owning atom, offset, and kind.
+local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
+    na = img.atom_sect.len;
+    nr = img.rel_atom.len;
+    if nr == 0 { ([], fill(na + 1, 0)) } else {
+        scan = loop r {
+            initial .starts = fill(na + 1, 0);
+            initial .sorted = true;
+            initial prev = ICF_CFG[#none];
+            while r < nr;
+            a = gb(img.rel_atom, r);
+            key = a * ICF_CFG[#csrAtomStride]
+                + gb(img.rel_off, r) * ICF_CFG[#csrOffStride]
+                + gb(img.rel_kind, r);
+            if a >= 0 && a < na {
+                starts' = sb(starts, a + 1, gb(starts, a + 1) + 1);
+            };
+            sorted' = sorted && (r == 0 || prev <= key);
+            prev' = key;
+        };
+        pref = loop a {
+            initial .ps = scan.starts;
+            while a < na;
+            ps' = sb(ps, a + 1, gb(ps, a + 1) + gb(ps, a));
+        }.ps;
+        ord = if scan.sorted { [] } else {
+            keys = loop r {
+                initial .ks: [int] = [];
+                while r < nr;
+                a = gb(img.rel_atom, r);
+                ks*.push(
+                    a * ICF_CFG[#csrAtomStride]
+                        + gb(img.rel_off, r) * ICF_CFG[#csrOffStride]
+                        + gb(img.rel_kind, r),
+                );
+            }.ks;
+            argsort(keys)
+        };
+        (ord, pref)
+    }
+}
+
+/// Mixes one integer [v] into a non-negative 61-bit FNV-1a hash accumulator [h].
+local fnv_mix(h: int, v: int) -> int {
+    x = bitXor(h, bitAnd(v, ICF_CFG[#fnvMask61]));
+    bitAnd(x * ICF_CFG[#fnvPrime64] + ICF_CFG[#fnvOffset64], ICF_CFG[#fnvMask61])
+}
+
+/// Normalizes relocation [r]'s target under [canon], mapping self-recursion to `ICF_CFG[#relSelfTgt]`.
+local norm_rel_tgt(img: UnitImage, canon: [int], owner: int, r: int) -> int {
+    ext = gb(img.rel_ext, r);
+    tgt = gb(img.rel_tgt, r);
+    if ext != UI_TGT[#atom] { tgt } else if tgt == owner { ICF_CFG[#relSelfTgt] } else { gb(canon, tgt) }
+}
+
+/// Maps each atom index to its first unwind descriptor index (or `ICF_CFG[#none]` when absent).
+local build_unwind_map(img: UnitImage) -> [int] = loop u {
+    initial .m = fill(img.atom_sect.len, ICF_CFG[#none]);
+    while u < img.unw_atom.len;
+    a = gb(img.unw_atom, u);
+    if a >= 0 && a < m.len && gb(m, a) < 0 {
+        m' = sb(m, a, u);
+    };
+}.m;
+
+/// Computes the deterministic FNV-1a content hash of atom [a] including metadata, unwind, bytes, and relocs.
+local atom_content_hash(
+    img: UnitImage,
+    ord: [int],
+    pref: [int],
+    unw_map: [int],
+    canon: [int],
+    a: int,
+) -> int {
+    sz = gb(img.atom_size, a);
+    st_off = gb(img.atom_start, a);
+    ua = gb(unw_map, a);
+    h_base = ICF_CFG[#fnvSeed32]
+        .fnv_mix(sz)
+        .fnv_mix(gb(img.atom_align, a))
+        .fnv_mix(gb(img.atom_wasm_type, a));
+    h0 = if ua < 0 then h_base.fnv_mix(ICF_CFG[#unwAbsent]) else h_base
+        .fnv_mix(ICF_CFG[#unwPresent])
+        .fnv_mix(gb(img.unw_prolog, ua))
+        .fnv_mix(gb(img.unw_frame, ua))
+        .fnv_mix(gb(img.unw_fp, ua));
+    h1 = loop i {
+        initial .h = h0;
+        while i < sz;
+        h' = fnv_mix(h, gb(img.bytes, st_off + i));
+    }.h;
+    r0 = gb(pref, a);
+    r1 = gb(pref, a + 1);
+    h2 = fnv_mix(h1, r1 - r0);
+    loop i {
+        initial .h = h2;
+        while i < r1 - r0;
+        r = reloc_idx(ord, r0 + i);
+        h' = h
+            .fnv_mix(gb(img.rel_off, r))
+            .fnv_mix(gb(img.rel_kind, r))
+            .fnv_mix(gb(img.rel_ext, r) * ICF_CFG[#relExtStride] + gb(img.rel_add, r))
+            .fnv_mix(norm_rel_tgt(img, canon, a, r));
+    }.h
+}
+
+/// Checks whether atoms [a] and [b] carry identical SEH/compact unwind descriptors.
+local atom_unwind_eq(img: UnitImage, unw_map: [int], a: int, b: int) -> bool {
+    ua = gb(unw_map, a);
+    ub = gb(unw_map, b);
+    if ua < 0 && ub < 0 { true } else if ua < 0 || ub < 0 { false } else {
+        gb(img.unw_prolog, ua) == gb(img.unw_prolog, ub)
+            && gb(img.unw_frame, ua) == gb(img.unw_frame, ub)
+            && gb(img.unw_fp, ua) == gb(img.unw_fp, ub)
+    }
+}
+
+/// Exact byte-for-byte, unwind, metadata, and canonical-relocation equality check between atoms [a] and [b].
+local atoms_identical(
+    img: UnitImage,
+    ord: [int],
+    pref: [int],
+    unw_map: [int],
+    canon: [int],
+    a: int,
+    b: int,
+) -> bool {
+    sz = gb(img.atom_size, a);
+    if sz != gb(img.atom_size, b)
+        || gb(img.atom_align, a) != gb(img.atom_align, b)
+        || gb(img.atom_wasm_type, a) != gb(img.atom_wasm_type, b)
+        || !atom_unwind_eq(img, unw_map, a, b) { false } else {
+        ra0 = gb(pref, a);
+        ra1 = gb(pref, a + 1);
+        rb0 = gb(pref, b);
+        rb1 = gb(pref, b + 1);
+        if ra1 - ra0 != rb1 - rb0 { false } else {
+            sa = gb(img.atom_start, a);
+            sb_off = gb(img.atom_start, b);
+            bytes_ok = loop i {
+                initial .ok = true;
+                while i < sz && ok;
+                ok' = gb(img.bytes, sa + i) == gb(img.bytes, sb_off + i);
+            }.ok;
+            if !bytes_ok { false } else {
+                loop i {
+                    initial .ok = true;
+                    while i < ra1 - ra0 && ok;
+                    ra = reloc_idx(ord, ra0 + i);
+                    rb = reloc_idx(ord, rb0 + i);
+                    ok' = gb(img.rel_off, ra) == gb(img.rel_off, rb)
+                        && gb(img.rel_kind, ra) == gb(img.rel_kind, rb)
+                        && gb(img.rel_ext, ra) == gb(img.rel_ext, rb)
+                        && gb(img.rel_add, ra) == gb(img.rel_add, rb)
+                        && norm_rel_tgt(img, canon, a, ra) == norm_rel_tgt(img, canon, b, rb);
+                }.ok
+            }
+        }
+    }
+}
+
+/// Runs one congruence-partitioning ICF pass, returning `(updated_canon, changed)`.
+local icf_one_pass(img: UnitImage, pinned: [int], ord: [int], pref: [int], unw_map: [int], canon: [int]) -> (
+    [int],
+    bool,
+) {
+    na = img.atom_sect.len;
+    cands = loop a {
+        initial .ids: [int] = [];
+        initial .hs: [int] = [];
+        initial .sorted = true;
+        initial prev = ICF_CFG[#none];
+        while a < na;
+        ok = gb(canon, a) == a
+            && gb(img.atom_sect, a) == UI_SEC[#text]
+            && gb(img.atom_size, a) > 0
+            && gb(pinned, a) == 0;
+        if ok {
+            h = atom_content_hash(img, ord, pref, unw_map, canon, a);
+            ids*.push(a);
+            hs*.push(h);
+            sorted' = sorted && (ids.len == 0 || prev <= h);
+            prev' = h;
+        };
+    };
+    nc = cands.ids.len;
+    if nc <= 1 { (canon, false) } else {
+        hord = if cands.sorted then [] else argsort(cands.hs);
+        st = loop idx {
+            initial .ncan = canon;
+            initial .changed = false;
+            initial reps: [int] = [];
+            initial rlen = 0;
+            initial prev_h = ICF_CFG[#none];
+            while idx < nc;
+            pos = if hord.len == 0 then idx else gb(hord, idx);
+            a = gb(cands.ids, pos);
+            ha = gb(cands.hs, pos);
+            // Stable `argsort` preserves ascending atom ids within each hash bucket; first match is minimal.
+            if idx > 0 && ha == prev_h {
+                hit = loop j {
+                    initial .found = ICF_CFG[#none];
+                    while j < rlen && found < 0;
+                    b = gb(reps, j);
+                    if atoms_identical(img, ord, pref, unw_map, canon, b, a) {
+                        found' = b;
+                    };
+                }.found;
+                rep = if hit >= 0 then hit else a;
+                if rep < gb(ncan, a) {
+                    ncan' = sb(ncan, a, rep);
+                    changed' = true;
+                };
+                if hit < 0 {
+                    reps' = if rlen < reps.len then sb(reps, rlen, a) else reps.push(a);
+                    rlen' = rlen + 1;
+                };
+            } else {
+                reps' = if reps.len > 0 then sb(reps, 0, a) else [a];
+                rlen' = 1;
+            };
+            prev_h' = ha;
+        };
+        if !st.changed { (st.ncan, false) } else {
+            flat = loop i {
+                initial .c = st.ncan;
+                while i < na;
+                r = gb(c, i);
+                rr = gb(c, r);
+                if rr != r {
+                    c' = sb(c, i, rr);
+                };
+            }.c;
+            (flat, true)
+        }
+    }
+}
+
+/// Rewrites relocations, GC roots, entry point, and unwind records of [img] using canonical map [canon].
+local rewrite_image(img: UnitImage, canon: [int]) -> UnitImage {
+    n_rtgt = loop r {
+        initial .out: [int] = [];
+        while r < img.rel_tgt.len;
+        t = gb(img.rel_tgt, r);
+        out*.push(if gb(img.rel_ext, r) == UI_TGT[#atom] && t >= 0 && t < canon.len then gb(canon, t) else t);
+    }.out;
+    n_roots = if img.roots.len == 0 { [] } else {
+        loop i {
+            initial .out: [int] = [];
+            initial seen = fill(img.atom_sect.len, 0);
+            while i < img.roots.len;
+            c = gb(canon, gb(img.roots, i));
+            if c >= 0 && c < img.atom_sect.len && gb(seen, c) == 0 {
+                out*.push(c);
+                seen' = sb(seen, c, 1);
+            };
+        }.out
+    };
+    unw = loop i {
+        initial .ua: [int] = [];
+        initial .up: [int] = [];
+        initial .uf: [int] = [];
+        initial .ufp: [int] = [];
+        while i < img.unw_atom.len;
+        a = gb(img.unw_atom, i);
+        if gb(canon, a) == a {
+            ua*.push(a);
+            up*.push(gb(img.unw_prolog, i));
+            uf*.push(gb(img.unw_frame, i));
+            ufp*.push(gb(img.unw_fp, i));
+        };
+    };
+    img with {
+        roots = n_roots,
+        entry = canon[img.entry] else #outOfBounds -> @sentinel img.entry,
+        rel_tgt = n_rtgt,
+        unw_atom = unw.ua,
+        unw_prolog = unw.up,
+        unw_frame = unw.uf,
+        unw_fp = unw.ufp,
+    }
+}
+
+/// Runs deterministic Safe Identical Code Folding (ICF) on [img], preserving distinct addresses for every
+/// atom in [addr_taken] as well as entry points and address-taken relocation targets.
+ui_safe_icf(img: UnitImage, addr_taken: [int]) -> IcfResult {
+    na = img.atom_sect.len;
+    pinned = compute_pinned(img, addr_taken);
+    (ord, pref) = build_reloc_csr(img);
+    unw_map = build_unwind_map(img);
+    init_canon = loop a {
+        initial .c: [int] = [];
+        while a < na;
+        c*.push(a);
+    }.c;
+    fix = loop iter {
+        initial .c = init_canon;
+        initial .ps = 0;
+        initial done = false;
+        while !done && iter < na + 1;
+        (nc, ch) = icf_one_pass(img, pinned, ord, pref, unw_map, c);
+        c' = nc;
+        ps' = iter + 1;
+        done' = !ch;
+    };
+    stats = loop a {
+        initial .fc = 0;
+        initial .bs = 0;
+        while a < na;
+        if gb(fix.c, a) != a {
+            fc' = fc + 1;
+            bs' = bs + gb(img.atom_size, a);
+        };
+    };
+    IcfResult(
+        image: if stats.fc == 0 then img else rewrite_image(img, fix.c),
+        canon_map: fix.c,
+        folded_count: stats.fc,
+        bytes_saved: stats.bs,
+        passes: fix.ps,
+    )
+}
+
+/// Alias for [ui_safe_icf] matching `MergeFunctions` identical-code-folding terminology (§6.1).
+ui_merge_functions(img: UnitImage, addr_taken: [int]) -> IcfResult = ui_safe_icf(img, addr_taken);
+
+/// Checks exact byte, metadata, unwind, and relocation equivalence between atoms [a] and [b] in [img].
+///
+/// ## Params
+/// - [img]: Relocatable unit image.
+/// - [a]: First atom index.
+/// - [b]: Second atom index.
+ui_atoms_equiv(img: UnitImage, a: int, b: int) -> bool {
+    (ord, pref) = build_reloc_csr(img);
+    unw_map = build_unwind_map(img);
+    canon = loop i {
+        initial .c: [int] = [];
+        while i < img.atom_sect.len;
+        c*.push(i);
+    }.c;
+    atoms_identical(img, ord, pref, unw_map, canon, a, b)
+}

@@ -1,0 +1,381 @@
+//! Per-symbol alpha-normalized export fingerprints and query-set verification for
+//! `CutoffGranularity::PerSymbolQuery` (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-resolve/src/export_hash_symbol.rs
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.hasher.{hasher_new};
+import resolve.deps.arr.{get_int};
+import resolve.deps.ast.{AstArena, ast_decl};
+import resolve.deps.ds.{DiGraph, digraph_add_edge, digraph_build, digraph_builder_new, tarjan_scc};
+import resolve.deps.intern.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+import resolve.export_hash.{collect_unit_hash_context, compute_export_summaries};
+import resolve.export_hash_common.{decl_bound_syms, strip_annots};
+import resolve.export_hash_core.{ExportSummary, RefCollectEnv};
+import resolve.export_hash_local_sort.{sort_digests, sort_export_summaries};
+import resolve.export_hash_refs.{collect_decl_referenced_syms};
+import resolve.model.{Namespace};
+
+/// Module-local named domain, tag, and boundary constants.
+local K = {
+    #tag_sym_absent -> 240,
+    #tag_sym_salted -> 242,
+    #tag_sym_reexport -> 243,
+    #tag_sym_scc_members -> 0xF4,
+    #tag_sym_scc_edges -> 0xF5,
+    #tag_sym_scc_closed -> 0xF6,
+};
+
+/// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export slot.
+///
+/// Mirrors `export_hash_symbol::DefFingerprint`.
+struct DefFingerprint { digest: Digest }
+
+/// Canonical domain-separated sentinel denoting an absent (or `local`-only) export.
+///
+/// Mirrors `DefFingerprint::absent`.
+def_fingerprint_absent() -> DefFingerprint = DefFingerprint(
+    digest: hasher_new(#module).write_tag(K[#tag_sym_absent]).write_str("zed.export.absent.v1").finish,
+);
+
+/// Returns `true` when [fp] equals [def_fingerprint_absent].
+///
+/// Mirrors `DefFingerprint::is_absent`.
+def_fingerprint_is_absent(fp: DefFingerprint) -> bool = digest_eq(fp.digest, def_fingerprint_absent().digest);
+
+/// Maps a `Namespace` variant to its dense shard index (`0`, `1`, or `2`).
+///
+/// Mirrors `export_hash_symbol::ns_index`.
+ns_index(ns: Namespace) -> int = match ns { #nsValue -> 0, #nsType -> 1, #nsUnit -> 2 };
+
+/// Canonical outgoing symbol dependency key queried by a downstream compilation unit.
+///
+/// Mirrors `export_hash_symbol::SymbolQueryKey`.
+struct SymbolQueryKey { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
+
+/// One recorded outgoing query and its observed [DefFingerprint] at resolution time.
+///
+/// Mirrors `export_hash_symbol::SymbolQueryEntry`.
+struct SymbolQueryEntry { key: SymbolQueryKey, fingerprint: DefFingerprint }
+
+/// Per-export alpha-normalized fingerprint table for a single compilation unit.
+///
+/// Mirrors `export_hash_symbol::UnitExportFingerprints`.
+struct UnitExportFingerprints {
+    value_fps: Map(Utf8String, DefFingerprint),
+    type_fps: Map(Utf8String, DefFingerprint),
+    unit_fps: Map(Utf8String, DefFingerprint),
+    absent: DefFingerprint,
+}
+
+/// Creates an empty [UnitExportFingerprints] table.
+unit_export_fingerprints_empty() -> UnitExportFingerprints = UnitExportFingerprints(
+    value_fps: Map(),
+    type_fps: Map(),
+    unit_fps: Map(),
+    absent: def_fingerprint_absent(),
+);
+
+/// Builds a [UnitExportFingerprints] table from canonical `ExportSummary` entries.
+///
+/// Mirrors `UnitExportFingerprints::from_summaries`.
+unit_export_fingerprints_from_summaries(summaries: [ExportSummary]) -> UnitExportFingerprints {
+    absent = def_fingerprint_absent();
+    st = loop i {
+        initial .vmap: Map(Utf8String, DefFingerprint) = Map();
+        initial .tmap: Map(Utf8String, DefFingerprint) = Map();
+        while i < summaries.len;
+        (vmap', tmap') = match summaries[i] {
+            item -> {
+                fp = DefFingerprint(digest: item.digest);
+                if item.kind == "type"
+                    || item.kind == "struct"
+                    || item.kind == "trait"
+                    || item.kind == "enum" {
+                    next_t = tmap.set(item.name, fp);
+                    next_v = if item.kind == "struct" then vmap.set(item.name, fp) else vmap;
+                    (next_v, next_t)
+                } else { (vmap.set(item.name, fp), tmap) }
+            },
+        };
+    };
+    UnitExportFingerprints(value_fps: st.vmap, type_fps: st.tmap, unit_fps: Map(), absent:)
+}
+
+/// Looks up `(name, ns)` in `O(1)`, returning [def_fingerprint_absent] if not exported.
+///
+/// Mirrors `UnitExportFingerprints::fingerprint`.
+unit_export_fingerprint_get(
+    fps: UnitExportFingerprints,
+    name: Utf8String,
+    ns: Namespace,
+) -> DefFingerprint = match ns {
+    #nsValue -> fps.value_fps.get(name) else #notFound -> @sentinel fps.absent,
+    #nsType -> fps.type_fps.get(name) else #notFound -> @sentinel fps.absent,
+    #nsUnit -> fps.unit_fps.get(name) else #notFound -> @sentinel fps.absent,
+};
+
+/// Folds an upstream query-set [salt] into one export fingerprint.
+///
+/// Mirrors `UnitExportFingerprints::with_dependency_salt`.
+salt_def_fingerprint(base: DefFingerprint, salt: Digest) -> DefFingerprint = DefFingerprint(
+    digest: hasher_new(#module)
+        .write_tag(K[#tag_sym_salted])
+        .write_digest(base.digest)
+        .write_digest(salt).finish,
+);
+
+/// Canonical sorted set of outgoing symbol queries recorded by one compilation unit.
+///
+/// Mirrors `export_hash_symbol::UnitSymbolQueries`.
+struct UnitSymbolQueries { entries: [SymbolQueryEntry], digest: Digest }
+
+/// Constructs a [UnitSymbolQueries] table and computes its canonical BLAKE3 digest.
+///
+/// Mirrors `UnitSymbolQueries::from_entries`.
+unit_symbol_queries_from_entries(entries: [SymbolQueryEntry]) -> UnitSymbolQueries {
+    st = loop i {
+        initial .h = hasher_new(#module).write_tag(K[#tag_sym_reexport]);
+        while i < entries.len;
+        h' = match entries[i] {
+            e -> h
+                .write_str(e.key.target_unit)
+                .write_str(e.key.symbol_name)
+                .write_tag(ns_index(e.key.namespace))
+                .write_digest(e.fingerprint.digest),
+        };
+    };
+    UnitSymbolQueries(entries:, digest: if entries.len == 0 then digest_zero() else st.h.finish)
+}
+
+/// Checks whether every recorded query in [queries] matches the current upstream table in `O(|queries|)`
+/// time.
+///
+/// Mirrors `UnitSymbolQueries::all_unchanged`.
+unit_symbol_queries_all_unchanged(
+    queries: UnitSymbolQueries,
+    upstream: Map(Utf8String, UnitExportFingerprints),
+) -> bool {
+    absent = def_fingerprint_absent();
+    st = loop i {
+        initial .ok = true;
+        while i < queries.entries.len && ok;
+        ok' = match queries.entries[i] {
+            e -> {
+                cur = match upstream[e.key.target_unit] {
+                    #notFound -> absent,
+                    fps -> unit_export_fingerprint_get(fps, e.key.symbol_name, e.key.namespace),
+                };
+                digest_eq(cur.digest, e.fingerprint.digest)
+            },
+        };
+    };
+    st.ok
+}
+
+/// Builds the same-unit reference graph over top-level bound symbols: `u -> v` when a declaration of `u`
+/// references `v` unshadowed or `u` is a receiver type exposing method `v` (`O(V + E)`).
+local unit_ref_graph(arena: AstArena, top_decls: [int], interner: StringInterner) -> (
+    Map(int, int),
+    [SymId],
+    DiGraph,
+) {
+    (unit_aliases, top_non_local) = collect_unit_hash_context(arena, top_decls);
+    nodes = loop i {
+        initial .m: Map(int, int) = Map();
+        initial .ns: [SymId] = [];
+        initial .decl_items: [(int, [int])] = [];
+        initial .meth_edges: [(SymId, int)] = [];
+        while i < top_decls.len;
+        raw = get_int(top_decls, i, -1);
+        inner = strip_annots(arena, raw);
+        bound = decl_bound_syms(arena, inner);
+        recv_opt: SymId | #none = match ast_decl(arena, inner) { #declMethod(dm) -> dm.receiver, _ -> #none };
+        sub = loop j {
+            initial .mm = m;
+            initial .nns = ns;
+            initial .us: [int] = [];
+            initial .me = meth_edges;
+            while j < bound.len;
+            pair = bound[j];
+            sym = pair[0];
+            (u, mm', nns') = match mm.get(sym.raw) {
+                #notFound -> (nns.len, mm.set(sym.raw, nns.len), nns.push(sym)),
+                existing -> (existing, mm, nns),
+            };
+            us' = us.push(u);
+            me' = match recv_opt { #none -> me, recv -> me.push((recv, u)) };
+        };
+        m' = sub.mm;
+        ns' = sub.nns;
+        decl_items' = decl_items.push((raw, sub.us));
+        meth_edges' = sub.me;
+    };
+    utf8_sym = match interner_get(interner, "Utf8String") { #none -> -1, s -> s.raw };
+    env = RefCollectEnv(unit_aliases:, top_non_local:, local_syms: nodes.m, utf8_string_sym: utf8_sym);
+    b_refs = loop i {
+        initial .b = digraph_builder_new(nodes.ns.len);
+        while i < nodes.decl_items.len;
+        (raw, us) = nodes.decl_items[i];
+        refs = collect_decl_referenced_syms(arena, raw, env);
+        b' = loop j {
+            initial .bb = b;
+            while j < us.len;
+            u = us[j];
+            bb' = loop k {
+                initial .bk = bb;
+                while k < refs.len;
+                r = refs[k];
+                bk' = match nodes.m.get(r.raw) {
+                    #notFound -> bk,
+                    v -> if v != u then digraph_add_edge(bk, u, v) else bk,
+                };
+            }.bk;
+        }.bb;
+    }.b;
+    b_fin = loop i {
+        initial .b = b_refs;
+        while i < nodes.meth_edges.len;
+        (recv, m) = nodes.meth_edges[i];
+        b' = match nodes.m.get(recv.raw) {
+            #notFound -> b,
+            r -> if r != m then digraph_add_edge(b, r, m) else b,
+        };
+    }.b;
+    (nodes.m, nodes.ns, digraph_build(b_fin))
+}
+
+/// Computes the canonical digest for one reference-graph SCC [ci] from its members and already-hashed
+/// successor component digests [cds].
+local hash_scc_component(
+    ci: int,
+    comp: [int],
+    names: [SymId],
+    own: Map(Utf8String, [ExportSummary]),
+    offsets: [int],
+    targets: [int],
+    component_of: [int],
+    cds: [Digest],
+    interner: StringInterner,
+) -> Digest {
+    empty_es: [ExportSummary] = [];
+    // Collect member summaries and cross-SCC dependency digests for this component.
+    acc = loop ui {
+        initial .mems: [ExportSummary] = [];
+        initial .succs: [Digest] = [];
+        while ui < comp.len;
+        u = get_int(comp, ui, -1);
+        sym_u = names[u] else #outOfBounds -> @sentinel SymId(raw: -1);
+        nm = interner_resolve_or_empty(interner, sym_u);
+        parts = own.get(nm) else #notFound -> @sentinel empty_es;
+        mems' = loop pi {
+            initial .ms = mems;
+            while pi < parts.len;
+            ms' = match parts[pi] { it -> ms.push(it) };
+        }.ms;
+        lo = get_int(offsets, u, 0);
+        hi = get_int(offsets, u + 1, lo);
+        succs' = loop ei {
+            initial .ss = succs;
+            while lo + ei < hi;
+            v = get_int(targets, lo + ei, -1);
+            cv = get_int(component_of, v, -1);
+            ss' = if cv != ci { match cds[cv] { #outOfBounds -> ss, d -> ss.push(d) } } else { ss };
+        }.ss;
+    };
+    sorted_mems = sort_export_summaries(acc.mems);
+    sorted_succs = sort_digests(acc.succs);
+    h_mem = loop mi {
+        initial .h = hasher_new(#module).write_tag(K[#tag_sym_scc_members]).write_u64(sorted_mems.len);
+        while mi < sorted_mems.len;
+        h' = match sorted_mems[mi] { it -> h.write_str(it.name).write_str(it.kind).write_digest(it.digest) };
+    }.h;
+    uniq_succs = loop si {
+        initial .acc: [Digest] = [];
+        while si < sorted_succs.len;
+        d = sorted_succs[si];
+        dup = si > 0 && digest_eq(d, sorted_succs[si - 1]);
+        acc' = if dup then acc else acc.push(d);
+    }.acc;
+    h_fin = loop si {
+        initial .h = h_mem.write_tag(K[#tag_sym_scc_edges]).write_u64(uniq_succs.len);
+        while si < uniq_succs.len;
+        d = uniq_succs[si];
+        h' = h.write_digest(d);
+    }.h;
+    h_fin.finish
+}
+
+/// Computes per-export digests closed over same-unit transitive references (`O((V + E) log V)`).
+///
+/// Mirrors `export_hash_symbol::compute_closed_export_summaries` (`0xF4` / `0xF5` / `0xF6`).
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// Reference-closed ``ExportSummary`` array.
+compute_closed_export_summaries(
+    arena: AstArena,
+    top_decls: [int],
+    interner: StringInterner,
+) -> [ExportSummary] {
+    summaries = compute_export_summaries(arena, top_decls, interner);
+    (node_of, names, graph) = unit_ref_graph(arena, top_decls, interner);
+    scc = tarjan_scc(graph);
+    empty_es: [ExportSummary] = [];
+    own = loop i {
+        initial .m: Map(Utf8String, [ExportSummary]) = Map();
+        while i < summaries.len;
+        m' = match summaries[i] {
+            item -> {
+                cur = m.get(item.name) else #notFound -> @sentinel empty_es;
+                m0 = m.set(item.name, empty_es);
+                m0.set(item.name, cur.push(item))
+            },
+        };
+    }.m;
+    comp_digests = loop ci {
+        initial .cds: [Digest] = [];
+        while ci < scc.components.len;
+        comp: [int] = scc.components[ci];
+        cds' = cds.push(
+            hash_scc_component(
+                ci,
+                comp,
+                names,
+                own,
+                graph.offsets,
+                graph.targets,
+                scc.component_of,
+                cds,
+                interner,
+            ),
+        );
+    }.cds;
+    loop i {
+        initial .out: [ExportSummary] = [];
+        while i < summaries.len;
+        out' = match summaries[i] {
+            item -> {
+                closed_d = match interner_get(interner, item.name) {
+                    #none -> item.digest,
+                    sym -> match node_of.get(sym.raw) {
+                        #notFound -> item.digest,
+                        u -> {
+                            c = get_int(scc.component_of, u, -1);
+                            cl = comp_digests[c] else #outOfBounds -> @sentinel digest_zero();
+                            hasher_new(#module)
+                                .write_tag(K[#tag_sym_scc_closed])
+                                .write_digest(item.digest)
+                                .write_digest(cl).finish
+                        },
+                    },
+                };
+                out.push(item with { digest = closed_d })
+            },
+        };
+    }.out
+}

@@ -1,0 +1,399 @@
+//! Real `stage` (`mix` + `tree_shake`) -> `opt` (full middle-end + Perceus reuse + polyvariant RC elision +
+//! constant folding) -> `verify` (tiny-TCB certificate replay) orchestrator backing `zedc_full.full_pipeline`
+//! (`PortCaps = []`).
+
+import driver.middle_end.egraph_pass.{EGraphCertEntry};
+import driver.middle_end.guard.{MiddleEndLevel, MiddleEndReport, plan_and_verify_opt_rc};
+import driver.middle_end.runner.{run_middle_end_and_ddg};
+import driver.s2_core.types.{driver_error_display};
+import intern.interner.{StringInterner};
+import opt.lib.{FoldConstantsOut, fold_constants};
+import opt.rc_specialize.facade.{facade_config_release, facade_specialize_rc_ownership};
+import opt.reuse.{optimize_reuse};
+import opt.reuse_types.{ReuseOptResult, reuse_opt_config_release};
+import stage.bta.types.{bta_seeds_default};
+import stage.memo.{mix_cache_default};
+import stage.mix.{mix_module};
+import stage.mix.types.{mix_config_default};
+import stage.tree_shake.{shake_residual_module_default};
+import verify.egraph_verify.policy.{verify_policy_strict_default};
+import verify.egraph_verify.replay.{verify_egraph_cert};
+import verify.grade.{Grade, HashChainStep, verify_hash_chain};
+import verify.rc_spec_check.{RcSpecCert, verify_rc_spec_cert_commitments};
+import verify.reuse_check.{verify_reuse_opt_cert};
+import verify.trace_order.{verify_trace_order_cert};
+import verify.trace_order_types.{TraceOrderCert};
+import zir.hash.{alpha_hash_module};
+import zir.ir.{ZirModule};
+import zir.rc_model.{ModuleRcPlan, module_rc_plan_empty};
+import zir.rc_plan.{ZirGraph, ZirNode, ZirRegion};
+
+/// Constant sample operands for algebraic `opt.lib.fold_constants` + `verify.grade.verify_hash_chain` audit.
+local FOLD_PROBE = { #lhs -> 19, #rhs -> 23 };
+
+/// Stage count constants for sequential fail-closed pipeline loops.
+local STAGE_K = { #perceusSteps -> 3, #optVerifySteps -> 6 };
+
+/// Telemetry collected across `stage` (PE/`mix` + tree-shake), `opt` (middle-end + Perceus RC elision), and
+/// `verify` (independent tiny-TCB certificate checks).
+struct OptVerifyTelemetry {
+    pe_nodes_before: int,
+    pe_nodes_after: int,
+    shaken_funcs_removed: int,
+    shaken_funcs_after: int,
+    me_nodes_after: int,
+    me_law_rewrites: int,
+    me_egraph_certs: int,
+    perceus_reuse_tokens: int,
+    perceus_rc_elided_clones: int,
+    perceus_rc_elisions_gained: int,
+    tcb_certs_verified: int,
+    strategy_digest_hex: Utf8String,
+    final_zir_digest_hex: Utf8String,
+}
+
+/// Phase accumulator advancing state across the 6 `stage` -> `opt` -> `verify` pipeline steps.
+struct OptVerifyCtx {
+    mod_cur: ZirModule,
+    it: StringInterner,
+    rc_fin: ModuleRcPlan,
+    fold_probe: ZirGraph,
+    pe_nodes_before: int,
+    pe_nodes_after: int,
+    shaken_removed: int,
+    shaken_after: int,
+    me_rewrites: int,
+    me_egraph_certs: int,
+    strat_hex: Utf8String,
+    egraph_certs: [EGraphCertEntry],
+    trace_cert: #none | #some(TraceOrderCert),
+    reuse_toks: int,
+    rc_clones: int,
+    rc_elided: int,
+    certs_ok: int,
+}
+
+/// Phase accumulator advancing state across post-reuse Perceus audit and RC specialization.
+struct PerceusPostCtx {
+    mod_cur: ZirModule,
+    rc_fin: ModuleRcPlan,
+    cert: RcSpecCert,
+    rc_clones: int,
+    rc_elided: int,
+}
+
+/// Builds the canonical 3-node integer folding verification graph (`19 + 23`).
+default_fold_probe_graph() -> ZirGraph = ZirGraph(
+    regions: [
+        ZirRegion(
+            nodes: [
+                ZirNode(op: #constI64(FOLD_PROBE[#lhs]), inputs: []),
+                ZirNode(op: #constI64(FOLD_PROBE[#rhs]), inputs: []),
+                ZirNode(op: #addI64, inputs: [0, 1]),
+            ],
+            result: #some(2),
+        ),
+    ],
+);
+
+/// Initializes a fresh [OptVerifyCtx] for [elab_mod] and [it0].
+opt_verify_ctx_new(elab_mod: ZirModule, it0: StringInterner) -> OptVerifyCtx = OptVerifyCtx(
+    mod_cur: elab_mod,
+    it: it0,
+    rc_fin: module_rc_plan_empty(),
+    fold_probe: default_fold_probe_graph(),
+    pe_nodes_before: elab_mod.nodes.len,
+    pe_nodes_after: 0,
+    shaken_removed: 0,
+    shaken_after: 0,
+    me_rewrites: 0,
+    me_egraph_certs: 0,
+    strat_hex: "",
+    egraph_certs: [],
+    trace_cert: #none,
+    reuse_toks: 0,
+    rc_clones: 0,
+    rc_elided: 0,
+    certs_ok: 0,
+);
+
+/// Independently verifies [steps] form a valid tiny-TCB hash chain from [before] to [after].
+verify_fold_chain(before: ZirGraph, after: ZirGraph, steps: [HashChainStep]) -> #ok(int) | #err(Utf8String) {
+    match verify_hash_chain(before, after, steps) {
+        #hcErr(_) -> #err("verify.grade hash-chain certificate rejected"),
+        #hcOk(_) -> #ok(1),
+    }
+}
+
+/// Runs algebraic `opt.lib.fold_constants` on [g0] and independently verifies its emitted
+/// `RewriteCertificate` via tiny-TCB `verify.grade.verify_hash_chain`.
+verify_fold_graph_cert(g0: ZirGraph) -> #ok(int) | #err(Utf8String) {
+    match fold_constants(g0) {
+        FoldConstantsOut(graph:, cert:) -> {
+            steps = loop i {
+                initial .acc: [HashChainStep] = [];
+                while i < cert.steps.len;
+                s = cert.steps[i];
+                acc*.push(HashChainStep(from: s.before, to: s.after));
+            }.acc;
+            verify_fold_chain(g0, graph, steps)
+        },
+        _ -> #err("opt.fold_constants rejected invalid ZIR graph"),
+    }
+}
+
+/// Independently replays all middle-end e-graph certificates and DDG `TraceOrderCert` via tiny-TCB `verify`.
+verify_me_certs(
+    ddg_mod: ZirModule,
+    egraph_certs: [EGraphCertEntry],
+    trace_cert: #none | #some(TraceOrderCert),
+    it: StringInterner,
+) -> #ok(int) | #err(Utf8String) {
+    pol = verify_policy_strict_default();
+    eg_res = loop i {
+        initial .cnt = 0;
+        initial .err = "";
+        while i < egraph_certs.len && err == "";
+        match verify_egraph_cert(egraph_certs[i].cert, pol) {
+            #err(_) -> {
+                err' = "verify.egraph_verify rejected middle-end EGraphCert";
+            },
+            #ok(_) -> {
+                cnt' = cnt + 1;
+            },
+        };
+    };
+    if eg_res.err != "" { #err(eg_res.err) } else {
+        match trace_cert {
+            #none -> #ok(eg_res.cnt),
+            #some(tc) -> match verify_trace_order_cert(ddg_mod, tc, it) {
+                #err(_) -> #err("verify.trace_order rejected DDG TraceOrderCert"),
+                #ok(_) -> #ok(eg_res.cnt + 1),
+            },
+        }
+    }
+}
+
+/// Verifies that proof grade [g] reached `#proved`, passing [p] through fail-closed.
+require_proved_ctx(g: Grade, p: PerceusPostCtx) -> #ok(PerceusPostCtx) | #err(Utf8String) = if g is #proved {
+    #ok(p)
+} else { #err("verify.reuse_check did not reach #proved grade") };
+
+/// Plans Perceus RC operations on [after], applies alias facts, and verifies RC balance fail-closed.
+plan_and_check_post_rc(after: ZirModule) -> #ok(ModuleRcPlan) | #err(Utf8String) {
+    match plan_and_verify_opt_rc(after) {
+        #err(_) -> #err("post-opt Perceus RC planning or balance verification failed"),
+        #ok((_, rc_fin)) -> #ok(rc_fin),
+    }
+}
+
+/// Independently verifies [cert] against `(before, after)` via tiny-TCB `verify.rc_spec_check` and checks
+/// post-opt Perceus RC planning and balance.
+verify_rc_spec_and_balance(before: ZirModule, after: ZirModule, it: StringInterner, cert: RcSpecCert) -> #ok(
+    ModuleRcPlan,
+)
+    | #err(Utf8String) {
+    match verify_rc_spec_cert_commitments(before, after, it, cert, []) {
+        #err(_) -> #err("verify.rc_spec_check rejected RcSpecCert"),
+        #ok -> plan_and_check_post_rc(after),
+    }
+}
+
+/// Extracts `(law_rewrites + fusions, strategy_digest_hex)` from optional middle-end report [me].
+extract_me_summary(me: #none | #some(MiddleEndReport), fallback_hex: Utf8String) -> (int, Utf8String) {
+    match me {
+        #none -> (0, fallback_hex),
+        #some(rep) -> (rep.law_rewrites + rep.fusions, rep.strategy_digest.to_hex),
+    }
+}
+
+/// Computes the alpha-invariant ZIR hex digest for [m], falling back to zeros if hashing fails.
+alpha_digest_hex(m: ZirModule, it: StringInterner) -> Utf8String {
+    match alpha_hash_module(m, it) { #err(_) -> "0000000000000000", d -> d.to_hex }
+}
+
+/// Executes one numbered phase (`0..=2`) of post-reuse Perceus audit, RC specialization, and balance check.
+step_perceus_post(
+    me_mod: ZirModule,
+    r: ReuseOptResult,
+    it: StringInterner,
+    p: PerceusPostCtx,
+    step: int,
+) -> #ok(PerceusPostCtx) | #err(Utf8String) {
+    if step == 0 {
+        match verify_reuse_opt_cert(me_mod, r.module, r.rc_plan, r.plan, r.cert, it) {
+            #err(_) -> #err("verify.reuse_check rejected ReuseOptCert"),
+            #ok(audit) -> require_proved_ctx(audit.grade, p),
+        }
+    } else if step == 1 {
+        match facade_specialize_rc_ownership(p.mod_cur, it, facade_config_release()) {
+            #err(_) -> #err("opt.rc_specialize failed on residual ZIR"),
+            #ok(rc_res) -> #ok(
+                p with {
+                    mod_cur = rc_res.module,
+                    cert = rc_res.cert,
+                    rc_clones = rc_res.stats.functions_specialized,
+                    rc_elided = rc_res.stats.elisions_gained,
+                },
+            ),
+        }
+    } else {
+        match verify_rc_spec_and_balance(r.module, p.mod_cur, it, p.cert) {
+            #err(m) -> #err(m),
+            #ok(rc_fin) -> #ok(p with { rc_fin = rc_fin }),
+        }
+    }
+}
+
+/// Executes post-reuse verification, RC ownership specialization, and RC commitment/balance audit.
+finish_perceus_after_reuse(me_mod: ZirModule, r: ReuseOptResult, it: StringInterner) -> #ok(
+    (ZirModule, ModuleRcPlan, int, int, int, int),
+)
+    | #err(Utf8String) {
+    init_cert = RcSpecCert(
+        before_digest: r.cert.before_digest,
+        after_digest: r.cert.after_digest,
+        clones: [],
+        cert_digest: r.cert.cert_digest,
+    );
+    p0 = PerceusPostCtx(mod_cur: r.module, rc_fin: r.rc_plan, cert: init_cert, rc_clones: 0, rc_elided: 0);
+    st = loop step {
+        initial .p = p0;
+        initial .err = "";
+        while step < STAGE_K[#perceusSteps] && err == "";
+        match step_perceus_post(me_mod, r, it, p, step) {
+            #err(m) -> {
+                err' = m;
+            },
+            #ok(nxt) -> {
+                p' = nxt;
+            },
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        #ok((st.p.mod_cur, st.p.rc_fin, r.stats.total_reuses, st.p.rc_clones, st.p.rc_elided, 2))
+    }
+}
+
+/// Runs Perceus reuse optimization (`opt.reuse`), polyvariant Perceus RC specialization/elision
+/// (`opt.rc_specialize`), and independent tiny-TCB certificate verification (`verify.reuse_check`,
+/// `verify.rc_spec_check`, `zir.rc_verify`).
+run_perceus_opt_and_verify(me_mod: ZirModule, it: StringInterner) -> #ok(
+    (ZirModule, ModuleRcPlan, int, int, int, int),
+)
+    | #err(Utf8String) {
+    match optimize_reuse(me_mod, it, reuse_opt_config_release()) {
+        ReuseOptResult(module:, plan:, rc_plan:, stats:, cert:) -> finish_perceus_after_reuse(
+            me_mod,
+            ReuseOptResult(module:, plan:, rc_plan:, stats:, cert:),
+            it,
+        ),
+        _ -> #err("opt.reuse failed on residual ZIR"),
+    }
+}
+
+/// Executes one numbered phase (`0..=5`) of the `stage` -> `opt` -> `verify` pipeline on [ctx].
+step_opt_verify(ctx: OptVerifyCtx, step: int, me_level: MiddleEndLevel) -> #ok(OptVerifyCtx)
+    | #err(Utf8String) {
+    if step == 0 {
+        seeds = bta_seeds_default();
+        cfg = mix_config_default();
+        (it1, _, mix_res) = mix_module(ctx.mod_cur, seeds, ctx.it, cfg, mix_cache_default());
+        match mix_res {
+            #err(_) -> #err("stage.mix partial evaluation failed"),
+            #ok(mix_out) -> {
+                m = mix_out.residual.residual_module;
+                #ok(ctx with { mod_cur = m, it = it1, pe_nodes_after = m.nodes.len })
+            },
+        }
+    } else if step == 1 {
+        match shake_residual_module_default(ctx.mod_cur) {
+            #err(_) -> #err("stage.tree_shake failed on residual ZIR"),
+            #ok((sm, _, ts)) -> #ok(
+                ctx with { mod_cur = sm, shaken_removed = ts.funcs_removed, shaken_after = ts.funcs_after },
+            ),
+        }
+    } else if step == 2 {
+        match run_middle_end_and_ddg(ctx.mod_cur, false, [], ctx.it, me_level) {
+            #err(de) -> #err("driver.middle_end failed: " ++ driver_error_display(de)),
+            #ok(ddg) -> {
+                (rew, sh) = extract_me_summary(ddg.middle_end, "");
+                #ok(
+                    ctx with {
+                        mod_cur = ddg.module,
+                        me_rewrites = rew,
+                        me_egraph_certs = ddg.egraph_certs.len,
+                        strat_hex = sh,
+                        egraph_certs = ddg.egraph_certs,
+                        trace_cert = ddg.trace_order_cert,
+                    },
+                )
+            },
+        }
+    } else if step == 3 {
+        match verify_me_certs(ctx.mod_cur, ctx.egraph_certs, ctx.trace_cert, ctx.it) {
+            #err(m) -> #err(m),
+            #ok(n) -> #ok(ctx with { certs_ok = ctx.certs_ok + n }),
+        }
+    } else if step == 4 {
+        match verify_fold_graph_cert(ctx.fold_probe) {
+            #err(m) -> #err(m),
+            #ok(n) -> #ok(ctx with { certs_ok = ctx.certs_ok + n }),
+        }
+    } else {
+        match run_perceus_opt_and_verify(ctx.mod_cur, ctx.it) {
+            #err(m) -> #err(m),
+            #ok((opt_m, rc_f, r_toks, r_clones, r_elid, p_certs)) -> #ok(
+                ctx with {
+                    mod_cur = opt_m,
+                    rc_fin = rc_f,
+                    reuse_toks = r_toks,
+                    rc_clones = r_clones,
+                    rc_elided = r_elid,
+                    certs_ok = ctx.certs_ok + p_certs,
+                },
+            ),
+        }
+    }
+}
+
+/// Executes the full pure-Zed `stage` (PE/`mix` + `tree_shake`) -> `opt` (middle-end + Perceus RC elision) ->
+/// `verify` (tiny-TCB certificate checks) pipeline on elaborated [elab_mod].
+run_stage_opt_verify(elab_mod: ZirModule, it0: StringInterner, me_level: MiddleEndLevel) -> #ok(
+    (ZirModule, ModuleRcPlan, StringInterner, OptVerifyTelemetry),
+)
+    | #err(Utf8String) {
+    c0 = opt_verify_ctx_new(elab_mod, it0);
+    st = loop step {
+        initial .ctx = c0;
+        initial .err = "";
+        while step < STAGE_K[#optVerifySteps] && err == "";
+        match step_opt_verify(ctx, step, me_level) {
+            #err(m) -> {
+                err' = m;
+            },
+            #ok(nxt) -> {
+                ctx' = nxt;
+            },
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        fin_hex = alpha_digest_hex(st.ctx.mod_cur, st.ctx.it);
+        tel = OptVerifyTelemetry(
+            pe_nodes_before: st.ctx.pe_nodes_before,
+            pe_nodes_after: st.ctx.pe_nodes_after,
+            shaken_funcs_removed: st.ctx.shaken_removed,
+            shaken_funcs_after: st.ctx.shaken_after,
+            me_nodes_after: st.ctx.mod_cur.nodes.len,
+            me_law_rewrites: st.ctx.me_rewrites,
+            me_egraph_certs: st.ctx.me_egraph_certs,
+            perceus_reuse_tokens: st.ctx.reuse_toks,
+            perceus_rc_elided_clones: st.ctx.rc_clones,
+            perceus_rc_elisions_gained: st.ctx.rc_elided,
+            tcb_certs_verified: st.ctx.certs_ok,
+            strategy_digest_hex: st.ctx.strat_hex,
+            final_zir_digest_hex: fin_hex,
+        );
+        #ok((st.ctx.mod_cur, st.ctx.rc_fin, st.ctx.it, tel))
+    }
+}

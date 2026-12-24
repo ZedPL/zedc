@@ -1,0 +1,244 @@
+//! Core data types and shared traversal/neutralization helpers for UMP-8 Law M6 codec fusion
+//! (`zed/selfhost/opt/codec_fuse/types.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/{cert.rs,graph.rs,scan.rs} (shared plans & tree scans).
+
+import intern.interner.{SymId};
+import opt.cross_fn_fuse_ir.ir_util.{
+    append_value_pool,
+    collect_child_regions,
+    collect_subtree_regions,
+    get_node_at,
+    get_region_at,
+    get_value_at,
+    node_ins,
+    node_outs,
+};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ids.{ConstId, FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp, id_span_empty, id_span_new};
+
+/// Sentinel index for absent node, region, value, or slot entries.
+NO_IDX = -1;
+
+/// Maximum elements unrolled from one multi-element `BytesMake`, `ArrayMake`, or constant emit.
+MAX_BATCH_EMIT = 16;
+
+/// Intermediate carrier kinds supported by push-automaton codec fusion.
+type CodecCarrier = #bytes | #array | #str;
+
+/// Semantic role of a recognized codec pipeline stage.
+type StageRole = #producer1ToN | #consumerNTo1 | #transform1To1 | #terminalSink;
+
+/// Fail-closed reason a candidate codec stage pair was rejected.
+type CodecRejectReason = #cryptosafeBarrier
+    | #escapingIntermediate
+    | #impureOrFuelBarrier
+    | #errorOrderMismatch;
+
+/// Recognized append-only emission targeting a tracked intermediate buffer.
+type EmitSpec = #singleVal(ValueId) | #multiVals(NodeId, [ValueId]) | #constBytes([int]);
+
+/// Recognized upstream producer stage emitting elements into a non-escaping buffer.
+struct ProducerPlan {
+    outer_node: NodeId,
+    guard_false_branch: #none | #some(RegionId),
+    guard_true_branch: #none | #some(RegionId),
+    theta_node: NodeId,
+    theta_body: RegionId,
+    buf_slot: int,
+    gamma_buf_in_idx: #none | #some(int),
+    outer_buf_out_idx: int,
+    buf_val: ValueId,
+    init_buf_node: NodeId,
+    carrier: CodecCarrier,
+    emit_sites: int,
+    role: StageRole,
+    fail_atoms: [SymId],
+}
+
+/// Recognized downstream consumer stage reading sequentially from `buf_val`.
+struct ConsumerPlan {
+    outer_node: NodeId,
+    guard_cond_node: #none | #some(NodeId),
+    cons_t_br: RegionId,
+    len_node: NodeId,
+    inner_len_node: #none | #some(NodeId),
+    theta_body: RegionId,
+    state_slots: [int],
+    state_inits: [ValueId],
+    elem_get_node: NodeId,
+    elem_val: ValueId,
+    next_idx_node: NodeId,
+    keep_idx_state: bool,
+    bound_cmp_node: NodeId,
+    early_stop_pred: #none | #some(ValueId),
+    cont_and_node: #none | #some(NodeId),
+    outer_out_to_state: [#none | #some(int)],
+    role: StageRole,
+    fail_atoms: [SymId],
+}
+
+/// Discovered fusible stage pair plus fail-closed rejection diagnostics for one region.
+struct StageGraph { next_pair: #none | #some((ProducerPlan, ConsumerPlan)), rejections: [CodecRejectReason] }
+
+/// Summary metadata emitted for one fused codec stage pair.
+struct CodecStageSummary {
+    func: FuncId,
+    producer_role: StageRole,
+    consumer_role: StageRole,
+    carrier: CodecCarrier,
+    emit_sites_rewritten: int,
+    carried_state_slots: int,
+    has_early_stop: bool,
+}
+
+/// Returns `true` when [a] and [b] represent the same [CodecCarrier].
+same_carrier(a: CodecCarrier, b: CodecCarrier) -> bool = match a {
+    #bytes -> match b { #bytes -> true, _ -> false },
+    #array -> match b { #array -> true, _ -> false },
+    #str -> match b { #str -> true, _ -> false },
+};
+
+/// Returns the defining `NodeId` of [val], or `NO_IDX` when [val] is a region parameter.
+origin_node_id(m: ZirModule, val: ValueId) -> NodeId {
+    if val < 0 || val >= m.values.len { NO_IDX } else {
+        match get_value_at(m, val).origin { #nodeOutput(nid, _) -> nid, #regionParam(_, _) -> NO_IDX }
+    }
+}
+
+/// Recognizes an empty intermediate buffer initializer (`BytesMake()`, `ArrayMake()`, `""`, or empty
+/// `ConstVal::Bytes`), returning `#some((init_node, carrier))`.
+empty_buffer_init(m: ZirModule, val: ValueId) -> #none | #some((NodeId, CodecCarrier)) {
+    nid = origin_node_id(m, val);
+    if nid == NO_IDX || nid >= m.nodes.len { #none } else {
+        ins = node_ins(m, nid);
+        match get_node_at(m, nid).kind {
+            #prim(#bytesMake) -> if ins.len == 0 then #some((nid, #bytes)) else #none,
+            #prim(#arrayMake) -> if ins.len == 0 then #some((nid, #array)) else #none,
+            #constVal(cid) -> match zir_const_val(m, cid) {
+                #some(#str(s)) -> if s == "" then #some((nid, #str)) else #none,
+                #some(#bytes(bs)) -> if bs.len == 0 then #some((nid, #bytes)) else #none,
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Returns `true` when [val] is defined by integer constant `0`.
+is_const_zero(m: ZirModule, val: ValueId) -> bool {
+    nid = origin_node_id(m, val);
+    if nid == NO_IDX || nid >= m.nodes.len { false } else {
+        match get_node_at(m, nid).kind {
+            #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(k)) -> k == 0, _ -> false },
+            _ -> false,
+        }
+    }
+}
+
+/// Returns `true` when [nid] or any nested child region under [nid] references [target_val].
+node_tree_uses_val(m: ZirModule, nid: NodeId, target_val: ValueId) -> bool {
+    if nid < 0 || nid >= m.nodes.len { false } else if contains_int(node_ins(m, nid), target_val) {
+        true
+    } else {
+        kids = collect_child_regions(m, get_node_at(m, nid).kind);
+        loop k {
+            initial .hit = false;
+            while k < kids.len && !hit;
+            hit' = region_tree_uses_val(m, get_int(kids, k, NO_IDX), target_val);
+        }.hit
+    }
+}
+
+/// Returns `true` when any node input or region result in [root]'s subtree uses [target_val].
+region_tree_uses_val(m: ZirModule, root: RegionId, target_val: ValueId) -> bool {
+    regs = collect_subtree_regions(m, root);
+    loop r_i {
+        initial .hit = false;
+        while r_i < regs.len && !hit;
+        reg = get_region_at(m, get_int(regs, r_i, NO_IDX));
+        hit_res = contains_int(reg.results, target_val);
+        hit' = if hit_res { true } else {
+            loop n_i {
+                initial .nh = false;
+                while n_i < reg.nodes.len && !nh;
+                nh' = contains_int(node_ins(m, get_int(reg.nodes, n_i, NO_IDX)), target_val);
+            }.nh
+        };
+    }.hit
+}
+
+/// Returns `true` when any node or region result in [root]'s subtree uses any value in [vals].
+region_tree_uses_any(m: ZirModule, root: RegionId, vals: int ->? bool) -> bool {
+    regs = collect_subtree_regions(m, root);
+    loop r_i {
+        initial .hit = false;
+        while r_i < regs.len && !hit;
+        reg = get_region_at(m, get_int(regs, r_i, NO_IDX));
+        hit_res = loop j {
+            initial .hr = false;
+            while j < reg.results.len && !hr;
+            hr' = vals.get(get_int(reg.results, j, NO_IDX)) else #notFound -> @sentinel false;
+        }.hr;
+        hit' = if hit_res { true } else {
+            loop n_i {
+                initial .nh = false;
+                while n_i < reg.nodes.len && !nh;
+                ins = node_ins(m, get_int(reg.nodes, n_i, NO_IDX));
+                nh' = loop k {
+                    initial .ih = false;
+                    while k < ins.len && !ih;
+                    ih' = vals.get(get_int(ins, k, NO_IDX)) else #notFound -> @sentinel false;
+                }.ih;
+            }.nh
+        };
+    }.hit
+}
+
+/// Returns `true` when [root]'s region subtree contains `#portCall` or `#apply`.
+region_tree_has_impure_or_call(m: ZirModule, root: RegionId) -> bool {
+    regs = collect_subtree_regions(m, root);
+    loop r_i {
+        initial .impure = false;
+        while r_i < regs.len && !impure;
+        reg = get_region_at(m, get_int(regs, r_i, NO_IDX));
+        impure' = loop n_i {
+            initial .ni = false;
+            while n_i < reg.nodes.len && !ni;
+            nd = get_node_at(m, get_int(reg.nodes, n_i, NO_IDX));
+            ni' = match nd.kind { #portCall(_, _) -> true, #apply(_) -> true, _ -> false };
+        }.ni;
+    }.impure
+}
+
+/// Appends [rids] to `m.region_pool` and returns the corresponding `IdSpan`.
+push_region_pool(m: ZirModule, rids: [RegionId]) -> (ZirModule, IdSpan) {
+    start = m.region_pool.len;
+    rp = loop i {
+        initial .p = m.region_pool;
+        while i < rids.len;
+        p*.push(get_int(rids, i, NO_IDX));
+    }.p;
+    (m with { region_pool = rp }, id_span_new(start, rids.len))
+}
+
+/// Replaces a 1-output node [nid] in-place with `#constVal(cid)` and updates its output type.
+neutralize_1out_node(m: ZirModule, nid: NodeId, cid: ConstId, ty: ZirType) -> ZirModule {
+    if nid < 0 || nid >= m.nodes.len { m } else {
+        nd = m.nodes[nid] with { kind = #constVal(cid), inputs = id_span_empty() };
+        m1 = m with { nodes = m.nodes.set(nid, nd) };
+        outs = node_outs(m1, nid);
+        if outs.len > 0 {
+            ov = outs[0];
+            if ov >= 0 && ov < m1.edge_facts.len {
+                m1 with { edge_facts = m1.edge_facts.set(ov, edge_fact_typed(ty)) }
+            } else { m1 }
+        } else { m1 }
+    }
+}
+
+/// Appends [vals] to `m.value_pool` (thin wrapper over `append_value_pool`).
+push_val_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) = append_value_pool(m, vals);

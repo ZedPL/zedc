@@ -1,0 +1,325 @@
+//! `DemandWalker` state, metadata-reference demand propagation, and constant-pool compaction check for IR
+//! tree-shaking.
+//!
+//! Mirrors: crates/zed-zir/src/tree_shake/demand.rs (`DemandWalker`, `value_is_live`,
+//! `demand_if_region_live`, `demand_live_metadata_refs`, `demand_dynamic_patch`, `consts_need_compaction`) in
+//! pure `SyntaxMode::DotAssign` Zed.
+//!
+//! ## Architecture & Invariants
+//! - Keeps `DemandWalker` fields flat so Perceus preserves `RC == 1` in-place reuse across worklist steps.
+//! - [consts_need_compaction] runs in `O(N + C)` using framed BLAKE3 digest buckets plus exact `const_val_eq`
+//!   collision guards, matching Rust `ConstValRef::hash`.
+
+import ds.id.{fill_bools, set_bool};
+import hash.hasher.{FramedHasher, hasher_new};
+import num.int.{int_to_zed};
+import zir.error.{ZirError};
+import zir.hash_facts_core.{hash_int};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{ConstVal};
+import zir.keypath_ops.{const_val_eq};
+import zir.patch.{DynamicPatchSpec};
+import zir.tree_shake.types.{Reachability};
+
+/// Flat demand-driven reachability worklist state (`DemandWalker` in Rust).
+///
+/// ## Fields
+/// - [funcs]: Per-function liveness bitmap.
+/// - [regions]: Per-region liveness bitmap.
+/// - [nodes]: Per-node liveness bitmap.
+/// - [live_funcs]: Count of reachable functions.
+/// - [live_regions]: Count of reachable regions.
+/// - [live_nodes]: Count of reachable nodes.
+/// - [listed_nodes]: Nodes whose owning region has been visited (eligible for deferred activation).
+/// - [demanded_values]: Values already pushed onto [value_stack].
+/// - [func_queue]: Pending reachable `FuncId` stack.
+/// - [region_stack]: Pending reachable `RegionId` stack.
+/// - [value_stack]: Pending demanded `ValueId` stack.
+struct DemandWalker {
+    funcs: [bool],
+    regions: [bool],
+    nodes: [bool],
+    live_funcs: int,
+    live_regions: int,
+    live_nodes: int,
+    listed_nodes: [bool],
+    demanded_values: [bool],
+    func_queue: [FuncId],
+    region_stack: [RegionId],
+    value_stack: [ValueId],
+}
+
+/// Empty [DemandWalker] returned on fail-closed error exits so live arrays stay uniquely owned (`RC == 1`).
+///
+/// ## Returns
+/// Zeroed [DemandWalker] with empty buffers.
+empty_demand_walker() -> DemandWalker = DemandWalker(
+    funcs: [],
+    regions: [],
+    nodes: [],
+    live_funcs: 0,
+    live_regions: 0,
+    live_nodes: 0,
+    listed_nodes: [],
+    demanded_values: [],
+    func_queue: [],
+    region_stack: [],
+    value_stack: [],
+);
+
+/// Constructs a fresh [DemandWalker] seeded with initial [reach] bitmaps and [func_queue].
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [reach]: Seeded `Reachability` bitmaps.
+/// - [func_queue]: Initial root `FuncId` queue.
+///
+/// ## Returns
+/// Initialized [DemandWalker] ready for worklist execution.
+demand_walker_new(m: ZirModule, reach: Reachability, func_queue: [FuncId]) -> DemandWalker {
+    { funcs, regions, nodes, live_funcs, live_regions, live_nodes } = reach;
+    DemandWalker(
+        funcs:,
+        regions:,
+        nodes:,
+        live_funcs:,
+        live_regions:,
+        live_nodes:,
+        listed_nodes: fill_bools(m.nodes.len, false),
+        demanded_values: fill_bools(m.values.len, false),
+        func_queue:,
+        region_stack: [],
+        value_stack: [],
+    )
+}
+
+/// Extracts final `Reachability` bitmaps from a finished [DemandWalker].
+///
+/// ## Params
+/// - [w]: Completed [DemandWalker].
+///
+/// ## Returns
+/// `Reachability` carrying the final liveness vectors and counts.
+demand_walker_into_reachability(w: DemandWalker) -> Reachability {
+    { funcs, regions, nodes, live_funcs, live_regions, live_nodes, listed_nodes: _, demanded_values: _, func_queue: _, region_stack: _, value_stack: _ } = w;
+    Reachability(funcs:, regions:, nodes:, live_funcs:, live_regions:, live_nodes:)
+}
+
+/// Returns `true` iff [vid] belongs to a live region and (if a node output) a live producer node.
+local dw_value_is_live(m: ZirModule, vid: ValueId, w: DemandWalker) -> bool {
+    if vid < 0 || vid >= m.values.len { false } else {
+        def = m.values[vid];
+        reg_live = def.region >= 0 && def.region < w.regions.len && w.regions[def.region];
+        if !reg_live { false } else {
+            match def.origin {
+                #regionParam(_, _) -> true,
+                #nodeOutput(node, _) -> node >= 0 && node < w.nodes.len && w.nodes[node],
+            }
+        }
+    }
+}
+
+/// Demands [vid] when its defining region is already live, returning `(updated_walker, changed)`.
+local dw_demand_if_region_live(m: ZirModule, vid: ValueId, w: DemandWalker) -> (DemandWalker, bool) {
+    if vid < 0 || vid >= m.values.len { (w, false) } else {
+        def = m.values[vid];
+        reg_live = def.region >= 0 && def.region < w.regions.len && w.regions[def.region];
+        if !reg_live || vid >= w.demanded_values.len || w.demanded_values[vid] { (w, false) } else {
+            dv = w.demanded_values;
+            vs = w.value_stack;
+            w0 = w with { demanded_values = [], value_stack = [] };
+            (w0 with { demanded_values = set_bool(dv, vid, true), value_stack = vs.push(vid) }, true)
+        }
+    }
+}
+
+/// Demands optional [opt_vid] if present and in a live region, ORing into [changed].
+local dw_demand_opt(m: ZirModule, opt_vid: #none | #some(ValueId), w: DemandWalker, changed: bool) -> (
+    DemandWalker,
+    bool,
+) = match opt_vid {
+    #none -> (w, changed),
+    #some(v) -> {
+        (w1, c1) = dw_demand_if_region_live(m, v, w);
+        (w1, changed || c1)
+    },
+};
+
+/// Demands all live-region value references carried by a `DynamicPatchSpec`.
+local dw_demand_dynamic_patch(m: ZirModule, spec: DynamicPatchSpec, w: DemandWalker, changed: bool) -> (
+    DemandWalker,
+    bool,
+) {
+    (w1, c1) = dw_demand_if_region_live(m, spec.delta_src, w);
+    (w2, c2) = dw_demand_opt(m, spec.base_version_edge, w1, changed || c1);
+    dw_demand_opt(m, spec.post_version_edge, w2, c2)
+}
+
+/// Demands live-region values referenced by live keypaths and DDG ranks.
+local dw_demand_keypaths_and_ranks(m: ZirModule, w: DemandWalker) -> (DemandWalker, bool) {
+    k_st = loop i {
+        initial .cur = w;
+        initial .ch = false;
+        while i < m.keypaths.len;
+        kp = m.keypaths[i];
+        if dw_value_is_live(m, kp.value, cur) {
+            (w1, c1) = dw_demand_opt(m, kp.source, cur, ch);
+            s_st = loop j {
+                initial .sc = w1;
+                initial .sch = c1;
+                while j < kp.keypath.steps.len;
+                (sc', sch') = match kp.keypath.steps[j] {
+                    #dynamicKey(dyn_val) -> {
+                        (w2, c2) = dw_demand_if_region_live(m, dyn_val, sc);
+                        (w2, sch || c2)
+                    },
+                    _ -> (sc, sch),
+                };
+            };
+            cur' = s_st.sc;
+            ch' = s_st.sch;
+        };
+    };
+    d_st = loop i {
+        initial .cur = k_st.cur;
+        initial .ch = k_st.ch;
+        while i < m.ddg_ranks.len;
+        rk = m.ddg_ranks[i];
+        if dw_value_is_live(m, rk.value, cur) {
+            (w1, c1) = dw_demand_opt(m, rk.source, cur, ch);
+            cur' = w1;
+            ch' = c1;
+        };
+    };
+    (d_st.cur, d_st.ch)
+}
+
+/// Demands any live-region values referenced by live keypaths, DDG ranks, ParFork guards, and dynamic
+/// patches.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [w]: Active [DemandWalker].
+///
+/// ## Returns
+/// `(updated_walker, changed)` where `changed` is `true` iff any new value was demanded.
+dw_demand_live_metadata_refs(m: ZirModule, w: DemandWalker) -> (DemandWalker, bool) {
+    if m.keypaths.len == 0
+        && m.ddg_ranks.len == 0
+        && m.par_fork_plans.len == 0
+        && m.patch_plans.len == 0
+        && m.splice_plans.len == 0 { (w, false) } else {
+        (w0, ch0) = dw_demand_keypaths_and_ranks(m, w);
+        pf_st = loop i {
+            initial .cur = w0;
+            initial .ch = ch0;
+            while i < m.par_fork_plans.len;
+            pf = m.par_fork_plans[i];
+            if pf.node >= 0 && pf.node < cur.nodes.len && cur.nodes[pf.node] {
+                (w1, c1) = dw_demand_opt(m, pf.guard, cur, ch);
+                cur' = w1;
+                ch' = c1;
+            };
+        };
+        pp_st = loop i {
+            initial .cur = pf_st.cur;
+            initial .ch = pf_st.ch;
+            while i < m.patch_plans.len;
+            (cur', ch') = match m.patch_plans[i].dynamic_delta {
+                #none -> (cur, ch),
+                #some(spec) -> dw_demand_dynamic_patch(m, spec, cur, ch),
+            };
+        };
+        sp_st = loop i {
+            initial .cur = pp_st.cur;
+            initial .ch = pp_st.ch;
+            while i < m.splice_plans.len;
+            (cur', ch') = match m.splice_plans[i].inner.dynamic_delta {
+                #none -> (cur, ch),
+                #some(spec) -> dw_demand_dynamic_patch(m, spec, cur, ch),
+            };
+        };
+        (sp_st.cur, sp_st.ch)
+    }
+}
+
+/// Computes a deterministic structural hex key for [val] mirroring Rust `ConstValRef::hash`.
+local const_val_bucket_key(val: ConstVal) -> Utf8String {
+    h0: FramedHasher = hasher_new(#zir);
+    h1 = match val {
+        #unit -> h0.write_tag(0),
+        #bool(b) -> h0.write_variant(1, hh -> hh.write_bool(b)),
+        #int(i) -> h0.write_variant(2, hh -> hash_int(hh, i)),
+        #rat(r) -> h0.write_variant(3, hh -> hash_int(hash_int(hh, int_to_zed(r.num)), int_to_zed(r.den))),
+        #f64(f) -> h0.write_variant(4, hh -> hh.write_u64(f.bits)),
+        #f32(f) -> h0.write_variant(5, hh -> hh.write_u32(f.bits)),
+        #str(s) -> h0.write_variant(6, hh -> hh.write_str(s)),
+        #bytes(bs) -> h0.write_variant(7, hh -> hh.write_bytes(bs)),
+        #atom(sym) -> h0.write_variant(8, hh -> hh.write_u32(sym.raw)),
+    };
+    h1.finish.to_hex
+}
+
+/// Returns `true` when [bucket] already contains a `ConstVal` equal to [val].
+local bucket_contains_const(bucket: [ConstVal], val: ConstVal) -> bool = loop i {
+    initial .found = false;
+    while i < bucket.len && !found;
+    if const_val_eq(bucket[i], val) {
+        found' = true;
+    };
+}.found;
+
+/// Checks in `O(N + C)` whether `m.consts` contains any unreferenced constant or duplicate `ConstVal` among
+/// live `#constVal` nodes.
+///
+/// ## Params
+/// - [m]: Source `ZirModule`.
+/// - [reach]: Computed `Reachability` vectors.
+///
+/// ## Returns
+/// `#ok(true)` when constant-pool compaction is required, `#ok(false)` otherwise.
+///
+/// ## Fails
+/// - [#constOutOfBounds] when a live `#constVal` node references an out-of-range `ConstId`.
+consts_need_compaction(m: ZirModule, reach: Reachability) -> #ok(bool) | #err(ZirError) {
+    c_count = m.consts.len;
+    if c_count == 0 { #ok(false) } else {
+        empty_map: Utf8String ->? [ConstVal] = Map();
+        st = loop nid {
+            initial .seen_cid = fill_bools(c_count, false);
+            initial .live_cids = 0;
+            initial .seen_vals = empty_map;
+            initial .dup_found = false;
+            initial .failed = false;
+            initial .err: ZirError = #emptyGraph;
+            while nid < m.nodes.len && !dup_found && !failed;
+            if nid < reach.nodes.len && reach.nodes[nid] {
+                is_const = match m.nodes[nid].kind { #constVal(_) -> true, _ -> false };
+                if is_const {
+                    cid = match m.nodes[nid].kind { #constVal(c) -> c, _ -> -1 };
+                    if cid < 0 || cid >= c_count {
+                        failed' = true;
+                        err' = #constOutOfBounds(cid, c_count);
+                    } else if !seen_cid[cid] {
+                        val = m.consts[cid];
+                        seen_cid' = set_bool(seen_cid, cid, true);
+                        live_cids' = live_cids + 1;
+                        key = const_val_bucket_key(val);
+                        match seen_vals.get(key) {
+                            #notFound -> {
+                                seen_vals' = seen_vals.set(key, [val]);
+                            },
+                            bucket -> if bucket_contains_const(bucket, val) {
+                                dup_found' = true;
+                            } else {
+                                seen_vals' = seen_vals.set(key, bucket.push(val));
+                            },
+                        };
+                    };
+                };
+            };
+        };
+        if st.failed { #err(st.err) } else if st.dup_found { #ok(true) } else { #ok(st.live_cids < c_count) }
+    }
+}

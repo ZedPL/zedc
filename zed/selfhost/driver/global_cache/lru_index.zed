@@ -1,0 +1,465 @@
+//! Bounded-byte-cap LRU cache index with deterministic eviction, telemetry, and canonical text serialization
+//! (`zed/selfhost/driver/global_cache/lru_index.zed`).
+//!
+//! Maintains an `O(1)` key-indexed map of [CacheEntry] records under a strict `total_bytes <= max_bytes`
+//! invariant, evicting the globally oldest `(last_used_tick, key)` entry on overflow, supporting fail-closed
+//! corruption invalidation, and round-tripping through a deterministic line-oriented index format.
+//! `PortCaps = []`.
+
+/// Wire-format constants and ASCII bounds for canonical index serialization and parsing.
+local IDX_K = { #ascii_zero -> 48, #ascii_nine -> 57, #dec_radix -> 10, #pad_tick_width -> 16 };
+
+/// Canonical format header magic for serialized [LruIndex] snapshots.
+local INDEX_HEADER_MAGIC = "ZED_LRU_INDEX_V1";
+
+/// Record tag prefix for serialized [CacheEntry] rows.
+local ENTRY_ROW_TAG = "E";
+
+/// Field delimiter used in canonical index serialization.
+local FIELD_DELIM = "|";
+
+/// Separator between zero-padded sort key and serialized row during canonical index ordering.
+local SORT_KEY_SEP = "\u{001f}";
+
+/// One live artifact record tracked by [LruIndex].
+///
+/// ## Fields
+/// - [key]: Canonical lowercase hexadecimal content-addressed cache key.
+/// - [artifact_rel_path]: Relative path beneath `$ZED_CACHE_DIR` storing the `.zedi` payload.
+/// - [size_bytes]: Exact serialized artifact byte size (`>= 0`).
+/// - [last_used_tick]: Monotonic logical recency tick updated on insert and lookup hit.
+/// - [export_sig_hash]: Canonical `.zedi` public export-signature hash of the cached unit.
+/// - [compiler_version]: Compiler version tag that produced this entry.
+struct CacheEntry {
+    key: Utf8String,
+    artifact_rel_path: Utf8String,
+    size_bytes: int,
+    last_used_tick: int,
+    export_sig_hash: Utf8String,
+    compiler_version: Utf8String,
+}
+
+/// Telemetry snapshot returned by [lru_stats].
+///
+/// ## Fields
+/// - [entry_count]: Number of live entries currently in the index.
+/// - [total_bytes]: Sum of `size_bytes` across all live entries.
+/// - [max_bytes]: Configured strict byte-cap limit.
+/// - [hits]: Cumulative lookup hits.
+/// - [misses]: Cumulative lookup misses.
+/// - [evictions]: Cumulative LRU evictions.
+/// - [evicted_bytes]: Cumulative bytes reclaimed by LRU evictions.
+/// - [corrupt_invalidations]: Cumulative entries purged due to corruption or poisoning.
+struct LruStats {
+    entry_count: int,
+    total_bytes: int,
+    max_bytes: int,
+    hits: int,
+    misses: int,
+    evictions: int,
+    evicted_bytes: int,
+    corrupt_invalidations: int,
+}
+
+/// Bounded-byte-cap LRU cache index with deterministic tie-breaking and telemetry counters.
+///
+/// ## Fields
+/// - [max_bytes]: Strict maximum byte budget (`>= 0`).
+/// - [tick]: Monotonic logical clock incremented on every hit and insert.
+/// - [total_bytes]: Exact running sum of live entry byte sizes (`<= max_bytes`).
+/// - [entries]: Map from cache key to [CacheEntry] for `O(1)` lookups.
+/// - [hits]: Cumulative lookup hits.
+/// - [misses]: Cumulative lookup misses.
+/// - [evictions]: Cumulative LRU evictions.
+/// - [evicted_bytes]: Cumulative bytes reclaimed by eviction.
+/// - [corrupt_invalidations]: Cumulative corrupt entries invalidated.
+struct LruIndex {
+    max_bytes: int,
+    tick: int,
+    total_bytes: int,
+    entries: Map(Utf8String, CacheEntry),
+    hits: int,
+    misses: int,
+    evictions: int,
+    evicted_bytes: int,
+    corrupt_invalidations: int,
+}
+
+/// Outcome of [lru_lookup].
+///
+/// ## Variants
+/// - [#hit]: Entry found and refreshed with the new recency tick.
+/// - [#miss]: Key not present in the index.
+type LruLookupResult = #hit(CacheEntry) | #miss;
+
+/// Failure reasons returned by [lru_insert].
+///
+/// ## Variants
+/// - [#invalidSize]: Entry reported a negative `size_bytes`.
+/// - [#oversizedEntry]: Single entry exceeds the index's `max_bytes` cap.
+type LruInsertError = #invalidSize | #oversizedEntry;
+
+/// Failure reasons returned by [lru_parse_index].
+///
+/// ## Variants
+/// - [#badHeader]: Missing or malformed `ZED_LRU_INDEX_V1` header line.
+/// - [#badLine]: Entry row has an unexpected tag or field count.
+/// - [#badInt]: Expected non-negative base-10 integer field failed to parse.
+type LruParseError = #badHeader | #badLine | #badInt;
+
+/// Formats a non-negative integer as a canonical base-10 ASCII string.
+local nonneg_to_dec(n: int) -> Utf8String {
+    if n <= 0 { "0" } else {
+        loop _i {
+            initial cur = n;
+            initial .out = "";
+            while cur > 0;
+            digit = cur mod IDX_K[#dec_radix];
+            out' = from_codepoint(IDX_K[#ascii_zero] + digit) ++ out;
+            cur' = cur div IDX_K[#dec_radix];
+        }.out
+    }
+}
+
+/// Left-pads a non-negative integer to 16 decimal digits for lexicographic tick sorting.
+local pad_tick16(n: int) -> Utf8String {
+    raw = nonneg_to_dec(n);
+    loop _i {
+        initial .out = raw;
+        while out.len < IDX_K[#pad_tick_width];
+        out' = "0" ++ out;
+    }.out
+}
+
+/// Parses a non-negative base-10 ASCII integer string strictly (`#err(#badInt)` on invalid input).
+local parse_nonneg_dec(text: Utf8String) -> int | #err(LruParseError) {
+    bs = text.bytes();
+    if bs.len == 0 { #err(#badInt) } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bs[i];
+            if b >= IDX_K[#ascii_zero] && b <= IDX_K[#ascii_nine] {
+                acc' = acc * IDX_K[#dec_radix] + (b - IDX_K[#ascii_zero]);
+            } else {
+                ok' = false;
+            };
+        };
+        if st.ok then st.acc else #err(#badInt)
+    }
+}
+
+/// Selects the deterministic LRU eviction victim (minimum `last_used_tick`, tie-broken by `key`).
+local pick_lru_victim(entries: Map(Utf8String, CacheEntry)) -> CacheEntry | #none {
+    vals = entries.orderedValues;
+    if vals.len > 0 {
+        first = vals[0];
+        loop i {
+            initial .best = first;
+            while i < vals.len;
+            cur = vals[i];
+            if cur.last_used_tick < best.last_used_tick
+                || cur.last_used_tick == best.last_used_tick && cur.key < best.key {
+                best' = cur;
+            };
+        }.best
+    } else { #none }
+}
+
+/// Creates an empty [LruIndex] with a strict maximum byte cap.
+///
+/// Negative `max_bytes` values are clamped to `0`.
+///
+/// ## Params
+/// - [max_bytes]: Maximum byte capacity for stored artifacts.
+///
+/// ## Returns
+/// Fresh empty [LruIndex].
+lru_index_new(max_bytes: int) -> LruIndex {
+    cap = if max_bytes < 0 then 0 else max_bytes;
+    empty: Map(Utf8String, CacheEntry) = Map();
+    LruIndex(
+        max_bytes: cap,
+        tick: 0,
+        total_bytes: 0,
+        entries: empty,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        evicted_bytes: 0,
+        corrupt_invalidations: 0,
+    )
+}
+
+/// Looks up [key] in [idx], advancing its recency tick on hit and updating telemetry counters.
+///
+/// ## Params
+/// - [idx]: Current [LruIndex].
+/// - [key]: Canonical cache key to query.
+///
+/// ## Returns
+/// Updated [LruIndex] paired with `#hit(CacheEntry)` or `#miss`.
+lru_lookup(idx: LruIndex, key: Utf8String) -> (LruIndex, LruLookupResult) {
+    match idx.entries.get(key) {
+        #notFound -> (idx with { misses = idx.misses + 1 }, #miss),
+        entry -> {
+            next_tick = idx.tick + 1;
+            refreshed = entry with { last_used_tick = next_tick };
+            next_idx = idx with {
+                tick = next_tick,
+                entries = idx.entries.set(key, refreshed),
+                hits = idx.hits + 1,
+            };
+            (next_idx, #hit(refreshed))
+        },
+    }
+}
+
+/// Inserts or replaces [entry] in [idx], evicting LRU victims until `total_bytes <= max_bytes`.
+///
+/// Rejects entries with negative size (`#invalidSize`) or size strictly greater than `max_bytes`
+/// (`#oversizedEntry`) without mutating [idx].
+///
+/// ## Params
+/// - [idx]: Current [LruIndex].
+/// - [entry]: Artifact metadata record to insert.
+///
+/// ## Returns
+/// Updated [LruIndex] paired with `#ok(evicted_keys)` or `#err(LruInsertError)`.
+lru_insert(idx: LruIndex, entry: CacheEntry) -> (LruIndex, #ok([Utf8String]) | #err(LruInsertError)) {
+    if entry.size_bytes < 0 { (idx, #err(#invalidSize)) } else if entry.size_bytes > idx.max_bytes {
+        (idx, #err(#oversizedEntry))
+    } else {
+        // Subtract any prior version of the same key so total_bytes remains exact on replacement.
+        prior_bytes = match idx.entries.get(entry.key) { #notFound -> 0, old -> old.size_bytes };
+        next_tick = idx.tick + 1;
+        stamped = entry with { last_used_tick = next_tick };
+        base_idx = idx with {
+            tick = next_tick,
+            total_bytes = idx.total_bytes - prior_bytes + stamped.size_bytes,
+            entries = idx.entries.set(stamped.key, stamped),
+        };
+        // Evict strictly oldest `(last_used_tick, key)` entries until the byte cap is satisfied.
+        ev = loop _step {
+            initial .cur = base_idx;
+            initial .evicted: [Utf8String] = [];
+            while cur.total_bytes > cur.max_bytes;
+            victim = pick_lru_victim(cur.entries);
+            match victim {
+                #none -> {
+                    break;
+                },
+                ve -> {
+                    cur' = cur with {
+                        total_bytes = cur.total_bytes - ve.size_bytes,
+                        entries = cur.entries.remove(ve.key),
+                        evictions = cur.evictions + 1,
+                        evicted_bytes = cur.evicted_bytes + ve.size_bytes,
+                    };
+                    evicted' = evicted.push(ve.key);
+                },
+            };
+        };
+        (ev.cur, #ok(ev.evicted))
+    }
+}
+
+/// Invalidates and removes a corrupt or poisoned entry by [key], updating `corrupt_invalidations`.
+///
+/// ## Params
+/// - [idx]: Current [LruIndex].
+/// - [key]: Canonical cache key to purge.
+///
+/// ## Returns
+/// Updated [LruIndex] and `true` if the key was present and purged, or `false` if absent.
+lru_invalidate_corrupt(idx: LruIndex, key: Utf8String) -> (LruIndex, bool) {
+    match idx.entries.get(key) {
+        #notFound -> (idx, false),
+        entry -> {
+            next_idx = idx with {
+                total_bytes = idx.total_bytes - entry.size_bytes,
+                entries = idx.entries.remove(key),
+                corrupt_invalidations = idx.corrupt_invalidations + 1,
+            };
+            (next_idx, true)
+        },
+    }
+}
+
+/// Returns a point-in-time telemetry snapshot of [idx].
+///
+/// ## Params
+/// - [idx]: Current [LruIndex].
+///
+/// ## Returns
+/// [LruStats] containing entry count, byte occupancy, and hit/miss/eviction counters.
+lru_stats(idx: LruIndex) -> LruStats {
+    LruStats(
+        entry_count: idx.entries.orderedValues.len,
+        total_bytes: idx.total_bytes,
+        max_bytes: idx.max_bytes,
+        hits: idx.hits,
+        misses: idx.misses,
+        evictions: idx.evictions,
+        evicted_bytes: idx.evicted_bytes,
+        corrupt_invalidations: idx.corrupt_invalidations,
+    )
+}
+
+/// Serializes [idx] into a deterministic canonical text snapshot sorted by `(last_used_tick, key)`.
+///
+/// ## Params
+/// - [idx]: [LruIndex] to serialize.
+///
+/// ## Returns
+/// Canonical multi-line text index suitable for atomic write and round-trip parsing.
+lru_serialize_index(idx: LruIndex) -> Utf8String {
+    header = INDEX_HEADER_MAGIC
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.max_bytes)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.tick)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.hits)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.misses)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.evictions)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.evicted_bytes)
+        ++ FIELD_DELIM
+        ++ nonneg_to_dec(idx.corrupt_invalidations);
+    vals = idx.entries.orderedValues;
+    // Tag each row with zero-padded tick + key so built-in `O(n log n)` sort gives canonical order.
+    tagged = for i in 0..<vals.len {
+        e = vals[i];
+        row = ENTRY_ROW_TAG
+            ++ FIELD_DELIM
+            ++ e.key
+            ++ FIELD_DELIM
+            ++ e.artifact_rel_path
+            ++ FIELD_DELIM
+            ++ nonneg_to_dec(e.size_bytes)
+            ++ FIELD_DELIM
+            ++ nonneg_to_dec(e.last_used_tick)
+            ++ FIELD_DELIM
+            ++ e.export_sig_hash
+            ++ FIELD_DELIM
+            ++ e.compiler_version;
+        pad_tick16(e.last_used_tick) ++ FIELD_DELIM ++ e.key ++ SORT_KEY_SEP ++ row
+    };
+    sorted = tagged.sort(#asc);
+    loop i {
+        initial .out = header;
+        while i < sorted.len;
+        pieces = sorted[i].split(SORT_KEY_SEP);
+        if pieces.len >= 2 {
+            out' = out ++ "\n" ++ pieces[1];
+        };
+    }.out
+}
+
+/// Parses one serialized `E|...` entry line into a [CacheEntry].
+local parse_entry_line(line: Utf8String) -> CacheEntry | #err(LruParseError) {
+    parts = line.split(FIELD_DELIM);
+    if parts.len >= 7 && parts.len <= 7 {
+        tag = parts[0];
+        key = parts[1];
+        artifact_rel_path = parts[2];
+        raw_sz = parts[3];
+        raw_tk = parts[4];
+        export_sig_hash = parts[5];
+        compiler_version = parts[6];
+        if tag == ENTRY_ROW_TAG {
+            match parse_nonneg_dec(raw_sz) {
+                #err(e) -> #err(e),
+                sz -> match parse_nonneg_dec(raw_tk) {
+                    #err(e) -> #err(e),
+                    tk -> CacheEntry(
+                        key:,
+                        artifact_rel_path:,
+                        size_bytes: sz,
+                        last_used_tick: tk,
+                        export_sig_hash:,
+                        compiler_version:,
+                    ),
+                },
+            }
+        } else { #err(#badLine) }
+    } else { #err(#badLine) }
+}
+
+/// Parses the header line `ZED_LRU_INDEX_V1|...` into a base [LruIndex].
+local parse_header_line(line: Utf8String) -> LruIndex | #err(LruParseError) {
+    parts = line.split(FIELD_DELIM);
+    if parts.len >= 8 && parts.len <= 8 {
+        if parts[0] == INDEX_HEADER_MAGIC {
+            nums = loop i {
+                initial .vals: [int] = [];
+                initial .ok = true;
+                while i + 1 < parts.len && ok;
+                match parse_nonneg_dec(parts[i + 1]) {
+                    #err(_) -> {
+                        ok' = false;
+                    },
+                    v -> {
+                        vals' = vals.push(v);
+                    },
+                };
+            };
+            if nums.ok && nums.vals.len >= 7 {
+                empty: Map(Utf8String, CacheEntry) = Map();
+                LruIndex(
+                    max_bytes: nums.vals[0],
+                    tick: nums.vals[1],
+                    total_bytes: 0,
+                    entries: empty,
+                    hits: nums.vals[2],
+                    misses: nums.vals[3],
+                    evictions: nums.vals[4],
+                    evicted_bytes: nums.vals[5],
+                    corrupt_invalidations: nums.vals[6],
+                )
+            } else { #err(#badInt) }
+        } else { #err(#badHeader) }
+    } else { #err(#badHeader) }
+}
+
+/// Parses a canonical serialized index snapshot back into an [LruIndex].
+///
+/// ## Params
+/// - [text]: Serialized text produced by [lru_serialize_index].
+///
+/// ## Returns
+/// Reconstructed [LruIndex] or `#err(LruParseError)` on malformed input.
+lru_parse_index(text: Utf8String) -> LruIndex | #err(LruParseError) {
+    lines = text.split("\n");
+    if lines.len > 0 {
+        match parse_header_line(lines[0]) {
+            #err(e) -> #err(e),
+            base_idx -> {
+                st = loop i {
+                    initial .cur = base_idx;
+                    initial .err: LruParseError | #none = #none;
+                    while i + 1 < lines.len && err is #none;
+                    line = lines[i + 1];
+                    if line.len > 0 {
+                        match parse_entry_line(line) {
+                            #err(pe) -> {
+                                err' = pe;
+                            },
+                            entry -> {
+                                cur' = cur with {
+                                    total_bytes = cur.total_bytes + entry.size_bytes,
+                                    entries = cur.entries.set(entry.key, entry),
+                                };
+                            },
+                        };
+                    };
+                };
+                match st.err { #none -> st.cur, pe -> #err(pe) }
+            },
+        }
+    } else { #err(#badHeader) }
+}

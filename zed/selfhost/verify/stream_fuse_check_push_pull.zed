@@ -1,0 +1,275 @@
+//! Independent Phase-4 (`PushPullFuse`) soundness verification and deterministic replay for `StreamFuseCert`
+//! (`R5-02a/stream-fuse`).
+//!
+//! Mirrors: crates/zed-verify/src/stream_fuse_check_push_pull.rs
+//!
+//! Independently verifies single-use intermediate stages, matching region/scope/order, `Impure` barriers,
+//! dual-`MayFailPure` and `Pure`-fallible/non-default-`MayFailPure` failure-atom barriers, non-pair-injective
+//! Z-set cancellation barriers, and multi-stage `FusedPushPull` flattening within `MAX_FUSED_CHAIN_STEPS`.
+
+import ds.id.{fill_bools, set_bool};
+import verify.stream_fuse_check_chain.{
+    ChainAccum,
+    ChainVerifyCtx,
+    VerifiedFusedChain,
+    VerifyChainRes,
+    check_chain_stage,
+};
+import verify.stream_fuse_check_types.{
+    ReplayPlanRes,
+    StreamFuseCheckError,
+    StreamFuseStep,
+    compact_eliminated,
+};
+import zir.arr.{slice_ints};
+import zir.stream_ir.{StageFusedInfo, StreamPlan, StreamStage, stage_use_counts};
+import zir.stream_ir_ops.{StreamEffect};
+
+/// Extracts the upstream input stage ID from a valid push-pull chain head (`Map`, `Where`, or non-fold
+/// `FusedPushPull`).
+///
+/// ## Params
+/// - [head]: Head stage (`stage_ids[0]`).
+/// - [step_idx]: Zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(chain_input)` or `#err(#invalidPushPullFuse(step_idx, reason))`.
+local extract_chain_head_input(head: StreamStage, step_idx: int) -> #ok(int) | #err(StreamFuseCheckError) {
+    match head.kind {
+        #map(m) -> #ok(m.input),
+        #whereFilter(inp, _) -> #ok(inp),
+        #fusedPushPull(f) -> match f.terminal_fold {
+            #none -> #ok(f.input),
+            #some(_) -> #err(
+                #invalidPushPullFuse(
+                    step_idx,
+                    "push-pull chain must start with Map, Where, or non-fold FusedPushPull",
+                ),
+            ),
+        },
+        _ -> #err(
+            #invalidPushPullFuse(
+                step_idx,
+                "push-pull chain must start with Map, Where, or non-fold FusedPushPull",
+            ),
+        ),
+    }
+}
+
+/// Runs the sequential stage-verification loop across [stage_ids] for one `PushPullFuse` step.
+///
+/// ## Params
+/// - [ctx]: Chain verification context.
+/// - [stage_ids]: Strictly ascending candidate fused stage IDs (`len >= 2`).
+/// - [chain_input]: Upstream input stage feeding `stage_ids[0]`.
+/// - [claimed]: Mask of stages already claimed by earlier chains.
+///
+/// ## Returns
+/// `#ok(VerifiedFusedChain)` or `#err(StreamFuseCheckError)`.
+local verify_chain_stages(
+    ctx: ChainVerifyCtx,
+    stage_ids: [int],
+    chain_input: int,
+    claimed: [bool],
+) -> VerifyChainRes {
+    init_acc = ChainAccum(
+        active_may_fail: #none,
+        seen_pure_fallible: false,
+        seen_non_pair_injective: false,
+        fused_steps: [],
+        terminal_fold: #none,
+    );
+    // Track `prev_sid` as loop state so `expected_in` is statically total without `stage_ids[pos - 1]`.
+    run = loop pos {
+        initial .acc = init_acc;
+        initial .clm = claimed;
+        initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+        initial .last_sid = chain_input;
+        while match err { #ok -> true, #err(_) -> false } && pos < stage_ids.len;
+        sid = stage_ids[pos];
+        is_last = pos + 1 == stage_ids.len;
+        (next_acc, next_clm, next_sid, next_err) = match check_chain_stage(
+            ctx,
+            clm,
+            sid,
+            pos,
+            last_sid,
+            is_last,
+            acc,
+        ) {
+            #err(e) -> (acc, clm, last_sid, #err(e)),
+            #ok(a1) -> (a1, set_bool(clm, sid, true), sid, err),
+        };
+        acc' = next_acc;
+        clm' = next_clm;
+        last_sid' = next_sid;
+        err' = next_err;
+    };
+    match run.err {
+        #err(e) -> #err(e),
+        #ok -> {
+            combined: StreamEffect = match run.acc.active_may_fail { #none -> #pure, #some(e) -> e };
+            last_pos = stage_ids.len - 1;
+            #ok(
+                VerifiedFusedChain(
+                    target_idx: run.last_sid,
+                    chain_input:,
+                    combined_effect: combined,
+                    fused_steps: run.acc.fused_steps,
+                    terminal_fold: run.acc.terminal_fold,
+                    intermediate_ids: slice_ints(stage_ids, 0, last_pos),
+                    claimed: run.clm,
+                ),
+            )
+        },
+    }
+}
+
+/// Verifies a complete Phase-4 `PushPullFuse` step and returns its `VerifiedFusedChain`.
+///
+/// ## Params
+/// - [plan]: Phase-4 input plan.
+/// - [uses]: Per-stage consumer reference counts.
+/// - [is_output]: Observable plan output mask.
+/// - [claimed]: Mask of stages already claimed by earlier chains.
+/// - [step]: Candidate certificate step.
+/// - [step_idx]: Zero-based global step index for diagnostics.
+///
+/// ## Returns
+/// `#ok(VerifiedFusedChain)` or `#err(StreamFuseCheckError)`.
+verify_push_pull_step(
+    plan: StreamPlan,
+    uses: [int],
+    is_output: [bool],
+    claimed: [bool],
+    step: StreamFuseStep,
+    step_idx: int,
+) -> VerifyChainRes {
+    n = plan.stages.len;
+    match step.kind {
+        #pushPullFuse(pf) -> {
+            stage_ids = pf.stage_ids;
+            if stage_ids.len < 2 {
+                #err(#invalidPushPullFuse(step_idx, "push-pull fusion chain requires >= 2 valid stages"))
+            } else {
+                head_id = stage_ids[0];
+                if head_id < 0 || head_id >= n {
+                    #err(#invalidPushPullFuse(step_idx, "push-pull fusion chain requires >= 2 valid stages"))
+                } else {
+                    head = plan.stages[head_id];
+                    match extract_chain_head_input(head, step_idx) {
+                        #err(e) -> #err(e),
+                        #ok(chain_input) -> {
+                            ctx = ChainVerifyCtx(
+                                plan:,
+                                uses:,
+                                is_output:,
+                                head:,
+                                has_terminal_fold: pf.has_terminal_fold,
+                                step_idx:,
+                            );
+                            verify_chain_stages(ctx, stage_ids, chain_input, claimed)
+                        },
+                    }
+                }
+            }
+        },
+        _ -> #err(#outOfOrderPhase(step_idx)),
+    }
+}
+
+/// Replays Phase-4 `PushPullFuse` steps `steps[start_idx..end_idx]` over [plan].
+///
+/// ## Params
+/// - [plan]: Plan entering Phase 4.
+/// - [steps]: Full certificate step array.
+/// - [start_idx]: Inclusive start index of Phase-4 slice.
+/// - [end_idx]: Exclusive end index of Phase-4 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+replay_phase_push_pull(
+    plan: StreamPlan,
+    steps: [StreamFuseStep],
+    start_idx: int,
+    end_idx: int,
+) -> ReplayPlanRes {
+    n = plan.stages.len;
+    uses = stage_use_counts(plan);
+    is_output = loop i {
+        initial .mask = fill_bools(n, false);
+        while i < plan.outputs.len;
+        mask' = set_bool(mask, plan.outputs[i], true);
+    }.mask;
+    res = loop {
+        initial .stages = plan.stages;
+        initial .eliminated = fill_bools(n, false);
+        initial .claimed = fill_bools(n, false);
+        initial .err: #ok | #err(StreamFuseCheckError) = #ok;
+        initial step_idx = start_idx;
+        while step_idx >= 0
+            && step_idx < end_idx
+            && step_idx < steps.len
+            && match err { #ok -> true, #err(_) -> false };
+        step = steps[step_idx];
+        (next_stages, next_elim, next_clm, next_err) = match verify_push_pull_step(
+            plan,
+            uses,
+            is_output,
+            claimed,
+            step,
+            step_idx,
+        ) {
+            #err(e) -> (stages, eliminated, claimed, #err(e)),
+            #ok(chain) -> {
+                elim1 = loop j {
+                    initial .el = eliminated;
+                    while j < chain.intermediate_ids.len;
+                    el' = set_bool(el, chain.intermediate_ids[j], true);
+                }.el;
+                t_idx = chain.target_idx;
+                // Bounds check before `.set` proves totality and preserves Perceus `RC == 1` in-place reuse.
+                st1 = if t_idx >= 0 && t_idx < stages.len {
+                    new_last = stages[t_idx] with {
+                        effect = chain.combined_effect,
+                        kind = #fusedPushPull(
+                            StageFusedInfo(
+                                input: chain.chain_input,
+                                steps: chain.fused_steps,
+                                terminal_fold: chain.terminal_fold,
+                            ),
+                        ),
+                    };
+                    stages.set(t_idx, new_last)
+                } else { stages };
+                (st1, elim1, chain.claimed, err)
+            },
+        };
+        stages' = next_stages;
+        eliminated' = next_elim;
+        claimed' = next_clm;
+        err' = next_err;
+        step_idx' = step_idx + 1;
+    };
+    match res.err {
+        #err(e) -> #err(e),
+        #ok -> #ok(compact_eliminated(StreamPlan(stages: res.stages, outputs: plan.outputs), res.eliminated)),
+    }
+}
+
+/// Compatibility alias for `replay_phase_push_pull` used by `verify.stream_fuse_check_fuse`.
+///
+/// ## Params
+/// - [plan]: Plan entering Phase 4.
+/// - [steps]: Full certificate step array.
+/// - [start_idx]: Inclusive start index of Phase-4 slice.
+/// - [end_idx]: Exclusive end index of Phase-4 slice.
+///
+/// ## Returns
+/// `#ok(compacted_plan)` or `#err(StreamFuseCheckError)`.
+replay_phase_push_pull_core(
+    plan: StreamPlan,
+    steps: [StreamFuseStep],
+    start_idx: int,
+    end_idx: int,
+) -> ReplayPlanRes = replay_phase_push_pull(plan, steps, start_idx, end_idx);

@@ -1,0 +1,295 @@
+//! 1-bit `#secret` PC/address-independence (constant-time) certificate checker over `MOp` programs, with a
+//! DIT/DOIT variable-latency whitelist and a concrete observation-trace interpreter used as a dynamic oracle.
+//!
+//! Executable mirror of `ct_trace_equiv` in `verify/lean/ZedVerify.lean`: every register (plus the flags and
+//! memory) carries one taint bit; branch conditions and load/store addresses must be public, `ite`
+//! (`cmov`/`csel`) may select on secret flags, and secret operands of variable-latency ops (`mul`,
+//! secret-controlled `unmodeled` shuffles) require hardware DIT/DOIT mode. Taint and DIT facts arrive as
+//! UNTRUSTED per-PC hints re-validated on every CFG edge; `ct_infer_hints` is the (untrusted) producer for
+//! forward CFGs. If `ct_check` accepts, two runs from states agreeing on public registers and memory emit
+//! identical `(pc, address)` traces. Pure module (`PortCaps = []`).
+
+import consts.{BRANCH_OP, CT_SPEC, INT_SPEC, MOP_WIRE, SET_REG_OP, UNMODELED_OP};
+import mop.{MOP_KIND, MOp, SYS_FLAG};
+
+/// Internal per-PC constant-time status discriminant.
+local type CtStatus = #ok | #ctViolation | #cfgError | #hintMismatch;
+
+/// Untrusted per-PC constant-time hints.
+///
+/// ## Fields
+/// - [sec_in]: Taint mask before each micro-op (bits `0..=31` registers, `32` flags, `33` memory).
+/// - [dit_in]: `1` iff DIT/DOIT mode is guaranteed on before each micro-op.
+struct CtHints { sec_in: [int], dit_in: [int] }
+
+/// Successful constant-time certification summary.
+///
+/// ## Fields
+/// - [mops]: Micro-ops checked.
+/// - [secret_selects]: `ite` selects on secret flags (branchless `@cryptosafe` idioms).
+/// - [dit_ops]: Variable-latency ops on secrets admitted under DIT/DOIT.
+struct CtReport { mops: int, secret_selects: int, dit_ops: int }
+
+/// Concrete run result of [mop_run].
+///
+/// ## Fields
+/// - [trace]: Observation trace (`pc` per step, `-1 - addr` per memory access).
+/// - [regs]: Final register file.
+/// - [trapped]: `true` iff execution hit a guard or an invalid access.
+struct RunOut { trace: [int], regs: [int], trapped: bool }
+
+/// Returns `true` iff taint bit [r] is set in [mask].
+local is_sec(mask: int, r: int) -> bool = r >= 0 && r <= CT_SPEC[#memBit] && bitAnd(shr(mask, r), 1) == 1;
+
+/// Sets taint bit [r] of [mask] to [t] (registers outside `0..=33` are ignored).
+local set_sec(mask: int, r: int, t: bool) -> int = if r < 0
+    || r > CT_SPEC[#memBit] then mask else if t then bitOr(mask, shl(1, r)) else mask
+    - bitAnd(mask, shl(1, r));
+
+/// Returns `true` iff [r] is a valid GPR index (`0..=31`) or unused (`-1`).
+local gpr_ok(r: int) -> bool = r >= MOP_WIRE[#noReg] && r <= CT_SPEC[#maxGpr];
+
+/// Taint transfer and local CT rule check of [m]; returns the post mask or `-1` on a violation.
+local ct_step(m: MOp, mask: int, dit: int) -> int {
+    viol = CT_SPEC[#stepViolation];
+    if !gpr_ok(m.dst) || !gpr_ok(m.src1) || !gpr_ok(m.src2) { viol } else {
+        s1 = is_sec(mask, m.src1);
+        s2 = is_sec(mask, m.src2);
+        match MOP_KIND.inv[m.kind] {
+            #setReg -> {
+                t = if m.flag == SET_REG_OP[#const] then false else s1 || m.flag != SET_REG_OP[#aluImm] && s2;
+                if m.flag == SET_REG_OP[#mul] && t && dit != CT_SPEC[#ditOn] then viol else set_sec(
+                    mask,
+                    m.dst,
+                    t,
+                )
+            },
+            #load -> if s1 then viol else set_sec(mask, m.dst, is_sec(mask, CT_SPEC[#memBit])),
+            #store -> if s1 then viol else set_sec(
+                mask,
+                CT_SPEC[#memBit],
+                is_sec(mask, CT_SPEC[#memBit]) || s2,
+            ),
+            #flags -> set_sec(mask, CT_SPEC[#flagsBit], s1 || s2),
+            #branch -> if m.flag != BRANCH_OP[#uncond]
+                && is_sec(mask, CT_SPEC[#flagsBit]) then viol else mask,
+            #unmodeled -> if m.flag == UNMODELED_OP[#varLat] && s2 && dit != CT_SPEC[#ditOn] { viol } else {
+                set_sec(mask, m.dst, s1 || s2)
+            },
+            #ite -> set_sec(mask, m.dst, is_sec(mask, CT_SPEC[#flagsBit]) || s1 || s2),
+            #sys -> if m.flag == SYS_FLAG[#call] {
+                set_sec(mask, m.dst, bitAnd(mask, CT_SPEC[#allTaintMask]) != 0)
+            } else { mask },
+            (#guard | #outOfBounds) -> mask,
+        }
+    }
+}
+
+/// DIT/DOIT must-be-on state after [m] (`SYS_FLAG[#dit]` sets it; calls conservatively clear it).
+local dit_post(m: MOp, dit: int) -> int = if m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#dit] {
+    m.imm
+} else if m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] { CT_SPEC[#ditOff] } else { dit };
+
+/// Successor micro-op indices of [m] at [pc].
+local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_KIND[#branch] {
+    if m.flag != BRANCH_OP[#uncond] then [pc + 1, m.imm] else [m.imm]
+} else if m.kind == MOP_KIND[#guard] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#ret] { [] } else {
+    [pc + 1]
+};
+
+/// Untrusted hint producer for forward CFGs: joins taint and meets DIT along forward edges in $O(n)$.
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [entry_secret]: Taint mask of the entry state.
+///
+/// ## Returns
+/// Candidate [CtHints] (re-validated by [ct_check]; back edges are rejected there).
+ct_infer_hints(prog: [MOp], entry_secret: int) -> CtHints {
+    n = prog.len;
+    dit_off = CT_SPEC[#ditOff];
+    dit_on = CT_SPEC[#ditOn];
+    if n == 0 { CtHints(sec_in: [], dit_in: []) } else {
+        st = loop pc {
+            initial .sec: [int] = [entry_secret];
+            initial .dit: [int] = [dit_off];
+            initial acc_sec: Map(int, int) = Map();
+            initial acc_dit: Map(int, int) = Map();
+            while pc < n;
+            cur_s = if pc == 0 { entry_secret } else { acc_sec.get(pc) else #notFound -> @sentinel 0 };
+            cur_d = if pc == 0 { dit_off } else { acc_dit.get(pc) else #notFound -> @sentinel dit_on };
+            m = prog[pc];
+            post = ct_step(m, cur_s, cur_d);
+            dp = dit_post(m, cur_d);
+            succ = ct_successors(m, pc);
+            upd = loop k {
+                initial .ms = acc_sec;
+                initial .md = acc_dit;
+                while k < succ.len;
+                s = succ[k];
+                prev_s = ms.get(s) else #notFound -> @sentinel 0;
+                prev_d = md.get(s) else #notFound -> @sentinel dit_on;
+                ms*.set(s, bitOr(prev_s, if post < 0 then 0 else post));
+                md*.set(s, bitAnd(prev_d, dp));
+            };
+            acc_sec' = upd.ms;
+            acc_dit' = upd.md;
+            if pc != 0 {
+                sec*.push(cur_s);
+                dit*.push(cur_d);
+            };
+        };
+        CtHints(sec_in: st.sec, dit_in: st.dit)
+    }
+}
+
+/// Certifies 1-bit `#secret` PC/address independence of [prog] under untrusted [hints].
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [hints]: Per-PC taint masks and DIT facts.
+/// - [entry_secret]: Taint mask of the entry state (must be covered by `hints.sec_in[0]`).
+///
+/// ## Returns
+/// [CtReport], or `#hintError` / `#ctViolation` / `#cfgError` / `#hintMismatch` fail-closed.
+ct_check(prog: [MOp], hints: CtHints, entry_secret: int) -> CtReport
+    | #hintError
+    | #ctViolation
+    | #cfgError
+    | #hintMismatch {
+    n = prog.len;
+    dit_off = CT_SPEC[#ditOff];
+    dit_on = CT_SPEC[#ditOn];
+    if hints.sec_in.len != n || hints.dit_in.len != n || entry_secret < 0 || n == 0 { #hintError } else {
+        entry_ok = bitAnd(hints.sec_in[0], entry_secret) == entry_secret && hints.dit_in[0] == dit_off;
+        vals_bad = !entry_ok
+            || loop k {
+                initial .bad = false;
+                while k < n && !bad;
+                sk = hints.sec_in[k];
+                dk = hints.dit_in[k];
+                bad' = sk < 0 || dk != dit_off && dk != dit_on;
+            }.bad;
+        if vals_bad { #hintError } else {
+            st = loop pc {
+                initial .code: CtStatus = #ok;
+                initial .sel = 0;
+                initial .dops = 0;
+                while pc < n && code == #ok;
+                m = prog[pc];
+                cur_s = hints.sec_in[pc];
+                cur_d = hints.dit_in[pc];
+                post = ct_step(m, cur_s, cur_d);
+                dp = dit_post(m, cur_d);
+                succ = ct_successors(m, pc);
+                bad = loop k {
+                    initial .c: CtStatus = #ok;
+                    while k < succ.len && c == #ok;
+                    s = succ[k];
+                    c' = if s < 0 || s >= n { #cfgError } else {
+                        ss = hints.sec_in[s];
+                        sd = hints.dit_in[s];
+                        if bitAnd(post, ss) != post || sd == dit_on && dp != dit_on { #hintMismatch } else {
+                            #ok
+                        }
+                    };
+                }.c;
+                call_bad = m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] && (m.imm < 0 || m.imm >= n);
+                code' = if post < 0 then #ctViolation else if call_bad then #cfgError else bad;
+                sel' = sel + (if m.kind == MOP_KIND[#ite] && is_sec(cur_s, CT_SPEC[#flagsBit]) then 1 else 0);
+                dops' = dops
+                    + (if cur_d == dit_on
+                        && m.kind == MOP_KIND[#setReg]
+                        && m.flag == SET_REG_OP[#mul] then 1 else 0);
+            };
+            match st.code {
+                #ok -> CtReport(mops: n, secret_selects: st.sel, dit_ops: st.dops),
+                #ctViolation -> #ctViolation,
+                #cfgError -> #cfgError,
+                #hintMismatch -> #hintMismatch,
+            }
+        }
+    }
+}
+
+/// Reads register [r] (`0` for `-1` / out-of-range).
+local reg(regs: [int], r: int) -> int = regs[r] else #outOfBounds -> @sentinel 0;
+
+/// Writes register [r] in place (`RC=1`), ignoring `-1`.
+local set_reg(regs: [int], r: int, v: int) -> [int] = if r >= 0 && r < regs.len { regs.set(r, v) } else {
+    regs
+};
+
+/// Concrete deterministic `MOp` interpreter producing the `(pc, address)` observation trace.
+///
+/// ## Params
+/// - [prog]: Flat micro-op program.
+/// - [regs0]: Initial register file.
+/// - [mem0]: Initial memory (8-byte words, byte address `8 * i`).
+/// - [fuel]: Maximum number of steps.
+///
+/// ## Returns
+/// [RunOut] with the observation trace.
+mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
+    wb = INT_SPEC[#wordBytes];
+    st = loop {
+        initial pc = 0;
+        initial steps = 0;
+        initial flag = false;
+        initial mem = mem0;
+        initial .regs = regs0;
+        initial .trace: [int] = [];
+        initial .trapped = false;
+        initial done = false;
+        while !done && steps < fuel && pc >= 0 && pc < prog.len;
+        m = prog[pc];
+        a = reg(regs, m.src1);
+        b = reg(regs, m.src2);
+        addr = a + m.imm;
+        widx = addr div wb;
+        is_mem = m.kind == MOP_KIND[#load] || m.kind == MOP_KIND[#store];
+        bad_mem = is_mem && (addr mod wb != 0 || widx < 0 || widx >= mem.len);
+        t0 = trace.push(pc);
+        trace' = if is_mem then t0.push(-1 - addr) else t0;
+        val = match MOP_KIND.inv[m.kind] {
+            #setReg -> match SET_REG_OP.inv[m.flag] {
+                #const -> m.imm,
+                #aluReg -> a + shl(b, max(m.imm, 0)),
+                #mul -> a * b,
+                (#aluImm | #outOfBounds) -> a + m.imm,
+            },
+            #load -> mem[widx] else #outOfBounds -> @sentinel 0,
+            #ite -> if flag then a else b,
+            #unmodeled -> bitXor(a, b),
+            (#store | #flags | #branch | #guard | #sys | #outOfBounds) -> 0,
+        };
+        writes = m.kind == MOP_KIND[#setReg]
+            || m.kind == MOP_KIND[#load]
+            || m.kind == MOP_KIND[#ite]
+            || m.kind == MOP_KIND[#unmodeled];
+        if !bad_mem {
+            if writes {
+                regs' = set_reg(regs, m.dst, val);
+            } else if m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#call] {
+                regs' = set_reg(regs, m.dst, 0);
+            };
+            if m.kind == MOP_KIND[#store] && widx >= 0 && widx < mem.len {
+                mem' = mem.set(widx, b);
+            };
+        };
+        flag' = if m.kind == MOP_KIND[#flags] then a < b else flag;
+        trapped' = bad_mem || m.kind == MOP_KIND[#guard];
+        done' = bad_mem || m.kind == MOP_KIND[#guard] || m.kind == MOP_KIND[#sys] && m.flag == SYS_FLAG[#ret];
+        pc' = if m.kind == MOP_KIND[#branch] && (m.flag == BRANCH_OP[#uncond] || flag) then m.imm else pc + 1;
+        steps' = steps + 1;
+    };
+    RunOut(trace: st.trace, regs: st.regs, trapped: st.trapped)
+}
+
+/// Verifies `ct_infer_hints` emits 0-length hints for an empty program and `ct_check` fails closed.
+test_ct_infer_hints_empty_prog() -> bool {
+    empty: [MOp] = [];
+    h = ct_infer_hints(empty, 1);
+    fail_closed = match ct_check(empty, h, 1) { #hintError -> true, _ -> false };
+    (h.sec_in.len, h.dit_in.len, fail_closed) == (0, 0, true)
+}

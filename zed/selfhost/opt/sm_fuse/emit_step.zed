@@ -1,0 +1,316 @@
+//! Consumer step inlining and `CollState` helpers for state-machine fusion.
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/emit_helpers.rs
+//!
+//! ## Architecture
+//! Provides the leaf emission helpers imported by `opt.sm_fuse.emit_product`:
+//! - [inline_consumer_body] clones one consumer step body for an emitted element.
+//! - [emit_consumer_step_at_push] wraps the consumer step in a `Gamma(alive, [br_dead, br_live])` guard
+//!   whenever early-exit is active.
+//! - [coll_state_vals], [coll_state_from_vals], [coll_state_lookup], [sm_append_vals], [sm_collect_val_tys],
+//!   and [sm_bind_non_tracked_params] eliminate repetitive loop boilerplate while keeping every emitter
+//!   function compact and statically bounds-checked.
+
+import opt.sm_fuse.emit_ir.{clone_plain_node, sm_remap_val, sm_set_region_results};
+import opt.sm_fuse.extract.{unwrap_loop_node};
+import opt.sm_fuse.types.{
+    CollState,
+    ConsumerAutomaton,
+    sm_emit_const_bool,
+    sm_emit_gamma_node,
+    sm_gamma_branches,
+    sm_get_int,
+    sm_new_region,
+    sm_node_ins,
+    sm_node_kind,
+    sm_node_outs,
+    sm_region_or_empty,
+    sm_region_slice,
+    sm_val_def_or_output,
+    sm_val_ty,
+};
+import zir.arr.{contains_int};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Flattens [cs] into a list of `ValueId`s (`slot_vals` followed by optional `alive_val`).
+coll_state_vals(cs: CollState) -> [ValueId] = match cs.alive_val {
+    #none -> cs.slot_vals,
+    #some(av) -> cs.slot_vals.push(av),
+};
+
+/// Unpacks a flat list of `ValueId`s back into a `CollState` matching [has_alive].
+coll_state_from_vals(vals: [ValueId], has_alive: bool) -> CollState {
+    if has_alive && vals.len > 0 {
+        CollState(slot_vals: vals.slice(0, vals.len - 1), alive_val: #some(vals[vals.len - 1]))
+    } else { CollState(slot_vals: vals, alive_val: #none) }
+}
+
+/// Looks up [vid] in [cmap], returning [fallback] when absent.
+coll_state_lookup(cmap: int ->? CollState, vid: ValueId, fallback: CollState) -> CollState = cmap.get(vid)
+    else #notFound -> @sentinel fallback;
+
+/// Appends every element of [extra] onto [base] and returns the combined list.
+sm_append_vals(base: [ValueId], extra: [ValueId]) -> [ValueId] = loop i {
+    initial .acc = base;
+    while i < extra.len;
+    acc' = acc.push(extra[i]);
+}.acc;
+
+/// Collects the `ZirType` of every `ValueId` in [vals] from [m].
+sm_collect_val_tys(m: ZirModule, vals: [ValueId]) -> [ZirType] = loop i {
+    initial .acc: [ZirType] = [];
+    while i < vals.len;
+    acc' = acc.push(sm_val_ty(m, vals[i]));
+}.acc;
+
+/// Maps every parameter in [src_params] except [skip_idx] to sequential entries of [dst_vals], extending
+/// [base_vm].
+sm_bind_non_tracked_params(
+    base_vm: int ->? ValueId,
+    src_params: [ValueId],
+    dst_vals: [ValueId],
+    skip_idx: int,
+) -> int ->? ValueId = loop pi {
+    initial .vm = base_vm;
+    initial .k = 0;
+    while pi < src_params.len;
+    if pi != skip_idx {
+        if k < dst_vals.len {
+            vm' = vm.set(src_params[pi], dst_vals[k]);
+        };
+        k' = k + 1;
+    };
+}.vm;
+
+/// Returns `true` iff any value in [xs] is present in [flag_map].
+local any_in_map(xs: [ValueId], flag_map: int ->? bool) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = flag_map.contains(xs[i]);
+}.hit;
+
+/// Inserts every value in [xs] into [flag_map].
+local mark_vals(flag_map: int ->? bool, xs: [ValueId]) -> int ->? bool = loop i {
+    initial .acc = flag_map;
+    while i < xs.len;
+    acc' = acc.set(xs[i], true);
+}.acc;
+
+/// Seeds `br_run` parameter mappings into [vm] when [outer_nid] is wrapped in a guard `Gamma`.
+sm_seed_guard_params(
+    m: ZirModule,
+    outer_nid: NodeId,
+    guard_cond: #none | #some(ValueId),
+    vm: int ->? ValueId,
+) -> int ->? ValueId = match guard_cond {
+    #none -> vm,
+    #some(_) -> {
+        g_ins = sm_node_ins(m, outer_nid);
+        brs = sm_gamma_branches(m, outer_nid);
+        if brs.len == 2 {
+            bparams = sm_region_or_empty(m, brs[1]).params;
+            loop ci {
+                initial .acc = vm;
+                while ci + 1 < g_ins.len && ci < bparams.len;
+                acc' = acc.set(bparams[ci], g_ins[ci + 1]);
+            }.acc
+        } else { vm }
+    },
+};
+
+/// Collects all elements of [xs] except [skip_idx], resolving `br_run` params through [outer_nid] if guarded.
+sm_resolve_inits_skip(
+    m: ZirModule,
+    outer_nid: NodeId,
+    guard_cond: #none | #some(ValueId),
+    xs: [ValueId],
+    skip_idx: int,
+) -> [ValueId] {
+    g_ins: [ValueId] = match guard_cond { #none -> [], #some(_) -> sm_node_ins(m, outer_nid) };
+    loop i {
+        initial .acc: [ValueId] = [];
+        while i < xs.len;
+        if i != skip_idx {
+            v = xs[i];
+            rv = if g_ins.len > 0 {
+                match sm_val_def_or_output(m, v).origin {
+                    #regionParam(_, pi) -> sm_get_int(g_ins, pi + 1, v),
+                    #nodeOutput(_, _) -> v,
+                }
+            } else { v };
+            acc' = acc.push(rv);
+        };
+    }.acc
+}
+
+/// Pairs live outputs of [outer_nid] (excluding [skip_slot]) with [fused_slice] via `unwrap_loop_node`.
+sm_pair_outer_rewires(m: ZirModule, outer_nid: NodeId, skip_slot: int, fused_slice: [ValueId]) -> (
+    [ValueId],
+    [ValueId],
+) = match unwrap_loop_node(m, outer_nid) {
+    #none -> ([], []),
+    #some(ul) -> {
+        outs = sm_node_outs(m, outer_nid);
+        st = loop oi {
+            initial .old_acc: [ValueId] = [];
+            initial .new_acc: [ValueId] = [];
+            while oi < ul.out_map.len && oi < outs.len;
+            slot = ul.out_map[oi];
+            if slot != skip_slot {
+                pos = if slot < skip_slot then slot else slot - 1;
+                (old_acc', new_acc') = match fused_slice[pos] {
+                    #outOfBounds -> (old_acc, new_acc),
+                    nv -> (old_acc.push(outs[oi]), new_acc.push(nv)),
+                };
+            };
+        };
+        (st.old_acc, st.new_acc)
+    },
+};
+
+/// Clones the true-branch nodes of a short-circuit continuation `Gamma` when `cont_extra` lives inside it.
+local maybe_clone_sc_extra(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    cont_v: ValueId,
+    nid: NodeId,
+    dst_rid: RegionId,
+    vm: int ->? ValueId,
+) -> (ZirModule, int ->? ValueId) = match cons.early_exit {
+    #none -> (m, vm),
+    #some(ee) -> if vm.contains(ee.cont_extra) || !contains_int(sm_node_outs(m, nid), cont_v) {
+        (m, vm)
+    } else {
+        match sm_node_kind(m, nid) {
+            #gamma(bs) -> {
+                brs = sm_region_slice(m, bs);
+                g_ins = sm_node_ins(m, nid);
+                br1 = sm_get_int(brs, 1, -1);
+                bt = sm_region_or_empty(m, br1);
+                bparams = bt.params;
+                bnodes = bt.nodes;
+                vm0 = loop ci {
+                    initial .acc = vm;
+                    while ci + 1 < g_ins.len && ci < bparams.len;
+                    acc' = acc.set(bparams[ci], sm_remap_val(vm, g_ins[ci + 1]));
+                }.acc;
+                st = loop bi {
+                    initial .cm = m;
+                    initial .bvm = vm0;
+                    while bi < bnodes.len;
+                    (cm1, _, bvm1) = clone_plain_node(cm, bnodes[bi], dst_rid, bvm);
+                    cm' = cm1;
+                    bvm' = bvm1;
+                };
+                (st.cm, st.bvm)
+            },
+            _ -> (m, vm),
+        }
+    },
+};
+
+/// Inlines the consumer step body into [dst_rid] for emitted element [elem_v], starting from [state_in],
+/// returning `(updated_module, next_state)`.
+inline_consumer_body(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    dst_rid: RegionId,
+    elem_v: ValueId,
+    state_in: CollState,
+) -> (ZirModule, CollState) = match m.regions[cons.body_region] {
+    #outOfBounds -> (m, state_in),
+    creg -> {
+        vmap0 = sm_seed_guard_params(
+            m,
+            cons.outer_node,
+            cons.guard_cond,
+            sm_bind_non_tracked_params(
+                Map().set(cons.elem_val, elem_v),
+                creg.params,
+                state_in.slot_vals,
+                cons.idx_slot,
+            ),
+        );
+        idx_p = sm_get_int(creg.params, cons.idx_slot, -1);
+        dead0: int ->? bool = Map().set(idx_p, true);
+        cont_v = sm_get_int(creg.results, 0, -1);
+        // Clone consumer body nodes, skipping element load, `ArrayLen(mid)`, and index/bounds chains.
+        st = loop ni {
+            initial .cm = m;
+            initial .vm = vmap0;
+            initial .dead = dead0;
+            while ni < creg.nodes.len;
+            nid = creg.nodes[ni];
+            if nid != cons.elem_load_node {
+                if contains_int(cons.mid_len_nodes, nid) || any_in_map(sm_node_ins(cm, nid), dead) {
+                    (cm1, vm1) = maybe_clone_sc_extra(cm, cons, cont_v, nid, dst_rid, vm);
+                    cm' = cm1;
+                    vm' = vm1;
+                    dead' = mark_vals(dead, sm_node_outs(cm1, nid));
+                } else {
+                    (cm1, _, vm1) = clone_plain_node(cm, nid, dst_rid, vm);
+                    cm' = cm1;
+                    vm' = vm1;
+                };
+            };
+        };
+        // Collect updated consumer state values from `creg.results[s + 1]`.
+        next_slots = loop s {
+            initial .acc: [ValueId] = [];
+            while s < creg.params.len;
+            if s != cons.idx_slot && s + 1 < creg.results.len {
+                acc' = acc.push(sm_remap_val(st.vm, creg.results[s + 1]));
+            };
+        }.acc;
+        next_alive: #none | #some(ValueId) = match cons.early_exit {
+            #none -> #none,
+            #some(ee) -> #some(sm_remap_val(st.vm, ee.cont_extra)),
+        };
+        (st.cm, CollState(slot_vals: next_slots, alive_val: next_alive))
+    },
+};
+
+/// Emits one fused consumer step at an `ArrayPush` emission site in [dst_rid].
+///
+/// When `state_in.alive_val` is `#some(alive_v)`, wraps the consumer step in
+/// `Gamma(alive_v, [br_dead(pass-through), br_live(inline_consumer_body)])`.
+emit_consumer_step_at_push(
+    m: ZirModule,
+    cons: ConsumerAutomaton,
+    dst_rid: RegionId,
+    elem_v: ValueId,
+    state_in: CollState,
+) -> (ZirModule, CollState) {
+    match state_in.alive_val {
+        #none -> inline_consumer_body(m, cons, dst_rid, elem_v, state_in),
+        #some(alive_v) -> {
+            caps = state_in.slot_vals.push(elem_v);
+            cap_tys = sm_collect_val_tys(m, caps);
+            out_tys = sm_collect_val_tys(m, state_in.slot_vals).push(#bool);
+            // Branch 0 (`br_dead`): pass consumer state through unchanged and emit `alive' = false`.
+            (m1, br_dead, dp) = sm_new_region(m, #gammaBranch, cap_tys);
+            (m2, _, f_val) = sm_emit_const_bool(m1, br_dead, false);
+            dead_res = dp.slice(0, state_in.slot_vals.len).push(f_val);
+            m3 = sm_set_region_results(m2, br_dead, dead_res);
+            // Branch 1 (`br_live`): execute consumer step on `elem_v`.
+            (m4, br_live, lp) = sm_new_region(m3, #gammaBranch, cap_tys);
+            live_in_slots = lp.slice(0, state_in.slot_vals.len);
+            live_elem = sm_get_int(lp, state_in.slot_vals.len, elem_v);
+            (m5, live_next) = inline_consumer_body(
+                m4,
+                cons,
+                br_live,
+                live_elem,
+                CollState(slot_vals: live_in_slots, alive_val: #some(alive_v)),
+            );
+            live_alive = match live_next.alive_val { #some(av) -> av, #none -> alive_v };
+            m6 = sm_set_region_results(m5, br_live, live_next.slot_vals.push(live_alive));
+            (m7, _, g_outs) = sm_emit_gamma_node(m6, dst_rid, alive_v, caps, [br_dead, br_live], out_tys);
+            next_slots = g_outs.slice(0, state_in.slot_vals.len);
+            next_alive: #none | #some(ValueId) = #some(sm_get_int(g_outs, state_in.slot_vals.len, alive_v));
+            (m7, CollState(slot_vals: next_slots, alive_val: next_alive))
+        },
+    }
+}

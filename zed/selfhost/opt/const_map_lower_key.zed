@@ -1,0 +1,425 @@
+//! Constant-map key extraction (scalars and nested constant tuples), `MapMake` / `MapInverse` entry decoding,
+//! region parent/preorder traversal, and Bug #20 `Gamma`/`ElseHandle` capture-region helpers.
+//!
+//! Mirrors: crates/zed-opt/src/const_map_key.rs
+
+import ds.id.{fill_bools, set_bool};
+import zir.ir.{
+    ZirModule,
+    zir_const_val,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_node_inputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind};
+import zir.facts.{ZirType};
+
+/// File-local numeric constants.
+local K = { #noId -> -1 };
+
+/// Maximum nesting depth for constant tuple keys (`value_const_key_bounded`).
+MAX_CONST_KEY_DEPTH = 8;
+
+/// Compile-time constant map key supporting scalars and nested constant tuples.
+///
+/// ## Variants
+/// - [#int]: Exact integer key.
+/// - [#bool]: Boolean key.
+/// - [#atom]: Interned atom symbol raw identifier.
+/// - [#str]: UTF-8 string key.
+/// - [#tuple]: Nested tuple of constant keys.
+type ZirConstKey = #int(int) | #bool(bool) | #atom(int) | #str(Utf8String) | #tuple([ZirConstKey]);
+
+/// Deduplicated constant-map entry with optional scalar key constant ID (`-1` for tuple keys).
+///
+/// ## Fields
+/// - [key]: Constant map key.
+/// - [key_cid]: Constant-pool ID of the key, or `-1` for tuple keys.
+/// - [val_cid]: Constant-pool ID of the mapped value.
+struct ZirConstMapEntry { key: ZirConstKey, key_cid: int, val_cid: int }
+
+/// Parent `(region, node)` pointer for a child region (`parent_nid == -1` when root).
+struct RegionParent { parent_rid: int, parent_nid: int }
+
+/// Child region and its parameter skip offset (`0` for `Gamma`/`ElseBody`, `1` for `ElseHandler`).
+struct ChildCapRegion { rid: int, param_skip: int }
+
+/// Capture input offset and child regions for `Gamma` or `ElseHandle`.
+struct ChildCapInfo { cap_off: int, kids: [ChildCapRegion] }
+
+/// Preorder region list and per-region `@cryptosafe` mask.
+struct PreorderCrypto { preorder: [int], in_crypto: [bool] }
+
+/// Sentinel [ZirConstMapEntry] for typed fallback construction.
+zir_const_map_entry_default() -> ZirConstMapEntry = ZirConstMapEntry(
+    key: #int(0),
+    key_cid: K[#noId],
+    val_cid: K[#noId],
+);
+
+/// Sentinel [RegionParent] indicating a top-level region with no parent node.
+region_parent_none() -> RegionParent = RegionParent(parent_rid: K[#noId], parent_nid: K[#noId]);
+
+/// Replaces slot [idx] of `[ZirConstMapEntry]` in place (`RC=1`) when [idx] is in bounds.
+zir_set_entry(arr: [ZirConstMapEntry], idx: int, val: ZirConstMapEntry) -> [ZirConstMapEntry] {
+    res = if idx >= 0 && idx < arr.len { arr.set(idx, val) } else { arr };
+    res
+}
+
+/// Replaces slot [idx] of `[RegionParent]` in place (`RC=1`) when [idx] is in bounds.
+local set_region_parent(arr: [RegionParent], idx: int, val: RegionParent) -> [RegionParent] {
+    res = if idx >= 0 && idx < arr.len { arr.set(idx, val) } else { arr };
+    res
+}
+
+/// Checks structural equality between two [ZirConstKey] values (including nested tuples).
+zir_const_key_eq(a: ZirConstKey, b: ZirConstKey) -> bool = match a {
+    #int(x) -> match b { #int(y) -> x == y, _ -> false },
+    #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+    #atom(x) -> match b { #atom(y) -> x == y, _ -> false },
+    #str(x) -> match b { #str(y) -> x == y, _ -> false },
+    #tuple(xs) -> match b {
+        #tuple(ys) -> if xs.len != ys.len { false } else {
+            loop i {
+                initial .ok = true;
+                while i < xs.len && ok;
+                ok' = zir_const_key_eq(xs[i], ys[i]);
+            }.ok
+        },
+        _ -> false,
+    },
+};
+
+/// Finds the index of [key] in [entries], or `-1` when absent.
+zir_find_key_index(entries: [ZirConstMapEntry], key: ZirConstKey) -> int = loop i {
+    initial .found = K[#noId];
+    while i < entries.len && found < 0;
+    if zir_const_key_eq(entries[i].key, key) {
+        found' = i;
+    };
+}.found;
+
+/// Converts a scalar `ConstVal` to a [ZirConstKey], or `#none` when unsupported.
+zir_const_key_from_const_val(cv: ConstVal) -> #none | #some(ZirConstKey) = match cv {
+    #int(n) -> #some(#int(n)),
+    #bool(b) -> #some(#bool(b)),
+    #atom(sym) -> #some(#atom(sym.raw)),
+    #str(s) -> #some(#str(s)),
+    _ -> #none,
+};
+
+/// Returns the `ConstId` producing [vid], or `-1` when [vid] is not a direct `#constVal` output.
+value_const_id(m: ZirModule, vid: int) -> int {
+    res = if vid >= 0 && vid < m.values.len {
+        vd = m.values[vid];
+        match vd.origin {
+            #nodeOutput(nid, idx) -> if idx == 0 && nid >= 0 && nid < m.nodes.len {
+                match m.nodes[nid].kind { #constVal(cid) -> cid, _ -> K[#noId] }
+            } else { K[#noId] },
+            #regionParam(_, _) -> K[#noId],
+        }
+    } else { K[#noId] };
+    res
+}
+
+/// Bounded extraction of a scalar or nested tuple [ZirConstKey] and optional `ConstId` (`-1` for tuples).
+local value_const_key_bounded(m: ZirModule, vid: int, depth: int) -> #none | #some((ZirConstKey, int)) {
+    res = if depth > 0 && vid >= 0 && vid < m.values.len {
+        vd = m.values[vid];
+        match vd.origin {
+            #nodeOutput(nid, idx) -> if idx == 0 && nid >= 0 && nid < m.nodes.len {
+                match m.nodes[nid].kind {
+                    #constVal(cid) -> match zir_const_val(m, cid) {
+                        #none -> #none,
+                        #some(cv) -> match zir_const_key_from_const_val(cv) {
+                            #none -> #none,
+                            #some(k) -> #some((k, cid)),
+                        },
+                    },
+                    #prim(#tupleMake) -> match zir_node_inputs(m, nid) {
+                        #none -> #none,
+                        #some(ins) -> {
+                            st = loop i {
+                                initial .elems: [ZirConstKey] = [];
+                                initial .ok = true;
+                                while i < ins.len && ok;
+                                match value_const_key_bounded(m, ins[i], depth - 1) {
+                                    #none -> {
+                                        ok' = false;
+                                    },
+                                    #some(pair) -> {
+                                        elems*.push(pair[0]);
+                                    },
+                                };
+                            };
+                            if st.ok { #some((#tuple(st.elems), K[#noId])) } else { #none }
+                        },
+                    },
+                    _ -> #none,
+                }
+            } else { #none },
+            #regionParam(_, _) -> #none,
+        }
+    } else { #none };
+    res
+}
+
+/// Extracts a scalar or nested tuple [ZirConstKey] and optional `ConstId` from [vid].
+value_const_key(m: ZirModule, vid: int) -> #none | #some((ZirConstKey, int)) = value_const_key_bounded(
+    m,
+    vid,
+    MAX_CONST_KEY_DEPTH,
+);
+
+/// Extracts deduplicated constant-map entries from a `#mapMake` node [nid] (last-wins, insertion-ordered).
+extract_map_make_entries(m: ZirModule, nid: int) -> #none | #some([ZirConstMapEntry]) {
+    res = if nid >= 0 && nid < m.nodes.len {
+        match m.nodes[nid].kind {
+            #prim(#mapMake) -> match zir_node_inputs(m, nid) {
+                #none -> #none,
+                #some(ins) -> if ins.len mod 2 != 0 { #none } else {
+                    st = loop {
+                        initial i = 0;
+                        initial .entries: [ZirConstMapEntry] = [];
+                        initial .ok = true;
+                        while i + 1 < ins.len && ok;
+                        k_vid = ins[i];
+                        v_vid = ins[i + 1];
+                        val_cid = value_const_id(m, v_vid);
+                        if val_cid < 0 {
+                            ok' = false;
+                        } else {
+                            match value_const_key(m, k_vid) {
+                                #none -> {
+                                    ok' = false;
+                                },
+                                #some(kp) -> {
+                                    key = kp[0];
+                                    key_cid = kp[1];
+                                    idx = zir_find_key_index(entries, key);
+                                    e = ZirConstMapEntry(key:, key_cid:, val_cid:);
+                                    entries' = if idx >= 0 { zir_set_entry(entries, idx, e) } else {
+                                        entries.push(e)
+                                    };
+                                },
+                            };
+                        };
+                        i' = i + 2;
+                    };
+                    if st.ok { #some(st.entries) } else { #none }
+                },
+            },
+            _ -> #none,
+        }
+    } else { #none };
+    res
+}
+
+/// Inverts `(k, v) -> (v, k)` on constant-map [entries], returning `#none` on duplicate or unsupported
+/// values.
+invert_const_entries(m: ZirModule, entries: [ZirConstMapEntry]) -> #none | #some([ZirConstMapEntry]) {
+    st = loop i {
+        initial .out: [ZirConstMapEntry] = [];
+        initial .ok = true;
+        while i < entries.len && ok;
+        e = entries[i];
+        if e.key_cid < 0 {
+            ok' = false;
+        } else {
+            match zir_const_val(m, e.val_cid) {
+                #none -> {
+                    ok' = false;
+                },
+                #some(cv) -> match zir_const_key_from_const_val(cv) {
+                    #none -> {
+                        ok' = false;
+                    },
+                    #some(inv_key) -> if zir_find_key_index(out, inv_key) >= 0 {
+                        ok' = false;
+                    } else {
+                        out*.push(ZirConstMapEntry(key: inv_key, key_cid: e.val_cid, val_cid: e.key_cid));
+                    },
+                },
+            };
+        };
+    };
+    if st.ok { #some(st.out) } else { #none }
+}
+
+/// Returns `(cap_off, kids)` for `Gamma` and `ElseHandle` region-carrying nodes (`child_capture_regions`).
+child_capture_regions(m: ZirModule, kind: NodeKind) -> #none | #some(ChildCapInfo) = match kind {
+    #gamma(branches) -> {
+        brs: [int] = match zir_region_pool_slice(m, branches) { #some(v) -> v, #none -> [] };
+        kids = loop i {
+            initial .acc: [ChildCapRegion] = [];
+            while i < brs.len;
+            acc*.push(ChildCapRegion(rid: brs[i], param_skip: 0));
+        }.acc;
+        #some(ChildCapInfo(cap_off: 1, kids:))
+    },
+    #elseHandle(body, arms_sp, default_arm) -> {
+        arms: [ElseArm] = match zir_else_arms(m, arms_sp) { #some(v) -> v, #none -> [] };
+        k0: [ChildCapRegion] = [ChildCapRegion(rid: body, param_skip: 0)];
+        k1 = loop i {
+            initial .acc = k0;
+            while i < arms.len;
+            acc*.push(ChildCapRegion(rid: arms[i].handler, param_skip: 1));
+        }.acc;
+        k2 = match default_arm {
+            #some(def_rid) -> k1.push(ChildCapRegion(rid: def_rid, param_skip: 1)),
+            #none -> k1,
+        };
+        #some(ChildCapInfo(cap_off: 0, kids: k2))
+    },
+    _ -> #none,
+};
+
+/// Pushes all direct child regions of [kind] onto parallel `(rids, cryptos)` stacks.
+push_child_regions_crypto(m: ZirModule, kind: NodeKind, crypto: bool, rids_in: [int], cryptos_in: [bool]) -> (
+    [int],
+    [bool],
+) = match kind {
+    #theta(body) -> (rids_in.push(body), cryptos_in.push(crypto)),
+    #lambda(body, _, _) -> (rids_in.push(body), cryptos_in.push(crypto)),
+    #gamma(sp) -> push_pool_regions(m, sp, crypto, rids_in, cryptos_in),
+    #parFork(_, _, _, sp) -> push_pool_regions(m, sp, crypto, rids_in, cryptos_in),
+    #dagSchedule(_, sp, _) -> push_pool_regions(m, sp, crypto, rids_in, cryptos_in),
+    #parBool(_, full_scan, sp) -> push_pool_regions(m, sp, crypto || full_scan, rids_in, cryptos_in),
+    #elseHandle(body, arms_sp, def_arm) -> {
+        r1 = rids_in.push(body);
+        c1 = cryptos_in.push(crypto);
+        arms: [ElseArm] = match zir_else_arms(m, arms_sp) { #some(v) -> v, #none -> [] };
+        st = loop i {
+            initial .rs = r1;
+            initial .cs = c1;
+            while i < arms.len;
+            rs*.push(arms[i].handler);
+            cs*.push(crypto);
+        };
+        match def_arm { #some(d) -> (st.rs.push(d), st.cs.push(crypto)), #none -> (st.rs, st.cs) }
+    },
+    _ -> (rids_in, cryptos_in),
+};
+
+/// Appends every `RegionId` in `m.region_pool[sp]` onto `(rids_in, cryptos_in)`.
+local push_pool_regions(m: ZirModule, sp: IdSpan, crypto: bool, rids_in: [int], cryptos_in: [bool]) -> (
+    [int],
+    [bool],
+) {
+    brs: [int] = match zir_region_pool_slice(m, sp) { #some(v) -> v, #none -> [] };
+    st = loop i {
+        initial .rs = rids_in;
+        initial .cs = cryptos_in;
+        while i < brs.len;
+        rs*.push(brs[i]);
+        cs*.push(crypto);
+    };
+    (st.rs, st.cs)
+}
+
+/// Computes an iterative DFS region preorder and per-region `@cryptosafe` flag.
+compute_region_preorder_and_crypto(m: ZirModule) -> PreorderCrypto {
+    seed = loop fi {
+        initial .rs: [int] = [];
+        initial .cs: [bool] = [];
+        while fi < m.funcs.len;
+        rs*.push(m.funcs[fi].body);
+        cs*.push(zir_is_cryptosafe_func(m, fi));
+    };
+    st = loop {
+        initial .rs = seed.rs;
+        initial .cs = seed.cs;
+        initial .pre: [int] = [];
+        initial .in_cr = fill_bools(m.regions.len, false);
+        while rs.len > 0 && cs.len > 0;
+        (rs1, rid) = rs.pop();
+        (cs1, cr) = cs.pop();
+        if rid >= 0 && rid < m.regions.len {
+            in_cr' = set_bool(in_cr, rid, cr);
+            pre*.push(rid);
+            reg = m.regions[rid];
+            pushed = loop ni {
+                initial .r_acc = rs1;
+                initial .c_acc = cs1;
+                while ni < reg.nodes.len;
+                nid = reg.nodes[ni];
+                if nid >= 0 && nid < m.nodes.len {
+                    (r2, c2) = push_child_regions_crypto(m, m.nodes[nid].kind, cr, r_acc, c_acc);
+                    r_acc' = r2;
+                    c_acc' = c2;
+                };
+            };
+            rs' = pushed.r_acc;
+            cs' = pushed.c_acc;
+        } else {
+            rs' = rs1;
+            cs' = cs1;
+        };
+    };
+    PreorderCrypto(preorder: st.pre, in_crypto: st.in_cr)
+}
+
+/// Builds a dense `RegionId -> RegionParent` table for all regions in [preorder].
+build_region_parents(m: ZirModule, preorder: [int]) -> [RegionParent] {
+    init_parents = loop i {
+        initial .acc: [RegionParent] = [];
+        while i < m.regions.len;
+        acc*.push(region_parent_none());
+    }.acc;
+    loop pi {
+        initial .parents = init_parents;
+        while pi < preorder.len;
+        rid = preorder[pi];
+        if rid >= 0 && rid < m.regions.len {
+            reg = m.regions[rid];
+            parents' = loop ni {
+                initial .p = parents;
+                while ni < reg.nodes.len;
+                nid = reg.nodes[ni];
+                if nid >= 0 && nid < m.nodes.len {
+                    (kids, _) = push_child_regions_crypto(m, m.nodes[nid].kind, false, [], []);
+                    p' = loop ki {
+                        initial .q = p;
+                        while ki < kids.len;
+                        q' = set_region_parent(q, kids[ki], RegionParent(parent_rid: rid, parent_nid: nid));
+                    }.q;
+                };
+            }.p;
+        };
+    }.parents
+}
+
+/// Returns `true` iff any `Gamma` node in [m] has a constant `Bool` or `Int` scrutinee
+/// (`has_const_cond_gamma`).
+has_const_cond_gamma(m: ZirModule) -> bool = loop nid {
+    initial .found = false;
+    while nid < m.nodes.len && !found;
+    is_g = match m.nodes[nid].kind { #gamma(_) -> true, _ -> false };
+    if is_g {
+        ins: [int] = match zir_node_inputs(m, nid) { #some(v) -> v, #none -> [] };
+        if ins.len > 0 {
+            cid = value_const_id(m, ins[0]);
+            if cid >= 0 {
+                found' = match zir_const_val(m, cid) {
+                    #some(#bool(_)) -> true,
+                    #some(#int(_)) -> true,
+                    _ -> false,
+                };
+            };
+        };
+    };
+}.found;
+
+/// Returns `true` iff [ty] can hold `#notFound` (raw symbol ID [not_found_raw], or `-1` when uninterned).
+type_can_hold_not_found(ty: ZirType, not_found_raw: int) -> bool = match ty {
+    #unknown -> true,
+    #atomAny -> true,
+    #atomSym(sym) -> not_found_raw >= 0 && sym.raw == not_found_raw,
+    #union(arms) -> loop i {
+        initial .hit = false;
+        while i < arms.len && !hit;
+        hit' = type_can_hold_not_found(arms[i], not_found_raw);
+    }.hit,
+    _ -> false,
+};

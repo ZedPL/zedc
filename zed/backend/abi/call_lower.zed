@@ -1,0 +1,281 @@
+//! Declarative ABI call-signature lowering parameterized strictly by `AbiSpec`
+//! (`zed/backend/abi/call_lower.zed`, `design/05-04 §7.3`).
+//!
+//! Pure module (`PortCaps = []`). Handles SysV AMD64 (`rdi..r9`, `xmm0..xmm7`, `al` vararg XMM count,
+//! `(rax, rdx)` `Word`), Win64 x64 (4 shared slots `rcx/xmm0..r9/xmm3`, 32 B shadow space, hidden `rcx` sret
+//! on C ABI vs `(rax, rdx)` on Zed `fastcc`), AAPCS64 Linux, Apple ARM64 (all variadics on stack + packed
+//! `< 8 B` stack args), Windows ARM64, and Wasm32 WASI (multi-value `(i64, i64)` or linear-memory
+//! out-pointer).
+
+import consts.{ABI_GEOM, NO_REG};
+import spec.{AbiSpec, ISA_KIND};
+import util.{align_up, gi};
+
+/// Calling convention tags (`#c` external OS ABI vs `#fastcc` internal Zed ABI).
+CALL_CONV = { #c <-> 0, #fastcc <-> 1 };
+
+/// Lowerable ABI argument/return kind tags (`0..=6`).
+ARG_KIND = { #i64 <-> 0, #f64 <-> 1, #word16 <-> 2, #i32 <-> 3, #i16 <-> 4, #i8 <-> 5, #void <-> 6 };
+
+/// Lowered ABI argument/return placement kind tags (`0..=5`).
+LOC_KIND = { #gpr <-> 0, #vec <-> 1, #gprPair <-> 2, #stack <-> 3, #byPtrGpr <-> 4, #wasmVal <-> 5 };
+
+local ARG_SIZE = {
+    #i64 -> ABI_GEOM[#wordBytes],
+    #f64 -> ABI_GEOM[#wordBytes],
+    #word16 -> ABI_GEOM[#vecSpillBytes],
+    #i32 -> 4,
+    #i16 -> 2,
+    #i8 -> 1,
+    #void -> 0,
+};
+
+/// Calling convention ID for standard platform C ABI.
+CALL_CONV_C = CALL_CONV[#c];
+
+/// Calling convention ID for internal Zed fast calling convention.
+CALL_CONV_FASTCC = CALL_CONV[#fastcc];
+
+/// Argument kind ID for 64-bit integer scalar arguments.
+ARG_I64 = ARG_KIND[#i64];
+
+/// Argument kind ID for 64-bit IEEE-754 floating-point arguments.
+ARG_F64 = ARG_KIND[#f64];
+
+/// Argument kind ID for 16-byte homogeneous pair / word16 arguments.
+ARG_WORD16 = ARG_KIND[#word16];
+
+/// Argument kind ID for 16-bit integer scalar arguments.
+ARG_I16 = ARG_KIND[#i16];
+
+/// Argument kind ID for 8-bit integer scalar arguments.
+ARG_I8 = ARG_KIND[#i8];
+
+/// Lowered argument location ID for a two-GPR register pair.
+LOC_GPR_PAIR = LOC_KIND[#gprPair];
+
+/// Lowered argument location ID for an outgoing stack slot.
+LOC_STACK = LOC_KIND[#stack];
+
+/// Lowered argument location ID for an indirect pointer passed in a GPR.
+LOC_BY_PTR_GPR = LOC_KIND[#byPtrGpr];
+
+/// Lowered argument location ID for a WebAssembly value-stack operand.
+LOC_WASM_VAL = LOC_KIND[#wasmVal];
+
+/// Lowered ABI placement for a single call argument.
+struct ArgLoc { kind: int, reg0: int, reg1: int, stack_off: int, size_bytes: int }
+
+/// Complete ABI-driven call-lowering plan for one call site or function signature.
+struct CallPlan {
+    arg_locs: [ArgLoc],
+    uses_hidden_sret: bool,
+    sret_reg: int,
+    ret_kind: int,
+    ret_reg0: int,
+    ret_reg1: int,
+    al_vec_count: int,
+    shadow_bytes: int,
+    out_stack_bytes: int,
+}
+
+/// Loop-carried argument placement cursor tracking GPR, vector, and stack-offset consumption.
+local struct ArgCursor { locs: [ArgLoc], g_idx: int, v_idx: int, stk: int }
+
+/// Returns the natural ABI byte size (`8` or `16`) for argument kind tag [k].
+local arg_natural_size(k: int) -> int = match ARG_KIND.inv[k] { #outOfBounds -> 0, tag -> ARG_SIZE[tag] };
+
+/// Lowers a Wasm32 call signature into flat stack-slot parameter and return locations.
+local lower_wasm_call(arg_kinds: [int], ret_kind: int, call_conv: int) -> CallPlan {
+    locs = loop i {
+        initial .out: [ArgLoc] = [];
+        while i < arg_kinds.len;
+        k = gi(arg_kinds, i, ARG_KIND[#i64]);
+        out*.push(
+            ArgLoc(
+                kind: LOC_KIND[#wasmVal],
+                reg0: i,
+                reg1: NO_REG,
+                stack_off: 0,
+                size_bytes: arg_natural_size(k),
+            ),
+        );
+    }.out;
+    use_out_ptr = ret_kind == ARG_KIND[#word16] && call_conv == CALL_CONV[#c];
+    CallPlan(
+        arg_locs: locs,
+        uses_hidden_sret: use_out_ptr,
+        sret_reg: if use_out_ptr then 0 else NO_REG,
+        ret_kind: if ret_kind == ARG_KIND[#void] then NO_REG else LOC_KIND[#wasmVal],
+        ret_reg0: if ret_kind == ARG_KIND[#void] then NO_REG else 0,
+        ret_reg1: if ret_kind == ARG_KIND[#word16] && !use_out_ptr then 1 else NO_REG,
+        al_vec_count: 0,
+        shadow_bytes: 0,
+        out_stack_bytes: 0,
+    )
+}
+
+/// Places one Win64 x64 argument consuming a shared `(g_idx, v_idx)` register/shadow-slot index.
+local step_shared_slot_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int, sz: int) -> ArgCursor {
+    slot = cur.g_idx;
+    if k == ARG_KIND[#word16] && call_conv == CALL_CONV[#fastcc] {
+        if slot + 1 < spec.gpr_arg_regs.len {
+            loc = ArgLoc(
+                kind: LOC_KIND[#gprPair],
+                reg0: gi(spec.gpr_arg_regs, slot, 1),
+                reg1: gi(spec.gpr_arg_regs, slot + 1, 2),
+                stack_off: 0,
+                size_bytes: ABI_GEOM[#vecSpillBytes],
+            );
+            ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 2, v_idx: cur.v_idx, stk: cur.stk)
+        } else {
+            loc = ArgLoc(
+                kind: LOC_KIND[#stack],
+                reg0: NO_REG,
+                reg1: NO_REG,
+                stack_off: cur.stk,
+                size_bytes: ABI_GEOM[#vecSpillBytes],
+            );
+            ArgCursor(
+                locs: cur.locs.push(loc),
+                g_idx: spec.gpr_arg_regs.len,
+                v_idx: cur.v_idx,
+                stk: cur.stk + ABI_GEOM[#vecSpillBytes],
+            )
+        }
+    } else if slot >= spec.gpr_arg_regs.len {
+        ArgCursor(
+            locs: cur.locs.push(
+                ArgLoc(
+                    kind: LOC_KIND[#stack],
+                    reg0: NO_REG,
+                    reg1: NO_REG,
+                    stack_off: cur.stk,
+                    size_bytes: sz,
+                ),
+            ),
+            g_idx: slot + 1,
+            v_idx: cur.v_idx,
+            stk: cur.stk + ABI_GEOM[#wordBytes],
+        )
+    } else if k == ARG_KIND[#f64] {
+        loc = ArgLoc(
+            kind: LOC_KIND[#vec],
+            reg0: gi(spec.vec_arg_regs, slot, 0),
+            reg1: NO_REG,
+            stack_off: 0,
+            size_bytes: ABI_GEOM[#wordBytes],
+        );
+        ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 1, v_idx: cur.v_idx + 1, stk: cur.stk)
+    } else {
+        loc_k = if k == ARG_KIND[#word16]
+            && call_conv == CALL_CONV[#c] then LOC_KIND[#byPtrGpr] else LOC_KIND[#gpr];
+        loc = ArgLoc(
+            kind: loc_k,
+            reg0: gi(spec.gpr_arg_regs, slot, 1),
+            reg1: NO_REG,
+            stack_off: 0,
+            size_bytes: sz,
+        );
+        ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 1, v_idx: cur.v_idx, stk: cur.stk)
+    }
+}
+
+/// Places one SysV AMD64 or AAPCS64 argument into GPR, vector, or stack-overflow slots.
+local step_native_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int, force_stack: bool) -> ArgCursor {
+    sz = arg_natural_size(k);
+    if spec.shared_arg_slots { step_shared_slot_arg(spec, call_conv, cur, k, sz) } else if !force_stack
+        && k == ARG_KIND[#f64]
+        && cur.v_idx < spec.vec_arg_regs.len {
+        loc = ArgLoc(
+            kind: LOC_KIND[#vec],
+            reg0: gi(spec.vec_arg_regs, cur.v_idx, 0),
+            reg1: NO_REG,
+            stack_off: 0,
+            size_bytes: ABI_GEOM[#wordBytes],
+        );
+        ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx, v_idx: cur.v_idx + 1, stk: cur.stk)
+    } else if !force_stack && k == ARG_KIND[#word16] && cur.g_idx + 1 < spec.gpr_arg_regs.len {
+        loc = ArgLoc(
+            kind: LOC_KIND[#gprPair],
+            reg0: gi(spec.gpr_arg_regs, cur.g_idx, 0),
+            reg1: gi(spec.gpr_arg_regs, cur.g_idx + 1, 1),
+            stack_off: 0,
+            size_bytes: ABI_GEOM[#vecSpillBytes],
+        );
+        ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx + 2, v_idx: cur.v_idx, stk: cur.stk)
+    } else if !force_stack
+        && k != ARG_KIND[#f64]
+        && k != ARG_KIND[#word16]
+        && cur.g_idx < spec.gpr_arg_regs.len {
+        loc = ArgLoc(
+            kind: LOC_KIND[#gpr],
+            reg0: gi(spec.gpr_arg_regs, cur.g_idx, 0),
+            reg1: NO_REG,
+            stack_off: 0,
+            size_bytes: sz,
+        );
+        ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx + 1, v_idx: cur.v_idx, stk: cur.stk)
+    } else {
+        step = if spec.pack_sub8_stack_args && sz < ABI_GEOM[#wordBytes] then sz else ABI_GEOM[#wordBytes];
+        off = align_up(cur.stk, if step < 1 then 1 else step);
+        loc = ArgLoc(kind: LOC_KIND[#stack], reg0: NO_REG, reg1: NO_REG, stack_off: off, size_bytes: sz);
+        ArgCursor(
+            locs: cur.locs.push(loc),
+            g_idx: cur.g_idx,
+            v_idx: cur.v_idx,
+            stk: off + (if k == ARG_KIND[#word16] then ABI_GEOM[#vecSpillBytes] else step),
+        )
+    }
+}
+
+/// Computes exact ABI-compliant argument and return locations for [spec] and [call_conv].
+lower_call_signature(
+    spec: AbiSpec,
+    call_conv: int,
+    arg_kinds: [int],
+    ret_kind: int,
+    is_variadic: bool,
+    fixed_args: int,
+) -> CallPlan {
+    if spec.isa_id == ISA_KIND[#wasm32] { lower_wasm_call(arg_kinds, ret_kind, call_conv) } else {
+        hidden_sret = ret_kind == ARG_KIND[#word16]
+            && call_conv == CALL_CONV[#c]
+            && spec.c_abi_word_uses_sret;
+        fin = loop i {
+            initial .cur = ArgCursor(
+                locs: [],
+                g_idx: if hidden_sret then 1 else 0,
+                v_idx: 0,
+                stk: spec.shadow_space_bytes,
+            );
+            while i < arg_kinds.len;
+            force_stack = is_variadic && spec.varargs_all_on_stack && i >= fixed_args;
+            cur' = step_native_arg(spec, call_conv, cur, gi(arg_kinds, i, ARG_KIND[#i64]), force_stack);
+        }.cur;
+        r_regs = if ret_kind == ARG_KIND[#word16] && call_conv == CALL_CONV[#fastcc] {
+            spec.fastcc_word_ret_regs
+        } else if ret_kind == ARG_KIND[#f64] { spec.vec_ret_regs } else { spec.gpr_ret_regs };
+        ret_k = match ARG_KIND.inv[ret_kind] {
+            #void -> NO_REG,
+            #f64 -> LOC_KIND[#vec],
+            #word16 -> if hidden_sret then LOC_KIND[#byPtrGpr] else LOC_KIND[#gprPair],
+            (#i64 | #i32 | #i16 | #i8 | #outOfBounds) -> LOC_KIND[#gpr],
+        };
+        CallPlan(
+            arg_locs: fin.locs,
+            uses_hidden_sret: hidden_sret,
+            sret_reg: if hidden_sret then spec.sret_reg else NO_REG,
+            ret_kind: ret_k,
+            ret_reg0: if ret_kind == ARG_KIND[#void] then NO_REG else if hidden_sret then gi(
+                spec.gpr_ret_regs,
+                0,
+                0,
+            ) else gi(r_regs, 0, 0),
+            ret_reg1: if ret_kind == ARG_KIND[#word16] && !hidden_sret then gi(r_regs, 1, NO_REG) else NO_REG,
+            al_vec_count: if is_variadic && spec.varargs_al_vec_count then fin.v_idx else 0,
+            shadow_bytes: spec.shadow_space_bytes,
+            out_stack_bytes: align_up(fin.stk, spec.stack_align_bytes),
+        )
+    }
+}

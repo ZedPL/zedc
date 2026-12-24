@@ -1,0 +1,496 @@
+//! Inline Cranelift SSA fast paths for flat unboxed `i64`/`f64` arrays
+//! ([`ObjTag::FlatI64`] = `20`, [`ObjTag::FlatF64`] = `21`; `rc` at `+0`, `tag` at `+8`,
+//! `len` at `+12`, `cap` at `+16`, inline `[i64|f64; cap]` at `+24`).
+
+#![forbid(unsafe_code)]
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
+use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module;
+use zed_rt::{ObjTag, tag};
+use zed_zir::{NodeId, ValueId};
+
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, unbox_from_word};
+use crate::ssa_coll::{emit_array_get_slow, emit_unary_rt_word, unbox_owned_word};
+use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_restitute::compute_call_restitute_mask;
+
+pub(crate) const FLAT_RC_OFF: i32 = 0;
+pub(crate) const FLAT_TAG_OFF: i32 = 8;
+pub(crate) const FLAT_LEN_OFF: i32 = 12;
+pub(crate) const FLAT_CAP_OFF: i32 = 16;
+pub(crate) const FLAT_DATA_OFF: i32 = 24;
+const _: () = {
+    assert!(ObjTag::FlatI64 as u64 == 20 && ObjTag::FlatF64 as u64 == 21);
+    assert!(ObjTag::AtomPayload as u64 == 6 && tag::INT == 2 && tag::F64 == 3);
+    assert!((ObjTag::FlatI64 as u64) - 18 == tag::INT && (ObjTag::FlatF64 as u64) - 18 == tag::F64);
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum FlatElemSsa {
+    I64(Value),
+    F64(Value),
+    Word(Value, Value),
+}
+impl FlatElemSsa {
+    pub(crate) fn from_ssa(v: SsaVal) -> Option<Self> {
+        match v {
+            SsaVal::I64(x) => Some(Self::I64(x)),
+            SsaVal::F64(x) => Some(Self::F64(x)),
+            SsaVal::Word(t, p) => Some(Self::Word(t, p)),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn classify_index(
+    b: &mut FunctionBuilder<'_>,
+    idx_v: SsaVal,
+    elide_bounds: bool,
+) -> Option<(Option<Value>, Value, bool)> {
+    match idx_v {
+        SsaVal::I64(i) => Some((None, i, elide_bounds)),
+        SsaVal::Word(it, ip) => Some((
+            Some(b.ins().icmp_imm_s(IntCC::Equal, it, tag::INT as i64)),
+            ip,
+            false,
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn emit_flat_get_tag_ok(
+    b: &mut FunctionBuilder<'_>,
+    obj_tag: Value,
+    out_repr: ValRepr,
+) -> Value {
+    match out_repr {
+        ValRepr::UnboxedI64 => b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::FlatI64 as i64),
+        ValRepr::UnboxedF64 => b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::FlatF64 as i64),
+        _ => {
+            let delta = b.ins().iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
+            b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1)
+        }
+    }
+}
+
+pub(crate) fn emit_flat_elem_store(
+    b: &mut FunctionBuilder<'_>,
+    elem_ptr: Value,
+    elem: FlatElemSsa,
+) {
+    let mf = MachMemFlags::trusted();
+    match elem {
+        FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => {
+            b.ins().store(mf, v, elem_ptr, FLAT_DATA_OFF);
+        }
+        FlatElemSsa::F64(v) => {
+            let canon = canonicalize_f64_ssa(b, v);
+            b.ins().store(mf, canon, elem_ptr, FLAT_DATA_OFF);
+        }
+    }
+}
+
+/// Emits sequential short-circuit guard `if cond { next_blk } else { slow_blk }`,
+/// avoiding `setcc` + `testb` register materialization on x86-64.
+pub(crate) fn guard_step(b: &mut FunctionBuilder<'_>, cond: Value, slow_blk: Block) {
+    let next_blk = b.create_block();
+    b.ins().brif(cond, next_blk, &[], slow_blk, &[]);
+    b.switch_to_block(next_blk);
+    b.seal_block(next_blk);
+}
+
+pub(crate) fn guard_heap_pre(
+    b: &mut FunctionBuilder<'_>,
+    ct: Value,
+    extra: Option<Value>,
+    slow_blk: Block,
+) {
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
+    guard_step(b, is_heap, slow_blk);
+    if let Some(e) = extra {
+        guard_step(b, e, slow_blk);
+    }
+}
+
+pub(crate) fn emit_flat_get_load(
+    b: &mut FunctionBuilder<'_>,
+    cp: Value,
+    idx_reg: Value,
+    obj_tag: Value,
+    out_repr: ValRepr,
+) -> SsaVal {
+    let mf = MachMemFlags::trusted();
+    let off = b.ins().ishl_imm_s(idx_reg, 3);
+    let ptr = b.ins().iadd(cp, off);
+    match out_repr {
+        ValRepr::UnboxedI64 => SsaVal::I64(b.ins().load(types::I64, mf, ptr, FLAT_DATA_OFF)),
+        ValRepr::UnboxedF64 => SsaVal::F64(b.ins().load(types::F64, mf, ptr, FLAT_DATA_OFF)),
+        _ => {
+            let v = b.ins().load(types::I64, mf, ptr, FLAT_DATA_OFF);
+            let wt = b
+                .ins()
+                .iadd_imm_s(obj_tag, (tag::INT as i64) - (ObjTag::FlatI64 as i64));
+            SsaVal::Word(wt, v)
+        }
+    }
+}
+
+pub(crate) fn jump_ssa(b: &mut FunctionBuilder<'_>, dst: Block, val: SsaVal) {
+    let mut vals = Vec::with_capacity(2);
+    val.push_values(&mut vals);
+    let args: Vec<BlockArg> = vals.into_iter().map(BlockArg::Value).collect();
+    b.ins().jump(dst, &args);
+}
+
+pub(crate) fn create_slow_merge<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    repr: ValRepr,
+) -> (Block, Block) {
+    let slow_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    let mut tys = Vec::with_capacity(2);
+    repr.push_block_types(&mut tys);
+    for ty in tys {
+        fl.builder.append_block_param(merge_blk, ty);
+    }
+    (slow_blk, merge_blk)
+}
+
+fn finish_merge_val<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    merge_blk: Block,
+    repr: ValRepr,
+) -> SsaVal {
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    match repr {
+        ValRepr::UnboxedI64 => SsaVal::I64(ps[0]),
+        ValRepr::UnboxedF64 => SsaVal::F64(ps[0]),
+        _ => SsaVal::Word(ps[0], ps[1]),
+    }
+}
+
+pub(crate) fn finish_word_merge<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    merge_blk: Block,
+    out_repr: ValRepr,
+) -> SsaVal {
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    let (mt, mp) = (ps[0], ps[1]);
+    unbox_from_word(&mut fl.builder, out_repr, mt, mp)
+}
+
+fn emit_unhoisted_flat_get<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (ct, cp): (Value, Value),
+    (idx_ok, idx_reg, elide): (Option<Value>, Value, bool),
+    hoisted: Option<crate::ssa_flat_header_licm::HoistedFlatHeader>,
+    out_repr: ValRepr,
+    slow_blk: Block,
+) -> SsaVal {
+    if hoisted.is_none() {
+        guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+    } else if let Some(ok) = idx_ok {
+        guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    let mf = MachMemFlags::trusted();
+    let obj_tag = hoisted.map_or_else(
+        || fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
+        |h| h.obj_tag,
+    );
+    let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
+    guard_step(&mut fl.builder, tag_ok, slow_blk);
+    if !elide {
+        let len = hoisted.map_or_else(|| fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF), |h| h.len);
+        let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
+        guard_step(&mut fl.builder, in_b, slow_blk);
+    }
+    emit_flat_get_load(&mut fl.builder, cp, idx_reg, obj_tag, out_repr)
+}
+
+fn emit_flat_get_fast_val<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    (ct, cp): (Value, Value),
+    (idx_ok, idx_reg, elide): (Option<Value>, Value, bool),
+    (hoisted, hoisted_arr, mut_h): (
+        Option<crate::ssa_flat_header_licm::HoistedFlatHeader>,
+        Option<crate::ssa_flat_licm::HoistedFlatArray>,
+        Option<crate::ssa_flat_mut_licm::HoistedMutFlat>,
+    ),
+    out_repr: ValRepr,
+    slow_blk: Block,
+) -> SsaVal {
+    let load_repr = if out_repr == ValRepr::BoxedWord {
+        hot_reach::static_flat_elem_repr(fl, inputs.first().copied()).unwrap_or(out_repr)
+    } else {
+        out_repr
+    };
+    let raw_fast = if let Some(h) = hoisted_arr {
+        crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
+    } else if let Some(mh) = mut_h {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
+        crate::ssa_flat_mut_licm::guard_mut_flat_get(
+            fl, cp, mh, idx_ok, idx_reg, load_repr, el, slow_blk,
+        );
+        emit_flat_get_load(&mut fl.builder, mh.pre_ptr, idx_reg, mh.obj_tag, load_repr)
+    } else {
+        emit_unhoisted_flat_get(
+            fl,
+            (ct, cp),
+            (idx_ok, idx_reg, elide),
+            hoisted,
+            load_repr,
+            slow_blk,
+        )
+    };
+    hot_reach::box_if_needed(&mut fl.builder, raw_fast, out_repr)
+}
+
+/// Emits `PrimOp::ArrayGet` with an inline `FlatI64`/`FlatF64` fast path
+/// (eliding the bounds check when `elide_bounds == true`) and cold C-ABI fallback.
+pub(crate) fn emit_array_get_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+    elide_bounds: bool,
+) -> SsaVal {
+    let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
+    if !hot_reach::should_inline_flat_vec(fl) {
+        return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
+    }
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
+    let hoisted_arr = inputs
+        .first()
+        .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
+    if hoisted.is_none()
+        && hoisted_arr.is_none()
+        && let Some(v) =
+            hot_reach::try_emit_specialized_get(fl, inputs, (ct, cp), idx_v, out_repr, elide_bounds)
+    {
+        return v;
+    }
+    let supports = matches!(
+        out_repr,
+        ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::BoxedWord
+    );
+    let Some((idx_ok, idx_reg, elide)) = supports
+        .then(|| classify_index(&mut fl.builder, idx_v, elide_bounds))
+        .flatten()
+    else {
+        return emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide_bounds);
+    };
+    let mut_h = hoisted
+        .is_none()
+        .then(|| {
+            inputs
+                .first()
+                .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
+        })
+        .flatten();
+    if let Some(h) = hoisted_arr
+        && idx_ok.is_none()
+        && fl.mctx.ext.o15b.fast_loop_arrs.contains(&h.ptr)
+    {
+        return crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::emit_fast_loop_array_get(
+            fl, h, idx_reg, out_repr,
+        );
+    }
+    let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
+    let fast_val = emit_flat_get_fast_val(
+        fl,
+        inputs,
+        (ct, cp),
+        (idx_ok, idx_reg, elide),
+        (hoisted, hoisted_arr, mut_h),
+        out_repr,
+        slow_blk,
+    );
+    jump_ssa(&mut fl.builder, merge_blk, fast_val);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let slow_val = emit_array_get_slow(fl, ct, cp, idx_v, out_repr, elide);
+    hot_reach::mark_cold_continuation(fl, slow_blk);
+    jump_ssa(&mut fl.builder, merge_blk, slow_val);
+    finish_merge_val(fl, merge_blk, out_repr)
+}
+
+/// Emits `PrimOp::ArrayLen` with an inline `FlatI64`/`FlatF64` header-load fast path.
+pub(crate) fn emit_array_len_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+) -> SsaVal {
+    if !matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord) {
+        return emit_unary_rt_word(fl, inputs, fl.mctx.rt.len, out_repr);
+    }
+    let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (ct, cp) = box_to_word(&mut fl.builder, val);
+    let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
+    let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
+    if hoisted.is_none() {
+        guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
+    }
+    let mf = MachMemFlags::trusted();
+    let obj_tag = hoisted.map_or_else(
+        || fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF),
+        |h| h.obj_tag,
+    );
+    let len = if let Some(h) = hoisted {
+        let delta = fl
+            .builder
+            .ins()
+            .iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
+        let is_flat = fl
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
+        guard_step(&mut fl.builder, is_flat, slow_blk);
+        h.len
+    } else if hot_reach::static_flat_elem_repr(fl, inputs.first().copied()).is_some() {
+        hot_reach::emit_flat_len_header_check(fl, mf, cp, obj_tag, slow_blk)
+    } else {
+        crate::ssa_pvec_fast::emit_inline_len_dispatch(fl, mf, cp, obj_tag, slow_blk)
+    };
+    let fast_val = if out_repr == ValRepr::UnboxedI64 {
+        SsaVal::I64(len)
+    } else {
+        SsaVal::Word(fl.builder.ins().iconst(types::I64, tag::INT as i64), len)
+    };
+    jump_ssa(&mut fl.builder, merge_blk, fast_val);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.len, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, ct, cp]);
+    let (rt, rp) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    let slow_val = unbox_owned_word(fl, out_repr, rt, rp);
+    hot_reach::mark_cold_continuation(fl, slow_blk);
+    jump_ssa(&mut fl.builder, merge_blk, slow_val);
+    finish_merge_val(fl, merge_blk, out_repr)
+}
+
+pub(crate) fn call_array_set_slow_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    mask: Option<Value>,
+    at: Value,
+    ap: Value,
+    idx_v: SsaVal,
+    val_v: SsaVal,
+) -> (Value, Value) {
+    let (bt, bp) = box_to_word(&mut fl.builder, idx_v);
+    let (ct, cp) = box_to_word(&mut fl.builder, val_v);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let call = if let Some(m) = mask {
+        let callee = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.pvec_set_restitute, fl.builder.func);
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, atoms_ptr, m, at, ap, bt, bp, ct, cp])
+    } else {
+        let callee = fl
+            .mctx
+            .clif
+            .declare_func_in_func(fl.mctx.rt.coll.pvec_set, fl.builder.func);
+        fl.builder
+            .ins()
+            .call(callee, &[fl.ctx_val, atoms_ptr, at, ap, bt, bp, ct, cp])
+    };
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
+/// Emits `PrimOp::ArraySet` with an inline Perceus `rc == 1` `FlatI64`/`FlatF64`
+/// fast path (for both restituting and non-restituting calls) and cold C-ABI fallback.
+pub(crate) fn emit_array_set_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: NodeId,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+    elide_bounds: bool,
+) -> SsaVal {
+    let mask = compute_call_restitute_mask(fl, nid);
+    let arr_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let val_v = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (at, ap) = box_to_word(&mut fl.builder, arr_v);
+    let idx_fast = hot_reach::should_inline_flat_vec(fl)
+        .then(|| classify_index(&mut fl.builder, idx_v, elide_bounds))
+        .flatten();
+    let (Some((idx_ok, idx_reg, elide)), Some(elem)) = (idx_fast, FlatElemSsa::from_ssa(val_v))
+    else {
+        let (rt, rp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
+        return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
+    };
+    let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
+    let out_vid = fl
+        .mctx
+        .zir
+        .node_outputs(nid)
+        .and_then(|o| o.first())
+        .copied();
+    let base_p = ssa_flat_chain::guard_and_chain_set(
+        fl,
+        nid,
+        inputs,
+        out_vid,
+        false,
+        true,
+        (at, ap),
+        (idx_ok, idx_reg, elide),
+        elem,
+        slow_blk,
+    );
+    let off = fl.builder.ins().ishl_imm_s(idx_reg, 3);
+    let ptr = fl.builder.ins().iadd(base_p, off);
+    emit_flat_elem_store(&mut fl.builder, ptr, elem);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(at), BlockArg::Value(base_p)]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (rt, rp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+    finish_word_merge(fl, merge_blk, out_repr)
+}
+
+#[path = "ssa_flat_vec/hot_reach.rs"]
+pub(crate) mod hot_reach;
+
+#[path = "ssa_flat_chain.rs"]
+pub(crate) mod ssa_flat_chain;
+
+pub(crate) use crate::ssa_flat_push::emit_array_push_fast;

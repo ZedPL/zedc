@@ -1,0 +1,265 @@
+//! Mirrors: crates/zed-rt/src/ffi_isolate/ipc.rs
+//!
+//! Bounded `O(N)` length-framed binary IPC with BLAKE3 integrity checking and header-first payload ceiling
+//! enforcement before body allocation.
+
+import hash.blake3.{blake3_new};
+import rt.ffi_isolate_handle.handle_error.{HandleId, handle_id_new};
+import rt.ffi_isolate_handle.isolate_error.{IsolateFailure};
+import rt.ffi_isolate_handle.wire_util.{
+    bytes_eq,
+    bytes_slice,
+    push_bytes,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+};
+import rt.rope_utf8.{utf8_string_to_bytes};
+import rt.word_atoms.{u32_max};
+
+/// Wire-framing constants for isolate IPC frames.
+local K = {
+    #ipc_version -> 1,
+    #header_bytes -> 64,
+    #header_prefix_bytes -> 32,
+    #max_handles -> 4096,
+    #off_version -> 8,
+    #off_kind -> 10,
+    #off_flags -> 11,
+    #off_seq -> 12,
+    #off_opcode -> 20,
+    #off_handle_count -> 24,
+    #off_payload_len -> 28,
+    #handle_wire_bytes -> 8,
+    #handle_gen_off -> 4,
+};
+
+/// Bijective wire mapping for [IsolateFrameKind] discriminants (`1..=6`).
+local FRAME_KIND_WIRE = {
+    #init <-> 1,
+    #handshake <-> 2,
+    #request <-> 3,
+    #responseOk <-> 4,
+    #responseFault <-> 5,
+    #shutdown <-> 6,
+};
+
+/// 8-byte wire magic prefix (`"ZEDIPC01"`) for framed isolated-worker IPC packets.
+ipc_frame_magic() -> [int] = [90, 69, 68, 73, 80, 67, 48, 49];
+
+/// Current wire protocol version (`1`).
+ipc_frame_version() -> int = K[#ipc_version];
+
+/// Fixed IPC header length in bytes (`64`, including 32-byte BLAKE3 digest).
+ipc_frame_header_bytes() -> int = K[#header_bytes];
+
+/// Maximum number of `HandleId` references carried in a single IPC frame (`4096`).
+max_frame_handles() -> int = K[#max_handles];
+
+/// Framed BLAKE3 domain tag for IPC packet integrity digests.
+ipc_hash_domain() -> Utf8String = "zed.rt.ffi_isolate.ipc.v1";
+
+/// Wire message kind for isolated worker IPC.
+type IsolateFrameKind = #init | #handshake | #request | #responseOk | #responseFault | #shutdown;
+
+/// Encodes [kind] to its wire discriminant byte (`1..=6`).
+isolate_frame_kind_to_u8(kind: IsolateFrameKind) -> int = FRAME_KIND_WIRE[kind];
+
+/// Decodes a wire discriminant byte into [IsolateFrameKind], or `#none`.
+isolate_frame_kind_from_u8(raw: int) -> IsolateFrameKind | #none = FRAME_KIND_WIRE.inv[raw]
+    else #outOfBounds -> #none;
+
+/// Decoded bounded binary IPC frame exchanged between host and isolated child worker.
+struct IsolateFrame { kind: IsolateFrameKind, seq: int, opcode: int, handles: [HandleId], payload: [int] }
+
+/// Constructs an [IsolateFrame] with the given fields.
+isolate_frame_new(
+    kind: IsolateFrameKind,
+    seq: int,
+    opcode: int,
+    handles: [HandleId],
+    payload: [int],
+) -> IsolateFrame = IsolateFrame(kind:, seq:, opcode:, handles:, payload:);
+
+/// Parsed and validated 64-byte frame header (prior to body allocation).
+struct DecodedFrameHeader {
+    kind: IsolateFrameKind,
+    seq: int,
+    opcode: int,
+    handle_count: int,
+    payload_len: int,
+    digest: [int],
+}
+
+/// Returns total body length (`handle_count * 8 + payload_len`) for [hdr].
+decoded_frame_header_body_len(hdr: DecodedFrameHeader) -> int = hdr.handle_count * K[#handle_wire_bytes]
+    + hdr.payload_len;
+
+/// Computes the framed BLAKE3 digest over `(IPC_HASH_DOMAIN, 0, header_prefix, body)`.
+compute_frame_digest(header_prefix: [int], body: [int]) -> [int] = blake3_new()
+    .update(utf8_string_to_bytes(ipc_hash_domain()))
+    .update([0])
+    .update(header_prefix)
+    .update(body).finalize;
+
+/// Reads a validated byte at [off] in [bs].
+local ipc_b(bs: [int], off: int) -> int = bs[off] else #outOfBounds -> @sentinel 0;
+
+/// Reads a validated little-endian `u16` at [off] in [bs].
+local ipc_u16_le(bs: [int], off: int) -> int = ipc_b(bs, off) + ipc_b(bs, off + 1) * 256;
+
+/// Reads a validated little-endian `u32` at [off] in [bs].
+local ipc_u32_le(bs: [int], off: int) -> int = ipc_u16_le(bs, off) + ipc_u16_le(bs, off + 2) * 65536;
+
+/// Reads a validated little-endian `u64` at [off] in [bs].
+local ipc_u64_le(bs: [int], off: int) -> int = ipc_u32_le(bs, off) + ipc_u32_le(bs, off + 4) * 4294967296;
+
+/// Validates and decodes the 64-byte header prefix BEFORE allocating any body buffer.
+decode_frame_header(hdr: [int], max_payload_bytes: int) -> DecodedFrameHeader | IsolateFailure = if hdr.len
+    != K[#header_bytes] { #isolateErr(#protocolError("truncated IPC frame header")) } else if !bytes_eq(
+    bytes_slice(hdr, 0, K[#off_version]),
+    ipc_frame_magic(),
+) { #isolateErr(#protocolError("invalid IPC frame magic prefix")) } else {
+    version = ipc_u16_le(hdr, K[#off_version]);
+    if version != K[#ipc_version] { #isolateErr(#protocolError("unsupported IPC frame version")) } else {
+        kind_b = ipc_b(hdr, K[#off_kind]);
+        flags_b = ipc_b(hdr, K[#off_flags]);
+        match isolate_frame_kind_from_u8(kind_b) {
+            #none -> #isolateErr(#protocolError("unknown IPC frame kind")),
+            kind -> if flags_b != 0 { #isolateErr(#protocolError("non-zero reserved IPC flags")) } else {
+                seq = ipc_u64_le(hdr, K[#off_seq]);
+                opcode = ipc_u32_le(hdr, K[#off_opcode]);
+                handle_count = ipc_u32_le(hdr, K[#off_handle_count]);
+                payload_len = ipc_u32_le(hdr, K[#off_payload_len]);
+                if handle_count > K[#max_handles] {
+                    #isolateErr(
+                        #resourceLimit(("frame_handles", "handle count exceeds MAX_FRAME_HANDLES", #lost)),
+                    )
+                } else if payload_len > max_payload_bytes {
+                    #isolateErr(
+                        #resourceLimit(("max_payload_bytes", "payload length exceeds ceiling", #lost)),
+                    )
+                } else {
+                    DecodedFrameHeader(
+                        kind:,
+                        seq:,
+                        opcode:,
+                        handle_count:,
+                        payload_len:,
+                        digest: bytes_slice(hdr, K[#header_prefix_bytes], K[#header_bytes]),
+                    )
+                }
+            },
+        }
+    }
+};
+
+/// Encodes [frame] in `O(N)` with a framed BLAKE3 integrity digest.
+encode_frame(frame: IsolateFrame, max_payload_bytes: int) -> [int] | IsolateFailure = if frame.handles.len
+    > K[#max_handles] {
+    #isolateErr(#resourceLimit(("frame_handles", "handle count exceeds MAX_FRAME_HANDLES", #lost)))
+} else if frame.payload.len > max_payload_bytes {
+    #isolateErr(#resourceLimit(("max_payload_bytes", "payload length exceeds ceiling", #lost)))
+} else if frame.payload.len > u32_max() {
+    #isolateErr(#resourceLimit(("max_payload_bytes", "payload length exceeds u32::MAX", #lost)))
+} else {
+    prefix = push_u32_le(
+        push_u32_le(
+            push_u32_le(
+                push_u64_le(
+                    push_u16_le(ipc_frame_magic(), K[#ipc_version])
+                        .push(isolate_frame_kind_to_u8(frame.kind))
+                        .push(0),
+                    frame.seq,
+                ),
+                frame.opcode,
+            ),
+            frame.handles.len,
+        ),
+        frame.payload.len,
+    );
+    body_h = loop i {
+        initial .acc: [int] = [];
+        while i < frame.handles.len;
+        h = frame.handles[i];
+        acc' = push_u32_le(push_u32_le(acc, h.slot), h.generation);
+    }.acc;
+    body = push_bytes(body_h, frame.payload);
+    digest = compute_frame_digest(prefix, body);
+    push_bytes(push_bytes(prefix, digest), body)
+};
+
+/// Verifies [body] digest against [hdr] and decodes handles + payload in `O(N)`.
+decode_verified_body(header_prefix: [int], hdr: DecodedFrameHeader, body: [int]) -> IsolateFrame
+    | IsolateFailure {
+    actual = compute_frame_digest(header_prefix, body);
+    if !bytes_eq(actual, hdr.digest) {
+        #isolateErr(#protocolError("IPC frame BLAKE3 digest mismatch"))
+    } else {
+        handle_bytes = hdr.handle_count * K[#handle_wire_bytes];
+        handles = loop i {
+            initial .acc: [HandleId] = [];
+            while i < hdr.handle_count;
+            off = i * K[#handle_wire_bytes];
+            slot = ipc_u32_le(body, off);
+            gen = ipc_u32_le(body, off + K[#handle_gen_off]);
+            acc*.push(handle_id_new(slot, gen));
+        }.acc;
+        IsolateFrame(
+            kind: hdr.kind,
+            seq: hdr.seq,
+            opcode: hdr.opcode,
+            handles:,
+            payload: bytes_slice(body, handle_bytes, body.len),
+        )
+    }
+}
+
+/// Decodes and integrity-verifies a complete framed IPC packet from [bytes] in `O(N)`.
+decode_frame_slice(bytes: [int], max_payload_bytes: int) -> IsolateFrame | IsolateFailure = if bytes.len
+    < K[#header_bytes] {
+    #isolateErr(#protocolError("truncated IPC frame: expected at least 64 bytes"))
+} else {
+    hdr_arr = bytes_slice(bytes, 0, K[#header_bytes]);
+    match decode_frame_header(hdr_arr, max_payload_bytes) {
+        #isolateErr(e) -> #isolateErr(e),
+        hdr -> {
+            expected_total = K[#header_bytes] + decoded_frame_header_body_len(hdr);
+            if bytes.len != expected_total {
+                #isolateErr(#protocolError("IPC frame byte length mismatch"))
+            } else {
+                decode_verified_body(
+                    bytes_slice(hdr_arr, 0, K[#header_prefix_bytes]),
+                    hdr,
+                    bytes_slice(bytes, K[#header_bytes], bytes.len),
+                )
+            }
+        },
+    }
+};
+
+/// Reads one complete framed IPC packet from [stream] starting at [cursor], returning `(frame, next_cursor)`.
+read_frame_from_stream(stream: [int], cursor: int, max_payload_bytes: int) -> (IsolateFrame, int)
+    | IsolateFailure = if cursor >= stream.len {
+    #isolateErr(#lost(("unexpected EOF on isolated worker IPC pipe", #lost)))
+} else if stream.len - cursor < K[#header_bytes] {
+    #isolateErr(#lost(("unexpected EOF on isolated worker IPC pipe", #lost)))
+} else {
+    hdr_arr = bytes_slice(stream, cursor, cursor + K[#header_bytes]);
+    match decode_frame_header(hdr_arr, max_payload_bytes) {
+        #isolateErr(e) -> #isolateErr(e),
+        hdr -> {
+            body_len = decoded_frame_header_body_len(hdr);
+            body_start = cursor + K[#header_bytes];
+            if stream.len - body_start < body_len {
+                #isolateErr(#lost(("unexpected EOF on isolated worker IPC pipe", #lost)))
+            } else {
+                body = bytes_slice(stream, body_start, body_start + body_len);
+                match decode_verified_body(bytes_slice(hdr_arr, 0, K[#header_prefix_bytes]), hdr, body) {
+                    #isolateErr(e) -> #isolateErr(e),
+                    frame -> (frame, body_start + body_len),
+                }
+            }
+        },
+    }
+};

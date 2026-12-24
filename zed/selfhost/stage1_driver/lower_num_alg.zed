@@ -1,0 +1,417 @@
+//! Pure lowering helpers for multi-arg AD (`grad`/`jvp`/`vjp`), IEEE-754 NaN-safe tagged float equality, and
+//! `#wild` failure-atom propagation (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_NE};
+import ir.{IR_AND, IR_CMP, IR_FCMP, IR_OR, TY_I64};
+import stage1_driver.ir_build.{
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_ret_word_checked,
+    irb_open_block,
+    irb_patch_br_else,
+};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64, val_type_of};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal};
+import stage1_driver.rc_lower.{emit_alloc_words_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_members_env};
+import stage1_driver.types.{CompileErr};
+
+/// Extracts one 64-bit word (converting `#f64` via `s1_f64_to_bits`) for multi-arg AD lowering.
+local ad_word_at(fn_cnt: int, em: Emit, avs: [LowerVal], idx: int) -> (Emit, int) | CompileErr {
+    v = if idx >= 0 && idx < avs.len { avs[idx] } else { #void };
+    match v {
+        #val(vr, ty) -> match ty { #f64 -> emit_rt_call(fn_cnt, em, "s1_f64_to_bits", [vr]), _ -> (em, vr) },
+        #arr(p, _, _) -> (em, p),
+        #boxed(p, _) -> (em, p),
+        #tagged(_, pl, _) -> (em, pl),
+        _ -> {
+            (b1, z) = irb_const_i64(em.b, 0);
+            (Emit(b: b1, exts: em.exts), z)
+        },
+    }
+}
+
+/// Packs `count` `f64` word arguments starting at [start] into an RC-tracked scalar box.
+local pack_ad_f64_box(fn_cnt: int, em0: Emit, avs: [LowerVal], start: int, count: int) -> (Emit, int)
+    | CompileErr {
+    st = loop k {
+        initial .cur = em0;
+        initial .ws: [int] = [];
+        initial .flags: [bool] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < count && err is #none;
+        match ad_word_at(fn_cnt, cur, avs, start + k) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (em1, w) -> {
+                cur' = em1;
+                ws' = ws.push(w);
+                flags' = flags.push(false);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> emit_alloc_words_rc(fn_cnt, st.cur, st.ws, st.flags) }
+}
+
+/// Builds a homogeneous `k`-element `#tuple([#f64, ...])` type.
+local f64_tuple_ty(k: int) -> S1Type = #tuple(
+    loop i {
+        initial .ts: [S1Type] = [];
+        while i < k;
+        ts' = ts.push(#f64);
+    }.ts,
+);
+
+/// Infers multi-arg AD function arity `k >= 2` for `grad`/`jvp`/`vjp`, or `0` for 1-arg / unmatched.
+local ad_multi_arity(cname: Utf8String, avs: [LowerVal]) -> int {
+    fn_k = if avs.len >= 1 { match val_type_of(avs[0]) { #fn(pts, _) -> pts.len, _ -> 0 } } else { 0 };
+    if cname == "grad" {
+        if avs.len >= 3 && (fn_k == 0 || avs.len == 1 + fn_k) then avs.len - 1 else 0
+    } else if cname == "jvp" {
+        if avs.len >= 5 && avs.len mod 2 == 1 {
+            k = (avs.len - 1) div 2;
+            if fn_k == 0 || fn_k == k then k else 0
+        } else { 0 }
+    } else if cname == "vjp" {
+        if avs.len >= 4 && (fn_k == 0 || avs.len == 2 + fn_k) then avs.len - 2 else 0
+    } else { 0 }
+}
+
+/// Lowers multi-argument `grad(f, x0..xk)`, `jvp(f, x0..xk, v0..vk)`, and `vjp(f, x0..xk, dy)`.
+try_lower_ad_multi(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #none
+    | CompileErr {
+    k = ad_multi_arity(cname, avs);
+    if k < 2 { #none } else {
+        match ad_word_at(fn_cnt, em, avs, 0) {
+            #err(e) -> #err(e),
+            (em1, fn_w) -> match pack_ad_f64_box(fn_cnt, em1, avs, 1, k) {
+                #err(e) -> #err(e),
+                (em2, xs_ptr) -> {
+                    (bk, kv) = irb_const_i64(em2.b, k);
+                    em_k = Emit(b: bk, exts: em2.exts);
+                    if cname == "grad" {
+                        (em3, tup) = emit_rt_call(fn_cnt, em_k, "s1_ad_grad_n", [fn_w, xs_ptr, kv]);
+                        (em3, #boxed(tup, f64_tuple_ty(k)))
+                    } else if cname == "jvp" {
+                        match pack_ad_f64_box(fn_cnt, em_k, avs, 1 + k, k) {
+                            #err(e) -> #err(e),
+                            (em3, vs_ptr) -> {
+                                (em4, tup) = emit_rt_call(
+                                    fn_cnt,
+                                    em3,
+                                    "s1_ad_jvp_n",
+                                    [fn_w, xs_ptr, vs_ptr, kv],
+                                );
+                                (em4, #boxed(tup, #tuple([#f64, #f64])))
+                            },
+                        }
+                    } else {
+                        match ad_word_at(fn_cnt, em_k, avs, 1 + k) {
+                            #err(e) -> #err(e),
+                            (em3, dy_w) -> {
+                                (em4, tup) = emit_rt_call(
+                                    fn_cnt,
+                                    em3,
+                                    "s1_ad_vjp_n",
+                                    [fn_w, xs_ptr, dy_w, kv],
+                                );
+                                (em4, #boxed(tup, #tuple([#f64, f64_tuple_ty(k)])))
+                            },
+                        }
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Emits IEEE-754 NaN-safe equality/inequality on tagged `(tl, pl)` vs `(tr, pr)` carrying `#f64` at tag `0`.
+emit_tagged_f64_eq(fn_cnt: int, em0: Emit, tl: int, pl: int, tr: int, pr: int, is_ne: bool) -> (Emit, int) {
+    (em1, fl) = emit_rt_call_f64(fn_cnt, em0, "s1_f64_from_bits", [pl]);
+    (em2, fr) = emit_rt_call_f64(fn_cnt, em1, "s1_f64_from_bits", [pr]);
+    cc = if is_ne then CC_NE else CC_E;
+    (b1, fc) = irb_emit(em2.b, IR_FCMP, TY_I64, fl, fr, cc, 0, 0);
+    (b2, z) = irb_const_i64(b1, 0);
+    (b3, tl_z) = irb_emit(b2, IR_CMP, TY_I64, tl, z, CC_E, 0, 0);
+    if is_ne {
+        (b4, t_ne) = irb_emit(b3, IR_CMP, TY_I64, tl, tr, CC_NE, 0, 0);
+        (b5, f_ne) = irb_emit(b4, IR_AND, TY_I64, tl_z, fc, 0, 0, 0);
+        (b6, out) = irb_emit(b5, IR_OR, TY_I64, t_ne, f_ne, 0, 0, 0);
+        (Emit(b: b6, exts: em2.exts), out)
+    } else {
+        (b4, tr_z) = irb_emit(b3, IR_CMP, TY_I64, tr, z, CC_E, 0, 0);
+        (b5, both_z) = irb_emit(b4, IR_AND, TY_I64, tl_z, tr_z, 0, 0, 0);
+        (b6, f_eq) = irb_emit(b5, IR_AND, TY_I64, both_z, fc, 0, 0, 0);
+        (b7, tl_nz) = irb_emit(b6, IR_CMP, TY_I64, tl, z, CC_NE, 0, 0);
+        (b8, t_eq) = irb_emit(b7, IR_CMP, TY_I64, tl, tr, CC_E, 0, 0);
+        (b9, a_eq) = irb_emit(b8, IR_AND, TY_I64, tl_nz, t_eq, 0, 0, 0);
+        (b10, out) = irb_emit(b9, IR_OR, TY_I64, f_eq, a_eq, 0, 0, 0);
+        (Emit(b: b10, exts: em2.exts), out)
+    }
+}
+
+/// Lowers unary IEEE-754 float / low-float (`f16`, `bf16`, `tf32`, `f32`, `f128`) builtins with single-step
+/// exact RNE conversion for `#int` and `#rat` inputs.
+lower_f64_unary_or_lowfloat(fn_cnt: int, em: Emit, uop: int, avs: [LowerVal]) -> (Emit, LowerVal)
+    | CompileErr = match ad_word_at(fn_cnt, em, avs, 0) {
+    #err(e) -> #err(e),
+    (em1, w0) -> {
+        ty0 = if avs.len > 0 then val_type_of(avs[0]) else #any;
+        (b1, op_v) = irb_const_i64(em1.b, uop);
+        em_op = Emit(b: b1, exts: em1.exts);
+        if uop >= 14 && ty0 is #int {
+            (em2, fv) = emit_rt_call_f64(fn_cnt, em_op, "s1_int_to_lowfloat", [w0, op_v]);
+            (em2, #val(fv, #f64))
+        } else if uop >= 14 && ty0 is #rat {
+            (em2, fv) = emit_rt_call_f64(fn_cnt, em_op, "s1_rat_to_lowfloat", [w0, op_v]);
+            (em2, #val(fv, #f64))
+        } else {
+            (em2, r) = emit_rt_call(fn_cnt, em_op, "s1_f64_bits_unary", [op_v, w0]);
+            if ty0 is #f64 {
+                (em3, fv) = emit_rt_call_f64(fn_cnt, em2, "s1_f64_from_bits", [r]);
+                (em3, #val(fv, #f64))
+            } else { (em2, #val(r, #any)) }
+        }
+    },
+};
+
+/// Returns synthetic Hurwitz `#struct("__Alg*")` tag name if [ty] is a Hurwitz algebra, else `""`.
+local hurwitz_tag(ty: S1Type) -> Utf8String = match ty {
+    #struct(sn) -> if sn == "__AlgCI"
+        || sn == "__AlgCF"
+        || sn == "__AlgQI"
+        || sn == "__AlgQF"
+        || sn == "__AlgOI"
+        || sn == "__AlgOF" then sn else "",
+    _ -> "",
+};
+
+/// Returns `true` iff Hurwitz tag [sn] has integer coordinates.
+local hurwitz_is_int(sn: Utf8String) -> bool = sn == "__AlgCI" || sn == "__AlgQI" || sn == "__AlgOI";
+
+/// Boxes all arguments of a Hurwitz call into 64-bit runtime words.
+local hurwitz_words(fn_cnt: int, em0: Emit, avs: [LowerVal]) -> (Emit, [int]) | CompileErr {
+    st = loop k {
+        initial .cur = em0;
+        initial .ws: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < avs.len && err is #none;
+        match ad_word_at(fn_cnt, cur, avs, k) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (em1, w) -> {
+                cur' = em1;
+                ws' = ws.push(w);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.cur, st.ws) }
+}
+
+/// Lowers Hurwitz constructors (`complex`, `quat4`, `quat`, `oct8`, `oct`) and projections (`re`, `im`,
+/// `normSq`).
+local lower_hurwitz_ctor_proj(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notAlg
+    | CompileErr {
+    ty0 = if avs.len > 0 then val_type_of(avs[0]) else #any;
+    sn0 = hurwitz_tag(ty0);
+    if (cname == "complex" || cname == "Complex" || cname == "quat4" || cname == "oct8") && avs.len >= 2 {
+        match hurwitz_words(fn_cnt, em, avs) {
+            #err(e) -> #err(e),
+            (em1, ws) -> {
+                is_f = if ty0 is #f64 then 1 else 0;
+                dim = ws.len;
+                (b1, hdr) = irb_const_i64(em1.b, is_f * 16 + dim);
+                all_ws = loop i {
+                    initial .out: [int] = [hdr];
+                    while i < ws.len;
+                    out' = out.push(ws[i]);
+                }.out;
+                flags = loop i {
+                    initial .fs: [bool] = [];
+                    while i < all_ws.len;
+                    fs' = fs.push(false);
+                }.fs;
+                (em2, p) = emit_alloc_words_rc(fn_cnt, Emit(b: b1, exts: em1.exts), all_ws, flags);
+                sn = if dim == 2 { if is_f == 1 then "__AlgCF" else "__AlgCI" } else if dim == 4 {
+                    if is_f == 1 then "__AlgQF" else "__AlgQI"
+                } else { if is_f == 1 then "__AlgOF" else "__AlgOI" };
+                (em2, #boxed(p, #struct(sn)))
+            },
+        }
+    } else if (cname == "quat" || cname == "oct") && avs.len == 2 {
+        match hurwitz_words(fn_cnt, em, avs) {
+            #err(e) -> #err(e),
+            (em1, ws) -> {
+                is_f = if ty0 is #f64 then 1 else 0;
+                dim = if cname == "quat" then 4 else 8;
+                (b1, fv) = irb_const_i64(em1.b, is_f);
+                (b2, dv) = irb_const_i64(b1, dim);
+                (em2, p) = emit_rt_call(
+                    fn_cnt,
+                    Emit(b: b2, exts: em1.exts),
+                    "s1_alg_from_vec",
+                    [fv, dv, gi(ws, 0, 0), gi(ws, 1, 0)],
+                );
+                sn = if dim == 4 { if is_f == 1 then "__AlgQF" else "__AlgQI" } else {
+                    if is_f == 1 then "__AlgOF" else "__AlgOI"
+                };
+                (em2, #boxed(p, #struct(sn)))
+            },
+        }
+    } else if cname == "normSq" && avs.len == 1 {
+        match ad_word_at(fn_cnt, em, avs, 0) {
+            #err(e) -> #err(e),
+            (em1, w0) -> if hurwitz_is_int(sn0) || ty0 is #array(#int) {
+                (em2, iv) = emit_rt_call(fn_cnt, em1, "s1_alg_norm_sq_i64", [w0]);
+                (em2, #val(iv, #int))
+            } else {
+                (em2, fv) = emit_rt_call_f64(fn_cnt, em1, "s1_linalg_norm_sq", [w0]);
+                (em2, #val(fv, #f64))
+            },
+        }
+    } else if cname == "re" && avs.len == 1 {
+        match ad_word_at(fn_cnt, em, avs, 0) {
+            #err(e) -> #err(e),
+            (em1, w0) -> if hurwitz_is_int(sn0) {
+                (em2, iv) = emit_rt_call(fn_cnt, em1, "s1_alg_re_i64", [w0]);
+                (em2, #val(iv, #int))
+            } else {
+                (em2, fv) = emit_rt_call_f64(fn_cnt, em1, "s1_alg_re_f64", [w0]);
+                (em2, #val(fv, #f64))
+            },
+        }
+    } else if cname == "im" && avs.len == 1 {
+        match ad_word_at(fn_cnt, em, avs, 0) {
+            #err(e) -> #err(e),
+            (em1, w0) -> if sn0 == "__AlgCI" {
+                (em2, iv) = emit_rt_call(fn_cnt, em1, "s1_alg_im_ci", [w0]);
+                (em2, #val(iv, #int))
+            } else if sn0 == "__AlgCF" || sn0 == "" {
+                (em2, fv) = emit_rt_call_f64(fn_cnt, em1, "s1_alg_im_cf", [w0]);
+                (em2, #val(fv, #f64))
+            } else {
+                (em2, ap) = emit_rt_call(fn_cnt, em1, "s1_alg_im_vec", [w0]);
+                (em2, #arr(ap, if hurwitz_is_int(sn0) then #int else #f64, -1))
+            },
+        }
+    } else { #notAlg }
+}
+
+/// Lowers all Hurwitz division algebra operations (constructors, projections, Cayley-Dickson ops, and C99
+/// complex functions). Falls back to `#notAlg` for non-algebra scalar `inv`/`csqrt`/`clog`/`alg_div`.
+lower_hurwitz_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notAlg
+    | CompileErr = match lower_hurwitz_ctor_proj(fn_cnt, em, cname, avs) {
+    #notAlg -> {
+        ty0 = if avs.len > 0 then val_type_of(avs[0]) else #any;
+        sn0 = hurwitz_tag(ty0);
+        rty = if sn0 != "" then #struct(sn0) else #any;
+        if cname == "alg_eq" && avs.len == 2 {
+            match hurwitz_words(fn_cnt, em, avs) {
+                #err(e) -> #err(e),
+                (em1, ws) -> {
+                    (em2, bv) = emit_rt_call(fn_cnt, em1, "s1_alg_eq", [gi(ws, 0, 0), gi(ws, 1, 0)]);
+                    (em2, #val(bv, #bool))
+                },
+            }
+        } else if cname == "alg_abs" && avs.len == 1 {
+            match ad_word_at(fn_cnt, em, avs, 0) {
+                #err(e) -> #err(e),
+                (em1, w0) -> {
+                    (em2, fv) = emit_rt_call_f64(fn_cnt, em1, "s1_alg_abs", [w0]);
+                    (em2, #val(fv, #f64))
+                },
+            }
+        } else if (cname == "alg_neg"
+            || cname == "conj"
+            || cname == "cexp"
+            || sn0 != "" && (cname == "inv" || cname == "csqrt" || cname == "clog"))
+            && avs.len == 1 {
+            op = match cname { "alg_neg" -> 0, "conj" -> 1, "cexp" -> 2, "inv" -> 3, "csqrt" -> 4, _ -> 5 };
+            match ad_word_at(fn_cnt, em, avs, 0) {
+                #err(e) -> #err(e),
+                (em1, w0) -> {
+                    (b1, opv) = irb_const_i64(em1.b, op);
+                    (em2, p) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_alg_unary", [opv, w0]);
+                    (em2, if sn0 != "" then #boxed(p, rty) else #val(p, #any))
+                },
+            }
+        } else if (cname == "alg_add"
+            || cname == "alg_sub"
+            || cname == "alg_scale"
+            || cname == "alg_pow"
+            || cname == "cpow"
+            || cname == "alg_mul"
+            || sn0 != "" && cname == "alg_div")
+            && avs.len == 2 {
+            op = if cname == "alg_add" { 0 } else if cname == "alg_sub" { 1 } else if cname == "alg_scale" {
+                2
+            } else if cname == "alg_pow" { 3 } else if cname == "cpow" { 4 } else if cname == "alg_mul" {
+                5
+            } else { 6 };
+            match hurwitz_words(fn_cnt, em, avs) {
+                #err(e) -> #err(e),
+                (em1, ws) -> {
+                    (b1, opv) = irb_const_i64(em1.b, op);
+                    (em2, p) = emit_rt_call(
+                        fn_cnt,
+                        Emit(b: b1, exts: em1.exts),
+                        "s1_alg_binary",
+                        [opv, gi(ws, 0, 0), gi(ws, 1, 0)],
+                    );
+                    (em2, if sn0 != "" then #boxed(p, rty) else #val(p, #any))
+                },
+            }
+        } else { #notAlg }
+    },
+    res -> res,
+};
+
+/// Propagates return-compatible failure atoms from a discarded `#wild` binding (`_ = expr`).
+propagate_wild_atoms(ro: LowerRo, st: LowerSt, ev: LowerVal) -> LowerSt = if ro.is_cryptosafe
+    || !s1_type_is_tagged(ro.ret_type) { st } else {
+    match ev {
+        #tagged(tv, pv, ety) -> {
+            rms = s1_union_members_env(ro.mod_env.aliases, ro.ret_type);
+            ret_atoms = loop k {
+                initial .s: Set(Utf8String) = Set();
+                while k < rms.len;
+                s' = match rms[k] { #atom(a) -> s.insert(a), #atomVal(a, _) -> s.insert(a), _ -> s };
+            }.s;
+            ems = s1_union_members_env(ro.mod_env.aliases, ety);
+            chk = loop k {
+                initial .b = st.b;
+                initial .hit = -1;
+                while k < ems.len;
+                anm = match ems[k] { #atom(a) -> a, #atomVal(a, _) -> a, _ -> "" };
+                if anm != "" && ret_atoms.contains(anm) {
+                    (b1, tc) = irb_const_i64(b, atom_tag_id(anm));
+                    (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+                    if hit < 0 {
+                        b' = b2;
+                        hit' = eq;
+                    } else {
+                        (b3, ov) = irb_emit(b2, IR_OR, TY_I64, hit, eq, 0, 0, 0);
+                        b' = b3;
+                        hit' = ov;
+                    };
+                };
+            };
+            if chk.hit < 0 { st } else {
+                (b1, br_i) = irb_emit_br_placeholder(chk.b, chk.hit, chk.b.block_start.len);
+                (b2, _rb) = irb_open_block(b1);
+                b3 = irb_emit_ret_word_checked(b2, tv, pv, ro.wipe_vregs);
+                b4 = irb_patch_br_else(b3, br_i, b3.block_start.len);
+                (b5, _cb) = irb_open_block(b4);
+                st with { b = b5 }
+            }
+        },
+        _ -> st,
+    }
+};

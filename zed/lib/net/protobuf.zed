@@ -1,0 +1,439 @@
+//! Protobuf wire-format encoder/decoder (`varint`, ZigZag, `fixed32/64`, length-delimited), zero-copy
+//! `ProtoFieldSpan` & branchless packed-varint validator, single-pass reverse-buffer encoder, and `O(N)`
+//! field scanner (`zed/lib/net/protobuf.zed`, `PortCaps = []`). Pure, zero host I/O.
+
+import net.protobuf_rev.{
+    pb_append,
+    pb_count_packed_varints,
+    pb_dec_vi_tail,
+    pb_encode_fixed32_into,
+    pb_encode_varint_into,
+    pb_rev_bytes,
+    pb_rev_finish,
+    pb_rev_fixed32,
+    pb_rev_fixed64,
+    pb_rev_varint,
+    pb_u32_le,
+    pb_varint_len,
+};
+
+/// Bijective Protobuf wire-type table (`K <-> V`).
+local PROTO_WT = { #vi <-> 0, #f64 <-> 1, #len <-> 2, #sg <-> 3, #eg <-> 4, #f32 <-> 5 };
+
+/// Core bit-mask, tag shift, and maximum field number constants.
+local PROTO_C = { #b -> 0xFF, #vm -> 0x7F, #vc -> 0x80, #wm -> 7, #ts -> 3, #mf -> 536870911 };
+
+/// Reserved field range (`19000..=19999`) and varint/tag byte-length bounds.
+local PROTO_L = { #rLo -> 19000, #rHi -> 19999, #vIdx -> 9, #tIdx -> 4, #tTop -> 15 };
+
+/// Fixed-width bit-shift and wire-size constants.
+local PROTO_S = { #s8 -> 8, #s32 -> 32, #f32 -> 4, #f64 -> 8, #wb -> 6 };
+
+/// Self-check test vector values.
+local PROTO_SC = { #v300 -> 300, #f32 -> 0x12345678, #f64 -> 0x0102030405060708, #zz -> -42 };
+
+/// Self-check ASCII/wire byte constants.
+local PROTO_SB = { #hi0 -> 104, #hi1 -> 105, #b0 -> 0xAC, #ten -> 10 };
+
+/// Bijective internal scanner error codes for [ProtoScanStep].
+local PROTO_SE = { #ok <-> 0, #trunc <-> 1, #tag <-> 2, #wt <-> 3, #ovf <-> 4, #depth <-> 5 };
+
+/// Union of Protobuf wire-encoding errors.
+local type PbEncErr = #protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow;
+
+/// Union of Protobuf wire-scanning errors.
+local type PbScanErr = #protoTruncated | PbEncErr | #protoDepthExceeded;
+
+/// Maximum legal Protobuf field number (`2^29 - 1 = 536870911`).
+PROTO_MAX_FIELD_NUM = PROTO_C[#mf];
+
+/// Legacy nested group recursion depth limit (`64`).
+PROTO_LEGACY_MAX_DEPTH = 64;
+
+/// Protobuf specification nested group recursion depth limit (`100`).
+PROTO_SPEC_MAX_DEPTH = 100;
+
+/// Decoded varint [value] and next byte offset [next_off].
+struct ProtoVarint { value: int = 0, next_off: int = 0 }
+
+/// Decoded wire tag [field_num], [wire_type], and next byte offset [next_off].
+struct ProtoTag { field_num: int = 0, wire_type: int = 0, next_off: int = 0 }
+
+/// Zero-copy span of matching wire field(s): [first_off], [end_off], [records], and element count [elems].
+struct ProtoFieldSpan { first_off: int = -1, end_off: int = 0, records: int = 0, elems: int = 0 }
+
+/// Internal single-step scanner outcome carrying next byte offset [next] and status code [e].
+struct ProtoScanStep { next: int = 0, e: int = 0 }
+
+/// Bounds-checked octet read returning `buf[i] & 0xFF` (or `0` when out of bounds).
+local proto_b(buf: [int], i: int) -> int = bitAnd(if i >= 0 && i < buf.len then buf[i] else 0, PROTO_C[#b]);
+
+/// Returns true when field number [f] falls inside the Protobuf reserved range `19000..=19999`.
+local proto_is_res(f: int) -> bool = f >= PROTO_L[#rLo] && f <= PROTO_L[#rHi];
+
+// --- 1. ZigZag, Tag & Varint Primitives ---
+
+/// ZigZag-encodes signed integer [v] to an unsigned integer.
+proto_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else 0 - v * 2 - 1;
+
+/// ZigZag-decodes unsigned integer [u] back to a signed integer.
+proto_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else 0 - (u + 1) div 2;
+
+/// Encodes `(field_num << 3) | wire_type`; fails with [#protoInvalidTag] or [#protoInvalidWireType].
+proto_make_tag(fnum: int, wt: int) -> int | #protoInvalidTag | #protoInvalidWireType = if fnum <= 0
+    || fnum > PROTO_MAX_FIELD_NUM
+    || proto_is_res(fnum) { #protoInvalidTag } else if wt != PROTO_WT[#vi]
+    && wt != PROTO_WT[#f64]
+    && wt != PROTO_WT[#len]
+    && wt != PROTO_WT[#f32] { #protoInvalidWireType } else { shl(fnum, PROTO_C[#ts]) + wt };
+
+/// Computes the exact base-128 varint byte length (`1..=10`) for unsigned 64-bit [val].
+proto_varint_len(val: int) -> int = pb_varint_len(val);
+
+/// Appends unsigned 64-bit integer [val] as base-128 varint directly into [out] (1-byte fast path).
+proto_encode_varint_into(out: [int], val: int) -> [int] | #protoVarintOverflow = pb_encode_varint_into(
+    out,
+    val,
+);
+
+/// Encodes an unsigned 64-bit integer (`0 <= val < 2^64`) as base-128 varint (`#protoVarintOverflow`).
+proto_encode_varint(val: int) -> [int] | #protoVarintOverflow = pb_encode_varint_into([], val);
+
+/// Decodes a base-128 varint (at most 10 bytes, 10th byte `<= 1`) starting at [off] with 1-byte fast path.
+proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #protoVarintOverflow {
+    if off < 0 || off >= buf.len() { #protoTruncated } else {
+        b0 = proto_b(buf, off);
+        if b0 < PROTO_C[#vc] { ProtoVarint(value: b0, next_off: off + 1) } else {
+            match pb_dec_vi_tail(buf, off, b0, PROTO_L[#vIdx], 1) {
+                (e is #protoTruncated | #protoVarintOverflow) -> e,
+                (val, next_off) -> ProtoVarint(value: val, next_off:),
+            }
+        }
+    }
+}
+
+/// Decodes a strict 5-byte (`uint32`) Protobuf wire tag at [off] with 1-byte fast path.
+///
+/// Allows unknown `19000..=19999` on wire decode while rejecting `0`, `> 536870911`, and wire types `6`/`7`.
+proto_decode_tag_strict(buf: [int], off: int) -> ProtoTag | #protoTruncated | PbEncErr {
+    if off < 0 || off >= buf.len() { #protoTruncated } else {
+        b0 = proto_b(buf, off);
+        if b0 < PROTO_C[#vc] {
+            wt = bitAnd(b0, PROTO_C[#wm]);
+            fnum = shr(b0, PROTO_C[#ts]);
+            if fnum <= 0 { #protoInvalidTag } else if wt >= PROTO_S[#wb] { #protoInvalidWireType } else {
+                ProtoTag(field_num: fnum, wire_type: wt, next_off: off + 1)
+            }
+        } else {
+            match pb_dec_vi_tail(buf, off, b0, PROTO_L[#tIdx], PROTO_L[#tTop]) {
+                (e is #protoTruncated | #protoVarintOverflow) -> e,
+                (val, next_off) -> {
+                    wt = bitAnd(val, PROTO_C[#wm]);
+                    fnum = shr(val, PROTO_C[#ts]);
+                    if fnum <= 0 || fnum > PROTO_MAX_FIELD_NUM { #protoInvalidTag } else if wt
+                        >= PROTO_S[#wb] { #protoInvalidWireType } else {
+                        ProtoTag(field_num: fnum, wire_type: wt, next_off:)
+                    }
+                },
+            }
+        }
+    }
+}
+
+// --- 2. Unrolled Fixed32/64 & Destination-Passing Field Encoders ---
+
+/// Appends a 32-bit little-endian fixed integer directly into [out].
+proto_encode_fixed32_into(out: [int], val: int) -> [int] = pb_encode_fixed32_into(out, val);
+
+/// Appends a 64-bit little-endian fixed integer directly into [out].
+proto_encode_fixed64_into(out: [int], val: int) -> [int] = pb_encode_fixed32_into(
+    pb_encode_fixed32_into(out, val),
+    shr(val, PROTO_S[#s32]),
+);
+
+/// Encodes a 32-bit little-endian fixed integer into a new byte vector.
+proto_encode_fixed32(val: int) -> [int] = pb_encode_fixed32_into([], val);
+
+/// Encodes a 64-bit little-endian fixed integer into a new byte vector.
+proto_encode_fixed64(val: int) -> [int] = proto_encode_fixed64_into([], val);
+
+/// Decodes a 32-bit little-endian fixed integer at [off].
+proto_decode_fixed32(buf: [int], off: int) -> int | #protoTruncated = if off < 0
+    || off + PROTO_S[#f32] > buf.len() { #protoTruncated } else { pb_u32_le(buf, off) };
+
+/// Decodes a 64-bit little-endian fixed integer at [off] (unrolled constant shifts).
+proto_decode_fixed64(buf: [int], off: int) -> int | #protoTruncated = if off < 0
+    || off + PROTO_S[#f64] > buf.len() { #protoTruncated } else {
+    bitOr(pb_u32_le(buf, off), shl(pb_u32_le(buf, off + PROTO_S[#f32]), PROTO_S[#s32]))
+};
+
+/// Appends masked octets of [b] onto [a].
+proto_append(a: [int], b: [int]) -> [int] = pb_append(a, b);
+
+/// Appends a wire tag (`field_num`, `wt`) followed by varint [val] into [out].
+local proto_enc_tag_v(out: [int], field_num: int, wt: int, val: int) -> [int]
+    | PbEncErr = match proto_make_tag(field_num, wt) {
+    (e is #protoInvalidTag | #protoInvalidWireType) -> e,
+    tag -> match pb_encode_varint_into(out, tag) {
+        #protoVarintOverflow -> #protoVarintOverflow,
+        o1 -> pb_encode_varint_into(o1, val),
+    },
+};
+
+/// Appends a varint field (`wire_type = 0`) directly into [out] without intermediate buffers.
+proto_encode_varint_field_into(out: [int], field_num: int, val: int) -> [int] | PbEncErr = proto_enc_tag_v(
+    out,
+    field_num,
+    PROTO_WT[#vi],
+    val,
+);
+
+/// Appends a length-delimited field (`wire_type = 2`) directly into [out] without intermediate buffers.
+proto_encode_len_field_into(out: [int], field_num: int, payload: [int]) -> [int]
+    | PbEncErr = match proto_enc_tag_v(out, field_num, PROTO_WT[#len], payload.len()) {
+    (e is PbEncErr) -> e,
+    o2 -> pb_append(o2, payload),
+};
+
+/// Encodes a length-delimited field with tag and byte [payload].
+proto_encode_len_field(field_num: int, payload: [int]) -> [int] | PbEncErr = proto_encode_len_field_into(
+    [],
+    field_num,
+    payload,
+);
+
+// --- 3. Branchless Packed-Varint Validator & Single-Pass Reverse-Buffer Encoder ---
+
+/// Validates packed varints in `buf[off .. off + len)` in one allocation-free branchless pass.
+proto_count_packed_varints(buf: [int], off: int, len: int) -> int
+    | #protoTruncated
+    | #protoVarintOverflow = pb_count_packed_varints(buf, off, len);
+
+/// Builds a validated zero-copy [ProtoFieldSpan] for a packed varint slice `buf[off .. off + len)`.
+proto_field_span_packed(buf: [int], off: int, len: int) -> ProtoFieldSpan
+    | #protoTruncated
+    | #protoVarintOverflow = match pb_count_packed_varints(buf, off, len) {
+    (e is #protoTruncated | #protoVarintOverflow) -> e,
+    cnt -> ProtoFieldSpan(first_off: off, end_off: off + len, records: 1, elems: cnt),
+};
+
+/// Appends unsigned 64-bit [val] as base-128 varint in reverse byte order into [rev].
+proto_rev_varint(rev: [int], val: int) -> [int] | #protoVarintOverflow = pb_rev_varint(rev, val);
+
+/// Appends a 32-bit little-endian fixed integer in reverse byte order into [rev].
+proto_rev_fixed32(rev: [int], val: int) -> [int] = pb_rev_fixed32(rev, val);
+
+/// Appends a 64-bit little-endian fixed integer in reverse byte order into [rev].
+proto_rev_fixed64(rev: [int], val: int) -> [int] = pb_rev_fixed64(rev, val);
+
+/// Appends raw bytes [bs] in reverse order into [rev].
+proto_rev_bytes(rev: [int], bs: [int]) -> [int] = pb_rev_bytes(rev, bs);
+
+/// Emits `[val][tag]` in reverse order into [rev] for (`field_num`, `wt`).
+local proto_rev_tag_v(rev: [int], field_num: int, wt: int, val: int) -> [int]
+    | PbEncErr = match proto_make_tag(field_num, wt) {
+    (e is #protoInvalidTag | #protoInvalidWireType) -> e,
+    tag -> match pb_rev_varint(rev, val) {
+        #protoVarintOverflow -> #protoVarintOverflow,
+        r1 -> pb_rev_varint(r1, tag),
+    },
+};
+
+/// Appends a varint field in reverse byte order into [rev].
+proto_rev_varint_field(rev: [int], field_num: int, val: int) -> [int] | PbEncErr = proto_rev_tag_v(
+    rev,
+    field_num,
+    PROTO_WT[#vi],
+    val,
+);
+
+/// Emits `[len][tag]` in reverse order into [rev] after a child submessage of [payload_len] bytes.
+proto_rev_len_header(rev: [int], field_num: int, payload_len: int) -> [int] | PbEncErr = proto_rev_tag_v(
+    rev,
+    field_num,
+    PROTO_WT[#len],
+    payload_len,
+);
+
+/// Appends a length-delimited field in reverse byte order into [rev].
+proto_rev_len_field(rev: [int], field_num: int, payload: [int]) -> [int] | PbEncErr = proto_rev_len_header(
+    pb_rev_bytes(rev, payload),
+    field_num,
+    payload.len(),
+);
+
+/// Reverses reverse-encoded buffer [rev] once in `O(N)` to produce final forward wire bytes.
+proto_rev_finish(rev: [int]) -> [int] = pb_rev_finish(rev);
+
+// --- 4. Single-Pass O(N) Field Scanner & Group Skipper ---
+
+/// Decodes a varint at [off], encoding `#protoTruncated` as `next_off == -1` and overflow as `-2`.
+proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint = proto_decode_varint(buf, off)
+    else #protoTruncated -> @sentinel ProtoVarint(value: -1, next_off: -1),
+        #protoVarintOverflow -> @sentinel ProtoVarint(value: -2, next_off: -2);
+
+/// Skips one non-group wire value of type [wt] starting at [next_off] within [n] bytes.
+local proto_skip_non_group(
+    buf: [int],
+    wt: int,
+    next_off: int,
+    n: int,
+) -> ProtoScanStep = match PROTO_WT.inv[wt] {
+    #vi -> {
+        vv = proto_decode_varint_tagged(buf, next_off);
+        if vv.next_off < 0 {
+            ProtoScanStep(next: next_off, e: if vv.next_off == -1 then PROTO_SE[#trunc] else PROTO_SE[#ovf])
+        } else { ProtoScanStep(next: vv.next_off, e: PROTO_SE[#ok]) }
+    },
+    (#f64 | #f32) -> {
+        w = if wt == PROTO_WT[#f64] then PROTO_S[#f64] else PROTO_S[#f32];
+        if next_off + w > n { ProtoScanStep(next: next_off, e: PROTO_SE[#trunc]) } else {
+            ProtoScanStep(next: next_off + w, e: PROTO_SE[#ok])
+        }
+    },
+    #len -> {
+        lv = proto_decode_varint_tagged(buf, next_off);
+        if lv.next_off < 0 {
+            ProtoScanStep(next: next_off, e: if lv.next_off == -1 then PROTO_SE[#trunc] else PROTO_SE[#ovf])
+        } else if lv.value < 0 || lv.value > n - lv.next_off {
+            ProtoScanStep(next: next_off, e: PROTO_SE[#trunc])
+        } else { ProtoScanStep(next: lv.next_off + lv.value, e: PROTO_SE[#ok]) }
+    },
+    (#sg | #eg | #outOfBounds) -> ProtoScanStep(next: next_off, e: PROTO_SE[#wt]),
+};
+
+/// Iteratively skips nested Protobuf groups up to [max_depth]; [allow_reserved] controls `19000..=19999`.
+proto_skip_group_depth(
+    buf: [int],
+    start_pos: int,
+    open_fnum: int,
+    n: int,
+    max_depth: int,
+    allow_reserved: bool,
+) -> ProtoScanStep {
+    // Explicit integer stack `stk[0..<sp]` avoids unbounded recursion and reuses slots in place (RC=1).
+    lp = loop step {
+        initial .p = start_pos;
+        initial stk: [int] = [open_fnum];
+        initial .sp = 1;
+        initial .err = 0;
+        while sp > 0 && err == 0 && step <= n + 2;
+        (np, nstk, nsp, ne) = if p >= n { (p, stk, sp, PROTO_SE[#trunc]) } else {
+            match proto_decode_tag_strict(buf, p) {
+                #protoTruncated -> (p, stk, sp, PROTO_SE[#trunc]),
+                #protoInvalidTag -> (p, stk, sp, PROTO_SE[#tag]),
+                #protoInvalidWireType -> (p, stk, sp, PROTO_SE[#wt]),
+                #protoVarintOverflow -> (p, stk, sp, PROTO_SE[#ovf]),
+                tag -> if !allow_reserved && proto_is_res(tag.field_num) {
+                    (p, stk, sp, PROTO_SE[#tag])
+                } else if tag.wire_type == PROTO_WT[#sg] {
+                    if sp >= max_depth { (p, stk, sp, PROTO_SE[#depth]) } else {
+                        ns = if sp >= 0 && sp < stk.len then stk.set(sp, tag.field_num) else stk.push(
+                            tag.field_num,
+                        );
+                        (tag.next_off, ns, sp + 1, PROTO_SE[#ok])
+                    }
+                } else if tag.wire_type == PROTO_WT[#eg] {
+                    if sp <= 0 || sp - 1 >= stk.len || stk[sp - 1] != tag.field_num {
+                        (p, stk, sp, PROTO_SE[#tag])
+                    } else { (tag.next_off, stk, sp - 1, PROTO_SE[#ok]) }
+                } else {
+                    st = proto_skip_non_group(buf, tag.wire_type, tag.next_off, n);
+                    (st.next, stk, sp, st.e)
+                },
+            }
+        };
+        p' = np;
+        stk' = nstk;
+        sp' = nsp;
+        err' = ne;
+    };
+    if lp.err != PROTO_SE[#ok] { ProtoScanStep(next: lp.p, e: lp.err) } else if lp.sp > 0 {
+        ProtoScanStep(next: lp.p, e: PROTO_SE[#trunc])
+    } else { ProtoScanStep(next: lp.p, e: PROTO_SE[#ok]) }
+}
+
+/// Scans all top-level fields in [buf] with group nesting cap [max_depth] and [allow_reserved] policy.
+local proto_scan_fields_cfg(buf: [int], max_depth: int, allow_reserved: bool) -> int | PbScanErr {
+    n = buf.len();
+    lp = loop step {
+        initial pos = 0;
+        initial .fields = 0;
+        initial .err = PROTO_SE[#ok];
+        while err == PROTO_SE[#ok] && pos < n && step <= n;
+        after = match proto_decode_tag_strict(buf, pos) {
+            #protoTruncated -> ProtoScanStep(next: pos, e: PROTO_SE[#trunc]),
+            #protoInvalidTag -> ProtoScanStep(next: pos, e: PROTO_SE[#tag]),
+            #protoInvalidWireType -> ProtoScanStep(next: pos, e: PROTO_SE[#wt]),
+            #protoVarintOverflow -> ProtoScanStep(next: pos, e: PROTO_SE[#ovf]),
+            tag -> if !allow_reserved && proto_is_res(tag.field_num) || tag.wire_type == PROTO_WT[#eg] {
+                ProtoScanStep(next: pos, e: PROTO_SE[#tag])
+            } else if tag.wire_type == PROTO_WT[#sg] {
+                proto_skip_group_depth(buf, tag.next_off, tag.field_num, n, max_depth, allow_reserved)
+            } else { proto_skip_non_group(buf, tag.wire_type, tag.next_off, n) },
+        };
+        err' = after.e;
+        pos' = after.next;
+        fields' = if after.e == PROTO_SE[#ok] then fields + 1 else fields;
+    };
+    match PROTO_SE.inv[lp.err] {
+        #trunc -> #protoTruncated,
+        #tag -> #protoInvalidTag,
+        #wt -> #protoInvalidWireType,
+        #ovf -> #protoVarintOverflow,
+        #depth -> #protoDepthExceeded,
+        (#ok | #outOfBounds) -> lp.fields,
+    }
+}
+
+/// Single-pass `O(N)` Protobuf field scanner (legacy depth cap 64, rejects reserved `19000..=19999`).
+proto_scan_fields(buf: [int]) -> int | PbScanErr = proto_scan_fields_cfg(buf, PROTO_LEGACY_MAX_DEPTH, false);
+
+/// Spec-compliant `O(N)` Protobuf field scanner (depth cap 100, allows unknown `19000..=19999`).
+proto_scan_fields_spec(buf: [int]) -> int | PbScanErr = proto_scan_fields_cfg(
+    buf,
+    PROTO_SPEC_MAX_DEPTH,
+    true,
+);
+
+/// Scans [buf] and maps any scan error to `0` for linear benchmark and self-check drivers.
+local proto_scan_or0(buf: [int]) -> int = proto_scan_fields(buf)
+    else (#protoTruncated
+    | #protoInvalidTag
+    | #protoInvalidWireType
+    | #protoVarintOverflow
+    | #protoDepthExceeded) -> @sentinel 0;
+
+/// Benchmark helper scanning [n] repeated varint fields linearly.
+proto_bench_scan_linear(n: int) -> int {
+    count = if n < 0 then 0 else n;
+    pbuf = loop i {
+        initial .buf: [int] = [];
+        while i < count;
+        buf' = buf.push(PROTO_S[#s8]).push(i mod PROTO_C[#vm]);
+    };
+    proto_scan_or0(pbuf.buf)
+}
+
+/// Runs Protobuf wire-codec self-checks and returns `11` on pass.
+proto_self_check() -> int {
+    v300: [int] = proto_encode_varint(PROTO_SC[#v300]) else #protoVarintOverflow -> @sentinel [];
+    dv300 = proto_decode_varint_tagged(v300, 0);
+    df32 = proto_decode_fixed32(proto_encode_fixed32(PROTO_SC[#f32]), 0) else #protoTruncated -> @sentinel 0;
+    df64 = proto_decode_fixed64(proto_encode_fixed64(PROTO_SC[#f64]), 0) else #protoTruncated -> @sentinel 0;
+    lf = proto_encode_len_field(2, [PROTO_SB[#hi0], PROTO_SB[#hi1]])
+        else (#protoInvalidTag | #protoInvalidWireType | #protoVarintOverflow) -> @sentinel [];
+    sc = proto_scan_or0(pb_append(pb_append([PROTO_S[#s8]], v300), lf));
+    ok1 = if v300.len() == 2
+        && proto_b(v300, 0) == PROTO_SB[#b0]
+        && proto_b(v300, 1) == 2
+        && dv300.value == PROTO_SC[#v300] then 1 else 0;
+    ok2 = if proto_zigzag_decode(proto_zigzag_encode(PROTO_SC[#zz])) == PROTO_SC[#zz]
+        && df32 == PROTO_SC[#f32]
+        && df64 == PROTO_SC[#f64]
+        && sc == 2 then 1 else 0;
+    ok1 * PROTO_SB[#ten] + ok2
+}
+
+/// Standalone self-check entrypoint returning `11` when all Protobuf codec assertions pass.
+main() -> int = proto_self_check();
