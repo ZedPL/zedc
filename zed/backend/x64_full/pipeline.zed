@@ -1,25 +1,30 @@
 //! End-to-end Pure-Zed x86-64 native backend driver, CFG scaling workload, and 4-way differential parity
 //! self-check entrypoint (`zed/backend/x64_full/`).
 //!
-//! Pure module (`PortCaps = []`). Composes `isa_tiers`, `samples`, `ir`, `regalloc`, `lower`, `elf64`, and
-//! `mop_verify` into one self-certifying native codegen pipeline.
+//! Pure module (`PortCaps = []`). Composes `isa_tiers`, `samples`, `ir`, `regalloc`, `lower`, `loop_align`,
+//! `ir_rep_types`, `rc_verify`, `elf64`, and `mop_verify` into one self-certifying native codegen pipeline.
 
+import bytes_util.{gi};
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
 import inst.{CC};
 import ir.{IR, IrFunc, TY};
-import ir_validate.{ir_build_block_map, ir_validate};
+import ir_rep_types.{IrRep, RcOp, TagGuard, VerifyErr};
+import ir_validate.{ir_build_block_map, ir_validate, ir_validate_typed};
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK, isa_o1_tier_doit_probe};
+import loop_align.{align_unit_loop_headers};
 import lower.{UnitImage, lower_plan};
 import mop_verify.{VerifyReport, verify_machine_code};
+import rc_verify.{verify_perceus_ownership};
 import regalloc.{regalloc_fn};
 import samples.{verify_all_opcodes_roundtrip};
 import x64_abi_consts.{ABI};
 
-/// Pipeline benchmark, error-code, and selftest constants.
+/// Pipeline benchmark, alignment, error-code, and selftest constants.
 local PIPE_K = {
     #bench_min_blocks -> 4,
     #bench_block_len -> 4,
     #bench_exit_len -> 2,
+    #loop_align_bytes -> 32,
     #err_ir -> -1,
     #err_crypto -> -2,
     #err_decode -> -3,
@@ -39,6 +44,33 @@ local PIPE_K = {
     #selftest_const -> 42,
 };
 
+/// Bijective flat integer representation tags for `compile_ir_func_certified`.
+REP_TAG = {
+    #scalar_i64 <-> 0,
+    #scalar_f64 <-> 1,
+    #rc_arr <-> 2,
+    #rc_str <-> 3,
+    #rc_map <-> 4,
+    #rc_set <-> 5,
+    #rc_box <-> 6,
+    #rc_closure <-> 7,
+    #rc_bigint <-> 8,
+    #rc_any_ptr <-> 9,
+    #void_rep <-> 10,
+};
+
+/// Bijective flat integer Perceus RC event tags for `compile_ir_func_certified`.
+RC_OP_TAG = {
+    #none <-> 0,
+    #alloc <-> 1,
+    #dup <-> 2,
+    #drop <-> 3,
+    #borrow <-> 4,
+    #deref <-> 5,
+    #param_owned <-> 6,
+    #param_borrowed <-> 7,
+};
+
 /// Total boolean-to-integer map for branchless selftest tallying.
 local BOOL_BIT = { false -> 0, true -> 1 };
 
@@ -55,35 +87,138 @@ local PIPE_ERR = {
 
 // --- 1. Certified Compile-and-Verify Wrapper ---
 
-/// Compiles one complete Low-ZIR CFG [fn] into a Patchable `UnitImage` via validation, `O(n log n)` linear
-/// scan register allocation, 2-pass instruction selection, and intra-function branch label patching.
-///
-/// ## Params
-/// - [fn]: Low-ZIR CFG function.
-/// - [max_callee]: Callee-saved GPR cap (`0..=5`).
-/// - [max_caller]: Caller-saved GPR cap (`0..=4`).
-/// - [max_xmm]: XMM register cap (`0..=13`).
-///
-/// ## Returns
-/// Emitted Patchable `UnitImage` or fail-closed `#invalidIr` / `#cryptoViolation`.
-compile_ir_func(fn: IrFunc, max_callee: int, max_caller: int, max_xmm: int) -> UnitImage
-    | #invalidIr
-    | #cryptoViolation {
+/// Compiles one Low-ZIR CFG [fn] into a Patchable `UnitImage`, optionally aligning backward-branch loop
+/// headers to 32-byte boundaries while preserving branch displacements and relocations.
+compile_ir_func_opt(
+    fn: IrFunc,
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+    enable_align: bool,
+) -> UnitImage | #invalidIr | #cryptoViolation {
     match ir_validate(fn) {
         #invalidIr -> #invalidIr,
         #cryptoViolation -> #cryptoViolation,
         _taint -> match ir_build_block_map(fn) {
             #invalidIr -> #invalidIr,
-            vblk -> lower_plan(fn, vblk, regalloc_fn(fn, vblk, max_callee, max_caller, max_xmm)),
+            vblk -> match lower_plan(fn, vblk, regalloc_fn(fn, vblk, max_callee, max_caller, max_xmm)) {
+                #invalidIr -> #invalidIr,
+                unit -> if enable_align { align_unit_loop_headers(unit, PIPE_K[#loop_align_bytes], 0) } else {
+                    unit
+                },
+            },
+        },
+    }
+}
+
+/// Compiles one complete Low-ZIR CFG [fn] into a Patchable `UnitImage` with 32-byte loop-header alignment.
+compile_ir_func(fn: IrFunc, max_callee: int, max_caller: int, max_xmm: int) -> UnitImage
+    | #invalidIr
+    | #cryptoViolation = compile_ir_func_opt(fn, max_callee, max_caller, max_xmm, true);
+
+/// Decodes one flat `REP_TAG` integer into its canonical `IrRep`, or `#invalidIr` if unknown.
+local decode_rep_tag(tag: int) -> IrRep | #invalidIr = if tag == REP_TAG[#scalar_i64] {
+    #scalarI64
+} else if tag == REP_TAG[#scalar_f64] { #scalarF64 } else if tag == REP_TAG[#rc_arr] {
+    #rcPtr(#rcArr)
+} else if tag == REP_TAG[#rc_str] { #rcPtr(#rcStr) } else if tag == REP_TAG[#rc_map] {
+    #rcPtr(#rcMap)
+} else if tag == REP_TAG[#rc_set] { #rcPtr(#rcSet) } else if tag == REP_TAG[#rc_box] {
+    #rcPtr(#rcBox)
+} else if tag == REP_TAG[#rc_closure] { #rcPtr(#rcClosure) } else if tag == REP_TAG[#rc_bigint] {
+    #rcPtr(#rcBigInt)
+} else if tag == REP_TAG[#rc_any_ptr] { #rcPtr(#rcAnyPtr) } else if tag == REP_TAG[#void_rep] {
+    #voidRep
+} else { #invalidIr };
+
+/// Decodes flat `REP_TAG` array [rep_tys] into `[IrRep]`, failing closed on unknown tags.
+local decode_rep_tys(rep_tys: [int]) -> [IrRep] | #invalidIr {
+    st = loop i {
+        initial .out: [IrRep] = [];
+        initial .ok = true;
+        while i < rep_tys.len && ok;
+        match decode_rep_tag(gi(rep_tys, i, -1)) {
+            #invalidIr -> {
+                ok' = false;
+            },
+            r -> {
+                out*.push(r);
+            },
+        };
+    };
+    if st.ok then st.out else #invalidIr
+}
+
+/// Decodes flat `RC_OP_TAG` array [rc_kinds] (length `0` or `fn.ops.len`) into `[RcOp]`.
+local decode_rc_kinds(fn: IrFunc, rc_kinds: [int]) -> [RcOp] | #invalidIr {
+    if rc_kinds.len == 0 { [] } else if rc_kinds.len != fn.ops.len { #invalidIr } else {
+        st = loop i {
+            initial .out: [RcOp] = [];
+            initial .ok = true;
+            while i < rc_kinds.len && ok;
+            k = gi(rc_kinds, i, -1);
+            tgt = if gi(fn.ops, i, -1) == IR[#wipe] then gi(fn.a0, i, i) else i;
+            if k == RC_OP_TAG[#alloc] {
+                out*.push(RcOp(inst_idx: i, kind: #rcAlloc, vreg: i, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#dup] {
+                out*.push(RcOp(inst_idx: i, kind: #rcDup, vreg: tgt, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#drop] {
+                out*.push(RcOp(inst_idx: i, kind: #rcDrop, vreg: tgt, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#borrow] {
+                out*.push(RcOp(inst_idx: i, kind: #rcBorrow, vreg: i, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#deref] {
+                out*.push(RcOp(inst_idx: i, kind: #rcDeref, vreg: tgt, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#param_owned] {
+                out*.push(RcOp(inst_idx: i, kind: #rcParam(#argOwned), vreg: i, aux_vreg: -1));
+            } else if k == RC_OP_TAG[#param_borrowed] {
+                out*.push(RcOp(inst_idx: i, kind: #rcParam(#argBorrowed), vreg: i, aux_vreg: -1));
+            } else if k != RC_OP_TAG[#none] {
+                ok' = false;
+            };
+        };
+        if st.ok then st.out else #invalidIr
+    }
+}
+
+/// Runs Pillar 2 `ir_validate_typed` and `verify_perceus_ownership` fail-closed before `compile_ir_func`.
+compile_ir_func_certified_full(
+    fn: IrFunc,
+    reps: [IrRep],
+    guards: [TagGuard],
+    rc_ops: [RcOp],
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+) -> UnitImage | VerifyErr {
+    match ir_validate_typed(fn, reps, guards) {
+        (ve is VerifyErr) -> ve,
+        #ok -> match verify_perceus_ownership(fn, reps, rc_ops) {
+            (ve is VerifyErr) -> ve,
+            #ok -> compile_ir_func(fn, max_callee, max_caller, max_xmm),
+        },
+    }
+}
+
+/// Runs Pillar 2 `ir_validate_typed` and `verify_perceus_ownership` over flat `REP_TAG` / `RC_OP_TAG` arrays
+/// fail-closed before lowering [fn] via `compile_ir_func`.
+compile_ir_func_certified(
+    fn: IrFunc,
+    rep_tys: [int],
+    rc_kinds: [int],
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+) -> UnitImage | VerifyErr {
+    match decode_rep_tys(rep_tys) {
+        #invalidIr -> #invalidIr,
+        reps -> match decode_rc_kinds(fn, rc_kinds) {
+            #invalidIr -> #invalidIr,
+            rc_ops -> compile_ir_func_certified_full(fn, reps, [], rc_ops, max_callee, max_caller, max_xmm),
         },
     }
 }
 
 /// Certified result combining a Patchable `UnitImage` with its decoded-byte `VerifyReport`.
-///
-/// ## Fields
-/// - [unit]: Emitted Patchable `UnitImage`.
-/// - [report]: Independent post-decode `Meets` + `@cryptosafe` CT `VerifyReport`.
 struct CertifiedUnit { unit: UnitImage, report: VerifyReport }
 
 /// Wraps a `verify_machine_code` outcome with [unit] into a [CertifiedUnit] or propagates its error atom.
@@ -99,17 +234,6 @@ pipe_wrap_verify(
 };
 
 /// Compiles [fn] and immediately re-verifies the emitted `.text` bytes via `mop_verify`.
-///
-/// ## Params
-/// - [fn]: Low-ZIR CFG function.
-/// - [max_callee]: Callee-saved GPR cap (`0..=5`).
-/// - [max_caller]: Caller-saved GPR cap (`0..=4`).
-/// - [max_xmm]: XMM register cap (`0..=13`).
-/// - [init_sec_gpr]: 16-bit incoming `#secret` GPR bitmask for `mop_verify`.
-/// - [init_sec_xmm]: 16-bit incoming `#secret` XMM bitmask for `mop_verify`.
-///
-/// ## Returns
-/// [CertifiedUnit] or fail-closed error atom.
 compile_and_verify_fn(
     fn: IrFunc,
     max_callee: int,
@@ -145,12 +269,6 @@ compile_and_verify_fn(
 
 /// Builds a synthetic `n`-block CFG (`n >= 4`) with block-parameter phi moves and ALU ops for `O(n log n)`
 /// regalloc + lowering + `mop_verify` + ELF64 PMU scaling benchmarks.
-///
-/// ## Params
-/// - [n_blocks]: Basic block count (`>= 4`).
-///
-/// ## Returns
-/// Populated multi-block `IrFunc` fixture for pre-built benchmark harnesses.
 build_scaling_cfg(n_blocks: int) -> IrFunc {
     nb = if n_blocks < PIPE_K[#bench_min_blocks] then PIPE_K[#bench_min_blocks] else n_blocks;
     st = loop b {
@@ -265,23 +383,11 @@ pipe_cert_to_elf_len(
 pipe_elf_len(res: [int] | #elfError) -> int = match res { #elfError -> PIPE_ERR[#elfError], elf -> elf.len };
 
 /// Compiles, verifies, and emits an ELF64 `.o` from pre-built [fn] (`O(n log n)`, zero setup noise).
-///
-/// ## Params
-/// - [fn]: Pre-built `IrFunc` from [build_scaling_cfg].
-///
-/// ## Returns
-/// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
 compile_cfg_to_elf_len(fn: IrFunc) -> int = pipe_cert_to_elf_len(
     compile_and_verify_fn(fn, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms], 0, 0),
 );
 
 /// Runs `O(n log n)` CFG regalloc + lowering + `mop_verify` + ELF64 `.o` emission over [n] blocks.
-///
-/// ## Params
-/// - [n]: Basic block count (`>= 4`).
-///
-/// ## Returns
-/// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
 bench_cfg_compile_elf(n: int) -> int = compile_cfg_to_elf_len(build_scaling_cfg(n));
 
 // --- 3. Self-Check Entrypoint (4-Way Differential Parity Target) ---
@@ -308,9 +414,6 @@ pipe_ct_selftest_ok(
 
 /// Runs deterministic end-to-end self-check across 80-sample round-trip encode/decode, CFG compile+verify,
 /// `@cryptosafe` branchless `cmovne`, ELF64 emission, and ISA tier selection.
-///
-/// ## Returns
-/// Deterministic positive checksum verifying all subsystems.
 x64_full_self_check() -> int {
     rt_ok = verify_all_opcodes_roundtrip();
     elf_len = bench_cfg_compile_elf(PIPE_K[#selftest_bench_blocks]);
@@ -373,7 +476,4 @@ x64_full_self_check() -> int {
 }
 
 /// Standalone self-check entry point for 4-way differential parity (`zed-kernel == JIT == AOT`).
-///
-/// ## Returns
-/// Deterministic self-check digest from [x64_full_self_check].
 main() -> int = x64_full_self_check();

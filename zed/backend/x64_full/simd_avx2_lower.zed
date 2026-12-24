@@ -1,0 +1,486 @@
+//! 4-wide AVX2+FMA contiguous loop pattern detector and executable SysV AMD64 kernel lowering for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Because value aliasing is mathematically impossible in Zed, contiguous
+//! `[f64]`/`[int]` loops lower directly to 4-wide 256-bit AVX2+FMA (`vmovupd`, `vbroadcastsd`, `vaddpd`,
+//! `vmulpd`, `vfmadd231pd`, `vmovdqu`, `vpaddq`, `vzeroupper`) with zero runtime alias checks and 32-byte
+//! aligned vector loop headers.
+
+import bytes_util.{append_ints, gi, si};
+import ir.{IR, IrFunc};
+import isa_tiers.{isa_has_features};
+import loop_align.{emit_nop_pad};
+import lower.{UnitImage};
+import simd_avx2.{
+    AVX2_FMA_MASK,
+    AVX2_OP,
+    Avx2EncErr,
+    Avx2Inst,
+    avx2_encode_checked,
+    mk_avx2_mem,
+    mk_avx2_rr,
+    mk_avx2_rrr,
+    mk_vzeroupper,
+};
+
+// --- 1. Kernel Descriptors, Error Tags, & Register/Byte Constants ---
+
+/// Contiguous 4-wide AVX2+FMA loop kernel kinds supported by `simd_avx2_lower.zed`.
+type Avx2KernelKind = #dotF64 | #axpyF64 | #mapAddF64 | #mapMulF64 | #sumI64;
+
+/// Fail-closed detection errors returned by `detect_avx2_kernel_in_ir`.
+type Avx2DetectErr = #unsupportedFeature | #cryptosafeViolation | #noVectorizableLoop;
+
+/// Structured loop-vectorization descriptor extracted from a Low-ZIR `IrFunc`.
+struct Avx2KernelDesc {
+    kind: Avx2KernelKind,
+    loop_block: int,
+    load_count: int,
+    store_count: int,
+    uses_fma: bool,
+    strict_ieee: bool,
+    host_features: int,
+}
+
+/// SysV GPR indices, alignment constants, and short-branch opcodes for standalone AVX2 kernels.
+local K = {
+    #rdi -> 7,
+    #rsi -> 6,
+    #rdx -> 2,
+    #align32 -> 32,
+    #stride8 -> 8,
+    #shl3 -> 3,
+    #byte_mask -> 255,
+    #jle_rel8 -> 126,
+    #jl_rel8 -> 124,
+    #jz_rel8 -> 116,
+    #jnz_rel8 -> 117,
+    #ret_opc -> 195,
+    #none -> -1,
+};
+
+// --- 2. Low-ZIR Contiguous Counted-Loop Pattern Detector ---
+
+/// Returns the first basic-block index in [fn] targeted by a backward branch (`tgt <= src_blk`), or `-1`.
+local find_ir_loop_block(fn: IrFunc) -> int = loop b {
+    initial .found = K[#none];
+    while b < fn.num_blocks && found < 0;
+    bs = gi(fn.block_start, b, 0);
+    bl = gi(fn.block_len, b, 0);
+    if bl > 0 {
+        tidx = bs + bl - 1;
+        top = gi(fn.ops, tidx, -1);
+        if top == IR[#jmp] {
+            tgt = gi(fn.a0, tidx, -1);
+            if tgt >= 0 && tgt <= b {
+                found' = tgt;
+            };
+        } else if top == IR[#br_if] {
+            t0 = gi(fn.a1, tidx, -1);
+            t1 = gi(fn.a2, tidx, -1);
+            if t0 >= 0 && t0 <= b {
+                found' = t0;
+            } else if t1 >= 0 && t1 <= b {
+                found' = t1;
+            };
+        };
+    };
+}.found;
+
+/// Summarized memory and arithmetic opcode counts inside a candidate Low-ZIR loop.
+local struct LoopOpCounts {
+    loads: int,
+    stores: int,
+    fadds: int,
+    fmuls: int,
+    fmas: int,
+    iadds: int,
+    has_stride8: bool,
+}
+
+local scan_loop_ops(fn: IrFunc, loop_blk: int) -> LoopOpCounts {
+    start = gi(fn.block_start, loop_blk, 0);
+    has_c8 = loop i {
+        initial .ok = false;
+        while i < fn.ops.len && !ok;
+        op = gi(fn.ops, i, -1);
+        im = gi(fn.imm, i, 0);
+        if op == IR[#const_i64] && im == K[#stride8] || op == IR[#shl] && im == K[#shl3] {
+            ok' = true;
+        };
+    }.ok;
+    st = loop i {
+        initial .loads = 0;
+        initial .stores = 0;
+        initial .fadds = 0;
+        initial .fmuls = 0;
+        initial .fmas = 0;
+        initial .iadds = 0;
+        while start + i < fn.ops.len;
+        op = gi(fn.ops, start + i, -1);
+        if op == IR[#load_i64] {
+            loads' = loads + 1;
+        } else if op == IR[#store_i64] {
+            stores' = stores + 1;
+        } else if op == IR[#fadd] {
+            fadds' = fadds + 1;
+        } else if op == IR[#fmul] {
+            fmuls' = fmuls + 1;
+        } else if op == IR[#fma] {
+            fmas' = fmas + 1;
+        } else if op == IR[#add] {
+            iadds' = iadds + 1;
+        };
+    };
+    LoopOpCounts(
+        loads: st.loads,
+        stores: st.stores,
+        fadds: st.fadds,
+        fmuls: st.fmuls,
+        fmas: st.fmas,
+        iadds: st.iadds,
+        has_stride8: has_c8,
+    )
+}
+
+/// Detects counted `f64` dot-product, AXPY, map-add, map-mul, or `i64` sum loops over flat contiguous
+/// stride-8 memory pointers in Low-ZIR [fn], gated fail-closed on `AVX2 + FMA` and `!fn.cryptosafe`.
+/// Constructs an [Avx2KernelDesc] for detected loop block [lblk].
+local mk_desc(
+    kind: Avx2KernelKind,
+    loop_block: int,
+    load_count: int,
+    store_count: int,
+    uses_fma: bool,
+    strict_ieee: bool,
+    host_features: int,
+) -> Avx2KernelDesc = Avx2KernelDesc(
+    kind:,
+    loop_block:,
+    load_count:,
+    store_count:,
+    uses_fma:,
+    strict_ieee:,
+    host_features:,
+);
+
+detect_avx2_kernel_in_ir(fn: IrFunc, host_features: int) -> Avx2KernelDesc | Avx2DetectErr {
+    if fn.cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, AVX2_FMA_MASK) {
+        #unsupportedFeature
+    } else if fn.num_blocks < 2 || fn.ops.len == 0 { #noVectorizableLoop } else {
+        lblk = find_ir_loop_block(fn);
+        if lblk < 0 { #noVectorizableLoop } else {
+            c = scan_loop_ops(fn, lblk);
+            has_fma_or_ma = c.fmas >= 1 || c.fmuls >= 1 && c.fadds >= 1;
+            if !c.has_stride8 || c.loads == 0 { #noVectorizableLoop } else if c.stores == 0
+                && c.loads >= 2
+                && has_fma_or_ma {
+                mk_desc(#dotF64, lblk, c.loads, 0, c.fmas >= 1, c.fmas == 0, host_features)
+            } else if c.stores >= 1 && c.loads >= 2 && has_fma_or_ma {
+                mk_desc(#axpyF64, lblk, c.loads, c.stores, c.fmas >= 1, c.fmas == 0, host_features)
+            } else if c.stores >= 1 && c.loads >= 2 && c.fadds >= 1 && c.fmuls == 0 && c.fmas == 0 {
+                mk_desc(#mapAddF64, lblk, c.loads, c.stores, false, true, host_features)
+            } else if c.stores >= 1 && c.loads >= 2 && c.fmuls >= 1 && c.fadds == 0 && c.fmas == 0 {
+                mk_desc(#mapMulF64, lblk, c.loads, c.stores, false, true, host_features)
+            } else if c.stores == 0 && c.fadds == 0 && c.fmuls == 0 && c.fmas == 0 && c.iadds >= 2 {
+                mk_desc(#sumI64, lblk, c.loads, 0, false, false, host_features)
+            } else { #noVectorizableLoop }
+        }
+    }
+}
+
+// --- 3. Checked AVX2 Sequence, Rel8 Patching, & 32-Byte Header Alignment ---
+
+/// Encodes a sequence of 256-bit [insts] onto [buf] via `avx2_encode_checked`, failing closed on errors.
+local emit_avx2_seq(buf: [int], insts: [Avx2Inst], hf: int) -> [int] | Avx2EncErr {
+    st = loop i {
+        initial .out = buf;
+        initial .err: #ok | Avx2EncErr = #ok;
+        while i < insts.len && err is #ok;
+        match avx2_encode_checked(out, insts[i], hf, false) {
+            (e is Avx2EncErr) -> {
+                err' = e;
+            },
+            nb -> {
+                out' = nb;
+            },
+        };
+    };
+    match st.err { #ok -> st.out, (e is Avx2EncErr) -> e }
+}
+
+/// Patches a 1-byte signed relative branch displacement at `j_end - 1` to jump to [target_off].
+local patch_rel8(buf: [int], j_end: int, target_off: int) -> [int] = si(
+    buf,
+    j_end - 1,
+    bitAnd(target_off - j_end, K[#byte_mask]),
+);
+
+/// Pads [buf] to the next 32-byte boundary using canonical Intel multi-byte NOPs from `loop_align.zed`.
+local align_buf32(buf: [int]) -> [int] {
+    rem = buf.len mod K[#align32];
+    pad = if rem == 0 then 0 else K[#align32] - rem;
+    (out, _) = emit_nop_pad(buf, pad) else #invalidBudget -> @sentinel ((buf, 0));
+    out
+}
+
+/// Appends `vzeroupper; ret` after patching two forward `.done` jumps at [j1] and [j2].
+local finish_kernel(buf: [int], j1: int, j2: int, hf: int) -> [int] | Avx2EncErr {
+    done_off = buf.len;
+    b1 = patch_rel8(patch_rel8(buf, j1, done_off), j2, done_off);
+    match emit_avx2_seq(b1, [mk_vzeroupper()], hf) { (e is Avx2EncErr) -> e, b2 -> b2.push(K[#ret_opc]) }
+}
+
+/// Wraps executable AVX2 kernel machine bytes [code] into a frameless Patchable `UnitImage`.
+local mk_kernel_unit(code: [int], host_features: int) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features:,
+);
+
+/// Shared pre-encoded VEX horizontal-reduction and scalar-tail instruction byte chunks.
+local HRED_F64 = [196, 227, 125, 25, 193, 1, 197, 249, 88, 193, 197, 249, 21, 200, 197, 251, 88, 193];
+
+local HRED_I64 = [
+    196,
+    227,
+    125,
+    57,
+    193,
+    1,
+    197,
+    249,
+    212,
+    193,
+    197,
+    249,
+    112,
+    200,
+    238,
+    197,
+    249,
+    212,
+    193,
+    196,
+    225,
+    249,
+    126,
+    192,
+];
+
+local STEP_RDI_RSI_32 = [72, 131, 199, 32, 72, 131, 198, 32, 72, 255, 201, K[#jnz_rel8], 0];
+
+local STEP_RDI_RSI_8 = [72, 131, 199, 8, 72, 131, 198, 8, 72, 255, 202, K[#jnz_rel8], 0];
+
+// --- 4. Standalone Executable SysV AMD64 AVX2+FMA Kernel Emitters ---
+
+/// Emits `dot_f64_avx2(a_ptr: rdi, b_ptr: rsi, n: rdx) -> f64 (xmm0)`.
+local emit_dot_f64_bytes(strict_ieee: bool, hf: int) -> [int] | Avx2EncErr {
+    match emit_avx2_seq([], [mk_avx2_rrr(AVX2_OP[#vpxor], 0, 0, 0)], hf) {
+        (e is Avx2EncErr) -> e,
+        b0 -> {
+            b1 = append_ints(b0, [72, 133, 210, K[#jle_rel8], 0]);
+            j_done1 = b1.len;
+            b2 = append_ints(b1, [72, 131, 250, 4, K[#jl_rel8], 0]);
+            j_tail = b2.len;
+            b3 = align_buf32(append_ints(b2, [72, 137, 209, 72, 193, 233, 2]));
+            vec_off = b3.len;
+            ld = [
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, K[#rdi], 0),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, K[#rsi], 0),
+            ];
+            vops = if strict_ieee {
+                ld.push(mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 1, 2)).push(mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 1))
+            } else { ld.push(mk_avx2_rrr(AVX2_OP[#vfmadd231pd], 0, 1, 2)) };
+            match emit_avx2_seq(b3, vops, hf) {
+                (e is Avx2EncErr) -> e,
+                b4 -> {
+                    b5 = append_ints(b4, STEP_RDI_RSI_32);
+                    b6 = append_ints(patch_rel8(b5, b5.len, vec_off), HRED_F64);
+                    b7 = append_ints(patch_rel8(b6, j_tail, b6.len), [72, 131, 226, 3, K[#jz_rel8], 0]);
+                    j_done2 = b7.len;
+                    t_alu = if strict_ieee { [197, 243, 89, 202, 197, 251, 88, 193] } else {
+                        [196, 226, 241, 185, 194]
+                    };
+                    b8 = append_ints(
+                        append_ints(append_ints(b7, [197, 251, 16, 15, 197, 251, 16, 22]), t_alu),
+                        STEP_RDI_RSI_8,
+                    );
+                    finish_kernel(patch_rel8(b8, b8.len, j_done2), j_done1, j_done2, hf)
+                },
+            }
+        },
+    }
+}
+
+/// Emits `axpy_f64_avx2(y_ptr: rdi, x_ptr: rsi, n: rdx, alpha: xmm0) -> int (rax = n or 0)`.
+local emit_axpy_f64_bytes(strict_ieee: bool, hf: int) -> [int] | Avx2EncErr {
+    b0 = [49, 192, 72, 133, 210, K[#jle_rel8], 0];
+    j_done1 = b0.len;
+    match emit_avx2_seq(append_ints(b0, [72, 137, 208]), [mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 0, 0)], hf) {
+        (e is Avx2EncErr) -> e,
+        b2 -> {
+            b3 = append_ints(b2, [72, 131, 250, 4, K[#jl_rel8], 0]);
+            j_tail = b3.len;
+            b4 = align_buf32(append_ints(b3, [72, 137, 209, 72, 193, 233, 2]));
+            vec_off = b4.len;
+            ld = [
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, K[#rsi], 0),
+                mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, K[#rdi], 0),
+            ];
+            st_op = mk_avx2_mem(AVX2_OP[#vmovupd_store], 2, K[#rdi], 0);
+            vops: [Avx2Inst] = if strict_ieee {
+                ld
+                    .push(mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 0, 1))
+                    .push(mk_avx2_rrr(AVX2_OP[#vaddpd], 2, 2, 1))
+                    .push(st_op)
+            } else { ld.push(mk_avx2_rrr(AVX2_OP[#vfmadd231pd], 2, 0, 1)).push(st_op) };
+            match emit_avx2_seq(b4, vops, hf) {
+                (e is Avx2EncErr) -> e,
+                b5 -> {
+                    b6 = append_ints(b5, STEP_RDI_RSI_32);
+                    b7 = patch_rel8(b6, b6.len, vec_off);
+                    b8 = append_ints(patch_rel8(b7, j_tail, b7.len), [72, 131, 226, 3, K[#jz_rel8], 0]);
+                    j_done2 = b8.len;
+                    t_alu = if strict_ieee { [197, 251, 89, 201, 197, 235, 88, 209] } else {
+                        [196, 226, 249, 185, 209]
+                    };
+                    b9 = append_ints(
+                        append_ints(append_ints(b8, [197, 251, 16, 14, 197, 251, 16, 23]), t_alu),
+                        append_ints([197, 251, 17, 23], STEP_RDI_RSI_8),
+                    );
+                    finish_kernel(patch_rel8(b9, b9.len, j_done2), j_done1, j_done2, hf)
+                },
+            }
+        },
+    }
+}
+
+/// Emits `sum_i64_avx2(a_ptr: rdi, n: rsi) -> int (rax)`.
+local emit_sum_i64_bytes(hf: int) -> [int] | Avx2EncErr {
+    b0 = [49, 192, 72, 133, 246, K[#jle_rel8], 0];
+    j_done1 = b0.len;
+    match emit_avx2_seq(b0, [mk_avx2_rrr(AVX2_OP[#vpxor], 0, 0, 0)], hf) {
+        (e is Avx2EncErr) -> e,
+        b1 -> {
+            b2 = append_ints(b1, [72, 131, 254, 4, K[#jl_rel8], 0]);
+            j_tail = b2.len;
+            b3 = align_buf32(append_ints(b2, [72, 137, 241, 72, 193, 233, 2]));
+            vec_off = b3.len;
+            vops = [
+                mk_avx2_mem(AVX2_OP[#vmovdqu_load], 1, K[#rdi], 0),
+                mk_avx2_rrr(AVX2_OP[#vpaddq], 0, 0, 1),
+            ];
+            match emit_avx2_seq(b3, vops, hf) {
+                (e is Avx2EncErr) -> e,
+                b4 -> {
+                    b5 = append_ints(b4, [72, 131, 199, 32, 72, 255, 201, K[#jnz_rel8], 0]);
+                    b6 = append_ints(patch_rel8(b5, b5.len, vec_off), HRED_I64);
+                    b7 = append_ints(patch_rel8(b6, j_tail, b6.len), [72, 131, 230, 3, K[#jz_rel8], 0]);
+                    j_done2 = b7.len;
+                    b8 = append_ints(b7, [72, 3, 7, 72, 131, 199, 8, 72, 255, 206, K[#jnz_rel8], 0]);
+                    finish_kernel(patch_rel8(b8, b8.len, j_done2), j_done1, j_done2, hf)
+                },
+            }
+        },
+    }
+}
+
+/// Emits `map_{add,mul}_f64_avx2(out: rdi, a: rsi, b: rdx, n: rcx) -> int (rax = n or 0)`.
+local emit_map_f64_bytes(is_mul: bool, hf: int) -> [int] | Avx2EncErr {
+    b0 = [49, 192, 72, 133, 201, K[#jle_rel8], 0];
+    j_done1 = b0.len;
+    b1 = append_ints(b0, [72, 137, 200, 72, 131, 249, 4, K[#jl_rel8], 0]);
+    j_tail = b1.len;
+    b2 = align_buf32(append_ints(b1, [73, 137, 200, 73, 193, 232, 2]));
+    vec_off = b2.len;
+    vops = [
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 0, K[#rsi], 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, K[#rdx], 0),
+        mk_avx2_rrr(if is_mul then AVX2_OP[#vmulpd] else AVX2_OP[#vaddpd], 0, 0, 1),
+        mk_avx2_mem(AVX2_OP[#vmovupd_store], 0, K[#rdi], 0),
+    ];
+    match emit_avx2_seq(b2, vops, hf) {
+        (e is Avx2EncErr) -> e,
+        b3 -> {
+            b4 = append_ints(
+                b3,
+                [72, 131, 199, 32, 72, 131, 198, 32, 72, 131, 194, 32, 73, 255, 200, K[#jnz_rel8], 0],
+            );
+            b5 = patch_rel8(b4, b4.len, vec_off);
+            b6 = append_ints(patch_rel8(b5, j_tail, b5.len), [72, 131, 225, 3, K[#jz_rel8], 0]);
+            j_done2 = b6.len;
+            s_opc = if is_mul then 89 else 88;
+            b7 = append_ints(
+                b6,
+                [
+                    197,
+                    251,
+                    16,
+                    6,
+                    197,
+                    251,
+                    16,
+                    10,
+                    197,
+                    251,
+                    s_opc,
+                    193,
+                    197,
+                    251,
+                    17,
+                    7,
+                    72,
+                    131,
+                    199,
+                    8,
+                    72,
+                    131,
+                    198,
+                    8,
+                    72,
+                    131,
+                    194,
+                    8,
+                    72,
+                    255,
+                    201,
+                    K[#jnz_rel8],
+                    0,
+                ],
+            );
+            finish_kernel(patch_rel8(b7, b7.len, j_done2), j_done1, j_done2, hf)
+        },
+    }
+}
+
+/// Emits a complete, standalone SysV AMD64 callable `UnitImage` for contiguous AVX2+FMA kernel [kind].
+///
+/// Fails closed with `#cryptosafeViolation` if [cryptosafe] is `true`, or `#unsupportedFeature` if
+/// [host_features] lacks `AVX2_FMA_MASK`.
+emit_avx2_kernel_unit(
+    kind: Avx2KernelKind,
+    strict_ieee: bool,
+    host_features: int,
+    cryptosafe: bool,
+) -> UnitImage | Avx2EncErr {
+    if cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, AVX2_FMA_MASK) {
+        #unsupportedFeature
+    } else {
+        raw = match kind {
+            #dotF64 -> emit_dot_f64_bytes(strict_ieee, host_features),
+            #axpyF64 -> emit_axpy_f64_bytes(strict_ieee, host_features),
+            #mapAddF64 -> emit_map_f64_bytes(false, host_features),
+            #mapMulF64 -> emit_map_f64_bytes(true, host_features),
+            #sumI64 -> emit_sum_i64_bytes(host_features),
+        };
+        match raw { (e is Avx2EncErr) -> e, code -> mk_kernel_unit(code, host_features) }
+    }
+}

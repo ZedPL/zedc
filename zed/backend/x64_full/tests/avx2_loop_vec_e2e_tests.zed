@@ -1,0 +1,430 @@
+//! End-to-end tests for Wave O1: 32-byte hot loop-header alignment (`loop_align.zed` + `pipeline.zed`),
+//! 4-wide AVX2+FMA contiguous loop detection & executable kernel emission (`simd_avx2_lower.zed`), and Pillar
+//! 2 certified compilation (`ir_validate_typed` + `verify_perceus_ownership`) in `pipeline.zed`.
+//!
+//! Pure test module (`PortCaps = []`).
+
+import bytes_util.{gi};
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import inst.{CC, OP};
+import ir.{IR, IrFunc, TY};
+import ir_rep_types.{IrRep, RcOp, VerifyErr};
+import isa_tiers.{FEAT, TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import loop_align.{align_unit_loop_headers};
+import lower.{UnitImage};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import pipeline.{
+    RC_OP_TAG,
+    REP_TAG,
+    compile_and_verify_fn,
+    compile_ir_func_certified,
+    compile_ir_func_certified_full,
+    compile_ir_func_opt,
+    x64_full_self_check,
+};
+import simd_avx2.{Avx2EncErr};
+import simd_avx2_lower.{Avx2DetectErr, Avx2KernelDesc, detect_avx2_kernel_in_ir, emit_avx2_kernel_unit};
+import x64_abi_consts.{ABI};
+
+/// Builds a synthetic 3-block counted stride-8 Low-ZIR loop with custom body opcodes for pattern detection.
+local mk_stride8_loop_ir(cryptosafe: bool, host_features: int, body_ops: [int], body_tys: [int]) -> IrFunc {
+    b1_start = 3;
+    b1_len = 1 + body_ops.len + 2;
+    b2_start = b1_start + b1_len;
+    st = loop i {
+        initial .ops = [IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param]];
+        initial .tys = [TY[#i64], TY[#i64], TY[#i64], TY[#i64]];
+        initial .a0 = [0, 0, 1, 0];
+        initial .a1 = [0, 0, 0, 0];
+        initial .a2 = [0, 0, 1, 0];
+        initial .imm = [0, 8, 0, 0];
+        initial .sec = [0, 0, 0, 0];
+        while i < body_ops.len;
+        ops*.push(gi(body_ops, i, IR[#add]));
+        tys*.push(gi(body_tys, i, TY[#i64]));
+        a0*.push(0);
+        a1*.push(1);
+        a2*.push(0);
+        imm*.push(0);
+        sec*.push(0);
+    };
+    cmp_idx = st.ops.len;
+    IrFunc(
+        cryptosafe:,
+        host_features:,
+        num_blocks: 3,
+        block_start: [0, b1_start, b2_start],
+        block_len: [3, b1_len, 2],
+        ops: st.ops.push(IR[#cmp]).push(IR[#br_if]).push(IR[#const_i64]).push(IR[#ret]),
+        types: st.tys.push(TY[#i64]).push(TY[#i64]).push(TY[#i64]).push(TY[#i64]),
+        a0: st.a0.push(3).push(cmp_idx).push(0).push(b2_start),
+        a1: st.a1.push(1).push(1).push(0).push(0),
+        a2: st.a2.push(CC[#l]).push(2).push(0).push(0),
+        imm: st.imm.push(0).push(0).push(0).push(0),
+        secret: st.sec.push(0).push(0).push(0).push(0),
+        call_args: [],
+        phi_dsts: [3],
+        phi_srcs: [0],
+    )
+}
+
+/// Helper to check whether `detect_avx2_kernel_in_ir` returned a descriptor satisfying [pred].
+local check_det(res: Avx2KernelDesc | Avx2DetectErr, want_kind: int, want_fma: bool) -> bool = match res {
+    (_e is Avx2DetectErr) -> false,
+    d -> {
+        k_ok = if want_kind == 0 { d.kind is #dotF64 } else if want_kind == 1 {
+            d.kind is #axpyF64
+        } else if want_kind == 2 { d.kind is #mapAddF64 } else if want_kind == 3 {
+            d.kind is #mapMulF64
+        } else { d.kind is #sumI64 };
+        k_ok && d.uses_fma == want_fma && d.loop_block == 1
+    },
+};
+
+/// Test 1: Detects `#dotF64` (FMA + strict IEEE), `#axpyF64`, `#mapAddF64`, `#mapMulF64`, `#sumI64`, and
+/// rejects non-vectorizable loops (`#noVectorizableLoop`).
+test_detect_avx2_kernels_in_ir() -> bool {
+    dot_fma = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fma], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    dot_ieee = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fmul], IR[#fadd], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    axpy_ir = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fma], IR[#store_i64], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    madd_ir = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fadd], IR[#store_i64], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    mmul_ir = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fmul], IR[#store_i64], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    sum_ir = mk_stride8_loop_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#add], IR[#add]],
+        [TY[#i64], TY[#i64], TY[#i64]],
+    );
+    no_loop = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_V3_PLUS_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [2],
+        ops: [IR[#const_i64], IR[#ret]],
+        types: [TY[#i64], TY[#i64]],
+        a0: [0, 0],
+        a1: [0, 0],
+        a2: [0, 0],
+        imm: [7, 0],
+        secret: [0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    check_det(detect_avx2_kernel_in_ir(dot_fma, TIER_V3_PLUS_MASK), 0, true)
+        && check_det(detect_avx2_kernel_in_ir(dot_ieee, TIER_V3_PLUS_MASK), 0, false)
+        && check_det(detect_avx2_kernel_in_ir(axpy_ir, TIER_V3_PLUS_MASK), 1, true)
+        && check_det(detect_avx2_kernel_in_ir(madd_ir, TIER_V3_PLUS_MASK), 2, false)
+        && check_det(detect_avx2_kernel_in_ir(mmul_ir, TIER_V3_PLUS_MASK), 3, false)
+        && check_det(detect_avx2_kernel_in_ir(sum_ir, TIER_V3_PLUS_MASK), 4, false)
+        && detect_avx2_kernel_in_ir(no_loop, TIER_V3_PLUS_MASK) is #noVectorizableLoop
+}
+
+/// Test 2: Fail-closed rejection on `@cryptosafe` and missing AVX2/FMA CPU capability masks.
+test_detect_and_emit_fail_closed() -> bool {
+    cs_ir = mk_stride8_loop_ir(
+        true,
+        TIER_V3_PLUS_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fma], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    norm_ir = mk_stride8_loop_ir(
+        false,
+        TIER_BASELINE_MASK,
+        [IR[#load_i64], IR[#load_i64], IR[#fma], IR[#add]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#i64]],
+    );
+    avx2_only = bitOr(FEAT[#avx], FEAT[#avx2]);
+    det_cs = detect_avx2_kernel_in_ir(cs_ir, TIER_V3_PLUS_MASK) is #cryptosafeViolation;
+    det_base = detect_avx2_kernel_in_ir(norm_ir, TIER_BASELINE_MASK) is #unsupportedFeature;
+    det_nofma = detect_avx2_kernel_in_ir(norm_ir, avx2_only) is #unsupportedFeature;
+    em_cs = emit_avx2_kernel_unit(#dotF64, false, TIER_V3_PLUS_MASK, true) is #cryptosafeViolation;
+    em_base = emit_avx2_kernel_unit(#axpyF64, false, TIER_BASELINE_MASK, false) is #unsupportedFeature;
+    em_nofma = emit_avx2_kernel_unit(#sumI64, false, avx2_only, false) is #unsupportedFeature;
+    det_cs && det_base && det_nofma && em_cs && em_base && em_nofma
+}
+
+/// Returns `true` iff [code] ends with canonical `vzeroupper` (`C5 F8 77`) followed by `ret` (`C3`).
+local ends_with_vzeroupper_ret(code: [int]) -> bool {
+    n = code.len;
+    n >= 4
+        && gi(code, n - 4, -1) == 197
+        && gi(code, n - 3, -1) == 248
+        && gi(code, n - 2, -1) == 119
+        && gi(code, n - 1, -1) == 195
+}
+
+/// Checks an `emit_avx2_kernel_unit` result is valid and ends with `vzeroupper; ret`.
+local unit_has_vz_ret(res: UnitImage | Avx2EncErr) -> bool = match res {
+    (_e is Avx2EncErr) -> false,
+    u -> ends_with_vzeroupper_ret(u.code),
+};
+
+/// Test 3: Emits all 5 executable AVX2+FMA kernel `UnitImage`s, verifies `vzeroupper + ret`, and composes
+/// `dot_f64_avx2`, `axpy_f64_avx2`, and `sum_i64_avx2` into a valid ELF64 `.o` object.
+test_emit_avx2_kernel_units_and_elf64() -> bool {
+    r_dot = emit_avx2_kernel_unit(#dotF64, false, TIER_V3_PLUS_MASK, false);
+    r_ieee = emit_avx2_kernel_unit(#dotF64, true, TIER_V3_PLUS_MASK, false);
+    r_axpy = emit_avx2_kernel_unit(#axpyF64, false, TIER_V3_PLUS_MASK, false);
+    r_sum = emit_avx2_kernel_unit(#sumI64, false, TIER_V3_PLUS_MASK, false);
+    r_madd = emit_avx2_kernel_unit(#mapAddF64, true, TIER_V3_PLUS_MASK, false);
+    r_mmul = emit_avx2_kernel_unit(#mapMulF64, true, TIER_V3_PLUS_MASK, false);
+    all_vz = unit_has_vz_ret(r_dot)
+        && unit_has_vz_ret(r_ieee)
+        && unit_has_vz_ret(r_axpy)
+        && unit_has_vz_ret(r_sum)
+        && unit_has_vz_ret(r_madd)
+        && unit_has_vz_ret(r_mmul);
+    elf_ok = match r_dot {
+        (_e is Avx2EncErr) -> false,
+        ud -> match r_axpy {
+            (_e is Avx2EncErr) -> false,
+            ua -> match r_sum {
+                (_e is Avx2EncErr) -> false,
+                us -> {
+                    comp = compose_units([ud, ua, us]);
+                    inp = Elf64Input(
+                        code: comp.code,
+                        rodata: [],
+                        fn_offs: comp.fn_offs,
+                        fn_lens: comp.fn_lens,
+                        fn_names: ["dot_f64_avx2", "axpy_f64_avx2", "sum_i64_avx2"],
+                        ext_names: [],
+                        ro_sym_names: [],
+                        ro_sym_offs: [],
+                        ro_sym_lens: [],
+                        reloc_offs: comp.reloc_offs,
+                        reloc_kinds: comp.reloc_kinds,
+                        reloc_syms: comp.reloc_syms,
+                        reloc_addends: comp.reloc_addends,
+                    );
+                    match elf64_emit_object(inp) {
+                        #elfError -> false,
+                        elf -> elf.len > 256
+                            && gi(elf, 0, 0) == 127
+                            && gi(elf, 1, 0) == 69
+                            && gi(elf, 2, 0) == 76
+                            && gi(elf, 3, 0) == 70,
+                    }
+                },
+            },
+        },
+    };
+    all_vz && elf_ok
+}
+
+/// Test 4: Pillar 2 `compile_ir_func_certified` + `compile_ir_func_certified_full` positive & negative
+/// controls for typed IR and Perceus linear RC ownership violations.
+test_certified_pipeline_positive_and_negative() -> bool {
+    fn_ok = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [4],
+        ops: [IR[#param], IR[#param], IR[#add], IR[#ret]],
+        types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+        a0: [0, 0, 0, 2],
+        a1: [0, 0, 1, 0],
+        a2: [0, 0, 0, 0],
+        imm: [0, 1, 0, 0],
+        secret: [0, 0, 0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    mc = ABI[#ra_max_callee_gprs];
+    mcl = ABI[#ra_max_caller_gprs];
+    mx = ABI[#ra_max_xmms];
+    s_i64 = REP_TAG[#scalar_i64];
+    v_rep = REP_TAG[#void_rep];
+    rc_box = REP_TAG[#rc_box];
+    pos_scalar = match compile_ir_func_certified(fn_ok, [s_i64, s_i64, s_i64, v_rep], [], mc, mcl, mx) {
+        (_e is VerifyErr) -> false,
+        u -> u.code.len > 0,
+    };
+    neg_scalar_rc = compile_ir_func_certified(
+        fn_ok,
+        [s_i64, s_i64, s_i64, v_rep],
+        [RC_OP_TAG[#drop], 0, 0, 0],
+        mc,
+        mcl,
+        mx,
+    ) is #scalarPassedAsRc;
+    neg_leak = compile_ir_func_certified(
+        fn_ok,
+        [rc_box, s_i64, s_i64, v_rep],
+        [RC_OP_TAG[#alloc], 0, 0, 0],
+        mc,
+        mcl,
+        mx,
+    ) is #liveOwnedAtReturn;
+    reps_rc: [IrRep] = [#rcPtr(#rcBox), #scalarI64, #scalarI64, #voidRep];
+    ops_dbl = [
+        RcOp(inst_idx: 0, kind: #rcAlloc, vreg: 0, aux_vreg: -1),
+        RcOp(inst_idx: 1, kind: #rcDrop, vreg: 0, aux_vreg: -1),
+        RcOp(inst_idx: 1, kind: #rcDrop, vreg: 0, aux_vreg: -1),
+    ];
+    neg_dbl = compile_ir_func_certified_full(fn_ok, reps_rc, [], ops_dbl, mc, mcl, mx) is #rcDroppedTwice;
+    neg_tag = compile_ir_func_certified(fn_ok, [99, s_i64, s_i64, v_rep], [], mc, mcl, mx) is #invalidIr;
+    pos_scalar && neg_scalar_rc && neg_leak && neg_dbl && neg_tag
+}
+
+/// Builds a valid 4-block counted sum loop in Low-ZIR for `loop_align` + `mop_verify` end-to-end testing.
+local mk_valid_counted_loop_ir() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 4,
+    block_start: [0, 4, 10, 11],
+    block_len: [4, 6, 1, 1],
+    ops: [
+        IR[#param],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#jmp],
+        IR[#block_param],
+        IR[#block_param],
+        IR[#add],
+        IR[#add],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#jmp],
+        IR[#ret],
+    ],
+    types: [
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+    ],
+    a0: [0, 0, 0, 1, 0, 0, 5, 4, 7, 8, 1, 6],
+    a1: [0, 0, 0, 0, 0, 0, 4, 2, 0, 2, 2, 0],
+    a2: [0, 0, 0, 2, 0, 0, 0, 0, CC[#l], 3, 2, 0],
+    imm: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    call_args: [],
+    phi_dsts: [4, 5, 4, 5],
+    phi_srcs: [1, 1, 7, 6],
+);
+
+/// Test 5: Verifies `compile_ir_func_opt(..., true)` aligns the loop header to a 32-byte boundary while
+/// preserving every branch displacement and passing `verify_machine_code` (`mop_verify`) cleanly.
+test_loop_align_unit_preservation_and_mop_verify() -> bool {
+    fn_lp = mk_valid_counted_loop_ir();
+    mc = ABI[#ra_max_callee_gprs];
+    mcl = ABI[#ra_max_caller_gprs];
+    mx = ABI[#ra_max_xmms];
+    match compile_ir_func_opt(fn_lp, mc, mcl, mx, false) {
+        (#invalidIr | #cryptoViolation) -> false,
+        ur -> match compile_ir_func_opt(fn_lp, mc, mcl, mx, true) {
+            (#invalidIr | #cryptoViolation) -> false,
+            ua -> {
+                idempotent = align_unit_loop_headers(ua, 32, 0).code.len == ua.code.len;
+                v_ok = match verify_machine_code(
+                    ua.code,
+                    ua.reloc_offs,
+                    ua.host_features,
+                    ua.cryptosafe,
+                    0,
+                    0,
+                ) {
+                    (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+                    _rep -> true,
+                };
+                hdr32_ok = match decode_with_pcs(ua.code) {
+                    #decodeError -> false,
+                    ds -> {
+                        st = loop k {
+                            initial .found_back = false;
+                            initial .all32 = true;
+                            while k < ds.insts.len;
+                            inst = ds.insts[k];
+                            pc = gi(ds.pcs, k, 0);
+                            npc = gi(ds.next_pcs, k, 0);
+                            if inst.op == OP[#jmp_rel32] || inst.op == OP[#jcc_rel32] {
+                                tgt = npc + inst.disp;
+                                if tgt > 0 && tgt < pc {
+                                    found_back' = true;
+                                    if tgt mod 32 != 0 {
+                                        all32' = false;
+                                    };
+                                };
+                            };
+                        };
+                        st.found_back && st.all32
+                    },
+                };
+                ua.code.len >= ur.code.len && idempotent && v_ok && hdr32_ok
+            },
+        },
+    }
+}
+
+/// Test 6: Verifies `x64_full_self_check` and `compile_and_verify_fn` pass with 32-byte alignment enabled.
+test_pipeline_self_check_with_alignment() -> bool {
+    chk = x64_full_self_check();
+    fn_lp = mk_valid_counted_loop_ir();
+    cv_ok = match compile_and_verify_fn(
+        fn_lp,
+        ABI[#ra_max_callee_gprs],
+        ABI[#ra_max_caller_gprs],
+        ABI[#ra_max_xmms],
+        0,
+        0,
+    ) {
+        (#invalidIr
+        | #cryptoViolation
+        | #decodeError
+        | #isaViolation
+        | #meetsViolation
+        | #ctViolation) -> false,
+        c -> c.report.inst_count > 0,
+    };
+    chk > 100000 && cv_ok
+}
+
+/// Runs all 6 Wave O1 AVX2 + loop-alignment + Pillar 2 certified pipeline tests, returning `0` on full pass.
+main() -> int {
+    t1 = if test_detect_avx2_kernels_in_ir() then 0 else 1;
+    t2 = if test_detect_and_emit_fail_closed() then 0 else 2;
+    t3 = if test_emit_avx2_kernel_units_and_elf64() then 0 else 4;
+    t4 = if test_certified_pipeline_positive_and_negative() then 0 else 8;
+    t5 = if test_loop_align_unit_preservation_and_mop_verify() then 0 else 16;
+    t6 = if test_pipeline_self_check_with_alignment() then 0 else 32;
+    t1 + t2 + t3 + t4 + t5 + t6
+}
