@@ -1,0 +1,498 @@
+//! Phase F Native RP-DAG Incremental Dirty-Cone Transitive Closure & Global Content-Addressed
+//! `$ZED_CACHE_DIR` Bounded-LRU `.zedi` Cache (`PortCaps = []`).
+
+import driver.global_cache.{resolve_global_cache_dir};
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.hasher.{hasher_with_domain};
+
+RP_ENV_ZED_CACHE_DIR = "ZED_CACHE_DIR";
+
+RP_DEFAULT_MAX_BYTES = 268435456;
+
+RP_DEFAULT_MAX_ENTRIES = 4096;
+
+/// Static build/LSP inputs separated from watched dynamic source files.
+struct RpStaticInputs { compiler_abi: Utf8String, prelude_hash: Digest, config_hash: Digest }
+
+/// One compilation unit node inside an [RpDag].
+struct RpNode {
+    unit_id: Utf8String,
+    source_hash: Digest,
+    export_sig_hash: Digest,
+    deps: [Utf8String],
+    artifact_hash: Digest,
+}
+
+/// Incremental RP-DAG separating static inputs from watched dynamic file nodes.
+struct RpDag {
+    static_digest: Digest,
+    nodes: Map(Utf8String, RpNode),
+    rev_edges: Map(Utf8String, [Utf8String]),
+    unit_order: [Utf8String],
+}
+
+/// Watched dynamic file edit submitted to the incremental RP-DAG.
+struct RpFileEdit { unit_id: Utf8String, new_source_hash: Digest, new_export_sig_hash: Digest }
+
+/// Exact minimal dirty-cone transitive closure and topological recompile plan.
+struct RpDirtyConePlan {
+    static_invalidated: bool,
+    dirty_roots: [Utf8String],
+    dirty_cone: [Utf8String],
+    topo_order: [Utf8String],
+}
+
+/// One self-verifying content-addressed `.zedi` cache entry.
+struct RpZediEntry {
+    key_hex: Utf8String,
+    unit_id: Utf8String,
+    export_sig_hash: Digest,
+    artifact_hash: Digest,
+    payload: [int],
+    content_hash: Digest,
+    size_bytes: int,
+    tick: int,
+}
+
+/// Lazy-tombstoned FIFO recency node for deterministic LRU eviction.
+struct RpLruOrderNode { tick: int, key_hex: Utf8String }
+
+/// Outcome of a content-hash verified `.zedi` cache lookup.
+type RpCacheLookup = #cacheHit(RpZediEntry) | #cacheMiss | #corruptEntry(Utf8String);
+
+/// Global content-addressed bounded-size LRU `.zedi` cache (`$ZED_CACHE_DIR`).
+struct RpLruCache {
+    cache_root: Utf8String,
+    max_bytes: int,
+    max_entries: int,
+    no_cache: bool,
+    tick: int,
+    total_bytes: int,
+    entry_count: int,
+    corrupt_evictions: int,
+    lru_evictions: int,
+    slots: Map(Utf8String, RpZediEntry),
+    order: [RpLruOrderNode],
+    order_head: int,
+}
+
+/// Summary of an incremental RP-DAG edit wave with early cutoff and LRU cache reuse.
+struct RpRecompileOutcome {
+    recompiled_units: [Utf8String],
+    cutoff_skipped_units: [Utf8String],
+    cache_hit_units: [Utf8String],
+    corrupt_evictions: int,
+}
+
+/// Resolves the `$ZED_CACHE_DIR` root path deterministically from explicit env values.
+rp_resolve_cache_dir(
+    z: Utf8String | #none,
+    x: Utf8String | #none,
+    fb: Utf8String,
+) -> Utf8String = resolve_global_cache_dir(z, x, fb);
+
+/// Formats the canonical content-addressed `.zedi` file path under [root].
+rp_zedi_entry_path(root: Utf8String, key_hex: Utf8String) -> Utf8String = root
+    ++ "/zedi_v1/"
+    ++ key_hex
+    ++ ".zedi";
+
+/// Computes a domain-separated BLAKE3 digest for [inputs] (prelude + config + ABI).
+rp_static_digest(inputs: RpStaticInputs) -> Digest = hasher_with_domain("zed.rp_dag.static.v1")
+    .write_str(inputs.compiler_abi)
+    .write_digest(inputs.prelude_hash)
+    .write_digest(inputs.config_hash).finish;
+
+/// Computes the BLAKE3 content-addressed `.zedi` cache key for [unit_id].
+rp_dag_content_key(sd: Digest, unit_id: Utf8String, src: Digest, dep_h: [Digest]) -> Digest {
+    h0 = hasher_with_domain("zed.rp_dag.zedi_key.v1")
+        .write_digest(sd)
+        .write_str(unit_id)
+        .write_digest(src)
+        .write_u64(dep_h.len);
+    loop i {
+        initial .acc = h0;
+        while i < dep_h.len;
+        acc' = acc.write_digest(dep_h[i]);
+    }.acc.finish
+}
+
+/// Computes the BLAKE3 integrity digest over all fields of a `.zedi` cache entry.
+rp_entry_content_hash(e: RpZediEntry) -> Digest = hasher_with_domain("zed.rp_dag.entry_integrity.v1")
+    .write_str(e.key_hex)
+    .write_str(e.unit_id)
+    .write_digest(e.export_sig_hash)
+    .write_digest(e.artifact_hash)
+    .write_bytes(e.payload).finish;
+
+/// Verifies [e] against [expected_key_hex], length, and BLAKE3 content hash.
+rp_verify_entry(e: RpZediEntry, expected_key_hex: Utf8String) -> bool = e.key_hex == expected_key_hex
+    && e.size_bytes == e.payload.len
+    && digest_eq(e.content_hash, rp_entry_content_hash(e));
+
+/// Creates a new empty [RpDag] anchored to [inputs].
+rp_dag_new(inputs: RpStaticInputs) -> RpDag = RpDag(
+    static_digest: rp_static_digest(inputs),
+    nodes: Map(),
+    rev_edges: Map(),
+    unit_order: [],
+);
+
+/// Updates static inputs on [dag], returning `(updated_dag, static_changed)`.
+rp_dag_set_static_inputs(dag: RpDag, inputs: RpStaticInputs) -> (RpDag, bool) {
+    nd = rp_static_digest(inputs);
+    (dag with { static_digest = nd }, !digest_eq(dag.static_digest, nd))
+}
+
+/// Registers or updates [node] in [dag], maintaining reverse dependency edges.
+rp_dag_upsert_node(dag: RpDag, node: RpNode) -> RpDag {
+    ord = if dag.nodes.contains(node.unit_id) { dag.unit_order } else { dag.unit_order.push(node.unit_id) };
+    rev = loop i {
+        initial .r = dag.rev_edges;
+        while i < node.deps.len;
+        dep = node.deps[i];
+        cur = match r.get(dep) { #notFound -> [], xs -> xs };
+        seen = loop j {
+            initial .s = false;
+            while j < cur.len && !s;
+            if cur[j] == node.unit_id {
+                s' = true;
+            };
+        }.s;
+        if !seen {
+            r*.set(dep, cur.push(node.unit_id));
+        };
+    }.r;
+    dag with { nodes = dag.nodes.set(node.unit_id, node), rev_edges = rev, unit_order = ord }
+}
+
+local collect_dirty_closure(dag: RpDag, roots: [Utf8String], force_all: bool) -> (
+    Map(Utf8String, bool),
+    [Utf8String],
+) {
+    src = if force_all { dag.unit_order } else { roots };
+    seed = loop i {
+        initial .vis: Map(Utf8String, bool) = Map();
+        initial .q: [Utf8String] = [];
+        while i < src.len;
+        r = src[i];
+        if dag.nodes.contains(r) && !vis.contains(r) {
+            vis*.set(r, true);
+            q*.push(r);
+        };
+    };
+    bfs = loop {
+        initial .head = 0;
+        initial .vis = seed.vis;
+        initial .q = seed.q;
+        while head < q.len;
+        deps = match dag.rev_edges.get(q[head]) { #notFound -> [], ds -> ds };
+        head' = head + 1;
+        step = loop j {
+            initial .iv = vis;
+            initial .iq = q;
+            while j < deps.len;
+            d = deps[j];
+            if !iv.contains(d) && dag.nodes.contains(d) {
+                iv*.set(d, true);
+                iq*.push(d);
+            };
+        };
+        vis' = step.iv;
+        q' = step.iq;
+    };
+    (bfs.vis, bfs.q)
+}
+
+local topo_sort_dirty_cone(dag: RpDag, dset: Map(Utf8String, bool), dlist: [Utf8String]) -> [Utf8String] {
+    init = loop i {
+        initial .indeg: Map(Utf8String, int) = Map();
+        initial .ready: [Utf8String] = [];
+        while i < dlist.len;
+        u = dlist[i];
+        deg = match dag.nodes.get(u) {
+            #notFound -> 0,
+            nd -> loop j {
+                initial .c = 0;
+                while j < nd.deps.len;
+                if dset.contains(nd.deps[j]) {
+                    c' = c + 1;
+                };
+            }.c,
+        };
+        indeg*.set(u, deg);
+        if deg == 0 {
+            ready*.push(u);
+        };
+    };
+    loop {
+        initial .head = 0;
+        initial .indeg = init.indeg;
+        initial .ready = init.ready;
+        initial .out: [Utf8String] = [];
+        while head < ready.len;
+        u = ready[head];
+        head' = head + 1;
+        out*.push(u);
+        deps = match dag.rev_edges.get(u) { #notFound -> [], ds -> ds };
+        step = loop j {
+            initial .idg = indeg;
+            initial .rdy = ready;
+            while j < deps.len;
+            d = deps[j];
+            if dset.contains(d) {
+                nd = match idg.get(d) { #notFound -> 0, v -> v - 1 };
+                idg*.set(d, nd);
+                if nd == 0 {
+                    rdy*.push(d);
+                };
+            };
+        };
+        indeg' = step.idg;
+        ready' = step.rdy;
+    }.out
+}
+
+/// Computes the exact minimal dirty-cone transitive closure and topological recompile order.
+rp_dag_dirty_cone(dag: RpDag, changed_units: [Utf8String], force_all: bool) -> RpDirtyConePlan {
+    (dset, dlist) = collect_dirty_closure(dag, changed_units, force_all);
+    RpDirtyConePlan(
+        static_invalidated: force_all,
+        dirty_roots: if force_all { dag.unit_order } else { changed_units },
+        dirty_cone: dlist,
+        topo_order: topo_sort_dirty_cone(dag, dset, dlist),
+    )
+}
+
+/// Creates a new empty [RpLruCache] with explicit byte and entry caps.
+rp_lru_new(
+    cache_root: Utf8String,
+    max_bytes: int,
+    max_entries: int,
+    no_cache: bool,
+) -> RpLruCache = RpLruCache(
+    cache_root:,
+    max_bytes:,
+    max_entries:,
+    no_cache:,
+    tick: 0,
+    total_bytes: 0,
+    entry_count: 0,
+    corrupt_evictions: 0,
+    lru_evictions: 0,
+    slots: Map(),
+    order: [],
+    order_head: 0,
+);
+
+/// Returns `true` if [key] is currently live in [cache].
+rp_lru_contains(cache: RpLruCache, key: Digest) -> bool = cache.slots.contains(key.to_hex);
+
+local rp_evict_to_cap(cache: RpLruCache) -> RpLruCache {
+    st = loop {
+        initial .head = cache.order_head;
+        initial .slots = cache.slots;
+        initial .bytes = cache.total_bytes;
+        initial .count = cache.entry_count;
+        initial .ev = 0;
+        while (bytes > cache.max_bytes || count > cache.max_entries) && head < cache.order.len;
+        nd = cache.order[head];
+        head' = head + 1;
+        sz = match slots.get(nd.key_hex) {
+            #notFound -> -1,
+            e -> if e.tick == nd.tick { e.size_bytes } else { -1 },
+        };
+        if sz >= 0 {
+            slots*.remove(nd.key_hex);
+            bytes' = bytes - sz;
+            count' = count - 1;
+            ev' = ev + 1;
+        };
+    };
+    cache with {
+        order_head = st.head,
+        slots = st.slots,
+        total_bytes = st.bytes,
+        entry_count = st.count,
+        lru_evictions = cache.lru_evictions + st.ev,
+    }
+}
+
+/// Inserts a content-hashed `.zedi` entry into [cache] and enforces bounded LRU caps.
+rp_lru_put(
+    c: RpLruCache,
+    key: Digest,
+    unit_id: Utf8String,
+    sig: Digest,
+    art: Digest,
+    payload: [int],
+) -> RpLruCache {
+    sz = payload.len;
+    if c.no_cache || sz > c.max_bytes || c.max_entries <= 0 { c } else {
+        khex = key.to_hex;
+        (bb, bc) = match c.slots.get(khex) {
+            #notFound -> (c.total_bytes, c.entry_count),
+            old -> (c.total_bytes - old.size_bytes, c.entry_count - 1),
+        };
+        nt = c.tick + 1;
+        e0 = RpZediEntry(
+            key_hex: khex,
+            unit_id:,
+            export_sig_hash: sig,
+            artifact_hash: art,
+            payload:,
+            content_hash: digest_zero(),
+            size_bytes: sz,
+            tick: nt,
+        );
+        ent = e0 with { content_hash = rp_entry_content_hash(e0) };
+        rp_evict_to_cap(
+            c with {
+                tick = nt,
+                total_bytes = bb + sz,
+                entry_count = bc + 1,
+                slots = c.slots.set(khex, ent),
+                order = c.order.push(RpLruOrderNode(tick: nt, key_hex: khex)),
+            },
+        )
+    }
+}
+
+/// Performs a fail-closed content-hash verified lookup in [c], promoting hits to MRU.
+rp_lru_get(c: RpLruCache, key: Digest) -> (RpLruCache, RpCacheLookup) = if c.no_cache {
+    (c, #cacheMiss)
+} else {
+    khex = key.to_hex;
+    match c.slots.get(khex) {
+        #notFound -> (c, #cacheMiss),
+        e -> if !rp_verify_entry(e, khex) {
+            (
+                c with {
+                    total_bytes = c.total_bytes - e.size_bytes,
+                    entry_count = c.entry_count - 1,
+                    corrupt_evictions = c.corrupt_evictions + 1,
+                    slots = c.slots.remove(khex),
+                },
+                #corruptEntry("content hash integrity mismatch"),
+            )
+        } else {
+            nt = c.tick + 1;
+            t = e with { tick = nt };
+            (
+                c with {
+                    tick = nt,
+                    slots = c.slots.set(khex, t),
+                    order = c.order.push(RpLruOrderNode(tick: nt, key_hex: khex)),
+                },
+                #cacheHit(t),
+            )
+        },
+    }
+};
+
+local eval_dirty_unit(dag: RpDag, c: RpLruCache, nd: RpNode, src: Digest, sig: Digest) -> (
+    RpLruCache,
+    Digest,
+    bool,
+    int,
+) {
+    dep_h = loop i {
+        initial .acc: [Digest] = [];
+        while i < nd.deps.len;
+        match dag.nodes.get(nd.deps[i]) {
+            #notFound -> {},
+            dn -> {
+                acc*.push(dn.export_sig_hash);
+            },
+        };
+    }.acc;
+    key = rp_dag_content_key(dag.static_digest, nd.unit_id, src, dep_h);
+    (c1, lk) = rp_lru_get(c, key);
+    match lk {
+        #cacheHit(ent) -> (c1, ent.artifact_hash, true, 0),
+        other -> {
+            art = hasher_with_domain("zed.rp_dag.artifact.v1").write_digest(key).write_digest(sig).finish;
+            corr = match other { #corruptEntry(_) -> 1, _ -> 0 };
+            (rp_lru_put(c1, key, nd.unit_id, sig, art, art.bytes), art, false, corr)
+        },
+    }
+}
+
+/// Applies dynamic file [edits] across [dag] and [cache] with export-signature early cutoff.
+rp_dag_apply_edits_with_cutoff(dag: RpDag, cache: RpLruCache, edits: [RpFileEdit], force_static: bool) -> (
+    RpDag,
+    RpLruCache,
+    RpRecompileOutcome,
+) {
+    ed = loop i {
+        initial .emap: Map(Utf8String, RpFileEdit) = Map();
+        initial .roots: [Utf8String] = [];
+        while i < edits.len;
+        e = edits[i];
+        emap*.set(e.unit_id, e);
+        if match dag.nodes.get(e.unit_id) {
+            #notFound -> false,
+            o -> !digest_eq(o.source_hash, e.new_source_hash),
+        } {
+            roots*.push(e.unit_id);
+        };
+    };
+    plan = rp_dag_dirty_cone(dag, ed.roots, force_static);
+    run = loop i {
+        initial .cur_dag = dag;
+        initial .cur_cache = cache;
+        initial .sig_chg: Map(Utf8String, bool) = Map();
+        initial .recomp: [Utf8String] = [];
+        initial .cutoffs: [Utf8String] = [];
+        initial .hits: [Utf8String] = [];
+        initial .corrupts = 0;
+        while i < plan.topo_order.len;
+        u = plan.topo_order[i];
+        match cur_dag.nodes.get(u) {
+            #notFound -> {},
+            old_nd -> {
+                dep_dirty = loop j {
+                    initial .d = false;
+                    while j < old_nd.deps.len && !d;
+                    if match sig_chg.get(old_nd.deps[j]) { #notFound -> false, v -> v } {
+                        d' = true;
+                    };
+                }.d;
+                (is_rt, n_src, n_sig) = match ed.emap.get(u) {
+                    #notFound -> (false, old_nd.source_hash, old_nd.export_sig_hash),
+                    e -> (
+                        !digest_eq(old_nd.source_hash, e.new_source_hash),
+                        e.new_source_hash,
+                        e.new_export_sig_hash,
+                    ),
+                };
+                if !force_static && !is_rt && !dep_dirty {
+                    cutoffs*.push(u);
+                    sig_chg*.set(u, false);
+                } else {
+                    (cf, art, hit, corr) = eval_dirty_unit(cur_dag, cur_cache, old_nd, n_src, n_sig);
+                    cur_cache' = cf;
+                    corrupts' = corrupts + corr;
+                    if hit {
+                        hits*.push(u);
+                    } else {
+                        recomp*.push(u);
+                    };
+                    upd = old_nd with { source_hash = n_src, export_sig_hash = n_sig, artifact_hash = art };
+                    cur_dag' = cur_dag with { nodes = cur_dag.nodes.set(u, upd) };
+                    sig_chg*.set(u, force_static || !digest_eq(old_nd.export_sig_hash, n_sig));
+                };
+            },
+        };
+    };
+    (
+        run.cur_dag,
+        run.cur_cache,
+        RpRecompileOutcome(
+            recompiled_units: run.recomp,
+            cutoff_skipped_units: run.cutoffs,
+            cache_hit_units: run.hits,
+            corrupt_evictions: run.corrupts,
+        ),
+    )
+}

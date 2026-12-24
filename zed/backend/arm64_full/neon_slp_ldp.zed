@@ -1,0 +1,500 @@
+//! Pure-Zed ARM64 (`arm64_full`) contiguous `+/-8` `ldr`/`str` -> `ldp`/`stp` peephole optimizer and 2-wide
+//! NEON `f64` (`fadd.2d`/`fsub.2d`/`fmul.2d`/`fdiv.2d`/`fsqrt.2d`) SLP vectorizer (`PortCaps = []`).
+
+import consts.{A64_ENC, A64_OP, a64_op_is_direct_branch};
+import decode.{decode_word, invalid_inst};
+import encode.{ArmInst, encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{bf, ok_r, sbf};
+import ir.{IrFunc, ir_op_is_call};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{append_i, fill_i, gi, read_u32_le, set_i, tier_has_features};
+import neon_fma.{
+    NEON_FMA_MASK,
+    NEON_FMA_OP,
+    NeonFmaEncErr,
+    encode_neon_fma_word,
+    mk_neon_mem,
+    mk_neon_rr,
+    mk_neon_rrr,
+};
+
+// --- 1. Architectural Constants & Public Types ---
+
+/// ARM64 `ldp`/`stp` signed scaled-offset bounds, vector strides, and scratch register index.
+LDP_STP_LIM = { #min -> -512, #max -> 504, #s8 -> 8, #s16 -> 16, #qmax -> 65520, #amax -> 4095, #scr -> 16 };
+
+local FP_STP_D = bitOr(bitOr(bf(1, 30, 2), bf(5, 27, 3)), bitOr(bf(1, 26, 1), bf(2, 23, 3)));
+
+local FP_LDP_D = bitOr(FP_STP_D, bf(1, 22, 1));
+
+local MEM_CLS = { #none -> 0, #ld_gpr -> 1, #st_gpr -> 2, #ld_fp -> 3, #st_fp -> 4 };
+
+/// Fused load/store pair kind.
+type LdpStpKind = #ldpGpr | #stpGpr | #ldpFp | #stpFp;
+
+/// Rejection reasons for adjacent load/store pair fusion.
+type LdpStpReject = #notMemPair
+    | #differentKind
+    | #differentBase
+    | #nonContiguousOffset
+    | #offsetOutOfRange
+    | #unalignedOffset
+    | #baseClobber
+    | #duplicateLoadTarget
+    | #invalidReg;
+
+/// Validated `LDP`/`STP` fusion candidate with exact encoded 32-bit word.
+struct LdpStpCandidate { kind: LdpStpKind, rt1: int, rt2: int, rn: int, imm: int, reversed: bool, word: int }
+
+/// Summary statistics from `arm64_fuse_ldp_stp_words`.
+struct LdpStpStats { ldp_gpr: int, stp_gpr: int, ldp_fp: int, stp_fp: int, rev: int, skipped_cs: bool }
+
+/// Output of `arm64_fuse_ldp_stp_words`.
+struct LdpStpResult { words: [int], stats: LdpStpStats }
+
+/// Error reasons for NEON 2-wide `f64` SLP code emission.
+type NeonSlpErr = #cryptosafeViolation | #unsupportedFeature | #invalidReg | #offsetOutOfRange;
+
+/// Verified 2-lane contiguous `f64` SLP bundle within one basic block.
+struct NeonSlpBundle {
+    block_idx: int,
+    ir_op: int,
+    neon_op: int,
+    is_unary: bool,
+    dst_off: int,
+    lhs_off: int,
+    rhs_off: int,
+    rhs_broadcast: bool,
+    st0: int,
+    st1: int,
+}
+
+/// SLP analysis plan and hazard-rejection counts for one [IrFunc].
+struct NeonSlpPlan {
+    bundles: [NeonSlpBundle],
+    packed_lanes: int,
+    rej_alias: int,
+    rej_bar: int,
+    skipped_cs: bool,
+    no_feat: bool,
+}
+
+/// Emitted 32-bit NEON `.2d` instruction words and little-endian byte stream for one SLP bundle.
+struct NeonSlpCode { words: [int], bytes: [int], op_word: int }
+
+local struct SlpLane { st: int, op: int, l: int, r: int, rld: bool }
+
+// --- 2. Contiguous `+/-8` `ldr`/`str` -> `ldp`/`stp` Peephole Optimizer ---
+
+local gi_inst(xs: [ArmInst], i: int) -> ArmInst = xs[i] else #outOfBounds -> @sentinel invalid_inst();
+
+local gi_lane(xs: [SlpLane], i: int) -> SlpLane = xs[i]
+    else #outOfBounds -> @sentinel SlpLane(st: -1, op: -1, l: -1, r: -1, rld: false);
+
+local enc_fp_pair_off(is_ld: bool, rt1: int, rt2: int, rn: int, imm: int) -> int {
+    s8 = LDP_STP_LIM[#s8];
+    if !ok_r(rt1)
+        || !ok_r(rt2)
+        || !ok_r(rn)
+        || is_ld && rt1 == rt2
+        || imm < LDP_STP_LIM[#min]
+        || imm > LDP_STP_LIM[#max]
+        || imm mod s8 != 0 { A64_OP[#invalid] } else {
+        base = if is_ld then FP_LDP_D else FP_STP_D;
+        bitOr(base, bitOr(sbf(imm div s8, 15, 7), bitOr(bf(rt2, 10, 5), bitOr(bf(rn, 5, 5), rt1))))
+    }
+}
+
+/// Encodes `LDP Dt1, Dt2, [Xn, #imm]` (signed 7-bit scaled offset in `[-512, 504]`), or `-1` on invalid.
+enc_ldp_d_off(rt1: int, rt2: int, rn: int, imm: int) -> int = enc_fp_pair_off(true, rt1, rt2, rn, imm);
+
+/// Encodes `STP Dt1, Dt2, [Xn, #imm]` (signed 7-bit scaled offset in `[-512, 504]`), or `-1` on invalid.
+enc_stp_d_off(rt1: int, rt2: int, rn: int, imm: int) -> int = enc_fp_pair_off(false, rt1, rt2, rn, imm);
+
+local mem_cls(op: int) -> int = if op == A64_OP[#ldr_uoff] || op == A64_OP[#ldur] {
+    MEM_CLS[#ld_gpr]
+} else if op == A64_OP[#str_uoff] || op == A64_OP[#stur] { MEM_CLS[#st_gpr] } else if op
+    == A64_OP[#ldr_d_uoff] { MEM_CLS[#ld_fp] } else if op == A64_OP[#str_d_uoff] { MEM_CLS[#st_fp] } else {
+    MEM_CLS[#none]
+};
+
+local enc_pair_cls(cls: int, rt1: int, rt2: int, rn: int, imm: int) -> (LdpStpKind, int) = if cls
+    == MEM_CLS[#ld_gpr] {
+    (#ldpGpr, encode_inst(mk_inst(A64_OP[#ldp_off], rt1, rn, 0, rt2, imm, 0, 0)))
+} else if cls == MEM_CLS[#st_gpr] {
+    (#stpGpr, encode_inst(mk_inst(A64_OP[#stp_off], rt1, rn, 0, rt2, imm, 0, 0)))
+} else if cls == MEM_CLS[#ld_fp] { (#ldpFp, enc_ldp_d_off(rt1, rt2, rn, imm)) } else {
+    (#stpFp, enc_stp_d_off(rt1, rt2, rn, imm))
+};
+
+/// Checks whether adjacent decoded instructions `(i0, i1)` can safely fuse into `LDP`/`STP` with `+/-8`
+/// contiguous offsets in `[-512, 504]`, respecting base-clobber and duplicate-load-target hazards.
+check_ldp_stp_insts(i0: ArmInst, i1: ArmInst) -> LdpStpCandidate | LdpStpReject {
+    (c0, c1, s8, diff) = (mem_cls(i0.op), mem_cls(i1.op), LDP_STP_LIM[#s8], i1.imm - i0.imm);
+    if c0 == MEM_CLS[#none] || c1 == MEM_CLS[#none] { #notMemPair } else if c0 != c1 {
+        #differentKind
+    } else if i0.rn != i1.rn { #differentBase } else if !ok_r(i0.rd) || !ok_r(i1.rd) || !ok_r(i0.rn) {
+        #invalidReg
+    } else if diff != s8 && diff != 0 - s8 { #nonContiguousOffset } else {
+        rev = diff == 0 - s8;
+        (bimm, rt1, rt2) = if rev then (i1.imm, i1.rd, i0.rd) else (i0.imm, i0.rd, i1.rd);
+        is_ld = c0 == MEM_CLS[#ld_gpr] || c0 == MEM_CLS[#ld_fp];
+        if bimm mod s8 != 0 { #unalignedOffset } else if bimm < LDP_STP_LIM[#min]
+            || bimm > LDP_STP_LIM[#max] { #offsetOutOfRange } else if c0 == MEM_CLS[#ld_gpr]
+            && (i0.rd == i0.rn || i1.rd == i0.rn) { #baseClobber } else if is_ld && i0.rd == i1.rd {
+            #duplicateLoadTarget
+        } else {
+            (k, w) = enc_pair_cls(c0, rt1, rt2, i0.rn, bimm);
+            if w < 0 then #offsetOutOfRange else LdpStpCandidate(
+                kind: k,
+                rt1:,
+                rt2:,
+                rn: i0.rn,
+                imm: bimm,
+                reversed: rev,
+                word: w,
+            )
+        }
+    }
+}
+
+/// Checks `LDP`/`STP` `+/-8` fusion eligibility on raw 32-bit instruction words `(w0, w1)`.
+check_ldp_stp_words(w0: int, w1: int) -> LdpStpCandidate | LdpStpReject {
+    check_ldp_stp_insts(decode_word(w0), decode_word(w1))
+}
+
+local decode_mark_targets(words: [int]) -> ([ArmInst], [int]) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .tgts = fill_i(n, 0);
+        while i < n;
+        d = decode_word(gi(words, i, -1));
+        ti = i + d.imm div A64_ENC[#insn_bytes];
+        ds*.push(d);
+        tgts' = if a64_op_is_direct_branch(d.op) && ti >= 0 && ti < n then set_i(tgts, ti, 1) else tgts;
+    };
+    (st.ds, st.tgts)
+}
+
+local remap_direct_branches(out: [int], src: [int], o2n: [int], old_n: int) -> [int] = if out.len == old_n {
+    out
+} else {
+    loop k {
+        initial .res: [int] = [];
+        while k < out.len;
+        w = gi(out, k, -1);
+        d = decode_word(w);
+        ot = gi(src, k, k) + d.imm div A64_ENC[#insn_bytes];
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, out.len) else ot + (out.len - old_n);
+        rw = if a64_op_is_direct_branch(d.op) then encode_inst(
+            mk_inst(d.op, d.rd, d.rn, 0, 0, (nt - k) * A64_ENC[#insn_bytes], d.cond, d.shift),
+        ) else -1;
+        res*.push(if rw >= 0 then rw else w);
+    }.res
+};
+
+local bump_stats(s: LdpStpStats, c: LdpStpCandidate) -> LdpStpStats = LdpStpStats(
+    ldp_gpr: s.ldp_gpr + (if c.kind == #ldpGpr then 1 else 0),
+    stp_gpr: s.stp_gpr + (if c.kind == #stpGpr then 1 else 0),
+    ldp_fp: s.ldp_fp + (if c.kind == #ldpFp then 1 else 0),
+    stp_fp: s.stp_fp + (if c.kind == #stpFp then 1 else 0),
+    rev: s.rev + (if c.reversed then 1 else 0),
+    skipped_cs: false,
+);
+
+/// Runs the `$O(N)` ARM64 contiguous `+/-8` `ldr`/`str` -> `ldp`/`stp` peephole pass over [words]. Strictly
+/// skips `@cryptosafe` streams and respects branch-target barriers and register hazards.
+arm64_fuse_ldp_stp_words(words: [int], cryptosafe: bool) -> LdpStpResult {
+    s0 = LdpStpStats(ldp_gpr: 0, stp_gpr: 0, ldp_fp: 0, stp_fp: 0, rev: 0, skipped_cs: cryptosafe);
+    if cryptosafe { LdpStpResult(words:, stats: s0) } else {
+        n = words.len;
+        (insts, tgts) = decode_mark_targets(words);
+        st = loop {
+            initial i = 0;
+            initial .out: [int] = [];
+            initial .src: [int] = [];
+            initial .o2n = fill_i(n + 1, 0);
+            initial .stats = s0;
+            while i < n;
+            cur = out.len;
+            cand = if i + 1 < n && gi(tgts, i + 1, 0) == 0 then check_ldp_stp_insts(
+                gi_inst(insts, i),
+                gi_inst(insts, i + 1),
+            ) else #notMemPair;
+            (fused, fw, stats') = match cand {
+                (c is LdpStpCandidate) -> (true, c.word, bump_stats(stats, c)),
+                _ -> (false, gi(words, i, -1), stats),
+            };
+            o2n' = if fused then set_i(set_i(o2n, i, cur), i + 1, cur) else set_i(o2n, i, cur);
+            out*.push(fw);
+            src*.push(i);
+            i' = i + (if fused then 2 else 1);
+        };
+        LdpStpResult(
+            words: remap_direct_branches(st.out, st.src, set_i(st.o2n, n, st.out.len), n),
+            stats: st.stats,
+        )
+    }
+}
+
+// --- 3. ARM64 NEON 2-Wide `f64` SLP Optimizer (`fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt.2d`) ---
+
+/// Maps a Low-ZIR scalar `f64` opcode to its 2-wide NEON `.2d` opcode in `NEON_FMA_OP`, or `-1`.
+slp_ir_to_neon_op(op: int) -> int = if op == IR_OP[#fadd] { NEON_FMA_OP[#fadd_2d] } else if op
+    == IR_OP[#fsub] { NEON_FMA_OP[#fsub_2d] } else if op == IR_OP[#fmul] { NEON_FMA_OP[#fmul_2d] } else if op
+    == IR_OP[#fdiv] { NEON_FMA_OP[#fdiv_2d] } else if op == IR_OP[#fsqrt] { NEON_FMA_OP[#fsqrt_2d] } else {
+    -1
+};
+
+local bump_arr(u0: [int], xs: [int]) -> [int] = loop k {
+    initial .u = u0;
+    while k < xs.len;
+    v = gi(xs, k, -1);
+    u' = if v >= 0 && v < u.len then set_i(u, v, gi(u, v, 0) + 1) else u;
+}.u;
+
+local compute_ir_uses(fn: IrFunc) -> [int] {
+    u0 = fill_i(fn.ops.len, 0);
+    bump_arr(bump_arr(bump_arr(bump_arr(bump_arr(u0, fn.a0), fn.a1), fn.a2), fn.call_args), fn.edge_srcs)
+}
+
+local has_any_secret(fn: IrFunc) -> bool = loop i {
+    initial .f = false;
+    while i < fn.is_secret.len && !f;
+    f' = gi(fn.is_secret, i, 0) != 0;
+}.f;
+
+local lane_min(x: SlpLane) -> int = if x.rld && x.r < x.l then x.r else x.l;
+
+local may_alias(sb: int, so: int, base: int, off: int, width: int) -> bool = sb != base
+    || so < off + width && off < so + LDP_STP_LIM[#s8];
+
+local is_f64_load(fn: IrFunc, uses: [int], b: int, idx: int, lim: int) -> bool = idx >= 0
+    && idx < lim
+    && gi(fn.blk, idx, -1) == b
+    && gi(fn.ops, idx, -1) == IR_OP[#load_off]
+    && gi(fn.vty, idx, -1) == VTY[#f64]
+    && gi(uses, idx, 0) == 1;
+
+local collect_block_lanes(fn: IrFunc, uses: [int], b: int) -> [SlpLane] = loop i {
+    initial .out: [SlpLane] = [];
+    while i < fn.ops.len;
+    op_idx = gi(fn.a1, i, -1);
+    ir_op = if op_idx >= 0 then gi(fn.ops, op_idx, -1) else -1;
+    if gi(fn.blk, i, -1) == b
+        && gi(fn.ops, i, -1) == IR_OP[#store_off]
+        && op_idx >= 0
+        && op_idx < i
+        && gi(fn.blk, op_idx, -1) == b
+        && slp_ir_to_neon_op(ir_op) >= 0
+        && gi(fn.vty, op_idx, -1) == VTY[#f64]
+        && gi(uses, op_idx, 0) == 1 {
+        li = gi(fn.a0, op_idx, -1);
+        un = ir_op == IR_OP[#fsqrt];
+        ri = if un then -1 else gi(fn.a1, op_idx, -1);
+        if is_f64_load(fn, uses, b, li, op_idx) && (un || ri >= 0 && gi(fn.vty, ri, -1) == VTY[#f64]) {
+            rld = !un && is_f64_load(fn, uses, b, ri, op_idx);
+            out*.push(SlpLane(st: i, op: ir_op, l: li, r: ri, rld:));
+        };
+    };
+}.out;
+
+local check_slp_hazard(fn: IrFunc, lo: SlpLane, hi: SlpLane) -> int {
+    (s8, s16) = (LDP_STP_LIM[#s8], LDP_STP_LIM[#s16]);
+    (fst, snd) = if lo.st < hi.st then (lo, hi) else (hi, lo);
+    (fb, fo) = (gi(fn.a0, fst.st, -1), gi(fn.imm, fst.st, 0));
+    raw_l = fst.st < snd.l && may_alias(fb, fo, gi(fn.a0, snd.l, -1), gi(fn.imm, snd.l, 0), s8);
+    raw_r = snd.rld && fst.st < snd.r && may_alias(fb, fo, gi(fn.a0, snd.r, -1), gi(fn.imm, snd.r, 0), s8);
+    if raw_l || raw_r { 1 } else {
+        (db, doff) = (gi(fn.a0, lo.st, -1), gi(fn.imm, lo.st, 0));
+        (lb, loff) = (gi(fn.a0, lo.l, -1), gi(fn.imm, lo.l, 0));
+        (rb, roff) = if lo.rld then (gi(fn.a0, lo.r, -1), gi(fn.imm, lo.r, 0)) else (-1, 0);
+        (ml, mh) = (lane_min(lo), lane_min(hi));
+        w_min = if ml < mh then ml else mh;
+        w_max = if lo.st > hi.st then lo.st else hi.st;
+        loop k {
+            initial .st = 0;
+            while w_min + 1 + k < w_max && st == 0;
+            idx = w_min + 1 + k;
+            if idx != lo.st && idx != hi.st {
+                op = gi(fn.ops, idx, -1);
+                if ir_op_is_call(op) || op == IR_OP[#rc_op] || op == IR_OP[#wipe] {
+                    st' = 2;
+                } else if op == IR_OP[#store_off] {
+                    (sb, so) = (gi(fn.a0, idx, -1), gi(fn.imm, idx, 0));
+                    al = may_alias(sb, so, db, doff, s16)
+                        || may_alias(sb, so, lb, loff, s16)
+                        || lo.rld && may_alias(sb, so, rb, roff, s16);
+                    st' = if al then 1 else 0;
+                };
+            };
+        }.st
+    }
+}
+
+local lanes_match(fn: IrFunc, lo: SlpLane, hi: SlpLane) -> bool {
+    s8 = LDP_STP_LIM[#s8];
+    un = lo.op == IR_OP[#fsqrt];
+    rhs_ok = if un { true } else if lo.rld && hi.rld {
+        gi(fn.a0, lo.r, -1) == gi(fn.a0, hi.r, -1) && gi(fn.imm, hi.r, 0) == gi(fn.imm, lo.r, 0) + s8
+    } else { !lo.rld && !hi.rld && lo.r == hi.r };
+    lo.op == hi.op
+        && gi(fn.a0, lo.st, -1) == gi(fn.a0, hi.st, -1)
+        && gi(fn.imm, hi.st, 0) == gi(fn.imm, lo.st, 0) + s8
+        && gi(fn.a0, lo.l, -1) == gi(fn.a0, hi.l, -1)
+        && gi(fn.imm, hi.l, 0) == gi(fn.imm, lo.l, 0) + s8
+        && rhs_ok
+}
+
+local order_pair(fn: IrFunc, a: SlpLane, b: SlpLane) -> (SlpLane, SlpLane) = if gi(fn.imm, b.st, 0)
+    < gi(fn.imm, a.st, 0) then (b, a) else (a, b);
+
+local pair_block_lanes(fn: IrFunc, lanes: [SlpLane], b: int, bs0: [NeonSlpBundle], ra0: int, rb0: int) -> (
+    [NeonSlpBundle],
+    int,
+    int,
+) {
+    n = lanes.len;
+    r = loop p {
+        initial .used = fill_i(n, 0);
+        initial .out = bs0;
+        initial .ac = ra0;
+        initial .bc = rb0;
+        while p < n;
+        if gi(used, p, 0) == 0 {
+            lp = gi_lane(lanes, p);
+            hit = loop q {
+                initial .found = -1;
+                initial .ha = 0;
+                initial .hb = 0;
+                while p + 1 + q < n && found < 0;
+                qi = p + 1 + q;
+                if gi(used, qi, 0) == 0 {
+                    (lo, hi) = order_pair(fn, lp, gi_lane(lanes, qi));
+                    if lanes_match(fn, lo, hi) {
+                        hz = check_slp_hazard(fn, lo, hi);
+                        found' = if hz == 0 then qi else -1;
+                        ha' = ha + (if hz == 1 then 1 else 0);
+                        hb' = hb + (if hz == 2 then 1 else 0);
+                    };
+                };
+            };
+            ac' = ac + hit.ha;
+            bc' = bc + hit.hb;
+            if hit.found >= 0 {
+                (lo, hi) = order_pair(fn, lp, gi_lane(lanes, hit.found));
+                un = lo.op == IR_OP[#fsqrt];
+                used' = set_i(set_i(used, p, 1), hit.found, 1);
+                out*.push(
+                    NeonSlpBundle(
+                        block_idx: b,
+                        ir_op: lo.op,
+                        neon_op: slp_ir_to_neon_op(lo.op),
+                        is_unary: un,
+                        dst_off: gi(fn.imm, lo.st, 0),
+                        lhs_off: gi(fn.imm, lo.l, 0),
+                        rhs_off: if lo.rld then gi(fn.imm, lo.r, 0) else 0,
+                        rhs_broadcast: !un && !lo.rld,
+                        st0: lo.st,
+                        st1: hi.st,
+                    ),
+                );
+            };
+        };
+    };
+    (r.out, r.ac, r.bc)
+}
+
+/// Analyzes [fn] and packs contiguous 2-lane `f64` ops (`fadd`/`fsub`/`fmul`/`fdiv`/`fsqrt`) into NEON `.2d`
+/// SLP bundles, strictly skipping `@cryptosafe`, `#secret` values, calls, and aliasing stores.
+plan_neon_slp_f64(fn: IrFunc) -> NeonSlpPlan = if fn.cryptosafe || has_any_secret(fn) {
+    NeonSlpPlan(bundles: [], packed_lanes: 0, rej_alias: 0, rej_bar: 0, skipped_cs: true, no_feat: false)
+} else if !tier_has_features(fn.host_feats, NEON_FMA_MASK) {
+    NeonSlpPlan(bundles: [], packed_lanes: 0, rej_alias: 0, rej_bar: 0, skipped_cs: false, no_feat: true)
+} else {
+    uses = compute_ir_uses(fn);
+    res = loop b {
+        initial .bs: [NeonSlpBundle] = [];
+        initial .ra = 0;
+        initial .rb = 0;
+        while b < fn.num_blocks;
+        (bs', ra', rb') = pair_block_lanes(fn, collect_block_lanes(fn, uses, b), b, bs, ra, rb);
+    };
+    NeonSlpPlan(
+        bundles: res.bs,
+        packed_lanes: res.bs.len * 2,
+        rej_alias: res.ra,
+        rej_bar: res.rb,
+        skipped_cs: false,
+        no_feat: false,
+    )
+};
+
+// --- 4. Exact 32-Bit NEON `.2d` SLP Bundle Machine-Code Emitter ---
+
+local unwrap_nf(r: int | NeonFmaEncErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local emit_vec_mem(is_ld: bool, vt: int, base_r: int, off: int) -> [int] | NeonSlpErr {
+    if off >= 0 && off <= LDP_STP_LIM[#qmax] && off mod LDP_STP_LIM[#s16] == 0 {
+        op = NEON_FMA_OP[if is_ld then #ldr_q else #str_q];
+        w = unwrap_nf(encode_neon_fma_word(mk_neon_mem(op, vt, base_r, off)));
+        if w < 0 then #offsetOutOfRange else [w]
+    } else if off >= 0 - LDP_STP_LIM[#amax] && off <= LDP_STP_LIM[#amax] {
+        scr = LDP_STP_LIM[#scr];
+        aop = if off >= 0 then A64_OP[#add_imm] else A64_OP[#sub_imm];
+        aw = encode_inst(mk_inst(aop, scr, base_r, 0, 0, if off >= 0 then off else 0 - off, 0, 0));
+        mop = NEON_FMA_OP[if is_ld then #ld1_2d else #st1_2d];
+        mw = unwrap_nf(encode_neon_fma_word(mk_neon_rr(mop, vt, scr)));
+        if aw < 0 || mw < 0 then #offsetOutOfRange else [aw, mw]
+    } else { #offsetOutOfRange }
+}
+
+local emit_rhs_vec(b: NeonSlpBundle, rhs_r: int) -> [int] | NeonSlpErr = if b.is_unary {
+    []
+} else if b.rhs_broadcast {
+    dw = unwrap_nf(encode_neon_fma_word(mk_neon_rr(NEON_FMA_OP[#dup_2d_d0], 1, rhs_r)));
+    if dw < 0 then #invalidReg else [dw]
+} else { emit_vec_mem(true, 1, rhs_r, b.rhs_off) };
+
+/// Emits exact 32-bit NEON `.2d` load, compute, and store words for [b], failing closed on `@cryptosafe`,
+/// missing FP+NEON features, invalid registers, or unencodable offsets.
+emit_neon_slp_bundle(
+    b: NeonSlpBundle,
+    dst_r: int,
+    lhs_r: int,
+    rhs_r: int,
+    feats: int,
+    cs: bool,
+) -> NeonSlpCode | NeonSlpErr = if cs { #cryptosafeViolation } else if !tier_has_features(
+    feats,
+    NEON_FMA_MASK,
+) { #unsupportedFeature } else if !ok_r(dst_r) || !ok_r(lhs_r) || !b.is_unary && !ok_r(rhs_r) {
+    #invalidReg
+} else {
+    match emit_vec_mem(true, 0, lhs_r, b.lhs_off) {
+        (e is NeonSlpErr) -> e,
+        ll -> match emit_rhs_vec(b, rhs_r) {
+            (e is NeonSlpErr) -> e,
+            lr -> match emit_vec_mem(false, 0, dst_r, b.dst_off) {
+                (e is NeonSlpErr) -> e,
+                sd -> {
+                    opw = unwrap_nf(encode_neon_fma_word(mk_neon_rrr(b.neon_op, 0, 0, 1)));
+                    if opw < 0 { #invalidReg } else {
+                        ws = append_i(append_i(ll, lr).push(opw), sd);
+                        NeonSlpCode(words: ws, bytes: words_to_bytes(ws), op_word: opw)
+                    }
+                },
+            },
+        },
+    }
+};
+
+/// Verifies exact little-endian 32-bit byte round-trip of emitted [NeonSlpCode].
+verify_neon_slp_le32(code: NeonSlpCode) -> bool = code.bytes.len == code.words.len * A64_ENC[#insn_bytes]
+    && loop i {
+        initial .ok = true;
+        while i < code.words.len && ok;
+        w = gi(code.words, i, -1);
+        ok' = w >= 0 && w <= A64_ENC[#u32_max] && read_u32_le(code.bytes, i * A64_ENC[#insn_bytes]) == w;
+    }.ok;
