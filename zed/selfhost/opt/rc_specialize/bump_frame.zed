@@ -1,0 +1,500 @@
+//! Beyond-Perceus Passes #3 & #5: Whole-Subgraph Bump-Arena Mark-Reset Frames and Owned-Tree Bulk Reclamation
+//! with `@cryptosafe` constant-time scrub-on-reset and fail-closed verification.
+
+import opt.rc_specialize.mem_plan_state.{is_fresh_alloc_prim, is_linear_cow_mutator};
+import zir.arr.{contains_int, get_bool, get_int};
+import zir.facts.{ZirType};
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.memory_plan.{StaticMemoryPlan, static_card_is_unique};
+import zir.memory_plan_arena_tree.{RegionTree, region_tree_build, region_tree_is_ancestor};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+/// Maximum byte size (`64`) for small unboxed record/tuple outputs eligible for bump-frame lowering.
+local MAX_UNBOXED_OUTPUT_BYTES = 64;
+
+/// Thread-local bump-arena mark/reset instruction emitted around a lowered subgraph frame.
+type BumpResetOp = #markTop(RegionId) | #resetTop(RegionId, bool);
+
+/// Bulk-reclamation strategy selected for an isolated owned tree/AST/graph (Beyond-Perceus #5).
+type BulkReclaimKind = #bumpReset | #nonBranchingRecFree;
+
+/// Lowering plan for a pure computational subgraph placed in a thread-local bump frame.
+struct BumpFrameEntry {
+    region: RegionId,
+    alloc_values: [ValueId],
+    stripped_rc_ops: int,
+    remaining_interior_rc_ops: int,
+    scrub_region_on_reset: bool,
+    output_bytes: int,
+    mark_op: BumpResetOp,
+    reset_op: BumpResetOp,
+}
+
+/// Owned-tree isolation plan for a recursive tree/AST/graph with `Card == 1` from root to leaves.
+struct OwnedTreeEntry {
+    region: RegionId,
+    root_value: ValueId,
+    member_values: [ValueId],
+    reclaim_kind: BulkReclaimKind,
+    rc_branch_checks_remaining: int,
+    elided_rc_checks: int,
+    scrub_on_reclaim: bool,
+}
+
+/// Complete module-wide plan for Beyond-Perceus #3 (bump frames) and #5 (owned-tree bulk reclaim).
+struct BumpFramePlan {
+    frames: [BumpFrameEntry],
+    owned_trees: [OwnedTreeEntry],
+    total_stripped_rc_ops: int,
+    total_elided_tree_checks: int,
+}
+
+/// Fail-closed verification error for [BumpFramePlan].
+type BumpFrameError = #invalidRegion(RegionId)
+    | #impureOrParallelRegion(RegionId)
+    | #escapingHeapOutput(RegionId, ValueId)
+    | #externalRefInBulkDrop(RegionId, ValueId)
+    | #unscrubbedCryptosafeFrame(RegionId)
+    | #nonzeroInteriorRcOps(RegionId, int)
+    | #sharedMemberInOwnedTree(RegionId, ValueId)
+    | #nonzeroTreeBranchChecks(RegionId, int);
+
+/// Returns unboxed byte size of [ty] if it has zero heap pointers and fits in `<= 64` bytes, else `-1`.
+unboxed_scalar_size_bytes(ty: ZirType) -> int = match ty {
+    #unit -> 0,
+    #bool -> 1,
+    #f32 -> 4,
+    #int -> 8,
+    #f64 -> 8,
+    #atomAny -> 8,
+    #atomSym(_) -> 8,
+    #tuple(ts) -> loop i {
+        initial .tot = 0;
+        while tot >= 0 && i < ts.len;
+        s = unboxed_scalar_size_bytes(ts[i]);
+        tot' = if s < 0 || tot + s > MAX_UNBOXED_OUTPUT_BYTES then -1 else tot + s;
+    }.tot,
+    #record(fs) -> loop i {
+        initial .tot = 0;
+        while tot >= 0 && i < fs.len;
+        s = unboxed_scalar_size_bytes(fs[i].ty);
+        tot' = if s < 0 || tot + s > MAX_UNBOXED_OUTPUT_BYTES then -1 else tot + s;
+    }.tot,
+    _ -> -1,
+};
+
+/// Returns the defining `NodeId` of [vid], or `-1` if [vid] is out of bounds or a `#regionParam`.
+local value_def_node(m: ZirModule, vid: ValueId) -> NodeId = match m.values[vid] {
+    #outOfBounds -> -1,
+    vd -> match vd.origin { #nodeOutput(n, _) -> n, #regionParam(_, _) -> -1 },
+};
+
+/// Returns `true` iff all nodes in [rid] and its descendant regions in [tree] are bump-frame pure.
+local region_is_bump_pure(m: ZirModule, tree: RegionTree, rid: RegionId) -> bool = rid >= 0
+    && rid < m.regions.len
+    && !get_bool(tree.in_par, rid, true)
+    && loop r {
+        initial .ok = true;
+        while ok && r < m.regions.len;
+        if region_tree_is_ancestor(tree, rid, r) {
+            ok' = !get_bool(tree.in_par, r, true)
+                && loop ni {
+                    initial .nok = true;
+                    while nok && ni < m.regions[r].nodes.len;
+                    nok' = match m.nodes[m.regions[r].nodes[ni]] {
+                        #outOfBounds -> false,
+                        nd -> match nd.kind {
+                            #constVal(_) -> true,
+                            #prim(_) -> true,
+                            #gamma(_) -> true,
+                            #theta(_) -> true,
+                            #elseHandle(_, _, _) -> true,
+                            #loadParam(_) -> true,
+                            #returnNode -> true,
+                            _ -> false,
+                        },
+                    };
+                }.nok;
+        };
+    }.ok;
+
+/// Checks all results of [rid], returning `(total_unboxed_bytes, first_escaping_vid)`.
+local check_unboxed_outputs(m: ZirModule, rid: RegionId) -> (int, ValueId) = match m.regions[rid] {
+    #outOfBounds -> (-1, -1),
+    reg -> {
+        r = loop i {
+            initial .tot = 0;
+            initial .bad = -1;
+            while bad < 0 && i < reg.results.len;
+            rv = reg.results[i];
+            sz = match m.edge_facts[rv] { #outOfBounds -> -1, ef -> unboxed_scalar_size_bytes(ef.ty) };
+            (tot', bad') = if sz < 0 || tot + sz > MAX_UNBOXED_OUTPUT_BYTES then (-1, rv) else (
+                tot + sz,
+                bad,
+            );
+        };
+        (r.tot, r.bad)
+    },
+};
+
+/// Returns `true` iff [vid] is an internal heap allocation defined via `#nodeOutput` inside [rid] subtree.
+local is_region_local_alloc(
+    m: ZirModule,
+    tree: RegionTree,
+    rid: RegionId,
+    vid: ValueId,
+) -> bool = value_needs_rc(m, vid)
+    && match m.values[vid] {
+        #outOfBounds -> false,
+        vd -> match vd.origin {
+            #nodeOutput(_, _) -> region_tree_is_ancestor(tree, rid, vd.region),
+            #regionParam(_, _) -> false,
+        },
+    };
+
+/// Returns the primary target `ValueId` of [op].
+local rc_op_target(op: RcOp) -> ValueId = match op {
+    #dup(v) -> v,
+    #drop(v) -> v,
+    #tryReuse(v, _) -> v,
+    #restitute(v, _, _) -> v,
+    #dismantleTake(v, _, _, _) -> v,
+    #dropResidual(v, _) -> v,
+};
+
+/// Counts all interior `RcOp`s across [rid] subtree targeting values in [allocs].
+local count_interior_rc_ops(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    tree: RegionTree,
+    rid: RegionId,
+    allocs: [ValueId],
+) -> int {
+    cnt = (ops: [RcOp]) -> loop i {
+        initial .c = 0;
+        while i < ops.len;
+        if contains_int(allocs, rc_op_target(ops[i])) {
+            c' = c + 1;
+        };
+    }.c;
+    loop r {
+        initial .tot = 0;
+        while r < m.regions.len;
+        if region_tree_is_ancestor(tree, rid, r) {
+            tot' = match rc_plan_region(rc, r) {
+                #none -> tot,
+                #some(rp) -> loop ni {
+                    initial .a = tot + cnt(rp.entry_ops) + cnt(rp.exit_ops);
+                    while ni < rp.node_order.len;
+                    a' = match rc_plan_node(rc, rp.node_order[ni]) {
+                        #none -> a,
+                        #some(nops) -> a + cnt(nops.pre) + cnt(nops.post),
+                    };
+                }.a,
+            };
+        };
+    }.tot
+}
+
+/// Returns `true` iff [vid] has any `#dup(vid)` inside [rid] subtree in [rc].
+local value_is_duped_in_region(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    tree: RegionTree,
+    rid: RegionId,
+    vid: ValueId,
+) -> bool {
+    has_dup = (ops: [RcOp]) -> ops.any(op -> match op { #dup(v) -> v == vid, _ -> false });
+    loop r {
+        initial .found = false;
+        while !found && r < m.regions.len;
+        if region_tree_is_ancestor(tree, rid, r) {
+            found' = match rc_plan_region(rc, r) {
+                #none -> false,
+                #some(rp) -> has_dup(rp.entry_ops)
+                    || has_dup(rp.exit_ops)
+                    || rp.node_order.any(
+                        nid -> match rc_plan_node(rc, nid) {
+                            #none -> false,
+                            #some(nops) -> has_dup(nops.pre) || has_dup(nops.post),
+                        },
+                    ),
+            };
+        };
+    }.found
+}
+
+/// Checks whether a heap value [v] is local, `#unique`, and non-duped in [rid].
+local check_unique_tree_val(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    mem: StaticMemoryPlan,
+    tree: RegionTree,
+    rid: RegionId,
+    v: ValueId,
+) -> #ok | #err(BumpFrameError) {
+    card = if v >= 0 && v < mem.value_card.len { mem.value_card[v] } else { #dynamic };
+    if !is_region_local_alloc(m, tree, rid, v) {
+        #err(#externalRefInBulkDrop(rid, v))
+    } else if !static_card_is_unique(card) || value_is_duped_in_region(m, rc, tree, rid, v) {
+        #err(#sharedMemberInOwnedTree(rid, v))
+    } else { #ok }
+}
+
+/// Collects all recursive heap members of a candidate owned tree rooted at [root] inside [rid].
+local collect_owned_tree_members(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    mem: StaticMemoryPlan,
+    tree: RegionTree,
+    rid: RegionId,
+    root: ValueId,
+) -> ([ValueId], bool) {
+    r = loop {
+        initial .stk: [ValueId] = [root];
+        initial .members: [ValueId] = [];
+        initial .ok = true;
+        while ok && stk.len > 0;
+        (rest, cur) = stk.pop();
+        v_ok = match check_unique_tree_val(m, rc, mem, tree, rid, cur) { #ok -> true, #err(_) -> false };
+        if !v_ok || contains_int(members, cur) {
+            stk' = rest;
+            ok' = false;
+        } else {
+            members' = members.push(cur);
+            ins: [ValueId] = match zir_node_inputs(m, value_def_node(m, cur)) {
+                #some(xs) -> xs,
+                #none -> [],
+            };
+            stk' = loop ii {
+                initial .s = rest;
+                while ii < ins.len;
+                if value_needs_rc(m, ins[ii]) {
+                    s*.push(ins[ii]);
+                };
+            }.s;
+        };
+    };
+    (r.members, r.ok)
+}
+
+/// Detects owned-tree roots inside [rid] (Beyond-Perceus #5).
+local find_owned_trees_in_region(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    mem: StaticMemoryPlan,
+    tree: RegionTree,
+    rid: RegionId,
+    has_bump: bool,
+) -> [OwnedTreeEntry] = match m.regions[rid] {
+    #outOfBounds -> [],
+    reg -> {
+        rk: BulkReclaimKind = if has_bump then #bumpReset else #nonBranchingRecFree;
+        loop ni {
+            initial .out: [OwnedTreeEntry] = [];
+            while ni < reg.nodes.len;
+            nid = reg.nodes[ni];
+            is_ctor = match m.nodes[nid] {
+                #outOfBounds -> false,
+                nd -> match nd.kind {
+                    #prim(op) -> is_fresh_alloc_prim(op)
+                        || is_linear_cow_mutator(op)
+                        || match op { #atomWrap(_) -> true, #boxAllocZeroed -> true, _ -> false },
+                    _ -> false,
+                },
+            };
+            if is_ctor {
+                outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                if outs.len > 0 {
+                    rv = get_int(outs, 0, -1);
+                    (members, ok) = collect_owned_tree_members(m, rc, mem, tree, rid, rv);
+                    if ok && members.len >= 2 {
+                        out*.push(
+                            OwnedTreeEntry(
+                                region: rid,
+                                root_value: rv,
+                                member_values: members,
+                                reclaim_kind: rk,
+                                rc_branch_checks_remaining: 0,
+                                elided_rc_checks: members.len,
+                                scrub_on_reclaim: get_bool(tree.in_crypto, rid, false),
+                            ),
+                        );
+                    };
+                };
+            };
+        }.out
+    },
+};
+
+/// Plans Beyond-Perceus #3 whole-subgraph bump-arena mark-reset frames and #5 owned-tree bulk reclamation.
+plan_bump_frames(m: ZirModule, rc: ModuleRcPlan, mem: StaticMemoryPlan) -> BumpFramePlan {
+    tree = region_tree_build(m);
+    acc = loop rid {
+        initial .frames: [BumpFrameEntry] = [];
+        initial .trees: [OwnedTreeEntry] = [];
+        initial .stripped = 0;
+        initial .elided_checks = 0;
+        while rid < m.regions.len;
+        pure = region_is_bump_pure(m, tree, rid);
+        (out_bytes, bad_out) = if pure then check_unboxed_outputs(m, rid) else (-1, -1);
+        allocs: [ValueId] = if pure && bad_out < 0 && out_bytes >= 0 {
+            loop vid {
+                initial .xs: [ValueId] = [];
+                while vid < m.values.len;
+                if is_region_local_alloc(m, tree, rid, vid) {
+                    xs*.push(vid);
+                };
+            }.xs
+        } else { [] };
+        if allocs.len > 0 {
+            s_ops = count_interior_rc_ops(m, rc, tree, rid, allocs);
+            frames*.push(
+                BumpFrameEntry(
+                    region: rid,
+                    alloc_values: allocs,
+                    stripped_rc_ops: s_ops,
+                    remaining_interior_rc_ops: 0,
+                    scrub_region_on_reset: get_bool(tree.in_crypto, rid, false),
+                    output_bytes: out_bytes,
+                    mark_op: #markTop(rid),
+                    reset_op: #resetTop(rid, get_bool(tree.in_crypto, rid, false)),
+                ),
+            );
+            stripped' = stripped + s_ops;
+        };
+        if !get_bool(tree.in_par, rid, true) {
+            rt = find_owned_trees_in_region(m, rc, mem, tree, rid, allocs.len > 0);
+            trees' = trees.concat(rt);
+            elided_checks' = loop ti {
+                initial .ec = elided_checks;
+                while ti < rt.len;
+                ec' = ec + rt[ti].elided_rc_checks;
+            }.ec;
+        };
+    };
+    BumpFramePlan(
+        frames: acc.frames,
+        owned_trees: acc.trees,
+        total_stripped_rc_ops: acc.stripped,
+        total_elided_tree_checks: acc.elided_checks,
+    )
+}
+
+/// Lowers [rc] by stripping 100% of interior `dup`/`drop`/`free` ops for all bump-frame-local allocations.
+lower_rc_plan_with_bump_frames(rc: ModuleRcPlan, plan: BumpFramePlan) -> ModuleRcPlan {
+    all_allocs = loop fi {
+        initial .xs: [ValueId] = [];
+        while fi < plan.frames.len;
+        xs' = xs.concat(plan.frames[fi].alloc_values);
+    }.xs;
+    flt = (ops: [RcOp]) -> loop i {
+        initial .o: [RcOp] = [];
+        while i < ops.len;
+        if !contains_int(all_allocs, rc_op_target(ops[i])) {
+            o*.push(ops[i]);
+        };
+    }.o;
+    new_regs = loop i {
+        initial .out: [RegionRcPlan] = [];
+        while i < rc.regions.len;
+        rp = rc.regions[i];
+        out*.push(rp with { entry_ops = flt(rp.entry_ops), exit_ops = flt(rp.exit_ops) });
+    }.out;
+    new_nodes = loop i {
+        initial .out: [NodeRcOps] = [];
+        while i < rc.node_ops.len;
+        n = rc.node_ops[i];
+        out*.push(n with { pre = flt(n.pre), post = flt(n.post) });
+    }.out;
+    rc with { regions = new_regs, node_ops = new_nodes }
+}
+
+/// Verifies a single [BumpFrameEntry] fail-closed.
+local verify_one_frame(m: ZirModule, tree: RegionTree, fr: BumpFrameEntry) -> #ok | #err(BumpFrameError) {
+    rid = fr.region;
+    pure = region_is_bump_pure(m, tree, rid);
+    if rid < 0 || rid >= m.regions.len { #err(#invalidRegion(rid)) } else if !pure {
+        #err(#impureOrParallelRegion(rid))
+    } else if fr.remaining_interior_rc_ops != 0 {
+        #err(#nonzeroInteriorRcOps(rid, fr.remaining_interior_rc_ops))
+    } else {
+        (out_bytes, bad_out) = check_unboxed_outputs(m, rid);
+        if bad_out >= 0 || out_bytes < 0 { #err(#escapingHeapOutput(rid, bad_out)) } else {
+            ok_sc = fr.scrub_region_on_reset
+                && match fr.reset_op { #resetTop(r, sc) -> r == rid && sc, _ -> false };
+            if get_bool(tree.in_crypto, rid, false) && !ok_sc { #err(#unscrubbedCryptosafeFrame(rid)) } else {
+                bad_ext = loop i {
+                    initial .b = -1;
+                    while b < 0 && i < fr.alloc_values.len;
+                    if !is_region_local_alloc(m, tree, rid, fr.alloc_values[i]) {
+                        b' = fr.alloc_values[i];
+                    };
+                }.b;
+                if bad_ext >= 0 { #err(#externalRefInBulkDrop(rid, bad_ext)) } else { #ok }
+            }
+        }
+    }
+}
+
+/// Verifies a single [OwnedTreeEntry] fail-closed.
+local verify_one_owned_tree(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    mem: StaticMemoryPlan,
+    tree: RegionTree,
+    ot: OwnedTreeEntry,
+) -> #ok | #err(BumpFrameError) {
+    rid = ot.region;
+    if rid < 0 || rid >= m.regions.len { #err(#invalidRegion(rid)) } else if get_bool(
+        tree.in_par,
+        rid,
+        true,
+    ) { #err(#impureOrParallelRegion(rid)) } else if ot.rc_branch_checks_remaining != 0 {
+        #err(#nonzeroTreeBranchChecks(rid, ot.rc_branch_checks_remaining))
+    } else if get_bool(tree.in_crypto, rid, false) && !ot.scrub_on_reclaim {
+        #err(#unscrubbedCryptosafeFrame(rid))
+    } else {
+        loop i {
+            initial .res: #ok | #err(BumpFrameError) = #ok;
+            while match res { #ok -> true, #err(_) -> false } && i < ot.member_values.len;
+            v = ot.member_values[i];
+            res' = match check_unique_tree_val(m, rc, mem, tree, rid, v) {
+                #err(e) -> #err(e),
+                #ok -> {
+                    ins: [ValueId] = match zir_node_inputs(m, value_def_node(m, v)) {
+                        #some(xs) -> xs,
+                        #none -> [],
+                    };
+                    loop ii {
+                        initial .ir: #ok | #err(BumpFrameError) = #ok;
+                        while match ir { #ok -> true, #err(_) -> false } && ii < ins.len;
+                        if value_needs_rc(m, ins[ii]) {
+                            ir' = check_unique_tree_val(m, rc, mem, tree, rid, ins[ii]);
+                        };
+                    }.ir
+                },
+            };
+        }.res
+    }
+}
+
+/// Independently verifies every bump-frame and owned-tree entry in [plan] fail-closed.
+verify_bump_frame_plan(m: ZirModule, rc: ModuleRcPlan, mem: StaticMemoryPlan, plan: BumpFramePlan) -> #ok
+    | #err(BumpFrameError) {
+    tree = region_tree_build(m);
+    match loop i {
+        initial .res: #ok | #err(BumpFrameError) = #ok;
+        while match res { #ok -> true, #err(_) -> false } && i < plan.frames.len;
+        res' = verify_one_frame(m, tree, plan.frames[i]);
+    }.res {
+        #err(e) -> #err(e),
+        #ok -> loop i {
+            initial .res: #ok | #err(BumpFrameError) = #ok;
+            while match res { #ok -> true, #err(_) -> false } && i < plan.owned_trees.len;
+            res' = verify_one_owned_tree(m, rc, mem, tree, plan.owned_trees[i]);
+        }.res,
+    }
+}

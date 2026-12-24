@@ -1,0 +1,492 @@
+//! Beyond-Perceus Pass #6: Zero-Copy Dominated-Lifetime Slices (`BorrowedSlice { ptr, len }`) with
+//! dominator/liveness proof, mutation-freedom check, static bounds proof, and fail-closed verification.
+
+import opt.rc_specialize.mem_plan_state.{is_linear_cow_mutator};
+import zir.arr.{contains_int, get_int};
+import zir.facts.{DomainSummary, IntInterval};
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+import zir.memory_plan_arena_tree.{RegionTree, region_tree_build, region_tree_is_ancestor};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+/// Zero-copy 2-register borrowed slice descriptor (`ptr`, `len`) replacing heap-allocated slices.
+struct BorrowedSlice {
+    ptr: ValueId,
+    lo: ValueId,
+    len: ValueId,
+    reg_count: int,
+    heap_allocs: int,
+    rc_ops: int,
+    memcpy_bytes: int,
+}
+
+/// Certified dominated-lifetime slice lowering entry for one slice node.
+struct DomSliceEntry {
+    region: RegionId,
+    slice_node: NodeId,
+    slice_value: ValueId,
+    parent_value: ValueId,
+    lo_value: ValueId,
+    hi_value: ValueId,
+    borrowed: BorrowedSlice,
+    def_pos: int,
+    last_slice_use_pos: int,
+    parent_last_use_pos: int,
+    bounds_proved: bool,
+    stripped_rc_ops: int,
+}
+
+/// Complete module-wide plan for Beyond-Perceus #6 zero-copy dominated slices.
+struct DomSlicePlan { slices: [DomSliceEntry], total_heap_allocs_saved: int, total_rc_ops_stripped: int }
+
+/// Fail-closed verification error for [DomSlicePlan].
+type DomSliceError = #invalidSliceNode(RegionId, NodeId)
+    | #parentNotDominating(RegionId, ValueId, ValueId)
+    | #sliceEscapesParentScope(RegionId, ValueId)
+    | #sliceOutlivesParent(RegionId, ValueId, int, int)
+    | #parentMutatedDuringSlice(RegionId, ValueId, NodeId)
+    | #unprovenSliceBounds(RegionId, NodeId)
+    | #nonzeroLoweringCost(RegionId, NodeId);
+
+/// Returns `true` iff [op] is a contiguous slice primitive eligible for `BorrowedSlice { ptr, len }`.
+is_slice_prim(op: PrimOp) -> bool = match op {
+    #arraySlice -> true,
+    #strSlice -> true,
+    #bytesSlice -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [op] is a read-only non-escaping consumer of a borrowed slice.
+local is_readonly_slice_consumer(op: PrimOp) -> bool = match op {
+    #arrayGet -> true,
+    #arrayLen -> true,
+    #strCharAt -> true,
+    #strByteAt -> true,
+    #strLen -> true,
+    #strByteLen -> true,
+    #bytesGet -> true,
+    #bytesLen -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [op] may mutate or invalidate slot-0 parent storage in-place.
+local is_parent_mutator(op: PrimOp) -> bool = is_linear_cow_mutator(op)
+    || match op { #arrayPop -> true, #collPatch -> true, #writeHoleSlot -> true, _ -> false };
+
+/// Returns the topological position of [nid] in [order], or `-1` if absent.
+local find_node_pos(order: [NodeId], nid: NodeId) -> int = loop i {
+    initial .pos = -1;
+    while pos < 0 && i < order.len;
+    if order[i] == nid {
+        pos' = i;
+    };
+}.pos;
+
+/// Returns `true` iff [parent] strictly dominates the slice node at [def_pos] in [rid].
+local parent_dominates_slice(
+    m: ZirModule,
+    tree: RegionTree,
+    rid: RegionId,
+    order: [NodeId],
+    def_pos: int,
+    parent: ValueId,
+) -> bool = if def_pos < 0 { false } else {
+    match m.values[parent] {
+        #outOfBounds -> false,
+        pdef -> if !region_tree_is_ancestor(tree, pdef.region, rid) { false } else if pdef.region != rid {
+            true
+        } else {
+            match pdef.origin {
+                #regionParam(_, _) -> true,
+                #nodeOutput(pnid, _) -> {
+                    ppos = find_node_pos(order, pnid);
+                    ppos >= 0 && ppos < def_pos
+                },
+            }
+        },
+    }
+};
+
+/// Checks whether [slice_val] stays non-escaping inside [rid] and returns `(escapes, last_use_pos)`.
+local analyze_slice_uses(m: ZirModule, rid: RegionId, order: [NodeId], def_pos: int, slice_val: ValueId) -> (
+    bool,
+    int,
+) = match m.regions[rid] {
+    #outOfBounds -> (true, def_pos),
+    reg -> if contains_int(reg.results, slice_val) { (true, def_pos) } else {
+        empty_v: [ValueId] = [];
+        r = loop pos {
+            initial .esc = false;
+            initial .last_use = def_pos;
+            while !esc && pos < order.len;
+            nid = order[pos];
+            ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+            if contains_int(ins, slice_val) {
+                safe_use = match m.nodes[nid] {
+                    #outOfBounds -> false,
+                    nd -> match nd.kind { #prim(op) -> is_readonly_slice_consumer(op), _ -> false },
+                };
+                if !safe_use {
+                    esc' = true;
+                } else {
+                    last_use' = pos;
+                };
+            };
+        };
+        (r.esc, r.last_use)
+    },
+};
+
+/// Computes the last live topological use position of [parent] in [rid] (excluding [slice_node]).
+local compute_parent_last_use(
+    m: ZirModule,
+    rid: RegionId,
+    order: [NodeId],
+    slice_node: NodeId,
+    parent: ValueId,
+) -> int = match m.regions[rid] {
+    #outOfBounds -> -1,
+    reg -> {
+        p_outer = match m.values[parent] { #outOfBounds -> false, vd -> vd.region != rid };
+        if p_outer || contains_int(reg.results, parent) { order.len } else {
+            empty_v: [ValueId] = [];
+            loop pos {
+                initial .last_p = -1;
+                while pos < order.len;
+                nid = order[pos];
+                if nid != slice_node {
+                    ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+                    if contains_int(ins, parent) {
+                        last_p' = pos;
+                    };
+                };
+            }.last_p
+        }
+    },
+};
+
+/// Returns `true` iff any `RcOp` in [ops] drops, reuses, or dismantles [parent].
+local rc_ops_invalidate_parent(ops: [RcOp], parent: ValueId) -> bool = loop i {
+    initial .bad = false;
+    while !bad && i < ops.len;
+    bad' = match ops[i] {
+        #drop(v) -> v == parent,
+        #tryReuse(v, _) -> v == parent,
+        #dismantleTake(v, _, _, _) -> v == parent,
+        #dropResidual(v, _) -> v == parent,
+        _ -> false,
+    };
+}.bad;
+
+/// Checks whether [parent] is mutated in-place, reused, or dropped during `[def_pos .. last_slice_use_pos]`.
+local find_parent_mutation_during_slice(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    order: [NodeId],
+    def_pos: int,
+    last_slice_use_pos: int,
+    parent: ValueId,
+) -> NodeId {
+    empty_v: [ValueId] = [];
+    loop pos {
+        initial .bad_nid = -1;
+        while bad_nid < 0 && pos <= last_slice_use_pos && pos < order.len;
+        if pos >= def_pos {
+            nid = order[pos];
+            mut_node = pos > def_pos
+                && match m.nodes[nid] {
+                    #outOfBounds -> false,
+                    nd -> match nd.kind {
+                        #prim(op) -> {
+                            ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+                            is_parent_mutator(op) && ins.len > 0 && get_int(ins, 0, -1) == parent
+                        },
+                        _ -> false,
+                    },
+                };
+            rc_inv = match rc_plan_node(rc, nid) {
+                #none -> false,
+                #some(nops) -> pos > def_pos && rc_ops_invalidate_parent(nops.pre, parent)
+                    || rc_ops_invalidate_parent(nops.post, parent),
+            };
+            if mut_node || rc_inv {
+                bad_nid' = nid;
+            };
+        };
+    }.bad_nid
+}
+
+/// Extracts a closed integer interval `(ok, min_v, max_v)` for [vid] from `#constVal` or `EdgeFact.domain`.
+local value_int_bounds(m: ZirModule, vid: ValueId) -> (bool, int, int) {
+    (c_ok, c_lo, c_hi) = match m.values[vid] {
+        #outOfBounds -> (false, 0, 0),
+        vd -> match vd.origin {
+            #regionParam(_, _) -> (false, 0, 0),
+            #nodeOutput(nid, _) -> match m.nodes[nid] {
+                #outOfBounds -> (false, 0, 0),
+                nd -> match nd.kind {
+                    #constVal(cid) -> match m.consts[cid] { #int(k) -> (true, k, k), _ -> (false, 0, 0) },
+                    _ -> (false, 0, 0),
+                },
+            },
+        },
+    };
+    if c_ok { (true, c_lo, c_hi) } else {
+        match m.edge_facts[vid] {
+            #outOfBounds -> (false, 0, 0),
+            ef -> match ef.domain {
+                #none -> (false, 0, 0),
+                DomainSummary(interval:, congruence: _, finite_set: _, is_bottom: _) -> match interval {
+                    #none -> (false, 0, 0),
+                    IntInterval(lo:, hi:) -> match lo {
+                        #none -> (false, 0, 0),
+                        #some(a) -> match hi { #none -> (false, 0, 0), #some(b) -> (a <= b, a, b) },
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Extracts a proved lower bound `(ok, min_len)` on the length of [parent].
+local parent_min_length(m: ZirModule, parent: ValueId) -> (bool, int) {
+    (d_ok, d_len) = match m.values[parent] {
+        #outOfBounds -> (false, 0),
+        vd -> match vd.origin {
+            #regionParam(_, _) -> (false, 0),
+            #nodeOutput(nid, _) -> match m.nodes[nid] {
+                #outOfBounds -> (false, 0),
+                nd -> match nd.kind {
+                    #prim(#arrayMake) -> (true, nd.inputs.len),
+                    #prim(#bytesMake) -> (true, nd.inputs.len),
+                    #constVal(cid) -> match m.consts[cid] {
+                        #str(s) -> (true, s.len),
+                        #bytes(bs) -> (true, bs.len),
+                        _ -> (false, 0),
+                    },
+                    _ -> (false, 0),
+                },
+            },
+        },
+    };
+    if d_ok { (true, d_len) } else {
+        match m.edge_facts[parent] {
+            #outOfBounds -> (false, 0),
+            ef -> match ef.domain {
+                #none -> (false, 0),
+                DomainSummary(interval:, congruence: _, finite_set: _, is_bottom: _) -> match interval {
+                    #none -> (false, 0),
+                    IntInterval(lo:, hi: _) -> match lo { #none -> (false, 0), #some(a) -> (a >= 0, a) },
+                },
+            },
+        }
+    }
+}
+
+/// Returns `true` iff `0 <= lo <= hi <= parent.len` is statically proved for `(parent, lo, hi)`.
+prove_slice_bounds(m: ZirModule, parent: ValueId, lo: ValueId, hi: ValueId) -> bool {
+    (lo_ok, lo_min, lo_max) = value_int_bounds(m, lo);
+    (hi_ok, hi_min, hi_max) = value_int_bounds(m, hi);
+    (len_ok, min_len) = parent_min_length(m, parent);
+    lo_ok && hi_ok && len_ok && lo_min >= 0 && lo_max <= hi_min && hi_max <= min_len
+}
+
+/// Returns the primary target `ValueId` of [op].
+local rc_op_val(op: RcOp) -> ValueId = match op {
+    #dup(v) -> v,
+    #drop(v) -> v,
+    #tryReuse(v, _) -> v,
+    #restitute(v, _, _) -> v,
+    #dismantleTake(v, _, _, _) -> v,
+    #dropResidual(v, _) -> v,
+};
+
+/// Counts `RcOp`s targeting [vid] in [rid]'s plan.
+local count_rc_ops_for_value(rc: ModuleRcPlan, rid: RegionId, vid: ValueId) -> int {
+    cnt_ops = (ops: [RcOp]) -> loop i {
+        initial .c = 0;
+        while i < ops.len;
+        if rc_op_val(ops[i]) == vid {
+            c' = c + 1;
+        };
+    }.c;
+    match rc_plan_region(rc, rid) {
+        #none -> 0,
+        #some(rp) -> {
+            c0 = cnt_ops(rp.entry_ops) + cnt_ops(rp.exit_ops);
+            loop i {
+                initial .tot = c0;
+                while i < rp.node_order.len;
+                tot' = match rc_plan_node(rc, rp.node_order[i]) {
+                    #none -> tot,
+                    #some(nops) -> tot + cnt_ops(nops.pre) + cnt_ops(nops.post),
+                };
+            }.tot
+        },
+    }
+}
+
+/// Plans Beyond-Perceus #6 zero-copy dominated-lifetime slices (`BorrowedSlice { ptr, len }`) across [m].
+plan_dom_slices(m: ZirModule, rc: ModuleRcPlan) -> DomSlicePlan {
+    tree = region_tree_build(m);
+    empty_v: [ValueId] = [];
+    acc = loop rid {
+        initial .entries: [DomSliceEntry] = [];
+        initial .rc_stripped = 0;
+        while rid < m.regions.len;
+        order = match rc_plan_region(rc, rid) { #some(rp) -> rp.node_order, #none -> m.regions[rid].nodes };
+        r2 = loop pos {
+            initial .es = entries;
+            initial .st = rc_stripped;
+            while pos < order.len;
+            nid = order[pos];
+            is_sl = match m.nodes[nid] {
+                #outOfBounds -> false,
+                nd -> match nd.kind { #prim(op) -> is_slice_prim(op), _ -> false },
+            };
+            if is_sl {
+                ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+                outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+                if ins.len == 3 && outs.len >= 1 {
+                    parent = ins[0];
+                    lo = ins[1];
+                    hi = ins[2];
+                    sval = outs[0];
+                    dom_ok = parent_dominates_slice(m, tree, rid, order, pos, parent);
+                    (esc, last_s) = analyze_slice_uses(m, rid, order, pos, sval);
+                    last_p = compute_parent_last_use(m, rid, order, nid, parent);
+                    mut_nid = find_parent_mutation_during_slice(m, rc, order, pos, last_s, parent);
+                    if dom_ok
+                        && !esc
+                        && last_s < last_p
+                        && mut_nid < 0
+                        && prove_slice_bounds(m, parent, lo, hi) {
+                        s_rc = count_rc_ops_for_value(rc, rid, sval);
+                        es*.push(
+                            DomSliceEntry(
+                                region: rid,
+                                slice_node: nid,
+                                slice_value: sval,
+                                parent_value: parent,
+                                lo_value: lo,
+                                hi_value: hi,
+                                borrowed: BorrowedSlice(
+                                    ptr: parent,
+                                    lo:,
+                                    len: hi,
+                                    reg_count: 2,
+                                    heap_allocs: 0,
+                                    rc_ops: 0,
+                                    memcpy_bytes: 0,
+                                ),
+                                def_pos: pos,
+                                last_slice_use_pos: last_s,
+                                parent_last_use_pos: last_p,
+                                bounds_proved: true,
+                                stripped_rc_ops: s_rc,
+                            ),
+                        );
+                        st' = st + s_rc;
+                    };
+                };
+            };
+        };
+        entries' = r2.es;
+        rc_stripped' = r2.st;
+    };
+    DomSlicePlan(
+        slices: acc.entries,
+        total_heap_allocs_saved: acc.entries.len,
+        total_rc_ops_stripped: acc.rc_stripped,
+    )
+}
+
+/// Lowers [rc] by stripping all `dup`/`drop` ops targeting proven zero-copy `BorrowedSlice` values in [plan].
+lower_rc_plan_with_dom_slices(rc: ModuleRcPlan, plan: DomSlicePlan) -> ModuleRcPlan {
+    svals = loop i {
+        initial .xs: [ValueId] = [];
+        while i < plan.slices.len;
+        xs*.push(plan.slices[i].slice_value);
+    }.xs;
+    flt = (ops: [RcOp]) -> loop i {
+        initial .out: [RcOp] = [];
+        while i < ops.len;
+        if !contains_int(svals, rc_op_val(ops[i])) {
+            out*.push(ops[i]);
+        };
+    }.out;
+    new_regs = loop ri {
+        initial .rs: [RegionRcPlan] = [];
+        while ri < rc.regions.len;
+        rp = rc.regions[ri];
+        rs*.push(rp with { entry_ops = flt(rp.entry_ops), exit_ops = flt(rp.exit_ops) });
+    }.rs;
+    new_nodes = loop ni {
+        initial .ns: [NodeRcOps] = [];
+        while ni < rc.node_ops.len;
+        nops = rc.node_ops[ni];
+        ns*.push(nops with { pre = flt(nops.pre), post = flt(nops.post) });
+    }.ns;
+    rc with { regions = new_regs, node_ops = new_nodes }
+}
+
+/// Verifies a single [DomSliceEntry] fail-closed.
+local verify_one_dom_slice(m: ZirModule, rc: ModuleRcPlan, tree: RegionTree, e: DomSliceEntry) -> #ok
+    | #err(DomSliceError) {
+    rid = e.region;
+    nid = e.slice_node;
+    is_sl = match m.nodes[nid] {
+        #outOfBounds -> false,
+        nd -> match nd.kind { #prim(op) -> is_slice_prim(op), _ -> false },
+    };
+    if rid < 0 || rid >= m.regions.len || !is_sl {
+        #err(#invalidSliceNode(rid, nid))
+    } else if e.borrowed.reg_count != 2
+        || e.borrowed.heap_allocs != 0
+        || e.borrowed.rc_ops != 0
+        || e.borrowed.memcpy_bytes != 0 { #err(#nonzeroLoweringCost(rid, nid)) } else {
+        order = match rc_plan_region(rc, rid) { #some(rp) -> rp.node_order, #none -> m.regions[rid].nodes };
+        pos = find_node_pos(order, nid);
+        if pos < 0 { #err(#invalidSliceNode(rid, nid)) } else if !parent_dominates_slice(
+            m,
+            tree,
+            rid,
+            order,
+            pos,
+            e.parent_value,
+        ) { #err(#parentNotDominating(rid, e.parent_value, e.slice_value)) } else {
+            (esc, last_s) = analyze_slice_uses(m, rid, order, pos, e.slice_value);
+            if esc { #err(#sliceEscapesParentScope(rid, e.slice_value)) } else {
+                last_p = compute_parent_last_use(m, rid, order, nid, e.parent_value);
+                if !(last_s < last_p) {
+                    #err(#sliceOutlivesParent(rid, e.slice_value, last_s, last_p))
+                } else {
+                    mut_nid = find_parent_mutation_during_slice(m, rc, order, pos, last_s, e.parent_value);
+                    if mut_nid >= 0 {
+                        #err(#parentMutatedDuringSlice(rid, e.parent_value, mut_nid))
+                    } else if !e.bounds_proved
+                        || !prove_slice_bounds(m, e.parent_value, e.lo_value, e.hi_value) {
+                        #err(#unprovenSliceBounds(rid, nid))
+                    } else { #ok }
+                }
+            }
+        }
+    }
+}
+
+/// Independently verifies every zero-copy dominated-lifetime slice in [plan] fail-closed.
+verify_dom_slice_plan(m: ZirModule, rc: ModuleRcPlan, plan: DomSlicePlan) -> #ok | #err(DomSliceError) {
+    tree = region_tree_build(m);
+    loop i {
+        initial .res: #ok | #err(DomSliceError) = #ok;
+        while match res { #ok -> true, #err(_) -> false } && i < plan.slices.len;
+        res' = verify_one_dom_slice(m, rc, tree, plan.slices[i]);
+    }.res
+}
