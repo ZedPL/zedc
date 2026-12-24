@@ -1,24 +1,16 @@
-//! Pure-Zed x86-64 Low-ZIR sibling tail-call eligibility analyzer, IR rewrite pass, and frame-elision
-//! readiness checker (`zed/backend/x64_full/`).
-//!
-//! Pure module (`PortCaps = []`). Detects `IR[#call]` and `IR[#call_indirect]` immediately followed by
-//! `IR[#ret]` returning that exact call result with zero intervening instructions (no post-call Perceus RC
-//! drops, stores, or wipes), SysV AMD64 register-only outgoing arguments (`<= 6` GPR, `<= 8` XMM), and
-//! uniform `i64`/`f64` return types. Rewrites eligible sites to `IR[#tail_call]` / `IR[#tail_call_indirect]`
-//! with full SSA index remapping and fail-closed `ir_validate` post-verification. Never modifies
-//! `@cryptosafe` functions.
+//! Pure-Zed x86-64 Low-ZIR sibling & self tail-call eligibility analyzer, IR rewrite pass, and frame-elision
+//! readiness checker (`zed/backend/x64_full/`, `PortCaps = []`).
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import if_convert.{x64_count_val_uses};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
 import ir_validate.{ir_build_block_map, ir_validate};
 import isa_tiers.{FEAT, isa_has_features};
 import lower_bigint.{BI_RELOC, is_checked_int_op};
 import x64_abi_consts.{ABI};
 
-/// Local sentinel constants for tail-call analysis and SSA remapping.
 local TC_K = { #none -> -1, #ret_conflict -> -2 };
 
-/// Eligibility and fail-closed rejection reason for one scanned call site.
 type TailcallReason = #eligibleDirect
     | #eligibleIndirect
     | #skippedCryptosafe
@@ -69,7 +61,6 @@ struct TailcallStats {
 /// Full sibling tail-call eligibility report returned by `analyze_tailcall_eligibility`.
 struct TailcallAnalysis { stats: TailcallStats, sites: [TailcallSite], block_tail_call_idx: [int] }
 
-/// Builds a zeroed [TailcallStats] record with [valid_ir] and [cryptosafe_skipped] flags.
 local empty_stats(valid_ir: bool, cryptosafe_skipped: bool) -> TailcallStats = TailcallStats(
     valid_ir:,
     cryptosafe_skipped:,
@@ -87,113 +78,83 @@ local empty_stats(valid_ir: bool, cryptosafe_skipped: bool) -> TailcallStats = T
     frame_elision_eligible: false,
 );
 
-/// Increments `uses[v]` in place when [v] is in bounds.
-local bump_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then si(
-    uses,
-    v,
-    gi(uses, v, 0) + 1,
-) else uses;
-
-/// Counts exact SSA uses for every instruction index across operands, live `call_args`, and `phi_srcs`.
-local count_ssa_uses(fn: IrFunc) -> [int] {
-    n = fn.ops.len;
-    none = TC_K[#none];
-    loop i {
-        initial .u = fill_ints(n, 0);
-        while i < n;
-        op = gi(fn.ops, i, none);
-        u0 = if ir_uses_a0(op) then bump_use(u, gi(fn.a0, i, none)) else u;
-        u1 = if ir_uses_a1(op) then bump_use(u0, gi(fn.a1, i, none)) else u0;
-        u2 = if ir_uses_a2(op) then bump_use(u1, gi(fn.a2, i, none)) else u1;
-        st = gi(fn.a1, i, 0);
-        ln = gi(fn.a2, i, 0);
-        u3 = if ir_uses_call_args(op) {
-            loop k {
-                initial .cu = u2;
-                while k < ln;
-                cu' = bump_use(cu, gi(fn.call_args, st + k, none));
-            }.cu
-        } else { u2 };
-        u' = if op == IR[#jmp] {
-            loop k {
-                initial .pu = u3;
-                while k < ln;
-                pu' = bump_use(pu, gi(fn.phi_srcs, st + k, none));
-            }.pu
-        } else { u3 };
-    }.u
-}
-
 /// Counts outgoing SysV AMD64 `(gpr_args, xmm_args)` for call instruction [call_idx].
 local count_call_arg_regs(fn: IrFunc, call_idx: int) -> (int, int) {
-    st = gi(fn.a1, call_idx, 0);
-    ln = gi(fn.a2, call_idx, 0);
+    (st, ln) = (gi(fn.a1, call_idx, 0), gi(fn.a2, call_idx, 0));
     res = loop k {
         initial .g = 0;
         initial .x = 0;
         while k < ln;
-        av = gi(fn.call_args, st + k, TC_K[#none]);
-        is_f = gi(fn.types, av, TY[#i64]) == TY[#f64];
+        is_f = gi(fn.types, gi(fn.call_args, st + k, -1), TY[#i64]) == TY[#f64];
         x' = x + (if is_f then 1 else 0);
         g' = g + (if is_f then 0 else 1);
     };
     (res.g, res.x)
 }
 
-/// Returns `true` iff [ty] is a scalar return type (`TY[#i64]` or `TY[#f64]`).
 local is_scalar_ret_ty(ty: int) -> bool = ty == TY[#i64] || ty == TY[#f64];
 
-/// Infers the uniform scalar return type (`TY[#i64]` or `TY[#f64]`) across all exit blocks of [fn], returning
-/// `-1` when no exit exists or `-2` when exit return types conflict or include `IR[#ret_word]`.
+local op_at(fn: IrFunc, i: int) -> int = gi(fn.ops, i, TC_K[#none]);
+
+/// Infers uniform scalar return type across exits of [fn] (`-1` none, `-2` conflict or `ret_word`).
 local infer_fn_return_type(fn: IrFunc) -> int {
-    none = TC_K[#none];
-    conflict = TC_K[#ret_conflict];
+    (none, conflict) = (TC_K[#none], TC_K[#ret_conflict]);
     loop b {
         initial .seen = none;
         while b < fn.num_blocks && seen != conflict;
         tidx = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
-        op = gi(fn.ops, tidx, none);
+        op = op_at(fn, tidx);
         if op == IR[#ret_word] {
             seen' = conflict;
         } else if op == IR[#ret] {
-            rt = gi(fn.types, tidx, none);
-            vt = gi(fn.types, gi(fn.a0, tidx, none), none);
-            seen' = if !is_scalar_ret_ty(rt) || rt != vt { conflict } else if seen == none || seen == rt {
-                rt
-            } else { conflict };
+            (rt, vt) = (gi(fn.types, tidx, none), gi(fn.types, gi(fn.a0, tidx, none), none));
+            seen' = if !is_scalar_ret_ty(rt) || rt != vt then conflict else if seen == none
+                || seen == rt then rt else conflict;
         } else if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
             tt = gi(fn.types, tidx, none);
-            seen' = if !is_scalar_ret_ty(tt) { conflict } else if seen == none || seen == tt { tt } else {
-                conflict
-            };
+            seen' = if !is_scalar_ret_ty(tt) then conflict else if seen == none
+                || seen == tt then tt else conflict;
         };
     }.seen
 }
 
-/// Returns `true` iff `imm` marks an inline Perceus RC / BigInt RC helper call (`dup`/`drop`/`int_rc_guard`).
 local is_inline_rc_hint(im: int) -> bool = im == BI_RELOC[#ir_rc_dup_inline]
     || im == BI_RELOC[#ir_rc_drop_inline]
     || im == BI_RELOC[#ir_int_rc_guard];
 
-/// Classifies the blocking post-call instruction(s) in `(call_idx + 1 ..< term_idx)` before `IR[#ret]`.
 local classify_post_call_insts(fn: IrFunc, call_idx: int, term_idx: int) -> TailcallReason {
-    none = TC_K[#none];
     res = loop {
         initial k = call_idx + 1;
-        initial .has_rc = false;
-        initial .has_store = false;
+        initial .rc = false;
+        initial .st = false;
         while k < term_idx;
-        kop = gi(fn.ops, k, none);
-        kim = gi(fn.imm, k, 0);
-        if kop == IR[#call] && (kim == BI_RELOC[#ir_rc_drop_inline] || kim == BI_RELOC[#ir_int_rc_guard]) {
-            has_rc' = true;
-        } else if kop == IR[#store_i64] || kop == IR[#store_f64] {
-            has_store' = true;
-        };
-        k' = k + 1;
+        (kop, kim) = (op_at(fn, k), gi(fn.imm, k, 0));
+        is_drop = kim == BI_RELOC[#ir_rc_drop_inline] || kim == BI_RELOC[#ir_int_rc_guard];
+        (rc', st', k') = (
+            rc || kop == IR[#call] && is_drop,
+            st || kop == IR[#store_i64] || kop == IR[#store_f64],
+            k + 1,
+        );
     };
-    if res.has_rc { #skippedPostCallRcDrop } else if res.has_store { #skippedPostCallStore } else {
-        #skippedPostCallInst
+    if res.rc then #skippedPostCallRcDrop else if res.st then #skippedPostCallStore else #skippedPostCallInst
+}
+
+/// Checks whether `call_idx` followed by `jmp(ret_join)` returns `call_idx` via `[block_param, ret(bp)]`.
+local match_jmp_ret_join(fn: IrFunc, call_idx: int, term_idx: int) -> (bool, int) {
+    none = TC_K[#none];
+    if call_idx + 1 != term_idx || op_at(fn, term_idx) != IR[#jmp] || gi(fn.a2, term_idx, 0) != 1 {
+        (false, none)
+    } else {
+        (tgt, ps) = (gi(fn.a0, term_idx, none), gi(fn.a1, term_idx, none));
+        (tbs, tbl) = (gi(fn.block_start, tgt, none), gi(fn.block_len, tgt, 0));
+        ok = tgt > 0
+            && tbl == 2
+            && op_at(fn, tbs) == IR[#block_param]
+            && op_at(fn, tbs + 1) == IR[#ret]
+            && gi(fn.a0, tbs + 1, none) == tbs
+            && gi(fn.phi_dsts, ps, none) == tbs
+            && gi(fn.phi_srcs, ps, none) == call_idx;
+        if ok then (true, gi(fn.types, tbs + 1, none)) else (false, none)
     }
 }
 
@@ -208,17 +169,17 @@ local classify_call_site(
     cs_only: bool,
 ) -> TailcallSite {
     none = TC_K[#none];
-    op = gi(fn.ops, call_idx, none);
-    im = gi(fn.imm, call_idx, 0);
-    term_op = gi(fn.ops, term_idx, none);
+    (op, im, term_op) = (gi(fn.ops, call_idx, none), gi(fn.imm, call_idx, 0), gi(fn.ops, term_idx, none));
     call_ty = gi(fn.types, call_idx, none);
-    ret_ty = gi(fn.types, term_idx, none);
+    (jr_ok, jr_ty) = match_jmp_ret_join(fn, call_idx, term_idx);
+    ret_ty = if term_op == IR[#ret] then gi(fn.types, term_idx, none) else jr_ty;
     (gprs, xmms) = count_call_arg_regs(fn, call_idx);
     is_ind = op == IR[#call_indirect];
     reason: TailcallReason = if cs_only { #skippedCryptosafe } else if op == IR[#call_word] {
         #skippedUnsupportedCallOp
     } else if op == IR[#call] && is_inline_rc_hint(im) || im != 0 { #skippedSpecialCallHint } else if term_op
-        != IR[#ret] { #skippedNotRetTerm } else if gi(fn.a0, term_idx, none) != call_idx {
+        != IR[#ret]
+        && !jr_ok { #skippedNotRetTerm } else if !jr_ok && gi(fn.a0, term_idx, none) != call_idx {
         #skippedResultNotReturned
     } else if call_idx + 1 != term_idx { classify_post_call_insts(fn, call_idx, term_idx) } else if gi(
         uses,
@@ -247,60 +208,56 @@ local classify_call_site(
     )
 }
 
-/// Checks whether [fn] satisfies all IR-level preconditions for x86-64 frameless leaf emission once the
-/// eligible calls in [block_tail_call_idx] are rewritten to sibling tail calls.
-local check_frame_elision_ready(fn: IrFunc, vblk: [int], block_tail_call_idx: [int]) -> bool {
-    none = TC_K[#none];
-    if fn.cryptosafe { false } else {
-        b0_len = gi(fn.block_len, 0, 0);
-        ps = loop k {
-            initial .g = 0;
-            initial .x = 0;
-            while k < b0_len;
-            if gi(fn.ops, k, none) == IR[#param] {
-                is_f = gi(fn.types, k, TY[#i64]) == TY[#f64];
-                x' = x + (if is_f then 1 else 0);
-                g' = g + (if is_f then 0 else 1);
-            };
+/// Checks IR preconditions for x86-64 frameless leaf emission once eligible calls become sibling tail calls.
+local check_frame_elision_ready(
+    fn: IrFunc,
+    vblk: [int],
+    block_tail_call_idx: [int],
+) -> bool = if fn.cryptosafe { false } else {
+    ps = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        while k < gi(fn.block_len, 0, 0);
+        if op_at(fn, k) == IR[#param] {
+            is_f = gi(fn.types, k, TY[#i64]) == TY[#f64];
+            (x', g') = (x + (if is_f then 1 else 0), g + (if is_f then 0 else 1));
         };
-        if ps.g > ABI[#sysv_gpr_arg_max] || ps.x > ABI[#sysv_xmm_arg_max] { false } else {
-            loop i {
-                initial .ready = true;
-                while i < fn.ops.len && ready;
-                op = gi(fn.ops, i, none);
-                im = gi(fn.imm, i, 0);
-                rewritten = gi(block_tail_call_idx, gi(vblk, i, 0), none) == i;
-                inl_dup = op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline];
-                fma_c = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
-                bi_c = im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
-                if ir_is_call(op) && !rewritten && !inl_dup || fma_c || bi_c {
-                    ready' = false;
-                };
-            }.ready
-        }
-    }
-}
+    };
+    ps.g <= ABI[#sysv_gpr_arg_max]
+        && ps.x <= ABI[#sysv_xmm_arg_max]
+        && loop i {
+            initial .ready = true;
+            while i < fn.ops.len && ready;
+            (op, im) = (op_at(fn, i), gi(fn.imm, i, 0));
+            rewr = gi(block_tail_call_idx, gi(vblk, i, 0), TC_K[#none]) == i;
+            inl_d = op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline];
+            fma_c = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+            bi_c = im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+            ready' = !(ir_is_call(op) && !rewr && !inl_d || fma_c || bi_c);
+        }.ready
+};
 
 /// Accumulates one [TailcallSite] verdict into [st].
 local add_site_to_stats(st: TailcallStats, site: TailcallSite) -> TailcallStats {
-    st1 = st with { candidate_calls = st.candidate_calls + 1 };
+    s1 = st with { candidate_calls = st.candidate_calls + 1 };
     match site.reason {
-        #eligibleDirect -> st1 with {
-            eligible_direct = st1.eligible_direct + 1,
-            eligible_total = st1.eligible_total + 1,
+        #eligibleDirect -> s1 with {
+            eligible_direct = s1.eligible_direct + 1,
+            eligible_total = s1.eligible_total + 1,
         },
-        #eligibleIndirect -> st1 with {
-            eligible_indirect = st1.eligible_indirect + 1,
-            eligible_total = st1.eligible_total + 1,
+        #eligibleIndirect -> s1 with {
+            eligible_indirect = s1.eligible_indirect + 1,
+            eligible_total = s1.eligible_total + 1,
         },
-        #skippedPostCallInst -> st1 with { skipped_post_call = st1.skipped_post_call + 1 },
-        #skippedPostCallRcDrop -> st1 with { skipped_post_call = st1.skipped_post_call + 1 },
-        #skippedPostCallStore -> st1 with { skipped_post_call = st1.skipped_post_call + 1 },
-        #skippedResultNotReturned -> st1 with { skipped_result_mismatch = st1.skipped_result_mismatch + 1 },
-        #skippedTooManyGprArgs -> st1 with { skipped_arg_overflow = st1.skipped_arg_overflow + 1 },
-        #skippedTooManyXmmArgs -> st1 with { skipped_arg_overflow = st1.skipped_arg_overflow + 1 },
-        #skippedRetTypeMismatch -> st1 with { skipped_ret_type = st1.skipped_ret_type + 1 },
-        _ -> st1 with { skipped_other = st1.skipped_other + 1 },
+        (#skippedPostCallInst | #skippedPostCallRcDrop | #skippedPostCallStore) -> s1 with {
+            skipped_post_call = s1.skipped_post_call + 1,
+        },
+        #skippedResultNotReturned -> s1 with { skipped_result_mismatch = s1.skipped_result_mismatch + 1 },
+        (#skippedTooManyGprArgs | #skippedTooManyXmmArgs) -> s1 with {
+            skipped_arg_overflow = s1.skipped_arg_overflow + 1,
+        },
+        #skippedRetTypeMismatch -> s1 with { skipped_ret_type = s1.skipped_ret_type + 1 },
+        _ -> s1 with { skipped_other = s1.skipped_other + 1 },
     }
 }
 
@@ -310,22 +267,19 @@ local scan_call_sites(fn: IrFunc, uses: [int], fn_ret_ty: int, cs_only: bool) ->
     [TailcallSite],
     [int],
 ) {
-    none = TC_K[#none];
-    nb = fn.num_blocks;
+    (none, nb) = (TC_K[#none], fn.num_blocks);
     acc = loop b {
         initial .st = empty_stats(true, cs_only);
         initial .sites: [TailcallSite] = [];
         initial .btc = fill_ints(nb, none);
         while b < nb;
-        bs = gi(fn.block_start, b, 0);
-        bl = gi(fn.block_len, b, 0);
-        ti = bs + bl - 1;
-        top = gi(fn.ops, ti, none);
-        st_t = if top == IR[#tail_call] || top == IR[#tail_call_indirect] {
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        (ti, top) = (bs + bl - 1, gi(fn.ops, bs + bl - 1, none));
+        st0 = if top == IR[#tail_call] || top == IR[#tail_call_indirect] {
             st with { existing_tailcalls = st.existing_tailcalls + 1 }
         } else { st };
         sub = loop k {
-            initial .s = st_t;
+            initial .s = st0;
             initial .ss = sites;
             initial .bt = btc;
             while k < bl;
@@ -334,93 +288,94 @@ local scan_call_sites(fn: IrFunc, uses: [int], fn_ret_ty: int, cs_only: bool) ->
                 site = classify_call_site(fn, uses, fn_ret_ty, b, ci, ti, cs_only);
                 s' = add_site_to_stats(s, site);
                 ss*.push(site);
-                if site.eligible {
-                    bt' = si(bt, b, ci);
-                };
+                bt' = if site.eligible then si(bt, b, ci) else bt;
             };
         };
-        st' = sub.s;
-        sites' = sub.ss;
-        btc' = sub.bt;
+        (st', sites', btc') = (sub.s, sub.ss, sub.bt);
     };
     (acc.st, acc.sites, acc.btc)
 }
 
-/// Builds a zeroed [TailcallAnalysis] fail-closed result with [valid_ir] and [cs] flags.
-local empty_analysis(nb: int, valid_ir: bool, cs: bool) -> TailcallAnalysis = TailcallAnalysis(
-    stats: empty_stats(valid_ir, cs),
-    sites: [],
-    block_tail_call_idx: fill_ints(if nb > 0 then nb else 0, TC_K[#none]),
-);
-
-/// Analyzes [fn] for sibling tail-call (`IR[#call]`/`IR[#call_indirect]` + `IR[#ret]`) and frame-elision
-/// eligibility in `O(N)` time, failing closed on `@cryptosafe` or invalid IR.
+/// Analyzes [fn] for sibling tail-call and frame-elision eligibility in `O(N)` time, fail-closed.
 analyze_tailcall_eligibility(fn: IrFunc) -> TailcallAnalysis {
-    valid = match ir_validate(fn) { (#invalidIr | #cryptoViolation) -> false, _ -> true };
-    if !valid { empty_analysis(fn.num_blocks, false, fn.cryptosafe) } else if fn.cryptosafe {
+    empty = TailcallAnalysis(
+        stats: empty_stats(false, fn.cryptosafe),
+        sites: [],
+        block_tail_call_idx: fill_ints(if fn.num_blocks > 0 then fn.num_blocks else 0, TC_K[#none]),
+    );
+    if !(ir_validate(fn) is [int]) { empty } else if fn.cryptosafe {
         (st, sites, btc) = scan_call_sites(fn, [], TC_K[#none], true);
         TailcallAnalysis(stats: st, sites:, block_tail_call_idx: btc)
     } else {
         match ir_build_block_map(fn) {
-            #invalidIr -> empty_analysis(fn.num_blocks, false, false),
+            #invalidIr -> empty,
             vblk -> {
-                (st, sites, btc) = scan_call_sites(fn, count_ssa_uses(fn), infer_fn_return_type(fn), false);
-                fe = check_frame_elision_ready(fn, vblk, btc);
-                TailcallAnalysis(
-                    stats: st with { frame_elision_eligible = fe },
-                    sites:,
-                    block_tail_call_idx: btc,
-                )
+                (us, rt) = (x64_count_val_uses(fn), infer_fn_return_type(fn));
+                (st, sites, btc) = scan_call_sites(fn, us, rt, false);
+                st1 = st with { frame_elision_eligible = check_frame_elision_ready(fn, vblk, btc) };
+                TailcallAnalysis(stats: st1, sites:, block_tail_call_idx: btc)
             },
         }
     }
 }
 
-/// Compacted block-layout and old<->new instruction index map produced in Pass 1 of tail-call rewriting.
-local struct CompactMap { nbs: [int], nbl: [int], o2n: [int], n2o: [int], fused: [int] }
+/// Compacted block-layout, block-map, and old<->new instruction index map for tail-call rewriting.
+local struct CompactMap { nbs: [int], nbl: [int], bmap: [int], o2n: [int], n2o: [int], fused: [int] }
 
-/// Builds compacted block bounds and SSA index map removing `IR[#ret]` in each eligible tail-call block.
+/// Builds compacted block bounds and SSA map removing fused terminators and orphaned `ret_join` blocks.
 local build_compact_map(fn: IrFunc, block_tail_call_idx: [int]) -> CompactMap {
-    none = TC_K[#none];
+    (none, nb) = (TC_K[#none], fn.num_blocks);
+    preds = loop b {
+        initial .p = si(fill_ints(nb, 0), 0, 1);
+        while b < nb;
+        (bs, bl, tc) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), gi(block_tail_call_idx, b, none));
+        if !(tc >= bs && tc + 1 == bs + bl - 1) {
+            (ti, op) = (bs + bl - 1, op_at(fn, bs + bl - 1));
+            t0 = if op == IR[#jmp] then gi(fn.a0, ti, none) else if op == IR[#br_if] then gi(
+                fn.a1,
+                ti,
+                none,
+            ) else none;
+            t1 = if op == IR[#br_if] then gi(fn.a2, ti, none) else none;
+            p1 = if t0 >= 0 && t0 < nb then si(p, t0, gi(p, t0, 0) + 1) else p;
+            p' = if t1 >= 0 && t1 < nb then si(p1, t1, gi(p1, t1, 0) + 1) else p1;
+        };
+    }.p;
     p1 = loop b {
         initial .nbs: [int] = [];
         initial .nbl: [int] = [];
+        initial .bmap = fill_ints(nb, none);
         initial .o2n = fill_ints(fn.ops.len, none);
         initial .n2o: [int] = [];
         initial .fused: [int] = [];
         initial .cur = 0;
-        while b < fn.num_blocks;
-        bs = gi(fn.block_start, b, 0);
-        bl = gi(fn.block_len, b, 0);
-        tc = gi(block_tail_call_idx, b, none);
-        do_fuse = tc >= bs && tc + 1 == bs + bl - 1;
-        out_bl = if do_fuse then bl - 1 else bl;
-        nbs*.push(cur);
-        nbl*.push(out_bl);
-        sub = loop k {
-            initial .m = o2n;
-            initial .idx = n2o;
-            initial .fl = fused;
-            while k < out_bl;
-            oi = bs + k;
-            is_tc = do_fuse && oi == tc;
-            if !is_tc {
-                m' = si(m, oi, cur + k);
+        while b < nb;
+        if gi(preds, b, 0) > 0 {
+            (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            tc = gi(block_tail_call_idx, b, none);
+            do_fuse = tc >= bs && tc + 1 == bs + bl - 1;
+            out_bl = if do_fuse then bl - 1 else bl;
+            bmap' = si(bmap, b, nbs.len);
+            nbs*.push(cur);
+            nbl*.push(out_bl);
+            sub = loop k {
+                initial .m = o2n;
+                initial .idx = n2o;
+                initial .fl = fused;
+                while k < out_bl;
+                (oi, is_tc) = (bs + k, do_fuse && bs + k == tc);
+                m' = if is_tc then m else si(m, oi, cur + k);
+                idx*.push(oi);
+                fl*.push(if is_tc then 1 else 0);
             };
-            idx*.push(oi);
-            fl*.push(if is_tc then 1 else 0);
+            (o2n', n2o', fused', cur') = (sub.m, sub.idx, sub.fl, cur + out_bl);
         };
-        o2n' = sub.m;
-        n2o' = sub.idx;
-        fused' = sub.fl;
-        cur' = cur + out_bl;
     };
-    CompactMap(nbs: p1.nbs, nbl: p1.nbl, o2n: p1.o2n, n2o: p1.n2o, fused: p1.fused)
+    CompactMap(nbs: p1.nbs, nbl: p1.nbl, bmap: p1.bmap, o2n: p1.o2n, n2o: p1.n2o, fused: p1.fused)
 }
 
-/// Rewrites eligible `IR[#call]`/`IR[#call_indirect]` + `IR[#ret]` pairs into `IR[#tail_call]` /
-/// `IR[#tail_call_indirect]`, compacting block ranges, remapping all SSA vreg references, and verifying
-/// output fail-closed via `ir_validate`.
+/// Rewrites eligible sibling tail calls (`call + ret` and `call + jmp(ret_join)`), compacting orphaned join
+/// blocks and verifying fail-closed via `ir_validate`.
 local rewrite_eligible_tailcalls(fn: IrFunc, block_tail_call_idx: [int]) -> IrFunc | #invalidIr {
     none = TC_K[#none];
     cm = build_compact_map(fn, block_tail_call_idx);
@@ -432,28 +387,48 @@ local rewrite_eligible_tailcalls(fn: IrFunc, block_tail_call_idx: [int]) -> IrFu
         initial .a2: [int] = [];
         initial .imm: [int] = [];
         initial .sec: [int] = [];
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
         while ni < cm.n2o.len;
-        oi = gi(cm.n2o, ni, 0);
-        is_tc = gi(cm.fused, ni, 0) != 0;
+        (oi, is_tc) = (gi(cm.n2o, ni, 0), gi(cm.fused, ni, 0) != 0);
         old_op = gi(fn.ops, oi, 0);
-        nop = if is_tc {
-            if old_op == IR[#call_indirect] then IR[#tail_call_indirect] else IR[#tail_call]
-        } else { old_op };
-        v0 = gi(fn.a0, oi, 0);
-        v1 = gi(fn.a1, oi, 0);
-        v2 = gi(fn.a2, oi, 0);
+        nop = if is_tc then if old_op
+            == IR[#call_indirect] then IR[#tail_call_indirect] else IR[#tail_call] else old_op;
+        (v0, v1, v2) = (gi(fn.a0, oi, 0), gi(fn.a1, oi, 0), gi(fn.a2, oi, 0));
+        r0 = if nop == IR[#jmp] then gi(cm.bmap, v0, none) else if ir_uses_a0(nop) then gi(
+            cm.o2n,
+            v0,
+            none,
+        ) else v0;
+        r1 = if nop == IR[#br_if] then gi(cm.bmap, v1, none) else if nop
+            == IR[#jmp] then pd.len else if ir_uses_a1(nop) then gi(cm.o2n, v1, none) else v1;
+        r2 = if nop == IR[#br_if] then gi(cm.bmap, v2, none) else if ir_uses_a2(nop) then gi(
+            cm.o2n,
+            v2,
+            none,
+        ) else v2;
+        if nop == IR[#jmp] && v2 > 0 {
+            ph = loop k {
+                initial .d = pd;
+                initial .s = ps;
+                while k < v2;
+                d*.push(gi(cm.o2n, gi(fn.phi_dsts, v1 + k, none), none));
+                s*.push(gi(cm.o2n, gi(fn.phi_srcs, v1 + k, none), none));
+            };
+            (pd', ps') = (ph.d, ph.s);
+        };
         ops*.push(nop);
         tys*.push(gi(fn.types, oi, 0));
-        a0*.push(if ir_uses_a0(nop) then gi(cm.o2n, v0, none) else v0);
-        a1*.push(if ir_uses_a1(nop) then gi(cm.o2n, v1, none) else v1);
-        a2*.push(if ir_uses_a2(nop) then gi(cm.o2n, v2, none) else v2);
+        a0*.push(r0);
+        a1*.push(r1);
+        a2*.push(r2);
         imm*.push(if is_tc then 0 else gi(fn.imm, oi, 0));
         sec*.push(gi(fn.secret, oi, 0));
     };
-    rewritten = IrFunc(
+    out = IrFunc(
         cryptosafe: fn.cryptosafe,
         host_features: fn.host_features,
-        num_blocks: fn.num_blocks,
+        num_blocks: cm.nbs.len,
         block_start: cm.nbs,
         block_len: cm.nbl,
         ops: p2.ops,
@@ -464,31 +439,56 @@ local rewrite_eligible_tailcalls(fn: IrFunc, block_tail_call_idx: [int]) -> IrFu
         imm: p2.imm,
         secret: p2.sec,
         call_args: for v in fn.call_args { gi(cm.o2n, v, none) },
-        phi_dsts: for v in fn.phi_dsts { gi(cm.o2n, v, none) },
-        phi_srcs: for v in fn.phi_srcs { gi(cm.o2n, v, none) },
+        phi_dsts: p2.pd,
+        phi_srcs: p2.ps,
     );
-    match ir_validate(rewritten) { (#invalidIr | #cryptoViolation) -> #invalidIr, _ -> rewritten }
+    if ir_validate(out) is [int] then out else #invalidIr
 }
+
+/// Tags self-recursive `IR[#tail_call]` sites targeting [self_sym] with `BI_RELOC[#ir_tail_self]`.
+optimize_tailcalls_self_fn(fn: IrFunc, self_sym: int) -> IrFunc = if fn.cryptosafe { fn } else {
+    f1 = optimize_tailcalls(fn);
+    pcnt = loop k {
+        initial .c = 0;
+        while k < gi(f1.block_len, 0, 0) && op_at(f1, k) == IR[#param];
+        c' = c + 1;
+    }.c;
+    res = loop i {
+        initial .im = f1.imm;
+        initial .chg = false;
+        while i < f1.ops.len;
+        cand = op_at(f1, i) == IR[#tail_call]
+            && gi(f1.a0, i, -1) == self_sym
+            && gi(f1.imm, i, 0) == 0
+            && gi(f1.a2, i, -1) == pcnt;
+        st = gi(f1.a1, i, 0);
+        ok = cand
+            && loop k {
+                initial .m = true;
+                while k < pcnt && m;
+                m' = (gi(f1.types, gi(f1.call_args, st + k, -1), -1) == TY[#f64])
+                    == (gi(f1.types, k, -1) == TY[#f64]);
+            }.m;
+        (im', chg') = if ok then (si(im, i, BI_RELOC[#ir_tail_self]), true) else (im, chg);
+    };
+    if !res.chg { f1 } else {
+        out = f1 with { imm = res.im };
+        if ir_validate(out) is [int] then out else f1
+    }
+};
 
 /// Runs sibling tail-call analysis and IR rewriting on [fn], returning `(rewritten_fn, stats)` fail-closed.
 optimize_tailcalls_with_stats(fn: IrFunc) -> (IrFunc, TailcallStats) {
-    if fn.cryptosafe { (fn, analyze_tailcall_eligibility(fn).stats) } else {
-        ana = analyze_tailcall_eligibility(fn);
-        if !ana.stats.valid_ir || ana.stats.eligible_total == 0 { (fn, ana.stats) } else {
-            match rewrite_eligible_tailcalls(fn, ana.block_tail_call_idx) {
-                #invalidIr -> (fn, ana.stats with { rewritten_count = 0 }),
-                out -> (out, ana.stats with { rewritten_count = ana.stats.eligible_total }),
-            }
+    ana = analyze_tailcall_eligibility(fn);
+    if fn.cryptosafe || !ana.stats.valid_ir || ana.stats.eligible_total == 0 { (fn, ana.stats) } else {
+        match rewrite_eligible_tailcalls(fn, ana.block_tail_call_idx) {
+            #invalidIr -> (fn, ana.stats with { rewritten_count = 0 }),
+            out -> (out, ana.stats with { rewritten_count = ana.stats.eligible_total }),
         }
     }
 }
 
-/// Pure Low-ZIR sibling tail-call optimization pass rewriting eligible `IR[#call]`/`IR[#call_indirect]` +
-/// `IR[#ret]` sequences to `IR[#tail_call]` / `IR[#tail_call_indirect]`.
-///
-/// Never modifies `@cryptosafe` functions and fails closed to [fn] unchanged if any check or post-rewrite
-/// `ir_validate` fails.
-optimize_tailcalls(fn: IrFunc) -> IrFunc = if fn.cryptosafe { fn } else {
-    (out, _) = optimize_tailcalls_with_stats(fn);
+optimize_tailcalls(fn: IrFunc) -> IrFunc {
+    (out, _) = if fn.cryptosafe then (fn, empty_stats(true, true)) else optimize_tailcalls_with_stats(fn);
     out
-};
+}

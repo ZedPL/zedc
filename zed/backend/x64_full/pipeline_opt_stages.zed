@@ -1,0 +1,498 @@
+//! Pure x86-64 Low-ZIR & post-schedule optimization stage orchestrator (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Wires `ump_elide`, `fast_rem_bounds`, `stlf`, `x64_switch_opt`,
+//! `tailcall_opt`, `copy_coalesce`, and `loop_idioms` cleanly into `pipeline.zed`, preserving strict
+//! `@cryptosafe` bypass, `ir_validate`, `mop_verify`, and IEEE-754 non-contraction.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import copy_coalesce.{optimize_copy_coalesce_and_remat};
+import fast_rem_bounds.{LemireDivPlan, x64_frb_match_bounds, x64_frb_value_props, x64_lemire_div_plan};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_build_block_map, ir_validate};
+import loop_idioms.{x64_try_loop_idiom_unit};
+import lower.{UnitImage};
+import lower_bigint.{BI_RELOC};
+import pipeline_opt_stages_ext.{x64_post_sched_stlf_unit_impl, x64_ump_try_sink_dup};
+import stlf.{x64_stlf_optimize_ir};
+import tailcall_opt.{optimize_tailcalls};
+import ump_elide.{x64_ump_analyze_ir};
+import x64_switch_opt.{optimize_switch_tree_checked_fn};
+
+local POS_K = { #max_u31 -> 2147483647, #max_splits -> 8 };
+
+local struct IrB { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+local ir_empty() -> IrB = IrB(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []);
+
+local ir_p(a: IrB, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrB, int) = (
+    IrB(
+        ops: a.ops.push(op),
+        tys: a.tys.push(ty),
+        a0: a.a0.push(u0),
+        a1: a.a1.push(u1),
+        a2: a.a2.push(u2),
+        imm: a.imm.push(im),
+        sec: a.sec.push(sc),
+    ),
+    a.ops.len,
+);
+
+local ir_k(a: IrB, im: int) -> (IrB, int) = ir_p(a, IR[#const_i64], TY[#i64], 0, 0, 0, im, 0);
+
+local ir_b(a: IrB, op: int, u0: int, u1: int) -> (IrB, int) = ir_p(a, op, TY[#i64], u0, u1, 0, 0, 0);
+
+local blk_starts(bl: [int]) -> [int] = loop b {
+    initial .out: [int] = [];
+    initial .c = 0;
+    while b < bl.len;
+    out*.push(c);
+    c' = c + gi(bl, b, 0);
+}.out;
+
+local ir_build_fn(fn: IrFunc, bl: [int], a: IrB, ca: [int], pd: [int], ps: [int]) -> IrFunc = IrFunc(
+    cryptosafe: fn.cryptosafe,
+    host_features: fn.host_features,
+    num_blocks: bl.len,
+    block_start: blk_starts(bl),
+    block_len: bl,
+    ops: a.ops,
+    types: a.tys,
+    a0: a.a0,
+    a1: a.a1,
+    a2: a.a2,
+    imm: a.imm,
+    secret: a.sec,
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+// --- 1. Low-ZIR Perceus RC Elision (`ump_elide` Wiring) ---
+
+/// Rebuilds [fn] deleting [del] instructions and inserting sunk `IR_RC_DUP_INLINE` at [snk] blocks.
+local ump_apply_plan(fn: IrFunc, vblk: [int], del: [int], snk: [int]) -> IrFunc {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    rb = loop i {
+        initial .a = ir_empty();
+        initial .bl = fill_ints(nb, 0);
+        initial .o2n = fill_ints(n, -1);
+        initial .eca: [int] = [];
+        initial .pend = snk;
+        while i < n;
+        (b, op) = (gi(vblk, i, 0), gi(fn.ops, i, 0));
+        sd = gi(pend, b, -1);
+        ins = sd >= 0 && op != IR[#block_param];
+        pv = if ins then gi(fn.call_args, gi(fn.a1, sd, 0), 0) else 0;
+        (a1, _) = if ins {
+            ir_p(
+                a,
+                IR[#call],
+                gi(fn.types, sd, TY[#i64]),
+                gi(fn.a0, sd, 0),
+                fn.call_args.len + eca.len,
+                1,
+                BI_RELOC[#ir_rc_dup_inline],
+                0,
+            )
+        } else { (a, -1) };
+        bl1 = if ins then si(bl, b, gi(bl, b, 0) + 1) else bl;
+        eca' = if ins then eca.push(gi(o2n, pv, pv)) else eca;
+        pend' = if ins then si(pend, b, -1) else pend;
+        if gi(del, i, 0) == 0 {
+            (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+            (a2, nid) = ir_p(
+                a1,
+                op,
+                gi(fn.types, i, 0),
+                if ir_uses_a0(op) then gi(o2n, u0, u0) else u0,
+                if ir_uses_a1(op) then gi(o2n, u1, u1) else u1,
+                if ir_uses_a2(op) then gi(o2n, u2, u2) else u2,
+                gi(fn.imm, i, 0),
+                gi(fn.secret, i, 0),
+            );
+            (a', o2n', bl') = (a2, si(o2n, i, nid), si(bl1, b, gi(bl1, b, 0) + 1));
+        } else {
+            (a', bl') = (a1, bl1);
+        };
+    };
+    ca = loop k {
+        initial .c = for v in fn.call_args { gi(rb.o2n, v, -1) };
+        while k < rb.eca.len;
+        c*.push(gi(rb.eca, k, -1));
+    }.c;
+    ir_build_fn(
+        fn,
+        rb.bl,
+        rb.a,
+        ca,
+        for v in fn.phi_dsts { gi(rb.o2n, v, -1) },
+        for v in fn.phi_srcs { gi(rb.o2n, v, -1) },
+    )
+}
+
+/// Fail-closed Low-ZIR Perceus RC elision pass (non-BigInt guards & acyclic dup-sink/drop-cancel).
+x64_ump_elide_ir(fn: IrFunc) -> IrFunc = if fn.cryptosafe || fn.ops.len == 0 { fn } else {
+    match ir_build_block_map(fn) {
+        #invalidIr -> fn,
+        vblk -> {
+            (n, nb, uses) = (fn.ops.len, fn.num_blocks, x64_count_val_uses(fn));
+            (preds, nbi, bv) = x64_ump_analyze_ir(fn);
+            d0 = loop i {
+                initial .del = fill_ints(n, 0);
+                initial .chg = false;
+                while i < n;
+                b = gi(vblk, i, 0);
+                is_g = gi(fn.ops, i, -1) == IR[#call]
+                    && gi(fn.imm, i, 0) == BI_RELOC[#ir_int_rc_guard]
+                    && gi(fn.a2, i, 0) == 1
+                    && gi(uses, i, 1) == 0
+                    && gi(fn.secret, i, 0) == 0;
+                av = if is_g then gi(fn.call_args, gi(fn.a1, i, 0), -1) else -1;
+                if av >= 0 && (gi(nbi, av, 0) != 0 || gi(preds, b, 0) == 1 && gi(bv, b, -1) == av) {
+                    (del', chg') = (si(del, i, 1), true);
+                };
+            };
+            d1 = loop i {
+                initial .del = d0.del;
+                initial .snk = fill_ints(nb, -1);
+                initial .chg = d0.chg;
+                while i < n;
+                if gi(del, i, 0) == 0
+                    && gi(fn.ops, i, -1) == IR[#call]
+                    && gi(fn.imm, i, 0) == BI_RELOC[#ir_rc_dup_inline]
+                    && gi(fn.a2, i, 0) == 1
+                    && gi(uses, i, 1) == 0
+                    && gi(fn.secret, i, 0) == 0 {
+                    av = gi(fn.call_args, gi(fn.a1, i, 0), -1);
+                    (ok, ccls, snks) = x64_ump_try_sink_dup(fn, uses, preds, del, snk, gi(vblk, i, 0), i, av);
+                    if ok {
+                        dd = loop k {
+                            initial .d = si(del, i, 1);
+                            while k < ccls.len;
+                            d' = si(d, gi(ccls, k, 0), 1);
+                        }.d;
+                        ss = loop k {
+                            initial .s = snk;
+                            while k < snks.len;
+                            s' = si(s, gi(snks, k, 0), i);
+                        }.s;
+                        (del', snk', chg') = (dd, ss, true);
+                    };
+                };
+            };
+            if !d1.chg { fn } else {
+                opt = ump_apply_plan(fn, vblk, d1.del, d1.snk);
+                if ir_validate(opt) is [int] then opt else fn
+            }
+        },
+    }
+};
+
+// --- 2. Fast Constant Div/Mod (Lemire + Pow2) & Single-Compare Unsigned Bounds Checks ---
+
+local frb_emit_divmod(o: IrB, op: int, xv: int, p: LemireDivPlan, nonneg: bool) -> (IrB, int) {
+    if p.is_pow2 && nonneg {
+        if op == IR[#mod] {
+            (o1, km) = ir_k(o, p.abs_d - 1);
+            ir_b(o1, IR[#and], xv, km)
+        } else {
+            (o1, ks) = ir_k(o, p.shift);
+            (o2, q0) = ir_b(o1, IR[#shr], xv, ks);
+            if p.is_neg then ir_b(o2, IR[#neg], q0, 0) else (o2, q0)
+        }
+    } else if p.is_pow2 {
+        (o1, k63) = ir_k(o, 63);
+        (o2, sg) = ir_b(o1, IR[#sar], xv, k63);
+        (o3, kb) = ir_k(o2, 64 - p.shift);
+        (o4, bi) = ir_b(o3, IR[#shr], sg, kb);
+        (o5, adj) = ir_b(o4, IR[#add], xv, bi);
+        if op == IR[#mod] {
+            (o6, km) = ir_k(o5, 0 - p.abs_d);
+            (o7, m) = ir_b(o6, IR[#and], adj, km);
+            ir_b(o7, IR[#sub], xv, m)
+        } else {
+            (o6, ks) = ir_k(o5, p.shift);
+            (o7, q0) = ir_b(o6, IR[#sar], adj, ks);
+            if p.is_neg then ir_b(o7, IR[#neg], q0, 0) else (o7, q0)
+        }
+    } else {
+        (o1, km) = ir_k(o, p.mult);
+        (o2, pr) = ir_b(o1, IR[#mul], xv, km);
+        (o3, ks) = ir_k(o2, p.shift);
+        (o4, q0) = ir_b(o3, IR[#shr], pr, ks);
+        if op == IR[#mod] {
+            (o5, kd) = ir_k(o4, p.abs_d);
+            (o6, qd) = ir_b(o5, IR[#mul], q0, kd);
+            ir_b(o6, IR[#sub], xv, qd)
+        } else if p.is_neg { ir_b(o4, IR[#neg], q0, 0) } else { (o4, q0) }
+    }
+}
+
+/// Rewrites one instruction [i] for straight-line fast-rem, unsigned bounds fold, or bool-cmp elision.
+local frb_rewrite_one(fn: IrFunc, bl: [int], nn: [int], u31: [int], co: IrB, cm: [int], i: int) -> (
+    IrB,
+    int,
+    bool,
+) {
+    (op, ty, im, sc) = (gi(fn.ops, i, 0), gi(fn.types, i, 0), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+    (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    r0 = if ir_uses_a0(op) then gi(cm, u0, u0) else u0;
+    r1 = if ir_uses_a1(op) then gi(cm, u1, u1) else u1;
+    r2 = if ir_uses_a2(op) then gi(cm, u2, u2) else u2;
+    if sc == 0 && op == IR[#cmp] && (im == 0 || im == BI_RELOC[#ir_int_checked]) {
+        bv = if gi(fn.ops, u1, -1) == IR[#const_i64] && gi(bl, u0, 0) != 0 then u0 else if gi(fn.ops, u0, -1)
+            == IR[#const_i64]
+            && gi(bl, u1, 0) != 0 then u1 else -1;
+        kv = if bv == u0 then gi(fn.imm, u1, -1) else if bv == u1 then gi(fn.imm, u0, -1) else -1;
+        if bv >= 0 && (u2 == CC[#ne] && kv == 0 || u2 == CC[#e] && kv == 1) {
+            (co, gi(cm, bv, bv), true)
+        } else if bv >= 0 && u2 == CC[#e] && kv == 0 && im != 0 {
+            (o1, id) = ir_p(co, op, ty, r0, r1, u2, 0, 0);
+            (o1, id, true)
+        } else {
+            (o1, id) = ir_p(co, op, ty, r0, r1, r2, im, sc);
+            (o1, id, false)
+        }
+    } else if sc == 0 && op == IR[#and] && im == 0 {
+        (ok1, x1, lo1, h1, cc1) = x64_frb_match_bounds(fn, nn, u0, u1);
+        (ok, xv, lo, hv, cc) = if ok1 then (ok1, x1, lo1, h1, cc1) else x64_frb_match_bounds(fn, nn, u1, u0);
+        if ok && lo == 0 {
+            (o1, id) = ir_p(co, IR[#cmp], TY[#i64], gi(cm, xv, xv), gi(cm, hv, hv), cc, 0, 0);
+            (o1, id, true)
+        } else if ok {
+            (o1, kl) = ir_k(co, lo);
+            (o2, df) = ir_b(o1, IR[#sub], gi(cm, xv, xv), kl);
+            (o3, ks) = ir_k(o2, gi(fn.imm, hv, 0) - lo);
+            (o4, id) = ir_p(o3, IR[#cmp], TY[#i64], df, ks, cc, 0, 0);
+            (o4, id, true)
+        } else {
+            (o1, id) = ir_p(co, op, ty, r0, r1, r2, im, sc);
+            (o1, id, false)
+        }
+    } else if sc == 0
+        && (op == IR[#div] || op == IR[#mod])
+        && im == 0
+        && gi(fn.ops, u1, -1) == IR[#const_i64] {
+        p = x64_lemire_div_plan(gi(fn.imm, u1, 0));
+        if p.valid && p.abs_d == 1 {
+            if op == IR[#div] { (co, r0, true) } else {
+                (o1, id) = ir_k(co, 0);
+                (o1, id, true)
+            }
+        } else if p.valid && (p.is_pow2 || gi(u31, u0, 0) != 0) {
+            (o1, id) = frb_emit_divmod(co, op, r0, p, gi(nn, u0, 0) != 0);
+            (o1, id, true)
+        } else {
+            (o1, id) = ir_p(co, op, ty, r0, r1, r2, im, sc);
+            (o1, id, false)
+        }
+    } else {
+        (o1, id) = ir_p(co, op, ty, r0, r1, r2, im, sc);
+        (o1, id, false)
+    }
+}
+
+/// Straight-line fast-rem (pow2 & u31 Lemire), unsigned bounds fold, and double-bool cmp elimination.
+local frb_straight_ir(fn: IrFunc) -> IrFunc {
+    (bl, nn, u31) = x64_frb_value_props(fn);
+    st = loop b {
+        initial .o = ir_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(fn.ops.len, -1);
+        initial .chg = false;
+        while b < fn.num_blocks;
+        (bs, l, st0) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), o.ops.len);
+        sub = loop k {
+            initial .co = o;
+            initial .cm = o2n;
+            initial .cc = chg;
+            while k < l;
+            i = bs + k;
+            (no, nid, dc) = frb_rewrite_one(fn, bl, nn, u31, co, cm, i);
+            (co', cm', cc') = (no, si(cm, i, nid), cc || dc);
+        };
+        (o', o2n', chg') = (sub.co, sub.cm, sub.cc);
+        nbl*.push(sub.co.ops.len - st0);
+    };
+    if !st.chg { fn } else {
+        opt = ir_build_fn(
+            fn,
+            st.nbl,
+            st.o,
+            for v in fn.call_args { gi(st.o2n, v, -1) },
+            for v in fn.phi_dsts { gi(st.o2n, v, -1) },
+            for v in fn.phi_srcs { gi(st.o2n, v, -1) },
+        );
+        if ir_validate(opt) is [int] then opt else fn
+    }
+}
+
+/// Copies instructions `[lo..hi)` of [fn], remapping branch targets `> tb` by `+3` and SSA refs via [m0].
+local frb_copy_range(fn: IrFunc, o0: IrB, m0: [int], lo: int, hi: int, tb: int) -> (IrB, [int]) {
+    rb = (b: int) -> if b > tb then b + 3 else b;
+    st = loop {
+        initial k = lo;
+        initial .co = o0;
+        initial .cm = m0;
+        while k < hi;
+        op = gi(fn.ops, k, 0);
+        (u0, u1, u2) = (gi(fn.a0, k, 0), gi(fn.a1, k, 0), gi(fn.a2, k, 0));
+        r0 = if op == IR[#jmp] then rb(u0) else if ir_uses_a0(op) then gi(cm, u0, u0) else u0;
+        r1 = if op == IR[#br_if] then rb(u1) else if ir_uses_a1(op) then gi(cm, u1, u1) else u1;
+        r2 = if op == IR[#br_if] then rb(u2) else if ir_uses_a2(op) then gi(cm, u2, u2) else u2;
+        (co', id) = ir_p(co, op, gi(fn.types, k, 0), r0, r1, r2, gi(fn.imm, k, 0), gi(fn.secret, k, 0));
+        cm' = si(cm, k, id);
+        k' = k + 1;
+    };
+    (st.co, st.cm)
+}
+
+/// Emits the guarded Lemire fast/slow diamond (`b_fast`, `b_slow`, `b_join` `block_param`) for [ti].
+local frb_emit_diamond(
+    o0: IrB,
+    fn: IrFunc,
+    ti: int,
+    xv: int,
+    dv: int,
+    tb: int,
+    pd: [int],
+    ps: [int],
+    p: LemireDivPlan,
+) -> (IrB, [int], [int], int, int, int, int) {
+    (b_fast, b_slow, b_join, dop) = (tb + 1, tb + 2, tb + 3, gi(fn.ops, ti, 0));
+    (p1, k63) = ir_k(o0, 63);
+    (p2, sg) = ir_b(p1, IR[#sar], xv, k63);
+    (p3, xr) = ir_b(p2, IR[#xor], xv, sg);
+    (p4, ax) = ir_b(p3, IR[#sub], xr, sg);
+    (p5, kl) = ir_k(p4, POS_K[#max_u31]);
+    (p6, ok) = ir_p(p5, IR[#cmp], TY[#i64], ax, kl, CC[#be], 0, 0);
+    (p7, _) = ir_p(p6, IR[#br_if], TY[#i64], ok, b_fast, b_slow, 0, 0);
+    f_st = p7.ops.len;
+    (f4, qa) = if p.is_pow2 {
+        (fa, ks) = ir_k(p7, p.shift);
+        ir_b(fa, IR[#shr], ax, ks)
+    } else {
+        (fa, km) = ir_k(p7, p.mult);
+        (fb, pr) = ir_b(fa, IR[#mul], ax, km);
+        (fc, ks) = ir_k(fb, p.shift);
+        ir_b(fc, IR[#shr], pr, ks)
+    };
+    (f5, qx) = ir_b(f4, IR[#xor], qa, sg);
+    (f6, q0) = ir_b(f5, IR[#sub], qx, sg);
+    (f9, fres) = if dop == IR[#mod] {
+        (fa, kd) = ir_k(f6, p.abs_d);
+        (fb, qd) = ir_b(fa, IR[#mul], q0, kd);
+        ir_b(fb, IR[#sub], xv, qd)
+    } else if p.is_neg { ir_b(f6, IR[#neg], q0, 0) } else { (f6, q0) };
+    (f10, _) = ir_p(f9, IR[#jmp], TY[#i64], b_join, pd.len, 1, 0, 0);
+    s_st = f10.ops.len;
+    (s1, sres) = ir_p(f10, dop, TY[#i64], xv, dv, 0, gi(fn.imm, ti, 0), 0);
+    (s2, _) = ir_p(s1, IR[#jmp], TY[#i64], b_join, pd.len + 1, 1, 0, 0);
+    j_st = s2.ops.len;
+    (j0, bp) = ir_p(s2, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+    (j0, pd.push(bp).push(bp), ps.push(fres).push(sres), f_st, s_st, j_st, bp)
+}
+
+/// Splits one constant `div`/`mod` at [ti] in block [tb] into an RPO-ordered 4-block Lemire fast/slow
+/// diamond.
+local frb_split_one_lemire(fn: IrFunc, tb: int, ti: int, p: LemireDivPlan) -> (IrFunc, int) {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    st = loop b {
+        initial .o = ir_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(n, -1);
+        initial .pd = fn.phi_dsts;
+        initial .ps = fn.phi_srcs;
+        initial .next_i = n;
+        while b < nb;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if b != tb {
+            st0 = o.ops.len;
+            (o1, m1) = frb_copy_range(fn, o, o2n, bs, bs + bl, tb);
+            (o', o2n') = (o1, m1);
+            nbl*.push(o1.ops.len - st0);
+        } else {
+            pre_st = o.ops.len;
+            (po, pm) = frb_copy_range(fn, o, o2n, bs, ti, tb);
+            (xv, dv) = (gi(pm, gi(fn.a0, ti, 0), 0), gi(pm, gi(fn.a1, ti, 0), 0));
+            (j0, pd1, ps1, f_st, s_st, j_st, bp) = frb_emit_diamond(po, fn, ti, xv, dv, tb, pd, ps, p);
+            (so, sm) = frb_copy_range(fn, j0, si(pm, ti, bp), ti + 1, bs + bl, tb);
+            (o', o2n', pd', ps', next_i') = (so, sm, pd1, ps1, bp + 1);
+            nbl' = nbl.push(f_st - pre_st).push(s_st - f_st).push(j_st - s_st).push(so.ops.len - j_st);
+        };
+    };
+    pd0 = for k in 0..<st.pd.len {
+        if k < fn.phi_dsts.len then gi(st.o2n, gi(st.pd, k, -1), -1) else gi(st.pd, k, -1)
+    };
+    ps0 = for k in 0..<st.ps.len {
+        if k < fn.phi_srcs.len then gi(st.o2n, gi(st.ps, k, -1), -1) else gi(st.ps, k, -1)
+    };
+    opt = ir_build_fn(fn, st.nbl, st.o, for v in fn.call_args { gi(st.o2n, v, -1) }, pd0, ps0);
+    if ir_validate(opt) is [int] then (opt, st.next_i) else (fn, fn.ops.len)
+}
+
+/// Runs straight-line + guarded Lemire constant `div`/`mod`, single-compare bounds checks, and bool-cmp fold.
+x64_fast_rem_bounds_opt_ir(fn: IrFunc) -> IrFunc = if fn.cryptosafe || fn.ops.len == 0 { fn } else {
+    f1 = frb_straight_ir(fn);
+    loop {
+        initial .cur = f1;
+        initial .scan = 0;
+        initial .sp = 0;
+        while sp < POS_K[#max_splits] && scan < cur.ops.len;
+        found = loop {
+            initial k = scan;
+            initial .hit = -1;
+            while k < cur.ops.len && hit < 0;
+            op = gi(cur.ops, k, -1);
+            im = gi(cur.imm, k, 0);
+            u1 = gi(cur.a1, k, -1);
+            p = if gi(cur.ops, u1, -1) == IR[#const_i64] then x64_lemire_div_plan(
+                gi(cur.imm, u1, 0),
+            ) else x64_lemire_div_plan(0);
+            ok = (op == IR[#div] || op == IR[#mod])
+                && (im == 0 || im == BI_RELOC[#ir_int_checked])
+                && gi(cur.secret, k, 0) == 0
+                && p.valid
+                && p.abs_d >= 2;
+            hit' = if ok then k else -1;
+            k' = k + 1;
+        }.hit;
+        if found < 0 {
+            scan' = cur.ops.len;
+        } else {
+            match ir_build_block_map(cur) {
+                #invalidIr -> {
+                    scan' = cur.ops.len;
+                },
+                vblk -> {
+                    p = x64_lemire_div_plan(gi(cur.imm, gi(cur.a1, found, 0), 0));
+                    (nxt, nsc) = frb_split_one_lemire(cur, gi(vblk, found, 0), found, p);
+                    (cur', scan', sp') = (nxt, nsc, sp + 1);
+                },
+            };
+        };
+    }.cur
+};
+
+// --- 3. Top-Level Pipeline Stage Orchestrators ---
+
+/// Post-schedule machine-level STLF & redundant `[rbp + off]`/memory reload elimination pass.
+x64_post_sched_stlf_unit(unit: UnitImage) -> UnitImage = x64_post_sched_stlf_unit_impl(unit);
+
+/// Runs fail-closed non-`@cryptosafe` x86-64 Low-ZIR optimization pipeline before register allocation.
+x64_opt_scalar_ir(fn: IrFunc) -> IrFunc = if fn.cryptosafe { fn } else {
+    f1 = x64_ump_elide_ir(fn);
+    f2 = x64_fast_rem_bounds_opt_ir(f1);
+    f3 = x64_stlf_optimize_ir(f2);
+    (f4, _) = optimize_switch_tree_checked_fn(f3);
+    optimize_tailcalls(optimize_copy_coalesce_and_remat(optimize_tailcalls(f4)))
+};
+
+/// Dispatches canonical non-`@cryptosafe` raw-pointer loop idioms to `mop_verify`-clean native code.
+x64_try_idiom_fast_unit(fn: IrFunc) -> UnitImage | #none = if fn.cryptosafe { #none } else {
+    x64_try_loop_idiom_unit(fn)
+};

@@ -1,0 +1,495 @@
+//! Unit & end-to-end `mop_verify` test suite for the wired `x64_full` optimization pipeline.
+//!
+//! Pure module (`PortCaps = []`). Covers Lemire constant `div`/`mod` exactness & single-compare unsigned
+//! bounds (`fast_rem_bounds`), pre-RA + post-schedule STLF forwarding and aliasing negative controls (`stlf`,
+//! `pipeline_opt_stages_ext`), checked binary-search switch dispatch (`x64_switch_opt`), sibling & self
+//! tail-call optimization (`tailcall_opt`), canonical loop idioms (`loop_idioms`), Perceus RC elision
+//! (`ump_elide`), strict `@cryptosafe` bypass, and `mop_verify` certification (`pipeline`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import decode.{decode_stream};
+import encode.{encode_inst_into};
+import fast_rem_bounds.{
+    x64_emit_signed_bounds_guard_8,
+    x64_eval_lemire_div,
+    x64_eval_lemire_mod,
+    x64_lemire_div_plan,
+};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import lower.{UnitImage};
+import lower_bigint.{BI_RELOC};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import pipeline_opt_stages.{
+    x64_fast_rem_bounds_opt_ir,
+    x64_opt_scalar_ir,
+    x64_post_sched_stlf_unit,
+    x64_try_idiom_fast_unit,
+    x64_ump_elide_ir,
+};
+import stlf.{x64_stlf_optimize_ir};
+import tailcall_opt.{optimize_tailcalls_self_fn, optimize_tailcalls_with_stats};
+import x64_abi_consts.{ABI};
+import x64_switch_opt.{optimize_switch_tree_checked_fn};
+
+local mk_ir(
+    cs: bool,
+    hf: int,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    ca: [int],
+    pd: [int],
+    ps: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: hf,
+    num_blocks: bl.len,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types: fill_ints(ops.len, TY[#i64]),
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+local mk_b1(ops: [int], a0: [int], a1: [int], a2: [int], imm: [int]) -> IrFunc {
+    mk_ir(false, TIER_BASELINE_MASK, [0], [ops.len], ops, a0, a1, a2, imm, [], [], [])
+}
+
+local count_ir_op(fn: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    if gi(fn.ops, i, -1) == target {
+        c' = c + 1;
+    };
+}.c;
+
+local count_x64_op(code: [int], target: int) -> int = match decode_stream(code) {
+    #decodeError -> -1,
+    ins -> loop i {
+        initial .c = 0;
+        while i < ins.len;
+        if ins[i].op == target {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+local enc_seq(b0: [int], xs: [X64Inst]) -> [int] = loop i {
+    initial .b = b0;
+    while i < xs.len;
+    b' = encode_inst_into(b, xs[i]) else #invalidInst -> @sentinel b;
+}.b;
+
+local enc_unit(insts: [X64Inst], cs: bool) -> UnitImage {
+    b0 = enc_seq(
+        [],
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            inst_ri(OP[#sub_ri], REG[#rsp], 16),
+        ],
+    );
+    b1 = enc_seq(b0, insts);
+    code = enc_seq(
+        b1,
+        [
+            inst_ri(OP[#add_ri], REG[#rsp], 16),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    UnitImage(
+        code:,
+        reloc_offs: [],
+        reloc_kinds: [],
+        reloc_syms: [],
+        reloc_addends: [],
+        callee_count: 0,
+        spill_slots: 2,
+        sub_rsp: 16,
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+    )
+}
+
+local verify_cert(fn: IrFunc, sec_g: int) -> CertifiedUnit | #fail = match compile_and_verify_fn(
+    fn,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    sec_g,
+    0,
+) {
+    (c is CertifiedUnit) -> c,
+    _ -> #fail,
+};
+
+local verify_compile(fn: IrFunc) -> bool = verify_cert(fn, 0) is CertifiedUnit;
+
+// --- 1. Lemire Fast Constant Div/Mod Exactness & Single-Compare Unsigned Bounds ---
+
+local check_lemire_pair(x: int, d: int) -> bool {
+    p = x64_lemire_div_plan(d);
+    (ax, ad) = (if x < 0 then 0 - x else x, if d < 0 then 0 - d else d);
+    qt = if x < 0 != d < 0 then 0 - ax div ad else ax div ad;
+    rt = x - qt * d;
+    p.valid && x64_eval_lemire_div(x, p) == qt && x64_eval_lemire_mod(x, p) == rt
+}
+
+local test_lemire_div_mod_exactness() -> bool {
+    ds = [1, 2, 3, 5, 7, 8, 9, 10, 12, 16, 17, 100, 65537, 2147483647];
+    xs = [0, 1, 2, 7, 15, 100, 65536, 2147483646, 2147483647, 2147483648, 9223372036854775807];
+    i64_min = -9223372036854775807 - 1;
+    bad_ok = !x64_lemire_div_plan(0).valid
+        && !x64_lemire_div_plan(-1).valid
+        && !x64_lemire_div_plan(4611686018427387905).valid;
+    exact_ok = loop i {
+        initial .ok = bad_ok;
+        while i < ds.len && ok;
+        d = gi(ds, i, 1);
+        ok' = check_lemire_pair(i64_min, d)
+            && (d == 1 || check_lemire_pair(i64_min, 0 - d))
+            && loop j {
+                initial .g = true;
+                while j < xs.len && g;
+                x = gi(xs, j, 0);
+                p_ok = check_lemire_pair(x, d) && check_lemire_pair(0 - x, d);
+                n_ok = d == 1 || check_lemire_pair(x, 0 - d) && check_lemire_pair(0 - x, 0 - d);
+                g' = p_ok && n_ok;
+            }.g;
+    }.ok;
+    (p, k, a, m, d, ad, r) = (IR[#param], IR[#const_i64], IR[#and], IR[#mod], IR[#div], IR[#add], IR[#ret]);
+    u31_fn = mk_b1(
+        [p, k, a, k, m, k, d, ad, r],
+        [0, 0, 0, 0, 2, 0, 2, 4, 7],
+        [0, 0, 1, 0, 3, 0, 5, 6, 0],
+        fill_ints(9, 0),
+        [0, 65535, 0, 10, 0, 8, 0, 0, 0],
+    ) with {
+        host_features = TIER_V3_PLUS_MASK,
+    };
+    u31_opt = x64_fast_rem_bounds_opt_ir(u31_fn);
+    u31_ok = count_ir_op(u31_opt, m) == 0
+        && count_ir_op(u31_opt, d) == 0
+        && match verify_cert(u31_fn, 0) { (c is CertifiedUnit) -> c.report.idiv_count == 0, #fail -> false };
+    g_fn = mk_b1([p, k, d, r], [0, 0, 0, 2], [0, 0, 1, 0], [0, 0, 0, 0], [0, 10, 0, 0]);
+    g_opt = x64_fast_rem_bounds_opt_ir(g_fn);
+    exact_ok && u31_ok && g_opt.num_blocks == 4 && ir_validate(g_opt) is [int] && verify_compile(g_fn)
+}
+
+local test_unsigned_bounds_fold() -> bool {
+    ops = [IR[#param], IR[#const_i64], IR[#const_i64], IR[#cmp], IR[#cmp], IR[#and], IR[#ret]];
+    fn0 = mk_b1(
+        ops,
+        [0, 0, 0, 0, 0, 3, 5],
+        [0, 0, 0, 1, 2, 4, 0],
+        [0, 0, 0, CC[#ge], CC[#l], 0, 0],
+        [0, 0, 64, 0, 0, 0, 0],
+    );
+    fn1 = mk_b1(
+        ops,
+        [0, 0, 0, 0, 0, 3, 5],
+        [0, 0, 0, 1, 2, 4, 0],
+        [0, 0, 0, CC[#ge], CC[#le], 0, 0],
+        [0, 10, 50, 0, 0, 0, 0],
+    );
+    g_ok = match x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], true) {
+        (b is [int]) -> b.len > 0 && decode_stream(b) is [X64Inst],
+        _ -> false,
+    };
+    g_neg = x64_emit_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], false) is #unprovenNonNeg;
+    count_ir_op(x64_fast_rem_bounds_opt_ir(fn0), IR[#and]) == 0
+        && count_ir_op(x64_fast_rem_bounds_opt_ir(fn1), IR[#and]) == 0
+        && verify_compile(fn0)
+        && verify_compile(fn1)
+        && g_ok
+        && g_neg
+}
+
+// --- 2. Pre-RA & Post-Schedule STLF Forwarding + Aliasing Negative Controls ---
+
+local test_stlf_ir() -> bool {
+    (p, st, ld, r) = (IR[#param], IR[#store_i64], IR[#load_i64], IR[#ret]);
+    ir_pos = mk_b1([p, p, st, ld, r], [0, 0, 0, 0, 3], [0, 0, 1, 0, 0], [0, 0, 0, 0, 0], [0, 1, 16, 16, 0]);
+    ir_neg = mk_b1(
+        [p, p, p, st, st, ld, r],
+        [0, 0, 0, 0, 1, 0, 5],
+        [0, 0, 0, 2, 2, 0, 0],
+        fill_ints(7, 0),
+        [0, 1, 2, 16, 16, 16, 0],
+    );
+    count_ir_op(x64_stlf_optimize_ir(ir_pos), ld) == 0
+        && count_ir_op(x64_stlf_optimize_ir(ir_neg), ld) == 1
+        && verify_compile(ir_pos)
+        && verify_compile(ir_neg)
+}
+
+local test_stlf_mach() -> bool {
+    st_rbp = inst_mem(OP[#store_mem], REG[#rbp], REG[#rax], -8);
+    u_fwd = enc_unit([st_rbp, inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8)], false);
+    u_del = enc_unit([st_rbp, inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -8)], false);
+    u_ali = enc_unit(
+        [
+            inst_mem(OP[#store_mem], REG[#rdi], REG[#rax], 0),
+            inst_mem(OP[#store_mem], REG[#rsi], REG[#rbx], 0),
+            inst_mem(OP[#load_mem], REG[#rcx], REG[#rdi], 0),
+        ],
+        false,
+    );
+    u_esc = enc_unit(
+        [
+            inst_mem(OP[#lea_mem], REG[#rdx], REG[#rbp], -8),
+            st_rbp,
+            inst_mem(OP[#store_mem], REG[#rdx], REG[#rbx], 0),
+            inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8),
+        ],
+        false,
+    );
+    o_fwd = x64_post_sched_stlf_unit(u_fwd);
+    o_del = x64_post_sched_stlf_unit(u_del);
+    v_fwd = verify_machine_code(o_fwd.code, [], TIER_BASELINE_MASK, false, 0, 0) is VerifyReport;
+    v_del = verify_machine_code(o_del.code, [], TIER_BASELINE_MASK, false, 0, 0) is VerifyReport;
+    count_x64_op(o_fwd.code, OP[#load_mem]) == 0
+        && count_x64_op(o_fwd.code, OP[#mov_rr]) == 2
+        && count_x64_op(o_del.code, OP[#load_mem]) == 0
+        && o_del.code.len < u_del.code.len
+        && count_x64_op(x64_post_sched_stlf_unit(u_ali).code, OP[#load_mem]) == 1
+        && count_x64_op(x64_post_sched_stlf_unit(u_esc).code, OP[#load_mem]) == 1
+        && v_fwd
+        && v_del
+}
+
+// --- 3. Checked Switch Dispatch (`x64_switch_opt`) & Tail-Call Optimization (`tailcall_opt`) ---
+
+local mk_switch_chain(cs: bool, ncases: int) -> IrFunc {
+    ck = BI_RELOC[#ir_int_checked];
+    c1 = loop k {
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        initial .ops = [IR[#param]];
+        initial .a0 = [0];
+        initial .a1 = [0];
+        initial .a2 = [0];
+        initial .imm = [0];
+        while k < ncases;
+        st = if k == 0 then 0 else ops.len;
+        ki = ops.len;
+        bs*.push(st);
+        bl*.push(if k == 0 then 4 else 3);
+        fb = if k + 1 < ncases then k + 1 else ncases * 2;
+        ops' = ops.push(IR[#const_i64]).push(IR[#cmp]).push(IR[#br_if]);
+        a0' = a0.push(0).push(0).push(ki + 1);
+        a1' = a1.push(0).push(ki).push(ncases + k);
+        a2' = a2.push(0).push(CC[#e]).push(fb);
+        imm' = imm.push((k + 1) * 10).push(ck).push(0);
+    };
+    c2 = loop k {
+        initial .bs = c1.bs;
+        initial .bl = c1.bl;
+        initial .ops = c1.ops;
+        initial .a0 = c1.a0;
+        initial .a1 = c1.a1;
+        initial .a2 = c1.a2;
+        initial .imm = c1.imm;
+        while k <= ncases;
+        st = ops.len;
+        bs*.push(st);
+        bl*.push(2);
+        ops' = ops.push(IR[#const_i64]).push(IR[#ret]);
+        a0' = a0.push(0).push(st);
+        a1' = a1.push(0).push(0);
+        a2' = a2.push(0).push(0);
+        imm' = imm.push(k + 1).push(0);
+    };
+    mk_ir(cs, TIER_BASELINE_MASK, c2.bs, c2.bl, c2.ops, c2.a0, c2.a1, c2.a2, c2.imm, [], [], [])
+}
+
+local test_switch_and_tco() -> bool {
+    sw = mk_switch_chain(false, 5);
+    (sw_o, sw_st) = optimize_switch_tree_checked_fn(sw);
+    has_split = loop i {
+        initial .f = false;
+        while i < sw_o.ops.len && !f;
+        f' = gi(sw_o.ops, i, -1) == IR[#cmp] && gi(sw_o.a2, i, -1) == CC[#l];
+    }.f;
+    tc_join = mk_ir(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 3],
+        [3, 2],
+        [IR[#param], IR[#call], IR[#jmp], IR[#block_param], IR[#ret]],
+        [0, 7, 1, 0, 3],
+        [0, 0, 0, 0, 0],
+        [0, 1, 1, 0, 0],
+        [0, 0, 0, 0, 0],
+        [0],
+        [3],
+        [1],
+    );
+    (tc_o, tc_st) = optimize_tailcalls_with_stats(tc_join);
+    tc_self = optimize_tailcalls_self_fn(tc_join, 7);
+    self_ok = count_ir_op(tc_self, IR[#tail_call]) == 1 && gi(tc_self.imm, 1, 0) == BI_RELOC[#ir_tail_self];
+    tc_neg = mk_b1(
+        [IR[#param], IR[#param], IR[#call], IR[#store_i64], IR[#ret]],
+        [0, 0, 7, 0, 2],
+        [0, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0],
+        [0, 1, 0, 0, 0],
+    ) with {
+        call_args = [1],
+    };
+    (_, neg_st) = optimize_tailcalls_with_stats(tc_neg);
+    sw_st.chains_rewritten == 1
+        && sw_st.cases_dispatched == 5
+        && has_split
+        && verify_compile(sw)
+        && tc_st.rewritten_count == 1
+        && tc_o.num_blocks == 1
+        && count_ir_op(tc_o, IR[#tail_call]) == 1
+        && self_ok
+        && neg_st.rewritten_count == 0
+        && neg_st.skipped_post_call == 1
+        && verify_compile(tc_join)
+        && verify_compile(tc_self)
+}
+
+// --- 4. Loop Idioms (`loop_idioms`), Perceus RC Elision (`ump_elide`), & `@cryptosafe` ---
+
+local mk_fill_loop(cs: bool, stride: int) -> IrFunc {
+    (p, k, j, bp, c) = (IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param], IR[#cmp]);
+    (br, st, ad, r) = (IR[#br_if], IR[#store_i64], IR[#add], IR[#ret]);
+    mk_ir(
+        cs,
+        TIER_V3_PLUS_MASK,
+        [0, 4, 8, 15],
+        [4, 4, 7, 2],
+        [p, p, k, j, bp, bp, c, br, k, st, k, ad, k, ad, j, k, r],
+        [0, 0, 0, 1, 0, 0, 5, 6, 0, 4, 0, 4, 0, 5, 1, 0, 15],
+        [0, 0, 0, 0, 0, 0, 1, 2, 0, 8, 0, 10, 0, 12, 2, 0, 0],
+        [0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 0, 0, 0, 0, 2, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, stride, 0, 1, 0, 0, 0, 0],
+        [],
+        [4, 5, 4, 5],
+        [0, 2, 11, 13],
+    )
+}
+
+local test_loop_idioms_and_ump() -> bool {
+    fill_ok = match x64_try_idiom_fast_unit(mk_fill_loop(false, 8)) {
+        (u is UnitImage) -> u.sub_rsp == 0
+            && verify_machine_code(u.code, u.reloc_offs, u.host_features, false, 0, 0) is VerifyReport,
+        #none -> false,
+    };
+    (p, k, cl, ld, st, r) = (IR[#param], IR[#const_i64], IR[#call], IR[#load_i64], IR[#store_i64], IR[#ret]);
+    (ig, dup, drp) = (BI_RELOC[#ir_int_rc_guard], BI_RELOC[#ir_rc_dup_inline], BI_RELOC[#ir_rc_drop_inline]);
+    ump_fn = mk_b1(
+        [p, k, cl, cl, ld, cl, r],
+        [0, 0, 10, 11, 0, 12, 4],
+        [0, 0, 0, 1, 0, 2, 0],
+        [0, 0, 1, 1, 0, 1, 0],
+        [0, 42, ig, dup, 0, drp, 0],
+    ) with {
+        call_args = [1, 0, 0],
+    };
+    ump_o = x64_ump_elide_ir(ump_fn);
+    ump_neg = mk_b1(
+        [p, p, cl, st, cl, r],
+        [0, 0, 11, 0, 12, 0],
+        [0, 0, 0, 1, 1, 0],
+        [0, 0, 1, 0, 1, 0],
+        [0, 1, dup, 0, drp, 0],
+    ) with {
+        call_args = [0, 0],
+    };
+    fill_ok
+        && x64_try_idiom_fast_unit(mk_fill_loop(false, 16)) is #none
+        && count_ir_op(ump_o, cl) == 0
+        && ir_validate(ump_o) is [int]
+        && verify_compile(ump_fn)
+        && count_ir_op(x64_ump_elide_ir(ump_neg), cl) == 2
+}
+
+local test_cryptosafe_bypass_and_verify() -> bool {
+    (p, st, ld, k, c, r) = (IR[#param], IR[#store_i64], IR[#load_i64], IR[#const_i64], IR[#cmp], IR[#ret]);
+    ct_ir = mk_b1(
+        [p, p, st, ld, k, c, r],
+        [0, 0, 0, 0, 0, 3, 5],
+        [0, 0, 1, 0, 0, 4, 0],
+        [0, 0, 0, 0, 0, CC[#ne], 0],
+        [0, 1, 16, 16, 0, 0, 0],
+    ) with {
+        cryptosafe = true,
+        host_features = TIER_V3_PLUS_MASK,
+    };
+    (_, sw_st) = optimize_switch_tree_checked_fn(mk_switch_chain(true, 5));
+    tc_ct = mk_b1([p, IR[#call], r], [0, 7, 1], [0, 0, 0], [0, 1, 0], [0, 0, 0]) with {
+        cryptosafe = true,
+        call_args = [0],
+    };
+    (_, tc_st) = optimize_tailcalls_with_stats(tc_ct);
+    ct_u = enc_unit(
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rax], -8),
+            inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8),
+        ],
+        true,
+    );
+    ct_u_o = x64_post_sched_stlf_unit(ct_u);
+    ct_sel = mk_b1(
+        [p, p, p, IR[#select], IR[#wipe], r],
+        [0, 0, 0, 0, 0, 3],
+        [0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 2, 0, 0],
+        [0, 1, 2, 0, 0, 0],
+    ) with {
+        cryptosafe = true,
+        host_features = TIER_V3_PLUS_MASK,
+        secret = [1, 1, 1, 1, 0, 1],
+    };
+    ct_cert = match verify_cert(ct_sel, ABI[#ct_secret_3arg_mask]) {
+        (c is CertifiedUnit) -> c.report.cmov_count == 1
+            && c.report.branch_count == 0
+            && c.report.idiv_count == 0
+            && c.report.wipe_count >= 1,
+        #fail -> false,
+    };
+    x64_opt_scalar_ir(ct_ir).ops.len == ct_ir.ops.len
+        && x64_ump_elide_ir(ct_ir).ops.len == ct_ir.ops.len
+        && x64_fast_rem_bounds_opt_ir(ct_ir).ops.len == ct_ir.ops.len
+        && x64_stlf_optimize_ir(ct_ir).ops.len == ct_ir.ops.len
+        && sw_st.fns_skipped_cryptosafe == 1
+        && tc_st.cryptosafe_skipped
+        && tc_st.rewritten_count == 0
+        && x64_try_idiom_fast_unit(mk_fill_loop(true, 8)) is #none
+        && ct_u_o.code.len == ct_u.code.len
+        && count_x64_op(ct_u_o.code, OP[#load_mem]) == 1
+        && ct_cert
+}
+
+/// Runs all pipeline optimization tests; returns `0` iff every check passes (else failing bitmask).
+main() -> int {
+    (if test_lemire_div_mod_exactness() then 0 else 1)
+        + (if test_unsigned_bounds_fold() then 0 else 2)
+        + (if test_stlf_ir() then 0 else 4)
+        + (if test_stlf_mach() then 0 else 8)
+        + (if test_switch_and_tco() then 0 else 16)
+        + (if test_loop_idioms_and_ump() then 0 else 32)
+        + (if test_cryptosafe_bypass_and_verify() then 0 else 64)
+}

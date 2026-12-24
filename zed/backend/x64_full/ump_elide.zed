@@ -1,17 +1,8 @@
-//! Static Perceus partial-evaluation lowering (`UMP-1B`) for `zed/backend/x64_full/` (`PortCaps = []`).
-//!
-//! Mirrors `design/05-compilation-and-runtime/10-unified-memory-plan.md` §4.3. Given certified
-//! [UmpNodeElision] / [UmpRegionElision] flags (strictly gated by `!in_crypto` for `@cryptosafe` isolation),
-//! lowers Perceus operations to x86-64 machine code:
-//! - `Unique` drop -> direct `call zed_rt_drop_unique` (`0` `rc` load, `0` `cmp`, `0` branch).
-//! - `KnownShared` drop -> bare non-branching `sub qword [ptr + 0], 1` (`0` `rc == 0` branch, `0` free).
-//! - `elide_cow_check` -> skips `cmp qword [ptr + 0], 1` + CoW slow branch into in-place mutation.
-//! - `unconditional_reuse` -> direct in-place reuse (`mov dst, src` or 0 bytes if `dst == src`).
-//! - `unconditional_dismantle` -> bare `mov dst, [agg + field_off]` (`0` `rc == 1` check, `0` `inc_rc`).
-//! - Optional `ZED_RT_ASSERT_UNIQUE` debug-poison hook (`call zed_rt_assert_unique`).
+//! Static Perceus partial-evaluation lowering (`UMP-1B`) and Low-ZIR RC elision (`PortCaps = []`).
 
-import bytes_util.{patch_i32};
+import bytes_util.{fill_ints, gi, patch_i32, si};
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc};
 import par_copy.{emit1};
 import x64_abi_consts.{ABI};
 import x64_enc_consts.{MODRM, OPC, REGBITS, REX, SIB, WIDTH};
@@ -37,7 +28,6 @@ UMP_K = {
     #drop_shared -> 2,
 };
 
-/// Bijective map from UMP runtime relocation sentinel IDs (`-20..=-25`) to C ABI symbol names.
 local UMP_SYM_NAME = {
     -20 <-> "zed_rt_drop_unique",
     -21 <-> "zed_rt_drop_dynamic",
@@ -47,21 +37,14 @@ local UMP_SYM_NAME = {
     -25 <-> "zed_rt_assert_unique",
 };
 
-/// Negative relocation sentinel ID for `zed_rt_drop_unique`.
 RELOC_SYM_DROP_UNIQUE = UMP_K[#sym_drop_unique];
 
-/// UMP drop-site tag requiring a dynamic runtime RC decrement/check.
 UMP_DROP_DYNAMIC = UMP_K[#drop_dynamic];
 
-/// UMP drop-site tag certified statically unique (`RC == 1`, elides RC check).
 UMP_DROP_UNIQUE = UMP_K[#drop_unique];
 
-/// UMP drop-site tag certified statically shared (`RC > 1`, decrements without freeing).
 UMP_DROP_SHARED = UMP_K[#drop_shared];
 
-// --- 2. Certified Plan & Lowering Output Structures ---
-
-/// Per-node certified Perceus elision flags mirroring `zed_zir::NodeElisionPlan`.
 struct UmpNodeElision {
     elide_cow_check: bool,
     unconditional_reuse: bool,
@@ -72,7 +55,6 @@ struct UmpNodeElision {
     shared_post_drop_mask: int,
 }
 
-/// Per-region certified entry/exit `Drop` elision bitmasks mirroring `zed_zir::RegionElisionPlan`.
 struct UmpRegionElision {
     unique_entry_drop_mask: int,
     shared_entry_drop_mask: int,
@@ -80,7 +62,6 @@ struct UmpRegionElision {
     shared_exit_drop_mask: int,
 }
 
-/// Emitted x86-64 machine-code buffer, relocations, and static elision telemetry.
 struct UmpEmitOut {
     buf: [int],
     rel_offs: [int],
@@ -97,9 +78,6 @@ struct UmpEmitOut {
     assert_unique_calls: int,
 }
 
-// --- 3. Constructors, Symbol Resolution & Bitmask Helpers ---
-
-/// Creates an empty [UmpEmitOut] buffer with zero relocations and zero telemetry counters.
 ump_emit_empty() -> UmpEmitOut = UmpEmitOut(
     buf: [],
     rel_offs: [],
@@ -116,7 +94,6 @@ ump_emit_empty() -> UmpEmitOut = UmpEmitOut(
     assert_unique_calls: 0,
 );
 
-/// Creates a conservative all-dynamic [UmpNodeElision] (zero elisions enabled).
 ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
     elide_cow_check: false,
     unconditional_reuse: false,
@@ -127,7 +104,6 @@ ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
     shared_post_drop_mask: 0,
 );
 
-/// Resolves a UMP runtime relocation sentinel ID (`-20..=-25`) to its C ABI symbol name.
 ump_reloc_sym_name(sym: int) -> Utf8String = UMP_SYM_NAME[sym] else #notFound -> @sentinel "";
 
 /// Classifies drop slot with active single-bit [slot_bit], failing closed to `UMP_DROP[#dynamic]` when
@@ -181,6 +157,14 @@ local emit_sub_qword_mem_imm1(buf: [int], ptr_reg: int) -> [int] {
 
 // --- 4. Per-Operation Static Perceus Lowering (x86-64) ---
 
+/// Emits `mov r10, [ptr + 0]; cmp r10, 1; je rel32` returning `(buf, jcc_off)` for CoW/reuse/dismantle.
+local emit_rc_cmp1_je(buf: [int], ptr_reg: int) -> ([int], int) {
+    b1 = emit1(buf, inst_mem(OP[#load_mem], REG[#r10], ptr_reg, UMP_K[#rc_header_off]));
+    b2 = emit1(b1, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
+    b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+    (b3, b3.len - WIDTH[#imm32_bytes])
+}
+
 /// Lowers `RcOp::Drop(ptr_reg)` under [drop_kind], forcing full `Dynamic` lowering when [in_crypto] is
 /// `true`.
 emit_x64_drop(
@@ -221,10 +205,7 @@ emit_x64_cow_guard(
     o0 = emit_x64_assert_unique(o, ptr_reg, poison_assert);
     o0 with { cow_elisions = o0.cow_elisions + 1 }
 } else {
-    b1 = emit1(o.buf, inst_mem(OP[#load_mem], REG[#r10], ptr_reg, UMP_K[#rc_header_off]));
-    b2 = emit1(b1, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
-    b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
-    jcc_off = b3.len - WIDTH[#imm32_bytes];
+    (b3, jcc_off) = emit_rc_cmp1_je(o.buf, ptr_reg);
     o1 = emit_plt_call(o with { buf = emit_arg0(b3, ptr_reg) }, UMP_K[#sym_cow_clone]);
     b_mv = if ptr_reg == REG[#rax] then o1.buf else emit1(o1.buf, inst_rr(OP[#mov_rr], ptr_reg, REG[#rax]));
     patched = patch_i32(b_mv, jcc_off, b_mv.len - (jcc_off + WIDTH[#imm32_bytes]));
@@ -245,17 +226,15 @@ emit_x64_try_reuse(
     b1 = if dst_reg == src_reg then o0.buf else emit1(o0.buf, inst_rr(OP[#mov_rr], dst_reg, src_reg));
     o0 with { buf = b1, reuse_elisions = o0.reuse_elisions + 1 }
 } else {
-    b1 = emit1(o.buf, inst_mem(OP[#load_mem], REG[#r10], src_reg, UMP_K[#rc_header_off]));
-    b2 = emit1(b1, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
-    b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
-    je_off = b3.len - WIDTH[#imm32_bytes];
+    (b3, je_off) = emit_rc_cmp1_je(o.buf, src_reg);
     o1 = emit_plt_call(o with { buf = emit_arg0(b3, src_reg) }, UMP_K[#sym_drop_dynamic]);
-    b4 = emit1(o1.buf, inst_ri(OP[#mov_ri32], REG[#rdi], alloc_bytes));
-    o2 = emit_plt_call(o1 with { buf = b4 }, UMP_K[#sym_alloc]);
+    o2 = emit_plt_call(
+        o1 with { buf = emit1(o1.buf, inst_ri(OP[#mov_ri32], REG[#rdi], alloc_bytes)) },
+        UMP_K[#sym_alloc],
+    );
     b5 = if dst_reg == REG[#rax] then o2.buf else emit1(o2.buf, inst_rr(OP[#mov_rr], dst_reg, REG[#rax]));
     b6 = emit1(b5, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
-    jmp_off = b6.len - WIDTH[#imm32_bytes];
-    reuse_off = b6.len;
+    (jmp_off, reuse_off) = (b6.len - WIDTH[#imm32_bytes], b6.len);
     b7 = if dst_reg == src_reg then b6 else emit1(b6, inst_rr(OP[#mov_rr], dst_reg, src_reg));
     p1 = patch_i32(b7, je_off, reuse_off - (je_off + WIDTH[#imm32_bytes]));
     p2 = patch_i32(p1, jmp_off, p1.len - (jmp_off + WIDTH[#imm32_bytes]));
@@ -273,20 +252,19 @@ emit_x64_dismantle_take(
     poison_assert: bool,
 ) -> UmpEmitOut = if !in_crypto && plan.unconditional_dismantle {
     o0 = emit_x64_assert_unique(o, agg_reg, poison_assert);
-    b1 = emit1(o0.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off));
-    o0 with { buf = b1, dismantle_elisions = o0.dismantle_elisions + 1 }
+    o0 with {
+        buf = emit1(o0.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off)),
+        dismantle_elisions = o0.dismantle_elisions + 1,
+    }
 } else {
-    b1 = emit1(o.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off));
-    b2 = emit1(b1, inst_mem(OP[#load_mem], REG[#r10], agg_reg, UMP_K[#rc_header_off]));
-    b3 = emit1(b2, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
-    b4 = emit1(b3, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
-    je_off = b4.len - WIDTH[#imm32_bytes];
+    (b4, je_off) = emit_rc_cmp1_je(
+        emit1(o.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off)),
+        agg_reg,
+    );
     o1 = emit_plt_call(o with { buf = emit_arg0(b4, dst_reg) }, UMP_K[#sym_inc_rc]);
     patched = patch_i32(o1.buf, je_off, o1.buf.len - (je_off + WIDTH[#imm32_bytes]));
     o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
 };
-
-// --- 5. Batch Node & Region Drop Lowering (`O(k)` Linear) ---
 
 /// Lowers a list of drop pointer registers [regs] using [unique_mask] / [shared_mask] in `O(regs.len)`.
 local lower_x64_drop_list(
@@ -300,8 +278,13 @@ local lower_x64_drop_list(
     initial .cur = o;
     initial slot_bit = 1;
     while k < regs.len;
-    kind = classify_drop_kind(unique_mask, shared_mask, slot_bit, in_crypto);
-    cur' = emit_x64_drop(cur, regs[k], kind, in_crypto, poison_assert);
+    cur' = emit_x64_drop(
+        cur,
+        regs[k],
+        classify_drop_kind(unique_mask, shared_mask, slot_bit, in_crypto),
+        in_crypto,
+        poison_assert,
+    );
     slot_bit' = if k + 1 < UMP_K[#max_drop_mask_slots] then slot_bit + slot_bit else 0;
 }.cur;
 
@@ -357,4 +340,71 @@ lower_x64_region_drops(
         in_crypto,
         poison_assert,
     )
+}
+
+// --- 6. Low-ZIR Perceus RC Elision Analysis (Non-BigInt Guards & Acyclic Dup-Sink/Cancel) ---
+
+local UMP_IR_K = { #bi_mask -> -16777216, #bi_tag -> 6504680152616960000 };
+
+local is_non_bi_inst(fn: IrFunc, i: int) -> bool {
+    (op, im, a0, a1, tag) = (
+        gi(fn.ops, i, -1),
+        gi(fn.imm, i, 0),
+        gi(fn.a0, i, -1),
+        gi(fn.a1, i, -1),
+        UMP_IR_K[#bi_tag],
+    );
+    c_ok = op == IR[#const_i64] && bitAnd(im, UMP_IR_K[#bi_mask]) != tag;
+    sm = op == IR[#cmp] || op == IR[#fcmp] || op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt];
+    m0 = gi(fn.ops, a0, -1) == IR[#const_i64] && bitAnd(gi(fn.imm, a0, 0), tag) != tag;
+    m1 = gi(fn.ops, a1, -1) == IR[#const_i64] && bitAnd(gi(fn.imm, a1, 0), tag) != tag;
+    (k1c, k1) = (gi(fn.ops, a1, -1) == IR[#const_i64], gi(fn.imm, a1, 0));
+    ak1 = if k1 < 0 then 0 - k1 else k1;
+    c_ok
+        || sm
+        || im == 0
+            && (op == IR[#and] && (m0 || m1)
+                || k1c
+                    && (op == IR[#shr] && k1 >= 2
+                        || op == IR[#sar] && k1 >= 1
+                        || op == IR[#div] && ak1 >= 2
+                        || op == IR[#mod] && ak1 > 0 && ak1 < tag))
+}
+
+/// Computes `(preds, non_bi, blk_non_bi_v)` for sound IR-level RC & BigInt-guard elision.
+x64_ump_analyze_ir(fn: IrFunc) -> ([int], [int], [int]) {
+    (nb, tag) = (fn.num_blocks, UMP_IR_K[#bi_tag]);
+    nbi = for i in 0..<fn.ops.len { if is_non_bi_inst(fn, i) then 1 else 0 };
+    pr = loop b {
+        initial .p = si(fill_ints(nb, 0), 0, 1);
+        initial .bv = fill_ints(nb, -1);
+        while b < nb;
+        ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+        op = gi(fn.ops, ti, -1);
+        if op == IR[#jmp] {
+            t = gi(fn.a0, ti, -1);
+            p' = if t >= 0 && t < nb then si(p, t, gi(p, t, 0) + 1) else p;
+        } else if op == IR[#br_if] {
+            (ci, tb, fb) = (gi(fn.a0, ti, -1), gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+            p1 = if tb >= 0 && tb < nb then si(p, tb, gi(p, tb, 0) + 1) else p;
+            p' = if fb >= 0 && fb < nb then si(p1, fb, gi(p1, fb, 0) + 1) else p1;
+            if gi(fn.ops, ci, -1) == IR[#cmp] {
+                (u0, u1, cc, cim) = (
+                    gi(fn.a0, ci, -1),
+                    gi(fn.a1, ci, -1),
+                    gi(fn.a2, ci, -1),
+                    gi(fn.imm, ci, 0),
+                );
+                (kok, kv) = (gi(fn.ops, u1, -1) == IR[#const_i64] && gi(nbi, u1, 0) != 0, gi(fn.imm, u1, 0));
+                tb_ok = kok
+                    && (cc == CC[#e]
+                        || cim == 0
+                            && kv < tag
+                            && (cc == CC[#l] || cc == CC[#le] || kv >= 0 && (cc == CC[#b] || cc == CC[#be])));
+                fb_ok = kok && (cc == CC[#ne] || cim == 0 && kv < tag && (cc == CC[#g] || cc == CC[#ge]));
+                bv' = if tb_ok then si(bv, tb, u0) else if fb_ok then si(bv, fb, u0) else bv;
+            };
+        };
+    };
+    (pr.p, nbi, pr.bv)
 }

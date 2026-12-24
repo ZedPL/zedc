@@ -1,21 +1,33 @@
 //! Whole-program Low-ZIR small/hot non-recursive function inliner (`PortCaps = []`) paired with
 //! pre/post-inline RC cancellation and scalar optimization (`ir_opt_scalar.zed`).
 //!
-//! Pure module (`PortCaps = []`). Enforces `@cryptosafe` preservation, non-recursion, depth/growth caps,
-//! exact SSA single-block and multi-block block-split inlining, and fail-closed `ir_validate` gating.
+//! Pure module (`PortCaps = []`). Enforces `@cryptosafe` preservation, non-recursion, strict caller-size and
+//! block-growth caps, exact SSA single-block, multi-block, and `IR[#tail_call]` splicing, pre-expansion hot
+//! loop / constant-argument prioritization, and fail-closed `ir_validate` gating.
 
 PortCaps = [];
 
 import bytes_util.{gi};
-import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir.{IR, IrFunc, TY};
 import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_callee_param_count,
+    inline_callee_targets_blk0,
+    inline_count_const_args,
+    inline_detarget_tail_calls,
+    inline_loop_block_mask,
+    inline_multi_block_call,
+    inline_shift_loop_mask,
+    inline_single_block_call,
+    inline_tail_call_site,
+};
 import stage1_driver.ir_opt_scalar.{optimize_ir_func};
 import stage1_driver.lower_frames.{ExtPool};
 import stage1_driver.types.{FnSig};
 
-local MAX_CALLEE_OPS = 144;
+local MAX_CALLEE_OPS = 160;
 
-local MAX_CALLEE_BLKS = 14;
+local MAX_CALLEE_BLKS = 18;
 
 local MAX_TINY_OPS = 64;
 
@@ -25,55 +37,55 @@ local MAX_TINY_NONLEAF_OPS = 48;
 
 local MAX_TINY_NONLEAF_BLKS = 6;
 
-local MAX_CALLER_OPS = 4096;
+local MAX_CALLER_OPS = 6144;
 
 local MAX_TINY_CALLER_OPS = 8192;
 
+local HUGE_CALLER_ORIG_OPS = 1500;
+
+local HUGE_CALLER_MAX_GROW = 2048;
+
+local MAX_CALLER_BLKS = 768;
+
+local HUGE_CALLER_MAX_BLKS = 512;
+
 local MAX_ROUNDS = 4;
 
-local MAX_INLINES_PER_FN = 128;
+local MAX_INLINES_PER_FN = 256;
 
-local callee_param_count(g: IrFunc) -> int {
-    b0 = gi(g.block_len, 0, 0);
-    loop k {
-        initial .cnt = 0;
-        while k < b0 && gi(g.ops, k, -1) == IR[#param];
-        cnt' = cnt + 1;
-    }.cnt
-}
-
-/// Returns `true` iff [g] contains any direct call to a workspace function (`sym < fn_cnt`).
+/// Returns `true` iff [g] contains any direct call (`IR[#call]`/`IR[#call_word]`/`IR[#tail_call]`) to a
+/// workspace function (`sym < fn_cnt`).
 local callee_has_user_call(g: IrFunc, fn_cnt: int) -> bool = loop i {
     initial .hit = false;
     while i < g.ops.len && !hit;
     op = gi(g.ops, i, -1);
-    if (op == IR[#call] || op == IR[#call_word]) && gi(g.a0, i, -1) < fn_cnt {
+    if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && gi(g.a0, i, -1) < fn_cnt {
         hit' = true;
     };
 }.hit;
 
-/// Returns `true` iff [g] passes basic structural inlining safety (non-`@cryptosafe`, non-self-recursive).
+/// Returns `true` iff [g] passes structural inlining safety (non-self-recursive, no `ret_word` or
+/// `tail_call_indirect`, at least one `ret` or non-self `tail_call` exit).
 local inline_body_ok(g: IrFunc, g_idx: int) -> bool {
     n = g.ops.len;
     st = loop i {
         initial .ok = true;
-        initial .rets = 0;
+        initial .exits = 0;
         while i < n && ok;
         op = gi(g.ops, i, -1);
-        bad = op == IR[#tail_call]
-            || op == IR[#tail_call_indirect]
-            || op == IR[#ret_word]
-            || op == IR[#call] && gi(g.a0, i, -1) == g_idx;
+        is_dir = op == IR[#call] || op == IR[#tail_call] || op == IR[#call_word];
+        bad = op == IR[#tail_call_indirect] || op == IR[#ret_word] || is_dir && gi(g.a0, i, -1) == g_idx;
         if bad {
             ok' = false;
-        } else if op == IR[#ret] {
-            rets' = rets + 1;
+        } else if op == IR[#ret] || op == IR[#tail_call] {
+            exits' = exits + 1;
         };
     };
-    st.ok && st.rets > 0 && (g.num_blocks > 1 || gi(g.ops, n - 1, -1) == IR[#ret])
+    last_op = gi(g.ops, n - 1, -1);
+    st.ok && st.exits > 0 && (g.num_blocks > 1 || last_op == IR[#ret] || last_op == IR[#tail_call])
 }
 
-/// Classifies callee [g] into `2` (tiny/leaf helper), `1` (normal candidate), or `0` (ineligible).
+/// Classifies callee [g] into `2` (tiny/leaf helper), `1` (medium candidate), or `0` (ineligible).
 local callee_inline_tier(g: IrFunc, g_idx: int, fn_cnt: int) -> int {
     n = g.ops.len;
     nb = g.num_blocks;
@@ -91,21 +103,71 @@ is_inline_candidate(g: IrFunc, g_idx: int) -> bool = callee_inline_tier(g, g_idx
 local callee_calls_sym(g: IrFunc, sym: int) -> bool = loop i {
     initial .hit = false;
     while i < g.ops.len && !hit;
-    if gi(g.ops, i, -1) == IR[#call] && gi(g.a0, i, -1) == sym {
+    op = gi(g.ops, i, -1);
+    if (op == IR[#call] || op == IR[#tail_call] || op == IR[#call_word]) && gi(g.a0, i, -1) == sym {
         hit' = true;
     };
 }.hit;
 
-local call_site_ok(f: IrFunc, f_idx: int, ci: int, g: IrFunc, g_idx: int, tier: int) -> bool {
-    max_ops = if tier >= 2 then MAX_TINY_CALLER_OPS else MAX_CALLER_OPS;
+local caller_caps(orig_ops: int, tier: int, is_hot: bool) -> (int, int) = if orig_ops
+    >= HUGE_CALLER_ORIG_OPS { (orig_ops + HUGE_CALLER_MAX_GROW, HUGE_CALLER_MAX_BLKS) } else if tier >= 2
+    || is_hot { (MAX_TINY_CALLER_OPS, MAX_CALLER_BLKS) } else { (MAX_CALLER_OPS, MAX_CALLER_BLKS) };
+
+local ret_types_match(f: IrFunc, g: IrFunc, ci: int, is_tail: bool) -> bool {
+    cf = gi(f.types, ci, 0) == TY[#f64];
+    g_ok = loop i {
+        initial .ok = true;
+        while i < g.ops.len && ok;
+        op = gi(g.ops, i, -1);
+        if op == IR[#ret] {
+            rv = gi(g.a0, i, -1);
+            if (gi(g.types, rv, 0) == TY[#f64]) != cf {
+                ok' = false;
+            };
+        } else if op == IR[#tail_call] {
+            if (gi(g.types, i, 0) == TY[#f64]) != cf {
+                ok' = false;
+            };
+        };
+    }.ok;
+    if !g_ok || !is_tail { g_ok } else {
+        loop i {
+            initial .ok = true;
+            while i < f.ops.len && ok;
+            if gi(f.ops, i, -1) == IR[#ret] {
+                rv = gi(f.a0, i, -1);
+                if (gi(f.types, rv, 0) == TY[#f64]) != cf {
+                    ok' = false;
+                };
+            };
+        }.ok
+    }
+}
+
+local call_site_ok(
+    f: IrFunc,
+    f_idx: int,
+    orig_ops: int,
+    ci: int,
+    g: IrFunc,
+    g_idx: int,
+    tier: int,
+    is_hot: bool,
+) -> bool {
+    op = gi(f.ops, ci, -1);
+    is_tail = op == IR[#tail_call];
+    (max_ops, max_blks) = caller_caps(orig_ops, tier, is_hot);
+    extra_blks = if g.num_blocks == 1 then 0 else g.num_blocks + 1;
     if f.cryptosafe
         || g.cryptosafe
         || g_idx == f_idx
+        || orig_ops >= HUGE_CALLER_ORIG_OPS && tier < 2
         || f.host_features != g.host_features
         || f.ops.len + g.ops.len > max_ops
-        || gi(f.ops, ci, -1) != IR[#call]
+        || f.num_blocks + extra_blks > max_blks
+        || op != IR[#call] && !is_tail
         || gi(f.imm, ci, 0) != 0 { false } else {
-        pcnt = callee_param_count(g);
+        pcnt = inline_callee_param_count(g);
         astart = gi(f.a1, ci, 0);
         alen = gi(f.a2, ci, 0);
         if alen != pcnt || astart + alen > f.call_args.len || callee_calls_sym(g, f_idx) { false } else {
@@ -117,256 +179,21 @@ local call_site_ok(f: IrFunc, f_idx: int, ci: int, g: IrFunc, g_idx: int, tier: 
                     ok' = false;
                 };
             }.ok;
-            cf = gi(f.types, ci, 0) == TY[#f64];
-            r_ok = p_ok
-                && loop i {
-                    initial .ok = true;
-                    while i < g.ops.len && ok;
-                    if gi(g.ops, i, -1) == IR[#ret] {
-                        rv = gi(g.a0, i, -1);
-                        if (gi(g.types, rv, 0) == TY[#f64]) != cf {
-                            ok' = false;
-                        };
-                    };
-                }.ok;
-            r_ok
+            p_ok && ret_types_match(f, g, ci, is_tail)
         }
     }
-}
-
-local empty_ir_like(f: IrFunc) -> IrFunc = IrFunc(
-    cryptosafe: f.cryptosafe,
-    host_features: f.host_features,
-    num_blocks: 0,
-    block_start: [],
-    block_len: [],
-    ops: [],
-    types: [],
-    a0: [],
-    a1: [],
-    a2: [],
-    imm: [],
-    secret: [],
-    call_args: [],
-    phi_dsts: [],
-    phi_srcs: [],
-);
-
-local map_blk(b: int, split_b: int, shift: int) -> int = if b <= split_b then b else b + shift;
-
-local emit_mapped_inst(
-    src: IrFunc,
-    idx: int,
-    vmap: [int],
-    blk_shift: int,
-    split_b: int,
-    is_callee: bool,
-    acc: IrFunc,
-) -> IrFunc {
-    op = gi(src.ops, idx, 0);
-    u0 = gi(src.a0, idx, 0);
-    u1 = gi(src.a1, idx, 0);
-    u2 = gi(src.a2, idx, 0);
-    m0 = if ir_uses_a0(op) { gi(vmap, u0, u0) } else if op == IR[#jmp] {
-        if is_callee then u0 + blk_shift else map_blk(u0, split_b, blk_shift)
-    } else { u0 };
-    m1 = if ir_uses_a1(op) { gi(vmap, u1, u1) } else if op == IR[#br_if] {
-        if is_callee then u1 + blk_shift else map_blk(u1, split_b, blk_shift)
-    } else { u1 };
-    m2 = if ir_uses_a2(op) { gi(vmap, u2, u2) } else if op == IR[#br_if] {
-        if is_callee then u2 + blk_shift else map_blk(u2, split_b, blk_shift)
-    } else { u2 };
-    is_ca = ir_uses_call_args(op);
-    is_j = op == IR[#jmp];
-    na1 = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else m1;
-    na2 = if is_ca || is_j then u2 else m2;
-    nc = if is_ca {
-        loop c {
-            initial .ca = acc.call_args;
-            while c < u2;
-            ca*.push(gi(vmap, gi(src.call_args, u1 + c, 0), 0));
-        }.ca
-    } else { acc.call_args };
-    (npd, nps) = if is_j {
-        r = loop c {
-            initial .ad = acc.phi_dsts;
-            initial .asrc = acc.phi_srcs;
-            while c < u2;
-            ad*.push(gi(vmap, gi(src.phi_dsts, u1 + c, 0), 0));
-            asrc*.push(gi(vmap, gi(src.phi_srcs, u1 + c, 0), 0));
-        };
-        (r.ad, r.asrc)
-    } else { (acc.phi_dsts, acc.phi_srcs) };
-    acc with {
-        ops = acc.ops.push(op),
-        types = acc.types.push(gi(src.types, idx, 0)),
-        a0 = acc.a0.push(m0),
-        a1 = acc.a1.push(na1),
-        a2 = acc.a2.push(na2),
-        imm = acc.imm.push(gi(src.imm, idx, 0)),
-        secret = acc.secret.push(gi(src.secret, idx, 0)),
-        call_args = nc,
-        phi_dsts = npd,
-        phi_srcs = nps,
-    }
-}
-
-local emit_raw_inst(
-    acc: IrFunc,
-    op: int,
-    ty: int,
-    a0: int,
-    a1: int,
-    a2: int,
-    pd: int,
-    ps: int,
-    has_phi: bool,
-) -> IrFunc = acc with {
-    ops = acc.ops.push(op),
-    types = acc.types.push(ty),
-    a0 = acc.a0.push(a0),
-    a1 = acc.a1.push(a1),
-    a2 = acc.a2.push(a2),
-    imm = acc.imm.push(0),
-    secret = acc.secret.push(0),
-    phi_dsts = if has_phi then acc.phi_dsts.push(pd) else acc.phi_dsts,
-    phi_srcs = if has_phi then acc.phi_srcs.push(ps) else acc.phi_srcs,
-};
-
-local inline_single_block_call(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
-    p = callee_param_count(g);
-    astart = gi(f.a1, ci, 0);
-    body_end = g.ops.len - 1;
-    delta = body_end - p - 1;
-    gv = loop k {
-        initial .m: [int] = [];
-        while k < g.ops.len;
-        m*.push(if k < p then gi(f.call_args, astart + k, 0) else ci + (k - p));
-    }.m;
-    ret_v = gi(gv, gi(g.a0, body_end, 0), 0);
-    fv = loop v {
-        initial .m: [int] = [];
-        while v < f.ops.len;
-        m*.push(if v < ci then v else if v == ci then ret_v else v + delta);
-    }.m;
-    a1 = loop i {
-        initial .acc = empty_ir_like(f);
-        while i < ci;
-        acc' = emit_mapped_inst(f, i, fv, 0, f.num_blocks, false, acc);
-    }.acc;
-    a2 = loop k {
-        initial .acc = a1;
-        while p + k < body_end;
-        acc' = emit_mapped_inst(g, p + k, gv, 0, 0, true, acc);
-    }.acc;
-    a3 = loop i {
-        initial .acc = a2;
-        while ci + 1 + i < f.ops.len;
-        acc' = emit_mapped_inst(f, ci + 1 + i, fv, 0, f.num_blocks, false, acc);
-    }.acc;
-    blks = loop b {
-        initial .bs: [int] = [];
-        initial .bl: [int] = [];
-        while b < f.num_blocks;
-        os = gi(f.block_start, b, 0);
-        ol = gi(f.block_len, b, 0);
-        bs*.push(if b <= cb then os else os + delta);
-        bl*.push(if b == cb then ol + delta else ol);
-    };
-    a3 with { num_blocks = f.num_blocks, block_start = blks.bs, block_len = blks.bl }
-}
-
-local callee_targets_blk0(g: IrFunc) -> bool = loop i {
-    initial .hit = false;
-    while i < g.ops.len && !hit;
-    op = gi(g.ops, i, -1);
-    if op == IR[#jmp] && gi(g.a0, i, -1) == 0
-        || op == IR[#br_if] && (gi(g.a1, i, -1) == 0 || gi(g.a2, i, -1) == 0) {
-        hit' = true;
-    };
-}.hit;
-
-local inline_multi_block_call(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
-    k_blks = g.num_blocks;
-    p = callee_param_count(g);
-    m = if callee_targets_blk0(g) then 1 else 0;
-    astart = gi(f.a1, ci, 0);
-    g_emit = g.ops.len - p;
-    cont_blk = cb + k_blks + m;
-    cont_bp = ci + m + g_emit;
-    delta = g_emit + m;
-    gv = loop k {
-        initial .vm: [int] = [];
-        while k < g.ops.len;
-        vm*.push(if k < p then gi(f.call_args, astart + k, 0) else ci + m + (k - p));
-    }.vm;
-    fv = loop v {
-        initial .vm: [int] = [];
-        while v < f.ops.len;
-        vm*.push(if v < ci then v else if v == ci then cont_bp else v + delta);
-    }.vm;
-    a1 = loop i {
-        initial .acc = empty_ir_like(f);
-        while i < ci;
-        acc' = emit_mapped_inst(f, i, fv, k_blks + m, cb, false, acc);
-    }.acc;
-    a2 = if m == 1 { emit_raw_inst(a1, IR[#jmp], TY[#i64], cb + 1, a1.phi_dsts.len, 0, 0, 0, false) } else {
-        a1
-    };
-    a3 = loop k {
-        initial .acc = a2;
-        while p + k < g.ops.len;
-        gi_idx = p + k;
-        acc' = if gi(g.ops, gi_idx, -1) == IR[#ret] {
-            rv = gi(gv, gi(g.a0, gi_idx, 0), 0);
-            emit_raw_inst(acc, IR[#jmp], TY[#i64], cont_blk, acc.phi_dsts.len, 1, cont_bp, rv, true)
-        } else { emit_mapped_inst(g, gi_idx, gv, cb + m, 0, true, acc) };
-    }.acc;
-    a4 = emit_raw_inst(a3, IR[#block_param], gi(f.types, ci, 0), 0, 0, 0, 0, 0, false);
-    a5 = loop i {
-        initial .acc = a4;
-        while ci + 1 + i < f.ops.len;
-        acc' = emit_mapped_inst(f, ci + 1 + i, fv, k_blks + m, cb, false, acc);
-    }.acc;
-    b_pre = loop b {
-        initial .bs: [int] = [];
-        initial .bl: [int] = [];
-        while b < cb;
-        bs*.push(gi(f.block_start, b, 0));
-        bl*.push(gi(f.block_len, b, 0));
-    };
-    cbs = gi(f.block_start, cb, 0);
-    cbl = gi(f.block_len, cb, 0);
-    pre_len = if m == 1 then ci - cbs + 1 else ci - cbs + gi(g.block_len, 0, 0) - p;
-    gb0 = 1 - m;
-    b_mid = loop idx {
-        initial .bs = b_pre.bs.push(cbs);
-        initial .bl = b_pre.bl.push(pre_len);
-        while gb0 + idx < k_blks;
-        gb = gb0 + idx;
-        gs = gi(g.block_start, gb, 0);
-        gl = gi(g.block_len, gb, 0);
-        bs*.push(if gb == 0 then ci + 1 else ci + m + (gs - p));
-        bl*.push(if gb == 0 then gl - p else gl);
-    };
-    b_fin = loop b {
-        initial .bs = b_mid.bs.push(cont_bp);
-        initial .bl = b_mid.bl.push(cbs + cbl - ci);
-        while cb + 1 + b < f.num_blocks;
-        ob = cb + 1 + b;
-        bs*.push(gi(f.block_start, ob, 0) + delta);
-        bl*.push(gi(f.block_len, ob, 0));
-    };
-    a5 with { num_blocks = f.num_blocks + k_blks + m, block_start = b_fin.bs, block_len = b_fin.bl }
 }
 
 local find_next_inline_site(
     f: IrFunc,
     f_idx: int,
+    orig_ops: int,
     snap: [IrFunc],
     elig: [int],
+    in_loop: [int],
     min_ci: int,
     min_tier: int,
+    allow_hot_t1: bool,
 ) -> (int, int, int) {
     res = loop b {
         initial .fb = -1;
@@ -376,15 +203,19 @@ local find_next_inline_site(
         bs = gi(f.block_start, b, 0);
         bl = gi(f.block_len, b, 0);
         if bs + bl > min_ci {
+            blk_lp = gi(in_loop, b, 0) != 0;
             hit = loop k {
                 initial .ci = -1;
                 initial .sym = -1;
                 while k < bl && ci < 0;
                 idx = bs + k;
-                if idx >= min_ci && gi(f.ops, idx, -1) == IR[#call] {
+                op = gi(f.ops, idx, -1);
+                if idx >= min_ci && (op == IR[#call] || op == IR[#tail_call]) {
                     s = gi(f.a0, idx, -1);
                     tier = if s >= 0 && s < snap.len then gi(elig, s, 0) else 0;
-                    if tier >= min_tier && call_site_ok(f, f_idx, idx, snap[s], s, tier) {
+                    is_hot = blk_lp || inline_count_const_args(f, idx) >= 1;
+                    tier_ok = tier >= min_tier || allow_hot_t1 && tier == 1 && is_hot;
+                    if tier_ok && call_site_ok(f, f_idx, orig_ops, idx, snap[s], s, tier, is_hot) {
                         ci' = idx;
                         sym' = s;
                     };
@@ -400,21 +231,56 @@ local find_next_inline_site(
     (res.fb, res.fci, res.fsym)
 }
 
-local inline_into_func(f0: IrFunc, f_idx: int, snap: [IrFunc], elig: [int], min_tier: int) -> IrFunc {
+local splice_callsite(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) {
+    pc = inline_callee_param_count(g);
+    if gi(f.ops, ci, -1) == IR[#tail_call] {
+        m = if inline_callee_targets_blk0(g) then 1 else 0;
+        (inline_tail_call_site(f, cb, ci, g), ci + g.ops.len - pc + m, g.num_blocks - 1 + m)
+    } else {
+        ge = inline_detarget_tail_calls(g, gi(f.types, ci, 0));
+        if ge.num_blocks == 1 {
+            (inline_single_block_call(f, cb, ci, ge), ci + ge.ops.len - pc - 1, 0)
+        } else {
+            m = if inline_callee_targets_blk0(ge) then 1 else 0;
+            (inline_multi_block_call(f, cb, ci, ge), ci + ge.ops.len - pc + m + 1, ge.num_blocks + m)
+        }
+    }
+}
+
+local inline_into_func(
+    f0: IrFunc,
+    f_idx: int,
+    orig_ops: int,
+    snap: [IrFunc],
+    elig: [int],
+    min_tier: int,
+    allow_hot_t1: bool,
+) -> IrFunc {
     if f0.cryptosafe { f0 } else {
+        in_l0 = inline_loop_block_mask(f0);
+        cap = if orig_ops >= HUGE_CALLER_ORIG_OPS then orig_ops
+            + HUGE_CALLER_MAX_GROW else MAX_TINY_CALLER_OPS;
         loop step {
             initial .cur = f0;
+            initial .in_l = in_l0;
             initial .scan = 0;
             initial .done = false;
-            while step < MAX_INLINES_PER_FN && !done && cur.ops.len < MAX_TINY_CALLER_OPS;
-            (cb, ci, sym) = find_next_inline_site(cur, f_idx, snap, elig, scan, min_tier);
+            while step < MAX_INLINES_PER_FN && !done && cur.ops.len < cap;
+            (cb, ci, sym) = find_next_inline_site(
+                cur,
+                f_idx,
+                orig_ops,
+                snap,
+                elig,
+                in_l,
+                scan,
+                min_tier,
+                allow_hot_t1,
+            );
             if ci < 0 {
                 done' = true;
             } else {
-                g = snap[sym];
-                cand = if g.num_blocks == 1 { inline_single_block_call(cur, cb, ci, g) } else {
-                    inline_multi_block_call(cur, cb, ci, g)
-                };
+                (cand, next_scan, blk_add) = splice_callsite(cur, cb, ci, snap[sym]);
                 match ir_validate(cand) {
                     #invalidIr -> {
                         scan' = ci + 1;
@@ -424,8 +290,8 @@ local inline_into_func(f0: IrFunc, f_idx: int, snap: [IrFunc], elig: [int], min_
                     },
                     _t -> {
                         cur' = cand;
-                        pc = callee_param_count(g);
-                        scan' = ci + (if g.num_blocks == 1 then g.ops.len - pc - 1 else g.ops.len - pc + 1);
+                        in_l' = inline_shift_loop_mask(in_l, cb, blk_add);
+                        scan' = next_scan;
                     },
                 };
             };
@@ -433,8 +299,9 @@ local inline_into_func(f0: IrFunc, f_idx: int, snap: [IrFunc], elig: [int], min_
     }
 }
 
-/// Runs whole-program pre-inline scalar opt, 4-round tiny-first small/hot function inlining, and post-inline
-/// RC cancellation + scalar optimization across all `IrFunc`s in [irs].
+/// Runs whole-program pre-inline scalar opt, 4-round tiny/hot-first small/medium function inlining (with
+/// `IR[#tail_call]` and pre-expansion loop/constant-arg support), and post-inline RC cancellation + scalar
+/// optimization across all `IrFunc`s in [irs].
 optimize_workspace_irs(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
     fn_cnt = fns.len;
     pre = loop i {
@@ -442,10 +309,12 @@ optimize_workspace_irs(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
         while i < irs.len;
         out*.push(optimize_ir_func(irs[i], exts, fn_cnt));
     }.out;
+    orig_sizes = for i in 0..<pre.len { pre[i].ops.len };
     loop rd {
         initial .cur = pre;
         while rd < MAX_ROUNDS;
         min_tier = if rd == 0 then 2 else 1;
+        allow_hot_t1 = false;
         elig = loop i {
             initial .e: [int] = [];
             while i < cur.len;
@@ -454,7 +323,7 @@ optimize_workspace_irs(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
         cur' = loop i {
             initial .out: [IrFunc] = [];
             while i < cur.len;
-            inlined = inline_into_func(cur[i], i, cur, elig, min_tier);
+            inlined = inline_into_func(cur[i], i, gi(orig_sizes, i, 0), cur, elig, min_tier, allow_hot_t1);
             out*.push(optimize_ir_func(inlined, exts, fn_cnt));
         }.out;
     }.cur

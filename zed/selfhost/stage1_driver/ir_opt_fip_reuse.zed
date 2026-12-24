@@ -1,37 +1,32 @@
-//! Beyond-Perceus FP² Low-ZIR Perceus Constructor Reuse-Token Matcher & `@inPlace` Static Contract Checker
-//! for `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Pairs dead-owner `s1_rc_drop(base)` sites of known-size boxes/records with
-//! dominated same-size `s1_box_alloc` / `s1_box_pair` allocations on the same path (rejecting loop
-//! re-execution without re-dropping, shared/aliased/escaping owners, and non-exclusive double reuse),
-//! computes per-exit-path net heap allocation deltas, and emits `#fipAllocLeak(alloc_idx)` and
-//! `#fipSharedEscapes(vreg)` diagnostic witnesses when an `@inPlace` function fails net-zero allocation.
+//! Beyond-Perceus FP² Low-ZIR Perceus Constructor Reuse-Token Matcher, `@inPlace` Static Contract Checker,
+//! and shared non-adjacent dead-owner box field-stealing IR splicer (`PortCaps = []`).
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_call_args};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_bfs_succs_avoiding,
+    rc_clear_ops,
+    rc_ext_name,
+    rc_inst_uses_vreg,
+    rc_is_live_out,
+    rc_push_inst,
+    rc_slice_has,
+};
 import stage1_driver.lower_frames.{ExtPool};
 
-local FIP_K = { #none -> -1, #poison -> -2, #pair_words -> 2, #max_box_words -> 4095 };
+local FIP_K = { #poison -> -2, #pair_words -> 2, #max_box_words -> 4095, #wb -> 8 };
 
-local RO_BOX_EXT = { "s1_rc_drop" -> 1, "s1_box_take_field" -> 1, "s1_box_get" -> 1 };
+local RO_BOX_EXT = "|s1_rc_drop|s1_box_take_field|s1_box_get|";
 
-local HEAP_ALLOC_EXT = {
-    "zed_s1_alloc" -> 1,
-    "s1_box_clone" -> 1,
-    "s1_heap_alloc" -> 1,
-    "s1_arr_new" -> 1,
-    "s1_arr_push_rc" -> 1,
-    "s1_arr_clone" -> 1,
-    "s1_str_concat" -> 1,
-    "s1_map_new" -> 1,
-    "s1_set_new" -> 1,
-    "s1_bytes_new" -> 1,
-    "s1_bigint_from_i64" -> 1,
-};
+local HEAP_ALLOC_EXT = "|zed_s1_alloc|s1_box_clone|s1_heap_alloc|s1_arr_new|s1_arr_push_rc|s1_arr_clone|"
+    ++ "s1_str_concat|s1_map_new|s1_set_new|s1_bytes_new|s1_bigint_from_i64|";
 
 /// Crisp diagnostic witness emitted when an `@inPlace` function fails net-zero allocation.
 type FipDiag = #fipAllocLeak(int) | #fipSharedEscapes(int) | #fipInvalidIr;
@@ -63,8 +58,6 @@ local struct DropCand { idx: int, blk: int, base: int, nwords: int }
 
 local struct AllocSite { idx: int, blk: int, nwords: int }
 
-local struct ScanSites { drops: [DropCand], allocs: [AllocSite], shared_bases: [int] }
-
 local invalid_contract(cs: bool) -> FipContractResult = FipContractResult(
     ok: false,
     max_net_delta: 0,
@@ -74,275 +67,158 @@ local invalid_contract(cs: bool) -> FipContractResult = FipContractResult(
     skipped_cryptosafe: cs,
 );
 
-local ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
-    idx = sym - fn_cnt;
-    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+local in_tbl(tbl: Utf8String, nm: Utf8String) -> bool = nm.byte_len() > 0 && tbl.contains("|" ++ nm ++ "|");
+
+local const_box_words(f: IrFunc, v: int) -> int {
+    w = if v >= 0 && gi(f.ops, v, -1) == IR[#const_i64] then gi(f.imm, v, -1) else -1;
+    if w >= 1 && w <= FIP_K[#max_box_words] then w else -1
 }
 
-local has_pfx(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
-    && s.slice(0, pfx.byte_len) == pfx;
-
-local const_box_words(f: IrFunc, v: int) -> int = if v >= 0 && gi(f.ops, v, FIP_K[#none]) == IR[#const_i64] {
-    w = gi(f.imm, v, FIP_K[#none]);
-    if w >= 1 && w <= FIP_K[#max_box_words] then w else FIP_K[#none]
-} else { FIP_K[#none] };
-
-local alloc_known_size(f: IrFunc, exts: ExtPool, fn_cnt: int, idx: int) -> int = if gi(
-    f.ops,
-    idx,
-    FIP_K[#none],
-)
-    != IR[#call] { FIP_K[#none] } else {
-    nm = ext_name(exts, fn_cnt, gi(f.a0, idx, FIP_K[#none]));
-    (cs, cl) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+local alloc_known_size(f: IrFunc, en: [Utf8String], fc: int, i: int) -> int = if gi(f.ops, i, -1)
+    != IR[#call] { -1 } else {
+    (nm, cs, cl) = (rc_ext_name(en, fc, gi(f.a0, i, -1)), gi(f.a1, i, 0), gi(f.a2, i, 0));
     if (nm == "s1_box_alloc" || nm == "s1_box_alloc_rc" || nm == "zed_s1_alloc") && cl >= 1 {
-        const_box_words(f, gi(f.call_args, cs, FIP_K[#none]))
-    } else if has_pfx(nm, "s1_box_pair") { FIP_K[#pair_words] } else if nm == "s1_box_clone" && cl >= 2 {
-        const_box_words(f, gi(f.call_args, cs + 1, FIP_K[#none]))
-    } else { FIP_K[#none] }
+        const_box_words(f, gi(f.call_args, cs, -1))
+    } else if nm.starts_with("s1_box_pair") { FIP_K[#pair_words] } else if nm == "s1_box_clone" && cl >= 2 {
+        const_box_words(f, gi(f.call_args, cs + 1, -1))
+    } else { -1 }
 };
 
-local is_heap_alloc_call(f: IrFunc, exts: ExtPool, fn_cnt: int, idx: int) -> bool = if gi(
-    f.ops,
-    idx,
-    FIP_K[#none],
-)
-    != IR[#call] { false } else {
-    nm = ext_name(exts, fn_cnt, gi(f.a0, idx, FIP_K[#none]));
-    has_pfx(nm, "s1_box_alloc") || has_pfx(nm, "s1_box_pair") || HEAP_ALLOC_EXT.contains(nm)
-};
-
-local is_unary_ext(f: IrFunc, exts: ExtPool, fn_cnt: int, idx: int, target: Utf8String) -> bool = gi(
-    f.ops,
-    idx,
-    FIP_K[#none],
-)
-    == IR[#call]
-    && gi(f.a2, idx, 0) == 1
-    && ext_name(exts, fn_cnt, gi(f.a0, idx, FIP_K[#none])) == target;
-
-local slice_has(arr: [int], s: int, l: int, target: int) -> bool = if s < 0 || l <= 0 || s + l > arr.len {
-    false
-} else {
-    loop k {
-        initial .hit = false;
-        while k < l && !hit;
-        if gi(arr, s + k, FIP_K[#none]) == target {
-            hit' = true;
-        };
-    }.hit
-};
-
-local inst_uses_vreg(f: IrFunc, i: int, target: int) -> bool {
-    op = gi(f.ops, i, FIP_K[#none]);
-    ir_uses_a0(op) && gi(f.a0, i, FIP_K[#none]) == target
-        || ir_uses_a1(op) && gi(f.a1, i, FIP_K[#none]) == target
-        || ir_uses_a2(op) && gi(f.a2, i, FIP_K[#none]) == target
-        || ir_uses_call_args(op) && slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), target)
-        || op == IR[#jmp] && slice_has(f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), target)
-}
-
-local range_uses_vreg(f: IrFunc, start: int, end: int, target: int) -> bool = loop j {
-    initial .used = false;
-    while start + j < end && !used;
-    if inst_uses_vreg(f, start + j, target) {
-        used' = true;
+local is_heap_alloc(f: IrFunc, en: [Utf8String], fc: int, i: int) -> bool = gi(f.ops, i, -1) == IR[#call]
+    && {
+        nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+        nm.starts_with("s1_box_alloc") || nm.starts_with("s1_box_pair") || in_tbl(HEAP_ALLOC_EXT, nm)
     };
-}.used;
 
-local push_if_new(nb: int, s: int, forbid: int, vis: [int], q: [int]) -> ([int], [int]) = if s >= 0
-    && s < nb
-    && s != forbid
-    && gi(vis, s, 1) == 0 { (si(vis, s, 1), q.push(s)) } else { (vis, q) };
+local is_unary_ext(f: IrFunc, en: [Utf8String], fc: int, i: int, tgt: Utf8String) -> bool = gi(f.ops, i, -1)
+    == IR[#call]
+    && gi(f.a2, i, 0) == 1
+    && rc_ext_name(en, fc, gi(f.a0, i, -1)) == tgt;
 
-local push_succs(f: IrFunc, b: int, forbid: int, vis: [int], q: [int]) -> ([int], [int]) {
-    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-    if bl <= 0 { (vis, q) } else {
-        t = bs + bl - 1;
-        op = gi(f.ops, t, FIP_K[#none]);
-        if op == IR[#jmp] { push_if_new(f.num_blocks, gi(f.a0, t, FIP_K[#none]), forbid, vis, q) } else if op
-            == IR[#br_if] {
-            (v1, q1) = push_if_new(f.num_blocks, gi(f.a1, t, FIP_K[#none]), forbid, vis, q);
-            push_if_new(f.num_blocks, gi(f.a2, t, FIP_K[#none]), forbid, v1, q1)
-        } else { (vis, q) }
-    }
-}
+local can_reach(f: IrFunc, s: int, d: int, fb: int) -> bool = gi(rc_bfs_succs_avoiding(f, s, fb), d, 0) == 1;
 
-/// BFS over CFG blocks reachable from [src_b] via `>= 1` edges without entering [forbid_blk].
-local bfs_succs_avoiding(f: IrFunc, src_b: int, forbid_blk: int) -> [int] {
-    (v0, q0) = push_succs(f, src_b, forbid_blk, fill_ints(f.num_blocks, 0), []);
-    loop head {
-        initial .vis = v0;
-        initial .q = q0;
-        while head < q.len;
-        (vis', q') = push_succs(f, gi(q, head, FIP_K[#none]), forbid_blk, vis, q);
-    }.vis
-}
-
-local can_reach(f: IrFunc, src_b: int, dst_b: int, forbid_blk: int) -> bool = gi(
-    bfs_succs_avoiding(f, src_b, forbid_blk),
-    dst_b,
-    0,
-)
-    == 1;
-
-local is_live_out(f: IrFunc, b: int, base: int, def_blk: int) -> bool {
-    forbid = if gi(f.ops, base, FIP_K[#none]) == IR[#param] then FIP_K[#none] else def_blk;
-    vis = bfs_succs_avoiding(f, b, forbid);
-    loop cur {
-        initial .live = false;
-        while cur < f.num_blocks && !live;
-        if gi(vis, cur, 0) == 1 {
-            (bs, bl) = (gi(f.block_start, cur, 0), gi(f.block_len, cur, 0));
-            if range_uses_vreg(f, bs, bs + bl, base) {
-                live' = true;
-            };
-        };
-    }.live
-}
-
-local infer_vreg_sizes(f: IrFunc, exts: ExtPool, fn_cnt: int, param_sizes: [int]) -> [int] {
+local infer_vreg_sizes(f: IrFunc, en: [Utf8String], fc: int, psz: [int]) -> [int] {
     n = f.ops.len;
-    s0 = loop i {
-        initial .sz = fill_ints(n, FIP_K[#none]);
-        while i < n;
-        w = if gi(f.ops, i, FIP_K[#none]) == IR[#param] {
-            gi(param_sizes, gi(f.imm, i, FIP_K[#none]), FIP_K[#none])
-        } else { alloc_known_size(f, exts, fn_cnt, i) };
-        sz' = if w >= 1 then si(sz, i, w) else sz;
-    }.sz;
+    s0 = for i in 0..<n {
+        if gi(f.ops, i, -1) == IR[#param] then gi(psz, gi(f.imm, i, -1), -1) else alloc_known_size(
+            f,
+            en,
+            fc,
+            i,
+        )
+    };
     loop pass {
         initial .sz = s0;
-        initial .changed = true;
-        while pass < f.num_blocks && changed;
-        step = loop k {
-            initial .cur = sz;
-            initial .ch = false;
+        initial .ch = true;
+        while pass < f.num_blocks && ch;
+        st = loop k {
+            initial .c = sz;
+            initial .g = false;
             while k < f.phi_dsts.len && k < f.phi_srcs.len;
-            (dst, src) = (gi(f.phi_dsts, k, FIP_K[#none]), gi(f.phi_srcs, k, FIP_K[#none]));
+            (dst, src) = (gi(f.phi_dsts, k, -1), gi(f.phi_srcs, k, -1));
             if dst >= 0 && dst < n && src >= 0 && src < n && dst != src {
-                (ds, ss) = (gi(cur, dst, FIP_K[#none]), gi(cur, src, FIP_K[#none]));
-                if (ss <= FIP_K[#none] || ds >= 1 && ds != ss) && ds != FIP_K[#poison] {
-                    (cur', ch') = (si(cur, dst, FIP_K[#poison]), true);
-                } else if ss >= 1 && ds == FIP_K[#none] {
-                    (cur', ch') = (si(cur, dst, ss), true);
+                (ds, ss) = (gi(c, dst, -1), gi(c, src, -1));
+                if (ss <= -1 || ds >= 1 && ds != ss) && ds != FIP_K[#poison] {
+                    (c', g') = (si(c, dst, FIP_K[#poison]), true);
+                } else if ss >= 1 && ds == -1 {
+                    (c', g') = (si(c, dst, ss), true);
                 };
             };
         };
-        (sz', changed') = (step.cur, step.ch);
+        (sz', ch') = (st.c, st.g);
     }.sz
 }
 
-local is_shared_or_escaping(
-    f: IrFunc,
-    exts: ExtPool,
-    fn_cnt: int,
-    base: int,
-    d_blk: int,
-    d_idx: int,
-    def_blk: int,
-) -> bool {
-    bend = gi(f.block_start, d_blk, 0) + gi(f.block_len, d_blk, 0);
-    if range_uses_vreg(f, d_idx + 1, bend, base)
-        || is_live_out(f, d_blk, base, def_blk)
-        || slice_has(f.phi_srcs, 0, f.phi_srcs.len, base) { true } else {
-        loop i {
+local is_shared(f: IrFunc, en: [Utf8String], fc: int, base: int, db: int, di: int, def_b: int) -> bool {
+    bend = gi(f.block_start, db, 0) + gi(f.block_len, db, 0);
+    post = loop j {
+        initial .u = false;
+        while di + 1 + j < bend && !u;
+        u' = rc_inst_uses_vreg(f, di + 1 + j, base);
+    }.u;
+    post
+        || rc_is_live_out(f, db, base, def_b)
+        || rc_slice_has(f.phi_srcs, 0, f.phi_srcs.len, base)
+        || loop i {
             initial .bad = false;
             while i < f.ops.len && !bad;
-            op = gi(f.ops, i, FIP_K[#none]);
+            op = gi(f.ops, i, -1);
             if (op == IR[#select]
                 || op >= IR[#add] && op <= IR[#shr]
                 || op == IR[#ret]
                 || op == IR[#ret_word])
-                && inst_uses_vreg(f, i, base)
-                || (op == IR[#store_i64] || op == IR[#store_f64]) && gi(f.a1, i, FIP_K[#none]) == base
-                || is_unary_ext(f, exts, fn_cnt, i, "s1_rc_dup")
-                    && gi(f.call_args, gi(f.a1, i, 0), FIP_K[#none]) == base {
+                && rc_inst_uses_vreg(f, i, base)
+                || (op == IR[#store_i64] || op == IR[#store_f64]) && gi(f.a1, i, -1) == base
+                || is_unary_ext(f, en, fc, i, "s1_rc_dup") && gi(f.call_args, gi(f.a1, i, 0), -1) == base {
                 bad' = true;
-            } else if ir_uses_call_args(op) && slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), base) {
-                nm = if op == IR[#call] then ext_name(exts, fn_cnt, gi(f.a0, i, FIP_K[#none])) else "";
-                if !RO_BOX_EXT.contains(nm) {
-                    bad' = true;
-                };
+            } else if ir_uses_call_args(op)
+                && rc_slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), base) {
+                nm = if op == IR[#call] then rc_ext_name(en, fc, gi(f.a0, i, -1)) else "";
+                bad' = !in_tbl(RO_BOX_EXT, nm);
             };
         }.bad
-    }
 }
 
-local scan_fip_sites(
-    f: IrFunc,
-    exts: ExtPool,
-    fn_cnt: int,
-    vblk: [int],
-    reach: [int],
-    sizes: [int],
-) -> ScanSites {
+local scan_fip_sites(f: IrFunc, en: [Utf8String], fc: int, vb: [int], rch: [int], sz: [int]) -> (
+    [DropCand],
+    [AllocSite],
+    [int],
+) {
     res = loop i {
-        initial .drops: [DropCand] = [];
-        initial .allocs: [AllocSite] = [];
-        initial .shared: [int] = [];
+        initial .dr: [DropCand] = [];
+        initial .al: [AllocSite] = [];
+        initial .sh: [int] = [];
         while i < f.ops.len;
-        b = gi(vblk, i, FIP_K[#none]);
-        if b >= 0 && gi(reach, b, 0) == 1 {
-            if is_unary_ext(f, exts, fn_cnt, i, "s1_rc_drop") {
-                base = gi(f.call_args, gi(f.a1, i, 0), FIP_K[#none]);
-                (sz, def_blk) = (gi(sizes, base, FIP_K[#none]), gi(vblk, base, FIP_K[#none]));
-                if base >= 0 && sz >= 1 && def_blk >= 0 {
-                    if is_shared_or_escaping(f, exts, fn_cnt, base, b, i, def_blk) {
-                        shared' = if slice_has(shared, 0, shared.len, base) then shared else shared.push(
-                            base,
-                        );
+        b = gi(vb, i, -1);
+        if b >= 0 && gi(rch, b, 0) == 1 {
+            if is_unary_ext(f, en, fc, i, "s1_rc_drop") {
+                base = gi(f.call_args, gi(f.a1, i, 0), -1);
+                (s, dfb) = (gi(sz, base, -1), gi(vb, base, -1));
+                if base >= 0 && s >= 1 && dfb >= 0 {
+                    if is_shared(f, en, fc, base, b, i, dfb) {
+                        sh' = if rc_slice_has(sh, 0, sh.len, base) then sh else sh.push(base);
                     } else {
-                        drops' = drops.push(DropCand(idx: i, blk: b, base:, nwords: sz));
+                        dr' = dr.push(DropCand(idx: i, blk: b, base:, nwords: s));
                     };
                 };
-            } else if is_heap_alloc_call(f, exts, fn_cnt, i) {
-                allocs' = allocs.push(
-                    AllocSite(idx: i, blk: b, nwords: alloc_known_size(f, exts, fn_cnt, i)),
-                );
+            } else if is_heap_alloc(f, en, fc, i) {
+                al' = al.push(AllocSite(idx: i, blk: b, nwords: alloc_known_size(f, en, fc, i)));
             };
         };
     };
-    ScanSites(drops: res.drops, allocs: res.allocs, shared_bases: res.shared)
+    (res.dr, res.al, res.sh)
 }
 
-local drop_compat(f: IrFunc, pairs: [ReusePair], d_idx: int, d_blk: int, a_blk: int) -> bool = loop k {
+local drop_compat(f: IrFunc, ps: [ReusePair], di: int, db: int, ab: int) -> bool = loop k {
     initial .ok = true;
-    while k < pairs.len && ok;
-    p = pairs[k];
-    if p.drop_idx == d_idx
-        && (p.alloc_block == a_blk
-            || can_reach(f, p.alloc_block, a_blk, d_blk)
-            || can_reach(f, a_blk, p.alloc_block, d_blk)) {
-        ok' = false;
-    };
+    while k < ps.len && ok;
+    p = ps[k];
+    ok' = !(p.drop_idx == di
+        && (p.alloc_block == ab
+            || can_reach(f, p.alloc_block, ab, db)
+            || can_reach(f, ab, p.alloc_block, db)));
 }.ok;
 
-local pair_drops_and_allocs(
-    f: IrFunc,
-    dom: DomTree,
-    drops: [DropCand],
-    allocs: [AllocSite],
-) -> [ReusePair] = loop i {
-    initial .pairs: [ReusePair] = [];
-    while i < allocs.len;
-    a = allocs[i];
+local pair_drops_allocs(f: IrFunc, dom: DomTree, dr: [DropCand], al: [AllocSite]) -> [ReusePair] = loop i {
+    initial .ps: [ReusePair] = [];
+    while i < al.len;
+    a = al[i];
     if a.nwords >= 1 {
         dj = loop j {
-            initial .best = FIP_K[#none];
-            while j < drops.len;
-            d = drops[j];
-            dom_ok = d.blk == a.blk && d.idx < a.idx || d.blk != a.blk && ir_dom_dominates(dom, d.blk, a.blk);
+            initial .best = -1;
+            while j < dr.len;
+            d = dr[j];
+            dok = d.blk == a.blk && d.idx < a.idx || d.blk != a.blk && ir_dom_dominates(dom, d.blk, a.blk);
             if d.nwords == a.nwords
-                && dom_ok
+                && dok
                 && !can_reach(f, a.blk, a.blk, d.blk)
-                && drop_compat(f, pairs, d.idx, d.blk, a.blk) {
+                && drop_compat(f, ps, d.idx, d.blk, a.blk) {
                 best' = j;
             };
         }.best;
-        if dj >= 0 && dj < drops.len {
-            d = drops[dj];
-            pairs' = pairs.push(
+        if dj >= 0 && dj < dr.len {
+            d = dr[dj];
+            ps' = ps.push(
                 ReusePair(
                     drop_idx: d.idx,
                     alloc_idx: a.idx,
@@ -354,7 +230,7 @@ local pair_drops_and_allocs(
             );
         };
     };
-}.pairs;
+}.ps;
 
 local relax_edge(u: int, v: int, nb: int, ba: [int], br: [int], ma: [int], mr: [int], mn: [int]) -> (
     [int],
@@ -363,31 +239,28 @@ local relax_edge(u: int, v: int, nb: int, ba: [int], br: [int], ma: [int], mr: [
     bool,
 ) = if v < 0 || v >= nb { (ma, mr, mn, false) } else {
     (ca, cr) = (gi(ma, u, 0) + gi(ba, v, 0), gi(mr, u, 0) + gi(br, v, 0));
-    (cn, cur_n) = (ca - cr, gi(mn, v, FIP_K[#none]));
-    if cn > cur_n || cn == cur_n && ca > gi(ma, v, FIP_K[#none]) {
+    cn = ca - cr;
+    if cn > gi(mn, v, -1) || cn == gi(mn, v, -1) && ca > gi(ma, v, -1) {
         (si(ma, v, ca), si(mr, v, cr), si(mn, v, cn), true)
     } else { (ma, mr, mn, false) }
 };
 
-local compute_path_deltas(f: IrFunc, reach: [int], allocs: [AllocSite], pairs: [ReusePair]) -> (
-    [PathDelta],
-    int,
-) {
+local compute_path_deltas(f: IrFunc, rch: [int], al: [AllocSite], ps: [ReusePair]) -> ([PathDelta], int) {
     nb = f.num_blocks;
     ba = loop i {
         initial .c = fill_ints(nb, 0);
-        while i < allocs.len;
-        c' = si(c, allocs[i].blk, gi(c, allocs[i].blk, 0) + 1);
+        while i < al.len;
+        c' = si(c, al[i].blk, gi(c, al[i].blk, 0) + 1);
     }.c;
     br = loop i {
         initial .c = fill_ints(nb, 0);
-        while i < pairs.len;
-        c' = si(c, pairs[i].alloc_block, gi(c, pairs[i].alloc_block, 0) + 1);
+        while i < ps.len;
+        c' = si(c, ps[i].alloc_block, gi(c, ps[i].alloc_block, 0) + 1);
     }.c;
     fin = loop r {
-        initial .ma = si(fill_ints(nb, FIP_K[#none]), 0, gi(ba, 0, 0));
-        initial .mr = si(fill_ints(nb, FIP_K[#none]), 0, gi(br, 0, 0));
-        initial .mn = si(fill_ints(nb, FIP_K[#none]), 0, gi(ba, 0, 0) - gi(br, 0, 0));
+        initial .ma = si(fill_ints(nb, -1), 0, gi(ba, 0, 0));
+        initial .mr = si(fill_ints(nb, -1), 0, gi(br, 0, 0));
+        initial .mn = si(fill_ints(nb, -1), 0, gi(ba, 0, 0) - gi(br, 0, 0));
         initial .ch = true;
         while r < nb && ch;
         st = loop u {
@@ -397,15 +270,15 @@ local compute_path_deltas(f: IrFunc, reach: [int], allocs: [AllocSite], pairs: [
             initial .did = false;
             while u < nb;
             (bs, bl) = (gi(f.block_start, u, 0), gi(f.block_len, u, 0));
-            if gi(reach, u, 0) == 1 && gi(ne, u, FIP_K[#none]) >= 0 && bl > 0 {
+            if gi(rch, u, 0) == 1 && gi(ne, u, -1) >= 0 && bl > 0 {
                 t = bs + bl - 1;
-                op = gi(f.ops, t, FIP_K[#none]);
+                op = gi(f.ops, t, -1);
                 if op == IR[#jmp] {
-                    (a1, r1, n1, d1) = relax_edge(u, gi(f.a0, t, FIP_K[#none]), nb, ba, br, a, re, ne);
+                    (a1, r1, n1, d1) = relax_edge(u, gi(f.a0, t, -1), nb, ba, br, a, re, ne);
                     (a', re', ne', did') = (a1, r1, n1, did || d1);
                 } else if op == IR[#br_if] {
-                    (a1, r1, n1, d1) = relax_edge(u, gi(f.a1, t, FIP_K[#none]), nb, ba, br, a, re, ne);
-                    (a2, r2, n2, d2) = relax_edge(u, gi(f.a2, t, FIP_K[#none]), nb, ba, br, a1, r1, n1);
+                    (a1, r1, n1, d1) = relax_edge(u, gi(f.a1, t, -1), nb, ba, br, a, re, ne);
+                    (a2, r2, n2, d2) = relax_edge(u, gi(f.a2, t, -1), nb, ba, br, a1, r1, n1);
                     (a', re', ne', did') = (a2, r2, n2, did || d1 || d2);
                 };
             };
@@ -416,22 +289,14 @@ local compute_path_deltas(f: IrFunc, reach: [int], allocs: [AllocSite], pairs: [
         initial .pds: [PathDelta] = [];
         initial .mx = 0;
         while b < nb;
-        if gi(reach, b, 0) == 1 {
+        if gi(rch, b, 0) == 1 {
             nd = gi(fin.mn, b, 0);
-            if nd > mx {
-                mx' = nd;
-            };
+            mx' = if nd > mx then nd else mx;
             (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-            top = if bl > 0 then gi(f.ops, bs + bl - 1, FIP_K[#none]) else FIP_K[#none];
+            top = if bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1;
             if top >= IR[#ret] && top <= IR[#tail_call_indirect] {
-                pds' = pds.push(
-                    PathDelta(
-                        exit_block: b,
-                        allocs: gi(fin.ma, b, 0),
-                        reused: gi(fin.mr, b, 0),
-                        net_delta: nd,
-                    ),
-                );
+                (ea, er) = (gi(fin.ma, b, 0), gi(fin.mr, b, 0));
+                pds' = pds.push(PathDelta(exit_block: b, allocs: ea, reused: er, net_delta: nd));
             };
         };
     };
@@ -441,49 +306,36 @@ local compute_path_deltas(f: IrFunc, reach: [int], allocs: [AllocSite], pairs: [
 /// Checks the `@inPlace` FP² net-zero heap allocation contract on [fn], returning matched reuse pairs,
 /// per-exit-path net allocation deltas, and `#fipAllocLeak(alloc_idx)` / `#fipSharedEscapes(vreg)` witnesses.
 check_fip_inplace_contract(fn: IrFunc, exts: ExtPool, fn_cnt: int, param_sizes: [int]) -> FipContractResult {
-    if fn.ops.len == 0 || fn.num_blocks <= 0 { invalid_contract(fn.cryptosafe) } else {
-        if !(ir_validate(fn) is [int]) { invalid_contract(fn.cryptosafe) } else {
-            match ir_build_block_map(fn) {
-                #invalidIr -> invalid_contract(fn.cryptosafe),
-                vblk -> match ir_build_dom_tree(fn) {
-                    #invalidIr -> invalid_contract(fn.cryptosafe),
-                    dom -> {
-                        reach = si(bfs_succs_avoiding(fn, 0, FIP_K[#none]), 0, 1);
-                        sizes = infer_vreg_sizes(fn, exts, fn_cnt, param_sizes);
-                        sites = scan_fip_sites(fn, exts, fn_cnt, vblk, reach, sizes);
-                        pairs = if fn.cryptosafe { [] } else {
-                            pair_drops_and_allocs(fn, dom, sites.drops, sites.allocs)
-                        };
-                        (pds, mx) = compute_path_deltas(fn, reach, sites.allocs, pairs);
-                        d0 = loop i {
-                            initial .ds: [FipDiag] = [];
-                            while i < sites.shared_bases.len;
-                            ds' = ds.push(#fipSharedEscapes(sites.shared_bases[i]));
-                        }.ds;
-                        paired = loop k {
-                            initial .pm = fill_ints(fn.ops.len, 0);
-                            while k < pairs.len;
-                            pm' = si(pm, pairs[k].alloc_idx, 1);
-                        }.pm;
-                        diags = loop i {
-                            initial .ds = d0;
-                            while i < sites.allocs.len;
-                            aidx = sites.allocs[i].idx;
-                            if gi(paired, aidx, 0) == 0 {
-                                ds' = ds.push(#fipAllocLeak(aidx));
-                            };
-                        }.ds;
-                        FipContractResult(
-                            ok: mx == 0 && diags.len == 0,
-                            max_net_delta: mx,
-                            pairs:,
-                            path_deltas: pds,
-                            diags:,
-                            skipped_cryptosafe: fn.cryptosafe,
-                        )
-                    },
-                },
-            }
+    if fn.ops.len == 0 || fn.num_blocks <= 0 || !(ir_validate(fn) is [int]) {
+        invalid_contract(fn.cryptosafe)
+    } else {
+        match (ir_build_block_map(fn), ir_build_dom_tree(fn)) {
+            ((vb is [int]), (dom is DomTree)) -> {
+                rch = si(rc_bfs_succs_avoiding(fn, 0, -1), 0, 1);
+                sz = infer_vreg_sizes(fn, exts.names, fn_cnt, param_sizes);
+                (dr, al, sh) = scan_fip_sites(fn, exts.names, fn_cnt, vb, rch, sz);
+                ps = if fn.cryptosafe then [] else pair_drops_allocs(fn, dom, dr, al);
+                (pds, mx) = compute_path_deltas(fn, rch, al, ps);
+                pm = loop k {
+                    initial .m = fill_ints(fn.ops.len, 0);
+                    while k < ps.len;
+                    m' = si(m, ps[k].alloc_idx, 1);
+                }.m;
+                ds = loop i {
+                    initial .d: [FipDiag] = for j in 0..<sh.len { #fipSharedEscapes(sh[j]) };
+                    while i < al.len;
+                    d' = if gi(pm, al[i].idx, 0) == 0 then d.push(#fipAllocLeak(al[i].idx)) else d;
+                }.d;
+                FipContractResult(
+                    ok: mx == 0 && ds.len == 0,
+                    max_net_delta: mx,
+                    pairs: ps,
+                    path_deltas: pds,
+                    diags: ds,
+                    skipped_cryptosafe: fn.cryptosafe,
+                )
+            },
+            _ -> invalid_contract(fn.cryptosafe),
         }
     }
 }
@@ -496,3 +348,136 @@ match_perceus_reuse_pairs(
     fn_cnt: int,
     param_sizes: [int],
 ) -> [ReusePair] = check_fip_inplace_contract(fn, exts, fn_cnt, param_sizes).pairs;
+
+/// BFS over CFG blocks reachable from [src_b] avoiding every block `b` with `blocked[b] != 0`.
+sroa_bfs_avoid_mask(f: IrFunc, src_b: int, blocked: [int]) -> [int] {
+    nb = f.num_blocks;
+    if src_b < 0 || src_b >= nb || gi(blocked, src_b, 0) != 0 { fill_ints(nb, 0) } else {
+        loop h {
+            initial .vis = fill_ints(nb, 0);
+            initial .q = [src_b];
+            while h < q.len;
+            b = gi(q, h, -1);
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            (ti, op) = (bs + bl - 1, if bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1);
+            s0 = if op == IR[#jmp] then gi(f.a0, ti, -1) else if op == IR[#br_if] then gi(
+                f.a1,
+                ti,
+                -1,
+            ) else -1;
+            s1 = if op == IR[#br_if] then gi(f.a2, ti, -1) else -1;
+            (v1, q1) = if s0 >= 0 && s0 < nb && gi(blocked, s0, 0) == 0 && gi(vis, s0, 1) == 0 {
+                (si(vis, s0, 1), q.push(s0))
+            } else { (vis, q) };
+            (vis', q') = if s1 >= 0 && s1 < nb && gi(blocked, s1, 0) == 0 && gi(v1, s1, 1) == 0 {
+                (si(v1, s1, 1), q1.push(s1))
+            } else { (v1, q1) };
+        }.vis
+    }
+}
+
+/// Returns `true` iff any exit block (`ret`/`ret_word`/`tail_call*`) is reachable from [src_b] avoiding
+/// blocks in [blocked].
+sroa_can_reach_exit_avoid(f: IrFunc, src_b: int, blocked: [int]) -> bool = src_b >= 0
+    && src_b < f.num_blocks
+    && gi(blocked, src_b, 0) == 0
+    && {
+        vis = si(sroa_bfs_avoid_mask(f, src_b, blocked), src_b, 1);
+        loop b {
+            initial .hit = false;
+            while b < f.num_blocks && !hit;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            top = if gi(vis, b, 0) != 0 && bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1;
+            hit' = top >= IR[#ret] && top <= IR[#tail_call_indirect];
+        }.hit
+    };
+
+local push_sh(f: IrFunc, vm: [int], acc: IrFunc, idx: int, sb: int) -> IrFunc {
+    a1 = rc_push_inst(f, vm, acc, idx);
+    (last, op) = (a1.ops.len - 1, gi(a1.ops, a1.ops.len - 1, -1));
+    if op == IR[#jmp] && gi(a1.a0, last, 0) > sb {
+        a1 with { a0 = si(a1.a0, last, gi(a1.a0, last, 0) + 3) }
+    } else if op == IR[#br_if] {
+        (t1, t2) = (gi(a1.a1, last, 0), gi(a1.a2, last, 0));
+        a1 with {
+            a1 = si(a1.a1, last, if t1 > sb then t1 + 3 else t1),
+            a2 = si(a1.a2, last, if t2 > sb then t2 + 3 else t2),
+        }
+    } else { a1 }
+}
+
+local emit_steal_dm(h0: IrFunc, dup: int, sb: int, s_ba: int, s_ld: int, fp: int) -> (IrFunc, int, int, int) {
+    hp = fp == 0 || fp == 1;
+    (h1, v_rc) = fs_emit_raw(h0, IR[#load_i64], s_ba, 0, 0, -16);
+    (h2, v_c1) = fs_emit_raw(h1, IR[#const_i64], 0, 0, 0, 1);
+    (h3, v_u) = fs_emit_raw(h2, IR[#cmp], v_rc, v_c1, CC[#e], 0);
+    (h4, v_mt) = fs_emit_raw(h3, IR[#load_i64], s_ba, 0, 0, -8);
+    (h5, v_c7) = fs_emit_raw(h4, IR[#const_i64], 0, 0, 0, 7);
+    (h6, v_kd) = fs_emit_raw(h5, IR[#and], v_mt, v_c7, 0, 0);
+    (h7, v_c5) = fs_emit_raw(h6, IR[#const_i64], 0, 0, 0, 5);
+    (h8, v_ib) = fs_emit_raw(h7, IR[#cmp], v_kd, v_c5, CC[#e], 0);
+    (h9, v_bit) = fs_emit_raw(h8, IR[#const_i64], 0, 0, 0, shl(1, 16 + fp));
+    (h10, v_hb) = fs_emit_raw(h9, IR[#and], v_mt, v_bit, 0, 0);
+    (h11, v_z0) = fs_emit_raw(h10, IR[#const_i64], 0, 0, 0, 0);
+    (h12, v_rcb) = fs_emit_raw(h11, IR[#cmp], v_hb, v_z0, CC[#ne], 0);
+    (h13, v_bok) = fs_emit_raw(h12, IR[#and], v_ib, v_rcb, 0, 0);
+    (h14, v_kok) = if hp {
+        (p1, v_pm) = fs_emit_raw(h13, IR[#const_i64], 0, 0, 0, if fp == 0 then 32751 else 32759);
+        (p2, v_pv) = fs_emit_raw(p1, IR[#and], v_mt, v_pm, 0, 0);
+        (p3, v_pe) = fs_emit_raw(p2, IR[#const_i64], 0, 0, 0, if fp == 0 then 14 else 22);
+        (p4, v_pok) = fs_emit_raw(p3, IR[#cmp], v_pv, v_pe, CC[#e], 0);
+        fs_emit_raw(p4, IR[#or], v_bok, v_pok, 0, 0)
+    } else { (h13, v_bok) };
+    (h15, v_ok) = fs_emit_raw(h14, IR[#and], v_u, v_kok, 0, 0);
+    (h16, _) = fs_emit_raw(h15, IR[#br_if], v_ok, sb + 1, sb + 2, 0);
+    s1 = h16.ops.len;
+    (t1, _) = fs_emit_raw(h16, IR[#store_i64], s_ba, v_z0, 0, fp * FIP_K[#wb]);
+    (t2, v_cb) = if hp {
+        (q1, v_pb) = fs_emit_raw(t1, IR[#const_i64], 0, 0, 0, if fp == 0 then 8 else 16);
+        fs_emit_raw(q1, IR[#select], v_ib, v_bit, v_pb, 0)
+    } else { (t1, v_bit) };
+    (t3, v_nm) = fs_emit_raw(t2, IR[#xor], v_mt, v_cb, 0, 0);
+    (t4, _) = fs_emit_raw(t3, IR[#store_i64], s_ba, v_nm, 0, -8);
+    (t5, _) = fs_emit_raw(t4, IR[#jmp], sb + 3, 0, 0, 0);
+    s2 = t5.ops.len;
+    t6 = t5 with { call_args = t5.call_args.push(s_ld) };
+    (d1, _) = fs_emit_raw(t6, IR[#call], dup, t5.call_args.len, 1, IR_RC_DUP_INLINE);
+    (d2, _) = fs_emit_raw(d1, IR[#jmp], sb + 3, 0, 0, 0);
+    (d2, s1, s2, d2.ops.len)
+}
+
+local push_rng(f: IrFunc, vm: [int], a0: IrFunc, lo: int, hi: int, sb: int) -> IrFunc = loop j {
+    initial .ia = a0;
+    while lo + j < hi;
+    ia' = push_sh(f, vm, ia, lo + j, sb);
+}.ia;
+
+/// Replaces `s1_rc_dup(ld)` at instruction [di] in block [sb] with an inline `rc == 1` box/pair field-steal
+/// diamond on `(ba, fp)`.
+sroa_steal_at_dup(f: IrFunc, dup: int, sb: int, di: int, ld: int, ba: int, fp: int) -> IrFunc {
+    add_n = if fp == 0 || fp == 1 then 27 else 20;
+    vm = for i in 0..<f.ops.len { if i < di then i else if i == di then -1 else i + add_n };
+    (s_ba, s_ld) = (gi(vm, ba, ba), gi(vm, ld, ld));
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        if b != sb {
+            a2 = push_rng(f, vm, acc, bs, bs + bl, sb);
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        } else {
+            h0 = push_rng(f, vm, acc, bs, di, sb);
+            (d2, s1, s2, s3) = emit_steal_dm(h0, dup, sb, s_ba, s_ld, fp);
+            tl = push_rng(f, vm, d2, di + 1, bs + bl, sb);
+            acc' = tl with {
+                num_blocks = tl.num_blocks + 4,
+                block_start = tl.block_start.push(ns).push(s1).push(s2).push(s3),
+                block_len = tl.block_len.push(s1 - ns).push(s2 - s1).push(s3 - s2).push(tl.ops.len - s3),
+            };
+        };
+    }.acc
+}
