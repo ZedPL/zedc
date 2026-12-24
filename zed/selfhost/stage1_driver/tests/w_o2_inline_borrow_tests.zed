@@ -1,0 +1,242 @@
+//! Wave O2 unit, regression, and end-to-end tests for:
+//! 1) Expanded inliner budgets (`ir_opt_inline.zed`: >56 ops / >6 blocks + 3-round chains),
+//! 2) Interprocedural RC borrow analysis edge cases (`rc_borrow_analyze.zed`: interleaved `s1_int_dup`
+//!    prologue, `IR_SELECT`/`IR_JMP` phi negative controls, and `host_features` preservation),
+//! 3) Canonical multi-byte NOP sled compaction (`loop_align.zed`: `compact_unit_nop_sleds`), and
+//! 4) Scalar IR opt strengthening (`ir_opt_scalar.zed`: same-block `const_i64` dedup, `IR_AND(x, 0)`,
+//!    `IR_CMP` on large checked constants, and `IR_RC_DUP_INLINE`/`IR_RC_DROP_INLINE` cancellation).
+//!
+//! Pure module (`PortCaps = []`).
+
+import bytes_util.{fill_ints, gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import loop_align.{compact_unit_nop_sleds};
+import lower.{UnitImage};
+import lower_bigint.{IR_INT_CHECKED, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.compiler.{compile_source_to_elf64_obj};
+import stage1_driver.ir_build.{
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_inline.{is_inline_candidate, optimize_workspace_irs};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func_strict};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.rc_borrow_analyze.{rc_borrow_analyze_workspace, rc_infer_borrow_masks};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+
+local ir_valid_ok(f: IrFunc) -> bool = match ir_validate(f) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _t -> true,
+};
+
+local count_op(f: IrFunc, target: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == target {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local mk_sig(idx: int, nm: Utf8String) -> FnSig = empty_fn_sig() with {
+    name = nm,
+    export_name = nm,
+    sym_idx = idx,
+};
+
+/// Builds a 7-block, >60-op non-recursive helper (previously rejected by MAX_CALLEE_OPS=56 / BLKS=6).
+local build_large_helper_ir() -> IrFunc {
+    b0 = irb_new(false);
+    (b1, p0) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, c1) = irb_emit(b1, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+    st = loop k {
+        initial .b = b2;
+        initial .acc = p0;
+        while k < 6;
+        (ba, nxt) = irb_emit(b, IR[#add], TY[#i64], acc, c1, 0, 0, 0);
+        (bb, _) = irb_emit(ba, IR[#jmp], TY[#i64], k + 1, 0, 0, 0, 0);
+        bc = irb_close_block(bb);
+        (bd, _) = irb_open_block(bc);
+        (b', acc') = (bd, nxt);
+    };
+    st2 = loop k {
+        initial .b = st.b;
+        initial .acc = st.acc;
+        while k < 48;
+        (ba, nxt) = irb_emit(b, IR[#add], TY[#i64], acc, c1, 0, 0, 0);
+        (b', acc') = (ba, nxt);
+    };
+    (bf, _) = irb_emit(st2.b, IR[#ret], TY[#i64], st2.acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(bf))
+}
+
+/// Test 1: Expanded inliner budget accepts 7-block / 60+ op callee and inlines to 0 direct calls.
+test_inline_expanded_budget() -> bool {
+    helper = build_large_helper_ir();
+    b0 = irb_new(false);
+    (b1, p0) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (b2, cs, cl) = irb_push_call_args(b1, [p0]);
+    (b3, rv) = irb_emit(b2, IR[#call], TY[#i64], 0, cs, cl, 0, 0);
+    (b4, _) = irb_emit(b3, IR[#ret], TY[#i64], rv, 0, 0, 0, 0);
+    caller = irb_finish(irb_close_block(b4));
+    cand_ok = helper.ops.len > 56 && helper.num_blocks == 7 && is_inline_candidate(helper, 0);
+    fns = [mk_sig(0, "big_get_f"), mk_sig(1, "hot_caller")];
+    opt = optimize_workspace_irs(fns, [helper, caller], ext_pool_new());
+    cand_ok && ir_valid_ok(opt[1]) && count_op(opt[1], IR[#call]) == 0
+}
+
+/// Test 2: Interleaved `s1_int_dup` in dup-prologue is scanned cleanly; `IR_SELECT` blocks borrow;
+/// `host_features` is preserved across `apply_rewrite`.
+test_rc_borrow_regressions() -> bool {
+    ex0 = ext_pool_new();
+    (ex1, dup_rc) = ext_pool_intern(ex0, 3, "s1_rc_dup");
+    (ex2, drop_rc) = ext_pool_intern(ex1, 3, "s1_rc_drop");
+    (ex3, dup_int) = ext_pool_intern(ex2, 3, "s1_int_dup");
+    // fn 0: helper(arr, n) -> borrows arr (drops arr, returns n)
+    h0 = irb_new(false);
+    (h1, hp0) = irb_emit(h0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (h2, hp1) = irb_emit(h1, IR[#param], TY[#i64], 0, 0, 0, 1, 0);
+    (h3, hcs, hcl) = irb_push_call_args(h2, [hp0]);
+    (h4, _) = irb_emit(h3, IR[#call], TY[#i64], drop_rc, hcs, hcl, IR_RC_DROP_INLINE, 0);
+    (h5, _) = irb_emit(h4, IR[#ret], TY[#i64], hp1, 0, 0, 0, 0);
+    helper = irb_finish(irb_close_block(h5)) with { host_features = 7 };
+    // fn 1: caller(arr, n) -> s1_rc_dup(arr), s1_int_dup(n), call helper(arr, n), s1_rc_drop(arr)
+    c0 = irb_new(false);
+    (c1, cp0) = irb_emit(c0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (c2, cp1) = irb_emit(c1, IR[#param], TY[#i64], 0, 0, 0, 1, 0);
+    (c3, cs1, cl1) = irb_push_call_args(c2, [cp0]);
+    (c4, _) = irb_emit(c3, IR[#call], TY[#i64], dup_rc, cs1, cl1, IR_RC_DUP_INLINE, 0);
+    (c5, cs2, cl2) = irb_push_call_args(c4, [cp1]);
+    (c6, _) = irb_emit(c5, IR[#call], TY[#i64], dup_int, cs2, cl2, 0, 0);
+    (c7, cs3, cl3) = irb_push_call_args(c6, [cp0, cp1]);
+    (c8, crv) = irb_emit(c7, IR[#call], TY[#i64], 0, cs3, cl3, 0, 0);
+    (c9, cs4, cl4) = irb_push_call_args(c8, [cp0]);
+    (c10, _) = irb_emit(c9, IR[#call], TY[#i64], drop_rc, cs4, cl4, IR_RC_DROP_INLINE, 0);
+    (c11, _) = irb_emit(c10, IR[#ret], TY[#i64], crv, 0, 0, 0, 0);
+    caller = irb_finish(irb_close_block(c11));
+    // fn 2: sel_fn(c, p, q) -> select(c, p, q), drop(p) -> MUST NOT borrow p!
+    s0 = irb_new(false);
+    (s1, sp0) = irb_emit(s0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    (s2, sp1) = irb_emit(s1, IR[#param], TY[#i64], 0, 0, 0, 1, 0);
+    (s3, sp2) = irb_emit(s2, IR[#param], TY[#i64], 0, 0, 0, 2, 0);
+    (s4, sv) = irb_emit(s3, IR[#select], TY[#i64], sp0, sp1, sp2, 0, 0);
+    (s5, scs, scl) = irb_push_call_args(s4, [sp1]);
+    (s6, _) = irb_emit(s5, IR[#call], TY[#i64], drop_rc, scs, scl, IR_RC_DROP_INLINE, 0);
+    (s7, _) = irb_emit(s6, IR[#ret], TY[#i64], sv, 0, 0, 0, 0);
+    sel_fn = irb_finish(irb_close_block(s7));
+    fns = [mk_sig(0, "h"), mk_sig(1, "c"), mk_sig(2, "sel_fn")];
+    res = rc_borrow_analyze_workspace(fns, [helper, caller, sel_fn], ex3);
+    masks = rc_infer_borrow_masks(fns, [helper, caller, sel_fn], ex3);
+    gi(masks, 0, 0) == 1
+        && gi(masks, 1, 0) == 1
+        && gi(masks, 2, 0) == 0
+        && res.stripped_dups == 1
+        && res.stripped_drops == 2
+        && res.inserted_drops == 0
+        && res.irs[0].host_features == 7
+}
+
+local mk_unit(code: [int]) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features: 0,
+);
+
+/// Test 3: `compact_unit_nop_sleds` compacts an 11-byte `0x90` sled into `9B + 2B` canonical NOPs while
+/// preserving exact length, relocations, and never merging across a branch target.
+test_compact_unit_nop_sleds() -> bool {
+    // 11 x 0x90 followed by 0xC3 (ret) -> 9B (66 0F 1F 84 00 00 00 00 00) + 2B (66 90) + C3
+    code11 = [144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 144, 195];
+    u0 = mk_unit(code11);
+    u1 = compact_unit_nop_sleds(u0);
+    c1_ok = u1.code.len == 12
+        && gi(u1.code, 0, 0) == 102
+        && gi(u1.code, 1, 0) == 15
+        && gi(u1.code, 2, 0) == 31
+        && gi(u1.code, 9, 0) == 102
+        && gi(u1.code, 10, 0) == 144
+        && gi(u1.code, 11, 0) == 195;
+    // Negative control: `jmp +1` (EB 01) jumps into the middle of two `0x90`s -> MUST NOT merge them!
+    code_br = [235, 1, 144, 144, 195];
+    u2 = mk_unit(code_br);
+    u3 = compact_unit_nop_sleds(u2);
+    br_ok = u3.code.len == 5 && gi(u3.code, 2, 0) == 144 && gi(u3.code, 3, 0) == 144;
+    c1_ok && br_ok
+}
+
+/// Test 4: Same-block `IR_CONST_I64` dedup, `IR_AND(x, 0) -> 0`, `IR_CMP` on large checked constants, and
+/// inline `IR_RC_DUP_INLINE`/`IR_RC_DROP_INLINE` cancellation across `s1_f64_to_bits`.
+test_scalar_const_dedup_and_fold() -> bool {
+    ex0 = ext_pool_new();
+    (ex1, dup_rc) = ext_pool_intern(ex0, 1, "s1_rc_dup");
+    (ex2, drop_rc) = ext_pool_intern(ex1, 1, "s1_rc_drop");
+    (ex3, f64_bits) = ext_pool_intern(ex2, 1, "s1_f64_to_bits");
+    b0 = irb_new(false);
+    (b1, p0) = irb_emit(b0, IR[#param], TY[#i64], 0, 0, 0, 0, 0);
+    // Inline dup -> pure s1_f64_to_bits -> inline drop (should cancel!)
+    (b2, cs1, cl1) = irb_push_call_args(b1, [p0]);
+    (b3, _) = irb_emit(b2, IR[#call], TY[#i64], dup_rc, cs1, cl1, IR_RC_DUP_INLINE, 0);
+    (b4, cs2, cl2) = irb_push_call_args(b3, [p0]);
+    (b5, _) = irb_emit(b4, IR[#call], TY[#i64], f64_bits, cs2, cl2, 0, 0);
+    (b6, cs3, cl3) = irb_push_call_args(b5, [p0]);
+    (b7, _) = irb_emit(b6, IR[#call], TY[#i64], drop_rc, cs3, cl3, IR_RC_DROP_INLINE, 0);
+    // Duplicate const_i64 42 + IR_AND(p0, 0) + IR_CMP(0, 4294967295, checked)
+    (b8, ca) = irb_emit(b7, IR[#const_i64], TY[#i64], 0, 0, 0, 42, 0);
+    (b9, cb) = irb_emit(b8, IR[#const_i64], TY[#i64], 0, 0, 0, 42, 0);
+    (b10, c0) = irb_emit(b9, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+    (b11, cbig) = irb_emit(b10, IR[#const_i64], TY[#i64], 0, 0, 0, 4294967295, 0);
+    (b12, z_and) = irb_emit(b11, IR[#and], TY[#i64], p0, c0, 0, 0, 0);
+    (b13, cmp_v) = irb_emit(b12, IR[#cmp], TY[#i64], c0, cbig, CC[#l], IR_INT_CHECKED, 0);
+    (b14, s1) = irb_emit(b13, IR[#add], TY[#i64], ca, cb, 0, 0, 0);
+    (b15, s2) = irb_emit(b14, IR[#add], TY[#i64], s1, z_and, 0, 0, 0);
+    (b16, s3) = irb_emit(b15, IR[#add], TY[#i64], s2, cmp_v, 0, 0, 0);
+    (b17, _) = irb_emit(b16, IR[#ret], TY[#i64], s3, 0, 0, 0, 0);
+    irf = irb_finish(irb_close_block(b17));
+    match optimize_ir_func_strict(irf, ex3, 1) {
+        #invalidIr -> false,
+        #cryptoViolation -> false,
+        opt -> ir_valid_ok(opt)
+            && count_op(opt, IR[#call]) == 1
+            && count_op(opt, IR[#and]) == 0
+            && count_op(opt, IR[#cmp]) == 0
+            && count_op(opt, IR[#const_i64]) == 1
+            && gi(opt.imm, 2, 0) == 85,
+    }
+}
+
+/// Test 5: End-to-end `compile_source_to_elf64_obj` exercises borrow analysis + inlining + NOP compaction.
+test_e2e_compile_source() -> bool {
+    src = "local helper(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;\n"
+        ++ "main() -> int {\n"
+        ++ "    a = [10, 20, 30];\n"
+        ++ "    loop i { initial .s = 0; while i < 3; s' = s + helper(a, i); }.s\n"
+        ++ "}\n";
+    match compile_source_to_elf64_obj(src) {
+        #err(_) -> false,
+        elf -> elf.len >= 256
+            && gi(elf, 0, 0) == 127
+            && gi(elf, 1, 0) == 69
+            && gi(elf, 2, 0) == 76
+            && gi(elf, 3, 0) == 70,
+    }
+}
+
+/// Native test runner returning `0` when all 5 Wave O2 tests pass.
+main() -> int = (if test_inline_expanded_budget() then 0 else 1)
+    + (if test_rc_borrow_regressions() then 0 else 2)
+    + (if test_compact_unit_nop_sleds() then 0 else 4)
+    + (if test_scalar_const_dedup_and_fold() then 0 else 8)
+    + (if test_e2e_compile_source() then 0 else 16);
