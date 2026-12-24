@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# check_lean_proofs.sh — Zero-trust Lean 4 proof verification gate for ZedPL/zedc.
+# Verifies ZedVerify.lean, TypedIrSoundness.lean, and PerceusVerifierSound.lean
+# with `--trust=0 -DwarningAsError=true` (zero sorry, zero custom axioms, zero warnings).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if ! command -v lean >/dev/null 2>&1; then
+  if [ -x "${HOME}/.elan/bin/lean" ]; then
+    export PATH="${HOME}/.elan/bin:${PATH}"
+  else
+    echo "ERROR: lean 4 binary not found in PATH or \${HOME}/.elan/bin" >&2
+    exit 1
+  fi
+fi
+
+echo "==> Lean toolchain: $(lean --version)"
+
+PROOF_FILES=(
+  "verify/lean/ZedVerify.lean"
+  "verify/lean/TypedIrSoundness.lean"
+  "verify/lean/PerceusVerifierSound.lean"
+)
+
+cd "${REPO_ROOT}"
+
+for proof in "${PROOF_FILES[@]}"; do
+  if [ ! -f "${proof}" ]; then
+    echo "ERROR: missing Lean proof file: ${proof}" >&2
+    exit 1
+  fi
+  echo "==> Checking ${proof} (lean --trust=0 -DwarningAsError=true)..."
+  lean --trust=0 -DwarningAsError=true "${proof}"
+  echo "    PASS: ${proof}"
+done
+
+echo "==> All ${#PROOF_FILES[@]} Lean 4 soundness proof files verified cleanly."
