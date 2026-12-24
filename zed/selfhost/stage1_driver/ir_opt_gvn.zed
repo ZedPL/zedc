@@ -1,0 +1,388 @@
+//! Wave W7 fail-closed Low-ZIR Dominator-Tree Global Value Numbering (GVN) & Pure CSE pass (`PortCaps = []`).
+//!
+//! Pure, fail-closed transformation over SSA Low-ZIR (`IrFunc`):
+//! - Skips `@cryptosafe` functions verbatim (`fns_skipped_cryptosafe += 1`) and never deduplicates or
+//!   canonicalizes `#secret`-tainted instructions.
+//! - Walks basic blocks in dominator-tree DFS preorder (`ir_build_dom_tree`) with a scoped value-number table
+//!   (pushed on block entry, restored on subtree exit so non-dominating siblings never collide).
+//! - Canonicalizes commutative pure ops (`IR_ADD`, `IR_MUL`, `IR_AND`, `IR_OR`, `IR_XOR`, `IR_FADD`,
+//!   `IR_FMUL`, and `IR_CMP` with `CC[#e]`/`CC[#ne]`) by sorting `(min(a0, a1), max(a0, a1))`.
+//! - Deduplicates dominating pure `i64`/`f64` ALU ops, `IR_CONST_I64`, `IR_CONST_F64`, `IR_RODATA_ADDR`,
+//!   `IR_I2F`, `IR_F2I`, `IR_F64_TO_BITS`, `IR_F64_FROM_BITS`, `IR_CMP`, and `IR_FCMP` (rejecting
+//!   `IR_INT_CHECKED` ops, calls, loads, stores, wipes, and `#secret` ops), compacts eliminated ops with
+//!   exact SSA vreg remapping, and gates every rewrite on `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_validate};
+import span.types.{span_int_to_dec};
+
+/// Sentinel for an absent vreg index or cleared value-number table slot.
+local GVN_NONE = -1;
+
+/// Summary counters returned by [optimize_gvn_fn] and [optimize_gvn_workspace].
+///
+/// ## Fields
+/// - [ops_eliminated]: Number of redundant pure Low-ZIR instructions eliminated via dominating GVN/CSE.
+/// - [comm_canonicalized]: Number of commutative pure ops whose operands were swapped into canonical order.
+/// - [fns_optimized]: Number of functions modified and validated by this pass.
+/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions skipped verbatim.
+struct GvnStats {
+    ops_eliminated: int,
+    comm_canonicalized: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [GvnStats] record.
+///
+/// ## Returns
+/// A [GvnStats] with all counters initialized to `0`.
+gvn_stats_zero() -> GvnStats = GvnStats(
+    ops_eliminated: 0,
+    comm_canonicalized: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local add_gvn_stats(a: GvnStats, b: GvnStats) -> GvnStats = GvnStats(
+    ops_eliminated: a.ops_eliminated + b.ops_eliminated,
+    comm_canonicalized: a.comm_canonicalized + b.comm_canonicalized,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Mutable-style scoped DFS state carried across the dominator-tree preorder walk.
+local struct WalkState {
+    vn: Map(Utf8String, int),
+    undo_keys: [Utf8String],
+    scope_tout: [int],
+    scope_mark: [int],
+    sp: int,
+    dead: [int],
+    alias: [int],
+    swap_comm: [int],
+    ops_elim: int,
+    comm_canon: int,
+}
+
+local is_comm_gvn_op(op: int, cc: int) -> bool = op == IR[#add]
+    || op == IR[#mul]
+    || op == IR[#and]
+    || op == IR[#or]
+    || op == IR[#xor]
+    || op == IR[#fadd]
+    || op == IR[#fmul]
+    || op == IR[#cmp] && (cc == CC[#e] || cc == CC[#ne]);
+
+local is_imm_key_op(op: int) -> bool = op == IR[#const_i64] || op == IR[#const_f64] || op == IR[#rodata_addr];
+
+local is_pure_gvn_op(op: int, im: int) -> bool = if is_imm_key_op(op) { true } else if im != 0 {
+    false
+} else {
+    op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#mul]
+        || op == IR[#and]
+        || op == IR[#or]
+        || op == IR[#xor]
+        || op == IR[#neg]
+        || op == IR[#shl]
+        || op == IR[#sar]
+        || op == IR[#shr]
+        || op == IR[#cmp]
+        || op == IR[#select]
+        || op == IR[#fadd]
+        || op == IR[#fsub]
+        || op == IR[#fmul]
+        || op == IR[#fdiv]
+        || op == IR[#fsqrt]
+        || op == IR[#fcmp]
+        || op == IR[#i2f]
+        || op == IR[#f2i]
+        || op == IR[#fma]
+        || op == IR[#popcnt]
+        || op == IR[#lzcnt]
+        || op == IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits]
+};
+
+local vn_key(op: int, ty: int, n0: int, n1: int, n2: int, im_k: int) -> Utf8String = span_int_to_dec(op)
+    ++ ":"
+    ++ span_int_to_dec(ty)
+    ++ ":"
+    ++ span_int_to_dec(n0)
+    ++ ":"
+    ++ span_int_to_dec(n1)
+    ++ ":"
+    ++ span_int_to_dec(n2)
+    ++ ":"
+    ++ span_int_to_dec(im_k);
+
+local dom_preorder_blocks(nb: int, dom: DomTree) -> [int] = loop b {
+    initial .ord = fill_ints(nb, GVN_NONE);
+    while b < nb;
+    t = gi(dom.tin, b, 0) - 1;
+    if t >= 0 && t < nb {
+        ord' = si(ord, t, b);
+    };
+}.ord;
+
+local resolve_alias(alias: [int], v: int) -> int {
+    a = gi(alias, v, GVN_NONE);
+    if a >= 0 then a else v
+}
+
+local pop_exited_scopes(st: WalkState, cur_tin: int) -> WalkState {
+    res = loop {
+        initial .vn = st.vn;
+        initial .uk = st.undo_keys;
+        initial .sp = st.sp;
+        while sp > 0 && gi(st.scope_tout, sp - 1, 0) < cur_tin;
+        mark = gi(st.scope_mark, sp - 1, 0);
+        vn2 = loop k {
+            initial .m = vn;
+            while mark + k < uk.len;
+            m' = m.set(uk[mark + k], GVN_NONE);
+        }.m;
+        vn' = vn2;
+        uk' = uk.slice(0, mark);
+        sp' = sp - 1;
+    };
+    st with { vn = res.vn, undo_keys = res.uk, sp = res.sp }
+}
+
+local process_block_gvn(st0: WalkState, f: IrFunc, taint: [int], blk: int) -> WalkState {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    loop k {
+        initial .st = st0;
+        while k < bl;
+        i = bs + k;
+        op = gi(f.ops, i, GVN_NONE);
+        im = gi(f.imm, i, 0);
+        is_sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+        if !is_sec && is_pure_gvn_op(op, im) {
+            (ty, r0, r1, r2) = (gi(f.types, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+            u0 = if ir_uses_a0(op) then resolve_alias(st.alias, r0) else 0;
+            u1 = if ir_uses_a1(op) then resolve_alias(st.alias, r1) else 0;
+            u2 = if ir_uses_a2(op) { resolve_alias(st.alias, r2) } else if op == IR[#cmp] || op == IR[#fcmp] {
+                r2
+            } else { 0 };
+            swapped = is_comm_gvn_op(op, r2) && u0 > u1;
+            (n0, n1) = if swapped then (u1, u0) else (u0, u1);
+            im_k = if is_imm_key_op(op) then im else 0;
+            key = vn_key(op, ty, n0, n1, u2, im_k);
+            hit = match st.vn.get(key) { #notFound -> GVN_NONE, v -> v };
+            if hit >= 0 && hit < i {
+                st' = st with {
+                    dead = si(st.dead, i, 1),
+                    alias = si(st.alias, i, hit),
+                    ops_elim = st.ops_elim + 1,
+                    comm_canon = st.comm_canon + (if swapped then 1 else 0),
+                };
+            } else {
+                st' = st with {
+                    vn = st.vn.set(key, i),
+                    undo_keys = st.undo_keys.push(key),
+                    swap_comm = if swapped then si(st.swap_comm, i, 1) else st.swap_comm,
+                    comm_canon = st.comm_canon + (if swapped then 1 else 0),
+                };
+            };
+        };
+    }.st
+}
+
+local run_dom_dfs_gvn(f: IrFunc, dom: DomTree, taint: [int]) -> WalkState {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    order = dom_preorder_blocks(nb, dom);
+    init_vn: Map(Utf8String, int) = {};
+    init_uk: [Utf8String] = [];
+    st0 = WalkState(
+        vn: init_vn,
+        undo_keys: init_uk,
+        scope_tout: fill_ints(nb, 0),
+        scope_mark: fill_ints(nb, 0),
+        sp: 0,
+        dead: fill_ints(n, 0),
+        alias: fill_ints(n, GVN_NONE),
+        swap_comm: fill_ints(n, 0),
+        ops_elim: 0,
+        comm_canon: 0,
+    );
+    loop idx {
+        initial .st = st0;
+        while idx < nb;
+        b = gi(order, idx, GVN_NONE);
+        if b >= 0 {
+            btin = gi(dom.tin, b, 1);
+            btout = gi(dom.tout, b, btin);
+            st1 = pop_exited_scopes(st, btin);
+            st2 = st1 with {
+                scope_tout = si(st1.scope_tout, st1.sp, btout),
+                scope_mark = si(st1.scope_mark, st1.sp, st1.undo_keys.len),
+                sp = st1.sp + 1,
+            };
+            st' = process_block_gvn(st2, f, taint, b);
+        };
+    }.st
+}
+
+local build_vmap(n: int, dead: [int], alias: [int]) -> [int] {
+    p = loop i {
+        initial .vm = fill_ints(n, GVN_NONE);
+        initial .nv = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (vm', nv') = (si(vm, i, nv), nv + 1);
+        };
+    };
+    loop i {
+        initial .v = p.vm;
+        while i < n;
+        a = gi(alias, i, GVN_NONE);
+        if a >= 0 {
+            v' = si(v, i, gi(p.vm, a, GVN_NONE));
+        };
+    }.v
+}
+
+local push_inst(f: IrFunc, vm: [int], swap_comm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, GVN_NONE) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, GVN_NONE), gi(f.phi_srcs, u1 + k, GVN_NONE));
+            (ds', ss') = (ds.push(gi(vm, d, GVN_NONE)), ss.push(gi(vm, s, GVN_NONE)));
+        };
+        (acc.call_args, pr.ds, pr.ss, u0, if u2 > 0 then base else 0, u2)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, u1, u2)
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, GVN_NONE), GVN_NONE));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        a1m = if ir_uses_a1(op) then gi(vm, u1, GVN_NONE) else u1;
+        a2m = if ir_uses_a2(op) then gi(vm, u2, GVN_NONE) else u2;
+        (o0, o1) = if gi(swap_comm, idx, 0) != 0 then (a1m, a0m) else (a0m, a1m);
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, o0, o1, a2m)
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+local rebuild_ir(f: IrFunc, dead: [int], alias: [int], swap_comm: [int]) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vmap = build_vmap(n, dead, alias);
+    empty = f with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        call_args = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    loop b {
+        initial .acc = empty;
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        acc2 = loop k {
+            initial .ia = acc;
+            while k < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                ia' = push_inst(f, vmap, swap_comm, ia, bs + k);
+            };
+        }.ia;
+        acc' = acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(acc2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Runs the fail-closed Dominator-Tree GVN & Pure CSE pass on a single Low-ZIR `IrFunc` [irf].
+///
+/// ## Params
+/// - [irf]: Input Low-ZIR function.
+///
+/// ## Returns
+/// Pair `(optimized_ir, stats)`; skips `@cryptosafe` functions verbatim and fails closed to
+/// `(irf, gvn_stats_zero())` if `ir_validate` or `ir_build_dom_tree` rejects.
+optimize_gvn_fn(irf: IrFunc) -> (IrFunc, GvnStats) {
+    if irf.cryptosafe { (irf, gvn_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len <= 0
+        || irf.num_blocks <= 0 { (irf, gvn_stats_zero()) } else {
+        match ir_validate(irf) {
+            #invalidIr -> (irf, gvn_stats_zero()),
+            #cryptoViolation -> (irf, gvn_stats_zero()),
+            taint -> match ir_build_dom_tree(irf) {
+                #invalidIr -> (irf, gvn_stats_zero()),
+                dom -> {
+                    res = run_dom_dfs_gvn(irf, dom, taint);
+                    if res.ops_elim == 0 && res.comm_canon == 0 { (irf, gvn_stats_zero()) } else {
+                        cand = rebuild_ir(irf, res.dead, res.alias, res.swap_comm);
+                        if ir_validate(cand) is [int] {
+                            (
+                                cand,
+                                GvnStats(
+                                    ops_eliminated: res.ops_elim,
+                                    comm_canonicalized: res.comm_canon,
+                                    fns_optimized: 1,
+                                    fns_skipped_cryptosafe: 0,
+                                ),
+                            )
+                        } else { (irf, gvn_stats_zero()) }
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Runs [optimize_gvn_fn] across every Low-ZIR `IrFunc` in [irs], aggregating [GvnStats].
+///
+/// ## Params
+/// - [irs]: Array of Low-ZIR functions to optimize.
+///
+/// ## Returns
+/// Pair `(optimized_irs, aggregate_stats)`.
+optimize_gvn_workspace(irs: [IrFunc]) -> ([IrFunc], GvnStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = gvn_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_gvn_fn(irs[i]);
+        (out', tot') = (out.push(opt_fn), add_gvn_stats(tot, st));
+    };
+    (res.out, res.tot)
+}
