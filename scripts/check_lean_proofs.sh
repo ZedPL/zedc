@@ -29,6 +29,7 @@ PROOF_FILES=(
   "verify/lean/WaveO2DOptSound.lean"
   "verify/lean/WaveO4OptSound.lean"
   "verify/lean/X64AbiColdSound.lean"
+  "verify/lean/SsaLoopUnrollSound.lean"
 )
 
 cd "${REPO_ROOT}"
