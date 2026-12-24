@@ -1,0 +1,475 @@
+//! Unit, boundary, flag-safety, `@cryptosafe`, and `mop_verify` tests for x86-64 superoptimization, short
+//! `rel8` branch relaxation, hot/cold PGO block layout, and loop alignment. Pure (`PortCaps = []`).
+
+import branch_relax.{
+    verify_x64_relaxed,
+    x64_bbuf_jcc,
+    x64_bbuf_jmp,
+    x64_bbuf_label,
+    x64_bbuf_new,
+    x64_bbuf_push_bytes,
+    x64_disp_fits_rel8,
+    x64_relax_and_emit,
+};
+import bytes_util.{EXT_OP, append_ints, fill_ints, gi, push_u32};
+import encode.{encode_inst};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK};
+import loop_align.{align_unit_loop_headers, align_unit_loop_headers_budget, compact_unit_nop_sleds};
+import lower.{UnitImage};
+import lower_bigint.{BI_RELOC};
+import mach_relax.{finalize_branch_fixups, mach_relax_fixups};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import pgo_func_layout.{
+    pgo_apply_static_hot_cold_layout,
+    pgo_reorder_ir_blocks,
+    pgo_static_hot_cold_loop_order,
+};
+import pgo_layout.{PGO_K, PgoBlockProfile, pgo_cfg_fingerprint, pgo_extract_ir_cfg, pgo_layout_ir_func};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import superopt.{
+    x64_lower_mul_const,
+    x64_lower_sdiv_pow2,
+    x64_lower_shift_add_lea,
+    x64_lower_smod_pow2,
+    x64_superopt_flags_dead_after,
+};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{OPC, OPC_0F, PFX};
+
+local enc_seq(insts: [X64Inst]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < insts.len;
+    b = encode_inst(insts[i]) else #invalidInst -> @sentinel [];
+    out' = append_ints(out, b);
+}.out;
+
+local dec_ins(code: [int]) -> [X64Inst] = match decode_with_pcs(code) { #decodeError -> [], ds -> ds.insts };
+
+local cnt_op(ins: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < ins.len;
+    c' = c + (if ins[i].op == op then 1 else 0);
+}.c;
+
+local verify_raw(code: [int], rel_offs: [int], cryptosafe: bool) -> bool = match verify_machine_code(
+    code,
+    rel_offs,
+    TIER_BASELINE_MASK,
+    cryptosafe,
+    0,
+    0,
+) {
+    (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+    r -> r.inst_count > 0,
+};
+
+local compile_cert(fn: IrFunc, sec_gpr: int) -> CertifiedUnit | #fail = match compile_and_verify_fn(
+    fn,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    sec_gpr,
+    0,
+) {
+    (#invalidIr | #cryptoViolation | #decodeError | #isaViolation | #meetsViolation | #ctViolation) -> #fail,
+    cert -> cert,
+};
+
+local ir_valid_ok(fn: IrFunc) -> bool = match ir_validate(fn) {
+    (#invalidIr | #cryptoViolation) -> false,
+    _ -> true,
+};
+
+local mk_unit(code: [int], cryptosafe: bool) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe:,
+    host_features: TIER_BASELINE_MASK,
+);
+
+local mk_ir(
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    cs: bool,
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: bs.len,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types: fill_ints(ops.len, TY[#i64]),
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, if cs then 1 else 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+local mk_loop_prof(fp: int, bc: [int], ew: [int]) -> PgoBlockProfile = PgoBlockProfile(
+    magic: PGO_K[#magic],
+    version: PGO_K[#version],
+    cfg_fingerprint: fp,
+    block_counts: bc,
+    edge_src: [0, 1, 1, 2, 4, 4, 5],
+    edge_dst: [1, 2, 3, 4, 5, 6, 1],
+    edge_weight: ew,
+);
+
+/// Verifies `superopt` LEA mul/shift-add, branchless `sdiv_pow2`/`smod_pow2`, and `mop_verify` end-to-end.
+test_superopt_lea_arith_and_div_mod() -> bool {
+    mul_ok = [3, 5, 9, 48, 80, 144].all(
+        k -> match x64_lower_mul_const(REG[#rax], REG[#rdi], k) {
+            (#noMatch | #invalidInst) -> false,
+            b -> b.len > 0,
+        },
+    );
+    mul7_neg = x64_lower_mul_const(REG[#rax], REG[#rdi], 7) is #noMatch;
+    sa_ok = match x64_lower_shift_add_lea(REG[#rax], REG[#rdi], REG[#rsi], 2, 16) {
+        (#noMatch | #invalidInst) -> false,
+        b -> b.len > 0 && verify_raw(append_ints(b, [OPC[#ret]]), [], false),
+    };
+    sa_neg_rsp = x64_lower_shift_add_lea(REG[#rax], REG[#rdi], REG[#rsp], 2, 0) is #noMatch;
+    sa_neg_k4 = x64_lower_shift_add_lea(REG[#rax], REG[#rdi], REG[#rsi], 4, 0) is #noMatch;
+    sdiv_ok = match x64_lower_sdiv_pow2(REG[#rax], REG[#rdi], REG[#r11], 3) {
+        #noMatch -> false,
+        ins -> cnt_op(ins, OP[#idiv_r]) == 0 && verify_raw(append_ints(enc_seq(ins), [OPC[#ret]]), [], false),
+    };
+    smod_ok = match x64_lower_smod_pow2(REG[#rax], REG[#rdi], REG[#r11], 3) {
+        #noMatch -> false,
+        ins -> cnt_op(ins, OP[#idiv_r]) == 0 && verify_raw(append_ints(enc_seq(ins), [OPC[#ret]]), [], false),
+    };
+    sdiv_neg = x64_lower_sdiv_pow2(REG[#rax], REG[#rdi], REG[#rax], 2) is #noMatch;
+    fn = mk_ir(
+        [0],
+        [16],
+        [
+            IR[#param],
+            IR[#param],
+            IR[#const_i64],
+            IR[#const_i64],
+            IR[#const_i64],
+            IR[#const_i64],
+            IR[#const_i64],
+            IR[#add],
+            IR[#sub],
+            IR[#mul],
+            IR[#mul],
+            IR[#shl],
+            IR[#add],
+            IR[#div],
+            IR[#add],
+            IR[#ret],
+        ],
+        [0, 0, 0, 0, 0, 0, 0, 0, 7, 8, 9, 1, 10, 12, 13, 14],
+        [0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 4, 5, 11, 6, 1, 0],
+        fill_ints(16, 0),
+        [0, 1, 0, 1, 5, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        false,
+    );
+    e2e_ok = match compile_cert(fn, 0) {
+        #fail -> false,
+        cert -> {
+            ins = dec_ins(cert.unit.code);
+            cert.report.inst_count > 0
+                && cnt_op(ins, OP[#imul_rr]) == 0
+                && cnt_op(ins, OP[#idiv_r]) == 0
+                && cnt_op(ins, EXT_OP[#lea_sib]) >= 2
+        },
+    };
+    [mul_ok, mul7_neg, sa_ok, sa_neg_rsp, sa_neg_k4, sdiv_ok, smod_ok, sdiv_neg, e2e_ok].all(x -> x)
+}
+
+/// Verifies flag-safety positive & negative controls, `cmp 0 -> test`, bool collapse, and `[rbp+d]` fwd.
+test_superopt_flag_safety_and_peephole() -> bool {
+    ret_i = mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0);
+    // Positive: flags dead after mov r, 0 (killed by cmp) -> xor32; add r, 0 removed; cmp r, 0 -> test.
+    dead_ins = [
+        inst_ri(OP[#mov_ri32], REG[#rax], 0),
+        inst_ri(OP[#add_ri], REG[#rbx], 0),
+        inst_ri(OP[#cmp_ri], REG[#rcx], 0),
+        ret_i,
+    ];
+    rt_dead = [1, 0, 0, 0, 1];
+    dead_ok = x64_superopt_flags_dead_after(dead_ins, rt_dead, 0)
+        && x64_superopt_flags_dead_after(dead_ins, rt_dead, 1);
+    dead_rw_ok = match finalize_branch_fixups(true, enc_seq(dead_ins), [0], [], [], []) {
+        #invalidIr -> false,
+        (code, _) -> {
+            ins = dec_ins(code);
+            cnt_op(ins, EXT_OP[#xor32_rr]) == 1
+                && cnt_op(ins, OP[#add_ri]) == 0
+                && cnt_op(ins, OP[#test_rr]) == 1
+                && cnt_op(ins, OP[#cmp_ri]) == 0
+                && verify_raw(code, [], false)
+        },
+    };
+    // Negative control: flags LIVE across mov r, 0 (consumed by cmovcc) -> MUST NOT rewrite to xor32!
+    live_ins = [
+        inst_rr(OP[#cmp_rr], REG[#rbx], REG[#rcx]),
+        inst_ri(OP[#mov_ri32], REG[#rax], 0),
+        mk_inst(OP[#cmovcc], REG[#rdx], REG[#rsi], 0, 0, CC[#e], 0, 0),
+        ret_i,
+    ];
+    live_neg_ok = !x64_superopt_flags_dead_after(live_ins, [1, 0, 0, 0, 1], 1)
+        && match finalize_branch_fixups(true, enc_seq(live_ins), [0], [], [], []) {
+            #invalidIr -> false,
+            (code, _) -> {
+                ins = dec_ins(code);
+                cnt_op(ins, EXT_OP[#xor32_rr]) == 0
+                    && cnt_op(ins, OP[#mov_ri32]) == 1
+                    && verify_raw(code, [], false)
+            },
+        };
+    // Bool collapse + [rbp-8] store-load forwarding + double movzx + bg8 negative control (with valid frame).
+    peep_ins = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 16),
+        mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, CC[#l], 0, 0),
+        inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rax]),
+        inst_rr(OP[#test_rr], REG[#rax], REG[#rax]),
+        mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, CC[#ne], 0, 0),
+        inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rax]),
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rbx], -8),
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8),
+        inst_rr(OP[#movzx_r64_r8], REG[#rdx], REG[#rdx]),
+        inst_rr(OP[#movzx_r64_r8], REG[#rdx], REG[#rdx]),
+        inst_rr(OP[#mov_rr], REG[#r10], REG[#rdi]),
+        inst_ri(OP[#sub_ri], REG[#r10], 8),
+        inst_rr(OP[#cmp_rr], REG[#r10], REG[#rsi]),
+        inst_ri(OP[#add_ri], REG[#rsp], 16),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        ret_i,
+    ];
+    peep_ok = match finalize_branch_fixups(true, enc_seq(peep_ins), [0], [], [], []) {
+        #invalidIr -> false,
+        (code, _) -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#test_rr]) == 0
+                && cnt_op(ins, OP[#load_mem]) == 0
+                && cnt_op(ins, OP[#movzx_r64_r8]) == 2
+                && cnt_op(ins, OP[#sub_ri]) == 2
+                && verify_raw(code, [], false)
+        },
+    };
+    [dead_ok, dead_rw_ok, live_neg_ok, peep_ok].all(x -> x)
+}
+
+local check_rel8(fwd: bool, nops: int, is_jcc: bool, exp_short: bool) -> bool {
+    b0 = x64_bbuf_new(1);
+    pad = fill_ints(nops, OPC[#nop]);
+    bb = if fwd {
+        b1 = if is_jcc then x64_bbuf_jcc(b0, CC[#ne], 0) else x64_bbuf_jmp(b0, 0);
+        x64_bbuf_label(x64_bbuf_push_bytes(b1, pad), 0)
+    } else {
+        b1 = x64_bbuf_push_bytes(x64_bbuf_label(b0, 0), pad);
+        if is_jcc then x64_bbuf_jcc(b1, CC[#e], 0) else x64_bbuf_jmp(b1, 0)
+    };
+    match x64_relax_and_emit(bb) {
+        #invalidBranch -> false,
+        r -> verify_x64_relaxed(bb, r)
+            && r.short_count == (if exp_short then 1 else 0)
+            && r.long_count == (if exp_short then 0 else 1),
+    }
+}
+
+/// Verifies exact `rel8` bounds (`-128/+127` shrink, `-129/+128` stay `rel32`), inline relax & fallthrough.
+test_rel8_boundaries_and_inline_relax() -> bool {
+    fits_ok = x64_disp_fits_rel8(-128)
+        && x64_disp_fits_rel8(127)
+        && !x64_disp_fits_rel8(-129)
+        && !x64_disp_fits_rel8(128);
+    // Forward +127 (short) vs +128 (negative control: long); Backward -128 (126 nops, short) vs -129 (long).
+    bnd_ok = [
+        check_rel8(true, 127, false, true),
+        check_rel8(true, 127, true, true),
+        check_rel8(true, 128, false, false),
+        check_rel8(true, 128, true, false),
+        check_rel8(false, 126, false, true),
+        check_rel8(false, 126, true, true),
+        check_rel8(false, 127, false, false),
+        check_rel8(false, 127, true, false),
+    ].all(x -> x);
+    // Inline jcc_rel32 (+1 -> L_mid) + fallthrough jmp_rel32 (to b1) + jcc(e, b2); jmp(b3); b2: nop; b3: ret.
+    // Layout: [0..6] inline jcc_rel32 disp=+1 -> pc 7; [6] nop; [7..12] fixup jmp -> b1(12); [12..18] fixup
+    // jcc(e) -> b2(23); [18..23] fixup jmp -> b3(24); [23] nop; [24] ret.
+    c0 = push_u32([PFX[#esc_0f], OPC_0F[#jcc_rel32_base] + CC[#ne]], 1).push(OPC[#nop]);
+    c1 = push_u32(c0.push(OPC[#jmp_rel32]), 0);
+    c2 = push_u32(c1.push(PFX[#esc_0f]).push(OPC_0F[#jcc_rel32_base] + CC[#e]), 0);
+    raw = push_u32(c2.push(OPC[#jmp_rel32]), 0).push(OPC[#nop]).push(OPC[#ret]);
+    // Reloc sentinel at pc=24 (after all branches); expected savings: inline jcc (4) + ft jmp (5)
+    // + inverted jcc short (4) + dropped jmp (5) = 18 B -> final code len = 25 - 18 = 7 B, reloc = 6.
+    inline_ok = match mach_relax_fixups(raw, [0, 12, 23, 24], [8, 14, 19], [1, 2, 3], [24]) {
+        #invalidIr -> false,
+        rx -> {
+            ins = dec_ins(rx.code);
+            rx.short_count == 2
+                && rx.long_count == 0
+                && rx.bytes_saved == 18
+                && rx.code.len == 7
+                && gi(rx.reloc_offs, 0, -1) == 6
+                && ins.len == 5
+                && ins[2].op == OP[#jcc_rel32]
+                && ins[2].cc == CC[#ne]
+                && verify_raw(rx.code, [], false)
+        },
+    };
+    fits_ok && bnd_ok && inline_ok
+}
+
+/// Builds a 7-block loop-with-cold-exit `IrFunc`:
+/// `b0 -> b1(hdr) -> {b2(hot) -> b4(chk) -> {b5(latch) -> b1, b6(exit)}, b3(cold ret)}`.
+local mk_loop_diamond_fn(cs: bool) -> IrFunc {
+    (p, c, j, bp) = (IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param]);
+    (cm, br, a, r) = (IR[#cmp], IR[#br_if], IR[#add], IR[#ret]);
+    IrFunc(
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 7,
+        block_start: [0, 3, 7, 9, 11, 16, 17],
+        block_len: [3, 4, 2, 2, 5, 1, 1],
+        ops: [p, c, j, bp, c, cm, br, a, j, a, r, bp, c, a, cm, br, j, r],
+        types: fill_ints(18, TY[#i64]),
+        a0: [0, 0, 1, 0, 0, 3, 5, 3, 4, 3, 9, 0, 0, 11, 13, 14, 1, 11],
+        a1: [0, 0, 0, 0, 0, 0, 2, 4, 1, 4, 0, 0, 0, 12, 0, 5, 2, 0],
+        a2: [0, 0, 1, 0, 0, CC[#l], 3, 0, 1, 0, 0, 0, 0, 0, CC[#l], 6, 1, 0],
+        imm: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        secret: fill_ints(18, if cs then 1 else 0),
+        call_args: [],
+        phi_dsts: [3, 11, 3],
+        phi_srcs: [1, 7, 13],
+    )
+}
+
+/// Verifies loop back-edge protection in `pgo_layout`, static hot/cold loop layout, and `loop_align` budget.
+test_loop_fallthrough_pgo_and_align() -> bool {
+    fn = mk_loop_diamond_fn(false);
+    (es, ed) = pgo_extract_ir_cfg(fn);
+    fp = pgo_cfg_fingerprint(fn.num_blocks, es, ed);
+    // Back-edge b5->b1 (10000) outweighs forward body edges (6000); cold b3 has weight 1.
+    prof = mk_loop_prof(fp, [10, 10010, 9999, 1, 10000, 10000, 10], [10, 6000, 1, 6000, 10000, 10, 10000]);
+    lay = pgo_layout_ir_func(fn, prof, 5);
+    pos = lay.pos_of_block;
+    pgo_ok = lay.status == #applied
+        && gi(pos, 0, -1) == 0
+        && gi(pos, 1, -1) < gi(pos, 2, -1)
+        && gi(pos, 2, -1) < gi(pos, 4, -1)
+        && gi(pos, 4, -1) < gi(pos, 5, -1)
+        && gi(pos, 3, -1) > gi(pos, 5, -1);
+    reord_ok = match pgo_reorder_ir_blocks(fn, lay.order) {
+        #invalidIr -> false,
+        reord_fn -> ir_valid_ok(reord_fn)
+            && match compile_cert(reord_fn, 0) { #fail -> false, cert -> cert.report.inst_count > 0 },
+    };
+    // Static zero-profile hot/cold loop order on a 4-block loop with a cold call block (b2).
+    st_fn = mk_ir(
+        [0, 3, 5, 7],
+        [3, 2, 2, 3],
+        [
+            IR[#param],
+            IR[#const_i64],
+            IR[#jmp],
+            IR[#cmp],
+            IR[#br_if],
+            IR[#call],
+            IR[#ret],
+            IR[#sub],
+            IR[#cmp],
+            IR[#br_if],
+        ],
+        [0, 0, 1, 0, 3, 0, 5, 0, 7, 8],
+        [0, 0, 0, 1, 3, 0, 0, 1, 1, 1],
+        [0, 0, 0, CC[#g], 2, 0, 0, 0, CC[#g], 2],
+        [0, 1, 0, 0, 0, BI_RELOC[#ir_cold_call], 0, 0, 0, 0],
+        false,
+    );
+    st_ord = pgo_static_hot_cold_loop_order(st_fn);
+    st_fn2 = pgo_apply_static_hot_cold_layout(st_fn);
+    static_ok = gi(st_ord, 0, -1) == 0 && gi(st_ord, 3, -1) == 2 && ir_valid_ok(st_fn2);
+    // Loop alignment budget gating (tiny function skipped) + per-header rel8 overflow recovery.
+    tiny = mk_unit([OPC[#nop], 235, 253, OPC[#ret]], false);
+    tiny_skip = align_unit_loop_headers_budget(tiny, 16, 15, 32).code.len == tiny.code.len;
+    // Construct two loops: Loop A inside a +126B short forward jcc (aligning A would overflow +127), and Loop
+    // B after the forward jcc target -> A must be pruned while B stays aligned to mod 16 == 0!
+    b_pre = append_ints([116, 126, OPC[#nop], OPC[#nop], 235, 253], fill_ints(122, OPC[#nop]));
+    code_2l = append_ints(b_pre, [OPC[#nop], OPC[#nop], 235, 253, OPC[#ret]]);
+    u_2l = mk_unit(code_2l, false);
+    u_al_pre = align_unit_loop_headers(u_2l, 16, 15);
+    u_al = compact_unit_nop_sleds(u_al_pre);
+    al_ok = u_al_pre.code.len == u_2l.code.len + 15
+        && u_al.code.len == u_al_pre.code.len
+        && verify_raw(u_al_pre.code, [], false)
+        && gi(u_al.code, 129, 0) != OPC[#nop];
+    [pgo_ok, reord_ok, static_ok, tiny_skip, al_ok].all(x -> x)
+}
+
+/// Verifies `@cryptosafe` functions are strictly skipped by PGO, loop alignment, and non-DOIT superopt.
+test_cryptosafe_strict_skip_and_mop_verify() -> bool {
+    cs_loop = mk_loop_diamond_fn(true);
+    (es, ed) = pgo_extract_ir_cfg(cs_loop);
+    fp = pgo_cfg_fingerprint(cs_loop.num_blocks, es, ed);
+    prof = mk_loop_prof(fp, [10, 100, 99, 1, 100, 100, 10], [10, 99, 1, 99, 90, 10, 90]);
+    pgo_skip = pgo_layout_ir_func(cs_loop, prof, 5).status == #fallbackEmpty;
+    reord_skip = match pgo_reorder_ir_blocks(cs_loop, [0, 1, 2, 4, 5, 6, 3]) {
+        #invalidIr -> false,
+        r -> gi(r.block_len, 3, -1) == gi(cs_loop.block_len, 3, -2),
+    };
+    static_skip = gi(pgo_apply_static_hot_cold_layout(cs_loop).block_len, 2, -1)
+        == gi(cs_loop.block_len, 2, -2);
+    cs_unit = mk_unit(append_ints([OPC[#nop], OPC[#nop], OPC[#nop], 235, 253], [OPC[#ret]]), true);
+    align_skip = align_unit_loop_headers(cs_unit, 16, 15).code.len == cs_unit.code.len
+        && align_unit_loop_headers_budget(cs_unit, 16, 15, 0).code.len == cs_unit.code.len;
+    // Branch-free @cryptosafe DOIT function: select + mul-by-3 + wipe -> must compile & pass mop_verify!
+    cs_doit = mk_ir(
+        [0],
+        [8],
+        [IR[#param], IR[#param], IR[#const_i64], IR[#cmp], IR[#select], IR[#mul], IR[#wipe], IR[#ret]],
+        [0, 0, 0, 0, 3, 4, 0, 5],
+        [0, 0, 0, 1, 0, 2, 0, 0],
+        [0, 0, 0, CC[#l], 1, 0, 0, 0],
+        [0, 1, 3, 0, 0, 0, 0, 0],
+        true,
+    );
+    doit_ok = match compile_cert(cs_doit, 0) {
+        #fail -> false,
+        cert -> {
+            ins = dec_ins(cert.unit.code);
+            cert.report.inst_count > 0
+                && cert.report.branch_count == 0
+                && cert.report.idiv_count == 0
+                && cert.report.wipe_count >= 1
+                && cnt_op(ins, OP[#jcc_rel32]) == 0
+                && align_unit_loop_headers(cert.unit, 16, 15).code.len == cert.unit.code.len
+        },
+    };
+    [pgo_skip, reord_skip, static_skip, align_skip, doit_ok].all(x -> x)
+}
+
+/// Standalone native test entrypoint returning `0` on complete pass.
+main() -> int {
+    r0 = if test_superopt_lea_arith_and_div_mod() then 0 else 1;
+    r1 = if test_superopt_flag_safety_and_peephole() then 0 else 2;
+    r2 = if test_rel8_boundaries_and_inline_relax() then 0 else 4;
+    r3 = if test_loop_fallthrough_pgo_and_align() then 0 else 8;
+    r4 = if test_cryptosafe_strict_skip_and_mop_verify() then 0 else 16;
+    r0 + r1 + r2 + r3 + r4
+}

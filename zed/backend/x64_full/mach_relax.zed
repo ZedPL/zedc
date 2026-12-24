@@ -1,242 +1,477 @@
-//! `MachBuffer` Short-Branch Relaxation Bridge for `zed/backend/x64_full/lower.zed` (§6.1).
-//!
-//! Converts intra-function `jmp rel32` (5 B) and `jcc rel32` (6 B) fixups emitted by `lower.zed` into an
-//! `X64BranchBuf`, runs monotone optimistic `rel8`/`rel32` fixed-point relaxation (`x64_relax_and_emit`), and
-//! remaps all external relocation offsets (`call_rel32`, `tail_call`, `lea rip`) in `O(N)`. Pure module
-//! (`PortCaps = []`).
+//! `MachBuffer` Short-Branch Relaxation Bridge & Real-Target Machine Superopt (`PortCaps = []`).
 
 import branch_relax.{
     BR_K,
+    X64BrSite,
     X64BranchBuf,
     x64_bbuf_jcc,
     x64_bbuf_jmp,
     x64_bbuf_label,
     x64_bbuf_new,
     x64_bbuf_push_bytes,
+    x64_prune_branch_sites,
     x64_relax_and_emit,
 };
-import bytes_util.{gi};
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_rr, mk_inst};
 import lower_ops.{patch_branch_fixups};
+import superopt.{x64_superopt_flags_dead_after};
 import x64_enc_consts.{OPC, OPC_0F, PFX, WIDTH};
-
-/// Branch-relaxation opcode-prefix lengths, branch-kind flags, and invalid-offset sentinel.
-local RELAX_K = { #none -> -1, #jmp_opc_len -> 1, #jcc_opc_len -> 2, #kind_jmp -> 0, #kind_jcc -> 1 };
+import x64_peephole.{
+    PeepDecStream,
+    X64PeepOut,
+    peep_build_pin_info,
+    peep_decode_with_pcs,
+    peep_reencode_and_remap,
+};
 
 /// Result of relaxing intra-function branches and remapping external relocations.
 struct MachRelaxOut { code: [int], reloc_offs: [int], short_count: int, long_count: int, bytes_saved: int }
 
-/// Decodes one intra-function branch site `(b_start, b_end, is_jcc, cc)` from [code] at fixup [fo].
-local classify_fixup_branch(code: [int], fo: int) -> (int, int, int, int) | #invalidIr {
-    none = RELAX_K[#none];
-    jmp_l = RELAX_K[#jmp_opc_len];
-    jcc_l = RELAX_K[#jcc_opc_len];
-    end_off = fo + WIDTH[#imm32_bytes];
-    if fo < jmp_l || end_off > code.len { #invalidIr } else if gi(code, fo - jmp_l, none) == OPC[#jmp_rel32] {
-        (fo - jmp_l, end_off, RELAX_K[#kind_jmp], 0)
-    } else if fo >= jcc_l && gi(code, fo - jcc_l, none) == PFX[#esc_0f] {
-        op2 = gi(code, fo - jmp_l, none);
+local struct RawSites { bids: [int], boffs_a: [int], sites: [X64BrSite], nlbl: int }
+
+local struct PeepStep { kp: [int], out: [X64Inst], sav: int, adv: int }
+
+local mk_ps(kp: [int], out: [X64Inst], sav: int, adv: int) -> PeepStep = PeepStep(kp:, out:, sav:, adv:);
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local set_i(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local is_bw(op: int) -> bool = op == OP[#and_rr]
+    || op == OP[#and_ri]
+    || op == OP[#or_rr]
+    || op == OP[#xor_rr]
+    || op == OP[#xor_ri]
+    || op == EXT_OP[#xor32_rr];
+
+local is_zimm(op: int) -> bool = op == OP[#add_ri]
+    || op == OP[#sub_ri]
+    || op == OP[#xor_ri]
+    || op == OP[#shl_ri]
+    || op == OP[#sar_ri]
+    || op == OP[#shr_ri];
+
+local unpin(rt: [int], pin: [int], j: int) -> bool = j >= 0
+    && j < pin.len
+    && gi(rt, j, 0) == 0
+    && gi(pin, j, 0) == 0;
+
+local mk_map(xs: [int], iv: bool) -> Map(int, int) = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < xs.len;
+    k = gi(xs, i, -1);
+    if !m.contains(k) {
+        m*.set(k, if iv then i else 1);
+    };
+}.m;
+
+local is_set_mzx(ins: [X64Inst], rt: [int], pin: [int], i: int) -> bool = i + 1 < ins.len
+    && ins[i].op == OP[#setcc]
+    && !is_fp(ins[i].dst)
+    && unpin(rt, pin, i + 1)
+    && ins[i + 1].op == OP[#movzx_r64_r8]
+    && ins[i + 1].dst == ins[i].dst
+    && ins[i + 1].src == ins[i].dst;
+
+local try_m1(ins: [X64Inst], rt: [int], pin: [int], kp: [int], out: [X64Inst], k: int) -> PeepStep {
+    noop = mk_ps(kp, out, 0, 0);
+    if !is_set_mzx(ins, rt, pin, k) { noop } else {
+        r1 = ins[k].dst;
+        st = unpin(rt, pin, k + 2)
+            && ins[k + 2].op == OP[#store_mem]
+            && ins[k + 2].dst == REG[#rbp]
+            && ins[k + 2].src == r1;
+        t = k + (if st then 3 else 2);
+        ok = unpin(rt, pin, t)
+            && unpin(rt, pin, t + 1)
+            && ins[t].op == OP[#test_rr]
+            && ins[t].dst == r1
+            && ins[t].src == r1
+            && is_set_mzx(ins, rt, pin, t + 1)
+            && ins[t + 1].cc == CC[#ne]
+            && x64_superopt_flags_dead_after(ins, rt, t + 2);
+        if !ok { noop } else if ins[t + 1].dst == r1 {
+            mk_ps(si(si(si(kp, t, 0), t + 1, 0), t + 2, 0), out, 3, t + 3 - k)
+        } else {
+            mk_ps(
+                si(si(kp, t + 1, 0), t + 2, 0),
+                set_i(out, t, inst_rr(OP[#mov_rr], ins[t + 1].dst, r1)),
+                2,
+                t + 3 - k,
+            )
+        }
+    }
+}
+
+local try_m6(ins: [X64Inst], rt: [int], pin: [int], k: int) -> int {
+    i0 = ins[k];
+    if !is_bw(i0.op) || i0.op == EXT_OP[#xor32_rr] && i0.dst != i0.src || !unpin(rt, pin, k + 1) { -1 } else {
+        r0 = i0.dst;
+        p1 = if ins[k + 1].op == OP[#store_mem] && ins[k + 1].dst == REG[#rbp] && ins[k + 1].src == r0 then k
+            + 2 else k + 1;
+        if !unpin(rt, pin, p1) { -1 } else {
+            (p2, r2) = if ins[p1].op == OP[#mov_rr] && ins[p1].src == r0 && !is_fp(ins[p1].dst) then (
+                p1 + 1,
+                ins[p1].dst,
+            ) else (p1, r0);
+            if unpin(rt, pin, p2)
+                && ins[p2].op == OP[#test_rr]
+                && ins[p2].dst == r2
+                && ins[p2].src == r2 then p2 else -1
+        }
+    }
+}
+
+local try_pair(ins: [X64Inst], rt: [int], kp: [int], out: [X64Inst], k: int) -> PeepStep {
+    (c, n, noop) = (ins[k], ins[k + 1], mk_ps(kp, out, 0, 0));
+    same_d = c.disp == n.disp && bitAnd(c.disp, 7) == 0 && n.src == REG[#rbp];
+    sli = c.op == OP[#store_mem] && n.op == OP[#load_mem] && !is_fp(c.src) && !is_fp(n.dst);
+    slf = c.op == OP[#movsd_store] && n.op == OP[#movsd_load];
+    lli = c.op == OP[#load_mem] && n.op == OP[#load_mem] && !is_fp(c.dst) && !is_fp(n.dst);
+    llf = c.op == OP[#movsd_load] && n.op == OP[#movsd_load];
+    is_sl = same_d && c.dst == REG[#rbp] && (sli || slf);
+    is_ll = same_d && c.src == REG[#rbp] && (lli || llf);
+    same_mv = (c.op == OP[#mov_rr] || c.op == OP[#movsd_rr]) && n.op == c.op;
+    if is_sl || is_ll {
+        (mv, sr) = (if sli || lli then OP[#mov_rr] else OP[#movsd_rr], if is_sl then c.src else c.dst);
+        if n.dst == sr then mk_ps(si(kp, k + 1, 0), out, 1, 2) else mk_ps(
+            kp,
+            set_i(out, k + 1, inst_rr(mv, n.dst, sr)),
+            1,
+            2,
+        )
+    } else if c.op == OP[#mov_rr]
+        && c.dst != c.src
+        && !is_fp(c.dst)
+        && !is_fp(c.src)
+        && n.dst == c.dst
+        && x64_superopt_flags_dead_after(ins, rt, k + 1) {
+        bg8 = n.op == OP[#sub_ri]
+            && n.dst == REG[#r10]
+            && n.imm == 8
+            && k + 2 < ins.len
+            && ins[k + 2].op == OP[#cmp_rr];
+        if n.op == OP[#add_ri] && fits_i32(n.imm) {
+            mk_ps(si(kp, k + 1, 0), set_i(out, k, inst_mem(OP[#lea_mem], c.dst, c.src, n.imm)), 1, 2)
+        } else if n.op == OP[#sub_ri] && !bg8 && fits_i32(0 - n.imm) {
+            mk_ps(si(kp, k + 1, 0), set_i(out, k, inst_mem(OP[#lea_mem], c.dst, c.src, 0 - n.imm)), 1, 2)
+        } else if n.op == OP[#shl_ri] && n.imm == 1 {
+            mk_ps(
+                si(kp, k + 1, 0),
+                set_i(out, k, mk_inst(EXT_OP[#lea_sib], c.dst, c.src, c.src, 0, 0, 0, 0)),
+                1,
+                2,
+            )
+        } else { noop }
+    } else if c.op == OP[#movzx_r64_r8]
+        && n.op == OP[#movzx_r64_r8]
+        && c.dst == c.src
+        && n.dst == c.dst
+        && n.src == c.dst
+        || same_mv && c.dst == n.src && c.src == n.dst { mk_ps(si(kp, k + 1, 0), out, 1, 2) } else if same_mv
+        && c.dst == n.dst
+        && c.dst != n.src
+        && (c.op == OP[#movsd_rr] || !is_fp(c.dst)) { mk_ps(si(kp, k, 0), out, 1, 1) } else { noop }
+}
+
+local build_real_tgts(ds: PeepDecStream, u: X64PeepOut, inline_tgt: [int]) -> [int] {
+    m = ds.insts.len;
+    rt0 = loop k {
+        initial .t = si(si(fill_ints(m + 1, 0), 0, 1), m, 1);
+        while k < u.fix_blks.len;
+        lo = gi(u.lbl_offs, gi(u.fix_blks, k, -1), -1);
+        idx = if lo >= 0 && lo < ds.pc_to_idx.len then gi(ds.pc_to_idx, lo, -1) else -1;
+        t' = if idx >= 0 then si(t, idx, 1) else t;
+    }.t;
+    loop k {
+        initial .t = rt0;
+        while k < m;
+        it = gi(inline_tgt, k, -1);
+        t' = if it >= 0 then si(t, it, 1) else t;
+    }.t
+}
+
+/// Runs one real-branch-target-aware, `@cryptosafe`-safe machine peephole pass on pre-relaxation code.
+local run_post_superopt(u: X64PeepOut) -> X64PeepOut {
+    ds = peep_decode_with_pcs(u.code);
+    if !ds.ok { u } else {
+        pi = peep_build_pin_info(ds, u.lbl_offs, u.fix_offs, u.rel_offs);
+        if !pi.ok { u } else {
+            (m, rt) = (ds.insts.len, build_real_tgts(ds, u, pi.inline_tgt));
+            st = loop {
+                initial k = 0;
+                initial .kp = fill_ints(m, 1);
+                initial .out = ds.insts;
+                initial .sav = 0;
+                while k >= 0 && k < m;
+                if gi(pi.pinned, k, 0) != 0 {
+                    k' = k + 1;
+                } else {
+                    cur = ds.insts[k];
+                    zn = is_zimm(cur.op)
+                        && cur.imm == 0
+                        && !is_fp(cur.dst)
+                        && x64_superopt_flags_dead_after(ds.insts, rt, k);
+                    z0 = cur.imm == 0
+                        && (cur.op == OP[#cmp_ri]
+                            || (cur.op == OP[#mov_ri32]
+                                || cur.op == OP[#movabs]
+                                || cur.op == OP[#mov_eax_imm32])
+                                && !is_fp(cur.dst)
+                                && x64_superopt_flags_dead_after(ds.insts, rt, k));
+                    if (cur.op == OP[#mov_rr] || cur.op == OP[#movsd_rr]) && cur.dst == cur.src || zn {
+                        (kp', sav', k') = (si(kp, k, 0), sav + 1, k + 1);
+                    } else if z0 {
+                        rop = if cur.op == OP[#cmp_ri] then OP[#test_rr] else EXT_OP[#xor32_rr];
+                        (out', sav', k') = (set_i(out, k, inst_rr(rop, cur.dst, cur.dst)), sav + 1, k + 1);
+                    } else {
+                        s1 = try_m1(ds.insts, rt, pi.pinned, kp, out, k);
+                        m6 = if s1.adv == 0 then try_m6(ds.insts, rt, pi.pinned, k) else -1;
+                        s2 = if s1.adv == 0 && m6 < 0 && unpin(rt, pi.pinned, k + 1) then try_pair(
+                            ds.insts,
+                            rt,
+                            kp,
+                            out,
+                            k,
+                        ) else mk_ps(kp, out, 0, 0);
+                        (kp', out', sav', k') = if s1.adv > 0 then (
+                            s1.kp,
+                            s1.out,
+                            sav + s1.sav,
+                            k + s1.adv,
+                        ) else if m6 >= 0 then (si(kp, m6, 0), out, sav + 1, m6 + 1) else if s2.adv > 0 then (
+                            s2.kp,
+                            s2.out,
+                            sav + s2.sav,
+                            k + s2.adv,
+                        ) else (kp, out, sav, k + 1);
+                    };
+                };
+            };
+            if st.sav == 0 { u } else {
+                peep_reencode_and_remap(ds, pi, st.kp, st.out, fill_ints(u.fix_blks.len, 0), u, st.sav)
+                    else #peepFail -> @sentinel u
+            }
+        }
+    }
+}
+
+local classify_fixup(code: [int], fo: int) -> (int, int, int, int) | #invalidIr {
+    eo = fo + WIDTH[#imm32_bytes];
+    if fo < 1 || eo > code.len { #invalidIr } else if gi(code, fo - 1, -1) == OPC[#jmp_rel32] {
+        (fo - 1, eo, 0, 0)
+    } else if fo >= 2 && gi(code, fo - 2, -1) == PFX[#esc_0f] {
+        op2 = gi(code, fo - 1, -1);
         if op2 >= OPC_0F[#jcc_rel32_base] && op2 <= OPC_0F[#jcc_rel32_max] {
-            (fo - jcc_l, end_off, RELAX_K[#kind_jcc], op2 - OPC_0F[#jcc_rel32_base])
+            (fo - 2, eo, 1, op2 - OPC_0F[#jcc_rel32_base])
         } else { #invalidIr }
     } else { #invalidIr }
 }
 
-/// Validates every branch fixup and extracts parallel `(starts, ends, is_jcc, ccs)` arrays in `O(F)`.
-local extract_branch_sites(code: [int], boffs: [int], fix_offs: [int], fix_blks: [int]) -> (
-    [int],
-    [int],
-    [int],
-    [int],
-)
-    | #invalidIr {
-    nf = fix_offs.len;
-    none = RELAX_K[#none];
-    st = loop k {
-        initial .starts: [int] = [];
-        initial .ends: [int] = [];
-        initial .is_jcc: [int] = [];
-        initial .ccs: [int] = [];
-        initial prev_end = 0;
-        initial .ok = fix_blks.len == nf;
-        while k < nf && ok;
-        fo = gi(fix_offs, k, none);
-        tb = gi(fix_blks, k, none);
-        if tb < 0 || tb >= boffs.len || gi(boffs, tb, none) < 0 {
-            ok' = false;
-        } else {
-            match classify_fixup_branch(code, fo) {
-                #invalidIr -> {
-                    ok' = false;
-                },
-                (bs, be, ij, cc) -> if bs < prev_end {
-                    ok' = false;
-                } else {
-                    starts*.push(bs);
-                    ends*.push(be);
-                    is_jcc*.push(ij);
-                    ccs*.push(cc);
-                    prev_end' = be;
-                },
-            };
-        };
-    };
-    if !st.ok { #invalidIr } else { (st.starts, st.ends, st.is_jcc, st.ccs) }
-}
-
-/// Copies byte slice `code[lo..hi]` into a fresh `[int]` chunk.
-local copy_chunk(code: [int], lo: int, hi: int) -> [int] = loop i {
-    initial .out: [int] = [];
-    while lo + i < hi;
-    out*.push(gi(code, lo + i, 0));
-}.out;
-
-/// Collects emitted `(blk_id, offset)` pairs in ascending block order (verifying monotonic offsets).
-local collect_active_blocks(boffs: [int]) -> ([int], [int]) | #invalidIr {
-    none = RELAX_K[#none];
-    st = loop b {
-        initial .bids: [int] = [];
-        initial .offs: [int] = [];
-        initial prev = none;
+local extract_sites(code: [int], boffs: [int], fix_offs: [int], fix_blks: [int]) -> RawSites | #invalidIr {
+    ab = loop b {
+        initial .bi: [int] = [];
+        initial .bo: [int] = [];
+        initial prev = -1;
         initial .ok = true;
         while b < boffs.len && ok;
-        o = gi(boffs, b, none);
+        o = gi(boffs, b, -1);
         if o >= 0 {
-            if o < prev {
+            (bi', bo', prev', ok') = if o >= prev then (bi.push(b), bo.push(o), o, ok) else (
+                bi,
+                bo,
+                prev,
+                false,
+            );
+        };
+    };
+    fs = loop k {
+        initial .sites: [X64BrSite] = [];
+        initial pe = 0;
+        initial .ok = ab.ok && fix_blks.len == fix_offs.len;
+        while k < fix_offs.len && ok;
+        (fo, tb) = (gi(fix_offs, k, -1), gi(fix_blks, k, -1));
+        bo = if tb >= 0 && tb < boffs.len then gi(boffs, tb, -1) else -1;
+        match if bo < 0 then #invalidIr else classify_fixup(code, fo) {
+            #invalidIr -> {
+                ok' = false;
+            },
+            (bs, be, ij1, c1) -> if bs < pe {
                 ok' = false;
             } else {
-                bids*.push(b);
-                offs*.push(o);
-                prev' = o;
+                (sites', pe') = (
+                    sites.push(X64BrSite(s: bs, e: be, j: ij1, c: c1, b: tb, t: bo, drop: false)),
+                    be,
+                );
+            },
+        };
+    };
+    if !fs.ok then #invalidIr else RawSites(bids: ab.bi, boffs_a: ab.bo, sites: fs.sites, nlbl: boffs.len)
+}
+
+local merge_syn_labels(ds: PeepDecStream, rs: RawSites, lm: Map(int, int), nl: int) -> ([int], [int]) = if nl
+    == rs.nlbl { (rs.bids, rs.boffs_a) } else {
+    syn = loop k {
+        initial .so: [int] = [];
+        initial .si_a: [int] = [];
+        while k < ds.insts.len;
+        pc = gi(ds.starts, k, 0);
+        id = lm.get(pc) else #notFound -> @sentinel -1;
+        if id >= rs.nlbl {
+            (so', si_a') = (so.push(pc), si_a.push(id));
+        };
+    };
+    mr = loop {
+        initial i = 0;
+        initial j = 0;
+        initial .bi: [int] = [];
+        initial .bo: [int] = [];
+        while i < rs.bids.len || j < syn.si_a.len;
+        ta = j >= syn.si_a.len || i < rs.bids.len && gi(rs.boffs_a, i, 0) <= gi(syn.so, j, 0);
+        bi*.push(if ta then gi(rs.bids, i, 0) else gi(syn.si_a, j, 0));
+        bo*.push(if ta then gi(rs.boffs_a, i, 0) else gi(syn.so, j, 0));
+        (i', j') = if ta then (i + 1, j) else (i, j + 1);
+    };
+    (mr.bi, mr.bo)
+};
+
+local discover_inline(code: [int], rs: RawSites, rel_offs: [int]) -> RawSites {
+    ds = peep_decode_with_pcs(code);
+    if !ds.ok { rs } else {
+        (rel_m, fix_m) = (mk_map(rel_offs, false), mk_map(for s in rs.sites { s.s }, true));
+        off_lbl = loop i {
+            initial .m: Map(int, int) = Map();
+            while i < rs.bids.len;
+            o = gi(rs.boffs_a, i, -1);
+            if !m.contains(o) {
+                m*.set(o, gi(rs.bids, i, 0));
+            };
+        }.m;
+        st = loop k {
+            initial .ms: [X64BrSite] = [];
+            initial .lm = off_lbl;
+            initial .nl = rs.nlbl;
+            initial .fs = 0;
+            while k < ds.insts.len;
+            (pc, npc) = (gi(ds.starts, k, 0), gi(ds.starts, k + 1, 0));
+            match fix_m.get(pc) {
+                #notFound -> {
+                    (ins, sz) = (ds.insts[k], npc - pc);
+                    ib = (ins.op == OP[#jmp_rel32] && sz == 5 || ins.op == OP[#jcc_rel32] && sz == 6)
+                        && !rel_m.contains(npc - WIDTH[#imm32_bytes]);
+                    tp = npc + ins.disp;
+                    if ib && tp >= 0 && tp < code.len && gi(ds.pc_to_idx, tp, -1) >= 0 {
+                        ex = lm.get(tp) else #notFound -> @sentinel -1;
+                        (lid, lm1, nl1) = if ex >= 0 then (ex, lm, nl) else (nl, lm.set(tp, nl), nl + 1);
+                        ij1 = if ins.op == OP[#jcc_rel32] then 1 else 0;
+                        (ms', lm', nl') = (
+                            ms.push(X64BrSite(s: pc, e: npc, j: ij1, c: ins.cc, b: lid, t: tp, drop: false)),
+                            lm1,
+                            nl1,
+                        );
+                    };
+                },
+                fi -> {
+                    (ms', fs') = (ms.push(rs.sites[fi]), fs + 1);
+                },
             };
         };
-    };
-    if !st.ok { #invalidIr } else { (st.bids, st.offs) }
+        if st.fs != rs.sites.len { rs } else {
+            (bids, boffs_a) = merge_syn_labels(ds, rs, st.lm, st.nl);
+            RawSites(bids:, boffs_a:, sites: st.ms, nlbl: st.nl)
+        }
+    }
 }
 
-/// Sweeps `code`, active block labels, and branch sites in `O(N)` to build an `X64BranchBuf`.
-local build_relax_buf(
-    code: [int],
-    num_blks: int,
-    bids: [int],
-    boffs_a: [int],
-    starts: [int],
-    ends: [int],
-    is_jcc: [int],
-    ccs: [int],
-    fix_blks: [int],
-) -> (X64BranchBuf, [int]) {
-    nb = bids.len;
-    nf = starts.len;
-    st = loop {
-        initial .bb = x64_bbuf_new(num_blks);
-        initial .b_items: [int] = [];
-        initial cur = 0;
-        initial bi = 0;
-        initial fi = 0;
-        while bi < nb || fi < nf || cur < code.len;
-        next_b = if bi < nb then gi(boffs_a, bi, code.len) else code.len + 1;
-        next_f = if fi < nf then gi(starts, fi, code.len) else code.len + 1;
-        if bi < nb && next_b <= next_f {
-            bb1 = if next_b > cur then x64_bbuf_push_bytes(bb, copy_chunk(code, cur, next_b)) else bb;
-            bb' = x64_bbuf_label(bb1, gi(bids, bi, 0));
-            cur' = if next_b > cur then next_b else cur;
-            bi' = bi + 1;
-        } else if fi < nf {
-            bb1 = if next_f > cur then x64_bbuf_push_bytes(bb, copy_chunk(code, cur, next_f)) else bb;
-            b_items*.push(bb1.kinds.len);
-            tb = gi(fix_blks, fi, 0);
-            bb' = if gi(is_jcc, fi, 0) != RELAX_K[#kind_jmp] then x64_bbuf_jcc(
-                bb1,
-                gi(ccs, fi, 0),
-                tb,
-            ) else x64_bbuf_jmp(bb1, tb);
-            cur' = gi(ends, fi, next_f);
-            fi' = fi + 1;
-        } else {
-            bb' = x64_bbuf_push_bytes(bb, copy_chunk(code, cur, code.len));
-            cur' = code.len;
+local pseg(bb: X64BranchBuf, c: [int], a: int, b: int) -> X64BranchBuf = if b > a then x64_bbuf_push_bytes(
+    bb,
+    for i in a..<b { gi(c, i, 0) },
+) else bb;
+
+local emit_plan_relax(code: [int], rs0: RawSites, rel_offs: [int], soft: bool) -> MachRelaxOut | #invalidIr {
+    rs1 = discover_inline(code, rs0, rel_offs);
+    (ss, drop_saved) = x64_prune_branch_sites(rs1.sites, code.len);
+    rs = rs1 with { sites = ss };
+    unch = MachRelaxOut(code:, reloc_offs: rel_offs, short_count: 0, long_count: 0, bytes_saved: 0);
+    (nb, nf) = (rs.bids.len, rs.sites.len);
+    if nf == 0 { unch } else {
+        st = loop {
+            initial .bb = x64_bbuf_new(rs.nlbl);
+            initial .bi_m: [int] = [];
+            initial cur = 0;
+            initial bi = 0;
+            initial fi = 0;
+            while bi < nb || fi < nf || cur < code.len;
+            (nb_o, nf_o) = (
+                if bi < nb then gi(rs.boffs_a, bi, code.len) else code.len + 1,
+                if fi < nf then rs.sites[fi].s else code.len + 1,
+            );
+            if bi < nb && nb_o <= nf_o {
+                bb1 = x64_bbuf_label(pseg(bb, code, cur, nb_o), gi(rs.bids, bi, 0));
+                (bb', cur', bi') = (bb1, if nb_o > cur then nb_o else cur, bi + 1);
+            } else if fi < nf {
+                (s, bb1) = (rs.sites[fi], pseg(bb, code, cur, nf_o));
+                bb2 = if s.drop then bb1 else if s.j != 0 then x64_bbuf_jcc(bb1, s.c, s.b) else x64_bbuf_jmp(
+                    bb1,
+                    s.b,
+                );
+                (bb', bi_m', cur', fi') = (bb2, bi_m.push(if s.drop then -1 else bb1.kinds.len), s.e, fi + 1);
+            } else {
+                (bb', cur') = (pseg(bb, code, cur, code.len), code.len);
+            };
         };
-    };
-    (st.bb, st.b_items)
+        match x64_relax_and_emit(st.bb) {
+            #invalidBranch -> if soft then unch else #invalidIr,
+            res -> {
+                ro = loop {
+                    initial .out: [int] = [];
+                    initial ri = 0;
+                    initial fi = 0;
+                    initial saved = 0;
+                    while ri < rel_offs.len;
+                    r = gi(rel_offs, ri, 0);
+                    if fi < nf && rs.sites[fi].s < r {
+                        s = rs.sites[fi];
+                        il = gi(res.branch_is_long, gi(st.bi_m, fi, 0), 0);
+                        d = if s.drop then BR_K[#jmp_long_len] else if il != 0 then 0 else if s.j
+                            != 0 then BR_K[#jcc_short_saved] else BR_K[#jmp_short_saved];
+                        (saved', fi') = (saved + d, fi + 1);
+                    } else {
+                        (out', ri') = (out.push(r - saved), ri + 1);
+                    };
+                }.out;
+                MachRelaxOut(
+                    code: res.bytes,
+                    reloc_offs: ro,
+                    short_count: res.short_count,
+                    long_count: res.long_count,
+                    bytes_saved: res.bytes_saved + drop_saved,
+                )
+            },
+        }
+    }
 }
 
-/// Remaps ascending external relocation offsets [rel_offs] after branch shrinking in `O(R + F)`.
-local remap_relocs(
-    rel_offs: [int],
-    fix_offs: [int],
-    is_jcc: [int],
-    b_items: [int],
-    branch_is_long: [int],
-) -> [int] {
-    nf = fix_offs.len;
-    nr = rel_offs.len;
-    loop {
-        initial .out: [int] = [];
-        initial ri = 0;
-        initial fi = 0;
-        initial saved = 0;
-        while ri < nr;
-        r = gi(rel_offs, ri, 0);
-        if fi < nf && gi(fix_offs, fi, 0) < r {
-            il = if branch_is_long.len == 0 then 0 else gi(branch_is_long, gi(b_items, fi, 0), 0);
-            d = if il != 0 { 0 } else if gi(is_jcc, fi, 0) != RELAX_K[#kind_jmp] {
-                BR_K[#jcc_short_saved]
-            } else { BR_K[#jmp_short_saved] };
-            saved' = saved + d;
-            fi' = fi + 1;
-        } else {
-            out*.push(r - saved);
-            ri' = ri + 1;
-        };
-    }.out
-}
-
-/// Relaxes intra-function `jmp`/`jcc` branches in [raw_code] to `rel8` wherever displacement fits in
-/// `[-128..=127]` via `x64_relax_and_emit`, and remaps external [rel_offs] to exact post-relaxation offsets.
+/// Relaxes intra-function block-fixup and inline `jmp`/`jcc` branches to `rel8`, prunes fallthrough `jmp`s
+/// and `jcc+jmp` pairs, and remaps [rel_offs].
 mach_relax_fixups(
     raw_code: [int],
     boffs: [int],
     fix_offs: [int],
     fix_blks: [int],
     rel_offs: [int],
-) -> MachRelaxOut | #invalidIr {
-    if fix_offs.len == 0 {
-        MachRelaxOut(code: raw_code, reloc_offs: rel_offs, short_count: 0, long_count: 0, bytes_saved: 0)
-    } else {
-        match collect_active_blocks(boffs) {
-            #invalidIr -> #invalidIr,
-            (bids, boffs_a) -> match extract_branch_sites(raw_code, boffs, fix_offs, fix_blks) {
-                #invalidIr -> #invalidIr,
-                (starts, ends, is_jcc, ccs) -> {
-                    (bb, b_items) = build_relax_buf(
-                        raw_code,
-                        boffs.len,
-                        bids,
-                        boffs_a,
-                        starts,
-                        ends,
-                        is_jcc,
-                        ccs,
-                        fix_blks,
-                    );
-                    match x64_relax_and_emit(bb) {
-                        #invalidBranch -> #invalidIr,
-                        res -> MachRelaxOut(
-                            code: res.bytes,
-                            reloc_offs: remap_relocs(rel_offs, fix_offs, is_jcc, b_items, res.branch_is_long),
-                            short_count: res.short_count,
-                            long_count: res.long_count,
-                            bytes_saved: res.bytes_saved,
-                        ),
-                    }
-                },
-            },
-        }
+) -> MachRelaxOut | #invalidIr = if fix_offs.len == 0 && fix_blks.len == 0 {
+    emit_plan_relax(raw_code, RawSites(bids: [], boffs_a: [], sites: [], nlbl: boffs.len), rel_offs, true)
+} else {
+    match extract_sites(raw_code, boffs, fix_offs, fix_blks) {
+        #invalidIr -> #invalidIr,
+        rs0 -> emit_plan_relax(raw_code, rs0, rel_offs, false),
     }
-}
+};
 
-/// Finalizes intra-function branches: runs `MachBuffer` `rel8`/`rel32` relaxation when [enable_opt] is true,
-/// else patches fixed `rel32` displacements via `patch_branch_fixups`.
+/// Finalizes intra-function branches: runs up to 2 real-target machine superopt passes + `rel8`/`rel32`
+/// relaxation when [enable_opt] is true, else patches `rel32`.
 finalize_branch_fixups(
     enable_opt: bool,
     raw_code: [int],
@@ -245,7 +480,10 @@ finalize_branch_fixups(
     fix_blks: [int],
     rel_offs: [int],
 ) -> ([int], [int]) | #invalidIr = if enable_opt {
-    match mach_relax_fixups(raw_code, boffs, fix_offs, fix_blks, rel_offs) {
+    u0 = X64PeepOut(code: raw_code, lbl_offs: boffs, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    u1 = run_post_superopt(u0);
+    u2 = if u1.insts_saved > 0 then run_post_superopt(u1 with { insts_saved = 0 }) else u1;
+    match mach_relax_fixups(u2.code, u2.lbl_offs, u2.fix_offs, u2.fix_blks, u2.rel_offs) {
         #invalidIr -> #invalidIr,
         rx -> (rx.code, rx.reloc_offs),
     }
