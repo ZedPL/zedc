@@ -1,0 +1,483 @@
+//! HNSW Approximate Nearest-Neighbor Vector Search Engine (`PortCaps = []`, 16-dim unit vectors,
+//! deterministic geometric level assignment, greedy descent, efConstruction beam search, heuristic neighbor
+//! pruning, and top-k recall benchmark with bit-exact FNV-1a checksums).
+
+local DIM: int = 16;
+
+local M_MAX: int = 8;
+
+local NUM_LVLS: int = 5;
+
+local EF_C: int = 32;
+
+local CAND_CAP: int = 512;
+
+local M32: int = 4294967295;
+
+/// Split 64-bit FNV-1a checksum state.
+struct Fnv64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Fixed-capacity `(id, dist)` buffer used for min-heap candidates and sorted top-ef results.
+struct Buf { ids: [int] = [], ds: [f64] = [], len: int = 0 }
+
+/// Mutable HNSW multi-layer proximity graph state.
+struct Hnsw {
+    n_nodes: int = 0,
+    entry: int = 0,
+    max_lvl: int = 0,
+    stamp: int = 0,
+    visited: int = 0,
+    vecs: [f64] = [],
+    adj: [int] = [],
+    deg: [int] = [],
+    node_lvl: [int] = [],
+    vis: [int] = [],
+}
+
+/// Inner neighbor-expansion state for `search_layer`.
+struct BeamState { ch: Buf = Buf(), w: Buf = Buf(), vis: [int] = [], vn: int = 0 }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local mk_buf(n: int) -> Buf = Buf(ids: for _ in 0..<n { 0 }, ds: for _ in 0..<n { 0.0 }, len: 0);
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local xorshift32(s0: int) -> int {
+    s1 = bitAnd(bitXor(s0, shl(s0, 13)), M32);
+    s2 = bitXor(s1, shr(s1, 17));
+    bitAnd(bitXor(s2, shl(s2, 5)), M32)
+}
+
+local fnv_u32(h0: Fnv64, v: int) -> Fnv64 = loop k {
+    initial .h = h0;
+    while k < 4;
+    xlo = bitXor(h.lo, bitAnd(shr(v, k * 8), 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), M32);
+    h' = Fnv64(hi: nhi, lo: bitAnd(plo, M32));
+}.h;
+
+local fnv_i64(h: Fnv64, v: int) -> Fnv64 = fnv_u32(fnv_u32(h, bitAnd(v, M32)), bitAnd(shr(v, 32), M32));
+
+local fnv_f64(h: Fnv64, x: f64) -> Fnv64 {
+    (whi, wlo) = if x == 0.0 { (0, 0) } else {
+        rg = loop {
+            initial .m = if x < 0.0 { 0.0 - x } else { x };
+            initial .e = 1023;
+            while m >= 2.0 && e < 2046 || m > 0.0 && m < 1.0 && e > 0;
+            up = m >= 2.0;
+            m' = if up { m * 0.5 } else { m * 2.0 };
+            e' = if up { e + 1 } else { e - 1 };
+        };
+        t = if rg.e > 0 { rg.m - 1.0 } else { rg.m * 0.5 } * 1048576.0;
+        (mhi, sb) = (bitAnd(f64_to_int(t), 1048575), if x < 0.0 { 2147483648 } else { 0 });
+        (sb + rg.e * 1048576 + mhi, bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), M32))
+    };
+    fnv_u32(fnv_u32(h, wlo), whi)
+}
+
+local fnv_hex(h: Fnv64) -> Utf8String = for k in 0..<16 {
+    d = bitAnd(shr(if k < 8 { h.hi } else { h.lo }, (7 - k mod 8) * 4), 15);
+    "0123456789abcdef".slice(d, d + 1)
+}.concat("");
+
+local pair_better(d1: f64, id1: int, d2: f64, id2: int) -> bool = d1 < d2 || d1 == d2 && id1 < id2;
+
+local dist2_vecs(a: [f64], off_a: int, b: [f64], off_b: int) -> f64 = loop d {
+    initial .s = 0.0;
+    while d < DIM;
+    diff = gf(a, off_a + d) - gf(b, off_b + d);
+    s' = s + diff * diff;
+}.s;
+
+local gen_batch(count: int, has_c: bool, centers: [f64], noise: f64, rng0: int) -> ([f64], int) {
+    n = count * DIM;
+    r = loop i {
+        initial .arr = for _ in 0..<n { 0.0 };
+        initial .rng = rng0;
+        while i < count;
+        (off, c_off) = (i * DIM, i mod 8 * DIM);
+        r1 = loop d {
+            initial .dst = arr;
+            initial .rn = rng;
+            initial .n2 = 0.0;
+            while d < DIM;
+            rn1 = xorshift32(rn);
+            u = f64(bitAnd(rn1, 65535)) * (1.0 / 32768.0) - 1.0;
+            v = if has_c { gf(centers, c_off + d) + noise * u } else { u };
+            dst' = sf(dst, off + d, v);
+            rn' = rn1;
+            n2' = n2 + v * v;
+        };
+        inv = 1.0 / sqrt(r1.n2 + 1.0e-12);
+        arr' = loop d {
+            initial .dst = r1.dst;
+            while d < DIM;
+            dst' = sf(dst, off + d, gf(dst, off + d) * inv);
+        }.dst;
+        rng' = r1.rn;
+    };
+    (r.arr, r.rng)
+}
+
+local heap_push(h: Buf, id: int, d: f64) -> Buf {
+    if h.len >= CAND_CAP {
+        return h;
+    };
+    r = loop {
+        initial .ids = h.ids;
+        initial .ds = h.ds;
+        initial .i = h.len;
+        initial .go = true;
+        while i > 0 && go;
+        p = shr(i - 1, 1);
+        (pid, pd) = (gi(ids, p), gf(ds, p));
+        mv = pair_better(d, id, pd, pid);
+        ids' = if mv { si(ids, i, pid) } else { ids };
+        ds' = if mv { sf(ds, i, pd) } else { ds };
+        i' = if mv { p } else { i };
+        go' = mv;
+    };
+    Buf(ids: si(r.ids, r.i, id), ds: sf(r.ds, r.i, d), len: h.len + 1)
+}
+
+local heap_pop(h: Buf) -> (Buf, int, f64) {
+    (tid, td, n) = (gi(h.ids, 0), gf(h.ds, 0), h.len - 1);
+    if n <= 0 {
+        return (Buf(ids: h.ids, ds: h.ds, len: 0), tid, td);
+    };
+    (lid, ld) = (gi(h.ids, n), gf(h.ds, n));
+    r = loop {
+        initial .ids = h.ids;
+        initial .ds = h.ds;
+        initial .i = 0;
+        initial .go = true;
+        while shl(i, 1) + 1 < n && go;
+        (l, rt) = (shl(i, 1) + 1, shl(i, 1) + 2);
+        best = if rt < n && pair_better(gf(ds, rt), gi(ids, rt), gf(ds, l), gi(ids, l)) { rt } else { l };
+        (bid, bd) = (gi(ids, best), gf(ds, best));
+        mv = pair_better(bd, bid, ld, lid);
+        ids' = if mv { si(ids, i, bid) } else { ids };
+        ds' = if mv { sf(ds, i, bd) } else { ds };
+        i' = if mv { best } else { i };
+        go' = mv;
+    };
+    (Buf(ids: si(r.ids, r.i, lid), ds: sf(r.ds, r.i, ld), len: n), tid, td)
+}
+
+local sorted_insert(s: Buf, cap: int, id: int, d: f64) -> Buf {
+    r = loop {
+        initial .ids = s.ids;
+        initial .ds = s.ds;
+        initial .pos = s.len;
+        while pos > 0 && pair_better(d, id, gf(ds, pos - 1), gi(ids, pos - 1));
+        ids' = if pos < cap { si(ids, pos, gi(ids, pos - 1)) } else { ids };
+        ds' = if pos < cap { sf(ds, pos, gf(ds, pos - 1)) } else { ds };
+        pos' = pos - 1;
+    };
+    if r.pos < cap {
+        Buf(
+            ids: si(r.ids, r.pos, id),
+            ds: sf(r.ds, r.pos, d),
+            len: if s.len < cap { s.len + 1 } else { s.len },
+        )
+    } else { Buf(ids: r.ids, ds: r.ds, len: s.len) }
+}
+
+local greedy_descend(g0: Hnsw, qvecs: [f64], q_off: int, cur0: int, top_lvl: int, stop_lvl: int) -> (
+    Hnsw,
+    int,
+) {
+    r = loop {
+        initial .lvl = top_lvl;
+        initial .cur = cur0;
+        initial .cur_d = dist2_vecs(qvecs, q_off, g0.vecs, cur0 * DIM);
+        initial .vis_n = g0.visited + 1;
+        while lvl > stop_lvl;
+        r2 = loop {
+            initial .c = cur;
+            initial .cd = cur_d;
+            initial .vn = vis_n;
+            initial .imp = true;
+            while imp;
+            slot = c * NUM_LVLS + lvl;
+            (dg, base) = (gi(g0.deg, slot), slot * DIM);
+            r3 = loop i {
+                initial .bc = c;
+                initial .bcd = cd;
+                initial .bvn = vn;
+                initial .bimp = false;
+                while i < dg;
+                nb = gi(g0.adj, base + i);
+                nd = dist2_vecs(qvecs, q_off, g0.vecs, nb * DIM);
+                bt = pair_better(nd, nb, bcd, bc);
+                bc' = if bt { nb } else { bc };
+                bcd' = if bt { nd } else { bcd };
+                bvn' = bvn + 1;
+                bimp' = bimp || bt;
+            };
+            c' = r3.bc;
+            cd' = r3.bcd;
+            vn' = r3.bvn;
+            imp' = r3.bimp;
+        };
+        lvl' = lvl - 1;
+        cur' = r2.c;
+        cur_d' = r2.cd;
+        vis_n' = r2.vn;
+    };
+    (g0 with { visited = r.vis_n }, r.cur)
+}
+
+local expand_nbs(g0: Hnsw, qv: [f64], q_off: int, slot: int, ef: int, st: int, bs0: BeamState) -> BeamState {
+    (dg, base) = (gi(g0.deg, slot), slot * DIM);
+    r = loop i {
+        initial .ch = bs0.ch;
+        initial .w = bs0.w;
+        initial .vis = bs0.vis;
+        initial .vn = bs0.vn;
+        while i < dg;
+        nb = gi(g0.adj, base + i);
+        seen = gi(vis, nb) == st;
+        nd = if seen { 0.0 } else { dist2_vecs(qv, q_off, g0.vecs, nb * DIM) };
+        take = !seen && (w.len < ef || pair_better(nd, nb, gf(w.ds, w.len - 1), gi(w.ids, w.len - 1)));
+        ch' = if take { heap_push(ch, nb, nd) } else { ch };
+        w' = if take { sorted_insert(w, ef, nb, nd) } else { w };
+        vis' = if seen { vis } else { si(vis, nb, st) };
+        vn' = if seen { vn } else { vn + 1 };
+    };
+    BeamState(ch: r.ch, w: r.w, vis: r.vis, vn: r.vn)
+}
+
+local search_layer(g0: Hnsw, qvecs: [f64], q_off: int, entry: int, ef: int, lvl: int) -> (Hnsw, Buf) {
+    (st, d0) = (g0.stamp + 1, dist2_vecs(qvecs, q_off, g0.vecs, entry * DIM));
+    r = loop {
+        initial .bs = BeamState(
+            ch: heap_push(mk_buf(CAND_CAP), entry, d0),
+            w: sorted_insert(mk_buf(ef), ef, entry, d0),
+            vis: si(g0.vis, entry, st),
+            vn: g0.visited + 1,
+        );
+        initial .go = true;
+        while bs.ch.len > 0 && go;
+        (nh, pid, pd) = heap_pop(bs.ch);
+        stop = bs.w.len >= ef && pair_better(gf(bs.w.ds, bs.w.len - 1), gi(bs.w.ids, bs.w.len - 1), pd, pid);
+        bs' = if stop { bs with { ch = nh } } else {
+            expand_nbs(g0, qvecs, q_off, pid * NUM_LVLS + lvl, ef, st, bs with { ch = nh })
+        };
+        go' = !stop;
+    };
+    (g0 with { stamp = st, vis = r.bs.vis, visited = r.bs.vn }, r.bs.w)
+}
+
+local select_neighbors(vecs: [f64], w: Buf, m_cap: int) -> [int] {
+    r = loop i {
+        initial .sel: [int] = [];
+        initial .disc: [int] = [];
+        while i < w.len && sel.len < m_cap;
+        (cid, cd) = (gi(w.ids, i), gf(w.ds, i));
+        good = loop j {
+            initial .ok = true;
+            while j < sel.len && ok;
+            ok' = dist2_vecs(vecs, cid * DIM, vecs, gi(sel, j) * DIM) >= cd;
+        }.ok;
+        sel' = if good { sel.push(cid) } else { sel };
+        disc' = if !good && disc.len < EF_C + 2 { disc.push(cid) } else { disc };
+    };
+    loop i {
+        initial .sel = r.sel;
+        while i < r.disc.len && sel.len < m_cap;
+        sel' = sel.push(gi(r.disc, i));
+    }.sel
+}
+
+local link_back(g0: Hnsw, u: int, v: int, lvl: int, m_cap: int) -> Hnsw {
+    v_slot = v * NUM_LVLS + lvl;
+    (v_base, vd) = (v_slot * DIM, gi(g0.deg, v_slot));
+    if vd < m_cap {
+        return g0 with { adj = si(g0.adj, v_base + vd, u), deg = si(g0.deg, v_slot, vd + 1) };
+    };
+    cap1 = m_cap + 1;
+    t1 = loop j {
+        initial .t = mk_buf(cap1);
+        while j < vd;
+        nb = gi(g0.adj, v_base + j);
+        t' = sorted_insert(t, cap1, nb, dist2_vecs(g0.vecs, v * DIM, g0.vecs, nb * DIM));
+    }.t;
+    pr = select_neighbors(
+        g0.vecs,
+        sorted_insert(t1, cap1, u, dist2_vecs(g0.vecs, v * DIM, g0.vecs, u * DIM)),
+        m_cap,
+    );
+    adj1 = loop j {
+        initial .a = g0.adj;
+        while j < pr.len;
+        a' = si(a, v_base + j, gi(pr, j));
+    }.a;
+    g0 with { adj = adj1, deg = si(g0.deg, v_slot, pr.len) }
+}
+
+local insert_node(g0: Hnsw, u: int, lvl: int) -> Hnsw {
+    g1 = g0 with { node_lvl = si(g0.node_lvl, u, lvl) };
+    if u == 0 {
+        return g1 with { entry = 0, max_lvl = lvl };
+    };
+    (gd, cur0) = if g1.max_lvl > lvl {
+        greedy_descend(g1, g1.vecs, u * DIM, g1.entry, g1.max_lvl, lvl)
+    } else { (g1, g1.entry) };
+    r = loop {
+        initial .g = gd;
+        initial .cur = cur0;
+        initial .l = if lvl < gd.max_lvl { lvl } else { gd.max_lvl };
+        while l >= 0;
+        m_cap = if l == 0 { DIM } else { M_MAX };
+        (gs, w) = search_layer(g, g.vecs, u * DIM, cur, EF_C, l);
+        sel = select_neighbors(gs.vecs, w, m_cap);
+        u_slot = u * NUM_LVLS + l;
+        adj1 = loop k {
+            initial .a = gs.adj;
+            while k < sel.len;
+            a' = si(a, u_slot * DIM + k, gi(sel, k));
+        }.a;
+        g' = loop i {
+            initial .gx = gs with { adj = adj1, deg = si(gs.deg, u_slot, sel.len) };
+            while i < sel.len;
+            gx' = link_back(gx, u, gi(sel, i), l, m_cap);
+        }.gx;
+        cur' = if w.len > 0 { gi(w.ids, 0) } else { cur };
+        l' = l - 1;
+    };
+    if lvl > r.g.max_lvl { r.g with { entry = u, max_lvl = lvl } } else { r.g }
+}
+
+local eval_queries(g0: Hnsw, qvecs: [f64], n_queries: int, r_chk0: Fnv64) -> (int, int, Fnv64, Fnv64) {
+    r = loop q {
+        initial .g = g0 with { visited = 0 };
+        initial .hits = 0;
+        initial .rc = r_chk0;
+        initial .dc = Fnv64();
+        while q < n_queries;
+        q_off = q * DIM;
+        (gd, ep) = if g.max_lvl > 0 { greedy_descend(g, qvecs, q_off, g.entry, g.max_lvl, 0) } else {
+            (g, g.entry)
+        };
+        (gs, w) = search_layer(gd, qvecs, q_off, ep, EF_C, 0);
+        k_got = if w.len < M_MAX { w.len } else { M_MAX };
+        gt = loop i {
+            initial .s = mk_buf(M_MAX);
+            while i < gs.n_nodes;
+            s' = sorted_insert(s, M_MAX, i, dist2_vecs(qvecs, q_off, gs.vecs, i * DIM));
+        }.s;
+        qh = loop i {
+            initial .h = 0;
+            initial .c = rc;
+            while i < k_got;
+            id = gi(w.ids, i);
+            found = loop j {
+                initial .f = false;
+                while j < gt.len && !f;
+                f' = gi(gt.ids, j) == id;
+            }.f;
+            h' = if found { h + 1 } else { h };
+            c' = fnv_u32(c, id);
+        };
+        g' = gs;
+        hits' = hits + qh.h;
+        rc' = fnv_u32(qh.c, qh.h);
+        dc' = if k_got > 0 { fnv_f64(dc, gf(w.ds, 0)) } else { dc };
+    };
+    (r.g.visited, r.hits, r.rc, r.dc)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 1000000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local kv(k: Utf8String, v: int) -> Utf8String = k ++ int_to_dec(v);
+
+/// Entry point for the `hnsw_vec_search` benchmark (`argv[1]` = scale, default 1).
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    (n_nodes, n_queries) = (128 * scale, 32 * scale);
+    (centers, rng1) = gen_batch(8, false, [], 1.0, 2463534242);
+    (vecs, rng2) = gen_batch(n_nodes, true, centers, 0.35, rng1);
+    (qvecs, rng3) = gen_batch(n_queries, true, centers, 0.40, rng2);
+    (adj_n, deg_n) = (n_nodes * NUM_LVLS * DIM, n_nodes * NUM_LVLS);
+    built = loop u {
+        initial .g = Hnsw(
+            n_nodes:,
+            vecs:,
+            adj: for _ in 0..<adj_n { 0 },
+            deg: for _ in 0..<deg_n { 0 },
+            node_lvl: for _ in 0..<n_nodes { 0 },
+            vis: for _ in 0..<n_nodes { 0 },
+        );
+        initial .rng = rng3;
+        while u < n_nodes;
+        lr = loop {
+            initial .lv = 0;
+            initial .rn = rng;
+            initial .go = true;
+            while lv < NUM_LVLS - 1 && go;
+            rn1 = xorshift32(rn);
+            up = bitAnd(rn1, 3) == 0;
+            lv' = if up { lv + 1 } else { lv };
+            rn' = rn1;
+            go' = up;
+        };
+        g' = insert_node(g, u, lr.lv);
+        rng' = lr.rn;
+    }.g;
+    total_edges = loop i {
+        initial .e = 0;
+        while i < deg_n;
+        e' = e + gi(built.deg, i);
+    }.e;
+    (q_vis, r_hits, rc1, dc) = eval_queries(
+        built,
+        qvecs,
+        n_queries,
+        fnv_i64(fnv_i64(Fnv64(), total_edges), built.visited),
+    );
+    rtot = n_queries * M_MAX;
+    r_chk = fnv_i64(fnv_i64(rc1, q_vis), r_hits);
+    m.stdout <- kv("bench=hnsw_vec_search scale=", scale)
+        ++ kv(" nodes=", n_nodes)
+        ++ kv(" queries=", n_queries)
+        ++ kv(" dim=", DIM)
+        ++ kv(" m=", M_MAX)
+        ++ kv(" m0=", DIM)
+        ++ kv(" efc=", EF_C)
+        ++ kv(" efs=", EF_C)
+        ++ kv(" k=", M_MAX)
+        ++ kv("\ngraph max_level=", built.max_lvl)
+        ++ kv(" total_edges=", total_edges)
+        ++ kv(" build_visited=", built.visited)
+        ++ kv("\nquery visited=", q_vis)
+        ++ kv(" recall_hits=", r_hits)
+        ++ kv(" recall_total=", rtot)
+        ++ kv(" recall_ppm=", r_hits * 1000000 / rtot)
+        ++ "\nchecksum recall_fnv64="
+        ++ fnv_hex(r_chk)
+        ++ " dist_fnv64="
+        ++ fnv_hex(dc)
+        ++ "\n";
+    0
+}
