@@ -5926,6 +5926,12 @@ int64_t s1_ad_eval(int64_t fn_or_val, int64_t arg0) {
     return fn_or_val;
 }
 
+int64_t s1_ad_eval_rc(int64_t fn_ptr, int64_t arg0, int64_t arg0_is_rc) {
+    if (!s1_is_heap_ptr(fn_ptr)) return fn_ptr;
+    if (arg0_is_rc != 0 && arg0 != 0) s1_rc_dup(arg0);
+    return s1_dyn_call1(fn_ptr, arg0);
+}
+
 int64_t s1_map_new(void) { return 0; }
 
 int64_t s1_str_first_cp(int64_t sp) {
@@ -6595,8 +6601,7 @@ int64_t s1_ad_vjp2(int64_t fn_ptr, int64_t x_bits) {
 double s1_ad_hvp(int64_t fn_ptr, int64_t x_bits, int64_t dx_bits) {
     double x = s1_f64_from_bits(x_bits);
     double dx = s1_f64_from_bits(dx_bits);
-    double ax = x < 0.0 ? -x : x;
-    double h = 1.0e-3 * (ax > 1.0 ? ax : 1.0);
+    double h = s1_ad_step(x);
     double fm2 = s1_ad_call_f64(fn_ptr, x - 2.0 * h);
     double fm1 = s1_ad_call_f64(fn_ptr, x - h);
     double f0  = s1_ad_call_f64(fn_ptr, x);
@@ -6742,6 +6747,100 @@ static int64_t s1_ad_jvp_curry2_tramp(
     int64_t res = s1_ad_jvp2(fn_ptr, x_bits, y_bits, dx_bits, dy_bits);
     s1_rc_drop(fn_ptr);
     return res;
+}
+
+static int64_t s1_ad_grad_curry1_tramp(int64_t fn_ptr, int64_t x_bits) {
+    double g = s1_ad_grad(fn_ptr, x_bits);
+    s1_rc_drop(fn_ptr);
+    return s1_f64_to_bits(g);
+}
+
+static int64_t s1_ad_grad2_curry1_tramp(int64_t fn_ptr, int64_t x_bits) {
+    double g2 = s1_ad_hvp(fn_ptr, x_bits, s1_f64_to_bits(1.0));
+    s1_rc_drop(fn_ptr);
+    return s1_f64_to_bits(g2);
+}
+
+static int64_t s1_ad_grad_curry2_tramp(int64_t fn_ptr, int64_t x_bits, int64_t y_bits) {
+    int64_t res = s1_ad_grad2(fn_ptr, x_bits, y_bits);
+    s1_rc_drop(fn_ptr);
+    return res;
+}
+
+int64_t s1_ad_grad_curry1(int64_t fn_ptr) {
+    if (s1_is_heap_ptr(fn_ptr)) {
+        const int64_t *clo = (const int64_t *)(uintptr_t)fn_ptr;
+        if (clo[0] == (int64_t)(uintptr_t)&s1_ad_grad_curry1_tramp && clo[1] != 0) {
+            int64_t inner = clo[1];
+            s1_rc_dup(inner);
+            return s1_box_pair_rc((int64_t)(uintptr_t)&s1_ad_grad2_curry1_tramp, inner, S1_PAIR_W1_RC);
+        }
+        s1_rc_dup(fn_ptr);
+    }
+    return s1_box_pair_rc((int64_t)(uintptr_t)&s1_ad_grad_curry1_tramp, fn_ptr, S1_PAIR_W1_RC);
+}
+
+int64_t s1_ad_grad_curry2(int64_t fn_ptr) {
+    if (s1_is_heap_ptr(fn_ptr)) s1_rc_dup(fn_ptr);
+    return s1_box_pair_rc((int64_t)(uintptr_t)&s1_ad_grad_curry2_tramp, fn_ptr, S1_PAIR_W1_RC);
+}
+
+double s1_ad_integral_f64(int64_t fn_ptr, int64_t b_bits, int64_t c0_bits) {
+    static const double GL5_X[5] = {
+        -0.90617984593866399280, -0.53846931010568309104, 0.0,
+         0.53846931010568309104,  0.90617984593866399280
+    };
+    static const double GL5_W[5] = {
+        0.23692688505618908751, 0.47862867049936646804, 0.56888888888888888889,
+        0.47862867049936646804, 0.23692688505618908751
+    };
+    double b = s1_f64_from_bits(b_bits);
+    double c0 = s1_f64_from_bits(c0_bits);
+    if (b == 0.0) return c0;
+    double half = 0.5 * b;
+    double acc = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        double t = half * (1.0 + GL5_X[i]);
+        acc += GL5_W[i] * s1_ad_call_f64(fn_ptr, t);
+    }
+    return c0 + half * acc;
+}
+
+int64_t s1_ad_integral_int(int64_t fn_ptr, int64_t b, int64_t c0) {
+    if (b == 0) return c0;
+    /* Exact Newton finite-difference cubic polynomial integration over t in [0, b]:
+     * f(t) = f0 + d1*t + d2*t*(t-1)/2 + d3*t*(t-1)*(t-2)/6
+     * => int_0^b f(t) dt = f0*b + d1*b^2/2 + d2*(2*b^3 - 3*b^2)/12 + d3*(b^4 - 4*b^3 + 4*b^2)/24 */
+    int64_t f0 = s1_dyn_call1(fn_ptr, 0);
+    int64_t f1 = s1_dyn_call1(fn_ptr, 1);
+    int64_t f2 = s1_dyn_call1(fn_ptr, 2);
+    int64_t f3 = s1_dyn_call1(fn_ptr, 3);
+    int64_t d1 = f1 - f0;
+    int64_t d2 = f2 - 2 * f1 + f0;
+    int64_t d3 = f3 - 3 * f2 + 3 * f1 - f0;
+    int64_t b2 = b * b;
+    int64_t b3 = b2 * b;
+    int64_t b4 = b3 * b;
+    int64_t num = 24 * f0 * b + 12 * d1 * b2 + 2 * d2 * (2 * b3 - 3 * b2) + d3 * (b4 - 4 * b3 + 4 * b2);
+    return c0 + num / 24;
+}
+
+static int64_t s1_ad_integral_f64_tramp(int64_t fn_ptr, int64_t b_bits, int64_t c0_bits) {
+    double r = s1_ad_integral_f64(fn_ptr, b_bits, c0_bits);
+    s1_rc_drop(fn_ptr);
+    return s1_f64_to_bits(r);
+}
+
+static int64_t s1_ad_integral_int_tramp(int64_t fn_ptr, int64_t b, int64_t c0) {
+    int64_t r = s1_ad_integral_int(fn_ptr, b, c0);
+    s1_rc_drop(fn_ptr);
+    return r;
+}
+
+int64_t s1_ad_integral_curry(int64_t fn_ptr, int64_t is_int) {
+    if (s1_is_heap_ptr(fn_ptr)) s1_rc_dup(fn_ptr);
+    void *tramp = is_int != 0 ? (void *)&s1_ad_integral_int_tramp : (void *)&s1_ad_integral_f64_tramp;
+    return s1_box_pair_rc((int64_t)(uintptr_t)tramp, fn_ptr, S1_PAIR_W1_RC);
 }
 
 int64_t s1_ad_jvp_curry1(int64_t fn_ptr) {
