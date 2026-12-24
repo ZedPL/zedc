@@ -38,6 +38,9 @@ PROOF_FILES=(
   "verify/lean/IeeeSimdVectorSound.lean"
   "verify/lean/SlpArrUniqSound.lean"
   "verify/lean/PgoInlineArm64Sound.lean"
+  "verify/lean/WaveO45OptSound.lean"
+  "verify/lean/StoreSinkFipRegCoalSound.lean"
+  "verify/lean/WaveO6OptSound.lean"
 )
 
 cd "${REPO_ROOT}"
