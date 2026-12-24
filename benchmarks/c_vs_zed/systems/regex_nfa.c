@@ -386,7 +386,9 @@ static int gen_log_line(int idx, int64_t *seed, uint8_t *out) {
                     (idx % 200) + 1, cd, ms, paths[pth], 5000 + idx);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int log_lines = LOG_LINES;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) log_lines = v; }
     int64_t t0 = now_ns();
     int ns_arr[4] = {20, 24, 28, 32};
     int patho_pass = 0;
@@ -422,7 +424,7 @@ int main(void) {
     int64_t start_sum = 0, end_sum = 0;
     uint32_t ck = 2166136261u;
     uint8_t line[256];
-    for (int i = 0; i < LOG_LINES; i++) {
+    for (int i = 0; i < log_lines; i++) {
         int llen = gen_log_line(i, &seed, line);
         for (int p = 0; p < 3; p++) {
             int ms = 0, me = 0;
@@ -441,7 +443,7 @@ int main(void) {
     for (int p = 0; p < 3; p++) free(nfas[p].data);
 
     printf("bench=regex_nfa patho_pass=%d/4 log_lines=%d matches=%d start_sum=%lld end_sum=%lld checksum=%u\n",
-           patho_pass, LOG_LINES, total_matches, (long long)start_sum, (long long)end_sum, ck);
+           patho_pass, log_lines, total_matches, (long long)start_sum, (long long)end_sum, ck);
     fprintf(stderr, "elapsed_ns=%lld\n", (long long)(t1 - t0));
     return (patho_pass == 4) ? 0 : 1;
 }

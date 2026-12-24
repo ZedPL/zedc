@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /*
  * ZedPL C-vs-Zed Benchmark Suite (Track 2) — Chess Engine (C99 Reference)
  *
@@ -976,7 +977,13 @@ static int64_t now_ns(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int scale = 1;
+    if (argc > 1) {
+        int v = atoi(argv[1]);
+        if (v > 0) scale = v;
+    }
+    int mcts_iters = 250 * scale;
     Zobrist z;
     zobrist_init(&z);
 
@@ -1001,12 +1008,12 @@ int main(void) {
     int ok_perft = (sp1 == 20 && sp2 == 400 && sp3 == 8902 && sp4 == 197281 &&
                     kp1 == 48 && kp2 == 2039 && kp3 == 97862);
 
-    printf("perft_startpos: d1=%lld d2=%lld d3=%lld d4=%lld ms=%lld\n",
-           (long long)sp1, (long long)sp2, (long long)sp3, (long long)sp4,
-           (long long)((t1 - t0) / 1000000LL));
-    printf("perft_kiwipete: d1=%lld d2=%lld d3=%lld ms=%lld\n",
-           (long long)kp1, (long long)kp2, (long long)kp3,
-           (long long)((t2 - t1) / 1000000LL));
+    printf("perft_startpos: d1=%lld d2=%lld d3=%lld d4=%lld\n",
+           (long long)sp1, (long long)sp2, (long long)sp3, (long long)sp4);
+    fprintf(stderr, "perft_startpos_ms=%lld\n", (long long)((t1 - t0) / 1000000LL));
+    printf("perft_kiwipete: d1=%lld d2=%lld d3=%lld\n",
+           (long long)kp1, (long long)kp2, (long long)kp3);
+    fprintf(stderr, "perft_kiwipete_ms=%lld\n", (long long)((t2 - t1) / 1000000LL));
 
     Searcher *sr = (Searcher *)calloc(1, sizeof(Searcher));
     sr->z = &z;
@@ -1021,21 +1028,21 @@ int main(void) {
     format_uci(ab_sp.best_move, uci_sp);
     format_uci(ab_kp.best_move, uci_kp);
 
-    printf("ab_startpos_d4: best=%s score=%d nodes=%lld tt_hits=%lld ms=%lld\n",
-           uci_sp, ab_sp.best_score, (long long)ab_sp.nodes, (long long)ab_sp.tt_hits,
-           (long long)((t4 - t3) / 1000000LL));
-    printf("ab_kiwipete_d4: best=%s score=%d nodes=%lld tt_hits=%lld ms=%lld\n",
-           uci_kp, ab_kp.best_score, (long long)ab_kp.nodes, (long long)ab_kp.tt_hits,
-           (long long)((t5 - t4) / 1000000LL));
+    printf("ab_startpos_d4: best=%s score=%d nodes=%lld tt_hits=%lld\n",
+           uci_sp, ab_sp.best_score, (long long)ab_sp.nodes, (long long)ab_sp.tt_hits);
+    fprintf(stderr, "ab_startpos_d4_ms=%lld\n", (long long)((t4 - t3) / 1000000LL));
+    printf("ab_kiwipete_d4: best=%s score=%d nodes=%lld tt_hits=%lld\n",
+           uci_kp, ab_kp.best_score, (long long)ab_kp.nodes, (long long)ab_kp.tt_hits);
+    fprintf(stderr, "ab_kiwipete_d4_ms=%lld\n", (long long)((t5 - t4) / 1000000LL));
 
     int64_t t6 = now_ns();
-    MctsResult mres = run_mcts(&kp, &z, 250, 12);
+    MctsResult mres = run_mcts(&kp, &z, mcts_iters, 12);
     int64_t t7 = now_ns();
     format_uci(mres.best_move, uci_mcts);
 
-    printf("mcts_kiwipete_250: best=%s visits=%d tree_nodes=%d checksum=%lld ms=%lld\n",
-           uci_mcts, mres.root_visits, mres.tree_nodes, (long long)mres.checksum,
-           (long long)((t7 - t6) / 1000000LL));
+    printf("mcts_kiwipete_%d: best=%s visits=%d tree_nodes=%d checksum=%lld\n",
+           mcts_iters, uci_mcts, mres.root_visits, mres.tree_nodes, (long long)mres.checksum);
+    fprintf(stderr, "mcts_kiwipete_ms=%lld\n", (long long)((t7 - t6) / 1000000LL));
     printf("status: %s\n", ok_perft ? "PASS" : "FAIL");
 
     free(sr);

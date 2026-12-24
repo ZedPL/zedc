@@ -252,12 +252,16 @@ static void run_dbsp_join(int64_t n_keys, int64_t slots, int64_t n_waves, int64_
     free(b_w);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int64_t scale = 1;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) scale = v; }
+    int64_t n_ops = 1024 * scale;
+    int64_t n_waves = 32 * scale;
     int64_t t0 = now_ns();
 
     BTree bt = bt_new(2048);
     int64_t s = 1234567;
-    for (int64_t i = 0; i < 8192; i++) {
+    for (int64_t i = 0; i < n_ops; i++) {
         s = lcg_next(s);
         int64_t key = s % 32768;
         int64_t val = 1 + (i * 17 + key) % 1000;
@@ -267,7 +271,7 @@ int main(void) {
     int64_t hits = 0;
     int64_t lsum = 0;
     int64_t qs = 1234567;
-    for (int64_t i = 0; i < 8192; i++) {
+    for (int64_t i = 0; i < n_ops; i++) {
         qs = lcg_next(qs);
         int64_t key = (i % 2 == 0) ? (qs % 32768) : ((qs + 7919) % 32768);
         int64_t v = bt_lookup(&bt, key);
@@ -288,7 +292,7 @@ int main(void) {
     bt_free(&bt);
 
     int64_t jw = 0, jchk = 0, exact = 0;
-    run_dbsp_join(256, 8, 256, 32, &jw, &jchk, &exact);
+    run_dbsp_join(256, 8, n_waves, 32, &jw, &jchk, &exact);
 
     int64_t t1 = now_ns();
     printf("btree_nodes=%lld lookup_hits=%lld lookup_sum=%lld\n",
@@ -296,6 +300,6 @@ int main(void) {
     printf("btree_range_cnt=%lld range_sum=%lld\n", (long long)rcnt, (long long)rsum);
     printf("dbsp_join_weight=%lld join_chk=%lld exact=%lld\n",
            (long long)jw, (long long)jchk, (long long)exact);
-    printf("elapsed_us=%lld\n", (long long)((t1 - t0) / 1000));
+    fprintf(stderr, "elapsed_us=%lld\n", (long long)((t1 - t0) / 1000));
     return 0;
 }

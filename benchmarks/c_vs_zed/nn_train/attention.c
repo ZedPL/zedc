@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
+static long long r9(double x) { return (long long)floor(x * 1.0e9 + (x >= 0.0 ? 0.5 : -0.5)); }
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,7 +208,9 @@ static double attn_step(
     return loss;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int reps = REPS;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) reps = v; }
     double x[SEQ_T * D_MODEL], target[SEQ_T * D_MODEL];
     double wq[D_MODEL * D_MODEL], wk[D_MODEL * D_MODEL];
     double wv[D_MODEL * D_MODEL], wo[D_MODEL * D_MODEL];
@@ -224,23 +227,23 @@ int main(void) {
 
     double loss = 0.0;
     int64_t t0 = clock_now_ns();
-    for (int r = 0; r < REPS; ++r) {
+    for (int r = 0; r < reps; ++r) {
         loss = attn_step(x, target, wq, wk, wv, wo, out, dx, dwq, dwk, dwv, dwo);
     }
     int64_t t1 = clock_now_ns();
     double ms = (double)(t1 - t0) * 1e-6;
 
     printf(
-        "ATTN T=%d D=%d H=%d reps=%d loss=%.17g out_chk=%.17g "
-        "dx_chk=%.17g dwq_chk=%.17g dwk_chk=%.17g dwv_chk=%.17g dwo_chk=%.17g time_ms=%.4f\n",
-        SEQ_T, D_MODEL, N_HEADS, REPS, loss,
-        vec_checksum(out, SEQ_T * D_MODEL),
-        vec_checksum(dx, SEQ_T * D_MODEL),
-        vec_checksum(dwq, D_MODEL * D_MODEL),
-        vec_checksum(dwk, D_MODEL * D_MODEL),
-        vec_checksum(dwv, D_MODEL * D_MODEL),
-        vec_checksum(dwo, D_MODEL * D_MODEL),
-        ms
+        "ATTN T=%d D=%d H=%d reps=%d loss_e9=%lld out_chk_e9=%lld "
+        "dx_chk_e9=%lld dwq_chk_e9=%lld dwk_chk_e9=%lld dwv_chk_e9=%lld dwo_chk_e9=%lld\n",
+        SEQ_T, D_MODEL, N_HEADS, reps, r9(loss),
+        r9(vec_checksum(out, SEQ_T * D_MODEL)),
+        r9(vec_checksum(dx, SEQ_T * D_MODEL)),
+        r9(vec_checksum(dwq, D_MODEL * D_MODEL)),
+        r9(vec_checksum(dwk, D_MODEL * D_MODEL)),
+        r9(vec_checksum(dwv, D_MODEL * D_MODEL)),
+        r9(vec_checksum(dwo, D_MODEL * D_MODEL))
     );
+    fprintf(stderr, "ATTN time_ms=%.4f\n", ms);
     return 0;
 }

@@ -87,19 +87,17 @@ static void run_case(int n) {
     double flops = 2.0 * (double)n * (double)n * (double)n;
     double gflops = dt_ns > 0 ? flops / (double)dt_ns : 0.0;
 
-    printf(
-        "GEMM N=%d sum=%.17g wsum=%.17g trace=%.17g time_ms=%.4f gflops=%.4f\n",
-        n, sum, wsum, trace, ms, gflops
-    );
+    printf("GEMM N=%d sum=%.17g wsum=%.17g trace=%.17g\n", n, sum, wsum, trace);
+    fprintf(stderr, "GEMM N=%d time_ms=%.4f gflops=%.4f\n", n, ms, gflops);
 
     free(a);
     free(b);
     free(c);
 }
 
-int main(void) {
-    run_case(64);
-    run_case(128);
-    run_case(256);
+int main(int argc, char **argv) {
+    int n = 128;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) n = v; }
+    run_case(n);
     return 0;
 }

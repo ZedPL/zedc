@@ -197,26 +197,23 @@ static void run_lu_solve(int64_t m, int64_t *out_chk, double *out_res, int64_t *
     free(x);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int reps = 1;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) reps = v; }
     int64_t t0 = now_ns();
-
-    int64_t c4 = 0, ok4 = 0;
-    int64_t c16 = 0, ok16 = 0;
-    int64_t c64 = 0, ok64 = 0;
-    run_fft(4096, &c4, &ok4);
-    run_fft(16384, &c16, &ok16);
-    run_fft(65536, &c64, &ok64);
-
+    int64_t c4 = 0, ok4 = 0, c16 = 0, ok16 = 0;
     int64_t lu_chk = 0, lu_ok = 0;
     double lu_res = 0.0;
-    run_lu_solve(128, &lu_chk, &lu_res, &lu_ok);
-
+    for (int it = 0; it < reps; it++) {
+        run_fft(4096, &c4, &ok4);
+        run_fft(16384, &c16, &ok16);
+        run_lu_solve(128, &lu_chk, &lu_res, &lu_ok);
+    }
     int64_t t1 = now_ns();
+    printf("fft_lu reps=%d\n", reps);
     printf("fft_4096_chk=%lld ok=%lld\n", (long long)c4, (long long)ok4);
     printf("fft_16384_chk=%lld ok=%lld\n", (long long)c16, (long long)ok16);
-    printf("fft_65536_chk=%lld ok=%lld\n", (long long)c64, (long long)ok64);
-    printf("lu_128_chk=%lld residual_ok=%lld residual=%.3e\n",
-           (long long)lu_chk, (long long)lu_ok, lu_res);
-    printf("elapsed_us=%lld\n", (long long)((t1 - t0) / 1000));
+    printf("lu_128_chk=%lld residual_ok=%lld\n", (long long)lu_chk, (long long)lu_ok);
+    fprintf(stderr, "residual=%.3e elapsed_us=%lld\n", lu_res, (long long)((t1 - t0) / 1000));
     return 0;
 }

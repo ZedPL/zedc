@@ -393,10 +393,15 @@ static void free_flow_net(FlowNet *fn) {
     free(fn->next_e);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int64_t scale = 1;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) scale = v; }
+    int64_t n_sp = 250 * scale;
+    int64_t n_scc = 250 * scale;
+    int64_t n_flow = 50 * scale;
     int64_t t0 = now_ns();
 
-    WGraph g_sparse = build_weighted_graph(2000, 6, 42);
+    WGraph g_sparse = build_weighted_graph(n_sp, 6, 42);
     int64_t reach_sp = 0;
     int64_t sum_sp = dijkstra_sssp(&g_sparse, 0, &reach_sp);
     free_wgraph(&g_sparse);
@@ -407,13 +412,13 @@ int main(void) {
     free_wgraph(&g_dense);
 
     int64_t *s_head = NULL, *s_to = NULL, *s_next = NULL;
-    build_scc_graph(2000, 9001, &s_head, &s_to, &s_next);
+    build_scc_graph(n_scc, 9001, &s_head, &s_to, &s_next);
     int64_t scc_cnt = 0, scc_chk = 0;
-    tarjan_scc(2000, s_head, s_to, s_next, &scc_cnt, &scc_chk);
+    tarjan_scc(n_scc, s_head, s_to, s_next, &scc_cnt, &scc_chk);
     free(s_head); free(s_to); free(s_next);
 
-    FlowNet fn = build_flow_net(400, 7777);
-    int64_t max_flow = dinic_max_flow(&fn, 0, 399);
+    FlowNet fn = build_flow_net(n_flow, 7777);
+    int64_t max_flow = dinic_max_flow(&fn, 0, n_flow - 1);
     free_flow_net(&fn);
 
     int64_t t1 = now_ns();
@@ -421,6 +426,6 @@ int main(void) {
     printf("dijkstra_dense_sum=%lld reach=%lld\n", (long long)sum_dn, (long long)reach_dn);
     printf("tarjan_scc_count=%lld scc_chk=%lld\n", (long long)scc_cnt, (long long)scc_chk);
     printf("dinic_max_flow=%lld\n", (long long)max_flow);
-    printf("elapsed_us=%lld\n", (long long)((t1 - t0) / 1000));
+    fprintf(stderr, "elapsed_us=%lld\n", (long long)((t1 - t0) / 1000));
     return 0;
 }

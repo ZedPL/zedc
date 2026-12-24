@@ -367,12 +367,14 @@ static int parse_json(const uint8_t *s, size_t n, Arena *a) {
     return (have_root && p == n) ? 0 : 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int nrec = NUM_RECORDS;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) nrec = v; }
     ByteBuf jb = {NULL, 0, 0};
     Arena a = {NULL, NULL, NULL, NULL, NULL, NULL, 0, 0};
 
     int64_t t0 = now_ns();
-    generate_json(&jb, NUM_RECORDS);
+    generate_json(&jb, nrec);
     int err = parse_json(jb.data, jb.len, &a);
 
     int obj_c = 0, arr_c = 0, str_c = 0, num_c = 0, bool_c = 0, null_c = 0, max_d = 0;

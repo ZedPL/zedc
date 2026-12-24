@@ -149,30 +149,32 @@ static size_t lz77_decompress(const uint8_t *comp, size_t clen, uint8_t *out) {
     return op;
 }
 
-int main(void) {
-    uint8_t *orig = (uint8_t *)malloc(CORPUS_LEN);
-    uint8_t *comp = (uint8_t *)malloc(CORPUS_LEN * 2 + 16);
-    uint8_t *decomp = (uint8_t *)malloc(CORPUS_LEN + 16);
+int main(int argc, char **argv) {
+    size_t corpus_len = CORPUS_LEN;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) corpus_len = (size_t)v; }
+    uint8_t *orig = (uint8_t *)malloc(corpus_len);
+    uint8_t *comp = (uint8_t *)malloc(corpus_len * 2 + 16);
+    uint8_t *decomp = (uint8_t *)malloc(corpus_len + 16);
     if (!orig || !comp || !decomp) return 1;
 
     int64_t t0 = now_ns();
-    generate_corpus(orig, CORPUS_LEN);
-    size_t clen = lz77_compress(orig, CORPUS_LEN, comp);
+    generate_corpus(orig, corpus_len);
+    size_t clen = lz77_compress(orig, corpus_len, comp);
     size_t dlen = lz77_decompress(comp, clen, decomp);
     int64_t t1 = now_ns();
 
-    int mismatches = (dlen == CORPUS_LEN) ? 0 : 1;
+    int mismatches = (dlen == corpus_len) ? 0 : 1;
     if (mismatches == 0) {
-        for (size_t i = 0; i < CORPUS_LEN; i++) {
+        for (size_t i = 0; i < corpus_len; i++) {
             if (orig[i] != decomp[i]) mismatches++;
         }
     }
-    uint32_t h_orig = fnv1a_32(orig, CORPUS_LEN);
+    uint32_t h_orig = fnv1a_32(orig, corpus_len);
     uint32_t h_comp = fnv1a_32(comp, clen);
     uint32_t h_decomp = fnv1a_32(decomp, dlen);
 
-    printf("bench=lz77 orig_bytes=%d comp_bytes=%zu decomp_bytes=%zu mismatches=%d\n",
-           CORPUS_LEN, clen, dlen, mismatches);
+    printf("bench=lz77 orig_bytes=%zu comp_bytes=%zu decomp_bytes=%zu mismatches=%d\n",
+           corpus_len, clen, dlen, mismatches);
     printf("hashes orig=%u comp=%u decomp=%u\n", h_orig, h_comp, h_decomp);
     fprintf(stderr, "elapsed_ns=%lld\n", (long long)(t1 - t0));
 

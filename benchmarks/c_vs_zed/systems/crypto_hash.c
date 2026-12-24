@@ -178,7 +178,10 @@ static void chacha20_xor_words(const uint32_t key[8], uint32_t ctr, const uint32
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int buf_words = BUF_WORDS;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) buf_words = v; }
+    int buf_bytes = buf_words * 4;
     int64_t t0 = now_ns();
     uint32_t h[8];
     char hex[65];
@@ -225,21 +228,21 @@ int main(void) {
     int cc_ok = (strcmp(ct_hex, exp_ct_hex) == 0 && memcmp(rt, pt, pt_len) == 0) ? 1 : 0;
 
     /* 3. Multi-megabyte (2 MiB) deterministic buffer encrypt + SHA-256 + decrypt + SHA-256 */
-    uint32_t *buf = (uint32_t *)malloc((size_t)BUF_WORDS * sizeof(uint32_t));
+    uint32_t *buf = (uint32_t *)malloc((size_t)buf_words * sizeof(uint32_t));
     if (!buf) return 1;
     uint32_t st = 0x13579bdfu;
-    for (int i = 0; i < BUF_WORDS; i++) {
+    for (int i = 0; i < buf_words; i++) {
         st = st * 1664525u + 1013904223u;
         buf[i] = st;
     }
 
     uint32_t h_orig[8], h_enc[8], h_dec[8];
     char hex_orig[65], hex_enc[65], hex_dec[65];
-    sha256_le_words(buf, BUF_WORDS, h_orig);
-    chacha20_xor_words(tv_key, 1u, tv_nonce, buf, BUF_WORDS);
-    sha256_le_words(buf, BUF_WORDS, h_enc);
-    chacha20_xor_words(tv_key, 1u, tv_nonce, buf, BUF_WORDS);
-    sha256_le_words(buf, BUF_WORDS, h_dec);
+    sha256_le_words(buf, buf_words, h_orig);
+    chacha20_xor_words(tv_key, 1u, tv_nonce, buf, buf_words);
+    sha256_le_words(buf, buf_words, h_enc);
+    chacha20_xor_words(tv_key, 1u, tv_nonce, buf, buf_words);
+    sha256_le_words(buf, buf_words, h_dec);
 
     digest_to_hex(h_orig, hex_orig);
     digest_to_hex(h_enc, hex_enc);
@@ -249,7 +252,7 @@ int main(void) {
     free(buf);
 
     printf("bench=crypto_hash buf_bytes=%d sha256_tv=%s chacha20_tv=%s roundtrip=%s\n",
-           BUF_BYTES, sha_ok ? "PASS" : "FAIL", cc_ok ? "PASS" : "FAIL", rt_ok ? "PASS" : "FAIL");
+           buf_bytes, sha_ok ? "PASS" : "FAIL", cc_ok ? "PASS" : "FAIL", rt_ok ? "PASS" : "FAIL");
     printf("sha256_orig=%s\n", hex_orig);
     printf("sha256_enc=%s\n", hex_enc);
     printf("sha256_dec=%s\n", hex_dec);

@@ -6,6 +6,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
+static long long r9(double x) { return (long long)floor(x * 1.0e9 + (x >= 0.0 ? 0.5 : -0.5)); }
+static double tanh_f(double x) { if (x >= 0.0) { double e = exp(-2.0 * x); return (1.0 - e) / (1.0 + e); } else { double e = exp(2.0 * x); return (e - 1.0) / (e + 1.0); } }
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,7 +152,7 @@ static double forward_sample(
     for (int j = 0; j < D_HID; ++j) {
         double xv = ln_out[j];
         double u = SQRT_2_OVER_PI * (xv + C_GELU * xv * xv * xv);
-        g_out[j] = 0.5 * xv * (1.0 + tanh(u));
+        g_out[j] = 0.5 * xv * (1.0 + tanh_f(u));
     }
     /* 5. Linear 2 + Softmax + CrossEntropy */
     double logits[N_CLS];
@@ -214,7 +216,7 @@ static double epoch_grad(const double *p, const double *xs, const int *ys, doubl
         for (int j = 0; j < D_HID; ++j) {
             double xv = ln_out[j];
             double u = SQRT_2_OVER_PI * (xv + C_GELU * xv * xv * xv);
-            double th = tanh(u);
+            double th = tanh_f(u);
             double du = SQRT_2_OVER_PI * (1.0 + 3.0 * C_GELU * xv * xv);
             double dgelu = 0.5 * (1.0 + th) + 0.5 * xv * (1.0 - th * th) * du;
             dln[j] = dg_out[j] * dgelu;
@@ -288,7 +290,9 @@ static double vec_checksum(const double *v, int n) {
     return acc;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    int epochs = EPOCHS;
+    if (argc > 1) { int v = atoi(argv[1]); if (v > 0) epochs = v; }
     double xs[N_TOTAL * IN_DIM];
     int ys[N_TOTAL];
     init_dataset(xs, ys);
@@ -309,7 +313,7 @@ int main(void) {
     double adam_loss = 0.0;
     double b1_pow = 1.0;
     double b2_pow = 1.0;
-    for (int ep = 1; ep <= EPOCHS; ++ep) {
+    for (int ep = 1; ep <= epochs; ++ep) {
         adam_loss = epoch_grad(p_adam, xs, ys, g);
         if (ep == 1) {
             init_loss = adam_loss;
@@ -329,7 +333,7 @@ int main(void) {
     }
 
     double sgd_loss = 0.0;
-    for (int ep = 1; ep <= EPOCHS; ++ep) {
+    for (int ep = 1; ep <= epochs; ++ep) {
         sgd_loss = epoch_grad(p_sgd, xs, ys, g);
         for (int i = 0; i < N_PARAMS; ++i) {
             v_sgd[i] = 0.9 * v_sgd[i] + g[i];
@@ -348,11 +352,12 @@ int main(void) {
     double ms = (double)(t1 - t0) * 1e-6;
 
     printf(
-        "MLP_CONV init_loss=%.17g grad0_chk=%.17g "
-        "adam_loss=%.17g adam_pchk=%.17g adam_acc=%d/%d,%d/%d "
-        "sgd_loss=%.17g sgd_pchk=%.17g sgd_acc=%d/%d,%d/%d time_ms=%.4f\n",
-        init_loss, grad0_chk, adam_loss, adam_pchk, adam_tr, N_TRAIN, adam_te, N_TEST,
-        sgd_loss, sgd_pchk, sgd_tr, N_TRAIN, sgd_te, N_TEST, ms
+        "MLP_CONV epochs=%d init_loss_e9=%lld grad0_chk_e9=%lld "
+        "adam_loss_e9=%lld adam_pchk_e9=%lld adam_acc=%d/%d,%d/%d "
+        "sgd_loss_e9=%lld sgd_pchk_e9=%lld sgd_acc=%d/%d,%d/%d\n",
+        epochs, r9(init_loss), r9(grad0_chk), r9(adam_loss), r9(adam_pchk), adam_tr, N_TRAIN, adam_te, N_TEST,
+        r9(sgd_loss), r9(sgd_pchk), sgd_tr, N_TRAIN, sgd_te, N_TEST
     );
+    fprintf(stderr, "MLP_CONV time_ms=%.4f\n", ms);
     return 0;
 }
