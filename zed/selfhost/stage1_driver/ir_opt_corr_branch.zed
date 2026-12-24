@@ -1,0 +1,480 @@
+//! Wave O5 Low-ZIR Dominator Correlated-Branch & Redundant Guard Elimination pass.
+//!
+//! Pure, fail-closed transformation (`PortCaps = []`) over SSA Low-ZIR (`IrFunc`):
+//! - Skips `@cryptosafe` functions verbatim (preserving constant-time execution).
+//! - Computes the exact Lengauer-Tarjan CFG dominator tree (`ir_build_dom_tree`) and predecessor counts.
+//! - When block `P` ends in `IR_BR_IF(cond, t_blk, f_blk)` (`t_blk != f_blk`) and `t_blk` has `P` as its sole
+//!   predecessor (`preds[t_blk] == 1`), propagates `cond != 0` (and unchecked `IR_CMP(a, b, cc)` facts)
+//!   across every block dominated by `t_blk` (symmetrically `cond == 0` for single-pred `f_blk`).
+//! - Folds redundant dominated `IR_BR_IF` terminators directly into `IR_JMP` to the proven target, folds
+//!   statically proven `IR_SELECT(cond, x, y)` into `x` or `y`, prunes unreachable blocks, and gates on
+//!   `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import span.types.{span_int_to_dec};
+
+/// Sentinel and fixpoint constants for correlated-branch elimination.
+local CB_K = { #none -> -1, #proven_false -> 0, #proven_true -> 1, #max_passes -> 3 };
+
+/// Summary counters returned by [optimize_corr_branch_fn] and [optimize_corr_branch_workspace].
+///
+/// ## Fields
+/// - [branches_folded]: Number of redundant `IR_BR_IF` terminators folded into unconditional `IR_JMP`.
+/// - [selects_folded]: Number of `IR_SELECT` instructions folded to a statically proven arm.
+/// - [blocks_pruned]: Number of unreachable basic blocks pruned after branch folding.
+/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions skipped verbatim.
+struct CorrBranchStats {
+    branches_folded: int,
+    selects_folded: int,
+    blocks_pruned: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_stats(bf: int, sf: int, bp: int, cs: int) -> CorrBranchStats = CorrBranchStats(
+    branches_folded: bf,
+    selects_folded: sf,
+    blocks_pruned: bp,
+    fns_skipped_cryptosafe: cs,
+);
+
+/// Returns a zeroed [CorrBranchStats] record.
+corr_branch_stats_zero() -> CorrBranchStats = mk_stats(0, 0, 0, 0);
+
+local add_stats(a: CorrBranchStats, b: CorrBranchStats) -> CorrBranchStats = mk_stats(
+    a.branches_folded + b.branches_folded,
+    a.selects_folded + b.selects_folded,
+    a.blocks_pruned + b.blocks_pruned,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Indexed dominator-scoped branch facts derived from single-predecessor `IR_BR_IF` edges.
+local struct FactTable {
+    dom_blk: [int],
+    val: [int],
+    cmp_a: [int],
+    cmp_b: [int],
+    cmp_cc: [int],
+    by_vreg: Map(int, [int]),
+    by_pair: Map(Utf8String, [int]),
+}
+
+local invert_cc(cc: int) -> int = bitXor(cc, 1);
+
+local swap_cc(cc: int) -> int = if cc == CC[#e] || cc == CC[#ne] { cc } else if cc == CC[#l] {
+    CC[#g]
+} else if cc == CC[#g] { CC[#l] } else if cc == CC[#le] { CC[#ge] } else if cc == CC[#ge] {
+    CC[#le]
+} else if cc == CC[#b] { CC[#a] } else if cc == CC[#a] { CC[#b] } else if cc == CC[#be] { CC[#ae] } else if cc
+    == CC[#ae] { CC[#be] } else { CB_K[#none] };
+
+local cc_implies(fact_cc: int, query_cc: int) -> bool = if fact_cc == query_cc { true } else if fact_cc
+    == CC[#l] { query_cc == CC[#le] || query_cc == CC[#ne] } else if fact_cc == CC[#g] {
+    query_cc == CC[#ge] || query_cc == CC[#ne]
+} else if fact_cc == CC[#e] {
+    query_cc == CC[#le] || query_cc == CC[#ge] || query_cc == CC[#be] || query_cc == CC[#ae]
+} else if fact_cc == CC[#b] { query_cc == CC[#be] || query_cc == CC[#ne] } else if fact_cc == CC[#a] {
+    query_cc == CC[#ae] || query_cc == CC[#ne]
+} else { false };
+
+local pair_key(a: int, b: int) -> Utf8String {
+    (lo, hi) = if a <= b then (a, b) else (b, a);
+    span_int_to_dec(lo) ++ ":" ++ span_int_to_dec(hi)
+}
+
+local map_push_int(m: Map(int, [int]), k: int, v: int) -> Map(int, [int]) = match m.get(k) {
+    #notFound -> m.set(k, [v]),
+    xs -> m.set(k, xs.push(v)),
+};
+
+local map_push_str(m: Map(Utf8String, [int]), k: Utf8String, v: int) -> Map(Utf8String, [int]) = match m.get(
+    k,
+) {
+    #notFound -> m.set(k, [v]),
+    xs -> m.set(k, xs.push(v)),
+};
+
+local compute_preds(irf: IrFunc) -> [int] {
+    nb = irf.num_blocks;
+    loop b {
+        initial .p = fill_ints(nb, 0);
+        while b < nb;
+        bl = gi(irf.block_len, b, 0);
+        if bl > 0 {
+            t = gi(irf.block_start, b, 0) + bl - 1;
+            op = gi(irf.ops, t, CB_K[#none]);
+            if op == IR[#jmp] {
+                dst = gi(irf.a0, t, CB_K[#none]);
+                if dst >= 0 && dst < nb {
+                    p' = si(p, dst, gi(p, dst, 0) + 1);
+                };
+            } else if op == IR[#br_if] {
+                (tb, fb) = (gi(irf.a1, t, CB_K[#none]), gi(irf.a2, t, CB_K[#none]));
+                p1 = if tb >= 0 && tb < nb then si(p, tb, gi(p, tb, 0) + 1) else p;
+                p' = if fb >= 0 && fb < nb then si(p1, fb, gi(p1, fb, 0) + 1) else p1;
+            };
+        };
+    }.p
+}
+
+local empty_facts() -> FactTable {
+    z: [int] = [];
+    bv: Map(int, [int]) = {};
+    bp: Map(Utf8String, [int]) = {};
+    FactTable(dom_blk: z, val: z, cmp_a: z, cmp_b: z, cmp_cc: z, by_vreg: bv, by_pair: bp)
+}
+
+local add_branch_fact(ft: FactTable, irf: IrFunc, dom_b: int, cond: int, truth: int) -> FactTable {
+    (cop, cim) = (gi(irf.ops, cond, CB_K[#none]), gi(irf.imm, cond, 0));
+    if cop == IR[#cmp] && cim != 0 { ft } else {
+        fid = ft.dom_blk.len;
+        is_cmp = cop == IR[#cmp] && cim == 0;
+        ca = if is_cmp then gi(irf.a0, cond, CB_K[#none]) else CB_K[#none];
+        cb = if is_cmp then gi(irf.a1, cond, CB_K[#none]) else CB_K[#none];
+        raw_cc = if is_cmp then gi(irf.a2, cond, CB_K[#none]) else CB_K[#none];
+        eff_cc = if is_cmp { if truth == CB_K[#proven_true] then raw_cc else invert_cc(raw_cc) } else {
+            CB_K[#none]
+        };
+        ft with {
+            dom_blk = ft.dom_blk.push(dom_b),
+            val = ft.val.push(truth),
+            cmp_a = ft.cmp_a.push(ca),
+            cmp_b = ft.cmp_b.push(cb),
+            cmp_cc = ft.cmp_cc.push(eff_cc),
+            by_vreg = map_push_int(ft.by_vreg, cond, fid),
+            by_pair = if is_cmp then map_push_str(ft.by_pair, pair_key(ca, cb), fid) else ft.by_pair,
+        }
+    }
+}
+
+local collect_facts(irf: IrFunc, preds: [int]) -> FactTable {
+    nb = irf.num_blocks;
+    loop b {
+        initial .ft = empty_facts();
+        while b < nb;
+        bl = gi(irf.block_len, b, 0);
+        if bl > 0 {
+            t = gi(irf.block_start, b, 0) + bl - 1;
+            if gi(irf.ops, t, CB_K[#none]) == IR[#br_if] {
+                (cond, tb, fb) = (
+                    gi(irf.a0, t, CB_K[#none]),
+                    gi(irf.a1, t, CB_K[#none]),
+                    gi(irf.a2, t, CB_K[#none]),
+                );
+                if cond >= 0 && tb != fb {
+                    ft1 = if tb > 0 && gi(preds, tb, 0) == 1 {
+                        add_branch_fact(ft, irf, tb, cond, CB_K[#proven_true])
+                    } else { ft };
+                    ft' = if fb > 0 && gi(preds, fb, 0) == 1 {
+                        add_branch_fact(ft1, irf, fb, cond, CB_K[#proven_false])
+                    } else { ft1 };
+                };
+            };
+        };
+    }.ft
+}
+
+local eval_vreg_facts(ft: FactTable, dom: DomTree, cur_b: int, cond: int) -> int = match ft.by_vreg.get(
+    cond,
+) {
+    #notFound -> CB_K[#none],
+    fids -> loop k {
+        initial .res = CB_K[#none];
+        while k < fids.len && res == CB_K[#none];
+        fid = gi(fids, k, CB_K[#none]);
+        db = gi(ft.dom_blk, fid, CB_K[#none]);
+        if fid >= 0 && db >= 0 && ir_dom_dominates(dom, db, cur_b) {
+            res' = gi(ft.val, fid, CB_K[#none]);
+        };
+    }.res,
+};
+
+local match_cmp_fact(ft: FactTable, fid: int, qa: int, qb: int, qcc: int) -> int {
+    (fa, fb, fcc) = (
+        gi(ft.cmp_a, fid, CB_K[#none]),
+        gi(ft.cmp_b, fid, CB_K[#none]),
+        gi(ft.cmp_cc, fid, CB_K[#none]),
+    );
+    if fcc < 0 { CB_K[#none] } else if qa == fa && qb == fb {
+        if cc_implies(fcc, qcc) { CB_K[#proven_true] } else if cc_implies(fcc, invert_cc(qcc)) {
+            CB_K[#proven_false]
+        } else { CB_K[#none] }
+    } else if qa == fb && qb == fa {
+        scc = swap_cc(qcc);
+        if scc < 0 { CB_K[#none] } else if cc_implies(fcc, scc) { CB_K[#proven_true] } else if cc_implies(
+            fcc,
+            invert_cc(scc),
+        ) { CB_K[#proven_false] } else { CB_K[#none] }
+    } else { CB_K[#none] }
+}
+
+local eval_cmp_facts(ft: FactTable, dom: DomTree, cur_b: int, irf: IrFunc, cond: int) -> int {
+    if gi(irf.ops, cond, CB_K[#none]) != IR[#cmp] || gi(irf.imm, cond, 0) != 0 { CB_K[#none] } else {
+        (qa, qb, qcc) = (
+            gi(irf.a0, cond, CB_K[#none]),
+            gi(irf.a1, cond, CB_K[#none]),
+            gi(irf.a2, cond, CB_K[#none]),
+        );
+        match ft.by_pair.get(pair_key(qa, qb)) {
+            #notFound -> CB_K[#none],
+            fids -> loop k {
+                initial .res = CB_K[#none];
+                while k < fids.len && res == CB_K[#none];
+                fid = gi(fids, k, CB_K[#none]);
+                db = gi(ft.dom_blk, fid, CB_K[#none]);
+                if fid >= 0 && db >= 0 && ir_dom_dominates(dom, db, cur_b) {
+                    res' = match_cmp_fact(ft, fid, qa, qb, qcc);
+                };
+            }.res,
+        }
+    }
+}
+
+/// Evaluates whether [cond] is statically proven `1` (true) or `0` (false) in block [cur_b].
+local eval_cond_in_block(ft: FactTable, dom: DomTree, cur_b: int, irf: IrFunc, cond: int) -> int {
+    v = eval_vreg_facts(ft, dom, cur_b, cond);
+    if v != CB_K[#none] then v else eval_cmp_facts(ft, dom, cur_b, irf, cond)
+}
+
+local compute_reachable(irf: IrFunc) -> [int] {
+    nb = irf.num_blocks;
+    loop {
+        initial .reach = si(fill_ints(nb, 0), 0, 1);
+        initial .stk = si(fill_ints(nb, 0), 0, 0);
+        initial .sp = 1;
+        while sp > 0;
+        u = gi(stk, sp - 1, 0);
+        bl = gi(irf.block_len, u, 0);
+        t = gi(irf.block_start, u, 0) + bl - 1;
+        op = if bl > 0 then gi(irf.ops, t, CB_K[#none]) else CB_K[#none];
+        s0 = if op == IR[#jmp] { gi(irf.a0, t, CB_K[#none]) } else if op == IR[#br_if] {
+            gi(irf.a1, t, CB_K[#none])
+        } else { CB_K[#none] };
+        s1 = if op == IR[#br_if] then gi(irf.a2, t, CB_K[#none]) else CB_K[#none];
+        sp0 = sp - 1;
+        add0 = s0 >= 0 && s0 < nb && gi(reach, s0, 1) == 0;
+        (r1, st1, sp1) = if add0 then (si(reach, s0, 1), si(stk, sp0, s0), sp0 + 1) else (reach, stk, sp0);
+        add1 = s1 >= 0 && s1 < nb && gi(r1, s1, 1) == 0;
+        (reach', stk', sp') = if add1 then (si(r1, s1, 1), si(st1, sp1, s1), sp1 + 1) else (r1, st1, sp1);
+    }.reach
+}
+
+local resolve_alias(alias: [int], start: int, lim: int) -> int = loop step {
+    initial .cur = start;
+    while step < lim && cur >= 0 && gi(alias, cur, CB_K[#none]) >= 0;
+    nxt = gi(alias, cur, CB_K[#none]);
+    cur' = if nxt == cur || nxt == start then cur else nxt;
+}.cur;
+
+local plan_compaction(irf: IrFunc, reach: [int], dead: [int], alias: [int]) -> ([int], [int], int) {
+    (n, nb) = (irf.ops.len, irf.num_blocks);
+    p = loop b {
+        initial .vm = fill_ints(n, CB_K[#none]);
+        initial .bm = fill_ints(nb, CB_K[#none]);
+        initial .nv = 0;
+        initial .nb2 = 0;
+        initial .pruned = 0;
+        while b < nb;
+        if gi(reach, b, 0) == 1 {
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            inner = loop k {
+                initial .v = vm;
+                initial .c = nv;
+                while k < bl;
+                if gi(dead, bs + k, 0) == 0 {
+                    (v', c') = (si(v, bs + k, c), c + 1);
+                };
+            };
+            (vm', bm', nv', nb2') = (inner.v, si(bm, b, nb2), inner.c, nb2 + 1);
+        } else {
+            pruned' = pruned + 1;
+        };
+    };
+    vm2 = loop i {
+        initial .v = p.vm;
+        while i < n;
+        if gi(alias, i, CB_K[#none]) >= 0 {
+            root = resolve_alias(alias, i, n + 1);
+            v' = si(v, i, if root >= 0 then gi(p.vm, root, CB_K[#none]) else CB_K[#none]);
+        };
+    }.v;
+    (vm2, p.bm, p.pruned)
+}
+
+local emit_remapped_inst(irf: IrFunc, vm: [int], bm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(irf.ops, idx, 0), gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, CB_K[#none]) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(irf.phi_dsts, u1 + k, CB_K[#none]), gi(irf.phi_srcs, u1 + k, CB_K[#none]));
+            (ds', ss') = (ds.push(gi(vm, d, CB_K[#none])), ss.push(gi(vm, s, CB_K[#none])));
+        };
+        (acc.call_args, pr.ds, pr.ss, gi(bm, u0, u0), if u2 > 0 then base else 0, u2)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, gi(bm, u1, u1), gi(bm, u2, u2))
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(irf.call_args, u1 + k, CB_K[#none]), CB_K[#none]));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        (
+            acc.call_args,
+            acc.phi_dsts,
+            acc.phi_srcs,
+            a0m,
+            if ir_uses_a1(op) then gi(vm, u1, CB_K[#none]) else u1,
+            if ir_uses_a2(op) then gi(vm, u2, CB_K[#none]) else u2,
+        )
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(irf.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(irf.imm, idx, 0)),
+        secret = acc.secret.push(gi(irf.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+local compact_reachable(irf: IrFunc, dead: [int], alias: [int]) -> (IrFunc, int) {
+    reach = compute_reachable(irf);
+    (vm, bm, pruned) = plan_compaction(irf, reach, dead, alias);
+    z: [int] = [];
+    empty = irf with {
+        num_blocks = 0,
+        block_start = z,
+        block_len = z,
+        ops = z,
+        types = z,
+        a0 = z,
+        a1 = z,
+        a2 = z,
+        imm = z,
+        secret = z,
+        call_args = z,
+        phi_dsts = z,
+        phi_srcs = z,
+    };
+    out = loop b {
+        initial .acc = empty;
+        while b < irf.num_blocks;
+        if gi(reach, b, 0) == 1 {
+            ns = acc.ops.len;
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            acc2 = loop k {
+                initial .ia = acc;
+                while k < bl;
+                if gi(dead, bs + k, 0) == 0 {
+                    ia' = emit_remapped_inst(irf, vm, bm, ia, bs + k);
+                };
+            }.ia;
+            acc' = acc2 with {
+                num_blocks = acc2.num_blocks + 1,
+                block_start = acc2.block_start.push(ns),
+                block_len = acc2.block_len.push(acc2.ops.len - ns),
+            };
+        };
+    }.acc;
+    (out, pruned)
+}
+
+local run_corr_branch_round(irf: IrFunc) -> (IrFunc, CorrBranchStats) = match ir_build_block_map(irf) {
+    #invalidIr -> (irf, corr_branch_stats_zero()),
+    vblk -> match ir_build_dom_tree(irf) {
+        #invalidIr -> (irf, corr_branch_stats_zero()),
+        dom -> {
+            ft = collect_facts(irf, compute_preds(irf));
+            if ft.dom_blk.len == 0 { (irf, corr_branch_stats_zero()) } else {
+                n = irf.ops.len;
+                rew = loop i {
+                    initial .ops = irf.ops;
+                    initial .a0 = irf.a0;
+                    initial .a1 = irf.a1;
+                    initial .a2 = irf.a2;
+                    initial .dead = fill_ints(n, 0);
+                    initial .alias = fill_ints(n, CB_K[#none]);
+                    initial .br_f = 0;
+                    initial .sel_f = 0;
+                    while i < n;
+                    op = gi(ops, i, CB_K[#none]);
+                    if op == IR[#br_if] || op == IR[#select] {
+                        tv = eval_cond_in_block(ft, dom, gi(vblk, i, 0), irf, gi(a0, i, CB_K[#none]));
+                        if tv != CB_K[#none] {
+                            arm = if tv == CB_K[#proven_true] then gi(a1, i, 0) else gi(a2, i, 0);
+                            if op == IR[#br_if] {
+                                (ops', a0', a1', a2') = (
+                                    si(ops, i, IR[#jmp]),
+                                    si(a0, i, arm),
+                                    si(a1, i, 0),
+                                    si(a2, i, 0),
+                                );
+                                br_f' = br_f + 1;
+                            } else {
+                                (dead', alias', sel_f') = (si(dead, i, 1), si(alias, i, arm), sel_f + 1);
+                            };
+                        };
+                    };
+                };
+                if rew.br_f == 0 && rew.sel_f == 0 { (irf, corr_branch_stats_zero()) } else {
+                    mid = irf with { ops = rew.ops, a0 = rew.a0, a1 = rew.a1, a2 = rew.a2 };
+                    (cand, pruned) = compact_reachable(mid, rew.dead, rew.alias);
+                    st = mk_stats(rew.br_f, rew.sel_f, pruned, 0);
+                    if ir_validate(cand) is [int] then (cand, st) else (irf, corr_branch_stats_zero())
+                }
+            }
+        },
+    },
+};
+
+/// Runs Dominator Correlated-Branch and Redundant Guard Elimination on a single Low-ZIR function [irf].
+///
+/// Skips `@cryptosafe` functions verbatim and fails closed to [irf] if `ir_validate` rejects.
+optimize_corr_branch_fn(irf: IrFunc) -> (IrFunc, CorrBranchStats) = if irf.cryptosafe {
+    (irf, mk_stats(0, 0, 0, 1))
+} else if irf.num_blocks <= 0 || irf.ops.len <= 0 || !(ir_validate(irf) is [int]) {
+    (irf, corr_branch_stats_zero())
+} else {
+    res = loop step {
+        initial .cur = irf;
+        initial .tot = corr_branch_stats_zero();
+        initial .cont = true;
+        while step < CB_K[#max_passes] && cont;
+        (nxt, st) = run_corr_branch_round(cur);
+        if st.branches_folded > 0 || st.selects_folded > 0 {
+            (cur', tot') = (nxt, add_stats(tot, st));
+        } else {
+            cont' = false;
+        };
+    };
+    (res.cur, res.tot)
+};
+
+/// Applies [optimize_corr_branch_fn] across all Low-ZIR functions in [irs], accumulating [CorrBranchStats].
+optimize_corr_branch_workspace(irs: [IrFunc]) -> ([IrFunc], CorrBranchStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = corr_branch_stats_zero();
+        while i < irs.len;
+        (f1, st) = optimize_corr_branch_fn(irs[i]);
+        out' = out.push(f1);
+        tot' = add_stats(tot, st);
+    };
+    (res.out, res.tot)
+}
