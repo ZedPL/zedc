@@ -1,0 +1,495 @@
+//! Fail-closed Beyond-Perceus Low-ZIR non-escaping heap-box Escape Analysis & SROA pass for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Eliminates strictly function-local, non-escaping pure-scalar heap boxes
+//! (`s1_box_alloc(nwords, 0)`, `s1_box_alloc_rc(nwords, 0, 0)`, `zed_s1_alloc(nwords)`, and `s1_box_pair`) of
+//! `1..=16` words along with their initialization stores, constant-offset loads (`IR_LOAD_I64`,
+//! `IR_LOAD_F64`, `s1_box_get`), and Perceus RC ops (`s1_rc_dup` / `s1_rc_drop`), replacing reads directly
+//! with stored SSA vregs. Skips `@cryptosafe` functions verbatim and validates every transformed `IrFunc` via
+//! `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.lower_frames.{ExtPool};
+
+local SROA_K = { #none -> -1, #min_words -> 1, #max_words -> 16, #word_bytes -> 8 };
+
+/// Summary counters returned by [optimize_escape_sroa_fn] and [optimize_escape_sroa_workspace].
+struct EscapeSroaStats {
+    boxes_eliminated: int,
+    loads_scalarized: int,
+    stores_eliminated: int,
+    rc_ops_eliminated: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_stats(bx: int, ld: int, st: int, rc: int, sk: int) -> EscapeSroaStats = EscapeSroaStats(
+    boxes_eliminated: bx,
+    loads_scalarized: ld,
+    stores_eliminated: st,
+    rc_ops_eliminated: rc,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [EscapeSroaStats] record.
+escape_sroa_stats_zero() -> EscapeSroaStats = mk_stats(0, 0, 0, 0, 0);
+
+local ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
+    idx = sym - fn_cnt;
+    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+}
+
+local is_const_i64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, SROA_K[#none]) == IR[#const_i64];
+
+local disp_to_slot(disp: int, nwords: int) -> int {
+    k = disp div SROA_K[#word_bytes];
+    if disp >= 0 && k * SROA_K[#word_bytes] == disp && k < nwords then k else SROA_K[#none]
+}
+
+local inc_use(cnt: [int], v: int, n: int) -> [int] = if v >= 0 && v < n {
+    si(cnt, v, gi(cnt, v, 0) + 1)
+} else { cnt };
+
+local inc_slice(cnt: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
+    initial .cc = cnt;
+    while k < l;
+    cc' = inc_use(cc, gi(arr, s + k, SROA_K[#none]), n);
+}.cc;
+
+/// Counts total SSA uses of every vreg across [f].
+local count_vreg_uses(f: IrFunc) -> [int] {
+    n = f.ops.len;
+    loop i {
+        initial .cnt = fill_ints(n, 0);
+        while i < n;
+        op = gi(f.ops, i, SROA_K[#none]);
+        c1 = if ir_uses_a0(op) then inc_use(cnt, gi(f.a0, i, SROA_K[#none]), n) else cnt;
+        c2 = if ir_uses_a1(op) then inc_use(c1, gi(f.a1, i, SROA_K[#none]), n) else c1;
+        c3 = if ir_uses_a2(op) then inc_use(c2, gi(f.a2, i, SROA_K[#none]), n) else c2;
+        c4 = if ir_uses_call_args(op) { inc_slice(c3, f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), n) } else {
+            c3
+        };
+        cnt' = if op == IR[#jmp] then inc_slice(c4, f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), n) else c4;
+    }.cnt
+}
+
+local count_in_slice(arr: [int], s: int, l: int, target: int) -> int = if s < 0 || l <= 0 || s + l > arr.len {
+    0
+} else {
+    loop k {
+        initial .c = 0;
+        while k < l;
+        if gi(arr, s + k, SROA_K[#none]) == target {
+            c' = c + 1;
+        };
+    }.c
+};
+
+local struct AllocInit { nwords: int, slot_val: [int], slot_ty: [int] }
+
+local no_alloc_init() -> AllocInit = AllocInit(nwords: 0, slot_val: [], slot_ty: []);
+
+local empty_alloc_init(nw: int) -> AllocInit = AllocInit(
+    nwords: nw,
+    slot_val: fill_ints(nw, SROA_K[#none]),
+    slot_ty: fill_ints(nw, SROA_K[#none]),
+);
+
+/// Classifies instruction [i] as an eligible `1..=16`-word pure-scalar box allocation, or `nwords == 0`.
+local match_alloc_site(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> AllocInit {
+    n = f.ops.len;
+    if gi(f.ops, i, SROA_K[#none]) != IR[#call] { no_alloc_init() } else {
+        (sym, cs, cl) = (gi(f.a0, i, SROA_K[#none]), gi(f.a1, i, 0), gi(f.a2, i, 0));
+        if cs < 0 || cl <= 0 || cs + cl > f.call_args.len { no_alloc_init() } else {
+            nm = ext_name(exts, fn_cnt, sym);
+            a0 = gi(f.call_args, cs, SROA_K[#none]);
+            nw = gi(f.imm, a0, 0);
+            nw_ok = is_const_i64(f, a0) && nw >= SROA_K[#min_words] && nw <= SROA_K[#max_words];
+            if nm == "s1_box_alloc" && cl == 2 {
+                a1 = gi(f.call_args, cs + 1, SROA_K[#none]);
+                if nw_ok && is_const_i64(f, a1) && gi(f.imm, a1, 1) == 0 { empty_alloc_init(nw) } else {
+                    no_alloc_init()
+                }
+            } else if nm == "s1_box_alloc_rc" && cl == 3 {
+                (a1, a2) = (gi(f.call_args, cs + 1, SROA_K[#none]), gi(f.call_args, cs + 2, SROA_K[#none]));
+                if nw_ok
+                    && is_const_i64(f, a1)
+                    && is_const_i64(f, a2)
+                    && gi(f.imm, a1, 1) == 0
+                    && gi(f.imm, a2, 1) == 0 { empty_alloc_init(nw) } else { no_alloc_init() }
+            } else if nm == "zed_s1_alloc" && cl == 1 && nw_ok { empty_alloc_init(nw) } else if nm
+                == "s1_box_pair"
+                && cl == 2 {
+                w1 = gi(f.call_args, cs + 1, SROA_K[#none]);
+                ok_p = a0 >= 0
+                    && a0 < n
+                    && w1 >= 0
+                    && w1 < n
+                    && a0 != i
+                    && w1 != i
+                    && gi(f.types, a0, TY[#f64]) != TY[#f64]
+                    && gi(f.types, w1, TY[#f64]) != TY[#f64];
+                if ok_p { AllocInit(nwords: 2, slot_val: [a0, w1], slot_ty: [TY[#i64], TY[#i64]]) } else {
+                    no_alloc_init()
+                }
+            } else { no_alloc_init() }
+        }
+    }
+}
+
+local struct BoxPlan { ok: bool, store_idxs: [int], load_idxs: [int], load_vals: [int], rc_idxs: [int] }
+
+local reject_plan() -> BoxPlan = BoxPlan(
+    ok: false,
+    store_idxs: [],
+    load_idxs: [],
+    load_vals: [],
+    rc_idxs: [],
+);
+
+local struct ScanSt {
+    ok: bool,
+    seen_ld: bool,
+    sval: [int],
+    sty: [int],
+    stores: [int],
+    loads: [int],
+    lvals: [int],
+    rcs: [int],
+}
+
+/// Handles a candidate store or load instruction referencing [alloc_v].
+local step_box_mem(
+    f: IrFunc,
+    vblk: [int],
+    alloc_v: int,
+    alloc_blk: int,
+    nwords: int,
+    st: ScanSt,
+    j: int,
+) -> ScanSt {
+    op = gi(f.ops, j, SROA_K[#none]);
+    k = disp_to_slot(gi(f.imm, j, SROA_K[#none]), nwords);
+    if op == IR[#store_i64] || op == IR[#store_f64] {
+        u1 = gi(f.a1, j, SROA_K[#none]);
+        is_f = op == IR[#store_f64];
+        ty_ok = u1 >= 0
+            && u1 < f.ops.len
+            && u1 != alloc_v
+            && (gi(f.types, u1, SROA_K[#none]) == TY[#f64]) == is_f;
+        if gi(vblk, j, SROA_K[#none]) == alloc_blk
+            && !st.seen_ld
+            && k >= 0
+            && gi(st.sval, k, SROA_K[#none]) < 0
+            && ty_ok {
+            st with {
+                sval = si(st.sval, k, u1),
+                sty = si(st.sty, k, if is_f then TY[#f64] else TY[#i64]),
+                stores = st.stores.push(j),
+            }
+        } else { st with { ok = false } }
+    } else {
+        is_f = op == IR[#load_f64];
+        want_ty = if is_f then TY[#f64] else TY[#i64];
+        sv = if k >= 0 then gi(st.sval, k, SROA_K[#none]) else SROA_K[#none];
+        if sv >= 0
+            && gi(st.sty, k, SROA_K[#none]) == want_ty
+            && (gi(f.types, j, SROA_K[#none]) == TY[#f64]) == is_f {
+            st with {
+                seen_ld = st.seen_ld || gi(vblk, j, SROA_K[#none]) == alloc_blk,
+                loads = st.loads.push(j),
+                lvals = st.lvals.push(sv),
+            }
+        } else { st with { ok = false } }
+    }
+}
+
+/// Handles a candidate `IR_CALL` referencing [alloc_v] (`s1_rc_dup`, `s1_rc_drop`, or `s1_box_get`).
+local step_box_call(
+    f: IrFunc,
+    exts: ExtPool,
+    fn_cnt: int,
+    vblk: [int],
+    uses: [int],
+    alloc_v: int,
+    alloc_blk: int,
+    nwords: int,
+    st: ScanSt,
+    j: int,
+) -> ScanSt {
+    (u0, u1, u2) = (gi(f.a0, j, SROA_K[#none]), gi(f.a1, j, 0), gi(f.a2, j, 0));
+    nm = ext_name(exts, fn_cnt, u0);
+    if (nm == "s1_rc_dup" || nm == "s1_rc_drop")
+        && u2 == 1
+        && gi(f.call_args, u1, SROA_K[#none]) == alloc_v
+        && gi(uses, j, 1) == 0 { st with { rcs = st.rcs.push(j) } } else if nm == "s1_box_get"
+        && u2 == 2
+        && gi(f.call_args, u1, SROA_K[#none]) == alloc_v {
+        iv = gi(f.call_args, u1 + 1, SROA_K[#none]);
+        k = gi(f.imm, iv, SROA_K[#none]);
+        sv = if is_const_i64(f, iv) && k >= 0 && k < nwords { gi(st.sval, k, SROA_K[#none]) } else {
+            SROA_K[#none]
+        };
+        if sv >= 0 && gi(st.sty, k, SROA_K[#none]) == TY[#i64] && gi(f.types, j, TY[#f64]) != TY[#f64] {
+            st with {
+                seen_ld = st.seen_ld || gi(vblk, j, SROA_K[#none]) == alloc_blk,
+                loads = st.loads.push(j),
+                lvals = st.lvals.push(sv),
+            }
+        } else { st with { ok = false } }
+    } else { st with { ok = false } }
+}
+
+/// Checks one instruction [j] for uses of [alloc_v], updating [st] or rejecting fail-closed.
+local step_box_use(
+    f: IrFunc,
+    exts: ExtPool,
+    fn_cnt: int,
+    vblk: [int],
+    uses: [int],
+    alloc_v: int,
+    alloc_blk: int,
+    nwords: int,
+    st: ScanSt,
+    j: int,
+) -> ScanSt {
+    op = gi(f.ops, j, SROA_K[#none]);
+    (u0, u1, u2) = (gi(f.a0, j, SROA_K[#none]), gi(f.a1, j, SROA_K[#none]), gi(f.a2, j, SROA_K[#none]));
+    use0 = ir_uses_a0(op) && u0 == alloc_v;
+    use1 = ir_uses_a1(op) && u1 == alloc_v;
+    use2 = ir_uses_a2(op) && u2 == alloc_v;
+    ca_c = if ir_uses_call_args(op) then count_in_slice(f.call_args, u1, u2, alloc_v) else 0;
+    ph_c = if op == IR[#jmp] then count_in_slice(f.phi_srcs, u1, u2, alloc_v) else 0;
+    if !use0 && !use1 && !use2 && ca_c == 0 && ph_c == 0 { st } else if j <= alloc_v {
+        st with { ok = false }
+    } else if (op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#load_i64] || op == IR[#load_f64])
+        && use0
+        && !use1
+        && !use2
+        && ca_c == 0
+        && ph_c == 0 { step_box_mem(f, vblk, alloc_v, alloc_blk, nwords, st, j) } else if op == IR[#call]
+        && !use0
+        && !use1
+        && !use2
+        && ca_c == 1
+        && ph_c == 0 { step_box_call(f, exts, fn_cnt, vblk, uses, alloc_v, alloc_blk, nwords, st, j) } else {
+        st with { ok = false }
+    }
+}
+
+/// Analyzes candidate allocation [alloc_v] across [f], returning a fail-closed [BoxPlan].
+local analyze_box_candidate(
+    f: IrFunc,
+    exts: ExtPool,
+    fn_cnt: int,
+    vblk: [int],
+    uses: [int],
+    alloc_v: int,
+) -> BoxPlan {
+    init = match_alloc_site(f, exts, fn_cnt, alloc_v);
+    alloc_blk = gi(vblk, alloc_v, SROA_K[#none]);
+    if init.nwords <= 0 || alloc_blk < 0 { reject_plan() } else {
+        fin = loop j {
+            initial .st = ScanSt(
+                ok: true,
+                seen_ld: false,
+                sval: init.slot_val,
+                sty: init.slot_ty,
+                stores: [],
+                loads: [],
+                lvals: [],
+                rcs: [],
+            );
+            while j < f.ops.len && st.ok;
+            st' = step_box_use(f, exts, fn_cnt, vblk, uses, alloc_v, alloc_blk, init.nwords, st, j);
+        }.st;
+        if fin.ok {
+            BoxPlan(
+                ok: true,
+                store_idxs: fin.stores,
+                load_idxs: fin.loads,
+                load_vals: fin.lvals,
+                rc_idxs: fin.rcs,
+            )
+        } else { reject_plan() }
+    }
+}
+
+local resolve_alias(alias: [int], v: int, limit: int) -> int = loop step {
+    initial .cur = v;
+    while step < limit && cur >= 0 && gi(alias, cur, SROA_K[#none]) >= 0;
+    cur' = gi(alias, cur, SROA_K[#none]);
+}.cur;
+
+local push_remapped_slice(dst: [int], src: [int], vmap: [int], s: int, l: int) -> [int] = loop c {
+    initial .out = dst;
+    while c < l;
+    out*.push(gi(vmap, gi(src, s + c, 0), 0));
+}.out;
+
+local push_remapped_inst(f: IrFunc, vmap: [int], acc: IrFunc, idx: int) -> IrFunc {
+    op = gi(f.ops, idx, 0);
+    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vmap, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(vmap, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(vmap, u2, u2) else u2;
+    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    na1 = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else m1;
+    na2 = if is_ca || is_j then u2 else m2;
+    nc = if is_ca then push_remapped_slice(acc.call_args, f.call_args, vmap, u1, u2) else acc.call_args;
+    npd = if is_j then push_remapped_slice(acc.phi_dsts, f.phi_dsts, vmap, u1, u2) else acc.phi_dsts;
+    nps = if is_j then push_remapped_slice(acc.phi_srcs, f.phi_srcs, vmap, u1, u2) else acc.phi_srcs;
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(na1),
+        a2 = acc.a2.push(na2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = nc,
+        phi_dsts = npd,
+        phi_srcs = nps,
+    }
+}
+
+/// Compacts [f] deleting instructions with `dead[i] == 1` and forwarding aliased vregs via [alias].
+local compact_ir_func(f: IrFunc, dead: [int], alias: [int]) -> IrFunc {
+    n = f.ops.len;
+    live_map = loop i {
+        initial .m = fill_ints(n, SROA_K[#none]);
+        initial cur = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    }.m;
+    vmap = loop i {
+        initial .m = live_map;
+        while i < n;
+        if gi(dead, i, 0) != 0 && gi(alias, i, SROA_K[#none]) >= 0 {
+            root = resolve_alias(alias, i, n + 1);
+            if root >= 0 && root < n {
+                m' = si(m, i, gi(live_map, root, SROA_K[#none]));
+            };
+        };
+    }.m;
+    empty = f with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        call_args = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    loop b {
+        initial .acc = empty;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        ns = acc.ops.len;
+        acc2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                a' = push_remapped_inst(f, vmap, a, bs + k);
+            };
+        }.a;
+        nl = acc2.ops.len - ns;
+        acc' = if nl > 0 {
+            acc2 with {
+                num_blocks = acc2.num_blocks + 1,
+                block_start = acc2.block_start.push(ns),
+                block_len = acc2.block_len.push(nl),
+            }
+        } else { acc2 };
+    }.acc
+}
+
+local mark_dead_all(dead: [int], idxs: [int]) -> [int] = loop k {
+    initial .d = dead;
+    while k < idxs.len;
+    d' = si(d, gi(idxs, k, 0), 1);
+}.d;
+
+local mark_loads_alias(dead: [int], alias: [int], lds: [int], vals: [int]) -> ([int], [int]) {
+    res = loop k {
+        initial .d = dead;
+        initial .a = alias;
+        while k < lds.len;
+        li = gi(lds, k, 0);
+        (d', a') = (si(d, li, 1), si(a, li, gi(vals, k, SROA_K[#none])));
+    };
+    (res.d, res.a)
+}
+
+/// Runs the fail-closed non-escaping pure-scalar box SROA pass on one `IrFunc` [irf].
+optimize_escape_sroa_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, EscapeSroaStats) {
+    if irf.cryptosafe { (irf, mk_stats(0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, escape_sroa_stats_zero())
+    } else {
+        match ir_build_block_map(irf) {
+            #invalidIr -> (irf, escape_sroa_stats_zero()),
+            vblk -> {
+                (n, uses) = (irf.ops.len, count_vreg_uses(irf));
+                res = loop i {
+                    initial .dead = fill_ints(n, 0);
+                    initial .alias = fill_ints(n, SROA_K[#none]);
+                    initial .nb = 0;
+                    initial .nl = 0;
+                    initial .ns = 0;
+                    initial .nr = 0;
+                    while i < n;
+                    if gi(dead, i, 0) == 0 {
+                        plan = analyze_box_candidate(irf, exts, fn_cnt, vblk, uses, i);
+                        if plan.ok {
+                            d1 = mark_dead_all(mark_dead_all(si(dead, i, 1), plan.store_idxs), plan.rc_idxs);
+                            (d2, a2) = mark_loads_alias(d1, alias, plan.load_idxs, plan.load_vals);
+                            (dead', alias', nb', nl', ns', nr') = (
+                                d2,
+                                a2,
+                                nb + 1,
+                                nl + plan.load_idxs.len,
+                                ns + plan.store_idxs.len,
+                                nr + plan.rc_idxs.len,
+                            );
+                        };
+                    };
+                };
+                if res.nb == 0 { (irf, escape_sroa_stats_zero()) } else {
+                    cand = compact_ir_func(irf, res.dead, res.alias);
+                    st = mk_stats(res.nb, res.nl, res.ns, res.nr, 0);
+                    if ir_validate(cand) is [int] then (cand, st) else (irf, escape_sroa_stats_zero())
+                }
+            },
+        }
+    }
+}
+
+/// Runs [optimize_escape_sroa_fn] across every `IrFunc` in [irs], aggregating [EscapeSroaStats].
+optimize_escape_sroa_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], EscapeSroaStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = escape_sroa_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_escape_sroa_fn(irs[i], exts, fn_cnt);
+        out' = out.push(opt_fn);
+        tot' = mk_stats(
+            tot.boxes_eliminated + st.boxes_eliminated,
+            tot.loads_scalarized + st.loads_scalarized,
+            tot.stores_eliminated + st.stores_eliminated,
+            tot.rc_ops_eliminated + st.rc_ops_eliminated,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
