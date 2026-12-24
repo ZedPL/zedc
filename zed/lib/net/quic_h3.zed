@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) QUIC RFC 9000 varint/frame, QPACK RFC 9204 static-table header compression, and
+//! HTTP/3 RFC 9114 wire framing library (`zed/lib/net/quic_h3.zed`). Zero C deps, zero `unsafe`, zero
+//! `float`, fail-closed `#badVarint`/`#badFrame`/`#badHpack`.
+
+/// Fail-closed error returned when encoding or decoding an invalid RFC 9000 §16 variable-length integer.
+type VarintErr = #badVarint;
+
+/// Fail-closed error returned when encoding or decoding a malformed QUIC or HTTP/3 wire frame.
+type QuicFrameErr = #badFrame;
+
+/// Fail-closed error returned when encoding or decoding malformed QPACK field sections.
+type QpackErr = #badHpack;
+
+local V = { #m1 -> 63, #m2 -> 16383, #m4 -> 1073741823, #m8 -> 4611686018427387903, #b8 -> 255 };
+
+local Q = { #pad -> 0, #ping -> 1, #ack -> 2, #crypto -> 6, #strm -> 8, #strmEnd -> 15, #maxD -> 16 };
+
+local Q2 = { #maxSD -> 17, #close -> 28, #fin -> 1, #len -> 2, #off -> 4, #pipe -> 124 };
+
+local QP = { #sMax -> 99, #maxH -> 256, #maxI -> 268435455, #steps -> 6, #b8 -> 128, #b7 -> 64, #b6 -> 32 };
+
+/// Decoded or encodable RFC 9000 §12/§19 QUIC frame.
+struct QuicFrame {
+    frame_type: int = 0,
+    stream_id: int = 0,
+    offset: int = 0,
+    fin: bool = false,
+    ack_largest: int = 0,
+    ack_delay: int = 0,
+    ack_first_range: int = 0,
+    error_code: int = 0,
+    close_frame_type: int = 0,
+    data: Bytes = Bytes(),
+}
+
+/// Result of decoding one QUIC frame and advancing the byte cursor.
+struct QuicFrameStep { frame: QuicFrame, next_pos: int }
+
+/// Decoded or encodable RFC 9114 §7 HTTP/3 wire frame.
+struct H3Frame { frame_type: int, payload: Bytes }
+
+/// Result of decoding one HTTP/3 wire frame and advancing the byte cursor.
+struct H3FrameStep { frame: H3Frame, next_pos: int }
+
+/// Single RFC 9114 §7.2.4 HTTP/3 SETTINGS identifier/value pair.
+struct H3Setting { id: int, value: int }
+
+/// Single RFC 9204 QPACK header name/value pair.
+struct QpackHeader { name: Utf8String, value: Utf8String }
+
+local b_at(raw: Bytes, i: int) -> int = raw.get(i) else #outOfBounds -> @sentinel 0;
+
+local join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    loop _s {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = for i in 0..<(cur.len + 1) div 2 {
+            if i * 2 + 1 < cur.len then cur[i * 2] ++ cur[i * 2 + 1] else cur[i * 2]
+        };
+    }.cur[0]
+};
+
+local to_bytes(xs: [int]) -> Bytes = join_bytes(for x in xs { Bytes(bitAnd(x, V[#b8])) });
+
+/// Returns the RFC 9000 §16 encoded byte width (`1`, `2`, `4`, or `8`) for [val], or `#badVarint`.
+quic_varint_len(v: int) -> int | VarintErr = if v < 0 || v > V[#m8] then #badVarint else if v
+    <= V[#m1] then 1 else if v <= V[#m2] then 2 else if v <= V[#m4] then 4 else 8;
+
+/// Encodes [val] (`0..=2^62-1`) as an RFC 9000 §16 big-endian variable-length integer.
+quic_varint_encode(val: int) -> Bytes | VarintErr = match quic_varint_len(val) {
+    #badVarint -> #badVarint,
+    w -> {
+        tag = if w == 1 then 0 else if w == 2 then 64 else if w == 4 then 128 else 192;
+        to_bytes(
+            for i in 0..<w {
+                b = bitAnd(shr(val, (w - 1 - i) * 8), V[#b8]);
+                if i == 0 then bitOr(tag, bitAnd(b, 63)) else b
+            },
+        )
+    },
+};
+
+/// Decodes an RFC 9000 §16 variable-length integer at [pos], returning `(value, next_pos)` or `#badVarint`.
+quic_varint_decode(raw: Bytes, pos: int) -> (int, int) | VarintErr = if pos < 0 || pos >= raw.len {
+    #badVarint
+} else {
+    b0 = b_at(raw, pos);
+    width = shl(1, shr(b0, 6));
+    if pos + width > raw.len { #badVarint } else {
+        v = loop i {
+            initial .acc = bitAnd(b0, 63);
+            while i < width - 1;
+            acc' = bitOr(shl(acc, 8), b_at(raw, pos + 1 + i));
+        }.acc;
+        (v, pos + width)
+    }
+};
+
+/// Decodes an RFC 9000 §16 varint at [pos], rejecting non-minimal encodings with `#badVarint`.
+quic_varint_decode_canonical(raw: Bytes, pos: int) -> (int, int) | VarintErr = match quic_varint_decode(
+    raw,
+    pos,
+) {
+    #badVarint -> #badVarint,
+    (v, np) -> match quic_varint_len(v) {
+        #badVarint -> #badVarint,
+        w -> if np - pos != w then #badVarint else (v, np),
+    },
+};
+
+local enc_vis(vals: [int]) -> Bytes | QuicFrameErr {
+    lp = loop i {
+        initial .cs: [Bytes] = [];
+        initial .ok = true;
+        while ok && i < vals.len;
+        r = quic_varint_encode(vals[i]);
+        ok' = !(r is #badVarint);
+        cs' = match r { #badVarint -> cs, b -> cs.push(b) };
+    };
+    if !lp.ok then #badFrame else join_bytes(lp.cs)
+}
+
+local dec_vis(raw: Bytes, pos: int, count: int) -> ([int], int) | QuicFrameErr {
+    lp = loop i {
+        initial .p = pos;
+        initial .out: [int] = [];
+        initial .ok = true;
+        while ok && i < count;
+        r = quic_varint_decode(raw, p);
+        ok' = !(r is #badVarint);
+        out' = match r { #badVarint -> out, (v, _np) -> out.push(v) };
+        p' = match r { #badVarint -> p, (_v, np) -> np };
+    };
+    if !lp.ok then #badFrame else (lp.out, lp.p)
+}
+
+/// Encodes a QUIC RFC 9000 §19 frame (`PADDING`, `PING`, `ACK`, `CRYPTO`, `STREAM`, `MAX_DATA`,
+/// `MAX_STREAM_DATA`, `CONNECTION_CLOSE`), failing closed with `#badFrame` on invalid fields.
+quic_encode_frame(f: QuicFrame) -> Bytes | QuicFrameErr {
+    ft = f.frame_type;
+    if ft == Q[#pad] || ft == Q[#ping] { Bytes(ft) } else if ft == Q[#ack] {
+        if f.ack_first_range > f.ack_largest
+            || f.ack_largest < 0
+            || f.ack_delay < 0
+            || f.ack_first_range < 0 then #badFrame else enc_vis(
+            [Q[#ack], f.ack_largest, f.ack_delay, 0, f.ack_first_range],
+        )
+    } else if ft == Q[#crypto] {
+        match enc_vis([Q[#crypto], f.offset, f.data.len]) { #badFrame -> #badFrame, h -> h ++ f.data }
+    } else if ft >= Q[#strm] && ft <= Q[#strmEnd] {
+        ho = f.offset > 0;
+        tb = bitOr(
+            Q[#strm],
+            bitOr(Q2[#len], bitOr(if ho then Q2[#off] else 0, if f.fin then Q2[#fin] else 0)),
+        );
+        match enc_vis(if ho then [tb, f.stream_id, f.offset, f.data.len] else [tb, f.stream_id, f.data.len]) {
+            #badFrame -> #badFrame,
+            h -> h ++ f.data,
+        }
+    } else if ft == Q[#maxD] { enc_vis([Q[#maxD], f.offset]) } else if ft == Q2[#maxSD] {
+        enc_vis([Q2[#maxSD], f.stream_id, f.offset])
+    } else if ft == Q2[#close] {
+        match enc_vis([Q2[#close], f.error_code, f.close_frame_type, f.data.len]) {
+            #badFrame -> #badFrame,
+            h -> h ++ f.data,
+        }
+    } else { #badFrame }
+}
+
+local dec_q_stream(raw: Bytes, ft: int, p0: int) -> QuicFrameStep | QuicFrameErr {
+    ho = bitAnd(ft, Q2[#off]) != 0;
+    hl = bitAnd(ft, Q2[#len]) != 0;
+    cnt = 1 + (if ho then 1 else 0) + (if hl then 1 else 0);
+    match dec_vis(raw, p0, cnt) {
+        #badFrame -> #badFrame,
+        (v, np) -> {
+            dl = if hl then v[cnt - 1] else raw.len - np;
+            if np + dl > raw.len then #badFrame else QuicFrameStep(
+                frame: QuicFrame(
+                    frame_type: Q[#strm],
+                    stream_id: v[0],
+                    offset: if ho then v[1] else 0,
+                    fin: bitAnd(ft, Q2[#fin]) != 0,
+                    data: raw.slice(np, np + dl),
+                ),
+                next_pos: np + dl,
+            )
+        },
+    }
+}
+
+/// Decodes one RFC 9000 §19 QUIC frame starting at [pos], failing closed with `#badFrame`.
+quic_decode_frame(raw: Bytes, pos: int) -> QuicFrameStep | QuicFrameErr = match quic_varint_decode(raw, pos) {
+    #badVarint -> #badFrame,
+    (ft, p1) -> if ft == Q[#pad] || ft == Q[#ping] {
+        QuicFrameStep(frame: QuicFrame(frame_type: ft), next_pos: p1)
+    } else if ft == Q[#ack] {
+        match dec_vis(raw, p1, 4) {
+            #badFrame -> #badFrame,
+            (v, np) -> if v[2] != 0 || v[3] > v[0] { #badFrame } else {
+                QuicFrameStep(
+                    frame: QuicFrame(
+                        frame_type: ft,
+                        ack_largest: v[0],
+                        ack_delay: v[1],
+                        ack_first_range: v[3],
+                    ),
+                    next_pos: np,
+                )
+            },
+        }
+    } else if ft == Q[#crypto] {
+        match dec_vis(raw, p1, 2) {
+            #badFrame -> #badFrame,
+            (v, np) -> if np + v[1] > raw.len { #badFrame } else {
+                QuicFrameStep(
+                    frame: QuicFrame(frame_type: ft, offset: v[0], data: raw.slice(np, np + v[1])),
+                    next_pos: np + v[1],
+                )
+            },
+        }
+    } else if ft >= Q[#strm] && ft <= Q[#strmEnd] { dec_q_stream(raw, ft, p1) } else if ft == Q[#maxD] {
+        match dec_vis(raw, p1, 1) {
+            #badFrame -> #badFrame,
+            (v, np) -> QuicFrameStep(frame: QuicFrame(frame_type: ft, offset: v[0]), next_pos: np),
+        }
+    } else if ft == Q2[#maxSD] {
+        match dec_vis(raw, p1, 2) {
+            #badFrame -> #badFrame,
+            (v, np) -> QuicFrameStep(
+                frame: QuicFrame(frame_type: ft, stream_id: v[0], offset: v[1]),
+                next_pos: np,
+            ),
+        }
+    } else if ft == Q2[#close] {
+        match dec_vis(raw, p1, 3) {
+            #badFrame -> #badFrame,
+            (v, np) -> if np + v[2] > raw.len { #badFrame } else {
+                QuicFrameStep(
+                    frame: QuicFrame(
+                        frame_type: ft,
+                        error_code: v[0],
+                        close_frame_type: v[1],
+                        data: raw.slice(np, np + v[2]),
+                    ),
+                    next_pos: np + v[2],
+                )
+            },
+        }
+    } else { #badFrame },
+};
+
+/// Encodes an RFC 9114 §7 HTTP/3 wire frame, rejecting HTTP/2-reserved frame types (`0x02/0x06/0x08/0x09`).
+h3_encode_frame(frame: H3Frame) -> Bytes | QuicFrameErr = if frame.frame_type == 2
+    || frame.frame_type == 6
+    || frame.frame_type == 8
+    || frame.frame_type == 9 { #badFrame } else {
+    match enc_vis([frame.frame_type, frame.payload.len]) { #badFrame -> #badFrame, h -> h ++ frame.payload }
+};
+
+/// Decodes one RFC 9114 §7 HTTP/3 wire frame at [pos], rejecting reserved HTTP/2 frame types and truncation.
+h3_decode_frame(raw: Bytes, pos: int) -> H3FrameStep | QuicFrameErr = match dec_vis(raw, pos, 2) {
+    #badFrame -> #badFrame,
+    (vs, np) -> if vs[0] == 2 || vs[0] == 6 || vs[0] == 8 || vs[0] == 9 || np + vs[1] > raw.len {
+        #badFrame
+    } else {
+        H3FrameStep(
+            frame: H3Frame(frame_type: vs[0], payload: raw.slice(np, np + vs[1])),
+            next_pos: np + vs[1],
+        )
+    },
+};
+
+local has_id(xs: [int], id: int) -> bool = for x in xs { if x == id then 1 else 0 }.sum() > 0;
+
+/// Encodes RFC 9114 §7.2.4 HTTP/3 SETTINGS payload, rejecting reserved HTTP/2 IDs (`0x02..0x05`) &
+/// duplicates.
+h3_encode_settings(settings: [H3Setting]) -> Bytes | QuicFrameErr {
+    lp = loop i {
+        initial .seen: [int] = [];
+        initial .cs: [Bytes] = [];
+        initial .ok = true;
+        while ok && i < settings.len;
+        s = settings[i];
+        match if s.id >= 2 && s.id <= 5 || has_id(seen, s.id) then #badFrame else enc_vis([s.id, s.value]) {
+            #badFrame -> {
+                ok' = false;
+            },
+            b -> {
+                seen*.push(s.id);
+                cs*.push(b);
+            },
+        };
+    };
+    if !lp.ok then #badFrame else join_bytes(lp.cs)
+}
+
+/// Decodes RFC 9114 §7.2.4 HTTP/3 SETTINGS payload, rejecting reserved IDs, duplicates, and truncation.
+h3_decode_settings(payload: Bytes) -> [H3Setting] | QuicFrameErr {
+    lp = loop _s {
+        initial .pos = 0;
+        initial .seen: [int] = [];
+        initial .out: [H3Setting] = [];
+        initial .ok = true;
+        while ok && pos < payload.len;
+        match dec_vis(payload, pos, 2) {
+            #badFrame -> {
+                ok' = false;
+            },
+            (v, np) -> {
+                ok' = !(v[0] >= 2 && v[0] <= 5) && !has_id(seen, v[0]);
+                seen' = if ok' then seen.push(v[0]) else seen;
+                out' = if ok' then out.push(H3Setting(id: v[0], value: v[1])) else out;
+                pos' = np;
+            },
+        };
+    };
+    if !lp.ok then #badFrame else lp.out
+}
+
+local QP_NBLOB = ":authority|:path|age|content-disposition|content-length|cookie|date|etag|if-modified-s"
+    ++ "ince|if-none-match|last-modified|link|location|referer|set-cookie|:method|:method|:method|:metho"
+    ++ "d|:method|:method|:method|:scheme|:scheme|:status|:status|:status|:status|:status|accept|accept|"
+    ++ "accept-encoding|accept-ranges|access-control-allow-headers|access-control-allow-headers|access-c"
+    ++ "ontrol-allow-origin|cache-control|cache-control|cache-control|cache-control|cache-control|cache-"
+    ++ "control|content-encoding|content-encoding|content-type|content-type|content-type|content-type|co"
+    ++ "ntent-type|content-type|content-type|content-type|content-type|content-type|content-type|range|s"
+    ++ "trict-transport-security|strict-transport-security|strict-transport-security|vary|vary|x-content"
+    ++ "-type-options|x-xss-protection|:status|:status|:status|:status|:status|:status|:status|:status|:"
+    ++ "status|accept-language|access-control-allow-credentials|access-control-allow-credentials|access-"
+    ++ "control-allow-headers|access-control-allow-methods|access-control-allow-methods|access-control-a"
+    ++ "llow-methods|access-control-expose-headers|access-control-request-headers|access-control-request"
+    ++ "-method|access-control-request-method|alt-svc|authorization|content-security-policy|early-data|e"
+    ++ "xpect-ct|forwarded|if-range|origin|purpose|server|timing-allow-origin|upgrade-insecure-requests|"
+    ++ "user-agent|x-forwarded-for|x-frame-options|x-frame-options";
+
+local QP_VBLOB = "|/|0||0|||||||||||CONNECT|DELETE|GET|HEAD|OPTIONS|POST|PUT|http|https|103|200|304|404|"
+    ++ "503|*/*|application/dns-message|gzip, deflate, br|bytes|cache-control|content-type|*|max-age=0|m"
+    ++ "ax-age=2592000|max-age=604800|no-cache|no-store|public, max-age=31536000|br|gzip|application/dns"
+    ++ "-message|application/javascript|application/json|application/x-www-form-urlencoded|image/gif|ima"
+    ++ "ge/jpeg|image/png|text/css|text/html; charset=utf-8|text/plain|text/plain;charset=utf-8|bytes=0-"
+    ++ "|max-age=31536000|max-age=31536000; includesubdomains|max-age=31536000; includesubdomains; prelo"
+    ++ "ad|accept-encoding|origin|nosniff|1; mode=block|100|204|206|302|400|403|421|425|500||FALSE|TRUE|"
+    ++ "*|get|get, post, options|options|content-length|content-type|get|post|clear||script-src 'none'; "
+    ++ "object-src 'none'; base-uri 'none'|1|||||prefetch||*|1|||deny|sameorigin";
+
+local pipe_nth(blob: Utf8String, target: int) -> Utf8String {
+    raw = blob.bytes();
+    st = loop i {
+        initial .cur = 0;
+        initial .s = 0;
+        initial .e = -1;
+        while e < 0 && i <= raw.len;
+        sep = i == raw.len || b_at(raw, i) == Q2[#pipe];
+        e' = if sep && cur == target then i else e;
+        cur' = if sep && cur != target then cur + 1 else cur;
+        s' = if sep && cur != target then i + 1 else s;
+    };
+    if st.e <= st.s { "" } else { str_from_bytes(raw.slice(st.s, st.e)) else #badEncoding -> @sentinel "" }
+}
+
+/// Looks up 0-based [index] (`0..=98`) in the complete RFC 9204 Appendix A QPACK static table.
+qpack_static_get(index: int) -> QpackHeader | QpackErr = if index < 0 || index >= QP[#sMax] {
+    #badHpack
+} else { QpackHeader(name: pipe_nth(QP_NBLOB, index), value: pipe_nth(QP_VBLOB, index)) };
+
+local qp_int_enc(val: int, pb: int, mask: int) -> Bytes {
+    mp = shl(1, pb) - 1;
+    if val < mp { Bytes(bitOr(mask, val)) } else {
+        lp = loop _s {
+            initial .rem = val - mp;
+            initial .out: [int] = [bitOr(mask, mp)];
+            while rem >= QP[#b8];
+            out*.push(bitOr(bitAnd(rem, 127), QP[#b8]));
+            rem' = shr(rem, 7);
+        };
+        to_bytes(lp.out.push(lp.rem))
+    }
+}
+
+local qp_int_dec(raw: Bytes, pos: int, pb: int) -> (int, int) | QpackErr = if pos < 0 || pos >= raw.len {
+    #badHpack
+} else {
+    mp = shl(1, pb) - 1;
+    first = bitAnd(b_at(raw, pos), mp);
+    if first < mp { (first, pos + 1) } else {
+        lp = loop step {
+            initial .cur = pos + 1;
+            initial .val = first;
+            initial .done = false;
+            initial .bad = false;
+            while !done && !bad && step < QP[#steps];
+            b = b_at(raw, cur);
+            nv = val + shl(bitAnd(b, 127), step * 7);
+            bad' = cur >= raw.len || nv > QP[#maxI];
+            val' = if bad' then val else nv;
+            cur' = if bad' then cur else cur + 1;
+            done' = !bad' && bitAnd(b, QP[#b8]) == 0;
+        };
+        if lp.bad || !lp.done then #badHpack else (lp.val, lp.cur)
+    }
+};
+
+local qp_str_dec(raw: Bytes, pos: int, pb: int, hm: int) -> (Utf8String, int) | QpackErr = if pos < 0
+    || pos >= raw.len
+    || bitAnd(b_at(raw, pos), hm) != 0 { #badHpack } else {
+    match qp_int_dec(raw, pos, pb) {
+        #badHpack -> #badHpack,
+        (n, np) -> if np + n > raw.len then #badHpack else match str_from_bytes(raw.slice(np, np + n)) {
+            #badEncoding -> #badHpack,
+            s -> (s, np + n),
+        },
+    }
+};
+
+local qp_find_static(h: QpackHeader) -> (int, int) {
+    lp = loop i {
+        initial .ex = -1;
+        initial .nm = -1;
+        while ex < 0 && i < QP[#sMax];
+        eq_n = pipe_nth(QP_NBLOB, i) == h.name;
+        eq_v = eq_n && pipe_nth(QP_VBLOB, i) == h.value;
+        ex' = if eq_v then i else -1;
+        nm' = if eq_n && !eq_v && nm < 0 then i else nm;
+    };
+    (lp.ex, lp.nm)
+}
+
+/// Encodes [headers] as an RFC 9204 static-table QPACK field section (`RIC=0, DeltaBase=0`).
+qpack_encode_headers(headers: [QpackHeader]) -> Bytes {
+    chunks = loop i {
+        initial .cs: [Bytes] = [to_bytes([0, 0])];
+        while i < headers.len;
+        h = headers[i];
+        (ex, nm) = qp_find_static(h);
+        vb = qp_int_enc(h.value.byte_len, 7, 0) ++ h.value.bytes();
+        b = if ex >= 0 { qp_int_enc(ex, 6, 192) } else if nm >= 0 { qp_int_enc(nm, 4, 80) ++ vb } else {
+            qp_int_enc(h.name.byte_len, 3, 32) ++ h.name.bytes() ++ vb
+        };
+        cs*.push(b);
+    }.cs;
+    join_bytes(chunks)
+}
+
+local qp_dec_line(blk: Bytes, pos: int) -> (QpackHeader, int) | QpackErr {
+    b = b_at(blk, pos);
+    if bitAnd(b, QP[#b8]) != 0 && bitAnd(b, QP[#b7]) != 0 {
+        match qp_int_dec(blk, pos, 6) {
+            #badHpack -> #badHpack,
+            (idx, np) -> match qpack_static_get(idx) { #badHpack -> #badHpack, h -> (h, np) },
+        }
+    } else if bitAnd(b, QP[#b8]) == 0 && bitAnd(b, QP[#b7]) != 0 && bitAnd(b, 16) != 0 {
+        match qp_int_dec(blk, pos, 4) {
+            #badHpack -> #badHpack,
+            (idx, p1) -> match qpack_static_get(idx) {
+                #badHpack -> #badHpack,
+                nh -> match qp_str_dec(blk, p1, 7, QP[#b8]) {
+                    #badHpack -> #badHpack,
+                    (vl, p2) -> (QpackHeader(name: nh.name, value: vl), p2),
+                },
+            },
+        }
+    } else if bitAnd(b, 224) == QP[#b6] {
+        match qp_str_dec(blk, pos, 3, 8) {
+            #badHpack -> #badHpack,
+            (nm, p1) -> match qp_str_dec(blk, p1, 7, QP[#b8]) {
+                #badHpack -> #badHpack,
+                (vl, p2) -> (QpackHeader(name: nm, value: vl), p2),
+            },
+        }
+    } else { #badHpack }
+}
+
+/// Decodes an RFC 9204 static-table QPACK field section (`RIC == 0`), failing closed with `#badHpack`.
+qpack_decode_headers(block: Bytes) -> [QpackHeader] | QpackErr = match qp_int_dec(block, 0, 8) {
+    #badHpack -> #badHpack,
+    (ric, p1) -> match if ric != 0 then #badHpack else qp_int_dec(block, p1, 7) {
+        #badHpack -> #badHpack,
+        (_db, p2) -> {
+            lp = loop _s {
+                initial .pos = p2;
+                initial .out: [QpackHeader] = [];
+                initial .ok = true;
+                while ok && pos < block.len;
+                match qp_dec_line(block, pos) {
+                    #badHpack -> {
+                        ok' = false;
+                    },
+                    (h, np) -> {
+                        ok' = out.len < QP[#maxH];
+                        out' = if ok' then out.push(h) else out;
+                        pos' = np;
+                    },
+                };
+            };
+            if !lp.ok then #badHpack else lp.out
+        },
+    },
+};
