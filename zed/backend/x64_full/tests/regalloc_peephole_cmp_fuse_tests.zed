@@ -1,0 +1,499 @@
+//! Unit & negative-control test suite for Compare-SetCC-Branch fusion (D1a/D1b/D1c), Double-SetCC (D2),
+//! SetCC-Copy (D3), frame-slot peephole cleanups (5a/5d/5e/5f), B1+/C+, loop-depth-weighted register
+//! allocation, small-const non-spilling, forward-PHI/dying-operand coalescing, ABI safety, and `mop_verify`.
+//!
+//! Runs standalone via `main() -> int` (exit `0` on pass). Pure module (`PortCaps = []`).
+
+import bytes_util.{EXT_OP, fill_ints, gi};
+import check_alloc.{AllocCheckReport, check_alloc};
+import copy_coalesce.{compute_fwd_phi_hints};
+import decode.{decode_inst};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK};
+import liveness.{compute_liveness};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import regalloc.{regalloc_fn};
+import x64_peephole.{X64PeepOut, x64_peephole_stream};
+import x64_peephole_ext.{X64PeepExtStats, x64_peephole_ext_stream};
+
+local setc(r: int, cc: int) -> X64Inst = mk_inst(OP[#setcc], r, 0, 0, 0, cc, 0, 0);
+
+local mz(r: int) -> X64Inst = inst_rr(OP[#movzx_r64_r8], r, r);
+
+local tst(r: int) -> X64Inst = inst_rr(OP[#test_rr], r, r);
+
+local jcc(cc: int) -> X64Inst = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0);
+
+local mri(r: int, v: int) -> X64Inst = inst_ri(OP[#mov_ri32], r, v);
+
+local ret0() -> X64Inst = inst_zero(OP[#ret]);
+
+local enc_seq(insts: [X64Inst]) -> ([int], [int]) {
+    st = loop k {
+        initial .buf: [int] = [];
+        initial .pcs: [int] = [];
+        while k < insts.len;
+        pcs*.push(buf.len);
+        buf' = encode_inst_into(buf, insts[k]) else #invalidInst -> @sentinel buf;
+    };
+    (st.buf, st.pcs.push(st.buf.len))
+}
+
+local dec_all(code: [int]) -> (bool, [X64Inst]) {
+    st = loop {
+        initial off = 0;
+        initial .out: [X64Inst] = [];
+        initial .ok = true;
+        while off < code.len && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            r -> {
+                out*.push(r.inst);
+                off' = r.next_off;
+            },
+        };
+    };
+    (st.ok, st.out)
+}
+
+local mop_ok(code: [int], relocs: [int]) -> bool = verify_machine_code(
+    code,
+    relocs,
+    TIER_BASELINE_MASK,
+    false,
+    0,
+    0,
+) is VerifyReport;
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local cnt_op(xs: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < xs.len;
+    if xs[i].op == op {
+        c' = c + 1;
+    };
+}.c;
+
+local inst_at(xs: [X64Inst], i: int) -> X64Inst = xs[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+local alloc_ok(fn: IrFunc, vb: [int], ra: RegAllocPlan) -> bool = check_alloc(fn, vb, ra) is AllocCheckReport;
+
+local cert_ok(fn: IrFunc, kc: int, kr: int, kx: int) -> (bool, [int]) = match compile_and_verify_fn(
+    fn,
+    kc,
+    kr,
+    kx,
+    0,
+    0,
+) {
+    (c is CertifiedUnit) -> (true, c.unit.code),
+    _ -> (false, []),
+};
+
+local mk_ir(
+    cs: bool,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    args: ([int], [int], [int], [int]),
+    aux: ([int], [int], [int]),
+) -> IrFunc {
+    (a0, a1, a2, imm) = args;
+    (ca, pd, ps) = aux;
+    IrFunc(
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: bs.len,
+        block_start: bs,
+        block_len: bl,
+        ops:,
+        types: fill_ints(ops.len, TY[#i64]),
+        a0:,
+        a1:,
+        a2:,
+        imm:,
+        secret: fill_ints(ops.len, 0),
+        call_args: ca,
+        phi_dsts: pd,
+        phi_srcs: ps,
+    )
+}
+
+local lm(d: int, b: int, o: int) -> X64Inst = inst_mem(OP[#load_mem], d, b, o);
+
+local sm(b: int, s: int, o: int) -> X64Inst = inst_mem(OP[#store_mem], b, s, o);
+
+local is_jcc(xs: [X64Inst], i: int, cc: int) -> bool = inst_at(xs, i).op == OP[#jcc_rel32]
+    && inst_at(xs, i).cc == cc;
+
+local struct ExtRes { ok: bool, decs: [X64Inst], po: X64PeepOut, st: X64PeepExtStats, raw: [int] }
+
+local run_ext(ins: [X64Inst], li: [int], fi: [int], fb: [int], ri: [int], cs: bool) -> ExtRes {
+    (b, pcs) = enc_seq(ins);
+    lbls = for i in li { gi(pcs, i, 0) };
+    fixs = for i in fi { gi(pcs, i, 0) + (if inst_at(ins, i).op == OP[#jmp_rel32] then 1 else 2) };
+    rels = for i in ri { gi(pcs, i, 0) + 3 };
+    (po, st) = x64_peephole_ext_stream(b, lbls, fixs, fb, rels, cs);
+    (dok, decs) = dec_all(po.code);
+    ExtRes(ok: dok && mop_ok(po.code, po.rel_offs), decs:, po:, st:, raw: b)
+}
+
+local no_fuse(ins: [X64Inst], li: [int], fi: [int], fb: [int], ri: [int], cs: bool) -> bool {
+    r = run_ext(ins, li, fi, fb, ri, cs);
+    r.st.insts_saved == 0 && bytes_eq(r.po.code, r.raw)
+}
+
+/// 1. Positive D1a fusion: `cmp_rr/cmp_ri/ucomisd + setcc + movzx + test + je/jne` -> `cmp/ucomisd + jcc`.
+test_cmp_setcc_jcc_fusion_pos() -> bool {
+    (ax, r8, r) = (REG[#rax], REG[#r8], ret0());
+    ins0 = [
+        inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+        setc(ax, CC[#l]),
+        mz(ax),
+        tst(ax),
+        jcc(CC[#ne]),
+        inst_ri(OP[#cmp_ri], REG[#rdi], 10),
+        setc(ax, CC[#ge]),
+        mz(ax),
+        tst(ax),
+        jcc(CC[#e]),
+        inst_rr(OP[#ucomisd], 0, 1),
+        setc(r8, CC[#ae]),
+        mz(r8),
+        tst(r8),
+        jcc(CC[#e]),
+        mri(ax, 1),
+        r,
+        mri(ax, 2),
+        r,
+    ];
+    (_c0, p0) = enc_seq(ins0);
+    j_ib = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], gi(p0, 17, 0) - gi(p0, 10, 0), 0);
+    res = run_ext(ins0.set(9, j_ib), [0, 15, 17], [4, 14], [1, 2], [], false);
+    l2_ok = match decode_inst(res.po.code, gi(res.po.lbl_offs, 2, -1)) {
+        #decodeError -> false,
+        r0 -> r0.inst.op == OP[#mov_ri32] && r0.inst.imm == 2,
+    };
+    res.ok
+        && res.st.tests_elided == 3
+        && res.st.insts_saved == 9
+        && res.po.insts_saved == 9
+        && res.decs.len == 10
+        && cnt_op(res.decs, OP[#setcc]) + cnt_op(res.decs, OP[#movzx_r64_r8]) + cnt_op(res.decs, OP[#test_rr])
+            == 0
+        && is_jcc(res.decs, 1, CC[#l])
+        && is_jcc(res.decs, 3, CC[#l])
+        && is_jcc(res.decs, 5, CC[#b])
+        && res.po.fix_offs.len == 2
+        && l2_ok
+}
+
+local check_d1c_and_d3() -> bool {
+    (ax, r8, r9, bp, sp, r) = (REG[#rax], REG[#r8], REG[#r9], REG[#rbp], REG[#rsp], ret0());
+    cmp = inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]);
+    // C: D1c spill-store preserved, `test` elided, `je` -> `jg`.
+    cc_i = [
+        mk_inst(OP[#push_r], 0, bp, 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], bp, sp),
+        inst_ri(OP[#sub_ri], sp, 16),
+        cmp,
+        setc(r8, CC[#le]),
+        mz(r8),
+        sm(bp, r8, -8),
+        tst(r8),
+        jcc(CC[#e]),
+        mri(ax, 0),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        mri(ax, 1),
+        inst_ri(OP[#add_ri], sp, 16),
+        mk_inst(OP[#pop_r], bp, 0, 0, 0, 0, 0, 0),
+        r,
+    ];
+    rc = run_ext(cc_i, [0, 11, 12], [8, 10], [1, 2], [], false);
+    ok_c = rc.ok
+        && rc.st.insts_saved == 1
+        && rc.st.tests_elided == 1
+        && cnt_op(rc.decs, OP[#store_mem]) == 1
+        && cnt_op(rc.decs, OP[#setcc]) == 1
+        && is_jcc(rc.decs, 7, CC[#g]);
+    // D: D3 `setl r9; movzx r9; mov r8, r9` -> `setl r8; movzx r8` (-1 inst).
+    cd = [cmp, setc(r9, CC[#l]), mz(r9), inst_rr(OP[#mov_rr], r8, r9), inst_rr(OP[#add_rr], ax, r8), r];
+    rd = run_ext(cd, [], [], [], [], false);
+    ok_c && rd.ok && rd.st.insts_saved == 1 && rd.st.moves_forwarded == 1 && inst_at(rd.decs, 1).dst == r8
+}
+
+/// 2. Double-SetCC (D2) + 2-pass chained collapse, D1b (`mov+test+jne`), D1c (`store_mem`), and D3 fold.
+test_double_setcc_d1b_d1c_and_2pass() -> bool {
+    (ax, cx, r8, r9, r) = (REG[#rax], REG[#rcx], REG[#r8], REG[#r9], ret0());
+    cmp = inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]);
+    // A: 2-pass chained `setl+movzx+test+sete+movzx+mov r8,rcx+test r8+je` -> single `jl` (-7 insts).
+    ca = [
+        cmp,
+        setc(ax, CC[#l]),
+        mz(ax),
+        tst(ax),
+        setc(cx, CC[#e]),
+        mz(cx),
+        inst_rr(OP[#mov_rr], r8, cx),
+        tst(r8),
+        jcc(CC[#e]),
+        mri(ax, 1),
+        r,
+        mri(ax, 2),
+        r,
+    ];
+    ra = run_ext(ca, [0, 11], [8], [1], [], false);
+    ok_a = ra.ok && ra.st.insts_saved == 7 && ra.decs.len == 6 && is_jcc(ra.decs, 1, CC[#l]);
+    // B: D1b 5-inst `setg+movzx+mov+test+jne` -> `jg` (-4 insts).
+    cb = [
+        cmp,
+        setc(r8, CC[#g]),
+        mz(r8),
+        inst_rr(OP[#mov_rr], r9, r8),
+        tst(r9),
+        jcc(CC[#ne]),
+        mri(ax, 0),
+        r,
+        mri(ax, 1),
+        r,
+    ];
+    rb = run_ext(cb, [0, 8], [5], [1], [], false);
+    ok_a
+        && rb.ok
+        && rb.st.insts_saved == 4
+        && rb.decs.len == 6
+        && is_jcc(rb.decs, 1, CC[#g])
+        && check_d1c_and_d3()
+}
+
+/// 3. Negative controls: live `r` (fallthrough, taken, SysV `rdx` at `ret`), live `RFLAGS`, cold guard,
+///    missing `movzx`, `@cryptosafe`, and label barrier MUST NOT fuse.
+test_cmp_fuse_negative_controls() -> bool {
+    (ax, r8, r) = (REG[#rax], REG[#r8], ret0());
+    cmp = inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]);
+    z_ax = inst_rr(EXT_OP[#xor32_rr], ax, ax);
+    add_ac = inst_rr(OP[#add_rr], ax, REG[#rcx]);
+    n1 = [cmp, setc(ax, CC[#l]), mz(ax), tst(ax), jcc(CC[#ne]), add_ac, r, z_ax, r];
+    n2 = [cmp, setc(ax, CC[#l]), mz(ax), tst(ax), jcc(CC[#ne]), z_ax, r, add_ac, r];
+    n3 = [
+        cmp,
+        setc(r8, CC[#l]),
+        mz(r8),
+        tst(r8),
+        jcc(CC[#ne]),
+        setc(REG[#r9], CC[#e]),
+        r,
+        inst_rr(EXT_OP[#xor32_rr], r8, r8),
+        r,
+    ];
+    n4 = [
+        cmp,
+        setc(r8, CC[#l]),
+        mz(r8),
+        inst_mem(EXT_OP[#load_rip], REG[#r11], 0, 0),
+        tst(REG[#r11]),
+        jcc(CC[#ne]),
+        tst(r8),
+        jcc(CC[#ne]),
+        r,
+        inst_zero(OP[#ud2]),
+    ];
+    n5 = [cmp, setc(r8, CC[#l]), tst(r8), jcc(CC[#ne]), r, r];
+    n6 = [cmp, setc(r8, CC[#l]), mz(r8), tst(r8), jcc(CC[#ne]), r, r];
+    // SysV 128-bit return ABI: `rdx` is live at `ret`, so `setl rdx; movzx rdx; test rdx; jne` MUST NOT fuse.
+    n7 = [cmp, setc(REG[#rdx], CC[#l]), mz(REG[#rdx]), tst(REG[#rdx]), jcc(CC[#ne]), r, r];
+    no_fuse(n1, [0, 7], [4], [1], [], false)
+        && no_fuse(n2, [0, 7], [4], [1], [], false)
+        && no_fuse(n3, [0, 7], [4], [1], [], false)
+        && no_fuse(n4, [0, 8, 9], [5, 7], [2, 1], [3], false)
+        && no_fuse(n5, [0, 5], [3], [1], [], false)
+        && no_fuse(n6, [0, 6], [4], [1], [], true)
+        && no_fuse(n6, [0, 3, 6], [4], [2], [], false)
+        && no_fuse(n7, [0, 6], [4], [1], [], false)
+}
+
+/// 4. Peephole Rules 5a/5d/5e/5f, `mov 0 -> xor32` (dead vs live flags), Rule B1+, and Rule C+.
+test_peephole_5d_5e_5f_b1p_cp() -> bool {
+    (bp, r8, r) = (REG[#rbp], REG[#r8], ret0());
+    (pb, _) = enc_seq(
+        [
+            mk_inst(OP[#push_r], 0, bp, 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], bp, REG[#rsp]),
+            inst_ri(OP[#sub_ri], REG[#rsp], 48),
+            lm(REG[#rax], bp, -8),
+            sm(bp, REG[#rax], -8),
+            inst_mem(OP[#movsd_load], 0, bp, -16),
+            inst_mem(OP[#movsd_store], bp, 0, -16),
+            sm(bp, REG[#rcx], -24),
+            lm(REG[#rdx], bp, -24),
+            lm(r8, bp, -32),
+            lm(REG[#r9], bp, -32),
+            lm(REG[#r10], bp, -40),
+            sm(bp, REG[#r11], -48),
+            lm(REG[#r10], bp, -40),
+            mri(REG[#rcx], 0),
+            setc(r8, CC[#e]),
+            mri(REG[#rax], 0),
+            inst_ri(OP[#add_ri], REG[#rsp], 48),
+            mk_inst(OP[#pop_r], bp, 0, 0, 0, 0, 0, 0),
+            r,
+        ],
+    );
+    po = x64_peephole_stream(pb, [], [], [], []);
+    (dp_ok, dp) = dec_all(po.code);
+    ok_p = dp_ok
+        && po.insts_saved == 6
+        && cnt_op(dp, EXT_OP[#xor32_rr]) == 1
+        && cnt_op(dp, OP[#mov_ri32]) == 1
+        && mop_ok(po.code, po.rel_offs);
+    (a89, ld8) = (inst_rr(OP[#add_rr], r8, REG[#r9]), lm(r8, r8, 8));
+    b1 = run_ext([a89, ld8, r], [], [], [], [], false);
+    b1n_ok = no_fuse([a89, ld8, setc(REG[#rcx], CC[#e]), r], [], [], [], [], false);
+    (lds, md8) = (lm(r8, REG[#rsi], 16), inst_rr(OP[#mov_rr], REG[#rdx], r8));
+    cp = run_ext([lds, md8, r], [], [], [], [], false);
+    cn_ok = no_fuse([lds, md8, inst_rr(OP[#add_rr], REG[#rdx], r8), r], [], [], [], [], false);
+    ok_p
+        && b1.ok
+        && b1.st.sib_loads_fused == 1
+        && inst_at(b1.decs, 0).op == OP[#load_sib]
+        && inst_at(b1.decs, 0).disp == 8
+        && b1n_ok
+        && cp.ok
+        && cp.st.moves_forwarded == 1
+        && inst_at(cp.decs, 0).op == OP[#load_mem]
+        && inst_at(cp.decs, 0).dst == REG[#rdx]
+        && cn_ok
+}
+
+/// Builds a hot-loop `IrFunc` with cold outer values, hot loop pointer, loop IV, and 4 small constants.
+local build_loop_prio_fn(cs: bool) -> IrFunc = mk_ir(
+    cs,
+    [0, 11, 21, 22],
+    [11, 10, 1, 3],
+    [2, 2, 2, 2, 2, 0, 0, 0, 0, 4, 42, 3, 3, 13, 4, 30, 4, 4, 4, 16, 43, 42, 4, 4, 44],
+    (
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 11, 0, 14, 12, 16, 11, 18, 19, 1, 17, 22, 23],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 7, 13, 0, 15, 8, 6, 1, 2, 2, 2, 4, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, CC[#l], 3, 2, 0, 0, 0],
+        [0, 1, 2, 3, 4, 0, 1, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    ([], [11, 12, 11, 12], [5, 9, 18, 17]),
+);
+
+/// 5. Loop-depth-weighted regalloc, small-const non-spilling, forward-PHI & dying-operand coalescing.
+test_regalloc_loop_prio_and_coalesce() -> bool {
+    fn = build_loop_prio_fn(false);
+    vblk = ir_build_block_map(fn) else #invalidIr -> @sentinel [];
+    ra = regalloc_fn(fn, vblk, 2, 2, 4);
+    ca_ok = alloc_ok(fn, vblk, regalloc_fn(fn, vblk, 2, 1, 4));
+    hot_ok = gi(ra.vreg_reg, 11, -1) >= 0
+        && gi(ra.vreg_reg, 12, -1) >= 0
+        && gi(ra.vreg_reg, 2, -1) < 0
+        && gi(ra.vreg_reg, 4, -1) < 0;
+    const_ok = gi(ra.vreg_spill, 6, 0) < 0 && gi(ra.vreg_spill, 7, 0) < 0 && gi(ra.vreg_spill, 8, 0) < 0;
+    reuse_ok = gi(ra.vreg_reg, 13, -1) >= 0
+        && gi(ra.vreg_reg, 14, -2) == gi(ra.vreg_reg, 13, -1)
+        && gi(ra.vreg_reg, 15, -3) == gi(ra.vreg_reg, 14, -2);
+    df = mk_ir(
+        false,
+        [0, 4, 6, 8],
+        [4, 2, 2, 2],
+        [2, 2, 16, 43, 30, 42, 30, 42, 3, 44],
+        (
+            [0, 0, 0, 2, 0, 3, 1, 3, 0, 8],
+            [0, 0, 1, 1, 0, 0, 0, 1, 0, 0],
+            [0, 0, CC[#l], 2, 0, 1, 0, 1, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        ([], [8, 8], [4, 6]),
+    );
+    dvb = ir_build_block_map(df) else #invalidIr -> @sentinel [];
+    fh = compute_fwd_phi_hints(df, dvb, compute_liveness(df, dvb));
+    dra = regalloc_fn(df, dvb, 5, 4, 4);
+    fwd_ok = gi(fh, 8, -1) == 4
+        && gi(fh, 6, -1) == 4
+        && gi(dra.vreg_reg, 8, -1) == gi(dra.vreg_reg, 4, -2)
+        && gi(dra.vreg_reg, 6, -1) == gi(dra.vreg_reg, 4, -2)
+        && alloc_ok(df, dvb, dra);
+    (c1_ok, code1) = cert_ok(fn, 2, 2, 4);
+    (c2_ok, _) = cert_ok(df, 5, 4, 4);
+    (d1_ok, d1) = dec_all(code1);
+    ca_ok
+        && hot_ok
+        && const_ok
+        && reuse_ok
+        && fwd_ok
+        && c1_ok
+        && c2_ok
+        && d1_ok
+        && cnt_op(d1, OP[#setcc]) == 0
+}
+
+/// 6. Call-crossing ABI invariants (callee-saved regs + 16B stack alignment) & `@cryptosafe` DOIT guard.
+test_regalloc_call_abi_and_cryptosafe() -> bool {
+    cfn = mk_ir(
+        false,
+        [0],
+        [8],
+        [2, 2, 0, 4, 37, 4, 4, 44],
+        (
+            [0, 0, 0, 0, 0, 4, 5, 6],
+            [0, 0, 0, 1, 0, 3, 2, 0],
+            [0, 0, 0, 0, 2, 0, 0, 0],
+            [0, 1, 7, 0, 0, 0, 0, 0],
+        ),
+        ([0, 1], [], []),
+    );
+    cvb = ir_build_block_map(cfn) else #invalidIr -> @sentinel [];
+    cra = regalloc_fn(cfn, cvb, 5, 4, 4);
+    r3 = gi(cra.vreg_reg, 3, -1);
+    abi_ok = alloc_ok(cfn, cvb, regalloc_fn(cfn, cvb, 5, 1, 4))
+        && (r3 < 0 || r3 == REG[#rbx] || r3 >= REG[#r12] && r3 <= REG[#r15])
+        && gi(cra.vreg_spill, 2, 0) < 0
+        && bitAnd(cra.callee_count * 8 + cra.sub_rsp, 15) == 0;
+    (cc_ok, _) = cert_ok(cfn, 5, 4, 4);
+    cs_loop = build_loop_prio_fn(true);
+    cs_vb = ir_build_block_map(cs_loop) else #invalidIr -> @sentinel [];
+    cs_fh = compute_fwd_phi_hints(cs_loop, cs_vb, compute_liveness(cs_loop, cs_vb));
+    cs_ra = regalloc_fn(cs_loop, cs_vb, 5, 4, 4);
+    cs_no_fh = loop i {
+        initial .ok = true;
+        while i < cs_fh.len && ok;
+        ok' = gi(cs_fh, i, 0) == -1;
+    }.ok;
+    cs_const_kept = (gi(cs_ra.vreg_reg, 6, -1) >= 0 || gi(cs_ra.vreg_spill, 6, -1) >= 0)
+        && (gi(cs_ra.vreg_reg, 7, -1) >= 0 || gi(cs_ra.vreg_spill, 7, -1) >= 0);
+    cs_doit = mk_ir(
+        true,
+        [0],
+        [6],
+        [2, 2, 0, 4, 11, 44],
+        ([0, 0, 0, 0, 3, 4], [0, 0, 0, 2, 1, 0], [0, 0, 0, 0, 0, 0], [0, 1, 7, 0, 0, 0]),
+        ([], [], []),
+    );
+    (cs_cert_ok, _) = cert_ok(cs_doit, 5, 4, 4);
+    abi_ok && cc_ok && cs_no_fh && cs_const_kept && alloc_ok(cs_loop, cs_vb, cs_ra) && cs_cert_ok
+}
+
+/// Native test runner returning `0` on full pass, or `1..=6` identifying the failing suite.
+main() -> int {
+    if !test_cmp_setcc_jcc_fusion_pos() { 1 } else if !test_double_setcc_d1b_d1c_and_2pass() {
+        2
+    } else if !test_cmp_fuse_negative_controls() { 3 } else if !test_peephole_5d_5e_5f_b1p_cp() {
+        4
+    } else if !test_regalloc_loop_prio_and_coalesce() { 5 } else if !test_regalloc_call_abi_and_cryptosafe() {
+        6
+    } else { 0 }
+}
