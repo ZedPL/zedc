@@ -1,0 +1,500 @@
+//! Fail-closed Beyond-Perceus #3 Whole-Subgraph Bump-Arena Mark-Reset Escape Analysis & Annotation Pass.
+//!
+//! Pure (`PortCaps = []`). Detects pure closed functions and SESE regions returning `TY_I64`/`TY_F64` whose
+//! interior allocations (`s1_box_alloc`/`s1_arr_new`/`s1_str_concat` etc.) do not escape to returns, stores,
+//! globals, ports, or calls. Annotates [IR_BUMP_ARENA_ALLOC]/[IR_BUMP_ARENA_RESET], elides dead interior RC
+//! ops, skips `@cryptosafe` verbatim, and validates every transformed `IrFunc` via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// `imm` annotation flag marking an interior allocation `IR_CALL` for bump-arena allocation.
+IR_BUMP_ARENA_ALLOC = 6;
+
+/// `imm` annotation flag marking a bump-arena frame mark site.
+IR_BUMP_ARENA_MARK = 7;
+
+/// `imm` annotation flag marking a region exit terminator for O(1) bump-arena bulk reset.
+IR_BUMP_ARENA_RESET = 8;
+
+local ALLOC_SET = "|s1_box_alloc|s1_box_alloc_rc|s1_box_pair|zed_s1_alloc|s1_arr_new|"
+    ++ "s1_arr_from_words_rc|s1_arr_repeat_rc|s1_str_concat|";
+
+local PURE_SET = "|s1_arr_len|s1_str_len|s1_str_byte_len|s1_str_char_len|s1_str_byte_at|"
+    ++ "s1_str_byte_at_unchecked|s1_str_char_at|s1_str_char_at_unchecked|s1_str_eq|s1_str_cmp|"
+    ++ "s1_str_contains|s1_rc_dup|s1_rc_drop|s1_int_dup|s1_int_drop|";
+
+local LOAD_SET = "|s1_box_get|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|";
+
+local MUT_SET = "|s1_arr_set|s1_arr_set_checked_rc|s1_arr_push_rc|";
+
+/// Fail-closed eligibility verdict for a candidate function or SESE region.
+type BumpArenaReason = #eligible
+    | #cryptosafe
+    | #invalidIr
+    | #noInteriorAllocs
+    | #nonScalarReturn
+    | #escapingReturn
+    | #escapingStore
+    | #escapingCallOrPort
+    | #escapingGlobal
+    | #impureOrIndirect;
+
+/// Verified SESE bump-arena mark-reset subgraph descriptor (`entry_block`..`exit_block`).
+struct BumpArenaRegion {
+    entry_block: int,
+    exit_block: int,
+    is_whole_fn: bool,
+    alloc_idxs: [int],
+    rc_elide_idxs: [int],
+}
+
+/// Per-function analysis result returned by [analyze_bump_arena_fn].
+struct BumpArenaAnalysis {
+    eligible: bool,
+    reason: BumpArenaReason,
+    regions: [BumpArenaRegion],
+    skipped_cryptosafe: bool,
+}
+
+/// Summary counters returned by [optimize_bump_arena_fn] and [optimize_bump_arena_workspace].
+struct BumpArenaStats {
+    fns_annotated: int,
+    allocs_annotated: int,
+    rc_ops_elided: int,
+    fns_rejected: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local struct Ctx { f: IrFunc, ex: ExtPool, fc: int, vb: [int] }
+
+local mk_st(fa: int, aa: int, rc: int, rj: int, sk: int) -> BumpArenaStats = BumpArenaStats(
+    fns_annotated: fa,
+    allocs_annotated: aa,
+    rc_ops_elided: rc,
+    fns_rejected: rj,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [BumpArenaStats] record.
+///
+/// ## Returns
+/// A [BumpArenaStats] with all counters initialized to `0`.
+bump_arena_stats_zero() -> BumpArenaStats = mk_st(0, 0, 0, 0, 0);
+
+local mk_an(r: BumpArenaReason, regs: [BumpArenaRegion]) -> BumpArenaAnalysis = BumpArenaAnalysis(
+    eligible: r is #eligible,
+    reason: r,
+    regions: regs,
+    skipped_cryptosafe: r is #cryptosafe,
+);
+
+local has(s: Utf8String, nm: Utf8String) -> bool = nm.len > 0 && s.contains("|" ++ nm ++ "|");
+
+local enm(c: Ctx, sym: int) -> Utf8String = if sym >= c.fc && sym - c.fc < c.ex.names.len then c.ex.names[sym
+    - c.fc] else "";
+
+local sl_pred(a: [int], s: int, l: int, m: [int], w: int) -> bool = loop k {
+    initial .h = false;
+    while s >= 0 && k < l && s + k < a.len && !h;
+    v = gi(a, s + k, -1);
+    h' = if w == -1 then gi(m, v, 0) != 0 else if w == -2 then v == m[0] else gi(m, v, 0) == w;
+}.h;
+
+local is_used(f: IrFunc, tgt: int) -> bool = loop i {
+    initial .u = false;
+    while i < f.ops.len && !u;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u' = ir_uses_a0(op) && u0 == tgt
+        || ir_uses_a1(op) && u1 == tgt
+        || ir_uses_a2(op) && u2 == tgt
+        || ir_uses_call_args(op) && sl_pred(f.call_args, u1, u2, [tgt], -2)
+        || op == IR[#jmp] && sl_pred(f.phi_srcs, u1, u2, [tgt], -2);
+}.u;
+
+local step_taint(c: Ctx, t: [int], h: [int], i: int) -> ([int], [int], bool) {
+    f = c.f;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    (t0, t1, t2, ti) = (gi(t, u0, 0) != 0, gi(t, u1, 0) != 0, gi(t, u2, 0) != 0, gi(t, i, 0) == 0);
+    ar = op >= IR[#add] && op <= IR[#xor] || op == IR[#f64_from_bits] || op == IR[#f64_to_bits];
+    if (op == IR[#select] && (t1 || t2)
+        || ar && (t0 || ir_uses_a1(op) && t1)
+        || op == IR[#load_i64] && t0 && gi(h, u0, 0) != 0)
+        && ti { (si(t, i, 1), h, true) } else if (op == IR[#store_i64] || op == IR[#store_f64])
+        && t0
+        && t1
+        && gi(h, u0, 0) == 0 { (t, si(h, u0, 1), true) } else if op == IR[#call] && u2 >= 1 {
+        (nm, a0) = (enm(c, u0), gi(f.call_args, u1, -1));
+        if has(ALLOC_SET, nm) && sl_pred(f.call_args, u1, u2, t, -1) && gi(h, i, 0) == 0 {
+            (t, si(h, i, 1), true)
+        } else if gi(t, a0, 0) == 0 { (t, h, false) } else if has(LOAD_SET, nm) && gi(h, a0, 0) != 0 && ti {
+            (si(t, i, 1), h, true)
+        } else if has(MUT_SET, nm) && u2 >= 2 {
+            va = gi(f.call_args, u1 + u2 - 1, -1);
+            nh = if gi(t, va, 0) != 0 then si(h, a0, 1) else h;
+            p = nm == "s1_arr_push_rc";
+            nt = if p then si(t, i, 1) else t;
+            nh2 = if p && gi(nh, a0, 0) != 0 then si(nh, i, 1) else nh;
+            dc = gi(nh, a0, 0) != gi(h, a0, 0) || gi(nt, i, 0) != gi(t, i, 0) || gi(nh2, i, 0) != gi(h, i, 0);
+            (nt, nh2, dc)
+        } else { (t, h, false) }
+    } else { (t, h, false) }
+}
+
+local propagate_taint(c: Ctx, rm: [int]) -> ([int], [int]) {
+    f = c.f;
+    n = f.ops.len;
+    sd = loop i {
+        initial .t = fill_ints(n, 0);
+        initial .al: [int] = [];
+        while i < n;
+        if gi(rm, gi(c.vb, i, -1), 0) != 0
+            && gi(f.ops, i, -1) == IR[#call]
+            && has(ALLOC_SET, enm(c, gi(f.a0, i, -1))) {
+            (t', al') = (si(t, i, 1), al.push(i));
+        };
+    };
+    fin = loop pass {
+        initial .t = sd.t;
+        initial .h = fill_ints(n, 0);
+        initial .ch = true;
+        while pass <= n && ch;
+        s1 = loop i {
+            initial .tt = t;
+            initial .hh = h;
+            initial .cc = false;
+            while i < n;
+            (tt', hh', dc) = step_taint(c, tt, hh, i);
+            cc' = cc || dc;
+        };
+        s2 = loop k {
+            initial .tt = s1.tt;
+            initial .hh = s1.hh;
+            initial .cc = s1.cc;
+            while k < f.phi_dsts.len && k < f.phi_srcs.len;
+            (d, s) = (gi(f.phi_dsts, k, -1), gi(f.phi_srcs, k, -1));
+            if d >= 0 && d < n && s >= 0 && s < n {
+                (dt, dh) = (gi(tt, s, 0) != 0 && gi(tt, d, 0) == 0, gi(hh, s, 0) != 0 && gi(hh, d, 0) == 0);
+                (nt, nh) = (if dt then si(tt, d, 1) else tt, if dh then si(hh, d, 1) else hh);
+                (tt', hh', cc') = (nt, nh, cc || dt || dh);
+            };
+        };
+        (t', h', ch') = (s2.tt, s2.hh, s2.cc);
+    };
+    (fin.t, sd.al)
+}
+
+local check_inst(c: Ctx, rm: [int], t: [int], i: int) -> BumpArenaReason {
+    f = c.f;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] { #escapingGlobal } else if op == IR[#ret_word] {
+        #nonScalarReturn
+    } else if op >= IR[#call_indirect] && op <= IR[#call_word]
+        || op >= IR[#tail_call] && op <= IR[#tail_call_indirect] {
+        if ir_uses_call_args(op)
+            && sl_pred(f.call_args, u1, u2, t, -1) then #escapingCallOrPort else #impureOrIndirect
+    } else if op == IR[#wipe] { #cryptosafe } else if op == IR[#ret] {
+        rty = gi(f.types, u0, -1);
+        if rty != TY[#i64] && rty != TY[#f64] then #nonScalarReturn else if gi(t, u0, 0)
+            != 0 then #escapingReturn else #eligible
+    } else if op == IR[#jmp] && gi(rm, u0, 0) == 0 {
+        pt = sl_pred(f.phi_srcs, u1, u2, t, -1);
+        wp = sl_pred(f.phi_srcs, u1, u2, f.types, TY[#word_ptr]);
+        if pt then #escapingReturn else if wp then #nonScalarReturn else #eligible
+    } else if op == IR[#store_i64] || op == IR[#store_f64] {
+        if gi(t, u0, 0) != 0 then #eligible else if gi(t, u1, 0)
+            != 0 then #escapingStore else #impureOrIndirect
+    } else if op == IR[#call] {
+        (nm, ht) = (enm(c, u0), sl_pred(f.call_args, u1, u2, t, -1));
+        if has(ALLOC_SET, nm) || has(PURE_SET, nm) || has(LOAD_SET, nm) { #eligible } else if has(MUT_SET, nm)
+            && u2 >= 2 {
+            if gi(t, gi(f.call_args, u1, -1), 0)
+                != 0 then #eligible else if ht then #escapingStore else #impureOrIndirect
+        } else if ht { #escapingCallOrPort } else { #impureOrIndirect }
+    } else { #eligible }
+}
+
+local leaks_out(c: Ctx, rm: [int], t: [int], i: int) -> BumpArenaReason {
+    f = c.f;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    (c0, c1, c2) = (
+        ir_uses_a0(op) && gi(rm, gi(c.vb, u0, -1), 0) != 0,
+        ir_uses_a1(op) && gi(rm, gi(c.vb, u1, -1), 0) != 0,
+        ir_uses_a2(op) && gi(rm, gi(c.vb, u2, -1), 0) != 0,
+    );
+    if c0 && gi(t, u0, 0) != 0
+        || c1 && gi(t, u1, 0) != 0
+        || c2 && gi(t, u2, 0) != 0
+        || ir_uses_call_args(op) && sl_pred(f.call_args, u1, u2, t, -1)
+        || op == IR[#jmp] && sl_pred(f.phi_srcs, u1, u2, t, -1) { #escapingReturn } else if c0
+        && gi(f.types, u0, 0) == TY[#word_ptr]
+        || c1 && gi(f.types, u1, 0) == TY[#word_ptr]
+        || c2 && gi(f.types, u2, 0) == TY[#word_ptr] { #nonScalarReturn } else { #eligible }
+}
+
+local verify_reg(c: Ctx, rm: [int], eb: int, xb: int, wh: bool) -> BumpArenaRegion | BumpArenaReason {
+    f = c.f;
+    (t, al) = propagate_taint(c, rm);
+    if al.len == 0 { #noInteriorAllocs } else {
+        r1 = loop i {
+            initial .r: BumpArenaReason = #eligible;
+            while i < f.ops.len && r is #eligible;
+            ir = gi(rm, gi(c.vb, i, -1), 0) != 0;
+            r' = if ir then check_inst(c, rm, t, i) else if !wh then leaks_out(c, rm, t, i) else #eligible;
+        }.r;
+        if !(r1 is #eligible) { r1 } else {
+            rcs = loop i {
+                initial .out: [int] = [];
+                while i < f.ops.len;
+                okc = gi(f.ops, i, -1) == IR[#call] && gi(f.a2, i, 0) == 1;
+                nm = if okc then enm(c, gi(f.a0, i, -1)) else "";
+                a0 = gi(f.call_args, gi(f.a1, i, 0), -1);
+                in_r = gi(rm, gi(c.vb, i, -1), 0) != 0;
+                if in_r && (nm == "s1_rc_dup" || nm == "s1_rc_drop") && gi(t, a0, 0) != 0 && !is_used(f, i) {
+                    out' = out.push(i);
+                };
+            }.out;
+            BumpArenaRegion(
+                entry_block: eb,
+                exit_block: xb,
+                is_whole_fn: wh,
+                alloc_idxs: al,
+                rc_elide_idxs: rcs,
+            )
+        }
+    }
+}
+
+local b_term(f: IrFunc, b: int) -> (int, int, int) {
+    ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+    (op, a0, a1, a2) = (gi(f.ops, ti, -1), gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    if op == IR[#jmp] then (op, a0, -1) else if op == IR[#br_if] then (op, a1, a2) else (op, -1, -1)
+}
+
+local enq(nb: int, s: int, v: [int], q: [int]) -> ([int], [int]) = if s >= 0
+    && s < nb
+    && gi(v, s, 1) == 0 then (si(v, s, 1), q.push(s)) else (v, q);
+
+local sese_mask(f: IrFunc, dom: DomTree, eb: int, xb: int) -> [int] {
+    nb = f.num_blocks;
+    if !ir_dom_dominates(dom, eb, xb) { [] } else {
+        vis = loop hd {
+            initial .v = si(fill_ints(nb, 0), eb, 1);
+            initial .q = [eb];
+            while hd < q.len;
+            cur = gi(q, hd, -1);
+            if cur != xb {
+                (_op, s0, s1) = b_term(f, cur);
+                (v1, q1) = enq(nb, s0, v, q);
+                (v', q') = enq(nb, s1, v1, q1);
+            };
+        }.v;
+        ok = gi(vis, xb, 0) != 0
+            && loop b {
+                initial .g = true;
+                while b < nb && g;
+                (top, s0, s1) = b_term(f, b);
+                (i0, i1) = (gi(vis, s0, 0) != 0, gi(vis, s1, 0) != 0);
+                in_ok = ir_dom_dominates(dom, eb, b)
+                    && (if b != xb then (top == IR[#jmp] || top == IR[#br_if])
+                        && (s0 < 0 || i0)
+                        && (s1 < 0 || i1) else top == IR[#jmp] || top == IR[#ret]);
+                g' = if gi(vis, b, 0) != 0 then in_ok else !(s0 >= 0 && s0 != eb && i0
+                    || s1 >= 0 && s1 != eb && i1);
+            }.g;
+        if ok then vis else []
+    }
+}
+
+local analyze_valid(c: Ctx, dom: DomTree) -> BumpArenaAnalysis {
+    nb = c.f.num_blocks;
+    rb = loop b {
+        initial .r = -1;
+        while b < nb && r < 0;
+        ti = gi(c.f.block_start, b, 0) + gi(c.f.block_len, b, 0) - 1;
+        r' = if gi(c.f.block_len, b, 0) > 0 && gi(c.f.ops, ti, -1) == IR[#ret] then b else r;
+    }.r;
+    vr = verify_reg(c, fill_ints(nb, 1), 0, rb, true);
+    if vr is BumpArenaRegion {
+        if rb >= 0 then mk_an(#eligible, [vr]) else mk_an(#impureOrIndirect, [])
+    } else if vr is #impureOrIndirect && nb > 1 {
+        found = loop eb {
+            initial .regs: [BumpArenaRegion] = [];
+            while eb < nb && regs.len == 0;
+            regs' = loop xb {
+                initial .rs = regs;
+                while xb < nb && rs.len == 0;
+                rm = if eb <= xb && !(eb == 0 && xb == nb - 1) then sese_mask(c.f, dom, eb, xb) else [];
+                if rm.len == nb {
+                    cr = verify_reg(c, rm, eb, xb, false);
+                    rs' = if cr is BumpArenaRegion then [cr] else rs;
+                };
+            }.rs;
+        }.regs;
+        if found.len > 0 then mk_an(#eligible, found) else mk_an(vr, [])
+    } else { mk_an(vr, []) }
+}
+
+/// Analyzes [irf] for whole-function or interior SESE bump-arena mark-reset eligibility.
+///
+/// ## Params
+/// - [irf]: Candidate Low-ZIR `IrFunc`.
+/// - [exts]: External runtime symbol table (`ExtPool`).
+/// - [fn_cnt]: Number of internal functions preceding external symbols in symbol numbering.
+///
+/// ## Returns
+/// A fail-closed [BumpArenaAnalysis] reporting eligibility, rejection reason, and verified regions.
+analyze_bump_arena_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> BumpArenaAnalysis {
+    sec = loop i {
+        initial .h = false;
+        while i < irf.secret.len && !h;
+        h' = gi(irf.secret, i, 0) != 0;
+    }.h;
+    if irf.cryptosafe || sec { mk_an(#cryptosafe, []) } else if irf.ops.len == 0
+        || irf.num_blocks <= 0
+        || !(ir_validate(irf) is [int]) { mk_an(#invalidIr, []) } else {
+        match ir_build_block_map(irf) {
+            #invalidIr -> mk_an(#invalidIr, []),
+            vb -> match ir_build_dom_tree(irf) {
+                #invalidIr -> mk_an(#invalidIr, []),
+                dom -> analyze_valid(Ctx(f: irf, ex: exts, fc: fn_cnt, vb:), dom),
+            },
+        }
+    }
+}
+
+local push_sl(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop c {
+    initial .out = dst;
+    while c < l;
+    out*.push(gi(vm, gi(src, s + c, 0), 0));
+}.out;
+
+local compact_ir(f: IrFunc, nim: [int], elide: [int]) -> IrFunc {
+    n = f.ops.len;
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial cur = 0;
+        while i < n;
+        if !sl_pred(elide, 0, elide.len, [i], -2) {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    }.m;
+    empty = f with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        call_args = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    loop b {
+        initial .acc = empty;
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            if gi(vm, idx, -1) >= 0 {
+                (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+                m1 = if ir_uses_a1(op) then gi(vm, u1, u1) else u1;
+                a' = a with {
+                    ops = a.ops.push(op),
+                    types = a.types.push(gi(f.types, idx, 0)),
+                    a0 = a.a0.push(if ir_uses_a0(op) then gi(vm, u0, u0) else u0),
+                    a1 = a.a1.push(if ca then a.call_args.len else if jm then a.phi_dsts.len else m1),
+                    a2 = a.a2.push(if ca || jm then u2 else if ir_uses_a2(op) then gi(vm, u2, u2) else u2),
+                    imm = a.imm.push(gi(nim, idx, 0)),
+                    secret = a.secret.push(gi(f.secret, idx, 0)),
+                    call_args = if ca then push_sl(a.call_args, f.call_args, vm, u1, u2) else a.call_args,
+                    phi_dsts = if jm then push_sl(a.phi_dsts, f.phi_dsts, vm, u1, u2) else a.phi_dsts,
+                    phi_srcs = if jm then push_sl(a.phi_srcs, f.phi_srcs, vm, u1, u2) else a.phi_srcs,
+                };
+            };
+        }.a;
+        nl = a2.ops.len - ns;
+        acc' = if nl > 0 then a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(nl),
+        } else a2;
+    }.acc
+}
+
+/// Runs the fail-closed whole-subgraph bump-arena mark-reset pass on one `IrFunc` [irf].
+///
+/// ## Params
+/// - [irf]: Candidate Low-ZIR `IrFunc`.
+/// - [exts]: External runtime symbol table (`ExtPool`).
+/// - [fn_cnt]: Number of internal functions preceding external symbols in symbol numbering.
+///
+/// ## Returns
+/// A tuple `(opt_fn, stats)` with the annotated (or untouched fail-closed) `IrFunc` and [BumpArenaStats].
+optimize_bump_arena_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, BumpArenaStats) {
+    an = analyze_bump_arena_fn(irf, exts, fn_cnt);
+    if an.skipped_cryptosafe { (irf, mk_st(0, 0, 0, 0, 1)) } else if !an.eligible || an.regions.len == 0 {
+        (irf, mk_st(0, 0, 0, 1, 0))
+    } else {
+        reg = an.regions[0];
+        im1 = loop k {
+            initial .im = irf.imm;
+            while k < reg.alloc_idxs.len;
+            im' = si(im, gi(reg.alloc_idxs, k, 0), IR_BUMP_ARENA_ALLOC);
+        }.im;
+        nim = loop b {
+            initial .im = im1;
+            while b < irf.num_blocks;
+            ti = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+            if reg.is_whole_fn && gi(irf.ops, ti, -1) == IR[#ret] || !reg.is_whole_fn && b == reg.exit_block {
+                im' = si(im, ti, IR_BUMP_ARENA_RESET);
+            };
+        }.im;
+        el = reg.rc_elide_idxs;
+        cand = if el.len == 0 then irf with { imm = nim } else compact_ir(irf, nim, el);
+        st = mk_st(1, reg.alloc_idxs.len, el.len, 0, 0);
+        if ir_validate(cand) is [int] then (cand, st) else (irf, mk_st(0, 0, 0, 1, 0))
+    }
+}
+
+/// Runs [optimize_bump_arena_fn] across every `IrFunc` in [irs], aggregating [BumpArenaStats].
+///
+/// ## Params
+/// - [irs]: Slice of Low-ZIR `IrFunc` records in the workspace.
+/// - [exts]: Shared external runtime symbol table (`ExtPool`).
+/// - [fn_cnt]: Number of internal functions preceding external symbols in symbol numbering.
+///
+/// ## Returns
+/// A tuple `(opt_irs, total_stats)` containing all transformed functions and aggregated [BumpArenaStats].
+optimize_bump_arena_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], BumpArenaStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .t = bump_arena_stats_zero();
+        while i < irs.len;
+        (f, s) = optimize_bump_arena_fn(irs[i], exts, fn_cnt);
+        out' = out.push(f);
+        fa = t.fns_annotated + s.fns_annotated;
+        aa = t.allocs_annotated + s.allocs_annotated;
+        rc = t.rc_ops_elided + s.rc_ops_elided;
+        t' = mk_st(
+            fa,
+            aa,
+            rc,
+            t.fns_rejected + s.fns_rejected,
+            t.fns_skipped_cryptosafe + s.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.t)
+}
