@@ -1,0 +1,332 @@
+//! Wave O4 whole-program interprocedural BigInt elimination and `IR_INT_CHECKED` / `IR_INT_RC_GUARD` removal
+//! pass for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Propagates sound `i64` parameter intervals across direct call sites (`<= 6` fixed-point iterations), seeds
+//! `stage1_driver.ir_opt_int_range` with proved interprocedural parameter bounds, and when the entire
+//! workspace is proved BigInt-free (zero BigInt-producing calls and zero remaining checked arithmetic ops),
+//! eliminates all remaining `s1_int_dup`/`s1_int_drop` guards and `IR_CMP` BigInt checks. Always skips
+//! `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, is_checked_int_op};
+import span.source_file.{utf8_byte_slice};
+import stage1_driver.ir_opt_int_range.{
+    RangeState,
+    analyze_int_ranges_seeded,
+    compact_ir_func,
+    optimize_int_checks_fn_seeded,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local BI_SAFE_MAX = 4611686018427387903;
+
+local BI_MAX_PARAMS = 16;
+
+local BI_MAX_ITERS = 6;
+
+/// Summary statistics returned by [optimize_bigint_elim_workspace].
+struct BigintElimStats {
+    fns_analyzed: int,
+    fns_skipped_cryptosafe: int,
+    fixed_point_iters: int,
+    params_proved: int,
+    checks_stripped: int,
+    rc_calls_removed: int,
+    ws_bigint_free: bool,
+}
+
+/// Returns a zeroed [BigintElimStats] counter record.
+bigint_elim_stats_zero() -> BigintElimStats = BigintElimStats(
+    fns_analyzed: 0,
+    fns_skipped_cryptosafe: 0,
+    fixed_point_iters: 0,
+    params_proved: 0,
+    checks_stripped: 0,
+    rc_calls_removed: 0,
+    ws_bigint_free: false,
+);
+
+local in_safe(lo: int, hi: int) -> bool = lo <= hi && lo >= 0 - BI_SAFE_MAX && hi <= BI_SAFE_MAX;
+
+local ext_name(exts: ExtPool, fc: int, sym: int) -> Utf8String = exts.names[sym - fc]
+    else #outOfBounds -> @sentinel "";
+
+local str_has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
+    && (utf8_byte_slice(s, 0, pfx.byte_len) else #none -> @sentinel "") == pfx;
+
+/// Marks every function index `0..<irs.len` whose address is taken via
+/// `IR_SYM_ADDR_PC32`/`IR_SYM_ADDR_ABS64`.
+local collect_addr_taken(irs: [IrFunc]) -> [int] = loop f {
+    initial .at = fill_ints(irs.len, 0);
+    while f < irs.len;
+    irf = irs[f];
+    at' = loop i {
+        initial .a = at;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        sym = gi(irf.imm, i, -1);
+        if (op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64]) && sym >= 0 && sym < irs.len {
+            a' = si(a, sym, 1);
+        };
+    }.a;
+}.at;
+
+/// Extracts the per-parameter [RangeState] slice for function [f] from flattened workspace tables.
+local fn_param_seed(pk: [int], plo: [int], phi: [int], f: int) -> RangeState {
+    base = f * BI_MAX_PARAMS;
+    end = base + BI_MAX_PARAMS;
+    RangeState(known: pk.slice(base, end), lo: plo.slice(base, end), hi: phi.slice(base, end))
+}
+
+local struct CallJoin { seen: [int], ok: [int], nlo: [int], nhi: [int] }
+
+/// Folds all direct call sites in [irf] into the workspace parameter-interval join accumulator [acc].
+local fold_fn_callsites(
+    irf: IrFunc,
+    fc: int,
+    valid: bool,
+    st: RangeState,
+    acc: CallJoin,
+) -> CallJoin = loop i {
+    initial .cj = acc;
+    while i < irf.ops.len;
+    op = gi(irf.ops, i, -1);
+    if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+        callee = gi(irf.a0, i, -1);
+        if callee >= 0 && callee < fc {
+            cs = gi(irf.a1, i, 0);
+            cl = gi(irf.a2, i, 0);
+            r = loop p {
+                initial .s = cj.seen;
+                initial .o = cj.ok;
+                initial .nl = cj.nlo;
+                initial .nh = cj.nhi;
+                while p < BI_MAX_PARAMS;
+                slot = callee * BI_MAX_PARAMS + p;
+                if p < cl {
+                    av = gi(irf.call_args, cs + p, -1);
+                    s' = si(s, slot, 1);
+                    if valid && av >= 0 && gi(st.known, av, 0) == 1 {
+                        nl' = si(nl, slot, min(gi(nl, slot, BI_SAFE_MAX), gi(st.lo, av, 0)));
+                        nh' = si(nh, slot, max(gi(nh, slot, 0 - BI_SAFE_MAX), gi(st.hi, av, 0)));
+                    } else {
+                        o' = si(o, slot, 0);
+                    };
+                } else {
+                    o' = si(o, slot, 0);
+                };
+            };
+            cj' = CallJoin(seen: r.s, ok: r.o, nlo: r.nl, nhi: r.nh);
+        };
+    };
+}.cj;
+
+/// Runs `<= 6` fixed-point iterations of interprocedural parameter-interval propagation across [irs].
+local infer_param_intervals(irs: [IrFunc], exts: ExtPool, addr_taken: [int]) -> (
+    [int],
+    [int],
+    [int],
+    int,
+    int,
+) {
+    fc = irs.len;
+    slots = fc * BI_MAX_PARAMS;
+    fix = loop it {
+        initial .pk = fill_ints(slots, 0);
+        initial .plo = fill_ints(slots, 0);
+        initial .phi = fill_ints(slots, 0);
+        initial .chg = true;
+        initial .iters = 0;
+        while it < BI_MAX_ITERS && chg;
+        cj0 = CallJoin(
+            seen: fill_ints(slots, 0),
+            ok: fill_ints(slots, 1),
+            nlo: fill_ints(slots, BI_SAFE_MAX),
+            nhi: fill_ints(slots, 0 - BI_SAFE_MAX),
+        );
+        cj = loop f {
+            initial .acc = cj0;
+            while f < irs.len;
+            seed = fn_param_seed(pk, plo, phi, f);
+            (valid, st, _) = analyze_int_ranges_seeded(irs[f], exts, fc, seed);
+            acc' = fold_fn_callsites(irs[f], fc, valid, st, acc);
+        }.acc;
+        upd = loop f {
+            initial .nk = fill_ints(slots, 0);
+            initial .nl = fill_ints(slots, 0);
+            initial .nh = fill_ints(slots, 0);
+            initial .did = false;
+            while f < irs.len;
+            eligible = f > 0 && gi(addr_taken, f, 0) == 0 && !irs[f].cryptosafe;
+            inner = loop p {
+                initial .ik = nk;
+                initial .il = nl;
+                initial .ih = nh;
+                initial .id = did;
+                while p < BI_MAX_PARAMS;
+                slot = f * BI_MAX_PARAMS + p;
+                lo_v = gi(cj.nlo, slot, 0);
+                hi_v = gi(cj.nhi, slot, 0);
+                good = eligible
+                    && gi(cj.seen, slot, 0) == 1
+                    && gi(cj.ok, slot, 0) == 1
+                    && in_safe(lo_v, hi_v);
+                (k1, l1, h1) = if good then (1, lo_v, hi_v) else (0, 0, 0);
+                ik' = si(ik, slot, k1);
+                il' = si(il, slot, l1);
+                ih' = si(ih, slot, h1);
+                if k1 != gi(pk, slot, 0) || l1 != gi(plo, slot, 0) || h1 != gi(phi, slot, 0) {
+                    id' = true;
+                };
+            };
+            (nk', nl', nh', did') = (inner.ik, inner.il, inner.ih, inner.id);
+        };
+        (pk', plo', phi', chg', iters') = (upd.nk, upd.nl, upd.nh, upd.did, it + 1);
+    };
+    proved = loop slot {
+        initial .c = 0;
+        while slot < slots;
+        if gi(fix.pk, slot, 0) == 1 {
+            c' = c + 1;
+        };
+    }.c;
+    (fix.pk, fix.plo, fix.phi, fix.iters, proved)
+}
+
+/// Fail-closed check: returns `true` if external symbol [nm] can ever construct or return a new BigInt.
+local ext_may_produce_bigint(nm: Utf8String) -> bool = if nm == "" || !str_has_prefix(nm, "s1_") {
+    true
+} else if str_has_prefix(nm, "s1_bi_")
+    || str_has_prefix(nm, "s1_rat_")
+    || str_has_prefix(nm, "s1_alg_")
+    || str_has_prefix(nm, "s1_dec_")
+    || nm == "s1_math_isqrt"
+    || nm == "s1_math_factorial" { true } else if str_has_prefix(nm, "s1_int_") {
+    nm != "s1_int_dup" && nm != "s1_int_drop" && nm != "s1_int_to_str" && nm != "s1_int_to_dec"
+} else { nm == "s1_str_parse_int" || nm == "s1_str_to_int" || nm == "s1_parse_int" };
+
+/// Returns `true` iff no function in [irs] can construct a BigInt (zero BigInt-producing calls and zero
+/// remaining `IR_INT_CHECKED` non-`IR_CMP` ops).
+local workspace_is_bigint_free(irs: [IrFunc], exts: ExtPool) -> bool = loop f {
+    initial .free = true;
+    while f < irs.len && free;
+    irf = irs[f];
+    free' = loop i {
+        initial .ok = true;
+        while i < irf.ops.len && ok;
+        op = gi(irf.ops, i, -1);
+        if (is_checked_int_op(op) || op == IR[#shl])
+            && op != IR[#cmp]
+            && gi(irf.imm, i, 0) == IR_INT_CHECKED {
+            ok' = false;
+        } else if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            sym = gi(irf.a0, i, -1);
+            if sym >= irs.len && ext_may_produce_bigint(ext_name(exts, irs.len, sym)) {
+                ok' = false;
+            };
+        };
+    }.ok;
+}.free;
+
+local mark_vregs(u0: [int], xs: [int], n: int) -> [int] = loop k {
+    initial .u = u0;
+    while k < xs.len;
+    v = gi(xs, k, -1);
+    if v >= 0 && v < n {
+        u' = si(u, v, 1);
+    };
+}.u;
+
+/// Strips remaining `IR_CMP` BigInt checks and unused `s1_int_dup`/`s1_int_drop` guards in a proved
+/// BigInt-free workspace, gated fail-closed by `ir_validate`.
+local strip_ws_bigint_free_fn(irf: IrFunc, exts: ExtPool, fc: int) -> (IrFunc, int, int) {
+    if irf.cryptosafe {
+        return (irf, 0, 0);
+    };
+    n = irf.ops.len;
+    u1 = loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        ua = if ir_uses_a0(op) then si(u, gi(irf.a0, i, 0), 1) else u;
+        ub = if ir_uses_a1(op) then si(ua, gi(irf.a1, i, 0), 1) else ua;
+        u' = if ir_uses_a2(op) then si(ub, gi(irf.a2, i, 0), 1) else ub;
+    }.u;
+    used = mark_vregs(mark_vregs(mark_vregs(u1, irf.call_args, n), irf.phi_srcs, n), irf.phi_dsts, n);
+    res = loop i {
+        initial .nimm = irf.imm;
+        initial .dead = fill_ints(n, 0);
+        initial .st = 0;
+        initial .rc = 0;
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        if op == IR[#cmp] && gi(irf.imm, i, 0) == IR_INT_CHECKED {
+            nimm' = si(nimm, i, 0);
+            st' = st + 1;
+        } else if op == IR[#call]
+            && gi(irf.imm, i, 0) == IR_INT_RC_GUARD
+            && gi(irf.a2, i, 0) == 1
+            && gi(used, i, 0) == 0 {
+            nm = ext_name(exts, fc, gi(irf.a0, i, -1));
+            if nm == "" || nm == "s1_int_dup" || nm == "s1_int_drop" {
+                dead' = si(dead, i, 1);
+                rc' = rc + 1;
+            };
+        };
+    };
+    if res.st == 0 && res.rc == 0 { (irf, 0, 0) } else {
+        cand = if res.rc > 0 then compact_ir_func(irf, res.nimm, res.dead) else irf with { imm = res.nimm };
+        if ir_validate(cand) is [int] then (cand, res.st, res.rc) else (irf, 0, 0)
+    }
+}
+
+/// Runs whole-program interprocedural BigInt elimination across all `IrFunc`s in [irs].
+optimize_bigint_elim_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], BigintElimStats) {
+    fc = irs.len;
+    if fc == 0 {
+        return (irs, bigint_elim_stats_zero());
+    };
+    addr_taken = collect_addr_taken(irs);
+    (pk, plo, phi, iters, proved) = infer_param_intervals(irs, exts, addr_taken);
+    p1 = loop f {
+        initial .out: [IrFunc] = [];
+        initial .an = 0;
+        initial .sk = 0;
+        initial .st = 0;
+        initial .rc = 0;
+        while f < irs.len;
+        seed = fn_param_seed(pk, plo, phi, f);
+        (f1, s) = optimize_int_checks_fn_seeded(irs[f], exts, fc, seed.known, seed.lo, seed.hi);
+        out' = out.push(f1);
+        an' = an + s.fns_analyzed;
+        sk' = sk + s.fns_skipped_cryptosafe;
+        st' = st + s.checks_stripped;
+        rc' = rc + s.rc_calls_removed;
+    };
+    ws_free = workspace_is_bigint_free(p1.out, exts);
+    (out2, st2, rc2) = if ws_free {
+        r = loop f {
+            initial .out: [IrFunc] = [];
+            initial .st = p1.st;
+            initial .rc = p1.rc;
+            while f < p1.out.len;
+            (f2, ds, dr) = strip_ws_bigint_free_fn(p1.out[f], exts, fc);
+            out' = out.push(f2);
+            st' = st + ds;
+            rc' = rc + dr;
+        };
+        (r.out, r.st, r.rc)
+    } else { (p1.out, p1.st, p1.rc) };
+    stats = BigintElimStats(
+        fns_analyzed: p1.an,
+        fns_skipped_cryptosafe: p1.sk,
+        fixed_point_iters: iters,
+        params_proved: proved,
+        checks_stripped: st2,
+        rc_calls_removed: rc2,
+        ws_bigint_free: ws_free,
+    );
+    (out2, stats)
+}
