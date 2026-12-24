@@ -1,0 +1,500 @@
+//! Beyond-Perceus Pass #2: region-dominated borrow elision (`Card == K > 1`) and fail-closed verifier.
+//!
+//! Replaces `K` consumer `dup`s + `K` `drop`s (`2K` atomic RMWs under `ParFork`) with `0` interior RC ops and
+//! one unconditional `free` after the dominating join (`ParFork`, `Gamma`, or block exit).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import num.error.{int_dec_str};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLoss, OptFallback};
+import opt.rc_specialize.card1_elision.{is_container_payload_slot};
+import opt.rc_specialize.mem_plan_state.{is_fresh_alloc_prim, is_linear_cow_mutator};
+import zir.arr.{contains_int, get_int};
+import zir.ir.{
+    ZirModule,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, NodeKind};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node};
+
+/// Dominating enclosing join boundary under which all `K > 1` consumers are strictly enclosed.
+type DomJoinKind = #parForkJoin(NodeId) | #gammaJoin(NodeId) | #blockExit(RegionId);
+
+/// Structured reason why a shared allocation declined region-dominated borrow elision.
+type BorrowDeclineReason = #notSharedCardK
+    | #escapesPastJoin
+    | #mutatesOrStealsOwnership
+    | #notDominatedByAlloc
+    | #capturedByClosure
+    | #cryptoSafePolicy
+    | #noDominatingJoin;
+
+/// Per-allocation region-dominated borrow elision decision.
+struct RegionBorrowSite {
+    value: ValueId,
+    alloc_node: NodeId,
+    alloc_region: RegionId,
+    func_id: FuncId,
+    consumer_count: int,
+    join_kind: DomJoinKind,
+    elide_interior_rc: bool,
+    original_rc_ops: int,
+    elided_rc_ops: int,
+    elided_atomic_rmws: int,
+    single_post_join_free: bool,
+    decline: #none | #some(BorrowDeclineReason),
+}
+
+/// Aggregate telemetry counters for a [RegionBorrowPlan].
+struct RegionBorrowStats {
+    total_shared_allocs: int,
+    elided_sites: int,
+    declined_sites: int,
+    total_elided_rc_ops: int,
+    total_elided_atomic_rmws: int,
+    single_post_join_frees: int,
+}
+
+/// Module-wide region-dominated borrow elision plan and fallback telemetry.
+struct RegionBorrowPlan { sites: [RegionBorrowSite], fallbacks: [OptFallback], stats: RegionBorrowStats }
+
+/// Fail-closed verification error reported by [verify_region_borrow_plan].
+struct RegionBorrowVerifyError {
+    value: ValueId,
+    alloc_node: NodeId,
+    reason: BorrowDeclineReason,
+    detail: Utf8String,
+}
+
+/// Result of independently verifying a [RegionBorrowPlan] against a `ZirModule`.
+struct RegionBorrowVerifyResult { ok: bool, errors: [RegionBorrowVerifyError] }
+
+/// Flat region dominance tree.
+local struct RegTree { par: [RegionId], enc: [NodeId], lam: [bool] }
+
+/// Internal consumer analysis outcome for one allocation (`dec == #none` iff elision is sound).
+local struct BorrowScan { cons: int, jk: DomJoinKind, dec: #none | #some(BorrowDeclineReason) }
+
+/// Returns the stable machine-readable tag for [reason].
+borrow_decline_tag(reason: BorrowDeclineReason) -> Utf8String = match reason {
+    #notSharedCardK -> "not_shared_card_k",
+    #escapesPastJoin -> "escapes_past_join",
+    #mutatesOrStealsOwnership -> "mutates_or_steals_ownership",
+    #notDominatedByAlloc -> "not_dominated_by_alloc",
+    #capturedByClosure -> "captured_by_closure",
+    #cryptoSafePolicy -> "cryptosafe_policy",
+    #noDominatingJoin -> "no_dominating_join",
+};
+
+/// Returns `true` iff [ops] steals ownership (`#tryReuse` or `#dismantleTake`) of any `v` in [vals].
+local ops_steal_any(ops: [RcOp], vals: [ValueId]) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] {
+        #tryReuse(v, _) -> contains_int(vals, v),
+        #dismantleTake(v, _, _, _) -> contains_int(vals, v),
+        _ -> false,
+    };
+}.hit;
+
+/// Returns direct child `RegionId`s owned by node [kind].
+local node_child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] {
+    empty_r: [RegionId] = [];
+    empty_a: [ElseArm] = [];
+    match kind {
+        #gamma(sp) -> match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+        #parBool(_, _, sp) -> match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+        #parFork(_, _, _, sp) -> match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+        #dagSchedule(_, sp, _) -> match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r },
+        #theta(body) -> [body],
+        #lambda(body, _, _) -> [body],
+        #elseHandle(body, arms, def_arm) -> {
+            al = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+            xs0 = loop i {
+                initial .xs = [body];
+                while i < al.len;
+                xs*.push(al[i].handler);
+            }.xs;
+            match def_arm { #none -> xs0, #some(dr) -> xs0.push(dr) }
+        },
+        _ -> empty_r,
+    }
+}
+
+/// Builds the module-wide region dominance tree [RegTree] in a single flat pass over `m.nodes`.
+local build_reg_tree(m: ZirModule) -> RegTree {
+    nr = m.regions.len;
+    r = loop nid {
+        initial .par = fill_ints(nr, -1);
+        initial .enc = fill_ints(nr, -1);
+        initial .lam = fill_bools(nr, false);
+        while nid < m.nodes.len;
+        nd = m.nodes[nid];
+        is_lam = match nd.kind { #lambda(_, _, _) -> true, _ -> false };
+        ch = node_child_regions(m, nd.kind);
+        u = loop i {
+            initial .p = par;
+            initial .e = enc;
+            initial .l = lam;
+            while i < ch.len;
+            cr = ch[i];
+            p' = set_int(p, cr, nd.region);
+            e' = set_int(e, cr, nid);
+            l' = if is_lam then set_bool(l, cr, true) else l;
+        };
+        par' = u.p;
+        enc' = u.e;
+        lam' = u.l;
+    };
+    RegTree(par: r.par, enc: r.enc, lam: r.lam)
+}
+
+/// Returns `true` iff [anc] dominates [child] in [parent] (`anc == child` or ancestor in region tree).
+region_dominates(parent: [RegionId], anc: RegionId, child: RegionId) -> bool = if anc < 0 || child < 0 {
+    false
+} else {
+    loop step {
+        initial .cur = child;
+        initial .found = false;
+        while step <= parent.len && cur >= 0 && !found;
+        if cur == anc {
+            found' = true;
+        } else {
+            cur' = get_int(parent, cur, -1);
+        };
+    }.found
+};
+
+/// Returns `(enclosing_func_id, inside_any_lambda)` by walking [tree] from [rid] to its root function body.
+local region_root_info(m: ZirModule, tree: RegTree, rid: RegionId) -> (FuncId, bool) {
+    r = loop step {
+        initial .cur = rid;
+        initial .in_l = false;
+        while step <= tree.par.len && cur >= 0 && get_int(tree.par, cur, -1) >= 0;
+        in_l' = in_l || cur < tree.lam.len && tree.lam[cur];
+        cur' = get_int(tree.par, cur, -1);
+    };
+    fid = loop fi {
+        initial .f = -1;
+        while fi < m.funcs.len && f < 0;
+        f' = if m.funcs[fi].body == r.cur then fi else f;
+    }.f;
+    (fid, r.in_l || r.cur >= 0 && r.cur < tree.lam.len && tree.lam[r.cur])
+}
+
+/// Returns `true` iff [rid] is strictly inside one of the branch regions of join node [jnid].
+local region_inside_join(m: ZirModule, tree: RegTree, jnid: NodeId, rid: RegionId) -> bool {
+    empty_r: [RegionId] = [];
+    brs = match m.nodes[jnid] { #outOfBounds -> empty_r, nd -> node_child_regions(m, nd.kind) };
+    loop bi {
+        initial .hit = false;
+        while bi < brs.len && !hit;
+        hit' = region_dominates(tree.par, brs[bi], rid);
+    }.hit
+}
+
+/// Collects [vid] plus branch-parameter aliases created by forwarding [vid] into `#parFork` or `#gamma`.
+local collect_join_aliases(m: ZirModule, vid: ValueId) -> ([ValueId], [NodeId]) {
+    empty_v: [ValueId] = [];
+    empty_r: [RegionId] = [];
+    r = loop nid {
+        initial .vals: [ValueId] = [vid];
+        initial .jnodes: [NodeId] = [];
+        while nid < m.nodes.len;
+        ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+        (brs, skip0) = match m.nodes[nid].kind {
+            #gamma(sp) -> (match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r }, 1),
+            #parFork(_, _, _, sp) -> {
+                bs = match zir_region_pool_slice(m, sp) { #some(xs) -> xs, #none -> empty_r };
+                p0 = if bs.len == 0 then 0 else match m.regions[bs[0]] {
+                    #outOfBounds -> 0,
+                    rg -> rg.params.len,
+                };
+                (bs, if ins.len == p0 + 1 then 1 else 0)
+            },
+            _ -> (empty_r, 0),
+        };
+        if brs.len > 0 {
+            inner = loop si {
+                initial .vs = vals;
+                initial .added = false;
+                while si < ins.len;
+                if si >= skip0 && ins[si] == vid {
+                    pidx = si - skip0;
+                    added' = true;
+                    vs' = loop bi {
+                        initial .vv = vs;
+                        while bi < brs.len;
+                        pv = match m.regions[brs[bi]] {
+                            #outOfBounds -> -1,
+                            rg -> get_int(rg.params, pidx, -1),
+                        };
+                        vv' = if pv >= 0 && !contains_int(vv, pv) then vv.push(pv) else vv;
+                    }.vv;
+                };
+            };
+            vals' = inner.vs;
+            jnodes' = if inner.added && !contains_int(jnodes, nid) then jnodes.push(nid) else jnodes;
+        };
+    };
+    (r.vals, r.jnodes)
+}
+
+/// Checks one consumer node use `(kind, slot)` for mutation/steal, container escape, or closure capture.
+local classify_consumer_violation(kind: NodeKind, slot: int, in_lam: bool) -> #none
+    | #some(BorrowDeclineReason) = if in_lam { #some(#capturedByClosure) } else {
+    match kind {
+        #lambda(_, _, _) -> #some(#capturedByClosure),
+        #apply(_) -> #some(#mutatesOrStealsOwnership),
+        #portCall(_, _) -> #some(#mutatesOrStealsOwnership),
+        #prim(op) -> if slot == 0 && is_linear_cow_mutator(op) {
+            #some(#mutatesOrStealsOwnership)
+        } else if is_container_payload_slot(op, slot) { #some(#escapesPastJoin) } else { #none },
+        _ -> #none,
+    }
+};
+
+/// Resolves `#parForkJoin`, `#gammaJoin`, or `#blockExit` from scanned consumer regions.
+local resolve_dom_join(
+    m: ZirModule,
+    tree: RegTree,
+    alloc_rid: RegionId,
+    fwd_joins: [NodeId],
+    cons: int,
+    bad: #none | #some(BorrowDeclineReason),
+    rids: [RegionId],
+) -> BorrowScan = match bad {
+    #some(r) -> BorrowScan(cons:, jk: #blockExit(alloc_rid), dec: #some(r)),
+    #none -> if cons < 2 { BorrowScan(cons:, jk: #blockExit(alloc_rid), dec: #some(#notSharedCardK)) } else {
+        cand = if fwd_joins.len == 1 { fwd_joins[0] } else {
+            fr = get_int(rids, 0, -1);
+            if fr != alloc_rid { get_int(tree.enc, fr, -1) } else { -1 }
+        };
+        all_in = cand >= 0
+            && cand < m.nodes.len
+            && m.nodes[cand].region == alloc_rid
+            && loop i {
+                initial .ok = true;
+                while i < rids.len && ok;
+                ok' = region_inside_join(m, tree, cand, rids[i]);
+            }.ok;
+        jk: DomJoinKind = if !all_in { #blockExit(alloc_rid) } else {
+            match m.nodes[cand].kind {
+                #parFork(_, _, _, _) -> #parForkJoin(cand),
+                #gamma(_) -> #gammaJoin(cand),
+                _ -> #blockExit(alloc_rid),
+            }
+        };
+        dec: #none | #some(BorrowDeclineReason) = if !all_in && fwd_joins.len > 0 then #some(
+            #escapesPastJoin,
+        ) else #none;
+        BorrowScan(cons:, jk:, dec:)
+    },
+};
+
+/// Scans all consumers of [vid] under [alloc_rid] after checking function policy (`@cryptosafe`/`@memoized`).
+local scan_borrow_consumers(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    tree: RegTree,
+    vid: ValueId,
+    alloc_rid: RegionId,
+) -> BorrowScan {
+    (fid, _) = region_root_info(m, tree, alloc_rid);
+    if fid >= 0 && zir_is_cryptosafe_func(m, fid) {
+        BorrowScan(cons: 0, jk: #blockExit(alloc_rid), dec: #some(#cryptoSafePolicy))
+    } else if fid >= 0 && zir_is_memoized_func(m, fid) {
+        BorrowScan(cons: 0, jk: #blockExit(alloc_rid), dec: #some(#escapesPastJoin))
+    } else {
+        (aliases, fwd_joins) = collect_join_aliases(m, vid);
+        esc = loop rid {
+            initial .e = false;
+            while rid < m.regions.len && !e;
+            rs = m.regions[rid].results;
+            e' = loop ri {
+                initial .h = false;
+                while ri < rs.len && !h;
+                h' = contains_int(aliases, rs[ri]);
+            }.h;
+        }.e;
+        empty_v: [ValueId] = [];
+        st = loop nid {
+            initial .cons = 0;
+            initial .bad: #none | #some(BorrowDeclineReason) = if esc then #some(#escapesPastJoin) else #none;
+            initial .rids: [RegionId] = [];
+            while nid < m.nodes.len && match bad { #none -> true, #some(_) -> false };
+            nd = m.nodes[nid];
+            ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+            steals = match rc_plan_node(rc, nid) {
+                #none -> false,
+                #some(np) -> ops_steal_any(np.pre, aliases) || ops_steal_any(np.post, aliases),
+            };
+            if steals {
+                bad' = #some(#mutatesOrStealsOwnership);
+            } else if !contains_int(fwd_joins, nid) {
+                (_, in_lam) = region_root_info(m, tree, nd.region);
+                u = loop si {
+                    initial .c = cons;
+                    initial .b = bad;
+                    initial .rs = rids;
+                    while si < ins.len && match b { #none -> true, #some(_) -> false };
+                    if contains_int(aliases, ins[si]) {
+                        v = if !region_dominates(tree.par, alloc_rid, nd.region) then #some(
+                            #notDominatedByAlloc,
+                        ) else classify_consumer_violation(nd.kind, si, in_lam);
+                        match v {
+                            #some(r) -> {
+                                b' = #some(r);
+                            },
+                            #none -> {
+                                c' = c + 1;
+                                rs*.push(nd.region);
+                            },
+                        };
+                    };
+                };
+                cons' = u.c;
+                bad' = u.b;
+                rids' = u.rs;
+            };
+        };
+        resolve_dom_join(m, tree, alloc_rid, fwd_joins, st.cons, st.bad, st.rids)
+    }
+}
+
+/// Builds a structured [OptFallback] entry for a declined borrow-elision site.
+local make_borrow_fb(m: ZirModule, nid: NodeId, fid: FuncId, dr: BorrowDeclineReason) -> OptFallback {
+    (s0, s1) = match zir_node_span(m, nid) { #some(x) -> (x.start.raw, x.end.raw), #none -> (0, 0) };
+    loss: FallbackLoss = match dr { #cryptoSafePolicy -> #unspecialized, _ -> #sharedRc };
+    c = FallbackCause(pass: "beyond_perceus_region_borrow", reason: borrow_decline_tag(dr));
+    OptFallback(func: "f" ++ int_dec_str(fid), span_start: s0, span_end: s1, loss:, cause: c)
+}
+
+/// Computes the Beyond-Perceus #2 region-dominated borrow elision plan for [m] and [rc].
+plan_region_borrow(m: ZirModule, rc: ModuleRcPlan) -> RegionBorrowPlan {
+    tree = build_reg_tree(m);
+    empty_v: [ValueId] = [];
+    r = loop nid {
+        initial .sites: [RegionBorrowSite] = [];
+        initial .fbs: [OptFallback] = [];
+        initial .elided = 0;
+        initial .elided_ops = 0;
+        initial .elided_rmws = 0;
+        while nid < m.nodes.len;
+        nd = m.nodes[nid];
+        if match nd.kind { #prim(op) -> is_fresh_alloc_prim(op), _ -> false } {
+            outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+            if outs.len > 0 && value_needs_rc(m, outs[0]) {
+                vid = outs[0];
+                (fid, _) = region_root_info(m, tree, nd.region);
+                sc = scan_borrow_consumers(m, rc, tree, vid, nd.region);
+                ok = match sc.dec { #none -> true, #some(_) -> false };
+                orig = if sc.cons >= 2 then 2 * sc.cons else 0;
+                rmws = if ok && match sc.jk { #parForkJoin(_) -> true, _ -> false } then orig else 0;
+                sites*.push(
+                    RegionBorrowSite(
+                        value: vid,
+                        alloc_node: nid,
+                        alloc_region: nd.region,
+                        func_id: fid,
+                        consumer_count: sc.cons,
+                        join_kind: sc.jk,
+                        elide_interior_rc: ok,
+                        original_rc_ops: orig,
+                        elided_rc_ops: if ok then orig else 0,
+                        elided_atomic_rmws: rmws,
+                        single_post_join_free: ok,
+                        decline: sc.dec,
+                    ),
+                );
+                elided' = elided + (if ok then 1 else 0);
+                elided_ops' = elided_ops + (if ok then orig else 0);
+                elided_rmws' = elided_rmws + rmws;
+                fbs' = match sc.dec { #none -> fbs, #some(dr) -> fbs.push(make_borrow_fb(m, nid, fid, dr)) };
+            };
+        };
+    };
+    RegionBorrowPlan(
+        sites: r.sites,
+        fallbacks: r.fbs,
+        stats: RegionBorrowStats(
+            total_shared_allocs: r.sites.len,
+            elided_sites: r.elided,
+            declined_sites: r.sites.len - r.elided,
+            total_elided_rc_ops: r.elided_ops,
+            total_elided_atomic_rmws: r.elided_rmws,
+            single_post_join_frees: r.elided,
+        ),
+    )
+}
+
+/// Independently verifies a single [RegionBorrowSite] against [m], [rc], and [tree].
+local verify_borrow_site(m: ZirModule, rc: ModuleRcPlan, tree: RegTree, site: RegionBorrowSite) -> #none
+    | #some(RegionBorrowVerifyError) {
+    empty_v: [ValueId] = [];
+    c = site.elide_interior_rc
+        || site.single_post_join_free
+        || site.elided_rc_ops > 0
+        || site.elided_atomic_rmws > 0;
+    bad: #none | #some(BorrowDeclineReason) = if !c { #none } else if site.alloc_node < 0
+        || site.alloc_node >= m.nodes.len { #some(#noDominatingJoin) } else {
+        nd = m.nodes[site.alloc_node];
+        is_alloc = match nd.kind { #prim(op) -> is_fresh_alloc_prim(op), _ -> false };
+        outs = match zir_node_outputs(m, site.alloc_node) { #some(xs) -> xs, #none -> empty_v };
+        if !is_alloc || outs.len == 0 || outs[0] != site.value || !value_needs_rc(m, site.value) {
+            #some(#noDominatingJoin)
+        } else if nd.region != site.alloc_region { #some(#notDominatedByAlloc) } else {
+            sc = scan_borrow_consumers(m, rc, tree, site.value, nd.region);
+            match sc.dec {
+                #some(dr) -> #some(dr),
+                #none -> {
+                    jok = match (site.join_kind, sc.jk) {
+                        (#parForkJoin(a), #parForkJoin(b)) -> a == b,
+                        (#gammaJoin(a), #gammaJoin(b)) -> a == b,
+                        (#blockExit(a), #blockExit(b)) -> a == b,
+                        (#blockExit(a), _) -> a == nd.region,
+                        _ -> false,
+                    };
+                    is_par = match site.join_kind { #parForkJoin(_) -> true, _ -> false };
+                    if !jok { #some(#escapesPastJoin) } else if site.consumer_count < 2
+                        || site.consumer_count != sc.cons
+                        || site.elided_rc_ops > 2 * sc.cons
+                        || !is_par && site.elided_atomic_rmws > 0 { #some(#notSharedCardK) } else { #none }
+                },
+            }
+        }
+    };
+    match bad {
+        #none -> #none,
+        #some(dr) -> #some(
+            RegionBorrowVerifyError(
+                value: site.value,
+                alloc_node: site.alloc_node,
+                reason: dr,
+                detail: borrow_decline_tag(dr),
+            ),
+        ),
+    }
+}
+
+/// Independent fail-closed verifier for [plan]; rejects escapes, steals, closure captures, or non-domination.
+verify_region_borrow_plan(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    plan: RegionBorrowPlan,
+) -> RegionBorrowVerifyResult {
+    tree = build_reg_tree(m);
+    errs = loop i {
+        initial .es: [RegionBorrowVerifyError] = [];
+        while i < plan.sites.len;
+        es' = match verify_borrow_site(m, rc, tree, plan.sites[i]) { #none -> es, #some(e) -> es.push(e) };
+    }.es;
+    RegionBorrowVerifyResult(ok: errs.len == 0, errors: errs)
+}

@@ -1,0 +1,499 @@
+//! Beyond-Perceus Pass #1: static uniqueness (`Card == 1`) header-free linear value elision and independent
+//! fail-closed verifier for `opt.rc_specialize`.
+//!
+//! Non-escaping `#card1Linear` heap allocations drop the 16-byte `S1RcHdr` (`header_bytes: 16 -> 0`), elide
+//! `rc == 1` branches and cold CoW copy paths on `.set()`/`.push()`/`with { ... }`, and reclaim directly at
+//! the unique last use. Declined sites emit `OptFallback` telemetry; [verify_card1_plan] fails closed on any
+//! unsound elision claim.
+
+import ds.id.{fill_ints, set_int};
+import num.error.{int_dec_str};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLoss, OptFallback};
+import opt.rc_specialize.mem_plan_state.{is_fresh_alloc_prim, is_linear_cow_mutator};
+import zir.arr.{get_int};
+import zir.ir.{
+    ZirModule,
+    zir_else_arms,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
+import zir.rc_borrow.{value_needs_rc};
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Byte size of the standard Perceus heap object header (`S1RcHdr`).
+S1_RC_HDR_BYTES = 16;
+
+/// Exact static reference-cardinality classification for a ZIR value.
+type ExactCard = #card0 | #card1Linear | #cardKBounded(int) | #cardDynamic;
+
+/// Structured reason why a heap allocation site declined `Card == 1` header-free elision.
+type Card1DeclineReason = #escapesReturn
+    | #storedInSharedContainer
+    | #multiUseBranch
+    | #capturedByClosure
+    | #passedToUnknownCall
+    | #cryptoSafePolicy
+    | #parallelShared
+    | #notHeapAlloc;
+
+/// Deterministic reclamation strategy for an elided `#card1Linear` allocation.
+type Card1ReclaimMode = #directFree | #stackOrBumpLocal;
+
+/// Per-allocation `Card == 1` header-free linear elision decision.
+struct Card1SitePlan {
+    value: ValueId,
+    alloc_node: NodeId,
+    func_id: FuncId,
+    region_id: RegionId,
+    card: ExactCard,
+    header_bytes: int,
+    elide_header: bool,
+    elide_rc_checks: bool,
+    elide_cow_copies: bool,
+    elided_cow_nodes: [NodeId],
+    last_use_node: #none | #some(NodeId),
+    reclaim_mode: Card1ReclaimMode,
+    decline: #none | #some(Card1DeclineReason),
+}
+
+/// Aggregate telemetry counters for a [Card1Plan].
+struct Card1Stats {
+    total_allocs: int,
+    elided_allocs: int,
+    declined_allocs: int,
+    saved_header_bytes: int,
+    elided_rc_checks: int,
+    elided_cow_paths: int,
+}
+
+/// Module-wide `Card == 1` header-free linear value plan and fallback telemetry.
+struct Card1Plan {
+    sites: [Card1SitePlan],
+    value_cards: [ExactCard],
+    fallbacks: [OptFallback],
+    stats: Card1Stats,
+}
+
+/// Fail-closed verification error reported by [verify_card1_plan].
+struct Card1VerifyError { value: ValueId, alloc_node: NodeId, reason: Card1DeclineReason, detail: Utf8String }
+
+/// Result of independently verifying a [Card1Plan] against a `ZirModule`.
+struct Card1VerifyResult { ok: bool, errors: [Card1VerifyError] }
+
+/// Precomputed per-region enclosing function and flag bitmask (`1=par, 2=lambda, 4=theta`).
+local struct RegionMeta { region_func: [FuncId], flags: [int] }
+
+/// Compact summary of direct uses of a `ValueId` (`flags`: `1=ret,2=cap,4=store,8=unk,16=par,32=dup`).
+local struct UseSummary { use_count: int, single_node: #none | #some(NodeId), single_slot: int, flags: int }
+
+/// Outcome of tracing a candidate `#card1Linear` allocation along an in-place CoW chain.
+local struct ChainResult {
+    card: ExactCard,
+    decline: #none | #some(Card1DeclineReason),
+    cows: [NodeId],
+    last: #none | #some(NodeId),
+    grows: bool,
+}
+
+/// Returns the stable machine-readable tag for [reason].
+card1_decline_tag(reason: Card1DeclineReason) -> Utf8String = match reason {
+    #escapesReturn -> "escapes_return",
+    #storedInSharedContainer -> "stored_in_shared_container",
+    #multiUseBranch -> "multi_use_branch",
+    #capturedByClosure -> "captured_by_closure",
+    #passedToUnknownCall -> "passed_to_unknown_call",
+    #cryptoSafePolicy -> "cryptosafe_policy",
+    #parallelShared -> "parallel_shared",
+    #notHeapAlloc -> "not_heap_alloc",
+};
+
+/// Returns `true` iff [op] stores input [slot] as payload in a container.
+is_container_payload_slot(op: PrimOp, slot: int) -> bool = match op {
+    #tupleMake -> true,
+    #arrayMake -> true,
+    #recordMake -> true,
+    #mapMake -> true,
+    #setMake -> true,
+    #seqMake -> true,
+    #atomWrap(_) -> true,
+    #arrayPush -> slot >= 1,
+    #arraySet -> slot >= 2,
+    #mapSet -> slot >= 1,
+    #setInsert -> slot >= 1,
+    #recordWith(_) -> slot >= 1,
+    _ -> false,
+};
+
+/// Returns `true` iff [ops] contains `#dup(vid)`.
+local ops_dup_val(ops: [RcOp], vid: ValueId) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = match ops[i] { #dup(v) -> v == vid, _ -> false };
+}.hit;
+
+/// Marks a slice of branch regions in [RegionMeta].
+local mark_region_list(m0: RegionMeta, m: ZirModule, sp: IdSpan, fid: FuncId, fl: int) -> RegionMeta {
+    empty_r: [RegionId] = [];
+    xs = match zir_region_pool_slice(m, sp) { #some(rs) -> rs, #none -> empty_r };
+    loop bi {
+        initial .a = m0;
+        while bi < xs.len;
+        a' = mark_region_meta(a, m, xs[bi], fid, fl);
+    }.a
+}
+
+/// Recursively populates [RegionMeta] for [rid] and child regions.
+local mark_region_meta(
+    m0: RegionMeta,
+    m: ZirModule,
+    rid: RegionId,
+    fid: FuncId,
+    fl: int,
+) -> RegionMeta = if rid < 0 || rid >= m.regions.len { m0 } else {
+    m1 = m0 with { region_func = set_int(m0.region_func, rid, fid), flags = set_int(m0.flags, rid, fl) };
+    empty_a: [ElseArm] = [];
+    pfl = bitAnd(bitOr(fl, 1), 3);
+    loop ni {
+        initial .acc = m1;
+        while ni < m.regions[rid].nodes.len;
+        acc' = match m.nodes[m.regions[rid].nodes[ni]] {
+            #outOfBounds -> acc,
+            nd -> match nd.kind {
+                #gamma(brs) -> mark_region_list(acc, m, brs, fid, fl),
+                #parBool(_, _, brs) -> mark_region_list(acc, m, brs, fid, pfl),
+                #parFork(_, _, _, brs) -> mark_region_list(acc, m, brs, fid, pfl),
+                #dagSchedule(_, brs, _) -> mark_region_list(acc, m, brs, fid, pfl),
+                #theta(body) -> mark_region_meta(acc, m, body, fid, bitOr(fl, 4)),
+                #lambda(body, _, _) -> mark_region_meta(acc, m, body, fid, bitAnd(bitOr(fl, 2), 3)),
+                #elseHandle(body, arms, def_arm) -> {
+                    a0 = mark_region_meta(acc, m, body, fid, fl);
+                    al = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> empty_a };
+                    a1 = loop ai {
+                        initial .a = a0;
+                        while ai < al.len;
+                        a' = mark_region_meta(a, m, al[ai].handler, fid, fl);
+                    }.a;
+                    match def_arm { #none -> a1, #some(dr) -> mark_region_meta(a1, m, dr, fid, fl) }
+                },
+                _ -> acc,
+            },
+        };
+    }.acc
+};
+
+/// Builds module-wide [RegionMeta] across all functions in [m].
+local build_region_meta(m: ZirModule) -> RegionMeta = loop fi {
+    initial .acc = RegionMeta(region_func: fill_ints(m.regions.len, -1), flags: fill_ints(m.regions.len, 0));
+    while fi < m.funcs.len;
+    acc' = mark_region_meta(acc, m, m.funcs[fi].body, fi, 0);
+}.acc;
+
+/// Returns escape/policy flag bits contributed by one input use of `vid` at `(kind, slot)`.
+local node_use_flags(kind: NodeKind, slot: int, ur_fl: int, same_reg: bool) -> int {
+    f0 = if !same_reg && bitAnd(ur_fl, 2) != 0 then 2 else 0;
+    f1 = if bitAnd(ur_fl, 1) != 0 || !same_reg && bitAnd(ur_fl, 4) != 0 then 16 else 0;
+    f2 = match kind {
+        #lambda(_, _, _) -> 2,
+        #apply(_) -> 8,
+        #portCall(_, _) -> 8,
+        #parFork(_, _, _, _) -> 16,
+        #parBool(_, _, _) -> 16,
+        #dagSchedule(_, _, _) -> 16,
+        #prim(op) -> if is_container_payload_slot(op, slot) then 4 else 0,
+        _ -> 0,
+    };
+    bitOr(f0, bitOr(f1, f2))
+}
+
+/// Scans all regions, nodes, and RC ops in [m] and [rc] to summarize every use of [vid].
+local summarize_uses(m: ZirModule, rc: ModuleRcPlan, meta: RegionMeta, vid: ValueId) -> UseSummary {
+    def_rid = match m.values[vid] { #outOfBounds -> -1, vd -> vd.region };
+    ra = loop rid {
+        initial .fl = 0;
+        initial .extra = 0;
+        while rid < m.regions.len;
+        reg = m.regions[rid];
+        hit = loop ri {
+            initial .h = false;
+            while ri < reg.results.len && !h;
+            h' = reg.results[ri] == vid;
+        }.h;
+        is_fn = match reg.kind { #function -> true, _ -> false };
+        rdup = match rc_plan_region(rc, rid) {
+            #none -> false,
+            #some(rp) -> ops_dup_val(rp.entry_ops, vid) || ops_dup_val(rp.exit_ops, vid),
+        };
+        fl1 = if hit && is_fn then bitOr(fl, 1) else fl;
+        fl' = if rdup then bitOr(fl1, 32) else fl1;
+        extra' = if hit && !is_fn then extra + 1 else extra;
+    };
+    empty_v: [ValueId] = [];
+    na = loop nid {
+        initial .cnt = ra.extra;
+        initial .sn: #none | #some(NodeId) = #none;
+        initial .ss = -1;
+        initial .fl = ra.fl;
+        while nid < m.nodes.len;
+        nd = m.nodes[nid];
+        ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+        dup_nd = match rc_plan_node(rc, nid) {
+            #none -> false,
+            #some(np) -> ops_dup_val(np.pre, vid) || ops_dup_val(np.post, vid),
+        };
+        ur_fl = get_int(meta.flags, nd.region, 0);
+        u = loop si {
+            initial .c = cnt;
+            initial .n = sn;
+            initial .s = ss;
+            initial .f = if dup_nd then bitOr(fl, 32) else fl;
+            while si < ins.len;
+            if ins[si] == vid {
+                if c == 0 {
+                    n' = #some(nid);
+                    s' = si;
+                };
+                c' = c + 1;
+                f' = bitOr(f, node_use_flags(nd.kind, si, ur_fl, nd.region == def_rid));
+            };
+        };
+        cnt' = u.c;
+        sn' = u.n;
+        ss' = u.s;
+        fl' = u.f;
+    };
+    UseSummary(use_count: na.cnt, single_node: na.sn, single_slot: na.ss, flags: na.fl)
+}
+
+/// Checks if a single-use node is a linear CoW mutator on slot 0, returning `(nid, out_vid, grows)`.
+local cow_chain_step(m: ZirModule, us: UseSummary) -> #none
+    | #some((NodeId, ValueId, bool)) = match us.single_node {
+    #some(nid) -> if us.single_slot != 0 { #none } else {
+        match m.nodes[nid] {
+            #outOfBounds -> #none,
+            nd -> match nd.kind {
+                #prim(op) -> if !is_linear_cow_mutator(op) { #none } else {
+                    g = match op { #arrayPush -> true, #mapSet -> true, #setInsert -> true, _ -> false };
+                    match zir_node_outputs(m, nid) {
+                        #some(outs) -> if outs.len > 0 then #some((nid, outs[0], g)) else #none,
+                        #none -> #none,
+                    }
+                },
+                _ -> #none,
+            },
+        }
+    },
+    #none -> #none,
+};
+
+/// Maps a disqualifying [UseSummary] to its primary `(ExactCard, Card1DeclineReason)`.
+local classify_disqualified(us: UseSummary) -> (ExactCard, Card1DeclineReason) = if bitAnd(us.flags, 1) != 0 {
+    (#cardDynamic, #escapesReturn)
+} else if bitAnd(us.flags, 2) != 0 { (#cardDynamic, #capturedByClosure) } else if bitAnd(us.flags, 4) != 0 {
+    (#cardDynamic, #storedInSharedContainer)
+} else if bitAnd(us.flags, 8) != 0 { (#cardDynamic, #passedToUnknownCall) } else if bitAnd(us.flags, 16)
+    != 0 { (#cardDynamic, #parallelShared) } else {
+    c: ExactCard = if us.use_count >= 2 && bitAnd(us.flags, 32) == 0 { #cardKBounded(us.use_count) } else {
+        #cardDynamic
+    };
+    (c, #multiUseBranch)
+};
+
+/// Traces a fresh allocation [root_vid] through any linear in-place CoW chain.
+local trace_linear_chain(m: ZirModule, rc: ModuleRcPlan, meta: RegionMeta, root_vid: ValueId) -> ChainResult {
+    max_steps = if m.values.len > 0 { m.values.len } else { 1 };
+    r = loop step {
+        initial .cur = root_vid;
+        initial .done = false;
+        initial .card: ExactCard = #card1Linear;
+        initial .decline: #none | #some(Card1DeclineReason) = #none;
+        initial .cows: [NodeId] = [];
+        initial .last: #none | #some(NodeId) = #none;
+        initial .grows = false;
+        while step < max_steps && !done;
+        us = summarize_uses(m, rc, meta, cur);
+        if us.flags != 0 || us.use_count > 1 {
+            (dc, dr) = classify_disqualified(us);
+            card' = dc;
+            decline' = #some(dr);
+            done' = true;
+        } else if us.use_count == 0 {
+            card' = if step == 0 { #card0 } else { #card1Linear };
+            done' = true;
+        } else {
+            match cow_chain_step(m, us) {
+                #some((cnid, next_v, g)) -> {
+                    cows*.push(cnid);
+                    last' = #some(cnid);
+                    grows' = grows || g;
+                    cur' = next_v;
+                },
+                #none -> {
+                    last' = us.single_node;
+                    done' = true;
+                },
+            };
+        };
+    };
+    if !r.done {
+        ChainResult(card: #cardDynamic, decline: #some(#multiUseBranch), cows: [], last: #none, grows: false)
+    } else { ChainResult(card: r.card, decline: r.decline, cows: r.cows, last: r.last, grows: r.grows) }
+}
+
+/// Evaluates a single fresh heap allocation [nid] producing [vid] into a [Card1SitePlan].
+local evaluate_alloc_site(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    meta: RegionMeta,
+    nid: NodeId,
+    vid: ValueId,
+    rid: RegionId,
+) -> Card1SitePlan {
+    fid = get_int(meta.region_func, rid, -1);
+    in_par = bitAnd(get_int(meta.flags, rid, 0), 1) != 0;
+    pol: #none | #some(Card1DeclineReason) = if fid >= 0 && zir_is_cryptosafe_func(m, fid) {
+        #some(#cryptoSafePolicy)
+    } else if in_par { #some(#parallelShared) } else if fid >= 0 && zir_is_memoized_func(m, fid) {
+        #some(#escapesReturn)
+    } else { #none };
+    ch = match pol {
+        #some(d) -> ChainResult(card: #cardDynamic, decline: #some(d), cows: [], last: #none, grows: false),
+        #none -> trace_linear_chain(m, rc, meta, vid),
+    };
+    elide = match ch.decline { #none -> true, #some(_) -> false };
+    Card1SitePlan(
+        value: vid,
+        alloc_node: nid,
+        func_id: fid,
+        region_id: rid,
+        card: ch.card,
+        header_bytes: if elide then 0 else S1_RC_HDR_BYTES,
+        elide_header: elide,
+        elide_rc_checks: elide,
+        elide_cow_copies: elide && ch.cows.len > 0,
+        elided_cow_nodes: if elide then ch.cows else [],
+        last_use_node: if elide then ch.last else #none,
+        reclaim_mode: if elide && !ch.grows then #stackOrBumpLocal else #directFree,
+        decline: ch.decline,
+    )
+}
+
+/// Computes the Beyond-Perceus #1 `Card == 1` header-free linear value plan for [m] and [rc].
+plan_card1_elision(m: ZirModule, rc: ModuleRcPlan) -> Card1Plan {
+    meta = build_region_meta(m);
+    empty_v: [ValueId] = [];
+    cards0 = loop vi {
+        initial .cs: [ExactCard] = [];
+        while vi < m.values.len;
+        cs*.push(if value_needs_rc(m, vi) then #cardDynamic else #card0);
+    }.cs;
+    r = loop nid {
+        initial .sites: [Card1SitePlan] = [];
+        initial .cards = cards0;
+        initial .fbs: [OptFallback] = [];
+        initial .elided = 0;
+        initial .rc_checks = 0;
+        initial .cow_paths = 0;
+        while nid < m.nodes.len;
+        nd = m.nodes[nid];
+        if match nd.kind { #prim(op) -> is_fresh_alloc_prim(op), _ -> false } {
+            outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+            if outs.len > 0 && value_needs_rc(m, outs[0]) {
+                vid = outs[0];
+                sp = evaluate_alloc_site(m, rc, meta, nid, vid, nd.region);
+                sites*.push(sp);
+                if vid >= 0 && vid < cards.len {
+                    cards' = cards.set(vid, sp.card);
+                };
+                match sp.decline {
+                    #none -> {
+                        elided' = elided + 1;
+                        rc_checks' = rc_checks + 1 + sp.elided_cow_nodes.len;
+                        cow_paths' = cow_paths + sp.elided_cow_nodes.len;
+                    },
+                    #some(dr) -> {
+                        (s0, s1) = match zir_node_span(m, nid) {
+                            #some(x) -> (x.start.raw, x.end.raw),
+                            #none -> (0, 0),
+                        };
+                        loss: FallbackLoss = match dr {
+                            #passedToUnknownCall -> #calledExternal,
+                            #cryptoSafePolicy -> #unspecialized,
+                            #notHeapAlloc -> #plainFrame,
+                            _ -> #sharedRc,
+                        };
+                        c = FallbackCause(pass: "beyond_perceus_card1", reason: card1_decline_tag(dr));
+                        fbs*.push(
+                            OptFallback(
+                                func: "f" ++ int_dec_str(sp.func_id),
+                                span_start: s0,
+                                span_end: s1,
+                                loss:,
+                                cause: c,
+                            ),
+                        );
+                    },
+                };
+            };
+        };
+    };
+    st = Card1Stats(
+        total_allocs: r.sites.len,
+        elided_allocs: r.elided,
+        declined_allocs: r.sites.len - r.elided,
+        saved_header_bytes: r.elided * S1_RC_HDR_BYTES,
+        elided_rc_checks: r.rc_checks,
+        elided_cow_paths: r.cow_paths,
+    );
+    Card1Plan(sites: r.sites, value_cards: r.cards, fallbacks: r.fbs, stats: st)
+}
+
+/// Independently verifies a single claimed elided [site] against [m], [rc], and [meta].
+local verify_single_site(m: ZirModule, rc: ModuleRcPlan, meta: RegionMeta, site: Card1SitePlan) -> #none
+    | #some(Card1VerifyError) {
+    claims = site.elide_header || site.elide_rc_checks || site.elide_cow_copies || site.header_bytes == 0;
+    empty_v: [ValueId] = [];
+    bad: #none | #some(Card1DeclineReason) = if !claims { #none } else if site.alloc_node < 0
+        || site.alloc_node >= m.nodes.len { #some(#notHeapAlloc) } else {
+        nd = m.nodes[site.alloc_node];
+        is_alloc = match nd.kind { #prim(op) -> is_fresh_alloc_prim(op), _ -> false };
+        outs = match zir_node_outputs(m, site.alloc_node) { #some(xs) -> xs, #none -> empty_v };
+        fid = get_int(meta.region_func, nd.region, -1);
+        in_par = bitAnd(get_int(meta.flags, nd.region, 0), 1) != 0;
+        if !is_alloc || outs.len == 0 || outs[0] != site.value || !value_needs_rc(m, site.value) {
+            #some(#notHeapAlloc)
+        } else if fid >= 0 && zir_is_cryptosafe_func(m, fid) { #some(#cryptoSafePolicy) } else if in_par
+            || fid >= 0 && zir_is_memoized_func(m, fid) {
+            #some(if in_par then #parallelShared else #escapesReturn)
+        } else { trace_linear_chain(m, rc, meta, site.value).decline }
+    };
+    match bad {
+        #none -> #none,
+        #some(dr) -> #some(
+            Card1VerifyError(
+                value: site.value,
+                alloc_node: site.alloc_node,
+                reason: dr,
+                detail: card1_decline_tag(dr),
+            ),
+        ),
+    }
+}
+
+/// Independent fail-closed verifier for [plan]. Rejects any claim of header-free (`header_bytes == 0`) or
+/// zero-RC elision on an escaping, shared, multi-reader, closure-captured, container-stored, unknown-call, or
+/// `@cryptosafe` value.
+verify_card1_plan(m: ZirModule, rc: ModuleRcPlan, plan: Card1Plan) -> Card1VerifyResult {
+    meta = build_region_meta(m);
+    errs = loop i {
+        initial .es: [Card1VerifyError] = [];
+        while i < plan.sites.len;
+        es' = match verify_single_site(m, rc, meta, plan.sites[i]) { #none -> es, #some(e) -> es.push(e) };
+    }.es;
+    Card1VerifyResult(ok: errs.len == 0, errors: errs)
+}
