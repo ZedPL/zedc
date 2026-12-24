@@ -56,6 +56,7 @@ PROOF_FILES=(
   verify/lean/ClosureEnvCaptureSound.lean
   verify/lean/Arm64PeepholeMaddSound.lean
   verify/lean/MonotoneFixCalmBarrierSound.lean
+  verify/lean/SparseCsrSpMvSound.lean
   verify/lean/DominatedBorrowSliceSound.lean
   verify/lean/MlKemNttRingSound.lean
   verify/lean/SelfTcoInlineSound.lean
