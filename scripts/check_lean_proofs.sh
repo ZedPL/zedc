@@ -34,10 +34,10 @@ PROOF_FILES=(
   "verify/lean/CalmBarrierSignerSound.lean"
   "verify/lean/SccpGvnSound.lean"
   "verify/lean/WithStrOptSound.lean"
-  "verify/lean/X64SchedTailcallSound.lean
-  verify/lean/IeeeSimdVectorSound.lean
-  verify/lean/SlpArrUniqSound.lean
-  verify/lean/PgoInlineArm64Sound.lean"
+  "verify/lean/X64SchedTailcallSound.lean"
+  "verify/lean/IeeeSimdVectorSound.lean"
+  "verify/lean/SlpArrUniqSound.lean"
+  "verify/lean/PgoInlineArm64Sound.lean"
 )
 
 cd "${REPO_ROOT}"
