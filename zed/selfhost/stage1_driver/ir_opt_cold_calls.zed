@@ -1,0 +1,350 @@
+//! Wave O4.5 fail-closed Low-ZIR cold-block fallback call marker (`IR_COLD_CALL = 5`) and unchecked bitwise
+//! mask/shift cleanup pass for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Marks eligible rare fallback calls inside conditional diamond cold blocks
+//! with `imm = 5` (`COLD_CALL_FLAG`) so x86-64 liveness and cold stubs can save/restore caller-saved
+//! registers inside the cold block, simplifies bit-exact unchecked (`imm == 0`) bitwise masks and zero
+//! shifts, skips `@cryptosafe` functions verbatim, and validates every transformed `IrFunc` via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_validate};
+
+/// Local flag constant matching `IR_COLD_CALL = 5` so this module compiles standalone.
+local COLD_CALL_FLAG = 5;
+
+/// Bitwise and ABI threshold constants for cold-call marking and mask cleanup.
+local CC_K = { #none -> -1, #max_gpr_args -> 6, #mask_u32 -> 4294967295, #max_u32_shift -> 31 };
+
+/// Summary counters returned by [optimize_cold_calls_fn] and [optimize_cold_calls_workspace].
+struct ColdCallsStats { calls_marked: int, bitops_simplified: int, fns_skipped_cryptosafe: int }
+
+local mk_stats(cm: int, bs: int, sk: int) -> ColdCallsStats = ColdCallsStats(
+    calls_marked: cm,
+    bitops_simplified: bs,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [ColdCallsStats] record.
+cold_calls_stats_zero() -> ColdCallsStats = mk_stats(0, 0, 0);
+
+local ext_name(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String {
+    idx = sym - fn_cnt;
+    if idx >= 0 && idx < ext_names.len then ext_names[idx] else ""
+}
+
+local is_cold_fallback_sym(nm: Utf8String) -> bool = nm == "s1_arr_get_checked"
+    || nm == "s1_arr_set_checked_rc"
+    || nm == "s1_arr_get"
+    || nm == "s1_f64_from_bits"
+    || nm == "s1_int_add_slow"
+    || nm == "s1_int_sub_slow"
+    || nm == "s1_int_mul_slow"
+    || nm == "s1_int_div_slow"
+    || nm == "s1_int_mod_slow"
+    || nm == "s1_int_neg_slow"
+    || nm == "s1_int_cmp_slow"
+    || nm == "s1_int_bitand"
+    || nm == "s1_int_bitor"
+    || nm == "s1_int_bitxor"
+    || nm == "s1_int_shl"
+    || nm == "s1_int_shr";
+
+local inc_at(arr: [int], idx: int) -> [int] = si(arr, idx, gi(arr, idx, 0) + 1);
+
+/// Computes per-block `(br_preds, non_br_preds, back_preds)` edge counts across [irf].
+local compute_block_preds(irf: IrFunc) -> ([int], [int], [int]) {
+    nb = irf.num_blocks;
+    n = irf.ops.len;
+    st = loop b {
+        initial .brp = fill_ints(nb, 0);
+        initial .nbr = fill_ints(nb, 0);
+        initial .bkp = fill_ints(nb, 0);
+        while b < nb;
+        bs = gi(irf.block_start, b, 0);
+        bl = gi(irf.block_len, b, 0);
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            ti = bs + bl - 1;
+            top = gi(irf.ops, ti, CC_K[#none]);
+            if top == IR[#jmp] {
+                tgt = gi(irf.a0, ti, CC_K[#none]);
+                if tgt >= 0 && tgt < nb {
+                    nbr' = inc_at(nbr, tgt);
+                    if b >= tgt {
+                        bkp' = inc_at(bkp, tgt);
+                    };
+                };
+            } else if top == IR[#br_if] {
+                t0 = gi(irf.a1, ti, CC_K[#none]);
+                t1 = gi(irf.a2, ti, CC_K[#none]);
+                br1 = if t0 >= 0 && t0 < nb then inc_at(brp, t0) else brp;
+                bk1 = if t0 >= 0 && t0 < nb && b >= t0 then inc_at(bkp, t0) else bkp;
+                brp' = if t1 >= 0 && t1 < nb then inc_at(br1, t1) else br1;
+                bkp' = if t1 >= 0 && t1 < nb && b >= t1 then inc_at(bk1, t1) else bk1;
+            };
+        };
+    };
+    (st.brp, st.nbr, st.bkp)
+}
+
+/// Returns `true` iff all call arguments in `call_args[start .. start + len)` are `<= 6` `TY_I64` args with
+/// zero `TY_F64` or stack-spilled arguments.
+local call_args_gpr_only_fit(irf: IrFunc, start: int, len: int) -> bool {
+    n = irf.ops.len;
+    if start < 0 || len < 0 || len > CC_K[#max_gpr_args] || start + len > irf.call_args.len { false } else {
+        loop k {
+            initial .ok = true;
+            while k < len && ok;
+            av = gi(irf.call_args, start + k, CC_K[#none]);
+            if av < 0 || av >= n || gi(irf.types, av, CC_K[#none]) != TY[#i64] {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff basic block [b] satisfies all fail-closed cold fallback block predicates.
+local is_cold_fallback_block(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    br_preds: [int],
+    non_br_preds: [int],
+    back_preds: [int],
+    b: int,
+) -> bool {
+    bs = gi(irf.block_start, b, CC_K[#none]);
+    bl = gi(irf.block_len, b, 0);
+    if b <= 0
+        || gi(back_preds, b, 0) != 0
+        || gi(br_preds, b, 0) < 1
+        || gi(non_br_preds, b, 0) != 0
+        || bs < 0
+        || bl <= 0
+        || bs + bl > irf.ops.len { false } else {
+        ti = bs + bl - 1;
+        top = gi(irf.ops, ti, CC_K[#none]);
+        term_ok = top == IR[#ret] || top == IR[#jmp] && gi(irf.a0, ti, CC_K[#none]) > b;
+        if !term_ok { false } else {
+            loop k {
+                initial .ok = true;
+                while k < bl && ok;
+                idx = bs + k;
+                op = gi(irf.ops, idx, CC_K[#none]);
+                if ir_is_call(op) {
+                    sym = gi(irf.a0, idx, CC_K[#none]);
+                    im = gi(irf.imm, idx, 0);
+                    is_inl_rc = op == IR[#call] && im >= 2 && im <= 4;
+                    is_fb = (op == IR[#call] || op == IR[#call_word])
+                        && sym >= fn_cnt
+                        && is_cold_fallback_sym(ext_name(ext_names, fn_cnt, sym));
+                    if !is_fb && !is_inl_rc {
+                        ok' = false;
+                    };
+                };
+            }.ok
+        }
+    }
+}
+
+/// Returns `true` iff instruction [i] inside a cold fallback block ending at [blk_end] can be marked with
+/// `COLD_CALL_FLAG`.
+local can_mark_cold_call(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String], blk_end: int, i: int) -> bool {
+    op = gi(irf.ops, i, CC_K[#none]);
+    if gi(irf.imm, i, 0) != 0 || gi(irf.types, i, CC_K[#none]) != TY[#i64] { false } else {
+        sym = gi(irf.a0, i, CC_K[#none]);
+        sym_ok = sym >= fn_cnt && is_cold_fallback_sym(ext_name(ext_names, fn_cnt, sym));
+        args_ok = call_args_gpr_only_fit(irf, gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        op_ok = op == IR[#call]
+            || op == IR[#call_word]
+                && i + 1 < blk_end
+                && gi(irf.ops, i + 1, CC_K[#none]) == IR[#word_hi]
+                && gi(irf.types, i + 1, CC_K[#none]) == TY[#i64]
+                && gi(irf.a0, i + 1, CC_K[#none]) == i;
+        sym_ok && args_ok && op_ok
+    }
+}
+
+/// Marks all eligible fallback calls in cold blocks of [irf] with `imm = COLD_CALL_FLAG` (`5`).
+local mark_cold_fallback_calls(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, int) {
+    nb = irf.num_blocks;
+    if nb <= 1 || irf.block_start.len != nb || irf.block_len.len != nb { (irf, 0) } else {
+        (brp, nbr, bkp) = compute_block_preds(irf);
+        res = loop b {
+            initial .imm = irf.imm;
+            initial .marked = 0;
+            while b < nb;
+            if is_cold_fallback_block(irf, fn_cnt, ext_names, brp, nbr, bkp, b) {
+                bs = gi(irf.block_start, b, 0);
+                bl = gi(irf.block_len, b, 0);
+                blk_end = bs + bl;
+                inner = loop k {
+                    initial .im = imm;
+                    initial .mc = marked;
+                    while k < bl;
+                    idx = bs + k;
+                    if can_mark_cold_call(irf, fn_cnt, ext_names, blk_end, idx) {
+                        (im', mc') = (si(im, idx, COLD_CALL_FLAG), mc + 1);
+                    };
+                };
+                (imm', marked') = (inner.im, inner.mc);
+            };
+        };
+        if res.marked == 0 then (irf, 0) else (irf with { imm = res.imm }, res.marked)
+    }
+}
+
+local is_const_i64(irf: IrFunc, v: int) -> bool = v >= 0
+    && v < irf.ops.len
+    && gi(irf.ops, v, CC_K[#none]) == IR[#const_i64];
+
+local const_i64_val(irf: IrFunc, v: int) -> int = gi(irf.imm, v, 0);
+
+local resolve_rep(rep: [int], v: int, limit: int) -> int = loop step {
+    initial .cur = v;
+    while step < limit && cur >= 0 && gi(rep, cur, CC_K[#none]) >= 0;
+    cur' = gi(rep, cur, CC_K[#none]);
+}.cur;
+
+local has_const_operand(irf: IrFunc, rep: [int], inst: int, target_val: int) -> bool {
+    n = irf.ops.len;
+    ia0 = resolve_rep(rep, gi(irf.a0, inst, CC_K[#none]), n);
+    ia1 = resolve_rep(rep, gi(irf.a1, inst, CC_K[#none]), n);
+    is_const_i64(irf, ia1) && const_i64_val(irf, ia1) == target_val
+        || is_const_i64(irf, ia0) && const_i64_val(irf, ia0) == target_val
+}
+
+/// Checks `IR_AND` identities, idempotent masks, and masked `u32` `IR_SAR` cleanup for instruction [i].
+local match_and_cleanup(irf: IrFunc, rep: [int], u0: int, u1: int) -> int {
+    n = irf.ops.len;
+    if is_const_i64(irf, u1) && const_i64_val(irf, u1) == -1 { u0 } else if is_const_i64(irf, u0)
+        && const_i64_val(irf, u0) == -1 { u1 } else {
+        (other, cv) = if is_const_i64(irf, u1) { (u0, u1) } else if is_const_i64(irf, u0) { (u1, u0) } else {
+            (CC_K[#none], CC_K[#none])
+        };
+        if other < 0 || other >= n || gi(irf.imm, other, 0) != 0 { CC_K[#none] } else {
+            mask = const_i64_val(irf, cv);
+            oop = gi(irf.ops, other, CC_K[#none]);
+            if oop == IR[#and] && has_const_operand(irf, rep, other, mask) { other } else if mask
+                == CC_K[#mask_u32]
+                && oop == IR[#sar] {
+                sar_x = resolve_rep(rep, gi(irf.a0, other, CC_K[#none]), n);
+                sar_k = resolve_rep(rep, gi(irf.a1, other, CC_K[#none]), n);
+                k_ok = is_const_i64(irf, sar_k)
+                    && const_i64_val(irf, sar_k) >= 0
+                    && const_i64_val(irf, sar_k) <= CC_K[#max_u32_shift];
+                x_ok = sar_x >= 0
+                    && sar_x < n
+                    && gi(irf.ops, sar_x, CC_K[#none]) == IR[#and]
+                    && gi(irf.imm, sar_x, 0) == 0
+                    && has_const_operand(irf, rep, sar_x, CC_K[#mask_u32]);
+                if k_ok && x_ok then other else CC_K[#none]
+            } else { CC_K[#none] }
+        }
+    }
+}
+
+/// Returns a dominating replacement vreg for unchecked bitwise/shift instruction [i], or `-1` if unchanged.
+local find_bitwise_replacement(irf: IrFunc, rep: [int], i: int) -> int {
+    n = irf.ops.len;
+    if gi(irf.imm, i, 0) != 0 || gi(irf.types, i, CC_K[#none]) != TY[#i64] { CC_K[#none] } else {
+        op = gi(irf.ops, i, CC_K[#none]);
+        u0 = resolve_rep(rep, gi(irf.a0, i, CC_K[#none]), n);
+        u1 = resolve_rep(rep, gi(irf.a1, i, CC_K[#none]), n);
+        if u0 < 0 || u0 >= n || u1 < 0 || u1 >= n { CC_K[#none] } else if op == IR[#and] {
+            match_and_cleanup(irf, rep, u0, u1)
+        } else if op == IR[#or] || op == IR[#xor] {
+            if is_const_i64(irf, u1) && const_i64_val(irf, u1) == 0 { u0 } else if is_const_i64(irf, u0)
+                && const_i64_val(irf, u0) == 0 { u1 } else { CC_K[#none] }
+        } else if op == IR[#shl] || op == IR[#sar] {
+            if is_const_i64(irf, u1) && const_i64_val(irf, u1) == 0 then u0 else CC_K[#none]
+        } else { CC_K[#none] }
+    }
+}
+
+local rewrite_vreg_array(arr: [int], rep: [int], limit: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < arr.len;
+    v = gi(arr, k, CC_K[#none]);
+    out' = out.push(if v >= 0 && v < limit then resolve_rep(rep, v, limit) else v);
+}.out;
+
+/// Simplifies redundant unchecked bitwise masks and zero shifts via SSA value substitution.
+local simplify_unchecked_bitops(irf: IrFunc) -> (IrFunc, int) {
+    n = irf.ops.len;
+    scan = loop i {
+        initial .rep = fill_ints(n, CC_K[#none]);
+        initial .cnt = 0;
+        while i < n;
+        rv = find_bitwise_replacement(irf, rep, i);
+        if rv >= 0 && rv < i && gi(irf.types, rv, CC_K[#none]) == TY[#i64] {
+            (rep', cnt') = (si(rep, i, rv), cnt + 1);
+        };
+    };
+    if scan.cnt == 0 { (irf, 0) } else {
+        sub = loop i {
+            initial .a0 = irf.a0;
+            initial .a1 = irf.a1;
+            initial .a2 = irf.a2;
+            while i < n;
+            op = gi(irf.ops, i, CC_K[#none]);
+            if ir_uses_a0(op) {
+                v0 = gi(a0, i, CC_K[#none]);
+                a0' = si(a0, i, resolve_rep(scan.rep, v0, n));
+            };
+            if ir_uses_a1(op) {
+                v1 = gi(a1, i, CC_K[#none]);
+                a1' = si(a1, i, resolve_rep(scan.rep, v1, n));
+            };
+            if ir_uses_a2(op) {
+                v2 = gi(a2, i, CC_K[#none]);
+                a2' = si(a2, i, resolve_rep(scan.rep, v2, n));
+            };
+        };
+        out_fn = irf with {
+            a0 = sub.a0,
+            a1 = sub.a1,
+            a2 = sub.a2,
+            call_args = rewrite_vreg_array(irf.call_args, scan.rep, n),
+            phi_srcs = rewrite_vreg_array(irf.phi_srcs, scan.rep, n),
+        };
+        (out_fn, scan.cnt)
+    }
+}
+
+/// Runs the fail-closed cold-block fallback call marker and unchecked bitwise cleanup pass on [irf].
+optimize_cold_calls_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, ColdCallsStats) {
+    if irf.cryptosafe { (irf, mk_stats(0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, cold_calls_stats_zero())
+    } else {
+        (f1, n_marked) = mark_cold_fallback_calls(irf, fn_cnt, ext_names);
+        (f2, n_bitops) = simplify_unchecked_bitops(f1);
+        stats = mk_stats(n_marked, n_bitops, 0);
+        if n_marked == 0 && n_bitops == 0 { (irf, stats) } else {
+            if ir_validate(f2) is [int] then (f2, stats) else (irf, cold_calls_stats_zero())
+        }
+    }
+}
+
+/// Runs [optimize_cold_calls_fn] across every `IrFunc` in [fns], aggregating [ColdCallsStats].
+optimize_cold_calls_workspace(fns: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    ColdCallsStats,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = cold_calls_stats_zero();
+        while i < fns.len;
+        (opt_fn, st) = optimize_cold_calls_fn(fns[i], fn_cnt, ext_names);
+        out' = out.push(opt_fn);
+        tot' = mk_stats(
+            tot.calls_marked + st.calls_marked,
+            tot.bitops_simplified + st.bitops_simplified,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
