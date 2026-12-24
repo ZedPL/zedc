@@ -1,0 +1,497 @@
+//! Post-regalloc macro-fusion-preserving x86-64 basic-block instruction scheduler for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Operates on decoded `X64Inst` slices within single basic blocks (bounded by
+//! labels, branch targets, calls, branches, `ret`, `ud2`, frame/stack ops, and relocations). Builds an exact
+//! RAW/WAR/WAW register, `RFLAGS`, and conservative memory dependency DAG (disjoint only for fixed-frame
+//! `[rbp + off]` slots), list-schedules to hide load-to-use latency, preserves x86-64 macro-fusion pairs
+//! (`cmp`/`test`/`add`/`sub`/`and` + `jcc`), and skips `@cryptosafe` code verbatim.
+
+import bytes_util.{EXT_OP, append_ints, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_zero};
+import lower.{UnitImage};
+import mop_checks.{DecodedStream, decode_with_pcs};
+import x64_enc_consts.{WIDTH};
+
+/// Scheduler window cap, latencies, slot widths, descriptor flag bits, and sentinel constants.
+local SCHED_K = {
+    #max_win -> 64,
+    #lat_alu -> 1,
+    #lat_movq -> 2,
+    #lat_mul -> 3,
+    #lat_load -> 4,
+    #lat_div -> 12,
+    #sz_qword -> 8,
+    #sz_xmm -> 16,
+    #xmm_shift -> 16,
+    #none -> -1,
+    #inf -> 1000000,
+    #f_fl_r -> 1,
+    #f_fl_w -> 2,
+    #f_mem_r -> 4,
+    #f_mem_w -> 8,
+    #f_rbp_s -> 16,
+    #f_load -> 32,
+    #f_bar -> 64,
+};
+
+/// Summary counters for post-regalloc x86-64 basic-block instruction scheduling.
+///
+/// ## Fields
+/// - [blocks_scheduled]: Number of schedulable basic-block windows processed.
+/// - [insts_reordered]: Number of instructions whose slot index changed after scheduling.
+/// - [loads_hoisted]: Number of memory loads moved earlier relative to original program order.
+/// - [fusion_pairs_preserved]: Number of x86-64 macro-fusion pairs kept glued before `jcc`.
+/// - [skipped_cryptosafe]: Number of blocks or units skipped verbatim because `cryptosafe` was `true`.
+struct SchedStats {
+    blocks_scheduled: int,
+    insts_reordered: int,
+    loads_hoisted: int,
+    fusion_pairs_preserved: int,
+    skipped_cryptosafe: int,
+}
+
+/// Constructs a [SchedStats] record from five integer counters.
+local mk_stats(b: int, r: int, l: int, f: int, s: int) -> SchedStats = SchedStats(
+    blocks_scheduled: b,
+    insts_reordered: r,
+    loads_hoisted: l,
+    fusion_pairs_preserved: f,
+    skipped_cryptosafe: s,
+);
+
+/// Returns a zero-initialized [SchedStats] record.
+sched_stats_zero() -> SchedStats = mk_stats(0, 0, 0, 0, 0);
+
+/// Adds two [SchedStats] counters component-wise.
+local stats_add(a: SchedStats, b: SchedStats) -> SchedStats = mk_stats(
+    a.blocks_scheduled + b.blocks_scheduled,
+    a.insts_reordered + b.insts_reordered,
+    a.loads_hoisted + b.loads_hoisted,
+    a.fusion_pairs_preserved + b.fusion_pairs_preserved,
+    a.skipped_cryptosafe + b.skipped_cryptosafe,
+);
+
+/// Compact descriptor for one `X64Inst` (`rm`/`wm`: bits `0..15` = GPR, `16..31` = XMM).
+local struct InstDesc { rm: int, wm: int, fl: int, off: int, sz: int, lat: int }
+
+local rbit(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local xbit(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r + SCHED_K[#xmm_shift]) else 0;
+
+local has_fl(fl: int, bit: int) -> bool = bitAnd(fl, bit) != 0;
+
+/// Returns `SCHED_K[#f_bar]` if write mask [wm] touches `rbp` or `rsp`, else `0`.
+local fp_bar(wm: int) -> int = if bitAnd(wm, bitOr(rbit(REG[#rbp]), rbit(REG[#rsp])))
+    != 0 then SCHED_K[#f_bar] else 0;
+
+/// Builds a non-memory [InstDesc] (auto-marking writes to `rbp`/`rsp` as barriers).
+local mk_reg(rm: int, wm: int, fl: int, lat: int) -> InstDesc = InstDesc(
+    rm:,
+    wm:,
+    fl: bitOr(fl, fp_bar(wm)),
+    off: 0,
+    sz: 0,
+    lat:,
+);
+
+/// Builds a memory load/store [InstDesc] with optional fixed-frame `[rbp + off]` slot metadata.
+local mk_mem(rm: int, wm: int, is_ld: bool, rbp_s: bool, off: int, sz: int, lat: int) -> InstDesc {
+    f0 = if is_ld then bitOr(SCHED_K[#f_mem_r], SCHED_K[#f_load]) else SCHED_K[#f_mem_w];
+    InstDesc(
+        rm:,
+        wm:,
+        fl: bitOr(if rbp_s then bitOr(f0, SCHED_K[#f_rbp_s]) else f0, fp_bar(wm)),
+        off:,
+        sz:,
+        lat:,
+    )
+}
+
+/// Safe indexed read from `X64Inst` array with `nop` sentinel on `#outOfBounds`.
+local inst_at(xs: [X64Inst], idx: int) -> X64Inst = xs[idx]
+    else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+/// Safe indexed read from `InstDesc` array with barrier sentinel on `#outOfBounds`.
+local desc_at(xs: [InstDesc], idx: int) -> InstDesc = xs[idx]
+    else #outOfBounds -> @sentinel mk_reg(0, 0, SCHED_K[#f_bar], SCHED_K[#lat_alu]);
+
+/// Classifies GPR ALU, move, shift, bit-count, and BMI1/BMI2 instructions (`X64Inst -> InstDesc`).
+local desc_gpr(i: X64Inst) -> InstDesc {
+    op = i.op;
+    db = rbit(i.dst);
+    sb = rbit(i.src);
+    s2b = rbit(i.src2);
+    alu = SCHED_K[#lat_alu];
+    fw = SCHED_K[#f_fl_w];
+    fr = SCHED_K[#f_fl_r];
+    if op == OP[#xor_rr] || op == EXT_OP[#xor32_rr] {
+        mk_reg(if i.dst == i.src then 0 else bitOr(db, sb), db, fw, alu)
+    } else if op == OP[#imul_rr] { mk_reg(bitOr(db, sb), db, fw, SCHED_K[#lat_mul]) } else if op
+        >= OP[#add_rr]
+        && op <= OP[#or_rr] { mk_reg(bitOr(db, sb), db, fw, alu) } else if op == OP[#cmp_rr]
+        || op == OP[#test_rr] { mk_reg(bitOr(db, sb), 0, fw, alu) } else if op == OP[#mov_rr]
+        || op == OP[#movzx_r64_r8] { mk_reg(sb, db, 0, alu) } else if op == OP[#cmp_ri] {
+        mk_reg(db, 0, fw, alu)
+    } else if op >= OP[#add_ri] && op <= OP[#neg_r] { mk_reg(db, db, fw, alu) } else if op == OP[#cqo] {
+        mk_reg(rbit(REG[#rax]), rbit(REG[#rdx]), 0, alu)
+    } else if op >= OP[#shl_cl] && op <= OP[#shr_cl] {
+        mk_reg(bitOr(db, rbit(REG[#rcx])), db, fw, alu)
+    } else if op >= OP[#shl_ri] && op <= OP[#shr_ri] {
+        mk_reg(db, db, if i.imm != 0 then fw else 0, alu)
+    } else if op >= OP[#movabs] && op <= OP[#mov_eax_imm32] { mk_reg(0, db, 0, alu) } else if op
+        == OP[#setcc] { mk_reg(db, db, fr, alu) } else if op == OP[#cmovcc] {
+        mk_reg(bitOr(db, sb), db, fr, alu)
+    } else if op == OP[#lea_mem] { mk_reg(sb, db, 0, alu) } else if op == EXT_OP[#lea_sib] {
+        mk_reg(bitOr(sb, s2b), db, 0, alu)
+    } else if op >= OP[#popcnt] && op <= OP[#tzcnt] { mk_reg(sb, db, fw, SCHED_K[#lat_mul]) } else if op
+        == EXT_OP[#bmi_andn]
+        || op == EXT_OP[#bmi_bzhi] { mk_reg(bitOr(sb, s2b), db, fw, alu) } else if op >= EXT_OP[#bmi_blsi]
+        && op <= EXT_OP[#bmi_blsmsk] { mk_reg(sb, db, fw, alu) } else if op == EXT_OP[#bmi_rorx] {
+        mk_reg(sb, db, 0, alu)
+    } else { desc_mem_fp(i) }
+}
+
+/// Classifies memory, scalar FP, SIMD, and barrier/control instructions (`X64Inst -> InstDesc`).
+local desc_mem_fp(i: X64Inst) -> InstDesc {
+    op = i.op;
+    db = rbit(i.dst);
+    sb = rbit(i.src);
+    xd = xbit(i.dst);
+    xs = xbit(i.src);
+    xs2 = xbit(i.src2);
+    qsz = SCHED_K[#sz_qword];
+    ld = SCHED_K[#lat_load];
+    alu = SCHED_K[#lat_alu];
+    if op == OP[#load_mem] { mk_mem(sb, db, true, i.src == REG[#rbp], i.disp, qsz, ld) } else if op
+        == OP[#load_sib] { mk_mem(bitOr(sb, rbit(i.src2)), db, true, false, 0, qsz, ld) } else if op
+        == OP[#store_mem] { mk_mem(bitOr(db, sb), 0, false, i.dst == REG[#rbp], i.disp, qsz, alu) } else if op
+        == OP[#store_zero_mem] { mk_mem(db, 0, false, i.dst == REG[#rbp], i.disp, qsz, alu) } else if op
+        == OP[#movsd_load] { mk_mem(sb, xd, true, i.src == REG[#rbp], i.disp, qsz, ld) } else if op
+        == OP[#movsd_store] {
+        mk_mem(bitOr(db, xs), 0, false, i.dst == REG[#rbp], i.disp, qsz, alu)
+    } else if op == EXT_OP[#movaps_load] {
+        mk_mem(sb, xd, true, i.src == REG[#rbp], i.disp, SCHED_K[#sz_xmm], ld)
+    } else if op == EXT_OP[#movaps_store] {
+        mk_mem(bitOr(db, xs), 0, false, i.dst == REG[#rbp], i.disp, SCHED_K[#sz_xmm], alu)
+    } else if op == OP[#movsd_rr] { mk_reg(bitOr(xd, xs), xd, 0, alu) } else if op == OP[#xorpd] {
+        mk_reg(if i.dst == i.src then 0 else bitOr(xd, xs), xd, 0, alu)
+    } else if op == OP[#addsd] || op == OP[#subsd] || op == OP[#pclmulqdq] || op == OP[#pshufb] {
+        mk_reg(bitOr(xd, xs), xd, 0, SCHED_K[#lat_mul])
+    } else if op == OP[#mulsd] { mk_reg(bitOr(xd, xs), xd, 0, ld) } else if op == OP[#divsd]
+        || op == OP[#sqrtsd] { mk_reg(bitOr(xd, xs), xd, 0, SCHED_K[#lat_div]) } else if op == OP[#ucomisd] {
+        mk_reg(bitOr(xd, xs), 0, SCHED_K[#f_fl_w], SCHED_K[#lat_movq])
+    } else if op == OP[#cvtsi2sd] { mk_reg(bitOr(sb, xd), xd, 0, ld) } else if op == OP[#cvttsd2si] {
+        mk_reg(xs, db, 0, ld)
+    } else if op == OP[#movq_xmm_gpr] { mk_reg(sb, xd, 0, SCHED_K[#lat_movq]) } else if op
+        == OP[#movq_gpr_xmm] { mk_reg(xs, db, 0, SCHED_K[#lat_movq]) } else if op == OP[#vxorpd]
+        || op == OP[#vgf2p8affineqb]
+        || op == OP[#vpermb] {
+        mk_reg(if i.cc != 0 then bitOr(xd, bitOr(xs, xs2)) else bitOr(xs, xs2), xd, 0, SCHED_K[#lat_mul])
+    } else if op == OP[#vfmadd213sd] || op == OP[#vpdpbusd_zmm] {
+        mk_reg(bitOr(xd, bitOr(xs, xs2)), xd, 0, ld)
+    } else { mk_reg(0, 0, SCHED_K[#f_bar], SCHED_K[#lat_alu]) }
+}
+
+/// Returns `true` iff [i] is an x86-64 macro-fusible flag producer for an immediately following `jcc_rel32`.
+local is_macro_fusible(i: X64Inst) -> bool {
+    op = i.op;
+    op == OP[#cmp_rr]
+        || op == OP[#cmp_ri]
+        || op == OP[#test_rr]
+        || (op == OP[#add_rr]
+            || op == OP[#add_ri]
+            || op == OP[#sub_rr]
+            || op == OP[#sub_ri]
+            || op == OP[#and_rr]
+            || op == OP[#and_ri])
+            && i.dst != REG[#rbp]
+            && i.dst != REG[#rsp]
+}
+
+/// Conservative memory aliasing: `false` only when neither writes or both are disjoint `[rbp + off]` slots.
+local mem_aliases(a: InstDesc, b: InstDesc) -> bool {
+    mw = SCHED_K[#f_mem_w];
+    mr = SCHED_K[#f_mem_r];
+    if !(has_fl(a.fl, mw) || has_fl(b.fl, mw)) { false } else if !(has_fl(a.fl, mr) || has_fl(a.fl, mw))
+        || !(has_fl(b.fl, mr) || has_fl(b.fl, mw)) { false } else if has_fl(a.fl, SCHED_K[#f_rbp_s])
+        && has_fl(b.fl, SCHED_K[#f_rbp_s]) { !(a.off + a.sz <= b.off || b.off + b.sz <= a.off) } else { true }
+}
+
+/// Returns the DAG edge latency (`0` = independent, `>= 1` = dependent) from earlier [u] to later [v].
+local dep_latency(u: InstDesc, v: InstDesc) -> int {
+    fr = SCHED_K[#f_fl_r];
+    fw = SCHED_K[#f_fl_w];
+    raw = bitAnd(u.wm, v.rm) != 0 || has_fl(u.fl, fw) && has_fl(v.fl, fr);
+    war_waw = bitAnd(u.rm, v.wm) != 0
+        || bitAnd(u.wm, v.wm) != 0
+        || has_fl(u.fl, fr) && has_fl(v.fl, fw)
+        || has_fl(u.fl, fw) && has_fl(v.fl, fw);
+    mem = mem_aliases(u, v);
+    if raw || mem && has_fl(u.fl, SCHED_K[#f_mem_w]) && has_fl(v.fl, SCHED_K[#f_mem_r]) {
+        u.lat
+    } else if war_waw || mem { SCHED_K[#lat_alu] } else { 0 }
+}
+
+/// Builds flat `n * n` dependency latency matrix and `in_deg` array for window [descs].
+local build_dag(descs: [InstDesc]) -> ([int], [int]) {
+    n = descs.len;
+    st = loop u {
+        initial .edges = fill_ints(n * n, 0);
+        initial .indeg = fill_ints(n, 0);
+        while u < n;
+        du = descs[u];
+        inner = loop v {
+            initial .e = edges;
+            initial .d = indeg;
+            while v < n;
+            if v > u {
+                lat = dep_latency(du, descs[v]);
+                if lat > 0 {
+                    e' = si(e, u * n + v, lat);
+                    d' = si(d, v, gi(d, v, 0) + 1);
+                };
+            };
+        };
+        edges' = inner.e;
+        indeg' = inner.d;
+    };
+    (st.edges, st.indeg)
+}
+
+/// Computes bottom-up critical-path height `crit[u]` for every node in window [descs].
+local compute_crit(descs: [InstDesc], edges: [int]) -> [int] {
+    n = descs.len;
+    loop k {
+        initial .crit = fill_ints(n, 0);
+        while k < n;
+        u = n - 1 - k;
+        best = loop v {
+            initial .m = 0;
+            while v < n;
+            lat = gi(edges, u * n + v, 0);
+            if lat > 0 {
+                cand = lat + gi(crit, v, 0);
+                m' = if cand > m then cand else m;
+            };
+        }.m;
+        crit' = si(crit, u, desc_at(descs, u).lat + best);
+    }.crit
+}
+
+/// Picks the best ready node for cycle [cyc] (min stall -> loads first -> max critical path -> orig order).
+local pick_ready(
+    descs: [InstDesc],
+    done: [int],
+    indeg: [int],
+    ready_at: [int],
+    crit: [int],
+    cyc: int,
+) -> int {
+    n = descs.len;
+    loop u {
+        initial .best = SCHED_K[#none];
+        initial .b_stall = SCHED_K[#inf];
+        initial .b_load = false;
+        initial .b_crit = -1;
+        while u < n;
+        if gi(done, u, 1) == 0 && gi(indeg, u, 1) == 0 {
+            stall = if gi(ready_at, u, 0) > cyc then gi(ready_at, u, 0) - cyc else 0;
+            ld = has_fl(descs[u].fl, SCHED_K[#f_load]);
+            cr = gi(crit, u, 0);
+            if best < 0
+                || stall < b_stall
+                || stall == b_stall && ld && !b_load
+                || stall == b_stall && ld == b_load && cr > b_crit {
+                best' = u;
+                b_stall' = stall;
+                b_load' = ld;
+                b_crit' = cr;
+            };
+        };
+    }.best
+}
+
+/// List-schedules one barrier-free window [insts[lo..hi]], returning `(perm, reordered, hoisted)`.
+local schedule_window(insts: [X64Inst], lo: int, hi: int) -> ([int], int, int) {
+    n = hi - lo;
+    descs = for k in 0..<n { desc_gpr(inst_at(insts, lo + k)) };
+    (edges, indeg0) = build_dag(descs);
+    crit = compute_crit(descs, edges);
+    st = loop step {
+        initial .perm: [int] = [];
+        initial .done = fill_ints(n, 0);
+        initial .indeg = indeg0;
+        initial .ready_at = fill_ints(n, 0);
+        initial .reord = 0;
+        initial .hoist = 0;
+        while step < n;
+        u = pick_ready(descs, done, indeg, ready_at, crit, step);
+        perm*.push(lo + u);
+        done' = si(done, u, 1);
+        reord' = if u != step then reord + 1 else reord;
+        hoist' = if has_fl(desc_at(descs, u).fl, SCHED_K[#f_load]) && step < u then hoist + 1 else hoist;
+        upd = loop v {
+            initial .d = indeg;
+            initial .r = ready_at;
+            while v < n;
+            lat = gi(edges, u * n + v, 0);
+            if lat > 0 {
+                d' = si(d, v, gi(d, v, 0) - 1);
+                cand = step + lat;
+                r' = if cand > gi(r, v, 0) then si(r, v, cand) else r;
+            };
+        };
+        indeg' = upd.d;
+        ready_at' = upd.r;
+    };
+    (st.perm, st.reord, st.hoist)
+}
+
+/// Schedules barrier-free span `[lo, hi)` in bounded windows of `SCHED_K[#max_win]`.
+local schedule_span(insts: [X64Inst], lo: int, hi: int, order: [int], st0: SchedStats) -> (
+    [int],
+    SchedStats,
+) {
+    if hi - lo <= 1 { (if hi - lo == 1 then order.push(lo) else order, st0) } else {
+        res = loop {
+            initial pos = lo;
+            initial .ord = order;
+            initial .st = st0;
+            while pos < hi;
+            lim = pos + SCHED_K[#max_win];
+            end = if lim < hi then lim else hi;
+            if end - pos <= 1 {
+                ord*.push(pos);
+            } else {
+                (perm, reord, hoist) = schedule_window(insts, pos, end);
+                ord' = append_ints(ord, perm);
+                st' = stats_add(st, mk_stats(1, reord, hoist, 0, 0));
+            };
+            pos' = end;
+        };
+        (res.ord, res.st)
+    }
+}
+
+/// Computes the scheduled index permutation and [SchedStats] for [insts], respecting [is_leader] and
+/// [is_pinned] barriers while gluing x86-64 macro-fusion pairs before `jcc_rel32`.
+local schedule_inst_indices(insts: [X64Inst], is_leader: [int], is_pinned: [int]) -> ([int], SchedStats) {
+    n = insts.len;
+    st = loop k {
+        initial .seg = 0;
+        initial .ord: [int] = [];
+        initial .stats = sched_stats_zero();
+        while k < n;
+        ins = insts[k];
+        leader = k > seg && gi(is_leader, k, 0) != 0;
+        pinned = has_fl(desc_gpr(ins).fl, SCHED_K[#f_bar]) || gi(is_pinned, k, 0) != 0;
+        (ord0, stats0, seg0) = if leader {
+            (o1, s1) = schedule_span(insts, seg, k, ord, stats);
+            (o1, s1, k)
+        } else { (ord, stats, seg) };
+        if pinned {
+            fused = ins.op == OP[#jcc_rel32]
+                && k > seg0
+                && gi(is_pinned, k - 1, 0) == 0
+                && is_macro_fusible(inst_at(insts, k - 1));
+            (o2, s2) = schedule_span(insts, seg0, if fused then k - 1 else k, ord0, stats0);
+            ord' = if fused then o2.push(k - 1).push(k) else o2.push(k);
+            stats' = if fused then stats_add(s2, mk_stats(0, 0, 0, 1, 0)) else s2;
+            seg' = k + 1;
+        } else if leader {
+            ord' = ord0;
+            stats' = stats0;
+            seg' = seg0;
+        };
+    };
+    schedule_span(insts, st.seg, n, st.ord, st.stats)
+}
+
+/// Schedules decoded `X64Inst` slice [insts] within single basic blocks to hide load-to-use latency while
+/// preserving RAW/WAR/WAW register, flag, conservative memory, barrier, and macro-fusion invariants. Skips
+/// `@cryptosafe` blocks verbatim when [cryptosafe] is `true`.
+schedule_x64_block(insts: [X64Inst], cryptosafe: bool) -> ([X64Inst], SchedStats) {
+    if cryptosafe { (insts, mk_stats(0, 0, 0, 0, 1)) } else if insts.len <= 1 {
+        (insts, sched_stats_zero())
+    } else {
+        zeros = fill_ints(insts.len, 0);
+        (ord, stats) = schedule_inst_indices(insts, zeros, zeros);
+        (for k in 0..<ord.len { inst_at(insts, gi(ord, k, k)) }, stats)
+    }
+}
+
+/// Identifies intra-function branch-target leaders and relocated instruction barriers in [ds].
+local find_unit_barriers(ds: DecodedStream, reloc_offs: [int]) -> (bool, [int], [int]) {
+    n = ds.insts.len;
+    pc2i = loop k {
+        initial .m: Map(int, int) = Map();
+        while k < n;
+        m*.set(gi(ds.pcs, k, 0), k);
+    }.m;
+    rel_st = loop r {
+        initial .pin = fill_ints(n, 0);
+        initial .rset: Map(int, int) = Map();
+        initial .ok = true;
+        while r < reloc_offs.len && ok;
+        ro = gi(reloc_offs, r, SCHED_K[#none]);
+        rset*.set(ro, 1);
+        idx = loop k {
+            initial .f = SCHED_K[#none];
+            while k < n && f < 0;
+            f' = if ro >= gi(ds.pcs, k, 0) && ro < gi(ds.next_pcs, k, 0) then k else f;
+        }.f;
+        ok' = idx >= 0;
+        pin' = if idx >= 0 then si(pin, idx, 1) else pin;
+    };
+    br_st = loop k {
+        initial .ldr = fill_ints(n, 0);
+        initial .ok = rel_st.ok;
+        while k < n && ok;
+        ins = ds.insts[k];
+        npc = gi(ds.next_pcs, k, 0);
+        if (ins.op == OP[#jmp_rel32] || ins.op == OP[#jcc_rel32])
+            && !rel_st.rset.contains(npc - WIDTH[#imm32_bytes]) {
+            tidx = pc2i.get(npc + ins.disp) else #notFound -> @sentinel SCHED_K[#none];
+            ok' = tidx >= 0;
+            ldr' = if tidx >= 0 then si(ldr, tidx, 1) else ldr;
+        };
+    };
+    (br_st.ok, br_st.ldr, rel_st.pin)
+}
+
+/// Schedules every basic block in a compiled [UnitImage] while preserving block byte lengths, branch
+/// displacements, relocation offsets, macro-fusion pairs, and `mop_verify` invariants (fail-closed on
+/// `@cryptosafe`, empty code, decode error, or malformed metadata).
+schedule_unit_blocks(unit: UnitImage) -> (UnitImage, SchedStats) {
+    if unit.cryptosafe { (unit, mk_stats(0, 0, 0, 0, 1)) } else if unit.code.len == 0 {
+        (unit, sched_stats_zero())
+    } else {
+        match decode_with_pcs(unit.code) {
+            #decodeError -> (unit, sched_stats_zero()),
+            ds -> {
+                (ok, ldr, pin) = find_unit_barriers(ds, unit.reloc_offs);
+                if !ok { (unit, sched_stats_zero()) } else {
+                    (ord, stats) = schedule_inst_indices(ds.insts, ldr, pin);
+                    if stats.insts_reordered == 0 { (unit, stats) } else {
+                        new_code = loop k {
+                            initial .buf: [int] = [];
+                            while k < ord.len;
+                            orig = gi(ord, k, k);
+                            pc = gi(ds.pcs, orig, 0);
+                            npc = gi(ds.next_pcs, orig, 0);
+                            buf' = loop j {
+                                initial .b = buf;
+                                while pc + j < npc;
+                                b*.push(gi(unit.code, pc + j, 0));
+                            }.b;
+                        }.buf;
+                        if new_code.len == unit.code.len { (unit with { code = new_code }, stats) } else {
+                            (unit, sched_stats_zero())
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
