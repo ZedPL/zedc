@@ -92,6 +92,9 @@ static void **g_drop_stk = NULL;
 static size_t g_drop_stk_cap = 0u;
 static int64_t *g_const_cache = NULL;
 static size_t g_const_cache_cap = 0u;
+static int64_t *g_const_immortal = NULL;
+static size_t g_const_immortal_len = 0u;
+static size_t g_const_immortal_cap = 0u;
 
 /* Beyond-Perceus size-class slab freelists (bypassed under ZED_RT_STRICT=1; drained in s1_rc_atexit). */
 #define S1_NODE_SLAB_CLASSES 33u /* payload word counts 1..32 (8..256 bytes) */
@@ -475,13 +478,29 @@ static void s1_rc_atexit(void) {
     g_bi_free = NULL;
     g_bi_free_len = 0u;
     g_bi_free_cap = 0u;
-    while (g_nf_streams_len > 0u) {
-        int64_t p = g_nf_streams[--g_nf_streams_len];
-        if (p != 0) s1_rc_drop(p);
+    if (g_nf_streams != NULL) {
+        while (g_nf_streams_len > 0u) {
+            int64_t p = g_nf_streams[--g_nf_streams_len];
+            if (p != 0) s1_rc_drop(p);
+        }
+        free(g_nf_streams);
+        g_nf_streams = NULL;
+        g_nf_streams_cap = 0u;
     }
-    free(g_nf_streams);
-    g_nf_streams = NULL;
-    g_nf_streams_cap = 0u;
+    if (g_const_immortal != NULL) {
+        for (size_t i = 0u; i < g_const_immortal_len; ++i) {
+            int64_t v = g_const_immortal[i];
+            if (v != 0) {
+                g_const_immortal[i] = 0;
+                s1_hdr((void *)(uintptr_t)v)->rc = 1u;
+                s1_rc_drop(v);
+            }
+        }
+        free(g_const_immortal);
+        g_const_immortal = NULL;
+        g_const_immortal_len = 0u;
+        g_const_immortal_cap = 0u;
+    }
     free(g_zset_tab);
     g_zset_tab = NULL;
     g_zset_cap = 0u;
@@ -630,18 +649,136 @@ static inline __attribute__((always_inline)) void s1_rc_free_node(void *p) {
     s1_rc_free_node_slow(p);
 }
 
+static inline __attribute__((always_inline)) void s1_rc_free_node_cls_nostrict(
+    void *p,
+    S1RcHdr *h,
+    uint32_t cls
+) {
+    g_s1_live_objects -= 1;
+    if (__builtin_expect(
+            cls != 0u && cls < S1_NODE_SLAB_CLASSES
+            && g_s1_node_slab_cnt[cls] < S1_NODE_SLAB_CAP,
+            1)) {
+        *(void **)h = g_s1_node_slab[cls];
+        g_s1_node_slab[cls] = (void *)h;
+        g_s1_node_slab_cnt[cls] += 1u;
+        return;
+    }
+    s1_rc_free_node_slow(p);
+}
+
+static inline __attribute__((always_inline)) int s1_try_free_leaf_nostrict(void *cp, S1RcHdr *ch) {
+    uint64_t cm = ch->meta;
+    uint32_t ck = (uint32_t)(cm & 7u);
+    uint32_t ca = (uint32_t)((cm >> 3) & 0xFFFu);
+    if (ck == S1_KIND_ARR && g_nf_streams_len == 0u) {
+        const uint32_t acls = (uint32_t)(sizeof(S1Arr) / 8u);
+        if ((ca & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+            if (__builtin_expect(g_s1_node_slab_cnt[acls] >= S1_NODE_SLAB_CAP, 0)) return 0;
+            S1Arr *ar = (S1Arr *)cp;
+            int64_t *data = ar->u.f.data;
+            if (data != NULL) {
+                int bi = s1_buf_slab_idx(ar->u.f.cap);
+                uint32_t lim = bi >= 6 ? S1_BUF_SLAB_BIG_CAP : S1_BUF_SLAB_CAP;
+                if (__builtin_expect(bi < 0 || g_s1_buf_slab_cnt[bi] >= lim, 0)) return 0;
+                *(void **)data = g_s1_buf_slab[bi];
+                g_s1_buf_slab[bi] = (void *)data;
+                g_s1_buf_slab_cnt[bi] += 1u;
+                ar->u.f.data = NULL;
+                ar->u.f.cap = 0;
+            }
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[acls];
+            g_s1_node_slab[acls] = (void *)ch;
+            g_s1_node_slab_cnt[acls] += 1u;
+            return 1;
+        }
+        if ((ca & (S1_ARR_AUX_FLAT | 1u)) == 0u && ((const S1Arr *)cp)->len <= 2) {
+            if (__builtin_expect(g_s1_node_slab_cnt[acls] >= S1_NODE_SLAB_CAP, 0)) return 0;
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[acls];
+            g_s1_node_slab[acls] = (void *)ch;
+            g_s1_node_slab_cnt[acls] += 1u;
+            return 1;
+        }
+        return 0;
+    }
+    if (ck == S1_KIND_STR && ca == 0u) {
+        uint32_t scls = (uint32_t)(cm >> 16);
+        if (scls >= 1u && scls < S1_NODE_SLAB_CLASSES && g_s1_node_slab_cnt[scls] < S1_NODE_SLAB_CAP) {
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[scls];
+            g_s1_node_slab[scls] = (void *)ch;
+            g_s1_node_slab_cnt[scls] += 1u;
+            return 1;
+        }
+        return 0;
+    }
+    if (ck == S1_KIND_BOX && (cm >> 16) == 0u) {
+        if (ca >= 1u && ca < S1_NODE_SLAB_CLASSES && g_s1_node_slab_cnt[ca] < S1_NODE_SLAB_CAP) {
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[ca];
+            g_s1_node_slab[ca] = (void *)ch;
+            g_s1_node_slab_cnt[ca] += 1u;
+            return 1;
+        }
+        return 0;
+    }
+    if (ck == S1_KIND_PAIR && ca == S1_PAIR_NONE) {
+        if (g_s1_node_slab_cnt[2u] < S1_NODE_SLAB_CAP) {
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[2u];
+            g_s1_node_slab[2u] = (void *)ch;
+            g_s1_node_slab_cnt[2u] += 1u;
+            return 1;
+        }
+        return 0;
+    }
+    if (ck == S1_KIND_ARR_LEAF && (ca & 1u) == 0u) {
+        const uint32_t lcls = (uint32_t)(sizeof(S1ArrNode) / 8u);
+        if (g_s1_node_slab_cnt[lcls] < S1_NODE_SLAB_CAP) {
+            g_s1_live_objects -= 1;
+            *(void **)ch = g_s1_node_slab[lcls];
+            g_s1_node_slab[lcls] = (void *)ch;
+            g_s1_node_slab_cnt[lcls] += 1u;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 int64_t s1_rc_live_objects(void) { return g_s1_live_objects; }
+
+static inline int s1_const_is_immortal_leaf(const S1RcHdr *h) {
+    if (h->rc == S1_RC_IMMORTAL) return 0;
+    uint32_t k = s1_hdr_kind(h);
+    uint32_t a = s1_hdr_aux(h);
+    if (k == S1_KIND_ARR) return (a & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT;
+    if (k == S1_KIND_STR) return a == 0u;
+    if (k == S1_KIND_BOX) return (h->meta >> 16) == 0u;
+    if (k == S1_KIND_PAIR) return a == S1_PAIR_NONE;
+    return 0;
+}
 
 /* Lazy once-per-process memoization cache for non-scalar top-level constant getters (`__const_*`). */
 int64_t s1_const_cache_get(int64_t slot) {
-    if (slot < 0 || (size_t)slot >= g_const_cache_cap) return 0;
+    if (__builtin_expect((uint64_t)slot >= (uint64_t)g_const_cache_cap, 0)) return 0;
     int64_t v = g_const_cache[(size_t)slot];
-    if (v != 0) s1_rc_dup(v);
+    if (__builtin_expect(v != 0, 1)) {
+        if (__builtin_expect(g_s1_rt_strict == 0, 1)) {
+            S1RcHdr *h = s1_hdr((void *)(uintptr_t)v);
+            if (__builtin_expect(h->rc != S1_RC_IMMORTAL, 0)) h->rc += 1u;
+        } else {
+            s1_rc_dup(v);
+        }
+    }
     return v;
 }
 
 int64_t s1_const_cache_put(int64_t slot, int64_t val) {
     if (val == 0 || slot < 0) return val;
+    if (g_s1_rt_strict < 0) s1_rt_strict_init_slow();
     if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
     size_t s = (size_t)slot;
     if (s >= g_const_cache_cap) {
@@ -657,6 +794,20 @@ int64_t s1_const_cache_put(int64_t slot, int64_t val) {
         g_const_cache_cap = ncap;
     }
     if (g_const_cache[s] == 0) {
+        if (g_s1_rt_strict == 0 && g_s1_bigint_active == 0 && s1_is_heap_ptr(val)
+            && s1_const_is_immortal_leaf(s1_chdr((const void *)(uintptr_t)val))) {
+            if (g_const_immortal_len == g_const_immortal_cap) {
+                size_t icap = g_const_immortal_cap == 0u ? 64u : g_const_immortal_cap * 2u;
+                int64_t *ni = (int64_t *)realloc(g_const_immortal, icap * sizeof(int64_t));
+                if (ni != NULL) { g_const_immortal = ni; g_const_immortal_cap = icap; }
+            }
+            if (g_const_immortal_len < g_const_immortal_cap) {
+                s1_hdr((void *)(uintptr_t)val)->rc = S1_RC_IMMORTAL;
+                g_const_immortal[g_const_immortal_len++] = val;
+                g_const_cache[s] = val;
+                return val;
+            }
+        }
         s1_rc_dup(val);
         g_const_cache[s] = val;
         if (val > 4096) {
@@ -734,6 +885,17 @@ static inline void s1_drop_push_child(
         return;
     }
     if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
+        if (ck == S1_KIND_ARR && g_nf_streams_len == 0u && (ca & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+            S1Arr *ar = (S1Arr *)cp;
+            int64_t *data = ar->u.f.data;
+            if (data != NULL) {
+                s1_flat_buf_free(data, ar->u.f.cap);
+                ar->u.f.data = NULL;
+                ar->u.f.cap = 0;
+            }
+            s1_rc_free_node_cls(cp, (uint32_t)(sizeof(S1Arr) / 8u));
+            return;
+        }
         if (ck == S1_KIND_BOX && (cm >> 16) == 0u) {
             s1_rc_free_node_cls(cp, ca);
             return;
@@ -899,25 +1061,18 @@ static void __attribute__((noinline)) s1_rc_drop_iter(void *root_p) {
     }
 }
 
-/* Leaf-first & single-chain Perceus drop dispatcher: 100% frameless (zero non-tail calls, zero 512B
- * worklist frame) for strings, bytes, scalar & RC-bearing boxes/pairs, flat/inline non-RC arrays, and
- * non-RC trie leaves when g_s1_rt_strict == 0 && g_s1_bigint_active == 0. Strictly O(1) C stack. */
-static void s1_rc_drop_slow(void *root_p) {
-    if (__builtin_expect(g_s1_rt_strict != 0 || g_s1_bigint_active != 0, 0)) {
-        s1_rc_drop_iter(root_p);
-        return;
-    }
-restart:;
+static void s1_rc_drop_zero_fast(void *root_p);
+
+/* Multi-field box, RC-bearing flat array, and RC pair fast drop (g_s1_rt_strict == 0 && g_s1_bigint_active == 0).
+ * Frees dying leaf children (including flat non-RC S1Arr, strings, scalar boxes, non-RC pairs/leaves) inline
+ * without entering s1_rc_drop_iter, and uses O(1) C stack via tail-looping on a single non-leaf child. */
+static void __attribute__((noinline)) s1_rc_drop_zero_multi(void *root_p) {
     S1RcHdr *h0 = s1_hdr(root_p);
     uint64_t meta0 = h0->meta;
     uint32_t k0 = (uint32_t)(meta0 & 7u);
     uint32_t a0 = (uint32_t)((meta0 >> 3) & 0xFFFu);
     if (__builtin_expect(k0 == S1_KIND_BOX, 1)) {
         uint64_t mask = meta0 >> 16;
-        if (mask == 0u) {
-            s1_rc_free_node_cls(root_p, a0);
-            return;
-        }
         const int64_t *ws = (const int64_t *)root_p;
         void *dead = NULL;
         uint32_t dead_k = 0u;
@@ -929,7 +1084,8 @@ restart:;
             void *cp = (void *)(uintptr_t)c;
             S1RcHdr *ch = s1_hdr(cp);
             if (__builtin_expect(ch->rc == S1_RC_IMMORTAL, 0)) continue;
-            if (__builtin_expect(--ch->rc == 0u, 0)) {
+            if (--ch->rc == 0u) {
+                if (s1_try_free_leaf_nostrict(cp, ch)) continue;
                 if (dead == NULL) {
                     dead = cp;
                     dead_k = k;
@@ -944,7 +1100,7 @@ restart:;
             }
         }
         if (__builtin_expect(dead == NULL, 1)) {
-            s1_rc_free_node_cls(root_p, a0);
+            s1_rc_free_node_cls_nostrict(root_p, h0, a0);
             return;
         }
         if (__builtin_expect(
@@ -954,23 +1110,91 @@ restart:;
             *(void **)h0 = g_s1_node_slab[a0];
             g_s1_node_slab[a0] = (void *)h0;
             g_s1_node_slab_cnt[a0] += 1u;
-            root_p = dead;
-            goto restart;
+            s1_rc_drop_zero_fast(dead);
+            return;
         }
         s1_hdr(dead)->rc = 1u;
         h0->meta = s1_meta_pack(S1_KIND_BOX, a0, 1ULL << dead_k);
         s1_rc_drop_iter(root_p);
         return;
     }
-    if (k0 == S1_KIND_STR && (a0 == 0u || a0 == S1_AUX_ISET)) {
-        s1_rc_free_node_cls(root_p, a0 == 0u ? (uint32_t)(meta0 >> 16) : 0u);
-        return;
-    }
-    if (k0 == S1_KIND_PAIR) {
-        if (a0 == S1_PAIR_NONE) {
-            s1_rc_free_node_cls(root_p, 2u);
+    if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u) {
+        S1Arr *ar = (S1Arr *)root_p;
+        if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == (S1_ARR_AUX_FLAT | 1u)) {
+            int64_t *data = ar->u.f.data;
+            if (data != NULL) {
+                int64_t len = ar->len;
+                void *dead = NULL;
+                int64_t dead_i = -1;
+                for (int64_t i = 0; i < len; ++i) {
+                    int64_t c = data[i];
+                    if (c == 0) continue;
+                    void *cp = (void *)(uintptr_t)c;
+                    S1RcHdr *ch = s1_hdr(cp);
+                    if (__builtin_expect(ch->rc == S1_RC_IMMORTAL, 0)) continue;
+                    if (--ch->rc == 0u) {
+                        if (s1_try_free_leaf_nostrict(cp, ch)) continue;
+                        if (dead == NULL) {
+                            dead = cp;
+                            dead_i = i;
+                        } else {
+                            for (int64_t j = 0; j < i; ++j) data[j] = 0;
+                            data[dead_i] = (int64_t)(uintptr_t)dead;
+                            s1_hdr(dead)->rc = 1u;
+                            ch->rc = 1u;
+                            s1_rc_drop_iter(root_p);
+                            return;
+                        }
+                    }
+                }
+                int bi = s1_buf_slab_idx(ar->u.f.cap);
+                uint32_t lim = bi >= 6 ? S1_BUF_SLAB_BIG_CAP : S1_BUF_SLAB_CAP;
+                if (dead == NULL) {
+                    if (__builtin_expect(bi >= 0 && g_s1_buf_slab_cnt[bi] < lim, 1)) {
+                        *(void **)data = g_s1_buf_slab[bi];
+                        g_s1_buf_slab[bi] = (void *)data;
+                        g_s1_buf_slab_cnt[bi] += 1u;
+                        ar->u.f.data = NULL;
+                        ar->u.f.cap = 0;
+                        s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
+                        return;
+                    }
+                    ar->len = 0;
+                    s1_rc_drop_iter(root_p);
+                    return;
+                }
+                const uint32_t acls = (uint32_t)(sizeof(S1Arr) / 8u);
+                if (__builtin_expect(
+                        bi >= 0 && g_s1_buf_slab_cnt[bi] < lim
+                        && g_s1_node_slab_cnt[acls] < S1_NODE_SLAB_CAP,
+                        1)) {
+                    *(void **)data = g_s1_buf_slab[bi];
+                    g_s1_buf_slab[bi] = (void *)data;
+                    g_s1_buf_slab_cnt[bi] += 1u;
+                    ar->u.f.data = NULL;
+                    ar->u.f.cap = 0;
+                    g_s1_live_objects -= 1;
+                    *(void **)h0 = g_s1_node_slab[acls];
+                    g_s1_node_slab[acls] = (void *)h0;
+                    g_s1_node_slab_cnt[acls] += 1u;
+                    s1_rc_drop_zero_fast(dead);
+                    return;
+                }
+                for (int64_t j = 0; j < len; ++j) data[j] = 0;
+                data[dead_i] = (int64_t)(uintptr_t)dead;
+                s1_hdr(dead)->rc = 1u;
+                s1_rc_drop_iter(root_p);
+                return;
+            }
+            s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
             return;
         }
+        if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == 0u && ar->len <= 2) {
+            s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
+            return;
+        }
+    }
+    if (k0 == S1_KIND_PAIR) {
         const int64_t *ws = (const int64_t *)root_p;
         int w0_rc = (a0 == S1_PAIR_W0_RC || a0 == S1_PAIR_BOTH_RC);
         int w1_rc = s1_pair_w1_is_rc(h0, ws);
@@ -978,12 +1202,14 @@ restart:;
         if (w0_rc && ws[0] != 0) {
             void *cp = (void *)(uintptr_t)ws[0];
             S1RcHdr *ch = s1_hdr(cp);
-            if (ch->rc != S1_RC_IMMORTAL && --ch->rc == 0u) dead = cp;
+            if (ch->rc != S1_RC_IMMORTAL && --ch->rc == 0u && !s1_try_free_leaf_nostrict(cp, ch)) {
+                dead = cp;
+            }
         }
         if (w1_rc && ws[1] != 0) {
             void *cp = (void *)(uintptr_t)ws[1];
             S1RcHdr *ch = s1_hdr(cp);
-            if (ch->rc != S1_RC_IMMORTAL && --ch->rc == 0u) {
+            if (ch->rc != S1_RC_IMMORTAL && --ch->rc == 0u && !s1_try_free_leaf_nostrict(cp, ch)) {
                 if (dead == NULL) {
                     dead = cp;
                 } else {
@@ -995,7 +1221,7 @@ restart:;
             }
         }
         if (__builtin_expect(dead == NULL, 1)) {
-            s1_rc_free_node_cls(root_p, 2u);
+            s1_rc_free_node_cls_nostrict(root_p, h0, 2u);
             return;
         }
         if (__builtin_expect(g_s1_node_slab_cnt[2u] < S1_NODE_SLAB_CAP, 1)) {
@@ -1003,45 +1229,94 @@ restart:;
             *(void **)h0 = g_s1_node_slab[2u];
             g_s1_node_slab[2u] = (void *)h0;
             g_s1_node_slab_cnt[2u] += 1u;
-            root_p = dead;
-            goto restart;
+            s1_rc_drop_zero_fast(dead);
+            return;
         }
         s1_hdr(dead)->rc = 1u;
         h0->meta = s1_meta_pack(S1_KIND_PAIR, (ws[0] == (int64_t)(uintptr_t)dead) ? S1_PAIR_W0_RC : S1_PAIR_W1_RC, 0u);
         s1_rc_drop_iter(root_p);
         return;
     }
-    if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u) {
-        S1Arr *ar = (S1Arr *)root_p;
-        if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
-            int64_t *data = ar->u.f.data;
-            if (data != NULL) {
-                int bi = s1_buf_slab_idx(ar->u.f.cap);
-                uint32_t lim = bi >= 6 ? S1_BUF_SLAB_BIG_CAP : S1_BUF_SLAB_CAP;
-                if (__builtin_expect(bi >= 0 && g_s1_buf_slab_cnt[bi] < lim, 1)) {
-                    *(void **)data = g_s1_buf_slab[bi];
-                    g_s1_buf_slab[bi] = (void *)data;
-                    g_s1_buf_slab_cnt[bi] += 1u;
-                    ar->u.f.data = NULL;
-                    ar->u.f.cap = 0;
-                } else {
+    if (k0 == S1_KIND_ARR_LEAF && (a0 & 1u) == 0u) {
+        s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1ArrNode) / 8u));
+        return;
+    }
+    s1_rc_drop_iter(root_p);
+}
+
+/* Frameless leaf-first & single-RC-box Perceus drop dispatcher (g_s1_rt_strict == 0 && g_s1_bigint_active == 0).
+ * Strictly zero non-tail calls, zero callee-saved spills, and O(1) C stack on hot paths (1-RC-field boxes,
+ * scalar boxes, flat non-RC arrays, strings, and non-RC pairs). */
+static void __attribute__((noinline)) s1_rc_drop_zero_fast(void *root_p) {
+restart:;
+    S1RcHdr *h0 = s1_hdr(root_p);
+    uint64_t meta0 = h0->meta;
+    uint32_t k0 = (uint32_t)(meta0 & 7u);
+    uint32_t a0 = (uint32_t)((meta0 >> 3) & 0xFFFu);
+    if (__builtin_expect(k0 == S1_KIND_BOX, 1)) {
+        uint64_t mask = meta0 >> 16;
+        if (__builtin_expect(mask == 1u, 1)) {
+            int64_t c = ((const int64_t *)root_p)[0];
+            if (__builtin_expect(c != 0, 1)) {
+                void *cp = (void *)(uintptr_t)c;
+                S1RcHdr *ch = s1_hdr(cp);
+                if (__builtin_expect(ch->rc != S1_RC_IMMORTAL && --ch->rc == 0u, 0)) {
+                    if (__builtin_expect(
+                            a0 >= 1u && a0 < S1_NODE_SLAB_CLASSES
+                            && g_s1_node_slab_cnt[a0] < S1_NODE_SLAB_CAP,
+                            1)) {
+                        g_s1_live_objects -= 1;
+                        *(void **)h0 = g_s1_node_slab[a0];
+                        g_s1_node_slab[a0] = (void *)h0;
+                        g_s1_node_slab_cnt[a0] += 1u;
+                        root_p = cp;
+                        goto restart;
+                    }
+                    ch->rc = 1u;
                     s1_rc_drop_iter(root_p);
                     return;
                 }
             }
-            s1_rc_free_node_cls(root_p, (uint32_t)(sizeof(S1Arr) / 8u));
+            s1_rc_free_node_cls_nostrict(root_p, h0, a0);
             return;
         }
-        if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == 0u && ar->len <= 2) {
-            s1_rc_free_node_cls(root_p, (uint32_t)(sizeof(S1Arr) / 8u));
+        if (mask == 0u) {
+            s1_rc_free_node_cls_nostrict(root_p, h0, a0);
             return;
         }
-    }
-    if (k0 == S1_KIND_ARR_LEAF && (a0 & 1u) == 0u) {
-        s1_rc_free_node_cls(root_p, (uint32_t)(sizeof(S1ArrNode) / 8u));
+        s1_rc_drop_zero_multi(root_p);
         return;
     }
-    s1_rc_drop_iter(root_p);
+    if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u
+        && (a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+        S1Arr *ar = (S1Arr *)root_p;
+        int64_t *data = ar->u.f.data;
+        if (data != NULL) {
+            int bi = s1_buf_slab_idx(ar->u.f.cap);
+            uint32_t lim = bi >= 6 ? S1_BUF_SLAB_BIG_CAP : S1_BUF_SLAB_CAP;
+            if (__builtin_expect(bi >= 0 && g_s1_buf_slab_cnt[bi] < lim, 1)) {
+                *(void **)data = g_s1_buf_slab[bi];
+                g_s1_buf_slab[bi] = (void *)data;
+                g_s1_buf_slab_cnt[bi] += 1u;
+                ar->u.f.data = NULL;
+                ar->u.f.cap = 0;
+            } else {
+                s1_rc_drop_iter(root_p);
+                return;
+            }
+        }
+        s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1Arr) / 8u));
+        return;
+    }
+    if (k0 == S1_KIND_STR && (a0 == 0u || a0 == S1_AUX_ISET)) {
+        s1_rc_free_node_cls_nostrict(root_p, h0, a0 == 0u ? (uint32_t)(meta0 >> 16) : 0u);
+        return;
+    }
+    if (k0 == S1_KIND_PAIR && a0 == S1_PAIR_NONE) {
+        s1_rc_free_node_cls_nostrict(root_p, h0, 2u);
+        return;
+    }
+    s1_rc_drop_zero_multi(root_p);
 }
 
 static void __attribute__((noinline)) s1_rc_drop_slow_mode(int64_t p_i64) {
@@ -1050,7 +1325,10 @@ static void __attribute__((noinline)) s1_rc_drop_slow_mode(int64_t p_i64) {
     void *p = (void *)(uintptr_t)p_i64;
     S1RcHdr *h = s1_hdr(p);
     if (h->rc == S1_RC_IMMORTAL) return;
-    if (--h->rc == 0u) s1_rc_drop_slow(p);
+    if (--h->rc == 0u) {
+        if (g_s1_rt_strict == 0 && g_s1_bigint_active == 0) s1_rc_drop_zero_fast(p);
+        else s1_rc_drop_iter(p);
+    }
 }
 
 void s1_rc_drop(int64_t p_i64) {
@@ -1059,7 +1337,10 @@ void s1_rc_drop(int64_t p_i64) {
     void *p = (void *)(uintptr_t)p_i64;
     S1RcHdr *h = s1_hdr(p);
     if (__builtin_expect(h->rc == S1_RC_IMMORTAL, 0)) return;
-    if (--h->rc == 0u) s1_rc_drop_slow(p);
+    if (--h->rc == 0u) {
+        if (__builtin_expect(g_s1_bigint_active == 0, 1)) s1_rc_drop_zero_fast(p);
+        else s1_rc_drop_iter(p);
+    }
 }
 
 static inline int s1_tagged_is_rc(int64_t tag, int64_t mode_enc) {
@@ -1118,16 +1399,25 @@ int64_t s1_box_alloc(int64_t nwords, int64_t ptr_mask48) {
             g_s1_node_slab[cls] = *(void **)h;
             g_s1_node_slab_cnt[cls] -= 1u;
             h->rc = 1u;
-            h->meta = s1_meta_pack(S1_KIND_BOX, cls, (uint64_t)ptr_mask48);
+            h->meta = (uint64_t)S1_KIND_BOX | ((uint64_t)cls << 3) | ((uint64_t)ptr_mask48 << 16);
             g_s1_live_objects += 1;
             int64_t *p = (int64_t *)(h + 1);
-            if (__builtin_expect(cls <= 4u, 1)) {
+            if (__builtin_expect(cls == 2u, 1)) {
                 p[0] = 0;
-                if (cls >= 2u) p[1] = 0;
-                if (cls >= 3u) p[2] = 0;
-                if (cls == 4u) p[3] = 0;
+                p[1] = 0;
+            } else if (cls == 3u) {
+                p[0] = 0;
+                p[1] = 0;
+                p[2] = 0;
+            } else if (cls == 1u) {
+                p[0] = 0;
+            } else if (cls == 4u) {
+                p[0] = 0;
+                p[1] = 0;
+                p[2] = 0;
+                p[3] = 0;
             } else {
-                for (uint32_t i = 0u; i < cls; ++i) p[i] = 0;
+                memset(p, 0, (size_t)cls * 8u);
             }
             return (int64_t)(uintptr_t)p;
         }
@@ -1446,15 +1736,28 @@ int64_t s1_str_cmp(int64_t a_ptr, int64_t b_ptr) {
 }
 
 S1Word s1_str_byte_at(int64_t s_ptr, int64_t idx, int64_t oob_tag) {
+    if (__builtin_expect(s_ptr != 0 && g_s1_rt_strict == 0, 1)) {
+        const S1Str *s = (const S1Str *)(uintptr_t)s_ptr;
+        if (__builtin_expect((uint64_t)idx < (uint64_t)s->len, 1)) {
+            S1Word w = {0, (int64_t)s->bytes[idx]};
+            return w;
+        }
+        S1Word w = {oob_tag, 0};
+        return w;
+    }
     const S1Str *s = s1_as_str(s_ptr);
-    if (idx < 0 || idx >= s->len) { S1Word w = {oob_tag, 0}; return w; }
+    if ((uint64_t)idx >= (uint64_t)s->len) { S1Word w = {oob_tag, 0}; return w; }
     S1Word w = {0, (int64_t)s->bytes[idx]};
     return w;
 }
 
 int64_t s1_str_byte_at_unchecked(int64_t s_ptr, int64_t idx) {
+    if (__builtin_expect(s_ptr != 0 && g_s1_rt_strict == 0, 1)) {
+        const S1Str *s = (const S1Str *)(uintptr_t)s_ptr;
+        return __builtin_expect((uint64_t)idx < (uint64_t)s->len, 1) ? (int64_t)s->bytes[idx] : 0;
+    }
     const S1Str *s = s1_as_str(s_ptr);
-    if (idx < 0 || idx >= s->len) return 0;
+    if ((uint64_t)idx >= (uint64_t)s->len) return 0;
     return (int64_t)s->bytes[idx];
 }
 
@@ -1467,9 +1770,25 @@ static inline int64_t s1_utf8_char_width(uint8_t b0) {
 
 int64_t s1_str_char_len(int64_t s_ptr) {
     const S1Str *s = s1_as_str(s_ptr);
+    const uint8_t *p = s->bytes;
+    int64_t n = s->len;
+    int64_t i = 0;
     int64_t cnt = 0;
-    for (int64_t i = 0; i < s->len; ++i) {
-        if ((s->bytes[i] & 0xC0u) != 0x80u) cnt += 1;
+    while (i + 8 <= n) {
+        uint64_t w = 0u;
+        memcpy(&w, p + i, 8u);
+        if ((w & 0x8080808080808080ULL) == 0ULL) {
+            cnt += 8;
+            i += 8;
+            continue;
+        }
+        for (int64_t k = 0; k < 8; ++k) {
+            if ((p[i + k] & 0xC0u) != 0x80u) cnt += 1;
+        }
+        i += 8;
+    }
+    for (; i < n; ++i) {
+        if ((p[i] & 0xC0u) != 0x80u) cnt += 1;
     }
     return cnt;
 }
@@ -1571,7 +1890,9 @@ static uint64_t s1_int_to_u64_bits(int64_t v);
 int64_t s1_f64_to_bits(double x) { return s1_canon_f64_bits(x); }
 
 double s1_f64_from_bits(int64_t bits) {
-    uint64_t u = s1_int_to_u64_bits(bits);
+    uint64_t u = __builtin_expect(g_s1_bigint_active == 0 && g_s1_rt_strict == 0, 1)
+        ? (uint64_t)bits
+        : s1_int_to_u64_bits(bits);
     double x = 0.0;
     memcpy(&x, &u, sizeof(x));
     return x;
@@ -1580,6 +1901,14 @@ double s1_f64_from_bits(int64_t bits) {
 static int s1_valid_utf8(const uint8_t *p, int64_t n) {
     int64_t i = 0;
     while (i < n) {
+        if (i + 8 <= n) {
+            uint64_t w = 0u;
+            memcpy(&w, p + i, 8u);
+            if ((w & 0x8080808080808080ULL) == 0ULL) {
+                i += 8;
+                continue;
+            }
+        }
         uint8_t b0 = p[i];
         if (b0 < 0x80u) { i += 1; }
         else if (b0 >= 0xC2u && b0 <= 0xDFu) {
@@ -1638,15 +1967,17 @@ static const struct { S1RcHdr hdr; S1Arr arr; } g_empty_arr_obj = {
 static inline __attribute__((always_inline)) int s1_arr_is_flat(const S1Arr *a) {
     return __builtin_expect((s1_chdr(a)->meta & S1_ARR_META_FLAT) != 0u, 1);
 }
-static inline int64_t s1_arr_next_cap(int64_t min_cap) {
-    int64_t cap = 4;
-    while (cap < min_cap) {
-        if (cap > INT64_MAX / 2) return min_cap;
-        cap *= 2;
-    }
-    return cap;
+static inline __attribute__((always_inline)) int64_t s1_arr_next_cap(int64_t min_cap) {
+    if (min_cap <= 4) return 4;
+    if ((uint64_t)min_cap > (1ULL << 62)) return min_cap;
+    return (int64_t)(1ULL << (64 - __builtin_clzll((uint64_t)(min_cap - 1))));
 }
-static S1Arr *s1_arr_alloc_flat(int64_t len, int64_t cap, uint32_t elem_rc, uint32_t extra_aux) {
+static S1Arr * __attribute__((noinline)) s1_arr_alloc_flat_slow(
+    int64_t len,
+    int64_t cap,
+    uint32_t elem_rc,
+    uint32_t extra_aux
+) {
     if (cap < len) cap = len;
     int64_t *data = cap > 0 ? s1_flat_buf_alloc(cap) : NULL;
     uint32_t aux = S1_ARR_AUX_FLAT | (elem_rc & 1u) | (extra_aux & S1_ARR_AUX_SHARED_COW);
@@ -1656,6 +1987,35 @@ static S1Arr *s1_arr_alloc_flat(int64_t len, int64_t cap, uint32_t elem_rc, uint
     a->u.f.cap = cap;
     a->u.f.data = data;
     return a;
+}
+static inline __attribute__((always_inline)) S1Arr *s1_arr_alloc_flat(
+    int64_t len,
+    int64_t cap,
+    uint32_t elem_rc,
+    uint32_t extra_aux
+) {
+    if (__builtin_expect(g_s1_rt_strict == 0 && cap >= len && cap > 0, 1)) {
+        const uint32_t acls = (uint32_t)(sizeof(S1Arr) / 8u);
+        int bi = s1_buf_slab_idx(cap);
+        if (__builtin_expect(bi >= 0 && g_s1_buf_slab[bi] != NULL && g_s1_node_slab[acls] != NULL, 1)) {
+            int64_t *data = (int64_t *)g_s1_buf_slab[bi];
+            g_s1_buf_slab[bi] = *(void **)data;
+            g_s1_buf_slab_cnt[bi] -= 1u;
+            S1RcHdr *h = (S1RcHdr *)g_s1_node_slab[acls];
+            g_s1_node_slab[acls] = *(void **)h;
+            g_s1_node_slab_cnt[acls] -= 1u;
+            uint32_t aux = S1_ARR_AUX_FLAT | (elem_rc & 1u) | (extra_aux & S1_ARR_AUX_SHARED_COW);
+            h->rc = 1u;
+            h->meta = (uint64_t)S1_KIND_ARR | ((uint64_t)aux << 3);
+            g_s1_live_objects += 1;
+            S1Arr *a = (S1Arr *)(h + 1);
+            a->len = len;
+            a->u.f.cap = cap;
+            a->u.f.data = data;
+            return a;
+        }
+    }
+    return s1_arr_alloc_flat_slow(len, cap, elem_rc, extra_aux);
 }
 #define g_empty_arr_ptr (&g_empty_arr_obj.arr)
 
@@ -1949,8 +2309,11 @@ static int64_t __attribute__((noinline)) s1_arr_push_rc_slow(int64_t a_ptr, int6
             if (new_cap <= len) new_cap = len + 1;
             if ((uint64_t)new_cap > SIZE_MAX / sizeof(int64_t)) abort();
             int64_t *nd = NULL;
-            if (!s1_rt_strict_on() && s1_buf_slab_idx(new_cap) >= 0 && g_s1_buf_slab[s1_buf_slab_idx(new_cap)] != NULL) {
-                nd = s1_flat_buf_alloc(new_cap);
+            int nbi = (g_s1_rt_strict == 0) ? s1_buf_slab_idx(new_cap) : -1;
+            if (__builtin_expect(nbi >= 0 && g_s1_buf_slab[nbi] != NULL, 1)) {
+                nd = (int64_t *)g_s1_buf_slab[nbi];
+                g_s1_buf_slab[nbi] = *(void **)nd;
+                g_s1_buf_slab_cnt[nbi] -= 1u;
                 if (len > 0 && a->u.f.data != NULL) memcpy(nd, a->u.f.data, (size_t)len * sizeof(int64_t));
                 s1_flat_buf_free(a->u.f.data, old_cap);
             } else {
@@ -1974,18 +2337,23 @@ static int64_t __attribute__((noinline)) s1_arr_push_rc_slow(int64_t a_ptr, int6
         } else {
             int64_t new_cap = s1_arr_next_cap(len + 1);
             uint32_t extra = (len > 512) ? S1_ARR_AUX_SHARED_COW : 0u;
-            if (len > 512 && s1_hdr(a)->rc != S1_RC_IMMORTAL) {
-                s1_hdr(a)->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
+            S1RcHdr *ah = s1_hdr(a);
+            if (len > 512 && ah->rc != S1_RC_IMMORTAL) {
+                ah->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
             }
             S1Arr *na = s1_arr_alloc_flat(len + 1, new_cap, elem_rc, extra);
             memcpy(na->u.f.data, a->u.f.data, (size_t)len * sizeof(int64_t));
-            if (elem_rc) {
+            if (__builtin_expect(elem_rc != 0u, 0)) {
                 for (int64_t i = 0; i < len; ++i) s1_rc_dup(na->u.f.data[i]);
-            } else if (g_s1_bigint_active != 0) {
+            } else if (__builtin_expect(g_s1_bigint_active != 0, 0)) {
                 for (int64_t i = 0; i < len; ++i) s1_int_dup(na->u.f.data[i]);
             }
             na->u.f.data[len] = val;
-            s1_rc_drop(a_ptr);
+            if (__builtin_expect(g_s1_rt_strict == 0, 1)) {
+                if (__builtin_expect(ah->rc != S1_RC_IMMORTAL, 1)) ah->rc -= 1u;
+            } else {
+                s1_rc_drop(a_ptr);
+            }
             return (int64_t)(uintptr_t)na;
         }
     }
@@ -2078,15 +2446,17 @@ int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
     if (__builtin_expect(a_ptr != 0 && g_s1_rt_strict == 0, 1)) {
         S1Arr *fa = (S1Arr *)(uintptr_t)a_ptr;
         S1RcHdr *fh = s1_hdr(fa);
-        uint64_t meta = fh->meta;
-        int64_t flen = fa->len;
-        if (__builtin_expect(
-                flen > 0 && fh->rc == 1u && (meta & S1_ARR_META_FLAT) != 0u && flen < fa->u.f.cap,
-                1)) {
-            if (__builtin_expect(elem_rc_i != 0 && (meta & 8u) == 0u, 0)) fh->meta = meta | 8u;
-            fa->u.f.data[flen] = val;
-            fa->len = flen + 1;
-            return a_ptr;
+        if (__builtin_expect(fh->rc == 1u, 1)) {
+            uint64_t meta = fh->meta;
+            int64_t flen = fa->len;
+            if (__builtin_expect(
+                    (meta & S1_ARR_META_FLAT) != 0u && flen > 0 && flen < fa->u.f.cap,
+                    1)) {
+                if (__builtin_expect(elem_rc_i != 0 && (meta & 8u) == 0u, 0)) fh->meta = meta | 8u;
+                fa->u.f.data[flen] = val;
+                fa->len = flen + 1;
+                return a_ptr;
+            }
         }
     }
     return s1_arr_push_rc_slow(a_ptr, val, elem_rc_i);
@@ -2208,22 +2578,27 @@ static S1Word __attribute__((noinline)) s1_arr_set_checked_rc_slow(
         } else {
             int64_t cap = a->u.f.cap >= len ? a->u.f.cap : s1_arr_next_cap(len);
             uint32_t extra = (len > 512) ? S1_ARR_AUX_SHARED_COW : 0u;
-            if (len > 512 && s1_hdr(a)->rc != S1_RC_IMMORTAL) {
-                s1_hdr(a)->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
+            S1RcHdr *ah = s1_hdr(a);
+            if (len > 512 && ah->rc != S1_RC_IMMORTAL) {
+                ah->meta |= ((uint64_t)S1_ARR_AUX_SHARED_COW << 3);
             }
             S1Arr *na = s1_arr_alloc_flat(len, cap, elem_rc, extra);
             memcpy(na->u.f.data, a->u.f.data, (size_t)len * sizeof(int64_t));
-            if (elem_rc) {
+            if (__builtin_expect(elem_rc != 0u, 0)) {
                 for (int64_t i = 0; i < len; ++i) {
                     if (i != idx) s1_rc_dup(na->u.f.data[i]);
                 }
-            } else if (g_s1_bigint_active != 0) {
+            } else if (__builtin_expect(g_s1_bigint_active != 0, 0)) {
                 for (int64_t i = 0; i < len; ++i) {
                     if (i != idx) s1_int_dup(na->u.f.data[i]);
                 }
             }
             na->u.f.data[idx] = val;
-            s1_rc_drop(a_ptr);
+            if (__builtin_expect(g_s1_rt_strict == 0, 1)) {
+                if (__builtin_expect(ah->rc != S1_RC_IMMORTAL, 1)) ah->rc -= 1u;
+            } else {
+                s1_rc_drop(a_ptr);
+            }
             S1Word w = {0, (int64_t)(uintptr_t)na};
             return w;
         }
@@ -2298,18 +2673,27 @@ S1Word s1_arr_set_checked_rc(int64_t a_ptr, int64_t idx, int64_t val, int64_t oo
     if (__builtin_expect(a_ptr != 0 && g_s1_rt_strict == 0, 1)) {
         S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
         S1RcHdr *h = s1_hdr(a);
-        uint64_t meta = h->meta;
-        if (__builtin_expect(
-                (uint64_t)idx < (uint64_t)a->len
-                && (meta & S1_ARR_META_FLAT) != 0u
-                && h->rc == 1u
-                && elem_rc_i == 0
-                && (meta & 8u) == 0u
-                && g_s1_bigint_active == 0,
-                1)) {
-            a->u.f.data[idx] = val;
-            S1Word w = {0, a_ptr};
-            return w;
+        if (__builtin_expect(h->rc == 1u, 1)) {
+            uint64_t meta = h->meta;
+            if (__builtin_expect(
+                    (meta & S1_ARR_META_FLAT) != 0u && (uint64_t)idx < (uint64_t)a->len,
+                    1)) {
+                if (__builtin_expect(
+                        elem_rc_i == 0 && (meta & 8u) == 0u && g_s1_bigint_active == 0,
+                        1)) {
+                    a->u.f.data[idx] = val;
+                    S1Word w = {0, a_ptr};
+                    return w;
+                }
+                if (elem_rc_i != 0 || (meta & 8u) != 0u) {
+                    if ((meta & 8u) == 0u) h->meta = meta | 8u;
+                    int64_t old = a->u.f.data[idx];
+                    a->u.f.data[idx] = val;
+                    s1_rc_drop(old);
+                    S1Word w = {0, a_ptr};
+                    return w;
+                }
+            }
         }
     }
     return s1_arr_set_checked_rc_slow(a_ptr, idx, val, oob_tag, elem_rc_i);
@@ -4851,18 +5235,41 @@ int64_t s1_arr_domain(int64_t ap) {
 /* --- 8. Extended Runtime: Structural Equality, Membership, Streams, Math, Codecs & Dynamic Dispatch --- */
 
 int64_t s1_arr_unbox_tagged_rc(int64_t a_ptr, int64_t out_elem_rc) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
-    int64_t out = s1_arr_empty();
-    for (int64_t i = 0; i < a->len; ++i) {
-        int64_t pw = s1_arr_at(a, i);
-        int64_t val = (pw != 0 && s1_is_heap_ptr(pw)
-                       && s1_hdr_kind(s1_chdr((const void *)(uintptr_t)pw)) == S1_KIND_PAIR)
-            ? ((const int64_t *)(uintptr_t)pw)[1]
-            : pw;
-        s1_dup_elem(val, (uint32_t)out_elem_rc);
-        out = s1_arr_push_rc(out, val, out_elem_rc);
+    if (a_ptr == 0) return s1_arr_empty();
+    const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
+    int64_t len = a->len;
+    if (len <= 0) return s1_arr_empty();
+    uint32_t in_rc = s1_arr_elem_rc(a);
+    uint32_t out_rc = out_elem_rc != 0 ? 1u : 0u;
+    if (__builtin_expect(in_rc == 0u && out_rc == 0u, 1)) {
+        s1_rc_dup(a_ptr);
+        return a_ptr;
     }
-    return out;
+    S1Arr *na = s1_arr_alloc_flat(len, s1_arr_next_cap(len), out_rc, 0u);
+    int64_t *dst = na->u.f.data;
+    if (__builtin_expect((s1_chdr(a)->meta & S1_ARR_META_FLAT) != 0u, 1)) {
+        const int64_t *src = a->u.f.data;
+        for (int64_t i = 0; i < len; ++i) {
+            int64_t pw = src[i];
+            int64_t val = (pw != 0 && s1_is_heap_ptr(pw)
+                           && s1_hdr_kind(s1_chdr((const void *)(uintptr_t)pw)) == S1_KIND_PAIR)
+                ? ((const int64_t *)(uintptr_t)pw)[1]
+                : pw;
+            s1_dup_elem(val, out_rc);
+            dst[i] = val;
+        }
+    } else {
+        for (int64_t i = 0; i < len; ++i) {
+            int64_t pw = s1_arr_at(a, i);
+            int64_t val = (pw != 0 && s1_is_heap_ptr(pw)
+                           && s1_hdr_kind(s1_chdr((const void *)(uintptr_t)pw)) == S1_KIND_PAIR)
+                ? ((const int64_t *)(uintptr_t)pw)[1]
+                : pw;
+            s1_dup_elem(val, out_rc);
+            dst[i] = val;
+        }
+    }
+    return (int64_t)(uintptr_t)na;
 }
 int64_t s1_int_to_dec(int64_t x) {
     if (s1_is_bi(x)) {
