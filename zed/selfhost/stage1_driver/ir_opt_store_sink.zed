@@ -1,0 +1,500 @@
+//! Fail-closed Low-ZIR intra-block Dead-Store Elimination (DSE) and Loop-Invariant Scalar Accumulator
+//! Store-Sinking pass for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Eliminates intra-block back-to-back stores to exact identical
+//! `(base_vreg, imm_off)` with zero intervening loads, calls, or wipes, and promotes loop-invariant
+//! non-aliasing scalar accumulator load-modify-store chains to a header `IR_BLOCK_PARAM` register while
+//! hoisting the initial load to the unique `IR_JMP` preheader and sinking the single store to the unique exit
+//! block. Skips `@cryptosafe` functions verbatim and validates every rewrite via `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+
+/// Sentinel, 8-byte scalar slot width, and per-function promotion cap constants.
+local SK = { #none -> -1, #slot_bytes -> 8, #max_promos -> 8 };
+
+/// Summary counters returned by [optimize_store_sink_fn] and [optimize_store_sink_workspace].
+struct StoreSinkStats {
+    dead_stores_elided: int,
+    loads_promoted: int,
+    stores_sunk: int,
+    loops_promoted: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_s(d: int, l: int, s: int, p: int, k: int) -> StoreSinkStats = StoreSinkStats(
+    dead_stores_elided: d,
+    loads_promoted: l,
+    stores_sunk: s,
+    loops_promoted: p,
+    fns_skipped_cryptosafe: k,
+);
+
+/// Returns a zeroed [StoreSinkStats] record.
+store_sink_stats_zero() -> StoreSinkStats = mk_s(0, 0, 0, 0, 0);
+
+local struct CfgCtx { f: IrFunc, vb: [int], dom: DomTree, s0: [int], s1: [int], top: [int] }
+
+local struct LoopCtx { hdr: int, pre: int, ex_src: int, ex_blk: int, in_l: [int] }
+
+local struct SinkPlan { lc: LoopCtx, sb: int, base: int, off: int, is_f64: bool }
+
+local struct VmapPlan { vm: [int], del: [int], ild: int, bp: int, lds: int, ex_ins: int }
+
+local is_st(op: int) -> bool = op == IR[#store_i64] || op == IR[#store_f64];
+
+local is_ld(op: int) -> bool = op == IR[#load_i64] || op == IR[#load_f64];
+
+local is_slot(f: IrFunc, i: int, b: int, o: int) -> bool = (is_ld(gi(f.ops, i, SK[#none]))
+    || is_st(gi(f.ops, i, SK[#none])))
+    && gi(f.a0, i, SK[#none]) == b
+    && gi(f.imm, i, 0) == o;
+
+local has_edge(c: CfgCtx, p: int, d: int) -> bool = gi(c.s0, p, SK[#none]) == d
+    || gi(c.s1, p, SK[#none]) == d;
+
+local push_rm(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o*.push(gi(vm, gi(src, s + k, 0), 0));
+}.o;
+
+local empty_ir(f: IrFunc) -> IrFunc = f with {
+    num_blocks = 0,
+    block_start = [],
+    block_len = [],
+    ops = [],
+    types = [],
+    a0 = [],
+    a1 = [],
+    a2 = [],
+    imm = [],
+    secret = [],
+    call_args = [],
+    phi_dsts = [],
+    phi_srcs = [],
+};
+
+local emit_op(a: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    secret = a.secret.push(sc),
+};
+
+local emit_cp(f: IrFunc, vm: [int], a: IrFunc, i: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    (ca, j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    m0 = if ir_uses_a0(op) then gi(vm, u0, u0) else u0;
+    na1 = if ca then a.call_args.len else if j then a.phi_dsts.len else if ir_uses_a1(op) then gi(
+        vm,
+        u1,
+        u1,
+    ) else u1;
+    na2 = if ca || j then u2 else if ir_uses_a2(op) then gi(vm, u2, u2) else u2;
+    a1 = emit_op(a, op, gi(f.types, i, 0), m0, na1, na2, gi(f.imm, i, 0), gi(f.secret, i, 0));
+    a1 with {
+        call_args = if ca then push_rm(a1.call_args, f.call_args, vm, u1, u2) else a1.call_args,
+        phi_dsts = if j then push_rm(a1.phi_dsts, f.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if j then push_rm(a1.phi_srcs, f.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+local push_blk(a: IrFunc, ns: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(ns),
+    block_len = a.block_len.push(a.ops.len - ns),
+};
+
+/// Runs intra-block backward Dead-Store Elimination across all basic blocks of [f].
+local run_intra_block_dse(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .el = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        sc = loop st {
+            initial .d = dead;
+            initial .ec = el;
+            initial .sb: [int] = [];
+            initial .so: [int] = [];
+            while st < bl;
+            idx = bs + bl - 1 - st;
+            op = gi(f.ops, idx, SK[#none]);
+            if is_ld(op) || ir_is_call(op) || op == IR[#wipe] {
+                (sb', so') = ([], []);
+            } else if is_st(op) {
+                (base, off) = (gi(f.a0, idx, SK[#none]), gi(f.imm, idx, 0));
+                hit = loop k {
+                    initial .h = false;
+                    while k < sb.len && !h;
+                    h' = gi(sb, k, SK[#none]) == base && gi(so, k, 0) == off;
+                }.h;
+                if hit {
+                    (d', ec') = (si(d, idx, 1), ec + 1);
+                } else {
+                    (sb', so') = (sb.push(base), so.push(off));
+                };
+            };
+        };
+        (dead', el') = (sc.d, sc.ec);
+    };
+    if res.el == 0 { (f, 0) } else {
+        vm = loop i {
+            initial .m = fill_ints(n, SK[#none]);
+            initial cur = 0;
+            while i < n;
+            (m', cur') = if gi(res.dead, i, 0) == 0 then (si(m, i, cur), cur + 1) else (m, cur);
+        }.m;
+        cand = loop b {
+            initial .acc = empty_ir(f);
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            acc' = push_blk(
+                loop k {
+                    initial .a = acc;
+                    while k < bl;
+                    a' = if gi(res.dead, bs + k, 0) == 0 then emit_cp(f, vm, a, bs + k) else a;
+                }.a,
+                ns,
+            );
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, res.el) else (f, 0)
+    }
+}
+
+local build_ctx(f: IrFunc, vb: [int], dom: DomTree) -> CfgCtx {
+    nb = f.num_blocks;
+    st = loop b {
+        initial .s0 = fill_ints(nb, SK[#none]);
+        initial .s1 = fill_ints(nb, SK[#none]);
+        initial .top = fill_ints(nb, SK[#none]);
+        while b < nb;
+        bl = gi(f.block_len, b, 0);
+        if bl > 0 {
+            ti = gi(f.block_start, b, 0) + bl - 1;
+            op = gi(f.ops, ti, SK[#none]);
+            top' = si(top, b, op);
+            s0' = if op == IR[#jmp] then si(s0, b, gi(f.a0, ti, SK[#none])) else if op == IR[#br_if] then si(
+                s0,
+                b,
+                gi(f.a1, ti, SK[#none]),
+            ) else s0;
+            s1' = if op == IR[#br_if] then si(s1, b, gi(f.a2, ti, SK[#none])) else s1;
+        };
+    };
+    CfgCtx(f:, vb:, dom:, s0: st.s0, s1: st.s1, top: st.top)
+}
+
+local collect_loop_mask(c: CfgCtx, hdr: int) -> ([int], bool) {
+    nb = c.f.num_blocks;
+    sd = loop t {
+        initial .m = si(fill_ints(nb, 0), hdr, 1);
+        initial .wl: [int] = [];
+        initial .any = false;
+        while t < nb;
+        hit = gi(c.dom.tin, t, 0) > 0 && has_edge(c, t, hdr) && ir_dom_dominates(c.dom, hdr, t);
+        any' = any || hit;
+        (m', wl') = if hit && gi(m, t, 0) == 0 then (si(m, t, 1), wl.push(t)) else (m, wl);
+    };
+    m = loop idx {
+        initial .mask = sd.m;
+        initial .wl = sd.wl;
+        while sd.any && idx < wl.len;
+        cur = gi(wl, idx, SK[#none]);
+        st = loop p {
+            initial .mm = mask;
+            initial .q = wl;
+            while p < nb;
+            add = gi(mm, p, 0) == 0 && gi(c.dom.tin, p, 0) > 0 && has_edge(c, p, cur);
+            (mm', q') = if add then (si(mm, p, 1), q.push(p)) else (mm, q);
+        };
+        (mask', wl') = (st.mm, st.q);
+    }.mask;
+    (m, sd.any)
+}
+
+/// Checks unique preheader, `IR_JMP` back-edges, zero calls/wipes, and unique single-pred exit block.
+local check_loop(c: CfgCtx, hdr: int, in_l: [int]) -> LoopCtx | #none {
+    nb = c.f.num_blocks;
+    fd = loop p {
+        initial .cnt = 0;
+        initial .pre = SK[#none];
+        while p < nb;
+        is_p = gi(in_l, p, 0) == 0 && gi(c.dom.tin, p, 0) > 0 && has_edge(c, p, hdr);
+        (cnt', pre') = if is_p then (cnt + 1, p) else (cnt, pre);
+    };
+    pre = fd.pre;
+    dirty = loop i {
+        initial .d = false;
+        while i < c.f.ops.len && !d;
+        op = gi(c.f.ops, i, SK[#none]);
+        d' = gi(in_l, gi(c.vb, i, 0), 0) == 1 && (ir_is_call(op) || op == IR[#wipe]);
+    }.d;
+    if dirty
+        || fd.cnt != 1
+        || gi(c.top, pre, SK[#none]) != IR[#jmp]
+        || gi(c.s0, pre, SK[#none]) != hdr
+        || !ir_dom_dominates(c.dom, pre, hdr) { #none } else {
+        chk = loop b {
+            initial .ok = true;
+            initial .ec = 0;
+            initial .es = SK[#none];
+            initial .eb = SK[#none];
+            while b < nb && ok;
+            if gi(in_l, b, 0) == 1 {
+                ok' = !(pre >= b
+                    || b != hdr && hdr >= b
+                    || has_edge(c, b, hdr) && gi(c.top, b, SK[#none]) != IR[#jmp]);
+                (s0, s1) = (gi(c.s0, b, SK[#none]), gi(c.s1, b, SK[#none]));
+                (e0, e1) = (s0 >= 0 && gi(in_l, s0, 0) == 0, s1 >= 0 && s1 != s0 && gi(in_l, s1, 0) == 0);
+                ec' = ec + (if e0 then 1 else 0) + (if e1 then 1 else 0);
+                (es', eb') = if e1 then (b, s1) else if e0 then (b, s0) else (es, eb);
+            };
+        };
+        bad_ex = !chk.ok
+            || chk.ec != 1
+            || chk.eb <= hdr
+            || !ir_dom_dominates(c.dom, hdr, chk.eb)
+            || loop p {
+                initial .bad = false;
+                while p < nb && !bad;
+                bad' = p != chk.es && gi(c.dom.tin, p, 0) > 0 && has_edge(c, p, chk.eb);
+            }.bad;
+        if bad_ex then #none else LoopCtx(hdr:, pre:, ex_src: chk.es, ex_blk: chk.eb, in_l:)
+    }
+}
+
+/// Validates loop-invariance, alias-freedom, and single-store-block structure for `(base, off, is_f64)`.
+local validate_cand(c: CfgCtx, lc: LoopCtx, sb: int, base: int, off: int, is_f64: bool) -> bool {
+    pre_t = gi(c.f.block_start, lc.pre, 0) + gi(c.f.block_len, lc.pre, 0) - 1;
+    def_b = gi(c.vb, base, SK[#none]);
+    base_op = gi(c.f.ops, base, SK[#none]);
+    inv = base >= 0
+        && def_b >= 0
+        && base_op != IR[#rodata_addr]
+        && base_op != IR[#rodata_f64]
+        && base_op != IR[#rodata_lut_load]
+        && gi(lc.in_l, def_b, 0) == 0
+        && ir_dom_dominates(c.dom, def_b, lc.pre)
+        && base < pre_t
+        && (sb == lc.hdr || lc.ex_src == lc.hdr);
+    mem_ok = inv
+        && loop i {
+            initial .ok = true;
+            while i < c.f.ops.len && ok;
+            (b, op) = (gi(c.vb, i, SK[#none]), gi(c.f.ops, i, SK[#none]));
+            if gi(lc.in_l, b, 0) == 1 && (is_ld(op) || is_st(op)) {
+                (ub, d) = (gi(c.f.a0, i, SK[#none]), gi(c.f.imm, i, 0) - off);
+                bad_t = d == 0 && (op == IR[#load_f64] || op == IR[#store_f64]) != is_f64;
+                bad_b = d == 0 && (is_st(op) && b != sb || is_ld(op) && b != lc.hdr && b != sb);
+                ovlp = d != 0 && d > -SK[#slot_bytes] && d < SK[#slot_bytes];
+                ok' = ub == base && !bad_t && !bad_b && !ovlp;
+            };
+        }.ok;
+    mem_ok
+        && loop t {
+            initial .ok = true;
+            while t < c.f.num_blocks && ok;
+            ok' = !(gi(lc.in_l, t, 0) == 1
+                && has_edge(c, t, lc.hdr)
+                && (!ir_dom_dominates(c.dom, sb, t) || sb > t));
+        }.ok
+}
+
+/// Finds the first promotable scalar accumulator store-sinking plan in [irf], if any.
+local find_sink_plan(irf: IrFunc) -> SinkPlan | #none = match ir_build_block_map(irf) {
+    #invalidIr -> #none,
+    vb -> match ir_build_dom_tree(irf) {
+        #invalidIr -> #none,
+        dom -> {
+            (c, nb) = (build_ctx(irf, vb, dom), irf.num_blocks);
+            loop step {
+                initial .found: SinkPlan | #none = #none;
+                while step < nb && found is #none;
+                hdr = nb - 1 - step;
+                if hdr > 0 && gi(dom.tin, hdr, 0) > 0 {
+                    (in_l, has_be) = collect_loop_mask(c, hdr);
+                    if has_be {
+                        found' = match check_loop(c, hdr, in_l) {
+                            #none -> #none,
+                            lc -> loop i {
+                                initial .p: SinkPlan | #none = #none;
+                                while i < irf.ops.len && p is #none;
+                                (sb, op) = (gi(vb, i, SK[#none]), gi(irf.ops, i, SK[#none]));
+                                if gi(in_l, sb, 0) == 1 && is_st(op) {
+                                    (base, off, is_f64) = (
+                                        gi(irf.a0, i, SK[#none]),
+                                        gi(irf.imm, i, 0),
+                                        op == IR[#store_f64],
+                                    );
+                                    if validate_cand(c, lc, sb, base, off, is_f64) {
+                                        p' = SinkPlan(lc:, sb:, base:, off:, is_f64:);
+                                    };
+                                };
+                            }.p,
+                        };
+                    };
+                };
+            }.found
+        },
+    },
+};
+
+local plan_sink_vmap(f: IrFunc, plan: SinkPlan, ex_ins: int) -> VmapPlan {
+    lc = plan.lc;
+    p1 = loop b {
+        initial .vm = fill_ints(f.ops.len, SK[#none]);
+        initial .del = fill_ints(f.ops.len, 0);
+        initial .cur = 0;
+        initial .ild = SK[#none];
+        initial .bp = SK[#none];
+        initial .lds = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (c0, bp0) = if b == lc.hdr then (cur + 1, cur) else (cur, bp);
+        inn = loop k {
+            initial .m = vm;
+            initial .d = del;
+            initial .c = c0;
+            initial .il = ild;
+            initial .nl = lds;
+            while k < bl;
+            idx = bs + k;
+            is_pe = b == lc.pre && k + 1 == bl;
+            c1 = if is_pe || b == lc.ex_blk && k == ex_ins then c + 1 else c;
+            il1 = if is_pe then c else il;
+            hit = gi(lc.in_l, b, 0) == 1 && is_slot(f, idx, plan.base, plan.off);
+            (m', d') = if hit then (m, si(d, idx, 1)) else (si(m, idx, c1), d);
+            (c', il') = (if hit then c1 else c1 + 1, il1);
+            nl' = nl + (if hit && is_ld(gi(f.ops, idx, SK[#none])) then 1 else 0);
+        };
+        (vm', del', cur', ild', bp', lds') = (inn.m, inn.d, inn.c, inn.il, bp0, inn.nl);
+    };
+    VmapPlan(vm: p1.vm, del: p1.del, ild: p1.ild, bp: p1.bp, lds: p1.lds, ex_ins:)
+}
+
+local walk_blk_acc(f: IrFunc, del: [int], b: int, vm_in: [int], val_in: int) -> ([int], int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    r = loop k {
+        initial .m = vm_in;
+        initial .v = val_in;
+        while k < bl;
+        idx = bs + k;
+        if gi(del, idx, 0) != 0 {
+            ld = is_ld(gi(f.ops, idx, SK[#none]));
+            (m', v') = if ld then (si(m, idx, v), v) else (m, gi(m, gi(f.a1, idx, SK[#none]), v));
+        };
+    };
+    (r.m, r.v)
+}
+
+local emit_sunk_ir(f: IrFunc, plan: SinkPlan, vp: VmapPlan, vm2: [int], v_be: int, v_ex: int) -> IrFunc {
+    lc = plan.lc;
+    (ld_op, st_op, vty) = if plan.is_f64 { (IR[#load_f64], IR[#store_f64], TY[#f64]) } else {
+        (IR[#load_i64], IR[#store_i64], TY[#i64])
+    };
+    mb = gi(vm2, plan.base, plan.base);
+    loop b {
+        initial .acc = empty_ir(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a0 = if b == lc.hdr then emit_op(acc, IR[#block_param], vty, 0, 0, 0, 0, 0) else acc;
+        a2 = loop k {
+            initial .a = a0;
+            while k < bl;
+            idx = bs + k;
+            a1 = if b == lc.pre && k + 1 == bl { emit_op(a, ld_op, vty, mb, 0, 0, plan.off, 0) } else if b
+                == lc.ex_blk
+                && k == vp.ex_ins { emit_op(a, st_op, TY[#i64], mb, v_ex, 0, plan.off, 0) } else { a };
+            op = gi(f.ops, idx, 0);
+            is_pj = b == lc.pre && k + 1 == bl && op == IR[#jmp];
+            is_bj = gi(lc.in_l, b, 0) == 1
+                && k + 1 == bl
+                && op == IR[#jmp]
+                && gi(f.a0, idx, SK[#none]) == lc.hdr;
+            a' = if gi(vp.del, idx, 0) != 0 { a1 } else if is_pj || is_bj {
+                (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                aj = emit_op(a1, IR[#jmp], TY[#i64], u0, a1.phi_dsts.len, u2 + 1, 0, gi(f.secret, idx, 0));
+                aj with {
+                    phi_dsts = push_rm(aj.phi_dsts, f.phi_dsts, vm2, u1, u2).push(vp.bp),
+                    phi_srcs = push_rm(aj.phi_srcs, f.phi_srcs, vm2, u1, u2).push(
+                        if is_pj then vp.ild else v_be,
+                    ),
+                }
+            } else { emit_cp(f, vm2, a1, idx) };
+        }.a;
+        acc' = push_blk(a2, ns);
+    }.acc
+}
+
+local apply_sink_plan(f: IrFunc, plan: SinkPlan) -> (IrFunc, int) {
+    lc = plan.lc;
+    (ebs, ebl) = (gi(f.block_start, lc.ex_blk, 0), gi(f.block_len, lc.ex_blk, 0));
+    ex_ins = loop k {
+        initial .pos = 0;
+        while k < ebl && gi(f.ops, ebs + k, SK[#none]) == IR[#block_param];
+        pos' = k + 1;
+    }.pos;
+    vp = plan_sink_vmap(f, plan, ex_ins);
+    (vm1, v_hdr) = walk_blk_acc(f, vp.del, lc.hdr, vp.vm, vp.bp);
+    (vm2, v_be) = if plan.sb == lc.hdr then (vm1, v_hdr) else walk_blk_acc(f, vp.del, plan.sb, vm1, v_hdr);
+    (emit_sunk_ir(f, plan, vp, vm2, v_be, if lc.ex_src == lc.hdr then v_hdr else v_be), vp.lds)
+}
+
+/// Runs Dead-Store Elimination and Loop-Invariant Scalar Accumulator Store-Sinking on one [IrFunc].
+optimize_store_sink_fn(irf: IrFunc) -> (IrFunc, StoreSinkStats) {
+    if irf.cryptosafe { (irf, mk_s(0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, store_sink_stats_zero())
+    } else {
+        (f1, dse1) = run_intra_block_dse(irf);
+        res = loop step {
+            initial .cur = f1;
+            initial .lp = 0;
+            initial .ss = 0;
+            initial .go = true;
+            while step < SK[#max_promos] && go;
+            (cur', lp', ss', go') = match find_sink_plan(cur) {
+                #none -> (cur, lp, ss, false),
+                plan -> {
+                    (cand, lds) = apply_sink_plan(cur, plan);
+                    if ir_validate(cand) is [int] then (cand, lp + lds, ss + 1, true) else (
+                        cur,
+                        lp,
+                        ss,
+                        false,
+                    )
+                },
+            };
+        };
+        (f2, dse2) = run_intra_block_dse(res.cur);
+        (f2, mk_s(dse1 + dse2, res.lp, res.ss, res.ss, 0))
+    }
+}
+
+/// Runs [optimize_store_sink_fn] across every `IrFunc` in [irs], aggregating [StoreSinkStats].
+optimize_store_sink_workspace(irs: [IrFunc]) -> ([IrFunc], StoreSinkStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .t = store_sink_stats_zero();
+        while i < irs.len;
+        (opt_fn, s) = optimize_store_sink_fn(irs[i]);
+        (out', t') = (
+            out.push(opt_fn),
+            mk_s(
+                t.dead_stores_elided + s.dead_stores_elided,
+                t.loads_promoted + s.loads_promoted,
+                t.stores_sunk + s.stores_sunk,
+                t.loops_promoted + s.loops_promoted,
+                t.fns_skipped_cryptosafe + s.fns_skipped_cryptosafe,
+            ),
+        );
+    };
+    (res.out, res.t)
+}
