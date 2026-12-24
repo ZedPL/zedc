@@ -66,6 +66,7 @@ PROOF_FILES=(
   "verify/lean/MlKemNttRingSound.lean"
   "verify/lean/SelfTcoInlineSound.lean"
   "verify/lean/PgoColdLayoutSound.lean"
+  "verify/lean/BumpArenaMarkResetSound.lean"
 )
 
 cd "${REPO_ROOT}"
