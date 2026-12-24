@@ -1,0 +1,497 @@
+//! Live `.zprof` PGO loader, C3/ExtTSP call-graph clustering, hot-fallthrough block ordering, branch-weight
+//! driver, and cold-stub splitting (`PortCaps = []`, fail-closed, strict `@cryptosafe` exclusion).
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import pgo_func_layout.{PgoFuncProfile, parse_zprof_func_profile, pgo_reorder_ir_blocks};
+import pgo_layout.{
+    PgoBlockProfile,
+    parse_zprof_block_profile,
+    pgo_dsu_find,
+    pgo_extract_ir_cfg,
+    pgo_identity_order,
+    pgo_invert_perm,
+    pgo_layout_blocks,
+    pgo_sort_triples_desc,
+    pgo_validate_graph_profile,
+    pgo_verify_layout_perm,
+};
+import shrink_wrap.{X64EarlyReturnPlan, x64_detect_early_return_prefix};
+
+type PgoDriverErr = #badProfile | #versionMismatch;
+
+PGO_DRV_K = { #fn_bytes -> 64, #c3_max -> 4096, #exttsp_dist -> 1024, #neutral_prob -> 500, #cold_pct -> 1 };
+
+struct LiveZprofProfile {
+    funcs: Map(Utf8String, PgoBlockProfile),
+    func_names: [Utf8String],
+    callgraph: PgoFuncProfile | #none,
+}
+
+struct C3FuncClusterPlan {
+    order: [int],
+    hot_count: int,
+    cryptosafe_count: int,
+    cold_split_idx: int,
+    cluster_count: int,
+    exttsp_before: f64,
+    exttsp_after: f64,
+    total_call_weight: int,
+}
+
+struct PgoFuncDriverPlan {
+    applied: bool,
+    cryptosafe_excluded: bool,
+    block_order: [int],
+    cold_split_idx: int,
+    branch_prob_permille: [int],
+    invert_branch: [int],
+    cold_stub_mask: [int],
+    cold_stub_count: int,
+    shrink_wrap_hot_early_ret: bool,
+    fallthrough_before: int,
+    fallthrough_after: int,
+    fallthrough_gain_pct: f64,
+}
+
+local struct C3Cl { par: [int], head: [int], tail: [int], nxt: [int], c_sz: [int], c_calls: [int] }
+
+local struct LSt { funcs: Map(Utf8String, PgoBlockProfile), names: [Utf8String], cg: PgoFuncProfile | #none }
+
+local i2f(n: int) -> f64 = loop {
+    initial rem = if n < 0 then 0 - n else n;
+    initial .acc = 0.0;
+    initial bv = if n < 0 then -1.0 else 1.0;
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) == 1 then acc + bv else acc;
+    rem' = rem div 2;
+    bv' = bv * 2.0;
+}.acc;
+
+local zp_b(bs: Bytes, i: int, d: int) -> int = bs[i] else #outOfBounds -> @sentinel d;
+
+local zp_tok(bs: Bytes, pos: int, hi: int) -> (Utf8String, int) {
+    lo = loop {
+        initial .p = pos;
+        while p < hi && (zp_b(bs, p, 32) == 32 || zp_b(bs, p, 32) == 9 || zp_b(bs, p, 32) == 13);
+        p' = p + 1;
+    }.p;
+    end = loop {
+        initial .q = lo;
+        while q < hi && zp_b(bs, q, 32) != 32 && zp_b(bs, q, 32) != 9 && zp_b(bs, q, 32) != 13;
+        q' = q + 1;
+    }.q;
+    (if lo >= end { "" } else { str_from_bytes(bs.slice(lo, end)) else #badEncoding -> @sentinel "" }, end)
+}
+
+local flush_sec(st: LSt, sk: int, snm: Utf8String, sbuf: Utf8String) -> LSt | #badProfile = if sk == 1
+    && snm.byte_len > 0
+    && !st.funcs.contains(snm) {
+    match parse_zprof_block_profile(sbuf) {
+        (bp is PgoBlockProfile) -> st with { funcs = st.funcs.set(snm, bp), names = st.names.push(snm) },
+        _ -> #badProfile,
+    }
+} else if sk == 2 && st.cg == #none {
+    match parse_zprof_func_profile(sbuf) { (fp is PgoFuncProfile) -> st with { cg = fp }, _ -> #badProfile }
+} else if sk != 0 { #badProfile } else { st };
+
+/// Parses a multi-section `.zprof` profile (`ZPGO v1`, `FUNC`/`BLK`/`EDGE`, `CALLGRAPH`/`FN`/`CALL`), failing
+/// closed with `#versionMismatch` or `#badProfile` on any malformed, duplicate, or empty input.
+zprof_load_profile(text: Utf8String) -> LiveZprofProfile | PgoDriverErr {
+    bs = text.bytes();
+    r = loop {
+        initial p = 0;
+        initial .gh = false;
+        initial .sk = 0;
+        initial .snm = "";
+        initial .sbuf = "";
+        initial .ls = LSt(funcs: Map(), names: [], cg: #none);
+        initial .err: PgoDriverErr | #ok = #ok;
+        while p < bs.len && err == #ok;
+        eol = loop {
+            initial .q = p;
+            while q < bs.len && zp_b(bs, q, 10) != 10;
+            q' = q + 1;
+        }.q;
+        (t0, p1) = zp_tok(bs, p, eol);
+        p' = eol + 1;
+        if t0.byte_len > 0 && zp_b(t0.bytes(), 0, 0) != 35 {
+            line = str_from_bytes(bs.slice(p, eol)) else #badEncoding -> @sentinel "";
+            if !gh {
+                (t1, p2) = zp_tok(bs, p1, eol);
+                (t2, _) = zp_tok(bs, p2, eol);
+                err' = if t0 != "ZPGO" then #badProfile else if t1 != "v1"
+                    || t2.byte_len > 0 then #versionMismatch else #ok;
+                gh' = err' == #ok;
+            } else if t0 == "FUNC" || t0 == "CALLGRAPH" {
+                match flush_sec(ls, sk, snm, sbuf) {
+                    #badProfile -> {
+                        err' = #badProfile;
+                    },
+                    ls1 -> {
+                        (nm, _) = zp_tok(bs, p1, eol);
+                        ls' = ls1;
+                        sk' = if t0 == "FUNC" then 1 else 2;
+                        snm' = if t0 == "FUNC" then nm else "";
+                        sbuf' = "ZPGO v1\n" ++ line ++ "\n";
+                    },
+                };
+            } else {
+                err' = if sk == 0 then #badProfile else err;
+                sbuf' = sbuf ++ line ++ "\n";
+            };
+        };
+    };
+    if r.err is PgoDriverErr { r.err } else if !r.gh { #badProfile } else {
+        match flush_sec(r.ls, r.sk, r.snm, r.sbuf) {
+            #badProfile -> #badProfile,
+            f -> if f.names.len == 0 && f.cg == #none then #badProfile else LiveZprofProfile(
+                funcs: f.funcs,
+                func_names: f.names,
+                callgraph: f.cg,
+            ),
+        }
+    }
+}
+
+/// Looks up a named function's block profile from a loaded [LiveZprofProfile].
+zprof_lookup_func(prof: LiveZprofProfile, name: Utf8String) -> PgoBlockProfile | #none = prof.funcs.get(name)
+    else #notFound -> #none;
+
+/// Computes the ExtTSP locality score (`f64`) for function [order] given byte [sizes] and call edges.
+pgo_exttsp_score(order: [int], sizes: [int], src: [int], dst: [int], w: [int], max_dist: int) -> f64 {
+    n = order.len;
+    md = if max_dist > 0 then max_dist else 1024;
+    if n == 0 || src.len == 0 { 0.0 } else {
+        pos = pgo_invert_perm(order, n);
+        offs = loop i {
+            initial .o = fill_ints(n, 0);
+            initial .cur = 0;
+            while i < n;
+            f = gi(order, i, 0);
+            o' = si(o, f, cur);
+            cur' = cur + (if gi(sizes, f, 0) > 0 then gi(sizes, f, 64) else 64);
+        }.o;
+        loop i {
+            initial .sc = 0.0;
+            while i < src.len && i < dst.len && i < w.len;
+            (u, v, wt) = (gi(src, i, -1), gi(dst, i, -1), gi(w, i, 0));
+            if wt > 0 && u >= 0 && u < n && v >= 0 && v < n && u != v {
+                d = gi(offs, v, 0) - gi(offs, u, 0);
+                ad = if d >= 0 then d else 0 - d;
+                sc' = sc
+                    + (if gi(pos, v, -2) == gi(pos, u, 0) + 1 then i2f(wt) else if ad < md then i2f(wt)
+                        * (1.0 - i2f(ad) / i2f(md)) else 0.0);
+            };
+        }.sc
+    }
+}
+
+local c3_best_pred(n: int, v: int, p: PgoFuncProfile, fw: [int], cs: [int], thr: int) -> (int, int) {
+    b = loop i {
+        initial .wm = fill_ints(n, 0);
+        initial .bu = -1;
+        initial .bw = 0;
+        while i < p.call_src.len;
+        u = gi(p.call_src, i, -1);
+        w = gi(p.call_weight, i, 0);
+        if gi(p.call_dst, i, -1) == v
+            && u >= 0
+            && u < n
+            && u != v
+            && w > 0
+            && gi(cs, u, 0) == 0
+            && gi(fw, u, 0) > thr {
+            nw = gi(wm, u, 0) + w;
+            wm' = si(wm, u, nw);
+            bu' = if nw > bw || nw == bw && (bu < 0 || u < bu) then u else bu;
+            bw' = if nw > bw then nw else bw;
+        };
+    };
+    (b.bu, b.bw)
+}
+
+local c3_build(
+    n: int,
+    ho: [int],
+    p: PgoFuncProfile,
+    fw: [int],
+    sz: [int],
+    cs: [int],
+    thr: int,
+    mcb: int,
+) -> C3Cl {
+    r = loop idx {
+        initial .par = pgo_identity_order(n);
+        initial .head = pgo_identity_order(n);
+        initial .tail = pgo_identity_order(n);
+        initial .nxt = fill_ints(n, -1);
+        initial .c_sz = sz;
+        initial .c_calls = fw;
+        while idx < ho.len;
+        v = gi(ho, idx, 0);
+        (u, pw) = c3_best_pred(n, v, p, fw, cs, thr);
+        if u >= 0 && pw > 0 {
+            (p1, ru) = pgo_dsu_find(par, u);
+            (p2, rv) = pgo_dsu_find(p1, v);
+            (su, sv) = (gi(c_sz, ru, 64), gi(c_sz, rv, 64));
+            (cu, cv) = (gi(c_calls, ru, 0), gi(c_calls, rv, 0));
+            du = i2f(cu) / i2f(su);
+            dv = i2f(cv) / i2f(sv);
+            can_m = ru != rv
+                && su + sv <= mcb
+                && i2f(cu + cv) / i2f(su + sv) >= 0.125 * (if du > dv then du else dv);
+            par' = if can_m then si(p2, rv, ru) else p2;
+            if can_m {
+                nxt' = si(nxt, gi(tail, ru, ru), gi(head, rv, rv));
+                tail' = si(tail, ru, gi(tail, rv, rv));
+                c_sz' = si(c_sz, ru, su + sv);
+                c_calls' = si(c_calls, ru, cu + cv);
+            };
+        };
+    };
+    C3Cl(par: r.par, head: r.head, tail: r.tail, nxt: r.nxt, c_sz: r.c_sz, c_calls: r.c_calls)
+}
+
+local c3_emit(n: int, ent: int, cl: C3Cl, fw: [int], cs: [int], thr: int) -> ([int], int, int, int, int) {
+    (_, er) = if ent >= 0 && ent < n && gi(cs, ent, 0) == 0 then pgo_dsu_find(cl.par, ent) else (cl.par, -1);
+    g = loop f {
+        initial .par = cl.par;
+        initial .seen = fill_ints(n, 0);
+        initial .hr: [int] = [];
+        initial .hd: [int] = [];
+        initial .cs_f: [int] = [];
+        initial .cf: [int] = [];
+        initial .cw: [int] = [];
+        while f < n;
+        if gi(cs, f, 0) != 0 {
+            cs_f*.push(f);
+        } else if gi(fw, f, 0) <= thr && f != ent {
+            cf*.push(f);
+            cw*.push(gi(fw, f, 0));
+        } else {
+            (p1, r) = pgo_dsu_find(par, f);
+            par' = p1;
+            if gi(seen, r, 1) == 0 {
+                seen' = si(seen, r, 1);
+                if r != er {
+                    csz = gi(cl.c_sz, r, 1);
+                    hr*.push(r);
+                    hd*.push(gi(cl.c_calls, r, 0) * 1000 div (if csz > 0 then csz else 1));
+                };
+            };
+        };
+    };
+    (hot_r, _, _) = pgo_sort_triples_desc(g.hr, fill_ints(g.hr.len, 0), g.hd);
+    (cold_s, _, _) = pgo_sort_triples_desc(g.cf, fill_ints(g.cf.len, 0), g.cw);
+    roots = if er >= 0 then append_ints([er], hot_r) else hot_r;
+    o_hot = loop k {
+        initial .o: [int] = [];
+        while k < roots.len;
+        o' = loop s {
+            initial .out = o;
+            initial c = gi(cl.head, gi(roots, k, 0), 0);
+            while c >= 0 && s < n;
+            out*.push(c);
+            c' = gi(cl.nxt, c, -1);
+        }.out;
+    }.o;
+    (
+        append_ints(append_ints(o_hot, g.cs_f), cold_s),
+        o_hot.len,
+        g.cs_f.len,
+        o_hot.len + g.cs_f.len,
+        roots.len + g.cs_f.len + cold_s.len,
+    )
+}
+
+/// Runs C3 call-chain affinity clustering with ExtTSP scoring and strict `@cryptosafe` exclusion.
+pgo_cluster_callgraph_c3(
+    nf: int,
+    ent: int,
+    efp: int,
+    p: PgoFuncProfile,
+    sizes: [int],
+    cs: [int],
+    cthr: int,
+    mcb_in: int,
+) -> C3FuncClusterPlan | PgoDriverErr {
+    n = if nf < 0 then 0 else nf;
+    thr = if cthr < 0 then 0 else cthr;
+    mcb = if mcb_in > 0 then mcb_in else PGO_DRV_K[#c3_max];
+    (s, d, w) = (p.call_src, p.call_dst, p.call_weight);
+    match pgo_validate_graph_profile(
+        n,
+        p.magic,
+        p.version,
+        p.callgraph_fingerprint,
+        efp,
+        p.func_counts,
+        s,
+        d,
+        w,
+    ) {
+        #fallbackBadVersion -> #versionMismatch,
+        #applied -> {
+            wt = loop i {
+                initial .t = 0;
+                initial .deg = fill_ints(n, 0);
+                while i < s.len;
+                u = gi(s, i, 0);
+                v = gi(d, i, 0);
+                wi = gi(w, i, 0);
+                t' = t + wi;
+                deg' = si(si(deg, u, gi(deg, u, 0) + wi), v, gi(deg, v, 0) + wi);
+            };
+            fw = if p.func_counts.len == n then p.func_counts else wt.deg;
+            sz = for f in 0..<n { if gi(sizes, f, 0) > 0 then gi(sizes, f, 64) else 64 };
+            hf = loop f {
+                initial .ids: [int] = [];
+                initial .ws: [int] = [];
+                while f < n;
+                hot = gi(cs, f, 0) == 0 && (gi(fw, f, 0) > thr || f == ent);
+                ids' = if hot then ids.push(f) else ids;
+                ws' = if hot then ws.push(gi(fw, f, 0)) else ws;
+            };
+            (hot_o, _, _) = pgo_sort_triples_desc(hf.ids, fill_ints(hf.ids.len, 0), hf.ws);
+            (ord, hc, cc, csplit, clc) = c3_emit(
+                n,
+                ent,
+                c3_build(n, hot_o, p, fw, sz, cs, thr, mcb),
+                fw,
+                cs,
+                thr,
+            );
+            if !pgo_verify_layout_perm(ord, n, false) { #badProfile } else {
+                md = PGO_DRV_K[#exttsp_dist];
+                C3FuncClusterPlan(
+                    order: ord,
+                    hot_count: hc,
+                    cryptosafe_count: cc,
+                    cold_split_idx: csplit,
+                    cluster_count: clc,
+                    exttsp_before: pgo_exttsp_score(pgo_identity_order(n), sz, s, d, w, md),
+                    exttsp_after: pgo_exttsp_score(ord, sz, s, d, w, md),
+                    total_call_weight: wt.t,
+                )
+            }
+        },
+        _ -> #badProfile,
+    }
+}
+
+local edge_w_sum(p: PgoBlockProfile, src: int, dst: int) -> int = loop i {
+    initial .s = 0;
+    while i < p.edge_src.len;
+    s' = s
+        + (if gi(p.edge_src, i, -1) == src && gi(p.edge_dst, i, -1) == dst then gi(
+            p.edge_weight,
+            i,
+            0,
+        ) else 0);
+}.s;
+
+local branch_and_cold(fn: IrFunc, prof: PgoBlockProfile, pos: [int], cs: int, thr: int) -> (
+    [int],
+    [int],
+    [int],
+    int,
+) {
+    n = fn.num_blocks;
+    ec = gi(prof.block_counts, 0, 0);
+    r = loop b {
+        initial .probs = fill_ints(n, PGO_DRV_K[#neutral_prob]);
+        initial .invs = fill_ints(n, 0);
+        initial .cmask = fill_ints(n, 0);
+        initial .ccnt = 0;
+        while b < n;
+        bl = gi(fn.block_len, b, 0);
+        ti = gi(fn.block_start, b, 0) + bl - 1;
+        if bl > 0 && gi(fn.ops, ti, -1) == IR[#br_if] {
+            tb = gi(fn.a1, ti, 0);
+            fb = gi(fn.a2, ti, 0);
+            wt = edge_w_sum(prof, b, tb);
+            wf = edge_w_sum(prof, b, fb);
+            probs' = si(probs, b, if wt + wf > 0 then wt * 1000 div (wt + wf) else 500);
+            invs' = si(
+                invs,
+                b,
+                if gi(pos, tb, -2) == gi(pos, b, 0) + 1
+                    || wt > wf && gi(pos, fb, -2) != gi(pos, b, 0) + 1 then 1 else 0,
+            );
+        };
+        bc = gi(prof.block_counts, b, 0);
+        cold = b > 0 && gi(pos, b, 0) >= cs && (bc <= thr || ec > 0 && bc * 100 < ec * PGO_DRV_K[#cold_pct]);
+        cmask' = if cold then si(cmask, b, 1) else cmask;
+        ccnt' = if cold then ccnt + 1 else ccnt;
+    };
+    (r.probs, r.invs, r.cmask, r.ccnt)
+}
+
+/// Drives hot-fallthrough block layout, branch weights, and cold-stub splitting (`@cryptosafe` excluded).
+pgo_drive_ir_func(fn: IrFunc, prof: PgoBlockProfile, cold_thr: int) -> PgoFuncDriverPlan | PgoDriverErr {
+    n = fn.num_blocks;
+    if fn.cryptosafe {
+        z = fill_ints(n, 0);
+        PgoFuncDriverPlan(
+            applied: false,
+            cryptosafe_excluded: true,
+            block_order: pgo_identity_order(n),
+            cold_split_idx: n,
+            branch_prob_permille: fill_ints(n, 500),
+            invert_branch: z,
+            cold_stub_mask: z,
+            cold_stub_count: 0,
+            shrink_wrap_hot_early_ret: false,
+            fallthrough_before: 0,
+            fallthrough_after: 0,
+            fallthrough_gain_pct: 0.0,
+        )
+    } else {
+        (cs, cd) = pgo_extract_ir_cfg(fn);
+        lay = pgo_layout_blocks(n, cs, cd, prof, cold_thr);
+        match lay.status {
+            #fallbackBadVersion -> #versionMismatch,
+            #applied -> {
+                thr = if cold_thr < 0 then 0 else cold_thr;
+                (probs, invs, cmask, ccnt) = branch_and_cold(
+                    fn,
+                    prof,
+                    lay.pos_of_block,
+                    lay.cold_split_idx,
+                    thr,
+                );
+                sw_hot = match x64_detect_early_return_prefix(fn) {
+                    (sw is X64EarlyReturnPlan) -> edge_w_sum(prof, 0, sw.base_blk) > 0
+                        && edge_w_sum(prof, 0, sw.base_blk) >= edge_w_sum(prof, 0, sw.slow_blk),
+                    #noShrinkWrap -> false,
+                };
+                gain = if lay.total_edge_weight > 0 then i2f(
+                    lay.fallthrough_weight - lay.default_fallthrough_weight,
+                )
+                    * 100.0
+                    / i2f(lay.total_edge_weight) else 0.0;
+                PgoFuncDriverPlan(
+                    applied: true,
+                    cryptosafe_excluded: false,
+                    block_order: lay.order,
+                    cold_split_idx: lay.cold_split_idx,
+                    branch_prob_permille: probs,
+                    invert_branch: invs,
+                    cold_stub_mask: cmask,
+                    cold_stub_count: ccnt,
+                    shrink_wrap_hot_early_ret: sw_hot,
+                    fallthrough_before: lay.default_fallthrough_weight,
+                    fallthrough_after: lay.fallthrough_weight,
+                    fallthrough_gain_pct: gain,
+                )
+            },
+            _ -> #badProfile,
+        }
+    }
+}
+
+/// Applies a verified [PgoFuncDriverPlan] to [fn], leaving `@cryptosafe` functions bit-for-bit untouched.
+pgo_apply_hot_cold_layout(fn: IrFunc, plan: PgoFuncDriverPlan) -> IrFunc | #invalidIr = if fn.cryptosafe
+    || plan.cryptosafe_excluded
+    || !plan.applied { fn } else { pgo_reorder_ir_blocks(fn, plan.block_order) };
