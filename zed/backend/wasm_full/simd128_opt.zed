@@ -1,0 +1,488 @@
+//! Pure-Zed WebAssembly bytecode peephole optimizer and 2-wide SIMD128 (`f64x2`/`i64x2`) contiguous kernel
+//! emitter (`zed/backend/wasm_full/simd128_opt.zed`, `PortCaps = []`).
+//!
+//! 1. Raw WASM bytecode peephole pass (`local.set/get -> local.tee`, `nop` stripping with branch-depth
+//!    invariance verification, `i32/i64 + 0` folding, and boolean-typed `i32.eqz; i32.eqz` folding), leaving
+//!    `@cryptosafe` functions strictly untouched.
+//! 2. Valid `0xFD`-prefixed SIMD128 kernel emitters (`#dotF64` strict left-to-right IEEE-754, `#sumI64`,
+//!    `#axpyF64`, `#mapAddF64`, `#mapMulF64`) with scalar tail loops, non-SIMD fallback, and `@cryptosafe`
+//!    fail-closed rejection.
+
+import consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import leb128.{append_bytes, decode_sleb32, decode_sleb64, decode_uleb32, get_byte, push_uleb_unchecked};
+
+/// Canonical WebAssembly 2.0 SIMD128 (`0xFD`) sub-opcodes emitted and decoded by `simd128_opt.zed`.
+SIMD128_OPT_OP = {
+    #v128Load <-> 0x00,
+    #v128Store <-> 0x0b,
+    #v128Const <-> 0x0c,
+    #i64x2Splat <-> 0x12,
+    #f64x2Splat <-> 0x14,
+    #i64x2ExtractLane <-> 0x1d,
+    #i64x2ReplaceLane <-> 0x1e,
+    #f64x2ExtractLane <-> 0x21,
+    #f64x2ReplaceLane <-> 0x22,
+    #i64x2Add <-> 0xce,
+    #f64x2Add <-> 0xf0,
+    #f64x2Mul <-> 0xf2,
+};
+
+/// Contiguous 2-wide WebAssembly SIMD128 (`f64x2`/`i64x2`) vector kernel kinds.
+type WasmSimdKernelKind = #dotF64 | #sumI64 | #axpyF64 | #mapAddF64 | #mapMulF64;
+
+/// Fail-closed decoder error subset (`#wasmDecodeError | #invalidLaneIndex`).
+type WasmDecErr = #wasmDecodeError | #invalidLaneIndex;
+
+/// Fail-closed error atoms returned by peephole optimization, lane checks, and kernel emission.
+type WasmSimdOptErr = #cryptosafeViolation | #simdUnsupportedTarget | WasmDecErr;
+
+/// Result of raw WebAssembly bytecode peephole optimization with rewrite counters and audit flags.
+struct WasmPeepholeResult {
+    code: [int],
+    tee_fusions: int,
+    nops_stripped: int,
+    add_zero_folds: int,
+    double_eqz_folds: int,
+    branch_depth_ok: bool,
+    untouched_cryptosafe: bool,
+}
+
+/// Emitted WebAssembly function kernel descriptor ready to wrap into a core binary module.
+struct WasmKernelBody {
+    export_name: Utf8String,
+    params: [int],
+    results: [int],
+    locals_prefix: [int],
+    instrs: [int],
+    used_simd: bool,
+    strict_ieee: bool,
+}
+
+local struct DecInst { op: int, imm: int, s: int, e: int }
+
+local CFG = { #f32B -> 4, #f64B -> 8, #maxIters -> 4, #dPack -> 65536 };
+
+local is_bool_prod(op: int, imm: int) -> bool = op is int[0x45..=0x66, 0xd1]
+    || op == WASM_OP[#i32Const] && (imm == 0 || imm == 1);
+
+/// Decodes a `0xFD`-prefixed SIMD128 instruction at [pos], enforcing lane index `< 2` and align `<= 4`.
+local decode_simd_inst(code: [int], pos: int) -> DecInst | WasmDecErr = match decode_uleb32(code, pos + 1) {
+    #lebDecodeError -> #wasmDecodeError,
+    sd -> {
+        p = sd.next_pos;
+        match SIMD128_OPT_OP.inv[sd.value] {
+            (#v128Load | #v128Store) -> match decode_uleb32(code, p) {
+                #lebDecodeError -> #wasmDecodeError,
+                al -> if al.value > WASM_ALIGN[#a16] { #wasmDecodeError } else {
+                    match decode_uleb32(code, al.next_pos) {
+                        #lebDecodeError -> #wasmDecodeError,
+                        of -> DecInst(op: 0xfd, imm: of.value, s: pos, e: of.next_pos),
+                    }
+                },
+            },
+            #v128Const -> if p + 16 > code.len { #wasmDecodeError } else {
+                DecInst(op: 0xfd, imm: 0, s: pos, e: p + 16)
+            },
+            (#i64x2ExtractLane | #i64x2ReplaceLane | #f64x2ExtractLane | #f64x2ReplaceLane) -> {
+                lane = get_byte(code, p, -1);
+                if p >= code.len { #wasmDecodeError } else if lane < 0 || lane >= 2 {
+                    #invalidLaneIndex
+                } else { DecInst(op: 0xfd, imm: lane, s: pos, e: p + 1) }
+            },
+            (#i64x2Splat | #f64x2Splat | #i64x2Add | #f64x2Add | #f64x2Mul) -> DecInst(
+                op: 0xfd,
+                imm: 0,
+                s: pos,
+                e: p,
+            ),
+            #notFound -> #wasmDecodeError,
+        }
+    },
+};
+
+/// Decodes `br_table` targets at [pos], checking each target `<= depth` and recording packed depths in [sig].
+local scan_br_table(code: [int], pos: int, depth: int, sig: [int]) -> (int, [int])
+    | #wasmDecodeError = match decode_uleb32(code, pos + 1) {
+    #lebDecodeError -> #wasmDecodeError,
+    cd -> {
+        st = loop k {
+            initial .cur = cd.next_pos;
+            initial .out = sig;
+            initial .ok = true;
+            while k <= cd.value && ok;
+            match decode_uleb32(code, cur) {
+                #lebDecodeError -> {
+                    ok' = false;
+                },
+                td -> {
+                    ok' = td.value <= depth;
+                    out' = if td.value <= depth then out.push(depth * CFG[#dPack] + td.value) else out;
+                    cur' = td.next_pos;
+                },
+            };
+        };
+        if st.ok then (st.cur, st.out) else #wasmDecodeError
+    },
+};
+
+/// Decodes one non-`br_table` WebAssembly instruction at [pos] in [code], failing closed on malformed bytes.
+local decode_one_inst(code: [int], pos: int) -> DecInst | WasmDecErr {
+    op = get_byte(code, pos, -1);
+    p = pos + 1;
+    if op is int[0x00..=0x01, 0x05, 0x0b, 0x0f, 0x1a..=0x1b, 0x45..=0xc4, 0xd1] {
+        DecInst(op:, imm: 0, s: pos, e: p)
+    } else if op is int[0x02..=0x04] {
+        bt = get_byte(code, p, -1);
+        if p < code.len && (bt == 0x40 || bt is int[0x7b..=0x7f]) then DecInst(
+            op:,
+            imm: bt,
+            s: pos,
+            e: p + 1,
+        ) else #wasmDecodeError
+    } else if op is int[0x0c..=0x0d, 0x10, 0x12, 0x20..=0x24] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> DecInst(op:, imm: d.value, s: pos, e: d.next_pos),
+        }
+    } else if op is int[0x11, 0x13, 0x28..=0x3e] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d1 -> match decode_uleb32(code, d1.next_pos) {
+                #lebDecodeError -> #wasmDecodeError,
+                d2 -> DecInst(op:, imm: d1.value, s: pos, e: d2.next_pos),
+            },
+        }
+    } else if op is int[0x3f..=0x40] {
+        if p < code.len && get_byte(code, p, -1) == 0 then DecInst(
+            op:,
+            imm: 0,
+            s: pos,
+            e: p + 1,
+        ) else #wasmDecodeError
+    } else if op == 0x41 || op == 0x42 {
+        dr = if op == 0x41 then decode_sleb32(code, p) else decode_sleb64(code, p);
+        match dr {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> DecInst(op:, imm: d.value, s: pos, e: d.next_pos),
+        }
+    } else if op == 0x43 || op == 0x44 {
+        w = if op == 0x43 then CFG[#f32B] else CFG[#f64B];
+        if p + w <= code.len then DecInst(op:, imm: 0, s: pos, e: p + w) else #wasmDecodeError
+    } else if op == 0xfd { decode_simd_inst(code, pos) } else { #wasmDecodeError }
+}
+
+/// Single-pass decoder & structured branch-depth verifier returning `(insts, branch_depth_sig)`.
+local decode_and_verify(code: [int]) -> ([DecInst], [int]) | WasmDecErr {
+    st = loop {
+        initial .pos = 0;
+        initial .depth = 0;
+        initial .out: [DecInst] = [];
+        initial .sig: [int] = [];
+        initial .err: #ok | WasmDecErr = #ok;
+        while pos < code.len && err is #ok;
+        op = get_byte(code, pos, -1);
+        if op == WASM_OP[#brTable] {
+            match scan_br_table(code, pos, depth, sig) {
+                #wasmDecodeError -> {
+                    err' = #wasmDecodeError;
+                },
+                (ep, nsig) -> {
+                    out' = out.push(DecInst(op:, imm: 0, s: pos, e: ep));
+                    sig' = nsig;
+                    pos' = ep;
+                },
+            };
+        } else {
+            match decode_one_inst(code, pos) {
+                (e is WasmDecErr) -> {
+                    err' = e;
+                },
+                ins -> {
+                    bad_d = ins.op == 0x05 && depth < 1
+                        || ins.op == 0x0b && depth == 0 && ins.e != code.len
+                        || (ins.op == 0x0c || ins.op == 0x0d) && ins.imm > depth;
+                    err' = if bad_d then #wasmDecodeError else err;
+                    depth' = if ins.op is int[0x02..=0x04] then depth + 1 else if ins.op == 0x0b
+                        && depth > 0 then depth - 1 else depth;
+                    sig' = if !bad_d && (ins.op == 0x0c || ins.op == 0x0d) then sig.push(
+                        depth * CFG[#dPack] + ins.imm,
+                    ) else sig;
+                    out' = out.push(ins);
+                    pos' = ins.e;
+                },
+            };
+        };
+    };
+    match st.err {
+        (e is WasmDecErr) -> e,
+        #ok -> if st.depth == 0 then (st.out, st.sig) else #wasmDecodeError,
+    }
+}
+
+local copy_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop {
+    initial .p = s;
+    initial .out = dst;
+    while p < e;
+    out' = out.push(get_byte(src, p, 0));
+    p' = p + 1;
+}.out;
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+/// Runs one linear peephole rewrite pass over decoded instructions [insts] backed by [src].
+local run_peephole_once(src: [int], insts: [DecInst]) -> ([int], int, int, int, int) {
+    n = insts.len;
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .top_bool = false;
+        initial .tees = 0;
+        initial .nops = 0;
+        initial .add0s = 0;
+        initial .deqz = 0;
+        while i < n;
+        a = insts[i];
+        if a.op == WASM_OP[#nop] {
+            nops' = nops + 1;
+            i' = i + 1;
+        } else if i + 1 < n && a.op == 0x21 && insts[i + 1].op == 0x20 && a.imm == insts[i + 1].imm {
+            out' = push_uleb_unchecked(out.push(WASM_OP[#localTee]), a.imm);
+            tees' = tees + 1;
+            i' = i + 2;
+        } else if i + 1 < n
+            && (a.op == 0x41 && a.imm == 0 && insts[i + 1].op == 0x6a
+                || a.op == 0x42 && a.imm == 0 && insts[i + 1].op == 0x7c) {
+            add0s' = add0s + 1;
+            i' = i + 2;
+        } else if i + 1 < n && top_bool && a.op == 0x45 && insts[i + 1].op == 0x45 {
+            deqz' = deqz + 1;
+            i' = i + 2;
+        } else {
+            out' = copy_slice(out, src, a.s, a.e);
+            top_bool' = if a.op == WASM_OP[#localTee] then top_bool else is_bool_prod(a.op, a.imm);
+            i' = i + 1;
+        };
+    };
+    (st.out, st.tees, st.nops, st.add0s, st.deqz)
+}
+
+local mk_res(c: [int], t: int, n: int, a: int, q: int, cs: bool) -> WasmPeepholeResult = WasmPeepholeResult(
+    code: c,
+    tee_fusions: t,
+    nops_stripped: n,
+    add_zero_folds: a,
+    double_eqz_folds: q,
+    branch_depth_ok: true,
+    untouched_cryptosafe: cs,
+);
+
+/// Runs the pure WebAssembly bytecode peephole pass over [code], leaving `@cryptosafe` functions strictly
+/// untouched and verifying structured branch-depth invariance fail-closed.
+peephole_wasm_bytecode(code: [int], cryptosafe: bool) -> WasmPeepholeResult | WasmDecErr = if cryptosafe {
+    mk_res(code, 0, 0, 0, 0, true)
+} else {
+    match decode_and_verify(code) {
+        (e is WasmDecErr) -> e,
+        (ins0, sig0) -> {
+            fp = loop iter {
+                initial .cur = code;
+                initial .ins = ins0;
+                initial .sig = sig0;
+                initial .t = 0;
+                initial .n = 0;
+                initial .a = 0;
+                initial .q = 0;
+                initial .chg = true;
+                initial .err: #ok | WasmDecErr = #ok;
+                while iter < CFG[#maxIters] && chg && err is #ok;
+                (nc, dt, dn, da, dq) = run_peephole_once(cur, ins);
+                tot = dt + dn + da + dq;
+                t' = t + dt;
+                n' = n + dn;
+                a' = a + da;
+                q' = q + dq;
+                cur' = nc;
+                chg' = tot > 0;
+                if tot > 0 {
+                    match decode_and_verify(nc) {
+                        (e is WasmDecErr) -> {
+                            err' = e;
+                        },
+                        (ni, ns) -> {
+                            ins' = ni;
+                            sig' = ns;
+                        },
+                    };
+                };
+            };
+            match fp.err {
+                (e is WasmDecErr) -> e,
+                #ok -> if !ints_eq(sig0, fp.sig) then #wasmDecodeError else mk_res(
+                    fp.cur,
+                    fp.t,
+                    fp.n,
+                    fp.a,
+                    fp.q,
+                    false,
+                ),
+            }
+        },
+    }
+};
+
+/// Validates a raw WebAssembly instruction byte stream, returning decoded instruction count or error.
+validate_wasm_instr_stream(code: [int]) -> int | WasmDecErr = match decode_and_verify(code) {
+    (e is WasmDecErr) -> e,
+    (insts, _) -> insts.len,
+};
+
+// === Checked SIMD128 (0xFD) Emitters & Contiguous 2-Wide Vector Kernel Lowering ===
+
+/// Appends `0xFD` followed by ULEB128-encoded [sub_op] onto [buf].
+emit_simd128_op(buf: [int], sub_op: int[0..]) -> [int] = push_uleb_unchecked(buf.push(0xfd), sub_op);
+
+/// Appends `v128.load align=3 offset=[off]` (`0xFD 0x00 0x03 <off>`) onto [buf].
+emit_v128_load_a8(buf: [int], off: int[0..]) -> [int] = push_uleb_unchecked(
+    append_bytes(buf, [0xfd, 0x00, 3]),
+    off,
+);
+
+/// Appends `v128.store align=3 offset=[off]` (`0xFD 0x0B 0x03 <off>`) onto [buf].
+emit_v128_store_a8(buf: [int], off: int[0..]) -> [int] = push_uleb_unchecked(
+    append_bytes(buf, [0xfd, 0x0b, 3]),
+    off,
+);
+
+/// Appends `f64x2.extract_lane [lane]` (`0xFD 0x21 <lane>`), failing closed if `lane` is outside `0..=1`.
+emit_f64x2_extract_lane(buf: [int], lane: int) -> [int] | #invalidLaneIndex = if lane < 0
+    || lane >= 2 then #invalidLaneIndex else append_bytes(buf, [0xfd, 0x21, lane]);
+
+/// Appends `i64x2.extract_lane [lane]` (`0xFD 0x1D <lane>`), failing closed if `lane` is outside `0..=1`.
+emit_i64x2_extract_lane(buf: [int], lane: int) -> [int] | #invalidLaneIndex = if lane < 0
+    || lane >= 2 then #invalidLaneIndex else append_bytes(buf, [0xfd, 0x1d, lane]);
+
+local ptr_add(b: [int], p: int, o: int) -> [int] = append_bytes(b, [0x20, p, 0x20, o, 0x6a]);
+
+local shl3_set(b: [int], i: int, o: int) -> [int] = append_bytes(b, [0x20, i, 0x41, 3, 0x74, 0x21, o]);
+
+local lp_hdr(b: [int], i: int, n: int, v2: bool) -> [int] {
+    h = if v2 { [0x02, 0x40, 0x03, 0x40, 0x20, n, 0x20, i, 0x6b, 0x41, 2, 0x48, 0x0d, 1] } else {
+        [0x02, 0x40, 0x03, 0x40, 0x20, i, 0x20, n, 0x4e, 0x0d, 1]
+    };
+    append_bytes(b, h)
+}
+
+local lp_step(b: [int], i: int, s: int) -> [int] = append_bytes(
+    b,
+    [0x20, i, 0x41, s, 0x6a, 0x21, i, 0x0c, 0, 0x0b, 0x0b],
+);
+
+local mk_k(nm: Utf8String, ps: [int], rs: [int], ls: [int], ins: [int], sd: bool) -> WasmKernelBody {
+    WasmKernelBody(
+        export_name: nm,
+        params: ps,
+        results: rs,
+        locals_prefix: ls,
+        instrs: ins,
+        used_simd: sd,
+        strict_ieee: true,
+    )
+}
+
+/// Emits `#dotF64` (`(a_ptr, b_ptr, n) -> f64`) with strict left-to-right IEEE-754 order and scalar tail.
+local build_dot_f64(simd: bool) -> WasmKernelBody {
+    i32 = WASM_VAL[#i32];
+    f64 = WASM_VAL[#f64];
+    locs = if simd then [3, 2, i32, 1, f64, 1, WASM_VAL[#v128]] else [2, 2, i32, 1, f64];
+    b0: [int] = if !simd { [] } else {
+        v0 = emit_v128_load_a8(ptr_add(shl3_set(lp_hdr([], 3, 2, true), 3, 4), 0, 4), 0);
+        v1 = emit_simd128_op(emit_v128_load_a8(ptr_add(v0, 1, 4), 0), SIMD128_OPT_OP[#f64x2Mul]);
+        // Strict left-to-right IEEE-754 order: ((acc + prod[0]) + prod[1]), zero FMA.
+        v2 = append_bytes(
+            v1,
+            [0x21, 6, 0x20, 5, 0x20, 6, 0xfd, 0x21, 0, 0xa0, 0x20, 6, 0xfd, 0x21, 1, 0xa0, 0x21, 5],
+        );
+        lp_step(v2, 3, 2)
+    };
+    t0 = ptr_add(append_bytes(shl3_set(lp_hdr(b0, 3, 2, false), 3, 4), [0x20, 5]), 0, 4);
+    t1 = append_bytes(ptr_add(append_bytes(t0, [0x2b, 3, 0]), 1, 4), [0x2b, 3, 0, 0xa2, 0xa0, 0x21, 5]);
+    mk_k("dot_f64", [i32, i32, i32], [f64], locs, append_bytes(lp_step(t1, 3, 1), [0x20, 5, 0x0b]), simd)
+}
+
+/// Emits `#sumI64` (`(a_ptr, n) -> i64`) using `i64x2.add` + lane extract + scalar tail.
+local build_sum_i64(simd: bool) -> WasmKernelBody {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    locs = if simd then [3, 2, i32, 1, i64, 1, WASM_VAL[#v128]] else [2, 2, i32, 1, i64];
+    b0: [int] = if !simd { [] } else {
+        v0 = ptr_add(append_bytes(shl3_set(lp_hdr([], 2, 1, true), 2, 3), [0x20, 5]), 0, 3);
+        v1 = append_bytes(emit_simd128_op(emit_v128_load_a8(v0, 0), SIMD128_OPT_OP[#i64x2Add]), [0x21, 5]);
+        append_bytes(lp_step(v1, 2, 2), [0x20, 5, 0xfd, 0x1d, 0, 0x20, 5, 0xfd, 0x1d, 1, 0x7c, 0x21, 4])
+    };
+    t0 = ptr_add(append_bytes(shl3_set(lp_hdr(b0, 2, 1, false), 2, 3), [0x20, 4]), 0, 3);
+    t1 = append_bytes(t0, [0x29, 3, 0, 0x7c, 0x21, 4]);
+    mk_k("sum_i64", [i32, i32], [i64], locs, append_bytes(lp_step(t1, 2, 1), [0x20, 4, 0x0b]), simd)
+}
+
+/// Emits `#axpyF64` (`(y_ptr, x_ptr, n, alpha) -> i32`) using `f64x2.{splat,mul,add}` and `v128.store`.
+local build_axpy_f64(simd: bool) -> WasmKernelBody {
+    i32 = WASM_VAL[#i32];
+    locs = if simd then [2, 2, i32, 1, WASM_VAL[#v128]] else [1, 2, i32];
+    b0: [int] = if !simd { [] } else {
+        v0 = ptr_add(shl3_set(lp_hdr([0x20, 3, 0xfd, 0x14, 0x21, 6], 4, 2, true), 4, 5), 0, 5);
+        v1 = emit_v128_load_a8(ptr_add(append_bytes(v0, [0x20, 6]), 1, 5), 0);
+        v2 = emit_v128_load_a8(ptr_add(emit_simd128_op(v1, SIMD128_OPT_OP[#f64x2Mul]), 0, 5), 0);
+        lp_step(emit_v128_store_a8(emit_simd128_op(v2, SIMD128_OPT_OP[#f64x2Add]), 0), 4, 2)
+    };
+    t0 = ptr_add(append_bytes(ptr_add(shl3_set(lp_hdr(b0, 4, 2, false), 4, 5), 0, 5), [0x20, 3]), 1, 5);
+    t1 = append_bytes(ptr_add(append_bytes(t0, [0x2b, 3, 0, 0xa2]), 0, 5), [0x2b, 3, 0, 0xa0, 0x39, 3, 0]);
+    ins = append_bytes(lp_step(t1, 4, 1), [0x20, 4, 0x0b]);
+    mk_k("axpy_f64", [i32, i32, i32, WASM_VAL[#f64]], [i32], locs, ins, simd)
+}
+
+/// Emits `#mapAddF64` or `#mapMulF64` (`(out_ptr, a_ptr, b_ptr, n) -> i32`) with scalar tail loop.
+local build_map_f64(is_mul: bool, simd: bool) -> WasmKernelBody {
+    i32 = WASM_VAL[#i32];
+    vsub = if is_mul then SIMD128_OPT_OP[#f64x2Mul] else SIMD128_OPT_OP[#f64x2Add];
+    sop = if is_mul then WASM_OP[#f64Mul] else WASM_OP[#f64Add];
+    b0: [int] = if !simd { [] } else {
+        v0 = ptr_add(ptr_add(shl3_set(lp_hdr([], 4, 3, true), 4, 5), 0, 5), 1, 5);
+        v1 = emit_v128_load_a8(ptr_add(emit_v128_load_a8(v0, 0), 2, 5), 0);
+        lp_step(emit_v128_store_a8(emit_simd128_op(v1, vsub), 0), 4, 2)
+    };
+    t0 = ptr_add(ptr_add(shl3_set(lp_hdr(b0, 4, 3, false), 4, 5), 0, 5), 1, 5);
+    t1 = append_bytes(ptr_add(append_bytes(t0, [0x2b, 3, 0]), 2, 5), [0x2b, 3, 0, sop, 0x39, 3, 0]);
+    nm = if is_mul then "map_mul_f64" else "map_add_f64";
+    mk_k(nm, [i32, i32, i32, i32], [i32], [1, 2, i32], append_bytes(lp_step(t1, 4, 1), [0x20, 4, 0x0b]), simd)
+}
+
+local dispatch_kernel(kind: WasmSimdKernelKind, simd: bool) -> WasmKernelBody = match kind {
+    #dotF64 -> build_dot_f64(simd),
+    #sumI64 -> build_sum_i64(simd),
+    #axpyF64 -> build_axpy_f64(simd),
+    #mapAddF64 -> build_map_f64(false, simd),
+    #mapMulF64 -> build_map_f64(true, simd),
+};
+
+/// Emits a strict SIMD128 kernel for [kind], failing closed on `@cryptosafe` or non-SIMD targets.
+emit_simd128_kernel(kind: WasmSimdKernelKind, simd128_enabled: bool, cryptosafe: bool) -> WasmKernelBody
+    | #cryptosafeViolation
+    | #simdUnsupportedTarget {
+    if cryptosafe { #cryptosafeViolation } else if !simd128_enabled { #simdUnsupportedTarget } else {
+        dispatch_kernel(kind, true)
+    }
+}
+
+/// Emits a SIMD128 kernel when [simd128_enabled] else a zero-`0xFD` scalar fallback, rejecting `@cryptosafe`.
+emit_simd128_kernel_or_fallback(
+    kind: WasmSimdKernelKind,
+    simd128_enabled: bool,
+    cryptosafe: bool,
+) -> WasmKernelBody | #cryptosafeViolation {
+    if cryptosafe { #cryptosafeViolation } else { dispatch_kernel(kind, simd128_enabled) }
+}
