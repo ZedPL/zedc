@@ -1,0 +1,491 @@
+//! 2D MLS-MPM (Moving Least Squares Material Point Method) Snow & Continuum Elasticity Benchmark (Pure Zed,
+//! `PortCaps = []`).
+//!
+//! 32x32 Eulerian grid with 512 snow particles (two colliding snowballs under gravity): quadratic B-spline
+//! P2G APIC scatter, Fixed Corotated hyperelasticity via 2D polar decomposition, Padé-(1,1) snow hardening,
+//! grid gravity & wall BCs, G2P gather, exact 2D SVD plasticity clamping, and deterministic kinetic/elastic
+//! energy, linear momentum, and 64-bit FNV-1a particle checksum.
+
+local GRID_N: int = 32;
+
+local N_PART: int = 512;
+
+local BASE_STEPS: int = 40;
+
+local DT: f64 = 0.0004;
+
+local P_MASS: f64 = 0.25 * (1.0 / 32.0) * (1.0 / 32.0);
+
+local U32_MASK: int = 4294967295;
+
+/// Exact 64-bit FNV-1a accumulator split into unsigned 32-bit `(hi, lo)` halves.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// SoA particle state for 2D MLS-MPM snow simulation.
+struct Particles { pos: [f64] = [], vel: [f64] = [], c_mat: [f64] = [], f_mat: [f64] = [], jp: [f64] = [] }
+
+/// Eulerian background grid velocity/momentum and mass buffers.
+struct Grid { vx: [f64] = [], vy: [f64] = [], m: [f64] = [] }
+
+/// 2x2 matrix helper for APIC affine stress, deformation gradient, and polar rotation.
+struct Mat2 { a00: f64 = 0.0, a01: f64 = 0.0, a10: f64 = 0.0, a11: f64 = 0.0 }
+
+/// Plasticity projection output `(F_clamped, Jp_new)`.
+struct SvdOut { f: Mat2 = Mat2(), jp_new: f64 = 1.0 }
+
+/// G2P stencil gather output `(nvx, nvy, C_new)`.
+struct GatherOut { nvx: f64 = 0.0, nvy: f64 = 0.0, c: Mat2 = Mat2() }
+
+/// Deterministic energy, linear momentum, and 64-bit FNV-1a particle checksum.
+struct MpmSummary { ke: f64 = 0.0, pe: f64 = 0.0, mom_x: f64 = 0.0, mom_y: f64 = 0.0, h: Hash64 = Hash64() }
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local clamp_f64(x: f64, lo: f64, hi: f64) -> f64 = if x < lo { lo } else if x > hi { hi } else { x };
+
+local abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local floor_int(x: f64) -> int {
+    k = int(x) else #notFinite -> @sentinel 0;
+    if f64(k) > x { k - 1 } else { k }
+}
+
+local round_i64(x: f64) -> int {
+    adj = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
+    int(adj) else #notFinite -> @sentinel 0
+}
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(v, U32_MASK));
+    xhi = bitXor(h.hi, bitAnd(shr(v, 32), U32_MASK));
+    plo = xlo * 435;
+    nlo = bitAnd(plo, U32_MASK);
+    nhi = bitAnd(xhi * 435 + xlo * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: nlo)
+}
+
+local sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 { 0.0 } else {
+        r1 = loop {
+            initial .y = x;
+            initial .sc = 1.0;
+            while y < 0.25;
+            y' = y * 4.0;
+            sc' = sc * 0.5;
+        };
+        r2 = loop {
+            initial .y = r1.y;
+            initial .sc = r1.sc;
+            while y > 4.0;
+            y' = y * 0.25;
+            sc' = sc * 2.0;
+        };
+        g_fin = loop i {
+            initial .g = 1.0;
+            while i < 6;
+            g' = 0.5 * (g + r2.y / g);
+        }.g;
+        g_fin * r2.sc
+    }
+}
+
+local polar_rot(f00: f64, f01: f64, f10: f64, f11: f64) -> Mat2 {
+    pe = f00 + f11;
+    pf = f10 - f01;
+    r_len = sqrt_f64(pe * pe + pf * pf);
+    rc = if r_len > 1.0e-12 { pe / r_len } else { 1.0 };
+    rs = if r_len > 1.0e-12 { pf / r_len } else { 0.0 };
+    Mat2(a00: rc, a01: rs, a10: 0.0, a11: 0.0)
+}
+
+local snow_hardening(jp_val: f64) -> f64 {
+    u = clamp_f64(5.0 * (1.0 - jp_val), -1.2, 1.2);
+    (1.0 + 0.5 * u) / (1.0 - 0.5 * u)
+}
+
+local init_zeros(total: int) -> [f64] {
+    loop i {
+        initial .a: [f64] = [];
+        while i < total;
+        a' = a.push(0.0);
+    }.a
+}
+
+local init_particles() -> Particles {
+    r = loop p {
+        initial .pos = init_zeros(2 * N_PART);
+        initial .vel = init_zeros(2 * N_PART);
+        initial .c_mat = init_zeros(4 * N_PART);
+        initial .f_mat = init_zeros(4 * N_PART);
+        initial .jp = init_zeros(N_PART);
+        while p < N_PART;
+        ball = p div 256;
+        lk = p mod 256;
+        u = (f64(lk mod 16) + 0.5) / 8.0 - 1.0;
+        v = (f64(lk div 16) + 0.5) / 8.0 - 1.0;
+        du = u * sqrt_f64(1.0 - 0.5 * v * v);
+        dv = v * sqrt_f64(1.0 - 0.5 * u * u);
+        cx = if ball == 0 { 0.38 } else { 0.62 };
+        cy = if ball == 0 { 0.58 } else { 0.52 };
+        ivx = if ball == 0 { 2.0 } else { -2.0 };
+        ivy = if ball == 0 { 0.3 } else { 0.1 };
+        pos' = sf(sf(pos, 2 * p, cx + 0.11 * du), 2 * p + 1, cy + 0.11 * dv);
+        vel' = sf(sf(vel, 2 * p, ivx), 2 * p + 1, ivy);
+        c_mat' = c_mat;
+        f_mat' = sf(sf(f_mat, 4 * p, 1.0), 4 * p + 3, 1.0);
+        jp' = sf(jp, p, 1.0);
+    };
+    Particles(pos: r.pos, vel: r.vel, c_mat: r.c_mat, f_mat: r.f_mat, jp: r.jp)
+}
+
+local clear_grid(g: Grid) -> Grid {
+    r = loop i {
+        initial .vx = g.vx;
+        initial .vy = g.vy;
+        initial .m = g.m;
+        while i < 1024;
+        vx' = sf(vx, i, 0.0);
+        vy' = sf(vy, i, 0.0);
+        m' = sf(m, i, 0.0);
+    };
+    Grid(vx: r.vx, vy: r.vy, m: r.m)
+}
+
+local compute_affine(c: Mat2, f: Mat2, jp_val: f64) -> Mat2 {
+    hard = snow_hardening(jp_val);
+    mu = 400.0 / 2.4 * hard;
+    lam = 80.0 / (1.2 * 0.6) * hard;
+    rot = polar_rot(f.a00, f.a01, f.a10, f.a11);
+    j_det = f.a00 * f.a11 - f.a01 * f.a10;
+    lj = lam * (j_det - 1.0);
+    two_mu = 2.0 * mu;
+    p00 = two_mu * (f.a00 - rot.a00) + lj * f.a11;
+    p01 = two_mu * (f.a01 + rot.a01) - lj * f.a10;
+    p10 = two_mu * (f.a10 - rot.a01) - lj * f.a01;
+    p11 = two_mu * (f.a11 - rot.a00) + lj * f.a00;
+    pf00 = p00 * f.a00 + p01 * f.a01;
+    pf01 = p00 * f.a10 + p01 * f.a11;
+    pf10 = p10 * f.a00 + p11 * f.a01;
+    pf11 = p10 * f.a10 + p11 * f.a11;
+    sc = -4.0 * 0.0004 * 0.25;
+    Mat2(
+        a00: sc * pf00 + P_MASS * c.a00,
+        a01: sc * pf01 + P_MASS * c.a01,
+        a10: sc * pf10 + P_MASS * c.a10,
+        a11: sc * pf11 + P_MASS * c.a11,
+    )
+}
+
+local bspline_w(f: f64, o: int) -> f64 = if o == 0 { 0.5 * (1.5 - f) * (1.5 - f) } else if o == 1 {
+    0.75 - (f - 1.0) * (f - 1.0)
+} else { 0.5 * (f - 0.5) * (f - 0.5) };
+
+local p2g_scatter_one(g: Grid, bx: int, by: int, fx: f64, fy: f64, vx: f64, vy: f64, aff: Mat2) -> Grid {
+    wx0 = bspline_w(fx, 0);
+    wx1 = bspline_w(fx, 1);
+    wx2 = bspline_w(fx, 2);
+    wy0 = bspline_w(fy, 0);
+    wy1 = bspline_w(fy, 1);
+    wy2 = bspline_w(fy, 2);
+    r = loop k {
+        initial .gvx = g.vx;
+        initial .gvy = g.vy;
+        initial .gm = g.m;
+        while k < 9;
+        oj = k div 3;
+        oi = k mod 3;
+        wx = if oi == 0 { wx0 } else if oi == 1 { wx1 } else { wx2 };
+        wy = if oj == 0 { wy0 } else if oj == 1 { wy1 } else { wy2 };
+        w = wx * wy;
+        dpos_x = (f64(oi) - fx) * (1.0 / 32.0);
+        dpos_y = (f64(oj) - fy) * (1.0 / 32.0);
+        gidx = (by + oj) * GRID_N + (bx + oi);
+        gvx' = sf(gvx, gidx, gf(gvx, gidx) + w * (P_MASS * vx + aff.a00 * dpos_x + aff.a01 * dpos_y));
+        gvy' = sf(gvy, gidx, gf(gvy, gidx) + w * (P_MASS * vy + aff.a10 * dpos_x + aff.a11 * dpos_y));
+        gm' = sf(gm, gidx, gf(gm, gidx) + w * P_MASS);
+    };
+    Grid(vx: r.gvx, vy: r.gvy, m: r.gm)
+}
+
+local p2g_step(ps: Particles, g0: Grid) -> Grid {
+    loop p {
+        initial .g = g0;
+        while p < N_PART;
+        c = Mat2(
+            a00: gf(ps.c_mat, 4 * p),
+            a01: gf(ps.c_mat, 4 * p + 1),
+            a10: gf(ps.c_mat, 4 * p + 2),
+            a11: gf(ps.c_mat, 4 * p + 3),
+        );
+        f = Mat2(
+            a00: gf(ps.f_mat, 4 * p),
+            a01: gf(ps.f_mat, 4 * p + 1),
+            a10: gf(ps.f_mat, 4 * p + 2),
+            a11: gf(ps.f_mat, 4 * p + 3),
+        );
+        aff = compute_affine(c, f, gf(ps.jp, p));
+        gx = gf(ps.pos, 2 * p) * 32.0;
+        gy = gf(ps.pos, 2 * p + 1) * 32.0;
+        bx = floor_int(gx - 0.5);
+        by = floor_int(gy - 0.5);
+        g' = p2g_scatter_one(
+            g,
+            bx,
+            by,
+            gx - f64(bx),
+            gy - f64(by),
+            gf(ps.vel, 2 * p),
+            gf(ps.vel, 2 * p + 1),
+            aff,
+        );
+    }.g
+}
+
+local update_grid(g: Grid) -> Grid {
+    r = loop idx {
+        initial .gvx = g.vx;
+        initial .gvy = g.vy;
+        while idx < 1024;
+        m = gf(g.m, idx);
+        if m > 0.0 {
+            nvx0 = gf(gvx, idx) / m;
+            nvy0 = gf(gvy, idx) / m + DT * -9.8;
+            j = idx div GRID_N;
+            i = idx mod GRID_N;
+            nvx1 = if i < 3 && nvx0 < 0.0 { 0.0 } else { nvx0 };
+            nvx = if i > 28 && nvx1 > 0.0 { 0.0 } else { nvx1 };
+            nvy1 = if j < 3 && nvy0 < 0.0 { 0.0 } else { nvy0 };
+            nvy = if j > 28 && nvy1 > 0.0 { 0.0 } else { nvy1 };
+            gvx' = sf(gvx, idx, nvx);
+            gvy' = sf(gvy, idx, nvy);
+        } else {
+            gvx' = gvx;
+            gvy' = gvy;
+        };
+    };
+    Grid(vx: r.gvx, vy: r.gvy, m: g.m)
+}
+
+local svd_plasticity(nf00: f64, nf01: f64, nf10: f64, nf11: f64, jp_old: f64) -> SvdOut {
+    rot = polar_rot(nf00, nf01, nf10, nf11);
+    rc = rot.a00;
+    rs = rot.a01;
+    s00 = rc * nf00 + rs * nf10;
+    s01 = rc * nf01 + rs * nf11;
+    s11 = (0.0 - rs) * nf01 + rc * nf11;
+    tr = s00 + s11;
+    df = s00 - s11;
+    disc = sqrt_f64(df * df + 4.0 * s01 * s01);
+    sig1 = 0.5 * (tr + disc);
+    sig2 = 0.5 * (tr - disc);
+    v_pair = if abs_f64(s01) > 1.0e-12 {
+        vx0 = sig1 - s11;
+        vlen = sqrt_f64(vx0 * vx0 + s01 * s01);
+        Mat2(a00: vx0 / vlen, a01: s01 / vlen, a10: 0.0, a11: 0.0)
+    } else if s00 < s11 { Mat2(a00: 0.0, a01: 1.0, a10: 0.0, a11: 0.0) } else {
+        Mat2(a00: 1.0, a01: 0.0, a10: 0.0, a11: 0.0)
+    };
+    vc = v_pair.a00;
+    vs = v_pair.a01;
+    cs1 = clamp_f64(sig1, 0.975, 1.0075);
+    cs2 = clamp_f64(sig2, 0.975, 1.0075);
+    sc00 = vc * vc * cs1 + vs * vs * cs2;
+    sc01 = vc * vs * (cs1 - cs2);
+    sc11 = vs * vs * cs1 + vc * vc * cs2;
+    fc = Mat2(
+        a00: rc * sc00 - rs * sc01,
+        a01: rc * sc01 - rs * sc11,
+        a10: rs * sc00 + rc * sc01,
+        a11: rs * sc01 + rc * sc11,
+    );
+    jp_new = clamp_f64(jp_old * (sig1 * sig2) / (cs1 * cs2), 0.1, 20.0);
+    SvdOut(f: fc, jp_new:)
+}
+
+local g2p_gather_one(g: Grid, bx: int, by: int, fx: f64, fy: f64) -> GatherOut {
+    wx0 = bspline_w(fx, 0);
+    wx1 = bspline_w(fx, 1);
+    wx2 = bspline_w(fx, 2);
+    wy0 = bspline_w(fy, 0);
+    wy1 = bspline_w(fy, 1);
+    wy2 = bspline_w(fy, 2);
+    acc = loop k {
+        initial .nvx = 0.0;
+        initial .nvy = 0.0;
+        initial .nc00 = 0.0;
+        initial .nc01 = 0.0;
+        initial .nc10 = 0.0;
+        initial .nc11 = 0.0;
+        while k < 9;
+        oj = k div 3;
+        oi = k mod 3;
+        wx = if oi == 0 { wx0 } else if oi == 1 { wx1 } else { wx2 };
+        wy = if oj == 0 { wy0 } else if oj == 1 { wy1 } else { wy2 };
+        w = wx * wy;
+        dpos_x = (f64(oi) - fx) * (1.0 / 32.0);
+        dpos_y = (f64(oj) - fy) * (1.0 / 32.0);
+        gidx = (by + oj) * GRID_N + (bx + oi);
+        ux = gf(g.vx, gidx);
+        uy = gf(g.vy, gidx);
+        nvx' = nvx + w * ux;
+        nvy' = nvy + w * uy;
+        w4 = 4.0 * 32.0 * 32.0 * w;
+        nc00' = nc00 + w4 * ux * dpos_x;
+        nc01' = nc01 + w4 * ux * dpos_y;
+        nc10' = nc10 + w4 * uy * dpos_x;
+        nc11' = nc11 + w4 * uy * dpos_y;
+    };
+    GatherOut(nvx: acc.nvx, nvy: acc.nvy, c: Mat2(a00: acc.nc00, a01: acc.nc01, a10: acc.nc10, a11: acc.nc11))
+}
+
+local g2p_step(g: Grid, ps: Particles) -> Particles {
+    r = loop p {
+        initial .pos = ps.pos;
+        initial .vel = ps.vel;
+        initial .c_mat = ps.c_mat;
+        initial .f_mat = ps.f_mat;
+        initial .jp = ps.jp;
+        while p < N_PART;
+        x = gf(pos, 2 * p);
+        y = gf(pos, 2 * p + 1);
+        gx = x * 32.0;
+        gy = y * 32.0;
+        bx = floor_int(gx - 0.5);
+        by = floor_int(gy - 0.5);
+        gt = g2p_gather_one(g, bx, by, gx - f64(bx), gy - f64(by));
+        nx = clamp_f64(x + DT * gt.nvx, 3.0 * (1.0 / 32.0), 28.0 * (1.0 / 32.0));
+        ny = clamp_f64(y + DT * gt.nvy, 3.0 * (1.0 / 32.0), 28.0 * (1.0 / 32.0));
+        pos' = sf(sf(pos, 2 * p, nx), 2 * p + 1, ny);
+        vel' = sf(sf(vel, 2 * p, gt.nvx), 2 * p + 1, gt.nvy);
+        cm1 = sf(sf(c_mat, 4 * p, gt.c.a00), 4 * p + 1, gt.c.a01);
+        c_mat' = sf(sf(cm1, 4 * p + 2, gt.c.a10), 4 * p + 3, gt.c.a11);
+        f00 = gf(f_mat, 4 * p);
+        f01 = gf(f_mat, 4 * p + 1);
+        f10 = gf(f_mat, 4 * p + 2);
+        f11 = gf(f_mat, 4 * p + 3);
+        m00 = 1.0 + DT * gt.c.a00;
+        m01 = DT * gt.c.a01;
+        m10 = DT * gt.c.a10;
+        m11 = 1.0 + DT * gt.c.a11;
+        sv = svd_plasticity(
+            m00 * f00 + m01 * f10,
+            m00 * f01 + m01 * f11,
+            m10 * f00 + m11 * f10,
+            m10 * f01 + m11 * f11,
+            gf(jp, p),
+        );
+        fm1 = sf(sf(f_mat, 4 * p, sv.f.a00), 4 * p + 1, sv.f.a01);
+        f_mat' = sf(sf(fm1, 4 * p + 2, sv.f.a10), 4 * p + 3, sv.f.a11);
+        jp' = sf(jp, p, sv.jp_new);
+    };
+    Particles(pos: r.pos, vel: r.vel, c_mat: r.c_mat, f_mat: r.f_mat, jp: r.jp)
+}
+
+local run_sim(steps: int) -> Particles {
+    loop step {
+        initial .ps = init_particles();
+        initial .g = Grid(vx: init_zeros(1024), vy: init_zeros(1024), m: init_zeros(1024));
+        while step < steps;
+        g1 = clear_grid(g);
+        g2 = p2g_step(ps, g1);
+        g3 = update_grid(g2);
+        ps' = g2p_step(g3, ps);
+        g' = g3;
+    }.ps
+}
+
+local summarize_particles(ps: Particles) -> MpmSummary {
+    r = loop p {
+        initial .ke = 0.0;
+        initial .pe = 0.0;
+        initial .mom_x = 0.0;
+        initial .mom_y = 0.0;
+        initial .h = Hash64();
+        while p < N_PART;
+        vx = gf(ps.vel, 2 * p);
+        vy = gf(ps.vel, 2 * p + 1);
+        f00 = gf(ps.f_mat, 4 * p);
+        f01 = gf(ps.f_mat, 4 * p + 1);
+        f10 = gf(ps.f_mat, 4 * p + 2);
+        f11 = gf(ps.f_mat, 4 * p + 3);
+        jp_val = gf(ps.jp, p);
+        ke' = ke + 0.5 * P_MASS * (vx * vx + vy * vy);
+        mom_x' = mom_x + P_MASS * vx;
+        mom_y' = mom_y + P_MASS * vy;
+        hard = snow_hardening(jp_val);
+        mu = 400.0 / 2.4 * hard;
+        lam = 80.0 / (1.2 * 0.6) * hard;
+        rot = polar_rot(f00, f01, f10, f11);
+        d00 = f00 - rot.a00;
+        d01 = f01 + rot.a01;
+        d10 = f10 - rot.a01;
+        d11 = f11 - rot.a00;
+        frob2 = d00 * d00 + d01 * d01 + d10 * d10 + d11 * d11;
+        j_det = f00 * f11 - f01 * f10;
+        pe' = pe + P_MASS * (mu * frob2 + 0.5 * lam * (j_det - 1.0) * (j_det - 1.0));
+        h1 = fnv64_step(h, round_i64(gf(ps.pos, 2 * p) * 1.0e6));
+        h2 = fnv64_step(h1, round_i64(gf(ps.pos, 2 * p + 1) * 1.0e6));
+        h3 = fnv64_step(h2, round_i64(vx * 1.0e6));
+        h4 = fnv64_step(h3, round_i64(vy * 1.0e6));
+        h' = fnv64_step(h4, round_i64(jp_val * 1.0e6));
+    };
+    MpmSummary(ke: r.ke, pe: r.pe, mom_x: r.mom_x, mom_y: r.mom_y, h: r.h)
+}
+
+local hex_digit(n: int) -> Utf8String = match n {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        if b >= 48 && b <= 57 {
+            acc' = acc * 10 + (b - 48);
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// Entry point for the 2D MLS-MPM snow continuum elasticity benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    steps = BASE_STEPS * scale;
+    ps = run_sim(steps);
+    s = summarize_particles(ps);
+    ke_e6 = round_i64(s.ke * 1.0e6);
+    pe_e6 = round_i64(s.pe * 1.0e6);
+    px_e6 = round_i64(s.mom_x * 1.0e6);
+    py_e6 = round_i64(s.mom_y * 1.0e6);
+    hex = u32_hex(s.h.hi) ++ u32_hex(s.h.lo);
+    m.stdout <- "bench=mpm_snow_2d_sim scale=${scale} n=${GRID_N} particles=${N_PART} steps=${steps}\n"
+        ++ "result ke_e6=${ke_e6} pe_e6=${pe_e6} px_e6=${px_e6} py_e6=${py_e6} fnv64=${hex}\n";
+    0
+}

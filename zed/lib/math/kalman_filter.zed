@@ -1,0 +1,472 @@
+//! Pure-Zed (`PortCaps = []`) Discrete Linear & Extended Kalman Filter (`zed/lib/math/kalman_filter.zed`).
+//!
+//! Provides discrete-time prediction (with or without control input), Cholesky-based innovation factorization
+//! and gain solve (no explicit matrix inversion), Mahalanobis chi-squared outlier gating, Joseph-form
+//! stabilized covariance update `P+ = (I - K H) P (I - K H)^T + K R K^T`, and Extended Kalman Filter (EKF)
+//! prediction/update over `math.linalg.Mat` with fail-closed
+//! `#dimMismatch | #notPosDef | #singular | #invalidParam` error tags.
+
+import math.{abs_f64, sqrt_newton_f64};
+import math.linalg.{Mat, mat_add, mat_eye, mat_mul, mat_sub, mat_transpose, mat_vec_mul, mat_zeros};
+
+/// Fail-closed Kalman filter error tags.
+type KalmanErr = #dimMismatch | #notPosDef | #singular | #invalidParam;
+
+/// Named numerical tolerances avoiding bare magic literals.
+local KF_TOL = { #symTol -> 1e-9, #cholEps -> 1e-13, #relCholEps -> 1e-13, #pivotEps -> 1e-14 };
+
+/// Kalman filter state holding mean vector `x` (`n`) and covariance matrix `p` (`n x n`).
+struct KfState { x: [f64], p: Mat }
+
+/// Innovation analysis: residual `y`, covariance `s`, lower Cholesky factor `s_chol`, and squared Mahalanobis
+/// distance `mahalanobis_sq = y^T S^{-1} y`.
+struct KfInnovation { y: [f64], s: Mat, s_chol: Mat, mahalanobis_sq: f64 }
+
+/// Result of a discrete linear or extended Kalman measurement update.
+struct KfUpdateResult {
+    state: KfState,
+    gain: Mat,
+    innovation: [f64],
+    s: Mat,
+    mahalanobis_sq: f64,
+    accepted: bool,
+}
+
+local get_f(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_f(n: int) -> [f64] = for _i in 0..<if n < 0 { 0 } else { n } { 0.0 };
+
+local sqrt_f(x: f64) -> f64 = sqrt_newton_f64(x) else #domainError -> @sentinel 0.0;
+
+local max_f(a: f64, b: f64) -> f64 = if a >= b { a } else { b };
+
+local is_finite_f(x: f64) -> bool = x == x && x - x == 0.0;
+
+local all_finite(a: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < a.len;
+    ok' = is_finite_f(get_f(a, i));
+}.ok;
+
+local mat_valid(m: Mat) -> bool = m.rows >= 0 && m.cols >= 0 && m.rows * m.cols == m.data.len;
+
+local state_valid(st: KfState) -> bool = st.x.len > 0
+    && mat_valid(st.p)
+    && st.p.rows == st.x.len
+    && st.p.cols == st.x.len;
+
+local vec_add(a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len { get_f(a, i) + get_f(b, i) };
+
+local vec_sub(a: [f64], b: [f64]) -> [f64] = for i in 0..<a.len { get_f(a, i) - get_f(b, i) };
+
+local vec_dot_raw(a: [f64], b: [f64]) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < a.len;
+    acc' = acc + get_f(a, i) * get_f(b, i);
+}.acc;
+
+local mat_is_symmetric(a: Mat) -> bool {
+    n = a.rows;
+    loop i {
+        initial .ok = true;
+        while ok && i < n;
+        ok' = loop j {
+            initial .rok = true;
+            while rok && j < i;
+            vij = get_f(a.data, i * n + j);
+            vji = get_f(a.data, j * n + i);
+            rok' = is_finite_f(vij)
+                && is_finite_f(vji)
+                && abs_f64(vij - vji) <= KF_TOL[#symTol] * (1.0 + abs_f64(vij) + abs_f64(vji));
+        }.rok;
+    }.ok
+}
+
+local mat_max_abs(a: Mat) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < a.data.len;
+    v = abs_f64(get_f(a.data, i));
+    mx' = if v > mx { v } else { mx };
+}.mx;
+
+local mat_sym_raw(m: Mat) -> Mat {
+    n = m.rows;
+    d = for idx in 0..<n * n {
+        r = idx div n;
+        c = idx mod n;
+        0.5 * (get_f(m.data, r * n + c) + get_f(m.data, c * n + r))
+    };
+    Mat(rows: n, cols: n, data: d)
+}
+
+/// Constructs a validated [KfState] from mean vector `x` (`n > 0`) and square covariance `p` (`n x n`).
+/// ## Returns
+/// [KfState], `#dimMismatch` on empty/mismatched shapes, or `#invalidParam` on non-finite entries.
+kf_new(x: [f64], p: Mat) -> KfState | #dimMismatch | #invalidParam {
+    if x.len == 0 || !mat_valid(p) || p.rows != x.len || p.cols != x.len { #dimMismatch } else if !all_finite(
+        x,
+    )
+        || !all_finite(p.data) { #invalidParam } else { KfState(x:, p:) }
+}
+
+/// Symmetrizes a square matrix `m` via `0.5 * (m + m^T)`, failing closed with `#dimMismatch` if non-square.
+kf_symmetrize(m: Mat) -> Mat | #dimMismatch = if !mat_valid(m) || m.rows != m.cols { #dimMismatch } else {
+    mat_sym_raw(m)
+};
+
+/// Computes the lower-triangular Cholesky factor `L` (`s = L * L^T`) for innovation covariance `s`.
+/// Distinguishes singular/rank-deficient pivots (`#singular`) from asymmetric or indefinite matrices
+/// (`#notPosDef`).
+kf_chol_factor(s: Mat) -> Mat | #dimMismatch | #notPosDef | #singular {
+    if !mat_valid(s) || s.rows != s.cols || s.rows == 0 { #dimMismatch } else if !all_finite(s.data)
+        || !mat_is_symmetric(s) { #notPosDef } else {
+        n = s.rows;
+        sym = mat_sym_raw(s);
+        eps = max_f(KF_TOL[#cholEps], mat_max_abs(sym) * KF_TOL[#relCholEps]);
+        st = loop i {
+            initial .ld = zeros_f(n * n);
+            initial .status = 0;
+            while status == 0 && i < n;
+            row_st = loop j {
+                initial .arr = ld;
+                initial .rstat = 0;
+                while rstat == 0 && j <= i;
+                dot = loop k {
+                    initial .acc = 0.0;
+                    while k < j;
+                    acc' = acc + get_f(arr, i * n + k) * get_f(arr, j * n + k);
+                }.acc;
+                diff = get_f(sym.data, i * n + j) - dot;
+                if i == j {
+                    if !is_finite_f(diff) || diff < 0.0 - eps {
+                        rstat' = 2;
+                    } else if diff <= eps {
+                        rstat' = 1;
+                    } else {
+                        arr' = set_f(arr, i * n + j, sqrt_f(diff));
+                    };
+                } else {
+                    arr' = set_f(arr, i * n + j, diff / get_f(arr, j * n + j));
+                };
+            };
+            ld' = row_st.arr;
+            status' = row_st.rstat;
+        };
+        if st.status == 1 { #singular } else if st.status == 2 { #notPosDef } else {
+            Mat(rows: n, cols: n, data: st.ld)
+        }
+    }
+}
+
+/// Solves lower-triangular system `l * y = b` via forward substitution, failing closed on `#singular`.
+kf_chol_solve_lower(l: Mat, b: [f64]) -> [f64] | #dimMismatch | #singular {
+    if !mat_valid(l) || l.rows != l.cols || l.rows == 0 || l.rows != b.len { #dimMismatch } else {
+        n = l.rows;
+        fwd = loop i {
+            initial .y = zeros_f(n);
+            initial .sing = false;
+            while !sing && i < n;
+            diag = get_f(l.data, i * n + i);
+            if !(abs_f64(diag) > KF_TOL[#pivotEps]) {
+                sing' = true;
+            } else {
+                dot = loop k {
+                    initial .acc = 0.0;
+                    while k < i;
+                    acc' = acc + get_f(l.data, i * n + k) * get_f(y, k);
+                }.acc;
+                y' = set_f(y, i, (get_f(b, i) - dot) / diag);
+            };
+        };
+        if fwd.sing { #singular } else { fwd.y }
+    }
+}
+
+/// Solves `(l * l^T) * x = b` via forward and backward triangular substitution.
+kf_chol_solve_vec(l: Mat, b: [f64]) -> [f64] | #dimMismatch | #singular = match kf_chol_solve_lower(l, b) {
+    #dimMismatch -> #dimMismatch,
+    #singular -> #singular,
+    y -> {
+        n = l.rows;
+        loop step {
+            initial .x = zeros_f(n);
+            while step < n;
+            i = n - 1 - step;
+            dot = loop k {
+                initial .acc = 0.0;
+                while k < n;
+                if k > i {
+                    acc' = acc + get_f(l.data, k * n + i) * get_f(x, k);
+                };
+            }.acc;
+            x' = set_f(x, i, (get_f(y, i) - dot) / get_f(l.data, i * n + i));
+        }.x
+    },
+};
+
+/// Solves `(l * l^T) * X = b` for a matrix right-hand side `b` (`m x k`), returning `X` (`m x k`).
+kf_chol_solve_mat(l: Mat, b: Mat) -> Mat | #dimMismatch | #singular {
+    if !mat_valid(l) || !mat_valid(b) || l.rows != l.cols || l.rows == 0 || l.rows != b.rows {
+        #dimMismatch
+    } else {
+        m = b.rows;
+        k = b.cols;
+        st = loop col {
+            initial .out = zeros_f(m * k);
+            initial .sing = false;
+            while !sing && col < k;
+            rhs = for r in 0..<m { get_f(b.data, r * k + col) };
+            match kf_chol_solve_vec(l, rhs) {
+                #dimMismatch -> {
+                    sing' = true;
+                },
+                #singular -> {
+                    sing' = true;
+                },
+                sol -> {
+                    out' = loop r {
+                        initial .arr = out;
+                        while r < m;
+                        arr' = set_f(arr, r * k + col, get_f(sol, r));
+                    }.arr;
+                },
+            };
+        };
+        if st.sing { #singular } else { Mat(rows: m, cols: k, data: st.out) }
+    }
+}
+
+/// Computes squared Mahalanobis distance `y^T S^{-1} y = ||L^{-1} y||_2^2` via Cholesky factorization.
+kf_mahalanobis_sq(y: [f64], s: Mat) -> f64 | #dimMismatch | #notPosDef | #singular {
+    if y.len == 0 || !mat_valid(s) || s.rows != s.cols || s.rows != y.len { #dimMismatch } else {
+        match kf_chol_factor(s) {
+            #dimMismatch -> #dimMismatch,
+            #notPosDef -> #notPosDef,
+            #singular -> #singular,
+            l -> match kf_chol_solve_lower(l, y) {
+                #dimMismatch -> #dimMismatch,
+                #singular -> #singular,
+                w -> vec_dot_raw(w, w),
+            },
+        }
+    }
+}
+
+/// Computes the Joseph-form stabilized posterior covariance:
+/// `P+ = sym((I - K * H) * P * (I - K * H)^T + K * R * K^T)`.
+kf_joseph_cov(p: Mat, k: Mat, h: Mat, r: Mat) -> Mat | #dimMismatch {
+    if !mat_valid(p) || !mat_valid(k) || !mat_valid(h) || !mat_valid(r) { #dimMismatch } else if p.rows
+        != p.cols
+        || k.rows != p.rows
+        || h.cols != p.rows { #dimMismatch } else if k.cols != h.rows
+        || r.rows != h.rows
+        || r.cols != h.rows { #dimMismatch } else {
+        kh = match mat_mul(k, h) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        a = match mat_sub(mat_eye(p.rows), kh) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        ap = match mat_mul(a, p) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        apa = match mat_mul(ap, mat_transpose(a)) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        kr = match mat_mul(k, r) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        krk = match mat_mul(kr, mat_transpose(k)) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        raw = match mat_add(apa, krk) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+        mat_sym_raw(raw)
+    }
+}
+
+local predict_cov(p: Mat, f: Mat, q: Mat) -> Mat {
+    fp = match mat_mul(f, p) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+    fpf = match mat_mul(fp, mat_transpose(f)) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+    raw = match mat_add(fpf, q) { #dimMismatch -> @sentinel mat_zeros(0, 0), m -> m };
+    mat_sym_raw(raw)
+}
+
+/// Discrete linear Kalman prediction without control input: `x- = F x`, `P- = sym(F P F^T + Q)`.
+kf_predict(st: KfState, f: Mat, q: Mat) -> KfState | #dimMismatch | #invalidParam {
+    n = st.x.len;
+    if !state_valid(st) || !mat_valid(f) || !mat_valid(q) { #dimMismatch } else if f.rows != n
+        || f.cols != n
+        || q.rows != n
+        || q.cols != n { #dimMismatch } else if !all_finite(st.x)
+        || !all_finite(st.p.data)
+        || !all_finite(f.data)
+        || !all_finite(q.data) { #invalidParam } else {
+        x_next = match mat_vec_mul(f, st.x) { #dimMismatch -> @sentinel [], v -> v };
+        KfState(x: x_next, p: predict_cov(st.p, f, q))
+    }
+}
+
+/// Discrete linear Kalman prediction with control input: `x- = F x + B u`, `P- = sym(F P F^T + Q)`.
+kf_predict_control(st: KfState, f: Mat, b: Mat, u: [f64], q: Mat) -> KfState | #dimMismatch | #invalidParam {
+    n = st.x.len;
+    if !state_valid(st) || !mat_valid(f) || !mat_valid(b) || !mat_valid(q) { #dimMismatch } else if f.rows
+        != n
+        || f.cols != n
+        || b.rows != n
+        || b.cols != u.len
+        || q.rows != n
+        || q.cols != n { #dimMismatch } else if !all_finite(st.x)
+        || !all_finite(st.p.data)
+        || !all_finite(f.data)
+        || !all_finite(b.data)
+        || !all_finite(u)
+        || !all_finite(q.data) { #invalidParam } else {
+        fx = match mat_vec_mul(f, st.x) { #dimMismatch -> @sentinel [], v -> v };
+        bu = match mat_vec_mul(b, u) { #dimMismatch -> @sentinel [], v -> v };
+        KfState(x: vec_add(fx, bu), p: predict_cov(st.p, f, q))
+    }
+}
+
+/// Discrete Extended Kalman Filter prediction given propagated mean `f_x = f(x, u)` and Jacobian `f_jac`.
+ekf_predict(st: KfState, f_x: [f64], f_jac: Mat, q: Mat) -> KfState | #dimMismatch | #invalidParam {
+    n = st.x.len;
+    if !state_valid(st) || f_x.len != n || !mat_valid(f_jac) || !mat_valid(q) {
+        #dimMismatch
+    } else if f_jac.rows != n || f_jac.cols != n || q.rows != n || q.cols != n {
+        #dimMismatch
+    } else if !all_finite(st.p.data) || !all_finite(f_x) || !all_finite(f_jac.data) || !all_finite(q.data) {
+        #invalidParam
+    } else { KfState(x: f_x, p: predict_cov(st.p, f_jac, q)) }
+}
+
+local innovation_core(st: KfState, y: [f64], h: Mat, r: Mat) -> KfInnovation
+    | #dimMismatch
+    | #notPosDef
+    | #singular {
+    n = st.x.len;
+    m = y.len;
+    if !state_valid(st) || m == 0 || !mat_valid(h) || !mat_valid(r) { #dimMismatch } else if h.rows != m
+        || h.cols != n
+        || r.rows != m
+        || r.cols != m { #dimMismatch } else if !all_finite(y)
+        || !all_finite(st.p.data)
+        || !all_finite(h.data)
+        || !all_finite(r.data) { #notPosDef } else {
+        hp = match mat_mul(h, st.p) { #dimMismatch -> @sentinel mat_zeros(0, 0), mx -> mx };
+        hph = match mat_mul(hp, mat_transpose(h)) { #dimMismatch -> @sentinel mat_zeros(0, 0), mx -> mx };
+        s_raw = match mat_add(hph, r) { #dimMismatch -> @sentinel mat_zeros(0, 0), mx -> mx };
+        match kf_chol_factor(s_raw) {
+            #dimMismatch -> #dimMismatch,
+            #notPosDef -> #notPosDef,
+            #singular -> #singular,
+            l -> match kf_chol_solve_lower(l, y) {
+                #dimMismatch -> #dimMismatch,
+                #singular -> #singular,
+                w -> KfInnovation(y:, s: mat_sym_raw(s_raw), s_chol: l, mahalanobis_sq: vec_dot_raw(w, w)),
+            },
+        }
+    }
+}
+
+/// Computes linear innovation `y = z - H x`, covariance `S = H P H^T + R`, Cholesky factor, and `d^2`.
+kf_innovation(st: KfState, z: [f64], h: Mat, r: Mat) -> KfInnovation | #dimMismatch | #notPosDef | #singular {
+    if !state_valid(st) || !mat_valid(h) || h.cols != st.x.len || h.rows != z.len { #dimMismatch } else {
+        hx = match mat_vec_mul(h, st.x) { #dimMismatch -> @sentinel [], v -> v };
+        innovation_core(st, vec_sub(z, hx), h, r)
+    }
+}
+
+/// Computes EKF innovation `y = z - h(x)`, covariance `S = H P H^T + R`, Cholesky factor, and `d^2`.
+kf_innovation_ekf(st: KfState, z: [f64], h_x: [f64], h_jac: Mat, r: Mat) -> KfInnovation
+    | #dimMismatch
+    | #notPosDef
+    | #singular = if z.len != h_x.len { #dimMismatch } else {
+    innovation_core(st, vec_sub(z, h_x), h_jac, r)
+};
+
+local update_core(st: KfState, y: [f64], h: Mat, r: Mat, use_gate: bool, gate_sq: f64) -> KfUpdateResult
+    | #dimMismatch
+    | #notPosDef
+    | #singular
+    | #invalidParam {
+    if use_gate && (!is_finite_f(gate_sq) || gate_sq < 0.0) { #invalidParam } else {
+        match innovation_core(st, y, h, r) {
+            #dimMismatch -> #dimMismatch,
+            #notPosDef -> #notPosDef,
+            #singular -> #singular,
+            inn -> if use_gate && inn.mahalanobis_sq > gate_sq {
+                KfUpdateResult(
+                    state: st,
+                    gain: mat_zeros(st.x.len, y.len),
+                    innovation: inn.y,
+                    s: inn.s,
+                    mahalanobis_sq: inn.mahalanobis_sq,
+                    accepted: false,
+                )
+            } else {
+                hp = match mat_mul(h, st.p) { #dimMismatch -> @sentinel mat_zeros(0, 0), mx -> mx };
+                match kf_chol_solve_mat(inn.s_chol, hp) {
+                    #dimMismatch -> #dimMismatch,
+                    #singular -> #singular,
+                    kt -> {
+                        k = mat_transpose(kt);
+                        dx = match mat_vec_mul(k, inn.y) { #dimMismatch -> @sentinel [], v -> v };
+                        p_new = match kf_joseph_cov(st.p, k, h, r) {
+                            #dimMismatch -> @sentinel mat_zeros(0, 0),
+                            mx -> mx,
+                        };
+                        KfUpdateResult(
+                            state: KfState(x: vec_add(st.x, dx), p: p_new),
+                            gain: k,
+                            innovation: inn.y,
+                            s: inn.s,
+                            mahalanobis_sq: inn.mahalanobis_sq,
+                            accepted: true,
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Discrete linear Kalman measurement update using Cholesky innovation solve and Joseph-form covariance.
+kf_update(st: KfState, z: [f64], h: Mat, r: Mat) -> KfUpdateResult | #dimMismatch | #notPosDef | #singular {
+    if !state_valid(st) || !mat_valid(h) || h.cols != st.x.len || h.rows != z.len { #dimMismatch } else {
+        hx = match mat_vec_mul(h, st.x) { #dimMismatch -> @sentinel [], v -> v };
+        match update_core(st, vec_sub(z, hx), h, r, false, 0.0) {
+            #dimMismatch -> #dimMismatch,
+            #notPosDef -> #notPosDef,
+            #singular -> #singular,
+            #invalidParam -> #dimMismatch,
+            res -> res,
+        }
+    }
+}
+
+/// Mahalanobis-gated discrete linear Kalman update; rejects measurement when `y^T S^{-1} y > gate_sq`.
+kf_update_gated(st: KfState, z: [f64], h: Mat, r: Mat, gate_sq: f64) -> KfUpdateResult
+    | #dimMismatch
+    | #notPosDef
+    | #singular
+    | #invalidParam {
+    if !state_valid(st) || !mat_valid(h) || h.cols != st.x.len || h.rows != z.len { #dimMismatch } else {
+        hx = match mat_vec_mul(h, st.x) { #dimMismatch -> @sentinel [], v -> v };
+        update_core(st, vec_sub(z, hx), h, r, true, gate_sq)
+    }
+}
+
+/// Discrete Extended Kalman Filter measurement update using nonlinear prediction `h_x` and Jacobian `h_jac`.
+ekf_update(st: KfState, z: [f64], h_x: [f64], h_jac: Mat, r: Mat) -> KfUpdateResult
+    | #dimMismatch
+    | #notPosDef
+    | #singular {
+    if z.len != h_x.len { #dimMismatch } else {
+        match update_core(st, vec_sub(z, h_x), h_jac, r, false, 0.0) {
+            #dimMismatch -> #dimMismatch,
+            #notPosDef -> #notPosDef,
+            #singular -> #singular,
+            #invalidParam -> #dimMismatch,
+            res -> res,
+        }
+    }
+}
+
+/// Mahalanobis-gated EKF measurement update; rejects outlier when `y^T S^{-1} y > gate_sq`.
+ekf_update_gated(st: KfState, z: [f64], h_x: [f64], h_jac: Mat, r: Mat, gate_sq: f64) -> KfUpdateResult
+    | #dimMismatch
+    | #notPosDef
+    | #singular
+    | #invalidParam = if z.len != h_x.len { #dimMismatch } else {
+    update_core(st, vec_sub(z, h_x), h_jac, r, true, gate_sq)
+};
