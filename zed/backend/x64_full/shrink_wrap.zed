@@ -1,46 +1,32 @@
 //! Early-return shrink-wrapping before prologue for `zed/backend/x64_full/` (`PortCaps = []`, DOCS/TODO
 //! §10.5).
 //!
-//! Detects closed base-case early-return prefixes (`if arg cmp C { return base }`, including swapped
-//! `C cmp arg`, false-branch base returns, and returning either a constant or any register-passed parameter)
-//! with zero other incoming CFG edges and zero entry-block side effects, and emits them BEFORE callee-saved
-//! pushes, frame setup, and stack-depth guards.
+//! Detects closed base-case early-return prefixes (`if arg cmp C { return base }`, swapped `C cmp arg`,
+//! two-parameter `arg0 cmp arg1`, false-branch base returns, hoisted block-0 constants, `f64` returns, and
+//! 2-word `IR_RET_WORD` returns) with zero other incoming CFG edges and zero entry-block side effects, and
+//! emits them BEFORE callee-saved pushes, frame setup, and stack-depth guards.
 
-import bytes_util.{fill_ints, fits_i32, gi, patch_i32, si};
-import inst.{OP, REG, inst_ri, inst_rr, inst_zero, mk_inst};
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
 import ir.{IR, IrFunc, TY, ra_sysv_gpr_arg};
 import lower_bigint.{BI_RELOC};
-import lower_ops.{emit_const_gpr};
-import par_copy.{emit1};
 import x64_abi_consts.{ABI};
-import x64_enc_consts.{REGBITS, WIDTH};
+import x64_enc_consts.{REGBITS};
+import x64_shrink_ifconv_helpers.{SW_IF_K, sw_emit_early_prefix_ext, sw_if_swap_cc, sw_match_base_ret_ext};
 
 /// Shrink-wrapping CFG thresholds and sentinel constants.
-local SW_K = { #min_blocks -> 3, #min_entry_len -> 2, #const_ret_len -> 2, #cc_inv_bit -> 1, #no_vreg -> -1 };
-
-/// Bijective involution swapping x86-64 condition codes (`inst.CC`) for `C cmp arg` -> `arg swap(cmp) C`.
-local CC_SWAP = {
-    2 <-> 7,
-    3 <-> 6,
-    4 <-> 4,
-    5 <-> 5,
-    6 <-> 3,
-    7 <-> 2,
-    12 <-> 15,
-    13 <-> 14,
-    14 <-> 13,
-    15 <-> 12,
-};
+local SW_K = { #min_blocks -> 3, #min_entry_len -> 2, #cc_inv_bit -> 1, #no_vreg -> -1 };
 
 /// Verified closed base-case early-return prefix eligible for pre-prologue emission.
 ///
 /// ## Fields
-/// - [arg_reg]: Incoming SysV AMD64 argument GPR holding the compared parameter.
-/// - [cmp_imm]: Signed 32-bit comparison constant `C`.
+/// - [arg_reg]: Incoming SysV AMD64 argument GPR (`0..=15`) or packed reg-pair (`16 + r0 + 16 * r1`).
+/// - [cmp_imm]: Signed 32-bit comparison constant `C` (`0` for reg-pair compares).
 /// - [cc]: x86-64 condition code (`0..=15`) triggering the base-case return.
-/// - [ret_is_const]: `true` when returning constant [ret_val], `false` when returning [ret_reg].
-/// - [ret_val]: Constant return value when [ret_is_const] is `true`.
-/// - [ret_reg]: Incoming SysV AMD64 argument GPR returned when [ret_is_const] is `false`.
+/// - [ret_is_const]: `true` when returning constant [ret_val] (or word-const lo), `false` for reg return.
+/// - [ret_val]: Constant return value (or `f64` raw bits / word const) when applicable.
+/// - [ret_reg]: Incoming SysV AMD64 argument GPR (`0..=15`) or extended f64/word return encoding.
 /// - [base_blk]: Basic block ID of the closed base-case return block.
 /// - [slow_blk]: Basic block ID of the slow-path continuation block.
 /// - [cmp_vreg]: Entry-block `IR_CMP` vreg ID elided when lowering block 0.
@@ -93,73 +79,56 @@ x64_count_block_preds(fn: IrFunc) -> [int] {
     }.preds
 }
 
-/// Swaps comparison direction when rewriting `C cmp arg` to `arg swap(cmp) C` (`-1` if not swappable).
-local swap_x64_cc(cc: int) -> int = CC_SWAP[cc] else #notFound -> @sentinel SW_K[#no_vreg];
-
-/// Checks that entry block 0 contains only pure prefix ops (`param`, `const_i64`, and [cmp_v]) before `br_if`
-/// at [ti], guaranteeing zero skipped side effects on the pre-prologue early-return path.
+/// Checks that entry block 0 contains only pure prefix ops (`param`, `const_i64`, `const_f64`, and [cmp_v])
+/// before `br_if` at [ti], guaranteeing zero skipped side effects on the pre-prologue early-return path.
 local entry_prefix_is_pure(fn: IrFunc, b0_st: int, ti: int, cmp_v: int) -> bool = loop {
     initial .ok = true;
     initial idx = b0_st;
     while idx < ti && ok;
     op = gi(fn.ops, idx, SW_K[#no_vreg]);
-    if !(op == IR[#param] || op == IR[#const_i64] || idx == cmp_v) {
+    if !(op == IR[#param] || op == IR[#const_i64] || op == IR[#const_f64] || idx == cmp_v) {
         ok' = false;
     };
     idx' = idx + 1;
 }.ok;
 
-/// Extracts `(ok, arg_reg, cmp_imm, eff_cc)` from `IR_CMP` at [cmp_v] for either `arg cmp C` or `C cmp arg`.
+/// Extracts `(ok, arg_reg, cmp_imm, eff_cc)` from `IR_CMP` at [cmp_v] for `arg cmp C`, `C cmp arg`, or
+/// two-parameter `arg0 cmp arg1`.
 local match_x64_cmp_imm(fn: IrFunc, cmp_v: int) -> (bool, int, int, int) {
     none = SW_K[#no_vreg];
     u0 = gi(fn.a0, cmp_v, none);
     u1 = gi(fn.a1, cmp_v, none);
     cc = gi(fn.a2, cmp_v, none);
+    o0 = gi(fn.ops, u0, none);
+    o1 = gi(fn.ops, u1, none);
+    t0 = gi(fn.types, u0, none);
+    t1 = gi(fn.types, u1, none);
     if gi(fn.ops, cmp_v, none) != IR[#cmp]
         || !fn.cryptosafe && gi(fn.imm, cmp_v, 0) == BI_RELOC[#ir_int_checked]
         || cc < 0
-        || cc > REGBITS[#cc_max] { (false, 0, 0, 0) } else if gi(fn.ops, u0, none) == IR[#param]
-        && gi(fn.types, u0, none) == TY[#i64]
-        && gi(fn.ops, u1, none) == IR[#const_i64] {
+        || cc > REGBITS[#cc_max] { (false, 0, 0, 0) } else if o0 == IR[#param]
+        && t0 == TY[#i64]
+        && o1 == IR[#const_i64] {
         p_idx = gi(fn.imm, u0, none);
         c_val = gi(fn.imm, u1, 0);
         if p_idx >= 0 && p_idx < ABI[#sysv_gpr_arg_max] && fits_i32(c_val) {
             (true, ra_sysv_gpr_arg(p_idx), c_val, cc)
         } else { (false, 0, 0, 0) }
-    } else if gi(fn.ops, u1, none) == IR[#param]
-        && gi(fn.types, u1, none) == TY[#i64]
-        && gi(fn.ops, u0, none) == IR[#const_i64] {
+    } else if o1 == IR[#param] && t1 == TY[#i64] && o0 == IR[#const_i64] {
         p_idx = gi(fn.imm, u1, none);
         c_val = gi(fn.imm, u0, 0);
-        sw = swap_x64_cc(cc);
+        sw = sw_if_swap_cc(cc);
         if p_idx >= 0 && p_idx < ABI[#sysv_gpr_arg_max] && fits_i32(c_val) && sw >= 0 {
             (true, ra_sysv_gpr_arg(p_idx), c_val, sw)
         } else { (false, 0, 0, 0) }
+    } else if o0 == IR[#param] && t0 == TY[#i64] && o1 == IR[#param] && t1 == TY[#i64] {
+        p0 = gi(fn.imm, u0, none);
+        p1 = gi(fn.imm, u1, none);
+        if p0 >= 0 && p0 < ABI[#sysv_gpr_arg_max] && p1 >= 0 && p1 < ABI[#sysv_gpr_arg_max] {
+            enc = SW_IF_K[#arg_pair_base] + ra_sysv_gpr_arg(p0) + ABI[#reg_count] * ra_sysv_gpr_arg(p1);
+            (true, enc, 0, cc)
+        } else { (false, 0, 0, 0) }
     } else { (false, 0, 0, 0) }
-}
-
-/// Validates that [blk] is a closed pure early-return block returning a constant `i64` or any register-passed
-/// `i64` parameter. Returns `(ok, ret_is_const, ret_val, ret_reg)`.
-local match_base_ret_blk(fn: IrFunc, blk: int) -> (bool, bool, int, int) {
-    none = SW_K[#no_vreg];
-    st = gi(fn.block_start, blk, 0);
-    ln = gi(fn.block_len, blk, 0);
-    if ln == 1 && gi(fn.ops, st, none) == IR[#ret] {
-        rv = gi(fn.a0, st, none);
-        p_idx = gi(fn.imm, rv, none);
-        if gi(fn.ops, rv, none) == IR[#param]
-            && gi(fn.types, rv, none) == TY[#i64]
-            && p_idx >= 0
-            && p_idx < ABI[#sysv_gpr_arg_max] { (true, false, 0, ra_sysv_gpr_arg(p_idx)) } else {
-            (false, false, 0, 0)
-        }
-    } else if ln == SW_K[#const_ret_len]
-        && gi(fn.ops, st, none) == IR[#const_i64]
-        && gi(fn.ops, st + 1, none) == IR[#ret]
-        && gi(fn.a0, st + 1, none) == st
-        && gi(fn.types, st, none) == TY[#i64] { (true, true, gi(fn.imm, st, 0), 0) } else {
-        (false, false, 0, 0)
-    }
 }
 
 /// Builds an [X64EarlyReturnPlan] if [base_blk] has a single predecessor and is a pure base-case return.
@@ -173,7 +142,7 @@ local try_base_blk(
     slow_blk: int,
     cmp_vreg: int,
 ) -> X64EarlyReturnPlan | #noShrinkWrap = if gi(preds, base_blk, 0) != 1 { #noShrinkWrap } else {
-    (ok, ret_is_const, ret_val, ret_reg) = match_base_ret_blk(fn, base_blk);
+    (ok, ret_is_const, ret_val, ret_reg) = sw_match_base_ret_ext(fn, base_blk);
     if ok {
         X64EarlyReturnPlan(
             arg_reg:,
@@ -242,14 +211,12 @@ x64_detect_early_return_prefix(fn: IrFunc) -> X64EarlyReturnPlan | #noShrinkWrap
     }
 }
 
-/// Emits the pre-prologue early-return fast path (`cmp arg, C; j!cc slow; mov rax, base; ret; slow:`).
-x64_emit_early_return_prefix(plan: X64EarlyReturnPlan) -> [int] {
-    inv_cc = bitXor(plan.cc, SW_K[#cc_inv_bit]);
-    b0 = emit1([], inst_ri(OP[#cmp_ri], plan.arg_reg, plan.cmp_imm));
-    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, inv_cc, 0, 0));
-    j_off = b1.len - WIDTH[#imm32_bytes];
-    b2 = if plan.ret_is_const { emit_const_gpr(b1, REG[#rax], plan.ret_val) } else if plan.ret_reg
-        == REG[#rax] { b1 } else { emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], plan.ret_reg)) };
-    b3 = emit1(b2, inst_zero(OP[#ret]));
-    patch_i32(b3, j_off, b3.len - (j_off + WIDTH[#imm32_bytes]))
-}
+/// Emits the pre-prologue early-return fast path (`cmp ...; j!cc slow; <ret_val>; ret; slow:`).
+x64_emit_early_return_prefix(plan: X64EarlyReturnPlan) -> [int] = sw_emit_early_prefix_ext(
+    plan.arg_reg,
+    plan.cmp_imm,
+    plan.cc,
+    plan.ret_is_const,
+    plan.ret_val,
+    plan.ret_reg,
+);

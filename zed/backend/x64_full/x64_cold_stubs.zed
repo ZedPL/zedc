@@ -2,12 +2,22 @@
 //! fused `cmp + br_if` / checked-int fast-path lowering helpers for `zed/backend/x64_full/`.
 //!
 //! Pure module (`PortCaps = []`). Keeps hot basic blocks compact by deferring rare BigInt/RC slow calls to
-//! trailing [ColdStub]s while maintaining strictly monotonic `lbl_offs` and ascending `fix_offs`.
+//! trailing [ColdStub]s with per-site exact live-register save/restore while maintaining strictly monotonic
+//! `lbl_offs` and ascending `fix_offs`.
+
+PortCaps = [];
 
 import bytes_util.{EXT_OP, gi, si};
 import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
 import ir.{IR, IrFunc, RegAllocPlan, TY};
-import liveness.{call_out_stack_slots, cold_save_fits, collect_cold_save_regs, is_cold_preserving_call};
+import ir_validate.{ir_build_block_map};
+import liveness.{
+    call_out_stack_slots,
+    cold_save_fits,
+    collect_cold_save_regs,
+    compute_liveness,
+    is_cold_preserving_call,
+};
 import lower_abi.{marshal_call_args};
 import lower_bigint.{
     BI_RELOC,
@@ -22,6 +32,7 @@ import superopt_peephole_core.{X64SuperoptAna};
 import x64_abi_consts.{ABI};
 import x64_enc_consts.{WIDTH};
 import x64_fast_lower.{FAST_K, fast_emit_cmp_flags, fast_emit_jcc_pair, reg_or_load};
+import x64_shrink_ifconv_helpers.{collect_cold_save_regs_at, emit_cold_save_regs};
 
 /// Relocation kinds and XMM return-register index shared with `lower.zed`.
 local STUB_K = { #none -> -1, #xmm0 -> 0, #pc32 -> 2, #plt32 -> 4 };
@@ -29,6 +40,7 @@ local STUB_K = { #none -> -1, #xmm0 -> 0, #pc32 -> 2, #plt32 -> 4 };
 /// Deferred out-of-line cold slow-path stub appended after all hot basic blocks.
 struct ColdStub {
     kind: int,
+    inst_idx: int,
     resume_lbl: int,
     dst_v: int,
     u0: int,
@@ -79,25 +91,23 @@ add_opt_fixups(st: LowerSt, fa: int, ta: int, fb: int, tb: int) -> LowerSt {
     if fb >= 0 then st1.add_fixup(fb, tb) else st1
 }
 
-/// Emits call-free inline `s1_rc_dup(p)` (`p == 0 || rc == -1 ? nop : rc += 1`), returning `(buf, j1, j2)`.
+/// Emits call-free inline `s1_rc_dup(p)` (`add r10, 1; je done` detects immortal `-1` in 1 op without `cmp`).
 fast_emit_rc_dup_inline(buf: [int], ra: RegAllocPlan, arg_v: int) -> ([int], int, int) {
     (b0, rp) = reg_or_load(buf, ra, arg_v, REG[#r11]);
     b2 = emit1(emit1(b0, inst_rr(OP[#test_rr], rp, rp)), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
     j1 = b2.len - WIDTH[#imm32_bytes];
     b3 = emit1(b2, inst_mem(OP[#load_mem], REG[#r10], rp, FAST_K[#rc_hdr_disp]));
     b5 = emit1(
-        emit1(b3, inst_ri(OP[#cmp_ri], REG[#r10], FAST_K[#rc_immortal])),
+        emit1(b3, inst_ri(OP[#add_ri], REG[#r10], FAST_K[#rc_step])),
         mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
     );
     j2 = b5.len - WIDTH[#imm32_bytes];
-    b7 = emit1(
-        emit1(b5, inst_ri(OP[#add_ri], REG[#r10], FAST_K[#rc_step])),
-        inst_mem(OP[#store_mem], rp, REG[#r10], FAST_K[#rc_hdr_disp]),
-    );
-    (b7, j1, j2)
+    b6 = emit1(b5, inst_mem(OP[#store_mem], rp, REG[#r10], FAST_K[#rc_hdr_disp]));
+    (b6, j1, j2)
 }
 
-/// Emits inline `s1_rc_drop(p)` fast path (`rc >= 2` decrements inline; `rc <= 1` branches to cold stub).
+/// Emits inline `s1_rc_drop(p)` fast path (`cmp r10, 1; jbe cold; jl done` handles unique/zero/immortal in 1
+/// compare; shared `rc >= 2` decrements inline).
 fast_emit_rc_drop_inline(buf: [int], ra: RegAllocPlan, arg_v: int) -> ([int], int, int, int) {
     (b0, rp) = reg_or_load(buf, ra, arg_v, REG[#r11]);
     b2 = emit1(emit1(b0, inst_rr(OP[#test_rr], rp, rp)), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
@@ -108,16 +118,13 @@ fast_emit_rc_drop_inline(buf: [int], ra: RegAllocPlan, arg_v: int) -> ([int], in
         mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#be], 0, 0),
     );
     j_cold = b5.len - WIDTH[#imm32_bytes];
-    b7 = emit1(
-        emit1(b5, inst_ri(OP[#cmp_ri], REG[#r10], FAST_K[#rc_immortal])),
-        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
-    );
-    j2 = b7.len - WIDTH[#imm32_bytes];
-    b9 = emit1(
-        emit1(b7, inst_ri(OP[#sub_ri], REG[#r10], FAST_K[#rc_step])),
+    b6 = emit1(b5, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    j2 = b6.len - WIDTH[#imm32_bytes];
+    b8 = emit1(
+        emit1(b6, inst_ri(OP[#sub_ri], REG[#r10], FAST_K[#rc_step])),
         inst_mem(OP[#store_mem], rp, REG[#r10], FAST_K[#rc_hdr_disp]),
     );
-    (b9, j1, j_cold, j2)
+    (b8, j1, j_cold, j2)
 }
 
 /// Emits single-load `mov r11, [rip + g_s1_bigint_active]; test r11, r11; jne rel32`.
@@ -131,9 +138,10 @@ fast_emit_bi_active_guard(buf: [int]) -> ([int], int, int) {
     (b3, r_off, b3.len - WIDTH[#imm32_bytes])
 }
 
-/// Builds a deferred 1-argument void `ColdStub` resuming at label [done_idx].
-local mk_call1_stub(done_idx: int, arg_v: int, sym: int) -> ColdStub = ColdStub(
+/// Builds a deferred 1-argument void `ColdStub` at [inst_idx] resuming at label [done_idx].
+local mk_call1_stub(done_idx: int, inst_idx: int, arg_v: int, sym: int) -> ColdStub = ColdStub(
     kind: FAST_K[#stub_call1],
+    inst_idx:,
     resume_lbl: done_idx,
     dst_v: STUB_K[#none],
     u0: arg_v,
@@ -179,7 +187,7 @@ lower_call_fast(
             .add_fixup(j1, done_enc)
             .add_fixup(jc, stub_enc)
             .add_fixup(j2, done_enc)
-            .add_cold(mk_call1_stub(done_idx, arg_v, u0));
+            .add_cold(mk_call1_stub(done_idx, i, arg_v, u0));
         (b1, st1)
     } else if void_inl && im == BI_RELOC[#ir_int_rc_guard] {
         arg_v = gi(fn.call_args, u1, 0);
@@ -190,7 +198,7 @@ lower_call_fast(
             .add_reloc(r_off, STUB_K[#pc32], BI_RELOC[#sym_active], ABI[#reloc_pc32_addend])
             .add_lbl(b1.len)
             .add_fixup(j_bi, stub_enc)
-            .add_cold(mk_call1_stub(done_idx, arg_v, u0));
+            .add_cold(mk_call1_stub(done_idx, i, arg_v, u0));
         (b1, st1)
     } else if cplan.enable_opt
         && im == BI_RELOC[#ir_cold_call]
@@ -243,8 +251,10 @@ lower_br_if_fast(
             (b_g, st_g) = if is_chk {
                 (bg, r_off, j_bi) = fast_emit_bi_active_guard(buf);
                 stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+                ti = gi(fn.block_start, cur_blk, 0) + gi(fn.block_len, cur_blk, 0) - 1;
                 stub = ColdStub(
                     kind: FAST_K[#stub_checked_cmp_br],
+                    inst_idx: ti,
                     resume_lbl: 0,
                     dst_v: STUB_K[#none],
                     u0: cu0,
@@ -310,6 +320,7 @@ lower_checked_fast(
         stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
         stub = ColdStub(
             kind: if op == IR[#cmp] then FAST_K[#stub_checked_cmp] else FAST_K[#stub_checked_alu],
+            inst_idx: i,
             resume_lbl: done_idx,
             dst_v: i,
             u0:,
@@ -343,11 +354,13 @@ lower_checked_fast(
     }
 }
 
-/// Returns signed `rbp` displacement for fixed-frame cold-stub save slot [slot_idx].
-local cold_save_disp(ra: RegAllocPlan, slot_idx: int) -> int = -ABI[#stack_slot_bytes]
-    * (ra.callee_count + ra.spill_slots + slot_idx + 1);
+/// Computes `(has_live, end_pos)` once for per-site exact live-register cold-stub saving.
+local live_end_for_cold(fn: IrFunc) -> (bool, [int]) = match ir_build_block_map(fn) {
+    #invalidIr -> (false, []),
+    vblk -> (true, compute_liveness(fn, vblk).end_pos),
+};
 
-/// Emits an inline register-preserving `IR_COLD_CALL` (`IR_CALL` or `IR_CALL_WORD` + `IR_WORD_HI`).
+/// Emits an inline register-preserving `IR_COLD_CALL` saving only caller-saved regs live across [i].
 local lower_preserving_cold_call(
     buf: [int],
     st: LowerSt,
@@ -358,9 +371,13 @@ local lower_preserving_cold_call(
 ) -> ([int], LowerSt) {
     none = STUB_K[#none];
     op = gi(fn.ops, i, 0);
-    (_, sg, sx) = collect_cold_save_regs(fn, ra);
+    (has_lv, end_pos) = live_end_for_cold(fn);
+    (sg, sx) = if has_lv { collect_cold_save_regs_at(fn, ra, end_pos, i, false) } else {
+        (_, fg, fx) = collect_cold_save_regs(fn, ra);
+        (fg, fx)
+    };
     b0 = marshal_call_args(
-        emit_cold_regs(buf, ra, sg, sx, true, none, none),
+        emit_cold_save_regs(buf, ra, sg, sx, true, none, none),
         fn,
         ra,
         gi(fn.a1, i, 0),
@@ -382,46 +399,11 @@ local lower_preserving_cold_call(
         u_hi = gi(cplan.uses, i + 1, 1) != 0;
         b4 = if u_hi then store_gpr(b3, ra, i + 1, REG[#r11]) else b3;
         s2 = if u_hi then gi(ra.vreg_reg, i + 1, none) else none;
-        (emit_cold_regs(b4, ra, sg, sx, false, s1, s2), st1)
+        (emit_cold_save_regs(b4, ra, sg, sx, false, s1, s2), st1)
     } else {
         b2 = if u_lo then store_gpr(b1, ra, i, REG[#rax]) else b1;
-        (emit_cold_regs(b2, ra, sg, sx, false, s1, none), st1)
+        (emit_cold_save_regs(b2, ra, sg, sx, false, s1, none), st1)
     }
-}
-
-/// Saves or restores fixed-frame cold-stub caller-saved GPRs and XMMs (skipping [skip1]/[skip2] on restore).
-local emit_cold_regs(
-    buf: [int],
-    ra: RegAllocPlan,
-    gprs: [int],
-    xmms: [int],
-    is_save: bool,
-    skip1: int,
-    skip2: int,
-) -> [int] {
-    bg = loop k {
-        initial .b = buf;
-        while k < gprs.len;
-        r = gi(gprs, k, 0);
-        if is_save {
-            b' = emit1(b, inst_mem(OP[#store_mem], REG[#rbp], r, cold_save_disp(ra, k)));
-        } else if r != skip1 && r != skip2 {
-            b' = emit1(b, inst_mem(OP[#load_mem], r, REG[#rbp], cold_save_disp(ra, k)));
-        };
-    }.b;
-    loop j {
-        initial .b = bg;
-        while j < xmms.len;
-        x = gi(xmms, j, 0);
-        disp = cold_save_disp(ra, gprs.len + j);
-        ins = if is_save then inst_mem(OP[#movsd_store], REG[#rbp], x, disp) else inst_mem(
-            OP[#movsd_load],
-            x,
-            REG[#rbp],
-            disp,
-        );
-        b' = emit1(b, ins);
-    }.b
 }
 
 /// Emits one deferred out-of-line [ColdStub] body, returning `(buf, call_reloc, fa, ta, fb, tb)`.
@@ -434,7 +416,7 @@ emit_one_cold_stub(
     save_xmms: [int],
 ) -> ([int], int, int, int, int, int) {
     none = STUB_K[#none];
-    b_sv = emit_cold_regs(buf, ra, save_gprs, save_xmms, true, none, none);
+    b_sv = emit_cold_save_regs(buf, ra, save_gprs, save_xmms, true, none, none);
     gd = if s.arity >= 2 then [REG[#rdi], REG[#rsi]] else [REG[#rdi]];
     gs = if s.arity >= 2 then [vreg_loc_id(ra, s.u0), vreg_loc_id(ra, s.u1)] else [vreg_loc_id(ra, s.u0)];
     b0 = emit_par_copy_pair(b_sv, ra, gd, gs, [], []);
@@ -443,7 +425,7 @@ emit_one_cold_stub(
     c_rel = b2.len - WIDTH[#imm32_bytes];
     if s.kind == FAST_K[#stub_checked_cmp_br] {
         b_t = emit1(b2, inst_rr(OP[#test_rr], REG[#rax], REG[#rax]));
-        b_rs = emit_cold_regs(b_t, ra, save_gprs, save_xmms, false, none, none);
+        b_rs = emit_cold_save_regs(b_t, ra, save_gprs, save_xmms, false, none, none);
         b4 = emit1(b_rs, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
         fa = b4.len - WIDTH[#imm32_bytes];
         b5 = emit1(b4, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
@@ -451,16 +433,18 @@ emit_one_cold_stub(
     } else {
         dst_r = if s.dst_v >= 0 then gi(ra.vreg_reg, s.dst_v, none) else none;
         b3 = if s.dst_v >= 0 then store_gpr(b2, ra, s.dst_v, REG[#rax]) else b2;
-        b_rs = emit_cold_regs(b3, ra, save_gprs, save_xmms, false, dst_r, none);
+        b_rs = emit_cold_save_regs(b3, ra, save_gprs, save_xmms, false, dst_r, none);
         b4 = emit1(b_rs, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
         (b4, c_rel, b4.len - WIDTH[#imm32_bytes], s.resume_lbl, none, none)
     }
 }
 
-/// Appends all deferred out-of-line [ColdStub]s and resolves Pass-1 branch targets to `lbl_offs` indices.
+/// Appends all deferred out-of-line [ColdStub]s with per-site exact live-register preservation and resolves
+/// Pass-1 branch targets to `lbl_offs` indices.
 append_cold_and_resolve(buf_in: [int], st_in: LowerSt, fn: IrFunc, ra: RegAllocPlan) -> ([int], LowerSt) {
     hot_fix_n = st_in.fix_blks.len;
-    (_, save_gprs, save_xmms) = if st_in.cold.len > 0 { collect_cold_save_regs(fn, ra) } else {
+    (has_lv, end_pos) = if st_in.cold.len > 0 then live_end_for_cold(fn) else (false, []);
+    (_, fb_gprs, fb_xmms) = if st_in.cold.len > 0 && !has_lv { collect_cold_save_regs(fn, ra) } else {
         (true, [], [])
     };
     emitted = loop s {
@@ -471,7 +455,16 @@ append_cold_and_resolve(buf_in: [int], st_in: LowerSt, fn: IrFunc, ra: RegAllocP
         stub_lbl*.push(st.lbl_offs.len);
         st0 = st.add_lbl(buf.len);
         stub = st_in.cold[s];
-        (b1, c_rel, fa, ta, fb, tb) = emit_one_cold_stub(buf, ra, st_in.blk_lbl, stub, save_gprs, save_xmms);
+        (sg, sx) = if has_lv {
+            collect_cold_save_regs_at(
+                fn,
+                ra,
+                end_pos,
+                stub.inst_idx,
+                stub.kind == FAST_K[#stub_checked_cmp_br],
+            )
+        } else { (fb_gprs, fb_xmms) };
+        (b1, c_rel, fa, ta, fb, tb) = emit_one_cold_stub(buf, ra, st_in.blk_lbl, stub, sg, sx);
         st1 = st0.add_reloc(c_rel, STUB_K[#plt32], stub.sym, ABI[#reloc_pc32_addend]);
         buf' = b1;
         st' = add_opt_fixups(st1, fa, ta, fb, tb);

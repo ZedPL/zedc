@@ -1,0 +1,485 @@
+//! Unit, negative-control, `mop_verify`, and native runtime tests for x86-64 shrink-wrapping, branchless
+//! `CMOV` if-conversion, live-interval `crosses_call` precision, parallel-copy scratch elimination, and
+//! compact per-site cold stubs (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi};
+import if_convert.{x64_count_val_uses, x64_detect_if_conv_at};
+import inst.{CC, OP, REG};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import liveness.{compute_liveness, is_inline_rc_dup};
+import lower.{lower_plan};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{VerifyReport, verify_machine_code};
+import par_copy.{emit_par_copy, emit_par_copy_pair};
+import regalloc.{regalloc_fn};
+import shrink_wrap.{x64_count_block_preds, x64_detect_early_return_prefix, x64_emit_early_return_prefix};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{fast_emit_rc_drop_inline, fast_emit_rc_dup_inline};
+import x64_fast_lower.{is_frameless_leaf};
+
+/// Builds a compact `IrFunc` from flat parallel arrays.
+local mk_fn(
+    cs: bool,
+    feats: int,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    types: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    cargs: [int],
+    pd: [int],
+    ps: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: feats,
+    num_blocks: bs.len,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: cargs,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+/// Counts occurrences of machine opcode [target_op] in decoded [code] bytes (`-1` on decode error).
+local count_op(code: [int], target_op: int) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> loop k {
+        initial .c = 0;
+        while k < ds.insts.len;
+        if ds.insts[k].op == target_op {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+/// Returns total decoded instruction count of [code], or `-1` on decode error.
+local count_insns(code: [int]) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> ds.insts.len,
+};
+
+/// Compiles [fn] with `regalloc_fn` + `lower_plan` and certifies it via `mop_verify`.
+local cert_compile(fn: IrFunc, sec_gpr: int) -> (bool, [int], VerifyReport, RegAllocPlan) {
+    z_rep = VerifyReport(
+        inst_count: 0,
+        mop_count: 0,
+        cmov_count: 0,
+        wipe_count: 0,
+        branch_count: 0,
+        guard_count: 0,
+        idiv_count: 0,
+        frame_depth: 0,
+    );
+    z_ra = RegAllocPlan(
+        vreg_reg: [],
+        vreg_spill: [],
+        callee_regs: [],
+        callee_count: 0,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: 0,
+    );
+    match ir_build_block_map(fn) {
+        #invalidIr -> (false, [], z_rep, z_ra),
+        vblk -> {
+            ra = regalloc_fn(fn, vblk, 5, 4, 13);
+            match lower_plan(fn, vblk, ra) {
+                #invalidIr -> (false, [], z_rep, ra),
+                u -> match verify_machine_code(
+                    u.code,
+                    u.reloc_offs,
+                    u.host_features,
+                    u.cryptosafe,
+                    sec_gpr,
+                    0,
+                ) {
+                    (rep is VerifyReport) -> (true, u.code, rep, ra),
+                    _ -> (false, u.code, z_rep, ra),
+                },
+            }
+        },
+    }
+}
+
+/// Builds a 4-block diamond `if a < b { arm_op(a, b) } else { b }` for positive/negative `if_convert` tests.
+local mk_diamond_arm(arm_op: int, cs: bool, arm_sec: int, imm_chk: int) -> IrFunc = mk_fn(
+    cs,
+    TIER_BASELINE_MASK,
+    [0, 4, 6, 7],
+    [4, 2, 1, 2],
+    [IR[#param], IR[#param], IR[#cmp], IR[#br_if], arm_op, IR[#jmp], IR[#jmp], IR[#block_param], IR[#ret]],
+    fill_ints(9, TY[#i64]),
+    [0, 0, 0, 2, 0, 3, 3, 0, 7],
+    [0, 0, 1, 1, 1, 0, 1, 0, 0],
+    [0, 0, CC[#l], 2, 0, 1, 1, 0, 0],
+    [0, 1, 0, 0, imm_chk, 0, 0, 0, 0],
+    [],
+    [7, 7],
+    [4, 1],
+) with {
+    secret = [0, arm_sec, 0, 0, 0, 0, 0, 0, 0],
+};
+
+/// Test 1: Frameless leaf elision, 16-byte SysV alignment on calls, `@cryptosafe` stack-scrub preservation,
+/// and extended shrink-wrapping (`arg0 cmp arg1`, hoisted `const 0`, `f64`, `IR_RET_WORD`) + negative
+/// controls.
+test_leaf_and_shrink_wrap_abi() -> bool {
+    fn_leaf = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0],
+        [5],
+        [IR[#param], IR[#param], IR[#call], IR[#add], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 1, 0, 3],
+        [0, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0],
+        [0, 1, IR_RC_DUP_INLINE, 0, 0],
+        [0],
+        [],
+        [],
+    );
+    (l_ok, l_code, _, l_ra) = cert_compile(fn_leaf, 0);
+    leaf_ok = l_ok
+        && is_frameless_leaf(fn_leaf, l_ra, true)
+        && l_ra.callee_count == 0
+        && l_ra.spill_slots == 0
+        && l_ra.sub_rsp == 0
+        && count_op(l_code, OP[#push_r]) == 0
+        && count_op(l_code, OP[#pop_r]) == 0;
+    fn_call = fn_leaf with { imm = [0, 1, 0, 0, 0] };
+    (c_ok, c_code, _, c_ra) = cert_compile(fn_call, 0);
+    align_ok = c_ok
+        && !is_frameless_leaf(fn_call, c_ra, true)
+        && bitAnd(c_ra.callee_count * ABI[#stack_slot_bytes] + c_ra.sub_rsp, ABI[#stack_align_mask]) == 0
+        && count_op(c_code, OP[#push_r]) >= 1;
+    fn_sw_pair = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 5, 6],
+        [5, 1, 2],
+        [IR[#param], IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if], IR[#ret], IR[#add], IR[#ret]],
+        fill_ints(8, TY[#i64]),
+        [0, 0, 0, 0, 3, 2, 0, 6],
+        [0, 0, 0, 1, 1, 0, 1, 0],
+        [0, 0, 0, CC[#ge], 2, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [],
+        [],
+        [],
+    );
+    sw_pair_ok = match x64_detect_early_return_prefix(fn_sw_pair) {
+        #noShrinkWrap -> false,
+        p -> {
+            pre = x64_emit_early_return_prefix(p);
+            (ok_p, _, _, _) = cert_compile(fn_sw_pair, 0);
+            ok_p && count_op(pre, OP[#cmp_rr]) == 1 && count_op(pre, EXT_OP[#xor32_rr]) == 1
+        },
+    };
+    fn_sw_word = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 5, 6],
+        [5, 1, 2],
+        [
+            IR[#param],
+            IR[#param],
+            IR[#const_i64],
+            IR[#cmp],
+            IR[#br_if],
+            IR[#ret_word],
+            IR[#add],
+            IR[#ret_word],
+        ],
+        fill_ints(8, TY[#i64]),
+        [0, 0, 0, 0, 3, 2, 0, 6],
+        [0, 0, 0, 2, 1, 2, 1, 1],
+        [0, 0, 0, CC[#l], 2, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0],
+        [],
+        [],
+        [],
+    );
+    (w_ok, w_code, _, _) = cert_compile(fn_sw_word, 0);
+    sw_word_ok = w_ok
+        && x64_detect_early_return_prefix(fn_sw_word) is not #noShrinkWrap
+        && count_op(w_code, OP[#ret]) >= 2
+        && x64_detect_early_return_prefix(fn_sw_word with { cryptosafe = true }) is #noShrinkWrap
+        && x64_detect_early_return_prefix(
+            fn_sw_word with { imm = [0, 1, 0, IR_INT_CHECKED, 0, 0, 0, 0] },
+        ) is #noShrinkWrap;
+    fn_cs = mk_fn(
+        true,
+        TIER_V3_PLUS_MASK,
+        [0],
+        [6],
+        [IR[#param], IR[#param], IR[#param], IR[#select], IR[#wipe], IR[#ret]],
+        fill_ints(6, TY[#i64]),
+        [0, 0, 0, 0, 0, 3],
+        [0, 0, 0, 1, 0, 0],
+        [0, 0, 0, 2, 0, 0],
+        [0, 1, 2, 0, 0, 0],
+        [],
+        [],
+        [],
+    ) with {
+        secret = [1, 1, 1, 0, 0, 0],
+    };
+    (cs_ok, _, cs_rep, _) = cert_compile(fn_cs, ABI[#ct_secret_3arg_mask]);
+    leaf_ok && align_ok && sw_pair_ok && sw_word_ok && cs_ok && cs_rep.wipe_count >= 1
+}
+
+/// Test 2: `liveness.zed` keeps `crosses_call == 0` across non-clobbering ops (unchecked ALU, pure
+/// `IR_RC_DUP_INLINE`, cold RC stubs, hardware FMA) and `crosses_call == 1` across real calls.
+test_liveness_crosses_call_precision() -> bool {
+    (ti, tf) = (TY[#i64], TY[#f64]);
+    (ip, ib, ic, ij) = (IR[#param], IR[#block_param], IR[#call], IR[#jmp]);
+    fn_hot = mk_fn(
+        false,
+        TIER_V3_PLUS_MASK,
+        [0, 6, 16, 17],
+        [6, 10, 1, 1],
+        [
+            ip,
+            ip,
+            ip,
+            ip,
+            IR[#const_i64],
+            ij,
+            ib,
+            ib,
+            ic,
+            ic,
+            ic,
+            IR[#fma],
+            IR[#const_i64],
+            IR[#add],
+            IR[#cmp],
+            IR[#br_if],
+            ij,
+            IR[#ret],
+        ],
+        [ti, ti, tf, tf, ti, ti, ti, tf, ti, ti, ti, tf, ti, ti, ti, ti, ti, tf],
+        [0, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 7, 0, 6, 13, 14, 1, 11],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 12, 0, 2, 2, 0],
+        [0, 0, 0, 0, 0, 2, 0, 0, 1, 1, 1, 3, 0, 0, CC[#l], 3, 2, 0],
+        [0, 1, 0, 1, 0, 0, 0, 0, IR_RC_DUP_INLINE, IR_RC_DROP_INLINE, IR_INT_RC_GUARD, 0, 1, 0, 0, 0, 0, 0],
+        [1, 1, 6],
+        [6, 7, 6, 7],
+        [4, 2, 13, 11],
+    );
+    vb = ir_build_block_map(fn_hot) else #invalidIr -> @sentinel [];
+    lv = compute_liveness(fn_hot, vb);
+    (ok_hot, _, _, ra_hot) = cert_compile(fn_hot, 0);
+    hot_ok = ok_hot
+        && ra_hot.spill_slots == 0
+        && gi(lv.crosses_call, 0, 1) == 0
+        && gi(lv.crosses_call, 1, 1) == 0
+        && gi(lv.crosses_call, 3, 1) == 0
+        && gi(lv.crosses_call, 6, 1) == 0
+        && gi(lv.crosses_call, 7, 1) == 0;
+    fn_rc = fn_hot with {
+        imm = [0, 1, 0, 1, 0, 0, 0, 0, 0, IR_RC_DROP_INLINE, IR_INT_RC_GUARD, 0, 1, 0, 0, 0, 0, 0],
+    };
+    lv_rc = compute_liveness(fn_rc, vb);
+    lv_sf = compute_liveness(fn_hot with { host_features = TIER_BASELINE_MASK }, vb);
+    fn_ud = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0],
+        [5],
+        [IR[#param], IR[#param], IR[#call], IR[#add], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0],
+        [0, 1, IR_RC_DUP_INLINE, 0, 0],
+        [0],
+        [],
+        [],
+    );
+    lv_ud = compute_liveness(fn_ud, fill_ints(5, 0));
+    hot_ok
+        && gi(lv_rc.crosses_call, 1, 0) == 1
+        && gi(lv_rc.crosses_call, 3, 0) == 1
+        && gi(lv_sf.crosses_call, 3, 0) == 1
+        && !is_inline_rc_dup(fn_ud, x64_count_val_uses(fn_ud), 2, IR[#call], IR_RC_DUP_INLINE)
+        && gi(lv_ud.crosses_call, 1, 0) == 1
+}
+
+/// Test 3: Branchless `cmov` if-conversion (abs, `IR_CMP` inside arm, `IR_FCMP` `test`-cond, `@cryptosafe`
+/// DOIT) + negative controls rejecting trapping `div`/`mod`/`load`, checked ops, and out-of-order arm blocks.
+test_if_convert_cmov_and_negatives() -> bool {
+    (ip, ij, ib, ir) = (IR[#param], IR[#jmp], IR[#block_param], IR[#ret]);
+    fn_abs = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 4, 6, 7],
+        [4, 2, 1, 2],
+        [ip, IR[#const_i64], IR[#cmp], IR[#br_if], IR[#neg], ij, ij, ib, ir],
+        fill_ints(9, TY[#i64]),
+        [0, 0, 0, 2, 0, 3, 3, 0, 7],
+        [0, 0, 1, 1, 0, 0, 1, 0, 0],
+        [0, 0, CC[#l], 2, 0, 1, 1, 0, 0],
+        fill_ints(9, 0),
+        [],
+        [7, 7],
+        [4, 0],
+    );
+    (abs_ok, _, abs_rep, _) = cert_compile(fn_abs, 0);
+    (ca_ok, _, ca_rep, _) = cert_compile(mk_diamond_arm(IR[#cmp], false, 0, 0), 0);
+    (csd_ok, _, csd_rep, _) = cert_compile(mk_diamond_arm(IR[#add], true, 0, 0), 0);
+    fn_fc = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 6, 7, 8],
+        [6, 1, 1, 2],
+        [ip, ip, ip, ip, IR[#fcmp], IR[#br_if], ij, ij, ib, ir],
+        [TY[#f64], TY[#f64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+        [0, 0, 0, 0, 0, 4, 3, 3, 0, 8],
+        [0, 0, 0, 0, 1, 1, 0, 1, 0, 0],
+        [0, 0, 0, 0, CC[#l], 2, 1, 1, 0, 0],
+        [0, 1, 0, 1, 0, 0, 0, 0, 0, 0],
+        [],
+        [8, 8],
+        [2, 3],
+    );
+    (fc_ok, _, fc_rep, _) = cert_compile(fn_fc, 0);
+    (div_ok, _, div_rep, _) = cert_compile(mk_diamond_arm(IR[#div], false, 0, 0), 0);
+    (mod_ok, _, mod_rep, _) = cert_compile(mk_diamond_arm(IR[#mod], false, 0, 0), 0);
+    (ld_ok, _, ld_rep, _) = cert_compile(mk_diamond_arm(IR[#load_i64], false, 0, 0), 0);
+    (chk_ok, _, chk_rep, _) = cert_compile(mk_diamond_arm(IR[#add], false, 0, IR_INT_CHECKED), 0);
+    fn_ooo = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0, 4, 5],
+        [4, 1, 2],
+        [IR[#param], IR[#param], IR[#cmp], IR[#br_if], IR[#ret], IR[#add], IR[#jmp]],
+        fill_ints(7, TY[#i64]),
+        [0, 0, 0, 2, 0, 0, 1],
+        [0, 0, 1, 2, 0, 1, 0],
+        [0, 0, CC[#l], 1, 0, 0, 1],
+        [0, 1, 0, 0, 0, 0, 0],
+        [],
+        [0],
+        [5],
+    );
+    (ooo_hit, _) = x64_detect_if_conv_at(
+        fn_ooo,
+        x64_count_block_preds(fn_ooo),
+        x64_count_val_uses(fn_ooo),
+        [0, 0, 0, 0, 1, 2, 2],
+        [0, 0, 0],
+        0,
+    );
+    abs_ok
+        && abs_rep.cmov_count == 1
+        && abs_rep.branch_count == 0
+        && ca_ok
+        && ca_rep.cmov_count == 1
+        && ca_rep.branch_count == 0
+        && csd_ok
+        && csd_rep.cmov_count == 1
+        && csd_rep.branch_count == 0
+        && fc_ok
+        && fc_rep.cmov_count == 1
+        && fc_rep.branch_count == 0
+        && div_ok
+        && div_rep.cmov_count == 0
+        && div_rep.branch_count >= 1
+        && mod_ok
+        && mod_rep.cmov_count == 0
+        && mod_rep.branch_count >= 1
+        && ld_ok
+        && ld_rep.cmov_count == 0
+        && ld_rep.branch_count >= 1
+        && chk_ok
+        && chk_rep.cmov_count == 0
+        && !ooo_hit
+}
+
+/// Test 4: `par_copy.zed` scratch-load caching + alias cycle breaking & `x64_cold_stubs.zed` compact RC fast
+/// paths + per-site live-register cold stubs.
+test_par_copy_and_cold_stubs() -> bool {
+    ra = RegAllocPlan(
+        vreg_reg: [REG[#rdi], REG[#rsi], REG[#r8], REG[#r9]],
+        vreg_spill: [-1, -1, -1, -1],
+        callee_regs: [],
+        callee_count: 0,
+        spill_slots: 4,
+        max_out_stack: 0,
+        sub_rsp: 32,
+    );
+    (sp0, sp1, sp2, sp3) = (ABI[#reg_count], ABI[#reg_count] + 1, ABI[#reg_count] + 2, ABI[#reg_count] + 3);
+    c_mm2 = emit_par_copy([], ra, [sp1, sp2], [sp0, sp0], false);
+    c_mm3 = emit_par_copy([], ra, [sp1, sp2, sp3], [sp0, sp0, sp0], false);
+    c_rm = emit_par_copy([], ra, [sp1, REG[#rbx]], [sp0, sp0], false);
+    c_cyc = emit_par_copy([], ra, [REG[#rdi], REG[#rsi], REG[#r8]], [REG[#rsi], REG[#rdi], REG[#rdi]], false);
+    c_pair = emit_par_copy_pair([], ra, [REG[#rdi], REG[#rsi]], [REG[#rsi], REG[#rdi]], [], []);
+    (dup_b, _, _) = fast_emit_rc_dup_inline([], ra, 0);
+    (drp_b, _, _, _) = fast_emit_rc_drop_inline([], ra, 0);
+    fn_cs = mk_fn(
+        false,
+        TIER_BASELINE_MASK,
+        [0],
+        [6],
+        [IR[#param], IR[#param], IR[#add], IR[#const_f64], IR[#fadd], IR[#ret]],
+        [TY[#i64], TY[#i64], TY[#i64], TY[#f64], TY[#f64], TY[#f64]],
+        [0, 0, 0, 0, 3, 4],
+        [0, 0, 1, 0, 3, 0],
+        fill_ints(6, 0),
+        [0, 1, IR_INT_CHECKED, 4607182418800017408, 0, 0],
+        [],
+        [],
+        [],
+    );
+    (cs_ok, cs_code, _, _) = cert_compile(fn_cs, 0);
+    count_insns(c_mm2) == 3
+        && count_op(c_mm2, OP[#load_mem]) == 1
+        && count_insns(c_mm3) == 4
+        && count_op(c_mm3, OP[#load_mem]) == 1
+        && count_insns(c_rm) == 2
+        && count_op(c_rm, OP[#load_mem]) == 1
+        && count_insns(c_cyc) == 3
+        && count_insns(c_pair) == 3
+        && count_op(dup_b, OP[#cmp_ri]) == 0
+        && count_op(drp_b, OP[#cmp_ri]) == 1
+        && cs_ok
+        && count_op(cs_code, OP[#movsd_store]) == 0
+        && count_op(cs_code, OP[#movsd_load]) == 0
+}
+
+/// Native runtime branchless clamp/abs/min/max helper exercising compiled code under strict leak/trap checks.
+local clamp_abs_sum(n: int) -> int = loop i {
+    initial .acc = 0;
+    while i < n;
+    v = i - 50;
+    av = if v < 0 { 0 - v } else { v };
+    cl = if av > 30 { 30 } else if av < 5 { 5 } else { av };
+    acc' = acc + cl;
+}.acc;
+
+/// Standalone entrypoint returning `0` iff all unit, negative-control, `mop_verify`, and runtime tests pass.
+main() -> int {
+    r1 = if test_leaf_and_shrink_wrap_abi() then 0 else 1;
+    r2 = if test_liveness_crosses_call_precision() then 0 else 2;
+    r3 = if test_if_convert_cmov_and_negatives() then 0 else 4;
+    r4 = if test_par_copy_and_cold_stubs() then 0 else 8;
+    r5 = if clamp_abs_sum(100) == 2125 then 0 else 16;
+    r1 + r2 + r3 + r4 + r5
+}

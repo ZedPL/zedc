@@ -1,0 +1,495 @@
+//! Shared pure helpers for x86-64 shrink-wrapping, branchless `CMOV` if-conversion, and per-site cold-stub
+//! register preservation in `zed/backend/x64_full/` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fits_i32, gi, patch_i32};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ra_sysv_gpr_arg};
+import lower_ops.{emit_const_gpr, lower_int_op};
+import par_copy.{emit1, load_gpr, store_gpr};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Sentinel and encoding tags shared by `shrink_wrap.zed`, `if_convert.zed`, and `x64_cold_stubs.zed`.
+SW_IF_K = {
+    #none -> -1,
+    #spill_off -> 100,
+    #cc_inv_bit -> 1,
+    #arg_pair_base -> 16,
+    #ret_f64_const -> -2,
+    #ret_word_c0 -> -3,
+    #ret_word_cc -> -4,
+    #ret_f64_reg_base -> 16,
+    #ret_word_rr_base -> 32,
+    #ret_word_cr_base -> 100,
+    #ret_word_rc_base -> 200,
+    #word_max_len -> 3,
+    #xmm_ret -> 0,
+};
+
+/// Bijective involution swapping x86-64 condition codes (`inst.CC`) for `C cmp x` -> `x swap(cmp) C`.
+local CC_SWAP_MAP = {
+    2 <-> 7,
+    3 <-> 6,
+    4 <-> 4,
+    5 <-> 5,
+    6 <-> 3,
+    7 <-> 2,
+    12 <-> 15,
+    13 <-> 14,
+    14 <-> 13,
+    15 <-> 12,
+};
+
+/// Bijective map: Low-ZIR binary integer ALU opcodes (`IR`) <-> x86-64 `rr` ALU opcodes (`OP`).
+local ARM_ALU_RR = { 4 <-> 0, 5 <-> 1, 6 <-> 2, 9 <-> 3, 10 <-> 4, 11 <-> 5 };
+
+/// Swaps comparison direction for `C cmp x` -> `x swap(cmp) C`, returning `-1` when not swappable.
+sw_if_swap_cc(cc: int) -> int = CC_SWAP_MAP[cc] else #notFound -> @sentinel SW_IF_K[#none];
+
+// --- 1. Extended Shrink-Wrap Base-Return Matcher & Emitter ---
+
+/// Classifies an `i64` return operand [v] as `(ok, is_const, val_or_reg)` (`const_i64` or reg `param`).
+local sw_classify_i64_ret(fn: IrFunc, v: int) -> (bool, bool, int) {
+    none = SW_IF_K[#none];
+    if v < 0 || v >= fn.ops.len || gi(fn.types, v, none) != TY[#i64] { (false, false, 0) } else {
+        op = gi(fn.ops, v, none);
+        if op == IR[#const_i64] { (true, true, gi(fn.imm, v, 0)) } else if op == IR[#param] {
+            p_idx = gi(fn.imm, v, none);
+            if p_idx >= 0 && p_idx < ABI[#sysv_gpr_arg_max] then (true, false, ra_sysv_gpr_arg(p_idx)) else (
+                false,
+                false,
+                0,
+            )
+        } else { (false, false, 0) }
+    }
+}
+
+/// Validates that all instructions before [ti] in `[st, ti)` are pure `IR_CONST_I64`.
+local sw_prefix_all_const_i64(fn: IrFunc, st: int, ti: int) -> bool = loop {
+    initial .ok = true;
+    initial k = st;
+    while k < ti && ok;
+    if gi(fn.ops, k, SW_IF_K[#none]) != IR[#const_i64] || gi(fn.types, k, SW_IF_K[#none]) != TY[#i64] {
+        ok' = false;
+    };
+    k' = k + 1;
+}.ok;
+
+/// Matches a closed pure early-return block [blk] returning `i64`/`f64` const (local or hoisted in block 0),
+/// register-passed `i64`/`f64` param, or 2-word `IR_RET_WORD`. Returns
+/// `(ok, ret_is_const, ret_val, ret_reg)`.
+sw_match_base_ret_ext(fn: IrFunc, blk: int) -> (bool, bool, int, int) {
+    none = SW_IF_K[#none];
+    st = gi(fn.block_start, blk, 0);
+    ln = gi(fn.block_len, blk, 0);
+    ti = st + ln - 1;
+    top = if ln > 0 then gi(fn.ops, ti, none) else none;
+    if ln == 1 && top == IR[#ret] {
+        rv = gi(fn.a0, st, none);
+        rop = gi(fn.ops, rv, none);
+        rty = gi(fn.types, rv, none);
+        p_idx = gi(fn.imm, rv, none);
+        if rop == IR[#param] && rty == TY[#i64] && p_idx >= 0 && p_idx < ABI[#sysv_gpr_arg_max] {
+            (true, false, 0, ra_sysv_gpr_arg(p_idx))
+        } else if rop == IR[#const_i64] && rty == TY[#i64] { (true, true, gi(fn.imm, rv, 0), 0) } else if rop
+            == IR[#param]
+            && rty == TY[#f64]
+            && p_idx >= 0
+            && p_idx < ABI[#sysv_xmm_arg_max] {
+            (true, false, 0, SW_IF_K[#ret_f64_reg_base] + p_idx)
+        } else if rop == IR[#const_f64] && rty == TY[#f64] {
+            (true, true, gi(fn.imm, rv, 0), SW_IF_K[#ret_f64_const])
+        } else { (false, false, 0, 0) }
+    } else if ln == 2 && top == IR[#ret] && gi(fn.a0, ti, none) == st {
+        sop = gi(fn.ops, st, none);
+        sty = gi(fn.types, st, none);
+        if sop == IR[#const_i64] && sty == TY[#i64] { (true, true, gi(fn.imm, st, 0), 0) } else if sop
+            == IR[#const_f64]
+            && sty == TY[#f64] { (true, true, gi(fn.imm, st, 0), SW_IF_K[#ret_f64_const]) } else {
+            (false, false, 0, 0)
+        }
+    } else if ln >= 1
+        && ln <= SW_IF_K[#word_max_len]
+        && top == IR[#ret_word]
+        && sw_prefix_all_const_i64(fn, st, ti) {
+        (ok0, c0, v0) = sw_classify_i64_ret(fn, gi(fn.a0, ti, none));
+        (ok1, c1, v1) = sw_classify_i64_ret(fn, gi(fn.a1, ti, none));
+        if !ok0 || !ok1 { (false, false, 0, 0) } else if c0 && c1 {
+            if v1 == 0 { (true, true, v0, SW_IF_K[#ret_word_c0]) } else if v1 == v0 {
+                (true, true, v0, SW_IF_K[#ret_word_cc])
+            } else { (false, false, 0, 0) }
+        } else if !c0 && !c1 {
+            (true, false, 0, SW_IF_K[#ret_word_rr_base] + v0 + ABI[#reg_count] * v1)
+        } else if c0 { (true, true, v0, -(SW_IF_K[#ret_word_cr_base] + v1)) } else {
+            (true, false, v1, -(SW_IF_K[#ret_word_rc_base] + v0))
+        }
+    } else { (false, false, 0, 0) }
+}
+
+/// Emits shortest canonical constant load into GPR [rd] (`xor32` for `0`, else `emit_const_gpr`).
+local emit_const_short(buf: [int], rd: int, val: int) -> [int] = if val == 0 {
+    emit1(buf, inst_rr(EXT_OP[#xor32_rr], rd, rd))
+} else { emit_const_gpr(buf, rd, val) };
+
+/// Emits parallel 2-word register return `(rax <- r_lo, rdx <- r_hi)` without clobbering either input.
+local emit_word_rr_ret(buf: [int], r_lo: int, r_hi: int) -> [int] = if r_lo == REG[#rdx]
+    && r_hi == REG[#rax] {
+    b1 = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rax]));
+    b2 = emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
+    emit1(b2, inst_rr(OP[#mov_rr], REG[#rdx], REG[#r10]))
+} else if r_hi == REG[#rax] {
+    b1 = emit1(buf, inst_rr(OP[#mov_rr], REG[#rdx], REG[#rax]));
+    if r_lo == REG[#rax] then b1 else emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], r_lo))
+} else {
+    b1 = if r_lo == REG[#rax] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], r_lo));
+    if r_hi == REG[#rdx] then b1 else emit1(b1, inst_rr(OP[#mov_rr], REG[#rdx], r_hi))
+};
+
+/// Emits return value materialization for an [X64EarlyReturnPlan] fast path prior to `ret`.
+local sw_emit_ret_value(buf: [int], ret_is_const: bool, ret_val: int, ret_reg: int) -> [int] {
+    if ret_is_const {
+        if ret_reg == 0 { emit_const_short(buf, REG[#rax], ret_val) } else if ret_reg
+            == SW_IF_K[#ret_f64_const] {
+            if ret_val == 0 { emit1(buf, inst_rr(OP[#xorpd], SW_IF_K[#xmm_ret], SW_IF_K[#xmm_ret])) } else {
+                b1 = emit_const_gpr(buf, REG[#r10], ret_val);
+                emit1(b1, inst_rr(OP[#movq_xmm_gpr], SW_IF_K[#xmm_ret], REG[#r10]))
+            }
+        } else if ret_reg == SW_IF_K[#ret_word_c0] || ret_reg == SW_IF_K[#ret_word_cc] {
+            b1 = emit_const_short(buf, REG[#rax], ret_val);
+            if ret_reg == SW_IF_K[#ret_word_c0] || ret_val == 0 {
+                emit1(b1, inst_rr(EXT_OP[#xor32_rr], REG[#rdx], REG[#rdx]))
+            } else { emit1(b1, inst_rr(OP[#mov_rr], REG[#rdx], REG[#rax])) }
+        } else {
+            r_hi = -ret_reg - SW_IF_K[#ret_word_cr_base];
+            b1 = if r_hi == REG[#rdx] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rdx], r_hi));
+            emit_const_short(b1, REG[#rax], ret_val)
+        }
+    } else if ret_reg <= -SW_IF_K[#ret_word_rc_base] {
+        r_lo = -ret_reg - SW_IF_K[#ret_word_rc_base];
+        b1 = if r_lo == REG[#rax] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], r_lo));
+        emit_const_short(b1, REG[#rdx], ret_val)
+    } else if ret_reg >= SW_IF_K[#ret_word_rr_base] {
+        enc = ret_reg - SW_IF_K[#ret_word_rr_base];
+        emit_word_rr_ret(buf, enc mod ABI[#reg_count], enc div ABI[#reg_count])
+    } else if ret_reg >= SW_IF_K[#ret_f64_reg_base] {
+        xr = ret_reg - SW_IF_K[#ret_f64_reg_base];
+        if xr == SW_IF_K[#xmm_ret] then buf else emit1(buf, inst_rr(OP[#movsd_rr], SW_IF_K[#xmm_ret], xr))
+    } else if ret_reg == REG[#rax] { buf } else { emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], ret_reg)) }
+}
+
+/// Emits pre-prologue early-return prefix supporting imm/reg-reg compare and i64/f64/word returns.
+sw_emit_early_prefix_ext(
+    arg_reg: int,
+    cmp_imm: int,
+    cc: int,
+    ret_is_const: bool,
+    ret_val: int,
+    ret_reg: int,
+) -> [int] {
+    inv_cc = bitXor(cc, SW_IF_K[#cc_inv_bit]);
+    b0 = if arg_reg >= SW_IF_K[#arg_pair_base] {
+        enc = arg_reg - SW_IF_K[#arg_pair_base];
+        emit1([], inst_rr(OP[#cmp_rr], enc mod ABI[#reg_count], enc div ABI[#reg_count]))
+    } else { emit1([], inst_ri(OP[#cmp_ri], arg_reg, cmp_imm)) };
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, inv_cc, 0, 0));
+    j_off = b1.len - WIDTH[#imm32_bytes];
+    b2 = sw_emit_ret_value(b1, ret_is_const, ret_val, ret_reg);
+    b3 = emit1(b2, inst_zero(OP[#ret]));
+    patch_i32(b3, j_off, b3.len - (j_off + WIDTH[#imm32_bytes]))
+}
+
+// --- 2. Direct-Register `if_convert` Location, Comparison, Arm, & `CMOV` Helpers ---
+
+/// Encodes vreg [v]'s allocated physical register (`>= 0`), spill slot (`<= -100`), or unallocated (`-1`).
+ifconv_vloc(ra: RegAllocPlan, v: int) -> int {
+    r = gi(ra.vreg_reg, v, SW_IF_K[#none]);
+    if r >= 0 { r } else {
+        sp = gi(ra.vreg_spill, v, SW_IF_K[#none]);
+        if sp >= 0 then -(sp + SW_IF_K[#spill_off]) else SW_IF_K[#none]
+    }
+}
+
+/// Returns `true` iff [v] is an immediate-only elided `IR_CONST_I64` (`vreg_reg == -1, vreg_spill == -1`).
+ifconv_is_imm_const(fn: IrFunc, ra: RegAllocPlan, v: int) -> bool = v >= 0
+    && v < fn.ops.len
+    && ifconv_vloc(ra, v) == SW_IF_K[#none]
+    && gi(fn.ops, v, SW_IF_K[#none]) == IR[#const_i64];
+
+/// Returns `true` iff [v] is allocated (register or spill slot) or a rematerializable `imm_only` constant.
+local ifconv_loc_ok(fn: IrFunc, ra: RegAllocPlan, v: int) -> bool = ifconv_vloc(ra, v) != SW_IF_K[#none]
+    || ifconv_is_imm_const(fn, ra, v);
+
+/// Returns `true` iff every instruction and operand in arm slice `[st .. st + ln)` has a valid location.
+ifconv_arm_located(fn: IrFunc, ra: RegAllocPlan, st: int, ln: int) -> bool = loop k {
+    initial .ok = true;
+    while k < ln && ok;
+    i = st + k;
+    o = gi(fn.ops, i, SW_IF_K[#none]);
+    w_ok = o == IR[#const_i64] || ifconv_vloc(ra, i) != SW_IF_K[#none];
+    ok' = w_ok
+        && (!ir_uses_a0(o) || ifconv_loc_ok(fn, ra, gi(fn.a0, i, SW_IF_K[#none])))
+        && (!ir_uses_a1(o) || ifconv_loc_ok(fn, ra, gi(fn.a1, i, SW_IF_K[#none])))
+        && (!ir_uses_a2(o) || ifconv_loc_ok(fn, ra, gi(fn.a2, i, SW_IF_K[#none])));
+}.ok;
+
+/// Returns `true` iff writing vreg [w] may clobber reading vreg [r] (respecting spills and `imm_only`
+/// consts).
+ifconv_loc_clobbers(fn: IrFunc, ra: RegAllocPlan, w: int, r: int) -> bool = if ifconv_is_imm_const(fn, ra, w)
+    || ifconv_is_imm_const(fn, ra, r) { false } else {
+    lw = ifconv_vloc(ra, w);
+    lr = ifconv_vloc(ra, r);
+    lw == SW_IF_K[#none] || lr == SW_IF_K[#none] || lw == lr
+};
+
+/// Loads [v] into [dst] without touching `RFLAGS`, rematerializing `imm_only` `IR_CONST_I64` safely.
+ifconv_load_gpr(buf: [int], fn: IrFunc, ra: RegAllocPlan, v: int, dst: int) -> [int] = if ifconv_is_imm_const(
+    fn,
+    ra,
+    v,
+) { emit_const_gpr(buf, dst, gi(fn.imm, v, 0)) } else { load_gpr(buf, ra, v, dst) };
+
+/// Returns `(buf, phys_reg)` using resident GPR directly or loading/rematerializing into [tmp].
+ifconv_reg_or_load(buf: [int], fn: IrFunc, ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, SW_IF_K[#none]);
+    if r >= 0 then (buf, r) else (ifconv_load_gpr(buf, fn, ra, v, tmp), tmp)
+}
+
+/// Emits minimal flags setup (`test r, r`, `cmp r, imm32`, or direct `cmp r0, r1`), returning
+/// `(buf, eff_cc)`.
+ifconv_emit_cmp(buf: [int], fn: IrFunc, ra: RegAllocPlan, lhs: int, rhs: int, cc: int) -> ([int], int) {
+    if rhs < 0 {
+        (b1, r0) = ifconv_reg_or_load(buf, fn, ra, lhs, REG[#r10]);
+        (emit1(b1, inst_rr(OP[#test_rr], r0, r0)), cc)
+    } else {
+        c0 = lhs >= 0 && gi(fn.ops, lhs, SW_IF_K[#none]) == IR[#const_i64];
+        c1 = gi(fn.ops, rhs, SW_IF_K[#none]) == IR[#const_i64];
+        v0 = if c0 then gi(fn.imm, lhs, 0) else 0;
+        v1 = if c1 then gi(fn.imm, rhs, 0) else 0;
+        sw = sw_if_swap_cc(cc);
+        if c1 && v1 == 0 {
+            (b1, r0) = ifconv_reg_or_load(buf, fn, ra, lhs, REG[#r10]);
+            (emit1(b1, inst_rr(OP[#test_rr], r0, r0)), cc)
+        } else if c0 && v0 == 0 && sw >= 0 {
+            (b1, r1) = ifconv_reg_or_load(buf, fn, ra, rhs, REG[#r10]);
+            (emit1(b1, inst_rr(OP[#test_rr], r1, r1)), sw)
+        } else if c1 && fits_i32(v1) {
+            (b1, r0) = ifconv_reg_or_load(buf, fn, ra, lhs, REG[#r10]);
+            (emit1(b1, inst_ri(OP[#cmp_ri], r0, v1)), cc)
+        } else if c0 && fits_i32(v0) && sw >= 0 {
+            (b1, r1) = ifconv_reg_or_load(buf, fn, ra, rhs, REG[#r10]);
+            (emit1(b1, inst_ri(OP[#cmp_ri], r1, v0)), sw)
+        } else {
+            (b1, r0) = ifconv_reg_or_load(buf, fn, ra, lhs, REG[#r10]);
+            (b2, r1) = ifconv_reg_or_load(b1, fn, ra, rhs, REG[#r11]);
+            (emit1(b2, inst_rr(OP[#cmp_rr], r0, r1)), cc)
+        }
+    }
+}
+
+/// Emits a direct-register 1-target `CMOVcc` without disturbing `RFLAGS` (coalescing when
+/// `dst == else/then`).
+ifconv_emit_select1(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cc: int,
+    dst_x: int,
+    then_x: int,
+    else_x: int,
+    then_is_c: bool,
+    then_cval: int,
+    else_is_c: bool,
+    else_cval: int,
+) -> [int] {
+    none = SW_IF_K[#none];
+    rd = gi(ra.vreg_reg, dst_x, none);
+    rt = if then_is_c then none else gi(ra.vreg_reg, then_x, none);
+    re = if else_is_c then none else gi(ra.vreg_reg, else_x, none);
+    if rd >= 0 && !else_is_c && rd == re {
+        (b1, rs) = if then_is_c then (
+            emit_const_gpr(buf, REG[#rdx], then_cval),
+            REG[#rdx],
+        ) else ifconv_reg_or_load(buf, fn, ra, then_x, REG[#rdx]);
+        emit1(b1, mk_inst(OP[#cmovcc], rd, rs, 0, 0, cc, 0, 0))
+    } else if rd >= 0 && !then_is_c && rd == rt {
+        (b1, rs) = if else_is_c then (
+            emit_const_gpr(buf, REG[#rdx], else_cval),
+            REG[#rdx],
+        ) else ifconv_reg_or_load(buf, fn, ra, else_x, REG[#rdx]);
+        emit1(b1, mk_inst(OP[#cmovcc], rd, rs, 0, 0, bitXor(cc, SW_IF_K[#cc_inv_bit]), 0, 0))
+    } else if rd >= 0 {
+        b1 = if else_is_c then emit_const_gpr(buf, rd, else_cval) else ifconv_load_gpr(
+            buf,
+            fn,
+            ra,
+            else_x,
+            rd,
+        );
+        (b2, rs) = if then_is_c then (
+            emit_const_gpr(b1, REG[#rdx], then_cval),
+            REG[#rdx],
+        ) else ifconv_reg_or_load(b1, fn, ra, then_x, REG[#rdx]);
+        emit1(b2, mk_inst(OP[#cmovcc], rd, rs, 0, 0, cc, 0, 0))
+    } else {
+        b1 = if else_is_c then emit_const_gpr(buf, REG[#rax], else_cval) else ifconv_load_gpr(
+            buf,
+            fn,
+            ra,
+            else_x,
+            REG[#rax],
+        );
+        (b2, rs) = if then_is_c then (
+            emit_const_gpr(b1, REG[#rdx], then_cval),
+            REG[#rdx],
+        ) else ifconv_reg_or_load(b1, fn, ra, then_x, REG[#rdx]);
+        store_gpr(emit1(b2, mk_inst(OP[#cmovcc], REG[#rax], rs, 0, 0, cc, 0, 0)), ra, dst_x, REG[#rax])
+    }
+}
+
+/// Lowers one pure arm op [idx] that has at least one `imm_only` constant operand safely into [buf].
+local lower_arm_op_with_imm(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    idx: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> [int] = if op == IR[#neg] {
+    b1 = emit1(ifconv_load_gpr(buf, fn, ra, u0, REG[#rax]), mk_inst(OP[#neg_r], REG[#rax], 0, 0, 0, 0, 0, 0));
+    store_gpr(b1, ra, idx, REG[#rax])
+} else if op == IR[#shl] || op == IR[#sar] || op == IR[#shr] {
+    b1 = ifconv_load_gpr(ifconv_load_gpr(buf, fn, ra, u0, REG[#rax]), fn, ra, u1, REG[#rcx]);
+    mop = if op == IR[#shl] then OP[#shl_cl] else if op == IR[#sar] then OP[#sar_cl] else OP[#shr_cl];
+    store_gpr(emit1(b1, mk_inst(mop, REG[#rax], 0, 0, 0, 0, 0, 0)), ra, idx, REG[#rax])
+} else if op == IR[#cmp] {
+    b1 = ifconv_load_gpr(ifconv_load_gpr(buf, fn, ra, u0, REG[#r10]), fn, ra, u1, REG[#r11]);
+    b2 = emit1(b1, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
+    b3 = emit1(b2, mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, u2, 0, 0));
+    store_gpr(emit1(b3, inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rax])), ra, idx, REG[#rax])
+} else if op == IR[#select] {
+    b0 = ifconv_load_gpr(buf, fn, ra, u2, REG[#rax]);
+    b1 = ifconv_load_gpr(ifconv_load_gpr(b0, fn, ra, u0, REG[#r10]), fn, ra, u1, REG[#r11]);
+    b2 = emit1(b1, inst_rr(OP[#test_rr], REG[#r10], REG[#r10]));
+    b3 = emit1(b2, mk_inst(OP[#cmovcc], REG[#rax], REG[#r11], 0, 0, CC[#ne], 0, 0));
+    store_gpr(b3, ra, idx, REG[#rax])
+} else {
+    b1 = ifconv_load_gpr(ifconv_load_gpr(buf, fn, ra, u0, REG[#rax]), fn, ra, u1, REG[#r10]);
+    mop = ARM_ALU_RR[op] else #notFound -> @sentinel OP[#xor_rr];
+    store_gpr(emit1(b1, inst_rr(mop, REG[#rax], REG[#r10])), ra, idx, REG[#rax])
+};
+
+/// Lowers pure trap-free arm slice `[start .. start + len)`, rematerializing any `imm_only` constants.
+ifconv_lower_arm_slice(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int, len: int) -> [int] = loop k {
+    initial .b = buf;
+    while k < len;
+    idx = start + k;
+    op = gi(fn.ops, idx, SW_IF_K[#none]);
+    if op == IR[#const_i64] {
+        if ifconv_vloc(ra, idx) != SW_IF_K[#none] {
+            rd = gi(ra.vreg_reg, idx, SW_IF_K[#none]);
+            b' = if rd >= 0 then emit_const_gpr(b, rd, gi(fn.imm, idx, 0)) else store_gpr(
+                emit_const_gpr(b, REG[#rax], gi(fn.imm, idx, 0)),
+                ra,
+                idx,
+                REG[#rax],
+            );
+        };
+    } else {
+        (u0, u1, u2) = (gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+        has_imm = ir_uses_a0(op) && ifconv_is_imm_const(fn, ra, u0)
+            || ir_uses_a1(op) && ifconv_is_imm_const(fn, ra, u1)
+            || ir_uses_a2(op) && ifconv_is_imm_const(fn, ra, u2);
+        b' = if has_imm then lower_arm_op_with_imm(b, fn, ra, idx, op, u0, u1, u2) else lower_int_op(
+            b,
+            ra,
+            idx,
+            op,
+            u0,
+            u1,
+            u2,
+        );
+    };
+}.b;
+
+// --- 3. Per-Site Live Caller-Saved Register Collection for Cold Stubs ---
+
+/// Collects the exact subset of allocated caller-saved GPRs and XMMs live across instruction [inst_idx]. When
+/// [inclusive] is `true` (terminator `br_if` backedges), includes `end_pos[v] >= inst_idx`.
+collect_cold_save_regs_at(fn: IrFunc, ra: RegAllocPlan, end_pos: [int], inst_idx: int, inclusive: bool) -> (
+    [int],
+    [int],
+) {
+    lim = if inst_idx < 0 || inst_idx > ra.vreg_reg.len then ra.vreg_reg.len else inst_idx;
+    masks = loop v {
+        initial .gm = 0;
+        initial .xm = 0;
+        while v < lim;
+        ev = gi(end_pos, v, v);
+        is_live = if inst_idx < 0 then true else if inclusive then ev >= inst_idx else ev > inst_idx;
+        if is_live {
+            r = gi(ra.vreg_reg, v, SW_IF_K[#none]);
+            if r >= 0 && r <= ABI[#reg_max] {
+                if gi(fn.types, v, 0) == TY[#f64] {
+                    xm' = bitOr(xm, shl(1, r));
+                } else if bitAnd(shr(ABI[#sysv_caller_saved_gpr_mask], r), 1) != 0 {
+                    gm' = bitOr(gm, shl(1, r));
+                };
+            };
+        };
+    };
+    regs = loop r {
+        initial .gs: [int] = [];
+        initial .xs: [int] = [];
+        while r < ABI[#reg_count];
+        if bitAnd(shr(masks.gm, r), 1) != 0 {
+            gs*.push(r);
+        };
+        if bitAnd(shr(masks.xm, r), 1) != 0 {
+            xs*.push(r);
+        };
+    };
+    (regs.gs, regs.xs)
+}
+
+/// Returns signed `rbp` displacement for fixed-frame cold-stub save slot [slot_idx].
+local cold_save_slot_disp(ra: RegAllocPlan, slot_idx: int) -> int = -ABI[#stack_slot_bytes]
+    * (ra.callee_count + ra.spill_slots + slot_idx + 1);
+
+/// Saves or restores fixed-frame cold-stub caller-saved GPRs and XMMs (skipping [skip1]/[skip2] on restore).
+emit_cold_save_regs(
+    buf: [int],
+    ra: RegAllocPlan,
+    gprs: [int],
+    xmms: [int],
+    is_save: bool,
+    skip1: int,
+    skip2: int,
+) -> [int] {
+    bg = loop k {
+        initial .b = buf;
+        while k < gprs.len;
+        r = gi(gprs, k, 0);
+        if is_save {
+            b' = emit1(b, inst_mem(OP[#store_mem], REG[#rbp], r, cold_save_slot_disp(ra, k)));
+        } else if r != skip1 && r != skip2 {
+            b' = emit1(b, inst_mem(OP[#load_mem], r, REG[#rbp], cold_save_slot_disp(ra, k)));
+        };
+    }.b;
+    loop j {
+        initial .b = bg;
+        while j < xmms.len;
+        x = gi(xmms, j, 0);
+        disp = cold_save_slot_disp(ra, gprs.len + j);
+        ins = if is_save then inst_mem(OP[#movsd_store], REG[#rbp], x, disp) else inst_mem(
+            OP[#movsd_load],
+            x,
+            REG[#rbp],
+            disp,
+        );
+        b' = emit1(b, ins);
+    }.b
+}

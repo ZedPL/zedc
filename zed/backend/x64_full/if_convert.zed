@@ -1,22 +1,33 @@
 //! General 1- & 2-target CFG if-conversion to branchless `CMOV` for `zed/backend/x64_full/`
 //! (`PortCaps = []`).
 //!
-//! Converts short, pure, trap-free `if c { x = A } else { y = B }` diamonds (supporting `x == y`, `x != y` in
-//! any phi order, and normal or inverted 1-arm `if-then`) into branchless `cmovcc`. Evaluates pure arm
-//! instructions BEFORE the `cmp` so `RFLAGS` never spills and single-use comparison booleans (`setcc`) never
-//! materialize. Enforces `@cryptosafe` DOIT rules.
+//! Converts short, pure, trap-free `if c { x = A } else { y = B }` diamonds (1-target, 2-target in any phi
+//! order, 1- & 2-target normal/inverted 1-arm `if-then`, and general `test`-conditioned branches including
+//! `IR_FCMP` / checked `IR_CMP`) into direct-register `cmp/test + cmovcc`. Evaluates pure arm instructions
+//! BEFORE `cmp/test` so `RFLAGS` never spills and single-use comparison booleans never materialize. Enforces
+//! `@cryptosafe` DOIT rules.
+
+PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import inst.{OP, REG, inst_rr, mk_inst};
+import inst.{CC, OP, REG, mk_inst};
 import ir.{IR, IrFunc, RegAllocPlan, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
 import lower_bigint.{BI_RELOC, is_checked_int_op};
-import lower_ops.{emit_const_gpr, lower_int_op};
-import par_copy.{emit1, load_gpr, store_gpr};
+import par_copy.{emit1, store_gpr};
+import x64_shrink_ifconv_helpers.{
+    ifconv_arm_located,
+    ifconv_emit_cmp,
+    ifconv_emit_select1,
+    ifconv_load_gpr,
+    ifconv_loc_clobbers,
+    ifconv_lower_arm_slice,
+    ifconv_reg_or_load,
+};
 
 /// Thresholds and sentinel constants for x86-64 CFG if-conversion.
 X64_IF_CONV_K = { #none -> -1, #max_arm_insns -> 4, #two_targets -> 2, #cc_max -> 15, #cc_inv_bit -> 1 };
 
-local IF_SENT = { #mismatch -> -2, #min_br_blk -> 2, #spill_off -> 100 };
+local IF_SENT = { #mismatch -> -2 };
 
 /// Verified 1- or 2-target CFG if-conversion site rooted at a `br_if` terminator.
 struct X64IfConvSite {
@@ -80,15 +91,15 @@ local bad_arm() -> X64ArmInfo = X64ArmInfo(
     blk: X64_IF_CONV_K[#none],
 );
 
-/// Returns `true` iff [op] is a pure, trap-free integer ALU/const opcode safe to execute speculatively.
+/// Returns `true` iff [op] is a pure, trap-free, DOIT-safe integer ALU/const/cmp/select opcode.
 x64_if_op_is_pure_trap_free(op: int) -> bool = op == IR[#const_i64]
     || op >= IR[#add] && op <= IR[#mul]
-    || op >= IR[#and] && op <= IR[#shr];
+    || op >= IR[#and] && op <= IR[#select];
 
 local is_shift_op(op: int) -> bool = op >= IR[#shl] && op <= IR[#shr];
 
 /// Checks whether arm slice `[start .. start + len)` in [fn] is short, pure, trap-free, `i64`-typed, and
-/// `@cryptosafe` DOIT-compliant (forbidding `#secret` shift amounts).
+/// `@cryptosafe` DOIT-compliant (forbidding `#secret` shift amounts and trapping/checked ops).
 x64_if_arm_is_pure_trap_free(fn: IrFunc, start: int, len: int) -> bool = if len < 0
     || len > X64_IF_CONV_K[#max_arm_insns]
     || start < 0
@@ -102,10 +113,14 @@ x64_if_arm_is_pure_trap_free(fn: IrFunc, start: int, len: int) -> bool = if len 
             || !is_shift_op(op)
             || gi(fn.secret, gi(fn.a1, idx, X64_IF_CONV_K[#none]), 0) == 0;
         chk_ok = fn.cryptosafe || !is_checked_int_op(op) || gi(fn.imm, idx, 0) != BI_RELOC[#ir_int_checked];
+        cc_ok = op != IR[#cmp]
+            || gi(fn.a2, idx, X64_IF_CONV_K[#none]) >= 0
+                && gi(fn.a2, idx, X64_IF_CONV_K[#none]) <= X64_IF_CONV_K[#cc_max];
         if !x64_if_op_is_pure_trap_free(op)
             || gi(fn.types, idx, X64_IF_CONV_K[#none]) != TY[#i64]
             || !doit_ok
-            || !chk_ok {
+            || !chk_ok
+            || !cc_ok {
             ok' = false;
         };
     }.ok
@@ -146,22 +161,30 @@ x64_count_val_uses(fn: IrFunc) -> [int] {
 }
 
 /// Validates a single-predecessor pure arm block ending in `IR[#jmp]` to [want_join] (or any if `< 0`).
-local inspect_arm(fn: IrFunc, preds: [int], blk: int, want_join: int) -> X64ArmInfo {
+/// Enforces `parent_blk < blk < join` whenever the arm contains hoisted instructions so linear-scan live
+/// intervals strictly protect every unrelated value live across `parent_blk -> join`.
+local inspect_arm(fn: IrFunc, preds: [int], parent_blk: int, blk: int, want_join: int) -> X64ArmInfo {
     st = gi(fn.block_start, blk, 0);
     ln = gi(fn.block_len, blk, 0);
     ti = st + ln - 1;
+    arm_ln = ln - 1;
     ok_hdr = blk > 0
         && gi(preds, blk, 0) == 1
         && ln >= 1
         && gi(fn.ops, ti, X64_IF_CONV_K[#none]) == IR[#jmp]
-        && x64_if_arm_is_pure_trap_free(fn, st, ln - 1);
+        && x64_if_arm_is_pure_trap_free(fn, st, arm_ln);
     if !ok_hdr { bad_arm() } else {
         join = gi(fn.a0, ti, X64_IF_CONV_K[#none]);
         ps = gi(fn.a1, ti, 0);
         pl = gi(fn.a2, ti, 0);
-        if want_join >= 0 && join != want_join || pl < 1 || pl > X64_IF_CONV_K[#two_targets] {
+        ord_ok = join >= 0
+            && join < fn.num_blocks
+            && join != parent_blk
+            && join != blk
+            && (arm_ln == 0 || blk > parent_blk && blk < join);
+        if !ord_ok || want_join >= 0 && join != want_join || pl < 1 || pl > X64_IF_CONV_K[#two_targets] {
             bad_arm()
-        } else { X64ArmInfo(ok: true, join:, st:, ln: ln - 1, ps:, pl:, blk:) }
+        } else { X64ArmInfo(ok: true, join:, st:, ln: arm_ln, ps:, pl:, blk:) }
     }
 }
 
@@ -205,28 +228,21 @@ local build_1target(
     )
 };
 
-/// Builds a 2-target (`x != y`) diamond [X64IfConvSite] supporting same or swapped else phi order.
-local build_2target(fn: IrFunc, c: X64CmpCtx, t: X64ArmInfo, e: X64ArmInfo) -> (bool, X64IfConvSite) {
-    dx = gi(fn.phi_dsts, t.ps, X64_IF_CONV_K[#none]);
-    dy = gi(fn.phi_dsts, t.ps + 1, X64_IF_CONV_K[#none]);
-    ed0 = gi(fn.phi_dsts, e.ps, X64_IF_CONV_K[#none]);
-    ed1 = gi(fn.phi_dsts, e.ps + 1, X64_IF_CONV_K[#none]);
-    same = ed0 == dx && ed1 == dy;
-    swap = ed0 == dy && ed1 == dx;
-    tx = gi(fn.phi_srcs, t.ps, X64_IF_CONV_K[#none]);
-    ty = gi(fn.phi_srcs, t.ps + 1, X64_IF_CONV_K[#none]);
-    ex = if same then gi(fn.phi_srcs, e.ps, X64_IF_CONV_K[#none]) else gi(
-        fn.phi_srcs,
-        e.ps + 1,
-        X64_IF_CONV_K[#none],
-    );
-    ey = if same then gi(fn.phi_srcs, e.ps + 1, X64_IF_CONV_K[#none]) else gi(
-        fn.phi_srcs,
-        e.ps,
-        X64_IF_CONV_K[#none],
-    );
-    ok = (same || swap)
-        && dx != dy
+/// Builds a validated 2-target (`x != y`) [X64IfConvSite] for either a 1-arm `if-then` or 2-arm diamond.
+local build_2target_site(
+    fn: IrFunc,
+    c: X64CmpCtx,
+    t: X64ArmInfo,
+    e: X64ArmInfo,
+    has_else: bool,
+    dx: int,
+    dy: int,
+    tx: int,
+    ty: int,
+    ex: int,
+    ey: int,
+) -> (bool, X64IfConvSite) {
+    ok = dx != dy
         && is_i64_val(fn, dx)
         && is_i64_val(fn, dy)
         && is_i64_val(fn, tx)
@@ -244,9 +260,9 @@ local build_2target(fn: IrFunc, c: X64CmpCtx, t: X64ArmInfo, e: X64ArmInfo) -> (
                 elide_cmp: c.elide,
                 then_start: t.st,
                 then_len: t.ln,
-                else_start: e.st,
-                else_len: e.ln,
-                has_else: true,
+                else_start: if has_else then e.st else 0,
+                else_len: if has_else then e.ln else 0,
+                has_else:,
                 num_targets: X64_IF_CONV_K[#two_targets],
                 dst_x: dx,
                 then_x: tx,
@@ -256,124 +272,122 @@ local build_2target(fn: IrFunc, c: X64CmpCtx, t: X64ArmInfo, e: X64ArmInfo) -> (
                 else_y: ey,
                 join_blk: t.join,
                 skip_tb: t.blk,
-                skip_eb: e.blk,
+                skip_eb: if has_else then e.blk else X64_IF_CONV_K[#none],
             ),
         )
     }
 }
 
-/// Attempts to detect a convertible 1-arm (normal/inverted) or 2-arm (`x == y` / `x != y`) CFG if-conversion
-/// site rooted at block [b].
+/// Builds a 2-target 1-arm `if-then` [X64IfConvSite] (`else_x = dst_x`, `else_y = dst_y`).
+local build_2target_1arm(fn: IrFunc, c: X64CmpCtx, t: X64ArmInfo) -> (bool, X64IfConvSite) {
+    none = X64_IF_CONV_K[#none];
+    (dx, dy) = (gi(fn.phi_dsts, t.ps, none), gi(fn.phi_dsts, t.ps + 1, none));
+    (tx, ty) = (gi(fn.phi_srcs, t.ps, none), gi(fn.phi_srcs, t.ps + 1, none));
+    build_2target_site(fn, c, t, bad_arm(), false, dx, dy, tx, ty, dx, dy)
+}
+
+/// Builds a 2-target (`x != y`) diamond [X64IfConvSite] supporting same or swapped else phi order.
+local build_2target(fn: IrFunc, c: X64CmpCtx, t: X64ArmInfo, e: X64ArmInfo) -> (bool, X64IfConvSite) {
+    none = X64_IF_CONV_K[#none];
+    (dx, dy) = (gi(fn.phi_dsts, t.ps, none), gi(fn.phi_dsts, t.ps + 1, none));
+    (ed0, ed1) = (gi(fn.phi_dsts, e.ps, none), gi(fn.phi_dsts, e.ps + 1, none));
+    same = ed0 == dx && ed1 == dy;
+    swap = ed0 == dy && ed1 == dx;
+    if !(same || swap) { (false, x64_empty_if_conv_site()) } else {
+        (tx, ty) = (gi(fn.phi_srcs, t.ps, none), gi(fn.phi_srcs, t.ps + 1, none));
+        ex = if same then gi(fn.phi_srcs, e.ps, none) else gi(fn.phi_srcs, e.ps + 1, none);
+        ey = if same then gi(fn.phi_srcs, e.ps + 1, none) else gi(fn.phi_srcs, e.ps, none);
+        build_2target_site(fn, c, t, e, true, dx, dy, tx, ty, ex, ey)
+    }
+}
+
+/// Builds comparison context `(ok, X64CmpCtx)` for `br_if` at [ti] in block [b] (fused `IR_CMP` or `test`).
+local build_cmp_ctx(fn: IrFunc, uses: [int], vblk: [int], b: int, ti: int, cmp_v: int) -> (bool, X64CmpCtx) {
+    none = X64_IF_CONV_K[#none];
+    empty = X64CmpCtx(cmp_v: none, lhs: 0, rhs: none, cc: 0, elide: false);
+    if !is_i64_val(fn, cmp_v) { (false, empty) } else if gi(fn.ops, cmp_v, none) == IR[#cmp]
+        && gi(vblk, cmp_v, none) == b {
+        lhs = gi(fn.a0, cmp_v, none);
+        rhs = gi(fn.a1, cmp_v, none);
+        cc = gi(fn.a2, cmp_v, none);
+        if cc < 0 || cc > X64_IF_CONV_K[#cc_max] { (false, empty) } else {
+            cmp_chk_ok = fn.cryptosafe || gi(fn.imm, cmp_v, 0) != BI_RELOC[#ir_int_checked];
+            cmp_no_clobber = loop {
+                initial .ok = true;
+                initial k = cmp_v + 1;
+                while k < ti && ok;
+                kop = gi(fn.ops, k, none);
+                if kop == IR[#call]
+                    || kop == IR[#call_indirect]
+                    || kop == IR[#call_word]
+                    || kop == IR[#store_i64] {
+                    ok' = false;
+                };
+                k' = k + 1;
+            }.ok;
+            if cmp_chk_ok && cmp_no_clobber && is_i64_val(fn, lhs) && is_i64_val(fn, rhs) {
+                (true, X64CmpCtx(cmp_v:, lhs:, rhs:, cc:, elide: gi(uses, cmp_v, 0) == 1))
+            } else { (true, X64CmpCtx(cmp_v:, lhs: cmp_v, rhs: none, cc: CC[#ne], elide: false)) }
+        }
+    } else { (true, X64CmpCtx(cmp_v:, lhs: cmp_v, rhs: none, cc: CC[#ne], elide: false)) }
+}
+
+/// Attempts to detect a convertible 1-arm (normal/inverted, 1- or 2-target) or 2-arm (`x == y` / `x != y`)
+/// CFG if-conversion site rooted at block [b].
 x64_detect_if_conv_at(fn: IrFunc, preds: [int], uses: [int], vblk: [int], skip_blk: [int], b: int) -> (
     bool,
     X64IfConvSite,
 ) {
+    none = X64_IF_CONV_K[#none];
     st = gi(fn.block_start, b, 0);
     ln = gi(fn.block_len, b, 0);
     ti = st + ln - 1;
-    cmp_v = gi(fn.a0, ti, X64_IF_CONV_K[#none]);
-    tb = gi(fn.a1, ti, X64_IF_CONV_K[#none]);
-    eb = gi(fn.a2, ti, X64_IF_CONV_K[#none]);
-    lhs = gi(fn.a0, cmp_v, X64_IF_CONV_K[#none]);
-    rhs = gi(fn.a1, cmp_v, X64_IF_CONV_K[#none]);
-    cc = gi(fn.a2, cmp_v, X64_IF_CONV_K[#none]);
-    cmp_chk_ok = fn.cryptosafe || gi(fn.imm, cmp_v, 0) != BI_RELOC[#ir_int_checked];
-    cmp_no_clobber = loop {
-        initial .ok = true;
-        initial k = cmp_v + 1;
-        while k < ti && ok;
-        kop = gi(fn.ops, k, X64_IF_CONV_K[#none]);
-        if kop == IR[#call] || kop == IR[#call_indirect] || kop == IR[#call_word] || kop == IR[#store_i64] {
-            ok' = false;
-        };
-        k' = k + 1;
-    }.ok;
-    ok_hdr = gi(skip_blk, b, 0) == 0
-        && ln >= IF_SENT[#min_br_blk]
-        && gi(fn.ops, ti, X64_IF_CONV_K[#none]) == IR[#br_if]
-        && gi(fn.ops, cmp_v, X64_IF_CONV_K[#none]) == IR[#cmp]
-        && gi(vblk, cmp_v, X64_IF_CONV_K[#none]) == b
-        && cmp_chk_ok
-        && cmp_no_clobber
-        && tb != eb
-        && cc >= 0
-        && cc <= X64_IF_CONV_K[#cc_max]
-        && is_i64_val(fn, lhs)
-        && is_i64_val(fn, rhs);
-    if !ok_hdr { (false, x64_empty_if_conv_site()) } else {
-        ctx = X64CmpCtx(cmp_v:, lhs:, rhs:, cc:, elide: gi(uses, cmp_v, 0) == 1);
-        t = if gi(skip_blk, tb, 0) == 0 then inspect_arm(fn, preds, tb, X64_IF_CONV_K[#none]) else bad_arm();
-        if t.ok && t.join == eb && t.pl == 1 {
-            dx = gi(fn.phi_dsts, t.ps, X64_IF_CONV_K[#none]);
-            build_1target(fn, ctx, t, bad_arm(), false, dx, gi(fn.phi_srcs, t.ps, X64_IF_CONV_K[#none]), dx)
-        } else if t.ok && gi(skip_blk, eb, 0) == 0 {
-            e = inspect_arm(fn, preds, eb, t.join);
-            if !e.ok || t.pl != e.pl { (false, x64_empty_if_conv_site()) } else if t.pl == 1 {
-                dx = gi(fn.phi_dsts, t.ps, X64_IF_CONV_K[#none]);
-                if dx != gi(fn.phi_dsts, e.ps, IF_SENT[#mismatch]) {
-                    (false, x64_empty_if_conv_site())
-                } else {
-                    build_1target(
-                        fn,
-                        ctx,
-                        t,
-                        e,
-                        true,
-                        dx,
-                        gi(fn.phi_srcs, t.ps, X64_IF_CONV_K[#none]),
-                        gi(fn.phi_srcs, e.ps, X64_IF_CONV_K[#none]),
-                    )
-                }
-            } else { build_2target(fn, ctx, t, e) }
-        } else if !t.ok && gi(skip_blk, eb, 0) == 0 {
-            e = inspect_arm(fn, preds, eb, tb);
-            if e.ok && e.join == tb && e.pl == 1 {
-                dx = gi(fn.phi_dsts, e.ps, X64_IF_CONV_K[#none]);
-                inv = ctx with { cc = bitXor(cc, X64_IF_CONV_K[#cc_inv_bit]) };
-                build_1target(
-                    fn,
-                    inv,
-                    e,
-                    bad_arm(),
-                    false,
-                    dx,
-                    gi(fn.phi_srcs, e.ps, X64_IF_CONV_K[#none]),
-                    dx,
-                )
+    cmp_v = gi(fn.a0, ti, none);
+    tb = gi(fn.a1, ti, none);
+    eb = gi(fn.a2, ti, none);
+    if gi(skip_blk, b, 0) != 0 || ln < 1 || gi(fn.ops, ti, none) != IR[#br_if] || tb == eb {
+        (false, x64_empty_if_conv_site())
+    } else {
+        (c_ok, ctx) = build_cmp_ctx(fn, uses, vblk, b, ti, cmp_v);
+        if !c_ok { (false, x64_empty_if_conv_site()) } else {
+            t = if gi(skip_blk, tb, 0) == 0 then inspect_arm(fn, preds, b, tb, none) else bad_arm();
+            if t.ok && t.join == eb {
+                if t.pl == 1 {
+                    dx = gi(fn.phi_dsts, t.ps, none);
+                    build_1target(fn, ctx, t, bad_arm(), false, dx, gi(fn.phi_srcs, t.ps, none), dx)
+                } else { build_2target_1arm(fn, ctx, t) }
+            } else if t.ok && gi(skip_blk, eb, 0) == 0 {
+                e = inspect_arm(fn, preds, b, eb, t.join);
+                if !e.ok || t.pl != e.pl { (false, x64_empty_if_conv_site()) } else if t.pl == 1 {
+                    dx = gi(fn.phi_dsts, t.ps, none);
+                    if dx != gi(fn.phi_dsts, e.ps, IF_SENT[#mismatch]) {
+                        (false, x64_empty_if_conv_site())
+                    } else {
+                        build_1target(
+                            fn,
+                            ctx,
+                            t,
+                            e,
+                            true,
+                            dx,
+                            gi(fn.phi_srcs, t.ps, none),
+                            gi(fn.phi_srcs, e.ps, none),
+                        )
+                    }
+                } else { build_2target(fn, ctx, t, e) }
+            } else if !t.ok && gi(skip_blk, eb, 0) == 0 {
+                e = inspect_arm(fn, preds, b, eb, tb);
+                if e.ok && e.join == tb {
+                    inv = ctx with { cc = bitXor(ctx.cc, X64_IF_CONV_K[#cc_inv_bit]) };
+                    if e.pl == 1 {
+                        dx = gi(fn.phi_dsts, e.ps, none);
+                        build_1target(fn, inv, e, bad_arm(), false, dx, gi(fn.phi_srcs, e.ps, none), dx)
+                    } else { build_2target_1arm(fn, inv, e) }
+                } else { (false, x64_empty_if_conv_site()) }
             } else { (false, x64_empty_if_conv_site()) }
-        } else { (false, x64_empty_if_conv_site()) }
+        }
     }
 }
-
-/// Encodes vreg [v]'s allocated physical register (`>= 0`), spill slot (`<= -100`), or unallocated (`-1`).
-local vloc(ra: RegAllocPlan, v: int) -> int {
-    r = gi(ra.vreg_reg, v, X64_IF_CONV_K[#none]);
-    if r >= 0 { r } else {
-        sp = gi(ra.vreg_spill, v, X64_IF_CONV_K[#none]);
-        if sp >= 0 then -(sp + IF_SENT[#spill_off]) else X64_IF_CONV_K[#none]
-    }
-}
-
-local loc_clobbers(ra: RegAllocPlan, w: int, r: int) -> bool {
-    lw = vloc(ra, w);
-    lr = vloc(ra, r);
-    lw == X64_IF_CONV_K[#none] || lr == X64_IF_CONV_K[#none] || lw == lr
-}
-
-local load_gpr_imm(buf: [int], fn: IrFunc, ra: RegAllocPlan, v: int, dst: int) -> [int] = if vloc(ra, v) < 0
-    && gi(fn.ops, v, -1) == IR[#const_i64] { emit_const_gpr(buf, dst, gi(fn.imm, v, 0)) } else {
-    load_gpr(buf, ra, v, dst)
-};
-
-local arm_ops_located(fn: IrFunc, ra: RegAllocPlan, st: int, ln: int) -> bool = loop k {
-    initial .ok = true;
-    while k < ln && ok;
-    (i, o) = (st + k, gi(fn.ops, st + k, -1));
-    ok' = vloc(ra, i) >= 0
-        && (!ir_uses_a0(o) || vloc(ra, gi(fn.a0, i, -1)) >= 0)
-        && (!ir_uses_a1(o) || vloc(ra, gi(fn.a1, i, -1)) >= 0)
-        && (!ir_uses_a2(o) || vloc(ra, gi(fn.a2, i, -1)) >= 0);
-}.ok;
 
 local is_const_arm(fn: IrFunc, start: int, len: int, val: int) -> bool = len == 0
     || len == 1 && val == start && gi(fn.ops, start, X64_IF_CONV_K[#none]) == IR[#const_i64];
@@ -387,29 +401,31 @@ local write_clobbers_arm_reads(fn: IrFunc, ra: RegAllocPlan, w: int, start: int,
     while k < len && !hit;
     idx = start + k;
     op = gi(fn.ops, idx, X64_IF_CONV_K[#none]);
-    c0 = ir_uses_a0(op) && loc_clobbers(ra, w, gi(fn.a0, idx, X64_IF_CONV_K[#none]));
-    c1 = ir_uses_a1(op) && loc_clobbers(ra, w, gi(fn.a1, idx, X64_IF_CONV_K[#none]));
-    c2 = ir_uses_a2(op) && loc_clobbers(ra, w, gi(fn.a2, idx, X64_IF_CONV_K[#none]));
+    c0 = ir_uses_a0(op) && ifconv_loc_clobbers(fn, ra, w, gi(fn.a0, idx, X64_IF_CONV_K[#none]));
+    c1 = ir_uses_a1(op) && ifconv_loc_clobbers(fn, ra, w, gi(fn.a1, idx, X64_IF_CONV_K[#none]));
+    c2 = ir_uses_a2(op) && ifconv_loc_clobbers(fn, ra, w, gi(fn.a2, idx, X64_IF_CONV_K[#none]));
     if c0 || c1 || c2 {
         hit' = true;
     };
 }.hit;
 
-/// Verifies hoisting [site]'s pure arms before `cmp` cannot clobber `cmp`, opposite-arm, or `cmov` vregs.
+/// Verifies hoisting [site]'s pure arms before `cmp/test` cannot clobber condition, opposite-arm, or `cmov`
+/// vregs (accepting resident GPRs, spill slots, and `imm_only` constants).
 x64_if_conv_site_ra_safe(fn: IrFunc, ra: RegAllocPlan, site: X64IfConvSite) -> bool = if is_direct_const_cmov(
     fn,
     site,
-) { true } else if !arm_ops_located(fn, ra, site.then_start, site.then_len)
-    || site.has_else && !arm_ops_located(fn, ra, site.else_start, site.else_len) { false } else {
+) { true } else if !ifconv_arm_located(fn, ra, site.then_start, site.then_len)
+    || site.has_else && !ifconv_arm_located(fn, ra, site.else_start, site.else_len) { false } else {
     two = site.num_targets == X64_IF_CONV_K[#two_targets];
+    has_rhs = site.cmp_rhs >= 0;
     then_ok = loop k {
         initial .ok = true;
         while k < site.then_len && ok;
         w = site.then_start + k;
-        bad = loc_clobbers(ra, w, site.cmp_lhs)
-            || loc_clobbers(ra, w, site.cmp_rhs)
-            || loc_clobbers(ra, w, site.else_x)
-            || two && loc_clobbers(ra, w, site.else_y)
+        bad = ifconv_loc_clobbers(fn, ra, w, site.cmp_lhs)
+            || has_rhs && ifconv_loc_clobbers(fn, ra, w, site.cmp_rhs)
+            || ifconv_loc_clobbers(fn, ra, w, site.else_x)
+            || two && ifconv_loc_clobbers(fn, ra, w, site.else_y)
             || site.has_else && write_clobbers_arm_reads(fn, ra, w, site.else_start, site.else_len);
         if bad {
             ok' = false;
@@ -421,34 +437,17 @@ x64_if_conv_site_ra_safe(fn: IrFunc, ra: RegAllocPlan, site: X64IfConvSite) -> b
                 initial .ok = true;
                 while k < site.else_len && ok;
                 w = site.else_start + k;
-                bad = loc_clobbers(ra, w, site.cmp_lhs)
-                    || loc_clobbers(ra, w, site.cmp_rhs)
-                    || loc_clobbers(ra, w, site.then_x)
-                    || two && loc_clobbers(ra, w, site.then_y);
+                bad = ifconv_loc_clobbers(fn, ra, w, site.cmp_lhs)
+                    || has_rhs && ifconv_loc_clobbers(fn, ra, w, site.cmp_rhs)
+                    || ifconv_loc_clobbers(fn, ra, w, site.then_x)
+                    || two && ifconv_loc_clobbers(fn, ra, w, site.then_y);
                 if bad {
                     ok' = false;
                 };
             }.ok)
 };
 
-local lower_pure_arm_slice(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int, len: int) -> [int] = loop k {
-    initial .b = buf;
-    while k < len;
-    idx = start + k;
-    op = gi(fn.ops, idx, X64_IF_CONV_K[#none]);
-    if op == IR[#const_i64] {
-        b' = store_gpr(emit_const_gpr(b, REG[#rax], gi(fn.imm, idx, 0)), ra, idx, REG[#rax]);
-    } else {
-        b' = lower_int_op(b, ra, idx, op, gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
-    };
-}.b;
-
-/// Lowers a verified 1- or 2-target [X64IfConvSite] into branchless `CMOVcc` onto [buf].
-///
-/// For 1-target empty/const arms, loads `cmp` operands into reserved `r10`/`r11` and materializes both arm
-/// values directly into reserved `rax`/`rdx` with zero GPR interference. For general pure arms (verified
-/// conflict-free by [x64_if_conv_site_ra_safe]), evaluates both arms before `cmp r10, r11` and selects via
-/// `cmovcc` into `rax` (and `rcx` for 2-target) before storing destinations.
+/// Lowers a verified 1- or 2-target [X64IfConvSite] into direct-register branchless `CMOVcc` onto [buf].
 x64_lower_if_conv_site(buf: [int], fn: IrFunc, ra: RegAllocPlan, site: X64IfConvSite) -> [int]
     | #notConvertible {
     ok_arms = x64_if_arm_is_pure_trap_free(fn, site.then_start, site.then_len)
@@ -460,33 +459,34 @@ x64_lower_if_conv_site(buf: [int], fn: IrFunc, ra: RegAllocPlan, site: X64IfConv
         fn,
         site,
     ) {
-        b1 = load_gpr_imm(
-            load_gpr_imm(buf, fn, ra, site.cmp_lhs, REG[#r10]),
+        (b1, ecc) = ifconv_emit_cmp(buf, fn, ra, site.cmp_lhs, site.cmp_rhs, site.cc);
+        ifconv_emit_select1(
+            b1,
             fn,
             ra,
-            site.cmp_rhs,
-            REG[#r11],
-        );
-        b2 = if site.has_else && site.else_len == 1 {
-            emit_const_gpr(b1, REG[#rax], gi(fn.imm, site.else_start, 0))
-        } else { load_gpr(b1, ra, site.else_x, REG[#rax]) };
-        b3 = if site.then_len == 1 { emit_const_gpr(b2, REG[#rdx], gi(fn.imm, site.then_start, 0)) } else {
-            load_gpr(b2, ra, site.then_x, REG[#rdx])
-        };
-        b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
-        b5 = emit1(b4, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, site.cc, 0, 0));
-        store_gpr(b5, ra, site.dst_x, REG[#rax])
+            ecc,
+            site.dst_x,
+            site.then_x,
+            site.else_x,
+            site.then_len == 1,
+            gi(fn.imm, site.then_start, 0),
+            site.has_else && site.else_len == 1,
+            gi(fn.imm, site.else_start, 0),
+        )
     } else {
-        b1 = lower_pure_arm_slice(buf, fn, ra, site.then_start, site.then_len);
-        b2 = if site.has_else then lower_pure_arm_slice(b1, fn, ra, site.else_start, site.else_len) else b1;
-        b3 = load_gpr_imm(load_gpr_imm(b2, fn, ra, site.cmp_lhs, REG[#r10]), fn, ra, site.cmp_rhs, REG[#r11]);
-        b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
-        b5 = load_gpr(load_gpr(b4, ra, site.else_x, REG[#rax]), ra, site.then_x, REG[#rdx]);
-        b6 = emit1(b5, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, site.cc, 0, 0));
-        if site.num_targets == 1 { store_gpr(b6, ra, site.dst_x, REG[#rax]) } else {
-            b7 = load_gpr(load_gpr(b6, ra, site.else_y, REG[#rcx]), ra, site.then_y, REG[#r10]);
-            b8 = emit1(b7, mk_inst(OP[#cmovcc], REG[#rcx], REG[#r10], 0, 0, site.cc, 0, 0));
-            store_gpr(store_gpr(b8, ra, site.dst_x, REG[#rax]), ra, site.dst_y, REG[#rcx])
+        b1 = ifconv_lower_arm_slice(buf, fn, ra, site.then_start, site.then_len);
+        b2 = if site.has_else then ifconv_lower_arm_slice(b1, fn, ra, site.else_start, site.else_len) else b1;
+        (b3, ecc) = ifconv_emit_cmp(b2, fn, ra, site.cmp_lhs, site.cmp_rhs, site.cc);
+        if site.num_targets == 1 {
+            ifconv_emit_select1(b3, fn, ra, ecc, site.dst_x, site.then_x, site.else_x, false, 0, false, 0)
+        } else {
+            b4 = ifconv_load_gpr(b3, fn, ra, site.else_x, REG[#rax]);
+            (b5, rtx) = ifconv_reg_or_load(b4, fn, ra, site.then_x, REG[#rdx]);
+            b6 = emit1(b5, mk_inst(OP[#cmovcc], REG[#rax], rtx, 0, 0, ecc, 0, 0));
+            b7 = ifconv_load_gpr(b6, fn, ra, site.else_y, REG[#rcx]);
+            (b8, rty) = ifconv_reg_or_load(b7, fn, ra, site.then_y, REG[#r10]);
+            b9 = emit1(b8, mk_inst(OP[#cmovcc], REG[#rcx], rty, 0, 0, ecc, 0, 0));
+            store_gpr(store_gpr(b9, ra, site.dst_x, REG[#rax]), ra, site.dst_y, REG[#rcx])
         }
     }
 }
