@@ -1,0 +1,423 @@
+//! Pure-Zed x86-64 AVX2+FMA 256-bit (`ymm0..ymm15`) VEX machine-code encoder and 4-wide SLP/loop
+//! vectorization planner (`plan_avx2_vector_loop`) for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Encodes shortest canonical 2-byte (`0xC5`) and 3-byte (`0xC4`) VEX prefixes
+//! for 4x`f64` and 4x`i64` SIMD kernels (`nbody`, `gemm`, `attention`, `mlp_backprop`, `fft_lu`), enforces
+//! CPU feature masks (`AVX`/`AVX2`/`FMA`) and `@cryptosafe` DOIT constraints fail-closed, and guards scalar
+//! SSE transitions with `vzeroupper`.
+
+import bytes_util.{fits_i32, gi};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
+import ir.{IR, TY};
+import isa_tiers.{FEAT, isa_has_features};
+import x64_enc_consts.{EVEX, MODRM, REGBITS, VEX};
+
+// --- 1. AVX2 Opcode Tags, Wire Constants, & Instruction Structs ---
+
+/// Bijective 256-bit AVX2/FMA opcode IDs (`200..=215`) encoded by `simd_avx2.zed`.
+AVX2_OP = {
+    #vmovupd_load <-> 200,
+    #vmovupd_store <-> 201,
+    #vmovdqu_load <-> 202,
+    #vmovdqu_store <-> 203,
+    #vbroadcastsd_rr <-> 204,
+    #vbroadcastsd_mem <-> 205,
+    #vaddpd <-> 206,
+    #vsubpd <-> 207,
+    #vmulpd <-> 208,
+    #vdivpd <-> 209,
+    #vsqrtpd <-> 210,
+    #vfmadd231pd <-> 211,
+    #vpaddq <-> 212,
+    #vpsubq <-> 213,
+    #vpxor <-> 214,
+    #vzeroupper <-> 215,
+};
+
+/// Composite CPU feature mask required by `plan_avx2_vector_loop` (`AVX2 + FMA`).
+AVX2_FMA_MASK = bitOr(FEAT[#avx2], FEAT[#fma]);
+
+/// Wire opcode bytes and VEX field constants for 256-bit AVX2/FMA encoding.
+local AOPC = {
+    #vmovupd_load -> 16,
+    #vmovupd_store -> 17,
+    #vmovdqu_load -> 111,
+    #vmovdqu_store -> 127,
+    #vbroadcastsd -> 25,
+    #vaddpd -> 88,
+    #vsubpd -> 92,
+    #vmulpd -> 89,
+    #vdivpd -> 94,
+    #vsqrtpd -> 81,
+    #vfmadd231pd -> 184,
+    #vpaddq -> 212,
+    #vpsubq -> 251,
+    #vpxor -> 239,
+    #vzeroupper -> 119,
+    #vzeroupper_p1 -> 248,
+    #pp_f3 -> 2,
+    #l256 -> 1,
+    #w0 -> 0,
+    #w1 -> 1,
+    #bit_on -> 1,
+    #vec_width -> 4,
+    #none -> -1,
+};
+
+/// Canonical 256-bit AVX2/FMA instruction record.
+struct Avx2Inst { op: int, dst: int, src1: int, src2: int, disp: int }
+
+/// Fail-closed encoding error tags for checked AVX2 emission.
+type Avx2EncErr = #invalidInst | #unsupportedFeature | #cryptosafeViolation;
+
+/// High-level loop pattern class targeted by 4-wide AVX2/FMA vectorization.
+type Avx2LoopKind = #mapF64 | #reduceF64 | #fmaReduceF64 | #mapI64 | #reduceI64;
+
+/// Fail-closed status returned by `plan_avx2_vector_loop`.
+type Avx2PlanStatus = #vectorized
+    | #rejectedFeatures
+    | #rejectedCryptosafe
+    | #rejectedTripCount
+    | #rejectedStride
+    | #rejectedDependency
+    | #rejectedUnsupportedOp;
+
+/// Input loop descriptor for 4-wide SLP/loop-vectorization planning.
+struct Avx2LoopDesc {
+    kind: Avx2LoopKind,
+    elem_ty: int,
+    ir_ops: [int],
+    trip_count: int,
+    stride_elems: int,
+    has_loop_dep: bool,
+    has_scalar_tail_sse: bool,
+    host_features: int,
+    cryptosafe: bool,
+}
+
+/// Output plan from `plan_avx2_vector_loop` with trip split, FMA usage, and YMM instruction body.
+struct Avx2VectorPlan {
+    status: Avx2PlanStatus,
+    vec_width: int,
+    vec_iters: int,
+    scalar_tail: int,
+    uses_fma: bool,
+    needs_vzeroupper: bool,
+    insts: [Avx2Inst],
+}
+
+/// Constructs a 3-operand register-register 256-bit AVX2/FMA instruction (`dst, src1, src2`).
+mk_avx2_rrr(op: int, dst: int, src1: int, src2: int) -> Avx2Inst = Avx2Inst(op:, dst:, src1:, src2:, disp: 0);
+
+/// Constructs a 2-operand register-register 256-bit AVX2 instruction (`dst, src1`).
+mk_avx2_rr(op: int, dst: int, src1: int) -> Avx2Inst = Avx2Inst(op:, dst:, src1:, src2: 0, disp: 0);
+
+/// Constructs a memory load/store 256-bit AVX2 instruction (`reg`, `[base + disp]`).
+mk_avx2_mem(op: int, reg: int, base: int, disp: int) -> Avx2Inst = Avx2Inst(
+    op:,
+    dst: reg,
+    src1: base,
+    src2: 0,
+    disp:,
+);
+
+/// Constructs a canonical `vzeroupper` instruction (`C5 F8 77`).
+mk_vzeroupper() -> Avx2Inst = Avx2Inst(op: AVX2_OP[#vzeroupper], dst: 0, src1: 0, src2: 0, disp: 0);
+
+// --- 2. ISA Feature Mask & `@cryptosafe` DOIT Predicates ---
+
+/// Returns the required CPUID feature bitmask for AVX2 opcode [op], or `-1` if unknown.
+avx2_op_req_features(op: int) -> int = if op == AVX2_OP[#vfmadd231pd] {
+    bitOr(FEAT[#avx], FEAT[#fma])
+} else if op == AVX2_OP[#vbroadcastsd_rr]
+    || op == AVX2_OP[#vpaddq]
+    || op == AVX2_OP[#vpsubq]
+    || op == AVX2_OP[#vpxor] { FEAT[#avx2] } else if op >= AVX2_OP[#vmovupd_load]
+    && op <= AVX2_OP[#vzeroupper] { FEAT[#avx] } else { AOPC[#none] };
+
+/// Returns `true` iff AVX2 opcode [op] is permitted under `@cryptosafe` (Intel DOIT constant-time only).
+///
+/// Permits fixed-latency memory transfers, broadcasts, `vpaddq`, `vpsubq`, `vpxor`, and `vzeroupper`; forbids
+/// floating-point arithmetic (`vaddpd`, `vsubpd`, `vmulpd`, `vdivpd`, `vsqrtpd`, `vfmadd231pd`).
+avx2_op_is_doit_safe(op: int) -> bool = op == AVX2_OP[#vmovupd_load]
+    || op == AVX2_OP[#vmovupd_store]
+    || op == AVX2_OP[#vmovdqu_load]
+    || op == AVX2_OP[#vmovdqu_store]
+    || op == AVX2_OP[#vbroadcastsd_rr]
+    || op == AVX2_OP[#vbroadcastsd_mem]
+    || op == AVX2_OP[#vpaddq]
+    || op == AVX2_OP[#vpsubq]
+    || op == AVX2_OP[#vpxor]
+    || op == AVX2_OP[#vzeroupper];
+
+/// Returns `true` iff [op] touches upper 128-bit YMM lanes (requiring `vzeroupper` before scalar SSE).
+avx2_op_uses_ymm(op: int) -> bool = op >= AVX2_OP[#vmovupd_load] && op <= AVX2_OP[#vpxor];
+
+// --- 3. Shortest Canonical 2-Byte / 3-Byte VEX Encoders ---
+
+/// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix with `L=1` (256-bit YMM).
+local emit_vex256(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, pp: int) -> [int] {
+    r_inv = AOPC[#bit_on] - reg div REGBITS[#hi_step];
+    b_inv = AOPC[#bit_on] - rm div REGBITS[#hi_step];
+    v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+    l_bit = AOPC[#l256] * EVEX[#p1_fixed_bit];
+    if map == VEX[#map_0f] && w == AOPC[#w0] && b_inv == AOPC[#bit_on] {
+        buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    } else {
+        p1 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + map;
+        p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp;
+        buf.push(VEX[#vex3]).push(p1).push(p2)
+    }
+}
+
+/// Maps 3-operand `0F.66` AVX2 opcodes (`vaddpd..vpxor`, excluding `vsqrtpd`/`vfmadd231pd`) to wire bytes.
+local map_0f_66_rrr_opc(op: int) -> int = if op == AVX2_OP[#vaddpd] { AOPC[#vaddpd] } else if op
+    == AVX2_OP[#vsubpd] { AOPC[#vsubpd] } else if op == AVX2_OP[#vmulpd] { AOPC[#vmulpd] } else if op
+    == AVX2_OP[#vdivpd] { AOPC[#vdivpd] } else if op == AVX2_OP[#vpaddq] { AOPC[#vpaddq] } else if op
+    == AVX2_OP[#vpsubq] { AOPC[#vpsubq] } else if op == AVX2_OP[#vpxor] { AOPC[#vpxor] } else { AOPC[#none] };
+
+/// Encodes memory-operand 256-bit AVX2 instructions (`vmovupd`, `vmovdqu`, `vbroadcastsd` mem).
+local enc_avx2_mem(buf: [int], inst: Avx2Inst) -> [int] | #invalidInst {
+    op = inst.op;
+    if !reg_ok(inst.dst) || !reg_ok(inst.src1) || !fits_i32(inst.disp) { #invalidInst } else if op
+        == AVX2_OP[#vmovupd_load]
+        || op == AVX2_OP[#vmovupd_store] {
+        opc = if op == AVX2_OP[#vmovupd_load] then AOPC[#vmovupd_load] else AOPC[#vmovupd_store];
+        emit_modrm_mem(
+            emit_vex256(buf, inst.dst, 0, inst.src1, VEX[#map_0f], AOPC[#w0], VEX[#pp_66]).push(opc),
+            inst.dst,
+            inst.src1,
+            inst.disp,
+        )
+    } else if op == AVX2_OP[#vmovdqu_load] || op == AVX2_OP[#vmovdqu_store] {
+        opc = if op == AVX2_OP[#vmovdqu_load] then AOPC[#vmovdqu_load] else AOPC[#vmovdqu_store];
+        emit_modrm_mem(
+            emit_vex256(buf, inst.dst, 0, inst.src1, VEX[#map_0f], AOPC[#w0], AOPC[#pp_f3]).push(opc),
+            inst.dst,
+            inst.src1,
+            inst.disp,
+        )
+    } else {
+        emit_modrm_mem(
+            emit_vex256(buf, inst.dst, 0, inst.src1, VEX[#map_0f38], AOPC[#w0], VEX[#pp_66]).push(
+                AOPC[#vbroadcastsd],
+            ),
+            inst.dst,
+            inst.src1,
+            inst.disp,
+        )
+    }
+}
+
+/// Encodes one canonical 256-bit AVX2/FMA instruction into [buf], rejecting invalid registers or opcodes.
+avx2_encode_inst(buf: [int], inst: Avx2Inst) -> [int] | #invalidInst {
+    op = inst.op;
+    if op == AVX2_OP[#vzeroupper] {
+        buf.push(VEX[#vex2]).push(AOPC[#vzeroupper_p1]).push(AOPC[#vzeroupper])
+    } else if op == AVX2_OP[#vmovupd_load]
+        || op == AVX2_OP[#vmovupd_store]
+        || op == AVX2_OP[#vmovdqu_load]
+        || op == AVX2_OP[#vmovdqu_store]
+        || op == AVX2_OP[#vbroadcastsd_mem] { enc_avx2_mem(buf, inst) } else if op
+        == AVX2_OP[#vbroadcastsd_rr] {
+        if !reg_ok(inst.dst) || !reg_ok(inst.src1) then #invalidInst else emit_vex256(
+            buf,
+            inst.dst,
+            0,
+            inst.src1,
+            VEX[#map_0f38],
+            AOPC[#w0],
+            VEX[#pp_66],
+        )
+            .push(AOPC[#vbroadcastsd])
+            .push(calc_modrm_rr(inst.dst, inst.src1))
+    } else if op == AVX2_OP[#vsqrtpd] {
+        if !reg_ok(inst.dst) || !reg_ok(inst.src1) then #invalidInst else emit_vex256(
+            buf,
+            inst.dst,
+            0,
+            inst.src1,
+            VEX[#map_0f],
+            AOPC[#w0],
+            VEX[#pp_66],
+        )
+            .push(AOPC[#vsqrtpd])
+            .push(calc_modrm_rr(inst.dst, inst.src1))
+    } else if op == AVX2_OP[#vfmadd231pd] {
+        if !reg_ok(inst.dst) || !reg_ok(inst.src1) || !reg_ok(inst.src2) then #invalidInst else emit_vex256(
+            buf,
+            inst.dst,
+            inst.src1,
+            inst.src2,
+            VEX[#map_0f38],
+            AOPC[#w1],
+            VEX[#pp_66],
+        )
+            .push(AOPC[#vfmadd231pd])
+            .push(calc_modrm_rr(inst.dst, inst.src2))
+    } else {
+        opc = map_0f_66_rrr_opc(op);
+        if opc < 0 || !reg_ok(inst.dst) || !reg_ok(inst.src1) || !reg_ok(inst.src2) { #invalidInst } else {
+            emit_vex256(buf, inst.dst, inst.src1, inst.src2, VEX[#map_0f], AOPC[#w0], VEX[#pp_66])
+                .push(opc)
+                .push(calc_modrm_rr(inst.dst, inst.src2))
+        }
+    }
+}
+
+/// Fail-closed checked AVX2/FMA encoder enforcing CPU feature mask and `@cryptosafe` DOIT policy.
+avx2_encode_checked(buf: [int], inst: Avx2Inst, host_features: int, cryptosafe: bool) -> [int] | Avx2EncErr {
+    req = avx2_op_req_features(inst.op);
+    if req < 0 { #invalidInst } else if !isa_has_features(host_features, req) {
+        #unsupportedFeature
+    } else if cryptosafe && !avx2_op_is_doit_safe(inst.op) { #cryptosafeViolation } else {
+        avx2_encode_inst(buf, inst)
+    }
+}
+
+/// Verifies that any stream using 256-bit YMM ops emits `vzeroupper` before transitioning to scalar SSE.
+avx2_verify_vzeroupper_guard(insts: [Avx2Inst], transitions_to_sse: bool) -> bool {
+    if !transitions_to_sse { true } else {
+        st = loop i {
+            initial .dirty_ymm = false;
+            while i < insts.len;
+            cur = insts[i];
+            if cur.op == AVX2_OP[#vzeroupper] {
+                dirty_ymm' = false;
+            } else if avx2_op_uses_ymm(cur.op) {
+                dirty_ymm' = true;
+            };
+        };
+        !st.dirty_ymm
+    }
+}
+
+// --- 4. 4-Wide SLP / Loop-Vectorization Planner ---
+
+/// Returns a rejected scalar-fallback [Avx2VectorPlan] with reason [status].
+local mk_rejected_plan(status: Avx2PlanStatus) -> Avx2VectorPlan = Avx2VectorPlan(
+    status:,
+    vec_width: 1,
+    vec_iters: 0,
+    scalar_tail: 0,
+    uses_fma: false,
+    needs_vzeroupper: false,
+    insts: [],
+);
+
+/// Maps one Low-ZIR body opcode [ir_op] to its 256-bit AVX2 compute opcode for [elem_ty], or `-1`.
+local map_ir_op_to_avx2(ir_op: int, elem_ty: int) -> int = if elem_ty == TY[#f64] {
+    if ir_op == IR[#fadd] { AVX2_OP[#vaddpd] } else if ir_op == IR[#fsub] { AVX2_OP[#vsubpd] } else if ir_op
+        == IR[#fmul] { AVX2_OP[#vmulpd] } else if ir_op == IR[#fdiv] { AVX2_OP[#vdivpd] } else if ir_op
+        == IR[#fsqrt] { AVX2_OP[#vsqrtpd] } else if ir_op == IR[#fma] { AVX2_OP[#vfmadd231pd] } else {
+        AOPC[#none]
+    }
+} else if elem_ty == TY[#i64] {
+    if ir_op == IR[#add] { AVX2_OP[#vpaddq] } else if ir_op == IR[#sub] { AVX2_OP[#vpsubq] } else if ir_op
+        == IR[#xor] { AVX2_OP[#vpxor] } else { AOPC[#none] }
+} else { AOPC[#none] };
+
+/// Builds the planned 4-wide YMM loop body instruction stream and validates ops against `@cryptosafe`.
+local build_vector_body(spec: Avx2LoopDesc, needs_vz: bool) -> ([Avx2Inst], bool, Avx2PlanStatus) {
+    is_f64 = spec.elem_ty == TY[#f64];
+    ld_op = if is_f64 then AVX2_OP[#vmovupd_load] else AVX2_OP[#vmovdqu_load];
+    st_op = if is_f64 then AVX2_OP[#vmovupd_store] else AVX2_OP[#vmovdqu_store];
+    is_map = spec.kind == #mapF64 || spec.kind == #mapI64;
+    init_insts = if spec.kind == #fmaReduceF64 {
+        [mk_avx2_mem(ld_op, 1, 7, 0), mk_avx2_mem(ld_op, 2, 6, 0)]
+    } else if is_f64 {
+        [mk_avx2_mem(ld_op, 1, 7, 0), mk_avx2_mem(AVX2_OP[#vbroadcastsd_mem], 2, 6, 0)]
+    } else { [mk_avx2_mem(ld_op, 1, 7, 0), mk_avx2_mem(ld_op, 2, 6, 0)] };
+    st = loop i {
+        initial .out = init_insts;
+        initial .uses_fma = false;
+        initial .status: Avx2PlanStatus = #vectorized;
+        while i < spec.ir_ops.len && status == #vectorized;
+        ir_op = gi(spec.ir_ops, i, AOPC[#none]);
+        if ir_op != IR[#load_i64] && ir_op != IR[#store_i64] {
+            vop = map_ir_op_to_avx2(ir_op, spec.elem_ty);
+            if vop < 0 {
+                status' = #rejectedUnsupportedOp;
+            } else if spec.cryptosafe && !avx2_op_is_doit_safe(vop) {
+                status' = #rejectedCryptosafe;
+            } else if vop == AVX2_OP[#vsqrtpd] {
+                out*.push(mk_avx2_rr(vop, 0, 1));
+            } else {
+                out*.push(mk_avx2_rrr(vop, 0, 1, 2));
+                if vop == AVX2_OP[#vfmadd231pd] {
+                    uses_fma' = true;
+                };
+            };
+        };
+    };
+    if st.status != #vectorized { ([], false, st.status) } else {
+        b1 = if is_map then st.out.push(mk_avx2_mem(st_op, 0, 2, 0)) else st.out;
+        b2 = if needs_vz then b1.push(mk_vzeroupper()) else b1;
+        (b2, st.uses_fma, #vectorized)
+    }
+}
+
+/// Plans 4-wide AVX2+FMA vectorization for tight `f64`/`i64` reduction and map loops (`nbody`, `gemm`,
+/// `attention`, `mlp_backprop`, `fft_lu`), gated fail-closed on `AVX2 + FMA` and `@cryptosafe`.
+plan_avx2_vector_loop(spec: Avx2LoopDesc) -> Avx2VectorPlan {
+    if !isa_has_features(spec.host_features, AVX2_FMA_MASK) {
+        mk_rejected_plan(#rejectedFeatures)
+    } else if spec.has_loop_dep { mk_rejected_plan(#rejectedDependency) } else if spec.stride_elems != 1 {
+        mk_rejected_plan(#rejectedStride)
+    } else if spec.trip_count >= 0 && spec.trip_count < AOPC[#vec_width] {
+        mk_rejected_plan(#rejectedTripCount)
+    } else if spec.ir_ops.len == 0 || spec.elem_ty != TY[#f64] && spec.elem_ty != TY[#i64] {
+        mk_rejected_plan(#rejectedUnsupportedOp)
+    } else {
+        vec_iters = if spec.trip_count < 0 then AOPC[#none] else spec.trip_count div AOPC[#vec_width];
+        scalar_tail = if spec.trip_count < 0 then AOPC[#none] else spec.trip_count mod AOPC[#vec_width];
+        needs_vz = spec.has_scalar_tail_sse || scalar_tail != 0;
+        (insts, uses_fma, status) = build_vector_body(spec, needs_vz);
+        if status != #vectorized { mk_rejected_plan(status) } else {
+            Avx2VectorPlan(
+                status: #vectorized,
+                vec_width: AOPC[#vec_width],
+                vec_iters:,
+                scalar_tail:,
+                uses_fma:,
+                needs_vzeroupper: needs_vz,
+                insts:,
+            )
+        }
+    }
+}
+
+/// Encodes every instruction in a verified [Avx2VectorPlan] into machine code bytes under [host_features] and
+/// [cryptosafe].
+avx2_emit_plan(plan: Avx2VectorPlan, host_features: int, cryptosafe: bool) -> [int]
+    | #invalidPlan
+    | Avx2EncErr {
+    if plan.status != #vectorized || plan.insts.len == 0 { #invalidPlan } else {
+        st = loop i {
+            initial .buf: [int] = [];
+            initial .err: #ok | Avx2EncErr = #ok;
+            while i < plan.insts.len && err == #ok;
+            inst = plan.insts[i];
+            match avx2_encode_checked(buf, inst, host_features, cryptosafe) {
+                #invalidInst -> {
+                    err' = #invalidInst;
+                },
+                #unsupportedFeature -> {
+                    err' = #unsupportedFeature;
+                },
+                #cryptosafeViolation -> {
+                    err' = #cryptosafeViolation;
+                },
+                next_buf -> {
+                    buf' = next_buf;
+                },
+            };
+        };
+        match st.err {
+            #ok -> st.buf,
+            #invalidInst -> #invalidInst,
+            #unsupportedFeature -> #unsupportedFeature,
+            #cryptosafeViolation -> #cryptosafeViolation,
+        }
+    }
+}

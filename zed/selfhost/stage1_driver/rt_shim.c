@@ -134,8 +134,90 @@ static inline int s1_is_heap_ptr(int64_t w) {
     return u >= 0x10000u && (u & 7u) == 0u && (((uint64_t)w & S1_BI_TAG_MASK) != S1_BI_TAG_VAL);
 }
 
+/* --- 1b. Opt-in ZED_RT_STRICT=1 Hardened Audit Runtime --- */
+#define S1_STRICT_MAGIC       0x5A45445254303031ULL
+#define S1_STRICT_TOMBSTONE   0xDEAD5A4544525400ULL
+#define S1_STRICT_EXIT_CODE   87
+#define S1_QUARANTINE_CAP     1024u
+
+typedef struct S1StrictHdr {
+    uint64_t magic;
+    uint64_t payload_bytes;
+    S1RcHdr  hdr;
+} S1StrictHdr;
+
+static int g_s1_rt_strict = -1; /* -1 = uninit, 0 = off, 1 = on */
+static S1StrictHdr *g_strict_quarantine[S1_QUARANTINE_CAP];
+static size_t g_strict_q_idx = 0u;
+
+static void s1_rt_strict_init_slow(void) {
+    const char *v = getenv("ZED_RT_STRICT");
+    g_s1_rt_strict = (v != NULL && v[0] == '1') ? 1 : 0;
+}
+
+static inline int s1_rt_strict_on(void) {
+    if (g_s1_rt_strict < 0) s1_rt_strict_init_slow();
+    return g_s1_rt_strict;
+}
+
+int64_t s1_rt_strict_enabled(void) { return (int64_t)s1_rt_strict_on(); }
+
+static void s1_strict_trap(const char *ctx, const char *reason, uintptr_t ptr_val, uint64_t detail) {
+    fprintf(stderr, "zed-rt-strict: %s in %s (ptr=0x%llx, detail=0x%llx)\n",
+            reason, ctx, (unsigned long long)ptr_val, (unsigned long long)detail);
+    fflush(stderr);
+    _exit(S1_STRICT_EXIT_CODE);
+}
+
+static void s1_strict_audit_ptr(int64_t p_i64, const char *ctx) {
+    if (p_i64 == 0) return;
+    if (!s1_is_heap_ptr(p_i64)) {
+        s1_strict_trap(ctx, "invalid or non-heap pointer", (uintptr_t)p_i64, (uint64_t)p_i64);
+    }
+    const void *p = (const void *)(uintptr_t)p_i64;
+    const S1RcHdr *h = s1_chdr(p);
+    if (h->rc == S1_RC_IMMORTAL) {
+        uint32_t kind = s1_hdr_kind(h);
+        if (kind > S1_KIND_BOX_BIG) {
+            s1_strict_trap(ctx, "corrupt immortal kind", (uintptr_t)p_i64, (uint64_t)kind);
+        }
+        return;
+    }
+    const S1StrictHdr *sh = ((const S1StrictHdr *)p) - 1;
+    if (sh->magic == S1_STRICT_TOMBSTONE) {
+        s1_strict_trap(ctx, "use-after-free or double-drop (tombstone magic)", (uintptr_t)p_i64, sh->magic);
+    }
+    if (sh->magic != S1_STRICT_MAGIC) {
+        s1_strict_trap(ctx, "corrupt header magic", (uintptr_t)p_i64, sh->magic);
+    }
+    if (h->rc == 0u) {
+        s1_strict_trap(ctx, "rc == 0 (double-drop or use-after-free)", (uintptr_t)p_i64, h->rc);
+    }
+    uint32_t kind = s1_hdr_kind(h);
+    uint32_t aux = s1_hdr_aux(h);
+    if (kind == S1_KIND_STR && aux > S1_AUX_RAT) {
+        s1_strict_trap(ctx, "unknown S1_KIND_STR aux tag", (uintptr_t)p_i64, (uint64_t)aux);
+    }
+    if (kind == S1_KIND_PAIR && aux > S1_PAIR_TAG_NOTIN) {
+        s1_strict_trap(ctx, "unknown S1_KIND_PAIR rc policy", (uintptr_t)p_i64, (uint64_t)aux);
+    }
+}
+
+static inline void s1_strict_check_kind(int64_t p_i64, uint32_t expected_kind, const char *ctx) {
+    if (!s1_rt_strict_on() || p_i64 == 0) return;
+    s1_strict_audit_ptr(p_i64, ctx);
+    const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)p_i64);
+    uint32_t got = s1_hdr_kind(h);
+    if (got != expected_kind) {
+        s1_strict_trap(ctx, "header kind mismatch", (uintptr_t)p_i64, ((uint64_t)expected_kind << 8) | got);
+    }
+}
+
 static inline int s1_pair_w1_is_rc(const S1RcHdr *h, const int64_t *ws) {
     uint32_t aux = s1_hdr_aux(h);
+    if (aux > S1_PAIR_TAG_NOTIN && s1_rt_strict_on()) {
+        s1_strict_trap("s1_pair_w1_is_rc", "unknown pair RC policy", (uintptr_t)ws, (uint64_t)aux);
+    }
     return (aux == S1_PAIR_W1_RC || aux == S1_PAIR_BOTH_RC ||
             (aux == S1_PAIR_TAG_ZERO && ws[0] == 0) ||
             (aux == S1_PAIR_TAG_NZ && ws[0] != 0) ||
@@ -298,6 +380,13 @@ static void s1_rc_atexit(void) {
     g_zset_cap = 0u;
     g_zset_cnt = 0u;
     g_zset_used = 0u;
+    for (size_t i = 0u; i < S1_QUARANTINE_CAP; ++i) {
+        if (g_strict_quarantine[i] != NULL) {
+            free(g_strict_quarantine[i]);
+            g_strict_quarantine[i] = NULL;
+        }
+    }
+    g_strict_q_idx = 0u;
     const char *v = getenv("ZED_S1_VERIFY_LIVE_ZERO");
     if (v != NULL && v[0] == '1' && g_s1_live_objects != 0) {
         fprintf(stderr, "zed-s1-rc: leak detected: g_s1_live_objects=%lld\n", (long long)g_s1_live_objects);
@@ -307,6 +396,18 @@ static void s1_rc_atexit(void) {
 
 static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
     if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
+    if (s1_rt_strict_on()) {
+        if (payload_bytes > SIZE_MAX - sizeof(S1StrictHdr)) abort();
+        S1StrictHdr *sh = (S1StrictHdr *)malloc(sizeof(S1StrictHdr) + payload_bytes);
+        if (sh == NULL) abort();
+        sh->magic = S1_STRICT_MAGIC;
+        sh->payload_bytes = (uint64_t)payload_bytes;
+        sh->hdr.rc = 1u;
+        sh->hdr.meta = meta;
+        g_s1_live_objects += 1;
+        g_s1_alloc_bytes += (int64_t)(sizeof(S1StrictHdr) + payload_bytes);
+        return (void *)(&sh->hdr + 1);
+    }
     if (payload_bytes > SIZE_MAX - sizeof(S1RcHdr)) abort();
     S1RcHdr *h = (S1RcHdr *)malloc(sizeof(S1RcHdr) + payload_bytes);
     if (h == NULL) abort();
@@ -319,6 +420,23 @@ static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
 
 static inline void s1_rc_free_node(void *p) {
     g_s1_live_objects -= 1;
+    if (s1_rt_strict_on()) {
+        S1StrictHdr *sh = ((S1StrictHdr *)p) - 1;
+        if (sh->magic != S1_STRICT_MAGIC) {
+            s1_strict_trap("s1_rc_free_node", "corrupt header magic on free", (uintptr_t)p, sh->magic);
+        }
+        sh->magic = S1_STRICT_TOMBSTONE;
+        sh->hdr.rc = 0u;
+        if (sh->payload_bytes > 0u) {
+            memset(p, 0xDD, (size_t)sh->payload_bytes);
+        }
+        if (g_strict_quarantine[g_strict_q_idx] != NULL) {
+            free(g_strict_quarantine[g_strict_q_idx]);
+        }
+        g_strict_quarantine[g_strict_q_idx] = sh;
+        g_strict_q_idx = (g_strict_q_idx + 1u) & (S1_QUARANTINE_CAP - 1u);
+        return;
+    }
     free(s1_hdr(p));
 }
 
@@ -364,6 +482,7 @@ int64_t s1_const_cache_put(int64_t slot, int64_t val) {
 
 void s1_rc_dup(int64_t p_i64) {
     if (p_i64 == 0) return;
+    if (s1_rt_strict_on()) s1_strict_audit_ptr(p_i64, "s1_rc_dup");
     S1RcHdr *h = s1_hdr((void *)(uintptr_t)p_i64);
     if (h->rc != S1_RC_IMMORTAL) h->rc += 1u;
 }
@@ -375,6 +494,7 @@ static inline void s1_drop_push_child(
     int *use_heap
 ) {
     if (child_i64 == 0) return;
+    if (s1_rt_strict_on()) s1_strict_audit_ptr(child_i64, "s1_drop_push_child");
     void *cp = (void *)(uintptr_t)child_i64;
     S1RcHdr *ch = s1_hdr(cp);
     if (ch->rc == S1_RC_IMMORTAL) return;
@@ -535,6 +655,7 @@ static void s1_rc_drop_slow(void *root_p) {
 
 void s1_rc_drop(int64_t p_i64) {
     if (p_i64 == 0) return;
+    if (s1_rt_strict_on()) s1_strict_audit_ptr(p_i64, "s1_rc_drop");
     void *p = (void *)(uintptr_t)p_i64;
     S1RcHdr *h = s1_hdr(p);
     if (h->rc == S1_RC_IMMORTAL) return;
@@ -545,6 +666,9 @@ static inline int s1_tagged_is_rc(int64_t tag, int64_t mode_enc) {
     if (mode_enc == 0) return tag == 0;
     if (mode_enc == 1) return tag != 0;
     if (mode_enc >= 2) return tag == (mode_enc >> 2);
+    if (s1_rt_strict_on()) {
+        s1_strict_trap("s1_tagged_is_rc", "corrupt tagged RC mode", 0u, (uint64_t)mode_enc);
+    }
     return 0;
 }
 
@@ -601,6 +725,7 @@ int64_t s1_box_alloc_big(int64_t nwords, int64_t rodata_bm_ptr) {
 int64_t zed_s1_alloc(int64_t nwords) { return s1_box_alloc(nwords, 0); }
 
 S1Word s1_box_get_rc_word(int64_t p_i64, int64_t idx) {
+    if (s1_rt_strict_on() && p_i64 != 0) s1_strict_audit_ptr(p_i64, "s1_box_get_rc_word");
     if (p_i64 == 0 || idx < 0 || !s1_is_heap_ptr(p_i64)) {
         S1Word w = {1, 0};
         return w;
@@ -623,6 +748,9 @@ S1Word s1_box_get_rc_word(int64_t p_i64, int64_t idx) {
         is_rc = (idx == 0) ? (s1_hdr_aux(h) == S1_PAIR_W0_RC || s1_hdr_aux(h) == S1_PAIR_BOTH_RC)
                            : s1_pair_w1_is_rc(h, ws);
     } else {
+        if (s1_rt_strict_on()) {
+            s1_strict_trap("s1_box_get_rc_word", "unexpected non-box kind", (uintptr_t)p_i64, (uint64_t)kind);
+        }
         S1Word w = {1, 0};
         return w;
     }
@@ -668,6 +796,13 @@ int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w)
     if (fpos < 0 || fpos >= nwords) {
         return src_ptr;
     }
+    if (s1_rt_strict_on()) {
+        s1_strict_audit_ptr(src_ptr, "s1_box_set");
+        uint32_t bk = s1_hdr_kind(s1_chdr((const void *)(uintptr_t)src_ptr));
+        if (bk != S1_KIND_BOX && bk != S1_KIND_BOX_BIG) {
+            s1_strict_trap("s1_box_set", "non-box kind in s1_box_set", (uintptr_t)src_ptr, (uint64_t)bk);
+        }
+    }
     int64_t *src = (int64_t *)(uintptr_t)src_ptr;
     S1RcHdr *h = s1_hdr(src);
     if (h->rc == 1u) {
@@ -705,6 +840,13 @@ int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w)
 int64_t s1_box_clone(int64_t src_ptr, int64_t nwords) {
     if (nwords <= 0) return s1_box_alloc(1, 0);
     if (src_ptr == 0) return s1_box_alloc(nwords, 0);
+    if (s1_rt_strict_on()) {
+        s1_strict_audit_ptr(src_ptr, "s1_box_clone");
+        uint32_t bk = s1_hdr_kind(s1_chdr((const void *)(uintptr_t)src_ptr));
+        if (bk != S1_KIND_BOX && bk != S1_KIND_BOX_BIG) {
+            s1_strict_trap("s1_box_clone", "non-box kind in s1_box_clone", (uintptr_t)src_ptr, (uint64_t)bk);
+        }
+    }
     int64_t *src = (int64_t *)(uintptr_t)src_ptr;
     const S1RcHdr *h = s1_chdr(src);
     size_t nw = (size_t)nwords;
@@ -761,6 +903,7 @@ static S1Str *s1_str_alloc(int64_t len) {
 }
 
 static const S1Str *s1_as_str(int64_t p) {
+    if (p != 0) s1_strict_check_kind(p, S1_KIND_STR, "s1_as_str");
     return p != 0 ? (const S1Str *)(uintptr_t)p : g_empty_str_ptr;
 }
 
@@ -1002,7 +1145,10 @@ static inline void s1_arr_set_rs(S1Arr *a, S1ArrNode *root, int64_t shift) {
     h->meta = s1_meta_pack(S1_KIND_ARR, erc | (((uint32_t)(shift / 3)) << 1), 0u);
     a->u.t.rs = (uintptr_t)root;
 }
-static inline uint32_t s1_arr_elem_rc(const S1Arr *a) { return s1_hdr_aux(s1_chdr(a)) & 1u; }
+static inline uint32_t s1_arr_elem_rc(const S1Arr *a) {
+    s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_elem_rc");
+    return s1_hdr_aux(s1_chdr(a)) & 1u;
+}
 static inline int64_t s1_tail_off(int64_t len) { return len <= 0 ? 0 : (((len - 1) >> 3) << 3); }
 
 static S1ArrNode *s1_leaf_alloc(uint32_t elem_rc) {
@@ -1107,6 +1253,7 @@ static S1ArrNode *s1_leaf_for(const S1Arr *a, int64_t idx) {
 }
 
 static inline int64_t s1_arr_at(const S1Arr *a, int64_t idx) {
+    s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_at");
     if (a->len <= 2) return a->u.inl[idx];
     return s1_leaf_for(a, idx)->slots[idx & 7];
 }
@@ -1756,7 +1903,10 @@ static int s1_key_cmp(int64_t a, int64_t b, int64_t kkind) {
 
 static inline int64_t s1_m_h(const S1MapNode *n) { return n ? n->height : 0; }
 static inline int64_t s1_m_sz(const S1MapNode *n) { return n ? n->size : 0; }
-static inline uint32_t s1_m_flags(const S1MapNode *n) { return n ? (s1_hdr_aux(s1_chdr(n)) & 3u) : 0u; }
+static inline uint32_t s1_m_flags(const S1MapNode *n) {
+    if (n != NULL) s1_strict_check_kind((int64_t)(uintptr_t)n, S1_KIND_MAP_NODE, "s1_m_flags");
+    return n ? (s1_hdr_aux(s1_chdr(n)) & 3u) : 0u;
+}
 
 static inline void s1_m_fix(S1MapNode *n) {
     int64_t hl = s1_m_h(n->left), hr = s1_m_h(n->right);
@@ -1900,6 +2050,13 @@ static S1MapNode *s1_m_remove_owned(S1MapNode *n, int64_t k, int64_t kkind, uint
 
 int64_t s1_map_len(int64_t m_ptr) {
     if (m_ptr != 0) {
+        if (s1_rt_strict_on()) {
+            s1_strict_audit_ptr(m_ptr, "s1_map_len");
+            const S1RcHdr *sh = s1_chdr((const void *)(uintptr_t)m_ptr);
+            if (!s1_is_iset(sh) && s1_hdr_kind(sh) != S1_KIND_MAP_NODE) {
+                s1_strict_trap("s1_map_len", "unexpected kind in s1_map_len", (uintptr_t)m_ptr, (uint64_t)s1_hdr_kind(sh));
+            }
+        }
         const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)m_ptr);
         if (s1_is_iset(h)) return ((const int64_t *)(uintptr_t)m_ptr)[0];
     }
@@ -1929,6 +2086,13 @@ static int64_t s1_iset_contains_ptr(int64_t ptr, int64_t val);
 
 int64_t s1_map_contains(int64_t m_ptr, int64_t k, int64_t kkind) {
     if (m_ptr != 0) {
+        if (s1_rt_strict_on()) {
+            s1_strict_audit_ptr(m_ptr, "s1_map_contains");
+            const S1RcHdr *sh = s1_chdr((const void *)(uintptr_t)m_ptr);
+            if (!s1_is_iset(sh) && s1_hdr_kind(sh) != S1_KIND_MAP_NODE) {
+                s1_strict_trap("s1_map_contains", "unexpected kind in s1_map_contains", (uintptr_t)m_ptr, (uint64_t)s1_hdr_kind(sh));
+            }
+        }
         const S1RcHdr *h = s1_chdr((const void *)(uintptr_t)m_ptr);
         if (s1_hdr_kind(h) == S1_KIND_STR && s1_hdr_aux(h) == 2u) {
             return s1_iset_contains_ptr(m_ptr, k);
@@ -2007,6 +2171,7 @@ int64_t s1_map_invert(int64_t m_ptr, int64_t vkind, int64_t vk_rc) {
 }
 
 S1Word s1_map_get(int64_t m_ptr, int64_t k, int64_t kkind, int64_t nf_tag) {
+    if (m_ptr != 0) s1_strict_check_kind(m_ptr, S1_KIND_MAP_NODE, "s1_map_get");
     const S1MapNode *cur = (const S1MapNode *)(uintptr_t)m_ptr;
     while (cur != NULL) {
         int c = s1_key_cmp(k, cur->key, kkind);
@@ -4945,6 +5110,10 @@ static int64_t s1_set_union_rec(const S1MapNode *n, int64_t acc, int64_t kkind, 
 int64_t s1_set_union(int64_t a_ptr, int64_t b_ptr) {
     if (a_ptr == 0) { if (b_ptr) s1_rc_dup(b_ptr); return b_ptr; }
     if (b_ptr == 0) { s1_rc_dup(a_ptr); return a_ptr; }
+    if (s1_rt_strict_on()) {
+        s1_strict_audit_ptr(a_ptr, "s1_set_union(a)");
+        s1_strict_audit_ptr(b_ptr, "s1_set_union(b)");
+    }
     const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)a_ptr);
     if (s1_is_iset(ha)) {
         return s1_iset_union_impl((const S1ISet *)(uintptr_t)a_ptr, (const S1ISet *)(uintptr_t)b_ptr);
@@ -4971,6 +5140,10 @@ static int64_t s1_set_diff_rec(const S1MapNode *n, int64_t acc, int64_t kkind) {
 int64_t s1_set_diff(int64_t a_ptr, int64_t b_ptr) {
     if (a_ptr == 0) return 0;
     if (b_ptr == 0) { s1_rc_dup(a_ptr); return a_ptr; }
+    if (s1_rt_strict_on()) {
+        s1_strict_audit_ptr(a_ptr, "s1_set_diff(a)");
+        s1_strict_audit_ptr(b_ptr, "s1_set_diff(b)");
+    }
     const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)a_ptr);
     if (s1_is_iset(ha)) {
         return s1_iset_diff_impl((const S1ISet *)(uintptr_t)a_ptr, (const S1ISet *)(uintptr_t)b_ptr);
@@ -5007,6 +5180,10 @@ static int64_t s1_set_inter_rec(const S1MapNode *n, int64_t b_ptr, int64_t acc, 
 
 int64_t s1_set_intersect(int64_t a_ptr, int64_t b_ptr) {
     if (a_ptr == 0 || b_ptr == 0) return 0;
+    if (s1_rt_strict_on()) {
+        s1_strict_audit_ptr(a_ptr, "s1_set_intersect(a)");
+        s1_strict_audit_ptr(b_ptr, "s1_set_intersect(b)");
+    }
     const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)a_ptr);
     if (s1_is_iset(ha)) {
         return s1_iset_intersect_impl((const S1ISet *)(uintptr_t)a_ptr, (const S1ISet *)(uintptr_t)b_ptr);

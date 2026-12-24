@@ -1,0 +1,480 @@
+//! Pure-Zed Perceus COW dynamic array runtime (`arr_new`, `arr_get`, `arr_set_cow`, `arr_push_cow`,
+//! `arr_concat_checked`).
+//!
+//! Enforces exact per-element `ElemRcPolicy` tracking (`#scalarNoRc` vs `#heapPtrRc`), never OR-ing `elem_rc`
+//! across mismatched arrays, performing zero-copy in-place mutation when `rc_is_unique` is `true`, and
+//! scrubbing `@cryptosafe` backing buffers on free.
+
+import rt.alloc_core.{
+    RtCoreErr,
+    RtHeader,
+    RtObjKind,
+    RtSlab,
+    RtSlabSlot,
+    checked_add_len,
+    checked_grow_cap,
+    live_objects,
+    rt_slab_new,
+    slab_alloc,
+    slab_get_slot,
+    slab_set_slot,
+    validate_header_live,
+};
+import rt.rc_core.{rc_drop, rc_dup, rc_is_unique, rc_try_reuse};
+
+/// Exact per-element Perceus RC policy for an array (never OR-ed across arrays).
+type ElemRcPolicy = #scalarNoRc | #heapPtrRc;
+
+/// Backing element storage paired 1-to-1 with a slot ID in [RtSlab].
+struct RtArrBuf { elem_rc: ElemRcPolicy, elems: [int] }
+
+/// Pure-Zed array runtime combining a [RtSlab] allocator with per-slot backing buffers and counters.
+struct ArrRuntime { slab: RtSlab, buffers: [RtArrBuf], in_place_writes: int, cow_clones: int }
+
+/// Creates a fresh empty [ArrRuntime] with zero live objects.
+arr_rt_new() -> ArrRuntime = ArrRuntime(slab: rt_slab_new(), buffers: [], in_place_writes: 0, cow_clones: 0);
+
+/// Returns the deterministic count of live heap objects in [rt].
+arr_live_objects(rt: ArrRuntime) -> int = live_objects(rt.slab);
+
+/// Internal helper synchronizing [buffers] when a new or recycled slot [id] is initialized.
+local sync_buf(buffers: [RtArrBuf], id: int, buf: RtArrBuf) -> #ok([RtArrBuf]) | #err(RtCoreErr) {
+    if id == buffers.len { #ok(buffers.push(buf)) } else if id >= 0 && id < buffers.len {
+        #ok(buffers.set(id, buf))
+    } else { #err(#invalidSlot) }
+}
+
+/// Internal helper fetching a live `#arr` slot and its backing [RtArrBuf].
+local get_live_arr(rt: ArrRuntime, id: int) -> #ok((RtSlabSlot, RtArrBuf)) | #err(RtCoreErr) {
+    match slab_get_slot(rt.slab, id) {
+        #err(e) -> #err(e),
+        #ok(slot) -> match validate_header_live(slot.hdr) {
+            #err(e) -> #err(e),
+            #ok(hdr) -> if hdr.kind != #arr || id < 0 || id >= rt.buffers.len { #err(#invalidSlot) } else {
+                #ok((slot, rt.buffers[id]))
+            },
+        },
+    }
+}
+
+/// Internal helper duping every element in [elems] when [policy] is `#heapPtrRc`.
+local dup_elems(slab: RtSlab, elems: [int], policy: ElemRcPolicy) -> #ok(RtSlab) | #err(RtCoreErr) {
+    match policy {
+        #scalarNoRc -> #ok(slab),
+        #heapPtrRc -> loop i {
+            initial .cur: #ok(RtSlab) | #err(RtCoreErr) = #ok(slab);
+            while i < elems.len;
+            cur' = match cur { #err(e) -> #err(e), #ok(s) -> rc_dup(s, elems[i]) };
+        }.cur,
+    }
+}
+
+/// Internal helper dropping every element in [elems] when [policy] is `#heapPtrRc`.
+local drop_elems(slab: RtSlab, elems: [int], policy: ElemRcPolicy) -> #ok(RtSlab) | #err(RtCoreErr) {
+    match policy {
+        #scalarNoRc -> #ok(slab),
+        #heapPtrRc -> loop i {
+            initial .cur: #ok(RtSlab) | #err(RtCoreErr) = #ok(slab);
+            while i < elems.len;
+            cur' = match cur {
+                #err(e) -> #err(e),
+                #ok(s) -> match rc_drop(s, elems[i]) {
+                    #err(e) -> #err(e),
+                    #ok(#stillLive(s2, _rc)) -> #ok(s2),
+                    #ok(#freed(s2)) -> #ok(s2),
+                },
+            };
+        }.cur,
+    }
+}
+
+/// Allocates a non-array heap object in [rt.slab] (for `#heapPtrRc` element testing) while keeping
+/// [rt.buffers] slot-aligned.
+arr_alloc_elem(rt: ArrRuntime, kind: RtObjKind, cap: int, len: int, cryptosafe: bool) -> #ok(
+    (ArrRuntime, int),
+)
+    | #err(RtCoreErr) {
+    match slab_alloc(rt.slab, kind, cap, len, cryptosafe) {
+        #err(e) -> #err(e),
+        #ok((slab2, id)) -> match sync_buf(rt.buffers, id, RtArrBuf(elem_rc: #scalarNoRc, elems: [])) {
+            #err(e) -> #err(e),
+            #ok(bufs2) -> #ok(
+                (
+                    ArrRuntime(
+                        slab: slab2,
+                        buffers: bufs2,
+                        in_place_writes: rt.in_place_writes,
+                        cow_clones: rt.cow_clones,
+                    ),
+                    id,
+                ),
+            ),
+        },
+    }
+}
+
+/// Allocates a new empty dynamic array with initial capacity [cap], exact [elem_rc] policy, and `@cryptosafe`
+/// scrub flag.
+arr_new(rt: ArrRuntime, cap: int, elem_rc: ElemRcPolicy, cryptosafe: bool) -> #ok((ArrRuntime, int))
+    | #err(RtCoreErr) {
+    match slab_alloc(rt.slab, #arr, cap, 0, cryptosafe) {
+        #err(e) -> #err(e),
+        #ok((slab2, id)) -> match sync_buf(rt.buffers, id, RtArrBuf(elem_rc:, elems: [])) {
+            #err(e) -> #err(e),
+            #ok(bufs2) -> #ok(
+                (
+                    ArrRuntime(
+                        slab: slab2,
+                        buffers: bufs2,
+                        in_place_writes: rt.in_place_writes,
+                        cow_clones: rt.cow_clones,
+                    ),
+                    id,
+                ),
+            ),
+        },
+    }
+}
+
+/// Increments the reference count of live array [id].
+arr_dup(rt: ArrRuntime, id: int) -> #ok(ArrRuntime) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) {
+        #err(e) -> #err(e),
+        #ok(_pair) -> match rc_dup(rt.slab, id) {
+            #err(e) -> #err(e),
+            #ok(slab2) -> #ok(
+                ArrRuntime(
+                    slab: slab2,
+                    buffers: rt.buffers,
+                    in_place_writes: rt.in_place_writes,
+                    cow_clones: rt.cow_clones,
+                ),
+            ),
+        },
+    }
+}
+
+/// Drops one reference to array [id], cascading element `rc_drop` and scrubbing `@cryptosafe` storage when
+/// `rc` reaches `0`.
+arr_drop(rt: ArrRuntime, id: int) -> #ok(ArrRuntime) | #err(RtCoreErr) {
+    match slab_get_slot(rt.slab, id) {
+        #err(e) -> #err(e),
+        #ok(_slot) -> {
+            buf = if id >= 0 && id < rt.buffers.len { rt.buffers[id] } else {
+                RtArrBuf(elem_rc: #scalarNoRc, elems: [])
+            };
+            match rc_drop(rt.slab, id) {
+                #err(e) -> #err(e),
+                #ok(#stillLive(slab2, _rc)) -> #ok(
+                    ArrRuntime(
+                        slab: slab2,
+                        buffers: rt.buffers,
+                        in_place_writes: rt.in_place_writes,
+                        cow_clones: rt.cow_clones,
+                    ),
+                ),
+                #ok(#freed(slab2)) -> match drop_elems(slab2, buf.elems, buf.elem_rc) {
+                    #err(e) -> #err(e),
+                    #ok(slab3) -> match sync_buf(rt.buffers, id, RtArrBuf(elem_rc: #scalarNoRc, elems: [])) {
+                        #err(e) -> #err(e),
+                        #ok(bufs2) -> #ok(
+                            ArrRuntime(
+                                slab: slab3,
+                                buffers: bufs2,
+                                in_place_writes: rt.in_place_writes,
+                                cow_clones: rt.cow_clones,
+                            ),
+                        ),
+                    },
+                },
+            }
+        },
+    }
+}
+
+/// Returns the current length of live array [id].
+arr_len(rt: ArrRuntime, id: int) -> #ok(int) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) { #err(e) -> #err(e), #ok((slot, _buf)) -> #ok(slot.hdr.len) }
+}
+
+/// Returns the current capacity of live array [id].
+arr_cap(rt: ArrRuntime, id: int) -> #ok(int) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) { #err(e) -> #err(e), #ok((slot, _buf)) -> #ok(slot.hdr.cap) }
+}
+
+/// Returns the exact [ElemRcPolicy] of live array [id].
+arr_elem_rc(rt: ArrRuntime, id: int) -> #ok(ElemRcPolicy) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) { #err(e) -> #err(e), #ok((_slot, buf)) -> #ok(buf.elem_rc) }
+}
+
+/// Bounds-checked element read from live array [id] at [idx].
+arr_get(rt: ArrRuntime, id: int, idx: int) -> #ok(int) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) {
+        #err(e) -> #err(e),
+        #ok((slot, buf)) -> if idx < 0 || idx >= slot.hdr.len || idx >= buf.elems.len {
+            #err(#indexOutOfBounds)
+        } else { #ok(buf.elems[idx]) },
+    }
+}
+
+/// Internal helper performing element replacement on a unique backing buffer with exact RC updates.
+local replace_elem_rc(slab: RtSlab, buf: RtArrBuf, idx: int, val: int) -> #ok((RtSlab, RtArrBuf))
+    | #err(RtCoreErr) {
+    if idx < 0 || idx >= buf.elems.len { #err(#indexOutOfBounds) } else {
+        old_val = buf.elems[idx];
+        slab_duped = match buf.elem_rc { #scalarNoRc -> #ok(slab), #heapPtrRc -> rc_dup(slab, val) };
+        match slab_duped {
+            #err(e) -> #err(e),
+            #ok(s1) -> {
+                slab_after_drop = match buf.elem_rc {
+                    #scalarNoRc -> #ok(s1),
+                    #heapPtrRc -> match rc_drop(s1, old_val) {
+                        #err(e) -> #err(e),
+                        #ok(#stillLive(s2, _rc)) -> #ok(s2),
+                        #ok(#freed(s2)) -> #ok(s2),
+                    },
+                };
+                match slab_after_drop {
+                    #err(e) -> #err(e),
+                    #ok(s3) -> #ok((s3, RtArrBuf(elem_rc: buf.elem_rc, elems: buf.elems.set(idx, val)))),
+                }
+            },
+        }
+    }
+}
+
+/// COW element write at [idx] in array [id]: mutates in place (zero-copy) when `rc_is_unique` is `true`, or
+/// clones to a fresh slot and drops the caller's shared reference when `rc > 1`.
+arr_set_cow(rt: ArrRuntime, id: int, idx: int, val: int) -> #ok((ArrRuntime, int)) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) {
+        #err(e) -> #err(e),
+        #ok((slot, buf)) -> if idx < 0 || idx >= slot.hdr.len || idx >= buf.elems.len {
+            #err(#indexOutOfBounds)
+        } else {
+            match rc_is_unique(rt.slab, id) {
+                #err(e) -> #err(e),
+                #ok(true) -> match replace_elem_rc(rt.slab, buf, idx, val) {
+                    #err(e) -> #err(e),
+                    #ok((slab2, buf2)) -> match sync_buf(rt.buffers, id, buf2) {
+                        #err(e) -> #err(e),
+                        #ok(bufs2) -> #ok(
+                            (
+                                ArrRuntime(
+                                    slab: slab2,
+                                    buffers: bufs2,
+                                    in_place_writes: rt.in_place_writes + 1,
+                                    cow_clones: rt.cow_clones,
+                                ),
+                                id,
+                            ),
+                        ),
+                    },
+                },
+                #ok(false) -> arr_set_cow_clone(rt, slot, buf, idx, val),
+            }
+        },
+    }
+}
+
+/// Internal COW clone path for [arr_set_cow] when `rc > 1`.
+local arr_set_cow_clone(rt: ArrRuntime, slot: RtSlabSlot, buf: RtArrBuf, idx: int, val: int) -> #ok(
+    (ArrRuntime, int),
+)
+    | #err(RtCoreErr) {
+    match slab_alloc(rt.slab, #arr, slot.hdr.cap, slot.hdr.len, slot.cryptosafe) {
+        #err(e) -> #err(e),
+        #ok((slab1, new_id)) -> match dup_elems(slab1, buf.elems, buf.elem_rc) {
+            #err(e) -> #err(e),
+            #ok(slab2) -> match replace_elem_rc(slab2, buf, idx, val) {
+                #err(e) -> #err(e),
+                #ok((slab3, buf2)) -> match rc_drop(slab3, slot.id) {
+                    #err(e) -> #err(e),
+                    #ok(#stillLive(slab4, _rc)) -> match sync_buf(rt.buffers, new_id, buf2) {
+                        #err(e) -> #err(e),
+                        #ok(bufs2) -> #ok(
+                            (
+                                ArrRuntime(
+                                    slab: slab4,
+                                    buffers: bufs2,
+                                    in_place_writes: rt.in_place_writes,
+                                    cow_clones: rt.cow_clones + 1,
+                                ),
+                                new_id,
+                            ),
+                        ),
+                    },
+                    #ok(#freed(_s)) -> #err(#invalidSlot),
+                },
+            },
+        },
+    }
+}
+
+/// Internal in-place push path for [arr_push_cow] when `rc == 1`.
+local arr_push_in_place(
+    rt: ArrRuntime,
+    slot: RtSlabSlot,
+    buf: RtArrBuf,
+    val: int,
+    new_len: int,
+    new_cap: int,
+) -> #ok((ArrRuntime, int)) | #err(RtCoreErr) {
+    slab_duped = match buf.elem_rc { #scalarNoRc -> #ok(rt.slab), #heapPtrRc -> rc_dup(rt.slab, val) };
+    match slab_duped {
+        #err(e) -> #err(e),
+        #ok(slab1) -> {
+            next_hdr = RtHeader(
+                magic: slot.hdr.magic,
+                kind: slot.hdr.kind,
+                rc: slot.hdr.rc,
+                cap: new_cap,
+                len: new_len,
+            );
+            next_slot = RtSlabSlot(
+                id: slot.id,
+                hdr: next_hdr,
+                cryptosafe: slot.cryptosafe,
+                scrubbed: slot.scrubbed,
+            );
+            match slab_set_slot(slab1, slot.id, next_slot) {
+                #err(e) -> #err(e),
+                #ok(slab2) -> {
+                    buf2 = RtArrBuf(elem_rc: buf.elem_rc, elems: buf.elems.push(val));
+                    match sync_buf(rt.buffers, slot.id, buf2) {
+                        #err(e) -> #err(e),
+                        #ok(bufs2) -> #ok(
+                            (
+                                ArrRuntime(
+                                    slab: slab2,
+                                    buffers: bufs2,
+                                    in_place_writes: rt.in_place_writes + 1,
+                                    cow_clones: rt.cow_clones,
+                                ),
+                                slot.id,
+                            ),
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Internal COW clone push path for [arr_push_cow] when `rc > 1`.
+local arr_push_cow_clone(
+    rt: ArrRuntime,
+    slot: RtSlabSlot,
+    buf: RtArrBuf,
+    val: int,
+    new_len: int,
+    new_cap: int,
+) -> #ok((ArrRuntime, int)) | #err(RtCoreErr) {
+    match slab_alloc(rt.slab, #arr, new_cap, new_len, slot.cryptosafe) {
+        #err(e) -> #err(e),
+        #ok((slab1, new_id)) -> match dup_elems(slab1, buf.elems, buf.elem_rc) {
+            #err(e) -> #err(e),
+            #ok(slab2) -> {
+                slab_val = match buf.elem_rc { #scalarNoRc -> #ok(slab2), #heapPtrRc -> rc_dup(slab2, val) };
+                match slab_val {
+                    #err(e) -> #err(e),
+                    #ok(slab3) -> match rc_drop(slab3, slot.id) {
+                        #err(e) -> #err(e),
+                        #ok(#stillLive(slab4, _rc)) -> {
+                            buf2 = RtArrBuf(elem_rc: buf.elem_rc, elems: buf.elems.push(val));
+                            match sync_buf(rt.buffers, new_id, buf2) {
+                                #err(e) -> #err(e),
+                                #ok(bufs2) -> #ok(
+                                    (
+                                        ArrRuntime(
+                                            slab: slab4,
+                                            buffers: bufs2,
+                                            in_place_writes: rt.in_place_writes,
+                                            cow_clones: rt.cow_clones + 1,
+                                        ),
+                                        new_id,
+                                    ),
+                                ),
+                            }
+                        },
+                        #ok(#freed(_s)) -> #err(#invalidSlot),
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// COW append of [val] onto array [id]: reuses slot [id] in place when unique (`rc_try_reuse` /
+/// `rc_is_unique`), with checked geometric capacity growth, or clones when shared (`rc > 1`).
+arr_push_cow(rt: ArrRuntime, id: int, val: int) -> #ok((ArrRuntime, int)) | #err(RtCoreErr) {
+    match get_live_arr(rt, id) {
+        #err(e) -> #err(e),
+        #ok((slot, buf)) -> match checked_add_len(slot.hdr.len, 1) {
+            #err(e) -> #err(e),
+            #ok(new_len) -> match checked_grow_cap(slot.hdr.cap, new_len) {
+                #err(e) -> #err(e),
+                #ok(new_cap) -> match rc_try_reuse(rt.slab, id, #arr, new_len) {
+                    #err(e) -> #err(e),
+                    #ok(#reuseSlot(_rid)) -> arr_push_in_place(rt, slot, buf, val, new_len, slot.hdr.cap),
+                    #ok(#mustAlloc) -> match rc_is_unique(rt.slab, id) {
+                        #err(e) -> #err(e),
+                        #ok(true) -> arr_push_in_place(rt, slot, buf, val, new_len, new_cap),
+                        #ok(false) -> arr_push_cow_clone(rt, slot, buf, val, new_len, new_cap),
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// Concatenates live arrays [a_id] and [b_id] into a newly allocated array, strictly requiring identical
+/// `elem_rc` policies (NEVER OR-ing `elem_rc` between scalar and pointer arrays).
+///
+/// Rejects mismatched `elem_rc` with `#err(#elemRcMismatch)` and length/capacity overflow with
+/// `#err(#capacityOverflow)` fail-closed.
+arr_concat_checked(rt: ArrRuntime, a_id: int, b_id: int) -> #ok((ArrRuntime, int)) | #err(RtCoreErr) {
+    match get_live_arr(rt, a_id) {
+        #err(e) -> #err(e),
+        #ok((slot_a, buf_a)) -> match get_live_arr(rt, b_id) {
+            #err(e) -> #err(e),
+            #ok((slot_b, buf_b)) -> if buf_a.elem_rc != buf_b.elem_rc { #err(#elemRcMismatch) } else {
+                match checked_add_len(slot_a.hdr.len, slot_b.hdr.len) {
+                    #err(e) -> #err(e),
+                    #ok(total_len) -> match checked_grow_cap(slot_a.hdr.cap, total_len) {
+                        #err(e) -> #err(e),
+                        #ok(new_cap) -> {
+                            crypto = slot_a.cryptosafe || slot_b.cryptosafe;
+                            match slab_alloc(rt.slab, #arr, new_cap, total_len, crypto) {
+                                #err(e) -> #err(e),
+                                #ok((slab1, out_id)) -> {
+                                    combined = buf_a.elems.concat(buf_b.elems);
+                                    match dup_elems(slab1, combined, buf_a.elem_rc) {
+                                        #err(e) -> #err(e),
+                                        #ok(slab2) -> match sync_buf(
+                                            rt.buffers,
+                                            out_id,
+                                            RtArrBuf(elem_rc: buf_a.elem_rc, elems: combined),
+                                        ) {
+                                            #err(e) -> #err(e),
+                                            #ok(bufs2) -> #ok(
+                                                (
+                                                    ArrRuntime(
+                                                        slab: slab2,
+                                                        buffers: bufs2,
+                                                        in_place_writes: rt.in_place_writes,
+                                                        cow_clones: rt.cow_clones,
+                                                    ),
+                                                    out_id,
+                                                ),
+                                            ),
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            },
+        },
+    }
+}
